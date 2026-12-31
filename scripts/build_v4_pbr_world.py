@@ -540,15 +540,49 @@ def build_pbr_chunked_buildings(dem: DEMSampler, proj: LocalProjection, fma9_pol
     rng = random.Random(1706)
     excluded = {208340, 631, 146915, 207769}
 
-    # Authentic Painted Portland Craftsman & Architectural PBR Building Materials
-    m_sf_siding = _make_pbr_tex_mat("V4_Bldg_CraftsmanCream", "plaster_wall", (0.86, 0.82, 0.74), 0.92, 0.0, 0.55)
-    m_sf_sage   = _make_pbr_tex_mat("V4_Bldg_CraftsmanSage",  "plaster_wall", (0.62, 0.73, 0.65), 0.92, 0.0, 0.55)
+    # V6 AUTHENTIC PORTLAND CRAFTSMAN HORIZONTAL LAP SIDING + ARCHITECTURAL TRIM + DOORS + AWNINGS!
+    def _make_lap_siding_mat(nm, tint):
+        mat = bpy.data.materials.new(nm); mat.use_nodes = True
+        nt = mat.node_tree; nt.nodes.clear()
+        out = nt.nodes.new("ShaderNodeOutputMaterial"); bsdf = nt.nodes.new("ShaderNodeBsdfPrincipled")
+        bsdf.inputs["Roughness"].default_value = 0.84; nt.links.new(bsdf.outputs["BSDF"], out.inputs["Surface"])
+        ta = nt.nodes.new("ShaderNodeTexImage"); ta.image = bpy.data.images.load(str(SIM_DIR / "textures" / "siding_lap_albedo.png"), check_existing=True)
+        mx = nt.nodes.new("ShaderNodeMix"); mx.data_type = "RGBA"; mx.blend_type = "MULTIPLY"
+        mx.inputs["Factor"].default_value = 1.0; mx.inputs["B"].default_value = (*tint, 1.0)
+        nt.links.new(ta.outputs["Color"], mx.inputs["A"]); nt.links.new(mx.outputs["Result"], bsdf.inputs["Base Color"])
+        tn = nt.nodes.new("ShaderNodeTexImage"); tn.image = bpy.data.images.load(str(SIM_DIR / "textures" / "siding_lap_normal.png"), check_existing=True)
+        tn.image.colorspace_settings.name = "Non-Color"
+        nm_n = nt.nodes.new("ShaderNodeNormalMap"); nm_n.inputs["Strength"].default_value = 0.92
+        nt.links.new(tn.outputs["Color"], nm_n.inputs["Color"]); nt.links.new(nm_n.outputs["Normal"], bsdf.inputs["Normal"])
+        return mat
+
+    m_sf_siding = _make_lap_siding_mat("V6_Bldg_CraftsmanCream", (0.88, 0.84, 0.74))
+    m_sf_sage   = _make_lap_siding_mat("V6_Bldg_CraftsmanSage",  (0.56, 0.68, 0.58))
+    m_sf_ochre  = _make_lap_siding_mat("V6_Bldg_CraftsmanOchre", (0.82, 0.70, 0.52))
+    m_sf_slate  = _make_lap_siding_mat("V6_Bldg_CraftsmanBlue",  (0.52, 0.60, 0.68))
     m_mf_stucco = _make_pbr_tex_mat("V4_Bldg_MF_SlateBlue",   "plaster_wall", (0.64, 0.70, 0.76), 0.90, 0.0, 0.55)
     m_cm_brick  = _make_pbr_tex_mat("V4_Bldg_Comm_Brick",     "brick_red",    (0.88, 0.74, 0.66), 0.92, 0.0, 0.85)
     m_int_wall  = _make_pbr_tex_mat("V4_Bldg_Int_Drywall",    "plaster_wall", (0.91, 0.89, 0.84), 0.95, 0.0, 0.28)
     m_int_floor = _make_pbr_tex_mat("V4_Bldg_Int_Oak",        "oak_floor",    (0.88, 0.82, 0.73), 0.78, 0.0, 0.60)
-    m_trim_wh   = make_material(bpy, "V5_Bldg_WindowTrim", (0.88, 0.87, 0.84), roughness=0.55)
-    m_glass     = make_material(bpy, "V4_Bldg_Glass", (0.10, 0.17, 0.24), roughness=0.06, metallic=0.22, alpha=0.36)
+    m_trim_wh   = make_material(bpy, "V5_Bldg_WindowTrim",    (0.94, 0.93, 0.90), roughness=0.45)
+    m_found_c   = _make_pbr_tex_mat("V6_Bldg_FoundationConc", "concrete_walk", (0.66, 0.65, 0.62), 0.94, 0.0, 0.75)
+    m_door_wood = make_material(bpy, "V6_Bldg_FrontDoorWood", (0.36, 0.16, 0.09), roughness=0.42)
+    m_awning    = make_material(bpy, "V6_Bldg_AwningForest",  (0.11, 0.26, 0.18), roughness=0.78)
+    m_glass     = make_material(bpy, "V4_Bldg_Glass", (0.09, 0.16, 0.24), roughness=0.05, metallic=0.28, alpha=0.38)
+
+    # Load any per-building 1:1 street-level override JSONs from data/building_overrides/*.json!
+    ovr_dir = DATA_DIR / "building_overrides"
+    bldg_overrides = {}
+    if ovr_dir.exists():
+        for jf in ovr_dir.glob("*.json"):
+            try:
+                od = json.loads(jf.read_text())
+                if isinstance(od, dict):
+                    bldg_overrides[jf.stem] = od
+            except Exception:
+                pass
+    if bldg_overrides:
+        print(f"  Loaded {len(bldg_overrides)} per-building 1:1 street-level override JSON(s)!", flush=True)
 
     # REALISTIC PNW ROOF MATERIALS (Architectural Dimensional Asphalt Shingles + Flat EPDM/Gravel + Fascia + Chimney + HVAC!)
     def _make_shingle_mat(nm, tint):
@@ -578,7 +612,7 @@ def build_pbr_chunked_buildings(dem: DEMSampler, proj: LocalProjection, fma9_pol
     m_chimney   = _make_pbr_tex_mat("V5_Roof_BrickChimney",    "brick_red",     (0.76, 0.48, 0.40), 0.92, 0.0, 0.85)
     m_hvac      = make_material(bpy, "V5_Roof_HVAC_Galv",    (0.66, 0.68, 0.71), roughness=0.40, metallic=0.68)
 
-    wall_mats = [m_sf_siding, m_sf_sage, m_mf_stucco, m_cm_brick, m_int_wall, m_int_floor, m_trim_wh]
+    wall_mats = [m_sf_siding, m_sf_sage, m_mf_stucco, m_cm_brick, m_int_wall, m_int_floor, m_trim_wh, m_sf_ochre, m_sf_slate, m_found_c, m_door_wood, m_awning]
     roof_mats = [m_sh_char, m_sh_cedar, m_sh_slate, m_flat_epdm, m_flat_grav, m_fascia, m_chimney, m_hvac]
 
     # Spatial 4x4 grid for BOTH inner walk-in buildings AND outer FMA 09 buildings -> instant frustum culling!
@@ -593,6 +627,7 @@ def build_pbr_chunked_buildings(dem: DEMSampler, proj: LocalProjection, fma9_pol
     furniture_list = []
     building_obbs = []      # ALL FMA 09 buildings: [gx, gz, lu, lv, yaw_godot, y_bot, y_top]
     walkin_colliders = []   # Nearest walk-in buildings with 4 solid wall slabs + open front doorway!
+    gas_meters = []         # NW Natural Gas Meter & Yellow Shutoff Valve GPS coords on core building sides!
 
     def _add_box_r(bm_r, cx, cy, cz, sx, sy, sz, ux, uy, vx, vy, mi):
         hx, hy, hz = sx * 0.5, sy * 0.5, sz * 0.5
@@ -724,15 +759,19 @@ def build_pbr_chunked_buildings(dem: DEMSampler, proj: LocalProjection, fma9_pol
         z_eave, z_peak = z_ground + z_eave_h, z_ground + z_peak_h
 
         h_hash = int(abs(cx * 3.7 + cy * 7.3))
+        bldg_id_str = str(p.get("BLDG_ID") or feat.get("id"))
+        ovr = bldg_overrides.get(bldg_id_str, {})
         if is_sf:
-            ext_mi = 0 if (h_hash % 2 == 0) else 1
-            roof_mi = h_hash % 3   # Varied charcoal, cedar-brown, slate architectural shingles!
+            # 4 authentic Portland Craftsman clapboard siding palettes (or explicit override palette!)
+            sf_palette = (0, 1, 7, 8)
+            ext_mi = int(ovr.get("siding_slot", sf_palette[h_hash % 4]))
+            roof_mi = int(ovr.get("roof_slot", h_hash % 3))
         elif "multi family" in use:
-            ext_mi = 2
-            roof_mi = (h_hash % 3) if is_pitched else (3 if (h_hash % 2 == 0) else 4)
+            ext_mi = int(ovr.get("siding_slot", 2 if (h_hash % 3 != 0) else 3))
+            roof_mi = int(ovr.get("roof_slot", (h_hash % 3) if is_pitched else (3 if (h_hash % 2 == 0) else 4)))
         else:
-            ext_mi = 3
-            roof_mi = (h_hash % 3) if is_pitched else (3 if (h_hash % 2 == 0) else 4)
+            ext_mi = int(ovr.get("siding_slot", 3))
+            roof_mi = int(ovr.get("roof_slot", (h_hash % 3) if is_pitched else (3 if (h_hash % 2 == 0) else 4)))
 
         obx, oby, lu, lv, ux, uy, vx, vy, best_edge, poly_area = _compute_obb(ring_xy)
         # Convert OBB yaw from Blender (+X=E, +Y=N) to Godot (+X=E, -Z=N): direction (ux, 0, -uy) -> rotation_y = atan2(uy, ux)
@@ -767,14 +806,28 @@ def build_pbr_chunked_buildings(dem: DEMSampler, proj: LocalProjection, fma9_pol
             sh = max(2.6, (z_eave - z_ground) / st_n)
             w_thick = 0.24
 
-            # Solid foundation skirt below ground (zero floating corners on Portland hills!)
+            # Concrete Foundation Plinth (below ground up to +0.52m above grade — authentic Portland house stem wall!)
             for i in range(n):
                 ni = (i + 1) % n
                 x0, y0 = ring_xy[i]; x1, y1 = ring_xy[ni]
+                dx_f, dy_f = x1 - x0, y1 - y0
+                el_f = max(math.hypot(dx_f, dy_f), 1e-4)
+                ox_f, oy_f = dy_f / el_f * 0.04, -dx_f / el_f * 0.04
                 try:
-                    bmw.faces.new((bmw.verts.new((x0,y0,z_base)), bmw.verts.new((x1,y1,z_base)),
-                                   bmw.verts.new((x1,y1,z_ground + 0.05)), bmw.verts.new((x0,y0,z_ground + 0.05)))).material_index = ext_mi
+                    bmw.faces.new((bmw.verts.new((x0+ox_f,y0+oy_f,z_base)), bmw.verts.new((x1+ox_f,y1+oy_f,z_base)),
+                                   bmw.verts.new((x1+ox_f,y1+oy_f,z_ground + 0.50)), bmw.verts.new((x0+ox_f,y0+oy_f,z_ground + 0.50)))).material_index = 9
                 except ValueError: pass
+            # Mount NW Natural Gas Meter & Yellow Shutoff Valve cleanly on side foundation wall for buildings within 240m!
+            if dist_st9 < 240.0 and n >= 3:
+                gm_edge = (best_edge + 1) % n
+                gx0, gy0 = ring_xy[gm_edge]; gx1, gy1 = ring_xy[(gm_edge + 1) % n]
+                gmx, gmy = 0.5 * (gx0 + gx1), 0.5 * (gy0 + gy1)
+                gdx, gdy = gx1 - gx0, gy1 - gy0
+                gl = max(math.hypot(gdx, gdy), 1e-4)
+                # Outward normal (+gdy/gl, -gdx/gl) -> offset 0.06m outside wall; yaw faces outward!
+                gnx, gny = gdy / gl, -gdx / gl
+                gyaw_godot = math.atan2(-gnx, gny)
+                gas_meters.append([round(gmx + gnx * 0.04, 2), round(z_ground + 0.02, 2), round(-(gmy + gny * 0.04), 2), round(gyaw_godot, 2)])
 
             # Interior hardwood floors + solid top ceiling slab (NEVER see sky from inside!)
             inset = [(obx + (x - obx) * 0.92, oby + (y - oby) * 0.92) for x, y in ring_xy]
@@ -818,8 +871,14 @@ def build_pbr_chunked_buildings(dem: DEMSampler, proj: LocalProjection, fma9_pol
                                 _add_solid_wall_panel(bmw, pa[0], pa[1], pb[0], pb[1], zb, ws1, inx, iny, w_thick, ext_mi, 4, 6, cap_right=True)
                             ga = (x0 + dx * ta, y0 + dy * ta); gb = (x0 + dx * tb, y0 + dy * tb)
                             if not (door_wall and wi == 0):
-                                # Solid spandrel below window + recessed 3D sill + double-sided architectural glass!
+                                # Solid spandrel below window + recessed 3D sill + crisp WHITE Craftsman window frame/mullions + glass!
                                 _add_solid_wall_panel(bmw, ga[0], ga[1], gb[0], gb[1], zb, ws0, inx, iny, w_thick, ext_mi, 4, 6, cap_top=True)
+                                # Projecting crisp white exterior window sill + top casing + center horizontal sash rail!
+                                wx_o, wy_o = -inx * 0.075, -iny * 0.075
+                                _add_solid_wall_panel(bmw, ga[0]+wx_o, ga[1]+wy_o, gb[0]+wx_o, gb[1]+wy_o, ws0-0.08, ws0+0.02, inx, iny, 0.11, 6, 6, 6, True, True, True, True)
+                                _add_solid_wall_panel(bmw, ga[0]+wx_o, ga[1]+wy_o, gb[0]+wx_o, gb[1]+wy_o, ws1-0.02, ws1+0.09, inx, iny, 0.10, 6, 6, 6, True, True, True, True)
+                                w_mid = 0.5 * (ws0 + ws1)
+                                _add_solid_wall_panel(bmw, ga[0]-inx*0.03, ga[1]-iny*0.03, gb[0]-inx*0.03, gb[1]-iny*0.03, w_mid-0.03, w_mid+0.03, inx, iny, 0.08, 6, 6, 6)
                                 gx0, gy0 = ga[0] + inx * (w_thick * 0.5), ga[1] + iny * (w_thick * 0.5)
                                 gx1, gy1 = gb[0] + inx * (w_thick * 0.5), gb[1] + iny * (w_thick * 0.5)
                                 try:
@@ -828,6 +887,26 @@ def build_pbr_chunked_buildings(dem: DEMSampler, proj: LocalProjection, fma9_pol
                                     bmg.faces.new((bmg.verts.new((gx1,gy1,ws0)), bmg.verts.new((gx0,gy0,ws0)),
                                                    bmg.verts.new((gx0,gy0,ws1)), bmg.verts.new((gx1,gy1,ws1)))).material_index = 0
                                 except ValueError: pass
+                            else:
+                                # AUTHENTIC PORTLAND FRONT ENTRY PORCH: Concrete steps + Porch awning/canopy + Twin Craftsman Columns!
+                                ox_p, oy_p = -inx, -iny
+                                pmx, pmy = 0.5 * (ga[0] + gb[0]), 0.5 * (ga[1] + gb[1])
+                                tx_p, ty_p = dx / elen, dy / elen
+                                pw_h = max(0.85, math.hypot(gb[0]-ga[0], gb[1]-ga[1]) * 0.72)
+                                pd_p = 1.15
+                                # Concrete entry stoop + steps (mi=9)
+                                _add_box_r(bmw, pmx + ox_p*(pd_p*0.5), pmy + oy_p*(pd_p*0.5), zb + 0.14, pw_h*2.0, pd_p, 0.28, tx_p, ty_p, ox_p, oy_p, 9)
+                                # Overhanging Porch Canopy (Craftsman roof/awning mi=11 or trim mi=6)
+                                can_mi = 11 if not is_sf else 6
+                                _add_box_r(bmw, pmx + ox_p*(pd_p*0.55), pmy + oy_p*(pd_p*0.55), ws1 + 0.14, pw_h*2.15, pd_p + 0.22, 0.18, tx_p, ty_p, ox_p, oy_p, can_mi)
+                                # Twin Square White Porch Columns flanking entry steps!
+                                if is_sf:
+                                    for side_c in (-0.82, 0.82):
+                                        cx_c = pmx + tx_p * (pw_h * side_c) + ox_p * (pd_p - 0.14)
+                                        cy_c = pmy + ty_p * (pw_h * side_c) + oy_p * (pd_p - 0.14)
+                                        _add_box_r(bmw, cx_c, cy_c, zb + 0.28 + (ws1 - zb - 0.20)*0.5, 0.16, 0.16, max(1.2, ws1 - zb - 0.20), tx_p, ty_p, ox_p, oy_p, 6)
+                                # White door trim casing around open walkable doorway
+                                _add_solid_wall_panel(bmw, ga[0]+ox_p*0.07, ga[1]+oy_p*0.07, gb[0]+ox_p*0.07, gb[1]+oy_p*0.07, ws1-0.03, ws1+0.11, inx, iny, 0.11, 6, 6, 6, True, True, True, True)
                             ct = tb
                         if ct < 0.992:
                             pa = (x0 + dx * ct, y0 + dy * ct)
@@ -886,24 +965,25 @@ def build_pbr_chunked_buildings(dem: DEMSampler, proj: LocalProjection, fma9_pol
     _export_glb(in_roof_objs, OUT_ASSETS / "buildings_inner_roofs_v4.glb")
 
     chunk_wall_objs, chunk_roof_objs = [], []
+    outer_wall_mats = [m_sf_siding, m_sf_sage, m_mf_stucco, m_cm_brick, m_int_wall, m_int_floor, m_trim_wh, m_sf_ochre, m_sf_slate]
     for r in range(GRID):
         for c in range(GRID):
             if len(chunk_w[r][c].faces) > 0:
-                chunk_wall_objs.append(fin(chunk_w[r][c], f"ChunkWall_{r}_{c}", wall_mats[:4], 0.25))
+                chunk_wall_objs.append(fin(chunk_w[r][c], f"ChunkWall_{r}_{c}", outer_wall_mats, 0.25))
             if len(chunk_r[r][c].faces) > 0:
                 chunk_roof_objs.append(fin(chunk_r[r][c], f"ChunkRoof_{r}_{c}", roof_mats, 0.36, planar_roof_uv=True))
     _export_glb(chunk_wall_objs, OUT_ASSETS / "buildings_outer_chunks_v4.glb")
     _export_glb(chunk_roof_objs, OUT_ASSETS / "buildings_outer_roofs_v4.glb")
-    print(f"  Built {inner_cnt} SOLID-WALL walk-in buildings + {outer_cnt} outer buildings with REALISTIC ROOFS "
-          f"({len(walkin_colliders)} walk-in + {len(building_obbs)} OBB colliders) in {time.time()-t0:.2f}s!", flush=True)
-    return building_obbs, walkin_colliders
+    print(f"  Built {inner_cnt} V6 ARCHITECTURAL walk-in buildings (lap siding, window frames, porches, {len(gas_meters)} NW Natural gas meters) "
+          f"+ {outer_cnt} outer buildings in {time.time()-t0:.2f}s!", flush=True)
+    return building_obbs, walkin_colliders, gas_meters
 
 
 # =============================================================================
 # 4. EXPORT EXACT GPS MULTIMESH INSTANCE TABLES (REAL TREES, PBOT STREETLIGHTS, HYDRANTS, SIGNALS!)
 # =============================================================================
 
-def export_v4_multimesh_instances(dem: DEMSampler, proj: LocalProjection, fma9_poly: list, study_xy_bounds: tuple, bldg_obbs: list, walkin_cols: list):
+def export_v4_multimesh_instances(dem: DEMSampler, proj: LocalProjection, fma9_poly: list, study_xy_bounds: tuple, bldg_obbs: list, walkin_cols: list, gas_meters: list, grass_tufts: list, pbot_furniture: dict):
     print("\n=== 4. Exporting GPU MultiMesh Tables + OBB/Walk-In Colliders + 193x193 Jolt DEM HeightMap ===", flush=True)
     t0 = time.time()
     xmin, ymin, xmax, ymax = study_xy_bounds
@@ -1027,6 +1107,15 @@ def export_v4_multimesh_instances(dem: DEMSampler, proj: LocalProjection, fma9_p
         "hydrants_3d": hydrants_inst,
         "building_obbs": bldg_obbs,
         "walkin_colliders": walkin_cols,
+        "gas_meters": gas_meters,
+        "grass_tufts": grass_tufts,
+        "signs_stop": pbot_furniture.get("signs_stop", []),
+        "signs_speed20": pbot_furniture.get("signs_speed20", []),
+        "signs_pedbike": pbot_furniture.get("signs_pedbike", []),
+        "signs_streetname": pbot_furniture.get("signs_streetname", []),
+        "bike_racks": pbot_furniture.get("bike_racks", []),
+        "trimet_poles": pbot_furniture.get("trimet_poles", []),
+        "signal_gantries": pbot_furniture.get("signal_gantries", []),
         "dem_heightmap": {
             "n": HM_N,
             "min_x": hm_min_x, "max_x": hm_max_x,
@@ -1035,11 +1124,18 @@ def export_v4_multimesh_instances(dem: DEMSampler, proj: LocalProjection, fma9_p
         },
     }))
     print(f"  Saved {out_p.name} ({out_p.stat().st_size/1e6:.2f} MB) in {time.time()-t0:.2f}s -> "
-          f"{len(conifers)} conifers, {len(broadleaves)} broadleaf trees, {len(streetlights)} PBOT streetlights, "
-          f"{len(bldg_obbs)} OBB buildings, {len(walkin_cols)} walk-in buildings, {HM_N}x{HM_N} Jolt HeightMap!", flush=True)
+          f"{len(conifers)} conifers, {len(broadleaves)} broadleaf, {len(streetlights)} streetlights, "
+          f"{len(grass_tufts)} 3D grass tufts, {len(gas_meters)} NW Natural gas meters, "
+          f"{len(pbot_furniture.get('signs_stop',[]))} STOP signs, {len(pbot_furniture.get('signs_streetname',[]))} street-name signs, "
+          f"{len(pbot_furniture.get('bike_racks',[]))} bike racks, {len(pbot_furniture.get('trimet_poles',[]))} TriMet poles!", flush=True)
 
 
 def main():
+    from build_v6_pbot_roads_and_streetscape import (
+        build_pbot_road_markings_glb,
+        build_pbot_curbs_sidewalks_bioswales_glb,
+        extract_pbot_street_furniture_tables,
+    )
     t_all = time.time()
     sa = json.loads((DATA_DIR / "study_area.json").read_text())
     st = sa["station"]
@@ -1052,13 +1148,17 @@ def main():
     # 1. Upgrade Station 9, Terrain, Roads & Landmarks with Real Poly Haven PBR Maps & ZERO Z-Fighting
     export_pbr_upgraded_hero_and_terrain()
 
-    # 2. Load DEM cleanly for Solid Curbed PBOT Sidewalks, Solid-Wall + Realistic-Roof Buildings & Jolt Colliders
+    # 2. Load DEM cleanly for 1:1 Official PBOT Road Markings, Curbs/Sidewalks/Bioswales, Architectural Buildings & MultiMesh!
     _clear_scene()
     dem = DEMSampler(bpy, DATA_DIR / "dem_fma9.tif", proj, DATA_DIR / "dem_station9.tif")
-    build_official_pbot_sidewalks(dem, proj, study_xy_bounds)
-    bldg_obbs, walkin_cols = build_pbr_chunked_buildings(dem, proj, fma9_poly, study_xy_bounds)
-    export_v4_multimesh_instances(dem, proj, fma9_poly, study_xy_bounds, bldg_obbs, walkin_cols)
-    print(f"\n=== V5 SOLID-WALL, REALISTIC-ROOF & JOLT COLLIDER WORLD BUILD COMPLETE IN {time.time()-t_all:.1f}s ===", flush=True)
+    build_pbot_road_markings_glb(DATA_DIR, SIM_DIR / "textures", OUT_ASSETS / "pbot_road_markings_v6.glb", dem, proj)
+    grass_tufts = build_pbot_curbs_sidewalks_bioswales_glb(
+        DATA_DIR, AAA_TEX, SIM_DIR / "textures", OUT_ASSETS / "pbot_sidewalks_v4.glb", dem, proj, _box_project_uvs, _make_pbr_tex_mat
+    )
+    pbot_furniture = extract_pbot_street_furniture_tables(DATA_DIR, dem, proj)
+    bldg_obbs, walkin_cols, gas_meters = build_pbr_chunked_buildings(dem, proj, fma9_poly, study_xy_bounds)
+    export_v4_multimesh_instances(dem, proj, fma9_poly, study_xy_bounds, bldg_obbs, walkin_cols, gas_meters, grass_tufts, pbot_furniture)
+    print(f"\n=== V6 1:1 PBOT ROADS, GRASS/DIRT STREETSCAPE & ARCHITECTURAL BUILDINGS COMPLETE IN {time.time()-t_all:.1f}s ===", flush=True)
 
 
 if __name__ == "__main__":

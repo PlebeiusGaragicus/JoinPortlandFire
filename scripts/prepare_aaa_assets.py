@@ -420,6 +420,166 @@ def generate_custom_aaa_textures():
     _save_rgba_png(rgh, sh_rgh_p)
     print("  Generated 1024px Architectural Asphalt Shingle PBR set (albedo + normal + roughness)!", flush=True)
 
+    # G. RICH DAMP OREGON SOIL / DIRT / BARK MULCH PBR (1024x1024 Albedo + Normal for terrain_pbr_detail.gdshader!)
+    d_alb_p = OUT_TEX / "dirt_oregon_albedo.png"
+    d_nor_p = OUT_TEX / "dirt_oregon_normal.png"
+    # Multi-frequency damp Pacific NW dark loam + scattered bark chips + fine pebbles
+    def _tile_noise(sz, grid, rng_g):
+        g = rng_g.random((grid, grid), dtype=np.float32)
+        yy, xx = np.mgrid[0:sz, 0:sz]
+        fy = (yy / float(sz)) * grid
+        fx = (xx / float(sz)) * grid
+        y0 = np.floor(fy).astype(np.int32) % grid; y1 = (y0 + 1) % grid
+        x0 = np.floor(fx).astype(np.int32) % grid; x1 = (x0 + 1) % grid
+        ty = (fy - np.floor(fy)); ty = ty * ty * (3.0 - 2.0 * ty)
+        tx = (fx - np.floor(fx)); tx = tx * tx * (3.0 - 2.0 * tx)
+        return (g[y0, x0]*(1-tx)*(1-ty) + g[y0, x1]*tx*(1-ty) + g[y1, x0]*(1-tx)*ty + g[y1, x1]*tx*ty)
+
+    h_dirt = (_tile_noise(512, 8, rng_np) * 0.40 + _tile_noise(512, 24, rng_np) * 0.32 +
+              _tile_noise(512, 64, rng_np) * 0.18 + rng_np.random((512, 512), dtype=np.float32) * 0.10)
+    d_alb = np.ones((512, 512, 4), dtype=np.float32)
+    # Rich dark damp Oregon loam / cedar mulch tones
+    d_alb[..., 0] = np.clip(0.14 + h_dirt * 0.22, 0.08, 0.44)
+    d_alb[..., 1] = np.clip(0.10 + h_dirt * 0.16, 0.05, 0.34)
+    d_alb[..., 2] = np.clip(0.06 + h_dirt * 0.10, 0.03, 0.24)
+    # Scattered small tan pebbles & cedar bark flecks
+    peb = (h_dirt > 0.78).astype(np.float32) * 0.14
+    d_alb[..., 0] += peb; d_alb[..., 1] += peb * 0.85; d_alb[..., 2] += peb * 0.65
+    _save_rgba_png(d_alb, d_alb_p)
+    gx_d = (np.roll(h_dirt, -1, axis=1) - np.roll(h_dirt, 1, axis=1)) * 2.8
+    gy_d = (np.roll(h_dirt, -1, axis=0) - np.roll(h_dirt, 1, axis=0)) * 2.8
+    nz_d = np.sqrt(np.clip(1.0 - gx_d*gx_d - gy_d*gy_d, 0.15, 1.0))
+    d_nor = np.ones((512, 512, 4), dtype=np.float32)
+    d_nor[..., 0] = np.clip(-gx_d * 0.5 + 0.5, 0.0, 1.0)
+    d_nor[..., 1] = np.clip(-gy_d * 0.5 + 0.5, 0.0, 1.0)
+    d_nor[..., 2] = np.clip(nz_d * 0.5 + 0.5, 0.0, 1.0)
+    _save_rgba_png(d_nor, d_nor_p)
+
+    # H. PORTLAND CRAFTSMAN HORIZONTAL BEVEL CLAPBOARD LAP SIDING PBR (512x512 Albedo + Normal!)
+    s_alb_p = OUT_TEX / "siding_lap_albedo.png"
+    s_nor_p = OUT_TEX / "siding_lap_normal.png"
+    yy_l, xx_l = np.mgrid[0:512, 0:512]
+    board_h = 32  # 16 crisp horizontal clapboard courses!
+    by_f = (yy_l % board_h).astype(np.float32) / float(board_h)
+    b_idx = yy_l // board_h
+    b_tone = 0.94 + (((b_idx * 47) % 13) / 12.0) * 0.08
+    grain = _tile_noise(512, 32, rng_np) * 0.05
+    lap_ao = np.clip(by_f * 9.0, 0.48, 1.0)  # Crisp horizontal bevel shadow under each clapboard!
+    val_l = np.clip((0.86 + 0.10 * by_f) * b_tone * lap_ao + grain, 0.35, 1.0)
+    s_alb = np.ones((512, 512, 4), dtype=np.float32)
+    s_alb[..., 0] = val_l; s_alb[..., 1] = val_l; s_alb[..., 2] = val_l
+    _save_rgba_png(s_alb, s_alb_p)
+    s_nor = np.ones((512, 512, 4), dtype=np.float32)
+    ny_l = np.where(by_f < 0.10, -0.78, 0.14).astype(np.float32)
+    nz_l = np.sqrt(np.clip(1.0 - ny_l * ny_l, 0.1, 1.0))
+    s_nor[..., 0] = 0.5; s_nor[..., 1] = ny_l * 0.5 + 0.5; s_nor[..., 2] = nz_l * 0.5 + 0.5
+    _save_rgba_png(s_nor, s_nor_p)
+
+    # I. 3D PNW GRASS BLADE TUFT CARD (512x512 RGBA — lush arching grass blades for planting strips & lawns!)
+    gt_p = OUT_TEX / "grass_tuft_pnw.png"
+    gt = np.zeros((512, 512, 4), dtype=np.float32)
+    for bi in range(44):
+        bx = rng.uniform(48, 464)
+        bh = rng.uniform(190, 420)
+        lean = rng.uniform(-95, 95)
+        bw = rng.uniform(11, 20)
+        g_base = rng.uniform(0.24, 0.42)
+        for seg in range(5):
+            t0, t1 = seg / 5.0, (seg + 1) / 5.0
+            x0 = bx + lean * (t0 * t0)
+            y0 = 508 - bh * t0
+            x1 = bx + lean * (t1 * t1)
+            y1 = 508 - bh * t1
+            shade = 0.58 + 0.62 * t1
+            col_b = (g_base * 0.48 * shade, g_base * 1.12 * shade, g_base * 0.30 * shade, 1.0)
+            _draw_thick_line(gt, x0, y0, x1, y1, bw * (1.0 - 0.72 * t0), col_b)
+    _save_rgba_png(gt, gt_p)
+
+    # J. PBOT PAVEMENT STENCIL ATLAS (1024x1024 RGBA 2x2: Left Arrow | Straight Arrow | Bike+Sharrow | BUS ONLY)
+    st_p = OUT_TEX / "pbot_stencils_atlas.png"
+    st = np.zeros((1024, 1024, 4), dtype=np.float32)
+    WHT = (0.94, 0.94, 0.92, 0.95)
+    # Q0 (Top-Left [0..512, 0..512]): White Left-Turn Arrow!
+    _draw_thick_line(st, 300, 465, 300, 215, 58, WHT)
+    _draw_thick_line(st, 300, 235, 160, 175, 54, WHT)
+    _draw_thick_line(st, 110, 165, 225, 110, 46, WHT)
+    _draw_thick_line(st, 110, 165, 200, 250, 46, WHT)
+    # Q1 (Top-Right [512..1024, 0..512]): White Straight Arrow!
+    _draw_thick_line(st, 768, 465, 768, 145, 58, WHT)
+    _draw_thick_line(st, 768, 70, 660, 215, 52, WHT)
+    _draw_thick_line(st, 768, 70, 876, 215, 52, WHT)
+    # Q2 (Bottom-Left [0..512, 512..1024]): Official Portland PBOT Bicycle + Sharrow Chevron Stencil!
+    # Twin sharrow chevrons above bicycle
+    for cy_c in (570, 635):
+        _draw_thick_line(st, 256, cy_c, 165, cy_c + 48, 22, WHT)
+        _draw_thick_line(st, 256, cy_c, 347, cy_c + 48, 22, WHT)
+    # Crisp bicycle icon (front/rear wheels + diamond frame + rider)
+    yy_b, xx_b = np.mgrid[512:1024, 0:512]
+    for wx, wy in ((256, 760), (256, 935)):
+        # Elongated top-down road-perspective wheels
+        d_w = np.hypot((xx_b - wx) * 2.2, (yy_b - wy) * 0.9)
+        ring_m = (d_w >= 34) & (d_w <= 54)
+        st[512:1024, 0:512][ring_m] = WHT
+    _draw_thick_line(st, 256, 755, 256, 940, 20, WHT)
+    _draw_thick_line(st, 205, 785, 307, 785, 18, WHT)   # handlebars
+    _draw_thick_line(st, 222, 845, 290, 845, 22, WHT)   # rider/seat
+    # Q3 (Bottom-Right [512..1024, 512..1024]): Crisp White "ONLY" Pavement Word!
+    FONT_W = {
+        "O": ["01110","10001","10001","10001","10001","10001","01110"],
+        "N": ["10001","11001","10101","10011","10001","10001","10001"],
+        "L": ["10000","10000","10000","10000","10000","10000","11111"],
+        "Y": ["10001","10001","01010","00100","00100","00100","00100"],
+    }
+    for ci, ch in enumerate("ONLY"):
+        ox = 548 + ci * 112
+        for ry, row in enumerate(FONT_W[ch]):
+            for rx, bit in enumerate(row):
+                if bit == "1":
+                    st[620 + ry*40 : 620 + (ry+1)*40 - 3, ox + rx*18 : ox + (rx+1)*18 - 2] = WHT
+    _save_rgba_png(st, st_p)
+
+    # K. OFFICIAL PORTLAND PBOT SIGN ATLAS (1024x512 RGBA — STOP | SPEED 20 | PED/BIKE | GREEN STREET + TRIMET 75)
+    sg_p = OUT_TEX / "pbot_signs_atlas.png"
+    sg = np.zeros((512, 1024, 4), dtype=np.float32)
+    yy_sg, xx_sg = np.mgrid[0:512, 0:1024]
+    # [0..256, 0..256]: Red Octagonal STOP Sign!
+    dx0, dy0 = np.abs(xx_sg[:256, :256] - 128), np.abs(yy_sg[:256, :256] - 128)
+    oct_d = np.maximum(np.maximum(dx0, dy0), (dx0 + dy0) * 0.7071)
+    sg[:256, :256][oct_d <= 118] = (0.95, 0.95, 0.95, 1.0)
+    sg[:256, :256][oct_d <= 108] = (0.76, 0.04, 0.04, 1.0)
+    # Crisp white "STOP" band
+    sg[106:150, 42:214] = (0.96, 0.96, 0.96, 1.0)
+    sg[114:142, 48:208] = (0.76, 0.04, 0.04, 1.0)
+    for bi in range(4):
+        sg[110:146, 52 + bi*38 : 80 + bi*38] = (0.96, 0.96, 0.96, 1.0)
+    # [256..512, 0..256]: White "SPEED LIMIT 20" Portland Neighborhood Sign!
+    sg[12:244, 290:478] = (0.95, 0.95, 0.94, 1.0)
+    sg[22:234, 300:468] = (0.08, 0.08, 0.09, 1.0)
+    sg[30:226, 308:460] = (0.95, 0.95, 0.94, 1.0)
+    sg[52:74, 328:440] = (0.08, 0.08, 0.09, 1.0)    # SPEED
+    sg[84:102, 338:430] = (0.08, 0.08, 0.09, 1.0)   # LIMIT
+    sg[124:204, 326:376] = (0.08, 0.08, 0.09, 1.0)  # "2"
+    sg[124:204, 392:442] = (0.08, 0.08, 0.09, 1.0)  # "0"
+    sg[140:188, 406:428] = (0.95, 0.95, 0.94, 1.0)
+    # [512..768, 0..256]: Fluorescent Yellow-Green Portland Ped/Bike Crossing Diamond!
+    dx2, dy2 = np.abs(xx_sg[:256, 512:768] - 640), np.abs(yy_sg[:256, 512:768] - 128)
+    dia = dx2 + dy2
+    sg[:256, 512:768][dia <= 116] = (0.76, 0.95, 0.10, 1.0)
+    sg[:256, 512:768][(dia <= 108) & (dia >= 100)] = (0.08, 0.08, 0.09, 1.0)
+    sg[84:174, 622:658] = (0.08, 0.08, 0.09, 1.0)   # Ped silhouette
+    # [768..1024, 0..256]: TriMet Portland Blue/White/Orange Bus Stop Flag!
+    sg[14:242, 816:976] = (0.96, 0.96, 0.96, 1.0)
+    sg[14:110, 816:976] = (0.04, 0.24, 0.56, 1.0)   # TriMet Navy top
+    sg[110:136, 816:976] = (0.96, 0.36, 0.04, 1.0)  # TriMet Orange band
+    sg[154:218, 844:948] = (0.04, 0.24, 0.56, 1.0)  # Route number block
+    # [0..1024, 256..512]: Classic Portland PBOT Green Street-Name Blade!
+    sg[280:488, 24:1000] = (0.94, 0.95, 0.94, 1.0)
+    sg[294:474, 38:986] = (0.03, 0.34, 0.16, 1.0)   # MUTCD Portland Sign Green!
+    for wi in range(12):
+        sg[344:424, 90 + wi*70 : 142 + wi*70] = (0.95, 0.96, 0.95, 1.0)
+    _save_rgba_png(sg, sg_p)
+    print("  Generated Oregon Dirt PBR, Lap Siding PBR, 3D Grass Tuft, PBOT Stencils & Sign Atlas!", flush=True)
+
 
 # =============================================================================
 # 2. BUILD 2 TRUE AAA BRANCHING ALPHA-LEAF-CARD PNW TREES (60 FPS MULTIMESH!)
@@ -721,6 +881,139 @@ def build_razor_smooth_street_props():
     bpy.context.scene.collection.objects.link(ob_h)
     _export_glb([ob_h], OUT_ASSETS / "fire_hydrant_real.glb")
     print(f"  Built razor-smooth fire_hydrant_real.glb ({len(me_h.polygons)} polys, zero decimation artifacts!)", flush=True)
+
+    # 3. 3D PNW GRASS BLADE TUFT (12 tris — lush wind-swaying planting strips, bioswales & residential lawns!)
+    _clear_scene()
+    bm_g = bmesh.new(); uv_g = bm_g.loops.layers.uv.new("UVMap")
+    for k in range(3):
+        ang = k * (math.pi / 3.0)
+        ca, sa = math.cos(ang) * 0.42, math.sin(ang) * 0.42
+        v0 = bm_g.verts.new((-ca, -sa, -0.02)); v1 = bm_g.verts.new((ca, sa, -0.02))
+        v2 = bm_g.verts.new(( ca,  sa,  0.34)); v3 = bm_g.verts.new((-ca, -sa, 0.34))
+        f = bm_g.faces.new((v0, v1, v2, v3)); f.material_index = 0
+        for lp, uvc in zip(f.loops, ((0, 0), (1, 0), (1, 1), (0, 1))):
+            lp[uv_g].uv = uvc
+    me_g = bpy.data.meshes.new("GrassTuft_PNW_Mesh"); bm_g.to_mesh(me_g); bm_g.free()
+    m_gt = _load_image_material("Mat_PNW_GrassTuft", OUT_TEX / "grass_tuft_pnw.png", alpha_clip=True, roughness=0.72)
+    me_g.materials.append(m_gt)
+    ob_g = bpy.data.objects.new("GrassTuft_PNW", me_g); bpy.context.scene.collection.objects.link(ob_g)
+    _export_glb([ob_g], OUT_ASSETS / "grass_tuft_pnw.glb")
+
+    # 4. OFFICIAL PORTLAND PBOT SIGNS (STOP, SPEED 20, PED/BIKE, GREEN STREET BLADE) & TRIMET BUS STOP POLE!
+    def _build_sign_glb(fname, uv_box, w_s, h_s, z_c, pole_h, two_sided=False):
+        _clear_scene()
+        bm_s = bmesh.new(); uv_s = bm_s.loops.layers.uv.new("UVMap")
+        # Galvanized U-channel steel post (Z=0.000 -> pole_h)
+        ret = bmesh.ops.create_cube(bm_s, size=1.0, matrix=Matrix.Translation((0, 0, pole_h * 0.5)) @ Matrix.Diagonal((0.055, 0.055, pole_h, 1.0)))
+        for f in {f for v in ret["verts"] for f in v.link_faces}:
+            f.material_index = 0
+        # Sign blade plate (+Y face!)
+        u0, v0, u1, v1 = uv_box
+        hw, hh = w_s * 0.5, h_s * 0.5
+        for side_y, flip in ((0.035, False), (-0.035, True)) if two_sided else ((0.035, False),):
+            if not flip:
+                vs = [bm_s.verts.new((-hw, side_y, z_c - hh)), bm_s.verts.new((hw, side_y, z_c - hh)),
+                      bm_s.verts.new(( hw, side_y, z_c + hh)), bm_s.verts.new((-hw, side_y, z_c + hh))]
+            else:
+                vs = [bm_s.verts.new(( hw, side_y, z_c - hh)), bm_s.verts.new((-hw, side_y, z_c - hh)),
+                      bm_s.verts.new((-hw, side_y, z_c + hh)), bm_s.verts.new(( hw, side_y, z_c + hh))]
+            f = bm_s.faces.new(vs); f.material_index = 1
+            for lp, uvc in zip(f.loops, ((u0, v0), (u1, v0), (u1, v1), (u0, v1))):
+                lp[uv_s].uv = uvc
+        if not two_sided:
+            # Aluminum backing face
+            vs_b = [bm_s.verts.new(( hw, 0.030, z_c - hh)), bm_s.verts.new((-hw, 0.030, z_c - hh)),
+                    bm_s.verts.new((-hw, 0.030, z_c + hh)), bm_s.verts.new(( hw, 0.030, z_c + hh))]
+            bm_s.faces.new(vs_b).material_index = 0
+        me_s = bpy.data.meshes.new(fname + "_Mesh"); bm_s.to_mesh(me_s); bm_s.free()
+        m_p = bpy.data.materials.new("PBOT_SignPost_Steel"); m_p.use_nodes = True
+        m_p.node_tree.nodes["Principled BSDF"].inputs["Base Color"].default_value = (0.58, 0.60, 0.62, 1.0)
+        m_p.node_tree.nodes["Principled BSDF"].inputs["Metallic"].default_value = 0.78
+        m_p.node_tree.nodes["Principled BSDF"].inputs["Roughness"].default_value = 0.36
+        m_face = _load_image_material("PBOT_SignFace", OUT_TEX / "pbot_signs_atlas.png", alpha_clip=True, roughness=0.30)
+        me_s.materials.append(m_p); me_s.materials.append(m_face)
+        ob_s = bpy.data.objects.new(fname, me_s); bpy.context.scene.collection.objects.link(ob_s)
+        _export_glb([ob_s], OUT_ASSETS / fname)
+
+    # Note: PNG y=0 is TOP, Blender UV v=1 is TOP!
+    _build_sign_glb("pbot_sign_stop.glb",       (0.00, 0.50, 0.25, 1.00), 0.76, 0.76, 2.35, 2.72)
+    _build_sign_glb("pbot_sign_speed20.glb",    (0.25, 0.50, 0.50, 1.00), 0.60, 0.76, 2.30, 2.68)
+    _build_sign_glb("pbot_sign_pedbike.glb",    (0.50, 0.50, 0.75, 1.00), 0.76, 0.76, 2.35, 2.72)
+    _build_sign_glb("trimet_bus_stop_pole.glb", (0.75, 0.50, 1.00, 1.00), 0.44, 0.64, 2.55, 2.95, two_sided=True)
+    _build_sign_glb("pbot_sign_streetname.glb", (0.00, 0.00, 1.00, 0.50), 0.96, 0.24, 3.05, 3.22, two_sided=True)
+
+    # 5. PORTLAND INVERTED-U STAPLE BIKE RACK (Galvanized blue/steel — exact PBOT_Assets/96 coordinates!)
+    _clear_scene()
+    bm_rk = bmesh.new(); uv_rk = bm_rk.loops.layers.uv.new("UVMap")
+    pts_u = [Vector((-0.36, 0, 0.0)), Vector((-0.36, 0, 0.76)), Vector((-0.26, 0, 0.86)),
+             Vector(( 0.26, 0, 0.86)), Vector(( 0.36, 0, 0.76)), Vector(( 0.36, 0, 0.0))]
+    for i in range(len(pts_u) - 1):
+        _add_branch_tube(bm_rk, uv_rk, pts_u[i], pts_u[i+1], 0.026, 0.026, 8, 0, 0.5)
+    me_rk = bpy.data.meshes.new("PBOT_BikeStaple_Mesh"); bm_rk.to_mesh(me_rk); bm_rk.free()
+    m_rk = bpy.data.materials.new("PBOT_BikeStaple_BlueSteel"); m_rk.use_nodes = True
+    m_rk.node_tree.nodes["Principled BSDF"].inputs["Base Color"].default_value = (0.14, 0.34, 0.56, 1.0)
+    m_rk.node_tree.nodes["Principled BSDF"].inputs["Metallic"].default_value = 0.75
+    m_rk.node_tree.nodes["Principled BSDF"].inputs["Roughness"].default_value = 0.32
+    me_rk.materials.append(m_rk)
+    ob_rk = bpy.data.objects.new("PBOT_BikeStaple", me_rk); bpy.context.scene.collection.objects.link(ob_rk)
+    _export_glb([ob_rk], OUT_ASSETS / "pbot_bike_rack_staple.glb")
+
+    # 6. COMPLETE PORTLAND TRAFFIC SIGNAL CANTILEVER POLE + 3-LAMP SIGNAL HEADS (exact PBOT_Assets/199 intersections!)
+    _clear_scene()
+    bm_ts = bmesh.new(); uv_ts = bm_ts.loops.layers.uv.new("UVMap")
+    _add_branch_tube(bm_ts, uv_ts, Vector((0, 0, 0.0)), Vector((0, 0, 7.6)), 0.16, 0.11, 10, 0, 0.3)
+    _add_branch_tube(bm_ts, uv_ts, Vector((0, 0.0, 6.2)), Vector((0, 7.5, 6.45)), 0.11, 0.065, 8, 0, 0.3)
+    for hy_s in (3.2, 6.4):
+        ret_b = bmesh.ops.create_cube(bm_ts, size=1.0, matrix=Matrix.Translation((0, hy_s, 5.75)) @ Matrix.Diagonal((0.36, 0.42, 1.06, 1.0)))
+        for f in {f for v in ret_b["verts"] for f in v.link_faces}: f.material_index = 1
+        # Glowing Red / Amber / Green LED signal lenses!
+        for l_idx, (lz, lmi) in enumerate(((6.08, 2), (5.75, 3), (5.42, 4))):
+            for sx_l in (-0.19, 0.19):
+                ret_l = bmesh.ops.create_cube(bm_ts, size=1.0, matrix=Matrix.Translation((sx_l, hy_s, lz)) @ Matrix.Diagonal((0.04, 0.24, 0.24, 1.0)))
+                for f in {f for v in ret_l["verts"] for f in v.link_faces}: f.material_index = lmi
+    me_ts = bpy.data.meshes.new("PBOT_SignalGantry_Mesh"); bm_ts.to_mesh(me_ts); bm_ts.free()
+    def _mk_sig_mat(nm, col, met=0.0, rgh=0.4, em=0.0):
+        m = bpy.data.materials.new(nm); m.use_nodes = True; b = m.node_tree.nodes["Principled BSDF"]
+        b.inputs["Base Color"].default_value = (*col, 1.0); b.inputs["Metallic"].default_value = met; b.inputs["Roughness"].default_value = rgh
+        if em > 0:
+            b.inputs["Emission Color"].default_value = (*col, 1.0); b.inputs["Emission Strength"].default_value = em
+        return m
+    me_ts.materials.append(_mk_sig_mat("Sig_PoleDarkSteel", (0.16, 0.18, 0.20), 0.78, 0.36))
+    me_ts.materials.append(_mk_sig_mat("Sig_YellowHousing", (0.90, 0.68, 0.04), 0.10, 0.38))
+    me_ts.materials.append(_mk_sig_mat("Sig_RedLens",       (0.95, 0.08, 0.05), 0.0,  0.15, 0.4))
+    me_ts.materials.append(_mk_sig_mat("Sig_AmberLens",     (0.98, 0.62, 0.04), 0.0,  0.15, 0.2))
+    me_ts.materials.append(_mk_sig_mat("Sig_GreenLens",     (0.08, 0.94, 0.42), 0.0,  0.15, 3.8))
+    ob_ts = bpy.data.objects.new("PBOT_SignalGantry", me_ts); bpy.context.scene.collection.objects.link(ob_ts)
+    _export_glb([ob_ts], OUT_ASSETS / "pbot_traffic_signal_gantry.glb")
+
+    # 7. NW NATURAL GAS METER & QUARTER-TURN SHUTOFF VALVE (Firefighter critical utility training prop!)
+    _clear_scene()
+    bm_gm = bmesh.new(); uv_gm = bm_gm.loops.layers.uv.new("UVMap")
+    # Vertical ground riser pipe + yellow quarter-turn gas shutoff valve + gray meter body + building feed pipe!
+    _add_branch_tube(bm_gm, uv_gm, Vector((-0.24, 0.16, 0.0)), Vector((-0.24, 0.16, 0.88)), 0.022, 0.022, 8, 0, 1.0)
+    _add_branch_tube(bm_gm, uv_gm, Vector(( 0.20, 0.16, 0.62)), Vector(( 0.20, 0.00, 0.62)), 0.022, 0.022, 8, 0, 1.0)
+    # High-visibility safety yellow quarter-turn gas shutoff valve cock on riser!
+    ret_v = bmesh.ops.create_cube(bm_gm, size=1.0, matrix=Matrix.Translation((-0.24, 0.19, 0.52)) @ Matrix.Diagonal((0.11, 0.05, 0.04, 1.0)))
+    for f in {f for v in ret_v["verts"] for f in v.link_faces}: f.material_index = 1
+    # Gray aluminum diaphragm gas meter housing + black dial register face
+    ret_m = bmesh.ops.create_cube(bm_gm, size=1.0, matrix=Matrix.Translation((0.0, 0.18, 0.72)) @ Matrix.Diagonal((0.30, 0.20, 0.34, 1.0)))
+    for f in {f for v in ret_m["verts"] for f in v.link_faces}: f.material_index = 0
+    ret_d = bmesh.ops.create_cube(bm_gm, size=1.0, matrix=Matrix.Translation((0.0, 0.285, 0.76)) @ Matrix.Diagonal((0.14, 0.02, 0.09, 1.0)))
+    for f in {f for v in ret_d["verts"] for f in v.link_faces}: f.material_index = 2
+    me_gm = bpy.data.meshes.new("NW_Natural_GasMeter_Mesh"); bm_gm.to_mesh(me_gm); bm_gm.free()
+    m_ggray = bpy.data.materials.new("NWN_MeterGray"); m_ggray.use_nodes = True
+    m_ggray.node_tree.nodes["Principled BSDF"].inputs["Base Color"].default_value = (0.48, 0.52, 0.56, 1.0)
+    m_ggray.node_tree.nodes["Principled BSDF"].inputs["Metallic"].default_value = 0.55
+    m_ggray.node_tree.nodes["Principled BSDF"].inputs["Roughness"].default_value = 0.42
+    m_gshut = bpy.data.materials.new("NWN_ShutoffYellow"); m_gshut.use_nodes = True
+    m_gshut.node_tree.nodes["Principled BSDF"].inputs["Base Color"].default_value = (0.98, 0.76, 0.04, 1.0)
+    m_gshut.node_tree.nodes["Principled BSDF"].inputs["Roughness"].default_value = 0.28
+    m_gdial = bpy.data.materials.new("NWN_DialBlack"); m_gdial.use_nodes = True
+    m_gdial.node_tree.nodes["Principled BSDF"].inputs["Base Color"].default_value = (0.06, 0.07, 0.08, 1.0)
+    me_gm.materials.append(m_ggray); me_gm.materials.append(m_gshut); me_gm.materials.append(m_gdial)
+    ob_gm = bpy.data.objects.new("NW_Natural_GasMeter", me_gm); bpy.context.scene.collection.objects.link(ob_gm)
+    _export_glb([ob_gm], OUT_ASSETS / "utility_gas_meter_nwn.glb")
+    print("  Built grass_tuft_pnw, 5 PBOT signs/TriMet pole, bike rack, traffic signal gantry & NW Natural gas meter!", flush=True)
 
 
 # =============================================================================

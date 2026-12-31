@@ -29,6 +29,7 @@ var hdr_night: Texture2D
 var _cur_hdr_tag: String = ""
 
 var wet_road_materials: Array[StandardMaterial3D] = []
+var wet_terrain_shaders: Array[ShaderMaterial] = []
 var interior_lights: Array[Light3D] = []
 var pooled_streetlights: Array[SpotLight3D] = []
 var pbot_light_positions: Array = []   # [[x, y, z, yaw], ...]
@@ -360,10 +361,12 @@ func apply_all() -> void:
 	# Enable expensive Screen-Space Reflections ONLY when roads are wet in Rain/Fog -> huge FPS boost in Clear weather!
 	env.ssr_enabled = (weather == Weather.RAIN or weather == Weather.HEAVY_FOG)
 
-	# Wet PNW Asphalt Reflections (SSR puddles shine brilliantly in PNW Rain!)
+	# Wet PNW Asphalt & Terrain PBR Reflections (SSR puddles & damp soil shine brilliantly in PNW Rain!)
 	for mat in wet_road_materials:
 		mat.roughness = lerpf(0.76, 0.12, road_wetness)
 		mat.metallic = lerpf(0.02, 0.20, road_wetness)
+	for sh_m in wet_terrain_shaders:
+		sh_m.set_shader_parameter("wetness", road_wetness)
 
 	for il in interior_lights:
 		il.light_energy = lerpf(2.8, 7.8, night_factor)

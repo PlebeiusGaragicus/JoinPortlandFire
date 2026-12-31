@@ -10,6 +10,8 @@ extends CharacterBody3D
 ##       * Double-tap Space/A (or press Tab/RB) again = Cleanly land back on foot onto any street or rooftop!
 
 var world_data: WorldData
+var audio_mgr: SimAudioManager
+var _step_accum: float = 0.0
 
 var is_active: bool = true
 var is_first_person: bool = true
@@ -215,6 +217,7 @@ func _physics_process(delta: float) -> void:
 				set_god_mode(true)
 				global_position.y += 0.65
 				velocity = Vector3(velocity.x, 8.0, velocity.z)
+				if audio_mgr: audio_mgr.play_superman_takeoff()
 				return
 		else:
 			if dt_ms <= 360:
@@ -276,6 +279,7 @@ func _physics_process(delta: float) -> void:
 		velocity.y = -0.25
 		if jump_just_pressed:
 			velocity.y = jump_velocity
+			if audio_mgr: audio_mgr.play_jump()
 
 	move_and_slide()
 
@@ -287,6 +291,13 @@ func _physics_process(delta: float) -> void:
 			velocity.y = maxf(0.0, velocity.y)
 
 	var hspd := Vector2(velocity.x, velocity.z).length()
+	if is_on_floor() and hspd > 0.6:
+		_step_accum += hspd * delta
+		if _step_accum >= 1.65:
+			_step_accum = 0.0
+			if audio_mgr:
+				var on_grass := absf(global_position.x - (-36.03)) > 7.2 and (global_position.x < -42.5 or global_position.z < -18.0 or global_position.z > 16.0)
+				audio_mgr.play_footstep(on_grass)
 	if is_first_person and is_on_floor() and hspd > 0.5:
 		_bob_t += delta * hspd * 2.1
 		head_pivot.position.y = 1.64 + sin(_bob_t) * 0.03

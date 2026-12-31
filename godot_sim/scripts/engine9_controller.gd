@@ -13,6 +13,13 @@ extends CharacterBody3D
 var world_data: WorldData
 var weather_ctrl: WeatherLightingController
 var siren_audio: SirenAudioSynthesizer
+var audio_mgr: SimAudioManager
+var last_throttle: float = 0.0
+var _wiper_l: Node3D
+var _wiper_r: Node3D
+var _wiper_t: float = 0.0
+var _dash_digital_lbl: Label3D
+var _last_bump_ms: int = 0
 
 var is_driven: bool = false
 var is_first_person: bool = true
@@ -121,9 +128,51 @@ func _ready() -> void:
 	_build_cameras()
 	_build_live_mirrors()
 	_build_lights()
+	_build_driver_cab_wipers_and_digital_dash()
 
 	siren_audio = SirenAudioSynthesizer.new()
 	add_child(siren_audio)
+
+
+func _build_driver_cab_wipers_and_digital_dash() -> void:
+	## Driver-Seat Simulator Details (Layer 4 = visible ONLY in 1st-Person Driver Cab!):
+	##   1. Dual Animated Windshield Wipers (sweep automatically in PNW Rain!)
+	##   2. Live 3D Illuminated Digital Speedometer / Gear / Air-Brake PSI Readout on Dash!
+	var wmat := StandardMaterial3D.new()
+	wmat.albedo_color = Color(0.08, 0.09, 0.10)
+	wmat.roughness = 0.35
+	for i in range(2):
+		var pivot := Node3D.new()
+		pivot.position = Vector3(-0.62 if i == 0 else 0.56, 1.54, -4.34)
+		pivot.rotation.z = deg_to_rad(-86.0)
+		visual_pivot.add_child(pivot)
+		var arm := MeshInstance3D.new()
+		var bm := BoxMesh.new(); bm.size = Vector3(0.025, 0.52, 0.02)
+		arm.mesh = bm; arm.position = Vector3(0.0, 0.25, 0.0)
+		arm.layers = 4; arm.material_override = wmat
+		arm.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		pivot.add_child(arm)
+		var blade := MeshInstance3D.new()
+		var blm := BoxMesh.new(); blm.size = Vector3(0.032, 0.44, 0.026)
+		blade.mesh = blm; blade.position = Vector3(0.0, 0.46, 0.0)
+		blade.layers = 4; blade.material_override = wmat
+		blade.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		pivot.add_child(blade)
+		if i == 0: _wiper_l = pivot
+		else: _wiper_r = pivot
+
+	# Crisp live 3D digital dash cluster readout above speedometer!
+	_dash_digital_lbl = Label3D.new()
+	_dash_digital_lbl.text = "00 MPH  |  N  |  120 PSI"
+	_dash_digital_lbl.pixel_size = 0.0018
+	_dash_digital_lbl.font_size = 24
+	_dash_digital_lbl.modulate = Color(0.24, 0.96, 0.62)
+	_dash_digital_lbl.outline_modulate = Color(0.02, 0.04, 0.05)
+	_dash_digital_lbl.outline_size = 4
+	_dash_digital_lbl.layers = 4
+	_dash_digital_lbl.position = Vector3(-0.62, 1.78, -3.93)
+	_dash_digital_lbl.rotation_degrees = Vector3(-16.0, 0.0, 0.0)
+	visual_pivot.add_child(_dash_digital_lbl)
 
 
 func _set_visual_layers(node: Node, mask: int) -> void:
@@ -450,6 +499,29 @@ func _process(delta: float) -> void:
 		if absf(rx) > 0.14 or absf(ry) > 0.14:
 			handle_mouse_look(Vector2(rx * 22.0, ry * 18.0) * delta * 60.0)
 
+	if siren_audio:
+		siren_audio.inside_cab = (is_driven and is_first_person)
+
+	# Animate Dual Windshield Wipers automatically in PNW Rain!
+	var raining := (weather_ctrl != null and weather_ctrl.weather == WeatherLightingController.Weather.RAIN)
+	if _wiper_l and _wiper_r:
+		if raining:
+			_wiper_t += delta * 3.6
+			var ang := sin(_wiper_t) * deg_to_rad(46.0)
+			_wiper_l.rotation.z = ang
+			_wiper_r.rotation.z = ang
+		else:
+			_wiper_l.rotation.z = lerpf(_wiper_l.rotation.z, deg_to_rad(-86.0), delta * 6.0)
+			_wiper_r.rotation.z = lerpf(_wiper_r.rotation.z, deg_to_rad(-86.0), delta * 6.0)
+
+	# Update live 3D digital dash gauge readout!
+	if _dash_digital_lbl and is_driven and is_first_person:
+		var gear_s := "R" if speed_mps < -0.2 else ("D" if speed_mps > 0.2 else "N")
+		_dash_digital_lbl.text = "%02d MPH  |  %s  |  120 PSI" % [int(round(get_speed_mph())), gear_s]
+
+	# Subtle realistic heavy-diesel cab road-feel vibration while rolling!
+	var vib_y := sin(Time.get_ticks_msec() * 0.042) * minf(0.008, absf(speed_mps) * 0.0005)
+	cab_cam_pivot.position.y = 2.06 + vib_y
 	cab_cam_pivot.rotation = Vector3(cab_look_pitch, cab_look_yaw, 0.0)
 	if is_driven and not is_first_person:
 		if absf(speed_mps) > 2.5 and Input.get_mouse_mode() != Input.MOUSE_MODE_VISIBLE:
@@ -481,6 +553,7 @@ func _physics_process(delta: float) -> void:
 
 	throttle = clampf(throttle, -1.0, 1.0)
 	steer_in = clampf(steer_in, -1.0, 1.0)
+	last_throttle = throttle
 
 	var prev_speed := speed_mps
 	if handbrake:
@@ -509,8 +582,12 @@ func _physics_process(delta: float) -> void:
 	move_and_slide()
 
 	if get_slide_collision_count() > 0:
+		var prev_abs := absf(speed_mps)
 		var flat_actual := Vector2(get_real_velocity().x, get_real_velocity().z).length()
 		speed_mps = signf(speed_mps) * minf(absf(speed_mps), flat_actual + 0.4)
+		if audio_mgr and prev_abs > 1.8 and (Time.get_ticks_msec() - _last_bump_ms) > 450:
+			_last_bump_ms = Time.get_ticks_msec()
+			audio_mgr.play_collision_bump(clampf(prev_abs / 14.0, 0.2, 1.0))
 
 	# Smooth exact DEM ground hugging (ZERO tire ground clipping — tires sit at exact Y=0.000!)
 	if world_data:

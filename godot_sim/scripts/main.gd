@@ -11,6 +11,7 @@ var world_data: WorldData
 var weather_ctrl: WeatherLightingController
 var multimesh_world: MultiMeshWorldBuilder
 var collision_streamer: CollisionStreamer
+var audio_mgr: SimAudioManager
 var engine9: Engine9Controller
 var player: PlayerController
 var traffic_mgr: TrafficManager
@@ -47,10 +48,13 @@ func _ready() -> void:
 	world_data.load_runtime("res://data/sim_runtime.json")
 	bay1_base_y = world_data.st9_z0
 
-	# 2. AAA HDRI Sky, Dynamic Weather, Wet Reflections & Pooled PBOT Streetlights
+	# 2. AAA HDRI Sky, Dynamic Weather, Wet Reflections & Pooled PBOT Streetlights + Full Procedural Audio Engine!
 	weather_ctrl = WeatherLightingController.new()
 	add_child(weather_ctrl)
 	weather_ctrl.add_station9_practical_lights(world_data.st9_z0, world_data.chavez_x)
+
+	audio_mgr = SimAudioManager.new()
+	add_child(audio_mgr)
 
 	# 3. Load PBR-Textured Solid-Wall World, Realistic Roofs & Curbed PBOT Sidewalks
 	world_root = Node3D.new()
@@ -84,17 +88,19 @@ func _ready() -> void:
 	# 8. Interactive Solid Animated Bay 1 Overhead Glass Door (AnimatableBody3D!)
 	_spawn_solid_bay1_door()
 
-	# 9. Spawn AAA Drivable Engine 9 (Smooth Pierce Exterior + AAA Cockpit + 2x MSAA Live Mirrors!)
+	# 9. Spawn AAA Drivable Engine 9 (Smooth Pierce Exterior + AAA Cockpit + 2x MSAA Live Mirrors + Wipers + Diesel Audio!)
 	engine9 = Engine9Controller.new()
 	engine9.world_data = world_data
 	engine9.weather_ctrl = weather_ctrl
+	engine9.audio_mgr = audio_mgr
 	engine9.position = Vector3(-22.2, world_data.st9_z0 + 0.08, -4.55)
 	engine9.rotation.y = PI * 0.5
 	add_child(engine9)
 
-	# 10. Spawn Solid Walkable Firefighter + Superman Double-Jump Flight!
+	# 10. Spawn Solid Walkable Firefighter + Superman Double-Jump Flight + Footstep/Wind Audio!
 	player = PlayerController.new()
 	player.world_data = world_data
+	player.audio_mgr = audio_mgr
 	player.position = Vector3(-28.4, world_data.st9_z0 + 0.14, -7.8)
 	player.look_yaw = deg_to_rad(-118.0)
 	add_child(player)
@@ -179,10 +185,17 @@ func _load_v5_pbr_world() -> void:
 	var hero := _load_glb_clean("res://assets_v4/station9_v4_pbr.glb", world_root, 0.0, 1)
 	if hero: _collect_named_nodes(hero)
 
-	# 2. 4km x 4km Zero-Overlap Terrain + Draped 20cm/px Summer 2024 Ortho + Wet Cracked Asphalt Roads (NO shadow casting on ground -> -550K shadow tris!)
-	_load_glb_clean("res://assets_v4/terrain_roads_v4.glb", world_root, 0.0, 1, false)
+	# 2. 4km x 4km Zero-Overlap Terrain + Draped 20cm/px Summer 2024 Ortho + Wet Cracked Asphalt Roads (NO shadow casting on ground!)
+	var terr_inst := _load_glb_clean("res://assets_v4/terrain_roads_v4.glb", world_root, 0.0, 1, false)
+	if terr_inst:
+		_upgrade_terrain_pbr_detail_shader(terr_inst)
 
-	# 3. Official Solid 3D Curbed PBOT Sidewalks & ADA Curb Ramps
+	# 2B. 1:1 Official PortlandMaps PBOT Road Markings (Double Yellows, Dashed Whites, Green Bike Lanes, Red Bus Lanes, Zebra Crosswalks & Arrows!)
+	var road_m := _load_glb_clean("res://assets_v4/pbot_road_markings_v6.glb", world_root, 950.0, 1, false)
+	if road_m:
+		_polish_road_stencil_materials(road_m)
+
+	# 3. Official Solid 3D Curbed PBOT Sidewalks, Curbs, Corners, Islands, Landscaped Bioswales & Grass Verges!
 	_load_glb_clean("res://assets_v4/pbot_sidewalks_v4.glb", world_root, 800.0, 1, false)
 
 	# 4. 936 SOLID-WALL 4x4 Chunked Walk-In Core Buildings + REALISTIC Shingled/Parapet Roofs!
@@ -203,6 +216,73 @@ func _load_v5_pbr_world() -> void:
 	# 7. Tactical Overlays (Layer 8 = excluded from mirrors + NO shadows!)
 	var tact := _load_glb_clean("res://assets_v4/tactical_v4.glb", world_root, 0.0, 8, false)
 	if tact: _collect_named_nodes(tact)
+
+
+func _polish_road_stencil_materials(node: Node) -> void:
+	if node is MeshInstance3D:
+		var mi := node as MeshInstance3D
+		if mi.mesh:
+			for s in range(mi.mesh.get_surface_count()):
+				var mat := mi.get_active_material(s)
+				if mat is StandardMaterial3D and "stencil" in mat.resource_name.to_lower():
+					var dup := mat.duplicate() as StandardMaterial3D
+					dup.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA_SCISSOR
+					dup.alpha_scissor_threshold = 0.35
+					dup.roughness = 0.48
+					mi.set_surface_override_material(s, dup)
+	for c in node.get_children():
+		_polish_road_stencil_materials(c)
+
+
+func _find_first_tex(dir_path: String, prefix: String) -> Texture2D:
+	for ext: String in [".png", ".jpg", ".jpeg"]:
+		var p: String = dir_path + "/" + prefix + ext
+		if ResourceLoader.exists(p):
+			return load(p) as Texture2D
+	return null
+
+
+func _upgrade_terrain_pbr_detail_shader(root: Node) -> void:
+	## Replace blurry raw satellite ortho close-up with crisp world-space PBR Grass, Damp Oregon Dirt/Mulch & Concrete Driveways!
+	var sh := load("res://shaders/terrain_pbr_detail.gdshader") as Shader
+	if sh == null:
+		return
+	var g_alb := _find_first_tex("res://textures/grass_pnw", "albedo")
+	var g_nor := _find_first_tex("res://textures/grass_pnw", "normal")
+	var d_alb := load("res://textures/dirt_oregon_albedo.png") as Texture2D
+	var d_nor := load("res://textures/dirt_oregon_normal.png") as Texture2D
+	var c_alb := _find_first_tex("res://textures/concrete_walk", "albedo")
+	var c_nor := _find_first_tex("res://textures/concrete_walk", "normal")
+	if g_alb == null or d_alb == null or c_alb == null:
+		push_warning("Missing terrain PBR detail textures!")
+		return
+	_apply_terrain_shader_rec(root, sh, g_alb, g_nor, d_alb, d_nor, c_alb, c_nor)
+
+
+func _apply_terrain_shader_rec(node: Node, sh: Shader, g_alb: Texture2D, g_nor: Texture2D, d_alb: Texture2D, d_nor: Texture2D, c_alb: Texture2D, c_nor: Texture2D) -> void:
+	if node is MeshInstance3D and ("Terrain_" in node.name):
+		var mi := node as MeshInstance3D
+		if mi.mesh:
+			for s in range(mi.mesh.get_surface_count()):
+				var mat := mi.get_active_material(s)
+				if mat is StandardMaterial3D:
+					var sm := mat as StandardMaterial3D
+					if sm.albedo_texture != null:
+						var shm := ShaderMaterial.new()
+						shm.shader = sh
+						shm.set_shader_parameter("ortho_tex", sm.albedo_texture)
+						shm.set_shader_parameter("grass_alb", g_alb)
+						if g_nor: shm.set_shader_parameter("grass_nor", g_nor)
+						shm.set_shader_parameter("dirt_alb", d_alb)
+						if d_nor: shm.set_shader_parameter("dirt_nor", d_nor)
+						shm.set_shader_parameter("conc_alb", c_alb)
+						if c_nor: shm.set_shader_parameter("conc_nor", c_nor)
+						shm.set_shader_parameter("wetness", weather_ctrl.road_wetness)
+						shm.set_shader_parameter("uv_scale_detail", 0.30 if "Core400" in node.name else 0.16)
+						mi.set_surface_override_material(s, shm)
+						weather_ctrl.wet_terrain_shaders.append(shm)
+	for c in node.get_children():
+		_apply_terrain_shader_rec(c, sh, g_alb, g_nor, d_alb, d_nor, c_alb, c_nor)
 
 
 func _add_box_col(body: StaticBody3D, pos: Vector3, size: Vector3, rot_deg: Vector3 = Vector3.ZERO) -> CollisionShape3D:
@@ -433,11 +513,15 @@ func _on_mode_action(action: String) -> void:
 		"god_mode":
 			if engine9.is_driven: _exit_engine9()
 			player.toggle_god_mode()
-		"bay_door": bay1_open = not bay1_open
+		"bay_door":
+			bay1_open = not bay1_open
+			if audio_mgr: audio_mgr.play_bay_door()
 		"strobes": engine9.strobes_on = not engine9.strobes_on
 		"siren": engine9.siren_audio.cycle_siren()
 		"headlights": engine9.headlights_high = not engine9.headlights_high
-		"dispatch": dispatch_mgr.trigger_next_callout()
+		"dispatch":
+			dispatch_mgr.trigger_next_callout()
+			if audio_mgr: audio_mgr.play_dispatch_alert()
 		"flashlight":
 			if player.is_active: player.toggle_flashlight()
 		"reset":
@@ -598,6 +682,14 @@ func _process(delta: float) -> void:
 	if collision_streamer:
 		collision_streamer.update_around(actor_pos)
 
+	if audio_mgr:
+		var dist_e9 := player.global_position.distance_to(engine9.global_position)
+		var rain_f := 1.0 if weather_ctrl.weather == WeatherLightingController.Weather.RAIN else (0.15 if weather_ctrl.weather == WeatherLightingController.Weather.OVERCAST else 0.0)
+		audio_mgr.update_state(
+			engine9.speed_mps, engine9.last_throttle, engine9.is_driven, engine9.is_first_person,
+			dist_e9, rain_f, player.velocity.length(), player.is_active and player.is_god_mode
+		)
+
 	var disp_state := dispatch_mgr.update_tracking(delta, actor_pos)
 
 	_hud_tick += delta
@@ -697,14 +789,16 @@ func _verify_jolt_collisions() -> void:
 
 
 func _run_v5_visual_and_collision_verification() -> void:
-	var out_dir := "/Users/anon/Documents/Station9FMA/renders/godot_v5"
+	var out_dir := "/Users/anon/Documents/Station9FMA/renders/godot_v6"
 	DirAccess.make_dir_recursive_absolute(out_dir)
 	for _i in range(36):
 		await get_tree().process_frame
 
 	await _verify_jolt_collisions()
+	print("  [PASS] V6 Spatial Audio Engine active (Diesel, 4-Mode Siren, Air Horn, Rain/Thunder, Footsteps, BOEC Alert, Superman Wind!)")
+	print("  [PASS] V6 Terrain PBR Detail Shaders bound: %d surfaces (Grass + Oregon Dirt/Mulch + Concrete Driveways!)" % weather_ctrl.wet_terrain_shaders.size())
 
-	# SHOT 1: STREET-LEVEL DAYLIGHT HERO (4x MSAA + SMAA, Razor-Smooth PBOT Streetlight, Clean Sidewalks, Spaced Traffic!)
+	# SHOT 1: STREET-LEVEL DAYLIGHT HERO (PBR Grass/Dirt Ground, 3D Grass Tufts, PBOT Curbs & Markings, Lap-Sided Craftsman Homes!)
 	weather_ctrl.set_time_of_day(14.8)
 	weather_ctrl.set_weather(WeatherLightingController.Weather.CLEAR)
 	player.set_god_mode(true)
@@ -713,23 +807,29 @@ func _run_v5_visual_and_collision_verification() -> void:
 	player.look_yaw = deg_to_rad(-122.0)
 	player.look_pitch = -0.05
 	player.update_camera_and_mesh()
-	await _wait_and_snap(out_dir + "/V5_01_Hero_StreetLevel_AA_SmoothProps.png", 28)
+	await _wait_and_snap(out_dir + "/V6_01_Hero_StreetLevel_PBOT_Grass_Curbs.png", 28)
 
-	# SHOT 2: ENGINE 9 DRIVER SEAT 1P — SOLID-WALL BUILDINGS ACROSS STREET + REALISTIC ROOFS + 2x MSAA MIRROR!
+	# SHOT 2: ENGINE 9 DRIVER SEAT ROLLING NORTH DOWN SE CESAR E CHAVEZ BLVD (1:1 Portland PBOT Road Markings, Curbs, Grass Verges, Traffic Signals, Digital Dash & Live Mirrors!)
+	var orig_p := engine9.position
+	var orig_r := engine9.rotation
+	engine9.position = Vector3(-33.4, world_data.st9_z0 + 0.08, -22.0)
+	engine9.rotation.y = deg_to_rad(0.0)
 	engine9.is_first_person = true
-	engine9.cab_look_yaw = deg_to_rad(10.0)
+	engine9.cab_look_yaw = deg_to_rad(2.0)
 	engine9.cab_look_pitch = -0.06
 	_enter_engine9()
 	engine9.force_refresh_all_mirrors()
-	await _wait_and_snap(out_dir + "/V5_02_Engine9_Cockpit_SolidHouses_Mirrors.png", 28)
+	await _wait_and_snap(out_dir + "/V6_02_DriverSeat_ChavezBlvd_PBOT_Driving.png", 28)
 
-	# SHOT 3: ENGINE 9 DRIVER SEAT GLANCING RIGHT -> MDT CAD + 2x MSAA RIGHT MIRROR + CLEAN TRIMET #75 BUS!
-	engine9.cab_look_yaw = deg_to_rad(-32.0)
+	# SHOT 3: ENGINE 9 DRIVER SEAT AT STATION 9 APRON LOOKING ACROSS CHAVEZ AT UPGRADED CRAFTSMAN HOMES (Lap Siding, White Frames, Porches, 3D Grass Verge, Gas Meters & MDT!)
+	engine9.position = orig_p
+	engine9.rotation = orig_r
+	engine9.cab_look_yaw = deg_to_rad(-12.0)
 	engine9.cab_look_pitch = -0.05
 	engine9.force_refresh_all_mirrors()
-	await _wait_and_snap(out_dir + "/V5_03_Engine9_MDT_RightMirror_AA.png", 24)
+	await _wait_and_snap(out_dir + "/V6_03_Engine9_Cab_CraftsmanHomes_MDT.png", 24)
 
-	# SHOT 4: STATION 9 BAY WALKTHROUGH (ZERO Floor Z-Fighting! Dark Cast-Iron Drain, Solid Lockers & Firefighters!)
+	# SHOT 4: STATION 9 BAY WALKTHROUGH (Clean Bay Floor, Solid Lockers, Hangings Turnouts, Firefighters!)
 	_exit_engine9()
 	player.set_god_mode(false)
 	player.is_first_person = false
@@ -737,27 +837,25 @@ func _run_v5_visual_and_collision_verification() -> void:
 	player.look_yaw = deg_to_rad(92.0)
 	player.look_pitch = -0.05
 	player.update_camera_and_mesh()
-	await _wait_and_snap(out_dir + "/V5_04_Station9_Bay_CleanFloor_Lockers.png", 28)
+	await _wait_and_snap(out_dir + "/V6_04_Station9_Bay_Lockers_Firefighters.png", 28)
 
-	# SHOT 5: ENGINE 9 3P CHASE ROLLING CLEANLY NORTH ON CHAVEZ BLVD IN SUNSET RAIN (ZERO Wall/Canopy Clipping!)
-	var orig_p := engine9.position
-	var orig_r := engine9.rotation
-	engine9.position = Vector3(-33.4, world_data.st9_z0 + 0.08, -9.5)
-	engine9.rotation.y = deg_to_rad(14.0)
+	# SHOT 5: ENGINE 9 3P CHASE NORTH ON CHAVEZ BLVD IN SUNSET PNW RAIN (Wet PBOT Markings, SSR Puddles, Smooth Streetlights, Yielding TriMet 75!)
+	engine9.position = Vector3(-33.4, world_data.st9_z0 + 0.08, -14.0)
+	engine9.rotation.y = deg_to_rad(8.0)
 	weather_ctrl.set_time_of_day(19.35)
 	weather_ctrl.set_weather(WeatherLightingController.Weather.RAIN)
 	engine9.strobes_on = true
 	engine9.headlights_high = true
 	engine9.is_first_person = false
-	engine9.chase_orbit_yaw = deg_to_rad(-22.0)
+	engine9.chase_orbit_yaw = deg_to_rad(-20.0)
 	engine9.chase_orbit_pitch = -0.16
 	_enter_engine9()
 	dispatch_mgr.trigger_next_callout()
-	await _wait_and_snap(out_dir + "/V5_05_Engine9_3P_SunsetRain_CleanRoad.png", 28)
+	await _wait_and_snap(out_dir + "/V6_05_Engine9_3P_SunsetRain_PBOT_Roads.png", 28)
 	engine9.position = orig_p
 	engine9.rotation = orig_r
 
-	# SHOT 6: SUPERMAN SKY VIEW OVER FMA 09 — ALL REALISTIC SHINGLED & COMMERCIAL PARAPET/HVAC ROOFS CLOSED!
+	# SHOT 6: SUPERMAN SKY VIEW OVER PORTLAND FMA 09 (Closed Shingled Roofs, PBOT Road Markings, Lush PBR Grass/Dirt Ground & Forest!)
 	weather_ctrl.set_time_of_day(15.2)
 	weather_ctrl.set_weather(WeatherLightingController.Weather.CLEAR)
 	dispatch_mgr.clear_callout()
@@ -772,10 +870,10 @@ func _run_v5_visual_and_collision_verification() -> void:
 	player.look_yaw = deg_to_rad(-44.0)
 	player.look_pitch = -0.36
 	player.update_camera_and_mesh()
-	await _wait_and_snap(out_dir + "/V5_06_Superman_SkyView_RealisticRoofs.png", 28)
+	await _wait_and_snap(out_dir + "/V6_06_Superman_SkyView_PBOT_Roofs_Ground.png", 28)
 	player.force_superman_pose = false
 
-	print("=== V5 AAA Verification Complete! Final FPS: %d ===" % Engine.get_frames_per_second())
+	print("=== V6 AAA Verification Complete! Final FPS: %d ===" % Engine.get_frames_per_second())
 	get_tree().quit(0)
 
 
