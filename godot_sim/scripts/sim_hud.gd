@@ -164,7 +164,7 @@ func _build_controls_drawer() -> void:
 	vb.add_child(g1)
 	_add_btn(g1, "Drive Engine 9 (F)", func(): mode_action.emit("drive_toggle"))
 	_add_btn(g1, "1P / 3P View (V)", func(): mode_action.emit("perspective"))
-	_add_btn(g1, "God Mode Fly (Tab)", func(): mode_action.emit("god_mode"))
+	_add_btn(g1, "Superman Fly (2xSpace)", func(): mode_action.emit("god_mode"))
 	_add_btn(g1, "Bay 1 Door (G)", func(): mode_action.emit("bay_door"))
 	_add_btn(g1, "Strobes (L)", func(): mode_action.emit("strobes"))
 	_add_btn(g1, "Siren (H)", func(): mode_action.emit("siren"))
@@ -237,14 +237,14 @@ func _build_controls_drawer() -> void:
 	# 5. Architectural Cutaways & Firefighter Tactical GIS Layers!
 	_add_section_header(vb, "CUTAWAYS & TACTICAL GIS")
 	var layers := [
-		["st9_roof", "Station 9 Roof", true],
+		["st9_roof", "Station 9 Roof (Solid)", true],
 		["st9_f2", "Station 9 Floor 2", true],
-		["bldg_roofs", "All Building Roofs (15,120)", true],
-		["hydrants", "641 Fire Hydrants", false],
+		["bldg_roofs", "All Building Roofs (27,700)", true],
+		["hydrants", "320 Curb Fire Hydrants", true],
 		["water_mains", "10,290 Water Bureau Mains", false],
 		["fma_bounds", "FMA 09 Boundary & Blocks", true],
 		["isochrones", "NFPA 1710 Isochrones", false],
-		["trees", "21,394 Urban Forest Trees", true],
+		["trees", "Urban Forest Canopy", true],
 	]
 	for item in layers:
 		var cb := CheckBox.new()
@@ -292,7 +292,7 @@ func update_hud(info: Dictionary) -> void:
 	txt += "LOC: [b]%s[/b]\n" % street
 	txt += "BOEC BLOCK: [color=#ffd04d][b]%s[/b][/color]  |  HYDRANT: [color=#4df29c][b]%.0f ft (%.0fm)[/b][/color]\n" % [block, hyd_ft, hyd_m]
 	txt += "TIME: [b]%s[/b] (%s)  |  SIREN: [b]%s[/b]" % [tod_s, wx_s, siren_s]
-	if "GOD" in mode_str:
+	if "SUPERMAN" in mode_str or "GOD" in mode_str:
 		txt += "  |  FLY: %.0f m/s" % fly_spd
 	telemetry_label.text = txt
 

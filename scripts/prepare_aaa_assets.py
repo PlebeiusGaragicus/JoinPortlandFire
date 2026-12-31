@@ -375,6 +375,51 @@ def generate_custom_aaa_textures():
     _save_rgba_png(img_l, led_path)
     print(f"  Generated {led_path.name}", flush=True)
 
+    # F. REALISTIC PORTLAND ARCHITECTURAL ASPHALT COMPOSITION SHINGLES (1024x1024 Albedo + Normal + Roughness!)
+    sh_alb_p = OUT_TEX / "roof_shingles_arch_albedo.png"
+    sh_nor_p = OUT_TEX / "roof_shingles_arch_normal.png"
+    sh_rgh_p = OUT_TEX / "roof_shingles_arch_rough.png"
+    rng_np = np.random.default_rng(97214)
+    H, W = 1024, 1024
+    yy_s, xx_s = np.mgrid[0:H, 0:W]
+    row_h = 64
+    tab_w = 128
+    row_idx = yy_s // row_h
+    row_y = (yy_s % row_h).astype(np.float32) / float(row_h)
+    x_off = (row_idx % 2) * (tab_w // 2) + ((row_idx * 37) % 41)
+    col_idx = ((xx_s + x_off) // tab_w)
+    col_x = ((xx_s + x_off) % tab_w).astype(np.float32) / float(tab_w)
+    # Per-tab slight architectural slate/granule tone variation
+    tab_hash = ((row_idx * 73856093) ^ (col_idx * 19349663)) & 255
+    tab_var = 0.84 + (tab_hash.astype(np.float32) / 255.0) * 0.30
+    # Fine asphalt mineral granule noise
+    gran = rng_np.normal(0.0, 0.045, (H, W)).astype(np.float32)
+    # Crisp horizontal course overlap shadow (dark line at bottom of each shingle row) & vertical tab slot
+    h_shadow = np.clip(row_y * 7.5, 0.38, 1.0)
+    v_slot = np.where((col_x < 0.03) | (col_x > 0.97), 0.52, 1.0).astype(np.float32)
+    # Subtle dimensional double-layer architectural shadow on alternate tabs
+    dim_layer = np.where((tab_hash % 3) == 0, 0.90, 1.04).astype(np.float32)
+    val = np.clip(0.36 * tab_var * h_shadow * v_slot * dim_layer + gran, 0.08, 0.72)
+    alb = np.ones((H, W, 4), dtype=np.float32)
+    alb[..., 0] = val * 0.96
+    alb[..., 1] = val * 0.98
+    alb[..., 2] = val * 1.03
+    _save_rgba_png(alb, sh_alb_p)
+    # Matching tangent-space OpenGL normal map (crisp horizontal shingle step + vertical tab grooves + fine grit!)
+    nor = np.ones((H, W, 4), dtype=np.float32)
+    nx_m = np.where(col_x < 0.03, -0.35, np.where(col_x > 0.97, 0.35, 0.0)).astype(np.float32) + rng_np.normal(0.0, 0.06, (H, W)).astype(np.float32)
+    ny_m = np.where(row_y < 0.12, -0.58, 0.06).astype(np.float32) + rng_np.normal(0.0, 0.06, (H, W)).astype(np.float32)
+    nz_m = np.sqrt(np.clip(1.0 - nx_m * nx_m - ny_m * ny_m, 0.1, 1.0))
+    nor[..., 0] = nx_m * 0.5 + 0.5
+    nor[..., 1] = ny_m * 0.5 + 0.5
+    nor[..., 2] = nz_m * 0.5 + 0.5
+    _save_rgba_png(nor, sh_nor_p)
+    rgh = np.ones((H, W, 4), dtype=np.float32)
+    rv = np.clip(0.86 + rng_np.normal(0.0, 0.04, (H, W)).astype(np.float32), 0.72, 0.98)
+    rgh[..., 0] = rv; rgh[..., 1] = rv; rgh[..., 2] = rv
+    _save_rgba_png(rgh, sh_rgh_p)
+    print("  Generated 1024px Architectural Asphalt Shingle PBR set (albedo + normal + roughness)!", flush=True)
+
 
 # =============================================================================
 # 2. BUILD 2 TRUE AAA BRANCHING ALPHA-LEAF-CARD PNW TREES (60 FPS MULTIMESH!)
@@ -541,6 +586,142 @@ def build_aaa_pnw_trees():
     _export_glb([ob], OUT_ASSETS / "tree_pnw_maple_oak.glb")
     print(f"  Built tree_pnw_maple_oak.glb ({len(me.polygons)} polys, {(OUT_ASSETS / 'tree_pnw_maple_oak.glb').stat().st_size/1e6:.2f} MB)", flush=True)
 
+    # --- C. ULTRA-LIGHT 26-TRI DISTANT LOD TREES (360m-1800m: lush Mt. Tabor & Laurelhurst canopy at 60 FPS!) ---
+    for lod_name, h_tot, rad_w, z_base, tex_p, is_con in (
+        ("tree_pnw_douglas_fir_lod.glb", 14.0, 2.7, 2.2, OUT_TEX / "douglas_fir_bough.png", True),
+        ("tree_pnw_maple_oak_lod.glb",   11.0, 3.6, 2.8, OUT_TEX / "bigleaf_maple_branch.png", False),
+    ):
+        _clear_scene()
+        bm_l = bmesh.new()
+        uv_l = bm_l.loops.layers.uv.new("UVMap")
+        _add_branch_tube(bm_l, uv_l, Vector((0, 0, 0)), Vector((0, 0, h_tot * 0.65)), 0.30, 0.08, 5, 0, 0.35)
+        # 3 intersecting vertical volumetric foliage planes (60° spacing) + 1 top cap plane -> full 360° & aerial silhouette!
+        for k in range(3):
+            ang = k * (math.pi / 3.0)
+            ca, sa = math.cos(ang), math.sin(ang)
+            w_bot = rad_w
+            w_top = rad_w * (0.18 if is_con else 0.78)
+            v0 = bm_l.verts.new((-ca * w_bot, -sa * w_bot, z_base))
+            v1 = bm_l.verts.new(( ca * w_bot,  sa * w_bot, z_base))
+            v2 = bm_l.verts.new(( ca * w_top,  sa * w_top, h_tot))
+            v3 = bm_l.verts.new((-ca * w_top, -sa * w_top, h_tot))
+            f = bm_l.faces.new((v0, v1, v2, v3))
+            f.material_index = 1
+            for lp, uvc in zip(f.loops, ((0, 0), (1, 0), (1, 1), (0, 1))):
+                lp[uv_l].uv = uvc
+        # Horizontal crown plane so trees look lush & solid from Superman sky view!
+        zc = h_tot * (0.62 if is_con else 0.74)
+        wc = rad_w * (0.68 if is_con else 0.92)
+        hvs = [bm_l.verts.new((-wc, -wc, zc)), bm_l.verts.new((wc, -wc, zc)),
+               bm_l.verts.new((wc, wc, zc)), bm_l.verts.new((-wc, wc, zc))]
+        fh = bm_l.faces.new(hvs); fh.material_index = 1
+        for lp, uvc in zip(fh.loops, ((0, 0), (1, 0), (1, 1), (0, 1))):
+            lp[uv_l].uv = uvc
+        me_l = bpy.data.meshes.new(lod_name.replace(".glb", "_Mesh"))
+        bm_l.to_mesh(me_l); bm_l.free()
+        mb_l = _load_image_material("Mat_LOD_Bark", bark_alb, None, None, roughness=0.92)
+        mf_l = _load_image_material("Mat_LOD_Foliage_" + ("Fir" if is_con else "Maple"), tex_p, alpha_clip=True, roughness=0.65)
+        me_l.materials.append(mb_l); me_l.materials.append(mf_l)
+        ob_l = bpy.data.objects.new(lod_name.replace(".glb", ""), me_l)
+        bpy.context.scene.collection.objects.link(ob_l)
+        _export_glb([ob_l], OUT_ASSETS / lod_name)
+        print(f"  Built {lod_name:30s} ({len(me_l.polygons)} polys — 30x faster distant LOD!)", flush=True)
+
+
+def build_razor_smooth_street_props():
+    """
+    Build razor-smooth, architecturally authentic Portland PBOT Cobra-Head LED Streetlight (~320 tris)
+    and Portland Water Bureau Mueller Super Centurion Fire Hydrant (~420 tris) with ZERO jagged decimation!
+    """
+    print("\n=== 2B. Building Razor-Smooth Procedural Portland PBOT Streetlight & Water Bureau Hydrant ===", flush=True)
+
+    # 1. PORTLAND PBOT COBRA-HEAD LED STREETLIGHT (8.40m tall, smooth tapered steel pole + upswept mast arm + LED head!)
+    _clear_scene()
+    bm = bmesh.new()
+    uv = bm.loops.layers.uv.new("UVMap")
+    # Bolted octagonal concrete base + steel flange (Z=0.000 -> 0.42m)
+    bmesh.ops.create_cone(bm, cap_ends=True, cap_tris=False, segments=12, radius1=0.22, radius2=0.19, depth=0.36,
+                          matrix=Matrix.Translation((0, 0, 0.18)))
+    for f in bm.faces:
+        f.material_index = 2; f.smooth = False
+    # Smooth 12-sided tapered galvanized steel pole (Z=0.34 -> 8.15m)
+    prev_n = len(bm.faces)
+    _add_branch_tube(bm, uv, Vector((0, 0, 0.34)), Vector((0, 0, 8.18)), 0.115, 0.068, 12, 0, v_scale=0.25)
+    # Graceful curved upswept mast arm overhanging roadway (+Y direction, Z=7.60 -> 8.38m, Y=0.0 -> 2.15m!)
+    arm_pts = [
+        (Vector((0, 0.06, 7.62)), 0.058),
+        (Vector((0, 0.65, 8.02)), 0.048),
+        (Vector((0, 1.38, 8.28)), 0.040),
+        (Vector((0, 2.08, 8.36)), 0.034),
+    ]
+    for i in range(len(arm_pts) - 1):
+        _add_branch_tube(bm, uv, arm_pts[i][0], arm_pts[i+1][0], arm_pts[i][1], arm_pts[i+1][1], 10, 0, v_scale=0.4)
+    # Sleek modern die-cast aluminum LED cobra-head luminaire housing
+    ret = bmesh.ops.create_cube(bm, size=1.0, matrix=Matrix.Translation((0, 2.34, 8.36)) @ Matrix.Diagonal((0.30, 0.64, 0.11, 1.0)))
+    for f in {f for v in ret["verts"] for f in v.link_faces}:
+        f.material_index = 0; f.smooth = False
+    # Glowing 4000K warm-white LED diffuser lens on underside of cobra head
+    ret_l = bmesh.ops.create_cube(bm, size=1.0, matrix=Matrix.Translation((0, 2.36, 8.298)) @ Matrix.Diagonal((0.22, 0.44, 0.02, 1.0)))
+    for f in {f for v in ret_l["verts"] for f in v.link_faces}:
+        f.material_index = 1; f.smooth = False
+    bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+    me = bpy.data.meshes.new("PBOT_Streetlight_LED_Mesh")
+    bm.to_mesh(me); bm.free()
+    m_steel = bpy.data.materials.new("PBOT_GalvanizedSteel"); m_steel.use_nodes = True
+    bsdf = m_steel.node_tree.nodes["Principled BSDF"]
+    bsdf.inputs["Base Color"].default_value = (0.34, 0.37, 0.40, 1.0)
+    bsdf.inputs["Metallic"].default_value = 0.78; bsdf.inputs["Roughness"].default_value = 0.34
+    m_led = bpy.data.materials.new("PBOT_LED_Lens"); m_led.use_nodes = True
+    bsdf2 = m_led.node_tree.nodes["Principled BSDF"]
+    bsdf2.inputs["Base Color"].default_value = (1.0, 0.94, 0.82, 1.0)
+    bsdf2.inputs["Emission Color"].default_value = (1.0, 0.90, 0.72, 1.0)
+    bsdf2.inputs["Emission Strength"].default_value = 2.4; bsdf2.inputs["Roughness"].default_value = 0.15
+    m_conc = bpy.data.materials.new("PBOT_ConcretePedestal"); m_conc.use_nodes = True
+    m_conc.node_tree.nodes["Principled BSDF"].inputs["Base Color"].default_value = (0.62, 0.61, 0.59, 1.0)
+    m_conc.node_tree.nodes["Principled BSDF"].inputs["Roughness"].default_value = 0.88
+    me.materials.append(m_steel); me.materials.append(m_led); me.materials.append(m_conc)
+    ob = bpy.data.objects.new("PBOT_Streetlight_LED_Smooth", me)
+    bpy.context.scene.collection.objects.link(ob)
+    _export_glb([ob], OUT_ASSETS / "pbot_streetlight_led.glb")
+    print(f"  Built razor-smooth pbot_streetlight_led.glb ({len(me.polygons)} polys, zero decimation artifacts!)", flush=True)
+
+    # 2. PORTLAND WATER BUREAU MUELLER SUPER CENTURION FIRE HYDRANT (0.90m tall, smooth red/chrome cast iron!)
+    _clear_scene()
+    bm = bmesh.new()
+    def add_cyl(pos, r1, r2, h, segs, mi, rot_m=Matrix.Identity(4), smooth=True):
+        ret = bmesh.ops.create_cone(bm, cap_ends=True, cap_tris=False, segments=segs, radius1=r1, radius2=r2, depth=h,
+                                    matrix=Matrix.Translation(pos) @ rot_m)
+        for f in {f for v in ret["verts"] for f in v.link_faces}:
+            f.material_index = mi; f.smooth = smooth
+    # Base flange + main hydrant barrel + collar + domed bonnet + pentagon operating nut
+    add_cyl((0, 0, 0.04),  0.19, 0.18, 0.08, 12, 0, smooth=False)
+    add_cyl((0, 0, 0.38),  0.135, 0.125, 0.62, 14, 0, smooth=True)
+    add_cyl((0, 0, 0.70),  0.155, 0.155, 0.06, 14, 1, smooth=True)   # silver bonnet flange (Portland Water Bureau!)
+    add_cyl((0, 0, 0.79),  0.135, 0.065, 0.13, 14, 1, smooth=True)   # domed silver bonnet
+    add_cyl((0, 0, 0.875), 0.032, 0.028, 0.06, 5,  1, smooth=False)  # pentagon operating nut
+    # Front 4.5" Steamer Nozzle (+Y) & Twin 2.5" Side Hose Nozzles (±X) with hex brass/silver caps!
+    add_cyl((0, 0.14, 0.46), 0.072, 0.072, 0.12, 12, 1, Matrix.Rotation(math.pi * 0.5, 4, "X"), smooth=True)
+    add_cyl((0, 0.21, 0.46), 0.078, 0.078, 0.04, 6,  1, Matrix.Rotation(math.pi * 0.5, 4, "X"), smooth=False)
+    for sx in (-1.0, 1.0):
+        add_cyl((sx * 0.135, 0, 0.52), 0.048, 0.048, 0.11, 10, 1, Matrix.Rotation(math.pi * 0.5, 4, "Y"), smooth=True)
+        add_cyl((sx * 0.195, 0, 0.52), 0.054, 0.054, 0.035, 6, 1, Matrix.Rotation(math.pi * 0.5, 4, "Y"), smooth=False)
+    bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+    me_h = bpy.data.meshes.new("Portland_FireHydrant_Mesh")
+    bm.to_mesh(me_h); bm.free()
+    m_hred = bpy.data.materials.new("Hydrant_FireRed"); m_hred.use_nodes = True
+    b_r = m_hred.node_tree.nodes["Principled BSDF"]
+    b_r.inputs["Base Color"].default_value = (0.72, 0.06, 0.04, 1.0)
+    b_r.inputs["Metallic"].default_value = 0.25; b_r.inputs["Roughness"].default_value = 0.34
+    m_hsil = bpy.data.materials.new("Hydrant_ChromeSilver"); m_hsil.use_nodes = True
+    b_s = m_hsil.node_tree.nodes["Principled BSDF"]
+    b_s.inputs["Base Color"].default_value = (0.82, 0.84, 0.86, 1.0)
+    b_s.inputs["Metallic"].default_value = 0.82; b_s.inputs["Roughness"].default_value = 0.26
+    me_h.materials.append(m_hred); me_h.materials.append(m_hsil)
+    ob_h = bpy.data.objects.new("Portland_FireHydrant_Smooth", me_h)
+    bpy.context.scene.collection.objects.link(ob_h)
+    _export_glb([ob_h], OUT_ASSETS / "fire_hydrant_real.glb")
+    print(f"  Built razor-smooth fire_hydrant_real.glb ({len(me_h.polygons)} polys, zero decimation artifacts!)", flush=True)
+
 
 # =============================================================================
 # 3. NORMALIZE ALL CURATED CC0 20K-TRI .GLB MODELS TO EXACT METERS + ZERO CLIPPING!
@@ -572,18 +753,33 @@ def _import_normalize_export(src_glb: Path, dst_glb: Path, target_dim: float, di
         o.matrix_world = Matrix.Identity(4)
         o.data.transform(mw)
 
-    # Smart UV-preserving Decimate for locked 60 FPS MultiMesh / Traffic rendering!
+    # Clean welded vertices + smooth shading + Seam/UV-delimited Decimate (ZERO jagged jigsaw tearing!)
+    for o in meshes:
+        bm_c = bmesh.new()
+        bm_c.from_mesh(o.data)
+        bmesh.ops.remove_doubles(bm_c, verts=bm_c.verts, dist=0.0005)
+        bmesh.ops.recalc_face_normals(bm_c, faces=bm_c.faces)
+        for f in bm_c.faces:
+            f.smooth = True
+        bm_c.to_mesh(o.data)
+        bm_c.free()
+        o.data.update()
+
     if max_tris > 0:
         tot_tris = sum(len(o.data.polygons) for o in meshes)
         if tot_tris > max_tris:
-            ratio = max(0.04, min(0.95, float(max_tris) / float(tot_tris)))
+            ratio = max(0.22, min(0.95, float(max_tris) / float(tot_tris)))
             for o in meshes:
                 mod = o.modifiers.new(name="Decimate_60FPS", type="DECIMATE")
                 mod.decimate_type = "COLLAPSE"
                 mod.ratio = ratio
+                mod.delimit = {"UV", "SEAM"}
                 mod.use_collapse_triangulate = True
                 bpy.context.view_layer.objects.active = o
                 bpy.ops.object.modifier_apply(modifier=mod.name)
+                if len(o.data.polygons) > 0:
+                    o.data.polygons.foreach_set("use_smooth", [True] * len(o.data.polygons))
+                o.data.update()
 
     # Rotate around Z if needed so front faces Blender +Y (= Godot -Z!)
     if abs(rot_z_deg) > 0.01:
@@ -645,8 +841,8 @@ def _import_normalize_export(src_glb: Path, dst_glb: Path, target_dim: float, di
         new_sy = sy * scale
         new_sx = sx * scale
         new_sz = sz * scale
-        # Glowing LED header plaque on front windshield brow (+Y front! Correct left-to-right winding!)
-        y_f = new_sy * 0.495
+        # Glowing LED header plaque on front windshield brow (+Y front! Clean dark frame + zero Z-fighting!)
+        y_f = new_sy * 0.506
         z_h0, z_h1 = new_sz * 0.80, new_sz * 0.90
         hx = new_sx * 0.36
         v0 = bm_t.verts.new(( hx, y_f, z_h0)); v1 = bm_t.verts.new((-hx, y_f, z_h0))
@@ -655,13 +851,13 @@ def _import_normalize_export(src_glb: Path, dst_glb: Path, target_dim: float, di
         f.material_index = 0
         for lp, uvc in zip(f.loops, ((0, 0), (1, 0), (1, 1), (0, 1))):
             lp[uv_t].uv = uvc
-        # Iconic TriMet bright orange horizontal belt stripe along both sides!
+        # Iconic TriMet bright orange horizontal belt stripe along both sides (offset +0.025m clear of bus body!)
         z_o0, z_o1 = new_sz * 0.31, new_sz * 0.365
-        for side_x in (-new_sx * 0.505, new_sx * 0.505):
-            va = bm_t.verts.new((side_x, -new_sy * 0.46, z_o0))
-            vb = bm_t.verts.new((side_x,  new_sy * 0.46, z_o0))
-            vc = bm_t.verts.new((side_x,  new_sy * 0.46, z_o1))
-            vd = bm_t.verts.new((side_x, -new_sy * 0.46, z_o1))
+        for side_x in (-new_sx * 0.514, new_sx * 0.514):
+            va = bm_t.verts.new((side_x, -new_sy * 0.45, z_o0))
+            vb = bm_t.verts.new((side_x,  new_sy * 0.45, z_o0))
+            vc = bm_t.verts.new((side_x,  new_sy * 0.45, z_o1))
+            vd = bm_t.verts.new((side_x, -new_sy * 0.45, z_o1))
             fs = bm_t.faces.new((va, vb, vc, vd) if side_x > 0 else (vb, va, vd, vc))
             fs.material_index = 1
         me_t = bpy.data.meshes.new("TriMet_Livery_Overlay")
@@ -687,35 +883,34 @@ def normalize_all_cc0_models():
     # Wait: glTF +Z imports into Blender as -Y! So rotating rot_z_deg=180 maps Mint's front to Blender +Y (= Godot -Z forward)!
     specs = [
         # (src_key, dst_name, target_m, axis, rot_z_deg, trimet_skin, max_tris)
-        ("heavy_rescue_truck",  "engine9_exterior_pierce.glb", 9.40, "L", 180.0, False, 12000),
-        ("fire_truck_hero",     "engine_backup_pierce.glb",    9.30, "L", 180.0, False, 8500),
-        ("ambulance_box",       "amr_ambulance.glb",           7.10, "L", 180.0, False, 7000),
-        ("bus_electric_city",   "portland_trimet_bus.glb",    12.20, "L", 180.0, True,  7500),
-        ("car_tesla_ev_suv",    "car_tesla_y.glb",             4.75, "L", 180.0, False, 4800),
-        ("car_white_coupe_suv", "car_white_suv.glb",           4.72, "L", 180.0, False, 4800),
-        ("car_black_sedan",     "car_black_sedan.glb",         4.82, "L", 180.0, False, 4800),
-        ("car_green_crossover", "car_green_subaru.glb",        4.68, "L", 180.0, False, 4800),
-        ("car_teal_hatchback",  "car_teal_hatchback.glb",      4.45, "L", 180.0, False, 4800),
-        ("car_delivery_van",    "car_delivery_van.glb",        5.90, "L", 180.0, False, 4800),
-        ("cyclist_woman",       "cyclist_portland.glb",        1.78, "H", 180.0, False, 5500),
-        ("bicycle_commuter",    "bicycle_commuter.glb",        1.10, "H", 180.0, False, 4500),
-        ("bicycle_mountain",    "bicycle_mountain.glb",        1.08, "H", 180.0, False, 4500),
-        ("firefighter_male",    "firefighter_male.glb",        1.82, "H", 180.0, False, 5500),
-        ("firefighter_female",  "firefighter_female.glb",      1.74, "H", 180.0, False, 5500),
-        ("firefighter_turnout", "firefighter_turnout.glb",     1.62, "H", 180.0, False, 3200),
-        ("firefighter_helmet",  "firefighter_helmet.glb",      0.28, "H", 180.0, False, 2400),
-        ("fire_extinguisher",   "fire_extinguisher.glb",       0.68, "H", 0.0,   False, 2200),
-        ("fire_hydrant",        "fire_hydrant_real.glb",       0.92, "H", 0.0,   False, 900),
-        ("npc_man_jeans",       "npc_man_jeans.glb",           1.78, "H", 180.0, False, 4500),
-        ("npc_man_beanie",      "npc_man_beanie.glb",          1.76, "H", 180.0, False, 4500),
-        ("npc_woman_puffer",    "npc_woman_puffer.glb",        1.68, "H", 180.0, False, 4500),
-        ("npc_woman_sweater",   "npc_woman_sweater.glb",       1.66, "H", 180.0, False, 4500),
-        ("streetlight_led",     "pbot_streetlight_led.glb",    8.40, "H", 0.0,   False, 1100),
-        ("traffic_signal_3",    "pbot_traffic_signal.glb",     1.20, "H", 180.0, False, 1500),
-        ("bus_stop_shelter",    "trimet_bus_shelter.glb",      2.55, "H", 180.0, False, 3500),
-        ("stop_sign",           "pbot_stop_sign.glb",          2.45, "H", 180.0, False, 1200),
-        ("bench_park",          "park_bench.glb",              0.86, "H", 0.0,   False, 2200),
-        ("gym_bench_press",     "gym_bench_press.glb",         1.25, "H", 0.0,   False, 3200),
+        # Keep hero apparatus & buses crisp & smooth-shaded (NO jagged jigsaw collapse!)
+        ("heavy_rescue_truck",  "engine9_exterior_pierce.glb", 9.40, "L", 180.0, False, 17500),
+        ("fire_truck_hero",     "engine_backup_pierce.glb",    9.30, "L", 180.0, False, 12000),
+        ("ambulance_box",       "amr_ambulance.glb",           7.10, "L", 180.0, False, 9500),
+        ("bus_electric_city",   "portland_trimet_bus.glb",    12.20, "L", 180.0, True,  11500),
+        ("car_tesla_ev_suv",    "car_tesla_y.glb",             4.75, "L", 180.0, False, 6500),
+        ("car_white_coupe_suv", "car_white_suv.glb",           4.72, "L", 180.0, False, 6500),
+        ("car_black_sedan",     "car_black_sedan.glb",         4.82, "L", 180.0, False, 6500),
+        ("car_green_crossover", "car_green_subaru.glb",        4.68, "L", 180.0, False, 6500),
+        ("car_teal_hatchback",  "car_teal_hatchback.glb",      4.45, "L", 180.0, False, 6500),
+        ("car_delivery_van",    "car_delivery_van.glb",        5.90, "L", 180.0, False, 6500),
+        ("cyclist_woman",       "cyclist_portland.glb",        1.78, "H", 180.0, False, 7500),
+        ("bicycle_commuter",    "bicycle_commuter.glb",        1.10, "H", 180.0, False, 6000),
+        ("bicycle_mountain",    "bicycle_mountain.glb",        1.08, "H", 180.0, False, 6000),
+        ("firefighter_male",    "firefighter_male.glb",        1.82, "H", 180.0, False, 7500),
+        ("firefighter_female",  "firefighter_female.glb",      1.74, "H", 180.0, False, 7500),
+        ("firefighter_turnout", "firefighter_turnout.glb",     1.62, "H", 180.0, False, 4800),
+        ("firefighter_helmet",  "firefighter_helmet.glb",      0.28, "H", 180.0, False, 3200),
+        ("fire_extinguisher",   "fire_extinguisher.glb",       0.68, "H", 0.0,   False, 2800),
+        ("npc_man_jeans",       "npc_man_jeans.glb",           1.78, "H", 180.0, False, 6000),
+        ("npc_man_beanie",      "npc_man_beanie.glb",          1.76, "H", 180.0, False, 6000),
+        ("npc_woman_puffer",    "npc_woman_puffer.glb",        1.68, "H", 180.0, False, 6000),
+        ("npc_woman_sweater",   "npc_woman_sweater.glb",       1.66, "H", 180.0, False, 6000),
+        ("traffic_signal_3",    "pbot_traffic_signal.glb",     1.20, "H", 180.0, False, 3200),
+        ("bus_stop_shelter",    "trimet_bus_shelter.glb",      2.55, "H", 180.0, False, 5200),
+        ("stop_sign",           "pbot_stop_sign.glb",          2.45, "H", 180.0, False, 2400),
+        ("bench_park",          "park_bench.glb",              0.86, "H", 0.0,   False, 3200),
+        ("gym_bench_press",     "gym_bench_press.glb",         1.25, "H", 0.0,   False, 4500),
     ]
     for src_k, dst_n, tdim, axis, rdeg, tskin, mtris in specs:
         _import_normalize_export(MOD_DIR / f"{src_k}.glb", OUT_ASSETS / dst_n, tdim, axis, rdeg, tskin, mtris)
@@ -746,9 +941,10 @@ def build_aaa_engine9_cockpit():
     m_red.node_tree.nodes["Principled BSDF"].inputs["Base Color"].default_value = (0.58, 0.03, 0.02, 1.0)
     m_red.node_tree.nodes["Principled BSDF"].inputs["Roughness"].default_value = 0.22
     m_red.node_tree.nodes["Principled BSDF"].inputs["Metallic"].default_value = 0.35
-    m_white = bpy.data.materials.new("Cab_Pillar_White"); m_white.use_nodes = True
-    m_white.node_tree.nodes["Principled BSDF"].inputs["Base Color"].default_value = (0.86, 0.87, 0.89, 1.0)
-    m_white.node_tree.nodes["Principled BSDF"].inputs["Roughness"].default_value = 0.28
+    m_white = bpy.data.materials.new("Cab_Pillar_Trim"); m_white.use_nodes = True
+    m_white.node_tree.nodes["Principled BSDF"].inputs["Base Color"].default_value = (0.28, 0.30, 0.33, 1.0)
+    m_white.node_tree.nodes["Principled BSDF"].inputs["Roughness"].default_value = 0.42
+    m_white.node_tree.nodes["Principled BSDF"].inputs["Metallic"].default_value = 0.25
     m_headliner = bpy.data.materials.new("Cab_Headliner"); m_headliner.use_nodes = True
     m_headliner.node_tree.nodes["Principled BSDF"].inputs["Base Color"].default_value = (0.18, 0.19, 0.21, 1.0)
     m_headliner.node_tree.nodes["Principled BSDF"].inputs["Roughness"].default_value = 0.88
@@ -859,10 +1055,11 @@ def main():
     t0 = time.time()
     generate_custom_aaa_textures()
     build_aaa_pnw_trees()
+    build_razor_smooth_street_props()
     normalize_all_cc0_models()
     build_aaa_engine9_cockpit()
     copy_hdri_and_pbr_textures()
-    print(f"\n=== V4 AAA ASSET PREP COMPLETE IN {time.time()-t0:.1f}s ===", flush=True)
+    print(f"\n=== V5 AAA ASSET PREP COMPLETE IN {time.time()-t0:.1f}s ===", flush=True)
 
 
 if __name__ == "__main__":

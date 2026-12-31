@@ -190,23 +190,76 @@ def export_pbr_upgraded_hero_and_terrain():
         "St9_Landscaping_Turf":      ("grass_pnw",     (0.88, 0.96, 0.85), 1.0, 0.0, 0.75),
         "Park_PNW_Green":            ("grass_pnw",     (0.82, 0.92, 0.80), 1.0, 0.0, 0.75),
         "Nbr_CesarApt_Siding":       ("plaster_wall",  (0.84, 0.80, 0.74), 0.95, 0.0, 0.60),
-        "Nbr_CesarApt_DarkRoof":     ("roof_shingles", (0.45, 0.46, 0.50), 0.90, 0.0, 0.85),
-        "Nbr_Craftsman_Sage":        ("wood_siding",   (0.72, 0.82, 0.74), 0.95, 0.0, 0.85),
-        "Nbr_Craftsman_LightRoof":   ("roof_shingles", (0.72, 0.73, 0.76), 0.90, 0.0, 0.85),
+        "Nbr_CesarApt_DarkRoof":     ("roof_shingles", (0.28, 0.30, 0.34), 0.92, 0.0, 0.80),
+        "Nbr_Craftsman_Sage":        ("plaster_wall",  (0.64, 0.74, 0.66), 0.92, 0.0, 0.55),
+        "Nbr_Craftsman_LightRoof":   ("roof_shingles", (0.34, 0.36, 0.40), 0.92, 0.0, 0.80),
         "Belmont_PBR_Sandstone":     ("plaster_wall",  (0.86, 0.81, 0.72), 0.95, 0.0, 0.70),
     }
 
     new_mats = {}
     for old_nm, (folder, tint, rmult, met, nstr) in pbr_map.items():
         if old_nm in bpy.data.materials:
-            new_mats[old_nm] = _make_pbr_tex_mat(old_nm + "_PBR4", folder, tint, rmult, met, nstr)
+            if folder == "roof_shingles" and (SIM_DIR / "textures" / "roof_shingles_arch_albedo.png").exists():
+                m_s = bpy.data.materials.new(old_nm + "_PBR4"); m_s.use_nodes = True
+                nt = m_s.node_tree; nt.nodes.clear()
+                o_n = nt.nodes.new("ShaderNodeOutputMaterial"); b_n = nt.nodes.new("ShaderNodeBsdfPrincipled")
+                b_n.inputs["Roughness"].default_value = 0.88; nt.links.new(b_n.outputs["BSDF"], o_n.inputs["Surface"])
+                ta = nt.nodes.new("ShaderNodeTexImage"); ta.image = bpy.data.images.load(str(SIM_DIR / "textures" / "roof_shingles_arch_albedo.png"), check_existing=True)
+                mx = nt.nodes.new("ShaderNodeMix"); mx.data_type = "RGBA"; mx.blend_type = "MULTIPLY"
+                mx.inputs["Factor"].default_value = 1.0; mx.inputs["B"].default_value = (*tint, 1.0)
+                nt.links.new(ta.outputs["Color"], mx.inputs["A"]); nt.links.new(mx.outputs["Result"], b_n.inputs["Base Color"])
+                tn = nt.nodes.new("ShaderNodeTexImage"); tn.image = bpy.data.images.load(str(SIM_DIR / "textures" / "roof_shingles_arch_normal.png"), check_existing=True)
+                tn.image.colorspace_settings.name = "Non-Color"
+                nm_n = nt.nodes.new("ShaderNodeNormalMap"); nm_n.inputs["Strength"].default_value = 0.85
+                nt.links.new(tn.outputs["Color"], nm_n.inputs["Color"]); nt.links.new(nm_n.outputs["Normal"], b_n.inputs["Normal"])
+                new_mats[old_nm] = m_s
+            else:
+                new_mats[old_nm] = _make_pbr_tex_mat(old_nm + "_PBR4", folder, tint, rmult, met, nstr)
 
-    # Also ensure Terrain_FMA9 uses draped ESRI Satellite Ortho (slot 3)!
+    # Fix Bay 1 floor drain grate material so it looks like dark matte cast iron (ZERO bright white Z-fighting strip!)
+    if "St9_Drain_Grate_Iron" in bpy.data.materials:
+        dg = bpy.data.materials["St9_Drain_Grate_Iron"]
+        if dg.use_nodes and "Principled BSDF" in dg.node_tree.nodes:
+            bs = dg.node_tree.nodes["Principled BSDF"]
+            bs.inputs["Base Color"].default_value = (0.13, 0.14, 0.15, 1.0)
+            bs.inputs["Roughness"].default_value = 0.72
+            bs.inputs["Metallic"].default_value = 0.35
+
+    # Also ensure Terrain_FMA9 uses draped ESRI Satellite Ortho (slot 3) AND remove overlapping inner HD-ortho faces!
     terr = bpy.data.objects.get("Terrain_FMA9")
+    hd_ortho = bpy.data.objects.get("Terrain_Core400m_HD_Ortho_20cm")
     if terr and len(terr.data.materials) >= 4:
         for poly in terr.data.polygons:
             if poly.material_index in (0, 1):
                 poly.material_index = 3
+    if terr and hd_ortho:
+        # Compute exact HD ortho XY bounds and delete coplanar Terrain_FMA9 polygons strictly inside (ZERO ground Z-fighting!)
+        hxs = [v.co.x for v in hd_ortho.data.vertices]
+        hys = [v.co.y for v in hd_ortho.data.vertices]
+        hx0, hx1, hy0, hy1 = min(hxs) + 4.0, max(hxs) - 4.0, min(hys) + 4.0, max(hys) - 4.0
+        bm_t = bmesh.new(); bm_t.from_mesh(terr.data)
+        dead_t = [f for f in bm_t.faces if hx0 <= f.calc_center_median().x <= hx1 and hy0 <= f.calc_center_median().y <= hy1]
+        if dead_t:
+            bmesh.ops.delete(bm_t, geom=dead_t, context="FACES")
+            bm_t.to_mesh(terr.data)
+        bm_t.free()
+        # Depress HD ortho cleanly -0.22m beneath Station 9's flat hero apron/streetscape pad so ZERO terrain pokes through!
+        for v in hd_ortho.data.vertices:
+            if -45.5 <= v.co.x <= 18.5 and -24.5 <= v.co.y <= 24.5:
+                v.co.z -= 0.22
+        hd_ortho.data.update()
+
+    # Raise arterial & neighborhood roads cleanly +0.10m above terrain outside Station 9 hero pad,
+    # and depress them -0.24m inside Station 9 hero pad so Station9_Site_and_Streetscape sits 100% clean (ZERO Z-fighting!)
+    for rname in ("Roads_Arterial_WetAsphalt", "Roads_Neighborhood_Streets"):
+        rob = bpy.data.objects.get(rname)
+        if rob and rob.type == "MESH":
+            for v in rob.data.vertices:
+                if -45.5 <= v.co.x <= 18.5 and -24.5 <= v.co.y <= 24.5:
+                    v.co.z -= 0.24
+                else:
+                    v.co.z += 0.08
+            rob.data.update()
 
     # Strip old blocky site trees, old blocky hydrant, old blocky streetlight, old blocky bus shelter,
     # AND old blocky hanging turnout coat cubes inside Station 9 so our REAL 20K-tri CC0 assets replace them!
@@ -248,7 +301,17 @@ def export_pbr_upgraded_hero_and_terrain():
                     dead_lk.append(f)
         if dead_lk:
             bmesh.ops.delete(bm, geom=dead_lk, context="FACES")
-            bm.to_mesh(st9_f1.data)
+        # Separate Bay 1 safety yellow lines & dark drain grate cleanly +0.016m above bay concrete floor (ZERO Z-fighting!)
+        sep_idxs = {i for i, m in enumerate(st9_f1.data.materials) if m and m.name in ("St9_Drain_Grate_Iron", "St9_Safety_Yellow")}
+        if sep_idxs:
+            for f in bm.faces:
+                if f.material_index in sep_idxs:
+                    c = f.calc_center_median()
+                    if -18.0 <= c.x <= 4.0 and 0.5 <= c.y <= 14.0 and 48.74 <= c.z <= 48.79:
+                        for v in f.verts:
+                            if v.co.z < 48.776:
+                                v.co.z = 48.776
+        bm.to_mesh(st9_f1.data)
         bm.free()
 
     # Swap materials & generate crisp meter-scale Box UVs on ALL Station 9, Roads & Landmark meshes!
@@ -291,12 +354,13 @@ def export_pbr_upgraded_hero_and_terrain():
 # =============================================================================
 
 def build_official_pbot_sidewalks(dem: DEMSampler, proj: LocalProjection, study_xy_bounds: tuple):
-    print("\n=== 2. Building Official PortlandMaps PBOT Sidewalks (1,655 features) & Curb Ramps ===", flush=True)
+    print("\n=== 2. Building Official PortlandMaps PBOT Solid 3D Curbed Sidewalks & ADA Ramps (ZERO Z-Fighting!) ===", flush=True)
     t0 = time.time()
     _clear_scene()
     xmin, ymin, xmax, ymax = study_xy_bounds
     bm = bmesh.new()
 
+    chavez_x = -36.03
     sw_path = DATA_DIR / "pbot_sidewalks.geojson"
     sw_cnt = 0
     if sw_path.exists():
@@ -305,20 +369,26 @@ def build_official_pbot_sidewalks(dem: DEMSampler, proj: LocalProjection, study_
             g = feat.get("geometry")
             if not g: continue
             gtype = g.get("type")
-            # PBOT Sidewalks can be Polygon/MultiPolygon OR LineString/MultiLineString (ribbon width ~1.8m!)
             if gtype in ("Polygon", "MultiPolygon"):
                 polys = [g["coordinates"]] if gtype == "Polygon" else g["coordinates"]
                 for poly in polys:
-                    ring = clean_ring_xy([proj.ll_to_xy(c[0], c[1]) for c in poly[0]], min_edge=0.25)
+                    ring = clean_ring_xy([proj.ll_to_xy(c[0], c[1]) for c in poly[0]], min_edge=0.35)
                     if len(ring) < 3: continue
                     cx = sum(x for x, y in ring) / len(ring); cy = sum(y for x, y in ring) / len(ring)
-                    # Keep immediate Station 9 hero apron clean (already has scored apron + curb)
-                    if -45.0 <= cx <= 15.0 and -16.0 <= cy <= 18.0: continue
-                    if math.hypot(cx, cy) > 650.0: continue
+                    # Keep Station 9 hero apron & Chavez Blvd travel lanes 100% clear!
+                    if -48.0 <= cx <= 20.0 and -26.0 <= cy <= 26.0: continue
+                    if abs(cx - chavez_x) < 6.5 and abs(cy) < 320.0: continue
+                    if math.hypot(cx, cy) > 620.0: continue
                     tris = ear_clip_triangulate(ring)
-                    vs = [bm.verts.new((x, y, dem.sample(x, y) + 0.22)) for x, y in ring]
+                    top_vs = [bm.verts.new((x, y, dem.sample(x, y) + 0.25)) for x, y in ring]
+                    bot_vs = [bm.verts.new((x, y, dem.sample(x, y) - 0.22)) for x, y in ring]
                     for i0, i1, i2 in tris:
-                        try: bm.faces.new((vs[i0], vs[i1], vs[i2])).material_index = 0
+                        try: bm.faces.new((top_vs[i0], top_vs[i1], top_vs[i2])).material_index = 0
+                        except ValueError: pass
+                    n = len(ring)
+                    for i in range(n):
+                        ni = (i + 1) % n
+                        try: bm.faces.new((bot_vs[i], bot_vs[ni], top_vs[ni], top_vs[i])).material_index = 0
                         except ValueError: pass
                     sw_cnt += 1
             elif gtype in ("LineString", "MultiLineString"):
@@ -327,25 +397,31 @@ def build_official_pbot_sidewalks(dem: DEMSampler, proj: LocalProjection, study_
                     pts = [proj.ll_to_xy(c[0], c[1]) for c in ln]
                     for i in range(len(pts) - 1):
                         x0, y0 = pts[i]; x1, y1 = pts[i+1]
-                        mx, my = 0.5*(x0+x1), 0.5*(y0+y1)
-                        if -45.0 <= mx <= 15.0 and -16.0 <= my <= 18.0: continue
-                        if math.hypot(mx, my) > 650.0: continue
                         dx, dy = x1 - x0, y1 - y0
                         seg = math.hypot(dx, dy)
                         if seg < 0.4: continue
-                        hw = 0.95  # standard 6-foot (1.9m) Portland concrete sidewalk!
+                        # Subdivide every <= 5.0m so curbed sidewalks hug sloped hills smoothly with ZERO diagonal ground slicing!
+                        n_sub = max(1, int(math.ceil(seg / 5.0)))
+                        hw = 0.88
                         nx, ny = -dy / seg * hw, dx / seg * hw
-                        z0 = dem.sample(x0, y0) + 0.26
-                        z1 = dem.sample(x1, y1) + 0.26
-                        zb0, zb1 = z0 - 0.18, z1 - 0.18
-                        # Top sidewalk slab + raised concrete curb faces!
-                        v0t = bm.verts.new((x0-nx, y0-ny, z0)); v1t = bm.verts.new((x0+nx, y0+ny, z0))
-                        v2t = bm.verts.new((x1+nx, y1+ny, z1)); v3t = bm.verts.new((x1-nx, y1-ny, z1))
-                        v0b = bm.verts.new((x0-nx, y0-ny, zb0)); v1b = bm.verts.new((x0+nx, y0+ny, zb0))
-                        v2b = bm.verts.new((x1+nx, y1+ny, zb1)); v3b = bm.verts.new((x1-nx, y1-ny, zb1))
-                        for fvs in ((v0t, v1t, v2t, v3t), (v0b, v0t, v3t, v3b), (v1t, v1b, v2b, v2t)):
-                            try: bm.faces.new(fvs).material_index = 0
-                            except ValueError: pass
+                        for si in range(n_sub):
+                            ta, tb = si / float(n_sub), (si + 1) / float(n_sub)
+                            ax, ay = x0 + dx * ta, y0 + dy * ta
+                            bx, by = x0 + dx * tb, y0 + dy * tb
+                            mx, my = 0.5 * (ax + bx), 0.5 * (ay + by)
+                            if -48.0 <= mx <= 20.0 and -26.0 <= my <= 26.0: continue
+                            if abs(mx - chavez_x) < 6.6 and abs(my) < 320.0: continue
+                            if math.hypot(mx, my) > 620.0: continue
+                            za = dem.sample(ax, ay) + 0.26
+                            zb = dem.sample(bx, by) + 0.26
+                            zab, zbb = za - 0.42, zb - 0.42
+                            v0t = bm.verts.new((ax-nx, ay-ny, za)); v1t = bm.verts.new((ax+nx, ay+ny, za))
+                            v2t = bm.verts.new((bx+nx, by+ny, zb)); v3t = bm.verts.new((bx-nx, by-ny, zb))
+                            v0b = bm.verts.new((ax-nx, ay-ny, zab)); v1b = bm.verts.new((ax+nx, ay+ny, zab))
+                            v2b = bm.verts.new((bx+nx, by+ny, zbb)); v3b = bm.verts.new((bx-nx, by-ny, zbb))
+                            for fvs in ((v0t, v1t, v2t, v3t), (v0b, v0t, v3t, v3b), (v1t, v1b, v2b, v2t)):
+                                try: bm.faces.new(fvs).material_index = 0
+                                except ValueError: pass
                     sw_cnt += 1
 
     # Yellow ADA tactile detectable warning pads at official PBOT Curb Ramp GPS coordinates!
@@ -356,14 +432,16 @@ def build_official_pbot_sidewalks(dem: DEMSampler, proj: LocalProjection, study_
             g = feat.get("geometry")
             if not g or g.get("type") != "Point": continue
             x, y = proj.ll_to_xy(*g["coordinates"])
-            if -45.0 <= x <= 15.0 and -16.0 <= y <= 18.0: continue
+            if -48.0 <= x <= 20.0 and -26.0 <= y <= 26.0: continue
+            if abs(x - chavez_x) < 6.4 and abs(y) < 320.0: continue
             if math.hypot(x, y) > 450.0: continue
-            z = dem.sample(x, y) + 0.29
-            ret = bmesh.ops.create_cube(bm, size=1.0, matrix=Matrix.Translation((x, y, z)) @ Matrix.Diagonal((1.1, 0.75, 0.04, 1.0)))
+            z = dem.sample(x, y) + 0.285
+            ret = bmesh.ops.create_cube(bm, size=1.0, matrix=Matrix.Translation((x, y, z)) @ Matrix.Diagonal((1.05, 0.72, 0.035, 1.0)))
             for f in {f for v in ret["verts"] for f in v.link_faces}:
                 f.material_index = 1
             cr_cnt += 1
 
+    bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
     me = bpy.data.meshes.new("PBOT_Sidewalks_Mesh")
     bm.to_mesh(me); bm.free()
     _box_project_uvs(me, uv_scale=0.55)
@@ -373,15 +451,88 @@ def build_official_pbot_sidewalks(dem: DEMSampler, proj: LocalProjection, study_
     ob = bpy.data.objects.new("PBOT_Official_Sidewalks", me)
     bpy.context.scene.collection.objects.link(ob)
     _export_glb([ob], OUT_ASSETS / "pbot_sidewalks_v4.glb")
-    print(f"  Built {sw_cnt} official PBOT sidewalks + {cr_cnt} ADA curb ramps in {time.time()-t0:.2f}s!", flush=True)
+    print(f"  Built {sw_cnt} solid curbed PBOT sidewalks + {cr_cnt} ADA curb ramps in {time.time()-t0:.2f}s!", flush=True)
 
 
 # =============================================================================
 # 3. BUILD PBR-TEXTURED WALK-IN CORE BUILDINGS + 4x4 SPATIALLY CHUNKED OUTER FMA 09!
 # =============================================================================
 
+def _ensure_ccw(ring):
+    area = 0.0
+    n = len(ring)
+    for i in range(n):
+        x0, y0 = ring[i]; x1, y1 = ring[(i + 1) % n]
+        area += x0 * y1 - x1 * y0
+    return list(reversed(ring)) if area < 0.0 else list(ring)
+
+
+def _compute_obb(ring):
+    """Compute exact Oriented Bounding Box aligned to longest footprint edge."""
+    n = len(ring)
+    best_l, best_i = -1.0, 0
+    for i in range(n):
+        x0, y0 = ring[i]; x1, y1 = ring[(i + 1) % n]
+        ll = math.hypot(x1 - x0, y1 - y0)
+        if ll > best_l:
+            best_l, best_i = ll, i
+    x0, y0 = ring[best_i]; x1, y1 = ring[(best_i + 1) % n]
+    inv = 1.0 / max(best_l, 1e-6)
+    ux, uy = (x1 - x0) * inv, (y1 - y0) * inv
+    vx, vy = -uy, ux
+    cx0 = sum(x for x, y in ring) / n
+    cy0 = sum(y for x, y in ring) / n
+    us = [(x - cx0) * ux + (y - cy0) * uy for x, y in ring]
+    vs = [(x - cx0) * vx + (y - cy0) * vy for x, y in ring]
+    umin, umax = min(us), max(us)
+    vmin, vmax = min(vs), max(vs)
+    lu, lv = max(1.0, umax - umin), max(1.0, vmax - vmin)
+    uc, vc = 0.5 * (umin + umax), 0.5 * (vmin + vmax)
+    # Ensure u is ALWAYS the longer axis so roof ridges run lengthwise!
+    if lv > lu * 1.05:
+        ux, uy, vx, vy = vx, vy, -ux, -uy
+        us = [(x - cx0) * ux + (y - cy0) * uy for x, y in ring]
+        vs = [(x - cx0) * vx + (y - cy0) * vy for x, y in ring]
+        umin, umax = min(us), max(us)
+        vmin, vmax = min(vs), max(vs)
+        lu, lv = max(1.0, umax - umin), max(1.0, vmax - vmin)
+        uc, vc = 0.5 * (umin + umax), 0.5 * (vmin + vmax)
+    obx = cx0 + uc * ux + vc * vx
+    oby = cy0 + uc * uy + vc * vy
+    poly_area = 0.5 * abs(sum(ring[i][0] * ring[(i + 1) % n][1] - ring[(i + 1) % n][0] * ring[i][1] for i in range(n)))
+    return obx, oby, lu, lv, ux, uy, vx, vy, best_i, poly_area
+
+
+def _add_solid_wall_panel(bm, ax, ay, bx, by, zb, zt, inx, iny, thick, ext_mi, int_mi, jamb_mi, cap_left=False, cap_right=False, cap_bot=False, cap_top=False):
+    """Build a TRUE 3D solid double-sided wall segment (outer facade + inner drywall + window/door jamb reveals!)."""
+    if zt <= zb + 0.02:
+        return
+    aix, aiy = ax + inx * thick, ay + iny * thick
+    bix, biy = bx + inx * thick, by + iny * thick
+    o0 = bm.verts.new((ax, ay, zb));   o1 = bm.verts.new((bx, by, zb))
+    o2 = bm.verts.new((bx, by, zt));   o3 = bm.verts.new((ax, ay, zt))
+    i0 = bm.verts.new((aix, aiy, zb)); i1 = bm.verts.new((bix, biy, zb))
+    i2 = bm.verts.new((bix, biy, zt)); i3 = bm.verts.new((aix, aiy, zt))
+    try: bm.faces.new((o0, o1, o2, o3)).material_index = ext_mi   # Outer facade (normal = outward!)
+    except ValueError: pass
+    try: bm.faces.new((i1, i0, i3, i2)).material_index = int_mi   # Inner drywall (normal = inward!)
+    except ValueError: pass
+    if cap_left:
+        try: bm.faces.new((i0, o0, o3, i3)).material_index = jamb_mi
+        except ValueError: pass
+    if cap_right:
+        try: bm.faces.new((o1, i1, i2, o2)).material_index = jamb_mi
+        except ValueError: pass
+    if cap_bot:
+        try: bm.faces.new((i0, i1, o1, o0)).material_index = jamb_mi
+        except ValueError: pass
+    if cap_top:
+        try: bm.faces.new((o3, o2, i2, i3)).material_index = jamb_mi
+        except ValueError: pass
+
+
 def build_pbr_chunked_buildings(dem: DEMSampler, proj: LocalProjection, fma9_poly: list, study_xy_bounds: tuple):
-    print("\n=== 3. Building PBR-Textured Walk-In Core + 4x4 Spatially Chunked FMA 09 Buildings (60 FPS!) ===", flush=True)
+    print("\n=== 3. Building SOLID-WALL Walk-In Core + REALISTIC ROOFS (Gabled/Hipped/Parapet+HVAC) + OBB Colliders ===", flush=True)
     t0 = time.time()
     _clear_scene()
     xmin, ymin, xmax, ymax = study_xy_bounds
@@ -389,41 +540,161 @@ def build_pbr_chunked_buildings(dem: DEMSampler, proj: LocalProjection, fma9_pol
     rng = random.Random(1706)
     excluded = {208340, 631, 146915, 207769}
 
-    # Authentic Painted Portland Craftsman & Architectural PBR Building Materials (bright, crisp, NEVER dark brown!)
+    # Authentic Painted Portland Craftsman & Architectural PBR Building Materials
     m_sf_siding = _make_pbr_tex_mat("V4_Bldg_CraftsmanCream", "plaster_wall", (0.86, 0.82, 0.74), 0.92, 0.0, 0.55)
-    m_sf_sage   = _make_pbr_tex_mat("V4_Bldg_CraftsmanSage",  "plaster_wall", (0.64, 0.74, 0.66), 0.92, 0.0, 0.55)
+    m_sf_sage   = _make_pbr_tex_mat("V4_Bldg_CraftsmanSage",  "plaster_wall", (0.62, 0.73, 0.65), 0.92, 0.0, 0.55)
     m_mf_stucco = _make_pbr_tex_mat("V4_Bldg_MF_SlateBlue",   "plaster_wall", (0.64, 0.70, 0.76), 0.90, 0.0, 0.55)
     m_cm_brick  = _make_pbr_tex_mat("V4_Bldg_Comm_Brick",     "brick_red",    (0.88, 0.74, 0.66), 0.92, 0.0, 0.85)
-    m_int_wall  = _make_pbr_tex_mat("V4_Bldg_Int_Drywall","plaster_wall",(0.92, 0.90, 0.85), 0.95, 0.0, 0.30)
-    m_int_floor = _make_pbr_tex_mat("V4_Bldg_Int_Oak",    "oak_floor",   (0.90, 0.84, 0.76), 0.78, 0.0, 0.60)
-    m_glass     = make_material(bpy, "V4_Bldg_Glass", (0.14, 0.22, 0.28), roughness=0.05, metallic=0.18, alpha=0.28)
-    m_roof_sh   = _make_pbr_tex_mat("V4_Bldg_Roof_Shingle", "roof_shingles", (0.52, 0.50, 0.52), 0.92, 0.0, 0.88)
-    m_roof_flat = _make_pbr_tex_mat("V4_Bldg_Roof_Flat",    "concrete_walk", (0.42, 0.44, 0.46), 0.88, 0.0, 0.55)
-    wall_mats = [m_sf_siding, m_sf_sage, m_mf_stucco, m_cm_brick, m_int_wall, m_int_floor]
-    roof_mats = [m_roof_sh, m_roof_flat]
+    m_int_wall  = _make_pbr_tex_mat("V4_Bldg_Int_Drywall",    "plaster_wall", (0.91, 0.89, 0.84), 0.95, 0.0, 0.28)
+    m_int_floor = _make_pbr_tex_mat("V4_Bldg_Int_Oak",        "oak_floor",    (0.88, 0.82, 0.73), 0.78, 0.0, 0.60)
+    m_trim_wh   = make_material(bpy, "V5_Bldg_WindowTrim", (0.88, 0.87, 0.84), roughness=0.55)
+    m_glass     = make_material(bpy, "V4_Bldg_Glass", (0.10, 0.17, 0.24), roughness=0.06, metallic=0.22, alpha=0.36)
 
-    bm_in_w, bm_in_g, bm_in_r = bmesh.new(), bmesh.new(), bmesh.new()
-    # 4x4 spatial chunks for outer FMA 09 (covers [-2200..2200] x [-2200..2200] -> 1100m tiles!)
+    # REALISTIC PNW ROOF MATERIALS (Architectural Dimensional Asphalt Shingles + Flat EPDM/Gravel + Fascia + Chimney + HVAC!)
+    def _make_shingle_mat(nm, tint):
+        mat = bpy.data.materials.new(nm); mat.use_nodes = True
+        nt = mat.node_tree; nt.nodes.clear()
+        out = nt.nodes.new("ShaderNodeOutputMaterial"); bsdf = nt.nodes.new("ShaderNodeBsdfPrincipled")
+        bsdf.inputs["Roughness"].default_value = 0.88; nt.links.new(bsdf.outputs["BSDF"], out.inputs["Surface"])
+        t_a = nt.nodes.new("ShaderNodeTexImage"); t_a.image = bpy.data.images.load(str(SIM_DIR / "textures" / "roof_shingles_arch_albedo.png"), check_existing=True)
+        mix = nt.nodes.new("ShaderNodeMix"); mix.data_type = "RGBA"; mix.blend_type = "MULTIPLY"
+        mix.inputs["Factor"].default_value = 1.0; mix.inputs["B"].default_value = (*tint, 1.0)
+        nt.links.new(t_a.outputs["Color"], mix.inputs["A"]); nt.links.new(mix.outputs["Result"], bsdf.inputs["Base Color"])
+        t_n = nt.nodes.new("ShaderNodeTexImage"); t_n.image = bpy.data.images.load(str(SIM_DIR / "textures" / "roof_shingles_arch_normal.png"), check_existing=True)
+        t_n.image.colorspace_settings.name = "Non-Color"
+        nmap = nt.nodes.new("ShaderNodeNormalMap"); nmap.inputs["Strength"].default_value = 0.90
+        nt.links.new(t_n.outputs["Color"], nmap.inputs["Color"]); nt.links.new(nmap.outputs["Normal"], bsdf.inputs["Normal"])
+        t_r = nt.nodes.new("ShaderNodeTexImage"); t_r.image = bpy.data.images.load(str(SIM_DIR / "textures" / "roof_shingles_arch_rough.png"), check_existing=True)
+        t_r.image.colorspace_settings.name = "Non-Color"
+        nt.links.new(t_r.outputs["Color"], bsdf.inputs["Roughness"])
+        return mat
+
+    m_sh_char   = _make_shingle_mat("V5_Roof_ShingleCharcoal", (0.58, 0.60, 0.64))   # Deep Portland charcoal slate!
+    m_sh_cedar  = _make_shingle_mat("V5_Roof_ShingleCedar",    (0.76, 0.64, 0.56))   # Weathered warm cedar-brown!
+    m_sh_slate  = _make_shingle_mat("V5_Roof_ShingleSlate",    (0.68, 0.72, 0.76))   # Cool weathered gray slate!
+    m_flat_epdm = _make_pbr_tex_mat("V5_Roof_FlatEPDM",        "concrete_walk", (0.36, 0.38, 0.41), 0.90, 0.0, 0.65)
+    m_flat_grav = _make_pbr_tex_mat("V5_Roof_FlatGravel",      "concrete_walk", (0.50, 0.48, 0.45), 0.95, 0.0, 0.75)
+    m_fascia    = make_material(bpy, "V5_Roof_FasciaCoping", (0.20, 0.21, 0.23), roughness=0.52, metallic=0.22)
+    m_chimney   = _make_pbr_tex_mat("V5_Roof_BrickChimney",    "brick_red",     (0.76, 0.48, 0.40), 0.92, 0.0, 0.85)
+    m_hvac      = make_material(bpy, "V5_Roof_HVAC_Galv",    (0.66, 0.68, 0.71), roughness=0.40, metallic=0.68)
+
+    wall_mats = [m_sf_siding, m_sf_sage, m_mf_stucco, m_cm_brick, m_int_wall, m_int_floor, m_trim_wh]
+    roof_mats = [m_sh_char, m_sh_cedar, m_sh_slate, m_flat_epdm, m_flat_grav, m_fascia, m_chimney, m_hvac]
+
+    # Spatial 4x4 grid for BOTH inner walk-in buildings AND outer FMA 09 buildings -> instant frustum culling!
+    IGRID = 4
+    in_w = [[bmesh.new() for _ in range(IGRID)] for _ in range(IGRID)]
+    in_g = [[bmesh.new() for _ in range(IGRID)] for _ in range(IGRID)]
+    in_r = [[bmesh.new() for _ in range(IGRID)] for _ in range(IGRID)]
     GRID = 4
     chunk_w = [[bmesh.new() for _ in range(GRID)] for _ in range(GRID)]
     chunk_r = [[bmesh.new() for _ in range(GRID)] for _ in range(GRID)]
-    furniture_list = []
-    building_colliders = []  # Clean non-trapping boxes for inner 450m core!
 
-    def add_roof(bm_r, ring_xy, z_eave, z_peak, is_pitched, mat_r):
+    furniture_list = []
+    building_obbs = []      # ALL FMA 09 buildings: [gx, gz, lu, lv, yaw_godot, y_bot, y_top]
+    walkin_colliders = []   # Nearest walk-in buildings with 4 solid wall slabs + open front doorway!
+
+    def _add_box_r(bm_r, cx, cy, cz, sx, sy, sz, ux, uy, vx, vy, mi):
+        hx, hy, hz = sx * 0.5, sy * 0.5, sz * 0.5
+        pts_l = [(-hx,-hy,-hz),(hx,-hy,-hz),(hx,hy,-hz),(-hx,hy,-hz),(-hx,-hy,hz),(hx,-hy,hz),(hx,hy,hz),(-hx,hy,hz)]
+        vs = [bm_r.verts.new((cx + pu * ux + pv * vx, cy + pu * uy + pv * vy, cz + pz)) for pu, pv, pz in pts_l]
+        for fids in ((0,3,2,1),(4,5,6,7),(0,1,5,4),(2,3,7,6),(1,2,6,5),(3,0,4,7)):
+            try: bm_r.faces.new((vs[fids[0]], vs[fids[1]], vs[fids[2]], vs[fids[3]])).material_index = mi
+            except ValueError: pass
+
+    def add_realistic_roof(bm_r, ring_xy, obx, oby, lu, lv, ux, uy, vx, vy, poly_area, z_eave, z_peak, is_pitched, roof_mi, is_detailed):
         n = len(ring_xy)
-        cx = sum(x for x, y in ring_xy) / n; cy = sum(y for x, y in ring_xy) / n
-        top_v = [bm_r.verts.new((x, y, z_eave)) for x, y in ring_xy]
-        if is_pitched and n <= 8:
-            apex = bm_r.verts.new((cx, cy, z_peak))
-            for i in range(n):
-                ni = (i + 1) % n
-                try: bm_r.faces.new((top_v[i], top_v[ni], apex)).material_index = mat_r
-                except ValueError: pass
+        if is_pitched:
+            # REAL ARCHITECTURAL HIPPED / GABLED OVERHANGING ROOF (NO pointy pyramid cones!)
+            eave_ov = 0.42 if is_detailed else 0.32
+            z_drop = z_eave - 0.14
+            z_fas_b = z_drop - 0.18
+            rect_ratio = poly_area / max(lu * lv, 1.0)
+            if n <= 8 and rect_ratio >= 0.70 and lv >= 2.6:
+                hu = lu * 0.5 + eave_ov
+                hv = lv * 0.5 + eave_ov
+                # 4 overhanging eave corners (CCW in u,v!)
+                c_uv = [(-hu, -hv), (hu, -hv), (hu, hv), (-hu, hv)]
+                e_top = [bm_r.verts.new((obx + pu * ux + pv * vx, oby + pu * uy + pv * vy, z_drop)) for pu, pv in c_uv]
+                e_bot = [bm_r.verts.new((obx + pu * ux + pv * vx, oby + pu * uy + pv * vy, z_fas_b)) for pu, pv in c_uv]
+                # Proper horizontal ridge beam running along the long axis u!
+                hip_inset = min(hu * 0.45, hv * 0.72) if (int(abs(obx * 7 + oby * 11)) % 3 != 0) else 0.08
+                r_u = max(0.25, hu - hip_inset)
+                r0 = bm_r.verts.new((obx - r_u * ux, oby - r_u * uy, z_peak))
+                r1 = bm_r.verts.new((obx + r_u * ux, oby + r_u * uy, z_peak))
+                # 2 Long main sloped roof planes + 2 Hipped/Gabled end roof planes!
+                for fvs in ((e_top[0], e_top[1], r1, r0), (e_top[2], e_top[3], r0, r1),
+                            (e_top[1], e_top[2], r1),     (e_top[3], e_top[0], r0)):
+                    try: bm_r.faces.new(fvs).material_index = roof_mi
+                    except ValueError: pass
+                # Crisp dark fascia band around overhanging eaves (+ underside soffit on near detailed roofs!)
+                if is_detailed:
+                    for k in range(4):
+                        nk = (k + 1) % 4
+                        try: bm_r.faces.new((e_bot[k], e_bot[nk], e_top[nk], e_top[k])).material_index = 5
+                        except ValueError: pass
+                    try: bm_r.faces.new((e_bot[3], e_bot[2], e_bot[1], e_bot[0])).material_index = 5
+                    except ValueError: pass
+                # Realistic Portland Brick Chimney on ~55% of detailed Craftsman roofs!
+                if is_detailed and (int(abs(obx * 13 + oby * 5)) % 10 < 6) and lu > 6.5:
+                    ch_u = (0.22 if (int(abs(obx)) % 2 == 0) else -0.22) * lu
+                    ch_v = 0.20 * lv
+                    ch_x = obx + ch_u * ux + ch_v * vx
+                    ch_y = oby + ch_u * uy + ch_v * vy
+                    ch_h = (z_peak - z_eave) + 0.88
+                    _add_box_r(bm_r, ch_x, ch_y, z_eave + ch_h * 0.5, 0.68, 0.54, ch_h, ux, uy, vx, vy, 6)
+                    _add_box_r(bm_r, ch_x, ch_y, z_eave + ch_h + 0.05, 0.80, 0.66, 0.10, ux, uy, vx, vy, 5)
+            else:
+                # Complex L-shaped / polygonal pitched roof
+                top_v = [bm_r.verts.new((obx + (x - obx) * 1.045, oby + (y - oby) * 1.045, z_drop)) for x, y in ring_xy]
+                apex = bm_r.verts.new((obx, oby, z_peak))
+                for i in range(n):
+                    ni = (i + 1) % n
+                    try: bm_r.faces.new((top_v[i], top_v[ni], apex)).material_index = roof_mi
+                    except ValueError: pass
+                if is_detailed:
+                    bot_v = [bm_r.verts.new((obx + (x - obx) * 1.045, oby + (y - oby) * 1.045, z_fas_b)) for x, y in ring_xy]
+                    for i in range(n):
+                        ni = (i + 1) % n
+                        try: bm_r.faces.new((bot_v[i], bot_v[ni], top_v[ni], top_v[i])).material_index = 5
+                        except ValueError: pass
+                    for i0, i1, i2 in ear_clip_triangulate(ring_xy):
+                        try: bm_r.faces.new((bot_v[i2], bot_v[i1], bot_v[i0])).material_index = 5
+                        except ValueError: pass
         else:
+            # REALISTIC FLAT COMMERCIAL / APARTMENT ROOF (Recessed EPDM/Gravel deck + Parapet Coping + HVAC RTUs!)
+            par_h = 0.55 if (lu * lv > 85.0) else 0.34
+            z_par = z_eave + par_h
+            deck_v = [bm_r.verts.new((x, y, z_eave + 0.04)) for x, y in ring_xy]
             for i0, i1, i2 in ear_clip_triangulate(ring_xy):
-                try: bm_r.faces.new((top_v[i0], top_v[i1], top_v[i2])).material_index = mat_r
+                try: bm_r.faces.new((deck_v[i0], deck_v[i1], deck_v[i2])).material_index = roof_mi
                 except ValueError: pass
+            if is_detailed or poly_area > 180.0:
+                inset_f = max(0.84, min(0.96, 1.0 - 0.55 / max(min(lu, lv), 2.5)))
+                in_ring = [(obx + (x - obx) * inset_f, oby + (y - oby) * inset_f) for x, y in ring_xy]
+                vo_b = [bm_r.verts.new((x, y, z_eave - 0.05)) for x, y in ring_xy]
+                vo_t = [bm_r.verts.new((x, y, z_par)) for x, y in ring_xy]
+                vi_t = [bm_r.verts.new((x, y, z_par)) for x, y in in_ring]
+                for i in range(n):
+                    ni = (i + 1) % n
+                    try: bm_r.faces.new((vo_b[i], vo_b[ni], vo_t[ni], vo_t[i])).material_index = 5
+                    except ValueError: pass
+                    try: bm_r.faces.new((vo_t[i], vo_t[ni], vi_t[ni], vi_t[i])).material_index = 5
+                    except ValueError: pass
+                # Realistic 3D Rooftop Mechanical HVAC Units on detailed / large commercial roofs!
+                if (is_detailed and poly_area > 110.0) or poly_area > 420.0:
+                    n_hvac = min(4 if is_detailed else 2, max(1, int(poly_area / 240.0)))
+                    for hi in range(n_hvac):
+                        fu = (((hi + 0.5) / n_hvac) - 0.5) * lu * 0.56
+                        fv = (0.18 if (hi % 2 == 0) else -0.18) * lv
+                        hx_w = obx + fu * ux + fv * vx
+                        hy_w = oby + fu * uy + fv * vy
+                        if point_in_poly_xy(hx_w, hy_w, in_ring):
+                            uw = 2.1 if (hi == 0 and poly_area > 350.0) else 1.45
+                            vw = 1.6 if (hi == 0 and poly_area > 350.0) else 1.15
+                            hh = 1.25 if (hi == 0 and poly_area > 350.0) else 0.78
+                            _add_box_r(bm_r, hx_w, hy_w, z_eave + 0.04 + hh * 0.5, uw, vw, hh, ux, uy, vx, vy, 7)
+                            _add_box_r(bm_r, hx_w, hy_w, z_eave + 0.04 + hh + 0.04, uw * 0.92, vw * 0.92, 0.08, ux, uy, vx, vy, 5)
 
     inner_cnt, outer_cnt = 0, 0
     for feat in feats:
@@ -432,6 +703,7 @@ def build_pbr_chunked_buildings(dem: DEMSampler, proj: LocalProjection, fma9_pol
         if not g or g.get("type") != "Polygon": continue
         ring_xy = clean_ring_xy([proj.ll_to_xy(c[0], c[1]) for c in g["coordinates"][0]], min_edge=0.28)
         if len(ring_xy) < 3: continue
+        ring_xy = _ensure_ccw(ring_xy)
         cx = sum(x for x, y in ring_xy) / len(ring_xy); cy = sum(y for x, y in ring_xy) / len(ring_xy)
         if -27.0 <= cx <= 5.0 and -10.0 <= cy <= 16.0: continue
         if any(not (xmin + 10 <= vx <= xmax - 10 and ymin + 10 <= vy <= ymax - 10) for vx, vy in ring_xy): continue
@@ -441,108 +713,134 @@ def build_pbr_chunked_buildings(dem: DEMSampler, proj: LocalProjection, fma9_pol
         avg_h = float(avg_h_ft) * FT_TO_M if (avg_h_ft and avg_h_ft > 3.0) else (float(stories) * 3.2 if (stories and stories > 0) else 5.0)
         max_h = min(float(max_h_ft) * FT_TO_M if (max_h_ft and max_h_ft > 3.0) else avg_h, avg_h + 6.5)
         roof_type = (p.get("ROOF_TYPE") or "").lower()
-        is_pitched = ("pitch" in roof_type or "shingle" in roof_type) and max_h > avg_h + 0.4
-        z_eave_h = max(2.6, avg_h * 0.88) if is_pitched else max(2.8, avg_h)
-        z_peak_h = max(z_eave_h + 0.9, min(max_h, z_eave_h + 3.4)) if is_pitched else z_eave_h
+        use = (p.get("BLDG_USE") or "").lower()
+        is_sf = ("single family" in use) or ("residential" in use and "multi" not in use)
+        is_pitched = ("pitch" in roof_type or "shingle" in roof_type or (is_sf and max_h <= 11.5)) and max_h >= 3.2
+        z_eave_h = max(2.8, avg_h * 0.88) if is_pitched else max(3.0, avg_h)
+        z_peak_h = max(z_eave_h + 1.35, min(max_h + 0.5, z_eave_h + 3.6)) if is_pitched else z_eave_h
         corner_zs = [dem.sample(x, y) for x, y in ring_xy]
         z_ground = sum(corner_zs) / len(corner_zs)
-        z_base = min(corner_zs) - 2.0
+        z_base = min(corner_zs) - 2.2
         z_eave, z_peak = z_ground + z_eave_h, z_ground + z_peak_h
-        use = (p.get("BLDG_USE") or "").lower()
-        if "single family" in use:
-            ext_mi = 0 if (int(abs(cx * 3 + cy * 7)) % 2 == 0) else 1
-            roof_mi = 0
-        elif "multi family" in use:
-            ext_mi = 2; roof_mi = 1
-        else:
-            ext_mi = 3; roof_mi = 1
 
-        dist_st9 = math.hypot(cx, cy)
+        h_hash = int(abs(cx * 3.7 + cy * 7.3))
+        if is_sf:
+            ext_mi = 0 if (h_hash % 2 == 0) else 1
+            roof_mi = h_hash % 3   # Varied charcoal, cedar-brown, slate architectural shingles!
+        elif "multi family" in use:
+            ext_mi = 2
+            roof_mi = (h_hash % 3) if is_pitched else (3 if (h_hash % 2 == 0) else 4)
+        else:
+            ext_mi = 3
+            roof_mi = (h_hash % 3) if is_pitched else (3 if (h_hash % 2 == 0) else 4)
+
+        obx, oby, lu, lv, ux, uy, vx, vy, best_edge, poly_area = _compute_obb(ring_xy)
+        # Convert OBB yaw from Blender (+X=E, +Y=N) to Godot (+X=E, -Z=N): direction (ux, 0, -uy) -> rotation_y = atan2(uy, ux)
+        yaw_godot = math.atan2(uy, ux)
+        dist_st9 = math.hypot(obx, oby)
         n = len(ring_xy)
-        if dist_st9 <= 420.0 and point_in_poly_xy(cx, cy, fma9_poly):
-            # Walk-in PBR core building with punched windows, front doorway & interior rooms!
+
+        # Record exact rotated OBB for EVERY building in FMA 09 (streamed efficiently by CollisionStreamer!)
+        # Note: skip buildings closer than 9.0m to Chavez Blvd centerline so roadway stays 100% clear!
+        if not (abs(obx - (-36.03)) < 8.5 and abs(oby) < 400.0):
+            if dist_st9 < 220.0 and point_in_poly_xy(obx, oby, fma9_poly) and lu >= 4.0 and lv >= 4.0:
+                # Walk-in core building -> hollow 4-wall + open doorway + solid floor & roof collider!
+                walkin_colliders.append([
+                    round(obx, 1), round(-oby, 1), round(lu, 1), round(lv, 1),
+                    round(yaw_godot, 3), round(z_ground, 1), round(z_eave, 1), round(z_peak, 1)
+                ])
+            else:
+                building_obbs.append([
+                    round(obx, 1), round(-oby, 1), round(lu, 1), round(lv, 1),
+                    round(yaw_godot, 3), round(z_ground - 0.5, 1), round(z_eave + (0.6 if not is_pitched else (z_peak - z_eave) * 0.45), 1)
+                ])
+
+        if dist_st9 <= 390.0 and point_in_poly_xy(obx, oby, fma9_poly):
+            # Assign inner building to 4x4 sub-chunk for instant hardware frustum culling!
+            icx = min(IGRID - 1, max(0, int((obx + 420.0) / 840.0 * IGRID)))
+            icy = min(IGRID - 1, max(0, int((oby + 420.0) / 840.0 * IGRID)))
+            bmw = in_w[icy][icx]
+            bmg = in_g[icy][icx]
+            bmr = in_r[icy][icx]
+
             st_n = max(1, min(5, int(stories) if (stories and stories > 0) else int(round((z_eave - z_ground) / 3.1))))
-            sh = max(2.5, (z_eave - z_ground) / st_n)
+            sh = max(2.6, (z_eave - z_ground) / st_n)
+            w_thick = 0.24
+
+            # Solid foundation skirt below ground (zero floating corners on Portland hills!)
             for i in range(n):
                 ni = (i + 1) % n
                 x0, y0 = ring_xy[i]; x1, y1 = ring_xy[ni]
                 try:
-                    bm_in_w.faces.new((bm_in_w.verts.new((x0,y0,z_base)), bm_in_w.verts.new((x1,y1,z_base)),
-                                       bm_in_w.verts.new((x1,y1,z_ground)), bm_in_w.verts.new((x0,y0,z_ground)))).material_index = ext_mi
+                    bmw.faces.new((bmw.verts.new((x0,y0,z_base)), bmw.verts.new((x1,y1,z_base)),
+                                   bmw.verts.new((x1,y1,z_ground + 0.05)), bmw.verts.new((x0,y0,z_ground + 0.05)))).material_index = ext_mi
                 except ValueError: pass
-            inset = [(cx + (x - cx)*0.90, cy + (y - cy)*0.90) for x, y in ring_xy]
+
+            # Interior hardwood floors + solid top ceiling slab (NEVER see sky from inside!)
+            inset = [(obx + (x - obx) * 0.92, oby + (y - oby) * 0.92) for x, y in ring_xy]
             tris = ear_clip_triangulate(inset)
-            xs = [x for x, y in inset]; ys = [y for x, y in inset]
-            sx_b, sy_b = max(xs) - min(xs), max(ys) - min(ys)
-            best_len, best_edge, yaw_b = 0.0, 0, 0.0
-            for i in range(n):
-                dx, dy = ring_xy[(i+1)%n][0]-ring_xy[i][0], ring_xy[(i+1)%n][1]-ring_xy[i][1]
-                ll = math.hypot(dx, dy)
-                if ll > best_len: best_len, best_edge, yaw_b = ll, i, math.atan2(dy, dx)
             for fl in range(st_n):
-                zf = z_ground + fl * sh + 0.06
-                fvs = [bm_in_w.verts.new((x, y, zf)) for x, y in inset]
+                zf = z_ground + fl * sh + 0.08
+                fvs = [bmw.verts.new((x, y, zf)) for x, y in inset]
                 for i0, i1, i2 in tris:
-                    try: bm_in_w.faces.new((fvs[i0], fvs[i1], fvs[i2])).material_index = 5
+                    try: bmw.faces.new((fvs[i0], fvs[i1], fvs[i2])).material_index = 5
                     except ValueError: pass
-                if sx_b > 5.8 and sy_b > 5.8:
-                    zpt = zf + sh - 0.16
-                    for px0, px1 in ((cx-sx_b*0.32, cx-0.7), (cx+0.7, cx+sx_b*0.32)):
-                        if point_in_poly_xy(px0, cy, inset) and point_in_poly_xy(px1, cy, inset):
-                            try:
-                                bm_in_w.faces.new((bm_in_w.verts.new((px0,cy,zf)), bm_in_w.verts.new((px1,cy,zf)),
-                                                   bm_in_w.verts.new((px1,cy,zpt)), bm_in_w.verts.new((px0,cy,zpt)))).material_index = 4
-                            except ValueError: pass
-                    for qx, qy in ((cx-sx_b*0.18, cy-sy_b*0.18), (cx+sx_b*0.18, cy+sy_b*0.18)):
-                        if point_in_poly_xy(qx, qy, inset):
-                            furniture_list.append((qx, qy, zf, yaw_b, 0.0, 1.9, 1.2, 0.65, rng.randrange(5)))
+            # Solid interior top ceiling facing downward (blocks sky even before roof!)
+            cvs = [bmw.verts.new((x, y, z_eave - 0.10)) for x, y in inset]
+            for i0, i1, i2 in tris:
+                try: bmw.faces.new((cvs[i2], cvs[i1], cvs[i0])).material_index = 4
+                except ValueError: pass
+
+            # REAL 0.24m SOLID DOUBLE-SIDED WALLS WITH RECESSED WINDOW JAMBS & OPEN FRONT DOORWAY!
             for i in range(n):
                 ni = (i + 1) % n
                 x0, y0 = ring_xy[i]; x1, y1 = ring_xy[ni]
-                elen = math.hypot(x1 - x0, y1 - y0)
-                if elen >= 3.2:
-                    n_w = max(1, min(5, int(elen / 3.8)))
+                dx, dy = x1 - x0, y1 - y0
+                elen = math.hypot(dx, dy)
+                if elen < 0.2: continue
+                # CCW polygon -> inward normal is (-dy/elen, +dx/elen)!
+                inx, iny = -dy / elen, dx / elen
+                if elen >= 3.0:
+                    n_w = max(1, min(4, int(elen / 4.2)))
                     for fl in range(st_n):
                         zb = z_ground + fl * sh; zt = z_ground + (fl + 1) * sh
-                        ws0, ws1 = zb + sh*0.30, zb + sh*0.78
+                        ws0, ws1 = zb + sh * 0.28, zb + sh * 0.78
                         door_wall = (fl == 0 and i == best_edge)
-                        bm_in_w.faces.new((bm_in_w.verts.new((x0,y0,ws1)), bm_in_w.verts.new((x1,y1,ws1)),
-                                           bm_in_w.verts.new((x1,y1,zt)), bm_in_w.verts.new((x0,y0,zt)))).material_index = ext_mi
+                        # Top lintel band above windows/door
+                        _add_solid_wall_panel(bmw, x0, y0, x1, y1, ws1, zt, inx, iny, w_thick, ext_mi, 4, 6, cap_bot=True)
                         ct = 0.0
                         for wi in range(n_w):
                             tc = (wi + 0.5) / n_w
-                            hw = min(0.24 / n_w * 1.45, 0.72 / max(elen, 0.1))
-                            ta, tb = max(ct + 0.04, tc - hw), min(0.96, tc + hw)
-                            if ta > ct + 0.005:
-                                pa = (x0+(x1-x0)*ct, y0+(y1-y0)*ct); pb = (x0+(x1-x0)*ta, y0+(y1-y0)*ta)
-                                bm_in_w.faces.new((bm_in_w.verts.new((pa[0],pa[1],zb)), bm_in_w.verts.new((pb[0],pb[1],zb)),
-                                                   bm_in_w.verts.new((pb[0],pb[1],ws1)), bm_in_w.verts.new((pa[0],pa[1],ws1)))).material_index = ext_mi
-                            ga = (x0+(x1-x0)*ta, y0+(y1-y0)*ta); gb = (x0+(x1-x0)*tb, y0+(y1-y0)*tb)
+                            hw = min(0.22 / n_w * 1.35, 0.68 / max(elen, 0.1))
+                            ta, tb = max(ct + 0.05, tc - hw), min(0.95, tc + hw)
+                            if ta > ct + 0.008:
+                                pa = (x0 + dx * ct, y0 + dy * ct); pb = (x0 + dx * ta, y0 + dy * ta)
+                                _add_solid_wall_panel(bmw, pa[0], pa[1], pb[0], pb[1], zb, ws1, inx, iny, w_thick, ext_mi, 4, 6, cap_right=True)
+                            ga = (x0 + dx * ta, y0 + dy * ta); gb = (x0 + dx * tb, y0 + dy * tb)
                             if not (door_wall and wi == 0):
-                                bm_in_w.faces.new((bm_in_w.verts.new((ga[0],ga[1],zb)), bm_in_w.verts.new((gb[0],gb[1],zb)),
-                                                   bm_in_w.verts.new((gb[0],gb[1],ws0)), bm_in_w.verts.new((ga[0],ga[1],ws0)))).material_index = ext_mi
-                                bm_in_g.faces.new((bm_in_g.verts.new((ga[0],ga[1],ws0)), bm_in_g.verts.new((gb[0],gb[1],ws0)),
-                                                   bm_in_g.verts.new((gb[0],gb[1],ws1)), bm_in_g.verts.new((ga[0],ga[1],ws1)))).material_index = 0
+                                # Solid spandrel below window + recessed 3D sill + double-sided architectural glass!
+                                _add_solid_wall_panel(bmw, ga[0], ga[1], gb[0], gb[1], zb, ws0, inx, iny, w_thick, ext_mi, 4, 6, cap_top=True)
+                                gx0, gy0 = ga[0] + inx * (w_thick * 0.5), ga[1] + iny * (w_thick * 0.5)
+                                gx1, gy1 = gb[0] + inx * (w_thick * 0.5), gb[1] + iny * (w_thick * 0.5)
+                                try:
+                                    bmg.faces.new((bmg.verts.new((gx0,gy0,ws0)), bmg.verts.new((gx1,gy1,ws0)),
+                                                   bmg.verts.new((gx1,gy1,ws1)), bmg.verts.new((gx0,gy0,ws1)))).material_index = 0
+                                    bmg.faces.new((bmg.verts.new((gx1,gy1,ws0)), bmg.verts.new((gx0,gy0,ws0)),
+                                                   bmg.verts.new((gx0,gy0,ws1)), bmg.verts.new((gx1,gy1,ws1)))).material_index = 0
+                                except ValueError: pass
                             ct = tb
-                        if ct < 0.995:
-                            pa = (x0+(x1-x0)*ct, y0+(y1-y0)*ct)
-                            bm_in_w.faces.new((bm_in_w.verts.new((pa[0],pa[1],zb)), bm_in_w.verts.new((x1,y1,zb)),
-                                               bm_in_w.verts.new((x1,y1,ws1)), bm_in_w.verts.new((pa[0],pa[1],ws1)))).material_index = ext_mi
+                        if ct < 0.992:
+                            pa = (x0 + dx * ct, y0 + dy * ct)
+                            _add_solid_wall_panel(bmw, pa[0], pa[1], x1, y1, zb, ws1, inx, iny, w_thick, ext_mi, 4, 6, cap_left=True)
                 else:
-                    bm_in_w.faces.new((bm_in_w.verts.new((x0,y0,z_ground)), bm_in_w.verts.new((x1,y1,z_ground)),
-                                       bm_in_w.verts.new((x1,y1,z_eave)), bm_in_w.verts.new((x0,y0,z_eave)))).material_index = ext_mi
-            add_roof(bm_in_r, ring_xy, z_eave, z_peak, is_pitched, roof_mi)
-            # Clean convex outer bounding box for vehicle collision (only for buildings right along roads, not trapping player!)
-            if dist_st9 < 260.0:
-                rx = [x for x, y in ring_xy]; ry = [y for x, y in ring_xy]
-                building_colliders.append([round(0.5*(min(rx)+max(rx)),1), round(-0.5*(min(ry)+max(ry)),1),
-                                           round(max(rx)-min(rx),1), round(max(ry)-min(ry),1),
-                                           round(z_ground,1), round(z_eave,1)])
+                    _add_solid_wall_panel(bmw, x0, y0, x1, y1, z_ground, z_eave, inx, iny, w_thick, ext_mi, 4, 6)
+
+            add_realistic_roof(bmr, ring_xy, obx, oby, lu, lv, ux, uy, vx, vy, poly_area, z_eave, z_peak, is_pitched, roof_mi, True)
             inner_cnt += 1
         else:
-            # Outer FMA 09 & context -> assigned to 4x4 spatial grid chunk for 60 FPS frustum/distance culling!
-            gx = min(GRID - 1, max(0, int((cx - xmin) / max(xmax - xmin, 1.0) * GRID)))
-            gy = min(GRID - 1, max(0, int((cy - ymin) / max(ymax - ymin, 1.0) * GRID)))
+            # Outer FMA 09 & context -> assigned to 4x4 spatial grid chunk with REALISTIC ROOFS!
+            gx = min(GRID - 1, max(0, int((obx - xmin) / max(xmax - xmin, 1.0) * GRID)))
+            gy = min(GRID - 1, max(0, int((oby - ymin) / max(ymax - ymin, 1.0) * GRID)))
             bmw, bmr = chunk_w[gy][gx], chunk_r[gy][gx]
             bv = [bmw.verts.new((x, y, z_base)) for x, y in ring_xy]
             tv = [bmw.verts.new((x, y, z_eave)) for x, y in ring_xy]
@@ -550,50 +848,63 @@ def build_pbr_chunked_buildings(dem: DEMSampler, proj: LocalProjection, fma9_pol
                 ni = (i + 1) % n
                 try: bmw.faces.new((bv[i], bv[ni], tv[ni], tv[i])).material_index = ext_mi
                 except ValueError: pass
-            add_roof(bmr, ring_xy, z_eave, z_peak, is_pitched, roof_mi)
+            add_realistic_roof(bmr, ring_xy, obx, oby, lu, lv, ux, uy, vx, vy, poly_area, z_eave, z_peak, is_pitched, roof_mi, False)
             outer_cnt += 1
 
     col = bpy.context.scene.collection
-    def fin(bm, nm, mats, uv_s=0.35):
+    def fin(bm, nm, mats, uv_s=0.35, planar_roof_uv=False):
         me = bpy.data.meshes.new(nm + "_Mesh"); bm.to_mesh(me); bm.free()
-        _box_project_uvs(me, uv_scale=uv_s)
+        if planar_roof_uv:
+            if not me.uv_layers: me.uv_layers.new(name="UVMap")
+            uvd = me.uv_layers.active.data; vs = me.vertices
+            for poly in me.polygons:
+                # Planar XY projection for roof slopes & decks -> crisp unstretched shingles from sky & street!
+                if abs(poly.normal.z) > 0.28:
+                    for li in poly.loop_indices:
+                        co = vs[me.loops[li].vertex_index].co
+                        uvd[li].uv = (co.x * uv_s, co.y * uv_s)
+                else:
+                    nx, ny = abs(poly.normal.x), abs(poly.normal.y)
+                    for li in poly.loop_indices:
+                        co = vs[me.loops[li].vertex_index].co
+                        uvd[li].uv = (co.y * uv_s, co.z * uv_s) if nx >= ny else (co.x * uv_s, co.z * uv_s)
+        else:
+            _box_project_uvs(me, uv_scale=uv_s)
         for m in mats: me.materials.append(m)
         o = bpy.data.objects.new(nm, me); col.objects.link(o); return o
 
-    oiw = fin(bm_in_w, "V4_Inner420m_Walls_PBR", wall_mats, 0.38)
-    oig = fin(bm_in_g, "V4_Inner420m_Glass", [m_glass], 0.5)
-    oir = fin(bm_in_r, "V4_Inner420m_Roofs_Removable", roof_mats, 0.35)
+    in_wall_objs, in_roof_objs = [], []
+    for r in range(IGRID):
+        for c in range(IGRID):
+            if len(in_w[r][c].faces) > 0:
+                in_wall_objs.append(fin(in_w[r][c], f"InnerWall_{r}_{c}", wall_mats, 0.38))
+            if len(in_g[r][c].faces) > 0:
+                in_wall_objs.append(fin(in_g[r][c], f"InnerGlass_{r}_{c}", [m_glass], 0.50))
+            if len(in_r[r][c].faces) > 0:
+                in_roof_objs.append(fin(in_r[r][c], f"InnerRoof_{r}_{c}", roof_mats, 0.42, planar_roof_uv=True))
+    _export_glb(in_wall_objs, OUT_ASSETS / "buildings_inner_v4.glb")
+    _export_glb(in_roof_objs, OUT_ASSETS / "buildings_inner_roofs_v4.glb")
 
-    bm_ft = bmesh.new(); bmesh.ops.create_cube(bm_ft, size=1.0, matrix=Matrix.Translation((0,0,0.5)))
-    bmesh.ops.triangulate(bm_ft, faces=bm_ft.faces)
-    fv = [(v.co.x,v.co.y,v.co.z) for v in bm_ft.verts]; ff = [tuple(v.index for v in f.verts) for f in bm_ft.faces]
-    bm_ft.free()
-    fmats = [make_material(bpy, f"V4_Furn_{i}", c, 0.72) for i, c in enumerate(((0.16,0.24,0.40),(0.44,0.14,0.16),(0.28,0.16,0.10),(0.48,0.32,0.18),(0.76,0.74,0.70)))]
-    oif = build_vectorized_mesh_rot(bpy, "V4_Inner420m_Furniture", fv, ff, [0]*len(ff), [False]*len(ff), furniture_list, fmats, replace_mat_src=0)
-    col.objects.link(oif)
-    _export_glb([oiw, oig, oif], OUT_ASSETS / "buildings_inner_v4.glb")
-    _export_glb([oir], OUT_ASSETS / "buildings_inner_roofs_v4.glb")
-
-    # Export 16 lightweight spatial outer chunks (single fast GLB with 16 named chunk nodes for native Godot culling!)
     chunk_wall_objs, chunk_roof_objs = [], []
     for r in range(GRID):
         for c in range(GRID):
             if len(chunk_w[r][c].faces) > 0:
                 chunk_wall_objs.append(fin(chunk_w[r][c], f"ChunkWall_{r}_{c}", wall_mats[:4], 0.25))
             if len(chunk_r[r][c].faces) > 0:
-                chunk_roof_objs.append(fin(chunk_r[r][c], f"ChunkRoof_{r}_{c}", roof_mats, 0.25))
+                chunk_roof_objs.append(fin(chunk_r[r][c], f"ChunkRoof_{r}_{c}", roof_mats, 0.36, planar_roof_uv=True))
     _export_glb(chunk_wall_objs, OUT_ASSETS / "buildings_outer_chunks_v4.glb")
     _export_glb(chunk_roof_objs, OUT_ASSETS / "buildings_outer_roofs_v4.glb")
-    print(f"  Built {inner_cnt} PBR walk-in core buildings + {outer_cnt} spatially chunked outer buildings in {time.time()-t0:.2f}s!", flush=True)
-    return building_colliders
+    print(f"  Built {inner_cnt} SOLID-WALL walk-in buildings + {outer_cnt} outer buildings with REALISTIC ROOFS "
+          f"({len(walkin_colliders)} walk-in + {len(building_obbs)} OBB colliders) in {time.time()-t0:.2f}s!", flush=True)
+    return building_obbs, walkin_colliders
 
 
 # =============================================================================
 # 4. EXPORT EXACT GPS MULTIMESH INSTANCE TABLES (REAL TREES, PBOT STREETLIGHTS, HYDRANTS, SIGNALS!)
 # =============================================================================
 
-def export_v4_multimesh_instances(dem: DEMSampler, proj: LocalProjection, fma9_poly: list, study_xy_bounds: tuple, bldg_colliders: list):
-    print("\n=== 4. Exporting GPU MultiMesh GPS Instance Tables (Real Trees, PBOT Streetlights, Signals, Stops, Hydrants) ===", flush=True)
+def export_v4_multimesh_instances(dem: DEMSampler, proj: LocalProjection, fma9_poly: list, study_xy_bounds: tuple, bldg_obbs: list, walkin_cols: list):
+    print("\n=== 4. Exporting GPU MultiMesh Tables + OBB/Walk-In Colliders + 193x193 Jolt DEM HeightMap ===", flush=True)
     t0 = time.time()
     xmin, ymin, xmax, ymax = study_xy_bounds
     rng = random.Random(2026)
@@ -622,6 +933,7 @@ def export_v4_multimesh_instances(dem: DEMSampler, proj: LocalProjection, fma9_p
             if not g or g.get("type") != "Point": continue
             x, y = proj.ll_to_xy(*g["coordinates"])
             if -58.0 <= x <= 32.0 and -35.0 <= y <= 72.0: continue
+            if abs(x - (-36.03)) < 7.2 and abs(y) < 420.0: continue  # Keep Chavez Blvd lanes 100% clear!
             if math.hypot(x, y) > max_dist: continue
             if not (xmin + 20 <= x <= xmax - 20 and ymin + 20 <= y <= ymax - 20): continue
             props = feat.get("properties", {})
@@ -636,7 +948,7 @@ def export_v4_multimesh_instances(dem: DEMSampler, proj: LocalProjection, fma9_p
             elif not is_con and len(broadleaves) < 4800:
                 broadleaves.append(rec)
 
-    # Real Official PortlandMaps PBOT Streetlights!
+    # Real Official PortlandMaps PBOT Streetlights (oriented perpendicular to Chavez Blvd where along Chavez!)
     streetlights = []
     sl_path = DATA_DIR / "pbot_streetlights.geojson"
     if sl_path.exists():
@@ -645,13 +957,19 @@ def export_v4_multimesh_instances(dem: DEMSampler, proj: LocalProjection, fma9_p
             g = feat.get("geometry")
             if not g or g.get("type") != "Point": continue
             x, y = proj.ll_to_xy(*g["coordinates"])
+            if abs(x - (-36.03)) < 6.5 and abs(y) < 420.0: continue  # Keep Chavez roadway clear!
             d = math.hypot(x, y)
             if d > 1100.0: continue
             raw_sl.append((d, x, y))
         raw_sl.sort(key=lambda t: t[0])
         for d, x, y in raw_sl[:950]:
             tz = dem.sample(x, y, use_local=(d < 80.0))
-            streetlights.append([round(x, 1), round(tz, 2), round(-y, 1), round(rng.uniform(0, 6.28), 2)])
+            # Point cobra-head mast arm cleanly over Chavez Blvd if near Chavez!
+            if abs(x - (-36.03)) < 14.0:
+                yaw_sl = math.pi * 0.5 if x < -36.03 else -math.pi * 0.5
+            else:
+                yaw_sl = round(rng.uniform(0, 6.28), 2)
+            streetlights.append([round(x, 1), round(tz, 2), round(-y, 1), round(yaw_sl, 2)])
 
     # Real Official PBOT Traffic Signals!
     signals = []
@@ -681,10 +999,23 @@ def export_v4_multimesh_instances(dem: DEMSampler, proj: LocalProjection, fma9_p
         g = feat.get("geometry")
         if not g or g.get("type") != "Point": continue
         x, y = proj.ll_to_xy(*g["coordinates"])
+        if abs(x - (-36.03)) < 6.4 and abs(y) < 420.0: continue
         if point_in_poly_xy(x, y, fma9_poly):
             hyds_3d.append((math.hypot(x, y), round(x, 1), round(dem.sample(x, y) + 0.14, 2), round(-y, 1)))
     hyds_3d.sort(key=lambda t: t[0])
     hydrants_inst = [[h[1], h[2], h[3]] for h in hyds_3d[:320]]
+
+    # 193x193 Continuous USGS DEM HeightMap Grid for Jolt HeightMapShape3D (covers entire 4km x 4km FMA 09!)
+    HM_N = 193
+    hm_min_x, hm_max_x = -2100.0, 2100.0
+    hm_min_z, hm_max_z = -2100.0, 2100.0   # Godot Z = -Blender Y!
+    hm_heights = []
+    for iz in range(HM_N):
+        gz = hm_min_z + (hm_max_z - hm_min_z) * (iz / float(HM_N - 1))
+        by = -gz
+        for ix in range(HM_N):
+            gx = hm_min_x + (hm_max_x - hm_min_x) * (ix / float(HM_N - 1))
+            hm_heights.append(round(float(dem.sample(gx, by)), 2))
 
     out_p = OUT_DATA / "sim_v4_instances.json"
     out_p.write_text(json.dumps({
@@ -694,11 +1025,18 @@ def export_v4_multimesh_instances(dem: DEMSampler, proj: LocalProjection, fma9_p
         "signals": signals,
         "trimet_stops": stops,
         "hydrants_3d": hydrants_inst,
-        "building_colliders": bldg_colliders,
+        "building_obbs": bldg_obbs,
+        "walkin_colliders": walkin_cols,
+        "dem_heightmap": {
+            "n": HM_N,
+            "min_x": hm_min_x, "max_x": hm_max_x,
+            "min_z": hm_min_z, "max_z": hm_max_z,
+            "heights": hm_heights,
+        },
     }))
     print(f"  Saved {out_p.name} ({out_p.stat().st_size/1e6:.2f} MB) in {time.time()-t0:.2f}s -> "
           f"{len(conifers)} conifers, {len(broadleaves)} broadleaf trees, {len(streetlights)} PBOT streetlights, "
-          f"{len(signals)} signals, {len(stops)} TriMet stops, {len(hydrants_inst)} 3D hydrants!", flush=True)
+          f"{len(bldg_obbs)} OBB buildings, {len(walkin_cols)} walk-in buildings, {HM_N}x{HM_N} Jolt HeightMap!", flush=True)
 
 
 def main():
@@ -711,16 +1049,16 @@ def main():
     fma9_raw = json.loads((DATA_DIR / "fma9.geojson").read_text())["features"][0]["geometry"]["coordinates"][0]
     fma9_poly = clean_ring_xy([proj.ll_to_xy(c[0], c[1]) for c in fma9_raw], min_edge=0.5)
 
-    # 1. Upgrade Station 9, Terrain, Roads & Landmarks with Real Poly Haven PBR Maps
+    # 1. Upgrade Station 9, Terrain, Roads & Landmarks with Real Poly Haven PBR Maps & ZERO Z-Fighting
     export_pbr_upgraded_hero_and_terrain()
 
-    # 2. Load DEM cleanly for PBOT Sidewalks, Chunked PBR Buildings & GPU MultiMesh GPS Tables
+    # 2. Load DEM cleanly for Solid Curbed PBOT Sidewalks, Solid-Wall + Realistic-Roof Buildings & Jolt Colliders
     _clear_scene()
     dem = DEMSampler(bpy, DATA_DIR / "dem_fma9.tif", proj, DATA_DIR / "dem_station9.tif")
     build_official_pbot_sidewalks(dem, proj, study_xy_bounds)
-    bldg_cols = build_pbr_chunked_buildings(dem, proj, fma9_poly, study_xy_bounds)
-    export_v4_multimesh_instances(dem, proj, fma9_poly, study_xy_bounds, bldg_cols)
-    print(f"\n=== V4 PBR WORLD & 60 FPS CHUNKED BUILD COMPLETE IN {time.time()-t_all:.1f}s ===", flush=True)
+    bldg_obbs, walkin_cols = build_pbr_chunked_buildings(dem, proj, fma9_poly, study_xy_bounds)
+    export_v4_multimesh_instances(dem, proj, fma9_poly, study_xy_bounds, bldg_obbs, walkin_cols)
+    print(f"\n=== V5 SOLID-WALL, REALISTIC-ROOF & JOLT COLLIDER WORLD BUILD COMPLETE IN {time.time()-t_all:.1f}s ===", flush=True)
 
 
 if __name__ == "__main__":

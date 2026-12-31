@@ -10,6 +10,17 @@ Double-click `Launch_Station9_Simulator.command` or run:
 /opt/homebrew/bin/godot --path ./godot_sim
 ```
 
+## Key Controls (Keyboard + Bluetooth Gamepad)
+- **Walk / Sprint / Jump:** `WASD` + `Shift` + `Space` (Gamepad: Left Stick + `RT` + `A`)
+- **Superman Double-Jump Flight:** Double-tap `Space` (or `A` on Gamepad, or `Tab`/`RB`) — fly freely across all of FMA 09; `Shift`/`RT` for Mach boost, scroll wheel adjusts flight speed (`8–300 m/s`), double-tap `Space`/`A` again to land cleanly on any street or rooftop!
+- **Drive Engine 9:** `F` (Gamepad `Y`) — sit-in driver's seat with live 2× MSAA West-Coast side mirrors, overhead backup camera, BOEC MDT CAD, strobes (`L`), siren (`H`), headlights (`K`), Bay 1 door (`G`), instant clear-road reset (`R`).
+- **Views & Quick Jump:** `V` (Gamepad `LB`) toggles 1st/3rd person; `1–6` quick-jump across Station 9, Engine 9 Cab, 1912 Belmont Firehouse, Laurelhurst, Mt. Tabor & Providence Hospital; `U` toggles the Time-of-Day, Weather & GIS control drawer.
+
+## V5 Highlights
+- **Rendering & AA:** Metal 4.0 Forward+, Apple Silicon **MetalFX Spatial** upscaling, **2× MSAA + SMAA + 8× Anisotropic Filtering**, debanding, MSAA Alpha-to-Coverage foliage, 2× MSAA live vehicle mirrors, hardware occlusion culling, and 2-tier spatial-chunked MultiMesh forest LODs.
+- **Solid Jolt Physics Collisions:** Native Godot 4.8 **Jolt Physics** + continuous 4 km × 4 km USGS DEM `HeightMapShape3D` + spatial 72m `CollisionStreamer` (solid rotated OBBs for all 27,700+ buildings, hollow 4-wall walk-in core buildings with open doorways, solid Station 9 piers/animated Bay 1 door/lockers/roof, solid AI traffic with bumper-to-bumper spacing, and solid tree trunks/streetlights/hydrants).
+- **Accurate Architecture:** Real 0.24m solid double-sided walls and closed overhanging architectural asphalt shingle hipped/gabled roofs (with fascia, soffits & chimneys) + commercial parapet/HVAC rooftops.
+
 ## Full Reproducible Data & Asset Pipeline
 1. Pull official PortlandMaps GIS, USGS 3DEP DEM, Urban Forestry trees, water mains, PBOT sidewalks/streetlights & CC0 PBR/3D assets:
    ```bash

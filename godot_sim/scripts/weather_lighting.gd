@@ -123,7 +123,7 @@ func _build_sun_and_moon() -> void:
 	sun_light.shadow_bias = 0.035
 	sun_light.shadow_normal_bias = 1.15
 	sun_light.directional_shadow_mode = DirectionalLight3D.SHADOW_PARALLEL_2_SPLITS
-	sun_light.directional_shadow_max_distance = 190.0
+	sun_light.directional_shadow_max_distance = 135.0
 	sun_light.directional_shadow_blend_splits = true
 	sun_light.light_angular_distance = 0.55
 	add_child(sun_light)

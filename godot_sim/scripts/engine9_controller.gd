@@ -70,16 +70,17 @@ var _body_roll: float = 0.0
 
 func _ready() -> void:
 	name = "Engine9_Drivable"
-	# Collision Layer 3 (Vehicles); Mask Layer 2 (Clean solid building walls ONLY — NEVER snags ground seams!)
+	# Layer 3 (bit 4 = Vehicles); Mask Layer 2 (Buildings/Walls/Bay Doors) | Layer 3 (Other Vehicles/Buses!) | Layer 5 (Poles/Trees/Hydrants!)
 	collision_layer = 4
-	collision_mask = 2
+	collision_mask = 2 | 4 | 16
+	safe_margin = 0.03
 
-	# Rounded capsule-like box hull that slides cleanly off walls and never wedges!
+	# Clean solid apparatus hull (slides smoothly off walls/vehicles in Jolt Physics without ever wedging!)
 	var col := CollisionShape3D.new()
 	var box := BoxShape3D.new()
-	box.size = Vector3(2.42, 2.50, 8.80)
+	box.size = Vector3(2.44, 2.70, 9.10)
 	col.shape = box
-	col.position = Vector3(0.0, 1.55, 0.0)
+	col.position = Vector3(0.0, 1.50, 0.0)
 	add_child(col)
 
 	visual_pivot = Node3D.new()
@@ -147,15 +148,15 @@ func _build_cameras() -> void:
 	cab_camera.far = 5500.0
 	cab_cam_pivot.add_child(cab_camera)
 
-	# 3rd-Person Chase Camera: Sees Layer 1 (World) + Layer 2 (Real 19,290-tri Pierce Exterior!) + Layer 8 (Outer FMA Skyline!)
+	# 3rd-Person Chase Camera: Sees Layer 1 (World) + Layer 2 (Real Pierce Exterior!) + Layer 8 (Outer FMA Skyline!)
 	chase_yaw_pivot = Node3D.new()
-	chase_yaw_pivot.position = Vector3(0.0, 3.6, 0.0)
+	chase_yaw_pivot.position = Vector3(0.0, 3.35, 0.0)
 	add_child(chase_yaw_pivot)
 
 	chase_spring = SpringArm3D.new()
-	chase_spring.spring_length = 11.2
-	chase_spring.collision_mask = 2   # Only avoids solid building walls!
-	chase_spring.margin = 0.45
+	chase_spring.spring_length = 9.4
+	chase_spring.collision_mask = 2 | 16   # Pulls cleanly clear of Station 9 brick walls & street poles!
+	chase_spring.margin = 0.55
 	chase_spring.add_excluded_object(get_rid())
 	chase_yaw_pivot.add_child(chase_spring)
 
@@ -163,7 +164,7 @@ func _build_cameras() -> void:
 	chase_camera.name = "Engine9_ChaseCamera_3P"
 	chase_camera.cull_mask = 1 | 2 | 8
 	chase_camera.fov = 62.0
-	chase_camera.near = 0.15
+	chase_camera.near = 0.18
 	chase_camera.far = 6000.0
 	chase_spring.add_child(chase_camera)
 
@@ -201,8 +202,8 @@ func _create_mirror_unit(
 	vp.size = vp_res
 	vp.own_world_3d = false
 	vp.render_target_update_mode = SubViewport.UPDATE_DISABLED
-	vp.msaa_3d = Viewport.MSAA_DISABLED
-	vp.positional_shadow_atlas_size = 0   # Fast 60 FPS mirrors!
+	vp.msaa_3d = Viewport.MSAA_2X
+	vp.positional_shadow_atlas_size = 0   # Fast crisp AA mirrors!
 	add_child(vp)
 
 	# Mirror Camera sees Layer 1 (World) + Layer 2 (Real 19,290-tri Pierce Exterior Flank!)
@@ -241,7 +242,7 @@ func _build_live_mirrors() -> void:
 		"LeftWestCoastMirror",
 		Vector3(-1.472, 2.06, -3.932), Vector3(0.0, 18.0, 0.0), Vector2(0.22, 0.45),
 		Vector3(-1.58, 2.06, -3.86),   Vector3(-4.0, 173.0, 0.0),
-		Vector2i(256, 420), 52.0, true
+		Vector2i(320, 512), 52.0, true
 	)
 	left_mirror_vp = lm[0]; left_mirror_cam = lm[1]; left_mirror_mount = lm[2]
 
@@ -249,7 +250,7 @@ func _build_live_mirrors() -> void:
 		"RightWestCoastMirror",
 		Vector3( 1.468, 2.06, -3.928), Vector3(0.0, -28.0, 0.0), Vector2(0.22, 0.45),
 		Vector3( 1.58, 2.06, -3.86),   Vector3(-4.0, -173.0, 0.0),
-		Vector2i(256, 420), 52.0, true
+		Vector2i(320, 512), 52.0, true
 	)
 	right_mirror_vp = rm[0]; right_mirror_cam = rm[1]; right_mirror_mount = rm[2]
 
@@ -257,7 +258,7 @@ func _build_live_mirrors() -> void:
 		"OverheadBackupMonitor",
 		Vector3(0.0, 2.48, -4.148), Vector3(-10.0, 0.0, 0.0), Vector2(0.25, 0.14),
 		Vector3(0.0, 2.72,  4.65),  Vector3(-16.0, 180.0, 0.0),
-		Vector2i(224, 140), 86.0, false
+		Vector2i(256, 160), 86.0, false
 	)
 	backup_vp = bm[0]; backup_cam = bm[1]; backup_mount = bm[2]
 
@@ -380,7 +381,28 @@ func handle_mouse_look(rel: Vector2) -> void:
 
 
 func get_exit_position() -> Vector3:
-	return global_position + (-global_transform.basis.x * 2.2) + (-global_transform.basis.z * 2.4) + Vector3(0.0, 0.25, 0.0)
+	## Physics-verified NON-TRAPPING exit: tests Driver side, Officer side, Rear, & Front clear of ALL solid walls/vehicles!
+	var bx := global_transform.basis.x
+	var bz := global_transform.basis.z
+	var candidates := [
+		global_position + (-bx * 2.55) + (-bz * 2.5) + Vector3(0.0, 0.18, 0.0),  # Left driver door
+		global_position + ( bx * 2.55) + (-bz * 2.5) + Vector3(0.0, 0.18, 0.0),  # Right officer door
+		global_position + ( bz * 5.60) + Vector3(0.0, 0.18, 0.0),                # Rear step clear
+		global_position + (-bz * 5.60) + Vector3(0.0, 0.18, 0.0),                # Front bumper clear
+	]
+	var space := get_world_3d().direct_space_state
+	if space:
+		var cap := CapsuleShape3D.new()
+		cap.radius = 0.30; cap.height = 1.68
+		var q := PhysicsShapeQueryParameters3D.new()
+		q.shape = cap
+		q.collision_mask = 2 | 4 | 16
+		q.exclude = [get_rid()]
+		for c in candidates:
+			q.transform = Transform3D(Basis.IDENTITY, c + Vector3(0.0, 0.90, 0.0))
+			if space.intersect_shape(q, 1).is_empty():
+				return c
+	return candidates[0]
 
 
 func get_speed_mph() -> float:

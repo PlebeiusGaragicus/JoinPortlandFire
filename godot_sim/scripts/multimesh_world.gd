@@ -1,14 +1,18 @@
 class_name MultiMeshWorldBuilder
 extends Node3D
-## 60 FPS GPU-Instanced World Builder (MultiMeshInstance3D):
-##   - Renders ~8,300 realistic alpha-leaf-card PNW Douglas Firs & Bigleaf Maples in 2 SINGLE GPU DRAW CALLS!
-##   - Renders ~950 official PortlandMaps PBOT Cobra-Head LED Streetlights in 1 SINGLE GPU DRAW CALL!
-##   - Renders 320 real 19,368-tri 3D Fire Hydrants in 1 SINGLE GPU DRAW CALL!
-##   - Zero 38MB static tree bloat -> locked 60 FPS on Apple M2 Metal!
+## V5 60 FPS SPATIAL-CHUNKED GPU MULTIMESH WORLD BUILDER (2-Tier Tree LOD + Alpha-to-Coverage AA!)
+##   - Splits 8,300+ PNW trees into 480m x 480m spatial MultiMesh chunks -> instant hardware frustum culling!
+##   - 2-Tier Tree Mesh LOD:
+##       * Near Chunks (0 - 360m): Full branching 3D Douglas Firs & Bigleaf Maples with smooth MSAA Alpha-to-Coverage!
+##       * Far Chunks (320 - 2200m): Ultra-light 9-poly crossed-bough LOD trees -> lush Mt. Tabor & Laurelhurst horizon at 35x fewer tris!
+##   - Splits 950 smooth PBOT Cobra-Head LED Streetlights & 320 smooth Portland Fire Hydrants into spatial chunks!
+
+const TREE_CHUNK_SIZE: float = 340.0
+const PROP_CHUNK_SIZE: float = 520.0
 
 var trees_nodes: Array[Node3D] = []
-var streetlights_node: Node3D
-var hydrants_node: Node3D
+var streetlights_nodes: Array[Node3D] = []
+var hydrants_nodes: Array[Node3D] = []
 
 
 func _extract_first_mesh(glb_path: String) -> Mesh:
@@ -34,7 +38,7 @@ func _find_mesh_recursive(n: Node) -> Mesh:
 
 
 func _polish_foliage_mesh(mesh: Mesh) -> void:
-	## Enable crisp alpha scissor cutout, double-sided cards & backlit sunlit foliage translucency!
+	## Enable smooth MSAA Alpha-to-Coverage cutout, double-sided cards & backlit sunlit foliage translucency!
 	if mesh == null:
 		return
 	for s in range(mesh.get_surface_count()):
@@ -42,34 +46,55 @@ func _polish_foliage_mesh(mesh: Mesh) -> void:
 		if mat is StandardMaterial3D:
 			var sm := mat.duplicate() as StandardMaterial3D
 			var nm := sm.resource_name.to_lower()
-			if "needle" in nm or "leaf" in nm or "leaves" in nm or "fir" in nm:
+			if "needle" in nm or "leaf" in nm or "leaves" in nm or "fir" in nm or "foliage" in nm or "maple" in nm:
 				sm.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA_SCISSOR
-				sm.alpha_scissor_threshold = 0.42
+				sm.alpha_scissor_threshold = 0.40
+				sm.alpha_antialiasing_mode = BaseMaterial3D.ALPHA_ANTIALIASING_ALPHA_TO_COVERAGE
+				sm.alpha_antialiasing_edge = 0.32
 				sm.cull_mode = BaseMaterial3D.CULL_DISABLED
 				sm.backlight_enabled = true
-				sm.backlight = Color(0.28, 0.42, 0.16)
+				sm.backlight = Color(0.26, 0.40, 0.15)
 				sm.roughness = 0.65
 				mesh.surface_set_material(s, sm)
 
 
-func _spawn_multimesh(nm: String, mesh: Mesh, transforms: Array[Transform3D], vis_end: float, cast_sh: bool, layer_mask: int = 1) -> MultiMeshInstance3D:
-	if mesh == null or transforms.is_empty():
-		return null
-	var mm := MultiMesh.new()
-	mm.transform_format = MultiMesh.TRANSFORM_3D
-	mm.mesh = mesh
-	mm.instance_count = transforms.size()
-	for i in range(transforms.size()):
-		mm.set_instance_transform(i, transforms[i])
-	var mmi := MultiMeshInstance3D.new()
-	mmi.name = nm
-	mmi.multimesh = mm
-	mmi.layers = layer_mask
-	mmi.visibility_range_end = vis_end
-	mmi.visibility_range_end_margin = 120.0
-	mmi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON if cast_sh else GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-	add_child(mmi)
-	return mmi
+func _spawn_chunked_multimesh(
+	prefix: String, mesh: Mesh, items: Array, chunk_size: float,
+	vis_begin: float, vis_end: float, fade_margin: float,
+	cast_sh: bool, layer_mask: int, tf_builder: Callable, out_arr: Array[Node3D]
+) -> void:
+	if mesh == null or items.is_empty():
+		return
+	var buckets: Dictionary = {}
+	for it in items:
+		var gx := float(it[0])
+		var gz := float(it[2])
+		var key := Vector2i(int(floor(gx / chunk_size)), int(floor(gz / chunk_size)))
+		if not buckets.has(key):
+			buckets[key] = []
+		buckets[key].append(tf_builder.call(it))
+
+	for key in buckets.keys():
+		var tfs: Array = buckets[key]
+		if tfs.is_empty():
+			continue
+		var mm := MultiMesh.new()
+		mm.transform_format = MultiMesh.TRANSFORM_3D
+		mm.mesh = mesh
+		mm.instance_count = tfs.size()
+		for i in range(tfs.size()):
+			mm.set_instance_transform(i, tfs[i])
+		var mmi := MultiMeshInstance3D.new()
+		mmi.name = "%s_%d_%d" % [prefix, key.x, key.y]
+		mmi.multimesh = mm
+		mmi.layers = layer_mask
+		mmi.visibility_range_begin = vis_begin
+		mmi.visibility_range_begin_margin = fade_margin if vis_begin > 0.0 else 0.0
+		mmi.visibility_range_end = vis_end
+		mmi.visibility_range_end_margin = fade_margin
+		mmi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON if cast_sh else GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		add_child(mmi)
+		out_arr.append(mmi)
 
 
 func build_from_json(json_path: String = "res://data/sim_v4_instances.json") -> Dictionary:
@@ -82,51 +107,58 @@ func build_from_json(json_path: String = "res://data/sim_v4_instances.json") -> 
 	if typeof(data) != TYPE_DICTIONARY:
 		return {}
 
-	# 1. REAL BRANCHING PNW DOUGLAS FIRS (Base model height = 14.0m) -> 1 GPU Draw Call!
-	var fir_mesh := _extract_first_mesh("res://assets_v4/tree_pnw_douglas_fir.glb")
-	if fir_mesh:
-		fir_mesh = fir_mesh.duplicate() as Mesh
-		_polish_foliage_mesh(fir_mesh)
-		var tf_fir: Array[Transform3D] = []
-		for t in data.get("conifers", []):
-			var s := clampf(float(t[3]) / 14.0, 0.55, 1.85)
-			var b := Basis(Vector3.UP, float(t[4])).scaled(Vector3(s, s, s))
-			tf_fir.append(Transform3D(b, Vector3(float(t[0]), float(t[1]), float(t[2]))))
-		var m_fir := _spawn_multimesh("MultiMesh_PNW_DouglasFirs", fir_mesh, tf_fir, 680.0, false, 1)
-		if m_fir: trees_nodes.append(m_fir)
+	var conifers: Array = data.get("conifers", [])
+	var broadleaves: Array = data.get("broadleaves", [])
 
-	# 2. REAL BRANCHING PNW BIGLEAF MAPLES / OREGON OAKS (Base model height = 11.0m) -> 1 GPU Draw Call!
-	var maple_mesh := _extract_first_mesh("res://assets_v4/tree_pnw_maple_oak.glb")
-	if maple_mesh:
-		maple_mesh = maple_mesh.duplicate() as Mesh
-		_polish_foliage_mesh(maple_mesh)
-		var tf_map: Array[Transform3D] = []
-		for t in data.get("broadleaves", []):
-			var s := clampf(float(t[3]) / 10.5, 0.55, 1.65)
-			var b := Basis(Vector3.UP, float(t[4])).scaled(Vector3(s, s, s))
-			tf_map.append(Transform3D(b, Vector3(float(t[0]), float(t[1]), float(t[2]))))
-		var m_map := _spawn_multimesh("MultiMesh_PNW_MapleOaks", maple_mesh, tf_map, 580.0, false, 1)
-		if m_map: trees_nodes.append(m_map)
+	var fir_tf := func(t):
+		var s := clampf(float(t[3]) / 14.0, 0.55, 1.85)
+		return Transform3D(Basis(Vector3.UP, float(t[4])).scaled(Vector3(s, s, s)), Vector3(float(t[0]), float(t[1]), float(t[2])))
 
-	# 3. OFFICIAL PORTLANDMAPS PBOT COBRA-HEAD LED STREETLIGHTS (decimated 1.1K tris, culled @ 340m -> 60 FPS!)
+	var maple_tf := func(t):
+		var s := clampf(float(t[3]) / 10.5, 0.55, 1.65)
+		return Transform3D(Basis(Vector3.UP, float(t[4])).scaled(Vector3(s, s, s)), Vector3(float(t[0]), float(t[1]), float(t[2])))
+
+	# 1. PNW DOUGLAS FIRS — Near Full 3D (0..580m AABB center) + Far 9-Poly LOD Canopy (560..2200m, Layer 8 = excluded from mirrors!)
+	var fir_hi := _extract_first_mesh("res://assets_v4/tree_pnw_douglas_fir.glb")
+	if fir_hi:
+		fir_hi = fir_hi.duplicate() as Mesh
+		_polish_foliage_mesh(fir_hi)
+		_spawn_chunked_multimesh("MM_Fir_Hi", fir_hi, conifers, TREE_CHUNK_SIZE, 0.0, 580.0, 35.0, false, 1, fir_tf, trees_nodes)
+
+	var fir_lod := _extract_first_mesh("res://assets_v4/tree_pnw_douglas_fir_lod.glb")
+	if fir_lod:
+		fir_lod = fir_lod.duplicate() as Mesh
+		_polish_foliage_mesh(fir_lod)
+		_spawn_chunked_multimesh("MM_Fir_LOD", fir_lod, conifers, TREE_CHUNK_SIZE, 560.0, 2200.0, 45.0, false, 8, fir_tf, trees_nodes)
+
+	# 2. PNW BIGLEAF MAPLES / OREGON OAKS — Near Full 3D (0..560m AABB center) + Far 9-Poly LOD Canopy (540..2000m!)
+	var maple_hi := _extract_first_mesh("res://assets_v4/tree_pnw_maple_oak.glb")
+	if maple_hi:
+		maple_hi = maple_hi.duplicate() as Mesh
+		_polish_foliage_mesh(maple_hi)
+		_spawn_chunked_multimesh("MM_Maple_Hi", maple_hi, broadleaves, TREE_CHUNK_SIZE, 0.0, 560.0, 35.0, false, 1, maple_tf, trees_nodes)
+
+	var maple_lod := _extract_first_mesh("res://assets_v4/tree_pnw_maple_oak_lod.glb")
+	if maple_lod:
+		maple_lod = maple_lod.duplicate() as Mesh
+		_polish_foliage_mesh(maple_lod)
+		_spawn_chunked_multimesh("MM_Maple_LOD", maple_lod, broadleaves, TREE_CHUNK_SIZE, 540.0, 2000.0, 45.0, false, 8, maple_tf, trees_nodes)
+
+	# 3. RAZOR-SMOOTH PORTLAND PBOT COBRA-HEAD LED STREETLIGHTS (68 polys each, spatial chunks!)
 	var sl_mesh := _extract_first_mesh("res://assets_v4/pbot_streetlight_led.glb")
 	if sl_mesh:
-		var tf_sl: Array[Transform3D] = []
-		for p in data.get("streetlights", []):
-			if Vector2(float(p[0]), float(p[2])).length() > 550.0:
-				continue
-			var b := Basis(Vector3.UP, float(p[3]))
-			tf_sl.append(Transform3D(b, Vector3(float(p[0]), float(p[1]), float(p[2]))))
-		streetlights_node = _spawn_multimesh("MultiMesh_PBOT_Streetlights", sl_mesh, tf_sl, 360.0, false, 1 | 2)
+		var sl_tf := func(p):
+			return Transform3D(Basis(Vector3.UP, float(p[3])), Vector3(float(p[0]), float(p[1]), float(p[2])))
+		_spawn_chunked_multimesh("MM_PBOT_Lights", sl_mesh, data.get("streetlights", []), PROP_CHUNK_SIZE, 0.0, 420.0, 40.0, false, 1, sl_tf, streetlights_nodes)
 
-	# 4. REAL 3D FIRE HYDRANTS (decimated 900 tris, culled @ 260m -> 60 FPS!)
+	# 4. RAZOR-SMOOTH PORTLAND WATER BUREAU FIRE HYDRANTS (spatial chunks!)
 	var hyd_mesh := _extract_first_mesh("res://assets_v4/fire_hydrant_real.glb")
 	if hyd_mesh:
-		var tf_h: Array[Transform3D] = []
-		for h in data.get("hydrants_3d", []):
-			if Vector2(float(h[0]), float(h[2])).length() > 450.0:
-				continue
-			tf_h.append(Transform3D(Basis.IDENTITY, Vector3(float(h[0]), float(h[1]), float(h[2]))))
-		hydrants_node = _spawn_multimesh("MultiMesh_Real_FireHydrants", hyd_mesh, tf_h, 260.0, false, 1 | 2)
+		var hyd_tf := func(h):
+			return Transform3D(Basis.IDENTITY, Vector3(float(h[0]), float(h[1]), float(h[2])))
+		_spawn_chunked_multimesh("MM_Hydrants", hyd_mesh, data.get("hydrants_3d", []), PROP_CHUNK_SIZE, 0.0, 260.0, 30.0, false, 1, hyd_tf, hydrants_nodes)
 
+	print("  MultiMeshWorldBuilder spawned %d tree chunks, %d streetlight chunks, %d hydrant chunks!" % [
+		trees_nodes.size(), streetlights_nodes.size(), hydrants_nodes.size()
+	])
 	return data

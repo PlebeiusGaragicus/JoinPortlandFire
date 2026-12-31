@@ -1,9 +1,13 @@
 class_name PlayerController
 extends CharacterBody3D
-## V4 ZERO-CLIPPING WALKABLE FIREFIGHTER (19,398-tri Real Firefighter in 3rd-Person!) + GOD MODE FLY!
-##   - Collides ONLY with Layer 1 (Smooth Continuous Terrain + Clean Station 9 Floors & Stair Ramp)
-##     and Layer 2 (Clean Solid Station 9 Walls) -> NEVER gets trapped in terrain seams or wedged in vehicles!
-##   - Cameras see Layer 1 (World) + Layer 2 (Real Pierce Fire Engine Exterior)!
+## V5 SOLID-COLLISION FIREFIGHTER + SUPERMAN DOUBLE-JUMP FLIGHT!
+##   - Solid Jolt Physics Collisions: Layer 1 (DEM Terrain & Floors) | Layer 2 (Buildings, Roofs & Walls)
+##     | Layer 3 (Engine 9, TriMet Buses, Cars) | Layer 5 (Lockers, Trees, Streetlights, Hydrants, NPCs)!
+##   - SUPERMAN DOUBLE-JUMP FLIGHT:
+##       * Press Space (or Gamepad A) once = Jump
+##       * Tap Space (or Gamepad A) a 2nd time mid-air (or within 0.42s) = INSTANT SUPERMAN FLIGHT!
+##       * In 3rd-person view, firefighter smoothly pitches forward into horizontal Superman flight pose!
+##       * Double-tap Space/A (or press Tab/RB) again = Cleanly land back on foot onto any street or rooftop!
 
 var world_data: WorldData
 
@@ -12,16 +16,20 @@ var is_first_person: bool = true
 var is_god_mode: bool = false
 var flashlight_on: bool = false
 
-var walk_speed: float = 4.6
-var sprint_speed: float = 8.4
-var jump_velocity: float = 5.6
-var god_fly_speed: float = 38.0
+var walk_speed: float = 4.8
+var sprint_speed: float = 8.6
+var jump_velocity: float = 6.2
+var god_fly_speed: float = 42.0
 var gravity_acc: float = 16.5
 
 var look_yaw: float = 0.0
 var look_pitch: float = -0.05
 var _bob_t: float = 0.0
 var _pole_sliding: bool = false
+var _last_jump_press_ms: int = -10000
+var _jump_was_pressed: bool = false
+var _superman_pitch: float = 0.0
+var force_superman_pose: bool = false
 
 var body_mesh: Node3D
 var head_pivot: Node3D
@@ -34,11 +42,12 @@ var collider: CollisionShape3D
 
 func _ready() -> void:
 	name = "Player_Firefighter"
-	# Layer 8 (Player); Mask Layer 1 (Floors/Terrain) | Layer 2 (Solid Walls) — NEVER wedges inside Layer 3 vehicles!
+	# Layer 4 (bit 8 = Player); Mask 1 (Terrain/Floors) | 2 (Buildings/Walls/Roofs) | 4 (Vehicles!) | 16 (Props/Trees/Lockers!)
 	collision_layer = 8
-	collision_mask = 1 | 2
-	floor_max_angle = deg_to_rad(56.0)
-	floor_snap_length = 0.35
+	collision_mask = 1 | 2 | 4 | 16
+	floor_max_angle = deg_to_rad(54.0)
+	floor_snap_length = 0.30
+	safe_margin = 0.02
 
 	collider = CollisionShape3D.new()
 	var cap := CapsuleShape3D.new()
@@ -48,7 +57,7 @@ func _ready() -> void:
 	collider.position = Vector3(0.0, 0.86, 0.0)
 	add_child(collider)
 
-	# REAL 19,398-TRI PHOTOREALISTIC AMERICAN FIREFIGHTER (3rd-Person Character Model!)
+	# REAL PHOTOREALISTIC AMERICAN FIREFIGHTER (3rd-Person Character Model!)
 	body_mesh = Node3D.new()
 	body_mesh.name = "FirefighterVisual"
 	add_child(body_mesh)
@@ -62,9 +71,9 @@ func _ready() -> void:
 
 	cam_1p = Camera3D.new()
 	cam_1p.name = "Player_Cam_1P"
-	cam_1p.cull_mask = 1 | 2 | 8   # Sees World + Real Pierce Exterior + Outer FMA Skyline!
+	cam_1p.cull_mask = 1 | 2 | 8
 	cam_1p.fov = 72.0
-	cam_1p.near = 0.08
+	cam_1p.near = 0.12
 	cam_1p.far = 6500.0
 	head_pivot.add_child(cam_1p)
 
@@ -79,15 +88,16 @@ func _ready() -> void:
 	spring_3p = SpringArm3D.new()
 	spring_3p.position = Vector3(0.36, 0.22, 0.0)
 	spring_3p.spring_length = 3.5
-	spring_3p.collision_mask = 2   # Only pulls in for solid walls!
-	spring_3p.margin = 0.25
+	spring_3p.collision_mask = 2 | 16
+	spring_3p.margin = 0.28
+	spring_3p.add_excluded_object(get_rid())
 	head_pivot.add_child(spring_3p)
 
 	cam_3p = Camera3D.new()
 	cam_3p.name = "Player_Cam_3P"
 	cam_3p.cull_mask = 1 | 2 | 8
 	cam_3p.fov = 66.0
-	cam_3p.near = 0.10
+	cam_3p.near = 0.12
 	cam_3p.far = 6500.0
 	spring_3p.add_child(cam_3p)
 
@@ -110,14 +120,23 @@ func toggle_perspective() -> void:
 	update_camera_and_mesh()
 
 
-func toggle_god_mode() -> void:
-	is_god_mode = not is_god_mode
+func set_god_mode(enabled: bool) -> void:
+	is_god_mode = enabled
 	collider.disabled = (not is_active) or is_god_mode
 	velocity = Vector3.ZERO
-	if not is_god_mode and world_data:
-		var min_y := world_data.sample_height(global_position.x, global_position.z) + 0.15
-		if global_position.y < min_y:
-			global_position.y = min_y
+	if not is_god_mode:
+		_superman_pitch = 0.0
+		if body_mesh:
+			body_mesh.rotation.x = 0.0
+			body_mesh.position = Vector3.ZERO
+		if world_data:
+			var min_y := world_data.sample_height(global_position.x, global_position.z) + 0.12
+			if global_position.y < min_y:
+				global_position.y = min_y
+
+
+func toggle_god_mode() -> void:
+	set_god_mode(not is_god_mode)
 
 
 func toggle_flashlight() -> void:
@@ -126,7 +145,7 @@ func toggle_flashlight() -> void:
 
 
 func adjust_fly_speed(factor: float) -> void:
-	god_fly_speed = clampf(god_fly_speed * factor, 6.0, 260.0)
+	god_fly_speed = clampf(god_fly_speed * factor, 8.0, 300.0)
 
 
 func update_camera_and_mesh() -> void:
@@ -182,6 +201,27 @@ func _physics_process(delta: float) -> void:
 			_pole_sliding = false
 		return
 
+	# SUPERMAN DOUBLE-JUMP DETECTION (Space or Gamepad A pressed twice within 0.42s, or mid-air!)
+	var jump_now := Input.is_key_pressed(KEY_SPACE) or Input.is_joy_button_pressed(0, JOY_BUTTON_A)
+	var jump_just_pressed := jump_now and not _jump_was_pressed
+	_jump_was_pressed = jump_now
+	if jump_just_pressed:
+		var now_ms := Time.get_ticks_msec()
+		var dt_ms := now_ms - _last_jump_press_ms
+		_last_jump_press_ms = now_ms
+		if not is_god_mode:
+			if (not is_on_floor()) or dt_ms <= 420:
+				# DOUBLE-JUMP ENGAGES SUPERMAN FLIGHT MODE!
+				set_god_mode(true)
+				global_position.y += 0.65
+				velocity = Vector3(velocity.x, 8.0, velocity.z)
+				return
+		else:
+			if dt_ms <= 360:
+				# DOUBLE-TAP SPACE/A IN AIR CLEANLY LANDS BACK ON FOOT!
+				set_god_mode(false)
+				return
+
 	var ix := 0.0
 	var iz := 0.0
 	if Input.is_key_pressed(KEY_W) or Input.is_key_pressed(KEY_UP): iz -= 1.0
@@ -199,16 +239,28 @@ func _physics_process(delta: float) -> void:
 		var cam_basis := head_pivot.global_transform.basis
 		var move_dir := (cam_basis.x * ix + cam_basis.z * iz)
 		var vert := 0.0
-		if Input.is_key_pressed(KEY_SPACE) or Input.is_key_pressed(KEY_E) or Input.is_joy_button_pressed(0, JOY_BUTTON_A): vert += 1.0
+		if jump_now or Input.is_key_pressed(KEY_E): vert += 1.0
 		if Input.is_key_pressed(KEY_CTRL) or Input.is_key_pressed(KEY_Q) or Input.is_key_pressed(KEY_C) or Input.is_joy_button_pressed(0, JOY_BUTTON_B): vert -= 1.0
 		move_dir += Vector3.UP * vert
 		if move_dir.length() > 1.0: move_dir = move_dir.normalized()
-		var spd := god_fly_speed * (2.6 if sprint else 1.0)
-		global_position += move_dir * spd * delta
+		var spd := god_fly_speed * (2.8 if sprint else 1.0)
+		var target_vel := move_dir * spd
+		velocity = velocity.lerp(target_vel, clampf(delta * 8.5, 0.0, 1.0))
+		global_position += velocity * delta
 		if world_data:
-			var floor_lim := world_data.sample_height(global_position.x, global_position.z) + 0.12
-			if global_position.y < floor_lim: global_position.y = floor_lim
-		velocity = move_dir * spd
+			var floor_lim := world_data.sample_height(global_position.x, global_position.z) + 0.14
+			if global_position.y < floor_lim:
+				global_position.y = floor_lim
+				velocity.y = maxf(0.0, velocity.y)
+		# Dynamic Superman horizontal flight tilt in 3rd-person view! (Head forward into -Z, full silhouette centered!)
+		if not is_first_person:
+			var h_frac := 1.0 if force_superman_pose else clampf(Vector2(velocity.x, velocity.z).length() / 22.0, 0.0, 1.0)
+			_superman_pitch = lerpf(_superman_pitch, -deg_to_rad(56.0) * h_frac, delta * 7.5)
+			body_mesh.rotation.x = _superman_pitch
+			body_mesh.position = body_mesh.position.lerp(Vector3(0.0, 0.55 * h_frac, -0.75 * h_frac), delta * 7.5)
+			if h_frac > 0.08:
+				var local_m := global_transform.basis.inverse() * Vector3(velocity.x, 0.0, velocity.z)
+				body_mesh.rotation.y = lerp_angle(body_mesh.rotation.y, atan2(-local_m.x, -local_m.z), delta * 10.0)
 		return
 
 	var dir := (global_transform.basis.x * ix + global_transform.basis.z * iz)
@@ -221,17 +273,17 @@ func _physics_process(delta: float) -> void:
 	if not is_on_floor():
 		velocity.y -= gravity_acc * delta
 	else:
-		velocity.y = -0.2
-		if Input.is_key_pressed(KEY_SPACE) or Input.is_joy_button_pressed(0, JOY_BUTTON_A):
+		velocity.y = -0.25
+		if jump_just_pressed:
 			velocity.y = jump_velocity
 
 	move_and_slide()
 
-	# Guaranteed zero-clipping DEM safety floor (exact Y=0.000 boots on asphalt/sidewalks!)
+	# Smooth DEM ground safety guard (HeightMapShape3D handles solid hills; this catches seams!)
 	if world_data:
 		var dem_y := world_data.sample_height(global_position.x, global_position.z)
-		if global_position.y < dem_y + 0.02:
-			global_position.y = dem_y + 0.04
+		if global_position.y < dem_y - 0.10:
+			global_position.y = dem_y + 0.05
 			velocity.y = maxf(0.0, velocity.y)
 
 	var hspd := Vector2(velocity.x, velocity.z).length()
@@ -241,6 +293,9 @@ func _physics_process(delta: float) -> void:
 	else:
 		head_pivot.position.y = lerpf(head_pivot.position.y, 1.64, delta * 10.0)
 
-	if not is_first_person and hspd > 0.3:
-		var local_move := global_transform.basis.inverse() * Vector3(velocity.x, 0.0, velocity.z)
-		body_mesh.rotation.y = lerp_angle(body_mesh.rotation.y, atan2(-local_move.x, -local_move.z), delta * 10.0)
+	if not is_first_person:
+		body_mesh.rotation.x = lerpf(body_mesh.rotation.x, 0.0, delta * 10.0)
+		body_mesh.position = body_mesh.position.lerp(Vector3.ZERO, delta * 10.0)
+		if hspd > 0.3:
+			var local_move := global_transform.basis.inverse() * Vector3(velocity.x, 0.0, velocity.z)
+			body_mesh.rotation.y = lerp_angle(body_mesh.rotation.y, atan2(-local_move.x, -local_move.z), delta * 10.0)

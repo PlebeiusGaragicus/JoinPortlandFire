@@ -151,10 +151,10 @@ func _build_route_ribbon(call: Dictionary) -> void:
 		var seg := sqrt(dx * dx + dz * dz)
 		if seg < 0.5:
 			continue
-		var nx := -dz / seg * 2.2
-		var nz := dx / seg * 2.2
-		var y0 := world_data.sample_height(x0, z0) + 1.1
-		var y1 := world_data.sample_height(x1, z1) + 1.1
+		var nx := -dz / seg * 0.72
+		var nz := dx / seg * 0.72
+		var y0 := world_data.sample_height(x0, z0) + 0.48
+		var y1 := world_data.sample_height(x1, z1) + 0.48
 		var v0 := Vector3(x0 - nx, y0, z0 - nz)
 		var v1 := Vector3(x0 + nx, y0, z0 + nz)
 		var v2 := Vector3(x1 + nx, y1, z1 + nz)
@@ -166,12 +166,14 @@ func _build_route_ribbon(call: Dictionary) -> void:
 	route_mesh_inst = MeshInstance3D.new()
 	route_mesh_inst.name = "ActiveDispatchRoute"
 	route_mesh_inst.mesh = im
+	route_mesh_inst.layers = 8   # Excluded from 220m mirrors -> cleaner mirrors + faster FPS!
 	route_mesh_inst.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	var rmat := StandardMaterial3D.new()
 	rmat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
 	rmat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
 	rmat.cull_mode = BaseMaterial3D.CULL_DISABLED
-	rmat.albedo_color = Color(0.14, 0.94, 1.0, 0.58)
+	rmat.no_depth_test = false
+	rmat.albedo_color = Color(0.10, 0.88, 1.0, 0.44)
 	route_mesh_inst.material_override = rmat
 	add_child(route_mesh_inst)
 
