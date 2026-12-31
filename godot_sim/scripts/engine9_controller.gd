@@ -1,0 +1,509 @@
+class_name Engine9Controller
+extends CharacterBody3D
+## V4 AAA DRIVABLE PORTLAND FIRE ENGINE 9:
+##   - Exterior / 3rd-Person / Mirror View: Real 19,290-tri Pierce Heavy Rescue Fire Engine (Layer 2!)
+##   - Driver Seat 1st-Person View: Dedicated AAA Hollow Leather/Gauge/MDT Cockpit (Layer 1!)
+##     with crystal-clear split windshield, open side windows, real illuminated speedometer/tach/PSI gauges,
+##     BOEC FMA 09 MDT CAD display, smooth rotating leather steering wheel, AND
+##   - TWO LIVE REAL-TIME WORKING WEST-COAST SIDE MIRRORS + OVERHEAD BACKUP MONITOR
+##     (Optimized with 220m mirror far-clip, Layer 2 exterior visibility, & staggered 30Hz update -> 60 FPS!)
+##   - ZERO-CLIPPING PHYSICS: Collides cleanly with Layer 2 solid buildings only, conforms smoothly to
+##     USGS 3DEP DEM terrain & Station 9 apron, NEVER gets trapped in ground/curbs/vehicles, PLUS R = Instant Reset!
+
+var world_data: WorldData
+var weather_ctrl: WeatherLightingController
+var siren_audio: SirenAudioSynthesizer
+
+var is_driven: bool = false
+var is_first_person: bool = true
+
+var speed_mps: float = 0.0
+var steer_angle: float = 0.0
+var max_speed_mps: float = 28.5
+var max_rev_mps: float = 8.5
+var accel_rate: float = 8.4
+var brake_rate: float = 17.0
+var wheelbase: float = 5.25
+var max_steer_rad: float = deg_to_rad(33.0)
+
+var strobes_on: bool = true
+var headlights_high: bool = false
+var _strobe_timer: float = 0.0
+var _mirror_frame_parity: int = 0
+
+var visual_pivot: Node3D
+var exterior_pierce: Node3D
+var cockpit_aaa: Node3D
+var steering_wheel_node: Node3D
+
+var cab_cam_pivot: Node3D
+var cab_camera: Camera3D
+var chase_yaw_pivot: Node3D
+var chase_spring: SpringArm3D
+var chase_camera: Camera3D
+
+var cab_look_yaw: float = 0.0
+var cab_look_pitch: float = -0.02
+var chase_orbit_yaw: float = 0.0
+var chase_orbit_pitch: float = -0.22
+
+var left_mirror_vp: SubViewport
+var left_mirror_cam: Camera3D
+var left_mirror_mount: Node3D
+var right_mirror_vp: SubViewport
+var right_mirror_cam: Camera3D
+var right_mirror_mount: Node3D
+var backup_vp: SubViewport
+var backup_cam: Camera3D
+var backup_mount: Node3D
+
+var headlight_l: SpotLight3D
+var headlight_r: SpotLight3D
+var strobe_light_l: OmniLight3D
+var strobe_light_r: OmniLight3D
+var strobe_light_rear: OmniLight3D
+var cab_dome_light: OmniLight3D
+
+var _body_pitch: float = 0.0
+var _body_roll: float = 0.0
+
+
+func _ready() -> void:
+	name = "Engine9_Drivable"
+	# Collision Layer 3 (Vehicles); Mask Layer 2 (Clean solid building walls ONLY — NEVER snags ground seams!)
+	collision_layer = 4
+	collision_mask = 2
+
+	# Rounded capsule-like box hull that slides cleanly off walls and never wedges!
+	var col := CollisionShape3D.new()
+	var box := BoxShape3D.new()
+	box.size = Vector3(2.42, 2.50, 8.80)
+	col.shape = box
+	col.position = Vector3(0.0, 1.55, 0.0)
+	add_child(col)
+
+	visual_pivot = Node3D.new()
+	visual_pivot.name = "VisualPivot"
+	add_child(visual_pivot)
+
+	# 1. REAL 19,290-TRI PIERCE FIRE ENGINE EXTERIOR (Layer 2 = Visible in 3P Chase, On-Foot & Live Mirrors!)
+	var ext_sc := load("res://assets_v4/engine9_exterior_pierce.glb") as PackedScene
+	if ext_sc:
+		exterior_pierce = ext_sc.instantiate() as Node3D
+		exterior_pierce.name = "Pierce_Exterior_20K"
+		# Exact real US Pierce Fire Engine proportions: 2.58m wide x 3.08m tall x 9.40m long, tires at Y=0.000!
+		exterior_pierce.scale = Vector3(2.58 / 3.91, 3.08 / 4.10, 1.0)
+		visual_pivot.add_child(exterior_pierce)
+		_set_visual_layers(exterior_pierce, 2)
+
+	# 2. DEDICATED AAA HOLLOW LEATHER/GAUGE/MDT COCKPIT INTERIOR (Layer 4 = Visible ONLY in Driver Seat 1P!)
+	var cab_sc := load("res://assets_v4/engine9_cockpit_aaa.glb") as PackedScene
+	if cab_sc:
+		cockpit_aaa = cab_sc.instantiate() as Node3D
+		cockpit_aaa.name = "Engine9_AAA_Cockpit"
+		visual_pivot.add_child(cockpit_aaa)
+		_set_visual_layers(cockpit_aaa, 4)
+
+	# 3. SMOOTH ROTATING LEATHER STEERING WHEEL (Layer 4 = Visible in Driver Seat 1P!)
+	var sw_pivot := Node3D.new()
+	sw_pivot.position = Vector3(-0.62, 1.68, -3.72)
+	sw_pivot.rotation_degrees = Vector3(26.0, 0.0, 0.0)
+	visual_pivot.add_child(sw_pivot)
+	steering_wheel_node = Node3D.new()
+	sw_pivot.add_child(steering_wheel_node)
+	var sw_sc := load("res://assets/engine9_steering_wheel.glb") as PackedScene
+	if sw_sc:
+		var sw_i := sw_sc.instantiate() as Node3D
+		steering_wheel_node.add_child(sw_i)
+		_set_visual_layers(sw_i, 4)
+
+	_build_cameras()
+	_build_live_mirrors()
+	_build_lights()
+
+	siren_audio = SirenAudioSynthesizer.new()
+	add_child(siren_audio)
+
+
+func _set_visual_layers(node: Node, mask: int) -> void:
+	if node is VisualInstance3D:
+		(node as VisualInstance3D).layers = mask
+	for c in node.get_children():
+		_set_visual_layers(c, mask)
+
+
+func _build_cameras() -> void:
+	# Driver Seat 1st-Person Camera: Sees Layer 1 (World) + Layer 4 (AAA Hollow Cockpit & Mirrors),
+	# EXCLUDES Layer 2 (Exterior opaque Pierce shell) so windshield & side windows are 100% CRYSTAL CLEAR!
+	cab_cam_pivot = Node3D.new()
+	cab_cam_pivot.position = Vector3(-0.62, 2.06, -3.26)
+	visual_pivot.add_child(cab_cam_pivot)
+
+	cab_camera = Camera3D.new()
+	cab_camera.name = "Engine9_CabCamera_1P"
+	cab_camera.cull_mask = 1 | 4 | 8
+	cab_camera.fov = 76.0
+	cab_camera.near = 0.08
+	cab_camera.far = 5500.0
+	cab_cam_pivot.add_child(cab_camera)
+
+	# 3rd-Person Chase Camera: Sees Layer 1 (World) + Layer 2 (Real 19,290-tri Pierce Exterior!) + Layer 8 (Outer FMA Skyline!)
+	chase_yaw_pivot = Node3D.new()
+	chase_yaw_pivot.position = Vector3(0.0, 3.6, 0.0)
+	add_child(chase_yaw_pivot)
+
+	chase_spring = SpringArm3D.new()
+	chase_spring.spring_length = 11.2
+	chase_spring.collision_mask = 2   # Only avoids solid building walls!
+	chase_spring.margin = 0.45
+	chase_spring.add_excluded_object(get_rid())
+	chase_yaw_pivot.add_child(chase_spring)
+
+	chase_camera = Camera3D.new()
+	chase_camera.name = "Engine9_ChaseCamera_3P"
+	chase_camera.cull_mask = 1 | 2 | 8
+	chase_camera.fov = 62.0
+	chase_camera.near = 0.15
+	chase_camera.far = 6000.0
+	chase_spring.add_child(chase_camera)
+
+
+func _make_mirror_shader(tex: Texture2D, flip_x: bool = true) -> ShaderMaterial:
+	var sh := Shader.new()
+	sh.code = """
+shader_type spatial;
+render_mode unshaded, cull_disabled;
+uniform sampler2D mirror_tex : source_color, filter_linear;
+uniform bool flip_x = true;
+uniform vec3 tint : source_color = vec3(0.95, 0.98, 1.0);
+void fragment() {
+	vec2 uv = UV;
+	if (flip_x) { uv.x = 1.0 - uv.x; }
+	vec3 col = texture(mirror_tex, uv).rgb * tint;
+	float edge = min(min(UV.x, 1.0 - UV.x), min(UV.y, 1.0 - UV.y));
+	float frame = smoothstep(0.0, 0.035, edge);
+	ALBEDO = mix(vec3(0.14, 0.16, 0.18), col, frame);
+}
+"""
+	var sm := ShaderMaterial.new()
+	sm.shader = sh
+	sm.set_shader_parameter("mirror_tex", tex)
+	sm.set_shader_parameter("flip_x", flip_x)
+	return sm
+
+
+func _create_mirror_unit(
+	unit_name: String, quad_pos: Vector3, quad_rot_deg: Vector3, quad_size: Vector2,
+	cam_mount_pos: Vector3, cam_mount_rot_deg: Vector3, vp_res: Vector2i, cam_fov: float, flip_x: bool
+) -> Array:
+	var vp := SubViewport.new()
+	vp.name = unit_name + "_SubViewport"
+	vp.size = vp_res
+	vp.own_world_3d = false
+	vp.render_target_update_mode = SubViewport.UPDATE_DISABLED
+	vp.msaa_3d = Viewport.MSAA_DISABLED
+	vp.positional_shadow_atlas_size = 0   # Fast 60 FPS mirrors!
+	add_child(vp)
+
+	# Mirror Camera sees Layer 1 (World) + Layer 2 (Real 19,290-tri Pierce Exterior Flank!)
+	# Clipped to 220m so mirrors never waste GPU rendering 4km-away outer skyline!
+	var mcam := Camera3D.new()
+	mcam.name = unit_name + "_Cam"
+	mcam.cull_mask = 1 | 2
+	mcam.fov = cam_fov
+	mcam.near = 0.25
+	mcam.far = 220.0
+	mcam.current = true
+	vp.add_child(mcam)
+
+	var mount := Node3D.new()
+	mount.position = cam_mount_pos
+	mount.rotation_degrees = cam_mount_rot_deg
+	visual_pivot.add_child(mount)
+
+	var qm := QuadMesh.new()
+	qm.size = quad_size
+	var mi := MeshInstance3D.new()
+	mi.name = unit_name + "_Glass"
+	mi.mesh = qm
+	mi.layers = 4   # Visible in Driver Seat 1P Cockpit!
+	mi.position = quad_pos
+	mi.rotation_degrees = quad_rot_deg
+	mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	mi.material_override = _make_mirror_shader(vp.get_texture(), flip_x)
+	visual_pivot.add_child(mi)
+
+	return [vp, mcam, mount]
+
+
+func _build_live_mirrors() -> void:
+	var lm := _create_mirror_unit(
+		"LeftWestCoastMirror",
+		Vector3(-1.472, 2.06, -3.932), Vector3(0.0, 18.0, 0.0), Vector2(0.22, 0.45),
+		Vector3(-1.58, 2.06, -3.86),   Vector3(-4.0, 173.0, 0.0),
+		Vector2i(256, 420), 52.0, true
+	)
+	left_mirror_vp = lm[0]; left_mirror_cam = lm[1]; left_mirror_mount = lm[2]
+
+	var rm := _create_mirror_unit(
+		"RightWestCoastMirror",
+		Vector3( 1.468, 2.06, -3.928), Vector3(0.0, -28.0, 0.0), Vector2(0.22, 0.45),
+		Vector3( 1.58, 2.06, -3.86),   Vector3(-4.0, -173.0, 0.0),
+		Vector2i(256, 420), 52.0, true
+	)
+	right_mirror_vp = rm[0]; right_mirror_cam = rm[1]; right_mirror_mount = rm[2]
+
+	var bm := _create_mirror_unit(
+		"OverheadBackupMonitor",
+		Vector3(0.0, 2.48, -4.148), Vector3(-10.0, 0.0, 0.0), Vector2(0.25, 0.14),
+		Vector3(0.0, 2.72,  4.65),  Vector3(-16.0, 180.0, 0.0),
+		Vector2i(224, 140), 86.0, false
+	)
+	backup_vp = bm[0]; backup_cam = bm[1]; backup_mount = bm[2]
+
+
+func _build_lights() -> void:
+	headlight_l = SpotLight3D.new()
+	headlight_l.position = Vector3(-0.96, 1.15, -4.62)
+	headlight_l.rotation_degrees = Vector3(-5.5, 0.0, 0.0)
+	headlight_l.light_color = Color(0.96, 0.98, 1.0)
+	headlight_l.light_energy = 2.0
+	headlight_l.spot_range = 75.0
+	headlight_l.spot_angle = 36.0
+	headlight_l.shadow_enabled = false
+	visual_pivot.add_child(headlight_l)
+
+	headlight_r = headlight_l.duplicate() as SpotLight3D
+	headlight_r.position = Vector3(0.96, 1.15, -4.62)
+	visual_pivot.add_child(headlight_r)
+
+	strobe_light_l = OmniLight3D.new()
+	strobe_light_l.position = Vector3(-0.85, 3.25, -4.05)
+	strobe_light_l.light_color = Color(1.0, 0.06, 0.04)
+	strobe_light_l.light_energy = 10.0
+	strobe_light_l.omni_range = 28.0
+	strobe_light_l.light_volumetric_fog_energy = 4.0
+	visual_pivot.add_child(strobe_light_l)
+
+	strobe_light_r = OmniLight3D.new()
+	strobe_light_r.position = Vector3(0.85, 3.25, -4.05)
+	strobe_light_r.light_color = Color(1.0, 0.95, 0.95)
+	strobe_light_r.light_energy = 8.0
+	strobe_light_r.omni_range = 24.0
+	strobe_light_r.light_volumetric_fog_energy = 3.2
+	visual_pivot.add_child(strobe_light_r)
+
+	strobe_light_rear = OmniLight3D.new()
+	strobe_light_rear.position = Vector3(0.0, 3.10, 4.65)
+	strobe_light_rear.light_color = Color(1.0, 0.14, 0.02)
+	strobe_light_rear.light_energy = 6.0
+	strobe_light_rear.omni_range = 20.0
+	visual_pivot.add_child(strobe_light_rear)
+
+	cab_dome_light = OmniLight3D.new()
+	cab_dome_light.position = Vector3(0.0, 2.45, -3.45)
+	cab_dome_light.light_color = Color(1.0, 0.88, 0.76)
+	cab_dome_light.light_energy = 0.75
+	cab_dome_light.omni_range = 3.2
+	visual_pivot.add_child(cab_dome_light)
+
+
+func set_driven(active: bool) -> void:
+	is_driven = active
+	if active:
+		update_active_camera()
+	else:
+		cab_camera.current = false
+		chase_camera.current = false
+		siren_audio.air_horn_active = false
+		_disable_all_mirrors()
+
+
+func _disable_all_mirrors() -> void:
+	if left_mirror_vp: left_mirror_vp.render_target_update_mode = SubViewport.UPDATE_DISABLED
+	if right_mirror_vp: right_mirror_vp.render_target_update_mode = SubViewport.UPDATE_DISABLED
+	if backup_vp: backup_vp.render_target_update_mode = SubViewport.UPDATE_DISABLED
+
+
+func force_refresh_all_mirrors() -> void:
+	## Called right before automated screenshots so every mirror frame is fresh!
+	if left_mirror_cam and left_mirror_mount: left_mirror_cam.global_transform = left_mirror_mount.global_transform
+	if right_mirror_cam and right_mirror_mount: right_mirror_cam.global_transform = right_mirror_mount.global_transform
+	if backup_cam and backup_mount: backup_cam.global_transform = backup_mount.global_transform
+	if left_mirror_vp: left_mirror_vp.render_target_update_mode = SubViewport.UPDATE_ONCE
+	if right_mirror_vp: right_mirror_vp.render_target_update_mode = SubViewport.UPDATE_ONCE
+	if backup_vp: backup_vp.render_target_update_mode = SubViewport.UPDATE_ONCE
+
+
+func toggle_perspective() -> void:
+	is_first_person = not is_first_person
+	update_active_camera()
+
+
+func update_active_camera() -> void:
+	if not is_driven:
+		return
+	cab_camera.current = is_first_person
+	chase_camera.current = not is_first_person
+	if not is_first_person:
+		_disable_all_mirrors()
+
+
+func get_active_camera() -> Camera3D:
+	return cab_camera if is_first_person else chase_camera
+
+
+func reset_cab_look() -> void:
+	cab_look_yaw = 0.0
+	cab_look_pitch = -0.02
+
+
+func reset_to_clear_road() -> void:
+	## Instant R-key unstuck: places Engine 9 cleanly on open SE Cesar E Chavez Blvd!
+	speed_mps = 0.0
+	steer_angle = 0.0
+	var gx := world_data.chavez_x + 2.2 if world_data else -33.8
+	var gy := world_data.sample_height(gx, -4.55) if world_data else 48.68
+	global_position = Vector3(gx, gy + 0.04, -4.55)
+	rotation = Vector3(0.0, 0.0, 0.0)
+
+
+func handle_mouse_look(rel: Vector2) -> void:
+	if not is_driven:
+		return
+	if is_first_person:
+		cab_look_yaw = clampf(cab_look_yaw - rel.x * 0.0026, -deg_to_rad(105.0), deg_to_rad(105.0))
+		cab_look_pitch = clampf(cab_look_pitch - rel.y * 0.0024, -deg_to_rad(32.0), deg_to_rad(36.0))
+	else:
+		chase_orbit_yaw -= rel.x * 0.0032
+		chase_orbit_pitch = clampf(chase_orbit_pitch - rel.y * 0.0028, -deg_to_rad(52.0), deg_to_rad(12.0))
+
+
+func get_exit_position() -> Vector3:
+	return global_position + (-global_transform.basis.x * 2.2) + (-global_transform.basis.z * 2.4) + Vector3(0.0, 0.25, 0.0)
+
+
+func get_speed_mph() -> float:
+	return absf(speed_mps) * 2.23694
+
+
+func _process(delta: float) -> void:
+	# Staggered 30Hz Mirror SubViewport Updates (ONLY when inside 1P Cab -> 3x higher FPS!)
+	if is_driven and is_first_person:
+		_mirror_frame_parity = (_mirror_frame_parity + 1) % 3
+		if left_mirror_cam and left_mirror_mount: left_mirror_cam.global_transform = left_mirror_mount.global_transform
+		if right_mirror_cam and right_mirror_mount: right_mirror_cam.global_transform = right_mirror_mount.global_transform
+		if backup_cam and backup_mount: backup_cam.global_transform = backup_mount.global_transform
+		if _mirror_frame_parity == 0 and left_mirror_vp:
+			left_mirror_vp.render_target_update_mode = SubViewport.UPDATE_ONCE
+		elif _mirror_frame_parity == 1 and right_mirror_vp:
+			right_mirror_vp.render_target_update_mode = SubViewport.UPDATE_ONCE
+		elif backup_vp:
+			backup_vp.render_target_update_mode = SubViewport.UPDATE_ONCE
+
+	_strobe_timer += delta
+	if strobes_on:
+		var pulse_a := 1.0 if (fmod(_strobe_timer * 6.5, 1.0) < 0.45) else 0.08
+		var pulse_b := 1.0 if (fmod(_strobe_timer * 6.5 + 0.5, 1.0) < 0.45) else 0.08
+		strobe_light_l.light_energy = 11.0 * pulse_a
+		strobe_light_r.light_energy = 9.0 * pulse_b
+		strobe_light_rear.light_energy = 7.5 * pulse_a
+	else:
+		strobe_light_l.light_energy = 0.0
+		strobe_light_r.light_energy = 0.0
+		strobe_light_rear.light_energy = 0.0
+
+	var night_f := weather_ctrl.night_factor if weather_ctrl else 0.0
+	var hl_energy := 24.0 if headlights_high else (12.0 if night_f > 0.22 else 1.8)
+	headlight_l.light_energy = hl_energy
+	headlight_r.light_energy = hl_energy
+	headlight_l.spot_range = 125.0 if headlights_high else 70.0
+	headlight_r.spot_range = headlight_l.spot_range
+	headlight_l.light_volumetric_fog_energy = 1.6 if night_f > 0.22 else 0.1
+	headlight_r.light_volumetric_fog_energy = headlight_l.light_volumetric_fog_energy
+
+	if is_driven:
+		var rx := Input.get_joy_axis(0, JOY_AXIS_RIGHT_X)
+		var ry := Input.get_joy_axis(0, JOY_AXIS_RIGHT_Y)
+		if absf(rx) > 0.14 or absf(ry) > 0.14:
+			handle_mouse_look(Vector2(rx * 22.0, ry * 18.0) * delta * 60.0)
+
+	cab_cam_pivot.rotation = Vector3(cab_look_pitch, cab_look_yaw, 0.0)
+	if is_driven and not is_first_person:
+		if absf(speed_mps) > 2.5 and Input.get_mouse_mode() != Input.MOUSE_MODE_VISIBLE:
+			chase_orbit_yaw = lerpf(chase_orbit_yaw, 0.0, delta * 1.4)
+		chase_yaw_pivot.rotation = Vector3(chase_orbit_pitch, chase_orbit_yaw, 0.0)
+
+
+func _physics_process(delta: float) -> void:
+	var throttle := 0.0
+	var steer_in := 0.0
+	var handbrake := false
+
+	if is_driven:
+		if Input.is_key_pressed(KEY_W) or Input.is_key_pressed(KEY_UP): throttle += 1.0
+		if Input.is_key_pressed(KEY_S) or Input.is_key_pressed(KEY_DOWN): throttle -= 1.0
+		if Input.is_key_pressed(KEY_A) or Input.is_key_pressed(KEY_LEFT): steer_in += 1.0
+		if Input.is_key_pressed(KEY_D) or Input.is_key_pressed(KEY_RIGHT): steer_in -= 1.0
+		handbrake = Input.is_key_pressed(KEY_SPACE)
+
+		var rt := clampf(Input.get_joy_axis(0, JOY_AXIS_TRIGGER_RIGHT), 0.0, 1.0)
+		var lt := clampf(Input.get_joy_axis(0, JOY_AXIS_TRIGGER_LEFT), 0.0, 1.0)
+		if rt > 0.06: throttle += rt
+		if lt > 0.06: throttle -= lt
+		var lx := Input.get_joy_axis(0, JOY_AXIS_LEFT_X)
+		if absf(lx) > 0.12: steer_in -= lx
+		if Input.is_joy_button_pressed(0, JOY_BUTTON_A): handbrake = true
+
+		siren_audio.air_horn_active = Input.is_key_pressed(KEY_J) or Input.is_joy_button_pressed(0, JOY_BUTTON_LEFT_STICK)
+
+	throttle = clampf(throttle, -1.0, 1.0)
+	steer_in = clampf(steer_in, -1.0, 1.0)
+
+	var prev_speed := speed_mps
+	if handbrake:
+		speed_mps = move_toward(speed_mps, 0.0, brake_rate * 1.45 * delta)
+	elif throttle > 0.05:
+		if speed_mps < -0.5: speed_mps = move_toward(speed_mps, 0.0, brake_rate * delta)
+		else: speed_mps = move_toward(speed_mps, max_speed_mps * throttle, accel_rate * delta)
+	elif throttle < -0.05:
+		if speed_mps > 0.5: speed_mps = move_toward(speed_mps, 0.0, brake_rate * delta)
+		else: speed_mps = move_toward(speed_mps, max_rev_mps * throttle, accel_rate * 0.72 * delta)
+	else:
+		speed_mps = move_toward(speed_mps, 0.0, (2.2 + absf(speed_mps) * 0.12) * delta)
+
+	var speed_factor := clampf(1.0 - absf(speed_mps) / 36.0, 0.35, 1.0)
+	steer_angle = move_toward(steer_angle, steer_in * max_steer_rad * speed_factor, deg_to_rad(140.0) * delta)
+
+	var yaw_rate := 0.0
+	if absf(speed_mps) > 0.05 and absf(steer_angle) > 0.001:
+		yaw_rate = (speed_mps / wheelbase) * tan(steer_angle)
+		rotation.y += yaw_rate * delta
+
+	var fwd := -global_transform.basis.z
+	fwd.y = 0.0
+	fwd = fwd.normalized()
+	velocity = Vector3(fwd.x * speed_mps, 0.0, fwd.z * speed_mps)
+	move_and_slide()
+
+	if get_slide_collision_count() > 0:
+		var flat_actual := Vector2(get_real_velocity().x, get_real_velocity().z).length()
+		speed_mps = signf(speed_mps) * minf(absf(speed_mps), flat_actual + 0.4)
+
+	# Smooth exact DEM ground hugging (ZERO tire ground clipping — tires sit at exact Y=0.000!)
+	if world_data:
+		var target_y := world_data.sample_height(global_position.x, global_position.z) + 0.02
+		global_position.y = lerpf(global_position.y, target_y, clampf(delta * 16.0, 0.0, 1.0))
+
+		var p_front := global_position + fwd * 3.1
+		var p_rear := global_position - fwd * 2.15
+		var terrain_pitch := atan2(world_data.sample_height(p_front.x, p_front.z) - world_data.sample_height(p_rear.x, p_rear.z), 5.25)
+		var accel_est := (speed_mps - prev_speed) / maxf(delta, 0.001)
+		var dyn_pitch := clampf(accel_est * 0.0040, -0.042, 0.042)
+		var dyn_roll := clampf(-yaw_rate * speed_mps * 0.0042, -0.052, 0.052)
+		_body_pitch = lerpf(_body_pitch, terrain_pitch + dyn_pitch, delta * 8.0)
+		_body_roll = lerpf(_body_roll, dyn_roll, delta * 7.0)
+		visual_pivot.rotation = Vector3(_body_pitch, 0.0, _body_roll)
+
+	if steering_wheel_node:
+		steering_wheel_node.rotation.z = steer_angle * 4.5

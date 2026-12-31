@@ -1,0 +1,26 @@
+# OS & Python
+.DS_Store
+__pycache__/
+*.pyc
+
+# Blender backup & generated large binary outputs (reproducible via scripts/)
+*.blend
+*.blend1
+*.blend2
+*.stl
+station9_hero.glb
+
+# Godot local import & shader cache
+godot_sim/.godot/
+godot_sim/assets/
+godot_sim/assets_v4/
+godot_sim/textures/
+godot_sim/hdri/
+godot_sim/data/
+
+# Downloaded public GIS, DEM, ortho & CC0 3D asset caches (reproducible via scripts/fetch_*.py)
+data/
+aaa_assets/
+
+# Rendered screenshots (large PNGs)
+renders/

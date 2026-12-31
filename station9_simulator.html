@@ -1,0 +1,311 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Portland Fire Station 9 &amp; FMA 09 — First-Person Training Simulator</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { width: 100%; height: 100%; overflow: hidden; background: #0d131a; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; color: #eef2f6; }
+  #viewport { width: 100%; height: 100%; display: block; }
+  .hud { position: fixed; z-index: 10; pointer-events: none; }
+  .panel { pointer-events: auto; background: rgba(12, 18, 26, 0.84); backdrop-filter: blur(10px); border: 1px solid rgba(255,255,255,0.12); border-radius: 10px; padding: 12px 14px; box-shadow: 0 8px 28px rgba(0,0,0,0.45); }
+  #topbar { top: 14px; left: 14px; max-width: 360px; }
+  #topbar h1 { font-size: 15px; font-weight: 700; letter-spacing: 0.4px; color: #ff4a3a; display: flex; align-items: center; gap: 8px; }
+  #topbar .sub { font-size: 11px; color: #9fb0c4; margin-top: 3px; }
+  .stats-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-top: 10px; }
+  .stat { background: rgba(255,255,255,0.05); border-radius: 6px; padding: 6px 8px; }
+  .stat .v { font-size: 14px; font-weight: 700; color: #fff; }
+  .stat .k { font-size: 10px; color: #8da2b8; text-transform: uppercase; letter-spacing: 0.5px; }
+  #controls { top: 14px; right: 14px; width: 256px; display: flex; flex-direction: column; gap: 10px; }
+  .section-title { font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.8px; color: #ff7a6b; margin-bottom: 6px; }
+  .btn-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 5px; }
+  button { cursor: pointer; background: rgba(255,255,255,0.08); border: 1px solid rgba(255,255,255,0.14); color: #eef2f6; border-radius: 6px; padding: 6px 8px; font-size: 11px; font-weight: 600; transition: all 0.15s; }
+  button:hover { background: rgba(255, 74, 58, 0.25); border-color: rgba(255, 74, 58, 0.65); }
+  button.active { background: #d93426; border-color: #ff6252; color: #fff; }
+  .toggle-row { display: flex; justify-content: space-between; align-items: center; font-size: 11.5px; padding: 4px 0; }
+  .toggle-row input { accent-color: #e63928; width: 15px; height: 15px; cursor: pointer; }
+  #routes-panel { bottom: 14px; left: 14px; width: 340px; }
+  .route-item { display: flex; justify-content: space-between; font-size: 11px; padding: 3px 0; border-bottom: 1px solid rgba(255,255,255,0.06); }
+  .route-item:last-child { border-bottom: none; }
+  .route-time { color: #36e29c; font-weight: 700; font-variant-numeric: tabular-nums; }
+  #help { bottom: 14px; right: 14px; font-size: 11px; color: #b9c9da; max-width: 280px; line-height: 1.5; }
+  #crosshair { position: fixed; top: 50%; left: 50%; width: 14px; height: 14px; transform: translate(-50%,-50%); pointer-events: none; opacity: 0; transition: opacity 0.2s; }
+  #crosshair::before, #crosshair::after { content: ""; position: absolute; background: rgba(255,255,255,0.75); }
+  #crosshair::before { left: 6px; top: 0; width: 2px; height: 14px; }
+  #crosshair::after { top: 6px; left: 0; height: 2px; width: 14px; }
+  #loading { position: fixed; inset: 0; background: #0d131a; display: flex; flex-direction: column; align-items: center; justify-content: center; z-index: 50; gap: 12px; }
+  .spinner { width: 42px; height: 42px; border: 3px solid rgba(255,255,255,0.12); border-top-color: #ff4a3a; border-radius: 50%; animation: spin 0.9s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+</style>
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://unpkg.com/three@0.170.0/build/three.module.js",
+    "three/addons/": "https://unpkg.com/three@0.170.0/examples/jsm/"
+  }
+}
+</script>
+</head>
+<body>
+<div id="loading">
+  <div class="spinner"></div>
+  <div id="load-msg" style="font-size:13px;color:#b8c8d8;">Loading Portland Fire Station 9 3D Training Simulator (station9_hero.glb)...</div>
+  <div style="font-size:11px;color:#6f849a;">Tip: serve this folder via <code>python3 -m http.server 8090</code> and open <code>http://localhost:8090/station9_simulator.html</code></div>
+</div>
+
+<canvas id="viewport"></canvas>
+<div id="crosshair"></div>
+
+<div id="topbar" class="hud panel">
+  <h1>&#128658; PORTLAND FIRE STATION 9 — FMA 09</h1>
+  <div class="sub">1706 SE C&eacute;sar E. Ch&aacute;vez Blvd &bull; FMA Familiarization &amp; Walkable Interior Simulator</div>
+  <div class="stats-grid">
+    <div class="stat"><div class="v">15,120</div><div class="k">FMA 09 Buildings</div></div>
+    <div class="stat"><div class="v">641 (100%)</div><div class="k">Hydrants &lt;150m</div></div>
+    <div class="stat"><div class="v">99.5%</div><div class="k">NFPA 1710 &lt;4 min</div></div>
+    <div class="stat"><div class="v">30 Blocks</div><div class="k">BOEC 0909–0987</div></div>
+  </div>
+</div>
+
+<div id="controls" class="hud">
+  <div class="panel">
+    <div class="section-title">First-Person &amp; Camera Presets</div>
+    <div class="btn-grid">
+      <button id="btn-fps" class="active">Walk / FPS Mode</button>
+      <button id="btn-orbit">Orbit Mode</button>
+      <button data-cam="front">Chavez Size-Up</button>
+      <button data-cam="driver">Engine 9 Cab POV</button>
+      <button data-cam="bay">Bay Interior POV</button>
+      <button data-cam="kitchen">Kitchen / Watch</button>
+      <button data-cam="floor2">2nd Flr Bunks</button>
+      <button data-cam="cutaway">Dollhouse View</button>
+    </div>
+  </div>
+  <div class="panel">
+    <div class="section-title">Interior Cutaway &amp; Lighting</div>
+    <label class="toggle-row"><span>Show Station 9 Roof</span><input type="checkbox" id="tog-roof" checked /></label>
+    <label class="toggle-row"><span>Show Station 9 Floor 2</span><input type="checkbox" id="tog-f2" checked /></label>
+    <label class="toggle-row"><span>Show Neighbor Roofs</span><input type="checkbox" id="tog-nbr" checked /></label>
+    <label class="toggle-row"><span>Flashing Alarm Strobes</span><input type="checkbox" id="tog-strobe" checked /></label>
+    <div style="margin-top:8px;">
+      <div class="section-title" style="margin-bottom:4px;">Time of Day</div>
+      <div class="btn-grid" style="grid-template-columns:1fr 1fr 1fr;">
+        <button data-tod="day" class="active">Daylight</button>
+        <button data-tod="sunset">Sunset</button>
+        <button data-tod="twilight">Twilight</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div id="routes-panel" class="hud panel">
+  <div class="section-title">Computed NFPA 1710 Apparatus Travel Times (OSM + Traffic Calming)</div>
+  <div class="route-item"><span>Historic Belmont Firehouse (1912)</span><span class="route-time">1.36 min &middot; 1.04 km</span></div>
+  <div class="route-item"><span>Coe Circle / Laurelhurst Park</span><span class="route-time">2.15 min &middot; 1.74 km</span></div>
+  <div class="route-item"><span>Mt. Tabor Reservoirs 5 &amp; 6</span><span class="route-time">3.27 min &middot; 1.89 km</span></div>
+  <div class="route-item"><span>SE Division &amp; 20th / Buckman</span><span class="route-time">3.30 min &middot; 2.37 km</span></div>
+  <div class="route-item"><span>Providence Portland Medical Ctr</span><span class="route-time">3.41 min &middot; 2.59 km</span></div>
+</div>
+
+<div id="help" class="hud panel">
+  <b>FPS Walk Mode:</b> Click canvas to lock mouse, then <b>W/A/S/D</b> to walk inside Station 9, Engine 9 bay, Cesar Apartments &amp; Chavez Blvd. <b>Shift</b> sprint, <b>E/Q</b> up/down, <b>Esc</b> unlock.<br/>
+  <b>Orbit Mode:</b> Drag to orbit, Right-drag pan, Scroll zoom.
+</div>
+
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { PointerLockControls } from 'three/addons/controls/PointerLockControls.js';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+
+const canvas = document.getElementById('viewport');
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.08;
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x6c90b5);
+scene.fog = new THREE.FogExp2(0x7c9cb8, 0.0022);
+
+const camera = new THREE.PerspectiveCamera(62, window.innerWidth / window.innerHeight, 0.12, 2000);
+// Note: glTF is Y-up (Blender X -> X, Blender Z -> Y, Blender Y -> -Z)!
+const Z0 = 48.6;
+
+const orbit = new OrbitControls(camera, renderer.domElement);
+orbit.enableDamping = true;
+orbit.dampingFactor = 0.07;
+
+const fps = new PointerLockControls(camera, renderer.domElement);
+let navMode = 'orbit'; // start orbit-ready; clicking FPS locks pointer cleanly
+const keys = {};
+document.addEventListener('keydown', e => keys[e.code] = true);
+document.addEventListener('keyup', e => keys[e.code] = false);
+
+// Lighting
+const hemi = new THREE.HemisphereLight(0xbcd8ff, 0x3b4438, 0.72);
+scene.add(hemi);
+const sun = new THREE.DirectionalLight(0xfff1dc, 2.6);
+sun.position.set(-90, Z0 + 62, 42);
+sun.castShadow = true;
+sun.shadow.mapSize.set(2048, 2048);
+sun.shadow.camera.near = 10; sun.shadow.camera.far = 260;
+const d = 75;
+sun.shadow.camera.left = -d; sun.shadow.camera.right = d; sun.shadow.camera.top = d; sun.shadow.camera.bottom = -d;
+scene.add(sun);
+
+// Interior & Emergency practical lights
+const bayLight = new THREE.PointLight(0xffdfaa, 45, 28, 1.5);
+bayLight.position.set(-12, Z0 + 5.2, -4.6);
+scene.add(bayLight);
+const roomLight = new THREE.PointLight(0xffd79e, 32, 24, 1.5);
+roomLight.position.set(-18, Z0 + 3.2, 4.5);
+scene.add(roomLight);
+const strobeRed = new THREE.PointLight(0xff1810, 28, 26, 1.5);
+strobeRed.position.set(-25.2, Z0 + 3.4, -4.5);
+scene.add(strobeRed);
+const strobeBlue = new THREE.PointLight(0xffffff, 18, 24, 1.5);
+strobeBlue.position.set(-26.5, Z0 + 1.5, -4.5);
+scene.add(strobeBlue);
+
+// Ground plane outside hero pad
+const ground = new THREE.Mesh(
+  new THREE.PlaneGeometry(600, 600),
+  new THREE.MeshStandardMaterial({ color: 0x364234, roughness: 0.94 })
+);
+ground.rotation.x = -Math.PI / 2;
+ground.position.y = Z0 - 0.08;
+ground.receiveShadow = true;
+scene.add(ground);
+
+// Named object refs for live toggles
+let objRoof = null, objsF2 = [], objNbrRoofs = null;
+
+function setCamPreset(id) {
+  // Blender (x, y, z) -> glTF Three.js (x, z, -y)
+  const presets = {
+    front:   { pos: [-46.5, Z0 + 4.2, -16.0], tgt: [-15.5, Z0 + 3.4, -1.5] },
+    driver:  { pos: [-26.0, Z0 + 2.35, -4.9], tgt: [-38.5, Z0 + 1.7, 2.0] },
+    bay:     { pos: [-3.5,  Z0 + 1.75, -2.8], tgt: [-22.0, Z0 + 2.1, -5.2] },
+    kitchen: { pos: [-16.0, Z0 + 1.75,  5.5], tgt: [-23.0, Z0 + 1.5,  4.0] },
+    floor2:  { pos: [-4.0,  Z0 + 5.85,  3.5], tgt: [-22.0, Z0 + 5.6,  3.5] },
+    cutaway: { pos: [-40.0, Z0 + 27.0, 28.0], tgt: [-11.0, Z0 + 3.5, -1.5] },
+  };
+  const p = presets[id] || presets.front;
+  camera.position.set(...p.pos);
+  orbit.target.set(...p.tgt);
+  camera.lookAt(...p.tgt);
+  orbit.update();
+}
+
+const loader = new GLTFLoader();
+loader.load('./station9_hero.glb', (gltf) => {
+  const root = gltf.scene;
+  root.traverse((o) => {
+    if (o.isMesh) { o.castShadow = true; o.receiveShadow = true; }
+    if (o.name.includes('Roof_Removable')) objRoof = o;
+    if (o.name.includes('Floor2') || o.name.includes('Sign_PFR_West')) objsF2.push(o);
+    if (o.name.includes('Neighbors_Roofs')) objNbrRoofs = o;
+  });
+  scene.add(root);
+  setCamPreset('front');
+  document.getElementById('loading').style.display = 'none';
+}, undefined, (err) => {
+  document.getElementById('load-msg').textContent = 'Could not load ./station9_hero.glb directly (browser blocks file:// fetch). Run: python3 -m http.server 8090 in Station9FMA folder!';
+  console.error(err);
+});
+
+// UI Wiring
+document.querySelectorAll('button[data-cam]').forEach(b => b.addEventListener('click', () => setCamPreset(b.dataset.cam)));
+
+document.getElementById('btn-fps').addEventListener('click', () => {
+  navMode = 'fps';
+  orbit.enabled = false;
+  fps.lock();
+  document.getElementById('btn-fps').classList.add('active');
+  document.getElementById('btn-orbit').classList.remove('active');
+});
+document.getElementById('btn-orbit').addEventListener('click', () => {
+  navMode = 'orbit';
+  fps.unlock();
+  orbit.enabled = true;
+  document.getElementById('btn-orbit').classList.add('active');
+  document.getElementById('btn-fps').classList.remove('active');
+});
+fps.addEventListener('lock', () => document.getElementById('crosshair').style.opacity = '1');
+fps.addEventListener('unlock', () => {
+  document.getElementById('crosshair').style.opacity = '0';
+  orbit.enabled = true;
+});
+
+document.getElementById('tog-roof').addEventListener('change', e => { if (objRoof) objRoof.visible = e.target.checked; });
+document.getElementById('tog-f2').addEventListener('change', e => { objsF2.forEach(o => o.visible = e.target.checked); });
+document.getElementById('tog-nbr').addEventListener('change', e => { if (objNbrRoofs) objNbrRoofs.visible = e.target.checked; });
+
+let strobesOn = true;
+document.getElementById('tog-strobe').addEventListener('change', e => strobesOn = e.target.checked);
+
+document.querySelectorAll('button[data-tod]').forEach(btn => {
+  btn.addEventListener('click', () => {
+    document.querySelectorAll('button[data-tod]').forEach(b => b.classList.remove('active'));
+    btn.classList.add('active');
+    const tod = btn.dataset.tod;
+    if (tod === 'day') {
+      scene.background.setHex(0x6c90b5); scene.fog.color.setHex(0x7c9cb8);
+      sun.intensity = 2.6; sun.color.setHex(0xfff1dc); sun.position.set(-90, Z0 + 62, 42);
+      hemi.intensity = 0.72; renderer.toneMappingExposure = 1.08;
+    } else if (tod === 'sunset') {
+      scene.background.setHex(0xc46d46); scene.fog.color.setHex(0xb46246);
+      sun.intensity = 2.2; sun.color.setHex(0xff8c4a); sun.position.set(-110, Z0 + 18, 55);
+      hemi.intensity = 0.45; renderer.toneMappingExposure = 1.05;
+    } else {
+      scene.background.setHex(0x0c1424); scene.fog.color.setHex(0x0d1526);
+      sun.intensity = 0.22; sun.color.setHex(0x6c88b8); sun.position.set(-90, Z0 + 12, 42);
+      hemi.intensity = 0.22; renderer.toneMappingExposure = 1.25;
+    }
+  });
+});
+
+window.addEventListener('resize', () => {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+});
+
+const clock = new THREE.Clock();
+function animate() {
+  requestAnimationFrame(animate);
+  const dt = Math.min(clock.getDelta(), 0.1);
+  const t = clock.elapsedTime;
+
+  if (fps.isLocked) {
+    const spd = (keys['ShiftLeft'] || keys['ShiftRight']) ? 16.0 : 5.5;
+    if (keys['KeyW'] || keys['ArrowUp']) fps.moveForward(spd * dt);
+    if (keys['KeyS'] || keys['ArrowDown']) fps.moveForward(-spd * dt);
+    if (keys['KeyD'] || keys['ArrowRight']) fps.moveRight(spd * dt);
+    if (keys['KeyA'] || keys['ArrowLeft']) fps.moveRight(-spd * dt);
+    if (keys['KeyE'] || keys['Space']) camera.position.y += spd * 0.7 * dt;
+    if (keys['KeyQ'] || keys['KeyC']) camera.position.y = Math.max(Z0 + 0.6, camera.position.y - spd * 0.7 * dt);
+  } else {
+    orbit.update();
+  }
+
+  // Realistic alternating emergency firehouse strobe flash!
+  if (strobesOn) {
+    const pulse = Math.sin(t * 14.0) > 0 ? 1.0 : 0.12;
+    strobeRed.intensity = 34 * pulse;
+    strobeBlue.intensity = 22 * (1.12 - pulse);
+  } else {
+    strobeRed.intensity = 0; strobeBlue.intensity = 0;
+  }
+
+  renderer.render(scene, camera);
+}
+animate();
+</script>
+</body>
+</html>
