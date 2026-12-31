@@ -18,6 +18,13 @@ var last_throttle: float = 0.0
 var _wiper_l: Node3D
 var _wiper_r: Node3D
 var _wiper_t: float = 0.0
+var _wiper_run_time: float = 0.0
+var _wiper_idle_time: float = 0.0
+var _windshield_panes: Array[MeshInstance3D] = []
+var _windshield_mats: Array[ShaderMaterial] = []
+var _windshield_rain: float = 0.0
+var _windshield_time: float = 0.0
+var _air_brake_armed: bool = false
 var _dash_digital_lbl: Label3D
 var _last_bump_ms: int = 0
 
@@ -160,6 +167,7 @@ func _build_driver_cab_wipers_and_digital_dash() -> void:
 		pivot.add_child(blade)
 		if i == 0: _wiper_l = pivot
 		else: _wiper_r = pivot
+	_build_windshield_rain_glass()
 
 	# Crisp live 3D digital dash cluster readout above speedometer!
 	_dash_digital_lbl = Label3D.new()
@@ -173,6 +181,62 @@ func _build_driver_cab_wipers_and_digital_dash() -> void:
 	_dash_digital_lbl.position = Vector3(-0.62, 1.78, -3.93)
 	_dash_digital_lbl.rotation_degrees = Vector3(-16.0, 0.0, 0.0)
 	visual_pivot.add_child(_dash_digital_lbl)
+
+
+func _build_windshield_rain_glass() -> void:
+	## Two rain-glass panes just outside the wiper blades (Layer 4 = 1P cab only). They fill the split openings
+	## between center mullion (|x| 0.028), A-pillars (|x| 1.14), dash top (y 1.60) and brow (y 2.53).
+	var sh := load("res://shaders/windshield_rain_aaa.gdshader") as Shader
+	if sh == null:
+		return
+	var pane_size := Vector2(1.10, 0.94)
+	for i in range(2):
+		var side := -1.0 if i == 0 else 1.0
+		var pane_pos := Vector3(side * 0.584, 2.065, -4.362)
+		var wiper := _wiper_l if i == 0 else _wiper_r
+		var mat := ShaderMaterial.new()
+		mat.shader = sh
+		mat.set_shader_parameter("wiper_side", side)
+		mat.set_shader_parameter("pane_size", pane_size)
+		mat.set_shader_parameter("wiper_sweep", deg_to_rad(46.0))
+		mat.set_shader_parameter("blade_reach", Vector2(0.24, 0.68))
+		mat.set_shader_parameter("wiper_pivot_uv", Vector2(
+			0.5 + (wiper.position.x - pane_pos.x) / pane_size.x,
+			0.5 - (wiper.position.y - pane_pos.y) / pane_size.y))
+		var qm := QuadMesh.new()
+		qm.size = pane_size
+		var pane := MeshInstance3D.new()
+		pane.name = "Windshield_Rain_L" if i == 0 else "Windshield_Rain_R"
+		pane.mesh = qm
+		pane.position = pane_pos
+		pane.layers = 4
+		pane.material_override = mat
+		pane.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		pane.visible = false
+		visual_pivot.add_child(pane)
+		_windshield_panes.append(pane)
+		_windshield_mats.append(mat)
+
+
+func _update_windshield_rain(delta: float, wiper_rate: float) -> void:
+	var target := clampf(weather_ctrl.rain_intensity, 0.0, 1.0) if weather_ctrl else 0.0
+	_windshield_rain = move_toward(_windshield_rain, target, delta * 0.6)
+	_windshield_time = fmod(_windshield_time + delta, 3600.0)
+	# Hidden when dry or outside the cab, which also skips the shader's screen-texture copy.
+	var show_glass := _windshield_rain >= 0.04 and is_driven and is_first_person
+	for i in range(_windshield_panes.size()):
+		_windshield_panes[i].visible = show_glass
+		if not show_glass:
+			continue
+		var mat := _windshield_mats[i]
+		mat.set_shader_parameter("rain_intensity", _windshield_rain)
+		mat.set_shader_parameter("wiper_angle", (_wiper_l if i == 0 else _wiper_r).rotation.z)
+		mat.set_shader_parameter("time_elapsed", _windshield_time)
+		mat.set_shader_parameter("wiper_phase", fmod(_wiper_t, TAU))
+		mat.set_shader_parameter("wiper_run_time", _wiper_run_time)
+		mat.set_shader_parameter("wiper_idle_time", _wiper_idle_time)
+		if wiper_rate > 0.0:
+			mat.set_shader_parameter("wiper_rate", wiper_rate)
 
 
 func _set_visual_layers(node: Node, mask: int) -> void:
@@ -412,6 +476,7 @@ func reset_to_clear_road() -> void:
 	## Instant R-key unstuck: places Engine 9 cleanly on open SE Cesar E Chavez Blvd!
 	speed_mps = 0.0
 	steer_angle = 0.0
+	_air_brake_armed = false
 	var gx := world_data.chavez_x + 2.2 if world_data else -33.8
 	var gy := world_data.sample_height(gx, -4.55) if world_data else 48.68
 	global_position = Vector3(gx, gy + 0.04, -4.55)
@@ -502,17 +567,31 @@ func _process(delta: float) -> void:
 	if siren_audio:
 		siren_audio.inside_cab = (is_driven and is_first_person)
 
-	# Animate Dual Windshield Wipers automatically in PNW Rain!
-	var raining := (weather_ctrl != null and weather_ctrl.weather == WeatherLightingController.Weather.RAIN)
+	# Animate Dual Windshield Wipers automatically in PNW Rain or live rain_intensity!
+	var raining := (weather_ctrl != null and (weather_ctrl.weather == WeatherLightingController.Weather.RAIN or weather_ctrl.rain_intensity > 0.12))
+	var wiper_rate := 0.0
 	if _wiper_l and _wiper_r:
 		if raining:
-			_wiper_t += delta * 3.6
+			var rain_amt := clampf(weather_ctrl.rain_intensity, 0.15, 1.0)
+			var wiper_speed := lerpf(2.6, 5.2, rain_amt)
+			wiper_rate = wiper_speed
+			if _wiper_idle_time > 0.0:
+				_wiper_run_time = 0.0
+				_wiper_idle_time = 0.0
+			_wiper_run_time += delta
+			# Blade reverses at phase PI/2 + n*PI: one soft rubber swish per stroke, cab view only.
+			var stroke_before := floori((_wiper_t - PI * 0.5) / PI)
+			_wiper_t += delta * wiper_speed
+			if floori((_wiper_t - PI * 0.5) / PI) != stroke_before and audio_mgr and is_driven and is_first_person:
+				audio_mgr.play_wiper_swish()
 			var ang := sin(_wiper_t) * deg_to_rad(46.0)
 			_wiper_l.rotation.z = ang
 			_wiper_r.rotation.z = ang
 		else:
+			_wiper_idle_time += delta
 			_wiper_l.rotation.z = lerpf(_wiper_l.rotation.z, deg_to_rad(-86.0), delta * 6.0)
 			_wiper_r.rotation.z = lerpf(_wiper_r.rotation.z, deg_to_rad(-86.0), delta * 6.0)
+	_update_windshield_rain(delta, wiper_rate)
 
 	# Update live 3D digital dash gauge readout!
 	if _dash_digital_lbl and is_driven and is_first_person:
@@ -588,6 +667,14 @@ func _physics_process(delta: float) -> void:
 		if audio_mgr and prev_abs > 1.8 and (Time.get_ticks_msec() - _last_bump_ms) > 450:
 			_last_bump_ms = Time.get_ticks_msec()
 			audio_mgr.play_collision_bump(clampf(prev_abs / 14.0, 0.2, 1.0))
+
+	# Air-brake exhaust when the rig comes to rest after rolling faster than 3.5 m/s
+	if absf(speed_mps) > 3.5:
+		_air_brake_armed = true
+	elif _air_brake_armed and absf(speed_mps) < 0.35:
+		_air_brake_armed = false
+		if audio_mgr:
+			audio_mgr.play_air_brake_release()
 
 	# Smooth exact DEM ground hugging (ZERO tire ground clipping — tires sit at exact Y=0.000!)
 	if world_data:

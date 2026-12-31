@@ -1,7 +1,10 @@
-# OS & Python
+# OS, Python & Local Secrets
 .DS_Store
 __pycache__/
 *.pyc
+.env
+.env.*
+*.key
 
 # Blender backup & generated large binary outputs (reproducible via scripts/)
 *.blend
@@ -19,7 +22,10 @@ godot_sim/hdri/
 godot_sim/data/
 
 # Downloaded public GIS, DEM, ortho & CC0 3D asset caches (reproducible via scripts/fetch_*.py)
-data/
+data/*
+!data/building_overrides/
+!data/streetview_microdetails.json
+!data/interior_floorplans.json
 aaa_assets/
 
 # Rendered screenshots (large PNGs)

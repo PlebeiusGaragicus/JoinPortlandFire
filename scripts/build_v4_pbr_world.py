@@ -186,7 +186,7 @@ def export_pbr_upgraded_hero_and_terrain():
         "St9_PBR_Asphalt":           ("asphalt_road",  (0.68, 0.70, 0.74), 0.75, 0.04, 0.90),
         "Road_Arterial_PBR_WetAsphalt": ("asphalt_road", (0.64, 0.66, 0.70), 0.62, 0.06, 0.92),
         "Road_Neighborhood_PBR_Asphalt":("asphalt_road", (0.82, 0.84, 0.86), 0.88, 0.02, 0.80),
-        "St9_PBR_RoofMembrane":      ("metal_ribbed",  (0.64, 0.67, 0.72), 0.72, 0.45, 0.65),
+        "St9_PBR_RoofMembrane":      ("metal_ribbed",  (0.76, 0.78, 0.81), 0.44, 0.58, 0.55),
         "St9_Landscaping_Turf":      ("grass_pnw",     (0.88, 0.96, 0.85), 1.0, 0.0, 0.75),
         "Park_PNW_Green":            ("grass_pnw",     (0.82, 0.92, 0.80), 1.0, 0.0, 0.75),
         "Nbr_CesarApt_Siding":       ("plaster_wall",  (0.84, 0.80, 0.74), 0.95, 0.0, 0.60),
@@ -243,10 +243,18 @@ def export_pbr_upgraded_hero_and_terrain():
             bmesh.ops.delete(bm_t, geom=dead_t, context="FACES")
             bm_t.to_mesh(terr.data)
         bm_t.free()
-        # Depress HD ortho cleanly -0.22m beneath Station 9's flat hero apron/streetscape pad so ZERO terrain pokes through!
+        # Depress visual terrain -0.16m below exact DEM (and -0.26m under Station 9 hero pad) so:
+        #   * Roads sit at exact DEM (+0.02..0.06m) -> +18..22cm ABOVE visual grass on EVERY Laurelhurst/Mt.Tabor hill!
+        #   * Engine 9 tires, AI traffic tires, & Player boots match exact DEM/Jolt HeightMap with ZERO sinking!
+        for v in terr.data.vertices:
+            if v.co.z > 1.0:
+                v.co.z -= 0.16
+        terr.data.update()
         for v in hd_ortho.data.vertices:
             if -45.5 <= v.co.x <= 18.5 and -24.5 <= v.co.y <= 24.5:
-                v.co.z -= 0.22
+                v.co.z -= 0.28
+            else:
+                v.co.z -= 0.16
         hd_ortho.data.update()
 
     # Raise arterial & neighborhood roads cleanly +0.10m above terrain outside Station 9 hero pad,
@@ -333,8 +341,11 @@ def export_pbr_upgraded_hero_and_terrain():
                 if o.name not in ("Apparatus_Engine_9", "Apparatus_Mobile_Command_9")]
     _export_glb(st9_objs, OUT_ASSETS / "station9_v4_pbr.glb")
 
-    terr_objs = upgrade_col("03_Terrain_and_HD_Ortho", 0.25) + upgrade_col("06_Roads_WetAsphalt", 0.28) + [
-        o for o in upgrade_col("07_Parks_Water_UrbanForest", 0.20) if o.name.startswith(("Parks_", "Water_"))
+    # Export CLEAN terrain (Terrain_FMA9 + Terrain_Core400m_HD_Ortho + Water_Bodies ONLY!
+    # Drops flat-triangulated Parks_GreenSpaces that clipped through Laurelhurst Park's 15m bowl hill,
+    # AND drops old narrow un-subdivided roads — replaced by V7 full-width crowned terrain-matched roads!)
+    terr_objs = upgrade_col("03_Terrain_and_HD_Ortho", 0.25) + [
+        o for o in upgrade_col("07_Parks_Water_UrbanForest", 0.20) if o.name.startswith("Water_")
     ]
     _export_glb(terr_objs, OUT_ASSETS / "terrain_roads_v4.glb")
 
@@ -347,6 +358,7 @@ def export_pbr_upgraded_hero_and_terrain():
         + list(bpy.data.collections["13_Fire_Response_Analytics"].objects)
     )
     _export_glb(tact_objs, OUT_ASSETS / "tactical_v4.glb")
+    return bpy.data.objects.get("Terrain_FMA9"), bpy.data.objects.get("Terrain_Core400m_HD_Ortho_20cm")
 
 
 # =============================================================================
@@ -556,12 +568,15 @@ def build_pbr_chunked_buildings(dem: DEMSampler, proj: LocalProjection, fma9_pol
         nt.links.new(tn.outputs["Color"], nm_n.inputs["Color"]); nt.links.new(nm_n.outputs["Normal"], bsdf.inputs["Normal"])
         return mat
 
-    m_sf_siding = _make_lap_siding_mat("V6_Bldg_CraftsmanCream", (0.88, 0.84, 0.74))
-    m_sf_sage   = _make_lap_siding_mat("V6_Bldg_CraftsmanSage",  (0.56, 0.68, 0.58))
-    m_sf_ochre  = _make_lap_siding_mat("V6_Bldg_CraftsmanOchre", (0.82, 0.70, 0.52))
-    m_sf_slate  = _make_lap_siding_mat("V6_Bldg_CraftsmanBlue",  (0.52, 0.60, 0.68))
+    m_sf_siding = _make_lap_siding_mat("V6_Bldg_CraftsmanCream", (0.89, 0.86, 0.78))
+    m_sf_sage   = _make_lap_siding_mat("V6_Bldg_CraftsmanSage",  (0.56, 0.67, 0.55))
+    m_sf_ochre  = _make_lap_siding_mat("V6_Bldg_CraftsmanOchre", (0.82, 0.72, 0.54))
+    m_sf_slate  = _make_lap_siding_mat("V6_Bldg_CraftsmanBlue",  (0.50, 0.60, 0.70))
+    m_sf_navy   = _make_lap_siding_mat("V8_Bldg_CraftsmanNavy",  (0.24, 0.28, 0.44))
+    m_sf_espr   = _make_lap_siding_mat("V8_Bldg_CraftsmanDark",  (0.27, 0.24, 0.21))
+    m_sf_terra  = _make_lap_siding_mat("V8_Bldg_CraftsmanTerra", (0.64, 0.36, 0.28))
     m_mf_stucco = _make_pbr_tex_mat("V4_Bldg_MF_SlateBlue",   "plaster_wall", (0.64, 0.70, 0.76), 0.90, 0.0, 0.55)
-    m_cm_brick  = _make_pbr_tex_mat("V4_Bldg_Comm_Brick",     "brick_red",    (0.88, 0.74, 0.66), 0.92, 0.0, 0.85)
+    m_cm_brick  = _make_pbr_tex_mat("V4_Bldg_Comm_Brick",     "brick_red",    (0.84, 0.64, 0.54), 0.92, 0.0, 0.85)
     m_int_wall  = _make_pbr_tex_mat("V4_Bldg_Int_Drywall",    "plaster_wall", (0.91, 0.89, 0.84), 0.95, 0.0, 0.28)
     m_int_floor = _make_pbr_tex_mat("V4_Bldg_Int_Oak",        "oak_floor",    (0.88, 0.82, 0.73), 0.78, 0.0, 0.60)
     m_trim_wh   = make_material(bpy, "V5_Bldg_WindowTrim",    (0.94, 0.93, 0.90), roughness=0.45)
@@ -612,7 +627,7 @@ def build_pbr_chunked_buildings(dem: DEMSampler, proj: LocalProjection, fma9_pol
     m_chimney   = _make_pbr_tex_mat("V5_Roof_BrickChimney",    "brick_red",     (0.76, 0.48, 0.40), 0.92, 0.0, 0.85)
     m_hvac      = make_material(bpy, "V5_Roof_HVAC_Galv",    (0.66, 0.68, 0.71), roughness=0.40, metallic=0.68)
 
-    wall_mats = [m_sf_siding, m_sf_sage, m_mf_stucco, m_cm_brick, m_int_wall, m_int_floor, m_trim_wh, m_sf_ochre, m_sf_slate, m_found_c, m_door_wood, m_awning]
+    wall_mats = [m_sf_siding, m_sf_sage, m_mf_stucco, m_cm_brick, m_int_wall, m_int_floor, m_trim_wh, m_sf_ochre, m_sf_slate, m_found_c, m_door_wood, m_awning, m_sf_navy, m_sf_espr, m_sf_terra]
     roof_mats = [m_sh_char, m_sh_cedar, m_sh_slate, m_flat_epdm, m_flat_grav, m_fascia, m_chimney, m_hvac]
 
     # Spatial 4x4 grid for BOTH inner walk-in buildings AND outer FMA 09 buildings -> instant frustum culling!
@@ -628,6 +643,8 @@ def build_pbr_chunked_buildings(dem: DEMSampler, proj: LocalProjection, fma9_pol
     building_obbs = []      # ALL FMA 09 buildings: [gx, gz, lu, lv, yaw_godot, y_bot, y_top]
     walkin_colliders = []   # Nearest walk-in buildings with 4 solid wall slabs + open front doorway!
     gas_meters = []         # NW Natural Gas Meter & Yellow Shutoff Valve GPS coords on core building sides!
+    electric_meters = []    # PGE Electric Meter Socket & Mast Conduit coords on core building sides!
+    core_house_yards = []   # (obx, oby, lu, lv, ux, uy, vx, vy, z_ground, is_sf) for procedural yard enrichment!
 
     def _add_box_r(bm_r, cx, cy, cz, sx, sy, sz, ux, uy, vx, vy, mi):
         hx, hy, hz = sx * 0.5, sy * 0.5, sz * 0.5
@@ -762,16 +779,18 @@ def build_pbr_chunked_buildings(dem: DEMSampler, proj: LocalProjection, fma9_pol
         bldg_id_str = str(p.get("BLDG_ID") or feat.get("id"))
         ovr = bldg_overrides.get(bldg_id_str, {})
         if is_sf:
-            # 4 authentic Portland Craftsman clapboard siding palettes (or explicit override palette!)
-            sf_palette = (0, 1, 7, 8)
-            ext_mi = int(ovr.get("siding_slot", sf_palette[h_hash % 4]))
+            # 7 authentic SE Portland Craftsman house paint colors (or exact 1:1 Street View override!)
+            sf_palette = (0, 1, 7, 8, 12, 13, 14)
+            ext_mi = int(ovr.get("siding_slot", sf_palette[h_hash % len(sf_palette)]))
             roof_mi = int(ovr.get("roof_slot", h_hash % 3))
         elif "multi family" in use:
-            ext_mi = int(ovr.get("siding_slot", 2 if (h_hash % 3 != 0) else 3))
+            ext_mi = int(ovr.get("siding_slot", 2 if (h_hash % 3 != 0) else 7))
             roof_mi = int(ovr.get("roof_slot", (h_hash % 3) if is_pitched else (3 if (h_hash % 2 == 0) else 4)))
         else:
             ext_mi = int(ovr.get("siding_slot", 3))
             roof_mi = int(ovr.get("roof_slot", (h_hash % 3) if is_pitched else (3 if (h_hash % 2 == 0) else 4)))
+        ext_mi = max(0, min(len(wall_mats) - 1, ext_mi))
+        roof_mi = max(0, min(len(roof_mats) - 1, roof_mi))
 
         obx, oby, lu, lv, ux, uy, vx, vy, best_edge, poly_area = _compute_obb(ring_xy)
         # Convert OBB yaw from Blender (+X=E, +Y=N) to Godot (+X=E, -Z=N): direction (ux, 0, -uy) -> rotation_y = atan2(uy, ux)
@@ -817,17 +836,23 @@ def build_pbr_chunked_buildings(dem: DEMSampler, proj: LocalProjection, fma9_pol
                     bmw.faces.new((bmw.verts.new((x0+ox_f,y0+oy_f,z_base)), bmw.verts.new((x1+ox_f,y1+oy_f,z_base)),
                                    bmw.verts.new((x1+ox_f,y1+oy_f,z_ground + 0.50)), bmw.verts.new((x0+ox_f,y0+oy_f,z_ground + 0.50)))).material_index = 9
                 except ValueError: pass
-            # Mount NW Natural Gas Meter & Yellow Shutoff Valve cleanly on side foundation wall for buildings within 240m!
+            # Mount NW Natural Gas Meter & PGE Electric Meter cleanly on side foundation wall for buildings within 240m!
             if dist_st9 < 240.0 and n >= 3:
                 gm_edge = (best_edge + 1) % n
                 gx0, gy0 = ring_xy[gm_edge]; gx1, gy1 = ring_xy[(gm_edge + 1) % n]
                 gmx, gmy = 0.5 * (gx0 + gx1), 0.5 * (gy0 + gy1)
                 gdx, gdy = gx1 - gx0, gy1 - gy0
                 gl = max(math.hypot(gdx, gdy), 1e-4)
-                # Outward normal (+gdy/gl, -gdx/gl) -> offset 0.06m outside wall; yaw faces outward!
                 gnx, gny = gdy / gl, -gdx / gl
                 gyaw_godot = math.atan2(-gnx, gny)
                 gas_meters.append([round(gmx + gnx * 0.04, 2), round(z_ground + 0.02, 2), round(-(gmy + gny * 0.04), 2), round(gyaw_godot, 2)])
+                # Place PGE Electric Meter socket + conduit mast 0.75m along wall beside gas meter!
+                if gl >= 2.2:
+                    ex_m = gmx + (gdx / gl) * 0.75 + gnx * 0.03
+                    ey_m = gmy + (gdy / gl) * 0.75 + gny * 0.03
+                    electric_meters.append([round(ex_m, 2), round(z_ground + 0.02, 2), round(-ey_m, 2), round(gyaw_godot, 2)])
+            if dist_st9 < 360.0 and lu >= 4.2 and lv >= 4.2:
+                core_house_yards.append((obx, oby, lu, lv, ux, uy, vx, vy, z_ground, is_sf))
 
             # Interior hardwood floors + solid top ceiling slab (NEVER see sky from inside!)
             inset = [(obx + (x - obx) * 0.92, oby + (y - oby) * 0.92) for x, y in ring_xy]
@@ -899,12 +924,19 @@ def build_pbr_chunked_buildings(dem: DEMSampler, proj: LocalProjection, fma9_pol
                                 # Overhanging Porch Canopy (Craftsman roof/awning mi=11 or trim mi=6)
                                 can_mi = 11 if not is_sf else 6
                                 _add_box_r(bmw, pmx + ox_p*(pd_p*0.55), pmy + oy_p*(pd_p*0.55), ws1 + 0.14, pw_h*2.15, pd_p + 0.22, 0.18, tx_p, ty_p, ox_p, oy_p, can_mi)
-                                # Twin Square White Porch Columns flanking entry steps!
+                                # Twin Square White Porch Columns + Craftsman Balustrade Railing (matches 1722 SE 39th!)
                                 if is_sf:
                                     for side_c in (-0.82, 0.82):
                                         cx_c = pmx + tx_p * (pw_h * side_c) + ox_p * (pd_p - 0.14)
                                         cy_c = pmy + ty_p * (pw_h * side_c) + oy_p * (pd_p - 0.14)
                                         _add_box_r(bmw, cx_c, cy_c, zb + 0.28 + (ws1 - zb - 0.20)*0.5, 0.16, 0.16, max(1.2, ws1 - zb - 0.20), tx_p, ty_p, ox_p, oy_p, 6)
+                                    if ovr.get("porch_railing", (h_hash % 2 == 0)):
+                                        # Side porch white handrails + balusters flanking front stoop
+                                        for side_r in (-0.84, 0.84):
+                                            rx_c = pmx + tx_p * (pw_h * side_r) + ox_p * (pd_p * 0.5)
+                                            ry_c = pmy + ty_p * (pw_h * side_r) + oy_p * (pd_p * 0.5)
+                                            _add_box_r(bmw, rx_c, ry_c, zb + 0.92, 0.08, pd_p, 0.07, tx_p, ty_p, ox_p, oy_p, 6)
+                                            _add_box_r(bmw, rx_c, ry_c, zb + 0.60, 0.05, pd_p * 0.92, 0.56, tx_p, ty_p, ox_p, oy_p, 6)
                                 # White door trim casing around open walkable doorway
                                 _add_solid_wall_panel(bmw, ga[0]+ox_p*0.07, ga[1]+oy_p*0.07, gb[0]+ox_p*0.07, gb[1]+oy_p*0.07, ws1-0.03, ws1+0.11, inx, iny, 0.11, 6, 6, 6, True, True, True, True)
                             ct = tb
@@ -965,7 +997,7 @@ def build_pbr_chunked_buildings(dem: DEMSampler, proj: LocalProjection, fma9_pol
     _export_glb(in_roof_objs, OUT_ASSETS / "buildings_inner_roofs_v4.glb")
 
     chunk_wall_objs, chunk_roof_objs = [], []
-    outer_wall_mats = [m_sf_siding, m_sf_sage, m_mf_stucco, m_cm_brick, m_int_wall, m_int_floor, m_trim_wh, m_sf_ochre, m_sf_slate]
+    outer_wall_mats = wall_mats
     for r in range(GRID):
         for c in range(GRID):
             if len(chunk_w[r][c].faces) > 0:
@@ -974,61 +1006,131 @@ def build_pbr_chunked_buildings(dem: DEMSampler, proj: LocalProjection, fma9_pol
                 chunk_roof_objs.append(fin(chunk_r[r][c], f"ChunkRoof_{r}_{c}", roof_mats, 0.36, planar_roof_uv=True))
     _export_glb(chunk_wall_objs, OUT_ASSETS / "buildings_outer_chunks_v4.glb")
     _export_glb(chunk_roof_objs, OUT_ASSETS / "buildings_outer_roofs_v4.glb")
-    print(f"  Built {inner_cnt} V6 ARCHITECTURAL walk-in buildings (lap siding, window frames, porches, {len(gas_meters)} NW Natural gas meters) "
+    print(f"  Built {inner_cnt} V8 ARCHITECTURAL walk-in buildings (9 paint colors, porch railings, {len(gas_meters)} gas + {len(electric_meters)} electric meters) "
           f"+ {outer_cnt} outer buildings in {time.time()-t0:.2f}s!", flush=True)
-    return building_obbs, walkin_colliders, gas_meters
+    return building_obbs, walkin_colliders, gas_meters, electric_meters, core_house_yards
 
 
 # =============================================================================
 # 4. EXPORT EXACT GPS MULTIMESH INSTANCE TABLES (REAL TREES, PBOT STREETLIGHTS, HYDRANTS, SIGNALS!)
 # =============================================================================
 
-def export_v4_multimesh_instances(dem: DEMSampler, proj: LocalProjection, fma9_poly: list, study_xy_bounds: tuple, bldg_obbs: list, walkin_cols: list, gas_meters: list, grass_tufts: list, pbot_furniture: dict):
-    print("\n=== 4. Exporting GPU MultiMesh Tables + OBB/Walk-In Colliders + 193x193 Jolt DEM HeightMap ===", flush=True)
+def export_v4_multimesh_instances(
+    dem: DEMSampler, proj: LocalProjection, fma9_poly: list, study_xy_bounds: tuple,
+    bldg_obbs: list, walkin_cols: list, gas_meters: list, electric_meters: list,
+    core_house_yards: list, grass_tufts: list, pbot_furniture: dict, power_poles: list
+):
+    print("\n=== 4. Exporting V8 GPU MultiMesh Tables (Massive Trees, Road-Snapped Streetlights, Power Poles, Street-View Yard Microdetails & HeightMap!) ===", flush=True)
+    from collections import defaultdict
     t0 = time.time()
     xmin, ymin, xmax, ymax = study_xy_bounds
     rng = random.Random(2026)
 
+    # Fast Spatial Grid of OSM Street Centerline Samples -> aligns ALL PBOT streetlights over streets + keeps yard props 100% off roadways!
+    road_grid = defaultdict(list)
+    HW_HRW = {"primary": 7.35, "primary_link": 5.5, "secondary": 6.15, "secondary_link": 4.8,
+              "tertiary": 5.35, "tertiary_link": 4.4, "residential": 4.55, "unclassified": 4.55, "living_street": 4.0}
+    osm_raw = json.loads((DATA_DIR / "osm_fma9.json").read_text())
+    osm_nodes = {el["id"]: proj.ll_to_xy(el["lon"], el["lat"]) for el in osm_raw.get("elements", []) if el.get("type") == "node"}
+    for el in osm_raw.get("elements", []):
+        if el.get("type") != "way": continue
+        hw = (el.get("tags") or {}).get("highway", "")
+        if hw not in HW_HRW: continue
+        hrw = HW_HRW[hw]
+        pts = [osm_nodes[nid] for nid in el.get("nodes", []) if nid in osm_nodes]
+        for i in range(len(pts) - 1):
+            x0, y0 = pts[i]; x1, y1 = pts[i + 1]
+            seg = math.hypot(x1 - x0, y1 - y0)
+            n_s = max(1, int(math.ceil(seg / 6.0)))
+            for k in range(n_s + 1):
+                t = k / float(n_s)
+                rx, ry = x0 + (x1 - x0) * t, y0 + (y1 - y0) * t
+                if math.hypot(rx, ry) < 1280.0:
+                    road_grid[(int(rx // 24), int(ry // 24))].append((rx, ry, hrw))
+
+    def _nearest_road(x: float, y: float):
+        gx, gy = int(x // 24), int(y // 24)
+        best_d2, best = 1e18, None
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                for rx, ry, hrw in road_grid.get((gx + dx, gy + dy), ()):
+                    d2 = (x - rx) * (x - rx) + (y - ry) * (y - ry)
+                    if d2 < best_d2:
+                        best_d2 = d2; best = (rx, ry, hrw, math.sqrt(d2))
+        return best
+
+    def _is_yard_clear(x: float, y: float, pad_m: float = 2.6) -> bool:
+        if -44.5 <= x <= 14.0 and -14.5 <= y <= 14.5: return False
+        if abs(x - (-36.03)) < 8.6 and abs(y) < 1200.0: return False
+        nr = _nearest_road(x, y)
+        if nr is not None and nr[3] < nr[2] + pad_m:
+            return False
+        return True
+
     conifers, broadleaves = [], []  # [gx, gy, gz, scale_h, yaw]
 
-    # Hand-curated mature Station 9 hero block trees (exact GPS / aerial positions!)
-    for bx, by, h, is_con in (
-        (-27.8, -11.8, 8.2, False), (-21.5, -13.2, 8.8, False), (2.5, -12.8, 10.6, False),
-        (10.5, -12.5, 11.2, False), (8.8, 15.6, 9.4, False), (-7.5, 16.2, 6.8, False),
-        (-48.5, 29.5, 11.8, False), (-47.5, -6.5, 9.8, False), (-2.5, 36.0, 8.5, False), (-2.0, 44.0, 9.2, False),
-        (20.5, 11.5, 18.5, True), (22.5, 2.0, 20.0, True), (19.5, -7.0, 17.5, True), (26.0, -3.5, 19.5, True),
-    ):
-        tz = dem.sample(bx, by, use_local=True)
-        rec = [round(bx, 1), round(tz - 0.12, 2), round(-by, 1), round(h, 1), round(rng.uniform(0, 6.28), 2)]
+    # Hand-curated MASSIVE Station 9 & Chavez Blvd hero block trees (verified from May 2025 Street View!)
+    hero_trees_list = [
+        (-24.8, -14.8, 14.2, False), (-21.5, -15.5, 11.5, False), (2.5, -14.8, 13.6, False),
+        (10.5, -13.5, 14.2, False), (8.8, 15.6, 12.4, False), (-7.5, 16.2, 9.8, False),
+        (-48.5, 29.5, 16.5, False), (-49.0, 9.5, 17.5, False), (-50.5, 4.2, 15.5, False),
+        (-48.8, -1.8, 22.5, True),  (-48.6, -10.5, 23.0, True), (-49.2, -16.2, 21.5, True),
+        (-25.6, 32.0, 14.0, False), (-25.6, 46.0, 15.2, False), (-25.6, 58.0, 14.5, False),
+        (-19.5, -42.5, 12.5, True), (-48.5, 43.0, 16.8, False), (-48.5, 53.0, 16.2, False),
+        (20.5, 11.5, 22.5, True), (22.5, 2.0, 24.5, True), (19.5, -7.0, 21.5, True), (26.0, -3.5, 23.5, True),
+    ]
+    # Merge any extra hero_trees + ALL 1:1 micro-details from Street View Mapper (`data/streetview_microdetails.json`)!
+    sv_micro = {}
+    sv_path = DATA_DIR / "streetview_microdetails.json"
+    if sv_path.exists():
+        try:
+            sv_micro = json.loads(sv_path.read_text())
+            print(f"  Loaded 1:1 Street View microdetails from {sv_path.name}!", flush=True)
+        except Exception:
+            sv_micro = {}
+    for ht in sv_micro.get("hero_trees", []):
+        if len(ht) >= 4 and abs(float(ht[0]) - (-36.03)) >= 8.4:
+            hero_trees_list.append((float(ht[0]), float(ht[1]), float(ht[2]), bool(ht[3])))
+
+    seen_ht = set()
+    for bx, by, h, is_con in hero_trees_list:
+        cell = (int(bx // 3), int(by // 3))
+        if cell in seen_ht: continue
+        seen_ht.add(cell)
+        tz = dem.sample(bx, by, use_local=(math.hypot(bx, by) < 80.0))
+        rec = [round(bx, 1), round(tz - 0.14, 2), round(-by, 1), round(h, 1), round(rng.uniform(0, 6.28), 2)]
         (conifers if is_con else broadleaves).append(rec)
 
-    # Real Portland Urban Forestry Park & Street & Heritage Trees!
-    for fn, max_dist, stride in (("trees_heritage.geojson", 2000, 1), ("trees_park.geojson", 2000, 1), ("trees_street.geojson", 1200, 2)):
+    # Real Portland Urban Forestry Park, Heritage & Street Trees (MASSIVE PNW Canopy + stride=1 near Station 9!)
+    for fn, max_dist in (("trees_heritage.geojson", 2000), ("trees_park.geojson", 2000), ("trees_street.geojson", 1350)):
         fp = DATA_DIR / fn
         if not fp.exists(): continue
         feats = json.loads(fp.read_text()).get("features", [])
+        is_street_file = (fn == "trees_street.geojson")
         for idx_t, feat in enumerate(feats):
-            if idx_t % stride != 0: continue
             g = feat.get("geometry")
             if not g or g.get("type") != "Point": continue
             x, y = proj.ll_to_xy(*g["coordinates"])
-            if -58.0 <= x <= 32.0 and -35.0 <= y <= 72.0: continue
-            if abs(x - (-36.03)) < 7.2 and abs(y) < 420.0: continue  # Keep Chavez Blvd lanes 100% clear!
-            if math.hypot(x, y) > max_dist: continue
+            dist_c = math.hypot(x, y)
+            if dist_c > max_dist: continue
+            if is_street_file and dist_c > 560.0 and (idx_t % 2 != 0): continue
+            if -27.5 <= x <= 15.0 and -14.5 <= y <= 14.5: continue          # Station 9 building & open apron clear!
+            if abs(x - (-36.03)) < 8.1 and abs(y) < 1200.0: continue         # Chavez Blvd asphalt & curbs 100% clear!
             if not (xmin + 20 <= x <= xmax - 20 and ymin + 20 <= y <= ymax - 20): continue
             props = feat.get("properties", {})
-            dbh = float(props.get("diameter") or 14.0)
+            dbh = float(props.get("diameter") or 16.0)
             ft = (props.get("species_functional_type") or "").lower()
-            is_con = ("conifer" in ft) or ("pine" in ft) or ("fir" in ft)
-            h = max(7.0, min(24.0, 6.5 + dbh * 0.35)) if is_con else max(5.5, min(16.0, 4.8 + dbh * 0.28))
+            is_con = ("conifer" in ft) or ("pine" in ft) or ("fir" in ft) or ("cedar" in ft)
+            # Real Portland big trees! (Conifers 11-28m, Street/Park Broadleaves 8.5-19.5m!)
+            h = max(10.5, min(28.5, 9.5 + dbh * 0.44)) if is_con else max(8.0, min(19.5, 7.2 + dbh * 0.34))
             tz = dem.sample(x, y)
-            rec = [round(x, 1), round(tz - 0.12, 2), round(-y, 1), round(h, 1), round(rng.uniform(0, 6.28), 2)]
-            if is_con and len(conifers) < 3500:
+            rec = [round(x, 1), round(tz - 0.14, 2), round(-y, 1), round(h, 1), round(rng.uniform(0, 6.28), 2)]
+            if is_con and len(conifers) < 4200:
                 conifers.append(rec)
-            elif not is_con and len(broadleaves) < 4800:
+            elif not is_con and len(broadleaves) < 5800:
                 broadleaves.append(rec)
 
-    # Real Official PortlandMaps PBOT Streetlights (oriented perpendicular to Chavez Blvd where along Chavez!)
+    # Real Official PortlandMaps PBOT Streetlights — EVERY cobra-head arm rotated accurately OVER its adjacent street!
     streetlights = []
     sl_path = DATA_DIR / "pbot_streetlights.geojson"
     if sl_path.exists():
@@ -1037,19 +1139,161 @@ def export_v4_multimesh_instances(dem: DEMSampler, proj: LocalProjection, fma9_p
             g = feat.get("geometry")
             if not g or g.get("type") != "Point": continue
             x, y = proj.ll_to_xy(*g["coordinates"])
-            if abs(x - (-36.03)) < 6.5 and abs(y) < 420.0: continue  # Keep Chavez roadway clear!
+            if abs(x - (-36.03)) < 7.6 and abs(y) < 1200.0: continue  # Keep Chavez roadway clear!
             d = math.hypot(x, y)
-            if d > 1100.0: continue
+            if d > 1150.0: continue
             raw_sl.append((d, x, y))
         raw_sl.sort(key=lambda t: t[0])
-        for d, x, y in raw_sl[:950]:
+        for d, x, y in raw_sl[:1050]:
             tz = dem.sample(x, y, use_local=(d < 80.0))
-            # Point cobra-head mast arm cleanly over Chavez Blvd if near Chavez!
-            if abs(x - (-36.03)) < 14.0:
-                yaw_sl = math.pi * 0.5 if x < -36.03 else -math.pi * 0.5
+            # Blender +Y mast arm exports as Godot -Z -> rotating by atan2(-dx_road, dy_road) points DIRECTLY OVER ROAD!
+            if abs(x - (-36.03)) < 14.0 and abs(y) < 1200.0:
+                yaw_sl = -math.pi * 0.5 if x < -36.03 else math.pi * 0.5
             else:
-                yaw_sl = round(rng.uniform(0, 6.28), 2)
+                nr = _nearest_road(x, y)
+                if nr is not None and nr[3] > 0.5:
+                    yaw_sl = round(math.atan2(-(nr[0] - x), (nr[1] - y)), 2)
+                else:
+                    yaw_sl = 0.0
             streetlights.append([round(x, 1), round(tz, 2), round(-y, 1), round(yaw_sl, 2)])
+
+    # V8 1:1 STREET-VIEW + CORE NEIGHBORHOOD MICRO-DETAILS (Bushes, Flowers, Hedges, Bark Dust, Fences, Stone Walls & Water Meters!)
+    yard_keys = (
+        "bushes", "flowers_white", "flowers_color", "hedges_boxwood", "hedges_arborvitae",
+        "bark_beds", "fences_picket_red", "arbors_red", "fences_cedar_wire",
+        "fences_cedar", "fences_chainlink", "retaining_walls"
+    )
+    yard_out = {k: [] for k in yard_keys}
+    water_meters = []
+
+    def _add_yard(key: str, bx: float, by: float, yaw_deg: float, sc: float = 1.0, z_add: float = 0.04):
+        tz = dem.sample(bx, by, use_local=(math.hypot(bx, by) < 80.0)) + z_add
+        # Blender rotation_z -> Godot rotation_y is IDENTICAL (+yaw CCW around vertical up axis!)
+        yard_out[key].append([round(bx, 2), round(tz, 2), round(-by, 2), round(math.radians(yaw_deg), 2), round(sc, 2)])
+
+    # 1. Load ALL 1:1 Street-View-verified micro-details from `data/streetview_microdetails.json`!
+    for k in yard_keys:
+        z_a = 0.10 if k in ("retaining_walls", "bark_beds") else 0.04
+        for item in sv_micro.get(k, []):
+            if len(item) >= 3:
+                _add_yard(k, float(item[0]), float(item[1]), float(item[2]), float(item[3]) if len(item) > 3 else 1.0, z_a)
+    for wm in sv_micro.get("water_meters", []):
+        if len(wm) >= 2:
+            wx, wy = float(wm[0]), float(wm[1])
+            wyaw = math.radians(float(wm[2])) if len(wm) > 2 else 0.0
+            water_meters.append([round(wx, 2), round(dem.sample(wx, wy, use_local=(math.hypot(wx, wy) < 80.0)) + 0.15, 2), round(-wy, 2), round(wyaw, 2)])
+
+    # 2. Guaranteed 1:1 Hero Station 9 & Immediate Chavez Block Details (if streetview_microdetails wasn't yet written!)
+    if len(yard_out["fences_picket_red"]) == 0:
+        # Station 9 South L-Shaped Boxwood Hedge (bldg_01)
+        for hx in (-24.6, -22.2, -19.8): _add_yard("hedges_boxwood", hx, -15.2, 0.0, 0.95, 0.08)
+        _add_yard("hedges_boxwood", -25.4, -13.6, 90.0, 0.90, 0.08)
+        _add_yard("bushes", -26.2, 1.4, 35.0, 1.05, 0.08)
+        # 1705 SE 39th Ave: Iconic Red Picket Fence + Red Lattice Arbor + Stone Retaining Wall + White/Pink Flowers!
+        for fy in (3.8, 6.2, 11.4, 13.8):
+            _add_yard("fences_picket_red", -46.8, fy, 90.0, 1.0, 0.14)
+            _add_yard("retaining_walls",   -46.3, fy, 90.0, 1.0, 0.02)
+        _add_yard("arbors_red", -46.8, 8.8, 90.0, 1.0, 0.14)
+        _add_yard("flowers_color", -47.2, 7.6, 20.0, 1.15, 0.18)
+        _add_yard("flowers_white", -47.1, 10.6, 40.0, 1.05, 0.16)
+        _add_yard("flowers_white", -47.1, 12.6, 80.0, 0.95, 0.16)
+        # 1713 SE 39th Ave: Mossy Stone Retaining Wall + 5 Conical Emerald Arborvitae + White Hydrangea!
+        for ay in (-9.6, -7.8, -6.0, -4.2, -2.4):
+            _add_yard("hedges_arborvitae", -47.4, ay, 0.0, 0.95, 0.14)
+        for wy in (-9.2, -6.8, -4.4, -2.0):
+            _add_yard("retaining_walls", -46.3, wy, 90.0, 1.0, 0.02)
+        _add_yard("flowers_white", -47.5, -1.2, 15.0, 1.25, 0.14)
+        _add_yard("bushes", -49.5, -6.0, 45.0, 1.35, 0.14)
+        # 1719 SE 39th Ave: Cedar-Post Hog-Wire Garden Fence!
+        for fy in (-20.4, -18.0, -15.6, -13.2):
+            _add_yard("fences_cedar_wire", -46.8, fy, 90.0, 1.0, 0.14)
+            _add_yard("retaining_walls",   -46.3, fy, 90.0, 1.0, 0.02)
+        # 1616 SE 39th (Cesar Apts): Bark Dust Strip + Boxwood Foundation Hedges + Green Shrubs!
+        for cy in range(34, 64, 5):
+            _add_yard("bark_beds", -27.5, float(cy), 90.0, 1.05, 0.14)
+            _add_yard("hedges_boxwood", -22.2, float(cy), 90.0, 0.95, 0.10)
+            _add_yard("bushes", -22.5, float(cy) + 2.2, rng.uniform(0, 360), 1.05, 0.10)
+        # Laurelhurst Park Chavez Edge: Stone Retaining Wall + Arborvitae Privacy Hedge Row + Bark Dust Island!
+        for ly in range(1038, 1086, 3):
+            _add_yard("hedges_arborvitae", -47.6, float(ly), 0.0, 1.25, 0.12)
+        for ly in range(1038, 1086, 2):
+            if ly % 2 == 0:
+                _add_yard("retaining_walls", -46.4, float(ly), 90.0, 1.0, 0.02)
+        _add_yard("bark_beds", -48.2, 1060.0, 0.0, 1.6, 0.10)
+
+    # 3. Procedurally Enrich ALL Core 360m Neighborhood Residential Yards (Bushes, Flowers, Bark Dust, Fences & Curb Water Meters!)
+    for (obx, oby, lu, lv, ux, uy, vx, vy, z_g, is_sf) in core_house_yards:
+        # Skip immediate Chavez hero strip already hand-mapped 1:1 from Street View
+        if -62.0 <= obx <= 15.0 and -65.0 <= oby <= 65.0:
+            continue
+        nr = _nearest_road(obx, oby)
+        if nr is None or nr[3] > 38.0:
+            continue
+        # Direction pointing from house center toward its nearest street!
+        rx, ry, hrw, rdist = nr
+        dx_s, dy_s = (rx - obx) / max(rdist, 0.1), (ry - oby) / max(rdist, 0.1)
+        # Sideways tangent parallel to street
+        tx_s, ty_s = -dy_s, dx_s
+        street_yaw_deg = math.degrees(math.atan2(ty_s, tx_s))
+        h_id = int(abs(obx * 11 + oby * 17))
+
+        # Front yard foundation offset (~max(lu,lv)*0.45 + 1.5m toward street!)
+        f_off = min(rdist - hrw - 4.2, 0.45 * min(lu, lv) + 1.6)
+        if f_off > 1.8:
+            fx = obx + dx_s * f_off
+            fy = oby + dy_s * f_off
+            # Lush PNW foundation bushes + white hydrangeas / colorful flowers + bark dust bed!
+            for side_b in (-2.2, 2.2):
+                bx_p = fx + tx_s * side_b; by_p = fy + ty_s * side_b
+                if _is_yard_clear(bx_p, by_p, 2.4):
+                    if (h_id % 3 == 0) and side_b > 0:
+                        _add_yard("flowers_white", bx_p, by_p, rng.uniform(0, 360), rng.uniform(0.85, 1.15))
+                    elif (h_id % 4 == 1) and side_b < 0:
+                        _add_yard("flowers_color", bx_p, by_p, rng.uniform(0, 360), rng.uniform(0.85, 1.15))
+                    else:
+                        _add_yard("bushes", bx_p, by_p, rng.uniform(0, 360), rng.uniform(0.82, 1.22))
+            if (h_id % 2 == 0) and _is_yard_clear(fx, fy, 2.4):
+                _add_yard("bark_beds", fx, fy, street_yaw_deg, rng.uniform(0.85, 1.15), 0.04)
+
+        # Front sidewalk border (fences, low stone retaining wall, or boxwood/arborvitae hedge + Water Bureau curb water meter!)
+        sw_d = rdist - hrw - 3.35
+        if sw_d > 2.8:
+            sx_b = obx + dx_s * sw_d
+            sy_b = oby + dy_s * sw_d
+            if _is_yard_clear(sx_b, sy_b, 2.2):
+                # Flush Portland Water Bureau curb water meter right beside sidewalk!
+                wm_x = obx + dx_s * (rdist - hrw - 2.35) + tx_s * 1.4
+                wm_y = oby + dy_s * (rdist - hrw - 2.35) + ty_s * 1.4
+                water_meters.append([round(wm_x, 2), round(dem.sample(wm_x, wm_y) + 0.15, 2), round(-wm_y, 2), round(math.radians(street_yaw_deg), 2)])
+                # Front fence / retaining wall / hedge variety!
+                fkind = h_id % 6
+                if fkind == 0:
+                    for off_t in (-2.4, 2.4):
+                        px_f, py_f = sx_b + tx_s * off_t, sy_b + ty_s * off_t
+                        if _is_yard_clear(px_f, py_f, 2.0):
+                            _add_yard("retaining_walls", px_f, py_f, street_yaw_deg, 1.0, 0.02)
+                            _add_yard("hedges_arborvitae" if (h_id % 2 == 0) else "flowers_color", px_f - dx_s * 0.7, py_f - dy_s * 0.7, street_yaw_deg, 0.95)
+                elif fkind == 1:
+                    for off_t in (-2.4, 2.4):
+                        px_f, py_f = sx_b + tx_s * off_t, sy_b + ty_s * off_t
+                        if _is_yard_clear(px_f, py_f, 2.0):
+                            _add_yard("fences_cedar_wire", px_f, py_f, street_yaw_deg, 1.0, 0.08)
+                elif fkind == 2:
+                    for off_t in (-2.4, 2.4):
+                        px_f, py_f = sx_b + tx_s * off_t, sy_b + ty_s * off_t
+                        if _is_yard_clear(px_f, py_f, 2.0):
+                            _add_yard("hedges_boxwood", px_f, py_f, street_yaw_deg, 0.95, 0.06)
+                elif fkind == 3:
+                    for off_t in (-2.4, 2.4):
+                        px_f, py_f = sx_b + tx_s * off_t, sy_b + ty_s * off_t
+                        if _is_yard_clear(px_f, py_f, 2.0):
+                            _add_yard("fences_picket_red", px_f, py_f, street_yaw_deg, 1.0, 0.08)
+                # Side-yard 6ft cedar privacy fence between lots!
+                if is_sf and (h_id % 3 != 0):
+                    sf_x = obx + tx_s * (0.5 * max(lu, lv) + 1.4)
+                    sf_y = oby + ty_s * (0.5 * max(lu, lv) + 1.4)
+                    if _is_yard_clear(sf_x, sf_y, 3.0):
+                        _add_yard("fences_cedar", sf_x, sf_y, street_yaw_deg + 90.0, 1.0, 0.06)
 
     # Real Official PBOT Traffic Signals!
     signals = []
@@ -1097,17 +1341,19 @@ def export_v4_multimesh_instances(dem: DEMSampler, proj: LocalProjection, fma9_p
             gx = hm_min_x + (hm_max_x - hm_min_x) * (ix / float(HM_N - 1))
             hm_heights.append(round(float(dem.sample(gx, by)), 2))
 
-    out_p = OUT_DATA / "sim_v4_instances.json"
-    out_p.write_text(json.dumps({
+    out_dict = {
         "conifers": conifers,
         "broadleaves": broadleaves,
         "streetlights": streetlights,
+        "power_poles": power_poles,
         "signals": signals,
         "trimet_stops": stops,
         "hydrants_3d": hydrants_inst,
         "building_obbs": bldg_obbs,
         "walkin_colliders": walkin_cols,
         "gas_meters": gas_meters,
+        "electric_meters": electric_meters,
+        "water_meters": water_meters,
         "grass_tufts": grass_tufts,
         "signs_stop": pbot_furniture.get("signs_stop", []),
         "signs_speed20": pbot_furniture.get("signs_speed20", []),
@@ -1122,19 +1368,24 @@ def export_v4_multimesh_instances(dem: DEMSampler, proj: LocalProjection, fma9_p
             "min_z": hm_min_z, "max_z": hm_max_z,
             "heights": hm_heights,
         },
-    }))
+    }
+    out_dict.update(yard_out)
+    out_p = OUT_DATA / "sim_v4_instances.json"
+    out_p.write_text(json.dumps(out_dict))
+    tot_yard = sum(len(yard_out[k]) for k in yard_keys)
     print(f"  Saved {out_p.name} ({out_p.stat().st_size/1e6:.2f} MB) in {time.time()-t0:.2f}s -> "
-          f"{len(conifers)} conifers, {len(broadleaves)} broadleaf, {len(streetlights)} streetlights, "
-          f"{len(grass_tufts)} 3D grass tufts, {len(gas_meters)} NW Natural gas meters, "
-          f"{len(pbot_furniture.get('signs_stop',[]))} STOP signs, {len(pbot_furniture.get('signs_streetname',[]))} street-name signs, "
-          f"{len(pbot_furniture.get('bike_racks',[]))} bike racks, {len(pbot_furniture.get('trimet_poles',[]))} TriMet poles!", flush=True)
+          f"{len(conifers)} conifers, {len(broadleaves)} broadleaf, {len(streetlights)} road-snapped streetlights, "
+          f"{len(power_poles)} PGE power poles, {len(water_meters)} curb water meters, {len(electric_meters)} electric meters, "
+          f"{len(gas_meters)} gas meters, {tot_yard} yard bushes/flowers/bark/fences/walls!", flush=True)
 
 
 def main():
     from build_v6_pbot_roads_and_streetscape import (
+        TerrainMeshSampler,
+        build_v7_seamless_roads_and_sidewalks,
         build_pbot_road_markings_glb,
-        build_pbot_curbs_sidewalks_bioswales_glb,
         extract_pbot_street_furniture_tables,
+        build_pge_powerlines_and_poles,
     )
     t_all = time.time()
     sa = json.loads((DATA_DIR / "study_area.json").read_text())
@@ -1145,20 +1396,27 @@ def main():
     fma9_raw = json.loads((DATA_DIR / "fma9.geojson").read_text())["features"][0]["geometry"]["coordinates"][0]
     fma9_poly = clean_ring_xy([proj.ll_to_xy(c[0], c[1]) for c in fma9_raw], min_edge=0.5)
 
-    # 1. Upgrade Station 9, Terrain, Roads & Landmarks with Real Poly Haven PBR Maps & ZERO Z-Fighting
-    export_pbr_upgraded_hero_and_terrain()
+    # 1. Upgrade Station 9 (silver bay roof!), Clean Terrain (NO Laurelhurst Parks polygon clipping!) & Landmarks
+    terr_obj, hd_obj = export_pbr_upgraded_hero_and_terrain()
 
-    # 2. Load DEM cleanly for 1:1 Official PBOT Road Markings, Curbs/Sidewalks/Bioswales, Architectural Buildings & MultiMesh!
-    _clear_scene()
+    # 2. Construct Exact TerrainMeshSampler directly from rendered terrain mesh vertices BEFORE clearing scene!
     dem = DEMSampler(bpy, DATA_DIR / "dem_fma9.tif", proj, DATA_DIR / "dem_station9.tif")
-    build_pbot_road_markings_glb(DATA_DIR, SIM_DIR / "textures", OUT_ASSETS / "pbot_road_markings_v6.glb", dem, proj)
-    grass_tufts = build_pbot_curbs_sidewalks_bioswales_glb(
-        DATA_DIR, AAA_TEX, SIM_DIR / "textures", OUT_ASSETS / "pbot_sidewalks_v4.glb", dem, proj, _box_project_uvs, _make_pbr_tex_mat
+    tsamp = TerrainMeshSampler(dem, terr_obj, hd_obj)
+
+    # 3. Build Seamless Full-Width Crowned Roads + Curbs + Gutters + Grass Verges + Continuous Sidewalks!
+    grass_tufts = build_v7_seamless_roads_and_sidewalks(
+        DATA_DIR, SIM_DIR / "textures", OUT_ASSETS / "roads_v7_seamless.glb", OUT_ASSETS / "pbot_sidewalks_v4.glb",
+        tsamp, proj, study_xy_bounds, _box_project_uvs, _make_pbr_tex_mat
     )
-    pbot_furniture = extract_pbot_street_furniture_tables(DATA_DIR, dem, proj)
-    bldg_obbs, walkin_cols, gas_meters = build_pbr_chunked_buildings(dem, proj, fma9_poly, study_xy_bounds)
-    export_v4_multimesh_instances(dem, proj, fma9_poly, study_xy_bounds, bldg_obbs, walkin_cols, gas_meters, grass_tufts, pbot_furniture)
-    print(f"\n=== V6 1:1 PBOT ROADS, GRASS/DIRT STREETSCAPE & ARCHITECTURAL BUILDINGS COMPLETE IN {time.time()-t_all:.1f}s ===", flush=True)
+    build_pbot_road_markings_glb(DATA_DIR, SIM_DIR / "textures", OUT_ASSETS / "pbot_road_markings_v6.glb", tsamp, proj)
+    pbot_furniture = extract_pbot_street_furniture_tables(DATA_DIR, tsamp, proj)
+    power_poles = build_pge_powerlines_and_poles(DATA_DIR, OUT_ASSETS / "powerlines_fma9_v8.glb", tsamp, proj)
+    bldg_obbs, walkin_cols, gas_meters, electric_meters, core_house_yards = build_pbr_chunked_buildings(dem, proj, fma9_poly, study_xy_bounds)
+    export_v4_multimesh_instances(
+        dem, proj, fma9_poly, study_xy_bounds, bldg_obbs, walkin_cols,
+        gas_meters, electric_meters, core_house_yards, grass_tufts, pbot_furniture, power_poles
+    )
+    print(f"\n=== V8 GTA-GRADE STREETSCAPE, POWERLINES, 1:1 YARDS & MASSIVE FOREST COMPLETE IN {time.time()-t_all:.1f}s ===", flush=True)
 
 
 if __name__ == "__main__":

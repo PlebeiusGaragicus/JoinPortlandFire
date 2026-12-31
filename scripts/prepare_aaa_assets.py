@@ -31,6 +31,7 @@ import json
 import math
 import random
 import shutil
+import sys
 import time
 from pathlib import Path
 
@@ -578,7 +579,158 @@ def generate_custom_aaa_textures():
     for wi in range(12):
         sg[344:424, 90 + wi*70 : 142 + wi*70] = (0.95, 0.96, 0.95, 1.0)
     _save_rgba_png(sg, sg_p)
-    print("  Generated Oregon Dirt PBR, Lap Siding PBR, 3D Grass Tuft, PBOT Stencils & Sign Atlas!", flush=True)
+
+    # L. V8 1:1 PORTLAND STREET-VIEW BOTANICAL, FLOWER, BARK DUST, STONE WALL, FENCE & WATER METER TEXTURES!
+    # L1. Lush PNW Evergreen Shrub Card (512x512 RGBA — rhododendron/laurel glossy leaves!)
+    bush_p = OUT_TEX / "bush_pnw_shrub.png"
+    bm_i = np.zeros((512, 512, 4), dtype=np.float32)
+    for pass_i in range(3):
+        n_l = 55 if pass_i == 0 else (65 if pass_i == 1 else 40)
+        for _ in range(n_l):
+            ang_c = rng.uniform(0, math.tau)
+            rad_c = rng.uniform(0.0, 178.0) * (0.95 if pass_i == 0 else 0.85)
+            lx = 256.0 + math.cos(ang_c) * rad_c
+            ly = 278.0 + math.sin(ang_c) * rad_c * 0.86
+            if not (48 < lx < 464 and 48 < ly < 490): continue
+            shade = 0.62 if pass_i == 0 else (0.95 if pass_i == 1 else 1.24)
+            gc = rng.uniform(0.22, 0.36) * shade
+            _draw_ellipse(bm_i, lx, ly, rng.uniform(22, 44), rng.uniform(13, 25), rng.uniform(0, math.tau),
+                          (gc * 0.44, gc * 1.06, gc * 0.28, 1.0), vein_col=(gc * 0.65, gc * 1.25, gc * 0.40))
+    _save_rgba_png(bm_i, bush_p)
+
+    # L2. White Flowering Hydrangea / Mock-Orange Bush Card (matches 1705 & 1713 SE 39th Ave!)
+    fwh_p = OUT_TEX / "flower_white_hydrangea.png"
+    fw_i = bm_i.copy()
+    for _ in range(26):
+        cx_f = rng.uniform(96, 416); cy_f = rng.uniform(86, 360)
+        for _ in range(11):
+            px_f = cx_f + rng.uniform(-28, 28); py_f = cy_f + rng.uniform(-24, 24)
+            br = rng.uniform(0.84, 0.99)
+            _draw_ellipse(fw_i, px_f, py_f, rng.uniform(9, 16), rng.uniform(8, 15), rng.uniform(0, math.tau),
+                          (br, br * 0.99, br * 0.95, 1.0))
+    _save_rgba_png(fw_i, fwh_p)
+
+    # L3. PNW Pink Rose & Bluebell-Lavender Garden Flower Cluster Card (matches 1705 arbor & SE Portland yards!)
+    fcl_p = OUT_TEX / "flower_pnw_blooms.png"
+    fc_i = bm_i.copy()
+    flower_pal = [(0.92, 0.34, 0.54), (0.96, 0.62, 0.76), (0.36, 0.44, 0.90), (0.58, 0.46, 0.92), (0.98, 0.82, 0.22)]
+    for bi in range(28):
+        col_f = flower_pal[bi % len(flower_pal)]
+        cx_f = rng.uniform(88, 424); cy_f = rng.uniform(82, 372)
+        for _ in range(7):
+            px_f = cx_f + rng.uniform(-22, 22); py_f = cy_f + rng.uniform(-20, 20)
+            sh = rng.uniform(0.84, 1.06)
+            _draw_ellipse(fc_i, px_f, py_f, rng.uniform(8, 15), rng.uniform(7, 13), rng.uniform(0, math.tau),
+                          (min(1.0, col_f[0]*sh), min(1.0, col_f[1]*sh), min(1.0, col_f[2]*sh), 1.0))
+    _save_rgba_png(fc_i, fcl_p)
+
+    # L4. Manicured Boxwood Hedge PBR (512x512 tightly packed small dark emerald boxwood leaves!)
+    bx_alb_p = OUT_TEX / "hedge_boxwood_albedo.png"
+    bx_nor_p = OUT_TEX / "hedge_boxwood_normal.png"
+    h_bx = (_tile_noise(512, 32, rng_np) * 0.45 + _tile_noise(512, 80, rng_np) * 0.35 + rng_np.random((512, 512), dtype=np.float32) * 0.20)
+    bx_alb = np.ones((512, 512, 4), dtype=np.float32)
+    bx_alb[..., 0] = np.clip(0.06 + h_bx * 0.14, 0.03, 0.26)
+    bx_alb[..., 1] = np.clip(0.16 + h_bx * 0.28, 0.08, 0.48)
+    bx_alb[..., 2] = np.clip(0.04 + h_bx * 0.10, 0.02, 0.18)
+    _save_rgba_png(bx_alb, bx_alb_p)
+    gxb = (np.roll(h_bx, -1, axis=1) - np.roll(h_bx, 1, axis=1)) * 3.2
+    gyb = (np.roll(h_bx, -1, axis=0) - np.roll(h_bx, 1, axis=0)) * 3.2
+    nzb = np.sqrt(np.clip(1.0 - gxb*gxb - gyb*gyb, 0.15, 1.0))
+    bx_nor = np.ones((512, 512, 4), dtype=np.float32)
+    bx_nor[..., 0] = np.clip(-gxb*0.5 + 0.5, 0, 1); bx_nor[..., 1] = np.clip(-gyb*0.5 + 0.5, 0, 1); bx_nor[..., 2] = np.clip(nzb*0.5 + 0.5, 0, 1)
+    _save_rgba_png(bx_nor, bx_nor_p)
+
+    # L5. Conical Emerald Arborvitae Foliage Card (512x512 RGBA — matches 5-shrub row at 1713 SE 39th Ave!)
+    arb_p = OUT_TEX / "arborvitae_foliage.png"
+    ar_i = np.zeros((512, 512, 4), dtype=np.float32)
+    for row_a in range(18):
+        yf = row_a / 17.0
+        cy_a = 492 - yf * 442
+        half_w = 185 * (1.0 - yf * 0.86) + 18
+        n_fr = max(4, int(half_w / 14))
+        for _ in range(n_fr):
+            fx = 256 + rng.uniform(-half_w, half_w)
+            fy = cy_a + rng.uniform(-16, 16)
+            shade = 0.72 + 0.42 * yf + rng.uniform(-0.10, 0.10)
+            _draw_ellipse(ar_i, fx, fy, rng.uniform(14, 24), rng.uniform(22, 38), rng.uniform(-0.4, 0.4),
+                          (0.11 * shade, 0.34 * shade, 0.08 * shade, 1.0))
+    _save_rgba_png(ar_i, arb_p)
+
+    # L6. Mossy Portland Basalt Fieldstone Retaining Wall PBR (512x512 Albedo + Normal!)
+    sw_alb_p = OUT_TEX / "stone_wall_albedo.png"
+    sw_nor_p = OUT_TEX / "stone_wall_normal.png"
+    yy_w, xx_w = np.mgrid[0:512, 0:512]
+    row_st = yy_w // 64
+    ry_st = (yy_w % 64).astype(np.float32) / 64.0
+    col_off = (row_st % 2) * 58 + ((row_st * 29) % 37)
+    col_st = (xx_w + col_off) // 116
+    rx_st = ((xx_w + col_off) % 116).astype(np.float32) / 116.0
+    st_h = ((row_st * 9187) ^ (col_st * 3571)) & 255
+    mortar = (ry_st < 0.10) | (ry_st > 0.92) | (rx_st < 0.06) | (rx_st > 0.94)
+    n_st = _tile_noise(512, 24, rng_np)
+    moss = np.clip((_tile_noise(512, 10, rng_np) - 0.56) * 3.4, 0.0, 0.75)
+    base_v = 0.24 + (st_h.astype(np.float32) / 255.0) * 0.22 + n_st * 0.10
+    sw_alb = np.ones((512, 512, 4), dtype=np.float32)
+    r_s = np.where(mortar, 0.14, base_v * 1.04)
+    g_s = np.where(mortar, 0.15, base_v * 1.00)
+    b_s = np.where(mortar, 0.13, base_v * 0.92)
+    sw_alb[..., 0] = r_s * (1 - moss) + 0.14 * moss
+    sw_alb[..., 1] = g_s * (1 - moss) + 0.28 * moss
+    sw_alb[..., 2] = b_s * (1 - moss) + 0.09 * moss
+    _save_rgba_png(sw_alb, sw_alb_p)
+    h_st = np.where(mortar, 0.15, 0.72 + n_st * 0.25).astype(np.float32)
+    gxs = (np.roll(h_st, -1, axis=1) - np.roll(h_st, 1, axis=1)) * 2.4
+    gys = (np.roll(h_st, -1, axis=0) - np.roll(h_st, 1, axis=0)) * 2.4
+    nzs = np.sqrt(np.clip(1.0 - gxs*gxs - gys*gys, 0.15, 1.0))
+    sw_nor = np.ones((512, 512, 4), dtype=np.float32)
+    sw_nor[..., 0] = np.clip(-gxs*0.5 + 0.5, 0, 1); sw_nor[..., 1] = np.clip(-gys*0.5 + 0.5, 0, 1); sw_nor[..., 2] = np.clip(nzs*0.5 + 0.5, 0, 1)
+    _save_rgba_png(sw_nor, sw_nor_p)
+
+    # L7. Weathered Western Red Cedar Vertical Fence Boards PBR (512x512 Albedo + Normal!)
+    cf_alb_p = OUT_TEX / "cedar_fence_albedo.png"
+    cf_nor_p = OUT_TEX / "cedar_fence_normal.png"
+    bw_c = 64
+    b_ix = xx_w // bw_c
+    bx_f = (xx_w % bw_c).astype(np.float32) / float(bw_c)
+    btone = 0.78 + (((b_ix * 53) % 11) / 10.0) * 0.30
+    grain_v = _tile_noise(512, 48, rng_np) * 0.08
+    gap_c = (bx_f < 0.05) | (bx_f > 0.95)
+    cf_alb = np.ones((512, 512, 4), dtype=np.float32)
+    cf_alb[..., 0] = np.where(gap_c, 0.08, np.clip(0.46 * btone + grain_v, 0.12, 0.75))
+    cf_alb[..., 1] = np.where(gap_c, 0.06, np.clip(0.31 * btone + grain_v * 0.7, 0.09, 0.55))
+    cf_alb[..., 2] = np.where(gap_c, 0.04, np.clip(0.20 * btone + grain_v * 0.5, 0.06, 0.38))
+    _save_rgba_png(cf_alb, cf_alb_p)
+    cf_nor = np.ones((512, 512, 4), dtype=np.float32)
+    nxc = np.where(bx_f < 0.06, -0.65, np.where(bx_f > 0.94, 0.65, 0.0)).astype(np.float32)
+    nzc = np.sqrt(np.clip(1.0 - nxc*nxc, 0.1, 1.0))
+    cf_nor[..., 0] = nxc*0.5 + 0.5; cf_nor[..., 1] = 0.5; cf_nor[..., 2] = nzc*0.5 + 0.5
+    _save_rgba_png(cf_nor, cf_nor_p)
+
+    # L8. Dark Oregon Hemlock Bark Dust Mulch PBR (512x512 Albedo + Normal — darker, richer fibrous mulch!)
+    bk_alb_p = OUT_TEX / "bark_dust_albedo.png"
+    bk_nor_p = OUT_TEX / "bark_dust_normal.png"
+    h_bk = (_tile_noise(512, 20, rng_np) * 0.35 + _tile_noise(512, 64, rng_np) * 0.40 + rng_np.random((512, 512), dtype=np.float32) * 0.25)
+    bk_alb = np.ones((512, 512, 4), dtype=np.float32)
+    bk_alb[..., 0] = np.clip(0.11 + h_bk * 0.17, 0.05, 0.32)
+    bk_alb[..., 1] = np.clip(0.065 + h_bk * 0.10, 0.03, 0.20)
+    bk_alb[..., 2] = np.clip(0.040 + h_bk * 0.06, 0.02, 0.13)
+    _save_rgba_png(bk_alb, bk_alb_p)
+    gxbk = (np.roll(h_bk, -1, axis=1) - np.roll(h_bk, 1, axis=1)) * 3.4
+    gybk = (np.roll(h_bk, -1, axis=0) - np.roll(h_bk, 1, axis=0)) * 3.4
+    nzbk = np.sqrt(np.clip(1.0 - gxbk*gxbk - gybk*gybk, 0.15, 1.0))
+    bk_nor = np.ones((512, 512, 4), dtype=np.float32)
+    bk_nor[..., 0] = np.clip(-gxbk*0.5 + 0.5, 0, 1); bk_nor[..., 1] = np.clip(-gybk*0.5 + 0.5, 0, 1); bk_nor[..., 2] = np.clip(nzbk*0.5 + 0.5, 0, 1)
+    _save_rgba_png(bk_nor, bk_nor_p)
+
+    # L9. Galvanized Chain-Link Diamond Wire Mesh Texture (256x256 RGBA alpha!)
+    cl_p = OUT_TEX / "chainlink_wire.png"
+    cl = np.zeros((256, 256, 4), dtype=np.float32)
+    for k in range(-256, 512, 24):
+        _draw_thick_line(cl, k, 0, k + 256, 256, 2.2, (0.68, 0.71, 0.74, 0.92))
+        _draw_thick_line(cl, k + 256, 0, k, 256, 2.2, (0.62, 0.65, 0.68, 0.92))
+    _save_rgba_png(cl, cl_p)
+
+    print("  Generated Oregon Dirt, Bark Dust, Lap Siding, Bushes, Flowers, Boxwood, Arborvitae, Stone Wall, Cedar Fence, Chainlink & PBOT Atlases!", flush=True)
 
 
 # =============================================================================
@@ -1016,6 +1168,263 @@ def build_razor_smooth_street_props():
     print("  Built grass_tuft_pnw, 5 PBOT signs/TriMet pole, bike rack, traffic signal gantry & NW Natural gas meter!", flush=True)
 
 
+def build_streetview_yard_and_utility_details():
+    """
+    V8 1:1 GOOGLE STREET VIEW MICRO-DETAIL ASSETS (Bushes, Flowers, Hedges, Bark Dust Beds,
+    Red Picket Fence + Red Lattice Arbor, Cedar/Wire & Privacy & Chainlink Fences, Mossy Stone
+    Retaining Walls, Portland Water Bureau Curb Water Meters, PGE Electric Meters & PGE Power Poles!)
+    """
+    print("\n=== 2C. Building 15 V8 Street-View-Matched Yard, Flower, Fence, Water Meter & PGE Power Pole Assets ===", flush=True)
+
+    def _mk_solid_mat(nm, col, rgh=0.65, met=0.0):
+        m = bpy.data.materials.new(nm); m.use_nodes = True; b = m.node_tree.nodes["Principled BSDF"]
+        b.inputs["Base Color"].default_value = (*col, 1.0); b.inputs["Roughness"].default_value = rgh; b.inputs["Metallic"].default_value = met
+        return m
+
+    def _box_uv_bm(bm, uv, scale=0.8):
+        for f in bm.faces:
+            n = f.normal
+            for lp in f.loops:
+                co = lp.vert.co
+                if abs(n.z) > 0.7: lp[uv].uv = (co.x * scale, co.y * scale)
+                elif abs(n.x) > 0.7: lp[uv].uv = (co.y * scale, co.z * scale)
+                else: lp[uv].uv = (co.x * scale, co.z * scale)
+
+    def _add_box(bm, cx, cy, cz, sx, sy, sz, mi, rx=0.0, ry=0.0, rz=0.0):
+        m = Matrix.Translation((cx, cy, cz)) @ Matrix.Rotation(rz, 4, "Z") @ Matrix.Rotation(ry, 4, "Y") @ Matrix.Rotation(rx, 4, "X") @ Matrix.Diagonal((sx, sy, sz, 1.0))
+        ret = bmesh.ops.create_cube(bm, size=1.0, matrix=m)
+        for f in {f for v in ret["verts"] for f in v.link_faces}:
+            f.material_index = mi
+
+    # 1-3. CROSSED BOTANICAL SHRUB / FLOWER CLUSTERS (Lush PNW Shrub, White Hydrangea, Pink/Blue Garden Blooms!)
+    for fname, tex_name, w_s, h_s, mat_nm in (
+        ("bush_pnw_shrub.glb",         "bush_pnw_shrub.png",         1.45, 1.18, "Mat_Foliage_PNWShrub"),
+        ("flower_white_hydrangea.glb", "flower_white_hydrangea.png", 1.32, 1.05, "Mat_Foliage_WhiteHydrangea"),
+        ("flower_pnw_blooms.glb",      "flower_pnw_blooms.png",      1.15, 0.78, "Mat_Foliage_PNWFlowers"),
+    ):
+        _clear_scene()
+        bm = bmesh.new(); uv = bm.loops.layers.uv.new("UVMap")
+        for k in range(4):
+            ang = k * (math.pi / 4.0)
+            ca, sa = math.cos(ang) * (w_s * 0.5), math.sin(ang) * (w_s * 0.5)
+            tilt = 0.08 if (k % 2 == 0) else -0.08
+            v0 = bm.verts.new((-ca, -sa, -0.03)); v1 = bm.verts.new((ca, sa, -0.03))
+            v2 = bm.verts.new(( ca + sa*tilt,  sa - ca*tilt, h_s)); v3 = bm.verts.new((-ca + sa*tilt, -sa - ca*tilt, h_s))
+            f = bm.faces.new((v0, v1, v2, v3)); f.material_index = 0
+            for lp, uvc in zip(f.loops, ((0, 0), (1, 0), (1, 1), (0, 1))): lp[uv].uv = uvc
+        # Crown canopy card on top so shrubs look lush from above too!
+        r_t = w_s * 0.44
+        vt = [bm.verts.new((-r_t, -r_t, h_s*0.64)), bm.verts.new((r_t, -r_t, h_s*0.64)),
+              bm.verts.new(( r_t,  r_t, h_s*0.64)), bm.verts.new((-r_t,  r_t, h_s*0.64))]
+        ft = bm.faces.new(vt); ft.material_index = 0
+        for lp, uvc in zip(ft.loops, ((0, 0), (1, 0), (1, 1), (0, 1))): lp[uv].uv = uvc
+        me = bpy.data.meshes.new(fname + "_Mesh"); bm.to_mesh(me); bm.free()
+        me.materials.append(_load_image_material(mat_nm, OUT_TEX / tex_name, alpha_clip=True, roughness=0.68))
+        ob = bpy.data.objects.new(fname[:-4], me); bpy.context.scene.collection.objects.link(ob)
+        _export_glb([ob], OUT_ASSETS / fname)
+
+    # 4. MANICURED BOXWOOD HEDGE SEGMENT (2.40m x 0.72m x 0.90m — Station 9 south L-hedge & Cesar Apts!)
+    _clear_scene()
+    bm = bmesh.new(); uv = bm.loops.layers.uv.new("UVMap")
+    _add_box(bm, 0.0, 0.0, 0.44, 2.38, 0.72, 0.88, 0)
+    bmesh.ops.bevel(bm, geom=list(bm.edges), offset=0.11, segments=1, affect="EDGES")
+    bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+    _box_uv_bm(bm, uv, 1.35)
+    me = bpy.data.meshes.new("Hedge_Boxwood_Mesh"); bm.to_mesh(me); bm.free()
+    me.materials.append(_load_image_material("Mat_Boxwood_Hedge", OUT_TEX / "hedge_boxwood_albedo.png", OUT_TEX / "hedge_boxwood_normal.png", roughness=0.78))
+    ob = bpy.data.objects.new("Hedge_Boxwood_Row", me); bpy.context.scene.collection.objects.link(ob)
+    _export_glb([ob], OUT_ASSETS / "hedge_boxwood_row.glb")
+
+    # 5. CONICAL EMERALD ARBORVITAE SHRUB (0.88m wide x 1.78m tall — exact match to 5-row at 1713 SE 39th & Laurelhurst Park!)
+    _clear_scene()
+    bm = bmesh.new(); uv = bm.loops.layers.uv.new("UVMap")
+    for k in range(4):
+        ang = k * (math.pi / 4.0)
+        ca, sa = math.cos(ang) * 0.46, math.sin(ang) * 0.46
+        v0 = bm.verts.new((-ca, -sa, -0.02)); v1 = bm.verts.new((ca, sa, -0.02))
+        v2 = bm.verts.new(( ca,  sa,  1.80)); v3 = bm.verts.new((-ca, -sa, 1.80))
+        f = bm.faces.new((v0, v1, v2, v3)); f.material_index = 0
+        for lp, uvc in zip(f.loops, ((0, 0), (1, 0), (1, 1), (0, 1))): lp[uv].uv = uvc
+    me = bpy.data.meshes.new("Hedge_Arborvitae_Mesh"); bm.to_mesh(me); bm.free()
+    me.materials.append(_load_image_material("Mat_Foliage_Arborvitae", OUT_TEX / "arborvitae_foliage.png", alpha_clip=True, roughness=0.70))
+    ob = bpy.data.objects.new("Hedge_Arborvitae", me); bpy.context.scene.collection.objects.link(ob)
+    _export_glb([ob], OUT_ASSETS / "hedge_arborvitae.glb")
+
+    # 6. OREGON HEMLOCK BARK DUST MULCH BED (2.8m x 1.5m x 0.14m mounded garden/tree-ring bark mulch bed!)
+    _clear_scene()
+    bm = bmesh.new(); uv = bm.loops.layers.uv.new("UVMap")
+    n_seg = 12
+    c_v = bm.verts.new((0.0, 0.0, 0.14))
+    mid_vs, out_vs = [], []
+    for i in range(n_seg):
+        a = math.tau * i / n_seg
+        mid_vs.append(bm.verts.new((math.cos(a) * 1.15, math.sin(a) * 0.62, 0.11)))
+        out_vs.append(bm.verts.new((math.cos(a) * 1.48, math.sin(a) * 0.80, -0.04)))
+    for i in range(n_seg):
+        ni = (i + 1) % n_seg
+        bm.faces.new((c_v, mid_vs[i], mid_vs[ni])).material_index = 0
+        bm.faces.new((mid_vs[i], out_vs[i], out_vs[ni], mid_vs[ni])).material_index = 0
+    for f in bm.faces:
+        f.smooth = True
+        for lp in f.loops: lp[uv].uv = (lp.vert.co.x * 0.9, lp.vert.co.y * 0.9)
+    me = bpy.data.meshes.new("BarkDust_Bed_Mesh"); bm.to_mesh(me); bm.free()
+    me.materials.append(_load_image_material("Mat_Oregon_BarkDust", OUT_TEX / "bark_dust_albedo.png", OUT_TEX / "bark_dust_normal.png", roughness=0.95))
+    ob = bpy.data.objects.new("BarkDust_Mulch_Bed", me); bpy.context.scene.collection.objects.link(ob)
+    _export_glb([ob], OUT_ASSETS / "bark_mulch_bed.glb")
+
+    # 7. ICONIC RED WOODEN PICKET FENCE (2.40m wide x 1.08m tall — exact match to 1705 SE 39th across from Station 9!)
+    _clear_scene()
+    bm = bmesh.new(); uv = bm.loops.layers.uv.new("UVMap")
+    # Twin horizontal rails + end posts + 13 pointed red pickets
+    _add_box(bm, 0.0, 0.0, 0.28, 2.40, 0.045, 0.075, 0)
+    _add_box(bm, 0.0, 0.0, 0.80, 2.40, 0.045, 0.075, 0)
+    for px in (-1.18, 1.18): _add_box(bm, px, 0.0, 0.56, 0.09, 0.09, 1.12, 0)
+    for pi in range(13):
+        px = -1.08 + pi * 0.18
+        _add_box(bm, px, 0.032, 0.52, 0.095, 0.022, 0.98, 0)
+        _add_box(bm, px, 0.032, 1.04, 0.065, 0.022, 0.09, 0, ry=math.radians(45))
+    bmesh.ops.recalc_face_normals(bm, faces=bm.faces); _box_uv_bm(bm, uv, 0.8)
+    me = bpy.data.meshes.new("Fence_PicketRed_Mesh"); bm.to_mesh(me); bm.free()
+    me.materials.append(_mk_solid_mat("Mat_Fence_BarnRed", (0.52, 0.12, 0.11), 0.72))
+    ob = bpy.data.objects.new("Fence_Picket_Red", me); bpy.context.scene.collection.objects.link(ob)
+    _export_glb([ob], OUT_ASSETS / "fence_picket_red.glb")
+
+    # 8. ICONIC RED WOODEN LATTICE GARDEN ARBOR ARCHWAY (1.55m wide x 2.28m tall — exact match to 1705 SE 39th!)
+    _clear_scene()
+    bm = bmesh.new(); uv = bm.loops.layers.uv.new("UVMap")
+    for sx in (-0.72, 0.72):
+        for sy in (-0.34, 0.34): _add_box(bm, sx, sy, 1.10, 0.09, 0.09, 2.20, 0)
+        # Side lattice rungs
+        for rz in (0.35, 0.70, 1.05, 1.40, 1.75):
+            _add_box(bm, sx, 0.0, rz, 0.04, 0.68, 0.04, 0)
+        _add_box(bm, sx, 0.0, 1.05, 0.035, 0.04, 1.85, 0, rx=math.radians(22))
+        _add_box(bm, sx, 0.0, 1.05, 0.035, 0.04, 1.85, 0, rx=math.radians(-22))
+    # Overhead arched pergola beams
+    for py in (-0.34, 0.0, 0.34): _add_box(bm, 0.0, py, 2.22, 1.82, 0.07, 0.10, 0)
+    for px in (-0.56, -0.28, 0.0, 0.28, 0.56): _add_box(bm, px, 0.0, 2.30, 0.06, 0.92, 0.06, 0)
+    bmesh.ops.recalc_face_normals(bm, faces=bm.faces); _box_uv_bm(bm, uv, 0.8)
+    me = bpy.data.meshes.new("Arbor_LatticeRed_Mesh"); bm.to_mesh(me); bm.free()
+    me.materials.append(_mk_solid_mat("Mat_Arbor_BarnRed", (0.50, 0.11, 0.10), 0.72))
+    ob = bpy.data.objects.new("Arbor_Lattice_Red", me); bpy.context.scene.collection.objects.link(ob)
+    _export_glb([ob], OUT_ASSETS / "arbor_lattice_red.glb")
+
+    # 9. PORTLAND CEDAR POST + HOG-WIRE GARDEN FENCE (2.40m wide x 1.05m tall — exact match to 1719 SE 39th!)
+    _clear_scene()
+    bm = bmesh.new(); uv = bm.loops.layers.uv.new("UVMap")
+    for px in (-1.18, 0.0, 1.18): _add_box(bm, px, 0.0, 0.54, 0.095, 0.095, 1.08, 0)
+    _add_box(bm, 0.0, 0.0, 1.03, 2.42, 0.09, 0.055, 0)   # top cedar rail
+    _add_box(bm, 0.0, 0.0, 0.12, 2.42, 0.06, 0.055, 0)   # bottom cedar rail
+    # Crisp dark metal hog-wire grid bars inside panels
+    for wz in (0.30, 0.48, 0.66, 0.84): _add_box(bm, 0.0, 0.0, wz, 2.34, 0.012, 0.012, 1)
+    for wi in range(11):
+        wx = -1.00 + wi * 0.20
+        if abs(wx) > 0.06: _add_box(bm, wx, 0.0, 0.57, 0.012, 0.012, 0.88, 1)
+    bmesh.ops.recalc_face_normals(bm, faces=bm.faces); _box_uv_bm(bm, uv, 0.8)
+    me = bpy.data.meshes.new("Fence_CedarWire_Mesh"); bm.to_mesh(me); bm.free()
+    me.materials.append(_load_image_material("Mat_Fence_CedarRail", OUT_TEX / "cedar_fence_albedo.png", OUT_TEX / "cedar_fence_normal.png", roughness=0.82))
+    me.materials.append(_mk_solid_mat("Mat_Fence_HogWire", (0.24, 0.26, 0.28), 0.45, 0.72))
+    ob = bpy.data.objects.new("Fence_Cedar_Wire", me); bpy.context.scene.collection.objects.link(ob)
+    _export_glb([ob], OUT_ASSETS / "fence_cedar_wire.glb")
+
+    # 10. 6-FT WESTERN RED CEDAR PRIVACY FENCE (2.40m wide x 1.82m tall!)
+    _clear_scene()
+    bm = bmesh.new(); uv = bm.loops.layers.uv.new("UVMap")
+    _add_box(bm, 0.0, 0.0, 0.90, 2.38, 0.06, 1.76, 0)
+    _add_box(bm, 0.0, 0.0, 1.80, 2.42, 0.11, 0.055, 0)   # cap rail
+    for px in (-1.18, 1.18): _add_box(bm, px, 0.0, 0.92, 0.10, 0.10, 1.84, 0)
+    bmesh.ops.recalc_face_normals(bm, faces=bm.faces); _box_uv_bm(bm, uv, 0.75)
+    me = bpy.data.meshes.new("Fence_CedarPrivacy_Mesh"); bm.to_mesh(me); bm.free()
+    me.materials.append(_load_image_material("Mat_Fence_CedarPrivacy", OUT_TEX / "cedar_fence_albedo.png", OUT_TEX / "cedar_fence_normal.png", roughness=0.84))
+    ob = bpy.data.objects.new("Fence_Wood_Cedar", me); bpy.context.scene.collection.objects.link(ob)
+    _export_glb([ob], OUT_ASSETS / "fence_wood_cedar.glb")
+
+    # 11. GALVANIZED CHAIN-LINK YARD FENCE (2.40m wide x 1.25m tall — exact match to 1800 SE 39th Ave!)
+    _clear_scene()
+    bm = bmesh.new(); uv = bm.loops.layers.uv.new("UVMap")
+    for px in (-1.18, 1.18): _add_branch_tube(bm, uv, Vector((px, 0, 0)), Vector((px, 0, 1.26)), 0.028, 0.028, 8, 0, 0.5)
+    _add_branch_tube(bm, uv, Vector((-1.18, 0, 1.22)), Vector((1.18, 0, 1.22)), 0.022, 0.022, 8, 0, 0.5)
+    vs_cl = [bm.verts.new((-1.18, 0, 0.04)), bm.verts.new((1.18, 0, 0.04)), bm.verts.new((1.18, 0, 1.21)), bm.verts.new((-1.18, 0, 1.21))]
+    f_cl = bm.faces.new(vs_cl); f_cl.material_index = 1
+    for lp, uvc in zip(f_cl.loops, ((0, 0), (3.0, 0), (3.0, 1.5), (0, 1.5))): lp[uv].uv = uvc
+    me = bpy.data.meshes.new("Fence_Chainlink_Mesh"); bm.to_mesh(me); bm.free()
+    me.materials.append(_mk_solid_mat("Mat_Galv_Pipe", (0.64, 0.67, 0.70), 0.34, 0.82))
+    me.materials.append(_load_image_material("Mat_Chainlink_Wire", OUT_TEX / "chainlink_wire.png", alpha_clip=True, roughness=0.38, metallic=0.75))
+    ob = bpy.data.objects.new("Fence_Chainlink", me); bpy.context.scene.collection.objects.link(ob)
+    _export_glb([ob], OUT_ASSETS / "fence_chainlink.glb")
+
+    # 12. MOSSY PORTLAND BASALT FIELDSTONE RETAINING WALL (2.40m x 0.36m x 0.58m — 1705, 1713, 1719, 1737 & Laurelhurst!)
+    _clear_scene()
+    bm = bmesh.new(); uv = bm.loops.layers.uv.new("UVMap")
+    _add_box(bm, 0.0, 0.0, 0.24, 2.40, 0.36, 0.54, 0)
+    _add_box(bm, 0.0, 0.0, 0.53, 2.42, 0.40, 0.07, 0)  # capstone lip
+    bmesh.ops.recalc_face_normals(bm, faces=bm.faces); _box_uv_bm(bm, uv, 0.95)
+    me = bpy.data.meshes.new("RetainingWall_Stone_Mesh"); bm.to_mesh(me); bm.free()
+    me.materials.append(_load_image_material("Mat_Portland_StoneWall", OUT_TEX / "stone_wall_albedo.png", OUT_TEX / "stone_wall_normal.png", roughness=0.90))
+    ob = bpy.data.objects.new("RetainingWall_Stone", me); bpy.context.scene.collection.objects.link(ob)
+    _export_glb([ob], OUT_ASSETS / "retaining_wall_stone.glb")
+
+    # 13. PORTLAND WATER BUREAU FLUSH CURB WATER METER BOX (concrete vault collar + cast-iron ribbed WATER lid!)
+    _clear_scene()
+    bm = bmesh.new(); uv = bm.loops.layers.uv.new("UVMap")
+    _add_box(bm, 0.0, 0.0, 0.015, 0.54, 0.38, 0.05, 0)   # flush concrete collar
+    _add_box(bm, 0.0, 0.0, 0.036, 0.44, 0.28, 0.02, 1)   # cast-iron ribbed WATER lid
+    _add_box(bm, 0.14, 0.0, 0.048, 0.04, 0.04, 0.01, 2)  # brass pentagon bolt slot
+    bmesh.ops.recalc_face_normals(bm, faces=bm.faces); _box_uv_bm(bm, uv, 1.5)
+    me = bpy.data.meshes.new("WaterMeter_Box_Mesh"); bm.to_mesh(me); bm.free()
+    me.materials.append(_mk_solid_mat("Mat_WM_Concrete", (0.68, 0.67, 0.64), 0.92))
+    me.materials.append(_mk_solid_mat("Mat_WM_CastIron", (0.18, 0.19, 0.21), 0.62, 0.65))
+    me.materials.append(_mk_solid_mat("Mat_WM_BrassBolt", (0.72, 0.58, 0.24), 0.35, 0.85))
+    ob = bpy.data.objects.new("WaterMeter_Box_PWB", me); bpy.context.scene.collection.objects.link(ob)
+    _export_glb([ob], OUT_ASSETS / "water_meter_box.glb")
+
+    # 14. PGE ELECTRICAL METER SOCKET & CONDUIT MAST (Firefighter utility shutoff training companion to NW Natural gas meter!)
+    _clear_scene()
+    bm = bmesh.new(); uv = bm.loops.layers.uv.new("UVMap")
+    _add_box(bm, 0.0, 0.09, 1.38, 0.26, 0.14, 0.36, 0)   # gray steel meter socket box
+    _add_branch_tube(bm, uv, Vector((0, 0.16, 1.40)), Vector((0, 0.26, 1.40)), 0.082, 0.076, 12, 1, 1.0)  # glass watt-hour dome
+    _add_branch_tube(bm, uv, Vector((0, 0.08, 1.55)), Vector((0, 0.08, 3.10)), 0.025, 0.025, 8, 0, 0.5)   # galvanized mast conduit
+    _add_branch_tube(bm, uv, Vector((0, 0.08, 0.00)), Vector((0, 0.08, 1.22)), 0.020, 0.020, 8, 0, 0.5)   # ground conduit
+    bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+    me = bpy.data.meshes.new("PGE_ElectricMeter_Mesh"); bm.to_mesh(me); bm.free()
+    me.materials.append(_mk_solid_mat("Mat_PGE_MeterGray", (0.54, 0.57, 0.60), 0.42, 0.65))
+    me.materials.append(_mk_solid_mat("Mat_PGE_MeterGlass", (0.72, 0.84, 0.90), 0.08, 0.25))
+    ob = bpy.data.objects.new("PGE_ElectricMeter", me); bpy.context.scene.collection.objects.link(ob)
+    _export_glb([ob], OUT_ASSETS / "utility_electric_meter.glb")
+
+    # 15. PGE WOODEN UTILITY POWER POLE (11.4m weathered creosote cedar pole + twin crossarms + 6 ceramic insulators + gray transformer drum!)
+    _clear_scene()
+    bm = bmesh.new(); uv = bm.loops.layers.uv.new("UVMap")
+    _add_branch_tube(bm, uv, Vector((0, 0, -0.30)), Vector((0, 0, 11.40)), 0.19, 0.125, 10, 0, 0.22)
+    # Upper 3-phase high-voltage wooden crossarm @ Z=10.65m (spans X = -1.15 .. +1.15m!)
+    _add_box(bm, 0.0, 0.14, 10.65, 2.45, 0.12, 0.14, 0)
+    # Diagonal steel V-braces supporting crossarm
+    _add_box(bm, -0.42, 0.14, 10.30, 0.03, 0.02, 0.92, 1, ry=math.radians(42))
+    _add_box(bm,  0.42, 0.14, 10.30, 0.03, 0.02, 0.92, 1, ry=math.radians(-42))
+    # 3 Ceramic bell pin insulators atop crossarm (at X = -1.05, 0.0, +1.05, Z = 10.82m -> wire attach points!)
+    for ix in (-1.05, 0.0, 1.05):
+        _add_branch_tube(bm, uv, Vector((ix, 0.14, 10.72)), Vector((ix, 0.14, 10.88)), 0.055, 0.035, 8, 2, 1.0)
+    # Secondary wooden crossarm @ Z=9.25m + insulators
+    _add_box(bm, 0.0, 0.13, 9.25, 1.65, 0.10, 0.12, 0)
+    for ix in (-0.68, 0.68):
+        _add_branch_tube(bm, uv, Vector((ix, 0.13, 9.31)), Vector((ix, 0.13, 9.43)), 0.042, 0.028, 8, 2, 1.0)
+    # Iconic PGE cylindrical gray pole-mounted distribution transformer drum @ Z=8.35m!
+    _add_branch_tube(bm, uv, Vector((0.36, -0.18, 7.85)), Vector((0.36, -0.18, 8.85)), 0.25, 0.25, 12, 3, 0.6)
+    _add_branch_tube(bm, uv, Vector((0.36, -0.18, 8.85)), Vector((0.36, -0.18, 9.10)), 0.04, 0.03, 6, 2, 1.0)
+    # Vertical galvanized riser conduit & streetlight mast bracket detail
+    _add_branch_tube(bm, uv, Vector((-0.17, 0.0, 0.0)), Vector((-0.17, 0.0, 8.0)), 0.032, 0.032, 6, 1, 0.4)
+    bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+    me = bpy.data.meshes.new("PGE_PowerPole_Mesh"); bm.to_mesh(me); bm.free()
+    bark_dir = AAA_DIR / "textures" / "tree_bark"
+    me.materials.append(_load_image_material("Mat_PGE_CreosoteWood", next(bark_dir.glob("albedo.*"), None), next(bark_dir.glob("normal.*"), None), roughness=0.90, tint=(0.48, 0.40, 0.33)))
+    me.materials.append(_mk_solid_mat("Mat_PGE_GalvSteel", (0.52, 0.55, 0.58), 0.38, 0.78))
+    me.materials.append(_mk_solid_mat("Mat_PGE_CeramicInsul", (0.34, 0.20, 0.14), 0.22, 0.12))
+    me.materials.append(_mk_solid_mat("Mat_PGE_TransformerGray", (0.48, 0.52, 0.55), 0.44, 0.42))
+    ob = bpy.data.objects.new("PGE_PowerPole", me); bpy.context.scene.collection.objects.link(ob)
+    _export_glb([ob], OUT_ASSETS / "power_pole_pge.glb")
+
+    print("  Built ALL 15 V8 Street-View micro-detail assets (bushes, flowers, hedges, bark dust, fences, arbor, stone wall, water meter, electric meter & PGE power pole)!", flush=True)
+
+
 # =============================================================================
 # 3. NORMALIZE ALL CURATED CC0 20K-TRI .GLB MODELS TO EXACT METERS + ZERO CLIPPING!
 #    Every model: exact real-world length/height, centered X/Y, exact min_z = 0.000!
@@ -1346,13 +1755,16 @@ def copy_hdri_and_pbr_textures():
 
 def main():
     t0 = time.time()
+    yard_only = "--yard-only" in sys.argv
     generate_custom_aaa_textures()
-    build_aaa_pnw_trees()
-    build_razor_smooth_street_props()
-    normalize_all_cc0_models()
-    build_aaa_engine9_cockpit()
-    copy_hdri_and_pbr_textures()
-    print(f"\n=== V5 AAA ASSET PREP COMPLETE IN {time.time()-t0:.1f}s ===", flush=True)
+    if not yard_only:
+        build_aaa_pnw_trees()
+        build_razor_smooth_street_props()
+        normalize_all_cc0_models()
+        build_aaa_engine9_cockpit()
+        copy_hdri_and_pbr_textures()
+    build_streetview_yard_and_utility_details()
+    print(f"\n=== V8 AAA ASSET PREP COMPLETE IN {time.time()-t0:.1f}s ===", flush=True)
 
 
 if __name__ == "__main__":

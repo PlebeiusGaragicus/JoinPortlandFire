@@ -9,6 +9,8 @@ extends CanvasLayer
 signal time_changed(hours: float)
 signal auto_time_toggled(enabled: bool)
 signal weather_selected(w_idx: int)
+signal live_weather_toggled(enabled: bool)
+signal live_weather_refresh_requested()
 signal mode_action(action: String)
 signal teleport_requested(idx: int)
 signal layer_toggled(layer_key: String, visible: bool)
@@ -26,6 +28,7 @@ var crosshair: ColorRect
 var _drawer_open: bool = true
 var _syncing_slider: bool = false
 var _layer_cbs: Dictionary = {}
+var _live_weather_cb: CheckBox
 
 
 func _ready() -> void:
@@ -145,7 +148,7 @@ func _build_controls_drawer() -> void:
 	controls_drawer.offset_left = -296
 	controls_drawer.offset_right = -14
 	controls_drawer.offset_top = 14
-	controls_drawer.offset_bottom = 735
+	controls_drawer.offset_bottom = 785
 	hud_root.add_child(controls_drawer)
 
 	var scroll := ScrollContainer.new()
@@ -214,6 +217,15 @@ func _build_controls_drawer() -> void:
 
 	# 3. Weather Controls
 	_add_section_header(vb, "PORTLAND WEATHER")
+	_live_weather_cb = CheckBox.new()
+	_live_weather_cb.text = "Live PDX Weather (Auto 1h)"
+	_live_weather_cb.button_pressed = true
+	_live_weather_cb.add_theme_font_size_override("font_size", 11)
+	_live_weather_cb.focus_mode = Control.FOCUS_NONE
+	_live_weather_cb.toggled.connect(func(on: bool): live_weather_toggled.emit(on))
+	vb.add_child(_live_weather_cb)
+	_add_btn(vb, "Sync Now", func(): live_weather_refresh_requested.emit())
+
 	var g_w := GridContainer.new()
 	g_w.columns = 2
 	vb.add_child(g_w)
@@ -242,7 +254,7 @@ func _build_controls_drawer() -> void:
 		["bldg_roofs", "All Building Roofs (27,700)", true],
 		["hydrants", "320 Curb Fire Hydrants", true],
 		["water_mains", "10,290 Water Bureau Mains", false],
-		["fma_bounds", "FMA 09 Boundary & Blocks", true],
+		["fma_bounds", "FMA 09 Boundary & Blocks", false],
 		["isochrones", "NFPA 1710 Isochrones", false],
 		["trees", "Urban Forest Canopy", true],
 	]
@@ -261,6 +273,11 @@ func _build_controls_drawer() -> void:
 func sync_layer_checkbox(key: String, vis: bool) -> void:
 	if _layer_cbs.has(key):
 		(_layer_cbs[key] as CheckBox).set_pressed_no_signal(vis)
+
+
+func sync_live_weather_checkbox(on: bool) -> void:
+	if _live_weather_cb:
+		_live_weather_cb.set_pressed_no_signal(on)
 
 
 func toggle_drawer() -> void:
@@ -294,6 +311,12 @@ func update_hud(info: Dictionary) -> void:
 	txt += "TIME: [b]%s[/b] (%s)  |  SIREN: [b]%s[/b]" % [tod_s, wx_s, siren_s]
 	if "SUPERMAN" in mode_str or "GOD" in mode_str:
 		txt += "  |  FLY: %.0f m/s" % fly_spd
+	var live_line: String = str(info.get("live_weather_line", ""))
+	if not live_line.is_empty():
+		if "[color=" in live_line:
+			txt += "\n" + live_line
+		else:
+			txt += "\n[color=#82f2c8]%s[/color]" % live_line
 	telemetry_label.text = txt
 
 	_syncing_slider = true

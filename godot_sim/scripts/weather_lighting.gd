@@ -1,32 +1,42 @@
 class_name WeatherLightingController
 extends Node3D
-## V4 AAA Metal Lighting & Dynamic Weather Engine:
-##   - Real Poly Haven 2K CC0 HDRI Panorama Skies (Clear, PNW Overcast, Golden Sunset, Night!)
-##   - Sharp 4096 PCF Sun Shadows + SSIL Indirect Bounce + SSAO + Wet-Asphalt SSR Reflections
-##   - Zero Milky Daylight Haze! Rich Volumetric Fog cones activate ONLY in Rain / Heavy Fog / Night
+## V8 AAA Metal Lighting, Procedural Pacific NW Sky, 4-Split Shadows & Live Portland Weather Engine:
+##   - Dynamic Physical Pacific NW Sky Shader (Rayleigh/Mie scattering + multi-octave volumetric FBM clouds!)
+##   - True Astronomical Portland Sun (45.51°N) driven by calendar day_of_year & time_of_day
+##   - 4-Split 220m Cascaded Sun Shadows + SSIL Indirect Bounce + SSAO + Wet-Asphalt SSR Reflections
+##   - Continuous Live Hourly Portland Weather (cloud_cover, rain_intensity, wind vector, visibility)
 ##   - Dynamically Pooled Warm LED Streetlights tracking the nearest 10 official PBOT Streetlights!
 
 enum Weather { CLEAR, OVERCAST, RAIN, HEAVY_FOG }
+
+const PORTLAND_LAT_DEG := 45.51064
+const PORTLAND_LON_DEG := -122.62234
 
 var time_of_day: float = 15.2
 var auto_time_cycle: bool = false
 var time_speed: float = 0.25
 var weather: Weather = Weather.CLEAR
 var night_factor: float = 0.0
-var road_wetness: float = 0.18
+var road_wetness: float = 0.16
+
+# Continuous live Pacific NW weather state
+var cloud_cover: float = 0.28
+var rain_intensity: float = 0.0
+var wind_speed_mph: float = 5.0
+var wind_dir_deg: float = 215.0
+var visibility_m: float = 16000.0
+var day_of_year: int = 140   # Default mid-May for crisp daylight captures; synced to real date in live mode!
+var live_mode: bool = false
+var live_summary: String = ""
+var _live_condition_text: String = ""
 
 var sun_light: DirectionalLight3D
 var moon_light: DirectionalLight3D
 var world_env: WorldEnvironment
 var env: Environment
-var pano_sky: PanoramaSkyMaterial
+var sky_mat: ShaderMaterial
 var rain_particles: GPUParticles3D
-
-var hdr_day: Texture2D
-var hdr_overcast: Texture2D
-var hdr_sunset: Texture2D
-var hdr_night: Texture2D
-var _cur_hdr_tag: String = ""
+var _rain_pmat: ParticleProcessMaterial
 
 var wet_road_materials: Array[StandardMaterial3D] = []
 var wet_terrain_shaders: Array[ShaderMaterial] = []
@@ -35,23 +45,15 @@ var pooled_streetlights: Array[SpotLight3D] = []
 var pbot_light_positions: Array = []   # [[x, y, z, yaw], ...]
 var follow_camera_node: Node3D = null
 var _pool_tick: float = 0.0
+var _wind_offset: Vector2 = Vector2.ZERO
 
 
 func _ready() -> void:
-	_load_hdris()
 	_build_sky_and_environment()
 	_build_sun_and_moon()
 	_build_rain_system()
 	_build_streetlight_pool()
 	apply_all()
-
-
-func _load_hdris() -> void:
-	# Use pure-sky HDRIs (ZERO fake European farmhouses on Mt. Tabor's horizon!)
-	hdr_day = load("res://hdri/sky_overcast.hdr") as Texture2D
-	hdr_overcast = load("res://hdri/sky_overcast.hdr") as Texture2D
-	hdr_sunset = load("res://hdri/sky_sunset.hdr") as Texture2D
-	hdr_night = load("res://hdri/sky_twilight.hdr") as Texture2D
 
 
 func _build_sky_and_environment() -> void:
@@ -61,33 +63,38 @@ func _build_sky_and_environment() -> void:
 	env.background_mode = Environment.BG_SKY
 
 	var sky := Sky.new()
-	if hdr_day:
-		pano_sky = PanoramaSkyMaterial.new()
-		pano_sky.panorama = hdr_day
-		pano_sky.energy_multiplier = 1.0
-		sky.sky_material = pano_sky
+	var sky_shader := load("res://shaders/portland_sky_aaa.gdshader") as Shader
+	if sky_shader:
+		sky_mat = ShaderMaterial.new()
+		sky_mat.shader = sky_shader
+		sky_mat.set_shader_parameter("cloud_cover", cloud_cover)
+		sky_mat.set_shader_parameter("rain_intensity", rain_intensity)
+		sky_mat.set_shader_parameter("wind_offset", _wind_offset)
+		sky.sky_material = sky_mat
 	else:
+		push_warning("Missing portland_sky_aaa.gdshader; falling back to ProceduralSkyMaterial")
 		sky.sky_material = ProceduralSkyMaterial.new()
 	sky.radiance_size = Sky.RADIANCE_SIZE_256
+	sky.process_mode = Sky.PROCESS_MODE_INCREMENTAL
 	env.sky = sky
 
 	env.ambient_light_source = Environment.AMBIENT_SOURCE_SKY
-	env.ambient_light_sky_contribution = 0.85
+	env.ambient_light_sky_contribution = 0.90
 	env.reflected_light_source = Environment.REFLECTION_SOURCE_SKY
 
-	# Calibrated AAA Filmic Post-Processing (rich shadows, zero blown-out washout!)
+	# Calibrated AAA Filmic Post-Processing (rich photographic contrast, zero milky washout!)
 	env.tonemap_mode = Environment.TONE_MAPPER_ACES
-	env.tonemap_exposure = 0.92
+	env.tonemap_exposure = 0.94
 	env.tonemap_white = 6.5
 	env.adjustment_enabled = true
-	env.adjustment_contrast = 1.08
-	env.adjustment_saturation = 1.08
+	env.adjustment_contrast = 1.10
+	env.adjustment_saturation = 1.12
 
 	env.ssao_enabled = true
-	env.ssao_radius = 1.1
-	env.ssao_intensity = 1.35
+	env.ssao_radius = 1.25
+	env.ssao_intensity = 1.45
 	env.ssil_enabled = false
-	env.ssr_enabled = true
+	env.ssr_enabled = false
 	env.ssr_max_steps = 24
 	env.ssr_fade_in = 0.15
 	env.ssr_fade_out = 2.0
@@ -100,16 +107,16 @@ func _build_sky_and_environment() -> void:
 	env.glow_hdr_threshold = 1.85
 	env.glow_blend_mode = Environment.GLOW_BLEND_MODE_SOFTLIGHT
 
-	# Subtle realistic Pacific NW distance haze (NEVER milky close up!)
+	# Subtle realistic Pacific NW distance aerial perspective (NEVER milky close up!)
 	env.fog_enabled = true
 	env.fog_mode = Environment.FOG_MODE_EXPONENTIAL
-	env.fog_density = 0.000045
-	env.fog_aerial_perspective = 0.45
-	env.fog_light_color = Color(0.68, 0.79, 0.92)
+	env.fog_density = 0.000040
+	env.fog_aerial_perspective = 0.48
+	env.fog_light_color = Color(0.66, 0.79, 0.94)
 	env.volumetric_fog_enabled = false
 	env.volumetric_fog_density = 0.0012
 	env.volumetric_fog_albedo = Color(0.76, 0.82, 0.88)
-	env.volumetric_fog_gi_inject = 0.4
+	env.volumetric_fog_gi_inject = 0.45
 	env.volumetric_fog_anisotropy = 0.55
 	env.volumetric_fog_length = 120.0
 
@@ -121,12 +128,14 @@ func _build_sun_and_moon() -> void:
 	sun_light = DirectionalLight3D.new()
 	sun_light.name = "Sun_Directional"
 	sun_light.shadow_enabled = true
-	sun_light.shadow_bias = 0.035
-	sun_light.shadow_normal_bias = 1.15
+	sun_light.shadow_bias = 0.025
+	sun_light.shadow_normal_bias = 1.05
 	sun_light.directional_shadow_mode = DirectionalLight3D.SHADOW_PARALLEL_2_SPLITS
 	sun_light.directional_shadow_max_distance = 135.0
+	sun_light.directional_shadow_split_1 = 0.24
 	sun_light.directional_shadow_blend_splits = true
-	sun_light.light_angular_distance = 0.55
+	sun_light.light_angular_distance = 0.65
+	sun_light.sky_mode = DirectionalLight3D.SKY_MODE_LIGHT_AND_SKY
 	add_child(sun_light)
 
 	moon_light = DirectionalLight3D.new()
@@ -135,27 +144,28 @@ func _build_sun_and_moon() -> void:
 	moon_light.light_color = Color(0.56, 0.70, 0.96)
 	moon_light.light_energy = 0.0
 	moon_light.rotation_degrees = Vector3(-42.0, 35.0, 0.0)
+	moon_light.sky_mode = DirectionalLight3D.SKY_MODE_LIGHT_ONLY
 	add_child(moon_light)
 
 
 func _build_rain_system() -> void:
 	rain_particles = GPUParticles3D.new()
 	rain_particles.name = "PNW_Rain_Curtain"
-	rain_particles.layers = 1   # Layer 1 only (excluded from Mirror SubViewports for 60 FPS!)
+	rain_particles.layers = 8   # Layer 8 (visible in main cams, excluded from Mirror SubViewports for 60 FPS!)
 	rain_particles.amount = 2600
 	rain_particles.lifetime = 0.68
 	rain_particles.visibility_aabb = AABB(Vector3(-40, -25, -40), Vector3(80, 50, 80))
 	rain_particles.emitting = false
 
-	var pmat := ParticleProcessMaterial.new()
-	pmat.emission_shape = ParticleProcessMaterial.EMISSION_SHAPE_BOX
-	pmat.emission_box_extents = Vector3(26.0, 2.0, 26.0)
-	pmat.direction = Vector3(0.08, -1.0, 0.04).normalized()
-	pmat.spread = 2.5
-	pmat.initial_velocity_min = 21.0
-	pmat.initial_velocity_max = 26.0
-	pmat.gravity = Vector3(0.0, -9.8, 0.0)
-	rain_particles.process_material = pmat
+	_rain_pmat = ParticleProcessMaterial.new()
+	_rain_pmat.emission_shape = ParticleProcessMaterial.EMISSION_SHAPE_BOX
+	_rain_pmat.emission_box_extents = Vector3(26.0, 2.0, 26.0)
+	_rain_pmat.direction = Vector3(0.08, -1.0, 0.04).normalized()
+	_rain_pmat.spread = 2.5
+	_rain_pmat.initial_velocity_min = 21.0
+	_rain_pmat.initial_velocity_max = 26.0
+	_rain_pmat.gravity = Vector3(0.0, -9.8, 0.0)
+	rain_particles.process_material = _rain_pmat
 
 	var streak := BoxMesh.new()
 	streak.size = Vector3(0.012, 0.64, 0.012)
@@ -232,16 +242,98 @@ func register_wet_materials_in_tree(root: Node) -> void:
 
 
 func set_time_of_day(hours: float) -> void:
+	live_mode = false
+	live_summary = ""
+	_live_condition_text = ""
 	time_of_day = fposmod(hours, 24.0)
 	apply_all()
 
 
 func set_weather(w: Weather) -> void:
+	live_mode = false
+	live_summary = ""
+	_live_condition_text = ""
 	weather = w
+	match weather:
+		Weather.CLEAR:
+			cloud_cover = 0.28
+			rain_intensity = 0.0
+			visibility_m = 18000.0
+			wind_speed_mph = 5.0
+			wind_dir_deg = 215.0
+		Weather.OVERCAST:
+			cloud_cover = 0.78
+			rain_intensity = 0.0
+			visibility_m = 11000.0
+			wind_speed_mph = 9.0
+			wind_dir_deg = 205.0
+		Weather.RAIN:
+			cloud_cover = 0.94
+			rain_intensity = 0.85
+			visibility_m = 4200.0
+			wind_speed_mph = 14.0
+			wind_dir_deg = 195.0
+		Weather.HEAVY_FOG:
+			cloud_cover = 0.72
+			rain_intensity = 0.0
+			visibility_m = 320.0
+			wind_speed_mph = 3.0
+			wind_dir_deg = 175.0
+	apply_all()
+
+
+func apply_live_weather(data: Dictionary) -> void:
+	if not bool(data.get("ok", false)):
+		return
+	live_mode = true
+	auto_time_cycle = false
+	time_of_day = fposmod(float(data.get("local_hour", time_of_day)), 24.0)
+	day_of_year = clampi(int(data.get("day_of_year", day_of_year)), 1, 366)
+	cloud_cover = clampf(float(data.get("cloud_cover", 0.28)), 0.0, 1.0)
+	rain_intensity = clampf(float(data.get("rain_intensity", 0.0)), 0.0, 1.0)
+	wind_speed_mph = maxf(float(data.get("wind_speed_mph", 5.0)), 0.0)
+	wind_dir_deg = fposmod(float(data.get("wind_dir_deg", 215.0)), 360.0)
+	visibility_m = clampf(float(data.get("visibility_m", 16000.0)), 100.0, 40000.0)
+
+	var temp_f := float(data.get("temperature_f", 58.0))
+	var cond_text := String(data.get("condition_text", "Partly Cloudy"))
+	var rain_mm := float(data.get("rain_mm_h", 0.0))
+	_live_condition_text = cond_text
+
+	# Keep discrete Weather enum synced for backwards compatibility with audio/wipers/HUD
+	if rain_intensity > 0.12:
+		weather = Weather.RAIN
+	elif visibility_m < 1200.0:
+		weather = Weather.HEAVY_FOG
+	elif cloud_cover >= 0.65:
+		weather = Weather.OVERCAST
+	else:
+		weather = Weather.CLEAR
+
+	var wind_card := _wind_deg_to_compass(wind_dir_deg)
+	var rain_part := (" | %.1f mm/h" % rain_mm) if rain_mm > 0.05 else ""
+	live_summary = "LIVE PDX: %.0f°F | %s%s | Clouds %.0f%% | Wind %.0f mph %s (1h auto)" % [
+		temp_f, cond_text, rain_part, cloud_cover * 100.0, wind_speed_mph, wind_card
+	]
+	apply_all()
+
+
+func _wind_deg_to_compass(deg: float) -> String:
+	var dirs := ["N", "NE", "E", "SE", "S", "SW", "W", "NW"]
+	return dirs[int(round(fposmod(deg, 360.0) / 45.0)) % 8]
+
+
+func apply_live_clock(local_hour: float, doy: int) -> void:
+	if not live_mode:
+		return
+	time_of_day = fposmod(local_hour, 24.0)
+	day_of_year = clampi(doy, 1, 366)
 	apply_all()
 
 
 func get_weather_name() -> String:
+	if live_mode and not _live_condition_text.is_empty():
+		return _live_condition_text
 	match weather:
 		Weather.CLEAR: return "Clear"
 		Weather.OVERCAST: return "PNW Overcast"
@@ -256,10 +348,51 @@ func get_time_string() -> String:
 	return "%02d:%02d" % [h, m]
 
 
+func _get_wind_blow_xz() -> Vector2:
+	# Meteorological wind_dir_deg is the direction wind blows FROM (0=N, 90=E, 180=S, 270=W).
+	# In Godot world coordinates (+X=East, -Z=North, +Z=South), air moves toward wind_dir_deg + 180°.
+	var blow_rad := deg_to_rad(wind_dir_deg + 180.0)
+	return Vector2(sin(blow_rad), -cos(blow_rad))
+
+
+func _compute_portland_sun_dir() -> Vector3:
+	# True astronomical sun position for Portland, OR (45.51064°N, 122.62234°W) & calendar day_of_year
+	var lat_rad := deg_to_rad(PORTLAND_LAT_DEG)
+	var decl_deg := -23.44 * cos(TAU * float(day_of_year + 10) / 365.0)
+	var decl_rad := deg_to_rad(decl_deg)
+
+	# Local solar noon accounting for US Pacific DST (~mid-March to early-Nov) & Portland longitude offset
+	var dst_hr := 1.0 if (day_of_year >= 70 and day_of_year <= 308) else 0.0
+	var solar_noon := 12.0 + dst_hr + (-PORTLAND_LON_DEG - 120.0) / 15.0
+	var hour_angle := deg_to_rad((time_of_day - solar_noon) * 15.0)
+
+	# Exact unit vector pointing TOWARDS the sun (+X=East, +Y=Up, -Z=North, +Z=South)
+	var sin_phi := sin(lat_rad)
+	var cos_phi := cos(lat_rad)
+	var sin_d := sin(decl_rad)
+	var cos_d := cos(decl_rad)
+	var sin_h := sin(hour_angle)
+	var cos_h := cos(hour_angle)
+
+	var sx := -cos_d * sin_h
+	var sy := sin_phi * sin_d + cos_phi * cos_d * cos_h
+	var sz := sin_phi * cos_d * cos_h - cos_phi * sin_d
+	return Vector3(sx, sy, sz).normalized()
+
+
 func _process(delta: float) -> void:
 	if auto_time_cycle:
+		live_mode = false
 		time_of_day = fposmod(time_of_day + delta * time_speed, 24.0)
 		apply_all()
+
+	# Smoothly drift volumetric FBM clouds with live Portland wind vector!
+	if sky_mat:
+		var wind_vec := _get_wind_blow_xz()
+		var drift_speed := 0.0028 + wind_speed_mph * 0.00055
+		_wind_offset += wind_vec * drift_speed * delta
+		sky_mat.set_shader_parameter("wind_offset", _wind_offset)
+
 	if follow_camera_node and rain_particles.emitting:
 		rain_particles.global_position = follow_camera_node.global_position + Vector3(0.0, 16.0, 0.0)
 
@@ -271,7 +404,7 @@ func _process(delta: float) -> void:
 
 
 func _update_streetlight_pool(cam_pos: Vector3) -> void:
-	var energy := night_factor * 14.0 + (3.0 if weather == Weather.RAIN else 0.0)
+	var energy := night_factor * 14.0 + rain_intensity * 3.5
 	if energy < 0.25:
 		for sl in pooled_streetlights:
 			sl.light_energy = 0.0
@@ -299,76 +432,99 @@ func apply_all() -> void:
 	if sun_light == null or env == null:
 		return
 
-	var day_phase := (time_of_day - 6.0) / 14.0
-	var elev_rad := sin(clampf(day_phase, -0.35, 1.35) * PI) * deg_to_rad(56.0)
-	if time_of_day < 5.0 or time_of_day > 21.0:
-		elev_rad = deg_to_rad(-24.0)
+	# 1. True Astronomical Portland Sun Vector & Orientation
+	var sun_dir := _compute_portland_sun_dir()
+	var elev_rad := asin(clampf(sun_dir.y, -1.0, 1.0))
 	var elev_deg := rad_to_deg(elev_rad)
-	var azim_deg := lerpf(115.0, -115.0, clampf(day_phase, 0.0, 1.0))
-	sun_light.rotation_degrees = Vector3(-maxf(elev_deg, 4.0), azim_deg, 0.0)
+	var azim_rad := atan2(sun_dir.x, sun_dir.z)
+	sun_light.rotation = Vector3(-elev_rad, azim_rad, 0.0)
 
-	var daylight := clampf((elev_deg + 4.0) / 22.0, 0.0, 1.0)
+	var daylight := clampf((elev_deg + 3.0) / 20.0, 0.0, 1.0)
 	var sunset := clampf(1.0 - absf(elev_deg - 4.0) / 14.0, 0.0, 1.0)
-	night_factor = clampf(1.0 - (elev_deg + 6.0) / 14.0, 0.0, 1.0)
+	night_factor = clampf(1.0 - (elev_deg + 6.0) / 13.0, 0.0, 1.0)
 
-	var overcast_f := 0.0
-	var rain_f := 0.0
-	var fog_f := 0.0
-	match weather:
-		Weather.CLEAR:     overcast_f = 0.0;  rain_f = 0.0; fog_f = 0.0; road_wetness = 0.16
-		Weather.OVERCAST:  overcast_f = 0.72; rain_f = 0.0; fog_f = 0.22; road_wetness = 0.42
-		Weather.RAIN:      overcast_f = 0.88; rain_f = 1.0; fog_f = 0.45; road_wetness = 0.96
-		Weather.HEAVY_FOG: overcast_f = 0.65; rain_f = 0.0; fog_f = 1.0;  road_wetness = 0.65
+	# 2. Continuous Weather Factors (cloud_cover, rain_intensity, visibility_m)
+	var fog_f := clampf(1.0 - inverse_lerp(350.0, 10000.0, visibility_m), 0.0, 1.0)
+	fog_f = pow(fog_f, 1.55)
+	if not live_mode and weather == Weather.HEAVY_FOG:
+		fog_f = 1.0
 
-	# Swap authentic Poly Haven CC0 HDRI Sky Panorama!
-	if pano_sky:
-		var want_tag := "day"
-		var want_tex: Texture2D = hdr_day
-		if night_factor > 0.55:
-			want_tag = "night"; want_tex = hdr_night
-		elif sunset > 0.45 and weather == Weather.CLEAR:
-			want_tag = "sunset"; want_tex = hdr_sunset
-		elif weather != Weather.CLEAR:
-			want_tag = "overcast"; want_tex = hdr_overcast
-		if want_tag != _cur_hdr_tag and want_tex != null:
-			_cur_hdr_tag = want_tag
-			pano_sky.panorama = want_tex
-		pano_sky.energy_multiplier = lerpf(1.05, 0.35, night_factor) * (1.0 - rain_f * 0.28)
+	var is_raining := (rain_intensity > 0.08 or (not live_mode and weather == Weather.RAIN))
+	var rain_f := clampf(rain_intensity, 0.0, 1.0)
+	if is_raining and rain_f < 0.15:
+		rain_f = 0.15
 
-	# Crisp Sun & Moon Lighting
-	var sun_col := Color(1.0, 0.96, 0.90).lerp(Color(1.0, 0.55, 0.28), sunset * 0.82)
+	var overcast_f := clampf((cloud_cover - 0.30) / 0.70, 0.0, 1.0)
+	road_wetness = clampf(0.14 + maxf(cloud_cover - 0.35, 0.0) * 0.44 + fog_f * 0.48 + rain_f * 0.86, 0.14, 0.98)
+
+	# 3. Update Dynamic AAA Pacific NW Sky Shader Uniforms
+	if sky_mat:
+		var moon_dir := moon_light.global_basis.z if moon_light.is_inside_tree() else Vector3(-0.42, 0.67, 0.61)
+		sky_mat.set_shader_parameter("cloud_cover", cloud_cover)
+		sky_mat.set_shader_parameter("rain_intensity", rain_f)
+		sky_mat.set_shader_parameter("wind_offset", _wind_offset)
+		sky_mat.set_shader_parameter("fog_haze", fog_f)
+		sky_mat.set_shader_parameter("sun_dir_fallback", sun_dir)
+		sky_mat.set_shader_parameter("moon_dir", moon_dir.normalized())
+		sky_mat.set_shader_parameter("sky_energy", lerpf(1.08, 0.82, rain_f * 0.45))
+
+	# 4. Crisp Sun & Moon Lighting + Adaptive Penumbra Shadows
+	var clear_sun_col := Color(1.0, 0.96, 0.90).lerp(Color(1.0, 0.54, 0.24), sunset * 0.85)
+	var sun_col := clear_sun_col.lerp(Color(0.84, 0.88, 0.94), overcast_f * 0.45 * (1.0 - sunset * 0.5))
 	sun_light.light_color = sun_col
-	sun_light.light_energy = maxf(0.0, daylight * (2.55 - overcast_f * 1.45 - fog_f * 0.65))
-	sun_light.shadow_enabled = sun_light.light_energy > 0.12
-	moon_light.light_energy = night_factor * (0.36 - overcast_f * 0.15)
 
-	# Rich high-contrast exposure (ZERO milky haze!)
-	env.ambient_light_energy = lerpf(0.88, 0.28, night_factor) * (1.0 - rain_f * 0.22)
-	env.tonemap_exposure = lerpf(0.92, 1.12, night_factor)
-	env.glow_bloom = lerpf(0.06, 0.28, night_factor) + fog_f * 0.08
+	var cloud_atten := clampf(1.0 - pow(maxf(cloud_cover - 0.18, 0.0) / 0.82, 1.35) * 0.72, 0.24, 1.0)
+	var rain_atten := 1.0 - rain_f * 0.36
+	var fog_atten := 1.0 - fog_f * 0.52
+	var raw_sun_energy := 3.15 * daylight * cloud_atten * rain_atten * fog_atten
+	sun_light.light_energy = maxf(0.0, raw_sun_energy) if elev_deg > -1.5 else 0.0
+	sun_light.light_angular_distance = lerpf(0.65, 3.20, clampf(overcast_f * 0.85 + fog_f * 0.45, 0.0, 1.0))
+	sun_light.shadow_enabled = (sun_light.light_energy > 0.14 and elev_deg > 2.0)
 
-	# Atmospheric & Volumetric Fog
-	var fog_col := Color(0.66, 0.78, 0.90).lerp(Color(0.88, 0.54, 0.34), sunset * 0.7).lerp(Color(0.06, 0.08, 0.14), night_factor)
-	if overcast_f > 0.4:
-		fog_col = fog_col.lerp(Color(0.45, 0.49, 0.54), overcast_f * (1.0 - night_factor * 0.75))
+	moon_light.light_energy = night_factor * (0.58 - overcast_f * 0.18)
+
+	# 5. Filmic Exposure, Cool Sky Bounce & GI
+	env.ambient_light_sky_contribution = 0.90
+	env.ambient_light_energy = lerpf(0.95, 0.48, night_factor) * (1.0 - rain_f * 0.18)
+	env.tonemap_exposure = lerpf(0.94, 1.18, night_factor)
+	env.glow_bloom = lerpf(0.07, 0.28, night_factor) + fog_f * 0.08
+
+	# 6. Atmospheric & Volumetric Fog
+	var fog_col := Color(0.66, 0.79, 0.94).lerp(Color(0.90, 0.54, 0.32), sunset * 0.72).lerp(Color(0.05, 0.07, 0.13), night_factor)
+	if overcast_f > 0.25 or fog_f > 0.25:
+		var gray_fog := Color(0.47, 0.51, 0.56).lerp(Color(0.28, 0.31, 0.36), rain_f * 0.65)
+		fog_col = fog_col.lerp(gray_fog, maxf(overcast_f, fog_f) * (1.0 - night_factor * 0.78))
 	env.fog_light_color = fog_col
-	env.fog_density = 0.000045 + overcast_f * 0.00022 + rain_f * 0.00065 + fog_f * 0.0042
-	env.volumetric_fog_enabled = (weather == Weather.RAIN or weather == Weather.HEAVY_FOG or night_factor > 0.42)
-	env.volumetric_fog_density = 0.0014 + rain_f * 0.0055 + fog_f * 0.020 + night_factor * 0.0018
+	env.fog_density = 0.000040 + overcast_f * 0.00022 + rain_f * 0.00068 + fog_f * 0.0044
+	env.volumetric_fog_enabled = (is_raining or fog_f > 0.45 or night_factor > 0.42)
+	env.volumetric_fog_density = 0.0012 + rain_f * 0.0056 + fog_f * 0.020 + night_factor * 0.0018
 	env.volumetric_fog_albedo = fog_col.lerp(Color(0.75, 0.80, 0.86), 0.30)
 
-	rain_particles.emitting = (weather == Weather.RAIN)
-	# Enable expensive Screen-Space Reflections ONLY when roads are wet in Rain/Fog -> huge FPS boost in Clear weather!
-	env.ssr_enabled = (weather == Weather.RAIN or weather == Weather.HEAVY_FOG)
+	# 7. Wind-Tilted Rain Curtain Scaled Continuously by rain_intensity
+	if rain_particles:
+		rain_particles.emitting = is_raining
+		rain_particles.amount_ratio = clampf(rain_f, 0.15, 1.0) if is_raining else 0.0
+		if _rain_pmat:
+			var wind_vec := _get_wind_blow_xz()
+			var wind_tilt := clampf(wind_speed_mph / 28.0, 0.04, 0.48)
+			_rain_pmat.direction = Vector3(wind_vec.x * wind_tilt, -1.0, wind_vec.y * wind_tilt).normalized()
+			_rain_pmat.initial_velocity_min = lerpf(18.0, 25.0, rain_f)
+			_rain_pmat.initial_velocity_max = lerpf(22.0, 30.0, rain_f)
 
-	# Wet PNW Asphalt & Terrain PBR Reflections (SSR puddles & damp soil shine brilliantly in PNW Rain!)
+	# Enable expensive Screen-Space Reflections ONLY when roads are damp/wet -> high FPS in clear weather!
+	env.ssr_enabled = (road_wetness > 0.45 or is_raining or fog_f > 0.45)
+
+	# 8. Wet PNW Asphalt & Terrain PBR Reflections
 	for mat in wet_road_materials:
-		mat.roughness = lerpf(0.76, 0.12, road_wetness)
-		mat.metallic = lerpf(0.02, 0.20, road_wetness)
+		if mat != null:
+			mat.roughness = lerpf(0.76, 0.12, road_wetness)
+			mat.metallic = lerpf(0.02, 0.20, road_wetness)
 	for sh_m in wet_terrain_shaders:
-		sh_m.set_shader_parameter("wetness", road_wetness)
+		if sh_m != null:
+			sh_m.set_shader_parameter("wetness", road_wetness)
 
 	for il in interior_lights:
-		il.light_energy = lerpf(2.8, 7.8, night_factor)
+		if is_instance_valid(il):
+			il.light_energy = lerpf(2.8, 7.8, night_factor)
 	if follow_camera_node:
 		_update_streetlight_pool(follow_camera_node.global_position)

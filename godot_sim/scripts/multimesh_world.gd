@@ -7,9 +7,9 @@ extends Node3D
 ##   - Official PortlandMaps PBOT Signs (STOP, Speed 20, Ped/Bike, Green Street-Name), TriMet Bus Stop Poles,
 ##     Portland Staple Bike Racks, Traffic Signal Cantilever Gantries & NW Natural Gas Shutoff Meters!
 
-const TREE_CHUNK_SIZE: float = 340.0
-const PROP_CHUNK_SIZE: float = 420.0
-const GRASS_CHUNK_SIZE: float = 120.0
+const TREE_CHUNK_SIZE: float = 280.0
+const PROP_CHUNK_SIZE: float = 180.0
+const GRASS_CHUNK_SIZE: float = 90.0
 
 var trees_nodes: Array[Node3D] = []
 var streetlights_nodes: Array[Node3D] = []
@@ -48,15 +48,16 @@ func _polish_foliage_mesh(mesh: Mesh, is_grass: bool = false) -> void:
 		if mat is StandardMaterial3D:
 			var sm := mat.duplicate() as StandardMaterial3D
 			var nm := sm.resource_name.to_lower()
-			if is_grass or "needle" in nm or "leaf" in nm or "leaves" in nm or "fir" in nm or "foliage" in nm or "maple" in nm or "grass" in nm:
+			if is_grass or "needle" in nm or "leaf" in nm or "leaves" in nm or "fir" in nm or "foliage" in nm or "maple" in nm or "grass" in nm or "shrub" in nm or "hydrangea" in nm or "flower" in nm or "arborvitae" in nm or "chainlink" in nm:
 				sm.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA_SCISSOR
-				sm.alpha_scissor_threshold = 0.38 if is_grass else 0.40
+				sm.alpha_scissor_threshold = 0.36 if is_grass else 0.38
 				sm.alpha_antialiasing_mode = BaseMaterial3D.ALPHA_ANTIALIASING_ALPHA_TO_COVERAGE
-				sm.alpha_antialiasing_edge = 0.32
+				sm.alpha_antialiasing_edge = 0.30
 				sm.cull_mode = BaseMaterial3D.CULL_DISABLED
-				sm.backlight_enabled = true
-				sm.backlight = Color(0.28, 0.46, 0.16)
-				sm.roughness = 0.68
+				if not ("chainlink" in nm):
+					sm.backlight_enabled = true
+					sm.backlight = Color(0.32, 0.50, 0.18)
+				sm.roughness = 0.66
 				mesh.surface_set_material(s, sm)
 
 
@@ -106,7 +107,8 @@ func _spawn_chunked_multimesh(
 		mmi.layers = layer_mask
 		mmi.visibility_range_begin = vis_begin
 		mmi.visibility_range_begin_margin = fade_margin if vis_begin > 0.0 else 0.0
-		mmi.visibility_range_end = vis_end
+		# Godot measures visibility_range_end to the chunk AABB center -> pad by half-diagonal so near props NEVER vanish!
+		mmi.visibility_range_end = vis_end + chunk_size * 0.72
 		mmi.visibility_range_end_margin = fade_margin
 		mmi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON if cast_sh else GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 		add_child(mmi)
@@ -127,71 +129,109 @@ func build_from_json(json_path: String = "res://data/sim_v4_instances.json") -> 
 	var broadleaves: Array = data.get("broadleaves", [])
 
 	var fir_tf := func(t):
-		var s := clampf(float(t[3]) / 14.0, 0.55, 1.85)
+		# Real towering Portland Douglas Firs & Western Red Cedars (12-28m tall!)
+		var s := clampf(float(t[3]) / 13.0, 0.72, 2.35)
 		return Transform3D(Basis(Vector3.UP, float(t[4])).scaled(Vector3(s, s, s)), Vector3(float(t[0]), float(t[1]), float(t[2])))
 	var maple_tf := func(t):
-		var s := clampf(float(t[3]) / 10.5, 0.55, 1.65)
+		# Grand overarching Portland Bigleaf Maples, Birches & Elms (9-20m canopy!)
+		var s := clampf(float(t[3]) / 9.8, 0.70, 2.05)
 		return Transform3D(Basis(Vector3.UP, float(t[4])).scaled(Vector3(s, s, s)), Vector3(float(t[0]), float(t[1]), float(t[2])))
 	var yaw_tf := func(p):
 		return Transform3D(Basis(Vector3.UP, float(p[3])), Vector3(float(p[0]), float(p[1]), float(p[2])))
+	var yaw_scale_tf := func(p):
+		var sc := float(p[4]) if p.size() > 4 else 1.0
+		return Transform3D(Basis(Vector3.UP, float(p[3])).scaled(Vector3(sc, sc, sc)), Vector3(float(p[0]), float(p[1]), float(p[2])))
 	var grass_tf := func(g):
 		var s := float(g[3])
 		return Transform3D(Basis(Vector3.UP, float(g[4])).scaled(Vector3(s, s * 0.95, s)), Vector3(float(g[0]), float(g[1]), float(g[2])))
 
-	# 1. 2-TIER SPATIAL-CHUNKED PNW URBAN FOREST (Douglas Firs & Bigleaf Maples)
+	# 1. 2-TIER SPATIAL-CHUNKED MASSIVE PORTLAND URBAN FOREST (WITH REAL DAPPLED SUN SHADOWS ON NEAR TREES!)
 	var fir_hi := _extract_first_mesh("res://assets_v4/tree_pnw_douglas_fir.glb")
 	if fir_hi:
 		fir_hi = fir_hi.duplicate() as Mesh; _polish_foliage_mesh(fir_hi)
-		_spawn_chunked_multimesh("MM_Fir_Hi", fir_hi, conifers, TREE_CHUNK_SIZE, 0.0, 580.0, 35.0, false, 1, fir_tf, trees_nodes)
+		_spawn_chunked_multimesh("MM_Fir_Hi", fir_hi, conifers, TREE_CHUNK_SIZE, 0.0, 620.0, 35.0, true, 1, fir_tf, trees_nodes)
 	var fir_lod := _extract_first_mesh("res://assets_v4/tree_pnw_douglas_fir_lod.glb")
 	if fir_lod:
 		fir_lod = fir_lod.duplicate() as Mesh; _polish_foliage_mesh(fir_lod)
-		_spawn_chunked_multimesh("MM_Fir_LOD", fir_lod, conifers, TREE_CHUNK_SIZE, 560.0, 2200.0, 45.0, false, 8, fir_tf, trees_nodes)
+		_spawn_chunked_multimesh("MM_Fir_LOD", fir_lod, conifers, TREE_CHUNK_SIZE, 595.0, 2300.0, 45.0, false, 8, fir_tf, trees_nodes)
 
 	var maple_hi := _extract_first_mesh("res://assets_v4/tree_pnw_maple_oak.glb")
 	if maple_hi:
 		maple_hi = maple_hi.duplicate() as Mesh; _polish_foliage_mesh(maple_hi)
-		_spawn_chunked_multimesh("MM_Maple_Hi", maple_hi, broadleaves, TREE_CHUNK_SIZE, 0.0, 560.0, 35.0, false, 1, maple_tf, trees_nodes)
+		_spawn_chunked_multimesh("MM_Maple_Hi", maple_hi, broadleaves, TREE_CHUNK_SIZE, 0.0, 600.0, 35.0, true, 1, maple_tf, trees_nodes)
 	var maple_lod := _extract_first_mesh("res://assets_v4/tree_pnw_maple_oak_lod.glb")
 	if maple_lod:
 		maple_lod = maple_lod.duplicate() as Mesh; _polish_foliage_mesh(maple_lod)
-		_spawn_chunked_multimesh("MM_Maple_LOD", maple_lod, broadleaves, TREE_CHUNK_SIZE, 540.0, 2000.0, 45.0, false, 8, maple_tf, trees_nodes)
+		_spawn_chunked_multimesh("MM_Maple_LOD", maple_lod, broadleaves, TREE_CHUNK_SIZE, 575.0, 2100.0, 45.0, false, 8, maple_tf, trees_nodes)
 
-	# 2. LUSH 3D PNW GRASS TUFTS ALONG CURBS, PLANTING STRIPS, BIOSWALES & FRONT YARDS (Culled @ 85m!)
+	# 2. LUSH 3D PNW GRASS TUFTS ALONG CURBS, PLANTING STRIPS, BIOSWALES & FRONT YARDS (Culled @ 95m!)
 	var grass_m := _extract_first_mesh("res://assets_v4/grass_tuft_pnw.glb")
 	if grass_m:
 		grass_m = grass_m.duplicate() as Mesh; _polish_foliage_mesh(grass_m, true)
-		_spawn_chunked_multimesh("MM_GrassTufts", grass_m, data.get("grass_tufts", []), GRASS_CHUNK_SIZE, 0.0, 92.0, 18.0, false, 1, grass_tf, grass_nodes)
+		_spawn_chunked_multimesh("MM_GrassTufts", grass_m, data.get("grass_tufts", []), GRASS_CHUNK_SIZE, 0.0, 95.0, 18.0, false, 1, grass_tf, grass_nodes)
 
-	# 3. OFFICIAL PBOT COBRA-HEAD LED STREETLIGHTS & PORTLAND FIRE HYDRANTS!
+	# 3. OFFICIAL PBOT COBRA-HEAD LED STREETLIGHTS (WITH SHADOWS!), PGE POWER POLES (WITH SHADOWS!) & FIRE HYDRANTS!
 	var sl_mesh := _extract_first_mesh("res://assets_v4/pbot_streetlight_led.glb")
 	if sl_mesh:
-		_spawn_chunked_multimesh("MM_PBOT_Lights", sl_mesh, data.get("streetlights", []), PROP_CHUNK_SIZE, 0.0, 420.0, 40.0, false, 1, yaw_tf, streetlights_nodes)
+		_spawn_chunked_multimesh("MM_PBOT_Lights", sl_mesh, data.get("streetlights", []), PROP_CHUNK_SIZE, 0.0, 440.0, 40.0, true, 1, yaw_tf, streetlights_nodes)
+
+	var pole_mesh := _extract_first_mesh("res://assets_v4/power_pole_pge.glb")
+	if pole_mesh:
+		_spawn_chunked_multimesh("MM_PGE_PowerPoles", pole_mesh, data.get("power_poles", []), PROP_CHUNK_SIZE, 0.0, 520.0, 40.0, true, 1, yaw_tf, furniture_nodes)
 
 	var hyd_mesh := _extract_first_mesh("res://assets_v4/fire_hydrant_real.glb")
 	if hyd_mesh:
 		var hyd_tf := func(h): return Transform3D(Basis.IDENTITY, Vector3(float(h[0]), float(h[1]), float(h[2])))
-		_spawn_chunked_multimesh("MM_Hydrants", hyd_mesh, data.get("hydrants_3d", []), PROP_CHUNK_SIZE, 0.0, 260.0, 30.0, false, 1, hyd_tf, hydrants_nodes)
+		_spawn_chunked_multimesh("MM_Hydrants", hyd_mesh, data.get("hydrants_3d", []), PROP_CHUNK_SIZE, 0.0, 260.0, 30.0, true, 1, hyd_tf, hydrants_nodes)
 
-	# 4. OFFICIAL PORTLAND PBOT SIGNS (STOP, SPEED 20, PED/BIKE, GREEN STREET-NAME), TRIMET POLES, BIKE RACKS, TRAFFIC SIGNALS & GAS METERS!
+	var sign_yaw_tf := func(p):
+		# PBOT sign rotation convention faces +90° relative to sign plate normal -> align cleanly facing oncoming drivers!
+		return Transform3D(Basis(Vector3.UP, float(p[3]) + PI * 0.5), Vector3(float(p[0]), float(p[1]), float(p[2])))
+
+	# 4. OFFICIAL PORTLAND PBOT SIGNS, TRIMET POLES, BIKE RACKS, GAS METERS, ELECTRIC METERS & WATER METERS!
+	# (Note: Static MM_TrafficSignals removed — replaced by live Red/Yellow/Green + Opticom TrafficSignalController!)
 	var street_specs := [
-		["MM_Sign_STOP",       "res://assets_v4/pbot_sign_stop.glb",            "signs_stop",       240.0, true],
-		["MM_Sign_Speed20",    "res://assets_v4/pbot_sign_speed20.glb",         "signs_speed20",    220.0, true],
-		["MM_Sign_PedBike",    "res://assets_v4/pbot_sign_pedbike.glb",         "signs_pedbike",    220.0, true],
-		["MM_Sign_StreetName", "res://assets_v4/pbot_sign_streetname.glb",      "signs_streetname", 260.0, true],
-		["MM_TriMet_Poles",    "res://assets_v4/trimet_bus_stop_pole.glb",      "trimet_poles",     280.0, true],
-		["MM_BikeRacks",       "res://assets_v4/pbot_bike_rack_staple.glb",     "bike_racks",       190.0, false],
-		["MM_TrafficSignals",  "res://assets_v4/pbot_traffic_signal_gantry.glb","signal_gantries",  460.0, false],
-		["MM_NWN_GasMeters",   "res://assets_v4/utility_gas_meter_nwn.glb",     "gas_meters",       150.0, false],
+		["MM_Sign_STOP",       "res://assets_v4/pbot_sign_stop.glb",            "signs_stop",       240.0, true,  true,  true],
+		["MM_Sign_Speed20",    "res://assets_v4/pbot_sign_speed20.glb",         "signs_speed20",    220.0, true,  false, true],
+		["MM_Sign_PedBike",    "res://assets_v4/pbot_sign_pedbike.glb",         "signs_pedbike",    220.0, true,  false, true],
+		["MM_Sign_StreetName", "res://assets_v4/pbot_sign_streetname.glb",      "signs_streetname", 260.0, true,  false, false],
+		["MM_TriMet_Poles",    "res://assets_v4/trimet_bus_stop_pole.glb",      "trimet_poles",     280.0, true,  true,  false],
+		["MM_BikeRacks",       "res://assets_v4/pbot_bike_rack_staple.glb",     "bike_racks",       190.0, false, false, false],
+		["MM_NWN_GasMeters",   "res://assets_v4/utility_gas_meter_nwn.glb",     "gas_meters",       150.0, false, false, false],
+		["MM_PGE_ElecMeters",  "res://assets_v4/utility_electric_meter.glb",    "electric_meters",  150.0, false, false, false],
+		["MM_PWB_WaterMeters", "res://assets_v4/water_meter_box.glb",           "water_meters",     130.0, false, false, false],
 	]
 	for sp in street_specs:
 		var m := _extract_first_mesh(sp[1])
 		if m:
 			m = m.duplicate() as Mesh
 			if sp[4]: _polish_alpha_sign_mesh(m)
-			_spawn_chunked_multimesh(sp[0], m, data.get(sp[2], []), PROP_CHUNK_SIZE, 0.0, float(sp[3]), 25.0, false, 1, yaw_tf, furniture_nodes)
+			var tf_fn: Callable = sign_yaw_tf if bool(sp[6]) else yaw_tf
+			_spawn_chunked_multimesh(sp[0], m, data.get(sp[2], []), PROP_CHUNK_SIZE, 0.0, float(sp[3]), 25.0, bool(sp[5]), 1, tf_fn, furniture_nodes)
 
-	print("  MultiMeshWorldBuilder V6: %d tree, %d grass, %d light, %d hydrant, %d street-furniture chunks!" % [
+	# 5. V8 1:1 STREET-VIEW YARD MICRO-DETAILS (Bushes, Flowers, Boxwood Hedges, Arborvitae, Bark Dust, Red Picket Fence, Red Lattice Arbor, Cedar/Wire/Chainlink Fences & Mossy Stone Walls!)
+	var yard_specs := [
+		["MM_PNW_Bushes",       "res://assets_v4/bush_pnw_shrub.glb",         "bushes",             210.0, true,  true],
+		["MM_Flowers_White",    "res://assets_v4/flower_white_hydrangea.glb", "flowers_white",      185.0, true,  true],
+		["MM_Flowers_Color",    "res://assets_v4/flower_pnw_blooms.glb",      "flowers_color",      175.0, true,  false],
+		["MM_Hedge_Boxwood",    "res://assets_v4/hedge_boxwood_row.glb",      "hedges_boxwood",     220.0, false, true],
+		["MM_Hedge_Arborvitae", "res://assets_v4/hedge_arborvitae.glb",       "hedges_arborvitae",  240.0, true,  true],
+		["MM_BarkDust_Beds",    "res://assets_v4/bark_mulch_bed.glb",         "bark_beds",          175.0, false, false],
+		["MM_Fence_PicketRed",  "res://assets_v4/fence_picket_red.glb",       "fences_picket_red",  230.0, false, true],
+		["MM_Arbor_LatticeRed", "res://assets_v4/arbor_lattice_red.glb",      "arbors_red",         230.0, false, true],
+		["MM_Fence_CedarWire",  "res://assets_v4/fence_cedar_wire.glb",       "fences_cedar_wire",  220.0, false, true],
+		["MM_Fence_CedarPriv",  "res://assets_v4/fence_wood_cedar.glb",       "fences_cedar",       240.0, false, true],
+		["MM_Fence_Chainlink",  "res://assets_v4/fence_chainlink.glb",        "fences_chainlink",   200.0, true,  false],
+		["MM_RetainingWalls",   "res://assets_v4/retaining_wall_stone.glb",   "retaining_walls",    230.0, false, true],
+	]
+	for ys in yard_specs:
+		var ym := _extract_first_mesh(ys[1])
+		if ym:
+			ym = ym.duplicate() as Mesh
+			if ys[4]: _polish_foliage_mesh(ym, false)
+			_spawn_chunked_multimesh(ys[0], ym, data.get(ys[2], []), 160.0, 0.0, float(ys[3]), 25.0, bool(ys[5]), 1, yaw_scale_tf, furniture_nodes)
+
+	print("  MultiMeshWorldBuilder V8: %d tree, %d grass, %d light, %d hydrant, %d street+yard+pole chunks (SHADOWS ON)!" % [
 		trees_nodes.size(), grass_nodes.size(), streetlights_nodes.size(), hydrants_nodes.size(), furniture_nodes.size()
 	])
 	return data

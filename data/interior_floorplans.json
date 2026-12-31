@@ -1,0 +1,3959 @@
+{
+ "version": 1,
+ "coordinates": "Local building frame: +X along lu (long axis), +Z along lv (street-door side), metres; yaw is a Godot rotation about +Y. Template rects are fractions [u0,v0,u1,v1] of fit_rect; 'm' rects are local metres.",
+ "clamp_fraction": 0.4,
+ "templates": {
+  "craftsman_bungalow_1story": {
+   "label": "1910s-20s one-storey Craftsman bungalow",
+   "min_rect": [
+    8.0,
+    6.2
+   ],
+   "fallback": "detached_adu_studio",
+   "floors": [
+    {
+     "level": 1,
+     "walls": [
+      {
+       "from": [
+        0.7,
+        0.5
+       ],
+       "to": [
+        0.7,
+        1
+       ],
+       "doors": [
+        {
+         "at": 0.16,
+         "w": 0.95
+        }
+       ]
+      },
+      {
+       "from": [
+        0.64,
+        0.5
+       ],
+       "to": [
+        1,
+        0.5
+       ],
+       "doors": []
+      },
+      {
+       "from": [
+        0.64,
+        0
+       ],
+       "to": [
+        0.64,
+        0.5
+       ],
+       "doors": [
+        {
+         "at": 0.86,
+         "w": 0.95
+        }
+       ]
+      },
+      {
+       "from": [
+        0.34,
+        0.36
+       ],
+       "to": [
+        0.64,
+        0.36
+       ],
+       "doors": [
+        {
+         "at": 0.5,
+         "w": 0.85
+        }
+       ]
+      },
+      {
+       "from": [
+        0.34,
+        0
+       ],
+       "to": [
+        0.34,
+        0.5
+       ],
+       "doors": []
+      },
+      {
+       "from": [
+        0,
+        0.5
+       ],
+       "to": [
+        0.34,
+        0.5
+       ],
+       "doors": [
+        {
+         "at": 0.45,
+         "w": 1.8
+        }
+       ]
+      }
+     ],
+     "rooms": [
+      {
+       "name": "Living Room",
+       "rect": [
+        0.28,
+        0.5,
+        0.7,
+        1
+       ],
+       "items": [
+        {
+         "a": "sofa",
+         "wall": "W",
+         "at": 0.25,
+         "alt": [
+          "S"
+         ],
+         "id": "sofa",
+         "or": "loveseat"
+        },
+        {
+         "a": "rug",
+         "rel": "sofa",
+         "d": [
+          0.2,
+          0.75
+         ],
+         "yaw": 0,
+         "attach": true
+        },
+        {
+         "a": "coffee_table",
+         "rel": "sofa",
+         "d": [
+          0.42,
+          0.8
+         ],
+         "yaw": 0
+        },
+        {
+         "a": "tv_console",
+         "wall": "E",
+         "at": 0.72,
+         "alt": [
+          "S",
+          "N"
+         ],
+         "id": "tv"
+        },
+        {
+         "a": "floor_lamp",
+         "wall": "W",
+         "at": 1.0,
+         "alt": [
+          "E",
+          "S"
+         ]
+        },
+        {
+         "a": "armchair",
+         "wall": "S",
+         "at": 0.9,
+         "alt": [
+          "N"
+         ]
+        },
+        {
+         "a": "bookshelf",
+         "wall": "E",
+         "at": 0.36
+        }
+       ]
+      },
+      {
+       "name": "Dining Area",
+       "rect": [
+        0,
+        0.5,
+        0.28,
+        1
+       ],
+       "items": [
+        {
+         "a": "dining_table",
+         "c": [
+          0.5,
+          0.42
+         ],
+         "yaw": 90,
+         "id": "table"
+        },
+        {
+         "a": "chair",
+         "rel": "table",
+         "d": [
+          -0.38,
+          0.56
+         ],
+         "yaw": 180
+        },
+        {
+         "a": "chair",
+         "rel": "table",
+         "d": [
+          0.38,
+          0.56
+         ],
+         "yaw": 180
+        },
+        {
+         "a": "chair",
+         "rel": "table",
+         "d": [
+          -0.38,
+          -0.56
+         ],
+         "yaw": 0
+        },
+        {
+         "a": "chair",
+         "rel": "table",
+         "d": [
+          0.38,
+          -0.56
+         ],
+         "yaw": 0
+        }
+       ]
+      },
+      {
+       "name": "Full Kitchen",
+       "rect": [
+        0,
+        0,
+        0.34,
+        0.5
+       ],
+       "items": [
+        {
+         "run": [
+          "fridge",
+          "counter",
+          "stove",
+          "counter",
+          "counter"
+         ],
+         "wall": "E",
+         "uppers": true
+        },
+        {
+         "run": [
+          "sink",
+          "counter",
+          "counter"
+         ],
+         "wall": "N",
+         "rev": true,
+         "gap": 0.66
+        }
+       ]
+      },
+      {
+       "name": "Bathroom",
+       "rect": [
+        0.34,
+        0,
+        0.64,
+        0.36
+       ],
+       "items": [
+        {
+         "a": "bathtub",
+         "wall": "N",
+         "at": 0.5,
+         "alt": [
+          "W",
+          "E",
+          "S"
+         ]
+        },
+        {
+         "a": "vanity",
+         "wall": "W",
+         "at": 0.6,
+         "alt": [
+          "W",
+          "S",
+          "N"
+         ]
+        },
+        {
+         "a": "toilet",
+         "wall": "E",
+         "at": 0.7,
+         "alt": [
+          "E",
+          "S",
+          "N"
+         ]
+        }
+       ]
+      },
+      {
+       "name": "Hallway",
+       "rect": [
+        0.34,
+        0.36,
+        0.64,
+        0.5
+       ],
+       "items": [
+        {
+         "a": "runner",
+         "c": [
+          0.5,
+          0.5
+         ],
+         "yaw": 0
+        }
+       ]
+      },
+      {
+       "name": "Bedroom 1",
+       "rect": [
+        0.64,
+        0,
+        1,
+        0.5
+       ],
+       "items": [
+        {
+         "a": "bed",
+         "wall": "N",
+         "at": 0.5,
+         "alt": [
+          "E"
+         ],
+         "id": "bed"
+        },
+        {
+         "a": "nightstand",
+         "rel": "bed",
+         "d": [
+          -1.04,
+          -0.8
+         ],
+         "yaw": 0
+        },
+        {
+         "a": "nightstand",
+         "rel": "bed",
+         "d": [
+          1.04,
+          -0.8
+         ],
+         "yaw": 0
+        },
+        {
+         "a": "rug_small",
+         "rel": "bed",
+         "d": [
+          0,
+          0.95
+         ],
+         "yaw": 0,
+         "attach": true
+        },
+        {
+         "a": "dresser",
+         "wall": "S",
+         "at": 0.5,
+         "alt": [
+          "E",
+          "W",
+          "S",
+          "N"
+         ]
+        }
+       ]
+      },
+      {
+       "name": "Bedroom 2",
+       "rect": [
+        0.7,
+        0.5,
+        1,
+        1
+       ],
+       "items": [
+        {
+         "a": "bed",
+         "wall": "E",
+         "at": 0.5,
+         "alt": [
+          "S",
+          "N"
+         ],
+         "id": "bed"
+        },
+        {
+         "a": "nightstand",
+         "rel": "bed",
+         "d": [
+          -1.04,
+          -0.8
+         ],
+         "yaw": 0
+        },
+        {
+         "a": "nightstand",
+         "rel": "bed",
+         "d": [
+          1.04,
+          -0.8
+         ],
+         "yaw": 0
+        },
+        {
+         "a": "rug_small",
+         "rel": "bed",
+         "d": [
+          0,
+          0.95
+         ],
+         "yaw": 0,
+         "attach": true
+        },
+        {
+         "a": "dresser",
+         "wall": "S",
+         "at": 0.5,
+         "alt": [
+          "E",
+          "W",
+          "S",
+          "N"
+         ]
+        },
+        {
+         "a": "desk",
+         "wall": "N",
+         "at": 0.85,
+         "alt": [
+          "E",
+          "W",
+          "S",
+          "N"
+         ],
+         "id": "desk"
+        },
+        {
+         "a": "chair",
+         "rel": "desk",
+         "d": [
+          0,
+          0.42
+         ],
+         "yaw": 180
+        }
+       ]
+      }
+     ]
+    }
+   ]
+  },
+  "portland_foursquare_2story": {
+   "label": "1905-25 two-storey Portland Foursquare / Craftsman",
+   "min_rect": [
+    8.0,
+    5.6
+   ],
+   "fallback": "detached_adu_studio",
+   "floors": [
+    {
+     "level": 1,
+     "stairs": {
+      "room": [
+       0.46,
+       0.46,
+       0.66,
+       1
+      ],
+      "side": "E",
+      "width": 0.95
+     },
+     "walls": [
+      {
+       "from": [
+        0.46,
+        0.46
+       ],
+       "to": [
+        0.46,
+        1
+       ],
+       "doors": [
+        {
+         "at": 0.8,
+         "w": 1.6
+        }
+       ]
+      },
+      {
+       "from": [
+        0,
+        0.46
+       ],
+       "to": [
+        0.46,
+        0.46
+       ],
+       "doors": [
+        {
+         "at": 0.72,
+         "w": 0.95
+        }
+       ]
+      },
+      {
+       "from": [
+        0.4,
+        0
+       ],
+       "to": [
+        0.4,
+        0.46
+       ],
+       "doors": []
+      },
+      {
+       "from": [
+        0.46,
+        0.46
+       ],
+       "to": [
+        0.66,
+        0.46
+       ],
+       "doors": [
+        {
+         "at": 0.1,
+         "w": 0.95
+        }
+       ]
+      },
+      {
+       "from": [
+        0.66,
+        0.46
+       ],
+       "to": [
+        1,
+        0.46
+       ],
+       "doors": [
+        {
+         "at": 0.5,
+         "w": 1.5
+        }
+       ]
+      },
+      {
+       "from": [
+        0.66,
+        0.46
+       ],
+       "to": [
+        0.66,
+        1
+       ],
+       "doors": []
+      }
+     ],
+     "rooms": [
+      {
+       "name": "Living Room",
+       "rect": [
+        0,
+        0.46,
+        0.46,
+        1
+       ],
+       "items": [
+        {
+         "a": "sofa",
+         "wall": "W",
+         "at": 0.0,
+         "alt": [
+          "N"
+         ],
+         "id": "sofa",
+         "or": "loveseat"
+        },
+        {
+         "a": "rug",
+         "rel": "sofa",
+         "d": [
+          0.2,
+          0.75
+         ],
+         "yaw": 0,
+         "attach": true
+        },
+        {
+         "a": "coffee_table",
+         "rel": "sofa",
+         "d": [
+          0.42,
+          0.8
+         ],
+         "yaw": 0
+        },
+        {
+         "a": "tv_console",
+         "wall": "E",
+         "at": 0.0,
+         "alt": [
+          "N",
+          "S"
+         ],
+         "id": "tv"
+        },
+        {
+         "a": "armchair",
+         "wall": "N",
+         "at": 0.5,
+         "alt": [
+          "S"
+         ]
+        },
+        {
+         "a": "floor_lamp",
+         "wall": "N",
+         "at": 0.0,
+         "alt": [
+          "W",
+          "S"
+         ]
+        },
+        {
+         "a": "bookshelf",
+         "wall": "N",
+         "at": 1.0,
+         "alt": [
+          "E"
+         ]
+        }
+       ]
+      },
+      {
+       "name": "Entry Hallway",
+       "rect": [
+        0.46,
+        0.46,
+        0.66,
+        1
+       ],
+       "items": [
+        {
+         "a": "console_table",
+         "wall": "W",
+         "at": 0.15,
+         "alt": [
+          "S"
+         ]
+        }
+       ]
+      },
+      {
+       "name": "Formal Dining Room",
+       "rect": [
+        0.66,
+        0.46,
+        1,
+        1
+       ],
+       "items": [
+        {
+         "a": "dining_table",
+         "c": [
+          0.5,
+          0.5
+         ],
+         "yaw": 90,
+         "id": "table"
+        },
+        {
+         "a": "chair",
+         "rel": "table",
+         "d": [
+          -0.38,
+          0.56
+         ],
+         "yaw": 180
+        },
+        {
+         "a": "chair",
+         "rel": "table",
+         "d": [
+          0.38,
+          0.56
+         ],
+         "yaw": 180
+        },
+        {
+         "a": "chair",
+         "rel": "table",
+         "d": [
+          -0.38,
+          -0.56
+         ],
+         "yaw": 0
+        },
+        {
+         "a": "chair",
+         "rel": "table",
+         "d": [
+          0.38,
+          -0.56
+         ],
+         "yaw": 0
+        },
+        {
+         "a": "dresser",
+         "wall": "E",
+         "at": 0.5,
+         "alt": [
+          "W",
+          "S"
+         ]
+        },
+        {
+         "a": "floor_lamp",
+         "wall": "S",
+         "at": 1.0
+        }
+       ]
+      },
+      {
+       "name": "Full Kitchen",
+       "rect": [
+        0.4,
+        0,
+        1,
+        0.46
+       ],
+       "items": [
+        {
+         "run": [
+          "fridge",
+          "counter",
+          "stove",
+          "counter",
+          "counter"
+         ],
+         "wall": "W",
+         "uppers": true
+        },
+        {
+         "run": [
+          "sink",
+          "counter",
+          "counter",
+          "counter",
+          "counter"
+         ],
+         "wall": "N",
+         "gap": 0.66
+        },
+        {
+         "a": "island",
+         "c": [
+          0.58,
+          0.56
+         ],
+         "yaw": 0,
+         "id": "isl"
+        },
+        {
+         "a": "stool",
+         "rel": "isl",
+         "d": [
+          -0.4,
+          0.52
+         ],
+         "yaw": 180
+        },
+        {
+         "a": "stool",
+         "rel": "isl",
+         "d": [
+          0.4,
+          0.52
+         ],
+         "yaw": 180
+        }
+       ]
+      },
+      {
+       "name": "Den / Study",
+       "rect": [
+        0,
+        0,
+        0.4,
+        0.46
+       ],
+       "items": [
+        {
+         "a": "desk",
+         "wall": "N",
+         "at": 0.5,
+         "id": "desk"
+        },
+        {
+         "a": "chair",
+         "rel": "desk",
+         "d": [
+          0,
+          0.42
+         ],
+         "yaw": 180
+        },
+        {
+         "a": "bookshelf",
+         "wall": "E",
+         "at": 0.15,
+         "alt": [
+          "S"
+         ]
+        },
+        {
+         "a": "armchair",
+         "wall": "W",
+         "at": 0.6,
+         "alt": [
+          "S"
+         ]
+        },
+        {
+         "a": "rug_small",
+         "c": [
+          0.5,
+          0.6
+         ],
+         "yaw": 0
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "level": 2,
+     "walls": [
+      {
+       "from": [
+        0.46,
+        0.36
+       ],
+       "to": [
+        0.46,
+        1
+       ],
+       "doors": [
+        {
+         "at": 0.1,
+         "w": 0.9
+        }
+       ]
+      },
+      {
+       "from": [
+        0,
+        0.36
+       ],
+       "to": [
+        0.46,
+        0.36
+       ],
+       "doors": [
+        {
+         "at": 0.5,
+         "w": 0.9
+        }
+       ]
+      },
+      {
+       "from": [
+        0.46,
+        0.36
+       ],
+       "to": [
+        0.66,
+        0.36
+       ],
+       "doors": [
+        {
+         "at": 0.45,
+         "w": 0.85
+        }
+       ]
+      },
+      {
+       "from": [
+        0.66,
+        0.36
+       ],
+       "to": [
+        1,
+        0.36
+       ],
+       "doors": [
+        {
+         "at": 0.55,
+         "w": 0.9
+        }
+       ]
+      },
+      {
+       "from": [
+        0.66,
+        0
+       ],
+       "to": [
+        0.66,
+        0.36
+       ],
+       "doors": []
+      },
+      {
+       "from": [
+        0.46,
+        0
+       ],
+       "to": [
+        0.46,
+        0.36
+       ],
+       "doors": []
+      },
+      {
+       "from": [
+        0.66,
+        0.36
+       ],
+       "to": [
+        0.66,
+        1
+       ],
+       "doors": [
+        {
+         "at": 0.08,
+         "w": 0.85
+        }
+       ]
+      }
+     ],
+     "rooms": [
+      {
+       "name": "Master Bedroom",
+       "rect": [
+        0,
+        0.36,
+        0.46,
+        1
+       ],
+       "items": [
+        {
+         "a": "bed",
+         "wall": "W",
+         "at": 0.5,
+         "alt": [
+          "S",
+          "N"
+         ],
+         "id": "bed"
+        },
+        {
+         "a": "nightstand",
+         "rel": "bed",
+         "d": [
+          -1.04,
+          -0.8
+         ],
+         "yaw": 0
+        },
+        {
+         "a": "nightstand",
+         "rel": "bed",
+         "d": [
+          1.04,
+          -0.8
+         ],
+         "yaw": 0
+        },
+        {
+         "a": "rug_small",
+         "rel": "bed",
+         "d": [
+          0,
+          0.95
+         ],
+         "yaw": 0,
+         "attach": true
+        },
+        {
+         "a": "dresser",
+         "wall": "E",
+         "at": 0.5,
+         "alt": [
+          "E",
+          "W",
+          "S",
+          "N"
+         ]
+        },
+        {
+         "a": "floor_lamp",
+         "wall": "S",
+         "at": 1.0,
+         "alt": [
+          "W",
+          "N"
+         ]
+        },
+        {
+         "a": "armchair",
+         "wall": "S",
+         "at": 0.8,
+         "alt": [
+          "N"
+         ]
+        }
+       ]
+      },
+      {
+       "name": "Upstairs Bathroom",
+       "rect": [
+        0.46,
+        0,
+        0.66,
+        0.36
+       ],
+       "items": [
+        {
+         "a": "bathtub",
+         "wall": "N",
+         "at": 0.5,
+         "alt": [
+          "W",
+          "E",
+          "S"
+         ]
+        },
+        {
+         "a": "vanity",
+         "wall": "W",
+         "at": 0.6,
+         "alt": [
+          "W",
+          "S",
+          "N"
+         ]
+        },
+        {
+         "a": "toilet",
+         "wall": "E",
+         "at": 0.7,
+         "alt": [
+          "E",
+          "S",
+          "N"
+         ]
+        }
+       ]
+      },
+      {
+       "name": "Second Bedroom",
+       "rect": [
+        0.66,
+        0.36,
+        1,
+        1
+       ],
+       "items": [
+        {
+         "a": "bed",
+         "wall": "E",
+         "at": 0.5,
+         "alt": [
+          "S",
+          "N"
+         ],
+         "id": "bed"
+        },
+        {
+         "a": "nightstand",
+         "rel": "bed",
+         "d": [
+          -1.04,
+          -0.8
+         ],
+         "yaw": 0
+        },
+        {
+         "a": "nightstand",
+         "rel": "bed",
+         "d": [
+          1.04,
+          -0.8
+         ],
+         "yaw": 0
+        },
+        {
+         "a": "rug_small",
+         "rel": "bed",
+         "d": [
+          0,
+          0.95
+         ],
+         "yaw": 0,
+         "attach": true
+        },
+        {
+         "a": "dresser",
+         "wall": "S",
+         "at": 0.5,
+         "alt": [
+          "E",
+          "W",
+          "S",
+          "N"
+         ]
+        },
+        {
+         "a": "desk",
+         "wall": "S",
+         "at": 0.85,
+         "alt": [
+          "E",
+          "W",
+          "S",
+          "N"
+         ],
+         "id": "desk"
+        },
+        {
+         "a": "chair",
+         "rel": "desk",
+         "d": [
+          0,
+          0.42
+         ],
+         "yaw": 180
+        }
+       ]
+      },
+      {
+       "name": "Sewing Room / Office",
+       "rect": [
+        0,
+        0,
+        0.46,
+        0.36
+       ],
+       "items": [
+        {
+         "a": "desk",
+         "wall": "N",
+         "at": 0.4,
+         "id": "desk"
+        },
+        {
+         "a": "chair",
+         "rel": "desk",
+         "d": [
+          0,
+          0.42
+         ],
+         "yaw": 180
+        },
+        {
+         "a": "bookshelf",
+         "wall": "S",
+         "at": 0.05,
+         "alt": [
+          "E"
+         ]
+        },
+        {
+         "a": "dresser",
+         "wall": "E",
+         "at": 0.5
+        }
+       ]
+      },
+      {
+       "name": "Linen Room",
+       "rect": [
+        0.66,
+        0,
+        1,
+        0.36
+       ],
+       "items": [
+        {
+         "a": "bookshelf",
+         "wall": "W",
+         "at": 0.2
+        },
+        {
+         "a": "bookshelf",
+         "wall": "W",
+         "at": 0.9
+        },
+        {
+         "a": "washer_dryer",
+         "wall": "E",
+         "at": 0.5
+        }
+       ],
+       "door_from": "Second Bedroom"
+      }
+     ]
+    }
+   ]
+  },
+  "multifamily_apartment": {
+   "label": "Walk-up apartment house: central hall, 1BR unit, studio unit, laundry",
+   "min_rect": [
+    9.8,
+    5.8
+   ],
+   "fallback": "craftsman_bungalow_1story",
+   "floors": [
+    {
+     "level": 1,
+     "walls": [
+      {
+       "from": [
+        0.43,
+        0
+       ],
+       "to": [
+        0.43,
+        1
+       ],
+       "doors": [
+        {
+         "at": 0.78,
+         "w": 0.95
+        }
+       ]
+      },
+      {
+       "from": [
+        0.57,
+        0
+       ],
+       "to": [
+        0.57,
+        1
+       ],
+       "doors": [
+        {
+         "at": 0.18,
+         "w": 0.95
+        },
+        {
+         "at": 0.78,
+         "w": 0.95
+        }
+       ]
+      },
+      {
+       "from": [
+        0,
+        0.4
+       ],
+       "to": [
+        0.43,
+        0.4
+       ],
+       "doors": [
+        {
+         "at": 0.3,
+         "w": 0.9
+        },
+        {
+         "at": 0.84,
+         "w": 0.85
+        }
+       ]
+      },
+      {
+       "from": [
+        0.26,
+        0
+       ],
+       "to": [
+        0.26,
+        0.4
+       ],
+       "doors": []
+      },
+      {
+       "from": [
+        0.57,
+        0.38
+       ],
+       "to": [
+        1,
+        0.38
+       ],
+       "doors": [
+        {
+         "at": 0.72,
+         "w": 0.85
+        }
+       ]
+      },
+      {
+       "from": [
+        0.76,
+        0
+       ],
+       "to": [
+        0.76,
+        0.38
+       ],
+       "doors": []
+      }
+     ],
+     "rooms": [
+      {
+       "name": "Central Hallway",
+       "rect": [
+        0.43,
+        0,
+        0.57,
+        1
+       ],
+       "items": [
+        {
+         "a": "runner",
+         "c": [
+          0.5,
+          0.55
+         ],
+         "yaw": 90
+        },
+        {
+         "a": "console_table",
+         "wall": "W",
+         "at": 0.12
+        }
+       ]
+      },
+      {
+       "name": "Unit A Living / Kitchenette",
+       "rect": [
+        0,
+        0.4,
+        0.43,
+        1
+       ],
+       "items": [
+        {
+         "a": "sofa",
+         "wall": "W",
+         "at": 0.2,
+         "alt": [
+          "S"
+         ],
+         "id": "sofa",
+         "or": "loveseat"
+        },
+        {
+         "a": "rug",
+         "rel": "sofa",
+         "d": [
+          0.2,
+          0.75
+         ],
+         "yaw": 0,
+         "attach": true
+        },
+        {
+         "a": "coffee_table",
+         "rel": "sofa",
+         "d": [
+          0.42,
+          0.8
+         ],
+         "yaw": 0
+        },
+        {
+         "run": [
+          "sink",
+          "stove",
+          "fridge",
+          "counter"
+         ],
+         "wall": "E",
+         "uppers": true
+        },
+        {
+         "a": "floor_lamp",
+         "wall": "W",
+         "at": 1.0,
+         "alt": [
+          "N",
+          "S"
+         ]
+        },
+        {
+         "a": "tv_console",
+         "wall": "S",
+         "at": 0.75,
+         "alt": [
+          "N"
+         ],
+         "id": "tv"
+        },
+        {
+         "a": "cafe_table",
+         "c": [
+          0.62,
+          0.72
+         ],
+         "yaw": 0,
+         "id": "cafe"
+        },
+        {
+         "a": "chair",
+         "rel": "cafe",
+         "d": [
+          0,
+          0.44
+         ],
+         "yaw": 180
+        },
+        {
+         "a": "chair",
+         "rel": "cafe",
+         "d": [
+          0,
+          -0.44
+         ],
+         "yaw": 0
+        }
+       ]
+      },
+      {
+       "name": "Unit A Bedroom",
+       "rect": [
+        0,
+        0,
+        0.26,
+        0.4
+       ],
+       "items": [
+        {
+         "a": "bed",
+         "wall": "W",
+         "at": 0.4,
+         "alt": [
+          "N"
+         ],
+         "id": "bed"
+        },
+        {
+         "a": "nightstand",
+         "rel": "bed",
+         "d": [
+          -1.04,
+          -0.8
+         ],
+         "yaw": 0
+        },
+        {
+         "a": "nightstand",
+         "rel": "bed",
+         "d": [
+          1.04,
+          -0.8
+         ],
+         "yaw": 0
+        },
+        {
+         "a": "rug_small",
+         "rel": "bed",
+         "d": [
+          0,
+          0.95
+         ],
+         "yaw": 0,
+         "attach": true
+        },
+        {
+         "a": "dresser",
+         "wall": "E",
+         "at": 0.5,
+         "alt": [
+          "E",
+          "W",
+          "S",
+          "N"
+         ]
+        }
+       ]
+      },
+      {
+       "name": "Unit A Bath",
+       "rect": [
+        0.26,
+        0,
+        0.43,
+        0.4
+       ],
+       "items": [
+        {
+         "a": "bathtub",
+         "wall": "N",
+         "at": 0.5,
+         "alt": [
+          "W",
+          "E",
+          "S"
+         ]
+        },
+        {
+         "a": "vanity",
+         "wall": "W",
+         "at": 0.6,
+         "alt": [
+          "W",
+          "S",
+          "N"
+         ]
+        },
+        {
+         "a": "toilet",
+         "wall": "E",
+         "at": 0.7,
+         "alt": [
+          "E",
+          "S",
+          "N"
+         ]
+        }
+       ]
+      },
+      {
+       "name": "Unit B Studio",
+       "rect": [
+        0.57,
+        0.38,
+        1,
+        1
+       ],
+       "items": [
+        {
+         "a": "bed",
+         "wall": "E",
+         "at": 0.6,
+         "alt": [
+          "S"
+         ],
+         "id": "bed"
+        },
+        {
+         "a": "nightstand",
+         "rel": "bed",
+         "d": [
+          -1.04,
+          -0.8
+         ],
+         "yaw": 0
+        },
+        {
+         "a": "nightstand",
+         "rel": "bed",
+         "d": [
+          1.04,
+          -0.8
+         ],
+         "yaw": 0
+        },
+        {
+         "run": [
+          "sink",
+          "stove",
+          "fridge",
+          "counter"
+         ],
+         "wall": "W",
+         "uppers": true
+        },
+        {
+         "a": "loveseat",
+         "wall": "S",
+         "at": 0.45,
+         "alt": [
+          "N"
+         ],
+         "id": "sofa"
+        },
+        {
+         "a": "rug_small",
+         "rel": "sofa",
+         "d": [
+          0,
+          0.9
+         ],
+         "yaw": 0,
+         "attach": true
+        },
+        {
+         "a": "tv_console",
+         "wall": "N",
+         "at": 0.4,
+         "alt": [],
+         "id": "tv"
+        },
+        {
+         "a": "floor_lamp",
+         "wall": "S",
+         "at": 1.0,
+         "alt": [
+          "N"
+         ]
+        },
+        {
+         "a": "cafe_table",
+         "c": [
+          0.42,
+          0.4
+         ],
+         "yaw": 0,
+         "id": "cafe"
+        },
+        {
+         "a": "chair",
+         "rel": "cafe",
+         "d": [
+          0,
+          0.44
+         ],
+         "yaw": 180
+        },
+        {
+         "a": "chair",
+         "rel": "cafe",
+         "d": [
+          0,
+          -0.44
+         ],
+         "yaw": 0
+        }
+       ]
+      },
+      {
+       "name": "Unit B Bath",
+       "rect": [
+        0.76,
+        0,
+        1,
+        0.38
+       ],
+       "items": [
+        {
+         "a": "bathtub",
+         "wall": "N",
+         "at": 0.5,
+         "alt": [
+          "W",
+          "E",
+          "S"
+         ]
+        },
+        {
+         "a": "vanity",
+         "wall": "E",
+         "at": 0.6,
+         "alt": [
+          "W",
+          "S",
+          "N"
+         ]
+        },
+        {
+         "a": "toilet",
+         "wall": "W",
+         "at": 0.7,
+         "alt": [
+          "E",
+          "S",
+          "N"
+         ]
+        }
+       ]
+      },
+      {
+       "name": "Laundry / Utility Room",
+       "rect": [
+        0.57,
+        0,
+        0.76,
+        0.38
+       ],
+       "items": [
+        {
+         "a": "washer_dryer",
+         "wall": "E",
+         "at": 0.0
+        },
+        {
+         "a": "washer_dryer",
+         "wall": "E",
+         "at": 1.0
+        },
+        {
+         "a": "utility_shelf",
+         "wall": "S",
+         "at": 0.5,
+         "alt": [
+          "W"
+         ]
+        }
+       ]
+      }
+     ]
+    }
+   ]
+  },
+  "midcentury_ranch": {
+   "label": "1946-60 mid-century ranch, open living/den and galley kitchen",
+   "min_rect": [
+    11.5,
+    6.4
+   ],
+   "fallback": "craftsman_bungalow_1story",
+   "floors": [
+    {
+     "level": 1,
+     "walls": [
+      {
+       "from": [
+        0.22,
+        0.42
+       ],
+       "to": [
+        0.52,
+        0.42
+       ],
+       "doors": []
+      },
+      {
+       "from": [
+        0.52,
+        0.44
+       ],
+       "to": [
+        1,
+        0.44
+       ],
+       "doors": [
+        {
+         "at": 0.17,
+         "w": 0.85
+        },
+        {
+         "at": 0.5,
+         "w": 0.95
+        }
+       ]
+      },
+      {
+       "from": [
+        0.52,
+        0.58
+       ],
+       "to": [
+        1,
+        0.58
+       ],
+       "doors": [
+        {
+         "at": 0.17,
+         "w": 0.95
+        },
+        {
+         "at": 0.5,
+         "w": 0.95
+        }
+       ]
+      },
+      {
+       "from": [
+        0.7,
+        0
+       ],
+       "to": [
+        0.7,
+        0.44
+       ],
+       "doors": []
+      },
+      {
+       "from": [
+        0.7,
+        0.58
+       ],
+       "to": [
+        0.7,
+        1
+       ],
+       "doors": []
+      },
+      {
+       "from": [
+        0.52,
+        0
+       ],
+       "to": [
+        0.52,
+        0.44
+       ],
+       "doors": []
+      },
+      {
+       "from": [
+        0.52,
+        0.58
+       ],
+       "to": [
+        0.52,
+        1
+       ],
+       "doors": []
+      }
+     ],
+     "rooms": [
+      {
+       "name": "Open Living Room",
+       "rect": [
+        0,
+        0.42,
+        0.52,
+        1
+       ],
+       "items": [
+        {
+         "a": "sofa",
+         "wall": "W",
+         "at": 0.4,
+         "alt": [
+          "S"
+         ],
+         "id": "sofa",
+         "or": "loveseat"
+        },
+        {
+         "a": "rug",
+         "rel": "sofa",
+         "d": [
+          0.2,
+          0.75
+         ],
+         "yaw": 0,
+         "attach": true
+        },
+        {
+         "a": "coffee_table",
+         "rel": "sofa",
+         "d": [
+          0.42,
+          0.8
+         ],
+         "yaw": 0
+        },
+        {
+         "a": "tv_console",
+         "wall": "N",
+         "at": 0.75,
+         "alt": [
+          "E"
+         ],
+         "id": "tv"
+        },
+        {
+         "a": "loveseat",
+         "wall": "S",
+         "at": 0.42
+        },
+        {
+         "a": "armchair",
+         "wall": "E",
+         "at": 0.9,
+         "alt": [
+          "S"
+         ]
+        },
+        {
+         "a": "floor_lamp",
+         "wall": "W",
+         "at": 0.0,
+         "alt": [
+          "S"
+         ]
+        },
+        {
+         "a": "floor_lamp",
+         "wall": "E",
+         "at": 1.0
+        },
+        {
+         "a": "bookshelf",
+         "wall": "E",
+         "at": 0.5
+        }
+       ]
+      },
+      {
+       "name": "Dining Area",
+       "rect": [
+        0,
+        0,
+        0.22,
+        0.42
+       ],
+       "items": [
+        {
+         "a": "dining_table",
+         "c": [
+          0.5,
+          0.5
+         ],
+         "yaw": 90,
+         "id": "table"
+        },
+        {
+         "a": "chair",
+         "rel": "table",
+         "d": [
+          -0.38,
+          0.56
+         ],
+         "yaw": 180
+        },
+        {
+         "a": "chair",
+         "rel": "table",
+         "d": [
+          0.38,
+          0.56
+         ],
+         "yaw": 180
+        },
+        {
+         "a": "chair",
+         "rel": "table",
+         "d": [
+          -0.38,
+          -0.56
+         ],
+         "yaw": 0
+        },
+        {
+         "a": "chair",
+         "rel": "table",
+         "d": [
+          0.38,
+          -0.56
+         ],
+         "yaw": 0
+        }
+       ]
+      },
+      {
+       "name": "Mid-Century Galley Kitchen",
+       "rect": [
+        0.22,
+        0,
+        0.52,
+        0.42
+       ],
+       "items": [
+        {
+         "run": [
+          "fridge",
+          "counter",
+          "stove",
+          "counter",
+          "sink",
+          "counter",
+          "counter"
+         ],
+         "wall": "S",
+         "uppers": true
+        },
+        {
+         "run": [
+          "counter",
+          "counter",
+          "counter",
+          "counter",
+          "counter",
+          "counter"
+         ],
+         "wall": "N",
+         "rev": true
+        }
+       ]
+      },
+      {
+       "name": "Bathroom",
+       "rect": [
+        0.52,
+        0,
+        0.7,
+        0.44
+       ],
+       "items": [
+        {
+         "a": "bathtub",
+         "wall": "N",
+         "at": 0.5,
+         "alt": [
+          "W",
+          "E",
+          "S"
+         ]
+        },
+        {
+         "a": "vanity",
+         "wall": "E",
+         "at": 0.6,
+         "alt": [
+          "W",
+          "S",
+          "N"
+         ]
+        },
+        {
+         "a": "toilet",
+         "wall": "W",
+         "at": 0.7,
+         "alt": [
+          "E",
+          "S",
+          "N"
+         ]
+        }
+       ]
+      },
+      {
+       "name": "Bedroom Hallway",
+       "rect": [
+        0.52,
+        0.44,
+        1,
+        0.58
+       ],
+       "items": [
+        {
+         "a": "runner",
+         "c": [
+          0.5,
+          0.5
+         ],
+         "yaw": 0
+        }
+       ]
+      },
+      {
+       "name": "Den / Home Office",
+       "rect": [
+        0.52,
+        0.58,
+        0.7,
+        1
+       ],
+       "items": [
+        {
+         "a": "desk",
+         "wall": "E",
+         "at": 0.6,
+         "id": "desk"
+        },
+        {
+         "a": "chair",
+         "rel": "desk",
+         "d": [
+          0,
+          0.42
+         ],
+         "yaw": 180
+        },
+        {
+         "a": "bookshelf",
+         "wall": "W",
+         "at": 0.6
+        },
+        {
+         "a": "armchair",
+         "wall": "S",
+         "at": 0.1
+        }
+       ]
+      },
+      {
+       "name": "Bedroom 1",
+       "rect": [
+        0.7,
+        0,
+        1,
+        0.44
+       ],
+       "items": [
+        {
+         "a": "bed",
+         "wall": "E",
+         "at": 0.5,
+         "alt": [
+          "N"
+         ],
+         "id": "bed"
+        },
+        {
+         "a": "nightstand",
+         "rel": "bed",
+         "d": [
+          -1.04,
+          -0.8
+         ],
+         "yaw": 0
+        },
+        {
+         "a": "nightstand",
+         "rel": "bed",
+         "d": [
+          1.04,
+          -0.8
+         ],
+         "yaw": 0
+        },
+        {
+         "a": "rug_small",
+         "rel": "bed",
+         "d": [
+          0,
+          0.95
+         ],
+         "yaw": 0,
+         "attach": true
+        },
+        {
+         "a": "dresser",
+         "wall": "W",
+         "at": 0.5,
+         "alt": [
+          "E",
+          "W",
+          "S",
+          "N"
+         ]
+        }
+       ]
+      },
+      {
+       "name": "Bedroom 2",
+       "rect": [
+        0.7,
+        0.58,
+        1,
+        1
+       ],
+       "items": [
+        {
+         "a": "bed",
+         "wall": "E",
+         "at": 0.5,
+         "alt": [
+          "S"
+         ],
+         "id": "bed"
+        },
+        {
+         "a": "nightstand",
+         "rel": "bed",
+         "d": [
+          -1.04,
+          -0.8
+         ],
+         "yaw": 0
+        },
+        {
+         "a": "nightstand",
+         "rel": "bed",
+         "d": [
+          1.04,
+          -0.8
+         ],
+         "yaw": 0
+        },
+        {
+         "a": "rug_small",
+         "rel": "bed",
+         "d": [
+          0,
+          0.95
+         ],
+         "yaw": 0,
+         "attach": true
+        },
+        {
+         "a": "dresser",
+         "wall": "W",
+         "at": 0.5,
+         "alt": [
+          "E",
+          "W",
+          "S",
+          "N"
+         ]
+        },
+        {
+         "a": "desk",
+         "wall": "S",
+         "at": 0.85,
+         "alt": [
+          "E",
+          "W",
+          "S",
+          "N"
+         ],
+         "id": "desk"
+        },
+        {
+         "a": "chair",
+         "rel": "desk",
+         "d": [
+          0,
+          0.42
+         ],
+         "yaw": 180
+        }
+       ]
+      }
+     ]
+    }
+   ]
+  },
+  "detached_adu_studio": {
+   "label": "Detached garage conversion / ADU studio (small backyard structures)",
+   "min_rect": [
+    0,
+    0
+   ],
+   "fallback": "",
+   "floors": [
+    {
+     "level": 1,
+     "walls": [
+      {
+       "from": [
+        0.66,
+        0
+       ],
+       "to": [
+        0.66,
+        0.52
+       ],
+       "doors": [],
+       "min_rect": [
+        6.4,
+        4.4
+       ]
+      },
+      {
+       "from": [
+        0.66,
+        0.52
+       ],
+       "to": [
+        1,
+        0.52
+       ],
+       "doors": [
+        {
+         "at": 0.35,
+         "w": 0.8
+        }
+       ],
+       "min_rect": [
+        6.4,
+        4.4
+       ]
+      }
+     ],
+     "rooms": [
+      {
+       "name": "Studio Bed / Sitting",
+       "rect": [
+        0,
+        0,
+        0.64,
+        1
+       ],
+       "items": [
+        {
+         "a": "bed",
+         "wall": "W",
+         "at": 0.0,
+         "alt": [
+          "N"
+         ],
+         "id": "bed"
+        },
+        {
+         "a": "nightstand",
+         "wall": "W",
+         "at": 0.75,
+         "alt": [
+          "N"
+         ]
+        },
+        {
+         "a": "loveseat",
+         "wall": "N",
+         "at": 1.0,
+         "alt": [
+          "S",
+          "E"
+         ],
+         "id": "sofa"
+        },
+        {
+         "a": "rug_small",
+         "rel": "sofa",
+         "d": [
+          0,
+          0.9
+         ],
+         "yaw": 0,
+         "attach": true
+        },
+        {
+         "a": "dresser",
+         "wall": "S",
+         "at": 0.15,
+         "alt": [
+          "N",
+          "W"
+         ]
+        },
+        {
+         "a": "floor_lamp",
+         "wall": "N",
+         "at": 0.45,
+         "alt": [
+          "S",
+          "W"
+         ]
+        },
+        {
+         "a": "cafe_table",
+         "c": [
+          0.78,
+          0.68
+         ],
+         "yaw": 0,
+         "id": "cafe"
+        },
+        {
+         "a": "chair",
+         "rel": "cafe",
+         "d": [
+          0,
+          0.44
+         ],
+         "yaw": 180
+        },
+        {
+         "a": "chair",
+         "rel": "cafe",
+         "d": [
+          0,
+          -0.44
+         ],
+         "yaw": 0
+        }
+       ]
+      },
+      {
+       "name": "Kitchenette",
+       "rect": [
+        0.66,
+        0.52,
+        1,
+        1
+       ],
+       "items": [
+        {
+         "run": [
+          "sink",
+          "stove"
+         ],
+         "wall": "E"
+        },
+        {
+         "a": "fridge",
+         "wall": "E",
+         "at": 1.0,
+         "alt": [
+          "S",
+          "N",
+          "W"
+         ]
+        }
+       ],
+       "min_rect": [
+        6.4,
+        4.4
+       ]
+      },
+      {
+       "name": "Kitchenette",
+       "rect": [
+        0.66,
+        0,
+        1,
+        1
+       ],
+       "items": [
+        {
+         "run": [
+          "sink",
+          "stove"
+         ],
+         "wall": "E"
+        },
+        {
+         "a": "fridge",
+         "wall": "E",
+         "at": 1.0,
+         "alt": [
+          "N",
+          "S"
+         ]
+        }
+       ],
+       "unless_rect": [
+        6.4,
+        4.4
+       ]
+      },
+      {
+       "name": "Bathroom",
+       "rect": [
+        0.66,
+        0,
+        1,
+        0.52
+       ],
+       "items": [
+        {
+         "a": "bathtub",
+         "wall": "N",
+         "at": 0.5,
+         "alt": [
+          "W",
+          "E",
+          "S"
+         ]
+        },
+        {
+         "a": "vanity",
+         "wall": "E",
+         "at": 0.6,
+         "alt": [
+          "W",
+          "S",
+          "N"
+         ]
+        },
+        {
+         "a": "toilet",
+         "wall": "W",
+         "at": 0.7,
+         "alt": [
+          "E",
+          "S",
+          "N"
+         ]
+        }
+       ],
+       "min_rect": [
+        6.4,
+        4.4
+       ]
+      }
+     ]
+    }
+   ]
+  },
+  "neighborhood_storefront": {
+   "label": "Hawthorne-style storefront / office (commercial walk-ins)",
+   "min_rect": [
+    7,
+    5
+   ],
+   "fallback": "detached_adu_studio",
+   "floors": [
+    {
+     "level": 1,
+     "walls": [
+      {
+       "from": [
+        0,
+        0.3
+       ],
+       "to": [
+        1,
+        0.3
+       ],
+       "doors": [
+        {
+         "at": 0.25,
+         "w": 1.0
+        },
+        {
+         "at": 0.75,
+         "w": 1.0
+        }
+       ]
+      }
+     ],
+     "rooms": [
+      {
+       "name": "Shop Floor",
+       "rect": [
+        0,
+        0.3,
+        1,
+        1
+       ],
+       "items": [
+        {
+         "run": [
+          "counter",
+          "counter",
+          "counter",
+          "counter"
+         ],
+         "wall": "N",
+         "start": 0.42
+        },
+        {
+         "a": "dining_table",
+         "c": [
+          0.18,
+          0.6
+         ],
+         "yaw": 0,
+         "id": "t1"
+        },
+        {
+         "a": "chair",
+         "rel": "t1",
+         "d": [
+          -0.38,
+          0.56
+         ],
+         "yaw": 180
+        },
+        {
+         "a": "chair",
+         "rel": "t1",
+         "d": [
+          0.38,
+          0.56
+         ],
+         "yaw": 180
+        },
+        {
+         "a": "chair",
+         "rel": "t1",
+         "d": [
+          -0.38,
+          -0.56
+         ],
+         "yaw": 0
+        },
+        {
+         "a": "chair",
+         "rel": "t1",
+         "d": [
+          0.38,
+          -0.56
+         ],
+         "yaw": 0
+        },
+        {
+         "a": "dining_table",
+         "c": [
+          0.4,
+          0.7
+         ],
+         "yaw": 0,
+         "id": "t2"
+        },
+        {
+         "a": "chair",
+         "rel": "t2",
+         "d": [
+          -0.38,
+          0.56
+         ],
+         "yaw": 180
+        },
+        {
+         "a": "chair",
+         "rel": "t2",
+         "d": [
+          0.38,
+          0.56
+         ],
+         "yaw": 180
+        },
+        {
+         "a": "chair",
+         "rel": "t2",
+         "d": [
+          -0.38,
+          -0.56
+         ],
+         "yaw": 0
+        },
+        {
+         "a": "chair",
+         "rel": "t2",
+         "d": [
+          0.38,
+          -0.56
+         ],
+         "yaw": 0
+        },
+        {
+         "a": "dining_table",
+         "c": [
+          0.66,
+          0.7
+         ],
+         "yaw": 0,
+         "id": "t3"
+        },
+        {
+         "a": "chair",
+         "rel": "t3",
+         "d": [
+          -0.38,
+          0.56
+         ],
+         "yaw": 180
+        },
+        {
+         "a": "chair",
+         "rel": "t3",
+         "d": [
+          0.38,
+          0.56
+         ],
+         "yaw": 180
+        },
+        {
+         "a": "chair",
+         "rel": "t3",
+         "d": [
+          -0.38,
+          -0.56
+         ],
+         "yaw": 0
+        },
+        {
+         "a": "chair",
+         "rel": "t3",
+         "d": [
+          0.38,
+          -0.56
+         ],
+         "yaw": 0
+        },
+        {
+         "a": "dining_table",
+         "c": [
+          0.84,
+          0.6
+         ],
+         "yaw": 0,
+         "id": "t4"
+        },
+        {
+         "a": "chair",
+         "rel": "t4",
+         "d": [
+          -0.38,
+          0.56
+         ],
+         "yaw": 180
+        },
+        {
+         "a": "chair",
+         "rel": "t4",
+         "d": [
+          0.38,
+          0.56
+         ],
+         "yaw": 180
+        },
+        {
+         "a": "chair",
+         "rel": "t4",
+         "d": [
+          -0.38,
+          -0.56
+         ],
+         "yaw": 0
+        },
+        {
+         "a": "chair",
+         "rel": "t4",
+         "d": [
+          0.38,
+          -0.56
+         ],
+         "yaw": 0
+        },
+        {
+         "a": "utility_shelf",
+         "wall": "N",
+         "at": 0.05
+        },
+        {
+         "a": "utility_shelf",
+         "wall": "N",
+         "at": 0.13
+        },
+        {
+         "a": "utility_shelf",
+         "wall": "N",
+         "at": 0.88
+        },
+        {
+         "a": "utility_shelf",
+         "wall": "N",
+         "at": 0.96
+        },
+        {
+         "a": "floor_lamp",
+         "wall": "W",
+         "at": 1.0
+        },
+        {
+         "a": "floor_lamp",
+         "wall": "E",
+         "at": 1.0
+        }
+       ]
+      },
+      {
+       "name": "Back Office / Stock",
+       "rect": [
+        0,
+        0,
+        1,
+        0.3
+       ],
+       "items": [
+        {
+         "a": "desk",
+         "wall": "N",
+         "at": 0.2,
+         "id": "desk"
+        },
+        {
+         "a": "chair",
+         "rel": "desk",
+         "d": [
+          0,
+          0.42
+         ],
+         "yaw": 180
+        },
+        {
+         "a": "desk",
+         "wall": "N",
+         "at": 0.5,
+         "id": "d2"
+        },
+        {
+         "a": "chair",
+         "rel": "d2",
+         "d": [
+          0,
+          0.42
+         ],
+         "yaw": 180
+        },
+        {
+         "a": "utility_shelf",
+         "wall": "S",
+         "at": 0.5
+        },
+        {
+         "a": "utility_shelf",
+         "wall": "S",
+         "at": 0.6
+        },
+        {
+         "run": [
+          "fridge",
+          "sink"
+         ],
+         "wall": "N",
+         "start": 0.7
+        }
+       ]
+      }
+     ]
+    }
+   ]
+  },
+  "historic_1912_belmont_firehouse": {
+   "label": "1912 Belmont Firehouse (original Station 9), Fire Safety Museum",
+   "min_rect": [
+    0,
+    0
+   ],
+   "fallback": "",
+   "floors": [
+    {
+     "level": 1,
+     "walls": [],
+     "rooms": [
+      {
+       "name": "Apparatus Bay Classroom",
+       "rect": [
+        0.17,
+        0,
+        0.49,
+        1
+       ],
+       "items": [
+        {
+         "a": "classroom_table",
+         "c": [
+          0.25,
+          0.2
+         ],
+         "yaw": 0,
+         "id": "k1"
+        },
+        {
+         "a": "chair",
+         "rel": "k1",
+         "d": [
+          -0.4,
+          0.58
+         ],
+         "yaw": 180
+        },
+        {
+         "a": "chair",
+         "rel": "k1",
+         "d": [
+          0.4,
+          0.58
+         ],
+         "yaw": 180
+        },
+        {
+         "a": "classroom_table",
+         "c": [
+          0.7,
+          0.2
+         ],
+         "yaw": 0,
+         "id": "k2"
+        },
+        {
+         "a": "chair",
+         "rel": "k2",
+         "d": [
+          -0.4,
+          0.58
+         ],
+         "yaw": 180
+        },
+        {
+         "a": "chair",
+         "rel": "k2",
+         "d": [
+          0.4,
+          0.58
+         ],
+         "yaw": 180
+        },
+        {
+         "a": "classroom_table",
+         "c": [
+          0.25,
+          0.52
+         ],
+         "yaw": 0,
+         "id": "k3"
+        },
+        {
+         "a": "chair",
+         "rel": "k3",
+         "d": [
+          -0.4,
+          0.58
+         ],
+         "yaw": 180
+        },
+        {
+         "a": "chair",
+         "rel": "k3",
+         "d": [
+          0.4,
+          0.58
+         ],
+         "yaw": 180
+        },
+        {
+         "a": "classroom_table",
+         "c": [
+          0.7,
+          0.52
+         ],
+         "yaw": 0,
+         "id": "k4"
+        },
+        {
+         "a": "chair",
+         "rel": "k4",
+         "d": [
+          -0.4,
+          0.58
+         ],
+         "yaw": 180
+        },
+        {
+         "a": "chair",
+         "rel": "k4",
+         "d": [
+          0.4,
+          0.58
+         ],
+         "yaw": 180
+        },
+        {
+         "a": "exhibit_case",
+         "wall": "S",
+         "at": 0.15
+        },
+        {
+         "a": "exhibit_case",
+         "wall": "S",
+         "at": 0.75
+        }
+       ]
+      },
+      {
+       "name": "Fire Safety Museum Gallery",
+       "rect": [
+        0.5,
+        0,
+        1,
+        1
+       ],
+       "items": [
+        {
+         "a": "hose_rack",
+         "wall": "N",
+         "at": 0.3
+        },
+        {
+         "a": "hose_rack",
+         "wall": "N",
+         "at": 0.68
+        },
+        {
+         "a": "vintage_desk",
+         "wall": "S",
+         "at": 0.74,
+         "id": "desk"
+        },
+        {
+         "a": "chair",
+         "rel": "desk",
+         "d": [
+          0,
+          0.5
+         ],
+         "yaw": 180
+        },
+        {
+         "a": "exhibit_case",
+         "wall": "S",
+         "at": 0.29
+        },
+        {
+         "a": "bookshelf",
+         "wall": "E",
+         "at": 0.5
+        },
+        {
+         "a": "runner",
+         "c": [
+          0.45,
+          0.5
+         ],
+         "yaw": 0
+        },
+        {
+         "a": "floor_lamp",
+         "wall": "S",
+         "at": 0.52
+        },
+        {
+         "a": "floor_lamp",
+         "wall": "N",
+         "at": 1.0
+        }
+       ]
+      }
+     ]
+    }
+   ]
+  },
+  "cesar_apartments_west_wing": {
+   "label": "Cesar Apartments (1616 SE 39th) west wing ground floor; existing hall and unit partitions kept",
+   "min_rect": [
+    0,
+    0
+   ],
+   "fallback": "",
+   "parent": "multifamily_apartment",
+   "floors": [
+    {
+     "level": 1,
+     "walls": [
+      {
+       "m": [
+        -2.02,
+        -4.82,
+        -2.02,
+        -1.18
+       ],
+       "doors": [
+        {
+         "at": 0.8,
+         "w": 0.85
+        }
+       ]
+      },
+      {
+       "m": [
+        9.0,
+        1.18,
+        9.0,
+        4.82
+       ],
+       "doors": [
+        {
+         "at": 0.22,
+         "w": 0.85
+        }
+       ]
+      }
+     ],
+     "rooms": [
+      {
+       "name": "Central Hallway",
+       "m": [
+        -13.0,
+        -1.02,
+        13.0,
+        1.02
+       ],
+       "items": [
+        {
+         "a": "runner",
+         "c": [
+          0.25,
+          0.5
+         ],
+         "yaw": 0
+        },
+        {
+         "a": "runner",
+         "c": [
+          0.5,
+          0.5
+         ],
+         "yaw": 0
+        },
+        {
+         "a": "runner",
+         "c": [
+          0.75,
+          0.5
+         ],
+         "yaw": 0
+        }
+       ]
+      },
+      {
+       "name": "Unit A Studio",
+       "m": [
+        -5.38,
+        -4.82,
+        -2.02,
+        -1.18
+       ],
+       "items": [
+        {
+         "run": [
+          "sink",
+          "stove",
+          "fridge"
+         ],
+         "wall": "S",
+         "uppers": true
+        },
+        {
+         "a": "loveseat",
+         "wall": "W",
+         "at": 0.2,
+         "id": "sofa"
+        },
+        {
+         "a": "rug_small",
+         "rel": "sofa",
+         "d": [
+          0,
+          0.9
+         ],
+         "yaw": 0,
+         "attach": true
+        },
+        {
+         "a": "floor_lamp",
+         "wall": "W",
+         "at": 0.0,
+         "alt": [
+          "N"
+         ]
+        },
+        {
+         "a": "nightstand",
+         "wall": "N",
+         "at": 0.9
+        },
+        {
+         "a": "cafe_table",
+         "c": [
+          0.66,
+          0.25
+         ],
+         "yaw": 90,
+         "id": "cafe"
+        },
+        {
+         "a": "chair",
+         "rel": "cafe",
+         "d": [
+          0,
+          0.44
+         ],
+         "yaw": 180
+        },
+        {
+         "a": "chair",
+         "rel": "cafe",
+         "d": [
+          0,
+          -0.44
+         ],
+         "yaw": 0
+        }
+       ]
+      },
+      {
+       "name": "Unit A Bath",
+       "m": [
+        -2.02,
+        -4.82,
+        -0.12,
+        -1.18
+       ],
+       "items": [
+        {
+         "a": "bathtub",
+         "wall": "E",
+         "at": 0.5,
+         "alt": [
+          "W",
+          "E",
+          "S"
+         ]
+        },
+        {
+         "a": "vanity",
+         "wall": "N",
+         "at": 0.6,
+         "alt": [
+          "W",
+          "S",
+          "N"
+         ]
+        },
+        {
+         "a": "toilet",
+         "wall": "W",
+         "at": 0.7,
+         "alt": [
+          "E",
+          "S",
+          "N"
+         ]
+        }
+       ]
+      },
+      {
+       "name": "Unit B Living / Kitchen",
+       "m": [
+        0.02,
+        1.18,
+        5.28,
+        4.82
+       ],
+       "items": [
+        {
+         "run": [
+          "fridge",
+          "counter",
+          "sink",
+          "counter",
+          "stove"
+         ],
+         "wall": "N",
+         "uppers": true
+        },
+        {
+         "a": "tv_console",
+         "wall": "W",
+         "at": 0.9,
+         "alt": [],
+         "id": "tv"
+        },
+        {
+         "a": "floor_lamp",
+         "wall": "S",
+         "at": 0.22
+        },
+        {
+         "a": "rug",
+         "c": [
+          0.52,
+          0.62
+         ],
+         "yaw": 0
+        },
+        {
+         "a": "cafe_table",
+         "c": [
+          0.88,
+          0.62
+         ],
+         "yaw": 0,
+         "id": "cafe"
+        },
+        {
+         "a": "chair",
+         "rel": "cafe",
+         "d": [
+          0,
+          0.44
+         ],
+         "yaw": 180
+        },
+        {
+         "a": "chair",
+         "rel": "cafe",
+         "d": [
+          0,
+          -0.44
+         ],
+         "yaw": 0
+        }
+       ]
+      },
+      {
+       "name": "Unit B Bedroom",
+       "m": [
+        5.42,
+        1.18,
+        9.0,
+        4.82
+       ],
+       "items": [
+        {
+         "a": "bed",
+         "wall": "W",
+         "at": 0.0,
+         "alt": [
+          "N"
+         ],
+         "id": "bed"
+        },
+        {
+         "a": "nightstand",
+         "rel": "bed",
+         "d": [
+          -1.04,
+          -0.8
+         ],
+         "yaw": 0
+        },
+        {
+         "a": "nightstand",
+         "rel": "bed",
+         "d": [
+          1.04,
+          -0.8
+         ],
+         "yaw": 0
+        },
+        {
+         "a": "dresser",
+         "wall": "W",
+         "at": 1.0,
+         "alt": [
+          "N",
+          "S"
+         ]
+        },
+        {
+         "a": "bookshelf",
+         "wall": "E",
+         "at": 0.9,
+         "alt": [
+          "N"
+         ]
+        }
+       ]
+      },
+      {
+       "name": "Unit B Bath",
+       "m": [
+        9.0,
+        1.18,
+        10.68,
+        4.82
+       ],
+       "items": [
+        {
+         "a": "bathtub",
+         "wall": "S",
+         "at": 0.5,
+         "alt": [
+          "W",
+          "E",
+          "S"
+         ]
+        },
+        {
+         "a": "vanity",
+         "wall": "E",
+         "at": 0.6,
+         "alt": [
+          "W",
+          "S",
+          "N"
+         ]
+        },
+        {
+         "a": "toilet",
+         "wall": "W",
+         "at": 0.7,
+         "alt": [
+          "E",
+          "S",
+          "N"
+         ]
+        }
+       ]
+      },
+      {
+       "name": "Laundry / Utility Room",
+       "m": [
+        -5.38,
+        1.18,
+        -0.12,
+        4.82
+       ],
+       "items": [
+        {
+         "a": "washer_dryer",
+         "wall": "N",
+         "at": 0.0
+        },
+        {
+         "a": "washer_dryer",
+         "wall": "N",
+         "at": 0.45
+        },
+        {
+         "a": "utility_shelf",
+         "wall": "W",
+         "at": 0.6
+        },
+        {
+         "a": "utility_shelf",
+         "wall": "E",
+         "at": 0.6
+        },
+        {
+         "a": "classroom_table",
+         "wall": "N",
+         "at": 0.95
+        }
+       ]
+      }
+     ]
+    }
+   ]
+  },
+  "craftsman_1722_shell": {
+   "label": "1722 SE 39th hand-built Craftsman shell; existing partitions, sofa, table, counter and beds kept",
+   "min_rect": [
+    0,
+    0
+   ],
+   "fallback": "",
+   "parent": "craftsman_bungalow_1story",
+   "floors": [
+    {
+     "level": 1,
+     "walls": [
+      {
+       "m": [
+        4.62,
+        0.07,
+        4.62,
+        3.42
+       ],
+       "doors": [
+        {
+         "at": 0.78,
+         "w": 0.85
+        }
+       ]
+      }
+     ],
+     "rooms": [
+      {
+       "name": "Living Room",
+       "m": [
+        -7.2,
+        -3.44,
+        -2.37,
+        3.44
+       ],
+       "items": [
+        {
+         "a": "rug",
+         "c": [
+          0.34,
+          0.26
+         ],
+         "yaw": 0
+        },
+        {
+         "a": "tv_console",
+         "wall": "E",
+         "at": 0.62,
+         "alt": [
+          "S"
+         ],
+         "id": "tv"
+        },
+        {
+         "a": "armchair",
+         "wall": "S",
+         "at": 0.35,
+         "id": "ac"
+        },
+        {
+         "a": "armchair",
+         "wall": "S",
+         "at": 0.7
+        },
+        {
+         "a": "floor_lamp",
+         "wall": "W",
+         "at": 1.0
+        },
+        {
+         "a": "floor_lamp",
+         "wall": "N",
+         "at": 1.0
+        },
+        {
+         "a": "bookshelf",
+         "wall": "E",
+         "at": 0.3
+        },
+        {
+         "a": "rug_small",
+         "rel": "ac",
+         "d": [
+          0.7,
+          0.9
+         ],
+         "yaw": 0,
+         "attach": true
+        }
+       ]
+      },
+      {
+       "name": "Dining Area + Full Kitchen",
+       "m": [
+        -2.23,
+        -3.44,
+        2.93,
+        3.44
+       ],
+       "items": [
+        {
+         "a": "chair",
+         "c": [
+          0.38,
+          0.05
+         ],
+         "yaw": 0
+        },
+        {
+         "a": "chair",
+         "c": [
+          0.64,
+          0.05
+         ],
+         "yaw": 0
+        },
+        {
+         "a": "chair",
+         "c": [
+          0.38,
+          0.31
+         ],
+         "yaw": 180
+        },
+        {
+         "a": "chair",
+         "c": [
+          0.64,
+          0.31
+         ],
+         "yaw": 180
+        },
+        {
+         "run": [
+          "fridge",
+          "counter",
+          "stove"
+         ],
+         "wall": "W",
+         "uppers": true,
+         "start": 0.5
+        },
+        {
+         "run": [
+          "sink",
+          "counter"
+         ],
+         "wall": "E",
+         "uppers": true,
+         "start": 0.5
+        }
+       ]
+      },
+      {
+       "name": "Bedroom 1",
+       "m": [
+        3.07,
+        -3.44,
+        7.2,
+        -0.07
+       ],
+       "items": [
+        {
+         "a": "nightstand",
+         "c": [
+          0.44,
+          0.12
+         ],
+         "yaw": 90
+        },
+        {
+         "a": "nightstand",
+         "c": [
+          0.44,
+          0.7
+         ],
+         "yaw": 90
+        },
+        {
+         "a": "dresser",
+         "wall": "S",
+         "at": 0.9,
+         "alt": [
+          "N",
+          "W"
+         ]
+        },
+        {
+         "a": "floor_lamp",
+         "wall": "N",
+         "at": 1.0
+        }
+       ]
+      },
+      {
+       "name": "Bathroom",
+       "m": [
+        3.07,
+        0.07,
+        4.62,
+        3.44
+       ],
+       "items": [
+        {
+         "a": "bathtub",
+         "wall": "W",
+         "at": 0.5,
+         "alt": [
+          "W",
+          "E",
+          "S"
+         ]
+        },
+        {
+         "a": "vanity",
+         "wall": "N",
+         "at": 0.6,
+         "alt": [
+          "W",
+          "S",
+          "N"
+         ]
+        },
+        {
+         "a": "toilet",
+         "wall": "S",
+         "at": 0.7,
+         "alt": [
+          "E",
+          "S",
+          "N"
+         ]
+        }
+       ]
+      },
+      {
+       "name": "Bedroom 2",
+       "m": [
+        4.62,
+        0.07,
+        7.2,
+        3.44
+       ],
+       "items": [
+        {
+         "a": "dresser",
+         "wall": "S",
+         "at": 0.8,
+         "alt": [
+          "N"
+         ]
+        },
+        {
+         "a": "nightstand",
+         "wall": "N",
+         "at": 0.1
+        }
+       ]
+      }
+     ]
+    }
+   ]
+  }
+ },
+ "shells": [
+  {"id":"1S1E01DA-7600-B1","address":"1722 SE 39TH AVE","use":"Single Family Residential","stories":1,"year":1926,"hero":true,"template":"craftsman_1722_shell","gx":-8.2,"gz":23.0,"lu":18.0,"lv":8.6,"yaw":0.0,"fit_rect":[-7.2,-3.44,7.2,3.44],"walk_rect":[-7.2,-3.44,7.2,3.44],"floor_y":[49.32],"ceiling_y":53.1,"doors":[],"dist_m":24.4,"obstacles":[[-6.8,-2.96,-4.4,-2.04],[-6.25,-1.18,-4.95,-0.42],[-0.7,-2.75,1.5,-1.65],[-1.8,2.77,2.6,3.63],[4.65,-2.8,6.75,-1.6],[4.65,1.6,6.75,2.8]]},
+  {"id":"1S1E01DA-8000-B1","address":"1616 SE 39TH AVE","use":"Multi Family Residential","stories":3,"year":2004,"hero":true,"template":"cesar_apartments_west_wing","gx":-21.5,"gz":-40.85,"lu":32.7,"lv":12.2,"yaw":1.5708,"fit_rect":[-13.08,-4.88,13.08,4.88],"walk_rect":[-13.08,-4.88,13.08,4.88],"floor_y":[48.5],"ceiling_y":51.4,"doors":[],"dist_m":46.2,"obstacles":[[-8.65,-4.75,-7.450000000000001,-2.65],[-3.25,-4.75,-2.05,-2.65],[2.15,-4.75,3.35,-2.65],[7.550000000000001,-4.75,8.75,-2.65],[-9.110000000000001,3.22,-6.99,4.18],[-3.71,3.22,-1.5899999999999999,4.18],[1.69,3.22,3.81,4.18],[7.09,3.22,9.21,4.18]]},
+  {"id":"1S1E01AB-9000-B1","address":"900 SE 35TH AVE","use":"Fire Safety Museum (Historic 1912 Belmont Firehouse)","stories":2,"year":1912,"hero":true,"template":"historic_1912_belmont_firehouse","gx":-435.3,"gz":-631.91,"lu":27.84,"lv":11.06,"yaw":0.0,"fit_rect":[-11.13,-4.42,11.13,4.42],"walk_rect":[-11.13,-4.42,11.13,4.42],"floor_y":[48.43],"ceiling_y":51.9,"doors":[],"dist_m":767.3,"obstacles":[[-9.95,-2.3,-7.5,3.45],[2.3,1.75,2.85,2.3],[-0.040000000000000036,-2.7,2.2,-1.7000000000000002],[-0.040000000000000036,2.1,2.2,3.1],[4.46,-2.7,6.7,-1.7000000000000002],[4.46,2.1,6.7,3.1],[8.760000000000002,-2.7,11.0,-1.7000000000000002],[8.760000000000002,2.1,11.0,3.1]]}
+ ],
+ "buildings": [
+  {"id":"1S1E01DA-7500-B1","address":"1734 SE 39TH AVE","use":"Single Family Residential","stories":2,"year":1934,"hero":true,"template":"portland_foursquare_2story","gx":-9.3,"gz":39.5,"lu":15.7,"lv":10.3,"yaw":3.12,"fit_rect":[-5.67,-4.12,5.67,4.12],"walk_rect":[-5.97,-5.07,5.92,4.97],"floor_y":[49.095,51.908],"doors":[[0.0,5.15],[-4.32,5.13]],"dist_m":40.6},
+  {"id":"1S1E01DA-5600-B2","address":"1649 SE 40TH AVE","use":"Single Family Residential","stories":1,"year":1922,"hero":true,"template":"detached_adu_studio","gx":44.5,"gz":-1.9,"lu":11.9,"lv":7.4,"yaw":3.137,"fit_rect":[-4.76,-2.96,4.76,2.96],"walk_rect":[-5.81,-3.61,5.71,3.51],"floor_y":[49.676],"doors":[[0.0,3.7],[-3.03,3.67]],"dist_m":44.5},
+  {"id":"1S1E01DA-5800-B2","address":"1721 SE 40TH AVE","use":"Single Family Residential","stories":1,"year":1925,"hero":true,"template":"detached_adu_studio","gx":45.6,"gz":18.1,"lu":6.6,"lv":4.4,"yaw":-0.005,"fit_rect":[-2.64,-1.76,2.64,1.76],"walk_rect":[-3.09,-2.06,3.19,2.01],"floor_y":[49.632],"doors":[[0.0,2.2],[0.05,2.14]],"dist_m":49.1},
+  {"id":"1S1E01DA-7400-B1","address":"1800 SE 39TH AVE","use":"Single Family Residential","stories":1,"year":1949,"hero":true,"template":"midcentury_ranch","gx":-2.9,"gz":54.6,"lu":25.5,"lv":12.2,"yaw":-0.005,"fit_rect":[-10.2,-4.88,10.2,4.88],"walk_rect":[-12.55,-5.78,12.6,5.98],"floor_y":[49.143],"doors":[[0.0,6.1],[-9.54,6.15]],"dist_m":54.7},
+  {"id":"1S1E01DA-9400-B1","address":"1713 SE 39TH AVE","use":"Single Family Residential","stories":1,"year":1923,"hero":true,"template":"craftsman_bungalow_1story","gx":-57.5,"gz":6.3,"lu":13.1,"lv":9.6,"yaw":-0.001,"fit_rect":[-5.24,-3.84,3.7,3.84],"walk_rect":[-6.34,-4.64,4.2,4.64],"floor_y":[48.915],"doors":[[0.0,4.8],[-3.82,4.77]],"dist_m":57.8},
+  {"id":"1S1E01DA-9300-B2","address":"1705 SE 39TH AVE","use":"Single Family Residential","stories":2,"year":1913,"hero":true,"template":"portland_foursquare_2story","gx":-58.8,"gz":-7.1,"lu":15.9,"lv":11.4,"yaw":-0.005,"fit_rect":[-6.36,-4.26,6.36,4.56],"walk_rect":[-7.76,-4.71,7.31,5.56],"floor_y":[48.688,52.167],"doors":[[0.0,5.7],[-5.34,5.72]],"dist_m":59.2},
+  {"id":"1S1E01DA-9500-B2","address":"1719 SE 39TH AVE","use":"Single Family Residential","stories":1,"year":1922,"hero":true,"template":"craftsman_bungalow_1story","gx":-59.5,"gz":17.5,"lu":17.7,"lv":10.0,"yaw":-0.005,"fit_rect":[-7.08,-4.0,7.08,4.0],"walk_rect":[-8.73,-4.8,7.33,4.85],"floor_y":[48.944],"doors":[[0.0,5.0],[-6.71,5.02]],"dist_m":62.0},
+  {"id":"1S1E01DA-5700-B1","address":"1711 SE 40TH AVE","use":"Single Family Residential","stories":2,"year":1922,"hero":true,"template":"portland_foursquare_2story","gx":63.1,"gz":7.6,"lu":17.7,"lv":11.7,"yaw":-0.005,"fit_rect":[-7.08,-4.68,5.87,4.68],"walk_rect":[-7.78,-5.63,6.22,5.73],"floor_y":[49.588,52.188],"doors":[[0.0,5.85],[-6.28,5.87]],"dist_m":63.6},
+  {"id":"1S1E01DA-5800-B1","address":"1721 SE 40TH AVE","use":"Single Family Residential","stories":1,"year":1925,"hero":true,"template":"craftsman_bungalow_1story","gx":59.4,"gz":23.0,"lu":12.3,"lv":8.5,"yaw":3.137,"fit_rect":[-4.92,-3.4,4.92,3.4],"walk_rect":[-6.02,-4.1,5.97,4.15],"floor_y":[49.569],"doors":[[0.0,4.25],[-3.1,4.28]],"dist_m":63.7},
+  {"id":"1S1E01DA-5600-B1","address":"1649 SE 40TH AVE","use":"Single Family Residential","stories":2,"year":1922,"hero":true,"template":"portland_foursquare_2story","gx":63.8,"gz":-11.1,"lu":16.6,"lv":11.8,"yaw":3.135,"fit_rect":[-5.43,-4.72,6.64,4.72],"walk_rect":[-5.68,-5.62,8.14,4.97],"floor_y":[49.504,52.104],"doors":[[0.0,5.9],[-3.48,5.87]],"dist_m":64.8},
+  {"id":"1S1E01DA-5300-B1","address":"1625 SE 40TH AVE","use":"Single Family Residential","stories":1,"year":1923,"hero":true,"template":"detached_adu_studio","gx":49.2,"gz":-43.5,"lu":7.6,"lv":4.8,"yaw":3.123,"fit_rect":[-3.04,-1.92,3.04,1.92],"walk_rect":[-3.64,-2.22,3.54,2.32],"floor_y":[49.273],"doors":[[0.0,2.4],[-0.04,2.44]],"dist_m":65.7},
+  {"id":"1S1E01DA-7300-B1","address":"1810 SE 39TH AVE","use":"Single Family Residential","stories":2,"year":1924,"hero":true,"template":"portland_foursquare_2story","gx":-12.0,"gz":68.9,"lu":16.5,"lv":12.6,"yaw":3.139,"fit_rect":[-6.6,-5.04,5.1,5.04],"walk_rect":[-7.95,-5.34,5.55,6.14],"floor_y":[49.027,51.627],"doors":[[0.0,6.3],[-5.77,6.3]],"dist_m":69.9},
+  {"id":"1S1E01DA-5900-B3","address":"1733 SE 40TH AVE","use":"Single Family Residential","stories":2,"year":1924,"hero":true,"template":"portland_foursquare_2story","gx":59.1,"gz":37.6,"lu":18.0,"lv":8.6,"yaw":3.121,"fit_rect":[-5.4,-3.44,6.3,3.44],"walk_rect":[-5.75,-3.84,6.5,4.19],"floor_y":[49.413,52.288],"doors":[[0.0,4.3],[-6.75,4.33]],"dist_m":70.0},
+  {"id":"1S1E01DA-5500-B1","address":"1635 SE 40TH AVE","use":"Single Family Residential","stories":1,"year":1946,"hero":true,"template":"craftsman_bungalow_1story","gx":63.7,"gz":-31.1,"lu":18.6,"lv":15.7,"yaw":-1.576,"fit_rect":[-1.97,-4.44,7.44,6.28],"walk_rect":[-2.37,-4.89,8.04,7.68],"floor_y":[49.406],"doors":[[0.0,7.85],[-7.05,7.82]],"dist_m":70.9},
+  {"id":"1S1E01DA-5900-B4","address":"1733 SE 40TH AVE","use":"Single Family Residential","stories":1,"year":2006,"hero":true,"template":"detached_adu_studio","gx":49.9,"gz":53.8,"lu":16.7,"lv":6.5,"yaw":-0.007,"fit_rect":[-6.68,-2.6,6.68,2.6],"walk_rect":[-8.13,-2.95,8.18,3.15],"floor_y":[49.347],"doors":[[0.0,3.25],[-5.52,3.31]],"dist_m":73.4},
+  {"id":"1S1E01DA-9700-B1","address":"1737 SE 39TH AVE","use":"Single Family Residential","stories":2,"year":1915,"hero":true,"template":"craftsman_bungalow_1story","gx":-58.0,"gz":45.3,"lu":17.1,"lv":11.5,"yaw":3.136,"fit_rect":[-6.84,-3.99,6.84,4.6],"walk_rect":[-8.39,-4.34,8.29,5.6],"floor_y":[49.128,51.804],"doors":[[0.0,5.75],[-6.41,5.74]],"dist_m":73.6},
+  {"id":"1S1E01DA-9400-B2","address":"","use":"Single Family Residential","stories":2,"year":null,"hero":false,"template":"detached_adu_studio","gx":-74.5,"gz":8.4,"lu":6.4,"lv":4.2,"yaw":3.142,"fit_rect":[-2.56,-1.68,2.56,1.68],"walk_rect":[-3.06,-1.98,3.01,1.93],"floor_y":[49.039,51.855],"doors":[[0.0,2.1],[-0.01,2.09]],"dist_m":75.0},
+  {"id":"1S1E01DA-9200-B1","address":"1621-1627 SE 39TH AVE","use":"Multi Family Residential","stories":2,"year":1925,"hero":true,"template":"portland_foursquare_2story","gx":-59.3,"gz":-48.0,"lu":20.7,"lv":15.6,"yaw":-1.575,"fit_rect":[-5.57,-5.33,8.28,5.33],"walk_rect":[-5.82,-5.78,9.13,5.63],"floor_y":[48.95,52.13],"doors":[[0.0,7.8],[-2.08,5.78]],"dist_m":76.3},
+  {"id":"1S1E01DA-9500-B1","address":"1719 SE 39TH AVE","use":"Single Family Residential","stories":1,"year":1922,"hero":false,"template":"detached_adu_studio","gx":-75.2,"gz":22.4,"lu":5.7,"lv":4.9,"yaw":3.124,"fit_rect":[-2.28,-1.96,2.28,1.96],"walk_rect":[-2.63,-2.31,2.63,2.31],"floor_y":[49.146],"doors":[[0.0,2.45],[-0.0,2.47]],"dist_m":78.5},
+  {"id":"1S1E01DA-5300-B2","address":"1625 SE 40TH AVE","use":"Single Family Residential","stories":2,"year":1923,"hero":false,"template":"portland_foursquare_2story","gx":63.1,"gz":-48.5,"lu":16.9,"lv":10.6,"yaw":-0.005,"fit_rect":[-6.46,-4.24,6.16,4.24],"walk_rect":[-6.91,-5.09,6.41,5.14],"floor_y":[49.35,52.027],"doors":[[0.0,5.3],[-4.84,5.3]],"dist_m":79.6},
+  {"id":"1S1E01DA-9800-B2","address":"1801 SE 39TH AVE","use":"Single Family Residential","stories":2,"year":1908,"hero":false,"template":"portland_foursquare_2story","gx":-58.3,"gz":56.2,"lu":18.2,"lv":9.7,"yaw":-3.122,"fit_rect":[-7.28,-3.88,6.98,3.88],"walk_rect":[-8.13,-4.63,7.43,4.73],"floor_y":[49.047,51.647],"doors":[[0.0,4.85],[-6.35,4.9]],"dist_m":81.0},
+  {"id":"1S1E01DA-5200-B2","address":"1615 SE 40TH AVE","use":"Single Family Residential","stories":1,"year":1922,"hero":false,"template":"detached_adu_studio","gx":49.2,"gz":-69.9,"lu":8.7,"lv":4.2,"yaw":3.105,"fit_rect":[-3.48,-1.68,1.97,1.68],"walk_rect":[-4.18,-1.98,2.27,1.98],"floor_y":[48.949],"doors":[[0.0,2.1],[-0.89,2.14]],"dist_m":85.5},
+  {"id":"1S1E01DA-7200-B1","address":"1822 SE 39TH AVE","use":"Single Family Residential","stories":1,"year":1924,"hero":false,"template":"craftsman_bungalow_1story","gx":-8.4,"gz":85.7,"lu":21.7,"lv":11.0,"yaw":0.001,"fit_rect":[-8.68,-4.4,5.63,4.4],"walk_rect":[-8.93,-4.95,6.03,5.3],"floor_y":[48.813],"doors":[[0.0,5.5],[-6.5,5.46]],"dist_m":86.1},
+  {"id":"1S1E01DA-9100-B1","address":"3829 SE MARKET ST","use":"Single Family Residential","stories":2,"year":1922,"hero":false,"template":"portland_foursquare_2story","gx":-74.8,"gz":-44.2,"lu":13.9,"lv":13.5,"yaw":1.579,"fit_rect":[-5.56,-4.8,5.56,5.4],"walk_rect":[-6.71,-5.1,6.81,6.55],"floor_y":[48.959,51.559],"doors":[[0.0,6.75],[-4.56,6.71]],"dist_m":86.9},
+  {"id":"1S1E01DA-6000-B1","address":"1815 SE 40TH AVE","use":"Single Family Residential","stories":1,"year":1949,"hero":false,"template":"midcentury_ranch","gx":54.8,"gz":67.9,"lu":22.0,"lv":12.2,"yaw":-0.005,"fit_rect":[-8.8,-2.75,8.8,4.88],"walk_rect":[-10.85,-2.94,10.8,5.93],"floor_y":[49.283],"doors":[[0.0,6.1],[-8.24,6.08]],"dist_m":87.3},
+  {"id":"1S1E01DA-5900-B1","address":"1733 SE 40TH AVE","use":"Single Family Residential","stories":2,"year":2008,"hero":false,"template":"portland_foursquare_2story","gx":67.8,"gz":55.4,"lu":10.3,"lv":8.1,"yaw":3.137,"fit_rect":[-4.12,-3.24,4.12,3.24],"walk_rect":[-5.02,-3.89,5.02,3.94],"floor_y":[49.237,52.081],"doors":[[0.0,4.05],[-2.59,4.08]],"dist_m":87.6},
+  {"id":"1S1E01DA-8300-B1","address":"3942 WI/ SE HAWTHORNE BLVD","use":"Single Family Residential","stories":1,"year":1918,"hero":false,"template":"detached_adu_studio","gx":6.4,"gz":-88.8,"lu":7.1,"lv":4.2,"yaw":3.137,"fit_rect":[-2.84,-1.68,2.84,1.68],"walk_rect":[-3.34,-1.93,3.44,2.03],"floor_y":[49.181],"doors":[[0.0,2.1],[0.03,2.15]],"dist_m":89.0},
+  {"id":"1S1E01DA-9900-B1","address":"1811 SE 39TH AVE","use":"Single Family Residential","stories":2,"year":1913,"hero":false,"template":"portland_foursquare_2story","gx":-57.3,"gz":68.4,"lu":17.5,"lv":8.9,"yaw":3.137,"fit_rect":[-7.0,-3.56,7.0,3.56],"walk_rect":[-8.6,-4.31,8.6,4.36],"floor_y":[48.892,51.712],"doors":[[0.0,4.45],[-6.56,4.48]],"dist_m":89.2},
+  {"id":"1S1E01DA-5200-B1","address":"1615 SE 40TH AVE","use":"Single Family Residential","stories":2,"year":1922,"hero":false,"template":"portland_foursquare_2story","gx":64.0,"gz":-62.7,"lu":15.8,"lv":11.2,"yaw":3.141,"fit_rect":[-6.32,-4.48,6.32,4.48],"walk_rect":[-7.67,-5.43,7.77,5.48],"floor_y":[49.296,51.947],"doors":[[0.0,5.6],[-5.23,5.61]],"dist_m":89.6},
+  {"id":"1S1E01DA-5100-B1","address":"1603 SE 40TH AVE","use":"Single Family Residential","stories":1,"year":1925,"hero":false,"template":"detached_adu_studio","gx":47.5,"gz":-76.2,"lu":8.1,"lv":7.5,"yaw":3.127,"fit_rect":[-3.24,-3.0,3.24,3.0],"walk_rect":[-3.89,-3.5,3.79,3.6],"floor_y":[48.947],"doors":[[0.0,3.75],[-0.01,3.76]],"dist_m":89.8},
+  {"id":"1S1E01DA-9000-B1","address":"1613 SE 39TH AVE","use":"Multi Family Residential","stories":2,"year":1910,"hero":false,"template":"multifamily_apartment","gx":-63.6,"gz":-65.3,"lu":18.8,"lv":10.2,"yaw":3.137,"fit_rect":[-6.32,-4.08,7.22,4.08],"walk_rect":[-6.67,-4.38,7.52,4.98],"floor_y":[49.093,51.693],"doors":[[0.0,5.1],[-4.5,5.14]],"dist_m":91.2},
+  {"id":"1S1E01DA-11200-B1","address":"1702-1704 SE 38TH AVE","use":"Single Family Residential","stories":1,"year":1915,"hero":false,"template":"detached_adu_studio","gx":-93.0,"gz":-4.6,"lu":5.9,"lv":5.8,"yaw":1.585,"fit_rect":[-2.36,-2.32,2.36,2.32],"walk_rect":[-2.71,-2.62,2.76,2.72],"floor_y":[48.709],"doors":[[0.0,2.9],[-0.03,2.87]],"dist_m":93.1},
+  {"id":"1S1E01DA-9100-B2","address":"3829 SE MARKET ST","use":"Single Family Residential","stories":1,"year":1922,"hero":false,"template":"detached_adu_studio","gx":-78.6,"gz":-55.0,"lu":7.7,"lv":5.4,"yaw":3.137,"fit_rect":[-3.08,-2.16,3.08,2.16],"walk_rect":[-3.73,-2.56,3.68,2.51],"floor_y":[49.261],"doors":[[0.0,2.7],[-0.03,2.63]],"dist_m":95.9},
+  {"id":"1S1E01DA-10800-B2","address":"1738 SE 38TH AVE","use":"Single Family Residential","stories":1,"year":1927,"hero":false,"template":"detached_adu_studio","gx":-87.6,"gz":41.0,"lu":11.6,"lv":6.2,"yaw":-0.005,"fit_rect":[-4.64,-2.48,4.64,2.48],"walk_rect":[-5.69,-2.93,5.54,2.98],"floor_y":[49.22],"doors":[[0.0,3.1],[-2.93,3.15]],"dist_m":96.7},
+  {"id":"1S1E01DA-9800-B1","address":"1801 SE 39TH AVE","use":"Single Family Residential","stories":1,"year":1908,"hero":false,"template":"detached_adu_studio","gx":-77.4,"gz":59.2,"lu":7.5,"lv":6.6,"yaw":0.001,"fit_rect":[-3.0,-2.64,3.0,2.64],"walk_rect":[-3.55,-3.04,3.6,3.19],"floor_y":[49.066],"doors":[[0.0,3.3],[0.03,3.34]],"dist_m":97.4},
+  {"id":"1S1E01DA-8300-B2","address":"3942 WI/ SE HAWTHORNE BLVD","use":"Single Family Residential","stories":1,"year":1918,"hero":false,"template":"craftsman_bungalow_1story","gx":5.0,"gz":-98.5,"lu":11.9,"lv":8.2,"yaw":1.566,"fit_rect":[-4.76,-3.28,4.76,3.28],"walk_rect":[-5.71,-3.98,5.76,3.88],"floor_y":[49.275],"doors":[[0.0,4.1],[-2.9,4.04]],"dist_m":98.6},
+  {"id":"1S1E01DA-8900-B2","address":"1605 SE 39TH AVE","use":"Single Family Residential","stories":2,"year":1909,"hero":false,"template":"portland_foursquare_2story","gx":-61.9,"gz":-78.8,"lu":14.9,"lv":10.6,"yaw":-0.008,"fit_rect":[-5.96,-4.24,5.96,4.24],"walk_rect":[-7.26,-4.99,7.31,5.14],"floor_y":[49.115,51.995],"doors":[[0.0,5.3],[-4.92,5.31]],"dist_m":100.2},
+  {"id":"1S1E01DA-5100-B2","address":"1603 SE 40TH AVE","use":"Single Family Residential","stories":2,"year":1925,"hero":false,"template":"portland_foursquare_2story","gx":63.2,"gz":-80.7,"lu":16.7,"lv":10.6,"yaw":-0.008,"fit_rect":[-4.86,-4.24,6.07,4.24],"walk_rect":[-5.16,-5.14,6.42,5.14],"floor_y":[49.326,51.926],"doors":[[0.0,5.3],[-5.81,5.26]],"dist_m":102.5},
+  {"id":"1S1E01DA-11200-B2","address":"1702-1704 SE 38TH AVE","use":"Multi Family Residential","stories":2,"year":1915,"hero":false,"template":"multifamily_apartment","gx":-103.8,"gz":-8.3,"lu":15.4,"lv":8.5,"yaw":-3.141,"fit_rect":[-6.16,-3.4,6.16,3.4],"walk_rect":[-7.46,-4.15,7.51,4.05],"floor_y":[48.393,51.791],"doors":[[0.0,4.25],[-5.11,4.2]],"dist_m":104.1},
+  {"id":"1S1E01DA-8900-B1","address":"1605 SE 39TH AVE","use":"Single Family Residential","stories":1,"year":1909,"hero":false,"template":"detached_adu_studio","gx":-75.7,"gz":-72.4,"lu":6.6,"lv":4.2,"yaw":3.137,"fit_rect":[-2.64,-1.68,2.64,1.68],"walk_rect":[-3.14,-1.93,3.14,1.93],"floor_y":[49.247],"doors":[[0.0,2.1],[0.01,2.09]],"dist_m":104.7},
+  {"id":"1S1E01DA-11100-B1","address":"1712 SE 38TH AVE","use":"Single Family Residential","stories":1,"year":1926,"hero":false,"template":"detached_adu_studio","gx":-104.9,"gz":5.8,"lu":12.4,"lv":10.0,"yaw":-0.005,"fit_rect":[-2.56,-4.0,4.96,4.0],"walk_rect":[-2.81,-4.85,5.96,4.8],"floor_y":[48.647],"doors":[[0.0,5.0],[-3.11,4.96]],"dist_m":105.1},
+  {"id":"1S1E01DA-3700-B2","address":"1714 SE 40TH AVE","use":"Single Family Residential","stories":2,"year":2004,"hero":false,"template":"portland_foursquare_2story","gx":104.7,"gz":12.3,"lu":13.9,"lv":8.9,"yaw":3.137,"fit_rect":[-5.56,-3.56,5.56,3.56],"walk_rect":[-6.86,-4.31,6.76,4.36],"floor_y":[49.525,52.654],"doors":[[0.0,4.45],[-4.67,4.48]],"dist_m":105.4},
+  {"id":"1S1E01DA-5001-B1","address":"3951 SE CLAY ST","use":"Unknown","stories":2,"year":null,"hero":false,"template":"detached_adu_studio","gx":27.6,"gz":-102.1,"lu":11.3,"lv":10.2,"yaw":-1.566,"fit_rect":[-4.52,-4.08,1.81,4.08],"walk_rect":[-5.52,-4.98,2.06,4.88],"floor_y":[49.481,52.081],"doors":[[0.0,5.1],[-5.68,-2.59]],"dist_m":105.8},
+  {"id":"1S1E01DA-8300-B3","address":"3942 WI/ SE HAWTHORNE BLVD","use":"Single Family Residential","stories":1,"year":1918,"hero":false,"template":"detached_adu_studio","gx":3.4,"gz":-107.2,"lu":5.8,"lv":5.3,"yaw":3.137,"fit_rect":[-2.32,-2.12,2.32,2.12],"walk_rect":[-2.62,-2.52,2.77,2.52],"floor_y":[49.336],"doors":[[0.0,2.65],[0.03,2.66]],"dist_m":107.3},
+  {"id":"1S1E01DA-11000-B1","address":"1720 SE 38TH AVE","use":"Single Family Residential","stories":1,"year":1925,"hero":false,"template":"detached_adu_studio","gx":-106.2,"gz":18.5,"lu":11.3,"lv":10.0,"yaw":3.115,"fit_rect":[-4.52,-4.0,2.71,4.0],"walk_rect":[-5.52,-4.75,3.11,4.7],"floor_y":[48.989],"doors":[[0.0,5.0],[-5.68,-2.44]],"dist_m":107.8},
+  {"id":"1S1E01DA-3701-B1","address":"1724 SE 40TH AVE","use":"Single Family Residential","stories":2,"year":1907,"hero":false,"template":"portland_foursquare_2story","gx":103.9,"gz":29.4,"lu":13.8,"lv":8.4,"yaw":-0.023,"fit_rect":[-4.91,-3.36,5.52,3.36],"walk_rect":[-5.16,-3.81,6.22,4.06],"floor_y":[49.536,52.348],"doors":[[0.0,4.2],[-2.08,4.21]],"dist_m":108.0},
+  {"id":"1S1E01DA-5002-B1","address":"3961 SE CLAY ST","use":"Single Family Residential","stories":1,"year":2008,"hero":false,"template":"detached_adu_studio","gx":38.0,"gz":-101.9,"lu":28.0,"lv":11.1,"yaw":3.137,"fit_rect":[-11.2,-1.38,11.2,4.44],"walk_rect":[-13.85,-1.78,13.85,5.44],"floor_y":[49.515],"doors":[[0.0,5.55],[-10.48,5.61]],"dist_m":108.8},
+  {"id":"1S1E01DA-10900-B1","address":"1730 SE 38TH AVE","use":"Single Family Residential","stories":1,"year":1925,"hero":false,"template":"craftsman_bungalow_1story","gx":-104.5,"gz":32.0,"lu":13.7,"lv":8.4,"yaw":3.134,"fit_rect":[-5.48,-3.36,5.48,3.36],"walk_rect":[-6.73,-4.06,6.63,4.01],"floor_y":[49.042],"doors":[[0.0,4.2],[-4.61,4.17]],"dist_m":109.3},
+  {"id":"1S1E01DA-10600-B1","address":"1812 SE 38TH AVE","use":"Single Family Residential","stories":1,"year":1924,"hero":false,"template":"detached_adu_studio","gx":-86.6,"gz":68.7,"lu":11.6,"lv":7.0,"yaw":1.572,"fit_rect":[-4.64,-1.24,4.64,2.8],"walk_rect":[-5.69,-1.69,5.69,3.35],"floor_y":[48.95],"doors":[[0.0,3.5],[-2.92,3.48]],"dist_m":110.5},
+  {"id":"1S1E01DA-3800-B1","address":"1704 SE 40TH AVE","use":"Single Family Residential","stories":1,"year":1920,"hero":false,"template":"craftsman_bungalow_1story","gx":110.7,"gz":-1.2,"lu":26.3,"lv":14.7,"yaw":3.14,"fit_rect":[0.6,-5.88,10.22,4.07],"walk_rect":[0.35,-6.83,10.52,4.37],"floor_y":[49.515],"doors":[[0.0,7.35],[2.84,4.7]],"dist_m":110.7},
+  {"id":"1S1E01DA-3900-B1","address":"1644 SE 40TH AVE","use":"Single Family Residential","stories":1,"year":1910,"hero":false,"template":"craftsman_bungalow_1story","gx":109.3,"gz":-17.8,"lu":23.4,"lv":15.2,"yaw":0.022,"fit_rect":[-9.36,-3.95,-1.21,6.08],"walk_rect":[-9.91,-4.3,-0.81,7.48],"floor_y":[49.442],"doors":[[0.0,7.6],[-7.27,7.65]],"dist_m":110.7},
+  {"id":"1S1E01DA-8800-B1","address":"1535 SE 39TH AVE","use":"Single Family Residential","stories":2,"year":1907,"hero":false,"template":"portland_foursquare_2story","gx":-60.2,"gz":-93.5,"lu":15.6,"lv":9.6,"yaw":-0.005,"fit_rect":[-5.63,-3.53,5.33,3.84],"walk_rect":[-5.98,-3.98,5.83,4.64],"floor_y":[49.268,51.868],"doors":[[0.0,4.8],[-3.06,4.79]],"dist_m":111.2},
+  {"id":"1S1E01DA-5003-B1","address":"3971SE CLAY ST","use":"Unknown","stories":2,"year":null,"hero":false,"template":"detached_adu_studio","gx":46.4,"gz":-102.1,"lu":11.4,"lv":8.0,"yaw":-1.577,"fit_rect":[-4.56,-3.2,1.82,3.2],"walk_rect":[-5.46,-3.9,2.02,3.8],"floor_y":[49.581,52.181],"doors":[[0.0,4.0],[-3.34,3.93]],"dist_m":112.1},
+  {"id":"1S1E01DA-4000-B1","address":"1634 SE 40TH AVE","use":"Single Family Residential","stories":1,"year":1922,"hero":false,"template":"craftsman_bungalow_1story","gx":107.2,"gz":-33.0,"lu":17.7,"lv":10.2,"yaw":-3.141,"fit_rect":[-6.78,-3.78,7.08,4.08],"walk_rect":[-7.08,-4.18,8.63,4.98],"floor_y":[49.421],"doors":[[0.0,5.1],[-4.64,5.14]],"dist_m":112.2},
+  {"id":"1S1E01DA-3600-B1","address":"1734 SE 40TH AVE","use":"Single Family Residential","stories":1,"year":1908,"hero":false,"template":"craftsman_bungalow_1story","gx":103.7,"gz":46.1,"lu":16.1,"lv":8.3,"yaw":3.136,"fit_rect":[-6.44,-3.32,6.44,3.32],"walk_rect":[-7.94,-3.97,7.89,4.02],"floor_y":[49.511],"doors":[[0.0,4.15],[-5.41,4.15]],"dist_m":113.5},
+  {"id":"1S1E01DA-10800-B1","address":"1738 SE 38TH AVE","use":"Single Family Residential","stories":2,"year":1927,"hero":false,"template":"portland_foursquare_2story","gx":-105.1,"gz":45.0,"lu":15.6,"lv":8.6,"yaw":0.009,"fit_rect":[-5.63,-3.44,6.24,3.44],"walk_rect":[-5.88,-4.09,7.59,4.19],"floor_y":[48.961,51.624],"doors":[[0.0,4.3],[-5.25,4.33]],"dist_m":114.3},
+  {"id":"1S1E01DA-10100-B1","address":"1821 SE 39TH AVE","use":"Commercial General","stories":2,"year":1927,"hero":false,"template":"neighborhood_storefront","gx":-63.9,"gz":95.5,"lu":41.0,"lv":34.6,"yaw":-1.557,"fit_rect":[-16.4,-12.03,15.5,-0.6],"walk_rect":[-19.4,-12.43,16.0,-0.3],"floor_y":[48.861,54.206],"doors":[[0.0,17.3],[-20.51,-12.03]],"dist_m":114.9},
+  {"id":"1S1E01DA-11300-B1","address":"1626 SE 38TH AVE","use":"Single Family Residential","stories":2,"year":1907,"hero":false,"template":"portland_foursquare_2story","gx":-105.3,"gz":-47.2,"lu":16.2,"lv":11.6,"yaw":-1.585,"fit_rect":[-6.48,-4.64,6.48,4.64],"walk_rect":[-7.18,-5.69,7.88,5.64],"floor_y":[49.583,52.227],"doors":[[0.0,5.8],[-4.73,5.78]],"dist_m":115.4},
+  {"id":"1S1E01DA-11400-B2","address":"1614 SE 38TH AVE","use":"Single Family Residential","stories":1,"year":1929,"hero":false,"template":"detached_adu_studio","gx":-93.3,"gz":-68.7,"lu":6.1,"lv":5.4,"yaw":-0.005,"fit_rect":[-2.44,-2.16,2.44,2.16],"walk_rect":[-2.84,-2.56,2.94,2.56],"floor_y":[49.63],"doors":[[0.0,2.7],[0.02,2.73]],"dist_m":115.9},
+  {"id":"1S1E01DA-4100-B2","address":"1624 SE 40TH AVE","use":"Single Family Residential","stories":2,"year":1922,"hero":false,"template":"portland_foursquare_2story","gx":107.4,"gz":-48.2,"lu":17.9,"lv":10.2,"yaw":-0.005,"fit_rect":[-7.16,-3.78,6.55,4.08],"walk_rect":[-8.76,-4.08,7.05,4.93],"floor_y":[49.4,52.0],"doors":[[0.0,5.1],[-6.79,5.1]],"dist_m":117.7},
+  {"id":"1S1E01DA-10500-B2","address":"1820 SE 38TH AVE","use":"Single Family Residential","stories":1,"year":1911,"hero":false,"template":"detached_adu_studio","gx":-89.2,"gz":77.0,"lu":6.3,"lv":4.1,"yaw":3.129,"fit_rect":[-2.52,-1.64,2.52,1.64],"walk_rect":[-2.97,-1.99,3.02,1.89],"floor_y":[48.942],"doors":[[0.0,2.05],[0.05,2.02]],"dist_m":117.8},
+  {"id":"1S1E01DA-11500-B1","address":"1604 SE 38TH AVE","use":"Single Family Residential","stories":1,"year":1906,"hero":false,"template":"detached_adu_studio","gx":-94.7,"gz":-74.5,"lu":6.3,"lv":4.7,"yaw":-0.005,"fit_rect":[-2.52,-1.88,2.52,1.88],"walk_rect":[-2.97,-2.18,2.92,2.23],"floor_y":[49.625],"doors":[[0.0,2.35],[-0.0,2.36]],"dist_m":120.5},
+  {"id":"1S1E01DA-10700-B2","address":"1804 SE 38TH AVE","use":"Single Family Residential","stories":1,"year":1922,"hero":false,"template":"craftsman_bungalow_1story","gx":-106.9,"gz":55.8,"lu":16.8,"lv":9.3,"yaw":0.004,"fit_rect":[-5.8,-3.41,6.72,3.72],"walk_rect":[-6.25,-3.76,8.12,4.52],"floor_y":[48.854],"doors":[[0.0,4.65],[-3.96,4.65]],"dist_m":120.6},
+  {"id":"1S1E01DA-3500-B1","address":"1804 SE 40TH AVE","use":"Single Family Residential","stories":1,"year":1908,"hero":false,"template":"craftsman_bungalow_1story","gx":104.1,"gz":61.1,"lu":15.4,"lv":8.5,"yaw":3.131,"fit_rect":[-6.16,-3.4,6.16,3.09],"walk_rect":[-7.46,-3.7,7.46,3.49],"floor_y":[49.667],"doors":[[0.0,4.25],[-3.67,4.23]],"dist_m":120.7},
+  {"id":"1S1E01DA-3700-B1","address":"1714 SE 40TH AVE","use":"Single Family Residential","stories":1,"year":2004,"hero":false,"template":"detached_adu_studio","gx":120.4,"gz":16.6,"lu":7.5,"lv":6.0,"yaw":1.566,"fit_rect":[-3.0,-2.4,3.0,2.4],"walk_rect":[-3.65,-2.85,3.6,2.85],"floor_y":[49.783],"doors":[[0.0,3.0],[-0.02,2.98]],"dist_m":121.5},
+  {"id":"1S1E01DA-5004-B1","address":"1527 SE 40TH AVE","use":"Single Family Residential","stories":2,"year":1923,"hero":false,"template":"portland_foursquare_2story","gx":64.6,"gz":-103.4,"lu":14.5,"lv":10.7,"yaw":3.137,"fit_rect":[-4.58,-4.28,5.8,4.28],"walk_rect":[-4.93,-5.08,6.7,5.18],"floor_y":[49.615,52.215],"doors":[[0.0,5.35],[-2.03,5.3]],"dist_m":121.9},
+  {"id":"1S1E01DA-11400-B1","address":"1614 SE 38TH AVE","use":"Single Family Residential","stories":1,"year":1929,"hero":false,"template":"craftsman_bungalow_1story","gx":-105.8,"gz":-63.1,"lu":16.2,"lv":11.8,"yaw":3.137,"fit_rect":[-4.67,-4.72,5.58,4.72],"walk_rect":[-4.97,-5.72,6.03,5.77],"floor_y":[49.626],"doors":[[0.0,5.9],[-2.3,5.9]],"dist_m":123.2},
+  {"id":"1S1E01DA-3701-B2","address":"1724 SE 40TH AVE, UN A","use":"Single Family Residential","stories":2,"year":2013,"hero":false,"template":"detached_adu_studio","gx":119.3,"gz":30.6,"lu":8.2,"lv":8.1,"yaw":-1.575,"fit_rect":[-3.28,-3.24,3.28,3.24],"walk_rect":[-3.68,-3.89,3.93,3.94],"floor_y":[49.828,52.644],"doors":[[0.0,4.05],[-0.02,4.07]],"dist_m":123.2},
+  {"id":"1S1E01DA-4200-B1","address":"1614 SE 40TH AVE","use":"Single Family Residential","stories":2,"year":1920,"hero":false,"template":"portland_foursquare_2story","gx":106.9,"gz":-62.7,"lu":16.9,"lv":9.3,"yaw":3.139,"fit_rect":[-6.76,-3.72,6.76,3.72],"walk_rect":[-8.31,-4.32,8.26,4.52],"floor_y":[49.375,51.975],"doors":[[0.0,4.65],[-6.37,4.67]],"dist_m":123.9},
+  {"id":"1S1E01DA-8700-B1","address":"1523 SE 39TH AVE","use":"Multi Family Residential","stories":2,"year":1907,"hero":false,"template":"multifamily_apartment","gx":-61.4,"gz":-108.4,"lu":17.7,"lv":10.9,"yaw":-0.005,"fit_rect":[-7.08,-4.36,7.08,4.36],"walk_rect":[-7.88,-4.66,7.68,5.26],"floor_y":[49.471,52.082],"doors":[[0.0,5.45],[-6.61,5.41]],"dist_m":124.6},
+  {"id":"1S1E01DA-3600-B2","address":"1734 SE 40TH AVE","use":"Single Family Residential","stories":1,"year":1908,"hero":false,"template":"detached_adu_studio","gx":119.9,"gz":41.4,"lu":7.8,"lv":7.1,"yaw":-0.005,"fit_rect":[-3.12,-2.84,3.12,2.84],"walk_rect":[-3.77,-3.44,3.67,3.34],"floor_y":[49.832],"doors":[[0.0,3.55],[-0.04,3.5]],"dist_m":126.8},
+  {"id":"1S1E01DA-10600-B2","address":"1812 SE 38TH AVE","use":"Single Family Residential","stories":1,"year":1924,"hero":false,"template":"craftsman_bungalow_1story","gx":-107.5,"gz":68.8,"lu":15.1,"lv":10.8,"yaw":-3.13,"fit_rect":[-6.04,-4.32,4.53,4.32],"walk_rect":[-7.39,-5.27,4.93,5.22],"floor_y":[48.768],"doors":[[0.0,5.4],[-5.46,5.34]],"dist_m":127.6},
+  {"id":"1S1E01DA-3400-B2","address":"1814 SE 40TH AVE","use":"Single Family Residential","stories":2,"year":1909,"hero":false,"template":"portland_foursquare_2story","gx":104.0,"gz":74.1,"lu":15.5,"lv":11.5,"yaw":3.137,"fit_rect":[-6.2,-4.6,6.2,4.6],"walk_rect":[-7.65,-5.65,7.55,5.6],"floor_y":[49.685,52.306],"doors":[[0.0,5.75],[-5.21,5.74]],"dist_m":127.7},
+  {"id":"1S1E01DA-10200-B1","address":"3827 SE STEPHENS ST","use":"Single Family Residential","stories":2,"year":1906,"hero":false,"template":"portland_foursquare_2story","gx":-75.4,"gz":103.7,"lu":14.7,"lv":9.2,"yaw":-1.585,"fit_rect":[-4.98,-3.68,4.98,3.68],"walk_rect":[-5.18,-3.88,5.38,4.53],"floor_y":[48.871,51.471],"doors":[[0.0,4.6],[-2.68,4.65]],"dist_m":128.2},
+  {"id":"1S1E01DA-4900-B1","address":"3942 SE HAWTHORNE BLVD","use":"Single Family Residential","stories":1,"year":1910,"hero":false,"template":"craftsman_bungalow_1story","gx":23.4,"gz":-126.6,"lu":16.8,"lv":12.3,"yaw":-1.565,"fit_rect":[-6.11,-4.92,6.72,4.92],"walk_rect":[-6.46,-5.17,7.37,5.17],"floor_y":[49.664],"doors":[[0.0,6.15],[-8.45,-3.43]],"dist_m":128.7},
+  {"id":"1S1E01DA-800-B1","address":"1633 SE 41ST AVE","use":"Single Family Residential","stories":1,"year":1911,"hero":false,"template":"detached_adu_studio","gx":128.4,"gz":-8.5,"lu":5.9,"lv":4.1,"yaw":-0.008,"fit_rect":[-2.36,-1.64,2.36,1.64],"walk_rect":[-2.81,-1.89,2.76,1.94],"floor_y":[49.54],"doors":[[0.0,2.05],[-0.03,2.09]],"dist_m":128.7},
+  {"id":"1S1E01DA-4100-B1","address":"1624 SE 40TH AVE","use":"Single Family Residential","stories":1,"year":1922,"hero":false,"template":"detached_adu_studio","gx":121.5,"gz":-42.7,"lu":10.3,"lv":6.5,"yaw":-1.574,"fit_rect":[-4.12,-2.6,4.12,2.6],"walk_rect":[-5.07,-3.1,4.97,3.15],"floor_y":[49.397],"doors":[[0.0,3.25],[-2.62,3.27]],"dist_m":128.8},
+  {"id":"1S1E01DA-1100-B2","address":"1721 SE 41ST AVE","use":"Single Family Residential","stories":1,"year":1912,"hero":false,"template":"detached_adu_studio","gx":128.3,"gz":16.4,"lu":7.8,"lv":5.6,"yaw":1.566,"fit_rect":[-3.12,-2.24,3.12,2.24],"walk_rect":[-3.82,-2.49,3.72,2.64],"floor_y":[49.844],"doors":[[0.0,2.8],[-3.96,0.0]],"dist_m":129.3},
+  {"id":"1S1E01DA-4300-B1","address":"1604 SE 40TH AVE","use":"Multi Family Residential","stories":2,"year":1904,"hero":false,"template":"multifamily_apartment","gx":106.1,"gz":-76.2,"lu":15.9,"lv":11.9,"yaw":3.137,"fit_rect":[-5.45,-4.76,6.36,4.76],"walk_rect":[-5.85,-5.81,7.81,5.76],"floor_y":[49.417,52.392],"doors":[[0.0,5.95],[-3.73,5.92]],"dist_m":130.6},
+  {"id":"1S1E01DA-6200-B1","address":"1844 SE 39TH AVE","use":"Commercial General","stories":1,"year":1963,"hero":false,"template":"neighborhood_storefront","gx":45.4,"gz":123.0,"lu":54.5,"lv":50.9,"yaw":-1.575,"fit_rect":[-21.8,-17.65,21.8,0.75],"walk_rect":[-24.8,-18.1,24.8,1.25],"floor_y":[49.305],"doors":[[0.0,25.45],[0.6,1.4]],"dist_m":131.1},
+  {"id":"1S1E01DA-700-B2","address":"1623 SE 41ST AVE","use":"Single Family Residential","stories":1,"year":1917,"hero":false,"template":"detached_adu_studio","gx":128.6,"gz":-27.0,"lu":7.0,"lv":6.5,"yaw":-3.13,"fit_rect":[-2.8,-2.6,2.8,2.6],"walk_rect":[-3.3,-3.0,3.3,3.15],"floor_y":[49.441],"doors":[[0.0,3.25],[-0.05,3.29]],"dist_m":131.4},
+  {"id":"1S1E01DA-10500-B1","address":"1820 SE 38TH AVE","use":"Single Family Residential","stories":1,"year":1911,"hero":false,"template":"craftsman_bungalow_1story","gx":-103.7,"gz":80.9,"lu":16.1,"lv":10.8,"yaw":0.007,"fit_rect":[-6.44,-4.01,4.91,4.32],"walk_rect":[-7.74,-4.41,5.21,5.27],"floor_y":[48.821],"doors":[[0.0,5.4],[-5.32,5.39]],"dist_m":131.5},
+  {"id":"1S1E01DA-4800-B1","address":"3950 SE HAWTHORNE BLVD","use":"Single Family Residential","stories":2,"year":1910,"hero":false,"template":"portland_foursquare_2story","gx":38.2,"gz":-126.1,"lu":14.2,"lv":11.0,"yaw":1.566,"fit_rect":[-5.68,-4.4,5.68,4.4],"walk_rect":[-6.88,-5.3,6.93,5.4],"floor_y":[49.833,53.507],"doors":[[0.0,5.5],[-4.72,5.53]],"dist_m":131.8},
+  {"id":"1S1E01DA-11500-B2","address":"1604 SE 38TH AVE","use":"Single Family Residential","stories":2,"year":1906,"hero":false,"template":"portland_foursquare_2story","gx":-106.6,"gz":-80.7,"lu":19.3,"lv":10.4,"yaw":3.135,"fit_rect":[-7.42,-4.16,7.72,4.16],"walk_rect":[-7.87,-4.96,9.47,5.11],"floor_y":[49.59,52.19],"doors":[[0.0,5.2],[-7.22,5.26]],"dist_m":133.7},
+  {"id":"1S1E01DA-1300-B2","address":"1735 SE 41ST AVE","use":"Single Family Residential","stories":1,"year":1911,"hero":false,"template":"detached_adu_studio","gx":128.8,"gz":39.4,"lu":7.5,"lv":6.6,"yaw":-1.585,"fit_rect":[-3.0,-2.64,3.0,2.64],"walk_rect":[-3.55,-3.09,3.5,3.19],"floor_y":[49.913],"doors":[[0.0,3.3],[0.02,3.31]],"dist_m":134.7},
+  {"id":"1S1E01DA-10300-B1","address":"3819 SE STEPHENS ST","use":"Single Family Residential","stories":1,"year":1911,"hero":false,"template":"craftsman_bungalow_1story","gx":-88.0,"gz":104.0,"lu":19.4,"lv":8.2,"yaw":1.562,"fit_rect":[-7.76,-3.28,7.76,3.28],"walk_rect":[-9.36,-3.88,8.01,4.03],"floor_y":[48.81],"doors":[[0.0,4.1],[-7.27,4.16]],"dist_m":136.2},
+  {"id":"1S1E01DA-8500-B1","address":"3902 WI/ SE HAWTHORNE BLVD","use":"Single Family Residential","stories":1,"year":1985,"hero":false,"template":"midcentury_ranch","gx":-14.9,"gz":-137.0,"lu":20.4,"lv":19.8,"yaw":-1.575,"fit_rect":[-8.16,-4.26,8.16,7.92],"walk_rect":[-8.91,-4.61,10.06,9.72],"floor_y":[49.522],"doors":[[0.0,9.9],[-7.59,9.87]],"dist_m":137.8},
+  {"id":"1S1E01DA-4400-B1","address":"1534 SE 40TH AVE","use":"Single Family Residential","stories":1,"year":1923,"hero":false,"template":"craftsman_bungalow_1story","gx":105.1,"gz":-92.9,"lu":15.4,"lv":13.0,"yaw":3.141,"fit_rect":[-4.06,-5.2,4.66,5.2],"walk_rect":[-4.51,-6.3,5.11,6.35],"floor_y":[49.718],"doors":[[0.0,6.5],[-5.53,6.5]],"dist_m":140.3},
+  {"id":"1S1E01DA-11700-B2","address":"","use":"Unknown","stories":2,"year":null,"hero":false,"template":"detached_adu_studio","gx":-91.2,"gz":-107.2,"lu":8.2,"lv":7.6,"yaw":0.007,"fit_rect":[-3.28,-3.04,3.28,3.04],"walk_rect":[-3.78,-3.64,3.93,3.64],"floor_y":[49.63,52.23],"doors":[[0.0,3.8],[0.02,3.77]],"dist_m":140.7},
+  {"id":"1S1E01DA-10400-B2","address":"3807-3809 SE STEPHENS ST","use":"Single Family Residential","stories":1,"year":1908,"hero":false,"template":"detached_adu_studio","gx":-108.6,"gz":91.5,"lu":7.1,"lv":6.6,"yaw":3.137,"fit_rect":[-2.84,-2.64,2.84,2.64],"walk_rect":[-3.39,-3.09,3.49,3.14],"floor_y":[48.739],"doors":[[0.0,3.3],[0.04,3.3]],"dist_m":142.0},
+  {"id":"1S1E01DA-11600-B1","address":"1534 SE 38TH AVE","use":"Single Family Residential","stories":2,"year":1908,"hero":false,"template":"portland_foursquare_2story","gx":-107.1,"gz":-94.2,"lu":15.0,"lv":9.1,"yaw":3.137,"fit_rect":[-6.0,-3.64,6.0,3.64],"walk_rect":[-7.35,-4.39,7.25,4.44],"floor_y":[49.618,52.674],"doors":[[0.0,4.55],[-5.03,4.6]],"dist_m":142.6},
+  {"id":"1S1E01DA-900-B1","address":"1705 SE 41ST AVE","use":"Single Family Residential","stories":2,"year":1911,"hero":false,"template":"portland_foursquare_2story","gx":143.1,"gz":-1.1,"lu":18.0,"lv":9.9,"yaw":-3.137,"fit_rect":[-7.2,-3.96,7.2,3.96],"walk_rect":[-8.85,-4.81,7.65,4.81],"floor_y":[49.572,52.172],"doors":[[0.0,4.95],[-6.91,4.95]],"dist_m":143.1},
+  {"id":"1S1E01DA-800-B2","address":"1633 SE 41ST AVE","use":"Single Family Residential","stories":1,"year":1911,"hero":false,"template":"craftsman_bungalow_1story","gx":142.9,"gz":-12.8,"lu":17.6,"lv":9.7,"yaw":-0.001,"fit_rect":[-6.43,-3.88,6.43,3.88],"walk_rect":[-6.73,-4.58,6.93,4.73],"floor_y":[49.44],"doors":[[0.0,4.85],[-4.35,4.89]],"dist_m":143.5},
+  {"id":"1S1E01DA-1000-B1","address":"1711 SE 41ST AVE","use":"Single Family Residential","stories":1,"year":1910,"hero":false,"template":"craftsman_bungalow_1story","gx":143.5,"gz":10.1,"lu":16.9,"lv":10.0,"yaw":-0.005,"fit_rect":[-6.76,-4.0,6.76,4.0],"walk_rect":[-8.26,-4.9,8.31,4.8],"floor_y":[49.679],"doors":[[0.0,5.0],[-6.28,4.96]],"dist_m":143.9},
+  {"id":"1S1E01DA-3300-B2","address":"1828 SE 40TH AVE","use":"Single Family Residential","stories":2,"year":1915,"hero":false,"template":"portland_foursquare_2story","gx":107.3,"gz":96.7,"lu":16.6,"lv":9.8,"yaw":-0.007,"fit_rect":[-6.64,-3.92,6.04,3.92],"walk_rect":[-8.19,-4.67,6.54,4.72],"floor_y":[50.232,52.832],"doors":[[0.0,4.9],[-5.79,4.86]],"dist_m":144.4},
+  {"id":"1S1E01DA-8600-B1","address":"3862 SE HAWTHORNE BLVD","use":"Commercial General","stories":3,"year":1919,"hero":false,"template":"neighborhood_storefront","gx":-63.7,"gz":-130.1,"lu":28.9,"lv":27.9,"yaw":-0.005,"fit_rect":[-11.56,-11.16,11.56,11.16],"walk_rect":[-14.26,-12.76,13.56,13.76],"floor_y":[49.474,52.927,56.38],"doors":[[0.0,13.95],[-10.83,13.94]],"dist_m":144.9},
+  {"id":"1S1E01DA-1100-B1","address":"1721 SE 41ST AVE","use":"Single Family Residential","stories":1,"year":1912,"hero":false,"template":"craftsman_bungalow_1story","gx":144.0,"gz":21.9,"lu":15.8,"lv":9.5,"yaw":-0.01,"fit_rect":[-6.32,-3.8,5.12,3.8],"walk_rect":[-7.72,-4.6,5.47,4.6],"floor_y":[49.789],"doors":[[0.0,4.75],[-5.24,4.74]],"dist_m":145.7},
+  {"id":"1S1E01DA-700-B1","address":"1623 SE 41ST AVE","use":"Single Family Residential","stories":2,"year":1917,"hero":false,"template":"portland_foursquare_2story","gx":143.9,"gz":-24.9,"lu":16.0,"lv":10.0,"yaw":3.113,"fit_rect":[-6.4,-4.0,4.88,4.0],"walk_rect":[-7.8,-4.8,5.18,4.25],"floor_y":[49.342,51.942],"doors":[[0.0,5.0],[-5.63,4.41]],"dist_m":146.0},
+  {"id":"1S1E01DA-600-B1","address":"1615 SE 41ST AVE","use":"Single Family Residential","stories":1,"year":1954,"hero":false,"template":"craftsman_bungalow_1story","gx":141.5,"gz":-37.8,"lu":15.7,"lv":9.0,"yaw":-0.005,"fit_rect":[-5.67,-3.6,5.67,3.6],"walk_rect":[-6.12,-4.25,5.97,4.4],"floor_y":[49.289],"doors":[[0.0,4.5],[-3.91,4.53]],"dist_m":146.5},
+  {"id":"1S1E01DA-14300-B1","address":"1705 SE 38TH AVE","use":"Single Family Residential","stories":2,"year":1908,"hero":false,"template":"portland_foursquare_2story","gx":-146.4,"gz":-7.6,"lu":13.0,"lv":9.1,"yaw":-0.005,"fit_rect":[-5.2,-3.64,5.2,3.64],"walk_rect":[-6.3,-4.44,6.3,4.39],"floor_y":[48.935,51.95],"doors":[[0.0,4.55],[-4.35,4.55]],"dist_m":146.6},
+  {"id":"1S1E01DA-4300-B2","address":"1604 SE 40TH AVE","use":"Single Family Residential","stories":1,"year":1904,"hero":false,"template":"detached_adu_studio","gx":121.4,"gz":-82.1,"lu":6.6,"lv":6.3,"yaw":3.137,"fit_rect":[-2.64,-2.52,2.64,2.52],"walk_rect":[-3.19,-2.97,3.14,3.07],"floor_y":[49.426],"doors":[[0.0,3.15],[-0.02,3.2]],"dist_m":146.6},
+  {"id":"1S1E01DA-4500-B1","address":"1526 SE 40TH AVE","use":"Single Family Residential","stories":1,"year":1904,"hero":false,"template":"craftsman_bungalow_1story","gx":102.3,"gz":-105.6,"lu":14.8,"lv":8.3,"yaw":3.131,"fit_rect":[-5.92,-3.32,5.92,3.32],"walk_rect":[-7.22,-3.87,7.27,4.02],"floor_y":[49.748],"doors":[[0.0,4.15],[-4.9,4.17]],"dist_m":147.0},
+  {"id":"1S1E01DA-1200-B1","address":"1727 SE 41ST AVE","use":"Single Family Residential","stories":1,"year":1911,"hero":false,"template":"craftsman_bungalow_1story","gx":143.3,"gz":33.3,"lu":17.3,"lv":9.5,"yaw":-3.13,"fit_rect":[-6.92,-3.8,6.62,3.8],"walk_rect":[-8.37,-4.45,7.07,4.6],"floor_y":[49.839],"doors":[[0.0,4.75],[-6.49,4.74]],"dist_m":147.1},
+  {"id":"1S1E01DA-14400-B1","address":"1711 SE 38TH AVE","use":"Single Family Residential","stories":2,"year":1908,"hero":false,"template":"portland_foursquare_2story","gx":-147.8,"gz":5.0,"lu":15.7,"lv":11.1,"yaw":-0.005,"fit_rect":[-4.44,-2.91,6.28,4.44],"walk_rect":[-4.74,-3.36,7.68,5.44],"floor_y":[48.966,51.581],"doors":[[0.0,5.55],[-5.2,5.57]],"dist_m":147.9},
+  {"id":"1S1E01DA-4700-B1","address":"3962-3966 SE HAWTHORNE BLVD","use":"Single Family Residential","stories":1,"year":2002,"hero":false,"template":"midcentury_ranch","gx":61.5,"gz":-134.9,"lu":30.6,"lv":22.4,"yaw":-0.005,"fit_rect":[-12.24,-8.96,12.24,8.96],"walk_rect":[-15.19,-11.06,15.09,11.06],"floor_y":[49.79],"doors":[[0.0,11.2],[-11.5,11.23]],"dist_m":148.3},
+  {"id":"1S1E01DA-10400-B1","address":"3807-3809 SE STEPHENS ST","use":"Multi Family Residential","stories":2,"year":1908,"hero":false,"template":"multifamily_apartment","gx":-105.7,"gz":105.1,"lu":14.6,"lv":14.0,"yaw":3.138,"fit_rect":[-5.84,-5.6,5.84,5.6],"walk_rect":[-7.09,-6.85,7.19,6.9],"floor_y":[48.639,51.239],"doors":[[0.0,7.0],[-4.83,7.05]],"dist_m":149.1},
+  {"id":"1S1E01DA-15900-B2","address":"1719 SE 38TH AVE","use":"Single Family Residential","stories":2,"year":1927,"hero":false,"template":"portland_foursquare_2story","gx":-148.0,"gz":17.7,"lu":14.0,"lv":10.1,"yaw":3.129,"fit_rect":[-4.99,-3.42,5.6,4.04],"walk_rect":[-5.29,-3.77,5.95,4.94],"floor_y":[48.927,51.733],"doors":[[0.0,5.05],[-2.34,5.08]],"dist_m":149.1},
+  {"id":"1S1E01DA-300-B1","address":"","use":"Single Family Residential","stories":1,"year":null,"hero":false,"template":"detached_adu_studio","gx":128.6,"gz":-78.0,"lu":8.6,"lv":6.9,"yaw":-1.575,"fit_rect":[-3.44,-2.76,3.44,2.76],"walk_rect":[-4.14,-3.31,4.14,3.31],"floor_y":[49.283],"doors":[[0.0,3.45],[-2.16,3.48]],"dist_m":150.4},
+  {"id":"1S1E01DA-1300-B1","address":"1735 SE 41ST AVE","use":"Single Family Residential","stories":1,"year":1911,"hero":false,"template":"craftsman_bungalow_1story","gx":143.8,"gz":44.8,"lu":15.5,"lv":9.6,"yaw":-0.006,"fit_rect":[-6.2,-3.84,5.29,3.84],"walk_rect":[-7.65,-4.64,5.59,4.59],"floor_y":[49.827],"doors":[[0.0,4.8],[-5.2,4.75]],"dist_m":150.6},
+  {"id":"1S1E01DA-500-B1","address":"1607 SE 41ST AVE","use":"Single Family Residential","stories":1,"year":1947,"hero":false,"template":"detached_adu_studio","gx":142.4,"gz":-50.6,"lu":13.6,"lv":14.0,"yaw":0.002,"fit_rect":[-2.42,-3.48,5.14,5.6],"walk_rect":[-2.72,-3.73,5.44,6.9],"floor_y":[49.302],"doors":[[0.0,7.0],[-0.79,7.03]],"dist_m":151.1},
+  {"id":"1S1E01DA-16000-B1","address":"1729 SE 38TH AVE","use":"Single Family Residential","stories":2,"year":1923,"hero":false,"template":"portland_foursquare_2story","gx":-148.6,"gz":30.3,"lu":16.8,"lv":9.8,"yaw":-0.005,"fit_rect":[-6.72,-3.92,6.72,3.92],"walk_rect":[-6.97,-4.67,8.22,4.77],"floor_y":[48.778,51.378],"doors":[[0.0,4.9],[-5.58,4.89]],"dist_m":151.7},
+  {"id":"1S1E01DA-400-B2","address":"1601 SE 41ST AVE","use":"Single Family Residential","stories":1,"year":1947,"hero":false,"template":"detached_adu_studio","gx":135.0,"gz":-70.1,"lu":6.7,"lv":4.2,"yaw":-3.137,"fit_rect":[-2.68,-1.68,2.68,1.68],"walk_rect":[-3.08,-1.98,3.23,1.93],"floor_y":[49.21],"doors":[[0.0,2.1],[0.04,2.1]],"dist_m":152.1},
+  {"id":"1S1E01DA-14200-B1","address":"1627 SE 38TH AVE","use":"Single Family Residential","stories":2,"year":1911,"hero":false,"template":"portland_foursquare_2story","gx":-146.8,"gz":-43.3,"lu":12.7,"lv":12.1,"yaw":1.567,"fit_rect":[-5.08,-4.23,5.08,4.84],"walk_rect":[-6.18,-4.68,6.13,5.89],"floor_y":[49.425,52.165],"doors":[[0.0,6.05],[-4.22,6.05]],"dist_m":153.1},
+  {"id":"1S1E01DA-11700-B1","address":"1524 SE 38TH AVE","use":"Single Family Residential","stories":2,"year":1907,"hero":false,"template":"portland_foursquare_2story","gx":-107.2,"gz":-109.7,"lu":15.2,"lv":8.8,"yaw":-0.005,"fit_rect":[-6.08,-3.52,6.08,3.52],"walk_rect":[-7.43,-4.27,7.38,4.22],"floor_y":[49.537,52.708],"doors":[[0.0,4.4],[-5.1,4.38]],"dist_m":153.4},
+  {"id":"1S1E01DA-19500-B1","address":"1905-1907 SE 39TH AVE","use":"Multi Family Residential","stories":3,"year":1906,"hero":false,"template":"multifamily_apartment","gx":-55.0,"gz":144.0,"lu":18.1,"lv":14.1,"yaw":-0.011,"fit_rect":[-7.24,-4.12,7.24,5.64],"walk_rect":[-8.79,-4.52,8.89,6.99],"floor_y":[48.65,51.25,53.85],"doors":[[0.0,7.05],[-6.7,7.12]],"dist_m":154.1},
+  {"id":"1S1E01DA-1400-B1","address":"1803 SE 41ST AVE","use":"Single Family Residential","stories":1,"year":1911,"hero":false,"template":"craftsman_bungalow_1story","gx":143.6,"gz":56.0,"lu":16.7,"lv":8.9,"yaw":3.135,"fit_rect":[-6.68,-3.56,6.68,3.56],"walk_rect":[-7.73,-4.26,8.18,4.31],"floor_y":[49.857],"doors":[[0.0,4.45],[-5.55,4.44]],"dist_m":154.1},
+  {"id":"1S1E01DA-14200-B2","address":"1627 SE 38TH AVE","use":"Single Family Residential","stories":1,"year":1911,"hero":false,"template":"detached_adu_studio","gx":-147.1,"gz":-52.8,"lu":8.6,"lv":6.0,"yaw":-0.005,"fit_rect":[-3.44,-2.4,3.44,2.4],"walk_rect":[-4.14,-2.75,4.04,2.85],"floor_y":[49.492],"doors":[[0.0,3.0],[-2.14,2.99]],"dist_m":156.3},
+  {"id":"1S1E01DA-19500-B2","address":"","use":"Single Family Residential","stories":2,"year":null,"hero":false,"template":"detached_adu_studio","gx":-66.6,"gz":142.4,"lu":10.8,"lv":5.1,"yaw":1.571,"fit_rect":[-4.32,-2.04,4.32,2.04],"walk_rect":[-5.17,-2.44,5.27,2.39],"floor_y":[48.572,51.388],"doors":[[0.0,2.55],[-2.65,2.53]],"dist_m":157.2},
+  {"id":"1S1E01DA-1500-B1","address":"1809 SE 41ST AVE","use":"Single Family Residential","stories":1,"year":1911,"hero":false,"template":"craftsman_bungalow_1story","gx":143.5,"gz":66.3,"lu":16.1,"lv":8.9,"yaw":3.134,"fit_rect":[-6.44,-3.56,6.44,3.56],"walk_rect":[-7.89,-4.16,7.89,4.36],"floor_y":[49.952],"doors":[[0.0,4.45],[-5.35,4.51]],"dist_m":158.1},
+  {"id":"1S1E01DA-400-B1","address":"1601 SE 41ST AVE","use":"Single Family Residential","stories":1,"year":1947,"hero":false,"template":"craftsman_bungalow_1story","gx":144.9,"gz":-64.3,"lu":10.7,"lv":8.4,"yaw":-1.589,"fit_rect":[-4.28,-3.36,4.28,3.36],"walk_rect":[-5.18,-3.91,4.98,4.11],"floor_y":[49.204],"doors":[[0.0,4.2],[-2.66,4.25]],"dist_m":158.5},
+  {"id":"1S1E01DA-3300-B1","address":"1828 SE 40TH AVE","use":"Single Family Residential","stories":1,"year":1915,"hero":false,"template":"detached_adu_studio","gx":121.8,"gz":101.4,"lu":5.6,"lv":5.4,"yaw":-1.575,"fit_rect":[-2.24,-2.16,2.24,2.16],"walk_rect":[-2.64,-2.56,2.59,2.61],"floor_y":[50.782],"doors":[[0.0,2.7],[-0.03,2.74]],"dist_m":158.5},
+  {"id":"1S1E01DA-14100-B1","address":"1615 SE 38TH AVE","use":"Single Family Residential","stories":2,"year":1909,"hero":false,"template":"portland_foursquare_2story","gx":-148.2,"gz":-62.0,"lu":13.1,"lv":8.3,"yaw":-0.005,"fit_rect":[-5.24,-3.32,5.24,3.32],"walk_rect":[-6.34,-3.97,6.44,4.02],"floor_y":[49.479,52.674],"doors":[[0.0,4.15],[-4.31,4.16]],"dist_m":160.6},
+  {"id":"1S1E01DA-6900-B1","address":"1914 SE 39TH AVE","use":"Single Family Residential","stories":1,"year":1923,"hero":false,"template":"craftsman_bungalow_1story","gx":-7.6,"gz":160.4,"lu":16.1,"lv":12.7,"yaw":-3.134,"fit_rect":[-6.13,-5.08,5.21,5.08],"walk_rect":[-6.43,-5.58,5.61,6.28],"floor_y":[48.798],"doors":[[0.0,6.35],[-3.57,6.42]],"dist_m":160.6},
+  {"id":"1S1E01DA-16100-B2","address":"1809 SE 38TH AVE","use":"Single Family Residential","stories":2,"year":1912,"hero":false,"template":"portland_foursquare_2story","gx":-148.0,"gz":63.7,"lu":12.3,"lv":11.2,"yaw":-0.005,"fit_rect":[-4.92,-4.48,4.92,4.48],"walk_rect":[-5.92,-5.53,6.02,5.43],"floor_y":[48.666,52.121],"doors":[[0.0,5.6],[-3.01,5.57]],"dist_m":161.1},
+  {"id":"1S1E01DA-14500-B1","address":"3762 SE MARKET ST","use":"Single Family Residential","stories":2,"year":1910,"hero":false,"template":"portland_foursquare_2story","gx":-161.2,"gz":-4.3,"lu":12.2,"lv":9.8,"yaw":-1.575,"fit_rect":[-4.88,-3.62,3.66,3.92],"walk_rect":[-5.83,-3.97,4.01,4.77],"floor_y":[49.031,52.062],"doors":[[0.0,4.9],[-3.02,4.92]],"dist_m":161.3},
+  {"id":"1S1E01DA-1600-B1","address":"1815 SE 41ST AVE","use":"Single Family Residential","stories":2,"year":1911,"hero":false,"template":"portland_foursquare_2story","gx":143.1,"gz":75.9,"lu":16.8,"lv":9.0,"yaw":-0.036,"fit_rect":[-5.8,-3.6,5.8,3.6],"walk_rect":[-6.1,-4.3,6.15,4.4],"floor_y":[50.14,52.74],"doors":[[0.0,4.5],[-5.16,4.53]],"dist_m":162.0},
+  {"id":"1S1E01DA-4500-B2","address":"","use":"Unknown","stories":2,"year":null,"hero":false,"template":"detached_adu_studio","gx":118.3,"gz":-112.4,"lu":10.2,"lv":5.9,"yaw":3.139,"fit_rect":[-4.08,-0.79,4.08,2.36],"walk_rect":[-4.93,-1.04,5.03,2.81],"floor_y":[49.726,52.326],"doors":[[0.0,2.95],[-2.52,2.97]],"dist_m":163.2},
+  {"id":"1S1E01DA-3200-B2","address":"1848 SE 40TH AVE","use":"Single Family Residential","stories":1,"year":1920,"hero":false,"template":"detached_adu_studio","gx":121.2,"gz":109.8,"lu":7.8,"lv":7.5,"yaw":1.552,"fit_rect":[-3.12,-3.0,3.12,3.0],"walk_rect":[-3.67,-3.5,3.67,3.6],"floor_y":[50.762],"doors":[[0.0,3.75],[0.03,3.74]],"dist_m":163.5},
+  {"id":"1S1E01DA-3200-B1","address":"1848 SE 40TH AVE","use":"Single Family Residential","stories":2,"year":1920,"hero":false,"template":"portland_foursquare_2story","gx":107.0,"gz":123.7,"lu":16.2,"lv":8.8,"yaw":-0.005,"fit_rect":[-6.48,-3.52,6.48,3.52],"walk_rect":[-7.83,-4.22,7.98,4.32],"floor_y":[50.15,52.75],"doors":[[0.0,4.4],[-5.37,4.45]],"dist_m":163.6},
+  {"id":"1S1E01DA-15900-B1","address":"1719 SE 38TH AVE","use":"Single Family Residential","stories":1,"year":1927,"hero":false,"template":"detached_adu_studio","gx":-163.7,"gz":22.3,"lu":5.9,"lv":4.0,"yaw":-0.005,"fit_rect":[-2.36,-1.6,2.36,1.6],"walk_rect":[-2.71,-1.9,2.81,1.85],"floor_y":[48.857],"doors":[[0.0,2.0],[0.04,1.98]],"dist_m":165.2},
+  {"id":"1S1E01DA-16200-B2","address":"1817 SE 38TH AVE","use":"Single Family Residential","stories":1,"year":1923,"hero":false,"template":"craftsman_bungalow_1story","gx":-146.4,"gz":77.2,"lu":14.4,"lv":12.0,"yaw":-3.136,"fit_rect":[-4.55,-4.8,5.46,4.8],"walk_rect":[-4.95,-5.7,5.76,5.85],"floor_y":[48.731],"doors":[[0.0,6.0],[-2.09,5.98]],"dist_m":165.5},
+  {"id":"1S1E01DA-19400-B1","address":"3826 SE STEPHENS ST","use":"Single Family Residential","stories":1,"year":1908,"hero":false,"template":"craftsman_bungalow_1story","gx":-74.5,"gz":148.3,"lu":18.6,"lv":8.6,"yaw":-1.562,"fit_rect":[-7.44,-3.44,6.23,3.44],"walk_rect":[-9.14,-4.09,6.63,4.19],"floor_y":[48.583],"doors":[[0.0,4.3],[-6.58,4.34]],"dist_m":166.0},
+  {"id":"1S1E01DA-1700-B1","address":"1823 SE 41ST AVE","use":"Single Family Residential","stories":1,"year":1911,"hero":false,"template":"craftsman_bungalow_1story","gx":142.8,"gz":85.3,"lu":17.3,"lv":8.4,"yaw":-0.004,"fit_rect":[-6.92,-3.36,6.02,3.36],"walk_rect":[-8.42,-4.01,6.32,4.06],"floor_y":[50.133],"doors":[[0.0,4.2],[-6.08,4.22]],"dist_m":166.3},
+  {"id":"1S1E01DA-14000-B1","address":"3763 SE MARKET ST","use":"Single Family Residential","stories":1,"year":1910,"hero":false,"template":"craftsman_bungalow_1story","gx":-160.9,"gz":-42.4,"lu":14.4,"lv":11.8,"yaw":1.566,"fit_rect":[-5.76,-3.81,5.76,4.72],"walk_rect":[-7.06,-4.06,7.11,5.72],"floor_y":[49.452],"doors":[[0.0,5.9],[-7.18,-3.0]],"dist_m":166.4},
+  {"id":"1S1E01DA-19600-B1","address":"1915 SE 39TH AVE","use":"Single Family Residential","stories":2,"year":1909,"hero":false,"template":"portland_foursquare_2story","gx":-51.4,"gz":160.6,"lu":13.0,"lv":8.6,"yaw":-0.005,"fit_rect":[-5.2,-3.44,5.2,3.44],"walk_rect":[-6.25,-4.19,6.3,4.14],"floor_y":[48.66,52.235],"doors":[[0.0,4.3],[-4.33,4.29]],"dist_m":168.6},
+  {"id":"1S1E01DA-6800-B2","address":"1924 SE 39TH AVE","use":"Single Family Residential","stories":1,"year":1926,"hero":false,"template":"detached_adu_studio","gx":7.4,"gz":169.3,"lu":6.1,"lv":6.1,"yaw":1.566,"fit_rect":[-2.44,-2.44,2.44,2.44],"walk_rect":[-2.94,-2.84,2.79,2.94],"floor_y":[48.923],"doors":[[0.0,3.05],[-0.03,3.07]],"dist_m":169.5},
+  {"id":"1S1E01DA-14600-B1","address":"3754 SE MARKET ST","use":"Single Family Residential","stories":1,"year":1908,"hero":false,"template":"detached_adu_studio","gx":-169.7,"gz":6.5,"lu":6.7,"lv":5.6,"yaw":-1.585,"fit_rect":[-2.68,-2.24,2.68,2.24],"walk_rect":[-3.13,-2.54,3.18,2.64],"floor_y":[48.993],"doors":[[0.0,2.8],[0.06,2.77]],"dist_m":169.8},
+  {"id":"1S1E01DA-19300-B1","address":"3820 SE STEPHENS ST","use":"Single Family Residential","stories":1,"year":1908,"hero":false,"template":"craftsman_bungalow_1story","gx":-86.9,"gz":147.0,"lu":16.7,"lv":9.4,"yaw":1.572,"fit_rect":[-6.68,-3.76,6.68,3.76],"walk_rect":[-8.23,-4.16,7.78,4.26],"floor_y":[48.507],"doors":[[0.0,4.7],[-5.93,4.7]],"dist_m":170.8},
+  {"id":"1S1E01DA-1800-B1","address":"1829 SE 41ST AVE","use":"Single Family Residential","stories":2,"year":1912,"hero":false,"template":"portland_foursquare_2story","gx":141.8,"gz":95.7,"lu":17.0,"lv":9.2,"yaw":3.137,"fit_rect":[-6.8,-3.68,6.8,3.68],"walk_rect":[-8.3,-4.48,8.35,4.48],"floor_y":[50.466,53.066],"doors":[[0.0,4.6],[-6.35,4.64]],"dist_m":171.1},
+  {"id":"1S1E01DA-17900-B1","address":"1827 SE 38TH AVE","use":"Single Family Residential","stories":2,"year":1904,"hero":false,"template":"portland_foursquare_2story","gx":-144.8,"gz":91.8,"lu":11.9,"lv":8.3,"yaw":3.137,"fit_rect":[-4.76,-3.32,4.76,3.32],"walk_rect":[-5.81,-4.02,5.81,4.02],"floor_y":[48.661,51.39],"doors":[[0.0,4.15],[-3.0,4.16]],"dist_m":171.4},
+  {"id":"1S1E01DA-6600-B2","address":"3929 SE HARRISON ST","use":"Single Family Residential","stories":1,"year":1924,"hero":false,"template":"detached_adu_studio","gx":12.9,"gz":171.5,"lu":7.1,"lv":4.5,"yaw":-1.566,"fit_rect":[-2.84,-1.8,2.84,1.8],"walk_rect":[-3.34,-2.05,3.39,2.1],"floor_y":[48.956],"doors":[[0.0,2.25],[0.01,2.27]],"dist_m":172.0},
+  {"id":"1S1E01DA-3100-B1","address":"1902 SE 40TH AVE","use":"Single Family Residential","stories":1,"year":1915,"hero":false,"template":"craftsman_bungalow_1story","gx":106.0,"gz":136.4,"lu":15.2,"lv":9.8,"yaw":-0.036,"fit_rect":[-5.17,-3.92,6.08,3.92],"walk_rect":[-5.72,-4.47,7.48,4.82],"floor_y":[50.073],"doors":[[0.0,4.9],[-3.62,4.95]],"dist_m":172.7},
+  {"id":"1S1E01DA-200-B1","address":"1525 SE 41ST AVE","use":"Multi Family Residential","stories":2,"year":1949,"hero":false,"template":"multifamily_apartment","gx":145.1,"gz":-94.4,"lu":36.3,"lv":18.0,"yaw":1.567,"fit_rect":[-13.61,-7.2,13.61,0.3],"walk_rect":[-14.06,-7.6,13.91,0.8],"floor_y":[49.369,52.484],"doors":[[0.0,9.0],[-2.8,2.09]],"dist_m":173.1},
+  {"id":"1S1E01DA-6800-B1","address":"1924 SE 39TH AVE","use":"Single Family Residential","stories":2,"year":1926,"hero":false,"template":"portland_foursquare_2story","gx":-5.5,"gz":174.0,"lu":20.1,"lv":10.0,"yaw":3.133,"fit_rect":[-5.92,-4.0,7.43,4.0],"walk_rect":[-6.22,-4.45,7.83,4.8],"floor_y":[48.752,51.352],"doors":[[0.0,5.0],[-3.95,4.96]],"dist_m":174.1},
+  {"id":"1S1E01DA-14600-B3","address":"3754 SE MARKET ST","use":"Single Family Residential","stories":2,"year":1908,"hero":false,"template":"portland_foursquare_2story","gx":-176.1,"gz":-5.0,"lu":17.0,"lv":9.7,"yaw":-1.6,"fit_rect":[-5.59,-3.88,6.8,3.88],"walk_rect":[-5.84,-4.13,7.15,4.68],"floor_y":[48.969,51.569],"doors":[[0.0,4.85],[-3.94,4.82]],"dist_m":176.2},
+  {"id":"1S1E01DA-11800-B1","address":"3832 WI/ SE HAWTHORNE BLVD","use":"Single Family Residential","stories":1,"year":null,"hero":false,"template":"craftsman_bungalow_1story","gx":-106.7,"gz":-140.3,"lu":17.1,"lv":14.6,"yaw":3.128,"fit_rect":[-6.84,-5.84,6.84,5.84],"walk_rect":[-8.29,-7.09,8.29,7.09],"floor_y":[49.396],"doors":[[0.0,7.3],[-6.32,7.25]],"dist_m":176.3},
+  {"id":"1S1E01DA-16100-B1","address":"1809 SE 38TH AVE","use":"Single Family Residential","stories":1,"year":1912,"hero":false,"template":"detached_adu_studio","gx":-163.2,"gz":67.4,"lu":6.8,"lv":6.0,"yaw":-1.573,"fit_rect":[-2.72,-2.4,0.6,2.4],"walk_rect":[-3.17,-2.8,1.0,2.9],"floor_y":[48.719],"doors":[[0.0,3.0],[0.05,3.05]],"dist_m":176.6},
+  {"id":"1S1E01DA-15800-B1","address":"3753 SE MILL ST","use":"Single Family Residential","stories":1,"year":1908,"hero":false,"template":"craftsman_bungalow_1story","gx":-176.2,"gz":25.8,"lu":13.0,"lv":10.9,"yaw":-1.576,"fit_rect":[-5.2,-4.36,5.2,4.36],"walk_rect":[-6.3,-4.71,6.35,5.26],"floor_y":[48.67],"doors":[[0.0,5.45],[-4.32,5.4]],"dist_m":178.1},
+  {"id":"1S1E01DA-19200-B1","address":"3810 SE STEPHENS ST","use":"Single Family Residential","stories":1,"year":1909,"hero":false,"template":"craftsman_bungalow_1story","gx":-99.1,"gz":148.4,"lu":19.3,"lv":8.8,"yaw":1.567,"fit_rect":[-7.72,-3.21,7.11,3.52],"walk_rect":[-9.42,-3.56,7.56,4.27],"floor_y":[48.507],"doors":[[0.0,4.4],[-6.24,4.43]],"dist_m":178.4},
+  {"id":"1S1E01DA-1900-B1","address":"1837 SE 41ST AVE","use":"Single Family Residential","stories":2,"year":1911,"hero":false,"template":"portland_foursquare_2story","gx":141.2,"gz":109.6,"lu":18.5,"lv":10.6,"yaw":-0.005,"fit_rect":[-7.4,-4.24,7.4,4.24],"walk_rect":[-9.05,-5.09,9.05,5.14],"floor_y":[50.629,53.229],"doors":[[0.0,5.3],[-6.89,5.3]],"dist_m":178.7},
+  {"id":"1S1E01DA-18000-B1","address":"3775 SE STEPHENS ST","use":"Single Family Residential","stories":2,"year":1911,"hero":false,"template":"portland_foursquare_2story","gx":-144.1,"gz":106.3,"lu":15.7,"lv":10.9,"yaw":1.57,"fit_rect":[-6.28,-4.36,3.52,4.36],"walk_rect":[-7.68,-4.86,3.82,5.26],"floor_y":[48.622,51.329],"doors":[[0.0,5.45],[-4.88,5.42]],"dist_m":179.1},
+  {"id":"1S1E01DA-19700-B1","address":"1921 SE 39TH AVE","use":"Single Family Residential","stories":2,"year":1909,"hero":false,"template":"portland_foursquare_2story","gx":-51.1,"gz":172.3,"lu":12.0,"lv":9.2,"yaw":3.133,"fit_rect":[-4.8,-3.68,4.8,3.68],"walk_rect":[-5.75,-4.43,5.8,4.43],"floor_y":[48.475,51.85],"doors":[[0.0,4.6],[-2.98,4.58]],"dist_m":179.7},
+  {"id":"1S1E01AD-24400-B1","address":"3945 SE HAWTHORNE BLVD","use":"Single Family Residential","stories":2,"year":1910,"hero":false,"template":"portland_foursquare_2story","gx":32.7,"gz":-176.8,"lu":13.7,"lv":10.7,"yaw":1.565,"fit_rect":[-5.48,-4.28,5.48,4.28],"walk_rect":[-6.68,-5.08,6.63,5.18],"floor_y":[49.891,53.564],"doors":[[0.0,5.35],[-4.52,5.35]],"dist_m":179.8},
+  {"id":"1S1E01DA-13900-B1","address":"3745 SE MARKET ST","use":"Single Family Residential","stories":2,"year":1996,"hero":false,"template":"portland_foursquare_2story","gx":-175.2,"gz":-42.3,"lu":13.7,"lv":10.7,"yaw":1.566,"fit_rect":[-5.48,-2.14,5.48,4.28],"walk_rect":[-6.68,-2.64,6.73,5.18],"floor_y":[49.205,51.847],"doors":[[0.0,5.35],[-4.56,5.35]],"dist_m":180.2},
+  {"id":"1S1E01DA-14600-B2","address":"3754 SE MARKET ST","use":"Single Family Residential","stories":1,"year":1908,"hero":false,"template":"detached_adu_studio","gx":-180.5,"gz":6.8,"lu":6.2,"lv":4.7,"yaw":-1.575,"fit_rect":[-2.48,-1.88,2.48,1.88],"walk_rect":[-2.93,-2.18,2.88,2.23],"floor_y":[48.915],"doors":[[0.0,2.35],[-0.01,2.36]],"dist_m":180.6},
+  {"id":"1S1E01AD-22500-B1","address":"1440 SE 39TH AVE","use":"Single Family Residential","stories":1,"year":1988,"hero":false,"template":"midcentury_ranch","gx":-15.5,"gz":-180.0,"lu":21.2,"lv":11.5,"yaw":1.56,"fit_rect":[-8.48,-4.6,8.48,4.6],"walk_rect":[-10.48,-5.5,9.68,5.4],"floor_y":[49.784],"doors":[[0.0,5.75],[-8.33,5.7]],"dist_m":180.7},
+  {"id":"1S1E01AD-24200-B1","address":"3929-3931 SE HAWTHORNE BLVD","use":"Single Family Residential","stories":1,"year":1952,"hero":false,"template":"midcentury_ranch","gx":8.0,"gz":-180.5,"lu":23.9,"lv":11.0,"yaw":1.566,"fit_rect":[-9.56,-4.4,8.95,4.4],"walk_rect":[-11.81,-5.2,9.2,5.2],"floor_y":[49.765],"doors":[[0.0,5.5],[-11.97,-2.67]],"dist_m":180.7},
+  {"id":"1S1E01DA-16200-B1","address":"1817 SE 38TH AVE","use":"Single Family Residential","stories":1,"year":1923,"hero":false,"template":"detached_adu_studio","gx":-160.9,"gz":83.0,"lu":7.7,"lv":5.6,"yaw":3.137,"fit_rect":[-3.08,-2.24,3.08,2.24],"walk_rect":[-3.73,-2.64,3.73,2.64],"floor_y":[48.832],"doors":[[0.0,2.8],[0.01,2.78]],"dist_m":181.0},
+  {"id":"1S1E01DA-3000-B1","address":"1912 SE 40TH AVE","use":"Single Family Residential","stories":2,"year":1912,"hero":false,"template":"portland_foursquare_2story","gx":106.1,"gz":148.5,"lu":15.9,"lv":10.4,"yaw":3.137,"fit_rect":[-6.06,-4.16,6.36,4.16],"walk_rect":[-6.41,-4.76,7.81,5.06],"floor_y":[50.223,53.172],"doors":[[0.0,5.2],[-4.13,5.18]],"dist_m":182.5},
+  {"id":"1S1E01DA-100-B1","address":"4034 SE HAWTHORNE BLVD","use":"Commercial General","stories":2,"year":2010,"hero":false,"template":"neighborhood_storefront","gx":124.4,"gz":-133.8,"lu":61.4,"lv":30.4,"yaw":-3.134,"fit_rect":[-24.56,-12.16,24.56,12.16],"walk_rect":[-27.56,-15.06,27.56,15.06],"floor_y":[49.836,53.036],"doors":[[0.0,15.2],[-23.04,15.21]],"dist_m":182.7},
+  {"id":"1S1E01AD-24300-B1","address":"3941 SE HAWTHORNE BLVD","use":"Single Family Residential","stories":2,"year":1895,"hero":false,"template":"portland_foursquare_2story","gx":20.4,"gz":-182.1,"lu":10.4,"lv":9.8,"yaw":-1.576,"fit_rect":[-4.16,-3.92,4.16,3.92],"walk_rect":[-5.06,-4.82,5.01,4.72],"floor_y":[49.838,52.678],"doors":[[0.0,4.9],[-2.59,4.85]],"dist_m":183.2},
+  {"id":"1S1E01DA-19900-B2","address":"3829 SE HARRISON ST","use":"Single Family Residential","stories":1,"year":1910,"hero":false,"template":"detached_adu_studio","gx":-69.5,"gz":169.8,"lu":6.5,"lv":4.8,"yaw":1.561,"fit_rect":[-2.6,-1.92,2.6,1.92],"walk_rect":[-3.1,-2.22,3.0,2.27],"floor_y":[48.546],"doors":[[0.0,2.4],[-0.02,2.4]],"dist_m":183.5},
+  {"id":"1S1E01DA-16300-B1","address":"3754 SE MILL ST","use":"Single Family Residential","stories":2,"year":1913,"hero":false,"template":"portland_foursquare_2story","gx":-171.5,"gz":66.5,"lu":16.2,"lv":9.2,"yaw":1.559,"fit_rect":[-6.48,-3.68,6.48,3.68],"walk_rect":[-7.98,-4.43,7.93,4.43],"floor_y":[48.611,51.565],"doors":[[0.0,4.6],[-5.42,4.58]],"dist_m":183.9},
+  {"id":"1S1E01AD-24500-B1","address":"3953-3959 SE HAWTHORNE BLVD","use":"Single Family Residential","stories":1,"year":2000,"hero":false,"template":"midcentury_ranch","gx":46.2,"gz":-178.2,"lu":20.5,"lv":13.0,"yaw":1.56,"fit_rect":[-8.2,-5.2,8.2,5.2],"walk_rect":[-10.1,-6.25,10.05,6.3],"floor_y":[49.947],"doors":[[0.0,6.5],[-7.68,6.46]],"dist_m":184.1},
+  {"id":"1S2E06CB-23300-B2","address":"1708 SE 41ST AVE","use":"Single Family Residential","stories":2,"year":1913,"hero":false,"template":"portland_foursquare_2story","gx":184.8,"gz":3.5,"lu":15.3,"lv":10.5,"yaw":-0.006,"fit_rect":[-5.51,-4.2,5.51,4.2],"walk_rect":[-5.86,-5.1,5.76,5.1],"floor_y":[49.619,53.074],"doors":[[0.0,5.25],[-5.08,5.26]],"dist_m":184.8},
+  {"id":"1S1E01DA-19100-B1","address":"3806 SE STEPHENS ST","use":"Single Family Residential","stories":2,"year":1906,"hero":false,"template":"portland_foursquare_2story","gx":-110.2,"gz":148.5,"lu":17.1,"lv":9.6,"yaw":-1.578,"fit_rect":[-6.54,-3.84,6.23,3.84],"walk_rect":[-6.79,-4.39,6.68,4.64],"floor_y":[48.439,51.039],"doors":[[0.0,4.8],[-4.38,4.76]],"dist_m":184.9},
+  {"id":"1S1E01DA-6300-B1","address":"1929 SE 40TH AVE","use":"Single Family Residential","stories":2,"year":1929,"hero":false,"template":"portland_foursquare_2story","gx":61.6,"gz":174.4,"lu":12.5,"lv":9.7,"yaw":3.128,"fit_rect":[-3.79,-3.88,5.0,3.88],"walk_rect":[-3.99,-4.58,5.3,4.73],"floor_y":[49.066,51.666],"doors":[[0.0,4.85],[-1.73,4.88]],"dist_m":185.0},
+  {"id":"1S2E06CB-23200-B1","address":"1718 SE 41ST AVE","use":"Single Family Residential","stories":1,"year":1926,"hero":false,"template":"craftsman_bungalow_1story","gx":184.3,"gz":19.4,"lu":13.5,"lv":9.3,"yaw":0.009,"fit_rect":[-4.5,-3.72,5.4,3.72],"walk_rect":[-4.8,-4.52,6.55,4.42],"floor_y":[49.624],"doors":[[0.0,4.65],[-2.08,4.58]],"dist_m":185.3},
+  {"id":"1S1E01DA-6600-B1","address":"3929 SE HARRISON ST","use":"Single Family Residential","stories":1,"year":1924,"hero":false,"template":"craftsman_bungalow_1story","gx":19.1,"gz":184.8,"lu":17.3,"lv":10.4,"yaw":1.57,"fit_rect":[-6.02,-4.16,6.92,4.16],"walk_rect":[-6.42,-4.96,8.47,5.11],"floor_y":[48.69],"doors":[[0.0,5.2],[-6.5,5.26]],"dist_m":185.8},
+  {"id":"1S1E01DA-6700-B2","address":"1934 SE 39TH AVE","use":"Single Family Residential","stories":1,"year":1926,"hero":false,"template":"detached_adu_studio","gx":6.4,"gz":185.8,"lu":7.4,"lv":6.6,"yaw":-1.575,"fit_rect":[-2.96,-2.64,2.96,2.64],"walk_rect":[-3.51,-3.19,3.51,3.14],"floor_y":[48.646],"doors":[[0.0,3.3],[0.02,3.28]],"dist_m":185.9},
+  {"id":"1S2E06CB-23500-B1","address":"1628 SE 41ST AVE","use":"Single Family Residential","stories":1,"year":1913,"hero":false,"template":"craftsman_bungalow_1story","gx":185.7,"gz":-21.3,"lu":16.4,"lv":9.2,"yaw":-0.011,"fit_rect":[-5.64,-3.68,6.56,3.68],"walk_rect":[-5.94,-4.38,8.01,4.48],"floor_y":[49.364],"doors":[[0.0,4.6],[-5.42,4.62]],"dist_m":186.9},
+  {"id":"1S1E01DA-2000-B1","address":"1845 SE 41ST AVE","use":"Single Family Residential","stories":2,"year":1911,"hero":false,"template":"portland_foursquare_2story","gx":141.6,"gz":122.1,"lu":17.6,"lv":11.2,"yaw":0.0,"fit_rect":[-7.04,-4.48,7.04,4.48],"walk_rect":[-8.59,-5.43,8.59,5.48],"floor_y":[50.656,53.256],"doors":[[0.0,5.6],[-6.61,5.63]],"dist_m":187.0},
+  {"id":"1S2E06CB-23400-B1","address":"1700 SE 41ST AVE","use":"Single Family Residential","stories":1,"year":1912,"hero":false,"template":"craftsman_bungalow_1story","gx":186.8,"gz":-9.7,"lu":18.9,"lv":9.3,"yaw":3.133,"fit_rect":[-7.56,-2.79,7.56,3.72],"walk_rect":[-7.91,-3.14,9.31,4.47],"floor_y":[49.645],"doors":[[0.0,4.65],[-7.12,4.61]],"dist_m":187.1},
+  {"id":"1S2E06CB-23100-B1","address":"1726 SE 41ST AVE","use":"Single Family Residential","stories":2,"year":1914,"hero":false,"template":"portland_foursquare_2story","gx":185.5,"gz":31.4,"lu":18.0,"lv":9.6,"yaw":-0.005,"fit_rect":[-7.2,-3.84,7.2,3.84],"walk_rect":[-8.75,-4.64,8.85,4.64],"floor_y":[49.728,52.328],"doors":[[0.0,4.8],[-6.72,4.81]],"dist_m":188.1},
+  {"id":"1S2E06CB-23600-B1","address":"1620 SE 41ST AVE","use":"Single Family Residential","stories":2,"year":1912,"hero":false,"template":"portland_foursquare_2story","gx":185.5,"gz":-32.0,"lu":16.2,"lv":9.7,"yaw":3.137,"fit_rect":[-4.97,-3.88,6.48,3.88],"walk_rect":[-5.37,-4.63,7.93,4.68],"floor_y":[49.461,52.77],"doors":[[0.0,4.85],[-3.41,4.81]],"dist_m":188.2},
+  {"id":"1S1E01DA-6700-B1","address":"1934 SE 39TH AVE","use":"Single Family Residential","stories":1,"year":1926,"hero":false,"template":"craftsman_bungalow_1story","gx":-8.9,"gz":188.3,"lu":12.8,"lv":12.1,"yaw":-3.136,"fit_rect":[-5.12,-4.84,3.92,4.84],"walk_rect":[-6.27,-5.94,4.17,5.84],"floor_y":[48.572],"doors":[[0.0,6.05],[-6.43,-3.08]],"dist_m":188.5},
+  {"id":"1S1E01DA-6500-B1","address":"3937 SE HARRISON ST","use":"Single Family Residential","stories":2,"year":1926,"hero":false,"template":"portland_foursquare_2story","gx":34.1,"gz":186.0,"lu":14.4,"lv":10.6,"yaw":-1.601,"fit_rect":[-5.76,-4.24,4.85,4.24],"walk_rect":[-6.96,-5.14,5.25,5.14],"floor_y":[48.814,51.414],"doors":[[0.0,5.3],[-5.06,5.28]],"dist_m":189.1},
+  {"id":"1S1E01DA-14700-B1","address":"3744 SE MARKET ST","use":"Single Family Residential","stories":1,"year":1907,"hero":false,"template":"craftsman_bungalow_1story","gx":-189.1,"gz":-5.6,"lu":12.8,"lv":11.1,"yaw":3.14,"fit_rect":[-5.12,-3.52,5.12,4.44],"walk_rect":[-5.52,-3.87,5.72,5.24],"floor_y":[48.842],"doors":[[0.0,5.55],[-2.78,5.53]],"dist_m":189.2},
+  {"id":"1S2E06CB-23000-B1","address":"1734 SE 41ST AVE","use":"Single Family Residential","stories":1,"year":1914,"hero":false,"template":"craftsman_bungalow_1story","gx":185.9,"gz":43.2,"lu":17.4,"lv":9.4,"yaw":-0.002,"fit_rect":[-6.96,-3.76,6.35,3.76],"walk_rect":[-8.46,-4.51,6.8,4.56],"floor_y":[49.864],"doors":[[0.0,4.7],[-6.03,4.71]],"dist_m":190.9},
+  {"id":"1S1E01DA-12800-B1","address":"3754 SE CLAY ST","use":"Single Family Residential","stories":1,"year":1909,"hero":false,"template":"craftsman_bungalow_1story","gx":-177.0,"gz":-71.9,"lu":18.5,"lv":9.6,"yaw":-1.582,"fit_rect":[-7.4,-3.84,6.8,3.84],"walk_rect":[-9.05,-4.59,7.05,4.69],"floor_y":[49.625],"doors":[[0.0,4.8],[-6.91,4.82]],"dist_m":191.0},
+  {"id":"1S2E06CB-23700-B1","address":"1610 SE 41ST AVE","use":"Single Family Residential","stories":1,"year":1912,"hero":false,"template":"craftsman_bungalow_1story","gx":186.0,"gz":-44.6,"lu":18.0,"lv":9.5,"yaw":3.138,"fit_rect":[-6.6,-3.8,6.3,3.8],"walk_rect":[-7.0,-4.4,6.7,4.6],"floor_y":[49.381],"doors":[[0.0,4.75],[-4.5,4.75]],"dist_m":191.3},
+  {"id":"1S1E01DA-15700-B1","address":"3741 SE MILL ST","use":"Single Family Residential","stories":1,"year":1907,"hero":false,"template":"craftsman_bungalow_1story","gx":-191.0,"gz":23.4,"lu":18.0,"lv":8.8,"yaw":-1.57,"fit_rect":[-7.2,-3.52,7.2,3.52],"walk_rect":[-7.8,-3.77,8.8,4.32],"floor_y":[48.72],"doors":[[0.0,4.4],[-6.1,4.47]],"dist_m":192.4},
+  {"id":"1S2E06CB-22900-B1","address":"1802 SE 41ST AVE","use":"Single Family Residential","stories":1,"year":1914,"hero":false,"template":"craftsman_bungalow_1story","gx":185.7,"gz":55.3,"lu":17.1,"lv":9.6,"yaw":-0.005,"fit_rect":[-6.84,-3.84,6.54,3.84],"walk_rect":[-8.39,-4.54,7.04,4.59],"floor_y":[49.913],"doors":[[0.0,4.8],[-5.92,4.76]],"dist_m":193.8},
+  {"id":"1S1E01DA-17800-B1","address":"3765 SE STEPHENS ST","use":"Single Family Residential","stories":1,"year":1906,"hero":false,"template":"craftsman_bungalow_1story","gx":-160.4,"gz":108.7,"lu":12.5,"lv":8.5,"yaw":1.566,"fit_rect":[-5.0,-3.4,5.0,3.4],"walk_rect":[-6.1,-4.15,6.1,4.1],"floor_y":[48.555],"doors":[[0.0,4.25],[-3.13,4.23]],"dist_m":193.8},
+  {"id":"1S1E01DA-16400-B2","address":"3750 SE MILL ST","use":"Single Family Residential","stories":1,"year":1912,"hero":false,"template":"craftsman_bungalow_1story","gx":-181.9,"gz":68.3,"lu":19.1,"lv":9.0,"yaw":-1.548,"fit_rect":[-7.64,-3.6,7.03,3.6],"walk_rect":[-9.39,-4.35,7.43,4.4],"floor_y":[48.678],"doors":[[0.0,4.5],[-7.4,4.53]],"dist_m":194.3},
+  {"id":"1S1E01DA-2900-B1","address":"1918 SE 40TH AVE","use":"Single Family Residential","stories":2,"year":1914,"hero":false,"template":"portland_foursquare_2story","gx":107.6,"gz":162.0,"lu":17.6,"lv":9.9,"yaw":-3.136,"fit_rect":[-7.04,-3.96,6.12,3.96],"walk_rect":[-8.64,-4.66,6.47,4.86],"floor_y":[49.617,52.217],"doors":[[0.0,4.95],[-6.6,4.99]],"dist_m":194.5},
+  {"id":"1S2E06CB-23800-B1","address":"1604 SE 41ST AVE","use":"Multi Family Residential","stories":2,"year":1913,"hero":false,"template":"multifamily_apartment","gx":186.0,"gz":-57.1,"lu":17.7,"lv":8.4,"yaw":-0.005,"fit_rect":[-7.08,-3.36,6.18,3.36],"walk_rect":[-8.68,-4.06,6.48,4.01],"floor_y":[49.205,52.882],"doors":[[0.0,4.2],[-6.68,4.14]],"dist_m":194.6},
+  {"id":"1S1E01DA-13901-B1","address":"3741 SE MARKET ST","use":"Multi Family Residential","stories":2,"year":1906,"hero":false,"template":"multifamily_apartment","gx":-190.9,"gz":-42.8,"lu":17.9,"lv":10.7,"yaw":-1.592,"fit_rect":[-5.64,-4.28,6.55,4.28],"walk_rect":[-6.09,-5.18,6.9,5.23],"floor_y":[49.511,53.151],"doors":[[0.0,5.35],[-4.02,5.36]],"dist_m":195.6},
+  {"id":"1S1E01DA-19800-B1","address":"1933 SE 39TH AVE","use":"Single Family Residential","stories":1,"year":1908,"hero":false,"template":"craftsman_bungalow_1story","gx":-53.4,"gz":188.8,"lu":16.8,"lv":9.1,"yaw":0.014,"fit_rect":[-6.72,-3.64,6.72,3.64],"walk_rect":[-6.97,-4.34,8.22,4.39],"floor_y":[48.334],"doors":[[0.0,4.55],[-4.58,4.54]],"dist_m":196.2},
+  {"id":"1S1E01DA-6400-B1","address":"1939 SE 40TH AVE","use":"Single Family Residential","stories":1,"year":1926,"hero":false,"template":"craftsman_bungalow_1story","gx":55.5,"gz":188.6,"lu":22.5,"lv":12.5,"yaw":3.139,"fit_rect":[-8.4,-4.39,4.5,5.0],"walk_rect":[-8.85,-4.79,4.9,6.1],"floor_y":[48.794],"doors":[[0.0,6.25],[-6.47,6.25]],"dist_m":196.6},
+  {"id":"1S1E01DA-2100-B1","address":"1903 SE 41ST AVE","use":"Single Family Residential","stories":2,"year":1912,"hero":false,"template":"portland_foursquare_2story","gx":142.3,"gz":136.9,"lu":16.4,"lv":10.2,"yaw":-0.005,"fit_rect":[-6.56,-4.08,6.56,4.08],"walk_rect":[-8.01,-4.98,8.01,4.98],"floor_y":[50.575,53.175],"doors":[[0.0,5.1],[-5.45,5.12]],"dist_m":197.5},
+  {"id":"1S1E01DA-14800-B2","address":"3734 SE MARKET ST","use":"Single Family Residential","stories":1,"year":1914,"hero":false,"template":"detached_adu_studio","gx":-197.5,"gz":6.3,"lu":10.1,"lv":5.4,"yaw":3.137,"fit_rect":[-4.04,-2.16,4.04,2.16],"walk_rect":[-4.94,-2.51,4.89,2.56],"floor_y":[48.847],"doors":[[0.0,2.7],[-2.55,2.68]],"dist_m":197.6},
+  {"id":"1S1E01DA-20100-B2","address":"3811 SE HARRISON ST","use":"Single Family Residential","stories":1,"year":1909,"hero":false,"template":"detached_adu_studio","gx":-101.7,"gz":170.3,"lu":6.8,"lv":4.2,"yaw":1.582,"fit_rect":[-2.72,-1.68,2.72,1.68],"walk_rect":[-3.22,-1.93,3.22,1.93],"floor_y":[48.549],"doors":[[0.0,2.1],[-0.03,2.08]],"dist_m":198.4},
+  {"id":"1S1E01DA-11900-B1","address":"3782 SE HAWTHORNE BLVD","use":"Commercial General","stories":1,"year":1951,"hero":false,"template":"neighborhood_storefront","gx":-150.5,"gz":-129.4,"lu":36.1,"lv":23.8,"yaw":-1.575,"fit_rect":[-14.44,-9.52,12.94,8.92],"walk_rect":[-17.44,-11.77,13.39,9.22],"floor_y":[49.343],"doors":[[0.0,11.9],[-18.04,-6.54]],"dist_m":198.5},
+  {"id":"1S2E06CB-22800-B1","address":"1810 SE 41ST AVE","use":"Single Family Residential","stories":1,"year":1915,"hero":false,"template":"craftsman_bungalow_1story","gx":187.0,"gz":67.2,"lu":19.4,"lv":10.0,"yaw":-0.005,"fit_rect":[-7.46,-4.0,5.33,4.0],"walk_rect":[-7.91,-4.85,5.63,4.85],"floor_y":[49.935],"doors":[[0.0,5.0],[-5.68,5.02]],"dist_m":198.7},
+  {"id":"1S1E01AD-25000-B1","address":"4005 SE HAWTHORNE BLVD","use":"Single Family Residential","stories":1,"year":1958,"hero":false,"template":"midcentury_ranch","gx":80.3,"gz":-181.7,"lu":27.5,"lv":9.1,"yaw":1.566,"fit_rect":[-11.0,-3.64,11.0,3.64],"walk_rect":[-13.6,-4.44,13.65,4.44],"floor_y":[49.877],"doors":[[0.0,4.55],[-10.29,4.57]],"dist_m":198.7},
+  {"id":"1S1E01AD-24700-B1","address":"1431 SE 40TH AVE","use":"Single Family Residential","stories":2,"year":1909,"hero":false,"template":"portland_foursquare_2story","gx":42.7,"gz":-194.2,"lu":12.3,"lv":8.6,"yaw":3.139,"fit_rect":[-4.92,-3.44,4.92,3.44],"walk_rect":[-6.02,-4.04,5.97,4.14],"floor_y":[50.009,53.443],"doors":[[0.0,4.3],[-3.09,4.29]],"dist_m":198.8},
+  {"id":"1S1E01DA-19900-B1","address":"3829 SE HARRISON ST","use":"Single Family Residential","stories":1,"year":1910,"hero":false,"template":"craftsman_bungalow_1story","gx":-73.4,"gz":186.5,"lu":15.0,"lv":11.4,"yaw":-1.578,"fit_rect":[-6.0,-4.56,6.0,4.56],"walk_rect":[-7.3,-5.51,7.35,5.51],"floor_y":[48.307],"doors":[[0.0,5.7],[-4.96,5.66]],"dist_m":200.4},
+  {"id":"1S2E06CB-22700-B2","address":"1818 SE 41ST AVE","use":"Single Family Residential","stories":2,"year":1911,"hero":false,"template":"portland_foursquare_2story","gx":185.2,"gz":77.9,"lu":15.9,"lv":8.8,"yaw":3.12,"fit_rect":[-5.75,-3.52,5.75,3.52],"walk_rect":[-6.1,-3.97,6.1,3.92],"floor_y":[50.04,52.64],"doors":[[0.0,4.4],[-4.3,4.36]],"dist_m":200.9},
+  {"id":"1S2E06CB-23300-B1","address":"1708 SE 41ST AVE","use":"Single Family Residential","stories":1,"year":1913,"hero":false,"template":"detached_adu_studio","gx":201.0,"gz":10.0,"lu":7.0,"lv":4.2,"yaw":0.011,"fit_rect":[-2.8,-1.37,2.8,1.68],"walk_rect":[-3.3,-1.87,3.25,1.98],"floor_y":[50.005],"doors":[[0.0,2.1],[-0.04,2.14]],"dist_m":201.2},
+  {"id":"1S2E06CB-23200-B2","address":"1718 SE 41ST AVE","use":"Single Family Residential","stories":1,"year":1926,"hero":false,"template":"detached_adu_studio","gx":201.0,"gz":14.9,"lu":6.8,"lv":4.0,"yaw":3.137,"fit_rect":[-2.72,-1.6,2.72,1.6],"walk_rect":[-3.22,-1.9,3.17,1.85],"floor_y":[50.011],"doors":[[0.0,2.0],[0.02,2.0]],"dist_m":201.6},
+  {"id":"1S1E01DA-17700-B1","address":"3755 SE STEPHENS ST","use":"Single Family Residential","stories":2,"year":1907,"hero":false,"template":"portland_foursquare_2story","gx":-171.3,"gz":106.4,"lu":15.1,"lv":7.3,"yaw":1.566,"fit_rect":[-6.04,-2.92,6.04,2.92],"walk_rect":[-7.39,-3.57,7.44,3.47],"floor_y":[48.594,51.194],"doors":[[0.0,3.65],[-5.0,3.63]],"dist_m":201.7},
+  {"id":"1S1E01DA-2800-B1","address":"1926 SE 40TH AVE","use":"Single Family Residential","stories":1,"year":1914,"hero":false,"template":"craftsman_bungalow_1story","gx":107.0,"gz":172.5,"lu":17.2,"lv":9.1,"yaw":-0.048,"fit_rect":[-6.88,-3.34,6.88,3.64],"walk_rect":[-7.68,-3.59,8.38,4.04],"floor_y":[49.375],"doors":[[0.0,4.55],[-3.93,4.56]],"dist_m":203.0},
+  {"id":"1S1E01DA-15600-B1","address":"3735 SE MILL ST","use":"Single Family Residential","stories":2,"year":1913,"hero":false,"template":"portland_foursquare_2story","gx":-202.6,"gz":25.2,"lu":17.2,"lv":9.2,"yaw":-1.575,"fit_rect":[-6.88,-3.68,6.88,3.68],"walk_rect":[-8.38,-4.48,8.43,4.38],"floor_y":[48.643,51.246],"doors":[[0.0,4.6],[-6.43,4.53]],"dist_m":204.2},
+  {"id":"1S1E01DA-16500-B1","address":"3742 SE MILL ST","use":"Single Family Residential","stories":2,"year":1912,"hero":false,"template":"portland_foursquare_2story","gx":-192.5,"gz":68.4,"lu":19.2,"lv":9.1,"yaw":-1.551,"fit_rect":[-7.68,-3.64,6.78,3.64],"walk_rect":[-9.48,-4.34,7.18,4.39],"floor_y":[48.681,51.281],"doors":[[0.0,4.55],[-7.51,4.53]],"dist_m":204.3},
+  {"id":"1S1E01DA-19000-B2","address":"3774 SE STEPHENS ST","use":"Single Family Residential","stories":2,"year":1909,"hero":false,"template":"portland_foursquare_2story","gx":-146.1,"gz":143.1,"lu":11.4,"lv":10.1,"yaw":-1.575,"fit_rect":[-4.56,-4.04,4.56,4.04],"walk_rect":[-5.51,-4.59,5.56,4.94],"floor_y":[48.303,51.12],"doors":[[0.0,5.05],[-2.85,5.07]],"dist_m":204.5},
+  {"id":"1S1E01DA-12900-B1","address":"3744 SE CLAY ST","use":"Single Family Residential","stories":1,"year":1906,"hero":false,"template":"craftsman_bungalow_1story","gx":-191.4,"gz":-72.1,"lu":18.5,"lv":10.1,"yaw":-1.562,"fit_rect":[-7.4,-4.04,7.4,4.04],"walk_rect":[-9.05,-4.89,8.85,4.94],"floor_y":[49.541],"doors":[[0.0,5.05],[-7.03,5.06]],"dist_m":204.5},
+  {"id":"1S2E06CB-23600-B2","address":"1620 SE 41ST AVE","use":"Single Family Residential","stories":2,"year":1912,"hero":false,"template":"detached_adu_studio","gx":201.3,"gz":-36.0,"lu":6.0,"lv":5.7,"yaw":3.12,"fit_rect":[-2.4,-2.28,2.4,2.28],"walk_rect":[-2.75,-2.63,2.75,2.63],"floor_y":[49.697,52.358],"doors":[[0.0,2.85],[0.04,2.79]],"dist_m":204.5},
+  {"id":"1S1E01AD-25100-B1","address":"4019 SE HAWTHORNE BLVD","use":"Single Family Residential","stories":2,"year":1906,"hero":false,"template":"portland_foursquare_2story","gx":100.2,"gz":-178.4,"lu":11.2,"lv":8.6,"yaw":-1.576,"fit_rect":[-4.48,-3.44,3.86,3.44],"walk_rect":[-5.43,-3.99,4.16,4.14],"floor_y":[49.902,53.274],"doors":[[0.0,4.3],[-2.82,4.31]],"dist_m":204.6},
+  {"id":"1S1E01DA-2200-B1","address":"1911 SE 41ST AVE","use":"Single Family Residential","stories":1,"year":1912,"hero":false,"template":"craftsman_bungalow_1story","gx":141.3,"gz":148.9,"lu":17.8,"lv":9.8,"yaw":3.14,"fit_rect":[-6.51,-3.92,6.21,3.92],"walk_rect":[-6.81,-4.72,6.66,4.82],"floor_y":[50.336],"doors":[[0.0,4.9],[-6.27,4.95]],"dist_m":205.3},
+  {"id":"1S1E01DA-20000-B1","address":"3821 SE HARRISON ST","use":"Single Family Residential","stories":1,"year":1909,"hero":false,"template":"craftsman_bungalow_1story","gx":-87.0,"gz":186.3,"lu":16.1,"lv":9.5,"yaw":1.577,"fit_rect":[-5.83,-3.8,6.44,3.8],"walk_rect":[-6.28,-4.55,7.94,4.65],"floor_y":[48.306],"doors":[[0.0,4.75],[-5.36,4.78]],"dist_m":205.6},
+  {"id":"1S2E06CB-19500-B1","address":"1534 SE 41ST AVE","use":"Single Family Residential","stories":1,"year":1921,"hero":false,"template":"craftsman_bungalow_1story","gx":184.1,"gz":-92.5,"lu":15.2,"lv":10.8,"yaw":3.131,"fit_rect":[-6.08,-4.32,6.08,4.32],"walk_rect":[-7.38,-5.27,7.43,5.22],"floor_y":[49.295],"doors":[[0.0,5.4],[-5.05,5.36]],"dist_m":206.0},
+  {"id":"1S1E01DA-14800-B1","address":"3734 SE MARKET ST","use":"Single Family Residential","stories":2,"year":1914,"hero":false,"template":"portland_foursquare_2story","gx":-206.3,"gz":-5.8,"lu":14.3,"lv":10.7,"yaw":1.566,"fit_rect":[-5.72,-4.28,5.72,4.28],"walk_rect":[-7.07,-5.18,6.97,5.28],"floor_y":[48.863,51.814],"doors":[[0.0,5.35],[-4.81,5.4]],"dist_m":206.4},
+  {"id":"1S2E06CB-22600-B1","address":"1828 SE 41ST AVE","use":"Single Family Residential","stories":2,"year":1915,"hero":false,"template":"portland_foursquare_2story","gx":186.0,"gz":93.1,"lu":17.6,"lv":10.0,"yaw":3.137,"fit_rect":[-6.43,-4.0,7.04,4.0],"walk_rect":[-6.83,-4.85,8.59,4.9],"floor_y":[50.253,52.853],"doors":[[0.0,5.0],[-4.32,5.03]],"dist_m":208.0},
+  {"id":"1S1E01AD-24800-B1","address":"1423 SE 40TH AVE","use":"Single Family Residential","stories":2,"year":1909,"hero":false,"template":"portland_foursquare_2story","gx":43.7,"gz":-204.4,"lu":13.3,"lv":8.4,"yaw":-0.006,"fit_rect":[-5.32,-3.36,4.71,3.36],"walk_rect":[-6.42,-3.91,4.91,4.06],"floor_y":[50.03,53.191],"doors":[[0.0,4.2],[-3.65,4.22]],"dist_m":209.0},
+  {"id":"1S1E01DA-20100-B1","address":"3811 SE HARRISON ST","use":"Single Family Residential","stories":1,"year":1909,"hero":false,"template":"craftsman_bungalow_1story","gx":-97.8,"gz":185.3,"lu":18.0,"lv":9.6,"yaw":-1.575,"fit_rect":[-6.3,-3.84,6.3,3.84],"walk_rect":[-6.5,-4.59,6.6,3.99],"floor_y":[48.431],"doors":[[0.0,4.8],[-4.0,4.82]],"dist_m":209.5},
+  {"id":"1S1E01DA-17600-B1","address":"3749 SE STEPHENS ST","use":"Single Family Residential","stories":1,"year":1911,"hero":false,"template":"craftsman_bungalow_1story","gx":-181.7,"gz":104.7,"lu":20.8,"lv":8.9,"yaw":1.559,"fit_rect":[-8.32,-3.25,8.32,3.56],"walk_rect":[-10.17,-3.75,8.87,4.21],"floor_y":[48.66],"doors":[[0.0,4.45],[-8.21,4.47]],"dist_m":209.7},
+  {"id":"1S2E06CB-22900-B2","address":"1802 SE 41ST AVE","use":"Single Family Residential","stories":1,"year":1914,"hero":false,"template":"detached_adu_studio","gx":201.3,"gz":61.4,"lu":6.4,"lv":6.3,"yaw":-1.576,"fit_rect":[-2.56,-2.52,2.56,2.52],"walk_rect":[-3.06,-2.97,3.11,3.07],"floor_y":[50.113],"doors":[[0.0,3.15],[0.02,3.21]],"dist_m":210.5},
+  {"id":"1S1E01DA-13800-B1","address":"3733 SE MARKET ST","use":"Single Family Residential","stories":1,"year":1977,"hero":false,"template":"craftsman_bungalow_1story","gx":-205.7,"gz":-45.3,"lu":16.0,"lv":11.9,"yaw":-1.592,"fit_rect":[-6.4,-3.84,4.27,4.76],"walk_rect":[-7.8,-4.04,4.72,5.76],"floor_y":[49.595],"doors":[[0.0,5.95],[-5.79,5.91]],"dist_m":210.6},
+  {"id":"1S1E01DA-15600-B2","address":"3735 SE MILL ST","use":"Single Family Residential","stories":1,"year":1913,"hero":false,"template":"detached_adu_studio","gx":-211.2,"gz":12.5,"lu":9.7,"lv":4.8,"yaw":-3.135,"fit_rect":[-3.88,-1.92,3.88,1.92],"walk_rect":[-4.73,-2.27,4.63,2.22],"floor_y":[48.876],"doors":[[0.0,2.4],[-2.49,2.37]],"dist_m":211.6},
+  {"id":"1S1E01DA-19000-B1","address":"3774 SE STEPHENS ST","use":"Single Family Residential","stories":1,"year":1909,"hero":false,"template":"detached_adu_studio","gx":-148.3,"gz":153.3,"lu":7.3,"lv":4.7,"yaw":3.135,"fit_rect":[-2.92,-1.88,2.92,1.88],"walk_rect":[-3.47,-2.23,3.52,2.18],"floor_y":[48.45],"doors":[[0.0,2.35],[0.05,2.33]],"dist_m":213.3},
+  {"id":"1S2E06CB-23800-B2","address":"1604 SE 41ST AVE","use":"Multi Family Residential","stories":1,"year":1913,"hero":false,"template":"detached_adu_studio","gx":204.6,"gz":-60.6,"lu":7.8,"lv":6.3,"yaw":0.014,"fit_rect":[-3.12,-2.52,3.12,2.52],"walk_rect":[-3.67,-2.77,3.67,3.02],"floor_y":[49.338],"doors":[[0.0,3.15],[-0.06,3.15]],"dist_m":213.4},
+  {"id":"1S1E01DA-20200-B3","address":"1934 SE 38TH AVE","use":"Single Family Residential","stories":2,"year":2013,"hero":false,"template":"portland_foursquare_2story","gx":-110.4,"gz":182.8,"lu":23.4,"lv":7.4,"yaw":-1.566,"fit_rect":[-9.36,-2.96,0.3,2.65],"walk_rect":[-11.36,-3.26,0.8,2.9],"floor_y":[48.323,51.139],"doors":[[0.0,3.7],[-6.83,3.03]],"dist_m":213.6},
+  {"id":"1S2E06CB-22500-B1","address":"1834 SE 41ST AVE","use":"Single Family Residential","stories":2,"year":1912,"hero":false,"template":"portland_foursquare_2story","gx":186.1,"gz":105.4,"lu":18.5,"lv":8.7,"yaw":3.137,"fit_rect":[-7.4,-3.48,7.4,3.48],"walk_rect":[-7.65,-4.23,9.1,4.18],"floor_y":[50.295,52.895],"doors":[[0.0,4.35],[-5.78,4.34]],"dist_m":213.9},
+  {"id":"1S1E01DA-2700-B1","address":"4005 SE HARRISON ST","use":"Single Family Residential","stories":2,"year":1914,"hero":false,"template":"portland_foursquare_2story","gx":103.4,"gz":187.2,"lu":15.1,"lv":9.7,"yaw":1.568,"fit_rect":[-4.83,-3.88,6.04,3.88],"walk_rect":[-5.18,-4.63,7.34,4.78],"floor_y":[48.987,52.541],"doors":[[0.0,4.85],[-5.02,4.91]],"dist_m":213.9},
+  {"id":"1S1E01DA-16500-B2","address":"3742 SE MILL ST","use":"Single Family Residential","stories":1,"year":1912,"hero":false,"template":"detached_adu_studio","gx":-197.0,"gz":83.5,"lu":7.2,"lv":6.1,"yaw":-0.005,"fit_rect":[-2.88,-2.44,2.88,1.83],"walk_rect":[-3.33,-2.84,3.38,2.13],"floor_y":[48.772],"doors":[[0.0,3.05],[-3.64,0.04]],"dist_m":214.0},
+  {"id":"1S1E01AD-22300-B1","address":"3922 SE MADISON ST","use":"Single Family Residential","stories":1,"year":1906,"hero":false,"template":"detached_adu_studio","gx":-11.6,"gz":-214.3,"lu":9.8,"lv":6.3,"yaw":-0.005,"fit_rect":[-3.92,-2.52,3.92,2.52],"walk_rect":[-4.67,-2.92,4.72,3.02],"floor_y":[50.099],"doors":[[0.0,3.15],[-2.36,3.17]],"dist_m":214.6},
+  {"id":"1S1E01DA-2300-B1","address":"1917 SE 41ST AVE","use":"Single Family Residential","stories":2,"year":1912,"hero":false,"template":"portland_foursquare_2story","gx":142.1,"gz":161.2,"lu":17.0,"lv":9.8,"yaw":-0.005,"fit_rect":[-6.8,-3.92,6.8,3.92],"walk_rect":[-8.25,-4.72,8.35,4.77],"floor_y":[49.852,52.452],"doors":[[0.0,4.9],[-6.33,4.91]],"dist_m":214.9},
+  {"id":"1S2E06CB-19400-B2","address":"1524 SE 41ST AVE","use":"Single Family Residential","stories":1,"year":1921,"hero":false,"template":"craftsman_bungalow_1story","gx":185.5,"gz":-108.7,"lu":18.1,"lv":11.0,"yaw":3.109,"fit_rect":[-3.62,-4.4,6.03,4.4],"walk_rect":[-3.97,-5.35,6.38,5.35],"floor_y":[49.601],"doors":[[0.0,5.5],[-6.44,5.49]],"dist_m":215.0},
+  {"id":"1S1E01DA-18800-B2","address":"3764 SE STEPHENS ST","use":"Single Family Residential","stories":2,"year":2014,"hero":false,"template":"portland_foursquare_2story","gx":-159.8,"gz":145.5,"lu":13.0,"lv":9.3,"yaw":-1.568,"fit_rect":[-5.2,-3.72,5.2,3.72],"walk_rect":[-6.25,-4.47,6.35,4.47],"floor_y":[48.299,51.115],"doors":[[0.0,4.65],[-4.34,4.63]],"dist_m":216.1},
+  {"id":"1S1E01DA-16600-B1","address":"3734 SE MILL ST","use":"Single Family Residential","stories":2,"year":1913,"hero":false,"template":"portland_foursquare_2story","gx":-205.7,"gz":66.9,"lu":16.4,"lv":12.0,"yaw":-1.575,"fit_rect":[-6.56,-3.0,6.56,4.8],"walk_rect":[-8.11,-3.35,8.06,5.85],"floor_y":[48.61,51.23],"doors":[[0.0,6.0],[-5.51,5.99]],"dist_m":216.3},
+  {"id":"1S2E06CB-22700-B1","address":"1818 SE 41ST AVE","use":"Single Family Residential","stories":1,"year":1911,"hero":false,"template":"detached_adu_studio","gx":201.0,"gz":82.4,"lu":6.2,"lv":6.0,"yaw":-1.576,"fit_rect":[-2.48,-2.4,2.48,2.4],"walk_rect":[-2.98,-2.9,2.93,2.8],"floor_y":[50.328],"doors":[[0.0,3.0],[-0.03,2.95]],"dist_m":217.2},
+  {"id":"1S2E06CB-20600-B1","address":"1805 SE 42ND AVE","use":"Single Family Residential","stories":1,"year":1913,"hero":false,"template":"detached_adu_studio","gx":208.2,"gz":61.9,"lu":6.6,"lv":6.3,"yaw":-1.576,"fit_rect":[-2.64,-2.52,2.64,2.52],"walk_rect":[-3.19,-3.02,3.09,2.97],"floor_y":[50.115],"doors":[[0.0,3.15],[-0.02,3.13]],"dist_m":217.2},
+  {"id":"1S1E01DA-13000-B1","address":"3736 SE CLAY ST","use":"Single Family Residential","stories":1,"year":1908,"hero":false,"template":"craftsman_bungalow_1story","gx":-205.5,"gz":-70.8,"lu":18.5,"lv":10.9,"yaw":1.567,"fit_rect":[-7.4,-4.36,6.49,4.36],"walk_rect":[-9.05,-4.81,6.74,5.26],"floor_y":[49.463],"doors":[[0.0,5.45],[-6.91,5.43]],"dist_m":217.4},
+  {"id":"1S1E01DA-17400-B2","address":"3735 SE STEPHENS ST","use":"Single Family Residential","stories":1,"year":1910,"hero":false,"template":"detached_adu_studio","gx":-198.9,"gz":89.1,"lu":5.0,"lv":4.4,"yaw":-1.575,"fit_rect":[-2.0,-1.44,2.0,1.76],"walk_rect":[-2.25,-1.69,2.4,2.06],"floor_y":[48.721],"doors":[[0.0,2.2],[0.02,2.19]],"dist_m":217.9},
+  {"id":"1S1E01AD-21900-B1","address":"1405 SE 40TH AVE","use":"Single Family Residential","stories":1,"year":1909,"hero":false,"template":"detached_adu_studio","gx":44.1,"gz":-213.5,"lu":7.9,"lv":6.6,"yaw":-0.005,"fit_rect":[-3.16,-2.64,3.16,2.64],"walk_rect":[-3.86,-3.14,3.81,3.09],"floor_y":[50.045],"doors":[[0.0,3.3],[-0.02,3.24]],"dist_m":218.0},
+  {"id":"1S1E01AD-24900-B1","address":"1420 SE 40TH AVE","use":"Single Family Residential","stories":2,"year":1909,"hero":false,"template":"portland_foursquare_2story","gx":76.1,"gz":-204.4,"lu":11.6,"lv":8.7,"yaw":3.137,"fit_rect":[-4.02,-3.48,4.64,3.48],"walk_rect":[-4.47,-4.13,5.59,4.18],"floor_y":[49.982,52.702],"doors":[[0.0,4.35],[-2.9,4.32]],"dist_m":218.1},
+  {"id":"1S2E06CB-22600-B2","address":"1828 SE 41ST AVE","use":"Single Family Residential","stories":1,"year":1915,"hero":false,"template":"detached_adu_studio","gx":199.9,"gz":88.3,"lu":8.0,"lv":5.0,"yaw":3.123,"fit_rect":[-3.2,-2.0,3.2,2.0],"walk_rect":[-3.8,-2.4,3.85,2.3],"floor_y":[50.384],"doors":[[0.0,2.5],[0.04,2.47]],"dist_m":218.5},
+  {"id":"1S1E01AD-25200-B1","address":"4025 SE HAWTHORNE BLVD","use":"Multi Family Residential","stories":2,"year":1925,"hero":false,"template":"multifamily_apartment","gx":117.2,"gz":-184.8,"lu":29.4,"lv":15.3,"yaw":-1.576,"fit_rect":[-11.76,-6.12,11.76,6.12],"walk_rect":[-14.51,-7.47,14.61,7.52],"floor_y":[50.117,54.264],"doors":[[0.0,7.65],[-10.97,7.66]],"dist_m":218.8},
+  {"id":"1S2E06CB-22400-B1","address":"1842 SE 41ST AVE","use":"Single Family Residential","stories":1,"year":1912,"hero":false,"template":"craftsman_bungalow_1story","gx":185.6,"gz":115.9,"lu":17.4,"lv":9.5,"yaw":3.135,"fit_rect":[-6.96,-3.8,6.96,3.8],"walk_rect":[-8.56,-4.6,8.56,4.6],"floor_y":[50.14],"doors":[[0.0,4.75],[-6.52,4.72]],"dist_m":218.8},
+  {"id":"1S1E01DA-17500-B1","address":"3743 SE STEPHENS ST","use":"Single Family Residential","stories":1,"year":1911,"hero":false,"template":"craftsman_bungalow_1story","gx":-192.2,"gz":106.1,"lu":16.4,"lv":9.7,"yaw":1.552,"fit_rect":[-6.25,-3.88,5.03,3.88],"walk_rect":[-6.6,-4.63,5.43,4.73],"floor_y":[48.455],"doors":[[0.0,4.85],[-4.55,4.88]],"dist_m":219.5}
+ ]
+}
