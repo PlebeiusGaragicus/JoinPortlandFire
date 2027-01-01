@@ -644,19 +644,21 @@ def run_factory(max_buildings: int, batch_size: int, rings=None):
         subprocess.run(["scp", "-q", *send_files, f"{STUDIO_HOST}:{REMOTE_DIR}/"], check=True)
         subprocess.run(["ssh", "-o", "BatchMode=yes", STUDIO_HOST, f"mv {REMOTE_DIR}/st9_overnight_batch.json {REMOTE_DIR}/batch.json && ~/.cyberstudio/app/server/.venv/bin/python {REMOTE_DIR}/worker.py"], check=True)
 
-        # Pull back generated textures & QC results
-        pull_args = [f"{STUDIO_HOST}:{REMOTE_DIR}/batch_results.json"]
+        # Pull back generated textures & QC results cleanly
+        pull_dir = Path("/tmp/st9_pull")
+        pull_dir.mkdir(exist_ok=True)
+        subprocess.run(["scp", "-q", f"{STUDIO_HOST}:{REMOTE_DIR}/batch_results.json", str(pull_dir / "batch_results.json")], check=True)
+        res = json.loads((pull_dir / "batch_results.json").read_text())
+
+        tex_pulls = []
         for it in batch:
-            pull_args.append(f"{STUDIO_HOST}:{REMOTE_DIR}/{it['id']}_albedo.png")
-            pull_args.append(f"{STUDIO_HOST}:{REMOTE_DIR}/{it['id']}_normal.png")
-        subprocess.run(["scp", "-q", *pull_args, "/tmp/st9_pull/"], check=False)
-        Path("/tmp/st9_pull").mkdir(exist_ok=True)
-        subprocess.run(["scp", "-q", f"{STUDIO_HOST}:{REMOTE_DIR}/batch_results.json", "/tmp/st9_pull/batch_results.json"], check=True)
-        res = json.loads(Path("/tmp/st9_pull/batch_results.json").read_text())
+            bid = it["id"]
+            tex_pulls.append(f"{STUDIO_HOST}:{REMOTE_DIR}/{bid}_albedo.png")
+            tex_pulls.append(f"{STUDIO_HOST}:{REMOTE_DIR}/{bid}_normal.png")
+        subprocess.run(["scp", "-q", *tex_pulls, str(AI_DIR) + "/"], check=True)
 
         for it in batch:
             bid = it["id"]
-            subprocess.run(["scp", "-q", f"{STUDIO_HOST}:{REMOTE_DIR}/{bid}_albedo.png", f"{STUDIO_HOST}:{REMOTE_DIR}/{bid}_normal.png", str(AI_DIR) + "/"], check=True)
             rinfo = res.get(bid, {})
             it["status"] = "done"
             it["qc_score"] = rinfo.get("qc_score")
