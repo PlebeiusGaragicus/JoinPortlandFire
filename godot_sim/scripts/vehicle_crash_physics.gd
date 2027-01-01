@@ -354,14 +354,15 @@ class CrumpleJob:
 				if not split:
 					break
 
-		# 2. Windows inside the crush zone are gone.
+		# 2. Keep roof/upper cabin glass intact so SUVs never turn into hollow X-ray cages; only knock out
+		#    lower windshield/side-door glass directly at the crush core (y < 1.38m)!
 		var glass := nm.contains("Glass")
 		if glass:
 			var kept := PackedInt32Array()
 			for t in range(0, idx.size(), 3):
 				var mid := (body_v[idx[t]] + body_v[idx[t + 1]] + body_v[idx[t + 2]]) / 3.0
 				var ragged := 0.84 + 0.16 * sin(mid.x * 7.0 + mid.y * 9.0 + mid.z * 8.0 + d.phase)
-				if mid.distance_to(d.center) > reach * ragged:
+				if mid.y > 1.38 or mid.distance_to(d.center) > reach * 0.58 * ragged:
 					kept.append_array([idx[t], idx[t + 1], idx[t + 2]])
 			idx = kept
 
@@ -1192,6 +1193,9 @@ func _stage_scene(site: int) -> Dictionary:
 	var b := traffic.create_wreck(_model_list(s["b"]))
 	if a == null or b == null:
 		return {}
+	# Give staged MVC wrecks rich contrasting PNW metallic clearcoat paints + opaque dark privacy glass!
+	_style_wreck_materials(a.body, Color(0.05, 0.16, 0.09))   # Deep PNW Forest Green SUV
+	_style_wreck_materials(b.body, Color(0.11, 0.21, 0.35))   # Metallic Slate Blue Sedan
 	var p2: Vector2 = s["pos"]
 	var center := Vector3(p2.x, world_data.sample_height(p2.x, p2.y), p2.y)
 	# Nobody drives through a scene that is being staged.
@@ -1362,16 +1366,51 @@ func _plume(amount: int, life: float, tint: Color, size: Vector2, speed: Vector2
 	return e
 
 
+func _style_wreck_materials(node: Node, paint_col: Color) -> void:
+	## Gives staged MVC wrecks distinct rich PNW metallic clearcoat paints + solid glossy privacy glass!
+	if node is MeshInstance3D:
+		var mi := node as MeshInstance3D
+		if mi.mesh:
+			for s in range(mi.mesh.get_surface_count()):
+				var mat := mi.get_active_material(s)
+				if mat is StandardMaterial3D:
+					var sm := mat as StandardMaterial3D
+					var nm := sm.resource_name.to_lower()
+					if "glass" in nm or "window" in nm:
+						var gdup := sm.duplicate() as StandardMaterial3D
+						gdup.transparency = BaseMaterial3D.TRANSPARENCY_DISABLED
+						gdup.cull_mode = BaseMaterial3D.CULL_BACK
+						gdup.albedo_color = Color(0.025, 0.036, 0.050, 1.0)
+						gdup.metallic = 0.22
+						gdup.roughness = 0.045
+						gdup.metallic_specular = 1.0
+						gdup.clearcoat_enabled = true
+						gdup.clearcoat = 1.0
+						gdup.clearcoat_roughness = 0.02
+						mi.set_surface_override_material(s, gdup)
+					elif "body" in nm or "paint" in nm or "hood" in nm or "door" in nm:
+						var pdup := sm.duplicate() as StandardMaterial3D
+						pdup.albedo_color = paint_col
+						pdup.metallic = 0.46
+						pdup.roughness = 0.18
+						pdup.clearcoat_enabled = true
+						pdup.clearcoat = 1.0
+						pdup.clearcoat_roughness = 0.05
+						mi.set_surface_override_material(s, pdup)
+	for c in node.get_children():
+		_style_wreck_materials(c, paint_col)
+
+
 func _start_plume(rec: CrashRecord) -> void:
 	var v := rec.v
 	if v.is_cyclist:
 		return
 	var at := Vector3(0.0, minf(v.height * 0.55, 1.15), -v.half_len * 0.74)
-	rec.steam = _plume(44, 2.3, Color(0.93, 0.95, 0.97, 0.42), Vector2(0.7, 1.7), Vector2(1.2, 2.6))
+	rec.steam = _plume(78, 2.6, Color(0.95, 0.97, 0.99, 0.68), Vector2(0.85, 2.15), Vector2(1.6, 3.4))
 	rec.steam.name = "RadiatorSteam"
 	rec.steam.position = at
 	v.body.add_child(rec.steam)
-	rec.smoke = _plume(26, 3.8, Color(0.09, 0.09, 0.10, 0.38), Vector2(0.9, 2.5), Vector2(0.8, 1.7))
+	rec.smoke = _plume(36, 4.0, Color(0.08, 0.08, 0.09, 0.58), Vector2(1.0, 2.8), Vector2(0.9, 1.9))
 	rec.smoke.name = "HoodSmoke"
 	rec.smoke.position = at + Vector3(0.18, 0.05, 0.3)
 	v.body.add_child(rec.smoke)

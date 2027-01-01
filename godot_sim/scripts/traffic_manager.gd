@@ -10,8 +10,8 @@ extends Node3D
 ##   - V10 fleet + crash hooks: VehicleCrashPhysics takes over a vehicle with mark_crashed() & returns it with recover_vehicle().
 
 const VEHICLE_LAYER := 4
-const CULL_DIST := 420.0
-const LIGHT_CULL_DIST := 380.0
+const CULL_DIST := 215.0
+const LIGHT_CULL_DIST := 200.0
 const MIN_SPAWN_GAP := 28.0
 const PERCEPTION_STRIDE := 3        # each vehicle re-evaluates its surroundings every 3rd physics tick
 const STANDSTILL_GAP := 2.4
@@ -57,14 +57,7 @@ const EXTRA_LANE_CARS := 8
 ## [path, target width incl. mirrors, target height, body half width, cruise m/s]. Length is native. The bus, van &
 ## Subaru GLBs are up to 40% too wide/tall for a Portland lane, so width/height are normalized like Engine 9's.
 const CAR_MODELS := [
-	["res://assets_v4/car_tesla_y.glb", 1.96, 1.65, 0.96, 11.6],
-	["res://assets_v4/car_green_subaru.glb", 2.12, 1.70, 0.92, 11.3],
-	["res://assets_v4/car_black_sedan.glb", 2.02, 1.50, 0.93, 11.9],
-	["res://assets_v4/car_white_suv.glb", 2.04, 1.62, 0.95, 11.7],
-	["res://assets_v4/car_teal_hatchback.glb", 2.02, 1.60, 0.91, 11.1],
-	["res://assets_v4/car_delivery_van.glb", 2.50, 2.75, 1.02, 10.4],
-	# V10 fleet: nose = -Z like every model above, already at real-world size (so scale is ~1.0), and followed by the
-	# tail & head lamp centre heights measured from the GLBs.
+	# Pure V10 AAA Portland fleet (retired legacy blobby shells; nose = -Z, exact real-world dimensions)
 	["res://assets_v4/v10_veh_subaru_outback.glb", 1.88, 1.72, 0.92, 11.4, 0.86, 0.73],
 	["res://assets_v4/v10_veh_toyota_prius.glb", 1.80, 1.45, 0.88, 11.5, 0.97, 0.65],
 	["res://assets_v4/v10_veh_rivian_suv.glb", 2.02, 1.86, 0.98, 11.8, 1.13, 1.03],
@@ -628,7 +621,24 @@ func _prepare_model(spec: Array) -> bool:
 
 func _collect_meshes(n: Node, out: Array[MeshInstance3D]) -> void:
 	if n is MeshInstance3D and (n as MeshInstance3D).mesh != null:
-		out.append(n as MeshInstance3D)
+		var mi := n as MeshInstance3D
+		# Enforce solid glossy dark automotive privacy glass (eliminates hollow X-ray greenhouse look & alpha overdraw!)
+		for s in range(mi.mesh.get_surface_count()):
+			var mat := mi.get_active_material(s)
+			if mat is StandardMaterial3D:
+				var sm := mat as StandardMaterial3D
+				var nm := sm.resource_name.to_lower()
+				if "glass" in nm or "window" in nm:
+					sm.transparency = BaseMaterial3D.TRANSPARENCY_DISABLED
+					sm.cull_mode = BaseMaterial3D.CULL_BACK
+					sm.albedo_color = Color(0.025, 0.036, 0.050, 1.0)
+					sm.metallic = 0.22
+					sm.roughness = 0.045
+					sm.metallic_specular = 1.0
+					sm.clearcoat_enabled = true
+					sm.clearcoat = 1.0
+					sm.clearcoat_roughness = 0.02
+		out.append(mi)
 	for c in n.get_children():
 		_collect_meshes(c, out)
 

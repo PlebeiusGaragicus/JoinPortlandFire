@@ -271,6 +271,9 @@ func update_camera_and_mesh() -> void:
 	if not is_active:
 		return
 	_view_3p = 0.0 if is_first_person else 1.0
+	_body_yaw = look_yaw
+	if character:
+		character.rotation.y = _body_yaw
 	_cam_lag = Vector3.ZERO
 	_cam_y = global_position.y if is_inside_tree() else position.y
 	cam_1p.current = is_first_person
@@ -580,6 +583,8 @@ func _edge(id: String, now: bool) -> bool:
 	return now and not was
 
 
+var forced_hose_spray: bool = false
+
 func _read_actions(delta: float) -> void:
 	var captured := (not require_mouse_capture) or Input.mouse_mode == Input.MOUSE_MODE_CAPTURED
 	var lmb := Input.is_mouse_button_pressed(MOUSE_BUTTON_LEFT)
@@ -598,7 +603,7 @@ func _read_actions(delta: float) -> void:
 		_sprint_latch = not _sprint_latch
 
 	# Primary: throw, flow water or swing (holding keeps swinging)
-	is_spraying_hose = _primary_down and equipped_tool_id == HOSELINE and not _pole_sliding
+	is_spraying_hose = (_primary_down or forced_hose_spray) and equipped_tool_id == HOSELINE and not _pole_sliding
 	if _primary_down and not _pole_sliding:
 		if carried_object:
 			if clicked:

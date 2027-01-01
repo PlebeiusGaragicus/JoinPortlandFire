@@ -892,7 +892,19 @@ func _build_suite(key: String, street: Transform3D, obb: Array) -> void:
 
 	var n_lights := 3 if d > 20.0 else 2
 	for i in range(n_lights):
-		_add_light(frame * Vector3(0, h - 0.5, -d * (i + 0.5) / n_lights), 1.5 if key != "bagdad" else 5.0, maxf(w, d / n_lights) * 0.66 + 1.5)
+		_add_light(frame * Vector3(0, h - 0.5, -d * (i + 0.5) / n_lights), 2.4 if key != "bagdad" else 5.0, maxf(w, d / n_lights) * 0.66 + 1.5)
+	# Interior ReflectionProbe stops exterior blue sky-ambient from bleeding through roofs into walk-in shops!
+	var probe := ReflectionProbe.new()
+	probe.name = "InteriorProbe_" + key
+	probe.transform = frame * Transform3D(Basis.IDENTITY, Vector3(0.0, h * 0.5, -d * 0.5))
+	probe.size = Vector3(w + 0.4, h + 0.4, d + 0.4)
+	probe.interior = true
+	probe.ambient_mode = ReflectionProbe.AMBIENT_COLOR
+	probe.ambient_color = Color(0.26, 0.21, 0.16)
+	probe.ambient_color_energy = 0.36
+	probe.intensity = 0.55
+	probe.update_mode = ReflectionProbe.UPDATE_ONCE
+	add_child(probe)
 	suite_info[key] = {"frame": frame, "w": w, "d": d, "h": h, "ow": ow, "oh": oh, "door": float(s["door"]), "solids": _solids}
 	stats["interiors"] += 1
 

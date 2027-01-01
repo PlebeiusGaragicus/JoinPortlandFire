@@ -1243,7 +1243,7 @@ func _build_attic(asm: Assembly, level: Dictionary, columns: Array, joist_top: f
 				# Knee wall: closes the eave between the ceiling and the rafter feet
 				var foot := float(level["ceil"]) + BOARD_T
 				if wall_y > foot + 0.02:
-					asm.attic.append(_add_box(asm, "deck", Vector3(x + step * 0.5, 0.5 * (foot + wall_y), side), Basis.IDENTITY,
+					asm.attic.append(_add_box(asm, "deck", Vector3(x + step * 0.5, 0.5 * (foot + wall_y), side + (0.035 if side == span.x else -0.035)), Basis.IDENTITY,
 						Vector3(step + 0.004, wall_y - foot, 0.016), 0.2))
 		var rp := Vector3(x, ridge_y - 0.11, ridge_z)
 		if ridge_prev != Vector3.INF and absf(ridge_prev.z - ridge_z) < 0.3:
@@ -1294,11 +1294,13 @@ func _close_gables(asm: Assembly, level: Dictionary, columns: Array, joist_top: 
 			var z := whole.x + dz * (float(i) + 0.5)
 			if z > spans[0].x and z < spans[0].y and z > spans[1].x and z < spans[1].y:
 				continue                         # attic carries on at both sides
+			# A little inside the plan, clear of the plastered wall that runs on up the gable
+			var inward := -0.035 if z > spans[0].x and z < spans[0].y else 0.035
 			var side := whole.x if z < ridge_z else whole.y
 			var wall_y := minf(minf(joist_top + 0.34, _roof_y(roof, asm.half, Vector2(x, side)) - 0.05), ridge_y - 0.02)
-			var top := lerpf(wall_y, ridge_y, clampf((z - side) / (ridge_z - side), 0.0, 1.0))
+			var top := lerpf(wall_y, ridge_y, clampf((z - side) / (ridge_z - side), 0.0, 1.0)) + 0.045     # into the deck
 			if top > foot + 0.02:
-				asm.attic.append(_add_box(asm, "deck", Vector3(x, 0.5 * (foot + top), z), Basis.IDENTITY, Vector3(0.016, top - foot, dz + 0.004), 0.2))
+				asm.attic.append(_add_box(asm, "deck", Vector3(x + inward, 0.5 * (foot + top), z), Basis.IDENTITY, Vector3(0.016, top - foot, dz + 0.004), 0.2))
 
 
 ## Box member from a to b. `section` is width across and depth.
@@ -3193,9 +3195,9 @@ void fragment() {
 			float e = cell_edge(uv * 7.0 + warp * 2.6 + 3.0);
 			vec3 soot = vec3(0.022, 0.020, 0.018) * (0.5 + grain) * (0.55 + 1.1 * smoothstep(0.0, 0.25, e));
 			col = mix(col, soot, smoothstep(0.42, 0.95, heat));
-			float patches = smoothstep(0.50, 0.68, fbm(uv * 1.9 + 4.0) + 0.14 * smoothstep(0.8, 1.0, level));
-			float hot = smoothstep(0.55, 1.0, level) * smoothstep(0.75, 1.15, heat) * patches;
-			EMISSION = glow(1.0 - smoothstep(0.0, 0.02 + 0.06 * fbm(uv * 11.0), e), hot * 3.2, uv) + vec3(0.20, 0.022, 0.002) * hot * 0.12;
+			float patches = smoothstep(0.42, 0.64, fbm(uv * 1.9 + 4.0) + 0.18 * smoothstep(0.65, 1.0, level));
+			float hot = smoothstep(0.30, 0.90, level) * smoothstep(0.55, 1.05, heat) * patches;
+			EMISSION = glow(1.0 - smoothstep(0.0, 0.03 + 0.07 * fbm(uv * 11.0), e), hot * 6.5, uv) + vec3(0.35, 0.04, 0.004) * hot * 0.38;
 		}
 	}
 	ALBEDO = col;
@@ -3230,7 +3232,9 @@ void fragment() {
 	col = mix(col, col * vec3(0.42, 0.30, 0.22), smoothstep(0.05, 0.4, heat));
 	vec3 coal = mix(vec3(0.008), vec3(0.055, 0.052, 0.050), smoothstep(0.02, 0.30, block));
 	col = mix(col, coal, smoothstep(0.35, 0.8, heat));
-	EMISSION = glow(1.0 - smoothstep(0.0, 0.10, block), smoothstep(0.55, 1.0, level) * smoothstep(0.7, 1.1, heat) * smoothstep(0.42, 0.66, fbm(uv * 3.1 + 2.0)) * 3.0, uv);
+	float fissure = 1.0 - smoothstep(0.0, 0.22, block);
+	float ember_mask = smoothstep(0.18, 0.72, level) * smoothstep(0.35, 0.85, heat) * smoothstep(0.28, 0.62, fbm(uv * 2.8 + 2.0));
+	EMISSION = glow(fissure, ember_mask * 9.5, uv) + vec3(0.45, 0.06, 0.005) * ember_mask * 1.4;
 	}
 	ALBEDO = col;
 	ROUGHNESS = mix(rough, 0.95, smoothstep(0.1, 0.6, heat));

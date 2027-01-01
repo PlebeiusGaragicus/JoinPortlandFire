@@ -63,11 +63,11 @@ float vol(vec3 p) {
 }
 
 vec3 black_body(float heat) {
-	// Soot-laden flame: dull red edge, saturated orange body, yellow then near-white core
-	vec3 c = mix(vec3(0.16, 0.008, 0.0), vec3(0.95, 0.12, 0.006), smoothstep(0.0, 0.30, heat));
-	c = mix(c, vec3(1.25, 0.40, 0.035), smoothstep(0.24, 0.58, heat));
-	c = mix(c, vec3(1.50, 0.86, 0.22), smoothstep(0.54, 0.86, heat));
-	return mix(c, vec3(1.62, 1.18, 0.56), smoothstep(0.84, 1.15, heat));
+	// True HDR Backdraft fire ramp: deep crimson edge -> incandescent orange -> molten gold -> white-hot core
+	vec3 c = mix(vec3(0.26, 0.012, 0.0), vec3(1.38, 0.16, 0.008), smoothstep(0.0, 0.28, heat));
+	c = mix(c, vec3(2.15, 0.60, 0.045), smoothstep(0.22, 0.56, heat));
+	c = mix(c, vec3(2.90, 1.38, 0.28),  smoothstep(0.52, 0.84, heat));
+	return mix(c, vec3(3.65, 2.48, 1.12), smoothstep(0.82, 1.12, heat));
 }
 
 vec3 fire_glow(vec3 p) {
@@ -96,7 +96,7 @@ float layer_transmittance(vec3 cam, vec3 p) {
 	float len = max(length(d), 1e-3);
 	vec2 t = box_hit(o, d / len, vec3(-room_half.x, layer_bottom, -room_half.z), room_half);
 	float inside = max(min(t.y, len) - max(t.x, 0.0), 0.0);
-	return exp(-inside * layer_density * 0.55);
+	return exp(-inside * layer_density * 0.20);
 }
 
 void vertex() {
@@ -116,8 +116,8 @@ void vertex() {
 		v_world = origin + right * VERTEX.x * w + vec3(0.0, up * h, 0.0) + lean;
 		v_size = vec2(w, h);
 		v_data = vec4(INSTANCE_CUSTOM.x, INSTANCE_CUSTOM.y, 0.0, 0.0);
-		// A card the camera is standing in would only cost a screen of overdraw
-		if (length(to_cam.xz) < 1.1) {
+		// Use 3D distance so overhead attic flames directly above a pulled ceiling NEVER disappear!
+		if (length(to_cam) < 0.75) {
 			v_world = origin;
 		}
 		POSITION = PROJECTION_MATRIX * VIEW_MATRIX * vec4(v_world, 1.0);
@@ -223,7 +223,7 @@ void fragment() {
 			float den = layer_density * smoothstep(layer_bottom - 0.22, layer_bottom + 0.30, y) * (0.45 + 1.1 * n) + haze_below;
 			float a = 1.0 - exp(-den * dt);
 			vec3 pw = cam + to_world * (p - o);
-			vec3 lit = smoke_rgb * ambient_rgb * 0.55 + fire_glow(pw) * 0.045 * (0.55 + 0.9 * n);
+			vec3 lit = smoke_rgb * ambient_rgb * 0.16 + fire_glow(pw) * 0.055 * (0.45 + 1.05 * n);
 			rgb += lit * a * trans;
 			trans *= 1.0 - a;
 			if (trans < 0.02) {

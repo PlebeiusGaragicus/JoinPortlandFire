@@ -188,6 +188,10 @@ func _finish_setup() -> void:
 	name = "Engine9_V10_CabUpgrade"
 
 	_retire_legacy_mdt_placeholder()
+	# Retire legacy green Label3D digital dash readout so it never double-overlaps our AAA Pierce gauges!
+	if engine9._dash_digital_lbl != null:
+		engine9._dash_digital_lbl.visible = false
+	_polish_cockpit_interior_materials()
 	_build_layer4_cab_console()
 	_build_layer4_3d_gauge_needles()
 	_build_layer4_whelen_and_telltale_leds()
@@ -208,13 +212,50 @@ func update_mdc_telemetry(
 ) -> void:
 	_telemetry_supplied = true
 	var clean_call := callout_name.strip_edges()
-	_callout_name = clean_call if clean_call != "" else "STANDBY - ST9 1706 SE 39TH"
-	_hydrant_dist_m = maxf(0.0, hydrant_dist_m)
-	_hydrant_connected = hydrant_connected
-	_tank_gal = clampf(tank_gal, 0.0, 500.0)
+	var new_call := clean_call if clean_call != "" else "STANDBY - ST9 1706 SE 39TH"
+	var new_hyd_d := maxf(0.0, hydrant_dist_m)
+	var new_tank := clampf(tank_gal, 0.0, 500.0)
 	var clean_opt := opticom_str.strip_edges()
-	_opticom_str = clean_opt if clean_opt != "" else ("OPTICOM ARMED" if (engine9 and engine9.strobes_on) else "OPTICOM STANDBY")
-	_mdc_dirty = true
+	var new_opt := clean_opt if clean_opt != "" else ("OPTICOM ARMED" if (engine9 and engine9.strobes_on) else "OPTICOM STANDBY")
+	if new_call != _callout_name or absf(new_hyd_d - _hydrant_dist_m) >= 1.0 or hydrant_connected != _hydrant_connected or absf(new_tank - _tank_gal) >= 1.0 or new_opt != _opticom_str:
+		_callout_name = new_call
+		_hydrant_dist_m = new_hyd_d
+		_hydrant_connected = hydrant_connected
+		_tank_gal = new_tank
+		_opticom_str = new_opt
+		_mdc_dirty = true
+
+
+func _polish_cockpit_interior_materials() -> void:
+	## Neutralize over-bright pastel-pink A-pillar/dash materials on the legacy cockpit shell
+	## into authentic matte charcoal powder-coated Pierce aluminum & deep crimson cab trim!
+	if engine9 == null or engine9.cockpit_aaa == null:
+		return
+	var stack: Array[Node] = [engine9.cockpit_aaa]
+	while not stack.is_empty():
+		var n: Node = stack.pop_back()
+		if n is MeshInstance3D:
+			var mi := n as MeshInstance3D
+			if mi.mesh != null:
+				for s in range(mi.mesh.get_surface_count()):
+					var mat := mi.get_active_material(s)
+					if mat is StandardMaterial3D:
+						var sm := mat as StandardMaterial3D
+						var col := sm.albedo_color
+						var nm := sm.resource_name.to_lower()
+						# Convert washed-out light red / pinkish interior pillars & dash trim to rich Pierce charcoal/crimson
+						if col.r > 0.45 and col.g > 0.12 and col.r > col.g * 1.18 and not ("screen" in nm or "gauge" in nm or "dial" in nm):
+							var dup := sm.duplicate() as StandardMaterial3D
+							if "pillar" in nm or "frame" in nm or "dash" in nm or "console" in nm or col.g > 0.30:
+								dup.albedo_color = Color(0.11, 0.12, 0.14)
+								dup.metallic = 0.25
+								dup.roughness = 0.58
+							else:
+								dup.albedo_color = Color(0.28, 0.018, 0.018)
+								dup.roughness = 0.48
+							mi.set_surface_override_material(s, dup)
+		for c in n.get_children():
+			stack.append(c)
 
 
 func force_refresh_mdc() -> void:
@@ -669,17 +710,19 @@ func _process(delta: float) -> void:
 		_update_gauge_needles(delta)
 	_update_night_and_strobe_lighting(delta)
 
-	# Auto-update nearest hydrant distance if external caller hasn't driven telemetry yet
+	# Redraw live Toughbook MDC ONLY when seated inside 1P Cab (0.00 ms CPU cost on foot!)
 	_mdc_timer += delta
 	if _mdc_timer >= MDC_UPDATE_INTERVAL:
 		_mdc_timer = 0.0
-		if not _telemetry_supplied and engine9.world_data != null:
-			var hyd := engine9.world_data.find_nearest_hydrant(engine9.global_position.x, engine9.global_position.z)
-			_hydrant_dist_m = float(hyd.get("dist_m", 0.0))
-			_opticom_str = "OPTICOM ACTIVE" if (engine9.strobes_on and absf(engine9.speed_mps) > 1.0) else ("OPTICOM ARMED" if engine9.strobes_on else "STANDBY")
-		if in_cab or _mdc_dirty:
-			_redraw_mdc_texture()
-			_mdc_dirty = false
+		if in_cab:
+			if not _telemetry_supplied and engine9.world_data != null:
+				var hyd := engine9.world_data.find_nearest_hydrant(engine9.global_position.x, engine9.global_position.z)
+				_hydrant_dist_m = float(hyd.get("dist_m", 0.0))
+				_opticom_str = "OPTICOM ACTIVE" if (engine9.strobes_on and absf(engine9.speed_mps) > 1.0) else ("OPTICOM ARMED" if engine9.strobes_on else "STANDBY")
+				_mdc_dirty = true
+			if _mdc_dirty or absf(engine9.speed_mps) > 0.2 or engine9.strobes_on:
+				_redraw_mdc_texture()
+				_mdc_dirty = false
 
 
 func _update_gauge_needles(delta: float) -> void:
@@ -959,7 +1002,6 @@ func _redraw_mdc_texture() -> void:
 			_stroke_rect(kx, 296, 92, 30, 56, 82, 112, 1)
 			_draw_text(keys[i], kx + 18, 304, 2, 178, 202, 224)
 
-	_mdc_img.set_data(MDC_TEX_W, MDC_TEX_H, false, Image.FORMAT_RGBA8, _mdc_buf)
 	_mdc_tex.update(_mdc_img)
 
 
@@ -968,16 +1010,9 @@ func _fill_rect(x: int, y: int, w: int, h: int, r: int, g: int, b: int) -> void:
 	var y0 := maxi(0, y)
 	var x1 := mini(MDC_TEX_W, x + w)
 	var y1 := mini(MDC_TEX_H, y + h)
-	if x1 <= x0 or y1 <= y0:
+	if x1 <= x0 or y1 <= y0 or _mdc_img == null:
 		return
-	for py in range(y0, y1):
-		var row_off := (py * MDC_TEX_W + x0) * 4
-		for px in range(x0, x1):
-			_mdc_buf[row_off] = r
-			_mdc_buf[row_off + 1] = g
-			_mdc_buf[row_off + 2] = b
-			_mdc_buf[row_off + 3] = 255
-			row_off += 4
+	_mdc_img.fill_rect(Rect2i(x0, y0, x1 - x0, y1 - y0), Color8(r, g, b, 255))
 
 
 func _stroke_rect(x: int, y: int, w: int, h: int, r: int, g: int, b: int, th: int) -> void:

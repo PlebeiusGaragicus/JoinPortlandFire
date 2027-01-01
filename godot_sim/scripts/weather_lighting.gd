@@ -91,13 +91,14 @@ func _build_sky_and_environment() -> void:
 	env.adjustment_saturation = 1.12
 
 	env.ssao_enabled = true
-	env.ssao_radius = 1.25
-	env.ssao_intensity = 1.45
+	env.ssao_radius = 1.05
+	env.ssao_intensity = 1.82
 	env.ssil_enabled = false
 	env.ssr_enabled = false
-	env.ssr_max_steps = 24
-	env.ssr_fade_in = 0.15
-	env.ssr_fade_out = 2.0
+	env.ssr_max_steps = 48
+	env.ssr_fade_in = 0.08
+	env.ssr_fade_out = 2.4
+	env.ssr_depth_tolerance = 0.25
 
 	env.glow_enabled = true
 	env.glow_normalized = false
@@ -168,11 +169,11 @@ func _build_rain_system() -> void:
 	rain_particles.process_material = _rain_pmat
 
 	var streak := BoxMesh.new()
-	streak.size = Vector3(0.012, 0.64, 0.012)
+	streak.size = Vector3(0.0038, 0.50, 0.0038)
 	var rmat := StandardMaterial3D.new()
 	rmat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
 	rmat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
-	rmat.albedo_color = Color(0.76, 0.85, 0.96, 0.32)
+	rmat.albedo_color = Color(0.74, 0.82, 0.92, 0.16)
 	streak.material = rmat
 	rain_particles.draw_pass_1 = streak
 	add_child(rain_particles)
@@ -201,15 +202,15 @@ func set_pbot_streetlights(coords: Array) -> void:
 
 func add_station9_practical_lights(st9_z0: float, _chavez_x: float) -> void:
 	var interior_specs := [
-		["Bay1_Front", Vector3(-13.5, st9_z0 + 5.2, -4.55), Color(1.0, 0.92, 0.80), 4.2, 22.0],
-		["Bay1_Rear",  Vector3(-4.5,  st9_z0 + 5.2, -4.55), Color(1.0, 0.92, 0.80), 3.8, 22.0],
-		["Bay2_Light", Vector3(-11.0, st9_z0 + 5.2, -10.3), Color(1.0, 0.92, 0.80), 3.4, 20.0],
-		["Watch_Off",  Vector3(-21.2, st9_z0 + 3.2, 3.8),   Color(1.0, 0.86, 0.66), 3.2, 16.0],
-		["Dayroom_F1", Vector3(-8.0,  st9_z0 + 3.2, 4.4),   Color(1.0, 0.85, 0.64), 3.2, 16.0],
-		["Gym_F1",     Vector3(0.5,   st9_z0 + 3.2, 4.4),   Color(0.98, 0.95, 0.88), 2.8, 14.0],
-		["Captain_F2", Vector3(-22.0, st9_z0 + 6.9, 3.8),   Color(1.0, 0.85, 0.64), 3.0, 16.0],
-		["Bunks_F2",   Vector3(-11.0, st9_z0 + 6.9, 3.8),   Color(1.0, 0.85, 0.64), 3.2, 18.0],
-		["Canopy",     Vector3(-21.5, st9_z0 + 3.2, -2.0),  Color(1.0, 0.86, 0.65), 2.6, 14.0],
+		["Bay1_Front", Vector3(-13.5, st9_z0 + 5.2, -4.55), Color(1.0, 0.80, 0.52), 4.4, 24.0],
+		["Bay1_Rear",  Vector3(-4.5,  st9_z0 + 5.2, -4.55), Color(1.0, 0.82, 0.56), 3.8, 22.0],
+		["Bay2_Light", Vector3(-11.0, st9_z0 + 5.2, -10.3), Color(1.0, 0.80, 0.52), 3.8, 22.0],
+		["Watch_Off",  Vector3(-21.2, st9_z0 + 3.2, 3.8),   Color(1.0, 0.84, 0.60), 3.2, 16.0],
+		["Dayroom_F1", Vector3(-8.0,  st9_z0 + 3.2, 4.4),   Color(1.0, 0.82, 0.58), 3.2, 16.0],
+		["Gym_F1",     Vector3(0.5,   st9_z0 + 3.2, 4.4),   Color(0.98, 0.94, 0.84), 2.8, 14.0],
+		["Captain_F2", Vector3(-22.0, st9_z0 + 6.9, 3.8),   Color(1.0, 0.82, 0.56), 3.2, 16.0],
+		["Bunks_F2",   Vector3(-11.0, st9_z0 + 6.9, 3.8),   Color(1.0, 0.82, 0.56), 3.4, 18.0],
+		["Canopy",     Vector3(-21.5, st9_z0 + 3.2, -2.0),  Color(1.0, 0.78, 0.48), 3.2, 16.0],
 	]
 	for sp in interior_specs:
 		var l := OmniLight3D.new()
@@ -218,7 +219,8 @@ func add_station9_practical_lights(st9_z0: float, _chavez_x: float) -> void:
 		l.light_color = sp[2]
 		l.light_energy = sp[3]
 		l.omni_range = sp[4]
-		l.omni_attenuation = 1.4
+		l.omni_attenuation = 1.35
+		l.light_volumetric_fog_energy = 2.4
 		l.shadow_enabled = false
 		add_child(l)
 		interior_lights.append(l)
@@ -233,8 +235,13 @@ func register_wet_materials_in_tree(root: Node) -> void:
 				if mat is StandardMaterial3D:
 					var sm := mat as StandardMaterial3D
 					var nm := sm.resource_name.to_lower()
-					if "asphalt" in nm or "road_" in nm:
+					var mnm := mi.name.to_lower()
+					var is_asphalt := ("asphalt" in nm or "road_" in nm)
+					var is_concrete := ("apron" in nm or "concrete" in nm or "sidewalk" in nm or "curb" in nm or "apron" in mnm or "sidewalk" in mnm)
+					if is_asphalt or is_concrete:
 						var dup := sm.duplicate() as StandardMaterial3D
+						dup.set_meta("wet_kind", "asphalt" if is_asphalt else "concrete")
+						dup.set_meta("dry_albedo", dup.albedo_color)
 						mi.set_surface_override_material(s, dup)
 						wet_road_materials.append(dup)
 	for c in root.get_children():
@@ -386,21 +393,20 @@ func _process(delta: float) -> void:
 		time_of_day = fposmod(time_of_day + delta * time_speed, 24.0)
 		apply_all()
 
-	# Smoothly drift volumetric FBM clouds with live Portland wind vector!
-	if sky_mat:
-		var wind_vec := _get_wind_blow_xz()
-		var drift_speed := 0.0028 + wind_speed_mph * 0.00055
-		_wind_offset += wind_vec * drift_speed * delta
-		sky_mat.set_shader_parameter("wind_offset", _wind_offset)
+	# Smoothly drift volumetric FBM clouds with live Portland wind vector (throttled to 2 Hz so Metal doesn't re-bake sky cubemap every frame!)
+	_pool_tick += delta
+	if _pool_tick >= 0.45:
+		_pool_tick = 0.0
+		if sky_mat:
+			var wind_vec := _get_wind_blow_xz()
+			var drift_speed := 0.0028 + wind_speed_mph * 0.00055
+			_wind_offset += wind_vec * drift_speed * 0.45
+			sky_mat.set_shader_parameter("wind_offset", _wind_offset)
+		if follow_camera_node and not pbot_light_positions.is_empty():
+			_update_streetlight_pool(follow_camera_node.global_position)
 
 	if follow_camera_node and rain_particles.emitting:
 		rain_particles.global_position = follow_camera_node.global_position + Vector3(0.0, 16.0, 0.0)
-
-	# Recycle 10 real PBOT streetlight SpotLights around camera (~2 Hz)
-	_pool_tick += delta
-	if _pool_tick >= 0.45 and follow_camera_node and not pbot_light_positions.is_empty():
-		_pool_tick = 0.0
-		_update_streetlight_pool(follow_camera_node.global_position)
 
 
 func _update_streetlight_pool(cam_pos: Vector3) -> void:
@@ -483,22 +489,31 @@ func apply_all() -> void:
 
 	moon_light.light_energy = night_factor * (0.58 - overcast_f * 0.18)
 
-	# 5. Filmic Exposure, Cool Sky Bounce & GI
-	env.ambient_light_sky_contribution = 0.90
-	env.ambient_light_energy = lerpf(0.95, 0.48, night_factor) * (1.0 - rain_f * 0.18)
-	env.tonemap_exposure = lerpf(0.94, 1.18, night_factor)
-	env.glow_bloom = lerpf(0.07, 0.28, night_factor) + fog_f * 0.08
+	# 5. Filmic Exposure, Grounded Contrast & Cinematic Night Bloom
+	env.ambient_light_sky_contribution = 0.88
+	env.ambient_light_energy = lerpf(0.74, 0.52, night_factor) * (1.0 - rain_f * 0.14)
+	env.tonemap_exposure = lerpf(0.95, 1.22, night_factor)
+	env.glow_blend_mode = Environment.GLOW_BLEND_MODE_SCREEN if night_factor > 0.30 else Environment.GLOW_BLEND_MODE_SOFTLIGHT
+	env.glow_hdr_threshold = lerpf(1.85, 1.08, night_factor)
+	env.glow_intensity = lerpf(0.35, 0.62, night_factor)
+	env.glow_bloom = lerpf(0.07, 0.24, night_factor) + fog_f * 0.08
 
-	# 6. Atmospheric & Volumetric Fog
-	var fog_col := Color(0.66, 0.79, 0.94).lerp(Color(0.90, 0.54, 0.32), sunset * 0.72).lerp(Color(0.05, 0.07, 0.13), night_factor)
+	# 6. Atmospheric & Volumetric Fog (includes Golden-Hour scatter & cool indigo rain air!)
+	var fog_col := Color(0.66, 0.79, 0.94).lerp(Color(0.92, 0.56, 0.30), sunset * 0.76).lerp(Color(0.06, 0.08, 0.15), night_factor)
 	if overcast_f > 0.25 or fog_f > 0.25:
-		var gray_fog := Color(0.47, 0.51, 0.56).lerp(Color(0.28, 0.31, 0.36), rain_f * 0.65)
-		fog_col = fog_col.lerp(gray_fog, maxf(overcast_f, fog_f) * (1.0 - night_factor * 0.78))
+		var gray_fog := Color(0.47, 0.51, 0.56).lerp(Color(0.28, 0.33, 0.42), rain_f * 0.70)
+		fog_col = fog_col.lerp(gray_fog, maxf(overcast_f, fog_f) * (1.0 - night_factor * 0.74))
 	env.fog_light_color = fog_col
-	env.fog_density = 0.000040 + overcast_f * 0.00022 + rain_f * 0.00068 + fog_f * 0.0044
-	env.volumetric_fog_enabled = (is_raining or fog_f > 0.45 or night_factor > 0.42)
-	env.volumetric_fog_density = 0.0012 + rain_f * 0.0056 + fog_f * 0.020 + night_factor * 0.0018
-	env.volumetric_fog_albedo = fog_col.lerp(Color(0.75, 0.80, 0.86), 0.30)
+	env.fog_density = 0.000038 + overcast_f * 0.00018 + rain_f * 0.00052 + fog_f * 0.0042
+	env.volumetric_fog_enabled = (is_raining or fog_f > 0.45 or night_factor > 0.42 or sunset > 0.22)
+	env.volumetric_fog_density = maxf(0.0012 + rain_f * 0.0058 + fog_f * 0.020 + night_factor * 0.0018, sunset * 0.0028)
+	env.volumetric_fog_anisotropy = clampf(lerpf(0.55, 0.80, maxf(sunset, rain_f * 0.85)), 0.45, 0.84)
+	var vf_alb := fog_col.lerp(Color(0.74, 0.80, 0.88), 0.28)
+	if is_raining and night_factor > 0.20:
+		vf_alb = Color(0.28, 0.35, 0.48)
+	elif sunset > 0.22 and not is_raining:
+		vf_alb = vf_alb.lerp(Color(1.0, 0.78, 0.46), sunset * 0.82)
+	env.volumetric_fog_albedo = vf_alb
 
 	# 7. Wind-Tilted Rain Curtain Scaled Continuously by rain_intensity
 	if rain_particles:
@@ -511,20 +526,31 @@ func apply_all() -> void:
 			_rain_pmat.initial_velocity_min = lerpf(18.0, 25.0, rain_f)
 			_rain_pmat.initial_velocity_max = lerpf(22.0, 30.0, rain_f)
 
-	# Enable expensive Screen-Space Reflections ONLY when roads are damp/wet -> high FPS in clear weather!
+	# Enable Screen-Space Reflections when roads are wet/rainy
 	env.ssr_enabled = (road_wetness > 0.45 or is_raining or fog_f > 0.45)
 
-	# 8. Wet PNW Asphalt & Terrain PBR Reflections
+	# 8. Wet PNW Asphalt & Concrete Apron Dielectric Reflections (METALLIC = 0.0 so water mirrors sky/neon!)
 	for mat in wet_road_materials:
 		if mat != null:
-			mat.roughness = lerpf(0.76, 0.12, road_wetness)
-			mat.metallic = lerpf(0.02, 0.20, road_wetness)
+			var kind := str(mat.get_meta("wet_kind", "asphalt"))
+			var dry_col: Color = mat.get_meta("dry_albedo", Color.WHITE)
+			mat.metallic = 0.0
+			if kind == "concrete":
+				mat.roughness = lerpf(0.84, 0.22, road_wetness)
+				mat.metallic_specular = lerpf(0.32, 0.82, road_wetness)
+				var dark_k := lerpf(1.0, 0.62, road_wetness)
+				mat.albedo_color = Color(dry_col.r * dark_k, dry_col.g * dark_k, dry_col.b * dark_k, dry_col.a)
+			else:
+				mat.roughness = lerpf(0.78, 0.09, road_wetness)
+				mat.metallic_specular = lerpf(0.36, 0.94, road_wetness)
+				var dark_a := lerpf(1.0, 0.56, road_wetness)
+				mat.albedo_color = Color(dry_col.r * dark_a, dry_col.g * dark_a, dry_col.b * dark_a, dry_col.a)
 	for sh_m in wet_terrain_shaders:
 		if sh_m != null:
 			sh_m.set_shader_parameter("wetness", road_wetness)
 
 	for il in interior_lights:
 		if is_instance_valid(il):
-			il.light_energy = lerpf(2.8, 7.8, night_factor)
+			il.light_energy = lerpf(3.0, 9.8, maxf(night_factor, rain_f * 0.55))
 	if follow_camera_node:
 		_update_streetlight_pool(follow_camera_node.global_position)

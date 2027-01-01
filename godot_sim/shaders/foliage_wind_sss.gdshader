@@ -25,7 +25,7 @@ uniform float alpha_scissor      : hint_range(0.05, 0.95) = 0.42;
 uniform float alpha_aa_edge      : hint_range(0.0, 0.95)  = 0.30;
 uniform float normal_depth       : hint_range(0.0, 2.0)   = 0.42;
 uniform float dry_roughness      : hint_range(0.45, 0.98) = 0.80;
-uniform float ao_strength        : hint_range(0.0, 1.0)   = 0.58;
+uniform float ao_strength        : hint_range(0.0, 1.0)   = 0.42;
 
 // Multi-frequency Oregon wind sway
 uniform float wind_strength      : hint_range(0.0, 2.5)   = 0.35;
@@ -34,8 +34,8 @@ uniform vec2  wind_direction     = vec2(0.82, 0.57);
 uniform float canopy_height      : hint_range(1.0, 30.0)  = 11.0;
 
 // Backlit sun subsurface scattering (transmittance)
-uniform vec3  backlight_color    : source_color = vec3(0.58, 0.82, 0.18);
-uniform float backlight_strength : hint_range(0.0, 2.5)   = 1.35;
+uniform vec3  backlight_color    : source_color = vec3(0.68, 0.88, 0.22);
+uniform float backlight_strength : hint_range(0.0, 3.0)   = 2.15;
 
 // Per-tree & per-cluster botanical color variation
 uniform vec3  hue_shift_warm     : source_color = vec3(1.07, 1.02, 0.89);
@@ -110,9 +110,10 @@ void vertex() {
 		float vert_world = flut_y * gust - abs(sway_disp) * 0.08 * sway_w;
 		vec3 disp_world  = vec3(horiz_world.x, vert_world, horiz_world.y) * wind_strength;
 
-		// Transform world-space wind displacement cleanly into local mesh space (MultiMesh safe!)
-		mat3 inv_model = inverse(mat3(MODEL_MATRIX));
-		VERTEX += inv_model * disp_world;
+		// Transform world-space wind displacement cheaply into local mesh space (uniform tree scale: transpose / s^2!)
+		mat3 m3 = mat3(MODEL_MATRIX);
+		float s2 = max(dot(m3[0], m3[0]), 0.0001);
+		VERTEX += (transpose(m3) * disp_world) / s2;
 	}
 }
 
@@ -140,16 +141,15 @@ void fragment() {
 	col = mix(vec3(luma), col, 1.0 + wetness * 0.18);
 	col *= mix(1.0, 0.65, wetness);
 
-	// Canopy interior Ambient Occlusion (volumetric depth without crushing outer backlight!)
-	float canopy_ao = mix(1.0, clamp(v_ao, 0.48, 1.0), ao_strength);
+	// Canopy interior Ambient Occlusion (volumetric depth without crushing outer conifers to black!)
+	float canopy_ao = mix(1.0, clamp(v_ao, 0.64, 1.0), ao_strength);
 
-	// Physical Backlit Sun Subsurface Scattering (transmits warmly through leaf blades & petals,
-	// attenuated on dark woody twigs so stems stay solid opaque)
+	// Physical Backlit Sun Subsurface Scattering (keep conifer needles lush emerald, not pitch black!)
 	float c_max     = max(tex_alb.r, max(tex_alb.g, tex_alb.b));
 	float c_min     = min(tex_alb.r, min(tex_alb.g, tex_alb.b));
 	float chroma    = c_max - c_min;
 	float tex_luma  = dot(tex_alb.rgb, vec3(0.299, 0.587, 0.114));
-	float blade_mask = clamp(smoothstep(0.03, 0.15, chroma) + smoothstep(0.42, 0.68, tex_luma), 0.18, 1.0);
+	float blade_mask = clamp(smoothstep(0.03, 0.15, chroma) + smoothstep(0.42, 0.68, tex_luma), 0.52, 1.0);
 	vec3 sss_tint   = mix(col * 1.25, backlight_color * (0.50 + 0.85 * tex_luma), 0.62);
 
 	// Realistic botanical surface response: soft matte-waxy leaves when dry (zero cold plastic sky mirror!),

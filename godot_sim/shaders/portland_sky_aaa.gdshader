@@ -193,10 +193,10 @@ void sky() {
 	vec3 twi_horiz  = mix(vec3(0.095, 0.105, 0.185), vec3(0.440, 0.215, 0.185), sun_side);
 	vec3 col_twi = mix(twi_zenith, twi_horiz, pow(inv_up, 2.8));
 
-	// Deep navy starry night + very subtle Portland horizon skyglow
-	vec3 ngt_zenith = vec3(0.005, 0.011, 0.030);
-	vec3 ngt_horiz  = vec3(0.024, 0.036, 0.062);
-	vec3 col_night = mix(ngt_zenith, ngt_horiz, pow(inv_up, 3.2));
+	// Deep rain-indigo Cyberpunk Portland night sky + warm sodium-violet urban horizon light-pollution glow
+	vec3 ngt_zenith = vec3(0.014, 0.024, 0.052);
+	vec3 ngt_horiz  = vec3(0.072, 0.054, 0.068);
+	vec3 col_night = mix(ngt_zenith, ngt_horiz, pow(inv_up, 2.8));
 
 	// Blend base clear atmosphere smoothly across full 24h cycle
 	vec3 atmo = col_night;
@@ -214,7 +214,7 @@ void sky() {
 	float overcast_atmo = smoothstep(0.48, 0.96, cloud_cover);
 	vec3 pnw_gray_day = mix(vec3(0.46, 0.51, 0.57), vec3(0.24, 0.27, 0.31), rain_intensity);
 	vec3 pnw_gray_set = vec3(0.42, 0.32, 0.28) * (1.0 - rain_intensity * 0.45);
-	vec3 pnw_gray_ngt = vec3(0.020, 0.025, 0.036);
+	vec3 pnw_gray_ngt = vec3(0.044, 0.040, 0.058);
 	vec3 overcast_col = mix(pnw_gray_ngt, pnw_gray_day, day_t);
 	overcast_col = mix(overcast_col, pnw_gray_set, sunset_t * 0.55);
 
@@ -304,7 +304,7 @@ void sky() {
 			vec3 c_base_day = mix(vec3(0.44, 0.52, 0.64), vec3(0.30, 0.34, 0.40), smoothstep(0.55, 0.95, cloud_cover));
 			c_base_day = mix(c_base_day, vec3(0.14, 0.16, 0.20), rain_intensity * 0.88);
 			vec3 c_base_set = mix(vec3(0.28, 0.20, 0.28), vec3(0.16, 0.13, 0.17), rain_intensity * 0.75);
-			vec3 c_base_ngt = vec3(0.018, 0.024, 0.038);
+			vec3 c_base_ngt = mix(vec3(0.026, 0.036, 0.058), vec3(0.098, 0.066, 0.060), cloud_cover * (0.45 + 0.55 * h_grad));
 
 			vec3 cloud_shade_col = c_base_ngt;
 			cloud_shade_col = mix(cloud_shade_col, c_base_set, max(twilight_t * 0.7, sunset_t * 0.85));

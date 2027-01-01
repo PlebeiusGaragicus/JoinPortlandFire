@@ -812,12 +812,12 @@ func connect_nearest_hydrant(actor_pos: Vector3, engine9_pos: Vector3, engine9_n
 	## engine9_node is optional; it is looked up so the hose can end on the real pump panel side.
 	if world_data == null or world_data.hydrants.is_empty():
 		return {"ok": false, "msg": "No hydrant data loaded"}
-	if hydrant_connected:
-		return {"ok": true, "msg": "5\" LDH supply already charged"}
 	var h := world_data.find_nearest_hydrant(actor_pos.x, actor_pos.z)
 	var dist := float(h["dist_m"])
 	if dist > HYDRANT_RANGE_M:
 		return {"ok": false, "msg": "Nearest hydrant is %.0f m away (get within %.1f m)" % [dist, HYDRANT_RANGE_M]}
+	if hydrant_connected:
+		return {"ok": true, "msg": "5\" LDH supply already charged"}
 	var hp: Vector3 = h["pos"]
 	var lay := Vector2(hp.x - engine9_pos.x, hp.z - engine9_pos.z).length()
 	if lay > MAX_LDH_M:
@@ -1129,14 +1129,14 @@ func _build_visuals() -> void:
 	_room_smoke.custom_aabb = AABB(Vector3(-1.5, -2.5, -1.5), Vector3(3.0, 5.0, 3.0))
 	_vfx_flags(_room_smoke)
 
-	for i in range(2):
+	for i in range(3):
 		var l := OmniLight3D.new()
 		l.name = "Fire_Light_%d" % i
-		l.layers = VFX_LAYER
-		l.light_color = Color(1.0, 0.43, 0.12)
+		l.light_color = Color(1.0, 0.34, 0.05) if i == 2 else Color(1.0, 0.38, 0.08)
 		l.light_energy = 0.0
-		l.light_specular = 0.35
-		l.omni_attenuation = 1.1
+		l.light_specular = 0.55
+		l.light_volumetric_fog_energy = 3.2
+		l.omni_attenuation = 1.15
 		l.shadow_enabled = false
 		l.visible = false
 		add_child(l)
@@ -1240,8 +1240,8 @@ void vertex() {
 	metres = length(velocity) * t;
 	vec3 side = cross(normalize(v), CAMERA_POSITION_WORLD - p);
 	side = side / max(length(side), 0.001);
-	float spread = ribbon < 0.5 ? 0.0055 : (ribbon < 1.5 ? 0.014 : 0.027);
-	float w = (0.020 + metres * spread) * mix(0.8, 1.15, flow);
+	float spread = ribbon < 0.5 ? 0.010 : (ribbon < 1.5 ? 0.024 : 0.044);
+	float w = (0.038 + metres * spread) * mix(0.85, 1.25, flow);
 	world = p + side * UV.y * w;
 	POSITION = PROJECTION_MATRIX * VIEW_MATRIX * vec4(world, 1.0);
 }
@@ -1251,14 +1251,14 @@ void fragment() {
 	float n = textureLod(noise_vol, vec3(along * 0.16, UV.y * 0.22 + ribbon * 0.37, clock * 0.5), 0.0).r;
 	float f = textureLod(noise_vol, vec3(along * 0.60, UV.y * 0.75, ribbon * 0.21 + clock * 0.9), 0.0).r;
 	float edge = 1.0 - smoothstep(0.35, 1.0, abs(UV.y));
-	// Solid rope at the tip, tearing into strings and droplets down range
+	// Solid pressurized rope at nozzle, tearing into bright mist down range
 	float broken = smoothstep(1.5, 15.0, metres);
-	float body = smoothstep(mix(0.10, 0.44, broken), mix(0.45, 0.72, broken), n * 0.55 + f * 0.55 + (ribbon < 0.5 ? 0.14 : 0.0));
-	float a = edge * body * (ribbon < 0.5 ? 0.92 : (ribbon < 1.5 ? 0.46 : 0.24));
+	float body = smoothstep(mix(0.06, 0.38, broken), mix(0.40, 0.68, broken), n * 0.55 + f * 0.55 + (ribbon < 0.5 ? 0.18 : 0.04));
+	float a = edge * body * (ribbon < 0.5 ? 0.96 : (ribbon < 1.5 ? 0.58 : 0.32));
 	vec3 view = normalize(CAMERA_POSITION_WORLD - world);
-	float back = pow(clamp(dot(-view, sun_dir) * 0.5 + 0.5, 0.0, 1.0), 4.0);
-	float glint = pow(clamp(f * 1.5 - 0.25, 0.0, 1.0), 7.0);
-	vec3 col = vec3(0.74, 0.84, 0.92) * (ambient_rgb * 1.05 + sun_rgb * (0.38 + 0.8 * back)) + sun_rgb * glint * 1.6;
+	float back = pow(clamp(dot(-view, sun_dir) * 0.5 + 0.5, 0.0, 1.0), 3.2);
+	float glint = pow(clamp(f * 1.5 - 0.22, 0.0, 1.0), 5.5);
+	vec3 col = vec3(0.92, 0.96, 1.0) * (ambient_rgb * 1.25 + sun_rgb * (0.65 + 1.10 * back)) + sun_rgb * glint * 2.4;
 	vec3 d = world - glow_a.xyz;
 	col += vec3(1.0, 0.42, 0.10) * glow_a.w * (0.25 + glint) / (1.0 + dot(d, d) * 0.15);
 	ALBEDO = col;
@@ -1462,7 +1462,8 @@ func _update_environment() -> void:
 		m.set_shader_parameter("haze_density", haze_d)
 	_night = night
 	# A flame bright enough to read at noon would clip to white at night exposure
-	_flame_mat.set_shader_parameter("energy", lerpf(1.60, 1.25, night))
+	# Keep black-body HDR crisp and saturated (avoids ACES yellow-white bloom blowout inside close rooms!)
+	_flame_mat.set_shader_parameter("energy", lerpf(1.45, 1.05, night))
 	for m: ShaderMaterial in [_column_mat, _vent_mat]:
 		m.set_shader_parameter("smoke_rgb", Vector3(0.044, 0.042, 0.042))
 	_room_mat.set_shader_parameter("smoke_rgb", Vector3(0.050, 0.046, 0.044))
@@ -1528,7 +1529,12 @@ func _update_fire_visuals() -> void:
 			for j in range(2):
 				var s := float(i) * 2.17 + float(j) * 5.3
 				var off := _frame.basis * Vector3(sin(s * 3.7) * cw * 0.3, 0.0, cos(s * 1.9) * cd * 0.3)
-				n = _flame(n, _indoors(base + off, cw), lerpf(0.6, cw, inten), minf(0.5 + 0.9 * inten, 1.25), s, inten, Vector3.ZERO)
+				n = _flame(n, _indoors(base + off, cw), lerpf(0.75, cw * 1.15, inten), minf(0.65 + 1.05 * inten, 1.45), s, inten, Vector3.ZERO)
+			# When ceiling drywall is pulled below a burning attic bay, lick blazing flames right through the exposed joists!
+			if bool(c["open"]) and inten > 0.12:
+				var lick_p := base
+				lick_p.y = _ceiling_y - 0.42
+				n = _flame(n, _indoors(lick_p, cw * 1.25), cw * 1.25, 1.05, float(i) * 4.7 + 1.1, FLOATING + minf(inten * 1.15, 1.0), Vector3.ZERO)
 
 	for vi in range(_vents.size()):
 		var v := _vents[vi]
@@ -1582,8 +1588,8 @@ func _update_fire_visuals() -> void:
 			s = clampf(0.35 * _smoke_fill + 0.75 * e, 0.0, 1.0)
 		src.append([(v["pos"] as Vector3) + Vector3.UP * 0.55, v["out"], s, 1.0 if bool(v["open"]) else 0.5])
 	for ev in _eaves:
-		var s := clampf(_average_intensity(ATTIC) * 0.7 + float(cells[ev["cell"]]["intensity"]) * 0.5, 0.0, 0.85)
-		src.append([ev["pos"], ev["out"], s, 0.85])
+		var s := clampf(_average_intensity(ATTIC) * 0.85 + _average_intensity(ROOM) * 0.45 + float(cells[ev["cell"]]["intensity"]) * 0.5, 0.0, 0.95)
+		src.append([ev["pos"], ev["out"], s, 0.95])
 	var mm := _vent_smoke.multimesh
 	var shown := 0
 	for si in range(mini(src.size(), VENT_SOURCES)):
@@ -1667,12 +1673,31 @@ func _update_lights() -> void:
 			w += e
 		centre /= maxf(w, 0.001)
 		centre.y = minf(centre.y + 0.5, _ceiling_y - 0.5) if room > 0.004 else _ceiling_y + 0.6
-		var heart := clampf(sqrt(room) + attic * 0.3, 0.0, 1.2)
+		var heart := clampf(sqrt(room) + attic * 0.35, 0.0, 1.25)
 		_lights[0].visible = true
 		_lights[0].global_position = centre
-		_lights[0].omni_range = 8.0 + 7.0 * heart
-		_lights[0].light_energy = (0.25 + 1.15 * heart) * flick
-		ga = Vector4(centre.x, centre.y, centre.z, heart * 2.6 * flick)
+		_lights[0].omni_range = 10.0 + 7.0 * heart
+		_lights[0].light_energy = (1.4 + 3.0 * heart) * flick
+		ga = Vector4(centre.x, centre.y, centre.z, heart * 2.4 * flick)
+
+		# Light 2 sits inside the burning concealed attic void so pulling ceiling floods charred joists & pike pole with molten firelight!
+		if _lights.size() >= 3:
+			var a_ctr := Vector3.ZERO
+			var aw := 0.0
+			for c in cells:
+				if int(c["layer"]) == ATTIC:
+					var ae := float(c["intensity"])
+					a_ctr += (c["pos"] as Vector3) * ae
+					aw += ae
+			if aw > 0.02:
+				a_ctr /= aw
+				a_ctr.y = _ceiling_y + 0.48
+				_lights[2].visible = true
+				_lights[2].global_position = a_ctr
+				_lights[2].omni_range = 13.0
+				_lights[2].light_energy = (1.8 + 3.6 * clampf(sqrt(attic), 0.0, 1.2)) * flick
+			else:
+				_lights[2].visible = false
 
 		# Light 1 stands outside the window facing the viewer, or on the burning roof
 		var cam := _camera_position()

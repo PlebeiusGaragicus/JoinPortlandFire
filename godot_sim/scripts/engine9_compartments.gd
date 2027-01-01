@@ -619,7 +619,13 @@ func _mesh_nodes(node: Node) -> Array[MeshInstance3D]:
 
 func _set_layers(node: Node, mask: int) -> void:
 	if node is VisualInstance3D and not node is Light3D:
-		(node as VisualInstance3D).layers = mask
+		var vi := node as VisualInstance3D
+		vi.layers = mask
+		if vi is GeometryInstance3D:
+			var gi := vi as GeometryInstance3D
+			gi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+			gi.visibility_range_end = 65.0
+			gi.visibility_range_end_margin = 10.0
 	for c in node.get_children():
 		_set_layers(c, mask)
 

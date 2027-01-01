@@ -30,9 +30,9 @@ const CONE_RANGE: float = 340.0
 const LAMP_HEAD_Y: float = 8.25
 const LAMP_HEAD_FORWARD: float = 2.36       # Along local -Z of the pole
 const CONE_LENGTH: float = 8.2
-const CONE_TOP_RADIUS: float = 0.17
-const CONE_BOTTOM_RADIUS: float = 3.7
-const CONE_SIDES: int = 24
+const CONE_TOP_RADIUS: float = 0.28
+const CONE_BOTTOM_RADIUS: float = 4.6
+const CONE_SIDES: int = 32
 const LAMP_MIN_SPACING: float = 2.5         # Twin records of one pole would double the light
 const CORRIDOR_PRIORITY: float = 0.45       # Corridor lamps sort as if this much closer
 
@@ -60,17 +60,17 @@ const STREETS: Dictionary = {
 }
 
 const NEON: Dictionary = {
-	"gold": Color(1.0, 0.70, 0.22),
-	"amber": Color(1.0, 0.62, 0.12),
-	"apricot": Color(1.0, 0.60, 0.34),
-	"warm": Color(1.0, 0.80, 0.45),
-	"edison": Color(1.0, 0.66, 0.30),
-	"ruby": Color(1.0, 0.07, 0.12),
-	"crimson": Color(1.0, 0.05, 0.07),
-	"rose": Color(1.0, 0.14, 0.55),
-	"teal": Color(0.05, 0.85, 0.90),
-	"blue": Color(0.14, 0.36, 1.0),
-	"emerald": Color(0.08, 0.95, 0.42),
+	"gold": Color(1.0, 0.54, 0.10),
+	"amber": Color(1.0, 0.48, 0.08),
+	"apricot": Color(1.0, 0.50, 0.22),
+	"warm": Color(1.0, 0.72, 0.36),
+	"edison": Color(1.0, 0.58, 0.22),
+	"ruby": Color(1.0, 0.04, 0.10),
+	"crimson": Color(1.0, 0.03, 0.06),
+	"rose": Color(0.95, 0.10, 0.48),
+	"teal": Color(0.02, 0.74, 0.88),
+	"blue": Color(0.08, 0.34, 1.0),
+	"emerald": Color(0.05, 0.88, 0.38),
 }
 
 ## Pool rows: [x, side (-1 north, +1 south), half length along the street, colour, brightness = 1]
@@ -144,10 +144,10 @@ const SKYLINE_TRI_BUDGET: int = 900
 
 const SKYLINE_CODE: String = """
 shader_type spatial;
-render_mode cull_back, diffuse_lambert, specular_disabled;
+render_mode cull_back, diffuse_lambert, specular_disabled, fog_disabled;
 // UV = metres along the wall / up; UV2 = (kind, seed)
 uniform float night_factor : hint_range(0.0, 1.0) = 0.0;
-uniform float window_energy = 1.5;
+uniform float window_energy = 3.2;
 varying flat vec2 v_kind;
 float h21(vec2 p) {
 	vec3 q = fract(vec3(p.xyx) * 0.1031);
@@ -194,7 +194,7 @@ void fragment() {
 		float streak = h21(vec2(floor(UV.x / 9.0), 3.0));
 		glow = vec3(1.0, 0.62, 0.30) * streak * streak * 0.14;
 	}
-	ALBEDO = base;
+	ALBEDO = mix(base, vec3(0.045, 0.036, 0.052), 0.38 * night);
 	ROUGHNESS = 0.85;
 	EMISSION = glow * night;
 }
@@ -211,7 +211,7 @@ varying flat vec2 v_kind;
 varying float v_reach;
 void vertex() {
 	v_kind = UV2;
-	v_reach = exp(-distance((MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz, CAMERA_POSITION_WORLD) * fog_density)
+	v_reach = exp(-distance((MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz, CAMERA_POSITION_WORLD) * min(fog_density, 0.00024))
 			* smoothstep(0.08, 0.60, night_factor);
 }
 void fragment() {
@@ -219,8 +219,8 @@ void fragment() {
 	if (v_kind.x < 0.5) {
 		float side = max(1.0 - UV.x * UV.x, 0.0);
 		float up = clamp(UV.y, 0.0, 1.0);
-		a = side * side * exp(-up * 3.2) * (1.0 - up) * (1.0 - up) * smoothstep(-0.12, 0.05, UV.y);
-		a *= 0.30 * (1.0 + 0.7 * cloud_cover);      // Low cloud throws the city light back
+		a = side * side * exp(-up * 3.0) * (1.0 - up) * (1.0 - up) * smoothstep(-0.12, 0.05, UV.y);
+		a *= 0.78 * (1.0 + 0.75 * cloud_cover);      // Low Portland clouds catch downtown amber-violet skyglow
 	} else if (v_kind.x < 1.5) {
 		// Red beacon, 30 flashes a minute, never fully dark
 		float blink = smoothstep(0.35, 0.95, sin(TIME * 3.1415927 + v_kind.y * 6.2831853));
@@ -484,7 +484,7 @@ func _cone_mesh() -> ArrayMesh:
 		normals.append(n)
 		if i < CONE_SIDES:
 			var k := i * 2
-			indices.append_array(PackedInt32Array([k, k + 2, k + 1, k + 1, k + 2, k + 3]))
+			indices.append_array(PackedInt32Array([k, k + 1, k + 2, k + 1, k + 3, k + 2]))
 	return _array_mesh(verts, normals, indices)
 
 
@@ -538,8 +538,8 @@ func _add_street_pools(street: String, rows: Array, gain: float) -> int:
 		var half: float = r[2]
 		var bright: float = gain * (float(r[4]) if r.size() > 4 else 1.0)
 		var cz := _center_z(spec["line"], x)
-		_add_pool(x, cz + side * (hw + float(spec["walk"])), half, 2.9, WALK_Y, r[3], bright, 0.0, 0.45)
-		_add_pool(x, cz + side * (hw - 3.0), half * 1.15, 3.7, ROAD_Y, r[3], bright * 0.7, 0.0, 1.0)
+		_add_pool(x, cz + side * (hw + float(spec["walk"])), half, 2.7, WALK_Y, r[3], bright * 0.55, 0.0, 0.45)
+		_add_pool(x, cz + side * (hw - 3.2), half * 1.15, 4.6, ROAD_Y, r[3], bright * 0.72, 0.0, 1.0)
 	return _pool_items.size() - before
 
 

@@ -166,20 +166,20 @@ void fragment() {
 	float strobe_boost = v_puddle_data.z;
 
 	// Grazing sky mirror + sharp localized warm neon/amber & crimson-strobe reflections + crisp ripple crest sparkle!
-	vec3 sky_refl = sky_reflect_color * fresnel * mix(0.42, 0.14, night_factor);
-	vec3 neon_refl = neon_reflect_color * neon_streak * neon_boost * night_factor * (0.06 + 0.72 * fresnel) * 0.42;
-	vec3 strobe_refl = strobe_reflect_color * strobe_boost * strobe_pulse * (0.04 + 0.58 * fresnel) * (0.28 + 0.72 * neon_streak_b) * (0.22 + 0.55 * night_factor);
-	vec3 crest_sparkle = mix(sky_reflect_color * 0.55, neon_reflect_color * 0.45 + strobe_reflect_color * strobe_boost * strobe_pulse * 0.55, night_factor) * ripple_crest * (0.18 + 0.55 * fresnel);
+	vec3 sky_refl = sky_reflect_color * fresnel * mix(0.64, 0.34, night_factor);
+	vec3 neon_refl = neon_reflect_color * (0.20 + 0.80 * neon_streak) * neon_boost * (0.25 + 0.75 * night_factor) * (0.08 + 0.92 * fresnel) * 0.76;
+	vec3 strobe_refl = strobe_reflect_color * strobe_boost * strobe_pulse * (0.10 + 0.90 * fresnel) * (0.35 + 0.65 * neon_streak_b) * (0.45 + 0.85 * night_factor) * 1.15;
+	vec3 crest_sparkle = mix(sky_reflect_color * 0.68, neon_reflect_color * 0.52 + strobe_reflect_color * strobe_boost * strobe_pulse * 0.70, night_factor) * ripple_crest * (0.22 + 0.65 * fresnel);
 
-	// Deep dark wet-asphalt glass base + ultra-low roughness (0.03) so real Godot Sky & Lights reflect like liquid glass!
-	ALBEDO = mix(vec3(0.028, 0.032, 0.038), vec3(0.010, 0.014, 0.020), core_mask);
-	ROUGHNESS = mix(0.24, puddle_roughness, core_mask) + ripple_crest * 0.035;
-	METALLIC = mix(0.04, mix(0.18, 0.46, fresnel), core_mask);
+	// True dielectric liquid water (METALLIC = 0.0 so grazing Fresnel mirrors sky/ReflectionProbe instead of turning matte grey!)
+	ALBEDO = mix(vec3(0.018, 0.020, 0.024), vec3(0.004, 0.006, 0.009), core_mask);
+	ROUGHNESS = mix(0.18, 0.018, core_mask) + ripple_crest * 0.04;
+	METALLIC = 0.0;
 	SPECULAR = 1.0;
 	EMISSION = (sky_refl + neon_refl + strobe_refl + crest_sparkle) * core_mask * wet_fade * dist_fade;
 
 	// Damp darkened asphalt outer edge transitions into glassy reflective standing water pool
-	float rim_alpha = damp_rim * 0.36;
-	float pool_alpha = mix(0.54, 0.88, fresnel) * water_pool;
-	ALPHA = clamp(max(rim_alpha, pool_alpha) * wet_fade * dist_fade, 0.0, 0.90);
+	float rim_alpha = damp_rim * 0.38;
+	float pool_alpha = mix(0.58, 0.92, fresnel) * water_pool;
+	ALPHA = clamp(max(rim_alpha, pool_alpha) * wet_fade * dist_fade, 0.0, 0.92);
 }

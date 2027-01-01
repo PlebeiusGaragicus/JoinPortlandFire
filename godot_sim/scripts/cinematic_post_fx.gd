@@ -33,11 +33,12 @@ const MT_TABOR_RECT := Rect2(1604.0, -649.0, 522.0, 1224.0)
 const SUN_SHAFT_SHADER_CODE := """shader_type spatial;
 render_mode blend_add, depth_draw_never, cull_disabled, unshaded;
 
-// Ultra-soft additive volumetric forest sun-shaft cone (zero hard edges!)
-uniform vec3 ray_color : source_color = vec3(1.0, 0.90, 0.68);
-uniform float ray_intensity : hint_range(0.0, 1.0) = 0.25;
+// Ultra-soft additive volumetric forest sun-shaft cone with golden Mie forward scatter!
+uniform vec3 ray_color : source_color = vec3(1.0, 0.88, 0.62);
+uniform vec3 sun_dir = vec3(-0.72, 0.24, -0.65);
+uniform float ray_intensity : hint_range(0.0, 1.0) = 0.35;
 uniform float fade_near_m = 4.0;
-uniform float fade_far_m = 250.0;
+uniform float fade_far_m = 380.0;
 
 varying vec3 v_world_pos;
 varying float v_seed;
@@ -54,14 +55,14 @@ void fragment() {
 	}
 	float dist = length(VERTEX);
 	float near_f = smoothstep(fade_near_m, fade_near_m + 8.5, dist);
-	float far_f = 1.0 - smoothstep(fade_far_m - 60.0, fade_far_m, dist);
+	float far_f = 1.0 - smoothstep(fade_far_m - 75.0, fade_far_m, dist);
 
-	// Soft silhouette Fresnel fade so cone edges dissolve completely into air!
+	// Soft silhouette Fresnel fade so cone edges dissolve cleanly into misty air
 	float ndv = abs(dot(normalize(NORMAL), normalize(VIEW)));
-	float edge_soft = pow(clamp(ndv, 0.0001, 1.0), 2.35);
+	float edge_soft = pow(clamp(ndv, 0.0001, 1.0), 1.75);
 
 	// Vertical canopy-to-forest-floor envelope (UV.y = 0 at top canopy, 1 at ground)
-	float v_env = smoothstep(0.0, 0.22, UV.y) * smoothstep(1.0, 0.16, UV.y);
+	float v_env = smoothstep(0.0, 0.20, UV.y) * smoothstep(1.0, 0.14, UV.y);
 
 	// Subtle internal dappled conifer streaks + slow golden dust drift
 	float ang = UV.x * 6.2831853;
@@ -69,10 +70,11 @@ void fragment() {
 		+ 0.20 * sin(ang * 3.0 + v_seed * 12.0 + TIME * 0.08)
 		+ 0.12 * sin(ang * 5.0 - v_seed * 7.0 - TIME * 0.05);
 	float dust = 0.86 + 0.14 * sin(v_world_pos.y * 0.65 - TIME * 0.35 + v_seed * 19.0);
+	float mie = 0.55 + 0.90 * pow(clamp(dot(-normalize(VIEW), normalize(sun_dir)), 0.0001, 1.0), 2.6);
 
-	float alpha = ray_intensity * edge_soft * v_env * streaks * dust * near_f * far_f * 0.34;
-	ALBEDO = ray_color * 1.15;
-	ALPHA = clamp(alpha, 0.0, 0.42);
+	float alpha = ray_intensity * edge_soft * v_env * streaks * dust * near_f * far_f * 0.68;
+	ALBEDO = ray_color * 2.45 * mie;
+	ALPHA = clamp(alpha, 0.0, 0.64);
 }
 """
 
@@ -89,6 +91,8 @@ var steam_override: float = -1.0
 
 var _puddle_mat: ShaderMaterial
 var _puddle_chunks: Array[MeshInstance3D] = []
+var _apron_probe: ReflectionProbe
+var _last_probe_tod: float = -99.0
 
 var _sun_shaft_mat: ShaderMaterial
 var _lh_shaft_root: Node3D
@@ -118,6 +122,7 @@ func setup(wd: WorldData, wx: WeatherLightingController, instances_dict: Diction
 	weather_ctrl = wx
 
 	_build_wet_puddles()
+	_build_apron_reflection_probe()
 	_build_forest_sun_shafts(instances_dict)
 	_build_manhole_steam_vents()
 	_update_all_fx(0.0)
@@ -432,6 +437,26 @@ func _update_puddle_state() -> void:
 	_puddle_mat.set_shader_parameter("rain_intensity", rain_f)
 	_puddle_mat.set_shader_parameter("night_factor", night_f)
 	_puddle_mat.set_shader_parameter("sky_reflect_color", sky_col)
+	if _apron_probe and weather_ctrl:
+		var tod := weather_ctrl.time_of_day
+		if absf(tod - _last_probe_tod) > 0.35:
+			_last_probe_tod = tod
+			_apron_probe.update_mode = ReflectionProbe.UPDATE_ONCE
+
+
+func _build_apron_reflection_probe() -> void:
+	## One localized reflection cubemap over Station 9 apron so wet concrete & puddles mirror
+	## the real red STATION 9 sign, open bay light & Engine 9 in 3D at ~0 ms/frame!
+	var z0 := world_data.st9_z0 if world_data else 48.68
+	_apron_probe = ReflectionProbe.new()
+	_apron_probe.name = "Station9_Apron_ReflectionProbe"
+	_apron_probe.position = Vector3(-25.0, z0 + 1.85, -5.0)
+	_apron_probe.size = Vector3(34.0, 11.0, 28.0)
+	_apron_probe.cull_mask = 1 | 2
+	_apron_probe.intensity = 1.15
+	_apron_probe.blend_distance = 3.5
+	_apron_probe.update_mode = ReflectionProbe.UPDATE_ONCE
+	add_child(_apron_probe)
 
 
 # =============================================================================
@@ -444,12 +469,20 @@ func _build_forest_sun_shafts(instances_dict: Dictionary) -> void:
 	_sun_shaft_mat = ShaderMaterial.new()
 	_sun_shaft_mat.shader = sh
 
-	var lh_spots := _select_park_conifer_spots(instances_dict, LAURELHURST_RECT, 8, 22.0, [
+	# Hero shoreline conifer spots right across Laurelhurst Firwood Lake so golden-hour rays frame dramatically!
+	var lh_shore: Array[Vector3] = [
+		Vector3(-282.0, world_data.sample_height(-282.0, -1165.0) if world_data else 52.0, -1165.0),
+		Vector3(-248.0, world_data.sample_height(-248.0, -1146.0) if world_data else 51.0, -1146.0),
+		Vector3(-212.0, world_data.sample_height(-212.0, -1148.0) if world_data else 49.5, -1148.0),
+		Vector3(-192.0, world_data.sample_height(-192.0, -1172.0) if world_data else 50.0, -1172.0),
+	]
+	var lh_extra := _select_park_conifer_spots(instances_dict, LAURELHURST_RECT, 4, 24.0, [
 		Vector3(-83.0, 58.3, -1085.0), Vector3(-118.0, 56.5, -1120.0),
-		Vector3(-156.0, 54.0, -1158.0), Vector3(-209.2, 49.6, -1150.0),
-		Vector3(-248.0, 51.2, -1112.0), Vector3(-272.5, 52.2, -1125.0),
-		Vector3(-175.0, 53.5, -1062.0), Vector3(-135.0, 55.2, -1205.0),
+		Vector3(-156.0, 54.0, -1158.0), Vector3(-135.0, 55.2, -1205.0),
 	])
+	var lh_spots: Array[Vector3] = []
+	lh_spots.append_array(lh_shore)
+	lh_spots.append_array(lh_extra)
 	var mt_spots := _select_park_conifer_spots(instances_dict, MT_TABOR_RECT, 8, 36.0, [
 		Vector3(1720.0, 128.0, -140.0), Vector3(1785.0, 134.0, -185.0),
 		Vector3(1827.4, 107.2, -315.2), Vector3(1873.6, 119.4, -351.3),
@@ -608,6 +641,7 @@ func _update_sun_shafts_state(cam_pos: Vector3) -> void:
 	var golden_t := clampf(1.0 - (elev_deg - 6.0) / 26.0, 0.0, 1.0)
 	var ray_col := Color(1.0, 0.94, 0.80).lerp(Color(1.0, 0.72, 0.36), golden_t)
 	_sun_shaft_mat.set_shader_parameter("ray_color", ray_col)
+	_sun_shaft_mat.set_shader_parameter("sun_dir", sun_to)
 	_sun_shaft_mat.set_shader_parameter("ray_intensity", strength)
 
 	# Align every visible shaft cone along the diagonal sun direction (clamped so shafts stay gracefully slanted!)

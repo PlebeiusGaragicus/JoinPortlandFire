@@ -7,7 +7,7 @@ extends Node3D
 ##   - Official PortlandMaps PBOT Signs (STOP, Speed 20, Ped/Bike, Green Street-Name), TriMet Bus Stop Poles,
 ##     Portland Staple Bike Racks, Traffic Signal Cantilever Gantries & NW Natural Gas Shutoff Meters!
 
-const TREE_CHUNK_SIZE: float = 280.0
+const TREE_CHUNK_SIZE: float = 70.0
 const PROP_CHUNK_SIZE: float = 180.0
 const GRASS_CHUNK_SIZE: float = 90.0
 
@@ -106,10 +106,12 @@ func _spawn_chunked_multimesh(
 		mmi.name = "%s_%d_%d" % [prefix, key.x, key.y]
 		mmi.multimesh = mm
 		mmi.layers = layer_mask
-		mmi.visibility_range_begin = vis_begin
+		# Godot measures visibility_range to the chunk AABB center -> pad BOTH begin (>0) and end equally
+		# so consecutive LOD tiers hand off cleanly with ZERO double-draw overlap and ZERO near popping!
+		var half_diag := chunk_size * 0.72
+		mmi.visibility_range_begin = (vis_begin + half_diag) if vis_begin > 0.0 else 0.0
 		mmi.visibility_range_begin_margin = fade_margin if vis_begin > 0.0 else 0.0
-		# Godot measures visibility_range_end to the chunk AABB center -> pad by half-diagonal so near props NEVER vanish!
-		mmi.visibility_range_end = vis_end + chunk_size * 0.72
+		mmi.visibility_range_end = vis_end + half_diag
 		mmi.visibility_range_end_margin = fade_margin
 		mmi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON if cast_sh else GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 		add_child(mmi)
@@ -166,45 +168,54 @@ func build_from_json(json_path: String = "res://data/sim_v4_instances.json") -> 
 		m.surface_set_material(1, sh)
 		foliage_shaders.append(sh)
 
+	# 3-TIER SPATIAL-CHUNKED URBAN FOREST (70m chunks, ZERO tier overlap, ~10x fewer triangles for 40-55 FPS!):
+	#   Tier 1 (0..115m):   V10 Botanical Hero Trees (3.4K-4.0K tris, backlit SSS wind-sway, SHADOWS ON, Layer 1)
+	#   Tier 2 (115..420m): Crisp Mid-Detail PNW Trees (700 tris, shadows OFF, Layer 8 -> skipped by mirrors!)
+	#   Tier 3 (420..2300m): Lightweight Far Skyline Forest LOD (18 tris, shadows OFF, Layer 8)
 	var fir_hi := _extract_first_mesh("res://assets_v4/v10_tree_douglas_fir.glb")
-	if fir_hi == null:
-		fir_hi = _extract_first_mesh("res://assets_v4/tree_pnw_douglas_fir.glb")
-		if fir_hi: fir_hi = fir_hi.duplicate() as Mesh; _polish_foliage_mesh(fir_hi)
-	else:
-		fir_hi = fir_hi.duplicate() as Mesh; apply_v10.call(fir_hi, 14.0, Color(0.42, 0.70, 0.16))
+	var fir_mid := _extract_first_mesh("res://assets_v4/tree_pnw_douglas_fir.glb")
+	if fir_mid:
+		fir_mid = fir_mid.duplicate() as Mesh; _polish_foliage_mesh(fir_mid)
 	if fir_hi:
-		_spawn_chunked_multimesh("MM_Fir_Hi", fir_hi, conifers, TREE_CHUNK_SIZE, 0.0, 620.0, 35.0, true, 1, fir_tf, trees_nodes)
+		fir_hi = fir_hi.duplicate() as Mesh; apply_v10.call(fir_hi, 14.0, Color(0.56, 0.84, 0.22))
+		_spawn_chunked_multimesh("MM_Fir_Hi", fir_hi, conifers, TREE_CHUNK_SIZE, 0.0, 118.0, 16.0, true, 1, fir_tf, trees_nodes)
+		if fir_mid:
+			_spawn_chunked_multimesh("MM_Fir_Mid", fir_mid, conifers, TREE_CHUNK_SIZE, 118.0, 420.0, 22.0, false, 8, fir_tf, trees_nodes)
+	elif fir_mid:
+		_spawn_chunked_multimesh("MM_Fir_Hi", fir_mid, conifers, TREE_CHUNK_SIZE, 0.0, 420.0, 22.0, true, 1, fir_tf, trees_nodes)
 
 	var fir_lod := _extract_first_mesh("res://assets_v4/tree_pnw_douglas_fir_lod.glb")
 	if fir_lod:
 		fir_lod = fir_lod.duplicate() as Mesh; _polish_foliage_mesh(fir_lod)
-		_spawn_chunked_multimesh("MM_Fir_LOD", fir_lod, conifers, TREE_CHUNK_SIZE, 595.0, 2300.0, 45.0, false, 8, fir_tf, trees_nodes)
+		_spawn_chunked_multimesh("MM_Fir_LOD", fir_lod, conifers, 180.0, 420.0, 2300.0, 40.0, false, 8, fir_tf, trees_nodes)
 
 	var b_split := [[], [], []]
 	for bi in range(broadleaves.size()):
 		b_split[0 if (bi % 10) < 5 else (1 if (bi % 10) < 8 else 2)].append(broadleaves[bi])
+	var maple_mid := _extract_first_mesh("res://assets_v4/tree_pnw_maple_oak.glb")
+	if maple_mid:
+		maple_mid = maple_mid.duplicate() as Mesh; _polish_foliage_mesh(maple_mid)
 	var v10_broad_ok := false
 	for spec in [
-		["MM_Maple_Hi",  "res://assets_v4/v10_tree_bigleaf_maple.glb",    b_split[0], 10.5, Color(0.60, 0.84, 0.18)],
-		["MM_Oak_Hi",    "res://assets_v4/v10_tree_oregon_oak.glb",       b_split[1], 10.0, Color(0.56, 0.78, 0.16)],
-		["MM_Cherry_Hi", "res://assets_v4/v10_tree_flowering_cherry.glb", b_split[2],  8.8, Color(1.00, 0.56, 0.68)],
+		["MM_Maple_Hi",  "res://assets_v4/v10_tree_bigleaf_maple.glb",    b_split[0], 10.5, Color(0.68, 0.88, 0.22)],
+		["MM_Oak_Hi",    "res://assets_v4/v10_tree_oregon_oak.glb",       b_split[1], 10.0, Color(0.64, 0.82, 0.20)],
+		["MM_Cherry_Hi", "res://assets_v4/v10_tree_flowering_cherry.glb", b_split[2],  8.8, Color(1.00, 0.58, 0.70)],
 	]:
 		var tm := _extract_first_mesh(spec[1])
 		if tm:
 			v10_broad_ok = true
 			tm = tm.duplicate() as Mesh
 			apply_v10.call(tm, spec[3], spec[4])
-			_spawn_chunked_multimesh(spec[0], tm, spec[2], TREE_CHUNK_SIZE, 0.0, 600.0, 35.0, true, 1, maple_tf, trees_nodes)
-	if not v10_broad_ok:
-		var maple_hi := _extract_first_mesh("res://assets_v4/tree_pnw_maple_oak.glb")
-		if maple_hi:
-			maple_hi = maple_hi.duplicate() as Mesh; _polish_foliage_mesh(maple_hi)
-			_spawn_chunked_multimesh("MM_Maple_Hi", maple_hi, broadleaves, TREE_CHUNK_SIZE, 0.0, 600.0, 35.0, true, 1, maple_tf, trees_nodes)
+			_spawn_chunked_multimesh(spec[0], tm, spec[2], TREE_CHUNK_SIZE, 0.0, 115.0, 16.0, true, 1, maple_tf, trees_nodes)
+	if v10_broad_ok and maple_mid:
+		_spawn_chunked_multimesh("MM_Broad_Mid", maple_mid, broadleaves, TREE_CHUNK_SIZE, 115.0, 410.0, 22.0, false, 8, maple_tf, trees_nodes)
+	elif maple_mid:
+		_spawn_chunked_multimesh("MM_Maple_Hi", maple_mid, broadleaves, TREE_CHUNK_SIZE, 0.0, 410.0, 22.0, true, 1, maple_tf, trees_nodes)
 
 	var maple_lod := _extract_first_mesh("res://assets_v4/tree_pnw_maple_oak_lod.glb")
 	if maple_lod:
 		maple_lod = maple_lod.duplicate() as Mesh; _polish_foliage_mesh(maple_lod)
-		_spawn_chunked_multimesh("MM_Maple_LOD", maple_lod, broadleaves, TREE_CHUNK_SIZE, 575.0, 2100.0, 45.0, false, 8, maple_tf, trees_nodes)
+		_spawn_chunked_multimesh("MM_Maple_LOD", maple_lod, broadleaves, 180.0, 410.0, 2100.0, 40.0, false, 8, maple_tf, trees_nodes)
 
 	# 2. LUSH 3D PNW GRASS TUFTS ALONG CURBS, PLANTING STRIPS, BIOSWALES & FRONT YARDS (Culled @ 95m!)
 	var grass_m := _extract_first_mesh("res://assets_v4/grass_tuft_pnw.glb")

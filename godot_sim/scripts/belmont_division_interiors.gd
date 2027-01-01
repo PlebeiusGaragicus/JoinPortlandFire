@@ -1033,7 +1033,20 @@ func _build_suite(key: String, street: Transform3D, obb: Array) -> void:
 		_add_light(frame * Vector3(0.0, h - 0.35, -d * (i + 0.5) / n_lights), peak, maxf(w, d / n_lights) * 0.70 + 1.8, col)
 	if key == "horse_brass":
 		# Extra warm hearth glow in front of the brick fireplace
-		_add_light(frame * Vector3(0.0, 1.0, -d + 1.6), 2.2, 6.5, Color(1.0, 0.54, 0.18))
+		_add_light(frame * Vector3(0.0, 1.0, -d + 1.6), 3.4, 7.5, Color(1.0, 0.46, 0.12))
+
+	# Interior ReflectionProbe prevents exterior sky-bleed inside all 6 Belmont/Division interiors!
+	var probe := ReflectionProbe.new()
+	probe.name = "InteriorProbe_" + key
+	probe.transform = frame * Transform3D(Basis.IDENTITY, Vector3(0.0, h * 0.5, -d * 0.5))
+	probe.size = Vector3(w + 0.4, h + 0.4, d + 0.4)
+	probe.interior = true
+	probe.ambient_mode = ReflectionProbe.AMBIENT_COLOR
+	probe.ambient_color = Color(0.14, 0.10, 0.06) if key == "horse_brass" else Color(0.24, 0.20, 0.16)
+	probe.ambient_color_energy = 0.28 if key == "horse_brass" else 0.36
+	probe.intensity = 0.55
+	probe.update_mode = ReflectionProbe.UPDATE_ONCE
+	add_child(probe)
 
 	suite_info[key] = {
 		"frame": frame, "w": w, "d": d, "h": h, "ow": ow, "oh": oh,
@@ -1238,14 +1251,14 @@ func _fill_horse_brass(w: float, d: float, h: float) -> void:
 		_box(Vector3(0, 1.54, 0.24), Vector3(3.05, 0.14, 0.34), DARK_OAK, 1.0, 0.38)
 		for mx: float in [-0.95, -0.48, 0.0, 0.48, 0.95]:
 			_cyl(Vector3(mx, 1.98, 0.23), 0.11, 0.02, BRASS, 0.22, 0.94, Basis(Vector3.RIGHT, PI * 0.5))
-		# Soot-dark firebox opening + stacked firewood logs + animated glowing embers & flames!
-		_box(Vector3(0, 0.82, 0.22), Vector3(1.56, 1.12, 0.06), Color(0.05, 0.04, 0.04), 0.0, 0.98)
-		for lx: float in [-0.36, 0.0, 0.36]:
-			_cyl(Vector3(lx, 0.34, 0.28), 0.075, 0.46, Color(0.20, 0.11, 0.06), 0.9, 0.0, Basis(Vector3.BACK, PI * 0.5 + lx * 0.4))
-		_gbox(Vector3(0.0, 0.32, 0.28), Vector3(1.18, 0.12, 0.24), Color(1.0, 0.34, 0.06), 1.6, Basis.IDENTITY, 2.0)
-		for fx: float in [-0.40, -0.16, 0.08, 0.34]:
-			var fh := 0.36 + 0.14 * (1.0 - absf(fx))
-			_gball(Vector3(fx, 0.44 + fh * 0.4, 0.29), Vector3(0.22, fh, 0.16), Color(1.0, 0.58, 0.12), 1.7, 2.0)
+		# Soot-dark firebox opening + stacked charred firewood logs + glowing red-orange ember bed!
+		_box(Vector3(0, 0.82, 0.22), Vector3(1.56, 1.12, 0.06), Color(0.03, 0.025, 0.025), 0.0, 0.98)
+		_box(Vector3(0, 1.46, 0.23), Vector3(1.66, 0.20, 0.04), Color(0.06, 0.05, 0.045), 0.0, 0.98)
+		for lx: float in [-0.38, -0.10, 0.14, 0.36]:
+			_cyl(Vector3(lx, 0.33, 0.28), 0.072, 0.52, Color(0.14, 0.07, 0.035), 0.92, 0.0, Basis(Vector3.BACK, PI * 0.5 + lx * 0.45))
+		_gbox(Vector3(0.0, 0.29, 0.29), Vector3(1.24, 0.11, 0.26), Color(1.0, 0.26, 0.03), 2.4, Basis.IDENTITY, 2.0)
+		_gbox(Vector3(-0.22, 0.36, 0.28), Vector3(0.55, 0.09, 0.16), Color(1.0, 0.46, 0.07), 2.1, Basis(Vector3.UP, 0.18), 2.0)
+		_gbox(Vector3( 0.24, 0.35, 0.28), Vector3(0.48, 0.08, 0.15), Color(1.0, 0.42, 0.05), 2.0, Basis(Vector3.UP, -0.22), 2.0)
 		_solid(Vector3(0, 1.4, 0.0), Vector3(3.0, 2.8, 1.0)))
 
 	# Wooden English Pub Booths along the right wall (4 booths)
@@ -1270,15 +1283,22 @@ func _fill_horse_brass(w: float, d: float, h: float) -> void:
 			_box(Vector3(0.62, 0.0, 0.01), Vector3(0.32, 0.64, 0.025), Color(0.06, 0.09, 0.07), 0.0, 0.95)
 			_gbox(Vector3(0, 0.56, 0.14), Vector3(0.50, 0.03, 0.06), WARM, 1.15))
 
-	# Center round oak tavern tables (leaving wide 2.2m walkway from front door!)
-	for tz: float in [-4.0, -7.6, -11.2]:
-		_at(Vector3(1.65, 0.0, tz), 0.0, func() -> void:
+	# Cozy authentic English pub floor seating (two warm staggered rows of dark-oak tavern tables!)
+	for tz: float in [-3.4, -6.2, -9.0, -11.8]:
+		_at(Vector3(1.75, 0.0, tz), 0.0, func() -> void:
 			_table(0.46, 0.76, OAK)
 			_chair(Vector3(0, 0, 0.66), 0.0, DARK_OAK)
 			_chair(Vector3(0, 0, -0.66), PI, DARK_OAK)
 			_gcyl(Vector3(0.14, 0.84, 0.08), 0.04, 0.14, Color(0.92, 0.56, 0.12), 0.30)
 			_gcyl(Vector3(-0.12, 0.81, -0.06), 0.026, 0.07, WARM, 0.85)
 			_solid(Vector3(0, 0.40, 0), Vector3(0.90, 0.80, 0.90)))
+	for tz2: float in [-4.8, -7.8, -10.8]:
+		_at(Vector3(-0.65, 0.0, tz2), 0.35, func() -> void:
+			_table(0.44, 0.76, OAK)
+			_chair(Vector3(0, 0, 0.64), 0.0, DARK_OAK)
+			_chair(Vector3(0, 0, -0.64), PI, DARK_OAK)
+			_gcyl(Vector3(0.10, 0.84, 0.06), 0.038, 0.13, Color(0.88, 0.52, 0.10), 0.30)
+			_solid(Vector3(0, 0.40, 0), Vector3(0.86, 0.80, 0.86)))
 
 	# Hanging brass & amber-glass English tavern lamps
 	var drop := clampf(h - 2.48, 0.22, 1.25)

@@ -51,6 +51,7 @@ var strobes_on: bool = true
 var headlights_high: bool = false
 var _strobe_timer: float = 0.0
 var _mirror_frame_parity: int = 0
+var _mirror_accum: float = 0.0
 
 var visual_pivot: Node3D
 var exterior_pierce: Node3D
@@ -133,9 +134,9 @@ func _ready() -> void:
 		visual_pivot.add_child(cockpit_aaa)
 		_set_visual_layers(cockpit_aaa, 4)
 
-	# 3. SMOOTH ROTATING LEATHER STEERING WHEEL (Layer 4 = Visible in Driver Seat 1P!)
+	# 3. SMOOTH ROTATING LEATHER STEERING WHEEL (Layer 4 = Visible in Driver Seat 1P; lowered slightly so gauges stay 100% clear!)
 	var sw_pivot := Node3D.new()
-	sw_pivot.position = Vector3(-0.62, 1.68, -3.72)
+	sw_pivot.position = Vector3(-0.62, 1.615, -3.72)
 	sw_pivot.rotation_degrees = Vector3(26.0, 0.0, 0.0)
 	visual_pivot.add_child(sw_pivot)
 	steering_wheel_node = Node3D.new()
@@ -329,18 +330,17 @@ func _create_mirror_unit(
 	vp.size = vp_res
 	vp.own_world_3d = false
 	vp.render_target_update_mode = SubViewport.UPDATE_DISABLED
-	vp.msaa_3d = Viewport.MSAA_2X
-	vp.positional_shadow_atlas_size = 0   # Fast crisp AA mirrors!
+	vp.msaa_3d = Viewport.MSAA_DISABLED
+	vp.positional_shadow_atlas_size = 0   # Fast crisp mirrors!
 	add_child(vp)
 
-	# Mirror Camera sees Layer 1 (World) + Layer 2 (Real 19,290-tri Pierce Exterior Flank!)
-	# Clipped to 220m so mirrors never waste GPU rendering 4km-away outer skyline!
+	# Mirror Camera sees Layer 1 (World) + Layer 2 (Real Pierce Exterior Flank!), clipped to 120m for high FPS!
 	var mcam := Camera3D.new()
 	mcam.name = unit_name + "_Cam"
 	mcam.cull_mask = 1 | 2
 	mcam.fov = cam_fov
 	mcam.near = 0.25
-	mcam.far = 220.0
+	mcam.far = 120.0
 	mcam.current = true
 	vp.add_child(mcam)
 
@@ -388,6 +388,9 @@ func _build_live_mirrors() -> void:
 		Vector2i(256, 160), 86.0, false
 	)
 	backup_vp = bm[0]; backup_cam = bm[1]; backup_mount = bm[2]
+	var bm_glass := visual_pivot.get_node_or_null("OverheadBackupMonitor_Glass") as MeshInstance3D
+	if bm_glass and bm_glass.material_override is ShaderMaterial:
+		(bm_glass.material_override as ShaderMaterial).set_shader_parameter("tint", Vector3(0.66, 0.70, 0.74))
 
 
 func _build_lights() -> void:
@@ -411,6 +414,7 @@ func _build_lights() -> void:
 	strobe_light_l.light_energy = 10.0
 	strobe_light_l.omni_range = 28.0
 	strobe_light_l.light_volumetric_fog_energy = 4.0
+	strobe_light_l.light_cull_mask = 0xFFFFFFFB   # Exclude Layer 4 (1P Cab interior) so strobes never wash cab pink!
 	visual_pivot.add_child(strobe_light_l)
 
 	strobe_light_r = OmniLight3D.new()
@@ -419,6 +423,7 @@ func _build_lights() -> void:
 	strobe_light_r.light_energy = 8.0
 	strobe_light_r.omni_range = 24.0
 	strobe_light_r.light_volumetric_fog_energy = 3.2
+	strobe_light_r.light_cull_mask = 0xFFFFFFFB
 	visual_pivot.add_child(strobe_light_r)
 
 	strobe_light_rear = OmniLight3D.new()
@@ -426,12 +431,13 @@ func _build_lights() -> void:
 	strobe_light_rear.light_color = Color(1.0, 0.14, 0.02)
 	strobe_light_rear.light_energy = 6.0
 	strobe_light_rear.omni_range = 20.0
+	strobe_light_rear.light_cull_mask = 0xFFFFFFFB
 	visual_pivot.add_child(strobe_light_rear)
 
 	cab_dome_light = OmniLight3D.new()
 	cab_dome_light.position = Vector3(0.0, 2.45, -3.45)
 	cab_dome_light.light_color = Color(1.0, 0.88, 0.76)
-	cab_dome_light.light_energy = 0.75
+	cab_dome_light.light_energy = 0.0
 	cab_dome_light.omni_range = 3.2
 	visual_pivot.add_child(cab_dome_light)
 
@@ -589,18 +595,21 @@ func get_speed_mph() -> float:
 
 
 func _process(delta: float) -> void:
-	# Staggered 30Hz Mirror SubViewport Updates (ONLY when inside 1P Cab -> 3x higher FPS!)
+	# Throttled 12 Hz Staggered Mirror SubViewport Updates (1 mirror per 83ms ONLY inside 1P Cab!)
 	if is_driven and is_first_person:
-		_mirror_frame_parity = (_mirror_frame_parity + 1) % 3
-		if left_mirror_cam and left_mirror_mount: left_mirror_cam.global_transform = left_mirror_mount.global_transform
-		if right_mirror_cam and right_mirror_mount: right_mirror_cam.global_transform = right_mirror_mount.global_transform
-		if backup_cam and backup_mount: backup_cam.global_transform = backup_mount.global_transform
-		if _mirror_frame_parity == 0 and left_mirror_vp:
-			left_mirror_vp.render_target_update_mode = SubViewport.UPDATE_ONCE
-		elif _mirror_frame_parity == 1 and right_mirror_vp:
-			right_mirror_vp.render_target_update_mode = SubViewport.UPDATE_ONCE
-		elif backup_vp:
-			backup_vp.render_target_update_mode = SubViewport.UPDATE_ONCE
+		_mirror_accum += delta
+		if _mirror_accum >= 0.083:
+			_mirror_accum = 0.0
+			_mirror_frame_parity = (_mirror_frame_parity + 1) % 3
+			if _mirror_frame_parity == 0 and left_mirror_vp and left_mirror_cam and left_mirror_mount:
+				left_mirror_cam.global_transform = left_mirror_mount.global_transform
+				left_mirror_vp.render_target_update_mode = SubViewport.UPDATE_ONCE
+			elif _mirror_frame_parity == 1 and right_mirror_vp and right_mirror_cam and right_mirror_mount:
+				right_mirror_cam.global_transform = right_mirror_mount.global_transform
+				right_mirror_vp.render_target_update_mode = SubViewport.UPDATE_ONCE
+			elif backup_vp and backup_cam and backup_mount:
+				backup_cam.global_transform = backup_mount.global_transform
+				backup_vp.render_target_update_mode = SubViewport.UPDATE_ONCE
 
 	_strobe_timer += delta
 	if strobes_on:
@@ -615,6 +624,8 @@ func _process(delta: float) -> void:
 		strobe_light_rear.light_energy = 0.0
 
 	var night_f := weather_ctrl.night_factor if weather_ctrl else 0.0
+	if cab_dome_light:
+		cab_dome_light.light_energy = lerpf(0.0, 0.48, night_f)
 	var hl_energy := 24.0 if headlights_high else (12.0 if night_f > 0.22 else 1.8)
 	headlight_l.light_energy = hl_energy
 	headlight_r.light_energy = hl_energy

@@ -89,6 +89,7 @@ func setup(wd: WorldData) -> void:
 
 	# --- 2 WARM SHADOWLESS INTERIOR CEILING LIGHTS (distance-faded cleanly at 75 m) ---
 	_add_warm_ceiling_lights()
+	_add_interior_reflection_probe_and_ceiling_seal()
 
 	print("[Station9 Living Interior] Placed %d hero GLBs | %d Layer-5 colliders | %d warm ceiling lights (culled @ %.0fm)" % [
 		placed_count, collider_count, interior_lights.size(), VIS_END
@@ -277,11 +278,45 @@ func _build_coffee_table(parent: Node3D, rel_pos: Vector3) -> void:
 	_cyl(g, Vector3(-0.12, 0.495, 0.36), 0.040, 0.095, _mat_red)
 
 
+func _add_interior_reflection_probe_and_ceiling_seal() -> void:
+	## 1. Interior ReflectionProbe blocks outdoor blue sky-bleed inside Station 9 living quarters!
+	var probe := ReflectionProbe.new()
+	probe.name = "Station9_Living_InteriorProbe"
+	probe.position = Vector3(-11.0, _z0 + 4.1, 3.8)
+	probe.size = Vector3(28.5, 8.2, 9.6)
+	probe.interior = true
+	probe.ambient_mode = ReflectionProbe.AMBIENT_COLOR
+	probe.ambient_color = Color(0.32, 0.27, 0.21)
+	probe.ambient_color_energy = 0.42
+	probe.intensity = 0.65
+	probe.update_mode = ReflectionProbe.UPDATE_ONCE
+	add_child(probe)
+
+	## 2. Seal Floor 2 acoustic ceiling slab cleanly across the West Dayroom & Kitchen Galley
+	##    so there is ZERO studio-set gap above the interior partition walls!
+	var ceil_mat := StandardMaterial3D.new()
+	ceil_mat.albedo_color = Color(0.84, 0.82, 0.78)
+	ceil_mat.roughness = 0.92
+	ceil_mat.metallic = 0.0
+	_box(floor2_root, Vector3(-16.5, _z0 + FLOOR2_Y + 2.92, 3.9), Vector3(17.4, 0.14, 7.6), ceil_mat, Vector3.ZERO, false)
+
+
 func _build_floor_lamp(parent: Node3D, rel_pos: Vector3) -> void:
 	var g := _group(parent, rel_pos, 0.0)
 	_cyl(g, Vector3(0.0, 0.018, 0.0), 0.165, 0.036, _mat_steel)
 	_cyl(g, Vector3(0.0, 0.80, 0.0), 0.016, 1.56, _mat_brass)
 	_cyl(g, Vector3(0.0, 1.62, 0.0), 0.20, 0.32, _mat_lamp_shade, false)
+	var bulb := OmniLight3D.new()
+	bulb.name = "FloorLamp_Glow"
+	bulb.position = Vector3(0.0, 1.60, 0.0)
+	bulb.light_color = Color(1.0, 0.74, 0.38)
+	bulb.light_energy = 2.2
+	bulb.omni_range = 6.0
+	bulb.shadow_enabled = false
+	bulb.distance_fade_enabled = true
+	bulb.distance_fade_begin = 60.0
+	bulb.distance_fade_length = 12.0
+	g.add_child(bulb)
 
 
 func _build_kitchen_island(parent: Node3D, rel_pos: Vector3) -> void:

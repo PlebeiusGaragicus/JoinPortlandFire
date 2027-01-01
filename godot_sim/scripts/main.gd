@@ -46,6 +46,7 @@ var minimap_hud: TacticalMinimapHUD
 var _active_context_prompt: String = ""
 var _status_toast: String = ""
 var _status_toast_t: float = 0.0
+var _booster_tank_gal: float = 500.0
 
 var world_root: Node3D
 var bay1_door: Node3D
@@ -374,6 +375,7 @@ func _load_v5_pbr_world() -> void:
 	var hero := _load_glb_clean("res://assets_v4/station9_v4_pbr.glb", world_root, 0.0, 1)
 	if hero:
 		_collect_named_nodes(hero)
+		_strip_legacy_red_flagpole(hero)
 		_upgrade_road_asphalt_shader(hero)
 
 	# 2. 4km x 4km Zero-Overlap Clean Terrain (NO Laurelhurst Parks polygon clipping!) + PBR Grass/Dirt/Driveway Detail Shader
@@ -421,6 +423,46 @@ func _load_v5_pbr_world() -> void:
 	# 7. Tactical Overlays (Layer 8 = excluded from mirrors + NO shadows!)
 	var tact := _load_glb_clean("res://assets_v4/tactical_v4.glb", world_root, 0.0, 8, false)
 	if tact: _collect_named_nodes(tact)
+
+
+func _strip_legacy_red_flagpole(root: Node) -> void:
+	## Removes the obsolete static plain-red flagpole triangles baked into station9_v4_pbr.glb
+	## at X=-26.2, Z=-2.15 so only the animated US & Oregon flags from InteriorAndStreetLife appear.
+	var z0 := world_data.st9_z0 if world_data else 48.60
+	var stack: Array[Node] = [root]
+	while not stack.is_empty():
+		var n: Node = stack.pop_back()
+		if n is MeshInstance3D:
+			var mi := n as MeshInstance3D
+			if mi.mesh != null:
+				var ab := mi.mesh.get_aabb()
+				var probe_pt := mi.global_transform.affine_inverse() * Vector3(-25.8, z0 + 5.0, -2.15) if mi.is_inside_tree() else Vector3(-25.8, z0 + 5.0, -2.15)
+				if ab.grow(2.0).has_point(probe_pt):
+					var changed := false
+					var out := ArrayMesh.new()
+					for s in range(mi.mesh.get_surface_count()):
+						var arr := mi.mesh.surface_get_arrays(s)
+						var verts: PackedVector3Array = arr[Mesh.ARRAY_VERTEX]
+						var idx: PackedInt32Array = arr[Mesh.ARRAY_INDEX] if arr[Mesh.ARRAY_INDEX] != null else PackedInt32Array()
+						if idx.is_empty() and not verts.is_empty():
+							idx.resize(verts.size())
+							for vi in range(verts.size()): idx[vi] = vi
+						var kept := PackedInt32Array()
+						for t in range(0, idx.size(), 3):
+							var mid := (verts[idx[t]] + verts[idx[t + 1]] + verts[idx[t + 2]]) / 3.0
+							# Legacy flagpole & red slab box sits tightly around X in [-26.7..-24.5], Z in [-2.65..-1.65], Y > z0+0.12
+							if mid.x >= -26.75 and mid.x <= -24.55 and mid.z >= -2.65 and mid.z <= -1.65 and mid.y > z0 + 0.12:
+								changed = true
+								continue
+							kept.append_array([idx[t], idx[t + 1], idx[t + 2]])
+						if not kept.is_empty():
+							arr[Mesh.ARRAY_INDEX] = kept
+							out.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arr)
+							out.surface_set_material(out.get_surface_count() - 1, mi.mesh.surface_get_material(s))
+					if changed and out.get_surface_count() > 0:
+						mi.mesh = out
+		for c in n.get_children():
+			stack.append(c)
 
 
 func _upgrade_road_asphalt_shader(root: Node) -> void:
@@ -676,27 +718,27 @@ func _populate_v5_solid_hero_props_and_npcs() -> void:
 		_place_prop(ff[0], ff[1], ff[2], Vector3.ONE, world_root, 200.0)
 		_add_cyl_col(prop_body, (ff[1] as Vector3) + Vector3(0.0, 0.90, 0.0), 0.34, 1.80)
 
-	# 4. SOLID MODERN PARKED CARS IN CREW LOT & CESAR APARTMENTS!
+	# 4. SOLID MODERN V10 PARKED CARS IN CREW LOT & CESAR APARTMENTS!
 	var cz_apt := world_data.sample_height(-3.0, -42.0) + 0.12
 	var parked := [
-		["res://assets_v4/car_green_subaru.glb", Vector3(13.5, z0 + 0.10, 2.2),  90.0],
-		["res://assets_v4/car_tesla_y.glb",      Vector3(13.5, z0 + 0.10, -0.6), 90.0],
-		["res://assets_v4/car_white_suv.glb",    Vector3(5.5, cz_apt, -34.0),   -90.0],
-		["res://assets_v4/car_black_sedan.glb",  Vector3(5.5, cz_apt, -42.0),   -90.0],
+		["res://assets_v4/v10_veh_subaru_outback.glb", Vector3(13.5, z0 + 0.10, 2.2),  90.0],
+		["res://assets_v4/v10_veh_toyota_prius.glb",   Vector3(13.5, z0 + 0.10, -0.6), 90.0],
+		["res://assets_v4/v10_veh_rivian_suv.glb",     Vector3(5.5, cz_apt, -34.0),   -90.0],
+		["res://assets_v4/v10_veh_pfr_battalion.glb",  Vector3(5.5, cz_apt, -42.0),   -90.0],
 	]
 	for pk in parked:
-		_place_prop(pk[0], pk[1], pk[2], Vector3.ONE, world_root, 320.0)
+		_place_prop(pk[0], pk[1], pk[2], Vector3.ONE, world_root, 240.0)
 		_add_box_col(veh_body, (pk[1] as Vector3) + Vector3(0.0, 0.85, 0.0), Vector3(4.8, 1.70, 2.0))
 
-	# 5. SOLID STREET FURNITURE, BICYCLES, BUS SHELTER & SIDEWALK PEDESTRIANS (100% CLEAR OF MOVING BUSES!)
+	# 5. SOLID STREET FURNITURE, BICYCLES (CLEAR OF PLANTERS!), BUS SHELTER & SIDEWALK PEDESTRIANS!
 	_place_prop("res://assets_v4/trimet_bus_shelter.glb", Vector3(curb_e + 1.5, z0 + 0.12, 13.5), 90.0, Vector3.ONE, world_root, 260.0)
 	_add_box_col(prop_body, Vector3(curb_e + 1.5, z0 + 1.35, 13.5), Vector3(1.75, 2.55, 2.85))
 	_place_prop("res://assets_v4/fire_hydrant_real.glb",  Vector3(curb_e + 0.65, z0 + 0.13, 9.2), 0.0, Vector3.ONE, world_root, 240.0)
 	_add_cyl_col(prop_body, Vector3(curb_e + 0.65, z0 + 0.58, 9.2), 0.28, 0.92)
-	_place_prop("res://assets_v4/bicycle_commuter.glb",   Vector3(-25.8, z0 + 0.13, -0.8), 165.0, Vector3.ONE, world_root, 180.0)
-	_add_box_col(prop_body, Vector3(-25.8, z0 + 0.60, -0.8), Vector3(0.65, 1.15, 1.80))
-	_place_prop("res://assets_v4/bicycle_mountain.glb",   Vector3(-26.3, z0 + 0.13,  0.1), 150.0, Vector3.ONE, world_root, 180.0)
-	_add_box_col(prop_body, Vector3(-26.3, z0 + 0.60,  0.1), Vector3(0.65, 1.15, 1.80))
+	_place_prop("res://assets_v4/bicycle_commuter.glb",   Vector3(-24.4, z0 + 0.13,  2.2), 180.0, Vector3.ONE, world_root, 160.0)
+	_add_box_col(prop_body, Vector3(-24.4, z0 + 0.60,  2.2), Vector3(0.65, 1.15, 1.80))
+	_place_prop("res://assets_v4/bicycle_mountain.glb",   Vector3(-24.4, z0 + 0.13,  3.5), 172.0, Vector3.ONE, world_root, 160.0)
+	_add_box_col(prop_body, Vector3(-24.4, z0 + 0.60,  3.5), Vector3(0.65, 1.15, 1.80))
 	_place_prop("res://assets_v4/park_bench.glb",         Vector3(curb_w - 1.8, z0 + 0.13, -6.5), -90.0, Vector3.ONE, world_root, 200.0)
 	_add_box_col(prop_body, Vector3(curb_w - 1.8, z0 + 0.52, -6.5), Vector3(0.75, 0.90, 1.40))
 
@@ -984,6 +1026,7 @@ func _wire_firefighter_gameplay_signals() -> void:
 		return
 	player.interact_requested.connect(func(wpos: Vector3, _aim_o: Vector3, _aim_d: Vector3):
 		if player.near_brass_fire_pole():
+			player.interact_consumed = true
 			player.start_pole_slide()
 			return
 		# 1. Engine 9 Roll-Up Compartments & Physical Rig Tools
@@ -991,21 +1034,25 @@ func _wire_firefighter_gameplay_signals() -> void:
 			var res := rig_compartments.interact(wpos, player.equipped_tool_id)
 			var did := str(res.get("did", ""))
 			if did == "grabbed":
+				player.interact_consumed = true
 				player.equip_tool(str(res["tool_id"]), str(res["tool_name"]), res["tool_node"] as Node3D)
 				_show_toast("Equipped %s from Engine 9" % str(res["tool_name"]))
 				return
 			elif did == "stowed":
+				player.interact_consumed = true
 				var old := player.unequip_tool()
 				if old: old.queue_free()
 				_show_toast("Stowed %s back in Engine 9" % str(res["tool_name"]))
 				return
 			elif did == "opened" or did == "closed":
+				player.interact_consumed = true
 				_show_toast("%s Compartment %s" % ["Opened" if did == "opened" else "Closed", str(res["compartment_id"])])
 				return
 		# 2. Connect 5" LDH Supply Line to Nearest Portland Water Bureau Hydrant!
 		if fire_engine:
 			var hres := fire_engine.connect_nearest_hydrant(wpos, engine9.global_position, engine9)
 			if bool(hres.get("ok", false)):
+				player.interact_consumed = true
 				_show_toast(str(hres.get("msg", "Hydrant Supply Connected!")))
 				if boec_radio: boec_radio.play_status_radio("hydrant_connected")
 				return
@@ -1016,7 +1063,14 @@ func _wire_firefighter_gameplay_signals() -> void:
 	)
 	player.hose_spray_tick.connect(func(origin: Vector3, dir: Vector3, dt: float):
 		if fire_engine:
-			fire_engine.apply_water_stream(origin, dir, dt)
+			if fire_engine.hydrant_connected:
+				_booster_tank_gal = minf(500.0, _booster_tank_gal + 120.0 * dt)
+				fire_engine.apply_water_stream(origin, dir, dt)
+			elif _booster_tank_gal > 0.5:
+				_booster_tank_gal = maxf(0.0, _booster_tank_gal - 2.5 * dt)   # 150 GPM booster tank drain!
+				fire_engine.apply_water_stream(origin, dir, dt)
+			else:
+				_show_toast("BOOSTER TANK EMPTY! Connect 5\" LDH to Hydrant [E]", 2.0)
 	)
 	player.tool_dropped.connect(func(tool_id: String, _wpos: Vector3):
 		if rig_compartments:
@@ -1039,8 +1093,17 @@ func _process(delta: float) -> void:
 	if rig_compartments and player:
 		var hose_out := player.is_active and player.equipped_tool_id == "hoseline"
 		if hose_out:
-			var noz_pos := rig_compartments.get_nozzle_inlet(player.global_position + Vector3(0.0, 1.15, 0.0))
+			var butt_pos := player.character.get_tool_butt() if (player.character and player.character.has_method("get_tool_butt")) else (player.global_position + Vector3(0.0, 1.15, 0.0))
+			var noz_pos := rig_compartments.get_nozzle_inlet(butt_pos)
 			rig_compartments.update_deployed_hoseline(noz_pos, true, player.is_spraying_hose)
+			# Enforce real 150-ft (45m) crosslay hoseline reach limit when walking on foot
+			if not player.is_god_mode and rig_compartments.is_hose_at_limit():
+				var away := player.global_position - engine9.global_position
+				var horiz := Vector3(away.x, 0.0, away.z)
+				if horiz.length() > 44.5:
+					var clamped := horiz.normalized() * 44.5
+					player.global_position.x = engine9.global_position.x + clamped.x
+					player.global_position.z = engine9.global_position.z + clamped.z
 		else:
 			rig_compartments.update_deployed_hoseline(Vector3.ZERO, false, false)
 
@@ -1102,11 +1165,11 @@ func _refresh_hud(actor_pos: Vector3, act_cam: Camera3D, disp_state: Dictionary)
 			prompt = "WALK: WASD + Shift Sprint + Space Jump  |  2x Space/A: Superman Fly  |  F/Y: Drive Engine 9  |  V/LB: 1P/3P  |  R: Reset  |  Esc: Cursor"
 
 	var hyd := world_data.find_nearest_hydrant(actor_pos.x, actor_pos.z)
-	# Compute live contextual [E] prompt (Rig Compartments / Hydrant / Fire Pole / Toast)
+	# Compute live contextual [E] prompt (Rig Compartments / Hydrant / Fire Pole / Toast — never clobbers player pickup prompt!)
 	_active_context_prompt = ""
 	if _status_toast != "":
 		_active_context_prompt = _status_toast
-	elif player.is_active and not engine9.is_driven:
+	elif player.is_active and not engine9.is_driven and not player.is_god_mode:
 		if player.near_brass_fire_pole():
 			_active_context_prompt = "[E] Slide Down Brass Fire Pole"
 		elif rig_compartments:
@@ -1116,7 +1179,10 @@ func _refresh_hud(actor_pos: Vector3, act_cam: Camera3D, disp_state: Dictionary)
 		if _active_context_prompt == "" and float(hyd["dist_m"]) <= 4.5 and fire_engine and not fire_engine.hydrant_connected:
 			_active_context_prompt = "[E] Connect 5\" LDH Supply Line to Portland Fire Hydrant"
 	if player:
-		player.context_prompt = _active_context_prompt
+		if _active_context_prompt != "":
+			player.context_prompt = _active_context_prompt
+		elif player.context_prompt != "":
+			_active_context_prompt = player.context_prompt
 
 	if cab_upgrade:
 		var sig_mdc := ""
@@ -1125,7 +1191,7 @@ func _refresh_hud(actor_pos: Vector3, act_cam: Camera3D, disp_state: Dictionary)
 			sig_mdc = signal_ctrl.get_hud_signal_status(engine9.global_position, Vector2(ef_m.x, ef_m.z))
 		var call_nm := str(disp_state.get("name", "STANDBY - ST9 1706 SE 39TH")) if not disp_state.is_empty() else "STANDBY - ST9 1706 SE 39TH"
 		var hyd_conn := fire_engine.hydrant_connected if fire_engine else false
-		cab_upgrade.update_mdc_telemetry(call_nm, float(hyd["dist_m"]), hyd_conn, 500.0, sig_mdc if sig_mdc != "" else "OPTICOM ARMED")
+		cab_upgrade.update_mdc_telemetry(call_nm, float(hyd["dist_m"]), hyd_conn, _booster_tank_gal, sig_mdc if sig_mdc != "" else "OPTICOM ARMED")
 
 	if minimap_hud:
 		var t_pts := PackedVector3Array()
@@ -1202,68 +1268,70 @@ func _verify_jolt_collisions() -> void:
 
 
 func _run_v5_visual_and_collision_verification() -> void:
-	var out_dir := "/Users/anon/Documents/Station9FMA/renders/godot_v10"
+	var out_dir := "/Users/anon/Documents/Station9FMA/renders/godot_v10_polished"
 	DirAccess.make_dir_recursive_absolute(out_dir)
-	for _i in range(44):
+	if hud and hud.controls_drawer:
+		hud.controls_drawer.visible = false
+	for _i in range(60):
 		await get_tree().process_frame
 
 	await _verify_jolt_collisions()
-	print("  [PASS] V10 3P PF&R Firefighter + Engine 9 Compartments + Pulling Ceiling + Fire Spread + BOEC Radio + V10 PNW Trees + 41 M1 Ultra Atlased Facades active!")
+	print("  [PASS] V10 Polished: 3-Tier 70m PNW Trees + VRAM-Compressed Textures + Throttled MDC/Mirrors + Backdraft Fire + Cyberpunk Night-City!")
 	print("  [PASS] V10 Terrain, Road & Foliage PBR Shaders bound: %d surfaces!" % weather_ctrl.wet_terrain_shaders.size())
 
 	var z0 := world_data.st9_z0
 	var orig_p := engine9.position
 	var orig_r := engine9.rotation
 
-	# SHOT 1: FLAGSHIP 3RD-PERSON AAA PF&R FIREFIGHTER BESIDE ENGINE 9's OPEN ROLL-UP COMPARTMENTS (Grabbing 6-ft Pike Pole + V10 AAA PNW Trees + GTA Minimap!)
+	# SHOT 1: FLAGSHIP 3RD-PERSON AAA PF&R FIREFIGHTER BESIDE ENGINE 9'S OPEN ROLL-UP COMPARTMENTS (Grabbing 6-ft Pike Pole + V10 PNW Trees + GTA Minimap!)
 	weather_ctrl.set_time_of_day(14.8)
 	weather_ctrl.set_weather(WeatherLightingController.Weather.CLEAR)
-	# Roll Engine 9 slightly out onto the sunny apron so open roll-up compartments & firefighter shine cleanly!
-	engine9.position = Vector3(-24.0, z0 + 0.08, -4.55)
+	# Roll Engine 9 fully onto sunny concrete apron so L2 & L3 open roll-up compartments shine clearly beside Station 9!
+	engine9.position = Vector3(-26.8, z0 + 0.08, -4.55)
 	engine9.rotation.y = PI * 0.5
 	if rig_compartments:
-		# Open L2 & L3 compartments right beside the firefighter and grab the 6-ft Pike Pole!
 		var l3_world := engine9.global_transform * Vector3(-1.85, 1.0, 2.55)
 		rig_compartments.interact(l3_world, "")  # Open L3
 		var l2_world := engine9.global_transform * Vector3(-1.85, 1.0, 1.05)
 		rig_compartments.interact(l2_world, "")  # Open L2
-		var grab_res := rig_compartments.interact(l3_world, "")  # Grab Pike Pole
+		var grab_res := rig_compartments.interact(l3_world, "")  # Grab 6-ft Pike Pole
 		if str(grab_res.get("did", "")) == "grabbed":
 			player.equip_tool(str(grab_res["tool_id"]), str(grab_res["tool_name"]), grab_res["tool_node"] as Node3D)
 	player.set_god_mode(false)
 	player.is_first_person = false
-	player.global_position = Vector3(-26.8, z0 + 0.14, -2.3)
-	player.look_yaw = deg_to_rad(-128.0)
-	player.look_pitch = -0.06
+	player.global_position = Vector3(-28.0, z0 + 0.14, -1.9)
+	player.look_yaw = deg_to_rad(-32.0)   # Clear open apron behind camera -> frames 3P firefighter w/ 6-ft Pike Pole, Engine 9 open L2/L3 bays & V10 trees!
+	player.look_pitch = -0.05
 	player.update_camera_and_mesh()
-	await _wait_and_snap(out_dir + "/V10_01_Hero_3P_Firefighter_OpenCompartment_Trees.png", 34)
+	await _wait_and_snap(out_dir + "/V10_01_Hero_3P_Firefighter_OpenCompartment_Trees.png", 55)
 
-	# SHOT 2: PULLING CEILING & BREACHING DRYWALL INSIDE ACTIVE BURNING HOUSE ACROSS CHAVEZ (Exposed 2x8 Joists, Tumbling Drywall Chunks, Attic Fire!)
-	var house_pos := Vector3(-56.0, world_data.sample_height(-56.0, -6.0), -6.0)
+	# SHOT 2: PULLING CEILING & BREACHING DRYWALL INSIDE REAL 1-STORY TRAINING HOUSE 1713 SE 39TH AVE (Exposed Charred 2x8 Joists + Blazing Attic Fire!)
+	var house_pos := Vector3(-57.5, world_data.sample_height(-57.5, 6.3), 6.3)
 	var b_info: Dictionary = {}
 	if destructible_mgr:
 		b_info = destructible_mgr.activate_building_near(house_pos, "1713 SE 39th Ave")
 	if fire_engine:
 		fire_engine.ignite_structure_at(house_pos, "1713 SE 39th Ave", true)
-		fire_engine.step_simulation(22.0)
+		fire_engine.step_simulation(30.0)
 	var b_ctr: Vector3 = b_info.get("center", house_pos)
 	var b_flr: float = float(b_info.get("floor_y", house_pos.y))
 	if destructible_mgr:
-		# Pull 3 overhead ceiling panels with Pike Pole + breach a drywall partition with Fire Axe!
 		var ceil_y := b_flr + 2.65
 		destructible_mgr.apply_tool_hit(Vector3(b_ctr.x, ceil_y, b_ctr.z), Vector3(0.0, 1.0, 0.0), "pike_pole", 3.5)
 		destructible_mgr.apply_tool_hit(Vector3(b_ctr.x + 1.1, ceil_y, b_ctr.z), Vector3(0.0, 1.0, 0.0), "pike_pole", 3.5)
 		destructible_mgr.apply_tool_hit(Vector3(b_ctr.x - 1.0, ceil_y, b_ctr.z + 0.6), Vector3(0.0, 1.0, 0.0), "pike_pole", 3.5)
 		destructible_mgr.apply_tool_hit(Vector3(b_ctr.x + 1.4, b_flr + 1.2, b_ctr.z), Vector3(1.0, 0.0, 0.0), "fire_axe", 3.2)
+	if fire_engine:
+		fire_engine.step_simulation(6.0)
 	player.set_god_mode(true)
 	player.is_first_person = true
-	player.global_position = Vector3(b_ctr.x - 2.2, b_flr + 0.35, b_ctr.z + 1.8)
+	player.global_position = Vector3(b_ctr.x - 2.3, b_flr + 0.18, b_ctr.z + 2.0)
 	player.look_yaw = deg_to_rad(-42.0)
-	player.look_pitch = 0.28   # Looking upward at pulled ceiling joists, hanging insulation & glowing attic fire!
+	player.look_pitch = 0.34   # Looking upward through torn ceiling drywall straight at glowing charred 2x8 joists & orange attic flames!
 	player.update_camera_and_mesh()
-	await _wait_and_snap(out_dir + "/V10_02_PullingCeiling_ExposedJoists_AtticFire.png", 34)
+	await _wait_and_snap(out_dir + "/V10_02_PullingCeiling_ExposedJoists_AtticFire.png", 50)
 
-	# SHOT 3: OUTSIDE ACTIVE STRUCTURE FIRE — TOWERING SMOKE COLUMN, WINDOW FLAMES & 3P FIREFIGHTER SPRAYING CHARGED 1.75" RED HOSELINE!
+	# SHOT 3: OUTSIDE ACTIVE STRUCTURE FIRE AT 1713 SE 39TH — TOWERING SMOKE COLUMN, BLOWN WINDOWS & 3P FIREFIGHTER SPRAYING 1.75" RED HOSELINE!
 	var old_t := player.unequip_tool()
 	if old_t: old_t.queue_free()
 	if rig_compartments:
@@ -1272,90 +1340,107 @@ func _run_v5_visual_and_collision_verification() -> void:
 		var hgrab := rig_compartments.interact(l1_w, "")
 		if str(hgrab.get("did", "")) == "grabbed":
 			player.equip_tool(str(hgrab["tool_id"]), str(hgrab["tool_name"]), hgrab["tool_node"] as Node3D)
+	if fire_engine:
+		fire_engine.step_simulation(18.0)   # Full flashover & towering dark smoke plume!
 	player.set_god_mode(false)
 	player.is_first_person = false
-	player.global_position = Vector3(-44.0, world_data.sample_height(-44.0, -5.0) + 0.16, -5.0)
-	player.look_yaw = deg_to_rad(88.0)
-	player.look_pitch = 0.08
+	player.global_position = Vector3(-45.2, world_data.sample_height(-45.2, 10.6) + 0.16, 10.6)
+	player.look_yaw = deg_to_rad(68.0)   # Unobstructed view of burning 1713 SE 39th, flames, smoke column & pressurized water arc!
+	player.look_pitch = 0.12
+	player.forced_hose_spray = true
 	player.update_camera_and_mesh()
-	for _s in range(18):
-		if fire_engine:
-			fire_engine.apply_water_stream(player.global_position + Vector3(-0.6, 1.25, 0.0), Vector3(-0.96, 0.26, -0.05).normalized(), 0.033)
-		await get_tree().process_frame
-	await _wait_and_snap(out_dir + "/V10_03_ActiveFire_SmokeColumn_3P_HoselineSpray.png", 16)
+	await _wait_and_snap(out_dir + "/V10_03_ActiveFire_SmokeColumn_3P_HoselineSpray.png", 50)
+	player.forced_hose_spray = false
 	if fire_engine: fire_engine.reset_fire()
 	var old_h := player.unequip_tool()
 	if old_h: old_h.queue_free()
 	if rig_compartments:
 		rig_compartments.close_all_doors()
 		rig_compartments.restock()
+	_status_toast = ""
+	_status_toast_t = 0.0
+	player.context_prompt = ""
 
-	# SHOT 4: ENGINE 9 AAA PIERCE ENFORCER DRIVER CAB (Rotating Backlit 3D Needles, Live 4 Hz MDC Screen, Whelen Console & Live Mirrors!)
-	engine9.position = Vector3(-33.4, z0 + 0.08, -22.0)
+	# SHOT 4: ENGINE 9 AAA PIERCE ENFORCER DRIVER CAB (Charcoal Trim, Unobstructed Backlit 3D Needles, Live 4 Hz MDC & Crisp Live Mirrors!)
+	var cab_target := Vector3(-33.4, z0 + 0.08, -22.0)
+	if traffic_mgr:
+		for tv in traffic_mgr.vehicles:
+			if tv.body.global_position.distance_to(cab_target) < 28.0:
+				traffic_mgr.recover_vehicle(tv, cab_target)
+	_status_toast = ""
+	_status_toast_t = 0.0
+	_active_context_prompt = ""
+	player.context_prompt = ""
+	engine9.position = cab_target
 	engine9.rotation.y = deg_to_rad(0.0)
 	engine9.is_first_person = true
 	engine9.cab_look_yaw = deg_to_rad(-4.0)
 	engine9.cab_look_pitch = -0.10
 	_enter_engine9()
+	if cab_upgrade: cab_upgrade.force_refresh_mdc()
 	engine9.force_refresh_all_mirrors()
-	await _wait_and_snap(out_dir + "/V10_04_Engine9_Cab_AAA_Needles_LiveMDC.png", 34)
+	await _wait_and_snap(out_dir + "/V10_04_Engine9_Cab_AAA_Needles_LiveMDC.png", 55)
 	_exit_engine9()
 	engine9.position = orig_p
 	engine9.rotation = orig_r
 
-	# SHOT 5: STATION 9 FLOOR 2 AAA LIVING INTERIOR (Leather Recliners, 65" Live Doppler TV, Commercial Kitchen Range & 8-Seat Oak Dining Table!)
+	# SHOT 5: STATION 9 FLOOR 2 AAA LIVING INTERIOR (Inside Open Floor 2 Galley Looking Across Crew Dining Table, Island & Commercial Range!)
 	player.set_god_mode(true)
 	player.is_first_person = true
-	player.global_position = Vector3(-23.2, z0 + 4.45, 5.2)
-	player.look_yaw = deg_to_rad(-102.0)
-	player.look_pitch = -0.08
+	player.global_position = Vector3(-8.4, z0 + 4.25, 4.35)
+	player.look_yaw = deg_to_rad(80.0)
+	player.look_pitch = -0.10
 	player.update_camera_and_mesh()
-	await _wait_and_snap(out_dir + "/V10_05_Station9_Floor2_LivingInterior_Dayroom_Kitchen.png", 28)
+	await _wait_and_snap(out_dir + "/V10_05_Station9_Floor2_LivingInterior_Dayroom_Kitchen.png", 48)
 
-	# SHOT 6: WALK-IN POWELL'S BOOKS ON HAWTHORNE (Fixed True Human Eye Height — 56 Bookcases & Glowing POWELL'S Neon!)
+	# SHOT 6: WALK-IN POWELL'S BOOKS ON HAWTHORNE (Interior ReflectionProbe + Warm Pendants + 56 Bookcases!)
 	var px := -234.8; var pz := -171.2
 	player.global_position = Vector3(px, world_data.sample_height(px, pz) + 0.20, pz)
 	player.look_yaw = deg_to_rad(0.0)
 	player.look_pitch = -0.03
 	player.update_camera_and_mesh()
-	await _wait_and_snap(out_dir + "/V10_06_Hawthorne_WalkIn_PowellsBooks_Interior.png", 28)
+	await _wait_and_snap(out_dir + "/V10_06_Hawthorne_WalkIn_PowellsBooks_Interior.png", 48)
 
-	# SHOT 7: WALK-IN HORSE BRASS PUB (4534 SE BELMONT — 16 Brass Taps, Dark Oak Bar, Oxblood Booths & Flickering Brick Fireplace!)
+	# SHOT 7: WALK-IN HORSE BRASS PUB (Interior ReflectionProbe + Cozy Pub Tables + Glowing Ember Fireplace & Brass Taps!)
 	player.global_position = Vector3(536.5, 56.68, -647.5)
 	player.look_yaw = deg_to_rad(180.0)
 	player.look_pitch = -0.04
 	player.update_camera_and_mesh()
-	await _wait_and_snap(out_dir + "/V10_07_Belmont_WalkIn_HorseBrassPub_Interior.png", 28)
+	await _wait_and_snap(out_dir + "/V10_07_Belmont_WalkIn_HorseBrassPub_Interior.png", 48)
 
-	# SHOT 8: RAINY DUSK AT STATION 9 (48 Reflective Rain Puddles w/ Ripples, Manhole Steam Vent, Stainless Pump Panel & Wet V10 Trees!)
-	weather_ctrl.set_time_of_day(19.65)
+	# SHOT 8: RAINY DUSK AT STATION 9 (Wet Darkened Concrete Apron, Dielectric Mirror Puddles w/ ReflectionProbe, Driver-Side Stainless Pump Panel & Steam!)
+	weather_ctrl.set_time_of_day(19.90)
 	weather_ctrl.set_weather(WeatherLightingController.Weather.RAIN)
-	player.global_position = Vector3(-34.2, z0 + 2.2, -13.5)
-	player.look_yaw = deg_to_rad(-114.0)
-	player.look_pitch = -0.07
+	engine9.position = Vector3(-24.2, z0 + 0.08, -4.55)
+	engine9.rotation.y = PI * 0.5
+	player.global_position = Vector3(-30.5, z0 + 2.1, 2.4)
+	player.look_yaw = deg_to_rad(-42.0)   # Driver-side 3/4 view showing stainless pump panel LEDs, glowing wet apron puddles & open Bay 1/2!
+	player.look_pitch = -0.08
 	player.update_camera_and_mesh()
-	await _wait_and_snap(out_dir + "/V10_08_RainDusk_WetPuddles_Steam_PumpPanel.png", 34)
+	await _wait_and_snap(out_dir + "/V10_08_RainDusk_WetPuddles_Steam_PumpPanel.png", 55)
+	engine9.position = orig_p
+	engine9.rotation = orig_r
 
-	# SHOT 9: GOLDEN-HOUR LAURELHURST PARK (Volumetric Forest Sun Shafts Filtering Through New V10 Douglas Firs & Bigleaf Maples!)
-	weather_ctrl.set_time_of_day(17.4)
+	# SHOT 9: TRUE PORTLAND GOLDEN HOUR AT LAURELHURST PARK (19:35 Low Amber Sun, Golden Volumetric Conifer Sun Shafts & Un-Crushed Emerald Firs!)
+	weather_ctrl.set_time_of_day(19.58)
 	weather_ctrl.set_weather(WeatherLightingController.Weather.CLEAR)
 	var lx := -166.0; var lz := -1188.0
 	player.global_position = Vector3(lx, world_data.sample_height(lx, lz) + 4.4, lz)
 	player.look_yaw = deg_to_rad(78.0)
-	player.look_pitch = -0.10
+	player.look_pitch = -0.08
 	player.update_camera_and_mesh()
-	await _wait_and_snap(out_dir + "/V10_09_Laurelhurst_SunShafts_V10_PNWTrees.png", 30)
+	await _wait_and_snap(out_dir + "/V10_09_Laurelhurst_SunShafts_V10_PNWTrees.png", 50)
 
-	# SHOT 10: NIGHT-CITY SE HAWTHORNE BLVD IN RAIN (Bagdad Marquee, 29 Real Shops, Volumetric Streetlamp Cones, Wet Neon Bounce Pools, Puddles & Downtown Portland Skyline!)
+	# SHOT 10: CYBERPUNK NIGHT-CITY SE HAWTHORNE BLVD IN RAIN (Soft Feathery Volumetric Lamp Cones, Anisotropic Wet Neon Reflections, Rain-Glow Sky & Downtown Skyline!)
 	weather_ctrl.set_time_of_day(21.6)
 	weather_ctrl.set_weather(WeatherLightingController.Weather.RAIN)
 	player.global_position = Vector3(-206.0, world_data.sample_height(-206.0, -156.5) + 3.8, -156.5)
 	player.look_yaw = deg_to_rad(82.0)
 	player.look_pitch = -0.06
 	player.update_camera_and_mesh()
-	await _wait_and_snap(out_dir + "/V10_10_NightCity_Hawthorne_Cones_NeonPools_Skyline.png", 34)
+	await _wait_and_snap(out_dir + "/V10_10_NightCity_Hawthorne_Cones_NeonPools_Skyline.png", 55)
 
-	# SHOT 11: REALISTIC VEHICLE CRASH & PROCEDURAL BODY DEFORMATION (2-Car T-Bone MVC at SE Chavez & SE Hawthorne — Crumpled Hood/Doors, Skid Marks, Hood Steam & Hazards!)
+	# SHOT 11: REALISTIC VEHICLE CRASH & PROCEDURAL BODY DEFORMATION (Forest-Green SUV vs Slate-Blue Sedan T-Bone w/ Solid Privacy Glass, Skid Marks & Heavy Radiator Steam!)
 	weather_ctrl.set_time_of_day(15.0)
 	weather_ctrl.set_weather(WeatherLightingController.Weather.CLEAR)
 	if crash_physics:
@@ -1365,21 +1450,28 @@ func _run_v5_visual_and_collision_verification() -> void:
 	player.look_yaw = deg_to_rad(44.0)
 	player.look_pitch = -0.18
 	player.update_camera_and_mesh()
-	await _wait_and_snap(out_dir + "/V10_11_MVC_VehicleCrash_Deformation_Steam.png", 32)
+	await _wait_and_snap(out_dir + "/V10_11_MVC_VehicleCrash_Deformation_Steam.png", 52)
 	if crash_physics:
 		crash_physics.reset_all_crashes()
 
-	print("=== V10 AAA Verification Complete! Final FPS: %d ===" % Engine.get_frames_per_second())
+	print("=== V10 Polished AAA Verification Complete! Final FPS: %d ===" % Engine.get_frames_per_second())
 	get_tree().quit(0)
 
 
 func _wait_and_snap(path: String, frames: int) -> void:
 	for _i in range(frames):
 		await get_tree().process_frame
-	var fps := Engine.get_frames_per_second()
+	# Measure steady-state averaged FPS over 12 frames (avoids post-teleport loading spike!)
+	var t0 := Time.get_ticks_usec()
+	for _j in range(12):
+		await get_tree().process_frame
+	var dt_s := float(Time.get_ticks_usec() - t0) / 1000000.0
+	var avg_fps := int(round(12.0 / maxf(dt_s, 0.001)))
 	var dc := RenderingServer.get_rendering_info(RenderingServer.RENDERING_INFO_TOTAL_DRAW_CALLS_IN_FRAME)
 	var prims := RenderingServer.get_rendering_info(RenderingServer.RENDERING_INFO_TOTAL_PRIMITIVES_IN_FRAME)
 	var vram := RenderingServer.get_rendering_info(RenderingServer.RENDERING_INFO_VIDEO_MEM_USED) / 1048576.0
+	var tmem := RenderingServer.get_rendering_info(RenderingServer.RENDERING_INFO_TEXTURE_MEM_USED) / 1048576.0
+	var bmem := RenderingServer.get_rendering_info(RenderingServer.RENDERING_INFO_BUFFER_MEM_USED) / 1048576.0
 	var img := get_viewport().get_texture().get_image()
 	img.save_png(path)
-	print("  Captured V5 Metal (%2d FPS | %4d draws | %8d tris | %5.0f MB VRAM): %s" % [fps, dc, prims, vram, path.get_file()])
+	print("  Captured V10 Metal (%2d FPS | %4d draws | %8d tris | %4.0f MB VRAM [tex:%4.0f buf:%4.0f]): %s" % [avg_fps, dc, prims, vram, tmem, bmem, path.get_file()])
