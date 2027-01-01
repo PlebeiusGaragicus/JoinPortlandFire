@@ -1,0 +1,1385 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#0b1018" />
+  <meta name="description" content="Portland Fire Station 9 & FMA 09 — 1:1 3D Architectural Digital Twin & Firefighting Simulator built in Godot 4.8 (Metal 4.0 + Jolt Physics) with Mobile WebGL2 Touch Support." />
+  <title>Portland Fire Station 9 &amp; FMA 09 — 3D Digital Twin &amp; Firefighting Simulator</title>
+  <style>
+    :root {
+      --bg-0: #070b11;
+      --bg-1: #0d1420;
+      --glass: rgba(15, 22, 34, 0.74);
+      --glass-strong: rgba(11, 17, 27, 0.90);
+      --border: rgba(255, 255, 255, 0.12);
+      --border-hi: rgba(255, 255, 255, 0.24);
+      --text: #eef3fa;
+      --muted: #9aa9be;
+      --crimson: #e12d39;
+      --crimson-hi: #ff565e;
+      --gold: #f5b83d;
+      --cyan: #38d9f5;
+      --emerald: #2ee58d;
+      --slate: #64748b;
+      --radius: 16px;
+      --shadow: 0 18px 46px rgba(0, 0, 0, 0.50);
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html { scroll-behavior: smooth; background: var(--bg-0); color: var(--text); }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      line-height: 1.55;
+      background:
+        radial-gradient(920px 460px at 14% -6%, rgba(225, 45, 57, 0.20), transparent 64%),
+        radial-gradient(860px 480px at 88% 4%, rgba(56, 217, 245, 0.14), transparent 62%),
+        radial-gradient(760px 540px at 50% 105%, rgba(245, 184, 61, 0.10), transparent 65%),
+        linear-gradient(180deg, var(--bg-0) 0%, var(--bg-1) 52%, var(--bg-0) 100%);
+      min-height: 100vh;
+      overflow-x: hidden;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    a { color: var(--cyan); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    code, kbd {
+      font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+      font-size: 0.86em;
+    }
+    kbd {
+      display: inline-block;
+      padding: 2px 7px;
+      border-radius: 6px;
+      background: rgba(255, 255, 255, 0.08);
+      border: 1px solid rgba(255, 255, 255, 0.18);
+      color: #fff;
+      font-weight: 600;
+      box-shadow: inset 0 -1px 0 rgba(0, 0, 0, 0.45);
+    }
+
+    .wrap {
+      width: 100%;
+      max-width: 1220px;
+      margin: 0 auto;
+      padding: 0 max(16px, env(safe-area-inset-left)) 0 max(16px, env(safe-area-inset-right));
+    }
+
+    /* Top Nav */
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 40;
+      backdrop-filter: blur(18px);
+      -webkit-backdrop-filter: blur(18px);
+      background: rgba(7, 11, 17, 0.78);
+      border-bottom: 1px solid var(--border);
+    }
+    .topbar-inner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      min-height: 60px;
+      padding: 8px 0;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 700;
+      letter-spacing: 0.02em;
+      color: var(--text);
+      font-size: 0.96rem;
+    }
+    .brand-badge {
+      width: 34px;
+      height: 34px;
+      border-radius: 10px;
+      background: linear-gradient(135deg, var(--crimson) 0%, #8f141e 100%);
+      border: 1px solid rgba(255, 196, 86, 0.55);
+      display: grid;
+      place-items: center;
+      font-weight: 800;
+      font-size: 0.82rem;
+      color: #fff;
+      box-shadow: 0 0 18px rgba(225, 45, 57, 0.35);
+      flex-shrink: 0;
+    }
+    .brand-sub {
+      display: block;
+      font-size: 0.72rem;
+      font-weight: 500;
+      color: var(--muted);
+      letter-spacing: 0.05em;
+      text-transform: uppercase;
+    }
+    .nav-links {
+      display: flex;
+      align-items: center;
+      gap: 18px;
+      font-size: 0.88rem;
+      font-weight: 500;
+    }
+    .nav-links a { color: var(--muted); transition: color 0.16s ease; }
+    .nav-links a:hover { color: var(--text); text-decoration: none; }
+    .nav-gh {
+      padding: 7px 13px;
+      border-radius: 999px;
+      border: 1px solid var(--border-hi);
+      background: rgba(255, 255, 255, 0.06);
+      color: var(--text) !important;
+      font-weight: 600;
+      white-space: nowrap;
+    }
+    .nav-gh:hover { background: rgba(255, 255, 255, 0.12); }
+
+    /* Hero */
+    .hero { padding: 34px 0 26px; }
+    .hero-grid {
+      display: grid;
+      grid-template-columns: 1.05fr 1fr;
+      gap: 28px;
+      align-items: center;
+    }
+    .eyebrow {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 5px 12px;
+      border-radius: 999px;
+      background: rgba(225, 45, 57, 0.15);
+      border: 1px solid rgba(255, 86, 94, 0.36);
+      color: #ffc2c6;
+      font-size: 0.76rem;
+      font-weight: 700;
+      letter-spacing: 0.07em;
+      text-transform: uppercase;
+      margin-bottom: 14px;
+    }
+    .pulse-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--crimson-hi);
+      box-shadow: 0 0 10px var(--crimson-hi);
+      animation: pulse 2s infinite;
+    }
+    @keyframes pulse {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.45; transform: scale(0.82); }
+    }
+    h1 {
+      font-size: clamp(1.85rem, 3.6vw, 3.05rem);
+      line-height: 1.12;
+      font-weight: 800;
+      letter-spacing: -0.02em;
+      margin-bottom: 14px;
+      background: linear-gradient(180deg, #ffffff 0%, #d3e0f2 100%);
+      -webkit-background-clip: text;
+      -webkit-text-fill-color: transparent;
+    }
+    .hero-lead {
+      color: var(--muted);
+      font-size: clamp(0.95rem, 1.3vw, 1.06rem);
+      margin-bottom: 20px;
+      max-width: 58ch;
+    }
+    .hero-lead strong { color: var(--text); font-weight: 600; }
+
+    .cta-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 12px;
+      margin-bottom: 14px;
+    }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 9px;
+      padding: 13px 20px;
+      border-radius: 12px;
+      font-weight: 700;
+      font-size: 0.94rem;
+      cursor: pointer;
+      border: 1px solid transparent;
+      transition: transform 0.14s ease, box-shadow 0.18s ease, background 0.18s ease, border-color 0.18s ease;
+      text-decoration: none !important;
+    }
+    .btn:active { transform: translateY(1px) scale(0.99); }
+    .btn-primary {
+      background: linear-gradient(135deg, var(--crimson) 0%, #b31924 100%);
+      border-color: rgba(255, 130, 134, 0.55);
+      color: #fff;
+      box-shadow: 0 10px 26px rgba(225, 45, 57, 0.34);
+    }
+    .btn-primary:hover {
+      background: linear-gradient(135deg, var(--crimson-hi) 0%, var(--crimson) 100%);
+      box-shadow: 0 12px 32px rgba(225, 45, 57, 0.46);
+    }
+    .btn-primary.is-live {
+      background: linear-gradient(135deg, #169859 0%, #0d6e40 100%);
+      border-color: rgba(46, 229, 141, 0.65);
+      box-shadow: 0 10px 28px rgba(46, 229, 141, 0.30);
+    }
+    .btn-secondary {
+      background: rgba(255, 255, 255, 0.06);
+      border-color: var(--border-hi);
+      color: var(--text);
+    }
+    .btn-secondary:hover { background: rgba(255, 255, 255, 0.12); }
+
+    .demo-status {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 7px 12px;
+      border-radius: 10px;
+      font-size: 0.80rem;
+      background: rgba(15, 22, 34, 0.82);
+      border: 1px solid var(--border);
+      color: var(--muted);
+    }
+    .demo-status .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--gold);
+      flex-shrink: 0;
+    }
+    .demo-status.live .dot { background: var(--emerald); box-shadow: 0 0 10px var(--emerald); }
+    .demo-status.live { color: #c7f9df; border-color: rgba(46, 229, 141, 0.35); }
+
+    /* Hero Preview Frame */
+    .hero-frame {
+      position: relative;
+      border-radius: 18px;
+      overflow: hidden;
+      background: #05080d;
+      border: 1px solid var(--border-hi);
+      box-shadow: var(--shadow), 0 0 0 1px rgba(255, 255, 255, 0.04);
+    }
+    .hero-frame::before {
+      content: "";
+      display: block;
+      height: 3px;
+      background: linear-gradient(90deg, var(--crimson), var(--gold), var(--cyan));
+    }
+    .hero-frame img {
+      display: block;
+      width: 100%;
+      height: auto;
+      aspect-ratio: 16 / 9;
+      object-fit: cover;
+    }
+    .hero-caption {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 10px 14px;
+      background: rgba(8, 12, 19, 0.92);
+      border-top: 1px solid var(--border);
+      font-size: 0.78rem;
+      color: var(--muted);
+    }
+    .hero-caption strong { color: var(--gold); letter-spacing: 0.04em; text-transform: uppercase; }
+
+    /* Stats Strip */
+    .stats-strip {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 12px;
+      margin: 26px 0 38px;
+    }
+    .stat-card {
+      background: var(--glass);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 14px 16px;
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+      position: relative;
+      overflow: hidden;
+    }
+    .stat-card::after {
+      content: "";
+      position: absolute;
+      inset: 0 auto 0 0;
+      width: 3px;
+      background: var(--accent, var(--crimson));
+    }
+    .stat-val {
+      font-size: 1.05rem;
+      font-weight: 800;
+      color: #fff;
+      letter-spacing: -0.01em;
+    }
+    .stat-lbl {
+      font-size: 0.76rem;
+      color: var(--muted);
+      margin-top: 2px;
+    }
+
+    /* Section Headings */
+    section { padding: 18px 0 36px; }
+    .sec-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: flex-end;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 18px;
+    }
+    .sec-kicker {
+      font-size: 0.74rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.09em;
+      color: var(--gold);
+      margin-bottom: 4px;
+    }
+    h2 {
+      font-size: clamp(1.35rem, 2.2vw, 1.85rem);
+      font-weight: 800;
+      letter-spacing: -0.015em;
+    }
+    .sec-sub {
+      color: var(--muted);
+      font-size: 0.88rem;
+    }
+
+    /* Gallery Grid */
+    .gallery-grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 14px;
+    }
+    .shot-card {
+      group: shot;
+      position: relative;
+      border-radius: 14px;
+      overflow: hidden;
+      background: var(--glass);
+      border: 1px solid var(--border);
+      cursor: pointer;
+      transition: transform 0.16s ease, border-color 0.18s ease, box-shadow 0.18s ease;
+      text-align: left;
+      color: inherit;
+      padding: 0;
+      display: flex;
+      flex-direction: column;
+    }
+    .shot-card:hover, .shot-card:focus-visible {
+      transform: translateY(-3px);
+      border-color: rgba(56, 217, 245, 0.55);
+      box-shadow: 0 14px 32px rgba(0, 0, 0, 0.45);
+      outline: none;
+    }
+    .shot-card.wide { grid-column: span 2; }
+    .shot-thumb {
+      position: relative;
+      width: 100%;
+      aspect-ratio: 16 / 9;
+      background: #06090f;
+      overflow: hidden;
+    }
+    .shot-card.wide .shot-thumb { aspect-ratio: 21 / 9; }
+    .shot-thumb img {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      display: block;
+      transition: transform 0.28s ease;
+    }
+    .shot-card:hover .shot-thumb img { transform: scale(1.03); }
+    .shot-num {
+      position: absolute;
+      top: 10px;
+      left: 10px;
+      padding: 3px 8px;
+      border-radius: 999px;
+      font-size: 0.70rem;
+      font-weight: 700;
+      letter-spacing: 0.05em;
+      background: rgba(7, 11, 17, 0.80);
+      border: 1px solid rgba(255, 255, 255, 0.22);
+      color: #fff;
+      backdrop-filter: blur(6px);
+    }
+    .shot-meta {
+      padding: 11px 13px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+    .shot-title {
+      font-size: 0.90rem;
+      font-weight: 700;
+      color: var(--text);
+    }
+    .shot-desc {
+      font-size: 0.78rem;
+      color: var(--muted);
+    }
+
+    /* Controls Cards */
+    .controls-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 18px;
+    }
+    .glass-card {
+      background: var(--glass);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 20px;
+      backdrop-filter: blur(14px);
+      -webkit-backdrop-filter: blur(14px);
+      box-shadow: var(--shadow);
+    }
+    .card-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 14px;
+      padding-bottom: 10px;
+      border-bottom: 1px solid var(--border);
+    }
+    .card-header h3 { font-size: 1.08rem; font-weight: 800; }
+    .tag {
+      font-size: 0.70rem;
+      font-weight: 700;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      padding: 4px 9px;
+      border-radius: 999px;
+      border: 1px solid var(--border-hi);
+      color: var(--cyan);
+      background: rgba(56, 217, 245, 0.10);
+    }
+    .tag.gold { color: var(--gold); background: rgba(245, 184, 61, 0.10); border-color: rgba(245, 184, 61, 0.35); }
+
+    .ctrl-tabs {
+      display: inline-flex;
+      background: rgba(255, 255, 255, 0.05);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 3px;
+      margin-bottom: 14px;
+      gap: 4px;
+    }
+    .ctrl-tab {
+      background: transparent;
+      border: none;
+      color: var(--muted);
+      padding: 6px 12px;
+      border-radius: 7px;
+      font-size: 0.80rem;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    .ctrl-tab.active {
+      background: rgba(225, 45, 57, 0.85);
+      color: #fff;
+    }
+    .ctrl-list {
+      list-style: none;
+      display: grid;
+      gap: 9px;
+    }
+    .ctrl-item {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 8px 10px;
+      border-radius: 10px;
+      background: rgba(255, 255, 255, 0.03);
+      border: 1px solid rgba(255, 255, 255, 0.06);
+      font-size: 0.85rem;
+    }
+    .ctrl-key {
+      font-weight: 700;
+      color: #fff;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    .ctrl-val { color: var(--muted); text-align: right; }
+
+    .pill-chip {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 0.74rem;
+      font-weight: 700;
+      border: 1px solid rgba(255, 255, 255, 0.22);
+      background: rgba(255, 255, 255, 0.07);
+      color: #fff;
+    }
+    .pill-crimson { background: rgba(225, 45, 57, 0.30); border-color: rgba(255, 86, 94, 0.65); }
+    .pill-gold { background: rgba(245, 184, 61, 0.26); border-color: rgba(245, 184, 61, 0.65); }
+    .pill-cyan { background: rgba(56, 217, 245, 0.22); border-color: rgba(56, 217, 245, 0.60); }
+    .pill-emerald { background: rgba(46, 229, 141, 0.22); border-color: rgba(46, 229, 141, 0.60); }
+
+    /* Mobile HUD Schematic */
+    .hud-diagram {
+      margin-bottom: 14px;
+      padding: 12px;
+      border-radius: 12px;
+      background: linear-gradient(180deg, rgba(6, 10, 16, 0.92), rgba(11, 18, 28, 0.92));
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      position: relative;
+      min-height: 112px;
+      display: flex;
+      align-items: flex-end;
+      justify-content: space-between;
+      gap: 10px;
+      overflow: hidden;
+    }
+    .hud-diagram-pills {
+      position: absolute;
+      top: 8px;
+      right: 10px;
+      display: flex;
+      gap: 4px;
+      flex-wrap: wrap;
+      justify-content: flex-end;
+    }
+    .hud-diagram-pills span {
+      font-size: 0.62rem;
+      font-weight: 700;
+      padding: 2px 6px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.08);
+      border: 1px solid rgba(255, 255, 255, 0.18);
+      color: #d9e6f6;
+    }
+    .mini-stick {
+      width: 64px;
+      height: 64px;
+      border-radius: 50%;
+      border: 2px solid rgba(56, 217, 245, 0.72);
+      background: rgba(56, 217, 245, 0.10);
+      display: grid;
+      place-items: center;
+      flex-shrink: 0;
+    }
+    .mini-stick::after {
+      content: "";
+      width: 26px;
+      height: 26px;
+      border-radius: 50%;
+      background: rgba(56, 217, 245, 0.55);
+      border: 2px solid #9ff0ff;
+    }
+    .mini-center-note {
+      font-size: 0.72rem;
+      color: var(--muted);
+      text-align: center;
+      align-self: center;
+      padding-top: 16px;
+    }
+    .mini-cluster {
+      display: flex;
+      align-items: flex-end;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+    .mini-btn {
+      font-size: 0.64rem;
+      font-weight: 800;
+      padding: 6px 8px;
+      border-radius: 10px;
+      color: #fff;
+      text-align: center;
+      line-height: 1.1;
+    }
+    .mini-btn.use {
+      width: 48px;
+      height: 48px;
+      border-radius: 50%;
+      display: grid;
+      place-items: center;
+      background: rgba(225, 45, 57, 0.85);
+      border: 1.5px solid #ff8b90;
+    }
+    .mini-btn.act { background: rgba(205, 138, 18, 0.85); border: 1.5px solid var(--gold); }
+    .mini-btn.drv { background: rgba(18, 118, 152, 0.85); border: 1.5px solid var(--cyan); }
+
+    /* Attribution & Architecture */
+    .attrib-grid {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 12px;
+    }
+    .attrib-item {
+      background: rgba(15, 22, 34, 0.62);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 14px;
+    }
+    .attrib-item h4 { font-size: 0.88rem; margin-bottom: 4px; color: #fff; }
+    .attrib-item p { font-size: 0.78rem; color: var(--muted); }
+
+    footer {
+      border-top: 1px solid var(--border);
+      padding: 24px 0 38px;
+      margin-top: 12px;
+      color: var(--muted);
+      font-size: 0.82rem;
+    }
+    .foot-inner {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    /* Lightbox Modal */
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      z-index: 90;
+      background: rgba(4, 7, 12, 0.92);
+      backdrop-filter: blur(14px);
+      -webkit-backdrop-filter: blur(14px);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: max(16px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-right)) max(16px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));
+    }
+    .modal-backdrop.open { display: flex; }
+    .lightbox-box {
+      width: 100%;
+      max-width: 1040px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      position: relative;
+    }
+    .lightbox-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .lightbox-count {
+      font-size: 0.82rem;
+      font-weight: 700;
+      color: var(--gold);
+      letter-spacing: 0.06em;
+    }
+    .icon-btn {
+      width: 40px;
+      height: 40px;
+      border-radius: 10px;
+      border: 1px solid var(--border-hi);
+      background: rgba(255, 255, 255, 0.08);
+      color: #fff;
+      font-size: 1.15rem;
+      cursor: pointer;
+      display: grid;
+      place-items: center;
+    }
+    .icon-btn:hover { background: rgba(255, 255, 255, 0.16); }
+    .lightbox-stage {
+      position: relative;
+      border-radius: 14px;
+      overflow: hidden;
+      border: 1px solid var(--border-hi);
+      background: #000;
+    }
+    .lightbox-stage img {
+      display: block;
+      width: 100%;
+      max-height: 74vh;
+      object-fit: contain;
+      margin: 0 auto;
+    }
+    .lb-nav {
+      position: absolute;
+      top: 50%;
+      transform: translateY(-50%);
+      width: 44px;
+      height: 44px;
+      border-radius: 50%;
+      border: 1px solid rgba(255, 255, 255, 0.28);
+      background: rgba(8, 12, 19, 0.72);
+      color: #fff;
+      font-size: 1.25rem;
+      cursor: pointer;
+      display: grid;
+      place-items: center;
+    }
+    .lb-nav:hover { background: rgba(225, 45, 57, 0.85); }
+    .lb-prev { left: 12px; }
+    .lb-next { right: 12px; }
+    .lightbox-cap {
+      background: var(--glass);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 12px 15px;
+    }
+    .lightbox-cap strong { display: block; font-size: 0.96rem; margin-bottom: 2px; }
+    .lightbox-cap span { font-size: 0.84rem; color: var(--muted); }
+
+    /* WebGL2 Live Player Overlay */
+    .player-shell {
+      width: 100%;
+      height: 100%;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      max-width: 1380px;
+    }
+    .player-header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 10px 14px;
+      border-radius: 12px;
+      background: var(--glass-strong);
+      border: 1px solid var(--border-hi);
+    }
+    .player-frame-wrap {
+      flex: 1;
+      min-height: 62vh;
+      border-radius: 14px;
+      overflow: hidden;
+      border: 1px solid var(--border-hi);
+      background: #000;
+      position: relative;
+    }
+    .player-frame-wrap iframe {
+      width: 100%;
+      height: 100%;
+      min-height: 62vh;
+      border: 0;
+      display: block;
+    }
+    .player-guide {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      padding: 10px 12px;
+      border-radius: 12px;
+      background: var(--glass);
+      border: 1px solid var(--border);
+      font-size: 0.78rem;
+      color: var(--muted);
+    }
+    .info-dialog {
+      width: 100%;
+      max-width: 560px;
+      background: var(--glass-strong);
+      border: 1px solid var(--border-hi);
+      border-radius: 16px;
+      padding: 22px;
+      box-shadow: var(--shadow);
+    }
+    .info-dialog h3 { font-size: 1.15rem; margin-bottom: 8px; }
+    .info-dialog p { font-size: 0.88rem; color: var(--muted); margin-bottom: 12px; }
+    .code-box {
+      background: #05080d;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 12px;
+      font-family: ui-monospace, "SF Mono", Menlo, monospace;
+      font-size: 0.78rem;
+      color: #c9f2ff;
+      overflow-x: auto;
+      margin-bottom: 14px;
+    }
+
+    /* Responsive Breakpoints */
+    @media (max-width: 960px) {
+      .hero-grid { grid-template-columns: 1fr; }
+      .stats-strip { grid-template-columns: repeat(2, 1fr); }
+      .gallery-grid { grid-template-columns: repeat(2, 1fr); }
+      .shot-card.wide { grid-column: span 2; }
+      .controls-grid { grid-template-columns: 1fr; }
+      .attrib-grid { grid-template-columns: repeat(2, 1fr); }
+    }
+    @media (max-width: 600px) {
+      .nav-links a:not(.nav-gh) { display: none; }
+      .gallery-grid { grid-template-columns: 1fr; }
+      .shot-card.wide { grid-column: span 1; }
+      .shot-card.wide .shot-thumb { aspect-ratio: 16 / 9; }
+      .attrib-grid { grid-template-columns: 1fr; }
+      .cta-row .btn { width: 100%; }
+      .ctrl-item { flex-direction: column; gap: 4px; }
+      .ctrl-val { text-align: left; }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="wrap topbar-inner">
+      <div class="brand">
+        <div class="brand-badge">E9</div>
+        <div>
+          Station 9 &amp; FMA 09
+          <span class="brand-sub">Portland Fire &amp; Rescue Digital Twin</span>
+        </div>
+      </div>
+      <nav class="nav-links" aria-label="Primary navigation">
+        <a href="#showcase">Showcase</a>
+        <a href="#controls">Controls</a>
+        <a href="#attribution">Data &amp; Tech</a>
+        <a class="nav-gh" href="https://github.com/PlebeiusGaragicus/JoinPortlandFire" target="_blank" rel="noopener noreferrer">GitHub Repo ↗</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="wrap">
+    <!-- Hero Banner -->
+    <section class="hero">
+      <div class="hero-grid">
+        <div>
+          <div class="eyebrow"><span class="pulse-dot"></span> 1706 SE Cesar E Chavez Blvd • Portland, OR</div>
+          <h1>Portland Fire Station 9 &amp; FMA 09 — 3D Digital Twin &amp; Firefighting Simulator</h1>
+          <p class="hero-lead">
+            A 1:1 real-world <strong>Southeast Portland</strong> architectural twin and third-person firefighting, apparatus driving, and emergency operations simulator spanning <strong>Buckman, Hawthorne, Belmont, Division, Laurelhurst Park, and Mt. Tabor</strong>. Built with native <strong>Godot 4.8 Metal 4.0 + Jolt Physics</strong> and engineered with a curated <strong>&le; 50 MB WebGL2 Mobile Core</strong> for iPhone Safari &amp; Android Chrome.
+          </p>
+          <div class="cta-row">
+            <button id="playDemoBtn" class="btn btn-primary" type="button">
+              <span id="playDemoIcon">▶</span>
+              <span id="playDemoLabel">Play Mobile Web Demo (Checking Build…)</span>
+            </button>
+            <a class="btn btn-secondary" href="https://github.com/PlebeiusGaragicus/JoinPortlandFire" target="_blank" rel="noopener noreferrer">
+              View Source on GitHub ↗
+            </a>
+          </div>
+          <div id="demoStatusBadge" class="demo-status" role="status" aria-live="polite">
+            <span class="dot"></span>
+            <span id="demoStatusText">Probing <code>play/index.html</code> for live WebGL2 Station 9 Hero Core…</span>
+          </div>
+        </div>
+
+        <div class="hero-frame">
+          <img
+            src="media/showcase/station9_fma09_highlights_360p.gif"
+            alt="Portland Fire Station 9 and FMA 09 Simulator animated highlights reel"
+            width="640"
+            height="360"
+            loading="eager"
+          />
+          <div class="hero-caption">
+            <span><strong>Live Capture</strong> • Metal 4.0 Forward+ Highlights</span>
+            <span>Engine 9 • Hawthorne • Laurelhurst</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- Live Stats Strip -->
+      <div class="stats-strip" aria-label="Simulator technical specifications">
+        <div class="stat-card" style="--accent: var(--crimson);">
+          <div class="stat-val">4 km × 4 km SE Portland</div>
+          <div class="stat-lbl">USGS 3DEP LiDAR DEM &amp; PBOT corridors</div>
+        </div>
+        <div class="stat-card" style="--accent: var(--gold);">
+          <div class="stat-val">244+ Walk-In Interiors</div>
+          <div class="stat-lbl">Station 9 quarters, Craftsman homes &amp; shops</div>
+        </div>
+        <div class="stat-card" style="--accent: var(--cyan);">
+          <div class="stat-val">Engine 9 + Chief C4 + AMR</div>
+          <div class="stat-lbl">Live cab mirrors, BOEC MDT &amp; 1500 GPM pump</div>
+        </div>
+        <div class="stat-card" style="--accent: var(--emerald);">
+          <div class="stat-val">Godot 4.8 Metal 4.0 + Jolt</div>
+          <div class="stat-lbl">Desktop 56 FPS LOD + WebGL2 Mobile Core</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Visual Showcase Lightbox Gallery -->
+    <section id="showcase">
+      <div class="sec-head">
+        <div>
+          <div class="sec-kicker">480p Live Engine Captures</div>
+          <h2>Interactive Visual Showcase</h2>
+        </div>
+        <p class="sec-sub">Tap or click any capture to inspect full-screen • Swipe or use arrow keys</p>
+      </div>
+
+      <div id="galleryGrid" class="gallery-grid"></div>
+    </section>
+
+    <!-- Mobile & Desktop Controls Reference -->
+    <section id="controls">
+      <div class="sec-head">
+        <div>
+          <div class="sec-kicker">Multi-Platform Ergonomics</div>
+          <h2>Mobile Touch &amp; Desktop Controls</h2>
+        </div>
+        <p class="sec-sub">Auto-switching on-foot &amp; apparatus driving HUDs built in <code>MobileTouchControls</code></p>
+      </div>
+
+      <div class="controls-grid">
+        <!-- Mobile Touch Controls Card -->
+        <article class="glass-card">
+          <div class="card-header">
+            <h3>Mobile Touchscreen Controls</h3>
+            <span class="tag">iOS Safari • Android Chrome</span>
+          </div>
+
+          <div class="hud-diagram" aria-hidden="true">
+            <div class="hud-diagram-pills">
+              <span>3P/1P</span><span>TURNOUTS</span><span>ON AIR</span><span>TIC</span><span>DISPATCH</span><span>PUMP</span>
+            </div>
+            <div class="mini-stick" title="140px Floating Analog Stick"></div>
+            <div class="mini-center-note">Right Half<br/>Drag-to-Look</div>
+            <div class="mini-cluster">
+              <div class="mini-btn drv">DRIVE</div>
+              <div class="mini-btn act">[E] ACT</div>
+              <div class="mini-btn use">USE<br/>SPRAY</div>
+            </div>
+          </div>
+
+          <div class="ctrl-tabs" role="tablist" aria-label="Mobile control modes">
+            <button class="ctrl-tab active" type="button" data-mobile-tab="onfoot" role="tab" aria-selected="true">On-Foot Mode</button>
+            <button class="ctrl-tab" type="button" data-mobile-tab="driving" role="tab" aria-selected="false">Driving Rig Mode</button>
+          </div>
+
+          <ul id="mobileTabOnfoot" class="ctrl-list">
+            <li class="ctrl-item">
+              <span class="ctrl-key"><span class="pill-chip pill-cyan">Left Analog Stick</span></span>
+              <span class="ctrl-val">140px floating thumbstick (0.12 deadzone) • Push &gt; 85% to Sprint</span>
+            </li>
+            <li class="ctrl-item">
+              <span class="ctrl-key"><span class="pill-chip">Right Half Drag</span></span>
+              <span class="ctrl-val">True multitouch camera yaw/pitch independent of movement finger</span>
+            </li>
+            <li class="ctrl-item">
+              <span class="ctrl-key"><span class="pill-chip pill-crimson">USE / SPRAY</span></span>
+              <span class="ctrl-val">Hold to swing Axe / Halligan / NY Hook or flow 1.75&quot; hoseline</span>
+            </li>
+            <li class="ctrl-item">
+              <span class="ctrl-key"><span class="pill-chip pill-gold">[E] ACT</span></span>
+              <span class="ctrl-val">Context-aware interact (Compartments, Tools, Hydrants, Bunks)</span>
+            </li>
+            <li class="ctrl-item">
+              <span class="ctrl-key"><span class="pill-chip pill-cyan">DRIVE (F)</span> &amp; <span class="pill-chip">JUMP</span></span>
+              <span class="ctrl-val">Board Engine 9 • Double-tap JUMP for Superman aerial flight</span>
+            </li>
+            <li class="ctrl-item">
+              <span class="ctrl-key"><span class="pill-chip">Top-Right Pills</span></span>
+              <span class="ctrl-val">3P/1P • TURNOUTS • ON AIR (SCBA) • TIC • DISPATCH • PUMP</span>
+            </li>
+          </ul>
+
+          <ul id="mobileTabDriving" class="ctrl-list" hidden>
+            <li class="ctrl-item">
+              <span class="ctrl-key"><span class="pill-chip pill-cyan">◄ LEFT / RIGHT ►</span></span>
+              <span class="ctrl-val">Analog virtual steering wheel slider (-1.0 to +1.0 smooth steer)</span>
+            </li>
+            <li class="ctrl-item">
+              <span class="ctrl-key"><span class="pill-chip pill-emerald">GAS Pedal</span></span>
+              <span class="ctrl-val">Tall emerald hold pedal for Pierce Enforcer diesel throttle</span>
+            </li>
+            <li class="ctrl-item">
+              <span class="ctrl-key"><span class="pill-chip pill-crimson">BRAKE / REV</span></span>
+              <span class="ctrl-val">Tall crimson hold pedal for air brakes &amp; backup camera reverse</span>
+            </li>
+            <li class="ctrl-item">
+              <span class="ctrl-key"><span class="pill-chip pill-crimson">SIREN</span> &amp; <span class="pill-chip pill-cyan">STROBES</span></span>
+              <span class="ctrl-val">Cycle Federal Q2B / Wail / Yelp &amp; emergency LED lightbar + Opticom</span>
+            </li>
+            <li class="ctrl-item">
+              <span class="ctrl-key"><span class="pill-chip pill-gold">BAY DOOR</span> &amp; <span class="pill-chip pill-cyan">EXIT RIG</span></span>
+              <span class="ctrl-val">Toggle Station 9 Bay 1 roll-up door or dismount onto street</span>
+            </li>
+          </ul>
+        </article>
+
+        <!-- Desktop Controls Card -->
+        <article class="glass-card">
+          <div class="card-header">
+            <h3>Desktop &amp; Gamepad Controls</h3>
+            <span class="tag gold">macOS Metal 4.0 • Controller</span>
+          </div>
+
+          <ul class="ctrl-list">
+            <li class="ctrl-item">
+              <span class="ctrl-key"><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> + <kbd>Shift</kbd> + <kbd>C</kbd></span>
+              <span class="ctrl-val">Walk, sprint, crouch &amp; low-crawl under thermal smoke layer</span>
+            </li>
+            <li class="ctrl-item">
+              <span class="ctrl-key"><kbd>Space</kbd> / 2× <kbd>Space</kbd> / <kbd>Tab</kbd></span>
+              <span class="ctrl-val">Jump or engage Superman Flight (scroll adjusts 8–300 m/s speed)</span>
+            </li>
+            <li class="ctrl-item">
+              <span class="ctrl-key"><kbd>E</kbd> &amp; <kbd>LMB</kbd> / <kbd>RMB</kbd> / <kbd>Q</kbd></span>
+              <span class="ctrl-val">Interact, swing tool / flow water, over-the-shoulder aim, drop gear</span>
+            </li>
+            <li class="ctrl-item">
+              <span class="ctrl-key"><kbd>F</kbd> &amp; <kbd>G</kbd> &amp; <kbd>V</kbd></span>
+              <span class="ctrl-val">Drive/Exit Engine 9 • Open Bay / Roll-Up Doors • Toggle 3P/1P View</span>
+            </li>
+            <li class="ctrl-item">
+              <span class="ctrl-key"><kbd>B</kbd> &amp; Hold <kbd>O</kbd> &amp; <kbd>P</kbd></span>
+              <span class="ctrl-val">5-Stage Turnouts Donning • 3M Scott SCBA On Air • 1500 GPM Pump Panel</span>
+            </li>
+            <li class="ctrl-item">
+              <span class="ctrl-key"><kbd>L</kbd> <kbd>H</kbd> <kbd>J</kbd> <kbd>K</kbd></span>
+              <span class="ctrl-val">Strobes (Opticom) • Siren • Grover Air Horn • Headlights</span>
+            </li>
+            <li class="ctrl-item">
+              <span class="ctrl-key"><kbd>N</kbd> <kbd>X</kbd> <kbd>M</kbd> <kbd>U</kbd> <kbd>R</kbd></span>
+              <span class="ctrl-val">BOEC Dispatch • MVC Crash • Tactical Minimap • Dev Drawer • Reset</span>
+            </li>
+          </ul>
+        </article>
+      </div>
+    </section>
+
+    <!-- Architectural & Geospatial Data Attribution -->
+    <section id="attribution">
+      <div class="sec-head">
+        <div>
+          <div class="sec-kicker">Open Civic Data &amp; Pipeline</div>
+          <h2>Architectural &amp; Geospatial Attribution</h2>
+        </div>
+        <p class="sec-sub">100% reproducible GIS + Blender 5.3 + Godot 4.8 pipeline</p>
+      </div>
+
+      <div class="attrib-grid">
+        <div class="attrib-item">
+          <h4>PortlandMaps GIS</h4>
+          <p>Official City of Portland building footprints, parcel elevations, Station 9 architectural zoning, and hydrant locations.</p>
+        </div>
+        <div class="attrib-item">
+          <h4>PBOT Street Assets</h4>
+          <p>Portland Bureau of Transportation road corridors, curbed sidewalks, crosswalk markings, STOP signs, and 23 signalized intersections.</p>
+        </div>
+        <div class="attrib-item">
+          <h4>USGS 3DEP LiDAR DEM</h4>
+          <p>Bare-earth high-resolution digital elevation model driving authentic SE Portland topography, Laurelhurst Park, and Mt. Tabor slopes.</p>
+        </div>
+        <div class="attrib-item">
+          <h4>OpenStreetMap &amp; Godot 4.8</h4>
+          <p>OSM neighborhood POI geometry, TriMet bus corridors, Blender 5.3 PBR assets, and Godot 4.8 (Forward+ Metal 4.0 &amp; WebGL2 Compatibility).</p>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="wrap foot-inner">
+      <div>Portland Fire Station 9 &amp; FMA 09 Digital Twin — Built for firefighter familiarization &amp; civic simulation.</div>
+      <div>
+        <a href="https://github.com/PlebeiusGaragicus/JoinPortlandFire" target="_blank" rel="noopener noreferrer">github.com/PlebeiusGaragicus/JoinPortlandFire</a>
+      </div>
+    </div>
+  </footer>
+
+  <!-- Screenshot Lightbox Modal -->
+  <div id="lightboxModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-label="Screenshot viewer">
+    <div class="lightbox-box">
+      <div class="lightbox-bar">
+        <span id="lbCounter" class="lightbox-count">1 / 11</span>
+        <button id="lbClose" class="icon-btn" type="button" aria-label="Close lightbox">✕</button>
+      </div>
+      <div class="lightbox-stage">
+        <button id="lbPrev" class="lb-nav lb-prev" type="button" aria-label="Previous screenshot">‹</button>
+        <img id="lbImg" src="" alt="" />
+        <button id="lbNext" class="lb-nav lb-next" type="button" aria-label="Next screenshot">›</button>
+      </div>
+      <div class="lightbox-cap">
+        <strong id="lbTitle"></strong>
+        <span id="lbDesc"></span>
+      </div>
+    </div>
+  </div>
+
+  <!-- Live WebGL2 Player Modal (when play/index.html is deployed) -->
+  <div id="playerModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-label="Mobile WebGL2 Demo">
+    <div class="player-shell">
+      <div class="player-header">
+        <div>
+          <strong>Station 9 Hero Core — WebGL2 Mobile Demo</strong>
+          <span style="color: var(--muted); font-size: 0.80rem; margin-left: 8px;">Single-Threaded Compatibility Build</span>
+        </div>
+        <div style="display:flex; gap:8px; align-items:center;">
+          <button id="playerFsBtn" class="btn btn-secondary" style="padding:7px 12px; font-size:0.80rem;" type="button">⛶ Fullscreen Landscape</button>
+          <a href="play/index.html" target="_blank" rel="noopener noreferrer" class="btn btn-secondary" style="padding:7px 12px; font-size:0.80rem;">Open Direct ↗</a>
+          <button id="playerCloseBtn" class="icon-btn" type="button" aria-label="Close Web Demo">✕</button>
+        </div>
+      </div>
+      <div id="playerFrameWrap" class="player-frame-wrap">
+        <iframe id="playerIframe" title="Portland Fire Station 9 WebGL2 Demo" allow="fullscreen; autoplay; gamepad"></iframe>
+      </div>
+      <div class="player-guide">
+        <span><strong style="color:#fff;">Left Stick:</strong> Move (&gt;85% Sprint)</span>
+        <span>•</span>
+        <span><strong style="color:#fff;">Right Half Drag:</strong> Look</span>
+        <span>•</span>
+        <span><strong style="color:var(--crimson-hi);">USE / SPRAY:</strong> Tool / Hoseline</span>
+        <span>•</span>
+        <span><strong style="color:var(--gold);">[E] ACT:</strong> Compartments / Doors / Hydrants</span>
+        <span>•</span>
+        <span><strong style="color:var(--cyan);">DRIVE (F):</strong> Steer + Gas / Brake Pedals</span>
+      </div>
+    </div>
+  </div>
+
+  <!-- Pending Export Info Modal (when play/index.html is not yet deployed) -->
+  <div id="pendingModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-label="Mobile WebGL2 Build Info">
+    <div class="info-dialog">
+      <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
+        <h3>Mobile WebGL2 Core Build — Ready to Export</h3>
+        <button id="pendingCloseBtn" class="icon-btn" type="button" aria-label="Close dialog">✕</button>
+      </div>
+      <p>
+        No compiled WebGL2 bundle was found at <code>docs/play/index.html</code> yet. This portal automatically switches to a live fullscreen mobile landscape launcher as soon as the pared-down <strong>&le; 50 MB Station 9 Hero Core</strong> build is exported.
+      </p>
+      <div class="code-box"># 1. Audit curated &lt;= 50 MB Mobile Web Core manifest
+python3 scripts/build_mobile_web_export.py --audit
+
+# 2. Check Godot 4.8.stable Web export templates
+python3 scripts/build_mobile_web_export.py --check-templates
+
+# 3. Build single-threaded WebGL2 demo into docs/play/
+python3 scripts/build_mobile_web_export.py --export</div>
+      <div class="cta-row" style="margin-bottom:0;">
+        <a class="btn btn-primary" href="https://github.com/PlebeiusGaragicus/JoinPortlandFire" target="_blank" rel="noopener noreferrer">Open GitHub Repository ↗</a>
+        <button id="pendingDismissBtn" class="btn btn-secondary" type="button">Back to Showcase</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    (function () {
+      const SHOTS = [
+        {
+          src: "media/showcase/01_hero_3p_firefighter_engine9.jpg",
+          title: "Third-Person Firefighter & Engine 9 Compartments",
+          desc: "Articulated PF&R firefighter with wall-safe over-the-shoulder camera and interactive roll-up compartments."
+        },
+        {
+          src: "media/showcase/02_pulling_ceiling_attic_fire.jpg",
+          title: "Pulling Ceiling & Concealed Attic Fire Extension",
+          desc: "Breach drywall with Pike Pole or NY Roof Hook to expose charred 2x8 attic joists and concealed fire spread."
+        },
+        {
+          src: "media/showcase/03_hoseline_fire_knockdown.jpg",
+          title: "Active Structure Fire & Hoseline Knockdown",
+          desc: "Volumetric cellular fire propagation, thermal smoke layer, and pressurized 1.75-inch hoseline knockdowns."
+        },
+        {
+          src: "media/showcase/04_engine9_cab_live_mdc.jpg",
+          title: "Engine 9 Cab — Animated Gauges, Mirrors & Live BOEC MDT",
+          desc: "Sit-in Pierce Enforcer cab with 2x MSAA West-Coast mirrors, backup camera, and live CAD dispatch screen."
+        },
+        {
+          src: "media/showcase/05_station9_living_quarters.jpg",
+          title: "Station 9 Floor 2 Living Quarters (Dayroom & Kitchen)",
+          desc: "Walkable upstairs firehouse quarters with watch desk, kitchen range, dining room, bunks, and brass fire pole."
+        },
+        {
+          src: "media/showcase/06_rain_dusk_puddles_steam.jpg",
+          title: "Rain Dusk Wet Puddles, Steam Vents & Pump Panel",
+          desc: "PNW rain reflections, glowing manhole steam vents, and interactive 1500 GPM Pierce exterior pump panel."
+        },
+        {
+          src: "media/showcase/07_laurelhurst_sun_shafts.jpg",
+          title: "Golden-Hour Laurelhurst Park Sun Shafts & PNW Trees",
+          desc: "3-tier 70m Douglas Fir & Bigleaf Maple LODs, Firwood Lake reflections, sword ferns, and volumetric god rays."
+        },
+        {
+          src: "media/showcase/08_night_city_hawthorne.jpg",
+          title: "Cyberpunk Rain-Night SE Hawthorne Blvd & Skyline",
+          desc: "Volumetric streetlamp cones, wet asphalt neon bounce pools, and verified SE Hawthorne storefront interiors."
+        },
+        {
+          src: "media/showcase/09_mvc_crash_deformation.jpg",
+          title: "Rigid-Body MVC Crash Deformation & Radiator Steam",
+          desc: "Real-time Jolt Physics momentum transfer, procedural mesh crumple deformation, skid marks, and extrication."
+        },
+        {
+          src: "media/showcase/10_walkin_stairwell_interior.jpg",
+          title: "Walk-In 2-Story Residential Interiors & Stairwell Cutouts",
+          desc: "244+ aligned Craftsman homes and commercial spaces with real multi-story stairwells and solid doorways."
+        },
+        {
+          src: "media/showcase/11_aerial_4km_portland_fma09.jpg",
+          title: "4 km × 4 km Portland FMA 09 Aerial View (56 FPS LOD 2)",
+          desc: "Altitude-adaptive God-mode LOD spanning Buckman, Hawthorne, Belmont, Division, Laurelhurst, and Mt. Tabor.",
+          wide: true
+        }
+      ];
+
+      // Render responsive 480p screenshot gallery
+      const galleryEl = document.getElementById("galleryGrid");
+      SHOTS.forEach((shot, idx) => {
+        const card = document.createElement("button");
+        card.type = "button";
+        card.className = "shot-card" + (shot.wide ? " wide" : "");
+        card.setAttribute("aria-label", `Inspect ${shot.title}`);
+        card.innerHTML = `
+          <div class="shot-thumb">
+            <img src="${shot.src}" alt="${shot.title}" loading="lazy" decoding="async" />
+            <span class="shot-num">${String(idx + 1).padStart(2, "0")} / ${SHOTS.length}</span>
+          </div>
+          <div class="shot-meta">
+            <div class="shot-title">${shot.title}</div>
+            <div class="shot-desc">${shot.desc}</div>
+          </div>
+        `;
+        card.addEventListener("click", () => openLightbox(idx));
+        galleryEl.appendChild(card);
+      });
+
+      // Lightbox logic (click, keyboard, touch swipe)
+      const lbModal = document.getElementById("lightboxModal");
+      const lbImg = document.getElementById("lbImg");
+      const lbTitle = document.getElementById("lbTitle");
+      const lbDesc = document.getElementById("lbDesc");
+      const lbCounter = document.getElementById("lbCounter");
+      let currentIdx = 0;
+      let touchStartX = null;
+
+      function showShot(idx) {
+        currentIdx = (idx + SHOTS.length) % SHOTS.length;
+        const s = SHOTS[currentIdx];
+        lbImg.src = s.src;
+        lbImg.alt = s.title;
+        lbTitle.textContent = s.title;
+        lbDesc.textContent = s.desc;
+        lbCounter.textContent = `${currentIdx + 1} / ${SHOTS.length}`;
+      }
+      function openLightbox(idx) {
+        showShot(idx);
+        lbModal.classList.add("open");
+        document.body.style.overflow = "hidden";
+      }
+      function closeLightbox() {
+        lbModal.classList.remove("open");
+        document.body.style.overflow = "";
+      }
+
+      document.getElementById("lbClose").addEventListener("click", closeLightbox);
+      document.getElementById("lbPrev").addEventListener("click", () => showShot(currentIdx - 1));
+      document.getElementById("lbNext").addEventListener("click", () => showShot(currentIdx + 1));
+      lbModal.addEventListener("click", (e) => { if (e.target === lbModal) closeLightbox(); });
+      lbModal.addEventListener("touchstart", (e) => {
+        if (e.touches.length === 1) touchStartX = e.touches[0].clientX;
+      }, { passive: true });
+      lbModal.addEventListener("touchend", (e) => {
+        if (touchStartX === null || e.changedTouches.length !== 1) return;
+        const dx = e.changedTouches[0].clientX - touchStartX;
+        touchStartX = null;
+        if (Math.abs(dx) > 45) showShot(currentIdx + (dx < 0 ? 1 : -1));
+      }, { passive: true });
+
+      // Mobile controls mode tabs
+      document.querySelectorAll("[data-mobile-tab]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const target = btn.getAttribute("data-mobile-tab");
+          document.querySelectorAll("[data-mobile-tab]").forEach((b) => {
+            const on = b === btn;
+            b.classList.toggle("active", on);
+            b.setAttribute("aria-selected", on ? "true" : "false");
+          });
+          document.getElementById("mobileTabOnfoot").hidden = target !== "onfoot";
+          document.getElementById("mobileTabDriving").hidden = target !== "driving";
+        });
+      });
+
+      // Auto-detect WebGL2 Mobile Demo at play/index.html
+      const playBtn = document.getElementById("playDemoBtn");
+      const playLabel = document.getElementById("playDemoLabel");
+      const statusBadge = document.getElementById("demoStatusBadge");
+      const statusText = document.getElementById("demoStatusText");
+      const playerModal = document.getElementById("playerModal");
+      const playerIframe = document.getElementById("playerIframe");
+      const playerFrameWrap = document.getElementById("playerFrameWrap");
+      const pendingModal = document.getElementById("pendingModal");
+      let webDemoLive = false;
+
+      async function detectWebDemo() {
+        try {
+          const resp = await fetch("play/index.html", { method: "HEAD", cache: "no-store" });
+          webDemoLive = resp.ok;
+        } catch (_err) {
+          webDemoLive = false;
+        }
+        if (webDemoLive) {
+          playBtn.classList.add("is-live");
+          playLabel.textContent = "Play Mobile Web Demo (Live WebGL2)";
+          statusBadge.classList.add("live");
+          statusText.innerHTML = "WebGL2 Station 9 Core detected at <code>play/index.html</code> — ready for fullscreen mobile play!";
+        } else {
+          playLabel.textContent = "Play Mobile Web Demo (Coming Soon)";
+          statusText.innerHTML = "WebGL2 Core export pending — deploy via <code>scripts/build_mobile_web_export.py --export</code> or explore the full native repo.";
+        }
+      }
+      detectWebDemo();
+
+      async function requestLandscapeFullscreen(el) {
+        try {
+          if (el.requestFullscreen) await el.requestFullscreen();
+          else if (el.webkitRequestFullscreen) el.webkitRequestFullscreen();
+        } catch (_e) {}
+        try {
+          if (screen.orientation && screen.orientation.lock) {
+            await screen.orientation.lock("landscape");
+          }
+        } catch (_e) {}
+      }
+
+      function closePlayer() {
+        playerModal.classList.remove("open");
+        playerIframe.src = "about:blank";
+        document.body.style.overflow = "";
+        if (document.fullscreenElement && document.exitFullscreen) {
+          document.exitFullscreen().catch(() => {});
+        }
+      }
+      function closePending() {
+        pendingModal.classList.remove("open");
+        document.body.style.overflow = "";
+      }
+
+      playBtn.addEventListener("click", () => {
+        if (webDemoLive) {
+          playerIframe.src = "play/index.html";
+          playerModal.classList.add("open");
+          document.body.style.overflow = "hidden";
+          const isMobile = /Mobi|Android|iPhone|iPad/i.test(navigator.userAgent);
+          if (isMobile) requestLandscapeFullscreen(playerFrameWrap);
+        } else {
+          pendingModal.classList.add("open");
+          document.body.style.overflow = "hidden";
+        }
+      });
+
+      document.getElementById("playerFsBtn").addEventListener("click", () => requestLandscapeFullscreen(playerFrameWrap));
+      document.getElementById("playerCloseBtn").addEventListener("click", closePlayer);
+      playerModal.addEventListener("click", (e) => { if (e.target === playerModal) closePlayer(); });
+      document.getElementById("pendingCloseBtn").addEventListener("click", closePending);
+      document.getElementById("pendingDismissBtn").addEventListener("click", closePending);
+      pendingModal.addEventListener("click", (e) => { if (e.target === pendingModal) closePending(); });
+
+      document.addEventListener("keydown", (e) => {
+        if (lbModal.classList.contains("open")) {
+          if (e.key === "Escape") closeLightbox();
+          else if (e.key === "ArrowLeft") showShot(currentIdx - 1);
+          else if (e.key === "ArrowRight") showShot(currentIdx + 1);
+        } else if (playerModal.classList.contains("open") && e.key === "Escape") {
+          closePlayer();
+        } else if (pendingModal.classList.contains("open") && e.key === "Escape") {
+          closePending();
+        }
+      });
+    })();
+  </script>
+</body>
+</html>
