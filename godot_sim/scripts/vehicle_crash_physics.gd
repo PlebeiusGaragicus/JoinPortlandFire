@@ -223,6 +223,7 @@ class TrappedDoor:
 	var vel: Vector3
 	var spin: Vector3
 	var landed: bool = false
+	var grounded: bool = false
 	var air: float = 0.0
 
 	func mouth() -> Vector3:
@@ -1238,6 +1239,28 @@ func get_active_crash_count() -> int:
 	return records.size()
 
 
+func get_active_wreck_bounds() -> Array[Dictionary]:
+	## Exposes world-space {pos, radius} bounds for all active MVC, Car-Into-Building, and live wrecks
+	## so arriving Code-3 fleet units and AI crewmates never clip into crumpled fenders!
+	var out: Array[Dictionary] = []
+	for rec in records:
+		if rec == null or rec.v == null or not is_instance_valid(rec.v.body):
+			continue
+		var body := rec.v.body
+		var pos := body.global_position if body.is_inside_tree() else body.position
+		var radius := sqrt(rec.v.half_len * rec.v.half_len + rec.v.half_wid * rec.v.half_wid) + 0.35
+		out.append({
+			"pos": pos,
+			"radius": radius,
+			"site": rec.site,
+			"staged": rec.site >= 0,
+			"half_len": rec.v.half_len,
+			"half_wid": rec.v.half_wid,
+			"yaw": rec.yaw,
+		})
+	return out
+
+
 # --- Impact solver ----------------------------------------------------------------------------------------------
 
 static func solve_impact(ma: float, ia: float, ra: Vector3, va: Vector3, wa: float,
@@ -1832,32 +1855,104 @@ static func _support(b: Basis, hull: PackedVector3Array) -> float:
 	return -low
 
 
+static func _support_along(b: Basis, hull: PackedVector3Array, up_n: Vector3) -> float:
+	## How far a tilted body reaches below its centre along a sloped road normal.
+	var low := 0.0
+	for p in hull:
+		low = minf(low, (b * p).dot(up_n))
+	return -low
+
+
+func _road_normal(rec: CrashRecord, x: float, z: float) -> Vector3:
+	const S := 0.65
+	var hx0 := _ground_y(rec, x - S, z)
+	var hx1 := _ground_y(rec, x + S, z)
+	var hz0 := _ground_y(rec, x, z - S)
+	var hz1 := _ground_y(rec, x, z + S)
+	var n := Vector3(hx0 - hx1, 2.0 * S, hz0 - hz1)
+	if n.length_squared() < 1e-6:
+		return Vector3.UP
+	n = n.normalized()
+	return n if n.y > 0.72 else Vector3.UP
+
+
+func _door_flush_y(rec: CrashRecord, b: Basis, hull: PackedVector3Array, pos: Vector3, slope_n: Vector3) -> float:
+	## Exact centre height so the door rests smoothly flush on sloped Portland asphalt with zero poke-through or hover.
+	var center_g := _ground_y(rec, pos.x, pos.z)
+	var y_plane := center_g + _support_along(b, hull, slope_n) / maxf(slope_n.y, 0.72) + 0.006
+	for p in hull:
+		var w := b * p
+		var g := _ground_y(rec, pos.x + w.x, pos.z + w.z)
+		y_plane = maxf(y_plane, g - w.y + 0.004)
+	return y_plane
+
+
+static func _snap_door_basis_to_normal(b: Basis, target_x: Vector3) -> Basis:
+	## Exact orthogonal projection locking the door's flat thickness axis (X) onto the sloped road normal.
+	var x_axis := target_x.normalized()
+	var z_proj := b.z - x_axis * b.z.dot(x_axis)
+	if z_proj.length_squared() < 1e-6:
+		z_proj = b.y - x_axis * b.y.dot(x_axis)
+	var z_axis := z_proj.normalized()
+	var y_axis := z_axis.cross(x_axis).normalized()
+	return Basis(x_axis, y_axis, z_axis).orthonormalized()
+
+
 func _fly_door(rec: CrashRecord, delta: float) -> void:
 	var d := rec.door
-	d.air += delta
-	d.vel.y -= GRAVITY * delta
-	d.pos += d.vel * delta
-	if d.spin.length_squared() > 1e-6:
-		d.basis = (Basis(d.spin.normalized(), d.spin.length() * delta) * d.basis).orthonormalized()
-	var ground := _ground_y(rec, d.pos.x, d.pos.z)
-	if d.landed:
-		# Rocks down onto whichever face is closer to flat. X is the door's thickness axis.
-		var up := Vector3.UP * (1.0 if d.basis.x.y >= 0.0 else -1.0)
-		var axis := d.basis.x.cross(up)
-		var tilt := d.basis.x.angle_to(up)
-		if axis.length_squared() > 1e-8:
-			d.basis = (Basis(axis.normalized(), tilt * clampf(delta * 9.0, 0.0, 1.0)) * d.basis).orthonormalized()
-		d.spin = d.spin.move_toward(Vector3.ZERO, 14.0 * delta)
-		if (tilt < 0.01 and d.vel.length() < 0.35) or d.air > 5.0:
+	var dt := clampf(delta, 0.0001, 0.05)
+	d.air += dt
+	var slope_n := _road_normal(rec, d.pos.x, d.pos.z)
+
+	if not d.grounded:
+		d.vel.y -= GRAVITY * dt
+		d.pos += d.vel * dt
+		if d.spin.length_squared() > 1e-6:
+			d.basis = (Basis(d.spin.normalized(), d.spin.length() * dt) * d.basis).orthonormalized()
+		slope_n = _road_normal(rec, d.pos.x, d.pos.z)
+		var rest := _door_flush_y(rec, d.basis, d.hull, d.pos, slope_n)
+		if d.pos.y <= rest:
+			d.pos.y = rest
+			var vn := d.vel.dot(slope_n)
+			if not d.landed or vn < -1.15:
+				_play("crunch", d.pos, clampf(-12.0 - vn * 1.6, -12.0, -2.0), _rng.randf_range(1.15, 1.35), 0.6)
+			d.landed = true
+			var vt := d.vel - slope_n * vn
+			if vn < -1.15:
+				d.vel = vt * 0.62 + slope_n * (-vn * 0.24)
+				d.spin *= 0.52
+			else:
+				# Transition cleanly into sliding/rocking contact with zero vertical micro-bounce jitter!
+				d.grounded = true
+				d.vel = vt * 0.72
+				d.spin *= 0.45
+	else:
+		# Smooth frame-rate-independent slide along sloped tangent plane & flush settling onto slope_n!
+		d.vel -= slope_n * d.vel.dot(slope_n)
+		d.vel *= exp(-6.0 * dt)
+		d.pos += d.vel * dt
+		slope_n = _road_normal(rec, d.pos.x, d.pos.z)
+
+		d.spin *= exp(-10.0 * dt)
+		if d.spin.length_squared() > 1e-6:
+			d.basis = (Basis(d.spin.normalized(), d.spin.length() * dt) * d.basis).orthonormalized()
+
+		var target_x := slope_n * (1.0 if d.basis.x.dot(slope_n) >= 0.0 else -1.0)
+		var axis := d.basis.x.cross(target_x)
+		var tilt := d.basis.x.angle_to(target_x)
+		if axis.length_squared() > 1e-10:
+			var step_a := tilt * (1.0 - exp(-11.0 * dt))
+			d.basis = (Basis(axis.normalized(), step_a) * d.basis).orthonormalized()
+			tilt = d.basis.x.angle_to(target_x)
+
+		d.pos.y = _door_flush_y(rec, d.basis, d.hull, d.pos, slope_n)
+		if (tilt < 0.008 and d.vel.length() < 0.06 and d.spin.length() < 0.08) or d.air > 4.5:
+			d.basis = _snap_door_basis_to_normal(d.basis, target_x)
+			d.pos.y = _door_flush_y(rec, d.basis, d.hull, d.pos, slope_n)
+			d.vel = Vector3.ZERO
+			d.spin = Vector3.ZERO
 			d.flying = false
-	var rest := ground + _support(d.basis, d.hull) + 0.004
-	if d.pos.y <= rest:
-		d.pos.y = rest
-		if not d.landed or d.vel.y < -1.2:
-			_play("crunch", d.pos, clampf(-12.0 - d.vel.y * 1.6, -12.0, -2.0), _rng.randf_range(1.15, 1.35), 0.6)
-		d.landed = true
-		d.vel = Vector3(d.vel.x * 0.62, maxf(0.0, -d.vel.y * 0.26 - 0.25), d.vel.z * 0.62)
-		d.spin *= 0.5
+
 	d.node.global_transform = Transform3D(d.basis, d.pos - d.basis * d.center)
 
 

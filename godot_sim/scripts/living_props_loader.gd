@@ -10,29 +10,31 @@ extends Node3D
 ##   props.build_from_json()
 
 const ASSET_DIR: String = "res://assets_v4/"
-const FADE_MARGIN: float = 12.0
+const FADE_MARGIN: float = 10.0
 
-## [prop / JSON key / GLB name, cull distance in metres, casts directional shadows]
+## [prop / JSON key / GLB name, max visibility_range_end in metres, casts directional shadows, render layer]
+## V13-P3 Metal 4.0 Budget: ONLY large outdoor props (picnic tables, cafe umbrellas) cast directional shadows
+## (~96% shadow-tri cut vs 14/16 casting ~182K tris/cascade!), 100 m spatial chunks, strict 95-115 m cull range.
 const PROP_SPECS: Array[Array] = [
-	["bin_garbage_gray",        180.0, true],
-	["bin_recycle_blue",        180.0, true],
-	["bin_compost_green",       180.0, true],
-	["trash_can_city",          190.0, true],
-	["mailbox_usps_blue",       220.0, true],
-	["mailbox_porch_post",      160.0, true],
-	["little_free_library",     220.0, true],
-	["dog_golden_retriever",    170.0, true],
-	["dog_labrador_black",      170.0, true],
-	["porch_chair_adirondack",  170.0, true],
-	["potted_plant_terracotta", 140.0, false],
-	["ac_condenser_unit",       150.0, true],
-	["picnic_table_park",       240.0, true],
-	["cafe_table_umbrella",     240.0, true],
-	["traffic_cone_orange",     160.0, false],
-	["bbq_grill_charcoal",      150.0, true],
+	["bin_garbage_gray",         95.0, false, 8],
+	["bin_recycle_blue",         95.0, false, 8],
+	["bin_compost_green",        95.0, false, 8],
+	["trash_can_city",          100.0, false, 8],
+	["mailbox_usps_blue",       105.0, false, 8],
+	["mailbox_porch_post",       95.0, false, 8],
+	["little_free_library",     105.0, false, 8],
+	["dog_golden_retriever",     95.0, false, 8],
+	["dog_labrador_black",       95.0, false, 8],
+	["porch_chair_adirondack",   95.0, false, 8],
+	["potted_plant_terracotta",  95.0, false, 8],
+	["ac_condenser_unit",        95.0, false, 8],
+	["picnic_table_park",       115.0, true,  1],
+	["cafe_table_umbrella",     115.0, true,  1],
+	["traffic_cone_orange",      95.0, false, 8],
+	["bbq_grill_charcoal",       95.0, false, 8],
 ]
 
-@export var chunk_size: float = 240.0
+@export var chunk_size: float = 100.0
 
 var chunk_nodes: Array[MultiMeshInstance3D] = []
 var instance_counts: Dictionary = {}
@@ -59,7 +61,7 @@ func build_from_json(json_path: String = "res://data/living_city_props.json") ->
 		if mesh == null:
 			push_warning("LivingPropsLoader: no mesh for " + prop + " (run the Godot import first)")
 			continue
-		_spawn_chunks(prop, mesh, items, float(spec[1]), bool(spec[2]))
+		_spawn_chunks(prop, mesh, items, float(spec[1]), bool(spec[2]), int(spec[3]))
 		instance_counts[prop] = items.size()
 		total += items.size()
 	print("  LivingPropsLoader V8: %d props of %d kinds in %d chunks" % [total, instance_counts.size(), chunk_nodes.size()])
@@ -72,7 +74,7 @@ func clear() -> void:
 	instance_counts.clear()
 
 
-func _spawn_chunks(prop: String, mesh: Mesh, items: Array, cull_dist: float, cast_shadows: bool) -> void:
+func _spawn_chunks(prop: String, mesh: Mesh, items: Array, max_vis_end: float, cast_shadows: bool, layer_mask: int = 8) -> void:
 	var buckets: Dictionary = {}
 	for item: Array in items:
 		var key := Vector2i(floori(float(item[0]) / chunk_size), floori(float(item[2]) / chunk_size))
@@ -100,9 +102,9 @@ func _spawn_chunks(prop: String, mesh: Mesh, items: Array, cull_dist: float, cas
 		mmi.name = "LCP_%s_%d_%d" % [prop, key.x, key.y]
 		mmi.multimesh = mm
 		mmi.position = origin
-		# Godot measures visibility range to the CENTRE of the chunk's AABB. Adding the chunk radius guarantees a
-		# prop never vanishes while the camera is within cull_dist of it, even when standing at the chunk's edge.
-		mmi.visibility_range_end = cull_dist + bounds.size.length() * 0.5
+		mmi.layers = layer_mask
+		# Keep every foreground prop visible while strictly bounding chunk cull range to 95-115 m.
+		mmi.visibility_range_end = minf(max_vis_end * 0.65 + bounds.size.length() * 0.5, max_vis_end)
 		mmi.visibility_range_end_margin = FADE_MARGIN
 		mmi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON if cast_shadows else GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 		add_child(mmi)

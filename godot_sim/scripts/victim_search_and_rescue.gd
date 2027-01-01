@@ -8,7 +8,7 @@ extends Node3D
 ## Cost: 1 draw call per victim + 1 for the ring. No shadows, lights, particles or imported audio.
 ##
 ## WIRING (main.gd): setup() once; spawn_victims_for_fire() after ignite_structure_at(); every frame
-##   update_rescue(player.global_position, get_shoulder_anchor(player), delta); clear_victims() with the incident.
+##   update_rescue(player.global_position, player.get_victim_carry_anchor(), delta); clear_victims() with the incident.
 
 signal victim_located(victim_name: String, pos: Vector3)
 signal victim_picked_up(victim_name: String)
@@ -52,12 +52,20 @@ const POSES: Dictionary = {
 		"Head": Vector3(0.0, 1.10, 0.0)},
 	"supine": {"Arm_L": Vector3(-0.12, 0.0, -0.95), "Forearm_L": Vector3(0.0, 0.0, -0.55), "Arm_R": Vector3(0.10, 0.0, 0.20), "Forearm_R": Vector3(0.55, 0.0, -0.45),
 		"Leg_L": Vector3(-0.04, 0.0, -0.20), "Leg_R": Vector3(0.10, 0.0, 0.16), "Shin_R": Vector3(-0.22, 0.0, 0.0), "Head": Vector3(0.0, 0.55, 0.0)},
-	"drape": {"Arm_L": Vector3(2.35, 0.0, -0.10), "Arm_R": Vector3(2.25, 0.0, 0.14), "Forearm_L": Vector3(0.12, 0.0, 0.0), "Forearm_R": Vector3(0.20, 0.0, 0.0),
-		"Leg_L": Vector3(2.02, 0.0, -0.05), "Leg_R": Vector3(1.92, 0.0, 0.05), "Shin_L": Vector3(-0.08, 0.0, 0.0), "Shin_R": Vector3(-0.16, 0.0, 0.0),
-		"Head": Vector3(-0.35, 0.15, 0.0)},
+	# Limp over a shoulder. Legs are relative to the pelvis, arms and head to the ribcage, which hangs DRAPE_CHEST further over
+	"drape": {"Arm_L": Vector3(2.52, 0.0, 0.05), "Arm_R": Vector3(2.72, 0.0, -0.04), "Forearm_L": Vector3(0.58, 0.0, 0.0), "Forearm_R": Vector3(0.50, 0.0, 0.0),
+		"Leg_L": Vector3(1.38, 0.0, 0.02), "Leg_R": Vector3(1.47, 0.0, -0.02), "Shin_L": Vector3(-0.58, 0.0, 0.0), "Shin_R": Vector3(-0.72, 0.0, 0.0),
+		"Head": Vector3(0.30, 0.22, 0.0)},
 	"recovery": {"Arm_R": Vector3(1.45, 0.24, 0.0), "Forearm_R": Vector3(0.35, 0.0, 0.0), "Arm_L": Vector3(1.05, 0.0, 0.10), "Forearm_L": Vector3(1.60, 0.0, 0.0),
 		"Leg_R": Vector3(0.12, 0.0, 0.0), "Shin_R": Vector3(-0.20, 0.0, 0.0), "Leg_L": Vector3(1.15, -0.38, 0.0), "Shin_L": Vector3(-1.25, 0.0, 0.0)},
 }
+## Shoulder carry: the pelvis lies across the top of the shoulder, the trunk bends over it and the chest hangs down the back.
+const DRAPE_PELVIS := Vector3(1.47, 0.16, -0.12)     # pitch, yaw (head end outward), roll of the pelvis
+const DRAPE_CHEST := Vector3(-1.38, 0.0, 0.20)       # how much further the ribcage hangs: fold, twist, outward lean
+const DRAPE_BEND := Vector2(0.94, 1.16)              # the stretch of trunk that bends, rig heights
+const DRAPE_BELLY := Vector3(0.0, 1.02, -0.118)      # point of the belly that rests on the shoulder ...
+const DRAPE_SEAT := Vector3(0.060, -0.060, 0.01)     # ... and where that is from the carry anchor
+const DRAPE_SQUASH := 0.80                           # a belly under its own weight is flatter
 ## Order of the points in a heat signature's "joints".
 const JOINTS: Array = [["Head", Vector3(0.0, 0.12, 0.0)], ["", Vector3(0.0, 1.38, 0.0)], ["", Vector3(0.0, 0.92, 0.0)],
 	["Arm_L", Vector3.ZERO], ["Forearm_L", Vector3.ZERO], ["Forearm_L", Vector3(0.0, -0.28, 0.0)],
@@ -97,7 +105,10 @@ var _heat_poll: float = 0.0
 var _heat_rate: float = 0.0                      # 1 = flashover heat, 0 = safe
 var _lift: float = 1.0
 var _lift_from: Transform3D = Transform3D.IDENTITY
-var _sway: float = 0.0
+var _sway: float = 0.0                           # phase, runs with the ground covered
+var _sway_w: float = 0.0                         # 0 standing still .. 1 walking
+var _sway_speed: float = 0.0
+var _sway_at: Vector2 = Vector2.INF
 
 
 # =============================================================================
@@ -199,16 +210,26 @@ func _bake(rig: Node3D, parts: Array[Dictionary], indices: PackedInt32Array, pos
 			root.basis = Basis(Vector3.BACK, -PI * 0.5) * Basis(Vector3.RIGHT, PI * 0.5)
 		"drape":
 			# Belly on the rescuer's shoulder (the origin), head down the back, legs down the chest
-			root.basis = Basis(Vector3.RIGHT, deg_to_rad(130.0)) * Basis(Vector3.UP, PI)
-			root.origin = root.basis * -Vector3(0.0, 0.98, -0.12)
+			root.basis = Basis(Vector3.UP, DRAPE_PELVIS.y) * Basis(Vector3.BACK, DRAPE_PELVIS.z) * Basis(Vector3.RIGHT, DRAPE_PELVIS.x) * Basis(Vector3.UP, PI)
+			var belly := _fold(DRAPE_BELLY)
+			root.origin = DRAPE_SEAT - root.basis * (belly * DRAPE_BELLY)
 	var verts := PackedVector3Array()
 	var normals := PackedVector3Array()
 	var colors := PackedColorArray()
 	for p in parts:
-		var xf := root * _in_rig(rig, p["node"])
-		var own: PackedVector3Array = xf * (p["verts"] as PackedVector3Array)
+		var xf := root * _hang(rig, p["node"], pose) * _in_rig(rig, p["node"])
+		var own: PackedVector3Array = p["verts"]
+		var own_n: PackedVector3Array = p["normals"]
+		if pose == "drape" and (p["node"] as Node).name == &"Body":
+			own = own.duplicate()
+			own_n = own_n.duplicate()
+			for k in range(own.size()):
+				var bend := _fold(own[k])
+				own[k] = bend * own[k]
+				own_n[k] = (bend.basis.inverse().transposed() * own_n[k]).normalized()
+		own = xf * own
 		verts.append_array(own)
-		normals.append_array(Transform3D(xf.basis.orthonormalized(), Vector3.ZERO) * (p["normals"] as PackedVector3Array))
+		normals.append_array(Transform3D(xf.basis.orthonormalized(), Vector3.ZERO) * own_n)
 		var tint := PackedColorArray()
 		tint.resize(own.size())
 		tint.fill(tints.get(p["mat"], tints["Jacket"]))
@@ -239,9 +260,39 @@ func _bake(rig: Node3D, parts: Array[Dictionary], indices: PackedInt32Array, pos
 	for j: Array in JOINTS:
 		var at := root
 		if limbs.has(j[0]):
-			at = root * _in_rig(rig, limbs[j[0]])
+			at = root * _hang(rig, limbs[j[0]], pose) * _in_rig(rig, limbs[j[0]])
+		elif pose == "drape":
+			at = root * _fold(j[1])
 		joints.append(shift * (at * (j[1] as Vector3)))
 	return {"mesh": mesh, "joints": joints}
+
+
+## Where the folded trunk takes a point of the upright one (rig space). Identity below the waist.
+static func _fold(p: Vector3) -> Transform3D:
+	const STEPS := 12
+	var whole := Basis.from_euler(DRAPE_CHEST).get_rotation_quaternion()
+	var span := DRAPE_BEND.y - DRAPE_BEND.x
+	var u := clampf((p.y - DRAPE_BEND.x) / span, 0.0, 1.0)
+	var spine := Vector3(0.0, DRAPE_BEND.x, 0.0)
+	for i in range(STEPS):                        # Along the bent spine, a slice at a time
+		spine += Quaternion.IDENTITY.slerp(whole, smoothstep(0.0, 1.0, u * (i + 0.5) / STEPS)) * Vector3(0.0, u * span / STEPS, 0.0)
+	var flat := lerpf(1.0, DRAPE_SQUASH, smoothstep(0.84, 0.96, p.y) * (1.0 - smoothstep(1.10, 1.28, p.y)))
+	var b := Basis(Quaternion.IDENTITY.slerp(whole, smoothstep(0.0, 1.0, u))) * Basis.from_scale(Vector3(1.0, 1.0, flat))
+	if u <= 0.0:
+		return Transform3D(Basis.from_scale(Vector3(1.0, 1.0, flat)), Vector3.ZERO)
+	return Transform3D(b, spine - b * Vector3(0.0, minf(p.y, DRAPE_BEND.y), 0.0))
+
+
+## Arms and head go with the ribcage, legs stay with the pelvis.
+static func _hang(rig: Node, n: Node, pose: String) -> Transform3D:
+	if pose != "drape":
+		return Transform3D.IDENTITY
+	var at := n
+	while at != null and at != rig:
+		if at.name in [&"Arm_L", &"Arm_R", &"Head"]:
+			return _fold(Vector3(0.0, 1.40, 0.0))
+		at = at.get_parent()
+	return Transform3D.IDENTITY
 
 
 static func _append_box(verts: PackedVector3Array, normals: PackedVector3Array, colors: PackedColorArray, idx: PackedInt32Array, at: Vector3, size: Vector3, col: Color) -> void:
@@ -294,9 +345,9 @@ static func _plain_rig() -> Node3D:
 func _build_ring() -> void:
 	var st := SurfaceTool.new()
 	st.begin(Mesh.PRIMITIVE_TRIANGLES)
-	# Ground halo with soft edges, then a beacon that fades out above head height: [r0, y0, a0, r1, y1, a1]
+	# Ground halo with soft edges, plus a subtle waist-high beacon so the rescuer & victim stay crisp: [r0, y0, a0, r1, y1, a1]
 	for band: Array in [[1.20, 0.05, 0.0, 1.50, 0.05, 0.85], [1.50, 0.05, 0.85, 1.72, 0.05, 0.85], [1.72, 0.05, 0.85, 2.00, 0.05, 0.0],
-			[1.62, 0.04, 0.50, 1.62, 0.70, 0.16], [1.62, 0.70, 0.16, 1.62, 3.20, 0.0]]:
+			[1.62, 0.04, 0.22, 1.62, 0.48, 0.07], [1.62, 0.48, 0.07, 1.62, 1.08, 0.0]]:
 		for i in range(48):
 			var a := TAU * float(i) / 48.0
 			var b := TAU * float(i + 1) / 48.0
@@ -647,14 +698,14 @@ func get_victims() -> Array[Dictionary]:
 	return out
 
 
-## The documented keys plus "carried" and "joints": world positions in JOINTS order, for drawing a body shape.
+## The documented keys plus "located", "carried" and "joints": world positions in JOINTS order, for drawing a body shape.
 ## "alive" turns false when a victim has gone into arrest; they stay warm and can still be rescued.
 func get_victim_heat_signatures() -> Array[Dictionary]:
 	var out: Array[Dictionary] = []
 	for v in _victims:
 		out.append({
 			"pos": (v["pos"] as Vector3) + Vector3.UP * 0.16, "temp_c": BODY_TEMP_C, "alive": float(v["health"]) > 0.0,
-			"rescued": v["rescued"], "name": v["name"], "carried": v["carried"], "joints": v["joints"],
+			"rescued": v["rescued"], "name": v["name"], "located": v["located"], "carried": v["carried"], "joints": v["joints"],
 		})
 	return out
 
@@ -803,9 +854,14 @@ func set_carrier(player: Node3D) -> void:
 	carrier = player
 
 
+## The player's own anchor follows the animated chest; the plain one is for anybody without a rig.
+func _anchor_of(player: Node3D) -> Transform3D:
+	return player.call("get_victim_carry_anchor") if player.has_method("get_victim_carry_anchor") else get_shoulder_anchor(player)
+
+
 func _process(_delta: float) -> void:
 	if _carried >= 0 and carrier != null and is_instance_valid(carrier) and carrier.is_inside_tree():
-		update_carry_transform(get_shoulder_anchor(carrier))
+		update_carry_transform(_anchor_of(carrier))
 
 
 func update_carry_transform(anchor: Transform3D) -> void:
@@ -813,7 +869,8 @@ func update_carry_transform(anchor: Transform3D) -> void:
 		return
 	var v := _victims[_carried]
 	var node: MeshInstance3D = v["node"]
-	var xf := anchor * Transform3D(Basis(Vector3.RIGHT, sin(_sway) * 0.025) * Basis(Vector3.BACK, cos(_sway * 0.5) * 0.02), Vector3.ZERO)
+	# Limp weight rolls with each step. Somebody standing still holds it still.
+	var xf := anchor * Transform3D(Basis(Vector3.RIGHT, sin(_sway) * 0.025 * _sway_w) * Basis(Vector3.BACK, sin(_sway * 0.5) * 0.02 * _sway_w), Vector3.ZERO)
 	var pose := "drape"
 	if _lift < 1.0:
 		var k := smoothstep(0.0, 1.0, _lift)
@@ -841,11 +898,9 @@ func update_rescue(player_pos: Vector3, carry_anchor: Transform3D, delta: float)
 		_heat_poll = 0.5
 		_heat_rate = _read_heat()
 	if _carried >= 0:
-		var before: Vector3 = _victims[_carried]["pos"]
 		_lift = minf(_lift + delta / LIFT_SEC, 1.0)
+		_step_sway(player_pos, delta)
 		update_carry_transform(carry_anchor)
-		var moved := (_victims[_carried]["pos"] as Vector3) - before
-		_sway = wrapf(_sway + minf(Vector2(moved.x, moved.z).length(), 0.3) * 4.0, 0.0, TAU * 2.0)
 		_hide_from_close_camera(player_pos)
 
 	var caller := -1
@@ -868,6 +923,28 @@ func update_rescue(player_pos: Vector3, carry_anchor: Transform3D, delta: float)
 		if _call_wait <= 0.0:
 			_call_wait = _rng.randf_range(5.0, 8.0)
 			_call_out(_victims[caller])
+
+
+## Sway comes from the rescuer's horizontal speed and nothing else: not from breathing, turning or the anchor's own bob.
+func _step_sway(player_pos: Vector3, delta: float) -> void:
+	var at := Vector2(player_pos.x, player_pos.z)
+	var moved := at.distance_to(_sway_at) if _sway_at.is_finite() else 0.0
+	_sway_at = at
+	if moved > 1.5:                               # Put somewhere else, not walked there
+		moved = 0.0
+	# A body moved on physics ticks or by a script stands still on some frames: judge by the last tenth of a second
+	var speed := moved / maxf(delta, 0.001)
+	if is_instance_valid(carrier) and carrier.has_method("get_shown_velocity"):
+		var v: Vector3 = carrier.call("get_shown_velocity")
+		speed = Vector2(v.x, v.z).length()
+		moved = speed
+	_sway_speed = lerpf(_sway_speed, speed, 1.0 - exp(-delta / 0.10))
+	if moved <= 0.0 and _sway_speed < 0.05:
+		_sway_speed = 0.0
+	_sway_w = move_toward(_sway_w, smoothstep(0.05, 0.9, _sway_speed), delta / 0.25)
+	_sway = wrapf(_sway + _sway_speed * delta * 8.0, 0.0, TAU * 2.0)
+	if _sway_w <= 0.0:
+		_sway = 0.0
 
 
 func _read_heat() -> float:

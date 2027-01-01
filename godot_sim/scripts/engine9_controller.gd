@@ -26,9 +26,11 @@ const SUSP_OMEGA := 6.5
 const SUSP_DAMPING := 1.0            # critical: settles without a second bounce
 
 # Terrain following: critically damped springs over the plane through the four tyre contact patches
-const AXLE_FRONT_M := 3.1
-const AXLE_REAR_M := 2.15
-const HALF_TRACK_M := 0.95
+# Where the tyres of engine9_exterior_pierce.glb touch the ground
+const AXLE_FRONT_M := 2.45
+const AXLE_REAR_M := 2.47
+const HALF_TRACK_M := 0.88
+const TYRE_LIFT_M := 0.005           # keeps the tread off the asphalt's depth value
 const HEAVE_OMEGA := 13.0
 const SLOPE_OMEGA := 7.5
 const TELEPORT_M := 3.0              # a longer move in one tick is a teleport: snap every spring instead of swinging
@@ -94,7 +96,12 @@ var _dash_lbl_prev_visible: bool = true
 var _last_bump_ms: int = 0
 
 var is_driven: bool = false
-var is_first_person: bool = true
+var is_first_person: bool = true:
+	set(value):
+		if value == is_first_person:
+			return
+		is_first_person = value
+		update_active_camera()           # whoever flips the view (V key, menus, capture scripts) gets the camera too
 
 var speed_mps: float = 0.0
 var steer_angle: float = 0.0
@@ -159,6 +166,7 @@ var _heave_vel: float = 0.0
 var _climb_rate: float = 0.0             # m/s, how fast the road rises under the rig
 var _ground_y_prev: float = NAN          # NAN = snap to the ground on the next tick
 var _last_tick_pos: Vector3 = Vector3.INF
+var _last_tick_speed: float = 0.0        # a different speed_mps next tick was set from outside
 var _steer_vel: float = 0.0
 var _drive_accel: float = 0.0            # m/s^2 along the direction of travel
 var _gear_dir: int = 0
@@ -742,12 +750,11 @@ func force_refresh_all_mirrors() -> void:
 
 
 func toggle_perspective() -> void:
-	is_first_person = not is_first_person
-	update_active_camera()
+	is_first_person = not is_first_person    # the setter switches cameras
 
 
 func update_active_camera() -> void:
-	if not is_driven:
+	if not is_driven or cab_camera == null:
 		return
 	cab_camera.current = is_first_person
 	chase_camera.current = not is_first_person
@@ -811,6 +818,7 @@ func apply_crash_impulse(delta_v: Vector3, delta_yaw_vel: float, severity: float
 	var along := delta_v.dot(-b.z)
 	var side := delta_v.dot(b.x)
 	speed_mps = clampf(speed_mps + along, -max_speed_mps, max_speed_mps)
+	_last_tick_speed = speed_mps
 	_impact_lateral = clampf(_impact_lateral + side, -6.0, 6.0)
 	_impact_yaw_vel = clampf(_impact_yaw_vel + delta_yaw_vel, -0.9, 0.9)
 	# Nose dives when shoved back; body leans away from a side hit.
@@ -971,17 +979,18 @@ func _slide_along_contacts(delta: float, pre_velocity: Vector3, fwd: Vector3) ->
 
 func _update_ground_follow(delta: float, fwd: Vector3) -> void:
 	## Ride height, pitch and roll from the plane through the four tyre contact patches, each on its own spring.
+	## The patches rest on the asphalt you see, which rides about 0.11 m above the bare DEM away from Station 9.
 	var right := Vector3(-fwd.z, 0.0, fwd.x) * HALF_TRACK_M
 	var front := global_position + fwd * AXLE_FRONT_M
 	var rear := global_position - fwd * AXLE_REAR_M
-	var fl := world_data.sample_height(front.x - right.x, front.z - right.z)
-	var fr := world_data.sample_height(front.x + right.x, front.z + right.z)
-	var rl := world_data.sample_height(rear.x - right.x, rear.z - right.z)
-	var rr := world_data.sample_height(rear.x + right.x, rear.z + right.z)
+	var fl := world_data.sample_drive_height(front.x - right.x, front.z - right.z)
+	var fr := world_data.sample_drive_height(front.x + right.x, front.z + right.z)
+	var rl := world_data.sample_drive_height(rear.x - right.x, rear.z - right.z)
+	var rr := world_data.sample_drive_height(rear.x + right.x, rear.z + right.z)
 	var h_front := (fl + fr) * 0.5
 	var h_rear := (rl + rr) * 0.5
 	var axle_base := AXLE_FRONT_M + AXLE_REAR_M
-	var ground_y := lerpf(h_rear, h_front, AXLE_REAR_M / axle_base) + 0.02
+	var ground_y := lerpf(h_rear, h_front, AXLE_REAR_M / axle_base) + TYRE_LIFT_M
 	var pitch := clampf(atan2(h_front - h_rear, axle_base), -0.30, 0.30)
 	var roll := clampf(atan2((fr + rr - fl - rl) * 0.5, HALF_TRACK_M * 2.0), -0.14, 0.14)
 
@@ -1360,7 +1369,9 @@ func _physics_process(delta: float) -> void:
 		throttle = 0.0    # the pedal no longer reaches the wheels in pump gear
 	last_throttle = throttle
 
-	if is_driven and not pump_engaged and not handbrake and absf(throttle) > 0.05:
+	# A cruise speed handed to us (showcase clips) has to roll like a driven rig, not drag against the parking brake
+	var given_speed := is_driven and absf(speed_mps) > 1.0 and absf(speed_mps - _last_tick_speed) > 0.5
+	if is_driven and not pump_engaged and not handbrake and (absf(throttle) > 0.05 or given_speed):
 		_set_parking_brake(false)
 	elif absf(speed_mps) < 0.05 and (pump_engaged or handbrake or not is_driven):
 		_set_parking_brake(true)
@@ -1414,6 +1425,7 @@ func _physics_process(delta: float) -> void:
 	if world_data:
 		_update_ground_follow(delta, fwd)
 	_last_tick_pos = global_position
+	_last_tick_speed = speed_mps
 
 	# Weight transfer on top of the road slope, then any crash jolt
 	_update_suspension(delta, (speed_mps - prev_speed) / maxf(delta, 0.001))

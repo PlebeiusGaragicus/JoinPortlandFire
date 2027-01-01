@@ -7,19 +7,22 @@ extends Node3D
 ##   - Official PortlandMaps PBOT Signs (STOP, Speed 20, Ped/Bike, Green Street-Name), TriMet Bus Stop Poles,
 ##     Portland Staple Bike Racks, Traffic Signal Cantilever Gantries & NW Natural Gas Shutoff Meters!
 
-const TREE_CHUNK_SIZE: float = 85.0
+const TREE_CHUNK_SIZE: float = 64.0
+const TREE_SHADOW_CHUNK_SIZE: float = 95.0
 const TREE_LOD_CHUNK_SIZE: float = 260.0
-const TREE_HI_END_M: float = 75.0
-const TREE_MID_BEGIN_M: float = 70.0
-const TREE_MID_END_M: float = 260.0
-const TREE_LOD_BEGIN_M: float = 245.0
+const TREE_HI_END_M: float = 50.0
+const TREE_MID_BEGIN_M: float = 46.0
+const TREE_MID_END_M: float = 230.0
+const TREE_LOD_BEGIN_M: float = 215.0
 const TREE_LOD_END_M: float = 1800.0
+const TREE_SHADOW_END_M: float = 95.0
 ## Station 9 lot (world X/Z). Trees rooted in here put their canopy through the brick walls into the bays.
 const ST9_TREE_EXCLUSION := Rect2(-27.0, -18.5, 32.5, 29.0)   # x -27.0..+5.5, z -18.5..+10.5
-const PROP_CHUNK_SIZE: float = 200.0
-const YARD_CHUNK_SIZE: float = 160.0
-const SMALL_PROP_CHUNK_SIZE: float = 120.0
-const GRASS_CHUNK_SIZE: float = 90.0
+const PROP_CHUNK_SIZE: float = 160.0
+const YARD_CHUNK_SIZE: float = 110.0
+const SMALL_PROP_CHUNK_SIZE: float = 80.0
+const GRASS_CHUNK_SIZE: float = 65.0
+const CHUNK_RANGE_PAD_RATIO: float = 0.56
 
 const AERIAL_CLUTTER_SCALE: float = 0.55   ## Tier 1: signs, fences & yard clutter draw to this share of their normal range
 
@@ -44,10 +47,11 @@ const _M_DRY_RGH: StringName = &"dry_roughness"
 const _M_DRY_ALB: StringName = &"dry_albedo"
 const _M_DRY_NS: StringName = &"dry_normal_scale"
 
-var trees_nodes: Array[Node3D] = []        ## Every tree chunk (all three tiers below), for layer toggles
-var tree_hi_nodes: Array[Node3D] = []      ## 0-75 m hero trees (V10 backlit SSS, shadows ON)
-var tree_mid_nodes: Array[Node3D] = []     ## 70-260 m mid-detail trees (shadows OFF beyond 95 m)
-var tree_lod_nodes: Array[Node3D] = []     ## 245-1800 m 18-tri skyline trees (shadows ALWAYS OFF)
+var trees_nodes: Array[Node3D] = []        ## Every tree chunk (all tiers below), for layer toggles
+var tree_hi_nodes: Array[Node3D] = []      ## 0-50 m (+pad ~86 m) hero trees (V10 backlit SSS, shadows delegated to mid proxy)
+var tree_mid_nodes: Array[Node3D] = []     ## 46-230 m mid-detail trees (shadows OFF, layer 8)
+var tree_shadow_nodes: Array[Node3D] = []  ## 0-95 m lightweight mid-LOD shadow-only tree proxies (5x fewer shadow tris!)
+var tree_lod_nodes: Array[Node3D] = []     ## 215-1800 m 18-tri skyline trees (shadows ALWAYS OFF)
 var streetlights_nodes: Array[Node3D] = []
 var hydrants_nodes: Array[Node3D] = []
 var furniture_nodes: Array[Node3D] = []
@@ -192,7 +196,7 @@ func _spawn_chunked_multimesh(
 	prefix: String, mesh: Mesh, items: Array, chunk_size: float,
 	vis_begin: float, vis_end: float, fade_margin: float,
 	cast_sh: bool, layer_mask: int, tf_builder: Callable, out_arr: Array[Node3D],
-	pad_begin: bool = true
+	pad_begin: bool = true, shadow_mode: int = -1, hard_vis_end: float = 0.0
 ) -> void:
 	if mesh == null or items.is_empty():
 		return
@@ -219,18 +223,21 @@ func _spawn_chunked_multimesh(
 		mmi.name = "%s_%d_%d" % [prefix, key.x, key.y]
 		mmi.multimesh = mm
 		mmi.layers = layer_mask
-		# Godot measures visibility_range to the chunk AABB center -> pad end (and matching-grid begin)
-		# so consecutive LOD tiers hand off cleanly with ZERO double-draw overlap and ZERO near popping!
-		var half_diag := chunk_size * 0.72
+		# Godot measures visibility_range to the chunk AABB center -> tight 0.56 pad + fade_margin
+		# eliminates near-LOD range bloat (86 m vs 136 m!) while keeping handoffs 100% pop-free!
+		var half_diag := chunk_size * CHUNK_RANGE_PAD_RATIO
 		if vis_begin > 0.0:
 			mmi.visibility_range_begin = (vis_begin + half_diag) if pad_begin else vis_begin
 			mmi.visibility_range_begin_margin = fade_margin
 		else:
 			mmi.visibility_range_begin = 0.0
 			mmi.visibility_range_begin_margin = 0.0
-		mmi.visibility_range_end = vis_end + half_diag
+		mmi.visibility_range_end = hard_vis_end if hard_vis_end > 0.0 else (vis_end + half_diag)
 		mmi.visibility_range_end_margin = fade_margin
-		mmi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON if cast_sh else GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		if shadow_mode >= 0:
+			mmi.cast_shadow = shadow_mode as GeometryInstance3D.ShadowCastingSetting
+		else:
+			mmi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON if cast_sh else GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 		add_child(mmi)
 		out_arr.append(mmi)
 
@@ -318,21 +325,24 @@ func build_from_json(json_path: String = "res://data/sim_v4_instances.json") -> 
 			"base_dry_rgh": 0.84,
 		})
 
-	# 3-TIER SPATIAL-CHUNKED URBAN FOREST (V13-A5 45-60 FPS Metal 4.0 Draw-Call Budget):
-	#   Tier 1 (0..75 m):    V10 Botanical Hero Trees (3.4K-4.0K tris, backlit SSS wind-sway, SHADOWS ON, Layer 1)
-	#   Tier 2 (70..260 m):  Crisp Mid-Detail PNW Trees (700 tris, SHADOWS OFF beyond 95 m, Layer 8 -> skipped by mirrors!)
-	#   Tier 3 (245..1800 m): Lightweight Far Skyline Forest LOD (18 tris, 260m chunks, SHADOWS ALWAYS OFF, Layer 8)
+	# 3-TIER SPATIAL-CHUNKED URBAN FOREST + LIGHTWEIGHT MID-LOD SHADOW PROXIES (V13-P3 Metal 4.0 45-60 FPS!):
+	#   Tier 1 (0..50 m +pad ~86 m): V10 Botanical Hero Trees (3.4K-4.0K tris, backlit SSS, SHADOWS OFF -> 5x shadow cut!)
+	#   Shadow Proxy (0..95 m):      712/824-tri Mid-LOD SHADOWS_ONLY proxies (cuts tree shadow tris by ~80%!)
+	#   Tier 2 (46..230 m):          Crisp Mid-Detail PNW Trees (712-824 tris, SHADOWS OFF, Layer 8 -> skipped by mirrors!)
+	#   Tier 3 (215..1800 m):        Lightweight Far Skyline Forest LOD (18 tris, 260m chunks, SHADOWS ALWAYS OFF, Layer 8)
 	var fir_hi := _extract_first_mesh("res://assets_v4/v10_tree_douglas_fir.glb")
 	var fir_mid := _extract_first_mesh("res://assets_v4/tree_pnw_douglas_fir.glb")
 	if fir_mid:
 		fir_mid = fir_mid.duplicate() as Mesh; _polish_foliage_mesh(fir_mid)
 	if fir_hi:
 		fir_hi = fir_hi.duplicate() as Mesh; apply_v10.call(fir_hi, 14.0, Color(0.56, 0.84, 0.22), false)
-		_spawn_chunked_multimesh("MM_Fir_Hi", fir_hi, conifers, TREE_CHUNK_SIZE, 0.0, TREE_HI_END_M, 12.0, true, 1, fir_tf, tree_hi_nodes)
+		var fir_hi_cast_sh := (fir_mid == null)
+		_spawn_chunked_multimesh("MM_Fir_Hi", fir_hi, conifers, TREE_CHUNK_SIZE, 0.0, TREE_HI_END_M, 10.0, fir_hi_cast_sh, 1, fir_tf, tree_hi_nodes)
 		if fir_mid:
-			_spawn_chunked_multimesh("MM_Fir_Mid", fir_mid, conifers, TREE_CHUNK_SIZE, TREE_MID_BEGIN_M, TREE_MID_END_M, 16.0, false, 8, fir_tf, tree_mid_nodes)
+			_spawn_chunked_multimesh("MM_Fir_Mid", fir_mid, conifers, TREE_CHUNK_SIZE, TREE_MID_BEGIN_M, TREE_MID_END_M, 14.0, false, 8, fir_tf, tree_mid_nodes)
+			_spawn_chunked_multimesh("MM_Fir_Shadow", fir_mid, conifers, TREE_SHADOW_CHUNK_SIZE, 0.0, TREE_SHADOW_END_M, 0.0, true, 1, fir_tf, tree_shadow_nodes, false, GeometryInstance3D.SHADOW_CASTING_SETTING_SHADOWS_ONLY, TREE_SHADOW_END_M + 45.0)
 	elif fir_mid:
-		_spawn_chunked_multimesh("MM_Fir_Hi", fir_mid, conifers, TREE_CHUNK_SIZE, 0.0, TREE_MID_END_M, 16.0, true, 1, fir_tf, tree_mid_nodes)
+		_spawn_chunked_multimesh("MM_Fir_Hi", fir_mid, conifers, TREE_CHUNK_SIZE, 0.0, TREE_MID_END_M, 14.0, true, 1, fir_tf, tree_mid_nodes)
 
 	var fir_lod := _extract_first_mesh("res://assets_v4/tree_pnw_douglas_fir_lod.glb")
 	if fir_lod:
@@ -347,6 +357,7 @@ func build_from_json(json_path: String = "res://data/sim_v4_instances.json") -> 
 	if maple_mid:
 		maple_mid = maple_mid.duplicate() as Mesh; _polish_foliage_mesh(maple_mid)
 	var v10_broad_ok := false
+	var broad_hi_cast_sh := (maple_mid == null)
 	for spec in [
 		["MM_Maple_Hi",  "res://assets_v4/v10_tree_bigleaf_maple.glb",    b_split[0], 10.5, Color(0.68, 0.88, 0.22), false],
 		["MM_Oak_Hi",    "res://assets_v4/v10_tree_oregon_oak.glb",       b_split[1], 10.0, Color(0.64, 0.82, 0.20), false],
@@ -357,11 +368,12 @@ func build_from_json(json_path: String = "res://data/sim_v4_instances.json") -> 
 			v10_broad_ok = true
 			tm = tm.duplicate() as Mesh
 			apply_v10.call(tm, spec[3], spec[4], bool(spec[5]))
-			_spawn_chunked_multimesh(spec[0], tm, spec[2], TREE_CHUNK_SIZE, 0.0, TREE_HI_END_M, 12.0, true, 1, maple_tf, tree_hi_nodes)
+			_spawn_chunked_multimesh(spec[0], tm, spec[2], TREE_CHUNK_SIZE, 0.0, TREE_HI_END_M, 10.0, broad_hi_cast_sh, 1, maple_tf, tree_hi_nodes)
 	if v10_broad_ok and maple_mid:
-		_spawn_chunked_multimesh("MM_Broad_Mid", maple_mid, broadleaves, TREE_CHUNK_SIZE, TREE_MID_BEGIN_M, TREE_MID_END_M, 16.0, false, 8, maple_tf, tree_mid_nodes)
+		_spawn_chunked_multimesh("MM_Broad_Mid", maple_mid, broadleaves, TREE_CHUNK_SIZE, TREE_MID_BEGIN_M, TREE_MID_END_M, 14.0, false, 8, maple_tf, tree_mid_nodes)
+		_spawn_chunked_multimesh("MM_Broad_Shadow", maple_mid, broadleaves, TREE_SHADOW_CHUNK_SIZE, 0.0, TREE_SHADOW_END_M, 0.0, true, 1, maple_tf, tree_shadow_nodes, false, GeometryInstance3D.SHADOW_CASTING_SETTING_SHADOWS_ONLY, TREE_SHADOW_END_M + 45.0)
 	elif maple_mid:
-		_spawn_chunked_multimesh("MM_Maple_Hi", maple_mid, broadleaves, TREE_CHUNK_SIZE, 0.0, TREE_MID_END_M, 16.0, true, 1, maple_tf, tree_mid_nodes)
+		_spawn_chunked_multimesh("MM_Maple_Hi", maple_mid, broadleaves, TREE_CHUNK_SIZE, 0.0, TREE_MID_END_M, 14.0, true, 1, maple_tf, tree_mid_nodes)
 
 	var maple_lod := _extract_first_mesh("res://assets_v4/tree_pnw_maple_oak_lod.glb")
 	if maple_lod:
@@ -371,27 +383,28 @@ func build_from_json(json_path: String = "res://data/sim_v4_instances.json") -> 
 
 	trees_nodes.append_array(tree_hi_nodes)
 	trees_nodes.append_array(tree_mid_nodes)
+	trees_nodes.append_array(tree_shadow_nodes)
 	trees_nodes.append_array(tree_lod_nodes)
 
-	# 2. LUSH 3D PNW GRASS TUFTS ALONG CURBS, PLANTING STRIPS, BIOSWALES & FRONT YARDS (Culled > 55m, shadows OFF!)
+	# 2. LUSH 3D PNW GRASS TUFTS ALONG CURBS, PLANTING STRIPS, BIOSWALES & FRONT YARDS (Tightened cull ~72m, shadows OFF, layer 8!)
 	var grass_m := _extract_first_mesh("res://assets_v4/grass_tuft_pnw.glb")
 	if grass_m:
 		grass_m = grass_m.duplicate() as Mesh; _polish_foliage_mesh(grass_m, true)
-		_spawn_chunked_multimesh("MM_GrassTufts", grass_m, data.get("grass_tufts", []), GRASS_CHUNK_SIZE, 0.0, 55.0, 12.0, false, 1, grass_tf, grass_nodes)
+		_spawn_chunked_multimesh("MM_GrassTufts", grass_m, data.get("grass_tufts", []), GRASS_CHUNK_SIZE, 0.0, 36.0, 10.0, false, 8, grass_tf, grass_nodes)
 
 	# 3. OFFICIAL PBOT COBRA-HEAD LED STREETLIGHTS (WITH SHADOWS!), PGE POWER POLES (WITH SHADOWS!) & FIRE HYDRANTS!
 	var sl_mesh := _extract_first_mesh("res://assets_v4/pbot_streetlight_led.glb")
 	if sl_mesh:
-		_spawn_chunked_multimesh("MM_PBOT_Lights", sl_mesh, data.get("streetlights", []), PROP_CHUNK_SIZE, 0.0, 280.0, 25.0, true, 1, yaw_tf, streetlights_nodes)
+		_spawn_chunked_multimesh("MM_PBOT_Lights", sl_mesh, data.get("streetlights", []), PROP_CHUNK_SIZE, 0.0, 195.0, 20.0, true, 1, yaw_tf, streetlights_nodes)
 
 	var pole_mesh := _extract_first_mesh("res://assets_v4/power_pole_pge.glb")
 	if pole_mesh:
-		_spawn_chunked_multimesh("MM_PGE_PowerPoles", pole_mesh, data.get("power_poles", []), PROP_CHUNK_SIZE, 0.0, 300.0, 25.0, true, 1, yaw_tf, furniture_nodes)
+		_spawn_chunked_multimesh("MM_PGE_PowerPoles", pole_mesh, data.get("power_poles", []), PROP_CHUNK_SIZE, 0.0, 210.0, 20.0, true, 1, yaw_tf, furniture_nodes)
 
 	var hyd_mesh := _extract_first_mesh("res://assets_v4/fire_hydrant_real.glb")
 	if hyd_mesh:
 		var hyd_tf := func(h): return Transform3D(Basis.IDENTITY, Vector3(float(h[0]), float(h[1]), float(h[2])))
-		_spawn_chunked_multimesh("MM_Hydrants", hyd_mesh, data.get("hydrants_3d", []), 160.0, 0.0, 120.0, 18.0, false, 1, hyd_tf, hydrants_nodes)
+		_spawn_chunked_multimesh("MM_Hydrants", hyd_mesh, data.get("hydrants_3d", []), YARD_CHUNK_SIZE, 0.0, 85.0, 14.0, false, 1, hyd_tf, hydrants_nodes)
 
 	var sign_yaw_tf := func(p):
 		# PBOT sign rotation convention faces +90° relative to sign plate normal -> align cleanly facing oncoming drivers!
@@ -399,17 +412,17 @@ func build_from_json(json_path: String = "res://data/sim_v4_instances.json") -> 
 
 	# 4. OFFICIAL PORTLAND PBOT SIGNS, TRIMET POLES, BIKE RACKS, GAS METERS, ELECTRIC METERS & WATER METERS!
 	# (Note: Static MM_TrafficSignals removed — replaced by live Red/Yellow/Green + Opticom TrafficSignalController!)
-	# [name, glb, json_key, vis_end, alpha_sign, cast_sh, sign_yaw, chunk_size]
+	# [name, glb, json_key, vis_end, alpha_sign, cast_sh, sign_yaw, chunk_size, layer_mask]
 	var street_specs := [
-		["MM_Sign_STOP",       "res://assets_v4/pbot_sign_stop.glb",            "signs_stop",       145.0, true,  false, true,  160.0],
-		["MM_Sign_Speed20",    "res://assets_v4/pbot_sign_speed20.glb",         "signs_speed20",    130.0, true,  false, true,  160.0],
-		["MM_Sign_PedBike",    "res://assets_v4/pbot_sign_pedbike.glb",         "signs_pedbike",    130.0, true,  false, true,  160.0],
-		["MM_Sign_StreetName", "res://assets_v4/pbot_sign_streetname.glb",      "signs_streetname", 150.0, true,  false, false, 160.0],
-		["MM_TriMet_Poles",    "res://assets_v4/trimet_bus_stop_pole.glb",      "trimet_poles",     165.0, true,  false, false, 160.0],
-		["MM_BikeRacks",       "res://assets_v4/pbot_bike_rack_staple.glb",     "bike_racks",        65.0, false, false, false, SMALL_PROP_CHUNK_SIZE],
-		["MM_NWN_GasMeters",   "res://assets_v4/utility_gas_meter_nwn.glb",     "gas_meters",        55.0, false, false, false, SMALL_PROP_CHUNK_SIZE],
-		["MM_PGE_ElecMeters",  "res://assets_v4/utility_electric_meter.glb",    "electric_meters",   55.0, false, false, false, SMALL_PROP_CHUNK_SIZE],
-		["MM_PWB_WaterMeters", "res://assets_v4/water_meter_box.glb",           "water_meters",      50.0, false, false, false, SMALL_PROP_CHUNK_SIZE],
+		["MM_Sign_STOP",       "res://assets_v4/pbot_sign_stop.glb",            "signs_stop",       105.0, true,  false, true,  120.0, 1],
+		["MM_Sign_Speed20",    "res://assets_v4/pbot_sign_speed20.glb",         "signs_speed20",     95.0, true,  false, true,  120.0, 1],
+		["MM_Sign_PedBike",    "res://assets_v4/pbot_sign_pedbike.glb",         "signs_pedbike",     95.0, true,  false, true,  120.0, 1],
+		["MM_Sign_StreetName", "res://assets_v4/pbot_sign_streetname.glb",      "signs_streetname", 105.0, true,  false, false, 120.0, 1],
+		["MM_TriMet_Poles",    "res://assets_v4/trimet_bus_stop_pole.glb",      "trimet_poles",     115.0, true,  false, false, 120.0, 1],
+		["MM_BikeRacks",       "res://assets_v4/pbot_bike_rack_staple.glb",     "bike_racks",        48.0, false, false, false, SMALL_PROP_CHUNK_SIZE, 8],
+		["MM_NWN_GasMeters",   "res://assets_v4/utility_gas_meter_nwn.glb",     "gas_meters",        38.0, false, false, false, SMALL_PROP_CHUNK_SIZE, 8],
+		["MM_PGE_ElecMeters",  "res://assets_v4/utility_electric_meter.glb",    "electric_meters",   38.0, false, false, false, SMALL_PROP_CHUNK_SIZE, 8],
+		["MM_PWB_WaterMeters", "res://assets_v4/water_meter_box.glb",           "water_meters",      32.0, false, false, false, SMALL_PROP_CHUNK_SIZE, 8],
 	]
 	for sp in street_specs:
 		var m := _extract_first_mesh(sp[1])
@@ -418,24 +431,24 @@ func build_from_json(json_path: String = "res://data/sim_v4_instances.json") -> 
 			if sp[4]: _polish_alpha_sign_mesh(m)
 			var tf_fn: Callable = sign_yaw_tf if bool(sp[6]) else yaw_tf
 			var cs: float = float(sp[7])
-			var fm: float = 12.0 if cs <= SMALL_PROP_CHUNK_SIZE else 18.0
-			_spawn_chunked_multimesh(sp[0], m, data.get(sp[2], []), cs, 0.0, float(sp[3]), fm, bool(sp[5]), 1, tf_fn, furniture_nodes)
+			var fm: float = 10.0 if cs <= SMALL_PROP_CHUNK_SIZE else 14.0
+			_spawn_chunked_multimesh(sp[0], m, data.get(sp[2], []), cs, 0.0, float(sp[3]), fm, bool(sp[5]), int(sp[8]), tf_fn, furniture_nodes)
 
-	# 5. V8 1:1 STREET-VIEW YARD MICRO-DETAILS (Small yard/hedge chunks > 55m culled cleanly with SHADOW_CASTING_SETTING_OFF!)
-	# [name, glb, json_key, vis_end, is_foliage, cast_sh, chunk_size]
+	# 5. V8 1:1 STREET-VIEW YARD MICRO-DETAILS (Tightened Station 9 draw budget; micro-clutter on layer 8!)
+	# [name, glb, json_key, vis_end, is_foliage, cast_sh, chunk_size, layer_mask]
 	var yard_specs := [
-		["MM_PNW_Bushes",       "res://assets_v4/bush_pnw_shrub.glb",         "bushes",             55.0, true,  false, SMALL_PROP_CHUNK_SIZE],
-		["MM_Flowers_White",    "res://assets_v4/flower_white_hydrangea.glb", "flowers_white",      50.0, true,  false, SMALL_PROP_CHUNK_SIZE],
-		["MM_Flowers_Color",    "res://assets_v4/flower_pnw_blooms.glb",      "flowers_color",      50.0, true,  false, SMALL_PROP_CHUNK_SIZE],
-		["MM_Hedge_Boxwood",    "res://assets_v4/hedge_boxwood_row.glb",      "hedges_boxwood",     55.0, false, false, SMALL_PROP_CHUNK_SIZE],
-		["MM_Hedge_Arborvitae", "res://assets_v4/hedge_arborvitae.glb",       "hedges_arborvitae", 110.0, true,  false, YARD_CHUNK_SIZE],
-		["MM_BarkDust_Beds",    "res://assets_v4/bark_mulch_bed.glb",         "bark_beds",          50.0, false, false, SMALL_PROP_CHUNK_SIZE],
-		["MM_Fence_PicketRed",  "res://assets_v4/fence_picket_red.glb",       "fences_picket_red", 105.0, false, false, YARD_CHUNK_SIZE],
-		["MM_Arbor_LatticeRed", "res://assets_v4/arbor_lattice_red.glb",      "arbors_red",        110.0, false, false, YARD_CHUNK_SIZE],
-		["MM_Fence_CedarWire",  "res://assets_v4/fence_cedar_wire.glb",       "fences_cedar_wire",  95.0, false, false, YARD_CHUNK_SIZE],
-		["MM_Fence_CedarPriv",  "res://assets_v4/fence_wood_cedar.glb",       "fences_cedar",      120.0, false, false, YARD_CHUNK_SIZE],
-		["MM_Fence_Chainlink",  "res://assets_v4/fence_chainlink.glb",        "fences_chainlink",   90.0, true,  false, YARD_CHUNK_SIZE],
-		["MM_RetainingWalls",   "res://assets_v4/retaining_wall_stone.glb",   "retaining_walls",   115.0, false, false, YARD_CHUNK_SIZE],
+		["MM_PNW_Bushes",       "res://assets_v4/bush_pnw_shrub.glb",         "bushes",             42.0, true,  false, SMALL_PROP_CHUNK_SIZE, 8],
+		["MM_Flowers_White",    "res://assets_v4/flower_white_hydrangea.glb", "flowers_white",      36.0, true,  false, SMALL_PROP_CHUNK_SIZE, 8],
+		["MM_Flowers_Color",    "res://assets_v4/flower_pnw_blooms.glb",      "flowers_color",      36.0, true,  false, SMALL_PROP_CHUNK_SIZE, 8],
+		["MM_Hedge_Boxwood",    "res://assets_v4/hedge_boxwood_row.glb",      "hedges_boxwood",     42.0, false, false, SMALL_PROP_CHUNK_SIZE, 8],
+		["MM_Hedge_Arborvitae", "res://assets_v4/hedge_arborvitae.glb",       "hedges_arborvitae",  75.0, true,  false, YARD_CHUNK_SIZE,       1],
+		["MM_BarkDust_Beds",    "res://assets_v4/bark_mulch_bed.glb",         "bark_beds",          36.0, false, false, SMALL_PROP_CHUNK_SIZE, 8],
+		["MM_Fence_PicketRed",  "res://assets_v4/fence_picket_red.glb",       "fences_picket_red",  72.0, false, false, YARD_CHUNK_SIZE,       1],
+		["MM_Arbor_LatticeRed", "res://assets_v4/arbor_lattice_red.glb",      "arbors_red",         75.0, false, false, YARD_CHUNK_SIZE,       1],
+		["MM_Fence_CedarWire",  "res://assets_v4/fence_cedar_wire.glb",       "fences_cedar_wire",  65.0, false, false, YARD_CHUNK_SIZE,       1],
+		["MM_Fence_CedarPriv",  "res://assets_v4/fence_wood_cedar.glb",       "fences_cedar",       82.0, false, false, YARD_CHUNK_SIZE,       1],
+		["MM_Fence_Chainlink",  "res://assets_v4/fence_chainlink.glb",        "fences_chainlink",   65.0, true,  false, YARD_CHUNK_SIZE,       1],
+		["MM_RetainingWalls",   "res://assets_v4/retaining_wall_stone.glb",   "retaining_walls",    82.0, false, false, YARD_CHUNK_SIZE,       1],
 	]
 	for ys in yard_specs:
 		var ym := _extract_first_mesh(ys[1])
@@ -446,11 +459,11 @@ func build_from_json(json_path: String = "res://data/sim_v4_instances.json") -> 
 			elif String(ys[0]) == "MM_RetainingWalls" or String(ys[0]) == "MM_BarkDust_Beds":
 				_register_bark_surface(ym, 0)
 			var ycs: float = float(ys[6])
-			var yfm: float = 12.0 if ycs <= SMALL_PROP_CHUNK_SIZE else 16.0
-			_spawn_chunked_multimesh(ys[0], ym, data.get(ys[2], []), ycs, 0.0, float(ys[3]), yfm, bool(ys[5]), 1, yaw_scale_tf, furniture_nodes)
+			var yfm: float = 10.0 if ycs <= SMALL_PROP_CHUNK_SIZE else 14.0
+			_spawn_chunked_multimesh(ys[0], ym, data.get(ys[2], []), ycs, 0.0, float(ys[3]), yfm, bool(ys[5]), int(ys[7]), yaw_scale_tf, furniture_nodes)
 
-	print("  MultiMeshWorldBuilder V12: %d tree, %d grass, %d light, %d hydrant, %d street+yard+pole chunks | %d foliage shaders, %d wet bark/moss mats" % [
-		trees_nodes.size(), grass_nodes.size(), streetlights_nodes.size(), hydrants_nodes.size(), furniture_nodes.size(),
+	print("  MultiMeshWorldBuilder V13: %d tree (%d shadow proxies), %d grass, %d light, %d hydrant, %d street+yard+pole chunks | %d foliage shaders, %d wet bark/moss mats" % [
+		trees_nodes.size(), tree_shadow_nodes.size(), grass_nodes.size(), streetlights_nodes.size(), hydrants_nodes.size(), furniture_nodes.size(),
 		foliage_shaders.size(), bark_materials.size(),
 	])
 	return data
@@ -621,6 +634,7 @@ func set_aerial_lod_tier(tier: int) -> void:
 
 	_aerial_hide(grass_nodes)
 	_aerial_hide(hydrants_nodes)
+	_aerial_hide(tree_shadow_nodes)
 	if aerial_lod_tier == 1:
 		if not tree_mid_nodes.is_empty():
 			_aerial_hide(tree_hi_nodes)
@@ -630,7 +644,7 @@ func set_aerial_lod_tier(tier: int) -> void:
 			var mid_end := INF
 			for n in tree_mid_nodes:
 				mid_end = minf(mid_end, (n as GeometryInstance3D).visibility_range_end)
-			var chunk_reach := (TREE_CHUNK_SIZE + TREE_LOD_CHUNK_SIZE) * 0.72
+			var chunk_reach := (TREE_CHUNK_SIZE + TREE_LOD_CHUNK_SIZE) * CHUNK_RANGE_PAD_RATIO
 			for n in tree_lod_nodes:
 				var g := n as GeometryInstance3D
 				_remember_range(g)
@@ -672,6 +686,7 @@ func refresh_aerial_lod() -> void:
 	_refresh_aerial_group(hydrants_nodes)
 	_refresh_aerial_group(tree_hi_nodes)
 	_refresh_aerial_group(tree_mid_nodes)
+	_refresh_aerial_group(tree_shadow_nodes)
 	_refresh_aerial_group(furniture_nodes)
 
 

@@ -14,6 +14,8 @@ extends Node3D
 const DEFAULT_RAY_RANGE: float = 5.5
 const RAY_MASK: int = 1 | 2 | 4 | 16 | 32
 const MAX_HIGHLIGHT_MESHES: int = 24
+const MAX_VISIBLE_WORLD_MARKERS: int = 3
+const DEFAULT_WORLD_MARKER_DIST: float = 14.0
 
 # Color-coded highlight palettes
 const COLOR_AMBER := Color(1.0, 0.78, 0.24, 1.0)    # Tools, rig compartments, lockers, hose, Chief C4, props
@@ -61,6 +63,7 @@ var hovered_kind: String = ""
 var hovered_dist_m: float = 0.0
 var ray_range: float = DEFAULT_RAY_RANGE
 var reticle_enabled: bool = true
+var world_markers_enabled: bool = true
 
 var player: PlayerController = null
 var world_data: WorldData = null
@@ -68,6 +71,9 @@ var world_data: WorldData = null
 # Internal state
 var _is_setup: bool = false
 var _registered_roots: Array[Dictionary] = []      # [{"root": Node, "kind": String, "label": String}]
+var _world_markers: Dictionary = {}                # id -> {"id", "pos", "label", "caption", "key", "color", "max_dist"}
+var _visible_world_markers: Array[Dictionary] = [] # Up to 3 closest projected in-frustum markers
+var _photo_mode_active: bool = false
 var _rim_shader: Shader = null
 var _rim_amber: ShaderMaterial = null
 var _rim_cyan: ShaderMaterial = null
@@ -87,6 +93,7 @@ class _ReticleOverlay extends Control:
 	var lock_color: Color = Color(1.0, 0.78, 0.24, 1.0)
 	var label_text: String = ""
 	var pulse: float = 0.0
+	var world_markers: Array[Dictionary] = []
 	var _font: Font = null
 
 	func _ready() -> void:
@@ -98,6 +105,7 @@ class _ReticleOverlay extends Control:
 		var ctr := size * 0.5
 		if ctr.x <= 1.0 or ctr.y <= 1.0:
 			return
+		_draw_world_markers(ctr)
 		if not locked:
 			# Crisp subtle white center dot with soft dark outline
 			draw_circle(ctr, 3.2, Color(0.0, 0.0, 0.0, 0.45))
@@ -126,6 +134,69 @@ class _ReticleOverlay extends Control:
 			draw_rect(rect, Color(lock_color.r, lock_color.g, lock_color.b, 0.65), false, 1.0)
 			var text_pos := Vector2(ctr.x - tsize.x * 0.5, rect.position.y + pad_y + _font.get_ascent(fsize))
 			draw_string(_font, text_pos, label_text, HORIZONTAL_ALIGNMENT_LEFT, -1, fsize, Color(0.96, 0.98, 1.0, 0.96))
+
+	func _draw_world_markers(ctr: Vector2) -> void:
+		if world_markers.is_empty():
+			return
+		var fnt := _font if _font != null else ThemeDB.fallback_font
+		for m in world_markers:
+			var sp: Vector2 = m["screen_pos"]
+			var col: Color = m["color"]
+			var sc: float = float(m["scale"])
+			var alpha: float = float(m["alpha"])
+			if alpha <= 0.02:
+				continue
+			# Softly yield to locked center reticle so captions never stack
+			if locked and sp.distance_to(ctr) < 42.0:
+				alpha *= 0.28
+			var bob := sin(pulse * 2.8 + float(m.get("phase", 0.0))) * 2.2 * sc
+			var p := Vector2(sp.x, sp.y + bob)
+
+			# Translucent outer diamond halo
+			var r_halo := 11.2 * sc
+			var halo_poly := PackedVector2Array([
+				p + Vector2(0.0, -r_halo),
+				p + Vector2(r_halo, 0.0),
+				p + Vector2(0.0, r_halo),
+				p + Vector2(-r_halo, 0.0),
+			])
+			draw_colored_polygon(halo_poly, Color(col.r, col.g, col.b, 0.20 * alpha))
+
+			# Sleek translucent dark diamond pin + glowing border + center core
+			var r_pin := 7.6 * sc
+			var pin_poly := PackedVector2Array([
+				p + Vector2(0.0, -r_pin),
+				p + Vector2(r_pin, 0.0),
+				p + Vector2(0.0, r_pin),
+				p + Vector2(-r_pin, 0.0),
+			])
+			draw_colored_polygon(pin_poly, Color(0.04, 0.07, 0.11, 0.80 * alpha))
+			var pin_ring := PackedVector2Array([pin_poly[0], pin_poly[1], pin_poly[2], pin_poly[3], pin_poly[0]])
+			draw_polyline(pin_ring, Color(col.r, col.g, col.b, 0.94 * alpha), maxf(1.2, 1.7 * sc), true)
+			draw_circle(p, maxf(1.5, 2.2 * sc), Color(col.r, col.g, col.b, 0.96 * alpha))
+
+			# Crisp key glyph ([E]) + optional close-range concise caption
+			if fnt != null:
+				var key_glyph: String = str(m.get("key", "[E]"))
+				var caption: String = str(m.get("caption", ""))
+				var dist_m: float = float(m.get("dist_m", 0.0))
+				var show_caption := (not caption.is_empty()) and dist_m <= 9.5
+				var txt := (key_glyph + " " + caption) if show_caption else key_glyph
+				var fsize := clampi(roundi(11.0 * sc), 9, 13)
+				var tsize := fnt.get_string_size(txt, HORIZONTAL_ALIGNMENT_LEFT, -1, fsize)
+				var pad_x := 6.0 * sc
+				var pad_y := 2.5 * sc
+				var bw := tsize.x + pad_x * 2.0
+				var bh := tsize.y + pad_y * 2.0
+				var rect := Rect2(p.x - bw * 0.5, p.y + r_pin + 4.5 * sc, bw, bh)
+				draw_rect(rect, Color(0.04, 0.07, 0.11, 0.74 * alpha), true)
+				draw_rect(rect, Color(col.r, col.g, col.b, 0.55 * alpha), false, 1.0)
+				var base_y := rect.position.y + pad_y + fnt.get_ascent(fsize)
+				var key_w := fnt.get_string_size(key_glyph, HORIZONTAL_ALIGNMENT_LEFT, -1, fsize).x
+				var text_x := rect.position.x + pad_x
+				draw_string(fnt, Vector2(text_x, base_y), key_glyph, HORIZONTAL_ALIGNMENT_LEFT, -1, fsize, Color(col.r, col.g, col.b, 0.98 * alpha))
+				if show_caption:
+					draw_string(fnt, Vector2(text_x + key_w, base_y), " " + caption, HORIZONTAL_ALIGNMENT_LEFT, -1, fsize, Color(0.95, 0.97, 1.0, 0.92 * alpha))
 
 
 # =============================================================================
@@ -166,6 +237,176 @@ func unregister_interactive_root(root: Node) -> void:
 			_registered_roots.remove_at(i)
 
 
+# =============================================================================
+# V13-B5 DIEGETIC 3D WORLD-SPACE INTERACTION ICONS (PURE 2D CANVAS DRAW)
+# =============================================================================
+
+## Registers or updates a floating 2D screen-projected diegetic world-space target pin.
+## Renders at most the 3 closest in-frustum markers within max_dist (default 14 m).
+func register_world_marker(id: String, pos: Vector3, label: String, color: Color = COLOR_AMBER, max_dist: float = DEFAULT_WORLD_MARKER_DIST) -> void:
+	var key_id := id.strip_edges()
+	if key_id.is_empty():
+		return
+	var parsed := _parse_marker_label(label)
+	_world_markers[key_id] = {
+		"id": key_id,
+		"pos": pos,
+		"label": label.strip_edges(),
+		"key": parsed["key"],
+		"caption": parsed["caption"],
+		"color": color,
+		"max_dist": maxf(0.5, max_dist if is_finite(max_dist) else DEFAULT_WORLD_MARKER_DIST),
+		"phase": float(absi(key_id.hash()) % 628) * 0.01,
+	}
+
+
+func remove_world_marker(id: String) -> void:
+	var key_id := id.strip_edges()
+	if _world_markers.erase(key_id):
+		if _world_markers.is_empty():
+			_clear_visible_world_markers()
+
+
+func clear_world_markers() -> void:
+	_world_markers.clear()
+	_clear_visible_world_markers()
+
+
+func set_photo_mode(active: bool) -> void:
+	_photo_mode_active = active
+	if active:
+		_clear_visible_world_markers()
+
+
+func set_world_markers_visible(vis: bool) -> void:
+	world_markers_enabled = vis
+	if not vis:
+		_clear_visible_world_markers()
+
+
+func get_world_marker_count() -> int:
+	return _world_markers.size()
+
+
+func get_visible_world_markers() -> Array[Dictionary]:
+	return _visible_world_markers.duplicate()
+
+
+static func _parse_marker_label(raw_label: String) -> Dictionary:
+	var txt := raw_label.strip_edges()
+	var key_glyph := "[E]"
+	var caption := txt
+	var open_i := txt.find("[")
+	if open_i >= 0:
+		var close_i := txt.find("]", open_i)
+		if close_i > open_i + 1 and (close_i - open_i) <= 6:
+			key_glyph = txt.substr(open_i, close_i - open_i + 1).to_upper()
+			var before := txt.substr(0, open_i).strip_edges()
+			var after := txt.substr(close_i + 1).strip_edges()
+			caption = (before + " " + after).strip_edges()
+	if caption.length() > 22:
+		caption = caption.substr(0, 21).strip_edges() + "…"
+	return {"key": key_glyph, "caption": caption}
+
+
+func _should_show_world_markers() -> bool:
+	if not world_markers_enabled or not reticle_enabled or _photo_mode_active:
+		return false
+	if player != null:
+		if not is_instance_valid(player):
+			return false
+		if not player.is_active or player.is_god_mode or player.input_blocked or player.external_camera:
+			return false
+	return true
+
+
+func _clear_visible_world_markers() -> void:
+	var had := not _visible_world_markers.is_empty()
+	_visible_world_markers.clear()
+	if _reticle_draw != null and is_instance_valid(_reticle_draw):
+		if had or not _reticle_draw.world_markers.is_empty():
+			_reticle_draw.world_markers = []
+			_reticle_draw.queue_redraw()
+
+
+## Projects registered world markers through the active camera (or cam_override in tests),
+## capping strictly at the 3 closest in-frustum markers within range.
+func update_world_markers_now(cam_override: Camera3D = null) -> Array[Dictionary]:
+	if _world_markers.is_empty() or not _should_show_world_markers():
+		_clear_visible_world_markers()
+		return get_visible_world_markers()
+
+	var cam: Camera3D = cam_override
+	if cam == null and player != null and is_instance_valid(player):
+		cam = player.get_active_camera()
+	if cam == null and is_inside_tree():
+		var vp0 := get_viewport()
+		if vp0 != null:
+			cam = vp0.get_camera_3d()
+	if cam == null or not is_instance_valid(cam) or not cam.is_inside_tree():
+		_clear_visible_world_markers()
+		return get_visible_world_markers()
+
+	var vp := cam.get_viewport()
+	if vp == null:
+		_clear_visible_world_markers()
+		return get_visible_world_markers()
+	var vp_size := vp.get_visible_rect().size
+	if vp_size.x < 10.0 or vp_size.y < 10.0:
+		_clear_visible_world_markers()
+		return get_visible_world_markers()
+
+	var cam_pos := cam.global_position
+	var screen_bounds := Rect2(Vector2(18.0, 18.0), vp_size - Vector2(36.0, 36.0))
+	var candidates: Array[Dictionary] = []
+
+	for key_id in _world_markers:
+		var m: Dictionary = _world_markers[key_id]
+		var wpos: Vector3 = m["pos"]
+		var max_d: float = float(m["max_dist"])
+		var dist_m := cam_pos.distance_to(wpos)
+		if dist_m < 0.35 or dist_m > max_d:
+			continue
+		if cam.is_position_behind(wpos):
+			continue
+		var sp := cam.unproject_position(wpos)
+		if not screen_bounds.has_point(sp):
+			continue
+		var u := clampf(dist_m / max_d, 0.0, 1.0)
+		var sc := lerpf(1.10, 0.72, u)
+		var far_fade := 1.0 - smoothstep(0.72, 1.0, u)
+		var near_fade := smoothstep(0.35, 0.95, dist_m)
+		var alpha := clampf(near_fade * far_fade * 0.96, 0.0, 0.96)
+		if alpha <= 0.02:
+			continue
+		candidates.append({
+			"id": m["id"],
+			"pos": wpos,
+			"screen_pos": sp,
+			"dist_m": dist_m,
+			"scale": sc,
+			"alpha": alpha,
+			"color": m["color"],
+			"key": m["key"],
+			"caption": m["caption"],
+			"label": m["label"],
+			"phase": m["phase"],
+		})
+
+	candidates.sort_custom(func(a: Dictionary, b: Dictionary) -> bool:
+		return float(a["dist_m"]) < float(b["dist_m"])
+	)
+	if candidates.size() > MAX_VISIBLE_WORLD_MARKERS:
+		candidates.resize(MAX_VISIBLE_WORLD_MARKERS)
+
+	_visible_world_markers = candidates
+	if _reticle_draw != null and is_instance_valid(_reticle_draw):
+		_reticle_draw.world_markers = _visible_world_markers
+		_reticle_draw.pulse = _pulse_t
+		_reticle_draw.queue_redraw()
+	return get_visible_world_markers()
+
+
 func get_hovered_info() -> Dictionary:
 	var found := (hovered_node != null and is_instance_valid(hovered_node)) or not hovered_label.is_empty()
 	return {
@@ -195,6 +436,7 @@ func clear_highlight() -> void:
 
 func _exit_tree() -> void:
 	clear_highlight()
+	_clear_visible_world_markers()
 
 
 func _process(delta: float) -> void:
@@ -204,15 +446,20 @@ func _process(delta: float) -> void:
 	if player == null or not is_instance_valid(player) or not player.is_active or player.is_god_mode:
 		if not _active_target_key.is_empty() or hovered_node != null or not hovered_label.is_empty():
 			clear_highlight()
+		_clear_visible_world_markers()
 		if _reticle_layer != null:
 			_reticle_layer.visible = false
 		return
 
+	var allow_reticle := reticle_enabled and (not _photo_mode_active) and (not player.input_blocked) and (not player.external_camera) and (not player.require_mouse_capture or Input.mouse_mode == Input.MOUSE_MODE_CAPTURED)
 	if _reticle_layer != null:
-		var allow_reticle := reticle_enabled and (not player.require_mouse_capture or Input.mouse_mode == Input.MOUSE_MODE_CAPTURED)
 		_reticle_layer.visible = allow_reticle
 
 	update_hover_now()
+	if allow_reticle:
+		update_world_markers_now()
+	else:
+		_clear_visible_world_markers()
 
 
 ## Runs a single crosshair raycast and updates highlight state immediately (also callable in headless tests).

@@ -34,6 +34,9 @@ const PROBE_HEEL := Vector3(0, 0, 0.075)
 const STAND_REACH := 0.36
 const STRIDE_REACH := 0.54
 const MAX_SOLE_TILT := 0.56
+const VICTIM_SEAT := Vector3(0.0, 0.09, 0.03)         ## from the right shoulder joint to where a carried person rests
+## Right glove of a shoulder carry, from the victim anchor: round the outside of the thighs and onto the far one.
+const VICTIM_GRIP := Vector3(0.0, -0.36, -0.30)
 const MAX_SPINE_BANK := 0.122                         ## 7 degrees
 
 ## Rest joints (parent, position in character space) - only used to build the fallback mannequin.
@@ -177,6 +180,7 @@ var _foot_n: PackedVector3Array = [Vector3.UP, Vector3.UP]   # ground normal und
 var _feet: Array[Dictionary] = [{}, {}]               # this frame's foot plan
 var _ray: PhysicsRayQueryParameters3D
 var _pelvis_off := Spring.new()
+var _give: float = 0.0                            # knees giving under a carried person, metres
 var _sag: float = 0.0                                 # extra hip drop so a loaded leg can reach its boot
 var _prev_y: float = INF
 var _look_yaw := Spring.new()
@@ -465,7 +469,7 @@ func set_carrying_victim(active: bool) -> void:
 ## World transform on top of the right shoulder, turned with the chest (-Z = the way the firefighter faces).
 func get_victim_anchor() -> Transform3D:
 	var base := global_transform if is_inside_tree() else transform
-	var at: Vector3 = (_rest["ShoulderR"] as Vector3) + Vector3(-0.02, 0.13, 0.03)
+	var at: Vector3 = (_rest["ShoulderR"] as Vector3) + VICTIM_SEAT
 	return (base * _chest_xf * Transform3D(Basis.IDENTITY, at)).orthonormalized()
 
 
@@ -608,10 +612,11 @@ func update_animation(delta: float, vel_local: Vector3, is_grounded: bool, is_cr
 	var sup := clampf(_super_w.to(superman_frac if is_god_mode else 0.0, 7.0, delta), 0.0, 1.0)
 	var air := clampf(_air_w.to(0.0 if (is_grounded or is_god_mode) else 1.0, 11.0, delta), 0.0, 1.0)
 	var crouch := clampf(_crouch_w.to(1.0 if is_crouching and not is_god_mode else 0.0, 11.0, delta), 0.0, 1.0)
-	var move := clampf(_move_w.to(smoothstep(0.15, 1.1, speed) if grounded else 0.0, 14.0, delta), 0.0, 1.0)
+	var victim := clampf(_victim_w.to(1.0 if carrying_victim else 0.0, 10.0, delta), 0.0, 1.0)
+	# Under a person's weight even a shuffle is a real step
+	var move := clampf(_move_w.to(smoothstep(lerpf(0.15, 0.08, victim), lerpf(1.1, 0.55, victim), speed) if grounded else 0.0, 14.0, delta), 0.0, 1.0)
 	var run := smoothstep(2.4, 4.6, speed)
 	var sprint := smoothstep(5.4, 8.2, speed)
-	var victim := clampf(_victim_w.to(1.0 if carrying_victim else 0.0, 10.0, delta), 0.0, 1.0)
 	var slide := clampf(_slide_w.to(1.0 if sliding and not is_god_mode else 0.0, 20.0 if sliding else 12.0, delta), 0.0, 1.0)
 	move *= 1.0 - slide                                           # No gait while the boots are skidding
 	run *= 1.0 - slide
@@ -657,13 +662,17 @@ func update_animation(delta: float, vel_local: Vector3, is_grounded: bool, is_cr
 	# --- 3. Gait clock: cadence and duty factor follow real walk -> jog -> sprint data ---
 	var cycle := _curve(speed, [0.0, 1.4, 2.6, 4.8, 8.6], [1.15, 1.04, 0.84, 0.64, 0.50]) * lerpf(1.0, 0.86, crouch)
 	var duty := lerpf(_curve(speed, [0.0, 1.8, 3.4, 4.8, 8.6], [0.64, 0.61, 0.42, 0.34, 0.27]), 0.60, crouch)
+	# Carrying someone: short quick steps with both boots down a good part of the time. The run never opens up.
+	var heavy := victim * (1.0 - fly) * (1.0 - air)
+	cycle *= lerpf(1.0, lerpf(0.84, 0.92, run), heavy)
+	duty = lerpf(duty, lerpf(0.68, 0.46, smoothstep(2.0, 5.0, speed)), heavy)
 	if move > 0.01:
 		_phase = fposmod(_phase + delta / cycle, 1.0)
 	var heading := flat / speed if speed > 0.05 else Vector3.FORWARD
 	var fwd := -heading.z                                         # +1 forward, -1 backpedal
 	# A leg only spans so much ground. Past that the foot leaves earlier; stretching the contact instead would make it skate.
 	duty = minf(duty, 2.0 * lerpf(0.46, 0.34, crouch) / maxf(speed * cycle, 0.01))
-	var half := speed * duty * cycle * 0.5 * move
+	var half := speed * duty * cycle * 0.5 * lerpf(move, 1.0, heavy)     # A loaded boot never slides, however slow the step
 	var ph_l := _phase
 	var mid := 0.5 * duty
 
@@ -681,17 +690,23 @@ func update_animation(delta: float, vel_local: Vector3, is_grounded: bool, is_cr
 	_breath_ph = fposmod(_breath_ph + delta * lerpf(1.75, 4.9, _exert), TAU)
 	var breathe := sin(_breath_ph + 0.35 * sin(_breath_ph))       # Quicker in than out
 	var breath_amp := lerpf(1.0, 2.1, _exert) * (1.0 - 0.5 * move)
+	# The load lands a moment after each heel does: a quick give in the knees, then a slow push back up
+	var since := fposmod(ph_l * 2.0, 1.0)
+	var give := sin(PI * minf(since / 0.34, 1.0) * 0.5) * (1.0 - smoothstep(0.34, 0.95, since)) * 0.026 * heavy * move * (1.0 - crouch)
+	_give = lerpf(_give, give, 1.0 - exp(-40.0 * delta))
 	var bob := lerpf(0.018, -0.042, run) * cos(2.0 * TAU * (ph_l - mid)) * move * (1.0 - 0.6 * crouch)
-	var sway := -lerpf(0.026, 0.012, run) * cos(TAU * (ph_l - mid)) * move + sin(_t * 0.55) * 0.011 * (1.0 - move)
+	var sway := -lerpf(0.026, 0.012, run) * lerpf(1.0, 1.55, heavy) * cos(TAU * (ph_l - mid)) * move + sin(_t * 0.55) * 0.011 * (1.0 - move)
 	var twist := -cos(TAU * ph_l) * deg_to_rad(lerpf(6.0, 10.0, run)) * move * fwd
 	var base_drop := lerpf(0.012, lerpf(0.030, 0.062, run), move) + 0.43 * crouch + 0.085 * stance * (1.0 - crouch)
-	base_drop += 0.22 * slide + 0.025 * victim
+	base_drop += 0.22 * slide + lerpf(0.030, 0.050, move) * heavy * (1.0 - crouch)
 	var pose_torso: Vector3 = _pose["torso"] * (PI / 180.0) * arm_w
-	var pelvis_y := 0.94 - base_drop + bob + clampf(_land.x, -0.30, 0.06) - float(_pose["drop"]) * arm_w
+	sway -= 0.022 * heavy                                         # Hips shift under the load on the right shoulder
+	var pelvis_y := 0.94 - base_drop - _give + bob + clampf(_land.x, -0.30, 0.06) - float(_pose["drop"]) * arm_w
 	pelvis_y += _pelvis_off.x * (1.0 - 0.7 * _fp_w) * (1.0 - fly) * (1.0 - air)
 	pelvis_y = lerpf(pelvis_y, 0.98 + sin(_t * 1.3) * 0.03 * (1.0 - sup), fly)
 	var lean := deg_to_rad(lerpf(0.5, lerpf(4.0, lerpf(10.0, 18.0, sprint), run), move)) * clampf(fwd, -0.45, 1.0)
-	lean = lerpf(lean, deg_to_rad(44.0), crouch) + deg_to_rad(6.0) * air + deg_to_rad(7.0) * victim * (1.0 - crouch)
+	lean = lerpf(lean, deg_to_rad(44.0), crouch) + deg_to_rad(6.0) * air + deg_to_rad(lerpf(4.0, 3.2, move)) * victim * (1.0 - crouch) * (1.0 - 0.6 * run)
+	lean += _give * 1.1                                       # and the trunk nods with it
 	lean = lerpf(lean, deg_to_rad(-20.0), slide)
 	# Lean into the turn: hips and spine share it, and the spine's part stays within 7 degrees so the coat hem never opens
 	var bank := _bank_sp.to(clampf(clampf(_yaw_rate * speed * 0.015, -0.24, 0.24) * move - heading.x * 0.07 * run * move, -0.24, 0.24), 13.0, delta)
@@ -718,7 +733,7 @@ func update_animation(delta: float, vel_local: Vector3, is_grounded: bool, is_cr
 	pelvis_at.y -= _sag
 	var xf_pelvis := Transform3D(pelvis_b, pelvis_at)
 	var q_spine := Quaternion(Vector3.UP, -twist * 0.9 + pose_torso.y * 0.35) * Quaternion(Vector3.RIGHT, -lean * 0.34 + pose_torso.x * 0.35 + 0.10 * sup * fly) * Quaternion(Vector3.BACK, spine_bank * 0.45 - roll * 0.6)
-	var q_chest := Quaternion(Vector3.UP, -twist * 1.0 + pose_torso.y * 0.40) * Quaternion(Vector3.RIGHT, -lean * 0.32 + pose_torso.x * 0.40 + 0.12 * sup * fly + breathe * breath_amp * 0.008) * Quaternion(Vector3.BACK, spine_bank * 0.55 - roll * 0.4 + pose_torso.z + 0.05 * victim)
+	var q_chest := Quaternion(Vector3.UP, -twist * 1.0 + pose_torso.y * 0.40) * Quaternion(Vector3.RIGHT, -lean * 0.32 + pose_torso.x * 0.40 + 0.12 * sup * fly + breathe * breath_amp * 0.008) * Quaternion(Vector3.BACK, spine_bank * 0.55 - roll * 0.4 + pose_torso.z + 0.05 * victim - 0.022 * cos(TAU * (ph_l - mid)) * heavy * move)
 	if is_spraying:
 		var j := 0.006
 		q_chest *= Quaternion.from_euler(Vector3(sin(_t * 47.0) * j + 0.02, sin(_t * 39.0) * j, 0))
@@ -1075,7 +1090,9 @@ func _solve_arms(delta: float, ph_l: float, move: float, run: float, sprint: flo
 			elbow = lerpf(elbow, 0.55, slide)
 			abduct = lerpf(abduct, 0.50, slide)
 		if i == 0:                                                                # Free arm held out against the victim's weight
-			abduct += 0.20 * victim
+			abduct += lerpf(0.16, 0.34, move) * victim
+			elbow = lerpf(elbow, 0.52 + 0.22 * maxf(0.0, swing), victim * (1.0 - 0.6 * run))
+			sh_pitch = lerpf(sh_pitch, swing * 0.75 + 0.10, victim * (1.0 - 0.6 * run))
 		# Upper arm trails the torso, forearm trails the upper arm; both overshoot a touch and settle
 		if not _primed:
 			_sh_lag[i].x = sh_pitch
@@ -1129,10 +1146,17 @@ func _solve_arms(delta: float, ph_l: float, move: float, run: float, sprint: flo
 			q_ha = q_ha.slerp((b_fo.transposed() * hand_b).get_rotation_quaternion(), arm_w)
 		else:
 			_grip_prev[i] = Vector3.INF
-		if i == 1 and victim > 0.001:                                             # Forearm up in front of the shoulder, glove over the legs
-			q_sh = q_sh.slerp(Quaternion(Vector3.BACK, 0.20) * Quaternion(Vector3.RIGHT, 0.80 + 0.03 * sin(TAU * 2.0 * ph_l) * move), victim)
-			q_el = q_el.slerp(Quaternion(Vector3.RIGHT, 2.10), victim)
-			q_ha = q_ha.slerp(Quaternion(Vector3.RIGHT, 0.45), victim)
+		if i == 1 and victim > 0.001:                                             # Forearm clamped round both thighs, glove hooked behind them
+			var seat := xf_chest * (shoulder_rest + VICTIM_SEAT)
+			var hug := seat + xf_chest.basis * (VICTIM_GRIP + Vector3(0, 0.008 * sin(TAU * 2.0 * ph_l) * move, 0))
+			var sh_at := xf_chest * shoulder_rest
+			var wrap := _two_bone(sh_at, hug, r1.length(), r2.length(), xf_chest.basis * Vector3(1.0, -0.35, 0.10))
+			var bend := (-(wrap[0] as Vector3)).cross(wrap[1])
+			var w_up := _limb_basis(((wrap[2] as Vector3) - sh_at).normalized(), bend) * _limb_basis(r1.normalized(), Vector3.RIGHT).transposed()
+			var w_fo := _limb_basis(((wrap[3] as Vector3) - (wrap[2] as Vector3)).normalized(), bend) * _limb_basis(r2.normalized(), Vector3.RIGHT).transposed()
+			q_sh = q_sh.slerp((xf_chest.basis.transposed() * w_up).get_rotation_quaternion(), victim)
+			q_el = q_el.slerp((w_up.transposed() * w_fo).get_rotation_quaternion(), victim)
+			q_ha = q_ha.slerp(Quaternion(Vector3.RIGHT, 0.55), victim)
 		if _hold_blend > 0.0:
 			var w := smoothstep(0.0, 1.0, _hold_blend)
 			q_sh = q_sh.slerp(_hold_from[i * 3], w)

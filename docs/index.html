@@ -923,15 +923,15 @@
 
         <div class="hero-frame">
           <img
-            src="media/v12_aaa/v12_highlights_tour.gif"
-            alt="Portland Fire Station 9 and FMA 09 V12 Hollywood Cyberpunk Portland Simulator animated highlights reel"
+            src="media/v13_gameplay/v13_highlights_tour.gif"
+            alt="Portland Fire Station 9 and FMA 09 V13 Butter-Smooth Gameplay & Direct 3D Pump Panel animated highlights reel"
             width="640"
             height="360"
             loading="eager"
           />
           <div class="hero-caption">
-            <span><strong>V12 Live Capture</strong> • Metal 4.0 Forward+ (29–55 FPS)</span>
-            <span>412+ AI Facades • Holmatro Jaws • Autonomous Crew</span>
+            <span><strong>V13 Live Capture</strong> • Metal 4.0 Forward+ (31–56 FPS)</span>
+            <span>560+ AI Facades • Direct 3D Pump Panel • Rescue &amp; PPV</span>
           </div>
         </div>
       </div>
@@ -939,20 +939,20 @@
       <!-- Live Stats Strip -->
       <div class="stats-strip" aria-label="Simulator technical specifications">
         <div class="stat-card" style="--accent: var(--crimson);">
-          <div class="stat-val">4 km × 4 km · 412+ AI Facades</div>
-          <div class="stat-lbl">13 BC7 GPU atlases, 25K parallax windows &amp; LiDAR DEM</div>
+          <div class="stat-val">4 km × 4 km · 560+ AI Facades</div>
+          <div class="stat-lbl">18 BC7 GPU atlases, 25K parallax windows &amp; LiDAR DEM</div>
         </div>
         <div class="stat-card" style="--accent: var(--gold);">
-          <div class="stat-val">49 BOEC Calls · 51.8 km GPS</div>
-          <div class="stat-lbl">3D GPS chevrons, Holmatro Jaws, Stryker EMS &amp; 244 walk-ins</div>
+          <div class="stat-val">Direct 3D Pump · Rescue · PPV</div>
+          <div class="stat-lbl">Drag 3D levers &amp; governor, FLIR 99°F search &amp; overhaul</div>
         </div>
         <div class="stat-card" style="--accent: var(--cyan);">
-          <div class="stat-val">Engine 9 · Chief C4 · AMR · PPB</div>
-          <div class="stat-lbl">47K AMR, 42K C4, 32K Firefighter &amp; autonomous crew AI</div>
+          <div class="stat-val">2nd-Alarm Command · E9 · C4 · PPB</div>
+          <div class="stat-lbl">6-order radio wheel, waving PPB officers &amp; AMR medics</div>
         </div>
         <div class="stat-card" style="--accent: var(--emerald);">
           <div class="stat-val">Godot 4.8 Metal 4.0 + Jolt</div>
-          <div class="stat-lbl">29–55 FPS (1.88 GB VRAM) + F9 Photo Mode &amp; Splats</div>
+          <div class="stat-lbl">31–56 FPS (1.66 GB VRAM) · 24-Hr Shift Career &amp; Splats</div>
         </div>
       </div>
     </section>
@@ -1214,68 +1214,63 @@ python3 scripts/build_mobile_web_export.py --export</div>
     (function () {
       const SHOTS = [
         {
-          src: "media/v12_aaa/anim_01_cyberpunk_night_rollout.gif",
-          title: "LIVE MOTION (V12): Cyberpunk Rain-Night Engine 9 Rollout",
-          desc: "Wet-asphalt crimson/amber strobe reflections, concentric rain ripples, volumetric headlight cones, maple leaf drifts & Station 9 glow."
+          src: "media/v13_gameplay/anim_01_code3_chase_driving.gif",
+          title: "LIVE MOTION (V13): Cyberpunk Night-Rain Code-3 GTA 3P Chase Driving (56 FPS)",
+          desc: "36-frame smooth loop: Engine 9 screaming north on rain-drenched SE Cesar Chavez Blvd under crimson strobes, cherry blossoms & live turn-by-turn GPS."
         },
         {
-          src: "media/v12_aaa/anim_02_fireground_water_crew.gif",
-          title: "LIVE MOTION (V12): Ballistic 1.75\" Hoseline & Autonomous PF&R Crew",
-          desc: "Gravity-curved pressurized water arc, white steam bursts, FF Brooks hydrant supply, FF Reyes nozzle attack & live tactical radio subtitles."
+          src: "media/v13_gameplay/anim_02_rescue_ppv_ops.gif",
+          title: "LIVE MOTION (V13): Fireman's-Carry Victim Rescue & Spinning PPV Fan Ops",
+          desc: "36-frame smooth loop: Weighted firefighter carry-out past the spinning yellow Honda PPV blower fan directly to the glowing emerald EMS Triage pad."
         },
         {
-          src: "media/v12_aaa/01_hero_fleet_lineup.jpg",
-          title: "V12 Sculpted Hero Fleet — AMR Medic 309, Firefighter, Chief C4 & Engine 9",
-          desc: "47K Ford E-450 AMR Medic 309, 32K PF&R Firefighter w/ slope IK, 42K Ford Super Duty Chief C4 & 71K Engine 9 Q2B chrome livery."
+          src: "media/v13_gameplay/06_direct_3d_pump_panel.jpg",
+          title: "Direct Physical 3D 1500 GPM Pierce Pump Panel — No 2D Menu! (53 FPS)",
+          desc: "Click, drag & scroll real 3D T-handle pull-levers, intake knobs, Quick-125 toggle switch & knurled FRC PumpBoss governor dial with 6 live 3D gauge needles & OLED display."
         },
         {
-          src: "media/v12_aaa/02_cyberpunk_night_rain.jpg",
-          title: "Cyberpunk Portland Night Rain — Wet Strobes & Headlight Cones",
-          desc: "Shimmering wet-street strobe streaks, volumetric Engine 9 beams, rain ripples, cycling Portland commuter & NFPA 1710 dispatch HUD."
+          src: "media/v13_gameplay/02_cyberpunk_night_rain_code3.jpg",
+          title: "Cyberpunk Rain-Night Code-3 Chase Cam — Wet Strobes & Smart Traffic (56 FPS)",
+          desc: "Auto-centering GTA 3P chase camera, speed-sensitive heavy Pierce steering, critically damped suspension, rain puddles & NFPA 1710 objectives."
+        },
+        {
+          src: "media/v13_gameplay/03_primary_search_flir_tic.jpg",
+          title: "Zero-Visibility Primary Search — FLIR K65 TIC Victim ~99°F Signature (51 FPS)",
+          desc: "Low-crawl through active structure fire smoke while the handheld FLIR K65 highlights trapped civilian Silas Boone (~99°F) and concealed attic hot spots."
+        },
+        {
+          src: "media/v13_gameplay/04_victim_carryout_ppv_triage.jpg",
+          title: "Victim Carry-Out, Spinning PPV Blower Fan & Emerald EMS Triage Zone",
+          desc: "Anatomical right-shoulder fireman's carry past the 9.4K-tri Honda/SuperVac PPV smoke-purge fan toward the emerald EMS triage cross beside Engine 9."
+        },
+        {
+          src: "media/v13_gameplay/05_incident_command_orders_2nd_alarm.jpg",
+          title: "Incident Command Radio Orders Wheel — 2nd-Alarm Box & PPB Traffic Officer",
+          desc: "Compact frosted-glass 6-sector command wheel issuing live crew orders & 2nd-alarm reinforcements (Engine 2, Chief C4, AMR & waving PPB Traffic Officer)."
+        },
+        {
+          src: "media/v13_gameplay/07_mvc_holmatro_ppb_stryker.jpg",
+          title: "MVC Extrication — Holmatro Jaws, Articulated AMR Medics & PPB Officer (51 FPS)",
+          desc: "Cordless Holmatro Pentheon spreader on a jammed door alongside articulated navy AMR paramedics tending a strapped Stryker patient & waving PPB officer."
+        },
+        {
+          src: "media/v13_gameplay/01_hero_fleet_560_facades.jpg",
+          title: "V13 Hero Fleet & 560+ M1 Ultra Facades — 4-Wheel Grounded Apparatus",
+          desc: "Four-wheel slope-fitted AMR Medic 309, sculpted PF&R Firefighter with Halligan bar, Chief C4 & Engine 9 framed by 560+ AI-rectified Portland buildings."
+        },
+        {
+          src: "media/v13_gameplay/08_shift_career_station9.jpg",
+          title: "24-Hr PF&R Shift Loop & Persistent Career Progression (45 FPS)",
+          desc: "Saved career ranks, XP bar, NFPA 1710 Gold Turnout & Lifesaver medals, organic auto-dispatch calls, crew role switcher & Station 9 routines."
         },
         {
           src: "media/v12_aaa/03_hawthorne_parallax_windows.jpg",
-          title: "SE Hawthorne Blvd — 3D Parallax Interior Windows & Bagdad Marquee (55 FPS)",
+          title: "SE Hawthorne Blvd — 25K 3D Parallax Interior Windows & Bagdad Marquee",
           desc: "25,272 ray-box 3D parallax interior windows, twilight sky, cherry blossoms, wet-street reflections & 3D road-surface GPS chevrons."
         },
         {
-          src: "media/v12_aaa/04_fireground_ballistic_water.jpg",
-          title: "Fireground Attack — Ballistic Water, Steam Bursts & Autonomous Crew",
-          desc: "Real PSI-scaled parabolic 1.75\" preconnect stream knocking down flames alongside FF Reyes, Chief Vance, bystanders & stray cat."
-        },
-        {
-          src: "media/v12_aaa/05_mvc_holmatro_stryker_amr.jpg",
-          title: "MVC Extrication — Holmatro Jaws of Life, Stryker Stretcher & AMR Medics",
-          desc: "Cordless Holmatro Pentheon spreader prying a jammed wrecked door with sparks beside a yellow Stryker gurney, AMR paramedics & Medic 309."
-        },
-        {
-          src: "media/v12_aaa/06_livedin_interior_crouch.jpg",
-          title: "Lived-In Portland Interior & Thermal Smoke-Layer Crouch",
-          desc: "244 walkable interiors enriched with 2,200+ framed artworks, 2,400 curtains, glowing TVs, lamps & rugs + true 1.08 m low-crawl crouch."
-        },
-        {
-          src: "media/v12_aaa/07_station9_uniform_status_board.jpg",
-          title: "Station 9 Living Bay — 17K Uniform, Turnout Timer Board & Bay R3",
-          desc: "Sculpted Class-B Station Uniform with badge & leather radio sling beneath bay fluorescents, live status whiteboard & Engine 9 Bay R3."
-        },
-        {
-          src: "media/v12_aaa/08_photo_mode_pnw_ground_detail.jpg",
-          title: "F9 Cinematic Photo Mode — PBOT Manholes, Cherry Petals & 412 AI Facades",
-          desc: "Free-camera Photo Mode (WASD dolly, mouse orbit, Q/E tilt, scroll FOV, [P] PNG save) showcasing PNW street micro-detail & 412 AI buildings."
-        },
-        {
-          src: "media/v11_ops/03_engine9_pump_panel_hydrant.jpg",
-          title: "Engine 9 Pierce Enforcer 1500 GPM Pump Panel & Hydrant Ops",
-          desc: "Live 68 PSI hydrant supply, Tank-to-Pump & Steamer intakes, 4 discharge pull-levers, and 0–250 PSI electronic pressure governor."
-        },
-        {
-          src: "media/v11_ops/05_flir_k65_thermal_attic_fire.jpg",
-          title: "Handheld FLIR K65 Thermal Imaging Camera & Attic Fire Scan",
-          desc: "See-through-drywall thermal PiP showing concealed attic fire between cooler 16\"-OC structural rafters with FSX architectural edges."
-        },
-        {
           src: "media/v11_ops/07_boec_cad_dispatch_gps.jpg",
-          title: "Portland BOEC 911 CAD Dispatch Menu (49 Calls) & OSM GPS",
+          title: "Portland BOEC 911 CAD Dispatch Menu (49 Calls) & 51.8 km OSM GPS",
           desc: "Filterable 8-category CAD dispatch board with real SE Portland addresses, agency badges, and 51.8 km Dijkstra street routing."
         },
         {
@@ -1284,9 +1279,9 @@ python3 scripts/build_mobile_web_export.py --export</div>
           desc: "Handcrafted 16.5 m curved timber-and-stone footbridge with pier lanterns, cherry blossom reflections, lily pads, and soft mist."
         },
         {
-          src: "media/v12_aaa/09_aerial_4km_se_portland_tabor.jpg",
-          title: "4 km × 4 km SE Portland & Mt. Tabor Golden-Hour Aerial (48 FPS LOD 2)",
-          desc: "Altitude-adaptive God-mode LOD with lush near mid-detail Douglas firs, exponential aerial perspective haze, and 412+ AI facades.",
+          src: "media/v13_gameplay/09_se_portland_sunset_aerial.jpg",
+          title: "4 km × 4 km SE Portland & Mt. Tabor Golden-Sunset Aerial — 560+ Facades (56 FPS)",
+          desc: "Warm PNW golden-sunset lighting raking across 560+ real Portland facades and 18 BC7 GPU atlases toward Mt. Tabor at 56 FPS.",
           wide: true
         }
       ];

@@ -7,6 +7,9 @@ extends CanvasLayer
 ##   2. GTA-style wheel. Hold LB / L1, hold Tab, or call open_wheel() from a touch button. Aim with the
 ##      right stick, mouse or thumb; release to confirm -> wheel_action_triggered(action_id).
 ##   3. Edge-triggered pad shortcuts -> controller_action(action_id), plus get_gamepad_axes().
+##      D-pad Left sends "command_orders" (V13 Incident Command wheel). Turnouts and high beams, which used
+##      to be there, are on this wheel.
+##   4. external_wheel_open: another wheel is up, so this one stays shut and its shortcuts stay quiet.
 ##
 ## Events used here are marked handled, so a parent's own _input() never sees the same button twice.
 ## Add this node AFTER MobileTouchControls: later siblings get _input() first, and it must see raw touches.
@@ -70,7 +73,7 @@ const PAD_SHORTCUT_BUTTONS: Array = [
 ]
 
 const PLAYSTATION_LABELS := {
-	"X": "□", "Y": "△", "A": "✕", "B": "○", "Hold B": "Hold ○",
+	"X": "□", "Y": "△", "A": "✕", "B": "○", "Hold B": "Hold ○", "Hold LB": "Hold L1",
 	"LB": "L1", "RB": "R1", "LT": "L2", "RT": "R2", "Start": "Options", "Back": "Create",
 }
 
@@ -84,10 +87,10 @@ const COL_DIM := Color(0.68, 0.74, 0.82, 1.0)
 
 ## Keyboard key -> Xbox-style label. PlayStation names are substituted afterwards. Editable at runtime.
 var gamepad_prompts := {
-	"E": "X", "F": "Y", "G": "D-Right", "O": "D-Up", "B": "D-Left", "N": "D-Down",
+	"E": "X", "F": "Y", "G": "D-Right", "O": "D-Up", "B": "Hold LB", "N": "D-Down",
 	"LMB": "RT", "RMB": "LT", "Q": "Hold B", "C": "B", "CTRL": "B", "SPACE": "A", "SHIFT": "L3",
-	"V": "R3", "H": "RB", "L": "D-Up", "K": "D-Left", "J": "L3", "I": "Start", "M": "Back", "TAB": "LB",
-	"Y": "D-Up", "P": "D-Right",
+	"V": "R3", "H": "RB", "L": "D-Up", "K": "Hold LB", "J": "L3", "I": "Start", "M": "Back", "TAB": "LB",
+	"Y": "D-Up", "P": "D-Right", "`": "D-Left", ",": "D-Left",
 	"W": "LS-Up", "S": "LS-Down", "A": "LS-Left", "D": "LS-Right", "RT": "RT", "LT": "LT",
 }
 var touch_prompts := {                   # Names printed on the MobileTouchControls buttons
@@ -100,6 +103,14 @@ var touch_prompts := {                   # Names printed on the MobileTouchContr
 
 var input_mode: InputMode = InputMode.KBM
 var pad_style: PadStyle = PadStyle.XBOX
+
+## Set by IncidentCommandOrders while its wheel is up. Cancels this wheel and blocks it and the shortcuts.
+var external_wheel_open := false:
+	set(v):
+		external_wheel_open = v
+		_pad_down.clear()                # The other wheel takes the releases
+		if v:
+			close_wheel(false)
 
 var _driving := false
 var _near_rig := false
@@ -325,7 +336,7 @@ func _pad_label(xbox_label: String) -> String:
 
 func _input(event: InputEvent) -> void:
 	_track_input_mode(event)
-	if not _shortcuts_enabled:
+	if not _shortcuts_enabled or external_wheel_open:
 		return
 	var used := false
 	if event is InputEventJoypadButton:
@@ -401,7 +412,7 @@ func _shortcut_for(button: JoyButton) -> String:
 		JOY_BUTTON_RIGHT_STICK: return "perspective"
 		JOY_BUTTON_DPAD_UP: return "strobes" if _driving else "tic_toggle"
 		JOY_BUTTON_DPAD_DOWN: return "dispatch"
-		JOY_BUTTON_DPAD_LEFT: return "headlights" if _driving else "turnout_toggle"
+		JOY_BUTTON_DPAD_LEFT: return "command_orders"
 		JOY_BUTTON_DPAD_RIGHT: return "pump_panel" if (_driving or _near_rig) else "bay_door"
 		JOY_BUTTON_START: return "gear_menu"
 		JOY_BUTTON_BACK: return "toggle_radar"
@@ -420,12 +431,13 @@ static func apply_radial_deadzone(v: Vector2, deadzone: float = STICK_DEADZONE) 
 
 
 ## Sticks of the pad used last. Godot axis signs: x+ is right, y+ is down / backwards. steer+ is right.
-## look_vec is zero while the wheel is open, because the right stick is choosing a slice.
+## look_vec is zero while either wheel is open, because the right stick is choosing a slice.
 func get_gamepad_axes() -> Dictionary:
 	var d := _pad_device
 	var move := apply_radial_deadzone(Vector2(Input.get_joy_axis(d, JOY_AXIS_LEFT_X), Input.get_joy_axis(d, JOY_AXIS_LEFT_Y)))
 	var look := Vector2.ZERO
-	if not _open:
+	var wheel_up := _open or external_wheel_open
+	if not wheel_up:
 		look = apply_radial_deadzone(Vector2(Input.get_joy_axis(d, JOY_AXIS_RIGHT_X), Input.get_joy_axis(d, JOY_AXIS_RIGHT_Y)))
 	var rt := clampf(Input.get_joy_axis(d, JOY_AXIS_TRIGGER_RIGHT), 0.0, 1.0)
 	var lt := clampf(Input.get_joy_axis(d, JOY_AXIS_TRIGGER_LEFT), 0.0, 1.0)
@@ -436,7 +448,7 @@ func get_gamepad_axes() -> Dictionary:
 		"brake": lt if lt > TRIGGER_DEADZONE else 0.0,
 		"steer": move.x,
 		"sprint": Input.is_joy_button_pressed(d, JOY_BUTTON_LEFT_STICK),
-		"primary_use": rt > PRIMARY_USE_THRESHOLD and not _open,
+		"primary_use": rt > PRIMARY_USE_THRESHOLD and not wheel_up,
 	}
 
 
@@ -461,7 +473,7 @@ func open_wheel(touch_index: int = -1) -> void:
 
 
 func _open_from(source: WheelSource, touch_index: int = -1) -> void:
-	if _open or not _shortcuts_enabled:
+	if _open or external_wheel_open or not _shortcuts_enabled:
 		return
 	setup()
 	_open = true

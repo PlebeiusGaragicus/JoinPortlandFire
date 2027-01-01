@@ -31,8 +31,8 @@ const STROBE_OFF_POS: Vector3 = Vector3(0.0, -9999.0, 0.0)
 const CHUNK_SIZE: float = 260.0
 
 const MAX_CONES: int = 480
-const CONE_RANGE: float = 145.0             # V13-A5 hard visibility_range_end <= 145 m
-const CONE_CELL: float = 100.0              # Balanced spatial cells: fewer chunks + smooth 20 m fade before 145 m cull
+const CONE_RANGE: float = 95.0              # Smooth shader fade-out distance (75..95 m) before chunk cull
+const CONE_CELL: float = 180.0              # V13-P3 merged spatial cells (~87 chunks vs 234!)
 const CONE_FADE_MARGIN: float = 20.0
 const LAMP_HEAD_Y: float = 8.25
 const LAMP_HEAD_FORWARD: float = 2.36       # Along local -Z of the pole
@@ -712,9 +712,10 @@ func _update_state(force: bool) -> void:
 
 	var on := night >= NIGHT_ON
 	var wet := _effective_wetness()
-	_cones_root.visible = on
-	_pools_root.visible = on or wet > POOL_WET_ON
-	_skyline_glow.visible = on
+	var daytime_dry := (night < 0.02 and wet < 0.05)
+	_cones_root.visible = (not daytime_dry) and on
+	_pools_root.visible = (not daytime_dry) and (on or (wet > POOL_WET_ON and (rain > 0.05 or night >= 0.02)))
+	_skyline_glow.visible = (not daytime_dry) and on
 	_sky_mat.set_shader_parameter(_P_NIGHT_FACTOR, night)
 	if _pools_root.visible:
 		_pool_mat.set_shader_parameter(_P_NIGHT_FACTOR, night)
@@ -851,6 +852,7 @@ func _max_chunk_radius(items: Array, cell: float, shift_z: float) -> float:
 func _build_lamp_cones(lights: Array) -> void:
 	_cones_root = Node3D.new()
 	_cones_root.name = "LampCones"
+	_cones_root.visible = false
 	add_child(_cones_root)
 	_cone_mat.set_shader_parameter("cone_length", CONE_LENGTH)
 	_cone_mat.set_shader_parameter("fade_end_m", CONE_RANGE)
@@ -899,12 +901,13 @@ func _build_lamp_cones(lights: Array) -> void:
 	stats["cones"] = items.size()
 	stats["cones_led"] = led_count
 	stats["cones_sodium"] = items.size() - led_count
-	var cone_reach := clampf(CONE_RANGE - _max_chunk_radius(items, CONE_CELL, 0.0), 82.0, CONE_RANGE - 6.0)
+	var max_r := _max_chunk_radius(items, CONE_CELL, 0.0)
+	var cone_reach := CONE_RANGE
 	_cone_mat.set_shader_parameter(&"fade_start_m", maxf(cone_reach - CONE_FADE_MARGIN, cone_reach * 0.72))
 	_cone_mat.set_shader_parameter(&"fade_end_m", cone_reach)
 	stats["cone_reach_m"] = cone_reach
 	stats["cone_chunks"] = _spawn_chunks("Cones", _cone_mesh(), _cone_mat, items, cone_reach, false, _cones_root,
-			CONE_CELL, 0.0, CONE_RANGE, CONE_FADE_MARGIN)
+			CONE_CELL, 0.0, cone_reach + max_r, CONE_FADE_MARGIN)
 
 
 ## Open truncated cone hanging from y = 0, with exact smooth normals so the Fresnel edge is clean.
@@ -944,6 +947,7 @@ func _array_mesh(verts: PackedVector3Array, normals: PackedVector3Array, indices
 func _build_neon_pools() -> void:
 	_pools_root = Node3D.new()
 	_pools_root.name = "NeonPools"
+	_pools_root.visible = false
 	add_child(_pools_root)
 
 	stats["pools_hawthorne"] = _add_street_pools("hawthorne", HAWTHORNE_POOLS, 1.0)

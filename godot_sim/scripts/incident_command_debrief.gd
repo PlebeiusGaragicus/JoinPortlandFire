@@ -10,16 +10,20 @@ extends CanvasLayer
 ##
 ## Score (100): turnout 15 + travel 25 + tactical objectives 45 + SCBA discipline 15.
 ## Grade: S >= 95, A >= 85, B >= 70, else C. A failed or abandoned incident is always C.
-## The shift career log is static: it outlives this node, but not the game session.
+## The career is static, so it outlives this node, and it is saved to user://career_save.json after every
+## incident. Turnout medals and best_turnout_s only count calls that toned out with Engine 9 in quarters
+## (`from_quarters` in the call dictionary, true when absent).
 
 signal incident_started(call: Dictionary)
 signal action_recorded(action_key: String, label: String)
 signal incident_completed(summary: Dictionary)
 signal debrief_closed()
+signal career_updated(career: Dictionary)
 
 const TURNOUT_FIRE_SEC := 80.0
 const TURNOUT_EMS_SEC := 60.0
 const TRAVEL_SEC := 240.0
+const GOLD_TURNOUT_SEC := 60.0         # shown on every card; the score still uses the 80 s / 60 s limits above
 
 const PTS_TURNOUT := 15.0
 const PTS_TRAVEL := 25.0
@@ -35,8 +39,20 @@ const ACTION_LABELS := {
 	"gas_secured": "Shut off ruptured NW Natural gas main",
 	"patient_assessed": "Assessed & stabilized patient on scene",
 	"bystanders_evacuated": "Cleared civilians from hazard zone",
+	"victim_rescued": "Carried trapped victim out to EMS",
+	"overhaul_complete": "Completed overhaul with no hidden fire left",
+	"ppv_deployed": "Deployed PPV fan & cleared smoke",
+	"extrication_complete": "Freed trapped patient with Jaws of Life",
 }
 const SCBA_KEY := "scba_discipline"
+const VICTIM_KEY := "victim_rescued"
+## Paid on top of the 25 XP every action earns. victim_rescued pays once per victim.
+const BONUS_XP := {"victim_rescued": 150, "overhaul_complete": 75, "ppv_deployed": 50, "extrication_complete": 100}
+
+const MEDAL_TURNOUT := "NFPA 1710 Gold Turnout (<60s)"
+const MEDAL_LIFESAVER := "Lifesaver Medal"
+const MEDAL_OVERHAUL := "Zero-Rekindle Overhaul"
+const MEDAL_JAWS := "Jaws of Life Rescue"
 
 ## Objectives and their share of the tactical score. Each set sums to 100.
 const OBJECTIVES := {
@@ -51,12 +67,17 @@ const FAILED_OUTCOMES: Array[String] = ["FAILED", "LOST", "ABANDONED", "CANCELLE
 const RANKS: Array[Dictionary] = [
 	{"title": "Probationary FF", "xp": 0},
 	{"title": "Firefighter", "xp": 400},
-	{"title": "Engineer", "xp": 1200},
-	{"title": "Captain", "xp": 2500},
-	{"title": "Battalion Chief", "xp": 4500},
+	{"title": "Senior FF", "xp": 1200},
+	{"title": "Apparatus Operator", "xp": 2500},
+	{"title": "Lieutenant", "xp": 4500},
+	{"title": "Captain", "xp": 7000},
+	{"title": "Battalion Chief", "xp": 10000},
 ]
 const GRADE_XP := {"S": 150, "A": 75, "B": 25, "C": 0}
 const LOG_LIMIT := 50
+const RECENT_LIMIT := 10
+const SAVE_VERSION := 1
+const SAVE_MAX_COUNT := 1.0e9          # a hand-edited save cannot overflow the counters
 
 const COL_GOLD := Color(1.0, 0.80, 0.30)
 const COL_EMERALD := Color(0.30, 0.95, 0.61)
@@ -68,6 +89,13 @@ const COL_DIM := Color(0.62, 0.69, 0.79)
 const GRADE_COLORS := {"S": COL_GOLD, "A": COL_EMERALD, "B": COL_BLUE, "C": COL_AMBER}
 
 static var _career: Dictionary = _new_career()
+static var _loaded_path: String = ""
+static var _shift_xp: int = 0          # this game session only
+static var _shift_calls: int = 0
+static var _demo_backup: Dictionary = {}    # the real career while a demo preview is up; empty otherwise
+
+## Set before add_child() to use another file.
+var save_path: String = "user://career_save.json"
 
 var _call: Dictionary = {}
 var _type: String = ""
@@ -79,6 +107,9 @@ var _on_scene_at: float = -1.0
 var _actions: Dictionary = {}          # key -> {"count", "at_sec", "details": Array[String]}
 var _smoke_sec: float = 0.0
 var _smoke_on_air_sec: float = 0.0
+var _victims_this_call: int = 0
+var _rescue_xp_paid: int = 0           # already in the career; complete_incident must not pay it twice
+var _new_medals: Array[String] = []    # first earned on this call
 
 var _open: bool = false
 var _restore_capture: bool = false
@@ -92,6 +123,8 @@ func _init() -> void:
 
 
 func _ready() -> void:
+	if _loaded_path != save_path:
+		load_career()
 	_root = Control.new()
 	_root.set_anchors_preset(Control.PRESET_FULL_RECT)
 	_root.visible = _open
@@ -137,8 +170,16 @@ func start_incident(call: Dictionary) -> void:
 	_actions = {}
 	_smoke_sec = 0.0
 	_smoke_on_air_sec = 0.0
+	_victims_this_call = 0
+	_rescue_xp_paid = 0
+	_new_medals.clear()
 	_active = true
 	incident_started.emit(_call)
+
+
+## Drops the running incident without scoring or logging it. main.gd calls this when the scene is reset.
+func clear_incident() -> void:
+	_active = false
 
 
 ## "fire" | "gas" | "ems" | "mvc". Reads only type fields, never the name: a fire at a gas station
@@ -202,10 +243,47 @@ func record_action(action_key: String, detail := "") -> bool:
 		var seen: Array = _actions[action_key]["details"]
 		if detail != "" and not seen.has(detail):
 			seen.append(detail)
+			if action_key == VICTIM_KEY:
+				_credit_victim()
 		return false
 	_actions[action_key] = {"at_sec": _clock, "details": [detail] if detail != "" else []}
+	if action_key == VICTIM_KEY:
+		_credit_victim()
 	action_recorded.emit(action_key, str(ACTION_LABELS[action_key]))
 	return true
+
+
+## One victim handed to EMS. Every call counts one more victim, so call it once per rescue, not every frame.
+## Works without an active incident too: the rescue and its XP then go straight to the career.
+func record_victim_rescued(victim_name := "") -> void:
+	if not _active:
+		_credit_victim()
+		return
+	var base := victim_name if victim_name != "" else "Victim %d" % (_victims_this_call + 1)
+	var detail := base
+	var seen: Array = _actions[VICTIM_KEY]["details"] if _actions.has(VICTIM_KEY) else []
+	var n := 2
+	while seen.has(detail):
+		detail = "%s #%d" % [base, n]
+		n += 1
+	record_action(VICTIM_KEY, detail)
+
+
+func has_action(action_key: String) -> bool:
+	return _actions.has(action_key)
+
+
+## Count and XP are saved at once, so the rescue survives even if this incident is reset before it is scored.
+func _credit_victim() -> void:
+	var xp := int(BONUS_XP[VICTIM_KEY])
+	_victims_this_call += 1
+	_rescue_xp_paid += xp
+	_career["victims_rescued"] += 1
+	_career["xp"] += xp
+	_shift_xp += xp
+	_award_medal(MEDAL_LIFESAVER)
+	save_career()
+	career_updated.emit(get_career_summary())
 
 
 func tick_health(delta: float, in_smoke: bool, on_air: bool) -> void:
@@ -278,12 +356,18 @@ func complete_incident(outcome := "MITIGATED") -> Dictionary:
 	score = snappedf(score, 0.1)
 	var grade := grade_for_score(score) if success else "C"
 
-	var xp := _actions.size() * 25
+	var bonus := 0
+	for key in BONUS_XP:
+		if _actions.has(key):
+			bonus += int(BONUS_XP[key]) * (_victims_this_call if key == VICTIM_KEY else 1)
+	var xp := _actions.size() * 25 + bonus
 	if success:
 		xp += 100 + roundi(score * 2.0) + int(GRADE_XP[grade])
 
-	var rank_before := _rank_index(int(_career["xp"]))
-	_career["xp"] += xp
+	var rank_before := _rank_index(int(_career["xp"]) - _rescue_xp_paid)
+	_career["xp"] += xp - _rescue_xp_paid
+	_shift_xp += xp - _rescue_xp_paid
+	_shift_calls += 1
 	if success:
 		_career["calls_completed"] += 1
 		_career["grades"][grade] += 1
@@ -295,7 +379,16 @@ func complete_incident(outcome := "MITIGATED") -> Dictionary:
 	if _actions.has("patient_assessed"):
 		patients = maxi(1, (_actions["patient_assessed"]["details"] as Array).size())
 		_career["lives_saved"] += patients
-	if turnout >= 0.0 and (float(_career["fastest_turnout_sec"]) < 0.0 or turnout < float(_career["fastest_turnout_sec"])):
+	var from_quarters := bool(_call.get("from_quarters", true))
+	var gold := from_quarters and turnout >= 0.0 and turnout < GOLD_TURNOUT_SEC
+	if success:
+		if gold:
+			_award_medal(MEDAL_TURNOUT)
+		if _actions.has("overhaul_complete"):
+			_award_medal(MEDAL_OVERHAUL)
+		if _actions.has("extrication_complete"):
+			_award_medal(MEDAL_JAWS)
+	if from_quarters and turnout >= 0.0 and (float(_career["fastest_turnout_sec"]) < 0.0 or turnout < float(_career["fastest_turnout_sec"])):
 		_career["fastest_turnout_sec"] = turnout
 
 	var summary := {
@@ -307,6 +400,11 @@ func complete_incident(outcome := "MITIGATED") -> Dictionary:
 		"grade": grade,
 		"score": score,
 		"xp_earned": xp,
+		"bonus_xp": bonus,
+		"from_quarters": from_quarters,
+		"turnout_gold": gold,
+		"medals_earned": _new_medals.duplicate(),
+		"victims_rescued": _victims_this_call,
 		"total_sec": _clock,
 		"turnout_sec": turnout,
 		"turnout_benchmark_sec": turnout_bench,
@@ -327,12 +425,15 @@ func complete_incident(outcome := "MITIGATED") -> Dictionary:
 	log_arr.append({
 		"title": summary["title"], "address": summary["address"], "incident_type": _type,
 		"outcome": outcome_s, "grade": grade, "score": score, "xp_earned": xp,
+		"turnout_s": turnout, "unix_time": int(Time.get_unix_time_from_system()),
 	})
 	if log_arr.size() > LOG_LIMIT:
 		log_arr.pop_front()
+	save_career()
 
 	_show_debrief(summary)
 	incident_completed.emit(summary)
+	career_updated.emit(get_career_summary())
 	return summary
 
 
@@ -359,7 +460,7 @@ func _display_address() -> String:
 static func _new_career() -> Dictionary:
 	return {
 		"xp": 0, "calls_completed": 0, "calls_failed": 0, "fastest_turnout_sec": -1.0,
-		"fires_knocked_down": 0, "lives_saved": 0,
+		"fires_knocked_down": 0, "lives_saved": 0, "victims_rescued": 0, "medals": [],
 		"grades": {"S": 0, "A": 0, "B": 0, "C": 0}, "log": [],
 	}
 
@@ -391,8 +492,158 @@ func get_shift_summary() -> Dictionary:
 	return out
 
 
+## Erases the whole career, including the saved file's contents.
 func reset_shift() -> void:
 	_career = _new_career()
+	_shift_xp = 0
+	_shift_calls = 0
+	save_career()
+	career_updated.emit(get_career_summary())
+
+
+## Everything the save file holds, plus next_rank, xp_to_next, rank_progress (0..1), shift_xp and shift_calls.
+## best_turnout_s is -1 until a turnout from quarters has been recorded. recent_calls runs oldest to newest.
+func get_career_summary() -> Dictionary:
+	var out := _save_data()
+	var s := get_shift_summary()
+	for key in ["next_rank", "xp_to_next", "rank_progress"]:
+		out[key] = s[key]
+	out["shift_xp"] = _shift_xp
+	out["shift_calls"] = _shift_calls
+	if not _demo_backup.is_empty():
+		out["rank_title"] = "Firefighter I"
+	return out
+
+
+## Shows a made-up mid-career record for screenshots. Memory only: nothing is saved while it is up, and switching it
+## off puts the real career back exactly as it was.
+func set_demo_career_preview(active: bool) -> void:
+	if active == (not _demo_backup.is_empty()):
+		return
+	if active:
+		_demo_backup = {"career": _career, "shift_xp": _shift_xp, "shift_calls": _shift_calls}
+		_career = _new_career()
+		_career.merge({
+			"xp": 680, "calls_completed": 4, "fastest_turnout_sec": 41.0, "fires_knocked_down": 2, "lives_saved": 3,
+			"victims_rescued": 3, "medals": [MEDAL_TURNOUT, MEDAL_LIFESAVER, MEDAL_OVERHAUL],
+			"grades": {"S": 1, "A": 2, "B": 1, "C": 0},
+		}, true)
+		_shift_xp = 680
+		_shift_calls = 4
+	else:
+		_career = _demo_backup["career"]
+		_shift_xp = int(_demo_backup["shift_xp"])
+		_shift_calls = int(_demo_backup["shift_calls"])
+		_demo_backup = {}
+	career_updated.emit(get_career_summary())
+
+
+## XP earned outside an incident, such as the morning rig check. Returns the new career total.
+func add_career_xp(amount: int) -> int:
+	if amount > 0:
+		_career["xp"] += amount
+		_shift_xp += amount
+		save_career()
+		career_updated.emit(get_career_summary())
+	return int(_career["xp"])
+
+
+func _award_medal(medal: String) -> void:
+	var medals: Array = _career["medals"]
+	if not medals.has(medal):
+		medals.append(medal)
+		if _active or not _call.is_empty():
+			_new_medals.append(medal)
+
+
+# =============================================================================
+# CAREER SAVE FILE
+# =============================================================================
+
+func _save_data() -> Dictionary:
+	var log_arr: Array = _career["log"]
+	return {
+		"version": SAVE_VERSION,
+		"total_calls": int(_career["calls_completed"]) + int(_career["calls_failed"]),
+		"total_xp": int(_career["xp"]),
+		"rank_title": str(RANKS[_rank_index(int(_career["xp"]))]["title"]),
+		"victims_rescued": int(_career["victims_rescued"]),
+		"fires_extinguished": int(_career["fires_knocked_down"]),
+		"best_turnout_s": float(_career["fastest_turnout_sec"]),
+		"medals": (_career["medals"] as Array).duplicate(),
+		"recent_calls": log_arr.slice(-RECENT_LIMIT).duplicate(true),
+		"calls_failed": int(_career["calls_failed"]),
+		"lives_saved": int(_career["lives_saved"]),
+		"grades": (_career["grades"] as Dictionary).duplicate(),
+	}
+
+
+## Writes a temporary file first, so a crash mid-write cannot damage the existing save.
+func save_career() -> bool:
+	if not _demo_backup.is_empty():
+		return false                       # a demo preview is up: never write made-up numbers over the real save
+	var tmp := save_path + ".tmp"
+	var f := FileAccess.open(tmp, FileAccess.WRITE)
+	if f == null:
+		push_warning("IncidentCommandDebrief: cannot write %s (%s)" % [tmp, error_string(FileAccess.get_open_error())])
+		return false
+	var ok := f.store_string(JSON.stringify(_save_data(), "\t"))
+	f.close()
+	if not ok or DirAccess.rename_absolute(tmp, save_path) != OK:
+		push_warning("IncidentCommandDebrief: cannot save %s" % save_path)
+		return false
+	return true
+
+
+## Returns false and keeps the career in memory when the file is missing or unreadable. An unreadable file is
+## kept beside the save as *.corrupt, because the next save would otherwise overwrite it.
+func load_career() -> bool:
+	_loaded_path = save_path
+	if not FileAccess.file_exists(save_path):
+		return false
+	var json := JSON.new()
+	if json.parse(FileAccess.get_file_as_string(save_path)) != OK or not (json.data is Dictionary):
+		DirAccess.rename_absolute(save_path, save_path + ".corrupt")
+		return false
+	var d: Dictionary = json.data
+	var c := _new_career()
+	c["xp"] = _count(d, "total_xp")
+	c["calls_failed"] = _count(d, "calls_failed")
+	c["calls_completed"] = maxi(0, _count(d, "total_calls") - int(c["calls_failed"]))
+	c["victims_rescued"] = _count(d, "victims_rescued")
+	c["fires_knocked_down"] = _count(d, "fires_extinguished")
+	c["lives_saved"] = _count(d, "lives_saved")
+	c["fastest_turnout_sec"] = _number(d, "best_turnout_s", -1.0)
+	if d.get("grades") is Dictionary:
+		for g: String in c["grades"]:
+			c["grades"][g] = _count(d["grades"], g)
+	if d.get("medals") is Array:
+		for m in d["medals"]:
+			if m is String and not (c["medals"] as Array).has(m):
+				c["medals"].append(m)
+	if d.get("recent_calls") is Array:
+		for r in (d["recent_calls"] as Array).slice(-RECENT_LIMIT):
+			if r is Dictionary:
+				var grade := str(r.get("grade", "C"))
+				c["log"].append({
+					"title": str(r.get("title", "FMA 09 Incident")), "address": str(r.get("address", "FMA 09, Portland")),
+					"incident_type": str(r.get("incident_type", "fire")), "outcome": str(r.get("outcome", "")),
+					"grade": grade if GRADE_XP.has(grade) else "C", "score": _number(r, "score", 0.0),
+					"xp_earned": _count(r, "xp_earned"), "turnout_s": _number(r, "turnout_s", -1.0),
+					"unix_time": int(_number(r, "unix_time", 0.0)),
+				})
+	_career = c
+	career_updated.emit(get_career_summary())
+	return true
+
+
+static func _number(d: Dictionary, key: String, fallback: float) -> float:
+	var v: Variant = d.get(key)
+	return float(v) if (v is float or v is int) and is_finite(float(v)) else fallback
+
+
+static func _count(d: Dictionary, key: String) -> int:
+	return int(clampf(_number(d, key, 0.0), 0.0, SAVE_MAX_COUNT))
 
 
 # =============================================================================
@@ -485,6 +736,7 @@ func _build_card(s: Dictionary) -> PanelContainer:
 	# Response times
 	_section(vb, "NFPA 1710 RESPONSE TIMES")
 	_time_row(vb, "Turnout", s["turnout_sec"], s["turnout_benchmark_sec"], s["turnout_pass"])
+	_gold_row(vb, s)
 	_time_row(vb, "Travel", s["travel_sec"], s["travel_benchmark_sec"], s["travel_pass"])
 
 	# Checklist
@@ -516,7 +768,7 @@ func _build_card(s: Dictionary) -> PanelContainer:
 
 	# Career
 	var c := get_shift_summary()
-	_section(vb, "STATION 9 SHIFT CAREER LOG")
+	_section(vb, "STATION 9 CAREER & SHIFT XP")
 	var goal := "%d XP" % c["xp"]
 	if c["next_rank"] != "":
 		goal += ", %d to %s" % [c["xp_to_next"], c["next_rank"]]
@@ -524,8 +776,14 @@ func _build_card(s: Dictionary) -> PanelContainer:
 	if s["promoted"]:
 		_text(vb, "PROMOTED TO %s" % str(s["rank"]).to_upper(), 16, COL_GOLD)
 	var fastest := "none yet" if float(c["fastest_turnout_sec"]) < 0.0 else _mmss(c["fastest_turnout_sec"])
-	_text(vb, "+%d XP this call   ·   Calls %d   ·   Fires knocked down %d   ·   Lives saved %d   ·   Fastest turnout %s" % [
-		s["xp_earned"], c["calls_completed"], c["fires_knocked_down"], c["lives_saved"], fastest], 13, COL_TEXT)
+	_text(vb, "+%d XP this call   ·   %d XP this shift   ·   Calls %d   ·   Fires %d   ·   Victims rescued %d   ·   Best turnout %s" % [
+		s["xp_earned"], _shift_xp, int(c["calls_completed"]) + int(c["calls_failed"]), c["fires_knocked_down"],
+		c["victims_rescued"], fastest], 13, COL_TEXT)
+	var earned: Array = s["medals_earned"]
+	if earned.is_empty():
+		_text(vb, "No new medals on this call   ·   %d earned in total" % (c["medals"] as Array).size(), 13, COL_DIM)
+	else:
+		_text(vb, "NEW MEDAL:  " + "   ·   ".join(PackedStringArray(earned)), 15, COL_GOLD).autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 
 	var btn := Button.new()
 	btn.text = "[ENTER / ESC]  RETURN TO QUARTERS"
@@ -547,6 +805,18 @@ func _time_row(parent: Node, label: String, sec: float, bench: float, passed: bo
 	# The bar spans twice the benchmark, so the tick at the middle is the limit.
 	_meter_row(parent, label, sec / (bench * 2.0), 0.5, COL_EMERALD if passed else COL_CRIMSON,
 		"%s / %s  %s" % [_mmss(sec), _mmss(bench), "PASS" if passed else "OVER"])
+
+
+## The 60 s gold mark, which earns the medal but does not change the score.
+func _gold_row(parent: Node, s: Dictionary) -> void:
+	var sec := float(s["turnout_sec"])
+	if sec < 0.0:
+		_meter_row(parent, "60 s gold mark", 0.0, 0.5, COL_DIM, "NOT RECORDED")
+	elif not s["from_quarters"]:
+		_meter_row(parent, "60 s gold mark", 0.0, 0.5, COL_DIM, "NOT IN QUARTERS AT ALARM")
+	else:
+		_meter_row(parent, "60 s gold mark", sec / (GOLD_TURNOUT_SEC * 2.0), 0.5, COL_GOLD if s["turnout_gold"] else COL_DIM,
+			"%.1f s under  GOLD" % (GOLD_TURNOUT_SEC - sec) if s["turnout_gold"] else "%.1f s over" % (sec - GOLD_TURNOUT_SEC))
 
 
 func _meter_row(parent: Node, label: String, frac: float, tick: float, col: Color, value: String) -> void:

@@ -212,11 +212,11 @@ func _build_sun_and_moon() -> void:
 	sun_light.shadow_bias = 0.025
 	sun_light.shadow_normal_bias = 1.05
 	sun_light.directional_shadow_mode = DirectionalLight3D.SHADOW_ORTHOGONAL if OS.has_feature("web") else DirectionalLight3D.SHADOW_PARALLEL_2_SPLITS
-	sun_light.directional_shadow_max_distance = 55.0 if OS.has_feature("web") else 135.0
-	sun_light.directional_shadow_split_1 = 0.08
-	sun_light.directional_shadow_split_2 = 0.24
-	sun_light.directional_shadow_split_3 = 0.55
-	sun_light.directional_shadow_blend_splits = true
+	sun_light.directional_shadow_max_distance = 55.0 if OS.has_feature("web") else 95.0
+	sun_light.directional_shadow_split_1 = 0.16
+	sun_light.directional_shadow_split_2 = 0.35
+	sun_light.directional_shadow_split_3 = 0.65
+	sun_light.directional_shadow_blend_splits = false
 	sun_light.light_angular_distance = 0.65
 	sun_light.sky_mode = DirectionalLight3D.SKY_MODE_LIGHT_AND_SKY
 	add_child(sun_light)
@@ -868,6 +868,7 @@ func apply_all(force: bool = false) -> void:
 	road_wetness = clampf(0.14 + maxf(cloud_cover - 0.35, 0.0) * 0.44 + fog_f * 0.48 + rain_f * 0.86, 0.14, 0.98)
 
 	# 3. Update Dynamic AAA Pacific NW Sky Shader Uniforms
+	var clear_sunset := sunset * (1.0 - overcast_f * 0.65) * (1.0 - rain_f * 0.75)
 	if sky_mat:
 		var moon_dir := moon_light.global_basis.z if moon_light.is_inside_tree() else Vector3(-0.42, 0.67, 0.61)
 		sky_mat.set_shader_parameter("cloud_cover", cloud_cover)
@@ -877,28 +878,29 @@ func apply_all(force: bool = false) -> void:
 		sky_mat.set_shader_parameter("sun_dir_fallback", sun_dir)
 		sky_mat.set_shader_parameter("moon_dir", moon_dir.normalized())
 		sky_mat.set_shader_parameter("moon_phase", get_moon_phase())
-		sky_mat.set_shader_parameter("sky_energy", lerpf(1.08, 0.82, rain_f * 0.45))
+		sky_mat.set_shader_parameter("sky_energy", lerpf(lerpf(1.08, 1.16, clear_sunset), 0.82, rain_f * 0.45))
 
-	# 4. Crisp Sun & Moon Lighting + V13-A5 Tight Daylight Shadow Cascade Budget
+	# 4. Crisp Sun & Moon Lighting + V13-P3 Tight 95 m Daylight Shadow Budget & Rich Amber-Gold Sunset (19.75-20.05h)
 	var _web_compat := OS.has_feature("web")
-	var clear_sun_col := Color(1.0, 0.96, 0.90).lerp(Color(1.0, 0.50, 0.22), sunset * 0.88)
+	var clear_sun_col := Color(1.0, 0.96, 0.90).lerp(Color(1.0, 0.56, 0.22), sunset * 0.92)
 	var sun_col := clear_sun_col.lerp(Color(0.84, 0.88, 0.94), overcast_f * 0.45 * (1.0 - sunset * 0.5))
 	sun_light.light_color = sun_col
 
 	var cloud_atten := clampf(1.0 - pow(maxf(cloud_cover - 0.18, 0.0) / 0.82, 1.35) * 0.72, 0.24, 1.0)
 	var rain_atten := 1.0 - rain_f * 0.36
 	var fog_atten := 1.0 - fog_f * 0.52
-	var raw_sun_energy := 3.15 * daylight * cloud_atten * rain_atten * fog_atten
+	var golden_sun_boost := lerpf(1.0, 1.48, clear_sunset)
+	var raw_sun_energy := 3.15 * daylight * golden_sun_boost * cloud_atten * rain_atten * fog_atten
 	sun_light.light_energy = maxf(0.0, raw_sun_energy) if elev_deg > -1.5 else 0.0
 	sun_light.light_angular_distance = lerpf(0.65, 3.20, clampf(overcast_f * 0.85 + fog_f * 0.45, 0.0, 1.0))
 	sun_light.shadow_enabled = (sun_light.light_energy > 0.14 and elev_deg > 2.0)
 	if not _web_compat and night_factor < 0.5:
 		sun_light.directional_shadow_mode = DirectionalLight3D.SHADOW_PARALLEL_2_SPLITS
-		sun_light.directional_shadow_max_distance = 135.0
-		sun_light.directional_shadow_split_1 = 0.08
-		sun_light.directional_shadow_split_2 = 0.24
-		sun_light.directional_shadow_split_3 = 0.55
-		sun_light.directional_shadow_blend_splits = true
+		sun_light.directional_shadow_max_distance = 95.0
+		sun_light.directional_shadow_split_1 = 0.16
+		sun_light.directional_shadow_split_2 = 0.35
+		sun_light.directional_shadow_split_3 = 0.65
+		sun_light.directional_shadow_blend_splits = false
 
 	_base_moon_energy = night_factor * (0.58 - overcast_f * 0.18)
 
@@ -906,37 +908,38 @@ func apply_all(force: bool = false) -> void:
 	var night_rain_fill_opt := (night_factor > 0.65 and rain_intensity > 0.35)
 	env.ssao_enabled = (not _web_compat) and (not night_rain_fill_opt)
 	env.ssil_enabled = false
-	env.ambient_light_color = Color(0.56, 0.70, 0.90).lerp(Color(0.16, 0.22, 0.36), night_factor)
+	var day_amb_col := Color(0.56, 0.70, 0.90).lerp(Color(0.58, 0.44, 0.54), clear_sunset * 0.52)
+	env.ambient_light_color = day_amb_col.lerp(Color(0.16, 0.22, 0.36), night_factor)
 	env.ambient_light_sky_contribution = lerpf(0.84, 0.90, night_factor)
-	_base_ambient_energy = lerpf(0.86, 0.52, night_factor) * (1.0 - rain_f * 0.14)
+	_base_ambient_energy = lerpf(0.86, 0.52, night_factor) * lerpf(1.0, 0.76, clear_sunset) * (1.0 - rain_f * 0.14)
 	env.tonemap_exposure = lerpf(0.95, 1.22, night_factor)
+	env.adjustment_contrast = lerpf(1.10, 1.16, clear_sunset)
+	env.adjustment_saturation = lerpf(1.12, 1.18, clear_sunset)
 	env.glow_blend_mode = Environment.GLOW_BLEND_MODE_SCREEN if night_factor > 0.30 else Environment.GLOW_BLEND_MODE_SOFTLIGHT
 	env.glow_hdr_threshold = lerpf(1.85, 1.38, night_factor)
 	env.glow_intensity = lerpf(0.35, 0.62, night_factor)
 	env.glow_bloom = lerpf(0.07, 0.14, night_factor) + fog_f * 0.08
 
-	# 6. Atmospheric & Volumetric Fog (off in default daylight for M2 FPS; crisp Metal 4.0 budget in night rain!)
-	var fog_col := Color(0.66, 0.79, 0.94).lerp(Color(0.94, 0.50, 0.28), sunset * 0.78).lerp(Color(0.05, 0.08, 0.16), night_factor)
+	# 6. Atmospheric & Volumetric Fog (off in default daylight & clear golden hour for crisp contrast + M2 FPS!)
+	var fog_col := Color(0.66, 0.79, 0.94).lerp(Color(0.98, 0.56, 0.26), sunset * 0.88).lerp(Color(0.05, 0.08, 0.16), night_factor)
 	if overcast_f > 0.25 or fog_f > 0.25:
 		var gray_fog := Color(0.47, 0.51, 0.56).lerp(Color(0.28, 0.33, 0.42), rain_f * 0.70)
 		fog_col = fog_col.lerp(gray_fog, maxf(overcast_f, fog_f) * (1.0 - night_factor * 0.74))
 	_base_fog_light_color = fog_col
-	env.fog_density = 0.000038 + overcast_f * 0.00018 + rain_f * 0.00052 + fog_f * 0.0042
+	env.fog_density = 0.000038 + clear_sunset * 0.000010 + overcast_f * 0.00018 + rain_f * 0.00052 + fog_f * 0.0042
 
-	var vf_needed := (not _web_compat) and (is_raining or fog_f > 0.45 or night_factor > 0.42 or sunset > 0.22)
+	var vf_needed := (not _web_compat) and (is_raining or fog_f > 0.45 or night_factor > 0.42)
 	env.volumetric_fog_enabled = vf_needed
 	var vf_ramp := maxf(
 		maxf(smoothstep(0.08, 0.35, rain_f), smoothstep(0.45, 0.75, fog_f)),
-		maxf(smoothstep(0.42, 0.72, night_factor), smoothstep(0.22, 0.52, sunset))
+		smoothstep(0.42, 0.72, night_factor)
 	)
-	var vf_target_density := maxf(0.0012 + rain_f * 0.0058 + fog_f * 0.020 + night_factor * 0.0018, sunset * 0.0028)
+	var vf_target_density := 0.0012 + rain_f * 0.0058 + fog_f * 0.020 + night_factor * 0.0018
 	env.volumetric_fog_density = vf_target_density * vf_ramp if vf_needed else 0.0012
-	env.volumetric_fog_anisotropy = clampf(lerpf(0.55, 0.80, maxf(sunset, rain_f * 0.85)), 0.45, 0.84)
+	env.volumetric_fog_anisotropy = clampf(lerpf(0.55, 0.80, rain_f * 0.85), 0.45, 0.84)
 	var vf_alb := fog_col.lerp(Color(0.74, 0.80, 0.88), 0.28)
 	if is_raining and night_factor > 0.20:
 		vf_alb = Color(0.26, 0.36, 0.50)
-	elif sunset > 0.22 and not is_raining:
-		vf_alb = vf_alb.lerp(Color(1.0, 0.72, 0.42), sunset * 0.82)
 	env.volumetric_fog_albedo = vf_alb
 	if night_rain_fill_opt:
 		env.ssr_max_steps = 22

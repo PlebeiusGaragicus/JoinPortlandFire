@@ -74,6 +74,7 @@ const WET_SHIELD: float = 0.85           # share of the heat that soaked materia
 const SURFACE_TICK: float = 0.25
 
 const HOOK_TOOLS: Array[String] = ["pike_pole", "ny_hook"]     # raised into ceilings, pass between studs
+const MIN_BOX: float = 0.05              # no collision box is ever thinner than this on any axis
 const BREACH_TOOLS: Array[String] = ["ny_hook", "pike_pole", "fire_axe", "flathead_axe", "halligan"]
 const NY_HOOK_EXTRA_REACH: float = 0.35
 const AUTO_ACTIVATE_DIST: float = 12.0   # operator to building
@@ -262,7 +263,7 @@ class Assembly:
 	var meshes: Array = []                   # MeshInstance3Ds with geometry removed for this building
 	var outline: Array = []                  # outside walls of the whole building; `walls` may be one compartment
 	var shell_hp: Dictionary = {}            # Vector3i(edge, cell along it, storey) -> integrity of the outside wall
-	var breaches: Array[Dictionary] = []     # {"edge", "s", "w", "y0", "y1"} holes already in the outside walls
+	var breaches: Array[Dictionary] = []     # {"edge", "s", "w", "y0", "y1", "frame"} holes already in the outside walls
 	var mats: Dictionary = {}                # this building's own copies of the scorched board materials
 	var bounds: AABB = AABB()
 	var used_at: int = 0
@@ -1157,10 +1158,15 @@ func _body(parent: Node3D, layer: int, nm: String) -> StaticBody3D:
 	return sb
 
 
+## Every collision box goes through here: a narrow bay or a door head just under the ceiling can work out to nothing or less.
+static func _solid_size(size: Vector3) -> Vector3:
+	return Vector3(maxf(MIN_BOX, size.x), maxf(MIN_BOX, size.y), maxf(MIN_BOX, size.z))
+
+
 func _box_shape(body: PhysicsBody3D, at: Vector3, size: Vector3, b: Basis = Basis.IDENTITY) -> CollisionShape3D:
 	var cs := CollisionShape3D.new()
 	var bx := BoxShape3D.new()
-	bx.size = size
+	bx.size = _solid_size(size)
 	cs.shape = bx
 	cs.transform = Transform3D(b.orthonormalized(), at)
 	body.add_child(cs)
@@ -1453,7 +1459,8 @@ func _build_wall(asm: Assembly, w: Dictionary) -> void:
 	var bw := length / float(n_bays)
 	var stud_h := height - plate * 3.0
 	var stud_y := base + plate + stud_h * 0.5
-	for i in range(n_bays + 1):
+	# A header under a low ceiling is all plates: no room left for cripple studs
+	for i in range(n_bays + 1 if stud_h > MIN_BOX else 0):
 		_add_stud(asm, at.call(clampf(bw * float(i), 0.019, length - 0.019), stud_y, 0.0), front, stud_h, int(w["level"]))
 
 	var rows: Array[Vector2] = [Vector2(base, top)]
@@ -1626,11 +1633,13 @@ func _add_entry_door(asm: Assembly, o: Dictionary) -> void:
 	var floor_y := float(asm.levels[0]["floor"])
 	var width := float(o["width"])
 	var y1 := float(o["y1"])
-	var dw := clampf(width - 0.10, 0.76, 1.06)
+	var dw := minf(clampf(width - 0.10, 0.76, 1.06), width)
 	var at := Vector3(q.x, floor_y, q.y)
 	# Fill whatever the door does not: sidelights become panels, and a panel closes the space above
 	var side := (width - dw) * 0.5
 	for s: float in [-1.0, 1.0]:
+		if side < 0.005:
+			break                                # the door fills a narrow opening by itself
 		var c := at + b.x * (s * (dw * 0.5 + side * 0.5)) + Vector3.UP * (y1 - floor_y) * 0.5
 		_add_box(asm, "trim", c, b, Vector3(side, y1 - floor_y, 0.16))
 		_box_shape(asm.statics, c, Vector3(side, y1 - floor_y, 0.16), b)
@@ -2216,7 +2225,7 @@ func _breach_shell(asm: Assembly, spot: Dictionary, width: float, y0: float, y1:
 		if int(b["edge"]) == int(spot["edge"]) and absf(float(b["s"]) - s) + w * 0.5 <= float(b["w"]) * 0.5 + 0.25 \
 				and float(b["y0"]) < y1 and float(b["y1"]) > y0:
 			return mid                                          # already open here
-	asm.breaches.append({"edge": spot["edge"], "s": s, "w": w, "y0": y0, "y1": y1})
+	asm.breaches.append({"edge": spot["edge"], "s": s, "w": w, "y0": y0, "y1": y1, "frame": frame})
 
 	var hole := AABB(Vector3(-w * 0.5, 0.0, -SHELL_T - 0.24), Vector3(w, h, SHELL_T + 0.24 + 0.36))
 	for shell_name: String in ["InnerWall", "ChunkWall", "InnerGlass", "AIChunk", "AIHero"]:
@@ -2980,6 +2989,35 @@ func is_ceiling_open_at(world_pos: Vector3) -> bool:
 	return false
 
 
+## True when a ceiling tile, wall panel, stud or outside wall within `radius` of the point has been opened up, by tools, fire
+## or a vehicle. Doors and windows do not count: they expose no cavity.
+func is_breached_near(world_pos: Vector3, radius: float = 2.0) -> bool:
+	for a in assemblies:
+		var lp := a.global_transform.affine_inverse() * world_pos
+		for p in _parts_near(a, lp, radius + TILE):         # pieces are filed by their centre
+			if p.opened and p.kind in [Kind.CEILING, Kind.WALL, Kind.STUD] and p.distance(lp) <= radius:
+				return true
+		for h in a.breaches:
+			var q := (h["frame"] as Transform3D).affine_inverse() * lp
+			var hw := float(h["w"]) * 0.5
+			if q.distance_to(q.clamp(Vector3(-hw, 0.0, -SHELL_T), Vector3(hw, float(h["y1"]) - float(h["y0"]), 0.0))) <= radius:
+				return true
+	return false
+
+
+## Entry door of the active building nearest to the point: {"found", "pos": middle of the door, "out": street side}.
+func get_entry_door_near(world_pos: Vector3, radius: float = 40.0) -> Dictionary:
+	var best := {"found": false, "pos": Vector3.ZERO, "out": Vector3.ZERO}
+	for a in assemblies:
+		if a.doors.is_empty():
+			continue
+		var d := a.doors[0].world_pos().distance_to(world_pos)
+		if d < radius:
+			radius = d
+			best = {"found": true, "pos": a.doors[0].world_pos(), "out": a.doors[0].world_normal()}
+	return best
+
+
 ## Geometry of the current building. floor_y, ceiling_y and attic_y are world heights of the ground-floor room;
 ## "levels" lists every storey.
 func get_active_building_bounds() -> Dictionary:
@@ -3088,7 +3126,7 @@ func _spawn_debris(kind: String, at: Vector3, velocity: Vector3, scale_f: float 
 	var cs := b.get_child(0) as CollisionShape3D
 	var mi := b.get_child(1) as MeshInstance3D
 	var size := (spec[0] as Vector3) * s
-	(cs.shape as BoxShape3D).size = Vector3(size.x, maxf(size.y, 0.012), size.z)
+	(cs.shape as BoxShape3D).size = _solid_size(size)
 	cs.disabled = false
 	mi.mesh = _debris_mesh[kind]
 	mi.material_override = _debris_mat.get(kind)

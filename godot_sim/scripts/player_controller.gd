@@ -90,6 +90,7 @@ const STEP_DECAY := 16.0                ## How fast the visual offset left by a 
 const STEP_LAG_MAX := 0.45
 const COYOTE_TIME := 0.12
 const JUMP_BUFFER := 0.10
+const DRIVE_GAP := 0.40                 ## Moves from outside further apart than this are not a walk
 const GROUND_ACCEL := 22.0              ## Exponential velocity response (1/s)
 const GROUND_DECEL := 18.0
 const AIR_CONTROL := 7.5
@@ -223,6 +224,10 @@ var _jump_buf_t: float = 0.0
 var _slide_t: float = 0.0
 var _slide_v0: float = 0.0
 var _slide_dir: Vector3 = Vector3.FORWARD
+var _drive_v: Vector3 = Vector3.ZERO     # Speed at which something else is moving the body (showcase clips, scripted walks)
+var _drive_lag: Vector3 = Vector3.ZERO   # Where it is still drawn, relative to where it was put
+var _drive_t: float = INF                # Since the last such move
+var _drive_every: float = 0.016
 var _turn_v: float = 0.0                # Body yaw velocity (rad/s)
 var _victim_w: float = 0.0
 var _view_yaw: float = 0.0              # Damped view angles; look_yaw / look_pitch stay the exact input
@@ -1029,6 +1034,8 @@ func _process(delta: float) -> void:
 	rotation.y = look_yaw
 
 	# Render between physics ticks so the body and camera glide on high-refresh displays
+	_note_outside_move()
+	_step_drive(delta)
 	if not global_position.is_equal_approx(_pos_cur):             # Moved from outside (teleport, exit rig)
 		if global_position.distance_to(_pos_cur) > 1.5:
 			_cam_snap = true                                      # Teleport: take the new pose at once, do not ease into it
@@ -1037,7 +1044,7 @@ func _process(delta: float) -> void:
 			_pos_cur = global_position
 			_pos_prev = _pos_cur
 	var frac := Engine.get_physics_interpolation_fraction()
-	var offset := _pos_prev.lerp(_pos_cur, frac) - global_position
+	var offset := _pos_prev.lerp(_pos_cur, frac) - global_position + _drive_lag
 	var step_off := _step_nudge_prev.lerp(_step_nudge, frac)
 	step_off.y = lerpf(_step_smooth_prev, _step_smooth_y, frac)
 	var local_off := (offset + step_off).rotated(Vector3.UP, -look_yaw)
@@ -1046,7 +1053,8 @@ func _process(delta: float) -> void:
 	_update_facing(delta)
 	body_mesh.position = local_off
 	body_mesh.rotation = Vector3(0.0, wrapf(_body_yaw - look_yaw, -PI, PI), 0.0)
-	var hspd := Vector2(velocity.x, velocity.z).length()
+	var moving := get_shown_velocity()
+	var hspd := Vector2(moving.x, moving.z).length()
 	var super_goal := 0.0
 	if is_god_mode:
 		super_goal = 1.0 if force_superman_pose else clampf(hspd / 22.0, 0.0, 1.0)
@@ -1054,7 +1062,7 @@ func _process(delta: float) -> void:
 	character.head_yaw = wrapf(look_yaw - _body_yaw, -PI, PI)
 	character.is_spraying = is_spraying_hose
 	character.sliding = is_sliding
-	character.update_animation(delta, velocity.rotated(Vector3.UP, -_body_yaw), _has_footing() and not _pole_sliding, is_crouching,
+	character.update_animation(delta, moving.rotated(Vector3.UP, -_body_yaw), (_has_footing() or _driven_on_ground()) and not _pole_sliding, is_crouching,
 		is_god_mode, _superman_frac, look_pitch, CARRY_PROP if carried_object else _anim_tool_id(equipped_tool_id), is_aiming)
 	_update_carried(delta)
 	_update_camera(delta, offset, step_off, hspd)
@@ -1067,6 +1075,49 @@ func _process(delta: float) -> void:
 		_update_prompt()
 
 
+## Something other than our own movement code put the firefighter here: a cutscene, a showcase clip, a taut hose.
+func _note_outside_move() -> void:
+	var by := global_position - _pos_cur
+	if by.length_squared() < 0.000001:
+		return
+	var flat := Vector3(by.x, 0.0, by.z)
+	if by.length() > 1.5 or Vector2(velocity.x, velocity.z).length() > 0.15:      # A teleport, or a nudge on top of real walking
+		_drive_v = Vector3.ZERO
+		_drive_lag = Vector3.ZERO
+		_drive_t = INF
+		return
+	if flat.length() < 0.002:
+		return
+	# Clips often move the body every few frames only, so time the gap between moves instead of trusting one frame
+	if _drive_t < DRIVE_GAP:
+		var v := flat / maxf(_drive_t, 0.004)
+		_drive_v = v.limit_length(9.0) if _drive_v == Vector3.ZERO else _drive_v.lerp(v.limit_length(9.0), 0.5)
+		_drive_every = maxf(_drive_t, 0.004)
+		_drive_lag = (_drive_lag - by).limit_length(0.8)      # Carry on from where the body was drawn and glide over
+	_drive_t = 0.0
+
+
+func _step_drive(delta: float) -> void:
+	if _drive_t == INF:
+		return
+	_drive_t += delta
+	_drive_lag = _drive_lag.move_toward(Vector3.ZERO, maxf(_drive_v.length(), _drive_lag.length() / maxf(_drive_every, delta)) * delta)
+	if _drive_t > maxf(_drive_every * 2.2, 0.08):                # The moves stopped coming: walk to a halt
+		_drive_v = _drive_v.move_toward(Vector3.ZERO, 14.0 * delta)
+		if _drive_v == Vector3.ZERO and _drive_t > DRIVE_GAP:
+			_drive_t = INF
+
+
+## What the body is seen doing: our own velocity, or the speed it is being moved at from outside.
+func get_shown_velocity() -> Vector3:
+	return velocity if _drive_v == Vector3.ZERO or Vector2(velocity.x, velocity.z).length() > 0.15 else _drive_v
+
+
+## Clips put the feet at terrain height, a hair above or below the collider.
+func _driven_on_ground() -> bool:
+	return _drive_v != Vector3.ZERO and not is_god_mode and not _ray(global_position + Vector3.UP * 0.6, global_position + Vector3.DOWN * 0.45, collision_mask).is_empty()
+
+
 func _reset_interpolation() -> void:
 	_pos_cur = global_position if is_inside_tree() else position
 	_pos_prev = _pos_cur
@@ -1076,6 +1127,9 @@ func _reset_interpolation() -> void:
 	_step_smooth_prev = 0.0
 	_step_nudge = Vector3.ZERO
 	_step_nudge_prev = Vector3.ZERO
+	_drive_v = Vector3.ZERO
+	_drive_lag = Vector3.ZERO
+	_drive_t = INF
 
 
 func _clear_ground_state() -> void:
@@ -1111,14 +1165,15 @@ func _body_forward() -> Vector3:
 
 
 func _update_facing(delta: float) -> void:
-	var hspd := Vector2(velocity.x, velocity.z).length()
+	var moving := get_shown_velocity()
+	var hspd := Vector2(moving.x, moving.z).length()
 	var goal := _body_yaw
 	var rate := 0.0
 	if is_first_person or is_aiming or is_spraying_hose or character.is_tool_action_active():
 		goal = look_yaw
 		rate = 40.0 if is_first_person else 15.0
 	elif hspd > (1.5 if is_god_mode else 0.45):
-		goal = atan2(-velocity.x, -velocity.z)
+		goal = atan2(-moving.x, -moving.z)
 		rate = lerpf(13.0, 7.0, clampf((hspd - 1.5) / 7.0, 0.0, 1.0)) # Quick on the spot, wider arcs at speed
 	elif is_god_mode:
 		goal = look_yaw
@@ -1479,6 +1534,7 @@ func _on_footstep(_is_left: bool, _intensity: float) -> void:
 func _physics_process(delta: float) -> void:
 	if not is_active:
 		return
+	_note_outside_move()
 	_pos_prev = _pos_cur if _pos_cur.distance_to(global_position) < 0.01 else global_position
 	_read_actions(delta)
 	_step_crouch(delta)

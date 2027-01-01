@@ -42,6 +42,13 @@ const BYSTANDER_RING_MAX := 26.0         # Safe outer viewing ring distance (m)
 const EMERGENCY_AUTO_CLEAR_SEC := 90.0   # Auto-expiry safety timer releasing bystanders cleanly
 const SMOKE_WIND_DIR := Vector2(0.74, 0.67)  # Prevailing Portland downwind smoke drift direction
 
+# V13-B4 Code-3 Curb Yielding, Head-Watching & 30+ m Safe Evacuation Perimeter
+const CODE3_WATCH_RADIUS := 28.0         # Pedestrians <= 28 m pause at crosswalks & turn heads to watch Code-3 Engine 9
+const CODE3_SENSE_RADIUS := 32.0         # Fast squared-distance early-out radius
+const CODE3_CROSSWALK_MARGIN := 6.5      # Curb/crosswalk lookahead margin before entering intersection
+const MANUAL_EVAC_MIN_DIST := 34.0       # Safe 30+ m perimeter when firefighter evacuates emergency bystanders
+const TIER_DISTS := [SHADOW_DIST, ANIM_DIST, HIDE_DIST]
+
 const PORTLAND_NAMES := [
 	"Maya", "Liam", "Chloe", "Sam", "Priya", "Owen", "Tessa", "Noah",
 	"Hannah", "Diego", "Claire", "Devon", "Naomi", "Gabe", "Zoe", "Ethan",
@@ -366,6 +373,12 @@ class CityNPC:
 	var evac_is_manual: bool = false
 	var cough_step_done: bool = false
 	var prev_approach_d2: float = INF
+	# V13-B4 Code-3 curb yielding & smooth head-tracking state
+	var code3_yield: bool = false
+	var code3_watch: bool = false
+	var code3_look_yaw: float = 0.0
+	var head_yaw_cur: float = 0.0
+	var head_pitch_cur: float = 0.0
 
 
 class BusStop:
@@ -467,11 +480,19 @@ var _stream_patrols: Array[Dictionary] = []    # {path, dodge, group, bbox, busy
 var _stream_accum: float = 0.0
 var _stream_relocated_total: int = 0
 var _bubble_pool: Array[Dictionary] = []       # [{label, owner, timer, max_time}, ...]
+var _active_bubbles: int = 0
 var _active_emergency_pos: Vector3 = Vector3.INF
 var _emergency_alert_age: float = 999.0
 var _emergency_active: bool = false
 var _emergency_alert_radius: float = BYSTANDER_ALERT_RADIUS
 var _line_counter: int = 0
+# Cached per-tick Engine 9 snapshot for zero-allocation Code-3 pedestrian awareness
+var _e9_valid: bool = false
+var _e9_pos: Vector3 = Vector3.ZERO
+var _e9_fwd: Vector2 = Vector2(0.0, -1.0)
+var _e9_right: Vector2 = Vector2(1.0, 0.0)
+var _e9_speed: float = 0.0
+var _e9_code3: bool = false
 
 
 func spawn_living_npcs(wd: WorldData, e9: Engine9Controller = null, traffic_mgr_ref: TrafficManager = null) -> void:
@@ -714,10 +735,9 @@ func _tinted(base: StandardMaterial3D, col: Color) -> StandardMaterial3D:
 func _set_tier(r: Rig, root: Node3D, d2: float) -> int:
 	## Detail level from squared camera distance, with a few metres of hysteresis at each boundary.
 	var t := 3
-	var slack := 0.0
 	for i in range(3):
-		slack = 4.0 if r.tier <= i and r.tier >= 0 else 0.0
-		var lim: float = [SHADOW_DIST, ANIM_DIST, HIDE_DIST][i] + slack
+		var slack := 4.0 if r.tier <= i and r.tier >= 0 else 0.0
+		var lim: float = TIER_DISTS[i] + slack
 		if d2 < lim * lim:
 			t = i
 			break
@@ -1414,9 +1434,27 @@ func _spawn_crows(row: Array) -> void:
 
 # --- Frame loop -------------------------------------------------------------------------------------------------
 
+func _refresh_engine9_state() -> void:
+	_e9_valid = engine9_ref != null and is_instance_valid(engine9_ref)
+	if not _e9_valid:
+		_e9_code3 = false
+		_e9_speed = 0.0
+		return
+	var xf := engine9_ref.global_transform if engine9_ref.is_inside_tree() else engine9_ref.transform
+	_e9_pos = xf.origin
+	var f2 := Vector2(-xf.basis.z.x, -xf.basis.z.z)
+	_e9_fwd = f2.normalized() if f2.length_squared() > 1e-6 else Vector2(0.0, -1.0)
+	_e9_right = Vector2(-_e9_fwd.y, _e9_fwd.x)
+	_e9_speed = engine9_ref.speed_mps
+	var siren_mode := engine9_ref.siren_audio.siren_mode if engine9_ref.siren_audio != null else 0
+	var horn_on := engine9_ref.siren_audio.air_horn_active if engine9_ref.siren_audio != null else false
+	_e9_code3 = engine9_ref.strobes_on or siren_mode > 0 or horn_on
+
+
 func _physics_process(delta: float) -> void:
 	_tick += 1
 	_time += delta
+	_refresh_engine9_state()
 	_emergency_alert_age = minf(_emergency_alert_age + delta, 999.0)
 	if _emergency_active:
 		if _emergency_alert_age >= EMERGENCY_AUTO_CLEAR_SEC:
@@ -1426,60 +1464,114 @@ func _physics_process(delta: float) -> void:
 	if traffic_ref == null and _tick % 60 == 0:
 		_find_traffic()
 	var cam := get_viewport().get_camera_3d() if is_inside_tree() and get_viewport() != null else null
-	var eye := cam.global_position if cam != null else ((engine9_ref.global_position if engine9_ref.is_inside_tree() else engine9_ref.position) if engine9_ref != null and is_instance_valid(engine9_ref) else Vector3.ZERO)
+	var eye := cam.global_position if cam != null else (_e9_pos if _e9_valid else Vector3.ZERO)
 	if _tick % 4 == 0:
 		_watch_buses(eye)
 	_stream_pedestrian_bubble(delta, eye)
 	_update_speech_bubbles(delta)
+	const SENSE_R2 := CODE3_SENSE_RADIUS * CODE3_SENSE_RADIUS
+	var has_cam := cam != null
 	for i in range(npcs.size()):
 		var n := npcs[i]
 		if n.ride == Ride.ABOARD:
 			continue
-		var tier := 1 if cam == null else _set_tier(n.rig, n.body, n.body.position.distance_squared_to(eye))
-		if n.dog_rig != null and n.dog_rig.tier != tier:
-			_set_tier(n.dog_rig, n.dog, n.body.position.distance_squared_to(eye))
+		var tier := 1
+		var need_tier := has_cam and (n.rig.tier < 0 or ((i + _tick) & 3) == 0)
+		var pos_loaded := false
+		var npos := Vector3.ZERO
+		if has_cam:
+			if need_tier:
+				npos = n.body.position
+				pos_loaded = true
+				var d2_eye := npos.distance_squared_to(eye)
+				tier = _set_tier(n.rig, n.body, d2_eye)
+				if n.dog_rig != null and n.dog_rig.tier != tier:
+					_set_tier(n.dog_rig, n.dog, d2_eye)
+			else:
+				tier = n.rig.tier
+		var near_e9 := false
+		var dx_e9 := 0.0
+		var dz_e9 := 0.0
+		var d2_e9 := INF
+		if _e9_valid and (tier < 2 or n.code3_yield or ((i + _tick) & 3) == 0):
+			if not pos_loaded:
+				npos = n.body.position
+			dx_e9 = npos.x - _e9_pos.x
+			dz_e9 = npos.z - _e9_pos.z
+			d2_e9 = dx_e9 * dx_e9 + dz_e9 * dz_e9
+			near_e9 = d2_e9 <= SENSE_R2
+			if not near_e9 and (n.code3_watch or n.code3_yield):
+				n.code3_watch = false
+				n.code3_yield = false
 		# Nobody can read a gait from afar, so distant characters advance in fewer, longer steps.
-		var every := 1 if (tier < 2 or (n.react_mode != 0 and tier < 3)) else (MID_STRIDE if tier == 2 else FAR_STRIDE)
+		var every := 1 if (tier < 2 or near_e9 or (n.react_mode != 0 and tier < 3)) else (MID_STRIDE if tier == 2 else FAR_STRIDE)
 		if (i + _tick) % every != 0:
 			continue
 		var dt := delta * float(every)
+		if near_e9:
+			_update_code3_pedestrian(n, dx_e9, dz_e9, d2_e9, dt)
+		var moved := true
 		if n.react_mode != 0:
 			_step_npc_reaction(n, dt)
+			moved = not (n.react_mode == 3 and n.cur_speed < 0.01 and absf(wrapf(n.react_yaw - n.yaw, -PI, PI)) < 0.01)
 		elif n.ride == Ride.NONE or n.ride == Ride.STROLL:
 			if every > 2 or (i + _tick) % 6 == 0:
 				_look_around(n)
-			_walk(n, dt)
+			if n.code3_yield:
+				n.paused = true
+				n.cur_speed = move_toward(n.cur_speed, 0.0, 6.5 * dt)
+			if n.cur_speed > 0.001 or not n.paused:
+				_walk(n, dt)
+			else:
+				moved = false
 		else:
 			_ride(n, dt)
 		if n.ride == Ride.ABOARD:
 			continue
-		if not (n.react_mode == 3 and n.cur_speed < 0.01 and absf(wrapf(n.react_yaw - n.yaw, -PI, PI)) < 0.01):
+		if moved:
 			_place(n)
-		if tier < 2:
+		# Full 60 Hz limb posing inside 45 m (or near Code-3 Engine 9); 30 Hz limb posing at 45-110 m.
+		if tier == 0 or (tier == 1 and (near_e9 or ((i + _tick) & 1) == 0)):
 			_pose_person(n)
 	for i in range(cyclists.size()):
 		var c := cyclists[i]
-		var tier := 1 if cam == null else _set_tier(c.rig, c.body, c.body.position.distance_squared_to(eye))
+		var tier := 1
+		if has_cam:
+			if c.rig.tier < 0 or ((i + _tick) & 3) == 0:
+				tier = _set_tier(c.rig, c.body, c.body.position.distance_squared_to(eye))
+			else:
+				tier = c.rig.tier
 		var every := 1 if tier < 2 else (MID_STRIDE if tier == 2 else FAR_STRIDE)
 		if (i + _tick) % every != 0:
 			continue
 		if every > 2 or (i + _tick) % 4 == 0:
 			_scan_road(c, delta * (float(every) if every > 2 else 4.0))
 		_place_cyclist(c, delta * float(every))
-		if tier < 2:
+		if tier == 0 or (tier == 1 and ((i + _tick) & 1) == 0):
 			_pose_cyclist(c)
 	for i in range(cats.size()):
 		var c := cats[i]
-		var tier := 1 if cam == null else _set_tier(c.rig, c.root, c.root.position.distance_squared_to(eye))
+		var tier := 1
+		if has_cam:
+			if c.rig.tier < 0 or ((i + _tick) & 3) == 0:
+				tier = _set_tier(c.rig, c.root, c.root.position.distance_squared_to(eye))
+			else:
+				tier = c.rig.tier
 		if tier == 3 or (tier == 2 and (i + _tick) % MID_STRIDE != 0):
 			continue    # a cat nobody can see may simply pause
 		_step_cat(c, delta * (float(MID_STRIDE) if tier == 2 else 1.0))
-		if tier < 2:
+		if tier == 0 or (tier == 1 and ((i + _tick) & 1) == 0):
 			_pose_cat(c)
-	for c in crows:
-		var tier := 1 if cam == null else _set_tier(c.rig, c.root, c.root.position.distance_squared_to(eye))
+	for i in range(crows.size()):
+		var c := crows[i]
+		var tier := 1
+		if has_cam:
+			if c.rig.tier < 0 or ((i + _tick) & 3) == 0:
+				tier = _set_tier(c.rig, c.root, c.root.position.distance_squared_to(eye))
+			else:
+				tier = c.rig.tier
 		if tier < 2:
-			_step_crow(c, delta, eye if cam != null else Vector3.INF)
+			_step_crow(c, delta, eye if has_cam else Vector3.INF)
 
 
 # --- Walking ----------------------------------------------------------------------------------------------------
@@ -1523,21 +1615,67 @@ func _look_around(n: CityNPC) -> void:
 	n.lat_target = _keep_right(n, passing)
 	if overtaking and not oncoming:
 		n.lat_target = -0.40 * float(n.heading)
-	n.paused = _engine9_in_the_way(n)
-	n.cur_speed = 0.0 if n.paused else move_toward(n.cur_speed, limit, 0.35)
+	n.paused = n.code3_yield or _engine9_in_the_way(n)
+	n.cur_speed = move_toward(n.cur_speed, 0.0, 1.4) if n.paused else move_toward(n.cur_speed, limit, 0.35)
+
+
+func _update_code3_pedestrian(n: CityNPC, dx: float, dz: float, d2_e9: float, dt: float) -> void:
+	## V13-B4: When Engine 9 runs Code 3 (strobes_on or siren > 0) within 28 m, nearby pedestrians
+	## smoothly pause before entering crosswalks/curbs and turn their heads to watch the engine pass!
+	const WATCH_R2 := CODE3_WATCH_RADIUS * CODE3_WATCH_RADIUS
+	var fwd := dx * _e9_fwd.x + dz * _e9_fwd.y
+	var side := absf(dx * _e9_right.x + dz * _e9_right.y)
+	var spd := _e9_speed
+	var hard_bumper := side < 3.6 and fwd < 7.5 and fwd > -6.5
+
+	if not _e9_code3 or d2_e9 > WATCH_R2:
+		n.code3_watch = false
+		n.code3_yield = hard_bumper and absf(spd) > 0.35
+		if n.code3_yield:
+			n.cur_speed = 0.0
+		return
+
+	# Watch Engine 9 pass smoothly with head tracking!
+	n.code3_watch = true
+	var yaw_to_e9 := atan2(dx, dz)
+	n.code3_look_yaw = clampf(wrapf(yaw_to_e9 - n.yaw, -PI, PI), -1.18, 1.18)
+
+	# Swept-path bumper corridor + crosswalk/curb pause before entering intersection!
+	var reach_f := 8.5 + maxf(spd, 0.0) * 2.8
+	var reach_b := 7.2 + maxf(-spd, 0.0) * 2.2
+	var in_corridor := (side < 4.8 and fwd < reach_f and fwd > -reach_b) and (absf(spd) > 0.35 or hard_bumper)
+	var dist_end := (n.s_hi - n.s) if n.heading > 0 else (n.s - n.s_lo)
+	var near_crosswalk := (n.ride == Ride.NONE or n.ride == Ride.STROLL) and dist_end <= CODE3_CROSSWALK_MARGIN
+	if n.ride == Ride.BOARD and n.leg == 0:
+		near_crosswalk = true
+	# Also pause if stepping toward Engine 9's oncoming lane while Engine 9 rolls Code 3
+	var toward_lane := false
+	if absf(spd) > 0.35 and side < 8.5 and fwd > -4.0 and fwd < 26.0 and n.path != null:
+		var wd := n.path.dir_at(n.s) * float(n.heading)
+		toward_lane = (wd.x * (-dx) + wd.y * (-dz)) > 0.25 * sqrt(maxf(d2_e9, 0.01))
+
+	if n.react_mode == 2 and n.evac_is_manual:
+		# Don't freeze a manually evacuating bystander on a safe sidewalk unless directly in front of the bumper
+		n.code3_yield = hard_bumper
+	else:
+		n.code3_yield = hard_bumper or in_corridor or near_crosswalk or toward_lane
+
+	if hard_bumper:
+		n.cur_speed = 0.0
+	elif n.code3_yield and n.react_mode == 0:
+		n.cur_speed = move_toward(n.cur_speed, 0.0, 6.5 * dt)
 
 
 func _engine9_in_the_way(n: CityNPC) -> bool:
-	if engine9_ref == null:
+	if not _e9_valid:
 		return false
-	var e9 := engine9_ref
-	var rel := n.body.global_position - e9.global_position
-	if rel.length_squared() > 40.0 * 40.0:
+	var dx := n.body.position.x - _e9_pos.x
+	var dz := n.body.position.z - _e9_pos.z
+	if dx * dx + dz * dz > 40.0 * 40.0:
 		return false
-	var b := e9.global_transform.basis
-	var fwd := rel.dot(-b.z.normalized())
-	var side := absf(rel.dot(b.x.normalized()))
-	var spd := e9.speed_mps
+	var fwd := dx * _e9_fwd.x + dz * _e9_fwd.y
+	var side := absf(dx * _e9_right.x + dz * _e9_right.y)
+	var spd := _e9_speed
 	if absf(spd) > 0.4:
 		# Rolling: freeze if we stand in, or are about to step into, the ~2.5 s swept path.
 		var reach_f := 6.5 + maxf(spd, 0.0) * 2.5
@@ -1545,10 +1683,12 @@ func _engine9_in_the_way(n: CityNPC) -> bool:
 		return side < 3.6 and fwd < reach_f and fwd > -reach_b
 	# Parked across the sidewalk: turn back instead of walking through the bumper.
 	var d := n.path.dir_at(n.s) * float(n.heading)
-	var probe := rel + Vector3(d.x, 0.0, d.y) * 1.6
-	if absf(probe.dot(-b.z.normalized())) < 5.3 and absf(probe.dot(b.x.normalized())) < 1.9:
-		var away := rel - Vector3(d.x, 0.0, d.y) * 1.6
-		if away.length_squared() > probe.length_squared():
+	var px := dx + d.x * 1.6
+	var pz := dz + d.y * 1.6
+	if absf(px * _e9_fwd.x + pz * _e9_fwd.y) < 5.3 and absf(px * _e9_right.x + pz * _e9_right.y) < 1.9:
+		var ax := dx - d.x * 1.6
+		var az := dz - d.y * 1.6
+		if ax * ax + az * az > px * px + pz * pz:
 			n.heading = -n.heading
 	return false
 
@@ -1576,12 +1716,17 @@ func _dodge_at(path: TrafficManager.LanePath, dodge: PackedFloat32Array, s: floa
 
 
 func _place(n: CityNPC) -> void:
-	var p := n.path.pos_at(n.s)
-	var d := n.path.dir_at(n.s)
+	# Single binary search seg_at(s) reused for pos, dir, and furniture dodge (3x faster than 3 lookups).
+	var lp := n.path
+	var seg := lp.seg_at(n.s)
+	var t := lp._seg_t(seg, n.s)
+	var seg1 := mini(seg + 1, lp.pts.size() - 1)
+	var p := lp.pts[seg].lerp(lp.pts[seg1], t)
+	var d := lp.dirs[seg]
 	var side := n.lat
 	var y := p.y
 	if n.ride == Ride.NONE or n.ride == Ride.STROLL:
-		side += _dodge_at(n.path, n.dodge, n.s)
+		side += lerpf(n.dodge[seg], n.dodge[mini(seg + 1, n.dodge.size() - 1)], t)
 	elif n.stop != null:
 		# Down the curb to road level on the way to the bus, then up its step.
 		y += n.step_up - 0.15 * smoothstep(CURB_EDGE - 0.2, CURB_EDGE + 0.15, n.lat * n.stop.curb)
@@ -1720,11 +1865,17 @@ func _pose_person(n: CityNPC) -> void:
 			_:
 				nod = 0.04
 				glance = sin(t * 0.75) * 0.14
+	if n.code3_watch and n.react_mode != 1:
+		# Smoothly turn head to watch roaring Code-3 Engine 9 pass!
+		glance = n.code3_look_yaw
+		nod = maxf(nod, 0.06)
+	n.head_yaw_cur = move_toward(n.head_yaw_cur, glance, 0.16)
+	n.head_pitch_cur = move_toward(n.head_pitch_cur, nod, 0.12)
 	r.arm_l.rotation = Vector3(arm_l, 0.0, arm_l_z)
 	r.arm_r.rotation = Vector3(arm_r, 0.0, arm_r_z)
 	r.forearm_l.rotation.x = elbow_l
 	r.forearm_r.rotation.x = elbow_r
-	r.head.rotation = Vector3(nod, glance, 0.0)
+	r.head.rotation = Vector3(n.head_pitch_cur, n.head_yaw_cur, 0.0)
 	if n.dog != null:
 		_pose_dog(n, gait, arm_r, elbow_r)
 
@@ -1968,6 +2119,9 @@ func _board(n: CityNPC, dt: float) -> void:
 		return
 	var door := _bus_point(n, n.bus.half_wid + 0.50, BUS_DOOR_FRONT)
 	if n.leg == 0:
+		if n.code3_yield:
+			n.cur_speed = move_toward(n.cur_speed, 0.0, 6.5 * dt)
+			return
 		# Hurry just enough to make it before the doors close, and let the rider in front step in first.
 		var queued := n.ahead != null and n.ahead.ride == Ride.BOARD and n.ahead.bus == n.bus and n.ahead.leg == 0
 		var goal := door + Vector2(n.stop.travel * 0.75, -n.stop.curb * 0.15) if queued else door
@@ -2025,8 +2179,8 @@ func _scan_road(c: CityCyclist, dt: float) -> void:
 			var gap := c.path.wrap_s(o.s - c.s)
 			if gap < 14.0:
 				limit = minf(limit, TrafficManager._speed_for_gap(gap - 1.9, o.cur_speed))
-	if engine9_ref != null:
-		limit = minf(limit, _room_behind(p, f, rt, engine9_ref.global_position, 4.6, 1.3, absf(engine9_ref.speed_mps)))
+	if _e9_valid:
+		limit = minf(limit, _room_behind(p, f, rt, _e9_pos, 4.6, 1.3, absf(_e9_speed)))
 	if traffic_ref != null and c.busy:
 		for v in traffic_ref.vehicles:
 			limit = minf(limit, _room_behind(p, f, rt, v.body.position, v.half_len, v.half_wid, v.cur_speed))
@@ -2310,6 +2464,7 @@ func _show_speech_bubble(n: CityNPC, text: String, duration: float = BUBBLE_DURA
 	chosen["owner"] = n
 	chosen["timer"] = duration
 	chosen["max_time"] = duration
+	_active_bubbles = BUBBLE_POOL_SIZE
 	n.bubble_label = lbl
 	lbl.text = "%s: \"%s\"" % [n.npc_name, text]
 	lbl.modulate = Color(0.98, 0.99, 1.0, 1.0)
@@ -2320,6 +2475,9 @@ func _show_speech_bubble(n: CityNPC, text: String, duration: float = BUBBLE_DURA
 
 
 func _update_speech_bubbles(delta: float) -> void:
+	if _active_bubbles <= 0:
+		return
+	var live := 0
 	for entry: Dictionary in _bubble_pool:
 		var t := float(entry["timer"])
 		if t <= 0.0:
@@ -2335,11 +2493,13 @@ func _update_speech_bubbles(delta: float) -> void:
 				owner.bubble_label = null
 			lbl.visible = false
 			continue
-		var base_p := owner.body.global_position if owner.body.is_inside_tree() else owner.body.position
+		live += 1
+		var base_p := owner.body.position
 		lbl.position = base_p + Vector3(0.0, 2.08 * owner.size, 0.0)
 		var alpha := clampf(t / BUBBLE_FADE_TIME, 0.0, 1.0)
 		lbl.modulate = Color(0.98, 0.99, 1.0, alpha)
 		lbl.outline_modulate = Color(0.05, 0.07, 0.11, 0.96 * alpha)
+	_active_bubbles = live
 
 
 func _step_npc_reaction(n: CityNPC, dt: float) -> void:
@@ -2357,22 +2517,28 @@ func _step_npc_reaction(n: CityNPC, dt: float) -> void:
 			n.wave_timer = maxf(0.0, n.wave_timer - dt)
 			var p := n.path.pos_at(n.s)
 			var d_away := Vector2(p.x - n.evac_from.x, p.z - n.evac_from.z).length()
-			var evac_spd := maxf(n.speed * (1.75 if n.evac_is_manual else 1.48), 2.55 if n.evac_is_manual else 2.15)
-			n.cur_speed = move_toward(n.cur_speed, evac_spd, 6.0 * dt)
+			var evac_spd := clampf(maxf(n.speed * 1.9, 2.95), 2.85, 3.4) if n.evac_is_manual else maxf(n.speed * 1.48, 2.15)
+			if n.code3_yield:
+				n.cur_speed = 0.0
+			else:
+				n.cur_speed = move_toward(n.cur_speed, evac_spd, 7.0 * dt)
 			var want := _travel_yaw(n)
 			var err := wrapf(want - n.yaw, -PI, PI)
-			n.yaw = wrapf(n.yaw + clampf(err, -6.0 * dt, 6.0 * dt), -PI, PI)
-			var stride := n.cur_speed * clampf(cos(err), 0.25, 1.0)
+			n.yaw = wrapf(n.yaw + clampf(err, -6.5 * dt, 6.5 * dt), -PI, PI)
+			var stride := n.cur_speed * clampf(cos(err), 0.30, 1.0)
 			n.s += stride * dt * float(n.heading)
 			n.phase = fposmod(n.phase + stride * dt * PI / (1.15 * n.size), TAU * 64.0)
 			n.lat = move_toward(n.lat, _keep_right(n, false), 0.8 * dt)
 			var at_end := (n.s >= n.s_hi - 0.3 and n.heading > 0) or (n.s <= n.s_lo + 0.3 and n.heading < 0)
 			n.s = clampf(n.s, n.s_lo, n.s_hi)
+			if at_end and n.evac_is_manual and d_away < 30.5:
+				if _transfer_evac_patrol(n, n.evac_from, n.evac_target_dist):
+					at_end = false
 			if d_away >= n.evac_target_dist or n.react_timer <= 0.0 or at_end:
 				n.cur_speed = 0.0
 				n.cough_step_done = true
 				n.react_mode = 3
-				n.react_timer = 9.0 if n.evac_is_manual else maxf(EMERGENCY_AUTO_CLEAR_SEC - _emergency_alert_age, 14.0)
+				n.react_timer = 18.0 if n.evac_is_manual else maxf(EMERGENCY_AUTO_CLEAR_SEC - _emergency_alert_age, 14.0)
 				var cur_p := n.path.pos_at(n.s)
 				var to_em := Vector2(n.evac_from.x - cur_p.x, n.evac_from.z - cur_p.z)
 				if to_em.length_squared() > 0.01:
@@ -2434,6 +2600,81 @@ func _pick_away_heading(n: CityNPC, hazard: Vector3) -> int:
 	var d_fwd := Vector2(p_fwd.x, p_fwd.z).distance_squared_to(h2)
 	var d_bwd := Vector2(p_bwd.x, p_bwd.z).distance_squared_to(h2)
 	return 1 if d_fwd >= d_bwd else -1
+
+
+func _pick_best_evac_heading(n: CityNPC, hazard: Vector3, target_dist: float) -> int:
+	## Picks the sidewalk direction that actually reaches the 30+ m safe perimeter instead of dead-ending at a corner!
+	var h2 := Vector2(hazard.x, hazard.z)
+	var p_hi := n.path.pos_at(n.s_hi)
+	var p_lo := n.path.pos_at(n.s_lo)
+	var max_fwd := Vector2(p_hi.x, p_hi.z).distance_to(h2)
+	var max_bwd := Vector2(p_lo.x, p_lo.z).distance_to(h2)
+	var away := _pick_away_heading(n, hazard)
+	var max_away := max_fwd if away > 0 else max_bwd
+	var max_other := max_bwd if away > 0 else max_fwd
+	if max_away >= target_dist:
+		return away
+	if max_other > max_away + 4.0:
+		return -away
+	return away
+
+
+func _transfer_evac_patrol(n: CityNPC, hazard: Vector3, target_dist: float) -> bool:
+	## If an evacuated bystander reaches the end of a short sidewalk block while still < 30 m from hazard,
+	## smoothly hop onto a nearby continuing sidewalk patrol that leads past the 30+ m perimeter.
+	if _stream_patrols.is_empty():
+		return false
+	var cur := n.path.pos_at(n.s)
+	var c2 := Vector2(cur.x, cur.z)
+	var h2 := Vector2(hazard.x, hazard.z)
+	var best_sp: Dictionary = {}
+	var best_s := 0.0
+	var best_head := 1
+	var best_score := -INF
+	for sp: Dictionary in _stream_patrols:
+		var path: TrafficManager.LanePath = sp["path"]
+		if path == n.path:
+			continue
+		var box: Rect2 = sp["bbox"]
+		if not box.grow(16.0).has_point(c2):
+			continue
+		var near_i := -1
+		var near_d2 := 16.0 * 16.0
+		for i in range(0, path.pts.size(), 2):
+			var d2 := Vector2(path.pts[i].x, path.pts[i].z).distance_squared_to(c2)
+			if d2 < near_d2:
+				near_d2 = d2
+				near_i = i
+		if near_i < 0:
+			continue
+		var s_here := clampf(path.cum[near_i], 0.6, path.length - 0.6)
+		var d_hi := Vector2(path.pos_at(path.length - 0.6).x, path.pos_at(path.length - 0.6).z).distance_to(h2)
+		var d_lo := Vector2(path.pos_at(0.6).x, path.pos_at(0.6).z).distance_to(h2)
+		var reach := maxf(d_hi, d_lo)
+		if reach < target_dist * 0.9:
+			continue
+		var score := reach - sqrt(near_d2) * 1.5
+		if score > best_score:
+			best_score = score
+			best_sp = sp
+			best_s = s_here
+			best_head = 1 if d_hi >= d_lo else -1
+	if best_sp.is_empty():
+		return false
+	if n.others != null:
+		n.others.erase(n)
+	var new_path: TrafficManager.LanePath = best_sp["path"]
+	var new_grp: Array = best_sp["group"]
+	n.path = new_path
+	n.dodge = best_sp["dodge"]
+	n.others = new_grp
+	n.s_lo = 0.6
+	n.s_hi = new_path.length - 0.6
+	n.s = best_s
+	n.heading = best_head
+	if not new_grp.has(n):
+		new_grp.append(n)
+	return true
 
 
 func _pick_toward_heading(n: CityNPC, hazard: Vector3) -> int:
@@ -2596,8 +2837,11 @@ func get_nearest_interactable_npc(player_pos: Vector3, max_dist: float = 3.3) ->
 			best_pos = p
 	if best == null:
 		return {"found": false, "npc_id": -1, "node": null, "pos": Vector3.ZERO, "name": "", "prompt": ""}
-	var near_em := _active_emergency_pos.is_finite() and _emergency_alert_age < 35.0 \
+	var near_em := (_emergency_active or (_active_emergency_pos.is_finite() and _emergency_alert_age < EMERGENCY_AUTO_CLEAR_SEC)) \
+		and _active_emergency_pos.is_finite() \
 		and Vector2(best_pos.x - _active_emergency_pos.x, best_pos.z - _active_emergency_pos.z).length() <= 65.0
+	if not near_em and (best.react_mode >= 2 or best.bystander_act != BystanderAct.NONE):
+		near_em = true
 	var prompt := "[E] Warn / Evacuate %s" % best.npc_name if near_em \
 		else "[E] Talk to %s (%s)" % [best.npc_name, best.persona]
 	return {
@@ -2612,7 +2856,7 @@ func get_nearest_interactable_npc(player_pos: Vector3, max_dist: float = 3.3) ->
 
 func interact_with_npc(player_pos: Vector3, context: Dictionary = {}) -> Dictionary:
 	## GTA-style [E] interaction: turns NPC smoothly toward player, pauses to chat with wave/nod &
-	## Portland context-aware 3D speech bubble, OR triggers brisk 40 m evacuation when near an emergency!
+	## Portland context-aware 3D speech bubble, OR triggers brisk 30+ m evacuation jog when near an emergency!
 	var max_dist := float(context.get("max_dist", 3.6))
 	var info := get_nearest_interactable_npc(player_pos, max_dist)
 	if not bool(info.get("found", false)):
@@ -2625,29 +2869,41 @@ func interact_with_npc(player_pos: Vector3, context: Dictionary = {}) -> Diction
 
 	var em_active := bool(context.get("emergency_active", false))
 	var em_pos: Vector3 = context.get("emergency_pos", Vector3.INF) if context.has("emergency_pos") else _active_emergency_pos
-	if not em_active and _active_emergency_pos.is_finite() and _emergency_alert_age < 35.0:
+	if not em_active and _active_emergency_pos.is_finite() and (_emergency_active or _emergency_alert_age < EMERGENCY_AUTO_CLEAR_SEC):
 		em_active = true
 		em_pos = _active_emergency_pos
+	if not em_active and (n.react_mode >= 2 or n.bystander_act != BystanderAct.NONE):
+		em_active = true
+		em_pos = n.evac_from if n.evac_from.is_finite() else player_pos
 	var call_type := str(context.get("call_type", "")).to_lower()
 	var equipped_tool := str(context.get("equipped_tool", "")).to_lower()
 
-	var should_evac := em_active and em_pos.is_finite() \
-		and Vector2(npos.x - em_pos.x, npos.z - em_pos.z).length() <= 65.0
+	var cur_d := Vector2(npos.x - em_pos.x, npos.z - em_pos.z).length() if em_pos.is_finite() else INF
+	var should_evac := em_active and em_pos.is_finite() and cur_d <= 65.0
 
 	if should_evac:
 		_active_emergency_pos = em_pos
 		_emergency_alert_age = 0.0
 		_emergency_active = true
+		# Release bus-stop wait slot cleanly so an evacuated commuter jogs away instead of snapping back!
+		if n.ride == Ride.WAIT and n.stop != null:
+			if n.slot >= 0 and n.slot < n.stop.slots.size() and n.stop.slots[n.slot] == n:
+				n.stop.slots[n.slot] = null
+			n.slot = -1
+			n.ride = Ride.STROLL
+			if not n.stop.group.has(n):
+				n.stop.group.append(n)
 		n.react_mode = 2
 		n.evac_from = em_pos
 		n.evac_is_manual = true
 		n.bystander_act = BystanderAct.NONE
 		_set_bystander_phone_visible(n, false)
-		n.evac_target_dist = 40.0
-		n.react_timer = 15.0
+		n.evac_target_dist = clampf(maxf(MANUAL_EVAC_MIN_DIST, cur_d + 16.0), MANUAL_EVAC_MIN_DIST, 48.0)
+		n.react_timer = 18.0
 		n.talk_timer = 0.0
 		n.wave_timer = 0.8
-		n.heading = _pick_away_heading(n, em_pos)
+		n.paused = false
+		n.heading = _pick_best_evac_heading(n, em_pos, n.evac_target_dist)
 		var line := _pick_evac_dialogue(n, call_type)
 		_show_speech_bubble(n, line, BUBBLE_DURATION)
 		return {"did": "evacuated", "npc_name": n.npc_name, "line": line, "node": n.body}

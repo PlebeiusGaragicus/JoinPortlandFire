@@ -88,6 +88,9 @@ var _wav_hydraulic_spread: AudioStreamWAV
 var _wav_ecg_beep: AudioStreamWAV
 var _wav_trimet_air_brake: AudioStreamWAV
 var _wav_shutter_click: AudioStreamWAV
+var _wav_objective_chime: AudioStreamWAV
+var _wav_radio_order_ack: AudioStreamWAV
+var _wav_ppv_fan: AudioStreamWAV
 
 # Live state fed every frame by main.gd
 var engine_rpm_norm: float = 0.0        # 0.0 idle .. 1.0 full throttle
@@ -100,6 +103,8 @@ var weather_rain: float = 0.0           # 0.0 clear .. 1.0 heavy PNW rain
 var rain_canopy_mix: float = 0.0        # 0.0 concrete/asphalt .. 1.0 park tree canopy
 var rain_surface_mode: String = "auto"  # "auto" | "cab" | "concrete" | "canopy"
 var fire_audio_level: float = 0.0       # live smoothed structure fire crackle & roar level
+var ppv_audio_level: float = 0.0        # live smoothed Honda 4-stroke PPV blower level
+var haptic_enabled: bool = true         # cross-platform gamepad rumble master switch
 var last_ecg_bpm: float = 0.0
 var superman_speed_norm: float = 0.0    # 0.0 .. 1.0 aerodynamic flight wind rush
 var ambient_traffic_gain: float = 0.25
@@ -130,6 +135,12 @@ var _vibralert_player: AudioStreamPlayer
 var _breath_player: AudioStreamPlayer
 var _pump_player: AudioStreamPlayer
 var _water_player: AudioStreamPlayer
+var _ppv_player: AudioStreamPlayer
+
+var _ppv_active: bool = false
+var _ppv_dist_m: float = 999.0
+var _ppv_target: float = 0.0
+var _ppv_gain: float = 0.0
 
 var scba_breaths_per_min: float = 0.0    # live cadence; 0 when off air
 var _scba_on: bool = false
@@ -227,8 +238,12 @@ func _setup_players() -> void:
 	for i in range(12):
 		var sp := AudioStreamPlayer.new()
 		sp.name = "SFX_Pool_%d" % i
+		sp.playback_type = AudioServer.PLAYBACK_TYPE_STREAM
 		add_child(sp)
 		_sfx_players.append(sp)
+
+	_ppv_player = _add_loop_player("PPV_Fan_Blower_Loop", _wav_ppv_fan, "Master")
+	_ppv_player.playback_type = AudioServer.PLAYBACK_TYPE_STREAM
 
 
 func _setup_engine_players() -> void:
@@ -512,6 +527,12 @@ func _bake_all_sfx_wavs() -> void:
 	_wav_trimet_air_brake = _bake_trimet_air_brake_wav(rng)
 	# 12. V12 Photo Mode DSLR Mechanical Focal-Plane Shutter Click (95ms)
 	_wav_shutter_click = _bake_shutter_click_wav(rng)
+	# 13. V13-B5 Warm Two-Tone Tactical Objective Completion Chime (460ms, peak <= 0.80)
+	_wav_objective_chime = _bake_objective_chime_wav()
+	# 14. V13-B5 Motorola Push-To-Talk Radio Order Ack Chirp (240ms, peak <= 0.80)
+	_wav_radio_order_ack = _bake_radio_order_ack_wav(rng)
+	# 15. V13-B5 Seamless Honda 4-Stroke PPV Blower Hum + Rushing Air Loop (1.60s, peak <= 0.80)
+	_wav_ppv_fan = _bake_ppv_fan_loop_wav(rng)
 
 
 func _normalize_samples(samples: PackedFloat32Array, target_peak: float) -> PackedFloat32Array:
@@ -649,6 +670,141 @@ func _bake_shutter_click_wav(rng: RandomNumberGenerator) -> AudioStreamWAV:
 	return _make_wav(_normalize_samples(s, 0.78))
 
 
+func _bake_objective_chime_wav() -> AudioStreamWAV:
+	## Crisp warm two-tone completion chime (E5 -> B5 perfect fifth) strictly peak-limited <= 0.80.
+	var dur := 0.46
+	var n := int(SR_SFX * dur)
+	var s := PackedFloat32Array()
+	s.resize(n)
+	for i in range(n):
+		var t := float(i) / float(SR_SFX)
+		var out := 0.0
+		# Tone 1: E5 (659.25 Hz) warm fundamental + soft chime harmonics
+		if t < 0.30:
+			var a1 := 0.5 - 0.5 * cos(PI * clampf(t / 0.006, 0.0, 1.0))
+			var e1 := a1 * exp(-t * 10.5)
+			out += (sin(TAU * 659.25 * t) * 0.74 + sin(TAU * 1318.5 * t) * 0.20 + sin(TAU * 1977.75 * t) * 0.07) * e1
+		# Tone 2: B5 (987.77 Hz) bright crisp resolution chime
+		if t >= 0.11:
+			var t2 := t - 0.11
+			var a2 := 0.5 - 0.5 * cos(PI * clampf(t2 / 0.005, 0.0, 1.0))
+			var rel2 := clampf((dur - t) / 0.035, 0.0, 1.0)
+			var e2 := a2 * exp(-t2 * 7.2) * rel2
+			out += (sin(TAU * 987.77 * t2) * 0.78 + sin(TAU * 1975.54 * t2) * 0.18 + sin(TAU * 2963.31 * t2) * 0.06) * e2
+		s[i] = out
+	return _make_wav(_normalize_samples(s, 0.78))
+
+
+func _bake_radio_order_ack_wav(rng: RandomNumberGenerator) -> AudioStreamWAV:
+	## Tactile Motorola APX P25 push-to-talk talk-permit triple chirp + brief squelch tail (peak <= 0.80).
+	var dur := 0.24
+	var n := int(SR_SFX * dur)
+	var s := PackedFloat32Array()
+	s.resize(n)
+	var bp_hi := 0.0
+	var bp_lo := 0.0
+	# Three tight crisp 28 ms talk-permit pips (Motorola cadence)
+	var pulses := [[0.004, 910.0], [0.050, 910.0], [0.096, 1365.0]]
+	for i in range(n):
+		var t := float(i) / float(SR_SFX)
+		var wn := rng.randf_range(-1.0, 1.0)
+		bp_hi += (wn - bp_hi) * 0.62
+		bp_lo += (bp_hi - bp_lo) * 0.18
+		var squelch := bp_hi - bp_lo
+		var out := 0.0
+		for p in pulses:
+			var t0: float = p[0]
+			var hz: float = p[1]
+			var dt_p := t - t0
+			if dt_p >= 0.0 and dt_p < 0.028:
+				var attack := clampf(dt_p / 0.0025, 0.0, 1.0)
+				var release := clampf((0.028 - dt_p) / 0.003, 0.0, 1.0)
+				var env := minf(attack, release)
+				out += (sin(TAU * hz * dt_p) * 0.82 + sin(TAU * hz * 2.0 * dt_p) * 0.14 + sin(TAU * hz * 3.0 * dt_p) * 0.06) * env
+		# Subtle mechanical PTT micro-click at onset + short VHF carrier squelch tail
+		if t < 0.010:
+			out += squelch * exp(-t * 280.0) * 0.45
+		elif t >= 0.132 and t < 0.185:
+			var st := t - 0.132
+			out += squelch * minf(1.0, st / 0.005) * exp(-st * 48.0) * 0.22
+		s[i] = out
+	return _make_wav(_normalize_samples(s, 0.78))
+
+
+func _bake_ppv_fan_loop_wav(rng: RandomNumberGenerator) -> AudioStreamWAV:
+	## Seamless 1.60 s Honda 4-stroke PPV blower engine hum + shroud impeller + rushing air layer (peak <= 0.78).
+	var dur := 1.60
+	var n := int(round(float(SR_SFX) * dur))
+	var xfade := int(round(float(SR_SFX) * 0.24))
+	var total_n := n + xfade
+	var air := PackedFloat32Array()
+	air.resize(total_n)
+	var hi1 := 0.0
+	var hi2 := 0.0
+	var lo1 := 0.0
+	var lo2 := 0.0
+	var lo_rush := 0.0
+	for i in range(total_n):
+		var wn := rng.randf_range(-1.0, 1.0)
+		# Mid-high rushing shroud airflow (300..3600 Hz)
+		hi1 += (wn - hi1) * 0.56
+		hi2 += (hi1 - hi2) * 0.56
+		lo1 += (hi2 - lo1) * 0.08
+		var mid_air := hi2 - lo1
+		lo2 += (mid_air - lo2) * 0.08
+		# Low turbulent jet body
+		lo_rush += (wn - lo_rush) * 0.09
+		air[i] = (mid_air - lo2) * 1.35 + lo_rush * 0.65
+	# Cross-fold airflow noise tail into head for a 100% seamless loop
+	for i in range(xfade):
+		var a := (float(i) + 0.5) / float(xfade) * PI * 0.5
+		air[i] = air[i] * sin(a) + air[n + i] * cos(a)
+
+	# Exact integer harmonic frequencies of 1 / 1.60 s = 0.625 Hz for zero-seam periodic engine + impeller hum
+	var f0 := float(SR_SFX) / float(n)
+	var s := PackedFloat32Array()
+	s.resize(n)
+	for i in range(n):
+		var ph := TAU * f0 * float(i) / float(SR_SFX)
+		# Honda 4-stroke ~3300 RPM: firing 27.5 Hz (44*f0), crank 55 Hz (88*f0), exhaust overtones
+		var eng := sin(ph * 44.0) * 0.42 + sin(ph * 88.0 + 0.4) * 0.34 + sin(ph * 132.0 + 1.1) * 0.22 + sin(ph * 176.0 + 1.9) * 0.14 + sin(ph * 264.0 + 0.7) * 0.08
+		# 7-blade shroud impeller pass tone (~385 Hz = 616*f0) + soft 2nd harmonic
+		var blade := sin(ph * 616.0 + 0.3) * 0.12 + sin(ph * 1232.0 + 1.2) * 0.04
+		var flutter := 0.90 + 0.10 * sin(ph * 44.0)
+		s[i] = eng * 0.52 + blade + air[i] * 0.62 * flutter
+
+	# Remove DC offset and normalize strictly <= 0.78 without edge fade (looped seamlessly!)
+	var mean := 0.0
+	for v in s:
+		mean += v
+	mean /= float(n)
+	var top := 0.00001
+	for i in range(n):
+		s[i] -= mean
+		top = maxf(top, absf(s[i]))
+	var scale := clampf(0.76 / top, 0.0, 8.0)
+	for i in range(n):
+		s[i] = clampf(s[i] * scale, -0.82, 0.82)
+	var wav := _make_wav(s)
+	_make_loop(wav, 0.0)
+	return wav
+
+
+static func get_wav_peak(wav: AudioStreamWAV) -> float:
+	if wav == null or wav.data.is_empty():
+		return 0.0
+	if wav.format == AudioStreamWAV.FORMAT_16_BITS:
+		var d := wav.data
+		var n := d.size() / 2
+		var peak := 0.0
+		for i in range(n):
+			var v := absf(float(d.decode_s16(i * 2)) / 32768.0)
+			if v > peak:
+				peak = v
+		return peak
+	return 0.0
+
+
 func _play_sfx(wav: AudioStreamWAV, vol_db: float = -8.0, pitch: float = 1.0) -> void:
 	if wav == null or _sfx_players.is_empty():
 		return
@@ -711,6 +867,43 @@ func play_trimet_air_brake() -> void:
 func play_shutter_click() -> void:
 	## Crisp DSLR mechanical shutter click for Photo Mode.
 	_play_sfx(_wav_shutter_click, -7.5, randf_range(0.98, 1.02))
+
+func play_objective_chime() -> void:
+	## Crisp warm two-tone tactical objective completion chime.
+	_play_sfx(_wav_objective_chime, -7.0, 1.0)
+
+func play_radio_order_ack() -> void:
+	## Tactile Motorola push-to-talk radio order acknowledgement chirp.
+	_play_sfx(_wav_radio_order_ack, -7.5, randf_range(0.99, 1.01))
+
+func set_ppv_fan_audio(active: bool, dist_m: float) -> void:
+	## Continuous Honda 4-stroke PPV blower hum + rushing air layer attenuated smoothly by distance.
+	if not is_finite(dist_m):
+		return
+	_ppv_active = active
+	_ppv_dist_m = maxf(0.0, dist_m)
+	if not active:
+		_ppv_target = 0.0
+		return
+	var near := pow(clampf(1.0 - maxf(0.0, _ppv_dist_m - 1.5) / 36.5, 0.0, 1.0), 1.55)
+	_ppv_target = near * (0.55 if engine_inside_cab else 1.0)
+
+func trigger_haptic(weak: float, strong: float, duration_s: float = 0.14) -> void:
+	## Cross-platform gamepad haptic feedback; safe no-op when no joypad is connected.
+	if not haptic_enabled:
+		return
+	if not is_finite(weak) or not is_finite(strong) or not is_finite(duration_s):
+		return
+	var w := clampf(weak, 0.0, 1.0)
+	var s := clampf(strong, 0.0, 1.0)
+	var d := clampf(duration_s, 0.01, 2.5)
+	if w <= 0.001 and s <= 0.001:
+		return
+	var pads := Input.get_connected_joypads()
+	if pads.is_empty():
+		return
+	for pad_id in pads:
+		Input.start_joy_vibration(pad_id, w, s, d)
 
 func trigger_thunder(intensity: float = 0.85) -> void:
 	if not is_finite(intensity):
@@ -836,11 +1029,31 @@ func _update_drivetrain(speed: float, throttle: float, driven: bool, dt: float) 
 
 
 func _process(delta: float) -> void:
+	var dt := minf(delta, 0.1)
 	_foley_ready(false)
 	_update_engine_audio(delta)
 	_update_custom_siren(delta)
-	_update_foley_loops(minf(delta, 0.1))
+	_update_ppv_audio(dt)
+	_update_foley_loops(dt)
 	_fill_ambience_stream(delta)
+
+
+func _update_ppv_audio(dt: float) -> void:
+	if _ppv_player == null:
+		return
+	if _ppv_active:
+		var near := pow(clampf(1.0 - maxf(0.0, _ppv_dist_m - 1.5) / 36.5, 0.0, 1.0), 1.55)
+		_ppv_target = near * (0.55 if engine_inside_cab else 1.0)
+	else:
+		_ppv_target = 0.0
+	var rate := 5.5 if _ppv_target > _ppv_gain else 4.0
+	_ppv_gain = lerpf(_ppv_gain, _ppv_target, 1.0 - exp(-dt * rate))
+	if _ppv_gain < 0.0005 and _ppv_target <= 0.0:
+		_ppv_gain = 0.0
+	ppv_audio_level = _ppv_gain
+	var spool := clampf(_ppv_gain / maxf(_ppv_target, 0.05), 0.0, 1.0) if _ppv_active else clampf(_ppv_gain * 1.4, 0.0, 1.0)
+	var pitch := lerpf(0.82, 1.02, spool)
+	_drive_loop(_ppv_player, _ppv_gain, -9.5, pitch)
 
 
 func _update_engine_audio(delta: float) -> void:

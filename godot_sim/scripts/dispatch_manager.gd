@@ -14,8 +14,13 @@ extends Node3D
 signal call_activated(call: Dictionary)
 signal callout_cleared()
 signal scene_interaction(result: Dictionary)
+signal auto_dispatch_changed(enabled: bool)
+signal turnout_completed(seconds: float)
 
 const STATION_EXIT := Vector3(-22.2, 48.7, -4.55)
+## Station 9 and its apron, x/z. Bay 1's door is at x = -17.5 and the 39th Ave curb at about x = -29.
+const QUARTERS := Rect2(-30.5, -16.0, 38.5, 32.0)
+const FMA09_BOUNDS := Rect2(-2300.0, -2600.0, 4500.0, 4300.0)   # covers every street in STREETS
 const RESPONSE_MPS := 13.5                # average emergency travel speed
 const TURNOUT_MIN := 0.25
 const ARRIVE_RADIUS_M := 48.0
@@ -51,7 +56,7 @@ const CALL_TYPES := {
 
 ## Incident points sit on the street side of the verified footprint, at the curb lane, or at the patient.
 const CATALOG := [
-	{"id": "sf_1713_39th", "call_type": "structure_fire", "address": "1713 SE 39th Ave", "x": -53.5, "z": 6.3, "notes": "Smoke showing from the first floor, caller is across the street. All occupants reported out."},
+	{"id": "sf_1713_39th", "call_type": "structure_fire", "address": "1713 SE 39th Ave", "x": -53.5, "z": 6.3, "notes": "Caller is across the street. Heavy smoke showing — possible trapped occupants reported inside."},
 	{"id": "sf_1734_39th", "call_type": "structure_fire", "address": "1734 SE 39th Ave", "x": -14.8, "z": 39.5, "notes": "Kitchen fire extending to the second floor. One resident accounted for."},
 	{"id": "sf_1800_39th", "call_type": "structure_fire", "address": "1800 SE 39th Ave", "x": -13.2, "z": 54.7, "notes": "Flames from a rear bedroom window, possible attic extension."},
 	{"id": "sf_3930_salmon", "call_type": "structure_fire", "address": "3930 SE Salmon St", "x": 5.8, "z": -393.0, "notes": "Basement fire, heavy smoke at the eaves. Exposure on the Bravo side."},
@@ -176,8 +181,8 @@ const PATIENTS := {
 
 ## [callout bubble, size-up info] for each bystander, in spawn order.
 const BYSTANDER_LINES := {
-	"structure_fire": [["Fire in the back room!", "It started in the back room, I saw flames at the rear window."], ["Everyone got out!", "The family is across the street. I counted all of them out."], ["Smoke's coming from the attic!", "The smoke at the roofline turned darker a minute ago."]],
-	"commercial_fire": [["Fire in the back room!", "It's in the back, past the kitchen. The rear door is propped open."], ["Staff are all out!", "The manager did a head count. Nobody is left inside."], ["It's spreading fast!", "Smoke is pushing out above the front windows now."]],
+	"structure_fire": [["Fire in the back room!", "It started in the back room, I saw flames at the rear window."], ["I don't see everybody!", "Some of the family is across the street, but I can't account for everyone."], ["Smoke's coming from the attic!", "The smoke at the roofline turned darker a minute ago."]],
+	"commercial_fire": [["Fire in the back room!", "It's in the back, past the kitchen. The rear door is propped open."], ["Somebody's still in there!", "The manager did a head count and came up short."], ["It's spreading fast!", "Smoke is pushing out above the front windows now."]],
 	"car_fire": [["The engine's on fire!", "The driver got out. It started under the hood."], ["Get back from the car!", "I heard a couple of pops, maybe the tires."], ["Nobody's inside!", "I looked before it got bad. The car is empty."]],
 	"car_into_building": [["Car went right into the storefront!", "It jumped the curb and never braked."], ["The driver's hurt!", "The driver climbed out and went down on the sidewalk."], ["Careful, the wall moved!", "That front wall shifted when the car hit. I smell fluids, not gas."]],
 	"mvc": [["They got hit hard!", "The second car never slowed down. Airbags went off in both."], ["Over here! They need help!", "One person is hurt. The other driver says they're fine."], ["Watch the glass!", "There's glass and coolant all over that lane."]],
@@ -251,10 +256,18 @@ var ribbon_enabled: bool = true:
 		ribbon_enabled = v
 		if not v:
 			_free_route_ribbon()
+## Live shift: tones out a random call after a quiet spell. Off by default; manual dispatch always works.
+var auto_dispatch_enabled: bool = false
+var auto_dispatch_interval_range := Vector2(75.0, 135.0)   # seconds between calls
+## The rig whose departure ends turnout time. Without one, the tracked actor is used.
+var turnout_unit: Node3D
 var reroute_count: int = 0
 var graph_build_ms: float = 0.0
 var last_route_ms: float = 0.0
 
+var _auto_left: float = -1.0             # < 0: pick a new interval on the next idle tick
+var _turnout_s: float = 0.0
+var _turnout_running: bool = false
 var _flicker_t: float = 0.0
 var _clock: float = 0.0
 var _actor_pos := STATION_EXIT
@@ -409,6 +422,10 @@ func dispatch_custom_call(call_dict: Dictionary, from_pos: Vector3 = Vector3(-22
 	_clear_scene()
 	_actor_pos = from_pos
 	active_call = _complete_call(call_dict)
+	_auto_left = -1.0
+	_turnout_s = 0.0
+	_turnout_running = is_in_quarters(_turnout_pos())
+	active_call["from_quarters"] = _turnout_running
 	elapsed_sec = 0.0
 	arrived = false
 	reroute_count = 0
@@ -422,6 +439,8 @@ func dispatch_custom_call(call_dict: Dictionary, from_pos: Vector3 = Vector3(-22
 func clear_callout() -> void:
 	var had := not active_call.is_empty()
 	active_call = {}
+	_auto_left = -1.0
+	_turnout_running = false
 	arrived = false
 	_route_pts = PackedVector2Array()
 	_route_cum = PackedFloat32Array()
@@ -429,6 +448,56 @@ func clear_callout() -> void:
 	_clear_scene()
 	if had:
 		callout_cleared.emit()
+
+
+# --- LIVE SHIFT AUTO-DISPATCH & TURNOUT CLOCK ---
+
+func set_auto_dispatch_enabled(on: bool) -> void:
+	if on == auto_dispatch_enabled:
+		return
+	auto_dispatch_enabled = on
+	_auto_left = -1.0
+	auto_dispatch_changed.emit(on)
+
+
+## Call every frame while no menu is open. Counts down only between calls, and only while the player is in
+## quarters or inside FMA 09. Returns true on the frame it tones out a call.
+func tick_shift_auto_dispatch(delta: float, actor_pos: Vector3, in_quarters: bool) -> bool:
+	if not auto_dispatch_enabled:
+		return false
+	if not active_call.is_empty():
+		_auto_left = -1.0
+		return false
+	if not in_quarters and not FMA09_BOUNDS.has_point(_xz(actor_pos)):
+		return false
+	if _auto_left < 0.0:
+		var lo := maxf(1.0, minf(auto_dispatch_interval_range.x, auto_dispatch_interval_range.y))
+		_auto_left = _rng.randf_range(lo, maxf(lo, maxf(auto_dispatch_interval_range.x, auto_dispatch_interval_range.y)))
+	_auto_left -= delta
+	if _auto_left > 0.0:
+		return false
+	_auto_left = -1.0
+	_actor_pos = actor_pos
+	return not trigger_next_callout().is_empty()
+
+
+## Seconds from the alarm until Engine 9 cleared the apron: live while it is still in quarters, then frozen
+## until the next alarm. 0 when the rig was already out when the tones dropped.
+func get_turnout_elapsed_s() -> float:
+	return _turnout_s
+
+
+func is_turnout_running() -> bool:
+	return _turnout_running
+
+
+## True inside Station 9 or on its apron.
+static func is_in_quarters(pos: Vector3) -> bool:
+	return QUARTERS.has_point(_xz(pos))
+
+
+func _turnout_pos() -> Vector3:
+	return turnout_unit.global_position if is_instance_valid(turnout_unit) else _actor_pos
 
 
 func set_actor_pos(pos: Vector3) -> void:
@@ -460,6 +529,11 @@ func update_tracking(delta: float, actor_pos: Vector3) -> Dictionary:
 	_actor_pos = actor_pos
 	if active_call.is_empty():
 		return {}
+	if _turnout_running:
+		_turnout_s += delta
+		if not is_in_quarters(_turnout_pos()):
+			_turnout_running = false
+			turnout_completed.emit(_turnout_s)
 	_flicker_t += delta
 	var dist := _xz(actor_pos).distance_to(_incident_xz())
 	_animate_scene(delta, dist)

@@ -22,11 +22,14 @@ extends Node3D
 
 signal tray_toggled(is_open: bool, rig_id: String)
 signal scba_bottle_swapped(air_psi: float, rig_id: String)
+signal unit_arrived(unit: Node3D, unit_kind: String)
 
 const GLB_CHIEF_C4 := "res://assets_v4/v11_chief_c4_truck.glb"
 const GLB_CHIEF_C4_TRAY := "res://assets_v4/v11_chief_c4_tray.glb"
 const GLB_AMR_AMBULANCE := "res://assets_v4/v11_amr_ambulance.glb"
 const GLB_PPB_INTERCEPTOR := "res://assets_v4/v10_veh_ppb_interceptor.glb"
+const GLB_BACKUP_ENGINE := "res://assets_v4/engine_backup_pierce.glb"
+const GLB_BACKUP_ENGINE_FALLBACK := "res://assets_v4/engine9_exterior_pierce.glb"
 
 const LAYER_VEHICLE := 4        # Physics Layer 3 (bit 4 = solid vehicles, same as Engine 9 & Traffic!)
 const C4_PARK_XZ := Vector2(-23.2, -10.55)
@@ -39,7 +42,7 @@ const C4_TRUCK_VIS_END := 180.0
 const C4_TRAY_VIS_END := 45.0   # Small Scott / medical / whiteboard items
 
 ## Dispatch agency code -> unit kind (Engine 9 "E9" is the player's rig, so it is never spawned here)
-const AGENCY_UNIT_KIND := {"C4": "c4", "AMR": "amr", "PPB": "ppb"}
+const AGENCY_UNIT_KIND := {"C4": "c4", "AMR": "amr", "PPB": "ppb", "E2": "e2"}
 
 ## Usual response per call type, used when the call lists no agencies (matches DispatchManager)
 const DEFAULT_AGENCIES := {
@@ -59,7 +62,56 @@ const UNIT_STAGING_DEFAULT := {
 	"c4":  [-17.5, -5.2, 165.0],   # Command post angled w/ rear whiteboard facing the incident
 	"amr": [16.5, 5.2, -12.0],
 	"ppb": [-27.5, 2.5, 30.0],
+	"e2":  [-36.5, -4.8, 8.0],     # 2nd-Alarm Mutual-Aid Pierce Engine curb staging
 }
+const SECOND_ALARM_STAGING := {
+	"e2":  [-35.0, -4.6, 8.0],
+	"c4":  [-26.5, -5.2, 166.0],
+	"amr": [27.5, 5.0, -10.0],
+	"ppb": [-44.5, 3.0, 26.0],
+}
+
+# V13-B4 Code-3 Street Arrivals & PPB Traffic-Control Officer constants
+const ARRIVAL_DIST_MIN := 65.0
+const ARRIVAL_DIST_MAX := 105.0
+const ARRIVAL_SPEED_MIN := 14.0
+const ARRIVAL_SPEED_MAX := 18.0
+const ARRIVAL_BRAKE_DECEL := 5.2       # Smooth emergency-vehicle braking (m/s^2)
+const ARRIVAL_NOSE_DIVE_DEG := 2.0     # Realistic braking suspension nose-dive pitch
+const PPB_OFFICER_CALL_TYPES := ["mvc", "car_into_building", "commercial_fire", "structure_fire"]
+const PPB_OFFICER_SPOT := Vector3(1.65, 0.0, -2.65)   # off the front corner of the cruiser, X toward the live lane
+const PPB_OFFICER_CYCLE_S := 4.6      # two come-through sweeps, then a held stop
+const PPB_OFFICER_SWEEP_PART := 0.60  # share of the cycle spent waving traffic through
+const PPB_WAND_ENERGY := 8.0          # HDR: well past the bloom threshold, day and night
+
+## Where each GLB's tyres touch the ground, from the tread vertices: (half track, front axle z, rear axle z)
+const WHEEL_LAYOUT := {
+	"amr": Vector3(0.88, -2.45, 1.65),
+	"ppb": Vector3(0.78, -1.36, 1.45),
+	"c4": Vector3(0.83, -1.92, 1.78),
+	"e2": Vector3(0.81, -2.33, 2.15),
+	"mutual_engine": Vector3(0.88, -2.45, 2.47),
+}
+const WHEEL_LAYOUT_DEFAULT := Vector3(0.84, -1.95, 1.85)
+const TYRE_LIFT_M := 0.005
+const PPB_OFFICER_VIS_END := 85.0
+
+## Single-surface vertex-colored spatial shader for articulated PPB Traffic-Control Officer (1 draw call total, 0 lights).
+## COLOR.a = 1.0 opaque uniform, 0.85 retroreflective ANSI vest stripes, 0.0 glowing emissive orange WandTip!
+const PPB_OFFICER_SHADER_CODE := """
+shader_type spatial;
+render_mode cull_back;
+
+uniform float wand_energy = 8.0;
+
+void fragment() {
+	float glow = clamp(1.0 - COLOR.a, 0.0, 1.0);
+	ALBEDO = COLOR.rgb;
+	EMISSION = COLOR.rgb * glow * wand_energy;
+	ROUGHNESS = mix(0.76, 0.16, glow);
+	METALLIC = mix(0.06, 0.0, glow);
+}
+"""
 const UNIT_STAGING := {
 	"medical":           {"amr": [-10.5, 4.2, 8.0]},
 	"medical_overdose":  {"amr": [-10.5, 4.2, 6.0], "ppb": [-19.5, 3.6, 22.0]},
@@ -102,6 +154,14 @@ const BEAM_LAYOUT := {
 	"ppb": {
 		"head": Vector3(0.660, 0.880, -2.34), "tint": BEAM_LED, "length": 10.0, "vis_end": 240.0,
 		"halos": [],
+	},
+	"e2": {
+		"head": Vector3(0.920, 1.060, -4.42), "tint": BEAM_LED, "length": 11.0, "vis_end": 260.0,
+		"halos": [
+			[Vector3(1.220, 2.680, -0.400), Vector3.RIGHT, 0.58],    # Side scene floods
+			[Vector3(1.220, 2.680,  2.100), Vector3.RIGHT, 0.58],
+			[Vector3(0.550, 2.720,  4.400), Vector3.BACK,  0.48],    # Rear work lights
+		],
 	},
 }
 
@@ -200,17 +260,61 @@ class BeamRig:
 	var sent_wet: float = -1.0
 
 
+enum PPBBone { PELVIS, CHEST, HEAD, HIP_L, KNEE_L, HIP_R, KNEE_R, SHOULDER_L, ELBOW_L, SHOULDER_R, ELBOW_R }
+
+
+class ArrivalRig:
+	var root: Node3D
+	var kind: String = ""
+	var call_type: String = ""
+	var c4_state: CommandRigState = null
+	var target_xz: Vector2 = Vector2.ZERO
+	var target_yaw: float = 0.0
+	var road_fwd: Vector2 = Vector2(0.0, -1.0)
+	var road_right: Vector2 = Vector2(1.0, 0.0)
+	var side_m: float = 0.0
+	var half_wid: float = 1.1
+	var half_len: float = 3.0
+	var dist_left: float = 0.0
+	var total_dist: float = 0.0
+	var cruise_speed: float = 16.0
+	var cur_speed: float = 0.0
+	var cur_xz: Vector2 = Vector2.ZERO
+	var cur_yaw: float = 0.0
+	var pitch_rad: float = 0.0
+	var pitch_vel: float = 0.0
+	var peak_nose_dive_deg: float = 0.0
+	var wheel_nodes: Array[Node3D] = []
+	var wheel_radius: float = 0.44
+	var wheel_spin_rad: float = 0.0
+	var arrived: bool = true
+	var deploy_ppb_officer: bool = false
+	var officer_side_sign: float = -1.0
+
+
+class PPBOfficerRig:
+	var root: Node3D
+	var cruiser: Node3D
+	var skel: Skeleton3D
+	var wand_tip: Node3D
+	var phase: float = 0.0
+	var base_yaw: float = 0.0
+	var is_second_alarm: bool = false
+
+
 # --- Public State ---
 var world_data: WorldData
 var engine9: Engine9Controller
 var audio_mgr: SimAudioManager
 var weather_ctrl: WeatherLightingController   # Optional override; otherwise Engine 9's controller is used
 var donning_ctrl: Node   # Optional TurnoutDonningController reference (untyped by class_name so it parses pre-rescan!)
+var crash_physics: Node  # Optional VehicleCrashPhysics reference for wreck-bounds avoidance
 
 var station9_c4_root: Node3D
 var c4_tray_open: bool = false
 var c4_tray_frac: float = 0.0
 var active_responding_units: Array[Node3D] = []
+var active_ppb_officers: Array[Node3D] = []
 
 # --- Internals ---
 var _is_setup: bool = false
@@ -223,6 +327,14 @@ var _responding_root: Node3D
 var _beams: Array[BeamRig] = []
 var _beam_shader: Shader
 var _beam_meshes: Dictionary = {}   # Unit kind -> shared ArrayMesh
+var _arrivals: Array[ArrivalRig] = []
+var _ppb_officers: Array[PPBOfficerRig] = []
+var _ppb_officer_shader: Shader
+var _ppb_officer_mat: ShaderMaterial
+var _ppb_officer_person: bool = false   # baked from the pedestrian model, not the box stand-in
+var _ppb_officer_mesh: ArrayMesh
+var _last_call_type: String = ""
+var _unit_serial: int = 0
 
 var _sfx_player: AudioStreamPlayer
 var _wav_tray_slide: AudioStreamWAV
@@ -242,6 +354,8 @@ func setup(wd: WorldData, engine9_ref: Engine9Controller = null, audio_ref: SimA
 	audio_mgr = audio_ref
 	if wd:
 		_z0 = wd.st9_z0
+		wd.prepare_road_surface()    # at boot, not under the first rig that leaves the apron
+	_ensure_ppb_officer_resources()       # Baked at boot, so the first officer on scene costs nothing
 
 	_setup_audio()
 	_responding_root = Node3D.new()
@@ -261,6 +375,11 @@ func link_donning_controller(ctrl: Node) -> void:
 func link_weather_controller(ctrl: WeatherLightingController) -> void:
 	## Optional: drive the beams and halos from a specific weather controller.
 	weather_ctrl = ctrl
+
+
+func link_crash_physics(cp: Node) -> void:
+	## Optional: respect VehicleCrashPhysics.get_active_wreck_bounds() when routing Code-3 arrivals.
+	crash_physics = cp
 
 
 # =============================================================================
@@ -487,11 +606,56 @@ func _resolve_responding_kinds(ctype: String, agencies: Array) -> Array[String]:
 	return kinds
 
 
-func spawn_responding_units(call_type: String, scene_pos: Vector3, road_dir: Vector3 = Vector3.FORWARD, agencies: Array = []) -> Array[Node3D]:
+func spawn_responding_units(call_type: String, scene_pos: Vector3, road_dir: Vector3 = Vector3.FORWARD,
+		agencies: Array = [], instant: bool = false) -> Array[Node3D]:
 	## Spawns authentic Portland multi-agency responding fleet staged cleanly near `scene_pos`
 	## along `road_dir`, snapped to USGS DEM ground with Layer-3 Jolt colliders & live LED strobes!
+	## When `instant == false` (default), units spawn 65-105 m up `-road_dir`, drive in Code 3
+	## at 14-18 m/s with smooth 2.0 deg nose-dive braking & spinning wheels, then park & deploy!
 	clear_responding_units()
 
+	var basis_info := _corridor_basis(road_dir)
+	var fwd: Vector3 = basis_info["fwd"]
+	var right: Vector3 = basis_info["right"]
+	var base_yaw: float = float(basis_info["base_yaw"])
+
+	var ctype := call_type.to_lower().strip_edges()
+	_last_call_type = ctype
+	var layout: Dictionary = UNIT_STAGING.get(ctype, {})
+	var plan: Array = []  # Each entry: [unit_kind, along_m, side_m, yaw_offset_deg]
+	for kind: String in _resolve_responding_kinds(ctype, agencies):
+		plan.append([kind] + (layout.get(kind, UNIT_STAGING_DEFAULT[kind]) as Array))
+
+	return _spawn_unit_wave(plan, ctype, scene_pos, fwd, right, base_yaw, instant, false)
+
+
+func spawn_second_alarm_box(scene_pos: Vector3, road_dir: Vector3 = Vector3.FORWARD, instant: bool = false) -> Array[Node3D]:
+	## Spawns a 2nd-Alarm mutual-aid reinforcement wave (Mutual-Aid Engine E2 + Chief C4 + extra AMR + PPB)
+	## driving in Code 3 along `-road_dir` without disturbing 1st-alarm units already staged on scene!
+	_clear_second_alarm_units()
+
+	var basis_info := _corridor_basis(road_dir)
+	var fwd: Vector3 = basis_info["fwd"]
+	var right: Vector3 = basis_info["right"]
+	var base_yaw: float = float(basis_info["base_yaw"])
+
+	var ctype := _last_call_type if _last_call_type != "" else "commercial_fire"
+	var has_c4 := false
+	for u in active_responding_units:
+		if is_instance_valid(u) and str(u.get_meta("unit_kind", "")) == "c4":
+			has_c4 = true
+			break
+
+	var plan: Array = [
+		["e2"] + (SECOND_ALARM_STAGING["e2"] as Array),
+		["c4"] + ((SECOND_ALARM_STAGING["c4"] if has_c4 else UNIT_STAGING_DEFAULT["c4"]) as Array),
+		["amr"] + (SECOND_ALARM_STAGING["amr"] as Array),
+		["ppb"] + (SECOND_ALARM_STAGING["ppb"] as Array),
+	]
+	return _spawn_unit_wave(plan, ctype, scene_pos, fwd, right, base_yaw, instant, true)
+
+
+func _corridor_basis(road_dir: Vector3) -> Dictionary:
 	var fwd := Vector3(road_dir.x, 0.0, road_dir.z)
 	if fwd.length_squared() < 1e-4:
 		fwd = Vector3.FORWARD
@@ -499,12 +663,81 @@ func spawn_responding_units(call_type: String, scene_pos: Vector3, road_dir: Vec
 		fwd = fwd.normalized()
 	var right := Vector3(-fwd.z, 0.0, fwd.x)  # Right-hand perpendicular on XZ
 	var base_yaw := atan2(-fwd.x, -fwd.z)
+	return {"fwd": fwd, "right": right, "base_yaw": base_yaw}
 
-	var ctype := call_type.to_lower().strip_edges()
-	var layout: Dictionary = UNIT_STAGING.get(ctype, {})
-	var plan: Array = []  # Each entry: [unit_kind, along_m, side_m, yaw_offset_deg]
-	for kind: String in _resolve_responding_kinds(ctype, agencies):
-		plan.append([kind] + (layout.get(kind, UNIT_STAGING_DEFAULT[kind]) as Array))
+
+func _unit_footprint(kind: String) -> Vector2:
+	## Returns (half_wid, half_len) in metres for clearance & avoidance math.
+	match kind:
+		"e2":  return Vector2(1.26, 4.48)
+		"amr": return Vector2(1.20, 3.38)
+		"c4":  return Vector2(1.06, 2.98)
+		_:     return Vector2(1.00, 2.54)
+
+
+func _query_wreck_bounds() -> Array[Dictionary]:
+	if crash_physics == null or not is_instance_valid(crash_physics):
+		var host := get_parent()
+		if host != null:
+			for c in host.get_children():
+				if c != self and c.has_method("get_active_wreck_bounds"):
+					crash_physics = c
+					break
+	if crash_physics != null and is_instance_valid(crash_physics) and crash_physics.has_method("get_active_wreck_bounds"):
+		var raw: Variant = crash_physics.call("get_active_wreck_bounds")
+		if raw is Array:
+			var out: Array[Dictionary] = []
+			for item: Variant in (raw as Array):
+				if item is Dictionary:
+					out.append(item as Dictionary)
+			return out
+	return []
+
+
+func _resolve_clear_staging_xz(desired_xz: Vector2, road_fwd: Vector2, unit_radius: float,
+		wrecks: Array[Dictionary], reserved: Array[Vector3]) -> Vector2:
+	var xz := desired_xz
+	for _attempt in range(8):
+		var hit := false
+		for wb: Dictionary in wrecks:
+			var wp: Vector3 = wb.get("pos", Vector3.ZERO)
+			var wr: float = float(wb.get("radius", 3.2))
+			var need := wr + unit_radius + 1.35
+			if xz.distance_squared_to(Vector2(wp.x, wp.z)) < need * need:
+				xz -= road_fwd * 4.0
+				hit = true
+				break
+		if hit:
+			continue
+		for res_v: Vector3 in reserved:
+			var need_u := res_v.z + unit_radius + 1.4
+			if xz.distance_squared_to(Vector2(res_v.x, res_v.y)) < need_u * need_u:
+				xz -= road_fwd * 4.5
+				hit = true
+				break
+		if not hit:
+			break
+	return xz
+
+
+func _spawn_unit_wave(plan: Array, ctype: String, scene_pos: Vector3, fwd: Vector3, right: Vector3,
+		base_yaw: float, instant: bool, is_second_alarm: bool) -> Array[Node3D]:
+	var road_fwd := Vector2(fwd.x, fwd.z)
+	var road_right := Vector2(right.x, right.z)
+	var wrecks := _query_wreck_bounds()
+	var reserved: Array[Vector3] = []  # (x, z, radius) of already-staged/planned units
+	for existing in active_responding_units:
+		if not is_instance_valid(existing):
+			continue
+		var ekind := str(existing.get_meta("unit_kind", "ppb"))
+		var efp := _unit_footprint(ekind)
+		var erad := efp.length()
+		var tpos: Variant = existing.get_meta("target_pos", existing.position)
+		if tpos is Vector3:
+			var tv: Vector3 = tpos
+			reserved.append(Vector3(tv.x, tv.z, erad))
+		else:
+			reserved.append(Vector3(existing.position.x, existing.position.z, erad))
 
 	var spawned: Array[Node3D] = []
 	for idx in range(plan.size()):
@@ -513,31 +746,126 @@ func spawn_responding_units(call_type: String, scene_pos: Vector3, road_dir: Vec
 		var along_m: float = float(spec[1])
 		var side_m: float = float(spec[2])
 		var yaw_off: float = deg_to_rad(float(spec[3]))
+		var fp := _unit_footprint(kind)
+		var unit_rad := fp.length()
 
-		var xz := Vector2(scene_pos.x, scene_pos.z) + Vector2(fwd.x, fwd.z) * along_m + Vector2(right.x, right.z) * side_m
-		var gy := _sample_ground_y(xz.x, xz.y)
-		var pos := Vector3(xz.x, gy, xz.y)
-		var yaw := base_yaw + yaw_off
+		var raw_xz := Vector2(scene_pos.x, scene_pos.z) + road_fwd * along_m + road_right * side_m
+		var target_xz := _resolve_clear_staging_xz(raw_xz, road_fwd, unit_rad, wrecks, reserved)
+		reserved.append(Vector3(target_xz.x, target_xz.y, unit_rad))
+
+		var target_gy := _drive_y(target_xz.x, target_xz.y)
+		var target_pos := Vector3(target_xz.x, target_gy, target_xz.y)
+		var target_yaw := base_yaw + yaw_off
+
+		# Compute Code-3 street spawn position 65-105 m up `-road_dir` when driving in!
+		var spawn_dist := 0.0
+		var cruise_spd := ARRIVAL_SPEED_MAX
+		var start_xz := target_xz
+		var start_yaw := target_yaw
+		if not instant:
+			var base_stagger := 68.0 + float(idx) * 11.5 + (6.0 if is_second_alarm else 0.0)
+			spawn_dist = clampf(base_stagger, ARRIVAL_DIST_MIN, ARRIVAL_DIST_MAX)
+			var kind_spd := 17.4 if kind == "ppb" else (16.4 if kind == "c4" else (15.4 if kind == "amr" else 14.6))
+			cruise_spd = clampf(kind_spd - float(idx) * 0.25, ARRIVAL_SPEED_MIN, ARRIVAL_SPEED_MAX)
+			start_xz = target_xz - road_fwd * spawn_dist
+			start_yaw = base_yaw
+
+		var start_pos := Vector3(start_xz.x, _drive_y(start_xz.x, start_xz.y), start_xz.y)
+		var tag := ("2A_%d" % _unit_serial) if is_second_alarm else ("%d" % _unit_serial)
+		_unit_serial += 1
+
 		var unit: Node3D = null
-
+		var c4_st: CommandRigState = null
 		match kind:
 			"amr":
-				unit = _spawn_amr_unit("Scene_AMR_%d" % idx, pos, yaw)
+				unit = _spawn_amr_unit("Scene_AMR_%s" % tag, start_pos, start_yaw)
 			"ppb":
-				unit = _spawn_ppb_unit("Scene_PPB_%d" % idx, pos, yaw)
+				unit = _spawn_ppb_unit("Scene_PPB_%s" % tag, start_pos, start_yaw)
+			"e2":
+				unit = _spawn_e2_unit("Scene_E2_%s" % tag, start_pos, start_yaw)
 			"c4":
-				var st := _build_chief_c4_rig("scene_%d" % idx, _responding_root, pos, yaw, true, true)
-				_scene_c4_rigs.append(st)
-				unit = st.root
+				# Open C4 slide-out tray immediately on instant stage, or automatically upon braking to a stop!
+				c4_st = _build_chief_c4_rig("scene_%s" % tag, _responding_root, start_pos, start_yaw, instant, true)
+				_scene_c4_rigs.append(c4_st)
+				unit = c4_st.root
 
-		if unit:
-			_align_to_terrain_slope(unit, xz.x, xz.y, yaw)
-			unit.set_meta("unit_kind", kind)
-			unit.set_meta("call_type", ctype)
-			active_responding_units.append(unit)
-			spawned.append(unit)
+		if unit == null:
+			continue
+
+		unit.set_meta("unit_kind", kind)
+		_align_to_terrain_slope(unit, start_xz.x, start_xz.y, start_yaw)
+		unit.set_meta("call_type", ctype)
+		unit.set_meta("second_alarm", is_second_alarm)
+		unit.set_meta("target_pos", target_pos)
+		unit.set_meta("arriving", not instant)
+		active_responding_units.append(unit)
+		spawned.append(unit)
+
+		var want_officer := (kind == "ppb") and (ctype in PPB_OFFICER_CALL_TYPES)
+		var off_side := -1.0 if side_m >= 0.0 else 1.0
+
+		var rig := ArrivalRig.new()
+		rig.root = unit
+		rig.kind = kind
+		rig.call_type = ctype
+		rig.c4_state = c4_st
+		rig.target_xz = target_xz
+		rig.target_yaw = target_yaw
+		rig.road_fwd = road_fwd
+		rig.road_right = road_right
+		rig.side_m = side_m
+		rig.half_wid = fp.x
+		rig.half_len = fp.y
+		rig.dist_left = spawn_dist
+		rig.total_dist = spawn_dist
+		rig.cruise_speed = cruise_spd
+		rig.cur_speed = 0.0 if instant else cruise_spd * 0.85
+		rig.cur_xz = start_xz
+		rig.cur_yaw = start_yaw
+		rig.wheel_radius = 0.52 if kind == "e2" else (0.46 if kind == "amr" else 0.42)
+		rig.arrived = instant
+		rig.deploy_ppb_officer = want_officer
+		rig.officer_side_sign = off_side
+		_collect_wheel_nodes(unit, rig.wheel_nodes)
+		_arrivals.append(rig)
+
+		if instant and want_officer:
+			_deploy_ppb_traffic_officer(rig, is_second_alarm)
 
 	return spawned
+
+
+func _clear_second_alarm_units() -> void:
+	var freed_roots: Array[Node3D] = []
+	var kept_units: Array[Node3D] = []
+	for u in active_responding_units:
+		if is_instance_valid(u) and bool(u.get_meta("second_alarm", false)):
+			freed_roots.append(u)
+			u.queue_free()
+		elif is_instance_valid(u):
+			kept_units.append(u)
+	if freed_roots.is_empty():
+		return
+	active_responding_units = kept_units
+	_scene_c4_rigs = _scene_c4_rigs.filter(func(st: CommandRigState) -> bool: return is_instance_valid(st.root) and not freed_roots.has(st.root))
+	_arrivals = _arrivals.filter(func(r: ArrivalRig) -> bool: return is_instance_valid(r.root) and not freed_roots.has(r.root))
+	var kept_officers: Array[PPBOfficerRig] = []
+	var kept_officer_nodes: Array[Node3D] = []
+	for off in _ppb_officers:
+		if off.is_second_alarm or freed_roots.has(off.cruiser):
+			if is_instance_valid(off.root):
+				off.root.queue_free()
+		elif is_instance_valid(off.root):
+			kept_officers.append(off)
+			kept_officer_nodes.append(off.root)
+	_ppb_officers = kept_officers
+	active_ppb_officers = kept_officer_nodes
+	var kept_fl: Array[FlasherRig] = []
+	for fl in _flashers:
+		if is_instance_valid(fl.light_a) and not freed_roots.has(fl.light_a.get_parent() as Node3D):
+			kept_fl.append(fl)
+	_flashers = kept_fl
+	_beams = _beams.filter(func(bm: BeamRig) -> bool: return kept_fl.has(bm.flasher))
 
 
 func clear_responding_units() -> void:
@@ -546,6 +874,12 @@ func clear_responding_units() -> void:
 			u.queue_free()
 	active_responding_units.clear()
 	_scene_c4_rigs.clear()
+	_arrivals.clear()
+	for off in _ppb_officers:
+		if is_instance_valid(off.root):
+			off.root.queue_free()
+	_ppb_officers.clear()
+	active_ppb_officers.clear()
 	# Prune flashers belonging to freed responding units (keep Station 9 Chief C4!)
 	var kept: Array[FlasherRig] = []
 	for fl in _flashers:
@@ -558,6 +892,60 @@ func clear_responding_units() -> void:
 func despawn_scene_units() -> void:
 	## Alias for `clear_responding_units()`.
 	clear_responding_units()
+
+
+func get_arrival_status() -> Array[Dictionary]:
+	## Introspection helper returning arrival progress for every active responding unit.
+	var out: Array[Dictionary] = []
+	for rig in _arrivals:
+		if not is_instance_valid(rig.root):
+			continue
+		var has_off := false
+		for off in _ppb_officers:
+			if off.cruiser == rig.root and is_instance_valid(off.root):
+				has_off = true
+				break
+		out.append({
+			"name": rig.root.name,
+			"kind": rig.kind,
+			"arrived": rig.arrived,
+			"dist_left": rig.dist_left,
+			"speed_mps": rig.cur_speed,
+			"pitch_deg": rad_to_deg(rig.pitch_rad),
+			"peak_nose_dive_deg": rig.peak_nose_dive_deg,
+			"wheel_spin_rad": rig.wheel_spin_rad,
+			"has_officer": has_off,
+		})
+	return out
+
+
+func _spawn_e2_unit(unit_name: String, pos: Vector3, yaw_rad: float) -> Node3D:
+	var root := Node3D.new()
+	root.name = unit_name
+	root.position = pos
+	root.rotation.y = yaw_rad
+	_responding_root.add_child(root)
+
+	var vis := _load_glb_instance(GLB_BACKUP_ENGINE)
+	if vis:
+		vis.name = "Backup_Engine_E2_Mesh"
+		# Exact real US Pierce Fire Engine proportions: 2.50 m wide x 3.00 m tall x 8.93 m long, tires at Y = 0.0
+		vis.scale = Vector3(2.50 / 3.38, 3.00 / 4.11, 0.96)
+		_set_vis_range(vis, 380.0)
+		root.add_child(vis)
+	else:
+		var fb := _load_glb_instance(GLB_BACKUP_ENGINE_FALLBACK)
+		if fb:
+			fb.name = "Backup_Engine_E2_Mesh"
+			fb.scale = Vector3(2.58 / 3.91, 3.08 / 4.10, 1.0)
+			_set_vis_range(fb, 380.0)
+			root.add_child(fb)
+		else:
+			_add_fallback_box(root, Vector3(0.0, 1.50, 0.0), Vector3(2.50, 3.00, 8.93), Color(0.76, 0.05, 0.05))
+
+	_add_vehicle_collider(root, "E2_Solid_Layer3", Vector3(0.0, 1.50, 0.0), Vector3(2.50, 3.00, 8.93))
+	_attach_emergency_lights(root, "e2", Vector3(0.0, 3.06, -3.15), Vector3(0.0, 1.05, -4.48), true)
+	return root
 
 
 func _spawn_amr_unit(unit_name: String, pos: Vector3, yaw_rad: float) -> Node3D:
@@ -599,14 +987,524 @@ func _spawn_ppb_unit(unit_name: String, pos: Vector3, yaw_rad: float) -> Node3D:
 
 
 # =============================================================================
-# 3. PER-FRAME ANIMATION (SLIDE-OUT TRAY & LED EMERGENCY LIGHTBAR FLASHERS)
+# 3. PER-FRAME ANIMATION (CODE-3 ARRIVALS, PPB OFFICER, TRAY & STROBES)
 # =============================================================================
 
 func _process(delta: float) -> void:
 	var dt := clampf(delta, 0.0001, 0.05)
+	step_arrivals(dt)
+	_animate_ppb_officers(dt)
 	step_tray_animation(dt)
 	_update_emergency_flashers(dt)
 	_update_beams(dt)
+
+
+func step_arrivals(delta: float) -> void:
+	## Steps Code-3 street arrivals: cruising at 14-18 m/s along `-road_dir`, smooth wreck-avoidance
+	## lane weave, kinematic braking with 2.0 deg nose-dive pitch, spinning Wheel* nodes, and staging!
+	if _arrivals.is_empty():
+		return
+	var dt := clampf(delta, 0.0001, 0.05)
+	var wrecks: Array[Dictionary] = []
+	var any_moving := false
+	for rig in _arrivals:
+		if not rig.arrived:
+			any_moving = true
+			break
+	if any_moving:
+		wrecks = _query_wreck_bounds()
+
+	for rig in _arrivals:
+		if not is_instance_valid(rig.root):
+			continue
+		if rig.arrived:
+			# Smoothly finish settling braking suspension rebound to 0 deg after parking
+			if absf(rig.pitch_rad) > 0.0003 or absf(rig.pitch_vel) > 0.0003:
+				var acc := -72.0 * rig.pitch_rad - 16.5 * rig.pitch_vel
+				rig.pitch_vel += acc * dt
+				rig.pitch_rad += rig.pitch_vel * dt
+				if absf(rig.pitch_rad) < 0.0004 and absf(rig.pitch_vel) < 0.001:
+					rig.pitch_rad = 0.0
+					rig.pitch_vel = 0.0
+				_align_to_terrain_slope_with_pitch(rig.root, rig.target_xz.x, rig.target_xz.y, rig.target_yaw, rig.pitch_rad)
+			continue
+
+		var brake_dist := (rig.cruise_speed * rig.cruise_speed) / (2.0 * ARRIVAL_BRAKE_DECEL)
+		var target_spd := rig.cruise_speed
+		if rig.dist_left <= brake_dist:
+			target_spd = minf(rig.cruise_speed, sqrt(maxf(0.0, 2.0 * ARRIVAL_BRAKE_DECEL * rig.dist_left)))
+
+		var prev_spd := rig.cur_speed
+		if target_spd > rig.cur_speed:
+			rig.cur_speed = move_toward(rig.cur_speed, target_spd, 7.5 * dt)
+		else:
+			rig.cur_speed = move_toward(rig.cur_speed, target_spd, ARRIVAL_BRAKE_DECEL * 1.18 * dt)
+		# Keep creeping smoothly through the final centimetre so it never stalls short of target
+		if rig.dist_left > 0.04 and rig.cur_speed < 0.85:
+			rig.cur_speed = minf(0.85, rig.dist_left / dt)
+
+		var decel := maxf(0.0, (prev_spd - rig.cur_speed) / dt)
+		var braking_zone := smoothstep(brake_dist + 3.0, brake_dist - 1.5, rig.dist_left)
+		var brake_frac := clampf(maxf(decel / ARRIVAL_BRAKE_DECEL, braking_zone * 0.92), 0.0, 1.0) * smoothstep(0.0, 1.6, rig.cur_speed)
+		var target_pitch := -deg_to_rad(ARRIVAL_NOSE_DIVE_DEG) * brake_frac
+		var p_acc := 78.0 * (target_pitch - rig.pitch_rad) - 16.5 * rig.pitch_vel
+		rig.pitch_vel += p_acc * dt
+		rig.pitch_rad = clampf(rig.pitch_rad + rig.pitch_vel * dt, -deg_to_rad(ARRIVAL_NOSE_DIVE_DEG + 0.35), deg_to_rad(0.8))
+		rig.peak_nose_dive_deg = maxf(rig.peak_nose_dive_deg, rad_to_deg(-rig.pitch_rad))
+
+		var step_m := minf(rig.cur_speed * dt, rig.dist_left)
+		rig.dist_left = maxf(0.0, rig.dist_left - step_m)
+
+		var base_xz := rig.target_xz - rig.road_fwd * rig.dist_left
+		var avoid_xz := Vector2.ZERO
+		if not wrecks.is_empty() and rig.dist_left > 3.5:
+			var detour_fade := smoothstep(3.5, 9.0, rig.dist_left)
+			for wb: Dictionary in wrecks:
+				var wp: Vector3 = wb.get("pos", Vector3.ZERO)
+				var wr: float = float(wb.get("radius", 3.2))
+				var clearance := wr + rig.half_wid + 1.15
+				var rel := base_xz - Vector2(wp.x, wp.z)
+				var along := rel.dot(rig.road_fwd)
+				var lat := rel.dot(rig.road_right)
+				if absf(along) < clearance + 5.5 and absf(lat) < clearance:
+					var sgn := 1.0 if lat >= 0.0 else -1.0
+					if absf(lat) < 0.25:
+						sgn = 1.0 if rig.side_m >= 0.0 else -1.0
+					var push := (clearance - absf(lat)) * smoothstep(clearance + 5.5, clearance * 0.45, absf(along)) * detour_fade
+					avoid_xz += rig.road_right * (sgn * push)
+
+		var next_xz := base_xz + avoid_xz
+		var delta_xz := next_xz - rig.cur_xz
+		var travel_yaw := rig.cur_yaw
+		if delta_xz.length_squared() > 1e-6:
+			var dir2 := delta_xz.normalized()
+			travel_yaw = atan2(-dir2.x, -dir2.y)
+
+		var yaw_blend_dist := 16.0 if absf(wrapf(rig.target_yaw - travel_yaw, -PI, PI)) > PI * 0.5 else 13.0
+		var park_t := smoothstep(yaw_blend_dist, 0.0, rig.dist_left)
+		rig.cur_yaw = lerp_angle(travel_yaw, rig.target_yaw, park_t)
+		rig.cur_xz = next_xz
+
+		# Spin cached Wheel* nodes proportionally to forward distance rolled
+		var d_wheel := step_m / maxf(rig.wheel_radius, 0.2)
+		rig.wheel_spin_rad += d_wheel
+		for w in rig.wheel_nodes:
+			if is_instance_valid(w):
+				w.rotation.x = fposmod(w.rotation.x - d_wheel, TAU)
+
+		rig.root.position = Vector3(rig.cur_xz.x, rig.root.position.y, rig.cur_xz.y)    # the wheels set the height
+		_align_to_terrain_slope_with_pitch(rig.root, rig.cur_xz.x, rig.cur_xz.y, rig.cur_yaw, rig.pitch_rad)
+
+		if rig.dist_left <= 0.04:
+			_finish_unit_arrival(rig)
+
+
+func _finish_unit_arrival(rig: ArrivalRig) -> void:
+	rig.arrived = true
+	rig.dist_left = 0.0
+	rig.cur_speed = 0.0
+	rig.cur_xz = rig.target_xz
+	rig.cur_yaw = rig.target_yaw
+	rig.root.position = Vector3(rig.target_xz.x, rig.root.position.y, rig.target_xz.y)
+	_align_to_terrain_slope_with_pitch(rig.root, rig.target_xz.x, rig.target_xz.y, rig.target_yaw, rig.pitch_rad)
+	rig.root.set_meta("arriving", false)
+
+	if rig.c4_state != null and is_instance_valid(rig.c4_state.root):
+		_set_rig_tray(rig.c4_state, 1)
+	if rig.deploy_ppb_officer:
+		_deploy_ppb_traffic_officer(rig, bool(rig.root.get_meta("second_alarm", false)))
+	unit_arrived.emit(rig.root, rig.kind)
+
+
+func _collect_wheel_nodes(node: Node, out: Array[Node3D]) -> void:
+	for c in node.get_children():
+		if c is Node3D and c.name.to_lower().begins_with("wheel"):
+			out.append(c as Node3D)
+		_collect_wheel_nodes(c, out)
+
+
+# =============================================================================
+# 3B. PPB TRAFFIC-CONTROL OFFICER (1 DRAW CALL, 0 LIGHTS, 85 M CULL, ANIMATED WAND)
+# =============================================================================
+
+func _deploy_ppb_traffic_officer(rig: ArrivalRig, is_second_alarm: bool) -> void:
+	if not is_instance_valid(rig.root):
+		return
+	for existing in _ppb_officers:
+		if existing.cruiser == rig.root and is_instance_valid(existing.root):
+			return
+
+	# In the headlights off the front corner that faces the live lane, in plain view of everyone coming up the road
+	var xf := rig.root.global_transform if rig.root.is_inside_tree() else rig.root.transform
+	var world_p := xf * Vector3(rig.officer_side_sign * PPB_OFFICER_SPOT.x, 0.0, PPB_OFFICER_SPOT.z)
+	var off_xz := Vector2(world_p.x, world_p.z)
+
+	# Ensure officer never stands inside an active MVC/building wreck bound
+	for wb: Dictionary in _query_wreck_bounds():
+		var wp: Vector3 = wb.get("pos", Vector3.ZERO)
+		var wr: float = float(wb.get("radius", 3.2)) + 0.85
+		var rel := off_xz - Vector2(wp.x, wp.z)
+		if rel.length_squared() < wr * wr:
+			var push_dir := rel.normalized() if rel.length_squared() > 1e-4 else -rig.road_fwd
+			off_xz = Vector2(wp.x, wp.z) + push_dir * (wr + 0.35)
+
+	var gy := _drive_y(off_xz.x, off_xz.y)
+	# Face oncoming traffic (-road_fwd), slightly angled toward the active travel lane
+	var face_dir := (-rig.road_fwd + rig.road_right * (rig.officer_side_sign * 0.32)).normalized()
+	var off_yaw := atan2(-face_dir.x, -face_dir.y)
+
+	var officer_root := Node3D.new()
+	officer_root.name = "PPB_Traffic_Officer_%s" % rig.root.name
+	officer_root.position = Vector3(off_xz.x, gy, off_xz.y)
+	officer_root.rotation.y = off_yaw
+	_responding_root.add_child(officer_root)
+
+	var built := _build_ppb_officer_skeleton()
+	var skel: Skeleton3D = built["skeleton"]
+	var wand_tip: Node3D = built["wand_tip"]
+	officer_root.add_child(skel)
+
+	var off := PPBOfficerRig.new()
+	off.root = officer_root
+	off.cruiser = rig.root
+	off.skel = skel
+	off.wand_tip = wand_tip
+	off.phase = float(_ppb_officers.size()) * 1.1
+	off.base_yaw = off_yaw
+	off.is_second_alarm = is_second_alarm
+	_ppb_officers.append(off)
+	active_ppb_officers.append(officer_root)
+	_pose_ppb_officer(off)
+
+
+func _ensure_ppb_officer_resources() -> void:
+	if _ppb_officer_mat == null:
+		_ppb_officer_shader = Shader.new()
+		_ppb_officer_shader.code = PPB_OFFICER_SHADER_CODE
+		_ppb_officer_mat = ShaderMaterial.new()
+		_ppb_officer_mat.shader = _ppb_officer_shader
+		_ppb_officer_mat.set_shader_parameter(&"wand_energy", PPB_WAND_ENERGY)
+
+	if _ppb_officer_mesh != null:
+		return
+	_ppb_officer_mesh = _bake_ppb_officer()
+	_ppb_officer_person = _ppb_officer_mesh != null
+	if _ppb_officer_person:
+		return
+
+	# Plain stand-in for projects where the pedestrian model is not imported
+	var bone_offsets := _ppb_officer_bone_rest_world()
+	var ppb_navy := Color(0.045, 0.082, 0.165, 1.0)     # Authentic Portland Police Bureau dark navy uniform
+	var ppb_pants := Color(0.035, 0.062, 0.125, 1.0)
+	var vest_lime := Color(0.76, 0.94, 0.14, 0.96)      # ANSI Class 2 hi-vis lime-yellow traffic vest
+	var vest_silver := Color(0.92, 0.96, 1.0, 0.85)     # Retroreflective silver traffic stripes
+	var belt_black := Color(0.09, 0.10, 0.11, 1.0)
+	var boot_black := Color(0.08, 0.085, 0.095, 1.0)
+	var gold_badge := Color(0.92, 0.74, 0.18, 0.92)     # PPB gold shield & cap badge
+	var skin := Color(0.84, 0.65, 0.50, 1.0)
+	var hair := Color(0.18, 0.13, 0.09, 1.0)
+	var wand_handle := Color(0.08, 0.09, 0.10, 1.0)
+	# Alpha = 0.0 drives bright HDR emissive orange in PPB_OFFICER_SHADER_CODE (0 lights, 0 extra draw calls!)
+	var wand_glow := Color(1.0, 0.36, 0.04, 0.0)
+
+	var st := SurfaceTool.new()
+	st.begin(Mesh.PRIMITIVE_TRIANGLES)
+
+	# Pelvis & Duty Belt (radio, holster, pouches)
+	_st_skinned_box(st, bone_offsets[PPBBone.PELVIS] + Vector3(0.0, 0.04, 0.0), Vector3(0.32, 0.16, 0.20), ppb_pants, PPBBone.PELVIS)
+	_st_skinned_box(st, bone_offsets[PPBBone.PELVIS] + Vector3(0.0, 0.10, 0.0), Vector3(0.35, 0.055, 0.23), belt_black, PPBBone.PELVIS)
+	_st_skinned_box(st, bone_offsets[PPBBone.PELVIS] + Vector3(-0.18, 0.09, 0.02), Vector3(0.06, 0.11, 0.09), belt_black, PPBBone.PELVIS)
+
+	# Chest: Dark Navy Uniform Shirt + High-Vis ANSI Traffic Vest + Silver Reflective Stripes + Gold PPB Badge
+	_st_skinned_box(st, bone_offsets[PPBBone.CHEST] + Vector3(0.0, 0.19, 0.0), Vector3(0.38, 0.42, 0.22), ppb_navy, PPBBone.CHEST)
+	_st_skinned_box(st, bone_offsets[PPBBone.CHEST] + Vector3(0.0, 0.18, 0.0), Vector3(0.40, 0.38, 0.236), vest_lime, PPBBone.CHEST)
+	_st_skinned_box(st, bone_offsets[PPBBone.CHEST] + Vector3(0.0, 0.10, 0.0), Vector3(0.412, 0.045, 0.246), vest_silver, PPBBone.CHEST)
+	_st_skinned_box(st, bone_offsets[PPBBone.CHEST] + Vector3(0.0, 0.23, 0.0), Vector3(0.412, 0.045, 0.246), vest_silver, PPBBone.CHEST)
+	_st_skinned_box(st, bone_offsets[PPBBone.CHEST] + Vector3(-0.11, 0.29, -0.125), Vector3(0.052, 0.062, 0.016), gold_badge, PPBBone.CHEST)
+
+	# Neck, Head, Hair & PPB Peaked Police Cap w/ Visor + Gold Cap Shield
+	_st_skinned_box(st, bone_offsets[PPBBone.HEAD] + Vector3(0.0, 0.02, 0.0), Vector3(0.10, 0.08, 0.10), skin, PPBBone.HEAD)
+	_st_skinned_box(st, bone_offsets[PPBBone.HEAD] + Vector3(0.0, 0.14, 0.0), Vector3(0.18, 0.21, 0.20), skin, PPBBone.HEAD)
+	_st_skinned_box(st, bone_offsets[PPBBone.HEAD] + Vector3(0.0, 0.18, 0.04), Vector3(0.19, 0.12, 0.16), hair, PPBBone.HEAD)
+	_st_skinned_box(st, bone_offsets[PPBBone.HEAD] + Vector3(0.0, 0.255, 0.0), Vector3(0.21, 0.095, 0.22), ppb_navy, PPBBone.HEAD)
+	_st_skinned_box(st, bone_offsets[PPBBone.HEAD] + Vector3(0.0, 0.225, -0.14), Vector3(0.18, 0.022, 0.10), boot_black, PPBBone.HEAD)
+	_st_skinned_box(st, bone_offsets[PPBBone.HEAD] + Vector3(0.0, 0.265, -0.115), Vector3(0.040, 0.044, 0.015), gold_badge, PPBBone.HEAD)
+
+	# Legs & Duty Boots
+	for pair: Array in [[PPBBone.HIP_L, PPBBone.KNEE_L], [PPBBone.HIP_R, PPBBone.KNEE_R]]:
+		var hb: int = int(pair[0])
+		var kb: int = int(pair[1])
+		_st_skinned_box(st, bone_offsets[hb] + Vector3(0.0, -0.22, 0.0), Vector3(0.135, 0.44, 0.145), ppb_pants, hb)
+		_st_skinned_box(st, bone_offsets[kb] + Vector3(0.0, -0.19, 0.0), Vector3(0.115, 0.38, 0.125), ppb_pants, kb)
+		_st_skinned_box(st, bone_offsets[kb] + Vector3(0.0, -0.40, -0.03), Vector3(0.11, 0.10, 0.23), boot_black, kb)
+
+	# Arms: PPB Navy Long Sleeves + Dark Tactical Gloves
+	for pair: Array in [[PPBBone.SHOULDER_L, PPBBone.ELBOW_L], [PPBBone.SHOULDER_R, PPBBone.ELBOW_R]]:
+		var sb: int = int(pair[0])
+		var eb: int = int(pair[1])
+		_st_skinned_box(st, bone_offsets[sb] + Vector3(0.0, -0.13, 0.0), Vector3(0.105, 0.26, 0.105), ppb_navy, sb)
+		_st_skinned_box(st, bone_offsets[eb] + Vector3(0.0, -0.11, 0.0), Vector3(0.090, 0.22, 0.090), ppb_navy, eb)
+		_st_skinned_box(st, bone_offsets[eb] + Vector3(0.0, -0.245, -0.01), Vector3(0.082, 0.10, 0.090), boot_black, eb)
+
+	# Emissive Orange Illuminated Traffic Control Wand in Right Hand (skinned to ElbowR — 0 extra draw calls!)
+	_st_skinned_box(st, bone_offsets[PPBBone.ELBOW_R] + Vector3(0.0, -0.275, -0.035), Vector3(0.036, 0.13, 0.036), wand_handle, PPBBone.ELBOW_R)
+	_st_skinned_box(st, bone_offsets[PPBBone.ELBOW_R] + Vector3(0.0, -0.485, -0.055), Vector3(0.044, 0.34, 0.044), wand_glow, PPBBone.ELBOW_R)
+
+	st.generate_normals()
+	_ppb_officer_mesh = st.commit()
+
+
+## The same sculpted person as the AMR medics, in PPB navy: hi-vis vest, duty belt, peaked cap and the lit wand.
+## Alpha below 1 is read by PPB_OFFICER_SHADER_CODE: 0 glows, in between is reflective.
+func _bake_ppb_officer() -> ArrayMesh:
+	var navy := Color(0.045, 0.082, 0.165, 1.0)
+	var pants := Color(0.035, 0.062, 0.125, 1.0)
+	var lime := Color(0.76, 0.94, 0.14, 0.96)
+	var silver := Color(0.92, 0.96, 1.0, 0.85)
+	var black := Color(0.055, 0.060, 0.068, 1.0)
+	var gold := Color(0.92, 0.74, 0.18, 0.92)
+	var bands: Array = [      # See PFRCrewmatesController._build_amr_articulated_skeleton()
+		["Body", black, 0.010, [[1, 0.970, 1.018]]],
+		["Body", lime, 0.008, [[1, 1.035, 1.440], [0, -0.178, 0.178]]],
+		["Body", silver, 0.011, [[1, 1.085, 1.130], [0, -0.178, 0.178]]],
+		["Body", silver, 0.011, [[1, 1.215, 1.260], [0, -0.178, 0.178]]],
+		["Body", navy, 0.012, [[1, 1.300, 1.365], [0, -0.080, 0.080], [2, 0.0, 1.0]]],
+		["Body", gold, 0.015, [[1, 1.305, 1.352], [0, -0.072, -0.036], [2, -1.0, 0.0]]],
+	]
+	for side: float in [-1.0, 1.0]:
+		bands.append(["Body", silver, 0.011, [[1, 1.260, 1.445], [0, minf(side * 0.092, side * 0.130), maxf(side * 0.092, side * 0.130)]]])
+	for limb: String in ["Arm_L", "Arm_R"]:
+		bands.append([limb, gold, 0.004, [[1, -0.105, -0.060], [0, -0.060, -0.030] if limb == "Arm_L" else [0, 0.030, 0.060]]])
+	var crown := CylinderMesh.new()
+	crown.top_radius = 0.124
+	crown.bottom_radius = 0.100
+	crown.height = 0.062
+	crown.radial_segments = 20
+	crown.rings = 1
+	var band := CylinderMesh.new()
+	band.top_radius = 0.101
+	band.bottom_radius = 0.101
+	band.height = 0.034
+	band.radial_segments = 20
+	band.rings = 1
+	var peak := CylinderMesh.new()
+	peak.top_radius = 0.092
+	peak.bottom_radius = 0.096
+	peak.height = 0.008
+	peak.radial_segments = 20
+	peak.rings = 1
+	var shield := BoxMesh.new()
+	shield.size = Vector3(0.030, 0.040, 0.010)
+	var pouch := BoxMesh.new()
+	pouch.size = Vector3(0.050, 0.125, 0.085)
+	var grip := CylinderMesh.new()
+	grip.top_radius = 0.017
+	grip.bottom_radius = 0.019
+	grip.height = 0.14
+	grip.radial_segments = 12
+	grip.rings = 1
+	var wand := CapsuleMesh.new()
+	wand.radius = 0.022
+	wand.height = 0.35
+	wand.radial_segments = 12
+	wand.rings = 3
+	var oval := Basis.from_scale(Vector3(1.0, 1.0, 1.16))
+	var extras: Array = [
+		[band, Transform3D(oval, Vector3(0.0, 0.212, -0.014)), black, PPBBone.HEAD],
+		[crown, Transform3D(Basis(Vector3.RIGHT, 0.05) * oval, Vector3(0.0, 0.258, -0.016)), navy, PPBBone.HEAD],
+		[peak, Transform3D(Basis(Vector3.RIGHT, -0.26) * Basis.from_scale(Vector3(0.94, 1.0, 0.86)), Vector3(0.0, 0.192, -0.098)), black, PPBBone.HEAD],
+		[shield, Transform3D(Basis(Vector3.RIGHT, 0.20), Vector3(0.0, 0.246, -0.136)), gold, PPBBone.HEAD],
+		[pouch, Transform3D(Basis.IDENTITY, Vector3(0.190, 0.060, 0.015)), black, PPBBone.PELVIS],
+		[pouch, Transform3D(Basis.from_scale(Vector3(0.9, 0.75, 0.8)), Vector3(-0.186, 0.080, -0.010)), black, PPBBone.PELVIS],
+		[grip, Transform3D(Basis(Vector3.RIGHT, 0.10), Vector3(0.0, -0.300, -0.040)), black, PPBBone.ELBOW_R],
+		[wand, Transform3D(Basis(Vector3.RIGHT, 0.10), Vector3(0.0, -0.530, -0.063)), Color(1.0, 0.36, 0.04, 0.0), PPBBone.ELBOW_R],
+	]
+	return PFRCrewmatesController.bake_person({
+		"Jacket": navy, "Trim": black, "Pants": pants, "Hair": Color(0.10, 0.07, 0.05), "Skin": Color(0.62, 0.38, 0.26), "Eye": Color(0.02, 0.02, 0.02),
+		"Shoes": black, "Sole": black, "Glove": black}, bands, extras)
+
+
+func _ppb_officer_bone_defs() -> Array:
+	return [
+		["Pelvis",    -1, Vector3(0.0, 0.90, 0.0)],
+		["Chest",      0, Vector3(0.0, 0.16, 0.0)],
+		["Head",       1, Vector3(0.0, 0.42, 0.0)],
+		["HipL",       0, Vector3(-0.105, -0.02, 0.0)],
+		["KneeL",      3, Vector3(0.0, -0.44, 0.0)],
+		["HipR",       0, Vector3( 0.105, -0.02, 0.0)],
+		["KneeR",      5, Vector3(0.0, -0.44, 0.0)],
+		["ShoulderL",  1, Vector3(-0.225, 0.34, 0.0)],
+		["ElbowL",     7, Vector3(0.0, -0.27, 0.0)],
+		["ShoulderR",  1, Vector3( 0.225, 0.34, 0.0)],
+		["ElbowR",     9, Vector3(0.0, -0.27, 0.0)],
+	]
+
+
+func _ppb_officer_bone_rest_world() -> Array[Vector3]:
+	var defs := _ppb_officer_bone_defs()
+	var out: Array[Vector3] = []
+	for i in range(defs.size()):
+		var bd: Array = defs[i]
+		var p_idx: int = int(bd[1])
+		var off: Vector3 = bd[2] as Vector3
+		out.append((out[p_idx] + off) if p_idx >= 0 else off)
+	return out
+
+
+func _build_ppb_officer_skeleton() -> Dictionary:
+	_ensure_ppb_officer_resources()
+	var skel := Skeleton3D.new()
+	skel.name = "PPB_Officer_Skeleton"
+	var defs: Array = PFRCrewmatesController.PERSON_BONES if _ppb_officer_person else _ppb_officer_bone_defs()
+	for i in range(defs.size()):
+		var bd: Array = defs[i]
+		skel.add_bone(str(bd[0]))
+		var p_idx: int = int(bd[1])
+		if p_idx >= 0:
+			skel.set_bone_parent(i, p_idx)
+		skel.set_bone_rest(i, Transform3D(Basis.IDENTITY, bd[2] as Vector3))
+	skel.reset_bone_poses()
+
+	var mi := MeshInstance3D.new()
+	mi.name = "PPB_Officer_Mesh"
+	mi.mesh = _ppb_officer_mesh
+	mi.material_override = _ppb_officer_mat
+	mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	mi.visibility_range_end = PPB_OFFICER_VIS_END
+	mi.visibility_range_end_margin = 8.0
+	skel.add_child(mi)
+	mi.skeleton = NodePath("..")
+	mi.skin = skel.create_skin_from_rest_transforms()
+
+	# Zero-draw-call BoneAttachment3D + WandTip marker tracking the glowing orange tip of the wand!
+	var attach := BoneAttachment3D.new()
+	attach.name = "WandBoneAttach"
+	attach.bone_name = "ElbowR"
+	skel.add_child(attach)
+	var wand_tip := Node3D.new()
+	wand_tip.name = "WandTip"
+	wand_tip.position = Vector3(0.0, -0.70, -0.08)
+	wand_tip.set_meta("emissive_color", Color(1.0, 0.36, 0.04))
+	wand_tip.set_meta("emissive_energy", PPB_WAND_ENERGY)
+	attach.add_child(wand_tip)
+
+	return {"skeleton": skel, "wand_tip": wand_tip}
+
+
+func _st_skinned_box(st: SurfaceTool, center: Vector3, size: Vector3, col: Color, bone_idx: int) -> void:
+	var hx := size.x * 0.5
+	var hy := size.y * 0.5
+	var hz := size.z * 0.5
+	var c := [
+		center + Vector3(-hx, -hy, -hz), center + Vector3( hx, -hy, -hz),
+		center + Vector3( hx,  hy, -hz), center + Vector3(-hx,  hy, -hz),
+		center + Vector3(-hx, -hy,  hz), center + Vector3( hx, -hy,  hz),
+		center + Vector3( hx,  hy,  hz), center + Vector3(-hx,  hy,  hz),
+	]
+	var faces := [
+		[0, 1, 2, 3], [5, 4, 7, 6], [4, 0, 3, 7],
+		[1, 5, 6, 2], [3, 2, 6, 7], [4, 5, 1, 0],
+	]
+	var bones := PackedInt32Array([bone_idx, 0, 0, 0])
+	var weights := PackedFloat32Array([1.0, 0.0, 0.0, 0.0])
+	for f: Array in faces:
+		for k: int in [0, 1, 2, 0, 2, 3]:
+			st.set_color(col)
+			st.set_bones(bones)
+			st.set_weights(weights)
+			st.add_vertex(c[int(f[k])] as Vector3)
+
+
+func _animate_ppb_officers(delta: float) -> void:
+	if _ppb_officers.is_empty():
+		return
+	for off in _ppb_officers:
+		if not is_instance_valid(off.skel):
+			continue
+		off.phase += delta
+		_pose_ppb_officer(off)
+
+
+## Traffic control in two beats: the wand arm sweeps the lane through twice, then the free palm goes up and holds them.
+## Hips, shoulders, elbows and head each run a little behind the joint that drives them, and the boots never leave the road.
+func _pose_ppb_officer(off: PPBOfficerRig) -> void:
+	var skel := off.skel
+	var t := off.phase
+	var u := fposmod(t / PPB_OFFICER_CYCLE_S, 1.0)
+	var hold := _officer_hold(u)
+	var hold_late := _officer_hold(u - 0.035)
+	var sweep := _officer_sweep(u)                 # 0 wand out over the lane .. 1 drawn across the chest
+	var sweep_late := _officer_sweep(u - 0.030)
+	var breathe := sin(t * 1.7)
+
+	# Weight rolls onto the left boot as the wand comes across, and settles square for the stop
+	var lean := lerpf(sweep_late * 2.0 - 1.0, 0.25, hold)
+	var pelvis_at := Vector3(-0.040 * lean, 0.889 - 0.010 * absf(lean) - 0.006 * sweep + breathe * 0.002, 0.0)
+	var q_pelvis := Quaternion.from_euler(Vector3(-0.02, 0.09 * lean * (1.0 - hold), -0.035 * lean))
+	skel.set_bone_pose_position(PPBBone.PELVIS, pelvis_at)
+	skel.set_bone_pose_rotation(PPBBone.PELVIS, q_pelvis)
+	var twist := lerpf(lerpf(-0.24, 0.26, sweep), -0.10, hold)
+	skel.set_bone_pose_rotation(PPBBone.CHEST, Quaternion.from_euler(
+			Vector3(-0.045 - 0.05 * sweep * (1.0 - hold) + breathe * 0.008, twist, 0.030 * lean + 0.02 * hold)))
+
+	# Eyes work the road: a look one way, a pause, a look the other. The stop goes straight at the driver being held.
+	var scan_raw := sin(t * 0.95 + 0.6)
+	var scan := scan_raw / sqrt(scan_raw * scan_raw + 0.12)
+	var look := lerpf(scan * 0.55, 0.06 * scan, hold_late * 0.8)
+	skel.set_bone_pose_rotation(PPBBone.HEAD, Quaternion.from_euler(
+			Vector3(-0.03 + 0.05 * hold_late + sin(t * 2.3) * 0.012, look - twist * 0.75, -look * 0.10)))
+
+	_plant_officer_boot(skel, PPBBone.HIP_L, PPBBone.KNEE_L, pelvis_at, q_pelvis, Vector3(-0.175, 0.0, -0.055))
+	_plant_officer_boot(skel, PPBBone.HIP_R, PPBBone.KNEE_R, pelvis_at, q_pelvis, Vector3(0.175, 0.0, 0.065))
+
+	# Wand arm: out over the lane at shoulder height, drawn through to the far hip, then upright beside the head
+	var q_out := Quaternion.from_euler(Vector3(0.42, 0.0, 1.30))
+	var q_in := Quaternion.from_euler(Vector3(1.18, 0.38, -0.16))
+	var q_up := Quaternion.from_euler(Vector3(1.05, -0.25, 0.62))
+	var sh_r := q_out.slerp(q_in, sweep).slerp(q_up, hold)
+	var el_r := lerpf(lerpf(0.22, 1.12, sweep_late), 1.62 + 0.05 * sin(t * 3.1), hold_late)
+	skel.set_bone_pose_rotation(PPBBone.SHOULDER_R, sh_r)
+	skel.set_bone_pose_rotation(PPBBone.ELBOW_R, Quaternion.from_euler(Vector3(el_r, 0.0, 0.10 * sweep_late * (1.0 - hold))))
+
+	# Free arm: rides easy at the belt, echoes the wave, then drives out flat-palmed at the traffic
+	var q_rest := Quaternion.from_euler(Vector3(0.10 + 0.16 * sweep_late, 0.0, -0.24))
+	var q_stop := Quaternion.from_euler(Vector3(1.48 + breathe * 0.015, 0.0, -0.20))
+	skel.set_bone_pose_rotation(PPBBone.SHOULDER_L, q_rest.slerp(q_stop, hold))
+	# The elbow folds on the way up and snaps straight at the end, like a real "stop"
+	var el_l := lerpf(0.62 + 0.18 * sweep_late, 0.10, hold_late) + 0.75 * sin(PI * hold) * (1.0 - hold_late * 0.5)
+	skel.set_bone_pose_rotation(PPBBone.ELBOW_L, Quaternion.from_euler(Vector3(el_l, 0.0, 0.0)))
+	# Keep BoneAttachment3D / WandTip synced immediately (also works cleanly in headless steps!)
+	if is_instance_valid(off.wand_tip) and off.wand_tip.get_parent() is BoneAttachment3D:
+		var att := off.wand_tip.get_parent() as BoneAttachment3D
+		att.transform = skel.get_bone_global_pose(PPBBone.ELBOW_R)
+
+
+## 0 while traffic is waved through, 1 while it is held.
+static func _officer_hold(u: float) -> float:
+	u = fposmod(u, 1.0)
+	return smoothstep(PPB_OFFICER_SWEEP_PART - 0.02, PPB_OFFICER_SWEEP_PART + 0.10, u) * (1.0 - smoothstep(0.90, 1.0, u))
+
+
+## Two sweeps: a brisk pull across the chest and a slower reach back out.
+static func _officer_sweep(u: float) -> float:
+	u = fposmod(u, 1.0)
+	if u >= PPB_OFFICER_SWEEP_PART:
+		return 0.0
+	var beat := fposmod(u / PPB_OFFICER_SWEEP_PART * 2.0, 1.0)
+	return smoothstep(0.0, 0.44, beat) * (1.0 - smoothstep(0.50, 1.0, beat))
+
+
+## Two-bone leg solve, so hips can sway over boots that stay where they are. `sole` is in the officer's own space.
+static func _plant_officer_boot(skel: Skeleton3D, hip: int, knee: int, pelvis_at: Vector3, q_pelvis: Quaternion, sole: Vector3) -> void:
+	var thigh := skel.get_bone_rest(knee).origin.length()
+	var shin := PFRCrewmatesController.PERSON_SHIN if skel.get_bone_count() > PPBBone.size() else thigh + 0.01      # knee to sole
+	var to_sole := q_pelvis.inverse() * (sole - pelvis_at) - skel.get_bone_rest(hip).origin
+	var reach := clampf(to_sole.length(), 0.3, (thigh + shin) * 0.9995)
+	var bend := PI - acos(clampf((thigh * thigh + shin * shin - reach * reach) / (2.0 * thigh * shin), -1.0, 1.0))
+	var lead := asin(clampf(shin * sin(bend) / reach, -1.0, 1.0))
+	skel.set_bone_pose_rotation(hip, Quaternion(Vector3.DOWN, to_sole.normalized()) * Quaternion(Vector3.RIGHT, lead))
+	skel.set_bone_pose_rotation(knee, Quaternion(Vector3.RIGHT, -bend))
+
 
 
 func step_tray_animation(delta: float) -> void:
@@ -815,8 +1713,10 @@ func _st_halo(st: SurfaceTool, pos: Vector3, facing: Vector3, radius: float, tin
 
 
 func _add_vehicle_collider(parent: Node3D, body_name: String, center: Vector3, size: Vector3) -> StaticBody3D:
-	var sb := StaticBody3D.new()
+	# AnimatableBody3D inherits StaticBody3D and moves cleanly in Jolt Physics during Code-3 arrivals!
+	var sb := AnimatableBody3D.new()
 	sb.name = body_name
+	sb.sync_to_physics = false
 	sb.collision_layer = LAYER_VEHICLE
 	sb.collision_mask = 0
 	var cs := CollisionShape3D.new()
@@ -848,20 +1748,42 @@ func _sample_ground_y(gx: float, gz: float) -> float:
 	return _z0 + 0.08
 
 
+func _drive_y(gx: float, gz: float) -> float:
+	## Asphalt under a tyre or a boot: the road meshes ride above the bare DEM.
+	return world_data.sample_drive_height(gx, gz) if world_data else _z0 + 0.08
+
+
 func _align_to_terrain_slope(node: Node3D, gx: float, gz: float, yaw_rad: float) -> void:
-	if world_data == null:
-		node.rotation = Vector3(0.0, yaw_rad, 0.0)
-		return
-	var up := world_data.sample_normal(gx, gz, 2.5)
-	if up.y < 0.7:
-		up = Vector3.UP
+	_align_to_terrain_slope_with_pitch(node, gx, gz, yaw_rad, 0.0)
+
+
+func _align_to_terrain_slope_with_pitch(node: Node3D, gx: float, gz: float, yaw_rad: float, pitch_rad: float) -> void:
+	## Sets height, pitch and roll from the plane through the four tyre contact patches. pitch_rad is suspension travel
+	## on top of the road's own slope.
 	var fwd_flat := Vector3(-sin(yaw_rad), 0.0, -cos(yaw_rad))
-	var right := fwd_flat.cross(up).normalized()
-	if right.length_squared() < 1e-4:
-		node.rotation = Vector3(0.0, yaw_rad, 0.0)
-		return
-	var fwd := up.cross(right).normalized()
-	node.basis = Basis(right, up, -fwd).orthonormalized()
+	var right_flat := Vector3(-fwd_flat.z, 0.0, fwd_flat.x)
+	var wheels := _wheel_layout(node)
+	var front := Vector3(gx, 0.0, gz) - fwd_flat * wheels.y
+	var rear := Vector3(gx, 0.0, gz) - fwd_flat * wheels.z
+	var side := right_flat * wheels.x
+	var fl := _drive_y(front.x - side.x, front.z - side.z)
+	var fr := _drive_y(front.x + side.x, front.z + side.z)
+	var rl := _drive_y(rear.x - side.x, rear.z - side.z)
+	var rr := _drive_y(rear.x + side.x, rear.z + side.z)
+
+	var axle_base := wheels.z - wheels.y
+	var climb := clampf((fl + fr - rl - rr) * 0.5 / axle_base, -0.40, 0.40)              # rise per metre, nose up
+	var cant := clampf((fr + rr - fl - rl) * 0.5 / (wheels.x * 2.0), -0.25, 0.25)        # rise per metre, right side up
+	# The axles are not centred on the model's origin: carry the mean height along the slope to it
+	node.position.y = (fl + fr + rl + rr) * 0.25 + climb * (wheels.y + wheels.z) * 0.5 + TYRE_LIFT_M
+	var fwd := (fwd_flat + Vector3.UP * climb).normalized()
+	var up := (right_flat + Vector3.UP * cant).cross(fwd).normalized()
+	var base_b := Basis(fwd.cross(up), up, -fwd).orthonormalized()
+	node.basis = base_b * Basis(Vector3.RIGHT, pitch_rad) if absf(pitch_rad) > 1e-5 else base_b
+
+
+func _wheel_layout(node: Node3D) -> Vector3:
+	return WHEEL_LAYOUT.get(str(node.get_meta("unit_kind", "")), WHEEL_LAYOUT_DEFAULT)
 
 
 func _load_glb_instance(path: String) -> Node3D:

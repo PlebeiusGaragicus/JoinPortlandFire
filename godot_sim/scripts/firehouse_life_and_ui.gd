@@ -19,6 +19,8 @@ extends CanvasLayer
 ##      - [1] Take a 2-Hour Nap (smooth 1.4s fade-to-black, +2.0h shift clock, restores air/stamina).
 ##      - [2] Sleep Until Next Call (fade-to-black, +3.5..6.0h advance, red night-vision bunkroom alert
 ##        vignette + emits `wake_up_for_call` for instant BOEC 2-tone dispatch!).
+##   3. V13 Shift & Career card in the [I] menu, and Station 9 routines (coffee, rig check, SCBA top-off).
+##      Both need set_shift_systems(). The routines report what to refill; main.gd owns the tank and the air bottle.
 
 signal menu_toggled(is_open: bool)
 signal crew_role_changed(role_id: String)
@@ -29,6 +31,8 @@ signal time_scale_changed(mode: String)
 signal helmet_rank_changed(rank: String)
 signal hud_mode_toggled(dev_drawer_open: bool)
 signal nap_completed(new_hour: float)
+signal auto_dispatch_toggled(on: bool)
+signal routine_completed(result: Dictionary)
 
 # 12x Shift Speed: 12 game seconds per real second = 1 game hour every 5 real minutes -> 2 real hrs = 24h shift!
 const SHIFT_12X_HOURS_PER_SEC: float = 12.0 / 3600.0
@@ -43,6 +47,21 @@ const DORM_Y_MIN: float = 3.6
 const DORM_Y_MAX: float = 6.0
 const DORM_Z_MIN: float = -0.5
 const DORM_Z_MAX: float = 8.2
+
+# Station 9 routines. Spots are (x, height above st9_z0, z), measured from the props they belong to.
+const COFFEE_SPOTS: Array[Vector3] = [Vector3(-14.50, 4.19, 3.15), Vector3(-15.05, 0.16, 7.66)]   # F2 Bunn, F1 drip brewer
+const COFFEE_REACH_M: float = 1.7
+const COFFEE_BUFF_SEC: float = 600.0
+const COFFEE_BUFF_MULT: float = 1.12
+const SCBA_BENCH_MIN := Vector2(-4.4, -9.0)       # ready bench between the bays, centred on (-2.90, -7.40)
+const SCBA_BENCH_MAX := Vector2(-1.4, -5.8)
+const RIG_CHECK_XP: int = 25
+const RIG_CHECK_EVERY_H: float = 24.0             # shift-clock hours
+const RIG_TANK_GAL: float = 500.0
+const RIG_NOSE_MIN := Vector2(-2.6, -7.2)         # Engine 9 local x/z, off the front bumper: clear of every
+const RIG_NOSE_MAX := Vector2(2.6, -4.2)          # compartment and pump-panel reach, which also use [E]
+const RIG_PARKED_POS := Vector3(-22.2, 0.08, -4.55)
+const FLOOR_TOLERANCE_M: float = 1.2
 
 # Authentic PF&R Engine 9 Crew Roles & Local Seat Camera Offsets
 const CREW_ROLES: Array[Dictionary] = [
@@ -111,6 +130,9 @@ var world_data: WorldData = null
 var player: PlayerController = null
 var weather_ctrl: WeatherLightingController = null
 var hud: SimHUD = null
+var career: Node = null            # IncidentCommandDebrief
+var dispatch_mgr: Node = null      # DispatchManager
+var engine9: Node3D = null
 
 # Live firefighter gear state
 var _tool_name: String = ""
@@ -133,6 +155,9 @@ var _shift_apply_accum: float = 0.0
 var _ui_clock_accum: float = 0.0
 var _syncing_time_slider: bool = false
 var _last_key_frame: int = -1
+var _coffee_left_s: float = 0.0
+var _shift_hours: float = 0.0          # shift clock since launch; naps count, scrubbing the slider does not
+var _rig_check_at_h: float = -RIG_CHECK_EVERY_H
 
 # UI Nodes
 var _ui_root: Control = null
@@ -150,6 +175,10 @@ var _on_air_btn: Button = null
 var _helmet_btn: Button = null
 var _drop_btn: Button = null
 var _hud_mode_btn: Button = null
+var _career_lbl: RichTextLabel = null
+var _career_bar: ProgressBar = null
+var _auto_btn: Button = null
+var _bunk_call_btn: Button = null
 
 var _bunk_backdrop: ColorRect = null
 var _bunk_panel: PanelContainer = null
@@ -179,6 +208,17 @@ func setup(wd: WorldData, player_ref: PlayerController, wx_ref: WeatherLightingC
 	_is_setup = true
 	_build_ui()
 	_refresh_all_ui()
+
+
+## Connects the career save, live dispatch and the rig. Any of them may be null.
+func set_shift_systems(career_ref: Node, dispatch_ref: Node, engine_ref: Node3D = null) -> void:
+	career = career_ref
+	dispatch_mgr = dispatch_ref
+	engine9 = engine_ref
+	if career != null and career.has_signal("career_updated"):
+		if not career.is_connected("career_updated", _on_career_updated):
+			career.connect("career_updated", _on_career_updated)
+	_refresh_career_card()
 
 
 func toggle_gear_menu(force_state: int = -1) -> bool:
@@ -215,8 +255,103 @@ func get_prompt_for_player(player_pos: Vector3) -> String:
 	if _sleep_active or _bunk_modal_open or is_menu_open:
 		return ""
 	if near_dorm_bunk(player_pos):
-		return "[E] Rest at Station 9 Bunk (Take Nap / Sleep Until Next Call)"
+		return "[E] Rest at Station 9 Bunk (Take Nap / Sleep Until Next Alarm)"
+	match _routine_at(player_pos):
+		"coffee":
+			return "[E] Pour Fresh Stumptown Coffee (+12% Sprint Stamina Shift Buff)"
+		"rig_check":
+			return "[E] Perform Daily Engine 9 Rig Check (+25 Career XP & Full 500 Gal Tank)"
+		"scba_topoff":
+			return "[E] Top Off 3M Scott SCBA to 4500 PSI"
 	return ""
+
+
+## Runs the Station 9 routine at `wpos`: {"consumed": bool, "did": String, "msg": String}. `did` is "coffee",
+## "rig_check", "scba_topoff", "bunk" or "". The caller shows `msg` and applies, when present:
+## "refill_tank_gal" to the pump panel and "refill_psi" to the air bottle.
+func interact_station_routine(wpos: Vector3) -> Dictionary:
+	var out := {"consumed": false, "did": "", "msg": ""}
+	if is_blocking_input():
+		return out
+	if interact_dorm_bunk(wpos):
+		out["consumed"] = true
+		out["did"] = "bunk"
+		return out
+	var did := _routine_at(wpos)
+	if did == "":
+		return out
+	out["consumed"] = true
+	out["did"] = did
+	match did:
+		"coffee":
+			_coffee_left_s = COFFEE_BUFF_SEC
+			out["msg"] = "FRESH STUMPTOWN COFFEE — +12% sprint for 10 minutes"
+		"rig_check":
+			_rig_check_at_h = _shift_hours
+			out["refill_tank_gal"] = RIG_TANK_GAL
+			out["msg"] = "ENGINE 9 RIG CHECK COMPLETE — 500 gal tank full"
+			if career != null and career.has_method("add_career_xp"):
+				career.call("add_career_xp", RIG_CHECK_XP)
+				out["xp"] = RIG_CHECK_XP
+				out["msg"] += ", +%d career XP" % RIG_CHECK_XP
+		"scba_topoff":
+			_air_psi = MAX_AIR_PSI
+			out["refill_psi"] = MAX_AIR_PSI
+			out["msg"] = "3M SCOTT SCBA TOPPED OFF — 4500 PSI"
+			_refresh_status_strip()
+	routine_completed.emit(out)
+	return out
+
+
+## 1.12 for 10 minutes after a coffee, otherwise 1.0.
+func get_coffee_buff_mult() -> float:
+	return COFFEE_BUFF_MULT if _coffee_left_s > 0.0 else 1.0
+
+
+func get_coffee_buff_left_s() -> float:
+	return _coffee_left_s
+
+
+func is_rig_check_due() -> bool:
+	return _shift_hours - _rig_check_at_h >= RIG_CHECK_EVERY_H
+
+
+func set_live_auto_dispatch(on: bool) -> void:
+	if dispatch_mgr == null or not dispatch_mgr.has_method("set_auto_dispatch_enabled"):
+		return
+	dispatch_mgr.call("set_auto_dispatch_enabled", on)
+	_refresh_career_card()
+	auto_dispatch_toggled.emit(on)
+
+
+func is_live_auto_dispatch() -> bool:
+	return dispatch_mgr != null and dispatch_mgr.get("auto_dispatch_enabled") == true
+
+
+func _routine_at(p: Vector3) -> String:
+	var z0 := world_data.st9_z0 if world_data else 48.60
+	for spot in COFFEE_SPOTS:
+		if absf(p.y - z0 - spot.y) <= FLOOR_TOLERANCE_M and Vector2(p.x - spot.x, p.z - spot.z).length() <= COFFEE_REACH_M:
+			return "coffee"
+	if absf(p.y - z0) > FLOOR_TOLERANCE_M:
+		return ""
+	if p.x >= SCBA_BENCH_MIN.x and p.x <= SCBA_BENCH_MAX.x and p.z >= SCBA_BENCH_MIN.y and p.z <= SCBA_BENCH_MAX.y:
+		return "scba_topoff"
+	if is_rig_check_due():
+		var rig := engine9.global_transform if is_instance_valid(engine9) \
+			else Transform3D(Basis(Vector3.UP, PI * 0.5), RIG_PARKED_POS + Vector3(0.0, z0, 0.0))
+		var l := rig.affine_inverse() * p
+		if DispatchManager.is_in_quarters(rig.origin) and l.x >= RIG_NOSE_MIN.x and l.x <= RIG_NOSE_MAX.x \
+				and l.z >= RIG_NOSE_MIN.y and l.z <= RIG_NOSE_MAX.y:
+			return "rig_check"
+	return ""
+
+
+func _has_active_call() -> bool:
+	if dispatch_mgr == null:
+		return false
+	var c: Variant = dispatch_mgr.get("active_call")
+	return c is Dictionary and not (c as Dictionary).is_empty()
 
 
 func interact_dorm_bunk(player_pos: Vector3) -> bool:
@@ -372,7 +507,8 @@ func handle_key_event(event: InputEventKey) -> bool:
 				start_nap_2h()
 				return true
 			KEY_2:
-				start_sleep_until_call()
+				if not _has_active_call():
+					start_sleep_until_call()
 				return true
 			KEY_ESCAPE, KEY_E:
 				_close_bunk_modal(true)
@@ -420,6 +556,9 @@ func handle_key_event(event: InputEventKey) -> bool:
 			KEY_U:
 				toggle_dev_drawer()
 				return true
+			KEY_L:
+				set_live_auto_dispatch(not is_live_auto_dispatch())
+				return true
 		return true
 
 	return false
@@ -444,6 +583,9 @@ func _process(delta: float) -> void:
 	if not _is_setup:
 		return
 
+	_coffee_left_s = maxf(0.0, _coffee_left_s - delta)
+	_shift_hours += delta * (SHIFT_12X_HOURS_PER_SEC if time_mode == "shift_12x" else 1.0 / 3600.0)
+
 	# 1. Advance 12x Shift-Speed Clock cleanly
 	if time_mode == "shift_12x" and not _sleep_active:
 		step_shift_clock(delta)
@@ -464,6 +606,7 @@ func _process(delta: float) -> void:
 		_refresh_quick_chip()
 		if is_menu_open:
 			_refresh_status_strip()
+			_refresh_career_card()
 			_sync_manual_slider()
 		elif _bunk_modal_open and _bunk_time_lbl != null and weather_ctrl != null:
 			_bunk_time_lbl.text = "CURRENT STATION 9 CLOCK: %s  (%s)" % [weather_ctrl.get_time_string(), _time_mode_badge()]
@@ -479,6 +622,10 @@ func _open_bunk_modal() -> void:
 	Input.set_mouse_mode(Input.MOUSE_MODE_VISIBLE)
 	if _bunk_time_lbl != null and weather_ctrl != null:
 		_bunk_time_lbl.text = "CURRENT STATION 9 CLOCK: %s  (%s)" % [weather_ctrl.get_time_string(), _time_mode_badge()]
+	if _bunk_call_btn != null:
+		_bunk_call_btn.disabled = _has_active_call()
+		_bunk_call_btn.text = "[2] Sleep Until Next Alarm\n     " + ("Not available: Engine 9 is on a call" if _bunk_call_btn.disabled \
+			else "Advances shift +3.5–6.0 hrs -> 2-Tone BOEC Alarm wakes crew!")
 	if _bunk_backdrop != null:
 		_bunk_backdrop.visible = true
 
@@ -539,6 +686,7 @@ func _tick_sleep_sequence(delta: float) -> void:
 
 func _execute_sleep_midpoint() -> void:
 	_sleep_midpoint_done = true
+	_shift_hours += _sleep_delta_hours
 	var new_hour := 0.0
 	if weather_ctrl != null:
 		new_hour = fposmod(weather_ctrl.time_of_day + _sleep_delta_hours, 24.0)
@@ -692,6 +840,33 @@ func _build_gear_and_role_popup() -> void:
 	_status_strip_lbl.add_theme_font_size_override("normal_font_size", 12)
 	strip_pc.add_child(_status_strip_lbl)
 
+	# Shift & Career card
+	vb.add_child(_section_lbl("SHIFT & CAREER"))
+	var career_pc := PanelContainer.new()
+	career_pc.name = "ShiftCareerCard"
+	career_pc.add_theme_stylebox_override("panel", _panel_style(Color(0.060, 0.052, 0.030, 0.92), Color(1.0, 0.80, 0.30, 0.40), 8, 10))
+	vb.add_child(career_pc)
+	var career_vb := VBoxContainer.new()
+	career_vb.add_theme_constant_override("separation", 6)
+	career_pc.add_child(career_vb)
+	_career_lbl = RichTextLabel.new()
+	_career_lbl.bbcode_enabled = true
+	_career_lbl.fit_content = true
+	_career_lbl.scroll_active = false
+	_career_lbl.add_theme_font_size_override("normal_font_size", 12)
+	_career_lbl.add_theme_font_size_override("bold_font_size", 12)
+	career_vb.add_child(_career_lbl)
+	_career_bar = ProgressBar.new()
+	_career_bar.max_value = 1.0
+	_career_bar.step = 0.0
+	_career_bar.show_percentage = false
+	_career_bar.custom_minimum_size = Vector2(0, 6)
+	_career_bar.add_theme_font_size_override("font_size", 1)
+	_career_bar.add_theme_stylebox_override("background", _bar_style(Color(1.0, 1.0, 1.0, 0.12)))
+	_career_bar.add_theme_stylebox_override("fill", _bar_style(Color(1.0, 0.80, 0.30)))
+	career_vb.add_child(_career_bar)
+	_auto_btn = _make_action_btn(career_vb, "", func(): set_live_auto_dispatch(not is_live_auto_dispatch()))
+
 	# Section 1: PF&R Engine 9 & Battalion 4 Crew Roles
 	vb.add_child(_section_lbl("ENGINE 9 & BATTALION 4 CREW ROLES  (HOTKEYS 1–5)"))
 	var role_grid := GridContainer.new()
@@ -830,7 +1005,8 @@ func _build_bunk_rest_modal() -> void:
 	vb.add_child(nap_btn)
 
 	var call_btn := Button.new()
-	call_btn.text = "[2] Sleep Until Next Call\n     Advances shift +3.5–6.0 hrs -> 2-Tone BOEC Alarm wakes crew!"
+	_bunk_call_btn = call_btn
+	call_btn.text = "[2] Sleep Until Next Alarm\n     Advances shift +3.5–6.0 hrs -> 2-Tone BOEC Alarm wakes crew!"
 	call_btn.alignment = HORIZONTAL_ALIGNMENT_LEFT
 	call_btn.focus_mode = Control.FOCUS_NONE
 	call_btn.add_theme_font_size_override("font_size", 12)
@@ -895,6 +1071,13 @@ func _build_sleep_and_alert_overlays() -> void:
 	_alert_banner.add_child(_alert_label)
 
 
+func _bar_style(col: Color) -> StyleBoxFlat:
+	var sb := StyleBoxFlat.new()
+	sb.bg_color = col
+	sb.set_corner_radius_all(3)
+	return sb
+
+
 func _section_lbl(txt: String) -> Label:
 	var l := Label.new()
 	l.text = txt
@@ -924,7 +1107,38 @@ func _refresh_all_ui() -> void:
 	_refresh_role_buttons()
 	_refresh_time_buttons()
 	_refresh_action_buttons()
+	_refresh_career_card()
 	_sync_manual_slider()
+
+
+func _on_career_updated(_summary: Dictionary) -> void:
+	if is_menu_open:
+		_refresh_career_card()
+
+
+func _refresh_career_card() -> void:
+	if _career_lbl == null:
+		return
+	if career != null and career.has_method("get_career_summary"):
+		var c: Dictionary = career.call("get_career_summary")
+		var goal := "%d XP" % int(c["total_xp"])
+		if str(c["next_rank"]) != "":
+			goal += ", %d to %s" % [int(c["xp_to_next"]), c["next_rank"]]
+		var best := "none yet" if float(c["best_turnout_s"]) < 0.0 else "%.1f s" % float(c["best_turnout_s"])
+		var medals: Array = c["medals"]
+		_career_lbl.text = "RANK: [color=#ffd04d][b]%s[/b][/color]  (%s)\nCALLS: [b]%d[/b]  |  VICTIMS RESCUED: [b]%d[/b]  |  FIRES OUT: [b]%d[/b]  |  BEST TURNOUT: [b]%s[/b]\nMEDALS: %s" % [
+			c["rank_title"], goal, int(c["total_calls"]), int(c["victims_rescued"]), int(c["fires_extinguished"]), best,
+			"none yet" if medals.is_empty() else "[color=#ffd04d]%s[/color]" % "  ·  ".join(PackedStringArray(medals))]
+		_career_bar.value = float(c["rank_progress"])
+	else:
+		_career_lbl.text = "Career record unavailable"
+	if _coffee_left_s > 0.0:
+		_career_lbl.text += "\nCOFFEE: +12%% sprint, %d:%02d left" % [int(_coffee_left_s) / 60, int(_coffee_left_s) % 60]
+	var on := is_live_auto_dispatch()
+	_auto_btn.disabled = dispatch_mgr == null
+	_auto_btn.text = "[L] Live Shift Auto-Dispatch (Organic 24-Hr Calls): %s" % ("ON" if on else "OFF")
+	_auto_btn.add_theme_stylebox_override("normal", _btn_style(Color(0.08, 0.28, 0.17, 0.95), Color(0.30, 0.95, 0.61, 0.85)) if on \
+		else _btn_style(Color(0.07, 0.10, 0.15, 0.85), Color(1.0, 1.0, 1.0, 0.16)))
 
 
 func _refresh_status_strip() -> void:

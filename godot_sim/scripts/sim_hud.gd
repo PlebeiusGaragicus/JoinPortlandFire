@@ -31,7 +31,12 @@ const COL_CYAN := Color(0.24, 0.92, 1.0)
 const PHOTO_MODE_BAR_TEXT := "PHOTO MODE [F9 Exit]  |  WASD + Space/Ctrl: Dolly  |  Mouse: Look (RMB: Orbit)  |  Q/E: Tilt  |  Scroll: FOV (28°–85°)  |  [P] Snap Shutter  |  [H] Hide Bar"
 const SCBA_FULL_PSI := 4500.0
 const SCBA_LOW_PCT := 33.0        ## Low-air alarm point
-const TELEMETRY_MAX_WIDTH := 340.0
+const TELEMETRY_MAX_WIDTH := 366.0
+const STREET_ABBREVIATIONS := [
+	["César E. Chávez", "Cesar Chavez"], ["Cesar E. Chavez", "Cesar Chavez"], ["Cesar E Chavez", "Cesar Chavez"],
+	["Southeast ", "SE "], ["Northeast ", "NE "], ["Southwest ", "SW "], ["Northwest ", "NW "],
+	["Boulevard", "Blvd"], ["Avenue", "Ave"], ["Street", "St"],
+]
 const BANNER_SIDE_MARGIN := 396.0 ## Clears the 14..354 px clamped telemetry card and the status pill / drawer
 
 var telemetry_card: PanelContainer
@@ -112,6 +117,27 @@ var _radio_sub_text: Label
 var _radio_sub_timer: float = 0.0
 var _radio_sub_duration: float = 4.5
 
+# V13-B5 Animated Tactical Objective Checklist & Station 9 Scramble Turnout Timer
+const CHECKLIST_WIDTH := 240.0
+const CHECKLIST_FLASH_DUR := 0.65
+var _checklist_panel: PanelContainer
+var _checklist_style: StyleBoxFlat
+var _checklist_count_label: Label
+var _checklist_rows_box: VBoxContainer
+var _objectives: Array[Dictionary] = []        # [{"id": String, "label": String, "done": bool}]
+var _objective_rows: Array[Dictionary] = []    # [{"id", "row_panel", "row_style", "icon", "label", "done", "flash_t"}]
+var _checklist_fade_t: float = 0.0
+
+var _scramble_active: bool = false
+var _scramble_elapsed_s: float = 0.0
+var _scramble_target_s: float = 60.0
+var _scramble_pulse_t: float = 0.0
+var _pill_scramble_box: VBoxContainer
+var _pill_scramble_label: Label
+var _pill_scramble_style: StyleBoxFlat
+var _pill_scramble_bar: ProgressBar
+var _pill_scramble_bar_fill: StyleBoxFlat
+
 
 func _ready() -> void:
 	_build_smoke_vignette()      # first child, so it stays behind every card
@@ -127,6 +153,7 @@ func _ready() -> void:
 	_build_bottom_prompt()
 	_build_controls_drawer()
 	_build_status_pill()
+	_build_objective_checklist()
 	_build_photo_mode_overlay()
 	# main.gd's capture run hides the drawer directly, so follow its visibility rather than assume it.
 	controls_drawer.visibility_changed.connect(func():
@@ -154,6 +181,8 @@ func _process(delta: float) -> void:
 		_shutter_flash_alpha = maxf(0.0, _shutter_flash_alpha - dt * 4.5)
 		_shutter_flash.color.a = _shutter_flash_alpha
 		_shutter_flash.visible = _shutter_flash_alpha > 0.005
+	_tick_objective_checklist(dt)
+	_tick_scramble_timer(dt)
 
 
 func _unhandled_input(event: InputEvent) -> void:
@@ -350,11 +379,95 @@ func _build_status_pill() -> void:
 	_pill_air = _chip_label(row, 11, COL_EMERALD)
 	_pill_air.add_theme_stylebox_override("normal", _chip_style(Color(1.0, 1.0, 1.0, 0.08)))
 
+	# V13-B5 Live Station 9 Scramble Turnout Countdown strip inside top-right status pill
+	_pill_scramble_box = VBoxContainer.new()
+	_pill_scramble_box.name = "ScrambleTurnoutBox"
+	_pill_scramble_box.add_theme_constant_override("separation", 3)
+	_pill_scramble_box.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_pill_scramble_box.visible = false
+	vb.add_child(_pill_scramble_box)
+
+	_pill_scramble_style = _chip_style(Color(0.08, 0.24, 0.16, 0.92))
+	_pill_scramble_label = _chip_label(_pill_scramble_box, 11, COL_EMERALD)
+	_pill_scramble_label.add_theme_stylebox_override("normal", _pill_scramble_style)
+	_pill_scramble_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
+	_pill_scramble_label.text = "TURNOUT 01:00"
+
+	_pill_scramble_bar = ProgressBar.new()
+	_pill_scramble_bar.max_value = 60.0
+	_pill_scramble_bar.value = 60.0
+	_pill_scramble_bar.step = 0.0
+	_pill_scramble_bar.show_percentage = false
+	_pill_scramble_bar.custom_minimum_size = Vector2(0.0, 3.0)
+	_pill_scramble_bar.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	var sbar_bg := StyleBoxFlat.new()
+	sbar_bg.bg_color = Color(1.0, 1.0, 1.0, 0.12)
+	sbar_bg.set_corner_radius_all(2)
+	_pill_scramble_bar_fill = sbar_bg.duplicate()
+	_pill_scramble_bar_fill.bg_color = COL_EMERALD
+	_pill_scramble_bar.add_theme_stylebox_override("background", sbar_bg)
+	_pill_scramble_bar.add_theme_stylebox_override("fill", _pill_scramble_bar_fill)
+	_pill_scramble_bar.add_theme_font_size_override("font_size", 1)
+	_pill_scramble_box.add_child(_pill_scramble_bar)
+
 	_pill_hint_label = _chip_label(vb, 10, Color(0.70, 0.77, 0.86, 0.85))
 	_pill_hint_label.text = "[I] Gear  [N] Dispatch  [U] Dev"
 	_pill_hint_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
 	_pill_hint_label.visible = not _mobile_mode
 	_refresh_status_pill()
+
+
+func _build_objective_checklist() -> void:
+	_checklist_panel = PanelContainer.new()
+	_checklist_panel.name = "IncidentObjectiveChecklist"
+	_checklist_style = _panel_style(Color(0.05, 0.08, 0.12, 0.76), Color(1.0, 0.76, 0.28, 0.34))
+	_checklist_style.border_width_left = 3
+	_checklist_style.set_corner_radius_all(9)
+	_checklist_style.content_margin_left = 10
+	_checklist_style.content_margin_right = 10
+	_checklist_style.content_margin_top = 8
+	_checklist_style.content_margin_bottom = 8
+	_checklist_panel.add_theme_stylebox_override("panel", _checklist_style)
+	_checklist_panel.anchor_left = 1.0
+	_checklist_panel.anchor_right = 1.0
+	_checklist_panel.anchor_top = 0.0
+	_checklist_panel.anchor_bottom = 0.0
+	_checklist_panel.offset_left = -(14.0 + CHECKLIST_WIDTH)
+	_checklist_panel.offset_right = -14.0
+	_checklist_panel.offset_top = 78.0
+	_checklist_panel.custom_minimum_size = Vector2(CHECKLIST_WIDTH, 0.0)
+	_checklist_panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_checklist_panel.visible = false
+	hud_root.add_child(_checklist_panel)
+
+	var vb := VBoxContainer.new()
+	vb.add_theme_constant_override("separation", 5)
+	vb.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_checklist_panel.add_child(vb)
+
+	var hdr := HBoxContainer.new()
+	hdr.add_theme_constant_override("separation", 6)
+	hdr.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	vb.add_child(hdr)
+
+	var title := _chip_label(hdr, 10, Color(1.0, 0.78, 0.34, 0.94))
+	title.text = "INCIDENT OBJECTIVES"
+	title.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+
+	_checklist_count_label = _chip_label(hdr, 10, COL_AMBER)
+	_checklist_count_label.text = "0/0"
+	_checklist_count_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
+
+	var div := ColorRect.new()
+	div.color = Color(1.0, 1.0, 1.0, 0.11)
+	div.custom_minimum_size = Vector2(0.0, 1.0)
+	div.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	vb.add_child(div)
+
+	_checklist_rows_box = VBoxContainer.new()
+	_checklist_rows_box.add_theme_constant_override("separation", 3)
+	_checklist_rows_box.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	vb.add_child(_checklist_rows_box)
 
 
 func _build_bottom_prompt() -> void:
@@ -712,6 +825,7 @@ func _apply_hud_mode() -> void:
 	if _photo_bar_panel:
 		_photo_bar_panel.visible = false
 	_sync_radio_subtitle_visibility()
+	_sync_objective_checklist_visibility()
 
 
 func _apply_photo_mode_visibility() -> void:
@@ -726,6 +840,8 @@ func _apply_photo_mode_visibility() -> void:
 		controls_drawer.visible = false
 	if status_pill:
 		status_pill.visible = false
+	if _checklist_panel:
+		_checklist_panel.visible = false
 	if _bottom_prompt_panel:
 		_bottom_prompt_panel.visible = false
 	if crosshair:
@@ -975,6 +1091,306 @@ func _update_dispatch_banner(disp: Dictionary) -> void:
 func set_hud_visible(v: bool) -> void:
 	hud_root.visible = v
 	_sync_radio_subtitle_visibility()
+	_sync_objective_checklist_visibility()
+
+
+# =============================================================================
+# V13-B5 ANIMATED TACTICAL OBJECTIVE CHECKLIST & SCRAMBLE TURNOUT TIMER
+# =============================================================================
+
+## Populates or updates the right-side Incident Objective Checklist.
+## Each entry supports {"id": String, "label": String, "done": bool}.
+## Automatically hides when idle/empty, in Photo Mode, when F1 hides HUD, or when Dev Drawer is open.
+func set_objectives(items: Array) -> void:
+	var prev_done: Dictionary = {}
+	for existing in _objectives:
+		prev_done[str(existing.get("id", ""))] = bool(existing.get("done", false))
+	var was_empty := _objectives.is_empty()
+
+	var cleaned: Array[Dictionary] = []
+	for i in range(items.size()):
+		var raw: Variant = items[i]
+		if not (raw is Dictionary):
+			continue
+		var d := raw as Dictionary
+		var oid := str(d.get("id", str(i))).strip_edges()
+		if oid.is_empty():
+			oid = str(i)
+		var lbl := str(d.get("label", d.get("text", d.get("title", "")))).strip_edges()
+		if lbl.is_empty():
+			continue
+		var is_done := bool(d.get("done", d.get("completed", false)))
+		cleaned.append({
+			"id": oid,
+			"label": lbl,
+			"done": is_done,
+			"_just_done": is_done and prev_done.has(oid) and not bool(prev_done[oid]),
+		})
+
+	_objectives = cleaned
+	if was_empty and not _objectives.is_empty():
+		_checklist_fade_t = 0.25
+		if _checklist_panel != null:
+			_checklist_panel.modulate.a = _checklist_fade_t
+	_rebuild_objective_rows()
+	_sync_objective_checklist_visibility()
+
+
+## Marks a single objective done by id and triggers the emerald completion pop/flash highlight.
+func mark_objective_done(id: String) -> void:
+	var target_id := id.strip_edges()
+	if target_id.is_empty():
+		return
+	var changed := false
+	for i in range(_objectives.size()):
+		if str(_objectives[i].get("id", "")) == target_id:
+			if not bool(_objectives[i].get("done", false)):
+				_objectives[i]["done"] = true
+				changed = true
+				if i < _objective_rows.size():
+					_apply_objective_row_state(_objective_rows[i], true, true)
+			break
+	if changed:
+		_refresh_checklist_header()
+
+
+## Live re-label of one checklist row ("Primary Search (1/2)") without touching its done state.
+func set_objective_label(id: String, label: String) -> void:
+	var clean := label.strip_edges()
+	if clean.is_empty():
+		return
+	for i in range(_objectives.size()):
+		if str(_objectives[i].get("id", "")) != id:
+			continue
+		if str(_objectives[i].get("label", "")) == clean:
+			return
+		_objectives[i]["label"] = clean
+		if i < _objective_rows.size():
+			var lbl := _objective_rows[i].get("label") as Label
+			if lbl != null:
+				lbl.text = _clip_text(clean, 34)
+		return
+
+
+## Clears all objectives and auto-hides the checklist.
+func clear_objectives() -> void:
+	_objectives.clear()
+	_objective_rows.clear()
+	if _checklist_rows_box != null:
+		for child in _checklist_rows_box.get_children():
+			_checklist_rows_box.remove_child(child)
+			child.queue_free()
+	_sync_objective_checklist_visibility()
+
+
+func get_objectives() -> Array[Dictionary]:
+	var out: Array[Dictionary] = []
+	for item in _objectives:
+		out.append({
+			"id": str(item.get("id", "")),
+			"label": str(item.get("label", "")),
+			"done": bool(item.get("done", false)),
+		})
+	return out
+
+
+func is_checklist_visible() -> bool:
+	return _checklist_panel != null and _checklist_panel.visible and hud_root != null and hud_root.visible
+
+
+## Shows or hides a live turnout scramble countdown inside the top-right Status Pill when toned at Station 9.
+func set_scramble_timer(active: bool, elapsed_s: float, target_s: float = 60.0) -> void:
+	_scramble_active = active
+	var elap := maxf(0.0, elapsed_s) if is_finite(elapsed_s) else 0.0
+	var targ := maxf(1.0, target_s) if is_finite(target_s) else 60.0
+	_scramble_elapsed_s = elap
+	_scramble_target_s = targ
+	if _pill_scramble_box == null:
+		return
+	_pill_scramble_box.visible = active
+	if active:
+		var remaining := targ - elap
+		var col := COL_EMERALD
+		var bg := Color(0.07, 0.24, 0.16, 0.92)
+		if remaining <= 0.0:
+			var over := int(ceil(absf(remaining)))
+			_pill_scramble_label.text = "TURNOUT +%d:%02d" % [over / 60, over % 60]
+			col = COL_CRIMSON
+			bg = Color(0.36, 0.07, 0.07, 0.95)
+		else:
+			var rem_i := int(ceil(remaining))
+			_pill_scramble_label.text = "TURNOUT %d:%02d" % [rem_i / 60, rem_i % 60]
+			if remaining <= 10.0:
+				col = COL_CRIMSON
+				bg = Color(0.34, 0.08, 0.07, 0.95)
+			elif remaining <= 25.0:
+				col = COL_AMBER
+				bg = Color(0.30, 0.20, 0.05, 0.94)
+		_pill_scramble_label.add_theme_color_override("font_color", col)
+		_pill_scramble_style.bg_color = bg
+		_pill_scramble_bar.max_value = targ
+		_pill_scramble_bar.value = clampf(remaining, 0.0, targ)
+		_pill_scramble_bar_fill.bg_color = col
+	_sync_checklist_position()
+
+
+func is_scramble_timer_active() -> bool:
+	return _scramble_active and _pill_scramble_box != null and _pill_scramble_box.visible
+
+
+func get_scramble_text() -> String:
+	return _pill_scramble_label.text if _pill_scramble_label != null else ""
+
+
+func _rebuild_objective_rows() -> void:
+	_objective_rows.clear()
+	if _checklist_rows_box == null:
+		return
+	for child in _checklist_rows_box.get_children():
+		_checklist_rows_box.remove_child(child)
+		child.queue_free()
+	for item in _objectives:
+		var is_done := bool(item.get("done", false))
+		var just_done := bool(item.get("_just_done", false))
+
+		var row_style := StyleBoxFlat.new()
+		row_style.bg_color = Color(0.0, 0.0, 0.0, 0.0)
+		row_style.set_corner_radius_all(5)
+		row_style.content_margin_left = 4
+		row_style.content_margin_right = 4
+		row_style.content_margin_top = 2
+		row_style.content_margin_bottom = 2
+
+		var row_panel := PanelContainer.new()
+		row_panel.add_theme_stylebox_override("panel", row_style)
+		row_panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		_checklist_rows_box.add_child(row_panel)
+
+		var hb := HBoxContainer.new()
+		hb.add_theme_constant_override("separation", 6)
+		hb.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		row_panel.add_child(hb)
+
+		var icon := Label.new()
+		icon.custom_minimum_size = Vector2(16.0, 18.0)
+		icon.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+		icon.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+		icon.pivot_offset = Vector2(8.0, 9.0)
+		icon.add_theme_font_size_override("font_size", 13)
+		icon.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		hb.add_child(icon)
+
+		var lbl := Label.new()
+		lbl.text = _clip_text(str(item.get("label", "")), 34)
+		lbl.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		lbl.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+		lbl.add_theme_font_size_override("font_size", 12)
+		lbl.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		hb.add_child(lbl)
+
+		var rec := {
+			"id": str(item.get("id", "")),
+			"row_panel": row_panel,
+			"row_style": row_style,
+			"icon": icon,
+			"label": lbl,
+			"done": is_done,
+			"flash_t": 0.0,
+		}
+		_apply_objective_row_state(rec, is_done, just_done)
+		_objective_rows.append(rec)
+	_refresh_checklist_header()
+
+
+func _apply_objective_row_state(rec: Dictionary, is_done: bool, trigger_flash: bool) -> void:
+	rec["done"] = is_done
+	var icon := rec["icon"] as Label
+	var lbl := rec["label"] as Label
+	var row_style := rec["row_style"] as StyleBoxFlat
+	if is_done:
+		icon.text = "✓"
+		icon.add_theme_color_override("font_color", COL_EMERALD)
+		lbl.add_theme_color_override("font_color", Color(0.66, 0.94, 0.78, 0.86))
+		row_style.bg_color = Color(0.14, 0.56, 0.34, 0.16)
+		if trigger_flash:
+			rec["flash_t"] = 1.0
+			icon.scale = Vector2(1.38, 1.38)
+			row_style.bg_color = Color(0.22, 0.92, 0.54, 0.40)
+	else:
+		icon.text = "○"
+		icon.scale = Vector2.ONE
+		icon.add_theme_color_override("font_color", COL_AMBER)
+		lbl.add_theme_color_override("font_color", Color(0.94, 0.96, 1.0, 0.96))
+		row_style.bg_color = Color(0.0, 0.0, 0.0, 0.0)
+		rec["flash_t"] = 0.0
+
+
+func _refresh_checklist_header() -> void:
+	if _checklist_count_label == null or _checklist_style == null:
+		return
+	var total := _objectives.size()
+	var done_count := 0
+	for item in _objectives:
+		if bool(item.get("done", false)):
+			done_count += 1
+	_checklist_count_label.text = "%d/%d" % [done_count, total]
+	var all_done := total > 0 and done_count == total
+	_checklist_count_label.add_theme_color_override("font_color", COL_EMERALD if all_done else COL_AMBER)
+	_checklist_style.border_color = Color(COL_EMERALD, 0.62) if all_done else Color(COL_AMBER, 0.38)
+
+
+func _sync_checklist_position() -> void:
+	if _checklist_panel == null:
+		return
+	var top_y := 106.0 if _scramble_active else 78.0
+	if status_pill != null and status_pill.is_inside_tree() and status_pill.size.y > 10.0:
+		top_y = maxf(top_y, status_pill.offset_top + status_pill.size.y + 8.0)
+	_checklist_panel.offset_left = -(14.0 + CHECKLIST_WIDTH)
+	_checklist_panel.offset_right = -14.0
+	_checklist_panel.offset_top = top_y
+
+
+func _sync_objective_checklist_visibility() -> void:
+	if _checklist_panel == null:
+		return
+	var drawer_open := dev_mode or (controls_drawer != null and controls_drawer.visible)
+	var show := (not _objectives.is_empty()) and (not _photo_mode) and (not drawer_open) and (hud_root == null or hud_root.visible)
+	_checklist_panel.visible = show
+	if show:
+		_sync_checklist_position()
+
+
+func _tick_objective_checklist(dt: float) -> void:
+	if _checklist_panel == null or not _checklist_panel.visible:
+		return
+	if _checklist_fade_t < 1.0:
+		_checklist_fade_t = minf(1.0, _checklist_fade_t + dt * 5.0)
+		_checklist_panel.modulate.a = _checklist_fade_t
+	_sync_checklist_position()
+	for rec in _objective_rows:
+		var ft := float(rec.get("flash_t", 0.0))
+		if ft <= 0.0:
+			continue
+		ft = maxf(0.0, ft - dt / CHECKLIST_FLASH_DUR)
+		rec["flash_t"] = ft
+		var icon := rec["icon"] as Label
+		var row_style := rec["row_style"] as StyleBoxFlat
+		var pop := 1.0 + 0.40 * sin(ft * PI)
+		icon.scale = Vector2(pop, pop) if ft > 0.0 else Vector2.ONE
+		row_style.bg_color = Color(0.18, 0.85, 0.48, lerpf(0.16, 0.42, ft))
+
+
+func _tick_scramble_timer(dt: float) -> void:
+	if not _scramble_active or _pill_scramble_label == null or not _pill_scramble_box.visible:
+		return
+	var remaining := _scramble_target_s - _scramble_elapsed_s
+	if remaining <= 10.0:
+		_scramble_pulse_t += dt
+		var pulse := 0.72 + 0.28 * sin(_scramble_pulse_t * 9.0)
+		_pill_scramble_label.modulate = Color(1.0, pulse, pulse, 1.0)
+	else:
+		_scramble_pulse_t = 0.0
+		_pill_scramble_label.modulate = Color.WHITE
 
 
 static func _clip_text(txt: String, max_chars: int) -> String:
@@ -984,13 +1400,25 @@ static func _clip_text(txt: String, max_chars: int) -> String:
 	return clean.substr(0, maxi(1, max_chars - 1)).strip_edges() + "…"
 
 
+## "SE Cesar E Chavez Blvd (Station 9)" -> "SE Cesar Chavez Blvd": short enough that the pill never cuts it.
+static func _abbreviate_street(street: String) -> String:
+	var s := street
+	var paren := s.find("(")
+	if paren > 0:
+		s = s.substr(0, paren)
+	for pair: Array in STREET_ABBREVIATIONS:
+		s = s.replace(str(pair[0]), str(pair[1]))
+	return _clip_text(s, 30)
+
+
 func update_hud(info: Dictionary) -> void:
 	var mode_str: String = info.get("mode", "FOOT 1P")
 	var spd_mph: float = info.get("speed_mph", 0.0)
 	var compass: String = info.get("compass", "N")
 	var street: String = info.get("street", "SE Cesar E Chavez Blvd")
 	var street_dev := _clip_text(street, 34)
-	var street_game := _clip_text(street, 26)
+	var street_game := _abbreviate_street(street)
+	var mode_game := str(info.get("mode_short", mode_str))
 	var block: String = info.get("block", "0909")
 	var hyd_m: float = info.get("hyd_m", 0.0)
 	var hyd_ft := hyd_m * 3.28084
@@ -1016,8 +1444,12 @@ func update_hud(info: Dictionary) -> void:
 			txt += "\n[color=#82f2c8]%s[/color]" % live_line
 	if not dev_mode:
 		txt = "[b][color=#ff5242]STATION 9[/color]  %s[/b]\n" % street_game
-		txt += "[color=#82e8ff]%s[/color]  |  [b]%.0f MPH[/b]  |  HDG [b]%s[/b]\n" % [mode_str, spd_mph, compass]
-		txt += "BLOCK [color=#ffd04d][b]%s[/b][/color]  |  HYDRANT [color=#4df29c][b]%.0f ft[/b][/color]" % [block, hyd_ft]
+		txt += "[color=#82e8ff]%s[/color]  |  [b]%.0f MPH[/b]  |  HDG [b]%s[/b]\n" % [mode_game, spd_mph, compass]
+		txt += "BLOCK [color=#ffd04d][b]%s[/b][/color]" % block
+		if bool(info.get("aerial", false)):
+			txt += "  |  ALT [b]%.0f ft[/b]" % (alt_m * 3.28084)
+		else:
+			txt += "  |  HYDRANT [color=#4df29c][b]%.0f ft[/b][/color]" % hyd_ft
 		if siren_s != "OFF":
 			txt += "  |  SIREN [b]%s[/b]" % siren_s
 	telemetry_label.text = txt

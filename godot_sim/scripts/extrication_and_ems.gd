@@ -6,7 +6,8 @@ extends Node3D
 ##   - One Stryker Power-PRO XT per scene and one patient: trapped in the wreck, the dispatch system's own "ScenePatient"
 ##     when it put one on scene, or a figure baked from the pedestrian model.
 ##   - [E] stabilise, [E] load: the patient is lifted onto the stretcher, then ems_patient_loaded fires.
-## Cost: stretcher 1 draw call, own patient 1, spreader 3 while it is in someone's hands. No shadows, no lights.
+## Cost: stretcher 1 draw call, own patient 1, spreader 3 while it is in someone's hands, sparks 1 while it bites.
+## No shadows, no lights.
 
 ## The door came off and the occupant is free. world_pos is the middle of the door opening.
 signal patient_extricated(world_pos: Vector3, address: String)
@@ -34,6 +35,8 @@ const ADOPT_RANGE := 16.0
 const DOOR_RANGE := 14.0
 const AUDIO_GAP := 0.45                # seconds between pump sound calls
 const DRAW_DIST := 130.0
+const JAW_TIP := Vector3(0.0, 0.0, -0.368)     # in the space of either arm
+const SPARK_COUNT := 48
 const PROP_LAYER := 4                  # vehicles & rigs: solid to the player
 const BLOCKERS := 2 | 4 | 16
 const TRAUMA := ["mvc", "car_into_building"]
@@ -52,6 +55,8 @@ var _figure: MeshInstance3D            # our own patient
 var _bodies: Dictionary = {}           # pose -> ArrayMesh
 var _patient: Node3D                   # _figure, or the dispatch system's patient
 var _adopted: bool = false
+var _packaged_for_dispatch: bool = false
+var _dispatch_patient: Node3D          # stands in the wings while our packaged figure rides the stretcher
 var _adopt_in: float = -1.0
 var _vehicle_id: int = 0
 var _door: Dictionary = {}
@@ -65,6 +70,10 @@ var _tool: WeakRef
 var _spread: float = 0.0
 var _spread_want: float = 0.0
 var _audio_wait: float = 0.0
+var _sparks: VehicleCrashPhysics.SparkPool     # shavings off the spreader tips, hidden when idle
+var _cutting: bool = false             # set by tick_extrication() for one frame
+var _bite: float = 0.0
+var _rng := RandomNumberGenerator.new()
 
 
 func setup(wd: WorldData, crash: VehicleCrashPhysics, audio: Node) -> void:
@@ -88,6 +97,7 @@ func setup(wd: WorldData, crash: VehicleCrashPhysics, audio: Node) -> void:
 		add_child(_figure)
 		for pose: String in ["seated", "supine", "packaged"]:
 			_bodies[pose] = _bake_person(pose)
+		_build_sparks()
 
 
 # =============================================================================
@@ -143,6 +153,7 @@ func tick_extrication(player_pos: Vector3, equipped_tool_id: String, holding_use
 	out["progress"] = res["progress"]
 	out["completed"] = res["completed"]
 	_spread_want = float(res["progress"])
+	_cutting = bool(res["active"]) and not bool(res["completed"])
 	if _audio_wait <= 0.0 and audio_mgr != null and audio_mgr.has_method("play_hydraulic_spread"):
 		_audio_wait = AUDIO_GAP
 		audio_mgr.call("play_hydraulic_spread")
@@ -152,6 +163,39 @@ func tick_extrication(player_pos: Vector3, equipped_tool_id: String, holding_use
 	else:
 		out["prompt"] = "SPREADING DOOR… %d%%" % int(float(res["progress"]) * 100.0)
 	return out
+
+
+func _build_sparks() -> void:
+	var fleck := BoxMesh.new()
+	fleck.size = Vector3(0.0045, 0.0045, 0.030)
+	var hot := StandardMaterial3D.new()
+	hot.albedo_color = Color.BLACK
+	hot.emission_enabled = true
+	hot.emission = Color(1.0, 0.55, 0.16)
+	hot.emission_energy_multiplier = 7.0
+	fleck.material = hot
+	_sparks = VehicleCrashPhysics.SparkPool.new()
+	_sparks.name = "SpreaderTipSparks"
+	_sparks.build(SPARK_COUNT, fleck)
+	_sparks.visibility_range_end = 60.0
+	add_child(_sparks)
+
+
+func _spark_tips(held: Node3D, delta: float) -> void:
+	## Steel gives in bites: a burst off both tips, then a trickle until the arms find the next hold.
+	_bite = fposmod(_bite + delta / 0.62, 1.0)
+	var rate := lerpf(95.0, 14.0, smoothstep(0.05, 0.45, _bite))
+	for side: String in ["JawL", "JawR"]:
+		var arm := held.find_child(side, true, false) as Node3D
+		if arm == null or not arm.is_inside_tree():
+			continue
+		var tip := arm.global_transform * JAW_TIP
+		var back := (arm.global_basis.z + Vector3.UP * 0.35).normalized()      # off the metal, toward the operator
+		_sparks.spray(tip, back * 0.55, rate * 0.5 * delta, _floor_under(tip), _rng)
+
+
+func _floor_under(p: Vector3) -> float:
+	return world_data.sample_height(p.x, p.z) if world_data != null else p.y - 1.0
 
 
 func _door_prompt(door: Dictionary, tool_id: String) -> String:
@@ -213,11 +257,24 @@ func is_ems_active() -> bool:
 	return stage != Stage.NONE
 
 
+## For the AMR crew: {staged, xf, loaded, trauma, patient}. loaded = the patient is on the mattress or on the way up to it.
+func get_stretcher_state() -> Dictionary:
+	if stage == Stage.NONE or _stretcher == null or not _stretcher.visible:
+		return {"staged": false}
+	return {"staged": true, "xf": _stretcher.global_transform if _stretcher.is_inside_tree() else _stretcher.transform,
+		"loaded": stage == Stage.LOADING or stage == Stage.LOADED, "trauma": call_type in TRAUMA,
+		"patient": _patient.global_transform if is_instance_valid(_patient) and _patient.is_inside_tree() else _figure.transform}
+
+
 func _reset_scene() -> void:
 	# A dispatch patient goes back to its owner as it is; dispatch frees it with the call.
 	stage = Stage.NONE
 	call_type = ""
 	address = ""
+	if _packaged_for_dispatch and is_instance_valid(_dispatch_patient):
+		_dispatch_patient.visible = true
+	_packaged_for_dispatch = false
+	_dispatch_patient = null
 	_patient = null
 	_adopted = false
 	_adopt_in = -1.0
@@ -354,13 +411,15 @@ func interact_ems(player_pos: Vector3) -> Dictionary:
 		Stage.STABLE:
 			stage = Stage.LOADING
 			_clock = 0.0
-			if not _adopted:
-				_figure.mesh = _bodies["packaged"]
+			if _adopted:
+				# Collar, straps and a straight back: the dispatch figure's sitting pose, label and ground ring don't fit a mattress
+				_dispatch_patient = _patient
+				_packaged_for_dispatch = true
+				_show_figure("packaged", Transform3D(_lying_basis(_patient.global_transform.basis.z), _patient.global_position))
+				_dispatch_patient.visible = false
 			else:
-				var ring := _patient.get_node_or_null("TriageIndicator") as Node3D
-				if ring != null:
-					ring.visible = false     # a ground marker, no use on a mattress
-			_begin_move(_stretcher.global_transform * Transform3D(Basis.IDENTITY, Vector3(0.0, MATTRESS_Y, 0.0)), LOAD_TIME, 0.30)
+				_figure.mesh = _bodies["packaged"]
+			_begin_move(_on_mattress(), LOAD_TIME, 0.30)
 			out["did"] = "loading"
 			out["msg"] = "Lifting patient onto the Stryker…"
 		Stage.RELEASING, Stage.TREATING, Stage.LOADING:
@@ -420,6 +479,10 @@ func _beep() -> void:
 # ANIMATION
 # =============================================================================
 
+func _on_mattress() -> Transform3D:
+	return _stretcher.global_transform * Transform3D(Basis.IDENTITY, Vector3(0.0, MATTRESS_Y, 0.0))
+
+
 func _begin_move(to: Transform3D, seconds: float, arc: float) -> void:
 	_from = _patient.global_transform
 	_to = to
@@ -445,9 +508,14 @@ func _process(delta: float) -> void:
 	if held != null and not is_equal_approx(_spread, _spread_want):
 		_spread = move_toward(_spread, _spread_want, delta * 1.6)
 		animate_holmatro_jaws(held, _spread)
+	if _sparks != null:
+		if _cutting and held != null:
+			_spark_tips(held, delta)
+		_cutting = false
+		_sparks.step(delta)
 	if stage == Stage.NONE:
 		return
-	if not is_instance_valid(_patient) or (_vehicle_id != 0 and not is_instance_id_valid(_vehicle_id)):
+	if not is_instance_valid(_patient) or (_packaged_for_dispatch and not is_instance_valid(_dispatch_patient)) or (_vehicle_id != 0 and not is_instance_id_valid(_vehicle_id)):
 		_reset_scene()                   # the call was cleared, or the wreck was towed
 		return
 	if _adopt_in > 0.0:
@@ -470,6 +538,8 @@ func _process(delta: float) -> void:
 			if _move_patient():
 				stage = Stage.LOADED
 				ems_patient_loaded.emit(address)
+		Stage.LOADED:
+			_patient.global_transform = _on_mattress()       # Strapped in: goes wherever the stretcher goes
 
 
 # =============================================================================

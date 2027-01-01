@@ -1,6 +1,27 @@
 class_name WorldData
 extends RefCounted
 ## Runtime GIS, USGS 3DEP DEM Height Sampler, BOEC Fire Block Lookup, Hydrant Finder & Dispatch Data!
+##   sample_height()       : ground level (bare DEM; the built surface on the Station 9 pad and its street)
+##   sample_drive_height() : the asphalt a tyre rests on. The road meshes ride above the bare DEM.
+##   sample_walk_height()  : the same under a boot, which also crosses ground with no road on it
+
+## Station 9's own street mesh: dead flat at st9_z0 + 0.06 from kerb to kerb, [min, max] in Godot metres.
+const STREET_RISE := 0.06
+const STREET_X := Vector2(-46.0, -26.0)
+const STREET_Z := Vector2(-45.5, 40.5)
+const STREET_END_BLEND := 3.0        # north & south, back onto the city road mesh
+const STREET_EAST_BLEND := 2.5       # the site mesh meets the DEM again at x = -22
+const STREET_WEST_BLEND := 1.5
+## Flat concrete pad & apron at st9_z0 + 0.08
+const PAD_RISE := 0.08
+const PAD_X := Vector2(-46.0, 16.0)
+const PAD_Z := Vector2(-18.0, 15.0)
+const PAD_LIP := 1.0                 # the 2 cm from pad to street is ramped over this length
+
+const ROADS_GLB := "res://assets_v4/roads_v7_seamless.glb"
+const ROAD_CLEARANCE_M := 0.11       # asphalt above the bare DEM where the road mesh cannot be read
+const ROAD_SEARCH_M := 0.9
+const ROAD_CORE_M := 300.0           # road chunks this close to Station 9 are made ready at boot
 
 var st9_z0: float = 48.60
 var chavez_x: float = -36.03
@@ -19,6 +40,12 @@ var traffic_lanes: Array = []     # [{"name": str, "hw": str, "pts": [[x, z], ..
 var street_names: Array = []      # [[x, z, name], ...]
 var dispatch_targets: Array = []  # [{"name", "category", "x", "z", "y", "eta_min", "dist_km", "path"}, ...]
 var summary: Dictionary = {}
+
+var _road_meshes: Array[Mesh] = []
+var _road_boxes: Array[AABB] = []
+var _road_xf: Array[Transform3D] = []
+var _road_tris: Array[TriangleMesh] = []   # null until a wheel first comes near the chunk
+var _roads_read: bool = false
 
 
 func load_runtime(json_path: String = "res://data/sim_runtime.json") -> bool:
@@ -57,14 +84,55 @@ func load_runtime(json_path: String = "res://data/sim_runtime.json") -> bool:
 
 
 func sample_height(gx: float, gz: float) -> float:
-	## Exact bilinear interpolation of USGS 3DEP DEM at Godot world (gx, gz).
-	## Note: Blender Y_north = -Godot Z!
+	## Exact bilinear interpolation of USGS 3DEP DEM at Godot world (gx, gz), and the built surface around Station 9.
 	if dem_heights.is_empty():
 		return st9_z0
-	var by := -gz
 	# On Station 9 hero apron & immediate Chavez Blvd stretch, match flat concrete pad cleanly
-	if gx >= -46.0 and gx <= 16.0 and by >= -15.0 and by <= 18.0:
-		return st9_z0 + 0.08
+	if _on_pad(gx, gz):
+		return st9_z0 + PAD_RISE
+	var street := _street_weight(gx, gz)
+	if street <= 0.0:
+		return _sample_dem(gx, gz)
+	var off_pad := maxf(PAD_Z.x - gz, gz - PAD_Z.y)
+	var flat := st9_z0 + lerpf(PAD_RISE, STREET_RISE, clampf(off_pad / PAD_LIP, 0.0, 1.0))
+	return flat if street >= 1.0 else lerpf(_sample_dem(gx, gz), flat, street)
+
+
+func sample_drive_height(gx: float, gz: float) -> float:
+	## Height of the visible asphalt under a tyre: the real road mesh, the flat Station 9 street and pad, or the usual
+	## road clearance over the DEM where no road is drawn.
+	return _surface_height(gx, gz, ROAD_CLEARANCE_M)
+
+
+func sample_walk_height(gx: float, gz: float) -> float:
+	return _surface_height(gx, gz, 0.0)
+
+
+func _surface_height(gx: float, gz: float, off_road_lift: float) -> float:
+	var ground := sample_height(gx, gz)
+	var flat := 1.0 if _on_pad(gx, gz) else _street_weight(gx, gz)
+	if flat >= 1.0:
+		return ground
+	# Only the last of the blend is still Station 9's own street; past its edge the city road mesh is what shows
+	return lerpf(_road_surface(gx, gz, ground, ground + off_road_lift), ground, smoothstep(0.6, 1.0, flat))
+
+
+static func _on_pad(gx: float, gz: float) -> bool:
+	return gx >= PAD_X.x and gx <= PAD_X.y and gz >= PAD_Z.x and gz <= PAD_Z.y
+
+
+static func _street_weight(gx: float, gz: float) -> float:
+	## 1 on the flat Station 9 street, easing to 0 over the blends around it.
+	var ends := maxf(STREET_Z.x - gz, gz - STREET_Z.y) / STREET_END_BLEND
+	var sides := maxf((STREET_X.x - gx) / STREET_WEST_BLEND, (gx - STREET_X.y) / STREET_EAST_BLEND)
+	if ends >= 1.0 or sides >= 1.0:
+		return 0.0
+	return (1.0 - smoothstep(0.0, 1.0, ends)) * (1.0 - smoothstep(0.0, 1.0, sides))
+
+
+func _sample_dem(gx: float, gz: float) -> float:
+	## Note: Blender Y_north = -Godot Z!
+	var by := -gz
 	var fx := clampf((gx - dem_xmin) / maxf(dem_xmax - dem_xmin, 1.0) * float(dem_nx - 1), 0.0, float(dem_nx - 1.001))
 	var fy := clampf((by - dem_ymin) / maxf(dem_ymax - dem_ymin, 1.0) * float(dem_ny - 1), 0.0, float(dem_ny - 1.001))
 	var ix := int(floor(fx))
@@ -82,6 +150,68 @@ func sample_height(gx: float, gz: float) -> float:
 	var h0 := lerpf(h00, h10, tx)
 	var h1 := lerpf(h01, h11, tx)
 	return lerpf(h0, h1, ty)
+
+
+func prepare_road_surface() -> void:
+	## Reads the road mesh around Station 9 ahead of time, so the first drive out never waits for it.
+	_read_roads()
+	var core := AABB(Vector3(-ROAD_CORE_M, -1000.0, -ROAD_CORE_M), Vector3(ROAD_CORE_M * 2.0, 2000.0, ROAD_CORE_M * 2.0))
+	for i in range(_road_meshes.size()):
+		if _road_boxes[i].intersects(core):
+			_road_chunk(i)
+
+
+func _read_roads() -> void:
+	if _roads_read:
+		return
+	_roads_read = true
+	if OS.has_feature("web") or not ResourceLoader.exists(ROADS_GLB):    # no memory to spare in a browser tab
+		return
+	var ps := load(ROADS_GLB) as PackedScene
+	if ps == null:
+		return
+	var root := ps.instantiate()
+	for n in root.find_children("*", "MeshInstance3D", true, false):
+		var mi := n as MeshInstance3D
+		if mi.mesh == null:
+			continue
+		var xf := Transform3D.IDENTITY
+		var at: Node = mi
+		while at is Node3D:
+			xf = (at as Node3D).transform * xf
+			at = at.get_parent()
+		_road_meshes.append(mi.mesh)
+		_road_boxes.append(xf * mi.mesh.get_aabb())
+		_road_xf.append(xf)
+		_road_tris.append(null)
+	root.free()
+
+
+func _road_chunk(i: int) -> TriangleMesh:
+	if _road_tris[i] == null:
+		_road_tris[i] = _road_meshes[i].generate_triangle_mesh()
+	return _road_tris[i]
+
+
+func _road_surface(gx: float, gz: float, ground: float, fallback: float) -> float:
+	## Topmost road triangle near ground level, or `fallback` where no road is drawn (always so in a browser).
+	_read_roads()
+	var best := -INF
+	for i in range(_road_meshes.size()):
+		var b := _road_boxes[i]
+		if gx < b.position.x or gx > b.end.x or gz < b.position.z or gz > b.end.z:
+			continue
+		var tm := _road_chunk(i)
+		if tm == null:
+			continue
+		var inv := _road_xf[i].affine_inverse()
+		var hit := tm.intersect_ray(inv * Vector3(gx, ground + ROAD_SEARCH_M, gz), inv.basis * Vector3.DOWN)
+		if hit.is_empty():
+			continue
+		var y := (_road_xf[i] * (hit["position"] as Vector3)).y
+		if y > ground - ROAD_SEARCH_M:
+			best = maxf(best, y)
+	return best if best > -INF else fallback
 
 
 func sample_normal(gx: float, gz: float, step: float = 2.0) -> Vector3:

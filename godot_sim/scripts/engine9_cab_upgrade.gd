@@ -22,7 +22,7 @@ extends Node3D
 ##   var cab_upgrade := Engine9CabUpgrade.new()
 ##   add_child(cab_upgrade)
 ##   cab_upgrade.setup(engine9, weather_ctrl)
-## Optional telemetry feed in `_refresh_hud(...)`:
+## Optional telemetry feed in `_refresh_hud(...)`. The callout is a name or the whole dispatch state ("name", else "address"):
 ##   cab_upgrade.update_mdc_telemetry(callout_str, float(hyd["dist_m"]), false, 500.0, sig_s)
 
 const CAB_CONSOLE_GLB := "res://assets_v4/e9_cab_console_aaa.glb"
@@ -92,6 +92,8 @@ var _mdc_tex: ImageTexture
 var _mdc_buf: PackedByteArray
 var _mdc_timer: float = 0.0
 var _mdc_dirty: bool = true
+var _mdc_was_in_cab: bool = false
+var _mdc_shown: Array = []             # clock, speed, gear, siren & strobes as last drawn
 
 # Live Telemetry State
 var _callout_name: String = "STANDBY - ST9 1706 SE 39TH"
@@ -211,19 +213,20 @@ func _finish_setup() -> void:
 
 
 func update_mdc_telemetry(
-	callout_name: String,
+	callout: Variant,
 	hydrant_dist_m: float,
 	hydrant_connected: bool,
 	tank_gal: float,
 	opticom_str: String
 ) -> void:
 	_telemetry_supplied = true
-	var clean_call := callout_name.strip_edges()
-	var new_call := clean_call if clean_call != "" else "STANDBY - ST9 1706 SE 39TH"
+	var new_call := _callout_text(callout)
 	var new_hyd_d := maxf(0.0, hydrant_dist_m)
 	var new_tank := clampf(tank_gal, 0.0, 500.0)
 	var clean_opt := opticom_str.strip_edges()
 	var new_opt := clean_opt if clean_opt != "" else ("OPTICOM ARMED" if (engine9 and engine9.strobes_on) else "OPTICOM STANDBY")
+	if new_call != _callout_name:
+		_mdc_timer = MDC_UPDATE_INTERVAL      # a new call goes up at once, not on the next 4 Hz slot
 	if new_call != _callout_name or absf(new_hyd_d - _hydrant_dist_m) >= 1.0 or hydrant_connected != _hydrant_connected or absf(new_tank - _tank_gal) >= 1.0 or new_opt != _opticom_str:
 		_callout_name = new_call
 		_hydrant_dist_m = new_hyd_d
@@ -231,6 +234,40 @@ func update_mdc_telemetry(
 		_tank_gal = new_tank
 		_opticom_str = new_opt
 		_mdc_dirty = true
+
+
+static func _callout_text(callout: Variant) -> String:
+	var text := ""
+	if callout is Dictionary:
+		for key: String in ["name", "address"]:
+			text = str((callout as Dictionary).get(key, "")).strip_edges()
+			if text != "":
+				break
+	elif callout != null:
+		text = str(callout).strip_edges()
+	return text if text != "" else "STANDBY - ST9 1706 SE 39TH"
+
+
+## What the screen shows that changes by itself: clock, speed, gear, siren and strobes.
+func _mdc_live_state() -> Array:
+	var siren := engine9.siren_audio.get_siren_label() if engine9.siren_audio != null else "OFF"
+	return [_mdc_clock(), roundi(engine9.get_speed_mph()), int(engine9.speed_mps > 0.2) - int(engine9.speed_mps < -0.2), siren, engine9.strobes_on]
+
+
+func _mdc_clock() -> String:
+	var wx := weather_ctrl
+	if wx == null and engine9 != null:
+		wx = engine9.weather_ctrl
+	if wx == null:
+		return "--:--"
+	var minutes := int(floor(wx.time_of_day * 60.0)) % 1440
+	return "%02d:%02d" % [int(minutes / 60.0), minutes % 60]
+
+
+## Local frame of the exterior pump panel: x = 0 is the stainless face and -X points out at the operator.
+## PumpPanelController mounts its moving handles, knobs and needles here. Null until Engine 9's visual pivot exists.
+func get_pump_root() -> Node3D:
+	return _pump_root if is_instance_valid(_pump_root) else null
 
 
 func get_pump_panel_world_pos() -> Vector3:
@@ -700,8 +737,8 @@ func _build_layer2_exterior_pump_panel() -> void:
 
 	var status_specs := [
 		["LED_PumpOK",      Vector3(-0.006, 0.365, PUMP_ZC - 0.24), _pump_status_ok_mat],
-		["LED_HydrantSup",  Vector3(-0.006, -0.025, PUMP_ZC + 0.22), _pump_hydrant_led_mat],
-		["LED_GovPress",    Vector3(-0.006, -0.195, -0.12), _pump_gov_led_mat],
+		["LED_HydrantSup",  Vector3(-0.006, -0.215, PUMP_ZC), _pump_hydrant_led_mat],       # above the steamer cap
+		["LED_GovPress",    Vector3(-0.006, -0.200, 0.040), _pump_gov_led_mat],              # right of the governor OLED
 	]
 	for sp in status_specs:
 		var mi := MeshInstance3D.new()
@@ -756,6 +793,10 @@ func _process(delta: float) -> void:
 
 	# Redraw live Toughbook MDC ONLY when seated inside 1P Cab (0.00 ms CPU cost on foot!)
 	_mdc_timer += delta
+	if in_cab and not _mdc_was_in_cab:        # Taking the seat: never show what was on the screen when we last left it
+		_mdc_timer = MDC_UPDATE_INTERVAL
+		_mdc_dirty = true
+	_mdc_was_in_cab = in_cab
 	if _mdc_timer >= MDC_UPDATE_INTERVAL:
 		_mdc_timer = 0.0
 		if in_cab:
@@ -764,9 +805,8 @@ func _process(delta: float) -> void:
 				_hydrant_dist_m = float(hyd.get("dist_m", 0.0))
 				_opticom_str = "OPTICOM ACTIVE" if (engine9.strobes_on and absf(engine9.speed_mps) > 1.0) else ("OPTICOM ARMED" if engine9.strobes_on else "STANDBY")
 				_mdc_dirty = true
-			if _mdc_dirty or absf(engine9.speed_mps) > 0.2 or engine9.strobes_on:
+			if _mdc_dirty or engine9.strobes_on or _mdc_live_state() != _mdc_shown:
 				_redraw_mdc_texture()
-				_mdc_dirty = false
 
 
 func _update_gauge_needles(delta: float) -> void:
@@ -941,6 +981,8 @@ func _set_led_energy(mat: StandardMaterial3D, energy: float) -> void:
 # =============================================================================
 
 func _redraw_mdc_texture() -> void:
+	_mdc_dirty = false
+	_mdc_shown = _mdc_live_state() if engine9 != null else []
 	# Background: deep navy-charcoal Portland BOEC CAD night-safe UI
 	_fill_rect(0, 0, MDC_TEX_W, MDC_TEX_H, 10, 15, 24)
 	_stroke_rect(2, 2, MDC_TEX_W - 4, MDC_TEX_H - 4, 42, 68, 96, 2)
@@ -962,8 +1004,7 @@ func _redraw_mdc_texture() -> void:
 		_fill_rect(356, 9, 92, 28, 22, 148, 68)
 		_draw_text("AVAIL", 373, 16, 2, 245, 255, 248)
 
-	var time_s := weather_ctrl.get_time_string() if (weather_ctrl != null and weather_ctrl.has_method("get_time_string")) else "14:48"
-	_draw_text(time_s, 456, 16, 2, 245, 232, 172)
+	_draw_text(_mdc_clock(), 456, 16, 2, 245, 232, 172)
 
 	# 2. Incident / Callout Address Banner (left main column x: 10..356, y: 54..116)
 	_fill_rect(10, 54, 346, 64, 17, 27, 44)
@@ -1042,9 +1083,10 @@ func _redraw_mdc_texture() -> void:
 	else:
 		_fill_rect(194, 232, 152, 20, 38, 46, 58)
 		_draw_text("STROBES: OFF", 198, 236, 2, 165, 178, 192)
-	var sir_col_r := 255 if siren_s != "OFF" else 160
-	var sir_col_g := 184 if siren_s != "OFF" else 190
-	var sir_col_b := 48 if siren_s != "OFF" else 210
+	var siren_on := siren_s != "OFF"
+	var sir_col_r := 255 if siren_on else 160
+	var sir_col_g := 184 if siren_on else 190
+	var sir_col_b := 48 if siren_on else 210
 	_draw_text("SIREN: " + siren_s.substr(0, 8), 194, 260, 2, sir_col_r, sir_col_g, sir_col_b)
 
 	# 4. Right-Side Portland FMA 09 Tactical GIS Mini-Map (x: 364..502, y: 54..288)

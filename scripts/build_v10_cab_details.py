@@ -573,31 +573,50 @@ def make_pump_panel_face_tex():
         draw_rect(img, cx - 185, cy - 26, cx + 185, cy + 26, (0.08, 0.09, 0.11))
         draw_text(img, txt, cx, cy, (0.94, 0.95, 0.96), height=30, max_width=340)
 
-    # 4 Color-Coded NFPA Discharge / Intake Identification Plaques above T-handles
+    # 4 color-coded discharge plaques, one above each live 3D T-handle (y = -0.068)
     plaques = [
-        (PUMP_ZC - 0.22, "CROSSLAY 1", "1.75 IN", (0.76, 0.06, 0.05), (0.98, 0.98, 0.98)),
-        (PUMP_ZC - 0.075,"CROSSLAY 2", "1.75 IN", (0.90, 0.68, 0.04), (0.06, 0.06, 0.08)),
-        (PUMP_ZC + 0.075,"DECK GUN",   "3.00 IN", (0.08, 0.34, 0.78), (0.98, 0.98, 0.98)),
-        (PUMP_ZC + 0.22, "HYDRANT",    "INTAKE",  (0.08, 0.56, 0.20), (0.98, 0.98, 0.98)),
+        (PUMP_ZC - 0.220, "PRECONN 1", "1.75 IN", (0.76, 0.06, 0.05), (0.98, 0.98, 0.98)),
+        (PUMP_ZC - 0.075, "PRECONN 2", "1.75 IN", (0.08, 0.34, 0.78), (0.98, 0.98, 0.98)),
+        (PUMP_ZC + 0.075, "DISCH 3",   "2.5 IN",  (0.90, 0.68, 0.04), (0.06, 0.06, 0.08)),
+        (PUMP_ZC + 0.220, "DISCH 4",   "2.5 IN",  (0.92, 0.93, 0.94), (0.04, 0.34, 0.14)),
     ]
     for lz, l1, l2, bg, fg in plaques:
         cx, cy = p2px(lz, +0.025)
         draw_rect(img, cx - 146, cy - 42, cx + 146, cy + 42, bg)
         draw_rect_outline(img, cx - 146, cy - 42, cx + 146, cy + 42, (0.12, 0.13, 0.15), th=4)
-        draw_text(img, l1, cx, cy - 16, fg, height=28, max_width=268)
-        draw_text(img, l2, cx, cy + 20, fg, height=22, max_width=240)
+        draw_text(img, l1, cx, cy - 14, fg, height=34, max_width=270)
+        draw_text(img, l2, cx, cy + 24, fg, height=20, max_width=240)
 
-    # FRC PumpBoss Electronic Pressure Governor screen graphic (left middle-lower)
-    gx0, gy0 = p2px(PUMP_Z0 + 0.035, -0.175)
-    gx1, gy1 = p2px(PUMP_Z0 + 0.265, -0.305)
-    draw_rect(img, gx0, gy0, gx1, gy1, (0.06, 0.07, 0.08))
-    draw_rect_outline(img, gx0, gy0, gx1, gy1, (0.28, 0.30, 0.34), th=6)
-    draw_text(img, "FRC PUMPBOSS", 0.5 * (gx0 + gx1), gy0 + 34, (0.92, 0.92, 0.94), height=28)
-    # Digital numeric windows
-    draw_rect(img, gx0 + 24, gy0 + 68, gx1 - 24, gy0 + 138, (0.02, 0.12, 0.06))
-    draw_text(img, "150 PSI  |  PRES", 0.5 * (gx0 + gx1), gy0 + 103, (0.20, 1.00, 0.42), height=36, max_width=(gx1 - gx0) * 0.85)
-    draw_rect(img, gx0 + 24, gy0 + 156, gx1 - 24, gy0 + 226, (0.16, 0.04, 0.02))
-    draw_text(img, "1150 RPM  •  OK", 0.5 * (gx0 + gx1), gy0 + 191, (1.00, 0.46, 0.14), height=34, max_width=(gx1 - gx0) * 0.85)
+    # Plates above the two intake pull-knobs and the QUICK 125 toggle (y = -0.215)
+    for lz, txt, bg in [
+        (PUMP_ZC + 0.11, "TANK->PUMP", (0.56, 0.05, 0.04)),
+        (PUMP_ZC + 0.19, "HYD INTAKE", (0.04, 0.38, 0.20)),
+        (PUMP_ZC + 0.27, "QUICK 125",  (0.08, 0.09, 0.11)),
+    ]:
+        cx, cy = p2px(lz, -0.172)
+        draw_rect(img, cx - 88, cy - 22, cx + 88, cy + 22, bg)
+        draw_rect_outline(img, cx - 88, cy - 22, cx + 88, cy + 22, (0.86, 0.88, 0.90), th=2)
+        draw_text(img, txt, cx, cy, (0.98, 0.98, 0.98), height=26, max_width=164)
+    # Hydrant supply lamp plate above the steamer cap
+    cx, cy = p2px(PUMP_ZC, -0.188)
+    draw_rect(img, cx - 84, cy - 18, cx + 84, cy + 18, (0.08, 0.09, 0.11))
+    draw_text(img, "HYD SUPPLY", cx, cy, (0.94, 0.95, 0.96), height=22, max_width=152)
+
+    # FRC PumpBoss governor bay (bottom-left): Godot mounts the live OLED, knob and two buttons in here
+    gx0, gy0 = p2px(PUMP_Z0 + 0.025, -0.153)
+    gx1, gy1 = p2px(PUMP_Z0 + 0.255, -0.300)
+    draw_rect(img, gx0, gy0, gx1, gy1, (0.055, 0.060, 0.070))
+    draw_rect_outline(img, gx0, gy0, gx1, gy1, (0.30, 0.32, 0.36), th=5)
+    cx, cy = p2px(PUMP_Z0 + 0.140, -0.1645)
+    draw_text(img, "FRC PUMPBOSS GOVERNOR", cx, cy, (0.94, 0.94, 0.96), height=24, max_width=(gx1 - gx0) * 0.90)
+    # Dark glass recess behind the OLED
+    ox0, oy0 = p2px(-0.060 - 0.077, -0.1735)
+    ox1, oy1 = p2px(-0.060 + 0.077, -0.2435)
+    draw_rect(img, ox0, oy0, ox1, oy1, (0.012, 0.016, 0.022))
+    draw_rect_outline(img, ox0, oy0, ox1, oy1, (0.20, 0.22, 0.26), th=4)
+    for lz, txt, col in [(-0.105, "IDLE", (0.45, 0.72, 1.00)), (-0.045, "MAX", (1.00, 0.42, 0.36))]:
+        cx, cy = p2px(lz, -0.2525)
+        draw_text(img, txt, cx, cy, col, height=22)
 
     # Lower intake label plates
     for lz, txt in [(PUMP_ZC, "6 IN STEAMER INTAKE"), (PUMP_ZC - 0.20, "2.5 AUX IN"), (PUMP_ZC + 0.21, "2.5 DISCH")]:
@@ -613,8 +632,11 @@ def make_pump_panel_face_tex():
     return save_tmp_png(downsample(img, k), "v10_pump_panel_face")
 
 
-def make_pump_gauge_dial_tex(name, title, subtitle, max_v, needle_val, compound=False):
-    """Crisp white liquid-filled Ashcroft/Span fire pump pressure gauge dial face (512x512)."""
+def make_pump_gauge_dial_tex(name, title, subtitle, max_v, compound=False):
+    """White liquid-filled Ashcroft/Span dial face (512x512). No needle: Godot spins a live 3D one over it.
+
+    Scale is 270 deg from +135 (left) to -135 (right): 0..max_v, or -30..400 on the compound intake dial.
+    """
     S = 512
     k = 2
     img = np.full((S * k, S * k, 3), (0.92, 0.93, 0.94), dtype=np.float32)
@@ -627,22 +649,21 @@ def make_pump_gauge_dial_tex(name, title, subtitle, max_v, needle_val, compound=
 
     if compound:
         # Red vacuum zone -30..0 on lower left
-        draw_ring_arc(img, cx, cy, R * 0.78, R * 0.86, +135, +90, (0.85, 0.12, 0.08))
-        ticks = [(-30, "30"), (0, "0"), (100, "100"), (200, "200"), (300, "300"), (400, "400")]
+        draw_ring_arc(img, cx, cy, R * 0.78, R * 0.86, +135, lerp(+135, -135, 30.0 / 430.0), (0.85, 0.12, 0.08))
+        ticks = [(0, "0"), (100, "100"), (200, "200"), (300, "300"), (400, "400")]
         for i in range(44):
             t = i / 43.0
             ang = math.radians(lerp(+135, -135, t))
             ux, uy = -math.sin(ang), -math.cos(ang)
-            r0 = R * (0.72 if i % 4 == 0 else 0.79)
+            is_maj = (i % 5 == 3)                     # 10 PSI per tick from -30: majors land on 0, 50, 100...
+            r0 = R * (0.72 if is_maj else 0.79)
             draw_line(img, cx + ux * r0, cy + uy * r0, cx + ux * R * 0.89, cy + uy * R * 0.89,
-                      (0.10, 0.11, 0.13), th=6 if i % 4 == 0 else 3)
+                      (0.10, 0.11, 0.13), th=6 if is_maj else 3)
         for val, lbl in ticks:
             t = (val + 30.0) / 430.0
             ang = math.radians(lerp(+135, -135, t))
             ux, uy = -math.sin(ang), -math.cos(ang)
-            col = (0.82, 0.10, 0.08) if val < 0 else (0.08, 0.10, 0.12)
-            draw_text(img, lbl, cx + ux * R * 0.56, cy + uy * R * 0.56, col, height=R * 0.17)
-        nt = (needle_val + 30.0) / 430.0
+            draw_text(img, lbl, cx + ux * R * 0.55, cy + uy * R * 0.55, (0.08, 0.10, 0.12), height=R * 0.18)
     else:
         draw_ring_arc(img, cx, cy, R * 0.78, R * 0.86, -65, -135, (0.85, 0.14, 0.08))
         for i in range(41):
@@ -657,16 +678,12 @@ def make_pump_gauge_dial_tex(name, title, subtitle, max_v, needle_val, compound=
                 v = int(round(t * max_v))
                 draw_text(img, str(v), cx + ux * R * 0.55, cy + uy * R * 0.55,
                           (0.08, 0.10, 0.12), height=R * 0.18)
-        nt = needle_val / float(max_v)
 
-    draw_text(img, title, cx, cy - R * 0.22, (0.10, 0.12, 0.15), height=R * 0.14, max_width=R * 0.78)
-    draw_text(img, subtitle, cx, cy + R * 0.34, (0.76, 0.10, 0.08), height=R * 0.13, max_width=R * 0.70)
+    # Both captions sit in the open gap of the scale, clear of the numerals and the sweep of the needle
+    draw_text(img, title, cx, cy + R * 0.66, (0.10, 0.12, 0.15), height=R * 0.13, max_width=R * 0.84)
+    draw_text(img, subtitle, cx, cy + R * 0.82, (0.76, 0.10, 0.08), height=R * 0.10, max_width=R * 0.60)
 
-    # Crisp black/red pressure needle on the exterior pump dial
-    nang = math.radians(lerp(+135, -135, nt))
-    ux, uy = -math.sin(nang), -math.cos(nang)
-    draw_line(img, cx - ux * R * 0.16, cy - uy * R * 0.16, cx + ux * R * 0.78, cy + uy * R * 0.78,
-              (0.08, 0.08, 0.10), th=16)
+    # Center pivot screw
     draw_circle(img, cx, cy, R * 0.10, (0.12, 0.12, 0.14))
     draw_circle(img, cx, cy, R * 0.05, (0.75, 0.77, 0.80))
 
@@ -689,9 +706,9 @@ def init_textures():
     TEX_PATHS["cencom_switches"] = make_cencom_switches_tex()
     TEX_PATHS["apx_radio"] = make_apx_radio_tex()
     TEX_PATHS["pump_panel_face"] = make_pump_panel_face_tex()
-    TEX_PATHS["pump_dial_intake"] = make_pump_gauge_dial_tex("v10_pump_dial_intake", "INTAKE", "PSI / VAC", 400, 62, compound=True)
-    TEX_PATHS["pump_dial_disch"] = make_pump_gauge_dial_tex("v10_pump_dial_disch", "DISCHARGE", "PSI", 400, 150, compound=False)
-    TEX_PATHS["pump_dial_line"] = make_pump_gauge_dial_tex("v10_pump_dial_line", "LINE PSI", "SPAN", 400, 125, compound=False)
+    TEX_PATHS["pump_dial_intake"] = make_pump_gauge_dial_tex("v10_pump_dial_intake", "INTAKE", "PSI / VAC", 400, compound=True)
+    TEX_PATHS["pump_dial_disch"] = make_pump_gauge_dial_tex("v10_pump_dial_disch", "DISCHARGE", "PSI", 400)
+    TEX_PATHS["pump_dial_line"] = make_pump_gauge_dial_tex("v10_pump_dial_line", "LINE PSI", "SPAN", 400)
     print(f"  [tex] Generated {len(TEX_PATHS)} crisp procedural textures in {TMP_TEX_DIR}")
 
 
@@ -727,8 +744,7 @@ MAT_DEFS = {
     "t_red":           ("Pump_Handle_Red",       (0.72, 0.03, 0.025), 0.12, 0.30, {}),
     "t_yellow":        ("Pump_Handle_Yellow",    (0.92, 0.66, 0.02),  0.10, 0.30, {}),
     "t_blue":          ("Pump_Handle_Blue",      (0.05, 0.26, 0.78),  0.12, 0.30, {}),
-    "t_green":         ("Pump_Handle_Green",     (0.05, 0.54, 0.16),  0.12, 0.30, {}),
-    "t_orange":        ("Pump_Handle_Orange",    (0.92, 0.30, 0.02),  0.10, 0.32, {}),
+    "t_white":         ("Pump_Handle_White",     (0.88, 0.90, 0.92),  0.10, 0.28, {}),
     "pump_flood_lens": ("Pump_TaskLight_Lens",   (0.96, 0.98, 1.00),  0.0,  0.10, {"emit": 1.60}),
 }
 
@@ -1360,9 +1376,9 @@ def emit_pump_operator_panel(b):
     # 4. Four Smaller Color-Coded Line Pressure Gauges (y = +0.125)
     line_specs = [
         (PUMP_ZC - 0.220, "t_red"),
-        (PUMP_ZC - 0.075, "t_yellow"),
-        (PUMP_ZC + 0.075, "t_blue"),
-        (PUMP_ZC + 0.220, "t_green"),
+        (PUMP_ZC - 0.075, "t_blue"),
+        (PUMP_ZC + 0.075, "t_yellow"),
+        (PUMP_ZC + 0.220, "t_white"),
     ]
     for lz, cmat in line_specs:
         # Color-coded outer identification bezel collar + chrome inner ring (Ø 66 mm)
@@ -1370,35 +1386,17 @@ def emit_pump_operator_panel(b):
         b.ring_bezel((-0.004, +0.125, lz), (-1, 0, 0), 0.025, 0.031, 0.020, "chrome", segs=24, bevel=0.0025)
         b.disc((-0.014, +0.125, lz), (-1, 0, 0), 0.0255, "pump_dial_line", segs=24, planar_uv=True)
 
-    # 5. Four Color-Coded T-Handle Discharge / Intake Pull-Levers (y = -0.068)
-    for idx, (lz, hmat) in enumerate(line_specs):
-        # Chrome panel escutcheon flange + twist-lock collar
+    # 5. Chrome escutcheon flanges. The moving T-handles, pull-knobs, toggle and governor dial that come out of
+    #    them are live nodes built by pump_panel_controller.gd, so none of them is baked here.
+    for lz, _hmat in line_specs:
         b.lathe([(0.022, 0.0), (0.018, 0.010), (0.012, 0.018)], (-0.001, -0.068, lz), (-1, 0, 0), "chrome", segs=18)
-        # Stainless pull-rod shaft (Crosslay 1 slightly pulled out as active!)
-        pull = 0.068 if idx == 0 else 0.052
-        b.lathe([(0.0075, 0.0), (0.0075, pull)], (-0.012, -0.068, lz), (-1, 0, 0), "chrome", segs=14)
-        # Knurled quarter-turn lock collar
-        b.lathe([(0.012, 0.0), (0.012, 0.014)], (-0.018, -0.068, lz), (-1, 0, 0), "matte_plastic", segs=14)
-        # Ergonomic Color-Coded Anodized T-Handle Grip Bar (horizontal along Z)
-        b.box((-0.012 - pull, -0.068, lz), (0.022, 0.024, 0.092), hmat, bevel=0.007)
-        # Chrome center hub boss on T-handle
-        b.lathe([(0.010, 0.0), (0.008, 0.008)], (-0.023 - pull, -0.068, lz), (-1, 0, 0), "chrome", segs=14)
+    for kz in (PUMP_ZC + 0.11, PUMP_ZC + 0.19, PUMP_ZC + 0.27):
+        b.lathe([(0.015, 0.0), (0.013, 0.005), (0.009, 0.008)], (-0.001, -0.215, kz), (-1, 0, 0), "chrome", segs=16)
 
-    # 6. Electronic FRC PumpBoss Governor Knobs & Vertical Class 1 Tank LED Bezel
-    # Pressure Governor tactile rotary throttle knob (bottom-left beneath governor display)
-    gov_z = PUMP_Z0 + 0.15
-    b.lathe([(0.020, 0.0), (0.019, 0.022), (0.016, 0.028)], (-0.002, -0.270, gov_z + 0.070), (-1, 0, 0),
-            "matte_plastic", segs=20, rfn=lambda q: 1.0 + 0.06 * math.cos(14 * q))
-    b.box((-0.030, -0.270, gov_z + 0.070), (0.008, 0.018, 0.006), "t_red", bevel=0.001)
-
+    # 6. Class 1 Tank LED Bezel
     # Vertical Class 1 Water Tank LED Level Bar Housing (right upper edge, live LEDs placed by Godot!)
     led_z = PUMP_Z1 - 0.055
     b.box((-0.007, +0.305, led_z), (0.014, 0.135, 0.034), "matte_plastic", bevel=0.003)
-
-    # Auxiliary Tank-to-Pump / Tank-Fill / Primer pull knobs (middle-right, y = -0.215)
-    for kz, kmat in ((PUMP_ZC + 0.11, "t_red"), (PUMP_ZC + 0.19, "t_blue"), (PUMP_ZC + 0.27, "t_orange")):
-        b.lathe([(0.012, 0.0), (0.006, 0.034)], (-0.001, -0.215, kz), (-1, 0, 0), "chrome", segs=12)
-        b.lathe([(0.018, 0.0), (0.019, 0.016), (0.014, 0.022)], (-0.034, -0.215, kz), (-1, 0, 0), kmat, segs=18)
 
     # 7. Lower 6" Chrome Steamer Intake Inlet Cap (hero focal detail at y = -0.355, z = PUMP_ZC)
     st_y = -0.352

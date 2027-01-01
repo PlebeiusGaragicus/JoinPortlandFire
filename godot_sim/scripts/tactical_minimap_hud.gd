@@ -18,6 +18,8 @@ const RADAR_SIZE: float = 210.0
 const RADAR_HALF: float = 105.0
 const RADAR_DISC_R: float = 95.0
 const DEFAULT_ZOOM_M: float = 220.0
+const TOOL_HEADER_TEXT := "EQUIPPED TOOL  [M: RADAR]"
+const CARRY_ACCENT := Color(0.30, 0.95, 0.61)
 const STATION9_POS_XZ := Vector2(-10.0, 0.0)
 const GPS_3D_MAX_CHEVRONS: int = 48
 const GPS_3D_CHEVRON_SPACING_M: float = 9.0
@@ -67,6 +69,12 @@ var _radar_canvas: _RadarCanvas
 var _badge_panel: PanelContainer
 var _tool_icon_canvas: _ToolIconCanvas
 var _tool_name_label: Label
+var _tool_row: HBoxContainer
+var _tool_hdr_label: Label
+var _tool_divider: ColorRect
+var _carried_victim_name: String = ""
+var _modal_open: bool = false
+var _aerial_mode: bool = false
 var _hydrant_label: RichTextLabel
 var _fire_box: VBoxContainer
 var _fire_pct_label: Label
@@ -104,6 +112,7 @@ var _gps: Dictionary = {}
 var _gps_path: PackedVector2Array = PackedVector2Array()
 var _explicit_gps_route: PackedVector2Array = PackedVector2Array()
 var _unit_markers: Array = []
+var _tactical_markers: Array[Dictionary] = []
 
 # V12 3D Holographic Road-Surface GPS Chevrons (1 single shadowless MultiMeshInstance3D, max 48 pooled!)
 var _gps_3d_world_root: Node3D = null
@@ -365,7 +374,42 @@ func _sync_visibility() -> void:
 	if _gps_panel:
 		_gps_panel.visible = hud_visible and radar_enabled and bool(_gps.get("active", false))
 	if _prompt_panel:
-		_prompt_panel.visible = hud_visible and (not _context_prompt.is_empty())
+		_prompt_panel.visible = hud_visible and (not _modal_open) and (not _context_prompt.is_empty())
+	_sync_badge_visibility()
+
+
+## The card under a modal, or an empty one while flying, is only clutter.
+func _sync_badge_visibility() -> void:
+	var show_tools := not _aerial_mode
+	for c: Control in [_tool_row, _tool_divider, _hydrant_label]:
+		if c != null:
+			c.visible = show_tools
+	if _badge_panel != null:
+		_badge_panel.visible = (not _modal_open) and (show_tools or _is_fire_active(_fire_status))
+
+
+## Name of the victim over the player's shoulder ("" = hands free).
+func set_carried_victim(victim_name: String) -> void:
+	if victim_name == _carried_victim_name:
+		return
+	_carried_victim_name = victim_name
+	_update_tool_and_fire_badge()
+
+
+## Pump panel, station menu or orders wheel open: the tool card and world prompt step aside.
+func set_modal_open(open: bool) -> void:
+	if open == _modal_open:
+		return
+	_modal_open = open
+	_sync_visibility()
+
+
+## High-altitude flight: no tool and no hydrant to talk about up there.
+func set_aerial_mode(on: bool) -> void:
+	if on == _aerial_mode:
+		return
+	_aerial_mode = on
+	_sync_visibility()
 
 
 func _process(delta: float) -> void:
@@ -456,6 +500,54 @@ func update_unit_markers(units: Array) -> void:
 		_radar_canvas.queue_redraw()
 
 
+## V13-B5 Tactical incident markers rendered cleanly on the rotating GTA radar (0 extra 3D draw calls):
+## [{"pos": Vector3, "kind": "victim" | "triage" | "ppv" | "backup", "label": optional String}]
+func set_tactical_markers(markers: Array) -> void:
+	var cleaned: Array[Dictionary] = []
+	for item in markers:
+		if not (item is Dictionary):
+			continue
+		var d := item as Dictionary
+		var pos_v: Vector3 = Vector3.ZERO
+		var has_pos := false
+		var raw_pos: Variant = d.get("pos", null)
+		if raw_pos is Vector3:
+			pos_v = raw_pos as Vector3
+			has_pos = true
+		elif raw_pos is Vector2:
+			var p2 := raw_pos as Vector2
+			pos_v = Vector3(p2.x, 0.0, p2.y)
+			has_pos = true
+		elif d.has("x") and d.has("z"):
+			pos_v = Vector3(float(d["x"]), 0.0, float(d["z"]))
+			has_pos = true
+		if not has_pos:
+			continue
+		var kind := str(d.get("kind", "")).strip_edges().to_lower()
+		if kind == "2nd_alarm" or kind == "second_alarm" or kind == "alarm2":
+			kind = "backup"
+		if kind not in ["victim", "triage", "ppv", "backup"]:
+			continue
+		cleaned.append({
+			"pos": pos_v,
+			"kind": kind,
+			"label": str(d.get("label", "")).strip_edges(),
+		})
+	_tactical_markers = cleaned
+	if radar_enabled and _radar_canvas:
+		_radar_canvas.queue_redraw()
+
+
+func clear_tactical_markers() -> void:
+	_tactical_markers.clear()
+	if radar_enabled and _radar_canvas:
+		_radar_canvas.queue_redraw()
+
+
+func get_tactical_markers() -> Array[Dictionary]:
+	return _tactical_markers.duplicate()
+
+
 static func _bb(txt: String) -> String:
 	return txt.replace("[", "[lb]")
 
@@ -542,6 +634,7 @@ func _build_ui() -> void:
 
 	# 2A. Equipped Tool Row
 	var tool_row := HBoxContainer.new()
+	_tool_row = tool_row
 	tool_row.add_theme_constant_override("separation", 9)
 	tool_row.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	badge_vb.add_child(tool_row)
@@ -564,7 +657,8 @@ func _build_ui() -> void:
 	tool_row.add_child(tool_txt_vb)
 
 	var tool_hdr := Label.new()
-	tool_hdr.text = "EQUIPPED TOOL  [M: RADAR]"
+	_tool_hdr_label = tool_hdr
+	tool_hdr.text = TOOL_HEADER_TEXT
 	tool_hdr.add_theme_font_size_override("font_size", 10)
 	tool_hdr.add_theme_color_override("font_color", Color(1.0, 0.78, 0.34, 0.92))
 	tool_hdr.mouse_filter = Control.MOUSE_FILTER_IGNORE
@@ -579,6 +673,7 @@ func _build_ui() -> void:
 
 	# Subtle divider
 	var sep1 := ColorRect.new()
+	_tool_divider = sep1
 	sep1.color = Color(1.0, 1.0, 1.0, 0.10)
 	sep1.custom_minimum_size = Vector2(0.0, 1.0)
 	sep1.mouse_filter = Control.MOUSE_FILTER_IGNORE
@@ -889,7 +984,14 @@ func _refresh_nearest_hydrant() -> void:
 
 func _update_tool_and_fire_badge() -> void:
 	if _tool_name_label:
-		if _equipped_tool_name.is_empty():
+		var carrying := not _carried_victim_name.is_empty()
+		if _tool_hdr_label:
+			_tool_hdr_label.text = "VICTIM CARRY-OUT" if carrying else TOOL_HEADER_TEXT
+			_tool_hdr_label.add_theme_color_override("font_color", CARRY_ACCENT if carrying else Color(1.0, 0.78, 0.34, 0.92))
+		if carrying:
+			_tool_name_label.text = "CARRYING: " + _carried_victim_name.to_upper()
+			_tool_name_label.add_theme_color_override("font_color", CARRY_ACCENT)
+		elif _equipped_tool_name.is_empty():
 			_tool_name_label.text = "TOOL: HANDS FREE"
 			_tool_name_label.add_theme_color_override("font_color", Color(0.76, 0.83, 0.91))
 		else:
@@ -916,6 +1018,7 @@ func _update_tool_and_fire_badge() -> void:
 		return
 	var fire_active := _is_fire_active(_fire_status)
 	_fire_box.visible = fire_active
+	_sync_badge_visibility()
 	if not fire_active:
 		return
 
@@ -1025,7 +1128,7 @@ func _update_prompt_layout() -> void:
 func _update_context_prompt() -> void:
 	if _prompt_panel == null or _prompt_label == null:
 		return
-	if _context_prompt.is_empty() or not hud_visible:
+	if _context_prompt.is_empty() or not hud_visible or _modal_open:
 		_prompt_panel.visible = false
 		return
 	_prompt_panel.visible = true
@@ -1322,6 +1425,10 @@ func _draw_radar_canvas(c: Control) -> void:
 				c.draw_rect(pill, Color(1.0, 0.38, 0.16, 0.80), false, 1.0)
 				c.draw_string(font, Vector2(lbl_p.x - tw * 0.5, lbl_p.y + 3.5), dist_s, HORIZONTAL_ALIGNMENT_LEFT, -1, 10, Color(1.0, 0.90, 0.55, 1.0))
 
+	# 9B. V13-B5 Tactical Markers (Located Victims, EMS Triage Zone, PPV Fan, 2nd-Alarm Backup Units)
+	if not _tactical_markers.is_empty():
+		_draw_tactical_markers(c, center, cos_h, sin_h, px_per_m, disc_r, font)
+
 	# 10. Player Forward FOV Wedge + Center Arrow Chevron
 	var fov_pts := PackedVector2Array([center])
 	var half_fov := deg_to_rad(30.0)
@@ -1412,6 +1519,87 @@ func _draw_station9_maltese_star(c: Control, pos: Vector2, rad: float) -> void:
 		pts.append(pos + Vector2(cos(a), sin(a)) * rr)
 	c.draw_colored_polygon(pts, Color(0.95, 0.20, 0.16, 1.0))
 	c.draw_circle(pos, rad * 0.34, Color(1.0, 0.84, 0.30, 1.0))
+
+
+func _draw_tactical_markers(c: Control, center: Vector2, cos_h: float, sin_h: float, px_per_m: float, disc_r: float, font: Font) -> void:
+	for m in _tactical_markers:
+		var mpos: Vector3 = m["pos"]
+		var kind: String = m["kind"]
+		var lbl: String = m.get("label", "")
+		var mloc := _world_to_radar(mpos.x, mpos.z, cos_h, sin_h, px_per_m)
+		var in_disc := mloc.length() <= disc_r - 6.0
+		var sp := center + (mloc if in_disc else mloc.normalized() * (disc_r - 5.5))
+
+		match kind:
+			"victim":
+				# Pulsing amber diamond for located victims
+				var p_wave := fmod(_pulse_t * 1.65 + (mpos.x + mpos.z) * 0.02, 1.0)
+				var glow := 0.72 + 0.28 * sin(_pulse_t * 7.0)
+				if in_disc:
+					c.draw_arc(sp, lerpf(5.0, 13.5, p_wave), 0.0, TAU, 22, Color(1.0, 0.76, 0.20, (1.0 - p_wave) * 0.88), 1.7, true)
+				var r_out := 6.6 if in_disc else 4.8
+				var r_in := 5.0 if in_disc else 3.5
+				var d_out := PackedVector2Array([sp + Vector2(0.0, -r_out), sp + Vector2(r_out, 0.0), sp + Vector2(0.0, r_out), sp + Vector2(-r_out, 0.0)])
+				var d_in := PackedVector2Array([sp + Vector2(0.0, -r_in), sp + Vector2(r_in, 0.0), sp + Vector2(0.0, r_in), sp + Vector2(-r_in, 0.0)])
+				c.draw_colored_polygon(d_out, Color(0.04, 0.04, 0.06, 0.92))
+				c.draw_colored_polygon(d_in, Color(1.0, lerpf(0.68, 0.86, glow), 0.16, 1.0))
+				c.draw_circle(sp, 1.6 if in_disc else 1.1, Color(1.0, 0.97, 0.78, 1.0))
+				if in_disc and font != null:
+					var tag := lbl if not lbl.is_empty() else "VIC"
+					c.draw_string(font, sp + Vector2(7.0, 3.2), tag, HORIZONTAL_ALIGNMENT_LEFT, -1, 8, Color(1.0, 0.84, 0.36, 0.96))
+
+			"triage":
+				# Emerald cross for EMS Triage Zone
+				var r_bg := 6.6 if in_disc else 4.8
+				c.draw_circle(sp, r_bg, Color(0.03, 0.07, 0.05, 0.92))
+				c.draw_arc(sp, r_bg - 0.5, 0.0, TAU, 20, Color(0.26, 0.95, 0.58, 0.72), 1.2, true)
+				var arm := 4.0 if in_disc else 2.8
+				var half_w := 1.45 if in_disc else 1.05
+				var em_col := Color(0.28, 0.96, 0.60, 1.0)
+				c.draw_rect(Rect2(sp.x - half_w, sp.y - arm, half_w * 2.0, arm * 2.0), em_col, true)
+				c.draw_rect(Rect2(sp.x - arm, sp.y - half_w, arm * 2.0, half_w * 2.0), em_col, true)
+				if in_disc and font != null:
+					var tag := lbl if not lbl.is_empty() else "EMS"
+					c.draw_string(font, sp + Vector2(7.5, 3.2), tag, HORIZONTAL_ALIGNMENT_LEFT, -1, 8, Color(0.42, 0.98, 0.68, 0.96))
+
+			"ppv":
+				# Cyan fan dot + subtle spinning airflow arcs for PPV blower
+				var spin := _pulse_t * 5.2
+				if in_disc:
+					c.draw_arc(sp, 6.8, spin, spin + 1.2, 10, Color(0.22, 0.94, 1.0, 0.65), 1.4, true)
+					c.draw_arc(sp, 6.8, spin + PI, spin + PI + 1.2, 10, Color(0.22, 0.94, 1.0, 0.65), 1.4, true)
+				c.draw_circle(sp, 4.8 if in_disc else 3.8, Color(0.03, 0.06, 0.09, 0.92))
+				c.draw_circle(sp, 3.4 if in_disc else 2.6, Color(0.20, 0.94, 1.0, 1.0))
+				if in_disc:
+					for k in range(3):
+						var ba := spin + float(k) * (TAU / 3.0)
+						c.draw_line(sp, sp + Vector2(cos(ba), sin(ba)) * 3.0, Color(0.90, 1.0, 1.0, 0.92), 1.1, true)
+					if font != null:
+						var tag := lbl if not lbl.is_empty() else "PPV"
+						c.draw_string(font, sp + Vector2(7.5, 3.2), tag, HORIZONTAL_ALIGNMENT_LEFT, -1, 8, Color(0.44, 0.96, 1.0, 0.96))
+
+			"backup":
+				# Blue/red alternating strobe triangle for 2nd-Alarm units
+				var red_phase := sin(_pulse_t * 11.0 + (mpos.x + mpos.z) * 0.04) >= 0.0
+				var main_col := Color(0.98, 0.22, 0.20, 1.0) if red_phase else Color(0.22, 0.58, 1.0, 1.0)
+				var pip_col := Color(0.26, 0.68, 1.0, 1.0) if red_phase else Color(1.0, 0.30, 0.24, 1.0)
+				var sz := 6.6 if in_disc else 4.8
+				var tri_out := PackedVector2Array([
+					sp + Vector2(0.0, -sz - 1.4),
+					sp + Vector2(sz + 1.1, sz * 0.85 + 1.0),
+					sp + Vector2(-sz - 1.1, sz * 0.85 + 1.0),
+				])
+				var tri_in := PackedVector2Array([
+					sp + Vector2(0.0, -sz),
+					sp + Vector2(sz * 0.88, sz * 0.78),
+					sp + Vector2(-sz * 0.88, sz * 0.78),
+				])
+				c.draw_colored_polygon(tri_out, Color(0.04, 0.05, 0.08, 0.94))
+				c.draw_colored_polygon(tri_in, main_col)
+				c.draw_circle(sp + Vector2(0.0, -sz * 0.35), 1.7 if in_disc else 1.2, pip_col)
+				if in_disc and font != null:
+					var tag := lbl if not lbl.is_empty() else "2ND"
+					c.draw_string(font, sp + Vector2(7.5, 3.2), tag, HORIZONTAL_ALIGNMENT_LEFT, -1, 8, Color(0.86, 0.92, 1.0, 0.96))
 
 
 func _get_incident_world_xz() -> Vector2:
