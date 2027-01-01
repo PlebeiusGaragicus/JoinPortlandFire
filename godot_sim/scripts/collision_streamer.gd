@@ -31,6 +31,23 @@ const WALKIN_WALL_T: float = 0.26
 const WALKIN_FLOOR_T: float = 0.36
 const WALKIN_RAMP_MAX_DEG: float = 18.0
 
+# Pitched roofs. Building records are rounded to 0.1 m and say nothing about hip or gable ends, so the planes are read
+# from the roof meshes on screen and the collider is the same surface, whatever build_v4_pbr_world.py drew.
+const ROOF_GLBS: Array[String] = ["res://assets_v4/buildings_inner_roofs_v4.glb", "res://assets_v4/buildings_outer_roofs_v4.glb"]
+const ROOF_TRIM: Array[String] = ["Fascia", "Chimney", "HVAC"]   # materials on the roof meshes that are not roof planes
+const ROOF_MIN_RISE: float = 0.5
+const ROOF_SHELL_T: float = 0.12           # roof thickness where the top storey needs the attic space
+const ROOF_HEADROOM: float = 2.40
+## On every roof collider: {hx, hz, ridge, eave, peak} of a hip or gable in the shape's own space (x along the ridge),
+## or {"fan": true} for a roof rising to one point over an irregular outline.
+const ROOF_META := &"pitched_roof"
+
+# Main's flat Station 9 slab, and the finer terrain around it (edges on the coarse grid, so both surfaces meet)
+const ST9_SLAB := Rect2(-70.0, -54.0, 112.0, 108.0)
+const ST9_SLAB_RISE: float = 0.08
+const ST9_PATCH_HALF: float = 87.5
+const ST9_PATCH_N: int = 129
+
 var _cell_obbs: Dictionary = {}       # Vector2i -> Array of [gx, gz, lu, lv, yaw, y0, y1]
 var _cell_walkins: Dictionary = {}    # Vector2i -> Array of [gx, gz, lu, lv, yaw, y0, yeave, ypeak]
 var _cell_trunks: Dictionary = {}     # Vector2i -> Array of [gx, gy, gz]
@@ -86,9 +103,18 @@ var _all_walkin_doors: Array[Dictionary] = []  # [{"key": String, "pos": Vector3
 var _walkin_nearby_doors: Dictionary = {}      # walkin_key -> Array[Dictionary] of nearby neighbor doors (O(1) lookup!)
 var _nested_children: Dictionary = {}          # parent_key -> Array of overlapping child walk-in records w
 
+var _roof_sources: Array = []                  # [vertices, indices] of every roof surface, until the worker has read them
+var _roof_faces: Dictionary = {}               # Vector2i(centre in 0.1 m) -> Array of PackedVector3Array (3 per triangle)
+var _roof_specs: Dictionary = {}               # the same key -> Array of finished roofs, made when first needed
+var _roof_task: int = -1
+var _st9_z0: float = 48.60
+var _shell_host: Node = null                   # DestructibleStructureManager, which swaps buildings for hollow shells
+
 
 func setup_from_instances(data: Dictionary, st9_z0: float) -> void:
 	_ensure_shared_prop_shapes()
+	_st9_z0 = st9_z0
+	_read_roof_meshes()
 	_build_dem_heightmap_collider(data.get("dem_heightmap", {}), st9_z0)
 	_load_floorplan_doors()
 
@@ -195,9 +221,15 @@ func _load_floorplan_doors() -> void:
 				return
 
 
+## Height of the walkable ground: the terrain, or the flat Station 9 slab where that lies higher.
 func sample_dem(wx: float, wz: float, fallback_y: float = 48.6) -> float:
 	if _hm_n < 2 or _hm_heights.size() != _hm_n * _hm_n:
 		return fallback_y
+	var h := _sample_terrain(wx, wz)
+	return maxf(h, _st9_z0 + ST9_SLAB_RISE) if ST9_SLAB.has_point(Vector2(wx, wz)) else h
+
+
+func _sample_terrain(wx: float, wz: float) -> float:
 	var u := clampf((wx - _hm_min_x) / (_hm_max_x - _hm_min_x) * float(_hm_n - 1), 0.0, float(_hm_n) - 1.0001)
 	var v := clampf((wz - _hm_min_z) / (_hm_max_z - _hm_min_z) * float(_hm_n - 1), 0.0, float(_hm_n) - 1.0001)
 	var ix := int(u)
@@ -551,15 +583,17 @@ func _build_dem_heightmap_collider(hm: Dictionary, st9_z0: float) -> void:
 
 	var pfa := PackedFloat32Array()
 	pfa.resize(n * n)
+	var coarse := pfa.duplicate()
 	for iz in range(n):
 		var gz := min_z + float(iz) * step_z
 		for ix in range(n):
 			var gx := min_x + float(ix) * step_x
 			var h: float = float(heights[iz * n + ix])
-			# Depress slightly beneath Station 9's razor-flat concrete floor pad so zero double-floor bumps!
-			if gx >= -68.0 and gx <= 48.0 and gz >= -62.0 and gz <= 62.0:
-				h = minf(h, st9_z0 - 0.14)
 			pfa[iz * n + ix] = h
+			# The fine patch below takes over here. Sink the coarse grid out of its way, except along the shared edge.
+			if absf(gx) < ST9_PATCH_HALF - 0.1 and absf(gz) < ST9_PATCH_HALF - 0.1:
+				h -= 3.0
+			coarse[iz * n + ix] = h
 
 	_hm_n = n
 	_hm_min_x = min_x
@@ -571,7 +605,7 @@ func _build_dem_heightmap_collider(hm: Dictionary, st9_z0: float) -> void:
 	var shape := HeightMapShape3D.new()
 	shape.map_width = n
 	shape.map_depth = n
-	shape.map_data = pfa
+	shape.map_data = coarse
 
 	terrain_body = StaticBody3D.new()
 	terrain_body.name = "Jolt_DEM_4km_Terrain_Layer1"
@@ -582,7 +616,35 @@ func _build_dem_heightmap_collider(hm: Dictionary, st9_z0: float) -> void:
 	cs.position = Vector3(0.5 * (min_x + max_x), 0.0, 0.5 * (min_z + max_z))
 	cs.scale = Vector3(step_x, 1.0, step_z)
 	terrain_body.add_child(cs)
+	terrain_body.add_child(_make_station_terrain_patch())
 	add_child(terrain_body)
+
+
+## Terrain around Station 9 at 1.4 m instead of 22 m. Only what lies under the station's own pad and street is lowered out of
+## the way of their flat slab: the lots beside them stand up to 0.9 m higher, and a body on a slab buried under the visible
+## lawn gets thrown between the two.
+func _make_station_terrain_patch() -> CollisionShape3D:
+	var n := ST9_PATCH_N
+	var step := ST9_PATCH_HALF * 2.0 / float(n - 1)
+	var data := PackedFloat32Array()
+	data.resize(n * n)
+	for iz in range(n):
+		var z := -ST9_PATCH_HALF + float(iz) * step
+		for ix in range(n):
+			var x := -ST9_PATCH_HALF + float(ix) * step
+			var h := _sample_terrain(x, z)
+			if WorldData._on_pad(x, z) or WorldData._street_weight(x, z) > 0.0:
+				h = minf(h, _st9_z0 - 0.14)
+			data[iz * n + ix] = h
+	var shape := HeightMapShape3D.new()
+	shape.map_width = n
+	shape.map_depth = n
+	shape.map_data = data
+	var cs := CollisionShape3D.new()
+	cs.name = "Station9_FinePatch"
+	cs.shape = shape
+	cs.scale = Vector3(step, 1.0, step)
+	return cs
 
 
 func set_roofs_solid(solid: bool) -> void:
@@ -831,11 +893,17 @@ func _build_cell(key: Vector2i) -> Node3D:
 			var yaw := float(b[4])
 			var y0 := float(b[5]); var y1 := float(b[6])
 			var h := maxf(3.0, y1 - y0)
+			var mid_y := 0.5 * (y0 + y1)
+			var roof := find_roof(gx, gz)
+			if not roof.is_empty():
+				h = maxf(0.5, _wall_top_under(roof, lu, lv) - y0)
+				mid_y = y0 + h * 0.5
+				_add_roof_colliders(b_walls, roof, false)
 			var cs := CollisionShape3D.new()
 			var bx := BoxShape3D.new()
 			bx.size = Vector3(lu, h, lv)
 			cs.shape = bx
-			cs.position = Vector3(gx, 0.5 * (y0 + y1), gz)
+			cs.position = Vector3(gx, mid_y, gz)
 			cs.rotation = Vector3(0.0, yaw, 0.0)
 			b_walls.add_child(cs)
 
@@ -879,6 +947,7 @@ func _build_cell(key: Vector2i) -> Node3D:
 		root.add_child(props)
 
 	add_child(root)
+	_roof_over_shells()
 	return root
 
 
@@ -903,6 +972,9 @@ func _build_walkin_collider(w: Array, b_walls: StaticBody3D, b_floors: StaticBod
 
 	var wall_bot := minf(y0, floor_y) - 0.35
 	var wall_top := maxf(maxf(ye, floor_y + 2.85), top_floor_y + 2.45)
+	var roof := find_roof(gx, gz)
+	if not roof.is_empty():
+		wall_top = _wall_top_under(roof, lu, lv)
 	var wall_h := wall_top - wall_bot
 	var wall_cy := 0.5 * (wall_bot + wall_top)
 	var wt := WALKIN_WALL_T
@@ -991,16 +1063,19 @@ func _build_walkin_collider(w: Array, b_walls: StaticBody3D, b_floors: StaticBod
 				var tloc := Vector3(tc, wall_cy, plane_pos) if along_x else Vector3(plane_pos, wall_cy, tc)
 				_add_box_collider(b_walls, Transform3D(basis_r, origin_xz + basis_r * tloc), tsz)
 
-	# Solid Roof Slab positioned strictly ABOVE top interior floor + 2.40m standing headroom!
-	var r_thick := maxf(0.45, (yp - ye) * 0.55)
-	var roof_bot := maxf(ye, top_floor_y + 2.40)
-	var r_cs := _add_box_collider(
-		b_walls,
-		Transform3D(basis_r, Vector3(gx, roof_bot + r_thick * 0.5, gz)),
-		Vector3(lu + 0.6, r_thick, lv + 0.6)
-	)
-	r_cs.disabled = not _roofs_solid
-	_roof_shapes.append(r_cs)
+	if not roof.is_empty():
+		_add_roof_colliders(b_walls, roof, top_floor_y + ROOF_HEADROOM > float(roof["eave_y"]))
+	else:
+		# Solid Roof Slab positioned strictly ABOVE top interior floor + 2.40m standing headroom!
+		var r_thick := maxf(0.45, (yp - ye) * 0.55)
+		var roof_bot := maxf(ye, top_floor_y + ROOF_HEADROOM)
+		var r_cs := _add_box_collider(
+			b_walls,
+			Transform3D(basis_r, Vector3(gx, roof_bot + r_thick * 0.5, gz)),
+			Vector3(lu + 0.6, r_thick, lv + 0.6)
+		)
+		r_cs.disabled = not _roofs_solid
+		_roof_shapes.append(r_cs)
 
 	# Solid interior floor slab flush at exact floor_y (Layer 1, thick 0.36m -> top face == floor_y!)
 	_add_box_collider(
@@ -1056,3 +1131,271 @@ func _add_box_collider(body: StaticBody3D, xf: Transform3D, size: Vector3) -> Co
 	cs.transform = xf
 	body.add_child(cs)
 	return cs
+
+
+# =============================================================================
+# PITCHED ROOFS
+# =============================================================================
+
+## Copies the roof surfaces out of the rendering server here; finding the single roofs in them is left to a worker thread.
+func _read_roof_meshes() -> void:
+	_finish_reading_roofs()
+	_roof_sources.clear()
+	_roof_faces.clear()
+	_roof_specs.clear()
+	for path in ROOF_GLBS:
+		if not ResourceLoader.exists(path):
+			continue
+		var scene := load(path) as PackedScene
+		if scene == null:
+			continue
+		var root := scene.instantiate()
+		for n in root.find_children("*", "MeshInstance3D", true, false):
+			var mesh := (n as MeshInstance3D).mesh
+			if mesh == null:
+				continue
+			for i in range(mesh.get_surface_count()):
+				var mat := mesh.surface_get_material(i)
+				var label := mat.resource_name if mat != null else ""
+				if ROOF_TRIM.any(func(t: String) -> bool: return label.contains(t)):
+					continue
+				var arrays := mesh.surface_get_arrays(i)
+				if arrays.size() > Mesh.ARRAY_INDEX and arrays[Mesh.ARRAY_INDEX] != null:
+					_roof_sources.append([arrays[Mesh.ARRAY_VERTEX], arrays[Mesh.ARRAY_INDEX]])
+		root.free()
+	_roof_task = WorkerThreadPool.add_task(_sort_roof_faces, false, "Roof colliders")
+
+
+func _finish_reading_roofs() -> void:
+	if _roof_task != -1:
+		WorkerThreadPool.wait_for_task_completion(_roof_task)
+		_roof_task = -1
+
+
+func _exit_tree() -> void:
+	_finish_reading_roofs()
+
+
+## Worker thread. Every sloped face of a roof touches its ridge, so faces sharing a ridge point are one roof.
+func _sort_roof_faces() -> void:
+	for src: Array in _roof_sources:
+		var verts: PackedVector3Array = src[0]
+		var idx: PackedInt32Array = src[1]
+		var roof_at: Dictionary = {}             # ridge point -> roof number
+		var joined := PackedInt32Array()         # roof number -> the roof it turned out to belong to
+		var faces: Array = []
+		for k in range(0, idx.size(), 3):
+			var tri: Array[Vector3] = [verts[idx[k]], verts[idx[k + 1]], verts[idx[k + 2]]]
+			var hi := maxf(tri[0].y, maxf(tri[1].y, tri[2].y))
+			if hi - minf(tri[0].y, minf(tri[1].y, tri[2].y)) < ROOF_MIN_RISE:
+				continue
+			var mine := -1
+			for v in tri:
+				if hi - v.y > 0.05:
+					continue
+				var other: int = roof_at.get(v, -1)
+				while other != -1 and joined[other] != other:
+					other = joined[other]
+				if mine == -1:
+					mine = other
+				elif other != -1 and other != mine:
+					joined[other] = mine
+					(faces[mine] as Array).append_array(faces[other])
+					faces[other] = []
+			if mine == -1:
+				mine = faces.size()
+				faces.append([])
+				joined.append(mine)
+			for v in tri:
+				if hi - v.y <= 0.05:
+					roof_at[v] = mine
+			(faces[mine] as Array).append_array(tri)
+		for f: Array in faces:
+			if f.is_empty():
+				continue
+			var top := -INF
+			for v: Vector3 in f:
+				top = maxf(top, v.y)
+			var ridge: Dictionary = {}
+			for v: Vector3 in f:
+				if top - v.y <= 0.05:
+					ridge[v] = true
+			var c := Vector3.ZERO
+			for v: Vector3 in ridge:
+				c += v
+			c /= float(ridge.size())
+			var key := Vector2i(roundi(c.x * 10.0), roundi(c.z * 10.0))
+			if not _roof_faces.has(key):
+				_roof_faces[key] = []
+			(_roof_faces[key] as Array).append([c, PackedVector3Array(f)])
+	_roof_sources.clear()
+
+
+## The pitched roof over the building whose record is centred on (gx, gz), or {} when it has none:
+## {xf, eave_y, peak_y, meta, tris (local), solid & shell (shape lists, made on demand)}.
+func find_roof(gx: float, gz: float) -> Dictionary:
+	_finish_reading_roofs()
+	var at := Vector2i(roundi(gx * 10.0), roundi(gz * 10.0))
+	var best_d := 0.12
+	var best_key := Vector2i.ZERO
+	var best_i := -1
+	for dx in range(-1, 2):
+		for dz in range(-1, 2):
+			var key := at + Vector2i(dx, dz)
+			var list: Array = _roof_faces.get(key, [])
+			for i in range(list.size()):
+				var c: Vector3 = list[i][0]
+				var d := Vector2(c.x - gx, c.z - gz).length()
+				if d < best_d:
+					best_d = d
+					best_key = key
+					best_i = i
+	if best_i == -1:
+		return {}
+	if not _roof_specs.has(best_key):
+		var made: Array = []
+		for entry: Array in _roof_faces[best_key]:
+			made.append(_describe_roof(entry[1]))
+		_roof_specs[best_key] = made
+	return _roof_specs[best_key][best_i]
+
+
+func _describe_roof(faces: PackedVector3Array) -> Dictionary:
+	var hi := -INF
+	var lo := INF
+	for v in faces:
+		hi = maxf(hi, v.y)
+		lo = minf(lo, v.y)
+	var ridge: Array[Vector3] = []
+	var eaves: Array[Vector3] = []
+	for v in faces:
+		var list := ridge if hi - v.y <= 0.05 else eaves
+		if not v in list:
+			list.append(v)
+	var centre := Vector3.ZERO
+	for v in ridge:
+		centre += v / float(ridge.size())
+	centre.y = lo
+	var xf := Transform3D(Basis.IDENTITY, centre)
+	var meta := {"fan": true}
+	if ridge.size() == 2 and eaves.size() == 4:
+		var along := ridge[1] - ridge[0]
+		along.y = 0.0
+		along = along.normalized()
+		xf.basis = Basis(along, Vector3.UP, along.cross(Vector3.UP))
+		var corner := (xf.affine_inverse() * eaves[0]).abs()
+		meta = {"hx": corner.x, "hz": corner.z, "ridge": Vector2(ridge[1].x - ridge[0].x, ridge[1].z - ridge[0].z).length() * 0.5,
+			"eave": 0.0, "peak": hi - lo}
+	var inv := xf.affine_inverse()
+	var tris := PackedVector3Array()
+	for v in faces:
+		tris.append(inv * v)
+	return {"xf": xf, "eave_y": lo, "peak_y": hi, "meta": meta, "tris": tris}
+
+
+## Shapes of a roof. `hollow` leaves the attic open below a thin shell; otherwise the roof is solid down to the eaves.
+func _roof_shape_list(roof: Dictionary, hollow: bool) -> Array:
+	var kind := "shell" if hollow else "solid"
+	if roof.has(kind):
+		return roof[kind]
+	var out: Array = []
+	var tris: PackedVector3Array = roof["tris"]
+	if not hollow and not (roof["meta"] as Dictionary).has("fan"):
+		out.append(_hull(tris))
+	else:
+		for i in range(0, tris.size(), 3):
+			var a := tris[i]
+			var b := tris[i + 1]
+			var c := tris[i + 2]
+			if (b - a).cross(c - a).length() < 0.02:
+				continue
+			# Under an irregular outline each face stands on the wedge between its eave and the middle of the house
+			if not hollow and absf((b - a).cross(c - a).dot(a)) > 0.3:
+				out.append(_hull(PackedVector3Array([a, b, c, Vector3.ZERO])))
+			else:
+				var down := Vector3.DOWN * ROOF_SHELL_T
+				out.append(_hull(PackedVector3Array([a, b, c, a + down, b + down, c + down])))
+	roof[kind] = out
+	return out
+
+
+static func _hull(points: PackedVector3Array) -> ConvexPolygonShape3D:
+	var unique := PackedVector3Array()
+	for p in points:
+		if not p in unique:
+			unique.append(p)
+	var hull := ConvexPolygonShape3D.new()
+	hull.margin = 0.005
+	hull.points = unique
+	return hull
+
+
+func _add_roof_colliders(body: StaticBody3D, roof: Dictionary, hollow: bool, in_world: bool = false) -> void:
+	var xf: Transform3D = roof["xf"]
+	if in_world:
+		xf = body.global_transform.affine_inverse() * xf
+	for shape: ConvexPolygonShape3D in _roof_shape_list(roof, hollow):
+		var cs := CollisionShape3D.new()
+		cs.shape = shape
+		cs.transform = xf
+		cs.disabled = not _roofs_solid
+		cs.set_meta(ROOF_META, roof["meta"])
+		body.add_child(cs)
+		_roof_shapes.append(cs)
+
+
+## Highest a wall on the building's outline may reach without poking through the shingles above it.
+func _wall_top_under(roof: Dictionary, lu: float, lv: float) -> float:
+	var m: Dictionary = roof["meta"]
+	var y := float(roof["eave_y"])
+	if m.has("fan"):
+		return y
+	var over_x := maxf(0.0, float(m["hx"]) - lu * 0.5 - 0.05) / maxf(0.05, float(m["hx"]) - float(m["ridge"]))
+	var over_z := maxf(0.0, float(m["hz"]) - lv * 0.5 - 0.05) / float(m["hz"])
+	return y + float(m["peak"]) * minf(minf(over_x, over_z), 1.0) - 0.01
+
+
+## DestructibleStructureManager replaces a building that gets hit, burns or is on the training list by a hollow shell with a
+## flat lid. Every such swap rebuilds the cell, so this is where the shell gets the roof people see instead.
+func _roof_over_shells() -> void:
+	if not is_instance_valid(_shell_host):
+		_shell_host = null
+		if get_parent() != null:
+			for n in get_parent().get_children():
+				if n is DestructibleStructureManager:
+					_shell_host = n
+					break
+	if _shell_host == null:
+		return
+	for asm in _shell_host.get_children():
+		if asm.has_meta(ROOF_META) or not ("statics" in asm and "record" in asm):
+			continue
+		var body := asm.get("statics") as StaticBody3D
+		var rec: Array = asm.get("record")
+		if body == null or rec.size() < 7 or not body.is_inside_tree():
+			continue
+		asm.set_meta(ROOF_META, true)
+		var roof := find_roof(float(rec[0]), float(rec[1]))
+		if roof.is_empty():
+			continue
+		var cap := _wall_top_under(roof, float(rec[2]), float(rec[3]))
+		for c in body.get_children():
+			var cs := c as CollisionShape3D
+			var box := cs.shape as BoxShape3D if cs != null else null
+			if box == null:
+				continue
+			var top := cs.global_position.y + box.size.y * 0.5
+			var bottom := top - box.size.y
+			if top <= cap:
+				continue
+			if bottom > cap - 0.25 or (minf(box.size.x, box.size.z) > 3.0 and bottom > float(roof["eave_y"]) - 0.6):
+				_roof_shapes.erase(cs)           # the lid, or a wall piece wholly above the eaves
+				cs.disabled = true
+				cs.queue_free()
+			else:
+				var cut := BoxShape3D.new()
+				cut.size = Vector3(box.size.x, cap - bottom, box.size.z)
+				cs.shape = cut
+				cs.global_position.y = bottom + cut.size.y * 0.5
+		var tight := rec.size() >= 8 and float(get_walkin_door_info(rec)["top_floor_y"]) + ROOF_HEADROOM > float(roof["eave_y"])
+		_add_roof_colliders(body, roof, tight, true)

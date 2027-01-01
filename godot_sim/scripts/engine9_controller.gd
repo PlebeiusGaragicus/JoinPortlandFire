@@ -31,8 +31,17 @@ const AXLE_FRONT_M := 2.45
 const AXLE_REAR_M := 2.47
 const HALF_TRACK_M := 0.88
 const TYRE_LIFT_M := 0.005           # keeps the tread off the asphalt's depth value
-const HEAVE_OMEGA := 13.0
-const SLOPE_OMEGA := 7.5
+const HEAVE_OMEGA := 15.0
+const SLOPE_OMEGA := 8.5
+const TERRAIN_DAMPING := 1.2         # over-damped: the chassis can only settle onto the ground, never rebound off it
+# Slack between the sampled ground and the ride height. A rig at rest ignores anything smaller than this; the slack
+# closes as it picks up speed, so moving tyres track the asphalt exactly.
+const REST_DEADBAND_M := 0.008
+const REST_SPEED := 0.08             # m/s, full deadband below this
+const TRACK_SPEED := 2.5             # m/s, no deadband above this
+const TYRE_ENVELOP_M := 0.7          # rolling distance over which tyres swallow a lip where two road meshes overlap
+const OFF_ROAD_FADE_M := 8.0
+const REST_SNAP_M := 0.0001          # a parked spring this close to its goal is finished
 const TELEPORT_M := 3.0              # a longer move in one tick is a teleport: snap every spring instead of swinging
 
 # Steering. The speed curve caps cornering at STEER_LAT_ACCEL, so the same stick travel is a tight bay-exit turn at
@@ -65,7 +74,7 @@ const CHASE_HARD_RADIUS := 0.34      # clears the near-plane corners
 const CHASE_SOFT_RADIUS := 0.60      # starts easing in before the hard limit is reached
 
 const PARKED_SLIDE_DECEL := 7.0      # locked tyres on asphalt when a parked rig gets shoved, m/s^2
-const CAB_IDLE_SHIMMER_M := 0.0008
+const CAB_IDLE_SHIMMER_M := 0.00018  # under 0.5 mm peak to peak at any engine speed
 const CAB_ROAD_BUZZ_M := 0.0016
 const WIPER_SWEEP_RAD := deg_to_rad(46.0)
 const WIPER_PARK_RAD := deg_to_rad(-86.0)
@@ -165,6 +174,9 @@ var _terrain_roll_vel: float = 0.0
 var _heave_vel: float = 0.0
 var _climb_rate: float = 0.0             # m/s, how fast the road rises under the rig
 var _ground_y_prev: float = NAN          # NAN = snap to the ground on the next tick
+var _grade_y_prev: float = 0.0           # the same without the asphalt lift: hills only, no lips
+var _tyre_lift: PackedFloat32Array = [0.0, 0.0, 0.0, 0.0]    # asphalt over the bare ground under FL, FR, RL, RR
+var _rest_plane: Vector3 = Vector3.ZERO  # ground height, pitch & roll after the deadband
 var _last_tick_pos: Vector3 = Vector3.INF
 var _last_tick_speed: float = 0.0        # a different speed_mps next tick was set from outside
 var _steer_vel: float = 0.0
@@ -226,7 +238,8 @@ func _ready() -> void:
 	floor_max_angle = deg_to_rad(52.0)   # curbs, aprons & gentle slopes are ground, never walls
 	floor_block_on_wall = false
 	floor_stop_on_slope = false
-	floor_snap_length = 0.0              # ride height comes from the terrain springs
+	floor_snap_length = 0.0              # ride height comes from the terrain springs ...
+	axis_lock_linear_y = true            # ... and only from them: a sloped contact must not lift the hull against them
 	max_slides = 6
 
 	# Hull with bevelled bumper corners that deflect off piers, and a belly high enough to pass over curbs
@@ -853,9 +866,11 @@ func _report_vehicle_impacts(pre_velocity: Vector3) -> bool:
 func _update_impact_response(delta: float) -> void:
 	_impact_lateral = move_toward(_impact_lateral, 0.0, 7.5 * delta)
 	_impact_yaw_vel = move_toward(_impact_yaw_vel, 0.0, 1.8 * delta)
-	# ~1.8 Hz leaf-spring rebound
-	_jolt_vel += (-_jolt * 128.0 - _jolt_vel * 7.0) * delta
-	_jolt += _jolt_vel * delta
+	# ~1.8 Hz leaf springs, damped well enough to come back once without rocking
+	var jp := spring_step(_jolt.x, _jolt_vel.x, 0.0, 11.3, 0.85, delta)
+	var jr := spring_step(_jolt.y, _jolt_vel.y, 0.0, 11.3, 0.85, delta)
+	_jolt = Vector2(jp.x, jr.x)
+	_jolt_vel = Vector2(jp.y, jr.y)
 
 
 static func spring_step(x: float, v: float, goal: float, omega: float, zeta: float, dt: float) -> Vector2:
@@ -991,18 +1006,24 @@ func _update_ground_follow(delta: float, fwd: Vector3) -> void:
 	var right := Vector3(-fwd.z, 0.0, fwd.x) * HALF_TRACK_M
 	var front := global_position + fwd * AXLE_FRONT_M
 	var rear := global_position - fwd * AXLE_REAR_M
-	var fl := world_data.sample_drive_height(front.x - right.x, front.z - right.z)
-	var fr := world_data.sample_drive_height(front.x + right.x, front.z + right.z)
-	var rl := world_data.sample_drive_height(rear.x - right.x, rear.z - right.z)
-	var rr := world_data.sample_drive_height(rear.x + right.x, rear.z + right.z)
+	var rolled := INF
+	if not is_nan(_ground_y_prev) and _last_tick_pos.is_finite():
+		rolled = Vector2(global_position.x - _last_tick_pos.x, global_position.z - _last_tick_pos.z).length()
+	var fl := _tyre_height(0, front - right, rolled)
+	var fr := _tyre_height(1, front + right, rolled)
+	var rl := _tyre_height(2, rear - right, rolled)
+	var rr := _tyre_height(3, rear + right, rolled)
 	var h_front := (fl + fr) * 0.5
 	var h_rear := (rl + rr) * 0.5
 	var axle_base := AXLE_FRONT_M + AXLE_REAR_M
+	var grade_y := lerpf(h_rear - (_tyre_lift[2] + _tyre_lift[3]) * 0.5, h_front - (_tyre_lift[0] + _tyre_lift[1]) * 0.5, AXLE_REAR_M / axle_base)
 	var ground_y := lerpf(h_rear, h_front, AXLE_REAR_M / axle_base) + TYRE_LIFT_M
 	var pitch := clampf(atan2(h_front - h_rear, axle_base), -0.30, 0.30)
 	var roll := clampf(atan2((fr + rr - fl - rl) * 0.5, HALF_TRACK_M * 2.0), -0.14, 0.14)
 
+	var speed := absf(speed_mps)
 	if is_nan(_ground_y_prev) or absf(global_position.y - ground_y) > 1.5:
+		_rest_plane = Vector3(ground_y, pitch, roll)
 		global_position.y = ground_y
 		_heave_vel = 0.0
 		_climb_rate = 0.0
@@ -1011,21 +1032,50 @@ func _update_ground_follow(delta: float, fwd: Vector3) -> void:
 		_terrain_pitch_vel = 0.0
 		_terrain_roll_vel = 0.0
 	else:
+		# Slack first: small reversals of the sampled ground are taken up here instead of rocking the chassis
+		var slack := REST_DEADBAND_M * (1.0 - smoothstep(REST_SPEED, TRACK_SPEED, speed))
+		ground_y = take_up_slack(_rest_plane.x, ground_y, slack)
+		pitch = take_up_slack(_rest_plane.y, pitch, slack * 2.0 / axle_base)
+		roll = take_up_slack(_rest_plane.z, roll, slack / HALF_TRACK_M)
+		_rest_plane = Vector3(ground_y, pitch, roll)
 		# The spring works relative to the moving ground, so a steady climb has no lag to sink the tyres into the hill.
 		# A step (apron lip, pad edge) is faster than any road grade and is left for the spring to absorb.
-		var climb := (ground_y - _ground_y_prev) / maxf(delta, 0.0001)
-		if absf(climb) <= 0.35 * absf(speed_mps) + 0.05:
-			_climb_rate = climb
-		var h := spring_step(global_position.y - ground_y + _climb_rate * delta, _heave_vel - _climb_rate, 0.0, HEAVE_OMEGA, 1.0, delta)
+		var climb := 0.0
+		if ground_y != _ground_y_prev:
+			climb = (grade_y - _grade_y_prev) / maxf(delta, 0.0001)
+		if absf(climb) <= 0.25 * speed + 0.05:
+			_climb_rate = lerpf(_climb_rate, climb, 1.0 - exp(-delta / 0.08))
+		var h := spring_step(global_position.y - ground_y + _climb_rate * delta, _heave_vel - _climb_rate, 0.0, HEAVE_OMEGA, TERRAIN_DAMPING, delta)
 		global_position.y = ground_y + h.x
 		_heave_vel = h.y + _climb_rate
-		var p := spring_step(_terrain_pitch, _terrain_pitch_vel, pitch, SLOPE_OMEGA, 1.0, delta)
-		var r := spring_step(_terrain_roll, _terrain_roll_vel, roll, SLOPE_OMEGA, 1.0, delta)
+		var p := spring_step(_terrain_pitch, _terrain_pitch_vel, pitch, SLOPE_OMEGA, TERRAIN_DAMPING, delta)
+		var r := spring_step(_terrain_roll, _terrain_roll_vel, roll, SLOPE_OMEGA, TERRAIN_DAMPING, delta)
 		_terrain_pitch = p.x
 		_terrain_pitch_vel = p.y
 		_terrain_roll = r.x
 		_terrain_roll_vel = r.y
+		if speed < REST_SPEED and absf(h.x) < REST_SNAP_M and absf(_heave_vel) < 0.002:
+			global_position.y = ground_y
+			_heave_vel = 0.0
 	_ground_y_prev = ground_y
+	_grade_y_prev = grade_y
+
+
+## Ground under one tyre. Hills come straight through; only the height of the asphalt above them is smoothed.
+## Where no road is drawn the sampler answers with a flat ROAD_CLEARANCE_M, up to 11 cm off the real edge of the asphalt:
+## taken at face value, every kerb and driveway crossed would kick the rig up or down. Keep the edge height and ease out of it.
+func _tyre_height(i: int, at: Vector3, rolled: float) -> float:
+	var ground := world_data.sample_height(at.x, at.z)
+	var lift := world_data.sample_drive_height(at.x, at.z) - ground
+	var off_road := absf(lift - WorldData.ROAD_CLEARANCE_M) < 0.00001
+	_tyre_lift[i] = lerpf(_tyre_lift[i], lift, 1.0 - exp(-rolled / (OFF_ROAD_FADE_M if off_road else TYRE_ENVELOP_M)))
+	return ground + _tyre_lift[i]
+
+
+## `held` follows `value` but trails it by up to `slack`, like play in a gear: steady travel passes through unchanged,
+## back-and-forth smaller than the slack does not.
+static func take_up_slack(held: float, value: float, slack: float) -> float:
+	return clampf(held, value - slack, value + slack)
 
 
 # --- 3P chase camera --------------------------------------------------------------------------------------------

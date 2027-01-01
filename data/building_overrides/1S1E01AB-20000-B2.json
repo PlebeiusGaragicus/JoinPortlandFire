@@ -1,0 +1,16 @@
+{
+  "source": "M1_Ultra_Qwen25VL_Overnight",
+  "siding_slot": 3,
+  "roof_slot": 0,
+  "notes": "The building has a brick facade with a dark gray storefront and signage.",
+  "v15_street_details": {
+    "sign_text": "AVALON THEATRE SINCE 1925 A PORTLAND TRADITION",
+    "business_category": "retail",
+    "awning_color": "",
+    "yard_groundcover": "concrete",
+    "shrub_density": 0.3,
+    "has_porch": false,
+    "has_parking_lot": false,
+    "storefront_glass": false
+  }
+}

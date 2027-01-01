@@ -33,3 +33,6 @@ aaa_assets/
 
 # Rendered screenshots (large PNGs)
 renders/
+
+# Generated native macOS Dock bundle (reproducible via scripts/build_macos_dock_app.py)
+Station 9 Simulator.app/

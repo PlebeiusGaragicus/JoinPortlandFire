@@ -64,6 +64,62 @@ OVR_DIR.mkdir(parents=True, exist_ok=True)
 AI_DIR.mkdir(parents=True, exist_ok=True)
 CTX = ssl.create_default_context()
 
+SSH_RESILIENT_OPTS = [
+    "-o", "ConnectTimeout=15",
+    "-o", "ServerAliveInterval=15",
+    "-o", "ServerAliveCountMax=3",
+    "-o", "BatchMode=yes",
+]
+
+VALID_BUSINESS_CATEGORIES = {
+    "cafe", "restaurant", "bar", "grocery", "retail",
+    "salon", "office", "apartment", "house",
+}
+VALID_YARD_GROUNDCOVERS = {
+    "bark_dust", "grass", "concrete", "gravel", "paved_lot",
+}
+
+
+def _with_resilient_ssh_opts(cmd):
+    """Inject ConnectTimeout/ServerAlive/BatchMode options into ssh/scp commands."""
+    if not cmd:
+        return list(cmd)
+    exe = os.path.basename(str(cmd[0]))
+    if exe not in ("ssh", "scp"):
+        return list(cmd)
+    joined = " ".join(str(x) for x in cmd[1:])
+    extra = []
+    for i in range(0, len(SSH_RESILIENT_OPTS), 2):
+        opt_val = SSH_RESILIENT_OPTS[i + 1]
+        opt_key = opt_val.split("=")[0]
+        if opt_key not in joined:
+            extra.extend([SSH_RESILIENT_OPTS[i], opt_val])
+    return [cmd[0]] + extra + list(cmd[1:])
+
+
+def _run_remote_with_retry(cmd, retries: int = 5, backoff_s: float = 5.0, check: bool = True):
+    """Run an ssh/scp command with keepalive options and automatic retry backoff on transient drops."""
+    full_cmd = _with_resilient_ssh_opts(cmd)
+    last_err = None
+    for attempt in range(1, max(1, retries) + 1):
+        try:
+            return subprocess.run(full_cmd, check=True)
+        except (subprocess.CalledProcessError, OSError) as exc:
+            last_err = exc
+            if attempt < retries:
+                delay = backoff_s * attempt
+                print(
+                    f"  [remote retry {attempt}/{retries}] {full_cmd[0]} failed ({exc}); "
+                    f"retrying in {delay:.1f}s...",
+                    flush=True,
+                )
+                time.sleep(delay)
+    if check and last_err is not None:
+        raise last_err
+    if last_err is not None:
+        print(f"  [remote warn] {full_cmd[0]} failed after {retries} attempts (non-fatal): {last_err}", flush=True)
+    return None
+
 
 def _aspect_canvas(wall_w_m: float, wall_h_m: float, target_pixels: int = 720000):
     ar = max(1.0, min(2.8, wall_w_m / max(wall_h_m, 1.0)))
@@ -528,17 +584,23 @@ config = load_config(MODEL_ID)
 
 def ask(img_paths, text):
     formatted = apply_chat_template(processor, config, text, num_images=len(img_paths))
-    out = generate(model, processor, formatted, img_paths, max_tokens=220, verbose=False)
+    out = generate(model, processor, formatted, img_paths, max_tokens=360, verbose=False)
     return out.text if hasattr(out, "text") else str(out)
 
 def parse_json_blob(s):
+    s = re.sub(r"```(?:json)?", "", s, flags=re.I).replace("```", "").strip()
     m = re.search(r"\{.*\}", s, re.S)
     if not m:
         return {}
+    raw = m.group(0)
     try:
-        return json.loads(m.group(0))
+        return json.loads(raw)
     except Exception:
-        return {}
+        cleaned = re.sub(r",\s*([}\]])", r"\1", raw)
+        try:
+            return json.loads(cleaned)
+        except Exception:
+            return {}
 
 out = {}
 if mode == "analyze":
@@ -549,7 +611,13 @@ if mode == "analyze":
             "Inspect the main building centered in this Portland Street View photo. Reply ONLY with compact JSON: "
             '{"wall_description": "concise 1-sentence description of siding material, exact paint color, window trim, door/porch layout or storefront signage", '
             '"siding_color": "cream|sage|ochre|blue|navy|espresso|terracotta|brick|stucco", '
-            '"roof_color": "charcoal|cedar|slate", "stories": 1, "occluded_pct": 20}'
+            '"roof_color": "charcoal|cedar|slate", "stories": 1, "occluded_pct": 20, '
+            '"v15_street_details": {'
+            '"sign_text": "exact visible business or building name on sign/awning or empty string if residential/none", '
+            '"business_category": "cafe|restaurant|bar|grocery|retail|salon|office|apartment|house", '
+            '"awning_color": "hex or color name if awning visible else empty string", '
+            '"yard_groundcover": "bark_dust|grass|concrete|gravel|paved_lot", '
+            '"shrub_density": 0.3, "has_porch": true, "has_parking_lot": false, "storefront_glass": false}}'
         ))
         out[bid] = parse_json_blob(ans)
 elif mode == "qc":
@@ -569,12 +637,107 @@ print("VLM_JSON:" + json.dumps(out))
 '''
 
 
-def _save_vlm_override(bid: str, vlm_meta: dict):
+def _as_bool(val, default: bool = False) -> bool:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return bool(val)
+    if isinstance(val, str):
+        v = val.strip().lower()
+        if v in ("true", "yes", "1", "y"):
+            return True
+        if v in ("false", "no", "0", "n", ""):
+            return False
+    return default
+
+
+def _normalize_v15_street_details(vlm_meta: dict, item: dict = None) -> dict:
+    """Normalize Qwen2.5-VL signage & front-yard landscaping metadata into strict v15_street_details schema."""
+    raw = vlm_meta.get("v15_street_details") if isinstance(vlm_meta.get("v15_street_details"), dict) else {}
+    def _pick(key, default=None):
+        if key in raw and raw[key] is not None:
+            return raw[key]
+        if key in vlm_meta and vlm_meta[key] is not None:
+            return vlm_meta[key]
+        return default
+
+    is_sf = bool(item.get("is_sf", True)) if isinstance(item, dict) else True
+
+    sign_text = str(_pick("sign_text", "") or "").strip()
+    if sign_text.lower() in ("none", "n/a", "null", "residential", "no sign", "none visible"):
+        sign_text = ""
+    sign_text = sign_text[:80]
+
+    cat = str(_pick("business_category", "") or "").strip().lower().replace(" ", "_")
+    if cat not in VALID_BUSINESS_CATEGORIES:
+        if "coffee" in cat or "bakery" in cat:
+            cat = "cafe"
+        elif "food" in cat or "diner" in cat or "pizza" in cat:
+            cat = "restaurant"
+        elif "pub" in cat or "tavern" in cat or "brew" in cat:
+            cat = "bar"
+        elif "market" in cat or "store" in cat or "shop" in cat:
+            cat = "retail"
+        elif "multi" in cat or "condo" in cat or "duplex" in cat:
+            cat = "apartment"
+        elif "residen" in cat or "single" in cat or "home" in cat:
+            cat = "house"
+        else:
+            cat = "house" if is_sf else "retail"
+
+    awning = str(_pick("awning_color", "") or "").strip()
+    if awning.lower() in ("none", "n/a", "null", "no awning", "none visible"):
+        awning = ""
+    awning = awning[:32]
+
+    gc = str(_pick("yard_groundcover", "") or "").strip().lower().replace(" ", "_").replace("-", "_")
+    if gc not in VALID_YARD_GROUNDCOVERS:
+        if "bark" in gc or "mulch" in gc or "woodchip" in gc:
+            gc = "bark_dust"
+        elif "lawn" in gc or "turf" in gc or "grass" in gc:
+            gc = "grass"
+        elif "asphalt" in gc or "parking" in gc or "lot" in gc:
+            gc = "paved_lot"
+        elif "gravel" in gc or "rock" in gc or "pebble" in gc:
+            gc = "gravel"
+        elif "cement" in gc or "sidewalk" in gc or "concrete" in gc or "pave" in gc:
+            gc = "concrete"
+        else:
+            gc = "grass" if is_sf else "concrete"
+
+    try:
+        shrub_density = float(_pick("shrub_density", 0.35 if is_sf else 0.1))
+    except (TypeError, ValueError):
+        shrub_density = 0.35 if is_sf else 0.1
+    shrub_density = round(max(0.0, min(1.0, shrub_density)), 3)
+
+    return {
+        "sign_text": sign_text,
+        "business_category": cat,
+        "awning_color": awning,
+        "yard_groundcover": gc,
+        "shrub_density": shrub_density,
+        "has_porch": _as_bool(_pick("has_porch"), default=is_sf),
+        "has_parking_lot": _as_bool(_pick("has_parking_lot"), default=False),
+        "storefront_glass": _as_bool(_pick("storefront_glass"), default=(not is_sf)),
+    }
+
+
+def _save_vlm_override(bid: str, vlm_meta: dict, item: dict = None):
     if not vlm_meta:
         return
     out_p = OVR_DIR / f"{bid}.json"
+    v15_details = _normalize_v15_street_details(vlm_meta, item=item)
     if out_p.exists():
-        return  # Never overwrite hand-curated Street View overrides!
+        # Preserve hand-curated & existing override fields 100%; only enrich missing v15_street_details!
+        try:
+            existing = json.loads(out_p.read_text())
+            if isinstance(existing, dict) and "v15_street_details" not in existing:
+                existing["v15_street_details"] = v15_details
+                out_p.write_text(json.dumps(existing, indent=2))
+        except Exception:
+            pass
+        return
     siding_map = {"cream": 0, "sage": 1, "stucco": 2, "brick": 3, "ochre": 7, "blue": 8, "navy": 12, "espresso": 13, "terracotta": 14}
     roof_map = {"charcoal": 0, "cedar": 1, "slate": 2}
     sc = str(vlm_meta.get("siding_color", "")).lower()
@@ -584,6 +747,7 @@ def _save_vlm_override(bid: str, vlm_meta: dict):
         "siding_slot": siding_map.get(sc, 0),
         "roof_slot": roof_map.get(rc, 0),
         "notes": vlm_meta.get("wall_description", ""),
+        "v15_street_details": v15_details,
     }
     out_p.write_text(json.dumps(ovr, indent=2))
 
@@ -598,14 +762,14 @@ def run_factory(max_buildings: int, batch_size: int, rings=None):
         sys.exit("ERROR: Google Street View API key not found!")
     ledger = _load_ledger()
 
-    # Upload worker scripts once to M1 Ultra Studio
-    subprocess.run(["ssh", "-o", "BatchMode=yes", STUDIO_HOST, f"mkdir -p {REMOTE_DIR}"], check=True)
+    # Upload worker scripts once to M1 Ultra Studio (retry-hardened for Tailscale/Wi-Fi resilience!)
+    _run_remote_with_retry(["ssh", STUDIO_HOST, f"mkdir -p {REMOTE_DIR}"], retries=5, backoff_s=5.0)
     w_py = Path("/tmp/st9_overnight_worker.py")
     w_py.write_text(REMOTE_BATCH_WORKER)
     v_py = Path("/tmp/st9_vlm_helper.py")
     v_py.write_text(REMOTE_VLM_HELPER)
-    subprocess.run(["scp", "-q", str(w_py), f"{STUDIO_HOST}:{REMOTE_DIR}/worker.py"], check=True)
-    subprocess.run(["scp", "-q", str(v_py), f"{STUDIO_HOST}:{REMOTE_DIR}/vlm_helper.py"], check=True)
+    _run_remote_with_retry(["scp", "-q", str(w_py), f"{STUDIO_HOST}:{REMOTE_DIR}/worker.py"], retries=5, backoff_s=5.0)
+    _run_remote_with_retry(["scp", "-q", str(v_py), f"{STUDIO_HOST}:{REMOTE_DIR}/vlm_helper.py"], retries=5, backoff_s=5.0)
 
     processed = 0
     since_glb_rebuild = 0
@@ -649,8 +813,11 @@ def run_factory(max_buildings: int, batch_size: int, rings=None):
         batch_ok = False
         for attempt in range(3):
             try:
-                subprocess.run(["scp", "-q", *send_files, f"{STUDIO_HOST}:{REMOTE_DIR}/"], check=True)
-                subprocess.run(["ssh", "-o", "BatchMode=yes", STUDIO_HOST, f"mv {REMOTE_DIR}/st9_overnight_batch.json {REMOTE_DIR}/batch.json && ~/.cyberstudio/app/server/.venv/bin/python {REMOTE_DIR}/worker.py"], check=True)
+                _run_remote_with_retry(["scp", "-q", *send_files, f"{STUDIO_HOST}:{REMOTE_DIR}/"], retries=5, backoff_s=5.0)
+                _run_remote_with_retry(
+                    ["ssh", STUDIO_HOST, f"mv {REMOTE_DIR}/st9_overnight_batch.json {REMOTE_DIR}/batch.json && ~/.cyberstudio/app/server/.venv/bin/python {REMOTE_DIR}/worker.py"],
+                    retries=5, backoff_s=5.0,
+                )
                 batch_ok = True
                 break
             except Exception as e:
@@ -660,18 +827,26 @@ def run_factory(max_buildings: int, batch_size: int, rings=None):
             print("  [warn] Skipping batch after 3 failed attempts; continuing queue...", flush=True)
             continue
 
-        # Pull back generated textures & QC results cleanly
+        # Pull back generated textures & QC results cleanly with automatic Tailscale retry!
         pull_dir = Path("/tmp/st9_pull")
         pull_dir.mkdir(exist_ok=True)
-        subprocess.run(["scp", "-q", f"{STUDIO_HOST}:{REMOTE_DIR}/batch_results.json", str(pull_dir / "batch_results.json")], check=True)
-        res = json.loads((pull_dir / "batch_results.json").read_text())
+        try:
+            _run_remote_with_retry(
+                ["scp", "-q", f"{STUDIO_HOST}:{REMOTE_DIR}/batch_results.json", str(pull_dir / "batch_results.json")],
+                retries=5, backoff_s=5.0,
+            )
+            res = json.loads((pull_dir / "batch_results.json").read_text())
 
-        tex_pulls = []
-        for it in batch:
-            bid = it["id"]
-            tex_pulls.append(f"{STUDIO_HOST}:{REMOTE_DIR}/{bid}_albedo.png")
-            tex_pulls.append(f"{STUDIO_HOST}:{REMOTE_DIR}/{bid}_normal.png")
-        subprocess.run(["scp", "-q", *tex_pulls, str(AI_DIR) + "/"], check=True)
+            tex_pulls = []
+            for it in batch:
+                bid = it["id"]
+                tex_pulls.append(f"{STUDIO_HOST}:{REMOTE_DIR}/{bid}_albedo.png")
+                tex_pulls.append(f"{STUDIO_HOST}:{REMOTE_DIR}/{bid}_normal.png")
+            _run_remote_with_retry(["scp", "-q", *tex_pulls, str(AI_DIR) + "/"], retries=5, backoff_s=5.0)
+        except Exception as e:
+            print(f"  [pull warn] Failed to pull batch outputs after retries ({e}); will retry later...", flush=True)
+            time.sleep(20)
+            continue
 
         for it in batch:
             bid = it["id"]
@@ -679,13 +854,13 @@ def run_factory(max_buildings: int, batch_size: int, rings=None):
             it["status"] = "done"
             it["qc_score"] = rinfo.get("qc_score")
             it["qc_notes"] = rinfo.get("qc_notes", "")
-            _save_vlm_override(bid, rinfo.get("vlm_meta", {}))
+            _save_vlm_override(bid, rinfo.get("vlm_meta", {}), item=it)
             processed += 1
             since_glb_rebuild += 1
 
         # Clean remote temp images so M1 Ultra /tmp never fills up over 24h!
         clean_names = " ".join(f"{REMOTE_DIR}/{it['id']}_*.png {REMOTE_DIR}/{it['src_photo']}" for it in batch)
-        subprocess.run(["ssh", "-o", "BatchMode=yes", STUDIO_HOST, f"rm -f {clean_names}"], check=False)
+        _run_remote_with_retry(["ssh", STUDIO_HOST, f"rm -f {clean_names}"], retries=3, backoff_s=3.0, check=False)
 
         QUEUE_PATH.write_text(json.dumps(qdata, indent=1))
         done_total = sum(1 for x in items if x["status"] == "done")

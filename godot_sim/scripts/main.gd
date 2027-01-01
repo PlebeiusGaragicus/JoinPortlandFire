@@ -101,6 +101,9 @@ var mouse_captured: bool = true
 var _hud_tick: float = 0.0
 var _capture_mode: bool = false
 var _boot_done: bool = false
+var _outer_done: bool = false
+signal boot_progress(pct: float, stage_text: String)   # boot_splash.gd listens
+var _stream_outer: bool = false                        # distant districts arrive after the start, in the background
 var perf_tier: Node
 
 # V12 F9 Photo Mode free camera. The capture run also uses it for hero framings.
@@ -134,6 +137,8 @@ func _ready() -> void:
 	print("=== Starting V5 AAA Portland Fire Station 9 & FMA 09 Simulator (Godot 4.8 Metal + Jolt Physics) ===")
 	_capture_mode = "--capture-test" in OS.get_cmdline_user_args() or "--capture-test" in OS.get_cmdline_args()
 
+	_stream_outer = not _capture_mode and not OS.has_feature("web") and boot_progress.has_connections()
+
 	# 1. Load Runtime GIS / USGS DEM / OSM / Hydrants / BOEC Blocks / Dispatch Callouts
 	world_data = WorldData.new()
 	var _is_web := OS.has_feature("web")
@@ -143,6 +148,7 @@ func _ready() -> void:
 	world_data.load_runtime("res://data/sim_runtime.json")
 	bay1_base_y = world_data.st9_z0
 
+	await _boot_stage(2, "Lighting the Live Portland Sky & Weather...")
 	# 2. AAA Dynamic Rayleigh/Mie Portland Sky, 4-Split PSSM Shadows, Live Hourly Open-Meteo Weather & Spatial Audio!
 	weather_ctrl = WeatherLightingController.new()
 	add_child(weather_ctrl)
@@ -170,6 +176,7 @@ func _ready() -> void:
 	add_child(world_root)
 	_load_v5_pbr_world()
 
+	await _boot_stage(12, "Planting PNW Trees, Streetlights & 641 Hydrants...")
 	# 4. 60 FPS Spatial-Chunked 2-Tier MultiMesh World (V10 AAA PNW Trees w/ SSS Wind Sway, Streetlights & 641 Hydrants!)
 	if _is_web:
 		print("[BOOT] Building 4-species PNW trees, streetlights & 641 hydrants...")
@@ -185,6 +192,7 @@ func _ready() -> void:
 		hn.visible = true
 	weather_ctrl.set_pbot_streetlights(v5_inst.get("streetlights", []))
 
+	await _boot_stage(16, "Initializing Jolt Physics & 4 km Collision...")
 	# 5. Jolt Physics Continuous 4km DEM HeightMap + Spatial 72m CollisionStreamer (ALL 27,700+ Buildings, Trees, Poles, Hydrants!)
 	if _is_web:
 		print("[BOOT] Initializing Jolt Physics 4 km DEM & spatial collision streamer...")
@@ -203,6 +211,7 @@ func _ready() -> void:
 	# 8. Interactive Solid Animated Bay 1 Overhead Glass Door (AnimatableBody3D!)
 	_spawn_solid_bay1_door()
 
+	await _boot_stage(20, "Preparing Pierce Enforcer Engine 9...")
 	# 9. Spawn AAA Drivable Engine 9 (Smooth Pierce Exterior + AAA Cockpit + 2x MSAA Live Mirrors + Wipers + Diesel Audio!)
 	engine9 = Engine9Controller.new()
 	engine9.world_data = world_data
@@ -245,6 +254,7 @@ func _ready() -> void:
 	add_child(cab_upgrade)
 	cab_upgrade.setup(engine9, weather_ctrl)
 
+	await _boot_stage(24, "Stocking Engine 9 Compartments & Hose Beds...")
 	# 10B4. V10/V11-B1 Interactive Engine 9 Animated Roll-Up Compartments, Crosslay & Rear 3"/5" Hose Beds!
 	rig_compartments = Engine9Compartments.new()
 	add_child(rig_compartments)
@@ -277,6 +287,7 @@ func _ready() -> void:
 			debrief.record_action("hydrant_supply")
 	)
 
+	await _boot_stage(29, "Framing Walls, Ceilings & Fire Behavior...")
 	# 10B5. V10/V11-C1 Destructible Structural Mass (Thick Drywall over 2x6 Studs, Pullable Overhead Ceiling, Vehicle Breaches!)
 	destructible_mgr = DestructibleStructureManager.new()
 	add_child(destructible_mgr)
@@ -324,6 +335,7 @@ func _ready() -> void:
 	turnout_ctrl.setup(player, world_data, audio_mgr)
 	turnout_ctrl.donning_stage_changed.connect(func(msg: String): _show_toast(msg, 2.2))
 
+	await _boot_stage(33, "Parking Battalion Chief C4...")
 	# 10B8. V11-E1 Station 9 Battalion Chief C4 Command Pickup w/ Slide-Out Extendobed Tray + Multi-Agency AMR/PPB/C4 Fleet Spawner!
 	c4_fleet = preload("res://scripts/station9_c4_and_fleet.gd").new()
 	add_child(c4_fleet)
@@ -333,6 +345,7 @@ func _ready() -> void:
 	# Wire AAA 3rd-Person Firefighter Interaction, Tool Impact & Hoseline Spray Signals!
 	_wire_firefighter_gameplay_signals()
 
+	await _boot_stage(36, "Wiring 37 PBOT Traffic Signals & Opticom...")
 	# 10C. V8 Official PBOT Live 3-Lamp Traffic Signals (23 Intersections) + Real Portland Fire Bureau Opticom Preemption + STOP Signs + 69 TriMet Bus Stops!
 	if _is_web:
 		print("[BOOT] Wiring Engine 9, Chief C4, Pump Panel, Fire Engine & PBOT traffic signals...")
@@ -350,6 +363,7 @@ func _ready() -> void:
 		add_child(living_props)
 		living_props.build_from_json()
 
+		await _boot_stage(38, "Lighting 2,400 Southeast Portland Homes...")
 		# 10E. V9 240 Solid Curb/Driveway Parked Cars + 2,447 Evening Lit Homes (25,376 Windows + 2,282 Porch Sconces) + Golden Dust Motes!
 		night_life = NightCityLifeController.new()
 		add_child(night_life)
@@ -361,12 +375,14 @@ func _ready() -> void:
 	street_life.setup(world_data, weather_ctrl, v5_inst)
 
 	if not _is_web:
+		await _boot_stage(50, "Furnishing 244 Walk-In Buildings...")
 		# 10G. V11 244 Full Room-by-Room Architectural Walk-In Interiors (105 Real Stairwell Cutouts + Handrails + 100% Walk-In Pass!)
 		detailed_interiors = DetailedBuildingInteriors.new()
 		add_child(detailed_interiors)
 		detailed_interiors.setup(world_data, weather_ctrl, v5_inst)
 		detailed_interiors.cut_stairwell_openings(world_root)
 
+	await _boot_stage(59, "Switching On Hawthorne & Belmont Neon...")
 	# 10H. V8/V9 Belmont Nightlife + Bagdad Theater Marquee (216 Chase Bulbs, 56 Belmont Storefronts, Edison Patios, Painted Cabinets & Station 9 Beacons!)
 	nightlife_corridor = HawthorneBelmontNightlife.new()
 	nightlife_corridor.include_hawthorne_storefronts = _is_web
@@ -374,17 +390,20 @@ func _ready() -> void:
 	nightlife_corridor.setup(world_data, weather_ctrl, v5_inst)
 
 	if not _is_web:
+		await _boot_stage(61, "Opening SE Hawthorne Shops...")
 		# 10H2. V9 29 Real Verified SE Hawthorne Blvd Businesses + 8 Walk-In Furnished Commercial Interiors (Bagdad Theater, Backstage Bar, Powell's, Pubs, Cafés, Vintage & Records!)
 		haw_shops = HawthorneRealBusinesses.new()
 		add_child(haw_shops)
 		haw_shops.setup(world_data, weather_ctrl, v5_inst)
 		haw_shops.open_shells(world_root, collision_streamer)
 
+		await _boot_stage(71, "Opening SE Division Restaurant Row...")
 		# 10H3. V9 SE Division Restaurant Row (46 Storefronts, 18 Dining Parklets w/ 540 Edison Bulbs), Stark/Belmont Murals, 24 Glowing TriMet Shelters & 11 Flashing RRFBs!
 		belmont_division = BelmontDivisionLife.new()
 		add_child(belmont_division)
 		belmont_division.setup(world_data, weather_ctrl, v5_inst)
 
+		await _boot_stage(76, "Opening SE Belmont & SE Stark Shops...")
 		# 10H4. V10 21 Real Verified SE Belmont, SE Stark & SE Division Businesses + 6 Furnished Walk-In Commercial Interiors (Horse Brass, Movie Madness, Belmont Station, Zupan's, Salt & Straw, Pine State!)
 		bd_interiors = BelmontDivisionInteriors.new()
 		add_child(bd_interiors)
@@ -395,21 +414,10 @@ func _ready() -> void:
 	if _is_web:
 		print("[BOOT] Building Laurelhurst Park, Hawthorne/Division Food Cart Pods & Landmarks...")
 		await get_tree().process_frame
-	park_vfx = LaurelhurstCinematicVFX.new()
-	add_child(park_vfx)
-	park_vfx.setup(world_data, weather_ctrl, engine9)
+	if not _stream_outer:
+		_build_parks_and_camps()
 
 	if not _is_web:
-		# 10I2. V9 Hollywood Mt. Tabor Volcanic Park (75,000 m² Open-Air Reservoirs #5/#6 Water & Concrete Linings, 520 Ferns, 110 Rhodies, 85 Basalt Outcrops, 64 Historic Lamps!)
-		mt_tabor = MtTaborHeroPark.new()
-		add_child(mt_tabor)
-		mt_tabor.setup(world_data, weather_ctrl)
-
-		# 10J. V9 Authentic Portland Street Camps (14 Encampments: Dome Tents, Tarps, Shopping Carts, Trash Piles, Seated Residents & 8 Smoking Warming Campfires!)
-		street_camps = PortlandStreetCamps.new()
-		add_child(street_camps)
-		street_camps.setup(world_data, weather_ctrl)
-
 		# 10J2. V10/V11-H3 Cinematic Rain-Puddle Reflections (48 Decals), Forest Sun Shafts (16) & 14 Cyberpunk Neon Steam Vents!
 		post_fx = CinematicPostFX.new()
 		add_child(post_fx)
@@ -449,6 +457,7 @@ func _ready() -> void:
 		add_child(gaussian_splats)
 		gaussian_splats.setup(world_data)
 
+	await _boot_stage(84, "Dispatching Traffic & TriMet Buses...")
 	# 11. V11-D2 Dynamic 4km Bubble-Streamed Solid AI Traffic (83 Vehicles + Live PBOT Signal Obeyance!)
 	if _is_web:
 		print("[BOOT] Spawning AI traffic, TriMet buses, PF&R crewmates & BOEC 911 CAD...")
@@ -513,6 +522,7 @@ func _ready() -> void:
 					debrief.complete_incident("VEHICLE FIRE EXTINGUISHED")
 		)
 
+	await _boot_stage(89, "Waking Up the Neighborhood...")
 	# 11B. V9/V11-D2 Dynamic 4km Pedestrian Streaming + GTA Interactive NPCs + 28 Dog-Walkers, Cats, Crows, Cyclists & TriMet Boarding!
 	living_npcs = LivingCityNPCManager.new()
 	add_child(living_npcs)
@@ -543,6 +553,7 @@ func _ready() -> void:
 	add_child(scene_safety)
 	scene_safety.setup(world_data, weather_ctrl, engine9)
 
+	await _boot_stage(97, "Connecting to BOEC 911 CAD...")
 	# 12. V11-D1 Emergency Dispatch Missions (49 Calls Across 8 Call Types, Scene Patients/Bystanders & 51.8km OSM Dijkstra GPS!)
 	dispatch_mgr = DispatchManager.new()
 	add_child(dispatch_mgr)
@@ -783,8 +794,7 @@ func _ready() -> void:
 		_show_toast("24-FT EXTENSION LADDER THROWN — PRESS [E] TO CLIMB!", 3.2)
 	)
 	ladders_ctrl.roof_vent_cut.connect(func(_p: Vector3, _bid: String):
-		_show_toast("4x4 ROOF VENTILATION CUT — ATTIC SMOKE VENTING!", 3.5)
-		if debrief and debrief.has_method("record_action"): debrief.record_action("roof_vented")
+		pass
 	)
 
 	# Connect PNW Lightning flashes to delayed rolling thunder rumble!
@@ -806,6 +816,10 @@ func _ready() -> void:
 	})
 
 	_boot_done = true
+	if _stream_outer:
+		_stream_outer_districts()
+	else:
+		_outer_done = true
 	if _capture_mode:
 		mouse_captured = false
 		Input.set_mouse_mode(Input.MOUSE_MODE_VISIBLE)
@@ -823,6 +837,58 @@ func _ready() -> void:
 		print("[BOOT_READY] Portland Fire Station 9 & FMA 09 online!")
 	else:
 		_set_mouse_capture(true)
+
+
+## Shows a boot stage and lets the title screen draw a frame. Returns at once when nobody is listening.
+func _boot_stage(pct: float, stage_text: String) -> void:
+	if not _stream_outer:
+		return
+	boot_progress.emit(pct, stage_text)
+	await get_tree().process_frame
+
+
+const FACADES_GLB := "res://assets_v4/ai_city_facades_v10.glb"
+
+
+## Runs while the player is already walking. The facades load on a background thread; the parks and camps are quick
+## and get a frame each.
+func _stream_outer_districts() -> void:
+	var held: Resource = null
+	if ResourceLoader.exists(FACADES_GLB) and ResourceLoader.load_threaded_request(FACADES_GLB) == OK:
+		while ResourceLoader.load_threaded_get_status(FACADES_GLB) == ResourceLoader.THREAD_LOAD_IN_PROGRESS:
+			await get_tree().process_frame
+		held = ResourceLoader.load_threaded_get(FACADES_GLB)   # keeps it cached for the load() in _load_glb_clean
+	_mount_city_facades()
+	held = null
+	await get_tree().process_frame
+	await _build_parks_and_camps()
+	aerial_lod.groups["camps"] = street_camps
+	_outer_done = true
+	print("[BOOT] Outer districts in place at %.1f s" % (Time.get_ticks_msec() / 1000.0))
+
+
+func _mount_city_facades() -> void:
+	if ResourceLoader.exists(FACADES_GLB):
+		_load_glb_clean(FACADES_GLB, world_root, 1200.0, 1, false)
+	else:
+		_load_glb_clean("res://assets_v4/ai_hero_facades_v9.glb", world_root, 900.0, 1, false)
+
+
+## Laurelhurst Park, Mt. Tabor and the street camps.
+func _build_parks_and_camps() -> void:
+	park_vfx = LaurelhurstCinematicVFX.new()
+	add_child(park_vfx)
+	park_vfx.setup(world_data, weather_ctrl, engine9)
+	if OS.has_feature("web"):
+		return
+	if _stream_outer: await get_tree().process_frame
+	mt_tabor = MtTaborHeroPark.new()
+	add_child(mt_tabor)
+	mt_tabor.setup(world_data, weather_ctrl)
+	if _stream_outer: await get_tree().process_frame
+	street_camps = PortlandStreetCamps.new()
+	add_child(street_camps)
+	street_camps.setup(world_data, weather_ctrl)
 
 
 func _load_glb_clean(path: String, parent: Node, vis_end: float = 0.0, layer_mask: int = 1, cast_sh: bool = true) -> Node3D:
@@ -911,11 +977,10 @@ func _load_v5_pbr_world() -> void:
 	var b_in_r := _load_glb_clean("res://assets_v4/buildings_inner_roofs_v4.glb", world_root, 1200.0, 1, true)
 	if b_in_r: nodes_bldg_roofs.append(b_in_r)
 
-	# 4B. V10 GPU-Atlased 4x4 Spatial-Chunked M1 Ultra AI Photographic City Facades (5.65x smaller, 41+ buildings & scaling to 2,000+!)
-	if ResourceLoader.exists("res://assets_v4/ai_city_facades_v10.glb"):
-		_load_glb_clean("res://assets_v4/ai_city_facades_v10.glb", world_root, 1200.0, 1, false)
-	else:
-		_load_glb_clean("res://assets_v4/ai_hero_facades_v9.glb", world_root, 900.0, 1, false)
+	# 4B. V10 AI photographic city facades. Nothing else is cut from or placed against them, so they may arrive late.
+	# The outer buildings below may not: BelmontDivisionInteriors.open_shells() cuts its storefronts out of them.
+	if not _stream_outer:
+		_mount_city_facades()
 
 	# 5. 16 Spatially Chunked Outer FMA 09 Buildings + Realistic Roofs (Layer 8 = excluded from mirrors + NO shadows -> 60 FPS!)
 	_load_glb_clean("res://assets_v4/buildings_outer_chunks_v4.glb", world_root, 2400.0, 8, false)
@@ -1146,8 +1211,8 @@ func _build_station9_solid_physics_and_occluders() -> void:
 	_add_box_col(walls, Vector3(-26.8, z0 + 0.55, 6.2), Vector3(1.8, 1.1, 4.4))
 	_add_box_col(walls, Vector3(-26.8, z0 + 0.55, 1.0), Vector3(1.8, 1.1, 3.2))
 
-	# Hardware Occlusion Culling Boxes (hides trees & buildings behind solid brick walls -> big FPS boost!)
-	_add_box_occluder(Vector3(-11.1, z0 + 3.8, 3.7), Vector3(27.0, 6.8, 8.2))   # Station 9 South Living Wing
+	# Hardware Occlusion Culling Boxes (ONLY solid opaque exterior walls — NEVER span walk-in living wing interior!)
+	_add_box_occluder(Vector3(-11.1, z0 + 3.8, 8.35), Vector3(27.0, 6.8, 0.45))  # Station 9 South Opaque Exterior Wall
 	_add_box_occluder(Vector3(-7.2, z0 + 3.4, -13.8), Vector3(20.0, 6.4, 0.4))  # Station 9 North Bay Wall
 	_add_box_occluder(Vector3(3.1, z0 + 3.4, -7.4), Vector3(0.4, 6.4, 12.2))    # Station 9 East Bay Wall
 	_add_box_occluder(Vector3(-3.0, z0 + 5.0, -40.0), Vector3(24.0, 9.2, 20.0)) # Cesar Apartments north block
@@ -2412,6 +2477,13 @@ func _wire_firefighter_gameplay_signals() -> void:
 			player.interact_consumed = true
 			turnout_ctrl.toggle_turnouts()
 			return
+		# 8B. V15-A4 Walk-In TriMet Bus Stop Cord / Door Control takes priority over sidewalk NPC chat when aboard!
+		if traffic_mgr and traffic_mgr.has_method("is_pos_inside_bus") and traffic_mgr.is_pos_inside_bus(wpos):
+			var bres: Dictionary = traffic_mgr.toggle_nearest_bus_doors(wpos)
+			if bool(bres.get("consumed", false)):
+				player.interact_consumed = true
+				if str(bres.get("msg", "")) != "": _show_toast(str(bres["msg"]), 2.8)
+				return
 		# 9. V11-D2 Autonomous PF&R Engine 9 Crewmates & Battalion Chief C4 Briefing
 		if pfr_crewmates:
 			var crew_res: Dictionary = pfr_crewmates.interact_with_crewmate(wpos)
@@ -2445,12 +2517,15 @@ func _wire_firefighter_gameplay_signals() -> void:
 				return
 	)
 	player.tool_impact.connect(func(hit_pos: Vector3, hit_dir: Vector3, tool_id: String):
-		# V11-H1 Vertical Roof Ventilation Cut check first if elevated on a roof (P0 #9 fix: check "ok"!)
+		# V11-H1 / V15-A2 Vertical Roof Ventilation Cut (smoke & debrief credit ONLY when burning below!)
 		if ladders_ctrl and ladders_ctrl.has_method("try_cut_roof_vent") and tool_id in ["vent_saw", "fire_axe", "ny_hook"]:
 			var vr: Dictionary = ladders_ctrl.try_cut_roof_vent(player.global_position, hit_dir, tool_id)
 			if bool(vr.get("ok", vr.get("cut", false))):
-				_show_toast("ROOF VENTILATION HOLE CUT — ATTIC SMOKE VENTING!", 3.5)
-				if debrief and debrief.has_method("record_action"): debrief.record_action("roof_vented")
+				var has_fire := bool(vr.get("fire", false))
+				var vmsg := str(vr.get("msg", "ROOF VENTED" if has_fire else "Roof opened: attic is clear, no fire below"))
+				_show_toast(vmsg, 3.5)
+				if has_fire and debrief and debrief.has_method("record_action"):
+					debrief.record_action("roof_vented")
 				return
 		# V11-C1 Universal Fortnite-Style Destruction (forwards internally to destructible_mgr!)
 		if world_fx:
@@ -2504,6 +2579,10 @@ func _process(delta: float) -> void:
 	if bay1_door_body:
 		var target_y := bay1_base_y + (4.05 if bay1_open else 0.0)
 		bay1_door_body.position.y = move_toward(bay1_door_body.position.y, target_y, 2.8 * delta)
+
+	# V15-A3 Solid-Mass Engine 9 rotating & Ackermann-steering 3D Alcoa wheels
+	if rig_compartments and engine9 and rig_compartments.has_method("update_wheels"):
+		rig_compartments.update_wheels(engine9.speed_mps, engine9.steer_angle, delta)
 
 	if _status_toast_t > 0.0:
 		_status_toast_t = maxf(0.0, _status_toast_t - delta)
@@ -2741,6 +2820,9 @@ func _refresh_hud(actor_pos: Vector3, act_cam: Camera3D, disp_state: Dictionary)
 		if _active_context_prompt == "" and overhaul_ctrl and overhaul_ctrl.has_method("get_prompt_for_player"):
 			var op: Dictionary = overhaul_ctrl.get_prompt_for_player(ppos)
 			if bool(op.get("found", false)): _active_context_prompt = str(op.get("prompt", ""))
+		if _active_context_prompt == "" and traffic_mgr and traffic_mgr.has_method("get_bus_prompt"):
+			var bp_r: Dictionary = traffic_mgr.get_bus_prompt(ppos)
+			if bool(bp_r.get("found", false)): _active_context_prompt = str(bp_r.get("prompt", ""))
 	if radial_pad and radial_pad.has_method("format_prompt") and _active_context_prompt != "":
 		_active_context_prompt = str(radial_pad.format_prompt(_active_context_prompt))
 	if mobile_touch and mobile_touch.has_method("set_context_label"):
@@ -3066,6 +3148,9 @@ func _wait_seconds(sec: float, on_frame: Callable = Callable()) -> void:
 
 
 func _run_v5_visual_and_collision_verification() -> void:
+	if "--v15a" in (OS.get_cmdline_args() + OS.get_cmdline_user_args()):
+		await _run_v15a_visual_verification()
+		return
 	var out_v13 := "/Users/anon/Documents/Station9FMA/renders/godot_v13_gameplay"
 	DirAccess.make_dir_recursive_absolute(out_v13)
 	DirAccess.make_dir_recursive_absolute(out_v13 + "/anim_code3_driving")
@@ -3518,3 +3603,137 @@ func _wait_and_snap(path: String, frames: int, on_frame: Callable = Callable()) 
 	var bmem := RenderingServer.get_rendering_info(RenderingServer.RENDERING_INFO_BUFFER_MEM_USED) / 1048576.0
 	await _save_frame(path)
 	print("  Captured V13 Metal (%2d FPS | %4d draws | %8d tris | %4.0f MB VRAM [tex:%4.0f buf:%4.0f]): %s" % [avg_fps, dc, prims, vram, tmem, bmem, path.get_file()])
+
+
+func _run_v15a_visual_verification() -> void:
+	var out_v15a := "/Users/anon/Documents/Station9FMA/renders/godot_v15a"
+	DirAccess.make_dir_recursive_absolute(out_v15a)
+	if hud and hud.controls_drawer:
+		hud.controls_drawer.visible = false
+	for _i in range(60):
+		await get_tree().process_frame
+	await _verify_jolt_collisions()
+
+	var z0 := world_data.st9_z0
+	var orig_p := engine9.position
+	var orig_r := engine9.rotation
+	var apron := Vector3(-34.0, z0, -6.0)
+
+	# 1. V15A_01: Engine 9 Solid-Mass Articulating Multi-Slat Roll-Up Doors + Sculpted Rotating Alcoa Wheels
+	_clear_all_active_incident_state()
+	_set_capture_sky(16.5, WeatherLightingController.Weather.CLEAR, 0.25)
+	engine9.position = Vector3(-28.4, z0 + 0.08, -4.55)
+	engine9.rotation.y = PI * 0.5
+	engine9.strobes_on = true
+	if rig_compartments:
+		rig_compartments.open_all_bays_for_showcase(true, true)
+		rig_compartments.update_wheels(3.0, 0.44, 0.12)
+	_pose_player(-31.8, -1.6, engine9.position)
+	_clear_npcs_near(apron, 34.0)
+	_push_traffic(apron)
+	_hero_view(Vector3(-33.5, z0 + 1.85, 1.0), Vector3(-27.6, z0 + 1.35, -4.55), 48.0)
+	_quiet_hud()
+	await _wait_and_snap(out_v15a + "/V15A_01_Engine9_ArticulatingSlats_AlcoaWheels.png", 44)
+	# Rear 3/4 view from north-east open apron showing open REAR bay, articulating curved slats, rear hose bed & dual rear Alcoa wheels!
+	_hero_view(Vector3(-21.4, z0 + 2.05, -8.2), Vector3(-26.8, z0 + 1.45, -4.55), 50.0)
+	await _wait_and_snap(out_v15a + "/V15A_01B_Engine9_RearSlats_HoseBed_DualWheels.png", 36)
+	if rig_compartments:
+		rig_compartments.close_all_doors()
+		rig_compartments.update_wheels(0.0, 0.0, 0.016)
+	_end_hero_view()
+	engine9.strobes_on = false
+	engine9.position = orig_p
+	engine9.rotation = orig_r
+
+	# 2 & 3. V15A_02 + V15A_03: Real Walk-In Portland TriMet Gillig Low-Floor 40-ft Transit Bus (Exterior & Inside Cabin!)
+	var bus: Variant = null
+	if traffic_mgr:
+		for v in traffic_mgr.vehicles:
+			if v.is_bus and is_instance_valid(v.body):
+				bus = v
+				break
+	if bus != null:
+		var bx := -33.6
+		var bz := -4.5
+		var by := world_data.sample_height(bx, bz)
+		bus.cur_speed = 0.0
+		bus.body.global_position = Vector3(bx, by, bz)
+		bus.body.global_rotation = Vector3(0.0, 0.0, 0.0)
+		traffic_mgr._open_bus(bus, 45.0)
+		for _f in range(30):
+			traffic_mgr._step_bus(bus, 0.05)
+			await get_tree().process_frame
+		_clear_npcs_near(Vector3(bx, by, bz), 28.0)
+		# Exterior view from wide open Station 9 apron showing open curbside bi-fold doors, Route LED, TriMet livery, firefighter boarding!
+		_pose_player(bx + 2.15, bz - 3.9, Vector3(bx, by + 1.1, bz - 3.9))
+		_hero_view(Vector3(bx + 7.4, by + 2.15, bz - 7.8), Vector3(bx + 0.2, by + 1.50, bz - 0.5), 48.0)
+		_quiet_hud()
+		await _wait_and_snap(out_v15a + "/V15A_02_TriMet_WalkIn_Bus_Exterior_Boarding.png", 38)
+		# Interior cabin view looking straight down the 26-seat aisle with yellow stanchions & grab straps!
+		_hero_view(Vector3(bx, by + 1.72, bz - 4.4), Vector3(bx, by + 1.48, bz + 4.8), 64.0)
+		await _wait_and_snap(out_v15a + "/V15A_03_TriMet_WalkIn_Bus_Interior_Aisle.png", 36)
+		_end_hero_view()
+
+	# 4. V15A_04: Pitched Shingled Roof Walk (Zero Clipping!) + Unburned Roof Cut (ZERO False Smoke!) + Ladder to Eave
+	_clear_all_active_incident_state()
+	_set_capture_sky(16.8, WeatherLightingController.Weather.CLEAR, 0.22)
+	var h1705 := Vector3(-56.5, world_data.sample_height(-56.5, -6.3), -6.3)
+	if collision_streamer:
+		collision_streamer.update_around(h1705)
+	for _i in range(12):
+		await get_tree().process_frame
+	if ladders_ctrl:
+		var l_from := Vector3(-47.5, world_data.sample_height(-47.5, -6.3), -6.3)
+		var l_sol: Dictionary = ladders_ctrl._solve_placement(l_from, Vector3(-1.0, 0.0, 0.0))
+		if bool(l_sol.get("valid", false)):
+			ladders_ctrl._deploy(l_sol)
+	# Stand firefighter right on top of the pitched roof of 1705 SE 39th Ave via Jolt raycast!
+	var sp := get_world_3d().direct_space_state
+	var r_hit := sp.intersect_ray(PhysicsRayQueryParameters3D.create(Vector3(-54.8, z0 + 22.0, -6.3), Vector3(-54.8, z0 + 1.0, -6.3), 2))
+	var ry := float(r_hit["position"].y) if not r_hit.is_empty() else (z0 + 6.4)
+	player.set_god_mode(false)
+	player.is_first_person = false
+	player.velocity = Vector3.ZERO
+	player.global_position = Vector3(-54.8, ry + 0.05, -6.3)
+	player.look_yaw = PI * 0.5
+	player.look_pitch = -0.15
+	player.update_camera_and_mesh()
+	for _i in range(20):
+		await get_tree().physics_frame
+	var saw_n: Node3D = ladders_ctrl.grab_vent_saw_mesh() if ladders_ctrl else null
+	if saw_n:
+		player.equip_tool("vent_saw", "STIHL VENT SAW", saw_n)
+	if ladders_ctrl:
+		var vr_test: Dictionary = ladders_ctrl.try_cut_roof_vent(player.global_position, Vector3(-1.0, 0.0, 0.0), "vent_saw")
+		print("  [V15-A2 Roof Cut Check] ok=%s fire=%s msg=%s" % [str(vr_test.get("ok")), str(vr_test.get("fire")), str(vr_test.get("msg"))])
+	# Clear west-side camera behind the street trees looking straight across the pitched shingled gable roof, firefighter & clean roof cut!
+	_hero_view(Vector3(-62.5, ry + 3.4, -2.0), Vector3(-55.0, ry + 0.3, -6.3), 50.0)
+	_quiet_hud()
+	await _wait_and_snap(out_v15a + "/V15A_04_PitchedRoof_Walk_UnburnedCut_ZeroSmoke.png", 44)
+	var old_saw := player.unequip_tool()
+	if old_saw: old_saw.queue_free()
+	_end_hero_view()
+
+	# 5. V15A_05: Throw-Anywhere Ladder on Tall Multi-Story Building + 794 Verified M1 Ultra Facades on Hawthorne/Chavez
+	_set_capture_sky(17.1, WeatherLightingController.Weather.CLEAR, 0.24)
+	var tall_spot := Vector3(-42.0, world_data.sample_height(-42.0, -134.0), -134.0)
+	if collision_streamer:
+		collision_streamer.update_around(tall_spot)
+	for _i in range(12):
+		await get_tree().process_frame
+	if ladders_ctrl:
+		var t_sol: Dictionary = ladders_ctrl._solve_placement(Vector3(-48.0, world_data.sample_height(-48.0, -134.0), -134.0), Vector3(-1.0, 0.0, 0.0))
+		print("  [V15-A2 Tall Ladder Check] valid=%s on_wall=%s height=%.2f" % [str(t_sol.get("valid")), str(t_sol.get("on_wall", false)), float(t_sol.get("height", 0.0))])
+		if bool(t_sol.get("valid", false)):
+			ladders_ctrl._deploy(t_sol)
+	_pose_player(-47.0, -131.5, Vector3(-60.0, z0 + 4.0, -134.0))
+	_clear_npcs_near(tall_spot, 30.0)
+	_push_traffic(tall_spot)
+	_hero_view(Vector3(-34.0, world_data.sample_height(-34.0, -121.0) + 4.2, -121.0), Vector3(-56.0, world_data.sample_height(-56.0, -134.0) + 4.5, -134.0), 54.0)
+	_quiet_hud()
+	await _wait_and_snap(out_v15a + "/V15A_05_ThrowAnywhere_TallLadder_794Facades.png", 44)
+	_end_hero_view()
+	_restore_npcs()
+
+	print("=== V15 Wave 15A Live Metal 4.0 Verification Complete! Final FPS: %d ===" % Engine.get_frames_per_second())
+	get_tree().quit(0)

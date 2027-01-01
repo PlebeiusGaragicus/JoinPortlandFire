@@ -2,7 +2,8 @@ class_name LaddersAndVentilationController
 extends Node3D
 ## V11 GROUND LADDERS & VERTICAL VENTILATION
 ##   1. Pull a 24-ft extension ladder from Engine 9's officer-side rack (or pick up one already thrown).
-##   2. A translucent preview stands it at 75 degrees against the building in front: green = good throw, red = no good.
+##   2. A translucent preview stands it at 75 degrees against the building in front: green = reaches the roof, cyan = the
+##      roof is out of reach and it leans on the wall at second-floor height, red = something is in the way.
 ##   3. Climb it rung by rung, step onto the roof, and cut a 4x4 vent hole with the rescue saw, an axe or a NY hook.
 ##
 ## WIRING (main.gd)
@@ -11,8 +12,9 @@ extends Node3D
 ##   step_climb()          : optional. Climbing runs itself from _process(); the first outside call takes over that climb.
 ##   The player's own physics tick is paused while climbing and restored on dismount, take-off, or entering a rig.
 ##
-## ROOFS: walk-in houses carry a flat roof slab under a rendered hip roof. The slab encodes the eave height and the rise, so
-## once a ladder is aimed at such a house its collision shape is swapped for the matching hip and boots meet the shingles.
+## ROOFS: CollisionStreamer builds pitched roofs to the rendered shingles and describes them in metadata on their shapes.
+##
+## SMOKE: a vent only smokes while the building under it burns. Cutting any other roof throws shingles and wood chips.
 
 signal ladder_deployed(world_pos: Vector3, top_pos: Vector3)
 signal roof_vent_cut(world_pos: Vector3, building_id: String)
@@ -30,9 +32,14 @@ const RUNG_Z_FLY := 0.064
 const CLIMB_ANGLE := deg_to_rad(75.0)        ## NFPA 1932 climbing angle
 const TIP_ABOVE_EAVE := 0.90
 const MAX_LADDERS := 3
-const MIN_EAVE_H := 2.0
-const THROW_MIN := 1.2
-const THROW_MAX := 6.0
+const TIP_ABOVE_EAVE_MIN := 0.05             ## A 24-ft ladder runs out of tip on the highest eaves it still serves
+const MIN_EAVE_H := 1.0
+const MAX_EAVE_H := 6.9                      ## Above this it goes up against the wall instead
+const WALL_TIP_H: Array[float] = [6.8, 6.2, 5.6, 5.0, 4.4, 3.8, 3.2, 2.6]   ## Tip heights on a wall: the first that clears balconies and signs
+const WALL_STAND := 1.25                     ## Boots this far below the tip at the top of a wall ladder, hands on the rails
+const THROW_MAX := 9.0
+const AIM_FAN: Array[float] = [0.0, 0.26, -0.26, 0.52, -0.52]      ## Walls a little off the line of sight count as faced
+const SIDE_STEPS: Array[float] = [0.0, 0.45, -0.45, 0.9, -0.9, 1.4, -1.4, 2.0, -2.0, 2.8, -2.8]  ## Shifts along the wall to get past a tree or meter
 
 # --- Interaction ---
 const RACK_LOCAL := Vector3(1.38, 1.35, 1.6)
@@ -60,12 +67,11 @@ const VENT_MIN_HEIGHT := 2.8
 const VENT_HALF := 0.72
 const VENT_SPACING := 1.9
 const MAX_VENTS := 6
-const FIRE_RANGE := 30.0
+const FIRE_MIN_INTENSITY := 0.05             ## Hottest cell of a compartment that still counts as burning
+const FIRE_EAVES := 0.9                      ## Overhang of the roof beyond the burning building's facade
 
-const ROOF_META := &"v11_hip_roof"
-const ROOF_OVERHANG := 0.42                  ## add_realistic_roof() eave overhang and drop
-const ROOF_DROP := 0.13
 const GREEN := Color(0.15, 1.0, 0.35, 0.38)
+const CYAN := Color(0.10, 0.85, 1.0, 0.38)
 const RED := Color(1.0, 0.14, 0.10, 0.38)
 
 enum Phase { NONE, MOUNT, CLIMB, STEP_OFF }
@@ -78,8 +84,8 @@ var audio_mgr: Node
 
 var carrying_ladder: bool = false
 var climb_t: float = 0.0                     ## 0 = boots on the ground, 1 = boots level with the roof edge
-var ladders: Array[Dictionary] = []          ## {node, base, top, edge, out, up, length, run, roof_y, anim}
-var vents: Array[Dictionary] = []            ## {node, smoke, pos, fire, age}
+var ladders: Array[Dictionary] = []          ## {node, base, top, edge, out, up, length, run, roof_y, wall, anim}
+var vents: Array[Dictionary] = []            ## {node, smoke, embers, pos, fire}; no smoke until a fire feeds it
 var placement: Dictionary = {}               ## Latest preview solution: {valid, reason, base, top, ...}
 
 var _carried: Node3D
@@ -88,6 +94,7 @@ var _ghost_mat: StandardMaterial3D
 var _scenes: Dictionary = {}
 var _smoke_mat: StandardMaterial3D
 var _void_mat: StandardMaterial3D
+var _attic_mat: StandardMaterial3D
 
 var _phase: int = Phase.NONE
 var _phase_t: float = 0.0
@@ -130,8 +137,10 @@ func get_prompt_for_player(player_pos: Vector3, equipped_tool_id: String) -> Dic
 		out.pos = _climb_ladder.base
 		out.action = "climbing"
 		out.prompt = "[W / S] Climb"
-		if climb_t > TOP_T:
-			out.prompt = "[E / SPACE] Step Onto Roof  |  [S] Climb Down"
+		if climb_t > TOP_T and bool(_climb_ladder.wall) and _landing(_climb_ladder).is_empty():
+			out.prompt = "AT 2ND FLOOR WALL / WINDOW  |  [S] Climb Down"
+		elif climb_t > TOP_T:
+			out.prompt = "[E / SPACE] Step Off %s  |  [S] Climb Down" % ("Inside" if bool(_climb_ladder.wall) else "Onto Roof")
 		elif climb_t < BOTTOM_T:
 			out.prompt = "[W] Climb Up  |  [E / SPACE] Step Off Ladder"
 		return out
@@ -144,7 +153,8 @@ func get_prompt_for_player(player_pos: Vector3, equipped_tool_id: String) -> Dic
 			out.pos = _rack_world()
 		elif bool(placement.get("valid", false)):
 			out.action = "deploy_ladder"
-			out.prompt = "[E] Throw 24-ft Ladder (75°, %.1f m to roof)" % float(placement.height)
+			out.prompt = "[E] THROW 24-FT LADDER — 2ND FLOOR WALL / WINDOW ACCESS" if bool(placement.wall) \
+				else "[E] Throw 24-ft Ladder (75°, %.1f m to roof)" % float(placement.height)
 			out.pos = placement.base
 		else:
 			out.action = "blocked"
@@ -195,7 +205,7 @@ func interact(player_pos: Vector3, player_forward: Vector3, equipped_tool_id: St
 		out.consumed = true
 		out.ok = request_dismount()
 		out.did = "dismounting" if out.ok else "blocked"
-		out.msg = "" if out.ok else "Climb to the roof or the ground first"
+		out.msg = "" if out.ok else ("No way in from here: climb down" if climb_t > TOP_T else "Climb to the top or the ground first")
 		return out
 	if carrying_ladder:
 		out.consumed = true
@@ -211,7 +221,7 @@ func interact(player_pos: Vector3, player_forward: Vector3, equipped_tool_id: St
 			out.msg = String(placement.reason)
 			return out
 		var l := _deploy(placement)
-		out.merge({"did": "deployed", "ok": true, "msg": "24-ft ladder thrown and footed", "node": l.node, "base_pos": l.base, "top_pos": l.top}, true)
+		out.merge({"did": "deployed", "ok": true, "msg": "24-ft ladder thrown to the 2nd floor wall" if l.wall else "24-ft ladder thrown and footed", "node": l.node, "base_pos": l.base, "top_pos": l.top}, true)
 		return out
 
 	var near := _nearest_ladder(player_pos)
@@ -266,7 +276,7 @@ func _nearest_ladder(p: Vector3) -> Dictionary:
 			best_d = db
 			best = {"ladder": l, "zone": "base" if db <= CLIMB_REACH else "pickup"}
 		var de := _flat_dist(p, l.edge)
-		if absf(p.y - float(l.roof_y)) < 1.5 and de <= CLIMB_REACH and de < best_d:
+		if not bool(l.wall) and absf(p.y - float(l.roof_y)) < 1.5 and de <= CLIMB_REACH and de < best_d:
 			best_d = de
 			best = {"ladder": l, "zone": "top"}
 	return best
@@ -347,90 +357,148 @@ func _update_carried() -> void:
 # PLACEMENT
 # =============================================================================
 
-## Stands the ladder at 75 degrees against whatever the player faces. Always returns {valid, reason}; geometry when it fits.
+## Stands the ladder at 75 degrees against whatever the player faces. Always returns {valid, reason}; geometry when there is
+## a wall. Height never rules a throw out: an eave within reach is laddered with the tip above it, anything taller is
+## laddered on the wall at second-floor height.
 func _solve_placement(from: Vector3, forward: Vector3) -> Dictionary:
-	var out := {"valid": false, "reason": "Face a building 1.2 to 6 m away"}
+	var out := {"valid": false, "reason": "Face a building within %d m" % int(THROW_MAX)}
 	var f := Vector3(forward.x, 0.0, forward.z)
 	if f.length() < 0.05 or not is_inside_tree():
 		return out
-	f = f.normalized()
-	var hit := {}
-	for h: float in [1.4, 2.5, 0.7]:         # A window or door opening can swallow the first ray
-		hit = _ray(from + Vector3.UP * h, from + Vector3.UP * h + f * THROW_MAX, L_BUILDING)
-		if not hit.is_empty():
-			break
+	var hit := _find_wall(from, f.normalized())
 	if hit.is_empty():
 		return out
 	var n: Vector3 = hit.normal
 	n.y = 0.0
-	if n.length() < 0.85:
-		out.reason = "No solid wall to ladder"
-		return out
 	n = n.normalized()
 	var wall: Vector3 = hit.position
-	if _flat_dist(from, wall) < THROW_MIN:
-		out.reason = "Too close: back up"
+	var along := n.cross(Vector3.UP)
+	var spots: Array[Vector3] = []
+	for side in SIDE_STEPS:
+		var h := _ray(wall + along * side + n * 0.6, wall + along * side - n * 0.6, L_BUILDING)
+		if side == 0.0:
+			spots.append(wall)
+		elif not h.is_empty() and (h.normal as Vector3).dot(n) > 0.8:
+			spots.append(h.position)                 # Anything else is past the corner of the house
+	var blocked := {}
+	# To the roof, if the roof above the faced spot is within reach
+	for at in spots:
+		var eave := _find_eave(at, n)
+		var p := {} if eave.is_empty() else _stand_against(eave.edge, n, from.y, false)
+		if p.is_empty() or float(p.height) > MAX_EAVE_H:
+			if at == wall:
+				break
+			continue
+		if float(p.height) < MIN_EAVE_H:
+			out.reason = "Low enough to step over"
+			return out
+		p.valid = _path_clear(p, from)
+		if bool(p.valid):
+			return p
+		if blocked.is_empty():
+			blocked = p
+	# Otherwise against the wall itself
+	for at in spots:
+		var ground := _ground_at(at.x + n.x * 1.8, at.z + n.z * 1.8, from.y)
+		for tip in WALL_TIP_H:
+			var mid := Vector3(at.x, ground + tip, at.z)
+			var spot := _ray(mid + n, mid - n, L_BUILDING)
+			if spot.is_empty() or absf((spot.normal as Vector3).y) > 0.5:
+				continue
+			var p := _stand_against((spot.position as Vector3) + n * 0.05, n, from.y, true)
+			p.valid = _path_clear(p, from)
+			if bool(p.valid):
+				return p
+			if blocked.is_empty():
+				blocked = p
+	if blocked.is_empty():
 		return out
+	blocked.reason = "Blocked: move along the wall"
+	return blocked
 
-	# Roof edge above that wall
+
+## The wall in front of the player. A chest-high ray can slip through an open door or window and find a wall inside the
+## house, so the nearest hit of several heights counts, and a few degrees to either side are tried before giving up.
+func _find_wall(from: Vector3, f: Vector3) -> Dictionary:
+	for turn in AIM_FAN:
+		var dir := f.rotated(Vector3.UP, turn)
+		var best := {}
+		var reach := THROW_MAX
+		for h: float in [1.4, 2.0, 2.6, 3.2, 0.7, 4.6, 6.2]:
+			if (h < 1.0 or h > 4.0) and not best.is_empty():
+				break                                    # Low walls, and buildings raised above a slope
+			var hit := _ray(from + Vector3.UP * h, from + Vector3.UP * h + dir * reach, L_BUILDING)
+			if not hit.is_empty() and absf((hit.normal as Vector3).y) < 0.7:
+				reach = from.distance_to((hit.position as Vector3) - Vector3.UP * h)
+				best = hit
+		if not best.is_empty():
+			return best
+	return {}
+
+
+## Roof edge above a point on a wall: {edge}, or {} when the wall has no roof a boot could stand on.
+func _find_eave(wall: Vector3, n: Vector3) -> Dictionary:
 	var probe := wall - n * 0.35
-	var top := _ray(Vector3(probe.x, wall.y + 24.0, probe.z), Vector3(probe.x, wall.y - 1.0, probe.z), L_BUILDING)
-	if top.is_empty() or (top.normal as Vector3).y < 0.5:
-		out.reason = "No roof to land on"
-		return out
-	var edge := Vector3.ZERO
-	var roof := _fit_hip_roof(top)
-	if roof.is_empty():
-		var y := (top.position as Vector3).y
-		var outside := Vector3(wall.x, y - 0.05, wall.z) + n * 1.5
-		var lip := _ray(outside, outside - n * 2.5, L_BUILDING)
-		edge = Vector3(wall.x, y, wall.z) if lip.is_empty() else Vector3((lip.position as Vector3).x, y, (lip.position as Vector3).z)
-	else:
-		edge = _hip_edge(roof, wall, n)
+	var top := _ray(Vector3(probe.x, wall.y + 90.0, probe.z), Vector3(probe.x, wall.y - 1.0, probe.z), L_BUILDING)
+	if top.is_empty():
+		return {}
+	var roof := _roof_of(top)
+	if not roof.is_empty():
+		return {"edge": _hip_edge(roof, wall, n)}
+	if (top.normal as Vector3).y < 0.5:
+		return {}
+	# Walk outwards over the roof until it ends
+	var edge: Vector3 = top.position
+	for i in range(1, 32):
+		var q := probe + n * (0.05 * float(i))
+		var h := _ray(Vector3(q.x, edge.y + 0.6, q.z), Vector3(q.x, edge.y - 0.6, q.z), L_BUILDING)
+		if h.is_empty():
+			break
+		edge = h.position
+	return {"edge": edge}
 
-	# The foot sits on the ground at the distance that gives 75 degrees; two passes settle it on a slope
-	var ground := _ground_at(edge.x, edge.z, from.y)
+
+## Ladder geometry against `edge`: the roof edge, or the spot on the wall its tip rests on.
+func _stand_against(edge: Vector3, n: Vector3, near_y: float, on_wall: bool) -> Dictionary:
+	# The foot sits on the ground at the distance that gives 75 degrees; a few passes settle it on a slope
+	var ground := _ground_at(edge.x + n.x, edge.z + n.z, near_y)
 	var base := edge
-	for _i in 3:
+	for _i in 4:
 		base = edge + n * ((edge.y - ground) / tan(CLIMB_ANGLE))
-		ground = _ground_at(base.x, base.z, from.y)
+		ground = _ground_at(base.x, base.z, near_y)
 	base.y = ground
 	var height := edge.y - ground
 	var up := (-n * cos(CLIMB_ANGLE) + Vector3.UP * sin(CLIMB_ANGLE)).normalized()
-	var length := maxf((height + TIP_ABOVE_EAVE) / sin(CLIMB_ANGLE), LADDER_NESTED)
-	var shown := minf(length, LADDER_MAX)
-	out.merge({"base": base, "up": up, "out": n, "edge": edge, "height": height, "length": shown,
-		"top": base + up * shown, "run": height / sin(CLIMB_ANGLE), "roof_y": edge.y}, true)
-	if length > LADDER_MAX + 0.001:
-		out.reason = "Roof too high for a 24-ft ladder (%.1f m)" % height
-	elif height < MIN_EAVE_H:
-		out.reason = "Roof too low to ladder"
-	elif absf(from.y - ground) > 2.0:
-		out.reason = "Stand on the ground to throw the ladder"
-	elif not _path_clear(out):
-		out.reason = "Blocked: move along the wall"
-	else:
-		out.valid = true
-		out.reason = ""
-	return out
+	var run := height / sin(CLIMB_ANGLE)
+	var length := clampf(run if on_wall else (height + TIP_ABOVE_EAVE) / sin(CLIMB_ANGLE), LADDER_NESTED, LADDER_MAX)
+	if not on_wall:
+		length = maxf(length, run + TIP_ABOVE_EAVE_MIN)
+	var climb := maxf(run - WALL_STAND, 1.0) if on_wall else run
+	return {"valid": false, "reason": "", "base": base, "up": up, "out": n, "edge": edge, "height": height, "length": length,
+		"top": base + up * length, "run": climb, "lean": run, "wall": on_wall,
+		"roof_y": base.y + climb * sin(CLIMB_ANGLE)}
 
 
-func _path_clear(p: Dictionary) -> bool:
+func _path_clear(p: Dictionary, from: Vector3) -> bool:
+	# The foot has to be on the player's side of every wall
+	if not _ray(from + Vector3.UP * 1.2, (p.base as Vector3) + Vector3.UP * 1.2, L_BUILDING).is_empty():
+		return false
 	for l in ladders:
 		if _flat_dist(l.base, p.base) < 0.75:
 			return false
 	var side := (p.up as Vector3).cross(p.out).normalized() * 0.25
 	var a: Vector3 = p.base + p.up * 0.35 + p.out * 0.10
-	var b: Vector3 = p.base + p.up * (float(p.run) - 0.35) + p.out * 0.10
+	var b: Vector3 = p.base + p.up * (float(p.lean) - 0.35) + p.out * 0.10
 	for o: Vector3 in [-side, Vector3.ZERO, side]:
 		if not _ray(a + o, b + o, L_SOLID).is_empty():
 			return false
 	return true
 
 
+## Ground, porch, deck or lower roof the ladder (or a boot) would stand on.
 func _ground_at(x: float, z: float, near_y: float) -> float:
-	var hit := _ray(Vector3(x, near_y + 1.6, z), Vector3(x, near_y - 6.0, z), L_TERRAIN)
-	if not hit.is_empty():
+	var hit := _ray(Vector3(x, near_y + 1.6, z), Vector3(x, near_y - 8.0, z), L_TERRAIN | L_BUILDING)
+	if not hit.is_empty() and (hit.normal as Vector3).y > 0.5:
 		return (hit.position as Vector3).y
 	return world_data.sample_height(x, z) if world_data else near_y
 
@@ -452,7 +520,7 @@ func _deploy(p: Dictionary) -> Dictionary:
 	node.name = "Ladder_24ft"
 	add_child(node)
 	var l := {"node": node, "base": p.base, "top": p.top, "edge": p.edge, "out": p.out, "up": p.up,
-		"length": p.length, "run": p.run, "roof_y": p.roof_y, "anim": 0.0}
+		"length": p.length, "run": p.run, "roof_y": p.roof_y, "wall": p.wall, "anim": 0.0}
 	ladders.append(l)
 	_pose_raise(l)
 	_audio("play_collision_bump", 0.45)
@@ -513,7 +581,7 @@ func _update_ghost() -> void:
 			mi.layers = VFX_LAYER
 		add_child(_ghost)
 	_ghost.visible = true
-	_ghost_mat.albedo_color = GREEN if bool(placement.valid) else RED
+	_ghost_mat.albedo_color = RED if not bool(placement.valid) else (CYAN if bool(placement.wall) else GREEN)
 	_ghost.global_transform = Transform3D(_ladder_basis(placement.up, placement.out), placement.base)
 	_set_extension(_ghost, float(placement.length) - LADDER_NESTED)
 
@@ -522,47 +590,16 @@ func _update_ghost() -> void:
 # HIP ROOFS
 # =============================================================================
 
-## Spec of the rendered hip roof over a streamed walk-in house, or {} for anything else. Swaps the slab's shape when `apply`.
-func _fit_hip_roof(hit: Dictionary, apply: bool = true) -> Dictionary:
+## The hip or gable roof a ray struck, as described by CollisionStreamer, with its shape node added. {} for anything else.
+func _roof_of(hit: Dictionary) -> Dictionary:
 	var body := hit.get("collider") as CollisionObject3D
 	if body == null or int(hit.get("shape", -1)) < 0:
 		return {}
 	var cs := body.shape_owner_get_owner(body.shape_find_owner(int(hit.shape))) as CollisionShape3D
-	if cs == null:
+	if cs == null or not cs.has_meta(CollisionStreamer.ROOF_META):
 		return {}
-	if cs.has_meta(ROOF_META):
-		var known: Dictionary = cs.get_meta(ROOF_META)
-		if apply and cs.shape is BoxShape3D:
-			cs.shape = known.shape
-		return known.merged({"node": cs})
-	var box := cs.shape as BoxShape3D
-	if box == null or box.size.y < 0.70 or box.size.y > 2.2 or minf(box.size.x, box.size.z) < 3.5:
-		return {}
-	# Only slabs whose proportions are known: the collision streamer's cells, and the destructible shells that replace them
-	var streamed := false
-	var shell := false
-	var up_node: Node = body
-	while up_node and not (streamed or shell):
-		streamed = String(up_node.name).begins_with("ColCell_")
-		shell = up_node.has_method("apply_tool_hit")
-		up_node = up_node.get_parent()
-	if not (streamed or shell):
-		return {}
-	var thick := box.size.y
-	var eave := -thick * (0.5 if streamed else 0.42)           # Slab-local heights
-	var hx := box.size.x * 0.5 - 0.3 + ROOF_OVERHANG
-	var hz := box.size.z * 0.5 - 0.3 + ROOF_OVERHANG
-	var ridge := maxf(0.25, hx - minf(hx * 0.45, hz * 0.72))
-	var spec := {"hx": hx, "hz": hz, "ridge": ridge, "eave": eave - ROOF_DROP, "peak": eave + thick / 0.55}
-	var hull := ConvexPolygonShape3D.new()
-	hull.points = PackedVector3Array([
-		Vector3(-hx, spec.eave, -hz), Vector3(hx, spec.eave, -hz), Vector3(hx, spec.eave, hz), Vector3(-hx, spec.eave, hz),
-		Vector3(-ridge, spec.peak, 0.0), Vector3(ridge, spec.peak, 0.0)])
-	spec.shape = hull
-	cs.set_meta(ROOF_META, spec)
-	if apply:
-		cs.shape = hull
-	return spec.merged({"node": cs})
+	var spec: Dictionary = cs.get_meta(CollisionStreamer.ROOF_META)
+	return spec.merged({"node": cs}) if spec.has("ridge") else {}
 
 
 ## Point on the eave straight above `wall`, on the side facing `n`.
@@ -610,11 +647,6 @@ func is_climbing() -> bool:
 func _begin_climb(l: Dictionary, t: float, who: Node3D) -> bool:
 	if is_climbing() or not is_instance_valid(l.node):
 		return false
-	# The streamer may have rebuilt this house since the ladder went up
-	var probe: Vector3 = l.edge - l.out * 0.8
-	var top := _ray(probe + Vector3.UP * 6.0, probe - Vector3.UP * 1.0, L_BUILDING)
-	if not top.is_empty():
-		_fit_hip_roof(top)
 	l.anim = 1.0
 	_pose_raise(l)
 	_climb_ladder = l
@@ -704,11 +736,10 @@ func request_dismount() -> bool:
 		return false
 	var l := _climb_ladder
 	if climb_t > TOP_T:
-		var spot: Vector3 = l.edge - l.out * 0.75
-		var hit := _ray(spot + Vector3.UP * 2.6, spot - Vector3.UP * 1.2, L_TERRAIN | L_SOLID)
-		if hit.is_empty() or (hit.normal as Vector3).y < 0.5:
+		var spot := _landing(l)
+		if spot.is_empty():
 			return false
-		_step_to = (hit.position as Vector3) + Vector3.UP * 0.04
+		_step_to = spot.pos
 	elif climb_t < BOTTOM_T:
 		_step_to = l.base + l.out * 0.75
 		_step_to.y = _ground_at(_step_to.x, _step_to.z, (l.base as Vector3).y) + 0.04
@@ -718,6 +749,24 @@ func request_dismount() -> bool:
 	_phase_t = 0.0
 	_climb_from = _climber.global_position
 	return true
+
+
+## Where boots land when stepping off the top: {pos} on the roof, or through an open window or onto a balcony from a wall
+## ladder. {} when there is only wall.
+func _landing(l: Dictionary) -> Dictionary:
+	for inward: float in [0.75, 1.05, 0.5]:
+		var spot: Vector3 = l.edge - l.out * inward
+		if bool(l.wall):
+			spot.y = float(l.roof_y)
+			var chest := _rail_point(l, 1.0) + Vector3.UP * 1.1
+			if not _ray(chest, Vector3(spot.x, chest.y, spot.z), L_TERRAIN | L_SOLID).is_empty():
+				continue
+		var hit := _ray(spot + Vector3.UP * (1.0 if bool(l.wall) else 2.6), spot - Vector3.UP * 1.2, L_TERRAIN | L_SOLID)
+		if hit.is_empty() or (hit.normal as Vector3).y < 0.5:
+			continue
+		# On a slope the round foot of the capsule touches uphill of its centre, so it has to come down a little higher
+		return {"pos": (hit.position as Vector3) + Vector3.UP * (0.03 + 0.28 * (1.0 / (hit.normal as Vector3).y - 1.0))}
+	return {}
 
 
 func _end_climb() -> void:
@@ -881,19 +930,18 @@ func try_cut_roof_vent(player_pos: Vector3, player_forward: Vector3, equipped_to
 	root.add_child(hole)
 	hole.basis = Basis(along, normal, along.cross(normal))
 	hole.position = normal * 0.015
-	_blacken_void(hole)
 
-	var fire := _fire_near(pos)
+	var fire := _fire_under(pos)
+	_dress_hole(hole, fire)
 	_burst(root, normal, equipped_tool_id == "vent_saw")
-	var smoke := _smoke_column(fire)
-	root.add_child(smoke)
-	smoke.position = normal * 0.10
-	vents.append({"node": root, "smoke": smoke, "pos": pos, "fire": fire, "age": 0.0})
+	var vent := {"node": root, "smoke": null, "embers": null, "pos": pos, "normal": normal, "fire": fire}
+	vents.append(vent)
 	_audio("play_collision_bump", 0.8)
 	if fire:
+		_start_smoke(vent)
 		_release_heat(pos)
-	out.merge({"ok": true, "did": "vent_cut", "pos": pos, "node": root,
-		"msg": "ROOF VENTED: heat and smoke lifting out of the attic" if fire else "Roof vent cut"}, true)
+	out.merge({"ok": true, "did": "vent_cut", "fire": fire, "pos": pos, "node": root,
+		"msg": "ROOF VENTED: heat and smoke lifting out of the attic" if fire else "Roof opened: attic is clear, no fire below"}, true)
 	roof_vent_cut.emit(pos, "")
 	return out
 
@@ -919,7 +967,7 @@ func _find_vent_spot(player_pos: Vector3, forward: Vector3) -> Dictionary:
 		if hit.is_empty() or (hit.normal as Vector3).y < 0.5:
 			continue
 		var s := {}
-		var roof := _fit_hip_roof(hit, false)
+		var roof := _roof_of(hit)
 		if roof.is_empty():
 			s = _flat_surface(hit, f)
 		else:
@@ -947,12 +995,30 @@ func _flat_surface(hit: Dictionary, f: Vector3) -> Dictionary:
 	return {"ok": true, "pos": p, "normal": n, "along": x}
 
 
-func _fire_near(pos: Vector3) -> bool:
-	if not is_instance_valid(fire_engine) or not fire_engine.has_method("get_fire_status"):
+## Is the building under this spot of roof burning right now? Judged by the footprint of the fire building and its hottest
+## cell, so the house next door stays clean.
+func _fire_under(pos: Vector3) -> bool:
+	if not is_instance_valid(fire_engine) or not fire_engine.has_method("get_active_compartment_info"):
 		return false
-	if not bool((fire_engine.call("get_fire_status") as Dictionary).get("active", false)):
+	var info: Dictionary = fire_engine.call("get_active_compartment_info")
+	if not bool(info.get("active", false)) or bool(info.get("extinguished", false)):
 		return false
-	return not fire_engine.has_method("get_fire_center") or _flat_dist(fire_engine.call("get_fire_center"), pos) < FIRE_RANGE
+	var half: Vector2 = info.get("half", Vector2.ZERO)
+	var facade: Rect2 = info.get("outer", Rect2())
+	if facade.size.x < 0.5 or facade.size.y < 0.5:
+		facade = Rect2(-half, half * 2.0)
+	var local: Vector3 = (info.get("frame", Transform3D.IDENTITY) as Transform3D).affine_inverse() * pos
+	return facade.grow(FIRE_EAVES).has_point(Vector2(local.x, local.z)) and _fire_intensity() > FIRE_MIN_INTENSITY
+
+
+func _fire_intensity() -> float:
+	var hottest := 0.0
+	var cells: Variant = fire_engine.get("cells")
+	if cells is Array:
+		for c: Variant in cells:
+			if c is Dictionary:
+				hottest = maxf(hottest, float((c as Dictionary).get("intensity", 0.0)))
+	return hottest
 
 
 func _release_heat(pos: Vector3) -> void:
@@ -971,31 +1037,44 @@ func _release_heat(pos: Vector3) -> void:
 				c["temp_c"] = lerpf(22.0, float(c["temp_c"]), 0.68)
 
 
-## While a vent is open over a fire, smoke leaves as fast as it is made.
+## While a vent is open over a fire, smoke leaves as fast as it is made. It stops with the fire, and starts if the building
+## catches fire after the cut.
 func _update_vents(delta: float) -> void:
 	_fire_tick += delta
-	var tick := _fire_tick >= 0.5
-	if tick:
-		_fire_tick = 0.0
+	if _fire_tick < 0.5:
+		return
+	_fire_tick = 0.0
 	var venting := false
 	for v in vents:
-		v.age = float(v.age) + delta
-		if not tick or not is_instance_valid(v.smoke):
+		if not is_instance_valid(v.node):
 			continue
-		var smoke := v.smoke as GPUParticles3D
-		var fire := _fire_near(v.pos)
+		var fire := _fire_under(v.pos)
 		venting = venting or fire
-		if fire != bool(v.fire):
-			v.fire = fire
-			v.age = 0.0
-			_set_smoke(smoke, fire)
-			smoke.emitting = true
-			if fire:
-				_release_heat(v.pos)
-		elif not fire and float(v.age) > 25.0:
-			smoke.emitting = false               # Residual smoke clears once nothing feeds it
+		if fire == bool(v.fire):
+			continue
+		v.fire = fire
+		if fire:
+			_start_smoke(v)
+			_release_heat(v.pos)
+		else:
+			for p: Variant in [v.smoke, v.embers]:
+				if is_instance_valid(p):
+					(p as GPUParticles3D).emitting = false
 	if venting and not fire_engine.has_method("register_roof_ventilation") and "_smoke_fill" in fire_engine:
 		fire_engine.set("_smoke_fill", minf(float(fire_engine.get("_smoke_fill")), 0.45))
+
+
+func _start_smoke(v: Dictionary) -> void:
+	if is_instance_valid(v.smoke):
+		_aim_smoke(v.smoke)
+		(v.smoke as GPUParticles3D).emitting = true
+		(v.embers as GPUParticles3D).emitting = true
+		return
+	v.smoke = _smoke_column()
+	v.embers = _ember_wisps()
+	for p: GPUParticles3D in [v.smoke, v.embers]:
+		(v.node as Node3D).add_child(p)
+		p.position = (v.normal as Vector3) * 0.10
 
 
 # =============================================================================
@@ -1045,7 +1124,8 @@ func _chips(count: int, size: Vector3, col: Color, life: float) -> CPUParticles3
 	return p
 
 
-func _smoke_column(fire: bool) -> GPUParticles3D:
+## Pressurised near-black smoke of a working fire.
+func _smoke_column() -> GPUParticles3D:
 	var p := GPUParticles3D.new()
 	p.name = "Vent_Smoke"
 	p.amount = 96
@@ -1064,20 +1144,57 @@ func _smoke_column(fire: bool) -> GPUParticles3D:
 	quad.material = _smoke_material()
 	p.draw_pass_1 = quad
 	p.process_material = ParticleProcessMaterial.new()
-	_set_smoke(p, fire)
+	_aim_smoke(p)
 	p.emitting = true
 	return p
 
 
-## Pressurised near-black smoke over a working fire, a thinner pale column otherwise.
-func _set_smoke(p: GPUParticles3D, fire: bool) -> void:
+func _ember_wisps() -> GPUParticles3D:
+	var p := GPUParticles3D.new()
+	p.name = "Vent_Embers"
+	p.amount = 22
+	p.lifetime = 2.6
+	p.randomness = 0.6
+	p.layers = VFX_LAYER
+	p.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	p.visibility_range_end = 90.0
+	p.visibility_aabb = AABB(Vector3(-6.0, -1.0, -6.0), Vector3(12.0, 20.0, 12.0))
+	var quad := QuadMesh.new()
+	quad.size = Vector2(0.028, 0.028)
+	var glow := StandardMaterial3D.new()
+	glow.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	glow.albedo_color = Color(1.0, 0.42, 0.10)
+	glow.emission_enabled = true
+	glow.emission = Color(1.0, 0.36, 0.06)
+	glow.emission_energy_multiplier = 3.0
+	glow.billboard_mode = BaseMaterial3D.BILLBOARD_ENABLED
+	quad.material = glow
+	p.draw_pass_1 = quad
+	var m := ParticleProcessMaterial.new()
+	m.emission_shape = ParticleProcessMaterial.EMISSION_SHAPE_BOX
+	m.emission_box_extents = Vector3(0.45, 0.03, 0.45)
+	m.direction = Vector3.UP
+	m.spread = 14.0
+	m.initial_velocity_min = 3.0
+	m.initial_velocity_max = 6.5
+	m.gravity = Vector3(0.2, 0.4, 0.0)
+	m.turbulence_enabled = true
+	m.turbulence_noise_strength = 1.4
+	m.scale_min = 0.5
+	m.scale_max = 1.3
+	p.process_material = m
+	p.emitting = true
+	return p
+
+
+func _aim_smoke(p: GPUParticles3D) -> void:
 	var m := p.process_material as ParticleProcessMaterial
 	m.emission_shape = ParticleProcessMaterial.EMISSION_SHAPE_BOX
 	m.emission_box_extents = Vector3(0.48, 0.03, 0.48)
 	m.direction = Vector3.UP
 	m.spread = 7.0
-	m.initial_velocity_min = 6.0 if fire else 2.4
-	m.initial_velocity_max = 9.5 if fire else 3.8
+	m.initial_velocity_min = 6.0
+	m.initial_velocity_max = 9.5
 	m.damping_min = 1.0
 	m.damping_max = 1.7
 	var wind := Vector3.ZERO
@@ -1100,10 +1217,7 @@ func _set_smoke(p: GPUParticles3D, fire: bool) -> void:
 	m.scale_curve = grow_tex
 	var g := Gradient.new()
 	g.offsets = PackedFloat32Array([0.0, 0.06, 0.45, 1.0])
-	if fire:
-		g.colors = PackedColorArray([Color(0.10, 0.09, 0.085, 0.0), Color(0.11, 0.10, 0.10, 0.88), Color(0.30, 0.30, 0.31, 0.50), Color(0.66, 0.67, 0.69, 0.0)])
-	else:
-		g.colors = PackedColorArray([Color(0.50, 0.50, 0.50, 0.0), Color(0.54, 0.54, 0.55, 0.42), Color(0.72, 0.73, 0.74, 0.20), Color(0.86, 0.87, 0.88, 0.0)])
+	g.colors = PackedColorArray([Color(0.10, 0.09, 0.085, 0.0), Color(0.11, 0.10, 0.10, 0.88), Color(0.30, 0.30, 0.31, 0.50), Color(0.66, 0.67, 0.69, 0.0)])
 	var ramp := GradientTexture1D.new()
 	ramp.gradient = g
 	m.color_ramp = ramp
@@ -1140,17 +1254,28 @@ func _smoke_material() -> StandardMaterial3D:
 	return _smoke_mat
 
 
-## The attic must read as bottomless, so its floor takes no light at all.
-func _blacken_void(hole: Node3D) -> void:
+## Over a fire the attic reads as bottomless, so its floor takes no light at all. An unburned attic is bare timber in
+## daylight, and the cut edges are clean wood instead of char.
+func _dress_hole(hole: Node3D, fire: bool) -> void:
 	if _void_mat == null:
 		_void_mat = StandardMaterial3D.new()
 		_void_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
 		_void_mat.albedo_color = Color(0.004, 0.004, 0.004)
+		_attic_mat = StandardMaterial3D.new()
+		_attic_mat.albedo_color = Color(0.68, 0.50, 0.28)   # crisp sawn Douglas-fir lumber edge
+		_attic_mat.roughness = 0.86
+	var unburned_pit := StandardMaterial3D.new()
+	unburned_pit.albedo_color = Color(0.032, 0.025, 0.020)  # deep recessed unlit attic interior
+	unburned_pit.roughness = 0.96
 	for mi in _meshes(hole):
 		for i in mi.mesh.get_surface_count():
 			var m := mi.mesh.surface_get_material(i)
-			if m and m.resource_name.contains("void"):
-				mi.set_surface_override_material(i, _void_mat)
+			if m == null:
+				continue
+			if m.resource_name.contains("void"):
+				mi.set_surface_override_material(i, _void_mat if fire else unburned_pit)
+			elif m.resource_name.contains("char") and not fire:
+				mi.set_surface_override_material(i, _attic_mat)
 
 
 # =============================================================================

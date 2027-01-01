@@ -22,13 +22,24 @@ extends Node3D
 ##   - Preconnects come from L1, or straight off the crosslay from either side of the rig (compartment_id "CROSSLAY"):
 ##     look up at a hose end, or stand at the pillar between the first two doors.
 ##   - ModularHoseSystem sets `external_hose` and draws the hose itself; update_deployed_hoseline() is then a no-op.
+##
+## V15: solid parts from scripts/build_v15_engine9_solid_mass.py. Nothing on a door is ever scaled in height.
+##   - Each door is one MultiMesh of 52 mm slats. They ride up the jamb channels and wind onto the drum behind the hood.
+##     Belt stripe and chevrons are cut per slat and skinned to the same path, so they bend with the door.
+##   - The fused wheels are cut out of the shell and replaced by four turning ones. Call once per frame while Engine 9 exists:
+##       rig.update_wheels(engine9.speed_mps, engine9.steer_angle, delta)
 
 signal hoseline_taken(line_id: String, side: int)      # side: -1 driver, +1 officer
 signal hoseline_returned(line_id: String)
 
 const DIR := "res://assets_v4/"
-const DOOR_GLB := "e9_rollup_door.glb"
 const BAY_GLB := "e9_compartment_bay.glb"
+const SLAT_GLB := "v15_e9_slat_segment.glb"
+const BAR_GLB := "v15_e9_door_bottom_bar.glb"
+const FRAME_GLB := "v15_e9_bay_mass_frame.glb"
+const BODY_GLB := "v15_e9_rear_body_mass.glb"
+const WHEEL_FRONT_GLB := "v15_e9_wheel_front.glb"
+const WHEEL_REAR_GLB := "v15_e9_wheel_rear_dual.glb"
 const CROSSLAY_GLB := "e9_crosslay_hosebed.glb"
 const NOZZLE_GLB := "e9_water_nozzle.glb"
 const REAR_BED_GLB := "rear_hosebed_supply.glb"
@@ -36,15 +47,43 @@ const REAR_BED_GLB := "rear_hosebed_supply.glb"
 const LAYER_EXTERIOR := 2      # Same layer as the Pierce shell: excluded from the driver's cab camera
 const LAYER_WORLD := 1         # Tools leave the rig once they are in a firefighter's hands
 const REACH_M := 2.85          # Generous zero-friction reach with smart camera-facing tool priority
-const DOOR_TIME := 0.35        # Snappy, butter-smooth roll-up door glide
+const DOOR_TIME := 0.70        # Long enough to see the slats run up and over the drum
 const LIGHT_POOL := 3          # One light per open bay, for the bays nearest the camera
 
-# Door GLB dimensions
-const DOOR_GLB_H := 1.60
-const RAIL_H := 0.05
-const HEADER_H := 0.09
-const RAIL_TOP := 0.07
 const BAY_GLB_D := 0.52
+
+# Dimensions shared with build_v15_engine9_solid_mass.py, marked [gd] there
+const SLAT_H := 0.052
+const SLAT_Z := -0.027         # Slat mid-plane behind the truck skin
+const BAR_H := 0.078
+const BAR_FACE := Vector2(0.023, 0.058)               # Flat part of the bottom bar that can carry livery
+const HOOD_DROP := 0.140       # Lower edge of the hood as modelled, below the top of the opening
+const DRUM_MODEL_R := 0.128
+const BODY_BASE := 0.200
+const TEX_PER_M := {"metal": 2.0, "tread": 5.0}
+# Outer face of a slat: (height on the slat, distance in front of its mid-plane)
+const SLAT_FACE: Array[Vector2] = [Vector2(0.0036, 0.0060), Vector2(0.0078, 0.0098), Vector2(0.0170, 0.0110), Vector2(0.0205, 0.0082),
+	Vector2(0.0245, 0.0082), Vector2(0.0280, 0.0110), Vector2(0.0420, 0.0100), Vector2(0.0474, 0.0056)]
+
+# Door motion
+const SILL_Y := 0.003          # The closed door rests on the scuff plate
+const COIL_PITCH := 0.0245     # Radius lost per turn on the drum: slat depth plus clearance
+const COIL_CORE := 0.030
+const DRUM_CLEAR := 0.018      # From the coil's centre line to the outside of the housing
+const DRUM_GAP := 0.012        # Housing to compartment ceiling
+const DECAL_LIFT := 0.0016     # Livery film in front of the slat face
+const DECALS := ["white", "gold", "chevrons", "red"]  # Livery materials that are film on a door; the rest is backing structure
+
+# Wheels. `cut_*` bounds what is removed from the shell, in visual_pivot space
+const ARCH_Y := 0.56
+const ARCH_CUT_R := 0.725
+const KINGPIN := 0.080         # Steering axis, inboard of the front tyre's centre
+const AXLE_BASE := 4.86
+const MAX_VISUAL_STEER := 0.65
+const AXLES := [
+	{"id": "F", "z": -2.40, "x": 0.885, "file": WHEEL_FRONT_GLB, "part": "Wheel_Front", "cut_x": 0.390, "flap_x": 0.600},
+	{"id": "R", "z": 2.46, "x": 0.7125, "file": WHEEL_REAR_GLB, "part": "Wheel_RearDual", "cut_x": 0.200, "flap_x": 0.380},
+]
 
 # Measured on engine9_exterior_pierce.glb at the scale used by engine9_controller.gd
 const SIDE_FACE_X := 1.070
@@ -136,9 +175,9 @@ class Bay:
 	var root: Node3D                 # Origin: bottom centre of the opening on the truck skin, +Z outward
 	var size: Vector3                # width, height, depth
 	var interior: Node3D
-	var curtain: Node3D
-	var marking: Node3D              # Belt stripe or chevrons cut from the livery kit
-	var rail: Node3D
+	var curtain: MultiMeshInstance3D # All slats of the door, one draw call
+	var marking: MeshInstance3D      # Belt stripe or chevrons cut from the livery kit, skinned to the slats
+	var rail: MeshInstance3D         # Bottom bar with the lift handle
 	var led: MeshInstance3D
 	var highlight_rim: MeshInstance3D
 	var highlight_mat: StandardMaterial3D
@@ -146,6 +185,24 @@ class Bay:
 	var slots: Array[Slot] = []
 	var is_open: bool = false
 	var t: float = 0.0               # 0 closed .. 1 open
+	# Door path. Heights are in `root` space; `curl_y` is where slats leave the channel and start round the drum
+	var slat_count: int = 0
+	var curl_y: float = 0.0
+	var hood_y: float = 0.0
+	var drum_r: float = 0.0
+	var travel: float = 0.0
+	var slat_buf := PackedFloat32Array()
+	var livery_bones: Skeleton3D
+	var bone_slat := PackedInt32Array()   # Bone -> slat index, -1 for the bottom bar
+
+
+class Wheel:
+	var id: String                   # FL, FR, RL, RR
+	var steer: Node3D                # Turns about the kingpin
+	var spin: MeshInstance3D         # Rolls about the axle
+	var side: Basis                  # Outboard face to the left or the right
+	var x: float
+	var steers: bool
 
 
 ## Growable triangle buffer with the vertex channels this project's GLBs use.
@@ -184,6 +241,17 @@ class MeshBuf:
 		a[Mesh.ARRAY_INDEX] = idx
 		return a
 
+	func append(s: MeshBuf) -> void:
+		var base := v.size()
+		v.append_array(s.v)
+		n.append_array(s.n)
+		tg.append_array(s.tg)
+		c.append_array(s.c)
+		uv.append_array(s.uv)
+		uv2.append_array(s.uv2)
+		for i in s.idx:
+			idx.append(base + i)
+
 	## Appends a convex polygon given as barycentric weights over triangle (i, j, k) of `s`.
 	func add_poly(s: MeshBuf, i: int, j: int, k: int, bary: PackedVector3Array) -> void:
 		var base := v.size()
@@ -210,6 +278,7 @@ class MeshBuf:
 var engine9: Engine9Controller
 var audio_mgr: SimAudioManager
 var bays: Array[Bay] = []
+var wheels: Array[Wheel] = []
 var hose_length_m: float = 0.0       # Laid length of the deployed line, 0 when stowed
 var active_line_id: String = ""      # Preconnect whose nozzle is in the firefighter's hands
 var external_hose: bool = false      # True once ModularHoseSystem draws the deployed hose
@@ -228,7 +297,11 @@ var _mat_brass: StandardMaterial3D
 var _mat_jacket_blue: StandardMaterial3D
 var _mat_line_blue: StandardMaterial3D
 var _bed_lines := {"hoseline": [], "hoseline_2": []}     # crosslay props shown while the line is stowed
-var _rear_load: Array[Node3D] = []
+var _rear_load: Array[MeshInstance3D] = []
+var _rear_full: Dictionary = {}      # MeshInstance3D -> its untouched Mesh
+var _rear_fraction: float = 1.0
+var _wheel_roll: float = 0.0
+var _wheel_steer: float = 0.0
 var _rear_storz: Node3D
 var _highlighted_bay: Bay = null
 var _highlight_hold_t: float = 0.0
@@ -277,9 +350,19 @@ func setup(engine9_ref: Engine9Controller, audio_mgr_ref: SimAudioManager = null
 	_stock_bays()
 	_build_crosslay()
 	_build_rear_bed()
+	var body := _part(BODY_GLB, "BodyMass", self)
+	body.position.y = BODY_BASE
 	_build_lights_and_audio()
 	_build_hose()
+	attach_wheels()
 	_set_layers(self, LAYER_EXTERIOR)
+	# Parts that close a hole in the shell or carry the truck stay at any distance
+	body.visibility_range_end = 0.0
+	for b in bays:
+		b.curtain.visibility_range_end = 0.0
+	for w in wheels:
+		w.spin.visibility_range_end = 0.0
+		w.spin.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON
 	for b in bays:
 		_apply_door(b)
 
@@ -356,24 +439,124 @@ func _build_bay(def: Dictionary) -> Bay:
 					m = m.duplicate() as StandardMaterial3D
 					m.uv1_scale = Vector3(1.0, h, 1.0)
 					mi.set_surface_override_material(s, m)
-	b.led = _part(BAY_GLB, "LEDStrip", b.interior)
-	b.led.position = Vector3(0.0, h, d - BAY_GLB_D)
-	b.led.scale.x = w
+	_fit_door(b)
+	var grow := Vector3(w - 1.0, h - 1.0, 0.0)
+	var strips := {}
+	_stretch(FRAME_GLB, "LEDRails", grow, 0.5, strips)
+	b.led = _mesh(b.root, _to_mesh(strips), Vector3.ZERO, null)
+	b.led.name = "LEDRails"
 
-	# Roll-up door: curtain trimmed to this opening so every door keeps the same slat pitch
-	b.curtain = Node3D.new()
-	b.root.add_child(b.curtain)
-	var slats := _part(DOOR_GLB, "Curtain", b.curtain)
-	slats.mesh = _trim_top(slats.mesh, h - RAIL_H)
-	slats.scale.x = w
-	b.rail = _part(DOOR_GLB, "LiftBar", b.root)
-	b.rail.scale.x = w
-	var header := _part(DOOR_GLB, "Header", b.root)
-	header.position.y = h
-	header.scale.x = w
-	_build_frame(b)
+	# Jambs, sill, hood and drum housing in one mesh. Only the vertices beyond the middle move, so every wall keeps its gauge
+	var frame := {}
+	_stretch(FRAME_GLB, "MassFrame", grow, 0.5, frame)
+	_stretch(FRAME_GLB, "HoodHeader", Vector3(grow.x, b.hood_y - (h - HOOD_DROP), 0.0), -0.04, frame, Transform3D(Basis.IDENTITY, Vector3(0.0, h, 0.0)), true)
+	var k := (b.drum_r + DRUM_CLEAR) / DRUM_MODEL_R
+	_stretch(FRAME_GLB, "DrumHousing", Vector3(grow.x, 0.0, 0.0), INF, frame,
+			Transform3D(Basis.from_scale(Vector3(1.0, k, k)), Vector3(0.0, b.curl_y, SLAT_Z - b.drum_r)))
+	_mesh(b.root, _to_mesh(frame), Vector3.ZERO, null).name = "MassFrame"
+
+	var bar := {}
+	_stretch(BAR_GLB, "BottomBar", Vector3(grow.x, 0.0, 0.0), INF, bar)
+	b.rail = _mesh(b.root, _to_mesh(bar), Vector3(0.0, SILL_Y, SLAT_Z), null)
+	b.rail.name = "BottomBar"
+	_build_slats(b)
 	_build_highlight_rim(b)
 	return b
+
+
+func _fit_door(b: Bay) -> void:
+	## Sizes the drum for this door's curtain. A taller drum lowers the hood, which shortens the curtain, hence the iteration.
+	var h := b.size.y
+	var housing := 0.11
+	for i in range(8):
+		b.curl_y = h - DRUM_GAP - housing
+		b.hood_y = b.curl_y - 0.010
+		b.travel = b.hood_y - 0.003 - BAR_H - SILL_Y
+		b.slat_count = ceili((b.curl_y + 0.060 - BAR_H - SILL_Y) / SLAT_H)
+		var wound := SILL_Y + BAR_H + b.slat_count * SLAT_H + b.travel - b.curl_y
+		b.drum_r = sqrt(COIL_PITCH * wound / PI + COIL_CORE * COIL_CORE)
+		housing = b.drum_r + DRUM_CLEAR
+
+
+func _build_slats(b: Bay) -> void:
+	_load_parts(SLAT_GLB)
+	var key := "slat_mesh"
+	if not _parts.has(key) and _parts.has(SLAT_GLB + "/Slat"):
+		var m := (_parts[SLAT_GLB + "/Slat"][0] as Mesh).duplicate() as Mesh
+		var mat := m.surface_get_material(0).duplicate() as StandardMaterial3D
+		mat.vertex_color_use_as_albedo = true           # per-slat shade
+		m.surface_set_material(0, mat)
+		_parts[key] = m
+	var mm := MultiMesh.new()
+	mm.transform_format = MultiMesh.TRANSFORM_3D
+	mm.use_colors = true
+	mm.mesh = _parts.get(key)
+	mm.instance_count = b.slat_count
+	b.slat_buf.resize(b.slat_count * 16)
+	b.slat_buf.fill(0.0)
+	var rng := RandomNumberGenerator.new()
+	rng.seed = hash(b.id)
+	for i in range(b.slat_count):
+		var o := i * 16
+		b.slat_buf[o] = b.size.x - 0.012                # X is the only axis a slat is ever fitted in
+		var shade := rng.randf_range(0.90, 1.0)
+		b.slat_buf[o + 12] = shade
+		b.slat_buf[o + 13] = shade
+		b.slat_buf[o + 14] = shade
+		b.slat_buf[o + 15] = 1.0
+	b.curtain = MultiMeshInstance3D.new()
+	b.curtain.name = "RollUp_Slats"
+	b.curtain.multimesh = mm
+	b.curtain.custom_aabb = AABB(Vector3(-b.size.x * 0.5, 0.0, -0.32), Vector3(b.size.x, b.size.y, 0.34))
+	b.root.add_child(b.curtain)
+
+
+func _stretch(file: String, part: String, grow: Vector3, cut_y: float, into: Dictionary, xf := Transform3D.IDENTITY, below := false) -> void:
+	## Appends a part to `into` (Material -> MeshBuf), widened by moving whole ends instead of scaling.
+	##   grow.x: half to either side. grow.y: everything above cut_y, or below it. grow.z: everything further out than 0.20 m.
+	## UVs are shifted along, so the texture keeps its size on the stretched faces.
+	_load_parts(file)
+	if not _parts.has(file + "/" + part):
+		push_warning("Engine9Compartments: %s has no object %s" % [file, part])
+		return
+	var mesh: Mesh = _parts[file + "/" + part][0]
+	for s in range(mesh.get_surface_count()):
+		var mat := mesh.surface_get_material(s)
+		var tiles := 0.0
+		for key: String in TEX_PER_M:
+			if mat and mat.resource_name.contains(key):
+				tiles = TEX_PER_M[key]
+		var src := MeshBuf.from_arrays(mesh.surface_get_arrays(s))
+		for i in range(src.v.size()):
+			var p := src.v[i]
+			var d := Vector3.ZERO
+			if absf(p.x) > 0.10:
+				d.x = signf(p.x) * grow.x * 0.5
+			if (p.y < cut_y) if below else (p.y > cut_y):
+				d.y = grow.y
+			if p.z > 0.20:
+				d.z = grow.z
+			src.v[i] = p + d
+			if tiles > 0.0 and not src.uv.is_empty():
+				var n := src.n[i].abs()
+				var shift := Vector2(d.x, -d.y)
+				if n.x >= n.y and n.x >= n.z:
+					shift.x = d.z
+				elif n.y >= n.z:
+					shift.y = -d.z
+				src.uv[i] += shift * tiles
+		src.v = xf * src.v
+		if not into.has(mat):
+			into[mat] = MeshBuf.new()
+		(into[mat] as MeshBuf).append(src)
+
+
+func _to_mesh(parts: Dictionary) -> ArrayMesh:
+	var out := ArrayMesh.new()
+	for mat: Material in parts:
+		out.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, (parts[mat] as MeshBuf).to_arrays())
+		out.surface_set_material(out.get_surface_count() - 1, mat)
+	return out
 
 
 func _build_highlight_rim(b: Bay) -> void:
@@ -383,10 +566,10 @@ func _build_highlight_rim(b: Bay) -> void:
 	var h := b.size.y
 	var st := SurfaceTool.new()
 	for q: Array in [
-		[Vector3(-w * 0.5 - 0.012, h * 0.5, 0.020), Vector3(0.016, h + 0.044, 0.018)],
-		[Vector3(w * 0.5 + 0.012, h * 0.5, 0.020), Vector3(0.016, h + 0.044, 0.018)],
-		[Vector3(0.0, h + 0.012, 0.020), Vector3(w + 0.044, 0.016, 0.018)],
-		[Vector3(0.0, -0.012, 0.020), Vector3(w + 0.044, 0.016, 0.018)],
+		[Vector3(-w * 0.5 - 0.018, b.hood_y * 0.5, 0.0195), Vector3(0.014, b.hood_y, 0.006)],
+		[Vector3(w * 0.5 + 0.018, b.hood_y * 0.5, 0.0195), Vector3(0.014, b.hood_y, 0.006)],
+		[Vector3(0.0, b.hood_y + 0.014, 0.0435), Vector3(w + 0.060, 0.014, 0.006)],
+		[Vector3(0.0, -0.014, 0.0395), Vector3(w + 0.060, 0.014, 0.006)],
 	]:
 		var bm := BoxMesh.new()
 		bm.size = q[1]
@@ -411,36 +594,16 @@ func _build_highlight_rim(b: Bay) -> void:
 	b.highlight_mat = mat
 
 
-func _build_frame(b: Bay) -> void:
-	## Extruded trim lapping 20 mm over the cut edge of the shell.
-	var w := b.size.x
-	var h := b.size.y
-	var st := SurfaceTool.new()
-	for q: Array in [
-		[Vector3(-w * 0.5 - 0.006, h * 0.5, -0.022), Vector3(0.028, h + 0.040, 0.076)],
-		[Vector3(w * 0.5 + 0.006, h * 0.5, -0.022), Vector3(0.028, h + 0.040, 0.076)],
-		[Vector3(0.0, h + 0.006, -0.022), Vector3(w + 0.040, 0.028, 0.076)],
-		[Vector3(0.0, -0.010, -0.020), Vector3(w + 0.040, 0.020, 0.084)],
-	]:
-		var bm := BoxMesh.new()
-		bm.size = q[1]
-		st.append_from(bm, 0, Transform3D(Basis.IDENTITY, q[0]))
-	var mi := MeshInstance3D.new()
-	mi.mesh = st.commit()
-	mi.material_override = _mat_frame
-	b.root.add_child(mi)
-
-
 func _stock_bays() -> void:
 	var along := Vector3(0.0, 0.0, -90.0)      # shaft laid along the bay, head toward +X
 
 	# Both preconnect nozzles racked above the floor-level wrench kit
 	var l1 := _bay("L1")
-	_shelf(l1, 0.56)
-	_shelf(l1, 1.04)
+	_shelf(l1, 0.53)
+	_shelf(l1, 0.90)
 	_hose_bundle(l1, Vector3(-0.245, 0.0, 0.27), 0.290, "Hose_Red")
 	_mount(l1, "hydrant_wrench", Vector3(0.220, 0.02, 0.0), Vector3.ZERO, [], "", 0.44)
-	for q: Array in [["hoseline", 0.56, -0.20], ["hoseline_2", 1.04, 0.18]]:
+	for q: Array in [["hoseline", 0.53, -0.20], ["hoseline_2", 0.90, 0.18]]:
 		var unit := Node3D.new()
 		l1.interior.add_child(unit)
 		var bundle := _bundle_mesh(unit, Vector3(0.0, q[1] + 0.006, 0.24), 0.56, "Hose_Red")
@@ -456,8 +619,8 @@ func _stock_bays() -> void:
 	_scenery(l2, "pfr_helmet_traditional.glb", Vector3(-0.24, 0.306, 0.25))
 	_scenery(l2, "pfr_helmet_captain.glb", Vector3(0.24, 0.306, 0.25))
 	_hose_bundle(l2, Vector3(0.0, 0.0, 0.26), 0.54, "Hose_Yellow")
-	_mount(l2, "fire_axe", Vector3(-0.20, 0.46, 0.055), Vector3.ZERO, [0.30, 0.68], "Bracket_Red")
-	_mount(l2, "halligan", Vector3(0.20, 0.50, 0.055), Vector3.ZERO, [0.24, 0.58], "Bracket_Yellow")
+	_mount(l2, "fire_axe", Vector3(-0.20, 0.40, 0.055), Vector3.ZERO, [0.30, 0.68], "Bracket_Red")
+	_mount(l2, "halligan", Vector3(0.20, 0.44, 0.055), Vector3.ZERO, [0.24, 0.58], "Bracket_Yellow")
 
 	# The pole slides into a tube that angles back through the truck body; the D-handle faces out
 	var l3 := _bay("L3")
@@ -478,7 +641,7 @@ func _stock_bays() -> void:
 	var hang := hook_at + Basis(Vector3.UP, deg_to_rad(hook_yaw)) * Vector3.FORWARD * 0.24
 	_box(l3.interior, Vector3(hang.x, 0.451, hang.z), Vector3(0.056, 0.012, 0.050), _mat_bottle)
 	_box(l3.interior, Vector3(hang.x + 0.034, (0.445 + l3.size.y) * 0.5, hang.z), Vector3(0.012, l3.size.y - 0.445, 0.040), _mat_frame)
-	_mount(l3, "extinguisher", Vector3(-0.42, 0.0, 0.25), Vector3.ZERO, [], "")
+	_mount(l3, "extinguisher", Vector3(-0.42, 0.0, 0.19), Vector3.ZERO, [], "")
 	_box(l3.interior, Vector3(-0.42, 0.25, 0.035), Vector3(0.20, 0.070, 0.070), _mat_bottle)
 
 	var r1 := _bay("R1")
@@ -489,7 +652,7 @@ func _stock_bays() -> void:
 	# Nested cones lying on their bases, tips forward
 	var r2 := _bay("R2")
 	_shelf(r2, 0.42)
-	_air_bottle(r2.interior, Vector3(0.0, 0.513, 0.32))
+	_air_bottle(r2.interior, Vector3(0.0, 0.513, 0.24))
 	var cones := _slot(r2, "traffic_cone", 0.0)
 	for i in range(3):
 		var cone := _tool_model("traffic_cone", false)
@@ -499,7 +662,7 @@ func _stock_bays() -> void:
 		_stow_unit(cones, cone)
 
 	var r3 := _bay("R3")
-	_mount(r3, "flathead_axe", Vector3(-0.45, 0.585, 0.055), along, [0.24, 0.66], "Bracket_Red", -0.28)
+	_mount(r3, "flathead_axe", Vector3(-0.45, 0.520, 0.055), along, [0.24, 0.66], "Bracket_Red", -0.28)
 	_hose_bundle(r3, Vector3(0.0, 0.0, 0.33), 0.60, "Hose_Red")
 	for x: float in [-0.26, 0.26]:
 		_box(r3.interior, Vector3(x, 0.117, 0.33), Vector3(0.040, 0.232, 0.318), _mat_strap)
@@ -550,11 +713,52 @@ func _build_rear_bed() -> void:
 
 
 func set_rear_bed_load(fraction: float) -> void:
-	## Lowers the hose stacks as supply line pays out. The ready coupling lies on top only while the bed is full.
-	for n in _rear_load:
-		n.scale.y = clampf(fraction, 0.04, 1.0)
+	## Takes folds off the hose stacks, top layer first, as supply line pays out. The ready coupling lies on top of a full bed only.
+	fraction = clampf(fraction, 0.0, 1.0)
 	if _rear_storz:
 		_rear_storz.visible = fraction > 0.999
+	if is_equal_approx(fraction, _rear_fraction):
+		return
+	_rear_fraction = fraction
+	for n in _rear_load:
+		_show_hose_folds(n, fraction)
+
+
+func _show_hose_folds(mi: MeshInstance3D, fraction: float) -> void:
+	if not _rear_full.has(mi):
+		_rear_full[mi] = mi.mesh
+	var full: Mesh = _rear_full[mi]
+	var grid := Vector2i(4, 8) if mi.name == &"Hose_LDH" else Vector2i(10, 3)    # folds side by side, layers
+	var total := grid.x * grid.y
+	var left := ceili(fraction * total - 0.001)
+	mi.visible = left > 0
+	if left == int(mi.get_meta("folds", total)) or left == 0:
+		return
+	mi.set_meta("folds", left)
+	if left == total:
+		mi.mesh = full
+		return
+	var key := "%s_%d" % [mi.name, left]
+	if not _parts.has(key):
+		var box := full.get_aabb()
+		var out := ArrayMesh.new()
+		for s in range(full.get_surface_count()):
+			var a := full.surface_get_arrays(s)
+			var v: PackedVector3Array = a[Mesh.ARRAY_VERTEX]
+			var idx: PackedInt32Array = a[Mesh.ARRAY_INDEX]
+			var kept := PackedInt32Array()
+			for q in range(0, idx.size(), 3):
+				var at := ((v[idx[q]] + v[idx[q + 1]] + v[idx[q + 2]]) / 3.0 - box.position) / box.size
+				var fold := clampi(int(at.y * grid.y), 0, grid.y - 1) * grid.x + clampi(int(at.x * grid.x), 0, grid.x - 1)
+				if fold < left:
+					kept.append_array([idx[q], idx[q + 1], idx[q + 2]])
+			if kept.is_empty():
+				continue
+			a[Mesh.ARRAY_INDEX] = kept
+			out.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, a)
+			out.surface_set_material(out.get_surface_count() - 1, full.surface_get_material(s))
+		_parts[key] = out
+	mi.mesh = _parts[key]
 
 
 func _pole_tube(b: Bay, at: Vector3, yaw_deg: float, bore: float) -> void:
@@ -608,9 +812,9 @@ func _mount(b: Bay, tool_id: String, pos: Vector3, rot_deg: Vector3, clips: Arra
 
 
 func _shelf(b: Bay, y: float) -> void:
-	var mi := _part(BAY_GLB, "Shelf", b.interior)
-	mi.position = Vector3(0.0, y, 0.0)
-	mi.scale = Vector3(b.size.x, 1.0, b.size.z / BAY_GLB_D)
+	var tray := {}
+	_stretch(FRAME_GLB, "Shelf", Vector3(b.size.x - 1.0, 0.0, b.size.z - BAY_GLB_D), INF, tray)
+	_mesh(b.interior, _to_mesh(tray), Vector3(0.0, y, 0.0), null).name = "Shelf"
 
 
 func _hose_bundle(b: Bay, pos: Vector3, length_scale: float, part: String) -> void:
@@ -805,9 +1009,9 @@ func _carve(target: Node3D, is_livery: bool) -> void:
 		while cur != engine9.visual_pivot and cur is Node3D:
 			to_pivot = (cur as Node3D).transform * to_pivot
 			cur = cur.get_parent()
-		var hung: Array[ArrayMesh] = []
+		var hung: Array[Dictionary] = []
 		for b in bays:
-			hung.append(ArrayMesh.new())
+			hung.append({})
 		var out := ImporterMesh.new()
 		for s in range(mi.mesh.get_surface_count()):
 			var mat := mi.get_active_material(s)
@@ -821,25 +1025,154 @@ func _carve(target: Node3D, is_livery: bool) -> void:
 			if is_livery:
 				for i in range(bays.size()):
 					if not cut[i].idx.is_empty():
-						# Door space: origin where the curtain scales from
-						var xf := Transform3D(Basis.IDENTITY, Vector3(0.0, -RAIL_H, 0.0)) * to_bay[i] * to_pivot
+						var xf := to_bay[i] * to_pivot
 						cut[i].v = xf * cut[i].v
-						for k in range(cut[i].n.size()):
-							cut[i].n[k] = (xf.basis * cut[i].n[k]).normalized()
-						cut[i].tg.clear()
-						hung[i].add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, cut[i].to_arrays())
-						hung[i].surface_set_material(hung[i].get_surface_count() - 1, mat)
+						hung[i][mat] = cut[i]
 		out.generate_lods(60.0, 25.0, [])      # rebuilding drops the imported LODs
 		mi.mesh = out.get_mesh()
 		for i in range(bays.size()):
-			if hung[i].get_surface_count() > 0:
-				var marking := MeshInstance3D.new()
-				marking.name = "Door_Livery"
-				marking.mesh = hung[i]
-				marking.layers = LAYER_EXTERIOR
-				bays[i].curtain.add_child(marking)
-				bays[i].marking = marking
-				_apply_door(bays[i])
+			if not hung[i].is_empty():
+				_hang_livery(bays[i], hung[i])
+
+
+func _hang_livery(b: Bay, pieces: Dictionary) -> void:
+	## Cuts belt stripe and chevrons along every slat seam and louver edge, lays them on the slat faces and skins each strip
+	## to its slat. `pieces`: Material -> MeshBuf in bay space.
+	if b.livery_bones != null:
+		return
+	var bands: Array[Array] = [[-1, SILL_Y + BAR_FACE.x, SILL_Y + BAR_FACE.y, 0.011, 0.011]]     # slat, y from, y to, z from, z to
+	for i in range(b.slat_count):
+		var y := SILL_Y + BAR_H + i * SLAT_H
+		if y > b.curl_y:
+			break                                    # behind the hood even when closed
+		for k in range(SLAT_FACE.size() - 1):
+			bands.append([i, y + SLAT_FACE[k].x, y + SLAT_FACE[k + 1].x, SLAT_FACE[k].y, SLAT_FACE[k + 1].y])
+	var bone_of := {}
+	var mesh := ArrayMesh.new()
+	var hw := b.size.x * 0.5 - 0.008
+	for mat: Material in pieces:
+		var film := false
+		for key: String in DECALS:
+			film = film or mat.resource_name.ends_with(key)
+		if not film:
+			continue
+		var src: MeshBuf = pieces[mat]
+		var dst := MeshBuf.new()
+		var bones := PackedInt32Array()
+		for q in range(0, src.idx.size(), 3):
+			var i := src.idx[q]
+			var j := src.idx[q + 1]
+			var k := src.idx[q + 2]
+			var lo_y := minf(src.v[i].y, minf(src.v[j].y, src.v[k].y))
+			var hi_y := maxf(src.v[i].y, maxf(src.v[j].y, src.v[k].y))
+			for band in bands:
+				if band[1] >= hi_y or band[2] <= lo_y:
+					continue
+				var drop: Array[PackedVector3Array] = []
+				var tri := PackedVector3Array([Vector3(1, 0, 0), Vector3(0, 1, 0), Vector3(0, 0, 1)])
+				var strip := _clip_box(tri, src.v[i], src.v[j], src.v[k], Vector3(-hw, band[1], -1.0), Vector3(hw, band[2], 1.0), drop)
+				if strip.size() < 3:
+					continue
+				var slat: int = band[0]
+				if not bone_of.has(slat):
+					bone_of[slat] = bone_of.size()
+				var first := dst.v.size()
+				dst.add_poly(src, i, j, k, strip)
+				var mid := SILL_Y if slat < 0 else SILL_Y + BAR_H + (slat + 0.5) * SLAT_H
+				var nrm := Vector3(0.0, band[3] - band[4], band[2] - band[1]).normalized()
+				for p in range(first, dst.v.size()):
+					var at := dst.v[p]
+					dst.v[p] = Vector3(at.x, at.y - mid, lerpf(band[3], band[4], (at.y - band[1]) / (band[2] - band[1])) + DECAL_LIFT)
+					if not dst.n.is_empty():
+						dst.n[p] = nrm
+					bones.append_array([bone_of[slat], 0, 0, 0])
+		if dst.idx.is_empty():
+			continue
+		dst.tg.clear()
+		var weights := PackedFloat32Array()
+		weights.resize(bones.size())
+		for p in range(0, weights.size(), 4):
+			weights[p] = 1.0
+		var a := dst.to_arrays()
+		a[Mesh.ARRAY_BONES] = bones
+		a[Mesh.ARRAY_WEIGHTS] = weights
+		mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, a)
+		mesh.surface_set_material(mesh.get_surface_count() - 1, mat)
+	if mesh.get_surface_count() == 0:
+		return
+	b.livery_bones = Skeleton3D.new()
+	b.livery_bones.name = "Door_Livery"
+	var skin := Skin.new()
+	b.bone_slat.resize(bone_of.size())
+	for slat: int in bone_of:
+		b.bone_slat[bone_of[slat]] = slat
+	for i in range(b.bone_slat.size()):
+		b.livery_bones.add_bone("slat_%d" % i)
+		skin.add_bind(i, Transform3D.IDENTITY)
+	b.root.add_child(b.livery_bones)
+	b.marking = MeshInstance3D.new()
+	b.marking.name = "Door_Livery_Film"
+	b.marking.mesh = mesh
+	b.marking.skin = skin
+	b.marking.layers = LAYER_EXTERIOR
+	b.marking.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	b.livery_bones.add_child(b.marking)
+	b.marking.skeleton = NodePath("..")
+	_apply_door(b)
+
+
+func _wheel_cuts() -> Array[Dictionary]:
+	## Convex volumes holding the wheels and mudflaps fused into the shell: {box, planes}. Empty while there is nothing to fit instead.
+	var out: Array[Dictionary] = []
+	if wheels.is_empty():
+		return out
+	for axle: Dictionary in AXLES:
+		for s: float in [-1.0, 1.0]:
+			var x0: float = axle.cut_x
+			var arch: Array[Plane] = [Plane(Vector3(-s, 0.0, 0.0), -x0), Plane(Vector3(s, 0.0, 0.0), 1.30)]
+			for i in range(24):
+				var n := Vector3(0.0, sin(TAU * i / 24.0), cos(TAU * i / 24.0))
+				arch.append(Plane(n, n.dot(Vector3(0.0, ARCH_Y, axle.z)) + ARCH_CUT_R))
+			var r := ARCH_CUT_R + 0.01
+			out.append({"planes": arch, "box": AABB(Vector3(x0 if s > 0.0 else -1.30, ARCH_Y - r, axle.z - r), Vector3(1.30 - x0, r * 2.0, r * 2.0))})
+			var fx: float = axle.flap_x
+			var flap := AABB(Vector3(fx if s > 0.0 else -1.30, 0.05, axle.z + 0.60), Vector3(1.30 - fx, 0.495, 0.36))
+			var sides: Array[Plane] = []
+			for k in range(3):
+				var n := Vector3.ZERO
+				n[k] = 1.0
+				sides.append(Plane(n, flap.end[k]))
+				sides.append(Plane(-n, -flap.position[k]))
+			out.append({"planes": sides, "box": flap})
+	return out
+
+
+func _clip_planes(poly: PackedVector3Array, a: Vector3, b: Vector3, c: Vector3, planes: Array[Plane], outside: Array[PackedVector3Array]) -> void:
+	## Appends the pieces of a barycentric polygon that lie outside a convex volume.
+	for pl in planes:
+		var da := pl.distance_to(a)
+		var db := pl.distance_to(b)
+		var dc := pl.distance_to(c)
+		var inn := PackedVector3Array()
+		var out := PackedVector3Array()
+		var crossed := false
+		for i in range(poly.size()):
+			var p := poly[i]
+			var q := poly[(i + 1) % poly.size()]
+			var dp := da * p.x + db * p.y + dc * p.z
+			var dq := da * q.x + db * q.y + dc * q.z
+			if dp <= 0.0: inn.append(p)
+			if dp >= 0.0: out.append(p)
+			if dp > 0.0: crossed = true
+			if (dp > 0.0 and dq < 0.0) or (dp < 0.0 and dq > 0.0):
+				var x := p.lerp(q, dp / (dp - dq))
+				inn.append(x)
+				out.append(x)
+		if crossed and out.size() >= 3:
+			outside.append(out)
+		if inn.size() < 3:
+			return
+		poly = inn
 
 
 func _carve_surface(src: MeshBuf, pv: PackedVector3Array, to_bay: Array[Transform3D], cut: Array[MeshBuf], is_livery: bool) -> void:
@@ -848,6 +1181,9 @@ func _carve_surface(src: MeshBuf, pv: PackedVector3Array, to_bay: Array[Transfor
 	var extra: Array = []
 	var bed_end := LIVERY_BED.end
 	var hose_end := REAR_BED_CUT.end
+	var wells: Array[Dictionary] = []
+	if not is_livery:
+		wells = _wheel_cuts()
 	for q in range(0, tris.size(), 3):
 		var i := tris[q]
 		var j := tris[q + 1]
@@ -867,7 +1203,12 @@ func _carve_surface(src: MeshBuf, pv: PackedVector3Array, to_bay: Array[Transfor
 		var hi_p := a.max(b).max(c)
 		var in_bed := hi_p.y > REAR_BED_CUT.position.y and hi_p.z > REAR_BED_CUT.position.z and lo_p.z < hose_end.z \
 				and lo_p.y < hose_end.y and hi_p.x > REAR_BED_CUT.position.x and lo_p.x < hose_end.x
-		if side == 9 and not rear and not in_bed:
+		var tri_box := AABB(lo_p, hi_p - lo_p).grow(0.0005)
+		var in_well: Array[Dictionary] = []
+		for w in wells:
+			if tri_box.intersects(w.box):
+				in_well.append(w)
+		if side == 9 and not rear and not in_bed and in_well.is_empty():
 			keep.append(i); keep.append(j); keep.append(k)
 			continue
 		var polys: Array[PackedVector3Array] = [PackedVector3Array([Vector3(1, 0, 0), Vector3(0, 1, 0), Vector3(0, 0, 1)])]
@@ -901,6 +1242,12 @@ func _carve_surface(src: MeshBuf, pv: PackedVector3Array, to_bay: Array[Transfor
 			for poly in polys:
 				_clip_box(poly, a, b, c, REAR_BED_CUT.position, hose_end, rest)
 			polys = rest
+		for w in in_well:
+			var rest: Array[PackedVector3Array] = []
+			for poly in polys:
+				_clip_planes(poly, a, b, c, w.planes, rest)
+			polys = rest
+			touched = true
 		if touched:
 			for poly in polys:
 				extra.append([i, j, k, poly])
@@ -941,28 +1288,99 @@ func _clip_box(poly: PackedVector3Array, a: Vector3, b: Vector3, c: Vector3, lo:
 	return poly
 
 
-func _trim_top(mesh: Mesh, height: float) -> ArrayMesh:
-	var out := ArrayMesh.new()
-	var lo := Vector3(-10.0, -10.0, -10.0)
-	var hi := Vector3(10.0, height, 10.0)
-	for s in range(mesh.get_surface_count()):
-		var src := MeshBuf.from_arrays(mesh.surface_get_arrays(s))
-		var dst := MeshBuf.new()
-		var drop: Array[PackedVector3Array] = []
-		for q in range(0, src.idx.size(), 3):
-			var i := src.idx[q]
-			var j := src.idx[q + 1]
-			var k := src.idx[q + 2]
-			var full := PackedVector3Array([Vector3(1, 0, 0), Vector3(0, 1, 0), Vector3(0, 0, 1)])
-			var p := _clip_box(full, src.v[i], src.v[j], src.v[k], lo, hi, drop)
-			if p.size() >= 3:
-				dst.add_poly(src, i, j, k, p)
-		out.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, dst.to_arrays())
-		out.surface_set_material(out.get_surface_count() - 1, mesh.surface_get_material(s))
-	return out
+# --- WHEELS ---------------------------------------------------------------------------------------
+
+func attach_wheels() -> bool:
+	## Mounts the four turning wheels. Called by setup(); the shell's fused ones are cut away right after.
+	if not wheels.is_empty():
+		return true
+	for axle: Dictionary in AXLES:
+		_load_parts(axle.file)
+		if not _parts.has(String(axle.file) + "/" + String(axle.part)):
+			for w in wheels:
+				w.steer.queue_free()
+			wheels.clear()
+			push_warning("Engine9Compartments: wheel models missing, the shell keeps its fused wheels")
+			return false
+		for s: float in [-1.0, 1.0]:
+			var w := Wheel.new()
+			w.steers = axle.id == "F"
+			w.id = String(axle.id) + ("L" if s < 0.0 else "R")
+			w.x = s * float(axle.x)
+			w.side = Basis(Vector3.UP, PI) if s < 0.0 else Basis.IDENTITY
+			var pin := KINGPIN if w.steers else 0.0
+			w.steer = Node3D.new()
+			w.steer.name = "Steer_" + w.id
+			w.steer.position = Vector3(w.x - s * pin, _part_rest(axle.file, axle.part).origin.y, axle.z)
+			add_child(w.steer)
+			w.spin = _part(axle.file, axle.part, w.steer)
+			w.spin.name = "Alcoa_" + w.id
+			w.spin.position.x = s * pin
+			# Both models use the same atlas: share the front one's material
+			w.spin.set_surface_override_material(0, wheels[0].spin.mesh.surface_get_material(0) if not wheels.is_empty() else w.spin.mesh.surface_get_material(0))
+			wheels.append(w)
+	_pose_wheels()
+	return true
+
+
+func update_wheels(speed_mps: float, steer_rad: float, delta: float) -> void:
+	## Optional, once per frame. speed_mps: + forward (-Z). steer_rad: + left, as Engine9Controller.steer_angle.
+	if wheels.is_empty():
+		return
+	var steer := clampf(steer_rad, -MAX_VISUAL_STEER, MAX_VISUAL_STEER)
+	var turn := speed_mps * delta / wheels[0].steer.position.y
+	if absf(turn) < 1e-6 and absf(steer - _wheel_steer) < 1e-5:
+		return
+	_wheel_roll = wrapf(_wheel_roll - turn, -PI, PI)
+	_wheel_steer = steer
+	_pose_wheels()
+
+
+func _pose_wheels() -> void:
+	var t := tan(_wheel_steer)
+	var roll := Basis(Vector3.RIGHT, _wheel_roll)
+	for w in wheels:
+		if w.steers:                     # Ackermann: the inner wheel turns tighter
+			w.steer.rotation.y = atan(AXLE_BASE * t / (AXLE_BASE + w.x * t))
+		w.spin.basis = roll * w.side
 
 
 # --- DOORS & LIGHTS -------------------------------------------------------------------------------
+
+func get_slat_transforms(bay_id: String) -> Array[Transform3D]:
+	## Current slat poses in the bay root's space. Only basis.x carries a scale: the door's width.
+	var out: Array[Transform3D] = []
+	var b := _bay(bay_id)
+	if b:
+		for o in range(0, b.slat_buf.size(), 16):
+			var f := b.slat_buf
+			out.append(Transform3D(Vector3(f[o], f[o + 4], f[o + 8]), Vector3(f[o + 1], f[o + 5], f[o + 9]), Vector3(f[o + 2], f[o + 6], f[o + 10]),
+					Vector3(f[o + 3], f[o + 7], f[o + 11])))
+	return out
+
+
+func get_compartment_bay_pos(bay_id: String) -> Vector3:
+	## World position of the middle of a bay's opening, or of this node for an unknown id.
+	var b := _bay(bay_id)
+	return b.root.global_transform * Vector3(0.0, b.size.y * 0.5, 0.0) if b else global_position
+
+
+func toggle_bay_door(bay_id: String) -> bool:
+	## Returns whether the door is now open (or opening).
+	var b := _bay(bay_id)
+	if b == null:
+		return false
+	_set_door(b, not b.is_open)
+	return b.is_open
+
+
+func open_all_bays_for_showcase(open: bool = true, instant: bool = false) -> void:
+	for b in bays:
+		_set_door(b, open)
+		if instant:
+			b.t = 1.0 if open else 0.0
+			_apply_door(b)
+
 
 func _set_door(b: Bay, open: bool) -> void:
 	if b.is_open == open:
@@ -973,15 +1391,41 @@ func _set_door(b: Bay, open: bool) -> void:
 
 
 func _apply_door(b: Bay) -> void:
-	## The rail climbs into the header while the slat curtain above it compresses into the roll housing.
-	var h := b.size.y
-	var rail_y := smoothstep(0.0, 1.0, b.t) * (h - HEADER_H - RAIL_TOP)
-	b.rail.position.y = rail_y
-	b.curtain.position.y = rail_y + RAIL_H
-	b.curtain.scale.y = (h - rail_y - RAIL_H) / (h - RAIL_H)
+	## Lifts the bar and runs every slat along the door path: straight up the channels, then round and into the drum.
+	var lift := smoothstep(0.0, 1.0, b.t) * b.travel
+	b.rail.position.y = SILL_Y + lift
+	var arc := SILL_Y + BAR_H + SLAT_H * 0.5 + lift      # slat centre, measured along the path
+	var r0 := b.drum_r
+	var turns := TAU / COIL_PITCH
+	var buf := b.slat_buf
+	b.slat_buf = PackedFloat32Array()    # sole owner while writing, so nothing is copied
+	for i in range(b.slat_count):
+		var o := i * 16
+		var u := arc - b.curl_y
+		if u <= 0.0:
+			buf[o + 5] = 1.0; buf[o + 6] = 0.0; buf[o + 7] = arc
+			buf[o + 9] = 0.0; buf[o + 10] = 1.0; buf[o + 11] = SLAT_Z
+		else:
+			# Arc length u along a spiral that loses COIL_PITCH of radius per turn
+			var r := sqrt(maxf(r0 * r0 - COIL_PITCH * u / PI, 0.0))
+			var a := turns * (r0 - r)
+			var ca := cos(a)
+			var sa := sin(a)
+			buf[o + 5] = ca; buf[o + 6] = sa; buf[o + 7] = b.curl_y + r * sa
+			buf[o + 9] = -sa; buf[o + 10] = ca; buf[o + 11] = SLAT_Z - r0 + r * ca
+		arc += SLAT_H
+	b.slat_buf = buf
+	b.curtain.multimesh.buffer = buf
+	for i in range(b.bone_slat.size()):
+		var k := b.bone_slat[i]
+		if k < 0:
+			b.livery_bones.set_bone_pose_position(i, Vector3(0.0, SILL_Y + lift, SLAT_Z))
+		else:
+			var o := k * 16
+			b.livery_bones.set_bone_pose_position(i, Vector3(0.0, buf[o + 7], buf[o + 11]))
+			b.livery_bones.set_bone_pose_rotation(i, Quaternion(Vector3.RIGHT, atan2(buf[o + 9], buf[o + 5])))
 	b.interior.visible = b.t > 0.001
-	if b.marking:
-		b.marking.visible = b.t < 0.96      # fully coiled
+	b.led.visible = b.interior.visible
 	var lit := _mat_led_on if b.is_open else _mat_led_off
 	for s in range(b.led.mesh.get_surface_count()):
 		var m := b.led.mesh.surface_get_material(s)
@@ -1004,7 +1448,7 @@ func _build_lights_and_audio() -> void:
 
 	var gen := AudioStreamGenerator.new()
 	gen.mix_rate = 22050.0
-	gen.buffer_length = 0.8
+	gen.buffer_length = DOOR_TIME + 0.4
 	_sfx = AudioStreamPlayer3D.new()
 	_sfx.name = "RollUp_Door_Rattle"
 	_sfx.stream = gen
@@ -1077,7 +1521,7 @@ func _update_lights() -> void:
 		l.visible = i < lit.size()
 		if l.visible:
 			var b := lit[i]
-			l.transform = b.root.transform * Transform3D(Basis.IDENTITY, Vector3(0.0, b.size.y - 0.16, -0.12))
+			l.transform = b.root.transform * Transform3D(Basis.IDENTITY, Vector3(0.0, maxf(b.size.y * 0.5, b.size.y - 0.42), -0.10))
 			l.light_energy = lerpf(0.9, 1.5, night) * b.t
 
 

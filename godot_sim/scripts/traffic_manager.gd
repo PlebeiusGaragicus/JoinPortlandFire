@@ -8,6 +8,10 @@ extends Node3D
 ##   - Emissive head/tail/brake lights per vehicle (shared materials, so they batch).
 ##   - Every vehicle is an AnimatableBody3D on Layer 3 (collision_layer = 4).
 ##   - V10 fleet + crash hooks: VehicleCrashPhysics takes over a vehicle with mark_crashed() & returns it with recover_vehicle().
+##   - V15 walk-in TriMet buses: hollow collision hull, folding doors, rolling wheels & riders. See "Walk-in TriMet buses" below:
+##       toggle_nearest_bus_doors(pos)  the [E] key. Wired to the player's interact_requested signal; also callable directly
+##       get_bus_prompt(pos)            {found, prompt} for the HUD. Shown through player.context_prompt without any wiring
+##       is_pos_inside_bus(pos), get_bus_at(pos), get_bus_carry_delta(pos)
 
 const VEHICLE_LAYER := 4
 const CULL_DIST := 215.0
@@ -95,12 +99,14 @@ const CAR_MODELS := [
 	["res://assets_v4/v10_veh_pfr_battalion.glb", 2.02, 1.92, 0.98, 11.6, 1.06, 0.94],
 	["res://assets_v4/v10_veh_delivery_van.glb", 2.15, 2.65, 1.04, 10.4, 0.84, 0.88],
 ]
-const BUS_MODEL := ["res://assets_v4/v10_veh_trimet_bus.glb", 2.52, 3.05, 1.24, 9.2, 0.88, 0.78]
+const BUS_MODEL := ["res://assets_v4/v15_trimet_walkin_bus.glb", 2.59, 3.15, 1.295, 9.2, 1.10, 0.83]
+const BUS_MODEL_V10 := ["res://assets_v4/v10_veh_trimet_bus.glb", 2.52, 3.05, 1.24, 9.2, 0.88, 0.78]
 const BUS_MODEL_FALLBACK := ["res://assets_v4/portland_trimet_bus.glb", 3.08, 3.20, 1.30, 9.2]
 ## Liveried one-off units: at most this many on the road at once (there is only one Battalion 4).
 const FLEET_CAP := {"res://assets_v4/v10_veh_pfr_battalion.glb": 1, "res://assets_v4/v10_veh_ppb_interceptor.glb": 3}
 ## Kerb mass in kg. Anything not listed is a 1,600 kg passenger car.
 const VEHICLE_MASS := {
+	"res://assets_v4/v15_trimet_walkin_bus.glb": 15000.0,
 	"res://assets_v4/v10_veh_trimet_bus.glb": 15000.0, "res://assets_v4/portland_trimet_bus.glb": 15000.0,
 	"res://assets_v4/v10_veh_delivery_van.glb": 3400.0, "res://assets_v4/car_delivery_van.glb": 3100.0,
 	"res://assets_v4/v10_veh_rivian_suv.glb": 3100.0, "res://assets_v4/v10_veh_pfr_battalion.glb": 2700.0,
@@ -108,6 +114,47 @@ const VEHICLE_MASS := {
 	"res://assets_v4/car_tesla_y.glb": 1950.0, "res://assets_v4/cyclist_portland.glb": 95.0,
 }
 const CYCLIST_MODEL := ["res://assets_v4/cyclist_portland.glb", 0.65, 1.78, 0.33, 4.7]
+
+## Walk-in bus, in the bus frame: nose -Z, curb side +X, road at Y = 0. Same numbers as build_v15_trimet_walkin_bus.py.
+const BUS_FLOOR_Y := 0.34
+const BUS_DECK_Y := 0.62
+const BUS_DOOR_Z := [-4.60, -0.10]      # centre of the front & rear doorway
+const BUS_DOOR_HALF := 0.50             # hinge distance from the doorway centre; 0.96 m stays clear between the open leaves
+const BUS_WHEEL_R := 0.49
+## Solid parts as [x0, x1, y0, y1, z0, z1]. The aisle is 0.80 m wide with 2.25 m of headroom from the front door to the rear bench.
+const BUS_HULL := [
+	[-1.295, 1.295, 2.88, 3.06, -5.90, 6.08],     # roof
+	[-1.235, 1.235, 0.16, 0.34, -5.85, 1.15],     # low floor
+	[-1.235, 1.235, 0.20, 0.62, 1.10, 5.80],      # rear deck
+	[-1.295, 1.295, 0.28, 2.92, -6.095, -5.84],   # front bulkhead
+	[-1.295, 1.295, 0.28, 2.92, 5.72, 6.095],     # rear bulkhead
+	[-1.295, -1.215, 0.28, 2.92, -5.85, 5.80],    # left wall
+	[1.215, 1.295, 0.28, 2.92, -5.85, -5.10],     # right wall: ahead of, between & behind the doorways
+	[1.215, 1.295, 0.28, 2.92, -4.10, -0.60],
+	[1.215, 1.295, 0.28, 2.92, 0.40, 5.80],
+	[1.17, 1.295, 2.42, 2.92, -5.15, -4.05],      # door headers
+	[1.17, 1.295, 2.42, 2.92, -0.65, 0.45],
+	[-1.235, -0.385, 0.30, 2.25, -5.85, -4.21],   # cockpit behind its shield
+	[-0.40, 1.235, 0.30, 1.20, -5.85, -5.42],     # dashboard
+	[-0.16, 0.51, 0.30, 1.40, -5.45, -5.17],      # farebox & Hop reader
+	[-1.235, -0.74, 0.30, 1.24, -4.22, -2.84],    # front wheel boxes & luggage rails
+	[0.74, 1.235, 0.30, 1.24, -4.02, -2.84],
+	[-1.235, -0.62, 0.30, 1.40, -2.86, -1.36],    # fold-up benches facing the aisle
+	[0.62, 1.235, 0.30, 1.40, -2.86, -1.84],
+	[-1.235, -0.40, 0.30, 1.40, -1.38, 0.20],     # two forward-facing pairs on the low floor
+	[0.72, 1.235, 0.30, 1.16, -0.74, -0.71],      # modesty panels
+	[0.72, 1.235, 0.30, 1.16, 0.51, 0.54],
+	[-1.235, -0.40, 0.58, 1.72, 1.28, 5.10],      # three pairs each side on the rear deck
+	[0.40, 1.235, 0.58, 1.72, 1.28, 5.10],
+	[-1.235, 1.235, 0.58, 1.72, 5.10, 5.75],      # rear bench
+]
+const BUS_LEAVES := ["Door_Front_L", "Door_Front_R", "Door_Rear_L", "Door_Rear_R"]
+const BUS_WHEELS := ["Wheel_FL", "Wheel_FR", "Wheel_RL", "Wheel_RR"]
+const BUS_DOOR_TIME := 0.9              # s to swing open or shut
+const BUS_DOOR_REACH := 3.5             # m from a door at which [E] works & the driver waits
+const BUS_HOLD_S := 6.0                 # s the driver waits for someone boarding
+const BUS_HAIL_SPEED := 3.0             # m/s: a bus rolling slower than this still stops for someone at the door
+const BUS_INTERIOR_DIST := 90.0         # seats & rails are not drawn beyond this
 
 
 ## Raycasts the rendered road/sidewalk meshes so wheels & boots sit exactly on the visible surface.
@@ -288,6 +335,24 @@ class LanePath:
 		return vmax[seg_at(wrap_s(s))]
 
 
+## Moving parts & passenger state of one walk-in bus. The doors are open whenever AIVehicle.bus_dwell runs, as the NPCs expect.
+class BusRig:
+	var leaves: Array[Node3D] = []               # front L, front R, rear L, rear R. L = nearer the nose
+	var wheels: Array[Node3D] = []
+	var shut_shapes: Array[CollisionShape3D] = []    # per doorway: solid while fully shut
+	var leaf_shapes: Array[CollisionShape3D] = []    # folded-back leaves, solid while fully open
+	var ramp_shapes: Array[CollisionShape3D] = []    # boarding lip from the road up to the floor while open
+	var stop_sign: Node3D
+	var open: float = 0.0                        # 0 = shut, 1 = folded back
+	var pose: float = -1.0                       # door position last applied to the nodes
+	var stop_requested: bool = false             # [E] cord or hail: ease to curb and open
+	var stop_sign_lit: bool = false              # illuminated STOP REQUESTED sign (scheduled approach or cord)
+	var unscheduled: bool = false                # this stop was asked for with [E]
+	var waited: bool = false                     # the driver has already waited for someone walking up at this stop
+	var prev_xf: Transform3D                     # where the bus was one physics tick ago
+	var visuals: Array[Node3D] = []              # everything drawn, see _glide_ridden_bus()
+
+
 class AIVehicle:
 	var body: AnimatableBody3D
 	var path: LanePath
@@ -338,6 +403,7 @@ class AIVehicle:
 	var shadow_meshes: Array[GeometryInstance3D] = []
 	var shadows_on: bool = true
 	var turn_state: int = -1         # bit 0 = left lamp lit, bit 1 = right
+	var rig: BusRig                  # walk-in TriMet buses only
 
 	func clear_maneuver() -> void:
 		lat = 0.0
@@ -371,6 +437,12 @@ var _head_mats: Array[StandardMaterial3D] = []    # 0 = off, 1 = on
 var _amber_mats: Array[StandardMaterial3D] = []   # 0 = off, 1 = amber flash ON
 var _probe: SurfaceProbe
 var _bus_spec: Array = BUS_MODEL
+var _bus_boxes: Array[BoxShape3D] = []        # shared by all walk-in buses, in BUS_HULL order
+var _led_mats: Dictionary = {}                # headsign texture row -> material
+var _player: Node3D
+var _player_bus: AIVehicle                    # the bus the player is riding
+var _glide_bus: AIVehicle                     # the bus whose visuals are currently drawn between physics ticks
+var _bus_prompt: String = ""
 var _fleet_count: Dictionary = {}
 var _car_lanes: Array[Dictionary] = []   # {path, lane_off, road_half_w, hw, rank, name, bbox}
 var _bus_lanes: Array[Dictionary] = []
@@ -418,11 +490,13 @@ func spawn_traffic(wd: WorldData, e9: Engine9Controller, wx: WeatherLightingCont
 	if cars.is_empty():
 		push_warning("TrafficManager: no car models available")
 		return
-	_bus_spec = BUS_MODEL
-	var has_bus := _prepare_model(_bus_spec)
-	if not has_bus:
-		_bus_spec = BUS_MODEL_FALLBACK
-		has_bus = _prepare_model(_bus_spec)
+	var has_bus := false
+	for spec: Array in [BUS_MODEL, BUS_MODEL_V10, BUS_MODEL_FALLBACK]:
+		_bus_spec = spec
+		has_bus = _prepare_model(spec)
+		if has_bus:
+			break
+	process_priority = 10        # after the player has written its own prompt
 	var has_cyc := _prepare_model(CYCLIST_MODEL)
 
 	_probe = SurfaceProbe.new()
@@ -773,16 +847,22 @@ func _build_body(v: AIVehicle, spec: Array, headsign: String, tag: String) -> vo
 	body.collision_layer = VEHICLE_LAYER
 	body.collision_mask = 0
 	var size := Vector3(v.half_wid * 2.0, float(spec[2]), v.half_len * 2.0)
+	var inst := (model["scene"] as PackedScene).instantiate() as Node3D
+	inst.scale = model["scale"]
+	if model["walk_in"]:
+		_build_walk_in(v, body, inst, headsign)
 	var box := BoxShape3D.new()
 	box.size = size
 	var cs := CollisionShape3D.new()
+	cs.name = "Envelope"
 	cs.shape = box
 	cs.position.y = size.y * 0.5
+	# VehicleCrashPhysics measures & dents the last shape. A walk-in bus keeps it switched off: its hull is the hollow one.
+	cs.disabled = v.rig != null
 	body.add_child(cs)
-
-	var inst := (model["scene"] as PackedScene).instantiate() as Node3D
-	inst.scale = model["scale"]
 	_apply_cull_dist(inst, CULL_DIST, v.shadow_meshes)
+	if v.rig != null:
+		_trim_interior(inst, v)
 	body.add_child(inst)
 	if not v.is_cyclist:
 		v.tail_mesh = _make_light_node("TailBrakeLights", model["tail"])
@@ -801,8 +881,10 @@ func _build_body(v: AIVehicle, spec: Array, headsign: String, tag: String) -> vo
 		v.turn_r_mesh.material_override = _amber_mats[0]
 		body.add_child(v.turn_l_mesh)
 		body.add_child(v.turn_r_mesh)
-	if headsign != "":
+	if headsign != "" and v.rig == null:
 		_replace_headsign(body, inst, headsign, size)
+	if v.rig != null:
+		v.rig.visuals = [inst, v.tail_mesh, v.head_mesh, v.turn_l_mesh, v.turn_r_mesh]
 	v.body = body
 
 
@@ -841,7 +923,15 @@ func _prepare_model(spec: Array) -> bool:
 			hull = m
 	var ab := hull.mesh.get_aabb()
 	var scl := Vector3(float(spec[1]) / maxf(ab.size.x, 0.01), float(spec[2]) / maxf(ab.size.y, 0.01), 1.0)
-	var entry := {"scene": sc, "scale": scl, "half_len": ab.size.z * 0.5, "tail": null, "head": null}
+	var walk_in := spec == BUS_MODEL
+	if walk_in:
+		scl = Vector3.ONE     # built to size; its bounds include the mirrors
+		for part: String in BUS_LEAVES + BUS_WHEELS:
+			if root.find_child(part, true, false) == null:
+				push_warning("TrafficManager: %s has no %s, using the older bus" % [path, part])
+				root.free()
+				return false
+	var entry := {"scene": sc, "scale": scl, "half_len": ab.size.z * 0.5, "tail": null, "head": null, "walk_in": walk_in}
 	if spec != CYCLIST_MODEL:
 		var is_bus := spec == _bus_spec
 		var h: float = spec[2]
@@ -870,7 +960,11 @@ func _collect_meshes(n: Node, out: Array[MeshInstance3D]) -> void:
 			if mat is StandardMaterial3D:
 				var sm := mat as StandardMaterial3D
 				var nm := sm.resource_name.to_lower()
-				if "glass" in nm or "window" in nm:
+				if nm.begins_with("trimettintedglass"):
+					# The walk-in bus has a cabin worth looking into. Plain alpha panes cast no shadow, so daylight gets in too.
+					sm.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+					sm.cull_mode = BaseMaterial3D.CULL_DISABLED
+				elif "glass" in nm or "window" in nm:
 					sm.transparency = BaseMaterial3D.TRANSPARENCY_DISABLED
 					sm.cull_mode = BaseMaterial3D.CULL_BACK
 					sm.albedo_color = Color(0.025, 0.036, 0.050, 1.0)
@@ -1050,6 +1144,8 @@ func _physics_process(delta: float) -> void:
 	var tick_delta := delta
 	for i in range(vehicles.size()):
 		var v := vehicles[i]
+		if v.rig != null:
+			_step_bus(v, tick_delta)
 		if v.crashed:
 			_refresh_vehicle(i)
 			continue
@@ -1062,6 +1158,8 @@ func _physics_process(delta: float) -> void:
 			continue
 		var prev := v.cur_speed
 		var tgt := minf(v.target_spd, v.path.vmax_at(v.s))
+		if v.rig != null and v.rig.open > 0.0:
+			tgt = 0.0                         # never pull away with a door open
 		v.cur_speed = move_toward(v.cur_speed, tgt, (v.accel if tgt > v.cur_speed else (YIELD_DECEL if v.soft_brake else 9.0)) * delta)
 		var decel := (prev - v.cur_speed) / maxf(delta, 0.0001)
 		if v.blocked or prev > tgt + 1.2 or decel > 1.0:
@@ -1078,6 +1176,11 @@ func _physics_process(delta: float) -> void:
 			v.s = v.path.wrap_s(v.s + v.cur_speed * delta)
 			_place_vehicle(v, (v.lat - prev_lat) / maxf(v.cur_speed * delta, 0.02))
 			_refresh_vehicle(i)
+			if v.rig != null:
+				_roll_wheels(v, v.cur_speed * delta)
+	_turn_rider()
+	if _tick % 6 == 0:
+		_refresh_bus_prompt()
 	_apply_lights()
 	if _tick % SHADOW_STRIDE == 0:
 		_update_vehicle_shadows()
@@ -1225,6 +1328,7 @@ func _stream_bubble_around_camera(dt: float, focus_override: Vector3 = Vector3.I
 				v.bus_dwell = 0.0
 				v.bus_cooldown = 2.0 if v.is_bus else 0.0
 				v.signal_mode = 0
+				_shut_bus_now(v)
 				_place_vehicle(v, 0.0)
 				var t := v.body.transform
 				_pos[vi] = Vector2(t.origin.x, t.origin.z)
@@ -1485,6 +1589,9 @@ func _perceive(i: int, dt: float) -> void:
 				sig_mode = 3   # 4-way amber hazards flashing while boarding passengers!
 				if v.bus_dwell <= 0.0:
 					v.bus_cooldown = 24.0
+					if v.rig != null and v.rig.unscheduled:
+						v.bus_cooldown = 4.0      # the next real stop is still to come
+						v.merging = true
 			elif v.bus_cooldown <= 0.0:
 				var bsq := signal_ctrl.query_bus_stop_ahead(vp3, f)
 				if bool(bsq.get("found", false)):
@@ -1493,6 +1600,8 @@ func _perceive(i: int, dt: float) -> void:
 						var bd := float(bsq.get("dist_m", 18.0))
 						shift = maxf(shift, v.max_right)
 						sig_mode = 2   # Right amber turn signal approaching TriMet bus stop!
+						if v.rig != null:
+							v.rig.stop_sign_lit = v.rig.stop_requested or _player_bus == v    # light sign cleanly without triggering early pull-over
 						var bgap := maxf(bd - v.half_len - 1.0, 0.0)
 						limit = minf(limit, _speed_for_gap(bgap, 0.0))
 						if bgap < STANDSTILL_GAP + 0.6 and v.cur_speed < 1.0:
@@ -1502,8 +1611,20 @@ func _perceive(i: int, dt: float) -> void:
 			elif v.bus_cooldown > 20.5 and v.lat > 0.08:
 				sig_mode = 1   # Left amber turn signal merging back out of TriMet bus stop!
 
+	# Somebody pulled the stop cord, or waved at the door of a crawling bus: ease to the curb, stop & open up.
+	var easing := false
+	if v.rig != null and v.rig.stop_requested and v.bus_dwell <= 0.0:
+		var in_box := _junction_near(p, 16.0)
+		var clear_of_box := not in_box.is_finite() or Vector2(in_box.x, in_box.y).distance_to(p) > in_box.z + v.half_len + 0.5
+		shift = maxf(shift, _yield_shift(v, room_r))
+		limit = minf(limit, _yield_speed(v, p, shift))
+		easing = true
+		sig_mode = 2
+		if v.cur_speed < 0.1 and clear_of_box:
+			_open_bus(v, BUS_HOLD_S)
+
 	# Code 3 pull-over, last so that it can only slow the vehicle further.
-	v.soft_brake = false
+	v.soft_brake = easing
 	if v.yield_t > 0.0:
 		v.yield_age += dt
 		v.merging = true
@@ -1677,6 +1798,7 @@ func _curb_is_clear(v: AIVehicle, lat: float) -> bool:
 	_curb_box.size = Vector3(v.half_wid * 2.0 + 0.2, 0.9, v.half_len * 2.0 + 6.0)
 	var xf := v.body.transform
 	_curb_query.transform = Transform3D(xf.basis, xf.origin + xf.basis * Vector3(lat - v.lat, 0.95, -3.0))
+	_curb_query.exclude = [v.body.get_rid()]       # a hollow bus would fill all the results with its own walls & seats
 	for hit in get_world_3d().direct_space_state.intersect_shape(_curb_query, 8):
 		var col := hit["collider"] as Node
 		if col != null and col != engine9_ref and col.get_parent() != self:
@@ -1694,6 +1816,8 @@ func push_traffic_clear_of(pos: Vector3, radius_m: float) -> int:
 		var v := vehicles[i]
 		if v.crashed or v.path == null or not is_instance_valid(v.body) or _pos[i].distance_to(center) > radius_m + v.half_len:
 			continue
+		if v.rig != null and v == _player_bus:
+			continue        # not out from under its rider
 		var s := _nearest_free_s(i, center, radius_m + v.half_len + 2.0)
 		if s < 0.0:
 			continue
@@ -1704,6 +1828,7 @@ func push_traffic_clear_of(pos: Vector3, radius_m: float) -> int:
 		v.bus_dwell = 0.0
 		v.stop_sign_dwell = 0.0
 		v.signal_mode = 0
+		_shut_bus_now(v)
 		_place_vehicle(v, 0.0)
 		_refresh_vehicle(i)
 		moved += 1
@@ -1734,6 +1859,334 @@ func _nearest_free_s(i: int, center: Vector2, keep_out: float) -> float:
 			if free:
 				return s
 	return -1.0
+
+
+# --- Walk-in TriMet buses ---------------------------------------------------------------------------------------
+#   The body is an AnimatableBody3D with a hollow hull. sync_to_physics stays OFF: it would hold the node one tick behind (every
+#   spacing & NPC query reads body.transform) and it forbids move_and_collide(), which crashed vehicles slide with. Riders are
+#   still carried: Jolt derives the velocity of a kinematic body from its moves, and CharacterBody3D adds its floor's velocity.
+
+func _build_walk_in(v: AIVehicle, body: AnimatableBody3D, inst: Node3D, headsign: String) -> void:
+	var rig := BusRig.new()
+	v.rig = rig
+	if _bus_boxes.is_empty():
+		for b: Array in BUS_HULL:
+			var shape := BoxShape3D.new()
+			shape.size = Vector3(b[1] - b[0], b[3] - b[2], b[5] - b[4])
+			_bus_boxes.append(shape)
+	for i in range(BUS_HULL.size()):
+		var b: Array = BUS_HULL[i]
+		_add_shape(body, _bus_boxes[i], Transform3D(Basis.IDENTITY, Vector3(b[0] + b[1], b[2] + b[3], b[4] + b[5]) * 0.5))
+	# The two steps up to the rear deck are one 25 degree slope along their nosings
+	_add_shape(body, _slope_box(2.47, Vector2(0.50, BUS_FLOOR_Y), Vector2(1.10, BUS_DECK_Y)), _slope_xf(Vector2(0.50, BUS_FLOOR_Y), Vector2(1.10, BUS_DECK_Y), 0.0, 0.0))
+	var lip_out := Vector2(-1.90, 0.0)          # seen along the bus: 0.6 m from the road or curb up to the sill
+	var lip_in := Vector2(-1.27, BUS_FLOOR_Y)
+	for z: float in BUS_DOOR_Z:
+		var shut := BoxShape3D.new()
+		shut.size = Vector3(0.07, 2.12, BUS_DOOR_HALF * 2.0 + 0.02)
+		rig.shut_shapes.append(_add_shape(body, shut, Transform3D(Basis.IDENTITY, Vector3(1.26, 1.37, z))))
+		rig.ramp_shapes.append(_add_shape(body, _slope_box(0.98, lip_out, lip_in), _slope_xf(lip_out, lip_in, -PI * 0.5, z)))
+		for side: float in [-1.0, 1.0]:
+			var leaf := BoxShape3D.new()
+			leaf.size = Vector3(0.47, 2.04, 0.036)
+			rig.leaf_shapes.append(_add_shape(body, leaf, Transform3D(Basis.IDENTITY, Vector3(1.01, 1.38, z + side * BUS_DOOR_HALF))))
+
+	for nm: String in BUS_LEAVES:
+		rig.leaves.append(inst.find_child(nm, true, false) as Node3D)
+	for nm: String in BUS_WHEELS:
+		rig.wheels.append(inst.find_child(nm, true, false) as Node3D)
+	rig.stop_sign = inst.find_child("StopRequested_LED", true, false) as Node3D
+	var other := inst.find_child("FleetNo_3214" if vehicles.size() % 2 == 0 else "FleetNo_3909", true, false) as Node3D
+	if other != null:
+		other.visible = false
+	# Every route is a row of the LED texture
+	var row := 1 if headsign.begins_with("14") else (2 if headsign.begins_with("15") else 0)
+	var sign_mesh := inst.find_child("TriMet_Overlay", true, false) as MeshInstance3D
+	if row > 0 and sign_mesh != null:
+		if not _led_mats.has(row):
+			var mat := sign_mesh.mesh.surface_get_material(0).duplicate() as BaseMaterial3D
+			mat.uv1_offset.y = 0.25 * float(row)
+			_led_mats[row] = mat
+		sign_mesh.set_surface_override_material(0, _led_mats[row])
+	_pose_doors(v)
+
+
+func _add_shape(body: Node3D, shape: Shape3D, xf: Transform3D) -> CollisionShape3D:
+	var cs := CollisionShape3D.new()
+	cs.shape = shape
+	cs.transform = xf
+	body.add_child(cs)
+	return cs
+
+
+static func _slope_box(width: float, from: Vector2, to: Vector2) -> BoxShape3D:
+	var b := BoxShape3D.new()
+	b.size = Vector3(width, 0.10, from.distance_to(to))
+	return b
+
+
+static func _slope_xf(from: Vector2, to: Vector2, yaw: float, z: float) -> Transform3D:
+	## A slope_box whose top face runs between two (distance, height) points along +Z, then turned by `yaw` and moved to `z`.
+	var d := (to - from).normalized()
+	var b := Basis(Vector3.RIGHT, -atan2(d.y, d.x))
+	var mid := (from + to) * 0.5
+	return Transform3D(Basis(Vector3.UP, yaw), Vector3(0.0, 0.0, z)) * Transform3D(b, Vector3(0.0, mid.y, mid.x) - b.y * 0.05)
+
+
+func _trim_interior(inst: Node3D, v: AIVehicle) -> void:
+	## Seats & rails are only drawn close by and never cast shadows; the LED signs & fleet numbers cast none either.
+	for nm: String in ["TriMet_Interior", "TriMet_Overlay", "StopRequested_LED", "FleetNo_3909", "FleetNo_3214"]:
+		var gi := inst.find_child(nm, true, false) as GeometryInstance3D
+		if gi == null:
+			continue
+		gi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		v.shadow_meshes.erase(gi)
+		if nm == "TriMet_Interior" or nm == "StopRequested_LED":
+			gi.visibility_range_end = BUS_INTERIOR_DIST
+
+
+func _step_bus(v: AIVehicle, delta: float) -> void:
+	## Doors, and the driver's patience with whoever is standing in them. Once per physics tick, before the bus moves.
+	var rig := v.rig
+	rig.prev_xf = v.body.transform
+	var stopped := v.cur_speed < 0.15
+	var near := false
+	var in_door := false
+	var who := _find_player()
+	if who != null:
+		var at := v.body.transform.affine_inverse() * who.global_position
+		near = absf(at.x) < 1.295 + BUS_DOOR_REACH and absf(at.z) < v.half_len + BUS_DOOR_REACH and at.y > -1.0 and at.y < 2.7
+		if near:
+			if _inside_bus_local(at):
+				_player_bus = v
+			elif _player_bus == v:
+				_player_bus = null
+			in_door = _bus_door_at(at) >= 0
+			if v.bus_dwell > 0.0 and stopped:
+				if in_door:
+					v.bus_dwell = maxf(v.bus_dwell, BUS_HOLD_S)
+				elif not rig.waited and at.x > 1.295 and _bus_door_dist(at) < BUS_DOOR_REACH:
+					rig.waited = true             # once per stop, or a bystander would keep it there for good
+					v.bus_dwell = maxf(v.bus_dwell, BUS_HOLD_S)
+	if not near and _player_bus == v:
+		_player_bus = null
+
+	# A wreck opens its doors by itself: nobody gets trapped aboard.
+	var want := stopped and (v.bus_dwell > 0.05 or v.crashed)
+	if not want and in_door and rig.open > 0.0 and stopped:
+		v.bus_dwell = maxf(v.bus_dwell, 2.0)      # the sensitive edge felt somebody
+		want = true
+	if want and rig.open == 0.0:
+		rig.waited = false
+		rig.stop_requested = false
+		rig.stop_sign_lit = false
+		if near and who.get("audio_mgr") != null and who.get("audio_mgr").has_method("play_trimet_air_brake"):
+			who.get("audio_mgr").play_trimet_air_brake()
+	rig.open = move_toward(rig.open, 1.0 if want else 0.0, delta / BUS_DOOR_TIME)
+	if rig.open == 0.0 and v.bus_dwell <= 0.0:
+		rig.unscheduled = rig.unscheduled and v.bus_cooldown > 0.0
+	_pose_doors(v)
+
+
+func _pose_doors(v: AIVehicle) -> void:
+	var rig := v.rig
+	if rig.stop_sign != null:
+		rig.stop_sign.visible = rig.stop_requested or rig.stop_sign_lit
+	if rig.pose == rig.open:
+		return
+	rig.pose = rig.open
+	var a := smoothstep(0.0, 1.0, rig.open) * PI * 0.5
+	for i in range(rig.leaves.size()):
+		rig.leaves[i].rotation.y = -a if i % 2 == 0 else a
+	for cs in rig.shut_shapes:
+		cs.disabled = rig.open > 0.0
+	for cs in rig.leaf_shapes:
+		cs.disabled = rig.open < 1.0
+	for cs in rig.ramp_shapes:
+		cs.disabled = rig.open < 0.35
+
+
+func _shut_bus_now(v: AIVehicle) -> void:
+	## For a bus that is about to be put somewhere else.
+	if v.rig == null:
+		return
+	v.rig.open = 0.0
+	v.rig.stop_requested = false
+	v.rig.stop_sign_lit = false
+	v.rig.unscheduled = false
+	_pose_doors(v)
+
+
+func _open_bus(v: AIVehicle, hold: float) -> void:
+	if v.bus_dwell <= 0.0:
+		v.rig.unscheduled = true
+	v.bus_dwell = maxf(v.bus_dwell, hold)
+	v.rig.stop_requested = false
+	v.rig.stop_sign_lit = false
+
+
+func _roll_wheels(v: AIVehicle, dist: float) -> void:
+	for w in v.rig.wheels:
+		w.rotation.x = wrapf(w.rotation.x - dist / BUS_WHEEL_R, -PI, PI)
+
+
+func _turn_rider() -> void:
+	## The floor carries the rider's feet; this turns their view with the bus through bends.
+	if _player_bus == null or _player == null or not is_instance_valid(_player) or _player_bus.crashed or not "look_yaw" in _player:
+		return
+	var was := _player_bus.rig.prev_xf.basis.z
+	var now := _player_bus.body.transform.basis.z
+	var turn := wrapf(atan2(now.x, now.z) - atan2(was.x, was.z), -PI, PI)
+	if absf(turn) < 0.2:
+		_player.set("look_yaw", float(_player.get("look_yaw")) + turn)
+
+
+static func _inside_bus_local(at: Vector3) -> bool:
+	return absf(at.x) < 1.26 and at.z > -5.85 and at.z < 5.75 and at.y > BUS_FLOOR_Y - 0.15 and at.y < 2.6
+
+
+static func _bus_door_at(at: Vector3) -> int:
+	## Doorway (0 = front, 1 = rear) whose leaves or boarding lip `at` is standing in, or -1.
+	if at.x > 0.45 and at.x < 2.05 and at.y > -0.6 and at.y < 2.2:
+		for k in range(BUS_DOOR_Z.size()):
+			if absf(at.z - float(BUS_DOOR_Z[k])) < BUS_DOOR_HALF + 0.25:
+				return k
+	return -1
+
+
+static func _bus_door_dist(at: Vector3) -> float:
+	var best := INF
+	for z: float in BUS_DOOR_Z:
+		best = minf(best, Vector2(at.x - 1.295, at.z - z).length())
+	return best
+
+
+func _find_player() -> Node3D:
+	## The firefighter on foot, or null while they drive the rig or fly.
+	if _player == null or not is_instance_valid(_player):
+		_player = null
+		if not is_inside_tree() or _tick % 30 != 1:
+			return null
+		_player = get_tree().get_first_node_in_group(&"touch_player") as Node3D
+		if _player == null:
+			return null
+		if _player.has_signal(&"interact_requested") and not _player.is_connected(&"interact_requested", _on_player_interact):
+			_player.connect(&"interact_requested", _on_player_interact)
+	if not _player.is_inside_tree() or _player.get("is_active") == false or _player.get("is_god_mode") == true:
+		return null
+	return _player
+
+
+func _on_player_interact(pos: Vector3, _aim_origin: Vector3, _aim_dir: Vector3) -> void:
+	if _player == null or _player.get("interact_consumed") == true:
+		return           # a rig compartment, hose or patient at arm's reach took the press
+	if bool(toggle_nearest_bus_doors(pos)["consumed"]):
+		_player.set("interact_consumed", true)
+
+
+func _bus_for(pos: Vector3) -> AIVehicle:
+	## The walk-in bus around `pos`, else the one with the nearest door within BUS_DOOR_REACH that is standing or crawling.
+	var best: AIVehicle = null
+	var best_d := BUS_DOOR_REACH
+	for v in vehicles:
+		if v.rig == null or not is_instance_valid(v.body):
+			continue
+		var at := v.body.transform.affine_inverse() * pos
+		if _inside_bus_local(at):
+			return v
+		if absf(at.y) > 1.5 or v.cur_speed > BUS_HAIL_SPEED or at.x < 0.0:
+			continue
+		var d := _bus_door_dist(at)
+		if d < best_d:
+			best_d = d
+			best = v
+	return best
+
+
+func toggle_nearest_bus_doors(pos: Vector3) -> Dictionary:
+	## [E] at a bus. Standing: opens or shuts the doors. Rolling: asks the driver to pull over and open them.
+	## Returns {consumed, open, msg}; `open` is what the doors are about to be.
+	var v := _bus_for(pos)
+	if v == null:
+		return {"consumed": false, "open": false, "msg": ""}
+	if v.crashed:
+		return {"consumed": true, "open": true, "msg": "TriMet emergency door release"}
+	if v.cur_speed >= 0.15:
+		v.rig.stop_requested = true
+		return {"consumed": true, "open": false, "msg": "Stop requested"}
+	if v.bus_dwell > 0.05:
+		if _bus_door_at(v.body.transform.affine_inverse() * pos) >= 0:
+			return {"consumed": true, "open": true, "msg": "Step clear of the doors"}
+		v.bus_dwell = 0.05        # runs out on the driver's next look, which also starts the merge
+		return {"consumed": true, "open": false, "msg": "TriMet doors closing"}
+	_open_bus(v, BUS_HOLD_S)
+	return {"consumed": true, "open": true, "msg": "TriMet doors opening"}
+
+
+func get_bus_prompt(pos: Vector3) -> Dictionary:
+	var v := _bus_for(pos)
+	if v == null or v.crashed:
+		return {"found": false, "prompt": ""}
+	if v.cur_speed >= 0.15:
+		if v.rig.stop_requested:
+			return {"found": true, "prompt": "STOP REQUESTED"}
+		return {"found": true, "prompt": "[E] PULL STOP CORD" if v == get_bus_at(pos) else "[E] HAIL TRIMET BUS"}
+	return {"found": true, "prompt": "[E] CLOSE BUS DOORS" if v.bus_dwell > 0.05 else "[E] OPEN BUS DOORS"}
+
+
+func _refresh_bus_prompt() -> void:
+	var who := _find_player()
+	_bus_prompt = str(get_bus_prompt(who.global_position)["prompt"]) if who != null else ""
+
+
+func _glide_ridden_bus() -> void:
+	## PlayerController draws the firefighter between two physics ticks. At 9 m/s a cabin drawn on the tick would shudder 15 cm
+	## around its rider, so the ridden bus is drawn the same way.
+	if _glide_bus != null and _glide_bus != _player_bus:
+		_settle_visuals(_glide_bus)
+	_glide_bus = _player_bus
+	if _glide_bus == null or _glide_bus.crashed or not is_instance_valid(_glide_bus.body):
+		return
+	var now := _glide_bus.body.transform
+	var then := _glide_bus.rig.prev_xf
+	if then.origin.distance_squared_to(now.origin) > 1.0:
+		then = now          # put somewhere else
+	var off := now.affine_inverse() * then.interpolate_with(now, Engine.get_physics_interpolation_fraction())
+	for n in _glide_bus.rig.visuals:
+		n.transform = off
+
+
+func _settle_visuals(v: AIVehicle) -> void:
+	for n in v.rig.visuals:
+		if is_instance_valid(n):
+			n.transform = Transform3D.IDENTITY
+
+
+func _process(_delta: float) -> void:
+	_glide_ridden_bus()
+	if _bus_prompt != "" and _find_player() != null and str(_player.get("context_prompt")) == "":
+		_player.set("context_prompt", _bus_prompt)
+
+
+func get_bus_at(pos: Vector3) -> AIVehicle:
+	## The walk-in bus whose cabin contains `pos` (feet), or null.
+	for v in vehicles:
+		if v.rig != null and is_instance_valid(v.body) and _inside_bus_local(v.body.transform.affine_inverse() * pos):
+			return v
+	return null
+
+
+func is_pos_inside_bus(pos: Vector3) -> bool:
+	return get_bus_at(pos) != null
+
+
+func get_bus_carry_delta(pos: Vector3) -> Vector3:
+	## How far the bus under `pos` moved that spot in the last physics tick. For things that are not physics bodies: a
+	## CharacterBody3D standing on the floor is carried already, and adding this would move it twice.
+	var v := get_bus_at(pos)
+	if v == null:
+		return Vector3.ZERO
+	return v.body.transform * (v.rig.prev_xf.affine_inverse() * pos) - pos
 
 
 # --- Crashes (driven by VehicleCrashPhysics) --------------------------------------------------------------------
@@ -1777,6 +2230,8 @@ func find_vehicle(body: Object) -> AIVehicle:
 
 func mark_crashed(v: AIVehicle) -> void:
 	v.crashed = true
+	if v.rig != null:
+		_settle_visuals(v)       # the crumple solver measures the parts where they stand
 	v.yield_t = 0.0
 	v.braking = false
 	v.bus_dwell = 0.0
@@ -1818,6 +2273,7 @@ func recover_vehicle(v: AIVehicle, avoid: Vector3 = Vector3.INF) -> void:
 	v.stop_sign_dwell = 0.0
 	v.tail_state = -1
 	v.head_state = -1
+	_shut_bus_now(v)
 	_place_vehicle(v, 0.0)
 	_refresh_kinematics()
 

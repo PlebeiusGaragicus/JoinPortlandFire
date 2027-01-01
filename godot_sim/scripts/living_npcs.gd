@@ -2825,6 +2825,8 @@ func get_nearest_interactable_npc(player_pos: Vector3, max_dist: float = 3.3) ->
 	for n in npcs:
 		if n.ride == Ride.ABOARD or n.ride == Ride.BOARD or n.ride == Ride.ALIGHT:
 			continue
+		if n.pivot == null or not is_instance_valid(n.pivot) or not n.pivot.visible:
+			continue
 		if n.body == null or not is_instance_valid(n.body):
 			continue
 		var p := n.body.global_position if n.body.is_inside_tree() else n.body.position
@@ -2936,6 +2938,8 @@ func alert_npcs_near_emergency(center: Vector3, radius: float = 48.0, evacuate_r
 	var bubbled := 0
 	for n in npcs:
 		if n.ride == Ride.ABOARD or n.ride == Ride.BOARD or n.ride == Ride.ALIGHT:
+			continue
+		if n.pivot == null or not is_instance_valid(n.pivot) or not n.pivot.visible:
 			continue
 		if n.body == null or not is_instance_valid(n.body):
 			continue

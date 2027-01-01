@@ -1219,6 +1219,19 @@ func _clip_segment_to_circle(a: Vector2, b: Vector2, r: float) -> PackedVector2A
 	return PackedVector2Array([a + d * lo, a + d * hi])
 
 
+## The parts of a polygon inside a disc of radius r around the origin. Every piece is safe to draw: slivers that
+## canvas_item_add_polygon could not triangulate are dropped.
+func _clip_polygon_to_disc(poly: PackedVector2Array, r: float) -> Array[PackedVector2Array]:
+	var disc := PackedVector2Array()
+	for i in range(24):
+		disc.append(Vector2.from_angle(TAU * float(i) / 24.0) * r)
+	var out: Array[PackedVector2Array] = []
+	for p: PackedVector2Array in Geometry2D.intersect_polygons(poly, disc):
+		if p.size() >= 3 and Geometry2D.triangulate_polygon(p).size() >= 3:
+			out.append(p)
+	return out
+
+
 func _draw_clipped_polyline(c: Control, center: Vector2, pts: PackedVector2Array, cos_h: float, sin_h: float, px_per_m: float, col: Color, width: float, clip_r: float) -> void:
 	if pts.size() < 2:
 		return
@@ -1253,20 +1266,11 @@ func _draw_radar_canvas(c: Control) -> void:
 	for pz: Rect2 in PARK_ZONES:
 		if not pz.intersects(query_rect):
 			continue
-		var corners := [
-			Vector2(pz.position.x, pz.position.y),
-			Vector2(pz.end.x, pz.position.y),
-			Vector2(pz.end.x, pz.end.y),
-			Vector2(pz.position.x, pz.end.y),
-		]
-		var poly := PackedVector2Array()
-		for pt: Vector2 in corners:
-			var lp := _world_to_radar(pt.x, pt.y, cos_h, sin_h, px_per_m)
-			if lp.length() > disc_r - 1.0:
-				lp = lp.normalized() * (disc_r - 1.0)
-			poly.append(center + lp)
-		if poly.size() >= 3:
-			c.draw_colored_polygon(poly, Color(0.09, 0.25, 0.16, 0.42))
+		var park := PackedVector2Array()
+		for pt: Vector2 in [pz.position, Vector2(pz.end.x, pz.position.y), pz.end, Vector2(pz.position.x, pz.end.y)]:
+			park.append(_world_to_radar(pt.x, pt.y, cos_h, sin_h, px_per_m))
+		for piece: PackedVector2Array in _clip_polygon_to_disc(park, disc_r - 1.0):
+			c.draw_colored_polygon(Transform2D(0.0, center) * piece, Color(0.09, 0.25, 0.16, 0.42))
 
 	# Range rings (1/3 & 2/3 zoom) + subtle crosshairs
 	c.draw_arc(center, disc_r * 0.333, 0.0, TAU, 48, Color(0.45, 0.65, 0.85, 0.12), 1.0, true)

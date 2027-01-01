@@ -101,6 +101,9 @@ const PAD_LOOK_RELEASE := 45.0
 const STEP_MAX := 0.34                  ## Tallest curb, porch or stair riser taken without jumping
 const STEP_DECAY := 16.0                ## How fast the visual offset left by a step fades (1/s)
 const STEP_LAG_MAX := 0.45
+const REST_SPEED := 0.05                ## m/s. Slower than this without input is standing still
+const REST_SLACK := 0.004               ## Solver noise up to this far from the resting spot is discarded
+const VOID_DEPTH := 0.10                ## This far under the DEM the feet are checked for solid ground
 const COYOTE_TIME := 0.12
 const JUMP_BUFFER := 0.10
 const DRIVE_GAP := 0.40                 ## Moves from outside further apart than this are not a walk
@@ -237,6 +240,9 @@ var _step_nudge_prev: Vector3 = Vector3.ZERO
 var _step_roll_t: float = 0.0           # Still rolling over the edge of the last step
 var _step_down_t: float = 0.0           # Dropping off a curb, not falling
 var _step_col: KinematicCollision3D = KinematicCollision3D.new()
+var _wants_move: bool = false
+var _resting: bool = false
+var _rest_pos: Vector3 = Vector3.ZERO
 var _coyote_t: float = 0.0
 var _air_t: float = 0.0
 var _jump_buf_t: float = 0.0
@@ -1651,6 +1657,8 @@ func _physics_process(delta: float) -> void:
 	_step_nudge_prev = _step_nudge
 	_step_smooth_y *= exp(-STEP_DECAY * delta)
 	_step_nudge *= exp(-STEP_DECAY * delta)
+	if absf(_step_smooth_y) < 0.0005:
+		_step_smooth_y = 0.0
 	_victim_w = move_toward(_victim_w, 1.0 if is_carrying_victim else 0.0, delta / 0.35)
 	_move(delta)
 	_pos_cur = global_position
@@ -1680,6 +1688,10 @@ func _landing_soon() -> bool:
 func _slide_with_steps(delta: float) -> void:
 	var was_floor := is_on_floor()
 	var from := global_position
+	if was_floor and not _wants_move and velocity.y <= 0.0 and Vector2(velocity.x, velocity.z).length() < REST_SPEED:
+		_stand_still(from)
+		return
+	_resting = false
 	if velocity.y <= 0.0 and (was_floor or _coyote_t > 0.0) and _try_step_up(delta):
 		_step_roll_t = 0.12
 	move_and_slide()
@@ -1703,7 +1715,49 @@ func _slide_with_steps(delta: float) -> void:
 	_step_down_t = maxf(0.0, _step_down_t - delta)
 
 
+## Standing: no steps to look for, no drift down the slope. The floor is still probed every tick, so a deck or vehicle that
+## moves away is noticed, but the millimetres by which the solver lands beside the last spot are not passed on.
+func _stand_still(from: Vector3) -> void:
+	velocity.x = 0.0
+	velocity.z = 0.0
+	if not _resting or _rest_pos.distance_to(from) > REST_SLACK:
+		_rest_pos = from
+	_resting = true
+	_step_roll_t = 0.0
+	_step_down_t = 0.0
+	move_and_slide()
+	var moving_floor := get_platform_velocity().length_squared() > 0.0001
+	if not moving_floor and is_on_floor() and global_position.distance_to(_rest_pos) <= REST_SLACK:
+		global_position = _rest_pos
+	else:
+		_rest_pos = global_position
+
+
+## Catches a body that slipped through a seam in the ground. The DEM alone cannot tell: the collider, a floor slab or a
+## cellar may well lie deeper than its interpolated height, and lifting someone off solid ground drops them right back.
+func _rescue_from_void() -> void:
+	if world_data == null:
+		return
+	var dem_y := world_data.sample_height(global_position.x, global_position.z)
+	if global_position.y >= dem_y - VOID_DEPTH:
+		return
+	var at := Vector3(global_position.x, dem_y + 1.0, global_position.z)
+	var ground := _ray(at, Vector3(at.x, global_position.y - STEP_MAX, at.z), 1)
+	var goal := dem_y + 0.05
+	if not ground.is_empty():
+		goal = (ground["position"] as Vector3).y + safe_margin
+		if goal - global_position.y < VOID_DEPTH:
+			return                                                # Standing on it, or about to land on it
+	elif is_on_floor():
+		return
+	_soften_step(goal - global_position.y)
+	global_position.y = goal
+	velocity.y = maxf(0.0, velocity.y)
+
+
 func _soften_step(dy: float) -> void:
+	if absf(dy) < REST_SLACK:
+		return
 	_step_smooth_y = clampf(_step_smooth_y - dy, -STEP_LAG_MAX, STEP_LAG_MAX)
 
 
@@ -1780,12 +1834,9 @@ func _move(delta: float) -> void:
 			velocity.y -= gravity_acc * delta
 		else:
 			velocity.y = -0.25
+		_wants_move = false
 		_slide_with_steps(delta)
-		if world_data:
-			var dem_y_b := world_data.sample_height(global_position.x, global_position.z)
-			if global_position.y < dem_y_b - 0.10:
-				global_position.y = dem_y_b + 0.05
-				velocity.y = maxf(0.0, velocity.y)
+		_rescue_from_void()
 		return
 
 	# SUPERMAN DOUBLE-JUMP DETECTION (Space or Gamepad A pressed twice within 0.42s, or mid-air!)
@@ -1857,6 +1908,7 @@ func _move(delta: float) -> void:
 	var dir := yaw_basis.x * ix + yaw_basis.z * iz
 	dir.y = 0.0
 	if dir.length() > 1.0: dir = dir.normalized()
+	_wants_move = dir.length() > 0.02
 	_sprinting = sprint and not (is_aiming or is_spraying_hose or is_crouching or is_carrying_victim) and dir.length() > 0.1
 	var spd_w := sprint_speed if _sprinting else walk_speed
 	if is_crouching: spd_w = crouch_speed
@@ -1912,10 +1964,4 @@ func _move(delta: float) -> void:
 			var gain := maxf(0.0, push_v.dot(n) - rb.linear_velocity.dot(n))
 			rb.apply_impulse(n * gain * minf(rb.mass, 35.0) * 0.35, col.get_position() - rb.global_position)
 
-	# Smooth DEM ground safety guard (HeightMapShape3D handles solid hills; this catches seams!)
-	if world_data:
-		var dem_y := world_data.sample_height(global_position.x, global_position.z)
-		if global_position.y < dem_y - 0.10:
-			_soften_step(dem_y + 0.05 - global_position.y)
-			global_position.y = dem_y + 0.05
-			velocity.y = maxf(0.0, velocity.y)
+	_rescue_from_void()
