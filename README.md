@@ -1,45 +1,69 @@
-# Portland Fire Station 9 & FMA 09 — 3D Digital Twin & Real-Time Firefighter Training Simulator
+# Portland Fire Station 9 & FMA 09 — 3D Digital Twin & Firefighting Simulator
 
-Real-world 3D architectural model & native **Godot 4.8 (Apple Silicon Metal Forward+)** firefighter familiarization simulator for **Portland Fire & Rescue Station 9** (`1706 SE Cesar E Chavez Blvd, Portland, OR 97214`) and **Fire Management Area 09 (FMA 09)**.
+Real-world 1:1 3D architectural digital twin & native **Godot 4.8 (Apple Silicon Metal 4.0 Forward+ + Jolt Physics)** third-person firefighting, apparatus driving, and emergency operations simulator for **Portland Fire & Rescue Station 9** (`1706 SE Cesar E Chavez Blvd, Portland, OR 97214`) and **Fire Management Area 09 (FMA 09)** — spanning **4 km × 4 km** of Southeast Portland from Buckman and Hawthorne to Belmont, Division, Laurelhurst Park, and Mt. Tabor.
 
-Built from official City of Portland public GIS data (PortlandMaps), USGS 3DEP Bare-Earth LiDAR DEM, OpenStreetMap, Poly Haven CC0 4K HDRI skies & PBR texture packs, and CC0 realistic 3D models.
+Built from official City of Portland GIS (`PortlandMaps` & `PBOT_Assets`), USGS 3DEP Bare-Earth LiDAR DEM, OpenStreetMap, live Portland weather telemetry, local Street View architectural rectification, and bespoke Blender 5.3 PBR assets.
 
-## Quick Launch (macOS)
+<p align="center">
+  <img src="docs/media/showcase/station9_fma09_highlights_360p.gif" alt="Portland Fire Station 9 & FMA 09 Simulator Tour" width="760"/>
+</p>
+
+## Visual Showcase (480p Captures — Live Metal 4.0 Forward+)
+
+| Third-Person Firefighter & Engine 9 Compartments | Pulling Ceiling & Concealed Attic Fire Extension |
+| :---: | :---: |
+| ![3P Firefighter & Engine 9](docs/media/showcase/01_hero_3p_firefighter_engine9.jpg) | ![Pulling Ceiling Attic Fire](docs/media/showcase/02_pulling_ceiling_attic_fire.jpg) |
+
+| Active Structure Fire & Hoseline Knockdown | Engine 9 Cab — Animated Gauges, Mirrors & Live BOEC MDT |
+| :---: | :---: |
+| ![Hoseline Knockdown](docs/media/showcase/03_hoseline_fire_knockdown.jpg) | ![Engine 9 Cab & Live MDC](docs/media/showcase/04_engine9_cab_live_mdc.jpg) |
+
+| Cyberpunk Rain-Night SE Hawthorne Blvd & Skyline | Golden-Hour Laurelhurst Park Sun Shafts & PNW Trees |
+| :---: | :---: |
+| ![Night City Hawthorne](docs/media/showcase/08_night_city_hawthorne.jpg) | ![Laurelhurst Park Sun Shafts](docs/media/showcase/07_laurelhurst_sun_shafts.jpg) |
+
+| Station 9 Floor 2 Living Quarters (Dayroom & Kitchen) | Rain Dusk Wet Puddles, Steam Vents & Pump Panel |
+| :---: | :---: |
+| ![Station 9 Living Quarters](docs/media/showcase/05_station9_living_quarters.jpg) | ![Rain Dusk Wet Puddles](docs/media/showcase/06_rain_dusk_puddles_steam.jpg) |
+
+| Rigid-Body MVC Crash Deformation & Radiator Steam | Walk-In 2-Story Residential Interiors & Stairwell Cutouts |
+| :---: | :---: |
+| ![MVC Vehicle Crash](docs/media/showcase/09_mvc_crash_deformation.jpg) | ![Walk-In Residential Stairwell](docs/media/showcase/10_walkin_stairwell_interior.jpg) |
+
+<p align="center">
+  <img src="docs/media/showcase/11_aerial_4km_portland_fma09.jpg" alt="4 km x 4 km Portland FMA 09 Aerial View (56 FPS Aerial LOD 2)" width="760"/><br/>
+  <em>Full 4 km × 4 km FMA 09 Portland aerial view running at 56 FPS with altitude-adaptive God-mode LOD</em>
+</p>
+
+## Key Features
+- **AAA Third-Person Firefighting & Wall-Safe Camera:** Articulated PF&R firefighter with smooth locomotion, multi-probe wall-safe over-the-shoulder `SpringArm3D` camera, and physical tool interaction (Fire Axe, Halligan, Pike Pole, New York Roof Hook, Hydrant Wrench, 1.75" & 3"/5" Hoselines).
+- **Interactive Engine 9 Apparatus:** Sit-in cab with live 2× MSAA West-Coast mirrors, overhead backup camera, live BOEC MDT CAD screen, 6 interactive roll-up compartments, crosslay & rear hose beds, exterior pump panel (`0–250 PSI`), Opticom traffic-signal preemption, Federal Q2B siren & Grover air horn, and real diesel drivetrain audio.
+- **Destructible Building Mass & Dynamic Fire Spread:** Pull drywall ceilings to expose charred attic joists, breach interior walls, force locked doors, shatter windows, fight spreading structure & concealed attic fires with volumetric flames/smoke, and experience rigid-body MVC & vehicle-into-building crash deformation.
+- **244+ Walk-In Portland Interiors & Living Neighborhoods:** Walk smoothly through aligned entryways and real Floor 2/3 stairwell cutouts across Craftsman homes, Station 9's living wing, and verified SE Hawthorne / Belmont / Division shops (Bagdad Theater, Powell's, Horse Brass Pub, Movie Madness, Salt & Straw, Pine State Biscuits).
+- **Living City & Real PBOT Traffic:** 83+ solid AI vehicles (TriMet Line 14/15/75 buses boarding real passengers at stops, Subarus, Priuses, Rivians, PPB Interceptors, Battalion Chief C4, AMR Ambulances), 149+ articulated pedestrians, dog-walkers, cyclists, stray cats, ground crows, 23 live PBOT signalized intersections, and 3,534+ neighborhood props.
+- **Hollywood PNW Atmosphere & Live Portland Weather:** Real-time hourly Portland weather & celestial sun/moon sync, volumetric rain + windshield wiper clearing shader, Laurelhurst Park (Firwood Lake, ferns, rhodies, sun shafts) & Mt. Tabor volcanic reservoirs (#5 & #6), cyberpunk rain-night streetlamp cones & wet neon bounce pools, plus a Godot 4.8 Metal **3D Gaussian Splatting (`.ply`/`.splat`)** drop-in slot system for iPhone room/building scans.
+- **Apple Silicon Metal 4.0 Optimization:** Hardware-compressed ASTC/BC7 textures (`1.72 GB VRAM`), 3-tier 70m PNW tree LOD, altitude-adaptive aerial God-mode LOD (`56 FPS` over 4 km), and Jolt Physics spatial collision streaming (`9/9` collision self-test).
+
+## Quick Launch (macOS Apple Silicon)
 Double-click `Launch_Station9_Simulator.command` or run:
 ```bash
-/opt/homebrew/bin/godot --path ./godot_sim
+/Applications/Godot.app/Contents/MacOS/Godot --path ./godot_sim
 ```
 
-## Key Controls (Keyboard + Bluetooth Gamepad)
-- **Walk / Sprint / Jump:** `WASD` + `Shift` + `Space` (Gamepad: Left Stick + `RT` + `A`)
-- **Superman Double-Jump Flight:** Double-tap `Space` (or `A` on Gamepad, or `Tab`/`RB`) — fly freely across all of FMA 09; `Shift`/`RT` for Mach boost, scroll wheel adjusts flight speed (`8–300 m/s`), double-tap `Space`/`A` again to land cleanly on any street or rooftop!
-- **Drive Engine 9:** `F` (Gamepad `Y`) — sit-in driver's seat with live 2× MSAA West-Coast side mirrors, overhead backup camera, BOEC MDT CAD, strobes (`L`), siren (`H`), headlights (`K`), Bay 1 door (`G`), instant clear-road reset (`R`).
-- **Views & Quick Jump:** `V` (Gamepad `LB`) toggles 1st/3rd person; `1–6` quick-jump across Station 9, Engine 9 Cab, 1912 Belmont Firehouse, Laurelhurst, Mt. Tabor & Providence Hospital; `U` toggles the Time-of-Day, Weather & GIS control drawer.
+## Core Controls (Keyboard + Gamepad)
+| Action | Control |
+|---|---|
+| Walk / Sprint / Crouch / Jump | `WASD` + `Shift` + `C` + `Space` |
+| Superman Double-Jump Flight | Double-tap `Space` (or `Tab`) — scroll adjusts flight speed (`8–300 m/s`) |
+| Drive / Exit Engine 9 | `F` |
+| Interact (Tools, Compartments, Doors, Hydrants, NPCs) | `E` (Roll-up / Bay doors: `G`) |
+| Use Equipped Tool / Spray Hoseline | `Left Click` (Drop / Stow: `Q`) |
+| 1st / 3rd Person View | `V` |
+| Emergency Systems | Strobes `L` · Siren `H` · Headlights `K` · Wipers `W/Auto` |
+| BOEC Dispatch / MVC Crash / Tactical Minimap | Dispatch `N` · MVC `X` · Minimap `M` · Dev Drawer `U` · Reset `R` |
 
-## V6 Highlights
-- **Procedural Spatial Audio Engine (`SimAudioManager` + `SirenAudioSynthesizer`):** RPM-responsive Cummins diesel rumble, turbo spool, Allison automatic shift curve, pneumatic air-brake release hiss, OSHA reverse alarm, 4-mode PF&R siren (`Wail`/`Yelp`/`Phaser`) + Grover brass air horn, material-aware footsteps, Bay 1 door motor rumble, Motorola Quick-Call II BOEC Station 9 dispatch tones, PNW rain/thunder, and Superman flight wind rush.
-- **1:1 Official PortlandMaps PBOT Road Markings & Streetscape:** Built directly from City of Portland `PBOT_Assets` & `Transportation` GIS (`1,577` surveyed lane/crosswalk/stop-bar lines, `38` green bike boxes & red Rose Lane bus-only lanes, `428` turn arrows & bike sharrows, `3,396` concrete curbs, `285` improved street corners, `39` concrete islands, `45` landscaped bioswales, `848` cobra-head LED streetlights, `190` STOP signs, `177` green street-name signs, `152` blue staple bike racks, `47` TriMet bus stop poles, and `330` NW Natural gas meters with yellow quarter-turn shutoff valves).
-- **PBR Ground & Architecturally Rich Buildings:** Custom world-space `terrain_pbr_detail.gdshader` (lush PNW grass, dark damp Oregon dirt/mulch, and pebbled concrete driveways with dynamic rain wetness) + 1,228 3D grass tufts + horizontal Craftsman clapboard lap siding, white 3D window frames/mullions, concrete stem-wall foundations, front porches, and a per-building 1:1 street-level override pipeline (`scripts/street_level_pipeline.py` + `data/building_overrides/`).
-- **Rendering, Physics & Flight:** Metal 4.0 Forward+, Apple Silicon MetalFX Spatial + 2× MSAA + SMAA + 8× Aniso, 2× MSAA live West-Coast side mirrors, live windshield wipers & digital dash readout, native Jolt Physics + 4 km DEM `HeightMapShape3D` + spatial 72m `CollisionStreamer`, and Superman double-jump flight (`2× Space` / `2× A`).
-
-## Full Reproducible Data & Asset Pipeline
-1. Pull official PortlandMaps GIS, USGS 3DEP DEM, Urban Forestry trees, water mains, PBOT sidewalks/streetlights & CC0 PBR/3D assets:
-   ```bash
-   python3 scripts/fetch_gis_data.py
-   python3 scripts/fetch_gis_extra.py
-   python3 scripts/fetch_gis_training.py
-   python3 scripts/compute_response_analytics.py
-   python3 scripts/fetch_aaa_assets.py
-   python3 scripts/fetch_mint_catalog.py
-   python3 scripts/download_aaa_models.py
-   ```
-2. Build Blender master scene & export V4 PBR world + normalized CC0 assets + GPU MultiMesh GPS tables:
-   ```bash
-   /Applications/Blender.app/Contents/MacOS/Blender --background --python scripts/build_fma9_scene.py
-   /Applications/Blender.app/Contents/MacOS/Blender --background --python scripts/prepare_aaa_assets.py
-   /Applications/Blender.app/Contents/MacOS/Blender --background --python scripts/build_v4_pbr_world.py
-   ```
-3. Launch Godot 4.8 simulator:
-   ```bash
-   /opt/homebrew/bin/godot --path ./godot_sim
-   ```
+## Reproducible Pipeline
+1. **GIS, LiDAR DEM & PBOT Streetscape:** `scripts/fetch_gis_data.py`, `scripts/fetch_gis_extra.py`, `scripts/fetch_gis_training.py`, `scripts/build_v6_pbot_roads_and_streetscape.py`
+2. **Blender 5.3 Master World & PBR Assets:** `scripts/build_fma9_scene.py`, `scripts/build_v4_pbr_world.py`, `scripts/build_v10_*.py`, `scripts/v10_facade_atlas_packer.py`
+3. **Texture Compression & Headless Import:** `python3 scripts/optimize_v10_texture_imports.py && Godot --headless --path godot_sim --import --quit`
+4. **Compact 480p Showcase Media Packer:** `python3 scripts/pack_github_media.py img|gif|mp4 ...`
