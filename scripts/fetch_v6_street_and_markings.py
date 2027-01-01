@@ -23,9 +23,9 @@ def http_get_json(url: str, timeout: int = 35):
         return json.loads(r.read().decode("utf-8", errors="replace"))
 
 
-def pull_layer(svc: str, lid: int, out_name: str, bbox_str: str, max_recs: int = 6000):
+def pull_layer(svc: str, lid: int, out_name: str, bbox_str: str, max_recs: int = 6000, force: bool = False):
     out_p = DATA_DIR / out_name
-    if out_p.exists() and out_p.stat().st_size > 1500:
+    if (not force) and out_p.exists() and out_p.stat().st_size > 1500:
         cnt = len(json.loads(out_p.read_text()).get("features", []))
         print(f"  [cached] {out_name:30s} ({cnt} features)", flush=True)
         return cnt
@@ -85,17 +85,19 @@ def main():
 
     (DATA_DIR / "pbot_layers_catalog.json").write_text(json.dumps(discovered, indent=2))
 
-    # Auto-match & pull the highest-value driving simulator layers!
+    # Auto-match & pull the highest-value driving simulator layers across the FULL 4km x 4km FMA 09!
+    import sys
+    force_fma = "--expand-fma" in sys.argv
     wanted = [
-        ("PBOT_Assets",          ["line marking", "pavement line", "striping", "line_marking"], "pbot_line_markings.geojson", core_bbox, 8000),
-        ("PBOT_Assets",          ["word", "symbol", "pavement mark"],                           "pbot_symbols.geojson",       core_bbox, 5000),
-        ("PBOT_Assets",          ["crosswalk"],                                                 "pbot_crosswalks.geojson",    core_bbox, 3000),
+        ("PBOT_Assets",          ["line marking", "pavement line", "striping", "line_marking"], "pbot_line_markings.geojson", fma_bbox, 28000),
+        ("PBOT_Assets",          ["word", "symbol", "pavement mark"],                           "pbot_symbols.geojson",       fma_bbox, 14000),
+        ("PBOT_Assets",          ["crosswalk"],                                                 "pbot_crosswalks.geojson",    fma_bbox,  9000),
         ("PBOT_Assets",          ["curb"],                                                      "pbot_curbs.geojson",         core_bbox, 6000),
-        ("PBOT_Assets",          ["sign"],                                                      "pbot_signs.geojson",         core_bbox, 4000),
+        ("PBOT_Assets",          ["sign"],                                                      "pbot_signs.geojson",         fma_bbox, 14000),
         ("PBOT_Sidewalk_Layers", ["curb"],                                                      "pbot_curbs_sw.geojson",      core_bbox, 6000),
         ("Transportation",       ["bicycle", "bike"],                                           "pbot_bikeways.geojson",      fma_bbox,  4000),
         ("PBOT_Planning",        ["bicycle", "bike"],                                           "pbot_bikeways_plan.geojson", fma_bbox,  4000),
-        ("PBOT_Planning",        ["crosswalk", "crossing"],                                     "pbot_crossings.geojson",     core_bbox, 3000),
+        ("PBOT_Planning",        ["crosswalk", "crossing"],                                     "pbot_crossings.geojson",     fma_bbox,  6000),
     ]
     print("\n=== 2. Downloading Matched Official PBOT Layers ===", flush=True)
     pulled_files = set()
@@ -107,7 +109,8 @@ def main():
             if "ramp" in ln or "hazard" in ln or "gap" in ln or "planned" in ln or "recommended" in ln or "pole" in ln:
                 continue
             if any(kw in ln for kw in kws):
-                cnt = pull_layer(svc, lid, out_name, bbox, limit)
+                do_force = force_fma and (bbox == fma_bbox) and out_name in ("pbot_line_markings.geojson", "pbot_symbols.geojson", "pbot_crosswalks.geojson", "pbot_signs.geojson", "pbot_crossings.geojson")
+                cnt = pull_layer(svc, lid, out_name, bbox, limit, force=do_force)
                 if cnt > 0:
                     pulled_files.add(out_name)
                     break

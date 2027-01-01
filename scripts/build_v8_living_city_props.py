@@ -4,6 +4,11 @@ V8 LIVING CITY PROPS — 16 Portland neighborhood props + collision-clean placem
 ------------------------------------------------------------------------------------------------------
 Run:
   /Applications/Blender.app/Contents/MacOS/Blender --background --python scripts/build_v8_living_city_props.py
+  (GLBs that already exist are kept untouched; append  -- --rebuild-glbs  to re-export all 16.)
+
+Placement runs in two stages. The HERO stage dresses the blocks around Station 9, Hawthorne, Belmont & Laurelhurst
+Park with a fixed random seed, so its records never move. The CITY stage then adds props out to CITY_R (1,650 m)
+across all of FMA 09 under exactly the same clearance rules, using its own seed.
 
 Outputs:
   godot_sim/assets_v4/<prop>.glb          16 single-mesh props, 60-350 tris, real meters, min_z = 0.000.
@@ -818,6 +823,7 @@ ROAD_CLEAR = 0.55
 APRON = (-44.0, -13.5, -17.0, 14.0)
 HERO_PAD = (-46.0, -26.0, 18.5, 26.0)
 CORE_R = 420.0
+CITY_R = 1650.0
 CELL = 20.0
 
 
@@ -855,7 +861,7 @@ class Building:
         a = sum(ring[i][0] * ring[(i + 1) % len(ring)][1] - ring[(i + 1) % len(ring)][0] * ring[i][1] for i in range(len(ring))) / 2
         self.ring = ring if a > 0 else ring[::-1]; self.area = abs(a); self.use = use or ""
         self.c, self.u, self.v, self.hu, self.hv, self.bi = compute_obb(self.ring)
-        self.r = math.hypot(self.hu, self.hv); self.stoop = None
+        self.r = math.hypot(self.hu, self.hv); self.stoop = None; self.trio = self.yard = False
         self.zg = sum(dem(x, y) for x, y in self.ring) / len(self.ring)
         # Front entry stoop the V6 building exporter adds on the longest wall
         (x0, y0), (x1, y1) = self.ring[self.bi], self.ring[(self.bi + 1) % len(self.ring)]; L = math.hypot(x1 - x0, y1 - y0)
@@ -983,21 +989,36 @@ class World:
                         if n in self.nodes: node_names[n][nm] = max(w, node_names[n].get(nm, 0))
             elif t.get("leisure") == "park": self.parks[t.get("name")] = [P]
             elif t.get("leisure") in ("pitch", "playground", "garden", "swimming_pool") or t.get("natural") == "water": self.keepout.append(P)
+        self.named_grid = defaultdict(list)     # 40 m cell -> named segments within 60 m
+        for nm, segs in self.named.items():
+            for a, b, w in segs:
+                for i in range(int((min(a[0], b[0]) - 60) // 40), int((max(a[0], b[0]) + 60) // 40) + 1):
+                    for k in range(int((min(a[1], b[1]) - 60) // 40), int((max(a[1], b[1]) + 60) // 40) + 1): self.named_grid[(i, k)].append((a, b, w, nm))
         # Every node shared by two differently named streets
         self.inters = [(self.nodes[n], d) for n, d in node_names.items() if len(d) >= 2]
 
     def _buildings(self):
-        self.blds, self.bgrid = [], defaultdict(list)
+        """Index the hero-stage buildings now and park the rest for add_city_buildings(), so hero records never move."""
+        self.blds, self.bgrid, self.later = [], defaultdict(list), []
         zones = ((0, 0, 760), (-180, 1085, 420), (1800, 150, 620))
         for f in json.loads((DATA_DIR / "buildings.geojson").read_text())["features"]:
             g = f["geometry"]
             for poly in ([g["coordinates"]] if g["type"] == "Polygon" else g["coordinates"]):
                 ring = clean_ring_xy([self.proj.ll_to_xy(c[0], c[1]) for c in poly[0]], min_edge=0.28)
-                if len(ring) < 3 or not any(math.hypot(ring[0][0] - x, ring[0][1] - y) < r for x, y, r in zones): continue
-                b = Building(ring, f["properties"].get("BLDG_USE"), self.dem.sample); self.blds.append(b)
-                xs, ys = [p[0] for p in ring], [p[1] for p in ring]
-                for i in range(int((min(xs) - 6) // CELL), int((max(xs) + 6) // CELL) + 1):
-                    for k in range(int((min(ys) - 6) // CELL), int((max(ys) + 6) // CELL) + 1): self.bgrid[(i, k)].append(b)
+                if len(ring) < 3: continue
+                use = f["properties"].get("BLDG_USE")
+                if any(math.hypot(ring[0][0] - x, ring[0][1] - y) < r for x, y, r in zones): self._index(ring, use)
+                elif math.hypot(*ring[0]) < CITY_R + 120: self.later.append((ring, use))
+
+    def _index(self, ring, use):
+        b = Building(ring, use, self.dem.sample); self.blds.append(b)
+        xs, ys = [p[0] for p in ring], [p[1] for p in ring]
+        for i in range(int((min(xs) - 6) // CELL), int((max(xs) + 6) // CELL) + 1):
+            for k in range(int((min(ys) - 6) // CELL), int((max(ys) + 6) // CELL) + 1): self.bgrid[(i, k)].append(b)
+
+    def add_city_buildings(self):
+        for ring, use in self.later: self._index(ring, use)
+        self.later = []; print(f"  {len(self.blds)} buildings indexed out to {CITY_R:.0f} m")
 
     def _obst(self, x, y, r): self.obst[(int(x // CELL), int(y // CELL))].append((x, y, r))
 
@@ -1077,6 +1098,14 @@ class World:
                 if best is None or d < best[0]: best = (d, (a, b, w), nm)
         return best
 
+    def close_street(self, x, y):
+        """Grid-backed nearest_street for the city stage: exact up to 60 m, None beyond."""
+        best = None
+        for a, b, hw, nm in self.named_grid.get((int(x // 40), int(y // 40)), ()):
+            d = seg_dist(x, y, *a, *b)
+            if d <= 60 and (best is None or d < best[0]): best = (d, (a, b, hw), nm)
+        return best
+
 
 # =============================================================================
 # 5. PLACEMENT PASSES
@@ -1109,20 +1138,25 @@ def corner_spots(w, I, names):
     return out
 
 
+def can_at_stop(w, x, y, seg):
+    """City trash can on the verge beside a bus stop, as close to the pole as the clearances allow."""
+    (a, b, hw) = seg
+    L = math.hypot(b[0] - a[0], b[1] - a[1]); dx, dy = (b[0] - a[0]) / L, (b[1] - a[1]) / L
+    s0 = (x - a[0]) * dx + (y - a[1]) * dy; side = 1 if (x - a[0]) * -dy + (y - a[1]) * dx > 0 else -1
+    for ds in (2.2, -2.2, 3.2, -3.2, 4.5, -4.5, 6, -6, 8, -8, 11, -11, 14, -14):
+        for off in (1.06, 1.0, 3.6):
+            px, py, o, _ = w.verge(seg, (s0 + ds) / L, side, off)
+            if w.put("trash_can_city", px, py, yaw_of(*o), max_spread=0.13): return True
+    return False
+
+
 def place_transit_and_corners(w):
     rng = w.rng; stops = 0; missed = []
     for f in json.loads((DATA_DIR / "trimet_stops.geojson").read_text())["features"]:
         x, y = w.proj.ll_to_xy(*f["geometry"]["coordinates"])
         if math.hypot(x, y) > 700: continue
         loc = f["properties"]["LOCATION"]; key = "Hawthorne" if loc.startswith("SE Hawthorne") else ("Belmont" if loc.startswith("SE Belmont") else ("Ch" if "Chavez" in loc.split("&")[0] else None))
-        _, seg, _ = w.nearest_street(x, y, (key,) if key else None); (a, b, hw) = seg
-        L = math.hypot(b[0] - a[0], b[1] - a[1]); dx, dy = (b[0] - a[0]) / L, (b[1] - a[1]) / L
-        s0 = (x - a[0]) * dx + (y - a[1]) * dy; side = 1 if (x - a[0]) * -dy + (y - a[1]) * dx > 0 else -1; ok = False
-        for ds in (2.2, -2.2, 3.2, -3.2, 4.5, -4.5, 6, -6, 8, -8, 11, -11, 14, -14):
-            for off in (1.06, 1.0, 3.6):
-                px, py, o, _ = w.verge(seg, (s0 + ds) / L, side, off)
-                if w.put("trash_can_city", px, py, yaw_of(*o), max_spread=0.13): ok = True; break
-            if ok: break
+        ok = can_at_stop(w, x, y, w.nearest_street(x, y, (key,) if key else None)[1])
         if ok: stops += 1
         else: missed.append(loc)
     major, usps = 0, 0; seen = []
@@ -1168,9 +1202,9 @@ def place_libraries(w, n=18):
     k = n - len(w.out["little_free_library"]); assert spread(near, k) == k, "Laurelhurst libraries"
 
 
-def street_frame(w, b):
+def street_frame(w, b, hit=None):
     """Facade frame: outward street direction f, side s, half depth/width, street segment."""
-    hit = w.nearest_street(*b.c); d, seg, nm = hit; (ax, ay), (bx, by), _ = seg
+    hit = hit or w.nearest_street(*b.c); d, seg, nm = hit; (ax, ay), (bx, by), _ = seg
     L2 = (bx - ax) ** 2 + (by - ay) ** 2; t = max(0, min(1, ((b.c[0] - ax) * (bx - ax) + (b.c[1] - ay) * (by - ay)) / max(L2, 1e-9)))
     vx, vy = ax + t * (bx - ax) - b.c[0], ay + t * (by - ay) - b.c[1]
     best = max(((b.u[0] * k, b.u[1] * k, b.hu, b.hv) for k in (1, -1)), key=lambda q: q[0] * vx + q[1] * vy)
@@ -1179,14 +1213,9 @@ def street_frame(w, b):
     return (fx, fy), (-fy, fx), hf, hs, d, seg, t
 
 
-def place_homes(w, n_trio=120, n_yard=160):
-    rng = w.rng
-    homes = [b for b in w.blds if "Residential" in b.use and 60 <= b.area <= 330 and math.hypot(*b.c) < CORE_R
-             and not (HERO_PAD[0] < b.c[0] < HERO_PAD[2] and HERO_PAD[1] < b.c[1] < HERO_PAD[3])]
-    frames = {id(b): street_frame(w, b) for b in homes}
-    homes = [b for b in homes if frames[id(b)][4] < 34]           # street-facing houses only (drops rear garages/ADUs)
-    homes.sort(key=lambda b: math.hypot(*b.c) / 260 + rng.random())
-    trio_homes = yard_homes = 0; wet = ("bin_garbage_gray", "bin_recycle_blue", "bin_compost_green"); used = []
+def home_dressers(w, frames):
+    """(trio, yard) placement functions shared by the hero and city stages."""
+    rng = w.rng; wet = ("bin_garbage_gray", "bin_recycle_blue", "bin_compost_green")
     P = lambda b, f, s, a, c: (b.c[0] + f[0] * a + s[0] * c, b.c[1] + f[1] * a + s[1] * c)
 
     def trio(b):
@@ -1198,7 +1227,9 @@ def place_homes(w, n_trio=120, n_yard=160):
                     cc = [P(b, f, s, hf - back - 0.36 - i * 0.70, sd * (hs + gap + 0.36)) for i in range(3)]
                     if any(w.bdist(*c) > 1.7 for c in cc): continue      # must hug the wall, not float in a recess
                     if any(w.why_bad(n, *c, yaw, walks=True) for n, c in zip(wet, cc)): continue
-                    for n, c in zip(wet, cc): w.commit(n, *c, yaw + rng.uniform(-0.05, 0.05), scale=1.0)
+                    for n, c in zip(wet, cc):
+                        y2 = yaw + rng.uniform(-0.05, 0.05)           # hand-parked look, unless the turn tips a corner over a ledge
+                        w.commit(n, *c, yaw if w.why_bad(n, *c, y2, wall=0.02, walks=True, ignore=wet) else y2, scale=1.0)
                     return True
         return False
 
@@ -1240,10 +1271,20 @@ def place_homes(w, n_trio=120, n_yard=160):
                 else: continue
                 break
         return got
+    return trio, yard
 
+
+def place_homes(w, n_trio=120, n_yard=160):
+    rng = w.rng
+    homes = [b for b in w.blds if "Residential" in b.use and 60 <= b.area <= 330 and math.hypot(*b.c) < CORE_R
+             and not (HERO_PAD[0] < b.c[0] < HERO_PAD[2] and HERO_PAD[1] < b.c[1] < HERO_PAD[3])]
+    frames = {id(b): street_frame(w, b) for b in homes}
+    homes = [b for b in homes if frames[id(b)][4] < 34]           # street-facing houses only (drops rear garages/ADUs)
+    homes.sort(key=lambda b: math.hypot(*b.c) / 260 + rng.random())
+    trio_homes = yard_homes = 0; trio, yard = home_dressers(w, frames)
     for b in homes:
-        if trio_homes < n_trio and trio(b): trio_homes += 1; used.append(b)
-        if yard_homes < n_yard and yard(b): yard_homes += 1
+        if trio_homes < n_trio and trio(b): trio_homes += 1; b.trio = True
+        if yard_homes < n_yard and yard(b): yard_homes += 1; b.yard = True
         if trio_homes >= n_trio and yard_homes >= n_yard: break
     print(f"  homes: {trio_homes} roll-cart trios, {yard_homes} dressed yards (from {len(homes)} street-facing core houses)")
     assert trio_homes >= n_trio and yard_homes >= n_yard, "not enough clean core homes"
@@ -1279,42 +1320,48 @@ def in_park(w, name, x, y):
     return c
 
 
+def picnic_in(w, name, n, box, got, gap=13.0, max_walk=11.5):
+    rng = w.rng; target = len(got) + n; tries = 0
+    while len(got) < target and tries < 60000:
+        tries += 1; x, y = rng.uniform(*box[:2]), rng.uniform(*box[2:])
+        if not in_park(w, name, x, y) or any(math.hypot(x - a, y - b) < gap for a, b in got) or w.bdist(x, y) < 4: continue
+        wk = w.walks.clearance(x, y)
+        if not 1.6 < wk < max_walk or w.roads.clearance(x, y) < 5 or any(point_in_poly_xy(x, y, k) for k in w.keepout): continue
+        i, k = int(x // CELL), int(y // CELL)                          # grass clearing: 2.6 m from any trunk
+        if any(math.hypot(ox - x, oy - y) < 2.6 for a in (i - 1, i, i + 1) for b in (k - 1, k, k + 1) for ox, oy, _ in w.obst.get((a, b), ())): continue
+        if w.put("picnic_table_park", x, y, rng.uniform(-3.1, 3.1), walks=True, max_spread=0.12): got.append((x, y))
+    assert len(got) == target, f"{name}: only {len(got)} of {target} clean picnic spots"
+
+
 def place_picnic(w):
-    rng = w.rng
-    for name, n, box in (("Laurelhurst Park", 14, (-300, -60, 950, 1220)), ("Mount Tabor Park", 10, (1590, 2040, -330, 640))):
-        got = []; tries = 0
-        while len(got) < n and tries < 60000:
-            tries += 1; x, y = rng.uniform(*box[:2]), rng.uniform(*box[2:])
-            if not in_park(w, name, x, y) or any(math.hypot(x - a, y - b) < 13 for a, b in got) or w.bdist(x, y) < 4: continue
-            wk = w.walks.clearance(x, y)
-            if not 1.6 < wk < 11.5 or w.roads.clearance(x, y) < 5 or any(point_in_poly_xy(x, y, k) for k in w.keepout): continue
-            i, k = int(x // CELL), int(y // CELL)                          # grass clearing: 2.6 m from any trunk
-            if any(math.hypot(ox - x, oy - y) < 2.6 for a in (i - 1, i, i + 1) for b in (k - 1, k, k + 1) for ox, oy, _ in w.obst.get((a, b), ())): continue
-            if w.put("picnic_table_park", x, y, rng.uniform(-3.1, 3.1), walks=True, max_spread=0.12): got.append((x, y))
-        assert len(got) == n, f"{name}: only {len(got)} clean picnic spots"
+    for name, n, box in (("Laurelhurst Park", 14, (-300, -60, 950, 1220)), ("Mount Tabor Park", 10, (1590, 2040, -330, 640))): picnic_in(w, name, n, box, [])
     print("  picnic tables: 14 Laurelhurst Park + 10 Mt. Tabor")
 
 
+def cafes_on(w, st, n, ok, got, bin_cap=None):
+    """Umbrella tables against shopfronts of one street. ok(x, y) limits the stretch; got = sets already there."""
+    rng = w.rng; c = along(w, (st,), ok, None, 2.5, rng); rng.shuffle(c); target = len(got) + n; bins = defaultdict(int)
+    for tier in (0, 1):                                               # shops first, then any street-wall frontage
+        for seg, t, _ in c:
+            if len(got) == target: break
+            for side in rng.sample((1, -1), 2):
+                x0, y0, o, d = w.verge(seg, t, side, 3.0)
+                if bin_cap and bins[int(x0 // 120)] >= bin_cap: continue
+                # Walk outward to the facade; the set must fit between the 3.14 m sidewalk edge and the wall
+                depth = next((q * 0.1 for q in range(0, 60) if w.bdist(x0 + o[0] * q * 0.1, y0 + o[1] * q * 0.1) < 0.05), None)
+                if depth is None or depth < 1.50: continue
+                fx, fy = x0 + o[0] * depth, y0 + o[1] * depth
+                b = min(w.bgrid[(int(fx // CELL), int(fy // CELL))], key=lambda q: q.dist(fx, fy)); shop = "Commercial" in b.use or b.area > 330
+                if not shop and (tier == 0 or b.area < 150): continue
+                x, y = fx - o[0] * (CANOPY_R + 0.10), fy - o[1] * (CANOPY_R + 0.10)
+                if w.bdist(x, y) < CANOPY_R + 0.05: continue             # canopy must clear bays and corners too
+                if any(math.hypot(x - a, y - q) < 3.0 for a, q in got) or sum(math.hypot(x - a, y - q) < 16 for a, q in got) >= 3: continue
+                if w.put("cafe_table_umbrella", x, y, yaw_of(-o[0], -o[1]), scale=1.0, wall=0.12, max_spread=0.10): got.append((x, y)); bins[int(x0 // 120)] += 1; break
+    assert len(got) == target, f"{st}: only {len(got)} of {target} clean cafe spots"
+
+
 def place_cafes(w):
-    rng = w.rng
-    for st, n in (("Hawthorne Boulevard", 12), ("Belmont Street", 10)):
-        c = along(w, (st,), lambda x, y: -640 < x < 620, None, 2.5, rng); rng.shuffle(c); got = []
-        for tier in (0, 1):                                               # shops first, then any street-wall frontage
-            for seg, t, _ in c:
-                if len(got) == n: break
-                for side in rng.sample((1, -1), 2):
-                    x0, y0, o, d = w.verge(seg, t, side, 3.0)
-                    # Walk outward to the facade; the set must fit between the 3.14 m sidewalk edge and the wall
-                    depth = next((q * 0.1 for q in range(0, 60) if w.bdist(x0 + o[0] * q * 0.1, y0 + o[1] * q * 0.1) < 0.05), None)
-                    if depth is None or depth < 1.50: continue
-                    fx, fy = x0 + o[0] * depth, y0 + o[1] * depth
-                    b = min(w.bgrid[(int(fx // CELL), int(fy // CELL))], key=lambda q: q.dist(fx, fy)); shop = "Commercial" in b.use or b.area > 330
-                    if not shop and (tier == 0 or b.area < 150): continue
-                    x, y = fx - o[0] * (CANOPY_R + 0.10), fy - o[1] * (CANOPY_R + 0.10)
-                    if w.bdist(x, y) < CANOPY_R + 0.05: continue             # canopy must clear bays and corners too
-                    if any(math.hypot(x - a, y - q) < 3.0 for a, q in got) or sum(math.hypot(x - a, y - q) < 16 for a, q in got) >= 3: continue
-                    if w.put("cafe_table_umbrella", x, y, yaw_of(-o[0], -o[1]), scale=1.0, wall=0.12, max_spread=0.10): got.append((x, y)); break
-        assert len(got) == n, f"{st}: only {len(got)} clean cafe spots"
+    for st, n in (("Hawthorne Boulevard", 12), ("Belmont Street", 10)): cafes_on(w, st, n, lambda x, y: -640 < x < 620, [])
     print("  cafe sets: 12 SE Hawthorne Blvd + 10 SE Belmont St")
 
 
@@ -1331,6 +1378,150 @@ def place_cones(w):
         for p in q: w.commit("traffic_cone_orange", p[0], p[1], yaw_of(*p[2]), scale=1.0)
         used.append(q[0][:2]); sites += 1
     print(f"  cones: {lot} rear training lot + {apron} apron corners + {sites * 4} at {sites} curb work zones"); assert lot >= 6 and sites == 7
+
+
+# =============================================================================
+# 5B. CITY STAGE: all of FMA 09 out to CITY_R
+# =============================================================================
+
+CITY_TOTALS = {"trio": 420, "yard": 520, "trash": 145, "usps": 22, "library": 48, "dog": 32}
+NIGHTLIFE_X = {"Hawthorne Boulevard": (-400, 240), "Belmont Street": (-420, 200)}   # patios of hawthorne_belmont_nightlife.gd
+
+
+def placed_xy(w, *names): return [(r[0], -r[2]) for n in names for r in w.out[n]]
+
+
+def spaced(pts, x, y, d): return all(abs(x - a) >= d or math.hypot(x - a, y - b) >= d for a, b in pts)
+
+
+def round_robin(items, pos, size, rng):
+    """Shuffle, then deal one item per `size` m cell in turn, so every neighbourhood gets its share."""
+    cells = defaultdict(list); items = list(items); rng.shuffle(items)
+    for it in items: x, y = pos(it); cells[(x // size, y // size)].append(it)
+    keys = list(cells); rng.shuffle(keys)
+    return [cells[k][i] for i in range(max(map(len, cells.values()))) for k in keys if i < len(cells[k])]
+
+
+def city_park_obstacles(w):
+    """Laurelhurst and Mt. Tabor hero-park items that are not part of the instance tables."""
+    R = {"willows": 1.2, "park_lamps": 0.45, "rhododendrons": 1.4, "boulders": 1.2, "ferns": 0.7,
+         "shelters": 5.0, "trail_lamps": 0.45, "trail_signs": 0.6, "benches": 1.3, "picnic_tables": 1.6, "outcrops": 2.5}
+    for fn in ("laurelhurst_park_hero.json", "mt_tabor_park_hero.json"):
+        try: d = json.loads((ROOT / "godot_sim" / "data" / fn).read_text())
+        except (OSError, ValueError): continue
+        for k, r in R.items():
+            for it in d.get(k, ()): w._obst(it[0], -it[2], r)
+
+
+def city_trash(w):
+    rng = w.rng; stops = corners_n = 0
+    for f in json.loads((DATA_DIR / "trimet_stops.geojson").read_text())["features"]:
+        x, y = w.proj.ll_to_xy(*f["geometry"]["coordinates"])
+        if not 700 < math.hypot(x, y) < CITY_R - 20 or not spaced(placed_xy(w, "trash_can_city"), x, y, 16): continue
+        main = f["properties"]["LOCATION"].split("&")[0].split(); key = next((t for t in main if t not in ("SE", "NE", "E", "W") and not t.isdigit()), "")
+        near = [(seg_dist(x, y, *a, *b), (a, b, hw), nm) for a, b, hw, nm in w.named_grid.get((int(x // 40), int(y // 40)), ())]
+        hits = sorted((q for q in near if key in q[2] and q[0] < 25), key=lambda q: q[0]) or sorted((q for q in near if q[0] < 25), key=lambda q: q[0])
+        if hits and can_at_stop(w, x, y, hits[0][1]): stops += 1
+    inter = [I for I in w.inters if max(I[1].values()) >= 5.3 and CORE_R < math.hypot(*I[0]) < CITY_R - 20]
+    for I in round_robin(inter, lambda I: I[0], 400, rng):
+        if len(w.out["trash_can_city"]) >= CITY_TOTALS["trash"]: break
+        if not spaced(placed_xy(w, "trash_can_city"), *I[0], 60): continue
+        spots = corner_spots(w, I, [n for n in I[1] if I[1][n] >= 5.3]); rng.shuffle(spots); spots.sort(key=lambda s: s[3])
+        for seg, t, side, _ in spots:
+            px, py, o, _ = w.verge(seg, t, side)
+            if w.put("trash_can_city", px, py, yaw_of(*o), max_spread=0.13): corners_n += 1; break
+    print(f"  city trash cans: +{stops} TriMet stops, +{corners_n} intersections")
+
+
+def city_usps(w):
+    rng = w.rng; inter = [I for I in w.inters if sorted(I[1].values())[-2] >= 5.3 and math.hypot(*I[0]) < CITY_R - 30]; where = []
+    for gap in (420, 340, 270, 200, 150):                                  # widest spacing first
+        rng.shuffle(inter)
+        for I in inter:
+            if len(w.out["mailbox_usps_blue"]) >= CITY_TOTALS["usps"]: break
+            if not spaced(placed_xy(w, "mailbox_usps_blue"), *I[0], gap): continue
+            for seg, t, side, _ in sorted(corner_spots(w, I, list(I[1])), key=lambda s: s[3]):
+                px, py, o, _ = w.verge(seg, t, side)
+                if w.put("mailbox_usps_blue", px, py, yaw_of(*o), scale=1.0, max_spread=0.13): where.append(" & ".join(sorted(I[1]))); break
+    assert len(w.out["mailbox_usps_blue"]) == CITY_TOTALS["usps"]; print(f"  city USPS boxes: +{len(where)}: {'; '.join(where)}")
+
+
+def city_libraries(w):
+    rng = w.rng; c = []
+    for nm, segs in w.named.items():                                       # quiet residential streets, SE 28th - 58th
+        for a, b, hw in segs:
+            if hw > 4.6: continue
+            L = math.hypot(b[0] - a[0], b[1] - a[1])
+            for i in range(max(1, int(L / 18))):
+                t = rng.random(); x, y = a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t
+                if -1150 < x < 1600 and math.hypot(x, y) < CITY_R - 20: c.append(((a, b, hw), t, (x, y)))
+    for gap in (210, 170, 130):
+        for seg, t, _ in round_robin(c, lambda q: q[2], 300, rng):
+            if len(w.out["little_free_library"]) >= CITY_TOTALS["library"]: return
+            x, y, o, _ = w.verge(seg, t, rng.choice((1, -1)), 1.02)
+            if not spaced(placed_xy(w, "little_free_library"), x, y, gap): continue
+            if not any("Residential" in b.use and b.area > 60 and b.dist(x, y) < 16 for b in w.bgrid.get((int(x // CELL), int(y // CELL)), ())): continue
+            w.put("little_free_library", x, y, yaw_of(*o), scale=rng.uniform(0.97, 1.04), max_spread=0.12)
+    raise AssertionError("not enough clean library spots")
+
+
+def city_homes(w):
+    rng = w.rng; frames = {}; homes = []
+    for b in w.blds:
+        if "Residential" not in b.use or not 60 <= b.area <= 330 or not CORE_R <= math.hypot(*b.c) < CITY_R - 25: continue
+        hit = w.close_street(*b.c)
+        if hit and hit[0] < 34: frames[id(b)] = street_frame(w, b, hit); homes.append(b)
+    trio, yard = home_dressers(w, frames); n_trio = len(w.out["bin_garbage_gray"]); n_yard = sum(b.yard for b in w.blds); pool = len(homes)
+    homes = round_robin(homes, lambda b: b.c, 165, rng)
+    for b in homes:
+        if n_trio < CITY_TOTALS["trio"] and trio(b): n_trio += 1; b.trio = True
+        if n_yard < CITY_TOTALS["yard"] and yard(b): n_yard += 1; b.yard = True
+        if n_trio >= CITY_TOTALS["trio"] and n_yard >= CITY_TOTALS["yard"]: break
+    assert n_trio == CITY_TOTALS["trio"] and n_yard == CITY_TOTALS["yard"], (n_trio, n_yard)
+    kinds = ("dog_golden_retriever", "dog_labrador_black"); n = sum(len(w.out[k]) for k in kinds)
+    for gap in (230, 170, 120):                                            # one dog per few blocks, on the front lawn
+        for b in homes:
+            if n >= CITY_TOTALS["dog"]: break
+            if "Single" not in b.use or not spaced(placed_xy(w, *kinds), *b.c, gap): continue
+            f, s, hf, hs = frames[id(b)][:4]
+            for _ in range(8):
+                a, c = hf + rng.uniform(1.6, 3.4), rng.uniform(-0.8, 0.8) * hs; x, y = b.c[0] + f[0] * a + s[0] * c, b.c[1] + f[1] * a + s[1] * c
+                if w.roads.clearance(x, y) > 3.4 and w.put(kinds[n % 2], x, y, yaw_of(*f) + rng.uniform(-0.9, 0.9), walks=True, wall=0.5, max_spread=0.05): n += 1; break
+    assert n == CITY_TOTALS["dog"], n
+    print(f"  city homes: {n_trio} roll-cart trios, {n_yard} dressed yards, {n} dogs in total ({pool} more street-facing houses available)")
+
+
+def city_cafes(w):
+    old = placed_xy(w, "cafe_table_umbrella"); streets = (("Hawthorne Boulevard", 12), ("Belmont Street", 8), ("Division Street", 22))
+    for st, n in streets:
+        lo, hi = NIGHTLIFE_X.get(st, (1, 0))
+        cafes_on(w, st, n, lambda x, y: math.hypot(x, y) < CITY_R - 20 and not lo < x < hi, list(old), bin_cap=3)
+    print("  city cafe sets: " + ", ".join(f"+{n} {st}" for st, n in streets))
+
+
+def city_picnic(w):
+    old = placed_xy(w, "picnic_table_park"); P = [p for r in w.parks["Sewallcrest Park"] for p in r]; xs, ys = [p[0] for p in P], [p[1] for p in P]
+    picnic_in(w, "Laurelhurst Park", 6, (-640, -70, 975, 1340), list(old)); picnic_in(w, "Mount Tabor Park", 10, (1380, 2040, -330, 640), list(old))
+    picnic_in(w, "Sewallcrest Park", 15, (min(xs), max(xs), min(ys), max(ys)), [], gap=9.0, max_walk=99.0)
+    print("  city picnic tables: +6 Laurelhurst Park, +10 Mt. Tabor Park, +15 Sewallcrest Park")
+
+
+def place_city(w):
+    w.rng = random.Random(9092026); hero = {k: len(v) for k, v in w.out.items()}
+    w.add_city_buildings(); city_park_obstacles(w); city_trash(w); city_usps(w); city_cafes(w); city_libraries(w); city_homes(w); city_picnic(w)
+    return hero
+
+
+def report_coverage(w):
+    """Where the props ended up, by City of Portland neighbourhood."""
+    hoods = []
+    for f in json.loads((DATA_DIR / "neighborhoods.geojson").read_text())["features"]:
+        g = f["geometry"]; pr = f["properties"]; nm = next((str(pr[k]) for k in ("NAME", "MAPLABEL", "name") if pr.get(k)), "?")
+        for poly in ([g["coordinates"]] if g["type"] == "Polygon" else g["coordinates"]): hoods.append((nm, [w.proj.ll_to_xy(c[0], c[1]) for c in poly[0]]))
+    tally = defaultdict(int); far = 0.0
+    for rs in w.out.values():
+        for r in rs: tally[next((n for n, P in hoods if point_in_poly_xy(r[0], -r[2], P)), "elsewhere")] += 1; far = max(far, math.hypot(r[0], r[2]))
+    print(f"  coverage (all stages) to {far:.0f} m: " + ", ".join(f"{k} {v}" for k, v in sorted(tally.items(), key=lambda q: -q[1])))
 
 
 # =============================================================================
@@ -1364,16 +1555,22 @@ def validate(w):
 
 def main():
     t0 = time.time(); bpy.ops.wm.read_factory_settings(use_empty=True); OUT_ASSETS.mkdir(parents=True, exist_ok=True); OUT_JSON.parent.mkdir(parents=True, exist_ok=True)
-    print("\n=== V8-LCP 1. Building 16 living-city props ===", flush=True); rows = []
-    for p in props():
-        fp = OUT_ASSETS / f"{p.name}.glb"; tris, lo, hi = p.finish(fp); rows.append((p.name, tris, [hi[k] - lo[k] for k in range(3)], lo[2], fp.stat().st_size))
-    assert [r[0] for r in rows] == NAMES
+    rows = []
+    if "--rebuild-glbs" in sys.argv or any(not (OUT_ASSETS / f"{n}.glb").exists() for n in NAMES):
+        print("\n=== V8-LCP 1. Building 16 living-city props ===", flush=True)
+        for p in props():
+            fp = OUT_ASSETS / f"{p.name}.glb"; tris, lo, hi = p.finish(fp); rows.append((p.name, tris, [hi[k] - lo[k] for k in range(3)], lo[2], fp.stat().st_size))
+        assert [r[0] for r in rows] == NAMES
+    else: print("\n=== V8-LCP 1. All 16 prop GLBs present, kept as they are ===", flush=True)
     print("\n=== V8-LCP 2. Placing props ===", flush=True); w = World()
     print(f"  ground source: {'exported visible meshes' if w.ground.exact else 'PARTIAL meshes + DEM fallback'}; {len(w.blds)} buildings indexed")
     place_transit_and_corners(w); place_cafes(w); place_libraries(w)
     homes, frames = place_homes(w); place_dogs(w, homes, frames); place_picnic(w); place_cones(w)
-    OUT_JSON.write_text(json.dumps(w.out, separators=(",", ":"))); validate(w)
-    print(f"\n  {'prop':26s} {'tris':>5s} {'W x D x H (m)':>20s} {'min_z':>7s} {'GLB kB':>8s} {'placed':>7s}")
+    print(f"\n=== V8-LCP 3. City stage, {CORE_R:.0f} - {CITY_R:.0f} m ===", flush=True); hero = place_city(w)
+    OUT_JSON.write_text(json.dumps(w.out, separators=(",", ":"))); validate(w); report_coverage(w)
+    print(f"\n  {'prop':26s} {'hero':>6s} {'city':>6s} {'total':>6s}")
+    for n in NAMES: print(f"  {n:26s} {hero[n]:6d} {len(w.out[n]) - hero[n]:6d} {len(w.out[n]):6d}")
+    if rows: print(f"\n  {'prop':26s} {'tris':>5s} {'W x D x H (m)':>20s} {'min_z':>7s} {'GLB kB':>8s} {'placed':>7s}")
     for n, t, d, z, sz in rows: print(f"  {n:26s} {t:5d} {d[0]:6.2f} x{d[1]:5.2f} x{d[2]:5.2f} {z:7.3f} {sz / 1024:8.1f} {len(w.out[n]):7d}")
     print(f"\n  {OUT_JSON.name}: {sum(map(len, w.out.values()))} instances, {OUT_JSON.stat().st_size / 1024:.1f} kB\n=== V8-LCP COMPLETE in {time.time() - t0:.1f}s ===", flush=True)
 

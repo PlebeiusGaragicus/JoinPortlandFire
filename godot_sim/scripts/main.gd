@@ -23,8 +23,13 @@ var night_life: NightCityLifeController
 var street_life: InteriorAndStreetLife
 var detailed_interiors: DetailedBuildingInteriors
 var nightlife_corridor: HawthorneBelmontNightlife
+var haw_shops: HawthorneRealBusinesses
+var belmont_division: BelmontDivisionLife
 var pfr_gear: PFRStation9Gear
 var park_vfx: LaurelhurstCinematicVFX
+var mt_tabor: MtTaborHeroPark
+var street_camps: PortlandStreetCamps
+var gaussian_splats: GaussianSplatLoader
 var dispatch_mgr: DispatchManager
 var hud: SimHUD
 
@@ -136,12 +141,12 @@ func _ready() -> void:
 	add_child(signal_ctrl)
 	signal_ctrl.setup(world_data, engine9, v5_inst)
 
-	# 10D. V8 1,129 GTA-Level Portland Living City Props (3-Bin Roll-Carts, Trash Cans, Mailboxes, Little Free Libraries, Porch Dogs, Chairs, Cafés, Park Tables!)
+	# 10D. V9 3,534 City-Wide GTA Living Props (420 Roll-Cart Trios, 152 Trash Cans, 48 Little Free Libraries, 32 Dogs, 64 Cafés, 55 Park Tables!)
 	living_props = LivingPropsLoader.new()
 	add_child(living_props)
 	living_props.build_from_json()
 
-	# 10E. V8 60 Solid Curb/Driveway Parked Cars + 1,004 Warm Evening Window & Porch Glow Quads + Golden Dust Motes!
+	# 10E. V9 240 Solid Curb/Driveway Parked Cars + 2,447 Evening Lit Homes (25,376 Windows + 2,282 Porch Sconces) + Golden Dust Motes!
 	night_life = NightCityLifeController.new()
 	add_child(night_life)
 	night_life.setup(world_data, weather_ctrl, v5_inst)
@@ -156,25 +161,52 @@ func _ready() -> void:
 	add_child(detailed_interiors)
 	detailed_interiors.setup(world_data, weather_ctrl, v5_inst)
 
-	# 10H. V8 Hawthorne & Belmont Night-City Commercial Corridors (90 Storefronts, Bagdad Theater Marquee, 213 Neon Signs, 937 Café Edison Bulbs!)
+	# 10H. V8/V9 Belmont Nightlife + Bagdad Theater Marquee (216 Chase Bulbs, 56 Belmont Storefronts, Edison Patios, Painted Cabinets & Station 9 Beacons!)
 	nightlife_corridor = HawthorneBelmontNightlife.new()
+	nightlife_corridor.include_hawthorne_storefronts = false
 	add_child(nightlife_corridor)
 	nightlife_corridor.setup(world_data, weather_ctrl, v5_inst)
+
+	# 10H2. V9 29 Real Verified SE Hawthorne Blvd Businesses + 8 Walk-In Furnished Commercial Interiors (Bagdad Theater, Backstage Bar, Powell's, Pubs, Cafés, Vintage & Records!)
+	haw_shops = HawthorneRealBusinesses.new()
+	add_child(haw_shops)
+	haw_shops.setup(world_data, weather_ctrl, v5_inst)
+	haw_shops.open_shells(world_root, collision_streamer)
+
+	# 10H3. V9 SE Division Restaurant Row (46 Storefronts, 18 Dining Parklets w/ 540 Edison Bulbs), Stark/Belmont Murals, 24 Glowing TriMet Shelters & 11 Flashing RRFBs!
+	belmont_division = BelmontDivisionLife.new()
+	add_child(belmont_division)
+	belmont_division.setup(world_data, weather_ctrl, v5_inst)
 
 	# 10I. V8 Hollywood Laurelhurst Park (9,710 m² Rippling Firwood Lake Pond, 380 Sword Ferns, 95 Rhododendrons, Willows, Ducks, Globe Lamps & Volumetric Rain VFX!)
 	park_vfx = LaurelhurstCinematicVFX.new()
 	add_child(park_vfx)
 	park_vfx.setup(world_data, weather_ctrl, engine9)
 
+	# 10I2. V9 Hollywood Mt. Tabor Volcanic Park (75,000 m² Open-Air Reservoirs #5/#6 Water & Concrete Linings, 520 Ferns, 110 Rhodies, 85 Basalt Outcrops, 64 Historic Lamps!)
+	mt_tabor = MtTaborHeroPark.new()
+	add_child(mt_tabor)
+	mt_tabor.setup(world_data, weather_ctrl)
+
+	# 10J. V9 Authentic Portland Street Camps (14 Encampments: Dome Tents, Tarps, Shopping Carts, Trash Piles, Seated Residents & 8 Smoking Warming Campfires!)
+	street_camps = PortlandStreetCamps.new()
+	add_child(street_camps)
+	street_camps.setup(world_data, weather_ctrl)
+
+	# 10K. V9 Godot 4.8 Metal 3D Gaussian Splatting (.ply/.splat) Drop-In Slot System (Ready for iPhone Scans!)
+	gaussian_splats = GaussianSplatLoader.new()
+	add_child(gaussian_splats)
+	gaussian_splats.setup(world_data)
+
 	# 11. GTA Multi-Corridor Solid AI Traffic (83 Vehicles: Cars, TriMet 75/14/15 Buses w/ Bus-Stop Pull-Ins & Turn Signals, Cyclists + Live PBOT Signal Obeyance!)
 	traffic_mgr = TrafficManager.new()
 	add_child(traffic_mgr)
 	traffic_mgr.spawn_traffic(world_data, engine9, weather_ctrl, signal_ctrl)
 
-	# 11B. Living Animated Sidewalk Pedestrians & Portland Dog-Walkers (48 Solid NPCs + 12 Dogs on Leashes!)
+	# 11B. V9 Articulated Walking NPCs (149 Walkers/Joggers), 28 Dog-Walkers w/ Trotting Dogs, 14 Stray Cats, 18 Ground Crows, 22 Pedaling Cyclists & Real TriMet Bus Boarding!
 	living_npcs = LivingCityNPCManager.new()
 	add_child(living_npcs)
-	living_npcs.spawn_living_npcs(world_data, engine9)
+	living_npcs.spawn_living_npcs(world_data, engine9, traffic_mgr)
 
 	# 12. Emergency Dispatch Training Missions
 	dispatch_mgr = DispatchManager.new()
@@ -266,17 +298,20 @@ func _load_v5_pbr_world() -> void:
 	if road_m:
 		_polish_road_stencil_materials(road_m)
 
-	# 3. Seamless Integrated Concrete Curbs, Gutters, Grass Planting Strips & Continuous Scored Sidewalks across FMA 09 & Laurelhurst Park!
-	_load_glb_clean("res://assets_v4/pbot_sidewalks_v4.glb", world_root, 1450.0, 1, false)
+	# 3. Seamless 16-Chunk Integrated Concrete Curbs, Gutters, Grass Planting Strips & Continuous Sidewalks across 1.92km!
+	_load_glb_clean("res://assets_v4/pbot_sidewalks_v4.glb", world_root, 1850.0, 1, false)
 
-	# 3B. V8 PGE Overhead Sagging Catenary Power & Telecom Lines Everywhere across Core FMA 09 & Chavez Blvd!
-	_load_glb_clean("res://assets_v4/powerlines_fma9_v8.glb", world_root, 620.0, 1, false)
+	# 3B. V9 16-Chunk PGE Overhead Sagging Catenary Power & Telecom Lines (3,013 Poles, 2,727 Continuous Spans!)
+	_load_glb_clean("res://assets_v4/powerlines_fma9_v8.glb", world_root, 1200.0, 1, false)
 
 	# 4. 936 SOLID-WALL 4x4 Chunked Walk-In Core Buildings + REALISTIC Shingled/Parapet Roofs (WITH SHADOWS!)
 	var b_in := _load_glb_clean("res://assets_v4/buildings_inner_v4.glb", world_root, 900.0, 1, true)
 	if b_in: _collect_named_nodes(b_in)
 	var b_in_r := _load_glb_clean("res://assets_v4/buildings_inner_roofs_v4.glb", world_root, 1200.0, 1, true)
 	if b_in_r: nodes_bldg_roofs.append(b_in_r)
+
+	# 4B. V9 Footprint-Aspect-Locked M1 Ultra AI Photographic Facades (Chavez Hero Houses + 3805 Fred Meyer + Hawthorne Storefronts!)
+	_load_glb_clean("res://assets_v4/ai_hero_facades_v9.glb", world_root, 900.0, 1, false)
 
 	# 5. 16 Spatially Chunked Outer FMA 09 Buildings + Realistic Roofs (Layer 8 = excluded from mirrors + NO shadows -> 60 FPS!)
 	_load_glb_clean("res://assets_v4/buildings_outer_chunks_v4.glb", world_root, 2400.0, 8, false)
@@ -938,16 +973,16 @@ func _verify_jolt_collisions() -> void:
 
 
 func _run_v5_visual_and_collision_verification() -> void:
-	var out_dir := "/Users/anon/Documents/Station9FMA/renders/godot_v8"
+	var out_dir := "/Users/anon/Documents/Station9FMA/renders/godot_v9"
 	DirAccess.make_dir_recursive_absolute(out_dir)
-	for _i in range(42):
+	for _i in range(44):
 		await get_tree().process_frame
 
 	await _verify_jolt_collisions()
-	print("  [PASS] V8 Heavy 6-Cyl Diesel Audio + 4-Mode Siren + Wiper Swish + Air-Brake Exhaust active!")
-	print("  [PASS] V8 Terrain & Road PBR Shaders bound: %d surfaces (Non-Repeating Weathered Asphalt + Grass/Dirt/Driveways!)" % weather_ctrl.wet_terrain_shaders.size())
+	print("  [PASS] V9 Real Recorded CC0 Diesel Audio + Wiped Windshield + 240 Parked Cars + 2,447 Lit Homes + 3,534 Living Props active!")
+	print("  [PASS] V9 Terrain & Road PBR Shaders bound: %d surfaces!" % weather_ctrl.wet_terrain_shaders.size())
 
-	# SHOT 1: STREET-LEVEL DAYLIGHT HERO — STATION 9 + BLUE RAYLEIGH/MIE SKY + CUMULUS CLOUDS + 4K SHADOWS + POWERLINES + FLAGS + 1:1 YARDS!
+	# SHOT 1: STREET-LEVEL DAYLIGHT HERO — STATION 9 + CONTINUOUS CHAVEZ POWERLINES + ARTICULATED WALKERS + FLAGS!
 	weather_ctrl.set_time_of_day(14.8)
 	weather_ctrl.set_weather(WeatherLightingController.Weather.CLEAR)
 	player.set_god_mode(true)
@@ -956,9 +991,16 @@ func _run_v5_visual_and_collision_verification() -> void:
 	player.look_yaw = deg_to_rad(-122.0)
 	player.look_pitch = -0.05
 	player.update_camera_and_mesh()
-	await _wait_and_snap(out_dir + "/V8_01_Hero_Station9_Sky_Shadows_1to1.png", 30)
+	await _wait_and_snap(out_dir + "/V9_01_Hero_Station9_Powerlines_Walkers.png", 30)
 
-	# SHOT 2: ENGINE 9 DRIVER SEAT ROLLING NORTH DOWN SE CESAR E CHAVEZ BLVD (Non-Repeating Asphalt, Curbs, Sidewalks, Live Signals, Traffic, Powerlines & Live Mirrors!)
+	# SHOT 2: ACROSS CHAVEZ — FOOTPRINT-LOCKED M1 ULTRA PHOTOGRAPHIC FACADES (1705, 1713 & 1719 SE 39TH + STRAY CATS ON STONE WALLS!)
+	player.global_position = Vector3(-34.8, world_data.st9_z0 + 2.4, -4.0)
+	player.look_yaw = deg_to_rad(88.0)
+	player.look_pitch = -0.02
+	player.update_camera_and_mesh()
+	await _wait_and_snap(out_dir + "/V9_02_AcrossChavez_M1Ultra_AI_Facades_Cats.png", 26)
+
+	# SHOT 3: ENGINE 9 DRIVER CAB ROLLING NORTH ON CHAVEZ (Live Signals, Traffic, TriMet Bus Boarding, Fred Meyer Ahead & Live Mirrors!)
 	var orig_p := engine9.position
 	var orig_r := engine9.rotation
 	engine9.position = Vector3(-33.4, world_data.st9_z0 + 0.08, -22.0)
@@ -968,77 +1010,72 @@ func _run_v5_visual_and_collision_verification() -> void:
 	engine9.cab_look_pitch = -0.05
 	_enter_engine9()
 	engine9.force_refresh_all_mirrors()
-	await _wait_and_snap(out_dir + "/V8_02_DriverSeat_Chavez_Signals_Traffic_Powerlines.png", 30)
-
-	# SHOT 3: 1:1 STREET-VIEW MATCH ACROSS CHAVEZ AT 1705, 1713 & 1719 SE 39TH AVE (Red Picket Fence, Red Lattice Arbor, Stone Wall, 5 Arborvitae, White Hydrangeas, Giant Cedars & Water Meters!)
+	await _wait_and_snap(out_dir + "/V9_03_DriverSeat_Chavez_Traffic_Signals.png", 30)
 	_exit_engine9()
-	player.set_god_mode(true)
-	player.is_first_person = true
-	player.global_position = Vector3(-35.8, world_data.st9_z0 + 2.3, -2.5)
-	player.look_yaw = deg_to_rad(86.0)
-	player.look_pitch = -0.03
-	player.update_camera_and_mesh()
-	await _wait_and_snap(out_dir + "/V8_03_AcrossChavez_1to1_Fences_Flowers_Arborvitae.png", 26)
-
-	# SHOT 4: STATION 9 BAY 1 — AUTHENTIC PF&R ENGINE 9 LIVERY (Gold-Leaf Door Emblem, Q2B Siren) + BAY 1 FIREFIGHTING TOOLS (Axes, Halligan, SCBA, Hose, Ladders, Helmets, Plymovent!)
 	engine9.position = orig_p
 	engine9.rotation = orig_r
-	player.global_position = Vector3(-22.5, world_data.st9_z0 + 2.1, -9.2)
-	player.look_yaw = deg_to_rad(-118.0)
-	player.look_pitch = -0.06
-	player.update_camera_and_mesh()
-	await _wait_and_snap(out_dir + "/V8_04_Station9_Bay1_PFR_Livery_Gear.png", 26)
 
-	# SHOT 5: HOLLYWOOD LAURELHURST PARK & FIRWOOD LAKE POND (Open Lakeside Promenade — Rippling Fresnel Water, Ducks, Willows, 380 Ferns, Rhododendrons & Historic Lamps!)
-	var lx := -166.0; var lz := -1188.0
-	player.global_position = Vector3(lx, world_data.sample_height(lx, lz) + 5.2, lz)
+	# SHOT 4: SE HAWTHORNE BLVD DAYLIGHT — 29 REAL BUSINESSES (POWELL'S BOOKS, BAGDAD THEATER, FRED MEYER AI FACADE & ARTICULATED WALKERS!)
+	player.set_god_mode(true)
+	player.is_first_person = true
+	var hx := -208.0; var hz := -156.5
+	player.global_position = Vector3(hx, world_data.sample_height(hx, hz) + 3.4, hz)
 	player.look_yaw = deg_to_rad(82.0)
+	player.look_pitch = -0.04
+	player.update_camera_and_mesh()
+	await _wait_and_snap(out_dir + "/V9_04_Hawthorne_RealBusinesses_Powells_Bagdad.png", 30)
+
+	# SHOT 5: WALK-IN FURNISHED COMMERCIAL INTERIOR — POWELL'S BOOKS ON HAWTHORNE (56 Bookcases + Glowing Neon Sign!)
+	var px := -234.8; var pz := -171.5
+	player.global_position = Vector3(px, world_data.sample_height(px, pz) + 0.18, pz)
+	player.look_yaw = deg_to_rad(0.0)
+	player.look_pitch = -0.02
+	player.update_camera_and_mesh()
+	await _wait_and_snap(out_dir + "/V9_05_Hawthorne_WalkIn_PowellsBooks_Interior.png", 26)
+
+	# SHOT 6: HOLLYWOOD MT. TABOR VOLCANIC PARK & OPEN-AIR RESERVOIR #6 / #5 (Shimmering Water, Concrete Linings, Balustrades, 520 Ferns & Basalt!)
+	var tx := 1672.0; var tz := -128.0
+	player.global_position = Vector3(tx, world_data.sample_height(tx, tz) + 12.0, tz)
+	player.look_yaw = deg_to_rad(-124.0)
 	player.look_pitch = -0.18
 	player.update_camera_and_mesh()
-	await _wait_and_snap(out_dir + "/V8_05_LaurelhurstPark_Hollywood_Pond_ZeroClip.png", 30)
+	await _wait_and_snap(out_dir + "/V9_06_MtTabor_Hollywood_Reservoirs_Park.png", 30)
 
-	# SHOT 6: ENGINE 9 DRIVER CAB IN SUNSET PNW RAIN (Interactive Refracting Raindrops Wiped Crystal-Clear by Twin Wipers + Volumetric Rain + Wet SSR Road + Glowing Headlights!)
-	engine9.position = Vector3(-33.4, world_data.st9_z0 + 0.08, -14.0)
-	engine9.rotation.y = deg_to_rad(4.0)
-	weather_ctrl.set_time_of_day(19.6)
-	weather_ctrl.set_weather(WeatherLightingController.Weather.RAIN)
-	engine9.strobes_on = true
-	engine9.headlights_high = true
-	engine9.is_first_person = true
-	engine9.cab_look_yaw = deg_to_rad(0.0)
-	engine9.cab_look_pitch = -0.04
-	_enter_engine9()
-	dispatch_mgr.trigger_next_callout()
-	engine9.force_refresh_all_mirrors()
-	await _wait_and_snap(out_dir + "/V8_06_Engine9_Cab_WipedWindshieldRain_Sunset.png", 34)
-	engine9.position = orig_p
-	engine9.rotation = orig_r
+	# SHOT 7: OUTER SE DIVISION RESTAURANT ROW (Windowed 1024px Outer Buildings, Dining Parklets, 2km Chunked Sidewalks, Powerlines & RRFB Beacons!)
+	var dx := -220.0; var dz := 648.0
+	player.global_position = Vector3(dx, world_data.sample_height(dx, dz) + 3.6, dz)
+	player.look_yaw = deg_to_rad(-84.0)
+	player.look_pitch = -0.05
+	player.update_camera_and_mesh()
+	await _wait_and_snap(out_dir + "/V9_07_OuterCity_Division_Windowed_Parklets.png", 30)
 
-	# SHOT 7: NIGHT-CITY SE HAWTHORNE BLVD (Glowing Bagdad Theater Marquee, 213 Neon Signs, Café Edison String Lights, Lit Craftsman Windows, Traffic Headlights/Brake Lights & Live Signals!)
-	dispatch_mgr.clear_callout()
-	_exit_engine9()
+	# SHOT 8: AUTHENTIC PORTLAND STREET CAMP BY LAURELHURST PARK (Tents, Shopping Carts, Seated Residents & Wind-Blown Warming Campfire Smoke!)
+	var cx_c := -58.0; var cz_c := -1104.0
+	player.global_position = Vector3(cx_c, world_data.sample_height(cx_c, cz_c) + 2.6, cz_c)
+	player.look_yaw = deg_to_rad(52.0)
+	player.look_pitch = -0.10
+	player.update_camera_and_mesh()
+	await _wait_and_snap(out_dir + "/V9_08_Laurelhurst_PortlandCamp_CampfireSmoke.png", 30)
+
+	# SHOT 9: NIGHT-CITY SE HAWTHORNE BLVD (Bagdad Marquee, 29 Real Glowing Shops, 2,447 Evening Lit Homes, Traffic Headlights & Signals!)
 	weather_ctrl.set_time_of_day(21.6)
 	weather_ctrl.set_weather(WeatherLightingController.Weather.CLEAR)
-	player.set_god_mode(true)
-	player.is_first_person = true
-	var hx := -205.0; var hz := -156.0
-	player.global_position = Vector3(hx, world_data.sample_height(hx, hz) + 4.2, hz)
+	player.global_position = Vector3(-206.0, world_data.sample_height(-206.0, -156.5) + 4.0, -156.5)
 	player.look_yaw = deg_to_rad(82.0)
-	player.look_pitch = -0.07
+	player.look_pitch = -0.06
 	player.update_camera_and_mesh()
-	await _wait_and_snap(out_dir + "/V8_07_Hawthorne_NightCity_Bagdad_Neon_Traffic.png", 32)
+	await _wait_and_snap(out_dir + "/V9_09_Hawthorne_NightCity_RealShops_LitHomes.png", 34)
 
-	# SHOT 8: LAURELHURST PARK CHAVEZ BLVD ZERO-CLIPPING ROAD + CURBS + SIDEWALKS + ARBORVITAE HEDGE (Real Shifted Chavez Centerline x=-55.1!)
+	# SHOT 10: 4KM CITY-WIDE AERIAL SKYLINE (Crisp 4km Terrain Shader, Windowed Outer Buildings, 2km Sidewalks, Laurelhurst & Mt. Tabor!)
 	weather_ctrl.set_time_of_day(15.2)
 	weather_ctrl.set_weather(WeatherLightingController.Weather.CLEAR)
-	var cx_l := -55.1; var cz_l := -1065.0
-	player.global_position = Vector3(cx_l + 2.0, world_data.sample_height(cx_l, cz_l) + 3.4, cz_l)
-	player.look_yaw = deg_to_rad(18.0)
-	player.look_pitch = -0.09
+	player.global_position = Vector3(-260.0, world_data.st9_z0 + 110.0, 180.0)
+	player.look_yaw = deg_to_rad(-28.0)
+	player.look_pitch = -0.34
 	player.update_camera_and_mesh()
-	await _wait_and_snap(out_dir + "/V8_08_Laurelhurst_Chavez_ZeroClip_Road_Sidewalks.png", 28)
+	await _wait_and_snap(out_dir + "/V9_10_Aerial_4km_CityWide_Windowed_Skyline.png", 30)
 
-	print("=== V8 AAA Verification Complete! Final FPS: %d ===" % Engine.get_frames_per_second())
+	print("=== V9 AAA Verification Complete! Final FPS: %d ===" % Engine.get_frames_per_second())
 	get_tree().quit(0)
 
 

@@ -1,86 +1,250 @@
 class_name LivingCityNPCManager
 extends Node3D
-## V8 LIVING PORTLAND SIDEWALKS: 48 pedestrians, joggers, dog-walkers & transit riders
-##   - Patrols follow the real sidewalk strips beside the curved OSM centerlines (Chavez center +/- 9.45 m) and the
-##     real Laurelhurst Park footpaths. Boots are snapped to the rendered concrete, DEM + 0.16 m as fallback.
-##   - Patrols never cross a street carrying AI traffic, nor Station 9's bay apron.
-##   - Walkers sidestep poles, hydrants, signs & trees, and keep right when passing each other.
-##   - Dogs are optional: without the dog GLBs, the dog-walkers simply walk alone.
-##   - Every NPC is an AnimatableBody3D cylinder on Layer 5 (collision_layer = 16).
+## V9 ARTICULATED LIVING PORTLAND: walkers, joggers, dog-walkers, TriMet riders, cyclists, stray cats & ground crows
+##   - Every character is a limb-split GLB from scripts/build_v9_animated_characters.py. Each limb node pivots at its
+##     joint, so the gait is rotations only. Stride length is matched to hip swing, so planted feet do not slide.
+##   - Patrols follow the real sidewalk strips beside the OSM centerlines and the real park footpaths, are snapped to
+##     the rendered surface, sidestep street furniture and never cross a street carrying AI traffic.
+##   - Riders wait at real TriMet stops. When a bus dwells there they walk to its front door and board, while 1-2
+##     passengers leave by the rear door, stroll off, and later come back to wait for the next bus.
+##   - Limbs move within ANIM_DIST of the camera, shadows are cast within SHADOW_DIST, everything fades out at
+##     CULL_DIST, and off-screen characters only advance every FAR_STRIDE ticks.
+##   - People & cyclists are AnimatableBody3D on Layer 5 (collision_layer = 16). Cats & crows have no collision.
 
 const NPC_LAYER := 16
-const CULL_DIST := 220.0
-const FAR_UPDATE_DIST := 260.0
+const SHADOW_DIST := 45.0
+const ANIM_DIST := 110.0
+const CULL_DIST := 210.0
+const HIDE_DIST := 228.0              # past the fade-out band the whole character is switched off
+const MID_STRIDE := 2                 # tick interval between ANIM_DIST and HIDE_DIST...
+const FAR_STRIDE := 10                # ...and beyond it
 const DEM_RISE := 0.16
 const INSTANCES_JSON := "res://data/sim_v4_instances.json"
 const BUILDING_MARGIN := 0.55         # shoulder room kept between a patrol line and any wall
 const MAX_CURB_SHIFT := 1.2           # how far a patrol may squeeze toward the curb to pass a building
 const MIN_PATROL_LEN := 36.0
 
-const PED_MODELS := [
-	"res://assets_v4/npc_woman_puffer.glb",
-	"res://assets_v4/npc_man_beanie.glb",
-	"res://assets_v4/npc_woman_sweater.glb",
-	"res://assets_v4/npc_man_jeans.glb",
-]
-const DOG_MODELS := [
-	"res://assets_v4/dog_golden_retriever.glb",
-	"res://assets_v4/dog_labrador_black.glb",
-]
+const PED_MODEL := "res://assets_v4/anim_pedestrian_casual.glb"
+const DOG_MODEL := "res://assets_v4/anim_dog_trotting.glb"
+const CAT_MODEL := "res://assets_v4/anim_stray_cat.glb"
+const CROW_MODEL := "res://assets_v4/anim_crow_ground.glb"
+const CYCLIST_MODEL := "res://assets_v4/anim_cyclist_pedaling.glb"
 
-const DOG_AHEAD := 0.75
+# Joint dimensions of the GLBs (metres, character space).
+const HIP_Y := 0.88
+const THIGH := 0.42
+const SHIN := 0.46
+const SHOULDER := Vector3(0.205, 1.40, 0.006)
+const UPPER_ARM := 0.275
+const FOREARM := 0.29
+const HIP_SWING := 0.52
+const ARM_SWING := 0.40
+const JOG_SWING := 0.72
+const DOG_LEG := 0.345
+const DOG_STEP := 0.42
+const DOG_COLLAR := Vector3(0.0, 0.50, -0.285)
+const DOG_AHEAD := 0.95
 const DOG_RIGHT := 0.55
-const DOG_HEIGHT := 0.62
+const CAT_LEG := 0.172
+const CAT_HIP := Vector3(0.0, 0.180, 0.130)
+const BIKE_WHEEL_R := 0.34
+const BIKE_CRANK := 0.17
+const BIKE_BB := Vector2(0.29, 0.06)      # bottom bracket (y, z)
+const BIKE_HIP := Vector2(0.965, 0.215)   # rider hip (y, z)
+const BIKE_THIGH := 0.43
+const BIKE_SHIN := 0.46
+const BIKE_GEAR := 2.6                    # wheel turns per crank turn
 
 enum Kind { WALKER, DOG_WALKER, JOGGER, WAITING }
+enum Ride { NONE, WAIT, BOARD, ABOARD, ALIGHT, STROLL, RETURN }
+enum CrowDo { IDLE, PECK, HOP, FLUTTER, FLY }
+
+## 10 Pacific Northwest outfits: [jacket, trousers, beanie / pack pocket, shoes]
+const OUTFITS := [
+	[Color("d9a520"), Color("2b3a55"), Color("2f4a3a"), Color("3a2a20")],   # yellow rain shell, dark denim
+	[Color("1f5f4a"), Color("7a6a50"), Color("c8552b"), Color("2a2622")],   # forest fleece, khakis
+	[Color("a52a2a"), Color("27303f"), Color("20242c"), Color("4a3323")],   # brick flannel, indigo jeans
+	[Color("2a5d8f"), Color("3b3d42"), Color("d8d2c0"), Color("dcdcd8")],   # blue softshell, charcoal
+	[Color("7a8b6f"), Color("41597a"), Color("6b3e2e"), Color("53402f")],   # sage hoodie, washed jeans
+	[Color("1e2024"), Color("1b1c20"), Color("8a1f2d"), Color("e4e2dc")],   # all-black, white trainers
+	[Color("c65d3a"), Color("4b5b6e"), Color("274b5c"), Color("35302c")],   # rust sweater, slate jeans
+	[Color("e6dcc6"), Color("5a4636"), Color("9a7b3f"), Color("6a4a33")],   # oatmeal knit, brown cords
+	[Color("6a4a86"), Color("2e3544"), Color("bfc3c9"), Color("25252a")],   # plum puffer, navy jeans
+	[Color("2f8f8a"), Color("8a8478"), Color("e0a93a"), Color("4b4b50")],   # teal anorak, stone chinos
+]
+const SKIN_TONES := [Color("e8bfa0"), Color("d2a07c"), Color("b27a55"), Color("8a5a3c"), Color("5b3a28")]
+const HAIR_TONES := [Color("1c1410"), Color("3d2618"), Color("6e4526"), Color("b98b4e"), Color("8c8a86"), Color("7c3018")]
+
+## [main, light, dark ears, collar, size]: Golden Retriever, Black Lab, Husky, Brown Terrier
+const DOG_COATS := [
+	[Color("c98d45"), Color("e6c28a"), Color("b0702f"), Color("b3202a"), 1.0],
+	[Color("17161a"), Color("1f1e22"), Color("111013"), Color("2a6fb0"), 0.98],
+	[Color("737880"), Color("eceae6"), Color("4a4e56"), Color("d0752a"), 0.97],
+	[Color("7a4a2a"), Color("a8794f"), Color("56321b"), Color("2f8a57"), 0.66],
+]
+## [main, light, dark bands, nose & inner ear]: Orange Tabby, Tuxedo, Calico Gray
+const CAT_COATS := [
+	[Color("cf7a2c"), Color("f0d3a8"), Color("9c4f16"), Color("d98a80")],
+	[Color("141417"), Color("f2f0ec"), Color("0d0d10"), Color("6a4a4a")],
+	[Color("85868c"), Color("efe9de"), Color("a8632f"), Color("c98f88")],
+]
+## [jersey, tights, helmet, frame & pannier trim]
+const KITS := [
+	[Color("e8e03a"), Color("1c1d22"), Color("f0f0ee"), Color("2c6e9e")],
+	[Color("d9542b"), Color("24262c"), Color("2a2c31"), Color("d8d8d4")],
+	[Color("2b7f6d"), Color("33415c"), Color("e2b23a"), Color("1e1f23")],
+	[Color("3a5fae"), Color("1a1b1f"), Color("d23b3b"), Color("8fb34a")],
+	[Color("8c2f4f"), Color("4a4b50"), Color("e9e6df"), Color("b8442e")],
+	[Color("50545c"), Color("202126"), Color("47b0c4"), Color("d9a520")],
+]
+
+## Real OSM centerlines that TrafficManager.CORRIDORS does not carry.
+const LOCAL_CENTERLINES := {
+	"chavez_south": [[-29.9, 270.0], [-23.5, 564.1], [-21.8, 737.9], [-22.7, 1345.0]],
+	"se_40th_n": [[63.3, -485.9], [62.0, -155.7]],
+	"se_40th_s": [[87.6, -155.6], [86.1, 207.1]],
+	"salmon_w": [[-880.0, -409.5], [-58.0, -407.1]],
+	"salmon_e": [[-30.0, -407.0], [505.0, -405.5]],
+	"taylor_w": [[-980.0, -487.7], [-60.0, -486.6]],
+	"taylor_e": [[-32.0, -486.5], [470.0, -485.3]],
+	"laurelhurst_promenade": [[-613.0, -1113.6], [-587.8, -1104.8], [-561.2, -1093.2], [-528.3, -1086.5], [-499.2, -1085.0], [-479.6, -1081.7], [-427.2, -1081.6], [-388.3, -1085.9], [-368.2, -1089.9], [-344.7, -1089.9], [-320.6, -1093.2], [-285.0, -1094.6]],
+}
 
 ## Sidewalk patrols: [street, axis (0 = x, 1 = z), from, to, offset right of travel direction, walkers, dog-walkers].
-## Chavez's centerline runs north->south, so +offset is the WEST sidewalk; Hawthorne & Belmont run west->east, so
-## +offset is the SOUTH sidewalk. Ranges break at Stark (z=-961), Belmont (-650), Hawthorne (-158) & Chavez itself.
+## Chavez's centerline runs north->south, so +offset is the WEST sidewalk; the others run west->east, so +offset is
+## the SOUTH sidewalk. Ranges break at every street that carries AI traffic.
 const SIDEWALK_PATROLS := [
-	["chavez", 1, -1118.0, -978.0, 9.45, 1, 0],
-	["chavez", 1, -940.0, -674.0, 9.45, 1, 0],
-	["chavez", 1, -626.0, -184.0, 9.45, 1, 1],
-	["chavez", 1, -136.0, 320.0, 9.45, 4, 2],
-	["chavez", 1, -1118.0, -978.0, -9.45, 0, 1],
-	["chavez", 1, -940.0, -674.0, -9.45, 1, 0],
-	["chavez", 1, -632.0, -184.0, -9.45, 1, 0],
-	["chavez", 1, -136.0, -20.0, -9.45, 2, 1],     # stops north of the Station 9 apron...
-	["chavez", 1, 19.0, 320.0, -9.45, 3, 1],       # ...and resumes south of it
-	["hawthorne", 0, -560.0, -62.0, 8.49, 2, 0],
-	["hawthorne", 0, -560.0, -62.0, -8.49, 1, 1],
-	["hawthorne", 0, -14.0, 300.0, 8.49, 1, 1],
-	["hawthorne", 0, -14.0, 300.0, -8.49, 2, 0],
-	["belmont", 0, -540.0, -102.0, 8.49, 1, 1],
-	["belmont", 0, -540.0, -102.0, -8.49, 2, 0],
-	["belmont", 0, 14.0, 380.0, 7.69, 1, 0],
-	["belmont", 0, 14.0, 380.0, -7.69, 1, 0],
+	["chavez", 1, -1118.0, -978.0, 9.45, 2, 1],
+	["chavez", 1, -940.0, -674.0, 9.45, 3, 1],
+	["chavez", 1, -626.0, -184.0, 9.45, 5, 1],
+	["chavez", 1, -136.0, 320.0, 9.45, 9, 3],
+	["chavez", 1, -1118.0, -978.0, -9.45, 1, 1],
+	["chavez", 1, -940.0, -674.0, -9.45, 3, 0],
+	["chavez", 1, -632.0, -184.0, -9.45, 4, 1],
+	["chavez", 1, -136.0, -20.0, -9.45, 3, 1],     # stops north of the Station 9 apron...
+	["chavez", 1, 19.0, 320.0, -9.45, 7, 2],       # ...and resumes south of it
+	["chavez_south", 1, 328.0, 628.0, 9.45, 3, 1],
+	["chavez_south", 1, 328.0, 628.0, -9.45, 3, 0],
+	["chavez_south", 1, 674.0, 1335.0, 9.45, 3, 1],
+	["chavez_south", 1, 674.0, 1335.0, -9.45, 3, 0],
+	["hawthorne", 0, -560.0, -62.0, 8.49, 14, 1],
+	["hawthorne", 0, -560.0, -62.0, -8.49, 13, 1],
+	["hawthorne", 0, -14.0, 400.0, 8.49, 10, 1],
+	["hawthorne", 0, -14.0, 400.0, -8.49, 10, 1],
+	["belmont", 0, -600.0, -102.0, 8.49, 6, 1],
+	["belmont", 0, -600.0, -102.0, -8.49, 6, 1],
+	["belmont", 0, 14.0, 400.0, 7.69, 4, 1],
+	["belmont", 0, 14.0, 400.0, -7.69, 4, 0],
+	["division", 0, -560.0, -72.0, 8.49, 3, 1],
+	["division", 0, -560.0, -72.0, -8.49, 3, 0],
+	["division", 0, 10.0, 188.0, 8.49, 1, 0],
+	["division", 0, 10.0, 188.0, -8.49, 2, 1],
 ]
 
-## Real OSM footpaths inside Laurelhurst Park: [points, walkers, dog-walkers, joggers].
+## Real OSM footpaths: [points, walkers, dog-walkers, joggers].
 const PARK_PATROLS := [
-	[[[-88, -1129], [-89, -1124], [-88, -1116], [-86, -1109], [-80, -1099], [-76, -1092], [-80, -1087], [-93, -1089], [-108, -1090], [-130, -1088], [-132, -1072], [-132, -1056], [-134, -1052], [-142, -1043], [-150, -1034], [-156, -1027], [-160, -1017], [-161, -1008], [-161, -997], [-160, -989], [-157, -984], [-151, -981], [-149, -976]], 2, 2, 1],
+	# Laurelhurst Park: east entrance, both lakeside trails, promenade, north path & a line across the open lawn
+	[[[-88, -1129], [-89, -1124], [-88, -1116], [-86, -1109], [-80, -1099], [-76, -1092], [-80, -1087], [-93, -1089], [-108, -1090], [-130, -1088], [-132, -1072], [-132, -1056], [-134, -1052], [-142, -1043], [-150, -1034], [-156, -1027], [-160, -1017], [-161, -1008], [-161, -997], [-160, -989], [-157, -984], [-151, -981], [-149, -976]], 2, 1, 1],
 	[[[-97, -1228], [-106, -1218], [-121, -1201], [-131, -1190], [-144, -1176], [-157, -1165], [-170, -1160], [-184, -1154], [-197, -1144], [-216, -1135], [-229, -1129]], 1, 1, 3],
+	[[[-229.4, -1129.1], [-269.0, -1129.0], [-297.0, -1132.9], [-307.2, -1144.2], [-314.0, -1155.2], [-321.5, -1182.6], [-330.6, -1196.1], [-346.3, -1205.3], [-358.2, -1209.8], [-385.3, -1211.4], [-404.9, -1208.4], [-414.7, -1203.2], [-427.1, -1190.6], [-437.1, -1175.2], [-450.6, -1139.7], [-462.0, -1100.0]], 2, 1, 2],
+	[[[-279.0, -1094.6], [-244.2, -1091.4], [-177.8, -1088.3], [-142.0, -1088.4]], 2, 1, 1],
+	[[[-252.5, -1241.2], [-245.2, -1238.8], [-226.0, -1235.9], [-218.7, -1236.1], [-199.5, -1239.7], [-148.2, -1255.2], [-129.7, -1258.4], [-110.2, -1258.6], [-89.6, -1254.3]], 1, 0, 1],
+	[[[-270.0, -1108.0], [-310.0, -1112.0], [-350.0, -1125.0], [-385.0, -1150.0], [-400.0, -1180.0]], 2, 1, 0],
+	# Mt. Tabor Park: the real footpath loop around Reservoir 5
+	[[[1918.7, -164.7], [1929.5, -170.4], [1950.9, -192.4], [1965.0, -199.3], [1978.9, -202.4], [1995.9, -201.0], [2009.1, -196.4], [2032.9, -180.2], [2067.6, -143.7], [2089.3, -105.4], [2098.8, -76.9], [2103.9, -46.5], [2102.4, -25.4], [2093.9, -5.2], [2081.0, 7.6], [2068.0, 15.1], [2051.9, 20.0], [2037.1, 21.3], [2020.7, 18.1], [2008.2, 12.2], [1993.1, -0.4], [1986.5, -10.3], [1970.9, -47.0], [1957.6, -56.1], [1947.7, -55.4]], 3, 1, 3],
 ]
 
-## Riders at real TriMet stops: [street, axis, coordinate along the street, offset, facing]. facing: "curb" watches
-## for the bus, "+"/"-" turns along the street so a pair of riders chats face to face.
-const BUS_STOP_RIDERS := [
-	["chavez", 1, 125.0, -8.45, "+"],
-	["chavez", 1, 126.3, -8.45, "-"],
-	["chavez", 1, 120.3, 8.45, "curb"],
-	["chavez", 1, -127.5, -8.45, "curb"],
+## Real TriMet stops with riders: [street, axis, sidewalk offset, stop x, stop z, stroll from, stroll to]. The stroll
+## range is where passengers who got off may wander; like the patrols it never crosses a busy street.
+const BUS_STOPS := [
+	["chavez", 1, -9.45, -25.5, 128.1, 60.0, 190.0],
+	["chavez", 1, -9.45, -26.8, -125.4, -136.0, -24.0],
+	["chavez", 1, 9.45, -40.7, 118.2, 55.0, 185.0],
+	["chavez", 1, -9.45, -22.6, 299.6, 230.0, 360.0],
+	["hawthorne", 0, -8.49, -68.9, -166.7, -140.0, -62.0],
+	["hawthorne", 0, 8.49, -244.8, -150.3, -310.0, -180.0],
+	["hawthorne", 0, 8.49, -9.7, -148.6, -14.0, 70.0],
+	["belmont", 0, -8.49, -185.6, -652.5, -250.0, -120.0],
+	["belmont", 0, 7.69, 8.7, -652.4, -8.0, 90.0],
 ]
+const RIDERS_PER_STOP := 2
+const RIDERS_ABOARD := 12             # passengers already on the buses, who get off as buses call at the stops
+const BUS_DOOR_FRONT := 4.4           # metres ahead of the bus centre, matched to the doors on the bus model
+const BUS_DOOR_REAR := 0.1
+const BUS_STEP := 0.34                # low-floor entry height
+const CURB_EDGE := 2.0                # curb face, metres streetward of the sidewalk centre line
+
+## Extra cyclists: [street, axis, from, to, lane offset, riders, cruise m/s, busy arterial]
+const CYCLIST_ROUTES := [
+	["salmon_w", 0, -880.0, -58.0, 1.7, 2, 4.6, false],
+	["salmon_e", 0, -30.0, 505.0, 1.7, 2, 4.6, false],
+	["taylor_w", 0, -980.0, -60.0, 1.7, 2, 4.4, false],
+	["taylor_e", 0, -32.0, 470.0, 1.7, 2, 4.4, false],
+	["hawthorne", 0, -610.0, 450.0, 5.15, 4, 5.4, true],
+	["belmont", 0, -600.0, 430.0, 4.90, 4, 5.3, true],
+	["chavez", 1, -900.0, 430.0, 6.75, 4, 5.6, true],
+	["laurelhurst_promenade", 0, -612.0, -286.0, 0.75, 2, 3.4, false],
+]
+
+## Stray cats: [street, axis, coordinate, sidewalk offset]. Each prowls about +/- 12 m along the yard edge.
+const CAT_SPOTS := [
+	["chavez", 1, 62.0, -10.15], ["chavez", 1, -84.0, 10.15], ["chavez", 1, 212.0, 10.15],
+	["se_40th_n", 1, -240.0, 7.35], ["se_40th_n", 1, -350.0, -7.35], ["se_40th_s", 1, -60.0, 7.35], ["se_40th_s", 1, 90.0, -7.35],
+	["hawthorne", 0, -182.0, 9.05], ["hawthorne", 0, 118.0, -9.05],
+	["belmont", 0, -300.0, 9.05], ["belmont", 0, 130.0, -8.25],
+]
+## Stone retaining walls on the west side of SE 39th, opposite Station 9: [from z, to z].
+const CAT_WALLS := [[1.3, 11.1], [-8.3, -3.3], [-14.9, -9.7]]
+const CAT_WALL_X := -46.4
+const CAT_WALL_TOP := 0.565
+
+## Ground crows: [centre x, centre z, unit direction x, z, half length, half width, crows]
+const CROW_FLOCKS := [
+	[-112.0, -1108.0, 1.0, 0.0, 7.0, 6.0, 4], [-148.0, -1066.0, 1.0, 0.0, 7.0, 6.0, 3], [-262.0, -1112.0, 1.0, 0.0, 8.0, 6.0, 2],
+	[-17.5, 11.1, 1.0, 0.0, 7.0, 0.9, 3],
+	[-176.0, -150.1, 1.0, 0.0, 7.0, 0.30, 2], [-120.0, -164.9, 1.0, 0.0, 7.0, 0.30, 2], [64.0, -149.3, 1.0, 0.0, 7.0, 0.30, 2],
+]
+const CROW_POINTS := 9                # landing points baked per crow, so no surface lookups are needed at runtime
+
+
+## Limb nodes of one articulated character. Missing limbs stay null.
+class Rig:
+	var vis: Node3D
+	var head: Node3D
+	var tail: Node3D
+	var torso: Node3D
+	var arm_l: Node3D
+	var arm_r: Node3D
+	var forearm_l: Node3D
+	var forearm_r: Node3D
+	var leg_l: Node3D
+	var leg_r: Node3D
+	var shin_l: Node3D
+	var shin_r: Node3D
+	var quad: Array[Node3D] = []              # FL, FR, BL, BR
+	var quad_rest: Array[Vector3] = []
+	var wheel_f: Node3D
+	var wheel_r: Node3D
+	var crank: Node3D
+	var wing_l: Node3D
+	var wing_r: Node3D
+	var head_rest: Vector3 = Vector3.ZERO
+	var tail_rest: Vector3 = Vector3.ZERO
+	var meshes: Array[MeshInstance3D] = []
+	var tier: int = -1                        # 0 = animated + shadow, 1 = animated, 2 = drawn only, 3 = hidden
 
 
 class CityNPC:
 	var kind: Kind = Kind.WALKER
 	var body: AnimatableBody3D
 	var pivot: Node3D
+	var rig: Rig
 	var path: TrafficManager.LanePath
 	var dodge: PackedFloat32Array           # per path point sidestep around street furniture
 	var others: Array = []                  # every CityNPC sharing this sidewalk (including self)
 	var s: float = 0.0
+	var s_lo: float = 0.6                   # turn-around limits along the path
+	var s_hi: float = 0.0
 	var heading: int = 1                    # +1 / -1 along the path
 	var speed: float = 1.4
 	var cur_speed: float = 0.0
@@ -88,26 +252,115 @@ class CityNPC:
 	var lat: float = 0.0                    # metres right of the path line, relative to PATH direction
 	var lat_target: float = 0.0
 	var phase: float = 0.0
-	var step_len: float = 0.72
-	var bob: float = 0.045
+	var mood: float = 0.0                   # constant per person, desynchronises idle motion
+	var step_len: float = 0.86
+	var size: float = 1.0
 	var paused: bool = false
 	var home_yaw: float = 0.0
+	var phone: bool = false
 	var dog: Node3D
+	var dog_rig: Rig
+	var dog_size: float = 1.0
 	var leash: MeshInstance3D
-	var dog_neck: Vector3 = Vector3.ZERO    # collar position in dog space
-	var hand: Vector3 = Vector3.ZERO
+	# TriMet riders only
+	var ride: Ride = Ride.NONE
+	var stop: BusStop
+	var slot: int = -1
+	var leg: int = 0                        # waypoint within the boarding / alighting sequence
+	var delay: float = 0.0
+	var ahead: CityNPC                      # the rider in front of us in the boarding queue
+	var bus: TrafficManager.AIVehicle
+	var step_up: float = 0.0
+
+
+class BusStop:
+	var pos: Vector2
+	var path: TrafficManager.LanePath
+	var dodge: PackedFloat32Array
+	var s0: float = 0.0
+	var s_lo: float = 0.0
+	var s_hi: float = 0.0
+	var curb: float = 1.0                   # sign of `lat` that points at the street
+	var travel: float = 1.0                 # bus travel direction along the path
+	var slots: Array[CityNPC] = []
+	var group: Array = []
+	var bus: TrafficManager.AIVehicle
+
+
+class CityCyclist:
+	var body: AnimatableBody3D
+	var pivot: Node3D
+	var rig: Rig
+	var path: TrafficManager.LanePath
+	var others: Array = []
+	var s: float = 0.0
+	var base_speed: float = 5.0
+	var cur_speed: float = 0.0
+	var target: float = 0.0
+	var wheel_a: float = 0.0
+	var crank_a: float = 0.0
+	var lean: float = 0.0
+	var mood: float = 0.0
+	var busy: bool = false
+	var gates: PackedFloat32Array = PackedFloat32Array()   # arc lengths where an arterial U-turn begins
+	var gate_wait: float = 0.0
+	var gate_open: int = -1
+
+
+class StreetCat:
+	var root: Node3D
+	var rig: Rig
+	var path: TrafficManager.LanePath
+	var dodge: PackedFloat32Array
+	var s: float = 0.0
+	var heading: int = 1
+	var speed: float = 0.4
+	var cur_speed: float = 0.0
+	var yaw: float = 0.0
+	var phase: float = 0.0
+	var sit: float = 0.0                    # 0 = prowling, 1 = seated
+	var seated: bool = false
+	var timer: float = 0.0
+
+
+class GroundCrow:
+	var root: Node3D
+	var rig: Rig
+	var points: PackedVector3Array = PackedVector3Array()
+	var pos: Vector3 = Vector3.ZERO
+	var from: Vector3 = Vector3.ZERO
+	var to: Vector3 = Vector3.ZERO
+	var yaw: float = 0.0
+	var act: CrowDo = CrowDo.IDLE
+	var t: float = 0.0
+	var dur: float = 1.0
+	var pitch: float = 0.0
+	var spread: float = 0.0
 
 
 var world_data: WorldData
 var engine9_ref: Engine9Controller
+var traffic_ref: TrafficManager
 var npcs: Array[CityNPC] = []
+var cyclists: Array[CityCyclist] = []
+var cats: Array[StreetCat] = []
+var crows: Array[GroundCrow] = []
+var bus_stops: Array[BusStop] = []
+## Running totals, handy for the HUD and for tests.
+var boarded_total: int = 0
+var alighted_total: int = 0
 
-var _probe: TrafficManager.SurfaceProbe
+var _probe: TrafficManager.SurfaceProbe       # sidewalks & roads
+var _ground: TrafficManager.SurfaceProbe      # lawns & trails
+var _hero: TrafficManager.SurfaceProbe        # Station 9 site
 var _obstacles: PackedVector2Array = PackedVector2Array()
 var _buildings: Array = []            # [centre: Vector2, half extents: Vector2, yaw, bounding radius]
-var _ped_scenes: Array[PackedScene] = []
-var _dog_specs: Array[Dictionary] = []
+var _walls: PackedVector3Array = PackedVector3Array()
+var _scenes: Dictionary = {}          # model path -> PackedScene
+var _mats: Dictionary = {}            # "slot|colour" -> shared tinted material, so characters keep batching
+var _aboard: Array[CityNPC] = []
 var _leash_mesh: CylinderMesh
+var _phone_mesh: BoxMesh
 var _rng := RandomNumberGenerator.new()
 var _tick: int = 0
 var _time: float = 0.0
@@ -115,44 +368,96 @@ var _model_i: int = 0
 var _dog_i: int = 0
 
 
-func spawn_living_npcs(wd: WorldData, e9: Engine9Controller = null) -> void:
+func spawn_living_npcs(wd: WorldData, e9: Engine9Controller = null, traffic_mgr_ref: TrafficManager = null) -> void:
 	world_data = wd
 	engine9_ref = e9
+	traffic_ref = traffic_mgr_ref
+	if traffic_ref == null:
+		_find_traffic()
 	if world_data == null:
 		return
 	_rng.seed = 39091706
-	for p: String in PED_MODELS:
-		if ResourceLoader.exists(p):
-			var sc := load(p) as PackedScene
-			if sc != null:
-				_ped_scenes.append(sc)
-	if _ped_scenes.is_empty():
-		push_warning("LivingCityNPCManager: no pedestrian models available")
-		return
-	_load_dogs()
+	for p: String in [PED_MODEL, DOG_MODEL, CAT_MODEL, CROW_MODEL, CYCLIST_MODEL]:
+		var sc: PackedScene = load(p) as PackedScene if ResourceLoader.exists(p) else null
+		if sc != null:
+			_scenes[p] = sc
+		else:
+			push_warning("LivingCityNPCManager: %s is missing. Run scripts/build_v9_animated_characters.py and re-import." % p)
+	_build_leash_mesh()
 	_load_obstacles()
 	_probe = TrafficManager.SurfaceProbe.new()
 	_probe.add_glb("res://assets_v4/pbot_sidewalks_v4.glb")
 	_probe.add_glb("res://assets_v4/roads_v7_seamless.glb")
+	_ground = TrafficManager.SurfaceProbe.new()
+	_ground.add_glb("res://assets_v4/terrain_roads_v4.glb")
+	_hero = TrafficManager.SurfaceProbe.new()
+	_hero.add_glb("res://assets_v4/station9_v4_pbr.glb")
 
-	for row: Array in SIDEWALK_PATROLS:
-		var center := _slice(TrafficManager.corridor_centerline(row[0], 1.5), row[1], row[2], row[3])
-		_spawn_patrol(center, float(row[4]), row[5], row[6], 0, row[0] == "chavez")
-	for row: Array in PARK_PATROLS:
-		_spawn_patrol(TrafficManager.LanePath.smooth_centerline(row[0] as Array, 1.5), 0.0, row[1], row[2], row[3], false)
-	for row: Array in BUS_STOP_RIDERS:
-		_spawn_rider(row)
+	if _scenes.has(PED_MODEL):
+		for row: Array in SIDEWALK_PATROLS:
+			var center := _slice(_centerline(row[0], 1.5), row[1], row[2], row[3])
+			_spawn_patrol(center, float(row[4]), row[5], row[6], 0, row[0] == "chavez")
+		for row: Array in PARK_PATROLS:
+			_spawn_patrol(TrafficManager.LanePath.smooth_centerline(row[0] as Array, 1.5), 0.0, row[1], row[2], row[3], false)
+		for row: Array in BUS_STOPS:
+			_spawn_bus_stop(row)
+		if not bus_stops.is_empty():
+			for i in range(RIDERS_ABOARD):
+				_send_aboard(_make_rider(bus_stops[i % bus_stops.size()]))
+	if _scenes.has(CYCLIST_MODEL):
+		for row: Array in CYCLIST_ROUTES:
+			_spawn_cyclists(row)
+	if _scenes.has(CAT_MODEL):
+		_spawn_cats()
+	if _scenes.has(CROW_MODEL):
+		for row: Array in CROW_FLOCKS:
+			_spawn_crows(row)
 
 	_probe = null
+	_ground = null
+	_hero = null
 	_obstacles.clear()
 	_buildings.clear()
+	_walls.clear()
 	for n in npcs:
-		_animate(n, 0.0)
+		_place(n)
+		_pose_person(n)
+	var c := population()
+	print("  LivingCityNPCManager V9: %d walkers & joggers, %d dog-walkers, %d riders at %d TriMet stops (+%d on buses), %d cyclists, %d cats, %d crows" % [
+		c["walkers"] + c["joggers"], c["dog_walkers"], c["waiting"], bus_stops.size(), c["aboard"], c["cyclists"], c["cats"], c["crows"]])
+
+
+## Head count by role, e.g. {"walkers": 118, "dog_walkers": 28, ...}.
+func population() -> Dictionary:
+	var c := {"walkers": 0, "joggers": 0, "dog_walkers": 0, "dogs": 0, "waiting": 0, "aboard": 0, "riders_moving": 0,
+		"cyclists": cyclists.size(), "cats": cats.size(), "crows": crows.size()}
+	for n in npcs:
+		if n.dog != null:
+			c["dogs"] += 1
+		if n.ride == Ride.NONE:
+			c[["walkers", "dog_walkers", "joggers", "waiting"][n.kind]] += 1
+		elif n.ride == Ride.WAIT:
+			c["waiting"] += 1
+		elif n.ride == Ride.ABOARD:
+			c["aboard"] += 1
+		else:
+			c["riders_moving"] += 1
+	return c
+
+
+func _find_traffic() -> void:
+	var host := get_parent()
+	if host == null:
+		return
+	for c in host.get_children():
+		if c is TrafficManager:
+			traffic_ref = c as TrafficManager
+			return
 
 
 # --- Assets -----------------------------------------------------------------------------------------------------
 
-func _load_dogs() -> void:
+func _build_leash_mesh() -> void:
 	_leash_mesh = CylinderMesh.new()
 	_leash_mesh.top_radius = 0.007
 	_leash_mesh.bottom_radius = 0.007
@@ -163,37 +468,95 @@ func _load_dogs() -> void:
 	mat.albedo_color = Color(0.05, 0.045, 0.05)
 	mat.roughness = 0.8
 	_leash_mesh.material = mat
-	for p: String in DOG_MODELS:
-		if not ResourceLoader.exists(p):
-			continue
-		var sc := load(p) as PackedScene
-		if sc == null:
-			continue
-		var probe_inst := sc.instantiate() as Node3D
-		if probe_inst == null:
-			continue
-		var ab := _tree_aabb(probe_inst, Transform3D.IDENTITY)
-		probe_inst.free()
-		if ab.size.y < 0.01:
-			continue
-		# Keep correctly sized dogs as authored; rescale anything that isn't retriever-sized.
-		var k := 1.0 if ab.size.y > 0.5 and ab.size.y < 0.85 else DOG_HEIGHT / ab.size.y
-		_dog_specs.append({"scene": sc, "scale": k, "drop": -ab.position.y * k,
-			"neck": Vector3(0.0, ab.size.y * k * 0.70, -ab.size.z * k * 0.27)})
+	_phone_mesh = BoxMesh.new()
+	_phone_mesh.size = Vector3(0.074, 0.150, 0.009)
+	_phone_mesh.material = mat
 
 
-func _tree_aabb(n: Node, parent_xf: Transform3D) -> AABB:
-	var xf := parent_xf
-	if n is Node3D:
-		xf = parent_xf * (n as Node3D).transform
-	var out := AABB()
+func _make_rig(model: String, tints: Dictionary, drop: Array = []) -> Rig:
+	## Instantiate a model, remove the optional parts in `drop`, tint it, and look its limbs up by name.
+	var r := Rig.new()
+	r.vis = (_scenes[model] as PackedScene).instantiate() as Node3D
+	for nm: String in drop:
+		var extra := r.vis.find_child(nm, true, false)
+		if extra != null:
+			extra.get_parent().remove_child(extra)
+			extra.free()
+	r.head = _limb(r, "Head")
+	r.tail = _limb(r, "Tail")
+	r.torso = _limb(r, "Body")
+	r.arm_l = _limb(r, "Arm_L")
+	r.arm_r = _limb(r, "Arm_R")
+	r.forearm_l = _limb(r, "Forearm_L")
+	r.forearm_r = _limb(r, "Forearm_R")
+	r.leg_l = _limb(r, "Leg_L")
+	r.leg_r = _limb(r, "Leg_R")
+	r.shin_l = _limb(r, "Shin_L")
+	r.shin_r = _limb(r, "Shin_R")
+	r.wheel_f = _limb(r, "Wheel_F")
+	r.wheel_r = _limb(r, "Wheel_R")
+	r.crank = _limb(r, "Crank_Pedals")
+	r.wing_l = _limb(r, "Wing_L")
+	r.wing_r = _limb(r, "Wing_R")
+	for nm: String in ["Leg_FL", "Leg_FR", "Leg_BL", "Leg_BR"]:
+		var q := _limb(r, nm)
+		if q != null:
+			r.quad.append(q)
+			r.quad_rest.append(q.position)
+	if r.head != null:
+		r.head_rest = r.head.position
+	if r.tail != null:
+		r.tail_rest = r.tail.position
+	_collect_meshes(r.vis, r.meshes)
+	for mi in r.meshes:
+		mi.visibility_range_end = CULL_DIST
+		mi.visibility_range_end_margin = 14.0
+		mi.visibility_range_fade_mode = GeometryInstance3D.VISIBILITY_RANGE_FADE_SELF
+		mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		for i in range(mi.mesh.get_surface_count()):
+			var base := mi.mesh.surface_get_material(i) as StandardMaterial3D
+			if base != null and tints.has(base.resource_name):
+				mi.set_surface_override_material(i, _tinted(base, tints[base.resource_name]))
+	return r
+
+
+func _limb(r: Rig, nm: String) -> Node3D:
+	return r.vis.find_child(nm, true, false) as Node3D
+
+
+func _collect_meshes(n: Node, out: Array[MeshInstance3D]) -> void:
 	if n is MeshInstance3D and (n as MeshInstance3D).mesh != null:
-		out = xf * (n as MeshInstance3D).mesh.get_aabb()
+		out.append(n as MeshInstance3D)
 	for c in n.get_children():
-		var sub := _tree_aabb(c, xf)
-		if sub.has_surface():
-			out = out.merge(sub) if out.has_surface() else sub
-	return out
+		_collect_meshes(c, out)
+
+
+func _tinted(base: StandardMaterial3D, col: Color) -> StandardMaterial3D:
+	var key := "%s|%s" % [base.resource_name, col.to_html(false)]
+	if not _mats.has(key):
+		var m := base.duplicate() as StandardMaterial3D
+		m.albedo_color = col
+		_mats[key] = m
+	return _mats[key]
+
+
+func _set_tier(r: Rig, root: Node3D, d2: float) -> int:
+	## Detail level from squared camera distance, with a few metres of hysteresis at each boundary.
+	var t := 3
+	var slack := 0.0
+	for i in range(3):
+		slack = 4.0 if r.tier <= i and r.tier >= 0 else 0.0
+		var lim: float = [SHADOW_DIST, ANIM_DIST, HIDE_DIST][i] + slack
+		if d2 < lim * lim:
+			t = i
+			break
+	if t != r.tier:
+		if (t == 0) != (r.tier == 0):
+			for mi in r.meshes:
+				mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON if t == 0 else GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		root.visible = t < 3
+		r.tier = t
+	return t
 
 
 func _load_obstacles() -> void:
@@ -210,19 +573,41 @@ func _load_obstacles() -> void:
 			if e is Array and (e as Array).size() >= 3:
 				_obstacles.append(Vector2(float(e[0]), float(e[2])))
 	# Building footprints [gx, gz, len_u, len_v, yaw, ...] around the patrolled streets.
-	var zone := Rect2(-640.0, -1260.0, 1120.0, 1640.0)
+	var zone := Rect2(-680.0, -1260.0, 1180.0, 2620.0)
 	for key: String in ["building_obbs", "walkin_colliders"]:
 		for e: Variant in (data.get(key, []) as Array):
 			if e is Array and (e as Array).size() >= 5 and zone.has_point(Vector2(float(e[0]), float(e[1]))):
 				var half := Vector2(float(e[2]), float(e[3])) * 0.5
 				_buildings.append([Vector2(float(e[0]), float(e[1])), half, float(e[4]), half.length()])
+	for e: Variant in (data.get("retaining_walls", []) as Array):
+		if e is Array and (e as Array).size() >= 3 and absf(float(e[0]) - CAT_WALL_X) < 0.5:
+			_walls.append(Vector3(float(e[0]), float(e[1]), float(e[2])))
+	# Street furniture placed by the living-city and Mt. Tabor builders.
+	for src: Array in [["res://data/living_city_props.json", ["trash_can_city", "mailbox_usps_blue", "cafe_table_umbrella"]],
+			["res://data/mt_tabor_park_hero.json", ["trail_lamps", "trail_signs", "benches"]],
+			["res://data/laurelhurst_park_hero.json", ["park_lamps", "boulders"]]]:
+		if not FileAccess.file_exists(src[0]):
+			continue
+		var props: Variant = JSON.parse_string(FileAccess.get_file_as_string(src[0]))
+		if typeof(props) != TYPE_DICTIONARY:
+			continue
+		for key: String in src[1]:
+			for e: Variant in ((props as Dictionary).get(key, []) as Array):
+				if e is Array and (e as Array).size() >= 3:
+					_obstacles.append(Vector2(float(e[0]), float(e[2])))
 	# Hand-placed hero props around Station 9 (see main.gd _populate_v5_solid_hero_props_and_npcs).
 	var cx := world_data.chavez_x
 	for q: Vector2 in [Vector2(cx - 9.0, -7.1), Vector2(cx - 9.0, -5.9), Vector2(cx - 8.6, -9.2), Vector2(cx - 8.4, 1.8), Vector2(cx - 8.6, 14.5), Vector2(cx + 8.8, -21.0)]:
 		_obstacles.append(q)
 
 
-# --- Spawning ---------------------------------------------------------------------------------------------------
+# --- Paths ------------------------------------------------------------------------------------------------------
+
+func _centerline(street: String, step: float) -> PackedVector2Array:
+	if LOCAL_CENTERLINES.has(street):
+		return TrafficManager.LanePath.smooth_centerline(LOCAL_CENTERLINES[street] as Array, step)
+	return TrafficManager.corridor_centerline(street, step)
+
 
 func _slice(center: PackedVector2Array, axis: int, from: float, to: float) -> PackedVector2Array:
 	var out := PackedVector2Array()
@@ -235,8 +620,30 @@ func _slice(center: PackedVector2Array, axis: int, from: float, to: float) -> Pa
 
 func _bake_path(center: PackedVector2Array, off: float) -> TrafficManager.LanePath:
 	var lp := TrafficManager.LanePath.make_open(center, off)
-	lp.drape(world_data, _probe, 0.005, DEM_RISE)
+	if off != 0.0:
+		lp.drape(world_data, _probe, 0.005, DEM_RISE)
+	else:
+		_drape_on_ground(lp)
 	return lp
+
+
+func _ground_y(x: float, z: float) -> float:
+	## Rendered surface: paving first, then the lawn (which is drawn ~0.16 m below the DEM), then the DEM itself.
+	var dem := world_data.sample_height(x, z)
+	var h := _probe.height(x, z, dem, -INF)
+	if h == -INF:
+		h = _ground.height(x, z, dem, dem)
+	return h
+
+
+func _drape_on_ground(lp: TrafficManager.LanePath) -> void:
+	var n := lp.pts.size()
+	var ys := PackedFloat32Array()
+	ys.resize(n)
+	for i in range(n):
+		ys[i] = _ground_y(lp.pts[i].x, lp.pts[i].z) + 0.005
+	for i in range(n):
+		lp.pts[i].y = ys[maxi(i - 1, 0)] * 0.25 + ys[i] * 0.5 + ys[mini(i + 1, n - 1)] * 0.25
 
 
 func _bake_dodge(path: TrafficManager.LanePath) -> PackedFloat32Array:
@@ -329,6 +736,27 @@ func _in_building(p: Vector2, near: Array) -> bool:
 	return false
 
 
+func _near_buildings(lo: Vector2, hi: Vector2) -> Array:
+	var near: Array = []
+	for b: Array in _buildings:
+		if Rect2(lo, hi - lo).grow(float(b[3]) + 2.0).has_point(b[0]):
+			near.append(b)
+	return near
+
+
+func _clear_dodge(path: TrafficManager.LanePath, shift: PackedFloat32Array) -> PackedFloat32Array:
+	## Furniture sidestep, except that a pole never pushes anyone back into a wall they are already squeezing past.
+	var dodge := _bake_dodge(path)
+	for i in range(dodge.size()):
+		if is_nan(shift[i]):
+			dodge[i] = 0.0
+		elif absf(shift[i]) > 0.05:
+			dodge[i] = shift[i]
+	return dodge
+
+
+# --- Spawning people --------------------------------------------------------------------------------------------
+
 func _spawn_patrol(center: PackedVector2Array, off: float, walkers: int, dog_walkers: int, joggers: int, busy: bool) -> void:
 	var total := walkers + dog_walkers + joggers
 	if total == 0 or center.size() < 4:
@@ -381,10 +809,7 @@ func _spawn_group(center: PackedVector2Array, shift: PackedFloat32Array, off: fl
 	if center.size() < 4:
 		return
 	var path := _bake_path(center, off)
-	var dodge := _bake_dodge(path)
-	for i in range(dodge.size()):
-		# Where a building already pushes us curbward, never let a pole push us back into the wall.
-		dodge[i] = shift[i] if absf(shift[i]) > 0.05 else dodge[i]
+	var dodge := _clear_dodge(path, shift)
 	var group: Array = []
 	var kinds: Array[Kind] = []
 	for i in range(total):
@@ -402,12 +827,12 @@ func _spawn_group(center: PackedVector2Array, shift: PackedFloat32Array, off: fl
 		n.path = path
 		n.dodge = dodge
 		n.others = group
+		n.s_hi = path.length - 0.6
 		n.s = path.length * (float(i) + _rng.randf_range(0.25, 0.75)) / float(total)
 		n.heading = 1 if (i + (1 if off > 0.0 else 0)) % 2 == 0 else -1
 		if n.kind == Kind.JOGGER:
 			n.speed = _rng.randf_range(2.7, 3.2)
-			n.step_len = 1.05
-			n.bob = 0.06
+			n.step_len = 1.20
 		else:
 			n.speed = _rng.randf_range(1.25, 1.65 if not busy else 1.55)
 		n.cur_speed = n.speed
@@ -417,79 +842,127 @@ func _spawn_group(center: PackedVector2Array, shift: PackedFloat32Array, off: fl
 		group.append(n)
 
 
-func _spawn_rider(row: Array) -> void:
+func _spawn_bus_stop(row: Array) -> void:
 	var axis: int = row[1]
-	var at: float = row[2]
-	var center := _slice(TrafficManager.corridor_centerline(row[0], 1.0), axis, at - 6.0, at + 6.0)
-	if center.size() < 4:
+	var off: float = row[2]
+	var lo: float = minf(row[5], row[4 if axis == 1 else 3] - 5.0)
+	var hi: float = maxf(row[6], row[4 if axis == 1 else 3] + 5.0)
+	var center := _slice(_centerline(row[0], 1.5), axis, lo, hi)
+	if center.size() < 8:
 		return
-	var path := _bake_path(center, float(row[3]))
+	var b := BusStop.new()
+	b.pos = Vector2(row[3], row[4])
+	b.curb = -signf(off)
+	b.travel = signf(off)
+	var shift := _curb_shift(TrafficManager.LanePath.make_open(center, off), b.curb)
+	b.path = _bake_path(center, off)
+	b.dodge = _clear_dodge(b.path, shift)
+	var at := 0
+	for i in range(b.path.pts.size()):
+		if Vector2(b.path.pts[i].x, b.path.pts[i].z).distance_squared_to(b.pos) < Vector2(b.path.pts[at].x, b.path.pts[at].z).distance_squared_to(b.pos):
+			at = i
+	if is_nan(shift[at]):
+		push_warning("LivingCityNPCManager: the sidewalk at TriMet stop %s is blocked by a building" % b.pos)
+		return
+	b.s0 = b.path.cum[at]
+	# Strolls stay on the stretch of sidewalk around the stop that no building closes off.
+	var i_lo := at
+	var i_hi := at
+	while i_lo > 0 and not is_nan(shift[i_lo - 1]):
+		i_lo -= 1
+	while i_hi < shift.size() - 1 and not is_nan(shift[i_hi + 1]):
+		i_hi += 1
+	b.s_lo = b.path.cum[i_lo] + 0.6
+	b.s_hi = b.path.cum[i_hi] - 0.6
+	b.slots.resize(RIDERS_PER_STOP + 1)
+	bus_stops.append(b)
+	for k in range(RIDERS_PER_STOP):
+		var n := _make_rider(b)
+		_take_slot(n, k)
+		_settle(n)
+
+
+func _make_rider(b: BusStop) -> CityNPC:
 	var n := _make_npc(Kind.WAITING)
-	n.path = path
-	n.dodge = PackedFloat32Array()
-	n.dodge.resize(path.pts.size())
-	var best := INF
-	for i in range(path.pts.size()):
-		var c := path.pts[i].x if axis == 0 else path.pts[i].z
-		if absf(c - at) < best:
-			best = absf(c - at)
-			n.s = path.cum[i]
-	var d := path.dir_at(n.s)
-	match str(row[4]):
-		"+": n.home_yaw = atan2(-d.x, -d.y)
-		"-": n.home_yaw = atan2(d.x, d.y)
-		_:
-			var to_curb := Vector2(-d.y, d.x) * -signf(float(row[3]))
-			n.home_yaw = atan2(-to_curb.x, -to_curb.y)
-	n.yaw = n.home_yaw
+	n.speed = _rng.randf_range(1.3, 1.5)
+	_join_stop(n, b)
+	return n
+
+
+func _join_stop(n: CityNPC, b: BusStop) -> void:
+	n.stop = b
+	n.path = b.path
+	n.dodge = b.dodge
+	n.others = b.group
+	n.s_lo = b.s_lo
+	n.s_hi = b.s_hi
 
 
 func _make_npc(kind: Kind) -> CityNPC:
 	var n := CityNPC.new()
 	n.kind = kind
 	n.phase = _rng.randf() * TAU
-	var body := AnimatableBody3D.new()
-	body.name = "NPC_%s_%d" % [Kind.keys()[kind], npcs.size()]
-	body.sync_to_physics = false
-	body.collision_layer = NPC_LAYER
-	body.collision_mask = 0
-	var cyl := CylinderShape3D.new()
-	cyl.radius = 0.30
-	cyl.height = 1.75
-	var cs := CollisionShape3D.new()
-	cs.shape = cyl
-	cs.position.y = 0.875
-	body.add_child(cs)
+	n.mood = _rng.randf() * 100.0
+	n.size = _rng.randf_range(0.94, 1.05)
+	n.phone = kind == Kind.WAITING and _rng.randf() < 0.45
+	n.body = _make_body("NPC_%s_%d" % [Kind.keys()[kind], npcs.size()], 0.30, 1.75)
 	n.pivot = Node3D.new()
 	n.pivot.name = "Gait"
-	body.add_child(n.pivot)
-	var vis := _ped_scenes[_model_i % _ped_scenes.size()].instantiate() as Node3D
+	n.body.add_child(n.pivot)
+	var fit: Array = OUTFITS[_model_i % OUTFITS.size()]
+	# Independent strides through the lists, so the same jacket rarely comes with the same head.
+	var hair: int = (_model_i * 7 + _model_i / 10) % 3
+	var drop: Array = [["Beanie", "Hair_Long"], ["Beanie", "Hair_Short"], ["Hair_Short", "Hair_Long"]][hair].duplicate()
+	if kind == Kind.JOGGER or _rng.randf() < 0.62:
+		drop.append("Backpack")
+	var skin := (_model_i * 3 + _model_i / 5) % SKIN_TONES.size()
+	var hair_tone := (_model_i * 5 + _model_i / 6) % (HAIR_TONES.size() if skin < 2 else 3 if skin == 2 else 2)
+	n.rig = _make_rig(PED_MODEL, {"Jacket": fit[0], "Pants": fit[1], "Beanie": fit[2], "Shoes": fit[3],
+		"Skin": SKIN_TONES[skin], "Hair": HAIR_TONES[hair_tone]}, drop)
 	_model_i += 1
-	# Slight height variation so four models don't read as clones.
-	vis.scale = Vector3.ONE * _rng.randf_range(0.96, 1.04)
-	_apply_cull_dist(vis, CULL_DIST)
-	n.pivot.add_child(vis)
-	n.body = body
-	if kind == Kind.DOG_WALKER and not _dog_specs.is_empty():
+	n.rig.vis.scale = Vector3.ONE * n.size
+	n.pivot.add_child(n.rig.vis)
+	if n.phone and n.rig.forearm_r != null:
+		var phone := MeshInstance3D.new()
+		phone.name = "Phone"
+		phone.mesh = _phone_mesh
+		phone.position = Vector3(-0.012, -0.315, -0.050)
+		phone.rotation.x = 0.25
+		phone.visibility_range_end = 60.0
+		phone.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		n.rig.forearm_r.add_child(phone)
+	if kind == Kind.DOG_WALKER and _scenes.has(DOG_MODEL):
 		_attach_dog(n)
-	add_child(body)
+	add_child(n.body)
 	npcs.append(n)
 	return n
 
 
+func _make_body(nm: String, radius: float, height: float) -> AnimatableBody3D:
+	var body := AnimatableBody3D.new()
+	body.name = nm
+	body.sync_to_physics = false
+	body.collision_layer = NPC_LAYER
+	body.collision_mask = 0
+	var cyl := CylinderShape3D.new()
+	cyl.radius = radius
+	cyl.height = height
+	var cs := CollisionShape3D.new()
+	cs.shape = cyl
+	cs.position.y = height * 0.5
+	body.add_child(cs)
+	return body
+
+
 func _attach_dog(n: CityNPC) -> void:
-	var spec := _dog_specs[_dog_i % _dog_specs.size()]
+	var coat: Array = DOG_COATS[_dog_i % DOG_COATS.size()]
 	_dog_i += 1
-	var k: float = spec["scale"]
+	n.dog_size = float(coat[4]) * _rng.randf_range(0.96, 1.04)
 	n.dog = Node3D.new()
 	n.dog.name = "Dog"
-	var vis := (spec["scene"] as PackedScene).instantiate() as Node3D
-	vis.scale *= k
-	vis.position.y += float(spec["drop"])
-	_apply_cull_dist(vis, CULL_DIST)
-	n.dog.add_child(vis)
-	n.dog_neck = spec["neck"]
-	n.hand = Vector3(0.27, 0.86, -0.06)
+	n.dog_rig = _make_rig(DOG_MODEL, {"FurMain": coat[0], "FurLight": coat[1], "FurDark": coat[2], "Collar": coat[3]})
+	n.dog_rig.vis.scale = Vector3.ONE * n.dog_size
+	n.dog.add_child(n.dog_rig.vis)
 	n.body.add_child(n.dog)
 	n.leash = MeshInstance3D.new()
 	n.leash.name = "Leash"
@@ -499,36 +972,234 @@ func _attach_dog(n: CityNPC) -> void:
 	n.body.add_child(n.leash)
 
 
-func _apply_cull_dist(node: Node, dist: float) -> void:
-	if node is GeometryInstance3D:
-		(node as GeometryInstance3D).visibility_range_end = dist
-	for c in node.get_children():
-		_apply_cull_dist(c, dist)
+# --- Spawning cyclists, cats & crows ----------------------------------------------------------------------------
+
+func _spawn_cyclists(row: Array) -> void:
+	var center := _slice(_centerline(row[0], 2.0), row[1], row[2], row[3])
+	if center.size() < 8:
+		return
+	var path := TrafficManager.LanePath.make_loop(center, row[4])
+	path.drape(world_data, _probe, 0.01, 0.06)
+	var count: int = row[5]
+	var group: Array = []
+	# On arterials the U-turn at each end crosses both car lanes, so riders wait there for a gap in traffic.
+	var gates := PackedFloat32Array()
+	if row[7]:
+		gates = PackedFloat32Array([path.cum[center.size() - 1], path.cum[mini(_loop_return_end(center, row[4]), path.cum.size() - 1)]])
+	for i in range(count):
+		var c := CityCyclist.new()
+		c.body = _make_body("NPC_CYCLIST_%d" % cyclists.size(), 0.34, 1.75)
+		c.pivot = Node3D.new()
+		c.pivot.name = "Lean"
+		c.body.add_child(c.pivot)
+		var kit: Array = KITS[cyclists.size() % KITS.size()]
+		c.rig = _make_rig(CYCLIST_MODEL, {"Jacket": kit[0], "Pants": kit[1], "Helmet": kit[2], "Frame": kit[3],
+			"Skin": SKIN_TONES[(cyclists.size() * 2 + 1) % SKIN_TONES.size()], "Hair": HAIR_TONES[cyclists.size() % 2]})
+		c.pivot.add_child(c.rig.vis)
+		c.path = path
+		c.others = group
+		c.busy = row[7]
+		c.gates = gates
+		c.s = path.length * (float(i) + _rng.randf_range(0.2, 0.8)) / float(count)
+		c.base_speed = float(row[6]) * _rng.randf_range(0.92, 1.10)
+		c.cur_speed = c.base_speed
+		c.target = c.base_speed
+		c.crank_a = _rng.randf() * TAU
+		c.mood = _rng.randf() * 100.0
+		group.append(c)
+		cyclists.append(c)
+		add_child(c.body)
+		_place_cyclist(c, 0.0)
+		_pose_cyclist(c)
+
+
+func _loop_return_end(center: PackedVector2Array, off: float) -> int:
+	## Index of the last straight point before the second U-turn of LanePath.make_loop (out, arc, back, arc).
+	var arc := maxi(5, int(ceil(PI * off / 1.2))) - 1
+	return center.size() * 2 + arc - 1
+
+
+func _spawn_cats() -> void:
+	for z: Array in CAT_WALLS:
+		# Along the top of the stone walls, following the height of each wall block.
+		var line := PackedVector2Array()
+		var tops := PackedFloat32Array()
+		var at: float = z[0]
+		while at <= float(z[1]) + 0.01:
+			var best := INF
+			var top := 0.0
+			for w in _walls:
+				if absf(w.z - at) < best:
+					best = absf(w.z - at)
+					top = w.y + CAT_WALL_TOP
+			if best > 1.3:
+				break
+			line.append(Vector2(CAT_WALL_X, at))
+			tops.append(top)
+			at += 0.35
+		if line.size() < 6:
+			continue
+		var lp := TrafficManager.LanePath.make_open(line, 0.0)
+		for i in range(lp.pts.size()):
+			lp.pts[i].y = tops[i]
+		_add_cat(lp, _zeros(lp.pts.size()))
+	for row: Array in CAT_SPOTS:
+		var center := _slice(_centerline(row[0], 1.0), row[1], float(row[2]) - 12.0, float(row[2]) + 12.0)
+		if center.size() < 8:
+			continue
+		var off: float = row[3]
+		var shift := _curb_shift(TrafficManager.LanePath.make_open(center, off), -signf(off))
+		# Keep the longest stretch that no building blocks.
+		var best_a := 0
+		var best_n := 0
+		var run := 0
+		for i in range(shift.size()):
+			run = 0 if is_nan(shift[i]) else run + 1
+			if run > best_n:
+				best_n = run
+				best_a = i - run + 1
+		if best_n < 6:
+			push_warning("LivingCityNPCManager: no room for a cat on %s at %.0f" % [row[0], row[2]])
+			continue
+		var path := _bake_path(center.slice(best_a, best_a + best_n), off)
+		_add_cat(path, _clear_dodge(path, shift.slice(best_a, best_a + best_n)))
+
+
+func _zeros(n: int) -> PackedFloat32Array:
+	var out := PackedFloat32Array()
+	out.resize(n)
+	return out
+
+
+func _add_cat(path: TrafficManager.LanePath, dodge: PackedFloat32Array) -> void:
+	var coat: Array = CAT_COATS[cats.size() % CAT_COATS.size()]
+	var c := StreetCat.new()
+	c.root = Node3D.new()
+	c.root.name = "StreetCat_%d" % cats.size()
+	c.rig = _make_rig(CAT_MODEL, {"FurMain": coat[0], "FurLight": coat[1], "FurDark": coat[2], "Collar": coat[3], "LampWhite": Color("b9c26a")})
+	c.rig.vis.scale = Vector3.ONE * _rng.randf_range(0.92, 1.08)
+	c.root.add_child(c.rig.vis)
+	c.path = path
+	c.dodge = dodge
+	c.s = path.length * _rng.randf_range(0.2, 0.8)
+	c.heading = 1 if _rng.randf() < 0.5 else -1
+	c.speed = _rng.randf_range(0.34, 0.52)
+	c.seated = cats.size() % 2 == 1
+	c.sit = 1.0 if c.seated else 0.0
+	c.timer = _rng.randf_range(2.0, 9.0)
+	c.phase = _rng.randf() * TAU
+	var d := path.dir_at(c.s) * float(c.heading)
+	c.yaw = atan2(-d.x, -d.y)
+	add_child(c.root)
+	cats.append(c)
+	_step_cat(c, 0.0)
+	_pose_cat(c)
+
+
+func _spawn_crows(row: Array) -> void:
+	var mid := Vector2(row[0], row[1])
+	var ax := Vector2(row[2], row[3])
+	var half := Vector2(row[4], row[5])
+	var near := _near_buildings(mid - Vector2.ONE * half.length(), mid + Vector2.ONE * half.length())
+	for k in range(int(row[6])):
+		var c := GroundCrow.new()
+		# Each bird keeps to its own patch of the flock's area, so neighbours never land on each other.
+		var cell := (float(k) + 0.5) / float(int(row[6])) * 2.0 - 1.0
+		for _try in range(CROW_POINTS * 12):
+			if c.points.size() >= CROW_POINTS:
+				break
+			var u := clampf(cell + _rng.randf_range(-0.9, 0.9) / float(int(row[6])), -1.0, 1.0) * half.x
+			var p := mid + ax * u + Vector2(-ax.y, ax.x) * (_rng.randf_range(-1.0, 1.0) * half.y)
+			if _in_building(p, near):
+				continue
+			var clear := true
+			for o in _obstacles:
+				if o.distance_squared_to(p) < 0.8 * 0.8:
+					clear = false
+					break
+			if not clear:
+				continue
+			var y := _ground_y(p.x, p.y)
+			if _hero != null and absf(p.x + 15.0) < 31.0 and p.y > -18.0 and p.y < 15.0:
+				y = _hero.height(p.x, p.y, world_data.st9_z0, y)
+			c.points.append(Vector3(p.x, y, p.y))
+		if c.points.size() < 3:
+			push_warning("LivingCityNPCManager: no open ground for a crow at %s" % mid)
+			continue
+		c.root = Node3D.new()
+		c.root.name = "GroundCrow_%d" % crows.size()
+		c.rig = _make_rig(CROW_MODEL, {})
+		c.rig.vis.scale = Vector3.ONE * _rng.randf_range(0.94, 1.06)
+		c.root.add_child(c.rig.vis)
+		c.pos = c.points[0]
+		c.to = c.pos
+		c.yaw = _rng.randf() * TAU
+		c.dur = _rng.randf_range(0.3, 2.5)
+		add_child(c.root)
+		crows.append(c)
+		_step_crow(c, 0.0, Vector3.INF)
+
+
+# --- Frame loop -------------------------------------------------------------------------------------------------
+
+func _physics_process(delta: float) -> void:
+	_tick += 1
+	_time += delta
+	if traffic_ref == null and _tick % 60 == 0:
+		_find_traffic()
+	var cam := get_viewport().get_camera_3d()
+	var eye := cam.global_position if cam != null else Vector3.ZERO
+	if _tick % 4 == 0:
+		_watch_buses(eye)
+	for i in range(npcs.size()):
+		var n := npcs[i]
+		if n.ride == Ride.ABOARD:
+			continue
+		var tier := 1 if cam == null else _set_tier(n.rig, n.body, n.body.position.distance_squared_to(eye))
+		if n.dog_rig != null and n.dog_rig.tier != tier:
+			_set_tier(n.dog_rig, n.dog, n.body.position.distance_squared_to(eye))
+		# Nobody can read a gait from afar, so distant characters advance in fewer, longer steps.
+		var every := 1 if tier < 2 else (MID_STRIDE if tier == 2 else FAR_STRIDE)
+		if (i + _tick) % every != 0:
+			continue
+		var dt := delta * float(every)
+		if n.ride == Ride.NONE or n.ride == Ride.STROLL:
+			if every > 2 or (i + _tick) % 6 == 0:
+				_look_around(n)
+			_walk(n, dt)
+		else:
+			_ride(n, dt)
+		if n.ride == Ride.ABOARD:
+			continue
+		_place(n)
+		if tier < 2:
+			_pose_person(n)
+	for i in range(cyclists.size()):
+		var c := cyclists[i]
+		var tier := 1 if cam == null else _set_tier(c.rig, c.body, c.body.position.distance_squared_to(eye))
+		var every := 1 if tier < 2 else (MID_STRIDE if tier == 2 else FAR_STRIDE)
+		if (i + _tick) % every != 0:
+			continue
+		if every > 2 or (i + _tick) % 4 == 0:
+			_scan_road(c, delta * (float(every) if every > 2 else 4.0))
+		_place_cyclist(c, delta * float(every))
+		if tier < 2:
+			_pose_cyclist(c)
+	for i in range(cats.size()):
+		var c := cats[i]
+		var tier := 1 if cam == null else _set_tier(c.rig, c.root, c.root.position.distance_squared_to(eye))
+		if tier == 3 or (tier == 2 and (i + _tick) % MID_STRIDE != 0):
+			continue    # a cat nobody can see may simply pause
+		_step_cat(c, delta * (float(MID_STRIDE) if tier == 2 else 1.0))
+		if tier < 2:
+			_pose_cat(c)
+	for c in crows:
+		var tier := 1 if cam == null else _set_tier(c.rig, c.root, c.root.position.distance_squared_to(eye))
+		if tier < 2:
+			_step_crow(c, delta, eye if cam != null else Vector3.INF)
 
 
 # --- Walking ----------------------------------------------------------------------------------------------------
-
-func _physics_process(delta: float) -> void:
-	if npcs.is_empty():
-		return
-	_tick += 1
-	_time += delta
-	var cam := get_viewport().get_camera_3d()
-	var eye := cam.global_position if cam != null else Vector3.ZERO
-	for i in range(npcs.size()):
-		var n := npcs[i]
-		var dt := delta
-		# Beyond the draw distance nobody can see the gait: advance every 6th tick with the accumulated time.
-		if cam != null and n.body.position.distance_squared_to(eye) > FAR_UPDATE_DIST * FAR_UPDATE_DIST:
-			if (i + _tick) % 6 != 0:
-				continue
-			dt = delta * 6.0
-		if n.kind != Kind.WAITING:
-			if (i + _tick) % 6 == 0:
-				_look_around(n)
-			_walk(n, dt)
-		_animate(n, dt)
-
 
 func _travel_yaw(n: CityNPC) -> float:
 	var d := n.path.dir_at(n.s) * float(n.heading)
@@ -606,52 +1277,621 @@ func _walk(n: CityNPC, dt: float) -> void:
 	# Slow to a pivot while turning around, then stride off again.
 	var stride := n.cur_speed * clampf(cos(err), 0.0, 1.0)
 	n.s += stride * dt * float(n.heading)
-	n.phase = fposmod(n.phase + stride * dt * PI / n.step_len, TAU * 64.0)
+	n.phase = fposmod(n.phase + stride * dt * PI / (n.step_len * n.size), TAU * 64.0)
 	n.lat = move_toward(n.lat, n.lat_target, 0.55 * dt * clampf(stride, 0.0, 1.0))
-	if n.s >= n.path.length - 0.6 and n.heading > 0:
-		n.heading = -1
+	if (n.s >= n.s_hi and n.heading > 0) or (n.s <= n.s_lo and n.heading < 0):
+		n.heading = -n.heading
 		n.lat_target = _keep_right(n, false)
-	elif n.s <= 0.6 and n.heading < 0:
-		n.heading = 1
-		n.lat_target = _keep_right(n, false)
+		if n.ride == Ride.STROLL:
+			_consider_return(n)
 	n.s = clampf(n.s, 0.0, n.path.length)
 
 
-func _animate(n: CityNPC, _dt: float) -> void:
+func _dodge_at(path: TrafficManager.LanePath, dodge: PackedFloat32Array, s: float) -> float:
+	var i := path.seg_at(s)
+	return lerpf(dodge[i], dodge[mini(i + 1, dodge.size() - 1)], path._seg_t(i, s))
+
+
+func _place(n: CityNPC) -> void:
 	var p := n.path.pos_at(n.s)
 	var d := n.path.dir_at(n.s)
-	var i := n.path.seg_at(n.s)
-	var side := n.lat + lerpf(n.dodge[i], n.dodge[mini(i + 1, n.dodge.size() - 1)], n.path._seg_t(i, n.s))
-	n.body.transform = Transform3D(Basis(Vector3.UP, n.yaw), Vector3(p.x - d.y * side, p.y, p.z + d.x * side))
+	var side := n.lat
+	var y := p.y
+	if n.ride == Ride.NONE or n.ride == Ride.STROLL:
+		side += _dodge_at(n.path, n.dodge, n.s)
+	elif n.stop != null:
+		# Down the curb to road level on the way to the bus, then up its step.
+		y += n.step_up - 0.15 * smoothstep(CURB_EDGE - 0.2, CURB_EDGE + 0.15, n.lat * n.stop.curb)
+	n.body.transform = Transform3D(Basis(Vector3.UP, n.yaw), Vector3(p.x - d.y * side, y, p.z + d.x * side))
 
-	if n.kind == Kind.WAITING:
-		# Breathing, slow weight shift & glances up the street.
-		var t := _time + n.phase
-		n.pivot.position.y = 0.0
-		n.pivot.scale = Vector3(1.0, 1.0 + sin(t * 1.5) * 0.0035, 1.0)
-		n.pivot.rotation = Vector3(0.0, sin(t * 0.42) * 0.16 + sin(t * 0.17) * 0.12, sin(t * 0.6) * 0.012)
+
+static func _leg_reach(hip: float, knee: float) -> float:
+	## Vertical distance from the hip to the lowest point of the shoe, heel or toe.
+	var q := hip + knee
+	return THIGH * cos(hip) + SHIN * cos(q) + maxf(0.075 * sin(q), -0.185 * sin(q))
+
+
+func _pose_person(n: CityNPC) -> void:
+	var r := n.rig
+	if r.leg_l == null or r.leg_r == null or r.shin_l == null or r.shin_r == null:
 		return
-
+	var t := _time + n.mood
 	var gait := clampf(n.cur_speed / maxf(n.speed, 0.1), 0.0, 1.0)
-	n.pivot.position.y = absf(sin(n.phase)) * n.bob * gait
-	n.pivot.rotation = Vector3(-0.05 if n.kind == Kind.JOGGER else 0.0, 0.0, sin(n.phase) * 0.032 * gait)
+	var jog := n.kind == Kind.JOGGER
+	var sl := sin(n.phase)
+	var cl := cos(n.phase)
+	var swing := (JOG_SWING if jog else HIP_SWING) * gait
+	var bend := (1.35 if jog else 0.85) * gait
+	# Hips swing in opposite phase; each knee folds only while its own leg travels forward.
+	var hip_l := sl * swing + (0.10 * gait if jog else 0.0)
+	var hip_r := -sl * swing + (0.10 * gait if jog else 0.0)
+	var knee_l := -(0.05 * gait + bend * pow(maxf(cl, 0.0), 1.5))
+	var knee_r := -(0.05 * gait + bend * pow(maxf(-cl, 0.0), 1.5))
+	r.leg_l.rotation.x = hip_l
+	r.leg_r.rotation.x = hip_r
+	r.shin_l.rotation.x = knee_l
+	r.shin_r.rotation.x = knee_r
+	# The planted shoe stays on the pavement, which also produces the natural rise and fall of the stride.
+	var lift := maxf(_leg_reach(hip_l, knee_l), _leg_reach(hip_r, knee_r)) - HIP_Y
+	if jog:
+		lift += 0.05 * sl * sl * gait
+	n.pivot.position.y = lift * n.size
+	n.pivot.rotation = Vector3(-0.07 * gait if jog else 0.0, sl * 0.045 * gait, cl * 0.018 * gait)
+
+	var arm := (0.62 if jog else ARM_SWING) * gait
+	var arm_l := -sl * arm + sin(t * 1.3) * 0.015
+	var arm_r := sl * arm - sin(t * 1.3) * 0.015
+	var elbow := lerpf(0.14, 1.45 if jog else 0.26, gait)
+	var elbow_l := elbow + maxf(-sl, 0.0) * 0.22 * gait
+	var elbow_r := elbow + maxf(sl, 0.0) * 0.22 * gait
+	var nod := sin(n.phase * 2.0) * 0.018 * gait
+	var glance := sin(t * 0.37) * 0.20 + sin(t * 0.91) * 0.12
 	if n.dog != null:
-		_animate_dog(n, p, gait)
+		arm_r = 0.34 + sl * 0.05 * gait
+		elbow_r = 0.50 + sin(t * 2.1) * 0.04
+	elif gait < 0.05:
+		# Standing: weight shifts from foot to foot, and riders look for the bus or at their phone.
+		n.pivot.rotation = Vector3(0.0, sin(t * 0.42) * 0.10, sin(t * 0.6) * 0.012)
+		if n.phone:
+			arm_r = 0.42
+			elbow_r = 1.30 + sin(t * 2.7) * 0.02
+			nod = -0.38 + 0.38 * smoothstep(0.55, 0.8, sin(t * 0.23))
+			glance *= 0.4
+		else:
+			glance = sin(t * 0.31) * 0.75
+	r.arm_l.rotation = Vector3(arm_l, 0.0, -0.05)
+	r.arm_r.rotation = Vector3(arm_r, 0.0, 0.05)
+	r.forearm_l.rotation.x = elbow_l
+	r.forearm_r.rotation.x = elbow_r
+	r.head.rotation = Vector3(nod, glance, 0.0)
+	if n.dog != null:
+		_pose_dog(n, gait, arm_r, elbow_r)
 
 
-func _animate_dog(n: CityNPC, p: Vector3, gait: float) -> void:
-	var trot := n.phase * 1.9
-	var wag := sin(_time * 9.0 + n.phase) * 0.07
-	# Follow the slope of the sidewalk under the dog instead of the walker's height.
+func _quad_leg(r: Rig, i: int, angle: float, lift: float) -> void:
+	## Swing a paw about its shoulder or hip. `lift` shortens the leg so the paw clears the ground on the way forward.
+	r.quad[i].transform = Transform3D(Basis(Vector3.RIGHT, angle) * Basis.from_scale(Vector3(1.0, 1.0 - lift, 1.0)), r.quad_rest[i])
+
+
+func _pose_dog(n: CityNPC, gait: float, arm: float, elbow: float) -> void:
+	var r := n.dog_rig
+	var t := _time + n.mood
+	# Diagonal trot: front-left with back-right, front-right with back-left.
+	var ph := n.phase * (n.step_len / (DOG_STEP * n.dog_size))
+	var sw := sin(ph) * 0.50 * gait
+	var up_a := maxf(cos(ph), 0.0) * 0.16 * gait
+	var up_b := maxf(-cos(ph), 0.0) * 0.16 * gait
+	_quad_leg(r, 0, sw, up_a)
+	_quad_leg(r, 3, sw, up_a)
+	_quad_leg(r, 1, -sw, up_b)
+	_quad_leg(r, 2, -sw, up_b)
+	r.tail.rotation = Vector3(0.0, sin(t * 11.0) * 0.45, 0.0)
+	r.head.rotation = Vector3(sin(ph * 2.0) * 0.06 * gait + sin(t * 0.7) * 0.10, sin(t * 0.53) * 0.38, sin(t * 0.9) * 0.05)
+	# Follow the slope of the pavement under the dog instead of the walker's height.
 	var facing := Vector2(-sin(n.yaw), -cos(n.yaw)).dot(n.path.dir_at(n.s))
-	var ground := n.path.pos_at(n.s + DOG_AHEAD * facing).y - p.y
-	n.dog.position = Vector3(DOG_RIGHT, ground + absf(sin(trot)) * 0.035 * gait, -DOG_AHEAD + sin(n.phase * 0.31) * 0.05)
-	n.dog.rotation = Vector3(sin(trot) * 0.03 * gait, wag, sin(trot) * 0.025 * gait)
+	var ahead := DOG_AHEAD + sin(t * 0.6) * 0.06
+	var here := n.path.pos_at(n.s).y
+	var ground := n.path.pos_at(n.s + ahead * facing).y - here
+	var nose := n.path.pos_at(n.s + (ahead + 0.3) * facing).y - here
+	n.dog.position = Vector3(DOG_RIGHT, ground - DOG_LEG * n.dog_size * (1.0 - cos(sw)) * 0.6, -ahead)
+	n.dog.rotation = Vector3(atan2(nose - ground, 0.3) + sin(ph * 2.0) * 0.012 * gait, sin(t * 0.8) * 0.05, 0.0)
 	# Taut leash from the walker's hand to the collar.
-	var a := n.pivot.transform * n.hand
-	var c := n.dog.transform * n.dog_neck
+	var hand := SHOULDER + Vector3(0.0, -UPPER_ARM * cos(arm) - FOREARM * cos(arm + elbow), -UPPER_ARM * sin(arm) - FOREARM * sin(arm + elbow))
+	var a := n.pivot.transform * (hand * n.size)
+	var c := n.dog.transform * (DOG_COLLAR * n.dog_size)
 	var span := c - a
 	var len_m := maxf(span.length(), 0.05)
 	var up := span / len_m
 	var x := up.cross(Vector3.FORWARD if absf(up.z) < 0.9 else Vector3.RIGHT).normalized()
 	n.leash.transform = Transform3D(Basis(x, up * len_m, x.cross(up)), (a + c) * 0.5)
+
+
+# --- TriMet riders ----------------------------------------------------------------------------------------------
+#   WAIT -> BOARD -> ABOARD -> ALIGHT -> STROLL -> RETURN -> WAIT. Positions are (s, lat) on the stop's sidewalk path.
+
+func _slot_target(b: BusStop, slot: int) -> Vector2:
+	## Riders stand a step back from the curb, just before the stop pole, where the front door opens.
+	return Vector2(b.s0 - b.travel * (0.9 + float(slot) * 0.95), b.curb * (0.85 - 0.12 * float(slot % 2)))
+
+
+func _take_slot(n: CityNPC, slot: int) -> void:
+	n.stop.slots[slot] = n
+	n.slot = slot
+
+
+func _settle(n: CityNPC) -> void:
+	var at := _slot_target(n.stop, n.slot)
+	n.s = at.x
+	n.lat = at.y
+	n.cur_speed = 0.0
+	n.step_up = 0.0
+	n.ride = Ride.WAIT
+	n.stop.group.erase(n)
+	_face_street(n)
+	n.yaw = n.home_yaw
+
+
+func _face_street(n: CityNPC) -> void:
+	# Half turned toward the street and half toward oncoming buses.
+	var d := n.path.dir_at(n.s)
+	var look := Vector2(-d.y, d.x) * n.stop.curb - d * n.stop.travel * (0.9 if n.slot % 2 == 0 else 0.35)
+	n.home_yaw = atan2(-look.x, -look.y)
+
+
+func _send_aboard(n: CityNPC) -> void:
+	n.ride = Ride.ABOARD
+	n.bus = null
+	n.cur_speed = 0.0
+	n.step_up = 0.0
+	n.stop.group.erase(n)
+	n.body.visible = false
+	n.body.collision_layer = 0
+	n.rig.tier = 3
+	_aboard.append(n)
+
+
+func _free_slot(b: BusStop) -> int:
+	for i in range(b.slots.size()):
+		if b.slots[i] == null:
+			return i
+	return -1
+
+
+func _slots_used(b: BusStop) -> int:
+	return b.slots.size() - b.slots.count(null)
+
+
+func _consider_return(n: CityNPC) -> void:
+	## At the end of a stroll: go back and wait for the next bus if the stop is short of riders.
+	if _slots_used(n.stop) >= RIDERS_PER_STOP:
+		return
+	_take_slot(n, _free_slot(n.stop))
+	n.ride = Ride.RETURN
+	n.stop.group.erase(n)
+
+
+func _watch_buses(eye: Vector3) -> void:
+	for b in bus_stops:
+		if b.bus != null and b.bus.bus_dwell <= 0.05:
+			b.bus = null
+		# Nobody is looking: top the stop up, and retire spare strollers to the buses.
+		var far := Vector2(eye.x, eye.z).distance_to(b.pos) > HIDE_DIST + 90.0
+		if not far:
+			continue
+		if b.group.size() + _slots_used(b) < RIDERS_PER_STOP and not _aboard.is_empty():
+			var n: CityNPC = _aboard.pop_front()
+			_join_stop(n, b)
+			_take_slot(n, _free_slot(b))
+			n.body.collision_layer = NPC_LAYER
+			_settle(n)
+			_place(n)
+		elif _slots_used(b) >= RIDERS_PER_STOP and not b.group.is_empty():
+			_send_aboard(b.group[0])
+	if traffic_ref == null:
+		return
+	for v in traffic_ref.vehicles:
+		if not v.is_bus or v.bus_dwell <= 0.2:
+			continue
+		var xf := v.body.global_transform
+		var at := Vector2(xf.origin.x, xf.origin.z)
+		var fwd := Vector2(-xf.basis.z.x, -xf.basis.z.z).normalized()
+		for b in bus_stops:
+			if b.bus != null:
+				continue
+			var rel := b.pos - at
+			var side := rel.dot(Vector2(-fwd.y, fwd.x))
+			if absf(rel.dot(fwd)) < 16.0 and side > 0.0 and side < 8.0:
+				b.bus = v
+				_open_doors(b)
+				break
+
+
+func _open_doors(b: BusStop) -> void:
+	var last: CityNPC = null
+	for i in range(b.slots.size()):
+		var n := b.slots[i]
+		if n == null or n.ride != Ride.WAIT:
+			continue
+		b.slots[i] = null
+		n.slot = -1
+		n.ride = Ride.BOARD
+		n.bus = b.bus
+		n.leg = 0
+		n.ahead = last
+		n.delay = 0.0 if last == null else 0.35
+		last = n
+	for k in range(mini(_rng.randi_range(1, 2), _aboard.size())):
+		var n: CityNPC = _aboard.pop_front()
+		_join_stop(n, b)
+		n.ride = Ride.ALIGHT
+		n.bus = b.bus
+		n.leg = 0
+		n.delay = 0.3 + float(k) * 0.9
+		var at := _bus_point(n, n.bus.half_wid - 0.45, BUS_DOOR_REAR)
+		n.s = at.x
+		n.lat = at.y
+		n.step_up = BUS_STEP
+		var out := n.path.dir_at(n.s)
+		out = Vector2(-out.y, out.x) * -b.curb
+		n.yaw = atan2(-out.x, -out.y)
+		_place(n)
+
+
+func _bus_point(n: CityNPC, right: float, ahead: float) -> Vector2:
+	## A point in the bus's own frame, expressed as (s, lat) on the stop's path.
+	var xf := n.bus.body.global_transform
+	var p3 := xf.origin + xf.basis.x.normalized() * right - xf.basis.z.normalized() * ahead
+	var p := Vector2(p3.x, p3.z)
+	var s := n.stop.s0
+	var lat := 0.0
+	for _i in range(3):
+		var c := n.path.pos_at(s)
+		var d := n.path.dir_at(s)
+		var rel := p - Vector2(c.x, c.z)
+		s += rel.dot(d)
+		lat = rel.dot(Vector2(-d.y, d.x))
+	return Vector2(s, lat)
+
+
+func _seek(n: CityNPC, to: Vector2, spd: float, dt: float) -> bool:
+	## Walk straight to (s, lat). True on arrival.
+	var rel := to - Vector2(n.s, n.lat)
+	var dist := rel.length()
+	if dist < 0.04:
+		n.cur_speed = 0.0
+		return true
+	var d := n.path.dir_at(n.s)
+	var dir := (d * rel.x + Vector2(-d.y, d.x) * rel.y).normalized()
+	var err := wrapf(atan2(-dir.x, -dir.y) - n.yaw, -PI, PI)
+	n.yaw = wrapf(n.yaw + clampf(err, -7.0 * dt, 7.0 * dt), -PI, PI)
+	n.cur_speed = move_toward(n.cur_speed, spd, 5.0 * dt)
+	var go := minf(n.cur_speed * clampf(cos(err) + 0.25, 0.0, 1.0) * dt, dist)
+	n.s += rel.x / dist * go
+	n.lat += rel.y / dist * go
+	n.phase = fposmod(n.phase + go * PI / (n.step_len * n.size), TAU * 64.0)
+	return false
+
+
+func _ride(n: CityNPC, dt: float) -> void:
+	match n.ride:
+		Ride.WAIT:
+			n.cur_speed = 0.0
+			n.yaw = rotate_toward(n.yaw, n.home_yaw, 2.5 * dt)
+		Ride.RETURN:
+			if _seek(n, _slot_target(n.stop, n.slot), n.speed, dt):
+				n.ride = Ride.WAIT
+				_face_street(n)
+		Ride.BOARD:
+			_board(n, dt)
+		Ride.ALIGHT:
+			_alight(n, dt)
+
+
+func _board(n: CityNPC, dt: float) -> void:
+	var open := n.bus.bus_dwell > 0.05 and n.stop.bus == n.bus
+	if not open:
+		if n.leg == 1:
+			boarded_total += 1
+			_send_aboard(n)    # already on the step when the doors closed
+		else:
+			var slot := _free_slot(n.stop)
+			if slot >= 0:
+				_take_slot(n, slot)
+				n.ride = Ride.RETURN
+			else:
+				_stroll(n)
+			n.bus = null
+		return
+	n.delay -= dt
+	if n.delay > 0.0:
+		return
+	var door := _bus_point(n, n.bus.half_wid + 0.50, BUS_DOOR_FRONT)
+	if n.leg == 0:
+		# Hurry just enough to make it before the doors close, and let the rider in front step in first.
+		var queued := n.ahead != null and n.ahead.ride == Ride.BOARD and n.ahead.bus == n.bus and n.ahead.leg == 0
+		var goal := door + Vector2(n.stop.travel * 0.75, -n.stop.curb * 0.15) if queued else door
+		var left := maxf(n.bus.bus_dwell - (2.1 if n.ahead == null else 1.3), 0.3)
+		if _seek(n, goal, clampf(goal.distance_to(Vector2(n.s, n.lat)) / left, 1.4, 2.7), dt) and not queued:
+			n.leg = 1
+			n.body.collision_layer = 0
+	else:
+		var inside := _bus_point(n, n.bus.half_wid - 0.45, BUS_DOOR_FRONT)
+		n.step_up = BUS_STEP * clampf(absf(n.lat - door.y) / 0.45, 0.0, 1.0)
+		if _seek(n, inside, 1.3, dt):
+			boarded_total += 1
+			_send_aboard(n)
+
+
+func _alight(n: CityNPC, dt: float) -> void:
+	n.delay -= dt
+	if n.delay > 0.0:
+		return
+	if n.leg == 0:
+		var inside := _bus_point(n, n.bus.half_wid - 0.45, BUS_DOOR_REAR)
+		n.step_up = BUS_STEP * (1.0 - clampf((absf(n.lat - inside.y) - 0.40) / 0.45, 0.0, 1.0))
+		if _seek(n, _bus_point(n, n.bus.half_wid + 0.55, BUS_DOOR_REAR), 1.3, dt) or n.bus.cur_speed > 0.3:
+			n.leg = 1
+			n.step_up = 0.0
+			n.body.collision_layer = NPC_LAYER
+			n.heading = 1 if _rng.randf() < 0.5 else -1
+			alighted_total += 1
+	elif _seek(n, Vector2(n.s, _keep_right(n, false) + _dodge_at(n.path, n.dodge, n.s)), n.speed, dt):
+		_stroll(n)
+
+
+func _stroll(n: CityNPC) -> void:
+	n.ride = Ride.STROLL
+	n.bus = null
+	n.slot = -1
+	n.step_up = 0.0
+	n.lat -= _dodge_at(n.path, n.dodge, n.s)
+	n.lat_target = _keep_right(n, false)
+	n.cur_speed = n.speed * 0.6
+	if not n.stop.group.has(n):
+		n.stop.group.append(n)
+
+
+# --- Cyclists ---------------------------------------------------------------------------------------------------
+
+func _scan_road(c: CityCyclist, dt: float) -> void:
+	## Target speed from riders and vehicles ahead, signals, Engine 9 and the U-turn gates.
+	var p := c.body.position
+	var f := Vector2(-c.body.basis.z.x, -c.body.basis.z.z).normalized()
+	var rt := Vector2(-f.y, f.x)
+	var limit := minf(c.base_speed, c.path.vmax_at(c.s))
+	for o: CityCyclist in c.others:
+		if o != c:
+			var gap := c.path.wrap_s(o.s - c.s)
+			if gap < 14.0:
+				limit = minf(limit, TrafficManager._speed_for_gap(gap - 1.9, o.cur_speed))
+	if engine9_ref != null:
+		limit = minf(limit, _room_behind(p, f, rt, engine9_ref.global_position, 4.6, 1.3, absf(engine9_ref.speed_mps)))
+	if traffic_ref != null and c.busy:
+		for v in traffic_ref.vehicles:
+			limit = minf(limit, _room_behind(p, f, rt, v.body.position, v.half_len, v.half_wid, v.cur_speed))
+		if traffic_ref.signal_ctrl != null:
+			var q := traffic_ref.signal_ctrl.query_signal_ahead(p, f)
+			if bool(q.get("should_stop", false)):
+				limit = minf(limit, TrafficManager._speed_for_gap(maxf(float(q["dist_m"]) - 7.6, 0.0), 0.0))
+		for g in range(c.gates.size()):
+			var ds := c.path.wrap_s(c.gates[g] - c.s)
+			if ds > 14.0 or c.gate_open == g:
+				if c.gate_open == g and ds > 30.0 and ds < c.path.length - 30.0:
+					c.gate_open = -1
+				continue
+			limit = minf(limit, TrafficManager._speed_for_gap(ds + 1.8, 0.0))
+			if ds < 1.8:
+				c.gate_wait += dt
+				if _road_clear(p, 60.0 if c.gate_wait < 30.0 else 32.0):
+					c.gate_open = g
+					c.gate_wait = 0.0
+	c.target = limit
+
+
+func _room_behind(p: Vector3, f: Vector2, rt: Vector2, other: Vector3, half_len: float, half_wid: float, other_speed: float) -> float:
+	var rel := Vector2(other.x - p.x, other.z - p.z)
+	if rel.length_squared() > 26.0 * 26.0 or absf(other.y - p.y) > 4.0:
+		return INF
+	var along := rel.dot(f)
+	if along < 0.5 or absf(rel.dot(rt)) > half_wid + 0.36:
+		return INF
+	return TrafficManager._speed_for_gap(along - half_len - 0.95, other_speed if other_speed > 0.3 else 0.0)
+
+
+func _road_clear(p: Vector3, reach: float) -> bool:
+	for v in traffic_ref.vehicles:
+		if v.is_cyclist:
+			continue
+		var rel := Vector2(p.x - v.body.position.x, p.z - v.body.position.z)
+		var d := rel.length()
+		if d < 9.0 or (d < reach and rel.dot(Vector2(-v.body.basis.z.x, -v.body.basis.z.z)) > 0.0):
+			return false
+	return true
+
+
+func _place_cyclist(c: CityCyclist, dt: float) -> void:
+	c.cur_speed = move_toward(c.cur_speed, c.target, (1.3 if c.target > c.cur_speed else 4.5) * dt)
+	var step := c.cur_speed * dt
+	c.s = c.path.wrap_s(c.s + step)
+	c.wheel_a = fposmod(c.wheel_a + step / BIKE_WHEEL_R, TAU)
+	# Coast while braking, pedal otherwise.
+	if c.target >= c.cur_speed - 0.25:
+		c.crank_a = fposmod(c.crank_a + step / (BIKE_WHEEL_R * BIKE_GEAR), TAU)
+	var p := c.path.pos_at(c.s)
+	var d := c.path.dir_at(c.s)
+	var front := c.path.pos_at(c.s + 0.51)
+	var back := c.path.pos_at(c.s - 0.51)
+	var turn := c.path.dir_at(c.s - 0.8).angle_to(c.path.dir_at(c.s + 0.8)) / 1.6
+	c.lean = lerpf(c.lean, clampf(turn * c.cur_speed * c.cur_speed / 9.8, -0.35, 0.35), minf(dt * 5.0, 1.0))
+	c.body.transform = Transform3D(Basis.from_euler(Vector3(atan2(front.y - back.y, 1.02), atan2(-d.x, -d.y), 0.0)), Vector3(p.x, (front.y + back.y) * 0.5, p.z))
+
+
+func _pose_cyclist(c: CityCyclist) -> void:
+	var r := c.rig
+	if r.crank == null or r.wheel_f == null or r.wheel_r == null or r.leg_l == null or r.shin_l == null:
+		return
+	r.wheel_f.rotation.x = -c.wheel_a
+	r.wheel_r.rotation.x = -c.wheel_a
+	r.crank.rotation.x = -c.crank_a
+	_pedal_leg(r.leg_r, r.shin_r, c.crank_a)
+	_pedal_leg(r.leg_l, r.shin_l, c.crank_a + PI)
+	var t := _time + c.mood
+	c.pivot.rotation.z = -c.lean + sin(c.crank_a) * 0.012
+	r.head.rotation = Vector3(0.16, sin(t * 0.45) * 0.30, 0.0)
+
+
+func _pedal_leg(thigh: Node3D, shin: Node3D, crank: float) -> void:
+	## Two-bone IK from the hip to the pedal, with the knee pointing forward. (y, z) plane; crank 0 = pedal down.
+	var dy := BIKE_BB.x - BIKE_CRANK * cos(crank) - BIKE_HIP.x
+	var dz := BIKE_BB.y + BIKE_CRANK * sin(crank) - BIKE_HIP.y
+	var d := clampf(sqrt(dy * dy + dz * dz), 0.10, BIKE_THIGH + BIKE_SHIN - 0.001)
+	var hip := acos(clampf((BIKE_THIGH * BIKE_THIGH + d * d - BIKE_SHIN * BIKE_SHIN) / (2.0 * BIKE_THIGH * d), -1.0, 1.0))
+	var knee := acos(clampf((BIKE_THIGH * BIKE_THIGH + BIKE_SHIN * BIKE_SHIN - d * d) / (2.0 * BIKE_THIGH * BIKE_SHIN), -1.0, 1.0))
+	thigh.rotation.x = atan2(-dz, -dy) + hip
+	shin.rotation.x = knee - PI
+
+
+# --- Stray cats -------------------------------------------------------------------------------------------------
+
+func _step_cat(c: StreetCat, dt: float) -> void:
+	c.timer -= dt
+	if c.timer <= 0.0:
+		c.seated = not c.seated
+		c.timer = _rng.randf_range(5.0, 12.0) if c.seated else _rng.randf_range(9.0, 20.0)
+		if not c.seated and _rng.randf() < 0.3:
+			c.heading = -c.heading
+	c.sit = move_toward(c.sit, 1.0 if c.seated and c.cur_speed < 0.03 else 0.0, dt * 1.6)
+	var d := c.path.dir_at(c.s) * float(c.heading)
+	var err := wrapf(atan2(-d.x, -d.y) - c.yaw, -PI, PI)
+	if c.sit < 0.05:
+		c.yaw = wrapf(c.yaw + clampf(err, -2.2 * dt, 2.2 * dt), -PI, PI)
+	# Turning on the spot still takes small steps.
+	var go := 0.0 if c.seated or c.sit > 0.05 else c.speed
+	c.cur_speed = move_toward(c.cur_speed, go, 0.8 * dt)
+	var stride := c.cur_speed * clampf(cos(err), 0.0, 1.0)
+	c.s += stride * dt * float(c.heading)
+	c.phase = fposmod(c.phase + maxf(stride, c.cur_speed * 0.35) * dt * PI / 0.14, TAU)
+	if (c.s > c.path.length - 0.4 and c.heading > 0) or (c.s < 0.4 and c.heading < 0):
+		c.heading = -c.heading
+	c.s = clampf(c.s, 0.0, c.path.length)
+	var p := c.path.pos_at(c.s)
+	var pd := c.path.dir_at(c.s)
+	var side := _dodge_at(c.path, c.dodge, c.s)
+	c.root.transform = Transform3D(Basis(Vector3.UP, c.yaw), Vector3(p.x - pd.y * side, p.y, p.z + pd.x * side))
+
+
+func _pose_cat(c: StreetCat) -> void:
+	var r := c.rig
+	if r.quad.size() < 4:
+		return
+	var t := _time + c.phase * 0.02 + c.path.length
+	var gait := clampf(c.cur_speed / c.speed, 0.0, 1.0)
+	var k := smoothstep(0.0, 1.0, c.sit)
+	# Sitting lowers the haunches and tips the spine up about the hips, until the front legs stand straight.
+	var hip := CAT_HIP + Vector3(0.0, -0.095 * k, 0.0)
+	var tip := Transform3D(Basis(Vector3.RIGHT, 0.43 * k), hip) * Transform3D(Basis.IDENTITY, -CAT_HIP)
+	tip.origin.y += sin(c.phase * 2.0) * 0.003 * gait - 0.012 * gait
+	r.torso.transform = tip
+	# Four-beat prowl: back-left, front-left, back-right, front-right.
+	var beat := [PI * 0.5, PI * 1.5, 0.0, PI]
+	for i in range(4):
+		var ph := c.phase - float(beat[i])
+		var ang := sin(ph) * 0.42 * gait
+		if i >= 2:
+			ang = lerpf(ang, 1.08, k)
+		r.quad[i].transform = Transform3D(Basis(Vector3.RIGHT, ang) * Basis.from_scale(Vector3(1.0, 1.0 - 0.15 * maxf(cos(ph), 0.0) * gait, 1.0)), tip * r.quad_rest[i])
+	r.head.transform = Transform3D(Basis.from_euler(Vector3(-0.10 * gait + 0.06 * k + sin(t * 0.5) * 0.08, sin(t * 0.43) * (0.20 + 0.45 * k), 0.0)), tip * r.head_rest)
+	var swish := sin(t * (1.5 + 0.9 * k)) * (0.22 + 0.38 * k)
+	r.tail.transform = Transform3D(Basis.from_euler(Vector3(0.85 * k + sin(t * 0.9) * 0.08, swish, 0.0)), tip * r.tail_rest)
+
+
+# --- Ground crows -----------------------------------------------------------------------------------------------
+
+func _step_crow(c: GroundCrow, dt: float, eye: Vector3) -> void:
+	c.t += dt
+	var k := clampf(c.t / maxf(c.dur, 0.01), 0.0, 1.0)
+	var at := c.pos
+	var pitch := 0.0
+	var head := 0.0
+	var spread := 0.0
+	var flap := 0.0
+	match c.act:
+		CrowDo.PECK:
+			# Three quick jabs at the grass.
+			var jab := pow(absf(sin(k * PI * 3.0)), 0.7)
+			pitch = -0.52 * jab
+			head = -0.75 * jab
+		CrowDo.HOP:
+			at = c.from.lerp(c.to, k)
+			at.y += sin(k * PI) * 0.075
+			pitch = 0.14 * cos(k * PI)
+		CrowDo.FLUTTER:
+			spread = sin(k * PI)
+			flap = sin(c.t * 30.0) * 0.75
+			at.y += sin(k * PI) * 0.16
+		CrowDo.FLY:
+			spread = clampf(sin(k * PI) * 3.0, 0.0, 1.0)
+			flap = sin(c.t * 26.0) * 0.85
+			at = c.from.lerp(c.to, smoothstep(0.0, 1.0, k))
+			at.y += sin(k * PI) * 1.1
+			pitch = 0.30 * cos(k * PI)
+		_:
+			head = sin(_time * 1.7 + c.points[0].x) * 0.14
+	if c.t >= c.dur:
+		if c.act == CrowDo.HOP or c.act == CrowDo.FLY:
+			c.pos = c.to
+			at = c.pos
+		_next_crow_act(c)
+	# Take off when somebody walks right up to it.
+	if c.act != CrowDo.FLY and eye.distance_squared_to(c.pos + Vector3(0.0, 1.5, 0.0)) < 3.4 * 3.4:
+		var best := c.points[0]
+		for p in c.points:
+			if p.distance_squared_to(eye) > best.distance_squared_to(eye):
+				best = p
+		if best.distance_squared_to(c.pos) > 1.0:
+			_crow_go(c, best, CrowDo.FLY, clampf(best.distance_to(c.pos) / 5.0, 0.7, 1.8))
+			at = c.pos
+	c.pitch = lerpf(c.pitch, pitch, minf(dt * 22.0, 1.0))
+	c.spread = spread
+	c.root.transform = Transform3D(Basis.from_euler(Vector3(c.pitch, c.yaw, 0.0)), at)
+	if c.rig.head != null:
+		c.rig.head.rotation = Vector3(head, sin(_time * 0.9 + c.points[0].z) * 0.5 * (1.0 if c.act == CrowDo.IDLE else 0.1), 0.0)
+	_crow_wing(c.rig.wing_l, -1.0, spread, flap)
+	_crow_wing(c.rig.wing_r, 1.0, spread, flap)
+
+
+func _crow_wing(w: Node3D, side: float, spread: float, flap: float) -> void:
+	## Folded wings lie along the body. Opening one turns it out sideways and lays its broad face level.
+	if w != null:
+		w.basis = Basis(Vector3.BACK, side * flap * spread) * Basis(Vector3.UP, side * 1.45 * spread) \
+			* Basis(Vector3.BACK, side * 1.45 * spread) * Basis.from_scale(Vector3(1.0, 1.0 + 0.5 * spread, 1.0 + 0.7 * spread))
+
+
+func _crow_go(c: GroundCrow, to: Vector3, act: CrowDo, dur: float) -> void:
+	c.act = act
+	c.t = 0.0
+	c.dur = dur
+	c.from = c.pos
+	c.to = to
+	c.yaw = atan2(-(to.x - c.pos.x), -(to.z - c.pos.z))
+
+
+func _next_crow_act(c: GroundCrow) -> void:
+	c.t = 0.0
+	var roll := _rng.randf()
+	if roll < 0.40:
+		# Hop toward one of the baked landing points, ~0.3 m at a time.
+		var goal := c.points[_rng.randi_range(0, c.points.size() - 1)]
+		var d := c.pos.distance_to(goal)
+		if d > 0.15:
+			_crow_go(c, c.pos.lerp(goal, minf(0.32 / d, 1.0)), CrowDo.HOP, 0.24)
+			return
+	if roll < 0.72:
+		c.act = CrowDo.PECK
+		c.dur = _rng.randf_range(0.9, 1.5)
+	elif roll < 0.78:
+		c.act = CrowDo.FLUTTER
+		c.dur = _rng.randf_range(0.6, 1.0)
+	else:
+		c.act = CrowDo.IDLE
+		c.dur = _rng.randf_range(0.5, 2.4)

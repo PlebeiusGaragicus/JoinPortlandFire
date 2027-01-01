@@ -894,7 +894,7 @@ func _perceive(i: int, dt: float) -> void:
 						sig_mode = 2   # Right amber turn signal approaching TriMet bus stop!
 						var bgap := maxf(bd - v.half_len - 1.0, 0.0)
 						limit = minf(limit, _speed_for_gap(bgap, 0.0))
-						if bd < 6.5 and v.cur_speed < 1.0:
+						if bgap < STANDSTILL_GAP + 0.6 and v.cur_speed < 1.0:
 							v.bus_stop_id = bsid
 							v.bus_dwell = 5.0
 							sig_mode = 3

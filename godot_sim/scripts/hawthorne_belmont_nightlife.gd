@@ -85,6 +85,7 @@ const CHALK_TEXTS: Array[String] = [
 
 var stats: Dictionary = {}
 var prop_points: PackedVector3Array = PackedVector3Array()   # cabinet, A-frame & patio-post bases
+var include_hawthorne_storefronts: bool = false              # false: HawthorneRealBusinesses owns real Hawthorne shops (Bagdad marquee stays!)
 
 var _wd: WorldData
 var _wx: WeatherLightingController
@@ -619,6 +620,8 @@ func _build_storefronts() -> void:
 		else:
 			stats["belmont_facades"] += 1
 		if not bagdad.is_empty() and f == bagdad:
+			continue
+		if f["street"] == "Hawthorne" and not include_hawthorne_storefronts:
 			continue
 		var shop: Array = SHOPS[(shop_i * 5) % SHOPS.size()]
 		shop_i += 1

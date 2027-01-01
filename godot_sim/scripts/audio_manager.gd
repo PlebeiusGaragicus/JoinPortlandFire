@@ -1,8 +1,9 @@
 class_name SimAudioManager
 extends Node
-## V6 IMMERSIVE PROCEDURAL SPATIAL SOUND ENGINE (Zero External Audio Dependencies!)
-## Synthesizes rich real-time multi-channel firefighter simulator audio:
-##   1. Engine 9 inline-6 turbo-diesel (per-cylinder combustion, injector knock, 6-speed Allison, air brakes, reverse beeper)
+## SPATIAL SOUND ENGINE: real recorded diesel for Engine 9, everything else synthesized.
+##   1. Engine 9: two looping microphone recordings (idle + under load), pitched and crossfaded by a
+##      6-speed Allison drivetrain model, muffled through "EngineBus" in the cab. Reverse beeper, air brakes.
+##      Recordings dropped into res://audio/custom/ replace the built-in ones (see the README.txt there).
 ##   2. Dynamic PNW Rain Patter + Rolling Thunder + Urban Portland Ambience + Superman Flight Wind Rush!
 ##   3. Crisp Pre-Baked WAV One-Shots: Material Footsteps, Jump/Land Thud, Bay 1 Overhead Door Motor,
 ##      Authentic Motorola Quick-Call II BOEC Station 9 Firehouse Dispatch Alert Tones, Collision Thud & Superman Takeoff!
@@ -17,12 +18,35 @@ const RPM_AFTER_SHIFT: float = 1300.0
 const GEAR_MPS: Array[float] = [0.0, 5.0, 9.5, 14.5, 20.0, 25.0]
 const TOP_GEAR_MPS: float = 30.0
 const SHIFT_TIME: float = 0.34
-const WT_SIZE: int = 2048
-# Cylinders never fire identically: this 6-pulse pattern repeats every 2 revs and makes the idle lope.
-const CYL_GAIN: Array[float] = [1.0, 0.80, 1.10, 0.88, 1.05, 0.74]
 
-var _diesel_player: AudioStreamPlayer
-var _diesel_pb: AudioStreamGeneratorPlayback
+# Recorded engine loops, built by scripts/prepare_real_diesel_audio.py. A custom file wins if present.
+const IDLE_CUSTOM := "res://audio/custom/engine9_idle.wav"
+const IDLE_BUILTIN := "res://audio/engine9_diesel_idle.wav"
+const LOAD_CUSTOM := "res://audio/custom/engine9_load.wav"
+const LOAD_BUILTIN := "res://audio/engine9_diesel_load.wav"
+const SIREN_CUSTOM := "res://audio/custom/siren_wail.wav"
+# Playback pitch at RPM_IDLE (x) and RPM_MAX (y)
+const IDLE_PITCH := Vector2(0.88, 1.38)
+const LOAD_PITCH := Vector2(0.78, 1.55)
+# Loudness of the built-in loops; custom recordings are trimmed to match
+const IDLE_RMS_DB: float = -18.0
+const LOAD_RMS_DB: float = -15.0
+const ENGINE_BUS := "EngineBus"
+const CAB_CUTOFF_HZ: float = 950.0
+const OPEN_CUTOFF_HZ: float = 20000.0
+const SILENT_DB: float = -80.0
+
+var _idle_player: AudioStreamPlayer
+var _load_player: AudioStreamPlayer
+var _beep_player: AudioStreamPlayer
+var _idle_trim_db: float = 0.0
+var _load_trim_db: float = 0.0
+var _engine_lpf: AudioEffectLowPassFilter
+var _engine_lpf_idx: int = 0
+var _siren_player: AudioStreamPlayer   # only exists when siren_wail.wav was supplied
+var _siren_synth: SirenAudioSynthesizer
+var _siren_synth_player: AudioStreamPlayer
+var _siren_search_t: float = 0.0
 var _amb_player: AudioStreamPlayer
 var _amb_pb: AudioStreamGeneratorPlayback
 var _sfx_players: Array[AudioStreamPlayer] = []
@@ -50,34 +74,17 @@ var weather_rain: float = 0.0           # 0.0 clear .. 1.0 heavy PNW rain
 var superman_speed_norm: float = 0.0    # 0.0 .. 1.0 aerodynamic flight wind rush
 var ambient_traffic_gain: float = 0.25
 
-# Synthesis internal phase/filter states
+# Drivetrain and engine mix state
 var _engine_rpm: float = RPM_IDLE
 var _engine_load: float = 0.0
 var _gear: int = 0
 var _shift_t: float = 0.0
-var _turbo_spool: float = 0.0
-var _wt_combustion := PackedFloat32Array()
-var _wt_exhaust := PackedFloat32Array()
-var _wt_knock := PackedFloat32Array()
-var _wt_bark := PackedFloat32Array()
-var _ph_fire: float = 0.0
-var _cyl: int = 0
-var _fire_gain: float = 1.0
-var _knock_gain: float = 1.0
-var _syn_rpm: float = RPM_IDLE
-var _syn_gain: float = 0.0
-var _exh_lp1: float = 0.0
-var _exh_lp2: float = 0.0
-var _body_y1: float = 0.0
-var _body_y2: float = 0.0
-var _knock_low: float = 0.0
-var _knock_band: float = 0.0
-var _brown: float = 0.0
-var _dc_x: float = 0.0
-var _dc_y: float = 0.0
-var _ph_turbo: float = 0.0
-var _ph_beep: float = 0.0
-var _beep_t: float = 0.0
+var _engine_gain: float = 0.0
+var _load_blend: float = 0.0
+var _cab_mix: float = 0.0
+var _wander_t: float = 0.0
+
+# Synthesis internal filter states
 var _rng_state: int = 170697214
 var _pink_b0: float = 0.0
 var _pink_b1: float = 0.0
@@ -93,7 +100,6 @@ var _last_brake_ms: int = 0
 func _ready() -> void:
 	name = "SimAudioManager"
 	_bake_all_sfx_wavs()
-	_bake_diesel_wavetables()
 	_setup_players()
 
 
@@ -103,16 +109,7 @@ func _randf_fast() -> float:
 
 
 func _setup_players() -> void:
-	_diesel_player = AudioStreamPlayer.new()
-	_diesel_player.name = "Engine9_Diesel_Channel"
-	_diesel_player.volume_db = -7.0
-	var g1 := AudioStreamGenerator.new()
-	g1.mix_rate = SR_STREAM
-	g1.buffer_length = 0.12
-	_diesel_player.stream = g1
-	add_child(_diesel_player)
-	_diesel_player.play()
-	_diesel_pb = _diesel_player.get_stream_playback() as AudioStreamGeneratorPlayback
+	_setup_engine_players()
 
 	_amb_player = AudioStreamPlayer.new()
 	_amb_player.name = "Weather_Wind_Ambience_Channel"
@@ -130,6 +127,131 @@ func _setup_players() -> void:
 		sp.name = "SFX_Pool_%d" % i
 		add_child(sp)
 		_sfx_players.append(sp)
+
+
+func _setup_engine_players() -> void:
+	# The bus is created here because the project has no bus layout file. Reuse it after a scene reload.
+	var bus := AudioServer.get_bus_index(ENGINE_BUS)
+	if bus < 0:
+		bus = AudioServer.bus_count
+		AudioServer.add_bus(bus)
+		AudioServer.set_bus_name(bus, ENGINE_BUS)
+		AudioServer.set_bus_send(bus, "Master")
+	for i in range(AudioServer.get_bus_effect_count(bus)):
+		if AudioServer.get_bus_effect(bus, i) is AudioEffectLowPassFilter:
+			_engine_lpf = AudioServer.get_bus_effect(bus, i)
+			_engine_lpf_idx = i
+	if _engine_lpf == null:
+		_engine_lpf = AudioEffectLowPassFilter.new()
+		_engine_lpf_idx = AudioServer.get_bus_effect_count(bus)
+		AudioServer.add_bus_effect(bus, _engine_lpf)
+	_engine_lpf.resonance = 0.5
+	_engine_lpf.db = AudioEffectFilter.FILTER_12DB
+
+	var idle := _load_engine_loop(IDLE_CUSTOM, IDLE_BUILTIN)
+	var under_load := _load_engine_loop(LOAD_CUSTOM, LOAD_BUILTIN)
+	_idle_trim_db = _loudness_trim_db(idle, IDLE_RMS_DB)
+	_load_trim_db = _loudness_trim_db(under_load, LOAD_RMS_DB)
+	_idle_player = _add_loop_player("Engine9_Idle_Recording", idle, ENGINE_BUS)
+	_load_player = _add_loop_player("Engine9_Load_Recording", under_load, ENGINE_BUS)
+	_beep_player = _add_loop_player("Engine9_Reverse_Alarm", _bake_reverse_alarm(), "Master")
+	_beep_player.volume_db = -7.0
+
+	var siren := _load_wav(SIREN_CUSTOM)
+	if siren:
+		_make_loop(siren, 0.15)
+		_siren_player = _add_loop_player("Custom_Siren_Wail", siren, "Master")
+
+
+func _add_loop_player(node_name: String, stream: AudioStreamWAV, bus_name: String) -> AudioStreamPlayer:
+	var p := AudioStreamPlayer.new()
+	p.name = node_name
+	p.stream = stream
+	p.bus = bus_name
+	p.volume_db = SILENT_DB
+	add_child(p)
+	return p
+
+
+func _load_engine_loop(custom_path: String, builtin_path: String) -> AudioStreamWAV:
+	var wav := _load_wav(custom_path)
+	if wav:
+		_make_loop(wav, 0.35)   # a raw recording has no loop point, so crossfade its end into its start
+		return wav
+	wav = _load_wav(builtin_path)
+	if wav:
+		_make_loop(wav, 0.0)    # already seamless
+		return wav
+	push_warning("Engine 9 sound missing: %s. Run scripts/prepare_real_diesel_audio.py." % builtin_path)
+	return null
+
+
+func _load_wav(path: String) -> AudioStreamWAV:
+	## Reads the WAV itself when it is on disk, so new files work before Godot imports them.
+	## Exported builds contain only the imported version.
+	var wav: AudioStreamWAV = null
+	if FileAccess.file_exists(path):
+		wav = AudioStreamWAV.load_from_file(path)
+	elif ResourceLoader.exists(path):
+		var res := load(path) as AudioStreamWAV
+		if res:
+			wav = res.duplicate() as AudioStreamWAV
+	if wav and wav.get_length() > 0.1:
+		return wav
+	if wav or FileAccess.file_exists(path):
+		push_warning("Cannot use %s: it must be an uncompressed PCM WAV longer than 0.1 s." % path)
+	return null
+
+
+func _make_loop(wav: AudioStreamWAV, xfade_s: float) -> void:
+	var ch := 2 if wav.stereo else 1
+	var frames := roundi(wav.get_length() * wav.mix_rate)
+	wav.loop_mode = AudioStreamWAV.LOOP_FORWARD
+	wav.loop_begin = 0
+	if wav.format == AudioStreamWAV.FORMAT_16_BITS:
+		frames = wav.data.size() / (2 * ch)
+		var xf := mini(int(xfade_s * wav.mix_rate), frames / 4)
+		if xf > 0:
+			# Fade the opening into the tail, then loop back to the point just after that opening
+			var d := wav.data
+			for i in range(xf):
+				var a := (float(i) + 0.5) / float(xf) * PI * 0.5
+				for c in range(ch):
+					var tail := ((frames - xf + i) * ch + c) * 2
+					var head := (i * ch + c) * 2
+					var v := float(d.decode_s16(tail)) * cos(a) + float(d.decode_s16(head)) * sin(a)
+					d.encode_s16(tail, clampi(roundi(v), -32768, 32767))
+			wav.data = d
+			wav.loop_begin = xf
+	wav.loop_end = frames
+
+
+func _loudness_trim_db(wav: AudioStreamWAV, target_rms_db: float) -> float:
+	if wav == null or wav.format != AudioStreamWAV.FORMAT_16_BITS:
+		return 0.0
+	var d := wav.data
+	var n := d.size() / 2
+	var step := maxi(1, n / 50000) | 1   # odd, so stereo files sample both channels
+	var sum := 0.0
+	var count := 0
+	for i in range(0, n, step):
+		var v := float(d.decode_s16(i * 2)) / 32768.0
+		sum += v * v
+		count += 1
+	return clampf(target_rms_db - linear_to_db(sqrt(sum / maxf(1.0, count)) + 1e-6), -18.0, 18.0)
+
+
+func _bake_reverse_alarm() -> AudioStreamWAV:
+	## OSHA Reverse Backup Alarm: 1180 Hz, 0.42 s on, 0.48 s off
+	var s := PackedFloat32Array()
+	s.resize(int(SR_SFX * 0.90))
+	for i in range(int(SR_SFX * 0.42)):
+		var t := float(i) / float(SR_SFX)
+		var env := minf(1.0, minf(t, 0.42 - t) / 0.003)
+		s[i] = (sin(TAU * 1180.0 * t) + 0.25 * sin(TAU * 3540.0 * t)) * 0.16 * env
+	var wav := _make_wav(s)
+	_make_loop(wav, 0.0)
+	return wav
 
 
 func _make_wav(samples: PackedFloat32Array) -> AudioStreamWAV:
@@ -264,24 +386,6 @@ func _bake_all_sfx_wavs() -> void:
 	_wav_bump = _make_wav(s_bm)
 
 
-func _bake_diesel_wavetables() -> void:
-	## One firing interval (phase 0..1) of each combustion component, so the audio loop only does lookups.
-	_wt_combustion.resize(WT_SIZE)
-	_wt_exhaust.resize(WT_SIZE)
-	_wt_knock.resize(WT_SIZE)
-	_wt_bark.resize(WT_SIZE)
-	for i in range(WT_SIZE):
-		var ph := float(i) / float(WT_SIZE)
-		# Sharp asymmetric cylinder-pressure spike (x3.9 normalises its peak to ~1)
-		_wt_combustion[i] = exp(-ph * 8.5) * sin(ph * TAU) * 3.9
-		# Saturated sawtooth exhaust roar at f, 2f and 3f
-		var saw := 0.60 * (1.0 - 2.0 * ph) + 0.34 * (1.0 - 2.0 * fmod(ph * 2.0, 1.0)) + 0.22 * (1.0 - 2.0 * fmod(ph * 3.0, 1.0))
-		_wt_exhaust[i] = tanh(saw * 1.7)
-		_wt_knock[i] = exp(-ph * 22.0)
-		# Block ring of each firing (~300 Hz at idle): keeps the chug audible on laptop speakers
-		_wt_bark[i] = exp(-ph * 13.0) * sin(ph * TAU * 9.0) * minf(1.0, (1.0 - ph) / 0.1)
-
-
 func _play_sfx(wav: AudioStreamWAV, vol_db: float = -8.0, pitch: float = 1.0) -> void:
 	if wav == null or _sfx_players.is_empty():
 		return
@@ -384,116 +488,79 @@ func _update_drivetrain(speed: float, throttle: float, dt: float) -> void:
 	# Fuel is cut briefly during each upshift, then torque comes back in
 	var load_target := engine_throttle * (0.18 if shifting else 1.0)
 	_engine_load = lerpf(_engine_load, load_target, 1.0 - exp(-dt * (18.0 if shifting else 7.0)))
-	# Turbo needs both load and revs, and lags behind them
-	var spool := clampf((_engine_load - 0.35) / 0.65, 0.0, 1.0) * clampf((_engine_rpm - 1300.0) / 700.0, 0.0, 1.0)
-	_turbo_spool = lerpf(_turbo_spool, spool, 1.0 - exp(-dt * 2.2))
 
 
 func _process(delta: float) -> void:
-	_fill_diesel_stream()
+	_update_engine_audio(delta)
+	_update_custom_siren(delta)
 	_fill_ambience_stream(delta)
 
 
-func _fill_diesel_stream() -> void:
-	if _diesel_pb == null:
-		return
-	var frames := _diesel_pb.get_frames_available()
-	if frames <= 0:
-		return
-	_diesel_pb.push_buffer(_synth_diesel(frames))
+func _update_engine_audio(delta: float) -> void:
+	var dt := minf(delta, 0.1)
+	_engine_gain = lerpf(_engine_gain, engine_audible_gain, 1.0 - exp(-dt * 8.0))
+	# The load recording takes over with throttle first, and with revs even when coasting
+	var want := smoothstep(0.06, 0.95, 0.70 * _engine_load + 0.45 * engine_rpm_norm)
+	_load_blend = lerpf(_load_blend, want, 1.0 - exp(-dt * 9.0))
 
+	# A governed idle hunts slightly; it steadies as the revs climb
+	_wander_t = fmod(_wander_t + dt, 1000.0)
+	var wander := (1.6 + sin(_wander_t * 1.9) + 0.6 * sin(_wander_t * 4.3)) * 0.004 * (1.0 - engine_rpm_norm)
+	var idle_pitch := minf(lerpf(IDLE_PITCH.x, IDLE_PITCH.y, engine_rpm_norm) + wander, IDLE_PITCH.y)
+	var load_pitch := lerpf(LOAD_PITCH.x, LOAD_PITCH.y, engine_rpm_norm)
 
-func _lp_coef(cutoff_hz: float) -> float:
-	return 1.0 - exp(-TAU * cutoff_hz / SR_STREAM)
+	# Equal-power crossfade, so the total level does not dip halfway
+	var level := _engine_gain * lerpf(0.78, 1.0, maxf(_engine_load, engine_rpm_norm))
+	_drive_loop(_idle_player, level * cos(_load_blend * PI * 0.5), _idle_trim_db, idle_pitch)
+	_drive_loop(_load_player, level * sin(_load_blend * PI * 0.5), _load_trim_db, load_pitch)
 
-
-func _synth_diesel(frames: int) -> PackedVector2Array:
-	var out := PackedVector2Array()
-	out.resize(frames)   # zero-filled = silence
-	var gain_step := (engine_audible_gain - _syn_gain) / float(frames)
-	var engine_on := _syn_gain > 0.004 or engine_audible_gain > 0.004
-	if not engine_on:
-		_syn_gain = engine_audible_gain
-		if not engine_reverse:
-			return out
-
-	var dt := 1.0 / SR_STREAM
-	# Firing frequency = rpm / 60 * 3 (six cylinders, one power stroke each per two revs)
-	var inc := _syn_rpm / 20.0 * dt
-	var inc_step := (_engine_rpm / 20.0 * dt - inc) / float(frames)
-	_syn_rpm = _engine_rpm
-
-	var rn := engine_rpm_norm
-	var load_f := _engine_load
-	var cab := engine_inside_cab
-	var a_exh := _lp_coef((560.0 + 480.0 * rn + 700.0 * load_f) * (0.62 if cab else 1.0))
-	# State-variable band-pass for the injector clatter, centred in 800-2200 Hz (duller through the cab wall)
-	var f_knock := 2.0 * sin(PI * (1150.0 if cab else 1400.0) / SR_STREAM)
-	var a_brown := _lp_coef(150.0 + 330.0 * rn)
-	# Exhaust-stack resonance: two-pole resonator, 118 Hz at idle rising with gas temperature
-	var body_r := 0.985
-	var body_w := TAU * (118.0 + 52.0 * rn) / SR_STREAM
-	var body_c := 2.0 * body_r * cos(body_w)
-	var body_in := (1.0 - body_r * body_r) * sin(body_w)   # unity gain at resonance
-
-	var g_comb := 0.95 + 0.45 * load_f
-	var g_roar := 0.30 + 0.30 * rn + 0.45 * load_f
-	var g_sub := 0.34 + 0.16 * load_f
-	var g_bark := lerpf(1.05, 0.42, rn) * (0.75 if cab else 1.0) * (1.0 + 0.4 * load_f)
-	var g_knock := lerpf(2.7, 1.0, rn) * (0.55 if cab else 1.0) * (1.0 + 0.35 * load_f)
-	var g_breath := 0.35 + 1.0 * rn + 1.5 * load_f
-	var g_turbo := (0.03 + 0.03 * _turbo_spool) * smoothstep(0.0, 0.25, _turbo_spool)
-	var turbo_inc := lerpf(2200.0, 4400.0, _turbo_spool) * dt
-	var jitter := lerpf(0.16, 0.05, rn)   # cycle-to-cycle combustion scatter is worst at idle
-
-	for i in range(frames):
-		var s := 0.0
-		if engine_on:
-			inc += inc_step
-			_syn_gain += gain_step
-			_ph_fire += inc
-			if _ph_fire >= 1.0:
-				_ph_fire -= 1.0
-				_cyl = (_cyl + 1) % 6
-				_fire_gain = CYL_GAIN[_cyl] + _randf_fast() * jitter
-				_knock_gain = CYL_GAIN[(_cyl + 2) % 6] + _randf_fast() * 0.30
-			var idx := int(_ph_fire * WT_SIZE) & (WT_SIZE - 1)
-			var comb := _wt_combustion[idx] * _fire_gain
-			var white := _randf_fast()
-
-			# Combustion pulse + saturated roar + half-rate crank thump, low-passed by the exhaust system
-			var x := comb * g_comb + _wt_exhaust[idx] * _fire_gain * g_roar + sin((float(_cyl & 1) + _ph_fire) * PI) * g_sub
-			_exh_lp1 += (x - _exh_lp1) * a_exh
-			_exh_lp2 += (_exh_lp1 - _exh_lp2) * a_exh
-			var body := comb * body_in + body_c * _body_y1 - body_r * body_r * _body_y2
-			_body_y2 = _body_y1
-			_body_y1 = body
-
-			# Injector clatter: 800-2200 Hz noise burst at the start of every firing
-			_knock_low += f_knock * _knock_band
-			_knock_band += f_knock * (white - _knock_low - 0.9 * _knock_band)
-			var knock := _knock_band * _wt_knock[idx] * _knock_gain * g_knock
-
-			# Cooling fan + exhaust breath
-			_brown += (white - _brown) * a_brown
-
-			var mix := _exh_lp2 * 0.55 + body * 0.50 + _wt_bark[idx] * _fire_gain * g_bark + knock + _brown * g_breath
-			if g_turbo > 0.0005:
-				# Frequency-smeared so it reads as rushing air, not a motor tone
-				_ph_turbo = fposmod(_ph_turbo + turbo_inc * (1.0 + white * 0.9), 1.0)
-				mix += sin(_ph_turbo * TAU) * g_turbo
-			# DC blocker, then soft saturation: bounded by tanh, so it cannot clip
-			_dc_y = mix - _dc_x + 0.9975 * _dc_y
-			_dc_x = mix
-			s = tanh(_dc_y * 0.80) * _syn_gain * 0.85
-		# OSHA Reverse Backup Alarm (1180 Hz pulsed 0.45s ON / 0.45s OFF!)
+	if engine_reverse != _beep_player.playing:
 		if engine_reverse:
-			_beep_t = fmod(_beep_t + dt, 0.90)
-			if _beep_t < 0.42:
-				_ph_beep = fmod(_ph_beep + 1180.0 * dt, 1.0)
-				s += (sin(_ph_beep * TAU) + 0.25 * sin(_ph_beep * TAU * 3.0)) * 0.16
-		out[i] = Vector2(s, s)
-	return out
+			_beep_player.play()
+		else:
+			_beep_player.stop()
+
+	# Cab walls muffle the engine; outside, the filter is bypassed completely
+	_cab_mix = move_toward(_cab_mix, 1.0 if engine_inside_cab else 0.0, dt * 4.0)
+	var bus := AudioServer.get_bus_index(ENGINE_BUS)
+	if bus >= 0:
+		_engine_lpf.cutoff_hz = OPEN_CUTOFF_HZ * pow(CAB_CUTOFF_HZ / OPEN_CUTOFF_HZ, _cab_mix)
+		AudioServer.set_bus_effect_enabled(bus, _engine_lpf_idx, _cab_mix > 0.0)
+
+
+func _drive_loop(p: AudioStreamPlayer, gain: float, trim_db: float, pitch: float) -> void:
+	if p.stream == null:
+		return
+	p.pitch_scale = pitch
+	p.volume_db = maxf(SILENT_DB, linear_to_db(maxf(gain, 0.0001)) + trim_db)
+	if gain > 0.002 and not p.playing:
+		p.play(randf() * p.stream.get_length() * 0.5)
+	elif gain < 0.001 and p.playing:
+		p.stop()
+
+
+func _update_custom_siren(delta: float) -> void:
+	## Plays siren_wail.wav in WAIL mode in place of the synthesized siren owned by engine9_controller.gd.
+	if _siren_player == null:
+		return
+	if not is_instance_valid(_siren_synth):
+		_siren_search_t -= delta
+		if _siren_search_t > 0.0:
+			return
+		_siren_search_t = 1.0
+		_siren_synth_player = get_tree().root.find_child("SirenAudioPlayer", true, false) as AudioStreamPlayer
+		if _siren_synth_player:
+			_siren_synth = _siren_synth_player.get_parent() as SirenAudioSynthesizer
+		if _siren_synth == null:
+			return
+	# The air horn shares the synthesizer's output, so hand back to it while the horn is held
+	var wail := _siren_synth.siren_mode == 1 and not _siren_synth.air_horn_active
+	_siren_synth_player.stream_paused = wail
+	_siren_player.volume_db = -14.0 if _siren_synth.inside_cab else -8.0
+	if wail and not _siren_player.playing:
+		_siren_player.play()
+	elif not wail and _siren_player.playing:
+		_siren_player.stop()
 
 
 func _fill_ambience_stream(delta: float) -> void:

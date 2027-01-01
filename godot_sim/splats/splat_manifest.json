@@ -1,0 +1,32 @@
+[
+	{
+		"name": "Station9_Bay1_Scan",
+		"file": "station9_bay1.ply",
+		"enabled": false,
+		"pos_godot": [-17.47, 48.76, -4.55],
+		"rot_deg": [0.0, 0.0, 0.0],
+		"scale": 1.0,
+		"max_splats": 120000,
+		"cull_dist_m": 60.0
+	},
+	{
+		"name": "Station9_Exterior_Scan",
+		"file": "station9_exterior.ply",
+		"enabled": false,
+		"pos_godot": [-17.80, 48.68, -7.42],
+		"rot_deg": [0.0, 0.0, 0.0],
+		"scale": 1.0,
+		"max_splats": 120000,
+		"cull_dist_m": 120.0
+	},
+	{
+		"name": "Belmont1912_Museum_Scan",
+		"file": "belmont1912_museum.ply",
+		"enabled": false,
+		"pos_godot": [-444.02, 47.91, -637.44],
+		"rot_deg": [0.0, 0.0, 0.0],
+		"scale": 1.0,
+		"max_splats": 120000,
+		"cull_dist_m": 80.0
+	}
+]

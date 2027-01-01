@@ -11,7 +11,7 @@ Fixes EVERY elevation-clipping, hovering-line, narrow-road, and missing-sidewalk
   2. Full-Width Seamless Crowned Portland Streets (`roads_v7_seamless.glb`):
      Real Portland curb-to-curb widths (primary=14.8m, secondary=12.4m, tertiary=10.8m, residential=9.2m),
      subdivided every <= 5.5m lengthwise with 3-point crowned cross-section + integrated concrete gutters,
-     raised 6-inch concrete curbs (with -0.55m ground-buried skirts so grass NEVER clips through asphalt!),
+     (14m on flat outer straightaways), raised 6-inch concrete curbs (with -0.55m ground-buried skirts so grass NEVER clips through asphalt!),
      lush grass planting strips, & continuous 1.65m concrete sidewalks (auto-trimmed at every intersection!).
   3. 1:1 Official PBOT Road Markings (`pbot_road_markings_v6.glb`):
      Locked strictly to exact road surface elevation (+2.5cm above asphalt) — zero hovering, zero clipping!
@@ -22,17 +22,26 @@ import json
 import math
 import random
 import time
+import unicodedata
 from collections import defaultdict
 from pathlib import Path
 
 import bpy
 import bmesh
 import numpy as np
-from mathutils import Matrix
+from mathutils import Matrix, Vector
+from mathutils.bvhtree import BVHTree
 
 from geo_utils import clean_ring_xy, ear_clip_triangulate, make_material
 
-CHAVEZ_X = -36.03
+CHAVEZ_X = -36.03          # Chavez centerline directly in front of Station 9 ONLY: the real street curves from x=-22 (south) to x=-55 (north)!
+
+# Build radii (meters from Station 9)
+SIDEWALK_MAX_R  = 1920.0
+MARKINGS_MAX_R  = 1850.0
+FURNITURE_MAX_R = 1750.0
+POWERLINE_MAX_R = 1550.0
+FLAT_STEP_MAX_DZ = 9.90     # Crest 3cm curvature check protects hills while cutting 35MB of flat-grade road/sidewalk triangles!
 
 
 class TerrainMeshSampler:
@@ -44,6 +53,7 @@ class TerrainMeshSampler:
     def __init__(self, dem, terr_obj=None, hd_obj=None):
         self.dem = dem
         self.grids = []
+        self.road_bvh = None   # Set by build_v7_seamless_roads_and_sidewalks so paint can lock to the REAL asphalt triangles!
         for obj, priority in ((hd_obj, 1), (terr_obj, 0)):
             if obj is None or obj.type != "MESH":
                 continue
@@ -115,34 +125,193 @@ class TerrainMeshSampler:
         return z_dem
 
 
+    def road_top(self, x: float, y: float):
+        """Height of the topmost rendered asphalt triangle at (x, y), or None when off-road / roads not built yet."""
+        if self.road_bvh is None:
+            return None
+        hit = self.road_bvh.ray_cast(Vector((x, y, float(self.dem.sample(x, y)) + 4.0)), Vector((0.0, 0.0, -1.0)), 8.0)
+        return hit[0].z if hit[0] is not None else None
+
+    def paint_z(self, x: float, y: float, z_off: float) -> float:
+        """Road-paint height: exact DEM + z_off, lifted wherever a road chord rides above the DEM so paint NEVER sinks into asphalt."""
+        z = self.sample(x, y) + z_off
+        top = self.road_top(x, y)
+        return z if top is None else max(z, top + max(0.012, z_off - 0.095))
+
+
+class ChunkedBMesh:
+    """4x4 spatial grid of bmeshes -> one glTF node per cell so Godot frustum-culls everything behind / beside the camera."""
+    def __init__(self, half_extent: float, grid: int = 4, uv: bool = False):
+        self.half, self.grid = half_extent, grid
+        self.bms = [[bmesh.new() for _ in range(grid)] for _ in range(grid)]
+        if uv:
+            for row in self.bms:
+                for bm in row:
+                    bm.loops.layers.uv.new("UVMap")
+
+    def at(self, x: float, y: float):
+        c = min(self.grid - 1, max(0, int((x + self.half) / (2.0 * self.half) * self.grid)))
+        r = min(self.grid - 1, max(0, int((y + self.half) / (2.0 * self.half) * self.grid)))
+        return self.bms[r][c]
+
+    def to_objects(self, prefix: str, materials, mesh_fn=None):
+        """Convert every non-empty cell to a selected scene object `{prefix}_{r}_{c}`."""
+        bpy.ops.object.select_all(action="DESELECT")
+        objs = []
+        for r, row in enumerate(self.bms):
+            for c, bm in enumerate(row):
+                if len(bm.faces) > 0:
+                    me = bpy.data.meshes.new(f"{prefix}_{r}_{c}_Mesh")
+                    bm.to_mesh(me)
+                    if mesh_fn is not None:
+                        mesh_fn(me)
+                    for m in materials:
+                        me.materials.append(m)
+                    ob = bpy.data.objects.new(f"{prefix}_{r}_{c}", me)
+                    bpy.context.scene.collection.objects.link(ob)
+                    ob.select_set(True)
+                    objs.append(ob)
+                bm.free()
+        return objs
+
+
+class RoadClearanceIndex:
+    """Spatial index over the ACTUAL OSM road centerlines (curved Chavez included!) -> signed distance to the nearest curb."""
+    CELL = 25.0
+    PAD = 12.0
+    HALF_W = {
+        "primary": 7.35, "primary_link": 5.50, "secondary": 6.15, "secondary_link": 4.80, "tertiary": 5.35,
+        "tertiary_link": 4.40, "residential": 4.55, "unclassified": 4.55, "living_street": 4.00,
+    }
+    SERVICE_HALF_W = 2.60
+
+    def __init__(self, osm: dict, nodes: dict, include_service: bool = False):
+        self.cells = defaultdict(list)
+        self.chavez = []
+        for el in osm.get("elements", []):
+            if el.get("type") != "way":
+                continue
+            tags = el.get("tags") or {}
+            hw = tags.get("highway", "")
+            half = self.HALF_W.get(hw) or (self.SERVICE_HALF_W if include_service and hw == "service" else None)
+            if half is None:
+                continue
+            pts = [nodes[nid] for nid in el.get("nodes", []) if nid in nodes]
+            is_ch = is_chavez(tags)
+            for (ax, ay), (bx, by) in zip(pts, pts[1:]):
+                seg = (ax, ay, bx, by, half)
+                if is_ch:
+                    self.chavez.append(seg)
+                m = half + self.PAD
+                for i in range(int((min(ax, bx) - m) // self.CELL), int((max(ax, bx) + m) // self.CELL) + 1):
+                    for j in range(int((min(ay, by) - m) // self.CELL), int((max(ay, by) + m) // self.CELL) + 1):
+                        self.cells[(i, j)].append(seg)
+
+    def nearest(self, x: float, y: float):
+        """(signed distance beyond nearest curb, outward unit x, outward unit y); negative = standing in the roadway."""
+        best = (self.PAD, 0.0, 0.0)
+        for ax, ay, bx, by, half in self.cells.get((int(x // self.CELL), int(y // self.CELL)), ()):
+            dx, dy = bx - ax, by - ay
+            l2 = dx * dx + dy * dy
+            t = 0.0 if l2 < 1e-9 else max(0.0, min(1.0, ((x - ax) * dx + (y - ay) * dy) / l2))
+            ox, oy = x - ax - dx * t, y - ay - dy * t
+            d = math.hypot(ox, oy)
+            if d - half < best[0]:
+                if d > 1e-3:
+                    best = (d - half, ox / d, oy / d)
+                else:   # Exactly on the centerline: leave along its left normal
+                    l = max(math.sqrt(l2), 1e-6)
+                    best = (d - half, -dy / l, dx / l)
+        return best
+
+    def clearance(self, x: float, y: float) -> float:
+        return self.nearest(x, y)[0]
+
+    def snap_to_verge(self, x: float, y: float, min_clear: float = 0.60, target: float = 1.05, max_move: float = 9.0):
+        """Return (x, y) unchanged when already off the roadway, else slid onto the curb verge; None if no clear spot nearby."""
+        px, py = x, y
+        for _ in range(8):
+            clear, nx, ny = self.nearest(px, py)
+            if clear >= min_clear:
+                return (px, py) if math.hypot(px - x, py - y) <= max_move else None
+            px += nx * (target - clear)
+            py += ny * (target - clear)
+        return None
+
+    def chavez_x_at(self, y: float, east_edge: bool = False):
+        """Actual Chavez centerline x at northing y (mean of both carriageways where split; easternmost if east_edge)."""
+        xs = [ax + (bx - ax) * ((y - ay) / (by - ay)) for ax, ay, bx, by, _ in self.chavez
+              if abs(by - ay) > 1e-6 and min(ay, by) <= y <= max(ay, by)]
+        if not xs:
+            return None
+        return max(xs) if east_edge else sum(xs) / len(xs)
+
+
+def _add_top_face(bm, vs, mat_idx: int):
+    """
+    Add a quad whose every exported triangle faces strictly +Z. Strips fold over themselves on the inside of very sharp corners;
+    a folded / concave quad has no single valid winding, so it is split into triangles that are each wound upward.
+    """
+    def _area(a, b, c):
+        return (b.co.x - a.co.x) * (c.co.y - a.co.y) - (b.co.y - a.co.y) * (c.co.x - a.co.x)
+
+    turns = [_area(vs[i - 1], vs[i], vs[(i + 1) % 4]) for i in range(4)]
+    if min(turns) > 1e-7:
+        faces = [tuple(vs)]
+    elif max(turns) < -1e-7:
+        faces = [tuple(reversed(vs))]
+    else:
+        splits = [((vs[0], vs[1], vs[2]), (vs[0], vs[2], vs[3])), ((vs[1], vs[2], vs[3]), (vs[1], vs[3], vs[0]))]
+        tris = max(splits, key=lambda sp: min(_area(*t) for t in sp))
+        faces = [t if _area(*t) > 0.0 else t[::-1] for t in tris if abs(_area(*t)) > 1e-6]
+    for fvs in faces:
+        try: bm.faces.new(fvs).material_index = mat_idx
+        except ValueError: pass
+
+
+def is_chavez(tags: dict) -> bool:
+    nm = unicodedata.normalize("NFKD", tags.get("name", "")).encode("ascii", "ignore").decode().lower()
+    return "cesar e" in nm and "chavez" in nm
+
+
+def _load_osm(data_dir: Path, proj):
+    osm = json.loads((data_dir / "osm_fma9.json").read_text())
+    nodes = {el["id"]: proj.ll_to_xy(el["lon"], el["lat"]) for el in osm.get("elements", []) if el.get("type") == "node"}
+    return osm, nodes
+
+
 def _in_st9_hero_pad(x: float, y: float) -> bool:
     """Station 9 hand-crafted flat concrete apron & Chavez KEEP CLEAR crosswalk box."""
     return (-44.5 <= x <= 18.5) and (-16.5 <= y <= 17.5)
 
 
-def _subdivide_pts(pts, tsamp=None, max_seg_near=5.5, max_seg_flat=11.5):
-    """Adaptive subdivision: tight 5.5m steps on hills/curves/near Station 9 (ZERO clipping!), fast 11.5m on flat outer straightaways!"""
+def _subdivide_pts(pts, tsamp=None, max_seg_near=5.5, max_seg_flat=14.0):
+    """
+    Adaptive subdivision: tight 5.5m steps within 520m, in Laurelhurst Park & on any slope; fast 14m on flat outer straightaways.
+    Slope is judged per 14m step (not per OSM segment), so one hilly block never forces a whole street fine & no crest hides in a long segment.
+    """
     out = [pts[0]]
     for i in range(len(pts) - 1):
         x0, y0 = pts[i]; x1, y1 = pts[i + 1]
         d = math.hypot(x1 - x0, y1 - y0)
         if d <= 0.15:
             continue
-        mx, my = 0.5 * (x0 + x1), 0.5 * (y0 + y1)
-        dist_st9 = math.hypot(mx, my)
-        max_seg = max_seg_near
-        if dist_st9 > 520.0 and tsamp is not None:
-            dz = abs(tsamp.sample(x1, y1) - tsamp.sample(x0, y0))
-            if dz < 0.18 and not (-420.0 <= mx <= 120.0 and 780.0 <= my <= 1380.0):
-                # Flat outer straightaway (keeps Laurelhurst Park 780..1380N at ultra-fine 5.5m!)
-                max_seg = max_seg_flat
-        if d > max_seg:
-            n = int(math.ceil(d / max_seg))
+        n_c = max(1, int(math.ceil(d / max_seg_flat)))
+        for c in range(n_c):
+            ta, tb = c / float(n_c), (c + 1) / float(n_c)
+            ax, ay = x0 + (x1 - x0) * ta, y0 + (y1 - y0) * ta
+            bx, by = x0 + (x1 - x0) * tb, y0 + (y1 - y0) * tb
+            mx, my = 0.5 * (ax + bx), 0.5 * (ay + by)
+            flat = (tsamp is not None and math.hypot(mx, my) > 520.0
+                    and not (-420.0 <= mx <= 120.0 and 780.0 <= my <= 1380.0))   # Laurelhurst Park bowl stays ultra-fine
+            if flat:
+                za, zb = tsamp.sample(ax, ay), tsamp.sample(bx, by)
+                flat = abs(zb - za) <= FLAT_STEP_MAX_DZ and all(
+                    abs(tsamp.sample(ax + (bx - ax) * t, ay + (by - ay) * t) - (za + (zb - za) * t)) <= 0.03 for t in (0.25, 0.5, 0.75))
+            n = 1 if flat else max(1, int(math.ceil(d / n_c / max_seg_near)))
             for k in range(1, n + 1):
                 t = k / float(n)
-                out.append((x0 + (x1 - x0) * t, y0 + (y1 - y0) * t))
-        else:
-            out.append((x1, y1))
+                out.append((ax + (bx - ax) * t, ay + (by - ay) * t))
     return out
 
 
@@ -158,11 +327,8 @@ def build_v7_seamless_roads_and_sidewalks(
     print("\n=== V7-A. Building Full-Width Crowned Roads + Integrated Curbs, Gutters, Grass Verges & Sidewalks (ZERO Clipping!) ===", flush=True)
     t0 = time.time()
     xmin, ymin, xmax, ymax = study_xy_bounds
-    osm = json.loads((data_dir / "osm_fma9.json").read_text())
-    nodes = {}
-    for el in osm.get("elements", []):
-        if el.get("type") == "node":
-            nodes[el["id"]] = proj.ll_to_xy(el["lon"], el["lat"])
+    osm, nodes = _load_osm(data_dir, proj)
+    road_idx = RoadClearanceIndex(osm, nodes)
 
     # Real Portland curb-to-curb road half-widths & intersection layering hierarchy!
     HW_SPECS = {
@@ -227,11 +393,37 @@ def build_v7_seamless_roads_and_sidewalks(
                         return True
         return False
 
+    def _split_at_intersections(pts):
+        """Insert vertices exactly where the street crosses each intersection trim circle -> curbs end cleanly at any step length."""
+        out = [pts[0]]
+        for (ax, ay), (bx, by) in zip(pts, pts[1:]):
+            dx, dy = bx - ax, by - ay
+            a = dx * dx + dy * dy
+            cuts = []
+            gx, gy = int(0.5 * (ax + bx) // 30), int(0.5 * (ay + by) // 30)
+            for ox in (-1, 0, 1):
+                for oy in (-1, 0, 1):
+                    for ix, iy, r2 in inter_grid.get((gx + ox, gy + oy), ()):
+                        fx, fy = ax - ix, ay - iy
+                        b = fx * dx + fy * dy
+                        disc = b * b - a * (fx * fx + fy * fy - r2)
+                        if disc > 0.0 and a > 1e-9:
+                            cuts += [(-b - math.sqrt(disc)) / a, (-b + math.sqrt(disc)) / a]
+            seg_l = math.sqrt(a)
+            last = 0.0
+            for t in sorted(cuts):
+                if (t - last) * seg_l > 0.30 and (1.0 - t) * seg_l > 0.30:
+                    out.append((ax + dx * t, ay + dy * t))
+                    last = t
+            out.append((bx, by))
+        return out
+
     bpy.ops.wm.read_factory_settings(use_empty=True)
-    # Spatial 4x4 chunked road mesh (fast frustum culling!) + single crisp sidewalk/curb/verge mesh!
+    # Spatial 4x4 chunked road mesh + 4x4 chunked sidewalk/curb/verge mesh (fast frustum culling!)
     RGRID = 4
     road_bms = [[bmesh.new() for _ in range(RGRID)] for _ in range(RGRID)]
-    bm_sw = bmesh.new()
+    sw_chunks = ChunkedBMesh(SIDEWALK_MAX_R, RGRID)
+    bvh_verts, bvh_quads = [], []   # Top asphalt faces only -> tsamp.road_bvh for surface-locked paint
     rng = random.Random(97214)
     grass_tufts = []
 
@@ -240,9 +432,11 @@ def build_v7_seamless_roads_and_sidewalks(
     for hw, nids, raw_pts in ways:
         hrw, z_tier, has_sw, r_mi = HW_SPECS[hw]
         is_park_path = (r_mi == 2)
-        pts = _subdivide_pts(raw_pts, tsamp=tsamp, max_seg_near=5.5 if not is_park_path else 6.0, max_seg_flat=12.0)
+        pts = _subdivide_pts(raw_pts, tsamp=tsamp, max_seg_near=5.5 if not is_park_path else 6.0, max_seg_flat=14.0)
         if len(pts) < 2:
             continue
+        if has_sw:
+            pts = _split_at_intersections(pts)
 
         # Smooth vertex normals along polyline so consecutive segments weld seamlessly with zero wedges!
         n_p = len(pts)
@@ -301,21 +495,21 @@ def build_v7_seamless_roads_and_sidewalks(
 
             # CRITICAL WINDING CHECK: norms=(-dy, +dx) is LEFT normal -> l0=p0-n*hrw (RIGHT), r0=p0+n*hrw (LEFT)!
             # Therefore (vl0, vl1, vc1, vc0) & (vc0, vc1, vr1, vr0) are strict CCW with UPWARD (+Z) normals!
-            for fvs, is_top in (((vl0, vl1, vc1, vc0), True), ((vc0, vc1, vr1, vr0), True),
-                                ((vl0, vl0b, vl1b, vl1), False), ((vr0b, vr0, vr1, vr1b), False)):
-                try:
-                    f = bmr.faces.new(fvs)
-                    f.material_index = r_mi
-                    if is_top:
-                        f.normal_update()
-                        if f.normal.z < 0.0:
-                            f.normal_flip()
+            _add_top_face(bmr, (vl0, vl1, vc1, vc0), r_mi)
+            _add_top_face(bmr, (vc0, vc1, vr1, vr0), r_mi)
+            for fvs in ((vl0, vl0b, vl1b, vl1), (vr0b, vr0, vr1, vr1b)):
+                try: bmr.faces.new(fvs).material_index = r_mi
                 except ValueError: pass
             road_segs += 1
+            if not is_park_path:
+                b = len(bvh_verts)
+                bvh_verts += [(*l0, zl0), (x0, y0, zc0), (*r0, zr0), (*l1, zl1), (x1, y1, zc1), (*r1, zr1)]
+                bvh_quads += [(b, b + 3, b + 4, b + 1), (b + 1, b + 4, b + 5, b + 2)]
 
             # SEAMLESS INTEGRATED CONCRETE GUTTER + 6-INCH CURB + GRASS PLANTING STRIP + SCORED CONCRETE SIDEWALK!
-            # Built directly touching BOTH edges of the road within 1,380m (covers ALL of Station 9, Chavez, Hawthorne, Belmont & Laurelhurst Park!)
-            if has_sw and dist_st9 < 1380.0 and not _near_intersection(mx, my):
+            # Built directly touching BOTH edges of the road within 1,920m (ALL of FMA 09: Hawthorne, Division, Glisan, Buckman, Laurelhurst & Mt. Tabor!)
+            if has_sw and dist_st9 < SIDEWALK_MAX_R and not _near_intersection(mx, my):
+                bm_sw = sw_chunks.at(mx, my)
                 # Material indices in bm_sw: 0=Concrete Curb/Sidewalk, 1=ADA Yellow, 2=Oregon Mulch, 3=Lush Verge Grass!
                 for side in (-1.0, 1.0):
                     # Offsets outward from road centerline:
@@ -343,6 +537,9 @@ def build_v7_seamless_roads_and_sidewalks(
                     # Skip sidewalk segment if its outer edge overlaps Station 9 hero pad
                     if _in_st9_hero_pad(0.5*(p_s1_0[0]+p_s1_1[0]), 0.5*(p_s1_0[1]+p_s1_1[1])):
                         continue
+                    # Skip where this curb would land on ANOTHER road's asphalt (divided carriageways, skewed corners)
+                    if road_idx.clearance(0.5*(p_c1_0[0]+p_c1_1[0]), 0.5*(p_c1_0[1]+p_c1_1[1])) < 0.0:
+                        continue
 
                     zg0 = tsamp.sample(*p_g1_0) + z_base_add + 0.015
                     zg1 = tsamp.sample(*p_g1_1) + z_base_add + 0.015
@@ -364,13 +561,10 @@ def build_v7_seamless_roads_and_sidewalks(
                     # Proper CCW upward-facing quad helper (flips winding for side=-1 vs side=+1 + enforces +Z on top faces!)
                     def _quad(a0, a1, b1, b0, mi, expect_up=False):
                         fvs = (a0, a1, b1, b0) if side > 0 else (a1, a0, b0, b1)
-                        try:
-                            f = bm_sw.faces.new(fvs)
-                            f.material_index = mi
-                            if expect_up:
-                                f.normal_update()
-                                if f.normal.z < 0.0:
-                                    f.normal_flip()
+                        if expect_up:
+                            _add_top_face(bm_sw, fvs, mi)
+                            return
+                        try: bm_sw.faces.new(fvs).material_index = mi
                         except ValueError: pass
 
                     # 1. Concrete Gutter Pan (meets asphalt road!)
@@ -408,6 +602,7 @@ def build_v7_seamless_roads_and_sidewalks(
                 if len(ring) < 3: continue
                 cx = sum(x for x, y in ring) / len(ring); cy = sum(y for x, y in ring) / len(ring)
                 if math.hypot(cx, cy) > 750.0 or _in_st9_hero_pad(cx, cy): continue
+                bm_sw = sw_chunks.at(cx, cy)
                 tv = [bm_sw.verts.new((x, y, tsamp.sample(x, y) + z_add)) for x, y in ring]
                 bv = [bm_sw.verts.new((x, y, tsamp.sample(x, y) - 0.30)) for x, y in ring]
                 for i0, i1, i2 in ear_clip_triangulate(ring):
@@ -426,11 +621,13 @@ def build_v7_seamless_roads_and_sidewalks(
             if not g or g.get("type") != "Point": continue
             x, y = proj.ll_to_xy(*g["coordinates"])
             if _in_st9_hero_pad(x, y) or math.hypot(x, y) > 520.0: continue
-            if abs(x - CHAVEZ_X) < 7.2 and abs(y) < 380.0: continue
+            if abs(x - (road_idx.chavez_x_at(y) or CHAVEZ_X)) < 7.2: continue
             z = tsamp.sample(x, y) + 0.185
-            ret = bmesh.ops.create_cube(bm_sw, size=1.0, matrix=Matrix.Translation((x, y, z)) @ Matrix.Diagonal((1.05, 0.72, 0.035, 1.0)))
+            ret = bmesh.ops.create_cube(sw_chunks.at(x, y), size=1.0, matrix=Matrix.Translation((x, y, z)) @ Matrix.Diagonal((1.05, 0.72, 0.035, 1.0)))
             for f in {f for v in ret["verts"] for f in v.link_faces}:
                 f.material_index = 1
+
+    tsamp.road_bvh = BVHTree.FromPolygons(bvh_verts, bvh_quads)
 
     # Export 16 spatially chunked Seamless Crowned Roads GLB (`roads_v7_seamless.glb`)!
     m_art  = pbr_mat_fn("Road_Arterial_PBR_WetAsphalt",     "asphalt_road",  (0.64, 0.66, 0.70), 0.65, 0.05, 0.90)
@@ -456,9 +653,6 @@ def build_v7_seamless_roads_and_sidewalks(
 
     # Export Seamless Curbs + Gutters + Grass Verges + Concrete Sidewalks GLB (`pbot_sidewalks_v4.glb`)!
     # Note: Do NOT run recalc_face_normals on open strip shells (each quad's winding is mathematically verified upward!)
-    me_sw = bpy.data.meshes.new("PBOT_Sidewalks_Curbs_V7_Mesh")
-    bm_sw.to_mesh(me_sw); bm_sw.free()
-    box_uv_fn(me_sw, uv_scale=0.52)
     m_walk = pbr_mat_fn("PBOT_Concrete_Sidewalk", "concrete_walk", (0.88, 0.87, 0.84), 0.90, 0.0, 0.72)
     m_ada  = make_material(bpy, "PBOT_ADA_YellowPad", (0.92, 0.68, 0.04), roughness=0.45)
     m_dirt = bpy.data.materials.new("PBOT_Bioswale_OregonDirt"); m_dirt.use_nodes = True
@@ -472,13 +666,10 @@ def build_v7_seamless_roads_and_sidewalks(
     nm = nt.nodes.new("ShaderNodeNormalMap"); nm.inputs["Strength"].default_value = 0.95
     nt.links.new(tn.outputs["Color"], nm.inputs["Color"]); nt.links.new(nm.outputs["Normal"], b_n.inputs["Normal"])
     m_grass = pbr_mat_fn("PBOT_Verge_LushGrass", "grass_pnw", (0.64, 0.94, 0.50), 0.90, 0.0, 0.85)
-    for m in (m_walk, m_ada, m_dirt, m_grass): me_sw.materials.append(m)
-    ob_sw = bpy.data.objects.new("PBOT_Official_Sidewalks_V7", me_sw)
-    bpy.context.scene.collection.objects.link(ob_sw)
-    bpy.ops.object.select_all(action="DESELECT"); ob_sw.select_set(True)
+    sw_objs = sw_chunks.to_objects("Sidewalks_V7_Chunk", (m_walk, m_ada, m_dirt, m_grass), lambda me: box_uv_fn(me, uv_scale=0.52))
     bpy.ops.export_scene.gltf(filepath=str(out_sw_glb), export_format="GLB", use_selection=True, export_apply=True, export_yup=True, export_materials="EXPORT")
     print(f"  Exported {out_sw_glb.name} ({out_sw_glb.stat().st_size/1e6:.2f} MB) in {time.time()-t0:.2f}s -> "
-          f"{sw_segs} seamless curb+gutter+verge+sidewalk segments + {len(grass_tufts)} 3D grass tufts!", flush=True)
+          f"{len(sw_objs)} chunks, {sw_segs} seamless curb+gutter+verge+sidewalk segments + {len(grass_tufts)} 3D grass tufts!", flush=True)
     return grass_tufts
 
 
@@ -486,37 +677,62 @@ def build_v7_seamless_roads_and_sidewalks(
 # 2. 1:1 OFFICIAL PBOT ROAD MARKINGS LOCKED STRICTLY TO ROAD CROWN SURFACE!
 # =============================================================================
 
-def _add_ribbon(bm, pts, width: float, z_off: float, tsamp: TerrainMeshSampler, mat_idx: int, dashed=False, dash_len=3.0, gap_len=5.0, max_r=820.0, skip_hero=True):
+def _add_ribbon(chunks: ChunkedBMesh, pts, width: float, z_off: float, tsamp: TerrainMeshSampler, mat_idx: int, dashed=False, dash_len=3.0, gap_len=5.0, max_r=MARKINGS_MAX_R, skip_hero=True):
     hw = width * 0.5
-    accum = 0.0
+    period = dash_len + gap_len
+
+    def _emit(ax, ay, bx, by, za, zb, nx, ny, depth=0):
+        # Halve any piece that departs >8mm from the asphalt below it -> paint hugs crests, dips & the road crown
+        ln = math.hypot(bx - ax, by - ay)
+        if ln > 1.2 and depth < 4:
+            mx, my = 0.5 * (ax + bx), 0.5 * (ay + by)
+            zm = tsamp.paint_z(mx, my, z_off)
+            bent = abs(zm - 0.5 * (za + zb)) > 0.008
+            if not bent and ln > 4.5:
+                bent = any(abs(tsamp.paint_z(ax + (bx - ax) * t, ay + (by - ay) * t, z_off) - (za + (zb - za) * t)) > 0.008 for t in (0.25, 0.75))
+            if bent:
+                _emit(ax, ay, mx, my, za, zm, nx, ny, depth + 1)
+                _emit(mx, my, bx, by, zm, zb, nx, ny, depth + 1)
+                return
+        bm = chunks.at(0.5 * (ax + bx), 0.5 * (ay + by))
+        try:
+            bm.faces.new((
+                bm.verts.new((ax + nx, ay + ny, za)), bm.verts.new((ax - nx, ay - ny, za)),
+                bm.verts.new((bx - nx, by - ny, zb)), bm.verts.new((bx + nx, by + ny, zb)),
+            )).material_index = mat_idx
+        except ValueError: pass
+
+    accum = 0.0   # Distance along the whole polyline, so dashes stay in phase through every vertex
     for i in range(len(pts) - 1):
         x0, y0 = pts[i]; x1, y1 = pts[i + 1]
         dx, dy = x1 - x0, y1 - y0
         seg = math.hypot(dx, dy)
-        if seg < 0.15: continue
+        if seg < 0.02: continue
         nx, ny = -dy / seg * hw, dx / seg * hw
-        n_sub = max(1, int(math.ceil(seg / 3.0)))
-        sub_l = seg / float(n_sub)
-        for si in range(n_sub):
-            ta, tb = si / float(n_sub), (si + 1) / float(n_sub)
-            ax, ay = x0 + dx * ta, y0 + dy * ta
-            bx, by = x0 + dx * tb, y0 + dy * tb
-            mx, my = 0.5 * (ax + bx), 0.5 * (ay + by)
-            if math.hypot(mx, my) > max_r:
-                accum += sub_l; continue
-            if skip_hero and _in_st9_hero_pad(mx, my):
-                accum += sub_l; continue
-            if dashed and (accum % (dash_len + gap_len)) > dash_len:
-                accum += sub_l; continue
-            accum += sub_l
-            za = tsamp.sample(ax, ay) + z_off
-            zb = tsamp.sample(bx, by) + z_off
-            try:
-                bm.faces.new((
-                    bm.verts.new((ax - nx, ay - ny, za)), bm.verts.new((ax + nx, ay + ny, za)),
-                    bm.verts.new((bx + nx, by + ny, zb)), bm.verts.new((bx - nx, by - ny, zb)),
-                )).material_index = mat_idx
-            except ValueError: pass
+        # Painted intervals: each dash cut at its EXACT ends (never rounded to the subdivision step), or the full segment
+        if dashed:
+            spans = []
+            k = int(accum // period)
+            while k * period < accum + seg:
+                s0, s1 = max(0.0, k * period - accum), min(seg, k * period + dash_len - accum)
+                if s1 - s0 > 0.05: spans.append((s0, s1))
+                k += 1
+        else:
+            spans = [(0.0, seg)]
+        accum += seg
+        for s0, s1 in spans:
+            mid = 0.5 * (s0 + s1) / seg
+            near = math.hypot(x0 + dx * mid, y0 + dy * mid) < 550.0 + 0.5 * (s1 - s0)
+            n_sub = max(1, int(math.ceil((s1 - s0) / (4.5 if near else 10.0))))
+            for si in range(n_sub):
+                ta = (s0 + (s1 - s0) * si / n_sub) / seg
+                tb = (s0 + (s1 - s0) * (si + 1) / n_sub) / seg
+                ax, ay = x0 + dx * ta, y0 + dy * ta
+                bx, by = x0 + dx * tb, y0 + dy * tb
+                mx, my = 0.5 * (ax + bx), 0.5 * (ay + by)
+                if math.hypot(mx, my) > max_r or (skip_hero and _in_st9_hero_pad(mx, my)):
+                    continue
+                _emit(ax, ay, bx, by, tsamp.paint_z(ax, ay, z_off), tsamp.paint_z(bx, by, z_off), nx, ny)
 
 
 def _add_offset_pts(pts, offset: float):
@@ -531,7 +747,7 @@ def _add_offset_pts(pts, offset: float):
     return out
 
 
-def _add_zebra_crosswalk(bm, pts, tsamp: TerrainMeshSampler, z_off: float, mat_idx: int, bar_len=2.6, bar_w=0.55, pitch=1.25):
+def _add_zebra_crosswalk(chunks: ChunkedBMesh, pts, tsamp: TerrainMeshSampler, z_off: float, mat_idx: int, bar_len=2.6, bar_w=0.55, pitch=1.25):
     for i in range(len(pts) - 1):
         x0, y0 = pts[i]; x1, y1 = pts[i + 1]
         dx, dy = x1 - x0, y1 - y0
@@ -543,16 +759,13 @@ def _add_zebra_crosswalk(bm, pts, tsamp: TerrainMeshSampler, z_off: float, mat_i
         for bi in range(n_bars):
             dist = (bi + 0.5) * (seg / n_bars)
             cx, cy = x0 + tx * dist, y0 + ty * dist
-            if math.hypot(cx, cy) > 820.0 or _in_st9_hero_pad(cx, cy): continue
-            zc = tsamp.sample(cx, cy) + z_off
+            if math.hypot(cx, cy) > MARKINGS_MAX_R or _in_st9_hero_pad(cx, cy): continue
             hl, hw = bar_len * 0.5, bar_w * 0.5
+            bm = chunks.at(cx, cy)
+            # Per-corner heights so 2.6m bars follow the grade on Mt. Tabor & Laurelhurst hills
+            corners = [(cx + tx * hw * a + nx * hl * b, cy + ty * hw * a + ny * hl * b) for a, b in ((-1, -1), (1, -1), (1, 1), (-1, 1))]
             try:
-                bm.faces.new((
-                    bm.verts.new((cx - tx * hw - nx * hl, cy - ty * hw - ny * hl, zc)),
-                    bm.verts.new((cx + tx * hw - nx * hl, cy + ty * hw - ny * hl, zc)),
-                    bm.verts.new((cx + tx * hw + nx * hl, cy + ty * hw + ny * hl, zc)),
-                    bm.verts.new((cx - tx * hw + nx * hl, cy - ty * hw + ny * hl, zc)),
-                )).material_index = mat_idx
+                bm.faces.new([bm.verts.new((px, py, tsamp.paint_z(px, py, z_off))) for px, py in corners]).material_index = mat_idx
             except ValueError: pass
 
 
@@ -560,7 +773,7 @@ def build_pbot_road_markings_glb(data_dir: Path, tex_dir: Path, out_glb: Path, t
     print("\n=== V7-B. Building Surface-Locked 1:1 Official PBOT Road Markings (ZERO Hovering, ZERO Clipping!) ===", flush=True)
     t0 = time.time()
     bpy.ops.wm.read_factory_settings(use_empty=True)
-    bm = bmesh.new(); uv = bm.loops.layers.uv.new("UVMap")
+    chunks = ChunkedBMesh(MARKINGS_MAX_R, 4, uv=True)
 
     # Road asphalt sits at exact DEM + 0.055..0.095m -> paint sits strictly +2.2cm cleanly on top (ZERO hovering!)
     Z_AREA    = 0.104
@@ -580,8 +793,9 @@ def build_pbot_road_markings_glb(data_dir: Path, tex_dir: Path, out_glb: Path, t
                 ring = clean_ring_xy([proj.ll_to_xy(c[0], c[1]) for c in poly[0]], min_edge=0.20)
                 if len(ring) < 3: continue
                 cx = sum(x for x, y in ring) / len(ring); cy = sum(y for x, y in ring) / len(ring)
-                if math.hypot(cx, cy) > 880.0 or _in_st9_hero_pad(cx, cy): continue
-                vs = [bm.verts.new((x, y, tsamp.sample(x, y) + Z_AREA)) for x, y in ring]
+                if math.hypot(cx, cy) > MARKINGS_MAX_R or _in_st9_hero_pad(cx, cy): continue
+                bm = chunks.at(cx, cy)
+                vs = [bm.verts.new((x, y, tsamp.paint_z(x, y, Z_AREA))) for x, y in ring]
                 for i0, i1, i2 in ear_clip_triangulate(ring):
                     try: bm.faces.new((vs[i0], vs[i1], vs[i2])).material_index = mi
                     except ValueError: pass
@@ -599,47 +813,58 @@ def build_pbot_road_markings_glb(data_dir: Path, tex_dir: Path, out_glb: Path, t
                 pts = [proj.ll_to_xy(c[0], c[1]) for c in ln]
                 if len(pts) < 2: continue
                 if ls == "DSY4":
-                    _add_ribbon(bm, _add_offset_pts(pts, -0.11), 0.11, Z_PAINT, tsamp, 1)
-                    _add_ribbon(bm, _add_offset_pts(pts,  0.11), 0.11, Z_PAINT, tsamp, 1)
+                    _add_ribbon(chunks, _add_offset_pts(pts, -0.11), 0.11, Z_PAINT, tsamp, 1)
+                    _add_ribbon(chunks, _add_offset_pts(pts,  0.11), 0.11, Z_PAINT, tsamp, 1)
                 elif ls == "DSKY4":
-                    _add_ribbon(bm, _add_offset_pts(pts, -0.11), 0.11, Z_PAINT, tsamp, 1, dashed=False)
-                    _add_ribbon(bm, _add_offset_pts(pts,  0.11), 0.11, Z_PAINT, tsamp, 1, dashed=True, dash_len=3.0, gap_len=4.5)
+                    _add_ribbon(chunks, _add_offset_pts(pts, -0.11), 0.11, Z_PAINT, tsamp, 1, dashed=False)
+                    _add_ribbon(chunks, _add_offset_pts(pts,  0.11), 0.11, Z_PAINT, tsamp, 1, dashed=True, dash_len=3.0, gap_len=4.5)
                 elif ls in ("SSY4", "PY", "DTBY4"):
-                    _add_ribbon(bm, pts, 0.12, Z_PAINT, tsamp, 1)
+                    _add_ribbon(chunks, pts, 0.12, Z_PAINT, tsamp, 1)
                 elif ls == "SKY4":
-                    _add_ribbon(bm, pts, 0.12, Z_PAINT, tsamp, 1, dashed=True, dash_len=3.0, gap_len=5.5)
+                    _add_ribbon(chunks, pts, 0.12, Z_PAINT, tsamp, 1, dashed=True, dash_len=3.0, gap_len=5.5)
                 elif ls == "SKW4":
-                    _add_ribbon(bm, pts, 0.12, Z_PAINT, tsamp, 0, dashed=True, dash_len=3.0, gap_len=6.0)
+                    _add_ribbon(chunks, pts, 0.12, Z_PAINT, tsamp, 0, dashed=True, dash_len=3.0, gap_len=6.0)
                 elif ls in ("SSW8", "SDW8", "BPW"):
-                    _add_ribbon(bm, pts, 0.20, Z_PAINT, tsamp, 0)
+                    _add_ribbon(chunks, pts, 0.20, Z_PAINT, tsamp, 0)
                 elif ls == "SBS":
-                    _add_ribbon(bm, pts, 0.44, Z_PAINT + 0.004, tsamp, 0)
+                    _add_ribbon(chunks, pts, 0.44, Z_PAINT + 0.004, tsamp, 0)
                 elif ls == "CWC":
-                    _add_zebra_crosswalk(bm, pts, tsamp, Z_PAINT + 0.004, 0)
+                    _add_zebra_crosswalk(chunks, pts, tsamp, Z_PAINT + 0.004, 0)
                 elif ls == "CWP":
-                    _add_ribbon(bm, _add_offset_pts(pts, -1.2), 0.22, Z_PAINT + 0.003, tsamp, 0)
-                    _add_ribbon(bm, _add_offset_pts(pts,  1.2), 0.22, Z_PAINT + 0.003, tsamp, 0)
+                    _add_ribbon(chunks, _add_offset_pts(pts, -1.2), 0.22, Z_PAINT + 0.003, tsamp, 0)
+                    _add_ribbon(chunks, _add_offset_pts(pts,  1.2), 0.22, Z_PAINT + 0.003, tsamp, 0)
                 elif ls == "BBOX":
-                    _add_ribbon(bm, pts, 1.8, Z_AREA, tsamp, 2)
+                    _add_ribbon(chunks, pts, 1.8, Z_AREA, tsamp, 2)
                 else:
-                    _add_ribbon(bm, pts, 0.12, Z_PAINT, tsamp, 0)
+                    _add_ribbon(chunks, pts, 0.12, Z_PAINT, tsamp, 0)
                 line_cnt += 1
 
-    # Crisp Chavez Blvd continuous double-yellow + white dashed lanes + edge stripes along straight hero corridor (-340..+340N; north of +340N Chavez curves west & uses official PBOT GeoJSON!)
-    for seg_pts in ([(CHAVEZ_X, 17.5), (CHAVEZ_X, 340.0)], [(CHAVEZ_X, -16.5), (CHAVEZ_X, -340.0)]):
-        _add_ribbon(bm, _add_offset_pts(seg_pts, -0.11), 0.11, Z_PAINT, tsamp, 1, max_r=1200.0, skip_hero=False)
-        _add_ribbon(bm, _add_offset_pts(seg_pts,  0.11), 0.11, Z_PAINT, tsamp, 1, max_r=1200.0, skip_hero=False)
-        _add_ribbon(bm, _add_offset_pts(seg_pts, -3.35), 0.11, Z_PAINT, tsamp, 0, dashed=True, dash_len=3.0, gap_len=6.0, max_r=1200.0, skip_hero=False)
-        _add_ribbon(bm, _add_offset_pts(seg_pts,  3.35), 0.11, Z_PAINT, tsamp, 0, dashed=True, dash_len=3.0, gap_len=6.0, max_r=1200.0, skip_hero=False)
-        _add_ribbon(bm, _add_offset_pts(seg_pts, -6.75), 0.14, Z_PAINT, tsamp, 0, max_r=1200.0, skip_hero=False)
-        _add_ribbon(bm, _add_offset_pts(seg_pts,  6.75), 0.14, Z_PAINT, tsamp, 0, max_r=1200.0, skip_hero=False)
+    # Crisp Chavez Blvd double-yellow + white dashed lanes + edge stripes along the hero corridor (-340..+340N), following the ACTUAL
+    # curved centerline. The divided stretch (+212..+294N) is skipped: official PBOT GeoJSON paints each carriageway there.
+    osm, nodes = _load_osm(data_dir, proj)
+    chavez_idx = RoadClearanceIndex(osm, nodes)
+
+    def _chavez_leg(y_from, y_to):
+        n = max(1, int(abs(y_to - y_from) / 6.0))
+        ys = [y_from + (y_to - y_from) * k / n for k in range(n + 1)]
+        return [(cx, y) for cx, y in ((chavez_idx.chavez_x_at(y), y) for y in ys) if cx is not None]
+
+    for seg_pts in (_chavez_leg(17.5, 212.0), _chavez_leg(294.0, 340.0), _chavez_leg(-16.5, -340.0)):
+        if len(seg_pts) < 2: continue
+        _add_ribbon(chunks, _add_offset_pts(seg_pts, -0.11), 0.11, Z_PAINT, tsamp, 1, max_r=1200.0, skip_hero=False)
+        _add_ribbon(chunks, _add_offset_pts(seg_pts,  0.11), 0.11, Z_PAINT, tsamp, 1, max_r=1200.0, skip_hero=False)
+        _add_ribbon(chunks, _add_offset_pts(seg_pts, -3.35), 0.11, Z_PAINT, tsamp, 0, dashed=True, dash_len=3.0, gap_len=6.0, max_r=1200.0, skip_hero=False)
+        _add_ribbon(chunks, _add_offset_pts(seg_pts,  3.35), 0.11, Z_PAINT, tsamp, 0, dashed=True, dash_len=3.0, gap_len=6.0, max_r=1200.0, skip_hero=False)
+        _add_ribbon(chunks, _add_offset_pts(seg_pts, -6.75), 0.14, Z_PAINT, tsamp, 0, max_r=1200.0, skip_hero=False)
+        _add_ribbon(chunks, _add_offset_pts(seg_pts,  6.75), 0.14, Z_PAINT, tsamp, 0, max_r=1200.0, skip_hero=False)
 
     # Stencil quads (turn arrows, bike sharrows, ONLY words)
     def _stamp_quad(cx, cy, w, l, rot_rad, uv_box):
-        zc = tsamp.sample(cx, cy) + Z_STENCIL
+        bm = chunks.at(cx, cy); uv = bm.loops.layers.uv.active
         ca, sa = math.cos(rot_rad), math.sin(rot_rad)
         hw, hl = w * 0.5, l * 0.5
-        vs = [bm.verts.new((cx + px * ca - py * sa, cy + px * sa + py * ca, zc)) for px, py in ((-hw,-hl),(hw,-hl),(hw,hl),(-hw,hl))]
+        corners = [(cx + px * ca - py * sa, cy + px * sa + py * ca) for px, py in ((-hw,-hl),(hw,-hl),(hw,hl),(-hw,hl))]
+        vs = [bm.verts.new((px, py, tsamp.paint_z(px, py, Z_STENCIL))) for px, py in corners]
         try:
             f = bm.faces.new(vs); f.material_index = 5
             u0, v0, u1, v1 = uv_box
@@ -655,7 +880,7 @@ def build_pbot_road_markings_glb(data_dir: Path, tex_dir: Path, out_glb: Path, t
             g = feat.get("geometry")
             if not g or g.get("type") != "Point": continue
             x, y = proj.ll_to_xy(*g["coordinates"])
-            if math.hypot(x, y) > 820.0 or _in_st9_hero_pad(x, y): continue
+            if math.hypot(x, y) > MARKINGS_MAX_R or _in_st9_hero_pad(x, y): continue
             p = feat.get("properties") or {}
             st = str(p.get("SymbolStyle") or "").upper()
             rot_rad = -math.radians(float(p.get("Rotation") or 0.0))
@@ -671,12 +896,12 @@ def build_pbot_road_markings_glb(data_dir: Path, tex_dir: Path, out_glb: Path, t
                 _stamp_quad(x, y, 1.50, 2.20, rot_rad, (0.5, 0.5, 1.0, 1.0)); sym_cnt += 1
 
     # Do NOT run recalc_face_normals on flat open road paint ribbons (forces upward +Z normal on EVERY ribbon & stencil!)
-    for f in bm.faces:
-        f.normal_update()
-        if f.normal.z < 0.0:
-            f.normal_flip()
-    me = bpy.data.meshes.new("PBOT_RoadMarkings_V7_Mesh")
-    bm.to_mesh(me); bm.free()
+    for row in chunks.bms:
+        for bm in row:
+            for f in bm.faces:
+                f.normal_update()
+                if f.normal.z < 0.0:
+                    f.normal_flip()
     m_wht = make_material(bpy, "PBOT_Thermoplastic_White",  (0.90, 0.90, 0.88), roughness=0.46)
     m_yel = make_material(bpy, "PBOT_Thermoplastic_Yellow", (0.94, 0.72, 0.06), roughness=0.46)
     m_grn = make_material(bpy, "PBOT_BikeLane_Green",       (0.08, 0.54, 0.24), roughness=0.58)
@@ -689,13 +914,10 @@ def build_pbot_road_markings_glb(data_dir: Path, tex_dir: Path, out_glb: Path, t
     t_s = nt.nodes.new("ShaderNodeTexImage"); t_s.image = bpy.data.images.load(str(tex_dir / "pbot_stencils_atlas.png"), check_existing=True)
     nt.links.new(t_s.outputs["Color"], bsdf.inputs["Base Color"]); nt.links.new(t_s.outputs["Alpha"], bsdf.inputs["Alpha"])
     nt.links.new(bsdf.outputs["BSDF"], out_n.inputs["Surface"])
-    for m in (m_wht, m_yel, m_grn, m_red, m_ada, m_st): me.materials.append(m)
-    ob = bpy.data.objects.new("PBOT_Official_RoadMarkings_V7", me)
-    bpy.context.scene.collection.objects.link(ob)
-    bpy.ops.object.select_all(action="DESELECT"); ob.select_set(True)
+    objs = chunks.to_objects("PBOT_Markings_Chunk", (m_wht, m_yel, m_grn, m_red, m_ada, m_st))
     bpy.ops.export_scene.gltf(filepath=str(out_glb), export_format="GLB", use_selection=True, export_apply=True, export_yup=True, export_materials="EXPORT")
     print(f"  Exported {out_glb.name} ({out_glb.stat().st_size/1e6:.2f} MB) in {time.time()-t0:.2f}s -> "
-          f"{line_cnt} PBOT lines, {area_cnt} green/red areas, {sym_cnt} arrows/bike stencils!", flush=True)
+          f"{len(objs)} chunks, {line_cnt} PBOT lines, {area_cnt} green/red areas, {sym_cnt} arrows/bike stencils!", flush=True)
 
 
 def extract_pbot_street_furniture_tables(data_dir: Path, tsamp: TerrainMeshSampler, proj):
@@ -706,8 +928,20 @@ def extract_pbot_street_furniture_tables(data_dir: Path, tsamp: TerrainMeshSampl
     def _rot_godot(p):
         return round(-math.radians(float(p.get("Rotation") or 0.0)), 2)
 
-    def _clear_of_chavez(x, y):
-        return not (_in_st9_hero_pad(x, y) or (abs(x - CHAVEZ_X) < 8.2 and abs(y) < 1200.0))
+    # Everything stands on a real curb verge: anything whose GPS point falls inside a modeled roadway (ACTUAL curved Chavez centerline
+    # + every cross street) slides out to the planting strip, or is dropped when there is no clear spot within reach.
+    osm, nodes = _load_osm(data_dir, proj)
+    road_idx = RoadClearanceIndex(osm, nodes)
+
+    def _place(x, y):
+        if math.hypot(x, y) > FURNITURE_MAX_R or _in_st9_hero_pad(x, y):
+            return None
+        p = road_idx.snap_to_verge(x, y)
+        return None if p is None or _in_st9_hero_pad(*p) else p
+
+    def _nearest_first(recs, cap):
+        # Sort by distance to Station 9 so a cap only ever trims the farthest props, not whichever came last in the GeoJSON
+        return sorted(recs, key=lambda r: math.hypot(r[0], r[2]))[:cap]
 
     sp = data_dir / "pbot_signs.geojson"
     if sp.exists():
@@ -715,7 +949,9 @@ def extract_pbot_street_furniture_tables(data_dir: Path, tsamp: TerrainMeshSampl
             g = feat.get("geometry")
             if not g or g.get("type") != "Point": continue
             x, y = proj.ll_to_xy(*g["coordinates"])
-            if math.hypot(x, y) > 750.0 or not _clear_of_chavez(x, y): continue
+            pos = _place(x, y)
+            if pos is None: continue
+            x, y = pos
             p = feat.get("properties") or {}
             sc = str(p.get("SignCode") or "")
             rec = [round(x, 1), round(tsamp.sample(x, y) + 0.14, 2), round(-y, 1), _rot_godot(p)]
@@ -728,7 +964,9 @@ def extract_pbot_street_furniture_tables(data_dir: Path, tsamp: TerrainMeshSampl
             g = feat.get("geometry")
             if not g or g.get("type") != "Point": continue
             x, y = proj.ll_to_xy(*g["coordinates"])
-            if math.hypot(x, y) > 750.0 or not _clear_of_chavez(x, y): continue
+            pos = _place(x, y)
+            if pos is None: continue
+            x, y = pos
             signs_pedbike.append([round(x, 1), round(tsamp.sample(x, y) + 0.14, 2), round(-y, 1), _rot_godot(feat.get("properties") or {})])
 
     gp = data_dir / "pbot_guide_signs.geojson"
@@ -738,7 +976,9 @@ def extract_pbot_street_furniture_tables(data_dir: Path, tsamp: TerrainMeshSampl
             g = feat.get("geometry")
             if not g or g.get("type") != "Point": continue
             x, y = proj.ll_to_xy(*g["coordinates"])
-            if math.hypot(x, y) > 750.0 or not _clear_of_chavez(x, y): continue
+            pos = _place(x, y)
+            if pos is None: continue
+            x, y = pos
             cell = (int(x // 5), int(y // 5))
             if cell in seen_g: continue
             seen_g.add(cell)
@@ -750,7 +990,9 @@ def extract_pbot_street_furniture_tables(data_dir: Path, tsamp: TerrainMeshSampl
             g = feat.get("geometry")
             if not g or g.get("type") != "Point": continue
             x, y = proj.ll_to_xy(*g["coordinates"])
-            if math.hypot(x, y) > 650.0 or not _clear_of_chavez(x, y): continue
+            pos = _place(x, y)
+            if pos is None: continue
+            x, y = pos
             bike_racks.append([round(x, 1), round(tsamp.sample(x, y) + 0.15, 2), round(-y, 1), _rot_godot(feat.get("properties") or {})])
 
     tp = data_dir / "trimet_stops.geojson"
@@ -759,8 +1001,9 @@ def extract_pbot_street_furniture_tables(data_dir: Path, tsamp: TerrainMeshSampl
             g = feat.get("geometry")
             if not g or g.get("type") != "Point": continue
             x, y = proj.ll_to_xy(*g["coordinates"])
-            if math.hypot(x, y) > 1200.0 or _in_st9_hero_pad(x, y): continue
-            if abs(x - CHAVEZ_X) < 8.4: x = CHAVEZ_X + (8.6 if x >= CHAVEZ_X else -8.6)
+            pos = _place(x, y)
+            if pos is None: continue
+            x, y = pos
             trimet_poles.append([round(x, 1), round(tsamp.sample(x, y) + 0.14, 2), round(-y, 1), 0.0])
 
     sgp = data_dir / "pbot_signals.geojson"
@@ -769,19 +1012,20 @@ def extract_pbot_street_furniture_tables(data_dir: Path, tsamp: TerrainMeshSampl
             g = feat.get("geometry")
             if not g or g.get("type") != "Point": continue
             x, y = proj.ll_to_xy(*g["coordinates"])
-            if math.hypot(x, y) < 62.0 or math.hypot(x, y) > 1200.0: continue
-            px, py = x + 8.4, y + 8.4
-            if _in_st9_hero_pad(px, py): continue
+            if math.hypot(x, y) < 62.0 or math.hypot(x, y) > FURNITURE_MAX_R: continue
+            pos = _place(x + 8.4, y + 8.4)
+            if pos is None: continue
+            px, py = pos
             signal_gantries.append([round(px, 1), round(tsamp.sample(px, py) + 0.10, 2), round(-py, 1), round(math.pi * 0.75, 2)])
 
     return {
-        "signs_stop": signs_stop[:420],
-        "signs_speed20": signs_speed[:180],
-        "signs_pedbike": signs_pedbike[:320],
-        "signs_streetname": signs_street[:420],
-        "bike_racks": bike_racks[:450],
-        "trimet_poles": trimet_poles[:180],
-        "signal_gantries": signal_gantries[:60],
+        "signs_stop": _nearest_first(signs_stop, 900),
+        "signs_speed20": _nearest_first(signs_speed, 380),
+        "signs_pedbike": _nearest_first(signs_pedbike, 650),
+        "signs_streetname": _nearest_first(signs_street, 950),
+        "bike_racks": _nearest_first(bike_racks, 850),
+        "trimet_poles": _nearest_first(trimet_poles, 320),
+        "signal_gantries": _nearest_first(signal_gantries, 95),
     }
 
 
@@ -789,19 +1033,51 @@ def extract_pbot_street_furniture_tables(data_dir: Path, tsamp: TerrainMeshSampl
 # 3. V8 PORTLAND PGE WOODEN POWER POLES & SAGGING CATENARY OVERHEAD POWER LINES!
 # =============================================================================
 
+def _chain_ways(ways, nodes):
+    """Join node-id lists that share end nodes into maximal chains, always continuing along the straightest branch (<60 deg turn)."""
+    ends = defaultdict(set)
+    for i, w in enumerate(ways):
+        ends[w[0]].add(i); ends[w[-1]].add(i)
+    unused = set(range(len(ways)))
+
+    def _dir(a, b):
+        dx, dy = nodes[b][0] - nodes[a][0], nodes[b][1] - nodes[a][1]
+        l = max(math.hypot(dx, dy), 1e-6)
+        return dx / l, dy / l
+
+    def _extend(chain):
+        while True:
+            d0 = _dir(chain[-2], chain[-1])
+            best = None
+            for i in sorted(ends[chain[-1]] & unused):
+                w = ways[i] if ways[i][0] == chain[-1] else ways[i][::-1]
+                d1 = _dir(w[0], w[1])
+                dot = d0[0] * d1[0] + d0[1] * d1[1]
+                if dot > 0.5 and (best is None or dot > best[0]):
+                    best = (dot, i, w)
+            if best is None:
+                return chain
+            unused.discard(best[1])
+            chain = chain + best[2][1:]
+
+    chains = []
+    for i in range(len(ways)):
+        if i in unused:
+            unused.discard(i)
+            chains.append(_extend(_extend(list(ways[i]))[::-1])[::-1])
+    return chains
+
+
 def build_pge_powerlines_and_poles(data_dir: Path, out_wires_glb: Path, tsamp: TerrainMeshSampler, proj):
     """
     Build Portland PGE wooden utility power poles + authentic sagging 5-segment catenary
-    overhead power & telecom lines EVERYWHERE along core FMA 09 streets & SE Cesar E Chavez Blvd
-    all the way to Laurelhurst Park! (Strictly placed on curb verges, ZERO roadbed clipping!)
+    overhead power & telecom lines along ALL major & residential FMA 09 streets within 1,550m
+    (Hawthorne, Belmont, Division, Buckman, Laurelhurst & Mt. Tabor foothills)! (Strictly placed on curb verges, ZERO roadbed clipping!)
     """
     print("\n=== V8-C. Building PGE Wooden Power Poles & Sagging Catenary Overhead Power Lines ===", flush=True)
     t0 = time.time()
-    osm = json.loads((data_dir / "osm_fma9.json").read_text())
-    nodes = {}
-    for el in osm.get("elements", []):
-        if el.get("type") == "node":
-            nodes[el["id"]] = proj.ll_to_xy(el["lon"], el["lat"])
+    osm, nodes = _load_osm(data_dir, proj)
+    road_idx = RoadClearanceIndex(osm, nodes, include_service=True)   # Poles also stay out of driveways & alleys
 
     HW_POLE_OFFSET = {
         "primary":     8.10,   # Curb planting strip outside 7.35m half-road!
@@ -812,12 +1088,30 @@ def build_pge_powerlines_and_poles(data_dir: Path, out_wires_glb: Path, tsamp: T
     }
 
     bpy.ops.wm.read_factory_settings(use_empty=True)
-    bm = bmesh.new()
+    chunks = ChunkedBMesh(POWERLINE_MAX_R, 4)
     power_poles = []        # [gx, gy, gz, yaw_godot]
-    seen_pole_cells = set()
+    pole_grid = defaultdict(list)   # 12m cells -> [(x, y, z)]
+
+    def _pole_spacing(x, y):
+        return 38.0 if math.hypot(x, y) <= 550.0 else 44.0
+
+    def _place_pole(px, py, tx, ty):
+        """Add a pole (or share one already standing within 9m at a corner) -> (x, y, z, street_dir_x, street_dir_y)."""
+        gx, gy = int(px // 12), int(py // 12)
+        near = [(math.hypot(q[0] - px, q[1] - py), q) for i in (-1, 0, 1) for j in (-1, 0, 1) for q in pole_grid.get((gx + i, gy + j), ())]
+        if near:
+            d, q = min(near)
+            if d < 9.0:
+                return (*q, tx, ty)
+        pz = tsamp.sample(px, py) + 0.05
+        pole_grid[(gx, gy)].append((px, py, pz))
+        # Crossarm perpendicular to street direction (Blender +Y -> Godot -Z): yaw = atan2(-tx, ty)!
+        power_poles.append([round(px, 1), round(pz, 2), round(-py, 1), round(math.atan2(-tx, ty), 2)])
+        return (px, py, pz, tx, ty)
 
     def _add_catenary_cable(p0, p1, sag_m: float, radius: float, segs: int = 5):
-        """Build a crisp 3D triangular-prism sagging catenary power cable (reads cleanly from EVERY viewing angle!)."""
+        """Build a crisp sagging catenary power cable (reads cleanly from EVERY viewing angle!)."""
+        bm = chunks.at(0.5 * (p0[0] + p1[0]), 0.5 * (p0[1] + p1[1]))
         pts = []
         for s in range(segs + 1):
             t = s / float(segs)
@@ -825,27 +1119,19 @@ def build_pge_powerlines_and_poles(data_dir: Path, out_wires_glb: Path, tsamp: T
             y = p0[1] + (p1[1] - p0[1]) * t
             z = p0[2] + (p1[2] - p0[2]) * t - 4.0 * sag_m * t * (1.0 - t)
             pts.append((x, y, z))
-        # Build thin horizontal + vertical crossed double-ribbon (4 tris/seg — ultra fast & visible from sky & ground!)
+        # Crossed vertical + horizontal ribbon (4 tris/seg). The cable material exports doubleSided, so no back-facing duplicates are needed!
         for s in range(segs):
             a, b = pts[s], pts[s + 1]
             dx, dy = b[0] - a[0], b[1] - a[1]
             ll = max(math.hypot(dx, dy), 1e-4)
             nx, ny = -dy / ll * radius, dx / ll * radius
-            # Vertical ribbon (visible looking horizontally from street/cab!)
             try:
+                # Vertical ribbon (visible looking horizontally from street/cab!)
                 bm.faces.new((
                     bm.verts.new((a[0], a[1], a[2] - radius)), bm.verts.new((b[0], b[1], b[2] - radius)),
                     bm.verts.new((b[0], b[1], b[2] + radius)), bm.verts.new((a[0], a[1], a[2] + radius)),
                 )).material_index = 0
-                bm.faces.new((
-                    bm.verts.new((b[0], b[1], b[2] - radius)), bm.verts.new((a[0], a[1], a[2] - radius)),
-                    bm.verts.new((a[0], a[1], a[2] + radius)), bm.verts.new((b[0], b[1], b[2] + radius)),
-                )).material_index = 0
                 # Horizontal ribbon (visible from below looking up against sky!)
-                bm.faces.new((
-                    bm.verts.new((a[0] - nx, a[1] - ny, a[2])), bm.verts.new((a[0] + nx, a[1] + ny, a[2])),
-                    bm.verts.new((b[0] + nx, b[1] + ny, b[2])), bm.verts.new((b[0] - nx, b[1] - ny, b[2])),
-                )).material_index = 0
                 bm.faces.new((
                     bm.verts.new((a[0] + nx, a[1] + ny, a[2])), bm.verts.new((a[0] - nx, a[1] - ny, a[2])),
                     bm.verts.new((b[0] - nx, b[1] - ny, b[2])), bm.verts.new((b[0] + nx, b[1] + ny, b[2])),
@@ -853,123 +1139,107 @@ def build_pge_powerlines_and_poles(data_dir: Path, out_wires_glb: Path, tsamp: T
             except ValueError:
                 pass
 
-    def _add_pole_run(run_pts, dir_x, dir_y, side_sign: float):
-        """Connect consecutive poles along a street block with 3-phase HV wires + secondary neutral + telecom cable!"""
-        if len(run_pts) < 2:
-            return 0
-        # Crossarm runs perpendicular to street direction -> vector (-dir_y, dir_x)!
-        cx_u, cy_u = -dir_y, dir_x
+    def _add_pole_run(run_pts, max_span: float = 68.0):
+        """Connect consecutive poles along a street with 3-phase HV wires + secondary neutral + telecom cable!"""
         spans = 0
-        for k in range(len(run_pts) - 1):
-            x0, y0, z0 = run_pts[k]
-            x1, y1, z1 = run_pts[k + 1]
+        for (x0, y0, z0, tx0, ty0), (x1, y1, z1, tx1, ty1) in zip(run_pts, run_pts[1:]):
             span_l = math.hypot(x1 - x0, y1 - y0)
-            if span_l < 10.0 or span_l > 68.0:
+            if span_l < 10.0 or span_l > max_span:
                 continue
+            segs = 5 if math.hypot(0.5 * (x0 + x1), 0.5 * (y0 + y1)) <= 550.0 else 4
             sag_hv = min(1.35, 0.020 * span_l)
             sag_tel = min(1.75, 0.028 * span_l)
-            # 3-phase top crossarm conductors (Z = +10.86m, lateral offsets -1.05, 0.0, +1.05m!)
-            for off in (-1.05, 0.0, 1.05):
-                p0 = (x0 + cx_u * off, y0 + cy_u * off, z0 + 10.86)
-                p1 = (x1 + cx_u * off, y1 + cy_u * off, z1 + 10.86)
-                _add_catenary_cable(p0, p1, sag_hv, 0.026, 5)
-            # Secondary neutral wire (Z = +9.40m, offset +/-0.68m)
-            for off in (-0.68, 0.68):
-                _add_catenary_cable((x0 + cx_u * off, y0 + cy_u * off, z0 + 9.40),
-                                    (x1 + cx_u * off, y1 + cy_u * off, z1 + 9.40), sag_hv * 1.15, 0.024, 5)
-            # Lower telecom / fiber lash bundle (Z = +7.65m — thicker dark bundle!)
-            _add_catenary_cable((x0, y0, z0 + 7.65), (x1, y1, z1 + 7.65), sag_tel, 0.036, 5)
+
+            def _wire(off, h, sag, radius):
+                # Lateral offsets follow each pole's OWN crossarm (-ty, tx), so wires stay attached on curved streets
+                _add_catenary_cable((x0 - ty0 * off, y0 + tx0 * off, z0 + h), (x1 - ty1 * off, y1 + tx1 * off, z1 + h), sag, radius, segs)
+
+            for off in (-1.05, 0.0, 1.05):          # 3-phase top crossarm conductors
+                _wire(off, 10.86, sag_hv, 0.026)
+            for off in (-0.68, 0.68):               # Secondary neutral
+                _wire(off, 9.40, sag_hv * 1.15, 0.024)
+            _wire(0.0, 7.65, sag_tel, 0.036)        # Lower telecom / fiber lash bundle
             spans += 1
         return spans
 
     total_spans = 0
-    # 1. Guaranteed iconic SE Cesar E Chavez Blvd East-Curb PGE Feeder Line along straight hero stretch (-340S..+340N; OSM ways handle north curve to Laurelhurst!)
-    chavez_run = []
-    for y_p in range(-340, 345, 38):
-        # Skip directly in front of Station 9's open apparatus bay doors (-12..+12 -> bridge right across!)
-        if -14 <= y_p <= 18:
-            continue
-        px = CHAVEZ_X + 8.15   # East curb planting strip (matches bldg_02, bldg_05, bldg_06 Street View poles!)
-        pz = tsamp.sample(px, float(y_p)) + 0.05
-        chavez_run.append((px, float(y_p), pz))
-        # Pole crossarm in Blender is along local X; facing street (+Y) -> Godot yaw = 0.0!
-        power_poles.append([round(px, 1), round(pz, 2), round(-float(y_p), 1), 0.0])
-        seen_pole_cells.add((int(px // 18), int(y_p // 18)))
-    total_spans += _add_pole_run(chavez_run, 0.0, 1.0, 1.0)
-    # Cross-street overhead service drops from Chavez poles right across the street (seen in 00_station9_front.jpg & bldg_08!)
-    for y_drop in (-52.0, -20.0, 18.5, 48.0, 90.0):
-        z_e = tsamp.sample(CHAVEZ_X + 8.15, y_drop) + 0.05
-        z_w = tsamp.sample(CHAVEZ_X - 11.5, y_drop) + 0.05
-        _add_catenary_cable((CHAVEZ_X + 8.15, y_drop, z_e + 9.35), (CHAVEZ_X - 12.5, y_drop, z_w + 7.20), 0.55, 0.024, 4)
-        _add_catenary_cable((CHAVEZ_X + 8.15, y_drop, z_e + 7.65), (CHAVEZ_X - 12.5, y_drop, z_w + 6.40), 0.65, 0.026, 4)
+    # 1. Iconic SE Cesar E Chavez Blvd East-Curb PGE Feeder Line: one continuous run on the ACTUAL curved centerline, Division to past Laurelhurst Park
+    def _chavez_east_curb(y):
+        cx = road_idx.chavez_x_at(y, east_edge=True)
+        if cx is None:
+            return None
+        cx2 = road_idx.chavez_x_at(y + 1.0, east_edge=True)
+        l = math.hypot((cx2 or cx) - cx, 1.0)
+        return cx + 8.15, ((cx2 or cx) - cx) / l, 1.0 / l
 
-    # 2. Neighborhood Street PGE Pole Runs EVERYWHERE within 560m of Station 9 (Hawthorne, Belmont, Stark, SE 34th-45th!)
+    ys = [float(y) for y in range(-340, 345, 38) if not (-14 <= y <= 18)]   # Keep Station 9's apparatus bay doors clear; wires bridge across
+    for sgn in (-1.0, 1.0):
+        y = min(ys) if sgn < 0 else max(ys)
+        while True:
+            y += sgn * _pole_spacing(0.0, y)
+            if abs(y) > POWERLINE_MAX_R: break
+            ys.append(y)
+    chavez_run = []
+    for y_p in sorted(ys):
+        for shift in (0.0, 3.0, -3.0, 6.0, -6.0, 9.0, -9.0, 12.0, -12.0):   # Slide along the curb past cross streets & driveways
+            e = _chavez_east_curb(y_p + shift)
+            if e is None or math.hypot(e[0], y_p + shift) > POWERLINE_MAX_R or _in_st9_hero_pad(e[0], y_p + shift):
+                continue
+            if road_idx.clearance(e[0], y_p + shift) >= 0.35:
+                chavez_run.append(_place_pole(e[0], y_p + shift, e[1], e[2]))
+                break
+    total_spans += _add_pole_run(chavez_run, max_span=92.0)
+    # Cross-street overhead service drops from the Chavez feeder right across the street (seen in 00_station9_front.jpg & bldg_08!)
+    for y_drop in (-52.0, -20.0, 18.5, 48.0, 90.0):
+        xe = _chavez_east_curb(y_drop)[0]
+        xw = xe - 20.65
+        z_e = tsamp.sample(xe, y_drop) + 0.05
+        z_w = tsamp.sample(xw, y_drop) + 0.05
+        _add_catenary_cable((xe, y_drop, z_e + 9.35), (xw, y_drop, z_w + 7.20), 0.55, 0.024, 4)
+        _add_catenary_cable((xe, y_drop, z_e + 7.65), (xw, y_drop, z_w + 6.40), 0.65, 0.026, 4)
+
+    # 2. Neighborhood PGE pole runs on every other street within 1,550m. OSM splits streets into many short ways, so same-name ways are
+    #    chained end-to-end first -> wires run unbroken down the whole street on one consistent curb side.
+    street_ways = defaultdict(list)
     for el in osm.get("elements", []):
         if el.get("type") != "way":
             continue
         tags = el.get("tags") or {}
         hw = tags.get("highway", "")
-        if hw not in HW_POLE_OFFSET:
+        if hw not in HW_POLE_OFFSET or is_chavez(tags):
             continue
         nids = [nid for nid in el.get("nodes", []) if nid in nodes]
-        if len(nids) < 2:
-            continue
-        pts = [nodes[nid] for nid in nids]
-        # Skip SE Cesar E Chavez Blvd itself (already built with exact hero spacing above!)
-        mx_w = sum(p[0] for p in pts) / len(pts)
-        my_w = sum(p[1] for p in pts) / len(pts)
-        if math.hypot(mx_w, my_w) > 580.0:
-            continue
-        if abs(mx_w - CHAVEZ_X) < 12.0 and abs(pts[-1][1] - pts[0][1]) > abs(pts[-1][0] - pts[0][0]) * 2.0:
-            continue
+        if len(nids) >= 2 and any(math.hypot(*nodes[nid]) <= POWERLINE_MAX_R for nid in nids):
+            street_ways[(hw, tags.get("name") or el["id"])].append(nids)
 
+    for (hw, _name), ways in street_ways.items():
         off_d = HW_POLE_OFFSET[hw]
-        # Walk along polyline placing poles every ~38m on one consistent curb side!
-        accum = 18.0
-        run_pts = []
-        last_dir = (1.0, 0.0)
-        for i in range(len(pts) - 1):
-            x0, y0 = pts[i]; x1, y1 = pts[i + 1]
-            dx, dy = x1 - x0, y1 - y0
-            seg = math.hypot(dx, dy)
-            if seg < 1.0:
-                continue
-            tx, ty = dx / seg, dy / seg
-            nx, ny = -ty, tx   # consistent left curb offset
-            last_dir = (tx, ty)
-            pos = 0.0
-            while pos < seg:
-                step = min(seg - pos, 38.0 - accum)
-                pos += step
-                accum += step
-                if accum >= 37.9:
-                    accum = 0.0
-                    t = pos / seg
-                    px = x0 + dx * t + nx * off_d
-                    py = y0 + dy * t + ny * off_d
-                    if math.hypot(px, py) > 560.0 or _in_st9_hero_pad(px, py):
+        for chain in _chain_ways(ways, nodes):
+            pts = [nodes[nid] for nid in chain]
+            run_pts = []
+            until_next = 20.0   # Distance left before the next pole
+            for (x0, y0), (x1, y1) in zip(pts, pts[1:]):
+                seg = math.hypot(x1 - x0, y1 - y0)
+                if seg < 0.05:
+                    continue
+                tx, ty = (x1 - x0) / seg, (y1 - y0) / seg
+                pos = 0.0
+                while seg - pos >= until_next:
+                    pos += until_next
+                    px = x0 + tx * pos - ty * off_d   # consistent left curb offset
+                    py = y0 + ty * pos + tx * off_d
+                    if (math.hypot(px, py) > POWERLINE_MAX_R or _in_st9_hero_pad(px, py)
+                            or road_idx.clearance(px, py) < 0.35):
+                        until_next = 3.0   # Blocked by a cross street / driveway: retry just past it
                         continue
-                    if abs(px - CHAVEZ_X) < 7.8:
-                        continue
-                    cell = (int(px // 18), int(py // 18))
-                    pz = tsamp.sample(px, py) + 0.05
-                    run_pts.append((px, py, pz))
-                    if cell not in seen_pole_cells:
-                        seen_pole_cells.add(cell)
-                        # Align crossarm perpendicular to street direction (Blender +Y -> Godot -Z): yaw = atan2(-tx, ty)!
-                        yaw_g = round(math.atan2(-tx, ty), 2)
-                        power_poles.append([round(px, 1), round(pz, 2), round(-py, 1), yaw_g])
-        if len(run_pts) >= 2:
-            total_spans += _add_pole_run(run_pts, last_dir[0], last_dir[1], 1.0)
+                    run_pts.append(_place_pole(px, py, tx, ty))
+                    until_next = _pole_spacing(px, py)
+                until_next -= seg - pos
+            total_spans += _add_pole_run(run_pts)
 
-    me_w = bpy.data.meshes.new("PGE_Overhead_PowerLines_Mesh")
-    bm.to_mesh(me_w); bm.free()
     m_wire = make_material(bpy, "PGE_PowerCable_Black", (0.045, 0.048, 0.052), roughness=0.55, metallic=0.25)
-    me_w.materials.append(m_wire)
-    ob_w = bpy.data.objects.new("PGE_Overhead_PowerLines_V8", me_w)
-    bpy.context.scene.collection.objects.link(ob_w)
-    bpy.ops.object.select_all(action="DESELECT"); ob_w.select_set(True)
+    objs = chunks.to_objects("PowerLines_Chunk", (m_wire,))
     bpy.ops.export_scene.gltf(filepath=str(out_wires_glb), export_format="GLB", use_selection=True, export_apply=True, export_yup=True, export_materials="EXPORT")
     print(f"  Exported {out_wires_glb.name} ({out_wires_glb.stat().st_size/1e6:.2f} MB) in {time.time()-t0:.2f}s -> "
-          f"{len(power_poles)} PGE power poles & {total_spans} sagging catenary powerline spans!", flush=True)
+          f"{len(objs)} chunks, {len(power_poles)} PGE power poles & {total_spans} sagging catenary powerline spans!", flush=True)
     return power_poles
