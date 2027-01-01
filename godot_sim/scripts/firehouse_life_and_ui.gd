@@ -1,0 +1,1074 @@
+class_name FirehouseLifeAndUI
+extends CanvasLayer
+## V11-F1 PORTLAND FIRE STATION 9 — QUICK GEAR & CREW ROLE POPUP MENU,
+## GAME/DEV HUD SWITCHER, 12x SHIFT-SPEED CLOCK & FLOOR 2 DORM BUNK SLEEP/NAP!
+##
+## Features:
+##   1. Quick Gear, Equipment & PF&R Crew Role Popup Menu ([I] key or HUD chip):
+##      - Live Status Strip: Role, Uniform/Turnouts, Helmet Rank (YELLOW/RED/WHITE),
+##        Scott SCBA Air PSI (4500 PSI) + On-Air status, Equipped Tool & Shift Clock Mode!
+##      - 5 Authentic PF&R Crew Roles: DRIVER, OFFICER (Red Helmet), NOZZLE (Jump Seat behind Driver),
+##        HYDRANT (Jump Seat behind Officer), and CHIEF C4 (White Helmet)!
+##      - Exact Engine 9 local cab/jump-seat camera offsets via `get_engine9_seat_local_offset()`.
+##      - Quick Gear Actions: Turnouts [B], On-Air SCBA [O], Helmet Rank cycle, Drop Tool [Q],
+##        and Game HUD vs Dev Drawer [U]!
+##      - Time & Weather Mode Switcher: LIVE REAL-TIME PORTLAND (1x), SHIFT SPEED (12x — 2 hrs = 24h Shift),
+##        and FREEZE / MANUAL (with live time slider!).
+##   2. Station 9 Floor 2 Dormitory Bunk Sleep / Nap System:
+##      - Proximity detection around all Floor 2 bunks (X in [-8.8..+0.5], Y in [st9_z0+3.6..st9_z0+6.0], Z in [-0.5..+8.2]).
+##      - [1] Take a 2-Hour Nap (smooth 1.4s fade-to-black, +2.0h shift clock, restores air/stamina).
+##      - [2] Sleep Until Next Call (fade-to-black, +3.5..6.0h advance, red night-vision bunkroom alert
+##        vignette + emits `wake_up_for_call` for instant BOEC 2-tone dispatch!).
+
+signal menu_toggled(is_open: bool)
+signal crew_role_changed(role_id: String)
+signal turnout_toggle_requested()
+signal on_air_toggle_requested()
+signal wake_up_for_call()
+signal time_scale_changed(mode: String)
+signal helmet_rank_changed(rank: String)
+signal hud_mode_toggled(dev_drawer_open: bool)
+signal nap_completed(new_hour: float)
+
+# 12x Shift Speed: 12 game seconds per real second = 1 game hour every 5 real minutes -> 2 real hrs = 24h shift!
+const SHIFT_12X_HOURS_PER_SEC: float = 12.0 / 3600.0
+const MAX_AIR_PSI: float = 4500.0
+const SLEEP_FADE_TOTAL_SEC: float = 1.40
+const ALERT_VIGNETTE_DURATION_SEC: float = 4.6
+
+# Station 9 Floor 2 Dormitory Bunk Proximity Bounds (Y relative to world_data.st9_z0)
+const DORM_X_MIN: float = -8.8
+const DORM_X_MAX: float = 0.5
+const DORM_Y_MIN: float = 3.6
+const DORM_Y_MAX: float = 6.0
+const DORM_Z_MIN: float = -0.5
+const DORM_Z_MAX: float = 8.2
+
+# Authentic PF&R Engine 9 Crew Roles & Local Seat Camera Offsets
+const CREW_ROLES: Array[Dictionary] = [
+	{
+		"id": "driver",
+		"key": "1",
+		"label": "DRIVER",
+		"seat": "Front-Left Cab (Driver / Pump Operator)",
+		"helmet": "yellow",
+		"can_don_in_cab": false,
+		"summary": "Drives Engine 9 & operates 1500 GPM Pump Panel",
+		"seat_offset": Vector3(-0.62, 2.06, -3.26),
+	},
+	{
+		"id": "officer",
+		"key": "2",
+		"label": "OFFICER",
+		"seat": "Front-Right Cab (Company Officer)",
+		"helmet": "red",
+		"can_don_in_cab": false,
+		"summary": "Company Officer — BOEC MDT CAD & 360 Size-Up (RED Helmet)",
+		"seat_offset": Vector3(0.62, 2.06, -3.26),
+	},
+	{
+		"id": "nozzle",
+		"key": "3",
+		"label": "NOZZLE",
+		"seat": "Rear Jump Seat (Behind Driver)",
+		"helmet": "yellow",
+		"can_don_in_cab": true,
+		"summary": "200-ft 1.75\" Preconnect #1 Attack Line (Don turnouts en route)",
+		"seat_offset": Vector3(-0.62, 2.06, -1.95),
+	},
+	{
+		"id": "hydrant",
+		"key": "4",
+		"label": "HYDRANT",
+		"seat": "Rear Jump Seat (Behind Officer)",
+		"helmet": "yellow",
+		"can_don_in_cab": true,
+		"summary": "Hydrant Wrench & 3\"/5\" Rear Supply Line (Don turnouts en route)",
+		"seat_offset": Vector3(0.62, 2.06, -1.95),
+	},
+	{
+		"id": "chief_c4",
+		"key": "5",
+		"label": "CHIEF C4",
+		"seat": "Battalion Chief 4 Command Rig",
+		"helmet": "white",
+		"can_don_in_cab": false,
+		"summary": "Battalion 4 Incident Command & Slide-Out Command Tray (WHITE Helmet)",
+		"seat_offset": Vector3(0.62, 2.06, -3.26),
+	},
+]
+
+const HELMET_RANKS: Array[String] = ["yellow", "red", "white"]
+
+# Public API state
+var is_menu_open: bool = false
+var active_role: String = "driver"
+var time_mode: String = "live"  # "live" | "shift_12x" | "manual"
+var external_modal_open: bool = false
+
+# Wired system references
+var world_data: WorldData = null
+var player: PlayerController = null
+var weather_ctrl: WeatherLightingController = null
+var hud: SimHUD = null
+
+# Live firefighter gear state
+var _tool_name: String = ""
+var _in_turnouts: bool = false
+var _on_air: bool = false
+var _air_psi: float = MAX_AIR_PSI
+var _helmet_rank: String = "yellow"
+
+# Internal UI & lifecycle state
+var _is_setup: bool = false
+var _bunk_modal_open: bool = false
+var _sleep_active: bool = false
+var _sleep_mode: String = ""       # "nap" | "call"
+var _sleep_t: float = 0.0
+var _sleep_midpoint_done: bool = false
+var _sleep_delta_hours: float = 2.0
+var _alert_vignette_t: float = 0.0
+var _mouse_was_captured: bool = false
+var _shift_apply_accum: float = 0.0
+var _ui_clock_accum: float = 0.0
+var _syncing_time_slider: bool = false
+var _last_key_frame: int = -1
+
+# UI Nodes
+var _ui_root: Control = null
+var _quick_chip_btn: Button = null
+var _menu_backdrop: ColorRect = null
+var _menu_panel: PanelContainer = null
+var _status_strip_lbl: RichTextLabel = null
+var _role_btns: Dictionary = {}
+var _time_btns: Dictionary = {}
+var _manual_slider_box: HBoxContainer = null
+var _manual_time_slider: HSlider = null
+var _manual_time_lbl: Label = null
+var _turnout_btn: Button = null
+var _on_air_btn: Button = null
+var _helmet_btn: Button = null
+var _drop_btn: Button = null
+var _hud_mode_btn: Button = null
+
+var _bunk_backdrop: ColorRect = null
+var _bunk_panel: PanelContainer = null
+var _bunk_time_lbl: Label = null
+
+var _fade_overlay: ColorRect = null
+var _fade_caption: Label = null
+var _alert_overlay: ColorRect = null
+var _alert_banner: PanelContainer = null
+var _alert_label: Label = null
+
+
+# =============================================================================
+# SETUP & PUBLIC API
+# =============================================================================
+
+func setup(wd: WorldData, player_ref: PlayerController, wx_ref: WeatherLightingController, hud_ref: SimHUD = null) -> void:
+	name = "FirehouseLifeAndUI"
+	layer = 32
+	world_data = wd
+	player = player_ref
+	weather_ctrl = wx_ref
+	hud = hud_ref
+	if _is_setup:
+		_refresh_all_ui()
+		return
+	_is_setup = true
+	_build_ui()
+	_refresh_all_ui()
+
+
+func toggle_gear_menu(force_state: int = -1) -> bool:
+	if _sleep_active:
+		return is_menu_open
+	var target := (not is_menu_open) if force_state < 0 else (force_state > 0)
+	if target == is_menu_open:
+		return is_menu_open
+	if target and _bunk_modal_open:
+		_close_bunk_modal(false)
+
+	is_menu_open = target
+	if _menu_backdrop != null:
+		_menu_backdrop.visible = is_menu_open
+	if is_menu_open:
+		_mouse_was_captured = (Input.get_mouse_mode() == Input.MOUSE_MODE_CAPTURED)
+		Input.set_mouse_mode(Input.MOUSE_MODE_VISIBLE)
+		_refresh_all_ui()
+	else:
+		if _mouse_was_captured and not _bunk_modal_open:
+			Input.set_mouse_mode(Input.MOUSE_MODE_CAPTURED)
+	menu_toggled.emit(is_menu_open)
+	return is_menu_open
+
+
+func near_dorm_bunk(player_pos: Vector3) -> bool:
+	var z0 := world_data.st9_z0 if world_data else 48.60
+	return player_pos.x >= DORM_X_MIN and player_pos.x <= DORM_X_MAX \
+		and player_pos.y >= z0 + DORM_Y_MIN and player_pos.y <= z0 + DORM_Y_MAX \
+		and player_pos.z >= DORM_Z_MIN and player_pos.z <= DORM_Z_MAX
+
+
+func get_prompt_for_player(player_pos: Vector3) -> String:
+	if _sleep_active or _bunk_modal_open or is_menu_open:
+		return ""
+	if near_dorm_bunk(player_pos):
+		return "[E] Rest at Station 9 Bunk (Take Nap / Sleep Until Next Call)"
+	return ""
+
+
+func interact_dorm_bunk(player_pos: Vector3) -> bool:
+	if _sleep_active or not near_dorm_bunk(player_pos):
+		return false
+	if is_menu_open:
+		toggle_gear_menu(0)
+	_open_bunk_modal()
+	return true
+
+
+func set_crew_role(role_id: String) -> void:
+	var norm := role_id.strip_edges().to_lower()
+	var meta := _find_role_meta(norm)
+	if meta.is_empty():
+		return
+	active_role = String(meta["id"])
+	_helmet_rank = String(meta["helmet"])
+	_refresh_all_ui()
+	crew_role_changed.emit(active_role)
+
+
+func set_time_mode(mode: String) -> void:
+	var norm := mode.strip_edges().to_lower()
+	if norm != "live" and norm != "shift_12x" and norm != "manual":
+		return
+	time_mode = norm
+	if weather_ctrl != null:
+		weather_ctrl.auto_time_cycle = false
+		if time_mode == "live":
+			weather_ctrl.live_mode = true
+		else:
+			weather_ctrl.live_mode = false
+	_refresh_all_ui()
+	time_scale_changed.emit(time_mode)
+
+
+func get_engine9_seat_local_offset(role_id: String = "") -> Vector3:
+	var lookup := active_role if role_id.is_empty() else role_id.strip_edges().to_lower()
+	var meta := _find_role_meta(lookup)
+	if not meta.is_empty():
+		return meta["seat_offset"] as Vector3
+	return Vector3(-0.62, 2.06, -3.26)
+
+
+func get_role_meta(role_id: String = "") -> Dictionary:
+	var lookup := active_role if role_id.is_empty() else role_id.strip_edges().to_lower()
+	var meta := _find_role_meta(lookup)
+	return meta.duplicate() if not meta.is_empty() else CREW_ROLES[0].duplicate()
+
+
+func update_live_gear_status(tool_name: String, in_turnouts: bool, on_air: bool, air_psi: float, helmet_rank: String) -> void:
+	var norm_helmet := _normalize_helmet_rank(helmet_rank)
+	var psi_clamped := clampf(air_psi, 0.0, MAX_AIR_PSI)
+	var changed := (_tool_name != tool_name) or (_in_turnouts != in_turnouts) \
+		or (_on_air != on_air) or (absf(_air_psi - psi_clamped) >= 1.0) or (_helmet_rank != norm_helmet)
+	_tool_name = tool_name
+	_in_turnouts = in_turnouts
+	_on_air = on_air
+	_air_psi = psi_clamped
+	_helmet_rank = norm_helmet
+	if changed:
+		_refresh_status_strip()
+		_refresh_quick_chip()
+		_refresh_action_buttons()
+
+
+func is_blocking_input() -> bool:
+	return is_menu_open or _bunk_modal_open or _sleep_active
+
+
+func is_bunk_modal_open() -> bool:
+	return _bunk_modal_open
+
+
+func is_sleeping() -> bool:
+	return _sleep_active
+
+
+func cycle_helmet_rank() -> String:
+	var idx := HELMET_RANKS.find(_helmet_rank)
+	_helmet_rank = HELMET_RANKS[(idx + 1) % HELMET_RANKS.size()]
+	_refresh_status_strip()
+	_refresh_quick_chip()
+	_refresh_action_buttons()
+	helmet_rank_changed.emit(_helmet_rank)
+	return _helmet_rank
+
+
+func toggle_dev_drawer(force_state: int = -1) -> bool:
+	if hud == null or hud.controls_drawer == null:
+		return false
+	var cur_open := hud.controls_drawer.visible
+	var want_open := (not cur_open) if force_state < 0 else (force_state > 0)
+	if want_open != cur_open:
+		hud.toggle_drawer()
+	_refresh_action_buttons()
+	hud_mode_toggled.emit(hud.controls_drawer.visible)
+	return hud.controls_drawer.visible
+
+
+## Advances the 12x shift clock by `delta` real seconds and returns the new `time_of_day` in hours.
+func step_shift_clock(delta: float) -> float:
+	if weather_ctrl == null:
+		return 0.0
+	if time_mode != "shift_12x" or _sleep_active:
+		return weather_ctrl.time_of_day
+	weather_ctrl.live_mode = false
+	weather_ctrl.auto_time_cycle = false
+	weather_ctrl.time_of_day = fposmod(weather_ctrl.time_of_day + delta * SHIFT_12X_HOURS_PER_SEC, 24.0)
+	_shift_apply_accum += delta
+	if _shift_apply_accum >= 0.25 or delta >= 0.25:
+		_shift_apply_accum = 0.0
+		weather_ctrl.apply_all()
+	return weather_ctrl.time_of_day
+
+
+## Starts the smooth 1.4s 2-Hour Nap fade (+2.0h clock + restores SCBA/stamina). `instant = true` completes synchronously.
+func start_nap_2h(instant: bool = false) -> void:
+	_close_bunk_modal(false)
+	_begin_sleep_sequence("nap", 2.0, instant)
+
+
+## Starts Sleep Until Next Call (+3.5..6.0h shift clock + red bunkroom alert vignette + emits `wake_up_for_call`).
+func start_sleep_until_call(instant: bool = false) -> void:
+	_close_bunk_modal(false)
+	var advance_h := randf_range(3.5, 6.0)
+	if weather_ctrl != null:
+		# Nudge afternoon/evening sleeps smoothly into night or pre-dawn alarm hours when within range
+		var cur_h := weather_ctrl.time_of_day
+		if cur_h >= 16.5 and cur_h <= 19.0:
+			advance_h = randf_range(4.2, 5.8)
+	_begin_sleep_sequence("call", advance_h, instant)
+
+
+## Call from main._input() first so hotkeys (I, Esc, 1-5) inside the popup/bunk modal cleanly take priority.
+func handle_key_event(event: InputEventKey) -> bool:
+	if event == null or not event.pressed or event.echo:
+		return false
+	var cur_frame := Engine.get_process_frames()
+	if cur_frame == _last_key_frame:
+		return is_blocking_input()
+
+	if _sleep_active:
+		_last_key_frame = cur_frame
+		return true
+
+	# 1. Bunk Rest Modal hotkeys
+	if _bunk_modal_open:
+		_last_key_frame = cur_frame
+		match event.keycode:
+			KEY_1:
+				start_nap_2h()
+				return true
+			KEY_2:
+				start_sleep_until_call()
+				return true
+			KEY_ESCAPE, KEY_E:
+				_close_bunk_modal(true)
+				return true
+		return true
+
+	# 2. Quick Gear & Crew Role Popup Menu hotkeys
+	if event.keycode == KEY_I:
+		if not is_blocking_input() and external_modal_open:
+			return false
+		_last_key_frame = cur_frame
+		toggle_gear_menu()
+		return true
+
+	if is_menu_open:
+		_last_key_frame = cur_frame
+		match event.keycode:
+			KEY_ESCAPE:
+				toggle_gear_menu(0)
+				return true
+			KEY_1:
+				set_crew_role("driver")
+				return true
+			KEY_2:
+				set_crew_role("officer")
+				return true
+			KEY_3:
+				set_crew_role("nozzle")
+				return true
+			KEY_4:
+				set_crew_role("hydrant")
+				return true
+			KEY_5:
+				set_crew_role("chief_c4")
+				return true
+			KEY_B:
+				turnout_toggle_requested.emit()
+				return true
+			KEY_O:
+				on_air_toggle_requested.emit()
+				return true
+			KEY_Q:
+				_trigger_drop_tool()
+				return true
+			KEY_U:
+				toggle_dev_drawer()
+				return true
+		return true
+
+	return false
+
+
+# =============================================================================
+# ENGINE CALLBACKS
+# =============================================================================
+
+func _input(event: InputEvent) -> void:
+	if not _is_setup:
+		return
+	if event is InputEventKey:
+		var vp := get_viewport()
+		if vp != null and vp.is_input_handled():
+			return
+		if handle_key_event(event as InputEventKey) and vp != null:
+			vp.set_input_as_handled()
+
+
+func _process(delta: float) -> void:
+	if not _is_setup:
+		return
+
+	# 1. Advance 12x Shift-Speed Clock cleanly
+	if time_mode == "shift_12x" and not _sleep_active:
+		step_shift_clock(delta)
+
+	# 2. Drive Bunk Nap / Sleep-Until-Call fade-to-black timeline
+	if _sleep_active:
+		_tick_sleep_sequence(delta)
+
+	# 3. Drive warm red night-vision bunkroom alert vignette after Sleep Until Next Call
+	if _alert_vignette_t > 0.0:
+		_alert_vignette_t = maxf(0.0, _alert_vignette_t - delta)
+		_update_alert_vignette()
+
+	# 4. Periodic 2 Hz clock readout sync inside status strip & chip
+	_ui_clock_accum += delta
+	if _ui_clock_accum >= 0.50:
+		_ui_clock_accum = 0.0
+		_refresh_quick_chip()
+		if is_menu_open:
+			_refresh_status_strip()
+			_sync_manual_slider()
+		elif _bunk_modal_open and _bunk_time_lbl != null and weather_ctrl != null:
+			_bunk_time_lbl.text = "CURRENT STATION 9 CLOCK: %s  (%s)" % [weather_ctrl.get_time_string(), _time_mode_badge()]
+
+
+# =============================================================================
+# DORM BUNK SLEEP / NAP LIFECYCLE
+# =============================================================================
+
+func _open_bunk_modal() -> void:
+	_bunk_modal_open = true
+	_mouse_was_captured = (Input.get_mouse_mode() == Input.MOUSE_MODE_CAPTURED)
+	Input.set_mouse_mode(Input.MOUSE_MODE_VISIBLE)
+	if _bunk_time_lbl != null and weather_ctrl != null:
+		_bunk_time_lbl.text = "CURRENT STATION 9 CLOCK: %s  (%s)" % [weather_ctrl.get_time_string(), _time_mode_badge()]
+	if _bunk_backdrop != null:
+		_bunk_backdrop.visible = true
+
+
+func _close_bunk_modal(restore_cursor: bool) -> void:
+	if not _bunk_modal_open:
+		return
+	_bunk_modal_open = false
+	if _bunk_backdrop != null:
+		_bunk_backdrop.visible = false
+	if restore_cursor and _mouse_was_captured and not is_menu_open and not _sleep_active:
+		Input.set_mouse_mode(Input.MOUSE_MODE_CAPTURED)
+
+
+func _begin_sleep_sequence(mode: String, delta_hours: float, instant: bool) -> void:
+	_sleep_mode = mode
+	_sleep_delta_hours = delta_hours
+	_sleep_t = 0.0
+	_sleep_midpoint_done = false
+
+	if instant:
+		_execute_sleep_midpoint()
+		_finish_sleep_sequence()
+		return
+
+	_sleep_active = true
+	if _fade_overlay != null:
+		_fade_overlay.visible = true
+		_fade_overlay.color = Color(0.01, 0.015, 0.025, 0.0)
+	if _fade_caption != null:
+		_fade_caption.text = "RESTING AT STATION 9 BUNK (+2.0 HRS)..." if mode == "nap" else "SLEEPING IN STATION 9 DORM — AWAITING NEXT BOEC CALL..."
+		_fade_caption.modulate = Color(1.0, 1.0, 1.0, 0.0)
+
+
+func _tick_sleep_sequence(delta: float) -> void:
+	_sleep_t += delta
+	var half_t := SLEEP_FADE_TOTAL_SEC * 0.5
+	var fade_edge := 0.45
+	var alpha := 0.0
+	if _sleep_t < fade_edge:
+		alpha = clampf(_sleep_t / fade_edge, 0.0, 1.0)
+	elif _sleep_t < SLEEP_FADE_TOTAL_SEC - fade_edge:
+		alpha = 1.0
+	else:
+		alpha = clampf((SLEEP_FADE_TOTAL_SEC - _sleep_t) / fade_edge, 0.0, 1.0)
+
+	if _fade_overlay != null:
+		_fade_overlay.color = Color(0.01, 0.015, 0.025, alpha)
+	if _fade_caption != null:
+		_fade_caption.modulate = Color(0.95, 0.97, 1.0, alpha)
+
+	if not _sleep_midpoint_done and _sleep_t >= half_t:
+		_execute_sleep_midpoint()
+
+	if _sleep_t >= SLEEP_FADE_TOTAL_SEC:
+		_finish_sleep_sequence()
+
+
+func _execute_sleep_midpoint() -> void:
+	_sleep_midpoint_done = true
+	var new_hour := 0.0
+	if weather_ctrl != null:
+		new_hour = fposmod(weather_ctrl.time_of_day + _sleep_delta_hours, 24.0)
+		weather_ctrl.set_time_of_day(new_hour)
+		# Keep shift_12x active if user was in shift speed; if live, shift to manual so nap time persists!
+		if time_mode == "live":
+			time_mode = "manual"
+			time_scale_changed.emit(time_mode)
+
+	# Restore SCBA cylinder / crew readiness on rest
+	_air_psi = MAX_AIR_PSI
+	_refresh_all_ui()
+
+	if _sleep_mode == "call":
+		_alert_vignette_t = ALERT_VIGNETTE_DURATION_SEC
+		_update_alert_vignette()
+		wake_up_for_call.emit()
+	else:
+		nap_completed.emit(new_hour)
+
+
+func _finish_sleep_sequence() -> void:
+	_sleep_active = false
+	if _fade_overlay != null:
+		_fade_overlay.visible = false
+	if _mouse_was_captured and not is_menu_open and not _bunk_modal_open:
+		Input.set_mouse_mode(Input.MOUSE_MODE_CAPTURED)
+
+
+func _update_alert_vignette() -> void:
+	if _alert_overlay == null or _alert_banner == null:
+		return
+	if _alert_vignette_t <= 0.0:
+		_alert_overlay.visible = false
+		_alert_banner.visible = false
+		return
+	_alert_overlay.visible = true
+	_alert_banner.visible = true
+	var env_fade := clampf(_alert_vignette_t / 1.1, 0.0, 1.0)
+	var pulse := 0.55 + 0.45 * sin((ALERT_VIGNETTE_DURATION_SEC - _alert_vignette_t) * 7.5)
+	_alert_overlay.color = Color(0.88, 0.08, 0.06, 0.24 * pulse * env_fade)
+	_alert_banner.modulate = Color(1.0, 1.0, 1.0, env_fade)
+
+
+# =============================================================================
+# UI CONSTRUCTION (DARK-GLASS AAA TACTICAL OVERLAYS)
+# =============================================================================
+
+func _panel_style(bg := Color(0.05, 0.08, 0.13, 0.90), border := Color(1.0, 1.0, 1.0, 0.18), radius := 10, pad := 14) -> StyleBoxFlat:
+	var sb := StyleBoxFlat.new()
+	sb.bg_color = bg
+	sb.border_color = border
+	sb.set_border_width_all(1)
+	sb.set_corner_radius_all(radius)
+	sb.set_content_margin_all(pad)
+	return sb
+
+
+func _btn_style(bg: Color, border: Color, radius := 6) -> StyleBoxFlat:
+	var sb := StyleBoxFlat.new()
+	sb.bg_color = bg
+	sb.border_color = border
+	sb.set_border_width_all(1)
+	sb.set_corner_radius_all(radius)
+	sb.set_content_margin_all(7)
+	return sb
+
+
+func _build_ui() -> void:
+	_ui_root = Control.new()
+	_ui_root.name = "FirehouseLifeRoot"
+	_ui_root.set_anchors_preset(Control.PRESET_FULL_RECT)
+	_ui_root.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	add_child(_ui_root)
+
+	_build_quick_hud_chip()
+	_build_gear_and_role_popup()
+	_build_bunk_rest_modal()
+	_build_sleep_and_alert_overlays()
+
+
+func _build_quick_hud_chip() -> void:
+	## Redundant bottom-right Game HUD button — hidden/disabled by default because SimHUD's top-right
+	## status_pill already displays role/time/SCBA cleanly without overlapping FLIR TIC, BOEC CAD, or Mobile Touch.
+	_quick_chip_btn = Button.new()
+	_quick_chip_btn.name = "QuickGearChip"
+	_quick_chip_btn.set_anchors_preset(Control.PRESET_BOTTOM_RIGHT)
+	_quick_chip_btn.offset_left = -320
+	_quick_chip_btn.offset_right = -18
+	_quick_chip_btn.offset_top = -96
+	_quick_chip_btn.offset_bottom = -62
+	_quick_chip_btn.focus_mode = Control.FOCUS_NONE
+	_quick_chip_btn.visible = false
+	_quick_chip_btn.disabled = true
+	_quick_chip_btn.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_quick_chip_btn.add_theme_font_size_override("font_size", 11)
+	_quick_chip_btn.add_theme_stylebox_override("normal", _btn_style(Color(0.05, 0.08, 0.13, 0.80), Color(1.0, 0.65, 0.25, 0.45), 7))
+	_quick_chip_btn.add_theme_stylebox_override("hover", _btn_style(Color(0.10, 0.15, 0.23, 0.90), Color(1.0, 0.78, 0.30, 0.80), 7))
+	_quick_chip_btn.pressed.connect(func(): toggle_gear_menu())
+	_ui_root.add_child(_quick_chip_btn)
+
+
+func _build_gear_and_role_popup() -> void:
+	_menu_backdrop = ColorRect.new()
+	_menu_backdrop.name = "GearMenuBackdrop"
+	_menu_backdrop.set_anchors_preset(Control.PRESET_FULL_RECT)
+	_menu_backdrop.color = Color(0.01, 0.02, 0.04, 0.48)
+	_menu_backdrop.visible = false
+	_ui_root.add_child(_menu_backdrop)
+
+	var center := CenterContainer.new()
+	center.set_anchors_preset(Control.PRESET_FULL_RECT)
+	_menu_backdrop.add_child(center)
+
+	_menu_panel = PanelContainer.new()
+	_menu_panel.name = "QuickGearRoleCard"
+	_menu_panel.custom_minimum_size = Vector2(640, 0)
+	_menu_panel.add_theme_stylebox_override("panel", _panel_style(Color(0.045, 0.070, 0.115, 0.94), Color(1.0, 0.38, 0.26, 0.52), 12, 16))
+	center.add_child(_menu_panel)
+
+	var vb := VBoxContainer.new()
+	vb.add_theme_constant_override("separation", 10)
+	_menu_panel.add_child(vb)
+
+	# Header Row
+	var hdr := HBoxContainer.new()
+	vb.add_child(hdr)
+	var title := Label.new()
+	title.text = "PORTLAND FIRE STATION 9  —  CREW ROLE, GEAR & SHIFT OPS"
+	title.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	title.add_theme_font_size_override("font_size", 14)
+	title.add_theme_color_override("font_color", Color(1.0, 0.48, 0.36))
+	hdr.add_child(title)
+
+	var close_btn := Button.new()
+	close_btn.text = "CLOSE [I / ESC]"
+	close_btn.focus_mode = Control.FOCUS_NONE
+	close_btn.add_theme_font_size_override("font_size", 11)
+	close_btn.pressed.connect(func(): toggle_gear_menu(0))
+	hdr.add_child(close_btn)
+
+	# Live Status Strip
+	var strip_pc := PanelContainer.new()
+	strip_pc.add_theme_stylebox_override("panel", _panel_style(Color(0.025, 0.042, 0.072, 0.92), Color(0.28, 0.78, 0.98, 0.34), 8, 10))
+	vb.add_child(strip_pc)
+
+	_status_strip_lbl = RichTextLabel.new()
+	_status_strip_lbl.bbcode_enabled = true
+	_status_strip_lbl.fit_content = true
+	_status_strip_lbl.scroll_active = false
+	_status_strip_lbl.add_theme_font_size_override("normal_font_size", 12)
+	strip_pc.add_child(_status_strip_lbl)
+
+	# Section 1: PF&R Engine 9 & Battalion 4 Crew Roles
+	vb.add_child(_section_lbl("ENGINE 9 & BATTALION 4 CREW ROLES  (HOTKEYS 1–5)"))
+	var role_grid := GridContainer.new()
+	role_grid.columns = 2
+	role_grid.add_theme_constant_override("h_separation", 8)
+	role_grid.add_theme_constant_override("v_separation", 6)
+	vb.add_child(role_grid)
+
+	for r: Dictionary in CREW_ROLES:
+		var rid: String = r["id"]
+		var btn := Button.new()
+		btn.alignment = HORIZONTAL_ALIGNMENT_LEFT
+		btn.focus_mode = Control.FOCUS_NONE
+		btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		btn.add_theme_font_size_override("font_size", 11)
+		btn.text = "[%s] %s — %s\n     %s" % [r["key"], r["label"], r["seat"], r["summary"]]
+		btn.pressed.connect(func(): set_crew_role(rid))
+		role_grid.add_child(btn)
+		_role_btns[rid] = btn
+
+	# Section 2: Quick Gear & HUD Actions
+	vb.add_child(_section_lbl("QUICK GEAR, SCBA & HUD CONTROLS"))
+	var act_grid := GridContainer.new()
+	act_grid.columns = 3
+	act_grid.add_theme_constant_override("h_separation", 8)
+	act_grid.add_theme_constant_override("v_separation", 6)
+	vb.add_child(act_grid)
+
+	_turnout_btn = _make_action_btn(act_grid, "Turnouts / Uniform [B]", func(): turnout_toggle_requested.emit())
+	_on_air_btn = _make_action_btn(act_grid, "Scott SCBA On-Air [O]", func(): on_air_toggle_requested.emit())
+	_helmet_btn = _make_action_btn(act_grid, "Helmet Rank: YELLOW", func(): cycle_helmet_rank())
+	_drop_btn = _make_action_btn(act_grid, "Drop Equipped Tool [Q]", func(): _trigger_drop_tool())
+	_hud_mode_btn = _make_action_btn(act_grid, "HUD: Game / Dev Drawer [U]", func(): toggle_dev_drawer())
+	_make_action_btn(act_grid, "Swap 3P Shoulder", func():
+		if player != null and is_instance_valid(player) and player.has_method("swap_camera_shoulder"):
+			player.swap_camera_shoulder()
+	)
+
+	# Section 3: Time & Weather Shift Clock Switcher
+	vb.add_child(_section_lbl("PORTLAND SHIFT CLOCK & WEATHER MODE"))
+	var time_row := HBoxContainer.new()
+	time_row.add_theme_constant_override("separation", 8)
+	vb.add_child(time_row)
+
+	var modes := [
+		["live", "LIVE REAL-TIME PDX (1×)"],
+		["shift_12x", "SHIFT SPEED (12× — 2h=24h)"],
+		["manual", "FREEZE / MANUAL"],
+	]
+	for m in modes:
+		var mid: String = m[0]
+		var tb := Button.new()
+		tb.text = m[1]
+		tb.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		tb.focus_mode = Control.FOCUS_NONE
+		tb.add_theme_font_size_override("font_size", 11)
+		tb.pressed.connect(func(): set_time_mode(mid))
+		time_row.add_child(tb)
+		_time_btns[mid] = tb
+
+	# Manual Time-of-Day Slider (active in Manual mode, always interactive to scrub time)
+	_manual_slider_box = HBoxContainer.new()
+	_manual_slider_box.add_theme_constant_override("separation", 8)
+	vb.add_child(_manual_slider_box)
+
+	_manual_time_lbl = Label.new()
+	_manual_time_lbl.text = "Manual Time: 15:12"
+	_manual_time_lbl.custom_minimum_size = Vector2(130, 0)
+	_manual_time_lbl.add_theme_font_size_override("font_size", 11)
+	_manual_slider_box.add_child(_manual_time_lbl)
+
+	_manual_time_slider = HSlider.new()
+	_manual_time_slider.min_value = 0.0
+	_manual_time_slider.max_value = 23.95
+	_manual_time_slider.step = 0.05
+	_manual_time_slider.value = 15.2
+	_manual_time_slider.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_manual_time_slider.focus_mode = Control.FOCUS_NONE
+	_manual_time_slider.value_changed.connect(func(v: float):
+		if _syncing_time_slider:
+			return
+		if time_mode != "manual":
+			set_time_mode("manual")
+		if weather_ctrl != null:
+			weather_ctrl.set_time_of_day(v)
+		_refresh_status_strip()
+		if _manual_time_lbl != null and weather_ctrl != null:
+			_manual_time_lbl.text = "Manual Time: %s" % weather_ctrl.get_time_string()
+	)
+	_manual_slider_box.add_child(_manual_time_slider)
+
+
+func _build_bunk_rest_modal() -> void:
+	_bunk_backdrop = ColorRect.new()
+	_bunk_backdrop.name = "DormBunkBackdrop"
+	_bunk_backdrop.set_anchors_preset(Control.PRESET_FULL_RECT)
+	_bunk_backdrop.color = Color(0.01, 0.02, 0.04, 0.56)
+	_bunk_backdrop.visible = false
+	_ui_root.add_child(_bunk_backdrop)
+
+	var center := CenterContainer.new()
+	center.set_anchors_preset(Control.PRESET_FULL_RECT)
+	_bunk_backdrop.add_child(center)
+
+	_bunk_panel = PanelContainer.new()
+	_bunk_panel.name = "DormBunkModal"
+	_bunk_panel.custom_minimum_size = Vector2(460, 0)
+	_bunk_panel.add_theme_stylebox_override("panel", _panel_style(Color(0.04, 0.07, 0.11, 0.95), Color(0.28, 0.96, 0.56, 0.55), 12, 18))
+	center.add_child(_bunk_panel)
+
+	var vb := VBoxContainer.new()
+	vb.add_theme_constant_override("separation", 10)
+	_bunk_panel.add_child(vb)
+
+	var title := Label.new()
+	title.text = "STATION 9 DORMITORY — FLOOR 2 BUNKS"
+	title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	title.add_theme_font_size_override("font_size", 15)
+	title.add_theme_color_override("font_color", Color(0.36, 0.96, 0.62))
+	vb.add_child(title)
+
+	_bunk_time_lbl = Label.new()
+	_bunk_time_lbl.text = "CURRENT STATION 9 CLOCK: 15:12"
+	_bunk_time_lbl.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_bunk_time_lbl.add_theme_font_size_override("font_size", 12)
+	_bunk_time_lbl.add_theme_color_override("font_color", Color(0.78, 0.86, 0.95))
+	vb.add_child(_bunk_time_lbl)
+
+	var nap_btn := Button.new()
+	nap_btn.text = "[1] Take a 2-Hour Nap\n     Advances shift clock +2.0 hrs & restores stamina / SCBA air"
+	nap_btn.alignment = HORIZONTAL_ALIGNMENT_LEFT
+	nap_btn.focus_mode = Control.FOCUS_NONE
+	nap_btn.add_theme_font_size_override("font_size", 12)
+	nap_btn.add_theme_stylebox_override("normal", _btn_style(Color(0.08, 0.15, 0.22, 0.92), Color(0.28, 0.88, 1.0, 0.55)))
+	nap_btn.pressed.connect(func(): start_nap_2h())
+	vb.add_child(nap_btn)
+
+	var call_btn := Button.new()
+	call_btn.text = "[2] Sleep Until Next Call\n     Advances shift +3.5–6.0 hrs -> 2-Tone BOEC Alarm wakes crew!"
+	call_btn.alignment = HORIZONTAL_ALIGNMENT_LEFT
+	call_btn.focus_mode = Control.FOCUS_NONE
+	call_btn.add_theme_font_size_override("font_size", 12)
+	call_btn.add_theme_stylebox_override("normal", _btn_style(Color(0.22, 0.06, 0.06, 0.92), Color(1.0, 0.34, 0.26, 0.72)))
+	call_btn.pressed.connect(func(): start_sleep_until_call())
+	vb.add_child(call_btn)
+
+	var cancel_btn := Button.new()
+	cancel_btn.text = "[ESC] Stay Awake"
+	cancel_btn.focus_mode = Control.FOCUS_NONE
+	cancel_btn.add_theme_font_size_override("font_size", 11)
+	cancel_btn.pressed.connect(func(): _close_bunk_modal(true))
+	vb.add_child(cancel_btn)
+
+
+func _build_sleep_and_alert_overlays() -> void:
+	# Smooth fade-to-black screen for naps & sleep-until-call
+	_fade_overlay = ColorRect.new()
+	_fade_overlay.name = "DormSleepFade"
+	_fade_overlay.set_anchors_preset(Control.PRESET_FULL_RECT)
+	_fade_overlay.color = Color(0.01, 0.015, 0.025, 0.0)
+	_fade_overlay.visible = false
+	_fade_overlay.mouse_filter = Control.MOUSE_FILTER_STOP
+	_ui_root.add_child(_fade_overlay)
+
+	var fc := CenterContainer.new()
+	fc.set_anchors_preset(Control.PRESET_FULL_RECT)
+	_fade_overlay.add_child(fc)
+
+	_fade_caption = Label.new()
+	_fade_caption.text = "RESTING AT STATION 9..."
+	_fade_caption.add_theme_font_size_override("font_size", 18)
+	_fade_caption.add_theme_color_override("font_color", Color(0.92, 0.96, 1.0))
+	fc.add_child(_fade_caption)
+
+	# Warm red night-vision bunkroom alert vignette (flashes when waking for a call!)
+	_alert_overlay = ColorRect.new()
+	_alert_overlay.name = "BunkAlertVignette"
+	_alert_overlay.set_anchors_preset(Control.PRESET_FULL_RECT)
+	_alert_overlay.color = Color(0.88, 0.08, 0.06, 0.0)
+	_alert_overlay.visible = false
+	_alert_overlay.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_ui_root.add_child(_alert_overlay)
+
+	_alert_banner = PanelContainer.new()
+	_alert_banner.name = "BunkAlertBanner"
+	_alert_banner.set_anchors_preset(Control.PRESET_TOP_WIDE)
+	_alert_banner.offset_left = 260
+	_alert_banner.offset_right = -260
+	_alert_banner.offset_top = 96
+	_alert_banner.offset_bottom = 140
+	_alert_banner.visible = false
+	_alert_banner.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_alert_banner.add_theme_stylebox_override("panel", _panel_style(Color(0.32, 0.03, 0.03, 0.90), Color(1.0, 0.28, 0.22, 0.85), 8, 8))
+	_ui_root.add_child(_alert_banner)
+
+	_alert_label = Label.new()
+	_alert_label.text = "BOEC 2-TONE ALARM — STATION 9 ENGINE 9 RESPONDING! HIT THE BRASS FIRE POLE!"
+	_alert_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_alert_label.add_theme_font_size_override("font_size", 14)
+	_alert_label.add_theme_color_override("font_color", Color(1.0, 0.88, 0.72))
+	_alert_banner.add_child(_alert_label)
+
+
+func _section_lbl(txt: String) -> Label:
+	var l := Label.new()
+	l.text = txt
+	l.add_theme_font_size_override("font_size", 11)
+	l.add_theme_color_override("font_color", Color(0.62, 0.84, 1.0))
+	return l
+
+
+func _make_action_btn(parent: Node, txt: String, cb: Callable) -> Button:
+	var b := Button.new()
+	b.text = txt
+	b.focus_mode = Control.FOCUS_NONE
+	b.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	b.add_theme_font_size_override("font_size", 11)
+	b.pressed.connect(cb)
+	parent.add_child(b)
+	return b
+
+
+# =============================================================================
+# UI REFRESH HELPERS
+# =============================================================================
+
+func _refresh_all_ui() -> void:
+	_refresh_status_strip()
+	_refresh_quick_chip()
+	_refresh_role_buttons()
+	_refresh_time_buttons()
+	_refresh_action_buttons()
+	_sync_manual_slider()
+
+
+func _refresh_status_strip() -> void:
+	if _status_strip_lbl == null:
+		return
+	var meta := get_role_meta()
+	var role_lbl := String(meta.get("label", "DRIVER"))
+	var helmet_col := _helmet_hex(_helmet_rank)
+	var gear_str := "[color=#ffd04d]FULL TURNOUTS[/color]" if _in_turnouts else "[color=#9ab8dc]STATION UNIFORM[/color]"
+	var air_col := "#4df29c" if _air_psi > 1500.0 else ("#ffd04d" if _air_psi > 900.0 else "#ff4b3e")
+	var on_air_str := "[color=#4df29c][b]ON AIR[/b][/color]" if _on_air else "[color=#9aa4b2]OFF AIR[/color]"
+	var tool_str := _tool_name if not _tool_name.is_empty() else "HANDS FREE"
+	var clock_str := weather_ctrl.get_time_string() if weather_ctrl != null else "15:12"
+
+	_status_strip_lbl.text = (
+		"ROLE: [color=%s][b]%s[/b][/color]  |  GEAR: %s  |  HELMET: [color=%s][b]%s[/b][/color]\n" +
+		"SCOTT SCBA: [color=%s][b]%.0f PSI[/b][/color] (%s)  |  TOOL: [b]%s[/b]  |  CLOCK: [b]%s[/b] [%s]"
+	) % [
+		helmet_col, role_lbl, gear_str, helmet_col, _helmet_rank.to_upper(),
+		air_col, _air_psi, on_air_str, tool_str, clock_str, _time_mode_badge()
+	]
+
+
+func _refresh_quick_chip() -> void:
+	if _quick_chip_btn == null:
+		return
+	var meta := get_role_meta()
+	var clock_str := weather_ctrl.get_time_string() if weather_ctrl != null else "15:12"
+	var air_tag := "ON AIR" if _on_air else "%.0f PSI" % _air_psi
+	_quick_chip_btn.text = "[I] %s  |  %s  |  %s  |  %s (%s)" % [
+		String(meta.get("label", "DRIVER")),
+		"TURNOUTS" if _in_turnouts else "UNIFORM",
+		air_tag,
+		clock_str,
+		_time_mode_badge()
+	]
+
+
+func _refresh_role_buttons() -> void:
+	for rid: String in _role_btns:
+		var btn := _role_btns[rid] as Button
+		if btn == null:
+			continue
+		var selected := (rid == active_role)
+		var meta := _find_role_meta(rid)
+		var accent := _helmet_color(String(meta.get("helmet", "yellow")))
+		if selected:
+			btn.add_theme_stylebox_override("normal", _btn_style(Color(accent.r * 0.24, accent.g * 0.24, accent.b * 0.24, 0.94), accent, 7))
+		else:
+			btn.add_theme_stylebox_override("normal", _btn_style(Color(0.07, 0.10, 0.15, 0.85), Color(1.0, 1.0, 1.0, 0.16), 7))
+
+
+func _refresh_time_buttons() -> void:
+	for mid: String in _time_btns:
+		var btn := _time_btns[mid] as Button
+		if btn == null:
+			continue
+		if mid == time_mode:
+			btn.add_theme_stylebox_override("normal", _btn_style(Color(0.10, 0.28, 0.36, 0.95), Color(0.28, 0.88, 1.0, 0.85), 6))
+		else:
+			btn.add_theme_stylebox_override("normal", _btn_style(Color(0.07, 0.10, 0.15, 0.85), Color(1.0, 1.0, 1.0, 0.16), 6))
+
+
+func _refresh_action_buttons() -> void:
+	if _turnout_btn != null:
+		_turnout_btn.text = ("Remove Turnouts [B]" if _in_turnouts else "Don Turnouts [B]")
+	if _on_air_btn != null:
+		_on_air_btn.text = ("SCBA: ON AIR [O]" if _on_air else "SCBA: Go On Air [O]")
+	if _helmet_btn != null:
+		_helmet_btn.text = "Helmet: %s" % _helmet_rank.to_upper()
+	if _drop_btn != null:
+		_drop_btn.disabled = _tool_name.is_empty() and (player == null or (player.equipped_tool_id == "" and player.carried_object == null))
+	if _hud_mode_btn != null:
+		var dev_open := (hud != null and hud.controls_drawer != null and hud.controls_drawer.visible)
+		_hud_mode_btn.text = ("HUD: Dev Drawer ON [U]" if dev_open else "HUD: Clean Game [U]")
+
+
+func _sync_manual_slider() -> void:
+	if _manual_time_slider == null or weather_ctrl == null:
+		return
+	_syncing_time_slider = true
+	_manual_time_slider.value = weather_ctrl.time_of_day
+	if _manual_time_lbl != null:
+		_manual_time_lbl.text = "Time (%s): %s" % [_time_mode_badge(), weather_ctrl.get_time_string()]
+	_syncing_time_slider = false
+
+
+func _trigger_drop_tool() -> void:
+	if player == null or not is_instance_valid(player):
+		return
+	if player.carried_object != null:
+		player.drop_carried_object()
+	elif player.equipped_tool_id != "":
+		player.drop_tool()
+	_tool_name = ""
+	_refresh_status_strip()
+	_refresh_action_buttons()
+
+
+func _time_mode_badge() -> String:
+	match time_mode:
+		"live":
+			return "LIVE 1×"
+		"shift_12x":
+			return "12× SHIFT"
+		"manual":
+			return "MANUAL"
+	return "LIVE 1×"
+
+
+static func _find_role_meta(role_id: String) -> Dictionary:
+	for r: Dictionary in CREW_ROLES:
+		if String(r["id"]) == role_id:
+			return r
+	return {}
+
+
+func _normalize_helmet_rank(raw_rank: String) -> String:
+	var r := raw_rank.strip_edges().to_lower()
+	match r:
+		"yellow", "firefighter", "ff":
+			return "yellow"
+		"red", "officer", "captain", "lieutenant":
+			return "red"
+		"white", "chief", "chief_c4", "battalion":
+			return "white"
+	return _helmet_rank
+
+
+static func _helmet_hex(rank: String) -> String:
+	match rank:
+		"red":
+			return "#ff5242"
+		"white":
+			return "#f4f8ff"
+		_:
+			return "#ffd04d"
+
+
+static func _helmet_color(rank: String) -> Color:
+	match rank:
+		"red":
+			return Color(1.0, 0.34, 0.26, 0.92)
+		"white":
+			return Color(0.92, 0.96, 1.0, 0.92)
+		_:
+			return Color(1.0, 0.80, 0.26, 0.92)

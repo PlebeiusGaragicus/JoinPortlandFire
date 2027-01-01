@@ -865,15 +865,15 @@
 
         <div class="hero-frame">
           <img
-            src="media/showcase/station9_fma09_highlights_360p.gif"
-            alt="Portland Fire Station 9 and FMA 09 Simulator animated highlights reel"
+            src="media/v11_ops/v11_highlights_tour_360p.gif"
+            alt="Portland Fire Station 9 and FMA 09 V11 Simulator animated highlights reel"
             width="640"
             height="360"
             loading="eager"
           />
           <div class="hero-caption">
-            <span><strong>Live Capture</strong> • Metal 4.0 Forward+ Highlights</span>
-            <span>Engine 9 • Hawthorne • Laurelhurst</span>
+            <span><strong>V11 Live Capture</strong> • Metal 4.0 Forward+ (`31–52 FPS`)</span>
+            <span>Chief C4 • FLIR TIC • Hawthorne • Laurelhurst</span>
           </div>
         </div>
       </div>
@@ -881,20 +881,20 @@
       <!-- Live Stats Strip -->
       <div class="stats-strip" aria-label="Simulator technical specifications">
         <div class="stat-card" style="--accent: var(--crimson);">
-          <div class="stat-val">4 km × 4 km SE Portland</div>
-          <div class="stat-lbl">USGS 3DEP LiDAR DEM &amp; PBOT corridors</div>
+          <div class="stat-val">4 km × 4 km · 232+ AI Facades</div>
+          <div class="stat-lbl">USGS 3DEP LiDAR DEM, PBOT signals &amp; BC7 atlases</div>
         </div>
         <div class="stat-card" style="--accent: var(--gold);">
-          <div class="stat-val">244+ Walk-In Interiors</div>
-          <div class="stat-lbl">Station 9 quarters, Craftsman homes &amp; shops</div>
+          <div class="stat-val">49 BOEC Calls · 51.8 km GPS</div>
+          <div class="stat-lbl">8 call types, NFPA 1710 debrief &amp; 244 walk-ins</div>
         </div>
         <div class="stat-card" style="--accent: var(--cyan);">
-          <div class="stat-val">Engine 9 + Chief C4 + AMR</div>
-          <div class="stat-lbl">Live cab mirrors, BOEC MDT &amp; 1500 GPM pump</div>
+          <div class="stat-val">Engine 9 · Chief C4 · AMR · PPB</div>
+          <div class="stat-lbl">1500 GPM pump, FLIR K65 TIC, 24-ft ladders &amp; crew</div>
         </div>
         <div class="stat-card" style="--accent: var(--emerald);">
           <div class="stat-val">Godot 4.8 Metal 4.0 + Jolt</div>
-          <div class="stat-lbl">Desktop 56 FPS LOD + WebGL2 Mobile Core</div>
+          <div class="stat-lbl">31–56 FPS (&lt;1.89 GB VRAM) + Gamepad &amp; Mobile HUD</div>
         </div>
       </div>
     </section>
@@ -1159,19 +1159,64 @@ python3 scripts/build_mobile_web_export.py --export</div>
     (function () {
       const SHOTS = [
         {
-          src: "media/showcase/01_hero_3p_firefighter_engine9.jpg",
-          title: "Third-Person Firefighter & Engine 9 Compartments",
-          desc: "Articulated PF&R firefighter with wall-safe over-the-shoulder camera and interactive roll-up compartments."
+          src: "media/v11_ops/v11_anim_c4_donning_360p.gif",
+          title: "LIVE MOTION: 5-Stage Turnout Donning & Station 9 Crew",
+          desc: "Animated stepping into bunker pants, hood before coat, crossbody leather radio sling, and Engine 9 company response."
         },
         {
-          src: "media/showcase/02_pulling_ceiling_attic_fire.jpg",
-          title: "Pulling Ceiling & Concealed Attic Fire Extension",
-          desc: "Breach drywall with Pike Pole or NY Roof Hook to expose charred 2x8 attic joists and concealed fire spread."
+          src: "media/v11_ops/v11_anim_fire_ops_360p.gif",
+          title: "LIVE MOTION: Pressurized 1.75\" Hoseline Knockdown & Flashover",
+          desc: "Real-time pressurized water stream knocking down structure flames with volumetric smoke, steam, and living neighborhood cats."
         },
         {
-          src: "media/showcase/03_hoseline_fire_knockdown.jpg",
-          title: "Active Structure Fire & Hoseline Knockdown",
-          desc: "Volumetric cellular fire propagation, thermal smoke layer, and pressurized 1.75-inch hoseline knockdowns."
+          src: "media/v11_ops/01_chief_c4_tray_crewmates.jpg",
+          title: "Chief C4 Command Rig, Slide-Out Tray & PF&R Crewmates",
+          desc: "Authentic PF&R Battalion 4 canopy truck with 1.45 m Extendobed tray, 6-ft NY Roof Hook, and Yellow/Red/White Cairns helmets."
+        },
+        {
+          src: "media/v11_ops/02_station9_lockers_alert_uniform.jpg",
+          title: "Station 9 Turnout Lockers, BOEC Alert Lights & Uniform",
+          desc: "5 personalized red-wire crew lockers beneath red BOEC station alert bars, wall ladders, and Station Uniform with radio sling."
+        },
+        {
+          src: "media/v11_ops/03_engine9_pump_panel_hydrant.jpg",
+          title: "Engine 9 Pierce Enforcer 1500 GPM Pump Panel & Hydrant Ops",
+          desc: "Live 68 PSI hydrant supply, Tank-to-Pump & Steamer intakes, 4 discharge pull-levers, and 0–250 PSI electronic pressure governor."
+        },
+        {
+          src: "media/v11_ops/04_car_into_building_amr_ppb.jpg",
+          title: "Vehicle-Into-Building Crash, AMR Medic 309, PPB & Fire-Line Tape",
+          desc: "Multi-agency Hawthorne storefront breach with AMR Medic 309, PPB Interceptor, telescoping LED floodlights, and Fire-Line tape."
+        },
+        {
+          src: "media/v11_ops/05_flir_k65_thermal_attic_fire.jpg",
+          title: "Handheld FLIR K65 Thermal Imaging Camera & Attic Fire Scan",
+          desc: "See-through-drywall thermal PiP showing 1,176°F concealed attic fire between cooler 16\"-OC structural rafters with FSX edges."
+        },
+        {
+          src: "media/v11_ops/06_structure_flashover_ceiling_pull.jpg",
+          title: "Structure Fire Flashover, Ceiling Pull & Living Neighborhood",
+          desc: "Roof flashover smoke plume, drywall/ceiling pull breaching, curbside hydrants, roll-carts, stray cats, and neighborhood crows."
+        },
+        {
+          src: "media/v11_ops/07_boec_cad_dispatch_gps.jpg",
+          title: "Portland BOEC 911 CAD Dispatch Menu (49 Calls) & OSM GPS",
+          desc: "Filterable 8-category CAD dispatch board with real SE Portland addresses, agency badges, and 51.8 km Dijkstra street routing."
+        },
+        {
+          src: "media/v11_ops/08_laurelhurst_arch_footbridge.jpg",
+          title: "Laurelhurst Park Curved Arch Footbridge & Pond Reflections",
+          desc: "Handcrafted 16.5 m curved timber-and-stone footbridge with pier lanterns, cherry blossom reflections, lily pads, and soft mist."
+        },
+        {
+          src: "media/v11_ops/09_cyberpunk_night_rain_cart_pod.jpg",
+          title: "Cyberpunk Rain-Night Wet Strobes & Hawthorne Food Cart Pod",
+          desc: "52 FPS rain-night Engine 9 emergency lightbar reflections washing across SE Hawthorne into the glowing Hawthorne Food Cart Pod."
+        },
+        {
+          src: "media/v11_ops/10_gta_radial_wheel_mobile_touch.jpg",
+          title: "GTA 8-Slice Radial Action Wheel & Mobile Touch Controls",
+          desc: "Controller & touchscreen-first ergonomics: 8-slice context radial wheel, docked radar, virtual MOVE stick, and 6-pill quick bar."
         },
         {
           src: "media/showcase/04_engine9_cab_live_mdc.jpg",
@@ -1181,37 +1226,12 @@ python3 scripts/build_mobile_web_export.py --export</div>
         {
           src: "media/showcase/05_station9_living_quarters.jpg",
           title: "Station 9 Floor 2 Living Quarters (Dayroom & Kitchen)",
-          desc: "Walkable upstairs firehouse quarters with watch desk, kitchen range, dining room, bunks, and brass fire pole."
-        },
-        {
-          src: "media/showcase/06_rain_dusk_puddles_steam.jpg",
-          title: "Rain Dusk Wet Puddles, Steam Vents & Pump Panel",
-          desc: "PNW rain reflections, glowing manhole steam vents, and interactive 1500 GPM Pierce exterior pump panel."
-        },
-        {
-          src: "media/showcase/07_laurelhurst_sun_shafts.jpg",
-          title: "Golden-Hour Laurelhurst Park Sun Shafts & PNW Trees",
-          desc: "3-tier 70m Douglas Fir & Bigleaf Maple LODs, Firwood Lake reflections, sword ferns, and volumetric god rays."
-        },
-        {
-          src: "media/showcase/08_night_city_hawthorne.jpg",
-          title: "Cyberpunk Rain-Night SE Hawthorne Blvd & Skyline",
-          desc: "Volumetric streetlamp cones, wet asphalt neon bounce pools, and verified SE Hawthorne storefront interiors."
-        },
-        {
-          src: "media/showcase/09_mvc_crash_deformation.jpg",
-          title: "Rigid-Body MVC Crash Deformation & Radiator Steam",
-          desc: "Real-time Jolt Physics momentum transfer, procedural mesh crumple deformation, skid marks, and extrication."
-        },
-        {
-          src: "media/showcase/10_walkin_stairwell_interior.jpg",
-          title: "Walk-In 2-Story Residential Interiors & Stairwell Cutouts",
-          desc: "244+ aligned Craftsman homes and commercial spaces with real multi-story stairwells and solid doorways."
+          desc: "Walkable upstairs firehouse quarters with watch desk, kitchen range, dining room, sleepable bunks, and brass fire pole."
         },
         {
           src: "media/showcase/11_aerial_4km_portland_fma09.jpg",
           title: "4 km × 4 km Portland FMA 09 Aerial View (56 FPS LOD 2)",
-          desc: "Altitude-adaptive God-mode LOD spanning Buckman, Hawthorne, Belmont, Division, Laurelhurst, and Mt. Tabor.",
+          desc: "Altitude-adaptive God-mode LOD spanning Buckman, Hawthorne, Belmont, Division, Laurelhurst Park, and Mt. Tabor.",
           wide: true
         }
       ];

@@ -71,7 +71,7 @@ frames = argv[4:]
 scene = bpy.context.scene
 scene.sequence_editor_create()
 seq = scene.sequence_editor
-strips = getattr(seq, "strips", None) or getattr(seq, "sequences", None)
+strips = seq.strips if hasattr(seq, "strips") else seq.sequences
 
 for idx, fpath in enumerate(frames):
     strips.new_image(name=f"f_{idx:04d}", filepath=os.path.abspath(fpath), channel=1, frame_start=idx + 1)
@@ -83,7 +83,10 @@ scene.render.resolution_x = width
 scene.render.resolution_y = height
 scene.render.resolution_percentage = 100
 scene.render.filepath = os.path.abspath(out_mp4)
-scene.render.image_settings.file_format = 'FFMPEG'
+if hasattr(scene.render.image_settings, "media_type"):
+    scene.render.image_settings.media_type = 'VIDEO'
+else:
+    scene.render.image_settings.file_format = 'FFMPEG'
 scene.render.ffmpeg.format = 'MPEG4'
 scene.render.ffmpeg.codec = 'H264'
 scene.render.ffmpeg.constant_rate_factor = 'MEDIUM'

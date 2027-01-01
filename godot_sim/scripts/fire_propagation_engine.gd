@@ -133,6 +133,9 @@ var _impact: Vector3 = Vector3.ZERO
 var _steam_rate: float = 0.0
 var _mist_debt: float = 0.0
 var _steam_debt: float = 0.0
+var _last_nozzle_psi: float = 0.0
+var _last_stream_reach: float = TANK_REACH_M
+var _hose_pitch: float = 1.0
 
 # Supply hose
 var _ldh: Node3D = null
@@ -640,34 +643,85 @@ func _open_vent(v: Dictionary) -> void:
 # WATER
 # =============================================================================
 
-func apply_water_stream(origin: Vector3, dir: Vector3, dt: float) -> void:
+func apply_water_stream(origin: Vector3, dir: Vector3, delta: float, nozzle_psi: float = 125.0) -> Dictionary:
 	## Call every frame the nozzle is open. Stops by itself WATER_HOLD_SEC after the last call.
-	if not is_inside_tree() or dir.length_squared() < 1e-6:
-		return
+	## Physically scales stream launch speed (12..31 m/s), reach (6..30 m), ribbon thickness,
+	## splash/mist density, fire knockdown, and nozzle audio pitch/roar directly with live PSI!
+	if nozzle_psi < 8.0 or dir.length_squared() < 1e-6:
+		_water_hold = 0.0
+		_last_nozzle_psi = 0.0
+		if _water_mesh != null:
+			_water_mesh.visible = false
+		if _splash != null:
+			_splash.emitting = false
+		return {
+			"flowing": false,
+			"psi": nozzle_psi,
+			"hit": false,
+			"reach_m": 0.0,
+			"speed_mps": 0.0,
+			"flow": 0.0,
+			"knockdown_scale": 0.0,
+		}
+
+	var clamped_psi := clampf(nozzle_psi, 8.0, 250.0)
+	var psi_sqrt := sqrt(clamped_psi / 100.0)
+	var launch_speed := clampf(7.8 + 14.7 * psi_sqrt, 12.0, 31.0)
+	var reach := clampf(1.0 + 18.4 * psi_sqrt, 6.0, 30.0)
+	var flow := clampf(clamped_psi / 115.0, 0.25, 1.85)
+
 	_water_hold = WATER_HOLD_SEC
-	var vel := dir.normalized() * (HYDRANT_NOZZLE_MPS if hydrant_connected else TANK_NOZZLE_MPS)
-	var reach := HYDRANT_REACH_M if hydrant_connected else TANK_REACH_M
+	_last_nozzle_psi = clamped_psi
+	_last_stream_reach = reach
+
+	var vel := dir.normalized() * launch_speed
 	var trace := _trace_stream(origin, vel, reach)
 	_impact = trace["end"]
-	_steam_rate = move_toward(_steam_rate, _soak_cells(trace["path"], origin, trace["hit"], dt), dt * 6.0)
+	var hit_flag := bool(trace["hit"])
+	_steam_rate = move_toward(_steam_rate, _soak_cells(trace["path"], origin, hit_flag, delta, psi_sqrt), delta * 6.0)
 
-	_water_mat.set_shader_parameter("origin", origin)
-	_water_mat.set_shader_parameter("velocity", vel)
-	_water_mat.set_shader_parameter("t_end", trace["time"])
-	_water_mat.set_shader_parameter("flow", 1.0 if hydrant_connected else 0.72)
-	_water_mesh.visible = true
-	_splash.global_position = _impact
-	var n: Vector3 = trace["normal"]
-	_splash_pm.direction = (n + Vector3.UP * 0.35).normalized()
-	_splash.emitting = bool(trace["hit"])
-	_splash.amount_ratio = 1.0 if hydrant_connected else 0.6
-	_hose_player.global_position = origin
+	if _water_mat != null:
+		_water_mat.set_shader_parameter("origin", origin)
+		_water_mat.set_shader_parameter("velocity", vel)
+		_water_mat.set_shader_parameter("t_end", trace["time"])
+		_water_mat.set_shader_parameter("flow", flow)
+	if _water_mesh != null:
+		_water_mesh.visible = true
+	if _splash != null and _splash_pm != null:
+		_splash.global_position = _impact
+		var n: Vector3 = trace["normal"]
+		_splash_pm.direction = (n + Vector3.UP * 0.35).normalized()
+		var p_norm := clampf((psi_sqrt - 0.28) / 1.30, 0.0, 1.0)
+		_splash_pm.initial_velocity_min = lerpf(1.0, 3.2, p_norm)
+		_splash_pm.initial_velocity_max = lerpf(3.2, 9.2, p_norm)
+		_splash.emitting = hit_flag
+		_splash.amount_ratio = clampf(0.22 + 0.62 * psi_sqrt, 0.20, 1.0)
+	if _hose_player != null:
+		_hose_player.global_position = origin
 
-	if bool(trace["hit"]):
-		_mist_debt += dt * (16.0 if hydrant_connected else 10.0)
+	if hit_flag and not _steam_puffs.is_empty():
+		var n2: Vector3 = trace["normal"]
+		_mist_debt += delta * clampf(11.5 * psi_sqrt, 4.0, 22.0)
 		while _mist_debt >= 1.0:
 			_mist_debt -= 1.0
-			_spawn_steam(_impact + n * 0.15, n * 1.4 + Vector3.UP * 0.3, _rng.randf_range(0.35, 0.7), 0.20, 0.55)
+			_spawn_steam(
+				_impact + n2 * 0.15,
+				n2 * lerpf(0.9, 2.2, clampf(psi_sqrt / 1.5, 0.0, 1.0)) + Vector3.UP * 0.3,
+				_rng.randf_range(0.35, 0.7),
+				lerpf(0.16, 0.26, clampf(psi_sqrt / 1.5, 0.0, 1.0)),
+				lerpf(0.42, 0.72, clampf(psi_sqrt / 1.5, 0.0, 1.0))
+			)
+
+	return {
+		"flowing": true,
+		"psi": clamped_psi,
+		"hit": hit_flag,
+		"impact": _impact,
+		"reach_m": reach,
+		"speed_mps": launch_speed,
+		"flow": flow,
+		"knockdown_scale": psi_sqrt,
+	}
 
 
 func _trace_stream(origin: Vector3, vel: Vector3, reach: float) -> Dictionary:
@@ -675,7 +729,7 @@ func _trace_stream(origin: Vector3, vel: Vector3, reach: float) -> Dictionary:
 	var flat_speed := maxf(Vector2(vel.x, vel.z).length(), 0.01)
 	# Stop where the stream has broken into spray, or when it is falling well below the nozzle
 	var t_max := minf(reach / flat_speed, (vel.y + sqrt(vel.y * vel.y + 2.0 * 9.8 * 14.0)) / 9.8)
-	var space := get_world_3d().direct_space_state
+	var space: PhysicsDirectSpaceState3D = get_world_3d().direct_space_state if (is_inside_tree() and get_world_3d() != null) else null
 	var path := PackedVector3Array([origin])
 	var prev := origin
 	for i in range(1, STREAM_POINTS + 1):
@@ -684,18 +738,19 @@ func _trace_stream(origin: Vector3, vel: Vector3, reach: float) -> Dictionary:
 		var seg := p - prev
 		var from := prev
 		var hit := {}
-		for _pass in range(3):
-			if from.distance_squared_to(p) < 1e-5:
-				break
-			hit = space.intersect_ray(PhysicsRayQueryParameters3D.create(from, p, SOLID_MASK))
-			if hit.is_empty() or not _through_open_window(hit["position"]):
-				break
-			# The collision walls have no window holes: pass where glass has failed
-			from = (hit["position"] as Vector3) + seg.normalized() * 0.5
-			hit = {}
-			if (from - prev).dot(seg) >= seg.length_squared():
-				break
-		if hit.is_empty():
+		if space != null:
+			for _pass in range(3):
+				if from.distance_squared_to(p) < 1e-5:
+					break
+				hit = space.intersect_ray(PhysicsRayQueryParameters3D.create(from, p, SOLID_MASK))
+				if hit.is_empty() or not _through_open_window(hit["position"]):
+					break
+				# The collision walls have no window holes: pass where glass has failed
+				from = (hit["position"] as Vector3) + seg.normalized() * 0.5
+				hit = {}
+				if (from - prev).dot(seg) >= seg.length_squared():
+					break
+		if hit.is_empty() and world_data != null:
 			var ground := world_data.sample_height(p.x, p.z)
 			if p.y < ground and prev.y >= ground:
 				var f := clampf((prev.y - ground) / maxf(prev.y - p.y, 1e-4), 0.0, 1.0)
@@ -720,7 +775,7 @@ func _through_open_window(p: Vector3) -> bool:
 	return false
 
 
-func _soak_cells(path: PackedVector3Array, origin: Vector3, struck: bool, dt: float) -> float:
+func _soak_cells(path: PackedVector3Array, origin: Vector3, struck: bool, dt: float, psi_sqrt: float = 1.0) -> float:
 	## Cools cells next to the water inside the building. Returns how hard it is making steam (0..1).
 	if cells.is_empty():
 		return 0.0
@@ -736,8 +791,8 @@ func _soak_cells(path: PackedVector3Array, origin: Vector3, struck: bool, dt: fl
 				inside.append(p)
 	if inside.is_empty():
 		return 0.0
-	var flow := 1.0 if hydrant_connected else 0.68
-	var radius := 2.9 if hydrant_connected else 2.3
+	var flow := clampf(0.82 * psi_sqrt, 0.22, 1.55)
+	var radius := clampf(1.8 + 0.95 * psi_sqrt, 1.8, 3.4)
 	var impact := path[path.size() - 1]
 	var from_below := origin.y < _ceiling_y
 	var made_steam := 0.0
@@ -772,14 +827,15 @@ func _soak_cells(path: PackedVector3Array, origin: Vector3, struck: bool, dt: fl
 			var t := float(cells[i]["temp_c"])
 			if t > 140.0:
 				cells[i]["temp_c"] = t - 16.0 * flow * dt
-		_steam_debt += dt * clampf(made_steam, 0.4, 2.5) * 11.0
-		while _steam_debt >= 1.0:
-			_steam_debt -= 1.0
-			var at := impact + Vector3(_rng.randf_range(-1, 1), _rng.randf_range(0.0, 0.5), _rng.randf_range(-1, 1)) * 0.9
-			_spawn_steam(at, Vector3(_rng.randf_range(-0.9, 0.9), _rng.randf_range(0.9, 2.0), _rng.randf_range(-0.9, 0.9)),
-				_rng.randf_range(2.4, 4.4), 0.40, 2.5)
-			if _rng.randf() < 0.35:
-				_vent_steam()
+		if not _steam_puffs.is_empty():
+			_steam_debt += dt * clampf(made_steam, 0.4, 2.5) * 11.0 * clampf(psi_sqrt, 0.5, 1.5)
+			while _steam_debt >= 1.0:
+				_steam_debt -= 1.0
+				var at := impact + Vector3(_rng.randf_range(-1, 1), _rng.randf_range(0.0, 0.5), _rng.randf_range(-1, 1)) * 0.9
+				_spawn_steam(at, Vector3(_rng.randf_range(-0.9, 0.9), _rng.randf_range(0.9, 2.0), _rng.randf_range(-0.9, 0.9)),
+					_rng.randf_range(2.4, 4.4), 0.40, 2.5)
+				if _rng.randf() < 0.35:
+					_vent_steam()
 	return clampf(made_steam, 0.0, 1.0)
 
 
@@ -1015,7 +1071,9 @@ func get_fire_status() -> Dictionary:
 		"flashover": _flashed, "attic_concealed_cells": attic_hidden,
 		"room_avg_temp_c": _average_temp(ROOM) if not cells.is_empty() else AMBIENT_C,
 		"smoke_layer_m": _smoke_bottom() if not cells.is_empty() else 0.0,
-		"water_on": _water_hold > 0.0, "stream_reach_m": HYDRANT_REACH_M if hydrant_connected else TANK_REACH_M,
+		"water_on": _water_hold > 0.0,
+		"nozzle_psi": _last_nozzle_psi if _water_hold > 0.0 else 0.0,
+		"stream_reach_m": _last_stream_reach if _water_hold > 0.0 else (HYDRANT_REACH_M if hydrant_connected else TANK_REACH_M),
 	}
 
 
@@ -1254,7 +1312,8 @@ void fragment() {
 	// Solid pressurized rope at nozzle, tearing into bright mist down range
 	float broken = smoothstep(1.5, 15.0, metres);
 	float body = smoothstep(mix(0.06, 0.38, broken), mix(0.40, 0.68, broken), n * 0.55 + f * 0.55 + (ribbon < 0.5 ? 0.18 : 0.04));
-	float a = edge * body * (ribbon < 0.5 ? 0.96 : (ribbon < 1.5 ? 0.58 : 0.32));
+	float density = clamp(0.55 + flow * 0.45, 0.55, 1.30);
+	float a = edge * body * density * (ribbon < 0.5 ? 0.96 : (ribbon < 1.5 ? 0.58 : 0.32));
 	vec3 view = normalize(CAMERA_POSITION_WORLD - world);
 	float back = pow(clamp(dot(-view, sun_dir) * 0.5 + 0.5, 0.0, 1.0), 3.2);
 	float glint = pow(clamp(f * 1.5 - 0.22, 0.0, 1.0), 5.5);
@@ -1356,6 +1415,7 @@ func _process(delta: float) -> void:
 	if _water_hold > 0.0:
 		_water_hold -= delta
 		if _water_hold <= 0.0:
+			_last_nozzle_psi = 0.0
 			_water_mesh.visible = false
 			_splash.emitting = false
 	if _water_hold <= 0.0:
@@ -1758,8 +1818,15 @@ func _build_audio() -> void:
 
 
 func _update_audio(delta: float) -> void:
-	var on := _water_hold > 0.0
-	_hose_gain = move_toward(_hose_gain, (1.0 if hydrant_connected else 0.75) if on else 0.0, delta * 7.0)
+	var on := _water_hold > 0.0 and _last_nozzle_psi >= 8.0
+	var psi_sqrt := sqrt(maxf(_last_nozzle_psi, 0.0) / 100.0)
+	var target_hose := clampf(0.32 + 0.60 * psi_sqrt, 0.25, 1.30) if on else 0.0
+	_hose_gain = move_toward(_hose_gain, target_hose, delta * 7.0)
+	var target_pitch := lerpf(0.76, 1.38, clampf((_last_nozzle_psi - 20.0) / 200.0, 0.0, 1.0)) if on else 1.0
+	_hose_pitch = move_toward(_hose_pitch, target_pitch, delta * 3.0)
+	if _hose_player != null:
+		_hose_player.pitch_scale = _hose_pitch
+		_hose_player.volume_db = lerpf(-12.0, -3.5, clampf(_last_nozzle_psi / 220.0, 0.0, 1.0))
 	_hiss_gain = move_toward(_hiss_gain, _steam_rate, delta * 3.0)
 	var roar := 0.0
 	if not cells.is_empty():
@@ -1787,13 +1854,15 @@ func _pump(player: AudioStreamPlayer3D, wanted: bool, hose: bool) -> void:
 	var buf := PackedVector2Array()
 	buf.resize(frames)
 	if hose:
-		# Nozzle roar: band-limited noise over a low pump shudder
+		# Nozzle roar: PSI-scaled pressurized jet noise over a centrifugal pump shudder
+		var lp_cut := lerpf(0.24, 0.52, clampf(_last_nozzle_psi / 220.0, 0.0, 1.0))
+		var shudder_w := 56.0 + _last_nozzle_psi * 0.24
 		for i in range(frames):
 			_audio_t += 1.0 / AUDIO_RATE
 			var w := randf() * 2.0 - 1.0
-			_lp_a += (w - _lp_a) * 0.34
+			_lp_a += (w - _lp_a) * lp_cut
 			_lp_b += (_lp_a - _lp_b) * 0.055
-			var s := ((_lp_a - _lp_b) * 0.62 + _lp_b * 1.3) * _hose_gain * (0.92 + 0.08 * sin(_audio_t * 74.0))
+			var s := clampf(((_lp_a - _lp_b) * 0.68 + _lp_b * 1.25) * _hose_gain * (0.92 + 0.08 * sin(_audio_t * shudder_w)), -0.92, 0.92)
 			buf[i] = Vector2(s, s)
 	else:
 		# Fire: deep draught rumble and wood crackle. Water on it: bright hiss

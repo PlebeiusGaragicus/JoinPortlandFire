@@ -23,6 +23,8 @@ const POOL_SHADER: String = "res://shaders/neon_bounce_pool.gdshader"
 const LAYER_NO_MIRRORS: int = 8
 const NIGHT_ON: float = 0.08
 const UPDATE_INTERVAL: float = 0.25
+const STROBE_UPDATE_INTERVAL: float = 1.0 / 30.0
+const STROBE_OFF_POS: Vector3 = Vector3(0.0, -9999.0, 0.0)
 const CHUNK_SIZE: float = 260.0
 
 const MAX_CONES: int = 480
@@ -253,6 +255,23 @@ var _tri_count: int = 0
 var _tick: float = 0.0
 var _last_state: PackedFloat32Array = PackedFloat32Array()
 
+# V11-G3 Wet-Asphalt Emergency Lightbar Strobe Reflections (30 Hz, zero per-frame allocations)
+var _asphalt_mats: Array[ShaderMaterial] = []
+var _strobe_primary: Node3D = null
+var _strobe_secondary: Node3D = null
+var _strobe_sources_explicit: bool = false
+var _strobe_tick: float = 0.0
+var _strobe_phase_t: float = 0.0
+var _rain_ripple_t: float = 0.0
+var _source_scan_t: float = 0.0
+var _strobe_pos_a: Vector3 = STROBE_OFF_POS
+var _strobe_col_a: Vector3 = Vector3(1.0, 0.12, 0.08)
+var _strobe_energy_a: float = 0.0
+var _strobe_pos_b: Vector3 = STROBE_OFF_POS
+var _strobe_col_b: Vector3 = Vector3(0.10, 0.45, 1.0)
+var _strobe_energy_b: float = 0.0
+var _last_strobe_active: bool = false
+
 
 func setup(wd: WorldData, wx: WeatherLightingController, instances_dict: Dictionary = {}) -> void:
 	if wd == null or wx == null:
@@ -276,20 +295,206 @@ func setup(wd: WorldData, wx: WeatherLightingController, instances_dict: Diction
 	_build_lamp_cones(inst.get("streetlights", []))
 	_build_neon_pools()
 	_build_skyline()
+	discover_asphalt_materials()
+	_auto_discover_emergency_sources()
 	_update_state(true)
+	_update_emergency_strobes(0.0, true)
 
-	print("  NightCityAtmosphere: %d lamp cones (%d LED, %d sodium) in %d chunks | %d neon pools (%d Hawthorne, %d Belmont, %d Division, %d apron) in %d chunks | skyline %d towers, %d tris" % [
+	print("  NightCityAtmosphere: %d lamp cones (%d LED, %d sodium) in %d chunks | %d neon pools (%d Hawthorne, %d Belmont, %d Division, %d apron) in %d chunks | skyline %d towers, %d tris | %d wet-asphalt strobe mats" % [
 		stats["cones"], stats["cones_led"], stats["cones_sodium"], stats["cone_chunks"],
 		stats["pools"], stats["pools_hawthorne"], stats["pools_belmont"], stats["pools_division"],
-		stats["pools_apron"], stats["pool_chunks"], stats["towers"], stats["skyline_tris"]])
+		stats["pools_apron"], stats["pool_chunks"], stats["towers"], stats["skyline_tris"],
+		stats.get("asphalt_strobe_mats", 0)])
+
+
+func set_emergency_strobe_sources(primary_node: Node3D, secondary_node: Node3D = null) -> void:
+	## Bind primary (Engine 9 / Chief C4 red-white) and optional secondary (PPB / AMR blue-red)
+	## emergency lightbar sources for real-time wet-asphalt strobe ground reflections!
+	_strobe_primary = primary_node
+	_strobe_secondary = secondary_node
+	_strobe_sources_explicit = true
+	if _asphalt_mats.is_empty():
+		discover_asphalt_materials()
+	_update_emergency_strobes(0.0, true)
+
+
+func register_asphalt_material(mat: ShaderMaterial) -> void:
+	if mat == null or mat.shader == null:
+		return
+	if not _asphalt_mats.has(mat):
+		_asphalt_mats.append(mat)
+		stats["asphalt_strobe_mats"] = _asphalt_mats.size()
+
+
+func discover_asphalt_materials(search_root: Node = null) -> int:
+	## Automatically discovers all ShaderMaterials using road_asphalt_aaa.gdshader from
+	## WeatherLightingController.wet_terrain_shaders and optionally a scene subtree.
+	if is_instance_valid(_wx):
+		for sh_m: ShaderMaterial in _wx.wet_terrain_shaders:
+			if sh_m != null and _is_asphalt_strobe_material(sh_m) and not _asphalt_mats.has(sh_m):
+				_asphalt_mats.append(sh_m)
+
+	var root_node := search_root
+	if root_node == null and _asphalt_mats.is_empty():
+		root_node = get_parent()
+	if root_node != null and is_instance_valid(root_node):
+		var stack: Array[Node] = [root_node]
+		while not stack.is_empty():
+			var cur: Node = stack.pop_back()
+			if cur is MeshInstance3D:
+				var mi := cur as MeshInstance3D
+				if mi.mesh != null:
+					for s in range(mi.mesh.get_surface_count()):
+						var mat := mi.get_active_material(s)
+						if mat is ShaderMaterial:
+							var shm := mat as ShaderMaterial
+							if _is_asphalt_strobe_material(shm) and not _asphalt_mats.has(shm):
+								_asphalt_mats.append(shm)
+			for c: Node in cur.get_children():
+				stack.append(c)
+
+	stats["asphalt_strobe_mats"] = _asphalt_mats.size()
+	return _asphalt_mats.size()
+
+
+func step_emergency_strobes(dt: float) -> Dictionary:
+	_update_emergency_strobes(dt, true)
+	return get_strobe_state()
+
+
+func get_strobe_state() -> Dictionary:
+	return {
+		"pos_a": _strobe_pos_a,
+		"col_a": _strobe_col_a,
+		"energy_a": _strobe_energy_a,
+		"pos_b": _strobe_pos_b,
+		"col_b": _strobe_col_b,
+		"energy_b": _strobe_energy_b,
+		"rain_ripple_time": _rain_ripple_t,
+		"asphalt_mat_count": _asphalt_mats.size(),
+	}
+
+
+func _is_asphalt_strobe_material(mat: ShaderMaterial) -> bool:
+	if mat == null or mat.shader == null:
+		return false
+	var path := mat.shader.resource_path
+	if "road_asphalt_aaa" in path:
+		return true
+	var code := mat.shader.code
+	return not code.is_empty() and "strobe_energy_a" in code
 
 
 func _process(delta: float) -> void:
-	_tick += delta
-	if _tick < UPDATE_INTERVAL:
+	var dt := minf(delta, 0.1)
+	_tick += dt
+	if _tick >= UPDATE_INTERVAL:
+		_tick = 0.0
+		_update_state(false)
+
+	# 30 Hz wet-asphalt emergency strobe & raindrop ripple uniform update (zero allocations)
+	_strobe_tick += dt
+	if _strobe_tick >= STROBE_UPDATE_INTERVAL:
+		var step_dt := _strobe_tick
+		_strobe_tick = 0.0
+		if not _strobe_sources_explicit and not is_instance_valid(_strobe_primary):
+			_source_scan_t += step_dt
+			if _source_scan_t >= 2.0:
+				_source_scan_t = 0.0
+				_auto_discover_emergency_sources()
+		_update_emergency_strobes(step_dt, false)
+
+
+func _auto_discover_emergency_sources() -> void:
+	var parent_node := get_parent()
+	if parent_node == null or not is_instance_valid(parent_node):
 		return
-	_tick = 0.0
-	_update_state(false)
+	if not is_instance_valid(_strobe_primary):
+		var e9 := parent_node.get_node_or_null("Engine9_Drivable") as Node3D
+		if e9 != null:
+			_strobe_primary = e9
+
+
+func _is_node_strobe_enabled(node: Node3D, night: float, rain: float) -> bool:
+	if node == null or not is_instance_valid(node) or not node.visible:
+		return false
+	var flag: Variant = node.get("strobes_on")
+	if typeof(flag) == TYPE_BOOL:
+		return bool(flag)
+	return night >= NIGHT_ON or rain > 0.15
+
+
+func _double_flash_pulse(phase01: float) -> float:
+	# Authentic LED Whelen double-burst strobe duty cycle inside a 0..0.5 half-period
+	if phase01 < 0.11:
+		return 1.0
+	if phase01 < 0.19:
+		return 0.12
+	if phase01 < 0.32:
+		return 0.94
+	if phase01 < 0.44:
+		return 0.16
+	return 0.04
+
+
+func _update_emergency_strobes(dt: float, force: bool) -> void:
+	if _asphalt_mats.is_empty():
+		return
+	var wetness := clampf(_wx.road_wetness, 0.0, 1.0) if is_instance_valid(_wx) else 0.0
+	var night := clampf(_wx.night_factor, 0.0, 1.0) if is_instance_valid(_wx) else 0.0
+	var rain := clampf(_wx.rain_intensity, 0.0, 1.0) if is_instance_valid(_wx) else 0.0
+
+	_strobe_phase_t = fmod(_strobe_phase_t + dt, 1000.0)
+	if wetness > 0.45:
+		_rain_ripple_t = fmod(_rain_ripple_t + dt * lerpf(0.75, 1.35, rain), 1000.0)
+
+	var energy_scale := lerpf(0.72, 1.95, maxf(night, rain * 0.72))
+	var any_active := false
+
+	# Primary A: Engine 9 / Chief C4 red-white Whelen LED lightbar
+	if wetness > 0.15 and _is_node_strobe_enabled(_strobe_primary, night, rain):
+		var cyc_a := fmod(_strobe_phase_t * 3.25, 1.0)
+		var is_red := cyc_a < 0.5
+		var sub_a := cyc_a if is_red else (cyc_a - 0.5)
+		var pulse_a := _double_flash_pulse(sub_a)
+		var p_a := _strobe_primary.global_position if _strobe_primary.is_inside_tree() else _strobe_primary.position
+		_strobe_pos_a = p_a + Vector3(0.0, 3.25, 0.0)
+		_strobe_col_a = Vector3(1.0, 0.09, 0.05) if is_red else Vector3(1.0, 0.93, 0.88)
+		_strobe_energy_a = (1.15 if is_red else 0.92) * pulse_a * energy_scale
+		any_active = true
+	else:
+		_strobe_pos_a = STROBE_OFF_POS
+		_strobe_energy_a = 0.0
+
+	# Secondary B: PPB / AMR alternating electric cobalt-blue & crimson-red lightbar
+	if wetness > 0.15 and _is_node_strobe_enabled(_strobe_secondary, night, rain):
+		var cyc_b := fmod(_strobe_phase_t * 3.55 + 0.37, 1.0)
+		var is_blue := cyc_b < 0.5
+		var sub_b := cyc_b if is_blue else (cyc_b - 0.5)
+		var pulse_b := _double_flash_pulse(sub_b)
+		var p_b := _strobe_secondary.global_position if _strobe_secondary.is_inside_tree() else _strobe_secondary.position
+		_strobe_pos_b = p_b + Vector3(0.0, 2.05, 0.0)
+		_strobe_col_b = Vector3(0.06, 0.42, 1.0) if is_blue else Vector3(1.0, 0.08, 0.10)
+		_strobe_energy_b = (1.18 if is_blue else 1.05) * pulse_b * energy_scale
+		any_active = true
+	else:
+		_strobe_pos_b = STROBE_OFF_POS
+		_strobe_energy_b = 0.0
+
+	if not force and not any_active and not _last_strobe_active and wetness <= 0.45:
+		return
+	_last_strobe_active = any_active
+
+	for mat: ShaderMaterial in _asphalt_mats:
+		if mat == null:
+			continue
+		mat.set_shader_parameter("strobe_pos_a", _strobe_pos_a)
+		mat.set_shader_parameter("strobe_col_a", _strobe_col_a)
+		mat.set_shader_parameter("strobe_energy_a", _strobe_energy_a)
+		mat.set_shader_parameter("strobe_pos_b", _strobe_pos_b)
+		mat.set_shader_parameter("strobe_col_b", _strobe_col_b)
+		mat.set_shader_parameter("strobe_energy_b", _strobe_energy_b)
+		mat.set_shader_parameter("rain_ripple_time", _rain_ripple_t)
 
 
 func _update_state(force: bool) -> void:

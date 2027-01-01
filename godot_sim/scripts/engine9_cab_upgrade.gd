@@ -101,6 +101,13 @@ var _tank_gal: float = 500.0
 var _opticom_str: String = "OPTICOM ARMED"
 var _telemetry_supplied: bool = false
 
+# Live Exterior Pump Panel Telemetry (driven by PumpPanelController!)
+var _pump_panel_telemetry_active: bool = false
+var _pump_intake_psi: float = 0.0
+var _pump_discharge_psi: float = 125.0
+var _pump_hydrant_flowing: bool = false
+var _pump_active_discharges: int = 1
+
 # Exterior Pump Panel Live LEDs & Night Task-Light (Layer 2)
 var _pump_tank_led_mats: Array[StandardMaterial3D] = []
 var _pump_status_ok_mat: StandardMaterial3D
@@ -224,6 +231,43 @@ func update_mdc_telemetry(
 		_tank_gal = new_tank
 		_opticom_str = new_opt
 		_mdc_dirty = true
+
+
+func get_pump_panel_world_pos() -> Vector3:
+	## Returns the exact world-space anchor of Engine 9's driver-side stainless pump panel!
+	if _pump_root != null and is_instance_valid(_pump_root) and _pump_root.is_inside_tree():
+		return _pump_root.global_position
+	if engine9 != null and is_instance_valid(engine9):
+		if engine9.visual_pivot != null and is_instance_valid(engine9.visual_pivot) and engine9.visual_pivot.is_inside_tree():
+			return engine9.visual_pivot.to_global(PUMP_PANEL_ORIGIN)
+		if engine9.is_inside_tree():
+			return engine9.global_transform * PUMP_PANEL_ORIGIN
+		return engine9.transform * PUMP_PANEL_ORIGIN
+	return PUMP_PANEL_ORIGIN
+
+
+func update_pump_panel_telemetry(
+	intake_psi: float,
+	discharge_psi: float,
+	tank_gal: float,
+	hydrant_flowing: bool,
+	active_discharges: int
+) -> void:
+	## Syncs live PumpPanelController telemetry onto Engine 9's 3D stainless pump panel LEDs
+	## (5-bar water tank gauge, intake/hydrant status LED, pump pressure OK LED & governor glow!).
+	_pump_panel_telemetry_active = true
+	_pump_intake_psi = maxf(0.0, intake_psi)
+	_pump_discharge_psi = clampf(discharge_psi, 0.0, 250.0)
+	_pump_hydrant_flowing = hydrant_flowing
+	_pump_active_discharges = maxi(0, active_discharges)
+	var clamped_tank := clampf(tank_gal, 0.0, 500.0)
+	if absf(clamped_tank - _tank_gal) >= 0.5 or hydrant_flowing != _hydrant_connected:
+		_tank_gal = clamped_tank
+		_hydrant_connected = hydrant_flowing
+		_mdc_dirty = true
+	var nf := clampf(weather_ctrl.night_factor, 0.0, 1.0) if weather_ctrl != null else 0.0
+	var phase_a := fmod(_anim_t * 6.5, 1.0) < 0.46
+	_apply_pump_panel_leds(nf, phase_a)
 
 
 func _polish_cockpit_interior_materials() -> void:
@@ -821,30 +865,71 @@ func _update_night_and_strobe_lighting(_delta: float) -> void:
 		_set_led_energy(_telltale_led_mats[5], 2.6 if _tank_gal >= 100.0 else (3.6 if phase_a else 0.15))
 
 	# 4. Exterior Side Pump Panel Live LEDs & Night Task-Light (Layer 2)
+	_apply_pump_panel_leds(nf, phase_a)
+
+
+func _apply_pump_panel_leds(nf: float, phase_a: bool) -> void:
 	var tank_frac := clampf(_tank_gal / 500.0, 0.0, 1.0)
+	var low_tank_blink := (_tank_gal > 0.5 and _tank_gal < 90.0)
 	for i in range(_pump_tank_led_mats.size()):
 		var thresh := float(i) * 0.20 + 0.02
 		var lit := tank_frac >= thresh
-		_set_led_energy(_pump_tank_led_mats[i], (3.2 if nf > 0.25 else 2.2) if lit else 0.06)
+		if i == 0 and low_tank_blink:
+			_set_led_energy(_pump_tank_led_mats[i], 3.8 if phase_a else 0.15)
+		else:
+			_set_led_energy(_pump_tank_led_mats[i], (3.2 if nf > 0.25 else 2.2) if lit else 0.06)
 
 	if _pump_status_ok_mat:
-		_set_led_energy(_pump_status_ok_mat, 3.0 + 0.6 * sin(_anim_t * 3.0))
+		if _pump_panel_telemetry_active:
+			if _pump_discharge_psi >= 8.0 and _pump_active_discharges > 0:
+				var p_norm := clampf(_pump_discharge_psi / 250.0, 0.0, 1.0)
+				_pump_status_ok_mat.emission = Color(0.08, 1.00, 0.44)
+				_set_led_energy(_pump_status_ok_mat, lerpf(2.4, 4.6, p_norm) + 0.4 * sin(_anim_t * 5.0))
+			elif _pump_discharge_psi >= 8.0:
+				_pump_status_ok_mat.emission = Color(0.10, 0.96, 0.34)
+				_set_led_energy(_pump_status_ok_mat, 2.5)
+			else:
+				_pump_status_ok_mat.emission = Color(1.00, 0.18, 0.06)
+				_set_led_energy(_pump_status_ok_mat, 3.4 if phase_a else 0.35)
+		else:
+			_set_led_energy(_pump_status_ok_mat, 3.0 + 0.6 * sin(_anim_t * 3.0))
+
 	if _pump_hydrant_led_mat:
-		if _hydrant_connected:
-			_pump_hydrant_led_mat.emission = Color(0.08, 1.00, 0.34)
-			_set_led_energy(_pump_hydrant_led_mat, 3.6)
+		var hyd_on := _pump_hydrant_flowing if _pump_panel_telemetry_active else _hydrant_connected
+		if hyd_on and (not _pump_panel_telemetry_active or _pump_intake_psi >= 5.0):
+			_pump_hydrant_led_mat.emission = Color(0.08, 1.00, 0.36)
+			_set_led_energy(_pump_hydrant_led_mat, 3.8)
+		elif hyd_on:
+			# LDH connected & flowing at steamer, waiting for Hydrant Intake valve open
+			_pump_hydrant_led_mat.emission = Color(0.20, 0.88, 1.00)
+			_set_led_energy(_pump_hydrant_led_mat, 3.2 if phase_a else 0.65)
 		elif _hydrant_dist_m < 25.0:
 			_pump_hydrant_led_mat.emission = Color(1.00, 0.62, 0.06)
 			_set_led_energy(_pump_hydrant_led_mat, 2.8 if phase_a else 0.45)
 		else:
 			_pump_hydrant_led_mat.emission = Color(0.18, 0.60, 0.26)
 			_set_led_energy(_pump_hydrant_led_mat, 0.45)
+
 	if _pump_gov_led_mat:
-		_set_led_energy(_pump_gov_led_mat, lerpf(1.8, 3.2, nf))
+		if _pump_panel_telemetry_active:
+			var g_norm := clampf(_pump_discharge_psi / 250.0, 0.0, 1.0)
+			if _pump_discharge_psi < 8.0:
+				_pump_gov_led_mat.emission = Color(0.45, 0.32, 0.14)
+				_set_led_energy(_pump_gov_led_mat, 0.45)
+			elif _pump_discharge_psi <= 160.0:
+				_pump_gov_led_mat.emission = Color(0.20, 0.96, 0.46)
+				_set_led_energy(_pump_gov_led_mat, lerpf(2.0, 3.4, g_norm))
+			else:
+				_pump_gov_led_mat.emission = Color(1.00, 0.36, 0.06)
+				_set_led_energy(_pump_gov_led_mat, lerpf(3.4, 4.8, g_norm))
+		else:
+			_set_led_energy(_pump_gov_led_mat, lerpf(1.8, 3.2, nf))
+
 	if _pump_flood_lens_mat:
 		_pump_flood_lens_mat.emission_energy_multiplier = lerpf(1.1, 4.2, nf)
 	if _pump_task_light:
-		_pump_task_light.light_energy = lerpf(0.18, 1.55, nf)
+		var pump_boost := 0.28 if (_pump_panel_telemetry_active and _pump_active_discharges > 0 and _pump_discharge_psi >= 8.0) else 0.0
+		_pump_task_light.light_energy = lerpf(0.18, 1.55, nf) + pump_boost
 
 
 func _set_led_energy(mat: StandardMaterial3D, energy: float) -> void:

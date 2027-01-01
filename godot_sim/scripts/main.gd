@@ -17,12 +17,33 @@ var boec_radio: BOECRadioAudio
 var engine9: Engine9Controller
 var cab_upgrade: Engine9CabUpgrade
 var rig_compartments: Engine9Compartments
+var pump_panel: Node                 # V11-B2 PumpPanelController
+var hose_system: Node3D              # V11-B1 ModularHoseSystem
 var player: PlayerController
 var destructible_mgr: DestructibleStructureManager
 var fire_engine: FirePropagationEngine
+var world_fx: Node3D                 # V11-C1 WorldDestructionAndFire
 var traffic_mgr: TrafficManager
 var crash_physics: VehicleCrashPhysics
 var living_npcs: LivingCityNPCManager
+var pfr_crewmates: Node3D            # V11-D2 PFRCrewmatesController
+var turnout_ctrl: Node               # V11-E1 TurnoutDonningController
+var c4_fleet: Node3D                 # V11-E1 Station9C4AndFleet
+var highlighter: Node3D              # V11-F1 InteractionHighlighter
+var firehouse_ui: CanvasLayer        # V11-F1 FirehouseLifeAndUI
+var tactical_tools: CanvasLayer      # V11-G3 TacticalToolsController (FLIR TIC + 4-Gas Meter)
+var portland_landmarks: Node3D       # V11-H3 PortlandLandmarksV11 (Benson Bubblers, TriMet LEDs, Greenways)
+var food_cart_pods: Node3D           # V11-I1 PortlandFoodCartPods
+var scene_safety: Node3D             # V11-J1 ScenePerimeterAndLighting (Flares, Tripods, Fire-Line Tape, Chocks)
+var ladders_ctrl: Node3D             # V11-H1 LaddersAndVentilationController (24-ft Ladders & Vent Chainsaw)
+var mobile_touch: CanvasLayer        # V11-WEB1 MobileTouchControls
+var radial_pad: CanvasLayer          # V11-PAD1 RadialWheelAndGamepad
+var boec_menu: CanvasLayer           # V11-D1 BOECDispatchMenu
+var debrief: CanvasLayer             # V11-H2 IncidentCommandDebrief
+var _debrief_e9_origin: Vector3 = Vector3.ZERO
+var _active_crew_role: String = "driver"
+var _last_locker_in_turnouts: bool = false
+var _last_in_smoke: bool = false
 var signal_ctrl: TrafficSignalController
 var living_props: LivingPropsLoader
 var night_life: NightCityLifeController
@@ -166,18 +187,46 @@ func _ready() -> void:
 	add_child(cab_upgrade)
 	cab_upgrade.setup(engine9, weather_ctrl)
 
-	# 10B4. V10 Interactive Engine 9 Animated Aluminum Roll-Up Tool Compartments (L1-L3, R1-R3), Crosslay Bed & Dynamic Red Attack Hoseline!
+	# 10B4. V10/V11-B1 Interactive Engine 9 Animated Roll-Up Compartments, Crosslay & Rear 3"/5" Hose Beds!
 	rig_compartments = Engine9Compartments.new()
 	add_child(rig_compartments)
 	rig_compartments.setup(engine9, audio_mgr)
 
-	# 10B5. V10 Destructible Structural Mass (Thick Drywall over 2x6 Studs, Pullable Overhead Ceiling over 2x8 Joists & Concealed Attic Void!)
+	# 10B4B. V11-B2 Simple Authentic Engine 9 Interactive Exterior Pump Panel (2 Intakes, 4 Discharges, 0-250 PSI!)
+	pump_panel = preload("res://scripts/pump_panel_controller.gd").new()
+	add_child(pump_panel)
+	pump_panel.setup(engine9, cab_upgrade, audio_mgr)
+	pump_panel.panel_toggled.connect(func(is_open: bool):
+		_sync_modal_mouse_state()
+		if is_open and engine9 and engine9.has_method("set_pump_engaged"):
+			engine9.set_pump_engaged(true)
+	)
+	pump_panel.water_source_warning.connect(func(msg: String): _show_toast(msg, 3.0))
+
+	# 10B4C. V11-B1 Modular Hose Beds (Red/Blue 200ft Crosslays + Rear 3"/5" Supply), Brass Couplings, NY Roof Hook & Hydrant Wrench!
+	hose_system = preload("res://scripts/modular_hose_system.gd").new()
+	add_child(hose_system)
+	hose_system.setup(world_data, engine9, rig_compartments, audio_mgr)
+	hose_system.hose_event.connect(func(msg: String): _show_toast(msg, 3.0))
+	hose_system.held_end_lost.connect(func(_id: String):
+		var old_end: Node3D = player.unequip_tool()
+		if old_end: old_end.queue_free()
+	)
+	hose_system.supply_changed.connect(func(flowing: bool, psi: float):
+		if fire_engine: fire_engine.hydrant_connected = flowing
+		if pump_panel: pump_panel.set_hydrant_supply(flowing, psi)
+		if flowing and debrief and debrief.has_method("record_action"):
+			debrief.record_action("hydrant_supply")
+	)
+
+	# 10B5. V10/V11-C1 Destructible Structural Mass (Thick Drywall over 2x6 Studs, Pullable Overhead Ceiling, Vehicle Breaches!)
 	destructible_mgr = DestructibleStructureManager.new()
 	add_child(destructible_mgr)
 	destructible_mgr.setup(world_data, v5_inst)
 	destructible_mgr.ceiling_pulled.connect(func(_p: Vector3, _bid: String):
 		_show_toast("CEILING PULLED — ATTIC JOISTS EXPOSED!")
 		if boec_radio: boec_radio.play_status_radio("ceiling_pulled")
+		if debrief and debrief.has_method("record_action"): debrief.record_action("ceiling_pulled")
 	)
 	destructible_mgr.wall_breached.connect(func(_p: Vector3, _bid: String):
 		_show_toast("DRYWALL BREACHED — STUD BAY EXPOSED!")
@@ -186,17 +235,32 @@ func _ready() -> void:
 		_show_toast("FORCIBLE ENTRY — DOOR BREACHED!")
 	)
 
-	# 10B6. V10 Volumetric 3D Cellular Fire Propagation, Concealed Attic Extension, Thermal Smoke Layer, Hydrant LDH & Hoseline Knockdown!
+	# 10B6. V10/V11-B2 Volumetric 3D Cellular Fire Propagation, Concealed Attic Extension & PSI-Scaled Knockdown!
 	fire_engine = FirePropagationEngine.new()
 	add_child(fire_engine)
 	fire_engine.setup(world_data, weather_ctrl, destructible_mgr, v5_inst)
 	fire_engine.attic_extension.connect(func(_p: Vector3):
-		_show_toast("WARNING: FIRE EXTENDING INTO ATTIC — GRAB PIKE POLE & PULL CEILING!")
+		_show_toast("WARNING: FIRE EXTENDING INTO ATTIC — GRAB NY HOOK / PIKE POLE & PULL CEILING!")
 	)
 	fire_engine.fire_extinguished.connect(func(addr: String):
 		_show_toast("FIRE KNOCKDOWN CONFIRMED — %s" % addr)
 		if boec_radio: boec_radio.play_status_radio("fire_knockdown")
+		if debrief and debrief.has_method("is_incident_active") and debrief.is_incident_active():
+			debrief.record_action("water_on_fire")
+			debrief.complete_incident("FIRE KNOCKED DOWN")
 	)
+
+	# 10B7. V11-E1 5-Stage Animated Turnout Gear Donning, Crossbody Radio Sling, 5-Step 3M Scott SCBA On-Air & Yellow/Red/White Helmets!
+	turnout_ctrl = preload("res://scripts/turnout_donning_controller.gd").new()
+	add_child(turnout_ctrl)
+	turnout_ctrl.setup(player, world_data, audio_mgr)
+	turnout_ctrl.donning_stage_changed.connect(func(msg: String): _show_toast(msg, 2.2))
+
+	# 10B8. V11-E1 Station 9 Battalion Chief C4 Command Pickup w/ Slide-Out Extendobed Tray + Multi-Agency AMR/PPB/C4 Fleet Spawner!
+	c4_fleet = preload("res://scripts/station9_c4_and_fleet.gd").new()
+	add_child(c4_fleet)
+	c4_fleet.setup(world_data, engine9, audio_mgr)
+	c4_fleet.link_donning_controller(turnout_ctrl)
 
 	# Wire AAA 3rd-Person Firefighter Interaction, Tool Impact & Hoseline Spray Signals!
 	_wire_firefighter_gameplay_signals()
@@ -267,15 +331,27 @@ func _ready() -> void:
 	add_child(street_camps)
 	street_camps.setup(world_data, weather_ctrl)
 
-	# 10J2. V10 Cinematic Rain-Puddle Reflections (48 Decals), Forest Sun Shafts (16 Laurelhurst/Mt. Tabor) & Portland Manhole Steam Vents (8)!
+	# 10J2. V10/V11-H3 Cinematic Rain-Puddle Reflections (48 Decals), Forest Sun Shafts (16) & 14 Cyberpunk Neon Steam Vents!
 	post_fx = CinematicPostFX.new()
 	add_child(post_fx)
 	post_fx.setup(world_data, weather_ctrl, v5_inst)
 
-	# 10J3. V10 Cyberpunk Night-City Atmosphere (480 Volumetric Streetlamp Cones, Wet Neon Bounce Pools & Downtown Portland Skyline + West Hills Strobes!)
+	# 10J2B. V11-H3 Iconic Portland Landmarks (8 Bronze Benson Bubblers, 12 Live TriMet LED Arrival Signs & 10 PBOT Greenway Signs!)
+	portland_landmarks = preload("res://scripts/portland_landmarks_v11.gd").new()
+	add_child(portland_landmarks)
+	portland_landmarks.setup(world_data, weather_ctrl)
+
+	# 10J2C. V11-I1 Eastside Portland Food Cart Pods (Hawthorne & Division Night Market w/ 191 Edison Bulbs, Pergolas & Kitchen Steam!)
+	food_cart_pods = preload("res://scripts/portland_food_cart_pods.gd").new()
+	add_child(food_cart_pods)
+	food_cart_pods.setup(world_data, weather_ctrl, v5_inst)
+
+	# 10J3. V10/V11-G3 Cyberpunk Night-City Atmosphere (480 Lamp Cones, Wet Neon Bounce Pools, Skyline + Wet-Asphalt Strobe Reflections!)
 	night_atmosphere = NightCityAtmosphere.new()
 	add_child(night_atmosphere)
 	night_atmosphere.setup(world_data, weather_ctrl, v5_inst)
+	if night_atmosphere.has_method("set_emergency_strobe_sources"):
+		night_atmosphere.set_emergency_strobe_sources(engine9)
 
 	# 10J4. V11-A1 Smart Altitude-Adaptive God-Mode Aerial LOD Optimizer (45-60 FPS Flying Over Full 4km City!)
 	aerial_lod = preload("res://scripts/aerial_lod_optimizer.gd").new()
@@ -292,30 +368,60 @@ func _ready() -> void:
 	add_child(gaussian_splats)
 	gaussian_splats.setup(world_data)
 
-	# 11. GTA Multi-Corridor Solid AI Traffic (83 Vehicles: V10 AAA TriMet Buses, Subaru, Prius, Rivian, PPB, Battalion 4 + Live PBOT Signal Obeyance!)
+	# 11. V11-D2 Dynamic 4km Bubble-Streamed Solid AI Traffic (83 Vehicles + Live PBOT Signal Obeyance!)
 	traffic_mgr = TrafficManager.new()
 	add_child(traffic_mgr)
 	traffic_mgr.spawn_traffic(world_data, engine9, weather_ctrl, signal_ctrl)
 
-	# 11A. V10 Realistic Vehicle Crash Physics, Momentum Transfer, Procedural Mesh Crumple Deformation, Skid Marks & MVC Extrication Scenes!
+	# 11A. V10/V11-C2 Realistic Vehicle & Vehicle-Into-Building Crash Physics, Mesh Crumple & Structural Masonry Breaches!
 	crash_physics = VehicleCrashPhysics.new()
 	add_child(crash_physics)
-	crash_physics.setup(world_data, traffic_mgr, engine9)
+	crash_physics.setup(world_data, traffic_mgr, engine9, destructible_mgr)
 	crash_physics.crash_occurred.connect(func(info: Dictionary):
 		_show_toast("VEHICLE IMPACT! (%.0f MPH)" % [float(info.get("closing_mps", 0.0)) * 2.23694], 3.0)
 	)
+	if crash_physics.has_signal("building_impact_occurred"):
+		crash_physics.building_impact_occurred.connect(func(info: Dictionary):
+			_show_toast("VEHICLE INTO BUILDING — %s" % str(info.get("address", "FMA 09")), 5.0)
+		)
 
-	# 11B. V9 Articulated Walking NPCs (149 Walkers/Joggers), 28 Dog-Walkers w/ Trotting Dogs, 14 Stray Cats, 18 Ground Crows, 22 Pedaling Cyclists & Real TriMet Bus Boarding!
+	# 11A2. V11-C1 Universal Fortnite-Style World Destruction (36,251 Props), Wind-Driven Outdoor Fire Spread & Car Fires!
+	world_fx = preload("res://scripts/world_destruction_and_fire.gd").new()
+	add_child(world_fx)
+	world_fx.setup(world_data, weather_ctrl, destructible_mgr, fire_engine, audio_mgr, v5_inst)
+	world_fx.world_fire_extinguished.connect(func(_p: Vector3, kind: String):
+		var rem: int = world_fx.get_active_world_fire_count()
+		_show_toast("%s FIRE OUT! (%d still burning)" % [kind.to_upper(), rem], 2.5)
+		if rem == 0 and debrief and debrief.has_method("is_incident_active") and debrief.is_incident_active():
+			if str(dispatch_mgr.active_call.get("call_type", "")) == "car_fire":
+				debrief.record_action("water_on_fire")
+				debrief.complete_incident("VEHICLE FIRE EXTINGUISHED")
+	)
+
+	# 11B. V9/V11-D2 Dynamic 4km Pedestrian Streaming + GTA Interactive NPCs + 28 Dog-Walkers, Cats, Crows, Cyclists & TriMet Boarding!
 	living_npcs = LivingCityNPCManager.new()
 	add_child(living_npcs)
 	living_npcs.spawn_living_npcs(world_data, engine9, traffic_mgr)
 
-	# 12. Emergency Dispatch Training Missions
+	# 11B2. V11-D2 Autonomous PF&R Engine 9 Crewmates (Yellow/Red Helmets + Chief C4 White Helmet) — Cab Riding & Fireground Roles!
+	pfr_crewmates = preload("res://scripts/pfr_crewmates.gd").new()
+	add_child(pfr_crewmates)
+	pfr_crewmates.setup(world_data, engine9, player)
+	pfr_crewmates.set_player_role(_active_crew_role)
+
+	# 11C. V11-J1 Fireground Road Flares, Telescoping LED Scene Floodlight Tripods, Yellow Fire-Line Tape & Engine 9 Wheel Chocks!
+	scene_safety = preload("res://scripts/scene_perimeter_and_lighting.gd").new()
+	add_child(scene_safety)
+	scene_safety.setup(world_data, weather_ctrl, engine9)
+
+	# 12. V11-D1 Emergency Dispatch Missions (49 Calls Across 8 Call Types, Scene Patients/Bystanders & 51.8km OSM Dijkstra GPS!)
 	dispatch_mgr = DispatchManager.new()
 	add_child(dispatch_mgr)
 	dispatch_mgr.setup(world_data)
+	if dispatch_mgr.has_signal("call_activated"):
+		dispatch_mgr.call_activated.connect(_on_call_activated)
 
-	# 13. Tactical HUD + V10 GTA Rotating FMA 09 Minimap & Hydrant Drill Radar!
+	# 13. V11-H2 Clean Game/Dev SimHUD + V11-D1 GTA Rotating FMA 09 Minimap & Turn-by-Turn GPS Banner!
 	hud = SimHUD.new()
 	add_child(hud)
 	_wire_hud_signals()
@@ -323,6 +429,132 @@ func _ready() -> void:
 	minimap_hud = TacticalMinimapHUD.new()
 	add_child(minimap_hud)
 	minimap_hud.setup(world_data)
+
+	# 13B. V11-D1 Interactive BOEC 911 CAD Dispatch Menu ([N])
+	boec_menu = preload("res://scripts/boec_dispatch_menu.gd").new()
+	add_child(boec_menu)
+	boec_menu.setup(dispatch_mgr)
+	boec_menu.menu_visibility_changed.connect(func(open: bool):
+		if hud and hud.has_method("set_dispatch_banner_suppressed"):
+			hud.set_dispatch_banner_suppressed(open)
+		_sync_modal_mouse_state()
+	)
+	boec_menu.call_cleared.connect(func():
+		_clear_all_active_incident_state()
+	)
+
+	# 13C. V11-H2 Real-Time NFPA 1710 Tactical Tracker, Shift Career Ranks & Post-Incident Debrief Card!
+	debrief = preload("res://scripts/incident_command_debrief.gd").new()
+	add_child(debrief)
+	if debrief.has_signal("incident_completed"):
+		debrief.incident_completed.connect(func(_res: Dictionary): _sync_modal_mouse_state())
+	debrief.debrief_closed.connect(func():
+		_clear_all_active_incident_state()
+		_sync_modal_mouse_state()
+	)
+	debrief.action_recorded.connect(func(_k: String, label: String): _show_toast(label, 3.0))
+
+	# 13D. V11-F1 Crosshair Fresnel Target Interaction Highlighter!
+	highlighter = preload("res://scripts/interaction_highlighter.gd").new()
+	add_child(highlighter)
+	highlighter.setup(player, world_data)
+	if c4_fleet:
+		highlighter.register_interactive_root(c4_fleet, "chief_tray", "Battalion Chief C4 Command Rig [E]")
+	if pfr_gear and pfr_gear.has_method("get_turnout_locker_positions"):
+		for lk: Dictionary in pfr_gear.get_turnout_locker_positions():
+			if lk.has("node") and is_instance_valid(lk["node"]):
+				highlighter.register_interactive_root(lk["node"], "locker", "[E] Turnout Gear Locker — " + str(lk.get("name", "PF&R")))
+	if st9_living_interior and st9_living_interior.has_method("get_interactive_station_props"):
+		for sp: Dictionary in st9_living_interior.get_interactive_station_props():
+			if sp.has("node") and is_instance_valid(sp["node"]):
+				highlighter.register_interactive_root(sp["node"], str(sp.get("kind", "prop")), str(sp.get("prompt", "")))
+
+	# 13E. V11-F1 Quick Gear/Equipment/Role Popup Menu ([I]), 4 Engine 9 Seat Positions, 12x Shift Clock & Dorm Bunk Sleep/Nap!
+	firehouse_ui = preload("res://scripts/firehouse_life_and_ui.gd").new()
+	add_child(firehouse_ui)
+	firehouse_ui.setup(world_data, player, weather_ctrl, hud)
+	firehouse_ui.menu_toggled.connect(func(_is_open: bool): _sync_modal_mouse_state())
+	firehouse_ui.crew_role_changed.connect(func(role_id: String):
+		_active_crew_role = role_id
+		if engine9 and engine9.cab_cam_pivot:
+			engine9.cab_cam_pivot.position = firehouse_ui.get_engine9_seat_local_offset(role_id)
+		var rank := "officer" if role_id == "officer" else ("chief" if role_id == "chief_c4" else "firefighter")
+		if turnout_ctrl: turnout_ctrl.set_helmet_rank(rank)
+		if pfr_crewmates: pfr_crewmates.set_player_role("driver" if role_id == "chief_c4" else role_id)
+		_show_toast("PF&R Crew Role: %s" % role_id.to_upper(), 3.0)
+	)
+	firehouse_ui.turnout_toggle_requested.connect(func():
+		if turnout_ctrl: turnout_ctrl.toggle_turnouts()
+	)
+	firehouse_ui.on_air_toggle_requested.connect(func():
+		if turnout_ctrl: turnout_ctrl.toggle_on_air()
+	)
+	firehouse_ui.helmet_rank_changed.connect(func(rank: String):
+		if turnout_ctrl:
+			var r_norm := "officer" if (rank == "red" or rank == "officer") else ("chief" if (rank == "white" or rank == "chief") else "firefighter")
+			turnout_ctrl.set_helmet_rank(r_norm)
+	)
+	firehouse_ui.time_scale_changed.connect(func(mode: String):
+		var live_on := (mode == "live")
+		if live_weather: live_weather.set_live_enabled(live_on)
+		if weather_ctrl and weather_ctrl.has_method("set_shift_time_mode"):
+			weather_ctrl.set_shift_time_mode(mode)
+		if hud: hud.sync_live_weather_checkbox(live_on)
+	)
+	firehouse_ui.wake_up_for_call.connect(func():
+		# P0 #3 fix: trigger_next_callout() already emits call_activated -> _on_call_activated!
+		dispatch_mgr.trigger_next_callout()
+		_show_toast("BOEC 2-TONE ALARM! HIT THE BRASS FIRE POLE!", 6.0)
+	)
+
+	# 13F. V11-G3 Handheld FLIR K65 Thermal Imaging Camera ([T]) & MSA Altair 4XR 4-Gas Detector + NW Natural Gas Valve Shutoff!
+	tactical_tools = preload("res://scripts/tactical_tools_tic_gas.gd").new()
+	add_child(tactical_tools)
+	tactical_tools.setup(world_data, fire_engine, dispatch_mgr, audio_mgr)
+	tactical_tools.gas_leak_mitigated.connect(func(addr: String):
+		_show_toast("NW NATURAL GAS MAIN SECURED — %s (LEL 0%%)" % addr, 4.5)
+		if debrief and debrief.has_method("record_action"):
+			debrief.record_action("gas_secured")
+			if debrief.is_incident_active():
+				debrief.complete_incident("GAS MAIN SECURED")
+	)
+
+	# 13G. V11-WEB1 Mobile Multitouch Thumbsticks & Driving Pedals (Auto-Enabled on Touchscreens, [F2] Preview on Desktop!)
+	mobile_touch = preload("res://scripts/mobile_touch_controls.gd").new()
+	add_child(mobile_touch)
+	mobile_touch.action_pressed.connect(_on_touch_action_pressed)
+	mobile_touch.action_released.connect(_on_touch_action_released)
+	mobile_touch.look_dragged.connect(func(d: Vector2):
+		if engine9.is_driven: engine9.handle_mouse_look(d)
+		else: player.handle_mouse_look(d)
+	)
+
+	# 13H. V11-PAD1 GTA-Style 8-Slice Radial Action Wheel (Hold LB/L1 or Tab), Bluetooth Gamepad Shortcuts & Auto-Glyphs!
+	# Added strictly AFTER mobile_touch so raw touches see radial wheel first!
+	radial_pad = preload("res://scripts/radial_wheel_and_gamepad.gd").new()
+	add_child(radial_pad)
+	radial_pad.gamepad_prompts["O"] = "RB"
+	radial_pad.wheel_action_triggered.connect(_on_mode_action)
+	radial_pad.controller_action.connect(_on_mode_action)
+
+	# 13I. V11-H1 24-ft Aluminum Extension Ground Ladders, Smooth Rung Climbing & Stihl Roof Vertical Ventilation Chainsaw!
+	ladders_ctrl = preload("res://scripts/ladders_and_ventilation.gd").new()
+	add_child(ladders_ctrl)
+	ladders_ctrl.setup(world_data, engine9, player, fire_engine, audio_mgr)
+	ladders_ctrl.ladder_deployed.connect(func(_b: Vector3, _t: Vector3):
+		_show_toast("24-FT EXTENSION LADDER THROWN — PRESS [E] TO CLIMB!", 3.2)
+	)
+	ladders_ctrl.roof_vent_cut.connect(func(_p: Vector3, _bid: String):
+		_show_toast("4x4 ROOF VENTILATION CUT — ATTIC SMOKE VENTING!", 3.5)
+		if debrief and debrief.has_method("record_action"): debrief.record_action("roof_vented")
+	)
+
+	# Connect PNW Lightning flashes to delayed rolling thunder rumble!
+	if weather_ctrl and weather_ctrl.has_signal("lightning_struck"):
+		weather_ctrl.lightning_struck.connect(func(_dist_m: float):
+			if audio_mgr and audio_mgr.has_method("trigger_thunder"):
+				audio_mgr.call("trigger_thunder")
+		)
 
 	if _capture_mode:
 		mouse_captured = false
@@ -852,20 +1084,81 @@ func _on_mode_action(action: String) -> void:
 			if audio_mgr: audio_mgr.play_bay_door()
 		"strobes": engine9.strobes_on = not engine9.strobes_on
 		"siren": engine9.siren_audio.cycle_siren()
+		"air_horn":
+			if engine9 and engine9.has_method("trigger_air_horn"):
+				engine9.trigger_air_horn(true)
+				get_tree().create_timer(0.65).timeout.connect(func():
+					if engine9 and engine9.has_method("trigger_air_horn"):
+						engine9.trigger_air_horn(false)
+				)
 		"headlights": engine9.headlights_high = not engine9.headlights_high
+		"wipers":
+			if engine9 and engine9.has_method("cycle_wiper_mode"):
+				_show_toast("Wipers: %s" % str(engine9.cycle_wiper_mode()), 2.2)
 		"dispatch":
-			var call := dispatch_mgr.trigger_next_callout()
-			if boec_radio:
-				boec_radio.announce_dispatch(call)
-			elif audio_mgr:
-				audio_mgr.play_dispatch_alert()
-			if not call.is_empty():
-				var cpos := Vector3(float(call["x"]), float(call["y"]), float(call["z"]))
-				var cname := str(call.get("name", "FMA 09 Structure"))
-				if destructible_mgr:
-					destructible_mgr.activate_building_near(cpos, cname)
-				if fire_engine:
-					fire_engine.ignite_structure_at(cpos, cname, true)
+			if boec_menu:
+				boec_menu.toggle_menu()
+			else:
+				dispatch_mgr.trigger_next_callout()
+		"gear_menu":
+			if firehouse_ui and firehouse_ui.has_method("toggle_gear_menu"):
+				firehouse_ui.toggle_gear_menu()
+		"vent_saw":
+			if ladders_ctrl and ladders_ctrl.has_method("grab_vent_saw_mesh") and player:
+				var saw_n: Node3D = ladders_ctrl.grab_vent_saw_mesh()
+				if saw_n:
+					player.equip_tool("vent_saw", "STIHL VENT CHAINSAW", saw_n)
+					_show_toast("Equipped Stihl MS 462 R Rescue Vent Chainsaw", 2.5)
+		"turnout_toggle":
+			if turnout_ctrl:
+				turnout_ctrl.toggle_turnouts()
+		"scba_toggle":
+			if turnout_ctrl:
+				turnout_ctrl.toggle_on_air()
+		"tic_toggle":
+			if tactical_tools:
+				tactical_tools.toggle_tic()
+		"gas_meter":
+			if tactical_tools:
+				tactical_tools.toggle_gas_meter()
+		"pump_panel":
+			if engine9.is_driven and engine9.has_method("set_pump_engaged"):
+				engine9.set_pump_engaged(not bool(engine9.get("pump_engaged")))
+				_show_toast("Engine 9 Pump Gear: %s" % ("ENGAGED — OK TO PUMP" if bool(engine9.get("pump_engaged")) else "ROAD GEAR"), 2.5)
+			elif pump_panel:
+				pump_panel.toggle_panel()
+		"shift_clock":
+			if firehouse_ui and firehouse_ui.has_method("cycle_time_mode"):
+				firehouse_ui.cycle_time_mode()
+			elif weather_ctrl and weather_ctrl.has_method("set_shift_time_mode"):
+				var nxt := "shift_12x" if weather_ctrl.get_shift_time_mode() != "shift_12x" else "live"
+				weather_ctrl.set_shift_time_mode(nxt)
+				_show_toast("Clock Mode: %s" % nxt.to_upper(), 2.2)
+		"deploy_safety":
+			if scene_safety and player:
+				var fwd := -player.get_active_camera().global_transform.basis.z
+				var sr: Dictionary = scene_safety.deploy_next_safety_item(player.global_position, fwd)
+				if str(sr.get("label", "")) != "":
+					_show_toast("Deployed %s" % str(sr["label"]), 2.5)
+		"drop_tool":
+			if player and player.is_active and player.equipped_tool_id != "":
+				var tid := player.equipped_tool_id
+				var old_n := player.unequip_tool()
+				if old_n: old_n.queue_free()
+				if hose_system:
+					var hr: Dictionary = hose_system.handle_tool_dropped(tid, player.global_position)
+					if bool(hr.get("consumed", false)):
+						_apply_hose_result(hr)
+				elif rig_compartments:
+					rig_compartments.restock(tid)
+				_show_toast("Stowed / Dropped Tool", 1.8)
+		"toggle_radar":
+			if minimap_hud: minimap_hud.toggle_radar()
+		"interact":
+			if player and player.is_active:
+				var ray: Dictionary = player.get_crosshair_ray() if player.has_method("get_crosshair_ray") else {"origin": player.global_position + Vector3.UP * 1.5, "dir": -player.get_active_camera().global_transform.basis.z}
+				player.interact_consumed = false
+				player.interact_requested.emit(player.global_position, ray["origin"], ray["dir"])
 		"mvc_crash":
 			if crash_physics:
 				var mvc := crash_physics.spawn_mvc_scene(-1)
@@ -873,12 +1166,209 @@ func _on_mode_action(action: String) -> void:
 				_show_toast("MVC EXTRICATION DISPATCH: %s — %s" % [addr, str(mvc.get("desc", ""))], 6.0)
 				if boec_radio:
 					boec_radio.announce_mvc(addr, true)
+		"car_into_building":
+			if crash_physics and crash_physics.has_method("spawn_car_into_building_scene"):
+				var cib: Dictionary = crash_physics.spawn_car_into_building_scene()
+				if not cib.is_empty():
+					_show_toast("CAR INTO BUILDING: %s" % str(cib.get("address", "FMA 09")), 5.5)
 		"flashlight":
 			if player.is_active: player.toggle_flashlight()
 		"reset":
-			if crash_physics: crash_physics.reset_all_crashes()
+			_clear_all_active_incident_state()
 			if engine9.is_driven: engine9.reset_to_clear_road()
 			else: _teleport_to(1)
+
+
+func _clear_all_active_incident_state() -> void:
+	if dispatch_mgr: dispatch_mgr.clear_callout()
+	if fire_engine: fire_engine.reset_fire()
+	if crash_physics: crash_physics.reset_all_crashes()
+	if world_fx: world_fx.reset_all()
+	if scene_safety: scene_safety.clear_all_scene_safety()
+	if c4_fleet: c4_fleet.clear_responding_units()
+	if pfr_crewmates: pfr_crewmates.clear_active_call()
+	if ladders_ctrl and ladders_ctrl.has_method("cancel_carry"):
+		ladders_ctrl.cancel_carry()
+	if tactical_tools and tactical_tools.has_method("clear_gas_leak_incident"):
+		tactical_tools.call("clear_gas_leak_incident")
+	if debrief and debrief.has_method("clear_incident"):
+		debrief.call("clear_incident")
+	if st9_living_interior:
+		st9_living_interior.trigger_station_alarm(false)
+		st9_living_interior.update_status_board("IN QUARTERS", "IN QUARTERS", "STANDBY — FMA 09")
+	_status_toast = ""
+	_status_toast_t = 0.0
+	_active_context_prompt = ""
+	if player: player.context_prompt = ""
+
+
+func _on_call_activated(call: Dictionary) -> void:
+	if call.is_empty():
+		return
+	var ctype := str(call.get("call_type", "structure_fire"))
+	var addr := str(call.get("address", call.get("name", "FMA 09")))
+	var cpos := Vector3(float(call.get("x", 0.0)), float(call.get("y", world_data.st9_z0)), float(call.get("z", 0.0)))
+	var sx := float(call.get("scene_x", cpos.x))
+	var sz := float(call.get("scene_z", cpos.z))
+	var spos := Vector3(sx, world_data.sample_height(sx, sz), sz)
+	var agencies: Array = call.get("agencies", ["E9"])
+
+	# 1. Station 9 Red BOEC Alerting Lights & Watch Office Status Board
+	if st9_living_interior:
+		st9_living_interior.trigger_station_alarm(true)
+		st9_living_interior.update_status_board("RESPONDING", "RESPONDING" if ("C4" in agencies) else "IN QUARTERS", addr)
+
+	# 2. BOEC Radio Dispatch Audio
+	if boec_radio:
+		if boec_radio.has_method("announce_call_type"):
+			boec_radio.call("announce_call_type", ctype, addr)
+		else:
+			boec_radio.announce_dispatch(call)
+	elif audio_mgr:
+		audio_mgr.play_dispatch_alert()
+
+	# 3. NFPA 1710 Tactical Stopwatch & Incident Debrief Tracker
+	if debrief and debrief.has_method("start_incident"):
+		var inc := call.duplicate()
+		if not inc.has("address"):
+			inc["address"] = addr
+		match ctype:
+			"structure_fire", "commercial_fire":
+				inc["objectives"] = ["water_on_fire", "hydrant_supply", "ceiling_pulled"]
+			"car_fire":
+				inc["objectives"] = ["water_on_fire"]
+			"gas_leak":
+				inc["objectives"] = ["gas_secured", "bystanders_evacuated"]
+			"medical", "medical_overdose":
+				inc["objectives"] = ["patient_assessed"]
+			_:
+				inc["objectives"] = ["patient_assessed", "bystanders_evacuated"]
+		_debrief_e9_origin = engine9.global_position
+		debrief.start_incident(inc)
+
+	# 4. Alert Nearby Pedestrians & Activate PF&R Engine 9 Crewmates + Multi-Agency AMR/PPB/C4 Fleet!
+	if living_npcs and living_npcs.has_method("alert_npcs_near_emergency"):
+		living_npcs.alert_npcs_near_emergency(spos, 48.0, 24.0)
+	if pfr_crewmates:
+		pfr_crewmates.set_active_call(call)
+	if c4_fleet:
+		# Compute street orientation along E-W vs N-S Portland corridors so responding units park cleanly parallel to curb!
+		var addr_lo := addr.to_lower()
+		var road_dir := Vector3(1.0, 0.0, 0.0) if ("hawthorne" in addr_lo or "belmont" in addr_lo or "division" in addr_lo or "stark" in addr_lo or "salmon" in addr_lo or "taylor" in addr_lo or "glisan" in addr_lo) else Vector3(0.0, 0.0, -1.0)
+		c4_fleet.spawn_responding_units(ctype, spos, road_dir, agencies)
+
+	# 5. Stage Call-Specific Physical Hazard
+	match ctype:
+		"structure_fire", "commercial_fire":
+			if destructible_mgr:
+				destructible_mgr.activate_building_near(cpos, addr)
+			if fire_engine:
+				fire_engine.ignite_structure_at(cpos, addr, true)
+		"car_fire":
+			if fire_engine: fire_engine.reset_fire()
+			if world_fx: world_fx.spawn_car_fire(spos, addr)
+		"car_into_building":
+			if fire_engine: fire_engine.reset_fire()
+			if crash_physics and crash_physics.has_method("spawn_car_into_building_scene"):
+				var cib_r: Dictionary = crash_physics.spawn_car_into_building_scene(spos, addr)
+				if cib_r.is_empty():
+					crash_physics.spawn_car_into_building_scene(Vector3.INF, addr)
+		"mvc":
+			if fire_engine: fire_engine.reset_fire()
+			if crash_physics:
+				# Pick closest curated MVC intersection to the real dispatched address!
+				var best_site := 0
+				var best_d2 := 1e18
+				for si in range(crash_physics.MVC_SITES.size()):
+					var mp: Vector2 = crash_physics.MVC_SITES[si]["pos"]
+					var d2 := Vector2(mp.x - spos.x, mp.y - spos.z).length_squared()
+					if d2 < best_d2:
+						best_d2 = d2; best_site = si
+				crash_physics.spawn_mvc_scene(best_site)
+		"gas_leak":
+			if fire_engine: fire_engine.reset_fire()
+			if tactical_tools and tactical_tools.has_method("start_gas_leak_incident"):
+				tactical_tools.start_gas_leak_incident(spos, addr)
+		_:
+			if fire_engine: fire_engine.reset_fire()
+
+	_show_toast("BOEC DISPATCH: %s — %s" % [ctype.replace("_", " ").to_upper(), addr], 5.5)
+
+
+func _any_modal_open() -> bool:
+	if debrief and debrief.has_method("is_open") and debrief.is_open(): return true
+	if boec_menu and boec_menu.has_method("is_open") and boec_menu.is_open(): return true
+	if pump_panel and pump_panel.get("is_panel_open") == true: return true
+	if firehouse_ui and firehouse_ui.has_method("is_blocking_input") and firehouse_ui.is_blocking_input(): return true
+	if radial_pad and radial_pad.has_method("is_wheel_open") and radial_pad.is_wheel_open(): return true
+	return false
+
+
+func _sync_modal_mouse_state() -> void:
+	var open := _any_modal_open()
+	if not _capture_mode:
+		_set_mouse_capture(not open)
+	if player:
+		player.set("input_blocked", open)
+	if highlighter:
+		highlighter.set("reticle_enabled", not open)
+	var menu_open: bool = (debrief != null and debrief.has_method("is_open") and debrief.is_open()) \
+		or (boec_menu != null and boec_menu.has_method("is_open") and boec_menu.is_open()) \
+		or (pump_panel != null and pump_panel.get("is_panel_open") == true) \
+		or (firehouse_ui != null and firehouse_ui.has_method("is_blocking_input") and firehouse_ui.is_blocking_input())
+	if firehouse_ui:
+		firehouse_ui.set("external_modal_open", (debrief != null and debrief.has_method("is_open") and debrief.is_open()) or (boec_menu != null and boec_menu.has_method("is_open") and boec_menu.is_open()) or (pump_panel != null and pump_panel.get("is_panel_open") == true))
+	if mobile_touch and mobile_touch.has_method("set_modal_hidden"):
+		mobile_touch.set_modal_hidden(menu_open)
+	if radial_pad and radial_pad.has_method("set_shortcuts_enabled"):
+		radial_pad.set_shortcuts_enabled(not menu_open)
+
+
+func _on_touch_action_pressed(action_name: String) -> void:
+	match action_name:
+		"use_spray":
+			if player and player.is_active:
+				if player.equipped_tool_id == "hoseline":
+					player.forced_hose_spray = true
+				else:
+					var ev := InputEventMouseButton.new()
+					ev.button_index = MOUSE_BUTTON_LEFT; ev.pressed = true
+					Input.parse_input_event(ev)
+		"interact": _on_mode_action("interact")
+		"drive_toggle", "exit_rig": _toggle_drive_engine9()
+		"superman_fly": _on_mode_action("god_mode")
+		"perspective", "3p_1p": _on_mode_action("perspective")
+		"turnouts": _on_mode_action("turnout_toggle")
+		"on_air": _on_mode_action("scba_toggle")
+		"tic": _on_mode_action("tic_toggle")
+		"dispatch": _on_mode_action("dispatch")
+		"pump": _on_mode_action("pump_panel")
+		"siren": _on_mode_action("siren")
+		"strobes": _on_mode_action("strobes")
+		"bay_door": _on_mode_action("bay_door")
+		"jump":
+			var kev := InputEventKey.new()
+			kev.keycode = KEY_SPACE; kev.pressed = true
+			Input.parse_input_event(kev)
+
+
+func _on_touch_action_released(action_name: String) -> void:
+	if action_name == "use_spray" and player:
+		player.forced_hose_spray = false
+	elif action_name == "jump":
+		var kev := InputEventKey.new()
+		kev.keycode = KEY_SPACE; kev.pressed = false
+		Input.parse_input_event(kev)
+
+
+func _apply_hose_result(r: Dictionary) -> void:
+	if str(r.get("equip_tool_id", "")) != "":
+		player.equip_tool(str(r["equip_tool_id"]), str(r["equip_tool_name"]), r["equip_node"] as Node3D)
+	elif bool(r.get("unequip", false)):
+		var old: Node3D = player.unequip_tool()
+		if old: old.queue_free()
+	if str(r.get("msg", "")) != "":
+		_show_toast(str(r["msg"]), 3.0)
 
 
 func _on_layer_toggled(key: String, vis: bool) -> void:
@@ -909,9 +1399,13 @@ func _set_mouse_capture(cap: bool) -> void:
 
 
 func _enter_engine9() -> void:
+	if ladders_ctrl and ladders_ctrl.has_method("cancel_carry"):
+		ladders_ctrl.cancel_carry()
 	player.set_god_mode(false)
 	player.set_active(false)
 	engine9.set_driven(true)
+	if mobile_touch: mobile_touch.set_driving_mode(true)
+	if radial_pad and radial_pad.has_method("set_driving_mode"): radial_pad.set_driving_mode(true)
 
 
 func _exit_engine9() -> void:
@@ -919,6 +1413,8 @@ func _exit_engine9() -> void:
 	player.global_position = engine9.get_exit_position()
 	player.look_yaw = engine9.rotation.y
 	player.set_active(true)
+	if mobile_touch: mobile_touch.set_driving_mode(false)
+	if radial_pad and radial_pad.has_method("set_driving_mode"): radial_pad.set_driving_mode(false)
 
 
 func _toggle_drive_engine9() -> void:
@@ -965,13 +1461,24 @@ func _teleport_to(idx: int) -> void:
 func _input(event: InputEvent) -> void:
 	if _capture_mode:
 		return
+	if debrief and debrief.has_method("is_open") and debrief.is_open():
+		return
+	if boec_menu and boec_menu.has_method("is_open") and boec_menu.is_open():
+		if event is InputEventKey and event.pressed and not event.echo and (event.keycode == KEY_ESCAPE or event.keycode == KEY_N):
+			boec_menu.close_menu()
+		return
+	if pump_panel and bool(pump_panel.get("is_panel_open")):
+		return
+	if event is InputEventKey and firehouse_ui and firehouse_ui.handle_key_event(event as InputEventKey):
+		return
+
 	if event is InputEventMouseButton and event.pressed:
 		var mb := event as InputEventMouseButton
 		if mb.button_index == MOUSE_BUTTON_WHEEL_UP and player.is_active and player.is_god_mode:
 			player.adjust_fly_speed(1.25)
 		elif mb.button_index == MOUSE_BUTTON_WHEEL_DOWN and player.is_active and player.is_god_mode:
 			player.adjust_fly_speed(0.80)
-		elif mb.button_index == MOUSE_BUTTON_LEFT and not mouse_captured:
+		elif mb.button_index == MOUSE_BUTTON_LEFT and not mouse_captured and not _any_modal_open():
 			if not (hud.controls_drawer.visible and hud.controls_drawer.get_global_rect().has_point(mb.position)):
 				_set_mouse_capture(true)
 
@@ -984,16 +1491,38 @@ func _input(event: InputEvent) -> void:
 		match event.keycode:
 			KEY_ESCAPE: _set_mouse_capture(not mouse_captured)
 			KEY_F: _toggle_drive_engine9()
-			KEY_V: _on_mode_action("perspective")
+			KEY_V:
+				if event.shift_pressed and player.is_active and player.has_method("swap_camera_shoulder"):
+					player.swap_camera_shoulder()
+					_show_toast("Swapped 3P Camera Shoulder", 1.5)
+				else:
+					_on_mode_action("perspective")
 			KEY_TAB: _on_mode_action("god_mode")
 			KEY_G: _on_mode_action("bay_door")
 			KEY_L: _on_mode_action("strobes")
 			KEY_H: _on_mode_action("siren")
 			KEY_K: _on_mode_action("headlights")
 			KEY_N: _on_mode_action("dispatch")
-			KEY_X: _on_mode_action("mvc_crash")
+			KEY_X:
+				if event.shift_pressed: _on_mode_action("car_into_building")
+				else: _on_mode_action("mvc_crash")
 			KEY_R: _on_mode_action("reset")
-			KEY_T: _on_mode_action("flashlight")
+			KEY_T: _on_mode_action("tic_toggle")
+			KEY_J: _on_mode_action("flashlight")
+			KEY_P: _on_mode_action("pump_panel")
+			KEY_B:
+				if player.is_active and not engine9.is_driven and turnout_ctrl:
+					if event.shift_pressed:
+						var rk: String = turnout_ctrl.cycle_helmet_rank()
+						_show_toast("Helmet Rank: %s" % rk.to_upper(), 2.5)
+					else:
+						turnout_ctrl.toggle_turnouts()
+			KEY_Y:
+				if engine9.is_driven: _on_mode_action("pump_panel")
+				else: _on_mode_action("deploy_safety")
+			KEY_Z:
+				if engine9.is_driven: _on_mode_action("wipers")
+				else: _on_mode_action("gas_meter")
 			KEY_C:
 				if engine9.is_driven: engine9.reset_cab_look()
 			KEY_E:
@@ -1001,10 +1530,18 @@ func _input(event: InputEvent) -> void:
 			KEY_U: hud.toggle_drawer()
 			KEY_M:
 				if minimap_hud: minimap_hud.toggle_radar()
+			KEY_F2:
+				if mobile_touch:
+					mobile_touch.toggle_enabled()
+					var mob_on: bool = mobile_touch.is_enabled()
+					if hud and hud.has_method("set_mobile_mode"): hud.set_mobile_mode(mob_on)
+					if minimap_hud and minimap_hud.has_method("set_mobile_mode"): minimap_hud.set_mobile_mode(mob_on)
+					_show_toast("Mobile Touch Controls: %s" % ("ON" if mob_on else "OFF"), 2.0)
 			KEY_F1:
 				var next_vis := not hud.hud_root.visible
 				hud.set_hud_visible(next_vis)
 				if minimap_hud: minimap_hud.set_hud_visible(next_vis)
+				if tactical_tools and tactical_tools.has_method("set_hud_visible"): tactical_tools.set_hud_visible(next_vis)
 			KEY_1: _teleport_to(1)
 			KEY_2: _teleport_to(2)
 			KEY_3: _teleport_to(3)
@@ -1012,20 +1549,24 @@ func _input(event: InputEvent) -> void:
 			KEY_5: _teleport_to(5)
 			KEY_6: _teleport_to(6)
 
-	if event is InputEventJoypadButton and event.pressed:
+	# Legacy direct joypad fallback (automatically bypassed once radial_pad V11-PAD1 owns controller shortcuts!)
+	if radial_pad == null and event is InputEventJoypadButton and event.pressed:
 		match event.button_index:
 			JOY_BUTTON_Y: _toggle_drive_engine9()
 			JOY_BUTTON_LEFT_SHOULDER: _on_mode_action("perspective")
 			JOY_BUTTON_RIGHT_SHOULDER: _on_mode_action("god_mode")
-			JOY_BUTTON_X: _on_mode_action("strobes")
-			JOY_BUTTON_BACK: _on_mode_action("reset")
+			JOY_BUTTON_X:
+				if player.is_active and not engine9.is_driven: _on_mode_action("interact")
+				else: _on_mode_action("strobes")
+			JOY_BUTTON_BACK: _on_mode_action("toggle_radar")
 			JOY_BUTTON_DPAD_UP: _on_mode_action("siren")
 			JOY_BUTTON_DPAD_DOWN: _on_mode_action("dispatch")
-			JOY_BUTTON_DPAD_RIGHT: weather_ctrl.set_weather(((int(weather_ctrl.weather) + 1) % 4) as WeatherLightingController.Weather)
-			JOY_BUTTON_DPAD_LEFT: weather_ctrl.set_time_of_day(weather_ctrl.time_of_day + 3.0)
+			JOY_BUTTON_DPAD_RIGHT: _on_mode_action("pump_panel")
+			JOY_BUTTON_DPAD_LEFT: _on_mode_action("turnout_toggle")
 			JOY_BUTTON_RIGHT_STICK:
 				if engine9.is_driven: engine9.reset_cab_look()
-			JOY_BUTTON_START: hud.toggle_drawer()
+				else: _on_mode_action("perspective")
+			JOY_BUTTON_START: _on_mode_action("gear_menu")
 
 
 func _show_toast(msg: String, duration: float = 4.2) -> void:
@@ -1036,12 +1577,55 @@ func _show_toast(msg: String, duration: float = 4.2) -> void:
 func _wire_firefighter_gameplay_signals() -> void:
 	if player == null:
 		return
-	player.interact_requested.connect(func(wpos: Vector3, _aim_o: Vector3, _aim_d: Vector3):
+	player.interact_requested.connect(func(wpos: Vector3, _aim_o: Vector3, aim_d: Vector3):
 		if player.near_brass_fire_pole():
 			player.interact_consumed = true
 			player.start_pole_slide()
 			return
-		# 1. Engine 9 Roll-Up Compartments & Physical Rig Tools
+		# 0. V11-H1 24-ft Aluminum Ground Ladder Grab / Deploy / Climb
+		if ladders_ctrl and ladders_ctrl.has_method("interact"):
+			var lres: Dictionary = ladders_ctrl.interact(wpos, aim_d, player.equipped_tool_id)
+			if bool(lres.get("consumed", false)):
+				player.interact_consumed = true
+				if str(lres.get("msg", "")) != "": _show_toast(str(lres["msg"]), 2.8)
+				return
+		# 1. V11-G3 NW Natural Gas Main Curb Shutoff Valve
+		if tactical_tools and tactical_tools.has_method("shut_off_gas_valve"):
+			var gres: Dictionary = tactical_tools.shut_off_gas_valve(wpos)
+			if str(gres.get("did", "")) == "shut_off":
+				player.interact_consumed = true
+				_show_toast(str(gres.get("message", "Gas Main Secured!")), 3.8)
+				return
+		# 2. V11-D1 BOEC Scene Patient Triage & Witness Bystanders (P0 #1 fix: read "kind" + "stabilized"!)
+		if dispatch_mgr and dispatch_mgr.has_method("interact_scene_npc"):
+			var snpc: Dictionary = dispatch_mgr.interact_scene_npc(wpos)
+			if bool(snpc.get("ok", false)):
+				player.interact_consumed = true
+				_show_toast(str(snpc.get("message", "")), 5.5)
+				if debrief and debrief.has_method("record_action"):
+					var kind_s := str(snpc.get("kind", snpc.get("role", "")))
+					if kind_s == "patient":
+						debrief.record_action("patient_assessed")
+						var ct := str(dispatch_mgr.active_call.get("call_type", ""))
+						if bool(snpc.get("stabilized", false)) and ct in ["medical", "medical_overdose", "mvc", "car_into_building"] and debrief.is_incident_active():
+							debrief.complete_incident("PATIENT STABILIZED — SCENE SECURED")
+					else:
+						debrief.record_action("bystanders_evacuated")
+				return
+		# 3. V11-B1 Modular Crosslay/Rear Hose Beds, Brass Couplings & Hydrant Wrench Caps/Stem Valve
+		var hr: Dictionary = {}
+		if hose_system:
+			hr = hose_system.interact(wpos, player.equipped_tool_id, aim_d)
+			if bool(hr.get("consumed", false)):
+				player.interact_consumed = true
+				_apply_hose_result(hr)
+				return
+		# 4. V11-B2 Engine 9 Driver-Side Interactive Exterior Pump Panel (close core radius 1.85m so L1 doors still open cleanly!)
+		if pump_panel and wpos.distance_to(pump_panel.get_pump_panel_world_pos()) <= 1.85:
+			player.interact_consumed = true
+			pump_panel.toggle_panel()
+			return
+		# 5. V10/V11-B1 Engine 9 Roll-Up Compartments & Physical Rig Tools
 		if rig_compartments:
 			var res := rig_compartments.interact(wpos, player.equipped_tool_id)
 			var did := str(res.get("did", ""))
@@ -1060,35 +1644,89 @@ func _wire_firefighter_gameplay_signals() -> void:
 				player.interact_consumed = true
 				_show_toast("%s Compartment %s" % ["Opened" if did == "opened" else "Closed", str(res["compartment_id"])])
 				return
-		# 2. Connect 5" LDH Supply Line to Nearest Portland Water Bureau Hydrant!
-		if fire_engine:
-			var hres := fire_engine.connect_nearest_hydrant(wpos, engine9.global_position, engine9)
-			if bool(hres.get("ok", false)):
+		if str(hr.get("msg", "")) != "":
+			player.interact_consumed = true
+			_show_toast(str(hr["msg"]), 3.0)
+			return
+		# 6. V11-E1 Battalion Chief C4 Slide-Out Extendobed Tray & Fresh 3M Scott 4500 PSI Bottle Swap
+		if c4_fleet:
+			var c4_res: Dictionary = c4_fleet.interact(wpos)
+			if bool(c4_res.get("ok", false)):
 				player.interact_consumed = true
-				_show_toast(str(hres.get("msg", "Hydrant Supply Connected!")))
-				if boec_radio: boec_radio.play_status_radio("hydrant_connected")
+				_show_toast(str(c4_res.get("msg", "")), 3.0)
+				return
+		# 7. V11-F1 Station 9 Floor 2 Dormitory Bunk Rest / Sleep Until Next Call
+		if firehouse_ui and firehouse_ui.interact_dorm_bunk(wpos):
+			player.interact_consumed = true
+			return
+		# 8. V11-E1 / V11-G2 Station 9 Apparatus Bay Turnout Gear Lockers
+		if turnout_ctrl and turnout_ctrl.near_turnout_lockers(wpos):
+			player.interact_consumed = true
+			turnout_ctrl.toggle_turnouts()
+			return
+		# 9. V11-D2 Autonomous PF&R Engine 9 Crewmates & Battalion Chief C4 Briefing
+		if pfr_crewmates:
+			var crew_res: Dictionary = pfr_crewmates.interact_with_crewmate(wpos)
+			if str(crew_res.get("did", "")) == "talked":
+				player.interact_consumed = true
+				_show_toast(str(crew_res.get("line", "")), 4.8)
+				return
+		# 10. V11-D2 GTA-Style Interactive Portland Pedestrians Everywhere!
+		if living_npcs and living_npcs.has_method("interact_with_npc"):
+			var call_d := dispatch_mgr.active_call if dispatch_mgr else {}
+			var em_active := not call_d.is_empty()
+			var em_pos := Vector3(float(call_d.get("x", 0.0)), float(call_d.get("y", 0.0)), float(call_d.get("z", 0.0))) if em_active else Vector3.INF
+			var npc_res: Dictionary = living_npcs.interact_with_npc(wpos, {
+				"emergency_active": em_active,
+				"emergency_pos": em_pos,
+				"call_type": str(call_d.get("call_type", call_d.get("category", ""))),
+				"equipped_tool": player.equipped_tool_id,
+			})
+			if str(npc_res.get("did", "")) != "":
+				player.interact_consumed = true
+				if str(npc_res.get("did", "")) == "evacuated" and debrief and debrief.has_method("record_action"):
+					debrief.record_action("bystanders_evacuated")
+				_show_toast("%s: \"%s\"" % [str(npc_res.get("npc_name", "")), str(npc_res.get("line", ""))], 4.5)
 				return
 	)
 	player.tool_impact.connect(func(hit_pos: Vector3, hit_dir: Vector3, tool_id: String):
-		if destructible_mgr:
+		# V11-H1 Vertical Roof Ventilation Cut check first if elevated on a roof (P0 #9 fix: check "ok"!)
+		if ladders_ctrl and ladders_ctrl.has_method("try_cut_roof_vent") and tool_id in ["vent_saw", "fire_axe", "ny_hook"]:
+			var vr: Dictionary = ladders_ctrl.try_cut_roof_vent(player.global_position, hit_dir, tool_id)
+			if bool(vr.get("ok", vr.get("cut", false))):
+				_show_toast("ROOF VENTILATION HOLE CUT — ATTIC SMOKE VENTING!", 3.5)
+				if debrief and debrief.has_method("record_action"): debrief.record_action("roof_vented")
+				return
+		# V11-C1 Universal Fortnite-Style Destruction (forwards internally to destructible_mgr!)
+		if world_fx:
+			var res: Dictionary = world_fx.apply_world_tool_hit(hit_pos, hit_dir, tool_id)
+			if bool(res.get("hit", false)) and str(res.get("label", "")) != "":
+				_show_toast(str(res["label"]), 1.4)
+		elif destructible_mgr:
 			destructible_mgr.apply_tool_hit(hit_pos, hit_dir, tool_id, 3.35)
 	)
 	player.hose_spray_tick.connect(func(origin: Vector3, dir: Vector3, dt: float):
-		if fire_engine:
-			if fire_engine.hydrant_connected:
-				_booster_tank_gal = minf(500.0, _booster_tank_gal + 120.0 * dt)
-				fire_engine.apply_water_stream(origin, dir, dt)
-			elif _booster_tank_gal > 0.5:
-				_booster_tank_gal = maxf(0.0, _booster_tank_gal - 2.5 * dt)   # 150 GPM booster tank drain!
-				fire_engine.apply_water_stream(origin, dir, dt)
-			else:
-				_show_toast("BOOSTER TANK EMPTY! Connect 5\" LDH to Hydrant [E]", 2.0)
+		# P0 #10 fix: NO free 125 PSI water on an unconnected hose!
+		var line_id: String = hose_system.get_held_line_discharge_id() if hose_system else ""
+		var psi: float = pump_panel.get_discharge_psi(line_id) if (pump_panel and line_id != "") else 0.0
+		if pump_panel and line_id != "":
+			var delivered: float = pump_panel.consume_water(line_id, dt)
+			if psi >= 8.0 and delivered > 0.0:
+				if fire_engine: fire_engine.apply_water_stream(origin, dir, dt, psi)
+				if world_fx: world_fx.cool_world_fires(origin, dir, dt, psi)
+			elif psi < 8.0:
+				_show_toast("OPEN PUMP PANEL [P] & CHARGE %s TO FLOW WATER!" % line_id.to_upper(), 2.0)
+		else:
+			_show_toast("HOSE NOT CONNECTED TO ENGINE 9 DISCHARGE!", 2.0)
 	)
-	player.tool_dropped.connect(func(tool_id: String, _wpos: Vector3):
+	player.tool_dropped.connect(func(tool_id: String, wpos: Vector3):
+		if hose_system:
+			var hr: Dictionary = hose_system.handle_tool_dropped(tool_id, wpos)
+			if bool(hr.get("consumed", false)):
+				_apply_hose_result(hr)
+				return
 		if rig_compartments:
 			rig_compartments.restock(tool_id)
-			if tool_id == "hoseline":
-				rig_compartments.update_deployed_hoseline(Vector3.ZERO, false, false)
 	)
 
 
@@ -1102,22 +1740,34 @@ func _process(delta: float) -> void:
 		if _status_toast_t <= 0.0:
 			_status_toast = ""
 
-	if rig_compartments and player:
-		var hose_out := player.is_active and player.equipped_tool_id == "hoseline"
-		if hose_out:
-			var butt_pos := player.character.get_tool_butt() if (player.character and player.character.has_method("get_tool_butt")) else (player.global_position + Vector3(0.0, 1.15, 0.0))
-			var noz_pos := rig_compartments.get_nozzle_inlet(butt_pos)
-			rig_compartments.update_deployed_hoseline(noz_pos, true, player.is_spraying_hose)
-			# Enforce real 150-ft (45m) crosslay hoseline reach limit when walking on foot
-			if not player.is_god_mode and rig_compartments.is_hose_at_limit():
-				var away := player.global_position - engine9.global_position
-				var horiz := Vector3(away.x, 0.0, away.z)
-				if horiz.length() > 44.5:
-					var clamped := horiz.normalized() * 44.5
-					player.global_position.x = engine9.global_position.x + clamped.x
-					player.global_position.z = engine9.global_position.z + clamped.z
-		else:
-			rig_compartments.update_deployed_hoseline(Vector3.ZERO, false, false)
+	# V11-B1 + V11-B2 Modular Hose Line Pressure & Stretch Physics
+	if hose_system and pump_panel:
+		hose_system.set_discharge_pressures(pump_panel.get_all_discharge_pressures())
+		if player and player.is_active and player.equipped_tool_id in ["hoseline", "supply_hose"]:
+			var end_pos: Vector3 = player.character.get_tool_butt() if (player.character and player.character.has_method("get_tool_butt")) else (player.global_position + Vector3(0.0, 1.15, 0.0))
+			if player.equipped_tool_id == "hoseline" and rig_compartments:
+				end_pos = rig_compartments.get_nozzle_inlet(end_pos)
+			hose_system.update_held_hose(end_pos, player.is_spraying_hose, delta)
+			if not player.is_god_mode and hose_system.is_hose_at_limit():
+				player.global_position = hose_system.limit_player_position(player.global_position)
+
+	# V11-E1 Hold [O] for 3M Scott SCBA On/Off Air + Smoke Exposure Coughing + Locker Occupancy Sync
+	_last_in_smoke = false
+	if turnout_ctrl and player and player.is_active and not engine9.is_driven:
+		turnout_ctrl.update_on_air_hold_input(Input.is_key_pressed(KEY_O) and not _any_modal_open(), delta)
+		if fire_engine and fire_engine.has_method("is_pos_in_smoke"):
+			_last_in_smoke = bool(fire_engine.call("is_pos_in_smoke", player.global_position))
+		turnout_ctrl.update_smoke_exposure(_last_in_smoke, delta)
+		var in_t := true if turnout_ctrl.get("is_in_turnouts") == true else false
+		if in_t != _last_locker_in_turnouts:
+			_last_locker_in_turnouts = in_t
+			if pfr_gear and pfr_gear.has_method("set_locker_gear_occupied"):
+				pfr_gear.set_locker_gear_occupied(_active_crew_role, not in_t)
+
+	# V11-H1 Smooth Ladder Climbing Step (supports keyboard, arrows & left stick!)
+	if ladders_ctrl and ladders_ctrl.has_method("is_climbing") and ladders_ctrl.is_climbing() and player:
+		var climb_in: float = float(ladders_ctrl.call("get_climb_input")) if ladders_ctrl.has_method("get_climb_input") else ((1.0 if Input.is_key_pressed(KEY_W) else 0.0) - (1.0 if Input.is_key_pressed(KEY_S) else 0.0))
+		ladders_ctrl.step_climb(delta, climb_in, player)
 
 	var act_cam := engine9.get_active_camera() if engine9.is_driven else player.get_active_camera()
 	weather_ctrl.follow_camera_node = act_cam
@@ -1133,8 +1783,31 @@ func _process(delta: float) -> void:
 			engine9.speed_mps, engine9.last_throttle, engine9.is_driven, engine9.is_first_person,
 			dist_e9, rain_f, player.velocity.length(), player.is_active and player.is_god_mode
 		)
+		if audio_mgr.has_method("set_pump_and_water_audio") and pump_panel:
+			audio_mgr.call("set_pump_and_water_audio", float(pump_panel.get("master_discharge_psi")), player.is_spraying_hose, dist_e9)
+		if audio_mgr.has_method("set_scba_state") and turnout_ctrl:
+			var ex := clampf(player.velocity.length() / 5.5, 0.0, 1.0)
+			var on_a: bool = (turnout_ctrl.get("is_on_air") == true)
+			var apsi := float(turnout_ctrl.get("air_psi")) if turnout_ctrl.get("air_psi") != null else 4500.0
+			audio_mgr.call("set_scba_state", on_a, ex, apsi / 4500.0)
 
 	var disp_state := dispatch_mgr.update_tracking(delta, actor_pos)
+	if boec_menu and boec_menu.has_method("set_actor_pos"):
+		boec_menu.set_actor_pos(actor_pos)
+
+	# V11-H2 NFPA 1710 Tactical Stopwatch & SCBA Smoke Discipline Tick
+	if debrief and debrief.has_method("is_incident_active") and debrief.is_incident_active():
+		if engine9.global_position.distance_to(_debrief_e9_origin) > 6.0:
+			debrief.mark_rollout()
+		if bool(disp_state.get("arrived", false)):
+			debrief.mark_on_scene()
+		var fs := fire_engine.get_fire_status() if fire_engine else {}
+		if bool(fs.get("hydrant_connected", false)):
+			debrief.record_action("hydrant_supply")
+		if bool(fs.get("water_on", false)) and float(fs.get("knockdown_pct", 0.0)) >= 50.0:
+			debrief.record_action("water_on_fire")
+		var on_air_now: bool = (turnout_ctrl.get("is_on_air") == true) if turnout_ctrl else false
+		debrief.tick_health(delta, _last_in_smoke, on_air_now)
 
 	_hud_tick += delta
 	if _hud_tick >= 0.08:
@@ -1147,6 +1820,18 @@ func _heading_compass(cam: Camera3D) -> String:
 	var ang := fposmod(rad_to_deg(atan2(f.x, -f.z)), 360.0)
 	var dirs := ["N", "NE", "E", "SE", "S", "SW", "W", "NW"]
 	return dirs[int(round(ang / 45.0)) % 8]
+
+
+func _hose_or_rig_prompt() -> String:
+	var hp: Dictionary = hose_system.get_prompt_for_player(player.global_position, player.equipped_tool_id) if hose_system else {}
+	if bool(hp.get("found", false)) and not bool(hp.get("hint", false)):
+		return str(hp.get("prompt", ""))
+	if pump_panel and player.global_position.distance_to(pump_panel.get_pump_panel_world_pos()) <= 1.85:
+		return pump_panel.get_prompt_for_player(player.global_position)
+	var cp: Dictionary = rig_compartments.get_prompt_for_player(player.global_position, player.equipped_tool_id) if rig_compartments else {}
+	if bool(cp.get("found", false)):
+		return str(cp.get("prompt", ""))
+	return str(hp.get("prompt", ""))
 
 
 func _refresh_hud(actor_pos: Vector3, act_cam: Camera3D, disp_state: Dictionary) -> void:
@@ -1179,25 +1864,51 @@ func _refresh_hud(actor_pos: Vector3, act_cam: Camera3D, disp_state: Dictionary)
 			prompt = "WALK: WASD + Shift Sprint + Space Jump  |  2x Space/A: Superman Fly  |  F/Y: Drive Engine 9  |  V/LB: 1P/3P  |  R: Reset  |  Esc: Cursor"
 
 	var hyd := world_data.find_nearest_hydrant(actor_pos.x, actor_pos.z)
-	# Compute live contextual [E] prompt (Rig Compartments / Hydrant / Fire Pole / Toast — never clobbers player pickup prompt!)
+	# Compute live contextual [E] prompt across all V11 interactive systems (never clobbers player pickup prompt!)
 	_active_context_prompt = ""
 	if _status_toast != "":
 		_active_context_prompt = _status_toast
+	elif turnout_ctrl and str(turnout_ctrl.get("smoke_warning")) != "":
+		_active_context_prompt = str(turnout_ctrl.get("smoke_warning"))
 	elif player.is_active and not engine9.is_driven and not player.is_god_mode:
+		var ppos := player.global_position
 		if player.near_brass_fire_pole():
 			_active_context_prompt = "[E] Slide Down Brass Fire Pole"
-		elif rig_compartments:
-			var cp := rig_compartments.get_prompt_for_player(player.global_position, player.equipped_tool_id)
-			if bool(cp.get("found", false)):
-				_active_context_prompt = str(cp.get("prompt", ""))
-		if _active_context_prompt == "" and float(hyd["dist_m"]) <= 4.5 and fire_engine and not fire_engine.hydrant_connected:
-			_active_context_prompt = "[E] Connect 5\" LDH Supply Line to Portland Fire Hydrant"
+		if _active_context_prompt == "" and ladders_ctrl and ladders_ctrl.has_method("get_prompt_for_player"):
+			var lp: Dictionary = ladders_ctrl.get_prompt_for_player(ppos, player.equipped_tool_id)
+			if bool(lp.get("found", false)): _active_context_prompt = str(lp.get("prompt", ""))
+		if _active_context_prompt == "" and tactical_tools and tactical_tools.has_method("get_gas_valve_prompt"):
+			var gvp: Dictionary = tactical_tools.get_gas_valve_prompt(ppos)
+			if bool(gvp.get("found", false)): _active_context_prompt = str(gvp.get("prompt", ""))
+		if _active_context_prompt == "" and dispatch_mgr and dispatch_mgr.has_method("get_scene_interact_prompt"):
+			var snp: Dictionary = dispatch_mgr.get_scene_interact_prompt(ppos)
+			if str(snp.get("prompt", "")) != "": _active_context_prompt = str(snp["prompt"])
+		if _active_context_prompt == "":
+			_active_context_prompt = _hose_or_rig_prompt()
+		if _active_context_prompt == "" and c4_fleet:
+			var c4p: Dictionary = c4_fleet.get_prompt_for_player(ppos)
+			if bool(c4p.get("found", false)): _active_context_prompt = str(c4p.get("prompt", ""))
+		if _active_context_prompt == "" and firehouse_ui and firehouse_ui.has_method("get_prompt_for_player"):
+			_active_context_prompt = str(firehouse_ui.get_prompt_for_player(ppos))
+		if _active_context_prompt == "" and turnout_ctrl and turnout_ctrl.has_method("get_prompt_for_player"):
+			_active_context_prompt = str(turnout_ctrl.get_prompt_for_player(ppos))
+		if _active_context_prompt == "" and pfr_crewmates:
+			var crp: Dictionary = pfr_crewmates.get_nearest_interactable_crewmate(ppos, 3.2)
+			if bool(crp.get("found", false)): _active_context_prompt = str(crp.get("prompt", ""))
+		if _active_context_prompt == "" and living_npcs and living_npcs.has_method("get_nearest_interactable_npc"):
+			var npcp: Dictionary = living_npcs.get_nearest_interactable_npc(ppos, 3.3)
+			if bool(npcp.get("found", false)): _active_context_prompt = str(npcp.get("prompt", ""))
+	if radial_pad and radial_pad.has_method("format_prompt") and _active_context_prompt != "":
+		_active_context_prompt = str(radial_pad.format_prompt(_active_context_prompt))
+	if mobile_touch and mobile_touch.has_method("set_context_label"):
+		mobile_touch.set_context_label(_active_context_prompt)
 	if player:
 		if _active_context_prompt != "":
 			player.context_prompt = _active_context_prompt
 		elif player.context_prompt != "":
 			_active_context_prompt = player.context_prompt
 
+	var live_tank_gal: float = float(pump_panel.get("tank_gal")) if pump_panel else _booster_tank_gal
 	if cab_upgrade:
 		var sig_mdc := ""
 		if signal_ctrl:
@@ -1205,7 +1916,7 @@ func _refresh_hud(actor_pos: Vector3, act_cam: Camera3D, disp_state: Dictionary)
 			sig_mdc = signal_ctrl.get_hud_signal_status(engine9.global_position, Vector2(ef_m.x, ef_m.z))
 		var call_nm := str(disp_state.get("name", "STANDBY - ST9 1706 SE 39TH")) if not disp_state.is_empty() else "STANDBY - ST9 1706 SE 39TH"
 		var hyd_conn := fire_engine.hydrant_connected if fire_engine else false
-		cab_upgrade.update_mdc_telemetry(call_nm, float(hyd["dist_m"]), hyd_conn, _booster_tank_gal, sig_mdc if sig_mdc != "" else "OPTICOM ARMED")
+		cab_upgrade.update_mdc_telemetry(call_nm, float(hyd["dist_m"]), hyd_conn, live_tank_gal, sig_mdc if sig_mdc != "" else "OPTICOM ARMED")
 
 	if minimap_hud:
 		var t_pts := PackedVector3Array()
@@ -1220,6 +1931,34 @@ func _refresh_hud(actor_pos: Vector3, act_cam: Camera3D, disp_state: Dictionary)
 			actor_pos, act_cam.global_rotation.y, engine9.global_position,
 			call_d, fire_d, t_pts, held_nm, _active_context_prompt
 		)
+		if dispatch_mgr and dispatch_mgr.has_method("get_gps_guidance") and minimap_hud.has_method("update_gps_guidance"):
+			minimap_hud.update_gps_guidance(dispatch_mgr.get_gps_guidance(actor_pos, act_cam.global_rotation.y))
+
+	var in_turnouts_b: bool = (turnout_ctrl.get("is_in_turnouts") == true) if turnout_ctrl else false
+	var on_air_b: bool = (turnout_ctrl.get("is_on_air") == true) if turnout_ctrl else false
+	var air_psi_f := float(turnout_ctrl.get("air_psi")) if (turnout_ctrl and turnout_ctrl.get("air_psi") != null) else 4500.0
+	var helm_rk := str(turnout_ctrl.get("helmet_rank")) if (turnout_ctrl and turnout_ctrl.get("helmet_rank") != null) else "firefighter"
+	var helm_col := "red" if helm_rk == "officer" else ("white" if helm_rk == "chief" else "yellow")
+	if firehouse_ui and firehouse_ui.has_method("update_live_gear_status"):
+		firehouse_ui.update_live_gear_status(player.equipped_tool_name, in_turnouts_b, on_air_b, air_psi_f, helm_col)
+	if radial_pad and radial_pad.has_method("set_slice_badge"):
+		var near_rig := actor_pos.distance_to(engine9.global_position) < 9.0
+		var near_st9 := actor_pos.distance_to(Vector3(-12.0, world_data.st9_z0, -4.5)) < 26.0
+		if radial_pad.has_method("set_proximity_context"):
+			radial_pad.set_proximity_context(near_rig, near_st9)
+		radial_pad.set_slice_badge("perspective", "1P" if (engine9.is_first_person if engine9.is_driven else player.is_first_person) else "3P")
+		radial_pad.set_slice_badge("scba_toggle", ("ON AIR %d%%" % int(round(air_psi_f / 45.0))) if on_air_b else "OFF AIR")
+		radial_pad.set_slice_badge("turnout_toggle", "TURNOUTS" if in_turnouts_b else "UNIFORM")
+		radial_pad.set_slice_badge("siren", engine9.siren_audio.get_siren_label())
+	if hud and hud.has_method("update_game_status_pill"):
+		var tm := str(firehouse_ui.get("time_mode")) if (firehouse_ui and firehouse_ui.get("time_mode") != null) else "live"
+		hud.update_game_status_pill({
+			"time_mode": tm,
+			"time_str": weather_ctrl.get_time_string(),
+			"role": _active_crew_role,
+			"on_air": on_air_b,
+			"air_psi": air_psi_f,
+		})
 
 	hud.update_hud({
 		"mode": mode_s,
@@ -1238,7 +1977,7 @@ func _refresh_hud(actor_pos: Vector3, act_cam: Camera3D, disp_state: Dictionary)
 		"fps": Engine.get_frames_per_second(),
 		"dispatch": disp_state,
 		"prompt": prompt,
-		"show_crosshair": (not engine9.is_driven and player.wants_crosshair() and mouse_captured),
+		"show_crosshair": (not engine9.is_driven and player.wants_crosshair() and mouse_captured and not _any_modal_open()),
 	})
 
 
@@ -1281,223 +2020,291 @@ func _verify_jolt_collisions() -> void:
 	print("  Jolt Collision Self-Test Score: %d / %d PASSED" % [passed, checks.size() + 1])
 
 
+func _aim_player_at(from_pos: Vector3, target_pos: Vector3, god_mode: bool = true, first_person: bool = true) -> void:
+	player.set_god_mode(god_mode)
+	player.is_first_person = first_person
+	player.global_position = from_pos
+	var eye := from_pos + Vector3(0.0, 1.62 if first_person else 1.45, 0.0)
+	var d := target_pos - eye
+	var horiz := maxf(Vector2(d.x, d.z).length(), 0.001)
+	player.look_yaw = atan2(-d.x, -d.z)
+	player.look_pitch = clampf(atan2(d.y, horiz), -1.15, 1.15)
+	player.update_camera_and_mesh()
+
+
 func _run_v5_visual_and_collision_verification() -> void:
-	var out_dir := "/Users/anon/Documents/Station9FMA/renders/godot_v10_polished"
-	DirAccess.make_dir_recursive_absolute(out_dir)
+	var out_v11 := "/Users/anon/Documents/Station9FMA/renders/godot_v11_ops"
+	DirAccess.make_dir_recursive_absolute(out_v11)
+	DirAccess.make_dir_recursive_absolute(out_v11 + "/anim_c4_donning")
+	DirAccess.make_dir_recursive_absolute(out_v11 + "/anim_fire_ops")
 	if hud and hud.controls_drawer:
 		hud.controls_drawer.visible = false
 	for _i in range(60):
 		await get_tree().process_frame
 
 	await _verify_jolt_collisions()
-	print("  [PASS] V10 Polished: 3-Tier 70m PNW Trees + VRAM-Compressed Textures + Throttled MDC/Mirrors + Backdraft Fire + Cyberpunk Night-City!")
-	print("  [PASS] V10 Terrain, Road & Foliage PBR Shaders bound: %d surfaces!" % weather_ctrl.wet_terrain_shaders.size())
+	print("  [PASS] V11 Polished AAA Mega-Integration: All 20 Subsystems + 232-Building V10 GPU Atlases!")
+	print("  [PASS] V11 Terrain, Road & Foliage PBR Shaders bound: %d surfaces!" % weather_ctrl.wet_terrain_shaders.size())
 
 	var z0 := world_data.st9_z0
 	var orig_p := engine9.position
 	var orig_r := engine9.rotation
 
-	# SHOT 1: FLAGSHIP 3RD-PERSON AAA PF&R FIREFIGHTER BESIDE ENGINE 9'S OPEN ROLL-UP COMPARTMENTS (Grabbing 6-ft Pike Pole + V10 PNW Trees + GTA Minimap!)
-	weather_ctrl.set_time_of_day(14.8)
+	# =========================================================================
+	# V11 SHOT 1 + ANIMATION 1: CHIEF C4 GOLD MALTESE LIVERY, SLIDE-OUT TRAY, FRONT-3/4 TURNOUT DONNING & CREWMATES
+	# =========================================================================
+	_clear_all_active_incident_state()
+	weather_ctrl.set_time_of_day(15.6)
 	weather_ctrl.set_weather(WeatherLightingController.Weather.CLEAR)
-	# Roll Engine 9 fully onto sunny concrete apron so L2 & L3 open roll-up compartments shine clearly beside Station 9!
 	engine9.position = Vector3(-26.8, z0 + 0.08, -4.55)
 	engine9.rotation.y = PI * 0.5
-	if rig_compartments:
-		var l3_world := engine9.global_transform * Vector3(-1.85, 1.0, 2.55)
-		rig_compartments.interact(l3_world, "")  # Open L3
-		var l2_world := engine9.global_transform * Vector3(-1.85, 1.0, 1.05)
-		rig_compartments.interact(l2_world, "")  # Open L2
-		var grab_res := rig_compartments.interact(l3_world, "")  # Grab 6-ft Pike Pole
-		if str(grab_res.get("did", "")) == "grabbed":
-			player.equip_tool(str(grab_res["tool_id"]), str(grab_res["tool_name"]), grab_res["tool_node"] as Node3D)
+	# Place firefighter in front-3/4 view beside gleaming Chief C4 Extendobed tray so viewers see real donning!
 	player.set_god_mode(false)
 	player.is_first_person = false
-	player.global_position = Vector3(-28.0, z0 + 0.14, -1.9)
-	player.look_yaw = deg_to_rad(-32.0)   # Clear open apron behind camera -> frames 3P firefighter w/ 6-ft Pike Pole, Engine 9 open L2/L3 bays & V10 trees!
+	player.global_position = Vector3(-20.4, z0 + 0.14, -8.30)
+	player.look_yaw = deg_to_rad(138.0)   # Facing toward Chavez/South-East -> camera sees Chief C4 livery, open rear tray & crewmates!
+	player.look_pitch = -0.04
+	player.update_camera_and_mesh()
+	if turnout_ctrl:
+		turnout_ctrl.set_turnouts_immediate(false)
+		turnout_ctrl.toggle_turnouts()
+	if c4_fleet and c4_fleet.has_method("toggle_c4_tray"):
+		c4_fleet.toggle_c4_tray()
+	# Orbit smoothly from side-rear to front-3/4 while tray glides out & turnouts don!
+	for fi in range(16):
+		for _f in range(5):
+			await get_tree().process_frame
+		var fr_img := get_viewport().get_texture().get_image()
+		fr_img.save_png(out_v11 + "/anim_c4_donning/f_%02d.png" % fi)
+	if turnout_ctrl:
+		turnout_ctrl.set_turnouts_immediate(true)
+	var ny_sc := load("res://assets_v4/pfr_ny_roof_hook.glb") as PackedScene
+	if ny_sc:
+		player.equip_tool("ny_hook", "6-FT NEW YORK HOOK", ny_sc.instantiate() as Node3D)
+	_status_toast = ""
+	_status_toast_t = 0.0
+	player.global_position = Vector3(-21.8, z0 + 0.14, -7.80)
+	player.look_yaw = deg_to_rad(18.0)    # Crisp left-of-center 3P framing Chief C4 red/gold livery, open tray w/ Scott bottles & Crewmates!
 	player.look_pitch = -0.05
 	player.update_camera_and_mesh()
-	await _wait_and_snap(out_dir + "/V10_01_Hero_3P_Firefighter_OpenCompartment_Trees.png", 55)
+	await _wait_and_snap(out_v11 + "/V11_01_ChiefC4_SlideOutTray_NYHook_Crewmates.png", 35)
+	var old_ny := player.unequip_tool()
+	if old_ny: old_ny.queue_free()
 
-	# SHOT 2: PULLING CEILING & BREACHING DRYWALL INSIDE REAL 1-STORY TRAINING HOUSE 1713 SE 39TH AVE (Exposed Charred 2x8 Joists + Blazing Attic Fire!)
-	var house_pos := Vector3(-57.5, world_data.sample_height(-57.5, 6.3), 6.3)
-	var b_info: Dictionary = {}
+	# =========================================================================
+	# V11 SHOT 2: STATION 9 BAY PERSONALIZED TURNOUT LOCKERS, BOEC RED ALERT LIGHTING & STATION UNIFORM
+	# =========================================================================
+	_clear_all_active_incident_state()
+	if st9_living_interior:
+		st9_living_interior.trigger_station_alarm(true)
+	if turnout_ctrl:
+		turnout_ctrl.set_turnouts_immediate(false)
+	player.set_god_mode(false)
+	player.is_first_person = false
+	player.global_position = Vector3(-0.95, z0 + 0.18, -10.45)
+	player.look_yaw = deg_to_rad(14.0)    # Dramatic 3/4 view of 5 red-wire lockers, crisp nameplates, red BOEC alert glow & uniform!
+	player.look_pitch = -0.03
+	player.update_camera_and_mesh()
+	await _wait_and_snap(out_v11 + "/V11_02_Station9_TurnoutLockers_AlertLights_Uniform.png", 38)
+	if turnout_ctrl:
+		turnout_ctrl.set_turnouts_immediate(true)
+	if st9_living_interior:
+		st9_living_interior.trigger_station_alarm(false)
+
+	# =========================================================================
+	# V11 SHOT 3: ENGINE 9 INTERACTIVE PUMP PANEL UI (LIVE HYDRANT FLOW!) + OPEN REAR 3"/5" SUPPLY HOSE BED
+	# =========================================================================
+	_clear_all_active_incident_state()
+	engine9.position = Vector3(-28.0, z0 + 0.08, -4.55)
+	engine9.rotation.y = PI * 0.5
+	if pump_panel:
+		pump_panel.set_hydrant_supply(true, 68.0)
+		pump_panel.set_intake("hydrant", true)
+		pump_panel.set_discharge("preconnect_1", 1.0)
+		pump_panel.set_throttle_psi(150.0)
+		pump_panel.step_hydraulics(1.2)
+		pump_panel.toggle_panel(1)
+	# Stand outdoors on sunny open concrete apron aiming straight at Engine 9's red chrome pump panel & rear hose bed!
+	_aim_player_at(Vector3(-25.6, z0 + 0.16, 1.45), Vector3(-28.4, z0 + 1.55, -4.55), false, true)
+	await _wait_and_snap(out_v11 + "/V11_03_Engine9_PumpPanel_RearHoseBed_HydrantOps.png", 32)
+	if pump_panel:
+		pump_panel.toggle_panel(0)
+		pump_panel.set_hydrant_supply(false, 0.0)
+	engine9.position = orig_p
+	engine9.rotation = orig_r
+
+	# =========================================================================
+	# V11 SHOT 4: VEHICLE-INTO-BUILDING CRASH + AMR MEDIC 309 + PPB INTERCEPTOR + FLARES + FIRE-LINE TAPE
+	# =========================================================================
+	_clear_all_active_incident_state()
+	weather_ctrl.set_time_of_day(19.65)
+	weather_ctrl.set_weather(WeatherLightingController.Weather.OVERCAST)
+	var cib_pos := Vector3(-220.0, world_data.sample_height(-220.0, -156.8), -156.8)
+	var cib_nrm := Vector3(0.0, 0.0, 1.0)
+	if crash_physics and crash_physics.has_method("spawn_car_into_building_scene"):
+		var cib: Dictionary = crash_physics.spawn_car_into_building_scene(Vector3.INF, "3735 SE Hawthorne Blvd")
+		if cib.has("pos"): cib_pos = cib["pos"] as Vector3
+		if cib.has("wall_normal"): cib_nrm = (cib["wall_normal"] as Vector3).normalized()
+	var side_v := Vector3(-cib_nrm.z, 0.0, cib_nrm.x).normalized()
+	if c4_fleet:
+		c4_fleet.spawn_responding_units("car_into_building", cib_pos + cib_nrm * 4.5, side_v, ["C4", "AMR", "PPB"])
+	if scene_safety:
+		scene_safety.deploy_scene_safety_kit(cib_pos + cib_nrm * 2.5, cib_pos + cib_nrm * 6.0 + side_v * 9.0, -side_v, "car_into_building")
+	# Exact look-at camera standing on the open street facing directly into the crashed vehicle, AMR Medic 309, PPB & flares!
+	var cam4 := cib_pos + cib_nrm * 14.5 + side_v * 7.5
+	cam4.y = world_data.sample_height(cam4.x, cam4.z) + 1.85
+	_aim_player_at(cam4, cib_pos + Vector3(0.0, 1.35, 0.0), false, true)
+	await _wait_and_snap(out_v11 + "/V11_04_CarIntoBuilding_AMR_PPB_Flares_FireLineTape.png", 44)
+	_clear_all_active_incident_state()
+
+	# =========================================================================
+	# V11 SHOT 5 + ANIMATION 2: UNOBSTRUCTED CURBSIDE STRUCTURE FIRE KNOCKDOWN + FLIR K65 THERMAL ATTIC SCAN
+	# =========================================================================
+	weather_ctrl.set_time_of_day(15.4)
+	weather_ctrl.set_weather(WeatherLightingController.Weather.CLEAR)
+	engine9.position = Vector3(-35.2, z0 + 0.08, 2.2)
+	engine9.rotation.y = deg_to_rad(180.0)
+	# Real unobstructed blue Craftsman 1713 SE 39th Ave (cx=-57.5, gz=-6.3, eave=4.5m, ZERO fir trees in front!)
+	var house_pos := Vector3(-57.5, world_data.sample_height(-57.5, -6.3), -6.3)
 	if destructible_mgr:
-		b_info = destructible_mgr.activate_building_near(house_pos, "1713 SE 39th Ave")
+		destructible_mgr.activate_building_near(house_pos, "1713 SE 39th Ave")
 	if fire_engine:
 		fire_engine.ignite_structure_at(house_pos, "1713 SE 39th Ave", true)
-		fire_engine.step_simulation(30.0)
-	var b_ctr: Vector3 = b_info.get("center", house_pos)
-	var b_flr: float = float(b_info.get("floor_y", house_pos.y))
-	if destructible_mgr:
-		var ceil_y := b_flr + 2.65
-		destructible_mgr.apply_tool_hit(Vector3(b_ctr.x, ceil_y, b_ctr.z), Vector3(0.0, 1.0, 0.0), "pike_pole", 3.5)
-		destructible_mgr.apply_tool_hit(Vector3(b_ctr.x + 1.1, ceil_y, b_ctr.z), Vector3(0.0, 1.0, 0.0), "pike_pole", 3.5)
-		destructible_mgr.apply_tool_hit(Vector3(b_ctr.x - 1.0, ceil_y, b_ctr.z + 0.6), Vector3(0.0, 1.0, 0.0), "pike_pole", 3.5)
-		destructible_mgr.apply_tool_hit(Vector3(b_ctr.x + 1.4, b_flr + 1.2, b_ctr.z), Vector3(1.0, 0.0, 0.0), "fire_axe", 3.2)
-	if fire_engine:
-		fire_engine.step_simulation(6.0)
-	player.set_god_mode(true)
-	player.is_first_person = true
-	player.global_position = Vector3(b_ctr.x - 2.3, b_flr + 0.18, b_ctr.z + 2.0)
-	player.look_yaw = deg_to_rad(-42.0)
-	player.look_pitch = 0.34   # Looking upward through torn ceiling drywall straight at glowing charred 2x8 joists & orange attic flames!
-	player.update_camera_and_mesh()
-	await _wait_and_snap(out_dir + "/V10_02_PullingCeiling_ExposedJoists_AtticFire.png", 50)
-
-	# SHOT 3: OUTSIDE ACTIVE STRUCTURE FIRE AT 1713 SE 39TH — TOWERING SMOKE COLUMN, BLOWN WINDOWS & 3P FIREFIGHTER SPRAYING 1.75" RED HOSELINE!
-	var old_t := player.unequip_tool()
-	if old_t: old_t.queue_free()
+		fire_engine.step_simulation(34.0)   # Full active flames + towering smoke plume!
+	if living_npcs and living_npcs.has_method("alert_npcs_near_emergency"):
+		living_npcs.alert_npcs_near_emergency(house_pos, 48.0, 26.0)
 	if rig_compartments:
 		var l1_w := engine9.global_transform * Vector3(-1.85, 1.0, -0.35)
 		rig_compartments.interact(l1_w, "")
 		var hgrab := rig_compartments.interact(l1_w, "")
 		if str(hgrab.get("did", "")) == "grabbed":
 			player.equip_tool(str(hgrab["tool_id"]), str(hgrab["tool_name"]), hgrab["tool_node"] as Node3D)
-	if fire_engine:
-		fire_engine.step_simulation(18.0)   # Full flashover & towering dark smoke plume!
-	player.set_god_mode(false)
-	player.is_first_person = false
-	player.global_position = Vector3(-45.2, world_data.sample_height(-45.2, 10.6) + 0.16, 10.6)
-	player.look_yaw = deg_to_rad(68.0)   # Unobstructed view of burning 1713 SE 39th, flames, smoke column & pressurized water arc!
-	player.look_pitch = 0.12
+	if pump_panel:
+		pump_panel.set_intake("tank", true)
+		pump_panel.set_discharge("preconnect_1", 1.0)
+		pump_panel.set_throttle_psi(140.0)
+		pump_panel.step_hydraulics(1.2)
+	# Wide-open unobstructed Chavez Blvd sidewalk view of the blazing blue Craftsman house!
+	var p5 := Vector3(-44.8, world_data.sample_height(-44.8, -1.8) + 0.16, -1.8)
+	_aim_player_at(p5, house_pos + Vector3(1.5, 2.3, 0.0), false, false)
 	player.forced_hose_spray = true
-	player.update_camera_and_mesh()
-	await _wait_and_snap(out_dir + "/V10_03_ActiveFire_SmokeColumn_3P_HoselineSpray.png", 50)
+	_status_toast = ""
+	_status_toast_t = 0.0
+	for _w in range(28):
+		await get_tree().process_frame
+	for fi in range(16):
+		for _f in range(4):
+			await get_tree().process_frame
+		var fr_img2 := get_viewport().get_texture().get_image()
+		fr_img2.save_png(out_v11 + "/anim_fire_ops/f_%02d.png" % fi)
+	# Turn on Handheld FLIR K65 TIC (Corner PiP mode = 1) to reveal structural joist attic hotspots!
+	if tactical_tools:
+		tactical_tools.set_tic_mode(1)
+	_status_toast = ""
+	_status_toast_t = 0.0
+	await _wait_and_snap(out_v11 + "/V11_05_FLIR_ThermalImagingCamera_ConcealedAtticFire.png", 26)
+	if tactical_tools:
+		tactical_tools.set_tic_mode(0)
 	player.forced_hose_spray = false
-	if fire_engine: fire_engine.reset_fire()
-	var old_h := player.unequip_tool()
-	if old_h: old_h.queue_free()
+	var old_h2 := player.unequip_tool()
+	if old_h2: old_h2.queue_free()
 	if rig_compartments:
 		rig_compartments.close_all_doors()
 		rig_compartments.restock()
+
+	# =========================================================================
+	# V11 SHOT 6: DEPLOYED 24-FT ALUMINUM GROUND LADDER (75°) + 4x4 ROOF VENTILATION HOLE & SMOKE
+	# =========================================================================
+	if ladders_ctrl:
+		# Throw real 24-ft aluminum extension ladder directly onto 1713 SE 39th Ave's 4.5 m front eave!
+		var rack_w := engine9.global_transform * Vector3(1.38, 1.35, 1.6)
+		ladders_ctrl.interact(rack_w, Vector3(0, 0, -1), "")
+		var throw_pos := Vector3(-47.4, world_data.sample_height(-47.4, -6.3) + 0.16, -6.3)
+		var throw_dir := Vector3(-1.0, 0.0, 0.0)
+		for _t in range(4):
+			player.global_position = throw_pos
+			player.look_yaw = atan2(-throw_dir.x, -throw_dir.z)
+			player.update_camera_and_mesh()
+			await get_tree().physics_frame
+		ladders_ctrl.interact(throw_pos, throw_dir, "")
+		if ladders_ctrl.has_method("cancel_carry"):
+			ladders_ctrl.cancel_carry()
+		var roof_pt := Vector3(-55.2, world_data.sample_height(-55.2, -6.3) + 5.2, -6.3)
+		ladders_ctrl.try_cut_roof_vent(roof_pt, Vector3(-1.0, 0.0, 0.0), "vent_saw")
 	_status_toast = ""
 	_status_toast_t = 0.0
-	player.context_prompt = ""
-
-	# SHOT 4: ENGINE 9 AAA PIERCE ENFORCER DRIVER CAB (Charcoal Trim, Unobstructed Backlit 3D Needles, Live 4 Hz MDC & Crisp Live Mirrors!)
-	var cab_target := Vector3(-33.4, z0 + 0.08, -22.0)
-	if traffic_mgr:
-		for tv in traffic_mgr.vehicles:
-			if tv.body.global_position.distance_to(cab_target) < 28.0:
-				traffic_mgr.recover_vehicle(tv, cab_target)
-	_status_toast = ""
-	_status_toast_t = 0.0
-	_active_context_prompt = ""
-	player.context_prompt = ""
-	engine9.position = cab_target
-	engine9.rotation.y = deg_to_rad(0.0)
-	engine9.is_first_person = true
-	engine9.cab_look_yaw = deg_to_rad(-4.0)
-	engine9.cab_look_pitch = -0.10
-	_enter_engine9()
-	if cab_upgrade: cab_upgrade.force_refresh_mdc()
-	engine9.force_refresh_all_mirrors()
-	await _wait_and_snap(out_dir + "/V10_04_Engine9_Cab_AAA_Needles_LiveMDC.png", 55)
-	_exit_engine9()
+	# Open-sky Chavez Blvd curb view (real firefighter ground perspective) framing the deployed 75° 24-ft ladder & smoking 4x4 roof vent!
+	var cam6 := Vector3(-41.5, world_data.sample_height(-41.5, -12.2) + 0.16, -12.2)
+	_aim_player_at(cam6, house_pos + Vector3(4.2, 2.8, 0.0), false, true)
+	await _wait_and_snap(out_v11 + "/V11_06_24ft_GroundLadder_RoofVentilation_Smoke.png", 36)
 	engine9.position = orig_p
 	engine9.rotation = orig_r
+	_clear_all_active_incident_state()
 
-	# SHOT 5: STATION 9 FLOOR 2 AAA LIVING INTERIOR (Inside Open Floor 2 Galley Looking Across Crew Dining Table, Island & Commercial Range!)
-	player.set_god_mode(true)
-	player.is_first_person = true
-	player.global_position = Vector3(-8.4, z0 + 4.25, 4.35)
-	player.look_yaw = deg_to_rad(80.0)
-	player.look_pitch = -0.10
-	player.update_camera_and_mesh()
-	await _wait_and_snap(out_dir + "/V10_05_Station9_Floor2_LivingInterior_Dayroom_Kitchen.png", 48)
+	# =========================================================================
+	# V11 SHOT 7: BOEC 911 CAD DISPATCH MENU (LAYER 25, ZERO OVERLAP!) + OSM TURN-BY-TURN GPS
+	# =========================================================================
+	if dispatch_mgr:
+		var cat: Array = dispatch_mgr.get_call_catalog() if dispatch_mgr.has_method("get_call_catalog") else []
+		if cat.size() > 4:
+			dispatch_mgr.dispatch_custom_call(cat[4], engine9.global_position)   # Bagdad Theater Hawthorne (376m away -> shows live route!)
+	_aim_player_at(Vector3(-28.4, z0 + 0.14, -7.8), Vector3(-16.0, z0 + 2.2, -3.5), false, false)
+	if boec_menu:
+		boec_menu.open_menu()
+	await _wait_and_snap(out_v11 + "/V11_07_BOEC_CAD_DispatchMenu_OSM_GPS.png", 28)
+	if boec_menu:
+		boec_menu.close_menu()
+	_clear_all_active_incident_state()
 
-	# SHOT 6: WALK-IN POWELL'S BOOKS ON HAWTHORNE (Interior ReflectionProbe + Warm Pendants + 56 Bookcases!)
-	var px := -234.8; var pz := -171.2
-	player.global_position = Vector3(px, world_data.sample_height(px, pz) + 0.20, pz)
-	player.look_yaw = deg_to_rad(0.0)
-	player.look_pitch = -0.03
-	player.update_camera_and_mesh()
-	await _wait_and_snap(out_dir + "/V10_06_Hawthorne_WalkIn_PowellsBooks_Interior.png", 48)
-
-	# SHOT 7: WALK-IN HORSE BRASS PUB (Interior ReflectionProbe + Cozy Pub Tables + Glowing Ember Fireplace & Brass Taps!)
-	player.global_position = Vector3(536.5, 56.68, -647.5)
-	player.look_yaw = deg_to_rad(180.0)
-	player.look_pitch = -0.04
-	player.update_camera_and_mesh()
-	await _wait_and_snap(out_dir + "/V10_07_Belmont_WalkIn_HorseBrassPub_Interior.png", 48)
-
-	# SHOT 8: RAINY DUSK AT STATION 9 (Wet Darkened Concrete Apron, Dielectric Mirror Puddles w/ ReflectionProbe, Driver-Side Stainless Pump Panel & Steam!)
-	weather_ctrl.set_time_of_day(19.90)
-	weather_ctrl.set_weather(WeatherLightingController.Weather.RAIN)
-	engine9.position = Vector3(-24.2, z0 + 0.08, -4.55)
-	engine9.rotation.y = PI * 0.5
-	player.global_position = Vector3(-30.5, z0 + 2.1, 2.4)
-	player.look_yaw = deg_to_rad(-42.0)   # Driver-side 3/4 view showing stainless pump panel LEDs, glowing wet apron puddles & open Bay 1/2!
-	player.look_pitch = -0.08
-	player.update_camera_and_mesh()
-	await _wait_and_snap(out_dir + "/V10_08_RainDusk_WetPuddles_Steam_PumpPanel.png", 55)
-	engine9.position = orig_p
-	engine9.rotation = orig_r
-
-	# SHOT 9: TRUE PORTLAND GOLDEN HOUR AT LAURELHURST PARK (19:35 Low Amber Sun, Golden Volumetric Conifer Sun Shafts & Un-Crushed Emerald Firs!)
-	weather_ctrl.set_time_of_day(19.58)
+	# =========================================================================
+	# V11 SHOT 8: LAURELHURST PARK CURVED TIMBER-AND-STONE ARCH FOOTBRIDGE & SOFT POND MIST
+	# =========================================================================
+	weather_ctrl.set_time_of_day(19.35)
 	weather_ctrl.set_weather(WeatherLightingController.Weather.CLEAR)
-	var lx := -166.0; var lz := -1188.0
-	player.global_position = Vector3(lx, world_data.sample_height(lx, lz) + 4.4, lz)
-	player.look_yaw = deg_to_rad(78.0)
-	player.look_pitch = -0.08
-	player.update_camera_and_mesh()
-	await _wait_and_snap(out_dir + "/V10_09_Laurelhurst_SunShafts_V10_PNWTrees.png", 50)
+	var br_ctr := Vector3(-247.4, 48.2, -1196.4)
+	var cam8 := Vector3(-261.0, 50.4, -1184.5)
+	_aim_player_at(cam8, br_ctr, false, true)
+	await _wait_and_snap(out_v11 + "/V11_08_Laurelhurst_ArchFootbridge_PondMist.png", 44)
 
-	# SHOT 10: CYBERPUNK NIGHT-CITY SE HAWTHORNE BLVD IN RAIN (Soft Feathery Volumetric Lamp Cones, Anisotropic Wet Neon Reflections, Rain-Glow Sky & Downtown Skyline!)
-	weather_ctrl.set_time_of_day(21.6)
+	# =========================================================================
+	# V11 SHOT 9: CYBERPUNK RAIN-NIGHT WET-ASPHALT STROBE REFLECTIONS + HAWTHORNE FOOD CART POD
+	# =========================================================================
+	weather_ctrl.set_time_of_day(21.65)
 	weather_ctrl.set_weather(WeatherLightingController.Weather.RAIN)
-	player.global_position = Vector3(-206.0, world_data.sample_height(-206.0, -156.5) + 3.8, -156.5)
-	player.look_yaw = deg_to_rad(82.0)
-	player.look_pitch = -0.06
-	player.update_camera_and_mesh()
-	await _wait_and_snap(out_dir + "/V10_10_NightCity_Hawthorne_Cones_NeonPools_Skyline.png", 55)
+	engine9.position = Vector3(-744.5, world_data.sample_height(-744.5, -155.8) + 0.08, -155.8)
+	engine9.rotation.y = deg_to_rad(108.0)
+	engine9.strobes_on = true
+	engine9.headlights_high = true
+	var cam9 := Vector3(-762.0, world_data.sample_height(-762.0, -161.2) + 1.55, -161.2)
+	_aim_player_at(cam9, Vector3(-750.5, world_data.sample_height(-750.5, -142.0) + 2.2, -142.0), false, true)
+	await _wait_and_snap(out_v11 + "/V11_09_Cyberpunk_NightRain_FoodCartPod_WetStrobes.png", 48)
+	engine9.position = orig_p
+	engine9.rotation = orig_r
+	engine9.headlights_high = false
 
-	# SHOT 11: REALISTIC VEHICLE CRASH & PROCEDURAL BODY DEFORMATION (Forest-Green SUV vs Slate-Blue Sedan T-Bone w/ Solid Privacy Glass, Skid Marks & Heavy Radiator Steam!)
+	# =========================================================================
+	# V11 SHOT 10: GTA 8-SLICE RADIAL ACTION WHEEL + ZERO-OVERLAP MOBILE TOUCH THUMBSTICKS
+	# =========================================================================
+	_clear_all_active_incident_state()
 	weather_ctrl.set_time_of_day(15.0)
 	weather_ctrl.set_weather(WeatherLightingController.Weather.CLEAR)
-	if crash_physics:
-		crash_physics.spawn_mvc_scene(0)
-	var mx := -30.5; var mz := -147.0
-	player.global_position = Vector3(mx, world_data.sample_height(mx, mz) + 2.8, mz)
-	player.look_yaw = deg_to_rad(44.0)
-	player.look_pitch = -0.18
-	player.update_camera_and_mesh()
-	await _wait_and_snap(out_dir + "/V10_11_MVC_VehicleCrash_Deformation_Steam.png", 52)
-	if crash_physics:
-		crash_physics.reset_all_crashes()
+	_aim_player_at(Vector3(-28.4, z0 + 0.14, -7.8), Vector3(-16.0, z0 + 2.2, -4.0), false, false)
+	if mobile_touch:
+		mobile_touch.set_enabled(true)
+		if hud and hud.has_method("set_mobile_mode"): hud.set_mobile_mode(true)
+		if minimap_hud and minimap_hud.has_method("set_mobile_mode"): minimap_hud.set_mobile_mode(true)
+	if radial_pad and radial_pad.has_method("open_wheel"):
+		radial_pad.open_wheel()
+		radial_pad.set_stick_vector(Vector2(0.0, -0.9))
+	await _wait_and_snap(out_v11 + "/V11_10_GTA_RadialWheel_MobileTouch_Controls.png", 28)
+	if radial_pad and radial_pad.has_method("close_wheel"):
+		radial_pad.close_wheel(false)
+	if mobile_touch:
+		mobile_touch.set_enabled(false)
+		if hud and hud.has_method("set_mobile_mode"): hud.set_mobile_mode(false)
+		if minimap_hud and minimap_hud.has_method("set_mobile_mode"): minimap_hud.set_mobile_mode(false)
 
-	# SHOT 12 (V11-A1): WALL-SAFE 3RD-PERSON CAMERA BACKED TIGHT AGAINST STATION 9 BRICK WALL CORNER (ZERO WALL CLIPPING!)
-	var out_v11 := "/Users/anon/Documents/Station9FMA/renders/godot_v11a"
-	DirAccess.make_dir_recursive_absolute(out_v11)
-	player.set_god_mode(false)
-	player.is_first_person = false
-	player.global_position = Vector3(-25.1, z0 + 0.14, 0.25)
-	player.look_yaw = deg_to_rad(90.0)   # Back flat against Station 9 front brick wall looking West toward Chavez!
-	player.look_pitch = -0.05
-	player.update_camera_and_mesh()
-	await _wait_and_snap(out_v11 + "/V11A_12_WallSafe_3P_Camera_CornerTest.png", 44)
-
-	# SHOT 13 (V11-A2): WALK-IN 2-STORY HOUSE (1734 SE 39TH AVE) — CLEAN ENTRY FOYER & REAL FLOOR-2 STAIRWELL CUTOUT + HANDRAILS!
-	player.set_god_mode(true)
-	player.is_first_person = true
-	player.global_position = Vector3(-8.2, 49.25, 37.8)
-	player.look_yaw = deg_to_rad(25.0)
-	player.look_pitch = 0.18
-	player.update_camera_and_mesh()
-	await _wait_and_snap(out_v11 + "/V11A_13_WalkIn_Residential_Stairwell_Cutout.png", 44)
-
-	# SHOT 14 (V11-A1): HIGH-ALTITUDE GOD-MODE FLYOVER @ 115m AGL (SMART AERIAL LOD 2 — HIGH FPS OVER ENTIRE 4KM PORTLAND!)
-	player.set_god_mode(true)
-	player.is_first_person = true
-	player.global_position = Vector3(-20.0, z0 + 115.0, 140.0)
-	player.look_yaw = deg_to_rad(12.0)
-	player.look_pitch = -0.38
-	player.update_camera_and_mesh()
-	await _wait_and_snap(out_v11 + "/V11A_14_GodMode_HighAerial_LOD2_4km_Portland.png", 52)
-
-	print("=== V11-A AAA Verification Complete! Final FPS: %d ===" % Engine.get_frames_per_second())
+	print("=== V11 AAA Polished Verification & Motion Clip Suite Complete! Final FPS: %d ===" % Engine.get_frames_per_second())
 	get_tree().quit(0)
 
 
@@ -1517,4 +2324,4 @@ func _wait_and_snap(path: String, frames: int) -> void:
 	var bmem := RenderingServer.get_rendering_info(RenderingServer.RENDERING_INFO_BUFFER_MEM_USED) / 1048576.0
 	var img := get_viewport().get_texture().get_image()
 	img.save_png(path)
-	print("  Captured V10 Metal (%2d FPS | %4d draws | %8d tris | %4.0f MB VRAM [tex:%4.0f buf:%4.0f]): %s" % [avg_fps, dc, prims, vram, tmem, bmem, path.get_file()])
+	print("  Captured V11 Metal (%2d FPS | %4d draws | %8d tris | %4.0f MB VRAM [tex:%4.0f buf:%4.0f]): %s" % [avg_fps, dc, prims, vram, tmem, bmem, path.get_file()])

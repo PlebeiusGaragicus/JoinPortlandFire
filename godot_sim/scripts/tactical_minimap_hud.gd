@@ -9,6 +9,8 @@ extends CanvasLayer
 ##   - Live AI traffic blips + Engine 9 crimson apparatus marker with subtle strobe pips
 ##   - Active BOEC Fire / MVC Incident pulsing orange-red beacon + rim arrow & distance when > 220m
 ##   - Sleek Equipped Tool & Active Structure Fire Telemetry Badge (knockdown % + pulsing Attic Warning)
+##   - Turn-by-turn GPS strip docked above the radar while a call is active, via update_gps_guidance()
+##   - Responding C4 / AMR / PPB unit blips via update_unit_markers()
 ##   - Floating centered Interaction Prompt pill (e.g. "[E] Open Compartment L2") when context_prompt != ""
 ##   - Toggleable via toggle_radar() (M key in main.gd) and synced cleanly with set_hud_visible() (F1)
 
@@ -39,6 +41,13 @@ const PARK_ZONES := [
 	Rect2(1604.0, -649.0, 522.0, 1224.0),   # Mt. Tabor Park
 ]
 
+const AGENCY_COLORS := {
+	"E9": Color(1.0, 0.36, 0.30),
+	"C4": Color(1.0, 0.86, 0.46),
+	"AMR": Color(0.46, 0.68, 1.0),
+	"PPB": Color(0.32, 0.92, 1.0),
+}
+
 var world_data: WorldData
 var zoom_radius_m: float = DEFAULT_ZOOM_M
 var radar_enabled: bool = true
@@ -46,6 +55,8 @@ var hud_visible: bool = true
 
 var _root: Control
 var _bottom_left_row: HBoxContainer
+var _radar_align: VBoxContainer
+var _badge_align: VBoxContainer
 var _radar_frame: PanelContainer
 var _radar_canvas: _RadarCanvas
 var _badge_panel: PanelContainer
@@ -59,8 +70,10 @@ var _fire_bar_bg: Control
 var _fire_detail_label: Label
 var _attic_badge: PanelContainer
 var _attic_label: Label
+var _prompt_anchor: CenterContainer
 var _prompt_panel: PanelContainer
 var _prompt_label: RichTextLabel
+var _mobile_mode: bool = false
 
 # Pre-baked geometry for fast O(visible) _draw()
 # Each entry: {"pts": PackedVector2Array, "rect": Rect2, "tier": int} (tier: 1=tertiary, 2=arterial, 3=Chavez)
@@ -77,6 +90,14 @@ var _fire_status: Dictionary = {}
 var _traffic_positions: PackedVector3Array = PackedVector3Array()
 var _equipped_tool_name: String = ""
 var _context_prompt: String = ""
+
+var _gps_panel: PanelContainer
+var _gps_arrow_canvas: _GpsArrowCanvas
+var _gps_main_label: RichTextLabel
+var _gps_sub_label: RichTextLabel
+var _gps: Dictionary = {}
+var _gps_path: PackedVector2Array = PackedVector2Array()
+var _unit_markers: Array = []
 
 var _nearest_hyd_idx: int = -1
 var _nearest_hyd_dist_m: float = 9999.0
@@ -101,11 +122,23 @@ class _ToolIconCanvas extends Control:
 			owner_hud._draw_tool_icon(self)
 
 
+class _GpsArrowCanvas extends Control:
+	var owner_hud: TacticalMinimapHUD
+
+	func _draw() -> void:
+		if owner_hud != null:
+			owner_hud._draw_gps_arrow(self)
+
+
 func _ready() -> void:
 	name = "TacticalMinimapHUD"
 	layer = 2
 	_build_ui()
+	_apply_mobile_layout()
 	_sync_visibility()
+	var vp := get_viewport()
+	if vp != null and not vp.size_changed.is_connected(_on_viewport_resized):
+		vp.size_changed.connect(_on_viewport_resized)
 
 
 func setup(wd: WorldData) -> void:
@@ -120,14 +153,87 @@ func toggle_radar() -> void:
 	set_radar_visible(not radar_enabled)
 
 
+func _on_viewport_resized() -> void:
+	if not _context_prompt.is_empty():
+		_update_context_prompt()
+	else:
+		_update_prompt_layout()
+
+
 func set_radar_visible(vis: bool) -> void:
 	radar_enabled = vis
 	_sync_visibility()
+	_on_viewport_resized()
 
 
 func set_hud_visible(vis: bool) -> void:
 	hud_visible = vis
 	_sync_visibility()
+
+
+## In mobile touch mode, relocates the circular radar + badge to top-left below telemetry (scaled 0.72)
+## so bottom-left stays 100% clear for the virtual MOVE thumbstick; restores bottom-left when false.
+func set_mobile_mode(is_mobile: bool) -> void:
+	_mobile_mode = is_mobile
+	_apply_mobile_layout()
+
+
+func is_mobile_mode() -> bool:
+	return _mobile_mode
+
+
+func _apply_mobile_layout() -> void:
+	if _bottom_left_row != null:
+		_bottom_left_row.pivot_offset = Vector2.ZERO
+		if _mobile_mode:
+			_bottom_left_row.anchor_left = 0.0
+			_bottom_left_row.anchor_right = 0.0
+			_bottom_left_row.anchor_top = 0.0
+			_bottom_left_row.anchor_bottom = 0.0
+			_bottom_left_row.offset_left = 14.0
+			_bottom_left_row.offset_right = 490.0
+			_bottom_left_row.offset_top = 114.0
+			_bottom_left_row.offset_bottom = 342.0
+			_bottom_left_row.scale = Vector2(0.72, 0.72)
+		else:
+			_bottom_left_row.anchor_left = 0.0
+			_bottom_left_row.anchor_right = 0.0
+			_bottom_left_row.anchor_top = 1.0
+			_bottom_left_row.anchor_bottom = 1.0
+			_bottom_left_row.offset_left = 14.0
+			_bottom_left_row.offset_right = 490.0
+			_bottom_left_row.offset_top = -292.0
+			_bottom_left_row.offset_bottom = -64.0
+			_bottom_left_row.scale = Vector2.ONE
+	if _radar_align != null:
+		_radar_align.alignment = BoxContainer.ALIGNMENT_BEGIN if _mobile_mode else BoxContainer.ALIGNMENT_END
+	if _badge_align != null:
+		_badge_align.alignment = BoxContainer.ALIGNMENT_BEGIN if _mobile_mode else BoxContainer.ALIGNMENT_END
+	if _gps_panel != null:
+		_gps_panel.pivot_offset = Vector2.ZERO
+		if _mobile_mode:
+			_gps_panel.anchor_left = 0.0
+			_gps_panel.anchor_right = 0.0
+			_gps_panel.anchor_top = 0.0
+			_gps_panel.anchor_bottom = 0.0
+			_gps_panel.grow_vertical = Control.GROW_DIRECTION_END
+			_gps_panel.offset_left = 14.0
+			_gps_panel.offset_right = 14.0
+			_gps_panel.offset_top = 282.0
+			_gps_panel.offset_bottom = 282.0
+			_gps_panel.scale = Vector2(0.78, 0.78)
+		else:
+			_gps_panel.anchor_left = 0.0
+			_gps_panel.anchor_right = 0.0
+			_gps_panel.anchor_top = 1.0
+			_gps_panel.anchor_bottom = 1.0
+			_gps_panel.grow_vertical = Control.GROW_DIRECTION_BEGIN
+			_gps_panel.offset_left = 14.0
+			_gps_panel.offset_right = 14.0
+			_gps_panel.offset_top = -296.0
+			_gps_panel.offset_bottom = -296.0
+			_gps_panel.scale = Vector2.ONE
+	_on_viewport_resized()
 
 
 func cycle_zoom() -> void:
@@ -146,6 +252,8 @@ func _sync_visibility() -> void:
 		_root.visible = hud_visible
 	if _bottom_left_row:
 		_bottom_left_row.visible = hud_visible and radar_enabled
+	if _gps_panel:
+		_gps_panel.visible = hud_visible and radar_enabled and bool(_gps.get("active", false))
 	if _prompt_panel:
 		_prompt_panel.visible = hud_visible and (not _context_prompt.is_empty())
 
@@ -186,11 +294,61 @@ func update_radar(
 	_equipped_tool_name = equipped_tool_name.strip_edges()
 	_context_prompt = context_prompt.strip_edges()
 
+	if _active_call.is_empty() and not _gps.is_empty():
+		update_gps_guidance({})
+
 	_refresh_nearest_hydrant()
 	_update_tool_and_fire_badge()
 	_update_context_prompt()
 	if radar_enabled and _radar_canvas:
 		_radar_canvas.queue_redraw()
+
+
+## Turn-by-turn state from DispatchManager.get_gps_guidance(). Pass {} (or active = false) to hide the strip.
+func update_gps_guidance(gps: Dictionary) -> void:
+	_gps = gps if bool(gps.get("active", false)) else {}
+	_gps_path = PackedVector2Array(_gps.get("remaining_path", PackedVector2Array()))
+	_sync_visibility()
+	if radar_enabled and _radar_canvas:
+		_radar_canvas.queue_redraw()
+	if _gps.is_empty() or _gps_panel == null:
+		return
+
+	var address := str(_gps.get("address", ""))
+	if bool(_gps.get("arrived", false)):
+		_gps_main_label.text = "[color=#4df29c][b]ON SCENE[/b][/color]  [b]%s[/b]" % _bb(address)
+	else:
+		var verb: String = {"LEFT": "TURN LEFT onto", "RIGHT": "TURN RIGHT onto", "SLIGHT_LEFT": "BEAR LEFT onto",
+			"SLIGHT_RIGHT": "BEAR RIGHT onto", "ARRIVE": "ARRIVE at"}.get(str(_gps.get("next_maneuver", "")), "CONTINUE on")
+		var where := address if verb == "ARRIVE at" else str(_gps.get("next_street", ""))
+		_gps_main_label.text = "[color=#9fefff]%s[/color] [b]%s[/b]  [color=#ffd04d][b]• %s[/b][/color]" % [
+			verb, _bb(where), _format_distance(float(_gps.get("dist_to_turn_m", 0.0)))]
+
+	var units := PackedStringArray()
+	for a: String in PackedStringArray(_gps.get("agencies", PackedStringArray())):
+		units.append("[color=#%s][b]%s[/b][/color]" % [(AGENCY_COLORS.get(a, Color.WHITE) as Color).to_html(false), a])
+	var eta := maxi(0, roundi(float(_gps.get("eta_sec", 0.0))))
+	_gps_sub_label.text = "%s   %s   [color=#ffd04d][b]ETA %d:%02d[/b][/color]" % [
+		_bb(address), " • ".join(units), eta / 60, eta % 60]
+	_gps_arrow_canvas.queue_redraw()
+
+
+## Responding units to show on the radar: [{"id": "C4" | "AMR" | "PPB", "pos": Vector3}, ...]. An optional "label"
+## replaces the id text, and an optional "color" the agency colour. Pass [] to clear.
+func update_unit_markers(units: Array) -> void:
+	_unit_markers = units
+	if radar_enabled and _radar_canvas:
+		_radar_canvas.queue_redraw()
+
+
+static func _bb(txt: String) -> String:
+	return txt.replace("[", "[lb]")
+
+
+static func _format_distance(m: float) -> String:
+	if m >= 1000.0:
+		return "%.1fkm" % (m / 1000.0)
+	return "%dm" % (roundi(m / 10.0) * 10 if m >= 50.0 else roundi(m))
 
 
 # =============================================================================
@@ -231,16 +389,18 @@ func _build_ui() -> void:
 	_bottom_left_row.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	_root.add_child(_bottom_left_row)
 
-	# 1. 210x210 Circular Tactical Radar Frame (anchored at bottom of the row)
-	var radar_align := VBoxContainer.new()
-	radar_align.alignment = BoxContainer.ALIGNMENT_END
-	radar_align.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	_bottom_left_row.add_child(radar_align)
+	_build_gps_strip()
+
+	# 1. 210x210 Circular Tactical Radar Frame (anchored at bottom of the row on desktop, top in mobile mode)
+	_radar_align = VBoxContainer.new()
+	_radar_align.alignment = BoxContainer.ALIGNMENT_END
+	_radar_align.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_bottom_left_row.add_child(_radar_align)
 
 	_radar_frame = PanelContainer.new()
 	_radar_frame.add_theme_stylebox_override("panel", _panel_style(Color(0.04, 0.065, 0.10, 0.86), Color(0.95, 0.30, 0.24, 0.42), 14, 7))
 	_radar_frame.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	radar_align.add_child(_radar_frame)
+	_radar_align.add_child(_radar_frame)
 
 	_radar_canvas = _RadarCanvas.new()
 	_radar_canvas.owner_hud = self
@@ -248,17 +408,17 @@ func _build_ui() -> void:
 	_radar_canvas.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	_radar_frame.add_child(_radar_canvas)
 
-	# 2. Sleek Equipped Tool, Hydrant Drill & Structure Fire Telemetry Badge (beside minimap, bottom-aligned)
-	var badge_align := VBoxContainer.new()
-	badge_align.alignment = BoxContainer.ALIGNMENT_END
-	badge_align.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	_bottom_left_row.add_child(badge_align)
+	# 2. Sleek Equipped Tool, Hydrant Drill & Structure Fire Telemetry Badge (beside minimap)
+	_badge_align = VBoxContainer.new()
+	_badge_align.alignment = BoxContainer.ALIGNMENT_END
+	_badge_align.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_bottom_left_row.add_child(_badge_align)
 
 	_badge_panel = PanelContainer.new()
 	_badge_panel.add_theme_stylebox_override("panel", _panel_style(Color(0.05, 0.08, 0.12, 0.84), Color(1.0, 1.0, 1.0, 0.16), 9, 10))
 	_badge_panel.custom_minimum_size = Vector2(246.0, 0.0)
 	_badge_panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	badge_align.add_child(_badge_panel)
+	_badge_align.add_child(_badge_panel)
 
 	var badge_vb := VBoxContainer.new()
 	badge_vb.add_theme_constant_override("separation", 6)
@@ -394,17 +554,18 @@ func _build_ui() -> void:
 	_attic_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	_attic_badge.add_child(_attic_label)
 
-	# 3. Crisp Floating Centered Interaction Prompt (cleanly above SimHUD's bottom bar!)
-	var prompt_anchor := CenterContainer.new()
-	prompt_anchor.name = "FloatingContextPromptAnchor"
-	prompt_anchor.anchor_left = 0.0
-	prompt_anchor.anchor_right = 1.0
-	prompt_anchor.anchor_top = 1.0
-	prompt_anchor.anchor_bottom = 1.0
-	prompt_anchor.offset_top = -114.0
-	prompt_anchor.offset_bottom = -70.0
-	prompt_anchor.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	_root.add_child(prompt_anchor)
+	# 3. Crisp Floating Centered Interaction Prompt (raised cleanly above SimHUD bar & clear of fire telemetry card!)
+	_prompt_anchor = CenterContainer.new()
+	_prompt_anchor.name = "FloatingContextPromptAnchor"
+	_prompt_anchor.anchor_left = 0.0
+	_prompt_anchor.anchor_right = 1.0
+	_prompt_anchor.anchor_top = 1.0
+	_prompt_anchor.anchor_bottom = 1.0
+	_prompt_anchor.grow_vertical = Control.GROW_DIRECTION_BEGIN
+	_prompt_anchor.offset_top = -134.0
+	_prompt_anchor.offset_bottom = -90.0
+	_prompt_anchor.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_root.add_child(_prompt_anchor)
 
 	var prompt_style := StyleBoxFlat.new()
 	prompt_style.bg_color = Color(0.05, 0.08, 0.13, 0.90)
@@ -423,7 +584,7 @@ func _build_ui() -> void:
 	_prompt_panel.add_theme_stylebox_override("panel", prompt_style)
 	_prompt_panel.visible = false
 	_prompt_panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	prompt_anchor.add_child(_prompt_panel)
+	_prompt_anchor.add_child(_prompt_panel)
 
 	_prompt_label = RichTextLabel.new()
 	_prompt_label.bbcode_enabled = true
@@ -432,7 +593,80 @@ func _build_ui() -> void:
 	_prompt_label.scroll_active = false
 	_prompt_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	_prompt_label.add_theme_font_size_override("normal_font_size", 14)
+	_prompt_label.add_theme_font_size_override("bold_font_size", 14)
 	_prompt_panel.add_child(_prompt_label)
+
+
+## Two-line navigation strip whose bottom edge sits just above the radar frame and which grows upward.
+func _build_gps_strip() -> void:
+	_gps_panel = PanelContainer.new()
+	_gps_panel.name = "GpsNavigationStrip"
+	_gps_panel.add_theme_stylebox_override("panel", _panel_style(Color(0.04, 0.09, 0.13, 0.90), Color(0.24, 0.92, 1.0, 0.55), 9, 8))
+	_gps_panel.anchor_top = 1.0
+	_gps_panel.anchor_bottom = 1.0
+	_gps_panel.grow_vertical = Control.GROW_DIRECTION_BEGIN
+	_gps_panel.offset_left = 14.0
+	_gps_panel.offset_right = 14.0
+	_gps_panel.offset_top = -296.0
+	_gps_panel.offset_bottom = -296.0
+	_gps_panel.custom_minimum_size = Vector2(224.0, 0.0)
+	_gps_panel.visible = false
+	_gps_panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_root.add_child(_gps_panel)
+
+	var row := HBoxContainer.new()
+	row.add_theme_constant_override("separation", 10)
+	row.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_gps_panel.add_child(row)
+
+	_gps_arrow_canvas = _GpsArrowCanvas.new()
+	_gps_arrow_canvas.owner_hud = self
+	_gps_arrow_canvas.custom_minimum_size = Vector2(34.0, 34.0)
+	_gps_arrow_canvas.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	_gps_arrow_canvas.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	row.add_child(_gps_arrow_canvas)
+
+	var vb := VBoxContainer.new()
+	vb.add_theme_constant_override("separation", 1)
+	vb.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	row.add_child(vb)
+	_gps_main_label = _gps_line(vb, 14)
+	_gps_sub_label = _gps_line(vb, 11)
+
+
+func _gps_line(parent: Control, font_px: int) -> RichTextLabel:
+	var l := RichTextLabel.new()
+	l.bbcode_enabled = true
+	l.fit_content = true
+	l.scroll_active = false
+	l.autowrap_mode = TextServer.AUTOWRAP_OFF
+	l.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	l.add_theme_font_size_override("normal_font_size", font_px)
+	l.add_theme_font_size_override("bold_font_size", font_px)
+	parent.add_child(l)
+	return l
+
+
+## Maneuver icon, drawn rather than typed so it does not depend on the font having arrow glyphs.
+func _draw_gps_arrow(c: Control) -> void:
+	var mid := c.size * 0.5
+	var m := str(_gps.get("next_maneuver", "STRAIGHT"))
+	if m == "ARRIVE":
+		var green := Color(0.30, 0.95, 0.61)
+		c.draw_line(mid + Vector2(-8.0, -14.0), mid + Vector2(-8.0, 14.0), green, 3.0, true)
+		c.draw_colored_polygon(PackedVector2Array([mid + Vector2(-7.0, -14.0), mid + Vector2(12.0, -7.5), mid + Vector2(-7.0, -1.0)]), green)
+		return
+	var deg: float = {"LEFT": -90.0, "RIGHT": 90.0, "SLIGHT_LEFT": -45.0, "SLIGHT_RIGHT": 45.0}.get(m, 0.0)
+	var col := Color(0.24, 0.95, 1.0)
+	var dir := Vector2.UP.rotated(deg_to_rad(deg))
+	var elbow := mid + Vector2(-dir.x * 5.0, 1.0)
+	var tip := elbow + dir * (15.0 if deg == 0.0 else 17.0)
+	var neck := tip - dir * 8.0
+	var side := dir.orthogonal() * 7.5
+	c.draw_line(Vector2(elbow.x, mid.y + 14.0), elbow, col, 4.5, true)
+	c.draw_line(elbow, neck, col, 4.5, true)
+	c.draw_circle(elbow, 2.25, col)
+	c.draw_colored_polygon(PackedVector2Array([tip, neck + side, neck - side]), col)
 
 
 # =============================================================================
@@ -626,6 +860,53 @@ func _update_tool_and_fire_badge() -> void:
 			_attic_label.text = "! ATTIC FIRE EXTENSION — PULL CEILING !"
 
 
+func _update_prompt_layout() -> void:
+	if _prompt_anchor == null or _prompt_panel == null or _prompt_label == null:
+		return
+	var vp := get_viewport()
+	var vp_w := 1600.0
+	if vp != null:
+		var vs := vp.get_visible_rect().size
+		if vs.x >= 200.0:
+			vp_w = vs.x
+
+	var left_clear := 20.0
+	var right_clear := 20.0
+	if radar_enabled and not _mobile_mode:
+		# Clear bottom-left circular radar (14..238) + 10px gap + fire telemetry card (~264px wide)
+		left_clear = 516.0
+		if _badge_panel != null and _badge_panel.is_inside_tree():
+			var br := _badge_panel.get_global_rect()
+			if br.size.x > 10.0:
+				left_clear = maxf(left_clear, br.end.x + 16.0)
+		left_clear = minf(left_clear, vp_w * 0.45)
+
+	var max_panel_w := 520.0
+	var sym_avail := vp_w - 2.0 * left_clear
+	if sym_avail >= 360.0:
+		# Truly centered on screen while clearing the bottom-left fire telemetry card!
+		_prompt_anchor.offset_left = left_clear
+		_prompt_anchor.offset_right = -left_clear
+		max_panel_w = minf(520.0, sym_avail)
+	else:
+		# Narrower desktop window: dock center-right of the fire telemetry card so zero overlap ever occurs!
+		_prompt_anchor.offset_left = left_clear
+		_prompt_anchor.offset_right = -right_clear
+		max_panel_w = clampf(vp_w - left_clear - right_clear, 220.0, 520.0)
+
+	var max_label_w := maxf(180.0, max_panel_w - 38.0)
+	var font := ThemeDB.fallback_font
+	var est_w := float(_context_prompt.length()) * 8.4
+	if font != null and not _context_prompt.is_empty():
+		est_w = font.get_string_size(_context_prompt, HORIZONTAL_ALIGNMENT_LEFT, -1, 14).x + 24.0
+	if est_w > max_label_w:
+		_prompt_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+		_prompt_label.custom_minimum_size = Vector2(max_label_w, 0.0)
+	else:
+		_prompt_label.autowrap_mode = TextServer.AUTOWRAP_OFF
+		_prompt_label.custom_minimum_size = Vector2.ZERO
+
+
 func _update_context_prompt() -> void:
 	if _prompt_panel == null or _prompt_label == null:
 		return
@@ -633,15 +914,19 @@ func _update_context_prompt() -> void:
 		_prompt_panel.visible = false
 		return
 	_prompt_panel.visible = true
+	_update_prompt_layout()
+	var wrapped := _prompt_label.autowrap_mode != TextServer.AUTOWRAP_OFF
+	var body := ""
 	# Highlight leading [KEY] tag in crisp Portland Fire gold!
 	if _context_prompt.begins_with("["):
 		var close_i := _context_prompt.find("]")
 		if close_i > 1 and close_i < 16:
 			var key_txt := _context_prompt.substr(0, close_i + 1)
 			var rest := _context_prompt.substr(close_i + 1).strip_edges()
-			_prompt_label.text = "[color=#ffd04d][b]%s[/b][/color]  [color=#f4f8ff][b]%s[/b][/color]" % [key_txt, rest]
-			return
-	_prompt_label.text = "[color=#f4f8ff][b]%s[/b][/color]" % _context_prompt
+			body = "[color=#ffd04d][b]%s[/b][/color]  [color=#f4f8ff][b]%s[/b][/color]" % [key_txt, rest]
+	if body.is_empty():
+		body = "[color=#f4f8ff][b]%s[/b][/color]" % _context_prompt
+	_prompt_label.text = ("[center]%s[/center]" % body) if wrapped else body
 
 
 func _is_fire_active(st: Dictionary) -> bool:
@@ -793,16 +1078,17 @@ func _draw_radar_canvas(c: Control) -> void:
 			_draw_clipped_polyline(c, center, pts, cos_h, sin_h, px_per_m, Color(0.16, 0.10, 0.03, 0.90), 7.6, disc_r - 2.0)
 			_draw_clipped_polyline(c, center, pts, cos_h, sin_h, px_per_m, Color(0.96, 0.77, 0.34, 0.96), 5.0, disc_r - 2.0)
 
-	# 4. Active Dispatch Cyan GPS Route Ribbon
+	# 4. Active Dispatch Cyan GPS Route: the live remaining route, or the call's full path without GPS guidance
 	if not _active_call.is_empty():
-		var raw_path: Array = _active_call.get("path", [])
-		if raw_path.size() >= 2:
-			var rpts := PackedVector2Array()
-			rpts.resize(raw_path.size())
-			for i in range(raw_path.size()):
-				rpts[i] = Vector2(float(raw_path[i][0]), float(raw_path[i][1]))
+		var rpts := _gps_path
+		if rpts.size() < 2:
+			rpts = PackedVector2Array()
+			for p: Array in _active_call.get("path", []):
+				rpts.append(Vector2(float(p[0]), float(p[1])))
+		if rpts.size() >= 2:
 			_draw_clipped_polyline(c, center, rpts, cos_h, sin_h, px_per_m, Color(0.10, 0.90, 1.0, 0.28), 6.6, disc_r - 2.0)
 			_draw_clipped_polyline(c, center, rpts, cos_h, sin_h, px_per_m, Color(0.24, 0.95, 1.0, 0.94), 2.8, disc_r - 2.0)
+			_draw_route_chevrons(c, center, rpts, cos_h, sin_h, px_per_m, disc_r - 6.0)
 
 	# 5. Portland Water Bureau Fire Hydrants (glowing cyan/yellow dots + pulsing ring on nearest!)
 	var r2_max := (zoom_radius_m - 3.0) * (zoom_radius_m - 3.0)
@@ -865,6 +1151,25 @@ func _draw_radar_canvas(c: Control) -> void:
 	else:
 		var e9_rim := center + e9_loc.normalized() * (disc_r - 5.0)
 		c.draw_circle(e9_rim, 4.2, Color(0.98, 0.18, 0.16, 0.92))
+
+	# 8B. Responding C4 / AMR / PPB units
+	for u: Dictionary in _unit_markers:
+		if not (u.get("pos") is Vector3):
+			continue
+		var upos: Vector3 = u["pos"]
+		var uid := str(u.get("id", ""))
+		var ucol: Color = u.get("color", AGENCY_COLORS.get(uid, Color.WHITE))
+		var uloc := _world_to_radar(upos.x, upos.z, cos_h, sin_h, px_per_m)
+		if uloc.length() > disc_r - 5.0:
+			c.draw_circle(center + uloc.normalized() * (disc_r - 5.0), 3.4, ucol)
+			continue
+		var usp := center + uloc
+		c.draw_circle(usp, 5.6, Color(0.04, 0.05, 0.08, 0.88))
+		c.draw_circle(usp, 4.2, ucol)
+		if sin(_pulse_t * 14.0 + usp.x) >= 0.0:
+			c.draw_circle(usp, 1.7, Color.WHITE)
+		if font:
+			c.draw_string(font, usp + Vector2(7.0, 3.5), str(u.get("label", uid)), HORIZONTAL_ALIGNMENT_LEFT, -1, 9, ucol.lightened(0.25))
 
 	# 9. Active BOEC Fire / MVC Incident Pulsing Beacon (or Rim Arrow + Distance if > 220m!)
 	var inc_xz := _get_incident_world_xz()
@@ -956,6 +1261,28 @@ func _draw_radar_canvas(c: Control) -> void:
 	if font:
 		c.draw_string(font, Vector2(4.0, 12.0), "FMA 09", HORIZONTAL_ALIGNMENT_LEFT, -1, 9, Color(1.0, 0.45, 0.36, 0.92))
 		c.draw_string(font, Vector2(RADAR_SIZE - 33.0, RADAR_SIZE - 3.0), "%dm" % int(round(zoom_radius_m)), HORIZONTAL_ALIGNMENT_LEFT, -1, 9, Color(0.68, 0.80, 0.92, 0.85))
+
+
+## Small direction ticks that travel along the route toward the incident.
+func _draw_route_chevrons(c: Control, center: Vector2, pts: PackedVector2Array, cos_h: float, sin_h: float, px_per_m: float, clip_r: float) -> void:
+	const SPACING := 17.0
+	var next_at := 9.0 + fmod(_pulse_t * 14.0, SPACING)
+	var travelled := 0.0
+	var prev := _world_to_radar(pts[0].x, pts[0].y, cos_h, sin_h, px_per_m)
+	for i in range(1, pts.size()):
+		var cur := _world_to_radar(pts[i].x, pts[i].y, cos_h, sin_h, px_per_m)
+		var seg := prev.distance_to(cur)
+		if seg > 0.01:
+			var dir := (cur - prev) / seg
+			while next_at <= travelled + seg:
+				var at := prev + dir * (next_at - travelled)
+				if at.length() < clip_r:
+					var tail := -dir * 3.6
+					var side := dir.orthogonal() * 3.4
+					c.draw_polyline(PackedVector2Array([center + at + tail + side, center + at, center + at + tail - side]), Color(0.94, 1.0, 1.0, 0.95), 1.7, true)
+				next_at += SPACING
+			travelled += seg
+		prev = cur
 
 
 func _draw_station9_maltese_star(c: Control, pos: Vector2, rad: float) -> void:

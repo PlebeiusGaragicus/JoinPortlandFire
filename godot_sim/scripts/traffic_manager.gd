@@ -19,6 +19,18 @@ const COMFORT_BRAKE := 5.0
 const YIELD_RADIUS := 34.0
 const YIELD_PULL_RIGHT := 0.7
 
+# V11 City-Wide Camera-Bubble Traffic Streaming (zero extra draw calls, zero CPU spikes)
+const STREAM_INTERVAL := 1.25           # seconds between amortized streaming passes
+const STREAM_MAX_PER_PASS := 2          # max vehicles relocated per pass
+const STREAM_RECYCLE_DIST := 340.0      # cars beyond this distance from camera may relocate
+const STREAM_SPECIAL_DIST := 750.0      # buses & cyclists stay on route unless > 750 m away
+const STREAM_LANE_MIN_DIST := 90.0      # never pop a vehicle inside 90 m of camera
+const STREAM_LANE_MAX_DIST := 250.0     # candidate corridor search radius
+const STREAM_SPAWN_MIN_DIST := 120.0    # preferred arc-length placement band (min)
+const STREAM_SPAWN_MAX_DIST := 235.0    # preferred arc-length placement band (max)
+const STREAM_CORRIDOR_LOW_COUNT := 4    # prefer nearby lanes with < 4 nearby vehicles
+const STREAM_BUBBLE_TARGET := 16        # desired lively traffic density within 250 m of camera
+
 const LANE_OFFSET := {"primary": 3.4, "secondary": 2.9, "tertiary": 2.5, "residential": 2.0}
 ## Curb-to-curb half widths used by build_v6_pbot_roads_and_streetscape.py
 const ROAD_HALF_WIDTH := {"primary": 7.35, "secondary": 6.15, "tertiary": 5.35, "residential": 4.55}
@@ -319,6 +331,12 @@ var _amber_mats: Array[StandardMaterial3D] = []   # 0 = off, 1 = amber flash ON
 var _probe: SurfaceProbe
 var _bus_spec: Array = BUS_MODEL
 var _fleet_count: Dictionary = {}
+var _car_lanes: Array[Dictionary] = []   # {path, lane_off, road_half_w, hw, rank, name, bbox}
+var _bus_lanes: Array[Dictionary] = []
+var _bike_lanes: Array[Dictionary] = []
+var _stream_accum: float = 0.0
+var _stream_rng := RandomNumberGenerator.new()
+var _stream_relocated_total: int = 0
 
 
 static func corridor_centerline(corridor: String, step: float = 2.5) -> PackedVector2Array:
@@ -354,10 +372,15 @@ func spawn_traffic(wd: WorldData, e9: Engine9Controller, wx: WeatherLightingCont
 
 	var rng := RandomNumberGenerator.new()
 	rng.seed = 9091706
+	_stream_rng.seed = 9091711
+	_car_lanes.clear()
+	_bus_lanes.clear()
+	_bike_lanes.clear()
 	_spawn_chavez(cars, has_bus, has_cyc)
 	for fleet: Array in CORRIDOR_FLEET:
 		_spawn_corridor(fleet, cars, has_bus, has_cyc, rng)
 	_spawn_extra_lanes(cars, rng)
+	_register_outer_streaming_lanes()
 	_probe = null    # only needed while baking lanes
 
 	_pos.resize(vehicles.size())
@@ -377,6 +400,10 @@ func _spawn_chavez(cars: Array, has_bus: bool, has_cyc: bool) -> void:
 	var inner := _bake_loop(center.slice(9, center.size() - 9), 1.8)
 	var bike := _bake_loop(center, 6.3)
 	var hrw: float = ROAD_HALF_WIDTH["primary"]
+	_register_lane(_car_lanes, outer, 5.1, hrw, "primary", "chavez_outer")
+	_register_lane(_bus_lanes, outer, 5.1, hrw, "primary", "chavez_outer")
+	_register_lane(_car_lanes, inner, 1.8, hrw, "primary", "chavez_inner")
+	_register_lane(_bike_lanes, bike, 6.3, hrw, "primary", "chavez_bike")
 	# [start z, +1 = northbound / -1 = southbound]. The first entry becomes vehicles[0]: a bus by Station 9.
 	if has_bus:
 		for st: Array in [[52.0, 1], [-64.0, -1], [-520.0, 1], [330.0, -1]]:
@@ -404,6 +431,9 @@ func _spawn_corridor(fleet: Array, cars: Array, has_bus: bool, has_cyc: bool, rn
 	var n_cyc: int = fleet[3] if has_cyc else 0
 	if n_total > 0:
 		var lane := _bake_loop(center, off)
+		_register_lane(_car_lanes, lane, off, hrw, hw, str(fleet[0]))
+		if hw == "primary" or hw == "secondary":
+			_register_lane(_bus_lanes, lane, off, hrw, hw, str(fleet[0]))
 		var phase := rng.randf()
 		var bus_every := int(ceil(float(n_total) / float(n_bus))) if n_bus > 0 else 0
 		var buses_left := n_bus
@@ -418,6 +448,7 @@ func _spawn_corridor(fleet: Array, cars: Array, has_bus: bool, has_cyc: bool, rn
 	if n_cyc > 0:
 		var bike_off := hrw - 1.0
 		var bike := _bake_loop(center, bike_off)
+		_register_lane(_bike_lanes, bike, bike_off, hrw, hw, str(fleet[0]) + "_bike")
 		for i in range(n_cyc):
 			_add_vehicle(CYCLIST_MODEL, bike, bike.length * (float(i) + 0.37) / float(n_cyc), bike_off, hrw, hw, rng.randf_range(-0.4, 0.4))
 
@@ -447,8 +478,101 @@ func _spawn_extra_lanes(cars: Array, rng: RandomNumberGenerator) -> void:
 		var lane: Dictionary = picks[i][1]
 		var hw := str(lane["hw"])
 		var off: float = LANE_OFFSET[hw]
+		var hrw: float = float(ROAD_HALF_WIDTH[hw])
 		var path := _bake_loop(LanePath.smooth_centerline(lane["pts"] as Array, 2.5), off)
-		_add_vehicle(_pick_car(cars, rng.randi_range(0, cars.size() - 1)), path, rng.randf() * path.length, off, float(ROAD_HALF_WIDTH[hw]), hw, 0.0)
+		_register_lane(_car_lanes, path, off, hrw, hw, str(lane["name"]))
+		if hw == "primary" or hw == "secondary":
+			_register_lane(_bus_lanes, path, off, hrw, hw, str(lane["name"]))
+		_add_vehicle(_pick_car(cars, rng.randi_range(0, cars.size() - 1)), path, rng.randf() * path.length, off, hrw, hw, 0.0)
+
+
+func _register_lane(pool: Array[Dictionary], path: LanePath, lane_off: float, road_half_w: float, hw: String, lane_name: String) -> void:
+	if path == null or path.pts.is_empty():
+		return
+	var lo := Vector2(INF, INF)
+	var hi := Vector2(-INF, -INF)
+	for p in path.pts:
+		lo.x = minf(lo.x, p.x)
+		lo.y = minf(lo.y, p.z)
+		hi.x = maxf(hi.x, p.x)
+		hi.y = maxf(hi.y, p.z)
+	pool.append({
+		"path": path,
+		"lane_off": lane_off,
+		"road_half_w": road_half_w,
+		"hw": hw,
+		"rank": ROAD_RANK.get(hw, 1),
+		"name": lane_name,
+		"bbox": Rect2(lo, hi - lo),
+	})
+
+
+func _register_outer_streaming_lanes() -> void:
+	## Pre-bakes additional outer FMA 09 collector lanes (Mt. Tabor SE 60th / Thorburn / outer Belmont,
+	## Laurelhurst Burnside / SE 28th, Buckman SE 20th / Morrison, Richmond SE 42nd / 52nd) for bubble
+	## streaming ONLY — spawns ZERO extra vehicles so draw calls and physics stay constant!
+	if world_data == null:
+		return
+	var one_way_skip := ["Powell", "Circle", "Sandy"]
+	var candidates: Array = []
+	for lane: Dictionary in world_data.traffic_lanes:
+		var nm := str(lane.get("name", ""))
+		var bad := false
+		for k: String in one_way_skip:
+			if k in nm:
+				bad = true
+				break
+		var hw := str(lane.get("hw", ""))
+		if bad or not LANE_OFFSET.has(hw):
+			continue
+		var pts: Array = lane.get("pts", [])
+		if pts.size() < 2:
+			continue
+		var total := 0.0
+		for i in range(pts.size() - 1):
+			total += Vector2(float(pts[i][0]), float(pts[i][1])).distance_to(Vector2(float(pts[i + 1][0]), float(pts[i + 1][1])))
+		if total >= 230.0:
+			candidates.append([total, lane])
+	candidates.sort_custom(func(a: Array, b: Array) -> bool: return float(a[0]) > float(b[0]))
+	var added := 0
+	for entry: Array in candidates:
+		if added >= 20:
+			break
+		var lane: Dictionary = entry[1]
+		var pts: Array = lane["pts"]
+		var p_start := Vector2(float(pts[0][0]), float(pts[0][1]))
+		var p_mid := Vector2(float(pts[pts.size() / 2][0]), float(pts[pts.size() / 2][1]))
+		var p_end := Vector2(float(pts[-1][0]), float(pts[-1][1]))
+		if _lane_already_covered(p_start, p_mid, p_end):
+			continue
+		var hw := str(lane["hw"])
+		var off: float = LANE_OFFSET[hw]
+		var hrw: float = float(ROAD_HALF_WIDTH[hw])
+		var path := _bake_loop(LanePath.smooth_centerline(pts, 4.0), off)
+		_register_lane(_car_lanes, path, off, hrw, hw, str(lane["name"]))
+		if hw == "primary" or hw == "secondary":
+			_register_lane(_bus_lanes, path, off, hrw, hw, str(lane["name"]))
+		added += 1
+
+
+func _lane_already_covered(p_start: Vector2, p_mid: Vector2, p_end: Vector2) -> bool:
+	for info: Dictionary in _car_lanes:
+		var box: Rect2 = info["bbox"]
+		if not box.grow(45.0).has_point(p_mid):
+			continue
+		var path: LanePath = info["path"]
+		var hits := 0
+		for probe_p: Vector2 in [p_start, p_mid, p_end]:
+			var best_d2 := INF
+			for i in range(0, path.pts.size(), 4):
+				var d2 := Vector2(path.pts[i].x, path.pts[i].z).distance_squared_to(probe_p)
+				if d2 < best_d2:
+					best_d2 = d2
+			if best_d2 < 36.0 * 36.0:
+				hits += 1
+		if hits >= 2:
+			return true
+	return false
 
 
 func _bake_loop(center: PackedVector2Array, off: float) -> LanePath:
@@ -823,6 +947,191 @@ func _physics_process(delta: float) -> void:
 			_place_vehicle(v, (v.lat - prev_lat) / maxf(v.cur_speed * delta, 0.02))
 	_refresh_kinematics()
 	_apply_lights()
+	_stream_bubble_around_camera(delta)
+
+
+# --- City-Wide Camera-Bubble Streaming --------------------------------------------------------------------------
+
+func get_vehicle_count_near(center: Vector3, radius: float = 220.0) -> int:
+	## Count active AI vehicles within horizontal `radius` metres of `center` (for HUD telemetry & verification).
+	var r2 := radius * radius
+	var c2 := Vector2(center.x, center.z)
+	var count := 0
+	for i in range(vehicles.size()):
+		var v := vehicles[i]
+		if v.body == null or not is_instance_valid(v.body):
+			continue
+		var p := v.body.global_position if v.body.is_inside_tree() else v.body.position
+		if Vector2(p.x, p.z).distance_squared_to(c2) <= r2:
+			count += 1
+	return count
+
+
+func _resolve_stream_focus(focus_override: Vector3 = Vector3.INF) -> Vector3:
+	if focus_override.is_finite():
+		return focus_override
+	if is_inside_tree() and get_viewport() != null:
+		var cam := get_viewport().get_camera_3d()
+		if cam != null:
+			return cam.global_position
+	if engine9_ref != null and is_instance_valid(engine9_ref):
+		return engine9_ref.global_position if engine9_ref.is_inside_tree() else engine9_ref.position
+	return Vector3.INF
+
+
+func _stream_bubble_around_camera(dt: float, focus_override: Vector3 = Vector3.INF) -> int:
+	## Amortized city-wide traffic streaming (~1.25 s cadence, max 2 vehicles relocated per pass).
+	## Smoothly recycles distant unseen vehicles onto active corridors 120-235 m around the camera
+	## (never inside 90 m, and always >= MIN_SPAWN_GAP from every other vehicle, wreck & Engine 9).
+	if not focus_override.is_finite():
+		_stream_accum += dt
+		if _stream_accum < STREAM_INTERVAL:
+			return 0
+		_stream_accum = 0.0
+	if vehicles.is_empty() or _car_lanes.is_empty():
+		return 0
+	var focus := _resolve_stream_focus(focus_override)
+	if not focus.is_finite():
+		return 0
+	var focus2 := Vector2(focus.x, focus.z)
+
+	# Gather eligible distant vehicles (non-crashed, non-bus-dwelling; skip buses/cyclists unless > 750 m away).
+	var eligible: Array = []
+	for i in range(vehicles.size()):
+		var v := vehicles[i]
+		if v.crashed or v.bus_dwell > 0.0 or v.body == null or not is_instance_valid(v.body):
+			continue
+		var dist := _pos[i].distance_to(focus2)
+		var min_far := STREAM_SPECIAL_DIST if (v.is_bus or v.is_cyclist) else STREAM_RECYCLE_DIST
+		if dist > min_far:
+			eligible.append([dist, i])
+	if eligible.is_empty():
+		return 0
+	eligible.sort_custom(func(a: Array, b: Array) -> bool: return float(a[0]) > float(b[0]))
+
+	var nearby_total := get_vehicle_count_near(focus, STREAM_LANE_MAX_DIST)
+	var relocated := 0
+	for item: Array in eligible:
+		if relocated >= STREAM_MAX_PER_PASS:
+			break
+		var vi: int = item[1]
+		var v := vehicles[vi]
+		var pool: Array[Dictionary] = _bike_lanes if v.is_cyclist else (_bus_lanes if v.is_bus else _car_lanes)
+		if pool.is_empty():
+			continue
+		var cands := _find_stream_candidate_lanes(pool, focus2, v)
+		if cands.is_empty():
+			continue
+		# Stop pulling cars in once the local bubble is already bustling and every nearby corridor has >= 4 vehicles.
+		if nearby_total >= STREAM_BUBBLE_TARGET and int(cands[0]["nearby"]) >= STREAM_CORRIDOR_LOW_COUNT:
+			break
+		var moved := false
+		for cand: Dictionary in cands:
+			var lane_info: Dictionary = cand["lane"]
+			var path: LanePath = lane_info["path"]
+			var slots: PackedFloat32Array = cand["slots"]
+			if slots.is_empty():
+				continue
+			var n_slots := slots.size()
+			var start_idx := _stream_rng.randi_range(0, n_slots - 1)
+			var tries := mini(n_slots, 18)
+			for k in range(tries):
+				var s := slots[(start_idx + k * 3) % n_slots]
+				var p := path.pos_at(s)
+				var p2 := Vector2(p.x, p.z)
+				if not _is_stream_slot_clear(p2, focus2, vi):
+					continue
+				v.path = path
+				v.s = s
+				v.rank = int(lane_info["rank"])
+				v.max_right = maxf(0.0, float(lane_info["road_half_w"]) - float(lane_info["lane_off"]) - v.half_wid - 0.2)
+				v.lat = 0.0
+				v.lat_target = 0.0
+				v.cur_speed = v.base_speed * 0.72
+				v.target_spd = v.base_speed
+				v.blocked = false
+				v.braking = false
+				v.brake_hold = 0.0
+				v.jam_time = 0.0
+				v.ghost_time = 0.0
+				v.stop_sign_id = -1
+				v.stop_sign_dwell = 0.0
+				v.bus_stop_id = -1
+				v.bus_dwell = 0.0
+				v.bus_cooldown = 2.0 if v.is_bus else 0.0
+				v.signal_mode = 0
+				_place_vehicle(v, 0.0)
+				var t := v.body.transform
+				_pos[vi] = Vector2(t.origin.x, t.origin.z)
+				_fwd[vi] = Vector2(-t.basis.z.x, -t.basis.z.z).normalized()
+				relocated += 1
+				_stream_relocated_total += 1
+				nearby_total += 1
+				moved = true
+				break
+			if moved:
+				break
+	return relocated
+
+
+func _find_stream_candidate_lanes(pool: Array[Dictionary], focus2: Vector2, v: AIVehicle) -> Array[Dictionary]:
+	var out: Array[Dictionary] = []
+	var max_r2 := STREAM_LANE_MAX_DIST * STREAM_LANE_MAX_DIST
+	for info: Dictionary in pool:
+		var box: Rect2 = info["bbox"]
+		if not box.grow(STREAM_LANE_MAX_DIST + 12.0).has_point(focus2):
+			continue
+		var path: LanePath = info["path"]
+		var preferred := PackedFloat32Array()
+		var fallback := PackedFloat32Array()
+		var passes_bubble := false
+		var n_pts := path.pts.size()
+		var step := 2 if n_pts > 40 else 1
+		for i in range(0, n_pts, step):
+			var d := Vector2(path.pts[i].x, path.pts[i].z).distance_to(focus2)
+			if d >= STREAM_LANE_MIN_DIST and d <= STREAM_LANE_MAX_DIST:
+				passes_bubble = true
+				if d >= STREAM_SPAWN_MIN_DIST and d <= STREAM_SPAWN_MAX_DIST:
+					preferred.append(path.cum[i])
+				elif d >= STREAM_LANE_MIN_DIST + 4.0:
+					fallback.append(path.cum[i])
+		if not passes_bubble:
+			continue
+		var slots := preferred if not preferred.is_empty() else fallback
+		if slots.is_empty():
+			continue
+		var nearby := 0
+		for j in range(vehicles.size()):
+			if vehicles[j].path == path and _pos[j].distance_squared_to(focus2) <= max_r2:
+				nearby += 1
+		var score := (1000.0 if nearby < STREAM_CORRIDOR_LOW_COUNT else 0.0) - float(nearby) * 50.0 + _stream_rng.randf_range(0.0, 12.0)
+		if v.is_bus and path == v.path:
+			score += 80.0   # keep TriMet buses on their signed route when that route passes near the camera
+		out.append({"lane": info, "slots": slots, "nearby": nearby, "score": score})
+	out.sort_custom(func(a: Dictionary, b: Dictionary) -> bool: return float(a["score"]) > float(b["score"]))
+	return out
+
+
+func _is_stream_slot_clear(p2: Vector2, focus2: Vector2, ignore_idx: int) -> bool:
+	if p2.distance_to(focus2) < STREAM_LANE_MIN_DIST:
+		return false
+	var gap2 := MIN_SPAWN_GAP * MIN_SPAWN_GAP
+	for j in range(vehicles.size()):
+		if j == ignore_idx:
+			continue
+		if _pos[j].distance_squared_to(p2) < gap2:
+			return false
+	for w in wrecks:
+		if w.body == null or not is_instance_valid(w.body):
+			continue
+		var wp := w.body.global_position if w.body.is_inside_tree() else w.body.position
+		if Vector2(wp.x, wp.z).distance_squared_to(p2) < gap2:
+			return false
+	if engine9_ref != null and is_instance_valid(engine9_ref):
+		var ep := engine9_ref.global_position if engine9_ref.is_inside_tree() else engine9_ref.position
+		if Vector2(ep.x, ep.z).distance_squared_to(p2) < gap2:
+			return false
+	return true
 
 
 func _refresh_kinematics() -> void:
@@ -1183,11 +1492,18 @@ func road_points_near(center: Vector3, radius: float) -> PackedVector3Array:
 	## Lane points within `radius`. Their Y is the rendered road surface + 1 cm (see LanePath.drape).
 	var out := PackedVector3Array()
 	var seen: Dictionary = {}
+	var paths: Array[LanePath] = []
+	for info: Dictionary in _car_lanes:
+		var lp: LanePath = info["path"]
+		if lp != null and not seen.has(lp):
+			seen[lp] = true
+			paths.append(lp)
 	for v in vehicles:
-		if seen.has(v.path):
-			continue
-		seen[v.path] = true
-		var pts := v.path.pts
+		if v.path != null and not seen.has(v.path):
+			seen[v.path] = true
+			paths.append(v.path)
+	for lp in paths:
+		var pts := lp.pts
 		for i in range(0, pts.size(), 8):
 			if Vector2(pts[i].x - center.x, pts[i].z - center.z).length() > radius + 24.0:
 				continue

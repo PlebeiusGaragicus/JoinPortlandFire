@@ -13,6 +13,7 @@ extends Node3D
 
 const DIR := "res://assets_v4/"
 const VIS_END := 120.0
+const LOCKER_VIS_END := 45.0   # Turnout locker bank only (cages, gear, nameplates, strip light)
 const LAYER_WORLD := 1
 const LAYER_EXTERIOR := 2      # Same layer as the Pierce shell: excluded from the driver's cab camera
 const COLLISION_PROPS := 16    # Physics layer 5, shared with the other station props
@@ -29,15 +30,48 @@ const BAY1_RAIL_Z := -5.925
 const BAY2_RAIL_Z := -11.675
 const MEDIAN_Z := -7.40        # Walkway between the Bay 1 and Bay 2 floor stripes
 
+# 5 Personalized PF&R Red-Mesh Turnout Gear Lockers along solid North Bay brick wall (faces +Z)
+# Cleanly clear of hose rack (X <= -3.40), Bay 2 backup rig (X <= -6.25), east stairwell (X > +0.5),
+# Bay 1 / Engine 9 path (Z >= -6.75), and brass slide pole (1.5, -2.03).
+const TURNOUT_LOCKER_START_X := -2.83
+const TURNOUT_LOCKER_STEP_X := 0.74
+const TURNOUT_LOCKER_W := 0.70
+const TURNOUT_LOCKER_D := 0.56
+const TURNOUT_LOCKER_H := 2.08
+
+const TURNOUT_LOCKER_SPECS: Array[Dictionary] = [
+	{"role": "driver",   "name": "ENG. COLE — DRIVER",          "plate": "ENG. COLE\nDRIVER",          "helmet": "yellow"},
+	{"role": "officer",  "name": "CAPT. LINDHOLM — OFFICER",    "plate": "CAPT. LINDHOLM\nOFFICER",    "helmet": "red"},
+	{"role": "nozzle",   "name": "FF REYES — NOZZLE",           "plate": "FF REYES\nNOZZLE",           "helmet": "yellow"},
+	{"role": "hydrant",  "name": "FF BROOKS — HYDRANT",         "plate": "FF BROOKS\nHYDRANT",         "helmet": "yellow"},
+	{"role": "chief_c4", "name": "CHIEF VANCE — BATTALION C4",  "plate": "CHIEF VANCE\nBATTALION C4",  "helmet": "white"},
+]
+
 var livery: Node3D
+var turnout_lockers_root: Node3D
 var placed_count: int = 0
 
 var _z0: float = 48.60
 var _is_setup: bool = false
 var _body: StaticBody3D
+var _turnout_lockers: Array[Dictionary] = []
+var _locker_by_role: Dictionary = {}
+
 var _mat_steel: StandardMaterial3D
+var _mat_chrome: StandardMaterial3D
 var _mat_red: StandardMaterial3D
+var _mat_locker_red: StandardMaterial3D
 var _mat_top: StandardMaterial3D
+var _mat_turnout_tan: StandardMaterial3D
+var _mat_trim_lime: StandardMaterial3D
+var _mat_trim_silver: StandardMaterial3D
+var _mat_boot_black: StandardMaterial3D
+var _mat_boot_yellow: StandardMaterial3D
+var _mat_nomex: StandardMaterial3D
+var _mat_nameplate: StandardMaterial3D
+var _mat_strip_glow: StandardMaterial3D
+var _mat_helmet_white: StandardMaterial3D
+var _mat_suspender_red: StandardMaterial3D
 
 
 func setup(wd: WorldData, e9: Engine9Controller) -> void:
@@ -57,12 +91,52 @@ func setup(wd: WorldData, e9: Engine9Controller) -> void:
 
 	_attach_livery(e9)
 	_populate_north_wall()
+	_populate_turnout_lockers()
 	_populate_east_pier()
 	_populate_south_wall()
 	_populate_scba_bench()
 	_populate_hose_rack()
 	_populate_exhaust_drops()
-	print("[PFR Gear] Livery attached: %s | Station 9 props placed: %d" % [livery != null, placed_count])
+	print("[PFR Gear] Livery attached: %s | Station 9 props placed: %d | Personalized turnout lockers: %d" % [
+		livery != null, placed_count, _turnout_lockers.size()
+	])
+
+
+## Returns world-space anchors for all 5 personalized PF&R turnout gear lockers so
+## TurnoutDonningController and InteractionHighlighter can snap prompts cleanly onto them.
+func get_turnout_locker_positions() -> Array[Dictionary]:
+	var out: Array[Dictionary] = []
+	for entry in _turnout_lockers:
+		out.append({
+			"name": String(entry["name"]),
+			"role": String(entry["role"]),
+			"helmet_rank": String(entry["helmet_rank"]),
+			"pos": entry["pos"] as Vector3,
+			"stand_pos": entry["stand_pos"] as Vector3,
+			"node": entry["node"] as Node3D,
+		})
+	return out
+
+
+## Shows or hides the hanging turnout coat, folded pants, boots, Nomex hood & helmet inside
+## the specified crew role's locker (false = player is wearing turnouts; true = stowed in locker).
+func set_locker_gear_occupied(role: String, gear_in_locker: bool) -> void:
+	var key := _normalize_locker_role(role)
+	if key.is_empty() or not _locker_by_role.has(key):
+		return
+	var entry: Dictionary = _locker_by_role[key]
+	entry["occupied"] = gear_in_locker
+	var gear_node := entry.get("gear_node") as Node3D
+	if gear_node != null and is_instance_valid(gear_node):
+		gear_node.visible = gear_in_locker
+
+
+## Returns whether the specified role's turnout ensemble is currently stowed inside its locker.
+func is_locker_gear_occupied(role: String) -> bool:
+	var key := _normalize_locker_role(role)
+	if key.is_empty() or not _locker_by_role.has(key):
+		return true
+	return bool((_locker_by_role[key] as Dictionary).get("occupied", true))
 
 
 # --- ENGINE 9 -------------------------------------------------------------------------------------
@@ -101,9 +175,300 @@ func _populate_north_wall() -> void:
 		for cy: float in [0.85, 1.75]:
 			_clip(self, Vector3(x, cy, NORTH_WALL_Z))
 
-	# Two extension ladders racked on the open wall east of the cabinet
-	_place("pfr_ground_ladder.glb", Vector3(-0.60, 1.25, NORTH_WALL_Z))
-	_place("pfr_ground_ladder.glb", Vector3(-0.60, 2.15, NORTH_WALL_Z))
+	# Two extension ladders racked high on the open wall above the personalized turnout locker bank
+	_place("pfr_ground_ladder.glb", Vector3(-0.60, 2.75, NORTH_WALL_Z))
+	_place("pfr_ground_ladder.glb", Vector3(-0.60, 3.45, NORTH_WALL_Z))
+
+
+func _populate_turnout_lockers() -> void:
+	## 5 authentic GearGrid/Red-Rack open-wire powder-coated red steel PF&R turnout lockers
+	## flush against NORTH_WALL_Z (-13.53), facing +Z into the open Apparatus Bay floor.
+	turnout_lockers_root = Node3D.new()
+	turnout_lockers_root.name = "Station9_PersonalizedTurnoutLockers"
+	add_child(turnout_lockers_root)
+
+	var cage_mesh := _build_locker_wire_cage_mesh()
+	var locker_center_z := NORTH_WALL_Z + TURNOUT_LOCKER_D * 0.5 + 0.01
+
+	for i in range(TURNOUT_LOCKER_SPECS.size()):
+		var spec: Dictionary = TURNOUT_LOCKER_SPECS[i]
+		var lx := TURNOUT_LOCKER_START_X + float(i) * TURNOUT_LOCKER_STEP_X
+		_build_single_turnout_locker(spec, lx, locker_center_z, cage_mesh)
+
+	_build_locker_bay_strip_light()
+	_optimize_locker_visuals(turnout_lockers_root)
+
+
+## Every locker mesh & label: no shadow pass, culled at LOCKER_VIS_END. Runs last so it overrides _configure().
+func _optimize_locker_visuals(node: Node) -> void:
+	if node is GeometryInstance3D:
+		var gi := node as GeometryInstance3D
+		gi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		gi.visibility_range_end = LOCKER_VIS_END
+		gi.visibility_range_end_margin = LOCKER_VIS_END * 0.10
+	for c in node.get_children():
+		_optimize_locker_visuals(c)
+
+
+func _build_single_turnout_locker(spec: Dictionary, lx: float, lz: float, cage_mesh: ArrayMesh) -> void:
+	var role_id: String = String(spec["role"])
+	var display_name: String = String(spec["name"])
+	var helmet_rank: String = String(spec["helmet"])
+
+	# Dedicated Layer-5 StaticBody3D per locker so InteractionHighlighter locks onto each bay cleanly
+	var locker := StaticBody3D.new()
+	locker.name = "TurnoutLocker_%s" % role_id.capitalize().replace("_", "")
+	locker.collision_layer = COLLISION_PROPS
+	locker.collision_mask = 0
+	locker.position = Vector3(lx, _z0 + FLOOR_Y, lz)
+	locker.set_meta("display_name", display_name + " Turnout Locker")
+	locker.set_meta("locker_role", role_id)
+	turnout_lockers_root.add_child(locker)
+
+	var col := CollisionShape3D.new()
+	var bx := BoxShape3D.new()
+	bx.size = Vector3(TURNOUT_LOCKER_W, TURNOUT_LOCKER_H, TURNOUT_LOCKER_D)
+	col.shape = bx
+	col.position = Vector3(0.0, TURNOUT_LOCKER_H * 0.5, 0.0)
+	locker.add_child(col)
+
+	# 1. Single-draw red powder-coated open-wire steel locker frame + shelves
+	var cage_mi := MeshInstance3D.new()
+	cage_mi.name = "WireMeshFrame"
+	cage_mi.mesh = cage_mesh
+	_configure(cage_mi, LAYER_WORLD, VIS_END)
+	locker.add_child(cage_mi)
+
+	# 2. Lower matte-steel boot drip tray + coat hanger rod
+	_box(locker, Vector3(0.0, 0.062, 0.0), Vector3(TURNOUT_LOCKER_W - 0.06, 0.022, TURNOUT_LOCKER_D - 0.06), _mat_steel)
+	_cyl_x(locker, Vector3(0.0, 1.56, -0.02), 0.011, TURNOUT_LOCKER_W - 0.06, _mat_chrome)
+
+	# 3. Top header dark anodized nameplate plaque + crisp Label3D facing +Z
+	var front_z := TURNOUT_LOCKER_D * 0.5
+	_box(locker, Vector3(0.0, 1.98, front_z + 0.004), Vector3(TURNOUT_LOCKER_W - 0.04, 0.135, 0.016), _mat_nameplate)
+	var lbl := Label3D.new()
+	lbl.name = "NameplateLabel"
+	lbl.text = String(spec["plate"])
+	lbl.position = Vector3(0.0, 1.98, front_z + 0.016)
+	lbl.pixel_size = 0.0010   # 2 lines fit the 0.66 x 0.135 m plaque, clear of the red posts
+	lbl.font_size = 34
+	lbl.outline_size = 6
+	lbl.outline_modulate = Color(0.03, 0.04, 0.05)
+	lbl.modulate = Color(0.98, 0.96, 0.88)
+	lbl.shaded = false
+	lbl.double_sided = false
+	lbl.billboard = BaseMaterial3D.BILLBOARD_DISABLED
+	lbl.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	lbl.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	lbl.layers = LAYER_WORLD
+	lbl.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	lbl.visibility_range_end = VIS_END
+	lbl.visibility_range_end_margin = VIS_END * 0.10
+	locker.add_child(lbl)
+
+	# 4. Toggleable gear ensemble (hanging turnout coat, folded pants, bunker boots, spare Nomex hood & helmet)
+	var gear_group := Node3D.new()
+	gear_group.name = "LockerGearEnsemble"
+	locker.add_child(gear_group)
+	_build_locker_gear_ensemble(gear_group, helmet_rank)
+
+	var entry := {
+		"name": display_name,
+		"role": role_id,
+		"helmet_rank": helmet_rank,
+		"pos": Vector3(lx, _z0 + FLOOR_Y, lz),
+		"stand_pos": Vector3(lx, _z0 + FLOOR_Y, NORTH_WALL_Z + TURNOUT_LOCKER_D + 0.46),
+		"node": locker,
+		"gear_node": gear_group,
+		"occupied": true,
+	}
+	_turnout_lockers.append(entry)
+	_locker_by_role[role_id] = entry
+	placed_count += 1
+
+
+func _build_locker_wire_cage_mesh() -> ArrayMesh:
+	## Combines the entire red powder-coated steel frame, open-wire mesh back/side grids,
+	## upper helmet shelf & lower boot tray support into ONE draw call per locker.
+	var st := SurfaceTool.new()
+	st.begin(Mesh.PRIMITIVE_TRIANGLES)
+	st.set_material(_mat_locker_red)
+
+	var hw := TURNOUT_LOCKER_W * 0.5
+	var hd := TURNOUT_LOCKER_D * 0.5
+	var h := TURNOUT_LOCKER_H
+	var post := 0.030
+	var wire := 0.0085
+
+	# 4 square tubular corner posts
+	for sx: float in [-1.0, 1.0]:
+		for sz: float in [-1.0, 1.0]:
+			_st_box(st, Vector3(sx * (hw - post * 0.5), h * 0.5, sz * (hd - post * 0.5)), Vector3(post, h, post))
+
+	# Top perimeter rails, bottom perimeter rails & upper nameplate fascia frame
+	for ry: float in [0.055, 1.66, h - 0.018]:
+		_st_box(st, Vector3(0.0, ry, -hd + post * 0.5), Vector3(TURNOUT_LOCKER_W, 0.026, post))
+		_st_box(st, Vector3(0.0, ry, hd - post * 0.5), Vector3(TURNOUT_LOCKER_W, 0.026, post))
+		for sx: float in [-1.0, 1.0]:
+			_st_box(st, Vector3(sx * (hw - post * 0.5), ry, 0.0), Vector3(post, 0.026, TURNOUT_LOCKER_D))
+
+	# Top red header bar backing the nameplate
+	_st_box(st, Vector3(0.0, 1.98, hd - 0.014), Vector3(TURNOUT_LOCKER_W, 0.165, 0.028))
+
+	# Back open-wire mesh panel (Z = -hd + 0.014): 5 vertical + 12 horizontal steel wire rods
+	var back_z := -hd + 0.014
+	for vi in range(5):
+		var vx := lerpf(-hw + 0.08, hw - 0.08, float(vi) / 4.0)
+		_st_box(st, Vector3(vx, h * 0.5, back_z), Vector3(wire, h - 0.08, wire))
+	for hi in range(12):
+		var hy := lerpf(0.16, h - 0.12, float(hi) / 11.0)
+		_st_box(st, Vector3(0.0, hy, back_z), Vector3(TURNOUT_LOCKER_W - 0.05, wire, wire))
+
+	# Left & Right open-wire mesh side panels: 4 vertical + 12 horizontal steel wire rods each
+	for sx: float in [-1.0, 1.0]:
+		var side_x := sx * (hw - 0.014)
+		for vi in range(4):
+			var vz := lerpf(-hd + 0.08, hd - 0.08, float(vi) / 3.0)
+			_st_box(st, Vector3(side_x, h * 0.5, vz), Vector3(wire, h - 0.08, wire))
+		for hi in range(12):
+			var hy := lerpf(0.16, h - 0.12, float(hi) / 11.0)
+			_st_box(st, Vector3(side_x, hy, 0.0), Vector3(wire, wire, TURNOUT_LOCKER_D - 0.05))
+
+	# Ventilated top helmet shelf wire slats (Y = 1.665) & top cap wire grid (Y = h - 0.015)
+	for sy: float in [1.665, h - 0.015]:
+		for si in range(6):
+			var sz := lerpf(-hd + 0.06, hd - 0.06, float(si) / 5.0)
+			_st_box(st, Vector3(0.0, sy, sz), Vector3(TURNOUT_LOCKER_W - 0.05, wire, wire))
+		for xi in range(3):
+			var xx := lerpf(-hw + 0.14, hw - 0.14, float(xi) / 2.0)
+			_st_box(st, Vector3(xx, sy, 0.0), Vector3(wire, wire, TURNOUT_LOCKER_D - 0.05))
+
+	return st.commit()
+
+
+func _build_locker_gear_ensemble(gear_group: Node3D, helmet_rank: String) -> void:
+	## Populates one locker with:
+	##   - Authentic PF&R helmet on top shelf (Yellow / Red / Battalion Chief White)
+	##   - Hanging tan/gold turnout coat w/ lime-silver-lime NFPA triple-trim & radio pocket
+	##   - Spare Nomex flash hood on side hook
+	##   - Ready-to-step-into black bunker boots w/ folded turnout pants & triple-trim cuffs
+	# A. Top-shelf helmet (Y = 1.68, facing +Z into the Apparatus Bay)
+	var helmet_file := "pfr_helmet_traditional.glb" if helmet_rank == "yellow" else "pfr_helmet_captain.glb"
+	var helmet := _place_local(gear_group, helmet_file, Vector3(0.0, 1.675, 0.01), 0.0)
+	if helmet != null and helmet_rank == "white":
+		_apply_white_chief_helmet_material(helmet)
+
+	# B. Heavy steel hanger & hanging tan/gold PF&R turnout coat (Y = 0.78 .. 1.54)
+	_box(gear_group, Vector3(0.0, 1.525, -0.02), Vector3(0.42, 0.016, 0.018), _mat_chrome)
+	_box(gear_group, Vector3(0.0, 1.555, -0.02), Vector3(0.016, 0.048, 0.016), _mat_chrome)
+	# Coat torso, high storm collar, storm flap & hanging sleeves
+	_box(gear_group, Vector3(0.0, 1.15, -0.02), Vector3(0.38, 0.72, 0.16), _mat_turnout_tan)
+	_box(gear_group, Vector3(0.0, 1.52, -0.02), Vector3(0.20, 0.09, 0.14), _mat_turnout_tan)
+	_box(gear_group, Vector3(0.0, 1.15, 0.066), Vector3(0.065, 0.68, 0.018), _mat_turnout_tan)
+	for sx: float in [-1.0, 1.0]:
+		_box(gear_group, Vector3(sx * 0.225, 1.17, -0.01), Vector3(0.10, 0.62, 0.12), _mat_turnout_tan)
+		# Sleeve triple-trim cuffs (lime / silver / lime)
+		_box(gear_group, Vector3(sx * 0.225, 0.94, -0.01), Vector3(0.108, 0.056, 0.128), _mat_trim_lime)
+		_box(gear_group, Vector3(sx * 0.225, 0.94, -0.01), Vector3(0.112, 0.022, 0.132), _mat_trim_silver)
+	# Chest & hem NFPA lime/silver triple-trim bands on coat
+	for ty: float in [0.87, 1.24]:
+		_box(gear_group, Vector3(0.0, ty, -0.02), Vector3(0.392, 0.064, 0.172), _mat_trim_lime)
+		_box(gear_group, Vector3(0.0, ty, -0.02), Vector3(0.396, 0.024, 0.176), _mat_trim_silver)
+	# Left-chest black leather radio pocket + mic loop
+	_box(gear_group, Vector3(-0.10, 1.36, 0.072), Vector3(0.085, 0.13, 0.028), _mat_boot_black)
+
+	# C. Spare cream/tan Nomex flash hood draped on right interior hook
+	_box(gear_group, Vector3(0.285, 1.44, 0.05), Vector3(0.048, 0.016, 0.016), _mat_chrome)
+	_box(gear_group, Vector3(0.265, 1.31, 0.05), Vector3(0.075, 0.24, 0.11), _mat_nomex)
+	_box(gear_group, Vector3(0.265, 1.19, 0.05), Vector3(0.092, 0.085, 0.14), _mat_nomex)
+
+	# D. Ready-to-step-into black rubber bunker boots + folded tan/gold turnout pants on lower boot tray
+	for sx: float in [-0.11, 0.11]:
+		# Boot sole + foot pointing +Z + upper rubber shaft
+		_box(gear_group, Vector3(sx, 0.095, 0.045), Vector3(0.115, 0.042, 0.285), _mat_boot_black)
+		_box(gear_group, Vector3(sx, 0.125, 0.145), Vector3(0.118, 0.048, 0.085), _mat_boot_yellow)  # steel-toe safety cap
+		_cyl_y(gear_group, Vector3(sx, 0.245, -0.015), 0.058, 0.30, _mat_boot_black)
+	# Folded/puddled turnout pants cuffed cleanly over boots ready to step into
+	_box(gear_group, Vector3(0.0, 0.265, -0.015), Vector3(0.38, 0.22, 0.23), _mat_turnout_tan)
+	_box(gear_group, Vector3(0.0, 0.395, -0.015), Vector3(0.41, 0.075, 0.25), _mat_turnout_tan)  # rolled waistband cuff
+	# Reflective lime/silver triple-trim cuff band wrapped around folded turnout pants
+	_box(gear_group, Vector3(0.0, 0.235, -0.015), Vector3(0.392, 0.062, 0.242), _mat_trim_lime)
+	_box(gear_group, Vector3(0.0, 0.235, -0.015), Vector3(0.396, 0.022, 0.246), _mat_trim_silver)
+	# Red elastic turnout suspenders draped neatly over pants rim
+	for sx: float in [-0.14, 0.14]:
+		_box(gear_group, Vector3(sx, 0.425, 0.095), Vector3(0.036, 0.09, 0.024), _mat_suspender_red)
+
+
+func _apply_white_chief_helmet_material(helmet_root: Node) -> void:
+	## Overrides ONLY the shell surface(s) of a Battalion Chief helmet instance to glossy white
+	## without mutating any shared GLB material (preserving black brim trim, lime tetras & gold shield).
+	for child in helmet_root.find_children("*", "MeshInstance3D", true, false):
+		var mi := child as MeshInstance3D
+		if mi == null or mi.mesh == null:
+			continue
+		for s in range(mi.mesh.get_surface_count()):
+			var mat := mi.get_active_material(s)
+			var is_shell := false
+			if mat != null:
+				var mname := mat.resource_name.to_lower()
+				if "helmet_red" in mname or "helmet_yel" in mname or "shell" in mname:
+					is_shell = true
+				elif mat is BaseMaterial3D:
+					var c := (mat as BaseMaterial3D).albedo_color
+					if c.r > 0.45 and c.g < 0.22 and c.b < 0.22:
+						is_shell = true
+			if is_shell:
+				mi.set_surface_override_material(s, _mat_helmet_white)
+
+
+func _build_locker_bay_strip_light() -> void:
+	## Subtle warm architectural overhead emissive LED light bar above the 5-locker bank
+	## (ZERO extra OmniLights to preserve 60 FPS!).
+	var bank_cx := TURNOUT_LOCKER_START_X + TURNOUT_LOCKER_STEP_X * float(TURNOUT_LOCKER_SPECS.size() - 1) * 0.5
+	var bank_w := TURNOUT_LOCKER_STEP_X * float(TURNOUT_LOCKER_SPECS.size() - 1) + TURNOUT_LOCKER_W + 0.08
+	var bar_y := FLOOR_Y + TURNOUT_LOCKER_H + 0.12
+	var bar_z := NORTH_WALL_Z + 0.18
+
+	var housing := BoxMesh.new()
+	housing.size = Vector3(bank_w, 0.055, 0.12)
+	housing.material = _mat_steel
+	var h_mi := MeshInstance3D.new()
+	h_mi.name = "TurnoutLockerBay_LightHousing"
+	h_mi.mesh = housing
+	h_mi.position = Vector3(bank_cx, _z0 + bar_y, bar_z)
+	_configure(h_mi, LAYER_WORLD, VIS_END)
+	h_mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	turnout_lockers_root.add_child(h_mi)
+
+	var diffuser := BoxMesh.new()
+	diffuser.size = Vector3(bank_w - 0.10, 0.018, 0.075)
+	diffuser.material = _mat_strip_glow
+	var d_mi := MeshInstance3D.new()
+	d_mi.name = "TurnoutLockerBay_WarmStripLED"
+	d_mi.mesh = diffuser
+	d_mi.position = Vector3(bank_cx, _z0 + bar_y - 0.030, bar_z + 0.012)
+	_configure(d_mi, LAYER_WORLD, VIS_END)
+	d_mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	turnout_lockers_root.add_child(d_mi)
+
+
+func _normalize_locker_role(role: String) -> String:
+	var low := role.strip_edges().to_lower()
+	if low.is_empty():
+		return ""
+	if _locker_by_role.has(low):
+		return low
+	if "driver" in low or "cole" in low or "engineer" in low:
+		return "driver"
+	if "officer" in low or "captain" in low or "capt" in low or "lindholm" in low:
+		return "officer"
+	if "nozzle" in low or "reyes" in low:
+		return "nozzle"
+	if "hydrant" in low or "brooks" in low:
+		return "hydrant"
+	if "chief" in low or "c4" in low or "battalion" in low or "vance" in low:
+		return "chief_c4"
+	return ""
 
 
 func _populate_east_pier() -> void:
@@ -200,13 +565,60 @@ func _make_materials() -> void:
 	_mat_steel.albedo_color = Color(0.20, 0.21, 0.23)
 	_mat_steel.metallic = 0.7
 	_mat_steel.roughness = 0.45
+	_mat_chrome = StandardMaterial3D.new()
+	_mat_chrome.albedo_color = Color(0.80, 0.82, 0.85)
+	_mat_chrome.metallic = 0.92
+	_mat_chrome.roughness = 0.22
 	_mat_red = StandardMaterial3D.new()
 	_mat_red.albedo_color = Color(0.62, 0.05, 0.06)
 	_mat_red.roughness = 0.35
+	_mat_locker_red = StandardMaterial3D.new()
+	_mat_locker_red.albedo_color = Color(0.70, 0.05, 0.06)
+	_mat_locker_red.metallic = 0.38
+	_mat_locker_red.roughness = 0.30
 	_mat_top = StandardMaterial3D.new()
 	_mat_top.albedo_color = Color(0.66, 0.68, 0.70)
 	_mat_top.metallic = 0.85
 	_mat_top.roughness = 0.38
+	_mat_turnout_tan = StandardMaterial3D.new()
+	_mat_turnout_tan.albedo_color = Color(0.68, 0.56, 0.34)
+	_mat_turnout_tan.roughness = 0.86
+	_mat_trim_lime = StandardMaterial3D.new()
+	_mat_trim_lime.albedo_color = Color(0.76, 0.95, 0.14)
+	_mat_trim_lime.roughness = 0.38
+	_mat_trim_lime.emission_enabled = true
+	_mat_trim_lime.emission = Color(0.68, 0.88, 0.10)
+	_mat_trim_lime.emission_energy_multiplier = 0.28
+	_mat_trim_silver = StandardMaterial3D.new()
+	_mat_trim_silver.albedo_color = Color(0.88, 0.90, 0.93)
+	_mat_trim_silver.metallic = 0.72
+	_mat_trim_silver.roughness = 0.20
+	_mat_boot_black = StandardMaterial3D.new()
+	_mat_boot_black.albedo_color = Color(0.08, 0.08, 0.09)
+	_mat_boot_black.roughness = 0.54
+	_mat_boot_yellow = StandardMaterial3D.new()
+	_mat_boot_yellow.albedo_color = Color(0.92, 0.74, 0.08)
+	_mat_boot_yellow.roughness = 0.42
+	_mat_nomex = StandardMaterial3D.new()
+	_mat_nomex.albedo_color = Color(0.87, 0.83, 0.72)
+	_mat_nomex.roughness = 0.92
+	_mat_nameplate = StandardMaterial3D.new()
+	_mat_nameplate.albedo_color = Color(0.07, 0.08, 0.10)
+	_mat_nameplate.metallic = 0.45
+	_mat_nameplate.roughness = 0.35
+	_mat_strip_glow = StandardMaterial3D.new()
+	_mat_strip_glow.albedo_color = Color(1.0, 0.94, 0.82)
+	_mat_strip_glow.roughness = 0.20
+	_mat_strip_glow.emission_enabled = true
+	_mat_strip_glow.emission = Color(1.0, 0.90, 0.72)
+	_mat_strip_glow.emission_energy_multiplier = 2.4
+	_mat_helmet_white = StandardMaterial3D.new()
+	_mat_helmet_white.albedo_color = Color(0.95, 0.96, 0.98)
+	_mat_helmet_white.metallic = 0.08
+	_mat_helmet_white.roughness = 0.18
+	_mat_suspender_red = StandardMaterial3D.new()
+	_mat_suspender_red.albedo_color = Color(0.74, 0.08, 0.08)
+	_mat_suspender_red.roughness = 0.78
 
 
 func _instance(file: String) -> Node3D:
@@ -267,6 +679,80 @@ func _box(parent: Node3D, pos: Vector3, size: Vector3, mat: Material) -> void:
 	mi.position = pos + (Vector3(0.0, _z0, 0.0) if parent == self else Vector3.ZERO)
 	_configure(mi, LAYER_WORLD, VIS_END)
 	parent.add_child(mi)
+
+
+func _cyl_y(parent: Node3D, pos: Vector3, radius: float, height: float, mat: Material) -> void:
+	var cm := CylinderMesh.new()
+	cm.top_radius = radius
+	cm.bottom_radius = radius
+	cm.height = height
+	cm.radial_segments = 14
+	cm.material = mat
+	var mi := MeshInstance3D.new()
+	mi.mesh = cm
+	mi.position = pos
+	_configure(mi, LAYER_WORLD, VIS_END)
+	parent.add_child(mi)
+
+
+func _cyl_x(parent: Node3D, pos: Vector3, radius: float, length: float, mat: Material) -> void:
+	var cm := CylinderMesh.new()
+	cm.top_radius = radius
+	cm.bottom_radius = radius
+	cm.height = length
+	cm.radial_segments = 12
+	cm.material = mat
+	var mi := MeshInstance3D.new()
+	mi.mesh = cm
+	mi.position = pos
+	mi.rotation_degrees = Vector3(0.0, 0.0, 90.0)
+	_configure(mi, LAYER_WORLD, VIS_END)
+	parent.add_child(mi)
+
+
+static func _st_box(st: SurfaceTool, c: Vector3, s: Vector3) -> void:
+	var hx := s.x * 0.5
+	var hy := s.y * 0.5
+	var hz := s.z * 0.5
+	# +Z
+	_st_quad(st, Vector3(0, 0, 1),
+		c + Vector3(-hx, hy, hz), c + Vector3(hx, hy, hz),
+		c + Vector3(hx, -hy, hz), c + Vector3(-hx, -hy, hz))
+	# -Z
+	_st_quad(st, Vector3(0, 0, -1),
+		c + Vector3(hx, hy, -hz), c + Vector3(-hx, hy, -hz),
+		c + Vector3(-hx, -hy, -hz), c + Vector3(hx, -hy, -hz))
+	# +X
+	_st_quad(st, Vector3(1, 0, 0),
+		c + Vector3(hx, hy, hz), c + Vector3(hx, hy, -hz),
+		c + Vector3(hx, -hy, -hz), c + Vector3(hx, -hy, hz))
+	# -X
+	_st_quad(st, Vector3(-1, 0, 0),
+		c + Vector3(-hx, hy, -hz), c + Vector3(-hx, hy, hz),
+		c + Vector3(-hx, -hy, hz), c + Vector3(-hx, -hy, -hz))
+	# +Y
+	_st_quad(st, Vector3(0, 1, 0),
+		c + Vector3(-hx, hy, -hz), c + Vector3(hx, hy, -hz),
+		c + Vector3(hx, hy, hz), c + Vector3(-hx, hy, hz))
+	# -Y
+	_st_quad(st, Vector3(0, -1, 0),
+		c + Vector3(-hx, -hy, hz), c + Vector3(hx, -hy, hz),
+		c + Vector3(hx, -hy, -hz), c + Vector3(-hx, -hy, -hz))
+
+
+static func _st_quad(st: SurfaceTool, n: Vector3, v0: Vector3, v1: Vector3, v2: Vector3, v3: Vector3) -> void:
+	st.set_normal(n)
+	st.add_vertex(v0)
+	st.set_normal(n)
+	st.add_vertex(v1)
+	st.set_normal(n)
+	st.add_vertex(v2)
+	st.set_normal(n)
+	st.add_vertex(v0)
+	st.set_normal(n)
+	st.add_vertex(v2)
+	st.set_normal(n)
+	st.add_vertex(v3)
 
 
 func _legs(c: Vector3, w: float, d: float, h: float) -> void:

@@ -15,16 +15,68 @@ extends Node3D
 const DIR := "res://assets_v4/"
 const VIS_END := 75.0
 const VIS_MARGIN := 7.5
+const STEAM_VIS_END := 20.0
+const STEAM_VIS_MARGIN := 2.5
 const LAYER_WORLD := 1
 const COLLISION_PROPS := 16  # Physics Layer 5 (bit 16), shared with lockers & bay gear
+const ALARM_AUTO_DIM_SEC := 18.0
 
 # Exact Station 9 slab elevations relative to world_data.st9_z0 (~48.60 m)
 const FLOOR1_Y := 0.16
 const FLOOR2_Y := 4.19
+const NORTH_WALL_Z := -13.53   # Bay 2 brick, faces +Z (same as PFRStation9Gear)
+
+# 4 Floor 2 East Dormitory Bunks (all cleanly inside DORM bounds, clear of stairwell X > +0.5 & brass pole (1.5, -2.03))
+const DORM_BUNK_SPECS: Array[Dictionary] = [
+	{
+		"id": 1,
+		"label": "BUNK 1 — ENG. COLE (DRIVER)",
+		"crew": "ENG. COLE",
+		"role": "driver",
+		"bed_pos": Vector3(-7.20, FLOOR2_Y, 6.10),
+		"bed_yaw": 0.0,
+		"nightstand_pos": Vector3(-7.95, FLOOR2_Y, 7.35),
+		"stand_pos": Vector3(-5.55, FLOOR2_Y, 6.10),
+	},
+	{
+		"id": 2,
+		"label": "BUNK 2 — CAPT. LINDHOLM (OFFICER)",
+		"crew": "CAPT. LINDHOLM",
+		"role": "officer",
+		"bed_pos": Vector3(-7.20, FLOOR2_Y, 1.10),
+		"bed_yaw": 0.0,
+		"nightstand_pos": Vector3(-7.95, FLOOR2_Y, 0.05),
+		"stand_pos": Vector3(-5.55, FLOOR2_Y, 1.10),
+	},
+	{
+		"id": 3,
+		"label": "BUNK 3 — FF REYES (NOZZLE)",
+		"crew": "FF REYES",
+		"role": "nozzle",
+		"bed_pos": Vector3(-1.72, FLOOR2_Y, 2.90),
+		"bed_yaw": 0.0,
+		"nightstand_pos": Vector3(-0.22, FLOOR2_Y, 2.90),
+		"stand_pos": Vector3(-1.72, FLOOR2_Y, 4.10),
+	},
+	{
+		"id": 4,
+		"label": "BUNK 4 — FF BROOKS (HYDRANT)",
+		"crew": "FF BROOKS",
+		"role": "hydrant",
+		"bed_pos": Vector3(-2.25, FLOOR2_Y, 7.25),
+		"bed_yaw": 0.0,
+		"nightstand_pos": Vector3(-0.70, FLOOR2_Y, 7.25),
+		"stand_pos": Vector3(-2.90, FLOOR2_Y, 6.00),
+	},
+]
 
 var floor1_root: Node3D
 var floor2_root: Node3D
 var interior_lights: Array[OmniLight3D] = []
+var alarm_light: OmniLight3D
+var bay_alarm_light: OmniLight3D
+var alarm_bars: Array[Node3D] = []
+var status_board_node: Node3D
 var placed_count: int = 0
 var collider_count: int = 0
 
@@ -33,6 +85,21 @@ var _is_setup: bool = false
 var _body_f1: StaticBody3D
 var _body_f2: StaticBody3D
 var _scene_cache: Dictionary = {}
+
+# Live BOEC Station Alerting state
+var _alarm_active: bool = false
+var _alarm_elapsed: float = 0.0
+
+# Anchors & live UI displays
+var _bunk_beds: Array[Dictionary] = []
+var _interactive_props: Array[Dictionary] = []
+var _coffee_steam_emitters: Array[CPUParticles3D] = []
+var _status_e9_lbl: Label3D
+var _status_c4_lbl: Label3D
+var _status_call_lbl: Label3D
+var _status_e9: String = "IN QUARTERS"
+var _status_c4: String = "IN QUARTERS"
+var _status_call: String = "STANDBY — NO ACTIVE DISPATCH"
 
 # Shared procedural accent PBR materials
 var _mat_oak: StandardMaterial3D
@@ -45,6 +112,15 @@ var _mat_red: StandardMaterial3D
 var _mat_ceramic: StandardMaterial3D
 var _mat_coffee: StandardMaterial3D
 var _mat_lamp_shade: StandardMaterial3D
+var _mat_alarm_housing: StandardMaterial3D
+var _mat_alarm_led: StandardMaterial3D
+var _mat_wool_blanket: StandardMaterial3D
+var _mat_wool_stripe: StandardMaterial3D
+var _mat_clock_body: StandardMaterial3D
+var _mat_clock_led: StandardMaterial3D
+var _mat_board_frame: StandardMaterial3D
+var _mat_board_glass: StandardMaterial3D
+var _mat_namecard_bg: StandardMaterial3D
 
 
 func setup(wd: WorldData) -> void:
@@ -52,6 +128,7 @@ func setup(wd: WorldData) -> void:
 		return
 	_is_setup = true
 	name = "Station9_LivingInterior"
+	set_process(false)  # Zero idle CPU cost until trigger_station_alarm(true) activates
 	if wd:
 		_z0 = wd.st9_z0
 
@@ -87,13 +164,128 @@ func setup(wd: WorldData) -> void:
 	_populate_floor2_center_kitchen_dining()
 	_populate_floor2_east_dormitory()
 
+	# --- BOEC RED STATION ALERTING LIGHT BARS + SHADOWLESS RED ALARM LIGHT (IDLE = OFF) ---
+	_add_boec_station_alerting_system()
+
 	# --- 2 WARM SHADOWLESS INTERIOR CEILING LIGHTS (distance-faded cleanly at 75 m) ---
 	_add_warm_ceiling_lights()
 	_add_interior_reflection_probe_and_ceiling_seal()
 
-	print("[Station9 Living Interior] Placed %d hero GLBs | %d Layer-5 colliders | %d warm ceiling lights (culled @ %.0fm)" % [
-		placed_count, collider_count, interior_lights.size(), VIS_END
+	print("[Station9 Living Interior] Placed %d hero GLBs | %d Layer-5 colliders | %d warm ceiling lights | %d BOEC alarm bars | %d bunks (culled @ %.0fm)" % [
+		placed_count, collider_count, interior_lights.size(), alarm_bars.size(), _bunk_beds.size(), VIS_END
 	])
+
+
+func _process(delta: float) -> void:
+	if not _alarm_active:
+		set_process(false)
+		return
+	_alarm_elapsed += delta
+	if _alarm_elapsed >= ALARM_AUTO_DIM_SEC:
+		trigger_station_alarm(false)
+		return
+
+	# Smooth authentic PF&R BOEC red station alerting pulse w/ graceful fade-out in final 2.5s
+	var env := 1.0
+	if _alarm_elapsed > ALARM_AUTO_DIM_SEC - 2.5:
+		env = clampf((ALARM_AUTO_DIM_SEC - _alarm_elapsed) / 2.5, 0.0, 1.0)
+	var pulse := 0.55 + 0.45 * sin(_alarm_elapsed * 5.2)
+	if _mat_alarm_led != null:
+		_mat_alarm_led.emission_energy_multiplier = lerpf(0.15, 5.4, pulse * env)
+	if alarm_light != null and is_instance_valid(alarm_light):
+		alarm_light.light_energy = 3.2 * pulse * env
+	if bay_alarm_light != null and is_instance_valid(bay_alarm_light):
+		bay_alarm_light.light_energy = 3.2 * pulse * env
+
+
+## Activates or clears the Portland Fire BOEC Red Station Alerting lights across Floor 1 & Floor 2.
+## Auto-dims after 18s; dedicated shadowless red OmniLight3D stays visible=false when idle (zero FPS cost).
+func trigger_station_alarm(active: bool) -> void:
+	_alarm_active = active
+	_alarm_elapsed = 0.0
+	if active:
+		if _mat_alarm_led != null:
+			_mat_alarm_led.albedo_color = Color(0.95, 0.06, 0.04)
+			_mat_alarm_led.emission_energy_multiplier = 4.6
+		if alarm_light != null and is_instance_valid(alarm_light):
+			alarm_light.light_energy = 3.0
+			alarm_light.visible = true
+		if bay_alarm_light != null and is_instance_valid(bay_alarm_light):
+			bay_alarm_light.light_energy = 3.0
+			bay_alarm_light.visible = true
+		set_process(true)
+	else:
+		if _mat_alarm_led != null:
+			_mat_alarm_led.albedo_color = Color(0.28, 0.02, 0.02)
+			_mat_alarm_led.emission_energy_multiplier = 0.15
+		if alarm_light != null and is_instance_valid(alarm_light):
+			alarm_light.light_energy = 0.0
+			alarm_light.visible = false
+		if bay_alarm_light != null and is_instance_valid(bay_alarm_light):
+			bay_alarm_light.light_energy = 0.0
+			bay_alarm_light.visible = false
+		set_process(false)
+
+
+func is_station_alarm_active() -> bool:
+	return _alarm_active
+
+
+## Returns world-space anchors for all 4 Floor 2 dormitory bunks (using _z0 + FLOOR2_Y)
+## so FirehouseLifeAndUI's sleep/nap system snaps cleanly to every 3D bed.
+func get_bunk_beds() -> Array[Dictionary]:
+	var out: Array[Dictionary] = []
+	for b in _bunk_beds:
+		out.append({
+			"id": int(b["id"]),
+			"label": String(b["label"]),
+			"pos": b["pos"] as Vector3,
+			"stand_pos": b["stand_pos"] as Vector3,
+			"node": b["node"] as Node3D,
+		})
+	return out
+
+
+## Returns world-space interactive station props (Coffee Maker, Watch Desk CAD, Gym Rack, Dorm Bunks).
+func get_interactive_station_props() -> Array[Dictionary]:
+	var out: Array[Dictionary] = []
+	for p in _interactive_props:
+		out.append({
+			"id": String(p["id"]),
+			"kind": String(p["kind"]),
+			"label": String(p["label"]),
+			"prompt": String(p["prompt"]),
+			"pos": p["pos"] as Vector3,
+			"stand_pos": p["stand_pos"] as Vector3,
+			"node": p["node"] as Node3D,
+		})
+	return out
+
+
+## Updates the glowing Floor 1 Watch Office "STATION 9 — FMA 09 STATUS BOARD" wall display.
+func update_status_board(e9_status: String, c4_status: String, call_text: String) -> void:
+	_status_e9 = e9_status.strip_edges().to_upper() if not e9_status.strip_edges().is_empty() else "IN QUARTERS"
+	_status_c4 = c4_status.strip_edges().to_upper() if not c4_status.strip_edges().is_empty() else "IN QUARTERS"
+	_status_call = call_text.strip_edges().to_upper() if not call_text.strip_edges().is_empty() else "STANDBY — NO ACTIVE DISPATCH"
+
+	if _status_e9_lbl != null and is_instance_valid(_status_e9_lbl):
+		_status_e9_lbl.text = "E9  %s" % _status_e9
+		_status_e9_lbl.modulate = _unit_status_color(_status_e9)
+	if _status_c4_lbl != null and is_instance_valid(_status_c4_lbl):
+		_status_c4_lbl.text = "C4  %s" % _status_c4
+		_status_c4_lbl.modulate = _unit_status_color(_status_c4)
+	if _status_call_lbl != null and is_instance_valid(_status_call_lbl):
+		_status_call_lbl.text = "ACTIVE CALL:\n%s" % _status_call
+		var is_standby := ("STANDBY" in _status_call or "NONE" in _status_call or "NO ACTIVE" in _status_call)
+		_status_call_lbl.modulate = Color(0.68, 0.86, 0.96) if is_standby else Color(1.0, 0.80, 0.24)
+
+
+func get_status_board_state() -> Dictionary:
+	return {
+		"e9_status": _status_e9,
+		"c4_status": _status_c4,
+		"call_text": _status_call,
+	}
 
 
 # =============================================================================
@@ -103,8 +295,11 @@ func setup(wd: WorldData) -> void:
 func _populate_floor1_watch_office() -> void:
 	## West Watch Office (X in [-24.0..-18.5], Z in [+0.5..+3.7]):
 	## Dispatch console w/ dual glowing CAD monitors, backlit FMA 09 wall map, red hotline phone,
-	## 6-bay Motorola APX charger bank & twin rolling dispatch chairs!
+	## 6-bay Motorola APX charger bank, glowing "STATION 9 — FMA 09 STATUS BOARD" & twin rolling chairs!
 	var desk_pos := Vector3(-20.50, FLOOR1_Y, 2.68)
+	var desk_anchor := _group(floor1_root, desk_pos, 0.0)
+	desk_anchor.name = "WatchOffice_CAD_Desk"
+	desk_anchor.set_meta("display_name", "Open BOEC CAD Dispatch")
 	_place(floor1_root, "st9_int_watch_desk.glb", desk_pos, 180.0)
 	# Solid Layer-5 desk console + rear map stand colliders
 	_add_solid(_body_f1, Vector3(-20.50, FLOOR1_Y + 0.56, 2.42), Vector3(2.26, 1.12, 0.90))
@@ -114,16 +309,36 @@ func _populate_floor1_watch_office() -> void:
 	_build_rolling_chair(floor1_root, Vector3(-20.97, FLOOR1_Y, 1.56), 16.0)
 	_build_rolling_chair(floor1_root, Vector3(-19.97, FLOOR1_Y, 1.56), -18.0)
 
+	# Glowing Floor 1 Watch Office "STATION 9 — FMA 09 STATUS BOARD" wall display (South wall, facing -Z)
+	_build_watch_office_status_board(Vector3(-23.15, FLOOR1_Y + 1.82, 3.66))
+
+	_register_interactive_prop(
+		"watch_desk", "cad", "Open BOEC CAD Dispatch",
+		Vector3(-20.50, _z0 + FLOOR1_Y + 0.90, 2.68),
+		Vector3(-20.50, _z0 + FLOOR1_Y, 1.35),
+		desk_anchor
+	)
+
 
 func _populate_floor1_gym() -> void:
 	## Firehouse Fitness Gym (X in [-3.1..+2.8], Z in [+1.5..+7.4], black rubber floor mat):
 	## Heavy steel power squat rack + loaded Olympic barbell w/ bumper plates + 2-tier dumbbell rack!
 	## Keeps existing gym_bench_press at (0.4, 5.8), treadmills, stairs & partition wall 100% clear.
 	var rack_pos := Vector3(-1.72, FLOOR1_Y, 3.45)
+	var rack_anchor := _group(floor1_root, rack_pos, 0.0)
+	rack_anchor.name = "FirehouseGym_SquatRack"
+	rack_anchor.set_meta("display_name", "Firehouse Workout")
 	_place(floor1_root, "st9_int_gym_rack.glb", rack_pos, 90.0)
 	# Solid Layer-5 squat rack upright frame & dumbbell rack colliders (rotated +90 deg)
 	_add_solid(_body_f1, Vector3(-1.76, FLOOR1_Y + 1.13, 3.69), Vector3(1.30, 2.26, 1.32))
 	_add_solid(_body_f1, Vector3(-1.72, FLOOR1_Y + 0.44, 2.61), Vector3(1.30, 0.88, 0.50))
+
+	_register_interactive_prop(
+		"gym_rack", "gym", "Firehouse Workout",
+		Vector3(-1.72, _z0 + FLOOR1_Y + 1.00, 3.45),
+		Vector3(-0.65, _z0 + FLOOR1_Y, 3.45),
+		rack_anchor
+	)
 
 
 func _populate_floor1_lounge_and_dining() -> void:
@@ -177,15 +392,28 @@ func _populate_floor2_center_kitchen_dining() -> void:
 	## Commercial 6-burner stainless firehouse range + hood + Bunn coffee maker,
 	## Butcher-block & stainless kitchen counter island w/ coffee pot & mugs,
 	## Heavy oak 8-seat Portland firehouse crew dining table w/ plates, mugs & benches!
-	# 1. Commercial 6-burner stainless firehouse range + overhead hood + coffee maker (flush along N galley wall Z=+2.79)
+	# 1. Commercial 6-burner stainless firehouse range + overhead hood + Bunn coffee maker (flush along N galley wall Z=+2.79)
 	var range_pos := Vector3(-15.10, FLOOR2_Y, 3.19)
 	_place(floor2_root, "st9_int_kitchen_range.glb", range_pos, 0.0)
 	_add_solid(_body_f2, Vector3(-15.10, FLOOR2_Y + 0.55, 3.19), Vector3(1.84, 1.10, 0.80))
+
+	# Bunn coffee pot gentle rising steam wisps (CPUParticles3D, strictly culled at 20m!)
+	var coffee_anchor := _group(floor2_root, Vector3(-14.50, FLOOR2_Y + 1.15, 3.15), 0.0)
+	coffee_anchor.name = "FirehouseCoffeeStation"
+	coffee_anchor.set_meta("display_name", "Pour Firehouse Coffee")
+	_add_coffee_steam_particles(floor2_root, Vector3(-14.50, FLOOR2_Y + 1.52, 3.15), "BunnCoffee_SteamWisps")
+	_register_interactive_prop(
+		"coffee_maker", "coffee", "Pour Firehouse Coffee",
+		Vector3(-14.50, _z0 + FLOOR2_Y + 1.15, 3.15),
+		Vector3(-14.50, _z0 + FLOOR2_Y, 4.05),
+		coffee_anchor
+	)
 
 	# 2. Kitchen counter island w/ commercial stainless coffee pot & ceramic mugs (adjacent along N galley wall)
 	var isl_pos := Vector3(-13.15, FLOOR2_Y, 3.12)
 	_build_kitchen_island(floor2_root, isl_pos)
 	_add_solid(_body_f2, isl_pos + Vector3(0.0, 0.46, 0.0), Vector3(1.74, 0.92, 0.66))
+	_add_coffee_steam_particles(floor2_root, isl_pos + Vector3(-0.38, 1.18, 0.04), "IslandPot_SteamWisps")
 
 	# 3. Heavy oak 8-seat Portland firehouse crew dining table w/ plates, mugs & benches
 	var dt_pos := Vector3(-10.10, FLOOR2_Y, 3.60)
@@ -196,23 +424,117 @@ func _populate_floor2_center_kitchen_dining() -> void:
 
 func _populate_floor2_east_dormitory() -> void:
 	## East Dormitory Bunkroom (X in [-8.3..-0.5], leaving east stairwell X > +0.5 & brass fire pole 100% clear!):
-	## 4 solid oak/steel firehouse dormitory twin beds w/ folded PF&R navy wool blankets & pillows,
-	## plus 4 oak nightstands & 4 glowing warm bedside reading lamps!
-	var dorm_sets := [
-		# [bed_pos, bed_yaw, nightstand_pos]
-		[Vector3(-7.20, FLOOR2_Y, 6.10), 0.0, Vector3(-7.95, FLOOR2_Y, 7.35)],  # Dorm S3 (encases legacy block bed cleanly)
-		[Vector3(-7.20, FLOOR2_Y, 1.10), 0.0, Vector3(-7.95, FLOOR2_Y, 0.05)],  # Dorm N3 (encases legacy block bed cleanly)
-		[Vector3(-1.72, FLOOR2_Y, 2.90), 0.0, Vector3(-0.22, FLOOR2_Y, 2.90)],  # East Dorm North Bay (clear of X=-3.0 wall!)
-		[Vector3(-2.25, FLOOR2_Y, 7.25), 0.0, Vector3(-0.70, FLOOR2_Y, 7.25)],  # East Dorm South Bay
-	]
-	for ds in dorm_sets:
-		var bpos: Vector3 = ds[0]
-		var byaw: float = ds[1]
-		var npos: Vector3 = ds[2]
-		_place(floor2_root, "st9_int_bunk_bed.glb", bpos, byaw)
+	## 4 solid oak/steel firehouse dormitory twin beds w/ folded PF&R wool blankets, bedside crew name cards,
+	## plus 4 oak nightstands, glowing warm bedside reading lamps & digital alarm clock radios!
+	for spec in DORM_BUNK_SPECS:
+		var bid: int = int(spec["id"])
+		var blabel: String = String(spec["label"])
+		var bcrew: String = String(spec["crew"])
+		var bpos: Vector3 = spec["bed_pos"] as Vector3
+		var byaw: float = float(spec["bed_yaw"])
+		var npos: Vector3 = spec["nightstand_pos"] as Vector3
+		var spos: Vector3 = spec["stand_pos"] as Vector3
+
+		var bunk_anchor := _group(floor2_root, bpos, byaw)
+		bunk_anchor.name = "DormBunk_%d" % bid
+		bunk_anchor.set_meta("display_name", blabel)
+		bunk_anchor.set_meta("bunk_id", bid)
+
+		var bed_inst := _place(floor2_root, "st9_int_bunk_bed.glb", bpos, byaw)
+		if bed_inst != null:
+			bed_inst.set_meta("display_name", blabel)
 		_add_solid(_body_f2, bpos + Vector3(0.0, 0.36, 0.0), Vector3(2.16, 0.72, 1.24))
-		_build_nightstand_and_lamp(floor2_root, npos)
+
+		# Neatly folded PF&R heritage wool throw blanket across foot of bed + crisp crew name card on headboard
+		_decorate_dorm_bunk(bunk_anchor, bcrew, bid)
+
+		_build_nightstand_and_lamp(floor2_root, npos, bid)
 		_add_solid(_body_f2, npos + Vector3(0.0, 0.28, 0.0), Vector3(0.54, 0.56, 0.54))
+
+		var world_bed_pos := bpos + Vector3(0.0, _z0, 0.0)
+		var world_stand_pos := spos + Vector3(0.0, _z0, 0.0)
+		_bunk_beds.append({
+			"id": bid,
+			"label": blabel,
+			"pos": world_bed_pos,
+			"stand_pos": world_stand_pos,
+			"node": bunk_anchor,
+		})
+		_register_interactive_prop(
+			"dorm_bunk_%d" % bid, "bunk", "Rest / Sleep Until Next Call",
+			world_bed_pos + Vector3(0.0, 0.55, 0.0),
+			world_stand_pos,
+			bunk_anchor
+		)
+
+
+# =============================================================================
+# BOEC RED STATION ALERTING SYSTEM (IDLE = ZERO EXTRA OMNILIGHT COST)
+# =============================================================================
+
+func _add_boec_station_alerting_system() -> void:
+	## Authentic Portland Fire BOEC architectural red LED station alerting light bars in:
+	##   - Floor 2 East Dormitory (above west & east bunk bays!)
+	##   - Floor 2 Kitchen Galley & West Dayroom
+	##   - Floor 1 Watch Office & Apparatus Bay personnel doorway (both sides!)
+	##   - Bay 2 north brick wall above the 5 personalized turnout lockers
+	var bay2_z := NORTH_WALL_Z + 0.037   # Housing is 0.072 deep: its back sits flush on the brick
+	var bar_specs := [
+		[floor2_root, "BOEC_AlertBar_F2_DormWest",  Vector3(-6.80, FLOOR2_Y + 2.62, 4.59),   0.0, 0.92],
+		[floor2_root, "BOEC_AlertBar_F2_DormEast",  Vector3(-1.95, FLOOR2_Y + 2.68, 4.50),   0.0, 0.96],
+		[floor2_root, "BOEC_AlertBar_F2_Kitchen",   Vector3(-13.15, FLOOR2_Y + 2.62, 2.79),  0.0, 0.92],
+		[floor2_root, "BOEC_AlertBar_F2_Dayroom",   Vector3(-19.26, FLOOR2_Y + 2.52, 3.85), -90.0, 0.88],
+		[floor1_root, "BOEC_AlertBar_F1_Watch",     Vector3(-20.50, FLOOR1_Y + 2.78, 3.66), 180.0, 0.96],
+		[floor1_root, "BOEC_AlertBar_F1_BayDoorIn", Vector3(-16.10, FLOOR1_Y + 2.54, -0.85),  0.0, 0.92],
+		[floor1_root, "BOEC_AlertBar_F1_BayDoorOut",Vector3(-16.10, FLOOR1_Y + 2.54, -1.26),180.0, 0.92],
+		[floor1_root, "BOEC_AlertBar_F1_Bay2West", Vector3(-2.65, FLOOR1_Y + 2.42, bay2_z),   0.0, 0.96],
+		[floor1_root, "BOEC_AlertBar_F1_Bay2East", Vector3(-0.05, FLOOR1_Y + 2.42, bay2_z),   0.0, 0.96],
+	]
+	for sp in bar_specs:
+		var bar := _build_boec_alert_bar(sp[0] as Node3D, String(sp[1]), sp[2] as Vector3, float(sp[3]), float(sp[4]))
+		alarm_bars.append(bar)
+
+	# Dedicated shadowless red alarm OmniLight3D: visible = false when idle -> ZERO GPU cost during normal play!
+	alarm_light = OmniLight3D.new()
+	alarm_light.name = "BOEC_StationAlarm_RedOmni"
+	alarm_light.position = Vector3(-4.80, _z0 + FLOOR2_Y + 2.35, 3.90)
+	alarm_light.light_color = Color(1.0, 0.08, 0.04)
+	alarm_light.light_energy = 0.0
+	alarm_light.omni_range = 18.0
+	alarm_light.omni_attenuation = 1.20
+	alarm_light.shadow_enabled = false
+	alarm_light.distance_fade_enabled = true
+	alarm_light.distance_fade_begin = VIS_END - VIS_MARGIN
+	alarm_light.distance_fade_length = VIS_MARGIN
+	alarm_light.visible = false
+	floor2_root.add_child(alarm_light)
+
+	# Bay-level twin: the Floor 2 slab keeps the light above from reading in the apparatus bay
+	bay_alarm_light = OmniLight3D.new()
+	bay_alarm_light.name = "BOEC_StationAlarm_BayRedOmni"
+	bay_alarm_light.position = Vector3(-1.35, _z0 + 3.3, -10.6)
+	bay_alarm_light.light_color = Color(1.0, 0.12, 0.08)
+	bay_alarm_light.light_energy = 0.0
+	bay_alarm_light.omni_range = 15.0
+	bay_alarm_light.omni_attenuation = 1.20
+	bay_alarm_light.shadow_enabled = false
+	bay_alarm_light.distance_fade_enabled = true
+	bay_alarm_light.distance_fade_begin = VIS_END - VIS_MARGIN
+	bay_alarm_light.distance_fade_length = VIS_MARGIN
+	bay_alarm_light.visible = false
+	floor1_root.add_child(bay_alarm_light)
+
+
+func _build_boec_alert_bar(parent: Node3D, bar_name: String, rel_pos: Vector3, yaw_deg: float, width: float) -> Node3D:
+	var g := _group(parent, rel_pos, yaw_deg)
+	g.name = bar_name
+	# Matte charcoal aluminum architectural housing + end-caps + glowing crimson LED diffuser bar
+	_box(g, Vector3(0.0, 0.0, 0.0), Vector3(width, 0.095, 0.072), _mat_alarm_housing, Vector3.ZERO, false)
+	_box(g, Vector3(0.0, 0.0, 0.036), Vector3(width - 0.08, 0.056, 0.018), _mat_alarm_led, Vector3.ZERO, false)
+	_box(g, Vector3(0.0, -0.046, 0.010), Vector3(width - 0.12, 0.014, 0.042), _mat_alarm_led, Vector3.ZERO, false)
+	for sx: float in [-1.0, 1.0]:
+		_box(g, Vector3(sx * (width * 0.5 - 0.018), 0.0, 0.008), Vector3(0.036, 0.102, 0.082), _mat_steel, Vector3.ZERO, false)
+	return g
 
 
 # =============================================================================
@@ -340,7 +662,7 @@ func _build_kitchen_island(parent: Node3D, rel_pos: Vector3) -> void:
 		_cyl(g, Vector3(mx, 0.968, -0.08), 0.038, 0.095, _mat_red if mx < 0.0 else _mat_ceramic)
 
 
-func _build_nightstand_and_lamp(parent: Node3D, rel_pos: Vector3) -> void:
+func _build_nightstand_and_lamp(parent: Node3D, rel_pos: Vector3, bunk_id: int = 1) -> void:
 	var g := _group(parent, rel_pos, 0.0)
 	# Solid oak dormitory nightstand w/ drawer & steel legs
 	_box(g, Vector3(0.0, 0.54, 0.0), Vector3(0.54, 0.036, 0.54), _mat_oak)
@@ -350,10 +672,216 @@ func _build_nightstand_and_lamp(parent: Node3D, rel_pos: Vector3) -> void:
 	for sx: float in [-0.21, 0.21]:
 		for sz: float in [-0.21, 0.21]:
 			_box(g, Vector3(sx, 0.08, sz), Vector3(0.034, 0.16, 0.034), _mat_steel)
-	# Warm glowing bedside reading lamp
-	_cyl(g, Vector3(0.0, 0.576, 0.0), 0.068, 0.036, _mat_steel)
-	_cyl(g, Vector3(0.0, 0.680, 0.0), 0.014, 0.18, _mat_brass)
-	_cyl(g, Vector3(0.0, 0.805, 0.0), 0.115, 0.185, _mat_lamp_shade, false)
+	# Warm glowing bedside reading lamp (offset slightly back-left to make room for clock radio)
+	_cyl(g, Vector3(-0.08, 0.576, -0.06), 0.068, 0.036, _mat_steel)
+	_cyl(g, Vector3(-0.08, 0.680, -0.06), 0.014, 0.18, _mat_brass)
+	_cyl(g, Vector3(-0.08, 0.805, -0.06), 0.115, 0.185, _mat_lamp_shade, false)
+
+	# Warm glowing bedside alarm clock radio (sits cleanly on top surface Y = 0.558)
+	var clk := Node3D.new()
+	clk.name = "BedsideAlarmClock_%d" % bunk_id
+	clk.position = Vector3(0.13, 0.558, 0.11)
+	clk.rotation_degrees = Vector3(0.0, -24.0, 0.0)
+	g.add_child(clk)
+	_box(clk, Vector3(0.0, 0.036, 0.0), Vector3(0.165, 0.072, 0.092), _mat_clock_body, Vector3.ZERO, false)
+	_box(clk, Vector3(0.0, 0.038, 0.047), Vector3(0.132, 0.044, 0.008), _mat_clock_led, Vector3.ZERO, false)
+	_box(clk, Vector3(0.0, 0.074, -0.008), Vector3(0.075, 0.008, 0.028), _mat_steel, Vector3.ZERO, false)  # snooze bar
+	var clk_lbl := Label3D.new()
+	clk_lbl.text = "06:45"
+	clk_lbl.position = Vector3(0.0, 0.038, 0.053)
+	clk_lbl.pixel_size = 0.00075
+	clk_lbl.font_size = 38
+	clk_lbl.modulate = Color(1.0, 0.56, 0.18)
+	clk_lbl.outline_size = 3
+	clk_lbl.outline_modulate = Color(0.12, 0.03, 0.0)
+	clk_lbl.shaded = false
+	clk_lbl.double_sided = false
+	clk_lbl.billboard = BaseMaterial3D.BILLBOARD_DISABLED
+	_configure_visuals(clk_lbl, false)
+	clk.add_child(clk_lbl)
+
+
+func _decorate_dorm_bunk(bunk_anchor: Node3D, crew_name: String, bunk_id: int) -> void:
+	## Adds a neatly folded PF&R heritage wool throw blanket across the foot of the bed
+	## plus crisp bedside crew name cards on the headboard and footboard.
+	# Folded PF&R wool throw blanket (rests cleanly atop st9_int_bunk_bed.glb foot at Y=0.655)
+	_box(bunk_anchor, Vector3(0.68, 0.658, 0.0), Vector3(0.42, 0.058, 1.16), _mat_wool_blanket, Vector3.ZERO, false)
+	_box(bunk_anchor, Vector3(0.68, 0.690, 0.0), Vector3(0.43, 0.012, 0.10), _mat_wool_stripe, Vector3.ZERO, false)
+	for sz: float in [-0.42, 0.42]:
+		_box(bunk_anchor, Vector3(0.68, 0.690, sz), Vector3(0.43, 0.010, 0.045), _mat_wool_stripe, Vector3.ZERO, false)
+
+	# Crisp crew name card riveted onto the oak headboard (local X = -0.905, facing +X toward room)
+	_box(bunk_anchor, Vector3(-0.905, 0.945, 0.0), Vector3(0.016, 0.115, 0.46), _mat_namecard_bg, Vector3.ZERO, false)
+	var head_lbl := Label3D.new()
+	head_lbl.name = "BunkHeadboardCard_%d" % bunk_id
+	head_lbl.text = "BUNK %d  |  %s" % [bunk_id, crew_name]
+	head_lbl.position = Vector3(-0.893, 0.945, 0.0)
+	head_lbl.rotation_degrees = Vector3(0.0, 90.0, 0.0)
+	head_lbl.pixel_size = 0.00135
+	head_lbl.font_size = 30
+	head_lbl.modulate = Color(0.98, 0.94, 0.80)
+	head_lbl.outline_size = 4
+	head_lbl.outline_modulate = Color(0.04, 0.05, 0.07)
+	head_lbl.shaded = false
+	head_lbl.double_sided = false
+	head_lbl.billboard = BaseMaterial3D.BILLBOARD_DISABLED
+	_configure_visuals(head_lbl, false)
+	bunk_anchor.add_child(head_lbl)
+
+	# Matching brass-framed bunk placard on the footboard (+X = +1.075, facing +X)
+	_box(bunk_anchor, Vector3(1.072, 0.56, 0.0), Vector3(0.014, 0.095, 0.42), _mat_namecard_bg, Vector3.ZERO, false)
+	var foot_lbl := Label3D.new()
+	foot_lbl.name = "BunkFootboardCard_%d" % bunk_id
+	foot_lbl.text = "STN 9  •  %s" % crew_name
+	foot_lbl.position = Vector3(1.084, 0.56, 0.0)
+	foot_lbl.rotation_degrees = Vector3(0.0, 90.0, 0.0)
+	foot_lbl.pixel_size = 0.00125
+	foot_lbl.font_size = 28
+	foot_lbl.modulate = Color(0.96, 0.84, 0.46)
+	foot_lbl.outline_size = 4
+	foot_lbl.outline_modulate = Color(0.04, 0.05, 0.07)
+	foot_lbl.shaded = false
+	foot_lbl.double_sided = false
+	foot_lbl.billboard = BaseMaterial3D.BILLBOARD_DISABLED
+	_configure_visuals(foot_lbl, false)
+	bunk_anchor.add_child(foot_lbl)
+
+
+func _add_coffee_steam_particles(parent: Node3D, rel_pos: Vector3, node_name: String) -> void:
+	## Gentle rising firehouse coffee steam wisps (CPUParticles3D, strictly culled at 20m!).
+	var p := CPUParticles3D.new()
+	p.name = node_name
+	p.position = rel_pos + Vector3(0.0, _z0, 0.0)
+	p.amount = 10
+	p.lifetime = 1.85
+	p.preprocess = 0.6
+	p.speed_scale = 0.85
+	p.randomness = 0.35
+	p.emission_shape = CPUParticles3D.EMISSION_SHAPE_SPHERE
+	p.emission_sphere_radius = 0.032
+	p.direction = Vector3(0.0, 1.0, 0.0)
+	p.spread = 16.0
+	p.gravity = Vector3(0.0, 0.06, 0.0)
+	p.initial_velocity_min = 0.09
+	p.initial_velocity_max = 0.16
+	p.damping_min = 0.02
+	p.damping_max = 0.05
+	p.scale_amount_min = 0.45
+	p.scale_amount_max = 1.10
+
+	var grad := Gradient.new()
+	grad.set_color(0, Color(0.96, 0.96, 0.98, 0.0))
+	grad.add_point(0.22, Color(0.96, 0.96, 0.98, 0.34))
+	grad.add_point(0.70, Color(0.94, 0.94, 0.96, 0.18))
+	grad.set_color(grad.get_point_count() - 1, Color(0.92, 0.92, 0.95, 0.0))
+	p.color_ramp = grad
+
+	var wisp_tex := GradientTexture2D.new()
+	wisp_tex.width = 32
+	wisp_tex.height = 32
+	wisp_tex.fill = GradientTexture2D.FILL_RADIAL
+	wisp_tex.fill_from = Vector2(0.5, 0.5)
+	wisp_tex.fill_to = Vector2(1.0, 0.5)
+	var rgrad := Gradient.new()
+	rgrad.set_color(0, Color(1.0, 1.0, 1.0, 0.85))
+	rgrad.set_color(1, Color(1.0, 1.0, 1.0, 0.0))
+	wisp_tex.gradient = rgrad
+
+	var mat := StandardMaterial3D.new()
+	mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	mat.billboard_mode = BaseMaterial3D.BILLBOARD_ENABLED
+	mat.billboard_keep_scale = true
+	mat.vertex_color_use_as_albedo = true
+	mat.depth_draw_mode = BaseMaterial3D.DEPTH_DRAW_DISABLED
+	mat.albedo_texture = wisp_tex
+
+	var qm := QuadMesh.new()
+	qm.size = Vector2(0.11, 0.11)
+	qm.material = mat
+	p.mesh = qm
+
+	p.layers = LAYER_WORLD
+	p.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	p.visibility_range_end = STEAM_VIS_END
+	p.visibility_range_end_margin = STEAM_VIS_MARGIN
+	p.emitting = true
+	parent.add_child(p)
+	_coffee_steam_emitters.append(p)
+
+
+func _build_watch_office_status_board(rel_pos: Vector3) -> void:
+	## Glowing Floor 1 Watch Office "STATION 9 — FMA 09 STATUS BOARD" dark-glass wall display.
+	status_board_node = _group(floor1_root, rel_pos, 180.0)
+	status_board_node.name = "WatchOffice_FMA09_StatusBoard"
+	status_board_node.set_meta("display_name", "Station 9 — FMA 09 Status Board")
+
+	# Dark steel outer bezel + dark smoked-glass display panel + PF&R crimson top header accent
+	_box(status_board_node, Vector3(0.0, 0.0, -0.015), Vector3(1.58, 0.94, 0.045), _mat_board_frame, Vector3.ZERO, false)
+	_box(status_board_node, Vector3(0.0, -0.04, 0.010), Vector3(1.48, 0.78, 0.014), _mat_board_glass, Vector3.ZERO, false)
+	_box(status_board_node, Vector3(0.0, 0.39, 0.012), Vector3(1.48, 0.11, 0.016), _mat_red, Vector3.ZERO, false)
+
+	var hdr := _make_board_label("STATION 9 — FMA 09 STATUS BOARD", Vector3(0.0, 0.39, 0.024), 0.0019, 34, Color(1.0, 0.97, 0.88))
+	hdr.name = "StatusBoardHeader"
+	status_board_node.add_child(hdr)
+
+	_status_e9_lbl = _make_board_label("", Vector3(-0.68, 0.18, 0.024), 0.0018, 34, Color(0.24, 0.95, 0.56))
+	_status_e9_lbl.name = "StatusBoard_E9"
+	_status_e9_lbl.horizontal_alignment = HORIZONTAL_ALIGNMENT_LEFT
+	status_board_node.add_child(_status_e9_lbl)
+
+	_status_c4_lbl = _make_board_label("", Vector3(-0.68, 0.02, 0.024), 0.0018, 34, Color(0.24, 0.95, 0.56))
+	_status_c4_lbl.name = "StatusBoard_C4"
+	_status_c4_lbl.horizontal_alignment = HORIZONTAL_ALIGNMENT_LEFT
+	status_board_node.add_child(_status_c4_lbl)
+
+	_status_call_lbl = _make_board_label("", Vector3(-0.68, -0.22, 0.024), 0.0016, 28, Color(0.68, 0.86, 0.96))
+	_status_call_lbl.name = "StatusBoard_ActiveCall"
+	_status_call_lbl.horizontal_alignment = HORIZONTAL_ALIGNMENT_LEFT
+	_status_call_lbl.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_status_call_lbl.width = 860.0
+	status_board_node.add_child(_status_call_lbl)
+
+	update_status_board(_status_e9, _status_c4, _status_call)
+
+
+func _make_board_label(txt: String, local_pos: Vector3, px: float, fsize: int, col: Color) -> Label3D:
+	var lbl := Label3D.new()
+	lbl.text = txt
+	lbl.position = local_pos
+	lbl.pixel_size = px
+	lbl.font_size = fsize
+	lbl.modulate = col
+	lbl.outline_size = 5
+	lbl.outline_modulate = Color(0.02, 0.04, 0.06)
+	lbl.shaded = false
+	lbl.double_sided = false
+	lbl.billboard = BaseMaterial3D.BILLBOARD_DISABLED
+	_configure_visuals(lbl, false)
+	return lbl
+
+
+func _register_interactive_prop(prop_id: String, kind: String, label: String, world_pos: Vector3, world_stand: Vector3, node_ref: Node3D) -> void:
+	_interactive_props.append({
+		"id": prop_id,
+		"kind": kind,
+		"label": label,
+		"prompt": "[E] " + label,
+		"pos": world_pos,
+		"stand_pos": world_stand,
+		"node": node_ref,
+	})
+
+
+static func _unit_status_color(status_txt: String) -> Color:
+	var up := status_txt.to_upper()
+	if "RESPOND" in up or "EN ROUTE" in up or "ALARM" in up:
+		return Color(1.0, 0.34, 0.24)
+	if "ON SCENE" in up or "WORKING" in up:
+		return Color(1.0, 0.78, 0.22)
+	if "CLEAR" in up or "RETURNING" in up:
+		return Color(0.36, 0.84, 1.0)
+	return Color(0.26, 0.96, 0.56)
 
 
 # =============================================================================
@@ -406,6 +934,55 @@ func _make_materials() -> void:
 	_mat_lamp_shade.emission_enabled = true
 	_mat_lamp_shade.emission = Color(1.0, 0.86, 0.58)
 	_mat_lamp_shade.emission_energy_multiplier = 2.2
+
+	_mat_alarm_housing = StandardMaterial3D.new()
+	_mat_alarm_housing.albedo_color = Color(0.14, 0.15, 0.17)
+	_mat_alarm_housing.metallic = 0.65
+	_mat_alarm_housing.roughness = 0.38
+
+	_mat_alarm_led = StandardMaterial3D.new()
+	_mat_alarm_led.albedo_color = Color(0.28, 0.02, 0.02)
+	_mat_alarm_led.roughness = 0.18
+	_mat_alarm_led.emission_enabled = true
+	_mat_alarm_led.emission = Color(1.0, 0.06, 0.03)
+	_mat_alarm_led.emission_energy_multiplier = 0.15
+
+	_mat_wool_blanket = StandardMaterial3D.new()
+	_mat_wool_blanket.albedo_color = Color(0.14, 0.19, 0.28)
+	_mat_wool_blanket.roughness = 0.94
+
+	_mat_wool_stripe = StandardMaterial3D.new()
+	_mat_wool_stripe.albedo_color = Color(0.68, 0.12, 0.10)
+	_mat_wool_stripe.roughness = 0.92
+
+	_mat_clock_body = StandardMaterial3D.new()
+	_mat_clock_body.albedo_color = Color(0.08, 0.09, 0.10)
+	_mat_clock_body.roughness = 0.42
+
+	_mat_clock_led = StandardMaterial3D.new()
+	_mat_clock_led.albedo_color = Color(0.12, 0.04, 0.02)
+	_mat_clock_led.roughness = 0.15
+	_mat_clock_led.emission_enabled = true
+	_mat_clock_led.emission = Color(0.95, 0.36, 0.08)
+	_mat_clock_led.emission_energy_multiplier = 0.45
+
+	_mat_board_frame = StandardMaterial3D.new()
+	_mat_board_frame.albedo_color = Color(0.10, 0.11, 0.13)
+	_mat_board_frame.metallic = 0.72
+	_mat_board_frame.roughness = 0.34
+
+	_mat_board_glass = StandardMaterial3D.new()
+	_mat_board_glass.albedo_color = Color(0.03, 0.06, 0.10)
+	_mat_board_glass.metallic = 0.12
+	_mat_board_glass.roughness = 0.14
+	_mat_board_glass.emission_enabled = true
+	_mat_board_glass.emission = Color(0.04, 0.10, 0.16)
+	_mat_board_glass.emission_energy_multiplier = 0.75
+
+	_mat_namecard_bg = StandardMaterial3D.new()
+	_mat_namecard_bg.albedo_color = Color(0.08, 0.09, 0.11)
+	_mat_namecard_bg.metallic = 0.40
+	_mat_namecard_bg.roughness = 0.36
 
 
 func _load_scene(file: String) -> PackedScene:

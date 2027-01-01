@@ -4,9 +4,13 @@ extends Node
 ##   1. Engine 9: two looping microphone recordings (idle + under load), pitched and crossfaded by a
 ##      6-speed Allison drivetrain model, muffled through "EngineBus" in the cab. Reverse beeper, air brakes.
 ##      Recordings dropped into res://audio/custom/ replace the built-in ones (see the README.txt there).
+##      On top: turbo spool under load, Jake brake on lift-off, air-dryer sneeze at idle, air horn.
 ##   2. Dynamic PNW Rain Patter + Rolling Thunder + Urban Portland Ambience + Superman Flight Wind Rush!
 ##   3. Crisp Pre-Baked WAV One-Shots: Material Footsteps, Jump/Land Thud, Bay 1 Overhead Door Motor,
 ##      Authentic Motorola Quick-Call II BOEC Station 9 Firehouse Dispatch Alert Tones, Collision Thud & Superman Takeoff!
+##   4. V11 fireground foley, synthesized on a worker thread at startup: SCBA breathing and low-air alarm,
+##      smoke cough, tool hits on five materials, collapse, hydrant, couplings, pump, fog stream, gas meter.
+##      set_*() calls are state: call them every frame or only on change. play_*() calls are one-shots.
 
 const SR_STREAM: float = 22050.0
 const SR_SFX: int = 22050
@@ -19,30 +23,42 @@ const GEAR_MPS: Array[float] = [0.0, 5.0, 9.5, 14.5, 20.0, 25.0]
 const TOP_GEAR_MPS: float = 30.0
 const SHIFT_TIME: float = 0.34
 
-# Recorded engine loops, built by scripts/prepare_real_diesel_audio.py. A custom file wins if present.
+# Recorded engine loops, built by scripts/build_v11_diesel_and_foley.py. A custom file wins if present.
 const IDLE_CUSTOM := "res://audio/custom/engine9_idle.wav"
 const IDLE_BUILTIN := "res://audio/engine9_diesel_idle.wav"
 const LOAD_CUSTOM := "res://audio/custom/engine9_load.wav"
 const LOAD_BUILTIN := "res://audio/engine9_diesel_load.wav"
 const SIREN_CUSTOM := "res://audio/custom/siren_wail.wav"
-# Playback pitch at RPM_IDLE (x) and RPM_MAX (y)
+# Engine speed of the built-in loops (scripts/build_v11_diesel_and_foley.py). They play at rpm / loop rpm,
+# so an inline-6 fires 3 times per turn at every rev: 34 Hz at idle, 107 Hz at the governor.
+const IDLE_LOOP_RPM: float = 680.0
+const LOAD_LOOP_RPM: float = 1700.0
+# Custom recordings: playback pitch at RPM_IDLE (x) and RPM_MAX (y)
 const IDLE_PITCH := Vector2(0.88, 1.38)
 const LOAD_PITCH := Vector2(0.78, 1.55)
 # Loudness of the built-in loops; custom recordings are trimmed to match
 const IDLE_RMS_DB: float = -18.0
 const LOAD_RMS_DB: float = -15.0
 const ENGINE_BUS := "EngineBus"
-const CAB_CUTOFF_HZ: float = 950.0
+const CAB_CUTOFF_HZ := Vector2(1000.0, 1600.0)  # in the cab: coasting/idle (x), full load (y)
+const CAB_BASS_GAIN: float = 1.4                 # low-shelf boost in the cab (+3 dB): the floor carries the bass
+const COAST_CUTOFF_HZ: float = 3200.0            # outside, revs up with no fuel: the combustion crackle goes
+const JAKE_MIN_MPS: float = 12.0
 const OPEN_CUTOFF_HZ: float = 20000.0
 const SILENT_DB: float = -80.0
+const LOOP_GUARD: int = 4   # frames Godot's resampler may read past loop_end; they must match the loop start
 
 var _idle_player: AudioStreamPlayer
 var _load_player: AudioStreamPlayer
 var _beep_player: AudioStreamPlayer
 var _idle_trim_db: float = 0.0
 var _load_trim_db: float = 0.0
+var _idle_is_custom: bool = false
+var _load_is_custom: bool = false
 var _engine_lpf: AudioEffectLowPassFilter
 var _engine_lpf_idx: int = 0
+var _engine_shelf: AudioEffectLowShelfFilter
+var _engine_shelf_idx: int = 0
 var _siren_player: AudioStreamPlayer   # only exists when siren_wail.wav was supplied
 var _siren_synth: SirenAudioSynthesizer
 var _siren_synth_player: AudioStreamPlayer
@@ -83,6 +99,43 @@ var _engine_gain: float = 0.0
 var _load_blend: float = 0.0
 var _cab_mix: float = 0.0
 var _wander_t: float = 0.0
+var _boost: float = 0.0
+var _jake_armed: bool = false
+var _jake_gain: float = 0.0
+var _last_jake_ms: int = -100000
+var _dryer_t: float = 20.0
+
+# V11 foley bank, filled by a worker thread; see _foley_ready()
+var _foley: Dictionary = {}
+var _foley_task: int = -1
+var _foley_loaded: bool = false
+var _turbo_player: AudioStreamPlayer
+var _jake_player: AudioStreamPlayer
+var _horn_player: AudioStreamPlayer
+var _vibralert_player: AudioStreamPlayer
+var _breath_player: AudioStreamPlayer
+var _pump_player: AudioStreamPlayer
+var _water_player: AudioStreamPlayer
+
+var scba_breaths_per_min: float = 0.0    # live cadence; 0 when off air
+var _scba_on: bool = false
+var _scba_air_pct: float = 100.0
+var _scba_air_is_percent: bool = false
+var _scba_exertion: float = 0.0
+var _scba_exertion_target: float = 0.0
+var _breath_phase: float = 0.0
+var _vibralert_gain: float = 0.0
+var _horn_on: bool = false
+var _horn_gain: float = 0.0
+var _pump_target: float = 0.0
+var _pump_gain: float = 0.0
+var _pump_pitch: float = 0.8
+var _pump_pitch_target: float = 0.8
+var _water_target: float = 0.0
+var _water_gain: float = 0.0
+var _water_pitch: float = 1.0
+var _next_cough_ms: int = 0
+var _next_chirp_ms: int = 0
 
 # Synthesis internal filter states
 var _rng_state: int = 170697214
@@ -101,6 +154,11 @@ func _ready() -> void:
 	name = "SimAudioManager"
 	_bake_all_sfx_wavs()
 	_setup_players()
+	_foley_task = WorkerThreadPool.add_task(_bake_foley_bank, false, "Station 9 foley bank")
+
+
+func _exit_tree() -> void:
+	_foley_ready(true)   # the worker must not outlive this node
 
 
 func _randf_fast() -> float:
@@ -122,7 +180,7 @@ func _setup_players() -> void:
 	_amb_player.play()
 	_amb_pb = _amb_player.get_stream_playback() as AudioStreamGeneratorPlayback
 
-	for i in range(6):
+	for i in range(12):
 		var sp := AudioStreamPlayer.new()
 		sp.name = "SFX_Pool_%d" % i
 		add_child(sp)
@@ -138,18 +196,30 @@ func _setup_engine_players() -> void:
 		AudioServer.set_bus_name(bus, ENGINE_BUS)
 		AudioServer.set_bus_send(bus, "Master")
 	for i in range(AudioServer.get_bus_effect_count(bus)):
-		if AudioServer.get_bus_effect(bus, i) is AudioEffectLowPassFilter:
-			_engine_lpf = AudioServer.get_bus_effect(bus, i)
+		var fx := AudioServer.get_bus_effect(bus, i)
+		if fx is AudioEffectLowPassFilter:
+			_engine_lpf = fx
 			_engine_lpf_idx = i
+		elif fx is AudioEffectLowShelfFilter:
+			_engine_shelf = fx
+			_engine_shelf_idx = i
 	if _engine_lpf == null:
 		_engine_lpf = AudioEffectLowPassFilter.new()
 		_engine_lpf_idx = AudioServer.get_bus_effect_count(bus)
 		AudioServer.add_bus_effect(bus, _engine_lpf)
 	_engine_lpf.resonance = 0.5
 	_engine_lpf.db = AudioEffectFilter.FILTER_12DB
+	if _engine_shelf == null:
+		_engine_shelf = AudioEffectLowShelfFilter.new()
+		_engine_shelf_idx = AudioServer.get_bus_effect_count(bus)
+		AudioServer.add_bus_effect(bus, _engine_shelf)
+	_engine_shelf.cutoff_hz = 130.0
+	_engine_shelf.resonance = 0.5
 
 	var idle := _load_engine_loop(IDLE_CUSTOM, IDLE_BUILTIN)
 	var under_load := _load_engine_loop(LOAD_CUSTOM, LOAD_BUILTIN)
+	_idle_is_custom = idle != null and idle.has_meta("custom")
+	_load_is_custom = under_load != null and under_load.has_meta("custom")
 	_idle_trim_db = _loudness_trim_db(idle, IDLE_RMS_DB)
 	_load_trim_db = _loudness_trim_db(under_load, LOAD_RMS_DB)
 	_idle_player = _add_loop_player("Engine9_Idle_Recording", idle, ENGINE_BUS)
@@ -176,13 +246,14 @@ func _add_loop_player(node_name: String, stream: AudioStreamWAV, bus_name: Strin
 func _load_engine_loop(custom_path: String, builtin_path: String) -> AudioStreamWAV:
 	var wav := _load_wav(custom_path)
 	if wav:
+		wav.set_meta("custom", true)
 		_make_loop(wav, 0.35)   # a raw recording has no loop point, so crossfade its end into its start
 		return wav
 	wav = _load_wav(builtin_path)
 	if wav:
 		_make_loop(wav, 0.0)    # already seamless
 		return wav
-	push_warning("Engine 9 sound missing: %s. Run scripts/prepare_real_diesel_audio.py." % builtin_path)
+	push_warning("Engine 9 sound missing: %s. Run scripts/build_v11_diesel_and_foley.py." % builtin_path)
 	return null
 
 
@@ -222,7 +293,11 @@ func _make_loop(wav: AudioStreamWAV, xfade_s: float) -> void:
 					var v := float(d.decode_s16(tail)) * cos(a) + float(d.decode_s16(head)) * sin(a)
 					d.encode_s16(tail, clampi(roundi(v), -32768, 32767))
 			wav.data = d
-			wav.loop_begin = xf
+			# The tail now ends with the opening itself, so its last few frames serve as the guard
+			wav.loop_begin = xf - LOOP_GUARD
+			frames -= LOOP_GUARD
+		else:
+			wav.data = wav.data + wav.data.slice(0, LOOP_GUARD * 2 * ch)
 	wav.loop_end = frames
 
 
@@ -436,7 +511,7 @@ func update_state(e9_speed_mps: float, e9_throttle: float, e9_driven: bool, e9_1
 	var abs_spd := absf(e9_speed_mps)
 	engine_reverse = e9_driven and e9_speed_mps < -0.35
 	engine_inside_cab = e9_driven and e9_1p
-	_update_drivetrain(e9_speed_mps, e9_throttle, minf(get_process_delta_time(), 0.1))
+	_update_drivetrain(e9_speed_mps, e9_throttle, e9_driven, minf(get_process_delta_time(), 0.1))
 
 	# Air-brake exhaust when Engine 9 comes to a stop
 	if abs_spd > 3.5:
@@ -456,7 +531,7 @@ func update_state(e9_speed_mps: float, e9_throttle: float, e9_driven: bool, e9_1
 	superman_speed_norm = clampf(fly_speed_mps / 75.0, 0.0, 1.0) if is_flying else 0.0
 
 
-func _update_drivetrain(speed: float, throttle: float, dt: float) -> void:
+func _update_drivetrain(speed: float, throttle: float, driven: bool, dt: float) -> void:
 	var spd := absf(speed)
 	# Pedal against the direction of travel is the service brake, not engine load
 	var braking := (speed > 0.5 and throttle < 0.0) or (speed < -0.5 and throttle > 0.0)
@@ -482,6 +557,14 @@ func _update_drivetrain(speed: float, throttle: float, dt: float) -> void:
 			target += engine_throttle * 380.0 * clampf(1.0 - frac, 0.0, 1.0)
 	target = clampf(target, RPM_IDLE, RPM_MAX)
 
+	# Lifting off after a pull at road speed drops the compression brake in
+	if engine_throttle > 0.35:
+		_jake_armed = true
+	elif engine_throttle < 0.05 and _jake_armed:
+		_jake_armed = false
+		if driven and speed > JAKE_MIN_MPS:
+			play_jake_brake()
+
 	var shifting := _shift_t > 0.0
 	_engine_rpm = lerpf(_engine_rpm, target, 1.0 - exp(-dt * (13.0 if shifting else 6.0)))
 	engine_rpm_norm = clampf((_engine_rpm - RPM_IDLE) / (RPM_MAX - RPM_IDLE), 0.0, 1.0)
@@ -491,28 +574,35 @@ func _update_drivetrain(speed: float, throttle: float, dt: float) -> void:
 
 
 func _process(delta: float) -> void:
+	_foley_ready(false)
 	_update_engine_audio(delta)
 	_update_custom_siren(delta)
+	_update_foley_loops(minf(delta, 0.1))
 	_fill_ambience_stream(delta)
 
 
 func _update_engine_audio(delta: float) -> void:
 	var dt := minf(delta, 0.1)
 	_engine_gain = lerpf(_engine_gain, engine_audible_gain, 1.0 - exp(-dt * 8.0))
-	# The load recording takes over with throttle first, and with revs even when coasting
-	var want := smoothstep(0.06, 0.95, 0.70 * _engine_load + 0.45 * engine_rpm_norm)
+	# The idle loop is only right near idle. Throttle brings the load loop in early; revs bring it in regardless.
+	var want := smoothstep(850.0, 1400.0, _engine_rpm + 350.0 * _engine_load)
 	_load_blend = lerpf(_load_blend, want, 1.0 - exp(-dt * 9.0))
 
 	# A governed idle hunts slightly; it steadies as the revs climb
 	_wander_t = fmod(_wander_t + dt, 1000.0)
-	var wander := (1.6 + sin(_wander_t * 1.9) + 0.6 * sin(_wander_t * 4.3)) * 0.004 * (1.0 - engine_rpm_norm)
-	var idle_pitch := minf(lerpf(IDLE_PITCH.x, IDLE_PITCH.y, engine_rpm_norm) + wander, IDLE_PITCH.y)
-	var load_pitch := lerpf(LOAD_PITCH.x, LOAD_PITCH.y, engine_rpm_norm)
+	var wander := (sin(_wander_t * 1.9) + 0.6 * sin(_wander_t * 4.3)) * 0.005 * (1.0 - engine_rpm_norm)
+	var idle_pitch := minf(_engine_rpm / IDLE_LOOP_RPM, 2.2) + wander
+	if _idle_is_custom:
+		idle_pitch = minf(lerpf(IDLE_PITCH.x, IDLE_PITCH.y, engine_rpm_norm) + wander, IDLE_PITCH.y)
+	var load_pitch := _engine_rpm / LOAD_LOOP_RPM
+	if _load_is_custom:
+		load_pitch = lerpf(LOAD_PITCH.x, LOAD_PITCH.y, engine_rpm_norm)
 
-	# Equal-power crossfade, so the total level does not dip halfway
-	var level := _engine_gain * lerpf(0.78, 1.0, maxf(_engine_load, engine_rpm_norm))
+	# Equal-power crossfade, so the total level does not dip halfway. Coasting is quieter than pulling.
+	var level := _engine_gain * lerpf(0.75, 1.0, maxf(_engine_load, engine_rpm_norm * 0.5))
 	_drive_loop(_idle_player, level * cos(_load_blend * PI * 0.5), _idle_trim_db, idle_pitch)
-	_drive_loop(_load_player, level * sin(_load_blend * PI * 0.5), _load_trim_db, load_pitch)
+	_drive_loop(_load_player, level * sin(_load_blend * PI * 0.5) * lerpf(0.55, 1.0, _engine_load), _load_trim_db, load_pitch)
+	_update_engine_extras(dt)
 
 	if engine_reverse != _beep_player.playing:
 		if engine_reverse:
@@ -520,12 +610,40 @@ func _update_engine_audio(delta: float) -> void:
 		else:
 			_beep_player.stop()
 
-	# Cab walls muffle the engine; outside, the filter is bypassed completely
+	# Cab walls take the clatter and leave the bass. Outside, only coasting dulls the sound.
 	_cab_mix = move_toward(_cab_mix, 1.0 if engine_inside_cab else 0.0, dt * 4.0)
 	var bus := AudioServer.get_bus_index(ENGINE_BUS)
 	if bus >= 0:
-		_engine_lpf.cutoff_hz = OPEN_CUTOFF_HZ * pow(CAB_CUTOFF_HZ / OPEN_CUTOFF_HZ, _cab_mix)
-		AudioServer.set_bus_effect_enabled(bus, _engine_lpf_idx, _cab_mix > 0.0)
+		var open := OPEN_CUTOFF_HZ * pow(COAST_CUTOFF_HZ / OPEN_CUTOFF_HZ, engine_rpm_norm * (1.0 - _engine_load))
+		var cab := lerpf(CAB_CUTOFF_HZ.x, CAB_CUTOFF_HZ.y, _engine_load)
+		_engine_lpf.cutoff_hz = open * pow(cab / open, _cab_mix)
+		_engine_shelf.gain = lerpf(1.0, CAB_BASS_GAIN, _cab_mix)
+		AudioServer.set_bus_effect_enabled(bus, _engine_lpf_idx, _engine_lpf.cutoff_hz < OPEN_CUTOFF_HZ * 0.95)
+		AudioServer.set_bus_effect_enabled(bus, _engine_shelf_idx, _cab_mix > 0.0)
+
+
+func _update_engine_extras(dt: float) -> void:
+	if not _foley_loaded:
+		return
+	# Turbo: lags the throttle, needs both fuel and revs, and dumps quickly on lift-off
+	var boost_target := _engine_load * smoothstep(0.12, 0.70, engine_rpm_norm)
+	_boost = lerpf(_boost, boost_target, 1.0 - exp(-dt * (1.3 if boost_target > _boost else 3.5)))
+	_drive_loop(_turbo_player, _engine_gain * pow(_boost, 1.6), -17.0, 0.62 + 0.70 * _boost)
+
+	# Back on the throttle cancels the Jake brake
+	if _jake_player.playing:
+		if engine_throttle > 0.10:
+			_jake_gain = move_toward(_jake_gain, 0.0, dt * 8.0)
+			if _jake_gain <= 0.0:
+				_jake_player.stop()
+		_jake_player.volume_db = linear_to_db(maxf(_jake_gain * _engine_gain, 0.0001)) - 3.0
+
+	# The air dryer purges now and then while the compressor tops up the tanks at idle
+	if engine_rpm_norm < 0.06 and _engine_gain > 0.05:
+		_dryer_t -= dt
+		if _dryer_t <= 0.0:
+			_dryer_t = randf_range(28.0, 60.0)
+			play_air_dryer_sneeze()
 
 
 func _drive_loop(p: AudioStreamPlayer, gain: float, trim_db: float, pitch: float) -> void:
@@ -595,3 +713,537 @@ func _fill_ambience_stream(delta: float) -> void:
 			s += _thunder_lp * _thunder_env * 3.2
 		s = clampf(s, -0.85, 0.85)
 		_amb_pb.push_frame(Vector2(s, s))
+
+
+# ---------------------------------------------------------------------------
+# V11 apparatus one-shots and air horn
+# ---------------------------------------------------------------------------
+
+func play_air_horn(active: bool) -> void:
+	## Hold-style: true while the lanyard is pulled, false to release.
+	## SirenAudioSynthesizer.air_horn_active already sounds a horn. Drive one of the two, not both.
+	_horn_on = active
+
+
+func play_jake_brake() -> void:
+	## Engine compression brake bark. Also fires by itself when the throttle is released above 12 m/s.
+	var now := Time.get_ticks_msec()
+	if now - _last_jake_ms < 3500 or not _foley_ready(true):
+		return
+	_last_jake_ms = now
+	_jake_gain = 1.0
+	_jake_player.pitch_scale = clampf(_engine_rpm / 1700.0, 0.75, 1.2)
+	_jake_player.volume_db = linear_to_db(maxf(_engine_gain, 0.0001)) - 3.0
+	_jake_player.play()
+
+
+func play_air_dryer_sneeze() -> void:
+	var vol := linear_to_db(clampf(_engine_gain, 0.05, 1.0)) - (11.0 if engine_inside_cab else 6.0)
+	_play_foley("dryer", vol, randf_range(0.94, 1.06))
+
+
+# ---------------------------------------------------------------------------
+# V11 SCBA and smoke
+# ---------------------------------------------------------------------------
+
+func set_scba_state(on_air: bool, exertion: float, air_pct: float) -> void:
+	## exertion 0 rest .. 1 sprinting or swinging a tool. air_pct may be 0..100 or a 0..1 fraction:
+	## the scale is taken as 0..100 once any value above 1 has been seen.
+	if not is_finite(exertion) or not is_finite(air_pct):
+		return
+	if air_pct > 1.0:
+		_scba_air_is_percent = true
+	_scba_air_pct = clampf(air_pct if _scba_air_is_percent else air_pct * 100.0, 0.0, 100.0)
+	_scba_exertion_target = clampf(exertion, 0.0, 1.0)
+	if on_air and not _scba_on:
+		_scba_exertion = _scba_exertion_target
+		_breath_phase = 0.92   # first breath follows the regulator click by about a quarter second
+	_scba_on = on_air
+
+
+func play_scba_click() -> void:
+	_play_foley("scba_click", -7.0, randf_range(0.97, 1.03))
+
+
+func play_turnout_rustle() -> void:
+	_play_foley("turnout", -9.0, randf_range(0.90, 1.10))
+
+
+func play_smoke_cough() -> void:
+	## Safe to call every frame in smoke: coughs come 2.5 to 5 s apart.
+	var now := Time.get_ticks_msec()
+	if now < _next_cough_ms:
+		return
+	_next_cough_ms = now + randi_range(2500, 5000)
+	_play_foley("cough", -6.5, randf_range(0.88, 1.10))
+
+
+# ---------------------------------------------------------------------------
+# V11 breaching, hydrant, pump and gas meter
+# ---------------------------------------------------------------------------
+
+func play_tool_hit(material_type: String = "wood") -> void:
+	## "drywall", "wood", "glass", "metal" or "masonry". Common synonyms work; anything else sounds like wood.
+	var m := material_type.to_lower()
+	var clip := "hit_wood"
+	if "drywall" in m or "plaster" in m or "ceiling" in m or "gypsum" in m:
+		clip = "hit_drywall"
+	elif "glass" in m or "window" in m:
+		clip = "hit_glass"
+	elif "metal" in m or "steel" in m or "car" in m or "vehicle" in m:
+		clip = "hit_metal"
+	elif "masonry" in m or "brick" in m or "concrete" in m or "stone" in m or "block" in m:
+		clip = "hit_masonry"
+	_play_foley(clip, -5.0, randf_range(0.90, 1.10))
+
+
+func play_structural_collapse() -> void:
+	_play_foley("collapse", -2.5, randf_range(0.92, 1.04))
+
+
+func play_hydrant_wrench() -> void:
+	_play_foley("hydrant", -6.0, randf_range(0.94, 1.05))
+
+
+func play_coupling_click() -> void:
+	_play_foley("coupling", -7.5, randf_range(0.95, 1.06))
+
+
+func set_pump_and_water_audio(pump_psi: float, spraying: bool, dist_to_pump_m: float) -> void:
+	## The pump fades out 40 m from the panel. The stream is at the player's nozzle, so distance does not dim it.
+	if not is_finite(pump_psi) or not is_finite(dist_to_pump_m):
+		return
+	var p := clampf(pump_psi / 250.0, 0.0, 1.0)
+	var near := pow(clampf(1.0 - dist_to_pump_m / 40.0, 0.0, 1.0), 1.5)
+	_pump_target = (0.25 + 0.75 * p) * near if pump_psi > 3.0 else 0.0
+	_pump_pitch_target = 0.72 + 0.68 * p
+	_water_target = clampf(sqrt(p * 1.6), 0.30, 1.0) if spraying else 0.0
+	if spraying:
+		_water_pitch = 0.85 + 0.30 * p
+
+
+func play_gas_meter_chirp(urgency: float) -> void:
+	## Safe to call every frame. urgency 0..1 (LEL% / 100): chirps go from 1.3 s apart to 0.14 s, and rise in pitch.
+	var now := Time.get_ticks_msec()
+	if now < _next_chirp_ms or not is_finite(urgency):
+		return
+	var u := clampf(urgency, 0.0, 1.0)
+	_next_chirp_ms = now + roundi(1000.0 * lerpf(1.3, 0.14, sqrt(u)))
+	_play_foley("chirp", lerpf(-14.0, -9.0, u), lerpf(1.0, 1.28, u))
+
+
+# ---------------------------------------------------------------------------
+# V11 foley playback
+# ---------------------------------------------------------------------------
+
+func _play_foley(clip: String, vol_db: float, pitch: float = 1.0) -> void:
+	if _foley_ready(true):
+		_play_sfx(_foley.get(clip) as AudioStreamWAV, vol_db, pitch)
+
+
+func _foley_ready(wait: bool) -> bool:
+	## True once the worker thread has finished baking. wait = true blocks for whatever is left of it.
+	if _foley_loaded:
+		return true
+	if _foley_task < 0 or not (wait or WorkerThreadPool.is_task_completed(_foley_task)):
+		return false
+	WorkerThreadPool.wait_for_task_completion(_foley_task)
+	_foley_task = -1
+	_foley_loaded = true
+	_turbo_player = _add_loop_player("Engine9_Turbo", _foley["turbo"], ENGINE_BUS)
+	_jake_player = _add_loop_player("Engine9_Jake_Brake", _foley["jake"], ENGINE_BUS)
+	_horn_player = _add_loop_player("Engine9_Air_Horn", _foley["horn"], "Master")
+	_vibralert_player = _add_loop_player("SCBA_Low_Air_Alarm", _foley["vibralert"], "Master")
+	_breath_player = _add_loop_player("SCBA_Breathing", null, "Master")
+	_pump_player = _add_loop_player("Engine9_Fire_Pump", _foley["pump"], "Master")
+	_water_player = _add_loop_player("Nozzle_Stream", _foley["water"], "Master")
+	return true
+
+
+func _update_foley_loops(dt: float) -> void:
+	if not _foley_loaded:
+		return
+	_update_scba(dt)
+
+	# The reed starts flat and pulls up to pitch as air pressure builds
+	_horn_gain = move_toward(_horn_gain, 1.0 if _horn_on else 0.0, dt * (14.0 if _horn_on else 9.0))
+	_drive_loop(_horn_player, _horn_gain, -11.0 if engine_inside_cab else -6.0, 0.94 + 0.06 * _horn_gain)
+
+	# The pump is a heavy impeller: it changes speed slowly. The nozzle bale opens and shuts fast.
+	_pump_gain = lerpf(_pump_gain, _pump_target, 1.0 - exp(-dt * 3.0))
+	_pump_pitch = lerpf(_pump_pitch, _pump_pitch_target, 1.0 - exp(-dt * 1.8))
+	_drive_loop(_pump_player, _pump_gain, -11.0, _pump_pitch)
+	_water_gain = lerpf(_water_gain, _water_target, 1.0 - exp(-dt * 9.0))
+	_drive_loop(_water_player, _water_gain, -9.0, _water_pitch)
+
+
+func _update_scba(dt: float) -> void:
+	var breathing := _scba_on and _scba_air_pct > 0.0
+	# Breathing rate follows effort with a few seconds of lag
+	_scba_exertion = lerpf(_scba_exertion, _scba_exertion_target, 1.0 - exp(-dt * 0.7))
+	scba_breaths_per_min = lerpf(14.0, 28.0, _scba_exertion) if breathing else 0.0
+	if breathing:
+		var before := _breath_phase
+		_breath_phase = fmod(_breath_phase + dt * scba_breaths_per_min / 60.0, 1.0)
+		if _breath_phase < before:
+			_play_breath("scba_in", -11.0)
+		elif before < 0.42 and _breath_phase >= 0.42:
+			_play_breath("scba_out", -13.0)
+	elif _breath_player.playing:
+		_breath_player.volume_db -= dt * 120.0
+		if _breath_player.volume_db < -60.0:
+			_breath_player.stop()
+
+	# Low-air alarm: the regulator rattles hardest while air flows in
+	var alarm := 0.0
+	if breathing and _scba_air_pct < 25.0:
+		alarm = 1.0 if _breath_phase < 0.40 else 0.40
+	_vibralert_gain = move_toward(_vibralert_gain, alarm, dt * 7.0)
+	_drive_loop(_vibralert_player, _vibralert_gain, -12.0, 1.0)
+
+
+func _play_breath(clip: String, vol_db: float) -> void:
+	_breath_player.stream = _foley[clip]
+	_breath_player.volume_db = vol_db + 4.0 * _scba_exertion
+	_breath_player.pitch_scale = lerpf(0.90, 1.14, _scba_exertion) * randf_range(0.97, 1.03)
+	_breath_player.play()
+
+
+# ---------------------------------------------------------------------------
+# V11 foley synthesis. Runs on a worker thread: no nodes, no shared state except _foley.
+# ---------------------------------------------------------------------------
+
+func _bake_foley_bank() -> void:
+	_foley = {
+		"turbo": _bake_turbo(), "jake": _bake_jake(), "dryer": _bake_dryer(), "horn": _bake_horn(),
+		"scba_in": _bake_scba_in(), "scba_out": _bake_scba_out(), "vibralert": _bake_vibralert(),
+		"scba_click": _bake_scba_click(), "turnout": _bake_turnout(), "cough": _bake_cough(),
+		"hit_drywall": _bake_hit_drywall(), "hit_wood": _bake_hit_wood(), "hit_glass": _bake_hit_glass(),
+		"hit_metal": _bake_hit_metal(), "hit_masonry": _bake_hit_masonry(), "collapse": _bake_collapse(),
+		"hydrant": _bake_hydrant(), "coupling": _bake_coupling(), "pump": _bake_pump(),
+		"water": _bake_water(), "chirp": _bake_chirp(),
+	}
+
+
+func _bake_turbo() -> AudioStreamWAV:
+	var f := Foley.new(1.7, 1)
+	f.noise(0.0, 1.7, 0.0, 0.0, 2200.0, 7000.0, 1.0)
+	f.fold(1.5)
+	for d: float in [-4.0, 0.0, 4.0]:
+		f.tone(3000.0 + d, 0.05)
+	return f.to_wav(0.6, true)
+
+
+func _bake_jake() -> AudioStreamWAV:
+	## One sharp exhaust crack per compression release, slowing as the truck does
+	var f := Foley.new(1.6, 2)
+	var t := 0.0
+	var k := 0
+	while t < 1.45:
+		var a := (1.0 - 0.45 * t / 1.45) * minf(1.0, 0.4 + t * 8.0) * ([1.0, 0.82, 0.93][k % 3] as float)
+		f.modes(t, [[140.0, 0.9, 0.007], [330.0, 0.7, 0.005], [720.0, 0.5, 0.0035], [1500.0, 0.35, 0.002]], a)
+		f.noise(t, 0.009, 0.0005, 0.002, 500.0, 4000.0, 0.6 * a)
+		t += f.rng.randf_range(0.98, 1.02) / lerpf(85.0, 60.0, t / 1.45)
+		k += 1
+	f.drive(1.6)
+	return f.to_wav(0.8)
+
+
+func _bake_dryer() -> AudioStreamWAV:
+	var f := Foley.new(0.75, 3)
+	f.modes(0.0, [[120.0, 0.8, 0.015], [900.0, 0.3, 0.004]])
+	f.noise(0.0, 0.5, 0.004, 0.10, 1200.0, 9000.0, 1.6)
+	f.noise(0.34, 0.35, 0.006, 0.05, 1800.0, 9000.0, 0.6)
+	return f.to_wav(0.8)
+
+
+func _bake_horn() -> AudioStreamWAV:
+	## Two brass trumpets a major third apart: strong reed harmonics shaped by the bell, in whole cycles per second
+	var f := Foley.new(1.0, 4)
+	for hz: float in [SirenAudioSynthesizer.HORN_LOW_HZ, SirenAudioSynthesizer.HORN_HIGH_HZ]:
+		for h in range(1, 15):
+			var fh := hz * float(h)
+			var bell_gain := 1.0 / (1.0 + pow((fh - 750.0) / 650.0, 2.0))
+			f.tone(fh, (0.35 / float(h) + bell_gain) * (1.0 if h < 9 else 0.5), float(h * h) * 0.7)
+	return f.to_wav(0.8, true)
+
+
+func _bake_scba_in() -> AudioStreamWAV:
+	var f := Foley.new(0.85, 5)
+	f.modes(0.0, [[2400.0, 0.5, 0.004], [1300.0, 0.4, 0.006]], 0.5)       # demand valve cracks open
+	f.noise(0.01, 0.80, 0.07, 0.0, 480.0, 2400.0, 1.0)                    # air rushing into the mask
+	f.noise(0.05, 0.72, 0.25, 0.0, 1500.0, 5500.0, 0.45)
+	f.modes(0.81, [[1700.0, 0.4, 0.004], [800.0, 0.3, 0.005]], 0.35)      # valve shuts
+	return f.to_wav(0.7)
+
+
+func _bake_scba_out() -> AudioStreamWAV:
+	var f := Foley.new(1.05, 6)
+	f.noise(0.0, 1.05, 0.05, 0.45, 180.0, 850.0, 1.4)
+	f.noise(0.0, 0.80, 0.03, 0.30, 700.0, 2600.0, 0.30)
+	f.am(27.0, 0.45)                                                       # rubber exhale valve flutters
+	f.modes(0.0, [[420.0, 0.4, 0.012], [230.0, 0.4, 0.015]], 0.5)
+	return f.to_wav(0.7)
+
+
+func _bake_vibralert() -> AudioStreamWAV:
+	var f := Foley.new(1.0, 7)
+	for k in range(25):
+		f.modes(float(k) / 25.0, [[310.0, 1.0, 0.009], [620.0, 0.6, 0.008], [1850.0, 0.45, 0.005], [2900.0, 0.3, 0.004]],
+			f.rng.randf_range(0.85, 1.0))
+	return f.to_wav(0.75, true)
+
+
+func _bake_scba_click() -> AudioStreamWAV:
+	var f := Foley.new(0.55, 8)
+	f.modes(0.0, [[1500.0, 0.6, 0.005], [3100.0, 0.5, 0.004], [420.0, 0.4, 0.008]], 0.7)
+	f.noise(0.03, 0.08, 0.02, 0.0, 1500.0, 5000.0, 0.15)                  # quarter turn
+	f.modes(0.12, [[1900.0, 0.8, 0.007], [3900.0, 0.6, 0.006], [560.0, 0.6, 0.010]])
+	f.noise(0.15, 0.38, 0.01, 0.10, 2500.0, 9500.0, 0.7)                  # seal hiss
+	return f.to_wav(0.8)
+
+
+func _bake_turnout() -> AudioStreamWAV:
+	var f := Foley.new(1.25, 9)
+	for hit: Array in [[0.0, 0.8], [0.17, 1.0], [0.38, 0.7], [1.0, 0.6]]:
+		f.noise(hit[0], 0.24, 0.05, 0.07, 300.0, 3200.0, hit[1])
+	for k in range(26):                                                    # zipper teeth
+		f.modes(0.40 + 0.20 * pow(float(k) / 26.0, 0.8), [[3400.0, 0.3, 0.002], [5200.0, 0.2, 0.0015]], 0.6)
+	f.grains(0.68, 0.30, 900.0, 1500.0, 1200.0, 5500.0, 0.0012, 0.35, 0.55)   # velcro
+	return f.to_wav(0.75)
+
+
+func _bake_cough() -> AudioStreamWAV:
+	var f := Foley.new(0.85, 10)
+	for c: Array in [[0.0, 1.0, 150.0], [0.36, 0.75, 128.0]]:
+		var at: float = c[0]
+		var amp: float = c[1]
+		f.noise(at, 0.30, 0.004, 0.045, 350.0, 2800.0, 1.5 * amp)
+		f.noise(at + 0.05, 0.28, 0.03, 0.08, 700.0, 4500.0, 0.35 * amp)
+		var t := 0.012
+		while t < 0.19:                                                    # throat pulses through mouth resonances
+			var v := amp * exp(-t / 0.07) * f.rng.randf_range(0.7, 1.0)
+			f.modes(at + t, [[560.0, 0.8, 0.010], [1180.0, 0.5, 0.007], [2450.0, 0.25, 0.004]], v)
+			t += f.rng.randf_range(0.93, 1.07) / lerpf(c[2], 88.0, t / 0.19)
+	f.drive(1.2)
+	return f.to_wav(0.8)
+
+
+func _bake_hit_drywall() -> AudioStreamWAV:
+	var f := Foley.new(0.75, 11)
+	f.modes(0.0, [[95.0, 1.0, 0.030], [170.0, 0.6, 0.025]])
+	f.noise(0.0, 0.25, 0.001, 0.045, 150.0, 2200.0, 1.6)
+	f.noise(0.01, 0.30, 0.01, 0.06, 1500.0, 6500.0, 0.35)                 # paper face tearing
+	f.grains(0.05, 0.62, 170.0, 20.0, 600.0, 3000.0, 0.004, 0.22, 0.05)   # crumbs
+	return f.to_wav(0.85)
+
+
+func _bake_hit_wood() -> AudioStreamWAV:
+	var f := Foley.new(0.60, 12)
+	f.modes(0.0, [[180.0, 1.0, 0.035], [410.0, 0.7, 0.028], [760.0, 0.5, 0.020], [1320.0, 0.3, 0.012]])
+	f.noise(0.0, 0.08, 0.0005, 0.010, 400.0, 6000.0, 1.6)
+	f.grains(0.025, 0.28, 75.0, 20.0, 1200.0, 5000.0, 0.003, 0.50, 0.12)  # splinters
+	return f.to_wav(0.88)
+
+
+func _bake_hit_glass() -> AudioStreamWAV:
+	var f := Foley.new(1.45, 13)
+	f.modes(0.0, [[240.0, 0.4, 0.020], [1900.0, 0.5, 0.012]])
+	f.noise(0.0, 0.15, 0.0005, 0.020, 2800.0, 13000.0, 1.8)
+	f.grains(0.0, 0.30, 320.0, 160.0, 2400.0, 9500.0, 0.022, 0.30, 0.20)  # pane bursts
+	f.grains(0.30, 0.95, 110.0, 14.0, 2800.0, 10000.0, 0.035, 0.22, 0.05) # shards land
+	return f.to_wav(0.85)
+
+
+func _bake_hit_metal() -> AudioStreamWAV:
+	var f := Foley.new(1.1, 14)
+	f.modes(0.0, [[88.0, 0.9, 0.040], [310.0, 0.7, 0.09], [523.0, 0.6, 0.15], [887.0, 0.6, 0.18],
+		[1390.0, 0.5, 0.14], [2210.0, 0.4, 0.10], [3480.0, 0.3, 0.06]])
+	f.noise(0.0, 0.08, 0.0005, 0.008, 800.0, 9000.0, 1.8)
+	f.grains(0.02, 0.20, 60.0, 20.0, 900.0, 3500.0, 0.010, 0.25, 0.08)    # sheet metal buckles
+	return f.to_wav(0.88)
+
+
+func _bake_hit_masonry() -> AudioStreamWAV:
+	var f := Foley.new(0.85, 15)
+	f.modes(0.0, [[130.0, 0.8, 0.020], [1150.0, 0.5, 0.008], [2300.0, 0.4, 0.006]])
+	f.noise(0.0, 0.15, 0.0005, 0.016, 500.0, 7000.0, 1.8)
+	f.grains(0.04, 0.72, 130.0, 14.0, 300.0, 2200.0, 0.006, 0.40, 0.08)   # chips and mortar
+	return f.to_wav(0.88)
+
+
+func _bake_collapse() -> AudioStreamWAV:
+	var f := Foley.new(3.1, 16)
+	for c: Array in [[0.0, 0.8], [0.14, 0.5], [0.33, 0.9], [0.50, 1.0]]:   # timbers let go
+		f.modes(c[0], [[150.0, 0.9, 0.045], [360.0, 0.7, 0.030], [820.0, 0.5, 0.018]], c[1])
+		f.noise(c[0], 0.10, 0.0005, 0.014, 500.0, 6000.0, 1.5 * (c[1] as float))
+	f.modes(0.56, [[38.0, 1.0, 0.35], [61.0, 0.9, 0.25], [92.0, 0.6, 0.15]], 1.3)
+	f.noise(0.50, 2.5, 0.12, 0.55, 70.0, 900.0, 2.6)
+	f.noise(0.60, 2.4, 0.30, 0.70, 1200.0, 6000.0, 0.45)                  # dust and plaster
+	f.grains(0.50, 2.35, 240.0, 9.0, 220.0, 2600.0, 0.008, 0.45, 0.10)
+	f.drive(0.9)
+	return f.to_wav(0.9)
+
+
+func _bake_hydrant() -> AudioStreamWAV:
+	var f := Foley.new(1.25, 17)
+	var iron := [[140.0, 0.9, 0.030], [690.0, 0.7, 0.13], [1130.0, 0.6, 0.18], [1840.0, 0.5, 0.13], [2950.0, 0.35, 0.08], [4300.0, 0.2, 0.05]]
+	f.modes(0.0, iron)
+	f.noise(0.0, 0.05, 0.0005, 0.006, 1000.0, 9000.0, 1.2)
+	f.modes(0.13, iron, 0.35)
+	var t := 0.34
+	while t < 1.08:                                                        # dry stem threads stick and slip
+		var env := sin(PI * (t - 0.34) / 0.74)
+		f.modes(t, [[410.0, 0.5, 0.010], [980.0, 0.4, 0.008], [1720.0, 0.2, 0.006]], 0.55 * env)
+		t += f.rng.randf_range(0.85, 1.15) / lerpf(44.0, 78.0, (t - 0.34) / 0.74)
+	return f.to_wav(0.88)
+
+
+func _bake_coupling() -> AudioStreamWAV:
+	var f := Foley.new(0.40, 18)
+	f.modes(0.0, [[2650.0, 0.6, 0.040], [4120.0, 0.5, 0.045], [6100.0, 0.3, 0.030]], 0.5)
+	f.noise(0.02, 0.09, 0.02, 0.0, 1800.0, 6000.0, 0.20)
+	f.modes(0.12, [[520.0, 0.8, 0.015], [2380.0, 0.7, 0.050], [3870.0, 0.5, 0.055], [5750.0, 0.3, 0.035]])
+	f.noise(0.12, 0.03, 0.0005, 0.003, 1500.0, 9000.0, 0.8)
+	return f.to_wav(0.85)
+
+
+func _bake_pump() -> AudioStreamWAV:
+	var f := Foley.new(2.3, 19)
+	f.noise(0.0, 2.3, 0.0, 0.0, 120.0, 900.0, 0.9)                        # water churning in the volute
+	f.fold(2.0)
+	for p: Array in [[58.0, 0.35], [116.0, 0.60], [232.0, 0.38], [348.0, 0.26], [351.0, 0.10], [696.0, 0.16], [1392.0, 0.07]]:
+		f.tone(p[0], p[1], (p[0] as float) * 0.37)
+	f.am(2.0, 0.06)
+	return f.to_wav(0.7, true)
+
+
+func _bake_water() -> AudioStreamWAV:
+	var f := Foley.new(2.8, 20)
+	f.noise(0.0, 2.8, 0.0, 0.0, 300.0, 7500.0, 1.0)
+	f.noise(0.0, 2.8, 0.0, 0.0, 70.0, 450.0, 0.9)
+	f.fold(2.5)
+	f.am(2.0, 0.06)
+	f.am(6.8, 0.07)
+	return f.to_wav(0.7, true)
+
+
+func _bake_chirp() -> AudioStreamWAV:
+	var f := Foley.new(0.10, 21)
+	f.tone(2900.0, 0.8)
+	f.tone(5800.0, 0.12)
+	f.tone(8700.0, 0.18)
+	return f.to_wav(0.7)
+
+
+class Foley extends RefCounted:
+	## Small offline synthesizer: everything adds into one mono buffer.
+	const SR := 32000
+	var b := PackedFloat32Array()
+	var rng := RandomNumberGenerator.new()
+
+	func _init(dur: float, noise_seed: int) -> void:
+		b.resize(roundi(dur * SR))
+		rng.seed = 90911 + noise_seed * 7919
+
+	func modes(at: float, list: Array, amp: float = 1.0) -> void:
+		## Struck resonances, each [Hz, level, decay seconds]
+		var i0 := roundi(at * SR)
+		for m: Array in list:
+			var w: float = TAU * (m[0] as float) / SR
+			var r := exp(-1.0 / ((m[2] as float) * SR))
+			var c := 2.0 * r * cos(w)
+			var d := r * r
+			var y2 := 0.0
+			var y1 := r * sin(w) * (m[1] as float) * amp
+			for i in range(i0, mini(b.size(), i0 + int((m[2] as float) * SR * 7.0))):
+				b[i] += y2
+				var y := c * y1 - d * y2
+				y2 = y1
+				y1 = y
+
+	func tone(hz: float, amp: float, phase: float = 0.0) -> void:
+		var w := TAU * hz / SR
+		for i in range(b.size()):
+			b[i] += amp * sin(w * i + phase)
+
+	func noise(at: float, dur: float, attack: float, decay: float, lo_hz: float, hi_hz: float, amp: float) -> void:
+		## Band-limited noise. decay 0 holds the level; both kinds fade over the last 20 ms or quarter.
+		var i0 := roundi(at * SR)
+		var n := mini(roundi(dur * SR), b.size() - i0)
+		var k_hi := 1.0 - exp(-TAU * hi_hz / SR)
+		var k_lo := 1.0 - exp(-TAU * lo_hz / SR)
+		var fall := exp(-1.0 / (decay * SR)) if decay > 0.0 else 1.0
+		var rise := 1.0 / maxf(1.0, attack * SR)
+		var tail := minf(0.02 * SR, n * 0.25) if attack > 0.0 else 0.0
+		var env := amp
+		var h1 := 0.0
+		var h2 := 0.0
+		var l1 := 0.0
+		var l2 := 0.0
+		for i in range(n):
+			h1 += (rng.randf_range(-1.0, 1.0) - h1) * k_hi
+			h2 += (h1 - h2) * k_hi
+			l1 += (h2 - l1) * k_lo
+			var band := h2 - l1
+			l2 += (band - l2) * k_lo
+			var g := env * minf(1.0, i * rise)
+			if n - i < tail:
+				g *= (n - i) / tail
+			b[i0 + i] += (band - l2) * g
+			env *= fall
+
+	func grains(at: float, dur: float, rate0: float, rate1: float, hz0: float, hz1: float, decay: float, amp0: float, amp1: float) -> void:
+		## Random debris: knocks per second, pitch range, and level from start to end
+		var t := 0.0
+		while t < dur:
+			var u := t / dur
+			var hz := hz0 * pow(hz1 / hz0, rng.randf())
+			modes(at + t, [[hz, 1.0, decay * rng.randf_range(0.6, 1.4)]], lerpf(amp0, amp1, u) * rng.randf_range(0.3, 1.0))
+			t += -log(maxf(rng.randf(), 0.0001)) / lerpf(rate0, rate1, u)
+
+	func am(hz: float, depth: float) -> void:
+		for i in range(b.size()):
+			b[i] *= 1.0 - depth * (0.5 - 0.5 * cos(TAU * hz * i / SR))
+
+	func drive(g: float) -> void:
+		for i in range(b.size()):
+			b[i] = tanh(b[i] * g)
+
+	func fold(loop_s: float) -> void:
+		## Crossfade everything past loop_s into the start, which makes noise loop seamlessly
+		var n := roundi(loop_s * SR)
+		var x := b.size() - n
+		for i in range(x):
+			var a := (i + 0.5) / x * PI * 0.5
+			b[i] = b[i] * sin(a) + b[n + i] * cos(a)
+		b.resize(n)
+
+	func to_wav(peak: float, looped: bool = false) -> AudioStreamWAV:
+		var n := b.size()
+		var mean := 0.0
+		for v in b:
+			mean += v
+		mean /= n
+		var top := 0.000001
+		for v in b:
+			top = maxf(top, absf(v - mean))
+		var g := peak / top * 32767.0
+		var edge := 0 if looped else 64
+		var bytes := PackedByteArray()
+		bytes.resize(n * 2)
+		for i in range(n):
+			var v := (b[i] - mean) * g
+			if n - i < edge:
+				v *= float(n - i) / edge
+			bytes.encode_s16(i * 2, roundi(v))
+		var wav := AudioStreamWAV.new()
+		wav.format = AudioStreamWAV.FORMAT_16_BITS
+		wav.mix_rate = SR
+		if looped:
+			bytes.append_array(bytes.slice(0, LOOP_GUARD * 2))
+		wav.data = bytes
+		if looped:
+			wav.loop_mode = AudioStreamWAV.LOOP_FORWARD
+			wav.loop_end = n
+		return wav

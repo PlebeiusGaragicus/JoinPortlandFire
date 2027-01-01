@@ -17,6 +17,22 @@ const MASS_KG := 20000.0
 const HULL_HALF_LEN := 4.55
 const HULL_HALF_WID := 1.22
 
+# Suspension attitude at full braking, full launch torque and hard cornering, plus its spring (rad/s, damping ratio)
+const SUSP_DIVE_RAD := deg_to_rad(2.2)
+const SUSP_SQUAT_RAD := deg_to_rad(1.1)
+const SUSP_ROLL_RAD := deg_to_rad(3.2)
+const SUSP_ROLL_REF_ACCEL := 11.0    # lateral m/s^2 that produces the full roll
+const SUSP_OMEGA := 7.0
+const SUSP_DAMPING := 0.55
+
+const PARKED_SLIDE_DECEL := 7.0      # locked tyres on asphalt when a parked rig gets shoved, m/s^2
+const CAB_IDLE_SHIMMER_M := 0.0018
+const WIPER_SWEEP_RAD := deg_to_rad(46.0)
+const WIPER_PARK_RAD := deg_to_rad(-86.0)
+const WIPER_LABELS: Array[String] = ["AUTO RAIN", "OFF", "LOW", "HIGH"]
+const DASH_EMERALD := Color(0.24, 0.96, 0.62)
+const DASH_AMBER := Color(1.0, 0.68, 0.12)
+
 var world_data: WorldData
 var weather_ctrl: WeatherLightingController
 var siren_audio: SirenAudioSynthesizer
@@ -31,8 +47,12 @@ var _windshield_panes: Array[MeshInstance3D] = []
 var _windshield_mats: Array[ShaderMaterial] = []
 var _windshield_rain: float = 0.0
 var _windshield_time: float = 0.0
+var wiper_mode: int = 0              # 0 = AUTO RAIN, 1 = OFF, 2 = LOW, 3 = HIGH
+var _wiper_rate: float = 0.0         # rad/s of sweep phase
+var _wiper_sweeping: bool = false    # false while parked or rising from park
 var _air_brake_armed: bool = false
 var _dash_digital_lbl: Label3D
+var _dash_lbl_prev_visible: bool = true
 var _last_bump_ms: int = 0
 
 var is_driven: bool = false
@@ -40,6 +60,11 @@ var is_first_person: bool = true
 
 var speed_mps: float = 0.0
 var steer_angle: float = 0.0
+var pump_engaged: bool = false       # PUMP GEAR: wheels locked, road throttle disconnected
+var parking_brake: bool = true       # released by the driver's first throttle input
+var is_braking: bool = false
+var is_reversing: bool = false
+var turn_signal: int = 0             # -1 left, 0 off, +1 right
 var max_speed_mps: float = 28.5
 var max_rev_mps: float = 8.5
 var accel_rate: float = 8.4
@@ -88,6 +113,23 @@ var cab_dome_light: OmniLight3D
 
 var _body_pitch: float = 0.0
 var _body_roll: float = 0.0
+var _terrain_pitch: float = 0.0
+var _susp: Vector2 = Vector2.ZERO        # weight-transfer pitch & roll, rad
+var _susp_vel: Vector2 = Vector2.ZERO
+var _brake_pressure: float = 0.0         # 0..1, lags the pedal like real brake chambers filling
+var _diesel_phase: float = 0.0
+var _synth_horn_held: bool = false
+
+var _backup_mat: ShaderMaterial
+var _guide_strength: float = 0.0
+var _brake_lamps: Array[MeshInstance3D] = []
+var _reverse_lamps: Array[MeshInstance3D] = []
+var _turn_lamps_l: Array[MeshInstance3D] = []    # rear lamp + dash arrow
+var _turn_lamps_r: Array[MeshInstance3D] = []
+var _signal_manual: int = 0
+var _signal_turn_seen: bool = false
+var _signal_hold_t: float = 0.0
+var _signal_phase: float = 0.0
 
 # Collision response, driven by VehicleCrashPhysics. All zero in normal driving.
 var crash_physics: VehicleCrashPhysics
@@ -151,6 +193,7 @@ func _ready() -> void:
 	_build_live_mirrors()
 	_build_lights()
 	_build_driver_cab_wipers_and_digital_dash()
+	_build_signal_lamps()
 
 	siren_audio = SirenAudioSynthesizer.new()
 	add_child(siren_audio)
@@ -166,7 +209,7 @@ func _build_driver_cab_wipers_and_digital_dash() -> void:
 	for i in range(2):
 		var pivot := Node3D.new()
 		pivot.position = Vector3(-0.62 if i == 0 else 0.56, 1.54, -4.34)
-		pivot.rotation.z = deg_to_rad(-86.0)
+		pivot.rotation.z = WIPER_PARK_RAD
 		visual_pivot.add_child(pivot)
 		var arm := MeshInstance3D.new()
 		var bm := BoxMesh.new(); bm.size = Vector3(0.025, 0.52, 0.02)
@@ -189,13 +232,53 @@ func _build_driver_cab_wipers_and_digital_dash() -> void:
 	_dash_digital_lbl.text = "00 MPH  |  N  |  120 PSI"
 	_dash_digital_lbl.pixel_size = 0.0018
 	_dash_digital_lbl.font_size = 24
-	_dash_digital_lbl.modulate = Color(0.24, 0.96, 0.62)
+	_dash_digital_lbl.modulate = DASH_EMERALD
 	_dash_digital_lbl.outline_modulate = Color(0.02, 0.04, 0.05)
 	_dash_digital_lbl.outline_size = 4
 	_dash_digital_lbl.layers = 4
 	_dash_digital_lbl.position = Vector3(-0.62, 1.78, -3.93)
 	_dash_digital_lbl.rotation_degrees = Vector3(-16.0, 0.0, 0.0)
 	visual_pivot.add_child(_dash_digital_lbl)
+
+
+func _build_signal_lamps() -> void:
+	## Glow faces just proud of the livery kit's rear lens stack (red / amber / clear at |x| 0.90), hidden while off,
+	## and two dash arrows either side of the gauge binnacle.
+	for side in [-1.0, 1.0]:
+		var turn_lamps := _turn_lamps_l if side < 0.0 else _turn_lamps_r
+		_brake_lamps.append(_make_rear_lamp(Vector3(side * 0.90, 1.52, 4.753), Color(1.0, 0.05, 0.03)))
+		turn_lamps.append(_make_rear_lamp(Vector3(side * 0.90, 1.34, 4.753), Color(1.0, 0.50, 0.04)))
+		_reverse_lamps.append(_make_rear_lamp(Vector3(side * 0.90, 1.16, 4.753), Color(0.92, 0.96, 1.0)))
+
+		var tri := PrismMesh.new()
+		tri.size = Vector3(0.030, 0.026, 0.003)
+		var arrow := _make_lamp(tri, Vector3(-0.62 + side * 0.33, 1.785, -3.93), Color(0.16, 1.0, 0.34), 2.2, 4)
+		arrow.rotation_degrees = Vector3(-16.0, 0.0, -90.0 * side)
+		turn_lamps.append(arrow)
+
+
+func _make_rear_lamp(pos: Vector3, color: Color) -> MeshInstance3D:
+	var face := QuadMesh.new()
+	face.size = Vector2(0.148, 0.108)
+	return _make_lamp(face, pos, color, 3.6, 2)
+
+
+func _make_lamp(mesh: Mesh, pos: Vector3, color: Color, energy: float, layer_mask: int) -> MeshInstance3D:
+	var mat := StandardMaterial3D.new()
+	mat.albedo_color = color.darkened(0.5)
+	mat.roughness = 0.4
+	mat.emission_enabled = true
+	mat.emission = color
+	mat.emission_energy_multiplier = energy
+	var mi := MeshInstance3D.new()
+	mi.mesh = mesh
+	mi.position = pos
+	mi.layers = layer_mask
+	mi.material_override = mat
+	mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	mi.visible = false
+	visual_pivot.add_child(mi)
+	return mi
 
 
 func _build_windshield_rain_glass() -> void:
@@ -213,7 +296,7 @@ func _build_windshield_rain_glass() -> void:
 		mat.shader = sh
 		mat.set_shader_parameter("wiper_side", side)
 		mat.set_shader_parameter("pane_size", pane_size)
-		mat.set_shader_parameter("wiper_sweep", deg_to_rad(46.0))
+		mat.set_shader_parameter("wiper_sweep", WIPER_SWEEP_RAD)
 		mat.set_shader_parameter("blade_reach", Vector2(0.24, 0.68))
 		mat.set_shader_parameter("wiper_pivot_uv", Vector2(
 			0.5 + (wiper.position.x - pane_pos.x) / pane_size.x,
@@ -305,10 +388,48 @@ render_mode unshaded, cull_disabled;
 uniform sampler2D mirror_tex : source_color, filter_linear;
 uniform bool flip_x = true;
 uniform vec3 tint : source_color = vec3(0.95, 0.98, 1.0);
+
+// Backup guides: each pixel is projected onto flat ground behind the rig, so the bars sit at true distances.
+uniform float guide_strength = 0.0;
+uniform float guide_curve = 0.0;                       // tan(steer) / wheelbase, + = left
+uniform vec4 guide_cam = vec4(2.72, 0.2793, 0.9325, 1.6); // height m, down-tilt rad, tan(fov / 2), aspect
+uniform float guide_cam_z = 4.65;                      // metres behind the rig's turning origin
+
+float guide_bar(float ndc_y, float dist) {
+	float q = dist / guide_cam.x;
+	float s = sin(guide_cam.y);
+	float c = cos(guide_cam.y);
+	float bar_y = (q * s - c) / (s + q * c) / guide_cam.z;
+	return 1.0 - smoothstep(0.018, 0.034, abs(ndc_y - bar_y));
+}
+
+vec3 apply_guides(vec3 col, vec2 uv) {
+	vec2 ndc = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+	float s = sin(guide_cam.y);
+	float c = cos(guide_cam.y);
+	float y = ndc.y * guide_cam.z;
+	float denom = s - y * c;
+	if (denom < 0.05) { return col; }
+	float k = guide_cam.x / denom;
+	float dist = k * (y * s + c);
+	float reach = guide_cam_z + dist;
+	// The camera looks aft, so image right is the rig's left (-X).
+	float lat = -ndc.x * guide_cam.z * guide_cam.w * k
+			+ guide_curve * 0.5 * (reach * reach - guide_cam_z * guide_cam_z);
+	float line_w = 0.016 * guide_cam.z * guide_cam.w * k;
+	float rail = (1.0 - smoothstep(line_w, line_w * 1.7, abs(abs(lat) - 1.35))) * step(dist, 6.0);
+	float bars = max(guide_bar(ndc.y, 2.0), max(guide_bar(ndc.y, 3.5), guide_bar(ndc.y, 6.0)));
+	bars *= step(abs(lat), 1.35 + line_w);
+	vec3 zone = dist < 2.4 ? vec3(1.0, 0.10, 0.06) * (0.80 + 0.20 * sin(TIME * 7.0))
+			: (dist < 4.0 ? vec3(1.0, 0.78, 0.08) : vec3(0.12, 0.95, 0.30));
+	return mix(col, zone, max(rail, bars) * guide_strength * 0.80);
+}
+
 void fragment() {
 	vec2 uv = UV;
 	if (flip_x) { uv.x = 1.0 - uv.x; }
 	vec3 col = texture(mirror_tex, uv).rgb * tint;
+	if (guide_strength > 0.001) { col = apply_guides(col, UV); }
 	float edge = min(min(UV.x, 1.0 - UV.x), min(UV.y, 1.0 - UV.y));
 	float frame = smoothstep(0.0, 0.035, edge);
 	ALBEDO = mix(vec3(0.14, 0.16, 0.18), col, frame);
@@ -390,7 +511,12 @@ func _build_live_mirrors() -> void:
 	backup_vp = bm[0]; backup_cam = bm[1]; backup_mount = bm[2]
 	var bm_glass := visual_pivot.get_node_or_null("OverheadBackupMonitor_Glass") as MeshInstance3D
 	if bm_glass and bm_glass.material_override is ShaderMaterial:
-		(bm_glass.material_override as ShaderMaterial).set_shader_parameter("tint", Vector3(0.66, 0.70, 0.74))
+		_backup_mat = bm_glass.material_override as ShaderMaterial
+		_backup_mat.set_shader_parameter("tint", Vector3(0.66, 0.70, 0.74))
+		_backup_mat.set_shader_parameter("guide_cam", Vector4(
+			backup_mount.position.y, -backup_mount.rotation.x,
+			tan(deg_to_rad(backup_cam.fov) * 0.5), float(backup_vp.size.x) / float(backup_vp.size.y)))
+		_backup_mat.set_shader_parameter("guide_cam_z", backup_mount.position.z)
 
 
 func _build_lights() -> void:
@@ -449,8 +575,62 @@ func set_driven(active: bool) -> void:
 	else:
 		cab_camera.current = false
 		chase_camera.current = false
+		trigger_air_horn(false)
 		siren_audio.air_horn_active = false
 		_disable_all_mirrors()
+
+
+func set_pump_engaged(engaged: bool) -> void:
+	## Pump-shift interlock. Engaging locks the wheels (a rolling rig is braked to a stop first) and disconnects the
+	## road throttle. Releasing leaves the parking brake set until the driver next applies throttle.
+	if engaged == pump_engaged:
+		return
+	pump_engaged = engaged
+	if _dash_digital_lbl:
+		# Engine9CabUpgrade hides this label in favour of its gauges, which have no pump telltale.
+		if engaged:
+			_dash_lbl_prev_visible = _dash_digital_lbl.visible
+			_dash_digital_lbl.visible = true
+		else:
+			_dash_digital_lbl.visible = _dash_lbl_prev_visible
+	if engaged and absf(speed_mps) < 0.05:
+		_set_parking_brake(true)
+	_refresh_dash_readout()
+
+
+func _set_parking_brake(active: bool) -> void:
+	if active == parking_brake:
+		return
+	parking_brake = active
+	if active and audio_mgr:
+		audio_mgr.play_air_brake_release()
+
+
+func cycle_wiper_mode() -> String:
+	wiper_mode = (wiper_mode + 1) % WIPER_LABELS.size()
+	return get_wiper_label()
+
+
+func get_wiper_label() -> String:
+	return WIPER_LABELS[clampi(wiper_mode, 0, WIPER_LABELS.size() - 1)]
+
+
+func trigger_air_horn(active: bool) -> void:
+	## Press / release for UI buttons. Falls back to the siren synth's own horn, which the J key also drives.
+	_synth_horn_held = false
+	if audio_mgr and audio_mgr.has_method("play_air_horn"):
+		audio_mgr.call("play_air_horn", active)
+	elif siren_audio and siren_audio.has_method("set_horn"):
+		siren_audio.call("set_horn", active)
+	elif siren_audio:
+		_synth_horn_held = active
+		siren_audio.air_horn_active = active
+
+
+func set_turn_signal(direction: int) -> void:
+	## -1 left, +1 right, 0 cancel. Self-cancels once the turn is finished.
+	_signal_manual = signi(direction)
+	_signal_turn_seen = false
 
 
 func _disable_all_mirrors() -> void:
@@ -497,6 +677,10 @@ func reset_to_clear_road() -> void:
 	speed_mps = 0.0
 	steer_angle = 0.0
 	_air_brake_armed = false
+	set_pump_engaged(false)
+	_susp = Vector2.ZERO
+	_susp_vel = Vector2.ZERO
+	_brake_pressure = 0.0
 	clear_impact_state()
 	var gx := world_data.chavez_x + 2.2 if world_data else -33.8
 	var gy := world_data.sample_height(gx, -4.55) if world_data else 48.68
@@ -554,6 +738,22 @@ func _update_impact_response(delta: float) -> void:
 	_jolt += _jolt_vel * delta
 
 
+func compute_suspension_target(accel: float, speed: float, steer: float) -> Vector2:
+	## Steady-state pitch (+ = nose up) and roll (+ = leans left) for a forward acceleration in m/s^2 and a turn.
+	var pitch := accel * (SUSP_SQUAT_RAD / accel_rate if accel > 0.0 else SUSP_DIVE_RAD / brake_rate)
+	var lateral := speed * speed * tan(steer) / wheelbase
+	return Vector2(
+		clampf(pitch, -SUSP_DIVE_RAD, SUSP_SQUAT_RAD),
+		clampf(-lateral * SUSP_ROLL_RAD / SUSP_ROLL_REF_ACCEL, -SUSP_ROLL_RAD, SUSP_ROLL_RAD))
+
+
+func _update_suspension(delta: float, accel: float) -> void:
+	var dt := minf(delta, 0.05)
+	var target := compute_suspension_target(accel, speed_mps, steer_angle)
+	_susp_vel += ((target - _susp) * SUSP_OMEGA * SUSP_OMEGA - _susp_vel * 2.0 * SUSP_DAMPING * SUSP_OMEGA) * dt
+	_susp += _susp_vel * dt
+
+
 func handle_mouse_look(rel: Vector2) -> void:
 	if not is_driven:
 		return
@@ -600,11 +800,12 @@ func _process(delta: float) -> void:
 		_mirror_accum += delta
 		if _mirror_accum >= 0.083:
 			_mirror_accum = 0.0
-			_mirror_frame_parity = (_mirror_frame_parity + 1) % 3
+			# Backing up gives the monitor every other slot; still one mirror render per tick.
+			_mirror_frame_parity = (_mirror_frame_parity + 1) % (4 if is_reversing else 3)
 			if _mirror_frame_parity == 0 and left_mirror_vp and left_mirror_cam and left_mirror_mount:
 				left_mirror_cam.global_transform = left_mirror_mount.global_transform
 				left_mirror_vp.render_target_update_mode = SubViewport.UPDATE_ONCE
-			elif _mirror_frame_parity == 1 and right_mirror_vp and right_mirror_cam and right_mirror_mount:
+			elif _mirror_frame_parity == (2 if is_reversing else 1) and right_mirror_vp and right_mirror_cam and right_mirror_mount:
 				right_mirror_cam.global_transform = right_mirror_mount.global_transform
 				right_mirror_vp.render_target_update_mode = SubViewport.UPDATE_ONCE
 			elif backup_vp and backup_cam and backup_mount:
@@ -643,45 +844,132 @@ func _process(delta: float) -> void:
 	if siren_audio:
 		siren_audio.inside_cab = (is_driven and is_first_person)
 
-	# Animate Dual Windshield Wipers automatically in PNW Rain or live rain_intensity!
-	var raining := (weather_ctrl != null and (weather_ctrl.weather == WeatherLightingController.Weather.RAIN or weather_ctrl.rain_intensity > 0.12))
-	var wiper_rate := 0.0
-	if _wiper_l and _wiper_r:
-		if raining:
-			var rain_amt := clampf(weather_ctrl.rain_intensity, 0.15, 1.0)
-			var wiper_speed := lerpf(2.6, 5.2, rain_amt)
-			wiper_rate = wiper_speed
-			if _wiper_idle_time > 0.0:
-				_wiper_run_time = 0.0
-				_wiper_idle_time = 0.0
-			_wiper_run_time += delta
-			# Blade reverses at phase PI/2 + n*PI: one soft rubber swish per stroke, cab view only.
-			var stroke_before := floori((_wiper_t - PI * 0.5) / PI)
-			_wiper_t += delta * wiper_speed
-			if floori((_wiper_t - PI * 0.5) / PI) != stroke_before and audio_mgr and is_driven and is_first_person:
-				audio_mgr.play_wiper_swish()
-			var ang := sin(_wiper_t) * deg_to_rad(46.0)
-			_wiper_l.rotation.z = ang
-			_wiper_r.rotation.z = ang
-		else:
-			_wiper_idle_time += delta
-			_wiper_l.rotation.z = lerpf(_wiper_l.rotation.z, deg_to_rad(-86.0), delta * 6.0)
-			_wiper_r.rotation.z = lerpf(_wiper_r.rotation.z, deg_to_rad(-86.0), delta * 6.0)
-	_update_windshield_rain(delta, wiper_rate)
-
-	# Update live 3D digital dash gauge readout!
-	if _dash_digital_lbl and is_driven and is_first_person:
-		var gear_s := "R" if speed_mps < -0.2 else ("D" if speed_mps > 0.2 else "N")
-		_dash_digital_lbl.text = "%02d MPH  |  %s  |  120 PSI" % [int(round(get_speed_mph())), gear_s]
-
-	# Subtle realistic heavy-diesel cab road-feel vibration while rolling!
-	var vib_y := sin(Time.get_ticks_msec() * 0.042) * minf(0.008, absf(speed_mps) * 0.0005)
-	cab_cam_pivot.position.y = 2.06 + vib_y
+	_update_windshield_rain(delta, _update_wipers(delta))
+	_update_turn_signal(delta)
+	_update_signal_lamps_and_guides(delta)
+	if is_driven and is_first_person:
+		_refresh_dash_readout()
+	_update_cab_vibration(delta)
 	cab_cam_pivot.rotation = Vector3(cab_look_pitch, cab_look_yaw, 0.0)
 	if is_driven and not is_first_person:
 		if absf(speed_mps) > 2.5 and Input.get_mouse_mode() != Input.MOUSE_MODE_VISIBLE:
 			chase_orbit_yaw = lerpf(chase_orbit_yaw, 0.0, delta * 1.4)
 		chase_yaw_pivot.rotation = Vector3(chase_orbit_pitch, chase_orbit_yaw, 0.0)
+
+
+func _update_wipers(delta: float) -> float:
+	## Returns the live sweep rate for the rain shader, 0 while parked or rising from park.
+	if _wiper_l == null or _wiper_r == null:
+		return 0.0
+	var target_rate := 0.0
+	match wiper_mode:
+		0:
+			if weather_ctrl and (weather_ctrl.weather == WeatherLightingController.Weather.RAIN or weather_ctrl.rain_intensity > 0.12):
+				target_rate = lerpf(2.6, 5.2, clampf(weather_ctrl.rain_intensity, 0.15, 1.0))
+		2: target_rate = 3.0
+		3: target_rate = 6.0
+
+	var ang := _wiper_l.rotation.z
+	if target_rate <= 0.0:
+		_wiper_sweeping = false
+		_wiper_idle_time += delta
+		ang = lerpf(ang, WIPER_PARK_RAD, clampf(delta * 6.0, 0.0, 1.0))
+	elif not _wiper_sweeping:
+		# Rise from park to the start of a stroke, so the blade always matches the phase the shader wipes with.
+		_wiper_idle_time += delta
+		ang = move_toward(ang, -WIPER_SWEEP_RAD, target_rate * WIPER_SWEEP_RAD * delta)
+		if is_equal_approx(ang, -WIPER_SWEEP_RAD):
+			_wiper_sweeping = true
+			_wiper_t = PI * 1.5
+			_wiper_rate = target_rate
+			_wiper_run_time = 0.0
+			_wiper_idle_time = 0.0
+	else:
+		_wiper_rate = move_toward(_wiper_rate, target_rate, delta * 4.0)
+		_wiper_run_time += delta
+		# Blade reverses at phase PI/2 + n*PI: one soft rubber swish per stroke, cab view only.
+		var stroke_before := floori((_wiper_t - PI * 0.5) / PI)
+		_wiper_t += delta * _wiper_rate
+		if floori((_wiper_t - PI * 0.5) / PI) != stroke_before and audio_mgr and is_driven and is_first_person:
+			audio_mgr.play_wiper_swish()
+		ang = sin(_wiper_t) * WIPER_SWEEP_RAD
+	_wiper_l.rotation.z = ang
+	_wiper_r.rotation.z = ang
+	return _wiper_rate if _wiper_sweeping else 0.0
+
+
+func _update_turn_signal(delta: float) -> void:
+	var prev := turn_signal
+	var steer_deg := rad_to_deg(steer_angle)
+	if not is_driven or pump_engaged:
+		_signal_manual = 0
+		_signal_hold_t = 0.0
+		turn_signal = 0
+	elif _signal_manual != 0:
+		turn_signal = _signal_manual
+		if -steer_deg * float(_signal_manual) > 8.0:
+			_signal_turn_seen = true
+		elif _signal_turn_seen and absf(steer_deg) < 2.5:
+			_signal_manual = 0
+			turn_signal = 0
+	else:
+		# Signals itself for a held turn at street speed, not for lane corrections.
+		_signal_hold_t = _signal_hold_t + delta if absf(steer_deg) > 8.0 and absf(speed_mps) < 13.0 else 0.0
+		if _signal_hold_t > 0.3:
+			turn_signal = -1 if steer_deg > 0.0 else 1
+		elif absf(steer_deg) < 2.5:
+			turn_signal = 0
+	_signal_phase = fmod(_signal_phase + delta * 1.5, 1.0) if turn_signal == prev else 0.0
+
+
+func _update_signal_lamps_and_guides(delta: float) -> void:
+	for lamp in _brake_lamps:
+		lamp.visible = is_braking
+	for lamp in _reverse_lamps:
+		lamp.visible = is_reversing
+	var blink := _signal_phase < 0.5
+	for lamp in _turn_lamps_l:
+		lamp.visible = blink and turn_signal < 0
+	for lamp in _turn_lamps_r:
+		lamp.visible = blink and turn_signal > 0
+
+	_guide_strength = move_toward(_guide_strength, 1.0 if is_reversing else 0.0, delta * 4.0)
+	if _backup_mat:
+		_backup_mat.set_shader_parameter("guide_strength", _guide_strength)
+		_backup_mat.set_shader_parameter("guide_curve", tan(steer_angle) / wheelbase)
+
+
+func _refresh_dash_readout() -> void:
+	if _dash_digital_lbl == null:
+		return
+	var gear_s := "N"
+	if pump_engaged: gear_s = "PUMP"
+	elif is_reversing or speed_mps < -0.2: gear_s = "R"
+	elif speed_mps > 0.2: gear_s = "D"
+	elif parking_brake: gear_s = "PARK"
+	var txt := "%02d MPH  |  %s  |  120 PSI" % [int(round(get_speed_mph())), gear_s]
+	var tint := DASH_EMERALD
+	if pump_engaged:
+		# OK TO PUMP only lights once the wheels have actually stopped and locked.
+		txt += "\nPUMP ENGAGED  |  OK TO PUMP" if parking_brake else "\nPUMP SHIFT  |  STOPPING"
+		tint = DASH_EMERALD if parking_brake else DASH_AMBER
+	_dash_digital_lbl.text = txt
+	_dash_digital_lbl.modulate = tint
+	_dash_digital_lbl.offset.y = 28.0 if pump_engaged else 0.0    # second line clears the gauge bezel
+
+
+func _update_cab_vibration(delta: float) -> void:
+	## Road feel and diesel thrum ride on the camera's local offset. cab_cam_pivot.position belongs to whoever picks
+	## the seat (driver, officer, jump seats) and is never written here.
+	if not (is_driven and is_first_person):
+		cab_camera.position = Vector3.ZERO
+		return
+	var rpm := audio_mgr.engine_rpm_norm if audio_mgr else clampf(absf(speed_mps) / max_speed_mps, 0.0, 1.0)
+	var effort := clampf(maxf(rpm, absf(last_throttle) * 0.7), 0.0, 1.0)
+	_diesel_phase = fmod(_diesel_phase + delta * TAU * lerpf(11.0, 19.0, effort), TAU * 100.0)
+	var amp := CAB_IDLE_SHIMMER_M * lerpf(0.75, 1.25, effort)
+	var road := sin(Time.get_ticks_msec() * 0.042) * minf(0.008, absf(speed_mps) * 0.0005)
+	cab_camera.position = Vector3(sin(_diesel_phase * 0.5) * amp * 0.35, sin(_diesel_phase) * amp + road, 0.0)
 
 
 func _physics_process(delta: float) -> void:
@@ -704,20 +992,40 @@ func _physics_process(delta: float) -> void:
 		if absf(lx) > 0.12: steer_in -= lx
 		if Input.is_joy_button_pressed(0, JOY_BUTTON_A): handbrake = true
 
-		siren_audio.air_horn_active = Input.is_key_pressed(KEY_J) or Input.is_joy_button_pressed(0, JOY_BUTTON_LEFT_STICK)
+		siren_audio.air_horn_active = _synth_horn_held or Input.is_key_pressed(KEY_J) or Input.is_joy_button_pressed(0, JOY_BUTTON_LEFT_STICK)
 
 	throttle = clampf(throttle, -1.0, 1.0)
 	steer_in = clampf(steer_in, -1.0, 1.0)
+	if pump_engaged:
+		throttle = 0.0    # the pedal no longer reaches the wheels in pump gear
 	last_throttle = throttle
 
+	if is_driven and not pump_engaged and not handbrake and absf(throttle) > 0.05:
+		_set_parking_brake(false)
+	elif absf(speed_mps) < 0.05 and (pump_engaged or handbrake or not is_driven):
+		_set_parking_brake(true)
+
+	var pedal := 0.0
+	if handbrake: pedal = 1.0
+	elif throttle * speed_mps < 0.0 and absf(throttle) > 0.05 and absf(speed_mps) > 0.5: pedal = absf(throttle)
+	_brake_pressure = move_toward(_brake_pressure, pedal, delta * (5.0 if pedal > _brake_pressure else 8.0))
+	is_braking = pedal > 0.0
+	is_reversing = is_driven and not pump_engaged \
+			and (speed_mps < -0.25 or (throttle < -0.05 and speed_mps <= 0.05 and not handbrake))
+	var brake_force := brake_rate * maxf(0.25, _brake_pressure)
+
 	var prev_speed := speed_mps
-	if handbrake:
+	if pump_engaged:
 		speed_mps = move_toward(speed_mps, 0.0, brake_rate * 1.45 * delta)
+	elif parking_brake:
+		speed_mps = move_toward(speed_mps, 0.0, PARKED_SLIDE_DECEL * delta)
+	elif handbrake:
+		speed_mps = move_toward(speed_mps, 0.0, brake_force * 1.45 * delta)
 	elif throttle > 0.05:
-		if speed_mps < -0.5: speed_mps = move_toward(speed_mps, 0.0, brake_rate * delta)
+		if speed_mps < -0.5: speed_mps = move_toward(speed_mps, 0.0, brake_force * delta)
 		else: speed_mps = move_toward(speed_mps, max_speed_mps * throttle, accel_rate * delta)
 	elif throttle < -0.05:
-		if speed_mps > 0.5: speed_mps = move_toward(speed_mps, 0.0, brake_rate * delta)
+		if speed_mps > 0.5: speed_mps = move_toward(speed_mps, 0.0, brake_force * delta)
 		else: speed_mps = move_toward(speed_mps, max_rev_mps * throttle, accel_rate * 0.72 * delta)
 	else:
 		speed_mps = move_toward(speed_mps, 0.0, (2.2 + absf(speed_mps) * 0.12) * delta)
@@ -764,12 +1072,13 @@ func _physics_process(delta: float) -> void:
 		var p_front := global_position + fwd * 3.1
 		var p_rear := global_position - fwd * 2.15
 		var terrain_pitch := atan2(world_data.sample_height(p_front.x, p_front.z) - world_data.sample_height(p_rear.x, p_rear.z), 5.25)
-		var accel_est := (speed_mps - prev_speed) / maxf(delta, 0.001)
-		var dyn_pitch := clampf(accel_est * 0.0040, -0.042, 0.042)
-		var dyn_roll := clampf(-yaw_rate * speed_mps * 0.0042, -0.052, 0.052)
-		_body_pitch = lerpf(_body_pitch, terrain_pitch + dyn_pitch, delta * 8.0)
-		_body_roll = lerpf(_body_roll, dyn_roll, delta * 7.0)
-		visual_pivot.rotation = Vector3(_body_pitch + _jolt.x, 0.0, _body_roll + _jolt.y)
+		_terrain_pitch = lerpf(_terrain_pitch, terrain_pitch, clampf(delta * 8.0, 0.0, 1.0))
+
+	# Weight transfer on top of the road slope, then any crash jolt
+	_update_suspension(delta, (speed_mps - prev_speed) / maxf(delta, 0.001))
+	_body_pitch = _terrain_pitch + _susp.x
+	_body_roll = _susp.y
+	visual_pivot.rotation = Vector3(_body_pitch + _jolt.x, 0.0, _body_roll + _jolt.y)
 
 	if steering_wheel_node:
 		steering_wheel_node.rotation.z = steer_angle * 4.5

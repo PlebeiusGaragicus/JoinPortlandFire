@@ -1,0 +1,1320 @@
+class_name TurnoutDonningController
+extends Node
+## V11-E1: PF&R STATION UNIFORM <-> ANIMATED 5-STAGE TURNOUT DONNING + 3M SCOTT SCBA MASK-UP ("ON AIR")
+##
+## Authentic Portland Fire & Rescue gear transitions driven procedurally right on top of
+## `PlayerController.character` (FirefighterCharacterAAA) with ZERO edits to player_controller.gd
+## or firefighter_character_aaa.gd!
+##
+## Features:
+##   1. PF&R Station Uniform Mode: crisp dark navy button-up duty shirt (metallic PF&R Maltese cross
+##      chest badge + shoulder sleeve patches), dark navy duty pants, polished black station boots,
+##      bare hands, and crossbody saddle-leather radio sling w/ Motorola APX & lapel mic!
+##   2. Real-Order 5-Stage Animated Turnout Donning (4.2s) & Reverse Doffing (2.2s):
+##      - Stage 1 (0.0-1.0s): Stepping Into Bunker Pants (left/right knee lift + suspender pull)
+##      - Stage 2 (1.0-1.7s): Pulling On Nomex Flash Hood (BEFORE coat!)
+##      - Stage 3 (1.7-2.7s): Swinging On Turnout Coat (NFPA PBI Gold triple-trim coat + snap)
+##      - Stage 4 (2.7-3.5s): Crossbody Leather Radio Sling & 3M Scott Air-Pak X3 Pro SCBA (+ PASS chirp)
+##      - Stage 5 (3.5-4.2s): Donning Leather Cairns Helmet (Yellow / Red / White rank shell)
+##   3. Real-Order 5-Step "Going On Air" SCBA Mask-Up (3.6s, Hold [O]) & Reverse Off-Air (2.4s):
+##      - Step 1: Take leather Cairns helmet OFF (left hand holds helmet at left hip/side)
+##      - Step 2: Place 3M Scott AV-3000 HT full-facepiece mask onto face
+##      - Step 3: Pull Nomex flash hood snugly up over mask perimeter & neck
+##      - Step 4: Place leather Cairns helmet BACK ON head
+##      - Step 5: Click 3M Scott EZ-Flo+ regulator onto mask -> CLICK + HISS + rhythmic SCBA
+##                inhalation/exhalation breathing audio + live 4500->0 PSI air gauge (~150 PSI/min)
+##   4. Smoke Exposure & Coughing: `update_smoke_exposure(in_smoke, delta)` triggers realistic
+##      procedural cough audio bursts every ~2.5s when unprotected in smoke + HUD warning!
+##   5. Interchangeable PF&R Leather Cairns Helmet Ranks:
+##      - "firefighter" -> YELLOW (PF&R Engine 9 crew)
+##      - "officer"     -> RED    (PF&R Company Officer / Captain)
+##      - "chief"       -> WHITE  (PF&R Battalion Chief C4)
+
+signal donning_stage_changed(stage_text: String)
+signal turnout_state_changed(in_turnouts: bool)
+signal on_air_state_changed(on_air: bool)
+signal helmet_rank_changed(rank: String)
+signal air_psi_changed(psi: float)
+
+const UNIFORM_GLB := "res://assets_v4/pfr_station_uniform_kit.glb"
+const GEAR_GLB := "res://assets_v4/pfr_radio_sling_scott.glb"
+
+const DON_DURATION := 4.2
+const DOFF_DURATION := 2.2
+const MASK_ON_DURATION := 3.6
+const MASK_OFF_DURATION := 2.4
+const AIR_MAX_PSI := 4500.0
+const AIR_BURN_PSI_PER_SEC := 2.5   # 150 PSI/min realistic working firefighter air consumption
+const AIR_LOW_WARN_PSI := 1125.0    # 25% NFPA Scott Vibralert low-air alarm threshold
+const HOLD_O_TRIGGER_SEC := 0.45
+const SR_SFX := 22050
+
+const RANK_ORDER: Array[String] = ["firefighter", "officer", "chief"]
+const RANK_LABELS := {
+	"firefighter": "YELLOW (Firefighter)",
+	"officer": "RED (Officer / Captain)",
+	"chief": "WHITE (Battalion Chief C4)",
+}
+const RANK_COLORS := {
+	"firefighter": Color(0.94, 0.72, 0.04),
+	"officer": Color(0.72, 0.04, 0.05),
+	"chief": Color(0.95, 0.96, 0.98),
+}
+
+const UNIFORM_MAP := {
+	"Uni_Pelvis": "Pelvis",
+	"Uni_Spine": "Spine",
+	"Uni_Chest": "Chest",
+	"Uni_UpperArmL": "UpperArmL",
+	"Uni_UpperArmR": "UpperArmR",
+	"Uni_ForearmL": "ForearmL",
+	"Uni_ForearmR": "ForearmR",
+	"Uni_HandL": "HandL",
+	"Uni_HandR": "HandR",
+	"Uni_ThighL": "ThighL",
+	"Uni_ThighR": "ThighR",
+	"Uni_ShinL": "ShinL",
+	"Uni_ShinR": "ShinR",
+	"Uni_BootL": "BootL",
+	"Uni_BootR": "BootR",
+}
+
+const LEG_JOINTS: Array[String] = ["ThighL", "ThighR", "ShinL", "ShinR", "BootL", "BootR"]
+const TORSO_ARM_JOINTS: Array[String] = [
+	"Pelvis", "Spine", "Chest",
+	"UpperArmL", "UpperArmR", "ForearmL", "ForearmR", "HandL", "HandR",
+]
+
+enum AnimMode {
+	NONE,
+	DON_TURNOUTS,
+	DOFF_TURNOUTS,
+	GO_ON_AIR,
+	GO_OFF_AIR,
+}
+
+# --- Public State ---
+var is_in_turnouts: bool = true
+var is_animating: bool = false
+var helmet_rank: String = "firefighter"
+var is_on_air: bool = false
+var air_psi: float = AIR_MAX_PSI
+var is_coughing: bool = false
+var smoke_warning: String = ""
+var current_stage_text: String = ""
+
+# --- References ---
+var _player: PlayerController
+var _character: FirefighterCharacterAAA
+var _world_data: WorldData
+var _audio_mgr: SimAudioManager
+var _z0: float = 48.60
+var _is_setup: bool = false
+
+# --- Mounted Wearables & Cached Meshes ---
+var _turnout_meshes: Dictionary = {}        # joint_name -> Mesh (original hero_firefighter_pfr mesh)
+var _uniform_nodes: Dictionary = {}         # joint_name -> Node3D (mounted station uniform piece)
+var _neck_mesh_orig: Mesh = null
+var _neck_mesh_bare: Mesh = null
+var _head_mesh_orig: Mesh = null
+var _head_mesh_no_strap: Mesh = null
+var _helmet_mesh_orig: Mesh = null
+var _helmet_rest_pos: Vector3 = Vector3(0.0, 0.170, -0.002)
+
+var _radio_sling_uniform: Node3D
+var _radio_sling_turnout: Node3D
+var _nomex_hood_down: Node3D
+var _nomex_hood_up: Node3D
+var _scott_mask: Node3D
+var _scott_regulator: Node3D
+var _scott_x3_overlay: Node3D
+var _helmet_shells: Dictionary = {}         # "firefighter" | "officer" | "chief" -> Node3D
+
+# --- Granular Garment Visibility Flags (for 5-stage transitions!) ---
+var _show_bunker_legs: bool = true
+var _show_bunker_coat: bool = true
+var _show_nomex_down: bool = true
+var _show_nomex_up: bool = false
+var _show_scba: bool = true
+var _show_helmet: bool = true
+var _show_mask: bool = false
+var _show_regulator: bool = false
+
+# --- Animation State ---
+var _anim_mode: int = AnimMode.NONE
+var _anim_t: float = 0.0
+var _anim_dur: float = 1.0
+var _last_stage_idx: int = -1
+var _hold_o_t: float = 0.0
+var _hold_o_fired: bool = false
+
+# --- Smoke / Breathing / Audio State ---
+var _in_smoke: bool = false
+var _cough_cd: float = 0.35
+var _cough_active_t: float = 0.0
+var _cough_flip: bool = false
+var _breath_t: float = 0.0
+var _breath_phase: int = 0
+var _vibralert_t: float = 0.0
+
+var _sfx_pool: Array[AudioStreamPlayer] = []
+var _sfx_idx: int = 0
+var _breath_player: AudioStreamPlayer
+var _wav_cloth: AudioStreamWAV
+var _wav_buckle: AudioStreamWAV
+var _wav_pass_chirp: AudioStreamWAV
+var _wav_reg_click_hiss: AudioStreamWAV
+var _wav_breath_in: AudioStreamWAV
+var _wav_breath_out: AudioStreamWAV
+var _wav_vibralert: AudioStreamWAV
+var _wav_cough_a: AudioStreamWAV
+var _wav_cough_b: AudioStreamWAV
+
+
+func _ready() -> void:
+	name = "TurnoutDonningController"
+	# Run AFTER PlayerController._process() (priority 0) so our dressing/mask-up joint poses layer smoothly on top!
+	process_priority = 50
+
+
+func setup(player_ref: PlayerController, wd: WorldData, audio_ref: SimAudioManager = null) -> void:
+	_player = player_ref
+	_world_data = wd
+	_audio_mgr = audio_ref
+	if wd:
+		_z0 = wd.st9_z0
+	process_priority = 50
+
+	if not _is_setup:
+		_is_setup = true
+		_setup_audio_players()
+		_bake_procedural_audio()
+
+	if _player:
+		if _player.character == null:
+			if not _player.ready.is_connected(_on_player_ready):
+				_player.ready.connect(_on_player_ready, CONNECT_ONE_SHOT)
+		else:
+			_bind_character()
+
+	set_helmet_rank(helmet_rank)
+	set_turnouts_immediate(is_in_turnouts)
+
+
+func _on_player_ready() -> void:
+	_bind_character()
+	set_helmet_rank(helmet_rank)
+	set_turnouts_immediate(is_in_turnouts)
+
+
+func _bind_character() -> void:
+	if _player == null or _player.character == null:
+		return
+	_character = _player.character
+	if _character.joints.is_empty():
+		_character._load_model()
+	_mount_wearables_on_character()
+
+
+# =============================================================================
+# PUBLIC API — TURNOUTS, HELMET RANKS, ON-AIR MASK-UP & SMOKE EXPOSURE
+# =============================================================================
+
+func toggle_turnouts() -> void:
+	if is_animating:
+		return
+	if is_in_turnouts:
+		_start_anim(AnimMode.DOFF_TURNOUTS, DOFF_DURATION)
+	else:
+		_start_anim(AnimMode.DON_TURNOUTS, DON_DURATION)
+
+
+func set_turnouts_immediate(in_turnouts: bool) -> void:
+	_anim_mode = AnimMode.NONE
+	_anim_t = 0.0
+	is_animating = false
+	_last_stage_idx = -1
+	is_in_turnouts = in_turnouts
+	if not in_turnouts and is_on_air:
+		is_on_air = false
+		on_air_state_changed.emit(false)
+	_show_bunker_legs = in_turnouts
+	_show_bunker_coat = in_turnouts
+	_show_nomex_down = in_turnouts and not is_on_air
+	_show_nomex_up = in_turnouts and is_on_air
+	_show_scba = in_turnouts
+	_show_helmet = in_turnouts
+	_show_mask = in_turnouts and is_on_air
+	_show_regulator = in_turnouts and is_on_air
+	_reset_helmet_transform()
+	_apply_wearables()
+	current_stage_text = "PF&R Full Turnout Gear" if in_turnouts else "PF&R Station Uniform"
+	turnout_state_changed.emit(in_turnouts)
+
+
+func set_helmet_rank(rank: String) -> void:
+	var norm := rank.to_lower().strip_edges()
+	if norm == "yellow" or norm == "ff":
+		norm = "firefighter"
+	elif norm == "red" or norm == "captain" or norm == "capt":
+		norm = "officer"
+	elif norm == "white" or norm == "c4" or norm == "battalion":
+		norm = "chief"
+	if norm not in RANK_ORDER:
+		norm = "firefighter"
+	helmet_rank = norm
+	_apply_helmet_rank_visual()
+	helmet_rank_changed.emit(helmet_rank)
+
+
+func cycle_helmet_rank() -> String:
+	var idx := RANK_ORDER.find(helmet_rank)
+	var next_rank: String = RANK_ORDER[(idx + 1) % RANK_ORDER.size()]
+	set_helmet_rank(next_rank)
+	_play_sfx(_wav_buckle, -10.0, 1.05)
+	return helmet_rank
+
+
+func toggle_on_air() -> void:
+	if is_animating:
+		return
+	if not is_in_turnouts:
+		current_stage_text = "Don Full Turnouts [B] before going On Air!"
+		donning_stage_changed.emit(current_stage_text)
+		return
+	if not is_on_air and air_psi <= 0.5:
+		current_stage_text = "SCBA BOTTLE EMPTY — Swap Fresh 3M Scott 4500 PSI Bottle at Chief C4!"
+		donning_stage_changed.emit(current_stage_text)
+		_play_sfx(_wav_vibralert, -8.0, 1.0)
+		return
+	if is_on_air:
+		_start_anim(AnimMode.GO_OFF_AIR, MASK_OFF_DURATION)
+	else:
+		_start_anim(AnimMode.GO_ON_AIR, MASK_ON_DURATION)
+
+
+func set_on_air_immediate(on_air: bool) -> void:
+	if on_air and not is_in_turnouts:
+		set_turnouts_immediate(true)
+	_anim_mode = AnimMode.NONE
+	_anim_t = 0.0
+	is_animating = false
+	_last_stage_idx = -1
+	is_on_air = on_air and air_psi > 0.5
+	_show_helmet = is_in_turnouts
+	_show_mask = is_on_air
+	_show_nomex_up = is_on_air
+	_show_nomex_down = is_in_turnouts and not is_on_air
+	_show_regulator = is_on_air
+	_reset_helmet_transform()
+	_apply_wearables()
+	if is_on_air:
+		is_coughing = false
+		smoke_warning = ""
+		_play_sfx(_wav_reg_click_hiss, -8.5, 1.0)
+		current_stage_text = "ON AIR — 3M Scott Air-Pak (%.0f PSI)" % air_psi
+	else:
+		if _breath_player and _breath_player.playing:
+			_breath_player.stop()
+		current_stage_text = "OFF AIR — Breathing Ambient Air"
+	on_air_state_changed.emit(is_on_air)
+
+
+func refill_air_bottle(psi: float = AIR_MAX_PSI) -> void:
+	air_psi = clampf(psi, 0.0, AIR_MAX_PSI)
+	_play_sfx(_wav_reg_click_hiss, -9.5, 1.18)
+	air_psi_changed.emit(air_psi)
+	current_stage_text = "3M Scott 4500 PSI Cylinder Swapped (100% AIR)"
+	donning_stage_changed.emit(current_stage_text)
+
+
+func update_on_air_hold_input(is_o_pressed: bool, delta: float) -> float:
+	## Optional Hold [O] UX helper: hold for 0.45s to toggle On/Off Air. Returns 0..1 progress.
+	if is_o_pressed:
+		if not _hold_o_fired:
+			_hold_o_t += delta
+			if _hold_o_t >= HOLD_O_TRIGGER_SEC:
+				_hold_o_fired = true
+				toggle_on_air()
+		return clampf(_hold_o_t / HOLD_O_TRIGGER_SEC, 0.0, 1.0)
+	else:
+		_hold_o_t = 0.0
+		_hold_o_fired = false
+		return 0.0
+
+
+func update_smoke_exposure(in_smoke: bool, delta: float) -> void:
+	_in_smoke = in_smoke
+	var protected := is_on_air and air_psi > 0.5
+	if in_smoke and not protected:
+		smoke_warning = "IN SMOKE — HOLD [O] TO GO ON AIR!"
+		_cough_cd -= delta
+		if _cough_cd <= 0.0:
+			_cough_cd = randf_range(2.2, 2.9)
+			_cough_active_t = 0.85
+			_cough_flip = not _cough_flip
+			_play_sfx(_wav_cough_a if _cough_flip else _wav_cough_b, -7.0, randf_range(0.93, 1.07))
+		_cough_active_t = maxf(0.0, _cough_active_t - delta)
+		is_coughing = true
+	else:
+		is_coughing = false
+		_cough_active_t = 0.0
+		_cough_cd = minf(_cough_cd, 0.45)
+		if is_on_air and air_psi <= AIR_LOW_WARN_PSI:
+			smoke_warning = "LOW AIR (%.0f PSI) — SWAP SCOTT BOTTLE AT CHIEF C4!" % air_psi
+		else:
+			smoke_warning = ""
+
+
+func near_turnout_lockers(player_pos: Vector3) -> bool:
+	## Floor 1 only: the 5 personalized North Wall lockers (Bay 2) or the legacy Bay 1 bank.
+	if player_pos.y >= _z0 + 3.0:
+		return false
+	var at_north_wall := (
+		player_pos.x >= -3.8 and player_pos.x <= 1.0
+		and player_pos.z >= -14.0 and player_pos.z <= -10.8
+	)
+	var at_bay1_bank := (
+		player_pos.x >= -15.5 and player_pos.x <= -3.5
+		and player_pos.z >= -3.4 and player_pos.z <= -0.4
+	)
+	return at_north_wall or at_bay1_bank
+
+
+func get_prompt_for_player(player_pos: Vector3) -> String:
+	if smoke_warning != "":
+		return smoke_warning
+	if is_animating and current_stage_text != "":
+		return current_stage_text
+	if near_turnout_lockers(player_pos):
+		var rlbl: String = RANK_LABELS.get(helmet_rank, "YELLOW")
+		if is_in_turnouts:
+			var air_tag := "Hold [O] Off Air (%.0f PSI)" % air_psi if is_on_air else "Hold [O] Go On Air"
+			return "[B] Doff Turnouts -> Station Uniform  |  [Shift+B] Helmet: %s  |  %s" % [rlbl, air_tag]
+		return "[B] Don Full PF&R Turnout Gear (5-Stage)  |  [Shift+B] Helmet: %s" % rlbl
+	return ""
+
+
+func get_status_dict() -> Dictionary:
+	return {
+		"in_turnouts": is_in_turnouts,
+		"is_animating": is_animating,
+		"helmet_rank": helmet_rank,
+		"helmet_label": RANK_LABELS.get(helmet_rank, "YELLOW"),
+		"is_on_air": is_on_air,
+		"air_psi": air_psi,
+		"air_pct": clampf(air_psi / AIR_MAX_PSI, 0.0, 1.0),
+		"is_coughing": is_coughing,
+		"smoke_warning": smoke_warning,
+		"stage_text": current_stage_text,
+	}
+
+
+# =============================================================================
+# PER-FRAME UPDATE & DETERMINISTIC STEPPER
+# =============================================================================
+
+func _process(delta: float) -> void:
+	step_animation(clampf(delta, 0.0001, 0.05))
+
+
+func step_animation(delta: float) -> void:
+	## Advances donning/doffing/mask-up animation, SCBA air consumption & breathing audio.
+	if _is_setup and _character != null:
+		# Keep first-person camera clear of torso/helmet/mask wearables
+		_sync_first_person_occlusion()
+
+	if is_on_air and _anim_mode == AnimMode.NONE:
+		_update_on_air_consumption(delta)
+
+	if _anim_mode == AnimMode.NONE:
+		return
+
+	_anim_t += delta
+	var done := _anim_t >= _anim_dur
+
+	match _anim_mode:
+		AnimMode.DON_TURNOUTS:
+			_step_don_turnouts(_anim_t)
+		AnimMode.DOFF_TURNOUTS:
+			_step_doff_turnouts(_anim_t)
+		AnimMode.GO_ON_AIR:
+			_step_go_on_air(_anim_t)
+		AnimMode.GO_OFF_AIR:
+			_step_go_off_air(_anim_t)
+
+	if done:
+		_finish_current_anim()
+
+
+func _start_anim(mode: int, dur: float) -> void:
+	_anim_mode = mode
+	_anim_t = 0.0
+	_anim_dur = dur
+	_last_stage_idx = -1
+	is_animating = true
+
+
+func _finish_current_anim() -> void:
+	var finished_mode := _anim_mode
+	_anim_mode = AnimMode.NONE
+	is_animating = false
+	_last_stage_idx = -1
+	_reset_helmet_transform()
+
+	match finished_mode:
+		AnimMode.DON_TURNOUTS:
+			is_in_turnouts = true
+			_show_bunker_legs = true
+			_show_bunker_coat = true
+			_show_nomex_down = true
+			_show_nomex_up = false
+			_show_scba = true
+			_show_helmet = true
+			_show_mask = false
+			_show_regulator = false
+			_apply_wearables()
+			current_stage_text = "PF&R Turnouts Ready — Hold [O] to Go On Air"
+			donning_stage_changed.emit(current_stage_text)
+			turnout_state_changed.emit(true)
+		AnimMode.DOFF_TURNOUTS:
+			is_in_turnouts = false
+			if is_on_air:
+				is_on_air = false
+				on_air_state_changed.emit(false)
+			_show_bunker_legs = false
+			_show_bunker_coat = false
+			_show_nomex_down = false
+			_show_nomex_up = false
+			_show_scba = false
+			_show_helmet = false
+			_show_mask = false
+			_show_regulator = false
+			_apply_wearables()
+			current_stage_text = "PF&R Station Uniform Equipped"
+			donning_stage_changed.emit(current_stage_text)
+			turnout_state_changed.emit(false)
+		AnimMode.GO_ON_AIR:
+			is_on_air = true
+			_show_helmet = true
+			_show_mask = true
+			_show_nomex_up = true
+			_show_nomex_down = false
+			_show_regulator = true
+			_apply_wearables()
+			_breath_t = 0.25
+			_breath_phase = 0
+			is_coughing = false
+			smoke_warning = ""
+			current_stage_text = "ON AIR — 3M Scott Air-Pak (%.0f PSI)" % air_psi
+			donning_stage_changed.emit(current_stage_text)
+			on_air_state_changed.emit(true)
+		AnimMode.GO_OFF_AIR:
+			is_on_air = false
+			_show_helmet = is_in_turnouts
+			_show_mask = false
+			_show_nomex_up = false
+			_show_nomex_down = is_in_turnouts
+			_show_regulator = false
+			_apply_wearables()
+			if _breath_player and _breath_player.playing:
+				_breath_player.stop()
+			current_stage_text = "OFF AIR — Scott AV-3000 HT Stowed"
+			donning_stage_changed.emit(current_stage_text)
+			on_air_state_changed.emit(false)
+
+
+func _emit_stage(idx: int, text: String, wav: AudioStreamWAV = null, vol_db: float = -9.0, pitch: float = 1.0) -> void:
+	if idx == _last_stage_idx:
+		return
+	_last_stage_idx = idx
+	current_stage_text = text
+	donning_stage_changed.emit(text)
+	if wav:
+		_play_sfx(wav, vol_db, pitch)
+
+
+# =============================================================================
+# 5-STAGE ANIMATED TURNOUT DONNING (4.2s) & REVERSE DOFFING (2.2s)
+# =============================================================================
+
+func _step_don_turnouts(t: float) -> void:
+	var w := _envelope(t, DON_DURATION, 0.16, 0.20)
+	if t < 1.0:
+		# STAGE 1 (0.0-1.0s): Stepping Into Bunker Pants + Pulling Suspenders
+		_emit_stage(1, "Stage 1/5: Stepping Into Bunker Pants", _wav_cloth, -8.5, 0.95)
+		if t >= 0.45 and not _show_bunker_legs:
+			_show_bunker_legs = true
+			_apply_wearables()
+			_play_sfx(_wav_cloth, -9.5, 1.08)
+		var u := t / 1.0
+		# Step left knee up (0.0..0.38), step right knee up (0.38..0.74), pull suspenders up (0.74..1.0)
+		var l_lift := sin(clampf(u / 0.38, 0.0, 1.0) * PI)
+		var r_lift := sin(clampf((u - 0.36) / 0.38, 0.0, 1.0) * PI)
+		var pull := sin(clampf((u - 0.68) / 0.32, 0.0, 1.0) * PI)
+		_blend_pose(w, {
+			"pelvis_shift": Vector3((l_lift - r_lift) * 0.055, -0.04 * (l_lift + r_lift) - 0.06 * pull, 0.0),
+			"spine_eul": Vector3(-0.18 * (l_lift + r_lift) - 0.12 * pull, 0.0, (r_lift - l_lift) * 0.10),
+			"chest_eul": Vector3(-0.14 * (l_lift + r_lift) + 0.10 * pull, 0.0, 0.0),
+			"hip_l": Vector3(0.95 * l_lift, 0.0, 0.06 * l_lift),
+			"knee_l": Vector3(-1.35 * l_lift, 0.0, 0.0),
+			"hip_r": Vector3(0.95 * r_lift, 0.0, -0.06 * r_lift),
+			"knee_r": Vector3(-1.35 * r_lift, 0.0, 0.0),
+			"sh_l": Vector3(0.55 + 0.65 * pull, 0.15, -0.22 - 0.15 * pull),
+			"el_l": Vector3(0.95 + 0.65 * pull, 0.0, 0.0),
+			"sh_r": Vector3(0.55 + 0.65 * pull, -0.15, 0.22 + 0.15 * pull),
+			"el_r": Vector3(0.95 + 0.65 * pull, 0.0, 0.0),
+		})
+	elif t < 1.7:
+		# STAGE 2 (1.0-1.7s): Pulling On Nomex Flash Hood (BEFORE COAT!)
+		_emit_stage(2, "Stage 2/5: Pulling On Nomex Flash Hood", _wav_cloth, -9.0, 1.15)
+		if t >= 1.25 and not _show_nomex_down:
+			_show_nomex_down = true
+			_apply_wearables()
+		var u := (t - 1.0) / 0.7
+		var arch := sin(u * PI)
+		_blend_pose(w, {
+			"neck_eul": Vector3(-0.16 * arch, 0.0, 0.0),
+			"head_eul": Vector3(-0.20 * arch, 0.0, 0.0),
+			"sh_l": Vector3(1.85 * arch + 0.45 * (1.0 - arch), 0.35 * arch, -0.35 * arch),
+			"el_l": Vector3(1.65 * arch + 0.50 * (1.0 - arch), 0.0, 0.0),
+			"sh_r": Vector3(1.85 * arch + 0.45 * (1.0 - arch), -0.35 * arch, 0.35 * arch),
+			"el_r": Vector3(1.65 * arch + 0.50 * (1.0 - arch), 0.0, 0.0),
+		})
+	elif t < 2.7:
+		# STAGE 3 (1.7-2.7s): Swinging On Turnout Coat + Snapping Storm Flap
+		_emit_stage(3, "Stage 3/5: Swinging On Turnout Coat", _wav_cloth, -7.5, 0.88)
+		if t >= 2.15 and not _show_bunker_coat:
+			_show_bunker_coat = true
+			_apply_wearables()
+			_play_sfx(_wav_buckle, -9.0, 0.96)
+		var u := (t - 1.7) / 1.0
+		var swing := sin(clampf(u / 0.58, 0.0, 1.0) * PI)
+		var snap := sin(clampf((u - 0.55) / 0.45, 0.0, 1.0) * PI)
+		_blend_pose(w, {
+			"spine_eul": Vector3(0.08 * swing - 0.06 * snap, 0.24 * swing, 0.0),
+			"chest_eul": Vector3(0.10 * swing - 0.08 * snap, -0.32 * swing, 0.0),
+			"sh_l": Vector3(-0.35 * swing + 0.95 * snap, 0.25 * snap, -1.25 * swing - 0.22 * snap),
+			"el_l": Vector3(0.45 * swing + 1.45 * snap, 0.0, 0.0),
+			"sh_r": Vector3(1.15 * swing + 0.95 * snap, -0.25 * snap, 1.15 * swing + 0.22 * snap),
+			"el_r": Vector3(0.65 * swing + 1.45 * snap, 0.0, 0.0),
+		})
+	elif t < 3.5:
+		# STAGE 4 (2.7-3.5s): Crossbody Leather Radio Sling & 3M Scott SCBA (+ Scott PASS Chirp!)
+		_emit_stage(4, "Stage 4/5: Crossbody Leather Radio Sling & 3M Scott SCBA", _wav_pass_chirp, -8.0, 1.0)
+		if t >= 3.05 and not _show_scba:
+			_show_scba = true
+			_apply_wearables()
+			_play_sfx(_wav_buckle, -8.5, 1.04)
+		var u := (t - 2.7) / 0.8
+		var hoist := sin(u * PI)
+		_blend_pose(w, {
+			"pelvis_shift": Vector3(0.0, -0.055 * hoist, 0.0),
+			"spine_eul": Vector3(-0.22 * hoist, 0.0, 0.0),
+			"chest_eul": Vector3(-0.18 * hoist, 0.0, 0.0),
+			"sh_l": Vector3(1.55 * hoist, 0.20 * hoist, -0.68 * hoist),
+			"el_l": Vector3(1.30 * hoist, 0.0, 0.0),
+			"sh_r": Vector3(1.65 * hoist, -0.25 * hoist, 0.68 * hoist),
+			"el_r": Vector3(1.35 * hoist, 0.0, 0.0),
+		})
+	else:
+		# STAGE 5 (3.5-4.2s): Donning Leather Cairns Helmet
+		_emit_stage(5, "Stage 5/5: Donning Leather Cairns Helmet", _wav_buckle, -8.5, 1.12)
+		if t >= 3.75 and not _show_helmet:
+			_show_helmet = true
+			_apply_wearables()
+		var u := clampf((t - 3.5) / 0.7, 0.0, 1.0)
+		var lift := sin(u * PI)
+		_blend_pose(w, {
+			"head_eul": Vector3(-0.10 * lift, 0.0, 0.0),
+			"sh_l": Vector3(2.15 * lift, 0.25 * lift, -0.45 * lift),
+			"el_l": Vector3(1.45 * lift, 0.0, 0.0),
+			"sh_r": Vector3(2.15 * lift, -0.25 * lift, 0.45 * lift),
+			"el_r": Vector3(1.45 * lift, 0.0, 0.0),
+		})
+
+
+func _step_doff_turnouts(t: float) -> void:
+	var w := _envelope(t, DOFF_DURATION, 0.12, 0.16)
+	if t < 0.45:
+		_emit_stage(11, "Doffing 1/4: Removing Leather Cairns Helmet", _wav_buckle, -9.5, 0.92)
+		if t >= 0.22 and _show_helmet:
+			_show_helmet = false
+			_show_mask = false
+			_show_regulator = false
+			_show_nomex_up = false
+			if is_on_air:
+				is_on_air = false
+				if _breath_player and _breath_player.playing:
+					_breath_player.stop()
+				on_air_state_changed.emit(false)
+			_apply_wearables()
+		var u := sin((t / 0.45) * PI)
+		_blend_pose(w, {
+			"sh_l": Vector3(2.05 * u, 0.20 * u, -0.40 * u),
+			"el_l": Vector3(1.35 * u, 0.0, 0.0),
+			"sh_r": Vector3(2.05 * u, -0.20 * u, 0.40 * u),
+			"el_r": Vector3(1.35 * u, 0.0, 0.0),
+		})
+	elif t < 1.00:
+		_emit_stage(12, "Doffing 2/4: Doffing 3M Scott SCBA Pack", _wav_buckle, -9.0, 0.85)
+		if t >= 0.72 and _show_scba:
+			_show_scba = false
+			_apply_wearables()
+		var u := sin(((t - 0.45) / 0.55) * PI)
+		_blend_pose(w, {
+			"spine_eul": Vector3(-0.18 * u, 0.0, 0.0),
+			"sh_l": Vector3(1.35 * u, 0.15 * u, -0.65 * u),
+			"el_l": Vector3(1.20 * u, 0.0, 0.0),
+			"sh_r": Vector3(1.35 * u, -0.15 * u, 0.65 * u),
+			"el_r": Vector3(1.20 * u, 0.0, 0.0),
+		})
+	elif t < 1.60:
+		_emit_stage(13, "Doffing 3/4: Removing Turnout Coat & Nomex Hood", _wav_cloth, -8.5, 1.04)
+		if t >= 1.28 and (_show_bunker_coat or _show_nomex_down):
+			_show_bunker_coat = false
+			_show_nomex_down = false
+			_apply_wearables()
+		var u := sin(((t - 1.00) / 0.60) * PI)
+		_blend_pose(w, {
+			"chest_eul": Vector3(0.08 * u, 0.22 * u, 0.0),
+			"sh_l": Vector3(0.65 * u, 0.25 * u, -1.10 * u),
+			"el_l": Vector3(0.90 * u, 0.0, 0.0),
+			"sh_r": Vector3(0.65 * u, -0.25 * u, 1.10 * u),
+			"el_r": Vector3(0.90 * u, 0.0, 0.0),
+		})
+	else:
+		_emit_stage(14, "Doffing 4/4: Stepping Out of Bunker Pants -> Station Uniform", _wav_cloth, -9.0, 0.92)
+		if t >= 1.88 and _show_bunker_legs:
+			_show_bunker_legs = false
+			_apply_wearables()
+		var u := clampf((t - 1.60) / 0.60, 0.0, 1.0)
+		var l_lift := sin(clampf(u / 0.5, 0.0, 1.0) * PI)
+		var r_lift := sin(clampf((u - 0.45) / 0.55, 0.0, 1.0) * PI)
+		_blend_pose(w, {
+			"hip_l": Vector3(0.75 * l_lift, 0.0, 0.0),
+			"knee_l": Vector3(-1.10 * l_lift, 0.0, 0.0),
+			"hip_r": Vector3(0.75 * r_lift, 0.0, 0.0),
+			"knee_r": Vector3(-1.10 * r_lift, 0.0, 0.0),
+		})
+
+
+# =============================================================================
+# 5-STEP "GOING ON AIR" 3M SCOTT SCBA MASK-UP (3.6s) & REVERSE OFF-AIR (2.4s)
+# =============================================================================
+
+func _step_go_on_air(t: float) -> void:
+	var w := _envelope(t, MASK_ON_DURATION, 0.14, 0.18)
+	if t < 0.65:
+		# STEP 1 (0.0-0.65s): Take Leather Cairns Helmet OFF (left hand lifts helmet to left hip/side!)
+		_emit_stage(21, "On Air 1/5: Removing Leather Cairns Helmet", _wav_buckle, -9.0, 1.02)
+		var u := clampf(t / 0.65, 0.0, 1.0)
+		var reach := sin(clampf(u / 0.45, 0.0, 1.0) * PI * 0.5)
+		var lower := smoothstep(0.38, 1.0, u)
+		_blend_pose(w, {
+			"head_eul": Vector3(0.08 * reach * (1.0 - lower), 0.12 * lower, 0.0),
+			"sh_l": Vector3(lerpf(2.20 * reach, 0.32, lower), 0.15 * reach, lerpf(-0.42 * reach, -0.34, lower)),
+			"el_l": Vector3(lerpf(1.45 * reach, 0.72, lower), 0.0, 0.0),
+			"sh_r": Vector3(0.35 * lower, -0.10, 0.16),
+			"el_r": Vector3(0.55 * lower, 0.0, 0.0),
+		})
+		_position_helmet_in_transit(lower)
+	elif t < 1.45:
+		# STEP 2 (0.65-1.45s): Place 3M Scott AV-3000 HT Full-Facepiece Mask onto Face!
+		_emit_stage(22, "On Air 2/5: Sealing Scott AV-3000 HT Facepiece", _wav_cloth, -8.5, 1.12)
+		if t >= 0.95 and not _show_mask:
+			_show_mask = true
+			_apply_wearables()
+			_play_sfx(_wav_buckle, -10.5, 1.15)
+		var u := (t - 0.65) / 0.80
+		var pull := sin(u * PI)
+		_blend_pose(w, {
+			"head_eul": Vector3(-0.14 * pull, 0.0, 0.0),
+			"sh_l": Vector3(1.55 * pull + 0.35 * (1.0 - pull), 0.32 * pull, -0.34),
+			"el_l": Vector3(1.75 * pull + 0.65 * (1.0 - pull), 0.0, 0.0),
+			"sh_r": Vector3(1.65 * pull + 0.35 * (1.0 - pull), -0.32 * pull, 0.34),
+			"el_r": Vector3(1.75 * pull + 0.65 * (1.0 - pull), 0.0, 0.0),
+		})
+		_position_helmet_in_transit(1.0)
+	elif t < 2.25:
+		# STEP 3 (1.45-2.25s): Pull Nomex Flash Hood Snugly Up Over Mask Perimeter & Neck!
+		_emit_stage(23, "On Air 3/5: Securing Nomex Flash Hood Over Mask", _wav_cloth, -8.0, 1.05)
+		if t >= 1.75 and not _show_nomex_up:
+			_show_nomex_down = false
+			_show_nomex_up = true
+			_apply_wearables()
+		var u := (t - 1.45) / 0.80
+		var pull := sin(u * PI)
+		_blend_pose(w, {
+			"neck_eul": Vector3(-0.12 * pull, 0.0, 0.0),
+			"head_eul": Vector3(-0.18 * pull, 0.0, 0.0),
+			"sh_l": Vector3(2.05 * pull + 0.35 * (1.0 - pull), 0.28 * pull, -0.40 * pull),
+			"el_l": Vector3(1.65 * pull + 0.65 * (1.0 - pull), 0.0, 0.0),
+			"sh_r": Vector3(2.05 * pull + 0.35 * (1.0 - pull), -0.28 * pull, 0.40 * pull),
+			"el_r": Vector3(1.65 * pull + 0.65 * (1.0 - pull), 0.0, 0.0),
+		})
+		_position_helmet_in_transit(1.0)
+	elif t < 2.95:
+		# STEP 4 (2.25-2.95s): Place Leather Cairns Helmet BACK ON Head!
+		_emit_stage(24, "On Air 4/5: Replacing Leather Cairns Helmet", _wav_buckle, -8.5, 1.08)
+		var u := clampf((t - 2.25) / 0.70, 0.0, 1.0)
+		var seat := smoothstep(0.0, 0.82, u)
+		var lift := sin(u * PI)
+		_blend_pose(w, {
+			"head_eul": Vector3(-0.08 * lift, 0.0, 0.0),
+			"sh_l": Vector3(lerpf(0.45, 2.20, lift), 0.22 * lift, -0.42 * lift),
+			"el_l": Vector3(lerpf(0.70, 1.45, lift), 0.0, 0.0),
+			"sh_r": Vector3(1.85 * lift, -0.22 * lift, 0.38 * lift),
+			"el_r": Vector3(1.35 * lift, 0.0, 0.0),
+		})
+		_position_helmet_in_transit(1.0 - seat)
+	else:
+		# STEP 5 (2.95-3.60s): Click 3M Scott EZ-Flo+ Regulator Onto Mask -> CLICK + HISS!
+		_emit_stage(25, "On Air 5/5: Clicking Scott EZ-Flo+ Regulator On Air", _wav_reg_click_hiss, -7.5, 1.0)
+		_reset_helmet_transform()
+		if t >= 3.20 and not _show_regulator:
+			_show_regulator = true
+			_apply_wearables()
+		var u := clampf((t - 2.95) / 0.65, 0.0, 1.0)
+		var click := sin(u * PI)
+		_blend_pose(w, {
+			"head_eul": Vector3(-0.10 * click, 0.08 * click, 0.0),
+			"sh_r": Vector3(1.48 * click, -0.48 * click, 0.22 * click),
+			"el_r": Vector3(1.92 * click, 0.0, 0.0),
+			"sh_l": Vector3(0.45 * click, 0.15 * click, -0.18),
+			"el_l": Vector3(0.75 * click, 0.0, 0.0),
+		})
+
+
+func _step_go_off_air(t: float) -> void:
+	var w := _envelope(t, MASK_OFF_DURATION, 0.12, 0.16)
+	if t < 0.55:
+		_emit_stage(31, "Off Air 1/4: Unclipping Scott EZ-Flo+ Regulator", _wav_reg_click_hiss, -8.5, 0.88)
+		if t >= 0.26 and _show_regulator:
+			_show_regulator = false
+			_apply_wearables()
+		var u := sin((t / 0.55) * PI)
+		_blend_pose(w, {
+			"sh_r": Vector3(1.45 * u, -0.45 * u, 0.22 * u),
+			"el_r": Vector3(1.85 * u, 0.0, 0.0),
+		})
+	elif t < 1.15:
+		_emit_stage(32, "Off Air 2/4: Lifting Helmet & Pulling Nomex Hood Down", _wav_cloth, -8.5, 0.98)
+		var u := clampf((t - 0.55) / 0.60, 0.0, 1.0)
+		if u >= 0.55 and _show_nomex_up:
+			_show_nomex_up = false
+			_show_nomex_down = true
+			_apply_wearables()
+		_position_helmet_in_transit(smoothstep(0.0, 0.55, u))
+		var arch := sin(u * PI)
+		_blend_pose(w, {
+			"sh_l": Vector3(1.85 * arch + 0.35, 0.20, -0.38),
+			"el_l": Vector3(1.40 * arch + 0.60, 0.0, 0.0),
+			"sh_r": Vector3(1.85 * arch, -0.25, 0.35),
+			"el_r": Vector3(1.45 * arch, 0.0, 0.0),
+		})
+	elif t < 1.75:
+		_emit_stage(33, "Off Air 3/4: Removing Scott AV-3000 HT Mask", _wav_cloth, -9.0, 1.08)
+		var u := (t - 1.15) / 0.60
+		if u >= 0.48 and _show_mask:
+			_show_mask = false
+			_apply_wearables()
+		_position_helmet_in_transit(1.0)
+		var pull := sin(u * PI)
+		_blend_pose(w, {
+			"sh_r": Vector3(1.55 * pull, -0.30 * pull, 0.30),
+			"el_r": Vector3(1.65 * pull, 0.0, 0.0),
+		})
+	else:
+		_emit_stage(34, "Off Air 4/4: Replacing Leather Cairns Helmet", _wav_buckle, -9.0, 1.05)
+		var u := clampf((t - 1.75) / 0.65, 0.0, 1.0)
+		var seat := smoothstep(0.0, 0.85, u)
+		_position_helmet_in_transit(1.0 - seat)
+		var lift := sin(u * PI)
+		_blend_pose(w, {
+			"sh_l": Vector3(2.05 * lift, 0.20 * lift, -0.40 * lift),
+			"el_l": Vector3(1.40 * lift, 0.0, 0.0),
+		})
+
+
+func _position_helmet_in_transit(hip_frac: float) -> void:
+	## Smoothly transitions the Cairns helmet from head crown (0.0) to tucked at left hip/side (1.0).
+	if _character == null or _character.Helmet == null or _character.Pelvis == null:
+		return
+	var f := clampf(hip_frac, 0.0, 1.0)
+	if f <= 0.001:
+		_reset_helmet_transform()
+		return
+	var head := _character.Head
+	if head == null:
+		return
+	var rest_global := head.global_transform * Transform3D(Basis.IDENTITY, _helmet_rest_pos)
+	# Tucked securely at left hip/side (-X left side of Pelvis, tilted naturally outward!)
+	var hip_basis := Basis.from_euler(Vector3(0.35, 0.45, -1.25))
+	var hip_global := _character.Pelvis.global_transform * Transform3D(hip_basis, Vector3(-0.30, -0.02, -0.08))
+	var cur := rest_global.interpolate_with(hip_global, f)
+	_character.Helmet.global_transform = cur
+
+
+func _reset_helmet_transform() -> void:
+	if _character and _character.Helmet:
+		_character.Helmet.position = _helmet_rest_pos
+		_character.Helmet.quaternion = Quaternion.IDENTITY
+
+
+func _blend_pose(weight: float, p: Dictionary) -> void:
+	if _character == null or weight <= 0.001:
+		return
+	var w := clampf(weight, 0.0, 1.0)
+	if p.has("pelvis_shift") and _character.Pelvis:
+		_character.Pelvis.position += (p["pelvis_shift"] as Vector3) * w
+	if p.has("spine_eul") and _character.Spine:
+		_character.Spine.quaternion = _character.Spine.quaternion.slerp(Quaternion.from_euler(p["spine_eul"]), w)
+	if p.has("chest_eul") and _character.Chest:
+		_character.Chest.quaternion = _character.Chest.quaternion.slerp(Quaternion.from_euler(p["chest_eul"]), w)
+	if p.has("neck_eul") and _character.Neck:
+		_character.Neck.quaternion = _character.Neck.quaternion.slerp(Quaternion.from_euler(p["neck_eul"]), w)
+	if p.has("head_eul") and _character.Head:
+		_character.Head.quaternion = _character.Head.quaternion.slerp(Quaternion.from_euler(p["head_eul"]), w)
+	if p.has("hip_l") and _character.HipL:
+		_character.HipL.quaternion = _character.HipL.quaternion.slerp(Quaternion.from_euler(p["hip_l"]), w)
+	if p.has("knee_l") and _character.KneeL:
+		_character.KneeL.quaternion = _character.KneeL.quaternion.slerp(Quaternion.from_euler(p["knee_l"]), w)
+	if p.has("hip_r") and _character.HipR:
+		_character.HipR.quaternion = _character.HipR.quaternion.slerp(Quaternion.from_euler(p["hip_r"]), w)
+	if p.has("knee_r") and _character.KneeR:
+		_character.KneeR.quaternion = _character.KneeR.quaternion.slerp(Quaternion.from_euler(p["knee_r"]), w)
+	if p.has("sh_l") and _character.ShoulderL:
+		_character.ShoulderL.quaternion = _character.ShoulderL.quaternion.slerp(Quaternion.from_euler(p["sh_l"]), w)
+	if p.has("el_l") and _character.ElbowL:
+		_character.ElbowL.quaternion = _character.ElbowL.quaternion.slerp(Quaternion.from_euler(p["el_l"]), w)
+	if p.has("sh_r") and _character.ShoulderR:
+		_character.ShoulderR.quaternion = _character.ShoulderR.quaternion.slerp(Quaternion.from_euler(p["sh_r"]), w)
+	if p.has("el_r") and _character.ElbowR:
+		_character.ElbowR.quaternion = _character.ElbowR.quaternion.slerp(Quaternion.from_euler(p["el_r"]), w)
+
+
+static func _envelope(t: float, dur: float, fade_in: float, fade_out: float) -> float:
+	var a := smoothstep(0.0, maxf(fade_in, 0.01), t)
+	var b := 1.0 - smoothstep(maxf(0.0, dur - fade_out), dur, t)
+	return clampf(a * b, 0.0, 1.0)
+
+
+# =============================================================================
+# ON-AIR PSI DEPLETION, SCBA BREATHING LOOP & VIBRALERT LOW-AIR ALARM
+# =============================================================================
+
+func _update_on_air_consumption(delta: float) -> void:
+	var prev_psi := air_psi
+	air_psi = maxf(0.0, air_psi - AIR_BURN_PSI_PER_SEC * delta)
+	if int(prev_psi / 25.0) != int(air_psi / 25.0):
+		air_psi_changed.emit(air_psi)
+
+	if air_psi <= 0.0:
+		is_on_air = false
+		_show_regulator = false
+		_apply_wearables()
+		if _breath_player and _breath_player.playing:
+			_breath_player.stop()
+		current_stage_text = "SCBA AIR DEPLETED (0 PSI) — Swap Bottle at Chief C4!"
+		donning_stage_changed.emit(current_stage_text)
+		on_air_state_changed.emit(false)
+		return
+
+	# Rhythmic 3M Scott EZ-Flo+ inhalation / exhalation breathing audio cycle (~3.2s per breath)
+	_breath_t -= delta
+	if _breath_t <= 0.0:
+		if _breath_phase == 0:
+			_breath_phase = 1
+			_breath_t = 1.45
+			_play_breath(_wav_breath_in, -14.5)
+		else:
+			_breath_phase = 0
+			_breath_t = 1.85
+			_play_breath(_wav_breath_out, -15.5)
+
+	# NFPA 25% Scott Vibralert low-air warning pulse!
+	if air_psi <= AIR_LOW_WARN_PSI:
+		_vibralert_t -= delta
+		if _vibralert_t <= 0.0:
+			_vibralert_t = 4.5
+			_play_sfx(_wav_vibralert, -11.0, 1.0)
+
+
+# =============================================================================
+# WEARABLE GLB LOADING & CHARACTER RIG MOUNTING
+# =============================================================================
+
+func _load_glb_scene(path: String) -> Node3D:
+	if ResourceLoader.exists(path):
+		var ps := load(path) as PackedScene
+		if ps:
+			return ps.instantiate() as Node3D
+	if FileAccess.file_exists(path):
+		var doc := GLTFDocument.new()
+		var st := GLTFState.new()
+		if doc.append_from_file(path, st) == OK:
+			return doc.generate_scene(st) as Node3D
+	return null
+
+
+func _extract_mesh_node(root: Node, target_name: String) -> Node3D:
+	if root == null:
+		return null
+	var n := root.find_child(target_name, true, false) as Node3D
+	if n == null:
+		return null
+	if n.get_parent():
+		n.get_parent().remove_child(n)
+	n.owner = null
+	for c in n.find_children("*", "", true, false):
+		c.owner = null
+	n.transform = Transform3D.IDENTITY
+	return n
+
+
+func _mount_wearables_on_character() -> void:
+	if _character == null:
+		return
+
+	# Cache original turnout meshes on hero_firefighter_pfr.glb joints
+	for jname: String in LEG_JOINTS + TORSO_ARM_JOINTS:
+		var jn := _character.joints.get(jname) as MeshInstance3D
+		if jn and jn.mesh:
+			_turnout_meshes[jname] = jn.mesh
+
+	# Cache Neck (bare skin vs baked black hood) and Head (with vs without helmet chinstrap)
+	var neck_mi := _character.Neck as MeshInstance3D
+	if neck_mi and neck_mi.mesh:
+		_neck_mesh_orig = neck_mi.mesh
+		_neck_mesh_bare = _filter_mesh_surfaces(neck_mi.mesh, ["FF_Aramid_Black"])
+
+	var head_mi := _character.Head as MeshInstance3D
+	if head_mi and head_mi.mesh:
+		_head_mesh_orig = head_mi.mesh
+		_head_mesh_no_strap = _filter_mesh_surfaces(head_mi.mesh, ["FF_Aramid_Black", "FF_Black_Polymer"])
+
+	if _character.Helmet:
+		_helmet_rest_pos = _character.Helmet.position
+		if _character.Helmet is MeshInstance3D:
+			_helmet_mesh_orig = (_character.Helmet as MeshInstance3D).mesh
+
+	# 1. Mount PF&R Station Uniform Kit onto exact matching joints
+	var uni_scene := _load_glb_scene(UNIFORM_GLB)
+	if uni_scene:
+		for uni_name: String in UNIFORM_MAP:
+			var jname: String = UNIFORM_MAP[uni_name]
+			var joint := _character.joints.get(jname) as Node3D
+			var piece := _extract_mesh_node(uni_scene, uni_name)
+			if joint and piece:
+				joint.add_child(piece)
+				_uniform_nodes[jname] = piece
+		uni_scene.queue_free()
+
+	# 2. Mount Crossbody Radio Sling, Nomex Hoods, Scott AV-3000 HT Mask, EZ-Flo+ Regulator, Scott X3 Pro & Cairns Helmets
+	var gear_scene := _load_glb_scene(GEAR_GLB)
+	if gear_scene:
+		_radio_sling_uniform = _mount_piece(gear_scene, "Radio_Sling_Uniform", _character.Chest)
+		_radio_sling_turnout = _mount_piece(gear_scene, "Radio_Sling_Turnout", _character.Chest)
+		_nomex_hood_down = _mount_piece(gear_scene, "Nomex_Hood_Down", _character.Neck)
+		_nomex_hood_up = _mount_piece(gear_scene, "Nomex_Hood_Up", _character.Head)
+		_scott_mask = _mount_piece(gear_scene, "Scott_AV3000_Mask", _character.Head)
+		_scott_regulator = _mount_piece(gear_scene, "Scott_EZFlo_Regulator", _character.Head)
+		_scott_x3_overlay = _mount_piece(gear_scene, "Scott_X3Pro_Overlay", _character.SCBA_Pack)
+		_helmet_shells["firefighter"] = _mount_piece(gear_scene, "Helmet_Shell_Yellow", _character.Helmet)
+		_helmet_shells["officer"] = _mount_piece(gear_scene, "Helmet_Shell_Red", _character.Helmet)
+		_helmet_shells["chief"] = _mount_piece(gear_scene, "Helmet_Shell_White", _character.Helmet)
+		gear_scene.queue_free()
+		# Hide the old black helmet shell so crisp Yellow/Red/White rank shells take over cleanly!
+		if _character.Helmet is MeshInstance3D and not _helmet_shells.is_empty():
+			(_character.Helmet as MeshInstance3D).mesh = null
+
+
+func _mount_piece(scene: Node, piece_name: String, parent_joint: Node3D) -> Node3D:
+	if parent_joint == null:
+		return null
+	var piece := _extract_mesh_node(scene, piece_name)
+	if piece:
+		parent_joint.add_child(piece)
+	return piece
+
+
+func _filter_mesh_surfaces(src: Mesh, excluded_mat_names: Array[String]) -> ArrayMesh:
+	var out := ArrayMesh.new()
+	for s in range(src.get_surface_count()):
+		var mat := src.surface_get_material(s)
+		var mname := mat.resource_name if mat else ""
+		var skip := false
+		for ex in excluded_mat_names:
+			if ex in mname:
+				skip = true
+				break
+		if skip:
+			continue
+		var arrays := src.surface_get_arrays(s)
+		out.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
+		out.surface_set_material(out.get_surface_count() - 1, mat)
+	return out if out.get_surface_count() > 0 else null
+
+
+func _apply_wearables() -> void:
+	if _character == null:
+		return
+
+	# 1. Legs & Boots (Bunker Pants vs Station Duty Pants & Boots)
+	for jname in LEG_JOINTS:
+		var jn := _character.joints.get(jname) as MeshInstance3D
+		if jn and _turnout_meshes.has(jname):
+			jn.mesh = _turnout_meshes[jname] if _show_bunker_legs else null
+		var un := _uniform_nodes.get(jname) as Node3D
+		if un:
+			un.visible = not _show_bunker_legs
+
+	# 2. Torso & Arms (Turnout Coat vs PF&R Navy Button-Up Duty Shirt + Badges)
+	for jname in TORSO_ARM_JOINTS:
+		var jn := _character.joints.get(jname) as MeshInstance3D
+		if jn and _turnout_meshes.has(jname):
+			jn.mesh = _turnout_meshes[jname] if _show_bunker_coat else null
+		var un := _uniform_nodes.get(jname) as Node3D
+		if un:
+			un.visible = not _show_bunker_coat
+
+	# 3. Bare Skin Neck (cleanly replaces old baked black ring so cream Nomex hood or open uniform shirt shines!)
+	var neck_mi := _character.Neck as MeshInstance3D
+	if neck_mi and _neck_mesh_bare:
+		neck_mi.mesh = _neck_mesh_bare
+
+	# 4. Head chinstrap only shown when wearing leather Cairns helmet!
+	var head_mi := _character.Head as MeshInstance3D
+	if head_mi and _head_mesh_orig and _head_mesh_no_strap:
+		head_mi.mesh = _head_mesh_orig if _show_helmet else _head_mesh_no_strap
+
+	# 5. Crossbody Saddle-Leather Radio Sling (snug on uniform, outer fit on turnout coat!)
+	if _radio_sling_uniform:
+		_radio_sling_uniform.visible = not _show_bunker_coat
+	if _radio_sling_turnout:
+		_radio_sling_turnout.visible = _show_bunker_coat and _show_scba
+
+	# 6. Cream Nomex Flash Hood (Down around neck BEFORE coat, Up over head & mask when On Air!)
+	if _nomex_hood_down:
+		_nomex_hood_down.visible = _show_nomex_down
+	if _nomex_hood_up:
+		_nomex_hood_up.visible = _show_nomex_up
+
+	# 7. 3M Scott Air-Pak X3 Pro SCBA Pack
+	if _character.SCBA_Pack:
+		_character.SCBA_Pack.visible = _show_scba and not bool(_character.get("_fp_view"))
+	if _scott_x3_overlay:
+		_scott_x3_overlay.visible = _show_scba
+
+	# 8. 3M Scott AV-3000 HT Facepiece Mask & EZ-Flo+ Regulator
+	if _scott_mask:
+		_scott_mask.visible = _show_mask
+	if _scott_regulator:
+		_scott_regulator.visible = _show_regulator
+
+	# 9. Leather Cairns Helmet (Yellow / Red / White rank shell)
+	if _character.Helmet:
+		_character.Helmet.visible = _show_helmet
+	_apply_helmet_rank_visual()
+
+
+func _apply_helmet_rank_visual() -> void:
+	if _character == null or _character.Helmet == null:
+		return
+	var matched := false
+	for rkey: String in _helmet_shells:
+		var node := _helmet_shells[rkey] as Node3D
+		if is_instance_valid(node):
+			node.visible = (rkey == helmet_rank)
+			if rkey == helmet_rank:
+				matched = true
+	# Fallback mannequin support (if hero GLBs weren't loaded)
+	if not matched:
+		var col: Color = RANK_COLORS.get(helmet_rank, Color(0.94, 0.72, 0.04))
+		for c in _character.Helmet.find_children("*", "MeshInstance3D", true, false):
+			var mi := c as MeshInstance3D
+			var mat := StandardMaterial3D.new()
+			mat.albedo_color = col
+			mat.roughness = 0.25
+			mi.material_override = mat
+
+
+func _sync_first_person_occlusion() -> void:
+	var fp := bool(_character.get("_fp_view"))
+	if _character.SCBA_Pack:
+		_character.SCBA_Pack.visible = _show_scba and not fp
+	for n: Node3D in [_uniform_nodes.get("Chest"), _uniform_nodes.get("Spine"),
+			_radio_sling_uniform, _radio_sling_turnout]:
+		if is_instance_valid(n):
+			if n is MeshInstance3D:
+				(n as MeshInstance3D).layers = 0 if fp else 1
+			for c in n.find_children("*", "MeshInstance3D", true, false):
+				(c as MeshInstance3D).layers = 0 if fp else 1
+
+
+# =============================================================================
+# PROCEDURAL PCM AUDIO (Cloth Rustle, Buckles, Scott PASS Chirp, EZ-Flo+ Click/Hiss,
+# Rhythmic SCBA Breathing, Low-Air Vibralert & Realistic Smoke Cough Bursts!)
+# =============================================================================
+
+func _setup_audio_players() -> void:
+	for i in range(4):
+		var sp := AudioStreamPlayer.new()
+		sp.name = "Donning_SFX_%d" % i
+		add_child(sp)
+		_sfx_pool.append(sp)
+	_breath_player = AudioStreamPlayer.new()
+	_breath_player.name = "Scott_SCBA_Breathing"
+	add_child(_breath_player)
+
+
+func _play_sfx(wav: AudioStreamWAV, vol_db: float = -9.0, pitch: float = 1.0) -> void:
+	if wav == null or _sfx_pool.is_empty():
+		return
+	var p := _sfx_pool[_sfx_idx]
+	_sfx_idx = (_sfx_idx + 1) % _sfx_pool.size()
+	if not p.is_inside_tree():
+		return
+	p.stream = wav
+	p.volume_db = vol_db
+	p.pitch_scale = pitch
+	p.play()
+
+
+func _play_breath(wav: AudioStreamWAV, vol_db: float) -> void:
+	if wav == null or _breath_player == null or not _breath_player.is_inside_tree():
+		return
+	_breath_player.stream = wav
+	_breath_player.volume_db = vol_db
+	_breath_player.pitch_scale = randf_range(0.96, 1.04)
+	_breath_player.play()
+
+
+func _make_wav(samples: PackedFloat32Array) -> AudioStreamWAV:
+	var wav := AudioStreamWAV.new()
+	wav.format = AudioStreamWAV.FORMAT_16_BITS
+	wav.mix_rate = SR_SFX
+	wav.stereo = false
+	var bytes := PackedByteArray()
+	bytes.resize(samples.size() * 2)
+	for i in range(samples.size()):
+		var v := int(clampf(samples[i], -1.0, 1.0) * 32760.0)
+		bytes[i * 2] = v & 0xFF
+		bytes[i * 2 + 1] = (v >> 8) & 0xFF
+	wav.data = bytes
+	return wav
+
+
+func _bake_procedural_audio() -> void:
+	var rng := RandomNumberGenerator.new()
+	rng.seed = 11042026
+
+	# 1. Heavy PBI/Nomex cloth rustle (340ms band-passed noise)
+	var n_cl := int(SR_SFX * 0.34)
+	var s_cl := PackedFloat32Array(); s_cl.resize(n_cl)
+	var lp := 0.0; var hp := 0.0
+	for i in range(n_cl):
+		var t := float(i) / float(SR_SFX)
+		var env := sin(minf(1.0, t / 0.06) * PI * 0.5) * exp(-t * 6.5)
+		var n := rng.randf_range(-1.0, 1.0)
+		lp += (n - lp) * 0.24
+		hp += (lp - hp) * 0.06
+		s_cl[i] = (lp - hp) * env * 1.15
+	_wav_cloth = _make_wav(s_cl)
+
+	# 2. Metallic brass buckle / chinstrap snap (90ms)
+	var n_bk := int(SR_SFX * 0.09)
+	var s_bk := PackedFloat32Array(); s_bk.resize(n_bk)
+	for i in range(n_bk):
+		var t := float(i) / float(SR_SFX)
+		var env := exp(-t * 58.0)
+		s_bk[i] = (sin(TAU * 1950.0 * t) * 0.45 + sin(TAU * 3680.0 * t) * 0.30 + rng.randf_range(-0.25, 0.25)) * env * 0.72
+	_wav_buckle = _make_wav(s_bk)
+
+	# 3. 3M Scott Air-Pak PASS activation twin-chirp (240ms: 2850 Hz -> 3320 Hz)
+	var n_ps := int(SR_SFX * 0.24)
+	var s_ps := PackedFloat32Array(); s_ps.resize(n_ps)
+	for i in range(n_ps):
+		var t := float(i) / float(SR_SFX)
+		var active := (t < 0.085) or (t > 0.135 and t < 0.225)
+		var f := 2850.0 if t < 0.11 else 3320.0
+		var env := 1.0 if active else 0.0
+		s_ps[i] = sin(TAU * f * t) * env * 0.36
+	_wav_pass_chirp = _make_wav(s_ps)
+
+	# 4. Scott EZ-Flo+ Regulator CLICK + Air Purge HISS (360ms)
+	var n_rg := int(SR_SFX * 0.36)
+	var s_rg := PackedFloat32Array(); s_rg.resize(n_rg)
+	var prev_n := 0.0
+	for i in range(n_rg):
+		var t := float(i) / float(SR_SFX)
+		var click := (sin(TAU * 2400.0 * t) * 0.6 + sin(TAU * 4200.0 * t) * 0.35) * exp(-t * 95.0)
+		var n := rng.randf_range(-1.0, 1.0)
+		var hiss := (n - prev_n * 0.80) * smoothstep(0.025, 0.055, t) * exp(-maxf(0.0, t - 0.05) * 9.0) * 0.55
+		prev_n = n
+		s_rg[i] = clampf(click * 0.70 + hiss, -1.0, 1.0)
+	_wav_reg_click_hiss = _make_wav(s_rg)
+
+	# 5. Rhythmic SCBA Inhale (950ms filtered demand-valve air rush)
+	var n_in := int(SR_SFX * 0.95)
+	var s_in := PackedFloat32Array(); s_in.resize(n_in)
+	lp = 0.0; hp = 0.0
+	for i in range(n_in):
+		var t := float(i) / float(SR_SFX)
+		var u := t / 0.95
+		var env := sin(PI * pow(u, 0.78))
+		var n := rng.randf_range(-1.0, 1.0)
+		lp += (n - lp) * 0.36
+		hp += (lp - hp) * 0.11
+		var valve := sin(TAU * 420.0 * t) * 0.06
+		s_in[i] = ((lp - hp) * 0.85 + valve) * env * 0.62
+	_wav_breath_in = _make_wav(s_in)
+
+	# 6. Rhythmic SCBA Exhale (1050ms warm lower-pitched flutter exhaust)
+	var n_ex := int(SR_SFX * 1.05)
+	var s_ex := PackedFloat32Array(); s_ex.resize(n_ex)
+	lp = 0.0; hp = 0.0
+	for i in range(n_ex):
+		var t := float(i) / float(SR_SFX)
+		var u := t / 1.05
+		var env := sin(PI * pow(u, 0.68)) * (0.86 + 0.14 * sin(TAU * 28.0 * t))
+		var n := rng.randf_range(-1.0, 1.0)
+		lp += (n - lp) * 0.22
+		hp += (lp - hp) * 0.05
+		s_ex[i] = (lp - hp) * env * 0.78
+	_wav_breath_out = _make_wav(s_ex)
+
+	# 7. Scott Vibralert Low-Air Bell/Buzz Alarm (380ms)
+	var n_vb := int(SR_SFX * 0.38)
+	var s_vb := PackedFloat32Array(); s_vb.resize(n_vb)
+	for i in range(n_vb):
+		var t := float(i) / float(SR_SFX)
+		var env := minf(1.0, t / 0.01) * minf(1.0, (0.38 - t) / 0.04)
+		var trem := 0.55 + 0.45 * sin(TAU * 24.0 * t)
+		s_vb[i] = (sin(TAU * 1620.0 * t) * 0.5 + sin(TAU * 2430.0 * t) * 0.35) * trem * env * 0.45
+	_wav_vibralert = _make_wav(s_vb)
+
+	# 8. Two Realistic Firefighter Smoke Cough Bursts (520ms & 620ms)
+	_wav_cough_a = _bake_cough_wav(rng, [0.04, 0.24], 148.0)
+	_wav_cough_b = _bake_cough_wav(rng, [0.03, 0.21, 0.39], 136.0)
+
+
+func _bake_cough_wav(rng: RandomNumberGenerator, burst_starts: Array, base_hz: float) -> AudioStreamWAV:
+	var dur := 0.62
+	var n := int(SR_SFX * dur)
+	var s := PackedFloat32Array(); s.resize(n)
+	var lp := 0.0; var hp := 0.0
+	for i in range(n):
+		var t := float(i) / float(SR_SFX)
+		var env := 0.0
+		for bs_v in burst_starts:
+			var dt: float = t - float(bs_v)
+			if dt >= 0.0 and dt < 0.16:
+				env = maxf(env, sin(minf(1.0, dt / 0.018) * PI * 0.5) * exp(-dt * 19.0))
+		var noise_v := rng.randf_range(-1.0, 1.0)
+		lp += (noise_v - lp) * 0.30
+		hp += (lp - hp) * 0.06
+		var glottal := sin(TAU * (base_hz - 24.0 * t) * t) * 0.42 + sin(TAU * (base_hz * 2.1) * t) * 0.22
+		s[i] = ((lp - hp) * 1.15 + glottal * 0.55) * env * 0.72
+	return _make_wav(s)

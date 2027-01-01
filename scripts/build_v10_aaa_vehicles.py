@@ -107,12 +107,26 @@ def _render_text_layer(w, h, items):
 
 
 def _numpy_to_packed_image(name, rgba_arr, srgb=True):
-    """Create a Blender packed image from an (H, W, 4) float32 bottom-up numpy array."""
+    """Create a Blender packed image from an (H, W, 4) float32 bottom-up numpy array (Blender 5.3 headless-safe!)."""
     h, w, _ = rgba_arr.shape
-    img = bpy.data.images.new(name=name, width=w, height=h, alpha=True, float_buffer=False)
-    img.pixels.foreach_set(np.clip(rgba_arr, 0.0, 1.0).ravel())
+    tmp_img = bpy.data.images.new(name=name + "_tmp", width=w, height=h, alpha=True, float_buffer=False)
+    tmp_img.pixels.foreach_set(np.clip(rgba_arr, 0.0, 1.0).astype(np.float32).ravel())
+    tmp_img.update()
+    tmp_dir = Path(tempfile.mkdtemp(prefix="v10_veh_tex_"))
+    fp = str(tmp_dir / f"{name}.png")
+    tmp_img.filepath_raw = fp
+    tmp_img.file_format = "PNG"
+    tmp_img.save()
+    bpy.data.images.remove(tmp_img)
+    img = bpy.data.images.load(fp)
+    img.name = name
     img.colorspace_settings.name = "sRGB" if srgb else "Non-Color"
     img.pack()
+    try:
+        os.remove(fp)
+        os.rmdir(str(tmp_dir))
+    except OSError:
+        pass
     return img
 
 

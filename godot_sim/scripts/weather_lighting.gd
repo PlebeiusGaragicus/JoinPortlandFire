@@ -1,20 +1,34 @@
 class_name WeatherLightingController
 extends Node3D
-## V8 AAA Metal Lighting, Procedural Pacific NW Sky, 4-Split Shadows & Live Portland Weather Engine:
-##   - Dynamic Physical Pacific NW Sky Shader (Rayleigh/Mie scattering + multi-octave volumetric FBM clouds!)
+## V11-I3 AAA Metal Lighting, Procedural Pacific NW Sky, Storm Sheet-Lightning & Live Portland Weather Engine:
+##   - Dynamic Physical Pacific NW Sky Shader (golden-hour scatter, Cyberpunk downtown night glow, FBM clouds, moon/stars)
 ##   - True Astronomical Portland Sun (45.51°N) driven by calendar day_of_year & time_of_day
-##   - 4-Split 220m Cascaded Sun Shadows + SSIL Indirect Bounce + SSAO + Wet-Asphalt SSR Reflections
-##   - Continuous Live Hourly Portland Weather (cloud_cover, rain_intensity, wind vector, visibility)
-##   - Dynamically Pooled Warm LED Streetlights tracking the nearest 10 official PBOT Streetlights!
+##   - Realistic Pacific NW Thunderstorm Double-Strike Sheet Lightning (zero extra lights!) + rolling thunder signal
+##   - Smooth Shift Clock (live / shift_12x / manual) working in harmony with FirehouseLifeAndUI
+##   - Wind-Gust Turbulent Rain Sheets & Pop-Free Dynamically Pooled Warm LED PBOT Streetlights
+##   - Apple M2 Metal 4.0 FPS-Optimized (ssil_enabled = false, volumetric fog off in default daylight)
+
+signal lightning_struck(distance_m: float)
+signal shift_time_mode_changed(mode: String)
 
 enum Weather { CLEAR, OVERCAST, RAIN, HEAVY_FOG }
 
 const PORTLAND_LAT_DEG := 45.51064
 const PORTLAND_LON_DEG := -122.62234
+const SHIFT_12X_HOURS_PER_SEC := 12.0 / 3600.0
+const LIGHTNING_RAIN_THRESHOLD := 0.55
+const LIGHTNING_INTERVAL_MIN_SEC := 12.0
+const LIGHTNING_INTERVAL_MAX_SEC := 28.0
+const LIGHTNING_PRIMARY_SEC := 0.08
+const LIGHTNING_DIM_END_SEC := 0.14
+const LIGHTNING_SECONDARY_END_SEC := 0.28
+const LIGHTNING_TOTAL_SEC := 0.68
+const BASE_MOON_COLOR := Color(0.56, 0.70, 0.96)
 
 var time_of_day: float = 15.2
 var auto_time_cycle: bool = false
 var time_speed: float = 0.25
+var shift_time_mode: String = "manual"   # "live", "shift_12x", or "manual"
 var weather: Weather = Weather.CLEAR
 var night_factor: float = 0.0
 var road_wetness: float = 0.16
@@ -29,6 +43,33 @@ var day_of_year: int = 140   # Default mid-May for crisp daylight captures; sync
 var live_mode: bool = false
 var live_summary: String = ""
 var _live_condition_text: String = ""
+var _live_temp_f: float = 58.0
+
+# Lunar phase override (< 0.0 = automatic real 29.53-day synodic cycle from day_of_year; 0..1 = explicit)
+var moon_phase: float = -1.0
+
+# Pacific NW Storm Sheet-Lightning state
+var lightning_enabled: bool = true
+var lightning_flash: float = 0.0
+var last_lightning_distance_m: float = 0.0
+var _lightning_active: bool = false
+var _lightning_elapsed: float = 0.0
+var _lightning_countdown: float = 0.0
+var _lightning_peak_scale: float = 1.0
+var _lightning_dir: Vector2 = Vector2(-0.78, -0.32)
+
+# Base lighting values cached by apply_all() so storm lightning pulses never drift base state
+var _base_moon_energy: float = 0.0
+var _base_ambient_energy: float = 0.74
+var _base_fog_light_color: Color = Color(0.66, 0.79, 0.94)
+
+# Wind-gust turbulence & shift clock smoothing state
+var current_wind_gust_mph: float = 5.0
+var _gust_time: float = 0.0
+var _gust_tick: float = 0.0
+var _shift_apply_accum: float = 0.0
+var _last_processed_tod: float = 15.2
+var _external_clock_cooldown: float = 0.0
 
 var sun_light: DirectionalLight3D
 var moon_light: DirectionalLight3D
@@ -53,6 +94,7 @@ func _ready() -> void:
 	_build_sun_and_moon()
 	_build_rain_system()
 	_build_streetlight_pool()
+	_last_processed_tod = time_of_day
 	apply_all()
 
 
@@ -70,6 +112,9 @@ func _build_sky_and_environment() -> void:
 		sky_mat.set_shader_parameter("cloud_cover", cloud_cover)
 		sky_mat.set_shader_parameter("rain_intensity", rain_intensity)
 		sky_mat.set_shader_parameter("wind_offset", _wind_offset)
+		sky_mat.set_shader_parameter("lightning_flash", 0.0)
+		sky_mat.set_shader_parameter("lightning_dir", _lightning_dir)
+		sky_mat.set_shader_parameter("moon_phase", get_moon_phase())
 		sky.sky_material = sky_mat
 	else:
 		push_warning("Missing portland_sky_aaa.gdshader; falling back to ProceduralSkyMaterial")
@@ -142,7 +187,7 @@ func _build_sun_and_moon() -> void:
 	moon_light = DirectionalLight3D.new()
 	moon_light.name = "Moon_Directional"
 	moon_light.shadow_enabled = false
-	moon_light.light_color = Color(0.56, 0.70, 0.96)
+	moon_light.light_color = BASE_MOON_COLOR
 	moon_light.light_energy = 0.0
 	moon_light.rotation_degrees = Vector3(-42.0, 35.0, 0.0)
 	moon_light.sky_mode = DirectionalLight3D.SKY_MODE_LIGHT_ONLY
@@ -155,21 +200,29 @@ func _build_rain_system() -> void:
 	rain_particles.layers = 8   # Layer 8 (visible in main cams, excluded from Mirror SubViewports for 60 FPS!)
 	rain_particles.amount = 2600
 	rain_particles.lifetime = 0.68
-	rain_particles.visibility_aabb = AABB(Vector3(-40, -25, -40), Vector3(80, 50, 80))
+	rain_particles.visibility_aabb = AABB(Vector3(-42, -25, -42), Vector3(84, 52, 84))
 	rain_particles.emitting = false
 
 	_rain_pmat = ParticleProcessMaterial.new()
 	_rain_pmat.emission_shape = ParticleProcessMaterial.EMISSION_SHAPE_BOX
 	_rain_pmat.emission_box_extents = Vector3(26.0, 2.0, 26.0)
+	_rain_pmat.particle_flag_align_y = true
 	_rain_pmat.direction = Vector3(0.08, -1.0, 0.04).normalized()
-	_rain_pmat.spread = 2.5
+	_rain_pmat.spread = 2.8
 	_rain_pmat.initial_velocity_min = 21.0
 	_rain_pmat.initial_velocity_max = 26.0
 	_rain_pmat.gravity = Vector3(0.0, -9.8, 0.0)
+	_rain_pmat.turbulence_enabled = true
+	_rain_pmat.turbulence_noise_strength = 0.55
+	_rain_pmat.turbulence_noise_scale = 3.8
+	_rain_pmat.turbulence_noise_speed = Vector3(0.85, 0.15, 0.85)
+	_rain_pmat.turbulence_noise_speed_random = 0.25
+	_rain_pmat.turbulence_influence_min = 0.02
+	_rain_pmat.turbulence_influence_max = 0.08
 	rain_particles.process_material = _rain_pmat
 
 	var streak := BoxMesh.new()
-	streak.size = Vector3(0.0038, 0.50, 0.0038)
+	streak.size = Vector3(0.0038, 0.52, 0.0038)
 	var rmat := StandardMaterial3D.new()
 	rmat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
 	rmat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
@@ -250,14 +303,74 @@ func register_wet_materials_in_tree(root: Node) -> void:
 
 func set_time_of_day(hours: float) -> void:
 	live_mode = false
+	if shift_time_mode == "live":
+		shift_time_mode = "manual"
 	live_summary = ""
 	_live_condition_text = ""
 	time_of_day = fposmod(hours, 24.0)
+	_last_processed_tod = time_of_day
 	apply_all()
+
+
+func set_time(hours: float) -> void:
+	set_time_of_day(hours)
+
+
+func set_shift_time_mode(mode: String) -> void:
+	## Clean shift-clock mode selector ("live", "shift_12x", "manual") designed to work
+	## seamlessly in harmony with FirehouseLifeAndUI without fighting time_of_day updates.
+	var norm := mode.strip_edges().to_lower()
+	if norm != "live" and norm != "shift_12x" and norm != "manual":
+		return
+	var changed := (shift_time_mode != norm)
+	shift_time_mode = norm
+	auto_time_cycle = false
+	match shift_time_mode:
+		"live":
+			live_mode = true
+		"shift_12x":
+			live_mode = false
+			_shift_apply_accum = 0.0
+		"manual":
+			live_mode = false
+	_last_processed_tod = time_of_day
+	if changed:
+		shift_time_mode_changed.emit(shift_time_mode)
+
+
+func get_shift_time_mode() -> String:
+	if live_mode and shift_time_mode != "live":
+		return "live"
+	return shift_time_mode
+
+
+func advance_time_hours(delta_hours: float) -> float:
+	## Smoothly advances time_of_day by delta_hours (handling midnight day_of_year rollover),
+	## drifts clouds naturally with Portland wind, and updates sun elevation & streetlight pools without popping.
+	if is_zero_approx(delta_hours):
+		return time_of_day
+	var raw_h := time_of_day + delta_hours
+	var day_delta := int(floor(raw_h / 24.0))
+	if day_delta != 0:
+		day_of_year = posmod((day_of_year - 1) + day_delta, 365) + 1
+	time_of_day = fposmod(raw_h, 24.0)
+	_last_processed_tod = time_of_day
+
+	# Drift volumetric FBM clouds proportionally without floating-point overflow
+	var wind_vec := _get_wind_blow_xz()
+	var drift_rate := 0.0028 + wind_speed_mph * 0.00055
+	var drift_sec := clampf(absf(delta_hours) * 32.0, 0.0, 120.0) * signf(delta_hours)
+	_wind_offset += wind_vec * drift_rate * drift_sec
+	_wind_offset = Vector2(fmod(_wind_offset.x, 1024.0), fmod(_wind_offset.y, 1024.0))
+
+	apply_all()
+	return time_of_day
 
 
 func set_weather(w: Weather) -> void:
 	live_mode = false
+	if shift_time_mode == "live":
+		shift_time_mode = "manual"
 	live_summary = ""
 	_live_condition_text = ""
 	weather = w
@@ -286,6 +399,10 @@ func set_weather(w: Weather) -> void:
 			visibility_m = 320.0
 			wind_speed_mph = 3.0
 			wind_dir_deg = 175.0
+	if rain_intensity >= LIGHTNING_RAIN_THRESHOLD and _lightning_countdown <= 0.0:
+		_lightning_countdown = randf_range(LIGHTNING_INTERVAL_MIN_SEC, LIGHTNING_INTERVAL_MAX_SEC)
+	elif rain_intensity < LIGHTNING_RAIN_THRESHOLD:
+		_lightning_countdown = 0.0
 	apply_all()
 
 
@@ -293,8 +410,10 @@ func apply_live_weather(data: Dictionary) -> void:
 	if not bool(data.get("ok", false)):
 		return
 	live_mode = true
+	shift_time_mode = "live"
 	auto_time_cycle = false
 	time_of_day = fposmod(float(data.get("local_hour", time_of_day)), 24.0)
+	_last_processed_tod = time_of_day
 	day_of_year = clampi(int(data.get("day_of_year", day_of_year)), 1, 366)
 	cloud_cover = clampf(float(data.get("cloud_cover", 0.28)), 0.0, 1.0)
 	rain_intensity = clampf(float(data.get("rain_intensity", 0.0)), 0.0, 1.0)
@@ -306,6 +425,7 @@ func apply_live_weather(data: Dictionary) -> void:
 	var cond_text := String(data.get("condition_text", "Partly Cloudy"))
 	var rain_mm := float(data.get("rain_mm_h", 0.0))
 	_live_condition_text = cond_text
+	_live_temp_f = temp_f
 
 	# Keep discrete Weather enum synced for backwards compatibility with audio/wipers/HUD
 	if rain_intensity > 0.12:
@@ -317,12 +437,30 @@ func apply_live_weather(data: Dictionary) -> void:
 	else:
 		weather = Weather.CLEAR
 
+	if rain_intensity >= LIGHTNING_RAIN_THRESHOLD and _lightning_countdown <= 0.0:
+		_lightning_countdown = randf_range(LIGHTNING_INTERVAL_MIN_SEC, LIGHTNING_INTERVAL_MAX_SEC)
+	elif rain_intensity < LIGHTNING_RAIN_THRESHOLD:
+		_lightning_countdown = 0.0
+
 	var wind_card := _wind_deg_to_compass(wind_dir_deg)
 	var rain_part := (" | %.1f mm/h" % rain_mm) if rain_mm > 0.05 else ""
 	live_summary = "LIVE PDX: %.0f°F | %s%s | Clouds %.0f%% | Wind %.0f mph %s (1h auto)" % [
 		temp_f, cond_text, rain_part, cloud_cover * 100.0, wind_speed_mph, wind_card
 	]
 	apply_all()
+
+
+func get_status_badge() -> String:
+	if live_mode and not _live_condition_text.is_empty():
+		var wind_card := _wind_deg_to_compass(wind_dir_deg)
+		return "LIVE PDX • %.0f°F %s • Wind %s %.0f mph" % [_live_temp_f, _live_condition_text, wind_card, wind_speed_mph]
+	var sim_temp := 58.0
+	match weather:
+		Weather.CLEAR: sim_temp = 64.0
+		Weather.OVERCAST: sim_temp = 52.0
+		Weather.RAIN: sim_temp = 49.0
+		Weather.HEAVY_FOG: sim_temp = 46.0
+	return "SIM • %s %.0f°F" % [get_weather_name(), sim_temp]
 
 
 func _wind_deg_to_compass(deg: float) -> String:
@@ -334,6 +472,7 @@ func apply_live_clock(local_hour: float, doy: int) -> void:
 	if not live_mode:
 		return
 	time_of_day = fposmod(local_hour, 24.0)
+	_last_processed_tod = time_of_day
 	day_of_year = clampi(doy, 1, 366)
 	apply_all()
 
@@ -355,11 +494,137 @@ func get_time_string() -> String:
 	return "%02d:%02d" % [h, m]
 
 
+func get_moon_phase() -> float:
+	if moon_phase >= 0.0:
+		return clampf(moon_phase, 0.0, 1.0)
+	# Synodic 29.53-day lunar cycle (day 140 yields a crisp waxing crescent; full moon ~15 days later!)
+	var cycle := fposmod(float(day_of_year) - 135.0, 29.530588) / 29.530588
+	return clampf(0.5 - 0.5 * cos(TAU * cycle), 0.14, 1.0)
+
+
+func trigger_lightning_flash(distance_m: float = -1.0) -> float:
+	## Triggers a realistic Pacific NW double-strike sheet-lightning flash (0.08s primary ->
+	## 0.06s dim -> 0.14s secondary pulse -> smooth decay), lifting storm clouds, moon_light &
+	## ambient sky glow (zero extra lights!) and emitting lightning_struck(distance_m).
+	var dist := distance_m if distance_m > 0.0 else randf_range(360.0, 2800.0)
+	last_lightning_distance_m = dist
+	_lightning_active = true
+	_lightning_elapsed = 0.0
+	_lightning_peak_scale = lerpf(1.0, 0.62, clampf((dist - 360.0) / 2440.0, 0.0, 1.0))
+
+	# Pick a natural storm-cell azimuth in the Pacific NW sky (slightly favoring western/northern sky)
+	var az_rad := randf_range(-PI, PI)
+	_lightning_dir = Vector2(cos(az_rad), sin(az_rad)).normalized()
+
+	lightning_flash = _eval_lightning_envelope(0.0) * _lightning_peak_scale
+	_apply_lightning_lighting()
+	lightning_struck.emit(dist)
+	return dist
+
+
+func _eval_lightning_envelope(t: float) -> float:
+	# Realistic double-strike cloud-to-cloud / sheet-lightning curve:
+	#   0.00..0.08s : Primary bright strike (1.0 -> 0.78)
+	#   0.08..0.14s : Brief dim trough (0.15 ionized afterglow)
+	#   0.14..0.28s : Secondary re-strike pulse (peak 0.88 -> 0.56)
+	#   0.28..0.68s : Smooth exponential decay to 0.0
+	if t < 0.0 or t >= LIGHTNING_TOTAL_SEC:
+		return 0.0
+	if t < LIGHTNING_PRIMARY_SEC:
+		var u := t / LIGHTNING_PRIMARY_SEC
+		return lerpf(1.0, 0.78, u * u)
+	if t < LIGHTNING_DIM_END_SEC:
+		var u := (t - LIGHTNING_PRIMARY_SEC) / (LIGHTNING_DIM_END_SEC - LIGHTNING_PRIMARY_SEC)
+		return lerpf(0.22, 0.14, sin(u * PI))
+	if t < LIGHTNING_SECONDARY_END_SEC:
+		var u := (t - LIGHTNING_DIM_END_SEC) / (LIGHTNING_SECONDARY_END_SEC - LIGHTNING_DIM_END_SEC)
+		if u < 0.18:
+			return lerpf(0.18, 0.88, u / 0.18)
+		return lerpf(0.88, 0.56, (u - 0.18) / 0.82)
+	var decay_u := (t - LIGHTNING_SECONDARY_END_SEC) / (LIGHTNING_TOTAL_SEC - LIGHTNING_SECONDARY_END_SEC)
+	return 0.56 * pow(maxf(1.0 - decay_u, 0.0), 2.3)
+
+
+func _apply_lightning_lighting() -> void:
+	var f := clampf(lightning_flash, 0.0, 1.0)
+	if sky_mat:
+		sky_mat.set_shader_parameter("lightning_flash", f)
+		if f > 0.001:
+			sky_mat.set_shader_parameter("lightning_dir", _lightning_dir)
+	if moon_light:
+		if f > 0.001:
+			moon_light.light_energy = _base_moon_energy + f * lerpf(1.35, 2.25, night_factor)
+			moon_light.light_color = BASE_MOON_COLOR.lerp(Color(0.78, 0.90, 1.0), clampf(f * 1.15, 0.0, 1.0))
+		else:
+			moon_light.light_energy = _base_moon_energy
+			moon_light.light_color = BASE_MOON_COLOR
+	if env:
+		if f > 0.001:
+			env.ambient_light_energy = _base_ambient_energy + f * lerpf(0.36, 0.62, night_factor)
+			env.fog_light_color = _base_fog_light_color.lerp(Color(0.68, 0.82, 1.0), f * 0.42)
+		else:
+			env.ambient_light_energy = _base_ambient_energy
+			env.fog_light_color = _base_fog_light_color
+
+
+func _step_lightning(delta: float) -> void:
+	if _lightning_active:
+		_lightning_elapsed += delta
+		if _lightning_elapsed >= LIGHTNING_TOTAL_SEC:
+			_lightning_active = false
+			lightning_flash = 0.0
+			_apply_lightning_lighting()
+		else:
+			lightning_flash = _eval_lightning_envelope(_lightning_elapsed) * _lightning_peak_scale
+			_apply_lightning_lighting()
+
+	if lightning_enabled and rain_intensity >= LIGHTNING_RAIN_THRESHOLD:
+		if _lightning_countdown <= 0.0:
+			_lightning_countdown = randf_range(LIGHTNING_INTERVAL_MIN_SEC, LIGHTNING_INTERVAL_MAX_SEC)
+		else:
+			_lightning_countdown -= delta
+			if _lightning_countdown <= 0.0 and not _lightning_active:
+				trigger_lightning_flash()
+				_lightning_countdown = randf_range(LIGHTNING_INTERVAL_MIN_SEC, LIGHTNING_INTERVAL_MAX_SEC)
+	else:
+		_lightning_countdown = 0.0
+
+
 func _get_wind_blow_xz() -> Vector2:
 	# Meteorological wind_dir_deg is the direction wind blows FROM (0=N, 90=E, 180=S, 270=W).
 	# In Godot world coordinates (+X=East, -Z=North, +Z=South), air moves toward wind_dir_deg + 180°.
 	var blow_rad := deg_to_rad(wind_dir_deg + 180.0)
 	return Vector2(sin(blow_rad), -cos(blow_rad))
+
+
+func _update_rain_wind_gusts(delta: float, force: bool = false) -> void:
+	if _rain_pmat == null or rain_particles == null:
+		return
+	_gust_time += delta
+	_gust_tick += delta
+	if not force and _gust_tick < 0.10:
+		return
+	_gust_tick = 0.0
+
+	# Organic multi-harmonic PNW storm gust envelope (0.72x .. 1.44x base wind + ±11° wind veer)
+	var gust_wave := 0.52 * sin(_gust_time * 0.47) + 0.32 * sin(_gust_time * 1.13 + 1.7) + 0.16 * sin(_gust_time * 2.27 + 0.4)
+	var gust_mult := clampf(1.0 + gust_wave * (0.24 + 0.18 * clampf(rain_intensity, 0.0, 1.0)), 0.68, 1.48)
+	var veer_deg := (0.65 * sin(_gust_time * 0.31 + 0.9) + 0.35 * sin(_gust_time * 0.89)) * (6.0 + 5.5 * clampf(rain_intensity, 0.0, 1.0))
+
+	current_wind_gust_mph = maxf(wind_speed_mph * gust_mult, 0.0)
+	var blow_rad := deg_to_rad(wind_dir_deg + 180.0 + veer_deg)
+	var gust_vec := Vector2(sin(blow_rad), -cos(blow_rad))
+	var wind_tilt := clampf(current_wind_gust_mph / 26.0, 0.03, 0.54)
+
+	_rain_pmat.direction = Vector3(gust_vec.x * wind_tilt, -1.0, gust_vec.y * wind_tilt).normalized()
+	var lateral_accel := clampf(current_wind_gust_mph * 0.24, 0.2, 8.5)
+	_rain_pmat.gravity = Vector3(gust_vec.x * lateral_accel, -9.8, gust_vec.y * lateral_accel)
+
+	var rain_f := clampf(rain_intensity, 0.0, 1.0)
+	var gust_norm := clampf(current_wind_gust_mph / 25.0, 0.0, 1.0)
+	_rain_pmat.turbulence_noise_strength = lerpf(0.32, 1.15, maxf(gust_norm, rain_f * 0.65))
+	_rain_pmat.turbulence_influence_max = lerpf(0.04, 0.14, gust_norm * 0.75 + rain_f * 0.25)
+	_rain_pmat.turbulence_noise_speed = Vector3(gust_vec.x * (0.6 + gust_norm * 1.4), 0.18, gust_vec.y * (0.6 + gust_norm * 1.4))
 
 
 func _compute_portland_sun_dir() -> Vector3:
@@ -388,12 +653,34 @@ func _compute_portland_sun_dir() -> Vector3:
 
 
 func _process(delta: float) -> void:
+	# Detect external time_of_day drivers (e.g. FirehouseLifeAndUI.step_shift_clock) so we NEVER fight them!
+	if absf(time_of_day - _last_processed_tod) > 0.00001:
+		_external_clock_cooldown = 0.55
+		_last_processed_tod = time_of_day
+	elif _external_clock_cooldown > 0.0:
+		_external_clock_cooldown = maxf(0.0, _external_clock_cooldown - delta)
+
 	if auto_time_cycle:
 		live_mode = false
 		time_of_day = fposmod(time_of_day + delta * time_speed, 24.0)
+		_last_processed_tod = time_of_day
 		apply_all()
+	elif shift_time_mode == "shift_12x" and not live_mode and _external_clock_cooldown <= 0.0:
+		# Standalone 12x shift-clock progression (automatically yields whenever FirehouseLifeAndUI drives time!)
+		var raw_h := time_of_day + delta * SHIFT_12X_HOURS_PER_SEC
+		if raw_h >= 24.0:
+			day_of_year = posmod(day_of_year, 365) + 1
+		time_of_day = fposmod(raw_h, 24.0)
+		_last_processed_tod = time_of_day
+		_shift_apply_accum += delta
+		if _shift_apply_accum >= 0.25:
+			_shift_apply_accum = 0.0
+			apply_all()
 
-	# Smoothly drift volumetric FBM clouds with live Portland wind vector (throttled to 2 Hz so Metal doesn't re-bake sky cubemap every frame!)
+	# Step Pacific NW storm sheet-lightning pulses & countdown
+	_step_lightning(delta)
+
+	# Smoothly drift volumetric FBM clouds with live Portland wind vector (throttled to ~2 Hz so Metal doesn't re-bake sky cubemap every frame!)
 	_pool_tick += delta
 	if _pool_tick >= 0.45:
 		_pool_tick = 0.0
@@ -401,17 +688,25 @@ func _process(delta: float) -> void:
 			var wind_vec := _get_wind_blow_xz()
 			var drift_speed := 0.0028 + wind_speed_mph * 0.00055
 			_wind_offset += wind_vec * drift_speed * 0.45
+			_wind_offset = Vector2(fmod(_wind_offset.x, 1024.0), fmod(_wind_offset.y, 1024.0))
 			sky_mat.set_shader_parameter("wind_offset", _wind_offset)
 		if follow_camera_node and not pbot_light_positions.is_empty():
 			_update_streetlight_pool(follow_camera_node.global_position)
 
-	if follow_camera_node and rain_particles.emitting:
-		rain_particles.global_position = follow_camera_node.global_position + Vector3(0.0, 16.0, 0.0)
+	if rain_particles and rain_particles.emitting:
+		_update_rain_wind_gusts(delta, false)
+		if follow_camera_node:
+			var wind_vec := _get_wind_blow_xz()
+			var upwind_shift := clampf(current_wind_gust_mph / 26.0, 0.0, 0.54) * 7.5
+			rain_particles.global_position = follow_camera_node.global_position + Vector3(-wind_vec.x * upwind_shift, 16.0, -wind_vec.y * upwind_shift)
 
 
 func _update_streetlight_pool(cam_pos: Vector3) -> void:
-	var energy := night_factor * 14.0 + rain_intensity * 3.5
-	if energy < 0.25:
+	# Smooth pop-free dusk/storm energy ramp + soft outer distance fade
+	var dusk_w := smoothstep(0.02, 0.85, night_factor)
+	var rain_w := smoothstep(0.10, 0.75, rain_intensity)
+	var energy := dusk_w * 14.0 + rain_w * 3.5
+	if energy < 0.02:
 		for sl in pooled_streetlights:
 			sl.light_energy = 0.0
 		return
@@ -427,9 +722,11 @@ func _update_streetlight_pool(cam_pos: Vector3) -> void:
 	for i in range(pooled_streetlights.size()):
 		var sl := pooled_streetlights[i]
 		if i < cands.size():
+			var d2: float = float(cands[i][0])
 			var p: Array = cands[i][1]
+			var dist_fade := 1.0 - smoothstep(115.0, 150.0, sqrt(d2))
 			sl.global_position = Vector3(float(p[0]), float(p[1]) + 8.15, float(p[2]))
-			sl.light_energy = energy
+			sl.light_energy = energy * dist_fade
 		else:
 			sl.light_energy = 0.0
 
@@ -472,10 +769,11 @@ func apply_all() -> void:
 		sky_mat.set_shader_parameter("fog_haze", fog_f)
 		sky_mat.set_shader_parameter("sun_dir_fallback", sun_dir)
 		sky_mat.set_shader_parameter("moon_dir", moon_dir.normalized())
+		sky_mat.set_shader_parameter("moon_phase", get_moon_phase())
 		sky_mat.set_shader_parameter("sky_energy", lerpf(1.08, 0.82, rain_f * 0.45))
 
 	# 4. Crisp Sun & Moon Lighting + Adaptive Penumbra Shadows
-	var clear_sun_col := Color(1.0, 0.96, 0.90).lerp(Color(1.0, 0.54, 0.24), sunset * 0.85)
+	var clear_sun_col := Color(1.0, 0.96, 0.90).lerp(Color(1.0, 0.50, 0.22), sunset * 0.88)
 	var sun_col := clear_sun_col.lerp(Color(0.84, 0.88, 0.94), overcast_f * 0.45 * (1.0 - sunset * 0.5))
 	sun_light.light_color = sun_col
 
@@ -487,44 +785,53 @@ func apply_all() -> void:
 	sun_light.light_angular_distance = lerpf(0.65, 3.20, clampf(overcast_f * 0.85 + fog_f * 0.45, 0.0, 1.0))
 	sun_light.shadow_enabled = (sun_light.light_energy > 0.14 and elev_deg > 2.0)
 
-	moon_light.light_energy = night_factor * (0.58 - overcast_f * 0.18)
+	_base_moon_energy = night_factor * (0.58 - overcast_f * 0.18)
 
 	# 5. Filmic Exposure, Grounded Contrast & Cinematic Night Bloom
+	env.ssil_enabled = false
 	env.ambient_light_sky_contribution = 0.88
-	env.ambient_light_energy = lerpf(0.74, 0.52, night_factor) * (1.0 - rain_f * 0.14)
+	_base_ambient_energy = lerpf(0.74, 0.52, night_factor) * (1.0 - rain_f * 0.14)
 	env.tonemap_exposure = lerpf(0.95, 1.22, night_factor)
 	env.glow_blend_mode = Environment.GLOW_BLEND_MODE_SCREEN if night_factor > 0.30 else Environment.GLOW_BLEND_MODE_SOFTLIGHT
 	env.glow_hdr_threshold = lerpf(1.85, 1.08, night_factor)
 	env.glow_intensity = lerpf(0.35, 0.62, night_factor)
 	env.glow_bloom = lerpf(0.07, 0.24, night_factor) + fog_f * 0.08
 
-	# 6. Atmospheric & Volumetric Fog (includes Golden-Hour scatter & cool indigo rain air!)
-	var fog_col := Color(0.66, 0.79, 0.94).lerp(Color(0.92, 0.56, 0.30), sunset * 0.76).lerp(Color(0.06, 0.08, 0.15), night_factor)
+	# 6. Atmospheric & Volumetric Fog (off in default daylight for M2 FPS; smooth ramp in rain/fog/night/sunset!)
+	var fog_col := Color(0.66, 0.79, 0.94).lerp(Color(0.94, 0.50, 0.28), sunset * 0.78).lerp(Color(0.05, 0.08, 0.16), night_factor)
 	if overcast_f > 0.25 or fog_f > 0.25:
 		var gray_fog := Color(0.47, 0.51, 0.56).lerp(Color(0.28, 0.33, 0.42), rain_f * 0.70)
 		fog_col = fog_col.lerp(gray_fog, maxf(overcast_f, fog_f) * (1.0 - night_factor * 0.74))
-	env.fog_light_color = fog_col
+	_base_fog_light_color = fog_col
 	env.fog_density = 0.000038 + overcast_f * 0.00018 + rain_f * 0.00052 + fog_f * 0.0042
-	env.volumetric_fog_enabled = (is_raining or fog_f > 0.45 or night_factor > 0.42 or sunset > 0.22)
-	env.volumetric_fog_density = maxf(0.0012 + rain_f * 0.0058 + fog_f * 0.020 + night_factor * 0.0018, sunset * 0.0028)
+
+	var vf_needed := (is_raining or fog_f > 0.45 or night_factor > 0.42 or sunset > 0.22)
+	env.volumetric_fog_enabled = vf_needed
+	var vf_ramp := maxf(
+		maxf(smoothstep(0.08, 0.35, rain_f), smoothstep(0.45, 0.75, fog_f)),
+		maxf(smoothstep(0.42, 0.72, night_factor), smoothstep(0.22, 0.52, sunset))
+	)
+	var vf_target_density := maxf(0.0012 + rain_f * 0.0058 + fog_f * 0.020 + night_factor * 0.0018, sunset * 0.0028)
+	env.volumetric_fog_density = vf_target_density * vf_ramp if vf_needed else 0.0012
 	env.volumetric_fog_anisotropy = clampf(lerpf(0.55, 0.80, maxf(sunset, rain_f * 0.85)), 0.45, 0.84)
 	var vf_alb := fog_col.lerp(Color(0.74, 0.80, 0.88), 0.28)
 	if is_raining and night_factor > 0.20:
-		vf_alb = Color(0.28, 0.35, 0.48)
+		vf_alb = Color(0.26, 0.36, 0.50)
 	elif sunset > 0.22 and not is_raining:
-		vf_alb = vf_alb.lerp(Color(1.0, 0.78, 0.46), sunset * 0.82)
+		vf_alb = vf_alb.lerp(Color(1.0, 0.72, 0.42), sunset * 0.82)
 	env.volumetric_fog_albedo = vf_alb
 
-	# 7. Wind-Tilted Rain Curtain Scaled Continuously by rain_intensity
+	# Apply base lighting + active sheet-lightning flash overlay (zero extra lights!)
+	_apply_lightning_lighting()
+
+	# 7. Wind-Tilted Turbulent Rain Curtain Scaled Continuously by rain_intensity
 	if rain_particles:
 		rain_particles.emitting = is_raining
 		rain_particles.amount_ratio = clampf(rain_f, 0.15, 1.0) if is_raining else 0.0
 		if _rain_pmat:
-			var wind_vec := _get_wind_blow_xz()
-			var wind_tilt := clampf(wind_speed_mph / 28.0, 0.04, 0.48)
-			_rain_pmat.direction = Vector3(wind_vec.x * wind_tilt, -1.0, wind_vec.y * wind_tilt).normalized()
 			_rain_pmat.initial_velocity_min = lerpf(18.0, 25.0, rain_f)
 			_rain_pmat.initial_velocity_max = lerpf(22.0, 30.0, rain_f)
+			_update_rain_wind_gusts(0.0, true)
 
 	# Enable Screen-Space Reflections when roads are wet/rainy
 	env.ssr_enabled = (road_wetness > 0.45 or is_raining or fog_f > 0.45)

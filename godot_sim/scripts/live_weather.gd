@@ -5,6 +5,7 @@ extends Node
 ##     wind speed mph & direction, visibility, WMO condition code)
 ##   - Fetches immediately on _ready() when live_enabled == true & auto-refreshes every 3600s (1 hour)
 ##   - 60-second clock tick keeps local Portland time & calendar day-of-year advancing smoothly
+##   - Safe offline / headless fallback with zero hangs or crashes & clean HUD status badge
 
 signal weather_updated(data: Dictionary)
 signal clock_tick(local_hour: float, day_of_year: int)
@@ -12,13 +13,23 @@ signal clock_tick(local_hour: float, day_of_year: int)
 const OPEN_METEO_URL := "https://api.open-meteo.com/v1/forecast?latitude=45.51064&longitude=-122.62234&current=temperature_2m,relative_humidity_2m,precipitation,rain,showers,weather_code,cloud_cover,wind_speed_10m,wind_direction_10m,visibility,is_day&temperature_unit=fahrenheit&wind_speed_unit=mph&timezone=America/Los_Angeles"
 const REFRESH_INTERVAL_SEC := 3600.0
 const CLOCK_TICK_SEC := 60.0
+const OFFLINE_RETRY_SEC := 300.0
+const HTTP_TIMEOUT_SEC := 8.0
 
 var live_enabled: bool = true
+var allow_network_in_headless: bool = false
 var last_data: Dictionary = {}
+var is_online: bool = false
+var using_offline_fallback: bool = false
+var last_error: String = ""
+
+var sim_condition_text: String = "Overcast"
+var sim_temperature_f: float = 52.0
 
 var http_req: HTTPRequest
 var hourly_timer: Timer
 var clock_timer: Timer
+var _retry_timer: Timer
 var _request_in_flight: bool = false
 
 
@@ -27,7 +38,7 @@ func _ready() -> void:
 
 	http_req = HTTPRequest.new()
 	http_req.name = "OpenMeteoHTTP"
-	http_req.timeout = 10.0
+	http_req.timeout = HTTP_TIMEOUT_SEC
 	add_child(http_req)
 	http_req.request_completed.connect(_on_request_completed)
 
@@ -47,10 +58,30 @@ func _ready() -> void:
 	add_child(clock_timer)
 	clock_timer.timeout.connect(_on_clock_timer_timeout)
 
+	_retry_timer = Timer.new()
+	_retry_timer.name = "OfflineRetryTimer"
+	_retry_timer.wait_time = OFFLINE_RETRY_SEC
+	_retry_timer.one_shot = true
+	_retry_timer.autostart = false
+	add_child(_retry_timer)
+	_retry_timer.timeout.connect(_on_retry_timer_timeout)
+
 	if live_enabled:
 		hourly_timer.start()
 		clock_timer.start()
 		refresh_now()
+
+
+func _exit_tree() -> void:
+	if _request_in_flight and http_req != null and is_instance_valid(http_req):
+		http_req.cancel_request()
+	_request_in_flight = false
+	if hourly_timer != null and is_instance_valid(hourly_timer):
+		hourly_timer.stop()
+	if clock_timer != null and is_instance_valid(clock_timer):
+		clock_timer.stop()
+	if _retry_timer != null and is_instance_valid(_retry_timer):
+		_retry_timer.stop()
 
 
 func set_live_enabled(on: bool) -> void:
@@ -68,29 +99,92 @@ func set_live_enabled(on: bool) -> void:
 			hourly_timer.stop()
 		if clock_timer:
 			clock_timer.stop()
+		if _retry_timer:
+			_retry_timer.stop()
 		if _request_in_flight and http_req:
 			http_req.cancel_request()
 			_request_in_flight = false
 
 
+func set_sim_state(condition_text: String, temp_f: float = 52.0) -> void:
+	if not condition_text.strip_edges().is_empty():
+		sim_condition_text = condition_text.strip_edges()
+	sim_temperature_f = temp_f
+
+
+func get_status_badge(fallback_condition: String = "", fallback_temp_f: float = -999.0) -> String:
+	if live_enabled and bool(last_data.get("ok", false)):
+		var temp_f := float(last_data.get("temperature_f", 54.0))
+		var cond := String(last_data.get("condition_text", "Partly Cloudy"))
+		var wind_mph := float(last_data.get("wind_speed_mph", 5.0))
+		var wind_card := wind_deg_to_compass(float(last_data.get("wind_dir_deg", 215.0)))
+		return "LIVE PDX • %.0f°F %s • Wind %s %.0f mph" % [temp_f, cond, wind_card, wind_mph]
+	var sim_cond := fallback_condition.strip_edges() if not fallback_condition.strip_edges().is_empty() else sim_condition_text
+	if sim_cond.is_empty():
+		sim_cond = "Overcast"
+	var sim_t := fallback_temp_f if fallback_temp_f > -500.0 else sim_temperature_f
+	return "SIM • %s %.0f°F" % [sim_cond, sim_t]
+
+
+func get_offline_fallback_data(error_reason: String = "Offline fallback") -> Dictionary:
+	var tinfo := _get_local_time_info()
+	return {
+		"ok": false,
+		"offline_fallback": true,
+		"error": error_reason,
+		"temperature_f": sim_temperature_f,
+		"humidity_pct": 76.0,
+		"cloud_cover": 0.78,
+		"rain_mm_h": 0.0,
+		"rain_intensity": 0.0,
+		"wind_speed_mph": 7.0,
+		"wind_dir_deg": 215.0,
+		"visibility_m": 11000.0,
+		"weather_code": 3,
+		"condition_text": sim_condition_text,
+		"local_hour": tinfo["local_hour"],
+		"day_of_year": tinfo["day_of_year"],
+		"updated_str": tinfo["updated_str"],
+	}
+
+
+func _is_headless_offline_guard() -> bool:
+	if allow_network_in_headless:
+		return false
+	return DisplayServer.get_name() == "headless" or OS.has_feature("headless")
+
+
 func refresh_now() -> void:
 	if http_req == null or not is_inside_tree():
+		return
+	if _is_headless_offline_guard():
+		is_online = false
+		using_offline_fallback = true
+		last_error = "Headless offline safe mode"
+		weather_updated.emit(get_offline_fallback_data(last_error))
 		return
 	if _request_in_flight:
 		http_req.cancel_request()
 		_request_in_flight = false
 	var err := http_req.request(OPEN_METEO_URL)
 	if err != OK:
-		var tinfo := _get_local_time_info()
-		weather_updated.emit({
-			"ok": false,
-			"error": "HTTP request error %d" % err,
-			"local_hour": tinfo["local_hour"],
-			"day_of_year": tinfo["day_of_year"],
-			"updated_str": tinfo["updated_str"],
-		})
+		is_online = false
+		using_offline_fallback = true
+		last_error = "HTTP request error %d" % err
+		_schedule_offline_retry()
+		weather_updated.emit(get_offline_fallback_data(last_error))
 		return
 	_request_in_flight = true
+
+
+func _schedule_offline_retry() -> void:
+	if live_enabled and _retry_timer != null and is_inside_tree() and _retry_timer.is_stopped():
+		_retry_timer.start()
+
+
+func _on_retry_timer_timeout() -> void:
+	if live_enabled and not is_online:
+		refresh_now()
 
 
 func _on_hourly_timer_timeout() -> void:
@@ -107,41 +201,48 @@ func _on_clock_timer_timeout() -> void:
 
 func _on_request_completed(result: int, response_code: int, _headers: PackedStringArray, body: PackedByteArray) -> void:
 	_request_in_flight = false
-	var tinfo := _get_local_time_info()
 
 	if result != HTTPRequest.RESULT_SUCCESS or response_code != 200:
-		weather_updated.emit({
-			"ok": false,
-			"error": "HTTP %d (res=%d)" % [response_code, result],
-			"local_hour": tinfo["local_hour"],
-			"day_of_year": tinfo["day_of_year"],
-			"updated_str": tinfo["updated_str"],
-		})
+		is_online = false
+		using_offline_fallback = true
+		last_error = "HTTP %d (res=%d)" % [response_code, result]
+		_schedule_offline_retry()
+		weather_updated.emit(get_offline_fallback_data(last_error))
 		return
 
 	var text := body.get_string_from_utf8()
 	var parsed: Variant = JSON.parse_string(text)
 	if not (parsed is Dictionary):
-		weather_updated.emit({
-			"ok": false,
-			"error": "Invalid JSON response",
-			"local_hour": tinfo["local_hour"],
-			"day_of_year": tinfo["day_of_year"],
-			"updated_str": tinfo["updated_str"],
-		})
+		is_online = false
+		using_offline_fallback = true
+		last_error = "Invalid JSON response"
+		_schedule_offline_retry()
+		weather_updated.emit(get_offline_fallback_data(last_error))
 		return
 
-	var root := parsed as Dictionary
+	var data := parse_open_meteo_payload(parsed as Dictionary)
+	if not bool(data.get("ok", false)):
+		is_online = false
+		using_offline_fallback = true
+		last_error = String(data.get("error", "Missing current weather payload"))
+		_schedule_offline_retry()
+		weather_updated.emit(data)
+		return
+
+	is_online = true
+	using_offline_fallback = false
+	last_error = ""
+	if _retry_timer != null and not _retry_timer.is_stopped():
+		_retry_timer.stop()
+	last_data = data
+	weather_updated.emit(data)
+
+
+func parse_open_meteo_payload(root: Dictionary) -> Dictionary:
+	var tinfo := _get_local_time_info()
 	var cur_v: Variant = root.get("current", null)
 	if not (cur_v is Dictionary):
-		weather_updated.emit({
-			"ok": false,
-			"error": "Missing current weather payload",
-			"local_hour": tinfo["local_hour"],
-			"day_of_year": tinfo["day_of_year"],
-			"updated_str": tinfo["updated_str"],
-		})
-		return
+		return get_offline_fallback_data("Missing current weather payload")
 
 	var cur := cur_v as Dictionary
 	var temp_f := _fval(cur, "temperature_2m", 58.0)
@@ -162,8 +263,9 @@ func _on_request_completed(result: int, response_code: int, _headers: PackedStri
 	if wcode == 45 or wcode == 48:
 		vis_m = minf(vis_m, 950.0)
 
-	var data := {
+	return {
 		"ok": true,
+		"offline_fallback": false,
 		"temperature_f": temp_f,
 		"humidity_pct": humidity_pct,
 		"cloud_cover": cloud_cov,
@@ -178,15 +280,17 @@ func _on_request_completed(result: int, response_code: int, _headers: PackedStri
 		"local_hour": tinfo["local_hour"],
 		"day_of_year": tinfo["day_of_year"],
 	}
-	last_data = data
-	weather_updated.emit(data)
 
 
 func _fval(d: Dictionary, key: String, default_val: float) -> float:
 	var v: Variant = d.get(key, default_val)
 	if v == null:
 		return default_val
-	return float(v)
+	if v is float or v is int:
+		return float(v)
+	if v is String and (v as String).is_valid_float():
+		return float(v)
+	return default_val
 
 
 func _get_local_time_info() -> Dictionary:

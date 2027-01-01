@@ -1,0 +1,918 @@
+class_name InteractionHighlighter
+extends Node3D
+## V11-F1 CROSSHAIR INTERACTION HIGHLIGHTER & TACTICAL CENTER RETICLE
+##   - Raycasts from the active camera center (5.5 m reach, layers 1|2|4|16|32, excluding player)
+##     only while on foot and not in God-mode (< 0.05 ms/frame).
+##   - Recognizes Engine 9 compartments (L1-L3, R1-R3, REAR), Pump Panel, Crosslay & Rear Hose Beds,
+##     Chief C4 command tray, mounted/loose tools & RigidBody3D props, Portland fire hydrants,
+##     hose couplings, Station 9 turnout lockers, Floor 2 dorm bunks, doors, fire pole & NPCs,
+##     plus any target registered via `register_interactive_root()`.
+##   - Applies a non-destructive Fresnel rim `next_pass` ShaderMaterial via per-mesh override /
+##     temporary duplicate (NEVER mutates shared materials!) and restores cleanly when aim leaves.
+##   - Draws a crisp subtle center reticle dot (white idle -> glowing color-coded lock ring + label).
+
+const DEFAULT_RAY_RANGE: float = 5.5
+const RAY_MASK: int = 1 | 2 | 4 | 16 | 32
+const MAX_HIGHLIGHT_MESHES: int = 24
+
+# Color-coded highlight palettes
+const COLOR_AMBER := Color(1.0, 0.78, 0.24, 1.0)    # Tools, rig compartments, lockers, hose, Chief C4, props
+const COLOR_CYAN := Color(0.24, 0.88, 1.0, 1.0)     # Hydrants, pump panel, doors, fire pole, valves
+const COLOR_EMERALD := Color(0.28, 0.96, 0.56, 1.0) # NPCs, crew, Floor 2 dorm bunks
+
+# Station 9 geometry bounds (relative to world_data.st9_z0)
+const DORM_X_MIN := -9.2
+const DORM_X_MAX := 0.8
+const DORM_Y_MIN := 3.6
+const DORM_Y_MAX := 6.0
+const DORM_Z_MIN := -0.8
+const DORM_Z_MAX := 8.5
+
+const LOCKER_X_MIN := -15.8
+const LOCKER_X_MAX := -3.4
+const LOCKER_Z_MIN := -2.35
+const LOCKER_Z_MAX := -0.90
+
+const FIRE_POLE_XZ := Vector2(1.5, -2.03)
+
+const FRESNEL_SHADER_CODE := """
+shader_type spatial;
+render_mode blend_add, depth_draw_never, cull_back, unshaded;
+
+uniform vec4 rim_color : source_color = vec4(1.0, 0.78, 0.24, 1.0);
+uniform float rim_power : hint_range(1.0, 6.0) = 2.6;
+uniform float rim_intensity : hint_range(0.0, 2.0) = 0.88;
+uniform float fill_alpha : hint_range(0.0, 0.3) = 0.07;
+
+void fragment() {
+	float ndotv = clamp(dot(normalize(NORMAL), normalize(VIEW)), 0.0, 1.0);
+	float fresnel = pow(1.0 - ndotv, rim_power);
+	float pulse = 0.86 + 0.14 * sin(TIME * 3.8);
+	float strength = (fresnel * rim_intensity + fill_alpha) * pulse;
+	ALBEDO = rim_color.rgb * strength;
+	ALPHA = clamp(strength, 0.0, 0.85);
+}
+"""
+
+# Public hover telemetry
+var hovered_label: String = ""
+var hovered_node: Node3D = null
+var hovered_kind: String = ""
+var hovered_dist_m: float = 0.0
+var ray_range: float = DEFAULT_RAY_RANGE
+var reticle_enabled: bool = true
+
+var player: PlayerController = null
+var world_data: WorldData = null
+
+# Internal state
+var _is_setup: bool = false
+var _registered_roots: Array[Dictionary] = []      # [{"root": Node, "kind": String, "label": String}]
+var _rim_shader: Shader = null
+var _rim_amber: ShaderMaterial = null
+var _rim_cyan: ShaderMaterial = null
+var _rim_emerald: ShaderMaterial = null
+
+var _active_target_key: String = ""
+var _highlighted_entries: Array[Dictionary] = []   # Restore records for every modified MeshInstance3D
+var _proxy_halo: MeshInstance3D = null             # Subtle glow proxy for MultiMesh hydrants / pole
+
+var _reticle_layer: CanvasLayer = null
+var _reticle_draw: _ReticleOverlay = null
+var _pulse_t: float = 0.0
+
+
+class _ReticleOverlay extends Control:
+	var locked: bool = false
+	var lock_color: Color = Color(1.0, 0.78, 0.24, 1.0)
+	var label_text: String = ""
+	var pulse: float = 0.0
+	var _font: Font = null
+
+	func _ready() -> void:
+		mouse_filter = Control.MOUSE_FILTER_IGNORE
+		set_anchors_preset(Control.PRESET_FULL_RECT)
+		_font = ThemeDB.fallback_font
+
+	func _draw() -> void:
+		var ctr := size * 0.5
+		if ctr.x <= 1.0 or ctr.y <= 1.0:
+			return
+		if not locked:
+			# Crisp subtle white center dot with soft dark outline
+			draw_circle(ctr, 3.2, Color(0.0, 0.0, 0.0, 0.45))
+			draw_circle(ctr, 2.1, Color(1.0, 1.0, 1.0, 0.82))
+			return
+
+		# Locked-on glowing tactical reticle ring + inner dot
+		var r_outer := 9.5 + 1.2 * sin(pulse * 4.2)
+		var glow_col := Color(lock_color.r, lock_color.g, lock_color.b, 0.26)
+		var ring_col := Color(lock_color.r, lock_color.g, lock_color.b, 0.94)
+		draw_arc(ctr, r_outer + 1.5, 0.0, TAU, 32, glow_col, 3.2, true)
+		draw_arc(ctr, r_outer, 0.0, TAU, 32, ring_col, 1.8, true)
+		draw_circle(ctr, 3.2, Color(0.0, 0.0, 0.0, 0.50))
+		draw_circle(ctr, 2.2, ring_col)
+
+		# Subtle dark-glass target label pill below reticle
+		if not label_text.is_empty() and _font != null:
+			var fsize := 12
+			var tsize := _font.get_string_size(label_text, HORIZONTAL_ALIGNMENT_CENTER, -1, fsize)
+			var pad_x := 9.0
+			var pad_y := 4.0
+			var box_w := tsize.x + pad_x * 2.0
+			var box_h := tsize.y + pad_y * 2.0
+			var rect := Rect2(ctr.x - box_w * 0.5, ctr.y + 18.0, box_w, box_h)
+			draw_rect(rect, Color(0.04, 0.07, 0.11, 0.78), true)
+			draw_rect(rect, Color(lock_color.r, lock_color.g, lock_color.b, 0.65), false, 1.0)
+			var text_pos := Vector2(ctr.x - tsize.x * 0.5, rect.position.y + pad_y + _font.get_ascent(fsize))
+			draw_string(_font, text_pos, label_text, HORIZONTAL_ALIGNMENT_LEFT, -1, fsize, Color(0.96, 0.98, 1.0, 0.96))
+
+
+# =============================================================================
+# LIFECYCLE & PUBLIC API
+# =============================================================================
+
+func setup(player_ref: PlayerController, wd: WorldData) -> void:
+	name = "InteractionHighlighter"
+	player = player_ref
+	world_data = wd
+	if _is_setup:
+		return
+	_is_setup = true
+	_build_rim_materials()
+	_build_proxy_halo()
+	_build_reticle_ui()
+
+
+func register_interactive_root(root: Node, kind: String, label: String) -> void:
+	if root == null:
+		return
+	var norm_kind := kind.strip_edges().to_lower()
+	for entry in _registered_roots:
+		if entry["root"] == root:
+			entry["kind"] = norm_kind
+			entry["label"] = label
+			return
+	_registered_roots.append({
+		"root": root,
+		"kind": norm_kind,
+		"label": label,
+	})
+
+
+func unregister_interactive_root(root: Node) -> void:
+	for i in range(_registered_roots.size() - 1, -1, -1):
+		if _registered_roots[i]["root"] == root or not is_instance_valid(_registered_roots[i]["root"]):
+			_registered_roots.remove_at(i)
+
+
+func get_hovered_info() -> Dictionary:
+	var found := (hovered_node != null and is_instance_valid(hovered_node)) or not hovered_label.is_empty()
+	return {
+		"found": found,
+		"node": hovered_node if is_instance_valid(hovered_node) else null,
+		"kind": hovered_kind,
+		"label": hovered_label,
+		"dist_m": hovered_dist_m,
+	}
+
+
+func get_highlighted_mesh_count() -> int:
+	return _highlighted_entries.size()
+
+
+func clear_highlight() -> void:
+	_restore_highlighted_meshes()
+	if _proxy_halo != null and is_instance_valid(_proxy_halo):
+		_proxy_halo.visible = false
+	_active_target_key = ""
+	hovered_node = null
+	hovered_label = ""
+	hovered_kind = ""
+	hovered_dist_m = 0.0
+	_sync_reticle(false, COLOR_AMBER, "")
+
+
+func _exit_tree() -> void:
+	clear_highlight()
+
+
+func _process(delta: float) -> void:
+	if not _is_setup:
+		return
+	_pulse_t += delta
+	if player == null or not is_instance_valid(player) or not player.is_active or player.is_god_mode:
+		if not _active_target_key.is_empty() or hovered_node != null or not hovered_label.is_empty():
+			clear_highlight()
+		if _reticle_layer != null:
+			_reticle_layer.visible = false
+		return
+
+	if _reticle_layer != null:
+		var allow_reticle := reticle_enabled and (not player.require_mouse_capture or Input.mouse_mode == Input.MOUSE_MODE_CAPTURED)
+		_reticle_layer.visible = allow_reticle
+
+	update_hover_now()
+
+
+## Runs a single crosshair raycast and updates highlight state immediately (also callable in headless tests).
+func update_hover_now() -> Dictionary:
+	if player == null or not is_instance_valid(player) or not is_inside_tree():
+		clear_highlight()
+		return get_hovered_info()
+	var w3d := get_world_3d()
+	if w3d == null or w3d.direct_space_state == null:
+		clear_highlight()
+		return get_hovered_info()
+
+	var ray := player.get_crosshair_ray()
+	var origin: Vector3 = ray.get("origin", player.global_position + Vector3.UP * 1.55)
+	var dir: Vector3 = (ray.get("dir", -player.global_transform.basis.z) as Vector3).normalized()
+	if dir.length_squared() < 0.001:
+		clear_highlight()
+		return get_hovered_info()
+
+	var exclude: Array[RID] = [player.get_rid()]
+	if is_instance_valid(player.carried_object):
+		exclude.append(player.carried_object.get_rid())
+
+	var q := PhysicsRayQueryParameters3D.create(origin, origin + dir * ray_range, RAY_MASK, exclude)
+	var hit := w3d.direct_space_state.intersect_ray(q)
+	if hit.is_empty():
+		# Check brass fire pole proximity along ray even if pole has no dedicated collider
+		var pole_target := _check_fire_pole_ray(origin, dir)
+		if not pole_target.is_empty():
+			_apply_resolved_target(pole_target)
+			return get_hovered_info()
+		if not _active_target_key.is_empty() or hovered_node != null or not hovered_label.is_empty():
+			clear_highlight()
+		return get_hovered_info()
+
+	var collider := hit.get("collider") as Node
+	var hit_pos: Vector3 = hit.get("position", origin)
+	var dist_m := origin.distance_to(hit_pos)
+	var resolved := _resolve_interactive_target(collider, hit_pos, origin, dir, dist_m)
+	if resolved.is_empty():
+		# Even when hitting a floor/wall behind the pole, check if pole lies closer along the ray
+		var pole_t := _check_fire_pole_ray(origin, dir, dist_m)
+		if not pole_t.is_empty():
+			_apply_resolved_target(pole_t)
+			return get_hovered_info()
+		if not _active_target_key.is_empty() or hovered_node != null or not hovered_label.is_empty():
+			clear_highlight()
+		return get_hovered_info()
+
+	_apply_resolved_target(resolved)
+	return get_hovered_info()
+
+
+# =============================================================================
+# MATERIAL & RETICLE BUILDERS
+# =============================================================================
+
+func _build_rim_materials() -> void:
+	_rim_shader = Shader.new()
+	_rim_shader.code = FRESNEL_SHADER_CODE
+	_rim_amber = _make_rim_mat(COLOR_AMBER)
+	_rim_cyan = _make_rim_mat(COLOR_CYAN)
+	_rim_emerald = _make_rim_mat(COLOR_EMERALD)
+
+
+func _make_rim_mat(col: Color) -> ShaderMaterial:
+	var sm := ShaderMaterial.new()
+	sm.shader = _rim_shader
+	sm.set_shader_parameter("rim_color", col)
+	sm.set_shader_parameter("rim_power", 2.55)
+	sm.set_shader_parameter("rim_intensity", 0.90)
+	sm.set_shader_parameter("fill_alpha", 0.065)
+	return sm
+
+
+func _build_proxy_halo() -> void:
+	var cm := CylinderMesh.new()
+	cm.top_radius = 0.24
+	cm.bottom_radius = 0.27
+	cm.height = 0.88
+	cm.radial_segments = 18
+	_proxy_halo = MeshInstance3D.new()
+	_proxy_halo.name = "Highlight_ProxyHalo"
+	_proxy_halo.mesh = cm
+	_proxy_halo.material_override = _rim_cyan
+	_proxy_halo.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	_proxy_halo.visible = false
+	add_child(_proxy_halo)
+
+
+func _build_reticle_ui() -> void:
+	_reticle_layer = CanvasLayer.new()
+	_reticle_layer.name = "InteractionReticleLayer"
+	_reticle_layer.layer = 18
+	add_child(_reticle_layer)
+
+	_reticle_draw = _ReticleOverlay.new()
+	_reticle_draw.name = "CrosshairReticle"
+	_reticle_layer.add_child(_reticle_draw)
+
+
+func _rim_for_kind(kind: String) -> ShaderMaterial:
+	match kind:
+		"hydrant", "pump", "door", "pole", "valve":
+			return _rim_cyan
+		"npc", "bunk", "crew":
+			return _rim_emerald
+		_:
+			return _rim_amber
+
+
+func _color_for_kind(kind: String) -> Color:
+	match kind:
+		"hydrant", "pump", "door", "pole", "valve":
+			return COLOR_CYAN
+		"npc", "bunk", "crew":
+			return COLOR_EMERALD
+		_:
+			return COLOR_AMBER
+
+
+# =============================================================================
+# TARGET RESOLUTION (REGISTERED ROOTS + ENGINE 9 + STATION 9 + WORLD PROPS)
+# =============================================================================
+
+func _resolve_interactive_target(collider: Node, hit_pos: Vector3, ray_o: Vector3, ray_d: Vector3, dist_m: float) -> Dictionary:
+	if collider == null or not is_instance_valid(collider):
+		return {}
+
+	# 1. Explicit registered interactive roots (highest priority)
+	var reg := _match_registered_root(collider, hit_pos, dist_m)
+	if not reg.is_empty():
+		return reg
+
+	# 2. Custom metadata / "interactive" group on collider or ancestor
+	var meta_hit := _match_meta_or_group(collider, dist_m)
+	if not meta_hit.is_empty():
+		return meta_hit
+
+	# 3. Engine 9 smart sub-part detection (Pump Panel, Roll-Up Bays L1-R3/REAR, Tools, Crosslay, Rear Bed, Cab)
+	var e9 := _find_ancestor_engine9(collider)
+	if e9 != null:
+		return _resolve_engine9_part(e9, hit_pos, ray_o, ray_d, dist_m)
+
+	# 4. Chief C4 / Battalion 4 slide-out command tray or command rig
+	var chief_hit := _match_chief_c4(collider, dist_m)
+	if not chief_hit.is_empty():
+		return chief_hit
+
+	# 5. Loose liftable RigidBody3D tools & props
+	if collider is RigidBody3D:
+		var rb := collider as RigidBody3D
+		if not rb.has_meta("no_pickup") and rb.mass <= PlayerController.MAX_LIFT_KG:
+			var kind := _classify_prop_kind(rb)
+			var lbl := _pretty_label(rb)
+			var meshes := _collect_meshes(rb)
+			return _make_target("rb_%d" % rb.get_instance_id(), rb, kind, lbl + " [E]", dist_m, meshes)
+
+	# 6. Station 9 Floor 2 Dormitory Bunks (StaticBody3D collider + sibling bunk GLBs)
+	var z0 := world_data.st9_z0 if world_data else 48.60
+	var c_name := String(collider.name)
+	var c_low := c_name.to_lower()
+	if ("livingf2" in c_low or "bunk" in c_low or "dorm" in c_low) and _in_dorm_bounds(hit_pos, z0):
+		var bunk_node := _find_nearest_named_node(collider.get_parent(), ["bunk_bed", "bunk", "bed"], hit_pos, 2.3)
+		var bunk_meshes := _collect_meshes(bunk_node)
+		var target_n: Node3D = bunk_node if bunk_node else (collider as Node3D)
+		return _make_target("bunk_%d" % (target_n.get_instance_id() if target_n else 0), target_n, "bunk",
+			"Station 9 Dorm Bunk — Sleep / Nap [E]", dist_m, bunk_meshes)
+
+	# 7. Station 9 Turnout Lockers (Bay 1 locker bank collider + turnout GLBs)
+	if ("locker" in c_low or "turnout" in c_low or ("hero_solidprops" in c_low and _in_locker_bounds(hit_pos, z0))):
+		var lock_meshes: Array[MeshInstance3D] = []
+		var locker_n: Node3D = null
+		if "locker" in c_low or "turnout" in c_low:
+			locker_n = collider as Node3D
+			lock_meshes = _collect_meshes(collider)
+		else:
+			locker_n = _find_nearest_named_in_world(["firefighter_turnout", "firefighter_helmet", "locker"], hit_pos, 1.8)
+			if locker_n != null:
+				lock_meshes = _collect_meshes(locker_n)
+		return _make_target("locker_%d" % (locker_n.get_instance_id() if locker_n else 1),
+			locker_n if locker_n else (collider as Node3D), "locker", "Station 9 Turnout Locker [B / E]", dist_m, lock_meshes)
+
+	# 8. Portland Fire Hydrants (dedicated hero hydrant OR any of the 641 MultiMesh hydrants via WorldData!)
+	var hyd_hit := _match_hydrant(collider, hit_pos, dist_m)
+	if not hyd_hit.is_empty():
+		return hyd_hit
+
+	# 9. Doors (Bay 1 overhead door, interior doors, forcible-entry doors)
+	var door_hit := _match_door(collider, dist_m)
+	if not door_hit.is_empty():
+		return door_hit
+
+	# 10. Hose couplings / nozzles / gear racks
+	var gear_hit := _match_hose_or_gear(collider, hit_pos, dist_m)
+	if not gear_hit.is_empty():
+		return gear_hit
+
+	# 11. Living NPCs, Cyclists & Station 9 Crew
+	var npc_hit := _match_npc(collider, hit_pos, dist_m)
+	if not npc_hit.is_empty():
+		return npc_hit
+
+	return {}
+
+
+func _match_registered_root(collider: Node, hit_pos: Vector3, dist_m: float) -> Dictionary:
+	for i in range(_registered_roots.size() - 1, -1, -1):
+		var entry := _registered_roots[i]
+		var root := entry["root"] as Node
+		if not is_instance_valid(root):
+			_registered_roots.remove_at(i)
+			continue
+		if collider == root or root.is_ancestor_of(collider):
+			var target_node := (collider as Node3D) if (collider is Node3D and not _collect_meshes(collider).is_empty()) else (root as Node3D)
+			var meshes := _collect_meshes(target_node)
+			if meshes.is_empty() and root != target_node:
+				meshes = _collect_meshes(root)
+				target_node = root as Node3D
+			var kind: String = entry["kind"]
+			var label: String = entry["label"]
+			if label.is_empty() and target_node != null:
+				label = _pretty_label(target_node)
+			return _make_target("reg_%d_%d" % [root.get_instance_id(), target_node.get_instance_id() if target_node else 0],
+				target_node, kind, label, dist_m, meshes)
+		# Support visual-only registered root positioned right at the ray hit point
+		if root is Node3D and not (root is PhysicsBody3D):
+			var r3 := root as Node3D
+			if r3.is_inside_tree() and r3.global_position.distance_to(hit_pos) <= 1.15:
+				var meshes := _collect_meshes(r3)
+				if not meshes.is_empty():
+					return _make_target("regpos_%d" % r3.get_instance_id(), r3, entry["kind"], entry["label"], dist_m, meshes)
+	return {}
+
+
+func _match_meta_or_group(collider: Node, dist_m: float) -> Dictionary:
+	var n: Node = collider
+	var hops := 0
+	while n != null and hops < 5:
+		if n.has_meta("interactive_kind") or n.is_in_group("interactive"):
+			var kind := str(n.get_meta("interactive_kind", "prop")).to_lower()
+			var lbl := str(n.get_meta("interactive_label", ""))
+			if lbl.is_empty():
+				lbl = _pretty_label(n)
+			var n3 := n as Node3D
+			return _make_target("meta_%d" % n.get_instance_id(), n3, kind, lbl, dist_m, _collect_meshes(n))
+		n = n.get_parent()
+		hops += 1
+	return {}
+
+
+func _find_ancestor_engine9(node: Node) -> Engine9Controller:
+	var cur: Node = node
+	var hops := 0
+	while cur != null and hops < 6:
+		if cur is Engine9Controller:
+			return cur as Engine9Controller
+		cur = cur.get_parent()
+		hops += 1
+	return null
+
+
+func _resolve_engine9_part(e9: Engine9Controller, hit_pos: Vector3, ray_o: Vector3, ray_d: Vector3, dist_m: float) -> Dictionary:
+	var piv: Node3D = e9.visual_pivot if e9.visual_pivot != null else e9
+	var lp := piv.to_local(hit_pos)
+
+	# 1. Stainless Exterior Pump Panel (Driver side behind cab door: X ~ -1.10, Y ~ 0.85..1.95, Z ~ -1.75..-0.55)
+	if lp.x <= -0.75 and lp.z >= -1.85 and lp.z <= -0.55 and lp.y >= 0.65 and lp.y <= 2.15:
+		var pump_node := piv.find_child("Engine9_PumpPanel_Root", true, false) as Node3D
+		if pump_node == null:
+			pump_node = _find_child_substr(piv, ["pump_panel", "pump"])
+		var p_meshes := _collect_meshes(pump_node)
+		return _make_target("e9_pump", pump_node if pump_node else e9, "pump", "Engine 9 Pump Panel [E]", dist_m, p_meshes)
+
+	# 2. Crosslay Preconnect Hose Bed (upper mid-body: Y >= 2.25, Z in [-0.25..0.95])
+	if lp.y >= 2.22 and lp.z >= -0.30 and lp.z <= 1.00:
+		var cl_node := _find_child_substr(piv, ["crosslay"])
+		var cl_meshes := _collect_meshes(cl_node)
+		return _make_target("e9_crosslay", cl_node if cl_node else e9, "hose", "Engine 9 Crosslay Attack Lines [E]", dist_m, cl_meshes)
+
+	# 3. Rear 5" Supply Hose Bed (upper rear deck: Y >= 2.10, Z >= 3.10)
+	if lp.y >= 2.10 and lp.z >= 3.05:
+		var rb_node := _find_child_substr(piv, ["rear_hosebed", "rear_bed", "supply"])
+		var rb_meshes := _collect_meshes(rb_node)
+		return _make_target("e9_rear_bed", rb_node if rb_node else e9, "hose", "Engine 9 Rear Supply Hose Bed [E]", dist_m, rb_meshes)
+
+	# 4. Roll-Up Tool Compartments (L1-L3, R1-R3, REAR) & Open-Bay Mounted Tools
+	var comp := piv.find_child("Engine9_Compartments", false, false) as Engine9Compartments
+	if comp != null and not comp.bays.is_empty():
+		var best_bay: Engine9Compartments.Bay = null
+		var best_d := 1.45
+		for b in comp.bays:
+			if b == null or b.root == null:
+				continue
+			var b_local := b.root.to_local(hit_pos)
+			var hw := b.size.x * 0.5 + 0.16
+			if absf(b_local.x) <= hw and b_local.y >= -0.15 and b_local.y <= b.size.y + 0.18 and absf(b_local.z) <= 0.72:
+				var d := Vector2(b_local.x, b_local.y - b.size.y * 0.5).length()
+				if d < best_d:
+					best_d = d
+					best_bay = b
+		if best_bay != null:
+			# If bay is open, check if crosshair aims directly at a mounted tool inside
+			if best_bay.is_open and not best_bay.slots.is_empty():
+				var best_tool_node: Node3D = null
+				var best_tool_id: String = ""
+				var best_td := 0.52
+				for sl in best_bay.slots:
+					if sl.count <= 0:
+						continue
+					for rn in sl.rack:
+						if not is_instance_valid(rn) or not rn.visible:
+							continue
+						var td := _point_to_ray_dist(rn.global_position, ray_o, ray_d)
+						if td < best_td:
+							best_td = td
+							best_tool_node = rn
+							best_tool_id = sl.tool_id
+				if best_tool_node != null:
+					var tinfo: Dictionary = Engine9Compartments.TOOLS.get(best_tool_id, {})
+					var tname := str(tinfo.get("name", best_tool_id.capitalize()))
+					return _make_target("e9_tool_%s_%s" % [best_bay.id, best_tool_id], best_tool_node, "tool",
+						"%s (%s) [E]" % [tname, best_bay.id], dist_m, _collect_meshes(best_tool_node))
+			var state_verb := "Close" if best_bay.is_open else "Open"
+			return _make_target("e9_bay_%s" % best_bay.id, best_bay.root, "compartment",
+				"Bay %s — %s (%s) [E]" % [best_bay.id, best_bay.label, state_verb], dist_m, _collect_meshes(best_bay.root))
+
+	# 5. Front Pierce Cab / Door fallback
+	if lp.z < -1.80:
+		var cab_meshes := _collect_meshes(e9.exterior_pierce)
+		return _make_target("e9_cab", e9, "rig", "Engine 9 Pierce Cab [F]", dist_m, cab_meshes)
+
+	return _make_target("e9_rig", e9, "rig", "Portland Fire Engine 9 [F]", dist_m, _collect_meshes(e9.exterior_pierce))
+
+
+func _match_chief_c4(collider: Node, dist_m: float) -> Dictionary:
+	var cur: Node = collider
+	var hops := 0
+	while cur != null and hops < 5:
+		var nm := String(cur.name).to_lower()
+		if "chief_c4" in nm or "chiefc4" in nm or "command_tray" in nm or "slide_tray" in nm or "battalion" in nm or cur.is_in_group("chief_c4"):
+			var is_tray := ("tray" in nm or "board" in nm or "command" in nm)
+			var lbl := "Chief C4 Slide-Out Command Tray [E]" if is_tray else "Battalion Chief 4 Rig [E]"
+			var n3 := cur as Node3D
+			return _make_target("chief_%d" % cur.get_instance_id(), n3, "chief_tray", lbl, dist_m, _collect_meshes(cur))
+		cur = cur.get_parent()
+		hops += 1
+	return {}
+
+
+func _match_hydrant(collider: Node, hit_pos: Vector3, dist_m: float) -> Dictionary:
+	var cur: Node = collider
+	var hops := 0
+	while cur != null and hops < 4:
+		var nm := String(cur.name).to_lower()
+		if "hydrant" in nm or cur.is_in_group("hydrant"):
+			return _make_target("hyd_%d" % cur.get_instance_id(), cur as Node3D, "hydrant",
+				"Portland Fire Hydrant [E]", dist_m, _collect_meshes(cur))
+		cur = cur.get_parent()
+		hops += 1
+
+	# Check WorldData official 641 Portland curb hydrants (covers MultiMesh + streamed Layer-5 colliders!)
+	if world_data != null and collider is CollisionObject3D:
+		var co := collider as CollisionObject3D
+		if (co.collision_layer & 16) != 0:
+			var hyd := world_data.find_nearest_hydrant(hit_pos.x, hit_pos.z)
+			if float(hyd.get("dist_m", 999.0)) <= 1.15:
+				var hpos: Vector3 = hyd["pos"]
+				if absf(hit_pos.y - hpos.y) <= 1.55:
+					var hero_hyd := _find_nearest_named_in_world(["fire_hydrant", "hydrant"], hpos, 1.35)
+					var meshes := _collect_meshes(hero_hyd)
+					var res := _make_target("hyd_wd_%d_%d" % [int(round(hpos.x * 2.0)), int(round(hpos.z * 2.0))],
+						hero_hyd if hero_hyd != null else (collider as Node3D), "hydrant",
+						"Portland Fire Hydrant — Connect 5\" LDH [E]", dist_m, meshes)
+					if meshes.is_empty():
+						res["proxy_pos"] = hpos + Vector3(0.0, 0.44, 0.0)
+					return res
+	return {}
+
+
+func _match_door(collider: Node, dist_m: float) -> Dictionary:
+	var cur: Node = collider
+	var hops := 0
+	while cur != null and hops < 4:
+		var nm := String(cur.name).to_lower()
+		if "bay1_overheaddoor" in nm or "bay1_door" in nm:
+			return _make_target("door_%d" % cur.get_instance_id(), cur as Node3D, "door",
+				"Station 9 Bay 1 Overhead Door [G]", dist_m, _collect_meshes(cur))
+		if "door" in nm or "gate" in nm or "hatch" in nm or cur.is_in_group("door"):
+			if not ("outdoor" in nm or "indoor" in nm):
+				return _make_target("door_%d" % cur.get_instance_id(), cur as Node3D, "door",
+					_pretty_label(cur) + " [E]", dist_m, _collect_meshes(cur))
+		cur = cur.get_parent()
+		hops += 1
+	return {}
+
+
+func _match_hose_or_gear(collider: Node, hit_pos: Vector3, dist_m: float) -> Dictionary:
+	var cur: Node = collider
+	var hops := 0
+	while cur != null and hops < 4:
+		var nm := String(cur.name).to_lower()
+		if "hose" in nm or "coupling" in nm or "storz" in nm or "nozzle" in nm or "wye" in nm or cur.is_in_group("hose"):
+			return _make_target("hose_%d" % cur.get_instance_id(), cur as Node3D, "hose",
+				_pretty_label(cur) + " [E]", dist_m, _collect_meshes(cur))
+		if "pfr_gear_solid" in nm:
+			var gear_n := _find_nearest_named_node(cur.get_parent(), ["scba", "hose", "axe", "pike", "halligan", "hook"], hit_pos, 1.8)
+			if gear_n != null:
+				return _make_target("pfrgear_%d" % gear_n.get_instance_id(), gear_n, "gear",
+					_pretty_label(gear_n) + " [E]", dist_m, _collect_meshes(gear_n))
+		if "fire_axe" in nm or "halligan" in nm or "pike_pole" in nm or "ny_hook" in nm or "scba" in nm or "extinguisher" in nm:
+			return _make_target("tool_%d" % cur.get_instance_id(), cur as Node3D, "tool",
+				_pretty_label(cur) + " [E]", dist_m, _collect_meshes(cur))
+		cur = cur.get_parent()
+		hops += 1
+	return {}
+
+
+func _match_npc(collider: Node, hit_pos: Vector3, dist_m: float) -> Dictionary:
+	var cur: Node = collider
+	var hops := 0
+	while cur != null and hops < 4:
+		var nm := String(cur.name).to_lower()
+		if nm.begins_with("npc_") or nm.begins_with("cyclist_") or "firefighter_" in nm or cur.is_in_group("npc") or cur.is_in_group("crew"):
+			var lbl := "PF&R Crew Member" if "firefighter" in nm or cur.is_in_group("crew") else "Portland Resident"
+			return _make_target("npc_%d" % cur.get_instance_id(), cur as Node3D, "npc", lbl, dist_m, _collect_meshes(cur))
+		cur = cur.get_parent()
+		hops += 1
+
+	# Station 9 static apron/bay firefighters & sidewalk NPCs inside Hero_SolidPropsAndNPCs_Layer5
+	if "hero_solidprops" in String(collider.name).to_lower():
+		var npc_vis := _find_nearest_named_in_world(["firefighter_male", "firefighter_female", "npc_"], hit_pos, 1.35)
+		if npc_vis != null:
+			var nlow := String(npc_vis.name).to_lower()
+			var lbl := "PF&R Station 9 Crew" if "firefighter" in nlow else "Portland Pedestrian"
+			return _make_target("heronpc_%d" % npc_vis.get_instance_id(), npc_vis, "npc", lbl, dist_m, _collect_meshes(npc_vis))
+	return {}
+
+
+func _check_fire_pole_ray(origin: Vector3, dir: Vector3, max_d: float = -1.0) -> Dictionary:
+	if world_data == null:
+		return {}
+	var lim := ray_range if max_d < 0.0 else minf(ray_range, max_d)
+	var z0 := world_data.st9_z0
+	var pole_a := Vector3(FIRE_POLE_XZ.x, z0 + 0.3, FIRE_POLE_XZ.y)
+	var pole_b := Vector3(FIRE_POLE_XZ.x, z0 + 6.5, FIRE_POLE_XZ.y)
+	var ray_b := origin + dir * lim
+	var closest := Geometry3D.get_closest_points_between_segments(origin, ray_b, pole_a, pole_b)
+	if closest.size() < 2:
+		return {}
+	var p_ray: Vector3 = closest[0]
+	var p_pole: Vector3 = closest[1]
+	if p_ray.distance_to(p_pole) <= 0.42:
+		var d := origin.distance_to(p_ray)
+		if d <= lim:
+			var empty_meshes: Array[MeshInstance3D] = []
+			var res := _make_target("st9_fire_pole", null, "pole", "Station 9 Brass Fire Pole [E]", d, empty_meshes)
+			res["proxy_pos"] = p_pole
+			return res
+	return {}
+
+
+# =============================================================================
+# HIGHLIGHT APPLICATION & NON-DESTRUCTIVE RESTORATION
+# =============================================================================
+
+func _make_target(key: String, node: Node3D, kind: String, label: String, dist_m: float, meshes: Array[MeshInstance3D]) -> Dictionary:
+	return {
+		"key": key,
+		"node": node,
+		"kind": kind,
+		"label": label,
+		"dist_m": dist_m,
+		"meshes": meshes,
+	}
+
+
+func _apply_resolved_target(target: Dictionary) -> void:
+	var key: String = target["key"]
+	var node: Node3D = target.get("node") as Node3D
+	var kind: String = target["kind"]
+	var label: String = target["label"]
+	var dist_m: float = float(target["dist_m"])
+
+	hovered_node = node
+	hovered_kind = kind
+	hovered_label = label
+	hovered_dist_m = dist_m
+
+	var col := _color_for_kind(kind)
+	_sync_reticle(true, col, label)
+
+	if key == _active_target_key:
+		if target.has("proxy_pos") and _proxy_halo != null:
+			_proxy_halo.global_position = target["proxy_pos"]
+		return
+
+	_restore_highlighted_meshes()
+	_active_target_key = key
+
+	var rim_mat := _rim_for_kind(kind)
+	var meshes: Array = target.get("meshes", [])
+	var applied := 0
+	for m in meshes:
+		if applied >= MAX_HIGHLIGHT_MESHES:
+			break
+		var mi := m as MeshInstance3D
+		if mi == null or not is_instance_valid(mi) or not mi.visible:
+			continue
+		if _apply_rim_to_mesh(mi, rim_mat):
+			applied += 1
+
+	if _proxy_halo != null and is_instance_valid(_proxy_halo):
+		if applied == 0 and target.has("proxy_pos"):
+			_proxy_halo.material_override = rim_mat
+			_proxy_halo.global_position = target["proxy_pos"]
+			_proxy_halo.visible = true
+		else:
+			_proxy_halo.visible = false
+
+
+func _apply_rim_to_mesh(mi: MeshInstance3D, rim_mat: ShaderMaterial) -> bool:
+	# Case 1: Mesh uses material_override -> duplicate override non-destructively!
+	if mi.material_override != null:
+		var orig_ov := mi.material_override
+		var dup := orig_ov.duplicate() as Material
+		if dup == null:
+			return false
+		dup.next_pass = rim_mat
+		mi.material_override = dup
+		_highlighted_entries.append({
+			"mesh": mi,
+			"mode": "override",
+			"orig_override": orig_ov,
+			"temp_mats": [dup],
+		})
+		return true
+
+	# Case 2: Mesh uses per-surface materials -> set per-surface override with temporary duplicate!
+	if mi.mesh == null:
+		return false
+	var surf_count := mi.mesh.get_surface_count()
+	if surf_count <= 0:
+		return false
+	var orig_surfs: Array = []
+	var temp_mats: Array = []
+	for s in range(surf_count):
+		var prev_ov := mi.get_surface_override_material(s)
+		orig_surfs.append(prev_ov)
+		var base_mat := mi.get_active_material(s)
+		var dup: Material = null
+		if base_mat != null:
+			dup = base_mat.duplicate() as Material
+		if dup == null:
+			dup = StandardMaterial3D.new()
+		dup.next_pass = rim_mat
+		mi.set_surface_override_material(s, dup)
+		temp_mats.append(dup)
+	_highlighted_entries.append({
+		"mesh": mi,
+		"mode": "surfaces",
+		"orig_surfaces": orig_surfs,
+		"temp_mats": temp_mats,
+	})
+	return true
+
+
+func _restore_highlighted_meshes() -> void:
+	for entry in _highlighted_entries:
+		var mi := entry.get("mesh") as MeshInstance3D
+		var temp_mats: Array = entry.get("temp_mats", [])
+		for tm in temp_mats:
+			if tm is Material:
+				(tm as Material).next_pass = null
+		if mi == null or not is_instance_valid(mi):
+			continue
+		if entry["mode"] == "override":
+			mi.material_override = entry["orig_override"] as Material
+		else:
+			var orig_surfs: Array = entry["orig_surfaces"]
+			for s in range(orig_surfs.size()):
+				if mi.mesh != null and s < mi.mesh.get_surface_count():
+					mi.set_surface_override_material(s, orig_surfs[s] as Material)
+	_highlighted_entries.clear()
+
+
+func _sync_reticle(locked: bool, col: Color, label: String) -> void:
+	if _reticle_draw == null or not is_instance_valid(_reticle_draw):
+		return
+	var changed := (_reticle_draw.locked != locked) or (_reticle_draw.lock_color != col) or (_reticle_draw.label_text != label)
+	_reticle_draw.locked = locked
+	_reticle_draw.lock_color = col
+	_reticle_draw.label_text = label
+	_reticle_draw.pulse = _pulse_t
+	if changed or locked:
+		_reticle_draw.queue_redraw()
+
+
+# =============================================================================
+# GEOMETRY & SCENE HELPERS
+# =============================================================================
+
+func _collect_meshes(root: Node) -> Array[MeshInstance3D]:
+	var out: Array[MeshInstance3D] = []
+	if root == null or not is_instance_valid(root):
+		return out
+	var stack: Array[Node] = [root]
+	while not stack.is_empty() and out.size() < MAX_HIGHLIGHT_MESHES:
+		var n: Node = stack.pop_back()
+		if n is MeshInstance3D:
+			var mi := n as MeshInstance3D
+			if mi.mesh != null and mi.visible:
+				out.append(mi)
+		for c in n.get_children():
+			stack.append(c)
+	return out
+
+
+func _find_child_substr(root: Node, patterns: Array[String]) -> Node3D:
+	if root == null:
+		return null
+	var stack: Array[Node] = [root]
+	while not stack.is_empty():
+		var n: Node = stack.pop_back()
+		if n is Node3D:
+			var low := String(n.name).to_lower()
+			for p in patterns:
+				if p in low:
+					return n as Node3D
+		for c in n.get_children():
+			stack.append(c)
+	return null
+
+
+func _find_nearest_named_node(parent: Node, patterns: Array[String], ref_pos: Vector3, max_dist: float) -> Node3D:
+	if parent == null or not is_instance_valid(parent):
+		return null
+	var best: Node3D = null
+	var best_d := max_dist
+	for c in parent.get_children():
+		if c is Node3D and not (c is StaticBody3D):
+			var low := String(c.name).to_lower()
+			var matched := false
+			for p in patterns:
+				if p in low:
+					matched = true
+					break
+			if matched:
+				var d := (c as Node3D).global_position.distance_to(ref_pos)
+				if d < best_d:
+					best_d = d
+					best = c as Node3D
+	return best
+
+
+func _find_nearest_named_in_world(patterns: Array[String], ref_pos: Vector3, max_dist: float) -> Node3D:
+	if not is_inside_tree():
+		return null
+	var root := get_tree().current_scene
+	if root == null:
+		root = get_parent()
+	if root == null:
+		return null
+	var world_n := root.find_child("Portland_FMA9_V5_World", false, false)
+	var search_root := world_n if world_n != null else root
+	return _find_nearest_named_node(search_root, patterns, ref_pos, max_dist)
+
+
+func _in_dorm_bounds(p: Vector3, z0: float) -> bool:
+	return p.x >= DORM_X_MIN and p.x <= DORM_X_MAX \
+		and p.y >= z0 + DORM_Y_MIN and p.y <= z0 + DORM_Y_MAX \
+		and p.z >= DORM_Z_MIN and p.z <= DORM_Z_MAX
+
+
+func _in_locker_bounds(p: Vector3, z0: float) -> bool:
+	return p.x >= LOCKER_X_MIN and p.x <= LOCKER_X_MAX \
+		and p.y >= z0 - 0.1 and p.y <= z0 + 2.55 \
+		and p.z >= LOCKER_Z_MIN and p.z <= LOCKER_Z_MAX
+
+
+static func _point_to_ray_dist(pt: Vector3, ray_o: Vector3, ray_d: Vector3) -> float:
+	var to := pt - ray_o
+	var proj := maxf(0.0, to.dot(ray_d))
+	return pt.distance_to(ray_o + ray_d * proj)
+
+
+static func _classify_prop_kind(rb: RigidBody3D) -> String:
+	var low := String(rb.name).to_lower()
+	if "axe" in low or "halligan" in low or "pike" in low or "hook" in low or "wrench" in low or "tool" in low:
+		return "tool"
+	if "hose" in low or "nozzle" in low or "coupling" in low:
+		return "hose"
+	return "prop"
+
+
+static func _pretty_label(n: Node) -> String:
+	if n == null:
+		return "Interactive Object"
+	if n.has_meta("display_name"):
+		return str(n.get_meta("display_name"))
+	var raw := String(n.name).lstrip("@").split("@")[0]
+	raw = raw.replace("_", " ").strip_edges()
+	return raw.capitalize() if not raw.is_empty() else "Interactive Object"

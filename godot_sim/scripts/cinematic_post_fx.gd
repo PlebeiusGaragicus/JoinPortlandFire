@@ -1,14 +1,14 @@
 class_name CinematicPostFX
 extends Node3D
-## V10-J CINEMATIC POST-FX ENGINE (Godot 4.8 Forward+ Metal, < 0.8 ms GPU on M2!):
+## V11-H3 CINEMATIC POST-FX ENGINE (Godot 4.8 Forward+ Metal, < 0.8 ms GPU on M2!):
 ##   1. 48 Organic Street-Gutter & Station 9 Apron Rain-Puddle Decals (+0.025m above road asphalt,
-##      batched into 4 regional chunks, Layer 1, shadow-off, hidden cleanly on dry days!).
+##      batched into 4 district-tuned neon reflection chunks, Layer 1, shadow-off, hidden cleanly on dry days!).
 ##   2. 16 Subtle Volumetric Diagonal Forest Sun-Shaft Cones in Laurelhurst Park (8) & Mt. Tabor Park (8)
-##      filtering through the tallest Douglas firs (additive Fresnel-softened shader, synced to live
-##      Portland sun angle & cloud cover, Layer 4 / bitmask 8, shadow-off, zero cost at Station 9!).
-##   3. 8 Authentic Portland Street Manhole Steam Vents along SE Cesar E. Chavez Blvd (3),
-##      SE Hawthorne Blvd (3), and SE Belmont St (2) — wispy rising translucent steam in cool overcast,
-##      morning, evening, or night Portland air, wind-drifted, Layer 4, shadow-off, culled at 160m!
+##      filtering through the tallest Douglas firs + subtle wind-blown golden PNW maple leaves (24-particle
+##      pool, culled at 110m, Layer 4 / bitmask 8, shadow-off, zero cost at Station 9!).
+##   3. 14 Authentic Portland Street Manhole Steam Vents along SE Cesar E. Chavez Blvd, Station 9 corner,
+##      SE Hawthorne Blvd, SE Belmont St (incl. Horse Brass & Movie Madness), and SE Division Restaurant Row —
+##      wispy rising translucent steam with warm amber/neon-tinted cyberpunk night glow, Layer 4, culled at 160m!
 
 const PUDDLE_SHADER_PATH := "res://shaders/wet_puddle_overlay.gdshader"
 
@@ -19,11 +19,13 @@ const PUDDLE_LIFT_M: float = 0.025
 const PUDDLE_SUBDIV: int = 4           # 4x4 grid per puddle so every puddle drapes smoothly over crowned asphalt!
 const STEAM_CULL_M: float = 160.0
 const SUN_SHAFT_CULL_M: float = 340.0
+const MAPLE_LEAF_CULL_M: float = 110.0
+const MAPLE_LEAF_POOL: int = 24
 
 # Continuous OSM centerlines for exact gutter alignment (matches TrafficManager.CORRIDORS)
 const CHAVEZ_LINE := [[-54.9, -1120.0], [-44.3, -416.2], [-41.9, -216.7], [-39.7, -166.6], [-38.0, -145.8], [-37.0, -120.0], [-36.3, -22.5], [-26.1, 460.0]]
 const HAWTHORNE_LINE := [[-1164.1, -159.2], [-499.7, -157.6], [774.1, -153.8]]
-const BELMONT_LINE := [[-887.5, -646.7], [-91.9, -644.2], [-76.3, -645.9], [-37.5, -658.1], [-14.5, -659.6], [218.7, -659.2]]
+const BELMONT_LINE := [[-887.5, -646.7], [-91.9, -644.2], [-76.3, -645.9], [-37.5, -658.1], [-14.5, -659.6], [224.6, -659.0], [1055.1, -656.2]]
 const DIVISION_LINE := [[-1294.7, 648.6], [-49.0, 651.0], [193.3, 650.9]]
 
 # Laurelhurst Park & Mt. Tabor Park bounds (matching laurelhurst_park_hero.json & mt_tabor_park_hero.json)
@@ -59,10 +61,10 @@ void fragment() {
 
 	// Soft silhouette Fresnel fade so cone edges dissolve cleanly into misty air
 	float ndv = abs(dot(normalize(NORMAL), normalize(VIEW)));
-	float edge_soft = pow(clamp(ndv, 0.0001, 1.0), 1.75);
+	float edge_soft = pow(clamp(ndv, 0.0001, 1.0), 3.4);
 
 	// Vertical canopy-to-forest-floor envelope (UV.y = 0 at top canopy, 1 at ground)
-	float v_env = smoothstep(0.0, 0.20, UV.y) * smoothstep(1.0, 0.14, UV.y);
+	float v_env = smoothstep(0.0, 0.42, UV.y) * smoothstep(1.0, 0.25, UV.y);
 
 	// Subtle internal dappled conifer streaks + slow golden dust drift
 	float ang = UV.x * 6.2831853;
@@ -73,8 +75,8 @@ void fragment() {
 	float mie = 0.55 + 0.90 * pow(clamp(dot(-normalize(VIEW), normalize(sun_dir)), 0.0001, 1.0), 2.6);
 
 	float alpha = ray_intensity * edge_soft * v_env * streaks * dust * near_f * far_f * 0.68;
-	ALBEDO = ray_color * 2.45 * mie;
-	ALPHA = clamp(alpha, 0.0, 0.64);
+	ALBEDO = ray_color * 0.95 * mie;
+	ALPHA = clamp(alpha * 0.24, 0.0, 0.16);
 }
 """
 
@@ -84,12 +86,14 @@ var weather_ctrl: WeatherLightingController
 var puddle_count: int = 0
 var sun_shaft_count: int = 0
 var steam_vent_count: int = 0
+var maple_leaf_emitter_count: int = 0
 
 # Optional test/debug overrides (< 0.0 means automatic live weather control)
 var puddle_wetness_override: float = -1.0
 var steam_override: float = -1.0
 
 var _puddle_mat: ShaderMaterial
+var _puddle_mats: Array[ShaderMaterial] = []
 var _puddle_chunks: Array[MeshInstance3D] = []
 var _apron_probe: ReflectionProbe
 var _last_probe_tod: float = -99.0
@@ -101,11 +105,17 @@ var _sun_shaft_pivots: Array[Node3D] = []
 var _lh_center: Vector3 = Vector3(-240.0, 56.0, -1140.0)
 var _mt_center: Vector3 = Vector3(1830.0, 125.0, -180.0)
 
+var _maple_emitters: Array[GPUParticles3D] = []
+var _maple_centers: Array[Vector3] = []
+var _maple_pmat: ParticleProcessMaterial
+var _maple_mat: StandardMaterial3D
+
 var _manhole_lids_mmi: MultiMeshInstance3D
 var _steam_vents: Array[GPUParticles3D] = []
 var _steam_positions: PackedVector3Array = PackedVector3Array()
 var _steam_pmat: ParticleProcessMaterial
 var _steam_mat: StandardMaterial3D
+var _steam_mats: Dictionary = {}   # palette_key -> StandardMaterial3D
 var _steam_puff_tex: GradientTexture2D
 
 var _is_setup: bool = false
@@ -124,10 +134,11 @@ func setup(wd: WorldData, wx: WeatherLightingController, instances_dict: Diction
 	_build_wet_puddles()
 	_build_apron_reflection_probe()
 	_build_forest_sun_shafts(instances_dict)
+	_build_sun_shaft_maple_leaves()
 	_build_manhole_steam_vents()
 	_update_all_fx(0.0)
-	print("  [PASS] CinematicPostFX: %d wet puddles (4 chunks) | %d forest sun shafts | %d manhole steam vents" % [
-		puddle_count, sun_shaft_count, steam_vent_count
+	print("  [PASS] CinematicPostFX: %d wet puddles (%d chunks) | %d forest sun shafts (%d leaf pools) | %d manhole steam vents" % [
+		puddle_count, _puddle_chunks.size(), sun_shaft_count, maple_leaf_emitter_count, steam_vent_count
 	])
 
 
@@ -146,9 +157,11 @@ func _process(delta: float) -> void:
 		return
 	_strobe_t += delta
 	# Keep subtle Engine 9 apron red-strobe reflection shimmer alive smoothly when puddles are visible!
-	if _puddle_mat and not _puddle_chunks.is_empty() and _puddle_chunks[0].visible:
+	if not _puddle_mats.is_empty() and not _puddle_chunks.is_empty() and _puddle_chunks[0].visible:
 		var pulse := 0.5 + 0.5 * sin(_strobe_t * 11.5)
-		_puddle_mat.set_shader_parameter("strobe_pulse", 0.35 + 0.65 * pulse * pulse)
+		var sp := 0.35 + 0.65 * pulse * pulse
+		for pm in _puddle_mats:
+			pm.set_shader_parameter("strobe_pulse", sp)
 
 	_fx_tick += delta
 	if _fx_tick >= 0.28:
@@ -160,6 +173,7 @@ func _update_all_fx(_delta: float) -> void:
 	var cam_pos := _camera_position()
 	_update_puddle_state()
 	_update_sun_shafts_state(cam_pos)
+	_update_maple_leaves_state(cam_pos)
 	_update_steam_state(cam_pos)
 
 
@@ -227,25 +241,54 @@ func _build_wet_puddles() -> void:
 	if sh == null:
 		push_warning("CinematicPostFX: missing " + PUDDLE_SHADER_PATH)
 		return
-	_puddle_mat = ShaderMaterial.new()
-	_puddle_mat.shader = sh
-	_puddle_mat.set_shader_parameter("wetness", 0.0)
-	_puddle_mat.set_shader_parameter("rain_intensity", 0.0)
-	_puddle_mat.set_shader_parameter("puddle_roughness", 0.03)
 
-	# 4 regional specs totaling EXACTLY 48 authentic Portland street-gutter & Station 9 apron puddles!
+	# 4 regional specs totaling EXACTLY 48 authentic Portland street-gutter & Station 9 apron puddles,
+	# each district paired with its own cyberpunk night-city neon reflection palette!
 	# Format: [cx, cz, len_along, width_across, yaw_rad, road_tier, lateral_frac, neon_boost, strobe_boost]
 	var regions := {
-		"Puddles_Station9_Chavez": _generate_station9_and_chavez_puddles(),   # 20 puddles
-		"Puddles_Hawthorne":       _generate_hawthorne_puddles(),              # 12 puddles
-		"Puddles_Belmont":         _generate_belmont_puddles(),                # 10 puddles
-		"Puddles_Division":        _generate_division_puddles(),               #  6 puddles
+		"Puddles_Station9_Chavez": {
+			"specs": _generate_station9_and_chavez_puddles(),   # 20 puddles
+			"neon": Color(1.0, 0.58, 0.24),                     # Warm sodium streetlamp + amber bay glow
+			"rough": 0.028,
+		},
+		"Puddles_Hawthorne": {
+			"specs": _generate_hawthorne_puddles(),              # 12 puddles
+			"neon": Color(1.0, 0.42, 0.28),                      # Bagdad gold-crimson & Powell's marquee bounce
+			"rough": 0.025,
+		},
+		"Puddles_Hawthorne_CartPod": {
+			"specs": _generate_hawthorne_cart_pod_puddles(),     #  3 puddles right at Hawthorne Cart Pod archway
+			"neon": Color(1.0, 0.24, 0.66),                      # Blazing cyberpunk magenta-pink pod archway bounce
+			"rough": 0.022,
+		},
+		"Puddles_Belmont": {
+			"specs": _generate_belmont_puddles(),                # 10 puddles
+			"neon": Color(0.72, 0.52, 0.96),                     # Belmont rose-teal nightlife reflection tint
+			"rough": 0.032,
+		},
+		"Puddles_Division": {
+			"specs": _generate_division_puddles(),               #  6 puddles
+			"neon": Color(1.0, 0.66, 0.30),                      # Restaurant Row warm Edison string-light bounce
+			"rough": 0.030,
+		},
 	}
 
+	_puddle_mats.clear()
 	puddle_count = 0
 	var seed_idx := 0
 	for region_name: String in regions:
-		var specs: Array = regions[region_name]
+		var reg: Dictionary = regions[region_name]
+		var specs: Array = reg["specs"]
+		var rmat := ShaderMaterial.new()
+		rmat.shader = sh
+		rmat.set_shader_parameter("wetness", 0.0)
+		rmat.set_shader_parameter("rain_intensity", 0.0)
+		rmat.set_shader_parameter("puddle_roughness", float(reg["rough"]))
+		rmat.set_shader_parameter("neon_reflect_color", reg["neon"])
+		_puddle_mats.append(rmat)
+		if _puddle_mat == null:
+			_puddle_mat = rmat
+
 		var st := SurfaceTool.new()
 		st.begin(Mesh.PRIMITIVE_TRIANGLES)
 		for sp: Array in specs:
@@ -264,7 +307,7 @@ func _build_wet_puddles() -> void:
 		var mi := MeshInstance3D.new()
 		mi.name = region_name
 		mi.mesh = mesh
-		mi.material_override = _puddle_mat
+		mi.material_override = rmat
 		mi.layers = LAYER_WORLD
 		mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 		mi.visibility_range_end = 240.0
@@ -301,10 +344,12 @@ func _generate_station9_and_chavez_puddles() -> Array:
 	for i in range(chavez_zs.size()):
 		var z: float = chavez_zs[i]
 		var side := 1.0 if (i % 2 == 0) else -1.0
-		var cx := _sample_chavez_x(z) + side * 5.15
-		var length_m := 5.2 + float(i % 3) * 0.9
-		var neon_b := 0.85 if z < -115.0 else 0.58
-		out.append([cx, z, length_m, 2.55, 0.02, "primary", 0.74, neon_b, 0.25 if absf(z) < 70.0 else 0.0])
+		var cx := _sample_chavez_x(z) + side * (4.95 + float(i % 3) * 0.16)
+		var length_m := 4.4 + float((i * 5) % 4) * 0.95
+		var width_m := 2.15 + float(i % 3) * 0.34
+		var yaw_var := 0.02 + (0.06 if (i % 3 == 0) else -0.05)
+		var neon_b := 0.88 if z < -115.0 else 0.62
+		out.append([cx, z, length_m, width_m, yaw_var, "primary", 0.74, neon_b, 0.25 if absf(z) < 70.0 else 0.0])
 	return out   # 5 + 5 + 10 = 20 puddles
 
 
@@ -315,10 +360,22 @@ func _generate_hawthorne_puddles() -> Array:
 	for i in range(xs.size()):
 		var x: float = xs[i]
 		var side := -1.0 if (i % 2 == 0) else 1.0
-		var cz := _sample_ew_z(HAWTHORNE_LINE, x) + side * 4.05
-		var length_m := 5.4 + float(i % 3) * 0.85
-		out.append([x, cz, length_m, 2.45, PI * 0.5, "secondary", 0.68, 1.00, 0.0])
+		var cz := _sample_ew_z(HAWTHORNE_LINE, x) + side * (3.85 + float(i % 3) * 0.18)
+		var length_m := 4.6 + float((i * 3) % 4) * 0.90
+		var width_m := 2.10 + float((i + 1) % 3) * 0.32
+		var yaw_var := PI * 0.5 + (0.05 if (i % 2 == 0) else -0.06)
+		out.append([x, cz, length_m, width_m, yaw_var, "secondary", 0.68, 1.00, 0.0])
 	return out   # 12 puddles
+
+
+func _generate_hawthorne_cart_pod_puddles() -> Array:
+	# 3 subtle rain-puddle decals directly at the Hawthorne Food Cart Pod entrance & SE Hawthorne gutter
+	# so wet Cyberpunk night reflections glisten right in front of the neon HAWTHORNE CART POD archway!
+	return [
+		[-752.0, -148.5, 4.1, 1.85, PI * 0.5 + 0.05, "secondary", 0.72, 1.00, 0.55],
+		[-750.0, -155.5, 4.7, 2.35, PI * 0.5 - 0.05, "secondary", 0.68, 1.00, 0.70],
+		[-754.2, -154.0, 4.2, 2.15, PI * 0.5 + 0.08, "secondary", 0.70, 0.96, 0.60],
+	]
 
 
 func _generate_belmont_puddles() -> Array:
@@ -328,9 +385,11 @@ func _generate_belmont_puddles() -> Array:
 	for i in range(xs.size()):
 		var x: float = xs[i]
 		var side := 1.0 if (i % 2 == 0) else -1.0
-		var cz := _sample_ew_z(BELMONT_LINE, x) + side * 4.00
-		var length_m := 5.1 + float(i % 3) * 0.8
-		out.append([x, cz, length_m, 2.40, PI * 0.5, "secondary", 0.68, 0.92, 0.0])
+		var cz := _sample_ew_z(BELMONT_LINE, x) + side * (3.82 + float(i % 3) * 0.15)
+		var length_m := 4.3 + float((i * 7) % 4) * 0.85
+		var width_m := 2.05 + float(i % 3) * 0.30
+		var yaw_var := PI * 0.5 + (-0.05 if (i % 3 == 0) else 0.04)
+		out.append([x, cz, length_m, width_m, yaw_var, "secondary", 0.68, 0.94, 0.0])
 	return out   # 10 puddles
 
 
@@ -341,9 +400,11 @@ func _generate_division_puddles() -> Array:
 	for i in range(xs.size()):
 		var x: float = xs[i]
 		var side := -1.0 if (i % 2 == 0) else 1.0
-		var cz := _sample_ew_z(DIVISION_LINE, x) + side * 4.00
-		var length_m := 5.3 + float(i % 2) * 0.9
-		out.append([x, cz, length_m, 2.40, PI * 0.5, "secondary", 0.68, 0.95, 0.0])
+		var cz := _sample_ew_z(DIVISION_LINE, x) + side * (3.80 + float(i % 2) * 0.24)
+		var length_m := 4.7 + float((i * 3) % 3) * 0.95
+		var width_m := 2.15 + float(i % 3) * 0.28
+		var yaw_var := PI * 0.5 + (0.06 if (i % 2 == 0) else -0.04)
+		out.append([x, cz, length_m, width_m, yaw_var, "secondary", 0.68, 0.98, 0.0])
 	return out   # 6 puddles
 
 
@@ -433,10 +494,11 @@ func _update_puddle_state() -> void:
 	if weather_ctrl and weather_ctrl.env:
 		sky_col = sky_col.lerp(weather_ctrl.env.fog_light_color, 0.45)
 
-	_puddle_mat.set_shader_parameter("wetness", eff_wet)
-	_puddle_mat.set_shader_parameter("rain_intensity", rain_f)
-	_puddle_mat.set_shader_parameter("night_factor", night_f)
-	_puddle_mat.set_shader_parameter("sky_reflect_color", sky_col)
+	for pm in _puddle_mats:
+		pm.set_shader_parameter("wetness", eff_wet)
+		pm.set_shader_parameter("rain_intensity", rain_f)
+		pm.set_shader_parameter("night_factor", night_f)
+		pm.set_shader_parameter("sky_reflect_color", sky_col)
 	if _apron_probe and weather_ctrl:
 		var tod := weather_ctrl.time_of_day
 		if absf(tod - _last_probe_tod) > 0.35:
@@ -653,31 +715,179 @@ func _update_sun_shafts_state(cam_pos: Vector3) -> void:
 
 
 # =============================================================================
-# 3. 8 AUTHENTIC PORTLAND STREET MANHOLE STEAM VENTS (CHAVEZ, HAWTHORNE, BELMONT)
+# 2B. WIND-BLOWN GOLDEN PACIFIC NW MAPLE LEAVES (LAURELHURST & MT. TABOR)
 # =============================================================================
+
+func _build_maple_leaf_mesh() -> ArrayMesh:
+	var half := PackedVector2Array([
+		Vector2(0.0, 0.085), Vector2(0.011, 0.058), Vector2(0.024, 0.055), Vector2(0.015, 0.022),
+		Vector2(0.044, 0.046), Vector2(0.068, 0.042), Vector2(0.054, 0.020), Vector2(0.032, 0.004),
+		Vector2(0.048, -0.022), Vector2(0.020, -0.026), Vector2(0.004, -0.032), Vector2(0.002, -0.072),
+	])
+	var ring := PackedVector2Array(half)
+	for i in range(half.size() - 1, -1, -1):
+		if half[i].x > 0.0001:
+			ring.append(Vector2(-half[i].x, half[i].y))
+	var st := SurfaceTool.new()
+	st.begin(Mesh.PRIMITIVE_TRIANGLES)
+	for i in range(ring.size()):
+		var p := ring[i]
+		var q := ring[(i + 1) % ring.size()]
+		for v: Vector3 in [Vector3(0.0, 0.011, 0.0), Vector3(p.x, 0.0, p.y), Vector3(q.x, 0.0, q.y)]:
+			st.set_normal(Vector3.UP)
+			st.add_vertex(v)
+	return st.commit()
+
+
+func _build_sun_shaft_maple_leaves() -> void:
+	## Subtle wind-blown golden Pacific NW bigleaf maple leaves drifting lazily under the
+	## Laurelhurst Park & Mt. Tabor forest sun shafts (light 24-particle pool, Layer 4, culled at 110m!).
+	_maple_mat = StandardMaterial3D.new()
+	_maple_mat.vertex_color_use_as_albedo = true
+	_maple_mat.cull_mode = BaseMaterial3D.CULL_DISABLED
+	_maple_mat.roughness = 0.68
+	_maple_mat.backlight_enabled = true
+	_maple_mat.backlight = Color(0.55, 0.36, 0.12)
+
+	var leaf_mesh := _build_maple_leaf_mesh()
+	leaf_mesh.surface_set_material(0, _maple_mat)
+
+	var leaf_grad := Gradient.new()
+	leaf_grad.offsets = PackedFloat32Array([0.0, 0.12, 0.52, 0.88, 1.0])
+	leaf_grad.colors = PackedColorArray([
+		Color(1.0, 0.82, 0.24, 0.0),
+		Color(0.98, 0.74, 0.16, 1.0),
+		Color(0.92, 0.56, 0.12, 1.0),
+		Color(0.82, 0.36, 0.08, 1.0),
+		Color(0.76, 0.28, 0.06, 0.0),
+	])
+	var leaf_col_tex := GradientTexture1D.new()
+	leaf_col_tex.gradient = leaf_grad
+
+	var scale_c := Curve.new()
+	scale_c.add_point(Vector2(0.0, 0.05))
+	scale_c.add_point(Vector2(0.10, 1.0))
+	scale_c.add_point(Vector2(0.88, 1.0))
+	scale_c.add_point(Vector2(1.0, 0.05))
+	var scale_tex := CurveTexture.new()
+	scale_tex.curve = scale_c
+
+	_maple_pmat = ParticleProcessMaterial.new()
+	_maple_pmat.emission_shape = ParticleProcessMaterial.EMISSION_SHAPE_BOX
+	_maple_pmat.emission_box_extents = Vector3(22.0, 9.0, 22.0)
+	_maple_pmat.direction = Vector3(0.75, -0.35, 0.35).normalized()
+	_maple_pmat.spread = 42.0
+	_maple_pmat.initial_velocity_min = 0.25
+	_maple_pmat.initial_velocity_max = 0.85
+	_maple_pmat.gravity = Vector3(0.22, -0.34, 0.12)
+	_maple_pmat.damping_min = 0.25
+	_maple_pmat.damping_max = 0.55
+	_maple_pmat.turbulence_enabled = true
+	_maple_pmat.turbulence_noise_strength = 0.85
+	_maple_pmat.turbulence_noise_scale = 3.2
+	_maple_pmat.turbulence_influence_min = 0.08
+	_maple_pmat.turbulence_influence_max = 0.22
+	_maple_pmat.angle_min = -180.0
+	_maple_pmat.angle_max = 180.0
+	_maple_pmat.angular_velocity_min = -65.0
+	_maple_pmat.angular_velocity_max = 65.0
+	_maple_pmat.scale_min = 0.85
+	_maple_pmat.scale_max = 1.45
+	_maple_pmat.scale_curve = scale_tex
+	_maple_pmat.color_ramp = leaf_col_tex
+
+	_maple_emitters.clear()
+	_maple_centers.clear()
+	var parks := [
+		["Laurelhurst_SunShaft_MapleLeaves", _lh_center + Vector3(0.0, 10.0, 0.0)],
+		["MtTabor_SunShaft_MapleLeaves", _mt_center + Vector3(0.0, 10.0, 0.0)],
+	]
+	for pk in parks:
+		var gp := GPUParticles3D.new()
+		gp.name = String(pk[0])
+		gp.position = pk[1] as Vector3
+		gp.layers = LAYER_VFX
+		gp.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		gp.amount = MAPLE_LEAF_POOL
+		gp.lifetime = 10.0
+		gp.preprocess = 5.0
+		gp.visibility_aabb = AABB(Vector3(-34.0, -16.0, -34.0), Vector3(68.0, 32.0, 68.0))
+		gp.visibility_range_end = MAPLE_LEAF_CULL_M
+		gp.visibility_range_end_margin = 16.0
+		gp.process_material = _maple_pmat
+		gp.draw_pass_1 = leaf_mesh
+		gp.emitting = false
+		add_child(gp)
+		_maple_emitters.append(gp)
+		_maple_centers.append(pk[1] as Vector3)
+	maple_leaf_emitter_count = _maple_emitters.size()
+
+
+func _update_maple_leaves_state(cam_pos: Vector3) -> void:
+	if _maple_emitters.is_empty():
+		return
+	var night_f := weather_ctrl.night_factor if weather_ctrl else 0.0
+	var rain_f := weather_ctrl.rain_intensity if weather_ctrl else 0.0
+	var allow_leaves := (night_f < 0.72) and (rain_f < 0.65)
+	if allow_leaves and _maple_pmat and weather_ctrl:
+		var blow_rad := deg_to_rad(weather_ctrl.wind_dir_deg + 180.0)
+		var w_spd := clampf(weather_ctrl.wind_speed_mph * 0.075, 0.14, 1.35)
+		_maple_pmat.gravity = Vector3(sin(blow_rad) * w_spd, -0.34, -cos(blow_rad) * w_spd)
+
+	var cull_r2 := MAPLE_LEAF_CULL_M * MAPLE_LEAF_CULL_M
+	for i in range(_maple_emitters.size()):
+		var gp := _maple_emitters[i]
+		if not is_instance_valid(gp):
+			continue
+		var cp := _maple_centers[i]
+		var dx := cp.x - cam_pos.x
+		var dz := cp.z - cam_pos.z
+		var should_emit := allow_leaves and ((dx * dx + dz * dz) <= cull_r2)
+		if gp.emitting != should_emit:
+			gp.emitting = should_emit
+
+
+# =============================================================================
+# 3. 14 AUTHENTIC PORTLAND STREET MANHOLE STEAM VENTS (WITH NIGHT NEON GLOW!)
+# =============================================================================
+
+func _make_steam_material(tint: Color) -> StandardMaterial3D:
+	var m := StandardMaterial3D.new()
+	m.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	m.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	m.billboard_mode = BaseMaterial3D.BILLBOARD_PARTICLES
+	m.billboard_keep_scale = true
+	m.depth_draw_mode = BaseMaterial3D.DEPTH_DRAW_DISABLED
+	m.vertex_color_use_as_albedo = true
+	m.albedo_texture = _steam_puff_tex
+	m.albedo_color = tint
+	return m
+
 
 func _build_manhole_steam_vents() -> void:
 	_steam_puff_tex = _make_soft_steam_texture()
 
-	# Shared wispy rising translucent steam billboard material
-	_steam_mat = StandardMaterial3D.new()
-	_steam_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
-	_steam_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
-	_steam_mat.billboard_mode = BaseMaterial3D.BILLBOARD_PARTICLES
-	_steam_mat.billboard_keep_scale = true
-	_steam_mat.depth_draw_mode = BaseMaterial3D.DEPTH_DRAW_DISABLED
-	_steam_mat.vertex_color_use_as_albedo = true
-	_steam_mat.albedo_texture = _steam_puff_tex
-	_steam_mat.albedo_color = Color(0.86, 0.90, 0.95, 0.24)
+	# 4 shared district-tuned puff materials so night steam catches real Portland sodium-amber,
+	# Bagdad/Station 9 crimson, Belmont cyberpunk cyan-teal, and Division Edison-rose signage glow!
+	_steam_mats.clear()
+	var puff_quads: Dictionary = {}
+	for key: String in ["amber", "crimson", "cyan_teal", "edison_rose"]:
+		var mat := _make_steam_material(Color(0.86, 0.90, 0.95, 0.24))
+		_steam_mats[key] = mat
+		var q := QuadMesh.new()
+		q.size = Vector2(1.28, 1.28)
+		q.material = mat
+		puff_quads[key] = q
+	_steam_mat = _steam_mats["amber"]
 
 	# Smooth fade-in -> linger -> fade-out alpha ramp
 	var col_grad := Gradient.new()
 	col_grad.offsets = PackedFloat32Array([0.0, 0.18, 0.62, 1.0])
 	col_grad.colors = PackedColorArray([
-		Color(0.92, 0.95, 0.98, 0.0),
-		Color(0.90, 0.94, 0.98, 0.72),
-		Color(0.86, 0.90, 0.96, 0.34),
-		Color(0.82, 0.86, 0.92, 0.0),
+		Color(0.94, 0.96, 1.00, 0.0),
+		Color(0.94, 0.96, 1.00, 0.76),
+		Color(0.88, 0.92, 0.98, 0.38),
+		Color(0.84, 0.88, 0.94, 0.0),
 	])
 	var col_tex := GradientTexture1D.new()
 	col_tex.gradient = col_grad
@@ -685,7 +895,7 @@ func _build_manhole_steam_vents() -> void:
 	var scale_curve := Curve.new()
 	scale_curve.add_point(Vector2(0.0, 0.34))
 	scale_curve.add_point(Vector2(0.45, 0.92))
-	scale_curve.add_point(Vector2(1.0, 1.75))
+	scale_curve.add_point(Vector2(1.0, 1.78))
 	var scale_tex := CurveTexture.new()
 	scale_tex.curve = scale_curve
 
@@ -711,26 +921,29 @@ func _build_manhole_steam_vents() -> void:
 	_steam_pmat.scale_curve = scale_tex
 	_steam_pmat.color_ramp = col_tex
 
-	var puff_quad := QuadMesh.new()
-	puff_quad.size = Vector2(1.25, 1.25)
-	puff_quad.material = _steam_mat
-
-	# 8 Authentic Portland Manhole Steam Vent Locations:
-	#   - 3 on SE Cesar E. Chavez Blvd (by Station 9, SE Salmon, & SE Hawthorne intersection)
+	# 14 Iconic Portland Manhole Steam Vent Locations:
+	#   - 5 on SE Cesar E. Chavez Blvd / Station 9 / SE 39th & Hawthorne intersection
 	#   - 3 on SE Hawthorne Blvd (Bagdad Theater, Powell's Books, & 32nd Pub Row)
-	#   - 2 on SE Belmont St (near 1912 Historic Firehouse & 34th Belmont Nightlife)
+	#   - 4 on SE Belmont St (1912 Historic Firehouse, 34th Nightlife, Movie Madness, & Horse Brass corner)
+	#   - 2 on SE Division St Restaurant Row (33rd & 37th dining parklets)
 	var vent_specs := [
-		["Chavez_Station9",  _sample_chavez_x(-34.0) + 1.4, -34.0, "primary"],
-		["Chavez_Salmon",    _sample_chavez_x(-96.0) - 1.5, -96.0, "primary"],
-		["Chavez_Hawthorne", _sample_chavez_x(-162.0) + 1.2, -162.0, "primary"],
-		["Hawthorne_Bagdad", -196.0, _sample_ew_z(HAWTHORNE_LINE, -196.0) + 1.1, "secondary"],
-		["Hawthorne_Powells",-268.0, _sample_ew_z(HAWTHORNE_LINE, -268.0) - 1.1, "secondary"],
-		["Hawthorne_32nd",   -365.0, _sample_ew_z(HAWTHORNE_LINE, -365.0) + 1.0, "secondary"],
-		["Belmont_1912FH",   -418.0, _sample_ew_z(BELMONT_LINE, -418.0) + 1.0, "secondary"],
-		["Belmont_34th",     -238.0, _sample_ew_z(BELMONT_LINE, -238.0) - 1.0, "secondary"],
+		["Chavez_Station9",      _sample_chavez_x(-34.0) + 1.4, -34.0, "primary", "amber"],
+		["Station9_ApronCorner", _sample_chavez_x(10.5) + 1.6,   10.5, "primary", "crimson"],
+		["Chavez_Salmon",        _sample_chavez_x(-96.0) - 1.5, -96.0, "primary", "amber"],
+		["Chavez_Hawthorne",     _sample_chavez_x(-162.0) + 1.2, -162.0, "primary", "edison_rose"],
+		["Chavez_Hawthorne_NE",  -26.0, _sample_ew_z(HAWTHORNE_LINE, -26.0) - 1.3, "secondary", "amber"],
+		["Hawthorne_Bagdad",     -196.0, _sample_ew_z(HAWTHORNE_LINE, -196.0) + 1.1, "secondary", "crimson"],
+		["Hawthorne_Powells",    -268.0, _sample_ew_z(HAWTHORNE_LINE, -268.0) - 1.1, "secondary", "cyan_teal"],
+		["Hawthorne_32nd",       -365.0, _sample_ew_z(HAWTHORNE_LINE, -365.0) + 1.0, "secondary", "cyan_teal"],
+		["Belmont_1912FH",       -418.0, _sample_ew_z(BELMONT_LINE, -418.0) + 1.0, "secondary", "amber"],
+		["Belmont_34th",         -238.0, _sample_ew_z(BELMONT_LINE, -238.0) - 1.0, "secondary", "cyan_teal"],
+		["Belmont_MovieMadness",  392.0, _sample_ew_z(BELMONT_LINE,  392.0) - 1.1, "secondary", "crimson"],
+		["Belmont_HorseBrass",    532.0, _sample_ew_z(BELMONT_LINE,  532.0) + 1.1, "secondary", "amber"],
+		["Division_33rd_Row",    -318.0, _sample_ew_z(DIVISION_LINE, -318.0) + 1.1, "secondary", "edison_rose"],
+		["Division_37th_Row",    -196.0, _sample_ew_z(DIVISION_LINE, -196.0) - 1.1, "secondary", "edison_rose"],
 	]
 
-	# Batched MultiMesh cast-iron Portland Sewer/Steam manhole covers (1 single draw call!)
+	# Batched MultiMesh cast-iron Portland Sewer/Steam manhole covers (1 single draw call for all 14!)
 	var lid_mesh := CylinderMesh.new()
 	lid_mesh.top_radius = 0.38
 	lid_mesh.bottom_radius = 0.40
@@ -760,6 +973,7 @@ func _build_manhole_steam_vents() -> void:
 		_steam_positions[i] = pos
 		lid_mm.set_instance_transform(i, Transform3D(Basis.IDENTITY, pos + Vector3(0.0, 0.012, 0.0)))
 
+		var palette_key := String(sp[4])
 		var gp := GPUParticles3D.new()
 		gp.name = "ManholeSteam_" + String(sp[0])
 		gp.position = pos + Vector3(0.0, 0.05, 0.0)
@@ -772,7 +986,7 @@ func _build_manhole_steam_vents() -> void:
 		gp.visibility_range_end = STEAM_CULL_M
 		gp.visibility_range_end_margin = 20.0
 		gp.process_material = _steam_pmat
-		gp.draw_pass_1 = puff_quad
+		gp.draw_pass_1 = puff_quads[palette_key]
 		gp.emitting = false
 		add_child(gp)
 		_steam_vents.append(gp)
@@ -828,10 +1042,24 @@ func _update_steam_state(cam_pos: Vector3) -> void:
 	var steam_f := _compute_cool_air_steam_factor()
 	var active_air := steam_f > 0.14
 
-	if active_air and _steam_mat and _steam_pmat:
+	if active_air and not _steam_mats.is_empty() and _steam_pmat:
 		var night_f := weather_ctrl.night_factor if weather_ctrl else 0.0
-		var tint := Color(0.88, 0.92, 0.96).lerp(Color(0.62, 0.68, 0.78), night_f * 0.65)
-		_steam_mat.albedo_color = Color(tint.r, tint.g, tint.b, lerpf(0.08, 0.28, steam_f))
+		var rain_f := weather_ctrl.rain_intensity if weather_ctrl else 0.0
+		var dusk_glow := smoothstep(0.08, 0.72, night_f)
+		var wet_glow_boost := 1.0 + rain_f * 0.26
+		var day_tint := Color(0.88, 0.92, 0.96)
+		var night_palettes := {
+			"amber":       Color(1.08, 0.72, 0.36),   # Warm Portland sodium/LED streetlamp glow
+			"crimson":     Color(1.12, 0.44, 0.34),   # Bagdad marquee / Station 9 beacon / Movie Madness ruby
+			"cyan_teal":   Color(0.52, 0.94, 1.05),   # Cyberpunk Belmont & Hawthorne neon cyan-teal bounce
+			"edison_rose": Color(1.06, 0.62, 0.46),   # SE Division Edison string-light & rose neon haze
+		}
+		var base_alpha := lerpf(0.09, 0.30, steam_f) * (1.0 + dusk_glow * 0.14)
+		for key: String in _steam_mats:
+			var sm: StandardMaterial3D = _steam_mats[key]
+			var glow_col: Color = night_palettes.get(key, Color(1.0, 0.72, 0.38)) * wet_glow_boost
+			var c := day_tint.lerp(glow_col, dusk_glow * 0.85)
+			sm.albedo_color = Color(c.r, c.g, c.b, clampf(base_alpha, 0.06, 0.36))
 
 		if weather_ctrl:
 			var blow_rad := deg_to_rad(weather_ctrl.wind_dir_deg + 180.0)

@@ -14,13 +14,24 @@ extends Node3D
 ##
 ## Hand-held `tool_node`: origin on the grip, axes as in the tool's GLB (shaft +Y with the head up, axe blade -X;
 ## the nozzle fires toward -Z). FirefighterCharacterAAA.attach_tool_visual() accepts these nodes as they are.
-## GLBs come from scripts/build_v10_engine9_compartments.py.
+## GLBs come from scripts/build_v10_engine9_compartments.py and scripts/build_v11_hose_and_nyhook.py.
+##
+## V11: two 200 ft preconnects (red #1, blue #2), New York hook in L3, hydrant wrench in L1 and R1, open rear supply bed.
+##   - Both nozzles are handed out as tool id "hoseline", the only id PlayerController sprays with. `line_id` in the result
+##     ("preconnect_1" / "preconnect_2") and `active_line_id` tell them apart. "hoseline_1" / "hoseline_2" also work as held ids.
+##   - Preconnects come from L1, or straight off the crosslay from either side of the rig (compartment_id "CROSSLAY"):
+##     look up at a hose end, or stand at the pillar between the first two doors.
+##   - ModularHoseSystem sets `external_hose` and draws the hose itself; update_deployed_hoseline() is then a no-op.
+
+signal hoseline_taken(line_id: String, side: int)      # side: -1 driver, +1 officer
+signal hoseline_returned(line_id: String)
 
 const DIR := "res://assets_v4/"
 const DOOR_GLB := "e9_rollup_door.glb"
 const BAY_GLB := "e9_compartment_bay.glb"
 const CROSSLAY_GLB := "e9_crosslay_hosebed.glb"
 const NOZZLE_GLB := "e9_water_nozzle.glb"
+const REAR_BED_GLB := "rear_hosebed_supply.glb"
 
 const LAYER_EXTERIOR := 2      # Same layer as the Pierce shell: excluded from the driver's cab camera
 const LAYER_WORLD := 1         # Tools leave the rig once they are in a firefighter's hands
@@ -39,18 +50,27 @@ const BAY_GLB_D := 0.52
 const SIDE_FACE_X := 1.070
 const REAR_FACE_Z := 4.715     # Front of the livery kit's chevron panel
 const BED_POS := Vector3(0.0, 2.845, 0.36)
+const CROSSLAY_Z := [0.188, 0.532]                    # Red front bay, blue rear bay
+const CROSSLAY_AIM := 0.16                            # Looking within 9 degrees of a hose end picks it
+# The supply bed is sunk into the rear deck above the chevrons: opening cut through the shell, and the bed's floor centre
+const REAR_BED_CUT := AABB(Vector3(-0.730, 2.60, 3.437), Vector3(1.460, 0.52, 1.136))
+const REAR_BED_POS := Vector3(0.0, 2.455, 4.005)
 const LIVERY_BED := AABB(Vector3(-0.95, 2.832, 0.0), Vector3(1.90, 0.50, 0.725))   # V8 crosslay replaced by ours
 
 const TOOLS := {
-	"hoseline": {"name": "1.75\" Attack Hoseline", "file": NOZZLE_GLB, "grip": Vector3(0.0, 0.085, 0.0)},
+	"hoseline": {"name": "200ft 1.75\" Preconnect #1 (Red)", "file": NOZZLE_GLB, "grip": Vector3(0.0, 0.085, 0.0)},
+	"hoseline_2": {"name": "200ft 1.75\" Preconnect #2 (Blue)", "file": NOZZLE_GLB, "grip": Vector3(0.0, 0.085, 0.0)},
 	"fire_axe": {"name": "Pickhead Fire Axe", "file": "pfr_fire_axe.glb", "grip": Vector3(0.0, 0.42, 0.0)},
 	"halligan": {"name": "Halligan Bar", "file": "pfr_halligan_bar.glb", "grip": Vector3(0.0, 0.38, 0.0)},
 	"pike_pole": {"name": "6-ft Pike Pole", "file": "pfr_pike_pole.glb", "grip": Vector3(0.0, 0.78, 0.0)},
+	"ny_hook": {"name": "6-ft New York Hook", "file": "pfr_ny_roof_hook.glb", "grip": Vector3(0.0, 0.92, 0.0)},
 	"extinguisher": {"name": "Fire Extinguisher", "file": "fire_extinguisher.glb", "grip": Vector3(0.0, 0.60, 0.0)},
-	"hydrant_wrench": {"name": "Hydrant Wrench & Storz Kit", "file": "e9_hydrant_wrench.glb", "grip": Vector3(-0.130, 0.09, 0.034)},
+	"hydrant_wrench": {"name": "Hydrant Wrench", "file": "e9_hydrant_wrench.glb", "grip": Vector3(-0.130, 0.09, 0.034)},
 	"traffic_cone": {"name": "Traffic Cone", "file": "traffic_cone_orange.glb", "grip": Vector3(0.0, 0.62, 0.0)},
 	"flathead_axe": {"name": "Flathead Axe", "file": "pfr_fire_axe_flathead.glb", "grip": Vector3(0.0, 0.42, 0.0)},
 }
+
+const LINE_IDS := {"hoseline": "preconnect_1", "hoseline_2": "preconnect_2"}     # rack slot -> pump discharge
 
 # side: -1 driver, +1 officer, 0 rear. u0..u1 runs along the truck's Z (X for the rear bay), y0..y1 is height.
 # Openings follow the doors on the shell. Officer doors stop below the belt stripe to clear the ground ladder,
@@ -66,7 +86,7 @@ const BAYS := [
 ]
 
 # Hoseline
-const HOSE_MAX_REACH_M := 45.0
+const HOSE_MAX_REACH_M := 61.0      # 200 ft
 const HOSE_SEGMENTS := 18
 const HOSE_SUBDIV := 4
 const HOSE_SIDES := 10
@@ -161,6 +181,8 @@ var engine9: Engine9Controller
 var audio_mgr: SimAudioManager
 var bays: Array[Bay] = []
 var hose_length_m: float = 0.0       # Laid length of the deployed line, 0 when stowed
+var active_line_id: String = ""      # Preconnect whose nozzle is in the firefighter's hands
+var external_hose: bool = false      # True once ModularHoseSystem draws the deployed hose
 
 var _ready_done: bool = false
 var _parts: Dictionary = {}          # "file/Object" -> Mesh
@@ -173,7 +195,11 @@ var _mat_dark: StandardMaterial3D
 var _mat_strap: StandardMaterial3D
 var _mat_bottle: StandardMaterial3D
 var _mat_brass: StandardMaterial3D
-var _bed_red: Array[Node3D] = []
+var _mat_jacket_blue: StandardMaterial3D
+var _mat_line_blue: StandardMaterial3D
+var _bed_lines := {"hoseline": [], "hoseline_2": []}     # crosslay props shown while the line is stowed
+var _rear_load: Array[Node3D] = []
+var _rear_storz: Node3D
 
 var _sfx: AudioStreamPlayer3D
 var _sfx_stop_s: float = 0.0
@@ -217,6 +243,7 @@ func setup(engine9_ref: Engine9Controller, audio_mgr_ref: SimAudioManager = null
 		bays.append(_build_bay(def))
 	_stock_bays()
 	_build_crosslay()
+	_build_rear_bed()
 	_build_lights_and_audio()
 	_build_hose()
 	_set_layers(self, LAYER_EXTERIOR)
@@ -252,6 +279,10 @@ func _make_materials() -> void:
 	_mat_strap = _flat(Color(0.03, 0.03, 0.035), 0.0, 0.9)
 	_mat_bottle = _flat(Color(0.88, 0.60, 0.03), 0.0, 0.30)
 	_mat_brass = _flat(Color(0.80, 0.58, 0.24), 1.0, 0.25)
+	_mat_line_blue = _flat(Color(0.03, 0.15, 0.62), 0.0, 0.30)
+	_mat_jacket_blue = _flat(Color.WHITE, 0.0, 0.84)
+	_mat_jacket_blue.albedo_texture = _jacket_texture(Color(0.05, 0.19, 0.66))
+	_mat_jacket_blue.texture_filter = BaseMaterial3D.TEXTURE_FILTER_LINEAR_WITH_MIPMAPS_ANISOTROPIC
 
 
 func _flat(col: Color, metallic: float, rough: float) -> StandardMaterial3D:
@@ -334,17 +365,22 @@ func _build_frame(b: Bay) -> void:
 func _stock_bays() -> void:
 	var along := Vector3(0.0, 0.0, -90.0)      # shaft laid along the bay, head toward +X
 
+	# Both preconnect nozzles racked above the floor-level wrench kit
 	var l1 := _bay("L1")
 	_shelf(l1, 0.56)
-	_hose_bundle(l1, Vector3(0.0, 0.0, 0.27), 0.56, "Hose_Red")
-	var line := _slot(l1, "hoseline", 0.0)
-	var unit := Node3D.new()
-	l1.interior.add_child(unit)
-	_bundle_mesh(unit, Vector3(0.0, 0.566, 0.24), 0.56, "Hose_Red")
-	var noz := _tool_model("hoseline", false)
-	noz.transform = Transform3D(Basis.from_euler(Vector3(0.0, PI * 0.5, 0.0)) * Basis(Vector3.BACK, PI * 0.5), Vector3(0.06, 0.835, 0.13))
-	unit.add_child(noz)
-	_stow_unit(line, unit)
+	_shelf(l1, 1.04)
+	_hose_bundle(l1, Vector3(-0.245, 0.0, 0.27), 0.290, "Hose_Red")
+	_mount(l1, "hydrant_wrench", Vector3(0.220, 0.02, 0.0), Vector3.ZERO, [], "", 0.44)
+	for q: Array in [["hoseline", 0.56, -0.20], ["hoseline_2", 1.04, 0.18]]:
+		var unit := Node3D.new()
+		l1.interior.add_child(unit)
+		var bundle := _bundle_mesh(unit, Vector3(0.0, q[1] + 0.006, 0.24), 0.56, "Hose_Red")
+		if q[0] == "hoseline_2":
+			bundle.material_override = _mat_jacket_blue
+		var noz := _tool_model(q[0], false)
+		noz.transform = Transform3D(Basis.from_euler(Vector3(0.0, PI * 0.5, 0.0)) * Basis(Vector3.BACK, PI * 0.5), Vector3(0.06, q[1] + 0.275, 0.13))
+		unit.add_child(noz)
+		_stow_unit(_slot(l1, q[0], q[2]), unit)
 
 	var l2 := _bay("L2")
 	_shelf(l2, 0.30)
@@ -359,14 +395,20 @@ func _stock_bays() -> void:
 	var pole_yaw := -50.0
 	var pole_at := Vector3(-0.12, 0.34, l3.size.z - 0.080)
 	var pole_dir := Basis(Vector3.UP, deg_to_rad(pole_yaw)) * Vector3.FORWARD
-	_mount(l3, "pike_pole", pole_at, Vector3(-90.0, pole_yaw, 0.0), [], "")
-	for q: Array in [[0.050, 0.050, _mat_frame], [0.038, 0.056, _mat_dark]]:
-		var tube := CylinderMesh.new()
-		tube.top_radius = q[0]; tube.bottom_radius = q[0]; tube.height = q[1]
-		_mesh(l3.interior, tube, pole_at + pole_dir * (pole_at.z / -pole_dir.z - 0.03), q[2]).rotation_degrees = Vector3(-90.0, pole_yaw, 0.0)
+	_mount(l3, "pike_pole", pole_at, Vector3(-90.0, pole_yaw, 0.0), [], "", 0.18)
+	_pole_tube(l3, pole_at, pole_yaw, 0.038)
 	var rest := pole_at + pole_dir * 0.27
 	_box(l3.interior, Vector3(rest.x, 0.155, rest.z), Vector3(0.030, 0.310, 0.030), _mat_frame)
 	_box(l3.interior, Vector3(rest.x, 0.316, rest.z), Vector3(0.060, 0.014, 0.060), _mat_bottle)
+
+	# New York hook: its own, steeper tube above and behind the pole, adze butt facing out
+	var hook_yaw := -28.0
+	var hook_at := Vector3(0.14, 0.470, l3.size.z - 0.055)
+	_mount(l3, "ny_hook", hook_at, Vector3(-90.0, hook_yaw, 0.0), [], "", 0.44)
+	_pole_tube(l3, hook_at, hook_yaw, 0.040)
+	var hang := hook_at + Basis(Vector3.UP, deg_to_rad(hook_yaw)) * Vector3.FORWARD * 0.24
+	_box(l3.interior, Vector3(hang.x, 0.451, hang.z), Vector3(0.056, 0.012, 0.050), _mat_bottle)
+	_box(l3.interior, Vector3(hang.x + 0.034, (0.445 + l3.size.y) * 0.5, hang.z), Vector3(0.012, l3.size.y - 0.445, 0.040), _mat_frame)
 	_mount(l3, "extinguisher", Vector3(-0.42, 0.0, 0.25), Vector3.ZERO, [], "")
 	_box(l3.interior, Vector3(-0.42, 0.25, 0.035), Vector3(0.20, 0.070, 0.070), _mat_bottle)
 
@@ -408,14 +450,48 @@ func _build_crosslay() -> void:
 	for part: String in ["Frame", "Hose_Red", "Hose_Yellow", "Coupling_Red", "Coupling_Yellow"]:
 		var mi := _part(CROSSLAY_GLB, part, bed)
 		mi.transform = _part_rest(CROSSLAY_GLB, part)
-		if part.ends_with("Red"):
-			_bed_red.append(mi)
+		if part != "Frame":
+			_bed_lines["hoseline" if part.ends_with("Red") else "hoseline_2"].append(mi)
+		if part == "Hose_Yellow":
+			mi.material_override = _mat_jacket_blue
 	for s: float in [-1.0, 1.0]:
-		var n := _tool_model("hoseline", false)
+		var line := "hoseline" if s < 0.0 else "hoseline_2"
+		var n := _tool_model(line, false)
 		n.transform = Transform3D(Basis.from_euler(Vector3(0.0, PI * 0.5 * s, 0.0)) * Basis(Vector3.BACK, PI * 0.5), Vector3(0.10, 0.278, 0.087 * s))
 		bed.add_child(n)
-		if s < 0.0:
-			_bed_red.append(n)
+		_bed_lines[line].append(n)
+
+
+func _build_rear_bed() -> void:
+	## 5" and 3" supply hose in an open-topped bed above the chevrons. REAR_BED_CUT opens the deck for it.
+	var bed := Node3D.new()
+	bed.name = "Rear_Supply_HoseBed"
+	bed.position = REAR_BED_POS
+	add_child(bed)
+	for part: String in ["Bed", "Hose_LDH", "Hose_3in", "Storz_Coupling"]:
+		var mi := _part(REAR_BED_GLB, part, bed)
+		mi.transform = _part_rest(REAR_BED_GLB, part)
+		if part.begins_with("Hose"):
+			_rear_load.append(mi)
+		elif part == "Storz_Coupling":
+			_rear_storz = mi
+
+
+func set_rear_bed_load(fraction: float) -> void:
+	## Lowers the hose stacks as supply line pays out. The ready coupling lies on top only while the bed is full.
+	for n in _rear_load:
+		n.scale.y = clampf(fraction, 0.04, 1.0)
+	if _rear_storz:
+		_rear_storz.visible = fraction > 0.999
+
+
+func _pole_tube(b: Bay, at: Vector3, yaw_deg: float, bore: float) -> void:
+	## Collar where a pole's storage tube passes through the back wall.
+	var dir := Basis(Vector3.UP, deg_to_rad(yaw_deg)) * Vector3.FORWARD
+	for q: Array in [[bore + 0.012, 0.050, _mat_frame], [bore, 0.056, _mat_dark]]:
+		var tube := CylinderMesh.new()
+		tube.top_radius = q[0]; tube.bottom_radius = q[0]; tube.height = q[1]
+		_mesh(b.interior, tube, at + dir * (at.z / -dir.z - 0.03), q[2]).rotation_degrees = Vector3(-90.0, yaw_deg, 0.0)
 
 
 # --- STOCKING HELPERS (positions are in bay interior space: X along the bay, Y up, Z out from the back wall) ----
@@ -440,12 +516,13 @@ func _stow_unit(s: Slot, prop: Node3D) -> void:
 	s.count += 1
 
 
-func _mount(b: Bay, tool_id: String, pos: Vector3, rot_deg: Vector3, clips: Array, clip_part: String) -> void:
+func _mount(b: Bay, tool_id: String, pos: Vector3, rot_deg: Vector3, clips: Array, clip_part: String, reach_x := INF) -> void:
+	## reach_x: where along the bay the tool is picked from, when that is not its mounting point.
 	var m := _tool_model(tool_id, false)
 	m.position = pos
 	m.rotation_degrees = rot_deg
 	b.interior.add_child(m)
-	var at_x := pos.x + (0.45 if absf(rot_deg.z) > 1.0 else (0.30 if tool_id == "pike_pole" else 0.0))   # where the shaft's middle is
+	var at_x := reach_x if reach_x != INF else pos.x + (0.45 if absf(rot_deg.z) > 1.0 else 0.0)   # where the shaft's middle is
 	var s := _slot(b, tool_id, at_x)
 	if tool_id == "hydrant_wrench":
 		# Only the wrench goes to the hydrant; spanner and adapter stay racked
@@ -468,10 +545,11 @@ func _hose_bundle(b: Bay, pos: Vector3, length_scale: float, part: String) -> vo
 	_bundle_mesh(b.interior, pos, length_scale, part)
 
 
-func _bundle_mesh(parent: Node3D, pos: Vector3, length_scale: float, part: String) -> void:
+func _bundle_mesh(parent: Node3D, pos: Vector3, length_scale: float, part: String) -> MeshInstance3D:
 	var mi := _part(CROSSLAY_GLB, part, parent)
 	mi.position = pos
 	mi.scale = Vector3(length_scale, 1.0, 0.98)
+	return mi
 
 
 func _scenery(b: Bay, file: String, pos: Vector3, rot_deg := Vector3.ZERO) -> void:
@@ -516,6 +594,11 @@ func _mesh(parent: Node3D, mesh: Mesh, pos: Vector3, mat: Material) -> MeshInsta
 func _instance(file: String) -> Node3D:
 	var path := DIR + file
 	var sc: PackedScene = load(path) as PackedScene if ResourceLoader.exists(path) else null
+	if sc == null and FileAccess.file_exists(path):      # exported from Blender but not imported by the editor yet
+		var doc := GLTFDocument.new()
+		var state := GLTFState.new()
+		if doc.append_from_file(path, state) == OK:
+			return doc.generate_scene(state) as Node3D
 	if sc == null:
 		push_warning("Engine9Compartments: missing or un-imported asset " + path)
 		return null
@@ -558,6 +641,12 @@ func _tool_model(tool_id: String, in_hand: bool) -> Node3D:
 		return Node3D.new()
 	if tool_id == "pike_pole":
 		_shorten_pole(inst)
+	elif tool_id == "hoseline_2":
+		for mi in _mesh_nodes(inst):          # red bail and colour band become blue
+			for k in range(mi.mesh.get_surface_count()):
+				var m := mi.mesh.surface_get_material(k)
+				if m and m.resource_name == "PFR_red":
+					mi.set_surface_override_material(k, _mat_line_blue)
 	elif tool_id == "hydrant_wrench" and in_hand:
 		for part: String in ["Spanner", "StorzAdapter"]:
 			var n := inst.find_child(part, true, false)
@@ -574,9 +663,10 @@ func _make_hand_tool(tool_id: String) -> Node3D:
 	var m := _tool_model(tool_id, true)
 	m.position -= def.grip as Vector3
 	holder.add_child(m)
-	holder.set_meta("tool_id", tool_id)
+	holder.set_meta("tool_id", "hoseline" if LINE_IDS.has(tool_id) else tool_id)
 	holder.set_meta("grip_height", (def.grip as Vector3).y)   # lower the node by this much to stand it on the ground
-	if tool_id == "hoseline":
+	if LINE_IDS.has(tool_id):
+		holder.set_meta("line_id", LINE_IDS[tool_id])
 		var inlet := Marker3D.new()
 		inlet.name = "HoseInlet"
 		inlet.position = Vector3(0.0, 0.166, 0.100) - (def.grip as Vector3)
@@ -685,6 +775,7 @@ func _carve_surface(src: MeshBuf, pv: PackedVector3Array, to_bay: Array[Transfor
 	var keep := PackedInt32Array()
 	var extra: Array = []
 	var bed_end := LIVERY_BED.end
+	var hose_end := REAR_BED_CUT.end
 	for q in range(0, tris.size(), 3):
 		var i := tris[q]
 		var j := tris[q + 1]
@@ -700,7 +791,11 @@ func _carve_surface(src: MeshBuf, pv: PackedVector3Array, to_bay: Array[Transfor
 		if minf(a.x, minf(b.x, c.x)) < -0.56: side = -1
 		elif maxf(a.x, maxf(b.x, c.x)) > 0.56: side = 1
 		var rear := maxf(a.z, maxf(b.z, c.z)) > REAR_FACE_Z - 0.62
-		if side == 9 and not rear:
+		var lo_p := a.min(b).min(c)
+		var hi_p := a.max(b).max(c)
+		var in_bed := hi_p.y > REAR_BED_CUT.position.y and hi_p.z > REAR_BED_CUT.position.z and lo_p.z < hose_end.z \
+				and lo_p.y < hose_end.y and hi_p.x > REAR_BED_CUT.position.x and lo_p.x < hose_end.x
+		if side == 9 and not rear and not in_bed:
 			keep.append(i); keep.append(j); keep.append(k)
 			continue
 		var polys: Array[PackedVector3Array] = [PackedVector3Array([Vector3(1, 0, 0), Vector3(0, 1, 0), Vector3(0, 0, 1)])]
@@ -727,6 +822,12 @@ func _carve_surface(src: MeshBuf, pv: PackedVector3Array, to_bay: Array[Transfor
 				var inside := _clip_box(poly, la, lb, lc, lo, hi, rest)
 				if is_livery and inside.size() >= 3 and tmin.z > -0.02:
 					cut[bi].add_poly(src, i, j, k, inside)
+			polys = rest
+		if in_bed:
+			touched = true
+			var rest: Array[PackedVector3Array] = []
+			for poly in polys:
+				_clip_box(poly, a, b, c, REAR_BED_CUT.position, hose_end, rest)
 			polys = rest
 		if touched:
 			for poly in polys:
@@ -893,6 +994,13 @@ func get_prompt_for_player(player_pos: Vector3, player_held_tool: String) -> Dic
 	out.action = r.action
 	out.compartment_id = b.id
 	out.tool_id = r.tool
+	if r.crosslay:
+		out.compartment_id = "CROSSLAY"
+		out.prompt = ("[E] Pull %s from Crosslay" if r.action == "grab" else "[E] Repack %s in Crosslay") % TOOLS[r.tool].name
+		out.tool_id = "hoseline"
+		return out
+	if LINE_IDS.has(r.tool):
+		out.tool_id = "hoseline"
 	var title := b.label if b.side == 0 else "Compartment %s — %s" % [b.id, b.label]
 	var short := "Rear Bay" if b.side == 0 else b.id
 	match r.action:
@@ -906,15 +1014,16 @@ func get_prompt_for_player(player_pos: Vector3, player_held_tool: String) -> Dic
 func interact(player_pos: Vector3, player_held_tool: String) -> Dictionary:
 	## "grabbed": `tool_node` is a new hand-held copy, owned by the caller.
 	## "stowed": the caller frees the copy it was holding. `did` is "" when nothing is in reach.
-	var out := {"did": "", "tool_id": "", "tool_name": "", "tool_node": null, "compartment_id": ""}
+	var out := {"did": "", "tool_id": "", "tool_name": "", "tool_node": null, "compartment_id": "", "line_id": ""}
 	var r := _resolve(player_pos, player_held_tool)
 	if r.bay == null:
 		return out
 	var b: Bay = r.bay
-	out.compartment_id = b.id
+	out.compartment_id = "CROSSLAY" if r.crosslay else b.id
 	if r.tool != "":
-		out.tool_id = r.tool
+		out.tool_id = "hoseline" if LINE_IDS.has(r.tool) else r.tool
 		out.tool_name = TOOLS[r.tool].name
+		out.line_id = LINE_IDS.get(r.tool, "")
 	match r.action:
 		"open":
 			_set_door(b, true)
@@ -927,11 +1036,18 @@ func interact(player_pos: Vector3, player_held_tool: String) -> Dictionary:
 			_play(b, _snd_clunk)
 			out.tool_node = _make_hand_tool(r.tool)
 			out.did = "grabbed"
+			if out.line_id != "":
+				active_line_id = out.line_id
+				var side := b.side
+				if r.crosslay:
+					side = -1 if (engine9.visual_pivot.global_transform.affine_inverse() * player_pos).x < 0.0 else 1
+				hoseline_taken.emit(out.line_id, side)
 		"stow":
 			_set_stock(r.slot, r.slot.count + 1)
 			_play(b, _snd_clunk)
-			if r.tool == "hoseline":
+			if out.line_id != "":
 				_nozzle = null
+				active_line_id = ""
 				update_deployed_hoseline(Vector3.ZERO, false, false)
 			out.did = "stowed"
 	return out
@@ -959,18 +1075,78 @@ func close_all_doors() -> void:
 
 func restock(tool_id: String = "") -> void:
 	## Puts one unit of a dropped tool back in its rack, or refills every rack when called without an id.
+	var id := _slot_id(tool_id)
+	if id == "" or LINE_IDS.get(id, "-") == active_line_id:
+		active_line_id = ""
 	for b in bays:
 		for s in b.slots:
-			if tool_id == "":
+			if id == "":
 				_set_stock(s, s.rack.size())
-			elif s.tool_id == tool_id:
-				_set_stock(s, mini(s.count + 1, s.rack.size()))
+			elif s.tool_id == id and s.count < s.rack.size():
+				_set_stock(s, s.count + 1)
+				return
 
 
-func _resolve(player_pos: Vector3, held: String) -> Dictionary:
-	var r := {"bay": null, "action": "", "tool": "", "slot": null, "dist": INF}
+func restock_line(line_id: String) -> void:
+	restock("hoseline_2" if line_id == "preconnect_2" else "hoseline_1")
+
+
+func make_hand_nozzle(line_id: String) -> Node3D:
+	## New hand-held nozzle for a line that is already off the rig, e.g. picked up from the ground.
+	return _make_hand_tool("hoseline_2" if line_id == "preconnect_2" else "hoseline")
+
+
+func make_hydrant_wrench() -> Node3D:
+	return _make_hand_tool("hydrant_wrench")
+
+
+func _slot_id(held: String) -> String:
+	## Rack slot for a held tool id. Both nozzles are carried as "hoseline".
+	match held:
+		"hoseline_1":
+			return "hoseline"
+		"hoseline":
+			return "hoseline_2" if active_line_id == "preconnect_2" else "hoseline"
+	return held
+
+
+func _crosslay_at(player_pos: Vector3, held: String) -> String:
+	## Slot of the preconnect within reach on top of the rig, or "". Doors keep their own fronts: the crosslay answers from the
+	## pillar between them (front half red, rear half blue), or from anywhere close by while looking up at a hose end.
+	var rig := engine9.visual_pivot.global_transform
+	var p := rig.affine_inverse() * player_pos
+	if absf(p.x) < 1.0 or absf(p.x) > 2.45 or p.z < -0.55 or p.z > 1.25 or p.y < -1.2 or p.y > 1.4:
+		return ""
+	var want := ""
+	var cam := get_viewport().get_camera_3d()
+	if cam:
+		var best := CROSSLAY_AIM
+		for k in range(2):
+			var end := rig * Vector3(0.95 * signf(p.x), 3.0, CROSSLAY_Z[k])
+			var ang := (-cam.global_basis.z).angle_to(end - cam.global_position)
+			if ang < best:
+				best = ang
+				want = "hoseline_2" if k == 1 else "hoseline"
+	if want == "" and p.z > 0.47 and p.z < 0.66:
+		want = "hoseline" if p.z < 0.565 else "hoseline_2"
+	if want == "":
+		return ""
+	var l1 := _bay("L1")
+	if LINE_IDS.has(held):
+		return held if _slot_for(l1, held).count == 0 else ""
+	if held != "":
+		return ""
+	for id: String in [want, "hoseline_2" if want == "hoseline" else "hoseline"]:
+		if _slot_for(l1, id).count > 0:
+			return id
+	return ""
+
+
+func _resolve(player_pos: Vector3, held_id: String) -> Dictionary:
+	var r := {"bay": null, "action": "", "tool": "", "slot": null, "dist": INF, "crosslay": false}
 	if not _ready_done:
 		return r
+	var held := _slot_id(held_id)
 	var best: Bay = null
 	var best_d := INF
 	for b in bays:
@@ -987,6 +1163,13 @@ func _resolve(player_pos: Vector3, held: String) -> Dictionary:
 		return r
 	r.bay = best
 	if not best.is_open:
+		var line := _crosslay_at(player_pos, held)
+		if line != "":
+			r.crosslay = true
+			r.tool = line
+			r.slot = _slot_for(_bay("L1"), line)
+			r.action = "stow" if held == line else "grab"
+			return r
 		r.action = "open"
 		return r
 	if held != "":
@@ -1027,12 +1210,15 @@ func _distance_to(b: Bay, player_pos: Vector3) -> float:
 
 
 func _set_stock(s: Slot, count: int) -> void:
+	var back := count > s.count
 	s.count = count
 	for i in range(s.rack.size()):
 		s.rack[i].visible = i < count
-	if s.tool_id == "hoseline":
-		for n in _bed_red:
+	if LINE_IDS.has(s.tool_id):
+		for n: Node3D in _bed_lines[s.tool_id]:
 			n.visible = count > 0
+		if back:
+			hoseline_returned.emit(LINE_IDS[s.tool_id])
 
 
 # --- DEPLOYED HOSELINE ----------------------------------------------------------------------------
@@ -1045,7 +1231,7 @@ func get_nozzle_inlet(fallback: Vector3) -> Vector3:
 
 
 func is_hose_at_limit() -> bool:
-	return hose_length_m >= HOSE_MAX_REACH_M
+	return not external_hose and hose_length_m >= HOSE_MAX_REACH_M
 
 
 func _build_hose() -> void:
@@ -1055,25 +1241,35 @@ func _build_hose() -> void:
 	_hose.top_level = true
 	_hose.mesh = _hose_mesh
 	_hose.visible = false
-	var img := Image.create(32, 32, true, Image.FORMAT_RGB8)
-	for y in range(32):
-		for x in range(32):
-			var weave := 0.80 + 0.20 * sin(PI * float((x if ((x / 4) + (y / 4)) % 2 else y) % 4) / 3.0)
-			var c := Color(0.74, 0.055, 0.050) * weave
-			if x >= 14 and x < 17:
-				c = c.darkened(0.45)          # tracer stripe woven into the jacket
-			img.set_pixel(x, y, c)
-	img.generate_mipmaps()
 	var m := _flat(Color.WHITE, 0.0, 0.84)
-	m.albedo_texture = ImageTexture.create_from_image(img)
+	m.albedo_texture = _jacket_texture(Color(0.74, 0.055, 0.050))
 	m.texture_filter = BaseMaterial3D.TEXTURE_FILTER_LINEAR_WITH_MIPMAPS_ANISOTROPIC
 	_hose.material_override = m
 	add_child(_hose)
 
 
+static func _jacket_texture(col: Color) -> ImageTexture:
+	var img := Image.create(32, 32, true, Image.FORMAT_RGB8)
+	for y in range(32):
+		for x in range(32):
+			var weave := 0.80 + 0.20 * sin(PI * float((x if ((x / 4) + (y / 4)) % 2 else y) % 4) / 3.0)
+			var c := col * weave
+			if x >= 14 and x < 17:
+				c = c.darkened(0.45)          # tracer stripe woven into the jacket
+			img.set_pixel(x, y, c)
+	img.generate_mipmaps()
+	return ImageTexture.create_from_image(img)
+
+
+func animate_nozzle(delta: float, flowing: bool) -> void:
+	## Opens the held nozzle's bail and spins its bumper. ModularHoseSystem calls this every frame.
+	_hose_press = move_toward(_hose_press, 1.0 if flowing else 0.0, delta * 2.2)
+	_animate_nozzle(delta, flowing)
+
+
 func update_deployed_hoseline(nozzle_world_pos: Vector3, active: bool, pressurized: bool) -> void:
 	## Call every frame. Draws the line from the crosslay, over the near side of the rig, along the ground to the nozzle.
-	if not _ready_done:
+	if not _ready_done or external_hose:
 		return
 	if not active:
 		_hose.visible = false
@@ -1116,7 +1312,7 @@ func _rebuild_hose(nozzle: Vector3, rig: Transform3D, aim: Vector3) -> void:
 	if _hose_side == 0.0 or absf(n_l.z) < TRUCK_HALF_LEN or absf(n_l.x) > 1.6:
 		_hose_side = -1.0 if n_l.x < 0.0 else 1.0
 	var side := _hose_side
-	var bed_z := BED_POS.z - 0.172
+	var bed_z: float = CROSSLAY_Z[1 if active_line_id == "preconnect_2" else 0]
 
 	# 1. Plan route in rig space
 	var plan := Curve3D.new()

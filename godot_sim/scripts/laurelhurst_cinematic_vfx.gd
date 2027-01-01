@@ -20,6 +20,9 @@ const VFX_LAYER: int = 8
 
 const CULL_M: float = 380.0
 const CULL_MARGIN: float = 25.0
+const WATER_MIST_CULL_M: float = 240.0
+const WATER_MIST_HEIGHT_M: float = 0.35
+const BRIDGE_COLLISION_LAYER: int = 2 | 16   # Solid Layer 2 (Structures) + Layer 5 (Park Props) walkable collider
 const CHUNK_M: float = 120.0
 const LAMP_POOL: int = 8
 const LAMP_RANGE_M: float = 95.0
@@ -38,6 +41,12 @@ var pond_rx: float = 0.0
 var pond_rz: float = 0.0
 var water_material: ShaderMaterial
 var layer_counts: Dictionary = {}
+var bridge_root: Node3D
+var bridge_center: Vector3 = Vector3.ZERO
+var bridge_built: bool = false
+var bridge_lantern_count: int = 0
+var legacy_bridge_hidden_count: int = 0
+var water_mist_active: bool = false
 
 var _park_rect: Rect2 = Rect2()
 var _pond_poly: PackedVector2Array = PackedVector2Array()
@@ -52,6 +61,9 @@ var _probe_key: Vector3 = Vector3(-99.0, 0.0, 0.0)   # time of day, clouds, nigh
 
 var _pond_mist: GPUParticles3D
 var _pond_mist_mat: StandardMaterial3D
+var _water_mist: GPUParticles3D
+var _water_mist_mat: StandardMaterial3D
+var _water_mist_pm: ParticleProcessMaterial
 var _rain_mist: GPUParticles3D
 var _rain_mist_pm: ParticleProcessMaterial
 var _rain_mist_mat: StandardMaterial3D
@@ -90,8 +102,10 @@ func setup(wd: WorldData, wx: WeatherLightingController, e9: Engine9Controller) 
 	if not data.is_empty():
 		_build_park_layers(data)
 		_build_pond(data)
+		_build_arch_footbridge(data)
 		_build_lamp_pool()
 		_build_pond_mist(data)
+		_build_water_mist_layer(data)
 		_hide_placeholder_pond.call_deferred()
 
 	_build_rain_layer()
@@ -373,9 +387,10 @@ func _pose_ducks() -> void:
 
 
 func _hide_placeholder_pond() -> void:
-	## landmarks_v4.glb carries an older elliptical pond disc ~0.3 m above the true water level. It shares a mesh
-	## with Coe Circle, so only that one surface is blanked, on the instance and at runtime.
-	if not is_inside_tree():
+	## landmarks_v4.glb carries an older elliptical pond disc (~0.3 m above water) AND a legacy floating brown
+	## cedar footbridge slab (mat "Laurelhurst_Bridge_Cedar"). Both share CoeCircle_LaurelhurstPond_Mesh with
+	## Coe Circle, so ONLY those surfaces are blanked at runtime without ever touching Coe Circle, terrain, or water!
+	if not is_inside_tree() or get_parent() == null:
 		return
 	var blank_shader := Shader.new()
 	blank_shader.code = "shader_type spatial;\nrender_mode unshaded, shadows_disabled;\nvoid fragment() { discard; }\n"
@@ -387,10 +402,384 @@ func _hide_placeholder_pond() -> void:
 		var mi := n as MeshInstance3D
 		if mi.mesh == null:
 			continue
+		var node_nm := mi.name.to_lower()
+		var is_protected := ("terrain" in node_nm or "ground" in node_nm or "water" in node_nm or "reservoir" in node_nm)
+		var hid_bridge_surface := false
 		for s in range(mi.mesh.get_surface_count()):
 			var mat := mi.mesh.surface_get_material(s)
-			if mat != null and mat.resource_name.begins_with("Laurelhurst_Pond_Water"):
+			if mat == null:
+				continue
+			var rname := mat.resource_name
+			var rlow := rname.to_lower()
+			if rname.begins_with("Laurelhurst_Pond_Water"):
 				mi.set_surface_override_material(s, blank)
+			elif (
+				rname.begins_with("Laurelhurst_Bridge")
+				or ("laurelhurst" in rlow and ("bridge" in rlow or "footbridge" in rlow))
+			):
+				mi.set_surface_override_material(s, blank)
+				hid_bridge_surface = true
+				legacy_bridge_hidden_count += 1
+		if (
+			not hid_bridge_surface
+			and not is_protected
+			and "laurelhurst" in node_nm
+			and ("bridge" in node_nm or "footbridge" in node_nm)
+		):
+			mi.visible = false
+			legacy_bridge_hidden_count += 1
+
+
+# ---------------------------------------------------------------------------------------
+# 2B. PACIFIC NW LAURELHURST PARK CURVED TIMBER-AND-STONE ARCH FOOTBRIDGE
+# ---------------------------------------------------------------------------------------
+func _bridge_arch_y(u: float, y_start: float, y_end: float, arch_rise: float) -> float:
+	return lerpf(y_start, y_end, u) + 4.0 * arch_rise * u * (1.0 - u)
+
+
+func _bridge_arch_slope(u: float, y_start: float, y_end: float, arch_rise: float, span_len: float) -> float:
+	return ((y_end - y_start) + 4.0 * arch_rise * (1.0 - 2.0 * u)) / maxf(span_len, 0.1)
+
+
+func _add_st_box(
+	st: SurfaceTool,
+	center: Vector3,
+	size: Vector3,
+	rot_basis: Basis,
+	col: Color
+) -> void:
+	var hx := size.x * 0.5
+	var hy := size.y * 0.5
+	var hz := size.z * 0.5
+	var faces := [
+		[Vector3.UP,      [Vector3(-hx, hy, -hz), Vector3(hx, hy, -hz), Vector3(hx, hy, hz), Vector3(-hx, hy, hz)]],
+		[Vector3.DOWN,    [Vector3(-hx, -hy, hz), Vector3(hx, -hy, hz), Vector3(hx, -hy, -hz), Vector3(-hx, -hy, -hz)]],
+		[Vector3.RIGHT,   [Vector3(hx, -hy, -hz), Vector3(hx, -hy, hz), Vector3(hx, hy, hz), Vector3(hx, hy, -hz)]],
+		[Vector3.LEFT,    [Vector3(-hx, -hy, hz), Vector3(-hx, -hy, -hz), Vector3(-hx, hy, -hz), Vector3(-hx, hy, hz)]],
+		[Vector3.BACK,    [Vector3(-hx, -hy, hz), Vector3(-hx, hy, hz), Vector3(hx, hy, hz), Vector3(hx, -hy, hz)]],
+		[Vector3.FORWARD, [Vector3(hx, -hy, -hz), Vector3(hx, hy, -hz), Vector3(-hx, hy, -hz), Vector3(-hx, -hy, -hz)]],
+	]
+	for f in faces:
+		var n: Vector3 = (rot_basis * (f[0] as Vector3)).normalized()
+		var pts: Array = f[1]
+		var w0 := center + rot_basis * (pts[0] as Vector3)
+		var w1 := center + rot_basis * (pts[1] as Vector3)
+		var w2 := center + rot_basis * (pts[2] as Vector3)
+		var w3 := center + rot_basis * (pts[3] as Vector3)
+		for tri in [w0, w1, w2, w0, w2, w3]:
+			st.set_normal(n)
+			st.set_color(col)
+			st.add_vertex(tri)
+
+
+func _add_st_tapered_prism(
+	st: SurfaceTool,
+	base_center: Vector3,
+	bot_w: float, bot_d: float,
+	top_w: float, top_d: float,
+	height_m: float,
+	col_bot: Color,
+	col_top: Color
+) -> void:
+	var bhw := bot_w * 0.5; var bhd := bot_d * 0.5
+	var thw := top_w * 0.5; var thd := top_d * 0.5
+	var b0 := base_center + Vector3(-bhw, 0.0, -bhd)
+	var b1 := base_center + Vector3(bhw, 0.0, -bhd)
+	var b2 := base_center + Vector3(bhw, 0.0, bhd)
+	var b3 := base_center + Vector3(-bhw, 0.0, bhd)
+	var t0 := base_center + Vector3(-thw, height_m, -thd)
+	var t1 := base_center + Vector3(thw, height_m, -thd)
+	var t2 := base_center + Vector3(thw, height_m, thd)
+	var t3 := base_center + Vector3(-thw, height_m, thd)
+	var quads := [
+		[b0, b1, t1, t0, col_bot, col_top],
+		[b1, b2, t2, t1, col_bot, col_top],
+		[b2, b3, t3, t2, col_bot, col_top],
+		[b3, b0, t0, t3, col_bot, col_top],
+		[t0, t1, t2, t3, col_top, col_top],
+	]
+	for q in quads:
+		var p0: Vector3 = q[0]; var p1: Vector3 = q[1]; var p2: Vector3 = q[2]; var p3: Vector3 = q[3]
+		var c_lo: Color = q[4]; var c_hi: Color = q[5]
+		var n := (p2 - p0).cross(p1 - p0).normalized()
+		if n.length_squared() < 0.001:
+			n = Vector3.UP
+		for tri in [[p0, c_lo], [p1, c_lo], [p2, c_hi], [p0, c_lo], [p2, c_hi], [p3, c_hi]]:
+			st.set_normal(n)
+			st.set_color(tri[1])
+			st.add_vertex(tri[0])
+
+
+func _build_arch_footbridge(data: Dictionary) -> void:
+	## Authentic Pacific Northwest Laurelhurst Park Curved Timber-and-Stone Arch Footbridge
+	## spanning cleanly across Firwood Lake's western narrows onto the duck island:
+	##   - Columbia River basalt battered stone abutments & curved arch haunches seated into the pond bed
+	##   - Weathered Douglas fir curved arch stringers, individual deck planks & vertical timber railings
+	##   - Subtle forged-iron cap bolts & 4 warm glowing cast-iron corner post lanterns (zero new lights!)
+	##   - Solid Layer-2/5 walkable curved ramp collider + side guardrails so firefighters cross smoothly
+	if pond_center == Vector3.ZERO and not data.has("pond_center"):
+		return
+	var start_xz := Vector2(-254.6, -1200.4)   # Solid west park shoreline bank
+	var end_xz := Vector2(-240.2, -1192.4)     # Solid Firwood Lake duck island landing
+	var span_vec := end_xz - start_xz
+	var span_len := span_vec.length()          # ~16.47 m
+	var half_len := span_len * 0.5
+	var deck_w := 2.60
+	var half_w := deck_w * 0.5
+	var arch_rise := 1.35                      # ~1.7 m clearance over water at midspan; max grade ~18 deg
+
+	var water_y := pond_center.y
+	var y_start_world := maxf(world_data.sample_height(start_xz.x, start_xz.y) if world_data else water_y + 0.36, water_y + 0.22)
+	var y_end_world := maxf(world_data.sample_height(end_xz.x, end_xz.y) if world_data else water_y + 0.18, water_y + 0.14)
+	var y0 := y_start_world - water_y          # Local Y relative to water surface
+	var y1 := y_end_world - water_y
+	var bed_y := -1.85                         # Seated 1.85 m into the pond bed below water surface
+
+	# Bridge local frame: +Z along span (west shore -> duck island), +X across width, +Y up
+	var fwd := Vector3(span_vec.x, 0.0, span_vec.y).normalized()
+	var right := Vector3.UP.cross(fwd).normalized()
+	var bridge_basis := Basis(right, Vector3.UP, fwd)
+	bridge_center = Vector3((start_xz.x + end_xz.x) * 0.5, water_y, (start_xz.y + end_xz.y) * 0.5)
+
+	bridge_root = Node3D.new()
+	bridge_root.name = "Laurelhurst_Arch_Footbridge"
+	bridge_root.transform = Transform3D(bridge_basis, bridge_center)
+	add_child(bridge_root)
+
+	var st_stone := SurfaceTool.new(); st_stone.begin(Mesh.PRIMITIVE_TRIANGLES)
+	var st_timber := SurfaceTool.new(); st_timber.begin(Mesh.PRIMITIVE_TRIANGLES)
+	var st_iron := SurfaceTool.new(); st_iron.begin(Mesh.PRIMITIVE_TRIANGLES)
+	var st_glass := SurfaceTool.new(); st_glass.begin(Mesh.PRIMITIVE_TRIANGLES)
+
+	# 1. STONE-FACED BASALT ABUTMENTS, GRANITE COPING, WING WALLS & ARCH HAUNCHES
+	var col_moss_base := Color(0.24, 0.27, 0.22)
+	var col_basalt := Color(0.37, 0.36, 0.34)
+	var col_granite := Color(0.50, 0.49, 0.46)
+	for end_i in range(2):
+		var sgn := -1.0 if end_i == 0 else 1.0
+		var z_abut := sgn * (half_len - 0.55)
+		var end_y := y0 if end_i == 0 else y1
+		var pier_h := (end_y - 0.10) - bed_y
+		# Main battered masonry abutment seated deeply into the pond bed
+		_add_st_tapered_prism(st_stone, Vector3(0.0, bed_y, z_abut), deck_w + 1.50, 2.75, deck_w + 0.78, 1.95, pier_h, col_moss_base, col_basalt)
+		# Bevelled granite cap coping stone
+		_add_st_box(st_stone, Vector3(0.0, end_y - 0.04, z_abut), Vector3(deck_w + 0.96, 0.16, 2.15), Basis.IDENTITY, col_granite)
+		# Flared entry stone wing-walls & approach curb apron
+		for sx: float in [-1.0, 1.0]:
+			var wing_z := z_abut + sgn * 1.45
+			var wing_x := sx * (half_w + 0.46)
+			_add_st_tapered_prism(st_stone, Vector3(wing_x, bed_y + 0.4, wing_z), 0.68, 1.90, 0.44, 1.60, (end_y + 0.56) - (bed_y + 0.4), col_moss_base, col_basalt)
+			_add_st_box(st_stone, Vector3(wing_x, end_y + 0.60, wing_z), Vector3(0.52, 0.10, 1.72), Basis.IDENTITY, col_granite)
+		# Stone approach threshold slab blending smoothly into the park path / island earth
+		var app_z := z_abut + sgn * 1.55
+		var app_pitch := sgn * 0.11
+		_add_st_box(st_stone, Vector3(0.0, end_y - 0.12, app_z), Vector3(deck_w + 0.16, 0.24, 1.70), Basis(Vector3.RIGHT, app_pitch), col_basalt.lerp(col_granite, 0.4))
+		# Stone arch spandrel haunches springing into the water beneath the timber arch
+		for hi in range(3):
+			var frac := 0.06 + float(hi) * 0.055
+			var u_h := frac if end_i == 0 else (1.0 - frac)
+			var zh := (u_h - 0.5) * span_len
+			var arch_y := _bridge_arch_y(u_h, y0, y1, arch_rise) - 0.34
+			var col_h := maxf(arch_y - (bed_y + 0.25), 0.45)
+			for sx: float in [-1.0, 1.0]:
+				_add_st_tapered_prism(st_stone, Vector3(sx * 1.08, bed_y + 0.25, zh), 0.54, 0.96, 0.38, 0.78, col_h, col_moss_base, col_basalt)
+
+	# 2. WEATHERED DOUGLAS FIR CURVED ARCH STRINGERS & CROSS-BEAMS
+	var col_fir_beam := Color(0.30, 0.21, 0.14)
+	var col_fir_rail := Color(0.37, 0.26, 0.17)
+	var col_iron := Color(0.11, 0.12, 0.13)
+	var seg_n := 16
+	for i in range(seg_n):
+		var u_a := float(i) / float(seg_n)
+		var u_b := float(i + 1) / float(seg_n)
+		var u_m := (u_a + u_b) * 0.5
+		var ya := _bridge_arch_y(u_a, y0, y1, arch_rise)
+		var yb := _bridge_arch_y(u_b, y0, y1, arch_rise)
+		var za := (u_a - 0.5) * span_len
+		var zb := (u_b - 0.5) * span_len
+		var zm := (za + zb) * 0.5
+		var ym := (ya + yb) * 0.5
+		var chord := Vector2(zb - za, yb - ya).length() + 0.06
+		var pitch := -atan2(yb - ya, zb - za)
+		var rb := Basis(Vector3.RIGHT, pitch)
+		# Outer heavy laminated Douglas fir arch beams + center spine stringer
+		for bx: float in [-1.06, 0.0, 1.06]:
+			var bw := 0.22 if absf(bx) > 0.5 else 0.16
+			var bh := 0.34 if absf(bx) > 0.5 else 0.24
+			_add_st_box(st_timber, Vector3(bx, ym - 0.20, zm), Vector3(bw, bh, chord), rb, col_fir_beam)
+		# Transverse cross-tie beam & forged iron tie bolts every 2 segments
+		if i % 2 == 1:
+			_add_st_box(st_timber, Vector3(0.0, ym - 0.24, zm), Vector3(deck_w + 0.18, 0.14, 0.14), Basis.IDENTITY, col_fir_beam * 0.92)
+			for sx: float in [-1.0, 1.0]:
+				_add_st_box(st_iron, Vector3(sx * 1.22, ym - 0.20, zm), Vector3(0.07, 0.18, 0.09), Basis.IDENTITY, col_iron)
+		# Continuous curved top handrail & lower rail on both sides
+		for sx: float in [-1.0, 1.0]:
+			var rx := sx * (half_w + 0.03)
+			_add_st_box(st_timber, Vector3(rx, ym + 1.03, zm), Vector3(0.14, 0.07, chord + 0.02), rb, col_fir_rail * 1.06)
+			_add_st_box(st_timber, Vector3(rx, ym + 0.22, zm), Vector3(0.08, 0.06, chord + 0.02), rb, col_fir_rail * 0.94)
+			# Side timber toe-curb along deck edges
+			_add_st_box(st_timber, Vector3(sx * (half_w - 0.04), ym + 0.07, zm), Vector3(0.10, 0.09, chord + 0.02), rb, col_fir_beam * 1.05)
+
+	# 3. INDIVIDUAL WEATHERED DOUGLAS FIR DECK PLANKS (46 planks following arch curvature)
+	var plank_n := 46
+	var plank_step := span_len / float(plank_n)
+	for i in range(plank_n):
+		var u := (float(i) + 0.5) / float(plank_n)
+		var zp := (u - 0.5) * span_len
+		var yp := _bridge_arch_y(u, y0, y1, arch_rise)
+		var slope := _bridge_arch_slope(u, y0, y1, arch_rise, span_len)
+		var rb := Basis(Vector3.RIGHT, -atan(slope))
+		var shade := 0.86 + 0.22 * fposmod(sin(float(i) * 12.9898) * 43758.5453, 1.0)
+		var pcol := Color(0.41 * shade, 0.31 * shade, 0.22 * shade)
+		_add_st_box(st_timber, Vector3(0.0, yp, zp), Vector3(deck_w + 0.14, 0.075, plank_step * 0.88), rb, pcol)
+
+	# 4. TIMBER NEWEL POSTS, VERTICAL BALUSTERS, FORGED IRON CAP BOLTS & 4 CORNER POST LANTERNS
+	var post_n := 8
+	for i in range(post_n + 1):
+		var u := float(i) / float(post_n)
+		var zp := (u - 0.5) * span_len
+		var yp := _bridge_arch_y(u, y0, y1, arch_rise)
+		var is_corner := (i == 0 or i == post_n)
+		var post_w := 0.22 if is_corner else 0.13
+		var post_h := 1.30 if is_corner else 1.12
+		for sx: float in [-1.0, 1.0]:
+			var px := sx * (half_w + 0.03)
+			_add_st_box(st_timber, Vector3(px, yp + post_h * 0.5 - 0.04, zp), Vector3(post_w, post_h, post_w), Basis.IDENTITY, col_fir_rail)
+			# Forged-iron base bracket & cap bolt on every post
+			_add_st_box(st_iron, Vector3(px, yp + 0.06, zp), Vector3(post_w + 0.03, 0.09, post_w + 0.03), Basis.IDENTITY, col_iron)
+			if not is_corner:
+				_add_st_box(st_iron, Vector3(px, yp + post_h - 0.02, zp), Vector3(post_w + 0.03, 0.035, post_w + 0.03), Basis.IDENTITY, col_iron)
+				_add_st_box(st_iron, Vector3(px, yp + post_h + 0.015, zp), Vector3(0.045, 0.035, 0.045), Basis.IDENTITY, col_iron)
+			else:
+				# Cast-iron bridge post lantern mounted atop each of the 4 corner newel posts
+				var ly := yp + post_h - 0.04
+				_add_st_box(st_iron, Vector3(px, ly + 0.04, zp), Vector3(0.26, 0.08, 0.26), Basis.IDENTITY, col_iron)
+				_add_st_box(st_iron, Vector3(px, ly + 0.12, zp), Vector3(0.18, 0.08, 0.18), Basis.IDENTITY, col_iron)
+				# 4 lantern corner mullions
+				for mx: float in [-0.085, 0.085]:
+					for mz: float in [-0.085, 0.085]:
+						_add_st_box(st_iron, Vector3(px + mx, ly + 0.29, zp + mz), Vector3(0.022, 0.28, 0.022), Basis.IDENTITY, col_iron)
+				# Flared pagoda hood & finial
+				_add_st_tapered_prism(st_iron, Vector3(px, ly + 0.43, zp), 0.30, 0.30, 0.12, 0.12, 0.12, col_iron, col_iron)
+				_add_st_box(st_iron, Vector3(px, ly + 0.58, zp), Vector3(0.045, 0.07, 0.045), Basis.IDENTITY, col_iron)
+				# Warm frosted amber lantern glass core
+				_add_st_box(st_glass, Vector3(px, ly + 0.29, zp), Vector3(0.145, 0.24, 0.145), Basis.IDENTITY, Color(1.0, 0.88, 0.66))
+				# Register world lantern position into existing ZERO-shadow lamp pool!
+				var world_lantern := bridge_center + bridge_basis * Vector3(px, ly + 0.29, zp)
+				_lamp_positions.append(world_lantern)
+				bridge_lantern_count += 1
+
+	# Vertical timber balusters along both curved railings (28 per side)
+	var bal_n := 28
+	for i in range(bal_n):
+		var u := (float(i) + 0.5) / float(bal_n)
+		var zb := (u - 0.5) * span_len
+		var yb := _bridge_arch_y(u, y0, y1, arch_rise)
+		for sx: float in [-1.0, 1.0]:
+			var bx := sx * (half_w + 0.03)
+			_add_st_box(st_timber, Vector3(bx, yb + 0.62, zb), Vector3(0.045, 0.78, 0.045), Basis.IDENTITY, col_fir_rail * 0.96)
+
+	# 5. CREATE 4 LEAN MESH INSTANCES (Layer 1, culled cleanly at CULL_M = 380m!)
+	var mat_stone := StandardMaterial3D.new()
+	mat_stone.vertex_color_use_as_albedo = true
+	mat_stone.roughness = 0.88
+	mat_stone.metallic = 0.02
+
+	var mat_timber := StandardMaterial3D.new()
+	mat_timber.vertex_color_use_as_albedo = true
+	mat_timber.roughness = 0.84
+	mat_timber.metallic = 0.02
+
+	var mat_iron := StandardMaterial3D.new()
+	mat_iron.albedo_color = col_iron
+	mat_iron.metallic = 0.82
+	mat_iron.roughness = 0.36
+
+	var mat_glass := StandardMaterial3D.new()
+	mat_glass.albedo_color = Color(1.0, 0.90, 0.72)
+	mat_glass.roughness = 0.22
+	mat_glass.emission_enabled = true
+	mat_glass.emission = Color(1.0, 0.72, 0.36)
+	mat_glass.emission_energy_multiplier = 0.08
+	_globe_mats.append(mat_glass)
+
+	var parts := [
+		["Laurelhurst_Bridge_Stonework", st_stone.commit(), mat_stone, true],
+		["Laurelhurst_Bridge_Timber", st_timber.commit(), mat_timber, true],
+		["Laurelhurst_Bridge_Ironwork", st_iron.commit(), mat_iron, false],
+		["Laurelhurst_Bridge_LanternGlass", st_glass.commit(), mat_glass, false],
+	]
+	for p in parts:
+		var mi := MeshInstance3D.new()
+		mi.name = String(p[0])
+		mi.mesh = p[1] as Mesh
+		mi.material_override = p[2] as Material
+		_configure_culling(mi, bool(p[3]))
+		bridge_root.add_child(mi)
+
+	# 6. SOLID WALKABLE RAMP COLLIDER (Layer 2 | Layer 5) + SIDE GUARDRAILS
+	var body := StaticBody3D.new()
+	body.name = "Laurelhurst_Bridge_Collider"
+	body.collision_layer = BRIDGE_COLLISION_LAYER
+	body.collision_mask = 0
+	bridge_root.add_child(body)
+
+	var col_segs := 10
+	for i in range(col_segs):
+		var ua := float(i) / float(col_segs)
+		var ub := float(i + 1) / float(col_segs)
+		var za := (ua - 0.5) * span_len
+		var zb := (ub - 0.5) * span_len
+		var ya := _bridge_arch_y(ua, y0, y1, arch_rise)
+		var yb := _bridge_arch_y(ub, y0, y1, arch_rise)
+		var seg_len := Vector2(zb - za, yb - ya).length() + 0.14
+		var pitch := -atan2(yb - ya, zb - za)
+		var cs := CollisionShape3D.new()
+		var box := BoxShape3D.new()
+		box.size = Vector3(deck_w + 0.12, 0.24, seg_len)
+		cs.shape = box
+		cs.transform = Transform3D(Basis(Vector3.RIGHT, pitch), Vector3(0.0, (ya + yb) * 0.5 - 0.08, (za + zb) * 0.5))
+		body.add_child(cs)
+
+	# Smooth approach ramps onto west shore & duck island
+	for end_i in range(2):
+		var sgn := -1.0 if end_i == 0 else 1.0
+		var ey := y0 if end_i == 0 else y1
+		var cs_app := CollisionShape3D.new()
+		var b_app := BoxShape3D.new()
+		b_app.size = Vector3(deck_w + 0.16, 0.24, 1.85)
+		cs_app.shape = b_app
+		cs_app.transform = Transform3D(
+			Basis(Vector3.RIGHT, sgn * 0.11),
+			Vector3(0.0, ey - 0.12, sgn * (half_len + 0.90))
+		)
+		body.add_child(cs_app)
+
+	# Left & right railing guard colliders so firefighters never slip off the curved bridge
+	var rail_segs := 6
+	for i in range(rail_segs):
+		var ua := float(i) / float(rail_segs)
+		var ub := float(i + 1) / float(rail_segs)
+		var za := (ua - 0.5) * span_len
+		var zb := (ub - 0.5) * span_len
+		var ya := _bridge_arch_y(ua, y0, y1, arch_rise)
+		var yb := _bridge_arch_y(ub, y0, y1, arch_rise)
+		var seg_len := Vector2(zb - za, yb - ya).length() + 0.08
+		var pitch := -atan2(yb - ya, zb - za)
+		for sx: float in [-1.0, 1.0]:
+			var cs_r := CollisionShape3D.new()
+			var b_r := BoxShape3D.new()
+			b_r.size = Vector3(0.18, 1.06, seg_len)
+			cs_r.shape = b_r
+			cs_r.transform = Transform3D(
+				Basis(Vector3.RIGHT, pitch),
+				Vector3(sx * (half_w + 0.06), (ya + yb) * 0.5 + 0.54, (za + zb) * 0.5)
+			)
+			body.add_child(cs_r)
+
+	bridge_built = true
+	layer_counts["arch_footbridge"] = 1
+	layer_counts["bridge_lanterns"] = bridge_lantern_count
 
 
 # ---------------------------------------------------------------------------------------
@@ -431,34 +820,94 @@ func _update_lamps(cam_pos: Vector3) -> void:
 
 
 func _build_pond_mist(data: Dictionary) -> void:
-	# Emit only from points over open water, never over the banks
+	# Emit wide, flat horizontal mist ribbons over open water (never rotated into vertical columns!)
 	var src: Array = (data.get("pond_mesh", {}) as Dictionary).get("verts", [])
 	var pts := PackedVector3Array()
 	for v: Array in src:
 		if float(v[2]) > 2.5:
-			pts.append(Vector3(float(v[0]) - pond_center.x, _rng.randf_range(0.25, 0.8), float(v[1]) - pond_center.z))
+			pts.append(Vector3(float(v[0]) - pond_center.x, _rng.randf_range(0.20, 0.65), float(v[1]) - pond_center.z))
 	if pts.is_empty():
 		return
 	var pm := ParticleProcessMaterial.new()
 	_set_emission_points(pm, ImageTexture.create_from_image(_points_image(pts)), pts.size())
-	pm.direction = Vector3(1.0, 0.05, 0.3)
+	pm.direction = Vector3(1.0, 0.02, 0.3)
 	pm.spread = 180.0
-	pm.flatness = 0.9
+	pm.flatness = 0.96
 	pm.initial_velocity_min = 0.04
-	pm.initial_velocity_max = 0.16
+	pm.initial_velocity_max = 0.14
 	pm.gravity = Vector3.ZERO
-	pm.scale_min = 0.75
-	pm.scale_max = 1.5
-	pm.angle_min = -180.0
-	pm.angle_max = 180.0
-	pm.color_ramp = _fade_ramp(0.30, 0.65)
-	_pond_mist_mat = _puff_material(Color(0.8, 0.86, 0.9, 0.10), 1.6, 3.0, 9.0)
-	_pond_mist = _emitter("Pond_Mist", 90, 16.0, pm, _quad(Vector2(9.0, 3.2), _pond_mist_mat),
-		AABB(Vector3(-pond_rx - 8.0, -3.0, -pond_rz - 8.0), Vector3(pond_rx * 2.0 + 16.0, 8.0, pond_rz * 2.0 + 16.0)))
+	pm.scale_min = 0.85
+	pm.scale_max = 1.55
+	pm.angle_min = -4.0
+	pm.angle_max = 4.0
+	pm.color_ramp = _fade_ramp(0.32, 0.68)
+	_pond_mist_mat = _puff_material(Color(0.82, 0.87, 0.92, 0.055), 2.4, 3.5, 11.0)
+	_pond_mist = _emitter("Pond_Mist", 76, 18.0, pm, _quad(Vector2(16.0, 2.0), _pond_mist_mat),
+		AABB(Vector3(-pond_rx - 10.0, -3.0, -pond_rz - 10.0), Vector3(pond_rx * 2.0 + 20.0, 8.0, pond_rz * 2.0 + 20.0)))
 	_pond_mist.position = pond_center
 	_pond_mist.preprocess = 12.0
 	_pond_mist.visibility_range_end = CULL_M
 	add_child(_pond_mist)
+
+
+func _build_water_mist_layer(data: Dictionary) -> void:
+	## Whisper-soft wide horizontal Firwood Lake Morning/Dusk Mist Ribbons hugging 0.15–0.65 m above
+	## open water & drifting around the arch footbridge piers (Layer 4, culled at 240 m, ~0.055 opacity).
+	var src: Array = (data.get("pond_mesh", {}) as Dictionary).get("verts", [])
+	var pts := PackedVector3Array()
+	for v: Array in src:
+		if float(v[2]) > 1.8:
+			pts.append(Vector3(float(v[0]) - pond_center.x, _rng.randf_range(0.15, 0.65), float(v[1]) - pond_center.z))
+	# Seed additional low-hugging mist ribbons directly around the arch footbridge piers & narrows!
+	if bridge_center != Vector3.ZERO:
+		var bc_local := bridge_center - pond_center
+		for i in range(18):
+			var ang := float(i) * (TAU / 18.0) + _rng.randf_range(-0.18, 0.18)
+			var rad := _rng.randf_range(2.2, 11.5)
+			pts.append(Vector3(
+				bc_local.x + cos(ang) * rad,
+				_rng.randf_range(0.15, 0.62),
+				bc_local.z + sin(ang) * rad
+			))
+	if pts.is_empty():
+		return
+	_water_mist_pm = ParticleProcessMaterial.new()
+	_set_emission_points(_water_mist_pm, ImageTexture.create_from_image(_points_image(pts)), pts.size())
+	_water_mist_pm.direction = Vector3(0.85, 0.01, 0.25).normalized()
+	_water_mist_pm.spread = 48.0
+	_water_mist_pm.flatness = 0.98
+	_water_mist_pm.initial_velocity_min = 0.03
+	_water_mist_pm.initial_velocity_max = 0.11
+	_water_mist_pm.gravity = Vector3.ZERO
+	_water_mist_pm.turbulence_enabled = true
+	_water_mist_pm.turbulence_noise_strength = 0.20
+	_water_mist_pm.turbulence_noise_scale = 5.0
+	_water_mist_pm.turbulence_influence_min = 0.015
+	_water_mist_pm.turbulence_influence_max = 0.045
+	_water_mist_pm.scale_min = 0.90
+	_water_mist_pm.scale_max = 1.55
+	# Keep ribbons strictly horizontal (never spinning vertical into isolated puff columns!)
+	_water_mist_pm.angle_min = -3.5
+	_water_mist_pm.angle_max = 3.5
+	_water_mist_pm.angular_velocity_min = -0.35
+	_water_mist_pm.angular_velocity_max = 0.35
+	_water_mist_pm.color_ramp = _fade_ramp(0.32, 0.68)
+
+	_water_mist_mat = _puff_material(Color(0.86, 0.91, 0.95, 0.055), 2.6, 4.0, 12.0)
+	_water_mist = _emitter(
+		"Firwood_Lake_Water_Mist",
+		60,
+		20.0,
+		_water_mist_pm,
+		_quad(Vector2(22.0, 1.75), _water_mist_mat),
+		AABB(Vector3(-pond_rx - 12.0, -2.0, -pond_rz - 12.0), Vector3(pond_rx * 2.0 + 24.0, 6.0, pond_rz * 2.0 + 24.0))
+	)
+	_water_mist.position = pond_center
+	_water_mist.preprocess = 12.0
+	_water_mist.visibility_range_end = WATER_MIST_CULL_M
+	_water_mist.visibility_range_end_margin = 24.0
+	add_child(_water_mist)
+	layer_counts["water_mist"] = 60
 
 
 # ---------------------------------------------------------------------------------------
@@ -868,7 +1317,25 @@ func _slow_update(cam_pos: Vector3) -> void:
 			var dawn := clampf(1.0 - absf(t - 6.8) / 2.4, 0.0, 1.0)
 			var thick := clampf(maxf(maxf(dawn, night * 0.65), maxf(rain * 0.7, weather_ctrl.cloud_cover * 0.45)), 0.18, 1.0)
 			_pond_mist.amount_ratio = lerpf(0.45, 1.0, thick)
-			_tint(_pond_mist_mat, amb, glow, 0.15 * thick)
+			_tint(_pond_mist_mat, amb, glow, 0.062 * thick)
+
+	if _water_mist != null:
+		var t_wm := weather_ctrl.time_of_day
+		var morning_f := clampf(1.0 - absf(t_wm - 6.6) / 3.0, 0.0, 1.0)
+		var dusk_f := clampf(1.0 - absf(t_wm - 19.4) / 2.4, 0.0, 1.0)
+		var rain_mist_f := rain if raining else 0.0
+		var wm_strength := clampf(maxf(maxf(morning_f, dusk_f), rain_mist_f * 0.90), 0.0, 1.0)
+		var in_wm_range := cam_pos.distance_to(pond_center) < WATER_MIST_CULL_M + 25.0
+		water_mist_active = in_wm_range and wm_strength > 0.08
+		_set_emitting(_water_mist, water_mist_active)
+		if water_mist_active:
+			_water_mist.amount_ratio = lerpf(0.42, 1.0, wm_strength)
+			if _water_mist_pm != null:
+				_water_mist_pm.direction = Vector3(wind.x, 0.01, wind.y).normalized()
+				_water_mist_pm.initial_velocity_max = clampf(0.08 + wind_mps * 0.032, 0.08, 0.26)
+			var warm_twilight := Color(0.96, 0.86, 0.78)
+			var mist_col := amb.lerp(warm_twilight, clampf(maxf(morning_f, dusk_f) * 0.42, 0.0, 0.45))
+			_tint(_water_mist_mat, mist_col, glow, lerpf(0.032, 0.062, wm_strength))
 
 	# Rain mist & splashes around the camera
 	_set_emitting(_rain_mist, raining)

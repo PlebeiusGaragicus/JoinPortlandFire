@@ -40,6 +40,12 @@ const EYE_CROUCH := 1.07
 const CAPSULE_STAND := 1.72
 const CAPSULE_CROUCH := 1.12
 const SHOULDER_OFFSET := Vector3(0.52, 0.18, 0.0)
+const SHOULDER_X_WALK := 0.52           ## Default right-shoulder offset -> firefighter sits ~38-42% from left edge
+const SHOULDER_X_SPRINT := 0.46         ## Subtle pull-in during sprint for balanced high-speed framing
+const SHOULDER_X_AIM := 0.64            ## Tight over-the-shoulder tactical aim / hoseline spray view
+const SHOULDER_Y_WALK := 0.18
+const SHOULDER_Y_SPRINT := 0.16
+const SHOULDER_Y_AIM := 0.14
 const ARM_WALK := 3.15
 const ARM_SPRINT := 3.55
 const ARM_AIM := 2.15
@@ -66,9 +72,11 @@ const PROP_LAYERS := 16 | 32            ## Physics layers 5 and 6: loose, liftab
 const TOOL_MASK := 1 | 2 | 4 | 16 | 32
 const HOSELINE := "hoseline"
 const CARRY_PROP := "carry_prop"
-const SWING_TOOLS := ["fire_axe", "flathead_axe", "halligan", "pike_pole"]
-const TOOL_REACH := {"fire_axe": 1.75, "flathead_axe": 1.75, "halligan": 1.55, "pike_pole": 2.60}
-const TOOL_NAMES := {"fire_axe": "PICKHEAD AXE", "halligan": "HALLIGAN BAR", "pike_pole": "6-FT PIKE POLE", "hoseline": "1-3/4\" HOSELINE", "flathead_axe": "FLATHEAD AXE"}
+const SWING_TOOLS := ["fire_axe", "flathead_axe", "halligan", "pike_pole", "ny_hook", "vent_saw"]
+const TOOL_REACH := {"fire_axe": 1.75, "flathead_axe": 1.75, "halligan": 1.55, "pike_pole": 2.60, "ny_hook": 2.60, "vent_saw": 2.20}
+const TOOL_NAMES := {"fire_axe": "PICKHEAD AXE", "halligan": "HALLIGAN BAR", "pike_pole": "6-FT PIKE POLE", "ny_hook": "6-FT NEW YORK HOOK", "hoseline": "1-3/4\" HOSELINE", "flathead_axe": "FLATHEAD AXE", "vent_saw": "STIHL VENT CHAINSAW"}
+const NY_HOOK_GLB := "res://assets_v4/pfr_ny_roof_hook.glb"
+const VENT_SAW_GLB := "res://assets_v4/v11_vent_chainsaw.glb"
 const MAX_LIFT_KG := 60.0
 const PICKUP_RANGE := 1.9
 
@@ -76,6 +84,12 @@ var world_data: WorldData
 var audio_mgr: SimAudioManager
 
 var is_active: bool = true
+var input_blocked: bool = false:
+	set(v):
+		if v == input_blocked:
+			return
+		input_blocked = v
+		_sync_input_edges()
 var is_first_person: bool = false       ## Third person is the flagship mode
 var is_god_mode: bool = false
 var flashlight_on: bool = false
@@ -105,6 +119,7 @@ var interact_consumed: bool = false     ## Set true inside an interact_requested
 var last_impact: Dictionary = {}        ## Ray result of the latest tool strike; empty = hit nothing
 var last_dropped_visual: Node3D = null  ## Valid during tool_dropped only
 var require_mouse_capture: bool = true  ## Mouse buttons only act while the cursor is captured
+var camera_shoulder_side: float = 1.0   ## +1.0 right-shoulder (character left-of-center, default); -1.0 left-shoulder
 
 var body_mesh: Node3D                   ## The visible firefighter (same node as `character`)
 var character: CharacterRig
@@ -133,6 +148,9 @@ var _b_held: float = 0.0
 var _view_3p: float = 1.0               # 1 = third person, 0 = first person
 var _raise_frac: float = 1.0            # Progress along anchor -> raised pivot (1 = unobstructed)
 var _shoulder_len: float = SHOULDER_OFFSET.x
+var _shoulder_signed: float = SHOULDER_X_WALK
+var _shoulder_side_blend: float = 1.0
+var _synced_tool_id: String = ""
 var _boom_len: float = ARM_WALK         # Current camera distance behind the shoulder pivot
 var _side: Vector3 = SHOULDER_OFFSET
 var _arm_goal: float = ARM_WALK
@@ -255,6 +273,12 @@ func toggle_perspective() -> void:
 		cam_3p.current = true
 
 
+## Swaps over-the-shoulder side (+1.0 right-shoulder / character-left <-> -1.0 left-shoulder / character-right).
+func swap_camera_shoulder() -> float:
+	camera_shoulder_side = -1.0 if camera_shoulder_side >= 0.0 else 1.0
+	return camera_shoulder_side
+
+
 func set_god_mode(enabled: bool) -> void:
 	is_god_mode = enabled
 	collider.disabled = (not is_active) or is_god_mode
@@ -310,7 +334,7 @@ func get_active_camera() -> Camera3D:
 
 
 func handle_mouse_look(rel: Vector2) -> void:
-	if not is_active:
+	if not is_active or input_blocked:
 		return
 	var k := 0.62 if is_aiming else 1.0
 	look_yaw -= rel.x * 0.0025 * k
@@ -343,6 +367,27 @@ func get_aim_ray() -> Dictionary:
 	return {"origin": o, "dir": d, "point": hit.get("position", o + d * 120.0), "collider": hit.get("collider")}
 
 
+## Exact active-camera center ray for InteractionHighlighter (`origin`, `dir`, `cam_origin`, `start_offset`).
+func get_crosshair_ray() -> Dictionary:
+	var cam := get_active_camera()
+	if cam == null:
+		var fallback_o := global_position + Vector3.UP * _eye_y
+		var fallback_d := (-global_transform.basis.z).normalized()
+		return {"origin": fallback_o, "dir": fallback_d, "cam_origin": fallback_o, "start_offset": 0.0}
+	var cam_o := cam.global_position
+	var d := (-cam.global_transform.basis.z).normalized()
+	var start_off := 0.0
+	if not is_first_person and head_pivot != null:
+		# Start slightly ahead of the firefighter's back plane so close-up rig/door/tool aims never miss
+		start_off = maxf(0.0, (head_pivot.global_position - cam_o).dot(d) - 0.35)
+	return {
+		"origin": cam_o + d * start_off,
+		"dir": d,
+		"cam_origin": cam_o,
+		"start_offset": start_off,
+	}
+
+
 ## True when a HUD should draw a reticle in third person.
 func wants_crosshair() -> bool:
 	return is_active and (is_first_person or is_aiming or is_spraying_hose)
@@ -352,6 +397,32 @@ func wants_crosshair() -> bool:
 # TOOLS
 # =============================================================================
 
+static func _anim_tool_id(tool_id: String) -> String:
+	match tool_id:
+		"ny_hook":
+			return "pike_pole"
+		"vent_saw":
+			return "fire_axe"
+		_:
+			return tool_id
+
+
+func _load_ny_hook_visual() -> Node3D:
+	if ResourceLoader.exists(NY_HOOK_GLB):
+		var ps := load(NY_HOOK_GLB) as PackedScene
+		if ps:
+			return ps.instantiate() as Node3D
+	return null
+
+
+func _load_vent_saw_visual() -> Node3D:
+	if ResourceLoader.exists(VENT_SAW_GLB):
+		var ps := load(VENT_SAW_GLB) as PackedScene
+		if ps:
+			return ps.instantiate() as Node3D
+	return null
+
+
 ## Put a tool in hand. `visual` = null uses the character's built-in mesh for that id.
 func equip_tool(tool_id: String, display_name: String = "", visual: Node3D = null) -> void:
 	if carried_object:
@@ -360,11 +431,17 @@ func equip_tool(tool_id: String, display_name: String = "", visual: Node3D = nul
 	equipped_tool_id = tool_id
 	equipped_tool_name = display_name if display_name != "" else String(TOOL_NAMES.get(tool_id, tool_id.to_upper()))
 	is_spraying_hose = false
+	_synced_tool_id = tool_id
 	if tool_id == "":
 		equipped_tool_name = ""
 		_free_visual(character.clear_tool_visual())
 	else:
-		character.attach_tool_visual(tool_id, visual)
+		var use_vis := visual
+		if use_vis == null and tool_id == "ny_hook":
+			use_vis = _load_ny_hook_visual()
+		elif use_vis == null and tool_id == "vent_saw":
+			use_vis = _load_vent_saw_visual()
+		character.attach_tool_visual(_anim_tool_id(tool_id), use_vis)
 
 
 ## Empty the hands without dropping anything in the world (e.g. stowing on the rig). Caller owns the returned visual.
@@ -372,6 +449,7 @@ func unequip_tool() -> Node3D:
 	character.cancel_tool_action()
 	equipped_tool_id = ""
 	equipped_tool_name = ""
+	_synced_tool_id = ""
 	is_spraying_hose = false
 	return character.clear_tool_visual()
 
@@ -402,13 +480,14 @@ func _on_tool_hit_apex(tool_id: String) -> void:
 	if tool_id == CARRY_PROP:
 		_throw_carried_object()
 		return
-	var reach: float = TOOL_REACH.get(tool_id, 1.6)
+	var actual_tool_id := equipped_tool_id if (equipped_tool_id != "" and _anim_tool_id(equipped_tool_id) == tool_id) else tool_id
+	var reach: float = TOOL_REACH.get(actual_tool_id, 1.6)
 	var aim := get_aim_ray()
 	var aim_dir: Vector3 = aim["dir"]
 	var chest := global_position + Vector3.UP * (1.30 if not is_crouching else 0.85)
 	var hit := {}
 	var dir := aim_dir
-	if tool_id == "pike_pole":
+	if actual_tool_id == "pike_pole" or actual_tool_id == "ny_hook":
 		# Pulling ceiling: straight up over the lead hand first, then wherever the camera points
 		var base := chest + _body_forward() * 0.35
 		dir = Vector3.UP
@@ -427,7 +506,7 @@ func _on_tool_hit_apex(tool_id: String) -> void:
 	var at: Vector3 = hit.get("position", character.get_tool_tip())
 	if hit.get("collider") is RigidBody3D:
 		(hit["collider"] as RigidBody3D).apply_impulse(dir * 26.0, at - (hit["collider"] as RigidBody3D).global_position)
-	tool_impact.emit(at, dir, tool_id)
+	tool_impact.emit(at, dir, actual_tool_id)
 
 
 ## Ray first for an exact contact, then a thin swept sphere so near misses on edges still connect.
@@ -607,9 +686,33 @@ func _edge(id: String, now: bool) -> bool:
 	return now and not was
 
 
+## Syncs edge-detection caches to current hardware state so holding E/Space/LMB while closing a modal
+## can never fire a spurious interact, jump, or tool swing on the very next frame.
+func _sync_input_edges() -> void:
+	var captured := (not require_mouse_capture) or Input.mouse_mode == Input.MOUSE_MODE_CAPTURED
+	var lmb := Input.is_mouse_button_pressed(MOUSE_BUTTON_LEFT)
+	var armed := equipped_tool_id != "" or carried_object != null
+	var rt := Input.get_joy_axis(0, JOY_AXIS_TRIGGER_RIGHT) > 0.35
+	_keys_prev["primary"] = (lmb and captured) or (rt and armed)
+	_keys_prev["l3"] = Input.is_joy_button_pressed(0, JOY_BUTTON_LEFT_STICK)
+	_keys_prev["e"] = Input.is_key_pressed(KEY_E)
+	_keys_prev["q"] = Input.is_key_pressed(KEY_Q)
+	_keys_prev["c"] = Input.is_key_pressed(KEY_C)
+	_jump_was_pressed = Input.is_key_pressed(KEY_SPACE) or Input.is_joy_button_pressed(0, JOY_BUTTON_A)
+	_b_held = 0.0
+	_mouse_armed = false
+	_primary_down = false
+	is_aiming = false
+	is_spraying_hose = false
+	_sprinting = false
+
+
 var forced_hose_spray: bool = false
 
 func _read_actions(delta: float) -> void:
+	if input_blocked:
+		_sync_input_edges()
+		return
 	var captured := (not require_mouse_capture) or Input.mouse_mode == Input.MOUSE_MODE_CAPTURED
 	var lmb := Input.is_mouse_button_pressed(MOUSE_BUTTON_LEFT)
 	if not captured:
@@ -633,9 +736,9 @@ func _read_actions(delta: float) -> void:
 			if clicked:
 				character.trigger_tool_action(CARRY_PROP)
 		elif equipped_tool_id in SWING_TOOLS:
-			character.trigger_tool_action(equipped_tool_id)
+			character.trigger_tool_action(_anim_tool_id(equipped_tool_id))
 
-	var e := _edge("e", Input.is_key_pressed(KEY_E) or Input.is_joy_button_pressed(0, JOY_BUTTON_RIGHT_STICK))
+	var e := _edge("e", Input.is_key_pressed(KEY_E))
 	var q := _edge("q", Input.is_key_pressed(KEY_Q))
 	var c := _edge("c", Input.is_key_pressed(KEY_C))
 	# Gamepad B: tap = crouch, hold = drop
@@ -706,10 +809,11 @@ func _has_headroom() -> bool:
 func _process(delta: float) -> void:
 	if not is_active:
 		return
-	var rx := Input.get_joy_axis(0, JOY_AXIS_RIGHT_X)
-	var ry := Input.get_joy_axis(0, JOY_AXIS_RIGHT_Y)
-	if absf(rx) > 0.14 or absf(ry) > 0.14:
-		handle_mouse_look(Vector2(rx * 24.0, ry * 20.0) * delta * 60.0)
+	if not input_blocked:
+		var rx := Input.get_joy_axis(0, JOY_AXIS_RIGHT_X)
+		var ry := Input.get_joy_axis(0, JOY_AXIS_RIGHT_Y)
+		if absf(rx) > 0.14 or absf(ry) > 0.14:
+			handle_mouse_look(Vector2(rx * 24.0, ry * 20.0) * delta * 60.0)
 	rotation.y = look_yaw
 
 	# Render between physics ticks so the body and camera glide on high-refresh displays
@@ -732,7 +836,7 @@ func _process(delta: float) -> void:
 	character.head_yaw = wrapf(look_yaw - _body_yaw, -PI, PI)
 	character.is_spraying = is_spraying_hose
 	character.update_animation(delta, velocity.rotated(Vector3.UP, -_body_yaw), is_on_floor() and not _pole_sliding, is_crouching,
-		is_god_mode, _superman_frac, look_pitch, CARRY_PROP if carried_object else equipped_tool_id, is_aiming)
+		is_god_mode, _superman_frac, look_pitch, CARRY_PROP if carried_object else _anim_tool_id(equipped_tool_id), is_aiming)
 	_update_carried(delta)
 	_update_camera(delta, offset, hspd)
 	_update_body_visibility()
@@ -752,13 +856,20 @@ func _reset_interpolation() -> void:
 
 func _sync_tool_visual() -> void:
 	# equipped_tool_id may also be assigned directly by other systems
-	if equipped_tool_id == character.attached_tool_id:
+	var anim_id := _anim_tool_id(equipped_tool_id)
+	if equipped_tool_id == _synced_tool_id and anim_id == character.attached_tool_id:
 		return
+	_synced_tool_id = equipped_tool_id
 	if equipped_tool_id == "":
 		_free_visual(character.clear_tool_visual())
 		equipped_tool_name = ""
 	else:
-		character.attach_tool_visual(equipped_tool_id, null)
+		var use_vis: Node3D = null
+		if equipped_tool_id == "ny_hook":
+			use_vis = _load_ny_hook_visual()
+		elif equipped_tool_id == "vent_saw":
+			use_vis = _load_vent_saw_visual()
+		character.attach_tool_visual(anim_id, use_vis)
 		if equipped_tool_name == "":
 			equipped_tool_name = String(TOOL_NAMES.get(equipped_tool_id, equipped_tool_id.to_upper()))
 
@@ -811,24 +922,30 @@ func _update_camera(delta: float, offset: Vector3, hspd: float) -> void:
 	_cam_snap = false
 
 
-## Boom length, shoulder offset and lens for the current state. `snap` skips all easing.
+## Boom length, left-of-center over-the-shoulder offset and lens for the current state. `snap` skips all easing.
 func _update_framing(delta: float, hspd: float, snap: bool) -> void:
 	var v := _view_blend()
 	var focus := is_aiming or is_spraying_hose
 	var moving_fast := clampf((hspd - walk_speed) / maxf(0.1, sprint_speed - walk_speed), 0.0, 1.0) if _sprinting and not is_god_mode else 0.0
 	var len_goal := lerpf(ARM_WALK, ARM_SPRINT, moving_fast)
 	var fov_goal := lerpf(FOV_WALK, FOV_SPRINT, moving_fast)
-	_side = SHOULDER_OFFSET
+	_shoulder_side_blend = camera_shoulder_side if snap else lerpf(_shoulder_side_blend, camera_shoulder_side, 1.0 - exp(-10.0 * delta))
+	var side_x_mag := lerpf(SHOULDER_X_WALK, SHOULDER_X_SPRINT, moving_fast)
+	var side_y := lerpf(SHOULDER_Y_WALK, SHOULDER_Y_SPRINT, moving_fast)
 	if is_god_mode:
 		len_goal = lerpf(ARM_WALK + 0.4, ARM_FLY, _superman_frac)
 		fov_goal = lerpf(FOV_WALK, FOV_SPRINT + 2.0, _superman_frac)
-		_side = _side.lerp(Vector3(0.25, 0.45, 0.0), _superman_frac)
+		side_x_mag = lerpf(SHOULDER_X_WALK, 0.25, _superman_frac)
+		side_y = lerpf(SHOULDER_Y_WALK, 0.45, _superman_frac)
 	elif is_crouching:
 		len_goal -= 0.45
 	if focus:
 		len_goal = ARM_AIM
 		fov_goal = FOV_AIM
-		_side = SHOULDER_OFFSET
+		side_x_mag = SHOULDER_X_AIM
+		side_y = SHOULDER_Y_AIM
+	var side_goal := Vector3(side_x_mag * _shoulder_side_blend, side_y, 0.0)
+	_side = side_goal if snap else _side.lerp(side_goal, 1.0 - exp(-(10.0 if focus else 6.5) * delta))
 	_arm_goal = len_goal if snap else lerpf(_arm_goal, len_goal, 1.0 - exp(-(9.0 if focus else 5.0) * delta))
 	_fov = fov_goal if snap else lerpf(_fov, fov_goal, 1.0 - exp(-(10.0 if focus else 5.0) * delta))
 	cam_3p.fov = lerpf(FOV_1P, _fov, v)
@@ -866,9 +983,22 @@ func _solve_camera(delta: float, offset: Vector3, snap: bool) -> void:
 	lift_free /= maxf(lift.length(), 0.001)
 	_raise_frac = _ease_out(_raise_frac, clampf(lift_free, 0.0, 1.0), ease_k)
 	var raised := anchor + lift * _raise_frac
-	var side_free := _sweep_free(raised, cam_basis.x * _side.x * v, radius)
-	_shoulder_len = _ease_out(_shoulder_len, side_free, ease_k)
-	var pivot := raised + cam_basis.x * _shoulder_len
+	var want_x := _side.x * v
+	var side_sgn := 1.0 if want_x >= 0.0 else -1.0
+	var side_free := _sweep_free(raised, cam_basis.x * want_x, radius)
+	var safe_x := side_sgn * side_free
+	if snap or (safe_x * _shoulder_signed >= 0.0 and absf(safe_x) <= absf(_shoulder_signed)):
+		_shoulder_signed = safe_x
+	else:
+		var next_x := lerpf(_shoulder_signed, safe_x, ease_k)
+		if next_x * safe_x < 0.0:
+			var opp_free := _sweep_free(raised, cam_basis.x * next_x, radius)
+			next_x = (-side_sgn) * minf(absf(next_x), opp_free)
+		else:
+			next_x = side_sgn * minf(absf(next_x), side_free)
+		_shoulder_signed = next_x
+	_shoulder_len = absf(_shoulder_signed)
+	var pivot := raised + cam_basis.x * _shoulder_signed
 
 	# Stage 2: the boom
 	_boom_len = _ease_out(_boom_len, _boom_free(anchor, pivot, cam_basis, _arm_goal * v), ease_k)
@@ -988,12 +1118,14 @@ func _update_prompt() -> void:
 			context_prompt = "[E] PICK UP %s" % _object_label(_pickup_candidate) if _pickup_candidate else ""
 		HOSELINE:
 			context_prompt = "%s: [LMB / RT] FLOW WATER  |  [RMB / LT] AIM  |  [Q] DROP" % equipped_tool_name
-		"pike_pole":
+		"pike_pole", "ny_hook":
 			context_prompt = "%s: [LMB / RT] PULL CEILING  |  [RMB / LT] AIM  |  [Q] DROP" % equipped_tool_name
 		"halligan":
 			context_prompt = "%s: [LMB / RT] FORCE ENTRY  |  [RMB / LT] AIM  |  [Q] DROP" % equipped_tool_name
 		"fire_axe", "flathead_axe":
 			context_prompt = "%s: [LMB / RT] SWING  |  [RMB / LT] AIM  |  [Q] DROP" % equipped_tool_name
+		"vent_saw":
+			context_prompt = "%s: [LMB / RT] CUT VENT  |  [RMB / LT] AIM  |  [Q] DROP" % equipped_tool_name
 		_:
 			context_prompt = "%s: [Q] SET DOWN" % equipped_tool_name
 
@@ -1021,7 +1153,7 @@ func _physics_process(delta: float) -> void:
 	_read_actions(delta)
 	_move(delta)
 	_pos_cur = global_position
-	if is_spraying_hose:
+	if is_spraying_hose and not input_blocked:
 		var tip := character.get_tool_tip()
 		var point: Vector3 = get_aim_ray()["point"]
 		var d := point - tip
@@ -1035,6 +1167,27 @@ func _move(delta: float) -> void:
 		global_position.y = move_toward(global_position.y, world_data.st9_z0 + 0.25, 7.5 * delta)
 		if global_position.y <= world_data.st9_z0 + 0.30:
 			_pole_sliding = false
+		return
+
+	if input_blocked:
+		_sprinting = false
+		_jump_was_pressed = Input.is_key_pressed(KEY_SPACE) or Input.is_joy_button_pressed(0, JOY_BUTTON_A)
+		if is_god_mode:
+			velocity = Vector3.ZERO
+			return
+		var stop_grip := 1.0 - exp(-(12.0 if is_on_floor() else 4.0) * delta)
+		velocity.x = lerpf(velocity.x, 0.0, stop_grip)
+		velocity.z = lerpf(velocity.z, 0.0, stop_grip)
+		if not is_on_floor():
+			velocity.y -= gravity_acc * delta
+		else:
+			velocity.y = -0.25
+		move_and_slide()
+		if world_data:
+			var dem_y_b := world_data.sample_height(global_position.x, global_position.z)
+			if global_position.y < dem_y_b - 0.10:
+				global_position.y = dem_y_b + 0.05
+				velocity.y = maxf(0.0, velocity.y)
 		return
 
 	# SUPERMAN DOUBLE-JUMP DETECTION (Space or Gamepad A pressed twice within 0.42s, or mid-air!)

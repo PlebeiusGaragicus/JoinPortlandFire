@@ -12,6 +12,9 @@ extends Node3D
 ## Every other building is a solid block in the base world, so a fire compartment is opened behind the
 ## facade nearest to the incident.
 ##
+## V11: outside walls break too. Tools knock walk-through holes in them, punch_vehicle_breach() opens a crater, and a
+## swing at any building that is not active yet activates it on contact.
+##
 ## Static pieces are MultiMesh instances (about 15 draws per building). Each breakable piece also owns a
 ## StaticBody3D on layer 2 with the metadata "destructible_kind", "destructible_id" and "building_id".
 
@@ -25,7 +28,7 @@ const MAX_DEBRIS: int = 64
 const DEBRIS_LIFE: float = 25.0
 const DEBRIS_FADE: float = 2.0
 const DEBRIS_SOFT_CAP: int = 54          # above this the oldest pieces start fading early
-const MAX_BUILDINGS: int = 2             # training house + current incident
+const MAX_BUILDINGS: int = 4             # training house + current incident + two the crew is breaking into
 const MAX_ACTIVATION_DIST: float = 60.0
 const TRAINING_HOUSE := Vector3(-57.5, 48.8, 6.3)   # 1713 SE 39th Ave, across Chavez from Station 9
 
@@ -57,12 +60,23 @@ const CHAR_RATE: float = 0.05            # per second at intensity 1 right at th
 const BURN_RATE: float = 0.05
 const SAG_TIME: float = 1.5
 
+const HOOK_TOOLS: Array[String] = ["pike_pole", "ny_hook"]     # raised into ceilings, pass between studs
+const BREACH_TOOLS: Array[String] = ["ny_hook", "pike_pole", "fire_axe", "flathead_axe", "halligan"]
+const NY_HOOK_EXTRA_REACH: float = 0.35
+const AUTO_ACTIVATE_DIST: float = 12.0   # operator to building
+const STRIKE_GAP: float = 1.5            # the blow itself must land this close to the footprint
+const SHELL_TOUGHNESS: float = 0.55      # siding, sheathing and studs against bare drywall
+const SHELL_CELL: float = 1.1
+const VEHICLE_ACTIVATION_DIST: float = 28.0
+const VEHICLE_BREACH_MIN_MPS: float = 8.0
+
 enum Kind { CEILING, WALL, STUD, DOOR, WINDOW }
 const KIND_NAMES: Array[String] = ["ceiling", "wall", "stud", "door", "window"]
 
 ## Damage range per tool and kind, in Kind order.
 const TOOLS: Dictionary = {
 	"pike_pole":    [Vector2(0.65, 1.0), Vector2(0.30, 0.45), Vector2(0.0, 0.05), Vector2(0.04, 0.08), Vector2(1.0, 1.0)],
+	"ny_hook":      [Vector2(0.85, 1.30), Vector2(0.39, 0.585), Vector2(0.0, 0.05), Vector2(0.45, 0.75), Vector2(1.0, 1.0)],
 	"fire_axe":     [Vector2(0.35, 0.50), Vector2(0.55, 0.85), Vector2(0.45, 0.65), Vector2(0.38, 0.55), Vector2(1.0, 1.0)],
 	"flathead_axe": [Vector2(0.30, 0.45), Vector2(0.55, 0.80), Vector2(0.40, 0.60), Vector2(0.38, 0.55), Vector2(1.0, 1.0)],
 	"halligan":     [Vector2(0.35, 0.50), Vector2(0.55, 0.75), Vector2(0.10, 0.20), Vector2(0.60, 1.0), Vector2(1.0, 1.0)],
@@ -80,6 +94,7 @@ const DEBRIS_BODY: Dictionary = {
 	"drywall": [Vector3(0.50, 0.035, 0.36), 3.0], "drywall_burnt": [Vector3(0.50, 0.035, 0.36), 2.2],
 	"joist": [Vector3(0.88, 0.040, 0.13), 2.8], "batt": [Vector3(0.48, 0.13, 0.34), 0.5],
 	"glass": [Vector3(0.20, 0.012, 0.11), 0.4], "splinter": [Vector3(0.34, 0.022, 0.04), 0.3],
+	"masonry": [Vector3(0.26, 0.17, 0.20), 9.0], "timber": [Vector3(0.95, 0.04, 0.09), 3.2],
 }
 
 const SAMPLE_RATE: float = 22050.0
@@ -226,6 +241,11 @@ class Assembly:
 	var attic: Array = []                    # [Batch, index, scorch cell] rafters and roof deck
 	var attic_scorch: PackedFloat32Array = PackedFloat32Array()
 	var meshes: Array = []                   # MeshInstance3Ds with geometry removed for this building
+	var outline: Array = []                  # outside walls of the whole building; `walls` may be one compartment
+	var shell_hp: Dictionary = {}            # Vector3i(edge, cell along it, storey) -> integrity of the outside wall
+	var breaches: Array[Dictionary] = []     # {"edge", "s", "w", "y0", "y1"} holes already in the outside walls
+	var mats: Dictionary = {}                # this building's own copies of the scorched board materials
+	var bounds: AABB = AABB()
 	var used_at: int = 0
 
 
@@ -235,6 +255,7 @@ var streamer: CollisionStreamer = null
 var detailed_interiors: DetailedBuildingInteriors = null
 var dispatch_mgr: DispatchManager = null
 var auto_activate_training_house: bool = true
+var auto_activate_on_hit: bool = true        # a tool striking any other building opens it up
 var sound_enabled: bool = true
 
 var assemblies: Array[Assembly] = []
@@ -328,27 +349,10 @@ func _load_plans() -> void:
 ## Builds the destructible assembly for the nearest real building. Calling it again for a building that is
 ## already active keeps its damage and just makes it the current one.
 func activate_building_near(world_pos: Vector3, label: String = "") -> Dictionary:
-	var best: Array = []
-	var best_score := INF
-	var best_dist := INF
-	var is_walkin := false
-	for pass_i in range(2):
-		for b: Array in (_walkins if pass_i == 0 else _obbs):
-			var dx := world_pos.x - float(b[0])
-			var dz := world_pos.z - float(b[1])
-			if absf(dx) + absf(dz) > 400.0:
-				continue
-			var c := cos(float(b[4]))
-			var s := sin(float(b[4]))
-			var ex := maxf(absf(dx * c - dz * s) - float(b[2]) * 0.5, 0.0)
-			var ez := maxf(absf(dx * s + dz * c) - float(b[3]) * 0.5, 0.0)
-			var d := sqrt(ex * ex + ez * ez)
-			var score := d + 0.001 * sqrt(dx * dx + dz * dz)     # inside two boxes: take the nearer centre
-			if score < best_score and float(b[2]) >= 4.0 and float(b[3]) >= 4.0:
-				best_score = score
-				best_dist = d
-				best = b
-				is_walkin = pass_i == 0
+	var near := _nearest_record(world_pos)
+	var best: Array = near["record"]
+	var best_dist: float = near["distance"]
+	var is_walkin: bool = near["walkin"]
 	if best.is_empty() or best_dist > MAX_ACTIVATION_DIST:
 		return {"active": false, "reason": "no building within %d m" % int(MAX_ACTIVATION_DIST)}
 
@@ -358,11 +362,7 @@ func activate_building_near(world_pos: Vector3, label: String = "") -> Dictionar
 			return _describe(a, best_dist, true)
 
 	while assemblies.size() >= MAX_BUILDINGS:
-		var oldest := assemblies[0]
-		for a in assemblies:
-			if a.used_at < oldest.used_at:
-				oldest = a
-		_release(oldest)
+		_release(_least_needed())
 
 	var asm := Assembly.new()
 	asm.record = best
@@ -393,6 +393,68 @@ func activate_building_near(world_pos: Vector3, label: String = "") -> Dictionar
 	assemblies.append(asm)
 	_make_current(asm)
 	return _describe(asm, best_dist, false)
+
+
+## Nearest footprint to a point, without activating it. "record" is empty when nothing is close.
+func _nearest_record(world_pos: Vector3, walkins_only: bool = false) -> Dictionary:
+	var best: Array = []
+	var best_score := INF
+	var best_dist := INF
+	var is_walkin := false
+	for pass_i in range(1 if walkins_only else 2):
+		for b: Array in (_walkins if pass_i == 0 else _obbs):
+			var dx := world_pos.x - float(b[0])
+			var dz := world_pos.z - float(b[1])
+			if absf(dx) + absf(dz) > 400.0:
+				continue
+			var c := cos(float(b[4]))
+			var s := sin(float(b[4]))
+			var ex := maxf(absf(dx * c - dz * s) - float(b[2]) * 0.5, 0.0)
+			var ez := maxf(absf(dx * s + dz * c) - float(b[3]) * 0.5, 0.0)
+			var d := sqrt(ex * ex + ez * ez)
+			var score := d + 0.001 * sqrt(dx * dx + dz * dz)     # inside two boxes: take the nearer centre
+			if score < best_score and float(b[2]) >= 4.0 and float(b[3]) >= 4.0:
+				best_score = score
+				best_dist = d
+				best = b
+				is_walkin = pass_i == 0
+	return {"record": best, "distance": best_dist, "walkin": is_walkin}
+
+
+## For other systems: {"found", "distance_m", "center", "walkin"} of the nearest building. Activates nothing.
+func nearest_building(world_pos: Vector3) -> Dictionary:
+	var near := _nearest_record(world_pos)
+	var r: Array = near["record"]
+	if r.is_empty():
+		return {"found": false, "distance_m": INF, "center": world_pos, "walkin": false}
+	return {"found": true, "distance_m": near["distance"], "center": Vector3(float(r[0]), float(r[5]), float(r[1])), "walkin": near["walkin"]}
+
+
+## Least recently used building, but never the one the viewer is standing at if another will do.
+func _least_needed() -> Assembly:
+	var cam := get_viewport().get_camera_3d() if is_inside_tree() else null
+	var best: Assembly = null
+	var best_rank := INF
+	for a in assemblies:
+		var rank := float(a.used_at)
+		if cam != null and a.global_position.distance_to(cam.global_position) < a.half.length() + 15.0:
+			rank += 1e15
+		if rank < best_rank:
+			best_rank = rank
+			best = a
+	return best
+
+
+## Storefronts opened up by the furnished-shop scripts have no streamed collider left: they already have an interior.
+func _is_furnished_shop(rec: Array, walkin: bool) -> bool:
+	if not is_instance_valid(streamer):
+		return false
+	var table := streamer._cell_walkins if walkin else streamer._cell_obbs
+	var key := Vector2i(floori(float(rec[0]) / CollisionStreamer.CELL_SIZE), floori(float(rec[1]) / CollisionStreamer.CELL_SIZE))
+	for r: Array in table.get(key, []):
+		if is_same(r, rec):
+			return false
+	return true
 
 
 func deactivate_building(building_id: String) -> void:
@@ -435,7 +497,9 @@ func _release(asm: Assembly) -> void:
 	_sagging = _sagging.filter(func(p: Part) -> bool: return p.asm != asm)
 	for mi: Variant in asm.meshes:
 		if is_instance_valid(mi):
-			var e: Dictionary = _mesh_edits[(mi as Node).get_instance_id()]
+			var e: Dictionary = _mesh_edits.get((mi as Node).get_instance_id(), {})
+			if e.is_empty() or not (e["cuts"] as Dictionary).has(asm.building_id) or not is_same(e["result"], (mi as MeshInstance3D).mesh):
+				continue
 			(e["cuts"] as Dictionary).erase(asm.building_id)
 			_rebuild_mesh(e)
 	if asm.interior != null:
@@ -469,6 +533,7 @@ func _fit_walkin(asm: Assembly, plan: Dictionary) -> Array:
 	asm.walls = _join_corners(_own_loop(scan["walls"], asm.half)[0], 0.04)      # the plinth stands 40 mm proud
 	if not _encloses(asm.walls):
 		asm.walls = _rect_outline(asm.half)
+	asm.outline = asm.walls
 
 	# Same storey spacing as the world builder
 	var stories := int(plan.get("stories", clampi(roundi(eave / 3.1), 1, 5)))
@@ -678,6 +743,7 @@ func _fit_solid_building(asm: Assembly, target: Vector3) -> Array:
 		var b := to_new * Vector3(w[1].x, 0.0, w[1].y)
 		moved.append([Vector2(a.x, a.z), Vector2(b.x, b.z)])
 	asm.walls = _rect_outline(asm.half)
+	asm.outline = moved
 
 	# The ground mesh runs through the building: put the floor above it
 	var floor_y := 0.08
@@ -1605,6 +1671,8 @@ func _finish(asm: Assembly) -> void:
 		m.set_shader_parameter("scorch_area", Vector4(asm.half.x, asm.half.y, float(asm.scorch_size.x) * CHAR_CELL, float(asm.scorch_size.y) * CHAR_CELL))
 		m.set_shader_parameter("scorch_levels", Vector3(float(asm.levels.size()), storey, float(asm.levels[0]["base"])))
 		own[key] = m
+	asm.mats = own
+	asm.bounds = AABB(Vector3(-90.0, -4.0, -90.0), Vector3(180.0, top + 10.0, 180.0))     # breaches can be anywhere on a big building
 	for key: String in asm.batches:
 		var s: Array = setup_for[key]
 		(asm.batches[key] as Batch).build("MM_" + key, _meshes[s[0]], own.get(s[1], _mats[s[1]]), asm, box,
@@ -1736,9 +1804,10 @@ func _original_mesh(mi: MeshInstance3D) -> Mesh:
 
 
 ## mode: "drop" removes whole triangles inside a box; "vertical" and "horizontal" clip only faces of that kind.
-func _cut(asm: Assembly, name_part: String, mode: String, boxes: Array) -> void:
+## "all" clips everything. `frame` places the boxes when they do not line up with the assembly.
+func _cut(asm: Assembly, name_part: String, mode: String, boxes: Array, frame: Transform3D = Transform3D.IDENTITY) -> void:
 	for mi in _shell_meshes(name_part):
-		var to_local := asm.global_transform.affine_inverse() * mi.global_transform
+		var to_local := (asm.global_transform * frame).affine_inverse() * mi.global_transform
 		var cuts: Array = []
 		for b: AABB in boxes:
 			var near := to_local.affine_inverse() * b
@@ -1747,8 +1816,11 @@ func _cut(asm: Assembly, name_part: String, mode: String, boxes: Array) -> void:
 		if cuts.is_empty():
 			continue
 		var id := mi.get_instance_id()
+		if _mesh_edits.has(id) and not is_same(_mesh_edits[id]["result"], mi.mesh):
+			# Another script cut stairwells or storefronts into it since: build on that mesh, not on a stale copy
+			_mesh_edits.erase(id)
 		if not _mesh_edits.has(id):
-			_mesh_edits[id] = {"node": mi, "original": mi.mesh, "cuts": {}}
+			_mesh_edits[id] = {"node": mi, "original": mi.mesh, "result": mi.mesh, "cuts": {}}
 		var e: Dictionary = _mesh_edits[id]
 		if not (e["cuts"] as Dictionary).has(asm.building_id):
 			e["cuts"][asm.building_id] = []
@@ -1764,6 +1836,7 @@ func _rebuild_mesh(e: Dictionary) -> void:
 	for k: String in e["cuts"]:
 		all.append_array(e["cuts"][k])
 	mi.mesh = e["original"] if all.is_empty() else _clip_mesh(e["original"], all)
+	e["result"] = mi.mesh
 
 
 func _clip_mesh(src: Mesh, cuts: Array) -> ArrayMesh:
@@ -1879,14 +1952,23 @@ func _append_pieces(arr: Array, keep: PackedInt32Array, pieces: Array) -> void:
 # ============================================================================== tools
 
 ## hit_pos may be the tool tip or the operator's eye: the swing is traced from there along hit_dir.
+## Striking a building that is not active yet activates it. A blow on an outside wall reports "exterior": true.
 func apply_tool_hit(hit_pos: Vector3, hit_dir: Vector3, tool_id: String, reach_m: float = 3.2) -> Dictionary:
 	var miss := {"hit": false, "opened": false, "kind": "", "tool": tool_id}
-	if assemblies.is_empty() or hit_dir.length_squared() < 1e-6:
+	if hit_dir.length_squared() < 1e-6:
 		return miss
 	var dir := hit_dir.normalized()
-	var found := _find_target(hit_pos, dir, tool_id, reach_m)
+	var reach := reach_m + (NY_HOOK_EXTRA_REACH if tool_id == "ny_hook" else 0.0)
+	var fresh: Dictionary = {}
+	if auto_activate_on_hit and tool_id in BREACH_TOOLS:
+		fresh = _activate_struck(hit_pos, dir, reach)
+	if assemblies.is_empty():
+		return miss
+	var found := _find_target(hit_pos, dir, tool_id, reach, fresh)
 	if found.is_empty():
 		return miss
+	if found.has("shell"):
+		return _hit_shell(found["shell"], found["at"], dir, tool_id)
 	var p: Part = found["part"]
 	var at: Vector3 = found["at"]
 	var range_v: Vector2 = (TOOLS.get(tool_id, OTHER_TOOL) as Array)[p.kind]
@@ -1894,7 +1976,7 @@ func apply_tool_hit(hit_pos: Vector3, hit_dir: Vector3, tool_id: String, reach_m
 	_make_current(p.asm)
 	_damage(p, damage, at, dir)
 	var opened := 1 if p.opened else 0
-	if p.kind == Kind.CEILING and tool_id == "pike_pole" and p.opened and _rng.randf() < 0.45:
+	if p.kind == Kind.CEILING and tool_id in HOOK_TOOLS and p.opened and _rng.randf() < (0.60 if tool_id == "ny_hook" else 0.45):
 		# The hook often brings the next sheet down with it, on the operator's side
 		var next := _neighbour_tile(p, hit_pos)
 		if next != null:
@@ -1912,23 +1994,39 @@ func apply_tool_hit(hit_pos: Vector3, hit_dir: Vector3, tool_id: String, reach_m
 	}
 
 
-func _find_target(from: Vector3, dir: Vector3, tool_id: String, reach: float) -> Dictionary:
+## `fresh` is what _activate_struck() returned: bodies added this frame are not in the physics space yet, so the
+## blow that opened the building up is resolved from the geometry alone.
+func _find_target(from: Vector3, dir: Vector3, tool_id: String, reach: float, fresh: Dictionary = {}) -> Dictionary:
 	var stop := from + dir * reach
 	var start := from - dir * 0.15
-	if is_inside_tree():
+	var hit: Dictionary = {}
+	var shell: Assembly = null               # the swing ended on this building's outside wall
+	var from_outside := false
+	if not fresh.is_empty():
+		if fresh.has("at"):
+			hit = {"position": fresh["at"], "normal": -dir}
+			stop = fresh["at"]
+			shell = fresh["asm"]
+			var lf := shell.global_transform.affine_inverse() * start
+			from_outside = not _inside(shell.outline, Vector2(lf.x, lf.z))
+	elif is_inside_tree():
 		var q := PhysicsRayQueryParameters3D.create(start, stop, LAYER_WALL)
 		q.hit_from_inside = true
-		var hit := get_world_3d().direct_space_state.intersect_ray(q)
+		hit = get_world_3d().direct_space_state.intersect_ray(q)
 		if not hit.is_empty():
 			var body := hit["collider"] as Node
 			if body.has_meta("destructible_part"):
 				var p: Part = body.get_meta("destructible_part")
-				if not p.opened and not (tool_id == "pike_pole" and p.kind == Kind.STUD):
+				if not p.opened and not (tool_id in HOOK_TOOLS and p.kind == Kind.STUD):
 					return {"part": p, "at": hit["position"]}
+			elif body.get_parent() is Assembly and body == (body.get_parent() as Assembly).statics:
+				shell = body.get_parent()
+				var lf := shell.global_transform.affine_inverse() * start
+				from_outside = not _inside(shell.outline, Vector2(lf.x, lf.z))
 			stop = hit["position"]
 
 	# The hook is raised until it meets the ceiling, so a roughly upward swing is enough
-	if tool_id == "pike_pole" and dir.y > 0.25:
+	if tool_id in HOOK_TOOLS and dir.y > 0.25:
 		var tile := _tile_hit(start, dir, reach + 0.6)
 		if not tile.is_empty():
 			return tile
@@ -1940,15 +2038,352 @@ func _find_target(from: Vector3, dir: Vector3, tool_id: String, reach: float) ->
 		for a in assemblies:
 			var lp := a.global_transform.affine_inverse() * probe
 			for p in _parts_near(a, lp, 1.6):
-				if p.opened or (p.kind == Kind.STUD and tool_id == "pike_pole"):
+				if p.opened or (p.kind == Kind.STUD and tool_id in HOOK_TOOLS):
 					continue
+				if from_outside and a == shell and p.kind != Kind.DOOR and p.kind != Kind.WINDOW:
+					continue                                    # a partition on the far side of this wall
 				var d := p.distance(lp)
 				if d < best_d:
 					best_d = d
 					best = p
 		if best != null:
 			return {"part": best, "at": probe if best_d < 0.05 else best.world_pos().lerp(probe, 0.5)}
+	# A zero normal means the ray began inside the wall: the tool tip was already buried in it
+	if shell != null and absf((hit["normal"] as Vector3).y) < 0.5:
+		return {"shell": shell, "at": hit["position"]}
 	return {}
+
+
+## Opens up the building this swing lands on, if it is not active yet. Swings at thin air never activate anything.
+## Returns {"asm", "at"} for a struck wall, {"asm"} from inside a house, {} when there was nothing to activate.
+func _activate_struck(from: Vector3, dir: Vector3, reach: float) -> Dictionary:
+	var at := from
+	var near: Dictionary = {}
+	var on_wall := false
+	if is_inside_tree():
+		var q := PhysicsRayQueryParameters3D.create(from - dir * 0.15, from + dir * reach, LAYER_WALL)
+		q.hit_from_inside = true
+		var hit := get_world_3d().direct_space_state.intersect_ray(q)
+		if not hit.is_empty():
+			var body := hit["collider"] as Node
+			if body.has_meta("destructible_part") or body.get_parent() is Assembly:
+				return {}
+			at = hit["position"]
+			on_wall = true
+			near = _nearest_record(at)
+	if near.is_empty():
+		# Inside a walk-in house the ceiling has no collider until the house is active
+		near = _nearest_record(from, true)
+		if float(near["distance"]) > 0.0:
+			return {}
+	var rec: Array = near["record"]
+	if rec.is_empty() or float(near["distance"]) > STRIKE_GAP or at.distance_to(from) > AUTO_ACTIVATE_DIST:
+		return {}
+	if at.y > float(rec[7] if near["walkin"] else rec[6]) + 1.0 or _is_furnished_shop(rec, near["walkin"]):
+		return {}
+	for a in assemblies:
+		if is_same(a.record, rec):
+			return {}
+	activate_building_near(at)
+	return {"asm": active, "at": at} if on_wall else {"asm": active}
+
+
+# ============================================================================== outside walls
+
+func _hit_shell(asm: Assembly, at: Vector3, dir: Vector3, tool_id: String) -> Dictionary:
+	var lp := asm.global_transform.affine_inverse() * at
+	var spot := _wall_spot(asm, Vector2(lp.x, lp.z), Vector2.ZERO, 0.0)
+	var range_v: Vector2 = (TOOLS.get(tool_id, OTHER_TOOL) as Array)[Kind.WALL]
+	var damage := _rng.randf_range(range_v.x, range_v.y) * SHELL_TOUGHNESS
+	var lv := _level_at(asm, lp.y)
+	var cell := Vector3i(int(spot["edge"]), floori(float(spot["s"]) / SHELL_CELL), lv)
+	var left := maxf(0.0, float(asm.shell_hp.get(cell, 1.0)) - damage)
+	asm.shell_hp[cell] = left
+	_make_current(asm)
+	var opened := left <= OPEN_AT
+	if opened:
+		var level := asm.levels[lv]
+		var y0 := float(level["floor"])
+		var y1 := minf(y0 + 2.05, float(level["ceil"]) - 0.12)
+		if lp.y > y1 + 0.4:                                     # from a ladder, above the top ceiling
+			y0 = lp.y - 0.7
+			y1 = lp.y + 0.7
+		_breach_shell(asm, spot, 1.05, y0, y1, false)
+		for i in range(5):
+			_spawn_debris("masonry" if i < 2 else ("timber" if i == 2 else "drywall"), at - dir * 0.2 + Vector3(0.0, _rng.randf_range(-0.5, 0.4), 0.0),
+				-dir * _rng.randf_range(0.6, 2.0) + Vector3(_rng.randf_range(-0.5, 0.5), 0.4, _rng.randf_range(-0.5, 0.5)), 0.7)
+		_splinters(at, -dir, 4)
+		_puff(at, Vector3(0.45, 0.8, 0.45), Color(0.80, 0.74, 0.68, 0.55), 36, 1.1)
+		_play("crunch", at, 2.0, 0.85)
+		wall_breached.emit(at, asm.building_id)
+	else:
+		_splinters(at, -dir, 2)
+		_spawn_debris("masonry", at - dir * 0.12, -dir * 1.4, 0.35)
+		_puff(at, Vector3(0.12, 0.12, 0.12), Color(0.78, 0.72, 0.66, 0.5), 12, 0.6)
+	_play("chop", at, 0.0, 0.82)
+	return {
+		"hit": true, "opened": opened, "panels_opened": 1 if opened else 0, "kind": "wall", "tool": tool_id, "exterior": true,
+		"damage": damage, "integrity": left, "char_level": 0.0, "position": at, "part_id": 0,
+		"building_id": asm.building_id, "passable": opened,
+	}
+
+
+## Point on the outside wall nearest to `p`: {"edge", "s", "length", "a", "d", "inward"}. With `heading` given,
+## walls facing the blow win over nearer ones it would only graze, and short jogs lose out to walls that fit `want_w`.
+func _wall_spot(asm: Assembly, p: Vector2, heading: Vector2, want_w: float) -> Dictionary:
+	var best: Dictionary = {}
+	var best_score := INF
+	for i in range(asm.outline.size()):
+		var a: Vector2 = asm.outline[i][0]
+		var b: Vector2 = asm.outline[i][1]
+		var length := a.distance_to(b)
+		if length < 0.3:
+			continue
+		var inward := _inward(asm.outline, asm.outline[i])
+		var q := Geometry2D.get_closest_point_to_segment(p, a, b)
+		var score := q.distance_to(p)
+		if heading != Vector2.ZERO:
+			score += 2.5 * clampf(0.35 - heading.dot(inward), 0.0, 1.0)
+			score += maxf(0.0, want_w - length)
+		if score < best_score:
+			best_score = score
+			best = {"edge": i, "s": a.distance_to(q), "length": length, "a": a, "d": (b - a) / length, "inward": inward}
+	return best
+
+
+## Cuts a real hole through the outside wall: rendered shell, photo facade, colliders, lining and trim.
+## Returns the middle of the hole in world space.
+func _breach_shell(asm: Assembly, spot: Dictionary, width: float, y0: float, y1: float, wrecked: bool) -> Vector3:
+	var length: float = spot["length"]
+	var w := minf(width, length)
+	var s := clampf(float(spot["s"]), w * 0.5, length - w * 0.5)
+	var inward: Vector2 = spot["inward"]
+	var q: Vector2 = (spot["a"] as Vector2) + (spot["d"] as Vector2) * s
+	var frame := Transform3D(_facing(-inward), Vector3(q.x, y0, q.y))      # X along the wall, Y up, Z outward
+	var h := y1 - y0
+	var mid := asm.global_transform * (frame * Vector3(0.0, h * 0.5, 0.0))
+	for b in asm.breaches:
+		if int(b["edge"]) == int(spot["edge"]) and absf(float(b["s"]) - s) + w * 0.5 <= float(b["w"]) * 0.5 + 0.25 \
+				and float(b["y0"]) < y1 and float(b["y1"]) > y0:
+			return mid                                          # already open here
+	asm.breaches.append({"edge": spot["edge"], "s": s, "w": w, "y0": y0, "y1": y1})
+
+	var hole := AABB(Vector3(-w * 0.5, 0.0, -SHELL_T - 0.24), Vector3(w, h, SHELL_T + 0.24 + 0.36))
+	for shell_name: String in ["InnerWall", "ChunkWall", "InnerGlass", "AIChunk", "AIHero"]:
+		_cut(asm, shell_name, "all", [hole], frame)
+	_carve_colliders(asm.statics, frame, hole)
+	var tag := "~%d" % asm.breaches.size()
+	_carve_boxes(asm, "lining", frame, hole, tag)
+	_carve_boxes(asm, "trim", frame, hole, tag)
+
+	# Openings that were in the way
+	var inv := frame.affine_inverse()
+	for p in asm.windows + asm.doors:
+		if not hole.grow(0.12).has_point(inv * p.pos):
+			continue
+		if p.kind == Kind.WINDOW:
+			_shatter(p, Vector3.ZERO, 0.0)
+			(p.rim[0] as Batch).hide(int(p.rim[1]))
+		else:
+			_force_door(p, asm.global_transform.basis * -frame.basis.z)
+			p.hinge.visible = false
+			_disable_body(p)
+
+	# A building with no interior behind this wall gets a bare room, so the hole does not look into nothing
+	var behind := frame * Vector3(0.0, 0.5, -1.0)
+	if asm.source == "obb" and not _inside(asm.walls, Vector2(behind.x, behind.z)):
+		_add_bare_room(asm, frame, w, h, tag)
+
+	# Torn edges on both faces, and the framing that shows in the thickness of the wall
+	var rim := Batch.new()
+	for z: float in [0.012, -SHELL_T - 0.012]:
+		rim.add(frame * Transform3D(Basis.from_scale(Vector3(w + 0.05, h + 0.05, 0.03)) * (Basis(Vector3.BACK, PI) if z < 0.0 else Basis.IDENTITY),
+			Vector3(0.0, h * 0.5, z)), _seed_color())
+	asm.batches["rim" + tag] = rim
+	rim.build("MM_BreachRim_%d" % asm.breaches.size(), _meshes["panel_rim"], asm.mats["board_2s"], asm, asm.bounds, false)
+	var wood := Batch.new()
+	var stud := func(at: Vector3, size: Vector3, lean: float) -> void:
+		wood.add(frame * Transform3D(Basis(Vector3.BACK, lean) * Basis.from_scale(size), at), _seed_color(0.85))
+	for side: float in [-1.0, 1.0]:
+		stud.call(Vector3(side * (w * 0.5 + 0.005), h * 0.5, -SHELL_T * 0.5), Vector3(JOIST_W, h, SHELL_T - 0.03), 0.0)
+	stud.call(Vector3(0.0, h + 0.005, -SHELL_T * 0.5), Vector3(w, JOIST_W, SHELL_T - 0.03), 0.0)
+	if wrecked:
+		# Snapped studs still nailed to the plates
+		var n := int(w / 0.41)
+		for i in range(1, n):
+			var x := -w * 0.5 + w * float(i) / float(n)
+			var up := _rng.randf_range(0.08, 0.34)
+			var down := _rng.randf_range(0.15, 0.55)
+			stud.call(Vector3(x, up * 0.5, -SHELL_T * 0.5), Vector3(JOIST_W, up, STUD_D), _rng.randf_range(-0.25, 0.25))
+			stud.call(Vector3(x, h - down * 0.5, -SHELL_T * 0.5), Vector3(JOIST_W, down, STUD_D), _rng.randf_range(-0.2, 0.2))
+	asm.batches["wood" + tag] = wood
+	wood.build("MM_BreachWood_%d" % asm.breaches.size(), _meshes["box"], _mats["wood"], asm, asm.bounds, false)
+	return mid
+
+
+func _add_bare_room(asm: Assembly, frame: Transform3D, w: float, h: float, tag: String) -> void:
+	var rw := w + 1.4
+	var depth := 3.4
+	var top := h + 0.25
+	var z := -SHELL_T - depth * 0.5
+	var walls := Batch.new()
+	for b: Array in [[Vector3(0.0, top * 0.5, -SHELL_T - depth), Vector3(rw, top, 0.06)], [Vector3(-rw * 0.5, top * 0.5, z), Vector3(0.06, top, depth)],
+			[Vector3(rw * 0.5, top * 0.5, z), Vector3(0.06, top, depth)], [Vector3(0.0, top, z), Vector3(rw, 0.06, depth)]]:
+		var at: Vector3 = frame * (b[0] as Vector3)
+		walls.add(Transform3D(frame.basis * Basis.from_scale(b[1]), at), _seed_color(0.55))
+		_box_shape(asm.statics, at, b[1], frame.basis)
+	asm.batches["lining_room" + tag] = walls
+	walls.build("MM_BreachRoom_%d" % asm.breaches.size(), _meshes["box"], asm.mats["lining"], asm, asm.bounds, true)
+	var floor_at := frame * Vector3(0.0, -0.03, z)
+	var deck := Batch.new()
+	deck.add(Transform3D(frame.basis * Basis.from_scale(Vector3(rw, 0.06, depth)), floor_at), _seed_color(0.7))
+	asm.batches["deck" + tag] = deck
+	deck.build("MM_BreachFloor_%d" % asm.breaches.size(), _meshes["box"], _mats["deck"], asm, asm.bounds, true)
+	_box_shape(asm.floors, floor_at - Vector3(0.0, 0.06, 0.0), Vector3(rw, 0.18, depth), frame.basis)
+
+
+## What is left of a box after taking `hole` out of it, as [centre, size] in the box's own axes.
+## Null when they do not overlap.
+func _box_minus(box_xf: Transform3D, size: Vector3, frame: Transform3D, hole: AABB) -> Variant:
+	var cut := (box_xf.affine_inverse() * frame) * hole
+	var lo := -size * 0.5
+	var hi := size * 0.5
+	for k in range(3):
+		if cut.position[k] >= hi[k] - 0.004 or cut.end[k] <= lo[k] + 0.004:
+			return null
+	var out: Array = []
+	for k in range(3):
+		if cut.position[k] > lo[k] + 0.01:
+			var top := hi
+			top[k] = cut.position[k]
+			out.append([(lo + top) * 0.5, top - lo])
+			lo[k] = cut.position[k]
+		if cut.end[k] < hi[k] - 0.01:
+			var low := lo
+			low[k] = cut.end[k]
+			out.append([(low + hi) * 0.5, hi - low])
+			hi[k] = cut.end[k]
+	return out
+
+
+func _carve_colliders(body: StaticBody3D, frame: Transform3D, hole: AABB) -> void:
+	for n in body.get_children():
+		var cs := n as CollisionShape3D
+		if cs == null or not cs.shape is BoxShape3D or cs.is_queued_for_deletion():
+			continue
+		var left: Variant = _box_minus(cs.transform, (cs.shape as BoxShape3D).size, frame, hole)
+		if left == null:
+			continue
+		for piece: Array in left:
+			_box_shape(body, cs.transform * (piece[0] as Vector3), piece[1], cs.transform.basis)
+		cs.disabled = true
+		cs.queue_free()
+
+
+## Same for the rendered boxes of one batch. The leftovers go into a new batch: a built one cannot grow.
+func _carve_boxes(asm: Assembly, kind: String, frame: Transform3D, hole: AABB, tag: String) -> void:
+	var rest := Batch.new()
+	for key: String in asm.batches.keys():
+		if not key.begins_with(kind):
+			continue
+		var bt: Batch = asm.batches[key]
+		for i in range(bt.xfs.size()):
+			var xf := bt.xfs[i]
+			var size := xf.basis.get_scale().abs()
+			if size.x < 1e-4:
+				continue
+			var turn := Transform3D(xf.basis.orthonormalized(), xf.origin)
+			var left: Variant = _box_minus(turn, size, frame, hole)
+			if left == null:
+				continue
+			bt.hide(i)
+			bt.xfs[i] = Batch.HIDDEN
+			for piece: Array in left:
+				rest.add(Transform3D(turn.basis * Basis.from_scale(piece[1]), turn * (piece[0] as Vector3)), bt.custom[i])
+	if not rest.xfs.is_empty():
+		asm.batches[kind + "_cut" + tag] = rest
+		rest.build("MM_%s_cut_%d" % [kind, asm.breaches.size()], _meshes["box"], asm.mats[kind], asm, asm.bounds, asm.source == "obb" and kind == "lining")
+
+
+## A vehicle hits a building: opens a 2.4 - 3.6 m crater in the nearest outside wall, blows out the windows around it
+## and throws rubble. Activates the building first if it has to (within 28 m). Slower than 8 m/s only dents.
+## impact_dir is the vehicle's heading. Returns {"ok", "building_id", "debris_spawned", "breach_pos", ...}.
+func punch_vehicle_breach(world_pos: Vector3, impact_dir: Vector3, impact_speed_mps: float) -> Dictionary:
+	var out := {"ok": false, "building_id": "", "debris_spawned": 0, "breach_pos": world_pos, "breach_width_m": 0.0, "reason": ""}
+	if impact_speed_mps < VEHICLE_BREACH_MIN_MPS:
+		out["reason"] = "too slow"
+		_puff(world_pos, Vector3(0.3, 0.3, 0.3), Color(0.78, 0.72, 0.66, 0.5), 14, 0.7)
+		_play("chop", world_pos, 2.0, 0.6)
+		return out
+	var near := _nearest_record(world_pos)
+	var rec: Array = near["record"]
+	if rec.is_empty() or float(near["distance"]) > VEHICLE_ACTIVATION_DIST:
+		out["reason"] = "no building within %d m" % int(VEHICLE_ACTIVATION_DIST)
+		return out
+	var flat := Vector3(impact_dir.x, 0.0, impact_dir.z)
+	if flat.length_squared() < 1e-4:
+		flat = Vector3(float(rec[0]) - world_pos.x, 0.0, float(rec[1]) - world_pos.z)
+	flat = flat.normalized()
+	var width := clampf(remap(impact_speed_mps, VEHICLE_BREACH_MIN_MPS, 22.0, 2.4, 3.6), 2.4, 3.6)
+	var at := world_pos
+	var is_active := assemblies.any(func(a: Assembly) -> bool: return is_same(a.record, rec))
+	if not is_active and _is_furnished_shop(rec, near["walkin"]):
+		# The shop front is already open glass and its room belongs to another script: rubble only
+		out["building_id"] = "B_%d_%d" % [roundi(float(rec[0])), roundi(float(rec[1]))]
+		at.y += 1.0
+	else:
+		var info := activate_building_near(world_pos)
+		if not bool(info["active"]):
+			out["reason"] = str(info.get("reason", ""))
+			return out
+		var asm := active
+		out["building_id"] = asm.building_id
+		var inv := asm.global_transform.affine_inverse()
+		var lp := inv * world_pos
+		var ld := inv.basis * flat
+		var level := asm.levels[0]
+		var y0 := float(level["floor"])
+		var spot := _wall_spot(asm, Vector2(lp.x, lp.z), Vector2(ld.x, ld.z), width)
+		at = _breach_shell(asm, spot, width, y0, minf(y0 + 2.35, float(level["ceil"]) - 0.06), true)
+		out["breach_width_m"] = minf(width, float(spot["length"]))
+		_wreck_around(asm, at, flat)
+	out["breach_pos"] = at
+
+	var count := clampi(roundi(remap(impact_speed_mps, VEHICLE_BREACH_MIN_MPS, 25.0, 18.0, 32.0)), 18, 32)
+	var side := Vector3.UP.cross(flat)
+	var kinds: Array[String] = ["masonry", "masonry", "masonry", "drywall", "drywall", "timber", "timber", "batt"]
+	for i in range(count):
+		var from := at + side * _rng.randf_range(-0.42, 0.42) * width + Vector3.UP * _rng.randf_range(-0.9, 1.0) + flat * _rng.randf_range(-0.35, 0.35)
+		# Most of it is carried in with the vehicle, the rest falls back into the street
+		var push := flat * impact_speed_mps * (_rng.randf_range(0.12, 0.42) if _rng.randf() < 0.65 else -_rng.randf_range(0.06, 0.2))
+		_spawn_debris(kinds[i % kinds.size()], from, push + side * _rng.randf_range(-1.8, 1.8) + Vector3.UP * _rng.randf_range(0.3, 3.2), _rng.randf_range(0.75, 1.35))
+	out["debris_spawned"] = count
+	_puff(at, Vector3(width * 0.45, 1.0, 0.5), Color(0.66, 0.50, 0.42, 0.75), 90, 2.4)
+	_puff(at + flat * 0.9, Vector3(width * 0.45, 0.9, 0.8), Color(0.95, 0.94, 0.91, 0.7), 70, 1.8)
+	_play("crash", at, 9.0, 0.85)
+	_play("crunch", at, 5.0, 0.75)
+	out["ok"] = true
+	wall_breached.emit(at, str(out["building_id"]))
+	return out
+
+
+## The shock takes out nearby glass, and the first partition behind the wall.
+func _wreck_around(asm: Assembly, at: Vector3, heading: Vector3) -> void:
+	var near: Array = []
+	for p in asm.windows:
+		var d := p.world_pos().distance_to(at)
+		if not p.opened and d < 6.0:
+			near.append([d, p])
+	near.sort_custom(func(a: Array, b: Array) -> bool: return a[0] < b[0])
+	for e: Array in near.slice(0, 3):                         # the rest of the debris pool is for the rubble
+		_shatter(e[1], heading, 3.0)
+	var opened := 0
+	for probe: Vector3 in [at + heading * 0.6, at + heading * 1.3]:
+		var lp := asm.global_transform.affine_inverse() * probe
+		for p in _parts_near(asm, lp, 1.2):
+			if opened < 4 and p.kind == Kind.WALL and not p.opened and p.distance(lp) < 1.1:
+				_open_wall(p, heading, false, true)
+				opened += 1
 
 
 func _tile_hit(from: Vector3, dir: Vector3, reach: float) -> Dictionary:
@@ -2071,7 +2506,7 @@ func _open_ceiling(p: Part, dir: Vector3) -> void:
 	ceiling_pulled.emit(p.world_pos(), p.asm.building_id)
 
 
-func _open_wall(p: Part, dir: Vector3, by_tool: bool) -> void:
+func _open_wall(p: Part, dir: Vector3, by_tool: bool, quiet: bool = false) -> void:
 	if p.opened:
 		return
 	_open_part(p)
@@ -2103,7 +2538,8 @@ func _open_wall(p: Part, dir: Vector3, by_tool: bool) -> void:
 		_break_stud(p.bay.mid_stud, dir)
 	if clear and not p.bay.wires.is_empty():
 		(p.bay.wires[0] as Batch).hide(int(p.bay.wires[1]))
-	wall_breached.emit(p.world_pos(), p.asm.building_id)
+	if not quiet:
+		wall_breached.emit(p.world_pos(), p.asm.building_id)
 
 
 func _break_stud(p: Part, dir: Vector3) -> void:
@@ -2125,7 +2561,7 @@ func _force_door(p: Part, dir: Vector3) -> void:
 	var push := 1.0 if p.world_normal().dot(dir) > 0.0 else -1.0
 	var open_y := -push * deg_to_rad(_rng.randf_range(98.0, 112.0))
 	var rest := p.hinge.basis
-	var tw := create_tween()
+	var tw := p.hinge.create_tween()         # dies with the building
 	var swing := func(t: float) -> void:
 		p.hinge.basis = rest * Basis(Vector3.UP, open_y * t) * Basis(Vector3.BACK, -0.035 * t)
 	tw.tween_method(swing, 0.0, 1.0, 0.42).set_trans(Tween.TRANS_BACK).set_ease(Tween.EASE_OUT)
@@ -2138,7 +2574,7 @@ func _force_door(p: Part, dir: Vector3) -> void:
 
 func _rattle(p: Part) -> void:
 	var rest := p.hinge.basis
-	var tw := create_tween()
+	var tw := p.hinge.create_tween()         # dies with the building
 	var shake := func(t: float) -> void:
 		if not p.opened:
 			p.hinge.basis = rest * Basis(Vector3.UP, 0.035 * sin(t * 19.0) * (1.0 - t))
@@ -2265,6 +2701,7 @@ func _work_heat(count: int) -> void:
 				continue
 			_paint_scorch(a, lp, dose)
 			_painted[a] = true
+			a.used_at = Time.get_ticks_usec()                 # never drop the building that is on fire
 			for p in _parts_near(a, lp, HEAT_RADIUS):
 				if p.collapsed or p.sag >= 0.0:
 					continue
@@ -2597,6 +3034,15 @@ func _load_debris() -> void:
 	fir.albedo_color = Color(0.80, 0.60, 0.38)
 	fir.roughness = 0.85
 	_debris_mat["splinter"] = fir
+	var stick := BoxMesh.new()
+	stick.size = (DEBRIS_BODY["timber"] as Array)[0]
+	_debris_mesh["timber"] = stick
+	_debris_mat["timber"] = fir
+	_debris_mesh["masonry"] = _rubble_mesh((DEBRIS_BODY["masonry"] as Array)[0])
+	var brick := StandardMaterial3D.new()
+	brick.albedo_color = Color(0.47, 0.25, 0.18)
+	brick.roughness = 0.95
+	_debris_mat["masonry"] = brick
 
 
 func _mesh_from_glb(path: String) -> Mesh:
@@ -3060,6 +3506,22 @@ func _romex_mesh() -> ArrayMesh:
 		for k in range(sides):
 			var ang := TAU * (float(k) + 0.5) / float(sides)
 			s.quad([at.call(i, k), at.call(i + 1, k), at.call(i + 1, k + 1), at.call(i, k + 1)] as Array[Vector3], Vector3(0.0, sin(ang), cos(ang)), PAINT)
+	return s.commit()
+
+
+## A box with its corners knocked about.
+func _rubble_mesh(size: Vector3) -> ArrayMesh:
+	var rng := RandomNumberGenerator.new()
+	rng.seed = 5
+	var c: Array[Vector3] = []
+	for i in range(8):
+		var k := Vector3(1.0 if i & 1 else -1.0, 1.0 if i & 2 else -1.0, 1.0 if i & 4 else -1.0) * 0.5
+		c.append(k * size * Vector3(rng.randf_range(0.6, 1.0), rng.randf_range(0.6, 1.0), rng.randf_range(0.6, 1.0)))
+	var s := Soup.new()
+	for f: Array in [[0, 1, 3, 2], [4, 5, 7, 6], [0, 1, 5, 4], [2, 3, 7, 6], [0, 2, 6, 4], [1, 3, 7, 5]]:
+		for t: Array in [[f[0], f[1], f[2]], [f[0], f[2], f[3]]]:
+			var n := (c[t[1]] - c[t[0]]).cross(c[t[2]] - c[t[0]]).normalized()
+			s.tri(c[t[0]], c[t[1]], c[t[2]], n if n.dot(c[t[0]] + c[t[1]] + c[t[2]]) > 0.0 else -n, PAINT)
 	return s.commit()
 
 

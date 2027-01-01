@@ -8,6 +8,8 @@ extends Node3D
 ##     Portland Staple Bike Racks, Traffic Signal Cantilever Gantries & NW Natural Gas Shutoff Meters!
 
 const TREE_CHUNK_SIZE: float = 70.0
+## Station 9 lot (world X/Z). Trees rooted in here put their canopy through the brick walls into the bays.
+const ST9_TREE_EXCLUSION := Rect2(-27.0, -18.5, 32.5, 29.0)   # x -27.0..+5.5, z -18.5..+10.5
 const PROP_CHUNK_SIZE: float = 180.0
 const GRASS_CHUNK_SIZE: float = 90.0
 
@@ -126,6 +128,18 @@ func _spawn_chunked_multimesh(
 		out_arr.append(mmi)
 
 
+## Edits the shared array in place, so trunk colliders and the destruction index lose the same trees.
+## Species and MultiMesh slots go by row number: the last row fills each gap so every other tree keeps its own.
+func _drop_station9_trees(rows: Array) -> int:
+	var dropped := 0
+	for i in range(rows.size() - 1, -1, -1):
+		if ST9_TREE_EXCLUSION.has_point(Vector2(float(rows[i][0]), float(rows[i][2]))):
+			rows[i] = rows[-1]
+			rows.pop_back()
+			dropped += 1
+	return dropped
+
+
 func build_from_json(json_path: String = "res://data/sim_v4_instances.json") -> Dictionary:
 	var f := FileAccess.open(json_path, FileAccess.READ)
 	if f == null:
@@ -138,6 +152,8 @@ func build_from_json(json_path: String = "res://data/sim_v4_instances.json") -> 
 
 	var conifers: Array = data.get("conifers", [])
 	var broadleaves: Array = data.get("broadleaves", [])
+	var st9_dropped := _drop_station9_trees(conifers) + _drop_station9_trees(broadleaves)
+	print("  MultiMeshWorldBuilder: %d trees removed from the Station 9 lot" % st9_dropped)
 
 	var fir_tf := func(t):
 		# Real towering Portland Douglas Firs & Western Red Cedars (12-28m tall!)

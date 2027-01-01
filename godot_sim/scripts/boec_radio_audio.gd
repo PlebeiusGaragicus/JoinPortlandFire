@@ -6,6 +6,8 @@ extends Node
 ##     matched to real FMA 09 dispatch targets from sim_runtime.json!
 ##   - Immediate MVC dispatch radio callout (`announce_mvc`) and crisp procedural tactical radio
 ##     status chirps/chimes (`play_status_radio`: hydrant connected, fire knockdown, ceiling pulled)!
+##   - `announce_call_type(type, address)`: tones + voice when a recorded callout fits the call type,
+##     tones + radio squelch burst when none does (medical_overdose, gas_leak, car_fire, ...).
 ##   - Seamless 12-second East Portland day/night ambient city soundscape loops that crossfade
 ##     smoothly with `weather_ctrl.night_factor` and automatically lower volume inside Engine 9's cab!
 
@@ -19,6 +21,23 @@ const AMB_NIGHT_PATH := "res://audio/boec/amb_portland_night.wav"
 const CALL_COUNT: int = 8
 const CALL_MVC_INDEX: int = 3
 const SR_STATUS: int = 22050
+
+# Call types with a fitting voice callout. First match wins. Types with no recording are left out on purpose:
+# a voice reading the wrong incident is worse than no voice.
+const CALL_TYPE_VOICES: Array = [
+	[3, ["mvc", "motor vehicle", "vehicle crash", "car crash", "entrapment", "extrication", "collision"]],
+	[6, ["fuel spill", "hazmat", "hazardous"]],
+	[7, ["care facility", "assisted living"]],
+	[8, ["brush", "grass fire", "wildland"]],
+	[5, ["smoke investigation", "hospital"]],
+	[4, ["fire alarm", "school"]],
+	[2, ["residential", "house fire", "apartment"]],
+	[1, ["structure fire", "commercial", "box alarm", "building fire"]],
+]
+# Checked first, because some of these also contain words from the table above
+const CALL_TYPES_WITHOUT_VOICE: Array[String] = [
+	"medical", "overdose", "cardiac", "gas leak", "natural gas", "car fire", "vehicle fire", "into building", "into structure",
+]
 const SILENT_DB: float = -80.0
 
 var world_data: WorldData
@@ -49,6 +68,7 @@ var _wav_status_hydrant: AudioStreamWAV
 var _wav_status_knockdown: AudioStreamWAV
 var _wav_status_ceiling: AudioStreamWAV
 var _wav_status_ack: AudioStreamWAV
+var _wav_squelch: AudioStreamWAV
 
 # AudioStreamPlayers
 var _tones_player: AudioStreamPlayer
@@ -62,6 +82,7 @@ var _initialized: bool = false
 var _pending_call_idx: int = -1
 var _pending_call_delay: float = 0.0
 var _pending_call_summary: String = ""
+var _pending_squelch: bool = false
 var _smoothed_night: float = 0.0
 var _smoothed_cab: float = 0.0
 var _smoothed_rain: float = 0.0
@@ -137,6 +158,8 @@ func _enable_seamless_loop(wav: AudioStreamWAV) -> void:
 	var frames := roundi(wav.get_length() * float(wav.mix_rate))
 	if wav.format == AudioStreamWAV.FORMAT_16_BITS and wav.data.size() > 0:
 		frames = wav.data.size() / (2 * ch)
+		# Godot's resampler reads a few frames past loop_end. Repeat the opening there or the seam ticks.
+		wav.data = wav.data + wav.data.slice(0, 8 * ch)
 	wav.loop_mode = AudioStreamWAV.LOOP_FORWARD
 	wav.loop_begin = 0
 	wav.loop_end = maxi(1, frames)
@@ -274,10 +297,52 @@ func announce_mvc(address: String = "", play_tones: bool = false) -> void:
 	dispatch_announced.emit(CALL_MVC_INDEX, summary)
 
 
+func resolve_call_type(call_type: String) -> int:
+	## Callout index (1..8) whose recording fits this call type, or 0 if none does.
+	var k := call_type.to_lower().replace("_", " ").replace("-", " ").strip_edges()
+	for word in CALL_TYPES_WITHOUT_VOICE:
+		if word in k:
+			return 0
+	for row: Array in CALL_TYPE_VOICES:
+		for word: String in row[1]:
+			if word in k:
+				return row[0]
+	return 0
+
+
+func announce_call_type(call_type: String, address: String = "") -> void:
+	## Station 9 tones, then the matching voice callout, or a radio squelch burst if there is no recording.
+	## The recordings name their own addresses, so show `address` on screen. dispatch_announced carries it,
+	## with callout_index 0 when no voice played.
+	_ensure_initialized()
+	var call_idx := resolve_call_type(call_type)
+	var summary := call_type.replace("_", " ").strip_edges().capitalize().replace("Mvc", "MVC")
+	if summary.is_empty():
+		summary = "FMA 09 Dispatch"
+	if not address.strip_edges().is_empty():
+		summary += " — " + address.strip_edges()
+
+	_stop_dispatch_channels()
+	_pending_call_summary = summary
+	if call_idx > 0:
+		_pending_call_idx = call_idx
+		last_announced_callout = "boec_call_%02d.wav" % call_idx
+	else:
+		_pending_squelch = true
+		last_announced_callout = TONES_PATH.get_file()
+	if _tones_player != null and _tones_player.is_inside_tree() and _tones_player.stream != null:
+		_tones_player.volume_db = tones_volume_db + (cab_radio_boost_db if inside_cab else 0.0)
+		_tones_player.play()
+	else:
+		_pending_call_delay = 0.01   # no tones to wait for
+	dispatch_announced.emit(call_idx, summary)
+
+
 func play_station_tones() -> void:
 	## Plays only the Station 9 Quick-Call II alerting chime without queuing a voice callout.
 	_ensure_initialized()
 	_pending_call_idx = -1
+	_pending_squelch = false
 	_pending_call_delay = 0.0
 	if _tones_player != null and _tones_player.is_inside_tree() and _tones_player.stream != null:
 		_tones_player.stop()
@@ -320,7 +385,7 @@ func stop_radio() -> void:
 func is_radio_busy() -> bool:
 	var t_on := _tones_player != null and _tones_player.playing
 	var v_on := _voice_player != null and _voice_player.playing
-	return t_on or v_on or _pending_call_idx > 0
+	return t_on or v_on or _pending_call_idx > 0 or _pending_squelch
 
 
 func get_ambient_mix_state() -> Dictionary:
@@ -346,6 +411,7 @@ func _count_loaded_calls() -> int:
 
 func _stop_dispatch_channels() -> void:
 	_pending_call_idx = -1
+	_pending_squelch = false
 	_pending_call_delay = 0.0
 	if _tones_player != null and _tones_player.playing:
 		_tones_player.stop()
@@ -354,7 +420,7 @@ func _stop_dispatch_channels() -> void:
 
 
 func _on_tones_finished() -> void:
-	if _pending_call_idx >= 1 and _pending_call_idx <= CALL_COUNT:
+	if _pending_squelch or (_pending_call_idx >= 1 and _pending_call_idx <= CALL_COUNT):
 		# Natural 100ms radio breath between Quick-Call tone drop and dispatcher keying up
 		_pending_call_delay = 0.10
 
@@ -364,10 +430,14 @@ func _play_callout_wav(call_idx: int) -> void:
 	if _wav_calls.is_empty() or _wav_calls[arr_idx] == null:
 		push_warning("BOECRadioAudio: callout WAV #%d is not loaded." % call_idx)
 		return
+	_play_voice_clip(_wav_calls[arr_idx])
+
+
+func _play_voice_clip(clip: AudioStreamWAV) -> void:
 	if _voice_player == null or not _voice_player.is_inside_tree():
 		return
 	_voice_player.stop()
-	_voice_player.stream = _wav_calls[arr_idx]
+	_voice_player.stream = clip
 	_voice_player.volume_db = radio_volume_db + (cab_radio_boost_db if inside_cab else 0.0)
 	_voice_player.play()
 
@@ -380,13 +450,17 @@ func _process(delta: float) -> void:
 	var dt := clampf(delta, 0.0, 0.15)
 
 	# 1. Fire queued BOEC voice callout smoothly right after Quick-Call tones finish
-	if _pending_call_idx > 0 and _pending_call_delay > 0.0:
+	if (_pending_call_idx > 0 or _pending_squelch) and _pending_call_delay > 0.0:
 		_pending_call_delay -= dt
 		if _pending_call_delay <= 0.0:
 			var idx := _pending_call_idx
 			_pending_call_idx = -1
 			_pending_call_delay = 0.0
-			_play_callout_wav(idx)
+			if _pending_squelch:
+				_pending_squelch = false
+				_play_voice_clip(_wav_squelch)
+			else:
+				_play_callout_wav(idx)
 
 	# 2. Auto-detect Engine 9 cab occupancy unless manually overridden
 	if not _manual_cab_override:
@@ -488,6 +562,27 @@ func _bake_status_radio_wavs() -> void:
 	_wav_status_ceiling = _bake_radio_status_clip(rng, [1046.5, 784.0, 1046.5], [0.070, 0.070, 0.115], 0.022)
 	# Default Motorola MDC-1200 inspired status ack chirp
 	_wav_status_ack = _bake_radio_status_clip(rng, [1200.0, 1800.0], [0.060, 0.090], 0.018)
+	# Dispatcher keys up with no recorded voice: open carrier, then the squelch closes
+	_wav_squelch = _bake_squelch_burst(rng)
+
+
+func _bake_squelch_burst(rng: RandomNumberGenerator) -> AudioStreamWAV:
+	var n := int(0.62 * SR_STATUS)
+	var buf := PackedFloat32Array()
+	buf.resize(n)
+	var hi := 0.0
+	var lo := 0.0
+	for i in range(n):
+		var t := float(i) / SR_STATUS
+		hi += (rng.randf_range(-1.0, 1.0) - hi) * 0.55
+		lo += (hi - lo) * 0.10
+		var level := 0.10 + 0.55 * exp(-t * 30.0)   # key-up crash settles to a quiet carrier
+		if t > 0.40:
+			level = 0.65 * minf(1.0, (t - 0.40) / 0.004)   # unkey: full noise until the squelch snaps shut
+		if t > 0.58:
+			level *= maxf(0.0, 1.0 - (t - 0.58) / 0.006)
+		buf[i] = clampf((hi - lo) * 1.3 * level + 0.35 * sin(TAU * 1750.0 * t) * exp(-t * 240.0), -0.92, 0.92)
+	return _samples_to_wav16(buf, SR_STATUS)
 
 
 func _bake_radio_status_clip(

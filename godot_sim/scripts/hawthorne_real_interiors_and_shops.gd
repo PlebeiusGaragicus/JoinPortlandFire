@@ -43,7 +43,7 @@ const WEST_FACE := Vector3(-1, 0, 0)
 ## Real businesses. y = sign centre above grade, w/h = sign board, goods = window display contents.
 const SHOPS: Array[Dictionary] = [
 	{"name": "BAGDAD THEATER & PUB", "addr": "3702 SE Hawthorne", "x": -252.9, "z": -147.1, "n": SOUTH, "y": 2.72, "w": 4.6, "h": 0.5, "board": Color(0.30, 0.04, 0.06), "ink": Color(1.0, 0.76, 0.34), "neon": "PUB", "goods": "", "suite": "bagdad", "suite_x": -244.7},
-	{"name": "BACKSTAGE BAR", "addr": "3702 SE Hawthorne", "x": -234.6, "z": -147.02, "n": SOUTH, "y": 3.4, "w": 4.2, "h": 0.66, "board": Color(0.06, 0.05, 0.09), "ink": Color(0.25, 0.85, 1.0), "neon": "POOL", "goods": "bottles", "heater": true},
+	{"name": "BACKSTAGE BAR", "addr": "3702 SE Hawthorne", "x": -234.6, "z": -147.02, "n": SOUTH, "y": 3.4, "w": 4.2, "h": 0.66, "board": Color(0.06, 0.05, 0.09), "ink": Color(0.25, 0.85, 1.0), "neon": "POOL", "goods": "bottles", "display_z": -1.4, "heater": true},
 	{"name": "POWELL'S BOOKS ON HAWTHORNE", "addr": "3723 SE Hawthorne", "x": -234.88, "z": -168.63, "n": NORTH, "y": 3.42, "w": 8.4, "h": 0.62, "board": Color(0.72, 0.06, 0.07), "ink": Color(1.0, 0.96, 0.88), "neon": "BOOKS", "goods": "", "suite": "powells"},
 	{"name": "THE FRESH POT", "addr": "3729 SE Hawthorne", "x": -224.13, "z": -168.58, "n": NORTH, "y": 3.42, "w": 6.4, "h": 0.62, "board": Color(0.13, 0.20, 0.17), "ink": Color(1.0, 0.86, 0.58), "neon": "ESPRESSO", "goods": "", "suite": "freshpot", "deck": -2.55, "heater": true},
 	{"name": "MEMENTO", "addr": "3707 SE Hawthorne", "x": -257.7, "z": -168.73, "n": NORTH, "y": 3.5, "w": 5.0, "h": 0.74, "board": Color(0.47, 0.12, 0.11), "ink": Color(0.98, 0.92, 0.80), "neon": "GIFTS", "goods": "gifts"},
@@ -639,7 +639,7 @@ func _build_shop(shop: Dictionary) -> void:
 	var eave := float(obb[6]) - (0.6 if obb.size() == 7 else 0.0) - frame.origin.y
 	_build_sign(shop, 0.47 if eave < float(shop["y"]) + float(shop["h"]) * 0.5 + 0.1 else 0.0)
 	if String(shop.get("goods", "")) != "":
-		_build_window_display(String(shop["goods"]))
+		_build_window_display(String(shop["goods"]), float(shop.get("display_z", 0.0)))
 	_build_sidewalk(shop, frame)
 	if shop.has("suite"):
 		var sx: float = shop.get("suite_x", x)
@@ -695,23 +695,25 @@ func _build_sign(shop: Dictionary, out: float) -> void:
 
 
 ## Glass display case against the wall, left of centre, with three lit shelves.
-func _build_window_display(goods: String) -> void:
-	var w := 2.5
-	var d := 0.42
-	var cx := -2.0
-	_box(Vector3(cx, 0.24, d * 0.5), Vector3(w, 0.48, d), WOOD, 1.0)
-	_box(Vector3(cx, 2.14, d * 0.5), Vector3(w, 0.08, d), WOOD, 1.0)
-	_box(Vector3(cx, 1.28, 0.21), Vector3(w - 0.1, 1.64, 0.02), Color(0.86, 0.80, 0.68))
-	for sx: float in [-1.0, 1.0]:
-		_box(Vector3(cx + sx * (w * 0.5 - 0.03), 1.28, d * 0.5), Vector3(0.06, 1.64, d), WOOD, 1.0)
-	_gbox(Vector3(cx, 2.08, d - 0.06), Vector3(w - 0.2, 0.025, 0.03), WARM, 1.1)
-	for s in range(3):
-		var y := 0.50 + 0.52 * s
-		_box(Vector3(cx, y, 0.31), Vector3(w - 0.12, 0.025, 0.18), OAK, 1.0)
-		var x := cx - w * 0.5 + 0.18
-		while x < cx + w * 0.5 - 0.18:
-			x += _display_item(goods, Vector3(x, y + 0.013, 0.31))
-	_glass(Vector3(cx, 1.28, d - 0.01), Vector3(w - 0.1, 1.64, 0.012))
+func _build_window_display(goods: String, z_offset: float = 0.0) -> void:
+	_at(Vector3(0.0, 0.0, z_offset), 0.0, func() -> void:
+		var w := 2.5
+		var d := 0.42
+		var cx := -2.0
+		_box(Vector3(cx, 0.24, d * 0.5), Vector3(w, 0.48, d), WOOD, 1.0)
+		_box(Vector3(cx, 2.14, d * 0.5), Vector3(w, 0.08, d), WOOD, 1.0)
+		_box(Vector3(cx, 1.28, 0.21), Vector3(w - 0.1, 1.64, 0.02), Color(0.86, 0.80, 0.68))
+		for sx: float in [-1.0, 1.0]:
+			_box(Vector3(cx + sx * (w * 0.5 - 0.03), 1.28, d * 0.5), Vector3(0.06, 1.64, d), WOOD, 1.0)
+		_gbox(Vector3(cx, 2.08, d - 0.06), Vector3(w - 0.2, 0.025, 0.03), WARM, 1.1)
+		for s in range(3):
+			var y := 0.50 + 0.52 * s
+			_box(Vector3(cx, y, 0.31), Vector3(w - 0.12, 0.025, 0.18), OAK, 1.0)
+			var x := cx - w * 0.5 + 0.18
+			while x < cx + w * 0.5 - 0.18:
+				x += _display_item(goods, Vector3(x, y + 0.013, 0.31))
+		_glass(Vector3(cx, 1.28, d - 0.01), Vector3(w - 0.1, 1.64, 0.012))
+	)
 	stats["window_displays"] += 1
 
 

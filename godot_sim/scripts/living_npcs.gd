@@ -24,6 +24,74 @@ const BUILDING_MARGIN := 0.55         # shoulder room kept between a patrol line
 const MAX_CURB_SHIFT := 1.2           # how far a patrol may squeeze toward the curb to pass a building
 const MIN_PATROL_LEN := 36.0
 
+# V11 City-Wide Pedestrian Bubble Streaming + GTA Interactive NPCs
+const PED_STREAM_INTERVAL := 1.4      # seconds between amortized sidewalk streaming passes
+const PED_STREAM_MAX_PER_PASS := 3    # max walkers/dog-walkers relocated per pass
+const PED_STREAM_FAR_DIST := 300.0    # non-riding walkers beyond 300 m may recycle
+const PED_STREAM_MIN_DIST := 85.0     # never pop an NPC closer than 85 m to camera
+const PED_STREAM_MAX_DIST := 210.0    # outer sidewalk placement band
+const PED_BUBBLE_TARGET := 16         # desired lively sidewalk density within 210 m
+const BUBBLE_POOL_SIZE := 4           # pooled billboard Label3D speech bubbles (zero per-NPC cost)
+const BUBBLE_DURATION := 4.5
+const BUBBLE_FADE_TIME := 0.85
+
+const PORTLAND_NAMES := [
+	"Maya", "Liam", "Chloe", "Sam", "Priya", "Owen", "Tessa", "Noah",
+	"Hannah", "Diego", "Claire", "Devon", "Naomi", "Gabe", "Zoe", "Ethan",
+	"Nora", "Caleb", "Iris", "Ruby", "Lucas", "Simone", "Theo", "Audrey",
+	"Mateo", "Elena", "Julian", "Keiko", "Avery", "Ben", "Mila", "Rowan",
+	"Sadie", "Omar", "Clara", "Isaac", "Nadia", "Finn", "Phoebe", "Leo",
+]
+const WALKER_PERSONAS := [
+	"Sunnyside Resident", "Hawthorne Local", "Belmont Regular",
+	"Richmond Neighbor", "Buckman Local", "Laurelhurst Resident",
+]
+const DOG_PERSONAS := [
+	"Laurelhurst Dog Walker", "Sunnyside Dog Walker", "Hawthorne Dog Walker", "Mt. Tabor Dog Walker",
+]
+const JOGGER_PERSONAS := ["Runner", "Mt. Tabor Hiker", "Laurelhurst Runner"]
+
+## Extra outer FMA 09 sidewalk corridors for camera-bubble streaming (ZERO extra NPC nodes spawned!):
+## [street, axis (0 = x, 1 = z), from, to, sidewalk offset, neighborhood]
+const OUTER_SIDEWALK_PATROLS := [
+	["stark_west", 0, -1760.0, -680.0, 7.40, "Buckman"],
+	["stark_west", 0, -1760.0, -680.0, -7.40, "Buckman"],
+	["stark_west", 0, -640.0, -72.0, 7.40, "Sunnyside"],
+	["stark_west", 0, -640.0, -72.0, -7.40, "Sunnyside"],
+	["stark_east", 0, 240.0, 840.0, 7.40, "North Tabor"],
+	["stark_east", 0, 240.0, 840.0, -7.40, "North Tabor"],
+	["stark_east", 0, 910.0, 1520.0, 7.40, "Mt. Tabor"],
+	["stark_east", 0, 910.0, 1520.0, -7.40, "Mt. Tabor"],
+	["se_50th", 1, -100.0, 560.0, 8.20, "Mt. Tabor"],
+	["se_50th", 1, -100.0, 560.0, -8.20, "Mt. Tabor"],
+	["se_50th", 1, 660.0, 1340.0, 8.20, "Richmond"],
+	["se_50th", 1, 660.0, 1340.0, -8.20, "Richmond"],
+	["se_30th", 1, -930.0, -672.0, 7.40, "Laurelhurst"],
+	["se_30th", 1, -930.0, -672.0, -7.40, "Laurelhurst"],
+	["se_30th", 1, -618.0, -186.0, 7.40, "Sunnyside"],
+	["se_30th", 1, -618.0, -186.0, -7.40, "Sunnyside"],
+	["glisan_east", 0, 120.0, 840.0, 8.20, "Laurelhurst"],
+	["glisan_east", 0, 120.0, 840.0, -8.20, "Laurelhurst"],
+	["glisan_east", 0, 910.0, 1820.0, 8.20, "North Tabor"],
+	["glisan_east", 0, 910.0, 1820.0, -8.20, "North Tabor"],
+	["glisan_west", 0, -880.0, -240.0, 7.40, "Kerns"],
+	["glisan_west", 0, -880.0, -240.0, -7.40, "Kerns"],
+	["division", 0, -1600.0, -600.0, 8.40, "Division"],
+	["division", 0, -1600.0, -600.0, -8.40, "Division"],
+	["division", 0, 210.0, 840.0, 8.40, "Richmond"],
+	["division", 0, 210.0, 840.0, -8.40, "Richmond"],
+	["division", 0, 910.0, 1820.0, 8.40, "Mt. Tabor"],
+	["division", 0, 910.0, 1820.0, -8.40, "Mt. Tabor"],
+	["hawthorne", 0, -1520.0, -600.0, 8.40, "Buckman"],
+	["hawthorne", 0, -1520.0, -600.0, -8.40, "Buckman"],
+	["hawthorne", 0, 420.0, 800.0, 8.40, "Mt. Tabor"],
+	["hawthorne", 0, 420.0, 800.0, -8.40, "Mt. Tabor"],
+	["belmont", 0, -1330.0, -630.0, 7.80, "Buckman"],
+	["belmont", 0, -1330.0, -630.0, -7.80, "Buckman"],
+	["belmont", 0, 420.0, 1160.0, 7.80, "Mt. Tabor"],
+	["belmont", 0, 420.0, 1160.0, -7.80, "Mt. Tabor"],
+]
+
 const PED_MODEL := "res://assets_v4/anim_pedestrian_casual.glb"
 const DOG_MODEL := "res://assets_v4/anim_dog_trotting.glb"
 const CAT_MODEL := "res://assets_v4/anim_stray_cat.glb"
@@ -271,6 +339,18 @@ class CityNPC:
 	var ahead: CityNPC                      # the rider in front of us in the boarding queue
 	var bus: TrafficManager.AIVehicle
 	var step_up: float = 0.0
+	# V11 Eastside Portland identity & interactive state
+	var npc_id: int = -1
+	var npc_name: String = ""
+	var persona: String = ""
+	var talk_timer: float = 0.0
+	var react_mode: int = 0                 # 0=normal, 1=chatting, 2=evacuating, 3=watching_scene
+	var react_timer: float = 0.0
+	var react_yaw: float = 0.0
+	var evac_from: Vector3 = Vector3.ZERO
+	var evac_target_dist: float = 40.0
+	var wave_timer: float = 0.0
+	var bubble_label: Label3D = null
 
 
 class BusStop:
@@ -366,6 +446,13 @@ var _tick: int = 0
 var _time: float = 0.0
 var _model_i: int = 0
 var _dog_i: int = 0
+var _stream_patrols: Array[Dictionary] = []    # {path, dodge, group, bbox, busy}
+var _stream_accum: float = 0.0
+var _stream_relocated_total: int = 0
+var _bubble_pool: Array[Dictionary] = []       # [{label, owner, timer, max_time}, ...]
+var _active_emergency_pos: Vector3 = Vector3.INF
+var _emergency_alert_age: float = 999.0
+var _line_counter: int = 0
 
 
 func spawn_living_npcs(wd: WorldData, e9: Engine9Controller = null, traffic_mgr_ref: TrafficManager = null) -> void:
@@ -384,6 +471,8 @@ func spawn_living_npcs(wd: WorldData, e9: Engine9Controller = null, traffic_mgr_
 		else:
 			push_warning("LivingCityNPCManager: %s is missing. Run scripts/build_v9_animated_characters.py and re-import." % p)
 	_build_leash_mesh()
+	_build_bubble_pool()
+	_stream_patrols.clear()
 	_load_obstacles()
 	_probe = TrafficManager.SurfaceProbe.new()
 	_probe.add_glb("res://assets_v4/pbot_sidewalks_v4.glb")
@@ -399,6 +488,7 @@ func spawn_living_npcs(wd: WorldData, e9: Engine9Controller = null, traffic_mgr_
 			_spawn_patrol(center, float(row[4]), row[5], row[6], 0, row[0] == "chavez")
 		for row: Array in PARK_PATROLS:
 			_spawn_patrol(TrafficManager.LanePath.smooth_centerline(row[0] as Array, 1.5), 0.0, row[1], row[2], row[3], false)
+		_build_outer_streaming_patrols()
 		for row: Array in BUS_STOPS:
 			_spawn_bus_stop(row)
 		if not bus_stops.is_empty():
@@ -811,6 +901,7 @@ func _spawn_group(center: PackedVector2Array, shift: PackedFloat32Array, off: fl
 	var path := _bake_path(center, off)
 	var dodge := _clear_dodge(path, shift)
 	var group: Array = []
+	_register_stream_patrol(path, dodge, group, busy)
 	var kinds: Array[Kind] = []
 	for i in range(total):
 		# Interleave so dog-walkers are spread out along the block.
@@ -840,6 +931,94 @@ func _spawn_group(center: PackedVector2Array, shift: PackedFloat32Array, off: fl
 		n.lat = n.lat_target
 		n.yaw = _travel_yaw(n)
 		group.append(n)
+
+
+func _register_stream_patrol(path: TrafficManager.LanePath, dodge: PackedFloat32Array, group: Array, busy: bool) -> void:
+	if path == null or path.pts.size() < 4 or path.length < MIN_PATROL_LEN:
+		return
+	var lo := Vector2(INF, INF)
+	var hi := Vector2(-INF, -INF)
+	for p in path.pts:
+		lo.x = minf(lo.x, p.x)
+		lo.y = minf(lo.y, p.z)
+		hi.x = maxf(hi.x, p.x)
+		hi.y = maxf(hi.y, p.z)
+	_stream_patrols.append({
+		"path": path,
+		"dodge": dodge,
+		"group": group,
+		"bbox": Rect2(lo, hi - lo),
+		"busy": busy,
+	})
+
+
+func _build_outer_streaming_patrols() -> void:
+	## Pre-bakes outer FMA 09 corridor & neighborhood side-street sidewalk patrols (Stark, SE 50th, SE 30th,
+	## Glisan, outer Division/Hawthorne/Belmont, plus Richmond/Sunnyside/Buckman/Mt. Tabor collectors)
+	## for zero-draw-cost camera-bubble pedestrian recycling.
+	for row: Array in OUTER_SIDEWALK_PATROLS:
+		var center := _slice(_centerline(row[0], 2.5), row[1], row[2], row[3])
+		if center.size() < 4:
+			continue
+		var path := _bake_path(center, float(row[4]))
+		var dodge := _bake_dodge(path)
+		_register_stream_patrol(path, dodge, [], false)
+
+	if world_data == null:
+		return
+	var skip_kw := ["Powell", "Circle", "Sandy"]
+	var extra_lanes: Array = []
+	for lane: Dictionary in world_data.traffic_lanes:
+		var nm := str(lane.get("name", ""))
+		var bad := false
+		for k: String in skip_kw:
+			if k in nm:
+				bad = true
+				break
+		var hw := str(lane.get("hw", ""))
+		if bad or not TrafficManager.ROAD_HALF_WIDTH.has(hw):
+			continue
+		var pts: Array = lane.get("pts", [])
+		if pts.size() < 2:
+			continue
+		var total := 0.0
+		for i in range(pts.size() - 1):
+			total += Vector2(float(pts[i][0]), float(pts[i][1])).distance_to(Vector2(float(pts[i + 1][0]), float(pts[i + 1][1])))
+		if total >= 200.0:
+			extra_lanes.append([total, lane])
+	extra_lanes.sort_custom(func(a: Array, b: Array) -> bool: return float(a[0]) > float(b[0]))
+	var added_streets := 0
+	for item: Array in extra_lanes:
+		if added_streets >= 24:
+			break
+		var lane: Dictionary = item[1]
+		var pts: Array = lane["pts"]
+		var mid := Vector2(float(pts[pts.size() / 2][0]), float(pts[pts.size() / 2][1]))
+		if _has_nearby_stream_patrol(mid, 38.0):
+			continue
+		var hw := str(lane["hw"])
+		var side_off := float(TrafficManager.ROAD_HALF_WIDTH[hw]) + 1.55
+		var center := TrafficManager.LanePath.smooth_centerline(pts, 3.0)
+		if center.size() < 4:
+			continue
+		for sgn: float in [1.0, -1.0]:
+			var path := _bake_path(center, side_off * sgn)
+			var dodge := _bake_dodge(path)
+			_register_stream_patrol(path, dodge, [], false)
+		added_streets += 1
+
+
+func _has_nearby_stream_patrol(pt: Vector2, tol: float) -> bool:
+	var tol2 := tol * tol
+	for sp: Dictionary in _stream_patrols:
+		var box: Rect2 = sp["bbox"]
+		if not box.grow(tol).has_point(pt):
+			continue
+		var path: TrafficManager.LanePath = sp["path"]
+		for i in range(0, path.pts.size(), 4):
+			if Vector2(path.pts[i].x, path.pts[i].z).distance_squared_to(pt) < tol2:
+				return true
+	return false
 
 
 func _spawn_bus_stop(row: Array) -> void:
@@ -901,6 +1080,17 @@ func _join_stop(n: CityNPC, b: BusStop) -> void:
 func _make_npc(kind: Kind) -> CityNPC:
 	var n := CityNPC.new()
 	n.kind = kind
+	n.npc_id = npcs.size()
+	n.npc_name = PORTLAND_NAMES[(n.npc_id * 7 + n.npc_id / 5) % PORTLAND_NAMES.size()]
+	match kind:
+		Kind.DOG_WALKER:
+			n.persona = DOG_PERSONAS[n.npc_id % DOG_PERSONAS.size()]
+		Kind.JOGGER:
+			n.persona = JOGGER_PERSONAS[n.npc_id % JOGGER_PERSONAS.size()]
+		Kind.WAITING:
+			n.persona = "TriMet Commuter"
+		_:
+			n.persona = WALKER_PERSONAS[n.npc_id % WALKER_PERSONAS.size()]
 	n.phase = _rng.randf() * TAU
 	n.mood = _rng.randf() * 100.0
 	n.size = _rng.randf_range(0.94, 1.05)
@@ -1145,12 +1335,15 @@ func _spawn_crows(row: Array) -> void:
 func _physics_process(delta: float) -> void:
 	_tick += 1
 	_time += delta
+	_emergency_alert_age = minf(_emergency_alert_age + delta, 999.0)
 	if traffic_ref == null and _tick % 60 == 0:
 		_find_traffic()
-	var cam := get_viewport().get_camera_3d()
-	var eye := cam.global_position if cam != null else Vector3.ZERO
+	var cam := get_viewport().get_camera_3d() if is_inside_tree() and get_viewport() != null else null
+	var eye := cam.global_position if cam != null else ((engine9_ref.global_position if engine9_ref.is_inside_tree() else engine9_ref.position) if engine9_ref != null and is_instance_valid(engine9_ref) else Vector3.ZERO)
 	if _tick % 4 == 0:
 		_watch_buses(eye)
+	_stream_pedestrian_bubble(delta, eye)
+	_update_speech_bubbles(delta)
 	for i in range(npcs.size()):
 		var n := npcs[i]
 		if n.ride == Ride.ABOARD:
@@ -1159,11 +1352,13 @@ func _physics_process(delta: float) -> void:
 		if n.dog_rig != null and n.dog_rig.tier != tier:
 			_set_tier(n.dog_rig, n.dog, n.body.position.distance_squared_to(eye))
 		# Nobody can read a gait from afar, so distant characters advance in fewer, longer steps.
-		var every := 1 if tier < 2 else (MID_STRIDE if tier == 2 else FAR_STRIDE)
+		var every := 1 if (tier < 2 or n.react_mode != 0) else (MID_STRIDE if tier == 2 else FAR_STRIDE)
 		if (i + _tick) % every != 0:
 			continue
 		var dt := delta * float(every)
-		if n.ride == Ride.NONE or n.ride == Ride.STROLL:
+		if n.react_mode != 0:
+			_step_npc_reaction(n, dt)
+		elif n.ride == Ride.NONE or n.ride == Ride.STROLL:
 			if every > 2 or (i + _tick) % 6 == 0:
 				_look_around(n)
 			_walk(n, dt)
@@ -1317,7 +1512,7 @@ func _pose_person(n: CityNPC) -> void:
 		return
 	var t := _time + n.mood
 	var gait := clampf(n.cur_speed / maxf(n.speed, 0.1), 0.0, 1.0)
-	var jog := n.kind == Kind.JOGGER
+	var jog := n.kind == Kind.JOGGER or n.react_mode == 2
 	var sl := sin(n.phase)
 	var cl := cos(n.phase)
 	var swing := (JOG_SWING if jog else HIP_SWING) * gait
@@ -1359,8 +1554,29 @@ func _pose_person(n: CityNPC) -> void:
 			glance *= 0.4
 		else:
 			glance = sin(t * 0.31) * 0.75
-	r.arm_l.rotation = Vector3(arm_l, 0.0, -0.05)
-	r.arm_r.rotation = Vector3(arm_r, 0.0, 0.05)
+	var arm_l_z := -0.05
+	var arm_r_z := 0.05
+	if n.react_mode == 1:
+		# Chatting: subtle friendly head nod + raised hand wave (off-hand if holding a dog leash).
+		nod = sin(t * 5.8) * 0.13
+		glance = sin(t * 1.8) * 0.08
+		if n.wave_timer > 0.0:
+			var wf := clampf(n.wave_timer / 0.35, 0.0, 1.0)
+			var sway := sin(t * 9.5) * 0.22 * wf
+			if n.dog != null:
+				arm_l = lerpf(arm_l, 2.25, wf)
+				elbow_l = lerpf(elbow_l, 0.62, wf)
+				arm_l_z = -0.32 + sway
+			else:
+				arm_r = lerpf(arm_r, 2.25, wf)
+				elbow_r = lerpf(elbow_r, 0.62, wf)
+				arm_r_z = 0.32 + sway
+	elif n.react_mode == 3:
+		# Watching emergency scene from a safe distance.
+		nod = 0.04
+		glance = sin(t * 0.75) * 0.14
+	r.arm_l.rotation = Vector3(arm_l, 0.0, arm_l_z)
+	r.arm_r.rotation = Vector3(arm_r, 0.0, arm_r_z)
 	r.forearm_l.rotation.x = elbow_l
 	r.forearm_r.rotation.x = elbow_r
 	r.head.rotation = Vector3(nod, glance, 0.0)
@@ -1510,7 +1726,7 @@ func _open_doors(b: BusStop) -> void:
 	var last: CityNPC = null
 	for i in range(b.slots.size()):
 		var n := b.slots[i]
-		if n == null or n.ride != Ride.WAIT:
+		if n == null or n.ride != Ride.WAIT or n.react_mode != 0:
 			continue
 		b.slots[i] = null
 		n.slot = -1
@@ -1895,3 +2111,480 @@ func _next_crow_act(c: GroundCrow) -> void:
 	else:
 		c.act = CrowDo.IDLE
 		c.dur = _rng.randf_range(0.5, 2.4)
+
+
+# --- V11 Dynamic Pedestrian Bubble Streaming & GTA Interactive NPCs ---------------------------------------------
+
+func _build_bubble_pool() -> void:
+	for entry: Dictionary in _bubble_pool:
+		var old_lbl := entry.get("label") as Label3D
+		if old_lbl != null and is_instance_valid(old_lbl):
+			old_lbl.queue_free()
+	_bubble_pool.clear()
+	for i in range(BUBBLE_POOL_SIZE):
+		var lbl := Label3D.new()
+		lbl.name = "NPCSpeechBubble_%d" % i
+		lbl.billboard = BaseMaterial3D.BILLBOARD_ENABLED
+		lbl.font_size = 28
+		lbl.pixel_size = 0.0046
+		lbl.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+		lbl.width = 560.0
+		lbl.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+		lbl.vertical_alignment = VERTICAL_ALIGNMENT_BOTTOM
+		lbl.modulate = Color(0.98, 0.99, 1.0, 1.0)
+		lbl.outline_modulate = Color(0.05, 0.07, 0.11, 0.96)
+		lbl.outline_size = 12
+		lbl.visibility_range_end = 56.0
+		lbl.visible = false
+		add_child(lbl)
+		_bubble_pool.append({"label": lbl, "owner": null, "timer": 0.0, "max_time": BUBBLE_DURATION})
+
+
+func _show_speech_bubble(n: CityNPC, text: String, duration: float = BUBBLE_DURATION) -> void:
+	if _bubble_pool.is_empty() or n == null:
+		return
+	var chosen: Dictionary = {}
+	for entry: Dictionary in _bubble_pool:
+		if entry["owner"] == n:
+			chosen = entry
+			break
+	if chosen.is_empty():
+		for entry: Dictionary in _bubble_pool:
+			if entry["owner"] == null or float(entry["timer"]) <= 0.0:
+				chosen = entry
+				break
+	if chosen.is_empty():
+		chosen = _bubble_pool[0]
+		for entry: Dictionary in _bubble_pool:
+			if float(entry["timer"]) < float(chosen["timer"]):
+				chosen = entry
+	var prev_owner := chosen["owner"] as CityNPC
+	if prev_owner != null and prev_owner != n and prev_owner.bubble_label == chosen["label"]:
+		prev_owner.bubble_label = null
+	var lbl := chosen["label"] as Label3D
+	chosen["owner"] = n
+	chosen["timer"] = duration
+	chosen["max_time"] = duration
+	n.bubble_label = lbl
+	lbl.text = "%s: \"%s\"" % [n.npc_name, text]
+	lbl.modulate = Color(0.98, 0.99, 1.0, 1.0)
+	lbl.outline_modulate = Color(0.05, 0.07, 0.11, 0.96)
+	var base_p := n.body.global_position if n.body.is_inside_tree() else n.body.position
+	lbl.position = base_p + Vector3(0.0, 2.08 * n.size, 0.0)
+	lbl.visible = true
+
+
+func _update_speech_bubbles(delta: float) -> void:
+	for entry: Dictionary in _bubble_pool:
+		var t := float(entry["timer"])
+		if t <= 0.0:
+			continue
+		var lbl := entry["label"] as Label3D
+		var owner := entry["owner"] as CityNPC
+		t -= delta
+		entry["timer"] = t
+		if t <= 0.0 or owner == null or owner.ride == Ride.ABOARD or not is_instance_valid(owner.body):
+			entry["timer"] = 0.0
+			entry["owner"] = null
+			if owner != null and owner.bubble_label == lbl:
+				owner.bubble_label = null
+			lbl.visible = false
+			continue
+		var base_p := owner.body.global_position if owner.body.is_inside_tree() else owner.body.position
+		lbl.position = base_p + Vector3(0.0, 2.08 * owner.size, 0.0)
+		var alpha := clampf(t / BUBBLE_FADE_TIME, 0.0, 1.0)
+		lbl.modulate = Color(0.98, 0.99, 1.0, alpha)
+		lbl.outline_modulate = Color(0.05, 0.07, 0.11, 0.96 * alpha)
+
+
+func _step_npc_reaction(n: CityNPC, dt: float) -> void:
+	match n.react_mode:
+		1:  # Chatting with player
+			n.talk_timer -= dt
+			n.wave_timer = maxf(0.0, n.wave_timer - dt)
+			n.cur_speed = move_toward(n.cur_speed, 0.0, 6.0 * dt)
+			n.yaw = rotate_toward(n.yaw, n.react_yaw, 5.5 * dt)
+			if n.talk_timer <= 0.0:
+				n.react_mode = 0
+				n.paused = false
+		2:  # Evacuating briskly away from an emergency along their sidewalk
+			n.react_timer -= dt
+			n.wave_timer = maxf(0.0, n.wave_timer - dt)
+			var p := n.path.pos_at(n.s)
+			var d_away := Vector2(p.x - n.evac_from.x, p.z - n.evac_from.z).length()
+			var evac_spd := maxf(n.speed * 1.75, 2.55)
+			n.cur_speed = move_toward(n.cur_speed, evac_spd, 6.0 * dt)
+			var want := _travel_yaw(n)
+			var err := wrapf(want - n.yaw, -PI, PI)
+			n.yaw = wrapf(n.yaw + clampf(err, -6.0 * dt, 6.0 * dt), -PI, PI)
+			var stride := n.cur_speed * clampf(cos(err), 0.25, 1.0)
+			n.s += stride * dt * float(n.heading)
+			n.phase = fposmod(n.phase + stride * dt * PI / (1.15 * n.size), TAU * 64.0)
+			n.lat = move_toward(n.lat, _keep_right(n, false), 0.8 * dt)
+			var at_end := (n.s >= n.s_hi - 0.3 and n.heading > 0) or (n.s <= n.s_lo + 0.3 and n.heading < 0)
+			n.s = clampf(n.s, n.s_lo, n.s_hi)
+			if d_away >= n.evac_target_dist or n.react_timer <= 0.0 or at_end:
+				n.cur_speed = 0.0
+				n.react_mode = 3
+				n.react_timer = 9.0
+				var cur_p := n.path.pos_at(n.s)
+				var to_em := Vector2(n.evac_from.x - cur_p.x, n.evac_from.z - cur_p.z)
+				if to_em.length_squared() > 0.01:
+					n.react_yaw = atan2(-to_em.x, -to_em.y)
+		3:  # Watching emergency scene from a safe distance
+			n.react_timer -= dt
+			n.cur_speed = move_toward(n.cur_speed, 0.0, 5.0 * dt)
+			n.yaw = rotate_toward(n.yaw, n.react_yaw, 4.0 * dt)
+			if n.react_timer <= 0.0:
+				n.react_mode = 0
+				if n.ride == Ride.WAIT and n.stop != null and n.slot >= 0:
+					n.ride = Ride.RETURN
+		_:
+			n.react_mode = 0
+
+
+func _pick_away_heading(n: CityNPC, hazard: Vector3) -> int:
+	var h2 := Vector2(hazard.x, hazard.z)
+	var p_fwd := n.path.pos_at(clampf(n.s + 4.0, n.s_lo, n.s_hi))
+	var p_bwd := n.path.pos_at(clampf(n.s - 4.0, n.s_lo, n.s_hi))
+	var d_fwd := Vector2(p_fwd.x, p_fwd.z).distance_squared_to(h2)
+	var d_bwd := Vector2(p_bwd.x, p_bwd.z).distance_squared_to(h2)
+	return 1 if d_fwd >= d_bwd else -1
+
+
+func _stream_pedestrian_bubble(dt: float, focus: Vector3, force: bool = false) -> int:
+	## Amortized camera-bubble recycling (~1.4 s cadence, max 3 distant walkers/dog-walkers relocated per pass)
+	## so every neighborhood across the 4 km x 4 km city has lively sidewalks at zero extra draw cost.
+	if not force:
+		_stream_accum += dt
+		if _stream_accum < PED_STREAM_INTERVAL:
+			return 0
+		_stream_accum = 0.0
+	if npcs.is_empty() or _stream_patrols.is_empty():
+		return 0
+	var focus2 := Vector2(focus.x, focus.z)
+	var near_cnt := get_npc_count_near(focus, PED_STREAM_MAX_DIST)
+	if near_cnt >= PED_BUBBLE_TARGET:
+		return 0
+
+	# Collect distant non-riding, non-interacting WALKER / DOG_WALKER NPCs (> 300 m from camera).
+	var eligible: Array = []
+	var far2 := PED_STREAM_FAR_DIST * PED_STREAM_FAR_DIST
+	for n in npcs:
+		if n.ride != Ride.NONE or n.react_mode != 0 or n.talk_timer > 0.0:
+			continue
+		if n.kind != Kind.WALKER and n.kind != Kind.DOG_WALKER:
+			continue
+		if n.body == null or not is_instance_valid(n.body):
+			continue
+		var p := n.body.global_position if n.body.is_inside_tree() else n.body.position
+		var d2 := Vector2(p.x, p.z).distance_squared_to(focus2)
+		if d2 > far2:
+			eligible.append([d2, n])
+	if eligible.is_empty():
+		return 0
+	eligible.sort_custom(func(a: Array, b: Array) -> bool: return float(a[0]) > float(b[0]))
+
+	# Find valid sidewalk patrols with segments in [85, 210] m of camera.
+	var cands: Array[Dictionary] = []
+	for sp: Dictionary in _stream_patrols:
+		var box: Rect2 = sp["bbox"]
+		if not box.grow(PED_STREAM_MAX_DIST + 10.0).has_point(focus2):
+			continue
+		var path: TrafficManager.LanePath = sp["path"]
+		var slots := PackedFloat32Array()
+		var n_pts := path.pts.size()
+		var step := 2 if n_pts > 36 else 1
+		for i in range(1, n_pts - 1, step):
+			var s_val := path.cum[i]
+			if s_val < 1.5 or s_val > path.length - 1.5:
+				continue
+			var d := Vector2(path.pts[i].x, path.pts[i].z).distance_to(focus2)
+			if d >= PED_STREAM_MIN_DIST and d <= PED_STREAM_MAX_DIST:
+				slots.append(s_val)
+		if slots.is_empty():
+			continue
+		var grp: Array = sp["group"]
+		var score := (500.0 if grp.size() < 3 else 0.0) - float(grp.size()) * 40.0 + _rng.randf_range(0.0, 15.0)
+		cands.append({"patrol": sp, "slots": slots, "score": score})
+	if cands.is_empty():
+		return 0
+	cands.sort_custom(func(a: Dictionary, b: Dictionary) -> bool: return float(a["score"]) > float(b["score"]))
+
+	var relocated := 0
+	for item: Array in eligible:
+		if relocated >= PED_STREAM_MAX_PER_PASS or near_cnt >= PED_BUBBLE_TARGET:
+			break
+		var n: CityNPC = item[1]
+		var chosen_cand: Dictionary = cands[relocated % cands.size()]
+		var sp: Dictionary = chosen_cand["patrol"]
+		var path: TrafficManager.LanePath = sp["path"]
+		var slots: PackedFloat32Array = chosen_cand["slots"]
+		var grp: Array = sp["group"]
+		var placed := false
+		var start_i := _rng.randi_range(0, slots.size() - 1)
+		for k in range(mini(slots.size(), 12)):
+			var s_pick := slots[(start_i + k * 2) % slots.size()]
+			var p_pick := path.pos_at(s_pick)
+			var p2 := Vector2(p_pick.x, p_pick.z)
+			if p2.distance_to(focus2) < PED_STREAM_MIN_DIST:
+				continue
+			var clear := true
+			for o in grp:
+				if o is CityNPC and o != n:
+					var op := (o as CityNPC).body.position
+					if Vector2(op.x, op.z).distance_squared_to(p2) < 3.5 * 3.5:
+						clear = false
+						break
+			if not clear:
+				continue
+			if n.others != null:
+				n.others.erase(n)
+			n.path = path
+			n.dodge = sp["dodge"]
+			n.others = grp
+			n.s_lo = 0.6
+			n.s_hi = path.length - 0.6
+			n.s = s_pick
+			n.heading = 1 if _rng.randf() < 0.5 else -1
+			n.cur_speed = n.speed
+			n.paused = false
+			n.lat_target = _keep_right(n, false)
+			n.lat = n.lat_target
+			n.yaw = _travel_yaw(n)
+			if not grp.has(n):
+				grp.append(n)
+			n.rig.tier = -1
+			if n.dog_rig != null:
+				n.dog_rig.tier = -1
+			_place(n)
+			relocated += 1
+			_stream_relocated_total += 1
+			near_cnt += 1
+			placed = true
+			break
+		if not placed:
+			continue
+	return relocated
+
+
+func stream_pedestrians_around(focus_pos: Vector3) -> int:
+	## Runs one immediate sidewalk bubble streaming pass around `focus_pos`.
+	return _stream_pedestrian_bubble(PED_STREAM_INTERVAL, focus_pos, true)
+
+
+func get_npc_count_near(center: Vector3, radius: float = 220.0) -> int:
+	## Count active (non-ABOARD) pedestrian NPCs within horizontal `radius` metres of `center`.
+	var r2 := radius * radius
+	var c2 := Vector2(center.x, center.z)
+	var count := 0
+	for n in npcs:
+		if n.ride == Ride.ABOARD or n.body == null or not is_instance_valid(n.body):
+			continue
+		var p := n.body.global_position if n.body.is_inside_tree() else n.body.position
+		if Vector2(p.x, p.z).distance_squared_to(c2) <= r2:
+			count += 1
+	return count
+
+
+func get_nearest_interactable_npc(player_pos: Vector3, max_dist: float = 3.3) -> Dictionary:
+	## Finds the closest on-foot NPC within `max_dist` metres for [E] Talk / Warn / Evacuate.
+	## Excludes TriMet riders currently ABOARD.
+	var best: CityNPC = null
+	var best_d2 := max_dist * max_dist
+	var best_pos := Vector3.ZERO
+	for n in npcs:
+		if n.ride == Ride.ABOARD or n.ride == Ride.BOARD or n.ride == Ride.ALIGHT:
+			continue
+		if n.body == null or not is_instance_valid(n.body):
+			continue
+		var p := n.body.global_position if n.body.is_inside_tree() else n.body.position
+		if absf(p.y - player_pos.y) > 2.6:
+			continue
+		var d2 := Vector2(p.x - player_pos.x, p.z - player_pos.z).distance_squared_to(Vector2.ZERO)
+		if d2 <= best_d2:
+			best_d2 = d2
+			best = n
+			best_pos = p
+	if best == null:
+		return {"found": false, "npc_id": -1, "node": null, "pos": Vector3.ZERO, "name": "", "prompt": ""}
+	var near_em := _active_emergency_pos.is_finite() and _emergency_alert_age < 35.0 \
+		and Vector2(best_pos.x - _active_emergency_pos.x, best_pos.z - _active_emergency_pos.z).length() <= 65.0
+	var prompt := "[E] Warn / Evacuate %s" % best.npc_name if near_em \
+		else "[E] Talk to %s (%s)" % [best.npc_name, best.persona]
+	return {
+		"found": true,
+		"npc_id": best.npc_id,
+		"node": best.body,
+		"pos": best_pos,
+		"name": best.npc_name,
+		"prompt": prompt,
+	}
+
+
+func interact_with_npc(player_pos: Vector3, context: Dictionary = {}) -> Dictionary:
+	## GTA-style [E] interaction: turns NPC smoothly toward player, pauses to chat with wave/nod &
+	## Portland context-aware 3D speech bubble, OR triggers brisk 40 m evacuation when near an emergency!
+	var max_dist := float(context.get("max_dist", 3.6))
+	var info := get_nearest_interactable_npc(player_pos, max_dist)
+	if not bool(info.get("found", false)):
+		return {"did": "", "npc_name": "", "line": "", "node": null}
+	var idx := int(info["npc_id"])
+	if idx < 0 or idx >= npcs.size():
+		return {"did": "", "npc_name": "", "line": "", "node": null}
+	var n := npcs[idx]
+	var npos: Vector3 = info["pos"]
+
+	var em_active := bool(context.get("emergency_active", false))
+	var em_pos: Vector3 = context.get("emergency_pos", Vector3.INF) if context.has("emergency_pos") else _active_emergency_pos
+	if not em_active and _active_emergency_pos.is_finite() and _emergency_alert_age < 35.0:
+		em_active = true
+		em_pos = _active_emergency_pos
+	var call_type := str(context.get("call_type", "")).to_lower()
+	var equipped_tool := str(context.get("equipped_tool", "")).to_lower()
+
+	var should_evac := em_active and em_pos.is_finite() \
+		and Vector2(npos.x - em_pos.x, npos.z - em_pos.z).length() <= 65.0
+
+	if should_evac:
+		_active_emergency_pos = em_pos
+		_emergency_alert_age = 0.0
+		n.react_mode = 2
+		n.evac_from = em_pos
+		n.evac_target_dist = 40.0
+		n.react_timer = 15.0
+		n.talk_timer = 0.0
+		n.wave_timer = 0.8
+		n.heading = _pick_away_heading(n, em_pos)
+		var line := _pick_evac_dialogue(n, call_type)
+		_show_speech_bubble(n, line, BUBBLE_DURATION)
+		return {"did": "evacuated", "npc_name": n.npc_name, "line": line, "node": n.body}
+
+	var to_player := Vector2(player_pos.x - npos.x, player_pos.z - npos.z)
+	if to_player.length_squared() > 0.001:
+		n.react_yaw = atan2(-to_player.x, -to_player.y)
+	n.react_mode = 1
+	n.talk_timer = 3.8
+	n.wave_timer = 2.2
+	n.cur_speed = 0.0
+	var line := _pick_chat_dialogue(n, npos, equipped_tool, context)
+	_show_speech_bubble(n, line, BUBBLE_DURATION)
+	return {"did": "talked", "npc_name": n.npc_name, "line": line, "node": n.body}
+
+
+func alert_npcs_near_emergency(center: Vector3, radius: float = 48.0, evacuate_radius: float = 24.0) -> int:
+	## Alerts pedestrians near an incident: NPCs within `evacuate_radius` jog briskly away along their sidewalk,
+	## and NPCs between `evacuate_radius..radius` pause and turn to watch from a safe distance.
+	_active_emergency_pos = center
+	_emergency_alert_age = 0.0
+	var c2 := Vector2(center.x, center.z)
+	var alerted := 0
+	var bubbled := 0
+	for n in npcs:
+		if n.ride == Ride.ABOARD or n.body == null or not is_instance_valid(n.body):
+			continue
+		var p := n.body.global_position if n.body.is_inside_tree() else n.body.position
+		var d := Vector2(p.x, p.z).distance_to(c2)
+		if d > radius:
+			continue
+		alerted += 1
+		if d <= evacuate_radius:
+			n.react_mode = 2
+			n.evac_from = center
+			n.evac_target_dist = maxf(40.0, radius)
+			n.react_timer = 16.0
+			n.talk_timer = 0.0
+			n.heading = _pick_away_heading(n, center)
+			if bubbled < 2:
+				_show_speech_bubble(n, _pick_evac_dialogue(n, "emergency"), 3.8)
+				bubbled += 1
+		else:
+			n.react_mode = 3
+			n.evac_from = center
+			n.react_timer = 14.0
+			n.talk_timer = 0.0
+			n.cur_speed = 0.0
+			var to_c := c2 - Vector2(p.x, p.z)
+			if to_c.length_squared() > 0.001:
+				n.react_yaw = atan2(-to_c.x, -to_c.y)
+	return alerted
+
+
+func _pick_evac_dialogue(n: CityNPC, call_type: String) -> String:
+	_line_counter += 1
+	var lines: Array[String] = []
+	if "gas" in call_type or "leak" in call_type or "hazmat" in call_type:
+		lines = [
+			"Whoa, I smell gas too — clearing the block right now!",
+			"Copy that, Engine 9! Getting upwind away from the leak!",
+			"Moving back past the corner — stay safe out there!",
+		]
+	elif "crash" in call_type or "mvc" in call_type or "extrication" in call_type:
+		lines = [
+			"Giving you room for the jaws — heading down the sidewalk!",
+			"That crash looked bad! Clearing the intersection for you!",
+			"On it, firefighter — stepping well back from the wreckage!",
+		]
+	elif "fire" in call_type or "smoke" in call_type:
+		lines = [
+			"That smoke is thick! Getting clear of your hose lines now!",
+			"Heading down the block — thanks for getting here fast, Station 9!",
+			"Clearing out right now! Hope everyone made it out okay!",
+		]
+	else:
+		lines = [
+			"Got it — clearing the sidewalk so Engine 9 has room!",
+			"Stepping way back right now! Be safe, Portland Fire!",
+			"Copy that — moving down the block out of your way!",
+		]
+	if n.dog != null:
+		lines.append("Come on buddy, let's jog clear of the scene for the firefighters!")
+	return lines[(n.npc_id + _line_counter) % lines.size()]
+
+
+func _pick_chat_dialogue(n: CityNPC, npos: Vector3, equipped_tool: String, context: Dictionary) -> String:
+	_line_counter += 1
+	var wx: WeatherLightingController = null
+	if traffic_ref != null and traffic_ref.weather_ref != null:
+		wx = traffic_ref.weather_ref
+	elif engine9_ref != null and engine9_ref.weather_ctrl != null:
+		wx = engine9_ref.weather_ctrl
+	var is_rain := bool(context.get("is_rain", false)) or (wx != null and (wx.weather == WeatherLightingController.Weather.RAIN or wx.rain_intensity > 0.25))
+	var is_night := bool(context.get("is_night", false)) or (wx != null and wx.night_factor > 0.45)
+	var e9_near := engine9_ref != null and is_instance_valid(engine9_ref) and (engine9_ref.global_position if engine9_ref.is_inside_tree() else engine9_ref.position).distance_to(npos) < 28.0
+
+	var pool: Array[String] = []
+	if equipped_tool != "":
+		if "pike" in equipped_tool:
+			pool.append("Whoa, six-foot pike pole! Hope you don't have to pull any ceilings today.")
+		elif "axe" in equipped_tool or "halligan" in equipped_tool:
+			pool.append("Serious irons you're carrying — Station 9 never messes around!")
+		elif "hose" in equipped_tool:
+			pool.append("Ready to lay line! Just yell if you need us off the sidewalk.")
+	if n.dog != null:
+		pool.append("My pup always perks up when Engine 9 rolls down Chavez!")
+		pool.append("Just a quick loop around the block before the Portland drizzle picks up.")
+	if is_rain:
+		pool.append("Classic Eastside rain — good thing nobody in Portland owns an umbrella.")
+		pool.append("Stay dry out there! Slick streets on Hawthorne tonight.")
+	if is_night:
+		pool.append("Quiet night over here on the Eastside — appreciate Station 9 holding it down!")
+		pool.append("Those Engine 9 strobes light up half of Sunnyside after dark.")
+	if e9_near:
+		pool.append("Engine 9 is looking sharp today! Love seeing the Pierce rig out on Chavez.")
+		pool.append("Hey Station 9! Thanks for watching out for the neighborhood.")
+	if n.kind == Kind.WAITING:
+		pool.append("Waiting on TriMet — swear the 75 always shows up two minutes after I check.")
+		pool.append("Heading down Hawthorne once the bus pulls in. Have a safe shift!")
+	elif n.kind == Kind.JOGGER:
+		pool.append("Trying to beat my Mt. Tabor stair loop PR — stay safe out there!")
+		pool.append("Great air for a run through Laurelhurst today! Keep up the good work!")
+	if pool.is_empty():
+		pool = [
+			"Hey Station 9! Grabbing coffee over on Hawthorne — hope it's a quiet shift.",
+			"Morning! Always glad to see Portland Fire out in Sunnyside.",
+			"Chavez traffic's wild today — glad you guys have Opticom on those lights!",
+			"Appreciate everything Engine 9 does for Southeast Portland!",
+			"Just walking over toward Belmont — stay safe if the tones drop!",
+		]
+	return pool[(n.npc_id + _line_counter) % pool.size()]
