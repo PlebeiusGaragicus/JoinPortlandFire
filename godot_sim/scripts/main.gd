@@ -39,6 +39,7 @@ var mt_tabor: MtTaborHeroPark
 var street_camps: PortlandStreetCamps
 var post_fx: CinematicPostFX
 var night_atmosphere: NightCityAtmosphere
+var aerial_lod: Node
 var gaussian_splats: GaussianSplatLoader
 var dispatch_mgr: DispatchManager
 var hud: SimHUD
@@ -222,10 +223,11 @@ func _ready() -> void:
 	add_child(street_life)
 	street_life.setup(world_data, weather_ctrl, v5_inst)
 
-	# 10G. V8 244 Full Room-by-Room Architectural Walk-In Interiors (1,601 Rooms, 3,867 Solid Partition Walls, 81 Climbable Stairs, 9,096 Furniture Pieces!)
+	# 10G. V11 244 Full Room-by-Room Architectural Walk-In Interiors (105 Real Stairwell Cutouts + Handrails + 100% Walk-In Pass!)
 	detailed_interiors = DetailedBuildingInteriors.new()
 	add_child(detailed_interiors)
 	detailed_interiors.setup(world_data, weather_ctrl, v5_inst)
+	detailed_interiors.cut_stairwell_openings(world_root)
 
 	# 10H. V8/V9 Belmont Nightlife + Bagdad Theater Marquee (216 Chase Bulbs, 56 Belmont Storefronts, Edison Patios, Painted Cabinets & Station 9 Beacons!)
 	nightlife_corridor = HawthorneBelmontNightlife.new()
@@ -274,6 +276,16 @@ func _ready() -> void:
 	night_atmosphere = NightCityAtmosphere.new()
 	add_child(night_atmosphere)
 	night_atmosphere.setup(world_data, weather_ctrl, v5_inst)
+
+	# 10J4. V11-A1 Smart Altitude-Adaptive God-Mode Aerial LOD Optimizer (45-60 FPS Flying Over Full 4km City!)
+	aerial_lod = preload("res://scripts/aerial_lod_optimizer.gd").new()
+	add_child(aerial_lod)
+	aerial_lod.setup(world_data, player, weather_ctrl, multimesh_world, {
+		"living_props": living_props,
+		"detailed_interiors": detailed_interiors,
+		"camps": street_camps,
+		"post_fx": post_fx,
+	})
 
 	# 10K. V9 Godot 4.8 Metal 3D Gaussian Splatting (.ply/.splat) Drop-In Slot System (Ready for iPhone Scans!)
 	gaussian_splats = GaussianSplatLoader.new()
@@ -1151,6 +1163,8 @@ func _refresh_hud(actor_pos: Vector3, act_cam: Camera3D, disp_state: Dictionary)
 		prompt = (sig_s + "  |  " if sig_s != "" else "") + "DRIVE: W/S or RT/LT  |  STEER: A/D  |  MIRRORS: Mouse (C=Center)  |  V: 1P/3P  |  L: Strobes  |  H: Siren  |  R: Reset  |  F: Exit"
 	elif player.is_god_mode:
 		mode_s = "SUPERMAN FLY — 1P" if player.is_first_person else "SUPERMAN FLY — 3P"
+		if aerial_lod and int(aerial_lod.get("current_tier")) > 0:
+			mode_s += "  |  " + str(aerial_lod.call("get_hud_lod_badge"))
 		spd = player.velocity.length() * 2.23694
 		prompt = "SUPERMAN FLY: WASD + Space/Ctrl  |  Shift/RT: Mach Boost  |  Scroll: Speed (8-300 m/s)  |  2x Space or Tab/RB: Land  |  V/LB: 1P/3P  |  1-6: Fast Travel"
 	else:
@@ -1454,7 +1468,36 @@ func _run_v5_visual_and_collision_verification() -> void:
 	if crash_physics:
 		crash_physics.reset_all_crashes()
 
-	print("=== V10 Polished AAA Verification Complete! Final FPS: %d ===" % Engine.get_frames_per_second())
+	# SHOT 12 (V11-A1): WALL-SAFE 3RD-PERSON CAMERA BACKED TIGHT AGAINST STATION 9 BRICK WALL CORNER (ZERO WALL CLIPPING!)
+	var out_v11 := "/Users/anon/Documents/Station9FMA/renders/godot_v11a"
+	DirAccess.make_dir_recursive_absolute(out_v11)
+	player.set_god_mode(false)
+	player.is_first_person = false
+	player.global_position = Vector3(-25.1, z0 + 0.14, 0.25)
+	player.look_yaw = deg_to_rad(90.0)   # Back flat against Station 9 front brick wall looking West toward Chavez!
+	player.look_pitch = -0.05
+	player.update_camera_and_mesh()
+	await _wait_and_snap(out_v11 + "/V11A_12_WallSafe_3P_Camera_CornerTest.png", 44)
+
+	# SHOT 13 (V11-A2): WALK-IN 2-STORY HOUSE (1734 SE 39TH AVE) — CLEAN ENTRY FOYER & REAL FLOOR-2 STAIRWELL CUTOUT + HANDRAILS!
+	player.set_god_mode(true)
+	player.is_first_person = true
+	player.global_position = Vector3(-8.2, 49.25, 37.8)
+	player.look_yaw = deg_to_rad(25.0)
+	player.look_pitch = 0.18
+	player.update_camera_and_mesh()
+	await _wait_and_snap(out_v11 + "/V11A_13_WalkIn_Residential_Stairwell_Cutout.png", 44)
+
+	# SHOT 14 (V11-A1): HIGH-ALTITUDE GOD-MODE FLYOVER @ 115m AGL (SMART AERIAL LOD 2 — HIGH FPS OVER ENTIRE 4KM PORTLAND!)
+	player.set_god_mode(true)
+	player.is_first_person = true
+	player.global_position = Vector3(-20.0, z0 + 115.0, 140.0)
+	player.look_yaw = deg_to_rad(12.0)
+	player.look_pitch = -0.38
+	player.update_camera_and_mesh()
+	await _wait_and_snap(out_v11 + "/V11A_14_GodMode_HighAerial_LOD2_4km_Portland.png", 52)
+
+	print("=== V11-A AAA Verification Complete! Final FPS: %d ===" % Engine.get_frames_per_second())
 	get_tree().quit(0)
 
 

@@ -19,7 +19,7 @@ const INSTANCES_PATH: String = "res://data/sim_v4_instances.json"
 const INTERIOR_CULL: float = 85.0
 const SIGN_CULL: float = 320.0
 const STREET_CELL: float = 80.0
-const DOOR_W: float = 1.65
+const DOOR_W: float = 1.80
 const CURB_MARGIN: float = 0.40
 const ENERGY_DAY: float = 0.75
 const ENERGY_NIGHT: float = 2.60
@@ -401,6 +401,7 @@ var _b: Batch
 var _t: Transform3D = Transform3D.IDENTITY
 var _room: AABB
 var _bounded: bool = false
+var _door_x: float = 0.0
 var _solids: Array = []
 
 
@@ -672,7 +673,13 @@ func _glass(p: Vector3, s: Vector3, rot: Basis = Basis.IDENTITY) -> void:
 
 
 func _solid(p: Vector3, s: Vector3) -> void:
-	_solids.append([_t * Transform3D(Basis.IDENTITY, p), s])
+	var xf := _t * Transform3D(Basis.IDENTITY, p)
+	if _bounded:
+		var box := xf * AABB(-s * 0.5, s)
+		var foyer := AABB(Vector3(_door_x - DOOR_W * 0.5 - 0.20, 0.0, -2.05), Vector3(DOOR_W + 0.40, 2.40, 1.85))
+		if box.intersects(foyer):
+			return
+	_solids.append([xf, s])
 
 
 func _at(p: Vector3, yaw: float, draw: Callable) -> void:
@@ -903,12 +910,15 @@ func _display_item(goods: String, p: Vector3) -> float:
 
 
 func _build_sidewalk(shop: Dictionary, frame: Transform3D) -> void:
+	var has_suite := shop.has("suite")
+	var suite_door := float(SUITES[String(shop["suite"])]["door"]) if has_suite and SUITES.has(String(shop["suite"])) else 999.0
 	if shop.has("deck"):
 		var length := 3.6
 		var dep := 1.15
 		var dx := float(shop["deck"])
 		var c := frame * Vector3(dx, 0.0, 0.12 + dep * 0.5)
-		if _sidewalk_ok(c, Vector2(length * 0.5, dep * 0.5)):
+		var door_ok := (not has_suite) or absf(dx - suite_door) >= length * 0.5 + DOOR_W * 0.5 + 0.45
+		if door_ok and _sidewalk_ok(c, Vector2(length * 0.5, dep * 0.5)):
 			_build_deck(dx, length, dep)
 			street_points.append([shop["name"] + " deck", c, Vector2(length * 0.5, dep * 0.5)])
 			stats["decks"] += 1
@@ -916,6 +926,8 @@ func _build_sidewalk(shop: Dictionary, frame: Transform3D) -> void:
 			stats["street_props_skipped"] += 1
 	if shop.get("heater", false):
 		for hx: float in [3.5, -3.5, 4.4, -4.4, 2.7]:
+			if has_suite and absf(hx - suite_door) < DOOR_W * 0.5 + 1.25:
+				continue
 			var hc := frame * Vector3(hx, 0.0, 0.72)
 			if _sidewalk_ok(hc, Vector2(0.42, 0.42)):
 				_build_heater(Vector3(hx, 0.16, 0.72))
@@ -985,16 +997,17 @@ func _build_suite(key: String, street: Transform3D, obb: Array) -> void:
 	var door := float(s["door"])
 
 	# Dynamic entrance ramp connecting exterior sidewalk smoothly up to interior floor `fy`
-	var door_world := street * Vector3(door, 0.0, 0.65)
+	var door_world := street * Vector3(door, 0.0, 0.85)
 	var front_y := _wd.sample_height(door_world.x, door_world.z)
-	var ramp_drop := maxf(0.14, fy - front_y + 0.04)
-	var avail_sw := maxf(0.85, road_clearance(Vector2(door_world.x - street.basis.z.x * 0.65, door_world.z - street.basis.z.z * 0.65)) - CURB_MARGIN)
-	var ramp_len := clampf(ramp_drop / tan(deg_to_rad(18.0)), 0.72, minf(1.65, avail_sw))
+	var ramp_drop := maxf(0.18, fy - front_y + 0.08)
+	var avail_sw := maxf(1.05, road_clearance(Vector2(door_world.x - street.basis.z.x * 0.85, door_world.z - street.basis.z.z * 0.85)) - CURB_MARGIN)
+	var ramp_len := clampf(ramp_drop / tan(deg_to_rad(15.0)), 1.15, minf(2.35, avail_sw))
 
 	# Room architectural shell (visible at SIGN_CULL = 320 m so open windows never look hollow)
 	_b = _new_batch("BDShell_" + key, frame, SIGN_CULL, _room_paint)
 	_t = Transform3D.IDENTITY
 	_bounded = false
+	_door_x = door
 	_solids = []
 	var wall: Color = s["wall"]
 	var wall_pat: float = float(s.get("wall_pat", 0.0))
@@ -1096,25 +1109,24 @@ func _build_storefront(ow: float, oh: float, door: float, ramp_len: float, ramp_
 		for i in range(1, panes):
 			_box(Vector3(run.x + rw * i / panes, oh * 0.5 + 0.20, z), Vector3(0.05, oh - 0.42, 0.10), metal, 0.0, 0.4, 0.3)
 		_glass(Vector3(mid, (0.44 + oh - 0.10) * 0.5, z), Vector3(rw, oh - 0.54, 0.015))
-		_solid(Vector3(mid, oh * 0.5, z), Vector3(rw + 0.16, oh, 0.16))
-	# Open glass door leaf swung inward so player walks right through
+		_solid(Vector3(mid, oh * 0.5, z), Vector3(maxf(0.10, rw - 0.04), oh, 0.14))
+	# Open glass door leaf swung flush out of doorway path against the right glass panel
 	var leaf_h := dh - 0.05
-	_at(Vector3(door + DOOR_W * 0.5, 0.0, -0.22), deg_to_rad(95.0), func() -> void:
+	_at(Vector3(door + DOOR_W * 0.5 + 0.02, 0.0, -0.22), deg_to_rad(86.0), func() -> void:
 		_glass(Vector3(0.72, leaf_h * 0.5, 0.0), Vector3(1.26, leaf_h - 0.22, 0.02))
 		for e: float in [0.05, 1.38]:
 			_box(Vector3(e, leaf_h * 0.5, 0.0), Vector3(0.09, leaf_h, 0.05), metal, 0.0, 0.4, 0.3)
 		for e: float in [0.07, leaf_h - 0.06]:
 			_box(Vector3(0.72, e, 0.0), Vector3(1.36, 0.11, 0.05), metal, 0.0, 0.4, 0.3)
 		_cyl(Vector3(1.26, 1.02, 0.06), 0.015, 0.46, BRASS, 0.3, 0.9))
-	# Concrete threshold ramp with side curbs smoothly bridging interior floor down to sidewalk
-	var slope := atan2(ramp_drop, ramp_len)
-	var diag := sqrt(ramp_len * ramp_len + ramp_drop * ramp_drop)
-	_box(Vector3(door, -ramp_drop * 0.5 - 0.03, ramp_len * 0.5 - 0.05),
-		Vector3(DOOR_W + 0.16, 0.08, diag + 0.12), Color(0.54, 0.53, 0.50), 0.0, 0.88, 0.0,
-		Basis(Vector3.RIGHT, slope))
-	for sx: float in [-1.0, 1.0]:
-		_box(Vector3(door + sx * (DOOR_W * 0.5 + 0.06), -ramp_drop * 0.5 - 0.01, ramp_len * 0.5 - 0.04),
-			Vector3(0.08, ramp_drop + 0.06, ramp_len + 0.04), Color(0.42, 0.41, 0.39), 0.0, 0.90)
+	# Smooth concrete threshold ramp bridging interior floor flush down to sidewalk
+	var r_in := 0.25
+	var r_run := ramp_len + r_in
+	var slope := atan2(ramp_drop, r_run)
+	var diag := sqrt(r_run * r_run + ramp_drop * ramp_drop)
+	var r_rot := Basis(Vector3.RIGHT, slope)
+	var top_mid := Vector3(door, -ramp_drop * 0.5, 0.5 * (ramp_len - r_in))
+	_box(top_mid - r_rot.y * 0.04, Vector3(DOOR_W + 0.24, 0.08, diag + 0.08), Color(0.54, 0.53, 0.50), 0.0, 0.88, 0.0, r_rot)
 
 
 # =============================================================================
@@ -2117,11 +2129,22 @@ func _open_colliders(streamer: CollisionStreamer) -> int:
 		var door: float = si["door"]
 		var rlen: float = si["ramp_len"]
 		var rdrop: float = si["ramp_drop"]
-		var slope := atan2(rdrop, rlen)
-		var diag := sqrt(rlen * rlen + rdrop * rdrop)
-		# Walkable Layer 1 room floor + smooth dynamic entrance ramp
+		var y_crest := 0.02
+		var r_crest_z := 0.12   # Crest sits 12cm OUTSIDE floor slab edge so capsule NEVER snags on floor lip!
+		var slope := atan2(rdrop + y_crest, rlen)
+		var diag := sqrt(rlen * rlen + (rdrop + y_crest) * (rdrop + y_crest))
+		var r_rot := Basis(Vector3.RIGHT, slope)
+		var top_mid := Vector3(door, 0.5 * (y_crest - rdrop), r_crest_z + rlen * 0.5)
+		# Clear any colliding tree trunks, streetlight poles or hydrants directly in front of the door!
+		var door_wpos := f * Vector3(door, 0.0, 0.2)
+		var out_n := f.basis.z.normalized()
+		if streamer.has_method("clear_props_near"):
+			streamer.clear_props_near(door_wpos, 2.5, true)
+			streamer.clear_props_near(door_wpos + out_n * 1.4, 2.1, true)
+		# Walkable Layer 1 room floor + smooth dynamic entrance ramp + flush threshold bridge pad
 		_shape(floors, f * Transform3D(Basis.IDENTITY, Vector3(0.0, -0.15, -d * 0.5)), Vector3(w, 0.30, d))
-		_shape(floors, f * Transform3D(Basis(Vector3.RIGHT, slope), Vector3(door, -rdrop * 0.5 - 0.10, rlen * 0.5 - 0.05)), Vector3(DOOR_W + 0.16, 0.20, diag + 0.24))
+		_shape(floors, f * Transform3D(r_rot, top_mid - r_rot.y * 0.12), Vector3(DOOR_W + 0.36, 0.24, diag + 0.14))
+		_shape(floors, f * Transform3D(Basis.IDENTITY, Vector3(door, y_crest - 0.10, -0.08)), Vector3(DOOR_W + 0.36, 0.20, 0.48))
 		# Layer 2 solid ceiling, perimeter walls, front wings & interior furniture solids
 		_shape(walls, f * Transform3D(Basis.IDENTITY, Vector3(0.0, h + 0.10, -d * 0.5)), Vector3(w, 0.20, d))
 		_shape(walls, f * Transform3D(Basis.IDENTITY, Vector3(0.0, h * 0.5, -d)), Vector3(w, h, 0.20))
@@ -2156,8 +2179,8 @@ func _suite_hole(r: Array) -> Array:
 
 
 func _ring_colliders(body: StaticBody3D, r: Array, hole: Array) -> void:
-	var hu := float(r[2]) * 0.48
-	var hv := float(r[3]) * 0.48
+	var hu := float(r[2]) * 0.50
+	var hv := float(r[3]) * 0.50
 	var y0 := float(r[5])
 	var y1 := maxf(float(r[6]), y0 + 3.0)
 	var u0 := maxf(hole[0], -hu)

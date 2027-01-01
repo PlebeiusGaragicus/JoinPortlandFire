@@ -20,13 +20,17 @@ const REFRESH_INTERVAL: float = 0.25
 const RENDER_LAYER: int = 8            # visible to player/cab/chase cameras, skipped by the mirrors
 const WALL_THICKNESS: float = 0.12
 const BASEBOARD_HEIGHT: float = 0.14
-const DOOR_HEAD_HEIGHT: float = 2.10
+const DOOR_HEAD_HEIGHT: float = 2.28
+const MIN_INTERIOR_DOOR_W: float = 1.25
 const FLOOR_LIFT: float = 0.004       # avoids coplanar faces with the rendered floor slab
-const RAMP_LIFT: float = 0.06
-const STAIR_FOOT_GAP: float = 0.35     # the unfurnished strip along the front wall adds to this
-const DOOR_SWING_CLEAR: float = 0.62
-const FRONT_DOOR_HALF_WIDTH: float = 1.1
-const FRONT_DOOR_CLEAR_DEPTH: float = 1.0
+const RAMP_LIFT: float = 0.05
+const STAIR_FOOT_GAP: float = 0.12     # the unfurnished strip along the front wall adds to this
+const MIN_STAIR_WIDTH: float = 1.25
+const MIN_STAIR_RUN: float = 2.80
+const MAX_STEP_HEIGHT: float = 0.20    # strictly <= 0.22m smooth climbable steps
+const DOOR_SWING_CLEAR: float = 0.72
+const FRONT_DOOR_HALF_WIDTH: float = 0.95   # 1.90m wide clear entry foyer (>= 1.8m)
+const FRONT_DOOR_CLEAR_DEPTH: float = 1.90  # 1.90m deep clear entry foyer (>= 1.8m)
 const LAMP_LIGHT_COUNT: int = 6
 const LAMP_LIGHT_RADIUS: float = 42.0
 const FLOATS_PER_INSTANCE: int = 16    # 3x4 transform + colour
@@ -106,7 +110,9 @@ class Interior:
 	var radius: float = 8.0
 	var frame: Transform3D = Transform3D.IDENTITY     # local XZ -> world, y = 0
 	var fit: Rect2 = Rect2()
+	var walk: Rect2 = Rect2()
 	var seed_id: int = 0
+	var stories: int = 1
 	var rooms: PackedStringArray = PackedStringArray()
 	var buffers: Dictionary = {}                      # archetype -> PackedFloat32Array
 	var solids: Array[Dictionary] = []                # {"xf": Transform3D, "size": Vector3, "layer": int}
@@ -114,6 +120,9 @@ class Interior:
 	var aabb: AABB = AABB()
 	var footprints: Array[Dictionary] = []            # {"part": String, "rect": Rect2}
 	var dropped: PackedStringArray = PackedStringArray()
+	var doors_local: Array[Vector2] = []              # real visible doors in building local XZ
+	var foyer_zones: Array[Rect2] = []                # >= 1.8m x 1.8m clear entry foyer rects
+	var stairs_info: Array[Dictionary] = []           # per-flight geometry for verification & mesh cutting
 	var body: Node3D = null
 
 
@@ -125,6 +134,7 @@ var _mmis: Dictionary = {}                 # archetype -> MultiMeshInstance3D
 var _active: Dictionary = {}               # index -> true
 var _shade_mat: StandardMaterial3D = null
 var _lamp_lights: Array[OmniLight3D] = []
+var _stairwell_cuts: Array[Dictionary] = [] # {"frame": Transform3D, "well": Rect2, "floor_y": float}
 var _tick: float = 0.0
 var _last_night: float = -1.0
 
@@ -134,6 +144,8 @@ var _last_night: float = -1.0
 func setup(wd: WorldData, wx: WeatherLightingController, instances_dict: Dictionary) -> void:
 	name = "DetailedBuildingInteriors"
 	_wx = wx
+	interiors.clear()
+	_stairwell_cuts.clear()
 	var plan := _load_plan()
 	var templates: Dictionary = plan.get("templates", {})
 
@@ -148,12 +160,23 @@ func setup(wd: WorldData, wx: WeatherLightingController, instances_dict: Diction
 
 	_build_multimeshes()
 	_build_lamp_lights()
+
+	# Automatically cut real open stairwell holes out of loaded buildings_inner_v4.glb upper floor slabs!
+	var cut_res := {"stairwells_cut": 0, "triangles_cut": 0}
+	var parent := get_parent()
+	if parent != null:
+		var world_root := parent.get_node_or_null("Portland_FMA9_V5_World")
+		if world_root != null:
+			cut_res = cut_stairwell_openings(world_root)
+
 	_collect_stats()
+	stats["stairwells_cut"] = cut_res["stairwells_cut"]
+	stats["stairwell_triangles_cut"] = cut_res["triangles_cut"]
 	var origin := Vector3(0.0, wd.st9_z0 if wd != null else 48.6, 0.0)
 	_refresh(_camera_position(origin))
 	_update_night(true)
-	print("  DetailedBuildingInteriors: %d buildings, %d rooms, %d furniture pieces, %d wall panels in %d MultiMeshes" % [
-		stats["buildings"], stats["rooms"], stats["furniture"], stats["wall_panels"], _mmis.size()
+	print("  DetailedBuildingInteriors: %d buildings, %d rooms, %d stairs (%d mesh stairwells cut), %d furniture pieces, %d wall panels in %d MultiMeshes" % [
+		stats["buildings"], stats["rooms"], stats["stairs"], stats["stairwells_cut"], stats["furniture"], stats["wall_panels"], _mmis.size()
 	])
 
 
@@ -178,7 +201,7 @@ func _load_plan() -> Dictionary:
 
 
 func _record_for_walkin(w: Array, records: Array) -> Dictionary:
-	## The planned record for this collider, or a clamp-only record if the world was rebuilt since.
+	## The planned record for this collider, or a clean fallback record matching build_v4_pbr_world doors.
 	var gx := float(w[0])
 	var gz := float(w[1])
 	var lu := float(w[2])
@@ -195,12 +218,18 @@ func _record_for_walkin(w: Array, records: Array) -> Dictionary:
 	var stories := clampi(roundi((float(w[6]) - float(w[5])) / 3.1), 1, 5)
 	var hu := lu * CLAMP_FRACTION
 	var hv := lv * CLAMP_FRACTION
+	var wu := maxf(hu, lu * 0.48 - 0.14)
+	var wv := maxf(hv, lv * 0.48 - 0.14)
+	# Match build_v4_pbr_world.py exact front door placement (first bay wi == 0 along longest edge +Z)
+	var n_w := clampi(int(lu / 4.2), 1, 4)
+	var tc := 0.5 / float(n_w)
+	var real_dx := -lu * 0.5 + lu * tc
 	return {
 		"id": "", "address": "", "stories": stories, "gx": gx, "gz": gz, "lu": lu, "lv": lv, "yaw": float(w[4]),
 		"template": "portland_foursquare_2story" if stories >= 2 else "craftsman_bungalow_1story",
-		"fit_rect": [-hu, -hv, hu, hv], "walk_rect": [-hu, -hv, hu, hv],
+		"fit_rect": [-hu, -hv, hu, hv], "walk_rect": [-wu, -wv, wu, wv],
 		"floor_y": _estimate_floors(float(w[5]), float(w[6]), stories), "y_eave": float(w[6]),
-		"doors": [[0.0, lv * 0.5]],
+		"doors": [[0.0, lv * 0.5], [real_dx, lv * 0.5]],
 	}
 
 
@@ -220,10 +249,29 @@ class Ctx:
 	extends RefCounted
 	var interior: Interior
 	var fit: Rect2
+	var walk: Rect2
 	var floor_y: float
-	var blocked: Array[Rect2] = []       # walls, door swings, stairs, existing furniture
-	var occupied: Array[Dictionary] = [] # {"rect": Rect2, "id": String}
-	var placed: Dictionary = {}          # id -> {"pos": Vector2, "yaw": float}
+	var blocked: Array[Rect2] = []          # walls, door swings, stairs, foyers, existing furniture
+	var clear_corridors: Array[Rect2] = []  # foyers: partition walls carve doorway openings
+	var stair_corridors: Array[Rect2] = []  # stair shafts & landings: full floor-to-ceiling openings (NO header!)
+	var occupied: Array[Dictionary] = []    # {"rect": Rect2, "id": String}
+	var placed: Dictionary = {}             # id -> {"pos": Vector2, "yaw": float}
+
+
+func _real_doors_for_record(rec: Dictionary, lu: float, lv: float) -> Array[Vector2]:
+	## Returns the real visible doors for this building (skipping legacy center placeholder doors[0] when doors[1] exists).
+	var raw: Array = rec.get("doors", [])
+	var out: Array[Vector2] = []
+	if raw.size() >= 2:
+		for i in range(1, raw.size()):
+			out.append(Vector2(float(raw[i][0]), float(raw[i][1])))
+	elif raw.size() == 1:
+		out.append(Vector2(float(raw[0][0]), float(raw[0][1])))
+	elif not str(rec.get("template", "")).ends_with("_shell") and not str(rec.get("template", "")).begins_with("historic_") and not str(rec.get("template", "")).begins_with("cesar_"):
+		var n_w := clampi(int(lu / 4.2), 1, 4)
+		var tc := 0.5 / float(n_w)
+		out.append(Vector2(-lu * 0.5 + lu * tc, lv * 0.5))
+	return out
 
 
 func _add_interior(rec: Dictionary, templates: Dictionary) -> void:
@@ -233,7 +281,9 @@ func _add_interior(rec: Dictionary, templates: Dictionary) -> void:
 		return
 	var limit := Rect2(-lu * CLAMP_FRACTION, -lv * CLAMP_FRACTION, lu * CLAMP_FRACTION * 2.0, lv * CLAMP_FRACTION * 2.0)
 	var fit := _rect_from(rec.get("fit_rect", [])).intersection(limit)
-	if fit.size.x < 2.2 or fit.size.y < 2.2:
+	if fit.size.x < 1.8 or fit.size.y < 1.8:
+		fit = limit
+	if fit.size.x < 1.6 or fit.size.y < 1.6:
 		return
 
 	var tname := str(rec.get("template", ""))
@@ -247,28 +297,47 @@ func _add_interior(rec: Dictionary, templates: Dictionary) -> void:
 		guard += 1
 	var tmpl: Dictionary = templates.get(tname, FALLBACK_TEMPLATE)
 
+	var floor_ys: Array = rec.get("floor_y", [])
+	if floor_ys.is_empty():
+		return
+
 	var it := Interior.new()
 	it.label = str(rec.get("address", ""))
 	it.template = tname if templates.has(tname) else "built_in"
 	it.fit = fit
+	it.stories = floor_ys.size()
 	it.seed_id = absi(int(float(rec["gx"]) * 37.0) + int(float(rec["gz"]) * 91.0))
 	it.frame = Transform3D(Basis(Vector3.UP, float(rec["yaw"])), Vector3(float(rec["gx"]), 0.0, float(rec["gz"])))
 	it.radius = 0.5 * Vector2(lu, lv).length()
-
-	var floor_ys: Array = rec.get("floor_y", [])
-	if floor_ys.is_empty():
-		return
 	it.center = it.frame.origin + Vector3.UP * (float(floor_ys[0]) + 1.4)
-	var walk := _rect_from(rec.get("walk_rect", rec.get("fit_rect", [])))
-	var well := Rect2()
 
+	# Full interior walkable deck rect (flush to exterior walls with zero fall-through gap)
+	var full_inner := Rect2(-lu * 0.5 + 0.14, -lv * 0.5 + 0.14, lu - 0.28, lv - 0.28)
+	var walk := _rect_from(rec.get("walk_rect", rec.get("fit_rect", [])))
+	if not walk.has_area():
+		walk = full_inner
+	else:
+		walk = walk.merge(fit).intersection(full_inner)
+	it.walk = walk
+
+	var real_doors := _real_doors_for_record(rec, lu, lv)
+	it.doors_local = real_doors
+	for d in real_doors:
+		it.foyer_zones.append(_front_door_clearance(d, lu, lv, fit))
+
+	# Map template floor definitions by 1-based level so we handle EVERY story (1..N),
+	# including multi-story buildings whose template only defines Floor 1!
+	var tmpl_floors: Dictionary = {}
 	for fl in tmpl.get("floors", []):
-		var level := int(fl.get("level", 1))
-		if level > floor_ys.size():
-			continue
+		tmpl_floors[int(fl.get("level", 1))] = fl
+
+	var prev_stair: Dictionary = {}
+	for level in range(1, floor_ys.size() + 1):
+		var fl: Dictionary = tmpl_floors.get(level, {})
 		var c := Ctx.new()
 		c.interior = it
 		c.fit = fit
+		c.walk = walk
 		c.floor_y = float(floor_ys[level - 1]) + FLOOR_LIFT
 		var ceiling := float(rec.get("ceiling_y", float(rec.get("y_eave", c.floor_y + 2.8)) - 0.10))
 		if level < floor_ys.size():
@@ -278,22 +347,48 @@ func _add_interior(rec: Dictionary, templates: Dictionary) -> void:
 		if level == 1:
 			for o in rec.get("obstacles", []):
 				c.blocked.append(_rect_from(o))
-			for d in rec.get("doors", []):
-				c.blocked.append(_front_door_clearance(Vector2(float(d[0]), float(d[1])), lu, lv, fit))
-			if fl.has("stairs") and floor_ys.size() > 1:
-				well = _build_stairs(c, fl["stairs"], float(floor_ys[1]) - c.floor_y)
-				if well.has_area():
-					c.blocked.append(well.grow_individual(0.0, 0.7, 0.0, 0.7).intersection(fit))
-		elif well.has_area():
-			c.blocked.append(well.grow_individual(0.08, 0.9, 0.0, 0.0).intersection(fit))
-			_build_upper_floor(c, walk, well)
+			for foy in it.foyer_zones:
+				c.blocked.append(foy)
+				c.clear_corridors.append(foy)
+		elif not prev_stair.is_empty():
+			var incoming_well: Rect2 = prev_stair["well"]
+			var landing_clear: Rect2 = prev_stair["top_landing"]
+			c.blocked.append(incoming_well.grow(0.10))
+			c.blocked.append(landing_clear)
+			c.stair_corridors.append(incoming_well.grow(-0.02))
+			c.stair_corridors.append(landing_clear)
+			_build_upper_floor(c, walk, incoming_well, prev_stair, fl.get("walls", []))
 
-		for wl in fl.get("walls", []):
-			if _meets_min_rect(wl, fit):
-				_build_wall(c, wl, height)
-		for rm in fl.get("rooms", []):
-			if _meets_min_rect(rm, fit):
-				_furnish_room(c, rm)
+		# Build stairs up to next story whenever this building has another story above!
+		var next_stair: Dictionary = {}
+		if level < floor_ys.size():
+			var rise := float(floor_ys[level]) - c.floor_y
+			if fl.has("stairs"):
+				next_stair = _build_stairs(c, fl["stairs"], rise, level, it.foyer_zones)
+			if next_stair.is_empty():
+				next_stair = _build_auto_stairs(c, rise, level, it.foyer_zones, prev_stair)
+			if not next_stair.is_empty():
+				var sw: Rect2 = next_stair["well"]
+				var bot_l: Rect2 = next_stair["bot_landing"]
+				c.blocked.append(sw.grow(0.08))
+				c.blocked.append(bot_l)
+				c.stair_corridors.append(sw.grow(-0.02))
+				c.stair_corridors.append(bot_l)
+				it.stairs_info.append(next_stair)
+
+		if not fl.is_empty():
+			for wl in fl.get("walls", []):
+				if _meets_min_rect(wl, fit):
+					_build_wall(c, wl, height)
+			for rm in fl.get("rooms", []):
+				if _meets_min_rect(rm, fit):
+					_furnish_room(c, rm)
+		else:
+			# Coherent clean empty floor plan for upper stories not in template (2-story & 3-story walk-ins!)
+			_build_clean_empty_upper_plan(c, height, level)
+
+		prev_stair = next_stair
+
 	interiors.append(it)
 
 
@@ -321,15 +416,21 @@ func _meets_min_rect(d: Dictionary, fit: Rect2) -> bool:
 
 
 func _front_door_clearance(door: Vector2, lu: float, lv: float, fit: Rect2) -> Rect2:
-	# Keep the area just inside a street door free, whichever side of the house it is on
-	var on_z := lv * 0.5 - absf(door.y) < lu * 0.5 - absf(door.x)
+	## Strict >= 1.90m x 1.90m obstacle-free foyer zone directly inside every street/rear door!
+	var d_pz := absf(lv * 0.5 - door.y)
+	var d_mz := absf(-lv * 0.5 - door.y)
+	var d_px := absf(lu * 0.5 - door.x)
+	var d_mx := absf(-lu * 0.5 - door.x)
+	var min_d := minf(minf(d_pz, d_mz), minf(d_px, d_mx))
 	var hw := FRONT_DOOR_HALF_WIDTH
 	var dep := FRONT_DOOR_CLEAR_DEPTH
-	if on_z:
-		var z := fit.end.y - dep if door.y > 0.0 else fit.position.y
-		return Rect2(door.x - hw, z, hw * 2.0, dep)
-	var x := fit.end.x - dep if door.x > 0.0 else fit.position.x
-	return Rect2(x, door.y - hw, dep, hw * 2.0)
+	if min_d == d_pz or min_d == d_mz:
+		var cx := clampf(door.x, fit.position.x + 0.55, fit.end.x - 0.55)
+		var z0 := fit.end.y - dep if min_d == d_pz else fit.position.y
+		return Rect2(cx - hw, z0, hw * 2.0, dep)
+	var cz := clampf(door.y, fit.position.y + 0.55, fit.end.y - 0.55)
+	var x0 := fit.end.x - dep if min_d == d_px else fit.position.x
+	return Rect2(x0, cz - hw, dep, hw * 2.0)
 
 
 func _build_wall(c: Ctx, wl: Dictionary, height: float) -> void:
@@ -341,31 +442,77 @@ func _build_wall(c: Ctx, wl: Dictionary, height: float) -> void:
 	else:
 		a = c.fit.position + Vector2(float(wl["from"][0]), float(wl["from"][1])) * c.fit.size
 		b = c.fit.position + Vector2(float(wl["to"][0]), float(wl["to"][1])) * c.fit.size
+	# Ensure a -> b runs in positive coordinate order so _span_rect works consistently
+	var along_x := absf(b.x - a.x) > absf(b.y - a.y)
+	if (along_x and b.x < a.x) or (not along_x and b.y < a.y):
+		var tmp := a
+		a = b
+		b = tmp
 	var length := a.distance_to(b)
 	if length < 0.3:
 		return
-	var along_x := absf(b.x - a.x) > absf(b.y - a.y)
 
-	# Door openings as [start, end] distances from a, kept clear of the wall ends
-	var gaps: Array[Vector2] = []
+	# Collect all door openings (enforcing >= 1.25m clear width!) plus automatic cutouts for foyers & full-height stair shafts!
+	# Each entry: [start, end, full_height_bool]
+	var raw_gaps: Array[Array] = []
 	for d in wl.get("doors", []):
-		var dw := minf(float(d["w"]), length - 0.2)
-		if dw < 0.75:
+		var want_w := maxf(float(d["w"]), MIN_INTERIOR_DOOR_W)
+		if want_w >= length - 0.14:
+			raw_gaps.append([0.0, length, false])
 			continue
-		var mid := clampf(float(d["at"]) * length, dw * 0.5 + 0.1, length - dw * 0.5 - 0.1)
-		if gaps.is_empty() or mid - dw * 0.5 > gaps[-1].y + 0.2:
-			gaps.append(Vector2(mid - dw * 0.5, mid + dw * 0.5))
+		var mid := clampf(float(d["at"]) * length, want_w * 0.5 + 0.08, length - want_w * 0.5 - 0.08)
+		raw_gaps.append([mid - want_w * 0.5, mid + want_w * 0.5, false])
+
+	# Never allow a partition wall to block any entry foyer, stairwell shaft, or stair landing!
+	var wall_rect := _span_rect(a, along_x, 0.0, length, WALL_THICKNESS * 0.5)
+	for corr_pair in [[c.clear_corridors, false], [c.stair_corridors, true]]:
+		var corr_list: Array = corr_pair[0]
+		var full_h: bool = corr_pair[1]
+		for corr in corr_list:
+			if not wall_rect.intersects(corr):
+				continue
+			var inter := wall_rect.intersection(corr)
+			var g0: float
+			var g1: float
+			if along_x:
+				g0 = clampf(inter.position.x - a.x - 0.18, 0.0, length)
+				g1 = clampf(inter.end.x - a.x + 0.18, 0.0, length)
+			else:
+				g0 = clampf(inter.position.y - a.y - 0.18, 0.0, length)
+				g1 = clampf(inter.end.y - a.y + 0.18, 0.0, length)
+			if g1 - g0 < MIN_INTERIOR_DOOR_W and length >= MIN_INTERIOR_DOOR_W:
+				var gmid := clampf(0.5 * (g0 + g1), MIN_INTERIOR_DOOR_W * 0.5, length - MIN_INTERIOR_DOOR_W * 0.5)
+				g0 = gmid - MIN_INTERIOR_DOOR_W * 0.5
+				g1 = gmid + MIN_INTERIOR_DOOR_W * 0.5
+			raw_gaps.append([g0, g1, full_h])
+
+	# Sort & merge overlapping or closely spaced gaps so zero narrow floating stubs remain
+	raw_gaps.sort_custom(func(p: Array, q: Array) -> bool: return float(p[0]) < float(q[0]))
+	var gaps: Array[Array] = []
+	for g in raw_gaps:
+		if gaps.is_empty() or float(g[0]) > float(gaps[-1][1]) + 0.18:
+			gaps.append([float(g[0]), float(g[1]), bool(g[2])])
+		else:
+			gaps[-1][1] = maxf(float(gaps[-1][1]), float(g[1]))
+			gaps[-1][2] = bool(gaps[-1][2]) or bool(g[2])
 
 	var cursor := 0.0
 	for g in gaps:
-		_wall_panel(c, a, along_x, cursor, g.x, 0.0, height)
-		if height > DOOR_HEAD_HEIGHT + 0.05:
-			_wall_panel(c, a, along_x, g.x, g.y, DOOR_HEAD_HEIGHT, height)
-		_door_casing(c, a, along_x, g)
-		var swing := _span_rect(a, along_x, g.x, g.y, DOOR_SWING_CLEAR)
+		var gx0: float = g[0]
+		var gx1: float = g[1]
+		var no_header: bool = g[2]
+		if gx0 - cursor >= 0.16:
+			_wall_panel(c, a, along_x, cursor, gx0, 0.0, height)
+		var is_full_open := no_header or (gx0 <= 0.05 and gx1 >= length - 0.05)
+		if not is_full_open and height > DOOR_HEAD_HEIGHT + 0.05:
+			_wall_panel(c, a, along_x, gx0, gx1, DOOR_HEAD_HEIGHT, height)
+		if not is_full_open:
+			_door_casing(c, a, along_x, Vector2(gx0, gx1))
+		var swing := _span_rect(a, along_x, gx0, gx1, DOOR_SWING_CLEAR)
 		c.blocked.append(swing)
-		cursor = g.y
-	_wall_panel(c, a, along_x, cursor, length, 0.0, height)
+		cursor = gx1
+	if length - cursor >= 0.16:
+		_wall_panel(c, a, along_x, cursor, length, 0.0, height)
 
 
 func _span_rect(a: Vector2, along_x: bool, s0: float, s1: float, half: float) -> Rect2:
@@ -396,64 +543,298 @@ func _door_casing(c: Ctx, a: Vector2, along_x: bool, g: Vector2) -> void:
 		DOOR_HEAD_HEIGHT, DOOR_HEAD_HEIGHT + 0.11, col)
 
 
-func _build_stairs(c: Ctx, st: Dictionary, rise: float) -> Rect2:
-	## Straight flight along Z: bottom step near the front (+Z), top landing towards the back.
+func _build_stairs(c: Ctx, st: Dictionary, rise: float, level: int, foyers: Array[Rect2]) -> Dictionary:
+	## Straight flight along Z: bottom step near front (+Z), top landing towards back (-Z).
+	## Guarantees open stairwell >= 1.25m x 2.80m, step rise <= 0.20m, smooth Jolt ramp & clear top landing!
 	var hall := _resolve_rect({"rect": st["room"]}, c.fit)
-	var width := minf(float(st.get("width", 0.95)), hall.size.x * 0.46)
-	var run_len := minf(hall.size.y - STAIR_FOOT_GAP, rise * 1.2)
-	if width < 0.7 or rise < 2.0 or run_len < rise * 0.82:
+	if rise < 1.8:
 		c.interior.dropped.append("stairs")
-		return Rect2()
+		return {}
+	var width := clampf(maxf(MIN_STAIR_WIDTH, float(st.get("width", MIN_STAIR_WIDTH))), MIN_STAIR_WIDTH, maxf(MIN_STAIR_WIDTH, hall.size.x - 0.10))
 	var x1 := hall.end.x - WALL_THICKNESS * 0.5 - 0.02
 	var x0 := x1 - width
-	var z_top := hall.end.y - STAIR_FOOT_GAP - run_len
-	var steps := maxi(10, roundi(rise / 0.19))
+	# Ensure top landing clears Level 2 hall wall (at ~0.36 * fit.size.y) by >= 0.80m AND slope stays <= 42 deg!
+	var min_z_top := c.fit.position.y + 0.36 * c.fit.size.y + 0.80
+	var max_z_bot := minf(c.walk.end.y - 0.62, hall.end.y + 0.65)
+	var want_run := maxf(MIN_STAIR_RUN, rise * 1.18)
+	var run_len := clampf(want_run, MIN_STAIR_RUN, maxf(MIN_STAIR_RUN, max_z_bot - min_z_top))
+	var z_bot := hall.end.y - STAIR_FOOT_GAP
+	if z_bot - run_len < min_z_top:
+		z_bot = minf(max_z_bot, min_z_top + run_len)
+	var z_top := z_bot - run_len
+	if z_top < c.walk.position.y + 0.78:
+		z_top = c.walk.position.y + 0.78
+		z_bot = minf(c.walk.end.y - 0.55, z_top + want_run)
+		run_len = z_bot - z_top
+	# Ensure gentle climbable slope <= 43 deg (strictly < 54 deg Jolt floor_max_angle)
+	var min_slope_run := rise * 1.08
+	if run_len < min_slope_run and (c.walk.end.y - c.walk.position.y) >= min_slope_run + 1.35:
+		z_top = maxf(c.walk.position.y + 0.70, z_bot - min_slope_run)
+		z_bot = minf(c.walk.end.y - 0.58, z_top + min_slope_run)
+		run_len = z_bot - z_top
+	if run_len < 2.2:
+		return {}
+	# Verify stairs don't block a front door foyer; if they do, fall back to auto-stair placement
+	var well := Rect2(x0, z_top, width, run_len)
+	for foy in foyers:
+		if well.intersects(foy):
+			return {}
+	return _emit_stair_flight_z(c, x0, x1, z_top, z_bot, rise, level, true)
+
+
+func _build_auto_stairs(c: Ctx, rise: float, level: int, foyers: Array[Rect2], prev_stair: Dictionary) -> Dictionary:
+	## Places a coherent, wide (>= 1.25m x >= 2.80m), smoothly climbable (<= 43 deg) staircase for ANY
+	## multi-story walk-in building (apartments, 2-story craftsmans, tall storefronts, carriage houses, 3-story!).
+	if rise < 1.8:
+		return {}
+	var w_inner := c.walk.grow(-0.22)
+	var avoid: Array[Rect2] = []
+	avoid.append_array(foyers)
+	if not prev_stair.is_empty():
+		avoid.append((prev_stair["well"] as Rect2).grow(0.35))
+
+	var target_run := maxf(MIN_STAIR_RUN, rise * 1.18)
+
+	# Option A: Straight flight along Z (bottom near +Z, ascending toward -Z) when depth fits gentle slope + landings
+	if w_inner.size.y >= maxf(4.40, rise * 1.08 + 1.35) and w_inner.size.x >= 2.40:
+		var width := clampf(1.30, MIN_STAIR_WIDTH, minf(1.50, w_inner.size.x * 0.34))
+		var run_len := clampf(target_run, MIN_STAIR_RUN, w_inner.size.y - 1.40)
+		var z_bot := w_inner.end.y - 0.72
+		var z_top := z_bot - run_len
+		var candidates_x: Array[float] = [
+			w_inner.end.x - width,
+			w_inner.position.x,
+			c.fit.position.x + c.fit.size.x * 0.52,
+			c.fit.position.x + c.fit.size.x * 0.20,
+		]
+		for cx0 in candidates_x:
+			var x0 := clampf(cx0, w_inner.position.x, w_inner.end.x - width)
+			var well := Rect2(x0, z_top, width, run_len)
+			var test := well.grow_individual(0.10, 0.70, 0.10, 0.65)
+			var ok := true
+			for av in avoid:
+				if test.intersects(av):
+					ok = false
+					break
+			if ok:
+				var rail_left := (x0 - w_inner.position.x) > (w_inner.end.x - (x0 + width))
+				return _emit_stair_flight_z(c, x0, x0 + width, z_top, z_bot, rise, level, rail_left)
+
+	# Option B: Straight flight along X (bottom near +X, ascending toward -X) for shallow/wide 2-story buildings or tall ceilings!
+	if w_inner.size.x >= maxf(4.10, rise * 1.08 + 1.25) and w_inner.size.y >= 2.20:
+		var width := clampf(1.25, MIN_STAIR_WIDTH, minf(1.45, w_inner.size.y * 0.44))
+		var run_len := clampf(target_run, MIN_STAIR_RUN, w_inner.size.x - 1.25)
+		var x_bot := w_inner.end.x - 0.64
+		var x_top := x_bot - run_len
+		var candidates_z: Array[float] = [
+			w_inner.position.y,
+			w_inner.end.y - width,
+		]
+		for cz0 in candidates_z:
+			var z0 := clampf(cz0, w_inner.position.y, w_inner.end.y - width)
+			var well := Rect2(x_top, z0, run_len, width)
+			var test := well.grow_individual(0.70, 0.10, 0.65, 0.10)
+			var ok := true
+			for av in avoid:
+				if test.intersects(av):
+					ok = false
+					break
+			if ok:
+				var rail_south := (z0 - w_inner.position.y) < (w_inner.end.y - (z0 + width))
+				return _emit_stair_flight_x(c, x_top, x_bot, z0, z0 + width, rise, level, rail_south)
+
+	# Final fallback (guaranteed gentle climbable stair along the longer axis)
+	if w_inner.size.x >= w_inner.size.y:
+		var width := minf(MIN_STAIR_WIDTH, w_inner.size.y * 0.48)
+		var run_len := clampf(target_run, minf(MIN_STAIR_RUN, w_inner.size.x - 1.05), maxf(2.6, w_inner.size.x - 1.05))
+		var x_top := w_inner.position.x + 0.52
+		return _emit_stair_flight_x(c, x_top, x_top + run_len, w_inner.position.y, w_inner.position.y + width, rise, level, true)
+	var fw := minf(MIN_STAIR_WIDTH, w_inner.size.x * 0.48)
+	var fr := clampf(target_run, minf(MIN_STAIR_RUN, w_inner.size.y - 1.05), maxf(2.6, w_inner.size.y - 1.05))
+	var zt := w_inner.position.y + 0.52
+	return _emit_stair_flight_z(c, w_inner.end.x - fw, w_inner.end.x, zt, zt + fr, rise, level, true)
+
+
+func _emit_stair_flight_z(c: Ctx, x0: float, x1: float, z_top: float, z_bot: float, rise: float, level: int, rail_left: bool) -> Dictionary:
+	var width := x1 - x0
+	var run_len := z_bot - z_top
+	var steps := maxi(12, ceili(rise / MAX_STEP_HEIGHT))
 	var tread := run_len / float(steps)
+	var step_h := rise / float(steps)
 	var oak := Color(0.62, 0.43, 0.27)
-	for i in range(steps):
-		var z1 := z_top + run_len - float(i) * tread
-		var y1 := rise * float(i + 1) / float(steps) - 0.012
-		var y0 := maxf(0.0, y1 - 0.42)
-		_emit_box(c, "StairSteps", Rect2(x0, z1 - tread, width, tread), y0, y1, oak if i % 2 == 0 else oak.darkened(0.06))
-	# Handrail posts on the open side
-	for i in range(0, steps, 2):
-		var pz := z_top + run_len - (float(i) + 0.5) * tread
-		var py := rise * float(i + 1) / float(steps)
-		_emit_box(c, "WoodTrim", Rect2(x0, pz - 0.02, 0.04, 0.04), py, py + 0.88, Color(0.93, 0.92, 0.88))
-
-	# Smooth ramp collider, raised slightly above the upper slab edge. Flush, the player's capsule
-	# touches that edge early with a steep normal, which counts as a wall and stops the climb.
-	var angle := atan2(rise, run_len)
-	var ramp_len := Vector2(rise, run_len).length()
-	var mid := Vector3(0.5 * (x0 + x1), c.floor_y + rise * 0.5, z_top + run_len * 0.5)
-	var ramp_basis := Basis(Vector3.RIGHT, angle)
-	var local := Transform3D(ramp_basis, mid - ramp_basis.y * (0.08 - RAMP_LIFT) + ramp_basis.z * 0.08)
-	c.interior.solids.append({"xf": c.interior.frame * local, "size": Vector3(width, 0.16, ramp_len + 0.16), "layer": 1})
-	return Rect2(x0, z_top, width, run_len)
-
-
-func _build_upper_floor(c: Ctx, walk: Rect2, well: Rect2) -> void:
-	## Walkable upper slab around the stairwell. The visible slab is part of the building mesh.
-	var pieces: Array[Rect2] = [
-		Rect2(walk.position, Vector2(well.position.x - walk.position.x, walk.size.y)),
-		Rect2(well.end.x, walk.position.y, walk.end.x - well.end.x, walk.size.y),
-		Rect2(well.position.x, walk.position.y, well.size.x, well.position.y - walk.position.y),
-		Rect2(well.position.x, well.end.y, well.size.x, walk.end.y - well.end.y),
-	]
-	for r in pieces:
-		if r.size.x > 0.02 and r.size.y > 0.02:
-			_add_solid(c, r, -0.16, 0.0, 1)
-	# Guard rail along the open side and the foot end of the well
 	var white := Color(0.93, 0.92, 0.88)
-	var side := Rect2(well.position.x - 0.05, well.position.y, 0.05, well.size.y)
-	var foot := Rect2(well.position.x, well.end.y, well.size.x, 0.05)
-	for r in [side, foot]:
+	var rail_x := x0 if rail_left else (x1 - 0.04)
+	for i in range(steps):
+		var z1 := z_bot - float(i) * tread
+		var y1 := rise * float(i + 1) / float(steps) - 0.012
+		var y0 := maxf(0.0, y1 - 0.36)
+		_emit_box(c, "StairSteps", Rect2(x0, z1 - tread, width, tread), y0, y1, oak if i % 2 == 0 else oak.darkened(0.06))
+	for i in range(0, steps, 2):
+		var pz := z_bot - (float(i) + 0.5) * tread
+		var py := rise * float(i + 1) / float(steps)
+		_emit_box(c, "WoodTrim", Rect2(rail_x, pz - 0.02, 0.04, 0.04), py, py + 0.88, white)
+	# Sloped smooth invisible Layer-1 ramp overlay meeting Floor 2 cleanly as a true convex crest
+	var y_bot := c.floor_y - 0.02
+	var y_top := c.floor_y + rise + 0.05
+	var eff_rise := y_top - y_bot
+	var z_crest := z_top - 0.05
+	var eff_run := z_bot - z_crest
+	var angle := atan2(eff_rise, eff_run)
+	var ramp_len := Vector2(eff_rise, eff_run).length()
+	var mid := Vector3(0.5 * (x0 + x1), 0.5 * (y_bot + y_top), 0.5 * (z_crest + z_bot))
+	var ramp_basis := Basis(Vector3.RIGHT, angle)
+	var local := Transform3D(ramp_basis, mid - ramp_basis.y * 0.08 + ramp_basis.z * 0.06)
+	c.interior.solids.append({"xf": c.interior.frame * local, "size": Vector3(width, 0.16, ramp_len + 0.12), "layer": 1})
+	var well := Rect2(x0, z_top, width, run_len)
+	return {
+		"level": level,
+		"axis": "Z",
+		"well": well,
+		"top_landing": Rect2(x0 + 0.06, z_top - 0.95, maxf(0.4, width - 0.12), 0.97),
+		"bot_landing": Rect2(x0 + 0.06, z_bot - 0.02, maxf(0.4, width - 0.12), 0.95),
+		"bot_local": Vector3(0.5 * (x0 + x1), c.floor_y, minf(c.walk.end.y - 0.42, z_bot + 0.50)),
+		"top_local": Vector3(0.5 * (x0 + x1), c.floor_y + rise, maxf(c.walk.position.y + 0.42, z_top - 0.48)),
+		"floor_y": c.floor_y,
+		"upper_y": c.floor_y + rise,
+		"width": width,
+		"run_len": run_len,
+		"step_h": step_h,
+		"exit_edge": "N",
+	}
+
+
+func _emit_stair_flight_x(c: Ctx, x_top: float, x_bot: float, z0: float, z1: float, rise: float, level: int, rail_south: bool) -> Dictionary:
+	var width := z1 - z0
+	var run_len := x_bot - x_top
+	var steps := maxi(12, ceili(rise / MAX_STEP_HEIGHT))
+	var tread := run_len / float(steps)
+	var step_h := rise / float(steps)
+	var oak := Color(0.62, 0.43, 0.27)
+	var white := Color(0.93, 0.92, 0.88)
+	var rail_z := (z1 - 0.04) if rail_south else z0
+	for i in range(steps):
+		var sx1 := x_bot - float(i) * tread
+		var y1 := rise * float(i + 1) / float(steps) - 0.012
+		var y0 := maxf(0.0, y1 - 0.36)
+		_emit_box(c, "StairSteps", Rect2(sx1 - tread, z0, tread, width), y0, y1, oak if i % 2 == 0 else oak.darkened(0.06))
+	for i in range(0, steps, 2):
+		var px := x_bot - (float(i) + 0.5) * tread
+		var py := rise * float(i + 1) / float(steps)
+		_emit_box(c, "WoodTrim", Rect2(px - 0.02, rail_z, 0.04, 0.04), py, py + 0.88, white)
+	# Smooth invisible Layer-1 ramp overlay ascending along -X meeting Floor 2 cleanly as a true convex crest
+	var y_bot := c.floor_y - 0.02
+	var y_top := c.floor_y + rise + 0.05
+	var eff_rise := y_top - y_bot
+	var x_crest := x_top - 0.05
+	var eff_run := x_bot - x_crest
+	var angle := atan2(eff_rise, eff_run)
+	var ramp_len := Vector2(eff_rise, eff_run).length()
+	var mid := Vector3(0.5 * (x_crest + x_bot), 0.5 * (y_bot + y_top), 0.5 * (z0 + z1))
+	var ramp_basis := Basis(Vector3.BACK, -angle)
+	var local := Transform3D(ramp_basis, mid - ramp_basis.y * 0.08 + ramp_basis.x * 0.06)
+	c.interior.solids.append({"xf": c.interior.frame * local, "size": Vector3(ramp_len + 0.12, 0.16, width), "layer": 1})
+	var well := Rect2(x_top, z0, run_len, width)
+	return {
+		"level": level,
+		"axis": "X",
+		"well": well,
+		"top_landing": Rect2(x_top - 0.95, z0 + 0.06, 0.97, maxf(0.4, width - 0.12)),
+		"bot_landing": Rect2(x_bot - 0.02, z0 + 0.06, 0.95, maxf(0.4, width - 0.12)),
+		"bot_local": Vector3(minf(c.walk.end.x - 0.42, x_bot + 0.50), c.floor_y, 0.5 * (z0 + z1)),
+		"top_local": Vector3(maxf(c.walk.position.x + 0.42, x_top - 0.48), c.floor_y + rise, 0.5 * (z0 + z1)),
+		"floor_y": c.floor_y,
+		"upper_y": c.floor_y + rise,
+		"width": width,
+		"run_len": run_len,
+		"step_h": step_h,
+		"exit_edge": "W",
+	}
+
+
+func _build_upper_floor(c: Ctx, walk: Rect2, well: Rect2, stair_info: Dictionary, _level_walls: Array) -> void:
+	## Builds Floor 2/3 from 3-4 clean non-overlapping rectangular deck panels strictly around `well`,
+	## registers the exact stairwell mesh cutout for buildings_inner_v4.glb, frames the open shaft,
+	## and adds sturdy wooden safety handrails along all open (non-exit) stairwell edges!
+	var well_cut := well.grow(0.05)
+	var pieces: Array[Rect2] = [
+		Rect2(walk.position.x, walk.position.y, well_cut.position.x - walk.position.x, walk.size.y),
+		Rect2(well_cut.end.x, walk.position.y, walk.end.x - well_cut.end.x, walk.size.y),
+		Rect2(well_cut.position.x, walk.position.y, well_cut.size.x, well_cut.position.y - walk.position.y),
+		Rect2(well_cut.position.x, well_cut.end.y, well_cut.size.x, walk.end.y - well_cut.end.y),
+	]
+	var ceiling_col := Color(0.92, 0.90, 0.86)
+	for r in pieces:
+		if r.size.x > 0.04 and r.size.y > 0.04:
+			_add_solid(c, r, -0.18, 0.0, 1)
+			# Underside ceiling panel around stairwell cutout (no solid ceiling over open stairwell shaft!)
+			var vis_r := r.intersection(c.walk)
+			if vis_r.size.x > 0.05 and vis_r.size.y > 0.05:
+				_emit_box(c, "DrywallWalls", vis_r, -0.18, -0.14, ceiling_col)
+
+	# Register visual mesh cutout for buildings_inner_v4.glb Floor 2/3 hardwood plane!
+	_stairwell_cuts.append({
+		"frame": c.interior.frame,
+		"well": well_cut,
+		"floor_y": c.floor_y,
+	})
+
+	# Architectural oak rim framing lining the 4 edges of the open stairwell shaft
+	var rim_col := Color(0.56, 0.38, 0.22)
+	var rim_t := 0.05
+	for rim in [
+		Rect2(well_cut.position.x - rim_t, well_cut.position.y, rim_t, well_cut.size.y),
+		Rect2(well_cut.end.x, well_cut.position.y, rim_t, well_cut.size.y),
+		Rect2(well_cut.position.x - rim_t, well_cut.position.y - rim_t, well_cut.size.x + rim_t * 2.0, rim_t),
+		Rect2(well_cut.position.x - rim_t, well_cut.end.y, well_cut.size.x + rim_t * 2.0, rim_t),
+	]:
+		_emit_box(c, "WoodTrim", rim, -0.18, 0.015, rim_col)
+
+	# Wooden safety handrail + balusters along every open non-exit edge (skip edges flush with outer wall)
+	var white := Color(0.93, 0.92, 0.88)
+	var exit_edge := str(stair_info.get("exit_edge", "N"))
+	var rails: Array[Rect2] = []
+	if exit_edge != "W" and well_cut.position.x - walk.position.x > 0.25:
+		rails.append(Rect2(well_cut.position.x - 0.05, well_cut.position.y, 0.05, well_cut.size.y))
+	if exit_edge != "E" and walk.end.x - well_cut.end.x > 0.25:
+		rails.append(Rect2(well_cut.end.x, well_cut.position.y, 0.05, well_cut.size.y))
+	if exit_edge != "N" and well_cut.position.y - walk.position.y > 0.25:
+		rails.append(Rect2(well_cut.position.x, well_cut.position.y - 0.05, well_cut.size.x, 0.05))
+	if exit_edge != "S" and walk.end.y - well_cut.end.y > 0.25:
+		rails.append(Rect2(well_cut.position.x, well_cut.end.y, well_cut.size.x, 0.05))
+	for r in rails:
 		_emit_box(c, "WoodTrim", r, 0.88, 0.94, white)
 		_add_solid(c, r, 0.0, 0.94, 2)
-		var n := maxi(2, roundi(maxf(r.size.x, r.size.y) / 0.22))
+		var n := maxi(2, roundi(maxf(r.size.x, r.size.y) / 0.24))
 		for i in range(n + 1):
 			var p: Vector2 = r.position + Vector2(maxf(r.size.x - 0.05, 0.0), maxf(r.size.y - 0.05, 0.0)) * (float(i) / float(n))
 			_emit_box(c, "WoodTrim", Rect2(p, Vector2(0.03, 0.03)), 0.0, 0.88, white)
+
+
+func _build_clean_empty_upper_plan(c: Ctx, height: float, level: int) -> void:
+	## Clean, logical empty upper-story floor plan with wide >= 1.30m open doorways for every
+	## multi-story building whose template does not define an upper story!
+	var pfx := "Floor %d " % level
+	if c.fit.size.x >= 7.0 and c.fit.size.y >= 5.2:
+		# Central corridor + 2 spacious upper rooms, automatically clipped clear of stairwell & landings!
+		var walls: Array[Dictionary] = [
+			{"from": [0.0, 0.48], "to": [1.0, 0.48], "doors": [{"at": 0.28, "w": 1.35}, {"at": 0.72, "w": 1.35}]},
+			{"from": [0.50, 0.0], "to": [0.50, 0.48], "doors": [{"at": 0.50, "w": 1.30}]},
+		]
+		for wl in walls:
+			_build_wall(c, wl, height)
+		c.interior.rooms.append(pfx + "Landing Hall")
+		c.interior.rooms.append(pfx + "North Suite")
+		c.interior.rooms.append(pfx + "South Suite")
+	elif c.fit.size.x >= 5.5 and c.fit.size.y >= 4.2:
+		var walls: Array[Dictionary] = [
+			{"from": [0.50, 0.0], "to": [0.50, 1.0], "doors": [{"at": 0.50, "w": 1.35}]},
+		]
+		for wl in walls:
+			_build_wall(c, wl, height)
+		c.interior.rooms.append(pfx + "West Room")
+		c.interior.rooms.append(pfx + "East Room")
+	else:
+		c.interior.rooms.append(pfx + "Open Loft")
 
 
 func _furnish_room(c: Ctx, rm: Dictionary) -> void:
@@ -803,16 +1184,172 @@ func _update_lamp_lights(cam: Vector3) -> void:
 			l.light_energy = energy * clampf((LAMP_LIGHT_RADIUS - float(near[i]["d"])) / 12.0, 0.0, 1.0)
 
 
+# ------------------------------------------------------------------------------ stairwell mesh cutouts
+
+## Clips exact open stairwell shaft holes out of horizontal upper-floor hardwood slabs in
+## buildings_inner_v4.glb (in memory only, zero disk edits) so climbing stairs never passes
+## through a solid visible Floor 2/3 plane!
+func cut_stairwell_openings(world_root: Node) -> Dictionary:
+	var res := {"stairwells_cut": 0, "triangles_cut": 0}
+	if world_root == null or _stairwell_cuts.is_empty():
+		return res
+	var cut_ids: Dictionary = {}
+	for node in world_root.find_children("*", "MeshInstance3D", true, false):
+		var mi := node as MeshInstance3D
+		if mi.mesh == null:
+			continue
+		var nm := String(mi.name)
+		if not nm.contains("InnerWall"):
+			continue
+		var mi_xf: Transform3D = mi.global_transform if mi.is_inside_tree() else mi.transform
+		var inv := mi_xf.affine_inverse()
+		var bounds := mi.mesh.get_aabb()
+		var boxes: Array = []
+		for idx in range(_stairwell_cuts.size()):
+			var sc: Dictionary = _stairwell_cuts[idx]
+			var well: Rect2 = sc["well"]
+			var fy: float = sc["floor_y"]
+			var hole := AABB(Vector3(well.position.x, fy - 0.16, well.position.y), Vector3(well.size.x, 0.32, well.size.y))
+			var local: Transform3D = inv * (sc["frame"] as Transform3D)
+			var mesh_bb := local * hole
+			if bounds.intersects(mesh_bb):
+				boxes.append([idx, local.affine_inverse(), hole, mesh_bb])
+		if boxes.is_empty():
+			continue
+		res["triangles_cut"] += _cut_stairwell_mesh(mi, boxes, cut_ids)
+	res["stairwells_cut"] = cut_ids.size()
+	return res
+
+
+func _cut_stairwell_mesh(mi: MeshInstance3D, boxes: Array, cut_ids: Dictionary) -> int:
+	var src := mi.mesh
+	var out := ArrayMesh.new()
+	var total := 0
+	for s in range(src.get_surface_count()):
+		var arr := src.surface_get_arrays(s)
+		var v: PackedVector3Array = arr[Mesh.ARRAY_VERTEX]
+		var idx: PackedInt32Array = arr[Mesh.ARRAY_INDEX] if arr[Mesh.ARRAY_INDEX] != null else PackedInt32Array(range(v.size()))
+		var keep := PackedInt32Array()
+		var pieces: Array = []
+		for i in range(0, idx.size(), 3):
+			var a := v[idx[i]]
+			var b := v[idx[i + 1]]
+			var c := v[idx[i + 2]]
+			# Only cut horizontal floor slabs; never touch vertical walls or trim
+			var fn := (b - a).cross(c - a)
+			var fn_len := fn.length()
+			if fn_len < 1e-6 or absf(fn.y) < 0.75 * fn_len:
+				keep.append(idx[i]); keep.append(idx[i + 1]); keep.append(idx[i + 2])
+				continue
+			var tri := AABB(a, Vector3.ZERO).expand(b).expand(c)
+			var whole: Array = [[a, Vector3(1, 0, 0)], [b, Vector3(0, 1, 0)], [c, Vector3(0, 0, 1)]]
+			var parts: Array = [whole]
+			for bx: Array in boxes:
+				if not (bx[3] as AABB).intersects(tri.grow(0.002)):
+					continue
+				var next: Array = []
+				for part: Array in parts:
+					var cut := _subtract_box_poly(part, bx[1], bx[2])
+					if cut.size() != 1 or not is_same(cut[0], part):
+						cut_ids[bx[0]] = true
+					next.append_array(cut)
+				parts = next
+			if parts.size() == 1 and is_same(parts[0], whole):
+				keep.append(idx[i]); keep.append(idx[i + 1]); keep.append(idx[i + 2])
+				continue
+			total += 1
+			for part: Array in parts:
+				pieces.append([idx[i], idx[i + 1], idx[i + 2], part])
+		if not pieces.is_empty() or keep.size() != idx.size():
+			_append_clipped_pieces(arr, keep, pieces)
+		arr[Mesh.ARRAY_INDEX] = keep if not keep.is_empty() else PackedInt32Array([0, 0, 0])
+		var at := out.get_surface_count()
+		out.add_surface_from_arrays(src.surface_get_primitive_type(s), arr)
+		out.surface_set_material(at, src.surface_get_material(s))
+		if src is ArrayMesh:
+			out.surface_set_name(at, (src as ArrayMesh).surface_get_name(s))
+	if total > 0:
+		mi.mesh = out
+	return total
+
+
+func _subtract_box_poly(poly: Array, to_box: Transform3D, box: AABB) -> Array:
+	var outside: Array = []
+	var inside := poly
+	for axis in range(3):
+		for side: float in [-1.0, 1.0]:
+			var lim: float = box.end[axis] if side > 0.0 else box.position[axis]
+			var o: Array = []
+			var n: Array = []
+			var any_out := false
+			var any_in := false
+			for i in range(inside.size()):
+				var p: Array = inside[i]
+				var q: Array = inside[(i + 1) % inside.size()]
+				var dp: float = ((to_box * (p[0] as Vector3))[axis] - lim) * side
+				var dq: float = ((to_box * (q[0] as Vector3))[axis] - lim) * side
+				if dp > 0.0:
+					any_out = any_out or dp > 1e-4
+					o.append(p)
+				else:
+					any_in = any_in or dp < -1e-4
+					n.append(p)
+				if (dp > 0.0) != (dq > 0.0):
+					var t := dp / (dp - dq)
+					var m: Array = [(p[0] as Vector3).lerp(q[0], t), (p[1] as Vector3).lerp(q[1], t)]
+					o.append(m)
+					n.append(m)
+			if not any_out:
+				continue
+			if not any_in:
+				return [poly]
+			if o.size() >= 3:
+				outside.append(o)
+			inside = n
+			if inside.size() < 3:
+				return [poly]
+	return outside
+
+
+func _append_clipped_pieces(arr: Array, keep: PackedInt32Array, pieces: Array) -> void:
+	var count := (arr[Mesh.ARRAY_VERTEX] as PackedVector3Array).size()
+	var strides: Dictionary = {}
+	for ch in range(Mesh.ARRAY_MAX):
+		if ch == Mesh.ARRAY_INDEX or arr[ch] == null:
+			continue
+		var typed: bool = arr[ch] is PackedVector3Array or arr[ch] is PackedVector2Array or arr[ch] is PackedColorArray
+		strides[ch] = 0 if typed else int(arr[ch].size() / count)
+	for pc: Array in pieces:
+		var part: Array = pc[3]
+		for corner: Array in part:
+			var wt: Vector3 = corner[1]
+			for ch: int in strides:
+				var data: Variant = arr[ch]
+				if strides[ch] == 0:
+					data.append(data[pc[0]] * wt.x + data[pc[1]] * wt.y + data[pc[2]] * wt.z)
+				else:
+					for k in range(int(strides[ch])):
+						data.append(data[int(pc[0]) * int(strides[ch]) + k])
+				arr[ch] = data
+		for i in range(1, part.size() - 1):
+			keep.append(count)
+			keep.append(count + i)
+			keep.append(count + i + 1)
+		count += part.size()
+
+
 # ------------------------------------------------------------------------------ reporting
 
 func _collect_stats() -> void:
 	var rooms := 0
 	var furniture := 0
 	var panels := 0
+	var stairs := 0
 	var by_part: Dictionary = {}
 	var by_template: Dictionary = {}
 	for it in interiors:
 		rooms += it.rooms.size()
+		stairs += it.stairs_info.size()
 		by_template[it.template] = int(by_template.get(it.template, 0)) + 1
 		for f in it.footprints:
 			if PARTS.has(f["part"]):
@@ -823,7 +1360,7 @@ func _collect_stats() -> void:
 			if part == "DrywallWalls":
 				panels += n
 	stats = {
-		"buildings": interiors.size(), "rooms": rooms, "furniture": furniture, "wall_panels": panels,
+		"buildings": interiors.size(), "rooms": rooms, "stairs": stairs, "furniture": furniture, "wall_panels": panels,
 		"instances_by_archetype": by_part, "buildings_by_template": by_template,
 	}
 

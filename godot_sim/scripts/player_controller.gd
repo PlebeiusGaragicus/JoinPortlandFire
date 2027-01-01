@@ -49,6 +49,19 @@ const FOV_SPRINT := 71.0
 const FOV_AIM := 56.0
 const FOV_1P := 72.0
 const CAMERA_MASK := 1 | 2 | 4 | 16
+# Wall-safe camera. Every pose is solved as anchor (inside the player capsule) -> raised pivot -> shoulder -> camera,
+# so each leg starts in space that is already known to be clear.
+const CAM_RADIUS := 0.28                ## Boom probe: comfortable clearance kept from every surface
+const CAM_RADIUS_TIGHT := 0.16          ## Fallback probe when hugging a wall leaves no room for the comfortable one
+const CAM_COMFORT := 1.20               ## The tight probe may only extend the boom up to this length
+const CAM_MARGIN := 0.14                ## The camera never gets closer to a surface than this
+const CAM_WHISKER := 0.22               ## Frustum-corner rays, right/up offset at the camera
+const CAM_EYE_PUSH := 0.12              ## Fully compressed: this far in FRONT of the eye plane
+const CAM_PIVOT_RADIUS := CAM_MARGIN + CAM_EYE_PUSH  ## Pivot clearance, so the eye push cannot break CAM_MARGIN
+const CAM_SKIN := 0.002                 ## Overlap tolerance: a probe starting this close to a surface counts as touching
+const CAM_TIGHT := 0.65                 ## Boom length below which the body is hidden
+const CAM_FADE := 1.05                  ## Boom length at which the body starts to fade
+const CAM_EASE_OUT := 7.5               ## Spring-out rate (1/s). Pulling in is always instant
 const PROP_LAYERS := 16 | 32            ## Physics layers 5 and 6: loose, liftable RigidBody3D props
 const TOOL_MASK := 1 | 2 | 4 | 16 | 32
 const HOSELINE := "hoseline"
@@ -97,7 +110,7 @@ var body_mesh: Node3D                   ## The visible firefighter (same node as
 var character: CharacterRig
 var head_pivot: Node3D
 var cam_1p: Camera3D
-var spring_3p: SpringArm3D
+var spring_3p: Node3D                   ## Shoulder pivot; the boom is solved in _solve_camera()
 var cam_3p: Camera3D
 var flashlight: SpotLight3D
 var collider: CollisionShape3D
@@ -118,8 +131,16 @@ var _mouse_armed: bool = false
 var _keys_prev: Dictionary = {}
 var _b_held: float = 0.0
 var _view_3p: float = 1.0               # 1 = third person, 0 = first person
-var _shoulder_frac: float = 1.0
+var _raise_frac: float = 1.0            # Progress along anchor -> raised pivot (1 = unobstructed)
+var _shoulder_len: float = SHOULDER_OFFSET.x
+var _boom_len: float = ARM_WALK         # Current camera distance behind the shoulder pivot
+var _side: Vector3 = SHOULDER_OFFSET
 var _arm_goal: float = ARM_WALK
+var _probe: SphereShape3D
+var _cam_snap: bool = false
+var _fade_meshes: Array[GeometryInstance3D] = []
+var _fade_tool: Node = null
+var _fade: float = 0.0                  # 0 = solid body, 1 = hidden
 var _fov: float = FOV_WALK
 var _cam_lag: Vector3 = Vector3.ZERO
 var _cam_y: float = 0.0
@@ -180,23 +201,19 @@ func _ready() -> void:
 	flashlight.light_volumetric_fog_energy = 2.2
 	cam_1p.add_child(flashlight)
 
-	# OVER-THE-RIGHT-SHOULDER CAMERA: a swept sphere wider than the near plane, so walls and ceilings never clip
-	spring_3p = SpringArm3D.new()
+	# OVER-THE-RIGHT-SHOULDER CAMERA. Solved every rendered frame instead of by a SpringArm3D, which only updates on
+	# physics ticks and therefore let a fast turn swing the camera through a wall between two ticks.
+	_probe = SphereShape3D.new()
+	spring_3p = Node3D.new()
+	spring_3p.name = "Shoulder_Pivot"
 	spring_3p.position = SHOULDER_OFFSET
-	spring_3p.spring_length = ARM_WALK
-	spring_3p.collision_mask = CAMERA_MASK
-	spring_3p.margin = 0.26
-	var probe := SphereShape3D.new()
-	probe.radius = 0.16
-	spring_3p.shape = probe
-	spring_3p.add_excluded_object(get_rid())
 	head_pivot.add_child(spring_3p)
 
 	cam_3p = Camera3D.new()
 	cam_3p.name = "Player_Cam_3P"
 	cam_3p.cull_mask = 1 | 2 | 8
 	cam_3p.fov = FOV_WALK
-	cam_3p.near = 0.08
+	cam_3p.near = 0.05                                            # Near-plane corners stay within CAM_MARGIN, even ultrawide
 	cam_3p.far = 6500.0
 	spring_3p.add_child(cam_3p)
 
@@ -272,12 +289,19 @@ func update_camera_and_mesh() -> void:
 		return
 	_view_3p = 0.0 if is_first_person else 1.0
 	_body_yaw = look_yaw
-	if character:
-		character.rotation.y = _body_yaw
-	_cam_lag = Vector3.ZERO
-	_cam_y = global_position.y if is_inside_tree() else position.y
+	rotation.y = look_yaw
+	if character:                                                 # Child of this body: zero offset = facing look_yaw
+		character.position = Vector3.ZERO
+		character.rotation = Vector3.ZERO
+	_reset_interpolation()
+	_eye_y = EYE_CROUCH if is_crouching else EYE_STAND
 	cam_1p.current = is_first_person
 	cam_3p.current = not is_first_person
+	head_pivot.position = Vector3(0.0, _eye_y, 0.0)
+	head_pivot.rotation = Vector3(look_pitch, 0.0, 0.0)
+	_update_framing(0.0, 0.0, true)
+	if is_inside_tree():
+		_solve_camera(0.0, Vector3.ZERO, true)
 	_update_body_visibility()
 
 
@@ -690,6 +714,8 @@ func _process(delta: float) -> void:
 
 	# Render between physics ticks so the body and camera glide on high-refresh displays
 	if not global_position.is_equal_approx(_pos_cur):             # Moved from outside (teleport, exit rig)
+		if global_position.distance_to(_pos_cur) > 1.5:
+			_cam_snap = true                                      # Teleport: take the new pose at once, do not ease into it
 		_reset_interpolation()
 	var offset := _pos_prev.lerp(_pos_cur, Engine.get_physics_interpolation_fraction()) - global_position
 	var local_off := offset.rotated(Vector3.UP, -look_yaw)
@@ -761,7 +787,6 @@ func _update_facing(delta: float) -> void:
 func _update_camera(delta: float, offset: Vector3, hspd: float) -> void:
 	# 3P <-> 1P blend: the camera dollies into the helmet, then the eye camera takes over
 	_view_3p = move_toward(_view_3p, 0.0 if is_first_person else 1.0, delta / 0.30)
-	var v := _view_3p * _view_3p * (3.0 - 2.0 * _view_3p)
 	if is_first_person and _view_3p <= 0.0:
 		if not cam_1p.current:
 			cam_1p.current = true
@@ -781,60 +806,167 @@ func _update_camera(delta: float, offset: Vector3, hspd: float) -> void:
 	head_pivot.position = Vector3(0.0, _eye_y + bob, 0.0) + inv * Vector3(offset.x, _cam_y - global_position.y, offset.z)
 	head_pivot.rotation = Vector3(look_pitch, 0.0, 0.0)
 
-	# Framing per state
+	_update_framing(delta, hspd, _cam_snap)
+	_solve_camera(delta, offset, _cam_snap)
+	_cam_snap = false
+
+
+## Boom length, shoulder offset and lens for the current state. `snap` skips all easing.
+func _update_framing(delta: float, hspd: float, snap: bool) -> void:
+	var v := _view_blend()
 	var focus := is_aiming or is_spraying_hose
 	var moving_fast := clampf((hspd - walk_speed) / maxf(0.1, sprint_speed - walk_speed), 0.0, 1.0) if _sprinting and not is_god_mode else 0.0
 	var len_goal := lerpf(ARM_WALK, ARM_SPRINT, moving_fast)
 	var fov_goal := lerpf(FOV_WALK, FOV_SPRINT, moving_fast)
-	var side := SHOULDER_OFFSET
+	_side = SHOULDER_OFFSET
 	if is_god_mode:
 		len_goal = lerpf(ARM_WALK + 0.4, ARM_FLY, _superman_frac)
 		fov_goal = lerpf(FOV_WALK, FOV_SPRINT + 2.0, _superman_frac)
-		side = side.lerp(Vector3(0.25, 0.45, 0.0), _superman_frac)
+		_side = _side.lerp(Vector3(0.25, 0.45, 0.0), _superman_frac)
 	elif is_crouching:
 		len_goal -= 0.45
 	if focus:
 		len_goal = ARM_AIM
 		fov_goal = FOV_AIM
-		side = SHOULDER_OFFSET
-	_arm_goal = lerpf(_arm_goal, len_goal, 1.0 - exp(-(9.0 if focus else 5.0) * delta))
-	_fov = lerpf(_fov, fov_goal, 1.0 - exp(-(10.0 if focus else 5.0) * delta))
+		_side = SHOULDER_OFFSET
+	_arm_goal = len_goal if snap else lerpf(_arm_goal, len_goal, 1.0 - exp(-(9.0 if focus else 5.0) * delta))
+	_fov = fov_goal if snap else lerpf(_fov, fov_goal, 1.0 - exp(-(10.0 if focus else 5.0) * delta))
 	cam_3p.fov = lerpf(FOV_1P, _fov, v)
-	cam_1p.fov = lerpf(cam_1p.fov, 58.0 if is_aiming else FOV_1P, 1.0 - exp(-10.0 * delta))
+	var fov_1p := 58.0 if is_aiming else FOV_1P
+	cam_1p.fov = fov_1p if snap else lerpf(cam_1p.fov, fov_1p, 1.0 - exp(-10.0 * delta))
 
 	# Soft follow: the camera trails acceleration slightly and never more than an arm's width
 	var lag_goal := (-velocity * (0.018 if is_god_mode else 0.040)).limit_length(0.45)
-	_cam_lag = _cam_lag.lerp(lag_goal, 1.0 - exp(-4.5 * delta))
-	spring_3p.position = side * (_shoulder_frac * v) + head_pivot.transform.basis.inverse() * (inv * _cam_lag) * v
+	_cam_lag = Vector3.ZERO if snap else _cam_lag.lerp(lag_goal, 1.0 - exp(-4.5 * delta))
 
 
-func _update_spring(delta: float) -> void:
-	# Pull in instantly when something is in the way (SpringArm3D), ease back out once it clears
-	var goal := maxf(0.02, _arm_goal * _view_3p * _view_3p * (3.0 - 2.0 * _view_3p))
-	var hit := spring_3p.get_hit_length()
-	var blocked := hit < spring_3p.spring_length - 0.04
-	if blocked:
-		spring_3p.spring_length = minf(goal, hit + 0.30)
-	else:
-		spring_3p.spring_length = minf(goal, spring_3p.spring_length + maxf(3.2, (goal - spring_3p.spring_length) * 7.0) * delta)
-	# Keep the shoulder pivot itself out of walls: shorten the sideways offset when hugging one
-	var from := head_pivot.global_position
-	var to := head_pivot.global_transform * (SHOULDER_OFFSET * 1.0)
-	var span := to - from
-	var q := PhysicsRayQueryParameters3D.create(from, to + span.normalized() * 0.26, CAMERA_MASK, _ray_exclude())
-	var r := get_world_3d().direct_space_state.intersect_ray(q)
-	var want := 1.0
-	if not r.is_empty():
-		want = clampf((from.distance_to(r["position"]) - 0.26) / span.length(), 0.0, 1.0)
-	_shoulder_frac = want if want < _shoulder_frac else lerpf(_shoulder_frac, want, 1.0 - exp(-6.0 * delta))
+func _view_blend() -> float:
+	return _view_3p * _view_3p * (3.0 - 2.0 * _view_3p)
+
+
+## Places the shoulder pivot and camera so that neither ever enters or looks through solid geometry.
+## Obstructions pull in on the same frame; freed space is eased back into at CAM_EASE_OUT.
+func _solve_camera(delta: float, offset: Vector3, snap: bool) -> void:
+	var v := _view_blend()
+	var ease_k := 1.0 if snap else 1.0 - exp(-CAM_EASE_OUT * delta)
+	var head := head_pivot.global_transform.orthonormalized()
+	var cam_basis := head.basis
+
+	# Anchor: upper chest on the capsule axis, where the player's own collider guarantees CAM_RADIUS of free space
+	var anchor := global_position + offset + Vector3.UP * minf(_eye_y - 0.22, _capsule.height - 0.30)
+
+	# Stage 1: up to head height (ceilings), then sideways (walls, door frames). Separate legs, so a wall at the
+	# shoulder slides the pivot inward along it without also dropping the camera.
+	var lift := head.origin + (cam_basis.y * _side.y + _cam_lag) * v - anchor
+	var radius := CAM_PIVOT_RADIUS                                # First leg is a touch wider, so the second never starts in contact
+	var lift_free := _sweep_free(anchor, lift, radius + 3.0 * CAM_SKIN)
+	if lift_free <= 0.0:                                          # Squeezed tighter than the capsule (crowd, moving door)
+		radius = CAM_RADIUS_TIGHT
+		lift_free = _sweep_free(anchor, lift, radius + 3.0 * CAM_SKIN)
+	lift_free /= maxf(lift.length(), 0.001)
+	_raise_frac = _ease_out(_raise_frac, clampf(lift_free, 0.0, 1.0), ease_k)
+	var raised := anchor + lift * _raise_frac
+	var side_free := _sweep_free(raised, cam_basis.x * _side.x * v, radius)
+	_shoulder_len = _ease_out(_shoulder_len, side_free, ease_k)
+	var pivot := raised + cam_basis.x * _shoulder_len
+
+	# Stage 2: the boom
+	_boom_len = _ease_out(_boom_len, _boom_free(anchor, pivot, cam_basis, _arm_goal * v), ease_k)
+	var z := _boom_len
+	if z < CAM_TIGHT:                                             # Back against a wall: glide through to just ahead of the eyes
+		z = lerpf(-CAM_EYE_PUSH * v, CAM_TIGHT, z / CAM_TIGHT)
+	spring_3p.global_position = pivot
+	cam_3p.position = Vector3(0.0, 0.0, z)
+
+	# Body fade: boom length, or how close the lens really is to the body (looking steeply up or down)
+	var feet := global_position + offset
+	var near_pt := Geometry3D.get_closest_point_to_segment(pivot + cam_basis.z * z, feet + Vector3.UP * 0.2, feet + Vector3.UP * _eye_y)
+	_apply_close_cam_fade(minf(_boom_len, near_pt.distance_to(pivot + cam_basis.z * z) + 0.20))
+
+
+func _ease_out(cur: float, free: float, k: float) -> float:
+	return free if free <= cur else lerpf(cur, free, k)
+
+
+## How far a camera can back away from `pivot`: a swept sphere, four rays to the corners of the view, and a clear line
+## back to the chest at `anchor`.
+func _boom_free(anchor: Vector3, pivot: Vector3, cam_basis: Basis, want: float) -> float:
+	if want < 0.001:
+		return 0.0
+	var motion := cam_basis.z * want
+	var free := _sweep_free(pivot, motion, CAM_RADIUS)
+	if free <= 0.0:                                               # Already touching the wall beside us: use what the pivot has
+		free = _sweep_free(pivot, motion, CAM_PIVOT_RADIUS - 2.0 * CAM_SKIN)
+	if free < minf(want, CAM_COMFORT):
+		# Hugging a wall would collapse the wide probe at the slightest angle; a slimmer one keeps a usable boom
+		free = maxf(free, minf(CAM_COMFORT, _sweep_free(pivot, motion, CAM_RADIUS_TIGHT)))
+	for sx: float in [-CAM_WHISKER, CAM_WHISKER]:
+		for sy: float in [-CAM_WHISKER, CAM_WHISKER]:
+			var tip := motion + cam_basis.x * sx + cam_basis.y * sy
+			var hit := _ray(pivot, pivot + tip, CAMERA_MASK)
+			if not hit.is_empty():
+				free = minf(free, want * pivot.distance_to(hit["position"]) / tip.length() - CAM_MARGIN)
+	free = maxf(0.0, free)
+	# The shoulder can see past a door frame or lintel that still hides the body: come in until the chest is in view
+	if not _ray(anchor, pivot + cam_basis.z * free, 1 | 2).is_empty():
+		var near := 0.0
+		for i in 9:
+			var mid := (near + free) * 0.5
+			if _ray(anchor, pivot + cam_basis.z * mid, 1 | 2).is_empty():
+				near = mid
+			else:
+				free = mid
+		free = maxf(0.0, near - 0.02)
+	return free
+
+
+## Distance a sphere can travel along `motion` before touching anything the camera must not enter.
+func _sweep_free(from: Vector3, motion: Vector3, radius: float) -> float:
+	var dist := motion.length()
+	if dist < 0.001:
+		return dist
+	_probe.radius = radius + CAM_SKIN
+	var q := PhysicsShapeQueryParameters3D.new()
+	q.shape = _probe
+	q.transform = Transform3D(Basis.IDENTITY, from)
+	q.motion = motion
+	q.collision_mask = CAMERA_MASK
+	q.exclude = _ray_exclude()
+	var space := get_world_3d().direct_space_state
+	if not space.intersect_shape(q, 1).is_empty():                # cast_motion ignores bodies it already overlaps and would
+		return 0.0                                                # report the whole path as free, straight through the wall
+	_probe.radius = radius
+	return dist * space.cast_motion(q)[0]
+
+
+## Dissolves the firefighter as the camera closes in, fully hidden below CAM_TIGHT, so the lens never shows the inside
+## of the helmet, coat or SCBA pack.
+func _apply_close_cam_fade(dist: float) -> void:
+	var fade := clampf(inverse_lerp(CAM_FADE, CAM_TIGHT, dist), 0.0, 1.0)
+	if cam_1p.current:
+		fade = 0.0                                                # First person has its own body handling
+	var tool: Node = character.get("_tool_node")
+	if _fade_meshes.is_empty() or tool != _fade_tool:
+		_set_fade_transparency(0.0)                               # A tool leaving the hands must not stay see-through
+		_fade_tool = tool
+		_fade_meshes.assign(character.find_children("*", "GeometryInstance3D", true, false))
+	elif is_equal_approx(fade, _fade):
+		return
+	_fade = fade
+	_set_fade_transparency(fade)
+
+
+func _set_fade_transparency(amount: float) -> void:
+	for g in _fade_meshes:
+		if is_instance_valid(g):
+			g.transparency = amount
 
 
 func _update_body_visibility() -> void:
 	var hands_full := equipped_tool_id != "" or carried_object != null
 	var eyes := cam_1p.current
-	# In 3P hide the body only when a wall has pushed the camera into it; in 1P show arms and tool while working
-	var cam_gap := cam_3p.position.length() if cam_3p.is_inside_tree() else ARM_WALK
-	var show_3p := (not eyes) and (cam_gap > 0.55 or _view_3p >= 1.0 and spring_3p.get_hit_length() <= 0.0)
+	# In 3P hide the body once the camera is pushed into it; in 1P show arms and tool while working
+	var show_3p := (not eyes) and _fade < 0.999
 	character.set_first_person_view(eyes and hands_full)
 	body_mesh.visible = show_3p or (eyes and hands_full)
 
@@ -889,7 +1021,6 @@ func _physics_process(delta: float) -> void:
 	_read_actions(delta)
 	_move(delta)
 	_pos_cur = global_position
-	_update_spring(delta)
 	if is_spraying_hose:
 		var tip := character.get_tool_tip()
 		var point: Vector3 = get_aim_ray()["point"]

@@ -11,12 +11,20 @@ const TREE_CHUNK_SIZE: float = 70.0
 const PROP_CHUNK_SIZE: float = 180.0
 const GRASS_CHUNK_SIZE: float = 90.0
 
-var trees_nodes: Array[Node3D] = []
+const AERIAL_CLUTTER_SCALE: float = 0.55   ## Tier 1: signs, fences & yard clutter draw to this share of their normal range
+
+var trees_nodes: Array[Node3D] = []        ## Every tree chunk (all three tiers below), for layer toggles
+var tree_hi_nodes: Array[Node3D] = []      ## 0-118 m hero trees
+var tree_mid_nodes: Array[Node3D] = []     ## 118-420 m mid-detail trees
+var tree_lod_nodes: Array[Node3D] = []     ## 420-2300 m 18-tri trees
 var streetlights_nodes: Array[Node3D] = []
 var hydrants_nodes: Array[Node3D] = []
 var furniture_nodes: Array[Node3D] = []
 var grass_nodes: Array[Node3D] = []
 var foliage_shaders: Array[ShaderMaterial] = []
+var aerial_lod_tier: int = 0
+var _aerial_hidden: Dictionary = {}        # Node3D -> visibility to restore
+var _aerial_ranges: Dictionary = {}        # GeometryInstance3D -> [begin, begin_margin, end, end_margin] to restore
 
 
 func _extract_first_mesh(glb_path: String) -> Mesh:
@@ -178,16 +186,16 @@ func build_from_json(json_path: String = "res://data/sim_v4_instances.json") -> 
 		fir_mid = fir_mid.duplicate() as Mesh; _polish_foliage_mesh(fir_mid)
 	if fir_hi:
 		fir_hi = fir_hi.duplicate() as Mesh; apply_v10.call(fir_hi, 14.0, Color(0.56, 0.84, 0.22))
-		_spawn_chunked_multimesh("MM_Fir_Hi", fir_hi, conifers, TREE_CHUNK_SIZE, 0.0, 118.0, 16.0, true, 1, fir_tf, trees_nodes)
+		_spawn_chunked_multimesh("MM_Fir_Hi", fir_hi, conifers, TREE_CHUNK_SIZE, 0.0, 118.0, 16.0, true, 1, fir_tf, tree_hi_nodes)
 		if fir_mid:
-			_spawn_chunked_multimesh("MM_Fir_Mid", fir_mid, conifers, TREE_CHUNK_SIZE, 118.0, 420.0, 22.0, false, 8, fir_tf, trees_nodes)
+			_spawn_chunked_multimesh("MM_Fir_Mid", fir_mid, conifers, TREE_CHUNK_SIZE, 118.0, 420.0, 22.0, false, 8, fir_tf, tree_mid_nodes)
 	elif fir_mid:
-		_spawn_chunked_multimesh("MM_Fir_Hi", fir_mid, conifers, TREE_CHUNK_SIZE, 0.0, 420.0, 22.0, true, 1, fir_tf, trees_nodes)
+		_spawn_chunked_multimesh("MM_Fir_Hi", fir_mid, conifers, TREE_CHUNK_SIZE, 0.0, 420.0, 22.0, true, 1, fir_tf, tree_mid_nodes)
 
 	var fir_lod := _extract_first_mesh("res://assets_v4/tree_pnw_douglas_fir_lod.glb")
 	if fir_lod:
 		fir_lod = fir_lod.duplicate() as Mesh; _polish_foliage_mesh(fir_lod)
-		_spawn_chunked_multimesh("MM_Fir_LOD", fir_lod, conifers, 180.0, 420.0, 2300.0, 40.0, false, 8, fir_tf, trees_nodes)
+		_spawn_chunked_multimesh("MM_Fir_LOD", fir_lod, conifers, 180.0, 420.0, 2300.0, 40.0, false, 8, fir_tf, tree_lod_nodes)
 
 	var b_split := [[], [], []]
 	for bi in range(broadleaves.size()):
@@ -206,16 +214,20 @@ func build_from_json(json_path: String = "res://data/sim_v4_instances.json") -> 
 			v10_broad_ok = true
 			tm = tm.duplicate() as Mesh
 			apply_v10.call(tm, spec[3], spec[4])
-			_spawn_chunked_multimesh(spec[0], tm, spec[2], TREE_CHUNK_SIZE, 0.0, 115.0, 16.0, true, 1, maple_tf, trees_nodes)
+			_spawn_chunked_multimesh(spec[0], tm, spec[2], TREE_CHUNK_SIZE, 0.0, 115.0, 16.0, true, 1, maple_tf, tree_hi_nodes)
 	if v10_broad_ok and maple_mid:
-		_spawn_chunked_multimesh("MM_Broad_Mid", maple_mid, broadleaves, TREE_CHUNK_SIZE, 115.0, 410.0, 22.0, false, 8, maple_tf, trees_nodes)
+		_spawn_chunked_multimesh("MM_Broad_Mid", maple_mid, broadleaves, TREE_CHUNK_SIZE, 115.0, 410.0, 22.0, false, 8, maple_tf, tree_mid_nodes)
 	elif maple_mid:
-		_spawn_chunked_multimesh("MM_Maple_Hi", maple_mid, broadleaves, TREE_CHUNK_SIZE, 0.0, 410.0, 22.0, true, 1, maple_tf, trees_nodes)
+		_spawn_chunked_multimesh("MM_Maple_Hi", maple_mid, broadleaves, TREE_CHUNK_SIZE, 0.0, 410.0, 22.0, true, 1, maple_tf, tree_mid_nodes)
 
 	var maple_lod := _extract_first_mesh("res://assets_v4/tree_pnw_maple_oak_lod.glb")
 	if maple_lod:
 		maple_lod = maple_lod.duplicate() as Mesh; _polish_foliage_mesh(maple_lod)
-		_spawn_chunked_multimesh("MM_Maple_LOD", maple_lod, broadleaves, 180.0, 410.0, 2100.0, 40.0, false, 8, maple_tf, trees_nodes)
+		_spawn_chunked_multimesh("MM_Maple_LOD", maple_lod, broadleaves, 180.0, 410.0, 2100.0, 40.0, false, 8, maple_tf, tree_lod_nodes)
+
+	trees_nodes.append_array(tree_hi_nodes)
+	trees_nodes.append_array(tree_mid_nodes)
+	trees_nodes.append_array(tree_lod_nodes)
 
 	# 2. LUSH 3D PNW GRASS TUFTS ALONG CURBS, PLANTING STRIPS, BIOSWALES & FRONT YARDS (Culled @ 95m!)
 	var grass_m := _extract_first_mesh("res://assets_v4/grass_tuft_pnw.glb")
@@ -288,3 +300,92 @@ func build_from_json(json_path: String = "res://data/sim_v4_instances.json") -> 
 		trees_nodes.size(), grass_nodes.size(), streetlights_nodes.size(), hydrants_nodes.size(), furniture_nodes.size()
 	])
 	return data
+
+
+# =============================================================================
+# AERIAL (GOD-MODE) LOD
+# =============================================================================
+
+## 0 = full ground detail, 1 = medium altitude, 2 = high altitude. Always starts from the ground state, so any order
+## of tiers restores exactly. Driven by AerialLODOptimizer.
+func set_aerial_lod_tier(tier: int) -> void:
+	_restore_ground_detail()
+	aerial_lod_tier = clampi(tier, 0, 2)
+	if aerial_lod_tier == 0:
+		return
+
+	_aerial_hide(grass_nodes)
+	_aerial_hide(hydrants_nodes)
+	if aerial_lod_tier == 1:
+		if not tree_mid_nodes.is_empty():
+			_aerial_hide(tree_hi_nodes)
+			_promote(tree_mid_nodes)
+			# Mid and far chunks differ in size, so their hand-off leaves a treeless ring that only shows from the air.
+			# Start the far trees early enough that the two tiers always overlap.
+			var mid_end := INF
+			for n in tree_mid_nodes:
+				mid_end = minf(mid_end, (n as GeometryInstance3D).visibility_range_end)
+			var chunk_reach := (TREE_CHUNK_SIZE + 180.0) * 0.72
+			for n in tree_lod_nodes:
+				var g := n as GeometryInstance3D
+				_remember_range(g)
+				g.visibility_range_begin = minf(g.visibility_range_begin, maxf(0.0, mid_end - chunk_reach))
+		for n in furniture_nodes:
+			var g := n as GeometryInstance3D
+			_remember_range(g)
+			g.visibility_range_end *= AERIAL_CLUTTER_SCALE
+	else:
+		_aerial_hide(furniture_nodes)
+		if not tree_lod_nodes.is_empty():
+			_aerial_hide(tree_hi_nodes)
+			_aerial_hide(tree_mid_nodes)
+			_promote(tree_lod_nodes)
+			for n in tree_lod_nodes:                              # 9.2K trees x 18 tris: cheap enough to never cull
+				(n as GeometryInstance3D).visibility_range_end = 0.0
+
+
+## Re-applies the tier if a layer toggle made hidden chunks visible again. Cheap enough to call on a timer.
+func refresh_aerial_lod() -> void:
+	for group: Array[Node3D] in [grass_nodes, hydrants_nodes, tree_hi_nodes, tree_mid_nodes, furniture_nodes]:
+		if not group.is_empty() and _aerial_hidden.has(group[0]) and group[0].visible:
+			for n in group:
+				_aerial_hidden[n] = true
+				n.visible = false
+
+
+func _restore_ground_detail() -> void:
+	# The far trees are never hidden here, so they carry the current state of the user's tree-layer toggle
+	var trees_on := tree_lod_nodes.is_empty() or tree_lod_nodes[0].visible
+	for n: Node3D in _aerial_hidden:
+		n.visible = _aerial_hidden[n]
+	if not _aerial_hidden.is_empty() and not trees_on:
+		for n in trees_nodes:
+			n.visible = false
+	_aerial_hidden.clear()
+	for g: GeometryInstance3D in _aerial_ranges:
+		var r: Array = _aerial_ranges[g]
+		g.visibility_range_begin = r[0]
+		g.visibility_range_begin_margin = r[1]
+		g.visibility_range_end = r[2]
+		g.visibility_range_end_margin = r[3]
+	_aerial_ranges.clear()
+
+
+func _aerial_hide(nodes: Array[Node3D]) -> void:
+	for n in nodes:
+		_aerial_hidden[n] = n.visible
+		n.visible = false
+
+
+## Draw from the camera outwards instead of from the tier's normal start distance.
+func _promote(nodes: Array[Node3D]) -> void:
+	for n in nodes:
+		var g := n as GeometryInstance3D
+		_remember_range(g)
+		g.visibility_range_begin = 0.0
+		g.visibility_range_begin_margin = 0.0
+
+
+func _remember_range(g: GeometryInstance3D) -> void:
+	if not _aerial_ranges.has(g):
+		_aerial_ranges[g] = [g.visibility_range_begin, g.visibility_range_begin_margin, g.visibility_range_end, g.visibility_range_end_margin]
