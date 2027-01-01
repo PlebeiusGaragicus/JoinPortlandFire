@@ -360,7 +360,11 @@ def run_vlm_helper(mode: str, payload: dict) -> dict:
     import subprocess
     p_in = work_dir / f"vlm_{mode}_in.json"
     p_in.write_text(json.dumps(payload))
-    r = subprocess.run([str(VLM_PY), str(work_dir / "vlm_helper.py"), mode, str(p_in)], capture_output=True, text=True, timeout=180)
+    try:
+        r = subprocess.run([str(VLM_PY), str(work_dir / "vlm_helper.py"), mode, str(p_in)], capture_output=True, text=True, timeout=900)
+    except subprocess.TimeoutExpired:
+        print(f"    [vlm warn] {mode} timed out (continuing with clean architectural fallback)", flush=True)
+        return {}
     if r.returncode != 0:
         print(f"    [vlm warn] {r.stderr.strip()[-180:]}", flush=True)
         return {}
@@ -433,8 +437,9 @@ try:
             f"COMPLETELY REMOVE ALL foreground trees, branches, leaves, bushes, parked cars, powerlines, poles, "
             f"fences, street, sidewalk, sky, pitched roof, roof dormer, and white margins so 100% of the rectangular "
             f"canvas is filled edge-to-edge with ONLY the clean straight vertical exterior wall. Preserve the exact "
-            f"real paint colors, window count, and asymmetric layout from <image1>; do NOT widen the building or "
-            f"invent extra wings. Flat even soft overcast daylight, razor-straight horizontal and vertical lines."
+            f"real paint colors, window count, and asymmetric layout from <image1>; render realistic full-size human-scale "
+            f"windows (never tiny scattered miniature windows or miniature sub-houses inside blank walls) and do NOT widen "
+            f"the building or invent extra wings. Flat even soft overcast daylight, razor-straight horizontal and vertical lines."
         )
         spec = JobSpec(
             prompt=prompt, seed=1709, width=j["canvas_w"], height=j["canvas_h"],
@@ -641,8 +646,19 @@ def run_factory(max_buildings: int, batch_size: int, rings=None):
         bjson = Path("/tmp/st9_overnight_batch.json")
         bjson.write_text(json.dumps(batch, indent=2))
         send_files = [str(REFS_DIR / it["src_photo"]) for it in batch] + [str(bjson)]
-        subprocess.run(["scp", "-q", *send_files, f"{STUDIO_HOST}:{REMOTE_DIR}/"], check=True)
-        subprocess.run(["ssh", "-o", "BatchMode=yes", STUDIO_HOST, f"mv {REMOTE_DIR}/st9_overnight_batch.json {REMOTE_DIR}/batch.json && ~/.cyberstudio/app/server/.venv/bin/python {REMOTE_DIR}/worker.py"], check=True)
+        batch_ok = False
+        for attempt in range(3):
+            try:
+                subprocess.run(["scp", "-q", *send_files, f"{STUDIO_HOST}:{REMOTE_DIR}/"], check=True)
+                subprocess.run(["ssh", "-o", "BatchMode=yes", STUDIO_HOST, f"mv {REMOTE_DIR}/st9_overnight_batch.json {REMOTE_DIR}/batch.json && ~/.cyberstudio/app/server/.venv/bin/python {REMOTE_DIR}/worker.py"], check=True)
+                batch_ok = True
+                break
+            except Exception as e:
+                print(f"  [batch retry {attempt+1}/3] {e}", flush=True)
+                time.sleep(15)
+        if not batch_ok:
+            print("  [warn] Skipping batch after 3 failed attempts; continuing queue...", flush=True)
+            continue
 
         # Pull back generated textures & QC results cleanly
         pull_dir = Path("/tmp/st9_pull")
@@ -675,11 +691,11 @@ def run_factory(max_buildings: int, batch_size: int, rings=None):
         done_total = sum(1 for x in items if x["status"] == "done")
         print(f"  Checkpoint saved! Total AI-rectified buildings: {done_total}/{len(items)} (session={processed})", flush=True)
 
-        # Periodically rebuild standalone ai_hero_facades_v9.glb every 24 new buildings!
+        # Periodically pack all completed blocks into GPU-atlased 4x4 chunked ai_city_facades_v10.glb!
         if since_glb_rebuild >= 24:
             since_glb_rebuild = 0
-            print("  Rebuilding ai_hero_facades_v9.glb with latest completed block...", flush=True)
-            subprocess.run(["/Applications/Blender.app/Contents/MacOS/Blender", "--background", "--python-exit-code", "1", "--python", str(ROOT / "scripts/build_v9_ai_hero_facades.py")], check=False)
+            print("  Packing latest completed block into GPU-atlased ai_city_facades_v10.glb...", flush=True)
+            subprocess.run(["/Applications/Blender.app/Contents/MacOS/Blender", "--background", "--python-exit-code", "1", "--python", str(ROOT / "scripts/v10_facade_atlas_packer.py"), "--", "--slot-res", "512x256", "--gutter", "4", "--qc-min", "6.5"], check=False)
 
 
 def main():

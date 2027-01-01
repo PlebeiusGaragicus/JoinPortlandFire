@@ -16,6 +16,7 @@ var streetlights_nodes: Array[Node3D] = []
 var hydrants_nodes: Array[Node3D] = []
 var furniture_nodes: Array[Node3D] = []
 var grass_nodes: Array[Node3D] = []
+var foliage_shaders: Array[ShaderMaterial] = []
 
 
 func _extract_first_mesh(glb_path: String) -> Mesh:
@@ -145,20 +146,61 @@ func build_from_json(json_path: String = "res://data/sim_v4_instances.json") -> 
 		var s := float(g[3])
 		return Transform3D(Basis(Vector3.UP, float(g[4])).scaled(Vector3(s, s * 0.95, s)), Vector3(float(g[0]), float(g[1]), float(g[2])))
 
-	# 1. 2-TIER SPATIAL-CHUNKED MASSIVE PORTLAND URBAN FOREST (WITH REAL DAPPLED SUN SHADOWS ON NEAR TREES!)
-	var fir_hi := _extract_first_mesh("res://assets_v4/tree_pnw_douglas_fir.glb")
+	# 1. V10 AAA 2-TIER SPATIAL-CHUNKED PACIFIC NORTHWEST URBAN FOREST (Douglas Fir, Bigleaf Maple, Oregon Oak & Flowering Cherry w/ Backlit SSS Wind Sway!)
+	var fol_sh := load("res://shaders/foliage_wind_sss.gdshader") as Shader
+	var apply_v10 := func(m: Mesh, h: float, bl: Color):
+		if fol_sh == null or m.get_surface_count() < 2:
+			_polish_foliage_mesh(m)
+			return
+		var sm := m.surface_get_material(1) as StandardMaterial3D
+		if sm == null:
+			_polish_foliage_mesh(m)
+			return
+		var sh := ShaderMaterial.new()
+		sh.shader = fol_sh
+		if sm.albedo_texture: sh.set_shader_parameter("albedo_tex", sm.albedo_texture)
+		if sm.normal_texture: sh.set_shader_parameter("normal_tex", sm.normal_texture)
+		if sm.roughness_texture: sh.set_shader_parameter("roughness_tex", sm.roughness_texture)
+		sh.set_shader_parameter("canopy_height", h)
+		sh.set_shader_parameter("backlight_color", bl)
+		m.surface_set_material(1, sh)
+		foliage_shaders.append(sh)
+
+	var fir_hi := _extract_first_mesh("res://assets_v4/v10_tree_douglas_fir.glb")
+	if fir_hi == null:
+		fir_hi = _extract_first_mesh("res://assets_v4/tree_pnw_douglas_fir.glb")
+		if fir_hi: fir_hi = fir_hi.duplicate() as Mesh; _polish_foliage_mesh(fir_hi)
+	else:
+		fir_hi = fir_hi.duplicate() as Mesh; apply_v10.call(fir_hi, 14.0, Color(0.42, 0.70, 0.16))
 	if fir_hi:
-		fir_hi = fir_hi.duplicate() as Mesh; _polish_foliage_mesh(fir_hi)
 		_spawn_chunked_multimesh("MM_Fir_Hi", fir_hi, conifers, TREE_CHUNK_SIZE, 0.0, 620.0, 35.0, true, 1, fir_tf, trees_nodes)
+
 	var fir_lod := _extract_first_mesh("res://assets_v4/tree_pnw_douglas_fir_lod.glb")
 	if fir_lod:
 		fir_lod = fir_lod.duplicate() as Mesh; _polish_foliage_mesh(fir_lod)
 		_spawn_chunked_multimesh("MM_Fir_LOD", fir_lod, conifers, TREE_CHUNK_SIZE, 595.0, 2300.0, 45.0, false, 8, fir_tf, trees_nodes)
 
-	var maple_hi := _extract_first_mesh("res://assets_v4/tree_pnw_maple_oak.glb")
-	if maple_hi:
-		maple_hi = maple_hi.duplicate() as Mesh; _polish_foliage_mesh(maple_hi)
-		_spawn_chunked_multimesh("MM_Maple_Hi", maple_hi, broadleaves, TREE_CHUNK_SIZE, 0.0, 600.0, 35.0, true, 1, maple_tf, trees_nodes)
+	var b_split := [[], [], []]
+	for bi in range(broadleaves.size()):
+		b_split[0 if (bi % 10) < 5 else (1 if (bi % 10) < 8 else 2)].append(broadleaves[bi])
+	var v10_broad_ok := false
+	for spec in [
+		["MM_Maple_Hi",  "res://assets_v4/v10_tree_bigleaf_maple.glb",    b_split[0], 10.5, Color(0.60, 0.84, 0.18)],
+		["MM_Oak_Hi",    "res://assets_v4/v10_tree_oregon_oak.glb",       b_split[1], 10.0, Color(0.56, 0.78, 0.16)],
+		["MM_Cherry_Hi", "res://assets_v4/v10_tree_flowering_cherry.glb", b_split[2],  8.8, Color(1.00, 0.56, 0.68)],
+	]:
+		var tm := _extract_first_mesh(spec[1])
+		if tm:
+			v10_broad_ok = true
+			tm = tm.duplicate() as Mesh
+			apply_v10.call(tm, spec[3], spec[4])
+			_spawn_chunked_multimesh(spec[0], tm, spec[2], TREE_CHUNK_SIZE, 0.0, 600.0, 35.0, true, 1, maple_tf, trees_nodes)
+	if not v10_broad_ok:
+		var maple_hi := _extract_first_mesh("res://assets_v4/tree_pnw_maple_oak.glb")
+		if maple_hi:
+			maple_hi = maple_hi.duplicate() as Mesh; _polish_foliage_mesh(maple_hi)
+			_spawn_chunked_multimesh("MM_Maple_Hi", maple_hi, broadleaves, TREE_CHUNK_SIZE, 0.0, 600.0, 35.0, true, 1, maple_tf, trees_nodes)
+
 	var maple_lod := _extract_first_mesh("res://assets_v4/tree_pnw_maple_oak_lod.glb")
 	if maple_lod:
 		maple_lod = maple_lod.duplicate() as Mesh; _polish_foliage_mesh(maple_lod)

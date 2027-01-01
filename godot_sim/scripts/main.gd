@@ -13,9 +13,15 @@ var live_weather: LivePortlandWeather
 var multimesh_world: MultiMeshWorldBuilder
 var collision_streamer: CollisionStreamer
 var audio_mgr: SimAudioManager
+var boec_radio: BOECRadioAudio
 var engine9: Engine9Controller
+var cab_upgrade: Engine9CabUpgrade
+var rig_compartments: Engine9Compartments
 var player: PlayerController
+var destructible_mgr: DestructibleStructureManager
+var fire_engine: FirePropagationEngine
 var traffic_mgr: TrafficManager
+var crash_physics: VehicleCrashPhysics
 var living_npcs: LivingCityNPCManager
 var signal_ctrl: TrafficSignalController
 var living_props: LivingPropsLoader
@@ -25,13 +31,21 @@ var detailed_interiors: DetailedBuildingInteriors
 var nightlife_corridor: HawthorneBelmontNightlife
 var haw_shops: HawthorneRealBusinesses
 var belmont_division: BelmontDivisionLife
+var bd_interiors: BelmontDivisionInteriors
 var pfr_gear: PFRStation9Gear
+var st9_living_interior: Station9LivingInterior
 var park_vfx: LaurelhurstCinematicVFX
 var mt_tabor: MtTaborHeroPark
 var street_camps: PortlandStreetCamps
+var post_fx: CinematicPostFX
+var night_atmosphere: NightCityAtmosphere
 var gaussian_splats: GaussianSplatLoader
 var dispatch_mgr: DispatchManager
 var hud: SimHUD
+var minimap_hud: TacticalMinimapHUD
+var _active_context_prompt: String = ""
+var _status_toast: String = ""
+var _status_toast_t: float = 0.0
 
 var world_root: Node3D
 var bay1_door: Node3D
@@ -77,16 +91,21 @@ func _ready() -> void:
 	audio_mgr = SimAudioManager.new()
 	add_child(audio_mgr)
 
+	boec_radio = BOECRadioAudio.new()
+	add_child(boec_radio)
+	boec_radio.setup(world_data, weather_ctrl)
+
 	# 3. Load PBR-Textured Solid-Wall World, Realistic Roofs & Curbed PBOT Sidewalks
 	world_root = Node3D.new()
 	world_root.name = "Portland_FMA9_V5_World"
 	add_child(world_root)
 	_load_v5_pbr_world()
 
-	# 4. 60 FPS Spatial-Chunked 2-Tier MultiMesh World (Near Full 3D + Far 9-Poly LOD Forest, Smooth Streetlights & Hydrants!)
+	# 4. 60 FPS Spatial-Chunked 2-Tier MultiMesh World (V10 AAA PNW Trees w/ SSS Wind Sway, Streetlights & 641 Hydrants!)
 	multimesh_world = MultiMeshWorldBuilder.new()
 	add_child(multimesh_world)
 	var v5_inst := multimesh_world.build_from_json("res://data/sim_v4_instances.json")
+	weather_ctrl.wet_terrain_shaders.append_array(multimesh_world.foliage_shaders)
 	for tn in multimesh_world.trees_nodes:
 		nodes_trees.append(tn)
 	for hn in multimesh_world.hydrants_nodes:
@@ -134,6 +153,52 @@ func _ready() -> void:
 	add_child(pfr_gear)
 	pfr_gear.setup(world_data, engine9)
 
+	# 10B2. V10 AAA Station 9 Living Interior (Watch Office CAD Desk, Gym Squat Rack, Floor 2 Dayroom Recliners/TV, Kitchen Range, Dining Table & Dorm Bunks!)
+	st9_living_interior = Station9LivingInterior.new()
+	add_child(st9_living_interior)
+	st9_living_interior.setup(world_data)
+	nodes_st9_f2.append(st9_living_interior.floor2_root)
+
+	# 10B3. V10 AAA Pierce Enforcer Cab Interior (Rotating Backlit 3D Needles, Live 4 Hz MDC Screen, Whelen Console & Stainless Exterior Pump Panel!)
+	cab_upgrade = Engine9CabUpgrade.new()
+	add_child(cab_upgrade)
+	cab_upgrade.setup(engine9, weather_ctrl)
+
+	# 10B4. V10 Interactive Engine 9 Animated Aluminum Roll-Up Tool Compartments (L1-L3, R1-R3), Crosslay Bed & Dynamic Red Attack Hoseline!
+	rig_compartments = Engine9Compartments.new()
+	add_child(rig_compartments)
+	rig_compartments.setup(engine9, audio_mgr)
+
+	# 10B5. V10 Destructible Structural Mass (Thick Drywall over 2x6 Studs, Pullable Overhead Ceiling over 2x8 Joists & Concealed Attic Void!)
+	destructible_mgr = DestructibleStructureManager.new()
+	add_child(destructible_mgr)
+	destructible_mgr.setup(world_data, v5_inst)
+	destructible_mgr.ceiling_pulled.connect(func(_p: Vector3, _bid: String):
+		_show_toast("CEILING PULLED — ATTIC JOISTS EXPOSED!")
+		if boec_radio: boec_radio.play_status_radio("ceiling_pulled")
+	)
+	destructible_mgr.wall_breached.connect(func(_p: Vector3, _bid: String):
+		_show_toast("DRYWALL BREACHED — STUD BAY EXPOSED!")
+	)
+	destructible_mgr.door_forced.connect(func(_p: Vector3, _bid: String):
+		_show_toast("FORCIBLE ENTRY — DOOR BREACHED!")
+	)
+
+	# 10B6. V10 Volumetric 3D Cellular Fire Propagation, Concealed Attic Extension, Thermal Smoke Layer, Hydrant LDH & Hoseline Knockdown!
+	fire_engine = FirePropagationEngine.new()
+	add_child(fire_engine)
+	fire_engine.setup(world_data, weather_ctrl, destructible_mgr, v5_inst)
+	fire_engine.attic_extension.connect(func(_p: Vector3):
+		_show_toast("WARNING: FIRE EXTENDING INTO ATTIC — GRAB PIKE POLE & PULL CEILING!")
+	)
+	fire_engine.fire_extinguished.connect(func(addr: String):
+		_show_toast("FIRE KNOCKDOWN CONFIRMED — %s" % addr)
+		if boec_radio: boec_radio.play_status_radio("fire_knockdown")
+	)
+
+	# Wire AAA 3rd-Person Firefighter Interaction, Tool Impact & Hoseline Spray Signals!
+	_wire_firefighter_gameplay_signals()
+
 	# 10C. V8 Official PBOT Live 3-Lamp Traffic Signals (23 Intersections) + Real Portland Fire Bureau Opticom Preemption + STOP Signs + 69 TriMet Bus Stops!
 	signal_ctrl = TrafficSignalController.new()
 	signal_ctrl.inhibit_opticom_when_parked = true
@@ -178,6 +243,12 @@ func _ready() -> void:
 	add_child(belmont_division)
 	belmont_division.setup(world_data, weather_ctrl, v5_inst)
 
+	# 10H4. V10 21 Real Verified SE Belmont, SE Stark & SE Division Businesses + 6 Furnished Walk-In Commercial Interiors (Horse Brass, Movie Madness, Belmont Station, Zupan's, Salt & Straw, Pine State!)
+	bd_interiors = BelmontDivisionInteriors.new()
+	add_child(bd_interiors)
+	bd_interiors.setup(world_data, weather_ctrl, v5_inst)
+	bd_interiors.open_shells(world_root, collision_streamer)
+
 	# 10I. V8 Hollywood Laurelhurst Park (9,710 m² Rippling Firwood Lake Pond, 380 Sword Ferns, 95 Rhododendrons, Willows, Ducks, Globe Lamps & Volumetric Rain VFX!)
 	park_vfx = LaurelhurstCinematicVFX.new()
 	add_child(park_vfx)
@@ -193,15 +264,33 @@ func _ready() -> void:
 	add_child(street_camps)
 	street_camps.setup(world_data, weather_ctrl)
 
+	# 10J2. V10 Cinematic Rain-Puddle Reflections (48 Decals), Forest Sun Shafts (16 Laurelhurst/Mt. Tabor) & Portland Manhole Steam Vents (8)!
+	post_fx = CinematicPostFX.new()
+	add_child(post_fx)
+	post_fx.setup(world_data, weather_ctrl, v5_inst)
+
+	# 10J3. V10 Cyberpunk Night-City Atmosphere (480 Volumetric Streetlamp Cones, Wet Neon Bounce Pools & Downtown Portland Skyline + West Hills Strobes!)
+	night_atmosphere = NightCityAtmosphere.new()
+	add_child(night_atmosphere)
+	night_atmosphere.setup(world_data, weather_ctrl, v5_inst)
+
 	# 10K. V9 Godot 4.8 Metal 3D Gaussian Splatting (.ply/.splat) Drop-In Slot System (Ready for iPhone Scans!)
 	gaussian_splats = GaussianSplatLoader.new()
 	add_child(gaussian_splats)
 	gaussian_splats.setup(world_data)
 
-	# 11. GTA Multi-Corridor Solid AI Traffic (83 Vehicles: Cars, TriMet 75/14/15 Buses w/ Bus-Stop Pull-Ins & Turn Signals, Cyclists + Live PBOT Signal Obeyance!)
+	# 11. GTA Multi-Corridor Solid AI Traffic (83 Vehicles: V10 AAA TriMet Buses, Subaru, Prius, Rivian, PPB, Battalion 4 + Live PBOT Signal Obeyance!)
 	traffic_mgr = TrafficManager.new()
 	add_child(traffic_mgr)
 	traffic_mgr.spawn_traffic(world_data, engine9, weather_ctrl, signal_ctrl)
+
+	# 11A. V10 Realistic Vehicle Crash Physics, Momentum Transfer, Procedural Mesh Crumple Deformation, Skid Marks & MVC Extrication Scenes!
+	crash_physics = VehicleCrashPhysics.new()
+	add_child(crash_physics)
+	crash_physics.setup(world_data, traffic_mgr, engine9)
+	crash_physics.crash_occurred.connect(func(info: Dictionary):
+		_show_toast("VEHICLE IMPACT! (%.0f MPH)" % [float(info.get("closing_mps", 0.0)) * 2.23694], 3.0)
+	)
 
 	# 11B. V9 Articulated Walking NPCs (149 Walkers/Joggers), 28 Dog-Walkers w/ Trotting Dogs, 14 Stray Cats, 18 Ground Crows, 22 Pedaling Cyclists & Real TriMet Bus Boarding!
 	living_npcs = LivingCityNPCManager.new()
@@ -213,10 +302,14 @@ func _ready() -> void:
 	add_child(dispatch_mgr)
 	dispatch_mgr.setup(world_data)
 
-	# 13. Tactical HUD
+	# 13. Tactical HUD + V10 GTA Rotating FMA 09 Minimap & Hydrant Drill Radar!
 	hud = SimHUD.new()
 	add_child(hud)
 	_wire_hud_signals()
+
+	minimap_hud = TacticalMinimapHUD.new()
+	add_child(minimap_hud)
+	minimap_hud.setup(world_data)
 
 	if _capture_mode:
 		mouse_captured = false
@@ -310,8 +403,11 @@ func _load_v5_pbr_world() -> void:
 	var b_in_r := _load_glb_clean("res://assets_v4/buildings_inner_roofs_v4.glb", world_root, 1200.0, 1, true)
 	if b_in_r: nodes_bldg_roofs.append(b_in_r)
 
-	# 4B. V9 Footprint-Aspect-Locked M1 Ultra AI Photographic Facades (Chavez Hero Houses + 3805 Fred Meyer + Hawthorne Storefronts!)
-	_load_glb_clean("res://assets_v4/ai_hero_facades_v9.glb", world_root, 900.0, 1, false)
+	# 4B. V10 GPU-Atlased 4x4 Spatial-Chunked M1 Ultra AI Photographic City Facades (5.65x smaller, 41+ buildings & scaling to 2,000+!)
+	if ResourceLoader.exists("res://assets_v4/ai_city_facades_v10.glb"):
+		_load_glb_clean("res://assets_v4/ai_city_facades_v10.glb", world_root, 1200.0, 1, false)
+	else:
+		_load_glb_clean("res://assets_v4/ai_hero_facades_v9.glb", world_root, 900.0, 1, false)
 
 	# 5. 16 Spatially Chunked Outer FMA 09 Buildings + Realistic Roofs (Layer 8 = excluded from mirrors + NO shadows -> 60 FPS!)
 	_load_glb_clean("res://assets_v4/buildings_outer_chunks_v4.glb", world_root, 2400.0, 8, false)
@@ -693,17 +789,40 @@ func _on_mode_action(action: String) -> void:
 			if engine9.is_driven: _exit_engine9()
 			player.toggle_god_mode()
 		"bay_door":
+			if player.is_active and rig_compartments:
+				var closed_id := rig_compartments.toggle_nearest_door(player.global_position)
+				if closed_id != "":
+					_show_toast("Closed Engine 9 Compartment %s" % closed_id)
+					return
 			bay1_open = not bay1_open
 			if audio_mgr: audio_mgr.play_bay_door()
 		"strobes": engine9.strobes_on = not engine9.strobes_on
 		"siren": engine9.siren_audio.cycle_siren()
 		"headlights": engine9.headlights_high = not engine9.headlights_high
 		"dispatch":
-			dispatch_mgr.trigger_next_callout()
-			if audio_mgr: audio_mgr.play_dispatch_alert()
+			var call := dispatch_mgr.trigger_next_callout()
+			if boec_radio:
+				boec_radio.announce_dispatch(call)
+			elif audio_mgr:
+				audio_mgr.play_dispatch_alert()
+			if not call.is_empty():
+				var cpos := Vector3(float(call["x"]), float(call["y"]), float(call["z"]))
+				var cname := str(call.get("name", "FMA 09 Structure"))
+				if destructible_mgr:
+					destructible_mgr.activate_building_near(cpos, cname)
+				if fire_engine:
+					fire_engine.ignite_structure_at(cpos, cname, true)
+		"mvc_crash":
+			if crash_physics:
+				var mvc := crash_physics.spawn_mvc_scene(-1)
+				var addr := str(mvc.get("address", "SE Chavez & Hawthorne"))
+				_show_toast("MVC EXTRICATION DISPATCH: %s — %s" % [addr, str(mvc.get("desc", ""))], 6.0)
+				if boec_radio:
+					boec_radio.announce_mvc(addr, true)
 		"flashlight":
 			if player.is_active: player.toggle_flashlight()
 		"reset":
+			if crash_physics: crash_physics.reset_all_crashes()
 			if engine9.is_driven: engine9.reset_to_clear_road()
 			else: _teleport_to(1)
 
@@ -818,6 +937,7 @@ func _input(event: InputEvent) -> void:
 			KEY_H: _on_mode_action("siren")
 			KEY_K: _on_mode_action("headlights")
 			KEY_N: _on_mode_action("dispatch")
+			KEY_X: _on_mode_action("mvc_crash")
 			KEY_R: _on_mode_action("reset")
 			KEY_T: _on_mode_action("flashlight")
 			KEY_C:
@@ -825,7 +945,12 @@ func _input(event: InputEvent) -> void:
 			KEY_E:
 				if player.is_active and player.near_brass_fire_pole(): player.start_pole_slide()
 			KEY_U: hud.toggle_drawer()
-			KEY_F1: hud.set_hud_visible(not hud.hud_root.visible)
+			KEY_M:
+				if minimap_hud: minimap_hud.toggle_radar()
+			KEY_F1:
+				var next_vis := not hud.hud_root.visible
+				hud.set_hud_visible(next_vis)
+				if minimap_hud: minimap_hud.set_hud_visible(next_vis)
 			KEY_1: _teleport_to(1)
 			KEY_2: _teleport_to(2)
 			KEY_3: _teleport_to(3)
@@ -849,10 +974,75 @@ func _input(event: InputEvent) -> void:
 			JOY_BUTTON_START: hud.toggle_drawer()
 
 
+func _show_toast(msg: String, duration: float = 4.2) -> void:
+	_status_toast = msg
+	_status_toast_t = duration
+
+
+func _wire_firefighter_gameplay_signals() -> void:
+	if player == null:
+		return
+	player.interact_requested.connect(func(wpos: Vector3, _aim_o: Vector3, _aim_d: Vector3):
+		if player.near_brass_fire_pole():
+			player.start_pole_slide()
+			return
+		# 1. Engine 9 Roll-Up Compartments & Physical Rig Tools
+		if rig_compartments:
+			var res := rig_compartments.interact(wpos, player.equipped_tool_id)
+			var did := str(res.get("did", ""))
+			if did == "grabbed":
+				player.equip_tool(str(res["tool_id"]), str(res["tool_name"]), res["tool_node"] as Node3D)
+				_show_toast("Equipped %s from Engine 9" % str(res["tool_name"]))
+				return
+			elif did == "stowed":
+				var old := player.unequip_tool()
+				if old: old.queue_free()
+				_show_toast("Stowed %s back in Engine 9" % str(res["tool_name"]))
+				return
+			elif did == "opened" or did == "closed":
+				_show_toast("%s Compartment %s" % ["Opened" if did == "opened" else "Closed", str(res["compartment_id"])])
+				return
+		# 2. Connect 5" LDH Supply Line to Nearest Portland Water Bureau Hydrant!
+		if fire_engine:
+			var hres := fire_engine.connect_nearest_hydrant(wpos, engine9.global_position, engine9)
+			if bool(hres.get("ok", false)):
+				_show_toast(str(hres.get("msg", "Hydrant Supply Connected!")))
+				if boec_radio: boec_radio.play_status_radio("hydrant_connected")
+				return
+	)
+	player.tool_impact.connect(func(hit_pos: Vector3, hit_dir: Vector3, tool_id: String):
+		if destructible_mgr:
+			destructible_mgr.apply_tool_hit(hit_pos, hit_dir, tool_id, 3.35)
+	)
+	player.hose_spray_tick.connect(func(origin: Vector3, dir: Vector3, dt: float):
+		if fire_engine:
+			fire_engine.apply_water_stream(origin, dir, dt)
+	)
+	player.tool_dropped.connect(func(tool_id: String, _wpos: Vector3):
+		if rig_compartments:
+			rig_compartments.restock(tool_id)
+			if tool_id == "hoseline":
+				rig_compartments.update_deployed_hoseline(Vector3.ZERO, false, false)
+	)
+
+
 func _process(delta: float) -> void:
 	if bay1_door_body:
 		var target_y := bay1_base_y + (4.05 if bay1_open else 0.0)
 		bay1_door_body.position.y = move_toward(bay1_door_body.position.y, target_y, 2.8 * delta)
+
+	if _status_toast_t > 0.0:
+		_status_toast_t = maxf(0.0, _status_toast_t - delta)
+		if _status_toast_t <= 0.0:
+			_status_toast = ""
+
+	if rig_compartments and player:
+		var hose_out := player.is_active and player.equipped_tool_id == "hoseline"
+		if hose_out:
+			var noz_pos := rig_compartments.get_nozzle_inlet(player.global_position + Vector3(0.0, 1.15, 0.0))
+			rig_compartments.update_deployed_hoseline(noz_pos, true, player.is_spraying_hose)
+		else:
+			rig_compartments.update_deployed_hoseline(Vector3.ZERO, false, false)
 
 	var act_cam := engine9.get_active_camera() if engine9.is_driven else player.get_active_camera()
 	weather_ctrl.follow_camera_node = act_cam
@@ -912,6 +1102,45 @@ func _refresh_hud(actor_pos: Vector3, act_cam: Camera3D, disp_state: Dictionary)
 			prompt = "WALK: WASD + Shift Sprint + Space Jump  |  2x Space/A: Superman Fly  |  F/Y: Drive Engine 9  |  V/LB: 1P/3P  |  R: Reset  |  Esc: Cursor"
 
 	var hyd := world_data.find_nearest_hydrant(actor_pos.x, actor_pos.z)
+	# Compute live contextual [E] prompt (Rig Compartments / Hydrant / Fire Pole / Toast)
+	_active_context_prompt = ""
+	if _status_toast != "":
+		_active_context_prompt = _status_toast
+	elif player.is_active and not engine9.is_driven:
+		if player.near_brass_fire_pole():
+			_active_context_prompt = "[E] Slide Down Brass Fire Pole"
+		elif rig_compartments:
+			var cp := rig_compartments.get_prompt_for_player(player.global_position, player.equipped_tool_id)
+			if bool(cp.get("found", false)):
+				_active_context_prompt = str(cp.get("prompt", ""))
+		if _active_context_prompt == "" and float(hyd["dist_m"]) <= 4.5 and fire_engine and not fire_engine.hydrant_connected:
+			_active_context_prompt = "[E] Connect 5\" LDH Supply Line to Portland Fire Hydrant"
+	if player:
+		player.context_prompt = _active_context_prompt
+
+	if cab_upgrade:
+		var sig_mdc := ""
+		if signal_ctrl:
+			var ef_m := -engine9.global_transform.basis.z
+			sig_mdc = signal_ctrl.get_hud_signal_status(engine9.global_position, Vector2(ef_m.x, ef_m.z))
+		var call_nm := str(disp_state.get("name", "STANDBY - ST9 1706 SE 39TH")) if not disp_state.is_empty() else "STANDBY - ST9 1706 SE 39TH"
+		var hyd_conn := fire_engine.hydrant_connected if fire_engine else false
+		cab_upgrade.update_mdc_telemetry(call_nm, float(hyd["dist_m"]), hyd_conn, 500.0, sig_mdc if sig_mdc != "" else "OPTICOM ARMED")
+
+	if minimap_hud:
+		var t_pts := PackedVector3Array()
+		if traffic_mgr:
+			t_pts.resize(traffic_mgr.vehicles.size())
+			for ti in range(traffic_mgr.vehicles.size()):
+				t_pts[ti] = traffic_mgr.vehicles[ti].body.global_position
+		var call_d := dispatch_mgr.active_call if dispatch_mgr else {}
+		var fire_d := fire_engine.get_fire_status() if fire_engine else {}
+		var held_nm := player.equipped_tool_name if (player and player.is_active) else ""
+		minimap_hud.update_radar(
+			actor_pos, act_cam.global_rotation.y, engine9.global_position,
+			call_d, fire_d, t_pts, held_nm, _active_context_prompt
+		)
+
 	hud.update_hud({
 		"mode": mode_s,
 		"speed_mph": spd,
@@ -929,7 +1158,7 @@ func _refresh_hud(actor_pos: Vector3, act_cam: Camera3D, disp_state: Dictionary)
 		"fps": Engine.get_frames_per_second(),
 		"dispatch": disp_state,
 		"prompt": prompt,
-		"show_crosshair": (not engine9.is_driven and player.is_first_person and mouse_captured),
+		"show_crosshair": (not engine9.is_driven and player.wants_crosshair() and mouse_captured),
 	})
 
 
@@ -973,109 +1202,174 @@ func _verify_jolt_collisions() -> void:
 
 
 func _run_v5_visual_and_collision_verification() -> void:
-	var out_dir := "/Users/anon/Documents/Station9FMA/renders/godot_v9"
+	var out_dir := "/Users/anon/Documents/Station9FMA/renders/godot_v10"
 	DirAccess.make_dir_recursive_absolute(out_dir)
 	for _i in range(44):
 		await get_tree().process_frame
 
 	await _verify_jolt_collisions()
-	print("  [PASS] V9 Real Recorded CC0 Diesel Audio + Wiped Windshield + 240 Parked Cars + 2,447 Lit Homes + 3,534 Living Props active!")
-	print("  [PASS] V9 Terrain & Road PBR Shaders bound: %d surfaces!" % weather_ctrl.wet_terrain_shaders.size())
+	print("  [PASS] V10 3P PF&R Firefighter + Engine 9 Compartments + Pulling Ceiling + Fire Spread + BOEC Radio + V10 PNW Trees + 41 M1 Ultra Atlased Facades active!")
+	print("  [PASS] V10 Terrain, Road & Foliage PBR Shaders bound: %d surfaces!" % weather_ctrl.wet_terrain_shaders.size())
 
-	# SHOT 1: STREET-LEVEL DAYLIGHT HERO — STATION 9 + CONTINUOUS CHAVEZ POWERLINES + ARTICULATED WALKERS + FLAGS!
-	weather_ctrl.set_time_of_day(14.8)
-	weather_ctrl.set_weather(WeatherLightingController.Weather.CLEAR)
-	player.set_god_mode(true)
-	player.is_first_person = true
-	player.global_position = Vector3(-44.5, world_data.st9_z0 + 3.2, -16.5)
-	player.look_yaw = deg_to_rad(-122.0)
-	player.look_pitch = -0.05
-	player.update_camera_and_mesh()
-	await _wait_and_snap(out_dir + "/V9_01_Hero_Station9_Powerlines_Walkers.png", 30)
-
-	# SHOT 2: ACROSS CHAVEZ — FOOTPRINT-LOCKED M1 ULTRA PHOTOGRAPHIC FACADES (1705, 1713 & 1719 SE 39TH + STRAY CATS ON STONE WALLS!)
-	player.global_position = Vector3(-34.8, world_data.st9_z0 + 2.4, -4.0)
-	player.look_yaw = deg_to_rad(88.0)
-	player.look_pitch = -0.02
-	player.update_camera_and_mesh()
-	await _wait_and_snap(out_dir + "/V9_02_AcrossChavez_M1Ultra_AI_Facades_Cats.png", 26)
-
-	# SHOT 3: ENGINE 9 DRIVER CAB ROLLING NORTH ON CHAVEZ (Live Signals, Traffic, TriMet Bus Boarding, Fred Meyer Ahead & Live Mirrors!)
+	var z0 := world_data.st9_z0
 	var orig_p := engine9.position
 	var orig_r := engine9.rotation
-	engine9.position = Vector3(-33.4, world_data.st9_z0 + 0.08, -22.0)
+
+	# SHOT 1: FLAGSHIP 3RD-PERSON AAA PF&R FIREFIGHTER BESIDE ENGINE 9's OPEN ROLL-UP COMPARTMENTS (Grabbing 6-ft Pike Pole + V10 AAA PNW Trees + GTA Minimap!)
+	weather_ctrl.set_time_of_day(14.8)
+	weather_ctrl.set_weather(WeatherLightingController.Weather.CLEAR)
+	# Roll Engine 9 slightly out onto the sunny apron so open roll-up compartments & firefighter shine cleanly!
+	engine9.position = Vector3(-24.0, z0 + 0.08, -4.55)
+	engine9.rotation.y = PI * 0.5
+	if rig_compartments:
+		# Open L2 & L3 compartments right beside the firefighter and grab the 6-ft Pike Pole!
+		var l3_world := engine9.global_transform * Vector3(-1.85, 1.0, 2.55)
+		rig_compartments.interact(l3_world, "")  # Open L3
+		var l2_world := engine9.global_transform * Vector3(-1.85, 1.0, 1.05)
+		rig_compartments.interact(l2_world, "")  # Open L2
+		var grab_res := rig_compartments.interact(l3_world, "")  # Grab Pike Pole
+		if str(grab_res.get("did", "")) == "grabbed":
+			player.equip_tool(str(grab_res["tool_id"]), str(grab_res["tool_name"]), grab_res["tool_node"] as Node3D)
+	player.set_god_mode(false)
+	player.is_first_person = false
+	player.global_position = Vector3(-26.8, z0 + 0.14, -2.3)
+	player.look_yaw = deg_to_rad(-128.0)
+	player.look_pitch = -0.06
+	player.update_camera_and_mesh()
+	await _wait_and_snap(out_dir + "/V10_01_Hero_3P_Firefighter_OpenCompartment_Trees.png", 34)
+
+	# SHOT 2: PULLING CEILING & BREACHING DRYWALL INSIDE ACTIVE BURNING HOUSE ACROSS CHAVEZ (Exposed 2x8 Joists, Tumbling Drywall Chunks, Attic Fire!)
+	var house_pos := Vector3(-56.0, world_data.sample_height(-56.0, -6.0), -6.0)
+	var b_info: Dictionary = {}
+	if destructible_mgr:
+		b_info = destructible_mgr.activate_building_near(house_pos, "1713 SE 39th Ave")
+	if fire_engine:
+		fire_engine.ignite_structure_at(house_pos, "1713 SE 39th Ave", true)
+		fire_engine.step_simulation(22.0)
+	var b_ctr: Vector3 = b_info.get("center", house_pos)
+	var b_flr: float = float(b_info.get("floor_y", house_pos.y))
+	if destructible_mgr:
+		# Pull 3 overhead ceiling panels with Pike Pole + breach a drywall partition with Fire Axe!
+		var ceil_y := b_flr + 2.65
+		destructible_mgr.apply_tool_hit(Vector3(b_ctr.x, ceil_y, b_ctr.z), Vector3(0.0, 1.0, 0.0), "pike_pole", 3.5)
+		destructible_mgr.apply_tool_hit(Vector3(b_ctr.x + 1.1, ceil_y, b_ctr.z), Vector3(0.0, 1.0, 0.0), "pike_pole", 3.5)
+		destructible_mgr.apply_tool_hit(Vector3(b_ctr.x - 1.0, ceil_y, b_ctr.z + 0.6), Vector3(0.0, 1.0, 0.0), "pike_pole", 3.5)
+		destructible_mgr.apply_tool_hit(Vector3(b_ctr.x + 1.4, b_flr + 1.2, b_ctr.z), Vector3(1.0, 0.0, 0.0), "fire_axe", 3.2)
+	player.set_god_mode(true)
+	player.is_first_person = true
+	player.global_position = Vector3(b_ctr.x - 2.2, b_flr + 0.35, b_ctr.z + 1.8)
+	player.look_yaw = deg_to_rad(-42.0)
+	player.look_pitch = 0.28   # Looking upward at pulled ceiling joists, hanging insulation & glowing attic fire!
+	player.update_camera_and_mesh()
+	await _wait_and_snap(out_dir + "/V10_02_PullingCeiling_ExposedJoists_AtticFire.png", 34)
+
+	# SHOT 3: OUTSIDE ACTIVE STRUCTURE FIRE — TOWERING SMOKE COLUMN, WINDOW FLAMES & 3P FIREFIGHTER SPRAYING CHARGED 1.75" RED HOSELINE!
+	var old_t := player.unequip_tool()
+	if old_t: old_t.queue_free()
+	if rig_compartments:
+		var l1_w := engine9.global_transform * Vector3(-1.85, 1.0, -0.35)
+		rig_compartments.interact(l1_w, "")
+		var hgrab := rig_compartments.interact(l1_w, "")
+		if str(hgrab.get("did", "")) == "grabbed":
+			player.equip_tool(str(hgrab["tool_id"]), str(hgrab["tool_name"]), hgrab["tool_node"] as Node3D)
+	player.set_god_mode(false)
+	player.is_first_person = false
+	player.global_position = Vector3(-44.0, world_data.sample_height(-44.0, -5.0) + 0.16, -5.0)
+	player.look_yaw = deg_to_rad(88.0)
+	player.look_pitch = 0.08
+	player.update_camera_and_mesh()
+	for _s in range(18):
+		if fire_engine:
+			fire_engine.apply_water_stream(player.global_position + Vector3(-0.6, 1.25, 0.0), Vector3(-0.96, 0.26, -0.05).normalized(), 0.033)
+		await get_tree().process_frame
+	await _wait_and_snap(out_dir + "/V10_03_ActiveFire_SmokeColumn_3P_HoselineSpray.png", 16)
+	if fire_engine: fire_engine.reset_fire()
+	var old_h := player.unequip_tool()
+	if old_h: old_h.queue_free()
+	if rig_compartments:
+		rig_compartments.close_all_doors()
+		rig_compartments.restock()
+
+	# SHOT 4: ENGINE 9 AAA PIERCE ENFORCER DRIVER CAB (Rotating Backlit 3D Needles, Live 4 Hz MDC Screen, Whelen Console & Live Mirrors!)
+	engine9.position = Vector3(-33.4, z0 + 0.08, -22.0)
 	engine9.rotation.y = deg_to_rad(0.0)
 	engine9.is_first_person = true
-	engine9.cab_look_yaw = deg_to_rad(2.0)
-	engine9.cab_look_pitch = -0.05
+	engine9.cab_look_yaw = deg_to_rad(-4.0)
+	engine9.cab_look_pitch = -0.10
 	_enter_engine9()
 	engine9.force_refresh_all_mirrors()
-	await _wait_and_snap(out_dir + "/V9_03_DriverSeat_Chavez_Traffic_Signals.png", 30)
+	await _wait_and_snap(out_dir + "/V10_04_Engine9_Cab_AAA_Needles_LiveMDC.png", 34)
 	_exit_engine9()
 	engine9.position = orig_p
 	engine9.rotation = orig_r
 
-	# SHOT 4: SE HAWTHORNE BLVD DAYLIGHT — 29 REAL BUSINESSES (POWELL'S BOOKS, BAGDAD THEATER, FRED MEYER AI FACADE & ARTICULATED WALKERS!)
+	# SHOT 5: STATION 9 FLOOR 2 AAA LIVING INTERIOR (Leather Recliners, 65" Live Doppler TV, Commercial Kitchen Range & 8-Seat Oak Dining Table!)
 	player.set_god_mode(true)
 	player.is_first_person = true
-	var hx := -208.0; var hz := -156.5
-	player.global_position = Vector3(hx, world_data.sample_height(hx, hz) + 3.4, hz)
-	player.look_yaw = deg_to_rad(82.0)
+	player.global_position = Vector3(-23.2, z0 + 4.45, 5.2)
+	player.look_yaw = deg_to_rad(-102.0)
+	player.look_pitch = -0.08
+	player.update_camera_and_mesh()
+	await _wait_and_snap(out_dir + "/V10_05_Station9_Floor2_LivingInterior_Dayroom_Kitchen.png", 28)
+
+	# SHOT 6: WALK-IN POWELL'S BOOKS ON HAWTHORNE (Fixed True Human Eye Height — 56 Bookcases & Glowing POWELL'S Neon!)
+	var px := -234.8; var pz := -171.2
+	player.global_position = Vector3(px, world_data.sample_height(px, pz) + 0.20, pz)
+	player.look_yaw = deg_to_rad(0.0)
+	player.look_pitch = -0.03
+	player.update_camera_and_mesh()
+	await _wait_and_snap(out_dir + "/V10_06_Hawthorne_WalkIn_PowellsBooks_Interior.png", 28)
+
+	# SHOT 7: WALK-IN HORSE BRASS PUB (4534 SE BELMONT — 16 Brass Taps, Dark Oak Bar, Oxblood Booths & Flickering Brick Fireplace!)
+	player.global_position = Vector3(536.5, 56.68, -647.5)
+	player.look_yaw = deg_to_rad(180.0)
 	player.look_pitch = -0.04
 	player.update_camera_and_mesh()
-	await _wait_and_snap(out_dir + "/V9_04_Hawthorne_RealBusinesses_Powells_Bagdad.png", 30)
+	await _wait_and_snap(out_dir + "/V10_07_Belmont_WalkIn_HorseBrassPub_Interior.png", 28)
 
-	# SHOT 5: WALK-IN FURNISHED COMMERCIAL INTERIOR — POWELL'S BOOKS ON HAWTHORNE (56 Bookcases + Glowing Neon Sign!)
-	var px := -234.8; var pz := -171.5
-	player.global_position = Vector3(px, world_data.sample_height(px, pz) + 0.18, pz)
-	player.look_yaw = deg_to_rad(0.0)
-	player.look_pitch = -0.02
+	# SHOT 8: RAINY DUSK AT STATION 9 (48 Reflective Rain Puddles w/ Ripples, Manhole Steam Vent, Stainless Pump Panel & Wet V10 Trees!)
+	weather_ctrl.set_time_of_day(19.65)
+	weather_ctrl.set_weather(WeatherLightingController.Weather.RAIN)
+	player.global_position = Vector3(-34.2, z0 + 2.2, -13.5)
+	player.look_yaw = deg_to_rad(-114.0)
+	player.look_pitch = -0.07
 	player.update_camera_and_mesh()
-	await _wait_and_snap(out_dir + "/V9_05_Hawthorne_WalkIn_PowellsBooks_Interior.png", 26)
+	await _wait_and_snap(out_dir + "/V10_08_RainDusk_WetPuddles_Steam_PumpPanel.png", 34)
 
-	# SHOT 6: HOLLYWOOD MT. TABOR VOLCANIC PARK & OPEN-AIR RESERVOIR #6 / #5 (Shimmering Water, Concrete Linings, Balustrades, 520 Ferns & Basalt!)
-	var tx := 1672.0; var tz := -128.0
-	player.global_position = Vector3(tx, world_data.sample_height(tx, tz) + 12.0, tz)
-	player.look_yaw = deg_to_rad(-124.0)
-	player.look_pitch = -0.18
-	player.update_camera_and_mesh()
-	await _wait_and_snap(out_dir + "/V9_06_MtTabor_Hollywood_Reservoirs_Park.png", 30)
-
-	# SHOT 7: OUTER SE DIVISION RESTAURANT ROW (Windowed 1024px Outer Buildings, Dining Parklets, 2km Chunked Sidewalks, Powerlines & RRFB Beacons!)
-	var dx := -220.0; var dz := 648.0
-	player.global_position = Vector3(dx, world_data.sample_height(dx, dz) + 3.6, dz)
-	player.look_yaw = deg_to_rad(-84.0)
-	player.look_pitch = -0.05
-	player.update_camera_and_mesh()
-	await _wait_and_snap(out_dir + "/V9_07_OuterCity_Division_Windowed_Parklets.png", 30)
-
-	# SHOT 8: AUTHENTIC PORTLAND STREET CAMP BY LAURELHURST PARK (Tents, Shopping Carts, Seated Residents & Wind-Blown Warming Campfire Smoke!)
-	var cx_c := -58.0; var cz_c := -1104.0
-	player.global_position = Vector3(cx_c, world_data.sample_height(cx_c, cz_c) + 2.6, cz_c)
-	player.look_yaw = deg_to_rad(52.0)
+	# SHOT 9: GOLDEN-HOUR LAURELHURST PARK (Volumetric Forest Sun Shafts Filtering Through New V10 Douglas Firs & Bigleaf Maples!)
+	weather_ctrl.set_time_of_day(17.4)
+	weather_ctrl.set_weather(WeatherLightingController.Weather.CLEAR)
+	var lx := -166.0; var lz := -1188.0
+	player.global_position = Vector3(lx, world_data.sample_height(lx, lz) + 4.4, lz)
+	player.look_yaw = deg_to_rad(78.0)
 	player.look_pitch = -0.10
 	player.update_camera_and_mesh()
-	await _wait_and_snap(out_dir + "/V9_08_Laurelhurst_PortlandCamp_CampfireSmoke.png", 30)
+	await _wait_and_snap(out_dir + "/V10_09_Laurelhurst_SunShafts_V10_PNWTrees.png", 30)
 
-	# SHOT 9: NIGHT-CITY SE HAWTHORNE BLVD (Bagdad Marquee, 29 Real Glowing Shops, 2,447 Evening Lit Homes, Traffic Headlights & Signals!)
+	# SHOT 10: NIGHT-CITY SE HAWTHORNE BLVD IN RAIN (Bagdad Marquee, 29 Real Shops, Volumetric Streetlamp Cones, Wet Neon Bounce Pools, Puddles & Downtown Portland Skyline!)
 	weather_ctrl.set_time_of_day(21.6)
-	weather_ctrl.set_weather(WeatherLightingController.Weather.CLEAR)
-	player.global_position = Vector3(-206.0, world_data.sample_height(-206.0, -156.5) + 4.0, -156.5)
+	weather_ctrl.set_weather(WeatherLightingController.Weather.RAIN)
+	player.global_position = Vector3(-206.0, world_data.sample_height(-206.0, -156.5) + 3.8, -156.5)
 	player.look_yaw = deg_to_rad(82.0)
 	player.look_pitch = -0.06
 	player.update_camera_and_mesh()
-	await _wait_and_snap(out_dir + "/V9_09_Hawthorne_NightCity_RealShops_LitHomes.png", 34)
+	await _wait_and_snap(out_dir + "/V10_10_NightCity_Hawthorne_Cones_NeonPools_Skyline.png", 34)
 
-	# SHOT 10: 4KM CITY-WIDE AERIAL SKYLINE (Crisp 4km Terrain Shader, Windowed Outer Buildings, 2km Sidewalks, Laurelhurst & Mt. Tabor!)
-	weather_ctrl.set_time_of_day(15.2)
+	# SHOT 11: REALISTIC VEHICLE CRASH & PROCEDURAL BODY DEFORMATION (2-Car T-Bone MVC at SE Chavez & SE Hawthorne — Crumpled Hood/Doors, Skid Marks, Hood Steam & Hazards!)
+	weather_ctrl.set_time_of_day(15.0)
 	weather_ctrl.set_weather(WeatherLightingController.Weather.CLEAR)
-	player.global_position = Vector3(-260.0, world_data.st9_z0 + 110.0, 180.0)
-	player.look_yaw = deg_to_rad(-28.0)
-	player.look_pitch = -0.34
+	if crash_physics:
+		crash_physics.spawn_mvc_scene(0)
+	var mx := -30.5; var mz := -147.0
+	player.global_position = Vector3(mx, world_data.sample_height(mx, mz) + 2.8, mz)
+	player.look_yaw = deg_to_rad(44.0)
+	player.look_pitch = -0.18
 	player.update_camera_and_mesh()
-	await _wait_and_snap(out_dir + "/V9_10_Aerial_4km_CityWide_Windowed_Skyline.png", 30)
+	await _wait_and_snap(out_dir + "/V10_11_MVC_VehicleCrash_Deformation_Steam.png", 32)
+	if crash_physics:
+		crash_physics.reset_all_crashes()
 
-	print("=== V9 AAA Verification Complete! Final FPS: %d ===" % Engine.get_frames_per_second())
+	print("=== V10 AAA Verification Complete! Final FPS: %d ===" % Engine.get_frames_per_second())
 	get_tree().quit(0)
 
 

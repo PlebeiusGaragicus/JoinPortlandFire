@@ -173,6 +173,7 @@ func _build_controls_drawer() -> void:
 	_add_btn(g1, "Siren (H)", func(): mode_action.emit("siren"))
 	_add_btn(g1, "Headlights (K)", func(): mode_action.emit("headlights"))
 	_add_btn(g1, "New Dispatch (N)", func(): mode_action.emit("dispatch"))
+	_add_btn(g1, "MVC Crash (X)", func(): mode_action.emit("mvc_crash"))
 	_add_btn(g1, "Reset / Unstuck (R)", func(): mode_action.emit("reset"))
 	_add_btn(g1, "Flashlight (T)", func(): mode_action.emit("flashlight"))
 
@@ -252,7 +253,7 @@ func _build_controls_drawer() -> void:
 		["st9_roof", "Station 9 Roof (Solid)", true],
 		["st9_f2", "Station 9 Floor 2", true],
 		["bldg_roofs", "All Building Roofs (27,700)", true],
-		["hydrants", "320 Curb Fire Hydrants", true],
+		["hydrants", "641 Curb Fire Hydrants", true],
 		["water_mains", "10,290 Water Bureau Mains", false],
 		["fma_bounds", "FMA 09 Boundary & Blocks", false],
 		["isochrones", "NFPA 1710 Isochrones", false],

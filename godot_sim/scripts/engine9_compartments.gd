@@ -1,0 +1,1318 @@
+class_name Engine9Compartments
+extends Node3D
+## V10-B ENGINE 9 WORKING COMPARTMENTS, CROSSLAY & RIG TOOLS
+##   - Six side bays (L1-L3 driver, R1-R3 officer), a rear equipment bay and the crosslay hose bed
+##   - Real openings: the Pierce shell and livery are cut at runtime along the roll-up doors modelled on the shell.
+##     Each cut-out piece of livery (belt stripe, chevrons) is re-hung on its door, so markings stay lined up.
+##   - Parented to `engine9.visual_pivot` on Layer 2: on-foot, chase and mirror cameras see it, the cab camera does not
+##
+## Usage (after Engine 9 is in the tree and, ideally, after PFRStation9Gear.setup):
+##   var rig := Engine9Compartments.new()
+##   rig.setup(engine9, audio_mgr)          # parents itself to engine9.visual_pivot
+##   rig.interact(player.global_position, held_tool_id)
+##   rig.update_deployed_hoseline(rig.get_nozzle_inlet(hand_pos), held_tool_id == "hoseline", spraying)
+##
+## Hand-held `tool_node`: origin on the grip, axes as in the tool's GLB (shaft +Y with the head up, axe blade -X;
+## the nozzle fires toward -Z). FirefighterCharacterAAA.attach_tool_visual() accepts these nodes as they are.
+## GLBs come from scripts/build_v10_engine9_compartments.py.
+
+const DIR := "res://assets_v4/"
+const DOOR_GLB := "e9_rollup_door.glb"
+const BAY_GLB := "e9_compartment_bay.glb"
+const CROSSLAY_GLB := "e9_crosslay_hosebed.glb"
+const NOZZLE_GLB := "e9_water_nozzle.glb"
+
+const LAYER_EXTERIOR := 2      # Same layer as the Pierce shell: excluded from the driver's cab camera
+const LAYER_WORLD := 1         # Tools leave the rig once they are in a firefighter's hands
+const REACH_M := 2.3
+const DOOR_TIME := 0.55
+const LIGHT_POOL := 3          # One light per open bay, for the bays nearest the camera
+
+# Door GLB dimensions
+const DOOR_GLB_H := 1.60
+const RAIL_H := 0.05
+const HEADER_H := 0.09
+const RAIL_TOP := 0.07
+const BAY_GLB_D := 0.52
+
+# Measured on engine9_exterior_pierce.glb at the scale used by engine9_controller.gd
+const SIDE_FACE_X := 1.070
+const REAR_FACE_Z := 4.715     # Front of the livery kit's chevron panel
+const BED_POS := Vector3(0.0, 2.845, 0.36)
+const LIVERY_BED := AABB(Vector3(-0.95, 2.832, 0.0), Vector3(1.90, 0.50, 0.725))   # V8 crosslay replaced by ours
+
+const TOOLS := {
+	"hoseline": {"name": "1.75\" Attack Hoseline", "file": NOZZLE_GLB, "grip": Vector3(0.0, 0.085, 0.0)},
+	"fire_axe": {"name": "Pickhead Fire Axe", "file": "pfr_fire_axe.glb", "grip": Vector3(0.0, 0.42, 0.0)},
+	"halligan": {"name": "Halligan Bar", "file": "pfr_halligan_bar.glb", "grip": Vector3(0.0, 0.38, 0.0)},
+	"pike_pole": {"name": "6-ft Pike Pole", "file": "pfr_pike_pole.glb", "grip": Vector3(0.0, 0.78, 0.0)},
+	"extinguisher": {"name": "Fire Extinguisher", "file": "fire_extinguisher.glb", "grip": Vector3(0.0, 0.60, 0.0)},
+	"hydrant_wrench": {"name": "Hydrant Wrench & Storz Kit", "file": "e9_hydrant_wrench.glb", "grip": Vector3(-0.130, 0.09, 0.034)},
+	"traffic_cone": {"name": "Traffic Cone", "file": "traffic_cone_orange.glb", "grip": Vector3(0.0, 0.62, 0.0)},
+	"flathead_axe": {"name": "Flathead Axe", "file": "pfr_fire_axe_flathead.glb", "grip": Vector3(0.0, 0.42, 0.0)},
+}
+
+# side: -1 driver, +1 officer, 0 rear. u0..u1 runs along the truck's Z (X for the rear bay), y0..y1 is height.
+# Openings follow the doors on the shell. Officer doors stop below the belt stripe to clear the ground ladder,
+# and R3 sits behind the rear wheel because ladder and tyre leave no room for a door at Z = +2.65.
+const BAYS := [
+	{"id": "L1", "label": "Crosslay & Attack Line", "side": -1, "u0": -0.545, "u1": 0.470, "y0": 0.745, "y1": 2.270, "depth": 0.52},
+	{"id": "L2", "label": "Forcible Entry", "side": -1, "u0": 0.660, "u1": 1.660, "y0": 0.745, "y1": 2.270, "depth": 0.52},
+	{"id": "L3", "label": "Overhaul & Ceiling", "side": -1, "u0": 1.890, "u1": 3.080, "y0": 1.545, "y1": 2.270, "depth": 0.52},
+	{"id": "R1", "label": "Hydrant & Supply", "side": 1, "u0": -0.545, "u1": 0.470, "y0": 0.745, "y1": 1.515, "depth": 0.52},
+	{"id": "R2", "label": "Safety & Traffic", "side": 1, "u0": 0.660, "u1": 1.660, "y0": 0.745, "y1": 1.515, "depth": 0.52},
+	{"id": "R3", "label": "Salvage & Tool Rack", "side": 1, "u0": 3.310, "u1": 4.460, "y0": 0.745, "y1": 1.515, "depth": 0.52},
+	{"id": "REAR", "label": "Rear Equipment Bay", "side": 0, "u0": -0.540, "u1": 0.540, "y0": 0.990, "y1": 2.170, "depth": 0.62},
+]
+
+# Hoseline
+const HOSE_MAX_REACH_M := 45.0
+const HOSE_SEGMENTS := 18
+const HOSE_SUBDIV := 4
+const HOSE_SIDES := 10
+const HOSE_EXIT_X := 1.24      # Clears the officer-side ladder (1.205) and the door lift bars
+const HOSE_EXIT_Y := 2.74
+const TRUCK_HALF_LEN := 4.95
+
+
+class Slot:
+	var tool_id: String
+	var rack: Array[Node3D] = []     # One entry per carried unit; the last visible one is taken first
+	var count: int = 0
+	var local_x: float = 0.0
+
+
+class Bay:
+	var id: String
+	var label: String
+	var side: int
+	var root: Node3D                 # Origin: bottom centre of the opening on the truck skin, +Z outward
+	var size: Vector3                # width, height, depth
+	var interior: Node3D
+	var curtain: Node3D
+	var marking: Node3D              # Belt stripe or chevrons cut from the livery kit
+	var rail: Node3D
+	var led: MeshInstance3D
+	var slots: Array[Slot] = []
+	var is_open: bool = false
+	var t: float = 0.0               # 0 closed .. 1 open
+
+
+## Growable triangle buffer with the vertex channels this project's GLBs use.
+class MeshBuf:
+	var v := PackedVector3Array()
+	var n := PackedVector3Array()
+	var tg := PackedFloat32Array()
+	var c := PackedColorArray()
+	var uv := PackedVector2Array()
+	var uv2 := PackedVector2Array()
+	var idx := PackedInt32Array()
+
+	static func from_arrays(a: Array) -> MeshBuf:
+		var b := MeshBuf.new()
+		b.v = a[Mesh.ARRAY_VERTEX]
+		if a[Mesh.ARRAY_NORMAL] != null: b.n = a[Mesh.ARRAY_NORMAL]
+		if a[Mesh.ARRAY_TANGENT] != null: b.tg = a[Mesh.ARRAY_TANGENT]
+		if a[Mesh.ARRAY_COLOR] != null: b.c = a[Mesh.ARRAY_COLOR]
+		if a[Mesh.ARRAY_TEX_UV] != null: b.uv = a[Mesh.ARRAY_TEX_UV]
+		if a[Mesh.ARRAY_TEX_UV2] != null: b.uv2 = a[Mesh.ARRAY_TEX_UV2]
+		if a[Mesh.ARRAY_INDEX] != null:
+			b.idx = a[Mesh.ARRAY_INDEX]
+		else:
+			b.idx = PackedInt32Array(range(b.v.size()))
+		return b
+
+	func to_arrays() -> Array:
+		var a := []
+		a.resize(Mesh.ARRAY_MAX)
+		a[Mesh.ARRAY_VERTEX] = v
+		if not n.is_empty(): a[Mesh.ARRAY_NORMAL] = n
+		if not tg.is_empty(): a[Mesh.ARRAY_TANGENT] = tg
+		if not c.is_empty(): a[Mesh.ARRAY_COLOR] = c
+		if not uv.is_empty(): a[Mesh.ARRAY_TEX_UV] = uv
+		if not uv2.is_empty(): a[Mesh.ARRAY_TEX_UV2] = uv2
+		a[Mesh.ARRAY_INDEX] = idx
+		return a
+
+	## Appends a convex polygon given as barycentric weights over triangle (i, j, k) of `s`.
+	func add_poly(s: MeshBuf, i: int, j: int, k: int, bary: PackedVector3Array) -> void:
+		var base := v.size()
+		for w in bary:
+			v.append(s.v[i] * w.x + s.v[j] * w.y + s.v[k] * w.z)
+			if not s.n.is_empty():
+				n.append((s.n[i] * w.x + s.n[j] * w.y + s.n[k] * w.z).normalized())
+			if not s.tg.is_empty():
+				for q in range(3):
+					tg.append(s.tg[i * 4 + q] * w.x + s.tg[j * 4 + q] * w.y + s.tg[k * 4 + q] * w.z)
+				tg.append(s.tg[i * 4 + 3])
+			if not s.c.is_empty():
+				c.append(s.c[i] * w.x + s.c[j] * w.y + s.c[k] * w.z)
+			if not s.uv.is_empty():
+				uv.append(s.uv[i] * w.x + s.uv[j] * w.y + s.uv[k] * w.z)
+			if not s.uv2.is_empty():
+				uv2.append(s.uv2[i] * w.x + s.uv2[j] * w.y + s.uv2[k] * w.z)
+		for q in range(1, bary.size() - 1):
+			idx.append(base)
+			idx.append(base + q)
+			idx.append(base + q + 1)
+
+
+var engine9: Engine9Controller
+var audio_mgr: SimAudioManager
+var bays: Array[Bay] = []
+var hose_length_m: float = 0.0       # Laid length of the deployed line, 0 when stowed
+
+var _ready_done: bool = false
+var _parts: Dictionary = {}          # "file/Object" -> Mesh
+var _livery_done: bool = false
+var _lights: Array[OmniLight3D] = []
+var _mat_led_on: StandardMaterial3D
+var _mat_led_off: StandardMaterial3D
+var _mat_frame: StandardMaterial3D
+var _mat_dark: StandardMaterial3D
+var _mat_strap: StandardMaterial3D
+var _mat_bottle: StandardMaterial3D
+var _mat_brass: StandardMaterial3D
+var _bed_red: Array[Node3D] = []
+
+var _sfx: AudioStreamPlayer3D
+var _sfx_stop_s: float = 0.0
+var _snd_open: PackedVector2Array
+var _snd_close: PackedVector2Array
+var _snd_clunk: PackedVector2Array
+
+var _hose: MeshInstance3D
+var _hose_mesh: ArrayMesh
+var _hose_idx := PackedInt32Array()
+var _hose_side: float = 0.0
+var _hose_press: float = 0.0
+var _hose_key := PackedVector3Array()
+var _nozzle: Node3D                  # Hand-held nozzle from the last "hoseline" grab
+var _bail_rest: Basis
+
+
+# --- SETUP ----------------------------------------------------------------------------------------
+
+func setup(engine9_ref: Engine9Controller, audio_mgr_ref: SimAudioManager = null) -> void:
+	if engine9_ref == null:
+		push_warning("Engine9Compartments: no Engine 9 supplied")
+		return
+	audio_mgr = audio_mgr_ref
+	if _ready_done:
+		return
+	engine9 = engine9_ref
+	if engine9.visual_pivot == null:   # visual_pivot is created in Engine 9's _ready()
+		engine9.ready.connect(setup.bind(engine9_ref, audio_mgr_ref), CONNECT_ONE_SHOT)
+		return
+	_ready_done = true
+	name = "Engine9_Compartments"
+	if get_parent() == null:
+		engine9.visual_pivot.add_child(self)
+	elif get_parent() != engine9.visual_pivot:
+		reparent(engine9.visual_pivot, false)
+	transform = Transform3D.IDENTITY
+
+	_make_materials()
+	for def: Dictionary in BAYS:
+		bays.append(_build_bay(def))
+	_stock_bays()
+	_build_crosslay()
+	_build_lights_and_audio()
+	_build_hose()
+	_set_layers(self, LAYER_EXTERIOR)
+	for b in bays:
+		_apply_door(b)
+
+	if engine9.exterior_pierce:
+		_carve(engine9.exterior_pierce, false)
+	_try_livery()
+	if not _livery_done:
+		engine9.visual_pivot.child_entered_tree.connect(func(_n: Node) -> void: _try_livery.call_deferred())
+	set_process(false)
+	print("[Engine 9 Compartments] %d bays, crosslay and %d tool types ready" % [bays.size(), TOOLS.size()])
+
+
+func _try_livery() -> void:
+	if _livery_done:
+		return
+	var kit := engine9.visual_pivot.get_node_or_null("PFR_Engine9_LiveryKit") as Node3D
+	if kit:
+		_livery_done = true
+		_carve(kit, true)
+
+
+func _make_materials() -> void:
+	_mat_led_on = _flat(Color(0.95, 0.98, 1.0), 0.0, 0.3)
+	_mat_led_on.emission_enabled = true
+	_mat_led_on.emission = Color(0.90, 0.96, 1.0)
+	_mat_led_on.emission_energy_multiplier = 5.0
+	_mat_led_off = _flat(Color(0.70, 0.72, 0.74), 0.0, 0.3)
+	_mat_frame = _flat(Color(0.72, 0.73, 0.75), 0.8, 0.30)
+	_mat_dark = _flat(Color(0.06, 0.06, 0.07), 0.3, 0.55)
+	_mat_strap = _flat(Color(0.03, 0.03, 0.035), 0.0, 0.9)
+	_mat_bottle = _flat(Color(0.88, 0.60, 0.03), 0.0, 0.30)
+	_mat_brass = _flat(Color(0.80, 0.58, 0.24), 1.0, 0.25)
+
+
+func _flat(col: Color, metallic: float, rough: float) -> StandardMaterial3D:
+	var m := StandardMaterial3D.new()
+	m.albedo_color = col
+	m.metallic = metallic
+	m.roughness = rough
+	return m
+
+
+func _build_bay(def: Dictionary) -> Bay:
+	var b := Bay.new()
+	b.id = def.id
+	b.label = def.label
+	b.side = def.side
+	b.size = Vector3(def.u1 - def.u0, def.y1 - def.y0, def.depth)
+	var mid: float = (def.u0 + def.u1) * 0.5
+	b.root = Node3D.new()
+	b.root.name = "Bay_" + b.id
+	b.root.position = Vector3(mid, def.y0, REAR_FACE_Z) if b.side == 0 else Vector3(SIDE_FACE_X * b.side, def.y0, mid)
+	b.root.rotation.y = PI * 0.5 * b.side
+	add_child(b.root)
+
+	# Cavity. Plate texture repeats per metre of height, so short and tall bays match.
+	var w := b.size.x
+	var h := b.size.y
+	var d := b.size.z
+	b.interior = Node3D.new()
+	b.interior.position.z = -d
+	b.root.add_child(b.interior)
+	for part: String in ["Walls", "FloorCeiling"]:
+		var mi := _part(BAY_GLB, part, b.interior)
+		mi.scale = Vector3(w, h, d / BAY_GLB_D)
+		if part == "Walls":
+			for s in range(mi.mesh.get_surface_count()):
+				var m := mi.mesh.surface_get_material(s) as StandardMaterial3D
+				if m and m.albedo_texture:
+					m = m.duplicate() as StandardMaterial3D
+					m.uv1_scale = Vector3(1.0, h, 1.0)
+					mi.set_surface_override_material(s, m)
+	b.led = _part(BAY_GLB, "LEDStrip", b.interior)
+	b.led.position = Vector3(0.0, h, d - BAY_GLB_D)
+	b.led.scale.x = w
+
+	# Roll-up door: curtain trimmed to this opening so every door keeps the same slat pitch
+	b.curtain = Node3D.new()
+	b.root.add_child(b.curtain)
+	var slats := _part(DOOR_GLB, "Curtain", b.curtain)
+	slats.mesh = _trim_top(slats.mesh, h - RAIL_H)
+	slats.scale.x = w
+	b.rail = _part(DOOR_GLB, "LiftBar", b.root)
+	b.rail.scale.x = w
+	var header := _part(DOOR_GLB, "Header", b.root)
+	header.position.y = h
+	header.scale.x = w
+	_build_frame(b)
+	return b
+
+
+func _build_frame(b: Bay) -> void:
+	## Extruded trim lapping 20 mm over the cut edge of the shell.
+	var w := b.size.x
+	var h := b.size.y
+	var st := SurfaceTool.new()
+	for q: Array in [
+		[Vector3(-w * 0.5 - 0.006, h * 0.5, -0.022), Vector3(0.028, h + 0.040, 0.076)],
+		[Vector3(w * 0.5 + 0.006, h * 0.5, -0.022), Vector3(0.028, h + 0.040, 0.076)],
+		[Vector3(0.0, h + 0.006, -0.022), Vector3(w + 0.040, 0.028, 0.076)],
+		[Vector3(0.0, -0.010, -0.020), Vector3(w + 0.040, 0.020, 0.084)],
+	]:
+		var bm := BoxMesh.new()
+		bm.size = q[1]
+		st.append_from(bm, 0, Transform3D(Basis.IDENTITY, q[0]))
+	var mi := MeshInstance3D.new()
+	mi.mesh = st.commit()
+	mi.material_override = _mat_frame
+	b.root.add_child(mi)
+
+
+func _stock_bays() -> void:
+	var along := Vector3(0.0, 0.0, -90.0)      # shaft laid along the bay, head toward +X
+
+	var l1 := _bay("L1")
+	_shelf(l1, 0.56)
+	_hose_bundle(l1, Vector3(0.0, 0.0, 0.27), 0.56, "Hose_Red")
+	var line := _slot(l1, "hoseline", 0.0)
+	var unit := Node3D.new()
+	l1.interior.add_child(unit)
+	_bundle_mesh(unit, Vector3(0.0, 0.566, 0.24), 0.56, "Hose_Red")
+	var noz := _tool_model("hoseline", false)
+	noz.transform = Transform3D(Basis.from_euler(Vector3(0.0, PI * 0.5, 0.0)) * Basis(Vector3.BACK, PI * 0.5), Vector3(0.06, 0.835, 0.13))
+	unit.add_child(noz)
+	_stow_unit(line, unit)
+
+	var l2 := _bay("L2")
+	_shelf(l2, 0.30)
+	_scenery(l2, "pfr_helmet_traditional.glb", Vector3(-0.24, 0.306, 0.25))
+	_scenery(l2, "pfr_helmet_captain.glb", Vector3(0.24, 0.306, 0.25))
+	_hose_bundle(l2, Vector3(0.0, 0.0, 0.26), 0.54, "Hose_Yellow")
+	_mount(l2, "fire_axe", Vector3(-0.20, 0.46, 0.055), Vector3.ZERO, [0.30, 0.68], "Bracket_Red")
+	_mount(l2, "halligan", Vector3(0.20, 0.50, 0.055), Vector3.ZERO, [0.24, 0.58], "Bracket_Yellow")
+
+	# The pole slides into a tube that angles back through the truck body; the D-handle faces out
+	var l3 := _bay("L3")
+	var pole_yaw := -50.0
+	var pole_at := Vector3(-0.12, 0.34, l3.size.z - 0.080)
+	var pole_dir := Basis(Vector3.UP, deg_to_rad(pole_yaw)) * Vector3.FORWARD
+	_mount(l3, "pike_pole", pole_at, Vector3(-90.0, pole_yaw, 0.0), [], "")
+	for q: Array in [[0.050, 0.050, _mat_frame], [0.038, 0.056, _mat_dark]]:
+		var tube := CylinderMesh.new()
+		tube.top_radius = q[0]; tube.bottom_radius = q[0]; tube.height = q[1]
+		_mesh(l3.interior, tube, pole_at + pole_dir * (pole_at.z / -pole_dir.z - 0.03), q[2]).rotation_degrees = Vector3(-90.0, pole_yaw, 0.0)
+	var rest := pole_at + pole_dir * 0.27
+	_box(l3.interior, Vector3(rest.x, 0.155, rest.z), Vector3(0.030, 0.310, 0.030), _mat_frame)
+	_box(l3.interior, Vector3(rest.x, 0.316, rest.z), Vector3(0.060, 0.014, 0.060), _mat_bottle)
+	_mount(l3, "extinguisher", Vector3(-0.42, 0.0, 0.25), Vector3.ZERO, [], "")
+	_box(l3.interior, Vector3(-0.42, 0.25, 0.035), Vector3(0.20, 0.070, 0.070), _mat_bottle)
+
+	var r1 := _bay("R1")
+	_mount(r1, "hydrant_wrench", Vector3(-0.30, 0.02, 0.0), Vector3.ZERO, [], "")
+	_hose_bundle(r1, Vector3(0.240, 0.0, 0.27), 0.300, "Hose_Yellow")
+	_hose_bundle(r1, Vector3(0.240, 0.222, 0.27), 0.300, "Hose_Yellow")
+
+	# Nested cones lying on their bases, tips forward
+	var r2 := _bay("R2")
+	_shelf(r2, 0.42)
+	_air_bottle(r2.interior, Vector3(0.0, 0.513, 0.32))
+	var cones := _slot(r2, "traffic_cone", 0.0)
+	for i in range(3):
+		var cone := _tool_model("traffic_cone", false)
+		cone.position = Vector3(-0.47 + 0.10 * i, 0.187, 0.28)
+		cone.rotation_degrees = along
+		r2.interior.add_child(cone)
+		_stow_unit(cones, cone)
+
+	var r3 := _bay("R3")
+	_mount(r3, "flathead_axe", Vector3(-0.45, 0.36, 0.055), along, [0.24, 0.66], "Bracket_Red")
+	_hose_bundle(r3, Vector3(0.0, 0.0, 0.33), 0.60, "Hose_Red")
+	for x: float in [-0.26, 0.26]:
+		_box(r3.interior, Vector3(x, 0.117, 0.33), Vector3(0.040, 0.232, 0.318), _mat_strap)
+
+	var rear := _bay("REAR")
+	_shelf(rear, 0.68)
+	_hose_bundle(rear, Vector3(0.0, 0.686, 0.24), 0.58, "Hose_Yellow")
+	_scenery(rear, "pfr_scba_airpack.glb", Vector3(-0.25, 0.0, 0.19))
+	_scenery(rear, "pfr_scba_airpack.glb", Vector3(0.25, 0.0, 0.19))
+
+
+func _build_crosslay() -> void:
+	var bed := Node3D.new()
+	bed.name = "Crosslay_HoseBed"
+	bed.position = BED_POS
+	add_child(bed)
+	for part: String in ["Frame", "Hose_Red", "Hose_Yellow", "Coupling_Red", "Coupling_Yellow"]:
+		var mi := _part(CROSSLAY_GLB, part, bed)
+		mi.transform = _part_rest(CROSSLAY_GLB, part)
+		if part.ends_with("Red"):
+			_bed_red.append(mi)
+	for s: float in [-1.0, 1.0]:
+		var n := _tool_model("hoseline", false)
+		n.transform = Transform3D(Basis.from_euler(Vector3(0.0, PI * 0.5 * s, 0.0)) * Basis(Vector3.BACK, PI * 0.5), Vector3(0.10, 0.278, 0.087 * s))
+		bed.add_child(n)
+		if s < 0.0:
+			_bed_red.append(n)
+
+
+# --- STOCKING HELPERS (positions are in bay interior space: X along the bay, Y up, Z out from the back wall) ----
+
+func _bay(id: String) -> Bay:
+	for b in bays:
+		if b.id == id:
+			return b
+	return null
+
+
+func _slot(b: Bay, tool_id: String, x: float) -> Slot:
+	var s := Slot.new()
+	s.tool_id = tool_id
+	s.local_x = x
+	b.slots.append(s)
+	return s
+
+
+func _stow_unit(s: Slot, prop: Node3D) -> void:
+	s.rack.append(prop)
+	s.count += 1
+
+
+func _mount(b: Bay, tool_id: String, pos: Vector3, rot_deg: Vector3, clips: Array, clip_part: String) -> void:
+	var m := _tool_model(tool_id, false)
+	m.position = pos
+	m.rotation_degrees = rot_deg
+	b.interior.add_child(m)
+	var at_x := pos.x + (0.45 if absf(rot_deg.z) > 1.0 else (0.30 if tool_id == "pike_pole" else 0.0))   # where the shaft's middle is
+	var s := _slot(b, tool_id, at_x)
+	if tool_id == "hydrant_wrench":
+		# Only the wrench goes to the hydrant; spanner and adapter stay racked
+		_stow_unit(s, m.find_child("Wrench", true, false) as Node3D)
+	else:
+		_stow_unit(s, m)
+	for c: float in clips:
+		var clip := _part(BAY_GLB, clip_part, b.interior)
+		clip.position = Vector3(pos.x, pos.y, 0.0) + Basis.from_euler(Vector3(0.0, 0.0, deg_to_rad(rot_deg.z))) * Vector3(0.0, c, 0.0)
+		clip.rotation_degrees.z = rot_deg.z
+
+
+func _shelf(b: Bay, y: float) -> void:
+	var mi := _part(BAY_GLB, "Shelf", b.interior)
+	mi.position = Vector3(0.0, y, 0.0)
+	mi.scale = Vector3(b.size.x, 1.0, b.size.z / BAY_GLB_D)
+
+
+func _hose_bundle(b: Bay, pos: Vector3, length_scale: float, part: String) -> void:
+	_bundle_mesh(b.interior, pos, length_scale, part)
+
+
+func _bundle_mesh(parent: Node3D, pos: Vector3, length_scale: float, part: String) -> void:
+	var mi := _part(CROSSLAY_GLB, part, parent)
+	mi.position = pos
+	mi.scale = Vector3(length_scale, 1.0, 0.98)
+
+
+func _scenery(b: Bay, file: String, pos: Vector3, rot_deg := Vector3.ZERO) -> void:
+	var n := _instance(file)
+	if n:
+		n.position = pos
+		n.rotation_degrees = rot_deg
+		b.interior.add_child(n)
+
+
+func _air_bottle(parent: Node3D, pos: Vector3) -> void:
+	var cap := CapsuleMesh.new()
+	cap.radius = 0.082
+	cap.height = 0.54
+	var body := _mesh(parent, cap, pos, _mat_bottle)
+	body.rotation.z = PI * 0.5
+	for q: Array in [[0.290, 0.026, 0.050, _mat_brass], [0.330, 0.034, 0.030, _mat_strap]]:
+		var cy := CylinderMesh.new()
+		cy.top_radius = q[1]; cy.bottom_radius = q[1]; cy.height = q[2]
+		_mesh(parent, cy, pos + Vector3(q[0], 0.0, 0.0), q[3]).rotation.z = PI * 0.5
+	for x: float in [-0.15, 0.13]:
+		var band := CylinderMesh.new()
+		band.top_radius = 0.084; band.bottom_radius = 0.084; band.height = 0.030
+		_mesh(parent, band, pos + Vector3(x, 0.0, 0.0), _mat_strap).rotation.z = PI * 0.5
+
+
+func _box(parent: Node3D, pos: Vector3, size: Vector3, mat: Material) -> void:
+	var bm := BoxMesh.new()
+	bm.size = size
+	_mesh(parent, bm, pos, mat)
+
+
+func _mesh(parent: Node3D, mesh: Mesh, pos: Vector3, mat: Material) -> MeshInstance3D:
+	var mi := MeshInstance3D.new()
+	mi.mesh = mesh
+	mi.position = pos
+	mi.material_override = mat
+	parent.add_child(mi)
+	return mi
+
+
+func _instance(file: String) -> Node3D:
+	var path := DIR + file
+	var sc: PackedScene = load(path) as PackedScene if ResourceLoader.exists(path) else null
+	if sc == null:
+		push_warning("Engine9Compartments: missing or un-imported asset " + path)
+		return null
+	return sc.instantiate() as Node3D
+
+
+func _load_parts(file: String) -> void:
+	if _parts.has(file):
+		return
+	_parts[file] = true
+	var sc := _instance(file)
+	if sc == null:
+		return
+	for n in sc.find_children("*", "MeshInstance3D", true, false):
+		var mi := n as MeshInstance3D
+		_parts[file + "/" + mi.name] = [mi.mesh, mi.transform]
+	sc.free()
+
+
+func _part(file: String, part: String, parent: Node3D) -> MeshInstance3D:
+	_load_parts(file)
+	var mi := MeshInstance3D.new()
+	mi.name = part
+	if _parts.has(file + "/" + part):
+		mi.mesh = _parts[file + "/" + part][0]
+	else:
+		push_warning("Engine9Compartments: %s has no object %s" % [file, part])
+		mi.mesh = ArrayMesh.new()
+	parent.add_child(mi)
+	return mi
+
+
+func _part_rest(file: String, part: String) -> Transform3D:
+	return _parts[file + "/" + part][1] if _parts.has(file + "/" + part) else Transform3D.IDENTITY
+
+
+func _tool_model(tool_id: String, in_hand: bool) -> Node3D:
+	var inst := _instance(TOOLS[tool_id].file)
+	if inst == null:
+		return Node3D.new()
+	if tool_id == "pike_pole":
+		_shorten_pole(inst)
+	elif tool_id == "hydrant_wrench" and in_hand:
+		for part: String in ["Spanner", "StorzAdapter"]:
+			var n := inst.find_child(part, true, false)
+			if n:
+				n.get_parent().remove_child(n)
+				n.free()
+	return inst
+
+
+func _make_hand_tool(tool_id: String) -> Node3D:
+	var def: Dictionary = TOOLS[tool_id]
+	var holder := Node3D.new()
+	holder.name = "RigTool_" + tool_id
+	var m := _tool_model(tool_id, true)
+	m.position -= def.grip as Vector3
+	holder.add_child(m)
+	holder.set_meta("tool_id", tool_id)
+	holder.set_meta("grip_height", (def.grip as Vector3).y)   # lower the node by this much to stand it on the ground
+	if tool_id == "hoseline":
+		var inlet := Marker3D.new()
+		inlet.name = "HoseInlet"
+		inlet.position = Vector3(0.0, 0.166, 0.100) - (def.grip as Vector3)
+		holder.add_child(inlet)
+		_nozzle = holder
+		var bail := holder.find_child("BailHandle", true, false) as Node3D
+		_bail_rest = bail.basis if bail else Basis.IDENTITY
+	_set_layers(holder, LAYER_WORLD)
+	return holder
+
+
+func _shorten_pole(inst: Node3D) -> void:
+	## pfr_pike_pole.glb is an 8 ft pole. Take 0.571 m out of the plain shaft to make the 6 ft one.
+	var key := "pike_6ft"
+	for n in _mesh_nodes(inst):
+		if not _parts.has(key):
+			var src := n.mesh
+			var out := ArrayMesh.new()
+			for s in range(src.get_surface_count()):
+				var a := src.surface_get_arrays(s)
+				var v: PackedVector3Array = a[Mesh.ARRAY_VERTEX]
+				for i in range(v.size()):
+					if v[i].y > 1.5:
+						v[i].y -= 0.571
+				a[Mesh.ARRAY_VERTEX] = v
+				out.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, a)
+				out.surface_set_material(s, src.surface_get_material(s))
+			_parts[key] = out
+		n.mesh = _parts[key]
+
+
+func _mesh_nodes(node: Node) -> Array[MeshInstance3D]:
+	var out: Array[MeshInstance3D] = []
+	if node is MeshInstance3D:
+		out.append(node)
+	for c in node.get_children():
+		out.append_array(_mesh_nodes(c))
+	return out
+
+
+func _set_layers(node: Node, mask: int) -> void:
+	if node is VisualInstance3D and not node is Light3D:
+		(node as VisualInstance3D).layers = mask
+	for c in node.get_children():
+		_set_layers(c, mask)
+
+
+# --- CUTTING THE SHELL ----------------------------------------------------------------------------
+
+func _carve(target: Node3D, is_livery: bool) -> void:
+	## Opens a hole for every bay in the meshes under `target` (the GLB on disk is untouched).
+	var to_bay: Array[Transform3D] = []
+	for b in bays:
+		to_bay.append(b.root.transform.affine_inverse())
+	for mi in _mesh_nodes(target):
+		var to_pivot := Transform3D.IDENTITY
+		var cur: Node = mi
+		while cur != engine9.visual_pivot and cur is Node3D:
+			to_pivot = (cur as Node3D).transform * to_pivot
+			cur = cur.get_parent()
+		var hung: Array[ArrayMesh] = []
+		for b in bays:
+			hung.append(ArrayMesh.new())
+		var out := ImporterMesh.new()
+		for s in range(mi.mesh.get_surface_count()):
+			var mat := mi.get_active_material(s)
+			var src := MeshBuf.from_arrays(mi.mesh.surface_get_arrays(s))
+			var cut: Array[MeshBuf] = []
+			for b in bays:
+				cut.append(MeshBuf.new())
+			_carve_surface(src, to_pivot * src.v, to_bay, cut, is_livery)
+			if not src.idx.is_empty():
+				out.add_surface(Mesh.PRIMITIVE_TRIANGLES, src.to_arrays(), [], {}, mat)
+			if is_livery:
+				for i in range(bays.size()):
+					if not cut[i].idx.is_empty():
+						# Door space: origin where the curtain scales from
+						var xf := Transform3D(Basis.IDENTITY, Vector3(0.0, -RAIL_H, 0.0)) * to_bay[i] * to_pivot
+						cut[i].v = xf * cut[i].v
+						for k in range(cut[i].n.size()):
+							cut[i].n[k] = (xf.basis * cut[i].n[k]).normalized()
+						cut[i].tg.clear()
+						hung[i].add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, cut[i].to_arrays())
+						hung[i].surface_set_material(hung[i].get_surface_count() - 1, mat)
+		out.generate_lods(60.0, 25.0, [])      # rebuilding drops the imported LODs
+		mi.mesh = out.get_mesh()
+		for i in range(bays.size()):
+			if hung[i].get_surface_count() > 0:
+				var marking := MeshInstance3D.new()
+				marking.name = "Door_Livery"
+				marking.mesh = hung[i]
+				marking.layers = LAYER_EXTERIOR
+				bays[i].curtain.add_child(marking)
+				bays[i].marking = marking
+				_apply_door(bays[i])
+
+
+func _carve_surface(src: MeshBuf, pv: PackedVector3Array, to_bay: Array[Transform3D], cut: Array[MeshBuf], is_livery: bool) -> void:
+	var tris := src.idx
+	var keep := PackedInt32Array()
+	var extra: Array = []
+	var bed_end := LIVERY_BED.end
+	for q in range(0, tris.size(), 3):
+		var i := tris[q]
+		var j := tris[q + 1]
+		var k := tris[q + 2]
+		var a := pv[i]
+		var b := pv[j]
+		var c := pv[k]
+		if is_livery:
+			var m := (a + b + c) / 3.0
+			if m.y > LIVERY_BED.position.y and m.z > LIVERY_BED.position.z and m.z < bed_end.z and absf(m.x) < bed_end.x:
+				continue
+		var side := 9
+		if minf(a.x, minf(b.x, c.x)) < -0.56: side = -1
+		elif maxf(a.x, maxf(b.x, c.x)) > 0.56: side = 1
+		var rear := maxf(a.z, maxf(b.z, c.z)) > REAR_FACE_Z - 0.62
+		if side == 9 and not rear:
+			keep.append(i); keep.append(j); keep.append(k)
+			continue
+		var polys: Array[PackedVector3Array] = [PackedVector3Array([Vector3(1, 0, 0), Vector3(0, 1, 0), Vector3(0, 0, 1)])]
+		var touched := false
+		for bi in range(bays.size()):
+			var bay := bays[bi]
+			if bay.side == 0:
+				if not rear: continue
+			elif bay.side != side and not (rear and absf(a.x - b.x) + absf(a.x - c.x) > 0.5):
+				continue
+			var la := to_bay[bi] * a
+			var lb := to_bay[bi] * b
+			var lc := to_bay[bi] * c
+			var hw := bay.size.x * 0.5
+			var lo := Vector3(-hw, 0.0, -bay.size.z)
+			var hi := Vector3(hw, bay.size.y, 0.045)
+			var tmin := la.min(lb).min(lc)
+			var tmax := la.max(lb).max(lc)
+			if tmin.x >= hi.x or tmax.x <= lo.x or tmin.y >= hi.y or tmax.y <= lo.y or tmin.z >= hi.z or tmax.z <= lo.z:
+				continue
+			touched = true
+			var rest: Array[PackedVector3Array] = []
+			for poly in polys:
+				var inside := _clip_box(poly, la, lb, lc, lo, hi, rest)
+				if is_livery and inside.size() >= 3 and tmin.z > -0.02:
+					cut[bi].add_poly(src, i, j, k, inside)
+			polys = rest
+		if touched:
+			for poly in polys:
+				extra.append([i, j, k, poly])
+		else:
+			keep.append(i); keep.append(j); keep.append(k)
+	src.idx = keep
+	for e: Array in extra:
+		src.add_poly(src, e[0], e[1], e[2], e[3])
+
+
+func _clip_box(poly: PackedVector3Array, a: Vector3, b: Vector3, c: Vector3, lo: Vector3, hi: Vector3, outside: Array[PackedVector3Array]) -> PackedVector3Array:
+	## Splits a barycentric polygon by a box. Returns the inside part and appends the pieces outside it.
+	for plane in range(6):
+		var axis := plane / 2
+		var sgn := 1.0 if plane % 2 == 0 else -1.0
+		var lim := lo[axis] if plane % 2 == 0 else hi[axis]
+		var inn := PackedVector3Array()
+		var out := PackedVector3Array()
+		var n := poly.size()
+		var crossed := false                # false when the polygon only touches this plane
+		for i in range(n):
+			var p := poly[i]
+			var q := poly[(i + 1) % n]
+			var dp := sgn * (a[axis] * p.x + b[axis] * p.y + c[axis] * p.z - lim)
+			var dq := sgn * (a[axis] * q.x + b[axis] * q.y + c[axis] * q.z - lim)
+			if dp >= 0.0: inn.append(p)
+			if dp <= 0.0: out.append(p)
+			if dp < 0.0: crossed = true
+			if (dp > 0.0 and dq < 0.0) or (dp < 0.0 and dq > 0.0):
+				var x := p.lerp(q, dp / (dp - dq))
+				inn.append(x)
+				out.append(x)
+		if crossed and out.size() >= 3:
+			outside.append(out)
+		if inn.size() < 3:
+			return PackedVector3Array()
+		poly = inn
+	return poly
+
+
+func _trim_top(mesh: Mesh, height: float) -> ArrayMesh:
+	var out := ArrayMesh.new()
+	var lo := Vector3(-10.0, -10.0, -10.0)
+	var hi := Vector3(10.0, height, 10.0)
+	for s in range(mesh.get_surface_count()):
+		var src := MeshBuf.from_arrays(mesh.surface_get_arrays(s))
+		var dst := MeshBuf.new()
+		var drop: Array[PackedVector3Array] = []
+		for q in range(0, src.idx.size(), 3):
+			var i := src.idx[q]
+			var j := src.idx[q + 1]
+			var k := src.idx[q + 2]
+			var full := PackedVector3Array([Vector3(1, 0, 0), Vector3(0, 1, 0), Vector3(0, 0, 1)])
+			var p := _clip_box(full, src.v[i], src.v[j], src.v[k], lo, hi, drop)
+			if p.size() >= 3:
+				dst.add_poly(src, i, j, k, p)
+		out.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, dst.to_arrays())
+		out.surface_set_material(out.get_surface_count() - 1, mesh.surface_get_material(s))
+	return out
+
+
+# --- DOORS & LIGHTS -------------------------------------------------------------------------------
+
+func _set_door(b: Bay, open: bool) -> void:
+	if b.is_open == open:
+		return
+	b.is_open = open
+	_play(b, _snd_open if open else _snd_close)
+	set_process(true)
+
+
+func _apply_door(b: Bay) -> void:
+	## The rail climbs into the header while the slat curtain above it compresses into the roll housing.
+	var h := b.size.y
+	var rail_y := smoothstep(0.0, 1.0, b.t) * (h - HEADER_H - RAIL_TOP)
+	b.rail.position.y = rail_y
+	b.curtain.position.y = rail_y + RAIL_H
+	b.curtain.scale.y = (h - rail_y - RAIL_H) / (h - RAIL_H)
+	b.interior.visible = b.t > 0.001
+	if b.marking:
+		b.marking.visible = b.t < 0.96      # fully coiled
+	var lit := _mat_led_on if b.is_open else _mat_led_off
+	for s in range(b.led.mesh.get_surface_count()):
+		var m := b.led.mesh.surface_get_material(s)
+		if m and m.resource_name.contains("led"):
+			b.led.set_surface_override_material(s, lit)
+
+
+func _build_lights_and_audio() -> void:
+	for i in range(LIGHT_POOL):
+		var l := OmniLight3D.new()
+		l.name = "Bay_Light_%d" % i
+		l.light_color = Color(0.92, 0.97, 1.0)
+		l.omni_range = 1.9
+		l.omni_attenuation = 1.1
+		l.light_specular = 0.35
+		l.shadow_enabled = false
+		l.visible = false
+		add_child(l)
+		_lights.append(l)
+
+	var gen := AudioStreamGenerator.new()
+	gen.mix_rate = 22050.0
+	gen.buffer_length = 0.8
+	_sfx = AudioStreamPlayer3D.new()
+	_sfx.name = "RollUp_Door_Rattle"
+	_sfx.stream = gen
+	_sfx.unit_size = 4.0
+	_sfx.max_distance = 45.0
+	add_child(_sfx)
+	_snd_open = _bake_rattle(true)
+	_snd_close = _bake_rattle(false)
+	_snd_clunk = _bake_clunk()
+
+
+func _process(delta: float) -> void:
+	var busy := false
+	for b in bays:
+		var goal := 1.0 if b.is_open else 0.0
+		if b.t != goal:
+			b.t = move_toward(b.t, goal, delta / DOOR_TIME)
+			_apply_door(b)
+		busy = busy or b.is_open or b.t > 0.0
+	_update_lights()
+	if _sfx_stop_s > 0.0:
+		busy = true
+		_sfx_stop_s -= delta
+		if _sfx_stop_s <= 0.0:
+			_sfx.stop()
+	set_process(busy)
+
+
+func _update_lights() -> void:
+	var lit: Array[Bay] = []
+	for b in bays:
+		if b.t > 0.05:
+			lit.append(b)
+	if lit.size() > _lights.size():
+		var cam := get_viewport().get_camera_3d()
+		if cam:
+			var eye := cam.global_position
+			lit.sort_custom(func(p: Bay, q: Bay) -> bool:
+				return p.root.global_position.distance_squared_to(eye) < q.root.global_position.distance_squared_to(eye))
+	var night := engine9.weather_ctrl.night_factor if engine9.weather_ctrl else 0.5
+	for i in range(_lights.size()):
+		var l := _lights[i]
+		l.visible = i < lit.size()
+		if l.visible:
+			var b := lit[i]
+			l.transform = b.root.transform * Transform3D(Basis.IDENTITY, Vector3(0.0, b.size.y - 0.16, -0.12))
+			l.light_energy = lerpf(0.9, 1.5, night) * b.t
+
+
+# --- INTERACTION ----------------------------------------------------------------------------------
+
+func get_prompt_for_player(player_pos: Vector3, player_held_tool: String) -> Dictionary:
+	var r := _resolve(player_pos, player_held_tool)
+	var out := {"found": false, "prompt": "", "action": "", "compartment_id": "", "tool_id": "", "dist_m": r.dist}
+	if r.bay == null:
+		return out
+	var b: Bay = r.bay
+	out.found = true
+	out.action = r.action
+	out.compartment_id = b.id
+	out.tool_id = r.tool
+	var title := b.label if b.side == 0 else "Compartment %s — %s" % [b.id, b.label]
+	var short := "Rear Bay" if b.side == 0 else b.id
+	match r.action:
+		"open": out.prompt = "[E] Open " + title
+		"close": out.prompt = "[E] Close " + title
+		"grab": out.prompt = "[E] Grab %s  |  [G] Close %s" % [TOOLS[r.tool].name, short]
+		"stow": out.prompt = "[E] Stow %s back in %s" % [TOOLS[r.tool].name, short]
+	return out
+
+
+func interact(player_pos: Vector3, player_held_tool: String) -> Dictionary:
+	## "grabbed": `tool_node` is a new hand-held copy, owned by the caller.
+	## "stowed": the caller frees the copy it was holding. `did` is "" when nothing is in reach.
+	var out := {"did": "", "tool_id": "", "tool_name": "", "tool_node": null, "compartment_id": ""}
+	var r := _resolve(player_pos, player_held_tool)
+	if r.bay == null:
+		return out
+	var b: Bay = r.bay
+	out.compartment_id = b.id
+	if r.tool != "":
+		out.tool_id = r.tool
+		out.tool_name = TOOLS[r.tool].name
+	match r.action:
+		"open":
+			_set_door(b, true)
+			out.did = "opened"
+		"close":
+			_set_door(b, false)
+			out.did = "closed"
+		"grab":
+			_set_stock(r.slot, r.slot.count - 1)
+			_play(b, _snd_clunk)
+			out.tool_node = _make_hand_tool(r.tool)
+			out.did = "grabbed"
+		"stow":
+			_set_stock(r.slot, r.slot.count + 1)
+			_play(b, _snd_clunk)
+			if r.tool == "hoseline":
+				_nozzle = null
+				update_deployed_hoseline(Vector3.ZERO, false, false)
+			out.did = "stowed"
+	return out
+
+
+func toggle_nearest_door(player_pos: Vector3) -> String:
+	## Closes the nearest open door in reach and returns its id, or "" so the key can fall through to another action.
+	var best: Bay = null
+	var best_d := REACH_M
+	for b in bays:
+		var d := _distance_to(b, player_pos)
+		if b.is_open and d < best_d:
+			best_d = d
+			best = b
+	if best == null:
+		return ""
+	_set_door(best, false)
+	return best.id
+
+
+func close_all_doors() -> void:
+	for b in bays:
+		_set_door(b, false)
+
+
+func restock(tool_id: String = "") -> void:
+	## Puts one unit of a dropped tool back in its rack, or refills every rack when called without an id.
+	for b in bays:
+		for s in b.slots:
+			if tool_id == "":
+				_set_stock(s, s.rack.size())
+			elif s.tool_id == tool_id:
+				_set_stock(s, mini(s.count + 1, s.rack.size()))
+
+
+func _resolve(player_pos: Vector3, held: String) -> Dictionary:
+	var r := {"bay": null, "action": "", "tool": "", "slot": null, "dist": INF}
+	if not _ready_done:
+		return r
+	var best: Bay = null
+	var best_d := INF
+	for b in bays:
+		var d := _distance_to(b, player_pos)
+		if d < REACH_M and held != "" and _slot_for(b, held):
+			d -= REACH_M                    # a held tool's own bay wins over its neighbours
+		if d < best_d:
+			best_d = d
+			best = b
+	if best == null:
+		return r
+	r.dist = _distance_to(best, player_pos)
+	if r.dist >= REACH_M:
+		return r
+	r.bay = best
+	if not best.is_open:
+		r.action = "open"
+		return r
+	if held != "":
+		var home := _slot_for(best, held)
+		if home and home.count < home.rack.size():
+			r.action = "stow"
+			r.tool = held
+			r.slot = home
+		else:
+			r.action = "close"
+		return r
+	# Empty hands: the racked tool the player is standing closest to
+	var px := (best.root.global_transform.affine_inverse() * player_pos).x
+	var near := INF
+	for s in best.slots:
+		if s.count > 0 and absf(s.local_x - px) < near:
+			near = absf(s.local_x - px)
+			r.slot = s
+			r.tool = s.tool_id
+	r.action = "grab" if r.slot else "close"
+	return r
+
+
+func _slot_for(b: Bay, tool_id: String) -> Slot:
+	for s in b.slots:
+		if s.tool_id == tool_id:
+			return s
+	return null
+
+
+func _distance_to(b: Bay, player_pos: Vector3) -> float:
+	## Ground-plane distance to the middle of the door; INF from the wrong side of the rig, the roof or the air.
+	var p := b.root.global_transform.affine_inverse() * player_pos
+	var above_ground := p.y + b.root.position.y
+	if p.z < -0.05 or above_ground < -1.2 or above_ground > 1.4:
+		return INF
+	return Vector2(p.x, p.z).length()
+
+
+func _set_stock(s: Slot, count: int) -> void:
+	s.count = count
+	for i in range(s.rack.size()):
+		s.rack[i].visible = i < count
+	if s.tool_id == "hoseline":
+		for n in _bed_red:
+			n.visible = count > 0
+
+
+# --- DEPLOYED HOSELINE ----------------------------------------------------------------------------
+
+func get_nozzle_inlet(fallback: Vector3) -> Vector3:
+	## World position of the held nozzle's coupling, where the hose must end.
+	if is_instance_valid(_nozzle) and _nozzle.is_inside_tree():
+		return (_nozzle.get_node("HoseInlet") as Node3D).global_position
+	return fallback
+
+
+func is_hose_at_limit() -> bool:
+	return hose_length_m >= HOSE_MAX_REACH_M
+
+
+func _build_hose() -> void:
+	_hose_mesh = ArrayMesh.new()
+	_hose = MeshInstance3D.new()
+	_hose.name = "Deployed_Hoseline"
+	_hose.top_level = true
+	_hose.mesh = _hose_mesh
+	_hose.visible = false
+	var img := Image.create(32, 32, true, Image.FORMAT_RGB8)
+	for y in range(32):
+		for x in range(32):
+			var weave := 0.80 + 0.20 * sin(PI * float((x if ((x / 4) + (y / 4)) % 2 else y) % 4) / 3.0)
+			var c := Color(0.74, 0.055, 0.050) * weave
+			if x >= 14 and x < 17:
+				c = c.darkened(0.45)          # tracer stripe woven into the jacket
+			img.set_pixel(x, y, c)
+	img.generate_mipmaps()
+	var m := _flat(Color.WHITE, 0.0, 0.84)
+	m.albedo_texture = ImageTexture.create_from_image(img)
+	m.texture_filter = BaseMaterial3D.TEXTURE_FILTER_LINEAR_WITH_MIPMAPS_ANISOTROPIC
+	_hose.material_override = m
+	add_child(_hose)
+
+
+func update_deployed_hoseline(nozzle_world_pos: Vector3, active: bool, pressurized: bool) -> void:
+	## Call every frame. Draws the line from the crosslay, over the near side of the rig, along the ground to the nozzle.
+	if not _ready_done:
+		return
+	if not active:
+		_hose.visible = false
+		_hose_side = 0.0
+		_hose_press = 0.0
+		_hose_key.clear()
+		hose_length_m = 0.0
+		return
+	var dt := get_process_delta_time()
+	_hose_press = move_toward(_hose_press, 1.0 if pressurized else 0.0, dt * 2.2)
+	_animate_nozzle(dt, pressurized)
+	var rig := engine9.visual_pivot.global_transform
+	var aim := Vector3.ZERO
+	if is_instance_valid(_nozzle) and _nozzle.is_inside_tree():
+		aim = _nozzle.global_basis.z.normalized()
+	# Nothing moved: keep last frame's mesh
+	var key := PackedVector3Array([nozzle_world_pos.snappedf(0.004), rig.origin.snappedf(0.004), rig.basis.z.snappedf(0.002), aim.snappedf(0.02), Vector3(_hose_press, 0, 0)])
+	if _hose.visible and key == _hose_key:
+		return
+	_hose_key = key
+	_hose.visible = true
+	_rebuild_hose(nozzle_world_pos, rig, aim)
+
+
+func _animate_nozzle(dt: float, pressurized: bool) -> void:
+	if not is_instance_valid(_nozzle):
+		return
+	var bumper := _nozzle.find_child("SpinningBumper", true, false) as Node3D
+	if bumper and pressurized:
+		bumper.rotate_object_local(Vector3.BACK, dt * 26.0)
+	var bail := _nozzle.find_child("BailHandle", true, false) as Node3D
+	if bail:
+		bail.basis = _bail_rest * Basis(Vector3.RIGHT, deg_to_rad(78.0) * _hose_press)
+
+
+func _rebuild_hose(nozzle: Vector3, rig: Transform3D, aim: Vector3) -> void:
+	var press := _hose_press
+	var n_l := rig.affine_inverse() * nozzle
+	# Crosslays pull off either side. Ahead of or behind the rig, keep the side already in use.
+	if _hose_side == 0.0 or absf(n_l.z) < TRUCK_HALF_LEN or absf(n_l.x) > 1.6:
+		_hose_side = -1.0 if n_l.x < 0.0 else 1.0
+	var side := _hose_side
+	var bed_z := BED_POS.z - 0.172
+
+	# 1. Plan route in rig space
+	var plan := Curve3D.new()
+	plan.bake_interval = 0.15
+	var foot := Vector3(side * HOSE_EXIT_X, 0.0, bed_z)
+	var goal := Vector3(n_l.x, 0.0, n_l.z)
+	var mid := goal
+	if absf(n_l.z) > TRUCK_HALF_LEN and side * n_l.x < 1.9:
+		mid = Vector3(side * 1.80, 0.0, signf(n_l.z) * minf(absf(n_l.z), 5.35))
+	var run := foot.distance_to(mid)
+	plan.add_point(foot, Vector3.ZERO, Vector3(side * clampf(run * 0.30, 0.05, 0.9), 0.0, 0.0))
+	if mid != goal:
+		var turn := (goal - foot).normalized() * clampf(mid.distance_to(goal) * 0.35, 0.02, 0.8)
+		plan.add_point(mid, -turn, turn)
+	var tail := rig.basis.inverse() * aim
+	tail.y = 0.0
+	plan.add_point(goal, tail.normalized() * minf(0.55, mid.distance_to(goal) * 0.3) if tail.length() > 0.2 else Vector3.ZERO)
+	var total := maxf(plan.get_baked_length(), 0.05)
+
+	# 2. Touchdown points and the two hanging ends
+	var drop_run := minf(lerpf(1.35, 2.1, press), total * 0.42)
+	var lift_run := minf(lerpf(1.7, 2.6, press), total * 0.42)
+	var radius := lerpf(0.0215, 0.0270, press)
+	var seg := HOSE_SEGMENTS * HOSE_SUBDIV / 3
+	var snake := lerpf(0.30, 0.07, press) * clampf((total - 3.5) / 6.0, 0.0, 1.0)
+	var wave := minf(1.75, TAU * seg / (14.0 * maxf(total - drop_run - lift_run, 0.1)))   # at least 14 rings per bend
+	var pts := PackedVector3Array()
+	var sides := PackedVector3Array()
+
+	# Out of the bed and over the gutter: quarter ellipse ending in a vertical drop
+	for i in range(6):
+		var a := float(i) / 6.0 * PI * 0.5
+		pts.append(rig * Vector3(side * (0.90 + (HOSE_EXIT_X - 0.90) * sin(a)), HOSE_EXIT_Y + 0.24 * cos(a), bed_z))
+		sides.append(rig.basis.z * side)
+
+	var s_list := PackedFloat32Array()
+	for i in range(seg):
+		s_list.append(drop_run * pow(float(i) / seg, 2.0))
+	for i in range(seg):
+		s_list.append(lerpf(drop_run, total - lift_run, float(i) / seg))
+	for i in range(seg + 1):
+		s_list.append(lerpf(total - lift_run, total, float(i) / seg))
+
+	var space := get_world_3d().direct_space_state
+	var flat := PackedVector3Array()
+	var ground := PackedFloat32Array()
+	for s in s_list:
+		var p := plan.sample_baked(s, true)
+		var fwd := plan.sample_baked(minf(s + 0.06, total), true) - plan.sample_baked(maxf(s - 0.06, 0.0), true)
+		var across := Vector3(-fwd.z, 0.0, fwd.x).normalized()
+		var env := smoothstep(drop_run * 0.6, drop_run + 1.5, s) * smoothstep(0.0, 1.8, total - lift_run * 0.5 - s)
+		p += across * (snake * env * sin(s * wave + 0.6))
+		if absf(p.z) < TRUCK_HALF_LEN and s < total - 0.3:
+			p.x = side * maxf(side * p.x, HOSE_EXIT_X)      # never through the body or tyres
+		var w := rig * p
+		flat.append(w)
+		sides.append((rig.basis * across).normalized())
+		ground.append(_ground_y(space, w, lerpf(rig.origin.y, nozzle.y, s / total) + 0.7, rig.origin.y))
+
+	var touch_a := ground[seg] + radius
+	var touch_b := ground[seg * 2] + radius
+	var exit_y := (rig * Vector3(side * HOSE_EXIT_X, HOSE_EXIT_Y, bed_z)).y
+	var k := _catenary_k(drop_run, maxf(exit_y - touch_a, 0.05))
+	for i in range(flat.size()):
+		var s := s_list[i]
+		var w := flat[i]
+		var y := ground[i] + radius
+		if i < seg:
+			y = maxf(y, touch_a + drop_run / k * (cosh(k * (drop_run - s) / drop_run) - 1.0))
+		elif i >= seg * 2:
+			# Hangs off the nozzle: level at the coupling, sagging to the ground behind the firefighter
+			var u := float(i - seg * 2) / seg
+			y = maxf(y if u < 0.8 else -INF, lerpf(touch_b, nozzle.y, smoothstep(0.0, 1.0, pow(u, lerpf(1.45, 1.1, press)))))
+		pts.append(Vector3(w.x, y, w.z))
+	pts[pts.size() - 1] = nozzle
+
+	_skin_hose(pts, sides, radius, press)
+
+
+func _catenary_k(run: float, height: float) -> float:
+	## Solves height = run * (cosh k - 1) / k for the curve that lands tangent to the ground.
+	var lo := 0.001
+	var hi := 12.0
+	for i in range(24):
+		var m := (lo + hi) * 0.5
+		if run * (cosh(m) - 1.0) / m < height:
+			lo = m
+		else:
+			hi = m
+	return (lo + hi) * 0.5
+
+
+func _ground_y(space: PhysicsDirectSpaceState3D, p: Vector3, from_y: float, rig_y: float) -> float:
+	if space:
+		var q := PhysicsRayQueryParameters3D.create(Vector3(p.x, from_y, p.z), Vector3(p.x, from_y - 12.0, p.z), 1)
+		var hit := space.intersect_ray(q)
+		if not hit.is_empty():
+			return (hit.position as Vector3).y
+	return engine9.world_data.sample_height(p.x, p.z) if engine9.world_data else rig_y
+
+
+func _skin_hose(pts: PackedVector3Array, sides: PackedVector3Array, radius: float, press: float) -> void:
+	var rings := pts.size()
+	var cols := HOSE_SIDES + 1
+	var origin := pts[0]
+	_hose.global_transform = Transform3D(Basis.IDENTITY, origin)
+	var v := PackedVector3Array(); v.resize(rings * cols)
+	var n := PackedVector3Array(); n.resize(rings * cols)
+	var uv := PackedVector2Array(); uv.resize(rings * cols)
+	# Dry line lies flat; water rounds it out. The nozzle end is always round where it enters the coupling.
+	var dist := 0.0
+	var laid := 0.0
+	for i in range(rings):
+		if i > 0:
+			dist += pts[i].distance_to(pts[i - 1])
+		laid = dist
+		var t := (pts[mini(i + 1, rings - 1)] - pts[maxi(i - 1, 0)]).normalized()
+		var across := (sides[i] - t * sides[i].dot(t)).normalized()
+		var up := across.cross(t)
+		var near_end := clampf(float(i - rings + 7) / 6.0, 0.0, 1.0)
+		var round_f := maxf(press, near_end)
+		var rx := lerpf(0.0330, 0.0270, round_f)
+		var ry := lerpf(0.0125, 0.0270, round_f)
+		var lift := ry - radius if near_end == 0.0 else 0.0
+		for j in range(cols):
+			var a := TAU * float(j) / float(HOSE_SIDES)
+			var ca := cos(a)
+			var sa := sin(a)
+			var q := i * cols + j
+			v[q] = pts[i] - origin + across * (ca * rx) + up * (sa * ry) + Vector3(0.0, lift, 0.0)
+			n[q] = (across * (ca / rx) + up * (sa / ry)).normalized()
+			uv[q] = Vector2(float(j) / HOSE_SIDES * 2.0, dist * 9.0)
+	hose_length_m = laid
+	if _hose_idx.is_empty():
+		for i in range(rings - 1):
+			for j in range(HOSE_SIDES):
+				var q := i * cols + j
+				_hose_idx.append_array([q, q + 1, q + cols, q + 1, q + cols + 1, q + cols])
+	var a := []
+	a.resize(Mesh.ARRAY_MAX)
+	a[Mesh.ARRAY_VERTEX] = v
+	a[Mesh.ARRAY_NORMAL] = n
+	a[Mesh.ARRAY_TEX_UV] = uv
+	a[Mesh.ARRAY_INDEX] = _hose_idx
+	_hose_mesh.clear_surfaces()
+	_hose_mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, a)
+
+
+# --- SOUND ----------------------------------------------------------------------------------------
+
+func _play(b: Bay, frames: PackedVector2Array) -> void:
+	_sfx.position = b.root.position
+	_sfx.stop()
+	_sfx.play()
+	var pb := _sfx.get_stream_playback() as AudioStreamGeneratorPlayback
+	if pb:
+		pb.push_buffer(frames)
+	_sfx_stop_s = float(frames.size()) / 22050.0 + 0.15
+	set_process(true)
+
+
+func _bake_rattle(opening: bool) -> PackedVector2Array:
+	## Slats clattering over the drum: a quickening train of ringing clicks, drum rumble and an end stop.
+	var rng := RandomNumberGenerator.new()
+	rng.seed = 909 if opening else 910
+	var n := int(22050.0 * 0.68)
+	var s := PackedFloat32Array()
+	s.resize(n)
+	var t := 0.012
+	while t < DOOR_TIME - 0.02:
+		var phase := t / DOOR_TIME
+		_add_hit(s, t, 0.20 * sin(PI * clampf(phase, 0.08, 0.92)) * rng.randf_range(0.6, 1.2), rng.randf_range(1700.0, 3600.0), 190.0, rng)
+		t += lerpf(0.030, 0.013, sin(PI * phase)) * rng.randf_range(0.8, 1.2)
+	_add_hit(s, DOOR_TIME, 0.55 if opening else 0.75, 420.0 if opening else 210.0, 42.0, rng)
+	var lp := 0.0
+	for i in range(int(22050.0 * DOOR_TIME)):
+		lp += (rng.randf_range(-1.0, 1.0) - lp) * 0.06
+		s[i] += lp * 0.55 * sin(PI * float(i) / (22050.0 * DOOR_TIME))
+	return _to_frames(s)
+
+
+func _bake_clunk() -> PackedVector2Array:
+	var rng := RandomNumberGenerator.new()
+	rng.seed = 911
+	var s := PackedFloat32Array()
+	s.resize(int(22050.0 * 0.22))
+	_add_hit(s, 0.002, 0.45, 980.0, 70.0, rng)
+	_add_hit(s, 0.055, 0.30, 1650.0, 90.0, rng)
+	return _to_frames(s)
+
+
+func _add_hit(s: PackedFloat32Array, at: float, amp: float, hz: float, decay: float, rng: RandomNumberGenerator) -> void:
+	var i0 := int(at * 22050.0)
+	for i in range(i0, mini(s.size(), i0 + int(22050.0 * 5.0 / decay))):
+		var t := float(i - i0) / 22050.0
+		s[i] += amp * exp(-t * decay) * (0.45 * sin(TAU * hz * t) + 0.25 * sin(TAU * hz * 2.76 * t) + 0.45 * rng.randf_range(-1.0, 1.0) * exp(-t * decay * 2.0))
+
+
+func _to_frames(s: PackedFloat32Array) -> PackedVector2Array:
+	var out := PackedVector2Array()
+	out.resize(s.size())
+	for i in range(s.size()):
+		var x := tanh(s[i] * 1.2) * 0.8
+		out[i] = Vector2(x, x)
+	return out

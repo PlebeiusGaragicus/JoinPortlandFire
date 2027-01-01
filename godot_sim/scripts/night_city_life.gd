@@ -44,12 +44,14 @@ const LAYER_OUTER: int = 8                 # Same layer as the outer buildings, 
 
 # [glb, half_width, half_length, height, spawn weight] measured from the GLB AABBs
 const CAR_MODELS: Dictionary = {
-	"tesla":  ["res://assets_v4/car_tesla_y.glb",        0.98, 2.38, 1.71, 0.19],
-	"subaru": ["res://assets_v4/car_green_subaru.glb",   1.13, 2.34, 2.04, 0.19],
-	"sedan":  ["res://assets_v4/car_black_sedan.glb",    1.03, 2.41, 1.56, 0.20],
-	"suv":    ["res://assets_v4/car_white_suv.glb",      1.05, 2.36, 1.57, 0.20],
-	"hatch":  ["res://assets_v4/car_teal_hatchback.glb", 1.07, 2.23, 1.74, 0.18],
-	"van":    ["res://assets_v4/car_delivery_van.glb",   1.63, 2.95, 3.67, 0.04],
+	"subaru_v10": ["res://assets_v4/v10_veh_subaru_outback.glb", 0.94, 2.43, 1.72, 0.22],
+	"prius_v10":  ["res://assets_v4/v10_veh_toyota_prius.glb",   0.90, 2.28, 1.45, 0.18],
+	"rivian_v10": ["res://assets_v4/v10_veh_rivian_suv.glb",     1.01, 2.53, 1.86, 0.16],
+	"tesla":      ["res://assets_v4/car_tesla_y.glb",            0.98, 2.38, 1.71, 0.12],
+	"sedan":      ["res://assets_v4/car_black_sedan.glb",        1.03, 2.41, 1.56, 0.12],
+	"suv":        ["res://assets_v4/car_white_suv.glb",          1.05, 2.36, 1.57, 0.10],
+	"hatch":      ["res://assets_v4/car_teal_hatchback.glb",     1.07, 2.23, 1.74, 0.06],
+	"van":        ["res://assets_v4/v10_veh_delivery_van.glb",   1.08, 3.05, 2.65, 0.04],
 }
 
 # [street, car quota, anchor x, anchor z] — cars fill outward from each anchor

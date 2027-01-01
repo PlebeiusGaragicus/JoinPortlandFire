@@ -7,6 +7,7 @@ extends Node3D
 ##   - Bumper-to-bumper following, intersection yielding, cyclist passing clearance & Engine 9 siren pull-over.
 ##   - Emissive head/tail/brake lights per vehicle (shared materials, so they batch).
 ##   - Every vehicle is an AnimatableBody3D on Layer 3 (collision_layer = 4).
+##   - V10 fleet + crash hooks: VehicleCrashPhysics takes over a vehicle with mark_crashed() & returns it with recover_vehicle().
 
 const VEHICLE_LAYER := 4
 const CULL_DIST := 420.0
@@ -62,8 +63,27 @@ const CAR_MODELS := [
 	["res://assets_v4/car_white_suv.glb", 2.04, 1.62, 0.95, 11.7],
 	["res://assets_v4/car_teal_hatchback.glb", 2.02, 1.60, 0.91, 11.1],
 	["res://assets_v4/car_delivery_van.glb", 2.50, 2.75, 1.02, 10.4],
+	# V10 fleet: nose = -Z like every model above, already at real-world size (so scale is ~1.0), and followed by the
+	# tail & head lamp centre heights measured from the GLBs.
+	["res://assets_v4/v10_veh_subaru_outback.glb", 1.88, 1.72, 0.92, 11.4, 0.86, 0.73],
+	["res://assets_v4/v10_veh_toyota_prius.glb", 1.80, 1.45, 0.88, 11.5, 0.97, 0.65],
+	["res://assets_v4/v10_veh_rivian_suv.glb", 2.02, 1.86, 0.98, 11.8, 1.13, 1.03],
+	["res://assets_v4/v10_veh_ppb_interceptor.glb", 1.98, 1.82, 0.96, 12.0, 1.02, 0.88],
+	["res://assets_v4/v10_veh_pfr_battalion.glb", 2.02, 1.92, 0.98, 11.6, 1.06, 0.94],
+	["res://assets_v4/v10_veh_delivery_van.glb", 2.15, 2.65, 1.04, 10.4, 0.84, 0.88],
 ]
-const BUS_MODEL := ["res://assets_v4/portland_trimet_bus.glb", 3.08, 3.20, 1.30, 9.2]
+const BUS_MODEL := ["res://assets_v4/v10_veh_trimet_bus.glb", 2.52, 3.05, 1.24, 9.2, 0.88, 0.78]
+const BUS_MODEL_FALLBACK := ["res://assets_v4/portland_trimet_bus.glb", 3.08, 3.20, 1.30, 9.2]
+## Liveried one-off units: at most this many on the road at once (there is only one Battalion 4).
+const FLEET_CAP := {"res://assets_v4/v10_veh_pfr_battalion.glb": 1, "res://assets_v4/v10_veh_ppb_interceptor.glb": 3}
+## Kerb mass in kg. Anything not listed is a 1,600 kg passenger car.
+const VEHICLE_MASS := {
+	"res://assets_v4/v10_veh_trimet_bus.glb": 15000.0, "res://assets_v4/portland_trimet_bus.glb": 15000.0,
+	"res://assets_v4/v10_veh_delivery_van.glb": 3400.0, "res://assets_v4/car_delivery_van.glb": 3100.0,
+	"res://assets_v4/v10_veh_rivian_suv.glb": 3100.0, "res://assets_v4/v10_veh_pfr_battalion.glb": 2700.0,
+	"res://assets_v4/v10_veh_ppb_interceptor.glb": 2150.0, "res://assets_v4/car_white_suv.glb": 1950.0,
+	"res://assets_v4/car_tesla_y.glb": 1950.0, "res://assets_v4/cyclist_portland.glb": 95.0,
+}
 const CYCLIST_MODEL := ["res://assets_v4/cyclist_portland.glb", 0.65, 1.78, 0.33, 4.7]
 
 
@@ -278,6 +298,10 @@ class AIVehicle:
 	var bus_cooldown: float = 0.0
 	var stop_sign_id: int = -1
 	var stop_sign_dwell: float = 0.0
+	var mass: float = 1600.0          # kg
+	var height: float = 1.6
+	var model_path: String = ""
+	var crashed: bool = false         # true = VehicleCrashPhysics owns the body, lights & cur_speed
 
 
 var world_data: WorldData
@@ -286,6 +310,9 @@ var weather_ref: WeatherLightingController
 var signal_ctrl: TrafficSignalController
 
 var vehicles: Array[AIVehicle] = []
+## Crashed vehicles every driver must stop for: struck AI vehicles plus MVC scene wrecks. Owned by VehicleCrashPhysics.
+var wrecks: Array[AIVehicle] = []
+var crash_physics: VehicleCrashPhysics
 
 var _models: Dictionary = {}          # glb path -> {scene, scale, half_len, tail, head}
 var _placed: PackedVector2Array = PackedVector2Array()
@@ -297,6 +324,8 @@ var _tail_mats: Array[StandardMaterial3D] = []    # 0 = off, 1 = running, 2 = br
 var _head_mats: Array[StandardMaterial3D] = []    # 0 = off, 1 = on
 var _amber_mats: Array[StandardMaterial3D] = []   # 0 = off, 1 = amber flash ON
 var _probe: SurfaceProbe
+var _bus_spec: Array = BUS_MODEL
+var _fleet_count: Dictionary = {}
 
 
 static func corridor_centerline(corridor: String, step: float = 2.5) -> PackedVector2Array:
@@ -320,7 +349,11 @@ func spawn_traffic(wd: WorldData, e9: Engine9Controller, wx: WeatherLightingCont
 	if cars.is_empty():
 		push_warning("TrafficManager: no car models available")
 		return
-	var has_bus := _prepare_model(BUS_MODEL)
+	_bus_spec = BUS_MODEL
+	var has_bus := _prepare_model(_bus_spec)
+	if not has_bus:
+		_bus_spec = BUS_MODEL_FALLBACK
+		has_bus = _prepare_model(_bus_spec)
 	var has_cyc := _prepare_model(CYCLIST_MODEL)
 
 	_probe = SurfaceProbe.new()
@@ -354,13 +387,13 @@ func _spawn_chavez(cars: Array, has_bus: bool, has_cyc: bool) -> void:
 	# [start z, +1 = northbound / -1 = southbound]. The first entry becomes vehicles[0]: a bus by Station 9.
 	if has_bus:
 		for st: Array in [[52.0, 1], [-64.0, -1], [-520.0, 1], [330.0, -1]]:
-			_add_vehicle(BUS_MODEL, outer, _s_near_z(outer, st[0], st[1]), 5.1, hrw, "primary", 0.0)
+			_add_vehicle(_bus_spec, outer, _s_near_z(outer, st[0], st[1]), 5.1, hrw, "primary", 0.0)
 	var car_i := 0
 	for st: Array in [[112.0, 1], [-290.0, 1], [-820.0, -1], [150.0, -1]]:
-		_add_vehicle(cars[car_i % cars.size()], outer, _s_near_z(outer, st[0], st[1]), 5.1, hrw, "primary", 0.3)
+		_add_vehicle(_pick_car(cars, car_i), outer, _s_near_z(outer, st[0], st[1]), 5.1, hrw, "primary", 0.3)
 		car_i += 1
 	for st: Array in [[82.0, 1], [-34.0, -1], [-96.0, 1], [205.0, -1], [240.0, 1], [-232.0, -1], [-700.0, 1], [-470.0, -1]]:
-		_add_vehicle(cars[car_i % cars.size()], inner, _s_near_z(inner, st[0], st[1]), 1.8, hrw, "primary", 0.9)
+		_add_vehicle(_pick_car(cars, car_i), inner, _s_near_z(inner, st[0], st[1]), 1.8, hrw, "primary", 0.9)
 		car_i += 1
 	if has_cyc:
 		for st: Array in [[20.0, -1], [-130.0, 1], [270.0, 1]]:
@@ -386,9 +419,9 @@ func _spawn_corridor(fleet: Array, cars: Array, has_bus: bool, has_cyc: bool, rn
 			var is_bus := buses_left > 0 and (i % bus_every == 0 or n_total - i <= buses_left)
 			if is_bus:
 				buses_left -= 1
-				_add_vehicle(BUS_MODEL, lane, s, off, hrw, hw, 0.0, str(fleet[4]))
+				_add_vehicle(_bus_spec, lane, s, off, hrw, hw, 0.0, str(fleet[4]))
 			else:
-				_add_vehicle(cars[rng.randi_range(0, cars.size() - 1)], lane, s, off, hrw, hw, rng.randf_range(-0.8, 1.2))
+				_add_vehicle(_pick_car(cars, rng.randi_range(0, cars.size() - 1)), lane, s, off, hrw, hw, rng.randf_range(-0.8, 1.2))
 	if n_cyc > 0:
 		var bike_off := hrw - 1.0
 		var bike := _bake_loop(center, bike_off)
@@ -422,7 +455,7 @@ func _spawn_extra_lanes(cars: Array, rng: RandomNumberGenerator) -> void:
 		var hw := str(lane["hw"])
 		var off: float = LANE_OFFSET[hw]
 		var path := _bake_loop(LanePath.smooth_centerline(lane["pts"] as Array, 2.5), off)
-		_add_vehicle(cars[rng.randi_range(0, cars.size() - 1)], path, rng.randf() * path.length, off, float(ROAD_HALF_WIDTH[hw]), hw, 0.0)
+		_add_vehicle(_pick_car(cars, rng.randi_range(0, cars.size() - 1)), path, rng.randf() * path.length, off, float(ROAD_HALF_WIDTH[hw]), hw, 0.0)
 
 
 func _bake_loop(center: PackedVector2Array, off: float) -> LanePath:
@@ -461,24 +494,48 @@ func _free_slot(path: LanePath, s: float) -> float:
 	return path.wrap_s(s)
 
 
+func _pick_car(cars: Array, i: int) -> Array:
+	## cars[i], or the next model along once a liveried unit has reached its FLEET_CAP.
+	for k in range(cars.size()):
+		var spec: Array = cars[(i + k) % cars.size()]
+		var n := int(_fleet_count.get(spec[0], 0))
+		if n < int(FLEET_CAP.get(spec[0], 1 << 20)):
+			_fleet_count[spec[0]] = n + 1
+			return spec
+	return cars[i % cars.size()]
+
+
 func _add_vehicle(spec: Array, path: LanePath, s: float, lane_off: float, road_half_w: float, hw: String, spd_jitter: float, headsign: String = "") -> void:
-	var model: Dictionary = _models[spec[0]]
 	var v := AIVehicle.new()
 	v.path = path
 	v.s = _free_slot(path, s)
-	v.half_len = model["half_len"]
-	v.half_wid = spec[3]
 	v.base_speed = float(spec[4]) + spd_jitter
 	v.cur_speed = v.base_speed * 0.6
 	v.target_spd = v.base_speed
 	v.rank = ROAD_RANK[hw]
-	v.is_bus = spec == BUS_MODEL
+	_build_body(v, spec, headsign, str(vehicles.size()))
+	v.max_right = maxf(0.0, road_half_w - lane_off - v.half_wid - 0.2)
+	add_child(v.body)
+
+	vehicles.append(v)
+	var p := path.pos_at(v.s)
+	_placed.append(Vector2(p.x, p.z))
+
+
+func _build_body(v: AIVehicle, spec: Array, headsign: String, tag: String) -> void:
+	## Fill in the model-dependent fields and build the solid body, visuals & lamps. Does not enter the tree.
+	var model: Dictionary = _models[spec[0]]
+	v.half_len = model["half_len"]
+	v.half_wid = spec[3]
+	v.height = spec[2]
+	v.model_path = str(spec[0])
+	v.mass = float(VEHICLE_MASS.get(v.model_path, 1600.0))
+	v.is_bus = spec == _bus_spec
 	v.is_cyclist = spec == CYCLIST_MODEL
 	v.accel = 1.5 if v.is_bus else (1.1 if v.is_cyclist else 2.8)
-	v.max_right = maxf(0.0, road_half_w - lane_off - v.half_wid - 0.2)
 
 	var body := AnimatableBody3D.new()
-	body.name = "AI_%s_%d" % ["Bus" if v.is_bus else ("Cyclist" if v.is_cyclist else "Car"), vehicles.size()]
+	body.name = "AI_%s_%s" % ["Bus" if v.is_bus else ("Cyclist" if v.is_cyclist else "Car"), tag]
 	body.sync_to_physics = false
 	body.collision_layer = VEHICLE_LAYER
 	body.collision_mask = 0
@@ -500,8 +557,11 @@ func _add_vehicle(spec: Array, path: LanePath, s: float, lane_off: float, road_h
 		body.add_child(v.tail_mesh)
 		body.add_child(v.head_mesh)
 		# Crisp glowing amber left & right turn-signal / 4-way hazard corner quads (front + rear)!
-		var tl_m := _build_turn_signal_mesh(-v.half_wid + 0.08, size.y * (0.26 if v.is_bus else 0.45), v.half_len - 0.04)
-		var tr_m := _build_turn_signal_mesh( v.half_wid - 0.08, size.y * (0.26 if v.is_bus else 0.45), v.half_len - 0.04)
+		var tl_m: ArrayMesh = model.get("turn_l")
+		var tr_m: ArrayMesh = model.get("turn_r")
+		if tl_m == null:
+			tl_m = _build_turn_signal_mesh(-v.half_wid + 0.08, size.y * (0.26 if v.is_bus else 0.45), v.half_len - 0.04)
+			tr_m = _build_turn_signal_mesh( v.half_wid - 0.08, size.y * (0.26 if v.is_bus else 0.45), v.half_len - 0.04)
 		v.turn_l_mesh = _make_light_node("TurnSignalL", tl_m)
 		v.turn_r_mesh = _make_light_node("TurnSignalR", tr_m)
 		v.turn_l_mesh.material_override = _amber_mats[0]
@@ -510,12 +570,7 @@ func _add_vehicle(spec: Array, path: LanePath, s: float, lane_off: float, road_h
 		body.add_child(v.turn_r_mesh)
 	if headsign != "":
 		_replace_headsign(body, inst, headsign, size)
-	add_child(body)
-
 	v.body = body
-	vehicles.append(v)
-	var p := path.pos_at(v.s)
-	_placed.append(Vector2(p.x, p.z))
 
 
 func _apply_cull_dist(n: Node, dist: float) -> void:
@@ -553,12 +608,19 @@ func _prepare_model(spec: Array) -> bool:
 	var scl := Vector3(float(spec[1]) / maxf(ab.size.x, 0.01), float(spec[2]) / maxf(ab.size.y, 0.01), 1.0)
 	var entry := {"scene": sc, "scale": scl, "half_len": ab.size.z * 0.5, "tail": null, "head": null}
 	if spec != CYCLIST_MODEL:
-		var is_bus := spec == BUS_MODEL
+		var is_bus := spec == _bus_spec
 		var h: float = spec[2]
+		var tail_y := float(spec[5]) if spec.size() > 6 else h * (0.30 if is_bus else 0.51)
+		var head_y := float(spec[6]) if spec.size() > 6 else h * (0.22 if is_bus else 0.40)
 		var lx := float(spec[3]) - 0.24
 		var tm := hull.mesh.generate_triangle_mesh()
-		entry["tail"] = _build_light_pair(tm, ab, scl, lx, h * (0.30 if is_bus else 0.51), 1.0, Vector2(0.24, 0.13))
-		entry["head"] = _build_light_pair(tm, ab, scl, lx, h * (0.22 if is_bus else 0.40), -1.0, Vector2(0.26, 0.12))
+		entry["tail"] = _build_light_pair(tm, ab, scl, lx, tail_y, 1.0, Vector2(0.24, 0.13))
+		entry["head"] = _build_light_pair(tm, ab, scl, lx, head_y, -1.0, Vector2(0.26, 0.12))
+		if spec.size() > 6:
+			# V10 corners taper (and the bus has a bike rack), so flat quads at the hull's extremes would hang in the air.
+			for side: float in [-1.0, 1.0]:
+				var sig := _build_light_pair(tm, ab, scl, lx, head_y - 0.11, -1.0, Vector2(0.22, 0.07), [side])
+				entry["turn_l" if side < 0.0 else "turn_r"] = _build_light_pair(tm, ab, scl, lx, tail_y - 0.12, 1.0, Vector2(0.22, 0.07), [side], sig)
 	root.free()
 	_models[path] = entry
 	return true
@@ -571,7 +633,7 @@ func _collect_meshes(n: Node, out: Array[MeshInstance3D]) -> void:
 		_collect_meshes(c, out)
 
 
-func _build_light_pair(tm: TriangleMesh, ab: AABB, scl: Vector3, lx: float, ly: float, end_sign: float, size: Vector2) -> ArrayMesh:
+func _build_light_pair(tm: TriangleMesh, ab: AABB, scl: Vector3, lx: float, ly: float, end_sign: float, size: Vector2, sides: Array = [-1.0, 1.0], append_to: ArrayMesh = null) -> ArrayMesh:
 	## Two light panels in one mesh, draped 3 cm proud of the real bumper surface. Bumpers are curved, so flat quads
 	## at a fixed half_len - 0.05 would end up half buried in the bodywork.
 	var st := SurfaceTool.new()
@@ -579,7 +641,7 @@ func _build_light_pair(tm: TriangleMesh, ab: AABB, scl: Vector3, lx: float, ly: 
 	var half := ab.size.z * 0.5
 	var nx := 6
 	var ny := 3
-	for side: float in [-1.0, 1.0]:
+	for side: float in sides:
 		var grid := PackedVector3Array()
 		var depth := 0.0
 		for iy in range(ny + 1):
@@ -604,7 +666,7 @@ func _build_light_pair(tm: TriangleMesh, ab: AABB, scl: Vector3, lx: float, ly: 
 				for idx: int in [q, q + 1, q + nx + 2, q, q + nx + 2, q + nx + 1]:
 					st.set_normal(Vector3(0.0, 0.0, end_sign))
 					st.add_vertex(grid[idx])
-	return st.commit()
+	return st.commit(append_to)
 
 
 func _make_light_node(node_name: String, mesh: ArrayMesh) -> MeshInstance3D:
@@ -670,6 +732,14 @@ func _replace_headsign(body: Node3D, inst: Node3D, text: String, size: Vector3) 
 	dark.albedo_color = Color(0.02, 0.02, 0.025)
 	dark.roughness = 0.3
 	overlay.set_surface_override_material(0, dark)
+	# The V10 bus repeats the baked Route 75 text on its side & rear boards.
+	var meshes: Array[MeshInstance3D] = []
+	_collect_meshes(inst, meshes)
+	for mi in meshes:
+		for si in range(mi.mesh.get_surface_count()):
+			var sm := mi.mesh.surface_get_material(si)
+			if sm != null and sm.resource_name == "TriMetLEDSide":
+				mi.set_surface_override_material(si, dark)
 	var lbl := Label3D.new()
 	lbl.name = "LED_Headsign"
 	lbl.text = text
@@ -697,7 +767,7 @@ func _apply_lights() -> void:
 	var head := 1 if on else 0
 	var blink_on := fposmod(_blink_t, 0.46) < 0.23
 	for v in vehicles:
-		if v.tail_mesh == null:
+		if v.tail_mesh == null or v.crashed:
 			continue
 		var tail := 2 if v.braking else (1 if on else 0)
 		if tail != v.tail_state:
@@ -722,6 +792,8 @@ func _physics_process(delta: float) -> void:
 	_blink_t += delta
 	for i in range(vehicles.size()):
 		var v := vehicles[i]
+		if v.crashed:
+			continue
 		if (i + _tick) % PERCEPTION_STRIDE == 0:
 			_perceive(i, delta * float(PERCEPTION_STRIDE))
 		var prev := v.cur_speed
@@ -785,6 +857,8 @@ func _perceive(i: int, dt: float) -> void:
 		if j == i:
 			continue
 		var o := vehicles[j]
+		if o.crashed:
+			continue    # handled by _avoid_wrecks: it may be sideways or off its lane
 		var rel := _pos[j] - p
 		if rel.length_squared() > 48.0 * 48.0:
 			continue
@@ -845,6 +919,9 @@ func _perceive(i: int, dt: float) -> void:
 		if must_yield:
 			limit = minf(limit, sqrt(2.0 * COMFORT_BRAKE * maxf(my_gap - 0.4, 0.0)))
 			cross_stop = true
+
+	if not wrecks.is_empty():
+		limit = _avoid_wrecks(v, p, f, r, limit)
 
 	if engine9_ref != null:
 		var e9_res := _react_to_engine9(v, p, f, r, limit, shift)
@@ -986,3 +1063,125 @@ func _react_to_engine9(v: AIVehicle, p: Vector2, f: Vector2, r: Vector2, limit_i
 			# Strobes flashing on the parked rig (its default state): ease off, but don't freeze Chavez forever.
 			limit = minf(limit, v.base_speed * 0.7)
 	return Vector2(limit, shift)
+
+
+# --- Crashes (driven by VehicleCrashPhysics) --------------------------------------------------------------------
+
+func _avoid_wrecks(v: AIVehicle, p: Vector2, f: Vector2, r: Vector2, limit_in: float) -> float:
+	## Stop short of anything wrecked in our lane and roll past wrecks beside it at a crawl.
+	var limit := limit_in
+	for o in wrecks:
+		if o == v or not is_instance_valid(o.body):
+			continue
+		var t := o.body.transform
+		var rel := Vector2(t.origin.x, t.origin.z) - p
+		if rel.length_squared() > 48.0 * 48.0:
+			continue
+		var hd := f.dot(Vector2(-t.basis.z.x, -t.basis.z.z).normalized())
+		var sn := sqrt(maxf(0.0, 1.0 - hd * hd))
+		var ext_lat := o.half_len * sn + o.half_wid * absf(hd)
+		var ext_fwd := o.half_len * absf(hd) + o.half_wid * sn
+		var along := rel.dot(f)
+		var gap := along - v.half_len - ext_fwd
+		if along <= 0.0 or gap < -1.5:
+			continue
+		var clear := absf(rel.dot(r)) - v.half_wid - ext_lat
+		if clear < 0.3:
+			limit = minf(limit, _speed_for_gap(gap - 1.5, 0.0))
+		elif clear < 3.0 and gap < 16.0:
+			limit = minf(limit, 4.5)
+	return limit
+
+
+func find_vehicle(body: Object) -> AIVehicle:
+	## The AI vehicle or scene wreck that owns a physics body, or null.
+	for v in vehicles:
+		if v.body == body:
+			return v
+	for v in wrecks:
+		if v.body == body:
+			return v
+	return null
+
+
+func mark_crashed(v: AIVehicle) -> void:
+	v.crashed = true
+	v.braking = false
+	v.bus_dwell = 0.0
+	v.signal_mode = 3
+	if not wrecks.has(v):
+		wrecks.append(v)
+
+
+func recover_vehicle(v: AIVehicle, avoid: Vector3 = Vector3.INF) -> void:
+	## Put a repaired (or cleared-away) vehicle back on its route, in a free slot as far as possible from `avoid`.
+	wrecks.erase(v)
+	v.crashed = false
+	var best_s := v.s
+	var best_score := -INF
+	for k in range(48):
+		var s := v.path.wrap_s(v.s + v.path.length * float(k) / 48.0)
+		var p := v.path.pos_at(s)
+		var near := INF
+		for list: Array[AIVehicle] in [vehicles, wrecks]:
+			for o in list:
+				if o != v:
+					near = minf(near, o.body.transform.origin.distance_to(p))
+		if engine9_ref != null:
+			near = minf(near, engine9_ref.position.distance_to(p))
+		var score := minf(near, MIN_SPAWN_GAP) * 100.0
+		if avoid.is_finite():
+			score += minf(avoid.distance_to(p), CULL_DIST)
+		if score > best_score:
+			best_score = score
+			best_s = s
+	v.s = best_s
+	v.lat = 0.0
+	v.lat_target = 0.0
+	v.cur_speed = v.base_speed * 0.5
+	v.target_spd = v.base_speed
+	v.signal_mode = 0
+	v.jam_time = 0.0
+	v.ghost_time = 0.0
+	v.stop_sign_dwell = 0.0
+	v.tail_state = -1
+	v.head_state = -1
+	_place_vehicle(v, 0.0)
+	_refresh_kinematics()
+
+
+func create_wreck(model_paths: Array) -> AIVehicle:
+	## A vehicle with no route, for scripted MVC scenes, using the first loaded model in model_paths.
+	var spec: Array = []
+	for path: String in model_paths:
+		for s: Array in CAR_MODELS + [_bus_spec]:
+			if spec.is_empty() and s[0] == path and _models.has(path):
+				spec = s
+	if spec.is_empty():
+		for s: Array in CAR_MODELS:
+			if spec.is_empty() and _models.has(s[0]):
+				spec = s
+	if spec.is_empty():
+		return null
+	var v := AIVehicle.new()
+	_build_body(v, spec, "", "Wreck_%d" % (Time.get_ticks_usec() % 100000000))
+	add_child(v.body)
+	return v
+
+
+func road_points_near(center: Vector3, radius: float) -> PackedVector3Array:
+	## Lane points within `radius`. Their Y is the rendered road surface + 1 cm (see LanePath.drape).
+	var out := PackedVector3Array()
+	var seen: Dictionary = {}
+	for v in vehicles:
+		if seen.has(v.path):
+			continue
+		seen[v.path] = true
+		var pts := v.path.pts
+		for i in range(0, pts.size(), 8):
+			if Vector2(pts[i].x - center.x, pts[i].z - center.z).length() > radius + 24.0:
+				continue
+			for k in range(i, mini(i + 8, pts.size())):
+				if Vector2(pts[k].x - center.x, pts[k].z - center.z).length() <= radius:
+					out.append(pts[k])
+	return out

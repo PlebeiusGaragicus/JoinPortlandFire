@@ -1,0 +1,1026 @@
+class_name TacticalMinimapHUD
+extends CanvasLayer
+## V10-J GTA-Style Rotating Tactical FMA 09 Minimap Radar, Hydrant Drill HUD & Interaction Prompt:
+##   - Bottom-left 210x210 heading-up rotating circular tactical radar (cleanly above SimHUD bottom bar)
+##   - Real OSM street polylines from world_data.traffic_lanes + continuous FMA 09 arterial corridors
+##     (SE Cesar E. Chavez Blvd highlighted, arterials thick light-gray, BOEC fire-block grid context)
+##   - Portland Fire Station 9 red/gold Maltese Cross at (-10, 0)
+##   - Nearby Portland Water Bureau Fire Hydrants as glowing cyan/yellow dots + pulsing ring on nearest
+##   - Live AI traffic blips + Engine 9 crimson apparatus marker with subtle strobe pips
+##   - Active BOEC Fire / MVC Incident pulsing orange-red beacon + rim arrow & distance when > 220m
+##   - Sleek Equipped Tool & Active Structure Fire Telemetry Badge (knockdown % + pulsing Attic Warning)
+##   - Floating centered Interaction Prompt pill (e.g. "[E] Open Compartment L2") when context_prompt != ""
+##   - Toggleable via toggle_radar() (M key in main.gd) and synced cleanly with set_hud_visible() (F1)
+
+const RADAR_SIZE: float = 210.0
+const RADAR_HALF: float = 105.0
+const RADAR_DISC_R: float = 95.0
+const DEFAULT_ZOOM_M: float = 220.0
+const STATION9_POS_XZ := Vector2(-10.0, 0.0)
+
+# Continuous OSM FMA 09 arterial corridors (mirrors TrafficManager.CORRIDORS so Chavez/Hawthorne/Belmont
+# never show fragment gaps near Station 9 where sim_runtime.json traffic_lanes has split segments).
+const ARTERIAL_CORRIDORS := [
+	{"name": "chavez", "tier": 3, "pts": [[-54.9, -1120.0], [-55.1, -969.1], [-44.3, -416.2], [-46.1, -357.1], [-46.5, -319.5], [-46.0, -288.7], [-46.2, -279.5], [-45.7, -261.0], [-42.8, -227.0], [-41.9, -216.7], [-39.7, -166.6], [-38.0, -145.8], [-37.0, -120.0], [-36.3, -22.5], [-26.1, 460.0], [-22.8, 820.0]]},
+	{"name": "hawthorne", "tier": 2, "pts": [[-1545.0, -160.4], [-1410.4, -160.1], [-1307.9, -159.6], [-1164.1, -159.2], [-811.1, -158.1], [-499.7, -157.6], [-160.0, -156.6], [774.1, -153.8], [815.0, -153.0]]},
+	{"name": "belmont", "tier": 2, "pts": [[-1355.0, -645.8], [-1239.6, -644.6], [-1074.2, -643.4], [-942.2, -646.3], [-91.9, -644.2], [-76.3, -645.9], [-37.5, -658.1], [-14.5, -659.6], [218.7, -659.2], [764.4, -656.9], [1186.9, -656.1]]},
+	{"name": "division", "tier": 2, "pts": [[-1640.0, 647.0], [-1294.7, 648.6], [-49.0, 651.0], [193.3, 650.9], [219.3, 649.2], [247.2, 634.9], [278.5, 603.7], [302.9, 597.0], [864.9, 592.4], [1351.6, 588.7], [1860.0, 585.8]]},
+	{"name": "stark_w", "tier": 1, "pts": [[-1800.0, -966.7], [-664.8, -962.5], [-268.2, -961.8], [-161.7, -962.2], [98.0, -960.8]]},
+	{"name": "stark_e", "tier": 1, "pts": [[228.0, -960.6], [1550.0, -957.8]]},
+	{"name": "se_50th", "tier": 2, "pts": [[842.5, -118.0], [864.0, 297.2], [868.9, 559.7], [886.5, 625.5], [884.9, 988.6], [857.7, 1111.5], [857.8, 1375.0]]},
+	{"name": "se_30th", "tier": 1, "pts": [[-971.0, -952.0], [-972.8, -825.6], [-973.7, -653.2], [-972.0, -487.4], [-971.5, -170.0]]},
+	{"name": "glisan_e", "tier": 2, "pts": [[105.0, -1754.4], [533.3, -1752.5], [565.8, -1755.2], [605.0, -1764.2], [1679.9, -1760.1], [1855.0, -1759.9]]},
+	{"name": "glisan_w", "tier": 1, "pts": [[-905.0, -1758.2], [-451.8, -1756.1], [-225.0, -1755.7]]},
+]
+
+# Major FMA 09 parks rendered as subtle emerald patches on the tactical radar
+const PARK_ZONES := [
+	Rect2(-664.0, -1346.0, 600.0, 377.0),   # Laurelhurst Park
+	Rect2(1604.0, -649.0, 522.0, 1224.0),   # Mt. Tabor Park
+]
+
+var world_data: WorldData
+var zoom_radius_m: float = DEFAULT_ZOOM_M
+var radar_enabled: bool = true
+var hud_visible: bool = true
+
+var _root: Control
+var _bottom_left_row: HBoxContainer
+var _radar_frame: PanelContainer
+var _radar_canvas: _RadarCanvas
+var _badge_panel: PanelContainer
+var _tool_icon_canvas: _ToolIconCanvas
+var _tool_name_label: Label
+var _hydrant_label: RichTextLabel
+var _fire_box: VBoxContainer
+var _fire_pct_label: Label
+var _fire_bar_fill: ColorRect
+var _fire_bar_bg: Control
+var _fire_detail_label: Label
+var _attic_badge: PanelContainer
+var _attic_label: Label
+var _prompt_panel: PanelContainer
+var _prompt_label: RichTextLabel
+
+# Pre-baked geometry for fast O(visible) _draw()
+# Each entry: {"pts": PackedVector2Array, "rect": Rect2, "tier": int} (tier: 1=tertiary, 2=arterial, 3=Chavez)
+var _streets: Array[Dictionary] = []
+var _fire_block_lines: Array[Dictionary] = []
+var _hydrants_xz: PackedVector2Array = PackedVector2Array()
+
+# Live radar state updated via update_radar()
+var _actor_pos: Vector3 = Vector3(-28.4, 48.7, -7.8)
+var _heading_rad: float = 0.0
+var _engine9_pos: Vector3 = Vector3(-22.2, 48.7, -4.55)
+var _active_call: Dictionary = {}
+var _fire_status: Dictionary = {}
+var _traffic_positions: PackedVector3Array = PackedVector3Array()
+var _equipped_tool_name: String = ""
+var _context_prompt: String = ""
+
+var _nearest_hyd_idx: int = -1
+var _nearest_hyd_dist_m: float = 9999.0
+var _nearest_hyd_xz: Vector2 = Vector2.ZERO
+var _pulse_t: float = 0.0
+var _redraw_accum: float = 0.0
+
+
+class _RadarCanvas extends Control:
+	var owner_hud: TacticalMinimapHUD
+
+	func _draw() -> void:
+		if owner_hud != null:
+			owner_hud._draw_radar_canvas(self)
+
+
+class _ToolIconCanvas extends Control:
+	var owner_hud: TacticalMinimapHUD
+
+	func _draw() -> void:
+		if owner_hud != null:
+			owner_hud._draw_tool_icon(self)
+
+
+func _ready() -> void:
+	name = "TacticalMinimapHUD"
+	layer = 2
+	_build_ui()
+	_sync_visibility()
+
+
+func setup(wd: WorldData) -> void:
+	world_data = wd
+	_bake_world_geometry()
+	_refresh_nearest_hydrant()
+	if _radar_canvas:
+		_radar_canvas.queue_redraw()
+
+
+func toggle_radar() -> void:
+	set_radar_visible(not radar_enabled)
+
+
+func set_radar_visible(vis: bool) -> void:
+	radar_enabled = vis
+	_sync_visibility()
+
+
+func set_hud_visible(vis: bool) -> void:
+	hud_visible = vis
+	_sync_visibility()
+
+
+func cycle_zoom() -> void:
+	if is_equal_approx(zoom_radius_m, 220.0):
+		zoom_radius_m = 140.0
+	elif is_equal_approx(zoom_radius_m, 140.0):
+		zoom_radius_m = 360.0
+	else:
+		zoom_radius_m = 220.0
+	if _radar_canvas:
+		_radar_canvas.queue_redraw()
+
+
+func _sync_visibility() -> void:
+	if _root:
+		_root.visible = hud_visible
+	if _bottom_left_row:
+		_bottom_left_row.visible = hud_visible and radar_enabled
+	if _prompt_panel:
+		_prompt_panel.visible = hud_visible and (not _context_prompt.is_empty())
+
+
+func _process(delta: float) -> void:
+	if not hud_visible:
+		return
+	_pulse_t += delta
+	# Keep pulsing beacons, hydrant ring & attic fire warning smoothly animated (~30 Hz redraw)
+	_redraw_accum += delta
+	if _redraw_accum >= 0.033:
+		_redraw_accum = 0.0
+		if radar_enabled and _radar_canvas:
+			_radar_canvas.queue_redraw()
+		if _attic_badge and _attic_badge.visible:
+			var flash := 0.55 + 0.45 * sin(_pulse_t * 8.5)
+			_attic_badge.modulate = Color(1.0, lerpf(0.76, 1.0, flash), lerpf(0.76, 1.0, flash), lerpf(0.78, 1.0, flash))
+
+
+## Update all live tactical radar, hydrant drill, tool badge, fire telemetry & interaction prompt state.
+## heading_rad uses Godot Y-yaw convention (act_cam.global_rotation.y: 0=North/-Z, +PI/2=West/-X, -PI/2=East/+X).
+func update_radar(
+	actor_pos: Vector3,
+	heading_rad: float,
+	engine9_pos: Vector3,
+	active_call: Dictionary,
+	fire_status: Dictionary,
+	traffic_positions: PackedVector3Array,
+	equipped_tool_name: String,
+	context_prompt: String
+) -> void:
+	_actor_pos = actor_pos
+	_heading_rad = heading_rad
+	_engine9_pos = engine9_pos
+	_active_call = active_call if active_call != null else {}
+	_fire_status = fire_status if fire_status != null else {}
+	_traffic_positions = traffic_positions
+	_equipped_tool_name = equipped_tool_name.strip_edges()
+	_context_prompt = context_prompt.strip_edges()
+
+	_refresh_nearest_hydrant()
+	_update_tool_and_fire_badge()
+	_update_context_prompt()
+	if radar_enabled and _radar_canvas:
+		_radar_canvas.queue_redraw()
+
+
+# =============================================================================
+# UI CONSTRUCTION (Matches SimHUD dark glass + Portland Fire red/gold theme!)
+# =============================================================================
+
+func _panel_style(bg := Color(0.05, 0.08, 0.12, 0.84), border := Color(1.0, 1.0, 1.0, 0.16), radius: int = 10, pad: int = 8) -> StyleBoxFlat:
+	var sb := StyleBoxFlat.new()
+	sb.bg_color = bg
+	sb.border_color = border
+	sb.set_border_width_all(1)
+	sb.set_corner_radius_all(radius)
+	sb.set_content_margin_all(pad)
+	return sb
+
+
+func _build_ui() -> void:
+	_root = Control.new()
+	_root.name = "TacticalMinimapRoot"
+	_root.set_anchors_preset(Control.PRESET_FULL_RECT)
+	_root.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	add_child(_root)
+
+	# Bottom-Left Row cleanly above SimHUD's bottom prompt bar (-54..-12) -> bottom at -64!
+	_bottom_left_row = HBoxContainer.new()
+	_bottom_left_row.name = "BottomLeftTacticalRow"
+	_bottom_left_row.set_anchors_preset(Control.PRESET_BOTTOM_LEFT)
+	_bottom_left_row.anchor_left = 0.0
+	_bottom_left_row.anchor_right = 0.0
+	_bottom_left_row.anchor_top = 1.0
+	_bottom_left_row.anchor_bottom = 1.0
+	_bottom_left_row.offset_left = 14.0
+	_bottom_left_row.offset_right = 490.0
+	_bottom_left_row.offset_top = -292.0
+	_bottom_left_row.offset_bottom = -64.0
+	_bottom_left_row.alignment = BoxContainer.ALIGNMENT_BEGIN
+	_bottom_left_row.add_theme_constant_override("separation", 10)
+	_bottom_left_row.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_root.add_child(_bottom_left_row)
+
+	# 1. 210x210 Circular Tactical Radar Frame (anchored at bottom of the row)
+	var radar_align := VBoxContainer.new()
+	radar_align.alignment = BoxContainer.ALIGNMENT_END
+	radar_align.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_bottom_left_row.add_child(radar_align)
+
+	_radar_frame = PanelContainer.new()
+	_radar_frame.add_theme_stylebox_override("panel", _panel_style(Color(0.04, 0.065, 0.10, 0.86), Color(0.95, 0.30, 0.24, 0.42), 14, 7))
+	_radar_frame.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	radar_align.add_child(_radar_frame)
+
+	_radar_canvas = _RadarCanvas.new()
+	_radar_canvas.owner_hud = self
+	_radar_canvas.custom_minimum_size = Vector2(RADAR_SIZE, RADAR_SIZE)
+	_radar_canvas.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_radar_frame.add_child(_radar_canvas)
+
+	# 2. Sleek Equipped Tool, Hydrant Drill & Structure Fire Telemetry Badge (beside minimap, bottom-aligned)
+	var badge_align := VBoxContainer.new()
+	badge_align.alignment = BoxContainer.ALIGNMENT_END
+	badge_align.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_bottom_left_row.add_child(badge_align)
+
+	_badge_panel = PanelContainer.new()
+	_badge_panel.add_theme_stylebox_override("panel", _panel_style(Color(0.05, 0.08, 0.12, 0.84), Color(1.0, 1.0, 1.0, 0.16), 9, 10))
+	_badge_panel.custom_minimum_size = Vector2(246.0, 0.0)
+	_badge_panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	badge_align.add_child(_badge_panel)
+
+	var badge_vb := VBoxContainer.new()
+	badge_vb.add_theme_constant_override("separation", 6)
+	badge_vb.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_badge_panel.add_child(badge_vb)
+
+	# 2A. Equipped Tool Row
+	var tool_row := HBoxContainer.new()
+	tool_row.add_theme_constant_override("separation", 9)
+	tool_row.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	badge_vb.add_child(tool_row)
+
+	var icon_box := PanelContainer.new()
+	icon_box.add_theme_stylebox_override("panel", _panel_style(Color(0.09, 0.13, 0.19, 0.92), Color(1.0, 0.78, 0.30, 0.45), 6, 3))
+	icon_box.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	tool_row.add_child(icon_box)
+
+	_tool_icon_canvas = _ToolIconCanvas.new()
+	_tool_icon_canvas.owner_hud = self
+	_tool_icon_canvas.custom_minimum_size = Vector2(30.0, 30.0)
+	_tool_icon_canvas.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	icon_box.add_child(_tool_icon_canvas)
+
+	var tool_txt_vb := VBoxContainer.new()
+	tool_txt_vb.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	tool_txt_vb.add_theme_constant_override("separation", 1)
+	tool_txt_vb.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	tool_row.add_child(tool_txt_vb)
+
+	var tool_hdr := Label.new()
+	tool_hdr.text = "EQUIPPED TOOL  [M: RADAR]"
+	tool_hdr.add_theme_font_size_override("font_size", 10)
+	tool_hdr.add_theme_color_override("font_color", Color(1.0, 0.78, 0.34, 0.92))
+	tool_hdr.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	tool_txt_vb.add_child(tool_hdr)
+
+	_tool_name_label = Label.new()
+	_tool_name_label.text = "TOOL: HANDS FREE"
+	_tool_name_label.add_theme_font_size_override("font_size", 13)
+	_tool_name_label.add_theme_color_override("font_color", Color(0.95, 0.97, 1.0))
+	_tool_name_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	tool_txt_vb.add_child(_tool_name_label)
+
+	# Subtle divider
+	var sep1 := ColorRect.new()
+	sep1.color = Color(1.0, 1.0, 1.0, 0.10)
+	sep1.custom_minimum_size = Vector2(0.0, 1.0)
+	sep1.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	badge_vb.add_child(sep1)
+
+	# 2B. Nearest Hydrant Drill Strip
+	_hydrant_label = RichTextLabel.new()
+	_hydrant_label.bbcode_enabled = true
+	_hydrant_label.fit_content = true
+	_hydrant_label.scroll_active = false
+	_hydrant_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_hydrant_label.add_theme_font_size_override("normal_font_size", 11)
+	_hydrant_label.text = "[color=#33efff][b]HYDRANT:[/b][/color] Scanning FMA 09..."
+	badge_vb.add_child(_hydrant_label)
+
+	# 2C. Structure Fire Knockdown & Attic Extension Warning (hidden when no active fire)
+	_fire_box = VBoxContainer.new()
+	_fire_box.add_theme_constant_override("separation", 5)
+	_fire_box.visible = false
+	_fire_box.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	badge_vb.add_child(_fire_box)
+
+	var sep2 := ColorRect.new()
+	sep2.color = Color(1.0, 0.34, 0.22, 0.28)
+	sep2.custom_minimum_size = Vector2(0.0, 1.0)
+	sep2.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_fire_box.add_child(sep2)
+
+	var fire_hdr_row := HBoxContainer.new()
+	fire_hdr_row.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_fire_box.add_child(fire_hdr_row)
+
+	var f_lbl := Label.new()
+	f_lbl.text = "FIRE KNOCKDOWN"
+	f_lbl.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	f_lbl.add_theme_font_size_override("font_size", 10)
+	f_lbl.add_theme_color_override("font_color", Color(1.0, 0.48, 0.28))
+	f_lbl.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	fire_hdr_row.add_child(f_lbl)
+
+	_fire_pct_label = Label.new()
+	_fire_pct_label.text = "0%"
+	_fire_pct_label.add_theme_font_size_override("font_size", 12)
+	_fire_pct_label.add_theme_color_override("font_color", Color(1.0, 0.85, 0.38))
+	_fire_pct_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	fire_hdr_row.add_child(_fire_pct_label)
+
+	# Knockdown progress bar
+	var bar_frame := PanelContainer.new()
+	bar_frame.add_theme_stylebox_override("panel", _panel_style(Color(0.03, 0.05, 0.08, 0.95), Color(1.0, 1.0, 1.0, 0.14), 4, 2))
+	bar_frame.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_fire_box.add_child(bar_frame)
+
+	_fire_bar_bg = Control.new()
+	_fire_bar_bg.custom_minimum_size = Vector2(216.0, 10.0)
+	_fire_bar_bg.clip_contents = true
+	_fire_bar_bg.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	bar_frame.add_child(_fire_bar_bg)
+
+	_fire_bar_fill = ColorRect.new()
+	_fire_bar_fill.color = Color(1.0, 0.38, 0.14)
+	_fire_bar_fill.anchor_left = 0.0
+	_fire_bar_fill.anchor_top = 0.0
+	_fire_bar_fill.anchor_bottom = 1.0
+	_fire_bar_fill.anchor_right = 0.0
+	_fire_bar_fill.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_fire_bar_bg.add_child(_fire_bar_fill)
+
+	_fire_detail_label = Label.new()
+	_fire_detail_label.text = ""
+	_fire_detail_label.visible = false
+	_fire_detail_label.add_theme_font_size_override("font_size", 10)
+	_fire_detail_label.add_theme_color_override("font_color", Color(0.80, 0.86, 0.94))
+	_fire_detail_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_fire_box.add_child(_fire_detail_label)
+
+	_attic_badge = PanelContainer.new()
+	_attic_badge.add_theme_stylebox_override("panel", _panel_style(Color(0.42, 0.05, 0.04, 0.94), Color(1.0, 0.54, 0.18, 0.92), 5, 5))
+	_attic_badge.visible = false
+	_attic_badge.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_fire_box.add_child(_attic_badge)
+
+	_attic_label = Label.new()
+	_attic_label.text = "! ATTIC FIRE EXTENSION — PULL CEILING !"
+	_attic_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_attic_label.add_theme_font_size_override("font_size", 10)
+	_attic_label.add_theme_color_override("font_color", Color(1.0, 0.92, 0.62))
+	_attic_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_attic_badge.add_child(_attic_label)
+
+	# 3. Crisp Floating Centered Interaction Prompt (cleanly above SimHUD's bottom bar!)
+	var prompt_anchor := CenterContainer.new()
+	prompt_anchor.name = "FloatingContextPromptAnchor"
+	prompt_anchor.anchor_left = 0.0
+	prompt_anchor.anchor_right = 1.0
+	prompt_anchor.anchor_top = 1.0
+	prompt_anchor.anchor_bottom = 1.0
+	prompt_anchor.offset_top = -114.0
+	prompt_anchor.offset_bottom = -70.0
+	prompt_anchor.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_root.add_child(prompt_anchor)
+
+	var prompt_style := StyleBoxFlat.new()
+	prompt_style.bg_color = Color(0.05, 0.08, 0.13, 0.90)
+	prompt_style.border_color = Color(1.0, 0.78, 0.28, 0.78)
+	prompt_style.border_width_left = 4
+	prompt_style.border_width_top = 1
+	prompt_style.border_width_right = 1
+	prompt_style.border_width_bottom = 1
+	prompt_style.set_corner_radius_all(8)
+	prompt_style.content_margin_left = 14
+	prompt_style.content_margin_right = 16
+	prompt_style.content_margin_top = 7
+	prompt_style.content_margin_bottom = 7
+
+	_prompt_panel = PanelContainer.new()
+	_prompt_panel.add_theme_stylebox_override("panel", prompt_style)
+	_prompt_panel.visible = false
+	_prompt_panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	prompt_anchor.add_child(_prompt_panel)
+
+	_prompt_label = RichTextLabel.new()
+	_prompt_label.bbcode_enabled = true
+	_prompt_label.fit_content = true
+	_prompt_label.autowrap_mode = TextServer.AUTOWRAP_OFF
+	_prompt_label.scroll_active = false
+	_prompt_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_prompt_label.add_theme_font_size_override("normal_font_size", 14)
+	_prompt_panel.add_child(_prompt_label)
+
+
+# =============================================================================
+# GEOMETRY PRE-BAKE FROM WorldData
+# =============================================================================
+
+func _bake_world_geometry() -> void:
+	_streets.clear()
+	_fire_block_lines.clear()
+	_hydrants_xz = PackedVector2Array()
+
+	# 1. Real OSM street polylines from world_data.traffic_lanes
+	if world_data != null:
+		for lane in world_data.traffic_lanes:
+			var raw_pts: Array = lane.get("pts", [])
+			if raw_pts.size() < 2:
+				continue
+			var nm_low := str(lane.get("name", "")).to_lower()
+			var hw := str(lane.get("hw", "tertiary")).to_lower()
+			var tier := 1
+			if ("chávez" in nm_low) or ("chavez" in nm_low) or ("39th" in nm_low):
+				tier = 3
+			elif hw == "primary" or hw == "secondary":
+				tier = 2
+			_append_street_poly(raw_pts, tier)
+
+		# 2. BOEC Fire Block boundary grid lines (subtle neighborhood street context)
+		for fb in world_data.fire_blocks:
+			var poly: Array = fb.get("poly", [])
+			if poly.size() < 3:
+				continue
+			var pts := PackedVector2Array()
+			pts.resize(poly.size() + 1)
+			var xmin := 1e9; var xmax := -1e9
+			var zmin := 1e9; var zmax := -1e9
+			for i in range(poly.size()):
+				var px := float(poly[i][0])
+				var pz := float(poly[i][1])
+				pts[i] = Vector2(px, pz)
+				xmin = minf(xmin, px); xmax = maxf(xmax, px)
+				zmin = minf(zmin, pz); zmax = maxf(zmax, pz)
+			pts[poly.size()] = pts[0]
+			_fire_block_lines.append({
+				"pts": pts,
+				"rect": Rect2(xmin, zmin, maxf(xmax - xmin, 1.0), maxf(zmax - zmin, 1.0)),
+			})
+
+		# 3. Portland Water Bureau Fire Hydrants
+		_hydrants_xz.resize(world_data.hydrants.size())
+		for i in range(world_data.hydrants.size()):
+			var h = world_data.hydrants[i]
+			_hydrants_xz[i] = Vector2(float(h[0]), float(h[1]))
+
+	# 4. Seamless FMA 09 arterial corridors (ensures continuous Chavez/Hawthorne/Belmont through Station 9)
+	for cor in ARTERIAL_CORRIDORS:
+		_append_street_poly(cor["pts"] as Array, int(cor["tier"]))
+
+	# Sort by tier so tertiary draws first, secondary second, and Chavez Blvd crisp on top!
+	_streets.sort_custom(func(a: Dictionary, b: Dictionary) -> bool: return int(a["tier"]) < int(b["tier"]))
+
+
+func _append_street_poly(raw_pts: Array, tier: int) -> void:
+	if raw_pts.size() < 2:
+		return
+	var pts := PackedVector2Array()
+	pts.resize(raw_pts.size())
+	var xmin := 1e9; var xmax := -1e9
+	var zmin := 1e9; var zmax := -1e9
+	for i in range(raw_pts.size()):
+		var px := float(raw_pts[i][0])
+		var pz := float(raw_pts[i][1])
+		pts[i] = Vector2(px, pz)
+		xmin = minf(xmin, px); xmax = maxf(xmax, px)
+		zmin = minf(zmin, pz); zmax = maxf(zmax, pz)
+	_streets.append({
+		"pts": pts,
+		"rect": Rect2(xmin, zmin, maxf(xmax - xmin, 1.0), maxf(zmax - zmin, 1.0)),
+		"tier": tier,
+	})
+
+
+func _refresh_nearest_hydrant() -> void:
+	_nearest_hyd_idx = -1
+	_nearest_hyd_dist_m = 9999.0
+	if _hydrants_xz.is_empty():
+		return
+	var ax := _actor_pos.x
+	var az := _actor_pos.z
+	var best_d2 := 1e18
+	for i in range(_hydrants_xz.size()):
+		var h := _hydrants_xz[i]
+		var dx := h.x - ax
+		var dz := h.y - az
+		var d2 := dx * dx + dz * dz
+		if d2 < best_d2:
+			best_d2 = d2
+			_nearest_hyd_idx = i
+			_nearest_hyd_xz = h
+	_nearest_hyd_dist_m = sqrt(best_d2)
+
+
+# =============================================================================
+# BADGE & INTERACTION PROMPT UPDATES
+# =============================================================================
+
+func _update_tool_and_fire_badge() -> void:
+	if _tool_name_label:
+		if _equipped_tool_name.is_empty():
+			_tool_name_label.text = "TOOL: HANDS FREE"
+			_tool_name_label.add_theme_color_override("font_color", Color(0.76, 0.83, 0.91))
+		else:
+			var disp := _equipped_tool_name.to_upper()
+			_tool_name_label.text = disp if disp.begins_with("TOOL:") else ("TOOL: " + disp)
+			_tool_name_label.add_theme_color_override("font_color", Color(0.98, 0.99, 1.0))
+	if _tool_icon_canvas:
+		_tool_icon_canvas.queue_redraw()
+
+	if _hydrant_label:
+		if _nearest_hyd_idx >= 0:
+			var hyd_ft := _nearest_hyd_dist_m * 3.28084
+			var dx := _nearest_hyd_xz.x - _actor_pos.x
+			var dz := _nearest_hyd_xz.y - _actor_pos.z
+			var card := _vec_to_cardinal(dx, dz)
+			var dist_col := "#4df29c" if _nearest_hyd_dist_m <= 60.0 else ("#ffd04d" if _nearest_hyd_dist_m <= 140.0 else "#82e8ff")
+			_hydrant_label.text = "[color=#38efff][b]NEAREST HYDRANT:[/b][/color] [color=%s][b]%.0f ft[/b][/color] (%.0fm %s)" % [
+				dist_col, hyd_ft, _nearest_hyd_dist_m, card
+			]
+		else:
+			_hydrant_label.text = "[color=#38efff][b]NEAREST HYDRANT:[/b][/color] N/A"
+
+	if _fire_box == null:
+		return
+	var fire_active := _is_fire_active(_fire_status)
+	_fire_box.visible = fire_active
+	if not fire_active:
+		return
+
+	var kd_pct := _extract_knockdown_pct(_fire_status)
+	var kd_frac := clampf(kd_pct / 100.0, 0.0, 1.0)
+	_fire_pct_label.text = "%d%%" % int(round(kd_pct))
+	_fire_bar_fill.anchor_right = kd_frac
+	var bar_col := Color(1.0, 0.28, 0.12).lerp(Color(1.0, 0.78, 0.20), clampf(kd_frac * 1.4, 0.0, 1.0))
+	if kd_frac > 0.65:
+		bar_col = bar_col.lerp(Color(0.28, 0.94, 0.56), (kd_frac - 0.65) / 0.35)
+	_fire_bar_fill.color = bar_col
+
+	var details: PackedStringArray = PackedStringArray()
+	if _fire_status.has("gpm") or _fire_status.has("flow_gpm"):
+		var gpm := float(_fire_status.get("gpm", _fire_status.get("flow_gpm", 0.0)))
+		if gpm > 0.5:
+			details.append("FLOW %.0f GPM" % gpm)
+	if _fire_status.has("temp_f") or _fire_status.has("heat_f"):
+		var tf := float(_fire_status.get("temp_f", _fire_status.get("heat_f", 0.0)))
+		if tf > 100.0:
+			details.append("CORE %.0f°F" % tf)
+	elif _fire_status.has("max_temp_c"):
+		var tc := float(_fire_status.get("max_temp_c", 0.0))
+		if tc > 45.0:
+			details.append("CORE %.0f°F" % (tc * 1.8 + 32.0))
+	if bool(_fire_status.get("flashover", false)):
+		details.append("FLASHOVER!")
+	if _fire_status.has("stage"):
+		details.append(str(_fire_status["stage"]).to_upper())
+	elif _fire_status.has("location"):
+		details.append(str(_fire_status["location"]))
+	elif _fire_status.has("address") and not str(_fire_status["address"]).is_empty():
+		details.append(str(_fire_status["address"]))
+
+	if details.is_empty():
+		_fire_detail_label.visible = false
+	else:
+		_fire_detail_label.visible = true
+		_fire_detail_label.text = "  |  ".join(details)
+
+	var attic_cells := int(_fire_status.get("attic_cells", 0))
+	var attic_hidden := int(_fire_status.get("attic_concealed_cells", 0))
+	var attic_on := (
+		bool(_fire_status.get("attic_fire", false))
+		or bool(_fire_status.get("attic_active", false))
+		or bool(_fire_status.get("attic_extension", false))
+		or bool(_fire_status.get("has_attic_fire", false))
+		or float(_fire_status.get("attic_intensity", 0.0)) > 0.05
+		or attic_cells > 0
+		or attic_hidden > 0
+	)
+	_attic_badge.visible = attic_on
+	if attic_on and _attic_label:
+		if attic_hidden > 0:
+			_attic_label.text = "! CONCEALED ATTIC FIRE (%d) — PULL CEILING !" % attic_hidden
+		else:
+			_attic_label.text = "! ATTIC FIRE EXTENSION — PULL CEILING !"
+
+
+func _update_context_prompt() -> void:
+	if _prompt_panel == null or _prompt_label == null:
+		return
+	if _context_prompt.is_empty() or not hud_visible:
+		_prompt_panel.visible = false
+		return
+	_prompt_panel.visible = true
+	# Highlight leading [KEY] tag in crisp Portland Fire gold!
+	if _context_prompt.begins_with("["):
+		var close_i := _context_prompt.find("]")
+		if close_i > 1 and close_i < 16:
+			var key_txt := _context_prompt.substr(0, close_i + 1)
+			var rest := _context_prompt.substr(close_i + 1).strip_edges()
+			_prompt_label.text = "[color=#ffd04d][b]%s[/b][/color]  [color=#f4f8ff][b]%s[/b][/color]" % [key_txt, rest]
+			return
+	_prompt_label.text = "[color=#f4f8ff][b]%s[/b][/color]" % _context_prompt
+
+
+func _is_fire_active(st: Dictionary) -> bool:
+	if st.is_empty():
+		return false
+	if st.has("active"):
+		return bool(st["active"])
+	if float(st.get("intensity", 0.0)) > 0.01:
+		return true
+	if st.has("knockdown_pct") or st.has("knockdown"):
+		return true
+	return false
+
+
+func _extract_knockdown_pct(st: Dictionary) -> float:
+	if st.has("knockdown_pct"):
+		return clampf(float(st["knockdown_pct"]), 0.0, 100.0)
+	if st.has("knockdown"):
+		var raw := float(st["knockdown"])
+		return clampf(raw * 100.0 if raw <= 1.0 else raw, 0.0, 100.0)
+	if st.has("intensity"):
+		return clampf((1.0 - float(st["intensity"])) * 100.0, 0.0, 100.0)
+	return 0.0
+
+
+func _vec_to_cardinal(dx: float, dz: float) -> String:
+	var deg := fposmod(rad_to_deg(atan2(dx, -dz)), 360.0)
+	var dirs := ["N", "NE", "E", "SE", "S", "SW", "W", "NW"]
+	return dirs[int(round(deg / 45.0)) % 8]
+
+
+# =============================================================================
+# CUSTOM HIGH-DPI 210x210 ROTATING TACTICAL RADAR RENDERER
+# =============================================================================
+
+func _world_to_radar(wx: float, wz: float, cos_h: float, sin_h: float, px_per_m: float) -> Vector2:
+	# Heading-up transform for Godot Y-yaw (0=North/-Z, +PI/2=West/-X, -PI/2=East/+X):
+	#   right   = (cos_h, -sin_h)
+	#   forward = (-sin_h, -cos_h)
+	#   screen_x =  dot(d, right)   =  dx * cos_h - dz * sin_h
+	#   screen_y = -dot(d, forward) =  dx * sin_h + dz * cos_h
+	var dx := wx - _actor_pos.x
+	var dz := wz - _actor_pos.z
+	return Vector2(
+		(dx * cos_h - dz * sin_h) * px_per_m,
+		(dx * sin_h + dz * cos_h) * px_per_m
+	)
+
+
+func _clip_segment_to_circle(a: Vector2, b: Vector2, r: float) -> PackedVector2Array:
+	var r2 := r * r
+	var a_in := a.length_squared() <= r2
+	var b_in := b.length_squared() <= r2
+	if a_in and b_in:
+		return PackedVector2Array([a, b])
+	var d := b - a
+	var aa := d.length_squared()
+	if aa < 1e-6:
+		return PackedVector2Array()
+	var bb := 2.0 * a.dot(d)
+	var cc := a.length_squared() - r2
+	var disc := bb * bb - 4.0 * aa * cc
+	if disc < 0.0:
+		return PackedVector2Array()
+	var sq := sqrt(disc)
+	var t0 := (-bb - sq) / (2.0 * aa)
+	var t1 := (-bb + sq) / (2.0 * aa)
+	var lo := maxf(0.0, t0)
+	var hi := minf(1.0, t1)
+	if lo >= hi:
+		return PackedVector2Array()
+	return PackedVector2Array([a + d * lo, a + d * hi])
+
+
+func _draw_clipped_polyline(c: Control, center: Vector2, pts: PackedVector2Array, cos_h: float, sin_h: float, px_per_m: float, col: Color, width: float, clip_r: float) -> void:
+	if pts.size() < 2:
+		return
+	var prev := _world_to_radar(pts[0].x, pts[0].y, cos_h, sin_h, px_per_m)
+	for i in range(1, pts.size()):
+		var cur := _world_to_radar(pts[i].x, pts[i].y, cos_h, sin_h, px_per_m)
+		var seg := _clip_segment_to_circle(prev, cur, clip_r)
+		if seg.size() == 2:
+			c.draw_line(center + seg[0], center + seg[1], col, width, true)
+		prev = cur
+
+
+func _draw_radar_canvas(c: Control) -> void:
+	var center := Vector2(RADAR_HALF, RADAR_HALF)
+	var disc_r := RADAR_DISC_R
+	var px_per_m := disc_r / zoom_radius_m
+	var cos_h := cos(_heading_rad)
+	var sin_h := sin(_heading_rad)
+	var font := ThemeDB.fallback_font
+	var query_rect := Rect2(
+		_actor_pos.x - zoom_radius_m - 25.0,
+		_actor_pos.z - zoom_radius_m - 25.0,
+		(zoom_radius_m + 25.0) * 2.0,
+		(zoom_radius_m + 25.0) * 2.0
+	)
+
+	# 1. Deep Tactical Backdrop Disc + Subtle Concentric Range Rings
+	c.draw_circle(center, disc_r + 2.0, Color(0.02, 0.035, 0.06, 0.96))
+	c.draw_circle(center, disc_r, Color(0.045, 0.075, 0.115, 0.96))
+
+	# Subtle emerald park zone tints (Laurelhurst & Mt. Tabor when within range)
+	for pz: Rect2 in PARK_ZONES:
+		if not pz.intersects(query_rect):
+			continue
+		var corners := [
+			Vector2(pz.position.x, pz.position.y),
+			Vector2(pz.end.x, pz.position.y),
+			Vector2(pz.end.x, pz.end.y),
+			Vector2(pz.position.x, pz.end.y),
+		]
+		var poly := PackedVector2Array()
+		for pt: Vector2 in corners:
+			var lp := _world_to_radar(pt.x, pt.y, cos_h, sin_h, px_per_m)
+			if lp.length() > disc_r - 1.0:
+				lp = lp.normalized() * (disc_r - 1.0)
+			poly.append(center + lp)
+		if poly.size() >= 3:
+			c.draw_colored_polygon(poly, Color(0.09, 0.25, 0.16, 0.42))
+
+	# Range rings (1/3 & 2/3 zoom) + subtle crosshairs
+	c.draw_arc(center, disc_r * 0.333, 0.0, TAU, 48, Color(0.45, 0.65, 0.85, 0.12), 1.0, true)
+	c.draw_arc(center, disc_r * 0.666, 0.0, TAU, 64, Color(0.45, 0.65, 0.85, 0.14), 1.0, true)
+	c.draw_line(center + Vector2(-disc_r + 4.0, 0.0), center + Vector2(disc_r - 4.0, 0.0), Color(0.55, 0.72, 0.90, 0.08), 1.0)
+	c.draw_line(center + Vector2(0.0, -disc_r + 4.0), center + Vector2(0.0, disc_r - 4.0), Color(0.55, 0.72, 0.90, 0.08), 1.0)
+
+	# 2. Subtle BOEC Fire Block Outlines
+	for fb: Dictionary in _fire_block_lines:
+		if not (fb["rect"] as Rect2).intersects(query_rect):
+			continue
+		_draw_clipped_polyline(c, center, fb["pts"] as PackedVector2Array, cos_h, sin_h, px_per_m, Color(0.24, 0.42, 0.58, 0.22), 1.0, disc_r - 2.0)
+
+	# 3. Real OSM Street Polylines (tertiary -> secondary arterial -> Chavez Blvd highlighted!)
+	for st: Dictionary in _streets:
+		if not (st["rect"] as Rect2).intersects(query_rect):
+			continue
+		var tier := int(st["tier"])
+		var pts := st["pts"] as PackedVector2Array
+		if tier == 1:
+			_draw_clipped_polyline(c, center, pts, cos_h, sin_h, px_per_m, Color(0.42, 0.50, 0.60, 0.72), 2.3, disc_r - 2.0)
+		elif tier == 2:
+			_draw_clipped_polyline(c, center, pts, cos_h, sin_h, px_per_m, Color(0.02, 0.04, 0.07, 0.80), 6.2, disc_r - 2.0)
+			_draw_clipped_polyline(c, center, pts, cos_h, sin_h, px_per_m, Color(0.70, 0.77, 0.86, 0.92), 4.2, disc_r - 2.0)
+		else:
+			# SE Cesar E. Chavez Blvd — highlighted FMA 09 spine!
+			_draw_clipped_polyline(c, center, pts, cos_h, sin_h, px_per_m, Color(0.16, 0.10, 0.03, 0.90), 7.6, disc_r - 2.0)
+			_draw_clipped_polyline(c, center, pts, cos_h, sin_h, px_per_m, Color(0.96, 0.77, 0.34, 0.96), 5.0, disc_r - 2.0)
+
+	# 4. Active Dispatch Cyan GPS Route Ribbon
+	if not _active_call.is_empty():
+		var raw_path: Array = _active_call.get("path", [])
+		if raw_path.size() >= 2:
+			var rpts := PackedVector2Array()
+			rpts.resize(raw_path.size())
+			for i in range(raw_path.size()):
+				rpts[i] = Vector2(float(raw_path[i][0]), float(raw_path[i][1]))
+			_draw_clipped_polyline(c, center, rpts, cos_h, sin_h, px_per_m, Color(0.10, 0.90, 1.0, 0.28), 6.6, disc_r - 2.0)
+			_draw_clipped_polyline(c, center, rpts, cos_h, sin_h, px_per_m, Color(0.24, 0.95, 1.0, 0.94), 2.8, disc_r - 2.0)
+
+	# 5. Portland Water Bureau Fire Hydrants (glowing cyan/yellow dots + pulsing ring on nearest!)
+	var r2_max := (zoom_radius_m - 3.0) * (zoom_radius_m - 3.0)
+	for i in range(_hydrants_xz.size()):
+		var h := _hydrants_xz[i]
+		var dx := h.x - _actor_pos.x
+		var dz := h.y - _actor_pos.z
+		if dx * dx + dz * dz > r2_max:
+			continue
+		var sp := center + _world_to_radar(h.x, h.y, cos_h, sin_h, px_per_m)
+		if i == _nearest_hyd_idx:
+			# Subtle guide tether line if within 115m for hydrant drill orientation
+			if _nearest_hyd_dist_m < 115.0:
+				c.draw_line(center, sp, Color(0.22, 0.95, 1.0, 0.26), 1.3, true)
+			var p_phase := fmod(_pulse_t * 1.45, 1.0)
+			var ring_r := lerpf(4.5, 14.5, p_phase)
+			var ring_a := (1.0 - p_phase) * 0.85
+			c.draw_arc(sp, ring_r, 0.0, TAU, 24, Color(0.20, 0.96, 1.0, ring_a), 1.8, true)
+			c.draw_circle(sp, 4.6, Color(1.0, 0.92, 0.34, 0.38))
+			c.draw_circle(sp, 3.3, Color(0.18, 0.96, 1.0, 1.0))
+			c.draw_circle(sp, 1.5, Color(1.0, 0.97, 0.65, 1.0))
+		else:
+			c.draw_circle(sp, 3.4, Color(1.0, 0.90, 0.30, 0.26))
+			c.draw_circle(sp, 2.3, Color(0.18, 0.92, 1.0, 0.92))
+
+	# 6. Live AI Traffic Blips
+	for tp: Vector3 in _traffic_positions:
+		var dx := tp.x - _actor_pos.x
+		var dz := tp.z - _actor_pos.z
+		if dx * dx + dz * dz > r2_max:
+			continue
+		var sp := center + _world_to_radar(tp.x, tp.z, cos_h, sin_h, px_per_m)
+		c.draw_circle(sp, 3.0, Color(0.03, 0.04, 0.06, 0.80))
+		c.draw_circle(sp, 2.1, Color(0.95, 0.86, 0.64, 0.88))
+
+	# 7. Portland Fire Station 9 Maltese Cross / Star Icon at (-10, 0)
+	var st9_loc := _world_to_radar(STATION9_POS_XZ.x, STATION9_POS_XZ.y, cos_h, sin_h, px_per_m)
+	if st9_loc.length() <= disc_r - 8.0:
+		var st9_sp := center + st9_loc
+		_draw_station9_maltese_star(c, st9_sp, 8.2)
+		if font:
+			c.draw_string(font, st9_sp + Vector2(8.0, 11.0), "ST9", HORIZONTAL_ALIGNMENT_LEFT, -1, 9, Color(1.0, 0.86, 0.42, 0.96))
+	else:
+		var dir_st9 := st9_loc.normalized()
+		var rim_p := center + dir_st9 * (disc_r - 5.0)
+		c.draw_circle(rim_p, 4.2, Color(0.92, 0.20, 0.16, 0.85))
+		c.draw_circle(rim_p, 2.0, Color(1.0, 0.86, 0.36, 0.95))
+
+	# 8. Engine 9 Red Apparatus Marker
+	var e9_loc := _world_to_radar(_engine9_pos.x, _engine9_pos.z, cos_h, sin_h, px_per_m)
+	if e9_loc.length() <= disc_r - 5.0:
+		var e9_sp := center + e9_loc
+		c.draw_circle(e9_sp, 6.2, Color(0.05, 0.06, 0.08, 0.85))
+		c.draw_circle(e9_sp, 4.8, Color(0.96, 0.16, 0.14, 1.0))
+		# Alternating red/white strobe glint on Engine 9 blip!
+		var strobe_side := 1.0 if sin(_pulse_t * 14.0) >= 0.0 else -1.0
+		c.draw_circle(e9_sp + Vector2(strobe_side * 2.2, -1.2), 1.6, Color(1.0, 0.98, 0.92, 0.95))
+		if font:
+			c.draw_string(font, e9_sp + Vector2(-14.0, -7.0), "E9", HORIZONTAL_ALIGNMENT_LEFT, -1, 9, Color(1.0, 0.56, 0.50, 0.95))
+	else:
+		var e9_rim := center + e9_loc.normalized() * (disc_r - 5.0)
+		c.draw_circle(e9_rim, 4.2, Color(0.98, 0.18, 0.16, 0.92))
+
+	# 9. Active BOEC Fire / MVC Incident Pulsing Beacon (or Rim Arrow + Distance if > 220m!)
+	var inc_xz := _get_incident_world_xz()
+	if inc_xz.x < 1e8:
+		var inc_loc := _world_to_radar(inc_xz.x, inc_xz.y, cos_h, sin_h, px_per_m)
+		var inc_dist_m := Vector2(inc_xz.x - _actor_pos.x, inc_xz.y - _actor_pos.z).length()
+		var pulse_wave := fmod(_pulse_t * 1.9, 1.0)
+		var pulse_glow := 0.65 + 0.35 * sin(_pulse_t * 7.5)
+		if inc_loc.length() <= disc_r - 7.0:
+			var isp := center + inc_loc
+			c.draw_arc(isp, lerpf(6.0, 18.0, pulse_wave), 0.0, TAU, 28, Color(1.0, 0.34, 0.10, (1.0 - pulse_wave) * 0.92), 2.2, true)
+			c.draw_circle(isp, 7.2, Color(1.0, 0.24, 0.08, 0.42 * pulse_glow))
+			c.draw_circle(isp, 4.8, Color(1.0, 0.26, 0.06, 1.0))
+			c.draw_circle(isp, 2.2, Color(1.0, 0.88, 0.35, 1.0))
+		else:
+			# Pinned pulsing orange-red directional arrow at the radar rim + distance label!
+			var dir := inc_loc.normalized()
+			var perp := Vector2(-dir.y, dir.x)
+			var tip := center + dir * (disc_r - 1.5)
+			var base_c := center + dir * (disc_r - 13.5)
+			var tri := PackedVector2Array([tip, base_c + perp * 6.5, base_c - perp * 6.5])
+			var tri_out := PackedVector2Array([tip + dir * 1.4, base_c + perp * 7.8 - dir * 1.0, base_c - perp * 7.8 - dir * 1.0])
+			c.draw_colored_polygon(tri_out, Color(0.05, 0.02, 0.02, 0.90))
+			c.draw_colored_polygon(tri, Color(1.0, lerpf(0.24, 0.48, pulse_glow), 0.08, 1.0))
+			c.draw_arc(tip - dir * 5.0, lerpf(5.0, 13.0, pulse_wave), 0.0, TAU, 20, Color(1.0, 0.36, 0.10, (1.0 - pulse_wave) * 0.85), 1.6, true)
+
+			var dist_s := ("%.1fkm" % (inc_dist_m / 1000.0)) if inc_dist_m >= 1000.0 else ("%dm" % int(round(inc_dist_m)))
+			var lbl_p := center + dir * (disc_r - 27.0)
+			if font:
+				var tw := font.get_string_size(dist_s, HORIZONTAL_ALIGNMENT_LEFT, -1, 10).x
+				var pill := Rect2(lbl_p.x - tw * 0.5 - 4.0, lbl_p.y - 7.0, tw + 8.0, 14.0)
+				c.draw_rect(pill, Color(0.16, 0.04, 0.03, 0.90), true)
+				c.draw_rect(pill, Color(1.0, 0.38, 0.16, 0.80), false, 1.0)
+				c.draw_string(font, Vector2(lbl_p.x - tw * 0.5, lbl_p.y + 3.5), dist_s, HORIZONTAL_ALIGNMENT_LEFT, -1, 10, Color(1.0, 0.90, 0.55, 1.0))
+
+	# 10. Player Forward FOV Wedge + Center Arrow Chevron
+	var fov_pts := PackedVector2Array([center])
+	var half_fov := deg_to_rad(30.0)
+	for k in range(9):
+		var a := -PI * 0.5 - half_fov + (2.0 * half_fov) * (float(k) / 8.0)
+		fov_pts.append(center + Vector2(cos(a), sin(a)) * 32.0)
+	c.draw_colored_polygon(fov_pts, Color(0.75, 0.92, 1.0, 0.11))
+
+	var chev_out := PackedVector2Array([
+		center + Vector2(0.0, -9.0),
+		center + Vector2(7.0, 6.5),
+		center + Vector2(0.0, 3.2),
+		center + Vector2(-7.0, 6.5),
+	])
+	var chev_in := PackedVector2Array([
+		center + Vector2(0.0, -7.2),
+		center + Vector2(5.2, 5.0),
+		center + Vector2(0.0, 2.2),
+		center + Vector2(-5.2, 5.0),
+	])
+	c.draw_colored_polygon(chev_out, Color(0.03, 0.05, 0.08, 0.95))
+	c.draw_colored_polygon(chev_in, Color(0.96, 0.99, 1.0, 1.0))
+
+	# 11. Outer Tactical Bezel Rings + Rotating North Badge
+	c.draw_arc(center, disc_r + 1.0, 0.0, TAU, 96, Color(0.16, 0.22, 0.30, 0.95), 3.0, true)
+	c.draw_arc(center, disc_r + 3.0, 0.0, TAU, 96, Color(0.95, 0.28, 0.22, 0.58), 1.4, true)
+	# Top heading notch
+	c.draw_line(center + Vector2(0.0, -disc_r - 4.0), center + Vector2(0.0, -disc_r + 3.0), Color(1.0, 0.84, 0.34, 0.95), 2.2, true)
+
+	# Rotating N/E/S/W compass pips (North = world (0, -1) -> radar (sin_h, -cos_h))
+	var north_dir := Vector2(sin_h, -cos_h)
+	var compass_dirs := [
+		["N", north_dir, true],
+		["E", Vector2(-north_dir.y, north_dir.x), false],
+		["S", -north_dir, false],
+		["W", Vector2(north_dir.y, -north_dir.x), false],
+	]
+	for cd in compass_dirs:
+		var lbl: String = cd[0]
+		var dv: Vector2 = cd[1]
+		var is_n: bool = cd[2]
+		var pos_r := center + dv * (disc_r + 1.0)
+		if is_n:
+			c.draw_circle(pos_r, 8.2, Color(0.86, 0.16, 0.14, 0.98))
+			c.draw_arc(pos_r, 8.2, 0.0, TAU, 20, Color(1.0, 0.86, 0.38, 0.92), 1.2, true)
+			if font:
+				c.draw_string(font, pos_r + Vector2(-3.8, 3.8), "N", HORIZONTAL_ALIGNMENT_LEFT, -1, 10, Color(1.0, 1.0, 1.0, 1.0))
+		else:
+			c.draw_circle(pos_r, 5.5, Color(0.06, 0.10, 0.15, 0.92))
+			if font:
+				c.draw_string(font, pos_r + Vector2(-3.2, 3.2), lbl, HORIZONTAL_ALIGNMENT_LEFT, -1, 8, Color(0.75, 0.84, 0.94, 0.88))
+
+	# Corner micro-tags: "FMA 09" & zoom scale "220m"
+	if font:
+		c.draw_string(font, Vector2(4.0, 12.0), "FMA 09", HORIZONTAL_ALIGNMENT_LEFT, -1, 9, Color(1.0, 0.45, 0.36, 0.92))
+		c.draw_string(font, Vector2(RADAR_SIZE - 33.0, RADAR_SIZE - 3.0), "%dm" % int(round(zoom_radius_m)), HORIZONTAL_ALIGNMENT_LEFT, -1, 9, Color(0.68, 0.80, 0.92, 0.85))
+
+
+func _draw_station9_maltese_star(c: Control, pos: Vector2, rad: float) -> void:
+	# Crisp dark backing + 8-point Portland Fire red/gold Maltese Cross star
+	c.draw_circle(pos, rad + 1.8, Color(0.04, 0.05, 0.08, 0.92))
+	var pts := PackedVector2Array()
+	for i in range(16):
+		var a := float(i) * TAU / 16.0 - PI * 0.5
+		var rr := rad if (i % 2 == 0) else (rad * 0.46)
+		pts.append(pos + Vector2(cos(a), sin(a)) * rr)
+	c.draw_colored_polygon(pts, Color(0.95, 0.20, 0.16, 1.0))
+	c.draw_circle(pos, rad * 0.34, Color(1.0, 0.84, 0.30, 1.0))
+
+
+func _get_incident_world_xz() -> Vector2:
+	if not _active_call.is_empty():
+		if _active_call.has("x") and _active_call.has("z"):
+			return Vector2(float(_active_call["x"]), float(_active_call["z"]))
+		if _active_call.has("pos") and _active_call["pos"] is Vector3:
+			var p: Vector3 = _active_call["pos"]
+			return Vector2(p.x, p.z)
+	if _is_fire_active(_fire_status):
+		if _fire_status.has("pos") and _fire_status["pos"] is Vector3:
+			var fp: Vector3 = _fire_status["pos"]
+			return Vector2(fp.x, fp.z)
+		if _fire_status.has("x") and _fire_status.has("z"):
+			return Vector2(float(_fire_status["x"]), float(_fire_status["z"]))
+	return Vector2(1e9, 1e9)
+
+
+func _draw_tool_icon(c: Control) -> void:
+	var nm := _equipped_tool_name.to_lower()
+	var s := c.size
+	var mid := s * 0.5
+	if "pike" in nm or "hook" in nm:
+		# 6-ft Fiberglass Pike Pole (yellow shaft + steel pike hook!)
+		c.draw_line(Vector2(5, s.y - 5), Vector2(s.x - 7, 7), Color(1.0, 0.82, 0.22), 3.0, true)
+		c.draw_line(Vector2(s.x - 9, 9), Vector2(s.x - 4, 4), Color(0.88, 0.92, 0.98), 2.8, true)
+		c.draw_line(Vector2(s.x - 8, 8), Vector2(s.x - 4, 13), Color(0.88, 0.92, 0.98), 2.5, true)
+	elif "hose" in nm or "nozzle" in nm or "line" in nm:
+		# 1.75" Attack Hose + Brass Fog Nozzle
+		c.draw_arc(Vector2(11, 19), 7.0, 0.2, PI * 1.45, 20, Color(0.96, 0.28, 0.22), 3.2, true)
+		c.draw_line(Vector2(14, 13), Vector2(24, 9), Color(0.98, 0.80, 0.26), 4.0, true)
+		c.draw_line(Vector2(24, 9), Vector2(28, 7), Color(0.32, 0.92, 1.0, 0.9), 2.2, true)
+		c.draw_line(Vector2(24, 9), Vector2(28, 12), Color(0.32, 0.92, 1.0, 0.7), 1.8, true)
+	elif "axe" in nm or "hal" in nm or "iron" in nm:
+		# Fire Axe / Halligan Irons
+		c.draw_line(Vector2(6, s.y - 5), Vector2(s.x - 8, 8), Color(0.92, 0.72, 0.36), 3.0, true)
+		var head := PackedVector2Array([Vector2(16, 6), Vector2(26, 4), Vector2(25, 14), Vector2(18, 12)])
+		c.draw_colored_polygon(head, Color(0.94, 0.22, 0.18))
+		c.draw_line(Vector2(25, 4), Vector2(25, 14), Color(0.92, 0.96, 1.0), 1.8, true)
+	elif "tic" in nm or "thermal" in nm or "cam" in nm:
+		# Thermal Imaging Camera
+		c.draw_rect(Rect2(5, 8, 20, 14), Color(0.96, 0.72, 0.14), true)
+		c.draw_rect(Rect2(8, 10, 14, 10), Color(0.14, 0.85, 0.95), true)
+		c.draw_circle(Vector2(15, 15), 3.2, Color(1.0, 0.34, 0.12))
+	elif "extinguish" in nm:
+		# Fire Extinguisher
+		c.draw_rect(Rect2(10, 9, 10, 17), Color(0.95, 0.18, 0.16), true)
+		c.draw_line(Vector2(15, 9), Vector2(15, 5), Color(0.85, 0.90, 0.95), 2.5, true)
+		c.draw_line(Vector2(15, 7), Vector2(24, 11), Color(0.15, 0.18, 0.22), 2.6, true)
+	elif "wrench" in nm or "hydrant" in nm:
+		# Hydrant Spanner Wrench
+		c.draw_line(Vector2(7, 23), Vector2(22, 8), Color(0.84, 0.90, 0.96), 3.4, true)
+		c.draw_arc(Vector2(22, 8), 4.5, -0.6, PI * 1.15, 14, Color(0.32, 0.94, 1.0), 2.4, true)
+	else:
+		# Default PF&R Maltese emblem
+		_draw_station9_maltese_star(c, mid, 10.5)

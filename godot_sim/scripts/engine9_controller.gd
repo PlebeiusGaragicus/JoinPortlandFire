@@ -10,6 +10,13 @@ extends CharacterBody3D
 ##   - ZERO-CLIPPING PHYSICS: Collides cleanly with Layer 2 solid buildings only, conforms smoothly to
 ##     USGS 3DEP DEM terrain & Station 9 apron, NEVER gets trapped in ground/curbs/vehicles, PLUS R = Instant Reset!
 
+## Emitted for every crash-level hit on another vehicle. See VehicleCrashPhysics.crash_occurred for the keys.
+signal vehicle_impact(info: Dictionary)
+
+const MASS_KG := 20000.0
+const HULL_HALF_LEN := 4.55
+const HULL_HALF_WID := 1.22
+
 var world_data: WorldData
 var weather_ctrl: WeatherLightingController
 var siren_audio: SirenAudioSynthesizer
@@ -80,6 +87,13 @@ var cab_dome_light: OmniLight3D
 
 var _body_pitch: float = 0.0
 var _body_roll: float = 0.0
+
+# Collision response, driven by VehicleCrashPhysics. All zero in normal driving.
+var crash_physics: VehicleCrashPhysics
+var _impact_lateral: float = 0.0      # m/s, + = right
+var _impact_yaw_vel: float = 0.0      # rad/s
+var _jolt: Vector2 = Vector2.ZERO     # suspension pitch & roll, rad
+var _jolt_vel: Vector2 = Vector2.ZERO
 
 
 func _ready() -> void:
@@ -477,10 +491,61 @@ func reset_to_clear_road() -> void:
 	speed_mps = 0.0
 	steer_angle = 0.0
 	_air_brake_armed = false
+	clear_impact_state()
 	var gx := world_data.chavez_x + 2.2 if world_data else -33.8
 	var gy := world_data.sample_height(gx, -4.55) if world_data else 48.68
 	global_position = Vector3(gx, gy + 0.04, -4.55)
 	rotation = Vector3(0.0, 0.0, 0.0)
+
+
+func clear_impact_state() -> void:
+	_impact_lateral = 0.0
+	_impact_yaw_vel = 0.0
+	_jolt = Vector2.ZERO
+	_jolt_vel = Vector2.ZERO
+
+
+func get_planar_velocity() -> Vector3:
+	var b := global_transform.basis
+	var v := -b.z * speed_mps + b.x * _impact_lateral
+	return Vector3(v.x, 0.0, v.z)
+
+
+func apply_crash_impulse(delta_v: Vector3, delta_yaw_vel: float, severity: float) -> void:
+	## Momentum the rig gains (or loses) in a collision: world delta-v in m/s and yaw rate in rad/s.
+	var b := global_transform.basis
+	var along := delta_v.dot(-b.z)
+	var side := delta_v.dot(b.x)
+	speed_mps = clampf(speed_mps + along, -max_speed_mps, max_speed_mps)
+	_impact_lateral = clampf(_impact_lateral + side, -6.0, 6.0)
+	_impact_yaw_vel = clampf(_impact_yaw_vel + delta_yaw_vel, -0.9, 0.9)
+	# Nose dives when shoved back; body leans away from a side hit.
+	_jolt_vel.x = clampf(_jolt_vel.x + along * 0.16 + signf(along) * severity * 0.10, -0.55, 0.55)
+	_jolt_vel.y = clampf(_jolt_vel.y + side * 0.20, -0.55, 0.55)
+
+
+func _report_vehicle_impacts(pre_velocity: Vector3) -> bool:
+	## Hand contacts with AI vehicles to the crash solver. True = it applied the momentum exchange itself, so the
+	## generic "scrub to actual speed" wall response below must not also dead-stop the rig.
+	if crash_physics == null:
+		return false
+	var handled := false
+	for i in range(get_slide_collision_count()):
+		var c := get_slide_collision(i)
+		var hit := c.get_collider() as AnimatableBody3D
+		if hit == null:
+			return false    # also against a wall, pole or parked vehicle
+		if crash_physics.report_engine9_impact(hit, c.get_position(), -c.get_normal(), pre_velocity):
+			handled = true
+	return handled
+
+
+func _update_impact_response(delta: float) -> void:
+	_impact_lateral = move_toward(_impact_lateral, 0.0, 7.5 * delta)
+	_impact_yaw_vel = move_toward(_impact_yaw_vel, 0.0, 1.8 * delta)
+	# ~1.8 Hz leaf-spring rebound
+	_jolt_vel += (-_jolt * 128.0 - _jolt_vel * 7.0) * delta
+	_jolt += _jolt_vel * delta
 
 
 func handle_mouse_look(rel: Vector2) -> void:
@@ -653,14 +718,18 @@ func _physics_process(delta: float) -> void:
 	if absf(speed_mps) > 0.05 and absf(steer_angle) > 0.001:
 		yaw_rate = (speed_mps / wheelbase) * tan(steer_angle)
 		rotation.y += yaw_rate * delta
+	rotation.y += _impact_yaw_vel * delta
 
 	var fwd := -global_transform.basis.z
 	fwd.y = 0.0
 	fwd = fwd.normalized()
 	velocity = Vector3(fwd.x * speed_mps, 0.0, fwd.z * speed_mps)
+	velocity += Vector3(-fwd.z, 0.0, fwd.x) * _impact_lateral
+	var pre_velocity := velocity
 	move_and_slide()
+	_update_impact_response(delta)
 
-	if get_slide_collision_count() > 0:
+	if get_slide_collision_count() > 0 and not _report_vehicle_impacts(pre_velocity):
 		var prev_abs := absf(speed_mps)
 		var flat_actual := Vector2(get_real_velocity().x, get_real_velocity().z).length()
 		speed_mps = signf(speed_mps) * minf(absf(speed_mps), flat_actual + 0.4)
@@ -689,7 +758,7 @@ func _physics_process(delta: float) -> void:
 		var dyn_roll := clampf(-yaw_rate * speed_mps * 0.0042, -0.052, 0.052)
 		_body_pitch = lerpf(_body_pitch, terrain_pitch + dyn_pitch, delta * 8.0)
 		_body_roll = lerpf(_body_roll, dyn_roll, delta * 7.0)
-		visual_pivot.rotation = Vector3(_body_pitch, 0.0, _body_roll)
+		visual_pivot.rotation = Vector3(_body_pitch + _jolt.x, 0.0, _body_roll + _jolt.y)
 
 	if steering_wheel_node:
 		steering_wheel_node.rotation.z = steer_angle * 4.5

@@ -1,0 +1,876 @@
+class_name FirefighterCharacterAAA
+extends Node3D
+## V10 AAA PROCEDURAL FIREFIGHTER RIG - drives hero_firefighter_pfr.glb (scripts/build_v10_hero_firefighter.py)
+##
+##   - No baked clips: every pose is solved per frame from a handful of spring-damped weights.
+##   - Legs: two-bone IK on planted feet (stance foot travels at exactly ground speed), heel strike, toe-off & slope probes.
+##   - Arms: counter-swing FK that cross-fades into two-bone IK, so BOTH gloves stay on the tool through every swing.
+##   - Faces -Z, feet on Y = 0. All positions below are metres in this node's local space.
+##
+## Usage:
+##   var ff := FirefighterCharacterAAA.new(); add_child(ff)
+##   ff.attach_tool_visual("fire_axe", axe_node)     # null = use the built-in visual for that tool
+##   ff.update_animation(delta, vel_local, grounded, crouching, god_mode, superman_frac, look_pitch, "fire_axe", aiming)
+##   ff.trigger_tool_action("fire_axe")              # -> tool_hit_apex("fire_axe") at the moment of impact
+##
+## Tool visual convention: long axis +Y, butt at the bottom, working end up, blade on -X (as the pfr_*.glb tools are built).
+## Visuals authored along -Z or +X are detected from their bounds and stood up automatically.
+
+signal tool_hit_apex(tool_id: String)
+signal tool_action_finished(tool_id: String)
+signal footstep(is_left: bool, intensity: float)
+
+const GLB_PATH := "res://assets_v4/hero_firefighter_pfr.glb"
+const CARRY_PROP := "carry_prop"
+const HOSELINE := "hoseline"
+
+## Rest joints (parent, position in character space) - only used to build the fallback mannequin.
+const REST := {
+	"Pelvis": ["Root", Vector3(0, 0.94, 0)], "Spine": ["Pelvis", Vector3(0, 1.06, 0)], "Chest": ["Spine", Vector3(0, 1.23, 0)],
+	"SCBA_Pack": ["Chest", Vector3(0, 1.26, 0.15)], "Neck": ["Chest", Vector3(0, 1.49, 0.012)], "Head": ["Neck", Vector3(0, 1.572, 0.004)],
+	"Helmet": ["Head", Vector3(0, 1.742, 0.002)],
+	"HipR": ["Pelvis", Vector3(0.10, 0.90, 0)], "ThighR": ["HipR", Vector3(0.10, 0.90, 0)], "KneeR": ["ThighR", Vector3(0.104, 0.495, -0.004)],
+	"ShinR": ["KneeR", Vector3(0.104, 0.495, -0.004)], "AnkleR": ["ShinR", Vector3(0.108, 0.11, 0.004)], "BootR": ["AnkleR", Vector3(0.108, 0.11, 0.004)],
+	"ShoulderR": ["Chest", Vector3(0.212, 1.412, 0.006)], "UpperArmR": ["ShoulderR", Vector3(0.212, 1.412, 0.006)],
+	"ElbowR": ["UpperArmR", Vector3(0.232, 1.14, 0.006)], "ForearmR": ["ElbowR", Vector3(0.232, 1.14, 0.006)],
+	"HandR": ["ForearmR", Vector3(0.234, 0.872, -0.002)], "ToolSocketR": ["HandR", Vector3(0.210, 0.786, -0.004)],
+}
+
+## Two-handed holds. p = right grip relative to the chest joint, dir = toward the tool's business end,
+## gr / gl = right / left grip distance from the butt (fraction of tool length), torso = pitch/yaw/roll in degrees.
+const HOLDS := {
+	"fire_axe": {
+		"carry": {"p": Vector3(0.20, -0.21, -0.25), "dir": Vector3(-0.60, 0.70, -0.38), "gr": 0.24, "gl": 0.64, "torso": Vector3.ZERO},
+		"ready": {"p": Vector3(0.25, 0.06, -0.24), "dir": Vector3(0.16, 0.92, 0.34), "gr": 0.52, "gl": 0.15, "torso": Vector3(-3, -16, 0)},
+	},
+	"halligan": {
+		"carry": {"p": Vector3(0.20, -0.21, -0.25), "dir": Vector3(-0.60, 0.70, -0.38), "gr": 0.20, "gl": 0.66, "torso": Vector3.ZERO},
+		"ready": {"p": Vector3(0.23, -0.10, -0.16), "dir": Vector3(-0.28, 0.16, -0.95), "gr": 0.18, "gl": 0.56, "torso": Vector3(-6, -14, 0)},
+	},
+	"pike_pole": {
+		"carry": {"p": Vector3(0.23, -0.22, -0.25), "dir": Vector3(-0.34, 0.90, -0.27), "gr": 0.34, "gl": 0.55, "torso": Vector3.ZERO},
+		"ready": {"p": Vector3(0.15, -0.06, -0.30), "dir": Vector3(-0.04, 0.98, -0.18), "gr": 0.26, "gl": 0.44, "torso": Vector3(2, -8, 0)},
+	},
+	"hoseline": {
+		"carry": {"p": Vector3(0.20, -0.25, -0.17), "dir": Vector3(-0.16, -0.10, -0.98), "gr": 0.22, "gl": 0.80, "torso": Vector3(-3, -8, 0)},
+		"ready": {"p": Vector3(0.20, -0.20, -0.16), "dir": Vector3(-0.10, 0.0, -1.0), "gr": 0.22, "gl": 0.80, "torso": Vector3(-13, -20, 0)},
+	},
+}
+
+## Action clips. Each key: [time, right grip, dir, gr, gl, torso deg, pelvis drop, lunge, ease]. "apex" fires tool_hit_apex.
+## ease: 0 smooth in/out, 1 accelerate into the key (strikes), 2 decelerate into it.
+const ACTIONS := {
+	"pike_pole": {"length": 1.50, "apex": 0.70, "keys": [
+		[0.30, Vector3(0.12, -0.02, -0.31), Vector3(-0.02, 1.0, -0.10), 0.26, 0.42, Vector3(3, -6, 0), 0.06, 0.00, 0],
+		[0.52, Vector3(0.11, 0.24, -0.29), Vector3(-0.01, 1.0, -0.06), 0.26, 0.41, Vector3(9, 2, 0), -0.03, -0.03, 1],
+		[0.68, Vector3(0.11, 0.22, -0.28), Vector3(-0.01, 1.0, -0.03), 0.26, 0.41, Vector3(8, 2, 0), -0.02, -0.02, 0],
+		[0.90, Vector3(0.13, -0.24, -0.27), Vector3(0.00, 1.0, -0.14), 0.26, 0.42, Vector3(-20, -8, 0), 0.17, 0.05, 1],
+		[1.04, Vector3(0.13, -0.19, -0.28), Vector3(-0.03, 1.0, -0.14), 0.26, 0.42, Vector3(-16, -6, 0), 0.14, 0.04, 0]]},
+	"fire_axe": {"length": 1.02, "apex": 0.52, "keys": [
+		[0.32, Vector3(0.27, 0.21, -0.10), Vector3(0.34, 0.66, 0.66), 0.56, 0.13, Vector3(6, -36, -5), 0.02, 0.05, 2],
+		[0.45, Vector3(0.20, 0.26, -0.39), Vector3(0.14, 0.86, -0.48), 0.42, 0.13, Vector3(-4, -4, 0), 0.05, -0.05, 1],
+		[0.53, Vector3(0.05, -0.02, -0.46), Vector3(-0.18, -0.02, -0.98), 0.33, 0.12, Vector3(-19, 20, 5), 0.11, -0.11, 1],
+		[0.66, Vector3(-0.05, -0.26, -0.36), Vector3(-0.38, -0.62, -0.68), 0.31, 0.12, Vector3(-27, 30, 7), 0.15, -0.12, 2]]},
+	"halligan": {"length": 1.30, "apex": 0.45, "keys": [
+		[0.28, Vector3(0.25, -0.08, -0.02), Vector3(-0.24, 0.08, -0.97), 0.18, 0.56, Vector3(-2, -30, 0), 0.06, 0.08, 2],
+		[0.45, Vector3(0.15, -0.05, -0.29), Vector3(-0.14, 0.05, -0.99), 0.18, 0.50, Vector3(-16, 12, 0), 0.11, -0.17, 1],
+		[0.60, Vector3(0.15, -0.05, -0.28), Vector3(-0.16, 0.05, -0.99), 0.18, 0.50, Vector3(-15, 10, 0), 0.11, -0.16, 0],
+		[0.84, Vector3(0.28, 0.04, -0.20), Vector3(-0.52, -0.20, -0.83), 0.18, 0.52, Vector3(-9, -20, -7), 0.13, -0.10, 1],
+		[0.98, Vector3(0.28, 0.03, -0.20), Vector3(-0.50, -0.18, -0.84), 0.18, 0.52, Vector3(-9, -18, -6), 0.12, -0.09, 0]]},
+	"carry_prop": {"length": 0.62, "apex": 0.24, "keys": [   # Two-handed chest throw
+		[0.13, Vector3(0.0, 0.02, 0.10), Vector3.UP, 0.0, 0.0, Vector3(6, 0, 0), 0.06, 0.05, 2],
+		[0.25, Vector3(0.0, 0.20, -0.22), Vector3.UP, 0.0, 0.0, Vector3(-16, 0, 0), 0.02, -0.12, 1],
+		[0.36, Vector3(0.0, 0.16, -0.20), Vector3.UP, 0.0, 0.0, Vector3(-14, 0, 0), 0.03, -0.10, 2]]},
+}
+## Tools that share another tool's holds and clips. Anything else unknown is carried one-handed at the side.
+const SAME_AS := {"flathead_axe": "fire_axe"}
+const SIDE_CARRY := Vector3(0.285, -0.50, -0.05)
+const TOOL_LENGTHS := {"fire_axe": 0.90, "halligan": 0.76, "pike_pole": 1.83, "hoseline": 0.42}
+const TOOL_GLBS := {"fire_axe": "res://assets_v4/pfr_fire_axe.glb", "halligan": "res://assets_v4/pfr_halligan_bar.glb", "pike_pole": "res://assets_v4/pfr_pike_pole.glb",
+	"flathead_axe": "res://assets_v4/pfr_fire_axe_flathead.glb", "extinguisher": "res://assets_v4/fire_extinguisher.glb", "traffic_cone": "res://assets_v4/traffic_cone_orange.glb"}
+
+# --- Public joint nodes -----------------------------------------------------------------------------------------------
+var joints: Dictionary = {}          ## name -> Node3D for every node in the rig
+var Pelvis: Node3D
+var Spine: Node3D
+var Chest: Node3D
+var Neck: Node3D
+var Head: Node3D
+var Helmet: Node3D
+var SCBA_Pack: Node3D
+var ShoulderL: Node3D
+var ShoulderR: Node3D
+var ElbowL: Node3D
+var ElbowR: Node3D
+var HandL: Node3D
+var HandR: Node3D
+var ToolSocketL: Node3D
+var ToolSocketR: Node3D
+var HipL: Node3D
+var HipR: Node3D
+var KneeL: Node3D
+var KneeR: Node3D
+var AnkleL: Node3D
+var AnkleR: Node3D
+
+# --- Public state -----------------------------------------------------------------------------------------------------
+var using_fallback: bool = false     ## true when the GLB could not be loaded
+var head_yaw: float = 0.0            ## camera yaw relative to the body, for head tracking
+var is_spraying: bool = false        ## adds nozzle reaction to the hoseline stance
+var foot_ground_mask: int = 1 | 2    ## physics layers probed for slope / stair footing (0 disables)
+var foot_ground_exclude: Array[RID] = []
+var attached_tool_id: String = ""
+
+# --- Solver state -----------------------------------------------------------------------------------------------------
+var _rest: Dictionary = {}
+var _model: Node3D
+var _tool_mount: Node3D
+var _tool_node: Node3D
+var _tool_len: float = 1.0
+var _tool_flip: bool = false
+var _one_hand: bool = false
+var _side_grip: float = 0.5                           # one-handed tools: grip height above the tool's base
+var _led_mat: StandardMaterial3D
+var _t: float = 0.0
+var _phase: float = 0.0
+var _vel: Vector3 = Vector3.ZERO
+var _prev_yaw: float = INF
+var _yaw_rate: float = 0.0
+var _was_grounded: bool = true
+var _fall_speed: float = 0.0
+var _land := Spring.new()
+var _move_w := Spring.new()
+var _crouch_w := Spring.new()
+var _fly_w := Spring.new()
+var _super_w := Spring.new()
+var _air_w := Spring.new()
+var _arm_w := Spring.new()
+var _stance_w := Spring.new()
+var _foot_off: PackedFloat32Array = [0.0, 0.0]
+var _step_armed: Array[bool] = [true, true]
+var _pose: Dictionary = _blank_pose()
+var _pose_from: Dictionary = _blank_pose()
+var _action: String = ""
+var _action_t: float = 0.0
+var _apex_done: bool = false
+var _carry_half: Vector3 = Vector3(0.18, 0.18, 0.18)
+var _fp_view: bool = false
+var _fp_w: float = 0.0
+var _tool_xf: Transform3D = Transform3D.IDENTITY      # butt-origin tool frame, character space
+var _frame: Transform3D = Transform3D.IDENTITY        # chest-anchored frame the arm targets live in
+
+
+class Spring:
+	## Critically damped, frame-rate independent.
+	var x: float = 0.0
+	var v: float = 0.0
+	func to(target: float, omega: float, dt: float) -> float:
+		var e := exp(-omega * dt)
+		var d := x - target
+		var k := (v + omega * d) * dt
+		v = (v - omega * k) * e
+		x = target + (d + k) * e
+		return x
+
+
+func _init() -> void:
+	name = "FirefighterCharacterAAA"
+
+
+func _ready() -> void:
+	if _model == null:
+		_load_model()
+
+
+# =============================================================================
+# RIG LOADING
+# =============================================================================
+
+func _load_model() -> void:
+	if ResourceLoader.exists(GLB_PATH):
+		var ps := load(GLB_PATH) as PackedScene
+		if ps:
+			_model = ps.instantiate() as Node3D
+	if _model == null and FileAccess.file_exists(GLB_PATH):      # Present on disk but not imported yet
+		var doc := GLTFDocument.new()
+		var st := GLTFState.new()
+		if doc.append_from_file(GLB_PATH, st) == OK:
+			_model = doc.generate_scene(st) as Node3D
+	if _model and _model.find_child("ToolSocketR", true, false) == null:
+		_model.free()
+		_model = null
+	if _model == null:
+		push_warning("FirefighterCharacterAAA: %s unavailable, using the fallback mannequin" % GLB_PATH)
+		using_fallback = true
+		_model = _build_fallback()
+	add_child(_model)
+
+	for n in _model.find_children("*", "Node3D", true, false):
+		joints[String(n.name)] = n
+		_rest[String(n.name)] = (n as Node3D).position
+	Pelvis = joints["Pelvis"]; Spine = joints["Spine"]; Chest = joints["Chest"]
+	Neck = joints["Neck"]; Head = joints["Head"]; Helmet = joints["Helmet"]; SCBA_Pack = joints["SCBA_Pack"]
+	ShoulderL = joints["ShoulderL"]; ShoulderR = joints["ShoulderR"]; ElbowL = joints["ElbowL"]; ElbowR = joints["ElbowR"]
+	HandL = joints["HandL"]; HandR = joints["HandR"]; ToolSocketL = joints["ToolSocketL"]; ToolSocketR = joints["ToolSocketR"]
+	HipL = joints["HipL"]; HipR = joints["HipR"]; KneeL = joints["KneeL"]; KneeR = joints["KneeR"]
+	AnkleL = joints["AnkleL"]; AnkleR = joints["AnkleR"]
+
+	_tool_mount = Node3D.new()
+	_tool_mount.name = "ToolMount"
+	ToolSocketR.add_child(_tool_mount)
+	var led := joints.get("PASS_LED") as MeshInstance3D
+	if led and led.mesh:
+		var m := led.mesh.surface_get_material(0) as StandardMaterial3D
+		if m:
+			_led_mat = m.duplicate() as StandardMaterial3D
+			led.set_surface_override_material(0, _led_mat)
+	_move_w.x = 0.0
+
+
+func _build_fallback() -> Node3D:
+	var root := Node3D.new()
+	root.name = "Root"
+	var made := {"Root": root}
+	var pos := {"Root": Vector3.ZERO}
+	var coat := StandardMaterial3D.new()
+	coat.albedo_color = Color(0.62, 0.47, 0.27)
+	coat.roughness = 0.9
+	var dark := StandardMaterial3D.new()
+	dark.albedo_color = Color(0.05, 0.05, 0.055)
+	for key: String in REST:
+		for side: String in (["R", "L"] if key.ends_with("R") else [""]):
+			var nm := key.trim_suffix("R") + side if side != "" else key
+			var par: String = REST[key][0]
+			if side != "" and par.ends_with("R"):
+				par = par.trim_suffix("R") + side
+			var p: Vector3 = REST[key][1]
+			if side == "L":
+				p.x = -p.x
+			var n := Node3D.new()
+			n.name = nm
+			made[par].add_child(n)
+			n.position = p - pos[par]
+			made[nm] = n
+			pos[nm] = p
+	for s in ["L", "R"]:
+		_fallback_limb(made["Thigh" + s], made["Knee" + s].position, 0.095, coat)
+		_fallback_limb(made["Shin" + s], made["Ankle" + s].position, 0.085, coat)
+		_fallback_limb(made["UpperArm" + s], made["Elbow" + s].position, 0.07, coat)
+		_fallback_limb(made["Forearm" + s], made["Hand" + s].position, 0.06, coat)
+		_fallback_limb(made["Hand" + s], Vector3(0, -0.09, 0), 0.045, dark)
+		_fallback_limb(made["Boot" + s], Vector3(0, -0.055, -0.12), 0.055, dark)
+		made["ToolSocket" + s].rotation.x = -PI * 0.5
+	_fallback_limb(made["Pelvis"], Vector3(0, 0.12, 0), 0.17, coat)
+	_fallback_limb(made["Spine"], Vector3(0, 0.17, 0), 0.17, coat)
+	_fallback_limb(made["Chest"], Vector3(0, 0.20, 0), 0.19, coat)
+	_fallback_limb(made["Head"], Vector3(0, 0.12, 0), 0.095, coat)
+	_fallback_limb(made["Helmet"], Vector3(0, 0.02, 0), 0.125, dark)
+	_fallback_limb(made["SCBA_Pack"], Vector3(0, 0.05, 0.10), 0.085, dark)
+	return root
+
+
+func _fallback_limb(parent: Node3D, to: Vector3, r: float, mat: Material) -> void:
+	var mi := MeshInstance3D.new()
+	var cap := CapsuleMesh.new()
+	cap.radius = r
+	cap.height = to.length() + r * 2.0
+	mi.mesh = cap
+	mi.material_override = mat
+	mi.position = to * 0.5
+	mi.basis = Basis(Quaternion(Vector3.UP, to.normalized()) if absf(to.normalized().y + 1.0) > 0.001 else Quaternion(Vector3.RIGHT, PI))
+	parent.add_child(mi)
+
+
+# =============================================================================
+# TOOL API
+# =============================================================================
+
+## Put a tool in the firefighter's hands. Pass null to use the built-in visual for known tool ids.
+## Any previous visual is freed; call clear_tool_visual() first if you want to keep it.
+func attach_tool_visual(tool_id: String, node: Node3D) -> void:
+	if _model == null:
+		_load_model()
+	var old := clear_tool_visual()
+	if old and old != node:
+		old.queue_free()
+	attached_tool_id = tool_id
+	if node == null:
+		node = _default_visual(tool_id)
+	_tool_len = TOOL_LENGTHS.get(_base(tool_id), 0.9)
+	_one_hand = not HOLDS.has(_base(tool_id))
+	if node == null:
+		return
+	if node.get_parent():
+		node.get_parent().remove_child(node)
+	_tool_node = node
+	var align := Node3D.new()
+	align.name = "ToolAlign"
+	_tool_mount.add_child(align)
+	align.add_child(node)
+	node.transform = Transform3D.IDENTITY
+	var box := _visual_bounds(node, Transform3D.IDENTITY)
+	var s := box.size
+	var roll := -PI * 0.5                                        # +Y-authored nozzles carry their pistol grip on +Z
+	if not _one_hand and s.y < maxf(s.x, s.z):                   # Stand -Z or +X authored tools up along +Y
+		align.basis = Basis(Vector3.RIGHT, PI * 0.5) if s.z >= s.x else Basis(Vector3.BACK, PI * 0.5)
+		roll = PI * 0.5 if s.z >= s.x else PI                     # Others were modelled level, +Y up
+		box = align.transform * box
+	align.position.y = -box.position.y
+	if box.size.y > 0.05:
+		_tool_len = box.size.y
+	if tool_id == HOSELINE:                                      # Pistol grip hangs below the barrel
+		align.transform = Transform3D(Basis(Vector3.UP, roll), Vector3.ZERO) * align.transform
+	# Nodes whose origin is already on the grip keep it; otherwise hold near the top
+	_side_grip = -box.position.y if box.position.y < -0.02 else box.size.y * 0.88
+	_tool_flip = tool_id == "halligan"                           # Fork (the butt end of the GLB) leads
+
+
+## Detach and return the current tool visual (null if none). The caller owns the returned node.
+func clear_tool_visual() -> Node3D:
+	var node := _tool_node
+	_tool_node = null
+	attached_tool_id = ""
+	if is_instance_valid(node) and node.get_parent():
+		node.get_parent().remove_child(node)
+	if _tool_mount:
+		for c in _tool_mount.get_children():
+			_tool_mount.remove_child(c)
+			c.queue_free()
+	return node if is_instance_valid(node) else null
+
+
+## Start a tool action. Returns false for unknown tools or while another action is playing.
+func trigger_tool_action(tool_id: String) -> bool:
+	if _action != "" or not ACTIONS.has(_base(tool_id)):
+		return false
+	_action = tool_id
+	_action_t = 0.0
+	_apex_done = false
+	_pose_from = _pose.duplicate()
+	return true
+
+
+static func _base(tool_id: String) -> String:
+	return SAME_AS.get(tool_id, tool_id)
+
+
+func is_tool_action_active() -> bool:
+	return _action != ""
+
+
+func cancel_tool_action() -> void:
+	_action = ""
+
+
+## Half extents of the object being cradled, so the gloves land on its sides.
+func set_carry_extents(half: Vector3) -> void:
+	_carry_half = Vector3(clampf(half.x, 0.06, 0.34), clampf(half.y, 0.05, 0.6), clampf(half.z, 0.05, 0.45))
+
+
+## Global transform for the centre of a carried object, cradled in front of the chest.
+func get_carry_transform() -> Transform3D:
+	var p: Vector3 = _pose["p"] if _action == CARRY_PROP else Vector3.ZERO
+	return global_transform * _frame * Transform3D(Basis.IDENTITY, Vector3(0, -0.09, -(0.235 + _carry_half.z)) + p)
+
+
+## Global position of the tool's working end (nozzle tip, axe head, pike point).
+func get_tool_tip() -> Vector3:
+	return global_transform * (_tool_xf * Vector3(0, _tool_len, 0))
+
+
+## Global position of the tool's butt (hose coupling for the hoseline).
+func get_tool_butt() -> Vector3:
+	return global_transform * _tool_xf.origin
+
+
+## Global unit direction from the butt to the working end.
+func get_tool_direction() -> Vector3:
+	return (global_transform.basis * _tool_xf.basis.y).normalized()
+
+
+## First-person body: hides head, pack and torso shell so only arms, legs and the tool are seen.
+func set_first_person_view(enabled: bool) -> void:
+	if enabled == _fp_view or _model == null:
+		return
+	_fp_view = enabled
+	Neck.visible = not enabled
+	SCBA_Pack.visible = not enabled
+	for n in [Chest, Spine]:
+		if n is MeshInstance3D:
+			(n as MeshInstance3D).layers = 0 if enabled else 1
+
+
+func _visual_bounds(node: Node3D, xf: Transform3D) -> AABB:
+	var out := AABB()
+	var got := false
+	var here := xf * node.transform
+	if node is MeshInstance3D and (node as MeshInstance3D).mesh:
+		out = here * (node as MeshInstance3D).mesh.get_aabb()
+		got = true
+	for c in node.get_children():
+		if c is Node3D:
+			var b := _visual_bounds(c as Node3D, here)
+			if b.size != Vector3.ZERO:
+				out = out.merge(b) if got else b
+				got = true
+	return out
+
+
+func _default_visual(tool_id: String) -> Node3D:
+	if TOOL_GLBS.has(tool_id) and ResourceLoader.exists(TOOL_GLBS[tool_id]):
+		var ps := load(TOOL_GLBS[tool_id]) as PackedScene
+		if ps:
+			var n := ps.instantiate() as Node3D
+			if tool_id == "pike_pole":                           # The station GLB is an 8-footer; carry a 6-ft pole
+				var cut := Node3D.new()
+				n.scale.y = TOOL_LENGTHS[tool_id] / maxf(_visual_bounds(n, Transform3D.IDENTITY).size.y, 0.5)
+				cut.add_child(n)
+				return cut
+			return n
+	if tool_id == HOSELINE:
+		return _build_nozzle()
+	return null
+
+
+func _build_nozzle() -> Node3D:
+	## 1-3/4 in. combination fog nozzle with a pistol grip, bale and a stub of charged attack line. Flow is +Y.
+	var root := Node3D.new()
+	root.name = "Hose_Nozzle"
+	var black := StandardMaterial3D.new()
+	black.albedo_color = Color(0.03, 0.03, 0.034)
+	black.roughness = 0.45
+	var brass := StandardMaterial3D.new()
+	brass.albedo_color = Color(0.80, 0.55, 0.22)
+	brass.metallic = 0.9
+	brass.roughness = 0.3
+	var jacket := StandardMaterial3D.new()
+	jacket.albedo_color = Color(0.72, 0.62, 0.20)
+	jacket.roughness = 0.95
+	for c in [[0.0, 0.05, 0.036, 0.036, jacket], [0.045, 0.095, 0.042, 0.042, brass], [0.095, 0.25, 0.026, 0.030, black],
+			[0.25, 0.34, 0.040, 0.046, black], [0.34, 0.42, 0.050, 0.054, black], [0.345, 0.362, 0.0565, 0.0565, brass]]:
+		var mi := MeshInstance3D.new()
+		var cm := CylinderMesh.new()
+		cm.height = c[1] - c[0]
+		cm.bottom_radius = c[2]
+		cm.top_radius = c[3]
+		cm.radial_segments = 20
+		cm.rings = 1
+		mi.mesh = cm
+		mi.material_override = c[4]
+		mi.position.y = 0.5 * (c[0] + c[1])
+		root.add_child(mi)
+	var grip := MeshInstance3D.new()
+	var gm := CapsuleMesh.new()
+	gm.radius = 0.016
+	gm.height = 0.12
+	grip.mesh = gm
+	grip.material_override = black
+	grip.position = Vector3(0, 0.15, 0.062)
+	grip.rotation.x = 1.25
+	root.add_child(grip)
+	return root
+
+
+# =============================================================================
+# PER-FRAME SOLVER
+# =============================================================================
+
+static func _blank_pose() -> Dictionary:
+	return {"p": Vector3(0.2, -0.22, -0.24), "dir": Vector3(-0.6, 0.7, -0.38), "gr": 0.24, "gl": 0.64, "torso": Vector3.ZERO, "drop": 0.0, "lunge": 0.0}
+
+
+## vel_local is the velocity in this node's space (-Z = forward). Call once per rendered frame.
+func update_animation(delta: float, vel_local: Vector3, is_grounded: bool, is_crouching: bool, is_god_mode: bool,
+		superman_frac: float, look_pitch: float, active_tool: String, is_aiming: bool) -> void:
+	if _model == null:
+		_load_model()
+	delta = clampf(delta, 0.0001, 0.05)
+	_t += delta
+
+	# --- 1. Spring-damped state weights ---
+	_vel = _vel.lerp(vel_local, 1.0 - exp(-13.0 * delta))
+	var flat := Vector3(_vel.x, 0, _vel.z)
+	var speed := flat.length()
+	var grounded := is_grounded and not is_god_mode
+	var fly := clampf(_fly_w.to(1.0 if is_god_mode else 0.0, 9.0, delta), 0.0, 1.0)
+	var sup := clampf(_super_w.to(superman_frac if is_god_mode else 0.0, 7.0, delta), 0.0, 1.0)
+	var air := clampf(_air_w.to(0.0 if (is_grounded or is_god_mode) else 1.0, 11.0, delta), 0.0, 1.0)
+	var crouch := clampf(_crouch_w.to(1.0 if is_crouching and not is_god_mode else 0.0, 11.0, delta), 0.0, 1.0)
+	var move := clampf(_move_w.to(smoothstep(0.15, 1.1, speed) if grounded else 0.0, 14.0, delta), 0.0, 1.0)
+	var run := smoothstep(2.4, 4.6, speed)
+	var sprint := smoothstep(5.4, 8.2, speed)
+
+	var yaw_now := global_rotation.y if is_inside_tree() else rotation.y
+	if _prev_yaw == INF:
+		_prev_yaw = yaw_now
+	_yaw_rate = lerpf(_yaw_rate, clampf(wrapf(yaw_now - _prev_yaw, -PI, PI) / delta, -9.0, 9.0), 1.0 - exp(-8.0 * delta))
+	_prev_yaw = yaw_now
+
+	if not grounded:
+		_fall_speed = maxf(0.0, -vel_local.y)
+	elif not _was_grounded:
+		_land.v -= clampf(_fall_speed, 1.0, 12.0) * 0.42          # Knees absorb the landing
+		footstep.emit(true, 1.0)
+		_fall_speed = 0.0
+	_was_grounded = grounded
+	_land.to(0.0, 13.0, delta)
+
+	# --- 2. Tool pose (carry / ready / action keyframes) ---
+	var carrying := active_tool == CARRY_PROP
+	var has_tool := HOLDS.has(_base(active_tool))
+	var side_carry := active_tool != "" and not has_tool and not carrying
+	_arm_w.to(1.0 if (has_tool or carrying or side_carry or _action == CARRY_PROP) else 0.0, 15.0, delta)
+	var arm_w := clampf(_arm_w.x, 0.0, 1.0)
+	_update_tool_pose(delta, active_tool, is_aiming or is_spraying, look_pitch, carrying, sprint)
+	var braced := _action != "" or (has_tool and (is_aiming or is_spraying))
+	var stance := clampf(_stance_w.to((1.0 if braced else 0.0) * (1.0 - move) * (1.0 - fly), 9.0, delta), 0.0, 1.0)
+	_fp_w = lerpf(_fp_w, 1.0 if _fp_view else 0.0, 1.0 - exp(-16.0 * delta))
+
+	# --- 3. Gait clock: cadence and duty factor follow real walk -> jog -> sprint data ---
+	var cycle := _curve(speed, [0.0, 1.4, 2.6, 4.8, 8.6], [1.15, 1.04, 0.84, 0.64, 0.50]) * lerpf(1.0, 0.86, crouch)
+	var duty := lerpf(_curve(speed, [0.0, 1.8, 3.4, 4.8, 8.6], [0.64, 0.61, 0.42, 0.34, 0.27]), 0.60, crouch)
+	if move > 0.01:
+		_phase = fposmod(_phase + delta / cycle, 1.0)
+	var heading := flat / speed if speed > 0.05 else Vector3.FORWARD
+	var fwd := -heading.z                                         # +1 forward, -1 backpedal
+	var half := minf(speed * duty * cycle * 0.5, lerpf(0.46, 0.34, crouch)) * move
+	var ph_l := _phase
+	var mid := 0.5 * duty
+
+	# --- 4. Pelvis, spine, chest ---
+	var breathe := sin(_t * 1.75)
+	var bob := lerpf(0.018, -0.042, run) * cos(2.0 * TAU * (ph_l - mid)) * move * (1.0 - 0.6 * crouch)
+	var sway := -lerpf(0.026, 0.012, run) * cos(TAU * (ph_l - mid)) * move + sin(_t * 0.55) * 0.011 * (1.0 - move)
+	var twist := -cos(TAU * ph_l) * deg_to_rad(lerpf(6.0, 10.0, run)) * move * fwd
+	var base_drop := lerpf(0.012, lerpf(0.030, 0.062, run), move) + 0.43 * crouch + 0.085 * stance * (1.0 - crouch)
+	var pose_torso: Vector3 = _pose["torso"] * (PI / 180.0) * arm_w
+	var pelvis_y := 0.94 - base_drop + bob + clampf(_land.x, -0.30, 0.06) - float(_pose["drop"]) * arm_w
+	pelvis_y += minf(0.0, minf(_foot_off[0], _foot_off[1])) * (1.0 - fly) * (1.0 - air)
+	pelvis_y = lerpf(pelvis_y, 0.98 + sin(_t * 1.3) * 0.03 * (1.0 - sup), fly)
+	var lean := deg_to_rad(lerpf(0.5, lerpf(4.0, lerpf(10.0, 18.0, sprint), run), move)) * clampf(fwd, -0.45, 1.0)
+	lean = lerpf(lean, deg_to_rad(44.0), crouch) + deg_to_rad(6.0) * air
+	var bank := clampf(_yaw_rate * speed * 0.011, -0.24, 0.24) * move - heading.x * 0.07 * run * move
+	# Superman: whole body pivots about the pelvis into the flight vector
+	var climb := atan2(_vel.y, maxf(speed, 4.0)) * sup
+	var pitch := -(deg_to_rad(82.0) - clampf(climb, -0.9, 0.9)) * sup * fly
+	var fly_bank := clampf(_yaw_rate * 0.16, -0.6, 0.6) * sup * fly
+	lean *= 1.0 - fly
+
+	var pelvis_b := Basis(Vector3.UP, twist + pose_torso.y * 0.25) * Basis(Vector3.BACK, bank * 0.45 + fly_bank) * Basis(Vector3.RIGHT, pitch - lean * 0.34 + pose_torso.x * 0.25)
+	var roll := -sin(TAU * (ph_l - mid + 0.25)) * deg_to_rad(3.2) * move * (1.0 - run * 0.5)
+	pelvis_b = pelvis_b * Basis(Vector3.BACK, roll)
+	var crouch_back := 0.10 * crouch * (1.0 - move * 0.5)
+	var xf_pelvis := Transform3D(pelvis_b, Vector3(sway, pelvis_y, crouch_back + float(_pose["lunge"]) * arm_w))
+	var q_spine := Quaternion(Vector3.UP, -twist * 0.9 + pose_torso.y * 0.35) * Quaternion(Vector3.RIGHT, -lean * 0.34 + pose_torso.x * 0.35 + 0.10 * sup * fly) * Quaternion(Vector3.BACK, bank * 0.25 - roll * 0.6)
+	var q_chest := Quaternion(Vector3.UP, -twist * 1.0 + pose_torso.y * 0.40) * Quaternion(Vector3.RIGHT, -lean * 0.32 + pose_torso.x * 0.40 + 0.12 * sup * fly + breathe * 0.008) * Quaternion(Vector3.BACK, bank * 0.3 - roll * 0.4 + pose_torso.z)
+	if is_spraying:
+		var j := 0.006
+		q_chest *= Quaternion.from_euler(Vector3(sin(_t * 47.0) * j + 0.02, sin(_t * 39.0) * j, 0))
+	var xf_spine := xf_pelvis * Transform3D(Basis(q_spine), _rest["Spine"])
+	var xf_chest := xf_spine * Transform3D(Basis(q_chest), _rest["Chest"])
+	Pelvis.transform = xf_pelvis
+	Spine.quaternion = q_spine
+	Chest.quaternion = q_chest
+	SCBA_Pack.rotation = Vector3(-bob * 0.35 - _land.x * 0.15, 0, sway * 0.25)
+
+	# --- 5. Head tracks the camera, whatever the torso is doing ---
+	var hy := clampf(wrapf(head_yaw, -PI, PI), -1.15, 1.15) * (1.0 - smoothstep(1.9, 2.5, absf(wrapf(head_yaw, -PI, PI))))
+	var want := Basis(Vector3.UP, hy * (1.0 - 0.7 * sup)) * Basis(Vector3.RIGHT, clampf(look_pitch * 0.85, -0.95, 0.85))
+	want = want * Basis(Vector3.BACK, sin(_t * 0.43) * 0.012)
+	var q_look := (xf_chest.basis.inverse() * want).get_rotation_quaternion()
+	var ang := q_look.get_angle()
+	ang = TAU - ang if ang > PI else ang
+	q_look = Quaternion.IDENTITY.slerp(q_look, minf(1.0, 1.12 / maxf(ang, 0.001)) * 0.94)
+	var q_half := Quaternion.IDENTITY.slerp(q_look, 0.42)
+	_ease_q(Neck, q_half, 16.0, delta)
+	_ease_q(Head, q_half.inverse() * q_look, 16.0, delta)
+
+	# --- 6. Legs ---
+	_solve_leg(0, ph_l, duty, half, heading, crouch, stance, move, run, sprint, air, fly, sup, xf_pelvis, grounded, delta, speed)
+	_solve_leg(1, fposmod(ph_l + 0.5, 1.0), duty, half, heading, crouch, stance, move, run, sprint, air, fly, sup, xf_pelvis, grounded, delta, speed)
+
+	# --- 7. Arms ---
+	var flight_b := Basis(Vector3.BACK, fly_bank) * Basis(Vector3.RIGHT, pitch * 0.94)
+	_frame = Transform3D(flight_b, xf_chest.origin + Vector3(0, breathe * 0.003, 0))
+	_frame.origin += (Vector3(0.0, 0.41, -0.14) if active_tool == HOSELINE else Vector3(0, 0.16, -0.10)) * _fp_w
+	_solve_arms(ph_l, move, run, sprint, crouch, air, fly, sup, fwd, arm_w, carrying, side_carry, breathe, xf_chest)
+	if _led_mat:
+		_led_mat.emission_energy_multiplier = 0.5 + 2.6 * pow(maxf(0.0, sin(_t * PI)), 10.0)
+
+
+func _update_tool_pose(delta: float, tool_id: String, ready: bool, look_pitch: float, carrying: bool, sprint: float) -> void:
+	var goal := _blank_pose()
+	if HOLDS.has(_base(tool_id)):
+		var h: Dictionary = HOLDS[_base(tool_id)]["ready" if ready else "carry"]
+		for k: String in h:
+			goal[k] = h[k]
+		if tool_id == HOSELINE and ready:
+			var pitch := clampf(look_pitch, -1.0, 1.05)
+			goal["dir"] = Vector3(-0.07, sin(pitch), -cos(pitch))
+			goal["p"] = (h["p"] as Vector3) + Vector3(0, 0.10 * maxf(0.0, pitch), 0.05 * absf(pitch))
+			goal["torso"] = (h["torso"] as Vector3) + Vector3(rad_to_deg(pitch) * 0.22 - (5.0 if is_spraying else 0.0), 0, 0)
+		elif not ready:
+			goal["p"] = (goal["p"] as Vector3) + Vector3(0, 0.03, 0.02) * sprint
+	elif carrying:
+		goal["p"] = Vector3.ZERO
+		goal["dir"] = Vector3.UP
+		goal["torso"] = Vector3(4, 0, 0)
+
+	if _action == "":
+		var k := 1.0 - exp(-13.0 * delta)
+		for key: String in goal:
+			_pose[key] = (_pose[key] as Vector3).slerp(goal[key], k) if key == "dir" else lerp(_pose[key], goal[key], k)
+		return
+
+	var clip: Dictionary = ACTIONS[_base(_action)]
+	_action_t += delta
+	var prev := _pose_from
+	var t0 := 0.0
+	var next := goal
+	var t1: float = clip["length"]
+	var ease_mode := 0
+	for key: Array in clip["keys"]:
+		var kp := {"p": key[1], "dir": key[2], "gr": key[3], "gl": key[4], "torso": key[5], "drop": key[6], "lunge": key[7]}
+		if _action_t < float(key[0]):
+			next = kp
+			t1 = key[0]
+			ease_mode = key[8]
+			break
+		prev = kp
+		t0 = key[0]
+	var u := clampf((_action_t - t0) / maxf(t1 - t0, 0.001), 0.0, 1.0)
+	match ease_mode:
+		0: u = u * u * (3.0 - 2.0 * u)
+		1: u = pow(u, 1.7)
+		2: u = 1.0 - pow(1.0 - u, 1.8)
+	for key: String in goal:
+		if key == "dir":
+			_pose[key] = (prev[key] as Vector3).normalized().slerp((next[key] as Vector3).normalized(), u)
+		else:
+			_pose[key] = lerp(prev[key], next[key], u)
+	if not _apex_done and _action_t >= float(clip["apex"]):
+		_apex_done = true
+		tool_hit_apex.emit(_action)
+	if _action != "" and _action_t >= float(clip["length"]):      # A listener may have cancelled the action
+		var done := _action
+		_action = ""
+		tool_action_finished.emit(done)
+
+
+func _solve_leg(i: int, ph: float, duty: float, half: float, heading: Vector3, crouch: float, stance: float, move: float, run: float, sprint: float,
+		air: float, fly: float, sup: float, xf_pelvis: Transform3D, grounded: bool, delta: float, speed: float) -> void:
+	var s := "L" if i == 0 else "R"
+	var sx := -1.0 if i == 0 else 1.0
+	var in_stance := ph < duty
+	var along: float
+	var lift := 0.0
+	var foot_pitch: float                                          # + toes up, - heel up
+	var heel_up := deg_to_rad(lerpf(30.0, 46.0, run)) * (1.0 - 0.45 * crouch)
+	var toe_up := deg_to_rad(lerpf(17.0, 6.0, run)) * (1.0 - crouch)
+	if in_stance:
+		var u := ph / duty
+		along = lerpf(half, -half, u)
+		foot_pitch = toe_up * (1.0 - smoothstep(0.0, 0.18, u)) - heel_up * pow(smoothstep(0.52, 1.0, u), 1.3)
+	else:
+		var u := (ph - duty) / (1.0 - duty)
+		# Cubic Hermite so the foot leaves and meets the ground at ground speed
+		var m := -2.0 * half * (1.0 - duty) / duty
+		var u2 := u * u
+		var u3 := u2 * u
+		along = (2 * u3 - 3 * u2 + 1) * -half + (u3 - 2 * u2 + u) * m + (-2 * u3 + 3 * u2) * half + (u3 - u2) * m
+		lift = lerpf(0.055, lerpf(0.20, 0.34, sprint), run) * (1.0 - 0.3 * crouch) * sin(PI * pow(u, 0.72))
+		foot_pitch = lerpf(-heel_up, toe_up, smoothstep(0.05, 0.85, u)) - deg_to_rad(26.0) * run * sin(PI * u) * (1.0 - u)
+	foot_pitch *= move * clampf(-heading.z * 1.4, -0.35, 1.0)
+	lift *= move
+
+	# Planted stance shapes: idle, tool-brace (bladed, left foot leading) and crouch
+	var rest_x := lerpf(0.118, lerpf(0.095, 0.060, run), move) + 0.045 * stance + 0.035 * crouch
+	var rest_z := (-0.20 if i == 0 else 0.22) * stance + (-0.16 if i == 0 else 0.24) * crouch * (1.0 - move)
+	var foot := Vector3(sx * rest_x, 0, rest_z) + heading * along
+	var idle_heel := deg_to_rad(-44.0) * crouch * (1.0 - move) * (1.0 if i == 1 else 0.0)
+	foot_pitch += idle_heel
+
+	# Slope / stair probe
+	var want_off := 0.0
+	if grounded and foot_ground_mask != 0 and is_inside_tree():
+		var g := global_transform * foot
+		var q := PhysicsRayQueryParameters3D.create(g + Vector3.UP * 0.45, g - Vector3.UP * 0.40, foot_ground_mask, foot_ground_exclude)
+		var hit := get_world_3d().direct_space_state.intersect_ray(q)
+		if not hit.is_empty() and (hit["normal"] as Vector3).y > 0.5:
+			want_off = clampf(hit["position"].y - global_position.y, -0.24, 0.28)
+			if absf(want_off) < 0.012:
+				want_off = 0.0
+	_foot_off[i] = lerpf(_foot_off[i], want_off, 1.0 - exp(-15.0 * delta))
+
+	# Roll about the ball (heel-off) or the heel (toe-up)
+	var pivot := Vector3(0, 0, -0.135) if foot_pitch < 0.0 else Vector3(0, 0, 0.085)
+	var ankle_rel := pivot + Basis(Vector3.RIGHT, foot_pitch) * (Vector3(0, 0.11, 0.004) - pivot)
+	var splay := -sx * deg_to_rad(lerpf(9.0, 3.0, move) + 8.0 * stance + 6.0 * crouch)
+	var foot_b := Basis(Vector3.UP, splay) * Basis(Vector3.RIGHT, foot_pitch)
+	var ankle := foot + Vector3(0, _foot_off[i] + lift, 0) + Basis(Vector3.UP, splay) * ankle_rel
+
+	var hip: Vector3 = xf_pelvis * (_rest["Hip" + s] as Vector3)
+	var r1: Vector3 = _rest["Knee" + s]
+	var r2: Vector3 = _rest["Ankle" + s]
+	var pole := Vector3(sx * (0.10 + 0.28 * crouch + 0.10 * stance), 0.0, -1.0)
+	var sol := _two_bone(hip, ankle, r1.length(), r2.length(), pole)
+	var hinge := (sol[0] as Vector3).cross(sol[1])
+	var b_thigh := _limb_basis(((sol[2] as Vector3) - hip).normalized(), hinge) * _limb_basis(r1.normalized(), Vector3.RIGHT).transposed()
+	var b_shin := _limb_basis(((sol[3] as Vector3) - (sol[2] as Vector3)).normalized(), hinge) * _limb_basis(r2.normalized(), Vector3.RIGHT).transposed()
+	var q_hip := (xf_pelvis.basis.transposed() * b_thigh).get_rotation_quaternion()
+	var q_knee := (b_thigh.transposed() * b_shin).get_rotation_quaternion()
+	var q_ankle := (b_shin.transposed() * foot_b).get_rotation_quaternion()
+
+	# Airborne and flight legs are posed directly
+	var free := maxf(air, fly)
+	if free > 0.001:
+		var hang := sin(_t * 1.1 + i * 2.2) * 0.05
+		var jump_h := Vector2(0.75, -1.15) if i == 0 else Vector2(0.12, -0.70)                 # (hip, knee)
+		var hover := Vector2(0.24 + hang, -0.42) if i == 0 else Vector2(0.02 - hang, -0.26)
+		var flat := Vector2(-0.06 + hang * 0.5, -0.05) if i == 0 else Vector2(0.03 - hang * 0.5, -0.24)
+		var g := jump_h.lerp(hover.lerp(flat, sup), fly)
+		var toe := lerpf(-0.30, lerpf(-0.55, -0.95, sup), fly)
+		q_hip = q_hip.slerp(Quaternion(Vector3.BACK, sx * 0.05) * Quaternion(Vector3.RIGHT, g.x), free)
+		q_knee = q_knee.slerp(Quaternion(Vector3.RIGHT, g.y), free)
+		q_ankle = q_ankle.slerp(Quaternion(Vector3.RIGHT, toe), free)
+	(joints["Hip" + s] as Node3D).quaternion = q_hip
+	(joints["Knee" + s] as Node3D).quaternion = q_knee
+	(joints["Ankle" + s] as Node3D).quaternion = q_ankle
+
+	# Footstep exactly at contact
+	if in_stance and _step_armed[i] and grounded and move > 0.35:
+		_step_armed[i] = false
+		footstep.emit(i == 0, clampf(speed / 8.0, 0.2, 1.0))
+	elif not in_stance:
+		_step_armed[i] = true
+
+
+func _solve_arms(ph_l: float, move: float, run: float, sprint: float, crouch: float, air: float, fly: float, sup: float, fwd: float,
+		arm_w: float, carrying: bool, side_carry: bool, breathe: float, xf_chest: Transform3D) -> void:
+	# Desired tool frame: butt at the origin, +Y toward the working end, blade leading the swing plane
+	var dir := (_pose["dir"] as Vector3).normalized()
+	var p: Vector3 = _pose["p"]
+	var edge := Vector3.LEFT.cross(dir)
+	edge = edge.normalized() if edge.length() > 0.05 else Vector3.FORWARD
+	var tx := -edge
+	var tool_b := Basis(tx, dir, tx.cross(dir))
+	_tool_xf = _frame * Transform3D(tool_b, p - dir * float(_pose["gr"]) * _tool_len)
+	var gait_bounce := cos(2.0 * TAU * (ph_l - 0.15)) * 0.010 * move
+	_tool_xf.origin.y += gait_bounce
+	var side_grip := Vector3.ZERO
+	if side_carry:                                                               # Hangs upright from the right fist
+		side_grip = SIDE_CARRY + Vector3(0, gait_bounce + 0.16 * crouch, 0.10 * cos(TAU * ph_l) * move)
+		_tool_xf = _frame * Transform3D(Basis.IDENTITY, side_grip - Vector3(0, _side_grip, 0))
+
+	for i in 2:
+		var s := "L" if i == 0 else "R"
+		var sx := -1.0 if i == 0 else 1.0
+		var ph := ph_l if i == 0 else fposmod(ph_l + 0.5, 1.0)
+		var shoulder_rest: Vector3 = _rest["Shoulder" + s]
+		var r1: Vector3 = _rest["Elbow" + s]
+		var r2: Vector3 = _rest["Hand" + s]
+		var socket: Vector3 = _rest["ToolSocket" + s]
+
+		# --- FK: counter-swing against the same-side leg, elbows pumping harder with pace ---
+		var amp := deg_to_rad(lerpf(20.0, lerpf(34.0, 50.0, sprint), run)) * move * (1.0 - 0.45 * crouch)
+		var swing := -cos(TAU * (ph - 0.03)) * amp * clampf(fwd + 0.25, -0.6, 1.0)
+		var sh_pitch := swing + lerpf(0.05, -0.06, run) + 0.38 * crouch + breathe * 0.010 * (1.0 - move)
+		var elbow := lerpf(0.26, lerpf(0.34, lerpf(1.22, 1.55, sprint), run), move) + 0.35 * maxf(0.0, swing) + 0.55 * crouch
+		var abduct := lerpf(0.175, 0.13, run) + 0.05 * crouch
+		var inward := lerpf(0.12, 0.42, run * move)
+		if air > 0.001:
+			sh_pitch = lerpf(sh_pitch, 0.35 if i == 0 else -0.25, air)
+			elbow = lerpf(elbow, 0.85, air)
+			abduct = lerpf(abduct, 0.62, air)
+		if fly > 0.001:
+			# Hover: arms loosely out. Superman: right fist leads, left arm swept along the body.
+			sh_pitch = lerpf(sh_pitch, lerpf(0.12, 2.95 if i == 1 else -0.16, sup), fly)
+			elbow = lerpf(elbow, lerpf(0.42, 0.10 if i == 1 else 0.16, sup), fly)
+			abduct = lerpf(abduct, lerpf(0.42, 0.02 if i == 1 else 0.20, sup), fly)
+			inward = lerpf(inward, 0.1, fly)
+		var q_sh := Quaternion(Vector3.BACK, sx * abduct) * Quaternion(Vector3.RIGHT, sh_pitch) * Quaternion(Vector3.UP, sx * inward)
+		var q_el := Quaternion(Vector3.RIGHT, elbow)
+		var q_ha := Quaternion(Vector3.RIGHT, 0.10) * Quaternion(Vector3.BACK, -sx * 0.06)
+
+		# --- IK: glove onto the shaft or the cradled object ---
+		var lift := 0.0
+		if arm_w > 0.001 and not (side_carry and i == 0):
+			var grip: Vector3
+			var thumb: Vector3
+			if carrying or _action == CARRY_PROP:
+				var low := minf(_carry_half.y * 0.80, 0.27)        # Gloves under the lower edge
+				grip = _frame * (Vector3(sx * (_carry_half.x + 0.012), -0.09 - low, -(0.215 + _carry_half.z * 0.85)) + p)
+				thumb = (_frame.basis * Vector3(-sx * 0.30, 0.92, -0.25)).normalized()
+			elif side_carry:
+				grip = _frame * side_grip
+				thumb = _frame.basis * Vector3.FORWARD
+			else:
+				grip = _tool_xf * Vector3(0, float(_pose["gr" if i == 1 else "gl"]) * _tool_len, 0)
+				thumb = _tool_xf.basis.y.normalized()
+			var sh_pos := xf_chest * shoulder_rest
+			lift = clampf((grip.y - sh_pos.y) * 0.16, 0.0, 0.045) * arm_w       # Scapula rises on overhead work
+			sh_pos += xf_chest.basis.y * lift
+			var pole := _frame.basis * Vector3(sx * 0.80, -0.62, 0.30)
+			var fore := (grip - sh_pos).normalized()
+			var sol: Array = []
+			var hand_b := Basis.IDENTITY
+			for _k in 3:                                                         # Wrist offset depends on the forearm: settle it
+				var down := fore - thumb * fore.dot(thumb)
+				down = down.normalized() if down.length() > 0.08 else -xf_chest.basis.y
+				down = (down - thumb * down.dot(thumb)).normalized()
+				hand_b = Basis((-down).cross(-thumb), -down, -thumb)
+				sol = _two_bone(sh_pos, grip - hand_b * socket, r1.length(), r2.length(), pole)
+				fore = ((sol[3] as Vector3) - (sol[2] as Vector3)).normalized()
+			var hinge := (-(sol[0] as Vector3)).cross(sol[1])
+			var b_up := _limb_basis(((sol[2] as Vector3) - sh_pos).normalized(), hinge) * _limb_basis(r1.normalized(), Vector3.RIGHT).transposed()
+			var b_fo := _limb_basis(fore, hinge) * _limb_basis(r2.normalized(), Vector3.RIGHT).transposed()
+			q_sh = q_sh.slerp((xf_chest.basis.transposed() * b_up).get_rotation_quaternion(), arm_w)
+			q_el = q_el.slerp((b_up.transposed() * b_fo).get_rotation_quaternion(), arm_w)
+			q_ha = q_ha.slerp((b_fo.transposed() * hand_b).get_rotation_quaternion(), arm_w)
+		var sh_node := joints["Shoulder" + s] as Node3D
+		sh_node.position = shoulder_rest + Vector3(0, lift, 0)
+		sh_node.quaternion = q_sh
+		(joints["Elbow" + s] as Node3D).quaternion = q_el
+		(joints["Hand" + s] as Node3D).quaternion = q_ha
+
+		if i == 1 and _tool_node:
+			var fo := xf_chest * Transform3D(Basis(q_sh), sh_node.position) * Transform3D(Basis(q_el), r1)
+			var sock := fo * Transform3D(Basis(q_ha), r2) * Transform3D(ToolSocketR.basis, socket)
+			var want := _tool_xf
+			if _tool_flip:
+				want = want * Transform3D(Basis(Vector3.BACK, PI), Vector3(0, _tool_len, 0))
+			_tool_mount.transform = sock.affine_inverse() * want
+
+
+# =============================================================================
+# MATH
+# =============================================================================
+
+## Returns [unit root->target, unit pole perpendicular, mid joint, reachable end].
+static func _two_bone(root: Vector3, target: Vector3, l1: float, l2: float, pole: Vector3) -> Array:
+	var d := target - root
+	var dist := clampf(d.length(), absf(l1 - l2) + 0.02, (l1 + l2) * 0.9985)
+	var n := d.normalized() if d.length() > 0.0001 else Vector3.DOWN
+	var pp := pole - n * pole.dot(n)
+	pp = pp.normalized() if pp.length() > 0.001 else n.cross(Vector3.RIGHT).normalized()
+	var a := (l1 * l1 - l2 * l2 + dist * dist) / (2.0 * dist)
+	var h := sqrt(maxf(0.0, l1 * l1 - a * a))
+	return [n, pp, root + n * a + pp * h, root + n * dist]
+
+
+## Basis whose -Y runs along `dir` and whose X is the hinge.
+static func _limb_basis(dir: Vector3, hinge: Vector3) -> Basis:
+	var y := -dir
+	var x := (hinge - y * hinge.dot(y)).normalized()
+	return Basis(x, y, x.cross(y))
+
+
+static func _curve(x: float, xs: Array, ys: Array) -> float:
+	for i in range(1, xs.size()):
+		if x <= xs[i]:
+			return lerpf(ys[i - 1], ys[i], clampf((x - xs[i - 1]) / (xs[i] - xs[i - 1]), 0.0, 1.0))
+	return ys[-1]
+
+
+static func _ease_q(n: Node3D, q: Quaternion, rate: float, delta: float) -> void:
+	n.quaternion = n.quaternion.normalized().slerp(q.normalized(), 1.0 - exp(-rate * delta))
