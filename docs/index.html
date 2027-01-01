@@ -4,7 +4,13 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="theme-color" content="#0b1018" />
-  <meta name="description" content="Portland Fire Station 9 & FMA 09 — 1:1 3D Architectural Digital Twin & Firefighting Simulator built in Godot 4.8 (Metal 4.0 + Jolt Physics) with Mobile WebGL2 Touch Support." />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="Station 9" />
+  <link rel="manifest" href="manifest.webmanifest" />
+  <link rel="apple-touch-icon" sizes="180x180" href="apple-touch-icon.png" />
+  <link rel="icon" type="image/png" sizes="192x192" href="icon-192.png" />
+  <meta name="description" content="Portland Fire Station 9 & FMA 09 — 1:1 3D Architectural Digital Twin & Firefighting Simulator built in Godot 4.8 (Metal 4.0 + Jolt Physics) with iPhone Mobile PWA & WebGL2 Touch Support." />
   <title>Portland Fire Station 9 &amp; FMA 09 — 3D Digital Twin &amp; Firefighting Simulator</title>
   <style>
     :root {
@@ -230,6 +236,49 @@
       color: var(--text);
     }
     .btn-secondary:hover { background: rgba(255, 255, 255, 0.12); }
+    .btn-pwa {
+      background: linear-gradient(135deg, #169859 0%, #0c6d3f 100%);
+      border-color: rgba(46, 229, 141, 0.65);
+      color: #fff;
+      box-shadow: 0 10px 26px rgba(46, 229, 141, 0.28);
+    }
+    .btn-pwa:hover {
+      background: linear-gradient(135deg, #1cb36a 0%, #10824c 100%);
+      box-shadow: 0 12px 32px rgba(46, 229, 141, 0.42);
+    }
+    .btn-desktop {
+      background: linear-gradient(135deg, rgba(225, 45, 57, 0.24) 0%, rgba(143, 20, 30, 0.34) 100%);
+      border-color: rgba(255, 110, 118, 0.50);
+      color: #fff;
+    }
+    .btn-desktop:hover {
+      background: linear-gradient(135deg, rgba(225, 45, 57, 0.42) 0%, rgba(179, 25, 36, 0.52) 100%);
+    }
+    .pwa-install-hint {
+      margin-top: 10px;
+      display: none;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 10px;
+      padding: 9px 13px;
+      border-radius: 12px;
+      background: rgba(56, 217, 245, 0.09);
+      border: 1px solid rgba(56, 217, 245, 0.32);
+      color: #d6f4ff;
+      font-size: 0.80rem;
+    }
+    .pwa-install-hint.visible { display: flex; }
+    .pwa-install-hint strong { color: #fff; }
+    .pwa-install-hint .btn-mini {
+      padding: 5px 11px;
+      border-radius: 999px;
+      border: 1px solid rgba(46, 229, 141, 0.65);
+      background: rgba(22, 152, 89, 0.85);
+      color: #fff;
+      font-size: 0.76rem;
+      font-weight: 700;
+      cursor: pointer;
+    }
 
     .demo-status {
       display: inline-flex;
@@ -849,18 +898,26 @@
           <p class="hero-lead">
             A 1:1 real-world <strong>Southeast Portland</strong> architectural twin and third-person firefighting, apparatus driving, and emergency operations simulator spanning <strong>Buckman, Hawthorne, Belmont, Division, Laurelhurst Park, and Mt. Tabor</strong>. Built with native <strong>Godot 4.8 Metal 4.0 + Jolt Physics</strong> and engineered with a curated <strong>&le; 50 MB WebGL2 Mobile Core</strong> for iPhone Safari &amp; Android Chrome.
           </p>
-          <div class="cta-row">
-            <button id="playDemoBtn" class="btn btn-primary" type="button">
+          <div class="cta-row" id="heroCtaRow">
+            <button id="playLiteBtn" class="btn btn-pwa" type="button">
+              <span id="playLiteIcon">📱</span>
+              <span id="playLiteLabel">Play iPhone Mobile PWA (Fast ~18 MB)</span>
+            </button>
+            <button id="playDemoBtn" class="btn btn-desktop" type="button">
               <span id="playDemoIcon">▶</span>
-              <span id="playDemoLabel">Play Mobile Web Demo (Checking Build…)</span>
+              <span id="playDemoLabel">Full 4 km City WebGL2 (Desktop)</span>
             </button>
             <a class="btn btn-secondary" href="https://github.com/PlebeiusGaragicus/JoinPortlandFire" target="_blank" rel="noopener noreferrer">
-              View Source on GitHub ↗
+              GitHub ↗
             </a>
           </div>
           <div id="demoStatusBadge" class="demo-status" role="status" aria-live="polite">
             <span class="dot"></span>
-            <span id="demoStatusText">Probing <code>play/index.html</code> for live WebGL2 Station 9 Hero Core…</span>
+            <span id="demoStatusText">Probing <code>play/lite/index.html</code> &amp; <code>play/index.html</code> for live WebGL2 builds…</span>
+          </div>
+          <div id="pwaInstallHint" class="pwa-install-hint" role="note">
+            <span id="pwaInstallText"><strong>Install as App:</strong> On iPhone Safari, tap <strong>Share ↑</strong> → <strong>Add to Home Screen</strong> for fullscreen offline Station 9!</span>
+            <button id="pwaInstallBtn" class="btn-mini" type="button" hidden>＋ Install App</button>
           </div>
         </div>
 
@@ -873,7 +930,7 @@
             loading="eager"
           />
           <div class="hero-caption">
-            <span><strong>V11 Live Capture</strong> • Metal 4.0 Forward+ (`31–52 FPS`)</span>
+            <span><strong>V11 Live Capture</strong> • Metal 4.0 Forward+ (31–52 FPS)</span>
             <span>Chief C4 • FLIR TIC • Hawthorne • Laurelhurst</span>
           </div>
         </div>
@@ -1105,12 +1162,12 @@
     <div class="player-shell">
       <div class="player-header">
         <div>
-          <strong>Station 9 Hero Core — WebGL2 Mobile Demo</strong>
-          <span style="color: var(--muted); font-size: 0.80rem; margin-left: 8px;">Single-Threaded Compatibility Build</span>
+          <strong id="playerModalTitle">Station 9 — WebGL2 Live Simulator</strong>
+          <span id="playerModalSub" style="color: var(--muted); font-size: 0.80rem; margin-left: 8px;">Single-Threaded Compatibility Build</span>
         </div>
         <div style="display:flex; gap:8px; align-items:center;">
           <button id="playerFsBtn" class="btn btn-secondary" style="padding:7px 12px; font-size:0.80rem;" type="button">⛶ Fullscreen Landscape</button>
-          <a href="play/index.html" target="_blank" rel="noopener noreferrer" class="btn btn-secondary" style="padding:7px 12px; font-size:0.80rem;">Open Direct ↗</a>
+          <a id="playerDirectLink" href="play/lite/index.html" target="_blank" rel="noopener noreferrer" class="btn btn-secondary" style="padding:7px 12px; font-size:0.80rem;">Open Direct ↗</a>
           <button id="playerCloseBtn" class="icon-btn" type="button" aria-label="Close Web Demo">✕</button>
         </div>
       </div>
@@ -1139,15 +1196,12 @@
         <button id="pendingCloseBtn" class="icon-btn" type="button" aria-label="Close dialog">✕</button>
       </div>
       <p>
-        No compiled WebGL2 bundle was found at <code>docs/play/index.html</code> yet. This portal automatically switches to a live fullscreen mobile landscape launcher as soon as the pared-down <strong>&le; 50 MB Station 9 Hero Core</strong> build is exported.
+        No compiled WebGL2 bundle was found at the requested path yet. Export the ultra-lean <strong>&le; 22 MB iPhone Mobile PWA</strong> (<code>docs/play/lite/</code>) or the <strong>Full 4 km Portland WebGL2</strong> build (<code>docs/play/</code>):
       </p>
-      <div class="code-box"># 1. Audit curated &lt;= 50 MB Mobile Web Core manifest
-python3 scripts/build_mobile_web_export.py --audit
+      <div class="code-box"># 1. Export ultra-lean &lt;= 22 MB iPhone Mobile PWA -&gt; docs/play/lite/
+python3 scripts/build_iphone_lite_pwa.py --export
 
-# 2. Check Godot 4.8.stable Web export templates
-python3 scripts/build_mobile_web_export.py --check-templates
-
-# 3. Build single-threaded WebGL2 demo into docs/play/
+# 2. Export Full 4 km x 4 km Desktop WebGL2 -&gt; docs/play/
 python3 scripts/build_mobile_web_export.py --export</div>
       <div class="cta-row" style="margin-bottom:0;">
         <a class="btn btn-primary" href="https://github.com/PlebeiusGaragicus/JoinPortlandFire" target="_blank" rel="noopener noreferrer">Open GitHub Repository ↗</a>
@@ -1314,35 +1368,111 @@ python3 scripts/build_mobile_web_export.py --export</div>
         });
       });
 
-      // Auto-detect WebGL2 Mobile Demo at play/index.html
+      // Register Offline-First PWA Service Worker
+      if ("serviceWorker" in navigator && location.protocol.startsWith("http")) {
+        window.addEventListener("load", () => {
+          navigator.serviceWorker.register("./sw.js").catch(() => {});
+        });
+      }
+
+      // iOS "Add to Home Screen" & Android/Chrome PWA Install Prompt
+      const pwaHint = document.getElementById("pwaInstallHint");
+      const pwaInstallBtn = document.getElementById("pwaInstallBtn");
+      const pwaInstallText = document.getElementById("pwaInstallText");
+      const isIOS = /iPhone|iPad|iPod/i.test(navigator.userAgent);
+      const isMobileDevice = /Mobi|Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
+      const isStandalone = window.matchMedia("(display-mode: standalone)").matches
+        || window.matchMedia("(display-mode: fullscreen)").matches
+        || window.navigator.standalone === true;
+      let deferredInstallPrompt = null;
+
+      if (isIOS && !isStandalone && pwaHint) {
+        pwaHint.classList.add("visible");
+      }
+      window.addEventListener("beforeinstallprompt", (e) => {
+        e.preventDefault();
+        deferredInstallPrompt = e;
+        if (pwaHint && pwaInstallBtn && pwaInstallText) {
+          pwaInstallText.innerHTML = "<strong>Install Station 9 PWA:</strong> Save to your Home Screen for instant fullscreen offline launches!";
+          pwaInstallBtn.hidden = false;
+          pwaHint.classList.add("visible");
+        }
+      });
+      if (pwaInstallBtn) {
+        pwaInstallBtn.addEventListener("click", async () => {
+          if (!deferredInstallPrompt) return;
+          deferredInstallPrompt.prompt();
+          try { await deferredInstallPrompt.userChoice; } catch (_e) {}
+          deferredInstallPrompt = null;
+          pwaHint.classList.remove("visible");
+        });
+      }
+
+      // Dual WebGL2 Build Auto-Detection: iPhone Mobile PWA (play/lite/) + Full 4 km City (play/)
+      const playLiteBtn = document.getElementById("playLiteBtn");
+      const playLiteLabel = document.getElementById("playLiteLabel");
       const playBtn = document.getElementById("playDemoBtn");
       const playLabel = document.getElementById("playDemoLabel");
       const statusBadge = document.getElementById("demoStatusBadge");
       const statusText = document.getElementById("demoStatusText");
       const playerModal = document.getElementById("playerModal");
+      const playerModalTitle = document.getElementById("playerModalTitle");
+      const playerModalSub = document.getElementById("playerModalSub");
+      const playerDirectLink = document.getElementById("playerDirectLink");
       const playerIframe = document.getElementById("playerIframe");
       const playerFrameWrap = document.getElementById("playerFrameWrap");
       const pendingModal = document.getElementById("pendingModal");
-      let webDemoLive = false;
+      let liteDemoLive = false;
+      let fullDemoLive = false;
 
-      async function detectWebDemo() {
+      // On Desktop, elevate Full 4 km City visual emphasis while keeping Mobile PWA front-and-center on iPhone/Mobile
+      if (!isMobileDevice) {
+        playBtn.classList.add("btn-primary");
+      }
+
+      async function probePath(url) {
         try {
-          const resp = await fetch("play/index.html", { method: "HEAD", cache: "no-store" });
-          webDemoLive = resp.ok;
+          const resp = await fetch(url, { method: "HEAD", cache: "no-store" });
+          return resp.ok;
         } catch (_err) {
-          webDemoLive = false;
-        }
-        if (webDemoLive) {
-          playBtn.classList.add("is-live");
-          playLabel.textContent = "Play Full 4 km Portland Demo (Live WebGL2)";
-          statusBadge.classList.add("live");
-          statusText.innerHTML = "Live 4 km × 4 km WebGL2 build detected at <code>play/index.html</code> — tap to launch!";
-        } else {
-          playLabel.textContent = "Play Mobile Web Demo (Coming Soon)";
-          statusText.innerHTML = "WebGL2 Core export pending — deploy via <code>scripts/build_mobile_web_export.py --export</code> or explore the full native repo.";
+          return false;
         }
       }
-      detectWebDemo();
+
+      async function detectWebDemos() {
+        const [liteOk, fullOk] = await Promise.all([
+          probePath("play/lite/index.html"),
+          probePath("play/index.html"),
+        ]);
+        liteDemoLive = liteOk;
+        fullDemoLive = fullOk;
+
+        if (liteDemoLive) {
+          playLiteLabel.textContent = "Play iPhone Mobile PWA (Fast ~18 MB • Live)";
+        } else {
+          playLiteLabel.textContent = "Play iPhone Mobile PWA (Fast ~18 MB)";
+        }
+        if (fullDemoLive) {
+          playBtn.classList.add("is-live");
+          playLabel.textContent = "Full 4 km City WebGL2 (Desktop • Live)";
+        } else {
+          playLabel.textContent = "Full 4 km City WebGL2 (Desktop)";
+        }
+
+        if (liteDemoLive && fullDemoLive) {
+          statusBadge.classList.add("live");
+          statusText.innerHTML = "Both live! <code>play/lite/</code> (~18 MB iPhone Safari PWA) &amp; <code>play/</code> (Full 4 km Desktop WebGL2) ready.";
+        } else if (liteDemoLive) {
+          statusBadge.classList.add("live");
+          statusText.innerHTML = "iPhone Mobile PWA live at <code>play/lite/index.html</code> — tap to play at 60 FPS with touch controls!";
+        } else if (fullDemoLive) {
+          statusBadge.classList.add("live");
+          statusText.innerHTML = "Full 4 km Desktop WebGL2 live at <code>play/index.html</code> • iPhone Lite PWA ready to export via <code>build_iphone_lite_pwa.py --export</code>.";
+        } else {
+          statusText.innerHTML = "Exports pending — run <code>scripts/build_iphone_lite_pwa.py --export</code> (iPhone PWA) or <code>build_mobile_web_export.py --export</code> (Full City).";
+        }
+      }
+      detectWebDemos();
 
       async function requestLandscapeFullscreen(el) {
         try {
@@ -1354,6 +1484,25 @@ python3 scripts/build_mobile_web_export.py --export</div>
             await screen.orientation.lock("landscape");
           }
         } catch (_e) {}
+      }
+
+      function launchWebBuild(url, isLive, title, subtitle) {
+        if (!isLive) {
+          pendingModal.classList.add("open");
+          document.body.style.overflow = "hidden";
+          return;
+        }
+        if (isMobileDevice) {
+          // Navigate directly to dedicated full-tab WebGL2 page on iOS/Android for maximum RAM & clean touch input
+          window.location.href = url;
+          return;
+        }
+        if (playerModalTitle) playerModalTitle.textContent = title;
+        if (playerModalSub) playerModalSub.textContent = subtitle;
+        if (playerDirectLink) playerDirectLink.href = url;
+        playerIframe.src = url;
+        playerModal.classList.add("open");
+        document.body.style.overflow = "hidden";
       }
 
       function closePlayer() {
@@ -1369,21 +1518,22 @@ python3 scripts/build_mobile_web_export.py --export</div>
         document.body.style.overflow = "";
       }
 
+      playLiteBtn.addEventListener("click", () => {
+        launchWebBuild(
+          "play/lite/index.html",
+          liteDemoLive,
+          "Station 9 — iPhone Mobile PWA (~18 MB Lite)",
+          "60 FPS WebGL2 + GodotPhysics3D Offline-Ready Sandbox"
+        );
+      });
+
       playBtn.addEventListener("click", () => {
-        if (webDemoLive) {
-          const isMobile = /Mobi|Android|iPhone|iPad/i.test(navigator.userAgent);
-          if (isMobile) {
-            // Navigate directly to dedicated full-tab WebGL2 page on iOS/Android for maximum RAM & clean touch input
-            window.location.href = "play/index.html";
-            return;
-          }
-          playerIframe.src = "play/index.html";
-          playerModal.classList.add("open");
-          document.body.style.overflow = "hidden";
-        } else {
-          pendingModal.classList.add("open");
-          document.body.style.overflow = "hidden";
-        }
+        launchWebBuild(
+          "play/index.html",
+          fullDemoLive,
+          "Station 9 & FMA 09 — Full 4 km City WebGL2",
+          "Desktop WebGL2 Compatibility Build"
+        );
       });
 
       document.getElementById("playerFsBtn").addEventListener("click", () => requestLandscapeFullscreen(playerFrameWrap));

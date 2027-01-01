@@ -1,0 +1,54 @@
+{
+  "name": "Portland Fire Station 9 — FMA 09",
+  "short_name": "Station 9",
+  "description": "1:1 3D Firefighting & Apparatus Simulator for Portland Fire Station 9 (1706 SE Cesar E Chavez Blvd) & FMA 09.",
+  "start_url": "./index.html",
+  "scope": "./",
+  "display": "fullscreen",
+  "display_override": ["fullscreen", "standalone"],
+  "orientation": "any",
+  "background_color": "#070b11",
+  "theme_color": "#0b1018",
+  "categories": ["games", "simulation", "education"],
+  "icons": [
+    {
+      "src": "./icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "./icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "maskable"
+    },
+    {
+      "src": "./icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "./icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ],
+  "shortcuts": [
+    {
+      "name": "Play Station 9 iPhone Lite",
+      "short_name": "Play Lite",
+      "description": "Launch the fast ~18 MB Station 9 WebGL2 Mobile Sandbox immediately",
+      "url": "./play/lite/index.html",
+      "icons": [
+        {
+          "src": "./icon-192.png",
+          "sizes": "192x192",
+          "type": "image/png"
+        }
+      ]
+    }
+  ]
+}

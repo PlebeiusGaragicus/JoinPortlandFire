@@ -58,6 +58,7 @@ func _ready() -> void:
 	_player = AudioStreamPlayer.new()
 	_player.name = "SirenAudioPlayer"
 	_player.volume_db = -9.0
+	_player.playback_type = AudioServer.PLAYBACK_TYPE_STREAM
 	var gen := AudioStreamGenerator.new()
 	gen.mix_rate = _sample_rate
 	gen.buffer_length = 0.10
