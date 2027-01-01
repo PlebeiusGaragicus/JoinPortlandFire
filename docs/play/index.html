@@ -1,0 +1,164 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="theme-color" content="#070b11" />
+  <title>Portland Fire Station 9 — FMA 09 Simulator</title>
+  <style>
+    html, body {
+      margin: 0; padding: 0; width: 100%; height: 100%;
+      overflow: hidden; background: #070b11; color: #eef3fa;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", Roboto, sans-serif;
+      touch-action: none; -webkit-user-select: none; user-select: none;
+    }
+    #canvas {
+      display: block; width: 100%; height: 100%;
+      outline: none; touch-action: none;
+    }
+    #status {
+      position: fixed; inset: 0; z-index: 50;
+      display: flex; flex-direction: column; align-items: center; justify-content: center;
+      padding: 24px;
+      background:
+        radial-gradient(640px 360px at 20% 10%, rgba(225, 45, 57, 0.24), transparent 62%),
+        radial-gradient(640px 360px at 82% 85%, rgba(56, 217, 245, 0.16), transparent 62%),
+        linear-gradient(180deg, #070b11 0%, #0d1522 100%);
+      transition: opacity 0.35s ease;
+    }
+    #status.hidden { opacity: 0; pointer-events: none; }
+    .card {
+      width: min(460px, 92vw);
+      background: rgba(13, 20, 32, 0.88);
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      border-radius: 18px; padding: 24px 22px;
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
+      text-align: center;
+    }
+    .badge {
+      display: inline-block; padding: 4px 11px; border-radius: 999px;
+      background: rgba(225, 45, 57, 0.18); border: 1px solid rgba(255, 92, 98, 0.42);
+      color: #ffc5c9; font-size: 11px; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase;
+      margin-bottom: 10px;
+    }
+    h1 { margin: 0 0 6px; font-size: 20px; font-weight: 800; letter-spacing: -0.01em; }
+    .sub { margin: 0 0 18px; font-size: 13px; color: #9aa9be; line-height: 1.45; }
+    .bar-wrap {
+      width: 100%; height: 10px; border-radius: 999px;
+      background: rgba(255, 255, 255, 0.09); overflow: hidden; margin-bottom: 10px;
+    }
+    .bar-fill {
+      height: 100%; width: 4%; border-radius: 999px;
+      background: linear-gradient(90deg, #e12d39 0%, #f5b83d 60%, #38d9f5 100%);
+      transition: width 0.18s ease;
+    }
+    #status-text { font-size: 12px; color: #cbd5e1; font-variant-numeric: tabular-nums; margin-bottom: 12px; }
+    #status-notice {
+      display: none; margin-top: 12px; padding: 10px 12px; border-radius: 10px;
+      background: rgba(225, 45, 57, 0.16); border: 1px solid rgba(255, 92, 98, 0.45);
+      color: #ffd5d8; font-size: 12px; text-align: left; white-space: pre-wrap;
+    }
+    .tips {
+      margin-top: 14px; padding-top: 12px; border-top: 1px solid rgba(255, 255, 255, 0.09);
+      font-size: 11.5px; color: #8fa3bd; line-height: 1.5;
+    }
+    .back-link {
+      display: inline-block; margin-top: 14px; font-size: 12px; color: #38d9f5;
+      text-decoration: none; font-weight: 600;
+    }
+  </style>
+  
+</head>
+<body>
+  <canvas id="canvas">Your browser does not support WebGL2 HTML5 canvas.</canvas>
+
+  <div id="status">
+    <div class="card">
+      <div class="badge">Portland Fire &amp; Rescue • FMA 09</div>
+      <h1>Station 9 — 4 km × 4 km WebGL2</h1>
+      <p class="sub">Loading full SE Portland digital twin, Engine 9, Chief C4, 232+ AI facades &amp; firefighting operations…</p>
+      <div class="bar-wrap"><div id="bar-fill" class="bar-fill"></div></div>
+      <div id="status-text">Initializing WebGL2 engine…</div>
+      <div id="status-notice"></div>
+      <div class="tips">
+        <strong>iPhone / Touch:</strong> Left thumbstick to walk · Drag right side to look · Tap top-right pills for Turnouts, On-Air, TIC, BOEC Dispatch &amp; Pump Panel.<br/>
+        <strong>Desktop / Controller:</strong> Click canvas to look · <kbd>WASD</kbd> / Left Stick · <kbd>Tab</kbd>/<kbd>LB</kbd> Radial Wheel · <kbd>F2</kbd> Touch HUD.
+      </div>
+      <a class="back-link" href="../index.html">← Back to Station 9 Showcase</a>
+    </div>
+  </div>
+
+  <script src="index.js"></script>
+  <script>
+    const GODOT_CONFIG = {"args":[],"canvasResizePolicy":2,"emscriptenPoolSize":8,"ensureCrossOriginIsolationHeaders":true,"executable":"index","experimentalVK":false,"fileSizes":{"index.pck":143859584,"index.wasm":32012415},"focusCanvas":true,"gdextensionLibs":[],"godotPoolSize":4};
+    GODOT_CONFIG.ensureCrossOriginIsolationHeaders = false;
+    const PCK_PARTS = ["index.pck.part0", "index.pck.part1", "index.pck.part2"];
+    const PCK_TOTAL_BYTES = 143859584;
+    const _origFetch = window.fetch.bind(window);
+    window.fetch = function (input, init) {
+      const url = typeof input === 'string' ? input : (input && input.url ? input.url : '');
+      if (url === 'index.pck' || url.endsWith('/index.pck')) {
+        const stream = new ReadableStream({
+          async start(controller) {
+            try {
+              for (const part of PCK_PARTS) {
+                const r = await _origFetch(part, init);
+                if (!r.ok) throw new Error('Failed loading ' + part + ': HTTP ' + r.status);
+                const reader = r.body.getReader();
+                while (true) {
+                  const { done, value } = await reader.read();
+                  if (done) break;
+                  controller.enqueue(value);
+                }
+              }
+              controller.close();
+            } catch (err) { controller.error(err); }
+          }
+        });
+        return Promise.resolve(new Response(stream, {
+          status: 200,
+          headers: { 'Content-Type': 'application/octet-stream', 'Content-Length': String(PCK_TOTAL_BYTES) }
+        }));
+      }
+      return _origFetch(input, init);
+    };
+    const engine = new Engine(GODOT_CONFIG);
+    const statusEl = document.getElementById('status');
+    const barFill = document.getElementById('bar-fill');
+    const statusText = document.getElementById('status-text');
+    const statusNotice = document.getElementById('status-notice');
+
+    function showError(err) {
+      console.error(err);
+      statusNotice.style.display = 'block';
+      statusNotice.textContent = (err && err.message) ? err.message : String(err);
+      statusText.textContent = 'WebGL2 startup interrupted';
+    }
+
+    if (!Engine.isWebGLAvailable()) {
+      showError('WebGL2 is not available in this browser. Enable WebGL2 in Safari/Chrome settings.');
+    } else {
+      engine.startGame({
+        onProgress: function (current, total) {
+          if (total > 0) {
+            const pct = Math.min(99, Math.round((current / total) * 100));
+            barFill.style.width = Math.max(5, pct) + '%';
+            const curMB = (current / 1048576).toFixed(1);
+            const totMB = (total / 1048576).toFixed(1);
+            statusText.textContent = `Downloading Portland FMA 09: ${curMB} / ${totMB} MB (${pct}%)`;
+          } else {
+            statusText.textContent = `Compiling WebGL2 shaders & scene (${(current / 1048576).toFixed(1)} MB)…`;
+          }
+        }
+      }).then(() => {
+        barFill.style.width = '100%';
+        statusText.textContent = 'Launching Station 9…';
+        setTimeout(() => statusEl.classList.add('hidden'), 250);
+      }).catch(showError);
+    }
+  </script>
+</body>
+</html>
+

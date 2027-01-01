@@ -363,10 +363,11 @@ func _ready() -> void:
 		"post_fx": post_fx,
 	})
 
-	# 10K. V9 Godot 4.8 Metal 3D Gaussian Splatting (.ply/.splat) Drop-In Slot System (Ready for iPhone Scans!)
-	gaussian_splats = GaussianSplatLoader.new()
-	add_child(gaussian_splats)
-	gaussian_splats.setup(world_data)
+	# 10K. V9 Godot 4.8 Metal 3D Gaussian Splatting (.ply/.splat) Drop-In Slot System (Desktop Metal only)
+	if not OS.has_feature("web"):
+		gaussian_splats = GaussianSplatLoader.new()
+		add_child(gaussian_splats)
+		gaussian_splats.setup(world_data)
 
 	# 11. V11-D2 Dynamic 4km Bubble-Streamed Solid AI Traffic (83 Vehicles + Live PBOT Signal Obeyance!)
 	traffic_mgr = TrafficManager.new()
@@ -519,7 +520,7 @@ func _ready() -> void:
 				debrief.complete_incident("GAS MAIN SECURED")
 	)
 
-	# 13G. V11-WEB1 Mobile Multitouch Thumbsticks & Driving Pedals (Auto-Enabled on Touchscreens, [F2] Preview on Desktop!)
+	# 13G. V11-WEB1 Mobile Multitouch Thumbsticks & Driving Pedals (Auto-Enabled on Touchscreens & Mobile Web, [F2] Toggle on Desktop!)
 	mobile_touch = preload("res://scripts/mobile_touch_controls.gd").new()
 	add_child(mobile_touch)
 	mobile_touch.action_pressed.connect(_on_touch_action_pressed)
@@ -528,6 +529,10 @@ func _ready() -> void:
 		if engine9.is_driven: engine9.handle_mouse_look(d)
 		else: player.handle_mouse_look(d)
 	)
+	if OS.has_feature("web") and (mobile_touch.is_enabled() or DisplayServer.is_touchscreen_available()):
+		mobile_touch.set_enabled(true)
+		if hud and hud.has_method("set_mobile_mode"): hud.set_mobile_mode(true)
+		if minimap_hud and minimap_hud.has_method("set_mobile_mode"): minimap_hud.set_mobile_mode(true)
 
 	# 13H. V11-PAD1 GTA-Style 8-Slice Radial Action Wheel (Hold LB/L1 or Tab), Bluetooth Gamepad Shortcuts & Auto-Glyphs!
 	# Added strictly AFTER mobile_touch so raw touches see radial wheel first!
@@ -560,6 +565,13 @@ func _ready() -> void:
 		mouse_captured = false
 		Input.set_mouse_mode(Input.MOUSE_MODE_VISIBLE)
 		_run_v5_visual_and_collision_verification()
+	elif OS.has_feature("web"):
+		# Web browsers require a click gesture for pointer lock, and touchscreens stay uncaptured
+		_set_mouse_capture(false)
+		# Keep WebGL2 mobile frame rate crisp by tightening tree & prop draw horizons
+		for tn in nodes_trees:
+			if tn is GeometryInstance3D:
+				(tn as GeometryInstance3D).visibility_range_end = minf((tn as GeometryInstance3D).visibility_range_end if (tn as GeometryInstance3D).visibility_range_end > 0.0 else 260.0, 260.0)
 	else:
 		_set_mouse_capture(true)
 
@@ -640,8 +652,9 @@ func _load_v5_pbr_world() -> void:
 	# 3. Seamless 16-Chunk Integrated Concrete Curbs, Gutters, Grass Planting Strips & Continuous Sidewalks across 1.92km!
 	_load_glb_clean("res://assets_v4/pbot_sidewalks_v4.glb", world_root, 1850.0, 1, false)
 
-	# 3B. V9 16-Chunk PGE Overhead Sagging Catenary Power & Telecom Lines (3,013 Poles, 2,727 Continuous Spans!)
-	_load_glb_clean("res://assets_v4/powerlines_fma9_v8.glb", world_root, 1200.0, 1, false)
+	# 3B. V9 16-Chunk PGE Overhead Sagging Catenary Power & Telecom Lines (skipped on WebGL2 to stay under 100 MB Pages limit)
+	if not OS.has_feature("web"):
+		_load_glb_clean("res://assets_v4/powerlines_fma9_v8.glb", world_root, 1200.0, 1, false)
 
 	# 4. 936 SOLID-WALL 4x4 Chunked Walk-In Core Buildings + REALISTIC Shingled/Parapet Roofs (WITH SHADOWS!)
 	var b_in := _load_glb_clean("res://assets_v4/buildings_inner_v4.glb", world_root, 900.0, 1, true)
@@ -664,9 +677,10 @@ func _load_v5_pbr_world() -> void:
 	var land := _load_glb_clean("res://assets_v4/landmarks_v4.glb", world_root, 0.0, 1, true)
 	if land: _collect_named_nodes(land)
 
-	# 7. Tactical Overlays (Layer 8 = excluded from mirrors + NO shadows!)
-	var tact := _load_glb_clean("res://assets_v4/tactical_v4.glb", world_root, 0.0, 8, false)
-	if tact: _collect_named_nodes(tact)
+	# 7. Tactical Overlays (Layer 8 = excluded from mirrors + NO shadows; skipped on WebGL2)
+	if not OS.has_feature("web"):
+		var tact := _load_glb_clean("res://assets_v4/tactical_v4.glb", world_root, 0.0, 8, false)
+		if tact: _collect_named_nodes(tact)
 
 
 func _strip_legacy_red_flagpole(root: Node) -> void:
@@ -1394,6 +1408,8 @@ func _on_layer_toggled(key: String, vis: bool) -> void:
 
 
 func _set_mouse_capture(cap: bool) -> void:
+	if cap and ((mobile_touch != null and mobile_touch.is_enabled()) or (OS.has_feature("web") and DisplayServer.is_touchscreen_available())):
+		cap = false
 	mouse_captured = cap
 	Input.set_mouse_mode(Input.MOUSE_MODE_CAPTURED if cap else Input.MOUSE_MODE_VISIBLE)
 

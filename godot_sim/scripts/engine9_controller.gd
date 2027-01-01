@@ -486,6 +486,9 @@ func _create_mirror_unit(
 
 
 func _build_live_mirrors() -> void:
+	# Skip 3 extra SubViewport render passes on WebGL2 / iOS Safari to stay inside browser GPU & RAM budget
+	if OS.has_feature("web"):
+		return
 	var lm := _create_mirror_unit(
 		"LeftWestCoastMirror",
 		Vector3(-1.472, 2.06, -3.932), Vector3(0.0, 18.0, 0.0), Vector2(0.22, 0.45),

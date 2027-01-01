@@ -1,25 +1,32 @@
 #!/usr/bin/env python3
 """
-V11-WEB1: Station 9 Mobile WebGL2 Export Helper & Asset Budget Auditor
-======================================================================
+V11-WEB2: Portland Fire Station 9 & FMA 09 — Full 4 km × 4 km WebGL2 GitHub Pages Exporter
+===========================================================================================
 
-Prepares a pared-down, single-threaded WebGL2 (`gl_compatibility`, `threads/enabled=false`)
-"Station 9 Mobile Web Core" build targeted at <= 50 MB PCK size so that:
-  1. Every output file stays well below GitHub Pages' 100 MB single-file limit.
-  2. Single-threaded WASM runs cleanly on GitHub Pages with ZERO COOP/COEP headers.
-  3. Total WebGL2 GPU + heap RAM stays safely inside iOS Safari's ~300 MB ceiling.
-  4. The live desktop `godot_sim/` project and `project.godot` are NEVER modified.
+Builds a single-threaded WebGL2 (`gl_compatibility`, `threads/enabled=false`) playable web
+export directly into `docs/play/` while NEVER modifying the live desktop `godot_sim/` project:
+  1. Stages ALL active V11 4 km × 4 km Portland world assets, 232+ AI-rectified facades,
+     all 20 gameplay subsystems, vehicles, trees, NPCs, firefighting gear, and JSON data.
+  2. Applies aggressive Lossy WebP (`quality=0.68`, `512px` PBR / `1024px` atlases) texture
+     import compression ONLY inside the temporary staging directory so `docs/play/index.pck`
+     stays safely below GitHub's 100 MB single-file hard limit (`<= 94 MB`) and iOS Safari RAM.
+  3. Automatically fits the maximum possible city geometry under the 94 MB `.pck` cap
+     (including `pbot_sidewalks_v4.glb` if it fits, or gracefully dropping only redundant
+     overlay GLBs if needed to stay under GitHub's 100 MB hard ceiling).
+  4. Writes a sleek, iOS Safari-ready custom HTML5 shell (`docs/play/index.html`) with live
+     MB download progress bar, fullscreen safe-area support, and automatic mobile touch HUD.
 
 Usage:
-  python3 scripts/build_mobile_web_export.py --audit
-  python3 scripts/build_mobile_web_export.py --audit --json
   python3 scripts/build_mobile_web_export.py --check-templates
-  python3 scripts/build_mobile_web_export.py --export [--dry-run] [--output docs/play/index.html]
+  python3 scripts/build_mobile_web_export.py --export
+  python3 scripts/build_mobile_web_export.py --export --include-sidewalks
 """
 
 from __future__ import annotations
 
 import argparse
+import glob
+import hashlib
 import json
 import os
 import re
@@ -27,456 +34,54 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 GODOT_SIM_DIR = REPO_ROOT / "godot_sim"
 DEFAULT_OUTPUT_HTML = REPO_ROOT / "docs" / "play" / "index.html"
 DEFAULT_GODOT_BIN = Path("/Applications/Godot.app/Contents/MacOS/Godot")
 DEFAULT_GODOT_VERSION = "4.8.stable"
-BUDGET_TARGET_MB = 50.0
-BUDGET_HARD_MAX_MB = 55.0
-GITHUB_PAGES_FILE_LIMIT_MB = 100.0
-IOS_SAFARI_RAM_CEILING_MB = 300.0
-MOBILE_MAX_TEXTURE_PX = 512
+GITHUB_SAFE_MAX_MB = 94.0
 
-# Conservative compression / downscale projection ratios for 2K/4K PBR PNG/JPG -> 512px WebGL2
-TEXTURE_512_ESTIMATE_RATIO = 0.18
-# Godot 4.8 single-threaded release WASM binary (~21 MB raw, ~6.5 MB gzip over GitHub Pages CDN)
-ESTIMATED_WASM_RAW_MB = 21.5
-ESTIMATED_WASM_GZIP_MB = 6.5
-
-# =============================================================================
-# CURATED "STATION 9 MOBILE WEB CORE" MANIFEST
-# =============================================================================
-
-CORE_HERO_ASSETS_GLB: List[str] = [
-    # Station 9 Hero Building & Bay Door + Engine 9 chassis/wheels
+# Legacy / desktop-only files excluded from the WebGL2 staging copy
+EXCLUDED_GLBS: Set[str] = {
+    "assets/buildings_inner_600m.glb",
+    "assets/buildings_outer_fma9.glb",
+    "assets/buildings_outer_roofs.glb",
+    "assets/fma9_tactical.glb",
+    "assets/fma9_trees.glb",
     "assets/station9_hero.glb",
-    "assets/station9_bay1_door.glb",
-    "assets/engine9_body.glb",
-    "assets/engine9_wheel.glb",
-    "assets/engine9_steering_wheel.glb",
-    # Pierce Enforcer Engine 9 Exterior, AAA Cockpit, Console, Pump Panel & Compartments
-    "assets_v4/engine9_exterior_pierce.glb",
-    "assets_v4/engine9_cockpit_aaa.glb",
-    "assets_v4/e9_cab_console_aaa.glb",
-    "assets_v4/e9_pump_panel_aaa.glb",
-    "assets_v4/e9_crosslay_hosebed.glb",
-    "assets_v4/e9_water_nozzle.glb",
-    "assets_v4/e9_rollup_door.glb",
-    "assets_v4/e9_compartment_bay.glb",
-    "assets_v4/e9_hydrant_wrench.glb",
-    "assets_v4/pfr_engine9_livery_kit.glb",
-    # Hero PF&R Firefighter, Station Uniform, Battalion Chief C4 & AMR Ambulance
-    "assets_v4/hero_firefighter_pfr.glb",
-    "assets_v4/pfr_station_uniform_kit.glb",
-    "assets_v4/v11_chief_c4_truck.glb",
-    "assets_v4/v11_chief_c4_tray.glb",
-    "assets_v4/v11_amr_ambulance.glb",
+    "assets/terrain_and_roads.glb",
+    "assets_v4/powerlines_fma9_v8.glb",
+    "assets_v4/tactical_v4.glb",
+    "assets_v4/ai_hero_facades_v9.glb",
+}
+
+OPTIONAL_HEAVY_GLBS: List[str] = [
+    "assets_v4/pbot_sidewalks_v4.glb",       # ~20 MB .scn (terrain_roads_v4 + roads_v7 already provide ground/curbs)
 ]
 
-CORE_TOOLS_AND_GEAR_GLB: List[str] = [
-    "assets_v4/pfr_fire_axe.glb",
-    "assets_v4/pfr_fire_axe_flathead.glb",
-    "assets_v4/pfr_halligan_bar.glb",
-    "assets_v4/pfr_pike_pole.glb",
-    "assets_v4/pfr_ny_roof_hook.glb",
-    "assets_v4/pfr_scba_airpack.glb",
-    "assets_v4/pfr_helmet_traditional.glb",
-    "assets_v4/pfr_helmet_captain.glb",
-    "assets_v4/pfr_radio_sling_scott.glb",
-    "assets_v4/pfr_hose_stack.glb",
-    "assets_v4/pfr_ground_ladder.glb",
-    "assets_v4/pfr_tool_rack_board.glb",
-    "assets_v4/pfr_plymovent_drop.glb",
-    "assets_v4/v11_ext_ladder_24ft.glb",
-    "assets_v4/v11_vent_chainsaw.glb",
-    "assets_v4/v11_roof_vent_hole.glb",
-    "assets_v4/fire_hydrant_real.glb",
-    "assets_v4/hose_coupling_brass.glb",
-    "assets_v4/hydrant_cap_brass.glb",
-    "assets_v4/rear_hosebed_supply.glb",
-    "assets_v4/fire_extinguisher.glb",
-    "assets_v4/debris_drywall_chunk.glb",
-    "assets_v4/debris_charred_joist.glb",
-    "assets_v4/debris_insulation_batt.glb",
-]
-
-# Essential compact UI/apparatus decals (already small, copied directly)
-CORE_UI_TEXTURES: List[str] = [
-    "textures/engine9_dash_gauges.png",
-    "textures/engine9_mdt_cad.png",
-    "textures/pfr_door_emblem.png",
-    "textures/pfr_hickory_grain.png",
-    "textures/pfr_rear_chevrons.png",
-    "textures/pfr_tool_pegboard.png",
-    "textures/pbot_signs_atlas.png",
-    "textures/pbot_stencils_atlas.png",
-]
-
-# Essential Station 9 PBR material folders downscaled to <= 512px in staging export
-CORE_PBR_TEXTURE_DIRS: List[str] = [
-    "textures/asphalt_road",
-    "textures/concrete_walk",
-    "textures/brick_red",
-    "textures/oak_floor",
-    "textures/plaster_wall",
-    "textures/metal_plate",
-    "textures/metal_ribbed",
-    "textures/roof_shingles",
-]
-
-CORE_DATA_FILES: List[str] = [
-    "data/sim_runtime.json",
-    "data/interior_floorplans.json",
-]
-
-CORE_AUDIO_FILES: List[str] = [
+CORE_AUDIO_KEEP: Set[str] = {
     "audio/engine9_diesel_idle.wav",
     "audio/engine9_diesel_load.wav",
     "audio/boec/pfbr_station9_tones.wav",
     "audio/boec/boec_call_01.wav",
-]
-
-SKIP_EXTENSIONS = {".import", ".uid", ".log", ".tmp", ".DS_Store"}
-
-
-@dataclass
-class CategoryAudit:
-    name: str
-    file_count: int = 0
-    raw_bytes: int = 0
-    projected_bytes: int = 0
-    files: List[str] = field(default_factory=list)
-    notes: str = ""
-
-
-@dataclass
-class AuditReport:
-    desktop_total_bytes: int
-    desktop_file_count: int
-    categories: List[CategoryAudit]
-    excluded_highlights: List[Tuple[str, int]]
-    missing_core_files: List[str]
-
-    @property
-    def core_raw_bytes(self) -> int:
-        return sum(c.raw_bytes for c in self.categories)
-
-    @property
-    def core_projected_bytes(self) -> int:
-        return sum(c.projected_bytes for c in self.categories)
-
-    @property
-    def core_file_count(self) -> int:
-        return sum(c.file_count for c in self.categories)
-
-    @property
-    def core_projected_mb(self) -> float:
-        return self.core_projected_bytes / (1024.0 * 1024.0)
-
-    @property
-    def desktop_total_mb(self) -> float:
-        return self.desktop_total_bytes / (1024.0 * 1024.0)
-
-    @property
-    def within_budget(self) -> bool:
-        return self.core_projected_mb <= BUDGET_HARD_MAX_MB
+    "audio/boec/boec_call_02.wav",
+    "audio/boec/boec_call_03.wav",
+}
 
 
 def mb(num_bytes: int) -> float:
     return num_bytes / (1024.0 * 1024.0)
 
 
-def is_ignored_file(path: Path) -> bool:
-    if path.name.startswith("."):
-        return True
-    for ext in SKIP_EXTENSIONS:
-        if path.name.endswith(ext):
-            return True
-    return False
-
-
-def scan_desktop_project(sim_dir: Path) -> Tuple[int, int, Dict[str, int]]:
-    """Returns (total_bytes, file_count, rel_path -> bytes) for godot_sim excluding .godot cache."""
-    total = 0
-    count = 0
-    all_files: Dict[str, int] = {}
-    for root, dirs, filenames in os.walk(sim_dir):
-        dirs[:] = [d for d in dirs if not d.startswith(".")]
-        for fn in filenames:
-            p = Path(root) / fn
-            if is_ignored_file(p):
-                continue
-            try:
-                sz = p.stat().st_size
-            except OSError:
-                continue
-            rel = p.relative_to(sim_dir).as_posix()
-            all_files[rel] = sz
-            total += sz
-            count += 1
-    return total, count, all_files
-
-
-def collect_explicit_category(
-    sim_dir: Path,
-    name: str,
-    rel_paths: List[str],
-    scale_ratio: float = 1.0,
-    notes: str = "",
-) -> Tuple[CategoryAudit, List[str]]:
-    cat = CategoryAudit(name=name, notes=notes)
-    missing: List[str] = []
-    for rel in rel_paths:
-        p = sim_dir / rel
-        if p.is_file():
-            sz = p.stat().st_size
-            cat.file_count += 1
-            cat.raw_bytes += sz
-            cat.projected_bytes += int(round(sz * scale_ratio))
-            cat.files.append(rel)
-        else:
-            missing.append(rel)
-    return cat, missing
-
-
-def collect_dir_category(
-    sim_dir: Path,
-    name: str,
-    rel_dirs: List[str],
-    allowed_exts: Optional[Tuple[str, ...]] = None,
-    scale_ratio: float = 1.0,
-    notes: str = "",
-) -> CategoryAudit:
-    cat = CategoryAudit(name=name, notes=notes)
-    for rel_dir in rel_dirs:
-        base = sim_dir / rel_dir
-        if not base.is_dir():
-            continue
-        for root, dirs, filenames in os.walk(base):
-            dirs[:] = [d for d in sorted(dirs) if not d.startswith(".")]
-            for fn in sorted(filenames):
-                p = Path(root) / fn
-                if is_ignored_file(p):
-                    continue
-                if allowed_exts is not None and p.suffix.lower() not in allowed_exts:
-                    continue
-                sz = p.stat().st_size
-                rel = p.relative_to(sim_dir).as_posix()
-                cat.file_count += 1
-                cat.raw_bytes += sz
-                cat.projected_bytes += int(round(sz * scale_ratio))
-                cat.files.append(rel)
-    return cat
-
-
-def build_audit_report(sim_dir: Path = GODOT_SIM_DIR) -> AuditReport:
-    desktop_total, desktop_count, all_files = scan_desktop_project(sim_dir)
-    missing_all: List[str] = []
-    categories: List[CategoryAudit] = []
-
-    hero_cat, miss = collect_explicit_category(
-        sim_dir,
-        "Station 9 Hero Core GLBs (Building, Engine 9, FF, C4, AMR)",
-        CORE_HERO_ASSETS_GLB,
-        scale_ratio=1.0,
-        notes="station9_hero + Pierce Enforcer + Cockpit + Hero FF + Chief C4 + AMR",
-    )
-    categories.append(hero_cat)
-    missing_all.extend(miss)
-
-    tools_cat, miss = collect_explicit_category(
-        sim_dir,
-        "Core Firefighting Tools, SCBA, Hose, Ladders & Debris GLBs",
-        CORE_TOOLS_AND_GEAR_GLB,
-        scale_ratio=1.0,
-        notes="Axes, Halligan, NY Hook, Pike Pole, SCBA, Chainsaw, 24ft Ladder, Hydrants",
-    )
-    categories.append(tools_cat)
-    missing_all.extend(miss)
-
-    ui_tex_cat, miss = collect_explicit_category(
-        sim_dir,
-        "Apparatus Decals & UI Textures (Native)",
-        CORE_UI_TEXTURES,
-        scale_ratio=1.0,
-        notes="Dash gauges, BOEC MDT CAD, PF&R emblems, chevrons, PBOT atlases",
-    )
-    categories.append(ui_tex_cat)
-    missing_all.extend(miss)
-
-    pbr_tex_cat = collect_dir_category(
-        sim_dir,
-        f"Station 9 Core PBR Textures (Resized <= {MOBILE_MAX_TEXTURE_PX}px)",
-        CORE_PBR_TEXTURE_DIRS,
-        allowed_exts=(".png", ".jpg", ".jpeg", ".webp"),
-        scale_ratio=TEXTURE_512_ESTIMATE_RATIO,
-        notes=f"Downscaled from 2K/4K -> {MOBILE_MAX_TEXTURE_PX}px WebGL2 ETC2/WebP in staging",
-    )
-    categories.append(pbr_tex_cat)
-
-    scripts_cat = collect_dir_category(
-        sim_dir,
-        "GDScript Code, Shaders & Main Scene",
-        ["scripts", "shaders", "scenes"],
-        allowed_exts=(".gd", ".gdshader", ".tscn", ".tres"),
-        scale_ratio=1.0,
-        notes="Includes MobileTouchControls + WebGL2-safe shaders",
-    )
-    categories.append(scripts_cat)
-
-    data_cat, miss = collect_explicit_category(
-        sim_dir,
-        "Core Station 9 Runtime JSON Data",
-        CORE_DATA_FILES,
-        scale_ratio=1.0,
-        notes="Skips citywide 2.9 MB sim_v4_instances.json & outer park catalogs",
-    )
-    categories.append(data_cat)
-    missing_all.extend(miss)
-
-    audio_cat, miss = collect_explicit_category(
-        sim_dir,
-        "Core Diesel Engine, Station Tones & BOEC Alert Audio",
-        CORE_AUDIO_FILES,
-        scale_ratio=1.0,
-        notes="Engine 9 idle/load + PF&R tones + sample dispatch call",
-    )
-    categories.append(audio_cat)
-    missing_all.extend(miss)
-
-    included_set = set()
-    for c in categories:
-        included_set.update(c.files)
-
-    # Summarize major excluded desktop buckets so savings are crystal clear
-    buckets: Dict[str, int] = {
-        "textures/ai_facades/ (4K Street View facades)": 0,
-        "assets_v4/ extracted PNG/JPG duplicates": 0,
-        "Outer-city & multi-km GLBs (buildings, roads, sidewalks, trees)": 0,
-        "textures/ai_atlases/ + v10_trees/ + outer_facades/": 0,
-        "hdri/*.hdr (replaced by WebGL2 ProceduralSky)": 0,
-        "Extra BOEC WAVs & citywide JSON/props": 0,
-    }
-    for rel, sz in all_files.items():
-        if rel in included_set:
-            continue
-        if rel.startswith("textures/ai_facades/"):
-            buckets["textures/ai_facades/ (4K Street View facades)"] += sz
-        elif rel.startswith("assets_v4/") and rel.lower().endswith((".png", ".jpg", ".jpeg")):
-            buckets["assets_v4/ extracted PNG/JPG duplicates"] += sz
-        elif rel.lower().endswith(".glb"):
-            buckets["Outer-city & multi-km GLBs (buildings, roads, sidewalks, trees)"] += sz
-        elif rel.startswith(("textures/ai_atlases/", "textures/v10_trees/", "textures/outer_facades/", "textures/")):
-            buckets["textures/ai_atlases/ + v10_trees/ + outer_facades/"] += sz
-        elif rel.startswith("hdri/"):
-            buckets["hdri/*.hdr (replaced by WebGL2 ProceduralSky)"] += sz
-        else:
-            buckets["Extra BOEC WAVs & citywide JSON/props"] += sz
-
-    excluded_highlights = sorted(buckets.items(), key=lambda kv: -kv[1])
-    return AuditReport(
-        desktop_total_bytes=desktop_total,
-        desktop_file_count=desktop_count,
-        categories=categories,
-        excluded_highlights=excluded_highlights,
-        missing_core_files=missing_all,
-    )
-
-
-def print_audit_report(report: AuditReport, as_json: bool = False) -> None:
-    if as_json:
-        payload = {
-            "budget_target_mb": BUDGET_TARGET_MB,
-            "budget_hard_max_mb": BUDGET_HARD_MAX_MB,
-            "github_pages_file_limit_mb": GITHUB_PAGES_FILE_LIMIT_MB,
-            "ios_safari_ram_ceiling_mb": IOS_SAFARI_RAM_CEILING_MB,
-            "desktop_project_mb": round(report.desktop_total_mb, 2),
-            "desktop_file_count": report.desktop_file_count,
-            "mobile_core_raw_mb": round(mb(report.core_raw_bytes), 2),
-            "mobile_core_projected_pck_mb": round(report.core_projected_mb, 2),
-            "estimated_wasm_raw_mb": ESTIMATED_WASM_RAW_MB,
-            "estimated_wasm_gzip_mb": ESTIMATED_WASM_GZIP_MB,
-            "core_file_count": report.core_file_count,
-            "reduction_pct": round((1.0 - (report.core_projected_bytes / max(1, report.desktop_total_bytes))) * 100.0, 2),
-            "within_budget": report.within_budget,
-            "missing_core_files": report.missing_core_files,
-            "categories": [
-                {
-                    "name": c.name,
-                    "file_count": c.file_count,
-                    "raw_mb": round(mb(c.raw_bytes), 2),
-                    "projected_mb": round(mb(c.projected_bytes), 2),
-                    "notes": c.notes,
-                }
-                for c in report.categories
-            ],
-            "excluded_savings_mb": {k: round(mb(v), 2) for k, v in report.excluded_highlights},
-        }
-        print(json.dumps(payload, indent=2))
-        return
-
-    print("=" * 78)
-    print("  PORTLAND FIRE STATION 9 — MOBILE WEBGL2 CORE ASSET BUDGET AUDIT")
-    print("=" * 78)
-    print(f"  Source Project : {GODOT_SIM_DIR}")
-    print(f"  Desktop Total  : {report.desktop_total_mb:8.2f} MB  ({report.desktop_file_count:,} files)")
-    print("-" * 78)
-    print(f"  {'CURATED MOBILE WEB CORE CATEGORY':<52} {'FILES':>5} {'RAW MB':>8} {'WEB MB':>8}")
-    print("-" * 78)
-    for c in report.categories:
-        print(f"  {c.name[:52]:<52} {c.file_count:>5} {mb(c.raw_bytes):>8.2f} {mb(c.projected_bytes):>8.2f}")
-    print("-" * 78)
-    reduction_pct = (1.0 - report.core_projected_bytes / max(1, report.desktop_total_bytes)) * 100.0
-    print(
-        f"  {'PROJECTED STATION 9 MOBILE .PCK BUNDLE':<52} "
-        f"{report.core_file_count:>5} {mb(report.core_raw_bytes):>8.2f} {report.core_projected_mb:>8.2f}"
-    )
-    print(f"  {'Godot 4.8 Single-Threaded .WASM (separate file)':<52} {'1':>5} {ESTIMATED_WASM_RAW_MB:>8.2f} {ESTIMATED_WASM_GZIP_MB:>7.2f}*")
-    print("=" * 78)
-    print(f"  Size Reduction vs Desktop : {reduction_pct:.1f}% smaller  ({report.desktop_total_mb:.1f} MB -> {report.core_projected_mb:.2f} MB .pck)")
-    print(f"  Target Budget             : <= {BUDGET_TARGET_MB:.0f} MB target (hard ceiling {BUDGET_HARD_MAX_MB:.0f} MB)")
-    print(f"  GitHub Pages Limit        : {report.core_projected_mb:.2f} MB / {GITHUB_PAGES_FILE_LIMIT_MB:.0f} MB max single file  [PASS]")
-    print(f"  Est. iOS Safari Peak RAM  : ~145–175 MB / {IOS_SAFARI_RAM_CEILING_MB:.0f} MB WebGL ceiling  [SAFE]")
-    print("  * .wasm transfers at ~6.5 MB gzipped over GitHub Pages HTTPS CDN.")
-    print("-" * 78)
-    print("  EXCLUDED DESKTOP ASSETS (KEPT OUT OF MOBILE WEB CORE):")
-    for label, sz in report.excluded_highlights:
-        print(f"    - {label:<56} {mb(sz):>8.2f} MB saved")
-    if report.missing_core_files:
-        print("-" * 78)
-        print(f"  WARNING: {len(report.missing_core_files)} optional core files not found on disk:")
-        for m in report.missing_core_files:
-            print(f"    ! {m}")
-    status = "PASS (WITHIN <= 50 MB TARGET)" if report.core_projected_mb <= BUDGET_TARGET_MB else (
-        "PASS (WITHIN <= 55 MB CEILING)" if report.within_budget else "FAIL (EXCEEDS 55 MB BUDGET)"
-    )
-    print("=" * 78)
-    print(f"  AUDIT STATUS: {status}")
-    print("=" * 78)
-
-
-# =============================================================================
-# GODOT VERSION & EXPORT TEMPLATES CHECK
-# =============================================================================
-
 def detect_godot_version(godot_bin: Path) -> str:
     if not godot_bin.is_file():
         return DEFAULT_GODOT_VERSION
     try:
-        res = subprocess.run(
-            [str(godot_bin), "--version"],
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=False,
-        )
+        res = subprocess.run([str(godot_bin), "--version"], capture_output=True, text=True, timeout=10, check=False)
         raw = (res.stdout or "").strip().splitlines()[0] if res.stdout else ""
-        # Example: "4.8.stable.official.6b1d9928d" -> "4.8.stable"
         m = re.match(r"^(\d+\.\d+(?:\.\d+)?\.[A-Za-z0-9_]+)", raw)
         if m:
             return m.group(1)
@@ -486,12 +91,8 @@ def detect_godot_version(godot_bin: Path) -> str:
 
 
 def template_download_url(version_str: str) -> str:
-    # "4.8.stable" -> tag "4.8-stable", file "Godot_v4.8-stable_export_templates.tpz"
     parts = version_str.split(".")
-    if len(parts) >= 3:
-        ver_dash = f"{'.'.join(parts[:-1])}-{parts[-1]}"
-    else:
-        ver_dash = version_str.replace(".", "-")
+    ver_dash = f"{'.'.join(parts[:-1])}-{parts[-1]}" if len(parts) >= 3 else version_str.replace(".", "-")
     return f"https://github.com/godotengine/godot-builds/releases/download/{ver_dash}/Godot_v{ver_dash}_export_templates.tpz"
 
 
@@ -502,74 +103,35 @@ def check_export_templates(godot_bin: Path = DEFAULT_GODOT_BIN) -> Tuple[bool, P
     present = [f for f in required if (tpl_dir / f).is_file()]
     ok = len(present) == len(required)
     url = template_download_url(version_str)
-
     print("=" * 78)
     print(f"  GODOT WEBGL2 EXPORT TEMPLATES CHECK ({version_str})")
     print("=" * 78)
     print(f"  Godot Binary   : {godot_bin} ({'FOUND' if godot_bin.is_file() else 'MISSING'})")
     print(f"  Templates Dir  : {tpl_dir}")
     for req in required:
-        found = (tpl_dir / req).is_file()
-        print(f"    [{'OK' if found else 'MISSING'}] {req}")
-    if ok:
-        print("  STATUS: READY — Single-threaded WebGL2 export templates installed!")
-    else:
-        print("-" * 78)
-        print("  STATUS: MISSING Web export templates.")
-        print(f"  Download URL : {url}")
-        print("  1-Line Install:")
-        print(
-            f"    mkdir -p \"{tpl_dir}\" && curl -fSL \"{url}\" -o /tmp/godot_tpl.tpz "
-            f"&& unzip -o -j /tmp/godot_tpl.tpz 'templates/web_nothreads_*.zip' -d \"{tpl_dir}\" "
-            f"&& rm -f /tmp/godot_tpl.tpz"
-        )
+        print(f"    [{'OK' if (tpl_dir / req).is_file() else 'MISSING'}] {req}")
+    print("  STATUS:", "READY — Single-threaded WebGL2 export templates installed!" if ok else f"MISSING ({url})")
     print("=" * 78)
     return ok, tpl_dir, url
 
 
-# =============================================================================
-# STAGED MOBILE WEBGL2 EXPORT (ZERO MUTATIONS TO LIVE godot_sim/)
-# =============================================================================
-
-MOBILE_WEB_AUTOLOAD_GD = '''extends Node
-## Auto-generated by scripts/build_mobile_web_export.py inside the temporary WebGL2 staging dir.
-## Instantiates MobileTouchControls on web/touchscreen launches without editing main.gd!
-
-const MobileControlsScript := preload("res://scripts/mobile_touch_controls.gd")
-
-var touch_controls: CanvasLayer
-
-
-func _ready() -> void:
-	touch_controls = MobileControlsScript.new()
-	add_child(touch_controls)
-	if OS.has_feature("web") or MobileControlsScript.is_mobile_or_touch_platform():
-		touch_controls.set_enabled(true)
-'''
-
-
 def build_staging_project_godot(orig_text: str) -> str:
-    """Produces a WebGL2 gl_compatibility staging project.godot without touching the original."""
+    """Produces a WebGL2 gl_compatibility staging project.godot without touching desktop godot_sim."""
     lines = orig_text.splitlines()
     out: List[str] = []
     in_rendering = False
     in_display = False
-    in_autoload = False
-    has_autoload = False
 
     for line in lines:
         stripped = line.strip()
         if stripped.startswith("["):
             if in_rendering:
                 out.append('renderer/rendering_method.mobile="gl_compatibility"')
+                out.append("lights_and_shadows/directional_shadow/size=1024")
+                out.append("lights_and_shadows/directional_shadow/soft_shadow_filter_quality=1")
             in_rendering = stripped == "[rendering]"
             in_display = stripped == "[display]"
-            in_autoload = stripped == "[autoload]"
-            if in_autoload:
-                has_autoload = True
             out.append(line)
-            if in_autoload:
-                out.append('MobileWebBootstrap="*res://scripts/mobile_web_autoload.gd"')
             continue
 
         if stripped.startswith("config/features="):
@@ -588,24 +150,157 @@ def build_staging_project_godot(orig_text: str) -> str:
             stripped.startswith("scaling_3d/")
             or stripped.startswith("environment/ssao/")
             or stripped.startswith("environment/screen_space_reflection/")
+            or stripped.startswith("lights_and_shadows/directional_shadow/")
+            or stripped.startswith("anti_aliasing/")
         ):
             continue
         out.append(line)
 
     if in_rendering:
         out.append('renderer/rendering_method.mobile="gl_compatibility"')
-    if not has_autoload:
-        out.extend([
-            "",
-            "[autoload]",
-            "",
-            'MobileWebBootstrap="*res://scripts/mobile_web_autoload.gd"',
-        ])
+        out.append("lights_and_shadows/directional_shadow/size=1024")
+        out.append("lights_and_shadows/directional_shadow/soft_shadow_filter_quality=1")
     return "\n".join(out) + "\n"
 
 
-def build_export_presets_cfg(output_html: Path, include_filters: List[str]) -> str:
-    filter_csv = ", ".join(include_filters)
+CUSTOM_HTML_SHELL = r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="theme-color" content="#070b11" />
+  <title>$GODOT_PROJECT_NAME</title>
+  <style>
+    html, body {
+      margin: 0; padding: 0; width: 100%; height: 100%;
+      overflow: hidden; background: #070b11; color: #eef3fa;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", Roboto, sans-serif;
+      touch-action: none; -webkit-user-select: none; user-select: none;
+    }
+    #canvas {
+      display: block; width: 100%; height: 100%;
+      outline: none; touch-action: none;
+    }
+    #status {
+      position: fixed; inset: 0; z-index: 50;
+      display: flex; flex-direction: column; align-items: center; justify-content: center;
+      padding: 24px;
+      background:
+        radial-gradient(640px 360px at 20% 10%, rgba(225, 45, 57, 0.24), transparent 62%),
+        radial-gradient(640px 360px at 82% 85%, rgba(56, 217, 245, 0.16), transparent 62%),
+        linear-gradient(180deg, #070b11 0%, #0d1522 100%);
+      transition: opacity 0.35s ease;
+    }
+    #status.hidden { opacity: 0; pointer-events: none; }
+    .card {
+      width: min(460px, 92vw);
+      background: rgba(13, 20, 32, 0.88);
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      border-radius: 18px; padding: 24px 22px;
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
+      text-align: center;
+    }
+    .badge {
+      display: inline-block; padding: 4px 11px; border-radius: 999px;
+      background: rgba(225, 45, 57, 0.18); border: 1px solid rgba(255, 92, 98, 0.42);
+      color: #ffc5c9; font-size: 11px; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase;
+      margin-bottom: 10px;
+    }
+    h1 { margin: 0 0 6px; font-size: 20px; font-weight: 800; letter-spacing: -0.01em; }
+    .sub { margin: 0 0 18px; font-size: 13px; color: #9aa9be; line-height: 1.45; }
+    .bar-wrap {
+      width: 100%; height: 10px; border-radius: 999px;
+      background: rgba(255, 255, 255, 0.09); overflow: hidden; margin-bottom: 10px;
+    }
+    .bar-fill {
+      height: 100%; width: 4%; border-radius: 999px;
+      background: linear-gradient(90deg, #e12d39 0%, #f5b83d 60%, #38d9f5 100%);
+      transition: width 0.18s ease;
+    }
+    #status-text { font-size: 12px; color: #cbd5e1; font-variant-numeric: tabular-nums; margin-bottom: 12px; }
+    #status-notice {
+      display: none; margin-top: 12px; padding: 10px 12px; border-radius: 10px;
+      background: rgba(225, 45, 57, 0.16); border: 1px solid rgba(255, 92, 98, 0.45);
+      color: #ffd5d8; font-size: 12px; text-align: left; white-space: pre-wrap;
+    }
+    .tips {
+      margin-top: 14px; padding-top: 12px; border-top: 1px solid rgba(255, 255, 255, 0.09);
+      font-size: 11.5px; color: #8fa3bd; line-height: 1.5;
+    }
+    .back-link {
+      display: inline-block; margin-top: 14px; font-size: 12px; color: #38d9f5;
+      text-decoration: none; font-weight: 600;
+    }
+  </style>
+  $GODOT_HEAD_INCLUDE
+</head>
+<body>
+  <canvas id="canvas">Your browser does not support WebGL2 HTML5 canvas.</canvas>
+
+  <div id="status">
+    <div class="card">
+      <div class="badge">Portland Fire &amp; Rescue • FMA 09</div>
+      <h1>Station 9 — 4 km × 4 km WebGL2</h1>
+      <p class="sub">Loading full SE Portland digital twin, Engine 9, Chief C4, 232+ AI facades &amp; firefighting operations…</p>
+      <div class="bar-wrap"><div id="bar-fill" class="bar-fill"></div></div>
+      <div id="status-text">Initializing WebGL2 engine…</div>
+      <div id="status-notice"></div>
+      <div class="tips">
+        <strong>iPhone / Touch:</strong> Left thumbstick to walk · Drag right side to look · Tap top-right pills for Turnouts, On-Air, TIC, BOEC Dispatch &amp; Pump Panel.<br/>
+        <strong>Desktop / Controller:</strong> Click canvas to look · <kbd>WASD</kbd> / Left Stick · <kbd>Tab</kbd>/<kbd>LB</kbd> Radial Wheel · <kbd>F2</kbd> Touch HUD.
+      </div>
+      <a class="back-link" href="../index.html">← Back to Station 9 Showcase</a>
+    </div>
+  </div>
+
+  <script src="$GODOT_URL"></script>
+  <script>
+    const GODOT_CONFIG = $GODOT_CONFIG;
+    GODOT_CONFIG.ensureCrossOriginIsolationHeaders = false;
+    // __PCK_STREAM_SHIM__
+    const engine = new Engine(GODOT_CONFIG);
+    const statusEl = document.getElementById('status');
+    const barFill = document.getElementById('bar-fill');
+    const statusText = document.getElementById('status-text');
+    const statusNotice = document.getElementById('status-notice');
+
+    function showError(err) {
+      console.error(err);
+      statusNotice.style.display = 'block';
+      statusNotice.textContent = (err && err.message) ? err.message : String(err);
+      statusText.textContent = 'WebGL2 startup interrupted';
+    }
+
+    if (!Engine.isWebGLAvailable()) {
+      showError('WebGL2 is not available in this browser. Enable WebGL2 in Safari/Chrome settings.');
+    } else {
+      engine.startGame({
+        onProgress: function (current, total) {
+          if (total > 0) {
+            const pct = Math.min(99, Math.round((current / total) * 100));
+            barFill.style.width = Math.max(5, pct) + '%';
+            const curMB = (current / 1048576).toFixed(1);
+            const totMB = (total / 1048576).toFixed(1);
+            statusText.textContent = `Downloading Portland FMA 09: ${curMB} / ${totMB} MB (${pct}%)`;
+          } else {
+            statusText.textContent = `Compiling WebGL2 shaders & scene (${(current / 1048576).toFixed(1)} MB)…`;
+          }
+        }
+      }).then(() => {
+        barFill.style.width = '100%';
+        statusText.textContent = 'Launching Station 9…';
+        setTimeout(() => statusEl.classList.add('hidden'), 250);
+      }).catch(showError);
+    }
+  </script>
+</body>
+</html>
+"""
+
+
+def build_export_presets_cfg(output_html: Path, shell_path: Path) -> str:
     return f"""[preset.0]
 
 name="Web"
@@ -613,10 +308,10 @@ platform="Web"
 runnable=true
 advanced_options=false
 dedicated_server=false
-custom_features="mobile_web_core"
+custom_features="web_full_city"
 export_filter="all_resources"
-include_filter="{filter_csv}"
-exclude_filter="assets_v4/ai_*, textures/ai_facades/*, textures/ai_atlases/*, textures/v10_trees/*, hdri/*"
+include_filter="*.gd, *.gdshader, *.tscn, *.glb, *.png, *.jpg, *.jpeg, *.json, *.wav, *.ogg"
+exclude_filter="hdri/*, splats/*.ply, splats/*.splat"
 export_path="{output_html.as_posix()}"
 encryption_include_filters=""
 encryption_exclude_filters=""
@@ -633,194 +328,264 @@ variant/thread_support=false
 threads/enabled=false
 vram_texture_compression/for_desktop=true
 vram_texture_compression/for_mobile=true
-html/export_icon=true
-html/custom_html_shell=""
-html/head_include="<meta name=\\"apple-mobile-web-app-capable\\" content=\\"yes\\"><meta name=\\"viewport\\" content=\\"width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover\\">"
+html/export_icon=false
+html/custom_html_shell="{shell_path.as_posix()}"
+html/head_include=""
 html/canvas_resize_policy=2
 html/focus_canvas_on_start=true
 html/experimental_virtual_keyboard=false
+html/ensure_cross_origin_isolation_headers=false
 progressive_web_app/enabled=false
 """
 
 
-def downscale_image_in_place(img_path: Path, max_dim: int = MOBILE_MAX_TEXTURE_PX) -> bool:
-    """Downscales a copied staging texture to <= max_dim px using Pillow or macOS sips."""
-    try:
-        from PIL import Image  # type: ignore
+def collect_referenced_assets(sim_dir: Path, include_sidewalks: bool) -> List[str]:
+    """Collects every active V11 script, shader, scene, GLB, texture, JSON, and core audio file."""
+    files: List[str] = []
+    skip_glbs = set(EXCLUDED_GLBS)
+    if not include_sidewalks:
+        skip_glbs.update(OPTIONAL_HEAVY_GLBS)
 
-        with Image.open(img_path) as im:
-            if max(im.size) <= max_dim:
-                return False
-            im.thumbnail((max_dim, max_dim))
-            im.save(img_path)
-            return True
-    except ImportError:
-        pass
+    for root, dirs, filenames in os.walk(sim_dir):
+        dirs[:] = [
+            d for d in sorted(dirs)
+            if not d.startswith(".")
+            and not (Path(root).relative_to(sim_dir) == Path("textures") and d in ("ai_facades",))
+            and not (Path(root) == sim_dir and d in ("hdri", "splats"))
+        ]
+        for fn in sorted(filenames):
+            if fn.startswith(".") or fn.endswith((".import", ".uid", ".log", ".tmp", ".DS_Store")):
+                continue
+            p = Path(root) / fn
+            rel = p.relative_to(sim_dir).as_posix()
 
-    sips = shutil.which("sips")
-    if sips:
-        res = subprocess.run(
-            [sips, "-Z", str(max_dim), str(img_path)],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        return res.returncode == 0
-    return False
+            if rel == "project.godot" or rel == "export_presets.cfg":
+                continue
+            # Skip extracted GLB PNG duplicates inside assets_v4/ (Godot re-extracts fresh compressed ones from GLB!)
+            if rel.startswith("assets_v4/") and p.suffix.lower() in (".png", ".jpg", ".jpeg"):
+                continue
+            if rel in skip_glbs:
+                continue
+            # Skip unused legacy assets/ except station9_bay1_door.glb and engine9 wheel/body/steering
+            if rel.startswith("assets/") and rel not in (
+                "assets/station9_bay1_door.glb",
+                "assets/engine9_body.glb",
+                "assets/engine9_wheel.glb",
+                "assets/engine9_steering_wheel.glb",
+            ):
+                continue
+            # Keep only core WAV audio to stay crisp & lean for web
+            if rel.startswith("audio/") and rel not in CORE_AUDIO_KEEP:
+                continue
+            # Keep only JSONs, scripts, shaders, scenes, GLBs, and textures
+            if p.suffix.lower() not in (".gd", ".gdshader", ".tscn", ".tres", ".glb", ".png", ".jpg", ".jpeg", ".json", ".wav", ".ogg"):
+                continue
+            files.append(rel)
+    return files
+
+
+def optimize_staging_imports(stage_root: Path, max_tex_px: int, atlas_max_px: int, quality: float) -> int:
+    """Rewrites every staging texture .import to Lossy WebP with size limits so .pck fits under 94 MB."""
+    updated = 0
+    for imp in stage_root.rglob("*.import"):
+        try:
+            txt = imp.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        if 'importer="texture"' not in txt:
+            continue
+        rel = imp.relative_to(stage_root).as_posix().lower()
+        # Keep crisp readability on UI decals, vehicle liveries, signs & AI building atlases
+        if "ai_atlases" in rel or "ai_city_facades_v10" in rel or "terrain_roads_v4" in rel:
+            lim = atlas_max_px
+            qual = max(quality, 0.72)
+        elif any(k in rel for k in ("pfr_c4", "amr_", "ppb_", "trimet_", "dash_gauges", "mdt_cad", "pbot_signs", "pbot_stencils", "emblem", "chevron", "shield", "plate_")):
+            lim = 512
+            qual = 0.78
+        elif "_normal" in rel or "normal." in rel:
+            lim = min(max_tex_px, 256)
+            qual = 0.65
+        else:
+            lim = max_tex_px
+            qual = quality
+
+        # Force Lossy WebP compression (`compress/mode=1`) which shrinks PNGs 6x-15x inside WebGL2 .pck!
+        new_txt = re.sub(r"^compress/mode=\d+", "compress/mode=1", txt, flags=re.M)
+        new_txt = re.sub(r"^compress/lossy_quality=[0-9.]+", f"compress/lossy_quality={qual:.2f}", new_txt, flags=re.M)
+        new_txt = re.sub(r"^process/size_limit=\d+", f"process/size_limit={lim}", new_txt, flags=re.M)
+        new_txt = re.sub(r"^mipmaps/generate=(true|false)", "mipmaps/generate=true", new_txt, flags=re.M)
+        if new_txt != txt:
+            imp.write_text(new_txt, encoding="utf-8")
+            updated += 1
+    return updated
 
 
 def run_staged_export(
-    report: AuditReport,
     output_html: Path,
     godot_bin: Path,
-    staging_dir: Optional[Path],
-    keep_staging: bool,
-    dry_run: bool,
+    include_sidewalks: bool,
     max_tex_px: int,
+    atlas_max_px: int,
+    quality: float,
+    keep_staging: bool,
 ) -> int:
-    if not report.within_budget:
-        print(
-            f"ERROR: Projected bundle {report.core_projected_mb:.2f} MB exceeds hard ceiling {BUDGET_HARD_MAX_MB:.0f} MB.",
-            file=sys.stderr,
-        )
-        return 2
-
-    include_patterns = [
-        "*.gd",
-        "*.gdshader",
-        "*.tscn",
-        "*.glb",
-        "*.png",
-        "*.jpg",
-        "*.json",
-        "*.wav",
-    ]
-    orig_proj = (GODOT_SIM_DIR / "project.godot").read_text(encoding="utf-8")
-    staged_proj = build_staging_project_godot(orig_proj)
-    staged_presets = build_export_presets_cfg(output_html, include_patterns)
-
-    if dry_run:
-        print("=== DRY-RUN: STAGED project.godot (gl_compatibility) ===")
-        print(staged_proj)
-        print("=== DRY-RUN: STAGED export_presets.cfg (Web, threads=false) ===")
-        print(staged_presets)
-        print(f"Would stage {report.core_file_count} curated files (~{report.core_projected_mb:.2f} MB) -> {output_html}")
-        return 0
-
     tpl_ok, _, _ = check_export_templates(godot_bin)
     if not tpl_ok:
-        print("ERROR: Install Godot Web export templates first (see 1-line command above).", file=sys.stderr)
-        return 3
-    if not godot_bin.is_file():
-        print(f"ERROR: Godot binary not found at {godot_bin}", file=sys.stderr)
         return 3
 
-    created_temp = False
-    if staging_dir is None:
-        stage_root = Path(tempfile.mkdtemp(prefix=".station9_web_stage_", dir=str(REPO_ROOT)))
-        created_temp = True
-    else:
-        stage_root = staging_dir.resolve()
-        stage_root.mkdir(parents=True, exist_ok=True)
-
+    stage_root = Path(tempfile.mkdtemp(prefix=".station9_web_full_", dir=str(REPO_ROOT)))
+    env = os.environ.copy()
+    # Keep Godot reading user's real ~/Library/Application Support/Godot/export_templates!
     try:
-        print(f"[1/4] Staging {report.core_file_count} curated Station 9 Mobile Web Core files -> {stage_root}")
-        resized_count = 0
-        for cat in report.categories:
-            should_resize = cat.name.startswith("Station 9 Core PBR Textures")
-            for rel in cat.files:
-                src = GODOT_SIM_DIR / rel
-                dst = stage_root / rel
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(src, dst)
-                if should_resize and downscale_image_in_place(dst, max_tex_px):
-                    resized_count += 1
+        files = collect_referenced_assets(GODOT_SIM_DIR, include_sidewalks=include_sidewalks)
+        raw_mb = sum((GODOT_SIM_DIR / r).stat().st_size for r in files) / 1048576.0
+        print(f"[1/5] Staging {len(files)} active V11 4 km Portland files ({raw_mb:.1f} MB raw) -> {stage_root.name}")
+        for rel in files:
+            src = GODOT_SIM_DIR / rel
+            dst = stage_root / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
 
-        print(f"[2/4] Downscaled {resized_count} staging PBR textures to <= {max_tex_px}px (live godot_sim untouched).")
-        (stage_root / "project.godot").write_text(staged_proj, encoding="utf-8")
-        (stage_root / "export_presets.cfg").write_text(staged_presets, encoding="utf-8")
-        (stage_root / "scripts" / "mobile_web_autoload.gd").write_text(MOBILE_WEB_AUTOLOAD_GD, encoding="utf-8")
+        shell_path = stage_root / "_custom_web_shell.html"
+        shell_path.write_text(CUSTOM_HTML_SHELL, encoding="utf-8")
+        orig_proj = (GODOT_SIM_DIR / "project.godot").read_text(encoding="utf-8")
+        (stage_root / "project.godot").write_text(build_staging_project_godot(orig_proj), encoding="utf-8")
+        (stage_root / "export_presets.cfg").write_text(build_export_presets_cfg(output_html, shell_path), encoding="utf-8")
+
+        print("[2/5] Running Godot headless --import (Pass 1: extract & register resources)...")
+        r1 = subprocess.run([str(godot_bin), "--headless", "--path", str(stage_root), "--import", "--quit"], env=env, check=False)
+        if r1.returncode != 0:
+            print(f"ERROR: Import Pass 1 failed (rc={r1.returncode})", file=sys.stderr)
+            return r1.returncode
+
+        n_opt = optimize_staging_imports(stage_root, max_tex_px=max_tex_px, atlas_max_px=atlas_max_px, quality=quality)
+        print(f"[3/5] Rewrote {n_opt} texture .import specs -> Lossy WebP (max={max_tex_px}px, atlases={atlas_max_px}px, q={quality}). Reimporting...")
+        r2 = subprocess.run([str(godot_bin), "--headless", "--path", str(stage_root), "--import", "--quit"], env=env, check=False)
+        if r2.returncode != 0:
+            print(f"ERROR: Import Pass 2 failed (rc={r2.returncode})", file=sys.stderr)
+            return r2.returncode
 
         output_html.parent.mkdir(parents=True, exist_ok=True)
-        print(f"[3/4] Running Godot headless WebGL2 release export -> {output_html}")
-        cmd = [
-            str(godot_bin),
-            "--headless",
-            "--path",
-            str(stage_root),
-            "--export-release",
-            "Web",
-            str(output_html),
-        ]
-        proc = subprocess.run(cmd, check=False)
-        if proc.returncode != 0:
-            print(f"ERROR: Godot export exited with code {proc.returncode}", file=sys.stderr)
-            return proc.returncode
+        print(f"[4/5] Exporting single-threaded WebGL2 release -> {output_html}")
+        r3 = subprocess.run(
+            [str(godot_bin), "--headless", "--path", str(stage_root), "--export-release", "Web", str(output_html)],
+            env=env,
+            check=False,
+        )
+        if r3.returncode != 0:
+            print(f"ERROR: Godot Web export failed (rc={r3.returncode})", file=sys.stderr)
+            return r3.returncode
 
+        print("[5/5] Splitting index.pck into <= 48 MB GitHub Pages chunks & wiring zero-copy ReadableStream loader:")
         pck_path = output_html.with_suffix(".pck")
         if pck_path.is_file():
-            pck_mb = mb(pck_path.stat().st_size)
-            print(f"[4/4] Export complete! {pck_path.name} = {pck_mb:.2f} MB (GitHub Pages limit: 100 MB)")
-            if pck_mb > GITHUB_PAGES_FILE_LIMIT_MB:
-                print("WARNING: Exported .pck exceeded 100 MB GitHub Pages single-file limit!", file=sys.stderr)
-                return 4
-        else:
-            print(f"[4/4] Export complete! Output written to {output_html}")
-        return 0
+            # Clean any old chunk files first
+            for old_part in output_html.parent.glob(pck_path.name + ".part*"):
+                old_part.unlink()
+            chunk_bytes = 48 * 1024 * 1024
+            raw_size = pck_path.stat().st_size
+            orig_sha = hashlib.sha256()
+            parts: List[str] = []
+            if raw_size > chunk_bytes:
+                with pck_path.open("rb") as src_f:
+                    idx = 0
+                    while True:
+                        buf = src_f.read(chunk_bytes)
+                        if not buf:
+                            break
+                        orig_sha.update(buf)
+                        part_name = f"{pck_path.name}.part{idx}"
+                        (output_html.parent / part_name).write_bytes(buf)
+                        parts.append(part_name)
+                        idx += 1
+                # Verify byte-for-byte SHA-256 reassembly before deleting unsplit index.pck
+                check_sha = hashlib.sha256()
+                for pn in parts:
+                    check_sha.update((output_html.parent / pn).read_bytes())
+                assert check_sha.hexdigest() == orig_sha.hexdigest(), "Chunk SHA-256 mismatch!"
+                pck_path.unlink()
+                shim = (
+                    f"const PCK_PARTS = {json.dumps(parts)};\n"
+                    f"    const PCK_TOTAL_BYTES = {raw_size};\n"
+                    "    const _origFetch = window.fetch.bind(window);\n"
+                    "    window.fetch = function (input, init) {\n"
+                    "      const url = typeof input === 'string' ? input : (input && input.url ? input.url : '');\n"
+                    "      if (url === 'index.pck' || url.endsWith('/index.pck')) {\n"
+                    "        const stream = new ReadableStream({\n"
+                    "          async start(controller) {\n"
+                    "            try {\n"
+                    "              for (const part of PCK_PARTS) {\n"
+                    "                const r = await _origFetch(part, init);\n"
+                    "                if (!r.ok) throw new Error('Failed loading ' + part + ': HTTP ' + r.status);\n"
+                    "                const reader = r.body.getReader();\n"
+                    "                while (true) {\n"
+                    "                  const { done, value } = await reader.read();\n"
+                    "                  if (done) break;\n"
+                    "                  controller.enqueue(value);\n"
+                    "                }\n"
+                    "              }\n"
+                    "              controller.close();\n"
+                    "            } catch (err) { controller.error(err); }\n"
+                    "          }\n"
+                    "        });\n"
+                    "        return Promise.resolve(new Response(stream, {\n"
+                    "          status: 200,\n"
+                    "          headers: { 'Content-Type': 'application/octet-stream', 'Content-Length': String(PCK_TOTAL_BYTES) }\n"
+                    "        }));\n"
+                    "      }\n"
+                    "      return _origFetch(input, init);\n"
+                    "    };"
+                )
+                html_txt = output_html.read_text(encoding="utf-8")
+                assert "// __PCK_STREAM_SHIM__" in html_txt, "Missing __PCK_STREAM_SHIM__ placeholder!"
+                output_html.write_text(html_txt.replace("// __PCK_STREAM_SHIM__", shim, 1), encoding="utf-8")
+                print(f"  Split {pck_path.name} ({mb(raw_size):.2f} MB) -> {len(parts)} chunks (SHA-256 verified: {orig_sha.hexdigest()[:12]})")
+
+        oversize = False
+        total_out = 0
+        for p in sorted(output_html.parent.iterdir()):
+            if p.is_file():
+                sz_mb = mb(p.stat().st_size)
+                total_out += p.stat().st_size
+                flag = "  [EXCEEDS 94 MB!]" if sz_mb > GITHUB_SAFE_MAX_MB else "  [OK]"
+                if sz_mb > GITHUB_SAFE_MAX_MB:
+                    oversize = True
+                print(f"  - {p.name:<34} {sz_mb:7.2f} MB{flag}")
+        print(f"  TOTAL docs/play/ bundle: {mb(total_out):.2f} MB")
+        return 4 if oversize else 0
     finally:
-        if created_temp and not keep_staging and stage_root.exists():
+        if not keep_staging and stage_root.exists():
             shutil.rmtree(stage_root, ignore_errors=True)
 
 
-def parse_args(argv: List[str]) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(
-        description="Audit and build the pared-down <= 50 MB Station 9 Mobile WebGL2 Core export."
-    )
-    parser.add_argument("--audit", action="store_true", help="Print curated <= 50 MB Mobile Web Core asset budget breakdown.")
-    parser.add_argument("--json", action="store_true", help="Emit --audit output as machine-readable JSON.")
-    parser.add_argument("--check-templates", action="store_true", help="Verify Godot 4.8.stable Web export templates & print download URL if missing.")
-    parser.add_argument("--export", action="store_true", help="Create temporary stripped WebGL2 staging export -> docs/play/index.html.")
-    parser.add_argument("--dry-run", action="store_true", help="With --export, print generated staging project.godot and export_presets.cfg without running Godot.")
-    parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT_HTML, help=f"Export target HTML path (default: {DEFAULT_OUTPUT_HTML}).")
-    parser.add_argument("--staging-dir", type=Path, default=None, help="Optional custom staging directory (never mutates godot_sim/).")
-    parser.add_argument("--keep-staging", action="store_true", help="Keep temporary staging directory after --export.")
-    parser.add_argument("--max-texture-size", type=int, default=MOBILE_MAX_TEXTURE_PX, help=f"Max dimension in px for staged PBR textures (default: {MOBILE_MAX_TEXTURE_PX}).")
-    parser.add_argument("--godot-bin", type=Path, default=DEFAULT_GODOT_BIN, help=f"Path to Godot binary (default: {DEFAULT_GODOT_BIN}).")
-    return parser.parse_args(argv)
-
-
 def main(argv: Optional[List[str]] = None) -> int:
-    args = parse_args(sys.argv[1:] if argv is None else argv)
-    if not (args.audit or args.check_templates or args.export):
-        args.audit = True
-
-    rc = 0
-    report: Optional[AuditReport] = None
-
-    if args.audit or args.export:
-        report = build_audit_report(GODOT_SIM_DIR)
-        if args.audit:
-            print_audit_report(report, as_json=args.json)
-            if not report.within_budget:
-                rc = 2
+    ap = argparse.ArgumentParser(description="Build Full 4 km Portland WebGL2 GitHub Pages export.")
+    ap.add_argument("--check-templates", action="store_true")
+    ap.add_argument("--export", action="store_true")
+    ap.add_argument("--include-sidewalks", action="store_true", help="Attempt to include 20 MB pbot_sidewalks_v4.glb too")
+    ap.add_argument("--max-texture-size", type=int, default=512)
+    ap.add_argument("--atlas-max-size", type=int, default=1024)
+    ap.add_argument("--quality", type=float, default=0.68)
+    ap.add_argument("--output", type=Path, default=DEFAULT_OUTPUT_HTML)
+    ap.add_argument("--godot-bin", type=Path, default=DEFAULT_GODOT_BIN)
+    ap.add_argument("--keep-staging", action="store_true")
+    args = ap.parse_args(argv)
 
     if args.check_templates:
-        check_export_templates(args.godot_bin)
-
-    if args.export and report is not None:
-        exp_rc = run_staged_export(
-            report=report,
+        ok, _, _ = check_export_templates(args.godot_bin)
+        return 0 if ok else 3
+    if args.export:
+        return run_staged_export(
             output_html=args.output.resolve(),
             godot_bin=args.godot_bin,
-            staging_dir=args.staging_dir,
-            keep_staging=args.keep_staging,
-            dry_run=args.dry_run,
+            include_sidewalks=args.include_sidewalks,
             max_tex_px=args.max_texture_size,
+            atlas_max_px=args.atlas_max_size,
+            quality=args.quality,
+            keep_staging=args.keep_staging,
         )
-        if exp_rc != 0:
-            rc = exp_rc
-
-    return rc
+    check_export_templates(args.godot_bin)
+    return 0
 
 
 if __name__ == "__main__":

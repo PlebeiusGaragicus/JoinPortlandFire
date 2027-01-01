@@ -1,5 +1,5 @@
 shader_type spatial;
-render_mode blend_premul_alpha, unshaded, cull_disabled, depth_draw_never, shadows_disabled, fog_disabled;
+render_mode blend_mix, unshaded, cull_disabled, depth_draw_never, shadows_disabled, fog_disabled;
 
 // V10 VOLUMETRIC FIRE, CARBON SMOKE & STEAM (Godot 4.8 Forward+ Metal)
 //   mode  0 = licking flames (black-body ramp, hot core)   1 = turbulent carbon smoke   2 = white steam / water mist
@@ -299,7 +299,7 @@ void fragment() {
 			rgb = mix(rgb, haze_rgb, hz) * alpha;
 		}
 	}
-	ALBEDO = rgb;
-	ALPHA = clamp(alpha, 0.0, 1.0);
-	PREMUL_ALPHA_FACTOR = 1.0;
+	float a_out = clamp(alpha, 0.0, 1.0);
+	ALBEDO = (a_out > 0.001) ? (rgb / a_out) : vec3(0.0);
+	ALPHA = a_out;
 }

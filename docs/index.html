@@ -794,6 +794,7 @@
       font-family: ui-monospace, "SF Mono", Menlo, monospace;
       font-size: 0.78rem;
       color: #c9f2ff;
+      white-space: pre-wrap;
       overflow-x: auto;
       margin-bottom: 14px;
     }
@@ -1333,9 +1334,9 @@ python3 scripts/build_mobile_web_export.py --export</div>
         }
         if (webDemoLive) {
           playBtn.classList.add("is-live");
-          playLabel.textContent = "Play Mobile Web Demo (Live WebGL2)";
+          playLabel.textContent = "Play Full 4 km Portland Demo (Live WebGL2)";
           statusBadge.classList.add("live");
-          statusText.innerHTML = "WebGL2 Station 9 Core detected at <code>play/index.html</code> — ready for fullscreen mobile play!";
+          statusText.innerHTML = "Live 4 km × 4 km WebGL2 build detected at <code>play/index.html</code> — tap to launch!";
         } else {
           playLabel.textContent = "Play Mobile Web Demo (Coming Soon)";
           statusText.innerHTML = "WebGL2 Core export pending — deploy via <code>scripts/build_mobile_web_export.py --export</code> or explore the full native repo.";
@@ -1370,11 +1371,15 @@ python3 scripts/build_mobile_web_export.py --export</div>
 
       playBtn.addEventListener("click", () => {
         if (webDemoLive) {
+          const isMobile = /Mobi|Android|iPhone|iPad/i.test(navigator.userAgent);
+          if (isMobile) {
+            // Navigate directly to dedicated full-tab WebGL2 page on iOS/Android for maximum RAM & clean touch input
+            window.location.href = "play/index.html";
+            return;
+          }
           playerIframe.src = "play/index.html";
           playerModal.classList.add("open");
           document.body.style.overflow = "hidden";
-          const isMobile = /Mobi|Android|iPhone|iPad/i.test(navigator.userAgent);
-          if (isMobile) requestLandscapeFullscreen(playerFrameWrap);
         } else {
           pendingModal.classList.add("open");
           document.body.style.overflow = "hidden";

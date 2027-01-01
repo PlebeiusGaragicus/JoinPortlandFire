@@ -135,7 +135,8 @@ func _build_sky_and_environment() -> void:
 	env.adjustment_contrast = 1.10
 	env.adjustment_saturation = 1.12
 
-	env.ssao_enabled = true
+	var _is_web := OS.has_feature("web")
+	env.ssao_enabled = not _is_web
 	env.ssao_radius = 1.05
 	env.ssao_intensity = 1.82
 	env.ssil_enabled = false
@@ -177,7 +178,7 @@ func _build_sun_and_moon() -> void:
 	sun_light.shadow_bias = 0.025
 	sun_light.shadow_normal_bias = 1.05
 	sun_light.directional_shadow_mode = DirectionalLight3D.SHADOW_PARALLEL_2_SPLITS
-	sun_light.directional_shadow_max_distance = 135.0
+	sun_light.directional_shadow_max_distance = 85.0 if OS.has_feature("web") else 135.0
 	sun_light.directional_shadow_split_1 = 0.24
 	sun_light.directional_shadow_blend_splits = true
 	sun_light.light_angular_distance = 0.65
@@ -805,7 +806,8 @@ func apply_all() -> void:
 	_base_fog_light_color = fog_col
 	env.fog_density = 0.000038 + overcast_f * 0.00018 + rain_f * 0.00052 + fog_f * 0.0042
 
-	var vf_needed := (is_raining or fog_f > 0.45 or night_factor > 0.42 or sunset > 0.22)
+	var _web_compat := OS.has_feature("web")
+	var vf_needed := (not _web_compat) and (is_raining or fog_f > 0.45 or night_factor > 0.42 or sunset > 0.22)
 	env.volumetric_fog_enabled = vf_needed
 	var vf_ramp := maxf(
 		maxf(smoothstep(0.08, 0.35, rain_f), smoothstep(0.45, 0.75, fog_f)),
@@ -833,8 +835,8 @@ func apply_all() -> void:
 			_rain_pmat.initial_velocity_max = lerpf(22.0, 30.0, rain_f)
 			_update_rain_wind_gusts(0.0, true)
 
-	# Enable Screen-Space Reflections when roads are wet/rainy
-	env.ssr_enabled = (road_wetness > 0.45 or is_raining or fog_f > 0.45)
+	# Enable Screen-Space Reflections when roads are wet/rainy (Forward+ desktop only; WebGL2 uses dielectric Fresnel puddles!)
+	env.ssr_enabled = (not _web_compat) and (road_wetness > 0.45 or is_raining or fog_f > 0.45)
 
 	# 8. Wet PNW Asphalt & Concrete Apron Dielectric Reflections (METALLIC = 0.0 so water mirrors sky/neon!)
 	for mat in wet_road_materials:
