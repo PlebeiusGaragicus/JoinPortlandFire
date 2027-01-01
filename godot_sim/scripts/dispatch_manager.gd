@@ -245,6 +245,12 @@ var call_idx: int = -1                    # position of the last random callout 
 var incident_root: Node3D
 var fire_light: OmniLight3D
 var route_mesh_inst: MeshInstance3D
+## False when another system (the minimap's road chevrons) draws the route. Takes effect at once and survives reroutes.
+var ribbon_enabled: bool = true:
+	set(v):
+		ribbon_enabled = v
+		if not v:
+			_free_route_ribbon()
 var reroute_count: int = 0
 var graph_build_ms: float = 0.0
 var last_route_ms: float = 0.0
@@ -435,13 +441,10 @@ func _clear_scene() -> void:
 	_strobe_light = null
 	_pulse_ring = null
 	_pulse_mat = null
-	_ribbon_mat = null
 	if incident_root:
 		incident_root.queue_free()
 		incident_root = null
-	if route_mesh_inst:
-		route_mesh_inst.queue_free()
-		route_mesh_inst = null
+	_free_route_ribbon()
 
 
 func _incident_xz() -> Vector2:
@@ -1068,10 +1071,17 @@ func _track_progress(p: Vector2) -> void:
 # 3D ROUTE RIBBON
 # =============================================================================
 
-func _build_route_ribbon(call: Dictionary) -> void:
+func _free_route_ribbon() -> void:
+	_ribbon_mat = null
 	if route_mesh_inst:
 		route_mesh_inst.queue_free()
 		route_mesh_inst = null
+
+
+func _build_route_ribbon(call: Dictionary) -> void:
+	_free_route_ribbon()
+	if not ribbon_enabled:
+		return
 	var raw: Array = call.get("path", [])
 	if raw.size() < 2 or world_data == null:
 		return
@@ -1139,7 +1149,7 @@ func _spawn_incident_fx(call: Dictionary) -> void:
 	match ct:
 		"structure_fire", "commercial_fire":
 			_add_fire(1.0)
-			_add_beam(Color(1.0, 0.22, 0.06, 0.20), 140.0, 2.2)
+			_add_fire_beacon(Vector2(call["scene_x"], call["scene_z"]) - hazard)
 		"car_fire":
 			_add_car(0, Vector2.ZERO, _street_yaw(street))
 			_add_fire(0.42)
@@ -1148,14 +1158,7 @@ func _spawn_incident_fx(call: Dictionary) -> void:
 			_add_cones(hazard, street)
 			_add_strobe(Color(1.0, 0.62, 0.08))
 		_:
-			if ct == "mvc":
-				var yaw := _street_yaw(street)
-				var along := Vector2(sin(yaw), cos(yaw))
-				_add_car(0, along * 2.6, yaw)
-				_add_car(1, -along * 2.4, yaw + 0.38)
-			elif ct == "car_into_building" and int(street["edge"]) >= 0:
-				var out: Vector2 = (street["pos"] - hazard).normalized()
-				_add_car(0, out * 1.4, atan2(out.x, out.y) + 0.12)
+			# "mvc" and "car_into_building" get their wrecks from VehicleCrashPhysics, so no cars are added here
 			var amber := str(call["category_group"]) == "CRASH"
 			_add_pulse(Color(1.0, 0.66, 0.12) if amber else Color(0.25, 0.62, 1.0))
 	_spawn_scene_npcs(call, hazard, street)
@@ -1331,6 +1334,50 @@ func _add_pulse(col: Color) -> void:
 	_pulse_ring.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	incident_root.add_child(_pulse_ring)
 	_add_beam(Color(col.r, col.g, col.b, 0.10), 30.0, 0.5)
+
+
+## Structure fires: a faint ring on the pavement at the scene and a 14 m glow over the fire that fades out upward.
+func _add_fire_beacon(scene_offset: Vector2) -> void:
+	var ring_mat := _flat_material(Color(1.0, 0.34, 0.10, 0.30))
+	ring_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	var ring := MeshInstance3D.new()
+	ring.name = "FireSceneRing"
+	ring.mesh = _ring_mesh()
+	ring.material_override = ring_mat
+	ring.scale = Vector3(2.6, 0.5, 2.6)
+	ring.position = Vector3(scene_offset.x,
+		_ground_offset(Vector2(incident_root.position.x, incident_root.position.z) + scene_offset) + 0.12, scene_offset.y)
+	ring.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	incident_root.add_child(ring)
+
+	var fade := Gradient.new()
+	fade.set_color(0, Color(1.0, 1.0, 1.0, 0.0))
+	fade.set_color(1, Color.WHITE)
+	var tex := GradientTexture2D.new()
+	tex.gradient = fade
+	tex.width = 4
+	tex.height = 64
+	tex.fill_from = Vector2.ZERO
+	tex.fill_to = Vector2(0.0, 0.5)           # the side of a CylinderMesh uses the upper half of the texture
+	var mat := _flat_material(Color(1.0, 0.30, 0.08, 0.07))
+	mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	mat.blend_mode = BaseMaterial3D.BLEND_MODE_ADD
+	mat.albedo_texture = tex
+	var cyl := CylinderMesh.new()
+	cyl.top_radius = 2.4
+	cyl.bottom_radius = 1.6
+	cyl.height = 14.0
+	cyl.radial_segments = 16
+	cyl.rings = 1
+	cyl.cap_top = false
+	cyl.cap_bottom = false
+	cyl.material = mat
+	var glow := MeshInstance3D.new()
+	glow.name = "FireBeaconGlow"
+	glow.mesh = cyl
+	glow.position.y = 7.0
+	glow.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	incident_root.add_child(glow)
 
 
 func _add_beam(col: Color, height: float, radius: float) -> void:

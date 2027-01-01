@@ -68,6 +68,7 @@ const TOOLS := {
 	"hydrant_wrench": {"name": "Hydrant Wrench", "file": "e9_hydrant_wrench.glb", "grip": Vector3(-0.130, 0.09, 0.034)},
 	"traffic_cone": {"name": "Traffic Cone", "file": "traffic_cone_orange.glb", "grip": Vector3(0.0, 0.62, 0.0)},
 	"flathead_axe": {"name": "Flathead Axe", "file": "pfr_fire_axe_flathead.glb", "grip": Vector3(0.0, 0.42, 0.0)},
+	"holmatro": {"name": "Holmatro Jaws of Life", "file": "v12_holmatro_spreader.glb", "grip": Vector3.ZERO},
 }
 
 const LINE_IDS := {"hoseline": "preconnect_1", "hoseline_2": "preconnect_2"}     # rack slot -> pump discharge
@@ -81,7 +82,7 @@ const BAYS := [
 	{"id": "L3", "label": "Overhaul & Ceiling", "side": -1, "u0": 1.890, "u1": 3.080, "y0": 1.545, "y1": 2.270, "depth": 0.52},
 	{"id": "R1", "label": "Hydrant & Supply", "side": 1, "u0": -0.545, "u1": 0.470, "y0": 0.745, "y1": 1.515, "depth": 0.52},
 	{"id": "R2", "label": "Safety & Traffic", "side": 1, "u0": 0.660, "u1": 1.660, "y0": 0.745, "y1": 1.515, "depth": 0.52},
-	{"id": "R3", "label": "Salvage & Tool Rack", "side": 1, "u0": 3.310, "u1": 4.460, "y0": 0.745, "y1": 1.515, "depth": 0.52},
+	{"id": "R3", "label": "Extrication & Tool Rack", "side": 1, "u0": 3.310, "u1": 4.460, "y0": 0.745, "y1": 1.515, "depth": 0.52},
 	{"id": "REAR", "label": "Rear Equipment Bay", "side": 0, "u0": -0.540, "u1": 0.540, "y0": 0.990, "y1": 2.170, "depth": 0.62},
 ]
 
@@ -430,10 +431,13 @@ func _stock_bays() -> void:
 		_stow_unit(cones, cone)
 
 	var r3 := _bay("R3")
-	_mount(r3, "flathead_axe", Vector3(-0.45, 0.36, 0.055), along, [0.24, 0.66], "Bracket_Red")
+	_mount(r3, "flathead_axe", Vector3(-0.45, 0.585, 0.055), along, [0.24, 0.66], "Bracket_Red", -0.28)
 	_hose_bundle(r3, Vector3(0.0, 0.0, 0.33), 0.60, "Hose_Red")
 	for x: float in [-0.26, 0.26]:
 		_box(r3.interior, Vector3(x, 0.117, 0.33), Vector3(0.040, 0.232, 0.318), _mat_strap)
+	# Holmatro spreader on a tray over the hose, jaws toward the cab. Its rack unit is handed out like every other tool
+	_box(r3.interior, Vector3(0.0, 0.239, 0.33), Vector3(1.06, 0.012, 0.31), _mat_frame)
+	_mount(r3, "holmatro", Vector3(0.089, 0.246, 0.33), Vector3(0.0, 90.0, 0.0), [], "", 0.30)
 
 	var rear := _bay("REAR")
 	_shelf(rear, 0.68)
@@ -1085,6 +1089,16 @@ func restock(tool_id: String = "") -> void:
 			elif s.tool_id == id and s.count < s.rack.size():
 				_set_stock(s, s.count + 1)
 				return
+
+
+func take_from_rack(tool_id: String) -> bool:
+	## Empties one rack slot for a tool that was handed out without opening its door. False when none is stowed.
+	for b in bays:
+		var s := _slot_for(b, tool_id)
+		if s and s.count > 0:
+			_set_stock(s, s.count - 1)
+			return true
+	return false
 
 
 func restock_line(line_id: String) -> void:

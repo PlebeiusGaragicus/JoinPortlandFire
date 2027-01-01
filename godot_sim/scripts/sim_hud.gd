@@ -19,12 +19,16 @@ signal mode_action(action: String)
 signal teleport_requested(idx: int)
 signal layer_toggled(layer_key: String, visible: bool)
 signal dev_mode_changed(enabled: bool)
+signal photo_mode_changed(active: bool)
+signal photo_shutter_pressed()
 
 const NFPA_TRAVEL_SEC := 240.0    ## NFPA 1710 first-engine travel benchmark
 const NFPA_LATE_SEC := 300.0      ## Past this the banner turns crimson
 const COL_EMERALD := Color(0.30, 0.95, 0.61)
 const COL_AMBER := Color(1.0, 0.76, 0.28)
 const COL_CRIMSON := Color(1.0, 0.27, 0.23)
+const COL_CYAN := Color(0.24, 0.92, 1.0)
+const PHOTO_MODE_BAR_TEXT := "PHOTO MODE [F9 Exit]  |  WASD + Space/Ctrl: Dolly  |  Mouse: Look (RMB: Orbit)  |  Q/E: Tilt  |  Scroll: FOV (28°–85°)  |  [P] Snap Shutter  |  [H] Hide Bar"
 const SCBA_FULL_PSI := 4500.0
 const SCBA_LOW_PCT := 33.0        ## Low-air alarm point
 const TELEMETRY_MAX_WIDTH := 340.0
@@ -72,8 +76,45 @@ var _dispatch_banner_suppressed: bool = false
 var _has_active_dispatch: bool = false
 var _pill_state: Dictionary = {"time_str": "", "time_mode": "live", "role": "driver", "on_air": false, "air_pct": 100.0}
 
+# V12 F9 Cinematic Photo Mode & Tactical Radio Subtitle Pill
+var _photo_mode: bool = false
+var _photo_bar_hidden: bool = false
+var _photo_transitioning: bool = false
+var _pre_photo_dev_mode: bool = false
+var _photo_bar_panel: PanelContainer
+var _photo_bar_label: Label
+var _shutter_flash: ColorRect
+var _shutter_flash_alpha: float = 0.0
+var _photo_toast: Label
+var _photo_toast_t: float = 0.0
+
+# V12 smoke & heat edge vignette: one full-screen quad, hidden while the air is clear
+const SMOKE_VIGNETTE_SHADER := "shader_type canvas_item;
+uniform float obscure = 0.0;
+uniform float thermal = 0.0;
+void fragment() {
+	vec2 q = (UV - 0.5) * 2.0;
+	float edge = smoothstep(0.45, 1.35, length(q));
+	float shimmer = 0.88 + 0.12 * sin(TIME * 2.3 + q.x * 3.0 + q.y * 2.0);
+	float smoke = edge * obscure * 0.46;
+	float heat = smoothstep(0.75, 1.40, length(q)) * thermal * 0.34 * shimmer;
+	COLOR = vec4(mix(vec3(0.07, 0.065, 0.06), vec3(0.95, 0.30, 0.06), heat / max(smoke + heat, 0.001)), min(smoke + heat, 0.58));
+}"
+var _smoke_rect: ColorRect
+var _smoke_mat: ShaderMaterial
+
+var _radio_sub_anchor: CenterContainer
+var _radio_sub_panel: PanelContainer
+var _radio_sub_style: StyleBoxFlat
+var _radio_sub_badge: Label
+var _radio_sub_badge_style: StyleBoxFlat
+var _radio_sub_text: Label
+var _radio_sub_timer: float = 0.0
+var _radio_sub_duration: float = 4.5
+
 
 func _ready() -> void:
+	_build_smoke_vignette()      # first child, so it stays behind every card
 	hud_root = Control.new()
 	hud_root.set_anchors_preset(Control.PRESET_FULL_RECT)
 	hud_root.mouse_filter = Control.MOUSE_FILTER_IGNORE
@@ -82,12 +123,61 @@ func _ready() -> void:
 	_build_crosshair()
 	_build_telemetry_card()
 	_build_dispatch_banner()
+	_build_radio_subtitle_pill()
 	_build_bottom_prompt()
 	_build_controls_drawer()
 	_build_status_pill()
+	_build_photo_mode_overlay()
 	# main.gd's capture run hides the drawer directly, so follow its visibility rather than assume it.
-	controls_drawer.visibility_changed.connect(func(): dev_mode = controls_drawer.visible)
+	controls_drawer.visibility_changed.connect(func():
+		if not _photo_mode and not _photo_transitioning:
+			dev_mode = controls_drawer.visible
+	)
 	_apply_hud_mode()
+
+
+func _process(delta: float) -> void:
+	var dt := minf(delta, 0.1)
+	if _radio_sub_timer > 0.0:
+		_radio_sub_timer = maxf(0.0, _radio_sub_timer - dt)
+		if _radio_sub_panel != null:
+			if _radio_sub_timer <= 0.0 or _photo_mode or not hud_root.visible:
+				_radio_sub_panel.visible = false
+			else:
+				var fade_out := clampf(_radio_sub_timer / 0.45, 0.0, 1.0)
+				_radio_sub_panel.modulate.a = fade_out
+	if _photo_toast_t > 0.0:
+		_photo_toast_t = maxf(0.0, _photo_toast_t - dt)
+		_photo_toast.modulate.a = clampf(_photo_toast_t / 0.4, 0.0, 1.0)
+		_photo_toast.visible = _photo_toast_t > 0.0
+	if _shutter_flash_alpha > 0.0 and _shutter_flash != null:
+		_shutter_flash_alpha = maxf(0.0, _shutter_flash_alpha - dt * 4.5)
+		_shutter_flash.color.a = _shutter_flash_alpha
+		_shutter_flash.visible = _shutter_flash_alpha > 0.005
+
+
+func _unhandled_input(event: InputEvent) -> void:
+	if not (event is InputEventKey):
+		return
+	var kev := event as InputEventKey
+	if not kev.pressed or kev.echo:
+		return
+	if kev.keycode == KEY_F9:
+		toggle_photo_mode()
+		var vp := get_viewport()
+		if vp != null:
+			vp.set_input_as_handled()
+	elif _photo_mode:
+		if kev.keycode == KEY_H:
+			set_photo_bar_hidden(not _photo_bar_hidden)
+			var vp := get_viewport()
+			if vp != null:
+				vp.set_input_as_handled()
+		elif kev.keycode == KEY_P:
+			trigger_photo_shutter()
+			var vp := get_viewport()
+			if vp != null:
+				vp.set_input_as_handled()
 
 
 func _panel_style(bg := Color(0.05, 0.08, 0.12, 0.80), border := Color(1.0, 1.0, 1.0, 0.16)) -> StyleBoxFlat:
@@ -288,6 +378,137 @@ func _build_bottom_prompt() -> void:
 	_bottom_prompt_panel.add_child(prompt_label)
 
 
+func _build_radio_subtitle_pill() -> void:
+	_radio_sub_anchor = CenterContainer.new()
+	_radio_sub_anchor.name = "TacticalRadioSubtitleAnchor"
+	_radio_sub_anchor.anchor_left = 0.0
+	_radio_sub_anchor.anchor_right = 1.0
+	_radio_sub_anchor.anchor_top = 0.0
+	_radio_sub_anchor.anchor_bottom = 0.0
+	_radio_sub_anchor.offset_left = BANNER_SIDE_MARGIN
+	_radio_sub_anchor.offset_right = -BANNER_SIDE_MARGIN
+	_radio_sub_anchor.offset_top = 92.0
+	_radio_sub_anchor.offset_bottom = 144.0
+	_radio_sub_anchor.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	hud_root.add_child(_radio_sub_anchor)
+
+	_radio_sub_style = _panel_style(Color(0.04, 0.07, 0.11, 0.88), Color(0.24, 0.92, 1.0, 0.78))
+	_radio_sub_style.border_width_left = 4
+	_radio_sub_style.set_corner_radius_all(8)
+	_radio_sub_style.content_margin_left = 10
+	_radio_sub_style.content_margin_right = 12
+	_radio_sub_style.content_margin_top = 6
+	_radio_sub_style.content_margin_bottom = 6
+
+	_radio_sub_panel = PanelContainer.new()
+	_radio_sub_panel.name = "TacticalRadioSubtitlePill"
+	_radio_sub_panel.add_theme_stylebox_override("panel", _radio_sub_style)
+	_radio_sub_panel.visible = false
+	_radio_sub_panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_radio_sub_anchor.add_child(_radio_sub_panel)
+
+	var row := HBoxContainer.new()
+	row.add_theme_constant_override("separation", 9)
+	row.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_radio_sub_panel.add_child(row)
+
+	_radio_sub_badge_style = _chip_style(Color(0.08, 0.28, 0.36, 0.95))
+	_radio_sub_badge = _chip_label(row, 11, COL_CYAN)
+	_radio_sub_badge.add_theme_stylebox_override("normal", _radio_sub_badge_style)
+	_radio_sub_badge.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	_radio_sub_badge.text = "BOEC"
+
+	_radio_sub_text = _chip_label(row, 12, Color(0.95, 0.97, 1.0))
+	_radio_sub_text.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_radio_sub_text.custom_minimum_size = Vector2(220.0, 0.0)
+	_radio_sub_text.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+
+
+func _build_photo_mode_overlay() -> void:
+	_shutter_flash = ColorRect.new()
+	_shutter_flash.name = "PhotoShutterFlash"
+	_shutter_flash.set_anchors_preset(Control.PRESET_FULL_RECT)
+	_shutter_flash.color = Color(1.0, 1.0, 1.0, 0.0)
+	_shutter_flash.visible = false
+	_shutter_flash.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	hud_root.add_child(_shutter_flash)
+
+	var bar_anchor := CenterContainer.new()
+	bar_anchor.name = "PhotoModeBarAnchor"
+	bar_anchor.anchor_left = 0.0
+	bar_anchor.anchor_right = 1.0
+	bar_anchor.anchor_top = 1.0
+	bar_anchor.anchor_bottom = 1.0
+	bar_anchor.offset_left = 20.0
+	bar_anchor.offset_right = -20.0
+	bar_anchor.offset_top = -50.0
+	bar_anchor.offset_bottom = -14.0
+	bar_anchor.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	hud_root.add_child(bar_anchor)
+
+	var sb := _panel_style(Color(0.03, 0.05, 0.08, 0.68), Color(0.32, 0.90, 1.0, 0.34))
+	sb.set_corner_radius_all(14)
+	sb.content_margin_left = 18
+	sb.content_margin_right = 18
+	sb.content_margin_top = 7
+	sb.content_margin_bottom = 7
+
+	_photo_bar_panel = PanelContainer.new()
+	_photo_bar_panel.name = "PhotoModeCinematicBar"
+	_photo_bar_panel.add_theme_stylebox_override("panel", sb)
+	_photo_bar_panel.visible = false
+	_photo_bar_panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	bar_anchor.add_child(_photo_bar_panel)
+
+	_photo_bar_label = Label.new()
+	_photo_bar_label.text = PHOTO_MODE_BAR_TEXT
+	_photo_bar_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_photo_bar_label.add_theme_font_size_override("font_size", 12)
+	_photo_bar_label.add_theme_color_override("font_color", Color(0.92, 0.96, 1.0, 0.94))
+	_photo_bar_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_photo_bar_panel.add_child(_photo_bar_label)
+
+	_photo_toast = Label.new()
+	_photo_toast.name = "PhotoSavedToast"
+	_photo_toast.set_anchors_preset(Control.PRESET_BOTTOM_WIDE)
+	_photo_toast.offset_top = -92.0
+	_photo_toast.offset_bottom = -60.0
+	_photo_toast.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_photo_toast.add_theme_font_size_override("font_size", 16)
+	_photo_toast.add_theme_color_override("font_color", COL_EMERALD)
+	_photo_toast.add_theme_color_override("font_outline_color", Color(0.0, 0.0, 0.0, 0.85))
+	_photo_toast.add_theme_constant_override("outline_size", 6)
+	_photo_toast.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_photo_toast.visible = false
+	hud_root.add_child(_photo_toast)
+
+
+func _build_smoke_vignette() -> void:
+	var sh := Shader.new()
+	sh.code = SMOKE_VIGNETTE_SHADER
+	_smoke_mat = ShaderMaterial.new()
+	_smoke_mat.shader = sh
+	_smoke_rect = ColorRect.new()
+	_smoke_rect.name = "SmokeHeatVignette"
+	_smoke_rect.set_anchors_preset(Control.PRESET_FULL_RECT)
+	_smoke_rect.material = _smoke_mat
+	_smoke_rect.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_smoke_rect.visible = false
+	add_child(_smoke_rect)
+
+
+## Translucent smoke (grey) and heat (amber) at the screen edges, both 0..1. Hidden in Photo Mode.
+func set_smoke_heat_feedback(obscure: float, thermal: float) -> void:
+	if _smoke_rect == null:
+		return
+	var o := clampf(obscure, 0.0, 1.0)
+	var t := clampf(thermal, 0.0, 1.0)
+	_smoke_rect.visible = (o > 0.01 or t > 0.01) and not _photo_mode
+	if _smoke_rect.visible:
+		_smoke_mat.set_shader_parameter("obscure", o)
+		_smoke_mat.set_shader_parameter("thermal", t)
+
+
 func _add_section_header(parent: VBoxContainer, txt: String) -> void:
 	var l := Label.new()
 	l.text = txt
@@ -473,6 +694,11 @@ func is_dev_mode() -> bool:
 
 func _apply_hud_mode() -> void:
 	_drawer_open = dev_mode
+	if _photo_mode:
+		_apply_photo_mode_visibility()
+		return
+	if telemetry_card:
+		telemetry_card.visible = true
 	if controls_drawer:
 		controls_drawer.visible = dev_mode
 	if status_pill:
@@ -481,13 +707,163 @@ func _apply_hud_mode() -> void:
 		_bottom_prompt_panel.visible = not _mobile_mode
 	if _pill_hint_label:
 		_pill_hint_label.visible = not _mobile_mode
+	if dispatch_panel:
+		dispatch_panel.visible = _has_active_dispatch and not _dispatch_banner_suppressed
+	if _photo_bar_panel:
+		_photo_bar_panel.visible = false
+	_sync_radio_subtitle_visibility()
+
+
+func _apply_photo_mode_visibility() -> void:
+	_photo_transitioning = true
+	if _smoke_rect:
+		_smoke_rect.visible = false
+	if telemetry_card:
+		telemetry_card.visible = false
+	if dispatch_panel:
+		dispatch_panel.visible = false
+	if controls_drawer:
+		controls_drawer.visible = false
+	if status_pill:
+		status_pill.visible = false
+	if _bottom_prompt_panel:
+		_bottom_prompt_panel.visible = false
+	if crosshair:
+		crosshair.visible = false
+	if _radio_sub_panel:
+		_radio_sub_panel.visible = false
+	if _photo_bar_panel:
+		_photo_bar_panel.visible = _photo_mode and not _photo_bar_hidden
+	_photo_transitioning = false
+
+
+func toggle_photo_mode() -> bool:
+	set_photo_mode(not _photo_mode)
+	return _photo_mode
+
+
+func set_photo_mode(active: bool) -> void:
+	if active == _photo_mode:
+		return
+	if active:
+		_pre_photo_dev_mode = dev_mode
+		_photo_mode = true
+		_photo_bar_hidden = false
+		_apply_photo_mode_visibility()
+	else:
+		_photo_mode = false
+		_photo_bar_hidden = false
+		hide_photo_toast()
+		_photo_transitioning = true
+		dev_mode = _pre_photo_dev_mode
+		_apply_hud_mode()
+		_photo_transitioning = false
+	photo_mode_changed.emit(_photo_mode)
+
+
+func is_photo_mode() -> bool:
+	return _photo_mode
+
+
+func set_photo_bar_hidden(hidden: bool) -> void:
+	_photo_bar_hidden = hidden
+	if _photo_bar_panel != null:
+		_photo_bar_panel.visible = _photo_mode and not _photo_bar_hidden
+
+
+func is_photo_bar_hidden() -> bool:
+	return _photo_bar_hidden
+
+
+## Only announces the press. Whoever grabs the frame calls flash_shutter() afterwards, or the flash would be in the photo.
+func trigger_photo_shutter() -> void:
+	photo_shutter_pressed.emit()
+
+
+func flash_shutter() -> void:
+	if _shutter_flash != null:
+		_shutter_flash_alpha = 0.72
+		_shutter_flash.color.a = _shutter_flash_alpha
+		_shutter_flash.visible = true
+
+
+## The normal toasts sit on the minimap HUD, which Photo Mode hides.
+func show_photo_toast(msg: String, duration: float = 2.8) -> void:
+	_photo_toast.text = msg
+	_photo_toast.modulate.a = 1.0
+	_photo_toast.visible = true
+	_photo_toast_t = duration
+
+
+## Clears everything Photo Mode draws over the picture, so a grabbed frame is clean.
+func hide_photo_toast() -> void:
+	_photo_toast_t = 0.0
+	if _photo_toast != null:
+		_photo_toast.visible = false
+	_shutter_flash_alpha = 0.0
+	if _shutter_flash != null:
+		_shutter_flash.visible = false
+
+
+## Displays a compact, unobtrusive PF&R tactical radio subtitle pill with gold/cyan channel badge.
+## Automatically hides cleanly when F9 Photo Mode is active or F1 hides the HUD.
+func show_radio_subtitle(speaker: String, text: String, duration: float = 4.5) -> void:
+	var clean_txt := text.strip_edges()
+	if clean_txt.is_empty():
+		clear_radio_subtitle()
+		return
+	var clean_spk := speaker.strip_edges().to_upper()
+	if clean_spk.is_empty():
+		clean_spk = "BOEC"
+	_radio_sub_duration = maxf(0.5, duration)
+	_radio_sub_timer = _radio_sub_duration
+
+	if _radio_sub_badge != null and _radio_sub_badge_style != null and _radio_sub_style != null:
+		_radio_sub_badge.text = clean_spk
+		var accent := COL_CYAN
+		var badge_bg := Color(0.07, 0.25, 0.34, 0.95)
+		if "CHIEF" in clean_spk or "C4" in clean_spk or "OFFICER" in clean_spk or "LINDHOLM" in clean_spk or "E9" in clean_spk:
+			accent = COL_AMBER
+			badge_bg = Color(0.32, 0.21, 0.05, 0.95)
+		elif "AMR" in clean_spk or "MEDIC" in clean_spk:
+			accent = COL_EMERALD
+			badge_bg = Color(0.06, 0.28, 0.20, 0.95)
+		_radio_sub_badge.add_theme_color_override("font_color", accent)
+		_radio_sub_badge_style.bg_color = badge_bg
+		_radio_sub_style.border_color = Color(accent, 0.80)
+
+	if _radio_sub_text != null:
+		var clipped := clean_txt if clean_txt.length() <= 140 else (clean_txt.substr(0, 139).strip_edges() + "…")
+		_radio_sub_text.text = clipped
+	if _radio_sub_panel != null:
+		_radio_sub_panel.modulate.a = 1.0
+	_sync_radio_subtitle_visibility()
+
+
+func clear_radio_subtitle() -> void:
+	_radio_sub_timer = 0.0
+	if _radio_sub_panel != null:
+		_radio_sub_panel.visible = false
+
+
+func is_radio_subtitle_visible() -> bool:
+	return _radio_sub_panel != null and _radio_sub_panel.visible and hud_root != null and hud_root.visible
+
+
+func _sync_radio_subtitle_visibility() -> void:
+	if _radio_sub_anchor != null:
+		var top_y := 92.0 if (_has_active_dispatch and not _dispatch_banner_suppressed) else 16.0
+		_radio_sub_anchor.offset_top = top_y
+		_radio_sub_anchor.offset_bottom = top_y + 52.0
+	if _radio_sub_panel != null:
+		_radio_sub_panel.visible = (_radio_sub_timer > 0.0) and (not _photo_mode) and (hud_root == null or hud_root.visible)
 
 
 ## Hides desktop keyboard hint bar and top-right keybind hints while Mobile Touch Controls are active.
 func set_mobile_mode(is_mobile: bool) -> void:
 	_mobile_mode = is_mobile
 	if _bottom_prompt_panel != null:
-		_bottom_prompt_panel.visible = not _mobile_mode
+		_bottom_prompt_panel.visible = (not _mobile_mode) and (not _photo_mode)
 	if _pill_hint_label != null:
 		_pill_hint_label.visible = not _mobile_mode
 
@@ -500,7 +876,8 @@ func is_mobile_mode() -> bool:
 func set_dispatch_banner_suppressed(suppressed: bool) -> void:
 	_dispatch_banner_suppressed = suppressed
 	if dispatch_panel != null:
-		dispatch_panel.visible = _has_active_dispatch and not _dispatch_banner_suppressed
+		dispatch_panel.visible = _has_active_dispatch and (not _dispatch_banner_suppressed) and (not _photo_mode)
+	_sync_radio_subtitle_visibility()
 
 
 ## Feeds the Game Mode status pill. Every key is optional; omitted keys keep their last value.
@@ -568,7 +945,8 @@ func _agencies_for(disp: Dictionary, call_type: String) -> String:
 func _update_dispatch_banner(disp: Dictionary) -> void:
 	_has_active_dispatch = not disp.is_empty()
 	if dispatch_panel != null:
-		dispatch_panel.visible = _has_active_dispatch and not _dispatch_banner_suppressed
+		dispatch_panel.visible = _has_active_dispatch and (not _dispatch_banner_suppressed) and (not _photo_mode)
+	_sync_radio_subtitle_visibility()
 	if not _has_active_dispatch:
 		return
 	var elap := float(disp.get("elapsed_sec", 0.0))
@@ -596,6 +974,7 @@ func _update_dispatch_banner(disp: Dictionary) -> void:
 
 func set_hud_visible(v: bool) -> void:
 	hud_root.visible = v
+	_sync_radio_subtitle_visibility()
 
 
 static func _clip_text(txt: String, max_chars: int) -> String:
@@ -657,4 +1036,4 @@ func update_hud(info: Dictionary) -> void:
 	_update_dispatch_banner(info.get("dispatch", {}))
 
 	prompt_label.text = info.get("prompt", "")
-	crosshair.visible = bool(info.get("show_crosshair", true))
+	crosshair.visible = (not _photo_mode) and bool(info.get("show_crosshair", true))

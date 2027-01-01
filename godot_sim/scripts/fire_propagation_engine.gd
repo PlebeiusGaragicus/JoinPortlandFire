@@ -7,6 +7,8 @@ extends Node3D
 ##   - All flames are one MultiMesh, the plume / vent smoke / steam one each, the ceiling smoke one ray-marched box.
 ##     Everything uses render layer value 8: every main camera draws it, Engine 9's mirrors (cull_mask 1 | 2) skip it.
 ##   - main.gd calls apply_water_stream() every frame the nozzle is open; the stream shuts itself off otherwise.
+##   - V12: the stream is a true ballistic arc whose throw follows pump PSI. Where it lands it cools the cell and the
+##     charred surface, bursts into steam when that spot is hot, and leaves a wet patch. Wiring in burning rooms arcs.
 
 signal structure_ignited(address: String, pos: Vector3)
 signal attic_extension(pos: Vector3)
@@ -42,7 +44,14 @@ const HYDRANT_REACH_M: float = 26.0
 const TANK_NOZZLE_MPS: float = 19.0
 const HYDRANT_NOZZLE_MPS: float = 27.0
 const WATER_HOLD_SEC: float = 0.15
-const STREAM_POINTS: int = 20
+const GRAVITY: float = 9.8
+const ARC_STEPS: int = 8                        # chords tested against the world per call
+const ARC_RECASTS: int = 2                      # extra rays per call for passing through broken windows
+const ARC_MARGIN: float = 1.04                  # lets an arc of exactly the rated throw reach the ground
+const NOZZLE_HEIGHT_M: float = 1.35             # the throw is rated for this height and elevation
+const NOZZLE_RISE: float = 0.14                 # tangent of 8 degrees
+const STEAM_MIN_C: float = 180.0
+const CRAWL_CLEAR_M: float = 1.08               # smoke never banks lower, so crawling (eyes at 0.92 m) stays under it
 
 const HYDRANT_RANGE_M: float = 4.5
 const MAX_LDH_M: float = 180.0                  # 600 ft of 5" in the hose bed
@@ -57,7 +66,13 @@ const COLUMN_LIFE: float = 50.0
 const HISTORY: int = 32
 const VENT_SLOTS: int = 15
 const VENT_SOURCES: int = 10
-const STEAM_CAP: int = 64
+const STEAM_CAP: int = 96
+const PUDDLE_CAP: int = 16
+const PUDDLE_LIFE: float = 18.0
+const SPARK_CAP: int = 72
+const SPARK_TRIGGER_C: float = 320.0
+const SPARK_RANGE: float = 70.0
+const FIXTURES: int = 6
 const AUDIO_RATE: float = 22050.0
 
 var spread_rate: float = 1.0                    # scales heating and growth; 1.0 = flashover about 40 s after ignition
@@ -136,6 +151,22 @@ var _steam_debt: float = 0.0
 var _last_nozzle_psi: float = 0.0
 var _last_stream_reach: float = TANK_REACH_M
 var _hose_pitch: float = 1.0
+var _burst_debt: float = 0.0
+var _cool_dose: float = 0.0
+var _surface_hot: float = 0.0                   # ember level of the struck surface at the last report
+var _puddles: Array[Dictionary] = []
+var _puddle_next: int = 0
+var _puddle_mesh: MultiMeshInstance3D
+var _puddle_mat: ShaderMaterial
+var _puddle_buf: PackedFloat32Array = PackedFloat32Array()
+
+# Arcing wiring
+var _fixtures: Array[Dictionary] = []           # {"pos", "out", "cell", "left", "wait"}
+var _sparks: Array[Dictionary] = []
+var _spark_next: int = 0
+var _spark_mesh: MultiMeshInstance3D
+var _spark_buf: PackedFloat32Array = PackedFloat32Array()
+var _arc_flash: float = 0.0
 
 # Supply hose
 var _ldh: Node3D = null
@@ -278,6 +309,7 @@ func ignite_structure_at(world_pos: Vector3, label: String = "", seed_attic: boo
 	var exterior := _fit_compartment(b, world_pos)
 	_build_cells()
 	_build_vents(exterior, b)
+	_build_fixtures()
 	_refresh_ceiling()
 
 	var local := _frame.affine_inverse() * world_pos
@@ -312,6 +344,10 @@ func reset_fire() -> void:
 	_history.fill(0.0)
 	for p in _steam_puffs:
 		p["life"] = 0.0
+	_fixtures.clear()
+	for p in _sparks:
+		p["life"] = 0.0
+	_arc_flash = 0.0
 
 
 func _adopt_destructible_bounds(b: Dictionary, world_pos: Vector3, label: String) -> Dictionary:
@@ -643,17 +679,19 @@ func _open_vent(v: Dictionary) -> void:
 # WATER
 # =============================================================================
 
-func apply_water_stream(origin: Vector3, dir: Vector3, delta: float, nozzle_psi: float = 125.0) -> Dictionary:
+func apply_water_stream(origin: Vector3, dir: Vector3, delta: float, nozzle_psi: float = 125.0, crew: bool = false) -> Dictionary:
 	## Call every frame the nozzle is open. Stops by itself WATER_HOLD_SEC after the last call.
-	## Physically scales stream launch speed (12..31 m/s), reach (6..30 m), ribbon thickness,
-	## splash/mist density, fire knockdown, and nozzle audio pitch/roar directly with live PSI!
+	## crew: an AI firefighter's line that draws its own stream. It cools the fire the same way but leaves the player's
+	## stream mesh, splash, nozzle audio and "water_on" status alone. It also counts as working through the facade it hits.
+	## PSI sets launch speed and throw (see stream_ballistics), ribbon thickness, splash, knockdown and nozzle audio.
 	if nozzle_psi < 8.0 or dir.length_squared() < 1e-6:
-		_water_hold = 0.0
-		_last_nozzle_psi = 0.0
-		if _water_mesh != null:
-			_water_mesh.visible = false
-		if _splash != null:
-			_splash.emitting = false
+		if not crew:
+			_water_hold = 0.0
+			_last_nozzle_psi = 0.0
+			if _water_mesh != null:
+				_water_mesh.visible = false
+			if _splash != null:
+				_splash.emitting = false
 		return {
 			"flowing": false,
 			"psi": nozzle_psi,
@@ -666,19 +704,36 @@ func apply_water_stream(origin: Vector3, dir: Vector3, delta: float, nozzle_psi:
 
 	var clamped_psi := clampf(nozzle_psi, 8.0, 250.0)
 	var psi_sqrt := sqrt(clamped_psi / 100.0)
-	var launch_speed := clampf(7.8 + 14.7 * psi_sqrt, 12.0, 31.0)
-	var reach := clampf(1.0 + 18.4 * psi_sqrt, 6.0, 30.0)
+	var ballistics := stream_ballistics(clamped_psi)
+	var launch_speed := ballistics.x
+	var reach := ballistics.y
 	var flow := clampf(clamped_psi / 115.0, 0.25, 1.85)
 
-	_water_hold = WATER_HOLD_SEC
-	_last_nozzle_psi = clamped_psi
-	_last_stream_reach = reach
+	if not crew:
+		_water_hold = WATER_HOLD_SEC
+		_last_nozzle_psi = clamped_psi
+		_last_stream_reach = reach
 
 	var vel := dir.normalized() * launch_speed
 	var trace := _trace_stream(origin, vel, reach)
-	_impact = trace["end"]
+	var struck: Vector3 = trace["end"]
+	if not crew or _water_hold <= 0.0:
+		_impact = struck
 	var hit_flag := bool(trace["hit"])
-	_steam_rate = move_toward(_steam_rate, _soak_cells(trace["path"], origin, hit_flag, delta, psi_sqrt), delta * 6.0)
+	var struck_c := _surface_temp(struck) if hit_flag else AMBIENT_C       # before this frame's water cools it
+	var water_path: PackedVector3Array = trace["path"]
+	if crew and hit_flag:
+		water_path = _through_facade(water_path, struck, reach)
+	_steam_rate = move_toward(_steam_rate, _soak_cells(water_path, origin, hit_flag, delta, psi_sqrt), delta * 6.0)
+	var steaming := 0.0
+	if hit_flag:
+		steaming = _strike(trace, struck_c, delta, psi_sqrt)
+		_steam_rate = maxf(_steam_rate, steaming * 0.8)
+	if crew:
+		return {
+			"flowing": true, "psi": clamped_psi, "hit": hit_flag, "impact": struck, "reach_m": reach, "speed_mps": launch_speed,
+			"flow": flow, "knockdown_scale": psi_sqrt, "surface_temp_c": struck_c, "steam": steaming,
+		}
 
 	if _water_mat != null:
 		_water_mat.set_shader_parameter("origin", origin)
@@ -721,49 +776,169 @@ func apply_water_stream(origin: Vector3, dir: Vector3, delta: float, nozzle_psi:
 		"speed_mps": launch_speed,
 		"flow": flow,
 		"knockdown_scale": psi_sqrt,
+		"surface_temp_c": struck_c,
+		"steam": steaming,
 	}
 
 
+static func stream_ballistics(psi: float) -> Vector2:
+	## Launch speed (m/s) and throw (m) at a nozzle pressure: about 4 m at 30 PSI, 18 m at 125, 22 m at 150.
+	## The speed is the one that lands exactly at the throw from hip height with the nozzle raised 8 degrees.
+	## Aimed level it falls shorter; aimed high it breaks into spray at the throw distance.
+	var throw_m := clampf(4.0 + (psi - 30.0) * 0.15, 1.2, 30.0)
+	var drop := NOZZLE_HEIGHT_M + throw_m * NOZZLE_RISE
+	return Vector2(sqrt(GRAVITY * throw_m * throw_m * (1.0 + NOZZLE_RISE * NOZZLE_RISE) / (2.0 * drop)), throw_m)
+
+
 func _trace_stream(origin: Vector3, vel: Vector3, reach: float) -> Dictionary:
-	var g := Vector3(0.0, -9.8, 0.0)
+	## Walks y(t) = y0 + vy t - g t^2 / 2 in ARC_STEPS chords and stops at the first thing one of them meets.
 	var flat_speed := maxf(Vector2(vel.x, vel.z).length(), 0.01)
 	# Stop where the stream has broken into spray, or when it is falling well below the nozzle
-	var t_max := minf(reach / flat_speed, (vel.y + sqrt(vel.y * vel.y + 2.0 * 9.8 * 14.0)) / 9.8)
+	var t_max := minf(reach * ARC_MARGIN / flat_speed, (vel.y + sqrt(vel.y * vel.y + 2.0 * GRAVITY * 14.0)) / GRAVITY)
 	var space: PhysicsDirectSpaceState3D = get_world_3d().direct_space_state if (is_inside_tree() and get_world_3d() != null) else null
+	var ray := PhysicsRayQueryParameters3D.create(origin, origin, SOLID_MASK)
+	var recasts := ARC_RECASTS
 	var path := PackedVector3Array([origin])
 	var prev := origin
-	for i in range(1, STREAM_POINTS + 1):
-		var t := t_max * float(i) / STREAM_POINTS
-		var p := origin + vel * t + g * 0.5 * t * t
+	for i in range(1, ARC_STEPS + 1):
+		var t := t_max * float(i) / ARC_STEPS
+		var p := origin + vel * t + Vector3.DOWN * (0.5 * GRAVITY * t * t)
 		var seg := p - prev
-		var from := prev
 		var hit := {}
 		if space != null:
-			for _pass in range(3):
-				if from.distance_squared_to(p) < 1e-5:
-					break
-				hit = space.intersect_ray(PhysicsRayQueryParameters3D.create(from, p, SOLID_MASK))
-				if hit.is_empty() or not _through_open_window(hit["position"]):
-					break
-				# The collision walls have no window holes: pass where glass has failed
-				from = (hit["position"] as Vector3) + seg.normalized() * 0.5
+			ray.from = prev
+			ray.to = p
+			hit = space.intersect_ray(ray)
+			# The collision walls have no window holes: pass where glass has failed
+			while not hit.is_empty() and recasts > 0 and _through_open_window(hit["position"]):
+				recasts -= 1
+				ray.from = (hit["position"] as Vector3) + seg.normalized() * 0.5
 				hit = {}
-				if (from - prev).dot(seg) >= seg.length_squared():
+				if (ray.from - prev).dot(seg) >= seg.length_squared():
 					break
+				hit = space.intersect_ray(ray)
+		var near := (hit["position"] as Vector3).distance_to(prev) if not hit.is_empty() else INF
+		var plane := _structure_plane_hit(prev, p)
+		if not plane.is_empty() and (plane["position"] as Vector3).distance_to(prev) < near - 0.06:
+			hit = plane
 		if hit.is_empty() and world_data != null:
 			var ground := world_data.sample_height(p.x, p.z)
-			if p.y < ground and prev.y >= ground:
-				var f := clampf((prev.y - ground) / maxf(prev.y - p.y, 1e-4), 0.0, 1.0)
+			if p.y < ground and prev.y >= world_data.sample_height(prev.x, prev.z):
+				var g0 := prev.y - world_data.sample_height(prev.x, prev.z)
+				var f := clampf(g0 / maxf(g0 + ground - p.y, 1e-4), 0.0, 1.0)
 				hit = {"position": prev + seg * f, "normal": world_data.sample_normal(p.x, p.z)}
 		if not hit.is_empty():
 			var at: Vector3 = hit["position"]
 			path.append(at)
 			var frac := clampf((at - prev).length() / maxf(seg.length(), 1e-4), 0.0, 1.0)
-			return {"path": path, "end": at, "normal": hit["normal"], "hit": true,
-				"time": maxf(t_max * (float(i - 1) + frac) / STREAM_POINTS, 0.004)}
+			return {"path": path, "end": at, "normal": hit["normal"], "hit": true, "collider": hit.get("collider"),
+				"time": maxf(t_max * (float(i - 1) + frac) / ARC_STEPS, 0.004)}
 		path.append(p)
 		prev = p
-	return {"path": path, "end": prev, "normal": Vector3.UP, "hit": false, "time": t_max}
+	return {"path": path, "end": prev, "normal": Vector3.UP, "hit": false, "collider": null, "time": t_max}
+
+
+func _structure_plane_hit(a: Vector3, b: Vector3) -> Dictionary:
+	## Floor and closed ceiling of the burning compartment, for buildings whose interior has no colliders.
+	if cells.is_empty() or is_equal_approx(a.y, b.y):
+		return {}
+	var best: Dictionary = {}
+	var best_f := INF
+	for y: float in [_floor_y, _ceiling_y]:
+		var f := (y - a.y) / (b.y - a.y)
+		if f < 0.0 or f > 1.0 or f >= best_f:
+			continue
+		var p := a.lerp(b, f)
+		var i := _cell_at(p, 0.0)
+		if i < 0 or (y == _ceiling_y and bool(cells[i % LAYER_CELLS + LAYER_CELLS]["open"])):
+			continue
+		best_f = f
+		best = {"position": p, "normal": Vector3.UP if a.y > b.y else Vector3.DOWN}
+	return best
+
+
+func _cell_at(p: Vector3, margin: float) -> int:
+	## Index of the cell holding a world point, -1 outside the compartment.
+	if cells.is_empty() or p.y < _floor_y - 0.6 or p.y > _peak_y + 0.3:
+		return -1
+	var l := _frame.affine_inverse() * p
+	if absf(l.x) > _half.x + margin or absf(l.z) > _half.y + margin:
+		return -1
+	return _index(clampi(int((l.x / _half.x + 1.0) * 0.5 * NX), 0, NX - 1), ATTIC if p.y > _ceiling_y + 0.06 else ROOM,
+		clampi(int((l.z / _half.y + 1.0) * 0.5 * NZ), 0, NZ - 1))
+
+
+func _surface_temp(p: Vector3) -> float:
+	var i := _cell_at(p, 0.5)
+	return float(cells[i]["temp_c"]) if i >= 0 else AMBIENT_C
+
+
+func _knockdown() -> float:
+	if _extinguished:
+		return 1.0
+	if _peak_intensity <= 0.0:
+		return 0.0
+	return clampf(1.0 - (_average_intensity(ROOM) + _average_intensity(ATTIC)) * LAYER_CELLS / _peak_intensity, 0.0, 1.0)
+
+
+func _strike(trace: Dictionary, temp_c: float, dt: float, psi_sqrt: float) -> float:
+	## Everything that happens where the stream lands. Returns how hard the spot is steaming (0..1).
+	var at: Vector3 = trace["end"]
+	var n: Vector3 = trace["normal"]
+	# The solid stream hits this one cell harder than the spray around it
+	var i := _cell_at(at, 0.5)
+	if i >= 0:
+		var c := cells[i]
+		c["temp_c"] = maxf(float(c["temp_c"]) - 160.0 * psi_sqrt * dt, minf(float(c["temp_c"]), AMBIENT_C + 14.0))
+		c["intensity"] = maxf(float(c["intensity"]) - 0.35 * psi_sqrt * dt, 0.0)
+		c["wetness"] = minf(float(c["wetness"]) + 0.30 * psi_sqrt * dt, 1.0)
+	# Charred surfaces are wetted in doses, ten times a second
+	_cool_dose += psi_sqrt * dt
+	if _cool_dose >= 0.1 * psi_sqrt:
+		_surface_hot = float(destructible.call("cool_surface_at", at, _cool_dose)) if _has_destructible("cool_surface_at") else 0.0
+		_cool_dose = 0.0
+	_wet_patch(at, n, trace.get("collider"), psi_sqrt, dt)
+
+	var heat := maxf(clampf((temp_c - STEAM_MIN_C) / 450.0 + 0.25, 0.0, 1.0) if temp_c > STEAM_MIN_C else 0.0, _surface_hot)
+	if heat > 0.05 and not _steam_puffs.is_empty():
+		# More of the water flashes to steam as the flames go down, so the cloud builds with the knockdown
+		var build := 0.55 + 0.9 * _knockdown()
+		_burst_debt = minf(_burst_debt + dt * (5.0 + 13.0 * heat) * build * clampf(psi_sqrt, 0.4, 1.4), 4.0)
+		while _burst_debt >= 1.0:
+			_burst_debt -= 1.0
+			var spray := Vector3(_rng.randf_range(-1, 1), _rng.randf_range(-0.3, 1), _rng.randf_range(-1, 1))
+			_spawn_steam(at + n * 0.2 + spray * 0.15, (n * _rng.randf_range(1.5, 3.4) + spray * 1.7) * lerpf(0.7, 1.2, heat) + Vector3.UP * 0.5,
+				_rng.randf_range(1.3, 2.5), 0.22, lerpf(1.2, 2.3, heat) * clampf(build, 0.75, 1.25), 1.0 + 0.6 * heat * build)
+	return heat
+
+
+func _wet_patch(at: Vector3, n: Vector3, collider: Variant, psi_sqrt: float, dt: float) -> void:
+	## Feeds the wet patch under the stream or starts a new one in the oldest slot.
+	if collider is Object and not (collider is StaticBody3D):
+		return                                                # a patch would stay behind when a vehicle drives off
+	var wall := absf(n.y) < 0.6
+	for p in _puddles:
+		if float(p["life"]) > 0.0 and bool(p["wall"]) == wall and (p["normal"] as Vector3).dot(n) > 0.9 \
+				and at.distance_to(p["pos"]) < maxf(float(p["r"]) * 0.7, 0.55):
+			p["age"] = maxf(float(p["age"]) - dt * 12.0, 0.0)
+			p["r"] = minf(float(p["r"]) + dt * 0.30 * psi_sqrt, 1.25 if wall else 1.7)
+			p["fed"] = 1.0
+			return
+	_puddles[_puddle_next] = {"pos": at, "normal": n, "wall": wall, "r": 0.40 + 0.15 * psi_sqrt, "age": 0.0, "life": PUDDLE_LIFE,
+		"fed": 1.0, "seed": _rng.randf() * 20.0, "turn": _rng.randf() * TAU, "on": weakref(collider) if collider is Object else null}
+	_puddle_next = (_puddle_next + 1) % PUDDLE_CAP
+
+
+func _through_facade(path: PackedVector3Array, struck: Vector3, reach: float) -> PackedVector3Array:
+	## Crewmates hold a fixed spot outside that often faces a blank wall, so their water carries on from the wall of the
+	## burning building towards the fire center for as far as the stream still reaches.
+	var l := _frame.affine_inverse() * struck
+	if cells.is_empty() or absf(l.x) > _half.x + 4.0 or absf(l.z) > _half.y + 4.0 or struck.y > _peak_y:
+		return path
+	var left := reach - Vector2(struck.x - path[0].x, struck.z - path[0].z).length()
+	if left > 0.0:
+		path.append(struck.move_toward(get_fire_center(), left))
+	return path
 
 
 func _through_open_window(p: Vector3) -> bool:
@@ -828,7 +1003,7 @@ func _soak_cells(path: PackedVector3Array, origin: Vector3, struck: bool, dt: fl
 			if t > 140.0:
 				cells[i]["temp_c"] = t - 16.0 * flow * dt
 		if not _steam_puffs.is_empty():
-			_steam_debt += dt * clampf(made_steam, 0.4, 2.5) * 11.0 * clampf(psi_sqrt, 0.5, 1.5)
+			_steam_debt += dt * clampf(made_steam, 0.4, 2.5) * 6.0 * clampf(psi_sqrt, 0.5, 1.5)
 			while _steam_debt >= 1.0:
 				_steam_debt -= 1.0
 				var at := impact + Vector3(_rng.randf_range(-1, 1), _rng.randf_range(0.0, 0.5), _rng.randf_range(-1, 1)) * 0.9
@@ -855,8 +1030,8 @@ func _vent_steam() -> void:
 			out * _rng.randf_range(1.6, 3.4) + across * 0.9 + Vector3.UP * _rng.randf_range(0.6, 2.0), _rng.randf_range(3.2, 5.2), 0.5, 3.3)
 
 
-func _spawn_steam(pos: Vector3, vel: Vector3, life: float, r0: float, r1: float) -> void:
-	_steam_puffs[_steam_next] = {"pos": pos, "vel": vel, "age": 0.0, "life": life, "r0": r0, "r1": r1, "seed": _rng.randf() * 40.0}
+func _spawn_steam(pos: Vector3, vel: Vector3, life: float, r0: float, r1: float, density: float = 1.0) -> void:
+	_steam_puffs[_steam_next] = {"pos": pos, "vel": vel, "age": 0.0, "life": life, "r0": r0, "r1": r1, "density": density, "seed": _rng.randf() * 40.0}
 	_steam_next = (_steam_next + 1) % STEAM_CAP
 
 
@@ -1081,11 +1256,30 @@ func get_fire_center() -> Vector3:
 	return _frame.origin + Vector3.UP * 1.2
 
 
+func get_smoke_neutral_plane_y() -> float:
+	if not _active or _extinguished or cells.is_empty():
+		return _floor_y + 10.0
+	return _floor_y + _smoke_bottom()
+
+
+func is_pos_in_smoke(world_pos: Vector3) -> bool:
+	## True when world_pos lies inside (or just outside a venting doorway of) the active smoke compartment.
+	## Vertical neutral-plane clearance is evaluated by PlayerController.update_smoke_exposure() so low-crawling works!
+	if not _active or _extinguished or _smoke_fill < 0.08 or cells.is_empty():
+		return false
+	var local := _frame.affine_inverse() * world_pos
+	var pad := 1.4
+	if absf(local.x) > _half.x + pad or absf(local.z) > _half.y + pad:
+		return false
+	var h := maxf(3.2, (_eave_y - _floor_y) + 1.8)
+	return local.y >= -0.6 and local.y <= h
+
+
 func _smoke_bottom() -> float:
 	## Height of the smoke interface above the floor.
 	var h := _ceiling_y - _floor_y
 	var deep := minf(1.2, h * 0.5) + _bank_down
-	return h - lerpf(0.10, deep, _smoke_fill)
+	return maxf(CRAWL_CLEAR_M, h - lerpf(0.10, deep, _smoke_fill))
 
 
 # =============================================================================
@@ -1202,6 +1396,7 @@ func _build_visuals() -> void:
 
 	_build_embers()
 	_build_water()
+	_build_puddles_and_sparks()
 
 
 func _dot_material(energy: float, additive: bool) -> StandardMaterial3D:
@@ -1394,6 +1589,232 @@ func _build_water() -> void:
 	_splash.visible = true
 
 
+# ---------------------------------------------------------------------------- wet patches and arcing wires
+
+const PUDDLE_SHADER := "
+shader_type spatial;
+render_mode blend_mix, cull_disabled, depth_draw_never;
+// Wet patch: dark, near-mirror film that ripples under the stream. On walls it sends runs downward
+// INSTANCE_CUSTOM = seed, age 0..1, 1 on walls, 1 while the stream is landing on it
+uniform sampler3D noise_vol : filter_linear, repeat_enable, hint_default_white;
+varying flat vec4 v_data;
+void vertex() {
+	v_data = INSTANCE_CUSTOM;
+}
+void fragment() {
+	vec2 q = UV * 2.0 - 1.0;
+	float seed = v_data.x;
+	float n = texture(noise_vol, vec3(q * 0.34 + seed, seed * 0.37)).r;
+	float r = length(q);
+	float film = 1.0 - smoothstep(0.55, 0.85, r + (n - 0.5) * 1.1);
+	if (v_data.z > 0.5) {
+		// Splat in the upper half, runs below it that lengthen with age
+		float core = length((q + vec2(0.0, 0.35)) * vec2(1.25, 1.6));
+		float splat = 1.0 - smoothstep(0.55, 0.85, core + (n - 0.5) * 1.1);
+		float lane = texture(noise_vol, vec3(q.x * 1.5 + seed, seed, q.y * 0.06)).r;
+		float drop = mix(0.15, 0.95, clamp(v_data.y * 5.0 + 0.25, 0.0, 1.0)) * (0.55 + 0.9 * (lane - 0.4));
+		float run = smoothstep(0.50, 0.60, lane) * smoothstep(-0.45, -0.25, q.y) * (1.0 - smoothstep(drop - 0.12, drop, q.y));
+		film = max(splat, run * (1.0 - smoothstep(0.55, 0.85, abs(q.x))));
+	}
+	film *= smoothstep(1.0, 0.86, max(abs(q.x), abs(q.y))) * (1.0 - smoothstep(0.35, 1.0, v_data.y));
+	if (film < 0.004) {
+		discard;
+	}
+	float calm = 1.0 - v_data.w;
+	vec2 slope = vec2(texture(noise_vol, vec3(q * 0.9, TIME * 0.25)).r, texture(noise_vol, vec3(q.yx * 0.9 + 0.5, TIME * 0.25)).r) - 0.5;
+	slope = slope * mix(0.55, 0.06, calm) + normalize(q + 1e-4) * sin(r * 26.0 - TIME * 17.0) * 0.10 * v_data.w * (1.0 - r);
+	NORMAL = normalize(NORMAL + TANGENT * slope.x + BINORMAL * slope.y);
+	ALBEDO = vec3(0.016, 0.020, 0.024);
+	ROUGHNESS = 0.05;
+	SPECULAR = 0.65;
+	ALPHA = clamp(film * 0.58, 0.0, 1.0);
+}
+"
+
+const SPARK_SHADER := "
+shader_type spatial;
+render_mode blend_add, unshaded, cull_disabled, depth_draw_never, shadows_disabled, fog_disabled;
+// One card per spark, stretched along its path on screen. INSTANCE_CUSTOM.xyz = velocity
+// Instance scale: x = width in metres, y = 1 + brightness, z = 1 + tint (0 amber, 1 cyan-white)
+varying flat vec2 v_look;
+void vertex() {
+	float width = length(MODEL_MATRIX[0].xyz);
+	v_look = vec2(length(MODEL_MATRIX[1].xyz), length(MODEL_MATRIX[2].xyz)) - 1.0;
+	vec3 c = (VIEW_MATRIX * vec4(MODEL_MATRIX[3].xyz, 1.0)).xyz;
+	vec3 v = mat3(VIEW_MATRIX) * INSTANCE_CUSTOM.xyz;
+	vec2 along = normalize(v.xy + vec2(0.0, 1e-4));
+	c += v * 0.022 * VERTEX.y;
+	c.xy += along * VERTEX.y * width + vec2(along.y, -along.x) * VERTEX.x * width;
+	POSITION = PROJECTION_MATRIX * vec4(c, 1.0);
+}
+void fragment() {
+	float f = max(1.0 - length(UV * 2.0 - 1.0), 0.0);
+	ALBEDO = mix(vec3(1.0, 0.50, 0.12), vec3(0.62, 0.90, 1.0), clamp(v_look.y, 0.0, 1.0)) * v_look.x;
+	ALPHA = f * f;
+}
+"
+
+
+func _code_material(code: String, priority: int) -> ShaderMaterial:
+	var sh := Shader.new()
+	sh.code = code
+	var m := ShaderMaterial.new()
+	m.shader = sh
+	m.render_priority = priority
+	return m
+
+
+func _build_puddles_and_sparks() -> void:
+	var card := QuadMesh.new()
+	card.size = Vector2.ONE
+	_puddle_mat = _code_material(PUDDLE_SHADER, -1)
+	_puddle_mat.set_shader_parameter("noise_vol", _noise)
+	_puddle_mesh = _multimesh("Hose_WetPatches", PUDDLE_CAP, _puddle_mat, card)
+	_puddle_buf.resize(PUDDLE_CAP * 16)
+	for i in range(PUDDLE_CAP):
+		_puddles.append({"life": 0.0})
+	_spark_mesh = _multimesh("Fire_ArcSparks", SPARK_CAP, _code_material(SPARK_SHADER, 6), card)
+	_spark_buf.resize(SPARK_CAP * 16)
+	for i in range(SPARK_CAP):
+		_sparks.append({"life": 0.0})
+
+
+func _update_puddles(delta: float) -> void:
+	var n := 0
+	var box := AABB()
+	for p in _puddles:
+		if float(p["life"]) <= 0.0:
+			continue
+		p["age"] = float(p["age"]) + delta
+		p["fed"] = move_toward(float(p["fed"]), 0.0, delta * 3.0)
+		if float(p["age"]) >= float(p["life"]) or _surface_gone(p["on"]):
+			p["life"] = 0.0
+			continue
+		var z: Vector3 = p["normal"]
+		var wall := bool(p["wall"])
+		var y := Vector3.UP.slide(z).normalized() if wall and absf(z.y) < 0.98 else z.cross(Vector3.RIGHT.rotated(Vector3.UP, float(p["turn"]))).normalized()
+		var x := y.cross(z)
+		var size := float(p["r"]) * 2.0
+		# Wall cards hang lower, so the splat in their upper half sits on the strike point
+		var pos: Vector3 = (p["pos"] as Vector3) + z * (0.014 + 0.0006 * float(n)) - (y * size * 0.175 if wall else Vector3.ZERO)
+		_write_instance(_puddle_buf, n, Basis(x * size, y * size, z), pos, Color(p["seed"], float(p["age"]) / float(p["life"]), 1.0 if wall else 0.0, p["fed"]))
+		var around := AABB(pos - Vector3.ONE * size, Vector3.ONE * size * 2.0)
+		box = around if n == 0 else box.merge(around)
+		n += 1
+	_puddle_mesh.visible = n > 0
+	if n > 0:
+		_puddle_mesh.multimesh.visible_instance_count = n
+		_puddle_mesh.multimesh.buffer = _puddle_buf
+		_puddle_mesh.custom_aabb = box
+
+
+func _surface_gone(on: Variant) -> bool:
+	## True once the board or building part a patch sits on has been broken or removed.
+	if not on is WeakRef:
+		return false
+	var body := (on as WeakRef).get_ref() as StaticBody3D
+	if body == null:
+		return true
+	if not body.has_meta("destructible_id") or body.get_child_count() == 0:
+		return false
+	var shape := body.get_child(0) as CollisionShape3D
+	return shape != null and shape.disabled
+
+
+func _write_instance(buf: PackedFloat32Array, n: int, b: Basis, p: Vector3, custom: Color) -> void:
+	var o := n * 16
+	for row in range(3):
+		buf[o + row * 4] = b.x[row]
+		buf[o + row * 4 + 1] = b.y[row]
+		buf[o + row * 4 + 2] = b.z[row]
+		buf[o + row * 4 + 3] = p[row]
+	for k in range(4):
+		buf[o + 12 + k] = custom[k]
+
+
+func _build_fixtures() -> void:
+	## Ceiling lights and wall outlets that will short out once the room is hot enough.
+	_fixtures.clear()
+	for k in range(FIXTURES):
+		var local: Vector3
+		var out: Vector3
+		if k < 3:
+			local = Vector3(_rng.randf_range(-0.75, 0.75) * _half.x, _ceiling_y - _floor_y - 0.10, _rng.randf_range(-0.75, 0.75) * _half.y)
+			out = Vector3.DOWN
+		else:
+			var side := 1.0 if _rng.randf() > 0.5 else -1.0
+			var high := 0.40 if _rng.randf() > 0.5 else 1.20          # outlet or switch
+			if k % 2 == 0:
+				local = Vector3(side * (_half.x - 0.30), high, _rng.randf_range(-0.8, 0.8) * _half.y)
+				out = Vector3(-side, 0.0, 0.0)
+			else:
+				local = Vector3(_rng.randf_range(-0.8, 0.8) * _half.x, high, side * (_half.y - 0.30))
+				out = Vector3(0.0, 0.0, -side)
+		var pos := _frame * local
+		_fixtures.append({"pos": pos, "out": _frame.basis * out, "cell": _cell_at(pos, 0.5), "left": _rng.randi_range(3, 6), "wait": 0.0})
+
+
+func _spark_burst(f: Dictionary) -> void:
+	var out: Vector3 = f["out"]
+	var at: Vector3 = f["pos"]
+	_arc_flash = 1.0
+	# The flash itself is a card too, so no light is added
+	_add_spark(at + out * 0.05, Vector3.ZERO, 0.11, 0.42, 1.0)
+	for _i in range(_rng.randi_range(12, 20)):
+		var v := out * _rng.randf_range(0.8, 3.2) + Vector3(_rng.randf_range(-1.8, 1.8), _rng.randf_range(-0.6, 1.9), _rng.randf_range(-1.8, 1.8))
+		_add_spark(at + out * 0.04, v, _rng.randf_range(0.35, 0.95), _rng.randf_range(0.008, 0.016), 1.0 if _rng.randf() < 0.6 else 0.0)
+
+
+func _add_spark(pos: Vector3, vel: Vector3, life: float, width: float, tint: float) -> void:
+	_sparks[_spark_next] = {"pos": pos, "vel": vel, "age": 0.0, "life": life, "width": width, "tint": tint}
+	_spark_next = (_spark_next + 1) % SPARK_CAP
+
+
+func _update_sparks(delta: float) -> void:
+	_arc_flash = move_toward(_arc_flash, 0.0, delta * 5.0)
+	if not _fixtures.is_empty() and _camera_position().distance_to(_frame.origin) < SPARK_RANGE:
+		for f in _fixtures:
+			f["wait"] = float(f["wait"]) - delta
+			if int(f["left"]) <= 0 or float(f["wait"]) > 0.0 or int(f["cell"]) < 0:
+				continue
+			var c := cells[f["cell"]]
+			if float(c["temp_c"]) < SPARK_TRIGGER_C or float(c["wetness"]) > 0.5:
+				continue
+			f["left"] = int(f["left"]) - 1                    # then the breaker trips or the wire burns through
+			f["wait"] = _rng.randf_range(0.12, 0.35) if _rng.randf() < 0.4 else _rng.randf_range(1.5, 6.0)
+			_spark_burst(f)
+	var n := 0
+	for p in _sparks:
+		if float(p["life"]) <= 0.0:
+			continue
+		p["age"] = float(p["age"]) + delta
+		var a := float(p["age"]) / float(p["life"])
+		if a >= 1.0:
+			p["life"] = 0.0
+			continue
+		var vel: Vector3 = p["vel"]
+		var pos: Vector3 = p["pos"]
+		if vel != Vector3.ZERO:
+			vel = vel * exp(-delta * 0.6) + Vector3.DOWN * GRAVITY * delta
+			pos += vel * delta
+			if pos.y < _floor_y + 0.015 and vel.y < 0.0:
+				pos.y = _floor_y + 0.015
+				vel = Vector3(vel.x * 0.6, -vel.y * 0.35, vel.z * 0.6)
+			p["vel"] = vel
+			p["pos"] = pos
+		# Cyan-white when thrown, amber as it cools
+		var flash := vel == Vector3.ZERO
+		var tint := float(p["tint"]) * (1.0 if flash else 1.0 - smoothstep(0.2, 0.75, a))
+		var bright := (2.2 if flash else 6.0) * (1.0 - a * a)
+		_write_instance(_spark_buf, n, Basis.from_scale(Vector3(p["width"], 1.0 + bright, 1.0 + tint)), pos, Color(vel.x, vel.y, vel.z, 1.0))
+		n += 1
+	_spark_mesh.visible = n > 0
+	if n > 0:
+		_spark_mesh.multimesh.visible_instance_count = n
+		_spark_mesh.multimesh.buffer = _spark_buf
+		_spark_mesh.custom_aabb = AABB(_frame.origin - Vector3(12.0, 2.0, 12.0), Vector3(24.0, 9.0, 24.0))
+
+
 # ---------------------------------------------------------------------------- per-frame
 
 func _process(delta: float) -> void:
@@ -1428,9 +1849,11 @@ func _process(delta: float) -> void:
 
 	_visual_tick += delta
 	if _visual_tick >= 0.05:
+		_update_puddles(_visual_tick)
 		_visual_tick = 0.0
 		_update_fire_visuals()
 	_update_steam(delta)
+	_update_sparks(delta)
 	_update_lights()
 	_push_clock()
 	_update_audio(delta)
@@ -1696,7 +2119,7 @@ func _update_steam(delta: float) -> void:
 			p["vel"] = Vector3(vel.x * 1.02, minf(vel.y, 0.0), vel.z * 1.02)
 		p["pos"] = pos
 		var r := lerpf(float(p["r0"]), float(p["r1"]), sqrt(a))
-		var alpha := smoothstep(0.0, 0.08, a) * (1.0 - smoothstep(0.30, 1.0, a)) * 0.50
+		var alpha := smoothstep(0.0, 0.08, a) * (1.0 - smoothstep(0.30, 1.0, a)) * 0.50 * float(p["density"])
 		var o := n * 16
 		_steam_buf[o] = r; _steam_buf[o + 1] = 0.0; _steam_buf[o + 2] = 0.0; _steam_buf[o + 3] = pos.x
 		_steam_buf[o + 4] = 0.0; _steam_buf[o + 5] = r; _steam_buf[o + 6] = 0.0; _steam_buf[o + 7] = pos.y
@@ -1724,6 +2147,7 @@ func _update_lights() -> void:
 	else:
 		var flick := 0.78 + 0.13 * sin(_clock * 11.3) + 0.10 * sin(_clock * 17.9 + 1.7) + 0.09 * sin(_clock * 31.7 + sin(_clock * 5.1) * 2.0)
 		flick *= 1.0 + _flash_surge * 0.9
+		var arc := _arc_flash * (0.5 + 0.5 * sin(_clock * 83.0))      # a short circuit stutters the room's fire light
 		# Light 0 follows the heart of the fire indoors
 		var centre := Vector3.ZERO
 		var w := 0.0
@@ -1737,7 +2161,8 @@ func _update_lights() -> void:
 		_lights[0].visible = true
 		_lights[0].global_position = centre
 		_lights[0].omni_range = 10.0 + 7.0 * heart
-		_lights[0].light_energy = (1.4 + 3.0 * heart) * flick
+		_lights[0].light_energy = (1.4 + 3.0 * heart) * flick * (1.0 + 0.30 * arc)
+		_lights[0].light_color = Color(1.0, 0.38, 0.08).lerp(Color(0.62, 0.80, 1.0), 0.35 * arc)
 		ga = Vector4(centre.x, centre.y, centre.z, heart * 2.4 * flick)
 
 		# Light 2 sits inside the burning concealed attic void so pulling ceiling floods charred joists & pike pole with molten firelight!

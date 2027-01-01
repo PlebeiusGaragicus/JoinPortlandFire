@@ -35,6 +35,13 @@ const BUBBLE_POOL_SIZE := 4           # pooled billboard Label3D speech bubbles 
 const BUBBLE_DURATION := 4.5
 const BUBBLE_FADE_TIME := 0.85
 
+# V12 Cinematic Emergency Bystander Behavior
+const BYSTANDER_ALERT_RADIUS := 45.0     # Pedestrians within 45 m react to active fire/crash/emergency
+const BYSTANDER_RING_MIN := 14.0         # Safe inner viewing ring distance (m)
+const BYSTANDER_RING_MAX := 26.0         # Safe outer viewing ring distance (m)
+const EMERGENCY_AUTO_CLEAR_SEC := 90.0   # Auto-expiry safety timer releasing bystanders cleanly
+const SMOKE_WIND_DIR := Vector2(0.74, 0.67)  # Prevailing Portland downwind smoke drift direction
+
 const PORTLAND_NAMES := [
 	"Maya", "Liam", "Chloe", "Sam", "Priya", "Owen", "Tessa", "Noah",
 	"Hannah", "Diego", "Claire", "Devon", "Naomi", "Gabe", "Zoe", "Ethan",
@@ -126,6 +133,7 @@ const BIKE_GEAR := 2.6                    # wheel turns per crank turn
 enum Kind { WALKER, DOG_WALKER, JOGGER, WAITING }
 enum Ride { NONE, WAIT, BOARD, ABOARD, ALIGHT, STROLL, RETURN }
 enum CrowDo { IDLE, PECK, HOP, FLUTTER, FLY }
+enum BystanderAct { NONE, FILM_PHONE, POINT_TALK, COUGH_RETREAT }
 
 ## 10 Pacific Northwest outfits: [jacket, trousers, beanie / pack pocket, shoes]
 const OUTFITS := [
@@ -344,13 +352,20 @@ class CityNPC:
 	var npc_name: String = ""
 	var persona: String = ""
 	var talk_timer: float = 0.0
-	var react_mode: int = 0                 # 0=normal, 1=chatting, 2=evacuating, 3=watching_scene
+	var react_mode: int = 0                 # 0=normal, 1=chatting, 2=evacuating, 3=watching_scene, 4=approaching_ring
 	var react_timer: float = 0.0
 	var react_yaw: float = 0.0
 	var evac_from: Vector3 = Vector3.ZERO
 	var evac_target_dist: float = 40.0
 	var wave_timer: float = 0.0
 	var bubble_label: Label3D = null
+	# V12 Cinematic emergency bystander state
+	var bystander_act: BystanderAct = BystanderAct.NONE
+	var bystander_phone: MeshInstance3D = null
+	var idle_phone: MeshInstance3D = null
+	var evac_is_manual: bool = false
+	var cough_step_done: bool = false
+	var prev_approach_d2: float = INF
 
 
 class BusStop:
@@ -441,6 +456,8 @@ var _mats: Dictionary = {}            # "slot|colour" -> shared tinted material,
 var _aboard: Array[CityNPC] = []
 var _leash_mesh: CylinderMesh
 var _phone_mesh: BoxMesh
+var _bystander_phone_mesh: QuadMesh
+var _bystander_phone_mat: StandardMaterial3D
 var _rng := RandomNumberGenerator.new()
 var _tick: int = 0
 var _time: float = 0.0
@@ -452,6 +469,8 @@ var _stream_relocated_total: int = 0
 var _bubble_pool: Array[Dictionary] = []       # [{label, owner, timer, max_time}, ...]
 var _active_emergency_pos: Vector3 = Vector3.INF
 var _emergency_alert_age: float = 999.0
+var _emergency_active: bool = false
+var _emergency_alert_radius: float = BYSTANDER_ALERT_RADIUS
 var _line_counter: int = 0
 
 
@@ -561,6 +580,68 @@ func _build_leash_mesh() -> void:
 	_phone_mesh = BoxMesh.new()
 	_phone_mesh.size = Vector3(0.074, 0.150, 0.009)
 	_phone_mesh.material = mat
+	_build_bystander_phone_asset()
+
+
+func _build_bystander_phone_asset() -> void:
+	## 1 tiny emissive smartphone viewfinder quad shared by filming bystanders (0 lights, 0 shadows!)
+	var img := Image.create(24, 44, false, Image.FORMAT_RGBA8)
+	img.fill(Color(0.04, 0.05, 0.07, 1.0))  # Dark phone bezel
+	for y in range(3, 41):
+		for x in range(2, 22):
+			# Cool glowing smartphone camera preview with faint warm fire-glow reflection
+			var v := float(y - 3) / 38.0
+			var c := Color(lerpf(0.62, 0.92, v), lerpf(0.76, 0.94, v), lerpf(0.95, 0.88, v), 1.0)
+			img.set_pixel(x, y, c)
+	# Glowing red REC indicator dot in upper corner of viewfinder
+	for y in range(5, 9):
+		for x in range(4, 8):
+			img.set_pixel(x, y, Color(1.0, 0.14, 0.10, 1.0))
+	# Bottom shutter button bar
+	for y in range(35, 39):
+		for x in range(10, 14):
+			img.set_pixel(x, y, Color(1.0, 0.98, 0.95, 1.0))
+	var tex := ImageTexture.create_from_image(img)
+
+	_bystander_phone_mat = StandardMaterial3D.new()
+	_bystander_phone_mat.albedo_texture = tex
+	_bystander_phone_mat.emission_enabled = true
+	_bystander_phone_mat.emission_texture = tex
+	_bystander_phone_mat.emission = Color(1.0, 1.0, 1.0)
+	_bystander_phone_mat.emission_energy_multiplier = 2.35
+	_bystander_phone_mat.roughness = 0.22
+	_bystander_phone_mat.cull_mode = BaseMaterial3D.CULL_DISABLED
+
+	_bystander_phone_mesh = QuadMesh.new()
+	_bystander_phone_mesh.size = Vector2(0.076, 0.148)
+	_bystander_phone_mesh.material = _bystander_phone_mat
+
+
+func _ensure_bystander_phone(n: CityNPC) -> void:
+	if n.bystander_phone != null and is_instance_valid(n.bystander_phone):
+		return
+	var hand_limb := n.rig.forearm_l if (n.dog != null and n.rig.forearm_l != null) else n.rig.forearm_r
+	if hand_limb == null or _bystander_phone_mesh == null:
+		return
+	var quad := MeshInstance3D.new()
+	quad.name = "BystanderPhoneGlow"
+	quad.mesh = _bystander_phone_mesh
+	quad.position = Vector3(0.012 if n.dog != null else -0.012, -0.305, -0.055)
+	quad.rotation = Vector3(-0.22, 0.0, 0.0)
+	quad.visibility_range_end = 65.0
+	quad.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	quad.visible = false
+	hand_limb.add_child(quad)
+	n.bystander_phone = quad
+
+
+func _set_bystander_phone_visible(n: CityNPC, show_phone: bool) -> void:
+	if show_phone:
+		_ensure_bystander_phone(n)
+	if n.bystander_phone != null and is_instance_valid(n.bystander_phone):
+		n.bystander_phone.visible = show_phone
+	if n.idle_phone != null and is_instance_valid(n.idle_phone):
+		n.idle_phone.visible = not show_phone
 
 
 func _make_rig(model: String, tints: Dictionary, drop: Array = []) -> Rig:
@@ -1121,6 +1202,7 @@ func _make_npc(kind: Kind) -> CityNPC:
 		phone.visibility_range_end = 60.0
 		phone.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 		n.rig.forearm_r.add_child(phone)
+		n.idle_phone = phone
 	if kind == Kind.DOG_WALKER and _scenes.has(DOG_MODEL):
 		_attach_dog(n)
 	add_child(n.body)
@@ -1336,6 +1418,11 @@ func _physics_process(delta: float) -> void:
 	_tick += 1
 	_time += delta
 	_emergency_alert_age = minf(_emergency_alert_age + delta, 999.0)
+	if _emergency_active:
+		if _emergency_alert_age >= EMERGENCY_AUTO_CLEAR_SEC:
+			clear_emergency_alert()
+		elif _tick % 15 == 0:
+			_scan_new_emergency_bystanders()
 	if traffic_ref == null and _tick % 60 == 0:
 		_find_traffic()
 	var cam := get_viewport().get_camera_3d() if is_inside_tree() and get_viewport() != null else null
@@ -1352,7 +1439,7 @@ func _physics_process(delta: float) -> void:
 		if n.dog_rig != null and n.dog_rig.tier != tier:
 			_set_tier(n.dog_rig, n.dog, n.body.position.distance_squared_to(eye))
 		# Nobody can read a gait from afar, so distant characters advance in fewer, longer steps.
-		var every := 1 if (tier < 2 or n.react_mode != 0) else (MID_STRIDE if tier == 2 else FAR_STRIDE)
+		var every := 1 if (tier < 2 or (n.react_mode != 0 and tier < 3)) else (MID_STRIDE if tier == 2 else FAR_STRIDE)
 		if (i + _tick) % every != 0:
 			continue
 		var dt := delta * float(every)
@@ -1366,7 +1453,8 @@ func _physics_process(delta: float) -> void:
 			_ride(n, dt)
 		if n.ride == Ride.ABOARD:
 			continue
-		_place(n)
+		if not (n.react_mode == 3 and n.cur_speed < 0.01 and absf(wrapf(n.react_yaw - n.yaw, -PI, PI)) < 0.01):
+			_place(n)
 		if tier < 2:
 			_pose_person(n)
 	for i in range(cyclists.size()):
@@ -1571,10 +1659,67 @@ func _pose_person(n: CityNPC) -> void:
 				arm_r = lerpf(arm_r, 2.25, wf)
 				elbow_r = lerpf(elbow_r, 0.62, wf)
 				arm_r_z = 0.32 + sway
+	elif n.react_mode == 2 and n.bystander_act == BystanderAct.COUGH_RETREAT:
+		# Hurrying a few steps back away from smoke while covering mouth/nose with left forearm
+		arm_l = 1.32
+		elbow_l = 1.82
+		arm_l_z = 0.34
+		nod = -0.14
 	elif n.react_mode == 3:
-		# Watching emergency scene from a safe distance.
-		nod = 0.04
-		glance = sin(t * 0.75) * 0.14
+		# V12 Portland Emergency Bystander reactions on the 14-26 m viewing ring!
+		match n.bystander_act:
+			BystanderAct.FILM_PHONE:
+				# ~45%: Holding glowing smartphone high to record the firefighting scene!
+				var pan := sin(t * 0.55) * 0.16
+				var steady := sin(t * 1.4) * 0.03
+				nod = 0.12 + steady
+				glance = pan * 0.7
+				if n.dog != null:
+					# Dog walker keeps leash in right hand and films cleanly with left hand!
+					arm_l = 1.48 + steady
+					elbow_l = 1.18 + sin(t * 1.1) * 0.04
+					arm_l_z = 0.16 + pan * 0.25
+				else:
+					arm_r = 1.48 + steady
+					elbow_r = 1.18 + sin(t * 1.1) * 0.04
+					arm_r_z = -0.16 + pan * 0.25
+					arm_l = 0.45
+					elbow_l = 0.92
+			BystanderAct.POINT_TALK:
+				# ~30%: Alternates smoothly between pointing at fire/apparatus & talking excitedly!
+				var talk_mix := smoothstep(-0.15, 0.35, sin(t * 0.48 + n.mood))
+				var side_sign := 1.0 if (n.npc_id % 2 == 0) else -1.0
+				var bob := sin(t * 4.4) * 0.08
+				if n.dog != null:
+					arm_l = lerpf(1.60 + bob, 0.88 + sin(t * 5.2) * 0.22, talk_mix)
+					elbow_l = lerpf(0.18, 1.16, talk_mix)
+					arm_l_z = lerpf(0.06, -0.20, talk_mix)
+				else:
+					arm_r = lerpf(1.62 + bob, 0.92 + sin(t * 5.2) * 0.22, talk_mix)
+					elbow_r = lerpf(0.16, 1.08, talk_mix)
+					arm_r_z = lerpf(-0.08, 0.22, talk_mix)
+					arm_l = lerpf(0.24, 0.84 + cos(t * 4.8) * 0.20, talk_mix)
+					elbow_l = lerpf(0.32, 1.14, talk_mix)
+				nod = lerpf(0.10, sin(t * 5.4) * 0.12, talk_mix)
+				glance = lerpf(sin(t * 0.8) * 0.12, side_sign * 0.56 + sin(t * 3.1) * 0.10, talk_mix)
+			BystanderAct.COUGH_RETREAT:
+				# ~25%: Covering mouth & nose from smoke, coughing periodically, waving smoke clear!
+				var cough_cyc := fposmod(t * 0.29 + n.mood * 0.17, 1.0)
+				var cough := sin(clampf(cough_cyc / 0.22, 0.0, 1.0) * PI) if cough_cyc < 0.22 else 0.0
+				var cough_pulse := cough * (0.65 + 0.35 * sin(t * 22.0))
+				arm_l = 1.38 + cough_pulse * 0.08
+				elbow_l = 1.88
+				arm_l_z = 0.34
+				if n.dog == null:
+					arm_r = 0.92 + sin(t * 6.4) * 0.24
+					elbow_r = 0.84 + cos(t * 6.4) * 0.16
+					arm_r_z = 0.22 + sin(t * 6.4) * 0.14
+				nod = -0.10 - cough_pulse * 0.26
+				glance = sin(t * 0.65) * 0.18
+				n.pivot.rotation.x = -0.09 * cough_pulse
+			_:
+				nod = 0.04
+				glance = sin(t * 0.75) * 0.14
 	r.arm_l.rotation = Vector3(arm_l, 0.0, arm_l_z)
 	r.arm_r.rotation = Vector3(arm_r, 0.0, arm_r_z)
 	r.forearm_l.rotation.x = elbow_l
@@ -2207,12 +2352,12 @@ func _step_npc_reaction(n: CityNPC, dt: float) -> void:
 			if n.talk_timer <= 0.0:
 				n.react_mode = 0
 				n.paused = false
-		2:  # Evacuating briskly away from an emergency along their sidewalk
+		2:  # Stepping/jogging briskly back along safe sidewalk away from emergency
 			n.react_timer -= dt
 			n.wave_timer = maxf(0.0, n.wave_timer - dt)
 			var p := n.path.pos_at(n.s)
 			var d_away := Vector2(p.x - n.evac_from.x, p.z - n.evac_from.z).length()
-			var evac_spd := maxf(n.speed * 1.75, 2.55)
+			var evac_spd := maxf(n.speed * (1.75 if n.evac_is_manual else 1.48), 2.55 if n.evac_is_manual else 2.15)
 			n.cur_speed = move_toward(n.cur_speed, evac_spd, 6.0 * dt)
 			var want := _travel_yaw(n)
 			var err := wrapf(want - n.yaw, -PI, PI)
@@ -2225,22 +2370,61 @@ func _step_npc_reaction(n: CityNPC, dt: float) -> void:
 			n.s = clampf(n.s, n.s_lo, n.s_hi)
 			if d_away >= n.evac_target_dist or n.react_timer <= 0.0 or at_end:
 				n.cur_speed = 0.0
+				n.cough_step_done = true
 				n.react_mode = 3
-				n.react_timer = 9.0
+				n.react_timer = 9.0 if n.evac_is_manual else maxf(EMERGENCY_AUTO_CLEAR_SEC - _emergency_alert_age, 14.0)
 				var cur_p := n.path.pos_at(n.s)
 				var to_em := Vector2(n.evac_from.x - cur_p.x, n.evac_from.z - cur_p.z)
 				if to_em.length_squared() > 0.01:
 					n.react_yaw = atan2(-to_em.x, -to_em.y)
-		3:  # Watching emergency scene from a safe distance
+				_set_bystander_phone_visible(n, (not n.evac_is_manual) and n.bystander_act == BystanderAct.FILM_PHONE)
+		3:  # Standing on the 14-26 m viewing ring facing the incident (film / point-talk / cover-mouth)
 			n.react_timer -= dt
 			n.cur_speed = move_toward(n.cur_speed, 0.0, 5.0 * dt)
-			n.yaw = rotate_toward(n.yaw, n.react_yaw, 4.0 * dt)
+			n.yaw = rotate_toward(n.yaw, n.react_yaw, 4.5 * dt)
 			if n.react_timer <= 0.0:
-				n.react_mode = 0
-				if n.ride == Ride.WAIT and n.stop != null and n.slot >= 0:
-					n.ride = Ride.RETURN
+				_release_bystander(n)
+		4:  # Walking casually along safe sidewalk into the 14-26 m viewing ring (film / point-talk bystanders)
+			n.react_timer -= dt
+			var p := n.path.pos_at(n.s)
+			var d2 := Vector2(p.x - n.evac_from.x, p.z - n.evac_from.z).length_squared()
+			var d := sqrt(d2)
+			var stop_r := maxf(n.evac_target_dist, BYSTANDER_RING_MIN + 1.0)
+			var getting_farther := d2 > n.prev_approach_d2 + 0.02
+			n.prev_approach_d2 = d2
+			var at_end := (n.s >= n.s_hi - 0.3 and n.heading > 0) or (n.s <= n.s_lo + 0.3 and n.heading < 0)
+			if d <= stop_r or getting_farther or at_end or n.react_timer <= 0.0:
+				n.cur_speed = 0.0
+				n.react_mode = 3
+				n.react_timer = maxf(EMERGENCY_AUTO_CLEAR_SEC - _emergency_alert_age, 14.0)
+				var to_em := Vector2(n.evac_from.x - p.x, n.evac_from.z - p.z)
+				if to_em.length_squared() > 0.01:
+					n.react_yaw = atan2(-to_em.x, -to_em.y)
+				_set_bystander_phone_visible(n, n.bystander_act == BystanderAct.FILM_PHONE)
+			else:
+				n.cur_speed = move_toward(n.cur_speed, n.speed * 1.12, 4.5 * dt)
+				var want := _travel_yaw(n)
+				var err := wrapf(want - n.yaw, -PI, PI)
+				n.yaw = wrapf(n.yaw + clampf(err, -5.0 * dt, 5.0 * dt), -PI, PI)
+				var stride := n.cur_speed * clampf(cos(err), 0.25, 1.0)
+				n.s = clampf(n.s + stride * dt * float(n.heading), n.s_lo, n.s_hi)
+				n.phase = fposmod(n.phase + stride * dt * PI / (n.step_len * n.size), TAU * 64.0)
+				n.lat = move_toward(n.lat, _keep_right(n, false), 0.65 * dt)
 		_:
-			n.react_mode = 0
+			_release_bystander(n)
+
+
+func _release_bystander(n: CityNPC) -> void:
+	n.react_mode = 0
+	n.bystander_act = BystanderAct.NONE
+	n.evac_is_manual = false
+	n.cough_step_done = false
+	n.react_timer = 0.0
+	n.prev_approach_d2 = INF
+	n.paused = false
+	_set_bystander_phone_visible(n, false)
+	if n.ride == Ride.WAIT and n.stop != null and n.slot >= 0:
+		n.ride = Ride.RETURN
 
 
 func _pick_away_heading(n: CityNPC, hazard: Vector3) -> int:
@@ -2250,6 +2434,10 @@ func _pick_away_heading(n: CityNPC, hazard: Vector3) -> int:
 	var d_fwd := Vector2(p_fwd.x, p_fwd.z).distance_squared_to(h2)
 	var d_bwd := Vector2(p_bwd.x, p_bwd.z).distance_squared_to(h2)
 	return 1 if d_fwd >= d_bwd else -1
+
+
+func _pick_toward_heading(n: CityNPC, hazard: Vector3) -> int:
+	return -_pick_away_heading(n, hazard)
 
 
 func _stream_pedestrian_bubble(dt: float, focus: Vector3, force: bool = false) -> int:
@@ -2449,8 +2637,12 @@ func interact_with_npc(player_pos: Vector3, context: Dictionary = {}) -> Diction
 	if should_evac:
 		_active_emergency_pos = em_pos
 		_emergency_alert_age = 0.0
+		_emergency_active = true
 		n.react_mode = 2
 		n.evac_from = em_pos
+		n.evac_is_manual = true
+		n.bystander_act = BystanderAct.NONE
+		_set_bystander_phone_visible(n, false)
 		n.evac_target_dist = 40.0
 		n.react_timer = 15.0
 		n.talk_timer = 0.0
@@ -2467,47 +2659,177 @@ func interact_with_npc(player_pos: Vector3, context: Dictionary = {}) -> Diction
 	n.talk_timer = 3.8
 	n.wave_timer = 2.2
 	n.cur_speed = 0.0
+	_set_bystander_phone_visible(n, false)
 	var line := _pick_chat_dialogue(n, npos, equipped_tool, context)
 	_show_speech_bubble(n, line, BUBBLE_DURATION)
 	return {"did": "talked", "npc_name": n.npc_name, "line": line, "node": n.body}
 
 
 func alert_npcs_near_emergency(center: Vector3, radius: float = 48.0, evacuate_radius: float = 24.0) -> int:
-	## Alerts pedestrians near an incident: NPCs within `evacuate_radius` jog briskly away along their sidewalk,
-	## and NPCs between `evacuate_radius..radius` pause and turn to watch from a safe distance.
+	## V12 Cinematic Emergency Bystander Behavior:
+	## Pedestrians within 45 m (or `radius`) stay safely back on a 14-26 m sidewalk viewing ring
+	## (strictly off asphalt & outside building footprints), turn to face the incident, and adopt
+	## realistic Portland bystander reactions (~45% filming on glowing smartphone, ~30% pointing/talking,
+	## ~25% covering mouth/coughing or hurrying a few steps back from smoke)!
 	_active_emergency_pos = center
 	_emergency_alert_age = 0.0
+	_emergency_active = true
+	_emergency_alert_radius = maxf(radius, BYSTANDER_ALERT_RADIUS)
 	var c2 := Vector2(center.x, center.z)
 	var alerted := 0
 	var bubbled := 0
 	for n in npcs:
-		if n.ride == Ride.ABOARD or n.body == null or not is_instance_valid(n.body):
+		if n.ride == Ride.ABOARD or n.ride == Ride.BOARD or n.ride == Ride.ALIGHT:
+			continue
+		if n.body == null or not is_instance_valid(n.body):
 			continue
 		var p := n.body.global_position if n.body.is_inside_tree() else n.body.position
 		var d := Vector2(p.x, p.z).distance_to(c2)
 		if d > radius:
 			continue
 		alerted += 1
-		if d <= evacuate_radius:
-			n.react_mode = 2
-			n.evac_from = center
-			n.evac_target_dist = maxf(40.0, radius)
-			n.react_timer = 16.0
-			n.talk_timer = 0.0
-			n.heading = _pick_away_heading(n, center)
-			if bubbled < 2:
-				_show_speech_bubble(n, _pick_evac_dialogue(n, "emergency"), 3.8)
-				bubbled += 1
-		else:
-			n.react_mode = 3
-			n.evac_from = center
-			n.react_timer = 14.0
-			n.talk_timer = 0.0
-			n.cur_speed = 0.0
-			var to_c := c2 - Vector2(p.x, p.z)
-			if to_c.length_squared() > 0.001:
-				n.react_yaw = atan2(-to_c.x, -to_c.y)
+		_enroll_emergency_bystander(n, p, center, d, evacuate_radius)
+		if bubbled < 2:
+			_show_speech_bubble(n, _pick_bystander_dialogue(n), 4.0)
+			bubbled += 1
 	return alerted
+
+
+func clear_emergency_alert() -> int:
+	## Smoothly releases all emergency bystanders back to normal walking, dog-walking & TriMet bus-boarding,
+	## hiding all glowing smartphones and clearing emergency alert timers.
+	_emergency_active = false
+	_active_emergency_pos = Vector3.INF
+	_emergency_alert_age = 999.0
+	var released := 0
+	for n in npcs:
+		if n.react_mode >= 2 or n.bystander_act != BystanderAct.NONE \
+				or (n.bystander_phone != null and is_instance_valid(n.bystander_phone) and n.bystander_phone.visible):
+			_release_bystander(n)
+			released += 1
+	return released
+
+
+func get_emergency_bystander_stats() -> Dictionary:
+	var stats := {
+		"active": _emergency_active,
+		"age_sec": _emergency_alert_age,
+		"total_bystanders": 0,
+		"filming": 0,
+		"pointing": 0,
+		"coughing": 0,
+		"phones_visible": 0,
+		"retreating": 0,
+		"watching": 0,
+	}
+	for n in npcs:
+		if n.react_mode < 2 or n.bystander_act == BystanderAct.NONE:
+			continue
+		stats["total_bystanders"] = int(stats["total_bystanders"]) + 1
+		if n.react_mode == 2:
+			stats["retreating"] = int(stats["retreating"]) + 1
+		elif n.react_mode == 3:
+			stats["watching"] = int(stats["watching"]) + 1
+		match n.bystander_act:
+			BystanderAct.FILM_PHONE: stats["filming"] = int(stats["filming"]) + 1
+			BystanderAct.POINT_TALK: stats["pointing"] = int(stats["pointing"]) + 1
+			BystanderAct.COUGH_RETREAT: stats["coughing"] = int(stats["coughing"]) + 1
+		if n.bystander_phone != null and is_instance_valid(n.bystander_phone) and n.bystander_phone.visible:
+			stats["phones_visible"] = int(stats["phones_visible"]) + 1
+	return stats
+
+
+func _scan_new_emergency_bystanders() -> void:
+	if not _emergency_active or not _active_emergency_pos.is_finite():
+		return
+	var r := minf(_emergency_alert_radius, BYSTANDER_ALERT_RADIUS)
+	var r2 := r * r
+	var c2 := Vector2(_active_emergency_pos.x, _active_emergency_pos.z)
+	for n in npcs:
+		if n.react_mode != 0 or n.ride != Ride.NONE or n.body == null or not is_instance_valid(n.body):
+			continue
+		var p := n.body.position
+		var d2 := Vector2(p.x - c2.x, p.z - c2.y).length_squared()
+		if d2 <= r2:
+			_enroll_emergency_bystander(n, p, _active_emergency_pos, sqrt(d2), BYSTANDER_RING_MAX)
+
+
+func _enroll_emergency_bystander(n: CityNPC, p: Vector3, center: Vector3, dist: float, _evacuate_radius: float) -> void:
+	# Deterministic well-mixed Portland bystander reaction split: 45% film, 30% point/talk, 25% cough/step-back
+	# Stride +7 mod 20 interleaves all 3 behaviors evenly across even small 4-8 person sidewalk crowds!
+	var bucket := (n.npc_id * 7 + 3) % 20
+	if bucket < 9:
+		n.bystander_act = BystanderAct.FILM_PHONE
+	elif bucket < 15:
+		n.bystander_act = BystanderAct.POINT_TALK
+	else:
+		n.bystander_act = BystanderAct.COUGH_RETREAT
+
+	var rel_from := Vector2(p.x - center.x, p.z - center.z)
+	var downwind := rel_from.length_squared() > 0.25 and rel_from.normalized().dot(SMOKE_WIND_DIR) > 0.25
+
+	var ring_target := 15.5 + float(n.npc_id % 7) * 1.25  # 15.5 .. 23.0 m viewing ring
+	if n.bystander_act == BystanderAct.COUGH_RETREAT:
+		ring_target = 20.5 + float(n.npc_id % 5) * 1.25   # 20.5 .. 25.5 m outer ring
+		if downwind or dist < 20.0:
+			ring_target = clampf(maxf(dist + 4.5, 21.5), 20.0, BYSTANDER_RING_MAX)
+
+	n.evac_from = center
+	n.evac_is_manual = false
+	n.evac_target_dist = clampf(ring_target, BYSTANDER_RING_MIN, BYSTANDER_RING_MAX)
+	n.talk_timer = 0.0
+	n.cough_step_done = false
+	n.prev_approach_d2 = dist * dist
+
+	var to_c := Vector2(center.x - p.x, center.z - p.z)
+	if to_c.length_squared() > 0.001:
+		n.react_yaw = atan2(-to_c.x, -to_c.y)
+
+	# Too close (< 14 m) or coughing bystander close/downwind to smoke: step briskly back onto 14-26 m ring!
+	if dist < BYSTANDER_RING_MIN or (n.bystander_act == BystanderAct.COUGH_RETREAT and dist < n.evac_target_dist - 0.6):
+		n.react_mode = 2
+		n.react_timer = 14.0
+		n.heading = _pick_away_heading(n, center)
+		_set_bystander_phone_visible(n, false)
+	elif dist <= BYSTANDER_RING_MAX or n.bystander_act == BystanderAct.COUGH_RETREAT or n.ride != Ride.NONE:
+		# Safely inside the 14-26 m viewing ring (or commuter staying at stop): turn & react immediately!
+		n.react_mode = 3
+		n.react_timer = maxf(EMERGENCY_AUTO_CLEAR_SEC - _emergency_alert_age, 18.0)
+		n.cur_speed = 0.0
+		_set_bystander_phone_visible(n, n.bystander_act == BystanderAct.FILM_PHONE)
+	else:
+		# Between 26 m and 45 m: film/point bystanders stroll slightly closer toward the 14-26 m ring along their sidewalk!
+		n.react_mode = 4
+		n.react_timer = 5.5
+		n.heading = _pick_toward_heading(n, center)
+		_set_bystander_phone_visible(n, false)
+
+
+func _pick_bystander_dialogue(n: CityNPC) -> String:
+	_line_counter += 1
+	var lines: Array[String] = []
+	match n.bystander_act:
+		BystanderAct.FILM_PHONE:
+			lines = [
+				"Whoa, Engine 9 rolled up fast — getting this on video from back here!",
+				"Sending this clip to the neighborhood group chat, stay safe Station 9!",
+				"Look at those flames! Keeping clear of the hoses while I film!",
+			]
+		BystanderAct.POINT_TALK:
+			lines = [
+				"Look over there! Smoke's pouring out of the second floor!",
+				"Hey, Portland Fire's already pulling lines — give them room!",
+				"Did you see Engine 9 come up Chavez? Hope everyone got out safe!",
+			]
+		BystanderAct.COUGH_RETREAT:
+			lines = [
+				"*cough* That smoke's drifting right onto the sidewalk — stepping back!",
+				"Whoa, thick smoke! Covering my face and backing up past the corner!",
+				"*cough* Moving upwind out of the haze — thanks, Portland Fire!",
+			]
+		_:
+			return _pick_evac_dialogue(n, "emergency")
+	return lines[(n.npc_id + _line_counter) % lines.size()]
 
 
 func _pick_evac_dialogue(n: CityNPC, call_type: String) -> String:

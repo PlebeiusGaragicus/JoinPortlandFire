@@ -13,6 +13,17 @@ extends Node
 
 signal dispatch_announced(callout_index: int, summary: String)
 signal status_radio_played(event_kind: String)
+signal radio_caption(speaker: String, text: String)
+
+const TACTICAL_ROLES: PackedStringArray = ["BOEC", "ENGINE9_OFFICER", "CHIEF_C4", "AMR_MEDIC"]
+const TACTICAL_DISPLAY_NAMES := {
+	"BOEC": "BOEC DISPATCH",
+	"ENGINE9_OFFICER": "CAPT. LINDHOLM (E9)",
+	"CHIEF_C4": "CHIEF VANCE (C4)",
+	"AMR_MEDIC": "MEDIC 309 (AMR)",
+}
+const TACTICAL_PEAK_LIMIT: float = 0.82
+const TACTICAL_CLIP_CACHE_MAX: int = 24
 
 const AUDIO_DIR := "res://audio/boec"
 const TONES_PATH := "res://audio/boec/pfbr_station9_tones.wav"
@@ -70,10 +81,15 @@ var _wav_status_ceiling: AudioStreamWAV
 var _wav_status_ack: AudioStreamWAV
 var _wav_squelch: AudioStreamWAV
 
+# LRU cache of synthesized procedural tactical radio clips (key: "%s|%s" % [role, clean_msg])
+var _tactical_clip_cache: Dictionary = {}
+var _tactical_clip_lru: Array[String] = []
+
 # AudioStreamPlayers
 var _tones_player: AudioStreamPlayer
 var _voice_player: AudioStreamPlayer
 var _status_player: AudioStreamPlayer
+var _tactical_player: AudioStreamPlayer
 var _amb_day_player: AudioStreamPlayer
 var _amb_night_player: AudioStreamPlayer
 
@@ -181,7 +197,14 @@ func _build_players() -> void:
 	_status_player = AudioStreamPlayer.new()
 	_status_player.name = "BOEC_Status_Radio"
 	_status_player.volume_db = status_volume_db
+	_status_player.playback_type = AudioServer.PLAYBACK_TYPE_STREAM
 	add_child(_status_player)
+
+	_tactical_player = AudioStreamPlayer.new()
+	_tactical_player.name = "BOEC_Tactical_Fireground_Radio"
+	_tactical_player.volume_db = radio_volume_db
+	_tactical_player.playback_type = AudioServer.PLAYBACK_TYPE_STREAM
+	add_child(_tactical_player)
 
 	_amb_day_player = AudioStreamPlayer.new()
 	_amb_day_player.name = "Portland_Ambient_Day"
@@ -275,6 +298,7 @@ func announce_dispatch(call_dict: Dictionary) -> void:
 		# Fallback if tones WAV is missing: play voice directly
 		_play_callout_wav(call_idx)
 	dispatch_announced.emit(call_idx, summary)
+	radio_caption.emit(TACTICAL_DISPLAY_NAMES["BOEC"], summary)
 
 
 func announce_mvc(address: String = "", play_tones: bool = false) -> void:
@@ -295,6 +319,7 @@ func announce_mvc(address: String = "", play_tones: bool = false) -> void:
 	else:
 		_play_callout_wav(CALL_MVC_INDEX)
 	dispatch_announced.emit(CALL_MVC_INDEX, summary)
+	radio_caption.emit(TACTICAL_DISPLAY_NAMES["BOEC"], summary)
 
 
 func resolve_call_type(call_type: String) -> int:
@@ -336,6 +361,7 @@ func announce_call_type(call_type: String, address: String = "") -> void:
 	else:
 		_pending_call_delay = 0.01   # no tones to wait for
 	dispatch_announced.emit(call_idx, summary)
+	radio_caption.emit(TACTICAL_DISPLAY_NAMES["BOEC"], summary)
 
 
 func play_station_tones() -> void:
@@ -377,15 +403,301 @@ func play_status_radio(event_kind: String) -> void:
 
 
 func stop_radio() -> void:
+	## Immediately stops active playback on all radio audio players, clears any queued
+	## radio transmissions, and clears active radio subtitle captions so calls never bleed.
 	_stop_dispatch_channels()
 	if _status_player != null:
 		_status_player.stop()
+	if _tactical_player != null:
+		_tactical_player.stop()
+	_voice_duck_env = 0.0
+	radio_caption.emit("", "")
 
 
 func is_radio_busy() -> bool:
 	var t_on := _tones_player != null and _tones_player.playing
 	var v_on := _voice_player != null and _voice_player.playing
-	return t_on or v_on or _pending_call_idx > 0 or _pending_squelch
+	var st_on := _status_player != null and _status_player.playing
+	var tac_on := _tactical_player != null and _tactical_player.playing
+	return t_on or v_on or st_on or tac_on or _pending_call_idx > 0 or _pending_squelch
+
+
+func get_tactical_profiles() -> PackedStringArray:
+	return TACTICAL_ROLES
+
+
+func normalize_speaker_role(speaker_role: String) -> String:
+	var k := speaker_role.strip_edges().to_upper().replace("-", "_").replace(" ", "_")
+	if k in TACTICAL_ROLES:
+		return k
+	if "OFFICER" in k or "LINDHOLM" in k or "E9" in k or "ENGINE9" in k or "CAPT" in k:
+		return "ENGINE9_OFFICER"
+	if "CHIEF" in k or "VANCE" in k or "C4" in k or "BATTALION" in k:
+		return "CHIEF_C4"
+	if "AMR" in k or "MEDIC" in k or "EMS" in k or "309" in k:
+		return "AMR_MEDIC"
+	return "BOEC"
+
+
+func announce_tactical_transmission(speaker_role: String, message: String, display_speaker: String = "") -> void:
+	## Plays a zero-dependency procedural Motorola APX MDC-1200 + distinct bandpass formant radio
+	## transmission + squelch tail for BOEC, ENGINE9_OFFICER, CHIEF_C4, or AMR_MEDIC, and emits radio_caption.
+	## Optional `display_speaker` overrides the HUD caption badge (e.g. "FF REYES (E9)") while keeping the
+	## normalized `speaker_role` voice/mic audio profile and full 2-arg backwards compatibility.
+	_ensure_initialized()
+	var role := normalize_speaker_role(speaker_role)
+	var clean_msg := message.strip_edges()
+	if clean_msg.is_empty():
+		clean_msg = "Copy, standing by on FMA 09 tactical."
+	var resolved_speaker := display_speaker.strip_edges()
+	if resolved_speaker.is_empty():
+		resolved_speaker = str(TACTICAL_DISPLAY_NAMES.get(role, role))
+	var clip := synthesize_tactical_clip(role, clean_msg)
+	last_announced_callout = "%s: %s" % [role, clean_msg]
+	if _tactical_player != null and _tactical_player.is_inside_tree() and clip != null:
+		_tactical_player.stop()
+		_tactical_player.stream = clip
+		_tactical_player.volume_db = radio_volume_db + (cab_radio_boost_db if inside_cab else 0.0)
+		_tactical_player.play()
+	radio_caption.emit(resolved_speaker, clean_msg)
+
+
+func synthesize_tactical_clip(speaker_role: String, message: String) -> AudioStreamWAV:
+	## Procedurally synthesizes an authentic Motorola APX MDC-1200 pre-key chirp, profile-distinct
+	## bandpass formant cadence, and post-transmission VHF/P25 squelch tail (peak <= 0.82).
+	## Results are cached in an LRU dictionary (max 24 entries) so repeated messages incur zero hitch.
+	var role := normalize_speaker_role(speaker_role)
+	var clean_msg := message.strip_edges()
+	var cache_key := "%s|%s" % [role, clean_msg]
+	if _tactical_clip_cache.has(cache_key):
+		var cached := _tactical_clip_cache[cache_key] as AudioStreamWAV
+		if cached != null:
+			_tactical_clip_lru.erase(cache_key)
+			_tactical_clip_lru.append(cache_key)
+			return cached
+	var rng := RandomNumberGenerator.new()
+	rng.seed = int(absi(role.hash() * 31 + clean_msg.hash() + 9091200))
+
+	# Distinct radio voice/mic profiles for all 4 Portland emergency channels
+	var f0_base := 196.0
+	var f1_base := 560.0
+	var f2_base := 1620.0
+	var syllable_rate := 5.2
+	var bp_hi_a := 0.56
+	var bp_lo_a := 0.09
+	var hiss_floor := 0.020
+	var fireground_crackle := 0.0
+	var ems_telemetry := false
+	var locution_chime := false
+	var drive_g := 1.45
+	var mdc_bits: int = 0xB5A3
+	var tail_dur := 0.115
+
+	match role:
+		"BOEC":
+			# Clean dispatch center console + Portland Station 9 locution ping
+			f0_base = 198.0
+			f1_base = 590.0
+			f2_base = 1780.0
+			syllable_rate = 5.0
+			bp_hi_a = 0.62
+			bp_lo_a = 0.08
+			hiss_floor = 0.014
+			locution_chime = true
+			drive_g = 1.25
+			mdc_bits = 0x9091
+			tail_dur = 0.095
+		"ENGINE9_OFFICER":
+			# Capt. Lindholm — handheld lapel mic with subtle fireground hiss & crackle
+			f0_base = 142.0
+			f1_base = 510.0
+			f2_base = 1480.0
+			syllable_rate = 5.8
+			bp_hi_a = 0.50
+			bp_lo_a = 0.12
+			hiss_floor = 0.068
+			fireground_crackle = 0.24
+			drive_g = 1.85
+			mdc_bits = 0xE901
+			tail_dur = 0.145
+		"CHIEF_C4":
+			# Battalion Chief Vance — deep command channel mobile dash mic
+			f0_base = 106.0
+			f1_base = 420.0
+			f2_base = 1220.0
+			syllable_rate = 4.3
+			bp_hi_a = 0.44
+			bp_lo_a = 0.065
+			hiss_floor = 0.036
+			drive_g = 1.65
+			mdc_bits = 0xC404
+			tail_dur = 0.130
+		"AMR_MEDIC":
+			# Medic 309 — EMS telemetry / ambulance cab mic
+			f0_base = 176.0
+			f1_base = 640.0
+			f2_base = 1920.0
+			syllable_rate = 6.2
+			bp_hi_a = 0.64
+			bp_lo_a = 0.14
+			hiss_floor = 0.048
+			ems_telemetry = true
+			drive_g = 1.55
+			mdc_bits = 0x309A
+			tail_dur = 0.120
+
+	var pre_locution_s := 0.14 if locution_chime else 0.0
+	var mdc_s := 0.105
+	var gap_s := 0.045
+	var word_count := maxi(2, clean_msg.split(" ", false).size())
+	var body_s := clampf(float(word_count) * (1.15 / syllable_rate) + 0.35, 0.55, 1.35)
+	var total_s := pre_locution_s + mdc_s + gap_s + body_s + tail_dur
+	var n := int(round(total_s * float(SR_STATUS)))
+	var buf := PackedFloat32Array()
+	buf.resize(n)
+
+	# 1. Optional BOEC Portland Station 9 locution pre-chime (clean quick 569->855 Hz console cue)
+	var cursor_i := 0
+	if locution_chime:
+		var n_loc := int(round(pre_locution_s * float(SR_STATUS)))
+		for i in range(n_loc):
+			var t := float(i) / float(SR_STATUS)
+			var f_hz := 569.1 if t < 0.068 else 855.5
+			var seg_t := t if t < 0.068 else (t - 0.068)
+			var seg_d := 0.068 if t < 0.068 else (pre_locution_s - 0.068)
+			var env := minf(1.0, minf(seg_t, seg_d - seg_t) / 0.005)
+			buf[i] = (sin(TAU * f_hz * t) * 0.78 + sin(TAU * f_hz * 2.0 * t) * 0.12) * env * 0.42
+		cursor_i = n_loc
+
+	# 2. Authentic Motorola APX MDC-1200 MSK 1200/1800 Hz pre-key chirp (phase-continuous 1200 bps)
+	var n_mdc := int(round(mdc_s * float(SR_STATUS)))
+	var mdc_ph := 0.0
+	var bit_samples := maxi(1, int(round(float(SR_STATUS) / 1200.0)))
+	for i in range(n_mdc):
+		var bit_idx := i / bit_samples
+		var bit_val := (mdc_bits >> (bit_idx % 16)) & 1
+		var hz := 1800.0 if bit_val == 1 else 1200.0
+		mdc_ph += TAU * hz / float(SR_STATUS)
+		var env := minf(1.0, minf(float(i), float(n_mdc - 1 - i)) / 48.0)
+		var out_idx := cursor_i + i
+		if out_idx < n:
+			buf[out_idx] += sin(mdc_ph) * 0.36 * env
+	cursor_i += n_mdc + int(round(gap_s * float(SR_STATUS)))
+
+	# 3. Profile-specific bandpass vocal formant cadence + channel ambience
+	var n_body := int(round(body_s * float(SR_STATUS)))
+	var glot_ph := 0.0
+	var f1_y1 := 0.0; var f1_y2 := 0.0
+	var f2_y1 := 0.0; var f2_y2 := 0.0
+	var bp_hi := 0.0; var bp_lo := 0.0
+	var crack_env := 0.0
+	var syl_len := maxi(1, int(round(float(SR_STATUS) / syllable_rate)))
+	var msg_len := maxi(1, clean_msg.length())
+
+	for i in range(n_body):
+		var out_idx := cursor_i + i
+		if out_idx >= n:
+			break
+		var t := float(i) / float(SR_STATUS)
+		var syl_idx := i / syl_len
+		var syl_u := float(i % syl_len) / float(syl_len)
+		var ch_code := clean_msg.unicode_at(syl_idx % msg_len) if not clean_msg.is_empty() else (65 + syl_idx)
+		var is_pause := (ch_code == 32 or ch_code == 44 or ch_code == 46) and (syl_idx % 4 == 3)
+
+		# Pitch intonation contour & vowel formant shift per syllable
+		var pitch_var := 1.0 + 0.08 * sin(float(syl_idx) * 1.7 + float(ch_code % 7)) - 0.06 * (t / body_s)
+		var f0 := f0_base * pitch_var
+		glot_ph += f0 / float(SR_STATUS)
+		if glot_ph >= 1.0:
+			glot_ph -= 1.0
+		# Soft sawtooth-like glottal excitation
+		var glot := (1.0 - 2.0 * glot_ph) * (0.65 + 0.35 * sin(TAU * glot_ph))
+
+		var v_sel := float(ch_code % 5) / 4.0
+		var f1_hz := f1_base * lerpf(0.84, 1.24, v_sel)
+		var f2_hz := f2_base * lerpf(0.82, 1.20, 1.0 - v_sel)
+		var w1 := TAU * f1_hz / float(SR_STATUS)
+		var w2 := TAU * f2_hz / float(SR_STATUS)
+		var r1 := 0.945
+		var r2 := 0.930
+		var f1 := 2.0 * r1 * cos(w1) * f1_y1 - r1 * r1 * f1_y2 + glot * 0.14
+		f1_y2 = f1_y1; f1_y1 = f1
+		var f2 := 2.0 * r2 * cos(w2) * f2_y1 - r2 * r2 * f2_y2 + glot * 0.09
+		f2_y2 = f2_y1; f2_y1 = f2
+
+		var wn := rng.randf_range(-1.0, 1.0)
+		var syl_env := 0.0 if is_pause else (sin(PI * clampf(syl_u, 0.0, 1.0)) * (0.72 + 0.28 * sin(PI * clampf(syl_u * 2.0, 0.0, 1.0))))
+		var fric := wn * 0.16 * (1.0 if (syl_u < 0.16 or syl_u > 0.86) and not is_pause else 0.0)
+		var raw := (f1 * 0.65 + f2 * 0.45 + fric) * syl_env
+
+		# Channel ambience: lapel fireground crackle / mobile low hum / EMS telemetry pulse
+		var amb := wn * hiss_floor
+		if fireground_crackle > 0.0:
+			if wn > 0.994:
+				crack_env = 0.75
+			crack_env *= 0.93
+			amb += wn * crack_env * fireground_crackle
+		elif ems_telemetry:
+			var beat_u := fmod(t, 0.78)
+			if beat_u < 0.055:
+				var b_env := sin(PI * beat_u / 0.055)
+				amb += sin(TAU * 2048.0 * t) * 0.085 * b_env
+		elif role == "CHIEF_C4":
+			amb += sin(TAU * 92.0 * t) * 0.032
+
+		# Radio bandpass + PTT soft-limiter saturation
+		var sig := tanh((raw + amb) * drive_g)
+		bp_hi += (sig - bp_hi) * bp_hi_a
+		bp_lo += (bp_hi - bp_lo) * bp_lo_a
+		buf[out_idx] = (bp_hi - bp_lo) * 1.65
+
+	# 4. Post-transmission VHF/P25 squelch tail ("KSSSHK!")
+	var tail_start := mini(n, cursor_i + n_body)
+	var tail_n := maxi(1, n - tail_start)
+	var sq_hi := 0.0
+	var sq_lo := 0.0
+	for i in range(tail_n):
+		var out_idx := tail_start + i
+		var u := float(i) / float(tail_n)
+		var wn := rng.randf_range(-1.0, 1.0)
+		sq_hi += (wn - sq_hi) * 0.56
+		sq_lo += (sq_hi - sq_lo) * 0.11
+		var env := 0.08 + 0.58 * minf(1.0, u / 0.14) if u < 0.70 else 0.66 * maxf(0.0, (1.0 - u) / 0.30)
+		var unkey_click := sin(TAU * 1650.0 * (float(i) / float(SR_STATUS))) * exp(-u * 18.0) * 0.18
+		buf[out_idx] = (sq_hi - sq_lo) * env * 1.45 + unkey_click
+
+	# Peak-limit strictly <= TACTICAL_PEAK_LIMIT (0.82) + smooth 4 ms fades at both ends
+	var peak := 0.00001
+	for v in buf:
+		peak = maxf(peak, absf(v))
+	var norm_g := clampf(TACTICAL_PEAK_LIMIT / peak, 0.0, 8.0)
+	var edge := mini(int(0.004 * float(SR_STATUS)), n / 4)
+	for i in range(n):
+		var v := buf[i] * norm_g
+		if i < edge:
+			v *= float(i) / float(edge)
+		elif n - 1 - i < edge:
+			v *= float(n - 1 - i) / float(edge)
+		buf[i] = clampf(v, -TACTICAL_PEAK_LIMIT, TACTICAL_PEAK_LIMIT)
+
+	var wav := _samples_to_wav16(buf, SR_STATUS)
+	_cache_tactical_clip(cache_key, wav)
+	return wav
+
+
+func _cache_tactical_clip(cache_key: String, wav: AudioStreamWAV) -> void:
+	if wav == null:
+		return
+	_tactical_clip_cache[cache_key] = wav
+	_tactical_clip_lru.erase(cache_key)
+	_tactical_clip_lru.append(cache_key)
+	while _tactical_clip_cache.size() > TACTICAL_CLIP_CACHE_MAX:
+		if not _tactical_clip_lru.is_empty():
+			var oldest_key: String = _tactical_clip_lru.pop_front()
+			_tactical_clip_cache.erase(oldest_key)
+		else:
+			var fallback_key: Variant = _tactical_clip_cache.keys()[0]
+			_tactical_clip_cache.erase(fallback_key)
 
 
 func get_ambient_mix_state() -> Dictionary:
@@ -413,9 +725,10 @@ func _stop_dispatch_channels() -> void:
 	_pending_call_idx = -1
 	_pending_squelch = false
 	_pending_call_delay = 0.0
-	if _tones_player != null and _tones_player.playing:
+	_pending_call_summary = ""
+	if _tones_player != null:
 		_tones_player.stop()
-	if _voice_player != null and _voice_player.playing:
+	if _voice_player != null:
 		_voice_player.stop()
 
 
@@ -472,6 +785,8 @@ func _process(delta: float) -> void:
 		_tones_player.volume_db = tones_volume_db + radio_boost
 	if _voice_player != null and _voice_player.playing:
 		_voice_player.volume_db = radio_volume_db + radio_boost
+	if _tactical_player != null and _tactical_player.playing:
+		_tactical_player.volume_db = radio_volume_db + radio_boost
 
 	# 4. Smoothly crossfade Portland day <-> night ambience & apply cab/rain/radio ducking
 	_apply_ambient_mix(dt)

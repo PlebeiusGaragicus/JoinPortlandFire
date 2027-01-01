@@ -15,6 +15,13 @@ const GRASS_CHUNK_SIZE: float = 90.0
 
 const AERIAL_CLUTTER_SCALE: float = 0.55   ## Tier 1: signs, fences & yard clutter draw to this share of their normal range
 
+const BASE_WIND_STRENGTH: float = 0.35
+const BASE_WIND_SPEED: float = 1.00
+const BASE_WIND_DIR := Vector2(0.82, 0.57)
+const WAKE_GRID_CELL_M: float = 28.0
+const WAKE_DECAY_RATE: float = 1.85
+const WET_POLL_INTERVAL_S: float = 0.25
+
 var trees_nodes: Array[Node3D] = []        ## Every tree chunk (all three tiers below), for layer toggles
 var tree_hi_nodes: Array[Node3D] = []      ## 0-118 m hero trees
 var tree_mid_nodes: Array[Node3D] = []     ## 118-420 m mid-detail trees
@@ -24,9 +31,23 @@ var hydrants_nodes: Array[Node3D] = []
 var furniture_nodes: Array[Node3D] = []
 var grass_nodes: Array[Node3D] = []
 var foliage_shaders: Array[ShaderMaterial] = []
+var bark_materials: Array[StandardMaterial3D] = []
+var wet_foliage_materials: Array[StandardMaterial3D] = []
 var aerial_lod_tier: int = 0
 var _aerial_hidden: Dictionary = {}        # Node3D -> visibility to restore
 var _aerial_ranges: Dictionary = {}        # GeometryInstance3D -> [begin, begin_margin, end, end_margin] to restore
+
+# V12-A5 Dynamic vehicle-wake foliage gust impulse & rain wetness sync state
+var _foliage_shader_meta: Array[Dictionary] = []
+var _foliage_density_grid: Dictionary = {} # Vector2i -> int (tree/hedge count per 28m cell)
+var _wake_gust_strength: float = 0.0
+var _wake_gust_dir: Vector2 = Vector2(0.82, 0.57)
+var _wake_turbulence_phase: float = 0.0
+var _last_gust_vehicle_pos: Vector3 = Vector3.ZERO
+var _has_last_gust_pos: bool = false
+var _wind_dirty: bool = false
+var _wet_poll_accum: float = 0.0
+var _last_synced_wetness: float = -1.0
 
 
 func _extract_first_mesh(glb_path: String) -> Mesh:
@@ -67,9 +88,65 @@ func _polish_foliage_mesh(mesh: Mesh, is_grass: bool = false) -> void:
 				sm.cull_mode = BaseMaterial3D.CULL_DISABLED
 				if not ("chainlink" in nm):
 					sm.backlight_enabled = true
-					sm.backlight = Color(0.32, 0.50, 0.18)
-				sm.roughness = 0.66
+					sm.backlight = Color(0.22, 0.38, 0.16)
+				sm.roughness = 0.70
 				mesh.surface_set_material(s, sm)
+				if not ("chainlink" in nm):
+					sm.set_meta("dry_roughness", sm.roughness)
+					sm.set_meta("dry_albedo", sm.albedo_color)
+					wet_foliage_materials.append(sm)
+			elif "bark" in nm or "trunk" in nm or "wood" in nm or "stone" in nm or "moss" in nm:
+				if "bark" in nm or "trunk" in nm:
+					sm.roughness = clampf(maxf(sm.roughness, 0.84), 0.84, 0.96)
+					sm.albedo_color = sm.albedo_color * Color(1.28, 1.25, 1.20)
+				sm.set_meta("dry_roughness", sm.roughness)
+				sm.set_meta("dry_albedo", sm.albedo_color)
+				sm.set_meta("dry_normal_scale", sm.normal_scale)
+				mesh.surface_set_material(s, sm)
+				bark_materials.append(sm)
+
+
+func _tune_lod_tree_foliage(mesh: Mesh, forest_backlight: Color, albedo_tint: Color) -> void:
+	## Deepens 18-tri distant LOD tree canopies from bright lime-green to authentic PNW conifer & maple greens.
+	if mesh == null:
+		return
+	for s in range(mesh.get_surface_count()):
+		var mat := mesh.surface_get_material(s)
+		if mat is StandardMaterial3D:
+			var sm := mat as StandardMaterial3D
+			var nm := sm.resource_name.to_lower()
+			if "foliage" in nm or "needle" in nm or "leaf" in nm or "leaves" in nm or "fir" in nm or "maple" in nm:
+				sm.backlight_enabled = true
+				sm.backlight = forest_backlight
+				sm.albedo_color = albedo_tint if sm.albedo_texture != null else forest_backlight
+				sm.roughness = 0.84
+				sm.set_meta("dry_albedo", sm.albedo_color)
+				sm.set_meta("dry_roughness", sm.roughness)
+
+
+func _register_bark_surface(mesh: Mesh, surface_idx: int = 0) -> void:
+	if mesh == null or surface_idx >= mesh.get_surface_count():
+		return
+	var mat := mesh.surface_get_material(surface_idx)
+	if mat is StandardMaterial3D:
+		var bm := mat.duplicate() as StandardMaterial3D
+		var nm := bm.resource_name.to_lower()
+		bm.metallic = 0.0
+		if "bark" in nm or "trunk" in nm:
+			bm.roughness = clampf(maxf(bm.roughness, 0.84), 0.84, 0.96)
+			var lift := Color(1.42, 1.38, 1.32) if "conifer" in nm else Color(1.26, 1.24, 1.20)
+			bm.albedo_color = bm.albedo_color * lift
+		bm.set_meta("dry_roughness", clampf(bm.roughness, 0.72, 0.96))
+		bm.set_meta("dry_albedo", bm.albedo_color)
+		bm.set_meta("dry_normal_scale", bm.normal_scale)
+		mesh.surface_set_material(surface_idx, bm)
+		bark_materials.append(bm)
+
+
+func _index_foliage_density(rows: Array) -> void:
+	for row in rows:
+		var key := Vector2i(int(floor(float(row[0]) / WAKE_GRID_CELL_M)), int(floor(float(row[2]) / WAKE_GRID_CELL_M)))
+		_foliage_density_grid[key] = int(_foliage_density_grid.get(key, 0)) + 1
 
 
 func _polish_alpha_sign_mesh(mesh: Mesh) -> void:
@@ -155,6 +232,13 @@ func build_from_json(json_path: String = "res://data/sim_v4_instances.json") -> 
 	var st9_dropped := _drop_station9_trees(conifers) + _drop_station9_trees(broadleaves)
 	print("  MultiMeshWorldBuilder: %d trees removed from the Station 9 lot" % st9_dropped)
 
+	_foliage_density_grid.clear()
+	_index_foliage_density(conifers)
+	_index_foliage_density(broadleaves)
+	_index_foliage_density(data.get("bushes", []))
+	_index_foliage_density(data.get("hedges_boxwood", []))
+	_index_foliage_density(data.get("hedges_arborvitae", []))
+
 	var fir_tf := func(t):
 		# Real towering Portland Douglas Firs & Western Red Cedars (12-28m tall!)
 		var s := clampf(float(t[3]) / 13.0, 0.72, 2.35)
@@ -174,7 +258,8 @@ func build_from_json(json_path: String = "res://data/sim_v4_instances.json") -> 
 
 	# 1. V10 AAA 2-TIER SPATIAL-CHUNKED PACIFIC NORTHWEST URBAN FOREST (Douglas Fir, Bigleaf Maple, Oregon Oak & Flowering Cherry w/ Backlit SSS Wind Sway!)
 	var fol_sh := load("res://shaders/foliage_wind_sss.gdshader") as Shader
-	var apply_v10 := func(m: Mesh, h: float, bl: Color):
+	var apply_v10 := func(m: Mesh, h: float, bl: Color, is_cherry: bool = false):
+		_register_bark_surface(m, 0)
 		if fol_sh == null or m.get_surface_count() < 2:
 			_polish_foliage_mesh(m)
 			return
@@ -189,8 +274,19 @@ func build_from_json(json_path: String = "res://data/sim_v4_instances.json") -> 
 		if sm.roughness_texture: sh.set_shader_parameter("roughness_tex", sm.roughness_texture)
 		sh.set_shader_parameter("canopy_height", h)
 		sh.set_shader_parameter("backlight_color", bl)
+		sh.set_shader_parameter("dry_roughness", 0.84)
+		sh.set_shader_parameter("normal_depth", 0.44)
+		sh.set_shader_parameter("wind_strength", BASE_WIND_STRENGTH)
+		sh.set_shader_parameter("wind_speed", BASE_WIND_SPEED)
+		sh.set_shader_parameter("wind_direction", BASE_WIND_DIR.normalized())
 		m.surface_set_material(1, sh)
 		foliage_shaders.append(sh)
+		_foliage_shader_meta.append({
+			"mat": sh,
+			"is_cherry": is_cherry,
+			"base_backlight": 2.15,
+			"base_dry_rgh": 0.84,
+		})
 
 	# 3-TIER SPATIAL-CHUNKED URBAN FOREST (70m chunks, ZERO tier overlap, ~10x fewer triangles for 40-55 FPS!):
 	#   Tier 1 (0..115m):   V10 Botanical Hero Trees (3.4K-4.0K tris, backlit SSS wind-sway, SHADOWS ON, Layer 1)
@@ -201,7 +297,7 @@ func build_from_json(json_path: String = "res://data/sim_v4_instances.json") -> 
 	if fir_mid:
 		fir_mid = fir_mid.duplicate() as Mesh; _polish_foliage_mesh(fir_mid)
 	if fir_hi:
-		fir_hi = fir_hi.duplicate() as Mesh; apply_v10.call(fir_hi, 14.0, Color(0.56, 0.84, 0.22))
+		fir_hi = fir_hi.duplicate() as Mesh; apply_v10.call(fir_hi, 14.0, Color(0.56, 0.84, 0.22), false)
 		_spawn_chunked_multimesh("MM_Fir_Hi", fir_hi, conifers, TREE_CHUNK_SIZE, 0.0, 118.0, 16.0, true, 1, fir_tf, tree_hi_nodes)
 		if fir_mid:
 			_spawn_chunked_multimesh("MM_Fir_Mid", fir_mid, conifers, TREE_CHUNK_SIZE, 118.0, 420.0, 22.0, false, 8, fir_tf, tree_mid_nodes)
@@ -211,6 +307,7 @@ func build_from_json(json_path: String = "res://data/sim_v4_instances.json") -> 
 	var fir_lod := _extract_first_mesh("res://assets_v4/tree_pnw_douglas_fir_lod.glb")
 	if fir_lod:
 		fir_lod = fir_lod.duplicate() as Mesh; _polish_foliage_mesh(fir_lod)
+		_tune_lod_tree_foliage(fir_lod, Color(0.14, 0.27, 0.15), Color(0.70, 0.80, 0.86))
 		_spawn_chunked_multimesh("MM_Fir_LOD", fir_lod, conifers, 180.0, 420.0, 2300.0, 40.0, false, 8, fir_tf, tree_lod_nodes)
 
 	var b_split := [[], [], []]
@@ -221,15 +318,15 @@ func build_from_json(json_path: String = "res://data/sim_v4_instances.json") -> 
 		maple_mid = maple_mid.duplicate() as Mesh; _polish_foliage_mesh(maple_mid)
 	var v10_broad_ok := false
 	for spec in [
-		["MM_Maple_Hi",  "res://assets_v4/v10_tree_bigleaf_maple.glb",    b_split[0], 10.5, Color(0.68, 0.88, 0.22)],
-		["MM_Oak_Hi",    "res://assets_v4/v10_tree_oregon_oak.glb",       b_split[1], 10.0, Color(0.64, 0.82, 0.20)],
-		["MM_Cherry_Hi", "res://assets_v4/v10_tree_flowering_cherry.glb", b_split[2],  8.8, Color(1.00, 0.58, 0.70)],
+		["MM_Maple_Hi",  "res://assets_v4/v10_tree_bigleaf_maple.glb",    b_split[0], 10.5, Color(0.68, 0.88, 0.22), false],
+		["MM_Oak_Hi",    "res://assets_v4/v10_tree_oregon_oak.glb",       b_split[1], 10.0, Color(0.64, 0.82, 0.20), false],
+		["MM_Cherry_Hi", "res://assets_v4/v10_tree_flowering_cherry.glb", b_split[2],  8.8, Color(1.00, 0.58, 0.70), true],
 	]:
 		var tm := _extract_first_mesh(spec[1])
 		if tm:
 			v10_broad_ok = true
 			tm = tm.duplicate() as Mesh
-			apply_v10.call(tm, spec[3], spec[4])
+			apply_v10.call(tm, spec[3], spec[4], bool(spec[5]))
 			_spawn_chunked_multimesh(spec[0], tm, spec[2], TREE_CHUNK_SIZE, 0.0, 115.0, 16.0, true, 1, maple_tf, tree_hi_nodes)
 	if v10_broad_ok and maple_mid:
 		_spawn_chunked_multimesh("MM_Broad_Mid", maple_mid, broadleaves, TREE_CHUNK_SIZE, 115.0, 410.0, 22.0, false, 8, maple_tf, tree_mid_nodes)
@@ -239,6 +336,7 @@ func build_from_json(json_path: String = "res://data/sim_v4_instances.json") -> 
 	var maple_lod := _extract_first_mesh("res://assets_v4/tree_pnw_maple_oak_lod.glb")
 	if maple_lod:
 		maple_lod = maple_lod.duplicate() as Mesh; _polish_foliage_mesh(maple_lod)
+		_tune_lod_tree_foliage(maple_lod, Color(0.19, 0.31, 0.16), Color(0.76, 0.82, 0.84))
 		_spawn_chunked_multimesh("MM_Maple_LOD", maple_lod, broadleaves, 180.0, 410.0, 2100.0, 40.0, false, 8, maple_tf, tree_lod_nodes)
 
 	trees_nodes.append_array(tree_hi_nodes)
@@ -309,13 +407,169 @@ func build_from_json(json_path: String = "res://data/sim_v4_instances.json") -> 
 		var ym := _extract_first_mesh(ys[1])
 		if ym:
 			ym = ym.duplicate() as Mesh
-			if ys[4]: _polish_foliage_mesh(ym, false)
+			if ys[4]:
+				_polish_foliage_mesh(ym, false)
+			elif String(ys[0]) == "MM_RetainingWalls" or String(ys[0]) == "MM_BarkDust_Beds":
+				_register_bark_surface(ym, 0)
 			_spawn_chunked_multimesh(ys[0], ym, data.get(ys[2], []), 160.0, 0.0, float(ys[3]), 25.0, bool(ys[5]), 1, yaw_scale_tf, furniture_nodes)
 
-	print("  MultiMeshWorldBuilder V8: %d tree, %d grass, %d light, %d hydrant, %d street+yard+pole chunks (SHADOWS ON)!" % [
-		trees_nodes.size(), grass_nodes.size(), streetlights_nodes.size(), hydrants_nodes.size(), furniture_nodes.size()
+	print("  MultiMeshWorldBuilder V12: %d tree, %d grass, %d light, %d hydrant, %d street+yard+pole chunks | %d foliage shaders, %d wet bark/moss mats" % [
+		trees_nodes.size(), grass_nodes.size(), streetlights_nodes.size(), hydrants_nodes.size(), furniture_nodes.size(),
+		foliage_shaders.size(), bark_materials.size(),
 	])
 	return data
+
+
+# =============================================================================
+# V12-A5 DYNAMIC VEHICLE-WAKE FOLIAGE GUST IMPULSE & PNW RAIN WETNESS RESPONSE
+# =============================================================================
+
+func apply_vehicle_wind_gust(world_pos: Vector3, speed_mps: float) -> void:
+	## Boosts multi-frequency Oregon wind sway & rustle turbulence on `foliage_shaders`
+	## when Engine 9 (or responding apparatus) roars past trees & hedges. Smoothly decays in _process().
+	var spd := absf(speed_mps)
+	if _has_last_gust_pos:
+		var dx := world_pos.x - _last_gust_vehicle_pos.x
+		var dz := world_pos.z - _last_gust_vehicle_pos.z
+		var d2 := dx * dx + dz * dz
+		if d2 > 0.0025 and d2 < 1600.0:
+			var travel_dir := Vector2(dx, dz).normalized()
+			_wake_gust_dir = _wake_gust_dir.lerp(travel_dir, 0.35).normalized()
+	_last_gust_vehicle_pos = world_pos
+	_has_last_gust_pos = true
+
+	if spd < 2.2 or foliage_shaders.is_empty():
+		return
+
+	# O(1) spatial check of nearby PNW canopy & hedge density in a 3x3 neighborhood (~84m x 84m)
+	var cx := int(floor(world_pos.x / WAKE_GRID_CELL_M))
+	var cz := int(floor(world_pos.z / WAKE_GRID_CELL_M))
+	var nearby := 0
+	for ox in range(-1, 2):
+		for oz in range(-1, 2):
+			nearby += int(_foliage_density_grid.get(Vector2i(cx + ox, cz + oz), 0))
+	var proximity := clampf(0.34 + float(nearby) * 0.11, 0.34, 1.0)
+
+	# Aerodynamic slipstream scales smoothly from ~6 mph (2.5 m/s) up to Code 3 speed (~48 mph / 21.5 m/s)
+	var speed_norm := clampf((spd - 2.2) / 19.0, 0.0, 1.0)
+	var impulse := (speed_norm * speed_norm * 0.65 + speed_norm * 0.35) * proximity
+	if impulse > 0.005:
+		_wake_gust_strength = clampf(maxf(_wake_gust_strength, impulse), 0.0, 1.0)
+		_wind_dirty = true
+		_push_foliage_wind_uniforms()
+
+
+func apply_rain_wetness(wetness: float) -> void:
+	## Public hook to synchronize PNW foliage canopies, deeply furrowed mossy bark, hedges & grass
+	## to Portland rain wetness (0..1) so trees look authentically damp and lush without turning plastic.
+	var w := clampf(wetness, 0.0, 1.0)
+	for sh: ShaderMaterial in foliage_shaders:
+		if sh != null:
+			sh.set_shader_parameter("wetness", w)
+	_apply_rain_wetness_internal(w)
+
+
+func _process(delta: float) -> void:
+	if _wake_gust_strength > 0.0001 or _wind_dirty:
+		_wake_turbulence_phase += delta * (6.2 + _wake_gust_strength * 5.8)
+		_wake_gust_strength *= exp(-WAKE_DECAY_RATE * delta)
+		if _wake_gust_strength < 0.002:
+			_wake_gust_strength = 0.0
+			_wind_dirty = false
+		_push_foliage_wind_uniforms()
+
+	# Periodically mirror WeatherLightingController's `wetness` uniform onto bark, moss, hedges & foliage sheen
+	if not foliage_shaders.is_empty():
+		_wet_poll_accum += delta
+		if _wet_poll_accum >= WET_POLL_INTERVAL_S:
+			_wet_poll_accum = 0.0
+			var raw_w: Variant = foliage_shaders[0].get_shader_parameter("wetness")
+			var cur_w: float = float(raw_w) if raw_w != null else 0.0
+			if absf(cur_w - _last_synced_wetness) > 0.015:
+				_apply_rain_wetness_internal(cur_w)
+
+
+func _push_foliage_wind_uniforms() -> void:
+	if foliage_shaders.is_empty():
+		return
+	var g := _wake_gust_strength
+	var flutter := sin(_wake_turbulence_phase) * 0.14 * g + cos(_wake_turbulence_phase * 1.73) * 0.08 * g
+	var w_strength := clampf(BASE_WIND_STRENGTH + g * 1.38 + flutter * 0.45, 0.0, 2.35)
+	var w_speed := clampf(BASE_WIND_SPEED + g * 1.48 + flutter, 0.1, 2.85)
+	var w_dir := BASE_WIND_DIR.normalized().lerp(_wake_gust_dir, g * 0.72).normalized()
+	for sh: ShaderMaterial in foliage_shaders:
+		if sh != null:
+			sh.set_shader_parameter("wind_strength", w_strength)
+			sh.set_shader_parameter("wind_speed", w_speed)
+			sh.set_shader_parameter("wind_direction", w_dir)
+
+
+func _apply_rain_wetness_internal(raw_wetness: float) -> void:
+	var w := clampf(raw_wetness, 0.0, 1.0)
+	_last_synced_wetness = w
+	# WeatherLightingController floors dry Portland road_wetness around 0.14..0.16 -> keep dry days crisp!
+	var eff_wet := clampf((w - 0.16) / 0.82, 0.0, 1.0)
+
+	# 1. Hero V10 PNW canopy ShaderMaterials (damp lush saturation + micro-normal relief, zero harsh plastic glare!)
+	for meta: Dictionary in _foliage_shader_meta:
+		var sh: ShaderMaterial = meta["mat"]
+		if sh == null:
+			continue
+		var is_cherry: bool = bool(meta["is_cherry"])
+		var base_bl: float = float(meta["base_backlight"])
+		var base_rgh: float = float(meta["base_dry_rgh"])
+		sh.set_shader_parameter("dry_roughness", lerpf(base_rgh, 0.70, eff_wet))
+		sh.set_shader_parameter("normal_depth", lerpf(0.44, 0.66, eff_wet))
+		sh.set_shader_parameter("ao_strength", lerpf(0.42, 0.52, eff_wet))
+		sh.set_shader_parameter("backlight_strength", lerpf(base_bl, base_bl * 0.68, eff_wet))
+		if is_cherry:
+			sh.set_shader_parameter("albedo_tint", Color(
+				lerpf(1.0, 1.02, eff_wet),
+				lerpf(1.0, 0.96, eff_wet),
+				lerpf(1.0, 0.99, eff_wet),
+				1.0
+			))
+		else:
+			sh.set_shader_parameter("albedo_tint", Color(
+				lerpf(1.0, 0.93, eff_wet),
+				lerpf(1.0, 1.05, eff_wet),
+				lerpf(1.0, 0.94, eff_wet),
+				1.0
+			))
+
+	# 2. Deeply furrowed mossy PNW bark & stone walls (rich damp darkening + satin sheen, roughness strictly >= 0.46!)
+	for bm: StandardMaterial3D in bark_materials:
+		if bm == null:
+			continue
+		var dry_rgh: float = float(bm.get_meta("dry_roughness", 0.88))
+		var dry_alb: Color = bm.get_meta("dry_albedo", Color.WHITE)
+		var dry_ns: float = float(bm.get_meta("dry_normal_scale", 1.0))
+		bm.metallic = 0.0
+		bm.roughness = lerpf(dry_rgh, clampf(dry_rgh * 0.62, 0.52, 0.64), eff_wet)
+		bm.metallic_specular = lerpf(0.22, 0.36, eff_wet)
+		bm.normal_scale = lerpf(dry_ns, dry_ns * 1.24, eff_wet)
+		bm.albedo_color = Color(
+			dry_alb.r * lerpf(1.0, 0.72, eff_wet),
+			dry_alb.g * lerpf(1.0, 0.76, eff_wet),
+			dry_alb.b * lerpf(1.0, 0.70, eff_wet),
+			dry_alb.a
+		)
+
+	# 3. Mid-tier canopies, PNW grass tufts, bushes & hedges (lush damp leaves, matte enough to avoid night streetlight glare!)
+	for fm: StandardMaterial3D in wet_foliage_materials:
+		if fm == null:
+			continue
+		var dry_rgh: float = float(fm.get_meta("dry_roughness", 0.70))
+		var dry_alb: Color = fm.get_meta("dry_albedo", Color.WHITE)
+		fm.metallic = 0.0
+		fm.roughness = lerpf(dry_rgh, clampf(dry_rgh * 0.85, 0.60, 0.72), eff_wet)
+		fm.metallic_specular = lerpf(0.20, 0.26, eff_wet)
+		fm.albedo_color = Color(
+			dry_alb.r * lerpf(1.0, 0.72, eff_wet),
+			dry_alb.g * lerpf(1.0, 0.79, eff_wet),
+			dry_alb.b * lerpf(1.0, 0.70, eff_wet),
+			dry_alb.a
+		)
 
 
 # =============================================================================
@@ -354,10 +608,27 @@ func set_aerial_lod_tier(tier: int) -> void:
 		_aerial_hide(furniture_nodes)
 		if not tree_lod_nodes.is_empty():
 			_aerial_hide(tree_hi_nodes)
-			_aerial_hide(tree_mid_nodes)
-			_promote(tree_lod_nodes)
-			for n in tree_lod_nodes:                              # 9.2K trees x 18 tris: cheap enough to never cull
-				(n as GeometryInstance3D).visibility_range_end = 0.0
+			if not tree_mid_nodes.is_empty():
+				# Keep mid-detail trees visible right beneath the aerial camera (0..240 m) so foreground
+				# trees stay lush instead of swapping to 18-tri cones, handing off to LOD at 225 m!
+				for n in tree_mid_nodes:
+					var g := n as GeometryInstance3D
+					_remember_range(g)
+					g.visibility_range_begin = 0.0
+					g.visibility_range_begin_margin = 0.0
+					g.visibility_range_end = 240.0
+					g.visibility_range_end_margin = 15.0
+				for n in tree_lod_nodes:
+					var g := n as GeometryInstance3D
+					_remember_range(g)
+					g.visibility_range_begin = 225.0
+					g.visibility_range_begin_margin = 15.0
+					g.visibility_range_end = 0.0
+					g.visibility_range_end_margin = 0.0
+			else:
+				_promote(tree_lod_nodes)
+				for n in tree_lod_nodes:                              # 9.2K trees x 18 tris: cheap enough to never cull
+					(n as GeometryInstance3D).visibility_range_end = 0.0
 
 
 ## Re-applies the tier if a layer toggle made hidden chunks visible again. Cheap enough to call on a timer.

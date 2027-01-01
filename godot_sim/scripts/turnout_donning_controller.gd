@@ -1035,8 +1035,16 @@ func _mount_piece(scene: Node, piece_name: String, parent_joint: Node3D) -> Node
 		return null
 	var piece := _extract_mesh_node(scene, piece_name)
 	if piece:
+		_disable_shadow_casting(piece)
 		parent_joint.add_child(piece)
 	return piece
+
+
+func _disable_shadow_casting(node: Node) -> void:
+	if node is GeometryInstance3D:
+		(node as GeometryInstance3D).cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	for c in node.get_children():
+		_disable_shadow_casting(c)
 
 
 func _filter_mesh_surfaces(src: Mesh, excluded_mat_names: Array[String]) -> ArrayMesh:

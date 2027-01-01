@@ -159,9 +159,9 @@ void fragment() {
 	ALBEDO = col;
 	NORMAL_MAP = tex_nor;
 	NORMAL_MAP_DEPTH = normal_depth;
-	ROUGHNESS = mix(base_rgh, 0.38, wetness);
+	ROUGHNESS = mix(base_rgh, 0.62, wetness);
 	METALLIC = 0.0;
-	SPECULAR = mix(0.20, 0.42, wetness);
+	SPECULAR = mix(0.20, 0.24, wetness);
 	AO = canopy_ao;
 	AO_LIGHT_AFFECT = 0.50;
 	BACKLIGHT = sss_tint * backlight_strength * blade_mask * v_sss_mask * mix(0.74, 1.0, canopy_ao);

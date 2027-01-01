@@ -15,6 +15,9 @@ extends Node3D
 ## V11: outside walls break too. Tools knock walk-through holes in them, punch_vehicle_breach() opens a crater, and a
 ## swing at any building that is not active yet activates it on contact.
 ##
+## V12: boards, framing and doors share charred_surface_v12.gdshader. Fire heat chars them and lights the cracks;
+## cool_surface_at() puts the embers out and leaves wet, steaming char that is slow to burn again.
+##
 ## Static pieces are MultiMesh instances (about 15 draws per building). Each breakable piece also owns a
 ## StaticBody3D on layer 2 with the metadata "destructible_kind", "destructible_id" and "building_id".
 
@@ -59,6 +62,16 @@ const HEAT_RADIUS: float = 2.6
 const CHAR_RATE: float = 0.05            # per second at intensity 1 right at the flame
 const BURN_RATE: float = 0.05
 const SAG_TIME: float = 1.5
+
+const CHAR_SHADER := "res://shaders/charred_surface_v12.gdshader"
+const EMBER_RATE: float = 0.22           # per second at intensity 1 right at the flame
+const EMBER_FADE: float = 0.030          # share lost per second once the fire has moved on
+const DRY_RATE: float = 0.012            # wetness lost per second
+const WET_RADIUS: float = 1.5            # what one hose impact soaks
+const WET_GAIN: float = 1.3              # per unit of water_power at the impact point
+const EMBER_QUENCH: float = 1.9
+const WET_SHIELD: float = 0.85           # share of the heat that soaked material shrugs off
+const SURFACE_TICK: float = 0.25
 
 const HOOK_TOOLS: Array[String] = ["pike_pole", "ny_hook"]     # raised into ceilings, pass between studs
 const BREACH_TOOLS: Array[String] = ["ny_hook", "pike_pole", "fire_axe", "flathead_axe", "halligan"]
@@ -127,6 +140,7 @@ class Part:
 	var joist_char: float = 0.0              # ceiling only: burned from the attic side
 	var bay: Bay = null
 	var hinge: Node3D = null
+	var cell: int = -1                       # its place in the assembly's scorch map
 	var mat: ShaderMaterial = null
 
 	func world_pos() -> Vector3:
@@ -237,7 +251,12 @@ class Assembly:
 	var saved_solids: Array[Dictionary] = []
 	var scorch: PackedFloat32Array = PackedFloat32Array()   # char level at the ceiling, storeys stacked
 	var scorch_size: Vector2i = Vector2i.ONE                # cells per storey
-	var scorch_tex: ImageTexture = null
+	var scorch_tex: ImageTexture = null                     # R char, G ember, B wet, each relative to its peak
+	var ember: PackedFloat32Array = PackedFloat32Array()    # same layout as scorch
+	var wet: PackedFloat32Array = PackedFloat32Array()
+	var aged_at: float = 0.0                                # _clock when embers and wetness were last aged
+	var surface_live: bool = false                          # something still glows, is wet or waits for upload
+	var attic_dirty: bool = false
 	var attic: Array = []                    # [Batch, index, scorch cell] rafters and roof deck
 	var attic_scorch: PackedFloat32Array = PackedFloat32Array()
 	var meshes: Array = []                   # MeshInstance3Ds with geometry removed for this building
@@ -462,6 +481,32 @@ func deactivate_building(building_id: String) -> void:
 		if a.building_id == building_id:
 			_release(a)
 			return
+
+
+## Back to an undamaged world: every building gets its original walls, interior and colliders back, and all debris
+## returns to the pool. Nothing still burning or sagging can emit a signal afterwards.
+func reset_all() -> void:
+	_heat.clear()
+	_heat_queue.clear()
+	_painted.clear()
+	_sagging.clear()
+	_heat_t = 0.0
+	while not assemblies.is_empty():
+		_release(assemblies.back())
+	active = null
+	for d in _debris_live:
+		var b: RigidBody3D = d["body"]
+		b.linear_velocity = Vector3.ZERO
+		b.angular_velocity = Vector3.ZERO
+		b.freeze = true
+		_park_debris(b)
+	_debris_live.clear()
+	for e: GPUParticles3D in _clouds + _embers:
+		e.emitting = false
+	for v in _voices:
+		v["until"] = 0.0
+		(v["player"] as AudioStreamPlayer3D).stop()
+	_last_call = ""                              # the same address may be dispatched again
 
 
 func _make_current(asm: Assembly) -> void:
@@ -1632,7 +1677,7 @@ func _add_door(asm: Assembly, foot: Vector3, b: Basis, width: float, level: int,
 	p.hinge.add_child(p.body)
 	p.body.transform = Transform3D(Basis.IDENTITY, Vector3(width * 0.5, 0.0, 0.0))
 	p.mat = (_mats["door"] as ShaderMaterial).duplicate() as ShaderMaterial
-	p.mat.set_shader_parameter("tint", tint)
+	p.mat.set_shader_parameter("base_color", tint)
 	var mi := MeshInstance3D.new()
 	mi.mesh = _door_mesh(size)
 	mi.set_surface_override_material(0, p.mat)
@@ -1661,15 +1706,20 @@ func _finish(asm: Assembly) -> void:
 		var o := (e[0] as Batch).xfs[int(e[1])].origin
 		var cx := clampi(int((o.x + asm.half.x) / CHAR_CELL), 0, asm.scorch_size.x - 1)
 		e.append(clampi(int((o.z + asm.half.y) / CHAR_CELL), 0, asm.scorch_size.y - 1) * asm.scorch_size.x + cx)
+	asm.ember.resize(asm.scorch.size())
+	asm.wet.resize(asm.scorch.size())
+	asm.aged_at = _clock
+	for p in asm.parts:
+		p.cell = _scorch_index(asm, p.pos)
 	_upload_scorch(asm)
 	var storey := 100.0 if asm.levels.size() < 2 else float(asm.levels[1]["base"]) - float(asm.levels[0]["base"])
 	var own: Dictionary = {}
-	for key: String in ["board", "board_2s", "trim", "lining"]:
+	for key: String in ["board", "board_2s", "trim", "lining", "wood", "deck"]:
 		var m := (_mats[key] as ShaderMaterial).duplicate() as ShaderMaterial
-		m.set_shader_parameter("scorch_map", asm.scorch_tex)
+		m.set_shader_parameter("state_map", asm.scorch_tex)
 		m.set_shader_parameter("to_assembly", Projection(asm.global_transform.affine_inverse()))
-		m.set_shader_parameter("scorch_area", Vector4(asm.half.x, asm.half.y, float(asm.scorch_size.x) * CHAR_CELL, float(asm.scorch_size.y) * CHAR_CELL))
-		m.set_shader_parameter("scorch_levels", Vector3(float(asm.levels.size()), storey, float(asm.levels[0]["base"])))
+		m.set_shader_parameter("state_area", Vector4(asm.half.x, asm.half.y, float(asm.scorch_size.x) * CHAR_CELL, float(asm.scorch_size.y) * CHAR_CELL))
+		m.set_shader_parameter("state_levels", Vector3(float(asm.levels.size()), storey, float(asm.levels[0]["base"])))
 		own[key] = m
 	asm.mats = own
 	asm.bounds = AABB(Vector3(-90.0, -4.0, -90.0), Vector3(180.0, top + 10.0, 180.0))     # breaches can be anywhere on a big building
@@ -2217,7 +2267,7 @@ func _breach_shell(asm: Assembly, spot: Dictionary, width: float, y0: float, y1:
 			stud.call(Vector3(x, up * 0.5, -SHELL_T * 0.5), Vector3(JOIST_W, up, STUD_D), _rng.randf_range(-0.25, 0.25))
 			stud.call(Vector3(x, h - down * 0.5, -SHELL_T * 0.5), Vector3(JOIST_W, down, STUD_D), _rng.randf_range(-0.2, 0.2))
 	asm.batches["wood" + tag] = wood
-	wood.build("MM_BreachWood_%d" % asm.breaches.size(), _meshes["box"], _mats["wood"], asm, asm.bounds, false)
+	wood.build("MM_BreachWood_%d" % asm.breaches.size(), _meshes["box"], asm.mats["wood"], asm, asm.bounds, false)
 	return mid
 
 
@@ -2238,7 +2288,7 @@ func _add_bare_room(asm: Assembly, frame: Transform3D, w: float, h: float, tag: 
 	var deck := Batch.new()
 	deck.add(Transform3D(frame.basis * Basis.from_scale(Vector3(rw, 0.06, depth)), floor_at), _seed_color(0.7))
 	asm.batches["deck" + tag] = deck
-	deck.build("MM_BreachFloor_%d" % asm.breaches.size(), _meshes["box"], _mats["deck"], asm, asm.bounds, true)
+	deck.build("MM_BreachFloor_%d" % asm.breaches.size(), _meshes["box"], asm.mats["deck"], asm, asm.bounds, true)
 	_box_shape(asm.floors, floor_at - Vector3(0.0, 0.06, 0.0), Vector3(rw, 0.18, depth), frame.basis)
 
 
@@ -2612,7 +2662,7 @@ func _disable_body(p: Part) -> void:
 func _show_burn(p: Part) -> void:
 	var cracks := 1.0 - p.integrity
 	if p.mat != null:
-		p.mat.set_shader_parameter("burn", p.char_level)
+		p.mat.set_shader_parameter("char_amount", p.char_level)
 		return
 	if not p.main.is_empty():
 		(p.main[0] as Batch).set_burn(int(p.main[1]), p.char_level, cracks if p.kind != Kind.STUD else 0.0)
@@ -2658,26 +2708,120 @@ func _paint_scorch(a: Assembly, lp: Vector3, dose: float) -> void:
 			var f := 1.0 - sqrt(flat + rise * rise) / HEAT_RADIUS
 			if f > 0.0:
 				var i := (lv * h + iz) * w + ix
-				var gain := dose * CHAR_RATE * 1.35 * pow(f, 1.4)
+				var near := dose * pow(f, 1.4)
+				var damp := a.wet[i]
+				if damp > 0.0:
+					a.wet[i] = maxf(0.0, damp - near * 0.03)      # the fire dries it out again
+					near *= 1.0 - damp * WET_SHIELD
+				var gain := near * CHAR_RATE * 1.35
 				a.scorch[i] = minf(1.0, a.scorch[i] + gain)
+				a.ember[i] = minf(1.0, a.ember[i] + near * EMBER_RATE)
 				if in_attic:
 					a.attic_scorch[iz * w + ix] = minf(1.0, a.attic_scorch[iz * w + ix] + gain * 1.2)
 
 
+## Ages embers and wetness, then sends all three levels to the building's materials.
 func _upload_scorch(a: Assembly) -> void:
+	var dt := maxf(_clock - a.aged_at, 0.0)
+	a.aged_at = _clock
+	var n := a.scorch.size()
+	var keep := exp(-EMBER_FADE * dt)
+	var lost := 0.004 * dt
+	var dried := DRY_RATE * dt
+	var chars := a.scorch
+	var embers := a.ember
+	var wets := a.wet
+	a.ember = PackedFloat32Array()           # sole owner while writing, so nothing is copied
+	a.wet = PackedFloat32Array()
+	var peak := Vector3.ZERO
+	for i in range(n):
+		peak.x = maxf(peak.x, chars[i])
+		if embers[i] > 0.0:
+			embers[i] = maxf(embers[i] * keep - lost, 0.0)
+			peak.y = maxf(peak.y, embers[i])
+		if wets[i] > 0.0:
+			wets[i] = maxf(wets[i] - dried, 0.0)
+			peak.z = maxf(peak.z, wets[i])
+	a.ember = embers
+	a.wet = wets
+	# The map holds shares of the peak and the uniforms hold the peak
+	var scale_c := 255.0 / maxf(peak.x, 0.001)
+	var scale_e := 255.0 / maxf(peak.y, 0.001)
+	var scale_w := 255.0 / maxf(peak.z, 0.001)
 	var bytes := PackedByteArray()
-	bytes.resize(a.scorch.size())
-	for i in range(bytes.size()):
-		bytes[i] = int(a.scorch[i] * 255.0)
-	var img := Image.create_from_data(a.scorch_size.x, a.scorch_size.y * a.levels.size(), false, Image.FORMAT_R8, bytes)
+	bytes.resize(n * 3)
+	if peak != Vector3.ZERO:
+		for i in range(n):
+			bytes[i * 3] = int(chars[i] * scale_c)
+			bytes[i * 3 + 1] = int(embers[i] * scale_e)
+			bytes[i * 3 + 2] = int(wets[i] * scale_w)
+	var img := Image.create_from_data(a.scorch_size.x, a.scorch_size.y * a.levels.size(), false, Image.FORMAT_RGB8, bytes)
 	if a.scorch_tex == null:
 		a.scorch_tex = ImageTexture.create_from_image(img)
 	else:
 		a.scorch_tex.update(img)
-	for e: Array in a.attic:
-		var burnt := a.attic_scorch[e[2]]
-		if absf(burnt - (e[0] as Batch).custom[int(e[1])].r) > 0.02:
-			(e[0] as Batch).set_burn(int(e[1]), burnt, 0.0)
+	for key: String in a.mats:
+		var m := a.mats[key] as ShaderMaterial
+		if not key in ["wood", "deck"]:      # framing has its char level per member
+			m.set_shader_parameter("char_amount", peak.x)
+		m.set_shader_parameter("ember_heat", peak.y)
+		m.set_shader_parameter("wetness", peak.z)
+	for d in a.doors:
+		d.mat.set_shader_parameter("ember_heat", embers[d.cell] if d.cell >= 0 else 0.0)
+		d.mat.set_shader_parameter("wetness", wets[d.cell] if d.cell >= 0 else 0.0)
+	a.surface_live = peak.y > 0.0 or peak.z > 0.0
+	if a.attic_dirty:
+		a.attic_dirty = false
+		for e: Array in a.attic:
+			var burnt := a.attic_scorch[e[2]]
+			if absf(burnt - (e[0] as Batch).custom[int(e[1])].r) > 0.02:
+				(e[0] as Batch).set_burn(int(e[1]), burnt, 0.0)
+
+
+## Map cell under an assembly-space point, -1 outside the mapped area.
+func _scorch_index(a: Assembly, lp: Vector3) -> int:
+	var ix := floori((lp.x + a.half.x) / CHAR_CELL)
+	var iz := floori((lp.z + a.half.y) / CHAR_CELL)
+	if ix < 0 or iz < 0 or ix >= a.scorch_size.x or iz >= a.scorch_size.y:
+		return -1
+	return (_level_at(a, lp.y) * a.scorch_size.y + iz) * a.scorch_size.x + ix
+
+
+## Hose water landing on a surface: quenches the embers, soaks the char and slows further burning.
+## water_power is a dose: 1.0 is about one second of a 100 PSI line. Returns how hot (0..1) the spot was before.
+func cool_surface_at(world_pos: Vector3, water_power: float) -> float:
+	if water_power <= 0.0:
+		return 0.0
+	var was_hot := 0.0
+	for a in assemblies:
+		var lp := a.global_transform.affine_inverse() * world_pos
+		if absf(lp.x) > a.half.x + WET_RADIUS or absf(lp.z) > a.half.y + WET_RADIUS or lp.y < -1.0 or lp.y > a.bounds.end.y:
+			continue
+		var base := _level_at(a, lp.y) * a.scorch_size.y
+		var cx := (lp.x + a.half.x) / CHAR_CELL - 0.5
+		var cz := (lp.z + a.half.y) / CHAR_CELL - 0.5
+		var r := WET_RADIUS / CHAR_CELL
+		for iz in range(maxi(0, ceili(cz - r)), mini(a.scorch_size.y - 1, floori(cz + r)) + 1):
+			for ix in range(maxi(0, ceili(cx - r)), mini(a.scorch_size.x - 1, floori(cx + r)) + 1):
+				var f := 1.0 - Vector2(float(ix) - cx, float(iz) - cz).length() / r
+				if f <= 0.0:
+					continue
+				var i := (base + iz) * a.scorch_size.x + ix
+				was_hot = maxf(was_hot, a.ember[i] * minf(f * 1.5, 1.0))
+				var soak := water_power * minf(f * 1.6, 1.0)
+				a.ember[i] = maxf(0.0, a.ember[i] - soak * EMBER_QUENCH)
+				a.wet[i] = minf(1.0, a.wet[i] + soak * WET_GAIN)
+				a.surface_live = true
+	return was_hot
+
+
+## Char, ember and wet levels (0..1) of the surfaces at a point, as Vector3(char, ember, wet).
+func get_surface_state_at(world_pos: Vector3) -> Vector3:
+	for a in assemblies:
+		var i := _scorch_index(a, a.global_transform.affine_inverse() * world_pos)
+		if i >= 0:
+			return Vector3(a.scorch[i], a.ember[i], a.wet[i])
+	return Vector3.ZERO
 
 
 ## Applies everything received so far at once.
@@ -2700,6 +2844,7 @@ func _work_heat(count: int) -> void:
 			if absf(lp.x) > a.half.x + HEAT_RADIUS or absf(lp.z) > a.half.y + HEAT_RADIUS:
 				continue
 			_paint_scorch(a, lp, dose)
+			a.attic_dirty = true
 			_painted[a] = true
 			a.used_at = Time.get_ticks_usec()                 # never drop the building that is on fire
 			for p in _parts_near(a, lp, HEAT_RADIUS):
@@ -2710,6 +2855,8 @@ func _work_heat(count: int) -> void:
 					continue
 				# Heat rises: pieces above the flame take the most
 				var f := pow(1.0 - d / HEAT_RADIUS, 1.4) * (1.35 if p.pos.y > lp.y + 0.3 else 0.8)
+				if p.cell >= 0:
+					f *= 1.0 - a.wet[p.cell] * WET_SHIELD
 				touched[p] = float(touched.get(p, 0.0)) + dose * f
 				if p.kind == Kind.CEILING and lp.y > p.pos.y + 0.05:
 					p.joist_char = minf(1.0, p.joist_char + dose * f * CHAR_RATE * 1.7)
@@ -2898,6 +3045,10 @@ func _process(delta: float) -> void:
 		_heat_queue = _heat.values()
 		_heat = {}
 		_heat_step = ceili(_heat_queue.size() / 8.0)
+	for a in assemblies:
+		if a.surface_live and _clock - a.aged_at >= SURFACE_TICK:
+			_upload_scorch(a)
+			break                                # one building per frame
 	if not _sagging.is_empty():
 		_update_sag(delta)
 	_update_debris(delta)
@@ -2996,10 +3147,14 @@ func _update_debris(delta: float) -> void:
 	for i in range(_debris_live.size() - 1, -1, -1):
 		if float(_debris_live[i]["age"]) >= DEBRIS_LIFE + DEBRIS_FADE:
 			var b: RigidBody3D = _debris_live[i]["body"]
-			b.visible = false
-			(b.get_child(0) as CollisionShape3D).disabled = true
 			_debris_live.remove_at(i)
-			_debris_free.append(b)
+			_park_debris(b)
+
+
+func _park_debris(b: RigidBody3D) -> void:
+	b.visible = false
+	(b.get_child(0) as CollisionShape3D).disabled = true
+	_debris_free.append(b)
 
 
 func _splinters(at: Vector3, dir: Vector3, count: int) -> void:
@@ -3571,138 +3726,22 @@ func _door_mesh(size: Vector3) -> ArrayMesh:
 
 const SHADER_COMMON := "
 uniform vec3 tint : source_color = vec3(1.0);
-uniform float burn = 0.0;                 // added to the per-instance char level
 varying vec3 v_local;                     // metres from the centre of the member
-varying vec3 v_world;
 varying vec3 v_face;
-varying flat vec3 v_size;
 varying flat vec4 v_state;                // char, damage, seed, occlusion
 
 float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
-vec2 hash2(vec2 p) { return fract(sin(vec2(dot(p, vec2(127.1, 311.7)), dot(p, vec2(269.5, 183.3)))) * 43758.5453); }
 float vnoise(vec2 p) {
 	vec2 i = floor(p); vec2 f = fract(p); f = f * f * (3.0 - 2.0 * f);
 	return mix(mix(hash(i), hash(i + vec2(1, 0)), f.x), mix(hash(i + vec2(0, 1)), hash(i + vec2(1, 1)), f.x), f.y);
 }
 float fbm(vec2 p) { return 0.5 * vnoise(p) + 0.3 * vnoise(p * 2.1 + 7.3) + 0.2 * vnoise(p * 4.3 + 1.7); }
-// Distance to the nearest cell border: thin lines for cracks and char blocks
-float cell_edge(vec2 p) {
-	vec2 i = floor(p); vec2 f = fract(p); float a = 8.0; float b = 8.0;
-	for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {
-		vec2 g = vec2(float(x), float(y)); float d = length(g + hash2(i + g) - f);
-		if (d < a) { b = a; a = d; } else if (d < b) { b = d; }
-	}
-	return b - a;
-}
 vec2 flat_uv(vec3 p, vec3 n) { vec3 a = abs(n); return a.y > a.x && a.y > a.z ? p.xz : (a.x > a.z ? p.zy : p.xy); }
-vec3 glow(float crack, float level, vec2 uv) {
-	float pulse = 0.65 + 0.35 * sin(TIME * 2.3 + 9.0 * vnoise(uv * 2.0)) * (0.6 + 0.4 * vnoise(uv * 3.0 + TIME * 0.7));
-	return vec3(1.0, 0.24, 0.03) * crack * level * pulse;
-}
 void vertex() {
 	vec3 sc = vec3(length(MODEL_MATRIX[0].xyz), length(MODEL_MATRIX[1].xyz), length(MODEL_MATRIX[2].xyz));
 	v_local = VERTEX * sc;
-	v_size = sc;
-	v_world = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
 	v_face = NORMAL;
 	v_state = INSTANCE_CUSTOM;
-}
-"
-
-const BOARD_UNIFORMS := "
-uniform sampler2D scorch_map : filter_linear, repeat_disable, hint_default_black;
-uniform mat4 to_assembly = mat4(1.0);
-uniform vec4 scorch_area = vec4(1.0);     // half size, mapped size
-uniform vec3 scorch_levels = vec3(1.0, 100.0, 0.0);   // storeys, storey height, base
-"
-
-const BOARD_FRAGMENT := "
-// Full strength at the ceiling, fading toward the floor
-float scorch(vec3 world) {
-	vec3 p = (to_assembly * vec4(world, 1.0)).xyz;
-	float y = (p.y - scorch_levels.z - 0.06) / scorch_levels.y;
-	float lv = clamp(floor(y), 0.0, scorch_levels.x - 1.0);
-	float up = clamp((p.y - scorch_levels.z - lv * scorch_levels.y) / 2.6, 0.0, 1.0);
-	vec2 uv = (p.xz + scorch_area.xy) / scorch_area.zw;
-	float half_row = 0.5 / float(textureSize(scorch_map, 0).y);
-	uv.y = clamp((lv + clamp(uv.y, 0.0, 1.0)) / scorch_levels.x, lv / scorch_levels.x + half_row, (lv + 1.0) / scorch_levels.x - half_row);
-	return texture(scorch_map, uv).r * mix(0.30, 1.0, smoothstep(0.0, 0.85, up));
-}
-void fragment() {
-	vec3 wn = normalize((INV_VIEW_MATRIX * vec4(NORMAL, 0.0)).xyz);
-	vec2 uv = flat_uv(v_world, wn);
-	float paint = 1.0 - step(0.25, COLOR.r);
-	float kraft = step(0.75, COLOR.r);
-	float grain = fbm(uv * 38.0);
-	vec3 col = tint * (0.97 + 0.05 * fbm(uv * 1.3)) * (0.985 + 0.03 * grain);
-	col = mix(col, vec3(0.90, 0.89, 0.86) * (0.82 + 0.25 * grain), step(0.25, COLOR.r));
-	col = mix(col, vec3(0.34, 0.20, 0.10) * (0.75 + 0.5 * fbm(uv * vec2(9.0, 30.0))), kraft);
-	col = mix(col, vec3(0.86, 0.85, 0.81), COLOR.g);
-	// Struck but still up: cracks fading out from the middle of the sheet, chalk dust around them
-	if (v_state.y > 0.10 && paint > 0.5) {
-		vec2 warp = vec2(fbm(uv * 5.0), fbm(uv * 5.0 + 9.1)) - 0.5;
-		float e = cell_edge(uv * 4.2 + warp * 1.3 + v_state.z * 20.0);
-		float reach = 1.0 - smoothstep(0.25, 0.62, length(v_local / max(v_size, vec3(0.3))) + warp.x * 0.35);
-		float struck = smoothstep(0.10, 0.45, v_state.y) * reach;
-		col = mix(col, vec3(0.80, 0.79, 0.76), struck * 0.35 * smoothstep(0.35, 0.0, e));
-		col = mix(col, vec3(0.16, 0.14, 0.12), struck * (1.0 - smoothstep(0.0, 0.045, e)) * 0.9);
-	}
-	// Heat: tan, brown, black, then embers in scattered cracks
-	float level = scorch(v_world);
-	if (level > 0.004) {
-		float heat = clamp(level * 1.55 + (fbm(uv * 2.6) - 0.5) * 0.9 * smoothstep(0.0, 0.25, level), 0.0, 1.4);
-		col = mix(col, vec3(0.42, 0.26, 0.12), smoothstep(0.08, 0.45, heat) * 0.85);
-		if (heat > 0.42) {
-			vec2 warp = vec2(fbm(uv * 5.0), fbm(uv * 5.0 + 9.1)) - 0.5;
-			float e = cell_edge(uv * 7.0 + warp * 2.6 + 3.0);
-			vec3 soot = vec3(0.022, 0.020, 0.018) * (0.5 + grain) * (0.55 + 1.1 * smoothstep(0.0, 0.25, e));
-			col = mix(col, soot, smoothstep(0.42, 0.95, heat));
-			float patches = smoothstep(0.42, 0.64, fbm(uv * 1.9 + 4.0) + 0.18 * smoothstep(0.65, 1.0, level));
-			float hot = smoothstep(0.30, 0.90, level) * smoothstep(0.55, 1.05, heat) * patches;
-			EMISSION = glow(1.0 - smoothstep(0.0, 0.03 + 0.07 * fbm(uv * 11.0), e), hot * 6.5, uv) + vec3(0.35, 0.04, 0.004) * hot * 0.38;
-		}
-	}
-	ALBEDO = col;
-	ROUGHNESS = 0.93;
-	SPECULAR = 0.25;
-	AO = v_state.w > 0.0 ? v_state.w : 1.0;      // no instance data on single meshes
-	AO_LIGHT_AFFECT = 0.5;
-}
-"
-
-const WOOD_FRAGMENT := "
-void fragment() {
-	// Grain runs along the longest side of each member
-	vec3 p = v_local + v_state.z * 7.0;
-	vec3 nf = abs(v_face);
-	vec2 uv;
-	if (along_y || (v_size.y > v_size.x && v_size.y > v_size.z)) uv = nf.y > 0.5 ? p.xz : (nf.x > 0.5 ? p.yz : p.yx);
-	else if (v_size.x > v_size.z) uv = nf.x > 0.5 ? p.zy : (nf.y > 0.5 ? p.xz : p.xy);
-	else uv = nf.z > 0.5 ? p.xy : (nf.x > 0.5 ? p.zy : p.zx);
-	float ring = fbm(vec2(uv.x * 1.6, uv.y * 42.0) + fbm(uv * vec2(1.2, 7.0)) * 2.2);
-	float fine = mix(vnoise(vec2(uv.x * 9.0, uv.y * 180.0)), 0.5, smoothstep(0.25, 0.9, fwidth(uv.y) * 180.0));
-	float bare = along_y ? 0.0 : 1.0;             // doors are painted: only a hint of grain
-	vec3 col = tint * mix(1.0, mix(0.62, 1.12, ring) * (0.90 + 0.16 * fine), mix(0.05, 1.0, bare));
-	col *= mix(vec3(1.0), vec3(1.06, 0.97, 0.88), v_state.z);
-	float knot = smoothstep(0.10, 0.02, length((fract(uv * vec2(0.9, 4.0) + v_state.z) - 0.5) * vec2(1.1, 0.25)));
-	col = mix(col, tint * vec3(0.34, 0.24, 0.18), knot * 0.7 * bare);
-	float level = clamp(v_state.x + burn, 0.0, 1.0);
-	float heat = 0.0;
-	if (level > 0.004) {
-	heat = clamp(level * 1.6 + (fbm(uv * vec2(3.0, 9.0)) - 0.5) * 0.8 * smoothstep(0.0, 0.2, level), 0.0, 1.4);
-	float block = cell_edge(uv * vec2(13.0, 24.0) + (vec2(fbm(uv * 8.0), fbm(uv * 8.0 + 5.0)) - 0.5) * 1.6);
-	col = mix(col, col * vec3(0.42, 0.30, 0.22), smoothstep(0.05, 0.4, heat));
-	vec3 coal = mix(vec3(0.008), vec3(0.055, 0.052, 0.050), smoothstep(0.02, 0.30, block));
-	col = mix(col, coal, smoothstep(0.35, 0.8, heat));
-	float fissure = 1.0 - smoothstep(0.0, 0.22, block);
-	float ember_mask = smoothstep(0.18, 0.72, level) * smoothstep(0.35, 0.85, heat) * smoothstep(0.28, 0.62, fbm(uv * 2.8 + 2.0));
-	EMISSION = glow(fissure, ember_mask * 9.5, uv) + vec3(0.45, 0.06, 0.005) * ember_mask * 1.4;
-	}
-	ALBEDO = col;
-	ROUGHNESS = mix(rough, 0.95, smoothstep(0.1, 0.6, heat));
-	SPECULAR = 0.3;
-	AO = v_state.w > 0.0 ? v_state.w : 1.0;      // no instance data on single meshes
-	AO_LIGHT_AFFECT = 0.6;
 }
 "
 
@@ -3730,27 +3769,36 @@ func _shader(modes: String, extra: String, fragment: String) -> Shader:
 	return s
 
 
-func _shader_mat(shader: Shader, tint: Color, params: Dictionary = {}) -> ShaderMaterial:
+func _shader_mat(shader: Shader, tint: Color) -> ShaderMaterial:
 	var m := ShaderMaterial.new()
 	m.shader = shader
 	m.set_shader_parameter("tint", tint)
+	return m
+
+
+func _char_mat(shader: Shader, color: Color, params: Dictionary = {}) -> ShaderMaterial:
+	var m := ShaderMaterial.new()
+	m.shader = shader
+	m.set_shader_parameter("base_color", color)
 	for k: String in params:
 		m.set_shader_parameter(k, params[k])
 	return m
 
 
 func _make_materials() -> void:
-	var board := _shader("cull_back", BOARD_UNIFORMS, BOARD_FRAGMENT)
+	var surface := load(CHAR_SHADER) as Shader
+	var two_sided := Shader.new()
+	two_sided.code = surface.code.replace("blend_mix, cull_back;", "blend_mix, cull_disabled;")
 	var ivory := Color(0.93, 0.91, 0.86)
-	_mats["board"] = _shader_mat(board, ivory)
-	_mats["board_2s"] = _shader_mat(_shader("cull_disabled", BOARD_UNIFORMS, BOARD_FRAGMENT), ivory)
-	_mats["lining"] = _shader_mat(board, Color(0.90, 0.89, 0.84))
-	_mats["trim"] = _shader_mat(board, Color(0.94, 0.93, 0.90))
-	_mats["concrete"] = _shader_mat(board, Color(0.58, 0.57, 0.55))
-	var wood := _shader("cull_back", "uniform bool along_y = false;\nuniform float rough = 0.8;", WOOD_FRAGMENT)
-	_mats["wood"] = _shader_mat(wood, Color(0.80, 0.60, 0.38))
-	_mats["deck"] = _shader_mat(wood, Color(0.46, 0.34, 0.22))
-	_mats["door"] = _shader_mat(wood, Color.WHITE, {"along_y": true, "rough": 0.42})
+	var faded := {"height_fade": 1.0}
+	_mats["board"] = _char_mat(surface, ivory, faded)
+	_mats["board_2s"] = _char_mat(two_sided, ivory, faded)
+	_mats["lining"] = _char_mat(surface, Color(0.90, 0.89, 0.84), faded)
+	_mats["trim"] = _char_mat(surface, Color(0.94, 0.93, 0.90), faded)
+	_mats["concrete"] = _char_mat(surface, Color(0.58, 0.57, 0.55))
+	_mats["wood"] = _char_mat(surface, Color(0.80, 0.60, 0.38), {"is_wood": true, "base_roughness": 0.8})
+	_mats["deck"] = _char_mat(surface, Color(0.46, 0.34, 0.22), {"is_wood": true, "base_roughness": 0.8})
+	_mats["door"] = _char_mat(surface, Color.WHITE, {"is_wood": true, "painted_wood": true, "base_roughness": 0.42})
 	_mats["batt"] = _shader_mat(_shader("cull_disabled", "", BATT_FRAGMENT), Color(1.0, 0.60, 0.64))
 	for cable: Array in [["romex_yellow", Color(0.92, 0.76, 0.16)], ["romex_white", Color(0.90, 0.89, 0.84)]]:
 		var m := StandardMaterial3D.new()

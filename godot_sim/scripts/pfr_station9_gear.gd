@@ -153,7 +153,7 @@ func _attach_livery(e9: Engine9Controller) -> void:
 		return
 	livery.name = "PFR_Engine9_LiveryKit"
 	e9.visual_pivot.add_child(livery)
-	_configure(livery, LAYER_EXTERIOR, 0.0)   # No cull range: must never vanish before the truck does
+	_configure(livery, LAYER_EXTERIOR, 0.0, true)   # Keep Engine 9 exterior livery shadow-casting clean; no cull range
 
 
 # --- STATION 9 ------------------------------------------------------------------------------------
@@ -657,16 +657,16 @@ func _group(rel_pos: Vector3, yaw_deg: float) -> Node3D:
 	return g
 
 
-func _configure(node: Node, layer_mask: int, vis_end: float) -> void:
+func _configure(node: Node, layer_mask: int, vis_end: float, cast_sh: bool = false) -> void:
 	if node is GeometryInstance3D:
 		var gi := node as GeometryInstance3D
 		gi.layers = layer_mask
-		gi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON
+		gi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON if cast_sh else GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 		if vis_end > 0.0:
 			gi.visibility_range_end = vis_end
 			gi.visibility_range_end_margin = vis_end * 0.10
 	for c in node.get_children():
-		_configure(c, layer_mask, vis_end)
+		_configure(c, layer_mask, vis_end, cast_sh)
 
 
 func _box(parent: Node3D, pos: Vector3, size: Vector3, mat: Material) -> void:

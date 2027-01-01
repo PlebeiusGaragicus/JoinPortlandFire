@@ -8,6 +8,8 @@ extends Node3D
 ##   - Every wall and furniture footprint is checked against the building's fit rect, which lies
 ##     inside +-0.40 of the OBB and inside the real (often L-shaped) footprint.
 ##   - Partition walls, stairs and upper floors get streamed colliders. Furniture is visual only.
+##   - V12 lived-in layer: framed wall art, window curtains, counter appliances, glowing TVs and bedside lamps.
+##     DECOR_PARTS lists the extra MultiMeshes (8 for the whole district, no lights, no shadows, no extra nodes).
 
 const PLAN_RES_PATH := "res://data/interior_floorplans.json"
 const PLAN_REPO_PATH := "../data/interior_floorplans.json"   # relative to the project folder
@@ -55,16 +57,40 @@ const FOOTPRINT: Dictionary = {
 ## mesh, so porcelain, steel and mirrors that must stay neutral are separate archetypes.
 const PARTS: Dictionary = {
 	"sofa": ["Sofas"], "loveseat": ["Loveseats"], "armchair": ["Armchairs"], "coffee_table": ["CoffeeTables"],
-	"rug": ["Rugs"], "rug_small": ["Rugs"], "runner": ["Rugs"], "tv_console": ["TVs"],
+	"rug": ["Rugs"], "rug_small": ["Rugs"], "runner": ["Rugs"], "tv_console": ["TVs", "TVScreens"],
 	"floor_lamp": ["FloorLamps", "LampShades"], "bookshelf": ["Bookshelves"], "console_table": ["ConsoleTables"],
 	"dining_table": ["DiningTables"], "cafe_table": ["CafeTables"], "chair": ["Chairs"], "stool": ["Stools"],
-	"counter": ["KitchenCounters"], "sink": ["KitchenSinks", "SinkFixtures"], "upper": ["UpperCabinets"], "island": ["KitchenIslands"],
-	"fridge": ["Fridges"], "stove": ["Stoves"], "bed": ["Beds", "Mattresses", "Blankets"],
-	"nightstand": ["Nightstands"], "dresser": ["Dressers"], "desk": ["Desks"], "bathtub": ["Bathtubs"],
+	"counter": ["KitchenCounters", "CoffeeMakers", "Microwaves", "KettleToasters"], "sink": ["KitchenSinks", "SinkFixtures"], "upper": ["UpperCabinets"], "island": ["KitchenIslands"],
+	"fridge": ["Fridges"], "stove": ["Stoves", "StoveKettles"], "bed": ["Beds", "Mattresses", "Blankets"],
+	"nightstand": ["Nightstands", "TableLamps", "LampShades"], "dresser": ["Dressers"], "desk": ["Desks"], "bathtub": ["Bathtubs"],
 	"vanity": ["Vanities", "VanityTops"], "toilet": ["Toilets"], "washer_dryer": ["WasherDryers"],
 	"utility_shelf": ["UtilityShelves"], "classroom_table": ["ClassroomTables"],
 	"exhibit_case": ["ExhibitCases"], "vintage_desk": ["VintageDesks"], "hose_rack": ["HoseRacks"],
 }
+
+## Archetypes added by the V12 lived-in layer: one extra draw call each while a furnished building is near.
+const DECOR_PARTS: Array[String] = ["WallArt", "Curtains", "CoffeeMakers", "Microwaves", "KettleToasters", "StoveKettles", "TVScreens", "TableLamps"]
+## Listed in PARTS so that smashing the furniture also removes what stands on it, but _dress_piece() decides which
+## pieces really get one.
+const OPTIONAL_PARTS: Array[String] = ["CoffeeMakers", "Microwaves", "KettleToasters", "StoveKettles", "TVScreens", "TableLamps"]
+const COUNTER_TOPS: Array[String] = ["CoffeeMakers", "Microwaves", "KettleToasters"]
+## Hung on walls. Hidden while DestructibleStructureManager has replaced the walls they hang on.
+const WALL_HUNG_PARTS: Array[String] = ["WallArt", "Curtains"]
+const ART_ROOMS: Array[String] = ["living", "hall", "studio", "dining", "den", "bedroom", "shop"]
+const ART_SIZES: Array[Vector2] = [Vector2(1.10, 0.66), Vector2(0.58, 0.80), Vector2(0.84, 0.58), Vector2(0.64, 0.64), Vector2(0.46, 0.62)]
+const ART_DEPTH: float = 0.032
+const ART_CENTER_Y: float = 1.60
+const ART_TILES: int = 8
+## Furniture tall enough to hide or touch a picture hung at ART_CENTER_Y.
+const TALL_PIECES: Array[String] = ["bookshelf", "utility_shelf", "fridge", "tv_console", "floor_lamp", "stove", "vanity", "bathtub", "exhibit_case", "hose_rack", "sink", "counter"]
+const WINDOW_WALL_INSET: float = 0.12   # glass plane to inner drywall, from build_v4_pbr_world.py
+const CURTAIN_DEPTH: float = 0.10
+const CURTAIN_HALF_SPAN: float = 1.26   # rod half-length in window half-widths
+## World XZ of the few windows where a wall step or slab edge right beside the glass would cut through the curtain.
+const CURTAIN_SKIP: Array[Vector2] = [Vector2(136.74, 81.24), Vector2(-51.67, 50.14), Vector2(-93.25, -71.29)]
+const NIGHTSTAND_TOP: float = 0.5525
+const BEDSIDE_OFFSET := Vector2(-0.09, -0.05)
+const BEDSIDE_SHADE_SCALE: float = 0.62
 
 const STRUCTURE_PARTS: Array[String] = ["DrywallWalls", "WoodTrim", "StairSteps"]
 
@@ -76,6 +102,12 @@ const TINTS: Dictionary = {
 	"Blankets": [Color(0.30, 0.40, 0.56), Color(0.52, 0.56, 0.46), Color(0.66, 0.42, 0.34), Color(0.74, 0.70, 0.62)],
 	"KitchenCounters": [Color(0.94, 0.93, 0.89), Color(0.62, 0.43, 0.27), Color(0.50, 0.58, 0.54)],
 	"DiningTables": [Color(0.66, 0.46, 0.28), Color(0.48, 0.31, 0.19), Color(0.74, 0.58, 0.40)],
+	"WallArt": [Color(0.10, 0.10, 0.11), Color(0.50, 0.33, 0.19), Color(0.90, 0.89, 0.86), Color(0.72, 0.56, 0.28), Color(0.28, 0.17, 0.10)],
+	"Curtains": [Color(0.86, 0.82, 0.74), Color(0.42, 0.50, 0.56), Color(0.50, 0.56, 0.44), Color(0.68, 0.44, 0.34), Color(0.74, 0.74, 0.76)],
+	"CoffeeMakers": [Color(1.0, 1.0, 1.0), Color(0.90, 0.42, 0.36), Color(0.72, 0.80, 0.84)],
+	"KettleToasters": [Color(1.0, 1.0, 1.0), Color(0.66, 0.82, 0.80), Color(0.94, 0.56, 0.44)],
+	"StoveKettles": [Color(0.92, 0.93, 0.95), Color(0.78, 0.22, 0.18), Color(0.30, 0.46, 0.52), Color(0.90, 0.72, 0.30)],
+	"TableLamps": [Color(0.90, 0.88, 0.82), Color(0.34, 0.50, 0.54), Color(0.66, 0.40, 0.28), Color(0.44, 0.52, 0.42)],
 	"Dressers": [Color(0.56, 0.38, 0.24), Color(0.80, 0.78, 0.72), Color(0.42, 0.28, 0.18)],
 }
 ## Pieces that must match another archetype's palette inside one home.
@@ -124,6 +156,9 @@ class Interior:
 	var foyer_zones: Array[Rect2] = []                # >= 1.8m x 1.8m clear entry foyer rects
 	var stairs_info: Array[Dictionary] = []           # per-flight geometry for verification & mesh cutting
 	var body: Node3D = null
+	var size: Vector2 = Vector2.ZERO                  # OBB lu x lv
+	var floor_ys: PackedFloat32Array = PackedFloat32Array()
+	var has_partitions: bool = false
 
 
 var interiors: Array[Interior] = []
@@ -133,6 +168,7 @@ var _wx: WeatherLightingController = null
 var _mmis: Dictionary = {}                 # archetype -> MultiMeshInstance3D
 var _active: Dictionary = {}               # index -> true
 var _shade_mat: StandardMaterial3D = null
+var _tv_mat: ShaderMaterial = null
 var _lamp_lights: Array[OmniLight3D] = []
 var _stairwell_cuts: Array[Dictionary] = [] # {"frame": Transform3D, "well": Rect2, "floor_y": float}
 var _tick: float = 0.0
@@ -158,6 +194,9 @@ func setup(wd: WorldData, wx: WeatherLightingController, instances_dict: Diction
 		if typeof(s) == TYPE_DICTIONARY:
 			_add_interior(s, templates)
 
+	var host := get_parent()
+	if host != null:
+		_hang_curtains(host.get_node_or_null("Portland_FMA9_V5_World"))
 	_build_multimeshes()
 	_build_lamp_lights()
 
@@ -256,6 +295,11 @@ class Ctx:
 	var stair_corridors: Array[Rect2] = []  # stair shafts & landings: full floor-to-ceiling openings (NO header!)
 	var occupied: Array[Dictionary] = []    # {"rect": Rect2, "id": String}
 	var placed: Dictionary = {}             # id -> {"pos": Vector2, "yaw": float}
+	var room_items: Array[Dictionary] = []  # pieces of the current room: {"key", "pos", "yaw", "rect"}
+	var tall: Array[Rect2] = []             # TALL_PIECES footprints on this floor
+	var panels: Array[Dictionary] = []      # {"rect": Rect2, "along_x": bool}: floor-to-ceiling wall panels
+	var room_rects: Array[Dictionary] = []  # {"name": String, "rect": Rect2}
+	var counters: int = 0                   # counters placed in the current room
 
 
 func _real_doors_for_record(rec: Dictionary, lu: float, lv: float) -> Array[Vector2]:
@@ -309,6 +353,9 @@ func _add_interior(rec: Dictionary, templates: Dictionary) -> void:
 	it.seed_id = absi(int(float(rec["gx"]) * 37.0) + int(float(rec["gz"]) * 91.0))
 	it.frame = Transform3D(Basis(Vector3.UP, float(rec["yaw"])), Vector3(float(rec["gx"]), 0.0, float(rec["gz"])))
 	it.radius = 0.5 * Vector2(lu, lv).length()
+	it.size = Vector2(lu, lv)
+	for fy in floor_ys:
+		it.floor_ys.append(float(fy))
 	it.center = it.frame.origin + Vector3.UP * (float(floor_ys[0]) + 1.4)
 
 	# Full interior walkable deck rect (flush to exterior walls with zero fall-through gap)
@@ -383,12 +430,14 @@ func _add_interior(rec: Dictionary, templates: Dictionary) -> void:
 			for rm in fl.get("rooms", []):
 				if _meets_min_rect(rm, fit):
 					_furnish_room(c, rm)
+			_hang_wall_art(c)
 		else:
 			# Coherent clean empty floor plan for upper stories not in template (2-story & 3-story walk-ins!)
 			_build_clean_empty_upper_plan(c, height, level)
 
 		prev_stair = next_stair
 
+	it.has_partitions = it.buffers.has("DrywallWalls")
 	interiors.append(it)
 
 
@@ -531,6 +580,7 @@ func _wall_panel(c: Ctx, a: Vector2, along_x: bool, s0: float, s1: float, y0: fl
 	_add_solid(c, r, y0, y1, 2)
 	if y0 < 0.01:
 		c.blocked.append(r)
+		c.panels.append({"rect": r, "along_x": along_x})
 		_emit_box(c, "WoodTrim", r.grow(0.015).intersection(c.fit), 0.0, BASEBOARD_HEIGHT, Color(0.93, 0.92, 0.88))
 
 
@@ -843,7 +893,10 @@ func _furnish_room(c: Ctx, rm: Dictionary) -> void:
 		return
 	var inner := full.grow(-(WALL_THICKNESS * 0.5 + 0.02)).intersection(c.fit)
 	c.interior.rooms.append(str(rm.get("name", "Room")))
+	c.room_rects.append({"name": str(rm.get("name", "Room")), "rect": full})
 	c.placed.clear()
+	c.room_items.clear()
+	c.counters = 0
 	for item in rm.get("items", []):
 		if item.has("run"):
 			_place_run(c, inner, item)
@@ -854,6 +907,220 @@ func _furnish_room(c: Ctx, rm: Dictionary) -> void:
 				if _place_item(c, inner, second):
 					continue
 			c.interior.dropped.append("%s/%s" % [rm.get("name", "Room"), item.get("a", "?")])
+	_lay_missing_rugs(c, inner)
+
+
+func _lay_missing_rugs(c: Ctx, inner: Rect2) -> void:
+	## Every coffee table and bed stands on a rug. Templates already place most of them.
+	for piece in c.room_items.duplicate():
+		var key: String = piece["key"]
+		if key != "coffee_table" and key != "bed":
+			continue
+		var covered := false
+		for other in c.room_items:
+			if str(other["key"]).begins_with("rug") and (other["rect"] as Rect2).intersects(piece["rect"]):
+				covered = true
+				break
+		if covered:
+			continue
+		var yaw: float = piece["yaw"]
+		var rug := "rug" if key == "coffee_table" else "rug_small"
+		var ext := _footprint_rect(Vector2.ZERO, yaw, FOOTPRINT[rug]).size * 0.5
+		if ext.x * 2.0 > inner.size.x or ext.y * 2.0 > inner.size.y:
+			continue
+		var pos: Vector2 = piece["pos"]
+		if key == "bed":
+			pos += _rotate(Vector2(0.0, 0.95), yaw)
+		_commit(c, rug, pos.clamp(inner.position + ext, inner.end - ext), yaw, "")
+
+
+func _hang_wall_art(c: Ctx) -> void:
+	## Frames flush on both faces of the partition walls, clear of door swings, stairs, foyers and tall furniture.
+	var n := 0
+	for pi in range(c.panels.size()):
+		var wall: Rect2 = c.panels[pi]["rect"]
+		var along_x: bool = c.panels[pi]["along_x"]
+		var length := wall.size.x if along_x else wall.size.y
+		for side: float in [-1.0, 1.0]:
+			var usable := length - 0.30                               # door casings take 0.10 at each end
+			var count := clampi(int(usable / 1.55), 1, 3)
+			for k in range(count):
+				var h := absi(c.interior.seed_id * 7 + pi * 31 + k * 13 + (5 if side > 0.0 else 0) + int(c.floor_y * 3.0))
+				for attempt in range(ART_SIZES.size()):
+					var pick := (h + attempt) % ART_SIZES.size()
+					var dims := ART_SIZES[pick]
+					if dims.x > usable / float(count) - (0.16 if count > 1 else 0.0):
+						continue
+					var at := 0.15 + usable * (float(k) + 0.5) / float(count)
+					var mid := (wall.position + Vector2(at, wall.size.y * 0.5)) if along_x else (wall.position + Vector2(wall.size.x * 0.5, at))
+					var out := Vector2(0.0, side) if along_x else Vector2(side, 0.0)
+					var face := mid + out * (WALL_THICKNESS * 0.5)
+					var ext := Vector2(dims.x, ART_DEPTH) if along_x else Vector2(ART_DEPTH, dims.x)
+					var r := Rect2(face + out * (ART_DEPTH * 0.5) - ext * 0.5, ext)
+					if not _art_fits(c, r, face + out * 0.25):
+						continue
+					var yaw := atan2(out.x, out.y)
+					var local := Transform3D(Basis(Vector3.UP, yaw) * Basis.from_scale(Vector3(dims.x, dims.y, 1.0)),
+						Vector3(face.x, c.floor_y + ART_CENTER_Y, face.y))
+					# Landscapes use the first half of the atlas, upright posters the second
+					@warning_ignore("integer_division")
+					var tile := (h / 3) % 4 + (0 if dims.x > dims.y else 4)
+					var tint: Color = TINTS["WallArt"][(h + n) % (TINTS["WallArt"] as Array).size()]
+					_emit(c.interior, "WallArt", c.interior.frame * local, tint, (float(tile) + 0.5) / float(ART_TILES))
+					c.interior.footprints.append({"part": "WallArt", "rect": r, "y": c.floor_y, "y0": ART_CENTER_Y - dims.y * 0.5})
+					n += 1
+					break
+
+
+func _art_fits(c: Ctx, r: Rect2, room_pt: Vector2) -> bool:
+	var test := r.grow(-0.002)
+	if not c.fit.encloses(r):
+		return false
+	for b in c.blocked:
+		if b.intersects(test):
+			return false
+	for b in c.tall:
+		if b.grow(0.03).intersects(test):
+			return false
+	for room in c.room_rects:
+		if (room["rect"] as Rect2).has_point(room_pt):
+			var nm := str(room["name"]).to_lower()
+			for want in ART_ROOMS:
+				if nm.contains(want):
+					return true
+			return false
+	return false
+
+
+func _hang_curtains(world_root: Node) -> void:
+	## One curtain pair per real window of the walk-in buildings, read from the glass panes of buildings_inner_v4.glb.
+	if world_root == null or interiors.is_empty():
+		return
+	var cells: Dictionary = {}
+	for i in range(interiors.size()):
+		var o := interiors[i].frame.origin
+		var reach := interiors[i].radius + 0.5
+		for cx in range(floori((o.x - reach) / 16.0), floori((o.x + reach) / 16.0) + 1):
+			for cz in range(floori((o.z - reach) / 16.0), floori((o.z + reach) / 16.0) + 1):
+				var cell := Vector2i(cx, cz)
+				if not cells.has(cell):
+					cells[cell] = PackedInt32Array()
+				var ids: PackedInt32Array = cells[cell]
+				ids.append(i)
+				cells[cell] = ids
+	var seen: Dictionary = {}
+	for node in world_root.find_children("*InnerGlass*", "MeshInstance3D", true, false):
+		var mi := node as MeshInstance3D
+		if mi.mesh == null:
+			continue
+		var xf: Transform3D = mi.global_transform if mi.is_inside_tree() else mi.transform
+		for s in range(mi.mesh.get_surface_count()):
+			var arr := mi.mesh.surface_get_arrays(s)
+			var v: PackedVector3Array = arr[Mesh.ARRAY_VERTEX]
+			var idx: PackedInt32Array = arr[Mesh.ARRAY_INDEX] if arr[Mesh.ARRAY_INDEX] != null else PackedInt32Array(range(v.size()))
+			for t in range(0, idx.size() - 2, 3):
+				# A pane is split along its diagonal, so either triangle spans the whole window
+				var a := v[idx[t]]
+				var b := v[idx[t + 1]]
+				var d := v[idx[t + 2]]
+				var lo := a.min(b).min(d)
+				var hi := a.max(b).max(d)
+				var mid := xf * ((lo + hi) * 0.5)
+				var cell := Vector2i(floori(mid.x / 16.0), floori(mid.z / 16.0))
+				if not cells.has(cell):
+					continue
+				var key := Vector3i((mid * 20.0).round())
+				if seen.has(key):
+					continue
+				seen[key] = true
+				# Ends of the pane in plan: the two corners furthest apart
+				var p := xf * a
+				var q := xf * b
+				var w := xf * d
+				if Vector2(p.x - q.x, p.z - q.z).length_squared() < Vector2(p.x - w.x, p.z - w.z).length_squared():
+					q = w
+				for i in cells[cell]:
+					if _curtain_window(interiors[i], p, q, mid, hi.y - lo.y, cells[cell]):
+						break
+
+
+func _curtain_window(it: Interior, p: Vector3, q: Vector3, mid: Vector3, height: float, nearby: PackedInt32Array) -> bool:
+	var inv := it.frame.affine_inverse()
+	var c3 := inv * mid
+	var c := Vector2(c3.x, c3.z)
+	# Own panes sit 0.12 inside the outer wall face; anything further out belongs to the house next door
+	if absf(c.x) > it.size.x * 0.5 - 0.02 or absf(c.y) > it.size.y * 0.5 - 0.02:
+		return false
+	var a3 := inv * p
+	var b3 := inv * q
+	var run := Vector2(b3.x - a3.x, b3.z - a3.z)
+	var half := run.length() * 0.5
+	if half < 0.25 or height < 0.6:
+		return false
+	# Only windows that look straight into the furnished rectangle: there the inward side is certain
+	for skip in CURTAIN_SKIP:
+		if Vector2(mid.x, mid.z).distance_to(skip) < 0.4:
+			return false
+	var along_x := absf(run.x) > absf(run.y)
+	if minf(absf(run.x), absf(run.y)) > 0.08 * run.length():
+		return false
+	var inward := Vector2(0.0, signf(it.walk.get_center().y - c.y)) if along_x else Vector2(signf(it.walk.get_center().x - c.x), 0.0)
+	var gap := 0.0
+	if along_x:
+		gap = (it.walk.position.y - c.y) if inward.y > 0.0 else (c.y - it.walk.end.y)
+		if c.x < it.walk.position.x or c.x > it.walk.end.x:
+			return false
+	else:
+		gap = (it.walk.position.x - c.x) if inward.x > 0.0 else (c.x - it.walk.end.x)
+		if c.y < it.walk.position.y or c.y > it.walk.end.y:
+			return false
+	if gap > 0.9 or gap < -0.08:                                  # negative: the wall steps in here, so its ends may be hidden
+		return false
+	var level := -1
+	for i in range(it.floor_ys.size()):
+		if mid.y > it.floor_ys[i]:
+			level = i
+	if level < 0:
+		return false
+	var bottom := maxf(mid.y - height * 0.5 - 0.14, it.floor_ys[level] + 0.10)
+	var top := mid.y + height * 0.5 + 0.10
+	var wall := c + inward * WINDOW_WALL_INSET
+	var ext := Vector2(half * CURTAIN_HALF_SPAN, CURTAIN_DEPTH * 0.5) if along_x else Vector2(CURTAIN_DEPTH * 0.5, half * CURTAIN_HALF_SPAN)
+	var r := Rect2(wall + inward * (CURTAIN_DEPTH * 0.5) - ext, ext * 2.0)
+	if level == 0:
+		for d in it.doors_local:
+			if r.intersects(Rect2(d - Vector2.ONE * FRONT_DOOR_HALF_WIDTH, Vector2.ONE * FRONT_DOOR_HALF_WIDTH * 2.0)):
+				return false
+		for foy in it.foyer_zones:
+			if r.intersects(foy):
+				return false
+	for st in it.stairs_info:
+		if absi(int(st["level"]) - 1 - level) <= 1 and r.intersects((st["well"] as Rect2).grow(0.02)):
+			return false
+	for f in it.footprints:
+		if f["part"] == "DrywallWalls" and absf(float(f["y"]) - it.floor_ys[level]) < 0.1 and float(f["y0"]) > -0.1 and r.intersects(f["rect"]):
+			return false
+	# Follow the pane itself: footprints are not perfectly square to their bounding box
+	var face := Vector2(-run.y, run.x).normalized()
+	if face.dot(inward) < 0.0:
+		face = -face
+	wall = c + face * WINDOW_WALL_INSET
+	# Some footprints overlap the house next door, whose wall then stands in front of this window
+	for i in nearby:
+		var other := interiors[i]
+		if other == it:
+			continue
+		var to_other := other.frame.affine_inverse() * it.frame
+		for e: float in [-1.0, 0.0, 1.0]:
+			var edge := c + run * 0.5 * CURTAIN_HALF_SPAN * e + face * 0.55
+			var o := to_other * Vector3(edge.x, 0.0, edge.y)
+			if absf(o.x) < other.size.x * 0.5 + 0.05 and absf(o.z) < other.size.y * 0.5 + 0.05:
+				return false
+	var yaw := atan2(face.x, face.y)
+	var local := Transform3D(Basis(Vector3.UP, yaw) * Basis.from_scale(Vector3(half, top - bottom, 1.0)), Vector3(wall.x, bottom, wall.y))
+	_emit(it, "Curtains", it.frame * local, _tint("Curtains", it.seed_id, 0))
+	it.footprints.append({"part": "Curtains", "rect": r, "y": it.floor_ys[level], "y0": bottom - it.floor_ys[level]})
+	return true
 
 
 func _place_item(c: Ctx, inner: Rect2, item: Dictionary) -> bool:
@@ -1000,10 +1267,41 @@ func _commit(c: Ctx, key: String, pos: Vector2, yaw: float, id: String) -> void:
 	var lift := 0.006 if key == "rug_small" else 0.0
 	var local := Transform3D(Basis(Vector3.UP, yaw) * Basis.from_scale(sc), Vector3(pos.x, c.floor_y + lift, pos.y))
 	for part in PARTS[key]:
+		if part in OPTIONAL_PARTS or (key == "nightstand" and part == "LampShades"):
+			continue
 		_emit(c.interior, part, c.interior.frame * local, _tint(part, c.interior.seed_id, c.interior.rooms.size()))
-	c.interior.footprints.append({"part": key, "rect": _footprint_rect(pos, yaw, fp), "y": c.floor_y})
+	_dress_piece(c, key, local)
+	var rect := _footprint_rect(pos, yaw, fp)
+	c.interior.footprints.append({"part": key, "rect": rect, "y": c.floor_y})
+	c.room_items.append({"key": key, "pos": pos, "yaw": yaw, "rect": rect})
+	if key in TALL_PIECES:
+		c.tall.append(rect)
 	if key == "floor_lamp":
 		c.interior.lamps.append(c.interior.frame * Vector3(pos.x, c.floor_y + 1.45, pos.y))
+
+
+func _dress_piece(c: Ctx, key: String, local: Transform3D) -> void:
+	## Small things that live on a piece of furniture. They share its origin, so they disappear with it when it is smashed.
+	var it := c.interior
+	match key:
+		"counter":
+			if c.counters < COUNTER_TOPS.size():
+				var part := COUNTER_TOPS[(c.counters + it.seed_id) % COUNTER_TOPS.size()]
+				_emit(it, part, it.frame * local, _tint(part, it.seed_id, 0))
+			c.counters += 1
+		"stove":
+			if it.seed_id % 4 != 0:
+				_emit(it, "StoveKettles", it.frame * local, _tint("StoveKettles", it.seed_id, 0))
+		"tv_console":
+			# Alpha carries the channel. A few sets are switched off (below 0.1)
+			var ch := fposmod(float(it.seed_id) * 0.137 + float(it.rooms.size()) * 0.31, 1.0)
+			_emit(it, "TVScreens", it.frame * local, Color.WHITE, 0.05 if it.seed_id % 6 == 0 else 0.15 + 0.8 * ch)
+		"nightstand":
+			_emit(it, "TableLamps", it.frame * local, _tint("TableLamps", it.seed_id, 0))
+			# The floor-lamp shade, scaled down: no extra archetype, same night glow
+			var shade := local * Transform3D(Basis.from_scale(Vector3.ONE * BEDSIDE_SHADE_SCALE),
+				Vector3(BEDSIDE_OFFSET.x, NIGHTSTAND_TOP + 0.17 - 1.32 * BEDSIDE_SHADE_SCALE, BEDSIDE_OFFSET.y))
+			_emit(it, "LampShades", it.frame * shade, Color.WHITE)
 
 
 func _tint(part: String, seed_id: int, room_index: int) -> Color:
@@ -1030,7 +1328,7 @@ func _add_solid(c: Ctx, r: Rect2, y0: float, y1: float, layer: int) -> void:
 	c.interior.solids.append({"xf": c.interior.frame * local, "size": Vector3(r.size.x, y1 - y0, r.size.y), "layer": layer})
 
 
-func _emit(it: Interior, part: String, xf: Transform3D, col: Color) -> void:
+func _emit(it: Interior, part: String, xf: Transform3D, col: Color, alpha: float = 1.0) -> void:
 	if not it.buffers.has(part):
 		it.buffers[part] = PackedFloat32Array()
 	var buf: PackedFloat32Array = it.buffers[part]
@@ -1040,7 +1338,7 @@ func _emit(it: Interior, part: String, xf: Transform3D, col: Color) -> void:
 		b.x.x, b.y.x, b.z.x, o.x,
 		b.x.y, b.y.y, b.z.y, o.y,
 		b.x.z, b.y.z, b.z.z, o.z,
-		col.r, col.g, col.b, 1.0,
+		col.r, col.g, col.b, alpha,
 	]))
 	it.buffers[part] = buf
 	var pad := AABB(o - Vector3(1.6, 0.5, 1.6), Vector3(3.2, 3.6, 3.2))
@@ -1100,7 +1398,7 @@ func _upload() -> void:
 	for part in _mmis:
 		var data := PackedFloat32Array()
 		for i in _active:
-			if interiors[i].buffers.has(part):
+			if interiors[i].buffers.has(part) and not _walls_taken(interiors[i], part):
 				data.append_array(interiors[i].buffers[part])
 		var mmi: MultiMeshInstance3D = _mmis[part]
 		var n := data.size() / FLOATS_PER_INSTANCE
@@ -1111,6 +1409,11 @@ func _upload() -> void:
 			mmi.multimesh.instance_count = n
 		mmi.multimesh.buffer = data
 		mmi.custom_aabb = bounds
+
+
+func _walls_taken(it: Interior, part: String) -> bool:
+	# DestructibleStructureManager empties the partition buffer while it draws its own, thicker and breakable walls
+	return it.has_partitions and part in WALL_HUNG_PARTS and (it.buffers["DrywallWalls"] as PackedFloat32Array).is_empty()
 
 
 func _spawn_solids(it: Interior) -> void:
@@ -1149,6 +1452,8 @@ func _update_night(force: bool) -> void:
 		return
 	_last_night = n
 	_shade_mat.emission_energy_multiplier = lerpf(0.0, 2.2, smoothstep(0.08, 0.75, n))
+	if _tv_mat != null:
+		_tv_mat.set_shader_parameter("glow", lerpf(0.30, 1.9, smoothstep(0.08, 0.75, n)))
 
 
 func _build_lamp_lights() -> void:
@@ -1426,6 +1731,13 @@ func _material(part: String) -> StandardMaterial3D:
 			m.roughness = 0.24
 		"Sofas", "Loveseats", "Armchairs", "Rugs", "Blankets", "Mattresses", "HoseRacks":
 			m.roughness = 0.95
+		"Curtains":
+			m.roughness = 0.97
+			m.backlight_enabled = true
+			m.backlight = Color(0.22, 0.20, 0.17)
+		"Microwaves", "KettleToasters", "StoveKettles", "CoffeeMakers", "TableLamps":
+			m.metallic = 0.10
+			m.roughness = 0.32
 		"LampShades":
 			m.emission_enabled = true
 			m.emission = Color(1.0, 0.74, 0.44)
@@ -1433,7 +1745,239 @@ func _material(part: String) -> StandardMaterial3D:
 			_shade_mat = m
 		"DiningTables", "CafeTables", "Desks", "Dressers", "VintageDesks", "CoffeeTables", "StairSteps":
 			m.roughness = 0.48
+	if part == "Rugs":
+		m.albedo_texture = _weave_texture()
+		m.uv1_triplanar = true
+		m.uv1_scale = Vector3.ONE * 9.0
 	return m
+
+
+func _weave_texture() -> ImageTexture:
+	## Tileable over-under yarn pattern, close to white so the rug colours stay as they are.
+	var n := 32
+	var img := Image.create_empty(n, n, true, Image.FORMAT_RGB8)
+	for y in range(n):
+		for x in range(n):
+			@warning_ignore("integer_division")
+			var over := (x / 4 + y / 4) % 2 == 0
+			var t := float(y % 4 if over else x % 4) / 3.0
+			var l := 0.74 + 0.26 * sin(PI * (0.15 + 0.7 * t)) - (0.07 if over else 0.0)
+			img.set_pixel(x, y, Color(l, l, l))
+	img.generate_mipmaps()
+	return ImageTexture.create_from_image(img)
+
+
+const FADE_GLSL := """
+void dither_fade(vec2 frag, float dist) {
+	float keep = 1.0 - smoothstep(fade_start, fade_end, dist);
+	if (keep < 0.999 && fract(52.9829189 * fract(dot(frag, vec2(0.06711056, 0.00583715)))) >= keep) {
+		discard;
+	}
+}
+"""
+
+const ART_SHADER := """
+shader_type spatial;
+uniform sampler2D atlas : source_color, filter_linear_mipmap, repeat_disable;
+uniform float fade_start = 58.0;
+uniform float fade_end = 68.0;
+varying vec2 lp;
+varying vec2 dims;
+varying float front;
+varying flat float tile;
+%s
+void vertex() {
+	lp = VERTEX.xy;
+	dims = vec2(length(MODEL_MATRIX[0].xyz), length(MODEL_MATRIX[1].xyz));
+	front = step(0.5, NORMAL.z);
+	tile = floor(COLOR.a * 8.0);
+}
+void fragment() {
+	dither_fade(FRAGCOORD.xy, length(VERTEX));
+	vec2 e = (0.5 - abs(lp)) * dims;
+	float d = min(e.x, e.y);
+	float mat_w = mod(tile, 3.0) < 0.5 ? 0.0 : 0.055;
+	vec3 col = pow(COLOR.rgb, vec3(2.2)) * (0.80 + 0.35 * smoothstep(0.0, 0.012, d));
+	ROUGHNESS = 0.42;
+	if (front > 0.5 && d > 0.026) {
+		ROUGHNESS = 0.55;
+		col = vec3(0.80, 0.78, 0.72) * (0.72 + 0.28 * smoothstep(0.026, 0.034, d));
+		if (d > 0.026 + mat_w) {
+			vec2 uv = lp * dims / (dims - 2.0 * (0.026 + mat_w)) + 0.5;
+			uv = clamp(vec2(uv.x, 1.0 - uv.y), 0.012, 0.988);
+			col = texture(atlas, (uv + vec2(mod(tile, 4.0), floor(tile / 4.0))) / vec2(4.0, 2.0)).rgb;
+			ROUGHNESS = 0.24;
+		}
+	}
+	ALBEDO = col;
+	SPECULAR = 0.4;
+}
+"""
+
+const TV_SHADER := """
+shader_type spatial;
+render_mode unshaded;
+uniform float glow = 0.3;
+uniform float fade_start = 58.0;
+uniform float fade_end = 68.0;
+varying vec2 uv_tv;
+varying flat float channel;
+%s
+float hash(float n) { return fract(sin(n * 91.345) * 47453.5453); }
+void vertex() {
+	uv_tv = vec2(VERTEX.x / 1.22 + 0.5, (VERTEX.y - 0.54) / 0.69);
+	channel = COLOR.a;
+}
+void fragment() {
+	dither_fade(FRAGCOORD.xy, length(VERTEX));
+	if (channel < 0.1) {
+		ALBEDO = vec3(0.006, 0.007, 0.009);
+	} else {
+		// Hard cuts every few seconds, slow pans inside each shot: reads as a broadcast through a window
+		float t = TIME * (0.16 + 0.10 * channel) + channel * 61.0;
+		float shot = floor(t);
+		float f = fract(t);
+		float a = hash(shot + channel * 17.0);
+		float b = hash(shot * 1.7 + 3.1);
+		vec3 sky = mix(vec3(0.10, 0.22, 0.46), vec3(0.62, 0.40, 0.24), a);
+		vec3 ground = mix(vec3(0.05, 0.16, 0.07), vec3(0.16, 0.10, 0.14), b);
+		float horizon = 0.34 + 0.24 * b + 0.03 * sin(uv_tv.x * 9.0 + f * 2.0 + a * 6.0);
+		vec3 col = mix(ground, sky * (0.55 + 0.6 * uv_tv.y), smoothstep(horizon - 0.02, horizon + 0.02, uv_tv.y));
+		vec2 who = uv_tv - vec2(0.30 + 0.40 * a + 0.10 * (f - 0.5), 0.40);
+		float person = smoothstep(0.02, 0.0, length(who * vec2(1.5, 1.0) - vec2(0.0, 0.20)) - 0.10)
+			+ smoothstep(0.02, 0.0, length(who * vec2(1.0, 0.8) + vec2(0.0, 0.16)) - 0.20);
+		col = mix(col, mix(vec3(0.60, 0.42, 0.32), vec3(0.16, 0.20, 0.36), step(who.y, 0.10)), clamp(person, 0.0, 1.0) * step(0.35, b));
+		if (channel > 0.5 && uv_tv.y < 0.16 && uv_tv.y > 0.06 && uv_tv.x > 0.05 && uv_tv.x < 0.72) {
+			col = mix(vec3(0.60, 0.05, 0.05), vec3(0.85), step(0.55, hash(floor(uv_tv.x * 44.0) + shot)) * step(abs(uv_tv.y - 0.11), 0.018));
+		}
+		float flick = 0.94 + 0.06 * sin(TIME * 9.0 + channel * 40.0) * hash(floor(TIME * 12.0) + channel);
+		vec2 edge = smoothstep(vec2(0.0), vec2(0.02), uv_tv) * smoothstep(vec2(0.0), vec2(0.02), 1.0 - uv_tv);
+		ALBEDO = col * glow * flick * edge.x * edge.y;
+	}
+}
+"""
+
+
+func _decor_material(part: String) -> Material:
+	if part != "WallArt" and part != "TVScreens":
+		return _material(part)
+	var sh := Shader.new()
+	sh.code = (ART_SHADER if part == "WallArt" else TV_SHADER) % FADE_GLSL
+	var m := ShaderMaterial.new()
+	m.resource_name = "Int_" + part
+	m.shader = sh
+	m.set_shader_parameter("fade_start", FADE_START)
+	m.set_shader_parameter("fade_end", CULL_DISTANCE)
+	if part == "WallArt":
+		m.set_shader_parameter("atlas", _art_atlas())
+	else:
+		_tv_mat = m
+	return m
+
+
+func _art_atlas() -> ImageTexture:
+	## 4 x 2 tiles. Top row: wide Oregon landscapes. Bottom row: upright posters.
+	var n := 80
+	var img := Image.create_empty(n * 4, n * 2, true, Image.FORMAT_RGB8)
+	for tile in range(ART_TILES):
+		@warning_ignore("integer_division")
+		var oy := tile / 4 * n
+		var ox := tile % 4 * n
+		for y in range(n):
+			for x in range(n):
+				img.set_pixel(ox + x, oy + y, _art_pixel(tile, (float(x) + 0.5) / float(n), (float(y) + 0.5) / float(n)))
+	img.generate_mipmaps()
+	return ImageTexture.create_from_image(img)
+
+
+func _firs(u: float, count: float, seed_v: float) -> float:
+	# Height of a saw-toothed conifer skyline at u, 0..1
+	var i := floorf(u * count)
+	var f := absf(fposmod(u * count, 1.0) - 0.5) * 2.0
+	return (0.55 + 0.45 * absf(sin(i * 12.99 + seed_v))) * (1.0 - f)
+
+
+func _art_pixel(tile: int, u: float, v: float) -> Color:
+	var up := 1.0 - v
+	match tile:
+		0:  # Mount Hood at dusk
+			var col := Color(0.98, 0.72, 0.46).lerp(Color(0.34, 0.42, 0.66), smoothstep(0.35, 1.0, up))
+			var peak := 0.80 - absf(u - 0.56) * 1.15 + 0.03 * sin(u * 46.0)
+			if up < peak:
+				col = Color(0.95, 0.90, 0.92) if up > 0.52 + 0.05 * sin(u * 38.0) else Color(0.38, 0.40, 0.56)
+				if u > 0.56:
+					col = col.darkened(0.18)
+			if up < 0.24 + 0.12 * _firs(u, 22.0, 1.0):
+				col = Color(0.08, 0.16, 0.16)
+			return col
+		1:  # Haystack Rock
+			var col := Color(0.90, 0.84, 0.72).lerp(Color(0.48, 0.66, 0.74), smoothstep(0.4, 1.0, up))
+			if up < 0.42:
+				col = Color(0.28, 0.48, 0.54).lerp(Color(0.80, 0.84, 0.80), 0.5 + 0.5 * sin(up * 130.0 + sin(u * 14.0) * 2.0) - 0.35)
+			if up > 0.36 and up < 0.36 + 0.44 * exp(-pow((u - 0.38) / 0.15, 4.0)) + 0.16 * exp(-pow((u - 0.66) / 0.04, 2.0)):
+				col = Color(0.20, 0.20, 0.22)
+			if up < 0.16 + 0.03 * sin(u * 5.0):
+				col = Color(0.78, 0.68, 0.52)
+			return col
+		2:  # Coast Range in the mist
+			var col := Color(0.88, 0.90, 0.88)
+			for k in range(5):
+				var fk := float(k)
+				if up < 0.80 - 0.16 * fk + 0.06 * sin(u * (5.0 + 2.0 * fk) + fk * 2.1) + 0.05 * _firs(u, 16.0 + 5.0 * fk, fk):
+					col = Color(0.74, 0.80, 0.80).lerp(Color(0.07, 0.17, 0.15), fk / 4.0)
+			return col
+		3:  # St. Johns Bridge
+			var col := Color(0.96, 0.80, 0.58).lerp(Color(0.52, 0.62, 0.72), up)
+			if up < 0.24:
+				col = Color(0.34, 0.46, 0.54).lightened(0.12 * absf(sin(up * 90.0)))
+			if up < 0.30 + 0.08 * _firs(u, 26.0, 4.0) and (u < 0.16 or u > 0.84):
+				col = Color(0.14, 0.24, 0.20)
+			var green := Color(0.22, 0.42, 0.36)
+			var x := absf(u - 0.5)
+			var cable := 0.46 + 3.6 * x * x if x < 0.27 else 0.72 - 0.95 * (x - 0.27)
+			if absf(up - 0.42) < 0.014 or absf(up - cable) < 0.011:
+				col = green
+			if up > 0.42 and up < cable and fposmod(u * 30.0, 1.0) < 0.16:
+				col = green
+			if absf(x - 0.27) < 0.022 and up > 0.14 and up < 0.80 - absf(x - 0.27) * 2.0:
+				col = green.darkened(0.2)
+			return col
+		4:  # Mid-century abstract
+			var col := Color(0.93, 0.88, 0.78)
+			if Vector2(u - 0.36, v - 0.34).length() < 0.22:
+				col = Color(0.84, 0.40, 0.22)
+			if Vector2(u - 0.62, v - 0.56).length() < 0.25:
+				col = Color(0.18, 0.38, 0.42) if col.g > 0.6 else Color(0.34, 0.18, 0.16)
+			if absf(Vector2(u - 0.5, v - 0.98).length() - 0.34) < 0.04:
+				col = Color(0.88, 0.68, 0.28)
+			return col
+		5:  # Portland rose
+			var d := Vector2(u - 0.5, v - 0.40)
+			var r := d.length()
+			var col := Color(0.95, 0.92, 0.84)
+			if absf(u - 0.5 - 0.03 * sin(v * 9.0)) < 0.014 and v > 0.5 and v < 0.92:
+				col = Color(0.20, 0.38, 0.22)
+			if Vector2((u - 0.62) * 0.7, (v - 0.74) * 1.5).length() < 0.07:
+				col = Color(0.24, 0.44, 0.26)
+			if r < 0.25 + 0.02 * sin(d.angle() * 7.0):
+				col = Color(0.72, 0.10, 0.16).lightened(0.22 * (0.5 + 0.5 * sin(r * 88.0 + d.angle() * 2.0)))
+			return col
+		6:  # Topographic trail map
+			var h := sin(u * 6.0 + 1.0) * cos(v * 5.0) + 0.6 * sin(u * 11.0 - v * 7.0)
+			var col := Color(0.88, 0.90, 0.80).lerp(Color(0.58, 0.72, 0.54), clampf(h * 0.5 + 0.5, 0.0, 1.0))
+			if fposmod(h * 5.0, 1.0) < 0.16:
+				col = Color(0.50, 0.40, 0.28)
+			if absf(v - 0.5 - 0.16 * sin(u * 5.0)) < 0.014:
+				col = Color(0.24, 0.50, 0.70)
+			return col
+		_:  # Douglas fir against the moon
+			var col := Color(0.10, 0.16, 0.26).lerp(Color(0.24, 0.34, 0.44), v)
+			if Vector2(u - 0.5, v - 0.36).length() < 0.24:
+				col = Color(0.95, 0.90, 0.74)
+			var width := 0.05 + 0.26 * fposmod((v - 0.14) * 6.0, 1.0) * clampf((v - 0.05) * 1.2, 0.0, 1.0)
+			if (v > 0.14 and v < 0.84 and absf(u - 0.5) < width) or (v >= 0.84 and v < 0.92 and absf(u - 0.5) < 0.025) or v >= 0.92:
+				col = Color(0.04, 0.10, 0.09)
+			return col
 
 
 func _texture(path: String) -> Texture2D:
@@ -1486,11 +2030,15 @@ func _make_mesh(part: String) -> ArrayMesh:
 			g.box(-0.22, 0.45, 0.04, 0.26, 0.05, 0.19, Color(0.36, 0.55, 0.66))
 			g.cylinder(0.26, 0.425, -0.02, 0.05, 0.10, 10, Color(1.0, 0.98, 0.94))
 		"Rugs":
-			g.box(0, 0.006, 0, 2.60, 0.012, 1.80, white)
-			g.box(0, 0.0075, 0, 2.40, 0.012, 1.60, Color(1.0, 0.96, 0.88))
-			g.box(0, 0.009, 0, 2.22, 0.012, 1.42, white.darkened(0.22))
+			# Woven field with borders, top face 0.015 above the floor, and knotted fringe on both short ends
+			g.box(0, 0.005, 0, 2.50, 0.010, 1.80, white)
+			g.box(0, 0.006, 0, 2.36, 0.011, 1.66, Color(1.0, 0.96, 0.88))
+			g.box(0, 0.007, 0, 2.20, 0.012, 1.50, white.darkened(0.22))
 			for i in range(5):
-				g.box(-0.84 + 0.42 * float(i), 0.0105, 0, 0.16, 0.012, 1.10, white.darkened(0.02 if i % 2 == 0 else 0.42))
+				g.box(-0.84 + 0.42 * float(i), 0.0085, 0, 0.16, 0.013, 1.10, white.darkened(0.02 if i % 2 == 0 else 0.42))
+			for s in [-1.0, 1.0]:
+				for i in range(16):
+					g.box(s * 1.272, 0.003, -0.84 + 0.112 * float(i), 0.05, 0.006, 0.035, Color(1.0, 0.95, 0.84))
 		"TVs":
 			g.box(0, 0.27, 0, 1.50, 0.38, 0.42, wood)
 			g.box(-0.37, 0.27, 0.215, 0.70, 0.30, 0.012, wood.lightened(0.10))
@@ -1520,6 +2068,12 @@ func _make_mesh(part: String) -> ArrayMesh:
 				if part == "Bookshelves":
 					for k in range(11):
 						if (k * 5 + sh * 3) % 7 == 0:
+							# Gaps between the books hold a pot, a stack or a small framed photo
+							var gx := -0.40 + 0.08 * float(k)
+							match (k + sh) % 3:
+								0: g.cylinder(gx, sy + 0.015, 0.03, 0.026, 0.09, 8, Color(0.80, 0.52, 0.36), 0.034)
+								1: g.box(gx, sy + 0.05, 0.04, 0.066, 0.07, 0.17, Color(0.30, 0.42, 0.46))
+								_: g.box(gx, sy + 0.085, 0.05, 0.068, 0.14, 0.014, Color(0.90, 0.88, 0.80))
 							continue
 						var bh := 0.20 + 0.02 * float((k * 3 + sh) % 5)
 						g.box(-0.40 + 0.08 * float(k), sy + 0.015 + bh * 0.5, 0.0, 0.062, bh, 0.20, spines[(k + sh * 2) % spines.size()])
@@ -1717,9 +2271,70 @@ func _make_mesh(part: String) -> ArrayMesh:
 				g.box(hx, 1.16, -0.06, 0.10, 1.66, 0.025, hc.darkened(0.12))
 				g.box(hx, 2.01, 0, 0.10, 0.025, 0.145, hc)
 				g.cylinder(hx, 0.28, 0.06, 0.045, 0.10, 8, Color(0.82, 0.62, 0.22))
+		"WallArt":
+			g.box(0, 0, ART_DEPTH * 0.5, 1, 1, ART_DEPTH, white)
+		"Curtains":
+			# Unit window: glass spans x -1..1, scaled by its half-width. Pleated panels hang beside the glass on a rod
+			for s in [-1.0, 1.0]:
+				for k in range(7):
+					var fold := 0.0 if k % 2 == 0 else 0.022
+					g.box(s * (0.74 + 0.072 * float(k)), 0.485, 0.040 + fold, 0.074, 0.97, 0.030, white if k % 2 == 1 else white.darkened(0.16))
+				g.box(s * 1.235, 0.978, 0.052, 0.05, 0.030, 0.045, wood.darkened(0.3))
+				g.box(s * 1.19, 0.978, 0.022, 0.03, 0.024, 0.044, dark)
+			g.box(0, 0.978, 0.052, 2.42, 0.014, 0.020, wood.darkened(0.3))
+		"CoffeeMakers":
+			# Counter top is at 0.90; wall cabinets start at 1.44
+			g.box(0, 0.915, -0.09, 0.20, 0.03, 0.27, dark)
+			g.box(0, 1.06, -0.18, 0.20, 0.27, 0.09, Color(0.24, 0.24, 0.26))
+			g.box(0, 1.20, -0.09, 0.20, 0.08, 0.27, Color(0.30, 0.30, 0.32))
+			g.box(0, 1.20, 0.047, 0.09, 0.03, 0.004, Color(0.30, 0.62, 0.54))
+			g.cylinder(0, 0.93, -0.06, 0.068, 0.10, 12, Color(0.13, 0.07, 0.04), 0.060)
+			g.cylinder(0, 1.03, -0.06, 0.060, 0.04, 12, Color(0.70, 0.74, 0.76), 0.046)
+			g.box(0, 1.00, 0.028, 0.018, 0.10, 0.03, dark)
+			for s in [-1.0, 1.0]:
+				g.cylinder(s * 0.19, 0.90, 0.06 - 0.04 * s, 0.038, 0.09, 10, Color(0.94, 0.90, 0.82) if s > 0.0 else Color(0.36, 0.50, 0.56))
+		"Microwaves":
+			g.box(0, 1.045, -0.10, 0.50, 0.28, 0.34, Color(0.80, 0.81, 0.83))
+			g.box(-0.055, 1.045, 0.073, 0.36, 0.24, 0.008, dark)
+			g.box(-0.055, 1.045, 0.078, 0.27, 0.16, 0.003, Color(0.05, 0.05, 0.06))
+			g.box(0.185, 1.045, 0.073, 0.10, 0.24, 0.006, Color(0.16, 0.16, 0.17))
+			g.box(0.185, 1.13, 0.077, 0.075, 0.032, 0.003, Color(0.24, 0.80, 0.62))
+			g.box(0.118, 1.045, 0.088, 0.014, 0.20, 0.016, steel)
+			for s in [-1.0, 1.0]:
+				g.box(s * 0.20, 0.9025, -0.10, 0.04, 0.005, 0.28, dark)
+		"KettleToasters":
+			# Two-slot toaster beside an electric kettle
+			g.box(0.13, 1.00, -0.10, 0.27, 0.18, 0.16, steel)
+			g.box(0.13, 0.907, -0.10, 0.25, 0.014, 0.14, dark)
+			for z in [-0.13, -0.07]:
+				g.box(0.13, 1.091, z, 0.20, 0.003, 0.026, dark)
+			g.box(0.272, 1.03, -0.10, 0.014, 0.02, 0.04, dark)
+			g.cylinder(-0.15, 0.90, -0.09, 0.080, 0.02, 14, dark)
+			g.cylinder(-0.15, 0.92, -0.09, 0.076, 0.19, 14, white.darkened(0.08), 0.056)
+			g.cylinder(-0.15, 1.11, -0.09, 0.050, 0.018, 12, dark, 0.030)
+			g.box(-0.245, 1.03, -0.09, 0.020, 0.15, 0.026, dark)
+			g.box(-0.228, 1.10, -0.09, 0.05, 0.018, 0.026, dark)
+			g.box(-0.085, 1.085, -0.09, 0.045, 0.022, 0.030, white.darkened(0.15))
+		"StoveKettles":
+			# Seated on the rear-left burner (top at 0.917)
+			g.cylinder(-0.18, 0.917, -0.16, 0.092, 0.07, 16, white, 0.088)
+			g.cylinder(-0.18, 0.987, -0.16, 0.088, 0.045, 16, white, 0.034)
+			g.cylinder(-0.18, 1.032, -0.16, 0.014, 0.022, 8, dark)
+			g.box(-0.085, 0.995, -0.16, 0.07, 0.022, 0.024, white.darkened(0.1))
+			for s in [-1.0, 1.0]:
+				g.box(-0.18 + s * 0.064, 1.055, -0.16, 0.010, 0.10, 0.016, dark)
+			g.box(-0.18, 1.108, -0.16, 0.138, 0.016, 0.022, dark)
+		"TVScreens":
+			# 4 mm in front of the dark glass of the "TVs" mesh
+			g.box(0, 0.885, -0.021, 1.22, 0.69, 0.004, white)
+		"TableLamps":
+			g.cylinder(BEDSIDE_OFFSET.x, NIGHTSTAND_TOP, BEDSIDE_OFFSET.y, 0.050, 0.014, 14, wood.darkened(0.2))
+			g.cylinder(BEDSIDE_OFFSET.x, NIGHTSTAND_TOP + 0.014, BEDSIDE_OFFSET.y, 0.034, 0.06, 14, white, 0.060)
+			g.cylinder(BEDSIDE_OFFSET.x, NIGHTSTAND_TOP + 0.074, BEDSIDE_OFFSET.y, 0.060, 0.07, 14, white, 0.018)
+			g.cylinder(BEDSIDE_OFFSET.x, NIGHTSTAND_TOP + 0.144, BEDSIDE_OFFSET.y, 0.008, 0.14, 8, Color(0.72, 0.56, 0.28))
 		_:
 			return null
-	return g.commit(_material(part))
+	return g.commit(_decor_material(part))
 
 
 class Geo:

@@ -17,6 +17,8 @@ extends Node3D
 ##   3. Reusable Multi-Agency Emergency Vehicle Spawners (AMR Multnomah County Medic 309,
 ##      PPB Ford Explorer Interceptor & PF&R Chief C4 Command Rig w/ deployed tray) with
 ##      ground-snapped DEM alignment, Layer-3 Jolt colliders, flashing LED lightbars & headlights!
+##   4. V12 headlight beams & LED scene-light halos on every unit: one additive, unshaded mesh per vehicle
+##      (no lights, no shadows), brightening with dusk, night and rain and hidden outright in clear daylight.
 
 signal tray_toggled(is_open: bool, rig_id: String)
 signal scba_bottle_swapped(air_psi: float, rig_id: String)
@@ -69,6 +71,106 @@ const UNIT_STAGING := {
 }
 const SR_SFX := 22050
 
+# --- V12 headlight beams & scene-light halos ---
+const BEAM_STANDBY := 0.40        # Share of full output on a parked rig with its emergency lights off
+const BEAM_RAMP_PER_S := 0.9      # Output change per second, so dusk, rain and switches never pop
+const BEAM_RINGS := 7
+const BEAM_SEGS := 20
+const BEAM_TILT_DEG := 2.4        # Low-beam dip
+const BEAM_TOE_OUT_DEG := 1.6
+const BEAM_LED := Color(0.84, 0.92, 1.0)
+const BEAM_HALOGEN := Color(1.0, 0.88, 0.70)
+const SCENE_LED := Color(0.90, 0.95, 1.0)
+## Lens positions on each GLB (vehicle space, front = -Z). heads: right-hand lamp, mirrored to the left.
+## halos: [position, facing, radius_m], also mirrored.
+const BEAM_LAYOUT := {
+	"c4": {
+		"head": Vector3(0.712, 0.946, -2.87), "tint": BEAM_LED, "length": 10.0, "vis_end": C4_TRUCK_VIS_END,
+		"halos": [
+			[Vector3(0.868, 1.620, 2.945), Vector3.BACK, 0.42],       # Rear canopy scene LEDs
+			[Vector3(0.915, 1.765, 0.800), Vector3.RIGHT, 0.34],      # Side canopy scene LEDs
+		],
+	},
+	"amr": {
+		"head": Vector3(0.709, 0.948, -3.24), "tint": BEAM_HALOGEN, "length": 9.5, "vis_end": 240.0,
+		"halos": [
+			[Vector3(1.195, 2.556, 0.000), Vector3.RIGHT, 0.55],      # Side scene floods
+			[Vector3(1.195, 2.556, 2.080), Vector3.RIGHT, 0.55],
+			[Vector3(0.200, 2.585, 3.275), Vector3.BACK, 0.46],       # Rear load lights
+		],
+	},
+	"ppb": {
+		"head": Vector3(0.660, 0.880, -2.34), "tint": BEAM_LED, "length": 10.0, "vis_end": 240.0,
+		"halos": [],
+	},
+}
+
+## Beams and halos share one mesh and one draw call. UV2.x = 0 beam, 1 halo; UV2.y = halo radius in metres.
+const BEAM_SHADER_CODE := """
+shader_type spatial;
+render_mode blend_add, depth_draw_never, unshaded, cull_back, shadows_disabled, fog_disabled;
+
+uniform sampler2D depth_tex : hint_depth_texture, filter_nearest, repeat_disable;
+uniform float output_level = 0.0;       // 0 off .. about 1.4 on a wet night
+uniform float wetness : hint_range(0.0, 1.0) = 0.0;
+uniform float fade_start_m = 110.0;
+uniform float fade_end_m = 170.0;
+
+varying vec3 v_tint;
+varying float v_gain;
+varying vec3 v_local;
+
+void vertex() {
+	v_local = VERTEX;
+	float halo = UV2.x;
+	vec3 centre = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
+	vec3 to_cam = CAMERA_POSITION_WORLD - centre;
+	float cam_dist = max(length(to_cam), 0.001);
+	float reach = 1.0 - smoothstep(fade_start_m, fade_end_m, cam_dist);
+	v_tint = COLOR.rgb;
+	v_gain = output_level * reach;
+	if (halo > 0.5) {
+		// Camera-facing quad that dims as the lens turns away, lifted off the bodywork toward the viewer
+		vec3 facing = normalize(mat3(MODEL_MATRIX) * NORMAL);
+		v_gain *= smoothstep(-0.10, 0.55, dot(facing, to_cam / cam_dist));
+		vec2 corner = (UV * 2.0 - 1.0) * UV2.y * (1.0 + 0.25 * wetness);
+		vec3 world = centre + INV_VIEW_MATRIX[0].xyz * corner.x + INV_VIEW_MATRIX[1].xyz * corner.y
+				+ to_cam / cam_dist * min(0.10, cam_dist * 0.25);
+		VERTEX = (inverse(MODEL_MATRIX) * vec4(world, 1.0)).xyz;
+	}
+	if (v_gain < 0.002) {
+		VERTEX = vec3(0.0);             // Nothing to draw: collapse to zero area
+	}
+}
+
+void fragment() {
+	float raw = textureLod(depth_tex, SCREEN_UV, 0.0).r;
+#if CURRENT_RENDERER == RENDERER_COMPATIBILITY
+	vec3 ndc = vec3(SCREEN_UV, raw) * 2.0 - 1.0;
+#else
+	vec3 ndc = vec3(SCREEN_UV * 2.0 - 1.0, max(raw, 0.000001));
+#endif
+	vec4 sv = INV_PROJECTION_MATRIX * vec4(ndc, 1.0);
+	float gap = VERTEX.z - sv.z / sv.w;     // Metres of clear air behind this fragment
+
+	float glow;
+	if (UV2.x > 0.5) {
+		float r = length(UV * 2.0 - 1.0);
+		float rim = clamp(1.0 - r, 0.0, 1.0);
+		glow = (rim * rim * 0.30 + exp(-r * r * 26.0) * 0.85) * rim;
+		glow *= smoothstep(0.0, 0.10, gap);
+	} else {
+		float t = UV.y;
+		float ndv = clamp(abs(dot(normalize(NORMAL), VIEW)), 0.0001, 1.0);
+		float axial = smoothstep(0.0, 0.05, t) * pow(1.0 - t, 1.8) * exp(-t * 2.0);
+		float drift = sin(v_local.x * 3.1 + v_local.z * 1.7 + TIME * 1.3) * sin(v_local.y * 4.3 - TIME * 2.9);
+		glow = pow(ndv, 2.6) * axial * 0.20 * (1.0 + drift * mix(0.04, 0.26, wetness));
+		glow *= clamp(gap / 0.9, 0.0, 1.0) * smoothstep(0.5, 3.0, length(VERTEX));
+	}
+	ALBEDO = v_tint * glow * v_gain;
+}
+"""
+
 
 class CommandRigState:
 	var rig_id: String = "station9_c4"
@@ -88,10 +190,21 @@ class FlasherRig:
 	var active: bool = true
 
 
+class BeamRig:
+	var flasher: FlasherRig        # On / standby follows the unit's emergency lights
+	var mesh_node: MeshInstance3D
+	var mat: ShaderMaterial
+	var fill: OmniLight3D          # Existing headlight fill (responding units only)
+	var level: float = 0.0
+	var sent_level: float = -1.0
+	var sent_wet: float = -1.0
+
+
 # --- Public State ---
 var world_data: WorldData
 var engine9: Engine9Controller
 var audio_mgr: SimAudioManager
+var weather_ctrl: WeatherLightingController   # Optional override; otherwise Engine 9's controller is used
 var donning_ctrl: Node   # Optional TurnoutDonningController reference (untyped by class_name so it parses pre-rescan!)
 
 var station9_c4_root: Node3D
@@ -107,6 +220,9 @@ var _scene_c4_rigs: Array[CommandRigState] = []
 var _flashers: Array[FlasherRig] = []
 var _flash_t: float = 0.0
 var _responding_root: Node3D
+var _beams: Array[BeamRig] = []
+var _beam_shader: Shader
+var _beam_meshes: Dictionary = {}   # Unit kind -> shared ArrayMesh
 
 var _sfx_player: AudioStreamPlayer
 var _wav_tray_slide: AudioStreamWAV
@@ -140,6 +256,11 @@ func setup(wd: WorldData, engine9_ref: Engine9Controller = null, audio_ref: SimA
 
 func link_donning_controller(ctrl: Node) -> void:
 	donning_ctrl = ctrl
+
+
+func link_weather_controller(ctrl: WeatherLightingController) -> void:
+	## Optional: drive the beams and halos from a specific weather controller.
+	weather_ctrl = ctrl
 
 
 # =============================================================================
@@ -222,7 +343,7 @@ func _build_chief_c4_rig(rig_id: String, parent: Node3D, world_pos: Vector3, yaw
 	st.work_light = wl
 
 	# 5. Emergency Lightbar Flashers & Headlights
-	_attach_emergency_lights(root, "c4", Vector3(0.0, 2.24, -0.44), Vector3(0.0, 1.00, -3.05), strobes_active)
+	_attach_emergency_lights(root, "c4", Vector3(0.0, 2.24, -0.14), Vector3(0.0, 1.00, -3.05), strobes_active)
 	return st
 
 
@@ -431,6 +552,7 @@ func clear_responding_units() -> void:
 		if is_instance_valid(fl.light_a) and _station_c4 and fl.light_a.get_parent() == _station_c4.root:
 			kept.append(fl)
 	_flashers = kept
+	_beams = _beams.filter(func(bm: BeamRig) -> bool: return kept.has(bm.flasher))
 
 
 func despawn_scene_units() -> void:
@@ -484,6 +606,7 @@ func _process(delta: float) -> void:
 	var dt := clampf(delta, 0.0001, 0.05)
 	step_tray_animation(dt)
 	_update_emergency_flashers(dt)
+	_update_beams(dt)
 
 
 func step_tray_animation(delta: float) -> void:
@@ -515,6 +638,38 @@ func _update_emergency_flashers(delta: float) -> void:
 		var b_on := (cyc > 0.50 and cyc < 0.64) or (cyc > 0.72 and cyc < 0.86)
 		fl.light_a.light_energy = 5.5 if a_on else 0.15
 		fl.light_b.light_energy = 5.5 if b_on else 0.15
+
+
+## Darkness and rain as (beam output, wetness). Clear daylight is (0, 0).
+func _ambient_beam_drive() -> Vector2:
+	var wx := weather_ctrl
+	if wx == null and is_instance_valid(engine9):
+		wx = engine9.weather_ctrl
+	if not is_instance_valid(wx):
+		return Vector2.ZERO
+	var night := smoothstep(0.10, 0.62, wx.night_factor)
+	var rain := clampf(wx.rain_intensity, 0.0, 1.0)
+	return Vector2(clampf(night * (1.0 + 0.40 * rain) + (1.0 - night) * rain * 0.45, 0.0, 1.4), rain)
+
+
+func _update_beams(delta: float) -> void:
+	if _beams.is_empty():
+		return
+	var drive := _ambient_beam_drive()
+	for bm in _beams:
+		if not is_instance_valid(bm.mesh_node):
+			continue
+		var goal := drive.x * (1.0 if bm.flasher.active else BEAM_STANDBY)
+		bm.level = goal if bm.sent_level < 0.0 else move_toward(bm.level, goal, BEAM_RAMP_PER_S * delta)
+		if absf(bm.level - bm.sent_level) < 0.002 and absf(drive.y - bm.sent_wet) < 0.01:
+			continue
+		bm.sent_level = bm.level
+		bm.sent_wet = drive.y
+		bm.mesh_node.visible = bm.level > 0.01
+		bm.mat.set_shader_parameter("output_level", bm.level)
+		bm.mat.set_shader_parameter("wetness", drive.y)
+		if is_instance_valid(bm.fill):
+			bm.fill.light_energy = 2.6 * (1.0 + 0.40 * bm.level)
 
 
 # =============================================================================
@@ -557,8 +712,9 @@ func _attach_emergency_lights(root: Node3D, kind: String, bar_pos: Vector3, head
 	root.add_child(lb)
 
 	# Forward working headlights fill (only on active scene units so Station 9 stays crisp!)
+	var hl: OmniLight3D = null
 	if active:
-		var hl := OmniLight3D.new()
+		hl = OmniLight3D.new()
 		hl.name = "HeadlightFill"
 		hl.position = head_pos + Vector3(0.0, 0.0, -1.6)
 		hl.light_color = Color(1.0, 0.96, 0.88)
@@ -573,6 +729,89 @@ func _attach_emergency_lights(root: Node3D, kind: String, bar_pos: Vector3, head
 	fl.light_a = la
 	fl.light_b = lb
 	_flashers.append(fl)
+	_attach_beams(root, kind, fl, hl)
+
+
+func _attach_beams(root: Node3D, kind: String, fl: FlasherRig, fill: OmniLight3D) -> void:
+	if not BEAM_LAYOUT.has(kind):
+		return
+	if _beam_shader == null:
+		_beam_shader = Shader.new()
+		_beam_shader.code = BEAM_SHADER_CODE
+	if not _beam_meshes.has(kind):
+		_beam_meshes[kind] = _build_beam_mesh(BEAM_LAYOUT[kind])
+	var vis_end: float = BEAM_LAYOUT[kind]["vis_end"]
+
+	var bm := BeamRig.new()
+	bm.flasher = fl
+	bm.fill = fill
+	bm.mat = ShaderMaterial.new()
+	bm.mat.shader = _beam_shader
+	bm.mat.set_shader_parameter("output_level", 0.0)
+	bm.mat.set_shader_parameter("fade_start_m", vis_end * 0.60)
+	bm.mat.set_shader_parameter("fade_end_m", vis_end * 0.95)
+
+	var mi := MeshInstance3D.new()
+	mi.name = "Headlight_Beams_And_Halos"
+	mi.mesh = _beam_meshes[kind]
+	mi.material_override = bm.mat
+	mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	mi.gi_mode = GeometryInstance3D.GI_MODE_DISABLED
+	mi.extra_cull_margin = 0.8          # Halo quads are expanded in the vertex shader
+	mi.visibility_range_end = vis_end   # Same range as the vehicle itself on the C4
+	mi.visible = false
+	root.add_child(mi)
+	bm.mesh_node = mi
+	_beams.append(bm)
+
+
+func _build_beam_mesh(layout: Dictionary) -> ArrayMesh:
+	var st := SurfaceTool.new()
+	st.begin(Mesh.PRIMITIVE_TRIANGLES)
+	var head: Vector3 = layout["head"]
+	var tint: Color = layout["tint"]
+	for sx: float in [-1.0, 1.0]:
+		var pos := Vector3(head.x * sx, head.y, head.z)
+		_st_beam(st, pos, sx, float(layout["length"]), tint)
+		_st_halo(st, pos + Vector3(0.0, 0.0, -0.02), Vector3.FORWARD, 0.50, tint)
+		for h: Array in layout["halos"]:
+			var hp: Vector3 = h[0]
+			var hn: Vector3 = h[1]
+			_st_halo(st, Vector3(hp.x * sx, hp.y, hp.z), Vector3(hn.x * sx, hn.y, hn.z), float(h[2]), SCENE_LED)
+	return st.commit()
+
+
+## Open cone from the lens (t = 0) to its throw (t = 1), dipped and toed out like a real low beam.
+func _st_beam(st: SurfaceTool, pos: Vector3, sx: float, length: float, tint: Color) -> void:
+	var xf := Transform3D(Basis.from_euler(Vector3(deg_to_rad(-BEAM_TILT_DEG), deg_to_rad(-BEAM_TOE_OUT_DEG * sx), 0.0)), pos)
+	var r0 := 0.07
+	var r1 := length * 0.17
+	var slope := (r1 - r0) / length
+	for ring in range(BEAM_RINGS - 1):
+		for seg in range(BEAM_SEGS):
+			var corner: Array[Array] = []
+			for c: Vector2i in [Vector2i(0, 0), Vector2i(0, 1), Vector2i(1, 1), Vector2i(1, 0)]:
+				var t := pow(float(ring + c.x) / float(BEAM_RINGS - 1), 1.6)     # Rings crowd the bright lens end
+				var a := TAU * float(seg + c.y) / float(BEAM_SEGS)
+				var radial := Vector3(cos(a), sin(a), 0.0)
+				corner.append([xf * (radial * lerpf(r0, r1, t) + Vector3(0.0, 0.0, -length * t)),
+					(xf.basis * (radial + Vector3(0.0, 0.0, slope))).normalized(), t])
+			for k: int in [0, 1, 2, 0, 2, 3]:
+				st.set_color(tint)
+				st.set_normal(corner[k][1])
+				st.set_uv(Vector2(0.0, corner[k][2]))
+				st.set_uv2(Vector2.ZERO)
+				st.add_vertex(corner[k][0])
+
+
+## Four coincident points that the shader opens into a camera-facing quad.
+func _st_halo(st: SurfaceTool, pos: Vector3, facing: Vector3, radius: float, tint: Color) -> void:
+	for uv: Vector2 in [Vector2(0, 0), Vector2(1, 1), Vector2(1, 0), Vector2(0, 0), Vector2(0, 1), Vector2(1, 1)]:
+		st.set_color(tint)
+		st.set_normal(facing)
+		st.set_uv(uv)
+		st.set_uv2(Vector2(1.0, radius))
+		st.add_vertex(pos)
 
 
 func _add_vehicle_collider(parent: Node3D, body_name: String, center: Vector3, size: Vector3) -> StaticBody3D:

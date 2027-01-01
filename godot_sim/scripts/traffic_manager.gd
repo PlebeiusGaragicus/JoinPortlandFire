@@ -12,6 +12,7 @@ extends Node3D
 const VEHICLE_LAYER := 4
 const CULL_DIST := 215.0
 const LIGHT_CULL_DIST := 200.0
+const VEHICLE_SHADOW_DIST := 55.0
 const MIN_SPAWN_GAP := 28.0
 const PERCEPTION_STRIDE := 3        # each vehicle re-evaluates its surroundings every 3rd physics tick
 const STANDSTILL_GAP := 2.4
@@ -307,6 +308,8 @@ class AIVehicle:
 	var height: float = 1.6
 	var model_path: String = ""
 	var crashed: bool = false         # true = VehicleCrashPhysics owns the body, lights & cur_speed
+	var shadow_meshes: Array[GeometryInstance3D] = []
+	var shadows_on: bool = true
 
 
 var world_data: WorldData
@@ -389,6 +392,7 @@ func spawn_traffic(wd: WorldData, e9: Engine9Controller, wx: WeatherLightingCont
 		_place_vehicle(v, 0.0)
 	_refresh_kinematics()
 	_apply_lights()
+	_update_vehicle_shadows()
 
 
 # --- Spawning ---------------------------------------------------------------------------------------------------
@@ -666,7 +670,7 @@ func _build_body(v: AIVehicle, spec: Array, headsign: String, tag: String) -> vo
 
 	var inst := (model["scene"] as PackedScene).instantiate() as Node3D
 	inst.scale = model["scale"]
-	_apply_cull_dist(inst, CULL_DIST)
+	_apply_cull_dist(inst, CULL_DIST, v.shadow_meshes)
 	body.add_child(inst)
 	if not v.is_cyclist:
 		v.tail_mesh = _make_light_node("TailBrakeLights", model["tail"])
@@ -690,11 +694,13 @@ func _build_body(v: AIVehicle, spec: Array, headsign: String, tag: String) -> vo
 	v.body = body
 
 
-func _apply_cull_dist(n: Node, dist: float) -> void:
+func _apply_cull_dist(n: Node, dist: float, shadow_out: Array[GeometryInstance3D] = []) -> void:
 	if n is GeometryInstance3D:
-		(n as GeometryInstance3D).visibility_range_end = dist
+		var gi := n as GeometryInstance3D
+		gi.visibility_range_end = dist
+		shadow_out.append(gi)
 	for c in n.get_children():
-		_apply_cull_dist(c, dist)
+		_apply_cull_dist(c, dist, shadow_out)
 
 
 # --- Models & lights --------------------------------------------------------------------------------------------
@@ -884,6 +890,7 @@ func _replace_headsign(body: Node3D, inst: Node3D, text: String, size: Vector3) 
 	lbl.double_sided = false
 	lbl.position = Vector3(0.0, size.y * 0.85, overlay.mesh.get_aabb().position.z - 0.03)
 	lbl.rotation.y = PI
+	lbl.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	lbl.visibility_range_end = 160.0
 	body.add_child(lbl)
 
@@ -947,7 +954,28 @@ func _physics_process(delta: float) -> void:
 			_place_vehicle(v, (v.lat - prev_lat) / maxf(v.cur_speed * delta, 0.02))
 	_refresh_kinematics()
 	_apply_lights()
+	_update_vehicle_shadows()
 	_stream_bubble_around_camera(delta)
+
+
+func _update_vehicle_shadows() -> void:
+	## Disable shadow casting on AI vehicles beyond 55 m from active camera (matching NPC shadow culling @ 45 m).
+	var focus := _resolve_stream_focus()
+	if not focus.is_finite():
+		return
+	var focus2 := Vector2(focus.x, focus.z)
+	var max_d2 := VEHICLE_SHADOW_DIST * VEHICLE_SHADOW_DIST
+	for v in vehicles:
+		if v.body == null or not is_instance_valid(v.body):
+			continue
+		var p := v.body.global_position if v.body.is_inside_tree() else v.body.position
+		var want_sh := Vector2(p.x, p.z).distance_squared_to(focus2) <= max_d2
+		if want_sh != v.shadows_on:
+			v.shadows_on = want_sh
+			var mode := GeometryInstance3D.SHADOW_CASTING_SETTING_ON if want_sh else GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+			for gi in v.shadow_meshes:
+				if is_instance_valid(gi):
+					gi.cast_shadow = mode
 
 
 # --- City-Wide Camera-Bubble Streaming --------------------------------------------------------------------------

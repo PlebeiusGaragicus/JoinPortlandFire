@@ -19,6 +19,11 @@ const RADAR_HALF: float = 105.0
 const RADAR_DISC_R: float = 95.0
 const DEFAULT_ZOOM_M: float = 220.0
 const STATION9_POS_XZ := Vector2(-10.0, 0.0)
+const GPS_3D_MAX_CHEVRONS: int = 48
+const GPS_3D_CHEVRON_SPACING_M: float = 9.0
+const GPS_3D_HEIGHT_OFFSET_M: float = 0.14
+const GPS_3D_TICK_S: float = 1.0 / 30.0
+const GPS_3D_ALPHA: float = 0.65
 
 # Continuous OSM FMA 09 arterial corridors (mirrors TrafficManager.CORRIDORS so Chavez/Hawthorne/Belmont
 # never show fragment gaps near Station 9 where sim_runtime.json traffic_lanes has split segments).
@@ -97,7 +102,17 @@ var _gps_main_label: RichTextLabel
 var _gps_sub_label: RichTextLabel
 var _gps: Dictionary = {}
 var _gps_path: PackedVector2Array = PackedVector2Array()
+var _explicit_gps_route: PackedVector2Array = PackedVector2Array()
 var _unit_markers: Array = []
+
+# V12 3D Holographic Road-Surface GPS Chevrons (1 single shadowless MultiMeshInstance3D, max 48 pooled!)
+var _gps_3d_world_root: Node3D = null
+var _gps_3d_mm_inst: MultiMeshInstance3D = null
+var _gps_3d_mm: MultiMesh = null
+var _gps_3d_enabled: bool = true
+var _gps_3d_active_count: int = 0
+var _gps_3d_accum: float = 0.0
+var _gps_3d_positions: PackedVector3Array = PackedVector3Array()
 
 var _nearest_hyd_idx: int = -1
 var _nearest_hyd_dist_m: float = 9999.0
@@ -141,12 +156,107 @@ func _ready() -> void:
 		vp.size_changed.connect(_on_viewport_resized)
 
 
+func _exit_tree() -> void:
+	if is_instance_valid(_gps_3d_mm_inst):
+		_gps_3d_mm_inst.queue_free()
+	_gps_3d_mm_inst = null
+	_gps_3d_mm = null
+
+
 func setup(wd: WorldData) -> void:
 	world_data = wd
 	_bake_world_geometry()
 	_refresh_nearest_hydrant()
 	if _radar_canvas:
 		_radar_canvas.queue_redraw()
+
+
+## Mounts the optional 3D Holographic Road-Surface GPS Navigation Chevron overlay inside `world_root`.
+## Uses strictly 1 single shadowless MultiMeshInstance3D (pooled max 48 chevrons, pure blend_add/unshaded).
+func setup_3d_route_overlay(world_root: Node3D, wd: WorldData = null) -> void:
+	if wd != null:
+		world_data = wd
+	if world_root == null:
+		return
+	if is_instance_valid(_gps_3d_mm_inst) and _gps_3d_world_root == world_root:
+			return
+	if is_instance_valid(_gps_3d_mm_inst):
+		_gps_3d_mm_inst.queue_free()
+	_gps_3d_world_root = world_root
+
+	var mm := MultiMesh.new()
+	mm.transform_format = MultiMesh.TRANSFORM_3D
+	mm.use_colors = true
+	mm.mesh = _build_gps_chevron_mesh()
+	mm.instance_count = GPS_3D_MAX_CHEVRONS
+	mm.visible_instance_count = 0
+
+	var mat := StandardMaterial3D.new()
+	mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	mat.blend_mode = BaseMaterial3D.BLEND_MODE_ADD
+	mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	mat.depth_draw_mode = BaseMaterial3D.DEPTH_DRAW_DISABLED
+	mat.vertex_color_use_as_albedo = true
+	mat.cull_mode = BaseMaterial3D.CULL_DISABLED
+	mat.albedo_color = Color(1.0, 1.0, 1.0, 1.0)
+
+	var mmi := MultiMeshInstance3D.new()
+	mmi.name = "GPS_3D_Route_Chevrons_MM"
+	mmi.multimesh = mm
+	mmi.material_override = mat
+	mmi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	mmi.custom_aabb = AABB(Vector3(-2400.0, -50.0, -2400.0), Vector3(4800.0, 450.0, 4800.0))
+	mmi.visible = false
+	world_root.add_child(mmi)
+
+	_gps_3d_mm = mm
+	_gps_3d_mm_inst = mmi
+
+
+func set_gps_3d_visible(vis: bool) -> void:
+	_gps_3d_enabled = vis
+
+
+func is_gps_3d_visible() -> bool:
+	return _gps_3d_enabled
+
+
+func set_gps_route(pts: Variant) -> void:
+	## Sets an explicit OSM GPS route polyline (PackedVector2Array, PackedVector3Array, or Array of Vector2/Vector3/[x,z]).
+	## Pass an empty array to clear.
+	var parsed := PackedVector2Array()
+	if pts is PackedVector2Array:
+		parsed = pts
+	elif pts is PackedVector3Array:
+		var p3 := pts as PackedVector3Array
+		parsed.resize(p3.size())
+		for i in range(p3.size()):
+			parsed[i] = Vector2(p3[i].x, p3[i].z)
+	elif pts is Array:
+		for item in (pts as Array):
+			if item is Vector2:
+				parsed.append(item as Vector2)
+			elif item is Vector3:
+				var v3 := item as Vector3
+				parsed.append(Vector2(v3.x, v3.z))
+			elif item is Array and (item as Array).size() >= 2:
+				var a := item as Array
+				parsed.append(Vector2(float(a[0]), float(a[1])))
+	_explicit_gps_route = parsed
+	if radar_enabled and _radar_canvas:
+		_radar_canvas.queue_redraw()
+
+
+func get_gps_3d_multimesh_instance() -> MultiMeshInstance3D:
+	return _gps_3d_mm_inst
+
+
+func get_gps_3d_active_chevron_count() -> int:
+	return _gps_3d_active_count
+
+
+func get_gps_3d_chevron_positions() -> PackedVector3Array:
+	return _gps_3d_positions.slice(0, _gps_3d_active_count)
 
 
 func toggle_radar() -> void:
@@ -259,9 +369,14 @@ func _sync_visibility() -> void:
 
 
 func _process(delta: float) -> void:
+	_pulse_t += delta
+	# The only caller: everything else just changes state that the next tick picks up
+	_gps_3d_accum += delta
+	if _gps_3d_accum >= GPS_3D_TICK_S:
+		_gps_3d_accum = 0.0
+		_update_3d_gps_chevrons()
 	if not hud_visible:
 		return
-	_pulse_t += delta
 	# Keep pulsing beacons, hydrant ring & attic fire warning smoothly animated (~30 Hz redraw)
 	_redraw_accum += delta
 	if _redraw_accum >= 0.033:
@@ -1078,10 +1193,12 @@ func _draw_radar_canvas(c: Control) -> void:
 			_draw_clipped_polyline(c, center, pts, cos_h, sin_h, px_per_m, Color(0.16, 0.10, 0.03, 0.90), 7.6, disc_r - 2.0)
 			_draw_clipped_polyline(c, center, pts, cos_h, sin_h, px_per_m, Color(0.96, 0.77, 0.34, 0.96), 5.0, disc_r - 2.0)
 
-	# 4. Active Dispatch Cyan GPS Route: the live remaining route, or the call's full path without GPS guidance
-	if not _active_call.is_empty():
+	# 4. Active Dispatch Cyan GPS Route: the live remaining route, explicit route, or call's full path
+	if (not _active_call.is_empty()) or (_explicit_gps_route.size() >= 2):
 		var rpts := _gps_path
-		if rpts.size() < 2:
+		if rpts.size() < 2 and _explicit_gps_route.size() >= 2:
+			rpts = _explicit_gps_route
+		if rpts.size() < 2 and not _active_call.is_empty():
 			rpts = PackedVector2Array()
 			for p: Array in _active_call.get("path", []):
 				rpts.append(Vector2(float(p[0]), float(p[1])))
@@ -1351,3 +1468,169 @@ func _draw_tool_icon(c: Control) -> void:
 	else:
 		# Default PF&R Maltese emblem
 		_draw_station9_maltese_star(c, mid, 10.5)
+
+
+# =============================================================================
+# V12 3D HOLOGRAPHIC ROAD-SURFACE GPS CHEVRONS (1 Single MultiMeshInstance3D)
+# =============================================================================
+
+func _build_gps_chevron_mesh() -> ArrayMesh:
+	## Slim neon road-surface chevron, 1.15 m wide, in XZ plane pointing toward -Z (4 triangles, 1 surface).
+	var verts := PackedVector3Array([
+		Vector3(0.0, 0.0, -0.66),   # 0: front apex
+		Vector3(-0.575, 0.0, 0.12),  # 1: left outer wing tip
+		Vector3(-0.47, 0.0, 0.36),  # 2: left inner wing heel
+		Vector3(0.0, 0.0, -0.30),   # 3: center inner notch
+		Vector3(0.47, 0.0, 0.36),   # 4: right inner wing heel
+		Vector3(0.575, 0.0, 0.12),   # 5: right outer wing tip
+	])
+	var norms := PackedVector3Array([
+		Vector3.UP, Vector3.UP, Vector3.UP, Vector3.UP, Vector3.UP, Vector3.UP,
+	])
+	var cols := PackedColorArray([
+		Color(1.0, 1.0, 1.0, 1.0),
+		Color(0.82, 0.96, 1.0, 0.85),
+		Color(0.60, 0.90, 1.0, 0.55),
+		Color(0.85, 1.0, 0.95, 0.78),
+		Color(0.60, 0.90, 1.0, 0.55),
+		Color(0.82, 0.96, 1.0, 0.85),
+	])
+	var indices := PackedInt32Array([
+		0, 3, 1,
+		1, 3, 2,
+		0, 5, 3,
+		3, 5, 4,
+	])
+	var arrays := []
+	arrays.resize(Mesh.ARRAY_MAX)
+	arrays[Mesh.ARRAY_VERTEX] = verts
+	arrays[Mesh.ARRAY_NORMAL] = norms
+	arrays[Mesh.ARRAY_COLOR] = cols
+	arrays[Mesh.ARRAY_INDEX] = indices
+	var mesh := ArrayMesh.new()
+	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
+	return mesh
+
+
+func _resolve_active_3d_route() -> PackedVector2Array:
+	if _gps_path.size() >= 2:
+		return _gps_path
+	if _explicit_gps_route.size() >= 2:
+		return _explicit_gps_route
+	if not _active_call.is_empty():
+		var raw: Array = _active_call.get("path", [])
+		if raw.size() >= 2:
+			var out := PackedVector2Array()
+			out.resize(raw.size())
+			for i in range(raw.size()):
+				out[i] = Vector2(float(raw[i][0]), float(raw[i][1]))
+			return out
+	return PackedVector2Array()
+
+
+func _update_3d_gps_chevrons() -> void:
+	if not is_instance_valid(_gps_3d_mm_inst) or _gps_3d_mm == null:
+		_gps_3d_active_count = 0
+		return
+
+	var arrived := bool(_gps.get("arrived", false)) or bool(_active_call.get("arrived", false))
+	var has_call_or_route := (not _active_call.is_empty()) or bool(_gps.get("active", false)) or (_explicit_gps_route.size() >= 2)
+	var route := _resolve_active_3d_route()
+	if (not _gps_3d_enabled) or (not hud_visible) or arrived or (not has_call_or_route) or route.size() < 2:
+		_gps_3d_mm.visible_instance_count = 0
+		_gps_3d_mm_inst.visible = false
+		_gps_3d_active_count = 0
+		return
+
+	# Find the closest point on the route polyline to the actor/Engine 9 so chevrons always stream ahead
+	var actor_xz := Vector2(_actor_pos.x, _actor_pos.z)
+	var cum_len := PackedFloat32Array()
+	cum_len.resize(route.size())
+	cum_len[0] = 0.0
+	var best_d2 := 1e18
+	var best_along := 0.0
+	for i in range(route.size() - 1):
+		var a := route[i]
+		var b := route[i + 1]
+		var ab := b - a
+		var seg_len := ab.length()
+		cum_len[i + 1] = cum_len[i] + seg_len
+		if seg_len > 0.01:
+			var t := clampf((actor_xz - a).dot(ab) / (seg_len * seg_len), 0.0, 1.0)
+			var proj := a + ab * t
+			var d2 := actor_xz.distance_squared_to(proj)
+			if d2 < best_d2:
+				best_d2 = d2
+				best_along = cum_len[i] + seg_len * t
+
+	var total_len := cum_len[route.size() - 1]
+	# If the player is far off the route start (> 140m), still start cleanly from nearest projected distance
+	var end_limit := total_len - 3.5
+	var scroll_shift := fmod(_pulse_t * 3.8, GPS_3D_CHEVRON_SPACING_M)
+	var sample_dist := best_along + 4.5 + scroll_shift
+	if sample_dist >= end_limit:
+		_gps_3d_mm.visible_instance_count = 0
+		_gps_3d_mm_inst.visible = false
+		_gps_3d_active_count = 0
+		return
+
+	var placed := 0
+	if _gps_3d_positions.size() < GPS_3D_MAX_CHEVRONS:
+		_gps_3d_positions.resize(GPS_3D_MAX_CHEVRONS)
+	var seg_idx := 0
+	var col_cyan := Color(0.06, 0.90, 1.0, 1.0)
+	var col_emerald := Color(0.16, 1.0, 0.66, 1.0)
+	var col_crest := Color(0.75, 1.0, 0.98, 1.0)
+
+	while placed < GPS_3D_MAX_CHEVRONS and sample_dist < end_limit:
+		while seg_idx < route.size() - 2 and cum_len[seg_idx + 1] < sample_dist:
+			seg_idx += 1
+		var s0 := cum_len[seg_idx]
+		var s1 := cum_len[seg_idx + 1]
+		var slen := maxf(s1 - s0, 0.001)
+		var u := clampf((sample_dist - s0) / slen, 0.0, 1.0)
+		var p_xz := route[seg_idx].lerp(route[seg_idx + 1], u)
+		var dir_2d := (route[seg_idx + 1] - route[seg_idx]).normalized()
+		if dir_2d.length_squared() < 0.01:
+			sample_dist += GPS_3D_CHEVRON_SPACING_M
+			continue
+
+		var y_surf := world_data.sample_height(p_xz.x, p_xz.y) if world_data != null else _actor_pos.y
+		var up_n := world_data.sample_normal(p_xz.x, p_xz.y) if world_data != null else Vector3.UP
+		var fwd_raw := Vector3(dir_2d.x, 0.0, dir_2d.y)
+		var fwd_n := (fwd_raw - up_n * fwd_raw.dot(up_n))
+		if fwd_n.length_squared() < 0.0001:
+			fwd_n = fwd_raw
+		fwd_n = fwd_n.normalized()
+		var right_n := fwd_n.cross(up_n).normalized()
+		up_n = right_n.cross(fwd_n).normalized()
+
+		# Animated scrolling cyan->emerald pulse wave traveling ahead along the street
+		var rel_d := sample_dist - best_along
+		var wave := 0.5 + 0.5 * sin(rel_d * 0.22 - _pulse_t * 6.5)
+		var crest := pow(wave, 3.0)
+		var near_fade := smoothstep(4.5, 16.0, rel_d)
+		var far_fade := 1.0 - smoothstep(0.45, 1.0, (rel_d - 4.5) / (float(GPS_3D_MAX_CHEVRONS) * GPS_3D_CHEVRON_SPACING_M))
+		var dest_fade := smoothstep(0.0, 20.0, end_limit - sample_dist)
+		var alpha := near_fade * far_fade * dest_fade * lerpf(0.65, 1.0, wave) * GPS_3D_ALPHA
+
+		var sc := lerpf(0.97, 1.03, crest)
+		var pos_3d := Vector3(p_xz.x, y_surf + GPS_3D_HEIGHT_OFFSET_M, p_xz.y)
+		var xform := Transform3D(
+			Basis(right_n * sc, up_n, -fwd_n * sc),
+			pos_3d
+		)
+		var c := col_cyan.lerp(col_emerald, clampf(wave * 0.78 + float(placed) * 0.012, 0.0, 1.0))
+		c = c.lerp(col_crest, crest * 0.22)
+		# BLEND_MODE_ADD already multiplies RGB by alpha
+		var out_c := Color(c.r, c.g, c.b, alpha)
+
+		_gps_3d_mm.set_instance_transform(placed, xform)
+		_gps_3d_mm.set_instance_color(placed, out_c)
+		_gps_3d_positions[placed] = pos_3d
+		placed += 1
+		sample_dist += GPS_3D_CHEVRON_SPACING_M
+
+	_gps_3d_mm.visible_instance_count = placed
+	_gps_3d_mm_inst.visible = (placed > 0)
+	_gps_3d_active_count = placed

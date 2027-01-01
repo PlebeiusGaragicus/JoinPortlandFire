@@ -1267,10 +1267,12 @@ func cool_world_fires(origin: Vector3, dir: Vector3, dt: float, nozzle_psi: floa
 		return out
 	var power := sqrt(minf(nozzle_psi, 250.0) / 100.0)
 	out["knockdown_scale"] = power
-	var reach := clampf(1.0 + 18.4 * power, 6.0, 30.0)
+	var ballistics: Vector2 = FirePropagationEngine.stream_ballistics(nozzle_psi)
+	var launch_spd := ballistics.x
+	var reach := ballistics.y
 	if not _fires.any(func(f: Fire) -> bool: return f.pos.distance_to(origin) < reach + 4.0):
 		return out
-	var path := _stream_path(origin, dir.normalized() * clampf(7.8 + 14.7 * power, 12.0, 31.0), reach)
+	var path := _stream_path(origin, dir.normalized() * launch_spd, reach)
 	for f: Fire in _fires.duplicate():
 		var centre := f.pos + Vector3.UP * minf(f.half.y * 0.45, 2.2)
 		var gap := INF

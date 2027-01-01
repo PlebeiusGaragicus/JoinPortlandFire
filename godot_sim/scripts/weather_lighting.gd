@@ -60,7 +60,7 @@ var _lightning_dir: Vector2 = Vector2(-0.78, -0.32)
 
 # Base lighting values cached by apply_all() so storm lightning pulses never drift base state
 var _base_moon_energy: float = 0.0
-var _base_ambient_energy: float = 0.74
+var _base_ambient_energy: float = 0.86
 var _base_fog_light_color: Color = Color(0.66, 0.79, 0.94)
 
 # Wind-gust turbulence & shift clock smoothing state
@@ -141,7 +141,7 @@ func _build_sky_and_environment() -> void:
 	env.ssao_intensity = 1.82
 	env.ssil_enabled = false
 	env.ssr_enabled = false
-	env.ssr_max_steps = 48
+	env.ssr_max_steps = 28
 	env.ssr_fade_in = 0.08
 	env.ssr_fade_out = 2.4
 	env.ssr_depth_tolerance = 0.25
@@ -268,7 +268,9 @@ func add_station9_practical_lights(st9_z0: float, _chavez_x: float) -> void:
 	]
 	for sp in interior_specs:
 		var l := OmniLight3D.new()
-		l.name = "IntLight_" + sp[0]
+		var light_tag: String = String(sp[0])
+		var is_bay_or_canopy := ("Bay" in light_tag or light_tag == "Canopy")
+		l.name = "IntLight_" + light_tag
 		l.position = sp[1]
 		l.light_color = sp[2]
 		l.light_energy = sp[3]
@@ -276,6 +278,9 @@ func add_station9_practical_lights(st9_z0: float, _chavez_x: float) -> void:
 		l.omni_attenuation = 1.35
 		l.light_volumetric_fog_energy = 2.4
 		l.shadow_enabled = false
+		l.distance_fade_enabled = true
+		l.distance_fade_begin = 34.0 if is_bay_or_canopy else 26.0
+		l.distance_fade_length = 14.0 if is_bay_or_canopy else 12.0
 		add_child(l)
 		interior_lights.append(l)
 
@@ -789,14 +794,18 @@ func apply_all() -> void:
 	_base_moon_energy = night_factor * (0.58 - overcast_f * 0.18)
 
 	# 5. Filmic Exposure, Grounded Contrast & Cinematic Night Bloom
+	var _web_compat := OS.has_feature("web")
+	var night_rain_fill_opt := (night_factor > 0.65 and rain_intensity > 0.35)
+	env.ssao_enabled = (not _web_compat) and (not night_rain_fill_opt)
 	env.ssil_enabled = false
-	env.ambient_light_sky_contribution = 0.88
-	_base_ambient_energy = lerpf(0.74, 0.52, night_factor) * (1.0 - rain_f * 0.14)
+	env.ambient_light_color = Color(0.56, 0.70, 0.90).lerp(Color(0.16, 0.22, 0.36), night_factor)
+	env.ambient_light_sky_contribution = lerpf(0.84, 0.90, night_factor)
+	_base_ambient_energy = lerpf(0.86, 0.52, night_factor) * (1.0 - rain_f * 0.14)
 	env.tonemap_exposure = lerpf(0.95, 1.22, night_factor)
 	env.glow_blend_mode = Environment.GLOW_BLEND_MODE_SCREEN if night_factor > 0.30 else Environment.GLOW_BLEND_MODE_SOFTLIGHT
-	env.glow_hdr_threshold = lerpf(1.85, 1.08, night_factor)
+	env.glow_hdr_threshold = lerpf(1.85, 1.38, night_factor)
 	env.glow_intensity = lerpf(0.35, 0.62, night_factor)
-	env.glow_bloom = lerpf(0.07, 0.24, night_factor) + fog_f * 0.08
+	env.glow_bloom = lerpf(0.07, 0.14, night_factor) + fog_f * 0.08
 
 	# 6. Atmospheric & Volumetric Fog (off in default daylight for M2 FPS; smooth ramp in rain/fog/night/sunset!)
 	var fog_col := Color(0.66, 0.79, 0.94).lerp(Color(0.94, 0.50, 0.28), sunset * 0.78).lerp(Color(0.05, 0.08, 0.16), night_factor)
@@ -806,7 +815,6 @@ func apply_all() -> void:
 	_base_fog_light_color = fog_col
 	env.fog_density = 0.000038 + overcast_f * 0.00018 + rain_f * 0.00052 + fog_f * 0.0042
 
-	var _web_compat := OS.has_feature("web")
 	var vf_needed := (not _web_compat) and (is_raining or fog_f > 0.45 or night_factor > 0.42 or sunset > 0.22)
 	env.volumetric_fog_enabled = vf_needed
 	var vf_ramp := maxf(

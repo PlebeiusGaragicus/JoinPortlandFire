@@ -1,6 +1,7 @@
 class_name PortlandLandmarksV11
 extends Node3D
-## V11-H3 ICONIC PORTLAND STREETSCAPE LANDMARKS & TRANSIT FURNITURE (Godot 4.8 Forward+ Metal, ultra-lean!):
+## V11-H3 / V12-A5 ICONIC PORTLAND STREETSCAPE LANDMARKS, TRANSIT FURNITURE & PNW MICRO-GROUND DETAILS
+## (Godot 4.8 Forward+ Metal, ultra-lean!):
 ##   1. 8 Authentic 1912 Portland "Benson Bubbler" 4-Bowl Cast-Bronze Drinking Fountains on real sidewalks
 ##      (SE Hawthorne Bagdad/Powell's/39th, SE Belmont 34th/Horse Brass, SE Division 37th, Laurelhurst Park
 ##      entrance, and Station 9 corner) with animated sparkling translucent water arcs (culled at 90m, shadow-off!).
@@ -9,6 +10,13 @@ extends Node3D
 ##      matrices updating live every few seconds (culled at 110m!).
 ##   3. 10 Iconic Teal-Green PBOT Neighborhood Greenway & Sharrow Bike-Box Wayfinding Fingerpost Signs
 ##      along SE Salmon St & SE Taylor St bike boulevards + Chavez/Hawthorne corners (culled at 120m!).
+##   4. V12-A5 Tightly Chunked Shadowless PNW Micro-Ground Detail MultiMeshes (<= 20 chunks total,
+##      visibility_range_end = 95.0m, cast_shadow = OFF):
+##        * 180 Cherry-blossom petal drifts near flowering cherries & Chavez/39th/Hawthorne/Belmont curbs
+##        * 160 Damp golden/amber Bigleaf Maple leaf gutter drifts (Laurelhurst & side-street curbs)
+##        *  65 PBOT cast-iron curb storm drain grates along street gutters (flush at road_y + 0.015m)
+##        *  48 Circular PBOT/BES manhole covers centered along arterial lanes (flush at road_y + 0.018m)
+##        * 140 Sidewalk-crack curb weeds & mossy base tufts hugging retaining walls & curb joints
 ##
 ## Usage (in main.gd after WorldData and WeatherLightingController are ready):
 ##   var portland_landmarks := PortlandLandmarksV11.new()
@@ -19,9 +27,30 @@ const LAYER_WORLD: int = 1
 const BUBBLER_CULL_M: float = 90.0
 const TRIMET_CULL_M: float = 110.0
 const GREENWAY_CULL_M: float = 120.0
+const GROUND_DETAIL_CULL_M: float = 95.0
+const GROUND_DETAIL_FADE_START_M: float = 78.0
 const CULL_MARGIN_M: float = 14.0
 const SIDEWALK_LIFT_M: float = 0.22     # Matches measured PBOT sidewalk slab height above DEM
 const SIGN_TICK_SEC: float = 3.0        # Live LED countdown refresh cadence (zero per-frame string churn)
+
+# Continuous OSM street centerlines matching build_v6_pbot_roads_and_streetscape.py & CinematicPostFX
+const CHAVEZ_LINE := [[-54.9, -1120.0], [-44.3, -416.2], [-41.9, -216.7], [-39.7, -166.6], [-38.0, -145.8], [-37.0, -120.0], [-36.3, -22.5], [-26.1, 460.0]]
+const HAWTHORNE_LINE := [[-1164.1, -159.2], [-499.7, -157.6], [774.1, -153.8]]
+const BELMONT_LINE := [[-887.5, -646.7], [-91.9, -644.2], [-76.3, -645.9], [-37.5, -658.1], [-14.5, -659.6], [224.6, -659.0], [1055.1, -656.2]]
+const STARK_LAURELHURST_Z: float = -962.3
+const SALMON_Z: float = -407.2
+const TAYLOR_Z: float = -486.2
+
+# Verified flowering cherry trees near Chavez/Station 9 & Hawthorne (from sim_v4_instances.json)
+const CHERRY_HOTSPOTS_CHAVEZ := [[-50.5, -4.2], [-25.6, -32.0], [-20.0, 33.2], [-27.6, -35.0], [-48.3, 121.4]]
+const CHERRY_HOTSPOTS_HAWTHORNE := [[-388.7, -167.5], [-274.6, -142.6], [-194.3, -166.4], [-145.0, -166.5], [73.7, -148.4]]
+
+# V12-A5 Micro-Ground Detail GLB asset paths (gracefully skipped if not yet imported)
+const GLB_PETAL_DRIFT := "res://assets_v4/v12_ground_petal_drift.glb"
+const GLB_MAPLE_LEAVES := "res://assets_v4/v12_ground_maple_leaves.glb"
+const GLB_STORM_GRATE := "res://assets_v4/v12_ground_storm_grate.glb"
+const GLB_MANHOLE_PBOT := "res://assets_v4/v12_ground_manhole_pbot.glb"
+const GLB_CURB_WEEDS := "res://assets_v4/v12_ground_curb_weeds.glb"
 
 # Subtle sparkling translucent flowing water shader for the 4 Benson Bubbler water arcs (shadow-off!)
 const BUBBLER_WATER_SHADER := """shader_type spatial;
@@ -96,7 +125,14 @@ var weather_ctrl: WeatherLightingController
 var benson_bubbler_count: int = 0
 var trimet_led_sign_count: int = 0
 var greenway_sign_count: int = 0
+var ground_detail_chunk_count: int = 0
+var ground_detail_counts: Dictionary = {}
+var ground_detail_nodes: Array[MultiMeshInstance3D] = []
 var prop_positions: Array[Dictionary] = []
+
+var _ground_wet_mats: Array[Dictionary] = []   # {mat: StandardMaterial3D, kind: String, dry_rgh: float, dry_alb: Color, dry_backlight: Color}
+var _last_ground_wet: float = -1.0
+var _last_ground_night: float = -1.0
 
 # Shared meshes & materials (minimal draw calls & VRAM!)
 var _mat_bronze: StandardMaterial3D
@@ -137,10 +173,18 @@ func setup(wd: WorldData, wx: WeatherLightingController = null) -> void:
 	_spawn_benson_bubblers()
 	_spawn_trimet_led_signs()
 	_spawn_greenway_signs()
+	_spawn_v12_pnw_ground_details()
 	_refresh_trimet_led_displays()
+	_update_ground_detail_wetness(true)
 
-	print("  [PASS] PortlandLandmarksV11: %d Benson Bubblers | %d TriMet LED signs | %d PBOT Greenway signs" % [
-		benson_bubbler_count, trimet_led_sign_count, greenway_sign_count
+	print("  [PASS] PortlandLandmarksV11: %d Benson Bubblers | %d TriMet LED signs | %d PBOT Greenway signs | V12 Ground: %d petals, %d maple, %d grates, %d manholes, %d weeds (%d chunks)" % [
+		benson_bubbler_count, trimet_led_sign_count, greenway_sign_count,
+		int(ground_detail_counts.get("petal_drift", 0)),
+		int(ground_detail_counts.get("maple_leaves", 0)),
+		int(ground_detail_counts.get("storm_grate", 0)),
+		int(ground_detail_counts.get("manhole_pbot", 0)),
+		int(ground_detail_counts.get("curb_weeds", 0)),
+		ground_detail_chunk_count,
 	])
 
 
@@ -148,6 +192,7 @@ func _process(delta: float) -> void:
 	if not _is_setup:
 		return
 	_sim_clock_s += delta
+	_update_ground_detail_wetness(false)
 	_sign_tick += delta
 	if _sign_tick >= SIGN_TICK_SEC:
 		_sign_tick = 0.0
@@ -734,3 +779,759 @@ func _spawn_greenway_signs() -> void:
 			"pos": node.position,
 			"ground_y": gy,
 		})
+
+
+# =============================================================================
+# 4. V12-A5 PNW MICRO-GROUND DETAILS (5 GLBs, <= 20 SHADOWLESS MULTIMESH CHUNKS!)
+# =============================================================================
+
+func _extract_ground_mesh(glb_path: String) -> Mesh:
+	if not ResourceLoader.exists(glb_path):
+		push_warning("PortlandLandmarksV11: V12 ground GLB not imported yet (skipping): " + glb_path)
+		return null
+	var sc := load(glb_path) as PackedScene
+	if sc == null:
+		push_warning("PortlandLandmarksV11: failed to load V12 ground GLB (skipping): " + glb_path)
+		return null
+	var inst := sc.instantiate()
+	var found := _find_first_mesh_rec(inst)
+	inst.queue_free()
+	if found == null:
+		push_warning("PortlandLandmarksV11: no MeshInstance3D inside " + glb_path)
+		return null
+	return found.duplicate() as Mesh
+
+
+func _find_first_mesh_rec(n: Node) -> Mesh:
+	if n is MeshInstance3D and (n as MeshInstance3D).mesh != null:
+		return (n as MeshInstance3D).mesh
+	for c in n.get_children():
+		var m := _find_first_mesh_rec(c)
+		if m != null:
+			return m
+	return null
+
+
+func _polish_ground_detail_material(mesh: Mesh, kind: String) -> void:
+	if mesh == null:
+		return
+	var is_botanical := (kind == "petal_drift" or kind == "maple_leaves" or kind == "curb_weeds")
+	for s in range(mesh.get_surface_count()):
+		var mat := mesh.surface_get_material(s)
+		if mat is StandardMaterial3D:
+			var sm := mat.duplicate() as StandardMaterial3D
+			if is_botanical:
+				sm.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA_SCISSOR
+				sm.alpha_scissor_threshold = 0.52 if kind == "petal_drift" else 0.36
+				sm.alpha_antialiasing_mode = BaseMaterial3D.ALPHA_ANTIALIASING_ALPHA_TO_COVERAGE
+				sm.alpha_antialiasing_edge = 0.30
+				sm.cull_mode = BaseMaterial3D.CULL_DISABLED
+				sm.backlight_enabled = true
+				if kind == "petal_drift":
+					sm.backlight = Color(0.95, 0.56, 0.68)
+				elif kind == "maple_leaves":
+					sm.backlight = Color(0.76, 0.46, 0.14)
+				else:
+					sm.backlight = Color(0.32, 0.52, 0.16)
+			else:
+				sm.cull_mode = BaseMaterial3D.CULL_BACK
+			# Crisp 78..95 m pixel-dither fade matches GROUND_DETAIL_CULL_M cleanly with zero popping!
+			sm.distance_fade_mode = BaseMaterial3D.DISTANCE_FADE_PIXEL_DITHER
+			sm.distance_fade_min_distance = GROUND_DETAIL_CULL_M
+			sm.distance_fade_max_distance = GROUND_DETAIL_FADE_START_M
+			mesh.surface_set_material(s, sm)
+			_ground_wet_mats.append({
+				"mat": sm,
+				"kind": kind,
+				"dry_rgh": sm.roughness,
+				"dry_alb": sm.albedo_color,
+				"dry_backlight": sm.backlight,
+			})
+
+
+func _update_ground_detail_wetness(force: bool) -> void:
+	if _ground_wet_mats.is_empty():
+		return
+	var raw_wet := weather_ctrl.road_wetness if weather_ctrl else 0.16
+	var eff_wet := clampf((raw_wet - 0.16) / 0.82, 0.0, 1.0)
+	var night_f := clampf(weather_ctrl.night_factor, 0.0, 1.0) if weather_ctrl else 0.0
+	if not force and absf(eff_wet - _last_ground_wet) < 0.02 and absf(night_f - _last_ground_night) < 0.02:
+		return
+	_last_ground_wet = eff_wet
+	_last_ground_night = night_f
+
+	var petal_bl_scale := maxf(0.0, 1.0 - night_f * 1.25)
+	var leaf_bl_scale := maxf(0.0, 1.0 - night_f * 1.10)
+
+	for rec: Dictionary in _ground_wet_mats:
+		var sm: StandardMaterial3D = rec["mat"]
+		if sm == null:
+			continue
+		var kind: String = String(rec["kind"])
+		var dry_rgh: float = float(rec["dry_rgh"])
+		var dry_alb: Color = rec["dry_alb"]
+		var dry_bl: Color = rec.get("dry_backlight", Color.BLACK)
+		match kind:
+			"maple_leaves":
+				# Damp glossy amber Bigleaf Maple leaves in Portland rain (not mirror plastic!)
+				sm.roughness = lerpf(dry_rgh, maxf(0.32, dry_rgh * 0.62), eff_wet)
+				sm.metallic_specular = lerpf(0.34, 0.52, eff_wet)
+				sm.backlight = Color(dry_bl.r * leaf_bl_scale, dry_bl.g * leaf_bl_scale, dry_bl.b * leaf_bl_scale, 1.0)
+				sm.albedo_color = Color(dry_alb.r * lerpf(1.0, 0.82, eff_wet), dry_alb.g * lerpf(1.0, 0.78, eff_wet), dry_alb.b * lerpf(1.0, 0.72, eff_wet), dry_alb.a)
+			"petal_drift":
+				# Kill daytime backlight at night and darken/desaturate wet petals so they never glow bubblegum pink!
+				sm.roughness = lerpf(dry_rgh, maxf(0.50, dry_rgh * 0.78), eff_wet)
+				sm.metallic_specular = lerpf(0.24, 0.30, eff_wet)
+				sm.backlight = Color(dry_bl.r * petal_bl_scale, dry_bl.g * petal_bl_scale, dry_bl.b * petal_bl_scale, 1.0)
+				var wet_r := dry_alb.r * lerpf(1.0, 0.88, eff_wet)
+				var wet_g := dry_alb.g * lerpf(1.0, 0.84, eff_wet)
+				var wet_b := dry_alb.b * lerpf(1.0, 0.85, eff_wet)
+				var luma := wet_r * 0.299 + wet_g * 0.587 + wet_b * 0.114
+				var desat := lerpf(0.0, 0.35, night_f * maxf(eff_wet, 0.5))
+				var night_scale := lerpf(1.0, 0.42, night_f)
+				sm.albedo_color = Color(
+					lerpf(wet_r, luma, desat) * night_scale,
+					lerpf(wet_g, luma, desat) * night_scale,
+					lerpf(wet_b, luma, desat) * night_scale,
+					dry_alb.a
+				)
+			"curb_weeds":
+				# Lush damp velvet moss & clover without plastic highlights
+				sm.roughness = lerpf(dry_rgh, maxf(0.42, dry_rgh * 0.72), eff_wet)
+				sm.metallic_specular = lerpf(0.24, 0.38, eff_wet)
+				sm.backlight = Color(dry_bl.r * leaf_bl_scale, dry_bl.g * leaf_bl_scale, dry_bl.b * leaf_bl_scale, 1.0)
+				sm.albedo_color = Color(dry_alb.r * lerpf(1.0, 0.74, eff_wet), dry_alb.g * lerpf(1.0, 0.82, eff_wet), dry_alb.b * lerpf(1.0, 0.72, eff_wet), dry_alb.a)
+			_:
+				# Cast-iron PBOT storm grates & BES manhole covers gain wet rain sheen
+				sm.roughness = lerpf(dry_rgh, maxf(0.26, dry_rgh * 0.60), eff_wet)
+				sm.metallic_specular = lerpf(0.45, 0.78, eff_wet)
+				var dk := lerpf(1.0, 0.78, eff_wet)
+				sm.albedo_color = Color(dry_alb.r * dk, dry_alb.g * dk, dry_alb.b * dk, dry_alb.a)
+
+
+func _sample_chavez_x(z: float) -> float:
+	for i in range(CHAVEZ_LINE.size() - 1):
+		var z0: float = float(CHAVEZ_LINE[i][1])
+		var z1: float = float(CHAVEZ_LINE[i + 1][1])
+		if (z0 <= z and z <= z1) or (z1 <= z and z <= z0):
+			var t := (z - z0) / (z1 - z0) if absf(z1 - z0) > 0.001 else 0.0
+			return lerpf(float(CHAVEZ_LINE[i][0]), float(CHAVEZ_LINE[i + 1][0]), clampf(t, 0.0, 1.0))
+	if z < float(CHAVEZ_LINE[0][1]):
+		return float(CHAVEZ_LINE[0][0])
+	return float(CHAVEZ_LINE[CHAVEZ_LINE.size() - 1][0])
+
+
+func _sample_chavez_tangent_yaw(z: float) -> float:
+	var x0 := _sample_chavez_x(z - 4.0)
+	var x1 := _sample_chavez_x(z + 4.0)
+	# Street runs along +Z with small dx/dz slope; local +X oriented along +Z is yaw = -PI*0.5
+	return -atan2(8.0, x1 - x0)
+
+
+func _sample_ew_z(line: Array, x: float) -> float:
+	for i in range(line.size() - 1):
+		var x0: float = float(line[i][0])
+		var x1: float = float(line[i + 1][0])
+		if (x0 <= x and x <= x1) or (x1 <= x and x <= x0):
+			var t := (x - x0) / (x1 - x0) if absf(x1 - x0) > 0.001 else 0.0
+			return lerpf(float(line[i][1]), float(line[i + 1][1]), clampf(t, 0.0, 1.0))
+	if x < float(line[0][0]):
+		return float(line[0][1])
+	return float(line[line.size() - 1][1])
+
+
+func _sample_ew_tangent_yaw(line: Array, x: float) -> float:
+	var z0 := _sample_ew_z(line, x - 4.0)
+	var z1 := _sample_ew_z(line, x + 4.0)
+	return -atan2(z1 - z0, 8.0)
+
+
+func _sample_road_y(gx: float, gz: float, road_tier: String, lateral_frac: float) -> float:
+	## Exact crowned asphalt surface height matching build_v6_pbot_roads_and_streetscape.py & CinematicPostFX!
+	var base_dem := world_data.sample_height(gx, gz) if world_data else 48.68
+	var by := -gz
+	if gx >= -46.0 and gx <= 16.0 and by >= -15.0 and by <= 18.0:
+		return base_dem + 0.025
+	var crown_t := clampf(1.0 - absf(lateral_frac), 0.0, 1.0)
+	match road_tier:
+		"primary":
+			return base_dem + lerpf(0.055, 0.095, crown_t)
+		"secondary":
+			return base_dem + lerpf(0.045, 0.085, crown_t)
+		_:
+			return base_dem + lerpf(0.037, 0.077, crown_t)
+
+
+func _sample_st9_pad_or_sidewalk_y(gx: float, gz: float) -> float:
+	var base := world_data.sample_height(gx, gz) if world_data else 48.68
+	var by := -gz
+	if gx >= -46.0 and gx <= 16.0 and by >= -15.0 and by <= 18.0:
+		return base + 0.008
+	return base + SIDEWALK_LIFT_M
+
+
+func _align_transform_to_ground(pos: Vector3, yaw: float, scale_v: Vector3) -> Transform3D:
+	var n := Vector3.UP
+	if world_data:
+		var raw_n := world_data.sample_normal(pos.x, pos.z, 2.0)
+		# Clamp slope tilt cleanly so micro-details hug Portland hills without tipping over at steps
+		if raw_n.y > 0.72:
+			n = raw_n
+	var fwd := Vector3(cos(yaw), 0.0, -sin(yaw))
+	var right := fwd - n * fwd.dot(n)
+	if right.length_squared() < 1e-5:
+		right = Vector3.RIGHT
+	else:
+		right = right.normalized()
+	var back := right.cross(n).normalized()
+	var b := Basis(right, n, back).scaled(scale_v)
+	return Transform3D(b, pos)
+
+
+func _is_station9_blocked(gx: float, gz: float) -> bool:
+	# Strictly keep ZERO ground details inside Station 9 bays/interior, bay rollout apron, or front doorway!
+	if gx >= -25.8 and gx <= 3.6 and gz >= -14.05 and gz <= 8.55:
+		return true
+	if gx >= -29.2 and gx <= -17.0 and gz >= -14.0 and gz <= -0.8:
+		return true
+	if gx >= -28.0 and gx <= -24.5 and gz >= 2.2 and gz <= 4.1:
+		return true
+	return false
+
+
+func _is_near_chavez_cross_street(z: float) -> bool:
+	for cz: float in [-962.3, -654.0, -486.2, -407.2, -157.0, 650.5]:
+		if absf(z - cz) < 12.5:
+			return true
+	return false
+
+
+func _is_near_ew_cross_street(x: float, z: float) -> bool:
+	if absf(x - _sample_chavez_x(z)) < 13.5:
+		return true
+	return false
+
+
+func _is_near_landmark_prop(gx: float, gz: float, min_dist_m: float = 1.25) -> bool:
+	var md2 := min_dist_m * min_dist_m
+	for rec: Dictionary in prop_positions:
+		var p: Vector3 = rec["pos"]
+		var dx := gx - p.x
+		var dz := gz - p.z
+		if dx * dx + dz * dz < md2:
+			return true
+	return false
+
+
+func _spawn_ground_detail_chunks(
+	root: Node3D, kind: String, mesh: Mesh, district_tfs: Array
+) -> int:
+	if mesh == null:
+		return 0
+	const DISTRICT_TAGS := ["ChavezSt9", "Hawthorne", "BelmontSide", "Laurelhurst"]
+	var total_placed := 0
+	for d_idx in range(district_tfs.size()):
+		var tfs: Array = district_tfs[d_idx]
+		if tfs.is_empty():
+			continue
+		var first_p: Vector3 = (tfs[0] as Transform3D).origin
+		var bounds := AABB(first_p, Vector3.ZERO)
+		for tf_v in tfs:
+			bounds = bounds.expand((tf_v as Transform3D).origin)
+		var origin := bounds.get_center()
+
+		var mm := MultiMesh.new()
+		mm.transform_format = MultiMesh.TRANSFORM_3D
+		mm.mesh = mesh
+		mm.instance_count = tfs.size()
+		for i in range(tfs.size()):
+			var tf: Transform3D = tfs[i]
+			mm.set_instance_transform(i, Transform3D(tf.basis, tf.origin - origin))
+
+		var mmi := MultiMeshInstance3D.new()
+		var d_tag: String = DISTRICT_TAGS[d_idx] if d_idx < DISTRICT_TAGS.size() else ("D%d" % d_idx)
+		mmi.name = "V12_Ground_%s_%s" % [kind, d_tag]
+		mmi.multimesh = mm
+		mmi.position = origin
+		mmi.layers = LAYER_WORLD
+		mmi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		# Pad chunk AABB-center cull range by bounding radius so edge instances stay visible up to 95.0 m
+		# (individual instances smoothly pixel-dither out at 78..95.0 m in material distance fade!)
+		mmi.visibility_range_end = GROUND_DETAIL_CULL_M + bounds.size.length() * 0.5
+		mmi.visibility_range_end_margin = CULL_MARGIN_M
+		root.add_child(mmi)
+		ground_detail_nodes.append(mmi)
+		ground_detail_chunk_count += 1
+		total_placed += tfs.size()
+	return total_placed
+
+
+func _spawn_v12_pnw_ground_details() -> void:
+	var root := Node3D.new()
+	root.name = "Portland_V12_PNW_GroundDetails"
+	add_child(root)
+
+	ground_detail_chunk_count = 0
+	ground_detail_counts.clear()
+	ground_detail_nodes.clear()
+	_ground_wet_mats.clear()
+
+	var rng := RandomNumberGenerator.new()
+	rng.seed = 97214012
+
+	var specs := [
+		["petal_drift",  GLB_PETAL_DRIFT,  _build_petal_drift_transforms(rng)],
+		["maple_leaves", GLB_MAPLE_LEAVES, _build_maple_leaf_transforms(rng)],
+		["storm_grate",  GLB_STORM_GRATE,  _build_storm_grate_transforms(rng)],
+		["manhole_pbot", GLB_MANHOLE_PBOT, _build_manhole_pbot_transforms(rng)],
+		["curb_weeds",   GLB_CURB_WEEDS,   _build_curb_weed_transforms(rng)],
+	]
+
+	for sp: Array in specs:
+		var kind: String = String(sp[0])
+		var path: String = String(sp[1])
+		var district_tfs: Array = sp[2]
+		var mesh := _extract_ground_mesh(path)
+		if mesh == null:
+			ground_detail_counts[kind] = 0
+			continue
+		_polish_ground_detail_material(mesh, kind)
+		ground_detail_counts[kind] = _spawn_ground_detail_chunks(root, kind, mesh, district_tfs)
+
+
+func _build_petal_drift_transforms(rng: RandomNumberGenerator) -> Array:
+	## ~180 Cherry-blossom petal drifts along flowering cherry trees & Chavez/39th, Hawthorne, Belmont & Laurelhurst curbs
+	var buckets: Array = [[], [], [], []]
+
+	# District 0: Station 9 & SE Cesar E. Chavez Blvd / 39th Ave (62 drifts)
+	# 18 extra-lush cherry drifts nestled along curbs & verges near verified Chavez flowering cherry trees!
+	for h: Array in CHERRY_HOTSPOTS_CHAVEZ:
+		var hx := float(h[0])
+		var hz := float(h[1])
+		var side := 1.0 if hx > _sample_chavez_x(hz) else -1.0
+		var n_cluster := 4 if absf(hz) < 40.0 else 3
+		for k in range(n_cluster):
+			var dz := (float(k) - float(n_cluster - 1) * 0.5) * 3.1 + rng.randf_range(-0.6, 0.6)
+			var pz := hz + dz
+			var px := _sample_chavez_x(pz) + side * (6.52 + rng.randf_range(-0.18, 0.14))
+			if _is_station9_blocked(px, pz) or (side > 0.0 and pz >= -14.5 and pz <= -0.5):
+				px = _sample_chavez_x(pz) - 6.52
+				side = -1.0
+			var py := _sample_road_y(px, pz, "primary", 0.88) + 0.012
+			var yaw := _sample_chavez_tangent_yaw(pz) + (0.0 if side > 0.0 else PI) + rng.randf_range(-0.12, 0.12)
+			var sc := Vector3(rng.randf_range(0.88, 1.32), rng.randf_range(0.85, 1.15), rng.randf_range(0.86, 1.24))
+			buckets[0].append(_align_transform_to_ground(Vector3(px, py, pz), yaw, sc))
+
+	# 44 curb-gutter petal drifts running along Chavez / 39th curbs (-142..+180)
+	var ch_steps := 44
+	for i in range(ch_steps):
+		var pz := lerpf(-140.0, 178.0, float(i) / float(ch_steps - 1)) + rng.randf_range(-1.1, 1.1)
+		if _is_near_chavez_cross_street(pz):
+			pz += 14.0
+		var side := 1.0 if (i % 2 == 0) else -1.0
+		if side > 0.0 and pz >= -15.0 and pz <= 1.0:
+			side = -1.0
+		var px := _sample_chavez_x(pz) + side * (6.54 + rng.randf_range(-0.16, 0.12))
+		if _is_station9_blocked(px, pz):
+			continue
+		var py := _sample_road_y(px, pz, "primary", 0.88) + 0.012
+		var yaw := _sample_chavez_tangent_yaw(pz) + (0.0 if side > 0.0 else PI) + rng.randf_range(-0.14, 0.14)
+		var sc := Vector3(rng.randf_range(0.78, 1.28), rng.randf_range(0.85, 1.15), rng.randf_range(0.80, 1.18))
+		buckets[0].append(_align_transform_to_ground(Vector3(px, py, pz), yaw, sc))
+
+	# District 1: SE Hawthorne Blvd (48 drifts: 16 around flowering cherry trees + 32 along curbs)
+	for h: Array in CHERRY_HOTSPOTS_HAWTHORNE:
+		var hx := float(h[0])
+		var hz := float(h[1])
+		var side := 1.0 if hz > _sample_ew_z(HAWTHORNE_LINE, hx) else -1.0
+		for k in range(3):
+			var px := hx + (float(k) - 1.0) * 3.4 + rng.randf_range(-0.5, 0.5)
+			if _is_near_ew_cross_street(px, hz):
+				px += 15.0
+			var pz := _sample_ew_z(HAWTHORNE_LINE, px) + side * (5.38 + rng.randf_range(-0.15, 0.12))
+			var py := _sample_road_y(px, pz, "secondary", 0.87) + 0.012
+			var yaw := _sample_ew_tangent_yaw(HAWTHORNE_LINE, px) + (PI if side > 0.0 else 0.0) + rng.randf_range(-0.12, 0.12)
+			var sc := Vector3(rng.randf_range(0.90, 1.32), rng.randf_range(0.85, 1.15), rng.randf_range(0.85, 1.20))
+			buckets[1].append(_align_transform_to_ground(Vector3(px, py, pz), yaw, sc))
+
+	for i in range(33):
+		var px := lerpf(-395.0, 115.0, float(i) / 32.0) + rng.randf_range(-1.4, 1.4)
+		if _is_near_ew_cross_street(px, -157.0):
+			px += 16.0
+		var side := -1.0 if (i % 2 == 0) else 1.0
+		var pz := _sample_ew_z(HAWTHORNE_LINE, px) + side * (5.40 + rng.randf_range(-0.15, 0.10))
+		var py := _sample_road_y(px, pz, "secondary", 0.87) + 0.012
+		var yaw := _sample_ew_tangent_yaw(HAWTHORNE_LINE, px) + (PI if side > 0.0 else 0.0) + rng.randf_range(-0.14, 0.14)
+		var sc := Vector3(rng.randf_range(0.78, 1.26), rng.randf_range(0.85, 1.15), rng.randf_range(0.78, 1.16))
+		buckets[1].append(_align_transform_to_ground(Vector3(px, py, pz), yaw, sc))
+
+	# District 2: SE Belmont St + SE Salmon / Taylor side-street curbs (36 drifts)
+	for i in range(22):
+		var px := lerpf(-450.0, 130.0, float(i) / 21.0) + rng.randf_range(-1.6, 1.6)
+		if _is_near_ew_cross_street(px, -652.0):
+			px += 16.0
+		var side := 1.0 if (i % 2 == 0) else -1.0
+		var pz := _sample_ew_z(BELMONT_LINE, px) + side * (5.38 + rng.randf_range(-0.14, 0.12))
+		var py := _sample_road_y(px, pz, "secondary", 0.87) + 0.012
+		var yaw := _sample_ew_tangent_yaw(BELMONT_LINE, px) + (PI if side > 0.0 else 0.0) + rng.randf_range(-0.14, 0.14)
+		var sc := Vector3(rng.randf_range(0.80, 1.24), rng.randf_range(0.85, 1.15), rng.randf_range(0.82, 1.18))
+		buckets[2].append(_align_transform_to_ground(Vector3(px, py, pz), yaw, sc))
+
+	for i in range(14):
+		var road_z := SALMON_Z if (i < 7) else TAYLOR_Z
+		var local_i := i % 7
+		var px := lerpf(-340.0, 120.0, float(local_i) / 6.0) + rng.randf_range(-2.0, 2.0)
+		if _is_near_ew_cross_street(px, road_z):
+			px += 15.0
+		var side := -1.0 if (i % 2 == 0) else 1.0
+		var pz := road_z + side * (4.35 + rng.randf_range(-0.12, 0.12))
+		var py := _sample_road_y(px, pz, "tertiary", 0.86) + 0.012
+		var yaw := (PI if side > 0.0 else 0.0) + rng.randf_range(-0.14, 0.14)
+		var sc := Vector3(rng.randf_range(0.76, 1.22), rng.randf_range(0.85, 1.15), rng.randf_range(0.78, 1.15))
+		buckets[2].append(_align_transform_to_ground(Vector3(px, py, pz), yaw, sc))
+
+	# District 3: Laurelhurst Park Perimeter & North Chavez (34 drifts)
+	for i in range(18):
+		var px := lerpf(-625.0, -76.0, float(i) / 17.0) + rng.randf_range(-1.8, 1.8)
+		var side := -1.0 if (i % 3 != 0) else 1.0   # Favor north (park-side) gutter along SE Stark St
+		var pz := STARK_LAURELHURST_Z + side * (4.68 + rng.randf_range(-0.12, 0.10))
+		var py := _sample_road_y(px, pz, "tertiary", 0.87) + 0.012
+		var yaw := (PI if side > 0.0 else 0.0) + rng.randf_range(-0.14, 0.14)
+		var sc := Vector3(rng.randf_range(0.84, 1.32), rng.randf_range(0.85, 1.15), rng.randf_range(0.84, 1.22))
+		buckets[3].append(_align_transform_to_ground(Vector3(px, py, pz), yaw, sc))
+
+	for i in range(16):
+		var pz := lerpf(-1310.0, -980.0, float(i) / 15.0) + rng.randf_range(-1.6, 1.6)
+		var side := -1.0 if (i % 3 != 0) else 1.0   # Favor west (Laurelhurst Park) gutter along Chavez
+		var px := _sample_chavez_x(pz) + side * (6.52 + rng.randf_range(-0.14, 0.12))
+		var py := _sample_road_y(px, pz, "primary", 0.88) + 0.012
+		var yaw := _sample_chavez_tangent_yaw(pz) + (0.0 if side > 0.0 else PI) + rng.randf_range(-0.14, 0.14)
+		var sc := Vector3(rng.randf_range(0.82, 1.30), rng.randf_range(0.85, 1.15), rng.randf_range(0.82, 1.20))
+		buckets[3].append(_align_transform_to_ground(Vector3(px, py, pz), yaw, sc))
+
+	return buckets
+
+
+func _build_maple_leaf_transforms(rng: RandomNumberGenerator) -> Array:
+	## ~160 Damp golden/amber Bigleaf Maple leaf gutter drifts (especially Laurelhurst & side-street curbs!)
+	var buckets: Array = [[], [], [], []]
+
+	# District 0: Station 9 & SE Cesar E. Chavez Blvd / 39th Ave curbs (32 drifts)
+	for i in range(32):
+		var pz := lerpf(-136.0, 174.0, float(i) / 31.0) + rng.randf_range(-1.3, 1.3)
+		if _is_near_chavez_cross_street(pz):
+			pz += 13.5
+		var side := -1.0 if (i % 2 == 0) else 1.0
+		if side > 0.0 and pz >= -15.0 and pz <= 1.0:
+			side = -1.0
+		var px := _sample_chavez_x(pz) + side * (6.48 + rng.randf_range(-0.16, 0.14))
+		if _is_station9_blocked(px, pz):
+			continue
+		var py := _sample_road_y(px, pz, "primary", 0.88) + 0.012
+		var yaw := _sample_chavez_tangent_yaw(pz) + (0.0 if side > 0.0 else PI) + rng.randf_range(-0.15, 0.15)
+		var sc := Vector3(rng.randf_range(0.84, 1.34), rng.randf_range(0.88, 1.18), rng.randf_range(0.84, 1.26))
+		buckets[0].append(_align_transform_to_ground(Vector3(px, py, pz), yaw, sc))
+
+	# District 1: SE Hawthorne Blvd curbs (28 drifts)
+	for i in range(28):
+		var px := lerpf(-388.0, 108.0, float(i) / 27.0) + rng.randf_range(-1.6, 1.6)
+		if _is_near_ew_cross_street(px, -157.0):
+			px += 15.5
+		var side := 1.0 if (i % 2 == 0) else -1.0
+		var pz := _sample_ew_z(HAWTHORNE_LINE, px) + side * (5.36 + rng.randf_range(-0.14, 0.12))
+		var py := _sample_road_y(px, pz, "secondary", 0.87) + 0.012
+		var yaw := _sample_ew_tangent_yaw(HAWTHORNE_LINE, px) + (PI if side > 0.0 else 0.0) + rng.randf_range(-0.15, 0.15)
+		var sc := Vector3(rng.randf_range(0.82, 1.28), rng.randf_range(0.86, 1.15), rng.randf_range(0.82, 1.22))
+		buckets[1].append(_align_transform_to_ground(Vector3(px, py, pz), yaw, sc))
+
+	# District 2: SE Salmon / SE Taylor maple-canopied side-streets (24) + SE Belmont St (18) = 42 drifts
+	for i in range(24):
+		var road_z := SALMON_Z if (i < 12) else TAYLOR_Z
+		var local_i := i % 12
+		var px := lerpf(-440.0, 140.0, float(local_i) / 11.0) + rng.randf_range(-2.2, 2.2)
+		if _is_near_ew_cross_street(px, road_z):
+			px += 15.0
+		var side := 1.0 if (i % 2 == 0) else -1.0
+		var pz := road_z + side * (4.36 + rng.randf_range(-0.14, 0.12))
+		var py := _sample_road_y(px, pz, "tertiary", 0.86) + 0.012
+		var yaw := (PI if side > 0.0 else 0.0) + rng.randf_range(-0.16, 0.16)
+		var sc := Vector3(rng.randf_range(0.88, 1.38), rng.randf_range(0.90, 1.20), rng.randf_range(0.86, 1.28))
+		buckets[2].append(_align_transform_to_ground(Vector3(px, py, pz), yaw, sc))
+
+	for i in range(18):
+		var px := lerpf(-448.0, 122.0, float(i) / 17.0) + rng.randf_range(-1.8, 1.8)
+		if _is_near_ew_cross_street(px, -652.0):
+			px += 15.5
+		var side := -1.0 if (i % 2 == 0) else 1.0
+		var pz := _sample_ew_z(BELMONT_LINE, px) + side * (5.36 + rng.randf_range(-0.14, 0.12))
+		var py := _sample_road_y(px, pz, "secondary", 0.87) + 0.012
+		var yaw := _sample_ew_tangent_yaw(BELMONT_LINE, px) + (PI if side > 0.0 else 0.0) + rng.randf_range(-0.14, 0.14)
+		var sc := Vector3(rng.randf_range(0.82, 1.30), rng.randf_range(0.88, 1.16), rng.randf_range(0.82, 1.24))
+		buckets[2].append(_align_transform_to_ground(Vector3(px, py, pz), yaw, sc))
+
+	# District 3: Laurelhurst Park Perimeter (30 along SE Stark St + 28 along North Chavez = 58 lush drifts!)
+	for i in range(30):
+		var px := lerpf(-646.0, -72.0, float(i) / 29.0) + rng.randf_range(-1.5, 1.5)
+		var side := -1.0 if (i % 4 != 0) else 1.0   # Dense park-edge leaf gutter drifts along north curb
+		var pz := STARK_LAURELHURST_Z + side * (4.65 + rng.randf_range(-0.14, 0.12))
+		var py := _sample_road_y(px, pz, "tertiary", 0.87) + 0.012
+		var yaw := (PI if side > 0.0 else 0.0) + rng.randf_range(-0.16, 0.16)
+		var sc := Vector3(rng.randf_range(0.92, 1.42), rng.randf_range(0.90, 1.22), rng.randf_range(0.90, 1.32))
+		buckets[3].append(_align_transform_to_ground(Vector3(px, py, pz), yaw, sc))
+
+	for i in range(28):
+		var pz := lerpf(-1336.0, -974.0, float(i) / 27.0) + rng.randf_range(-1.4, 1.4)
+		var side := -1.0 if (i % 4 != 0) else 1.0   # Dense park-edge leaf gutter drifts along west curb
+		var px := _sample_chavez_x(pz) + side * (6.48 + rng.randf_range(-0.14, 0.12))
+		var py := _sample_road_y(px, pz, "primary", 0.88) + 0.012
+		var yaw := _sample_chavez_tangent_yaw(pz) + (0.0 if side > 0.0 else PI) + rng.randf_range(-0.16, 0.16)
+		var sc := Vector3(rng.randf_range(0.90, 1.40), rng.randf_range(0.90, 1.22), rng.randf_range(0.88, 1.30))
+		buckets[3].append(_align_transform_to_ground(Vector3(px, py, pz), yaw, sc))
+
+	return buckets
+
+
+func _build_storm_grate_transforms(_rng: RandomNumberGenerator) -> Array:
+	## ~65 PBOT curb storm drain grates along street gutter edges (outside wheel tracks, flush at road_y + 0.015m!)
+	var buckets: Array = [[], [], [], []]
+
+	# District 0: SE Cesar E. Chavez Blvd / 39th Ave & Station 9 corners (22 grates)
+	var ch_zs: Array[float] = [
+		-134.0, -112.0, -90.0, -68.0, -44.0, -24.5, 16.5, 42.0, 74.0, 108.0, 146.0,
+	]
+	for i in range(ch_zs.size()):
+		var pz: float = ch_zs[i]
+		for side: float in [-1.0, 1.0]:
+			var px := _sample_chavez_x(pz) + side * 6.66
+			var py := _sample_road_y(px, pz, "primary", 0.90) + 0.015
+			var yaw := _sample_chavez_tangent_yaw(pz) + (0.0 if side > 0.0 else PI)
+			buckets[0].append(_align_transform_to_ground(Vector3(px, py, pz), yaw, Vector3.ONE))
+
+	# District 1: SE Hawthorne Blvd gutter edges (16 grates)
+	var haw_xs: Array[float] = [-376.0, -312.0, -248.0, -184.0, -118.0, -68.0, 26.0, 96.0]
+	for x: float in haw_xs:
+		for side: float in [-1.0, 1.0]:
+			var pz := _sample_ew_z(HAWTHORNE_LINE, x) + side * 5.50
+			var py := _sample_road_y(x, pz, "secondary", 0.89) + 0.015
+			var yaw := _sample_ew_tangent_yaw(HAWTHORNE_LINE, x) + (PI if side > 0.0 else 0.0)
+			buckets[1].append(_align_transform_to_ground(Vector3(x, py, pz), yaw, Vector3.ONE))
+
+	# District 2: SE Belmont St (11 grates) + SE Salmon/Taylor corners (4 grates) = 15 grates
+	var bel_specs := [
+		[-432.0, -1.0], [-432.0, 1.0], [-348.0, -1.0], [-264.0, 1.0], [-186.0, -1.0],
+		[-112.0, 1.0], [-112.0, -1.0], [18.0, 1.0], [18.0, -1.0], [108.0, 1.0], [108.0, -1.0],
+	]
+	for sp: Array in bel_specs:
+		var x := float(sp[0])
+		var side := float(sp[1])
+		var pz := _sample_ew_z(BELMONT_LINE, x) + side * 5.50
+		var py := _sample_road_y(x, pz, "secondary", 0.89) + 0.015
+		var yaw := _sample_ew_tangent_yaw(BELMONT_LINE, x) + (PI if side > 0.0 else 0.0)
+		buckets[2].append(_align_transform_to_ground(Vector3(x, py, pz), yaw, Vector3.ONE))
+
+	var side_st_grates := [
+		[-245.0, SALMON_Z, -1.0], [-82.0, SALMON_Z, 1.0],
+		[-245.0, TAYLOR_Z, 1.0],  [-82.0, TAYLOR_Z, -1.0],
+	]
+	for sg: Array in side_st_grates:
+		var x := float(sg[0])
+		var side := float(sg[2])
+		var pz := float(sg[1]) + side * 4.46
+		var py := _sample_road_y(x, pz, "tertiary", 0.88) + 0.015
+		var yaw := PI if side > 0.0 else 0.0
+		buckets[2].append(_align_transform_to_ground(Vector3(x, py, pz), yaw, Vector3.ONE))
+
+	# District 3: Laurelhurst Park Perimeter gutters — SE Stark St (6) + North Chavez (6) = 12 grates
+	for x: float in [-580.0, -420.0, -260.0, -120.0, -500.0, -180.0]:
+		var side := -1.0 if x != -500.0 and x != -180.0 else 1.0
+		var pz := STARK_LAURELHURST_Z + side * 4.74
+		var py := _sample_road_y(x, pz, "tertiary", 0.88) + 0.015
+		var yaw := PI if side > 0.0 else 0.0
+		buckets[3].append(_align_transform_to_ground(Vector3(x, py, pz), yaw, Vector3.ONE))
+
+	for i in range(6):
+		var pz := lerpf(-1290.0, -985.0, float(i) / 5.0)
+		var side := -1.0 if (i % 3 != 0) else 1.0
+		var px := _sample_chavez_x(pz) + side * 6.66
+		var py := _sample_road_y(px, pz, "primary", 0.90) + 0.015
+		var yaw := _sample_chavez_tangent_yaw(pz) + (0.0 if side > 0.0 else PI)
+		buckets[3].append(_align_transform_to_ground(Vector3(px, py, pz), yaw, Vector3.ONE))
+
+	return buckets
+
+
+func _build_manhole_pbot_transforms(rng: RandomNumberGenerator) -> Array:
+	## ~48 Circular Portland BES manhole covers centered cleanly along arterial street lanes (flush at road_y + 0.018m!)
+	var buckets: Array = [[], [], [], []]
+
+	# District 0: SE Cesar E. Chavez Blvd / 39th Ave South & Station 9 corridor (16 manholes)
+	var ch_zs: Array[float] = [
+		-132.0, -108.0, -84.0, -60.0, -38.0, -18.0, 2.0, 22.0,
+		46.0, 72.0, 98.0, 126.0, 154.0, 182.0, 210.0, 238.0,
+	]
+	for i in range(ch_zs.size()):
+		var pz: float = ch_zs[i]
+		var lane_side := 1.0 if (i % 2 == 0) else -1.0
+		var px := _sample_chavez_x(pz) + lane_side * 2.05
+		var py := _sample_road_y(px, pz, "primary", 0.28) + 0.018
+		buckets[0].append(_align_transform_to_ground(Vector3(px, py, pz), rng.randf_range(0.0, TAU), Vector3.ONE))
+
+	# District 1: SE Hawthorne Blvd arterial lane centers (12 manholes)
+	for i in range(12):
+		var px := lerpf(-410.0, 130.0, float(i) / 11.0)
+		if _is_near_ew_cross_street(px, -157.0):
+			px += 16.0
+		var lane_side := -1.0 if (i % 2 == 0) else 1.0
+		var pz := _sample_ew_z(HAWTHORNE_LINE, px) + lane_side * 1.85
+		var py := _sample_road_y(px, pz, "secondary", 0.30) + 0.018
+		buckets[1].append(_align_transform_to_ground(Vector3(px, py, pz), rng.randf_range(0.0, TAU), Vector3.ONE))
+
+	# District 2: SE Belmont St arterial lane centers (10 manholes)
+	for i in range(10):
+		var px := lerpf(-455.0, 135.0, float(i) / 9.0)
+		if _is_near_ew_cross_street(px, -652.0):
+			px += 16.0
+		var lane_side := 1.0 if (i % 2 == 0) else -1.0
+		var pz := _sample_ew_z(BELMONT_LINE, px) + lane_side * 1.85
+		var py := _sample_road_y(px, pz, "secondary", 0.30) + 0.018
+		buckets[2].append(_align_transform_to_ground(Vector3(px, py, pz), rng.randf_range(0.0, TAU), Vector3.ONE))
+
+	# District 3: North Chavez (Belmont -> Laurelhurst, 6) + SE Stark along Laurelhurst (4) = 10 manholes
+	for i in range(6):
+		var pz := lerpf(-1260.0, -720.0, float(i) / 5.0)
+		if _is_near_chavez_cross_street(pz):
+			pz -= 16.0
+		var lane_side := -1.0 if (i % 2 == 0) else 1.0
+		var px := _sample_chavez_x(pz) + lane_side * 2.05
+		var py := _sample_road_y(px, pz, "primary", 0.28) + 0.018
+		buckets[3].append(_align_transform_to_ground(Vector3(px, py, pz), rng.randf_range(0.0, TAU), Vector3.ONE))
+
+	for i in range(4):
+		var px := lerpf(-560.0, -110.0, float(i) / 3.0)
+		var lane_side := 1.0 if (i % 2 == 0) else -1.0
+		var pz := STARK_LAURELHURST_Z + lane_side * 1.65
+		var py := _sample_road_y(px, pz, "tertiary", 0.30) + 0.018
+		buckets[3].append(_align_transform_to_ground(Vector3(px, py, pz), rng.randf_range(0.0, TAU), Vector3.ONE))
+
+	return buckets
+
+
+func _build_curb_weed_transforms(rng: RandomNumberGenerator) -> Array:
+	## ~140 Sidewalk-crack curb weeds & mossy base tufts hugging retaining walls & curb joints
+	## (ZERO inside Station 9 bays, ZERO blocking doorways, ZERO colliding with landmarks!)
+	var buckets: Array = [[], [], [], []]
+
+	# District 0: Station 9 Retaining Walls, Brick Foundation Edges & Chavez Curb Joints (46 tufts)
+	# 10 mossy tufts hugging the verified west Chavez retaining wall across from Station 9 (x = -46.4)
+	var west_wall_zs: Array[float] = [-13.6, -11.8, -9.8, -7.8, -5.8, -4.3, 4.4, 6.3, 8.1, 9.9]
+	for wz: float in west_wall_zs:
+		var px := -45.95 + rng.randf_range(-0.08, 0.08)
+		var py := _sample_st9_pad_or_sidewalk_y(px, wz)
+		var sc := Vector3(rng.randf_range(0.88, 1.24), rng.randf_range(0.85, 1.18), rng.randf_range(0.88, 1.15))
+		buckets[0].append(_align_transform_to_ground(Vector3(px, py, wz), PI * 0.5 + rng.randf_range(-0.10, 0.10), sc))
+
+	# 6 tufts hugging Station 9 North exterior brick foundation wall (z = -14.32, outside Bay 2 wall!)
+	for i in range(6):
+		var px := lerpf(-16.2, -1.2, float(i) / 5.0) + rng.randf_range(-0.25, 0.25)
+		var pz := -14.34
+		if not _is_station9_blocked(px, pz):
+			var py := _sample_st9_pad_or_sidewalk_y(px, pz)
+			var sc := Vector3(rng.randf_range(0.82, 1.18), rng.randf_range(0.80, 1.12), rng.randf_range(0.85, 1.12))
+			buckets[0].append(_align_transform_to_ground(Vector3(px, py, pz), rng.randf_range(-0.08, 0.08), sc))
+
+	# 6 tufts hugging Station 9 South living-wing brick foundation wall (z = +8.80, outside south wall!)
+	for i in range(6):
+		var px := lerpf(-24.2, -1.2, float(i) / 5.0) + rng.randf_range(-0.25, 0.25)
+		var pz := 8.80
+		if not _is_station9_blocked(px, pz):
+			var py := _sample_st9_pad_or_sidewalk_y(px, pz)
+			var sc := Vector3(rng.randf_range(0.82, 1.18), rng.randf_range(0.80, 1.12), rng.randf_range(0.85, 1.12))
+			buckets[0].append(_align_transform_to_ground(Vector3(px, py, pz), PI + rng.randf_range(-0.08, 0.08), sc))
+
+	# 4 tufts hugging Station 9 West exterior brick planters (well clear of front entrance door at z = 2.2..4.1!)
+	for wz: float in [-0.30, 1.75, 4.55, 7.60]:
+		var px := -27.95
+		if not _is_station9_blocked(px, wz) and not _is_near_landmark_prop(px, wz):
+			var py := _sample_st9_pad_or_sidewalk_y(px, wz)
+			var sc := Vector3(rng.randf_range(0.76, 1.05), rng.randf_range(0.78, 1.05), rng.randf_range(0.80, 1.05))
+			buckets[0].append(_align_transform_to_ground(Vector3(px, py, wz), PI * 0.5 + rng.randf_range(-0.10, 0.10), sc))
+
+	# 20 tufts along SE Cesar E. Chavez Blvd sidewalk curb joints (-136..+164)
+	for i in range(20):
+		var pz := lerpf(-136.0, 164.0, float(i) / 19.0) + rng.randf_range(-1.4, 1.4)
+		if _is_near_chavez_cross_street(pz):
+			pz += 14.0
+		var side := -1.0 if (i % 2 == 0) else 1.0
+		if side > 0.0 and pz >= -17.0 and pz <= 16.0:
+			side = -1.0
+		var px := _sample_chavez_x(pz) + side * 7.62
+		if _is_station9_blocked(px, pz) or _is_near_landmark_prop(px, pz):
+			continue
+		var py := _sample_st9_pad_or_sidewalk_y(px, pz)
+		var yaw := _sample_chavez_tangent_yaw(pz) + rng.randf_range(-0.12, 0.12)
+		var sc := Vector3(rng.randf_range(0.78, 1.24), rng.randf_range(0.82, 1.18), rng.randf_range(0.80, 1.16))
+		buckets[0].append(_align_transform_to_ground(Vector3(px, py, pz), yaw, sc))
+
+	# District 1: SE Hawthorne Blvd curb-sidewalk joints & storefront-wall cracks (32 tufts)
+	for i in range(32):
+		var px := lerpf(-386.0, 108.0, float(i) / 31.0) + rng.randf_range(-1.5, 1.5)
+		if _is_near_ew_cross_street(px, -157.0):
+			px += 16.0
+		var side := -1.0 if (i % 2 == 0) else 1.0
+		var pz := _sample_ew_z(HAWTHORNE_LINE, px) + side * 6.45
+		if _is_near_landmark_prop(px, pz):
+			px += 2.2
+		var py := _sample_sidewalk_y(px, pz)
+		var yaw := _sample_ew_tangent_yaw(HAWTHORNE_LINE, px) + rng.randf_range(-0.12, 0.12)
+		var sc := Vector3(rng.randf_range(0.76, 1.22), rng.randf_range(0.80, 1.16), rng.randf_range(0.78, 1.14))
+		buckets[1].append(_align_transform_to_ground(Vector3(px, py, pz), yaw, sc))
+
+	# District 2: SE Belmont St (16) + SE Salmon / SE Taylor greenway sidewalk cracks (14) = 30 tufts
+	for i in range(16):
+		var px := lerpf(-444.0, 120.0, float(i) / 15.0) + rng.randf_range(-1.6, 1.6)
+		if _is_near_ew_cross_street(px, -652.0):
+			px += 16.0
+		var side := 1.0 if (i % 2 == 0) else -1.0
+		var pz := _sample_ew_z(BELMONT_LINE, px) + side * 6.45
+		if _is_near_landmark_prop(px, pz):
+			px += 2.2
+		var py := _sample_sidewalk_y(px, pz)
+		var yaw := _sample_ew_tangent_yaw(BELMONT_LINE, px) + rng.randf_range(-0.12, 0.12)
+		var sc := Vector3(rng.randf_range(0.78, 1.24), rng.randf_range(0.82, 1.18), rng.randf_range(0.80, 1.15))
+		buckets[2].append(_align_transform_to_ground(Vector3(px, py, pz), yaw, sc))
+
+	for i in range(14):
+		var road_z := SALMON_Z if (i < 7) else TAYLOR_Z
+		var local_i := i % 7
+		var px := lerpf(-380.0, 125.0, float(local_i) / 6.0) + rng.randf_range(-2.0, 2.0)
+		if _is_near_ew_cross_street(px, road_z):
+			px += 15.5
+		var side := -1.0 if (i % 2 == 0) else 1.0
+		var pz := road_z + side * 5.25
+		if _is_near_landmark_prop(px, pz):
+			px += 2.2
+		var py := _sample_sidewalk_y(px, pz)
+		var sc := Vector3(rng.randf_range(0.84, 1.28), rng.randf_range(0.85, 1.20), rng.randf_range(0.82, 1.18))
+		buckets[2].append(_align_transform_to_ground(Vector3(px, py, pz), rng.randf_range(-0.14, 0.14), sc))
+
+	# District 3: Laurelhurst Park Perimeter stone curb / retaining wall moss & weeds (18 Stark + 14 Chavez = 32 tufts)
+	for i in range(18):
+		var px := lerpf(-634.0, -76.0, float(i) / 17.0) + rng.randf_range(-1.6, 1.6)
+		var pz := STARK_LAURELHURST_Z - 5.65   # North curb hugging Laurelhurst Park perimeter!
+		if _is_near_landmark_prop(px, pz):
+			px += 2.2
+		var py := _sample_sidewalk_y(px, pz)
+		var sc := Vector3(rng.randf_range(0.88, 1.36), rng.randf_range(0.88, 1.24), rng.randf_range(0.86, 1.22))
+		buckets[3].append(_align_transform_to_ground(Vector3(px, py, pz), rng.randf_range(-0.14, 0.14), sc))
+
+	for i in range(14):
+		var pz := lerpf(-1324.0, -982.0, float(i) / 13.0) + rng.randf_range(-1.5, 1.5)
+		var px := _sample_chavez_x(pz) - 7.65   # West curb hugging Laurelhurst Park perimeter!
+		if _is_near_landmark_prop(px, pz):
+			pz += 2.2
+		var py := _sample_sidewalk_y(px, pz)
+		var yaw := _sample_chavez_tangent_yaw(pz) + rng.randf_range(-0.12, 0.12)
+		var sc := Vector3(rng.randf_range(0.88, 1.34), rng.randf_range(0.88, 1.24), rng.randf_range(0.86, 1.22))
+		buckets[3].append(_align_transform_to_ground(Vector3(px, py, pz), yaw, sc))
+
+	return buckets

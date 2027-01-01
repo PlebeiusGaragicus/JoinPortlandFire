@@ -5,8 +5,11 @@ extends Node3D
 ##
 ## Usage:  var n := NightCityAtmosphere.new(); add_child(n); n.setup(world_data, weather_ctrl, v5_inst)
 ##         (without the instances dictionary, sim_v4_instances.json is read again)
+## V12: the pools use cyberpunk_wet_street_v12.gdshader, which stretches them into multi-colour streaks on
+## wet ground and mirrors the lightbar of the primary strobe source. That rig also gets headlight beam
+## cones and steam wisps (one draw call each, no lights).
 ##
-## Cones and pools are hidden while night_factor < NIGHT_ON. The skyline stays visible by day as plain
+## Cones are hidden while night_factor < NIGHT_ON, pools while it is also dry. The skyline stays visible by day as plain
 ## massing (one opaque draw call); its windows, glow dome, string lights and strobes are night only.
 ## Everything is on render layer 8, so Engine 9's mirrors (cull mask 1 | 2) skip it, and casts no shadow.
 ##
@@ -18,7 +21,7 @@ extends Node3D
 
 const INSTANCES_PATH: String = "res://data/sim_v4_instances.json"
 const CONE_SHADER: String = "res://shaders/volumetric_lamp_cone.gdshader"
-const POOL_SHADER: String = "res://shaders/neon_bounce_pool.gdshader"
+const POOL_SHADER: String = "res://shaders/cyberpunk_wet_street_v12.gdshader"
 
 const LAYER_NO_MIRRORS: int = 8
 const NIGHT_ON: float = 0.08
@@ -38,7 +41,11 @@ const CONE_SIDES: int = 32
 const LAMP_MIN_SPACING: float = 2.5         # Twin records of one pole would double the light
 const CORRIDOR_PRIORITY: float = 0.45       # Corridor lamps sort as if this much closer
 
-const POOL_RANGE: float = 300.0
+const POOL_CULL: float = 260.0              # Hard visibility_range_end of every pool chunk
+const POOL_CELL: float = 130.0
+const POOL_CELL_SHIFT_Z: float = 65.0       # Else a cell boundary at z = -650 would split Belmont in two
+const POOL_STREAK_MARGIN: float = 8.0       # The shader slides wet pools toward the camera
+const POOL_WET_ON: float = 0.15
 const POOL_LIFT: float = 0.035
 const WALK_Y: float = 0.275                 # Clears the visible sidewalk (0.14 .. 0.27 above the DEM)
 const ROAD_Y: float = 0.125                 # Clears the visible asphalt (0.01 .. 0.13 above the DEM)
@@ -122,7 +129,7 @@ const DIVISION_POOLS: Array = [
 	[-919.5, 1, 5.2, "ruby"], [-767.4, 1, 4.4, "amber"], [-643.1, -1, 5.0, "rose"], [-590.4, -1, 4.4, "warm"],
 	[-551.4, 1, 4.6, "apricot"], [-351.5, 1, 4.0, "ruby", 0.8], [-244.1, 1, 5.0, "ruby"],
 ]
-## Station 9 apron, on the flat pad: [x, z, half x, half z, colour, brightness, pulse]
+## Station 9 apron, on the flat pad: [x, z, half x, half z, colour, brightness, strobe-only amount]
 const APRON_POOLS: Array = [
 	[-28.0, -4.55, 6.0, 3.3, "warm", 1.5, 0.0],        # Bay 1 door
 	[-27.0, -10.3, 5.0, 2.7, "warm", 1.1, 0.0],        # Bay 2 door
@@ -130,6 +137,35 @@ const APRON_POOLS: Array = [
 	[-29.5, -6.8, 4.5, 4.4, "crimson", 0.55, 1.0],
 	[-25.5, -1.6, 3.6, 3.2, "crimson", 0.40, 1.0],
 ]
+
+## SE Chavez curb lanes either side of the station: sodium and LED streetlight glow, and the surface the
+## strobes streak along. [z, side (-1 west, +1 east), half length along the street, colour, brightness]
+const CHAVEZ_POOLS: Array = [
+	[-122.0, 1, 7.0, "amber", 0.8], [-98.0, -1, 6.5, "teal", 0.7], [-76.0, 1, 7.0, "rose", 0.7],
+	[-52.0, -1, 6.5, "amber", 0.8], [-31.0, 1, 6.5, "gold", 0.9], [-14.0, -1, 7.0, "teal", 0.8],
+	[10.0, 1, 6.5, "amber", 0.8], [25.0, -1, 6.5, "rose", 0.7], [46.0, 1, 7.0, "gold", 0.8],
+	[70.0, -1, 6.5, "teal", 0.7], [94.0, 1, 7.0, "amber", 0.8], [118.0, -1, 6.5, "rose", 0.7],
+]
+const CHAVEZ_LANE: float = 4.6              # Pool centre from the centerline; the curb is at 7.35
+const CHAVEZ_LINE: Array = [[-216.7, -41.9], [-166.6, -39.7], [-145.8, -38.0], [-120.0, -37.0], [-22.5, -36.3], [460.0, -26.1]]   # [z, x]
+
+# Engine 9 beams and steam, in the rig's own frame (-Z forward, +X officer side)
+const HEADLIGHT_L: Vector3 = Vector3(-0.96, 1.15, -4.62)
+const HEADLIGHT_R: Vector3 = Vector3(0.96, 1.15, -4.62)
+const BEAM_LENGTH: float = 24.0
+const BEAM_HIGH_SCALE: float = 1.35
+const BEAM_START_RADIUS: float = 0.13
+const BEAM_END_RADIUS: float = 3.1
+const BEAM_SIDES: int = 24
+const BEAM_PITCH_DEG: float = -2.2
+const BEAM_TOE_DEG: float = 1.6             # Turned inward, so the two cones cross about 34 m ahead
+const ENGINE_FX_RANGE: float = 220.0
+const STEAM_RANGE: float = 90.0
+const STEAM_GRILLE_PUFFS: int = 12
+const STEAM_EXHAUST_PUFFS: int = 10
+const STEAM_GRILLE: Vector3 = Vector3(0.0, 1.05, -4.78)
+const STEAM_EXHAUST: Vector3 = Vector3(1.28, 0.45, 0.70)
+const STEAM_RAIN_ON: float = 0.15
 
 # Skyline surface kinds (UV2.x of the skyline mesh) and glow kinds (UV2.x of the glow mesh)
 const K_WINDOWS: float = 0.0
@@ -239,6 +275,88 @@ void fragment() {
 }
 """
 
+const BEAM_CODE: String = """
+shader_type spatial;
+render_mode blend_add, depth_draw_never, unshaded, cull_disabled, shadows_disabled, fog_disabled;
+// UV.y = 0 at the lamp, 1 at the far end; UV2.x = lamp phase
+uniform float beam_strength : hint_range(0.0, 2.0) = 0.0;
+uniform float rain_scatter : hint_range(0.0, 1.0) = 0.0;
+uniform float length_scale = 1.0;
+uniform vec3 beam_color : source_color = vec3(0.86, 0.94, 1.0);
+varying vec3 v_local;
+void vertex() {
+	VERTEX.z = mix(VERTEX.z, VERTEX.z * length_scale, UV.y);
+	v_local = VERTEX;
+	if (beam_strength < 0.002) {
+		VERTEX = vec3(0.0);
+	}
+}
+void fragment() {
+	float t = clamp(UV.y, 0.0, 1.0);
+	float ndv = clamp(abs(dot(normalize(NORMAL), VIEW)), 0.0001, 1.0);
+	float edge = pow(ndv, 2.6);
+	float axial = smoothstep(0.0, 0.05, t) * pow(max(1.0 - t, 0.0001), 1.7) * exp(-t * 1.9);
+	float halo = exp(-t * 26.0) * ndv * 0.8;
+	// Falling rain and slow dust drifting through the light
+	float dust = sin(v_local.x * 2.3 + v_local.z * 0.9 + TIME * 0.7 + UV2.x)
+			* sin(v_local.y * 2.9 - v_local.z * 0.6 - TIME * 0.5);
+	float rain = sin(v_local.z * 5.1 + v_local.x * 3.7 + UV2.x * 3.0) * sin(v_local.y * 3.2 + TIME * 15.0 + v_local.z * 1.7);
+	float scatter = 1.0 + 0.12 * dust + 0.30 * rain * rain_scatter * smoothstep(0.04, 0.25, t);
+	// Dissolve into the road instead of cutting a hard line through it, and around the camera
+	float ground = smoothstep(0.02, 0.75, v_local.y);
+	float near_fade = smoothstep(0.6, 4.5, length(VERTEX));
+	ALBEDO = beam_color * ((edge * axial + halo) * max(scatter, 0.0) * ground * near_fade * beam_strength * 0.13);
+}
+"""
+
+const STEAM_CODE: String = """
+shader_type spatial;
+render_mode blend_mix, depth_draw_never, unshaded, cull_disabled, shadows_disabled, world_vertex_coords;
+// VERTEX = emitter point, UV = corner, COLOR = (seed, 0 grille / 1 exhaust, size, rate)
+uniform float steam_strength : hint_range(0.0, 1.0) = 0.0;
+uniform vec3 drift_velocity = vec3(0.0);      // wind minus rig velocity, m/s
+uniform vec3 steam_color : source_color = vec3(0.80, 0.85, 0.90);
+uniform float fade_end_m = 90.0;
+varying vec2 v_corner;
+varying vec2 v_puff;                          // alpha, seed
+float h21(vec2 p) {
+	vec3 q = fract(vec3(p.xyx) * 0.1031);
+	q += dot(q, q.yzx + 33.33);
+	return fract((q.x + q.y) * q.z);
+}
+float vn(vec2 p) {
+	vec2 i = floor(p);
+	vec2 f = p - i;
+	f = f * f * (3.0 - 2.0 * f);
+	return mix(mix(h21(i), h21(i + vec2(1.0, 0.0)), f.x), mix(h21(i + vec2(0.0, 1.0)), h21(i + vec2(1.0, 1.0)), f.x), f.y);
+}
+void vertex() {
+	float seed = COLOR.r;
+	float life = mix(2.9, 2.1, COLOR.g);
+	float age = fract(TIME / life * mix(0.8, 1.15, COLOR.a) + seed);
+	float t = age * life;
+	vec3 centre = VERTEX + drift_velocity * t * mix(0.55, 0.85, age);
+	centre.y += t * mix(0.34, 0.46, COLOR.g);
+	centre.xz += vec2(sin(seed * 41.0 + t * 1.3), cos(seed * 29.0 + t * 1.1)) * 0.10 * t;
+	float size = COLOR.b * mix(0.30, 1.35, sqrt(age));
+	float spin = seed * 6.2831853 + t * 0.35;
+	vec2 c = mat2(vec2(cos(spin), sin(spin)), vec2(-sin(spin), cos(spin))) * (UV - 0.5) * 2.0 * size;
+	float cam_dist = distance(centre, CAMERA_POSITION_WORLD);
+	v_corner = (UV - 0.5) * 2.0;
+	v_puff.x = steam_strength * smoothstep(0.0, 0.16, age) * (1.0 - age) * (1.0 - age)
+			* smoothstep(1.0, 3.2, cam_dist) * (1.0 - smoothstep(fade_end_m * 0.6, fade_end_m, cam_dist));
+	v_puff.y = seed * 53.0;
+	VERTEX = v_puff.x < 0.001 ? vec3(0.0) : centre + INV_VIEW_MATRIX[0].xyz * c.x + INV_VIEW_MATRIX[1].xyz * c.y;
+}
+void fragment() {
+	float r2 = dot(v_corner, v_corner);
+	float billow = vn(v_corner * 1.9 + v_puff.y + vec2(0.0, -TIME * 0.30)) * 0.65 + vn(v_corner * 4.3 - v_puff.y) * 0.35;
+	float body = max(exp(-r2 * 3.0) - 0.05, 0.0) * smoothstep(0.22, 0.78, billow);
+	ALBEDO = steam_color;
+	ALPHA = clamp(body * v_puff.x * 0.55, 0.0, 0.34);
+}
+"""
+
 var stats: Dictionary = {}
 
 var _wd: WorldData
@@ -272,6 +390,16 @@ var _strobe_col_b: Vector3 = Vector3(0.10, 0.45, 1.0)
 var _strobe_energy_b: float = 0.0
 var _last_strobe_active: bool = false
 
+# V12-A4 Engine 9 beams and steam: children of the rig, so they follow its pitch, roll and steering
+var _engine_fx_rig: Node3D = null
+var _beam_node: MeshInstance3D = null
+var _steam_node: MeshInstance3D = null
+var _beam_mat: ShaderMaterial
+var _steam_mat: ShaderMaterial
+var _rig_last_pos: Vector3 = Vector3.ZERO
+var _rig_velocity: Vector3 = Vector3.ZERO
+var _rig_pos_valid: bool = false
+
 
 func setup(wd: WorldData, wx: WeatherLightingController, instances_dict: Dictionary = {}) -> void:
 	if wd == null or wx == null:
@@ -291,6 +419,8 @@ func setup(wd: WorldData, wx: WeatherLightingController, instances_dict: Diction
 	_pool_mat = _load_material(POOL_SHADER)
 	_sky_mat = _inline_material(SKYLINE_CODE)
 	_glow_mat = _inline_material(GLOW_CODE)
+	_beam_mat = _inline_material(BEAM_CODE)
+	_steam_mat = _inline_material(STEAM_CODE)
 
 	_build_lamp_cones(inst.get("streetlights", []))
 	_build_neon_pools()
@@ -300,10 +430,10 @@ func setup(wd: WorldData, wx: WeatherLightingController, instances_dict: Diction
 	_update_state(true)
 	_update_emergency_strobes(0.0, true)
 
-	print("  NightCityAtmosphere: %d lamp cones (%d LED, %d sodium) in %d chunks | %d neon pools (%d Hawthorne, %d Belmont, %d Division, %d apron) in %d chunks | skyline %d towers, %d tris | %d wet-asphalt strobe mats" % [
+	print("  NightCityAtmosphere: %d lamp cones (%d LED, %d sodium) in %d chunks | %d neon pools (%d Hawthorne, %d Belmont, %d Division, %d Chavez, %d apron) in %d chunks | skyline %d towers, %d tris | %d wet-asphalt strobe mats" % [
 		stats["cones"], stats["cones_led"], stats["cones_sodium"], stats["cone_chunks"],
 		stats["pools"], stats["pools_hawthorne"], stats["pools_belmont"], stats["pools_division"],
-		stats["pools_apron"], stats["pool_chunks"], stats["towers"], stats["skyline_tris"],
+		stats["pools_chavez"], stats["pools_apron"], stats["pool_chunks"], stats["towers"], stats["skyline_tris"],
 		stats.get("asphalt_strobe_mats", 0)])
 
 
@@ -315,6 +445,8 @@ func set_emergency_strobe_sources(primary_node: Node3D, secondary_node: Node3D =
 	_strobe_sources_explicit = true
 	if _asphalt_mats.is_empty():
 		discover_asphalt_materials()
+	_ensure_engine_fx()
+	_update_engine_fx_state()
 	_update_emergency_strobes(0.0, true)
 
 
@@ -403,6 +535,7 @@ func _process(delta: float) -> void:
 				_source_scan_t = 0.0
 				_auto_discover_emergency_sources()
 		_update_emergency_strobes(step_dt, false)
+		_update_steam_drift(step_dt)
 
 
 func _auto_discover_emergency_sources() -> void:
@@ -438,8 +571,13 @@ func _double_flash_pulse(phase01: float) -> float:
 
 
 func _update_emergency_strobes(dt: float, force: bool) -> void:
-	if _asphalt_mats.is_empty():
+	if _asphalt_mats.is_empty() and _pool_mat == null:
 		return
+	# A freed rig cannot be passed to the typed helper below
+	if not is_instance_valid(_strobe_primary):
+		_strobe_primary = null
+	if not is_instance_valid(_strobe_secondary):
+		_strobe_secondary = null
 	var wetness := clampf(_wx.road_wetness, 0.0, 1.0) if is_instance_valid(_wx) else 0.0
 	var night := clampf(_wx.night_factor, 0.0, 1.0) if is_instance_valid(_wx) else 0.0
 	var rain := clampf(_wx.rain_intensity, 0.0, 1.0) if is_instance_valid(_wx) else 0.0
@@ -485,6 +623,13 @@ func _update_emergency_strobes(dt: float, force: bool) -> void:
 		return
 	_last_strobe_active = any_active
 
+	# The V12 pools mirror the primary lightbar only; the asphalt shader below also takes the secondary
+	if _pool_mat != null:
+		var lit := _strobe_pos_a != STROBE_OFF_POS
+		_pool_mat.set_shader_parameter("strobe_world_pos", _strobe_pos_a)
+		_pool_mat.set_shader_parameter("strobe_strength", energy_scale if lit else 0.0)
+		_pool_mat.set_shader_parameter("strobe_phase", fmod(_strobe_phase_t * 3.25, 1.0))
+
 	for mat: ShaderMaterial in _asphalt_mats:
 		if mat == null:
 			continue
@@ -498,8 +643,10 @@ func _update_emergency_strobes(dt: float, force: bool) -> void:
 
 
 func _update_state(force: bool) -> void:
-	if not is_instance_valid(_wx):
+	if not is_instance_valid(_wx) or _cones_root == null:
 		return
+	_ensure_engine_fx()
+	_update_engine_fx_state()
 	var night := clampf(_wx.night_factor, 0.0, 1.0)
 	var rain := clampf(_wx.rain_intensity, 0.0, 1.0)
 	# Same haze curve as WeatherLightingController.apply_all()
@@ -521,19 +668,33 @@ func _update_state(force: bool) -> void:
 	_last_state = state
 
 	var on := night >= NIGHT_ON
+	var wet := _effective_wetness()
 	_cones_root.visible = on
-	_pools_root.visible = on
+	_pools_root.visible = on or wet > POOL_WET_ON
 	_skyline_glow.visible = on
 	_sky_mat.set_shader_parameter("night_factor", night)
+	if _pools_root.visible:
+		_pool_mat.set_shader_parameter("night_factor", night)
+		_pool_mat.set_shader_parameter("fog_density", density)
+		_pool_mat.set_shader_parameter("wetness", wet)
+		_pool_mat.set_shader_parameter("rain_intensity", rain)
 	if not on:
 		return
-	for mat: ShaderMaterial in [_cone_mat, _pool_mat, _glow_mat]:
+	for mat: ShaderMaterial in [_cone_mat, _glow_mat]:
 		mat.set_shader_parameter("night_factor", night)
 		mat.set_shader_parameter("fog_density", density)
 	_cone_mat.set_shader_parameter("rain_fog_boost", boost)
-	_pool_mat.set_shader_parameter("road_wetness", _wx.road_wetness)
-	_pool_mat.set_shader_parameter("rain_intensity", rain)
 	_glow_mat.set_shader_parameter("cloud_cover", clampf(_wx.cloud_cover, 0.0, 1.0))
+
+
+## WeatherLightingController never lets road_wetness drop below 0.14, even on a dry clear day.
+func _effective_wetness() -> float:
+	if not is_instance_valid(_wx):
+		return 0.0
+	var rain := clampf(_wx.rain_intensity, 0.0, 1.0)
+	if rain <= 0.02 and _wx.road_wetness <= 0.165:
+		return 0.0
+	return clampf(maxf(_wx.road_wetness, rain), 0.0, 1.0)
 
 
 # =============================================================================
@@ -573,22 +734,20 @@ func _hash01(x: float, z: float, salt: float) -> float:
 	return fposmod(sin(x * 12.9898 + z * 78.233 + salt * 37.719) * 43758.5453, 1.0)
 
 
-## Splits [Transform3D, Color, Color custom] items into CHUNK_SIZE cells, one MultiMesh each.
+## Splits [Transform3D, Color, Color custom] items into `cell` metre squares, one MultiMesh each.
+## With `hard_cull` > 0 that is the chunks' visibility_range_end, whatever `reach` is.
 func _spawn_chunks(prefix: String, mesh: Mesh, mat: Material, items: Array, reach: float,
-		use_colors: bool, parent: Node3D) -> int:
+		use_colors: bool, parent: Node3D, cell: float = CHUNK_SIZE, shift_z: float = 0.0, hard_cull: float = 0.0) -> int:
 	var cells: Dictionary = {}
 	for it: Array in items:
 		var o: Vector3 = (it[0] as Transform3D).origin
-		var key := Vector2i(floori(o.x / CHUNK_SIZE), floori(o.z / CHUNK_SIZE))
+		var key := Vector2i(floori(o.x / cell), floori((o.z + shift_z) / cell))
 		if not cells.has(key):
 			cells[key] = []
 		cells[key].append(it)
 	for key: Vector2i in cells:
 		var list: Array = cells[key]
-		var center := Vector3.ZERO
-		for it: Array in list:
-			center += (it[0] as Transform3D).origin
-		center /= float(list.size())
+		var center := _items_bounds(list).get_center()
 		var mm := MultiMesh.new()
 		mm.transform_format = MultiMesh.TRANSFORM_3D
 		mm.use_colors = use_colors
@@ -611,9 +770,31 @@ func _spawn_chunks(prefix: String, mesh: Mesh, mat: Material, items: Array, reac
 		mmi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 		# The range is measured to the chunk's AABB centre, so pad it by the cell half-diagonal. Each
 		# instance has already faded to nothing at `reach` in the shader: no popping.
-		mmi.visibility_range_end = reach + CHUNK_SIZE * 0.7072
+		mmi.visibility_range_end = hard_cull if hard_cull > 0.0 else reach + cell * 0.7072
 		parent.add_child(mmi)
 	return cells.size()
+
+
+func _items_bounds(list: Array) -> AABB:
+	var box := AABB((list[0][0] as Transform3D).origin, Vector3.ZERO)
+	for it: Array in list:
+		box = box.expand((it[0] as Transform3D).origin)
+	return box
+
+
+## Largest distance from a chunk's centre to one of its items, for the same cells _spawn_chunks() makes.
+func _max_chunk_radius(items: Array, cell: float, shift_z: float) -> float:
+	var cells: Dictionary = {}
+	for it: Array in items:
+		var o: Vector3 = (it[0] as Transform3D).origin
+		var key := Vector2i(floori(o.x / cell), floori((o.z + shift_z) / cell))
+		if not cells.has(key):
+			cells[key] = []
+		cells[key].append(it)
+	var radius := 0.0
+	for key: Vector2i in cells:
+		radius = maxf(radius, _items_bounds(cells[key]).size.length() * 0.5)
+	return radius
 
 
 # =============================================================================
@@ -712,14 +893,14 @@ func _build_neon_pools() -> void:
 	_pools_root = Node3D.new()
 	_pools_root.name = "NeonPools"
 	add_child(_pools_root)
-	_pool_mat.set_shader_parameter("fade_end_m", POOL_RANGE)
 
 	stats["pools_hawthorne"] = _add_street_pools("hawthorne", HAWTHORNE_POOLS, 1.0)
 	stats["pools_belmont"] = _add_street_pools("belmont", BELMONT_POOLS, 0.9)
-	stats["pools_division"] = _add_street_pools("division", DIVISION_POOLS, 0.9)
+	stats["pools_division"] = _add_street_pools("division", DIVISION_POOLS, 0.9, 0.45)
+	stats["pools_chavez"] = _add_chavez_pools()
 	for p: Array in APRON_POOLS:
 		# sample_height() already returns the top of the concrete pad here
-		_add_pool(p[0], p[1], p[2], p[3], 0.0, p[4], p[5], p[6], 0.7)
+		_add_pool(p[0], p[1], p[2], p[3], 0.0, p[4], p[5], p[6], 0.7, 0.25)
 	stats["pools_apron"] = APRON_POOLS.size()
 
 	var quad := _array_mesh(
@@ -727,13 +908,21 @@ func _build_neon_pools() -> void:
 		PackedVector3Array([Vector3.UP, Vector3.UP, Vector3.UP, Vector3.UP]),
 		PackedInt32Array([0, 1, 2, 0, 2, 3]))
 	stats["pools"] = _pool_items.size()
-	stats["pool_chunks"] = _spawn_chunks("Pools", quad, _pool_mat, _pool_items, POOL_RANGE, true, _pools_root)
+	# Every pool has faded out in the shader before its chunk reaches the hard cull distance
+	var reach := POOL_CULL - _max_chunk_radius(_pool_items, POOL_CELL, POOL_CELL_SHIFT_Z) - POOL_STREAK_MARGIN
+	_pool_mat.set_shader_parameter("fade_start_m", reach * 0.72)
+	_pool_mat.set_shader_parameter("fade_end_m", reach)
+	stats["pool_reach_m"] = reach
+	stats["pool_chunks"] = _spawn_chunks("Pools", quad, _pool_mat, _pool_items, reach, true, _pools_root,
+			POOL_CELL, POOL_CELL_SHIFT_Z, POOL_CULL)
+	for c: Node in _pools_root.get_children():
+		(c as GeometryInstance3D).extra_cull_margin = POOL_STREAK_MARGIN
 	_pool_items.clear()
 
 
 ## One pool on the sidewalk and one longer reflection on the asphalt per row. They are separate quads
 ## because the curb puts the two surfaces at different heights.
-func _add_street_pools(street: String, rows: Array, gain: float) -> int:
+func _add_street_pools(street: String, rows: Array, gain: float, accent: float = 1.0) -> int:
 	var spec: Dictionary = STREETS[street]
 	var hw: float = spec["hw"]
 	var before := _pool_items.size()
@@ -743,20 +932,31 @@ func _add_street_pools(street: String, rows: Array, gain: float) -> int:
 		var half: float = r[2]
 		var bright: float = gain * (float(r[4]) if r.size() > 4 else 1.0)
 		var cz := _center_z(spec["line"], x)
-		_add_pool(x, cz + side * (hw + float(spec["walk"])), half, 2.7, WALK_Y, r[3], bright * 0.55, 0.0, 0.45)
-		_add_pool(x, cz + side * (hw - 3.2), half * 1.15, 4.6, ROAD_Y, r[3], bright * 0.72, 0.0, 1.0)
+		_add_pool(x, cz + side * (hw + float(spec["walk"])), half, 2.7, WALK_Y, r[3], bright * 0.55, 0.0, 0.45, accent * 0.5)
+		_add_pool(x, cz + side * (hw - 3.2), half * 1.15, 4.6, ROAD_Y, r[3], bright * 0.72, 0.0, 1.0, accent)
 	return _pool_items.size() - before
 
 
+func _add_chavez_pools() -> int:
+	for r: Array in CHAVEZ_POOLS:
+		var z: float = r[0]
+		# _center_z() interpolates the second column by the first, so it also serves [z, x] lines
+		var x := _center_z(CHAVEZ_LINE, z) + float(r[1]) * CHAVEZ_LANE
+		# The station pad is flat and sample_height() already returns its surface there
+		var surface := 0.03 if z >= -18.0 and z <= 15.0 else ROAD_Y
+		_add_pool(x, z, 2.6, r[2], surface, r[3], r[4], 0.0, 1.0, 0.8)
+	return CHAVEZ_POOLS.size()
+
+
 func _add_pool(x: float, z: float, half_x: float, half_z: float, surface: float, color_name: String,
-		bright: float, pulse: float, ripple: float) -> void:
+		bright: float, pulse: float, ripple: float, accent: float = 0.0) -> void:
 	var up := Vector3.UP if surface == 0.0 else _wd.sample_normal(x, z, 4.0)
 	var right := (Vector3.RIGHT - up * up.x).normalized()
 	var basis_ := Basis(right * half_x, up, right.cross(up) * half_z)
 	var pos := Vector3(x, _wd.sample_height(x, z) + surface + POOL_LIFT, z)
 	var col: Color = (NEON[color_name] as Color).srgb_to_linear()
 	col.a = bright
-	_pool_items.append([Transform3D(basis_, pos), col, Color(_hash01(x, z, 5.0), pulse, ripple, 0.0)])
+	_pool_items.append([Transform3D(basis_, pos), col, Color(_hash01(x, z, 5.0), pulse, ripple, accent)])
 
 
 func _center_z(line: Array, x: float) -> float:
@@ -1028,3 +1228,181 @@ func _string(st: SurfaceTool, a: Vector3, b: Vector3, col: Color) -> void:
 	var l := a.distance_to(b)
 	_quad(st, [a - wide, b - wide, b + wide, a + wide],
 		[Vector2(0, -1), Vector2(l, -1), Vector2(l, 1), Vector2(0, 1)], n, Vector2(G_STRING, 0), col)
+
+
+# =============================================================================
+# 4. ENGINE 9 HEADLIGHT BEAMS & STEAM
+# =============================================================================
+
+## Attaches the beams and steam to the primary strobe source if it is a rig with headlights. Without one
+## (or before its _ready() has built them) this does nothing and the next state update tries again.
+func _ensure_engine_fx() -> void:
+	if _beam_mat == null:
+		return
+	if is_instance_valid(_engine_fx_rig) and _engine_fx_rig == _strobe_primary and is_instance_valid(_beam_node):
+		return
+	if is_instance_valid(_beam_node):
+		_beam_node.queue_free()
+	if is_instance_valid(_steam_node):
+		_steam_node.queue_free()
+	_beam_node = null
+	_steam_node = null
+	_engine_fx_rig = null
+	_rig_pos_valid = false
+	if not is_instance_valid(_strobe_primary):
+		return
+	# Untyped reads: a freed object or a missing property must not raise an error here
+	var lamp: Variant = _strobe_primary.get("headlight_l")
+	if not is_instance_valid(lamp) or not lamp is Node3D:
+		return
+	var mount := (lamp as Node3D).get_parent() as Node3D
+	if mount == null:
+		return
+	_engine_fx_rig = _strobe_primary
+
+	_beam_node = _engine_fx_node("V12_HeadlightBeams", _beam_mesh(), _beam_mat, ENGINE_FX_RANGE, mount)
+	var far_z := (HEADLIGHT_L.z - BEAM_LENGTH) * BEAM_HIGH_SCALE - 2.0
+	_beam_node.custom_aabb = AABB(Vector3(-5.0, -4.0, far_z), Vector3(10.0, 9.0, -far_z - 4.0))
+	_steam_node = _engine_fx_node("V12_EngineSteam", _steam_mesh(), _steam_mat, STEAM_RANGE, mount)
+	_steam_node.custom_aabb = AABB(Vector3(-6.0, -1.0, -10.0), Vector3(12.0, 6.0, 20.0))
+	_steam_mat.set_shader_parameter("fade_end_m", STEAM_RANGE - 6.0)
+	stats["engine_fx_draw_calls"] = 2
+
+
+func _engine_fx_node(node_name: String, mesh: Mesh, mat: Material, reach: float, mount: Node3D) -> MeshInstance3D:
+	var mi := MeshInstance3D.new()
+	mi.name = node_name
+	mi.mesh = mesh
+	mi.material_override = mat
+	mi.layers = LAYER_NO_MIRRORS
+	mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	mi.visibility_range_end = reach
+	mi.visible = false
+	mount.add_child(mi)
+	return mi
+
+
+## Both cones in one mesh, UV.y running from lamp to far end.
+func _beam_mesh() -> ArrayMesh:
+	var verts := PackedVector3Array()
+	var normals := PackedVector3Array()
+	var uvs := PackedVector2Array()
+	var phases := PackedVector2Array()
+	var indices := PackedInt32Array()
+	for lamp: Vector3 in [HEADLIGHT_L, HEADLIGHT_R]:
+		var toe := deg_to_rad(BEAM_TOE_DEG) * signf(lamp.x)
+		var aim := Basis(Vector3.UP, toe) * Basis(Vector3.RIGHT, deg_to_rad(BEAM_PITCH_DEG))
+		var first := verts.size()
+		for i in range(BEAM_SIDES + 1):
+			var a := TAU * float(i) / float(BEAM_SIDES)
+			# Low beams are wider than tall
+			var dir := Vector3(cos(a) * 1.25, sin(a) * 0.72, 0.0)
+			var out := Vector3(cos(a) * 0.72, sin(a) * 1.25, 0.0).normalized()
+			var n := aim * (out * BEAM_LENGTH + Vector3.BACK * (BEAM_END_RADIUS - BEAM_START_RADIUS)).normalized()
+			verts.append(lamp + aim * (dir * BEAM_START_RADIUS))
+			verts.append(lamp + aim * (dir * BEAM_END_RADIUS + Vector3.FORWARD * BEAM_LENGTH))
+			for end: float in [0.0, 1.0]:
+				normals.append(n)
+				uvs.append(Vector2(float(i) / float(BEAM_SIDES), end))
+				phases.append(Vector2(lamp.x * 1.9, 0.0))
+			if i < BEAM_SIDES:
+				var k := first + i * 2
+				indices.append_array(PackedInt32Array([k, k + 1, k + 2, k + 1, k + 3, k + 2]))
+	var arrays: Array = []
+	arrays.resize(Mesh.ARRAY_MAX)
+	arrays[Mesh.ARRAY_VERTEX] = verts
+	arrays[Mesh.ARRAY_NORMAL] = normals
+	arrays[Mesh.ARRAY_TEX_UV] = uvs
+	arrays[Mesh.ARRAY_TEX_UV2] = phases
+	arrays[Mesh.ARRAY_INDEX] = indices
+	var mesh := ArrayMesh.new()
+	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
+	return mesh
+
+
+## Four coincident vertices per puff; the shader spreads them into a billboard.
+func _steam_mesh() -> ArrayMesh:
+	var verts := PackedVector3Array()
+	var colors := PackedColorArray()
+	var uvs := PackedVector2Array()
+	var indices := PackedInt32Array()
+	for i in range(STEAM_GRILLE_PUFFS + STEAM_EXHAUST_PUFFS):
+		var exhaust := i >= STEAM_GRILLE_PUFFS
+		var f := float(i)
+		var p := STEAM_EXHAUST if exhaust else STEAM_GRILLE
+		if exhaust:
+			p += Vector3(0.05, 0.05, 0.10) * (_hash01(f, 1.0, 11.0) - 0.5)
+		else:
+			p += Vector3(1.5 * (_hash01(f, 1.0, 12.0) - 0.5), 0.55 * (_hash01(f, 2.0, 13.0) - 0.5), 0.0)
+		# Even spacing in age keeps the plume continuous
+		var n := float(STEAM_EXHAUST_PUFFS if exhaust else STEAM_GRILLE_PUFFS)
+		var seed_v := fposmod((f + 0.5 * _hash01(f, 3.0, 14.0)) / n, 1.0)
+		var size := (0.34 if exhaust else 0.42) * (0.8 + 0.4 * _hash01(f, 4.0, 15.0))
+		for uv: Vector2 in [Vector2(0, 0), Vector2(1, 0), Vector2(1, 1), Vector2(0, 1)]:
+			verts.append(p)
+			uvs.append(uv)
+			colors.append(Color(seed_v, 1.0 if exhaust else 0.0, size, 0.5))
+		var k := i * 4
+		indices.append_array(PackedInt32Array([k, k + 1, k + 2, k, k + 2, k + 3]))
+	var arrays: Array = []
+	arrays.resize(Mesh.ARRAY_MAX)
+	arrays[Mesh.ARRAY_VERTEX] = verts
+	arrays[Mesh.ARRAY_COLOR] = colors
+	arrays[Mesh.ARRAY_TEX_UV] = uvs
+	arrays[Mesh.ARRAY_INDEX] = indices
+	var mesh := ArrayMesh.new()
+	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
+	return mesh
+
+
+## Engine 9 has no headlight switch: low beams are always on and `headlights_high` adds high beams.
+## A `headlights_on` property is honoured if the controller ever gets one.
+func _update_engine_fx_state() -> void:
+	if not is_instance_valid(_beam_node) or not is_instance_valid(_steam_node) or not is_instance_valid(_wx):
+		return
+	var night := clampf(_wx.night_factor, 0.0, 1.0)
+	var rain := clampf(_wx.rain_intensity, 0.0, 1.0)
+	var fog := clampf(1.0 - inverse_lerp(350.0, 6000.0, _wx.visibility_m), 0.0, 1.0)
+
+	var switch: Variant = _engine_fx_rig.get("headlights_on")
+	var lamps_on := bool(switch) if typeof(switch) == TYPE_BOOL else true
+	var high_flag: Variant = _engine_fx_rig.get("headlights_high")
+	var high := bool(high_flag) if typeof(high_flag) == TYPE_BOOL else false
+
+	# Beams need darkness or something in the air to scatter from
+	var dark := smoothstep(0.08, 0.45, night)
+	var air := maxf(rain, fog * 0.8)
+	var beam := maxf(dark * (0.55 + 0.45 * air), 0.30 * smoothstep(0.15, 0.7, air)) * (1.45 if high else 1.0)
+	_beam_node.visible = lamps_on and beam > 0.01
+	if _beam_node.visible:
+		_beam_mat.set_shader_parameter("beam_strength", beam)
+		_beam_mat.set_shader_parameter("rain_scatter", rain)
+		_beam_mat.set_shader_parameter("length_scale", BEAM_HIGH_SCALE if high else 1.0)
+
+	var steam := maxf(smoothstep(STEAM_RAIN_ON, 0.45, rain), 0.55 * dark)
+	_steam_node.visible = steam > 0.01
+	if _steam_node.visible:
+		_steam_mat.set_shader_parameter("steam_strength", steam * (1.0 - smoothstep(4.0, 13.0, _rig_velocity.length())))
+		# Unshaded, so dim it by hand: grey daylight to streetlight-amber night
+		_steam_mat.set_shader_parameter("steam_color", Color(0.78, 0.83, 0.88).lerp(Color(0.40, 0.33, 0.28), dark))
+
+
+## Puffs hang in the air while the rig drives on: 30 Hz, only while the steam is visible.
+func _update_steam_drift(dt: float) -> void:
+	if not is_instance_valid(_steam_node) or not _steam_node.visible or not _engine_fx_rig.is_inside_tree():
+		_rig_pos_valid = false
+		return
+	var p := _engine_fx_rig.global_position
+	if _rig_pos_valid and dt > 0.0001:
+		var v := (p - _rig_last_pos) / dt
+		if v.length_squared() > 2500.0:
+			v = Vector3.ZERO   # Teleported
+		_rig_velocity = _rig_velocity.lerp(v, clampf(dt * 5.0, 0.0, 1.0))
+	else:
+		_rig_velocity = Vector3.ZERO
+	_rig_last_pos = p
+	_rig_pos_valid = true
+	var blow := deg_to_rad(_wx.wind_dir_deg + 180.0) if is_instance_valid(_wx) else 0.0
+	var wind := clampf(_wx.wind_speed_mph * 0.04, 0.05, 0.7) if is_instance_valid(_wx) else 0.1
+	_steam_mat.set_shader_parameter("drift_velocity",
+			Vector3(sin(blow) * wind, 0.0, -cos(blow) * wind) - _rig_velocity)

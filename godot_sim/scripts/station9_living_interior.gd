@@ -6,6 +6,12 @@ extends Node3D
 ## w/ coffee pot, nightstands, floor & bedside reading lamps), Layer-5 solid colliders,
 ## 75 m distance culling (ZERO GPU cost outside Station 9), and 2 warm shadowless ceiling lights.
 ##
+## V12 lived-in layer (6 draw calls in total, no shadow casters, no extra lights):
+##   - Bay 1 & 2 fluorescent tube fixtures that dim and turn red while the BOEC alarm runs
+##   - Bay status board with a live turnout timer, redrawn into one ImageTexture
+##   - Floor 1 drip coffee station with steam, set dining table, newspaper and framed 1912 firehouse blueprint
+##   - Floor 2 personal locker bank and bedside belongings
+##
 ## Usage in main.gd (after world_data is loaded):
 ##   var st9_interior := Station9LivingInterior.new()
 ##   add_child(st9_interior)
@@ -25,6 +31,21 @@ const ALARM_AUTO_DIM_SEC := 18.0
 const FLOOR1_Y := 0.16
 const FLOOR2_Y := 4.19
 const NORTH_WALL_Z := -13.53   # Bay 2 brick, faces +Z (same as PFRStation9Gear)
+
+# V12 props, measured from station9_v4_pbr.glb (Y relative to st9_z0)
+const TRUSS_BOTTOM_Y := 5.98
+const TUBE_TRUSS_X: Array[float] = [-15.0, -11.2, -7.4, -3.6]
+const TUBE_LANE_Z: Array[float] = [-3.35, -9.10]     # Bay 1, Bay 2: opposite side from the exhaust rails
+const BAY_SOUTH_WALL_Z := -1.24                      # faces -Z
+const HALL_NORTH_WALL_Z := -0.88                     # other side of the same wall, faces +Z
+const BAY_BOARD_POS := Vector3(-1.75, 2.95, BAY_SOUTH_WALL_Z)
+const BAY_BOARD_SIZE := Vector2(1.92, 0.96)
+const BAY_BOARD_PX := Vector2i(480, 240)
+const COUNTER_TOP_Y := 1.10                          # Floor 1 stainless back counter
+const LONG_TABLE_TOP_Y := 0.98                       # Floor 1 oak table, X -22.4..-18.0, Z 5.475..6.725
+const TURNOUT_GOAL_SEC := 80                         # NFPA 1710 turnout goal for fire calls
+const TURNOUT_MAX_SEC := 600
+const SHIFTS: Array[String] = ["A", "B", "C"]
 
 # 4 Floor 2 East Dormitory Bunks (all cleanly inside DORM bounds, clear of stairwell X > +0.5 & brass pole (1.5, -2.03))
 const DORM_BUNK_SPECS: Array[Dictionary] = [
@@ -101,6 +122,15 @@ var _status_e9: String = "IN QUARTERS"
 var _status_c4: String = "IN QUARTERS"
 var _status_call: String = "STANDBY — NO ACTIVE DISPATCH"
 
+# V12 bay status board, turnout timer & tube fixtures
+var _tube_mat: ShaderMaterial
+var _board_img: Image
+var _board_tex: ImageTexture
+var _turnout_running: bool = false
+var _turnout_sec: float = 0.0
+var _turnout_shown: int = -1
+var _status_m9: String = "IN QUARTERS"
+
 # Shared procedural accent PBR materials
 var _mat_oak: StandardMaterial3D
 var _mat_oak_dark: StandardMaterial3D
@@ -167,6 +197,13 @@ func setup(wd: WorldData) -> void:
 	# --- BOEC RED STATION ALERTING LIGHT BARS + SHADOWLESS RED ALARM LIGHT (IDLE = OFF) ---
 	_add_boec_station_alerting_system()
 
+	# --- V12 LIVED-IN LAYER (6 draw calls, no shadow casters) ---
+	_add_bay_tube_fixtures()
+	_add_bay_status_board()
+	_add_floor1_lived_in_props()
+	_add_printed_matter()
+	_add_floor2_lived_in_props()
+
 	# --- 2 WARM SHADOWLESS INTERIOR CEILING LIGHTS (distance-faded cleanly at 75 m) ---
 	_add_warm_ceiling_lights()
 	_add_interior_reflection_probe_and_ceiling_seal()
@@ -177,12 +214,19 @@ func setup(wd: WorldData) -> void:
 
 
 func _process(delta: float) -> void:
+	if _turnout_running:
+		_turnout_sec += delta
+		if _turnout_sec >= float(TURNOUT_MAX_SEC):
+			_turnout_running = false
+		if int(_turnout_sec) != _turnout_shown:
+			_draw_turnout_timer()
+			_push_board()
 	if not _alarm_active:
-		set_process(false)
+		set_process(_turnout_running)
 		return
 	_alarm_elapsed += delta
 	if _alarm_elapsed >= ALARM_AUTO_DIM_SEC:
-		trigger_station_alarm(false)
+		_set_alarm(false)                                     # The lights rest; the turnout clock keeps counting
 		return
 
 	# Smooth authentic PF&R BOEC red station alerting pulse w/ graceful fade-out in final 2.5s
@@ -196,11 +240,22 @@ func _process(delta: float) -> void:
 		alarm_light.light_energy = 3.2 * pulse * env
 	if bay_alarm_light != null and is_instance_valid(bay_alarm_light):
 		bay_alarm_light.light_energy = 3.2 * pulse * env
+	if _tube_mat != null:
+		_tube_mat.set_shader_parameter("alarm", env)
+		_tube_mat.set_shader_parameter("pulse", pulse)
 
 
 ## Activates or clears the Portland Fire BOEC Red Station Alerting lights across Floor 1 & Floor 2.
 ## Auto-dims after 18s; dedicated shadowless red OmniLight3D stays visible=false when idle (zero FPS cost).
+## Also starts the turnout clock on the bay board; clearing the alarm stops and resets it.
 func trigger_station_alarm(active: bool) -> void:
+	_turnout_running = active
+	_turnout_sec = 0.0
+	_set_alarm(active)
+	_draw_board()
+
+
+func _set_alarm(active: bool) -> void:
 	_alarm_active = active
 	_alarm_elapsed = 0.0
 	if active:
@@ -213,6 +268,8 @@ func trigger_station_alarm(active: bool) -> void:
 		if bay_alarm_light != null and is_instance_valid(bay_alarm_light):
 			bay_alarm_light.light_energy = 3.0
 			bay_alarm_light.visible = true
+		if _tube_mat != null:
+			_tube_mat.set_shader_parameter("alarm", 1.0)
 		set_process(true)
 	else:
 		if _mat_alarm_led != null:
@@ -224,11 +281,24 @@ func trigger_station_alarm(active: bool) -> void:
 		if bay_alarm_light != null and is_instance_valid(bay_alarm_light):
 			bay_alarm_light.light_energy = 0.0
 			bay_alarm_light.visible = false
-		set_process(false)
+		if _tube_mat != null:
+			_tube_mat.set_shader_parameter("alarm", 0.0)
+		set_process(_turnout_running)
 
 
 func is_station_alarm_active() -> bool:
 	return _alarm_active
+
+
+## Seconds since the last dispatch tone, or -1 when no turnout is being timed.
+func get_turnout_seconds() -> float:
+	return _turnout_sec if _turnout_running else -1.0
+
+
+## MEDIC 9 line of the bay board (update_status_board() covers ENGINE 9 and CHIEF 4).
+func set_medic_status(m9_status: String) -> void:
+	_status_m9 = m9_status.strip_edges().to_upper() if not m9_status.strip_edges().is_empty() else "IN QUARTERS"
+	_draw_board()
 
 
 ## Returns world-space anchors for all 4 Floor 2 dormitory bunks (using _z0 + FLOOR2_Y)
@@ -278,6 +348,7 @@ func update_status_board(e9_status: String, c4_status: String, call_text: String
 		_status_call_lbl.text = "ACTIVE CALL:\n%s" % _status_call
 		var is_standby := ("STANDBY" in _status_call or "NONE" in _status_call or "NO ACTIVE" in _status_call)
 		_status_call_lbl.modulate = Color(0.68, 0.86, 0.96) if is_standby else Color(1.0, 0.80, 0.24)
+	_draw_board()
 
 
 func get_status_board_state() -> Dictionary:
@@ -504,8 +575,8 @@ func _add_boec_station_alerting_system() -> void:
 	alarm_light.omni_attenuation = 1.20
 	alarm_light.shadow_enabled = false
 	alarm_light.distance_fade_enabled = true
-	alarm_light.distance_fade_begin = VIS_END - VIS_MARGIN
-	alarm_light.distance_fade_length = VIS_MARGIN
+	alarm_light.distance_fade_begin = 26.0
+	alarm_light.distance_fade_length = 12.0
 	alarm_light.visible = false
 	floor2_root.add_child(alarm_light)
 
@@ -519,8 +590,8 @@ func _add_boec_station_alerting_system() -> void:
 	bay_alarm_light.omni_attenuation = 1.20
 	bay_alarm_light.shadow_enabled = false
 	bay_alarm_light.distance_fade_enabled = true
-	bay_alarm_light.distance_fade_begin = VIS_END - VIS_MARGIN
-	bay_alarm_light.distance_fade_length = VIS_MARGIN
+	bay_alarm_light.distance_fade_begin = 26.0
+	bay_alarm_light.distance_fade_length = 12.0
 	bay_alarm_light.visible = false
 	floor1_root.add_child(bay_alarm_light)
 
@@ -543,8 +614,11 @@ func _build_boec_alert_bar(parent: Node3D, bar_name: String, rel_pos: Vector3, y
 
 func _add_warm_ceiling_lights() -> void:
 	var specs := [
-		[floor1_root, "IntLiving_F1_CeilingWarm", Vector3(-14.2, FLOOR1_Y + 3.40, 3.4), Color(1.0, 0.87, 0.68), 2.4, 15.0],
-		[floor2_root, "IntLiving_F2_CeilingWarm", Vector3(-14.5, FLOOR2_Y + 3.05, 3.8), Color(1.0, 0.85, 0.64), 2.8, 17.0],
+		[floor1_root, "IntLiving_F1_CeilingWarm", Vector3(-14.2, FLOOR1_Y + 3.40, 3.4), Color(1.0, 0.87, 0.68), 2.4, 15.0, 1.35],
+		[floor2_root, "IntLiving_F2_CeilingWarm", Vector3(-14.5, FLOOR2_Y + 3.05, 3.8), Color(1.0, 0.85, 0.64), 2.8, 17.0, 1.35],
+		# Subtle warm-white shadowless bay fill lights under overhead fluorescent rows (crisp bay floor & navy uniform rim separation!)
+		[floor1_root, "Bay1_FluorescentFill",     Vector3(-9.3,  5.25,          -3.35), Color(1.0, 0.94, 0.86), 1.35, 11.5, 1.25],
+		[floor1_root, "Bay2_FluorescentFill",     Vector3(-7.4,  5.25,          -9.10), Color(1.0, 0.94, 0.86), 1.35, 11.5, 1.25],
 	]
 	for sp in specs:
 		var parent: Node3D = sp[0]
@@ -554,11 +628,11 @@ func _add_warm_ceiling_lights() -> void:
 		l.light_color = sp[3]
 		l.light_energy = sp[4]
 		l.omni_range = sp[5]
-		l.omni_attenuation = 1.35
+		l.omni_attenuation = sp[6]
 		l.shadow_enabled = false
 		l.distance_fade_enabled = true
-		l.distance_fade_begin = VIS_END - VIS_MARGIN
-		l.distance_fade_length = VIS_MARGIN
+		l.distance_fade_begin = 26.0
+		l.distance_fade_length = 12.0
 		parent.add_child(l)
 		interior_lights.append(l)
 
@@ -636,7 +710,7 @@ func _build_floor_lamp(parent: Node3D, rel_pos: Vector3) -> void:
 	bulb.omni_range = 6.0
 	bulb.shadow_enabled = false
 	bulb.distance_fade_enabled = true
-	bulb.distance_fade_begin = 60.0
+	bulb.distance_fade_begin = 26.0
 	bulb.distance_fade_length = 12.0
 	g.add_child(bulb)
 
@@ -885,6 +959,369 @@ static func _unit_status_color(status_txt: String) -> Color:
 
 
 # =============================================================================
+# V12 LIVED-IN LAYER: 6 DRAW CALLS (tubes, board, printed matter, steam, one prop batch per floor)
+# =============================================================================
+
+const TUBE_SHADER := """
+shader_type spatial;
+uniform float alarm = 0.0;
+uniform float pulse = 0.5;
+varying flat float lit;
+varying flat float seed;
+float hash(float n) { return fract(sin(n * 78.233) * 43758.5453); }
+void vertex() {
+	lit = 1.0 - COLOR.a;
+	seed = float(INSTANCE_ID);
+}
+void fragment() {
+	ALBEDO = COLOR.rgb;
+	ROUGHNESS = 0.38;
+	// Ballast hum: a faint ripple on every tube, and one ageing fixture that stutters now and then
+	float hum = 0.975 + 0.025 * sin(TIME * 37.0 + seed * 2.4);
+	float slot = floor(TIME * 0.35 + seed * 3.7);
+	float tired = step(abs(seed - 5.0), 0.1) * step(0.72, hash(slot + seed));
+	hum *= 1.0 - tired * 0.55 * step(0.5, hash(floor(TIME * 17.0)));
+	vec3 white = vec3(1.0, 0.90, 0.74) * 2.6 * hum * (0.94 + 0.12 * hash(seed + 4.0));
+	vec3 red = vec3(1.0, 0.10, 0.05) * (0.35 + 1.5 * pulse);
+	EMISSION = lit * mix(white, red, alarm * 0.88);
+}
+"""
+
+
+func _add_bay_tube_fixtures() -> void:
+	## Eight-foot twin-tube strip fixtures bolted under the bay trusses, one lane per bay.
+	var g := DetailedBuildingInteriors.Geo.new()
+	var enamel := Color(0.80, 0.80, 0.77)
+	var tube := Color(0.95, 0.93, 0.88, 0.0)                     # alpha 0 = glows
+	g.box(0.0, -0.045, 0.0, 2.44, 0.09, 0.13, enamel)
+	g.box(0.0, -0.098, 0.0, 2.40, 0.016, 0.30, enamel)
+	for sx: float in [-1.0, 1.0]:
+		g.box(sx * 1.205, -0.125, 0.0, 0.03, 0.055, 0.26, enamel.darkened(0.25))
+	for sz: float in [-1.0, 1.0]:
+		g.box(0.0, -0.128, sz * 0.075, 2.37, 0.036, 0.036, tube)
+	var sh := Shader.new()
+	sh.code = TUBE_SHADER
+	_tube_mat = ShaderMaterial.new()
+	_tube_mat.shader = sh
+	var mm := MultiMesh.new()
+	mm.transform_format = MultiMesh.TRANSFORM_3D
+	mm.mesh = g.commit(_tube_mat)
+	mm.instance_count = TUBE_TRUSS_X.size() * TUBE_LANE_Z.size()
+	var i := 0
+	for z in TUBE_LANE_Z:
+		for x in TUBE_TRUSS_X:
+			mm.set_instance_transform(i, Transform3D(Basis.IDENTITY, Vector3(x, TRUSS_BOTTOM_Y, z)))
+			i += 1
+	var mmi := MultiMeshInstance3D.new()
+	mmi.name = "Bay_FluorescentTubes"
+	mmi.multimesh = mm
+	mmi.position = Vector3(0.0, _z0, 0.0)
+	_configure_visuals(mmi, false)
+	floor1_root.add_child(mmi)
+
+
+func _add_batch(parent: Node3D, node_name: String, mesh: ArrayMesh) -> MeshInstance3D:
+	var mi := MeshInstance3D.new()
+	mi.name = node_name
+	mi.mesh = mesh
+	mi.position = Vector3(0.0, _z0, 0.0)
+	_configure_visuals(mi, false)
+	parent.add_child(mi)
+	return mi
+
+
+func _vertex_color_material() -> StandardMaterial3D:
+	var m := StandardMaterial3D.new()
+	m.vertex_color_use_as_albedo = true
+	m.vertex_color_is_srgb = true
+	m.roughness = 0.45
+	m.metallic = 0.08
+	return m
+
+
+func _add_floor1_lived_in_props() -> void:
+	var g := DetailedBuildingInteriors.Geo.new()
+	var steel := Color(0.72, 0.74, 0.77)
+	var black := Color(0.09, 0.09, 0.10)
+	var coffee := Color(0.15, 0.08, 0.04)
+	var cream := Color(0.93, 0.90, 0.83)
+	var navy := Color(0.14, 0.20, 0.34)
+	var red := Color(0.66, 0.10, 0.09)
+
+	# Commercial twin-warmer drip brewer on the stainless back counter, left of the range hood. Faces -Z (the room)
+	var c := Vector3(-15.05, COUNTER_TOP_Y, 7.66)
+	g.box(c.x, c.y + 0.03, c.z, 0.42, 0.06, 0.44, steel)
+	g.box(c.x, c.y + 0.26, c.z + 0.15, 0.42, 0.40, 0.14, steel)
+	g.box(c.x, c.y + 0.50, c.z, 0.42, 0.12, 0.44, steel)
+	g.box(c.x, c.y + 0.50, c.z - 0.223, 0.34, 0.07, 0.006, black)
+	g.box(c.x + 0.10, c.y + 0.50, c.z - 0.228, 0.03, 0.03, 0.006, red)
+	g.cylinder(c.x, c.y + 0.37, c.z - 0.06, 0.055, 0.07, 14, black, 0.085)
+	g.cylinder(c.x, c.y + 0.06, c.z - 0.06, 0.085, 0.01, 16, black)
+	g.cylinder(c.x, c.y + 0.07, c.z - 0.06, 0.078, 0.11, 16, coffee, 0.070)
+	g.cylinder(c.x, c.y + 0.18, c.z - 0.06, 0.070, 0.05, 16, Color(0.66, 0.70, 0.72), 0.045)
+	g.box(c.x, c.y + 0.15, c.z - 0.155, 0.022, 0.12, 0.035, black)
+	g.cylinder(c.x, c.y + 0.56, c.z + 0.04, 0.085, 0.012, 16, black)
+	g.cylinder(c.x, c.y + 0.572, c.z + 0.04, 0.078, 0.11, 16, coffee.lightened(0.05), 0.070)
+	g.cylinder(c.x, c.y + 0.682, c.z + 0.04, 0.070, 0.05, 16, Color(0.66, 0.70, 0.72), 0.045)
+	# Mug row, sugar jar and filter stack beside it
+	for k in range(5):
+		_mug(g, Vector3(c.x + 0.34 + 0.11 * float(k % 3), c.y, c.z - 0.10 + 0.13 * float(floori(float(k) / 3.0))), [cream, navy, red][k % 3])
+	g.cylinder(c.x + 0.36, c.y, c.z + 0.18, 0.045, 0.13, 12, Color(0.90, 0.91, 0.92))
+	g.cylinder(c.x + 0.36, c.y + 0.13, c.z + 0.18, 0.047, 0.018, 12, steel)
+	g.cylinder(c.x + 0.50, c.y, c.z + 0.18, 0.050, 0.07, 14, cream, 0.075)
+
+	# Long oak table: condiment caddy, napkins, shakers, mugs and two cleared plates. The newspaper is printed matter
+	var t := Vector3(-20.20, LONG_TABLE_TOP_Y, 6.10)
+	g.box(t.x, t.y + 0.012, t.z, 0.34, 0.024, 0.18, Color(0.36, 0.22, 0.12))
+	g.box(t.x, t.y + 0.16, t.z, 0.016, 0.30, 0.016, steel)
+	g.cylinder(t.x - 0.12, t.y + 0.024, t.z, 0.032, 0.14, 12, red, 0.028)
+	g.cylinder(t.x - 0.12, t.y + 0.164, t.z, 0.014, 0.04, 8, red, 0.006)
+	g.cylinder(t.x - 0.05, t.y + 0.024, t.z + 0.03, 0.030, 0.13, 12, Color(0.90, 0.70, 0.12), 0.026)
+	g.cylinder(t.x - 0.05, t.y + 0.154, t.z + 0.03, 0.013, 0.04, 8, Color(0.90, 0.70, 0.12), 0.006)
+	g.cylinder(t.x + 0.05, t.y + 0.024, t.z + 0.04, 0.024, 0.11, 10, Color(0.56, 0.12, 0.06))
+	g.cylinder(t.x + 0.05, t.y + 0.134, t.z + 0.04, 0.010, 0.05, 8, Color(0.16, 0.34, 0.18))
+	for sx: float in [0.10, 0.145]:
+		g.cylinder(t.x + sx, t.y + 0.024, t.z - 0.04, 0.019, 0.07, 10, Color(0.88, 0.89, 0.90) if sx < 0.12 else Color(0.25, 0.23, 0.22))
+		g.cylinder(t.x + sx, t.y + 0.094, t.z - 0.04, 0.020, 0.016, 10, steel)
+	g.box(t.x + 0.34, t.y + 0.065, t.z, 0.10, 0.13, 0.13, steel)
+	g.box(t.x + 0.34, t.y + 0.070, t.z, 0.104, 0.09, 0.10, Color(0.95, 0.95, 0.93))
+	for m: Array in [[-1.30, -0.36, navy], [-0.46, 0.38, cream], [0.72, -0.40, red], [1.48, 0.34, cream]]:
+		_mug(g, t + Vector3(m[0], 0.0, m[1]), m[2])
+	for px: float in [-1.60, 1.14]:
+		g.cylinder(t.x + px, t.y, t.z + 0.36, 0.085, 0.012, 20, cream, 0.130)
+		g.box(t.x + px + 0.17, t.y + 0.004, t.z + 0.36, 0.022, 0.006, 0.19, steel)
+
+	# Aluminium frame behind the bay status board
+	var b := BAY_BOARD_POS
+	g.box(b.x, b.y, b.z - 0.020, BAY_BOARD_SIZE.x + 0.08, BAY_BOARD_SIZE.y + 0.08, 0.040, Color(0.56, 0.58, 0.61))
+	g.box(b.x, b.y - BAY_BOARD_SIZE.y * 0.5 - 0.055, b.z - 0.050, BAY_BOARD_SIZE.x * 0.7, 0.018, 0.10, Color(0.56, 0.58, 0.61))
+	for k in range(3):
+		g.box(b.x - 0.30 + 0.16 * float(k), b.y - BAY_BOARD_SIZE.y * 0.5 - 0.037, b.z - 0.060, 0.12, 0.018, 0.018, [red, navy, black][k])
+	# Oak frame for the 1912 blueprint
+	g.box(-13.10, 1.82, HALL_NORTH_WALL_Z + 0.014, 1.26, 0.86, 0.028, Color(0.30, 0.18, 0.09))
+	_add_batch(floor1_root, "Floor1_LivedIn_Batch", g.commit(_vertex_color_material()))
+
+	_add_coffee_steam_particles(floor1_root, Vector3(c.x, c.y + 0.74, c.z + 0.04), "DripCoffee_SteamWisps")
+
+
+func _mug(g: DetailedBuildingInteriors.Geo, at: Vector3, col: Color) -> void:
+	g.cylinder(at.x, at.y, at.z, 0.038, 0.092, 12, col)
+	g.cylinder(at.x, at.y + 0.0925, at.z, 0.033, 0.001, 12, Color(0.15, 0.08, 0.04))
+	g.box(at.x + 0.050, at.y + 0.048, at.z, 0.030, 0.052, 0.012, col)
+
+
+func _add_floor2_lived_in_props() -> void:
+	var g := DetailedBuildingInteriors.Geo.new()
+	# Four personal lockers against the dorm divider (X = -3.93, faces +X): clear of bunk 3, the stairs and the fire pole
+	var body := Color(0.34, 0.37, 0.41)
+	var plates := [Color(0.92, 0.72, 0.16), Color(0.74, 0.12, 0.10), Color(0.92, 0.72, 0.16), Color(0.92, 0.72, 0.16)]
+	var wall_x := -3.93
+	for k in range(4):
+		var z := 0.20 + 0.42 * float(k)
+		g.box(wall_x + 0.235, FLOOR2_Y + 0.05, z, 0.41, 0.10, 0.40, Color(0.10, 0.10, 0.11))
+		g.box(wall_x + 0.235, FLOOR2_Y + 1.00, z, 0.45, 1.80, 0.41, body)
+		g.box(wall_x + 0.465, FLOOR2_Y + 1.00, z, 0.014, 1.74, 0.38, body.lightened(0.10))
+		for v in range(4):
+			g.box(wall_x + 0.474, FLOOR2_Y + 1.52 + 0.045 * float(v), z, 0.005, 0.014, 0.22, Color(0.08, 0.08, 0.09))
+		g.box(wall_x + 0.474, FLOOR2_Y + 1.42, z, 0.005, 0.06, 0.17, plates[k])
+		g.box(wall_x + 0.484, FLOOR2_Y + 1.02, z + 0.14, 0.026, 0.13, 0.022, Color(0.76, 0.78, 0.80))
+	# A duffel and a station cap on top of the bank
+	g.box(wall_x + 0.23, FLOOR2_Y + 2.01, 0.42, 0.30, 0.22, 0.56, Color(0.12, 0.17, 0.28))
+	g.box(wall_x + 0.23, FLOOR2_Y + 2.13, 0.42, 0.04, 0.03, 0.30, Color(0.06, 0.07, 0.08))
+	g.cylinder(wall_x + 0.24, FLOOR2_Y + 1.90, 1.40, 0.095, 0.10, 14, Color(0.10, 0.14, 0.24), 0.080)
+	g.box(wall_x + 0.36, FLOOR2_Y + 1.91, 1.40, 0.10, 0.012, 0.15, Color(0.10, 0.14, 0.24))
+	_add_solid(_body_f2, Vector3(wall_x + 0.235, FLOOR2_Y + 0.95, 0.83), Vector3(0.47, 1.90, 1.68))
+
+	# Bedside belongings on the free front-left corner of each nightstand (top at 0.558)
+	var covers := [Color(0.56, 0.18, 0.14), Color(0.18, 0.34, 0.44), Color(0.78, 0.62, 0.26), Color(0.24, 0.38, 0.26)]
+	for k in range(DORM_BUNK_SPECS.size()):
+		var n: Vector3 = DORM_BUNK_SPECS[k]["nightstand_pos"]
+		g.box(n.x - 0.13, n.y + 0.572, n.z + 0.16, 0.14, 0.028, 0.19, covers[k])
+		g.box(n.x - 0.13, n.y + 0.572, n.z + 0.16, 0.144, 0.018, 0.184, Color(0.93, 0.91, 0.84))
+		g.box(n.x - 0.135, n.y + 0.590, n.z + 0.15, 0.065, 0.008, 0.13, Color(0.05, 0.05, 0.06))
+		g.cylinder(n.x + 0.15, n.y + 0.558, n.z - 0.14, 0.028, 0.10, 12, Color(0.70, 0.80, 0.84), 0.032)
+	_add_batch(floor2_root, "Floor2_LivedIn_Batch", g.commit(_vertex_color_material()))
+
+
+## Blueprint and newspaper share one texture and one two-quad mesh.
+func _add_printed_matter() -> void:
+	var img := Image.create_empty(512, 192, true, Image.FORMAT_RGB8)
+	_paint_blueprint(img)
+	_paint_newspaper(img)
+	img.generate_mipmaps()
+	var mat := StandardMaterial3D.new()
+	mat.albedo_texture = ImageTexture.create_from_image(img)
+	mat.roughness = 0.60
+	mat.texture_filter = BaseMaterial3D.TEXTURE_FILTER_LINEAR_WITH_MIPMAPS_ANISOTROPIC
+	var st := SurfaceTool.new()
+	st.begin(Mesh.PRIMITIVE_TRIANGLES)
+	_uv_quad(st, Vector3(-13.10, 1.82, HALL_NORTH_WALL_Z + 0.031), Vector3(0.58, 0.0, 0.0), Vector3(0.0, 0.38, 0.0), Rect2(0.0, 0.0, 0.5625, 1.0))
+	# Folded in half beside the caddy and read from the south bench
+	var paper := Vector3(-20.92, LONG_TABLE_TOP_Y + 0.010, 6.16)
+	var yaw := Basis(Vector3.UP, deg_to_rad(12.0))
+	_uv_quad(st, paper, yaw * Vector3(0.19, 0.0, 0.0), yaw * Vector3(0.0, 0.0, -0.14), Rect2(0.5625, 0.0, 0.4375, 1.0))
+	st.set_material(mat)
+	_add_batch(floor1_root, "Floor1_PrintedMatter", st.commit())
+
+
+static func _uv_quad(st: SurfaceTool, mid: Vector3, right: Vector3, up: Vector3, uv: Rect2) -> void:
+	var n := right.cross(up).normalized()
+	var corners := [mid - right + up, mid + right + up, mid + right - up, mid - right - up]
+	var uvs := [uv.position, Vector2(uv.end.x, uv.position.y), uv.end, Vector2(uv.position.x, uv.end.y)]
+	for i: int in [0, 1, 2, 0, 2, 3]:
+		st.set_normal(n)
+		st.set_uv(uvs[i])
+		st.add_vertex(corners[i])
+
+
+static func _frame_rect(img: Image, r: Rect2i, w: int, col: Color) -> void:
+	img.fill_rect(Rect2i(r.position, Vector2i(r.size.x, w)), col)
+	img.fill_rect(Rect2i(r.position.x, r.end.y - w, r.size.x, w), col)
+	img.fill_rect(Rect2i(r.position, Vector2i(w, r.size.y)), col)
+	img.fill_rect(Rect2i(r.end.x - w, r.position.y, w, r.size.y), col)
+
+
+func _paint_blueprint(img: Image) -> void:
+	## Front elevation of the 1912 Belmont firehouse: two arched bays, upper windows, cornice and hose tower.
+	var line := Color(0.84, 0.90, 0.96)
+	var faint := Color(0.16, 0.30, 0.52)
+	img.fill_rect(Rect2i(0, 0, 288, 192), Color(0.08, 0.20, 0.42))
+	for x in range(0, 288, 16):
+		img.fill_rect(Rect2i(x, 0, 1, 192), faint)
+	for y in range(0, 192, 16):
+		img.fill_rect(Rect2i(0, y, 288, 1), faint)
+	_frame_rect(img, Rect2i(5, 5, 278, 182), 1, line)
+	_frame_rect(img, Rect2i(50, 52, 150, 98), 2, line)           # facade
+	_frame_rect(img, Rect2i(44, 46, 162, 7), 1, line)            # cornice
+	_frame_rect(img, Rect2i(200, 22, 30, 128), 2, line)          # hose tower
+	_frame_rect(img, Rect2i(196, 16, 38, 7), 1, line)
+	_frame_rect(img, Rect2i(208, 32, 14, 20), 1, line)
+	img.fill_rect(Rect2i(24, 150, 232, 2), line)                 # grade
+	for bx: int in [62, 132]:
+		_frame_rect(img, Rect2i(bx, 108, 56, 43), 1, line)
+		for a in range(0, 181, 3):
+			var v := Vector2.from_angle(deg_to_rad(180.0 + float(a))) * Vector2(28.0, 12.0)
+			img.fill_rect(Rect2i(bx + 28 + int(v.x), 108 + int(v.y), 1, 1), line)
+		img.fill_rect(Rect2i(bx + 28, 108, 1, 42), line)
+	for wx in range(5):
+		_frame_rect(img, Rect2i(58 + wx * 29, 62, 18, 26), 1, line)
+		img.fill_rect(Rect2i(58 + wx * 29, 74, 18, 1), line)
+	img.fill_rect(Rect2i(50, 158, 150, 1), line)                 # dimension line
+	for dx: int in [50, 199]:
+		img.fill_rect(Rect2i(dx, 155, 1, 7), line)
+	_text(img, "BELMONT FIREHOUSE 1912", Vector2i(50, 168), 1, line)
+	_text(img, "FRONT ELEVATION", Vector2i(14, 12), 1, line)
+	_text(img, "PFB NO. 9", Vector2i(222, 174), 1, line)
+
+
+func _paint_newspaper(img: Image) -> void:
+	var ink := Color(0.16, 0.16, 0.17)
+	var grey := Color(0.52, 0.51, 0.48)
+	var ox := 288
+	img.fill_rect(Rect2i(ox, 0, 224, 192), Color(0.84, 0.82, 0.75))
+	_text(img, "ROSE CITY NEWS", Vector2i(ox + 28, 8), 2, ink)
+	img.fill_rect(Rect2i(ox + 8, 27, 208, 2), ink)
+	_text(img, "RAIN TO RETURN BY FRIDAY", Vector2i(ox + 8, 34), 1, ink)
+	img.fill_rect(Rect2i(ox + 8, 46, 100, 62), grey)
+	img.fill_rect(Rect2i(ox + 8, 82, 100, 26), Color(0.30, 0.30, 0.30))
+	for col in range(2):
+		for row in range(34 if col == 1 else 18):
+			var y := (46 if col == 1 else 114) + row * 4
+			if y > 184:
+				break
+			img.fill_rect(Rect2i(ox + 8 + col * 110, y, 98 - (row * 37 + col * 11) % 30, 1), grey)
+
+
+func _add_bay_status_board() -> void:
+	## Display face of the bay whiteboard. The frame is part of the Floor 1 batch.
+	_board_img = Image.create_empty(BAY_BOARD_PX.x, BAY_BOARD_PX.y, true, Image.FORMAT_RGB8)
+	_board_tex = ImageTexture.create_from_image(_board_img)
+	var mat := StandardMaterial3D.new()
+	mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	mat.albedo_texture = _board_tex
+	mat.texture_filter = BaseMaterial3D.TEXTURE_FILTER_LINEAR_WITH_MIPMAPS_ANISOTROPIC
+	var st := SurfaceTool.new()
+	st.begin(Mesh.PRIMITIVE_TRIANGLES)
+	_uv_quad(st, BAY_BOARD_POS + Vector3(0.0, 0.0, -0.043), Vector3(-BAY_BOARD_SIZE.x * 0.5, 0.0, 0.0), Vector3(0.0, BAY_BOARD_SIZE.y * 0.5, 0.0), Rect2(0.0, 0.0, 1.0, 1.0))
+	st.set_material(mat)
+	var mi := _add_batch(floor1_root, "Bay_StatusBoard_TurnoutTimer", st.commit())
+	mi.set_meta("display_name", "Station 9 Bay Status & Turnout Timer")
+	_draw_board()
+
+
+## A / B / C platoon on duty: 24 hours on, 48 off, by calendar day.
+static func current_shift() -> String:
+	return SHIFTS[posmod(floori(Time.get_unix_time_from_datetime_dict(Time.get_datetime_dict_from_system()) / 86400.0), 3)]
+
+
+func _draw_board() -> void:
+	if _board_img == null:
+		return
+	var white := Color(0.90, 0.93, 0.94)
+	_board_img.fill(Color(0.035, 0.050, 0.065))
+	_board_img.fill_rect(Rect2i(0, 0, BAY_BOARD_PX.x, 34), Color(0.52, 0.05, 0.05))
+	_text(_board_img, "ENGINE 9 | MEDIC 9 | CHIEF 4 — FMA 09", Vector2i(18, 10), 2, Color(1.0, 0.96, 0.86))
+	var rows := [["ENGINE 9", _status_e9], ["MEDIC 9", _status_m9], ["CHIEF 4", _status_c4]]
+	for i in range(rows.size()):
+		var y := 48 + i * 24
+		_text(_board_img, rows[i][0], Vector2i(18, y), 2, white)
+		_text(_board_img, String(rows[i][1]).left(24), Vector2i(150, y), 2, _unit_status_color(rows[i][1]))
+	_board_img.fill_rect(Rect2i(18, 120, 444, 1), Color(0.24, 0.30, 0.34))
+	_text(_board_img, "%s SHIFT ON DUTY" % current_shift(), Vector2i(18, 130), 2, Color(0.98, 0.80, 0.30))
+	_text(_board_img, _status_call.left(72), Vector2i(18, 152), 1, Color(0.64, 0.82, 0.92))
+	_draw_turnout_timer()
+	_push_board()
+
+
+func _draw_turnout_timer() -> void:
+	if _board_img == null:
+		return
+	_turnout_shown = int(_turnout_sec)
+	_board_img.fill_rect(Rect2i(0, 166, BAY_BOARD_PX.x, BAY_BOARD_PX.y - 166), Color(0.015, 0.020, 0.026))
+	var col := Color(0.26, 0.96, 0.56)
+	if _turnout_shown > TURNOUT_GOAL_SEC:
+		col = Color(1.0, 0.30, 0.20)
+	elif _turnout_shown > TURNOUT_GOAL_SEC - 20:
+		col = Color(1.0, 0.78, 0.22)
+	if not _turnout_running:
+		col = Color(0.30, 0.42, 0.44)
+	_text(_board_img, "TURNOUT", Vector2i(18, 180), 3, Color(0.90, 0.93, 0.94))
+	@warning_ignore("integer_division")
+	_text(_board_img, "GOAL %d:%02d" % [TURNOUT_GOAL_SEC / 60, TURNOUT_GOAL_SEC % 60], Vector2i(18, 212), 2, Color(0.52, 0.62, 0.66))
+	@warning_ignore("integer_division")
+	_text(_board_img, "%02d:%02d" % [_turnout_shown / 60, _turnout_shown % 60], Vector2i(190, 178), 7, col)
+	_text(_board_img, "LIVE" if _turnout_running else "STBY", Vector2i(414, 196), 2, col)
+
+
+func _push_board() -> void:
+	_board_img.generate_mipmaps()
+	_board_tex.update(_board_img)
+
+
+## 5 x 7 pixel font, one string per glyph, rows top to bottom as base-32 digits (bit 4 = left pixel).
+const GLYPHS: Dictionary = {
+	"A": "EHHVHHH", "B": "UHHUHHU", "C": "EHGGGHE", "D": "UHHHHHU", "E": "VGGUGGV", "F": "VGGUGGG", "G": "EHGNHHF", "H": "HHHVHHH",
+	"I": "E44444E", "J": "72222IC", "K": "HIKOKIH", "L": "GGGGGGV", "M": "HRLLHHH", "N": "HPLJHHH", "O": "EHHHHHE", "P": "UHHUGGG",
+	"Q": "EHHHLID", "R": "UHHUKIH", "S": "FGGE11U", "T": "V444444", "U": "HHHHHHE", "V": "HHHHHA4", "W": "HHHLLRH", "X": "HHA4AHH",
+	"Y": "HHA4444", "Z": "V1248GV", "0": "EHJLPHE", "1": "4C4444E", "2": "EH168GV", "3": "U11E11U", "4": "26AIV22", "5": "VGU11HE",
+	"6": "EGGUHHE", "7": "V124888", "8": "EHHEHHE", "9": "EHHF11E", "|": "4444444", "—": "000V000", "-": "000E000", ":": "0440440",
+	".": "00000CC", ",": "0000C48", "/": "11248GG", "&": "CIK8LID", "'": "4480000", "#": "AAVAVAA", "(": "2488842", ")": "8422248",
+}
+
+
+static func _text(img: Image, txt: String, at: Vector2i, px: int, col: Color) -> void:
+	var x := at.x
+	for ch in txt:
+		var rows: String = GLYPHS.get(ch, "")
+		for r in range(rows.length()):
+			var bits := "0123456789ABCDEFGHIJKLMNOPQRSTUV".find(rows[r])
+			for b in range(5):
+				if bits & (16 >> b):
+					img.fill_rect(Rect2i(x + b * px, at.y + r * px, px, px), col)
+		x += 6 * px
+
+
+# =============================================================================
 # SHARED HELPERS
 # =============================================================================
 
@@ -1006,7 +1443,7 @@ func _place(parent: Node3D, file: String, rel_pos: Vector3, yaw_deg: float = 0.0
 	inst.name = "%s_%d" % [file.get_basename(), placed_count]
 	inst.position = rel_pos + Vector3(0.0, _z0, 0.0)
 	inst.rotation_degrees = Vector3(0.0, yaw_deg, 0.0)
-	_configure_visuals(inst, true)
+	_configure_visuals(inst, false)
 	parent.add_child(inst)
 	placed_count += 1
 	return inst
@@ -1031,7 +1468,7 @@ func _configure_visuals(node: Node, cast_sh: bool) -> void:
 		_configure_visuals(c, cast_sh)
 
 
-func _box(parent: Node3D, pos: Vector3, size: Vector3, mat: Material, rot_deg: Vector3 = Vector3.ZERO, cast_sh: bool = true) -> void:
+func _box(parent: Node3D, pos: Vector3, size: Vector3, mat: Material, rot_deg: Vector3 = Vector3.ZERO, cast_sh: bool = false) -> void:
 	var bm := BoxMesh.new()
 	bm.size = size
 	bm.material = mat
@@ -1043,7 +1480,7 @@ func _box(parent: Node3D, pos: Vector3, size: Vector3, mat: Material, rot_deg: V
 	parent.add_child(mi)
 
 
-func _cyl(parent: Node3D, pos: Vector3, radius: float, height: float, mat: Material, cast_sh: bool = true) -> void:
+func _cyl(parent: Node3D, pos: Vector3, radius: float, height: float, mat: Material, cast_sh: bool = false) -> void:
 	var cm := CylinderMesh.new()
 	cm.top_radius = radius
 	cm.bottom_radius = radius

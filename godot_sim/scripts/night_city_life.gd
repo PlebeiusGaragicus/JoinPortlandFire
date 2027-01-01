@@ -16,6 +16,8 @@ const RES_HALF_ROAD: float = 4.55          # Matches build_v6 residential curb-t
 const CURB_OFFSET: float = 3.1
 const MIN_CAR_SPACING: float = 14.0
 const CAR_CULL_DIST: float = 220.0
+const CAR_SHADOW_RADIUS: float = 45.0
+const ST9_LOT_CENTER := Vector2(-11.0, -5.0)
 const GLOW_PEAK_ENERGY: float = 3.4
 const PORCH_LIGHT_COUNT: int = 6
 const PORCH_LIGHT_ENERGY: float = 2.4
@@ -41,6 +43,14 @@ const GLOW_FADE: float = 40.0
 const PORCH_CELL: float = 90.0
 const LAYER_NEAR: int = 1
 const LAYER_OUTER: int = 8                 # Same layer as the outer buildings, so mirrors never show windows without walls
+const PARALLAX_WINDOW_SHADER: String = "res://shaders/parallax_interior_window.gdshader"
+const ARCH_CHIMNEY_GLB: String = "res://assets_v4/v12_arch_chimney.glb"
+const ARCH_GUTTER_GLB: String = "res://assets_v4/v12_arch_gutter_downspout.glb"
+const ARCH_PORCH_GLB: String = "res://assets_v4/v12_arch_porch_canopy.glb"
+const ARCH_CULL_DIST: float = 190.0
+const ARCH_FADE_MARGIN: float = 20.0
+const ARCH_GUTTER_BASE_H: float = 4.60
+const ARCH_BAND_QUOTAS: Array[int] = [28, 28, 28, 28]  # Station 9 / Hawthorne / Sunnyside / Belmont (~80-112 houses)
 
 # [glb, half_width, half_length, height, spawn weight] measured from the GLB AABBs
 const CAR_MODELS: Dictionary = {
@@ -259,16 +269,32 @@ var _hydrant_xz: Array[Vector2] = []
 var _obstacles: Dictionary = {}           # KEEPOUT_CELL cell -> Array[Vector2]: tree trunks, light & power poles, sign posts
 var _service_mouths: Dictionary = {}      # KEEPOUT_CELL cell -> Array[Vector2]
 
-var _glow_xforms: Array[Transform3D] = []      # Near world (layer 1)
-var _glow_outer: Array[Transform3D] = []       # Outer buildings (layer 8)
-var _glow_to_outer: bool = false               # Which of the two lists _add_quad() fills
-var _glow_mat: StandardMaterial3D
+var _glow_xforms: Array[Transform3D] = []      # Near lit windows (layer 1, 3D parallax shader)
+var _glow_outer: Array[Transform3D] = []       # Outer lit windows (layer 8, 3D parallax shader)
+var _sconce_xforms: Array[Transform3D] = []    # Near porch sconces (layer 1, warm emissive)
+var _sconce_outer: Array[Transform3D] = []     # Outer porch sconces (layer 8, warm emissive)
+var _glow_to_outer: bool = false               # Which of the two lists _add_quad() / _add_sconce_quad() fills
+var _glow_mat: StandardMaterial3D              # Porch sconces (+ fallback if parallax shader unavailable)
+var _window_mat: ShaderMaterial                # V12 single-pass 3D interior parallax window shader
 var _glow_root: Node3D
 var _porch_points: Dictionary = {}             # PORCH_CELL cell -> Array[Vector3]
 var _porch_lights: Array[OmniLight3D] = []
 var _motes: GPUParticles3D
 
+var _arch_root: Node3D
+var _arch_rng := RandomNumberGenerator.new()
+var _arch_door_positions: Array[Vector3] = []
+var _arch_outer_shells: Array = []             # [OBB record, walls] for outer Sunnyside/Belmont arch houses
+var _arch_outer_cells: Dictionary = {}
+var _arch_meters: Array[Vector2] = []
+var _arch_chimney_xforms: Array[Transform3D] = []
+var _arch_gutter_xforms: Array[Transform3D] = []
+var _arch_porch_xforms: Array[Transform3D] = []
+
 var _glow_ramp: float = -1.0
+var _window_night: float = -1.0
+var _window_wetness: float = -1.0
+var _shader_time: float = 0.0
 var _pool_tick: float = 1.0
 var _last_cam_pos := Vector3(1e9, 1e9, 1e9)
 
@@ -282,17 +308,31 @@ func setup(wd: WorldData, wx: WeatherLightingController, instances_dict: Diction
 	_wd = wd
 	_wx = wx
 	_rng.seed = 9092025
+	_arch_rng.seed = 12092026
 	_build_parked_cars(instances_dict)
 	_build_windows_and_porches(instances_dict)
 	_build_glow_multimeshes()
+	_build_arch_details(instances_dict)
 	_build_porch_light_pool()
 	_build_dust_motes()
 	_apply_night_ramp()
-	print("  NightCityLife: %d curb cars (%d city-wide) + %d driveway cars | %d homes lit (%d city-wide), %d windows, %d porch sconces, %d neighbour windows | %d glow quads in %d MultiMesh chunks" % [
+	var total_win := _glow_xforms.size() + _glow_outer.size()
+	var total_sconce_q := _sconce_xforms.size() + _sconce_outer.size()
+	var arch_note := "%d chimneys, %d gutters, %d porches in %d chunks" % [
+		stats.get("arch_chimneys", 0), stats.get("arch_gutters", 0),
+		stats.get("arch_porches", 0), stats.get("arch_chunks", 0)
+	]
+	if int(stats.get("arch_chunks", 0)) == 0 and int(stats.get("arch_chimneys_planned", 0)) > 0:
+		arch_note = "planned %d chimneys, %d gutters, %d porches (awaiting GLB import)" % [
+			stats.get("arch_chimneys_planned", 0), stats.get("arch_gutters_planned", 0),
+			stats.get("arch_porches_planned", 0)
+		]
+	print("  NightCityLife: %d curb cars (%d city-wide) + %d driveway cars | %d homes lit (%d city-wide), %d windows (%d parallax), %d porch sconces, %d neighbour windows | %d glow quads in %d MultiMesh chunks | V12 Arch: %d houses (%s)" % [
 		stats.get("curb_cars", 0), stats.get("city_cars", 0), stats.get("driveway_cars", 0),
 		int(stats.get("homes", 0)) + int(stats.get("city_homes", 0)), stats.get("city_homes", 0),
-		stats.get("lit_windows", 0), stats.get("sconces", 0), stats.get("neighbor_windows", 0),
-		_glow_xforms.size() + _glow_outer.size(), stats.get("glow_chunks", 0)])
+		stats.get("lit_windows", 0), total_win, stats.get("sconces", 0), stats.get("neighbor_windows", 0),
+		total_win + total_sconce_q, stats.get("glow_chunks", 0),
+		stats.get("arch_houses", 0), arch_note])
 
 
 # =============================================================================
@@ -752,7 +792,8 @@ func _spawn_car(model: String, pos: Vector2, wheels: Array[Vector3], tint: Color
 
 	var inst := (_car_scenes[model] as PackedScene).instantiate() as Node3D
 	inst.transform = xf
-	_configure_car_visuals(inst, tint)
+	var cast_sh := pos.distance_to(ST9_LOT_CENTER) <= CAR_SHADOW_RADIUS
+	_configure_car_visuals(inst, tint, cast_sh)
 	add_child(inst)
 
 	var cs := CollisionShape3D.new()
@@ -764,11 +805,12 @@ func _spawn_car(model: String, pos: Vector2, wheels: Array[Vector3], tint: Color
 	_car_body.add_child(cs)
 
 
-func _configure_car_visuals(node: Node, tint: Color) -> void:
+func _configure_car_visuals(node: Node, tint: Color, cast_sh: bool = false) -> void:
 	if node is GeometryInstance3D:
 		var gi := node as GeometryInstance3D
 		gi.visibility_range_end = CAR_CULL_DIST
 		gi.visibility_range_end_margin = 20.0
+		gi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON if cast_sh else GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	if node is MeshInstance3D:
 		var mi := node as MeshInstance3D
 		if mi.mesh:
@@ -794,12 +836,17 @@ func _configure_car_visuals(node: Node, tint: Color) -> void:
 						dup.albedo_color = dup.albedo_color * tint
 						mi.set_surface_override_material(i, dup)
 	for c in node.get_children():
-		_configure_car_visuals(c, tint)
+		_configure_car_visuals(c, tint, cast_sh)
 
 
 # =============================================================================
 # LIT WINDOWS + PORCH SCONCES (read from the real building meshes, so they line up)
 # =============================================================================
+
+var _arch_panes_cache: Dictionary = {}
+var _arch_footprints_cache: Dictionary = {}
+var _arch_inner_targets: Array = []
+
 
 func _build_windows_and_porches(instances_dict: Dictionary) -> void:
 	stats["homes"] = 0
@@ -807,10 +854,12 @@ func _build_windows_and_porches(instances_dict: Dictionary) -> void:
 	stats["sconces"] = 0
 	stats["neighbor_windows"] = 0
 	_light_station_neighbors()
+	_prepare_arch_targets(instances_dict)
 
 	var panes: Dictionary = {}     # 32 m cell -> Array of [center, normal, width, height, y0, y1]
 	_light_core_homes(instances_dict.get("walkin_colliders", []), panes)
 	_light_city_homes(instances_dict, panes)
+	_arch_panes_cache = panes
 
 
 func _light_core_homes(walkins: Array, panes: Dictionary) -> void:
@@ -856,11 +905,32 @@ func _light_core_homes(walkins: Array, panes: Dictionary) -> void:
 			wanted_y[k] = true
 		homes.append({"w": w, "panes": mine, "g0": ground_y0, "g1": ground_y1, "casing": casing_y})
 
+	var extra_arch_homes: Array = []
+	for ab: Array in _arch_inner_targets:
+		var amine := _panes_in_footprint(panes, ab)
+		if amine.is_empty():
+			continue
+		var ag0 := 1e9
+		var ag1 := 0.0
+		for g in amine:
+			if float(g[4]) < ag0:
+				ag0 = g[4]
+				ag1 = g[5]
+		var acasing := ag1 + 0.11
+		var acm := int(round(acasing * 100.0))
+		for k in range(acm - 1, acm + 2):
+			wanted_y[k] = true
+		extra_arch_homes.append({"w": ab, "casing": acasing})
+
 	var casing_pts := _collect_casing_points(trim_meshes, wanted_y)
 	root.free()
 
 	for h in homes:
 		_light_home(h, casing_pts)
+	for ah in extra_arch_homes:
+		var adoor := _find_front_door(ah, casing_pts)
+		if not adoor.is_empty():
+			_arch_door_positions.append(adoor[0])
 	stats["homes"] = homes.size()
 
 
@@ -1017,6 +1087,7 @@ func _light_home(home: Dictionary, casing_pts: Dictionary) -> void:
 	if door.is_empty():
 		return
 	var face: Vector3 = door[0]
+	_arch_door_positions.append(face)
 	var n: Vector3 = door[1]
 	var half_door: float = door[2]
 	var tangent := Vector3.UP.cross(n)
@@ -1066,18 +1137,24 @@ func _light_city_homes(instances_dict: Dictionary, panes: Dictionary) -> void:
 					_cell_put(shell_cells, Vector2(cx, cz), 1.0, shells.size())
 			shells.append([b, []])
 
-	if shells.is_empty() or not ResourceLoader.exists(OUTER_BUILDINGS_GLB):
+	if (shells.is_empty() and _arch_outer_shells.is_empty()) or not ResourceLoader.exists(OUTER_BUILDINGS_GLB):
+		_arch_footprints_cache = footprints
 		return
 	var scene := load(OUTER_BUILDINGS_GLB) as PackedScene
 	if scene == null:
+		_arch_footprints_cache = footprints
 		return
 	var root := scene.instantiate()
-	_collect_shell_walls(root, Transform3D.IDENTITY, shells, shell_cells)
+	if not shells.is_empty():
+		_collect_shell_walls(root, Transform3D.IDENTITY, shells, shell_cells)
+	if not _arch_outer_shells.is_empty():
+		_collect_shell_walls(root, Transform3D.IDENTITY, _arch_outer_shells, _arch_outer_cells)
 	root.free()
 	_glow_to_outer = true
 	for shell: Array in shells:
 		_light_shell_home(shell[0], shell[1], footprints)
 	_glow_to_outer = false
+	_arch_footprints_cache = footprints
 
 
 func _light_modelled_home(b: Array, mine: Array, footprints: Dictionary) -> void:
@@ -1265,6 +1342,12 @@ func _add_quad(center: Vector3, normal: Vector3, width: float, height: float) ->
 	(_glow_outer if _glow_to_outer else _glow_xforms).append(Transform3D(Basis(tangent * width, Vector3.UP * height, n), center))
 
 
+func _add_sconce_quad(center: Vector3, normal: Vector3, width: float, height: float) -> void:
+	var n := Vector3(normal.x, 0.0, normal.z).normalized()
+	var tangent := Vector3.UP.cross(n)
+	(_sconce_outer if _glow_to_outer else _sconce_xforms).append(Transform3D(Basis(tangent * width, Vector3.UP * height, n), center))
+
+
 func _add_window(c: Vector3, n: Vector3, width: float, height: float) -> void:
 	# Just proud of the recessed glass, still behind the white sash rail & casing
 	_add_quad(c + n * 0.012, n, width * 0.97, height * 0.97)
@@ -1272,9 +1355,9 @@ func _add_window(c: Vector3, n: Vector3, width: float, height: float) -> void:
 
 func _add_sconce(pos: Vector3, n: Vector3) -> void:
 	var tangent := Vector3.UP.cross(n)
-	_add_quad(pos, n, 0.16, 0.28)
-	_add_quad(pos + tangent * 0.08 - n * 0.045, tangent, 0.09, 0.28)
-	_add_quad(pos - tangent * 0.08 - n * 0.045, -tangent, 0.09, 0.28)
+	_add_sconce_quad(pos, n, 0.16, 0.28)
+	_add_sconce_quad(pos + tangent * 0.08 - n * 0.045, tangent, 0.09, 0.28)
+	_add_sconce_quad(pos - tangent * 0.08 - n * 0.045, -tangent, 0.09, 0.28)
 
 
 func _light_station_neighbors() -> void:
@@ -1360,9 +1443,24 @@ func _make_window_texture() -> ImageTexture:
 	return ImageTexture.create_from_image(img)
 
 
+func _window_custom_data(pos: Vector3) -> Color:
+	# Deterministic spatial hash -> Color(seed, lit_weight, room_type, night_boost)
+	var p := Vector3(snappedf(pos.x, 0.5), snappedf(pos.y, 0.5), snappedf(pos.z, 0.5))
+	var h0 := fposmod(sin(p.x * 12.9898 + p.z * 78.233 + p.y * 37.719) * 43758.5453, 1.0)
+	var h1 := fposmod(sin(p.x * 39.346 + p.z * 11.135 + p.y * 83.155) * 24634.6345, 1.0)
+	var h2 := fposmod(sin(p.x * 73.156 + p.z * 52.235 + p.y * 19.731) * 19134.8123, 1.0)
+	var h3 := fposmod(sin(p.x * 17.421 + p.z * 91.517 + p.y * 61.209) * 31827.4291, 1.0)
+	var ground_y := _wd.sample_height(pos.x, pos.z)
+	var is_ground := (pos.y - ground_y) < 3.6
+	var lit_weight := lerpf(0.66, 1.06, h1) if is_ground else lerpf(0.46, 0.92, h1)
+	var night_boost := lerpf(0.95, 1.24, h3) if is_ground else lerpf(0.78, 1.08, h3)
+	return Color(h0, lit_weight, h2, night_boost)
+
+
 func _build_glow_multimeshes() -> void:
+	# Crisp warm emissive material for porch sconces (and graceful fallback if parallax shader fails)
 	_glow_mat = StandardMaterial3D.new()
-	_glow_mat.resource_name = "NightLife_WarmWindowGlow"
+	_glow_mat.resource_name = "NightLife_WarmPorchSconce"
 	_glow_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
 	_glow_mat.albedo_color = Color(0.10, 0.07, 0.04, 0.0)
 	_glow_mat.roughness = 0.25
@@ -1372,19 +1470,44 @@ func _build_glow_multimeshes() -> void:
 	_glow_mat.emission_operator = BaseMaterial3D.EMISSION_OP_MULTIPLY
 	_glow_mat.emission_energy_multiplier = 0.0
 
-	var quad := QuadMesh.new()
-	quad.size = Vector2.ONE
-	quad.material = _glow_mat
+	# V12 single-pass ray-box 3D interior parallax shader for lit-home windows
+	var win_quad := QuadMesh.new()
+	win_quad.size = Vector2.ONE
+	var use_parallax := false
+	if ResourceLoader.exists(PARALLAX_WINDOW_SHADER):
+		var sh := load(PARALLAX_WINDOW_SHADER) as Shader
+		if sh:
+			_window_mat = ShaderMaterial.new()
+			_window_mat.resource_name = "NightLife_ParallaxInteriorWindow"
+			_window_mat.shader = sh
+			_window_mat.set_shader_parameter("night_factor", 0.0)
+			_window_mat.set_shader_parameter("wetness", clampf(maxf(_wx.road_wetness, _wx.rain_intensity), 0.0, 1.0))
+			_window_mat.set_shader_parameter("time_sec", 0.0)
+			win_quad.material = _window_mat
+			use_parallax = true
+	if not use_parallax:
+		push_warning("NightCityLifeController: parallax_interior_window.gdshader unavailable; falling back to warm emissive windows")
+		win_quad.material = _glow_mat
+
+	var sconce_quad := QuadMesh.new()
+	sconce_quad.size = Vector2.ONE
+	sconce_quad.material = _glow_mat
+
 	_glow_root = Node3D.new()
 	_glow_root.name = "NightLife_Windows_Porches"
 	_glow_root.visible = false
 	add_child(_glow_root)
 	stats["glow_chunks"] = 0
-	_spawn_glow_chunks(quad, _glow_xforms, LAYER_NEAR)
-	_spawn_glow_chunks(quad, _glow_outer, LAYER_OUTER)
+	stats["window_chunks"] = 0
+	stats["sconce_chunks"] = 0
+	stats["parallax_windows"] = (_glow_xforms.size() + _glow_outer.size()) if use_parallax else 0
+	_spawn_glow_chunks(win_quad, _glow_xforms, LAYER_NEAR, "WinGlow", use_parallax)
+	_spawn_glow_chunks(win_quad, _glow_outer, LAYER_OUTER, "WinGlow", use_parallax)
+	_spawn_glow_chunks(sconce_quad, _sconce_xforms, LAYER_NEAR, "Sconce", false)
+	_spawn_glow_chunks(sconce_quad, _sconce_outer, LAYER_OUTER, "Sconce", false)
 
 
-func _spawn_glow_chunks(quad: QuadMesh, xforms: Array[Transform3D], layer: int) -> void:
+func _spawn_glow_chunks(quad: QuadMesh, xforms: Array[Transform3D], layer: int, prefix: String, use_custom: bool) -> void:
 	var chunks: Dictionary = {}
 	for xf: Transform3D in xforms:
 		_cell_put(chunks, Vector2(xf.origin.x, xf.origin.z), GLOW_CHUNK, xf)
@@ -1396,13 +1519,17 @@ func _spawn_glow_chunks(quad: QuadMesh, xforms: Array[Transform3D], layer: int) 
 		var origin := bounds.get_center()
 		var mm := MultiMesh.new()
 		mm.transform_format = MultiMesh.TRANSFORM_3D
+		if use_custom:
+			mm.use_custom_data = true
 		mm.mesh = quad
 		mm.instance_count = items.size()
 		for i in range(items.size()):
 			var xf: Transform3D = items[i]
 			mm.set_instance_transform(i, Transform3D(xf.basis, xf.origin - origin))
+			if use_custom:
+				mm.set_instance_custom_data(i, _window_custom_data(xf.origin))
 		var mmi := MultiMeshInstance3D.new()
-		mmi.name = "Glow_L%d_%d_%d" % [layer, key.x, key.y]
+		mmi.name = "%s_L%d_%d_%d" % [prefix, layer, key.x, key.y]
 		mmi.multimesh = mm
 		mmi.position = origin
 		mmi.layers = layer
@@ -1413,6 +1540,504 @@ func _spawn_glow_chunks(quad: QuadMesh, xforms: Array[Transform3D], layer: int) 
 		mmi.visibility_range_fade_mode = GeometryInstance3D.VISIBILITY_RANGE_FADE_SELF
 		_glow_root.add_child(mmi)
 		stats["glow_chunks"] = int(stats["glow_chunks"]) + 1
+		if use_custom:
+			stats["window_chunks"] = int(stats["window_chunks"]) + 1
+		else:
+			stats["sconce_chunks"] = int(stats["sconce_chunks"]) + 1
+
+
+# =============================================================================
+# V12 PORTLAND CRAFTSMAN ARCHITECTURAL DETAILS (Chimneys, Gutters, Porch Canopies)
+# Strictly <= 12 shadowless MultiMesh chunks total (visibility_range_end = 190 m)
+# =============================================================================
+
+func _arch_band_index(z: float) -> int:
+	if z >= -135.0:
+		return 0   # Station 9 / SE 38th-40th
+	if z >= -340.0:
+		return 1   # Hawthorne core
+	if z >= -540.0:
+		return 2   # Sunnyside / SE 39th mid
+	return 3       # Belmont core
+
+
+func _is_excluded_arch_house(cx: float, cz: float) -> bool:
+	# Skip Station 9 lot
+	if cx >= -34.0 and cx <= 18.0 and cz >= -26.0 and cz <= 22.0:
+		return true
+	# Skip hand-built Station 9 neighbours (Cesar Apartments & 1722 SE 39th)
+	var p := Vector2(cx, cz)
+	for nb: Rect2 in NEIGHBOR_BLOCKS:
+		if nb.grow(3.5).has_point(p):
+			return true
+	# Skip Chavez AI photographic hero buildings across from Station 9
+	if absf(cx - _wd.chavez_x) < 28.0 and cz > -85.0 and cz < 105.0:
+		return true
+	# Skip Hawthorne & Belmont nightlife commercial shopfront strips
+	if _has_nightlife_shopfront(Vector3(cx, 0.0, cz)):
+		return true
+	return false
+
+
+func _prepare_arch_targets(instances_dict: Dictionary) -> void:
+	_arch_inner_targets.clear()
+	_arch_outer_shells.clear()
+	_arch_outer_cells.clear()
+	_arch_door_positions.clear()
+	var band_cands: Array = [[], [], [], []]
+
+	# 1. Core walk-in houses (exact y_ground, y_eave, y_peak!)
+	for w: Array in instances_dict.get("walkin_colliders", []):
+		var cx := float(w[0])
+		var cz := float(w[1])
+		if cx < -205.0 or cx > 180.0 or cz < -740.0 or cz > 155.0:
+			continue
+		if _is_excluded_arch_house(cx, cz):
+			continue
+		var lu := float(w[2])
+		var lv := float(w[3])
+		var h := float(w[6]) - float(w[5])
+		var rise := (float(w[7]) - float(w[6])) if w.size() >= 8 else 1.5
+		if lu < 6.4 or lu > 18.2 or lv < 5.4 or lv > 14.8 or lu * lv < 46.0 or lu * lv > 220.0:
+			continue
+		if h < 3.4 or h > 8.4 or rise < 0.85:
+			continue
+		var band := _arch_band_index(cz)
+		var score := absf(cx - _wd.chavez_x) * 0.55 + _arch_rng.randf() * 48.0
+		band_cands[band].append([score, w, true])
+
+	# 2. Additional core residential building_obbs across Hawthorne / Sunnyside / Belmont
+	for b: Array in instances_dict.get("building_obbs", []):
+		var cx := float(b[0])
+		var cz := float(b[1])
+		if cx < -210.0 or cx > 185.0 or cz < -740.0 or cz > 155.0:
+			continue
+		if _is_excluded_arch_house(cx, cz):
+			continue
+		var lu := float(b[2])
+		var lv := float(b[3])
+		var h := float(b[6]) - (float(b[5]) + 0.5)
+		if lu < 6.4 or lu > 18.2 or lv < 5.4 or lv > 14.8 or lu * lv < 48.0 or lu * lv > 215.0:
+			continue
+		if h < 3.9 or h > 9.0:
+			continue
+		var band := _arch_band_index(cz)
+		var dist_st9 := Vector2(cx, cz).length()
+		var is_inner := dist_st9 < PANE_REACH - 12.0
+		var score := absf(cx - _wd.chavez_x) * 0.55 + _arch_rng.randf() * 52.0
+		band_cands[band].append([score, b, is_inner])
+
+	for bi in range(4):
+		var cands: Array = band_cands[bi]
+		cands.sort_custom(func(a: Array, b: Array) -> bool: return float(a[0]) < float(b[0]))
+		var picked := 0
+		var quota: int = ARCH_BAND_QUOTAS[bi]
+		for rec: Array in cands:
+			if picked >= quota:
+				break
+			var b: Array = rec[1]
+			var is_inner: bool = rec[2]
+			if is_inner:
+				_arch_inner_targets.append(b)
+			else:
+				var reach := Vector2(float(b[2]), float(b[3])).length() * 0.5 + 0.6
+				var si := _arch_outer_shells.size()
+				for cx_i in range(floori((float(b[0]) - reach) / 16.0), floori((float(b[0]) + reach) / 16.0) + 1):
+					for cz_i in range(floori((float(b[1]) - reach) / 16.0), floori((float(b[1]) + reach) / 16.0) + 1):
+						_cell_put(_arch_outer_cells, Vector2(cx_i, cz_i), 1.0, si)
+				_arch_outer_shells.append([b, []])
+			picked += 1
+
+
+func _is_clear_of_streets_and_sidewalks(p: Vector2, extra: float) -> bool:
+	# Station 9 lot & SE Cesar Chavez Blvd
+	if p.x >= -34.0 and p.x <= 18.0 and p.y >= -26.0 and p.y <= 22.0:
+		return false
+	if absf(p.x - _wd.chavez_x) < 12.8 + extra:
+		return false
+	var cell := Vector2i(floori(p.x / KEEPOUT_CELL), floori(p.y / KEEPOUT_CELL))
+	for cx in range(cell.x - 1, cell.x + 2):
+		for cz in range(cell.y - 1, cell.y + 2):
+			for seg: Array in _keepout.get(Vector2i(cx, cz), []):
+				var is_res := String(seg[2]) != ""
+				# Residential curb half-width (4.55m) + planting strip & sidewalk (~2.4m) = 6.95m
+				var min_d: float = (RES_HALF_ROAD + 2.4 + extra) if is_res else (float(seg[3]) + extra)
+				if Geometry2D.get_closest_point_to_segment(p, seg[0], seg[1]).distance_to(p) < min_d:
+					return false
+	return true
+
+
+func _is_point_clear_of_world(p: Vector2, own: Array, obs_r: float, car_r: float, meter_r: float) -> bool:
+	# Neighbor building footprints
+	var fcell := Vector2i(floori(p.x / 32.0), floori(p.y / 32.0))
+	for cx in range(fcell.x - 1, fcell.x + 2):
+		for cz in range(fcell.y - 1, fcell.y + 2):
+			for b: Array in _arch_footprints_cache.get(Vector2i(cx, cz), []):
+				if is_same(b, own):
+					continue
+				var l := _footprint_local(b, Vector3(p.x, 0.0, p.y))
+				if absf(l.x) < float(b[2]) * 0.5 + 0.55 and absf(l.z) < float(b[3]) * 0.5 + 0.55:
+					return false
+	# Trees, poles, signs, hydrants, service mouths
+	var ocell := Vector2i(floori(p.x / KEEPOUT_CELL), floori(p.y / KEEPOUT_CELL))
+	for cx in range(ocell.x - 1, ocell.x + 2):
+		for cz in range(ocell.y - 1, ocell.y + 2):
+			var key := Vector2i(cx, cz)
+			for ob: Vector2 in _obstacles.get(key, []):
+				if ob.distance_to(p) < obs_r:
+					return false
+			for mouth: Vector2 in _service_mouths.get(key, []):
+				if mouth.distance_to(p) < obs_r + 2.5:
+					return false
+	for hyd: Vector2 in _hydrant_xz:
+		if hyd.distance_to(p) < obs_r + 0.8:
+			return false
+	for cp: Vector2 in _car_positions:
+		if cp.distance_to(p) < car_r:
+			return false
+	for mp: Vector2 in _arch_meters:
+		if mp.distance_to(p) < meter_r:
+			return false
+	return true
+
+
+func _nearest_street_dir(centre: Vector2) -> Vector2:
+	var cell := Vector2i(floori(centre.x / 48.0), floori(centre.y / 48.0))
+	var best := Vector2.INF
+	for cx in range(cell.x - 1, cell.x + 2):
+		for cz in range(cell.y - 1, cell.y + 2):
+			for sp: Vector2 in _street_points.get(Vector2i(cx, cz), []):
+				if sp.distance_squared_to(centre) < best.distance_squared_to(centre):
+					best = sp
+	if best == Vector2.INF:
+		return Vector2.ZERO
+	return (best - centre).normalized()
+
+
+func _reconstruct_inner_walls(b: Array, mine: Array) -> Array:
+	# Derive verified exterior wall segments [left, right, normal, y_eave] directly from modelled window panes
+	var walls: Array = []
+	if mine.is_empty():
+		return walls
+	var origin := Vector3(float(b[0]), 0.0, float(b[1]))
+	var basis_b := Basis(Vector3.UP, float(b[4]))
+	var hu := float(b[2]) * 0.5
+	var hv := float(b[3]) * 0.5
+	var y_eave: float = float(b[6]) if b.size() >= 8 else (float(b[5]) + 0.5 + clampf((float(b[6]) - float(b[5]) - 0.5) * 0.78, 3.3, 7.2))
+	var faces: Array = [
+		[basis_b * Vector3(1.0, 0.0, 0.0), hv],
+		[basis_b * Vector3(-1.0, 0.0, 0.0), hv],
+		[basis_b * Vector3(0.0, 0.0, 1.0), hu],
+		[basis_b * Vector3(0.0, 0.0, -1.0), hu],
+	]
+	for fc: Array in faces:
+		var fn: Vector3 = (fc[0] as Vector3).normalized()
+		var half_span: float = fc[1]
+		var ft := Vector3.UP.cross(fn).normalized()
+		var t_min := 1e9
+		var t_max := -1e9
+		var d_sum := 0.0
+		var cnt := 0
+		for g: Array in mine:
+			var gn: Vector3 = g[1]
+			if gn.dot(fn) < 0.90:
+				continue
+			var rel: Vector3 = (g[0] as Vector3) - origin
+			var pt := rel.dot(ft)
+			var hw := float(g[2]) * 0.5
+			t_min = minf(t_min, pt - hw)
+			t_max = maxf(t_max, pt + hw)
+			# Glass sits recessed 0.12 m inside the 0.24 m outer wall face
+			d_sum += rel.dot(fn) + 0.12
+			cnt += 1
+		if cnt == 0:
+			continue
+		var d_face := d_sum / float(cnt)
+		var lo_t := maxf(-half_span + 0.05, t_min - 0.58)
+		var hi_t := minf(half_span - 0.05, t_max + 0.58)
+		if hi_t - lo_t < 3.6:
+			continue
+		var left := origin + fn * d_face + ft * lo_t
+		var right := origin + fn * d_face + ft * hi_t
+		walls.append([left, right, fn, y_eave])
+	return walls
+
+
+func _place_arch_for_house(b: Array, walls: Array, _is_inner: bool, pane_centroid: Vector2, has_panes: bool) -> bool:
+	var cx := float(b[0])
+	var cz := float(b[1])
+	var lu := float(b[2])
+	var lv := float(b[3])
+	var yaw := float(b[4])
+	var basis_b := Basis(Vector3.UP, yaw)
+	var axis_u := basis_b * Vector3(1.0, 0.0, 0.0)
+	var axis_v := basis_b * Vector3(0.0, 0.0, 1.0)
+	var placed_any := false
+
+	# 1. ROOFTOP CHIMNEY (placed strictly inside OBB roof mass on opposite slope from any V4 box chimney)
+	var side_u := 0.20 if (_arch_rng.randf() < 0.5) else -0.20
+	var ch_pos_xz := Vector2(cx, cz) + Vector2(axis_u.x, axis_u.z) * (side_u * lu) - Vector2(axis_v.x, axis_v.z) * (0.21 * lv)
+	var ch_ok := true
+	if has_panes and ch_pos_xz.distance_to(pane_centroid) > minf(lu, lv) * 0.52:
+		ch_pos_xz = pane_centroid
+	var ch_local := _footprint_local(b, Vector3(ch_pos_xz.x, 0.0, ch_pos_xz.y))
+	if absf(ch_local.x) > lu * 0.38 or absf(ch_local.z) > lv * 0.38:
+		ch_ok = false
+	if ch_ok:
+		var ch_y: float
+		if b.size() >= 8:
+			# walkin_colliders: [x, z, lu, lv, yaw, y_ground, y_eave, y_peak]
+			var y_roof := lerpf(float(b[7]), float(b[6]), 0.44)
+			ch_y = y_roof - 0.88
+		else:
+			# building_obbs: b[6] is z_eave + (z_peak - z_eave) * 0.45 (~roof slope height!)
+			ch_y = float(b[6]) - 0.86
+		_arch_chimney_xforms.append(Transform3D(basis_b, Vector3(ch_pos_xz.x, ch_y, ch_pos_xz.y)))
+		placed_any = true
+
+	if walls.is_empty():
+		return placed_any
+
+	var toward_street := _nearest_street_dir(Vector2(cx, cz))
+	var porch_pos := Vector2(1e9, 1e9)
+
+	# 2. CRAFTSMAN PORCH CANOPY (flush on verified street-facing wall, strictly clear of streets/sidewalks/doors/obstacles)
+	var best_porch_wall: Array = []
+	var best_porch_score := 0.42
+	for wall: Array in walls:
+		var left: Vector3 = wall[0]
+		var right: Vector3 = wall[1]
+		var n: Vector3 = wall[2]
+		var run := Vector2(right.x - left.x, right.z - left.z).length()
+		if run < 4.5:
+			continue
+		var score := Vector2(n.x, n.z).dot(toward_street) if toward_street != Vector2.ZERO else 0.55
+		if score > best_porch_score:
+			best_porch_score = score
+			best_porch_wall = wall
+
+	if not best_porch_wall.is_empty():
+		var w_l: Vector3 = best_porch_wall[0]
+		var w_r: Vector3 = best_porch_wall[1]
+		var wn: Vector3 = best_porch_wall[2]
+		var w_top: float = best_porch_wall[3]
+		var wt := Vector3.UP.cross(wn).normalized()
+		var mid := w_l.lerp(w_r, 0.5)
+		var mid_xz := Vector2(mid.x, mid.z)
+		var n_xz := Vector2(wn.x, wn.z).normalized()
+		var t_xz := Vector2(wt.x, wt.z).normalized()
+		var clear_door := true
+		for dp: Vector3 in _arch_door_positions:
+			if Vector2(dp.x, dp.z).distance_to(mid_xz) < 3.6:
+				clear_door = false
+				break
+		if clear_door:
+			var test_pts: Array[Vector2] = [
+				mid_xz + n_xz * 0.35,
+				mid_xz + n_xz * 1.95,
+				mid_xz + n_xz * 1.95 - t_xz * 1.55,
+				mid_xz + n_xz * 1.95 + t_xz * 1.55,
+				mid_xz + n_xz * 1.40 - t_xz * 1.15,
+				mid_xz + n_xz * 1.40 + t_xz * 1.15,
+			]
+			var min_h := 1e9
+			var max_h := -1e9
+			var porch_ok := true
+			for tp: Vector2 in test_pts:
+				if not _is_clear_of_streets_and_sidewalks(tp, 0.45):
+					porch_ok = false
+					break
+				if not _is_point_clear_of_world(tp, b, 1.35, 2.4, 1.4):
+					porch_ok = false
+					break
+				var hy := _wd.sample_height(tp.x, tp.y)
+				min_h = minf(min_h, hy)
+				max_h = maxf(max_h, hy)
+			if porch_ok and (max_h - min_h) < 0.42 and (w_top - min_h) >= 3.45:
+				var py := min_h - 0.06
+				_arch_porch_xforms.append(Transform3D(Basis(wt, Vector3.UP, wn), Vector3(mid.x, py, mid.z)))
+				porch_pos = mid_xz
+				placed_any = true
+
+	# 3. FASCIA GUTTER + CORRUGATED DOWNSPOUT (flush on verified building corner wall, clear of doors/porches/streets)
+	var wall_order: Array = []
+	for wall: Array in walls:
+		var left: Vector3 = wall[0]
+		var right: Vector3 = wall[1]
+		var n: Vector3 = wall[2]
+		var run := Vector2(right.x - left.x, right.z - left.z).length()
+		if run < 3.6:
+			continue
+		var vis_score := (Vector2(n.x, n.z).dot(toward_street) if toward_street != Vector2.ZERO else 0.0) + minf(run, 10.0) * 0.02
+		wall_order.append([vis_score, wall])
+	wall_order.sort_custom(func(a: Array, b_it: Array) -> bool: return float(a[0]) > float(b_it[0]))
+
+	var gutters_here := 0
+	for rec: Array in wall_order:
+		if gutters_here >= 1:
+			break
+		var wall: Array = rec[1]
+		var left: Vector3 = wall[0]
+		var right: Vector3 = wall[1]
+		var wn: Vector3 = wall[2]
+		var w_top: float = wall[3]
+		var wt := Vector3.UP.cross(wn).normalized()
+		var anchor := right - wt * 0.22
+		var a_xz := Vector2(anchor.x, anchor.z)
+		var n_xz := Vector2(wn.x, wn.z).normalized()
+		var splash_xz := a_xz + n_xz * 0.78
+		if a_xz.distance_to(porch_pos) < 2.2:
+			continue
+		var clear_door := true
+		for dp: Vector3 in _arch_door_positions:
+			if Vector2(dp.x, dp.z).distance_to(a_xz) < 1.85:
+				clear_door = false
+				break
+		if not clear_door:
+			continue
+		if not _is_clear_of_streets_and_sidewalks(splash_xz, 0.20):
+			continue
+		if not _is_point_clear_of_world(splash_xz, b, 0.85, 1.8, 1.0):
+			continue
+		var h_wall := _wd.sample_height(a_xz.x, a_xz.y)
+		var h_splash := _wd.sample_height(splash_xz.x, splash_xz.y)
+		if absf(h_wall - h_splash) > 0.35:
+			continue
+		var gy := minf(h_wall, h_splash) - 0.03
+		var wall_h := (w_top - 0.14) - gy
+		if wall_h < 2.8 or wall_h > 8.2:
+			continue
+		var sy := clampf(wall_h / ARCH_GUTTER_BASE_H, 0.62, 1.75)
+		_arch_gutter_xforms.append(Transform3D(Basis(wt, Vector3.UP * sy, wn), Vector3(anchor.x, gy, anchor.z)))
+		gutters_here += 1
+		placed_any = true
+
+	return placed_any
+
+
+func _find_first_mesh(node: Node) -> Mesh:
+	if node is MeshInstance3D and (node as MeshInstance3D).mesh != null:
+		return (node as MeshInstance3D).mesh
+	for c in node.get_children():
+		var m := _find_first_mesh(c)
+		if m != null:
+			return m
+	return null
+
+
+func _load_arch_mesh(glb_path: String) -> Mesh:
+	if not ResourceLoader.exists(glb_path):
+		push_warning("NightCityLifeController: V12 architectural GLB not yet imported, skipping cleanly: %s" % glb_path)
+		return null
+	var sc := load(glb_path) as PackedScene
+	if sc == null:
+		push_warning("NightCityLifeController: failed to load V12 architectural GLB: %s" % glb_path)
+		return null
+	var root := sc.instantiate()
+	var mesh := _find_first_mesh(root)
+	root.free()
+	if mesh == null:
+		push_warning("NightCityLifeController: no mesh found in %s" % glb_path)
+	return mesh
+
+
+func _spawn_arch_chunks(prefix: String, mesh: Mesh, xforms: Array[Transform3D]) -> int:
+	if mesh == null or xforms.is_empty():
+		return 0
+	# Strictly 4 corridor bands per asset -> <= 12 MultiMesh chunks total across all 3 assets!
+	var bands: Array = [[], [], [], []]
+	for xf: Transform3D in xforms:
+		(bands[_arch_band_index(xf.origin.z)] as Array).append(xf)
+	for bi in range(4):
+		var items: Array = bands[bi]
+		if items.is_empty():
+			continue
+		var bounds := AABB((items[0] as Transform3D).origin, Vector3.ZERO)
+		for xf: Transform3D in items:
+			bounds = bounds.expand(xf.origin)
+		var origin := bounds.get_center()
+		var mm := MultiMesh.new()
+		mm.transform_format = MultiMesh.TRANSFORM_3D
+		mm.mesh = mesh
+		mm.instance_count = items.size()
+		for i in range(items.size()):
+			var xf: Transform3D = items[i]
+			mm.set_instance_transform(i, Transform3D(xf.basis, xf.origin - origin))
+		var mmi := MultiMeshInstance3D.new()
+		mmi.name = "V12Arch_%s_Band%d" % [prefix, bi]
+		mmi.multimesh = mm
+		mmi.position = origin
+		mmi.layers = LAYER_NEAR
+		mmi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		mmi.visibility_range_end = ARCH_CULL_DIST
+		mmi.visibility_range_end_margin = ARCH_FADE_MARGIN
+		mmi.visibility_range_fade_mode = GeometryInstance3D.VISIBILITY_RANGE_FADE_SELF
+		_arch_root.add_child(mmi)
+		stats["arch_chunks"] = int(stats["arch_chunks"]) + 1
+	return xforms.size()
+
+
+func _build_arch_details(instances_dict: Dictionary) -> void:
+	_arch_chimney_xforms.clear()
+	_arch_gutter_xforms.clear()
+	_arch_porch_xforms.clear()
+	_arch_meters.clear()
+	stats["arch_houses"] = 0
+	stats["arch_chimneys"] = 0
+	stats["arch_gutters"] = 0
+	stats["arch_porches"] = 0
+	stats["arch_chimneys_planned"] = 0
+	stats["arch_gutters_planned"] = 0
+	stats["arch_porches_planned"] = 0
+	stats["arch_chunks"] = 0
+
+	for list_name: String in ["gas_meters", "electric_meters"]:
+		for m: Array in instances_dict.get(list_name, []):
+			_arch_meters.append(Vector2(float(m[0]), float(m[2])))
+
+	var houses_done := 0
+	for b: Array in _arch_inner_targets:
+		var mine := _panes_in_footprint(_arch_panes_cache, b)
+		var p_cent := Vector2.ZERO
+		if not mine.is_empty():
+			for g: Array in mine:
+				p_cent += Vector2((g[0] as Vector3).x, (g[0] as Vector3).z)
+			p_cent /= float(mine.size())
+		var walls := _reconstruct_inner_walls(b, mine)
+		if _place_arch_for_house(b, walls, true, p_cent, not mine.is_empty()):
+			houses_done += 1
+
+	for sh: Array in _arch_outer_shells:
+		var b: Array = sh[0]
+		var walls: Array = sh[1]
+		if walls.is_empty():
+			continue
+		if _place_arch_for_house(b, walls, false, Vector2(float(b[0]), float(b[1])), false):
+			houses_done += 1
+
+	# Release temporary build caches to keep runtime memory lean
+	_arch_panes_cache.clear()
+	_arch_footprints_cache.clear()
+	_arch_inner_targets.clear()
+	_arch_outer_shells.clear()
+	_arch_outer_cells.clear()
+	_arch_meters.clear()
+
+	stats["arch_houses"] = houses_done
+	stats["arch_chimneys_planned"] = _arch_chimney_xforms.size()
+	stats["arch_gutters_planned"] = _arch_gutter_xforms.size()
+	stats["arch_porches_planned"] = _arch_porch_xforms.size()
+
+	_arch_root = Node3D.new()
+	_arch_root.name = "NightLife_V12_ArchDetails"
+	add_child(_arch_root)
+
+	var chimney_mesh := _load_arch_mesh(ARCH_CHIMNEY_GLB)
+	var gutter_mesh := _load_arch_mesh(ARCH_GUTTER_GLB)
+	var porch_mesh := _load_arch_mesh(ARCH_PORCH_GLB)
+	stats["arch_chimneys"] = _spawn_arch_chunks("Chimney", chimney_mesh, _arch_chimney_xforms)
+	stats["arch_gutters"] = _spawn_arch_chunks("Gutter", gutter_mesh, _arch_gutter_xforms)
+	stats["arch_porches"] = _spawn_arch_chunks("Porch", porch_mesh, _arch_porch_xforms)
 
 
 func _build_porch_light_pool() -> void:
@@ -1500,18 +2125,40 @@ func _build_dust_motes() -> void:
 # PER-FRAME
 # =============================================================================
 
-func _apply_night_ramp() -> void:
+func _apply_night_ramp(delta: float = -1.0) -> void:
 	# Lamps come on as the sun nears the horizon, and from 19:12 even on bright summer evenings
 	var ramp := maxf(smoothstep(0.05, 0.35, _wx.night_factor), 0.5 * smoothstep(19.2, 19.7, _wx.time_of_day))
-	if absf(ramp - _glow_ramp) < 0.002 and not (ramp == 0.0 and _glow_ramp != 0.0):
-		return
-	_glow_ramp = ramp
-	if _glow_mat:
-		_glow_mat.emission_energy_multiplier = GLOW_PEAK_ENERGY * ramp
-		_glow_mat.albedo_color.a = ramp
-	if _glow_root:
-		_glow_root.visible = ramp > 0.0   # Fully off in daylight: zero draw calls
-	_pool_tick = 1.0
+	var ramp_changed := absf(ramp - _glow_ramp) >= 0.002 or (ramp == 0.0 and _glow_ramp != 0.0)
+	if ramp_changed:
+		_glow_ramp = ramp
+		if _glow_mat:
+			_glow_mat.emission_energy_multiplier = GLOW_PEAK_ENERGY * ramp
+			_glow_mat.albedo_color.a = ramp
+		if _glow_root:
+			_glow_root.visible = ramp > 0.0   # Fully off in daylight: zero draw calls
+		_pool_tick = 1.0
+
+	if _window_mat:
+		var target_night := clampf(maxf(_wx.night_factor, ramp), 0.0, 1.0)
+		var target_wet := clampf(maxf(_wx.road_wetness, _wx.rain_intensity), 0.0, 1.0)
+		if delta < 0.0 or _window_night < 0.0:
+			_window_night = target_night
+			_window_wetness = target_wet
+			_window_mat.set_shader_parameter("night_factor", _window_night)
+			_window_mat.set_shader_parameter("wetness", _window_wetness)
+		else:
+			var blend := clampf(delta * 2.5, 0.0, 1.0)
+			var next_night := lerpf(_window_night, target_night, blend)
+			var next_wet := lerpf(_window_wetness, target_wet, blend)
+			if absf(next_night - _window_night) >= 0.001:
+				_window_night = next_night
+				_window_mat.set_shader_parameter("night_factor", _window_night)
+			if absf(next_wet - _window_wetness) >= 0.001:
+				_window_wetness = next_wet
+				_window_mat.set_shader_parameter("wetness", _window_wetness)
+			if _glow_root and _glow_root.visible:
+				_shader_time = fmod(_shader_time + delta, 3600.0)
+				_window_mat.set_shader_parameter("time_sec", _shader_time)
 
 
 func _update_porch_pool(cam_pos: Vector3) -> void:
@@ -1539,13 +2186,15 @@ func _update_porch_pool(cam_pos: Vector3) -> void:
 func _process(delta: float) -> void:
 	if _wd == null or not is_instance_valid(_wx):
 		return
-	_apply_night_ramp()
+	_apply_night_ramp(delta)
 
 	var cam: Node3D = null
 	if is_instance_valid(_wx.follow_camera_node):
 		cam = _wx.follow_camera_node
 	else:
-		cam = get_viewport().get_camera_3d()
+		var vp := get_viewport()
+		if vp != null:
+			cam = vp.get_camera_3d()
 	if cam == null or not cam.is_inside_tree():
 		return
 	var cam_pos := cam.global_position

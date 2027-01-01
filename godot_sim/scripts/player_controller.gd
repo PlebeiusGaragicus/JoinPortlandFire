@@ -11,7 +11,7 @@ extends CharacterBody3D
 ##   E / R3            interact: pole, rig tools, hydrants (interact_requested), otherwise pick up the nearest loose prop
 ##   Left-Click / RT   swing the axe / halligan / pike pole, flow the hoseline, or throw the carried prop
 ##   Right-Click / LT  over-the-shoulder aim
-##   C (or hold Ctrl) / B   crouch & low-crawl under smoke
+##   C (or hold Ctrl) / B   crouch & low-crawl under smoke (stands back up only where there is headroom)
 ##   Q / hold B        set down the carried prop, or drop the equipped tool
 ##   Shift / L3        sprint (RT also sprints with empty hands)
 ##   In flight E / Q / C / Ctrl keep their climb & descend meaning.
@@ -23,6 +23,9 @@ extends CharacterBody3D
 ##                        flathead_axe, halligan, hoseline. Any other id is carried one-handed at the side.
 ##   tool_impact        : at the strike. `last_impact` tells you what was touched; it is empty when the swing hit air.
 ##   hose_spray_tick    : every physics tick while water is flowing.
+##   set_crouch(active) / toggle_crouch() : same crouch as the C key, for HUD buttons and controllers.
+##   update_smoke_exposure(in_smoke, neutral_plane_world_y, on_air, delta) : once per frame. Heights are world Y:
+##                        floor height + SMOKE_NEUTRAL_PLANE_M, or + FirePropagationEngine stats "smoke_layer_m".
 ##   tool_dropped       : take `last_dropped_visual` in the handler to reuse the mesh; it is freed if nobody adopts it.
 
 signal interact_requested(world_pos: Vector3, aim_origin: Vector3, aim_dir: Vector3)
@@ -35,10 +38,14 @@ signal object_released(body: RigidBody3D, thrown: bool)
 # Preloaded by path so the game still parses before Godot has rescanned global class names
 const CharacterRig := preload("res://scripts/firefighter_character_aaa.gd")
 
-const EYE_STAND := 1.64
-const EYE_CROUCH := 1.07
-const CAPSULE_STAND := 1.72
-const CAPSULE_CROUCH := 1.12
+const EYE_STAND := 1.62
+const EYE_CROUCH := 0.92
+const CAPSULE_STAND := 1.80
+const CAPSULE_CROUCH := 1.08
+const CROUCH_TIME := 0.24                ## Seconds for the capsule to travel between both heights
+const SHOULDER_Y_CROUCH_SCALE := EYE_CROUCH / EYE_STAND  ## The 3P shoulder pivot drops in proportion to the eyes
+const SMOKE_NEUTRAL_PLANE_M := 1.25      ## Typical smoke interface height above the floor in a room-and-contents fire
+const SMOKE_LAYER_BLEND := 0.12          ## Half-thickness of the mixing zone around the neutral plane
 const SHOULDER_OFFSET := Vector3(0.52, 0.18, 0.0)
 const SHOULDER_X_WALK := 0.52           ## Default right-shoulder offset -> firefighter sits ~38-42% from left edge
 const SHOULDER_X_SPRINT := 0.46         ## Subtle pull-in during sprint for balanced high-speed framing
@@ -74,7 +81,7 @@ const HOSELINE := "hoseline"
 const CARRY_PROP := "carry_prop"
 const SWING_TOOLS := ["fire_axe", "flathead_axe", "halligan", "pike_pole", "ny_hook", "vent_saw"]
 const TOOL_REACH := {"fire_axe": 1.75, "flathead_axe": 1.75, "halligan": 1.55, "pike_pole": 2.60, "ny_hook": 2.60, "vent_saw": 2.20}
-const TOOL_NAMES := {"fire_axe": "PICKHEAD AXE", "halligan": "HALLIGAN BAR", "pike_pole": "6-FT PIKE POLE", "ny_hook": "6-FT NEW YORK HOOK", "hoseline": "1-3/4\" HOSELINE", "flathead_axe": "FLATHEAD AXE", "vent_saw": "STIHL VENT CHAINSAW"}
+const TOOL_NAMES := {"fire_axe": "PICKHEAD AXE", "halligan": "HALLIGAN BAR", "pike_pole": "6-FT PIKE POLE", "ny_hook": "6-FT NEW YORK HOOK", "hoseline": "1-3/4\" HOSELINE", "flathead_axe": "FLATHEAD AXE", "vent_saw": "STIHL VENT CHAINSAW", "holmatro": "HOLMATRO JAWS OF LIFE"}
 const NY_HOOK_GLB := "res://assets_v4/pfr_ny_roof_hook.glb"
 const VENT_SAW_GLB := "res://assets_v4/v11_vent_chainsaw.glb"
 const MAX_LIFT_KG := 60.0
@@ -111,7 +118,7 @@ var force_superman_pose: bool = false
 var equipped_tool_id: String = ""
 var equipped_tool_name: String = ""
 var carried_object: RigidBody3D = null
-var is_crouching: bool = false
+var is_crouching: bool = false          ## Read-only for other systems: use set_crouch() / toggle_crouch()
 var is_aiming: bool = false
 var is_spraying_hose: bool = false
 var context_prompt: String = ""
@@ -119,6 +126,8 @@ var interact_consumed: bool = false     ## Set true inside an interact_requested
 var last_impact: Dictionary = {}        ## Ray result of the latest tool strike; empty = hit nothing
 var last_dropped_visual: Node3D = null  ## Valid during tool_dropped only
 var require_mouse_capture: bool = true  ## Mouse buttons only act while the cursor is captured
+var smoke_state: Dictionary = {"in_upper_layer": false, "coughing": false, "visibility_obscure": 0.0, "thermal_stress": 0.0}
+var external_camera: bool = false      ## True while Photo Mode or a scripted shot owns the view: never claim `current`
 var camera_shoulder_side: float = 1.0   ## +1.0 right-shoulder (character left-of-center, default); -1.0 left-shoulder
 
 var body_mesh: Node3D                   ## The visible firefighter (same node as `character`)
@@ -139,6 +148,8 @@ var _superman_frac: float = 0.0
 var _body_yaw: float = 0.0              # World-space facing of the firefighter, independent of the camera
 var _eye_y: float = EYE_STAND
 var _crouch_toggle: bool = false
+var _crouch_frac: float = 0.0           # 0 = standing capsule, 1 = crouched capsule
+var _smoke_breath_t: float = 0.0        # Seconds of unprotected breathing in the upper layer
 var _sprint_latch: bool = false
 var _sprinting: bool = false
 var _primary_down: bool = false
@@ -269,7 +280,7 @@ func toggle_perspective() -> void:
 	is_first_person = not is_first_person
 	if not is_active:
 		return
-	if not is_first_person:
+	if not is_first_person and not external_camera:
 		cam_3p.current = true
 
 
@@ -286,6 +297,7 @@ func set_god_mode(enabled: bool) -> void:
 	if is_god_mode:
 		_crouch_toggle = false
 		_set_crouched(false)
+		_apply_capsule(0.0)
 	else:
 		_superman_frac = 0.0
 		if world_data:
@@ -303,6 +315,52 @@ func toggle_flashlight() -> void:
 	flashlight.light_energy = 7.5 if flashlight_on else 0.0
 
 
+## Crouch or stand up (HUD button, controller, scripted scenes). Standing waits until there is room overhead.
+func set_crouch(active: bool) -> void:
+	if is_god_mode or _pole_sliding:
+		return
+	_crouch_toggle = active
+	_set_crouched(active)
+
+
+## Returns the stance after the call: still true when something overhead keeps the firefighter down.
+func toggle_crouch() -> bool:
+	set_crouch(not is_crouching)
+	return is_crouching
+
+
+## World height of the eyes and airway, following the smooth crouch transition (without head bob).
+func get_head_world_y() -> float:
+	return (global_position.y if is_inside_tree() else position.y) + _eye_y
+
+
+## True while the firefighter's face is in the clear air under a smoke layer whose underside is at world height
+## `smoke_floor_y`.
+func is_below_smoke_layer(smoke_floor_y: float) -> bool:
+	return get_head_world_y() < smoke_floor_y
+
+
+## Call once per frame. `smoke_neutral_plane_y` is the world height of the smoke interface. Returns (and keeps in
+## `smoke_state`): in_upper_layer, coughing, visibility_obscure 0..1 and thermal_stress 0..1. SCBA stops the coughing,
+## but neither clears the view nor takes away the heat: only getting low does.
+func update_smoke_exposure(in_smoke: bool, smoke_neutral_plane_y: float, on_air: bool, delta: float) -> Dictionary:
+	var depth := 0.0
+	if in_smoke:
+		depth = smoothstep(smoke_neutral_plane_y - SMOKE_LAYER_BLEND, smoke_neutral_plane_y + SMOKE_LAYER_BLEND, get_head_world_y())
+	var upper := in_smoke and not is_below_smoke_layer(smoke_neutral_plane_y)
+	_smoke_breath_t = _smoke_breath_t + delta if upper and not on_air else maxf(0.0, _smoke_breath_t - delta * 2.0)
+	_smoke_breath_t = minf(_smoke_breath_t, 2.0)
+	var obscure_goal := lerpf(0.14, 0.94, depth) if in_smoke else 0.0
+	var heat_rate := lerpf(0.012, 0.115, depth) if in_smoke else -0.085
+	smoke_state = {
+		"in_upper_layer": upper,
+		"coughing": not on_air and _smoke_breath_t > 0.45,
+		"visibility_obscure": lerpf(float(smoke_state["visibility_obscure"]), obscure_goal, 1.0 - exp(-6.0 * delta)),
+		"thermal_stress": clampf(float(smoke_state["thermal_stress"]) + heat_rate * delta, 0.0, 1.0),
+	}
+	return smoke_state.duplicate()
+
+
 func adjust_fly_speed(factor: float) -> void:
 	god_fly_speed = clampf(god_fly_speed * factor, 8.0, 300.0)
 
@@ -318,9 +376,11 @@ func update_camera_and_mesh() -> void:
 		character.position = Vector3.ZERO
 		character.rotation = Vector3.ZERO
 	_reset_interpolation()
+	_apply_capsule(1.0 if is_crouching else 0.0)
 	_eye_y = EYE_CROUCH if is_crouching else EYE_STAND
-	cam_1p.current = is_first_person
-	cam_3p.current = not is_first_person
+	if not external_camera:
+		cam_1p.current = is_first_person
+		cam_3p.current = not is_first_person
 	head_pivot.position = Vector3(0.0, _eye_y, 0.0)
 	head_pivot.rotation = Vector3(look_pitch, 0.0, 0.0)
 	_update_framing(0.0, 0.0, true)
@@ -386,6 +446,11 @@ func get_crosshair_ray() -> Dictionary:
 		"cam_origin": cam_o,
 		"start_offset": start_off,
 	}
+
+
+## True while the trigger is held on the equipped tool.
+func is_using_tool() -> bool:
+	return _primary_down or forced_tool_use
 
 
 ## True when a HUD should draw a reticle in third person.
@@ -484,7 +549,7 @@ func _on_tool_hit_apex(tool_id: String) -> void:
 	var reach: float = TOOL_REACH.get(actual_tool_id, 1.6)
 	var aim := get_aim_ray()
 	var aim_dir: Vector3 = aim["dir"]
-	var chest := global_position + Vector3.UP * (1.30 if not is_crouching else 0.85)
+	var chest := global_position + Vector3.UP * (1.30 if not is_crouching else 0.80)
 	var hit := {}
 	var dir := aim_dir
 	if actual_tool_id == "pike_pole" or actual_tool_id == "ny_hook":
@@ -620,7 +685,7 @@ func _release_carried(vel: Vector3, thrown: bool) -> void:
 	if not is_instance_valid(rb):
 		return
 	# Never release through a wall the arms were poking into
-	var chest := global_position + Vector3.UP * 1.1
+	var chest := global_position + Vector3.UP * (1.1 if not is_crouching else 0.75)
 	var centre := rb.global_transform * (-_carry_offset.origin)
 	var block := _ray(chest, centre, 1 | 2 | 4)
 	if not block.is_empty():
@@ -708,6 +773,7 @@ func _sync_input_edges() -> void:
 
 
 var forced_hose_spray: bool = false
+var forced_tool_use: bool = false        ## Scripted hold of the primary action for the Holmatro spreader
 
 func _read_actions(delta: float) -> void:
 	if input_blocked:
@@ -786,11 +852,30 @@ func _set_crouched(want: bool) -> void:
 	if not want and not is_god_mode and not _has_headroom():
 		return
 	is_crouching = want
-	_capsule.height = CAPSULE_CROUCH if want else CAPSULE_STAND
+
+
+## Capsule height for a crouch fraction. The feet stay where they are; only the top moves.
+func _apply_capsule(frac: float) -> void:
+	_crouch_frac = frac
+	_capsule.height = lerpf(CAPSULE_STAND, CAPSULE_CROUCH, smoothstep(0.0, 1.0, frac))
 	collider.position.y = _capsule.height * 0.5
 
 
+func _step_crouch(delta: float) -> void:
+	var goal := 1.0 if is_crouching else 0.0
+	if is_equal_approx(_crouch_frac, goal):
+		return
+	if not is_crouching and not is_god_mode and not _has_headroom():
+		is_crouching = true                                       # Walked under a beam while rising: stay down and retry
+		goal = 1.0
+	_apply_capsule(move_toward(_crouch_frac, goal, delta / CROUCH_TIME))
+
+
+## Room for the full standing capsule? Starts above the crouched body's feet so slopes and steps never count.
 func _has_headroom() -> bool:
+	# Centre line first: it also catches planks and pipes thinner than the shape query's margin
+	if not _ray(global_position + Vector3.UP * 0.60, global_position + Vector3.UP * (CAPSULE_STAND + 0.04), collision_mask).is_empty():
+		return false
 	var q := PhysicsShapeQueryParameters3D.new()
 	var cap := CapsuleShape3D.new()
 	cap.radius = 0.24
@@ -898,14 +983,17 @@ func _update_facing(delta: float) -> void:
 func _update_camera(delta: float, offset: Vector3, hspd: float) -> void:
 	# 3P <-> 1P blend: the camera dollies into the helmet, then the eye camera takes over
 	_view_3p = move_toward(_view_3p, 0.0 if is_first_person else 1.0, delta / 0.30)
-	if is_first_person and _view_3p <= 0.0:
+	if external_camera:
+		pass
+	elif is_first_person and _view_3p <= 0.0:
 		if not cam_1p.current:
 			cam_1p.current = true
 	elif not cam_3p.current:
 		cam_3p.current = true
 
 	# Eye height, head bob (1P) and step smoothing
-	_eye_y = lerpf(_eye_y, EYE_CROUCH if is_crouching else EYE_STAND, 1.0 - exp(-10.0 * delta))
+	_eye_y = lerpf(_eye_y, EYE_CROUCH if is_crouching else EYE_STAND, 1.0 - exp(-11.0 * delta))
+	_eye_y = minf(_eye_y, maxf(EYE_CROUCH, _capsule.height - 0.12))  # Rising: the lens never leads the capsule
 	var bob := 0.0
 	if is_first_person and is_on_floor() and hspd > 0.5 and not is_god_mode:
 		_bob_t += delta * hspd * 2.1
@@ -939,11 +1027,12 @@ func _update_framing(delta: float, hspd: float, snap: bool) -> void:
 		side_y = lerpf(SHOULDER_Y_WALK, 0.45, _superman_frac)
 	elif is_crouching:
 		len_goal -= 0.45
+		side_y *= SHOULDER_Y_CROUCH_SCALE
 	if focus:
 		len_goal = ARM_AIM
 		fov_goal = FOV_AIM
 		side_x_mag = SHOULDER_X_AIM
-		side_y = SHOULDER_Y_AIM
+		side_y = SHOULDER_Y_AIM * (SHOULDER_Y_CROUCH_SCALE if is_crouching else 1.0)
 	var side_goal := Vector3(side_x_mag * _shoulder_side_blend, side_y, 0.0)
 	_side = side_goal if snap else _side.lerp(side_goal, 1.0 - exp(-(10.0 if focus else 6.5) * delta))
 	_arm_goal = len_goal if snap else lerpf(_arm_goal, len_goal, 1.0 - exp(-(9.0 if focus else 5.0) * delta))
@@ -1011,7 +1100,7 @@ func _solve_camera(delta: float, offset: Vector3, snap: bool) -> void:
 	# Body fade: boom length, or how close the lens really is to the body (looking steeply up or down)
 	var feet := global_position + offset
 	var near_pt := Geometry3D.get_closest_point_to_segment(pivot + cam_basis.z * z, feet + Vector3.UP * 0.2, feet + Vector3.UP * _eye_y)
-	_apply_close_cam_fade(minf(_boom_len, near_pt.distance_to(pivot + cam_basis.z * z) + 0.20))
+	_apply_close_cam_fade(ARM_WALK if external_camera else minf(_boom_len, near_pt.distance_to(pivot + cam_basis.z * z) + 0.20))
 
 
 func _ease_out(cur: float, free: float, k: float) -> float:
@@ -1126,6 +1215,8 @@ func _update_prompt() -> void:
 			context_prompt = "%s: [LMB / RT] SWING  |  [RMB / LT] AIM  |  [Q] DROP" % equipped_tool_name
 		"vent_saw":
 			context_prompt = "%s: [LMB / RT] CUT VENT  |  [RMB / LT] AIM  |  [Q] DROP" % equipped_tool_name
+		"holmatro":
+			context_prompt = "%s: HOLD [LMB / RT] AT A JAMMED DOOR  |  [Q] DROP" % equipped_tool_name
 		_:
 			context_prompt = "%s: [Q] SET DOWN" % equipped_tool_name
 
@@ -1151,6 +1242,7 @@ func _physics_process(delta: float) -> void:
 		return
 	_pos_prev = _pos_cur if _pos_cur.distance_to(global_position) < 0.01 else global_position
 	_read_actions(delta)
+	_step_crouch(delta)
 	_move(delta)
 	_pos_cur = global_position
 	if is_spraying_hose and not input_blocked:

@@ -13,6 +13,7 @@ extends Node
 ##      set_*() calls are state: call them every frame or only on change. play_*() calls are one-shots.
 
 const SR_STREAM: float = 22050.0
+const SR_AMB_STREAM: float = 14700.0
 const SR_SFX: int = 22050
 
 # Engine 9 drivetrain: 12.8 L inline-6 four-stroke diesel + Allison 6-speed automatic
@@ -47,6 +48,11 @@ const JAKE_MIN_MPS: float = 12.0
 const OPEN_CUTOFF_HZ: float = 20000.0
 const SILENT_DB: float = -80.0
 const LOOP_GUARD: int = 4   # frames Godot's resampler may read past loop_end; they must match the loop start
+const AMB_PEAK_LIMIT: float = 0.84
+const CANOPY_ZONES: Array[Rect2] = [
+	Rect2(-664.0, -1346.0, 600.0, 377.0),   # Laurelhurst Park
+	Rect2(1604.0, -649.0, 522.0, 1224.0),   # Mt. Tabor Park
+]
 
 var _idle_player: AudioStreamPlayer
 var _load_player: AudioStreamPlayer
@@ -78,6 +84,10 @@ var _wav_baydoor: AudioStreamWAV
 var _wav_dispatch: AudioStreamWAV
 var _wav_superman: AudioStreamWAV
 var _wav_bump: AudioStreamWAV
+var _wav_hydraulic_spread: AudioStreamWAV
+var _wav_ecg_beep: AudioStreamWAV
+var _wav_trimet_air_brake: AudioStreamWAV
+var _wav_shutter_click: AudioStreamWAV
 
 # Live state fed every frame by main.gd
 var engine_rpm_norm: float = 0.0        # 0.0 idle .. 1.0 full throttle
@@ -87,6 +97,10 @@ var engine_audible_gain: float = 0.45   # louder near/inside Engine 9
 var engine_inside_cab: bool = false
 
 var weather_rain: float = 0.0           # 0.0 clear .. 1.0 heavy PNW rain
+var rain_canopy_mix: float = 0.0        # 0.0 concrete/asphalt .. 1.0 park tree canopy
+var rain_surface_mode: String = "auto"  # "auto" | "cab" | "concrete" | "canopy"
+var fire_audio_level: float = 0.0       # live smoothed structure fire crackle & roar level
+var last_ecg_bpm: float = 0.0
 var superman_speed_norm: float = 0.0    # 0.0 .. 1.0 aerodynamic flight wind rush
 var ambient_traffic_gain: float = 0.25
 
@@ -149,6 +163,35 @@ var _thunder_lp: float = 0.0
 var _was_moving_fast: bool = false
 var _last_brake_ms: int = 0
 
+# V12 surface-aware rain & structure fire DSP states
+var _rain_cab_w: float = 0.0
+var _rain_canopy_w: float = 0.0
+var _rain_hp_prev: float = 0.0
+var _rain_lp_cab: float = 0.0
+var _rain_lp_canopy: float = 0.0
+var _rain_splat_env: float = 0.0
+var _cab_ping_y1: float = 0.0
+var _cab_ping_y2: float = 0.0
+var _cab_thump_y1: float = 0.0
+var _cab_thump_y2: float = 0.0
+var _drip_y1: float = 0.0
+var _drip_y2: float = 0.0
+var _canopy_sway_ph: float = 0.0
+
+var _fire_intensity_target: float = 0.0
+var _fire_dist_m: float = 999.0
+var _fire_roar_lp1: float = 0.0
+var _fire_roar_lp2: float = 0.0
+var _fire_mid_lp: float = 0.0
+var _fire_turb_lp: float = 0.0
+var _fire_pop_y1: float = 0.0
+var _fire_pop_y2: float = 0.0
+var _fire_pop_c: float = 1.65
+var _fire_pop_d: float = 0.94
+
+var _amb_scratch: PackedFloat32Array = PackedFloat32Array()
+var _last_amb_peak: float = 0.0
+
 
 func _ready() -> void:
 	name = "SimAudioManager"
@@ -172,8 +215,9 @@ func _setup_players() -> void:
 	_amb_player = AudioStreamPlayer.new()
 	_amb_player.name = "Weather_Wind_Ambience_Channel"
 	_amb_player.volume_db = -11.0
+	_amb_player.playback_type = AudioServer.PLAYBACK_TYPE_STREAM
 	var g2 := AudioStreamGenerator.new()
-	g2.mix_rate = SR_STREAM
+	g2.mix_rate = SR_AMB_STREAM
 	g2.buffer_length = 0.12
 	_amb_player.stream = g2
 	add_child(_amb_player)
@@ -460,6 +504,150 @@ func _bake_all_sfx_wavs() -> void:
 		s_bm[i] = (sin(TAU * (75.0 - t * 240.0) * t) * 0.8 + rng.randf_range(-0.3, 0.3)) * exp(-t * 22.0) * 0.72
 	_wav_bump = _make_wav(s_bm)
 
+	# 9. V12 Holmatro Jaws of Life Hydraulic Spreader (1.15s: rising pump whine + steel tension groan + crisp door pop)
+	_wav_hydraulic_spread = _bake_hydraulic_spread_wav(rng)
+	# 10. V12 Lifepak 15 EMS Cardiac Monitor QRS Beep (72ms pure clinical tone)
+	_wav_ecg_beep = _bake_ecg_beep_wav()
+	# 11. V12 TriMet Gillig Bus Pneumatic Kneel / Air-Brake Exhaust Hiss (920ms)
+	_wav_trimet_air_brake = _bake_trimet_air_brake_wav(rng)
+	# 12. V12 Photo Mode DSLR Mechanical Focal-Plane Shutter Click (95ms)
+	_wav_shutter_click = _bake_shutter_click_wav(rng)
+
+
+func _normalize_samples(samples: PackedFloat32Array, target_peak: float) -> PackedFloat32Array:
+	var top := 0.00001
+	for v in samples:
+		top = maxf(top, absf(v))
+	var scale := clampf(target_peak / top, 0.0, 8.0)
+	var edge := mini(64, samples.size() / 6)
+	for i in range(samples.size()):
+		var v := samples[i] * scale
+		if i < edge:
+			v *= float(i) / float(edge)
+		elif samples.size() - 1 - i < edge:
+			v *= float(samples.size() - 1 - i) / float(edge)
+		samples[i] = clampf(v, -AMB_PEAK_LIMIT, AMB_PEAK_LIMIT)
+	return samples
+
+
+func _bake_hydraulic_spread_wav(rng: RandomNumberGenerator) -> AudioStreamWAV:
+	var dur := 1.15
+	var n := int(SR_SFX * dur)
+	var s := PackedFloat32Array()
+	s.resize(n)
+	var motor_ph := 0.0
+	var gear_ph := 0.0
+	var bp_hi := 0.0
+	var bp_lo := 0.0
+	var snap_y1 := 0.0; var snap_y2 := 0.0
+	var body_y1 := 0.0; var body_y2 := 0.0
+	var pop_idx := int(SR_SFX * 0.80)
+	for i in range(n):
+		var t := float(i) / float(SR_SFX)
+		var wn := rng.randf_range(-1.0, 1.0)
+		bp_hi += (wn - bp_hi) * 0.58
+		bp_lo += (bp_hi - bp_lo) * 0.16
+		var hiss := bp_hi - bp_lo
+
+		var out := 0.0
+		if t < 0.86:
+			var u := clampf(t / 0.80, 0.0, 1.0)
+			var pump_env := minf(1.0, t / 0.03) * (1.0 if t < 0.80 else maxf(0.0, 1.0 - (t - 0.80) / 0.06))
+			var motor_hz := lerpf(320.0, 540.0, u * u)
+			motor_ph += TAU * motor_hz / float(SR_SFX)
+			gear_ph += TAU * (motor_hz * 0.25) / float(SR_SFX)
+			var whine := (sin(motor_ph) * 0.45 + sin(motor_ph * 2.0) * 0.22 + sin(motor_ph * 3.0) * 0.10 + sin(gear_ph) * 0.28)
+			var fluid := hiss * (0.28 + 0.32 * u)
+			# High-torque steel groan just before the latch/pillar pops
+			var groan := 0.0
+			if t > 0.52 and t < 0.80:
+				var gu := (t - 0.52) / 0.28
+				groan = sin(TAU * lerpf(165.0, 235.0, gu) * t) * sin(PI * gu) * 0.35
+			out += (whine * 0.52 + fluid + groan) * pump_env
+
+		if i == pop_idx:
+			snap_y1 = 1.0
+			body_y1 = 0.85
+		if i >= pop_idx:
+			var pt := float(i - pop_idx) / float(SR_SFX)
+			# Sharp sheet-steel snap + resonant frame pop + hydraulic pressure relief
+			var snap_y := 1.72 * snap_y1 - 0.945 * snap_y2
+			snap_y2 = snap_y1
+			snap_y1 = snap_y
+			var body_y := 1.93 * body_y1 - 0.968 * body_y2
+			body_y2 = body_y1
+			body_y1 = body_y
+			var crack := wn * exp(-pt * 140.0) * 0.95
+			var relief := hiss * exp(-pt * 11.0) * 0.42
+			out += (snap_y * 0.65 + body_y * 0.55 + crack + relief)
+		s[i] = out
+	return _make_wav(_normalize_samples(s, 0.82))
+
+
+func _bake_ecg_beep_wav() -> AudioStreamWAV:
+	var dur := 0.072
+	var n := int(SR_SFX * dur)
+	var s := PackedFloat32Array()
+	s.resize(n)
+	for i in range(n):
+		var t := float(i) / float(SR_SFX)
+		var attack := 0.5 - 0.5 * cos(PI * clampf(t / 0.0035, 0.0, 1.0))
+		var release := 0.5 - 0.5 * cos(PI * clampf((dur - t) / 0.008, 0.0, 1.0))
+		var env := minf(attack, release)
+		var tone := sin(TAU * 2048.0 * t) * 0.94 + sin(TAU * 6144.0 * t) * 0.06
+		s[i] = tone * env * 0.72
+	return _make_wav(s)
+
+
+func _bake_trimet_air_brake_wav(rng: RandomNumberGenerator) -> AudioStreamWAV:
+	var dur := 0.92
+	var n := int(SR_SFX * dur)
+	var s := PackedFloat32Array()
+	s.resize(n)
+	var hp_prev := 0.0
+	var lp := 0.0
+	var lp2 := 0.0
+	for i in range(n):
+		var t := float(i) / float(SR_SFX)
+		var u := t / dur
+		var wn := rng.randf_range(-1.0, 1.0)
+		var hp := wn - hp_prev * 0.84
+		hp_prev = wn
+		# Pneumatic kneel valve exhaust sweeps down smoothly as air bags deflate
+		var a := lerpf(0.76, 0.14, clampf(u * 1.15, 0.0, 1.0))
+		lp += (hp - lp) * a
+		lp2 += (lp - lp2) * 0.45
+		var env := minf(1.0, t / 0.008) * (1.0 if t < 0.22 else exp(-(t - 0.22) * 3.8)) * minf(1.0, (dur - t) / 0.07)
+		var solenoid := (sin(TAU * 138.0 * t) * 0.60 + sin(TAU * 520.0 * t) * 0.30) * exp(-t * 58.0)
+		var settle := 0.0
+		if t > 0.62:
+			var st := t - 0.62
+			settle = sin(TAU * 68.0 * st) * exp(-st * 24.0) * 0.32
+		s[i] = lp2 * env * 0.85 + solenoid * 0.50 + settle
+	return _make_wav(_normalize_samples(s, 0.80))
+
+
+func _bake_shutter_click_wav(rng: RandomNumberGenerator) -> AudioStreamWAV:
+	var dur := 0.095
+	var n := int(SR_SFX * dur)
+	var s := PackedFloat32Array()
+	s.resize(n)
+	var hp_prev := 0.0
+	for i in range(n):
+		var t := float(i) / float(SR_SFX)
+		var wn := rng.randf_range(-1.0, 1.0)
+		var hp := wn - hp_prev * 0.88
+		hp_prev = wn
+		# First curtain + mirror flip
+		var c1 := (hp * 0.85 + sin(TAU * 1720.0 * t) * 0.45 + sin(TAU * 3880.0 * t) * 0.28) * exp(-t * 210.0)
+		# Second curtain + mirror return 38 ms later
+		var c2 := 0.0
+		if t >= 0.038:
+			var t2 := t - 0.038
+			c2 = (hp * 0.72 + sin(TAU * 1340.0 * t2) * 0.50 + sin(TAU * 3120.0 * t2) * 0.24) * exp(-t2 * 185.0)
+		s[i] = c1 + c2
+	return _make_wav(_normalize_samples(s, 0.78))
+
 
 func _play_sfx(wav: AudioStreamWAV, vol_db: float = -8.0, pitch: float = 1.0) -> void:
 	if wav == null or _sfx_players.is_empty():
@@ -504,6 +692,80 @@ func play_superman_takeoff() -> void:
 
 func play_collision_bump(intensity: float = 1.0) -> void:
 	_play_sfx(_wav_bump, lerpf(-16.0, -5.0, clampf(intensity, 0.0, 1.0)), randf_range(0.85, 1.15))
+
+func play_hydraulic_spread() -> void:
+	## Holmatro Jaws of Life hydraulic pump whine + steel pop.
+	_play_sfx(_wav_hydraulic_spread, -6.5, randf_range(0.97, 1.03))
+
+func play_ecg_beep(hr_bpm: float = 78.0) -> void:
+	## Crisp Lifepak 15 EMS cardiac monitor QRS beep; pitch reflects heart-rate urgency.
+	var bpm := clampf(hr_bpm if is_finite(hr_bpm) else 78.0, 30.0, 220.0)
+	last_ecg_bpm = bpm
+	var pitch := clampf(0.90 + (bpm - 40.0) / 160.0 * 0.24, 0.88, 1.16)
+	_play_sfx(_wav_ecg_beep, -9.5, pitch)
+
+func play_trimet_air_brake() -> void:
+	## TriMet Gillig bus pneumatic kneel & air-suspension exhaust hiss.
+	_play_sfx(_wav_trimet_air_brake, -8.5 if engine_inside_cab else -6.0, randf_range(0.95, 1.05))
+
+func play_shutter_click() -> void:
+	## Crisp DSLR mechanical shutter click for Photo Mode.
+	_play_sfx(_wav_shutter_click, -7.5, randf_range(0.98, 1.02))
+
+func trigger_thunder(intensity: float = 0.85) -> void:
+	if not is_finite(intensity):
+		return
+	_thunder_env = maxf(_thunder_env, clampf(intensity, 0.0, 1.0))
+
+func set_rain_surface(surface_mode: String) -> void:
+	## Force or release surface-aware rain acoustics: "auto", "cab", "concrete" (or "asphalt"/"outdoor"), "canopy" (or "park"/"trees").
+	var m := surface_mode.strip_edges().to_lower()
+	if m in ["cab", "interior", "in_cab", "engine9"]:
+		rain_surface_mode = "cab"
+	elif m in ["canopy", "park", "trees", "forest"]:
+		rain_surface_mode = "canopy"
+		rain_canopy_mix = 1.0
+	elif m in ["concrete", "asphalt", "outdoor", "street", "pavement"]:
+		rain_surface_mode = "concrete"
+		rain_canopy_mix = 0.0
+	else:
+		rain_surface_mode = "auto"
+
+func set_environment_context(actor_pos: Vector3, in_cab: bool = false, near_canopy: bool = false) -> void:
+	## Feeds world position & cab/canopy context for surface-aware rain acoustics.
+	engine_inside_cab = in_cab
+	if rain_surface_mode == "auto":
+		var in_park := near_canopy
+		if not in_park:
+			var p2 := Vector2(actor_pos.x, actor_pos.z)
+			for z: Rect2 in CANOPY_ZONES:
+				if z.has_point(p2):
+					in_park = true
+					break
+		rain_canopy_mix = 1.0 if in_park else 0.0
+
+func get_active_rain_surface() -> String:
+	if rain_surface_mode == "cab" or (rain_surface_mode == "auto" and engine_inside_cab):
+		return "cab"
+	if rain_surface_mode == "canopy" or (rain_surface_mode == "auto" and rain_canopy_mix > 0.35):
+		return "canopy"
+	return "concrete"
+
+func set_fire_audio(intensity: float, dist_m: float) -> void:
+	## Continuous structure fire furnace roar + stochastic wood crackle/pop that attenuates smoothly with distance.
+	if not is_finite(intensity) or not is_finite(dist_m):
+		return
+	_fire_intensity_target = clampf(intensity, 0.0, 1.0)
+	_fire_dist_m = maxf(0.0, dist_m)
+
+func get_last_ambience_peak() -> float:
+	return _last_amb_peak
+
+func render_ambience_test_block(frames: int, delta: float = 0.016) -> PackedFloat32Array:
+	## Renders `frames` of the live ambience + surface-aware rain + structure fire DSP chain for verification.
+	var n := maxi(1, frames)
+	_render_ambience_block(n, maxf(delta, 0.001))
+	return _amb_scratch.slice(0, n)
 
 
 func update_state(e9_speed_mps: float, e9_throttle: float, e9_driven: bool, e9_1p: bool,
@@ -684,35 +946,204 @@ func _update_custom_siren(delta: float) -> void:
 func _fill_ambience_stream(delta: float) -> void:
 	if _amb_pb == null:
 		return
-	# Occasional distant PNW thunder rumble during Rain!
-	if weather_rain > 0.6:
-		_thunder_timer -= delta
-		if _thunder_timer <= 0.0:
-			_thunder_timer = randf_range(16.0, 32.0)
-			_thunder_env = 0.85
-	_thunder_env = move_toward(_thunder_env, 0.0, delta * 0.28)
-
 	var frames := _amb_pb.get_frames_available()
 	if frames <= 0:
 		return
-	var rain_g := weather_rain * (0.32 if engine_inside_cab else 0.56)
-	var wind_g := 0.08 + superman_speed_norm * 0.58
-	var wind_cut := lerpf(0.035, 0.24, superman_speed_norm)
-	for _i in range(frames):
-		var w := _randf_fast()
-		# Paul Kellet fast pink noise filter for organic rain & Portland urban ambience!
-		_pink_b0 = 0.997 * _pink_b0 + w * 0.029
-		_pink_b1 = 0.985 * _pink_b1 + w * 0.032
-		_pink_b2 = 0.950 * _pink_b2 + w * 0.048
-		var pink := (_pink_b0 + _pink_b1 + _pink_b2 + w * 0.08) * 1.45
-
-		_wind_lp = _wind_lp * (1.0 - wind_cut) + w * wind_cut
-		var s := pink * (0.12 + rain_g) + _wind_lp * wind_g
-		if _thunder_env > 0.01:
-			_thunder_lp = _thunder_lp * 0.985 + w * 0.015
-			s += _thunder_lp * _thunder_env * 3.2
-		s = clampf(s, -0.85, 0.85)
+	_render_ambience_block(frames, delta)
+	for i in range(frames):
+		var s := _amb_scratch[i]
 		_amb_pb.push_frame(Vector2(s, s))
+
+
+func _render_ambience_block(frames: int, delta: float) -> void:
+	var dt := clampf(delta, 0.001, 0.12)
+	# Occasional distant PNW thunder rumble during Rain!
+	if weather_rain > 0.6:
+		_thunder_timer -= dt
+		if _thunder_timer <= 0.0:
+			_thunder_timer = randf_range(16.0, 32.0)
+			_thunder_env = 0.85
+	_thunder_env = move_toward(_thunder_env, 0.0, dt * 0.28)
+
+	# Smoothly blend rain surface acoustics (metallic cab roof vs concrete/asphalt splatter vs park tree canopy)
+	var active_surf := get_active_rain_surface()
+	var target_cab := 1.0 if active_surf == "cab" else 0.0
+	var target_canopy := clampf(1.0 if rain_surface_mode == "canopy" else rain_canopy_mix, 0.0, 1.0) if active_surf != "cab" else 0.0
+	if active_surf == "concrete":
+		target_canopy = 0.0
+	var surf_k := 1.0 - exp(-dt * 7.5)
+	_rain_cab_w = lerpf(_rain_cab_w, target_cab, surf_k)
+	_rain_canopy_w = lerpf(_rain_canopy_w, target_canopy, surf_k)
+	var conc_w := clampf(1.0 - _rain_cab_w - _rain_canopy_w, 0.0, 1.0)
+
+	# Smooth structure fire distance attenuation & cab muffling
+	var fire_near := pow(clampf(1.0 - maxf(0.0, _fire_dist_m - 3.0) / 52.0, 0.0, 1.0), 1.6)
+	var fire_target := _fire_intensity_target * fire_near * (0.58 if engine_inside_cab else 1.0)
+	fire_audio_level = lerpf(fire_audio_level, fire_target, 1.0 - exp(-dt * 6.0))
+
+	if _amb_scratch.size() < frames:
+		_amb_scratch.resize(frames)
+
+	var rain_f := weather_rain
+	var do_conc := rain_f > 0.005 and conc_w > 0.01
+	var do_cab := rain_f > 0.005 and _rain_cab_w > 0.01
+	var do_canopy := rain_f > 0.005 and _rain_canopy_w > 0.01
+	var do_fire := fire_audio_level > 0.004
+	var do_thunder := _thunder_env > 0.01
+
+	var wind_g := 0.07 + superman_speed_norm * 0.56
+	var wind_cut := lerpf(0.035, 0.24, superman_speed_norm)
+	var wind_keep := 1.0 - wind_cut
+	var conc_gain := conc_w * rain_f
+	var cab_gain := _rain_cab_w * rain_f
+	var canopy_gain := _rain_canopy_w * rain_f
+	var fire_gain := fire_audio_level * 0.62
+	var thunder_gain := _thunder_env * 2.8
+
+	# Precompute thresholds & hoist DSP state into stack locals (ultra-low CPU <= 10 ms/sec!)
+	var cab_drop_thr := 1.0 - (0.0008 + 0.0055 * rain_f)
+	var conc_splat_thr := 1.0 - (0.0012 + 0.0070 * rain_f)
+	var canopy_drip_thr := 1.0 - (0.0005 + 0.0024 * rain_f)
+	var fire_pop_thr := 1.0 - (0.0006 + 0.0050 * fire_audio_level)
+	var knee := 0.62
+	var headroom := AMB_PEAK_LIMIT - knee
+
+	var rng_s := _rng_state
+	var pb0 := _pink_b0
+	var pb1 := _pink_b1
+	var wlp := _wind_lp
+	var rhp := _rain_hp_prev
+	var rsplat := _rain_splat_env
+	var rlp_cab := _rain_lp_cab
+	var rlp_can := _rain_lp_canopy
+	var cp1 := _cab_ping_y1
+	var cp2 := _cab_ping_y2
+	var ct1 := _cab_thump_y1
+	var ct2 := _cab_thump_y2
+	var dr1 := _drip_y1
+	var dr2 := _drip_y2
+	var sway_ph := _canopy_sway_ph
+	var fturb := _fire_turb_lp
+	var fr1 := _fire_roar_lp1
+	var fr2 := _fire_roar_lp2
+	var fmid := _fire_mid_lp
+	var fp1 := _fire_pop_y1
+	var fp2 := _fire_pop_y2
+	var fpc := _fire_pop_c
+	var fpd := _fire_pop_d
+	var tlp := _thunder_lp
+	var buf := _amb_scratch
+	var peak := 0.0
+
+	for i in range(frames):
+		rng_s = (rng_s * 1664525 + 1013904223) & 0x7FFFFFFF
+		var w := float(rng_s) * 9.313225746154785e-10 - 1.0
+
+		# Fast 2-pole pink noise filter for organic rain & Portland urban ambience
+		pb0 = 0.992 * pb0 + w * 0.042
+		pb1 = 0.945 * pb1 + w * 0.070
+		var pink := (pb0 + pb1 + w * 0.08) * 1.28
+
+		wlp = wlp * wind_keep + w * wind_cut
+		var s := pink * 0.10 + wlp * wind_g
+
+		if do_conc:
+			# Crisp concrete/asphalt splatter: high-pass sheen + micro-splash impulses
+			var hp := w - rhp * 0.84
+			rhp = w
+			if w > conc_splat_thr:
+				rsplat = minf(1.0, rsplat + 0.44)
+			rsplat *= 0.955
+			s += (pink * 0.44 + hp * (0.14 + rsplat * 0.30)) * conc_gain
+
+		if do_cab:
+			# Metallic cab-roof patter: muffled exterior + resonant steel roof panel pings/thumps
+			rlp_cab += (pink - rlp_cab) * 0.20
+			if w > cab_drop_thr:
+				var hit := 0.32 + 0.45 * absf(w)
+				cp1 += hit
+				ct1 += hit * 0.85
+			var ping := 1.692 * cp1 - 0.933 * cp2
+			cp2 = cp1
+			cp1 = ping
+			var thump := 1.909 * ct1 - 0.951 * ct2
+			ct2 = ct1
+			ct1 = thump
+			s += (rlp_cab * 0.34 + ping * 0.22 + thump * 0.18) * cab_gain
+
+		if do_canopy:
+			# Muffled park tree canopy rush: soft leafy mid-band wind sway + occasional heavy leaf drips
+			sway_ph += 0.00027
+			if sway_ph > TAU:
+				sway_ph -= TAU
+			rlp_can += (pink - rlp_can) * 0.28
+			if w > canopy_drip_thr:
+				dr1 += 0.48
+			var drip := 1.939 * dr1 - 0.960 * dr2
+			dr2 = dr1
+			dr1 = drip
+			var sway := 0.82 + 0.18 * sin(sway_ph)
+			s += (rlp_can * 0.48 * sway + drip * 0.15) * canopy_gain
+
+		if do_fire:
+			# Low turbulent furnace roar + stochastic wood crackle/pop pops
+			fturb += (w - fturb) * 0.0033
+			fr1 += (w - fr1) * 0.068
+			fr2 += (fr1 - fr2) * 0.052
+			fmid += (pink - fmid) * 0.18
+			var draft := 0.72 + 0.65 * absf(fturb * 5.2)
+			if w > fire_pop_thr:
+				rng_s = (rng_s * 1664525 + 1013904223) & 0x7FFFFFFF
+				var r2 := float(rng_s) * 4.656612873077393e-10
+				fpc = 0.82 + 0.86 * r2
+				fpd = 0.86 + 0.05 * r2
+				fp1 += 0.55 + 0.45 * r2
+			var pop := fpc * fp1 - fpd * fp2
+			fp2 = fp1
+			fp1 = pop
+			s += (fr2 * 2.3 * draft + fmid * 0.24 + pop * 0.48) * fire_gain
+
+		if do_thunder:
+			tlp = tlp * 0.978 + w * 0.022
+			s += tlp * thunder_gain
+
+		# C1 soft-knee peak limiter strictly bounded < 0.84 (< 0.85 even in float32, zero hard clipping!)
+		if s > knee:
+			var ex := s - knee
+			s = knee + headroom * (ex / (headroom + ex))
+		elif s < -knee:
+			var ex := -s - knee
+			s = -knee - headroom * (ex / (headroom + ex))
+		buf[i] = s
+		var al := s if s >= 0.0 else -s
+		if al > peak:
+			peak = al
+
+	_rng_state = rng_s
+	_pink_b0 = pb0
+	_pink_b1 = pb1
+	_wind_lp = wlp
+	_rain_hp_prev = rhp
+	_rain_splat_env = rsplat
+	_rain_lp_cab = rlp_cab
+	_rain_lp_canopy = rlp_can
+	_cab_ping_y1 = cp1
+	_cab_ping_y2 = cp2
+	_cab_thump_y1 = ct1
+	_cab_thump_y2 = ct2
+	_drip_y1 = dr1
+	_drip_y2 = dr2
+	_canopy_sway_ph = sway_ph
+	_fire_turb_lp = fturb
+	_fire_roar_lp1 = fr1
+	_fire_roar_lp2 = fr2
+	_fire_mid_lp = fmid
+	_fire_pop_y1 = fp1
+	_fire_pop_y2 = fp2
+	_fire_pop_c = fpc
+	_fire_pop_d = fpd
+	_thunder_lp = tlp
+	_last_amb_peak = peak
 
 
 # ---------------------------------------------------------------------------

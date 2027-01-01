@@ -539,27 +539,31 @@ func _build_lights() -> void:
 
 	strobe_light_l = OmniLight3D.new()
 	strobe_light_l.position = Vector3(-0.85, 3.25, -4.05)
-	strobe_light_l.light_color = Color(1.0, 0.06, 0.04)
-	strobe_light_l.light_energy = 10.0
-	strobe_light_l.omni_range = 28.0
-	strobe_light_l.light_volumetric_fog_energy = 4.0
+	strobe_light_l.light_color = Color(1.0, 0.18, 0.12)
+	strobe_light_l.light_energy = 3.2
+	strobe_light_l.omni_range = 15.0
+	strobe_light_l.omni_attenuation = 1.8
+	strobe_light_l.light_volumetric_fog_energy = 1.4
 	strobe_light_l.light_cull_mask = 0xFFFFFFFB   # Exclude Layer 4 (1P Cab interior) so strobes never wash cab pink!
 	visual_pivot.add_child(strobe_light_l)
 
 	strobe_light_r = OmniLight3D.new()
 	strobe_light_r.position = Vector3(0.85, 3.25, -4.05)
 	strobe_light_r.light_color = Color(1.0, 0.95, 0.95)
-	strobe_light_r.light_energy = 8.0
-	strobe_light_r.omni_range = 24.0
-	strobe_light_r.light_volumetric_fog_energy = 3.2
+	strobe_light_r.light_energy = 2.8
+	strobe_light_r.omni_range = 14.0
+	strobe_light_r.omni_attenuation = 1.8
+	strobe_light_r.light_volumetric_fog_energy = 1.2
 	strobe_light_r.light_cull_mask = 0xFFFFFFFB
 	visual_pivot.add_child(strobe_light_r)
 
 	strobe_light_rear = OmniLight3D.new()
 	strobe_light_rear.position = Vector3(0.0, 3.10, 4.65)
-	strobe_light_rear.light_color = Color(1.0, 0.14, 0.02)
-	strobe_light_rear.light_energy = 6.0
-	strobe_light_rear.omni_range = 20.0
+	strobe_light_rear.light_color = Color(1.0, 0.18, 0.12)
+	strobe_light_rear.light_energy = 2.2
+	strobe_light_rear.omni_range = 14.0
+	strobe_light_rear.omni_attenuation = 1.8
+	strobe_light_rear.light_volumetric_fog_energy = 1.1
 	strobe_light_rear.light_cull_mask = 0xFFFFFFFB
 	visual_pivot.add_child(strobe_light_rear)
 
@@ -819,9 +823,9 @@ func _process(delta: float) -> void:
 	if strobes_on:
 		var pulse_a := 1.0 if (fmod(_strobe_timer * 6.5, 1.0) < 0.45) else 0.08
 		var pulse_b := 1.0 if (fmod(_strobe_timer * 6.5 + 0.5, 1.0) < 0.45) else 0.08
-		strobe_light_l.light_energy = 11.0 * pulse_a
-		strobe_light_r.light_energy = 9.0 * pulse_b
-		strobe_light_rear.light_energy = 7.5 * pulse_a
+		strobe_light_l.light_energy = 3.2 * pulse_a
+		strobe_light_r.light_energy = 2.8 * pulse_b
+		strobe_light_rear.light_energy = 2.2 * pulse_a
 	else:
 		strobe_light_l.light_energy = 0.0
 		strobe_light_r.light_energy = 0.0
