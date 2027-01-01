@@ -177,8 +177,8 @@ func _build_sun_and_moon() -> void:
 	sun_light.shadow_enabled = true
 	sun_light.shadow_bias = 0.025
 	sun_light.shadow_normal_bias = 1.05
-	sun_light.directional_shadow_mode = DirectionalLight3D.SHADOW_PARALLEL_2_SPLITS
-	sun_light.directional_shadow_max_distance = 85.0 if OS.has_feature("web") else 135.0
+	sun_light.directional_shadow_mode = DirectionalLight3D.SHADOW_ORTHOGONAL if OS.has_feature("web") else DirectionalLight3D.SHADOW_PARALLEL_2_SPLITS
+	sun_light.directional_shadow_max_distance = 55.0 if OS.has_feature("web") else 135.0
 	sun_light.directional_shadow_split_1 = 0.24
 	sun_light.directional_shadow_blend_splits = true
 	sun_light.light_angular_distance = 0.65

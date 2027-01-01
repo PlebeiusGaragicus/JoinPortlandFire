@@ -226,11 +226,14 @@ func _solid_mat(color: Color, roughness: float, metallic: float) -> StandardMate
 
 
 func _make_shared_materials() -> void:
-	var f := SystemFont.new()
-	f.font_names = PackedStringArray(["Helvetica Neue", "Arial", "sans-serif"])
-	f.font_weight = 700
-	f.generate_mipmaps = true
-	_sign_font = f
+	if not OS.has_feature("web"):
+		var f := SystemFont.new()
+		f.font_names = PackedStringArray(["Helvetica Neue", "Arial", "sans-serif"])
+		f.font_weight = 700
+		f.generate_mipmaps = true
+		_sign_font = f
+	else:
+		_sign_font = ThemeDB.fallback_font
 	_bronze_mat = _solid_mat(Color(0.25, 0.17, 0.10), 0.45, 0.30)
 	_green_mat = _solid_mat(Color(0.0, 0.27, 0.17), 0.40, 0.05)
 	_steel_mat = _solid_mat(Color(0.74, 0.76, 0.78), 0.30, 0.90)

@@ -56,6 +56,40 @@ EXCLUDED_GLBS: Set[str] = {
     "assets_v4/powerlines_fma9_v8.glb",
     "assets_v4/tactical_v4.glb",
     "assets_v4/ai_hero_facades_v9.glb",
+    # Desktop-only clutter GLBs skipped on WebGL2 for fast boot & iOS Safari RAM headroom
+    "assets_v4/camp_dome_tent_blue.glb",
+    "assets_v4/camp_dome_tent_green.glb",
+    "assets_v4/camp_fire_ring.glb",
+    "assets_v4/camp_seated_person.glb",
+    "assets_v4/camp_shopping_cart.glb",
+    "assets_v4/camp_tarp_shelter.glb",
+    "assets_v4/camp_trash_pile.glb",
+    "assets_v4/tabor_balustrade_lamp.glb",
+    "assets_v4/tabor_basalt_outcrop.glb",
+    "assets_v4/tabor_picnic_shelter.glb",
+    "assets_v4/tabor_stone_bench.glb",
+    "assets_v4/tabor_trail_sign.glb",
+    "assets_v4/bin_compost_green.glb",
+    "assets_v4/bin_garbage_gray.glb",
+    "assets_v4/bin_recycle_blue.glb",
+    "assets_v4/bbq_grill_charcoal.glb",
+    "assets_v4/ac_condenser_unit.glb",
+    "assets_v4/porch_chair_adirondack.glb",
+    "assets_v4/potted_plant_terracotta.glb",
+    "assets_v4/little_free_library.glb",
+    "assets_v4/mailbox_porch_post.glb",
+    "assets_v4/mailbox_usps_blue.glb",
+    "assets_v4/trash_can_city.glb",
+    "assets_v4/picnic_table_park.glb",
+    "assets_v4/cafe_table_umbrella.glb",
+    "assets_v4/dog_golden_retriever.glb",
+    "assets_v4/dog_labrador_black.glb",
+}
+
+EXCLUDED_JSONS: Set[str] = {
+    "data/living_city_props.json",
+    "data/mt_tabor_park_hero.json",
+    "data/portland_camps.json",
 }
 
 OPTIONAL_HEAVY_GLBS: List[str] = [
@@ -170,129 +204,325 @@ CUSTOM_HTML_SHELL = r"""<!DOCTYPE html>
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
-  <meta name="theme-color" content="#070b11" />
+  <meta name="theme-color" content="#0d1014" />
   <title>$GODOT_PROJECT_NAME</title>
   <style>
+    :root { color-scheme: dark; }
     html, body {
       margin: 0; padding: 0; width: 100%; height: 100%;
-      overflow: hidden; background: #070b11; color: #eef3fa;
-      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", Roboto, sans-serif;
+      overflow: hidden; background: #0d1014; color: #e6e6e6;
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+      overscroll-behavior: none;
       touch-action: none; -webkit-user-select: none; user-select: none;
+      -webkit-touch-callout: none; -webkit-tap-highlight-color: transparent;
     }
     #canvas {
       display: block; width: 100%; height: 100%;
-      outline: none; touch-action: none;
+      outline: none; touch-action: none; background: #10151d;
     }
-    #status {
-      position: fixed; inset: 0; z-index: 50;
-      display: flex; flex-direction: column; align-items: center; justify-content: center;
-      padding: 24px;
-      background:
-        radial-gradient(640px 360px at 20% 10%, rgba(225, 45, 57, 0.24), transparent 62%),
-        radial-gradient(640px 360px at 82% 85%, rgba(56, 217, 245, 0.16), transparent 62%),
-        linear-gradient(180deg, #070b11 0%, #0d1522 100%);
-      transition: opacity 0.35s ease;
+    /* Linux dmesg-style full-bleed boot console (inspired by portlandoregon.wtf) */
+    #loading {
+      position: fixed; inset: 0; z-index: 60;
+      background: #0d1014;
+      display: flex; flex-direction: column; align-items: center; justify-content: flex-start;
+      gap: 0.65rem;
+      padding: max(1.1rem, env(safe-area-inset-top)) 1rem max(1rem, env(safe-area-inset-bottom));
+      box-sizing: border-box; overflow: hidden;
+      transition: opacity 0.4s ease;
     }
-    #status.hidden { opacity: 0; pointer-events: none; }
-    .card {
-      width: min(460px, 92vw);
-      background: rgba(13, 20, 32, 0.88);
-      border: 1px solid rgba(255, 255, 255, 0.14);
-      border-radius: 18px; padding: 24px 22px;
-      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
-      text-align: center;
+    #loading.hidden { opacity: 0; pointer-events: none; visibility: hidden; }
+    #loading::before {
+      content: ""; position: absolute; inset: 0; z-index: -2;
+      background: url("../media/showcase/11_aerial_4km_portland_fma09.jpg") center / cover no-repeat;
+      filter: brightness(0.75) saturate(0.92);
     }
-    .badge {
-      display: inline-block; padding: 4px 11px; border-radius: 999px;
-      background: rgba(225, 45, 57, 0.18); border: 1px solid rgba(255, 92, 98, 0.42);
-      color: #ffc5c9; font-size: 11px; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase;
-      margin-bottom: 10px;
+    #loading::after {
+      content: ""; position: absolute; inset: 0; z-index: -1;
+      background: linear-gradient(to bottom, rgba(8, 10, 14, 0.80) 0%, rgba(8, 10, 14, 0.56) 48%, rgba(8, 10, 14, 0.84) 100%);
     }
-    h1 { margin: 0 0 6px; font-size: 20px; font-weight: 800; letter-spacing: -0.01em; }
-    .sub { margin: 0 0 18px; font-size: 13px; color: #9aa9be; line-height: 1.45; }
-    .bar-wrap {
-      width: 100%; height: 10px; border-radius: 999px;
-      background: rgba(255, 255, 255, 0.09); overflow: hidden; margin-bottom: 10px;
+    #bootbar {
+      width: min(100%, 62rem);
+      display: flex; align-items: center; gap: 0.6rem; flex-wrap: wrap;
     }
-    .bar-fill {
-      height: 100%; width: 4%; border-radius: 999px;
-      background: linear-gradient(90deg, #e12d39 0%, #f5b83d 60%, #38d9f5 100%);
-      transition: width 0.18s ease;
+    .spinner {
+      width: 14px; height: 14px; border-radius: 50%;
+      border: 2px solid rgba(255, 255, 255, 0.22);
+      border-top-color: #7fd487;
+      animation: spin 0.85s linear infinite;
+      flex-shrink: 0;
     }
-    #status-text { font-size: 12px; color: #cbd5e1; font-variant-numeric: tabular-nums; margin-bottom: 12px; }
-    #status-notice {
-      display: none; margin-top: 12px; padding: 10px 12px; border-radius: 10px;
-      background: rgba(225, 45, 57, 0.16); border: 1px solid rgba(255, 92, 98, 0.45);
-      color: #ffd5d8; font-size: 12px; text-align: left; white-space: pre-wrap;
+    @keyframes spin { to { transform: rotate(360deg); } }
+    #bootbar h1 {
+      flex: 1 1 auto; margin: 0;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.86rem; font-weight: 700; letter-spacing: 0.04em;
+      color: #eef3fa;
+      text-shadow: 0 1px 6px rgba(0, 0, 0, 0.95);
     }
-    .tips {
-      margin-top: 14px; padding-top: 12px; border-top: 1px solid rgba(255, 255, 255, 0.09);
-      font-size: 11.5px; color: #8fa3bd; line-height: 1.5;
+    #bootbar button, #bootbar a {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.72rem; padding: 0.28rem 0.68rem; border-radius: 999px;
+      border: 1px solid rgba(230, 238, 250, 0.22);
+      background: rgba(10, 13, 18, 0.62); color: #cdd6e4;
+      text-decoration: none; cursor: pointer;
+      backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px);
     }
-    .back-link {
-      display: inline-block; margin-top: 14px; font-size: 12px; color: #38d9f5;
-      text-decoration: none; font-weight: 600;
+    #bootbar button:hover, #bootbar a:hover { background: rgba(30, 38, 50, 0.82); }
+    #progwrap {
+      width: min(100%, 62rem); height: 5px; border-radius: 999px;
+      background: rgba(255, 255, 255, 0.12); overflow: hidden;
+    }
+    #progfill {
+      height: 100%; width: 3%; border-radius: 999px;
+      background: linear-gradient(90deg, #e12d39 0%, #f0b45c 55%, #7fd487 100%);
+      transition: width 0.16s ease;
+    }
+    #bootcrash {
+      display: none; width: min(100%, 62rem); box-sizing: border-box;
+      padding: 0.55rem 0.75rem; border-radius: 8px;
+      background: rgba(185, 28, 28, 0.32); border: 1px solid rgba(255, 125, 112, 0.55);
+      color: #ffd6d1; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.72rem; line-height: 1.45; white-space: pre-wrap;
+    }
+    #bootlog {
+      width: min(100%, 62rem); flex: 1 1 auto; min-height: 0;
+      overflow-y: auto; overflow-x: hidden;
+      margin: 0; padding: 0.2rem 0; box-sizing: border-box;
+      color: #c2cddc;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.72rem; line-height: 1.52;
+      white-space: pre-wrap; overflow-wrap: anywhere;
+      -webkit-overflow-scrolling: touch;
+      text-shadow: 0 1px 5px rgba(0, 0, 0, 0.96), 0 0 16px rgba(0, 0, 0, 0.80);
+      scrollbar-width: none;
+    }
+    #bootlog::-webkit-scrollbar { display: none; }
+    #bootlog > div { animation: linein 0.28s ease both; }
+    @keyframes linein {
+      from { opacity: 0; transform: translateY(0.25rem); }
+      to { opacity: 1; transform: none; }
+    }
+    #bootlog .l-ok { color: #7fd487; }
+    #bootlog .l-warn { color: #f0b45c; }
+    #bootlog .l-fail { color: #ff7d70; }
+    #dmesgToggle {
+      position: fixed; top: max(6px, env(safe-area-inset-top)); left: 50%;
+      transform: translateX(-50%); z-index: 70;
+      display: none;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.68rem; padding: 0.22rem 0.62rem; border-radius: 999px;
+      border: 1px solid rgba(127, 212, 135, 0.38);
+      background: rgba(10, 14, 20, 0.68); color: #b8e8be;
+      cursor: pointer;
     }
   </style>
   $GODOT_HEAD_INCLUDE
 </head>
 <body>
   <canvas id="canvas">Your browser does not support WebGL2 HTML5 canvas.</canvas>
+  <button id="dmesgToggle" type="button">dmesg</button>
 
-  <div id="status">
-    <div class="card">
-      <div class="badge">Portland Fire &amp; Rescue • FMA 09</div>
-      <h1>Station 9 — 4 km × 4 km WebGL2</h1>
-      <p class="sub">Loading full SE Portland digital twin, Engine 9, Chief C4, 232+ AI facades &amp; firefighting operations…</p>
-      <div class="bar-wrap"><div id="bar-fill" class="bar-fill"></div></div>
-      <div id="status-text">Initializing WebGL2 engine…</div>
-      <div id="status-notice"></div>
-      <div class="tips">
-        <strong>iPhone / Touch:</strong> Left thumbstick to walk · Drag right side to look · Tap top-right pills for Turnouts, On-Air, TIC, BOEC Dispatch &amp; Pump Panel.<br/>
-        <strong>Desktop / Controller:</strong> Click canvas to look · <kbd>WASD</kbd> / Left Stick · <kbd>Tab</kbd>/<kbd>LB</kbd> Radial Wheel · <kbd>F2</kbd> Touch HUD.
-      </div>
-      <a class="back-link" href="../index.html">← Back to Station 9 Showcase</a>
+  <div id="loading">
+    <div id="bootbar">
+      <div class="spinner" id="bootSpin"></div>
+      <h1>pf&amp;r-station9-fma09 :: webgl2 boot</h1>
+      <button id="copylog" type="button">Copy Log</button>
+      <a href="../index.html">← Showcase</a>
     </div>
+    <div id="progwrap"><div id="progfill"></div></div>
+    <div id="bootcrash"></div>
+    <div id="bootlog" role="log" aria-live="polite"></div>
   </div>
 
+  <script>
+    // Cap DPR before Godot initializes so iPhone 3x Retina renders at crisp 1x/1.25x instead of 3M+ pixels
+    (function () {
+      const rawDpr = window.devicePixelRatio || 1;
+      const isMobile = /Mobi|Android|iPhone|iPad/i.test(navigator.userAgent);
+      const capped = Math.min(rawDpr, isMobile ? 1.0 : 1.25);
+      try {
+        Object.defineProperty(window, 'devicePixelRatio', { get: () => capped, configurable: true });
+      } catch (_e) {}
+      window.__RAW_DPR = rawDpr;
+      window.__CAPPED_DPR = capped;
+    })();
+  </script>
   <script src="$GODOT_URL"></script>
   <script>
+    const STORE_KEY = 'station9:bootlog:v1';
+    const t0 = performance.now();
+    const logEl = document.getElementById('bootlog');
+    const crashEl = document.getElementById('bootcrash');
+    const loadingEl = document.getElementById('loading');
+    const progFill = document.getElementById('progfill');
+    const copyBtn = document.getElementById('copylog');
+    const dmesgBtn = document.getElementById('dmesgToggle');
+    const bootLines = [];
+    let bootFinished = false;
+
+    function stamp(ms) {
+      return '[' + (ms / 1000).toFixed(3).padStart(9) + ']';
+    }
+    function persistLog() {
+      try {
+        sessionStorage.setItem(STORE_KEY, JSON.stringify({ lines: bootLines.slice(-140), finished: bootFinished }));
+      } catch (_e) {}
+    }
+    function logLine(text, level) {
+      level = level || 'info';
+      const s = stamp(performance.now() - t0) + ' ' + text;
+      bootLines.push(s);
+      const div = document.createElement('div');
+      div.className = 'l-' + level;
+      div.textContent = s;
+      logEl.appendChild(div);
+      logEl.scrollTop = logEl.scrollHeight;
+      persistLog();
+      if (level === 'fail') console.error(s);
+      else if (level === 'warn') console.warn(s);
+      else console.log(s);
+    }
+
+    // Check if previous boot died mid-load (e.g. iOS Safari silent OOM tab reload!)
+    try {
+      const prevRaw = sessionStorage.getItem(STORE_KEY);
+      if (prevRaw) {
+        const prev = JSON.parse(prevRaw);
+        if (prev && !prev.finished && prev.lines && prev.lines.length > 0) {
+          const last = prev.lines[prev.lines.length - 1];
+          crashEl.style.display = 'block';
+          crashEl.textContent = 'PREVIOUS BOOT TERMINATED EARLY (possible iOS Safari OOM reload)\nLast line reached: ' + last;
+          logLine('prev boot died at: ' + last, 'warn');
+        }
+      }
+    } catch (_e) {}
+    persistLog();
+
+    copyBtn.addEventListener('click', () => {
+      const txt = bootLines.join('\n');
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(txt).then(() => { copyBtn.textContent = 'Copied!'; setTimeout(() => copyBtn.textContent = 'Copy Log', 1500); }).catch(() => {});
+      }
+    });
+    dmesgBtn.addEventListener('click', () => {
+      const showing = !loadingEl.classList.contains('hidden');
+      loadingEl.classList.toggle('hidden', showing);
+      dmesgBtn.textContent = showing ? 'dmesg' : 'hide log';
+    });
+
+    window.addEventListener('error', (ev) => {
+      logLine('UNCAUGHT ERROR: ' + (ev.message || ev.error || 'unknown'), 'fail');
+    });
+    window.addEventListener('unhandledrejection', (ev) => {
+      logLine('UNHANDLED REJECTION: ' + (ev.reason && ev.reason.message ? ev.reason.message : String(ev.reason)), 'fail');
+    });
+    document.getElementById('canvas').addEventListener('webglcontextlost', () => {
+      logLine('WEBGL CONTEXT LOST (browser reclaimed GPU memory)', 'fail');
+      loadingEl.classList.remove('hidden');
+      crashEl.style.display = 'block';
+      crashEl.textContent = 'WebGL2 context lost — tap Copy Log to report or reload.';
+    });
+    const _origConErr = console.error.bind(console);
+    console.error = function (...args) {
+      _origConErr(...args);
+      const s = args.map(a => (a && a.stack) ? a.stack : String(a)).join(' ');
+      if (s && !s.startsWith('[')) {
+        logLine('console.error: ' + s, 'fail');
+      }
+    };
+
+    // Probe device & WebGL2 capabilities before touching network
+    logLine('kernel: Portland Fire Station 9 & FMA 09 (Godot 4.8 WebGL2 + Jolt)', 'ok');
+    logLine('ua: ' + navigator.userAgent);
+    logLine('hw: cpu=' + (navigator.hardwareConcurrency || '?') + ' · ramHint=' + (navigator.deviceMemory ? navigator.deviceMemory + 'GB' : 'hidden') + ' · screen=' + window.innerWidth + 'x' + window.innerHeight + ' · dpr=' + window.__RAW_DPR + '->' + window.__CAPPED_DPR);
+    (function probeGL() {
+      try {
+        const cv = document.createElement('canvas');
+        const gl = cv.getContext('webgl2');
+        if (!gl) {
+          logLine('webgl2: UNAVAILABLE (check Safari Lockdown Mode / WebGL2 setting)', 'fail');
+          return;
+        }
+        const dbg = gl.getExtension('WEBGL_debug_renderer_info');
+        const ren = dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER);
+        const maxTex = gl.getParameter(gl.MAX_TEXTURE_SIZE);
+        logLine('webgl2: OK · gpu="' + ren + '" · maxTex=' + maxTex, 'ok');
+        const lose = gl.getExtension('WEBGL_lose_context');
+        if (lose) lose.loseContext();
+      } catch (e) {
+        logLine('webgl2 probe failed: ' + e, 'fail');
+      }
+    })();
+
     const GODOT_CONFIG = $GODOT_CONFIG;
     GODOT_CONFIG.ensureCrossOriginIsolationHeaders = false;
+    GODOT_CONFIG.onExit = function (code) {
+      logLine('godot onExit(' + code + ')', code === 0 ? 'info' : 'fail');
+    };
+    GODOT_CONFIG.onPrint = function (...args) {
+      const msg = args.join(' ').trim();
+      if (!msg) return;
+      if (msg.indexOf('[BOOT_READY]') !== -1) {
+        logLine(msg, 'ok');
+        bootFinished = true;
+        persistLog();
+        progFill.style.width = '100%';
+        setTimeout(() => {
+          loadingEl.classList.add('hidden');
+          dmesgBtn.style.display = 'inline-block';
+        }, 280);
+      } else if (msg.indexOf('[BOOT]') !== -1 || msg.indexOf('[PASS]') !== -1) {
+        logLine(msg, 'ok');
+      } else {
+        logLine('godot: ' + msg);
+      }
+    };
+    GODOT_CONFIG.onPrintError = function (...args) {
+      const msg = args.join(' ').trim();
+      if (!msg) return;
+      const lvl = msg.toLowerCase().indexOf('warning') !== -1 ? 'warn' : 'fail';
+      logLine('godot-err: ' + msg, lvl);
+    };
     // __PCK_STREAM_SHIM__
     const engine = new Engine(GODOT_CONFIG);
-    const statusEl = document.getElementById('status');
-    const barFill = document.getElementById('bar-fill');
-    const statusText = document.getElementById('status-text');
-    const statusNotice = document.getElementById('status-notice');
 
-    function showError(err) {
-      console.error(err);
-      statusNotice.style.display = 'block';
-      statusNotice.textContent = (err && err.message) ? err.message : String(err);
-      statusText.textContent = 'WebGL2 startup interrupted';
+    function revealFail(err) {
+      const m = (err && err.message) ? err.message : String(err);
+      logLine('FATAL: ' + m, 'fail');
+      crashEl.style.display = 'block';
+      crashEl.textContent = 'WebGL2 boot failed: ' + m;
     }
 
     if (!Engine.isWebGLAvailable()) {
-      showError('WebGL2 is not available in this browser. Enable WebGL2 in Safari/Chrome settings.');
+      revealFail('WebGL2 is not available in this browser.');
     } else {
+      let lastPctLogged = -10;
+      logLine('net: starting WASM + chunked PCK stream ...');
       engine.startGame({
         onProgress: function (current, total) {
           if (total > 0) {
             const pct = Math.min(99, Math.round((current / total) * 100));
-            barFill.style.width = Math.max(5, pct) + '%';
-            const curMB = (current / 1048576).toFixed(1);
-            const totMB = (total / 1048576).toFixed(1);
-            statusText.textContent = `Downloading Portland FMA 09: ${curMB} / ${totMB} MB (${pct}%)`;
-          } else {
-            statusText.textContent = `Compiling WebGL2 shaders & scene (${(current / 1048576).toFixed(1)} MB)…`;
+            progFill.style.width = Math.max(4, Math.round(pct * 0.80)) + '%';
+            if (pct >= lastPctLogged + 20 || pct === 99) {
+              lastPctLogged = pct;
+              logLine('net: downloaded ' + (current / 1048576).toFixed(1) + ' / ' + (total / 1048576).toFixed(1) + ' MB (' + pct + '%)');
+            }
           }
         }
       }).then(() => {
-        barFill.style.width = '100%';
-        statusText.textContent = 'Launching Station 9…';
-        setTimeout(() => statusEl.classList.add('hidden'), 250);
-      }).catch(showError);
+        progFill.style.width = '88%';
+        logLine('wasm: Godot 4.8 runtime initialized — booting Station 9 scene ...', 'ok');
+        // Safety fallback if [BOOT_READY] wasn't printed within 90s
+        setTimeout(() => {
+          if (!bootFinished) {
+            logLine('watchdog: scene still running after 90s — revealing canvas (tap dmesg to inspect)', 'warn');
+            bootFinished = true;
+            persistLog();
+            loadingEl.classList.add('hidden');
+            dmesgBtn.style.display = 'inline-block';
+          }
+        }, 90000);
+      }).catch(revealFail);
     }
   </script>
 </body>
@@ -364,7 +594,7 @@ def collect_referenced_assets(sim_dir: Path, include_sidewalks: bool) -> List[st
             # Skip extracted GLB PNG duplicates inside assets_v4/ (Godot re-extracts fresh compressed ones from GLB!)
             if rel.startswith("assets_v4/") and p.suffix.lower() in (".png", ".jpg", ".jpeg"):
                 continue
-            if rel in skip_glbs:
+            if rel in skip_glbs or rel in EXCLUDED_JSONS:
                 continue
             # Skip unused legacy assets/ except station9_bay1_door.glb and engine9 wheel/body/steering
             if rel.startswith("assets/") and rel not in (
@@ -514,18 +744,24 @@ def run_staged_export(
                     "        const stream = new ReadableStream({\n"
                     "          async start(controller) {\n"
                     "            try {\n"
-                    "              for (const part of PCK_PARTS) {\n"
+                    "              for (let pi = 0; pi < PCK_PARTS.length; pi++) {\n"
+                    "                const part = PCK_PARTS[pi];\n"
+                    "                const pt0 = performance.now();\n"
+                    "                logLine('net: fetch ' + part + ' (' + (pi + 1) + '/' + PCK_PARTS.length + ') ...');\n"
                     "                const r = await _origFetch(part, init);\n"
                     "                if (!r.ok) throw new Error('Failed loading ' + part + ': HTTP ' + r.status);\n"
                     "                const reader = r.body.getReader();\n"
+                    "                let got = 0;\n"
                     "                while (true) {\n"
                     "                  const { done, value } = await reader.read();\n"
                     "                  if (done) break;\n"
+                    "                  got += value.byteLength;\n"
                     "                  controller.enqueue(value);\n"
                     "                }\n"
+                    "                logLine('net: ' + part + ' ok (' + (got / 1048576).toFixed(1) + ' MB in ' + ((performance.now() - pt0) / 1000).toFixed(2) + 's)', 'ok');\n"
                     "              }\n"
                     "              controller.close();\n"
-                    "            } catch (err) { controller.error(err); }\n"
+                    "            } catch (err) { logLine('net: stream error: ' + err, 'fail'); controller.error(err); }\n"
                     "          }\n"
                     "        });\n"
                     "        return Promise.resolve(new Response(stream, {\n"

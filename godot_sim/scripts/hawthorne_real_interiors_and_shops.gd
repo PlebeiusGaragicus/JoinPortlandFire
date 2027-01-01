@@ -391,10 +391,13 @@ func _build_resources() -> void:
 		mm.shader = ms
 		mm.set_shader_parameter("style", i)
 		_mural_mats.append(mm)
-	var sf := SystemFont.new()
-	sf.font_names = PackedStringArray(["Avenir Next Condensed", "Arial Narrow", "Helvetica Neue", "Arial", "sans-serif"])
-	sf.font_weight = 700
-	_font = sf
+	if not OS.has_feature("web"):
+		var sf := SystemFont.new()
+		sf.font_names = PackedStringArray(["Avenir Next Condensed", "Arial Narrow", "Helvetica Neue", "Arial", "sans-serif"])
+		sf.font_weight = 700
+		_font = sf
+	else:
+		_font = ThemeDB.fallback_font
 
 
 # =============================================================================

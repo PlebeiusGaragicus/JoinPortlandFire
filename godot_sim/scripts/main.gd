@@ -89,6 +89,7 @@ var nodes_trees: Array[Node3D] = []
 var mouse_captured: bool = true
 var _hud_tick: float = 0.0
 var _capture_mode: bool = false
+var _boot_done: bool = false
 
 
 func _ready() -> void:
@@ -97,6 +98,10 @@ func _ready() -> void:
 
 	# 1. Load Runtime GIS / USGS DEM / OSM / Hydrants / BOEC Blocks / Dispatch Callouts
 	world_data = WorldData.new()
+	var _is_web := OS.has_feature("web")
+	if _is_web:
+		print("[BOOT] Loading FMA 09 world_data runtime...")
+		await get_tree().process_frame
 	world_data.load_runtime("res://data/sim_runtime.json")
 	bay1_base_y = world_data.st9_z0
 
@@ -106,7 +111,7 @@ func _ready() -> void:
 	weather_ctrl.add_station9_practical_lights(world_data.st9_z0, world_data.chavez_x)
 
 	live_weather = LivePortlandWeather.new()
-	live_weather.live_enabled = true
+	live_weather.live_enabled = not _is_web
 	live_weather.weather_updated.connect(_on_live_weather_updated)
 	live_weather.clock_tick.connect(weather_ctrl.apply_live_clock)
 	add_child(live_weather)
@@ -119,12 +124,18 @@ func _ready() -> void:
 	boec_radio.setup(world_data, weather_ctrl)
 
 	# 3. Load PBR-Textured Solid-Wall World, Realistic Roofs & Curbed PBOT Sidewalks
+	if _is_web:
+		print("[BOOT] Mounting 4 km x 4 km Portland PBR world, roads, sidewalks & 232+ AI facades...")
+		await get_tree().process_frame
 	world_root = Node3D.new()
 	world_root.name = "Portland_FMA9_V5_World"
 	add_child(world_root)
 	_load_v5_pbr_world()
 
 	# 4. 60 FPS Spatial-Chunked 2-Tier MultiMesh World (V10 AAA PNW Trees w/ SSS Wind Sway, Streetlights & 641 Hydrants!)
+	if _is_web:
+		print("[BOOT] Building 4-species PNW trees, streetlights & 641 hydrants...")
+		await get_tree().process_frame
 	multimesh_world = MultiMeshWorldBuilder.new()
 	add_child(multimesh_world)
 	var v5_inst := multimesh_world.build_from_json("res://data/sim_v4_instances.json")
@@ -137,6 +148,9 @@ func _ready() -> void:
 	weather_ctrl.set_pbot_streetlights(v5_inst.get("streetlights", []))
 
 	# 5. Jolt Physics Continuous 4km DEM HeightMap + Spatial 72m CollisionStreamer (ALL 27,700+ Buildings, Trees, Poles, Hydrants!)
+	if _is_web:
+		print("[BOOT] Initializing Jolt Physics 4 km DEM & spatial collision streamer...")
+		await get_tree().process_frame
 	collision_streamer = CollisionStreamer.new()
 	collision_streamer.name = "Jolt_CollisionStreamer"
 	add_child(collision_streamer)
@@ -266,75 +280,86 @@ func _ready() -> void:
 	_wire_firefighter_gameplay_signals()
 
 	# 10C. V8 Official PBOT Live 3-Lamp Traffic Signals (23 Intersections) + Real Portland Fire Bureau Opticom Preemption + STOP Signs + 69 TriMet Bus Stops!
+	if _is_web:
+		print("[BOOT] Wiring Engine 9, Chief C4, Pump Panel, Fire Engine & PBOT traffic signals...")
+		await get_tree().process_frame
 	signal_ctrl = TrafficSignalController.new()
 	signal_ctrl.inhibit_opticom_when_parked = true
 	signal_ctrl.opticom_range_m = 110.0
 	add_child(signal_ctrl)
 	signal_ctrl.setup(world_data, engine9, v5_inst)
 
-	# 10D. V9 3,534 City-Wide GTA Living Props (420 Roll-Cart Trios, 152 Trash Cans, 48 Little Free Libraries, 32 Dogs, 64 Cafés, 55 Park Tables!)
-	living_props = LivingPropsLoader.new()
-	add_child(living_props)
-	living_props.build_from_json()
+	# 10D-10H4. Desktop-only high-density interior/prop batches (skipped on WebGL2 to stay fast & inside iOS Safari RAM)
+	if not _is_web:
+		# 10D. V9 3,534 City-Wide GTA Living Props (420 Roll-Cart Trios, 152 Trash Cans, 48 Little Free Libraries, 32 Dogs, 64 Cafés, 55 Park Tables!)
+		living_props = LivingPropsLoader.new()
+		add_child(living_props)
+		living_props.build_from_json()
 
-	# 10E. V9 240 Solid Curb/Driveway Parked Cars + 2,447 Evening Lit Homes (25,376 Windows + 2,282 Porch Sconces) + Golden Dust Motes!
-	night_life = NightCityLifeController.new()
-	add_child(night_life)
-	night_life.setup(world_data, weather_ctrl, v5_inst)
+		# 10E. V9 240 Solid Curb/Driveway Parked Cars + 2,447 Evening Lit Homes (25,376 Windows + 2,282 Porch Sconces) + Golden Dust Motes!
+		night_life = NightCityLifeController.new()
+		add_child(night_life)
+		night_life.setup(world_data, weather_ctrl, v5_inst)
 
 	# 10F. V8 House Address Plaques (1706, 1722, 1705, 1713...), Overhead PBOT Street Signs, Wind-Driven US/Oregon Flags & Soaring Crows!
 	street_life = InteriorAndStreetLife.new()
 	add_child(street_life)
 	street_life.setup(world_data, weather_ctrl, v5_inst)
 
-	# 10G. V11 244 Full Room-by-Room Architectural Walk-In Interiors (105 Real Stairwell Cutouts + Handrails + 100% Walk-In Pass!)
-	detailed_interiors = DetailedBuildingInteriors.new()
-	add_child(detailed_interiors)
-	detailed_interiors.setup(world_data, weather_ctrl, v5_inst)
-	detailed_interiors.cut_stairwell_openings(world_root)
+	if not _is_web:
+		# 10G. V11 244 Full Room-by-Room Architectural Walk-In Interiors (105 Real Stairwell Cutouts + Handrails + 100% Walk-In Pass!)
+		detailed_interiors = DetailedBuildingInteriors.new()
+		add_child(detailed_interiors)
+		detailed_interiors.setup(world_data, weather_ctrl, v5_inst)
+		detailed_interiors.cut_stairwell_openings(world_root)
 
 	# 10H. V8/V9 Belmont Nightlife + Bagdad Theater Marquee (216 Chase Bulbs, 56 Belmont Storefronts, Edison Patios, Painted Cabinets & Station 9 Beacons!)
 	nightlife_corridor = HawthorneBelmontNightlife.new()
-	nightlife_corridor.include_hawthorne_storefronts = false
+	nightlife_corridor.include_hawthorne_storefronts = _is_web
 	add_child(nightlife_corridor)
 	nightlife_corridor.setup(world_data, weather_ctrl, v5_inst)
 
-	# 10H2. V9 29 Real Verified SE Hawthorne Blvd Businesses + 8 Walk-In Furnished Commercial Interiors (Bagdad Theater, Backstage Bar, Powell's, Pubs, Cafés, Vintage & Records!)
-	haw_shops = HawthorneRealBusinesses.new()
-	add_child(haw_shops)
-	haw_shops.setup(world_data, weather_ctrl, v5_inst)
-	haw_shops.open_shells(world_root, collision_streamer)
+	if not _is_web:
+		# 10H2. V9 29 Real Verified SE Hawthorne Blvd Businesses + 8 Walk-In Furnished Commercial Interiors (Bagdad Theater, Backstage Bar, Powell's, Pubs, Cafés, Vintage & Records!)
+		haw_shops = HawthorneRealBusinesses.new()
+		add_child(haw_shops)
+		haw_shops.setup(world_data, weather_ctrl, v5_inst)
+		haw_shops.open_shells(world_root, collision_streamer)
 
-	# 10H3. V9 SE Division Restaurant Row (46 Storefronts, 18 Dining Parklets w/ 540 Edison Bulbs), Stark/Belmont Murals, 24 Glowing TriMet Shelters & 11 Flashing RRFBs!
-	belmont_division = BelmontDivisionLife.new()
-	add_child(belmont_division)
-	belmont_division.setup(world_data, weather_ctrl, v5_inst)
+		# 10H3. V9 SE Division Restaurant Row (46 Storefronts, 18 Dining Parklets w/ 540 Edison Bulbs), Stark/Belmont Murals, 24 Glowing TriMet Shelters & 11 Flashing RRFBs!
+		belmont_division = BelmontDivisionLife.new()
+		add_child(belmont_division)
+		belmont_division.setup(world_data, weather_ctrl, v5_inst)
 
-	# 10H4. V10 21 Real Verified SE Belmont, SE Stark & SE Division Businesses + 6 Furnished Walk-In Commercial Interiors (Horse Brass, Movie Madness, Belmont Station, Zupan's, Salt & Straw, Pine State!)
-	bd_interiors = BelmontDivisionInteriors.new()
-	add_child(bd_interiors)
-	bd_interiors.setup(world_data, weather_ctrl, v5_inst)
-	bd_interiors.open_shells(world_root, collision_streamer)
+		# 10H4. V10 21 Real Verified SE Belmont, SE Stark & SE Division Businesses + 6 Furnished Walk-In Commercial Interiors (Horse Brass, Movie Madness, Belmont Station, Zupan's, Salt & Straw, Pine State!)
+		bd_interiors = BelmontDivisionInteriors.new()
+		add_child(bd_interiors)
+		bd_interiors.setup(world_data, weather_ctrl, v5_inst)
+		bd_interiors.open_shells(world_root, collision_streamer)
 
-	# 10I. V8 Hollywood Laurelhurst Park (9,710 m² Rippling Firwood Lake Pond, 380 Sword Ferns, 95 Rhododendrons, Willows, Ducks, Globe Lamps & Volumetric Rain VFX!)
+	# 10I. V8 Hollywood Laurelhurst Park (9,710 m² Rippling Firwood Lake Pond, Arch Footbridge, Ferns, Rhodies, Willows & Ducks!)
+	if _is_web:
+		print("[BOOT] Building Laurelhurst Park, Hawthorne/Division Food Cart Pods & Landmarks...")
+		await get_tree().process_frame
 	park_vfx = LaurelhurstCinematicVFX.new()
 	add_child(park_vfx)
 	park_vfx.setup(world_data, weather_ctrl, engine9)
 
-	# 10I2. V9 Hollywood Mt. Tabor Volcanic Park (75,000 m² Open-Air Reservoirs #5/#6 Water & Concrete Linings, 520 Ferns, 110 Rhodies, 85 Basalt Outcrops, 64 Historic Lamps!)
-	mt_tabor = MtTaborHeroPark.new()
-	add_child(mt_tabor)
-	mt_tabor.setup(world_data, weather_ctrl)
+	if not _is_web:
+		# 10I2. V9 Hollywood Mt. Tabor Volcanic Park (75,000 m² Open-Air Reservoirs #5/#6 Water & Concrete Linings, 520 Ferns, 110 Rhodies, 85 Basalt Outcrops, 64 Historic Lamps!)
+		mt_tabor = MtTaborHeroPark.new()
+		add_child(mt_tabor)
+		mt_tabor.setup(world_data, weather_ctrl)
 
-	# 10J. V9 Authentic Portland Street Camps (14 Encampments: Dome Tents, Tarps, Shopping Carts, Trash Piles, Seated Residents & 8 Smoking Warming Campfires!)
-	street_camps = PortlandStreetCamps.new()
-	add_child(street_camps)
-	street_camps.setup(world_data, weather_ctrl)
+		# 10J. V9 Authentic Portland Street Camps (14 Encampments: Dome Tents, Tarps, Shopping Carts, Trash Piles, Seated Residents & 8 Smoking Warming Campfires!)
+		street_camps = PortlandStreetCamps.new()
+		add_child(street_camps)
+		street_camps.setup(world_data, weather_ctrl)
 
-	# 10J2. V10/V11-H3 Cinematic Rain-Puddle Reflections (48 Decals), Forest Sun Shafts (16) & 14 Cyberpunk Neon Steam Vents!
-	post_fx = CinematicPostFX.new()
-	add_child(post_fx)
-	post_fx.setup(world_data, weather_ctrl, v5_inst)
+		# 10J2. V10/V11-H3 Cinematic Rain-Puddle Reflections (48 Decals), Forest Sun Shafts (16) & 14 Cyberpunk Neon Steam Vents!
+		post_fx = CinematicPostFX.new()
+		add_child(post_fx)
+		post_fx.setup(world_data, weather_ctrl, v5_inst)
 
 	# 10J2B. V11-H3 Iconic Portland Landmarks (8 Bronze Benson Bubblers, 12 Live TriMet LED Arrival Signs & 10 PBOT Greenway Signs!)
 	portland_landmarks = preload("res://scripts/portland_landmarks_v11.gd").new()
@@ -346,12 +371,13 @@ func _ready() -> void:
 	add_child(food_cart_pods)
 	food_cart_pods.setup(world_data, weather_ctrl, v5_inst)
 
-	# 10J3. V10/V11-G3 Cyberpunk Night-City Atmosphere (480 Lamp Cones, Wet Neon Bounce Pools, Skyline + Wet-Asphalt Strobe Reflections!)
-	night_atmosphere = NightCityAtmosphere.new()
-	add_child(night_atmosphere)
-	night_atmosphere.setup(world_data, weather_ctrl, v5_inst)
-	if night_atmosphere.has_method("set_emergency_strobe_sources"):
-		night_atmosphere.set_emergency_strobe_sources(engine9)
+	if not _is_web:
+		# 10J3. V10/V11-G3 Cyberpunk Night-City Atmosphere (480 Lamp Cones, Wet Neon Bounce Pools, Skyline + Wet-Asphalt Strobe Reflections!)
+		night_atmosphere = NightCityAtmosphere.new()
+		add_child(night_atmosphere)
+		night_atmosphere.setup(world_data, weather_ctrl, v5_inst)
+		if night_atmosphere.has_method("set_emergency_strobe_sources"):
+			night_atmosphere.set_emergency_strobe_sources(engine9)
 
 	# 10J4. V11-A1 Smart Altitude-Adaptive God-Mode Aerial LOD Optimizer (45-60 FPS Flying Over Full 4km City!)
 	aerial_lod = preload("res://scripts/aerial_lod_optimizer.gd").new()
@@ -364,12 +390,15 @@ func _ready() -> void:
 	})
 
 	# 10K. V9 Godot 4.8 Metal 3D Gaussian Splatting (.ply/.splat) Drop-In Slot System (Desktop Metal only)
-	if not OS.has_feature("web"):
+	if not _is_web:
 		gaussian_splats = GaussianSplatLoader.new()
 		add_child(gaussian_splats)
 		gaussian_splats.setup(world_data)
 
 	# 11. V11-D2 Dynamic 4km Bubble-Streamed Solid AI Traffic (83 Vehicles + Live PBOT Signal Obeyance!)
+	if _is_web:
+		print("[BOOT] Spawning AI traffic, TriMet buses, PF&R crewmates & BOEC 911 CAD...")
+		await get_tree().process_frame
 	traffic_mgr = TrafficManager.new()
 	add_child(traffic_mgr)
 	traffic_mgr.spawn_traffic(world_data, engine9, weather_ctrl, signal_ctrl)
@@ -386,18 +415,19 @@ func _ready() -> void:
 			_show_toast("VEHICLE INTO BUILDING — %s" % str(info.get("address", "FMA 09")), 5.0)
 		)
 
-	# 11A2. V11-C1 Universal Fortnite-Style World Destruction (36,251 Props), Wind-Driven Outdoor Fire Spread & Car Fires!
-	world_fx = preload("res://scripts/world_destruction_and_fire.gd").new()
-	add_child(world_fx)
-	world_fx.setup(world_data, weather_ctrl, destructible_mgr, fire_engine, audio_mgr, v5_inst)
-	world_fx.world_fire_extinguished.connect(func(_p: Vector3, kind: String):
-		var rem: int = world_fx.get_active_world_fire_count()
-		_show_toast("%s FIRE OUT! (%d still burning)" % [kind.to_upper(), rem], 2.5)
-		if rem == 0 and debrief and debrief.has_method("is_incident_active") and debrief.is_incident_active():
-			if str(dispatch_mgr.active_call.get("call_type", "")) == "car_fire":
-				debrief.record_action("water_on_fire")
-				debrief.complete_incident("VEHICLE FIRE EXTINGUISHED")
-	)
+	# 11A2. V11-C1 Universal World Destruction (36,251 Props — Desktop only; saves 120MB RAM on WebGL2)
+	if not _is_web:
+		world_fx = preload("res://scripts/world_destruction_and_fire.gd").new()
+		add_child(world_fx)
+		world_fx.setup(world_data, weather_ctrl, destructible_mgr, fire_engine, audio_mgr, v5_inst)
+		world_fx.world_fire_extinguished.connect(func(_p: Vector3, kind: String):
+			var rem: int = world_fx.get_active_world_fire_count()
+			_show_toast("%s FIRE OUT! (%d still burning)" % [kind.to_upper(), rem], 2.5)
+			if rem == 0 and debrief and debrief.has_method("is_incident_active") and debrief.is_incident_active():
+				if str(dispatch_mgr.active_call.get("call_type", "")) == "car_fire":
+					debrief.record_action("water_on_fire")
+					debrief.complete_incident("VEHICLE FIRE EXTINGUISHED")
+		)
 
 	# 11B. V9/V11-D2 Dynamic 4km Pedestrian Streaming + GTA Interactive NPCs + 28 Dog-Walkers, Cats, Crows, Cyclists & TriMet Boarding!
 	living_npcs = LivingCityNPCManager.new()
@@ -529,7 +559,7 @@ func _ready() -> void:
 		if engine9.is_driven: engine9.handle_mouse_look(d)
 		else: player.handle_mouse_look(d)
 	)
-	if OS.has_feature("web") and (mobile_touch.is_enabled() or DisplayServer.is_touchscreen_available()):
+	if OS.has_feature("web") and (mobile_touch.is_enabled() or DisplayServer.is_touchscreen_available() or OS.has_feature("web_ios") or OS.has_feature("web_android") or get_viewport().get_visible_rect().size.x <= 1024.0):
 		mobile_touch.set_enabled(true)
 		if hud and hud.has_method("set_mobile_mode"): hud.set_mobile_mode(true)
 		if minimap_hud and minimap_hud.has_method("set_mobile_mode"): minimap_hud.set_mobile_mode(true)
@@ -561,17 +591,22 @@ func _ready() -> void:
 				audio_mgr.call("trigger_thunder")
 		)
 
+	_boot_done = true
 	if _capture_mode:
 		mouse_captured = false
 		Input.set_mouse_mode(Input.MOUSE_MODE_VISIBLE)
 		_run_v5_visual_and_collision_verification()
-	elif OS.has_feature("web"):
+	elif _is_web:
 		# Web browsers require a click gesture for pointer lock, and touchscreens stay uncaptured
 		_set_mouse_capture(false)
-		# Keep WebGL2 mobile frame rate crisp by tightening tree & prop draw horizons
+		# Tighten WebGL2 draw horizons for smooth 30-60 FPS on iPhone & laptops
 		for tn in nodes_trees:
 			if tn is GeometryInstance3D:
-				(tn as GeometryInstance3D).visibility_range_end = minf((tn as GeometryInstance3D).visibility_range_end if (tn as GeometryInstance3D).visibility_range_end > 0.0 else 260.0, 260.0)
+				(tn as GeometryInstance3D).visibility_range_end = minf((tn as GeometryInstance3D).visibility_range_end if (tn as GeometryInstance3D).visibility_range_end > 0.0 else 160.0, 160.0)
+		print("[BOOT] Compiling WebGL2 shaders & painting first frames...")
+		await get_tree().process_frame
+		await get_tree().process_frame
+		print("[BOOT_READY] Portland Fire Station 9 & FMA 09 online!")
 	else:
 		_set_mouse_capture(true)
 
@@ -1475,7 +1510,7 @@ func _teleport_to(idx: int) -> void:
 
 
 func _input(event: InputEvent) -> void:
-	if _capture_mode:
+	if _capture_mode or not _boot_done:
 		return
 	if debrief and debrief.has_method("is_open") and debrief.is_open():
 		return
@@ -1747,6 +1782,8 @@ func _wire_firefighter_gameplay_signals() -> void:
 
 
 func _process(delta: float) -> void:
+	if not _boot_done:
+		return
 	if bay1_door_body:
 		var target_y := bay1_base_y + (4.05 if bay1_open else 0.0)
 		bay1_door_body.position.y = move_toward(bay1_door_body.position.y, target_y, 2.8 * delta)

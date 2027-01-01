@@ -551,10 +551,13 @@ func _build_resources() -> void:
 	_glass_mat.roughness = 0.04
 	_glass_mat.metallic_specular = 0.65
 
-	var sf := SystemFont.new()
-	sf.font_names = PackedStringArray(["Avenir Next Condensed", "Arial Narrow", "Helvetica Neue", "Arial", "sans-serif"])
-	sf.font_weight = 700
-	_font = sf
+	if not OS.has_feature("web"):
+		var sf := SystemFont.new()
+		sf.font_names = PackedStringArray(["Avenir Next Condensed", "Arial Narrow", "Helvetica Neue", "Arial", "sans-serif"])
+		sf.font_weight = 700
+		_font = sf
+	else:
+		_font = ThemeDB.fallback_font
 
 
 # =============================================================================
