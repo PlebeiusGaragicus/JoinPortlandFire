@@ -21,7 +21,8 @@ const LAYER_VFX: int = 8     # Visual Layer 4 (bit 3 = 8; seen by main cams, exc
 
 const PUDDLE_LIFT_M: float = 0.025
 const PUDDLE_SUBDIV: int = 4           # 4x4 grid per puddle so every puddle drapes smoothly over crowned asphalt!
-const STEAM_CULL_M: float = 160.0
+const PUDDLE_CULL_M: float = 125.0     # V13-A5 puddle distance cull <= 125 m
+const STEAM_CULL_M: float = 95.0       # V13-A5 manhole steam vent distance cull <= 95 m
 const SUN_SHAFT_CULL_M: float = 340.0
 const MAPLE_LEAF_CULL_M: float = 110.0
 const MAPLE_LEAF_POOL: int = 24
@@ -37,11 +38,34 @@ const LAURELHURST_RECT := Rect2(-664.0, -1346.0, 600.0, 377.0)
 const MT_TABOR_RECT := Rect2(1604.0, -649.0, 522.0, 1224.0)
 
 const RAIN_FX_ON: float = 0.15
-const DRIP_CULL_M: float = 75.0        # Hard visibility_range_end of every drip cluster
+const DRIP_CULL_M: float = 55.0        # V13-A5 hard visibility_range_end <= 55 m for every eave drip cluster
 const DRIP_STRIP_M: float = 1.2        # Longest curtain quad; wide edges are split into several
-const DRAIN_FADE_M: float = 80.0
+const DRAIN_FADE_M: float = 50.0       # V13-A5 hard visibility_range_end <= 50 m for every storm drain cluster
 const LENS_RAIN_ON: float = 0.25
 const LENS_LAYER: int = 3
+
+# Pre-allocated static district steam palettes & StringName uniform keys (zero per-frame allocations!)
+const _STEAM_NIGHT_PALETTES := {
+	"amber":       Color(1.08, 0.72, 0.36),   # Warm Portland sodium/LED streetlamp glow
+	"crimson":     Color(1.12, 0.44, 0.34),   # Bagdad marquee / Station 9 beacon / Movie Madness ruby
+	"cyan_teal":   Color(0.52, 0.94, 1.05),   # Cyberpunk Belmont & Hawthorne neon cyan-teal bounce
+	"edison_rose": Color(1.06, 0.62, 0.46),   # SE Division Edison string-light & rose neon haze
+}
+const _P_STROBE_PULSE: StringName = &"strobe_pulse"
+const _P_WETNESS: StringName = &"wetness"
+const _P_RAIN_INTENSITY: StringName = &"rain_intensity"
+const _P_NIGHT_FACTOR: StringName = &"night_factor"
+const _P_SKY_REFLECT_COLOR: StringName = &"sky_reflect_color"
+const _P_RAY_COLOR: StringName = &"ray_color"
+const _P_SUN_DIR: StringName = &"sun_dir"
+const _P_RAY_INTENSITY: StringName = &"ray_intensity"
+const _P_WATER_COLOR: StringName = &"water_color"
+const _P_GLOW_AMOUNT: StringName = &"glow_amount"
+const _P_SKY_COLOR: StringName = &"sky_color"
+const _P_STRENGTH: StringName = &"strength"
+const _P_ASPECT: StringName = &"aspect"
+const _P_FADE_START_M: StringName = &"fade_start_m"
+const _P_FADE_END_M: StringName = &"fade_end_m"
 
 # Drip edges, grouped into clusters small enough that the shader fades them out before the 75 m cull.
 # [x, z, yaw (0 = edge runs east-west, PI/2 = north-south), width, lip height above sample_height()]
@@ -73,11 +97,13 @@ const DRIP_CLUSTERS := {
 	],
 }
 
-# Curb inlets: [street, nominal position along it, side]. Each slides to the lowest clear spot nearby.
+# Curb inlets: [street, nominal position along it, side]. Tight sub-clusters keep every swirl well within 50m cull!
 const DRAIN_SPOTS := {
-	"Station9": [["chavez", -33.0, 1.0], ["chavez", 20.0, 1.0], ["chavez", -4.0, -1.0], ["chavez", 32.0, -1.0], ["chavez", -66.0, 1.0]],
+	"Station9_Apron": [["chavez", -4.0, -1.0], ["chavez", 20.0, 1.0], ["chavez", 32.0, -1.0]],
+	"Station9_North": [["chavez", -33.0, 1.0], ["chavez", -66.0, 1.0]],
 	"Hawthorne_West": [["hawthorne", -350.0, 1.0], ["hawthorne", -316.0, -1.0], ["hawthorne", -372.0, 1.0], ["hawthorne", -334.0, -1.0]],
-	"Hawthorne_Bagdad": [["hawthorne", -250.0, 1.0], ["hawthorne", -236.0, -1.0], ["hawthorne", -216.0, 1.0], ["hawthorne", -188.0, -1.0], ["hawthorne", -164.0, 1.0]],
+	"Hawthorne_Bagdad_W": [["hawthorne", -250.0, 1.0], ["hawthorne", -236.0, -1.0], ["hawthorne", -216.0, 1.0]],
+	"Hawthorne_Bagdad_E": [["hawthorne", -188.0, -1.0], ["hawthorne", -164.0, 1.0]],
 }
 const CHAVEZ_GUTTER_M: float = 6.85    # Curb face at 7.35
 const CURB_INSET_M: float = 0.50
@@ -347,7 +373,9 @@ var steam_override: float = -1.0
 
 var _puddle_mat: ShaderMaterial
 var _puddle_mats: Array[ShaderMaterial] = []
+var _strobe_puddle_mats: Array[ShaderMaterial] = []
 var _puddle_chunks: Array[MeshInstance3D] = []
+var _puddles_visible: bool = false
 var _apron_probe: ReflectionProbe
 var _last_probe_tod: float = -99.0
 
@@ -388,6 +416,27 @@ var _is_setup: bool = false
 var _fx_tick: float = 0.5
 var _strobe_t: float = 0.0
 
+# V13-A5 Pre-allocated loop scratch vars & delta-skip caches (< 0.05 ms _process!)
+var _scratch_cam_pos: Vector3 = Vector3(-28.4, 49.0, -7.8)
+var _scratch_sun_to: Vector3 = Vector3(0.45, 0.58, 0.68)
+var _scratch_shelter_ray: PhysicsRayQueryParameters3D = null
+var _last_puddle_wet: float = -1.0
+var _last_puddle_rain: float = -1.0
+var _last_puddle_night: float = -1.0
+var _last_rain_fx_vis: int = -1
+var _last_drip_rain: float = -1.0
+var _last_drip_night: float = -1.0
+var _last_steam_f: float = -1.0
+var _last_steam_night: float = -1.0
+var _last_steam_rain: float = -1.0
+var _last_steam_wind_spd: float = -1.0
+var _last_steam_wind_dir: float = -999.0
+var _last_sun_to: Vector3 = Vector3.ZERO
+var _last_sun_strength: float = -1.0
+var _has_sun_cache: bool = false
+var _last_maple_wind_spd: float = -1.0
+var _last_maple_wind_dir: float = -999.0
+
 
 func setup(wd: WorldData, wx: WeatherLightingController, instances_dict: Dictionary = {}) -> void:
 	if _is_setup:
@@ -414,11 +463,14 @@ func setup(wd: WorldData, wx: WeatherLightingController, instances_dict: Diction
 
 func set_puddle_wetness_override(wet_val: float) -> void:
 	puddle_wetness_override = wet_val
+	_last_puddle_wet = -1.0
 	_update_puddle_state()
+	_update_rain_street_fx()
 
 
 func set_steam_override(val: float) -> void:
 	steam_override = val
+	_last_steam_f = -1.0
 	_update_steam_state(_camera_position())
 
 
@@ -435,13 +487,16 @@ func _process(delta: float) -> void:
 		return
 	if _lens_strength != _lens_target:
 		_apply_lens_strength(move_toward(_lens_strength, _lens_target, delta * 0.6))
-	_strobe_t += delta
-	# Keep subtle Engine 9 apron red-strobe reflection shimmer alive smoothly when puddles are visible!
-	if not _puddle_mats.is_empty() and not _puddle_chunks.is_empty() and _puddle_chunks[0].visible:
+	# Keep subtle Engine 9 apron red-strobe reflection shimmer alive smoothly when puddles are visible (zero allocations!)
+	if _puddles_visible and not _strobe_puddle_mats.is_empty():
+		_strobe_t += delta
 		var pulse := 0.5 + 0.5 * sin(_strobe_t * 11.5)
 		var sp := 0.35 + 0.65 * pulse * pulse
-		for pm in _puddle_mats:
-			pm.set_shader_parameter("strobe_pulse", sp)
+		var n := _strobe_puddle_mats.size()
+		var i := 0
+		while i < n:
+			_strobe_puddle_mats[i].set_shader_parameter(_P_STROBE_PULSE, sp)
+			i += 1
 
 	_fx_tick += delta
 	if _fx_tick >= 0.28:
@@ -450,11 +505,11 @@ func _process(delta: float) -> void:
 
 
 func _update_all_fx(_delta: float) -> void:
-	var cam_pos := _camera_position()
+	_scratch_cam_pos = _camera_position()
 	_update_puddle_state()
-	_update_sun_shafts_state(cam_pos)
-	_update_maple_leaves_state(cam_pos)
-	_update_steam_state(cam_pos)
+	_update_sun_shafts_state(_scratch_cam_pos)
+	_update_maple_leaves_state(_scratch_cam_pos)
+	_update_steam_state(_scratch_cam_pos)
 	_update_rain_street_fx()
 	_update_lens_target()
 
@@ -524,50 +579,117 @@ func _build_wet_puddles() -> void:
 		push_warning("CinematicPostFX: missing " + PUDDLE_SHADER_PATH)
 		return
 
-	# 4 regional specs totaling EXACTLY 48 authentic Portland street-gutter & Station 9 apron puddles,
-	# each district paired with its own cyberpunk night-city neon reflection palette!
+	# Tight sub-district puddle chunks (every chunk visibility_range_end = 125 m <= 125 m!),
+	# each paired with its own cyberpunk night-city neon reflection palette!
 	# Format: [cx, cz, len_along, width_across, yaw_rad, road_tier, lateral_frac, neon_boost, strobe_boost]
+	var st9_chavez_all := _generate_station9_and_chavez_puddles()
+	var st9_apron_specs: Array = []
+	var chavez_north_specs: Array = []
+	var chavez_south_specs: Array = []
+	for sp: Array in st9_chavez_all:
+		var z_v: float = float(sp[1])
+		if z_v < -40.0:
+			chavez_north_specs.append(sp)
+		elif z_v > 30.0:
+			chavez_south_specs.append(sp)
+		else:
+			st9_apron_specs.append(sp)
+
+	var haw_all := _generate_hawthorne_puddles()
+	var haw_w_specs: Array = []
+	var haw_e_specs: Array = []
+	for sp: Array in haw_all:
+		if float(sp[0]) < -190.0:
+			haw_w_specs.append(sp)
+		else:
+			haw_e_specs.append(sp)
+
+	var bel_all := _generate_belmont_puddles()
+	var bel_w_specs: Array = []
+	var bel_e_specs: Array = []
+	for sp: Array in bel_all:
+		if float(sp[0]) < -210.0:
+			bel_w_specs.append(sp)
+		else:
+			bel_e_specs.append(sp)
+
 	var regions := {
-		"Puddles_Station9_Chavez": {
-			"specs": _generate_station9_and_chavez_puddles(),   # 20 puddles
+		"Puddles_Station9_Apron": {
+			"specs": st9_apron_specs,
 			"neon": Color(1.0, 0.58, 0.24),                     # Warm sodium streetlamp + amber bay glow
 			"rough": 0.028,
+			"has_strobe": true,
 		},
-		"Puddles_Hawthorne": {
-			"specs": _generate_hawthorne_puddles(),              # 12 puddles
+		"Puddles_Chavez_North": {
+			"specs": chavez_north_specs,
+			"neon": Color(1.0, 0.58, 0.24),
+			"rough": 0.028,
+			"has_strobe": true,
+		},
+		"Puddles_Chavez_South": {
+			"specs": chavez_south_specs,
+			"neon": Color(1.0, 0.58, 0.24),
+			"rough": 0.028,
+			"has_strobe": true,
+		},
+		"Puddles_Hawthorne_West": {
+			"specs": haw_w_specs,
 			"neon": Color(1.0, 0.42, 0.28),                      # Bagdad gold-crimson & Powell's marquee bounce
 			"rough": 0.025,
+			"has_strobe": false,
+		},
+		"Puddles_Hawthorne_East": {
+			"specs": haw_e_specs,
+			"neon": Color(1.0, 0.42, 0.28),
+			"rough": 0.025,
+			"has_strobe": false,
 		},
 		"Puddles_Hawthorne_CartPod": {
 			"specs": _generate_hawthorne_cart_pod_puddles(),     #  3 puddles right at Hawthorne Cart Pod archway
 			"neon": Color(1.0, 0.24, 0.66),                      # Blazing cyberpunk magenta-pink pod archway bounce
 			"rough": 0.022,
+			"has_strobe": true,
 		},
-		"Puddles_Belmont": {
-			"specs": _generate_belmont_puddles(),                # 10 puddles
+		"Puddles_Belmont_West": {
+			"specs": bel_w_specs,
 			"neon": Color(0.72, 0.52, 0.96),                     # Belmont rose-teal nightlife reflection tint
 			"rough": 0.032,
+			"has_strobe": false,
+		},
+		"Puddles_Belmont_East": {
+			"specs": bel_e_specs,
+			"neon": Color(0.72, 0.52, 0.96),
+			"rough": 0.032,
+			"has_strobe": false,
 		},
 		"Puddles_Division": {
 			"specs": _generate_division_puddles(),               #  6 puddles
 			"neon": Color(1.0, 0.66, 0.30),                      # Restaurant Row warm Edison string-light bounce
 			"rough": 0.030,
+			"has_strobe": false,
 		},
 	}
 
 	_puddle_mats.clear()
+	_strobe_puddle_mats.clear()
 	puddle_count = 0
 	var seed_idx := 0
 	for region_name: String in regions:
 		var reg: Dictionary = regions[region_name]
 		var specs: Array = reg["specs"]
+		if specs.is_empty():
+			continue
 		var rmat := ShaderMaterial.new()
 		rmat.shader = sh
-		rmat.set_shader_parameter("wetness", 0.0)
-		rmat.set_shader_parameter("rain_intensity", 0.0)
+		rmat.set_shader_parameter(_P_WETNESS, 0.0)
+		rmat.set_shader_parameter(_P_RAIN_INTENSITY, 0.0)
 		rmat.set_shader_parameter("puddle_roughness", float(reg["rough"]))
 		rmat.set_shader_parameter("neon_reflect_color", reg["neon"])
+		rmat.set_shader_parameter(_P_FADE_START_M, PUDDLE_CULL_M - 30.0)
+		rmat.set_shader_parameter(_P_FADE_END_M, PUDDLE_CULL_M)
 		_puddle_mats.append(rmat)
+		if bool(reg.get("has_strobe", false)):
+			_strobe_puddle_mats.append(rmat)
 		if _puddle_mat == null:
 			_puddle_mat = rmat
 
@@ -593,8 +715,8 @@ func _build_wet_puddles() -> void:
 		mi.material_override = rmat
 		mi.layers = LAYER_WORLD
 		mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-		mi.visibility_range_end = 240.0
-		mi.visibility_range_end_margin = 30.0
+		mi.visibility_range_end = PUDDLE_CULL_M
+		mi.visibility_range_end_margin = 16.0
 		mi.extra_cull_margin = 4.0
 		mi.visible = false   # Enabled only when wet!
 		add_child(mi)
@@ -762,10 +884,17 @@ func _update_puddle_state() -> void:
 		return
 	var eff_wet := _compute_effective_puddle_wetness()
 	var vis := eff_wet > 0.08
-	for mi in _puddle_chunks:
-		if is_instance_valid(mi):
-			mi.visible = vis
+	if _puddles_visible != vis or _last_puddle_wet < 0.0:
+		_puddles_visible = vis
+		var cn := _puddle_chunks.size()
+		var ci := 0
+		while ci < cn:
+			var mi := _puddle_chunks[ci]
+			if is_instance_valid(mi):
+				mi.visible = vis
+			ci += 1
 	if not vis:
+		_last_puddle_wet = eff_wet
 		return
 
 	var rain_f := weather_ctrl.rain_intensity if weather_ctrl else 0.0
@@ -773,15 +902,27 @@ func _update_puddle_state() -> void:
 		rain_f = maxf(rain_f, 0.85)
 	var night_f := weather_ctrl.night_factor if weather_ctrl else 0.0
 
-	var sky_col := Color(0.50, 0.64, 0.78).lerp(Color(0.32, 0.36, 0.42), rain_f * 0.65).lerp(Color(0.10, 0.15, 0.24), night_f)
-	if weather_ctrl and weather_ctrl.env:
-		sky_col = sky_col.lerp(weather_ctrl.env.fog_light_color, 0.45)
+	if (
+		absf(eff_wet - _last_puddle_wet) > 0.002
+		or absf(rain_f - _last_puddle_rain) > 0.002
+		or absf(night_f - _last_puddle_night) > 0.002
+	):
+		_last_puddle_wet = eff_wet
+		_last_puddle_rain = rain_f
+		_last_puddle_night = night_f
+		var sky_col := Color(0.50, 0.64, 0.78).lerp(Color(0.32, 0.36, 0.42), rain_f * 0.65).lerp(Color(0.10, 0.15, 0.24), night_f)
+		if weather_ctrl and weather_ctrl.env:
+			sky_col = sky_col.lerp(weather_ctrl.env.fog_light_color, 0.45)
 
-	for pm in _puddle_mats:
-		pm.set_shader_parameter("wetness", eff_wet)
-		pm.set_shader_parameter("rain_intensity", rain_f)
-		pm.set_shader_parameter("night_factor", night_f)
-		pm.set_shader_parameter("sky_reflect_color", sky_col)
+		var mn := _puddle_mats.size()
+		var mi_idx := 0
+		while mi_idx < mn:
+			var pm := _puddle_mats[mi_idx]
+			pm.set_shader_parameter(_P_WETNESS, eff_wet)
+			pm.set_shader_parameter(_P_RAIN_INTENSITY, rain_f)
+			pm.set_shader_parameter(_P_NIGHT_FACTOR, night_f)
+			pm.set_shader_parameter(_P_SKY_REFLECT_COLOR, sky_col)
+			mi_idx += 1
 	if _apron_probe and weather_ctrl:
 		var tod := weather_ctrl.time_of_day
 		if absf(tod - _last_probe_tod) > 0.35:
@@ -960,12 +1101,26 @@ func _update_sun_shafts_state(cam_pos: Vector3) -> void:
 	if _sun_shaft_mat == null or _lh_shaft_root == null or _mt_shaft_root == null:
 		return
 
-	# Sun vector pointing UP toward sun from DirectionalLight3D (+Z basis in Godot DirectionalLight3D)
-	var sun_to := Vector3(0.45, 0.58, 0.68).normalized()
-	if weather_ctrl and weather_ctrl.sun_light:
-		sun_to = weather_ctrl.sun_light.global_transform.basis.z.normalized()
+	# Distance culling per park FIRST (zero trig/matrix work at Station 9!)
+	var lh_dx := cam_pos.x - _lh_center.x
+	var lh_dz := cam_pos.z - _lh_center.z
+	var lh_near := (lh_dx * lh_dx + lh_dz * lh_dz) < 384400.0  # 620^2
+	var mt_dx := cam_pos.x - _mt_center.x
+	var mt_dz := cam_pos.z - _mt_center.z
+	var mt_near := (mt_dx * mt_dx + mt_dz * mt_dz) < 608400.0  # 780^2
+	if not lh_near and not mt_near:
+		if _lh_shaft_root.visible:
+			_lh_shaft_root.visible = false
+		if _mt_shaft_root.visible:
+			_mt_shaft_root.visible = false
+		return
 
-	var elev_deg := rad_to_deg(asin(clampf(sun_to.y, -1.0, 1.0)))
+	# Sun vector pointing UP toward sun from DirectionalLight3D (+Z basis in Godot DirectionalLight3D)
+	_scratch_sun_to = Vector3(0.45, 0.58, 0.68).normalized()
+	if weather_ctrl and weather_ctrl.sun_light:
+		_scratch_sun_to = weather_ctrl.sun_light.global_transform.basis.z.normalized()
+
+	var elev_deg := rad_to_deg(asin(clampf(_scratch_sun_to.y, -1.0, 1.0)))
 	var cloud := weather_ctrl.cloud_cover if weather_ctrl else 0.28
 	var rain := weather_ctrl.rain_intensity if weather_ctrl else 0.0
 
@@ -975,26 +1130,33 @@ func _update_sun_shafts_state(cam_pos: Vector3) -> void:
 	var rain_f := 1.0 - clampf(rain * 1.15, 0.0, 1.0)
 	var strength := clampf(elev_f * cloud_f * rain_f, 0.0, 1.0)
 
-	# Distance culling per park -> strictly 0.00 ms GPU & CPU cost at Station 9!
-	var lh_near := Vector2(cam_pos.x - _lh_center.x, cam_pos.z - _lh_center.z).length() < 620.0
-	var mt_near := Vector2(cam_pos.x - _mt_center.x, cam_pos.z - _mt_center.z).length() < 780.0
 	_lh_shaft_root.visible = (strength > 0.01) and lh_near
 	_mt_shaft_root.visible = (strength > 0.01) and mt_near
 	if not (_lh_shaft_root.visible or _mt_shaft_root.visible):
 		return
 
+	if _has_sun_cache and absf(strength - _last_sun_strength) <= 0.002 and _scratch_sun_to.distance_squared_to(_last_sun_to) <= 0.000004:
+		return
+	_has_sun_cache = true
+	_last_sun_strength = strength
+	_last_sun_to = _scratch_sun_to
+
 	var golden_t := clampf(1.0 - (elev_deg - 6.0) / 26.0, 0.0, 1.0)
 	var ray_col := Color(1.0, 0.94, 0.80).lerp(Color(1.0, 0.72, 0.36), golden_t)
-	_sun_shaft_mat.set_shader_parameter("ray_color", ray_col)
-	_sun_shaft_mat.set_shader_parameter("sun_dir", sun_to)
-	_sun_shaft_mat.set_shader_parameter("ray_intensity", strength)
+	_sun_shaft_mat.set_shader_parameter(_P_RAY_COLOR, ray_col)
+	_sun_shaft_mat.set_shader_parameter(_P_SUN_DIR, _scratch_sun_to)
+	_sun_shaft_mat.set_shader_parameter(_P_RAY_INTENSITY, strength)
 
 	# Align every visible shaft cone along the diagonal sun direction (clamped so shafts stay gracefully slanted!)
-	var aim_dir := Vector3(sun_to.x, clampf(sun_to.y, 0.36, 0.88), sun_to.z).normalized()
+	var aim_dir := Vector3(_scratch_sun_to.x, clampf(_scratch_sun_to.y, 0.36, 0.88), _scratch_sun_to.z).normalized()
 	var tilt_basis := Basis(Quaternion(Vector3.UP, aim_dir))
-	for pv in _sun_shaft_pivots:
+	var pn := _sun_shaft_pivots.size()
+	var pi := 0
+	while pi < pn:
+		var pv := _sun_shaft_pivots[pi]
 		if is_instance_valid(pv):
 			pv.basis = tilt_basis
+		pi += 1
 
 
 # =============================================================================
@@ -1113,21 +1275,26 @@ func _update_maple_leaves_state(cam_pos: Vector3) -> void:
 	var rain_f := weather_ctrl.rain_intensity if weather_ctrl else 0.0
 	var allow_leaves := (night_f < 0.72) and (rain_f < 0.65)
 	if allow_leaves and _maple_pmat and weather_ctrl:
-		var blow_rad := deg_to_rad(weather_ctrl.wind_dir_deg + 180.0)
-		var w_spd := clampf(weather_ctrl.wind_speed_mph * 0.075, 0.14, 1.35)
-		_maple_pmat.gravity = Vector3(sin(blow_rad) * w_spd, -0.34, -cos(blow_rad) * w_spd)
+		if absf(weather_ctrl.wind_speed_mph - _last_maple_wind_spd) > 0.1 or absf(weather_ctrl.wind_dir_deg - _last_maple_wind_dir) > 0.5:
+			_last_maple_wind_spd = weather_ctrl.wind_speed_mph
+			_last_maple_wind_dir = weather_ctrl.wind_dir_deg
+			var blow_rad := deg_to_rad(weather_ctrl.wind_dir_deg + 180.0)
+			var w_spd := clampf(weather_ctrl.wind_speed_mph * 0.075, 0.14, 1.35)
+			_maple_pmat.gravity = Vector3(sin(blow_rad) * w_spd, -0.34, -cos(blow_rad) * w_spd)
 
 	var cull_r2 := MAPLE_LEAF_CULL_M * MAPLE_LEAF_CULL_M
-	for i in range(_maple_emitters.size()):
+	var n := _maple_emitters.size()
+	var i := 0
+	while i < n:
 		var gp := _maple_emitters[i]
-		if not is_instance_valid(gp):
-			continue
-		var cp := _maple_centers[i]
-		var dx := cp.x - cam_pos.x
-		var dz := cp.z - cam_pos.z
-		var should_emit := allow_leaves and ((dx * dx + dz * dz) <= cull_r2)
-		if gp.emitting != should_emit:
-			gp.emitting = should_emit
+		if is_instance_valid(gp):
+			var cp := _maple_centers[i]
+			var dx := cp.x - cam_pos.x
+			var dz := cp.z - cam_pos.z
+			var should_emit := allow_leaves and ((dx * dx + dz * dz) <= cull_r2)
+			if gp.emitting != should_emit:
+				gp.emitting = should_emit
+		i += 1
 
 
 # =============================================================================
@@ -1328,40 +1495,48 @@ func _update_steam_state(cam_pos: Vector3) -> void:
 	if active_air and not _steam_mats.is_empty() and _steam_pmat:
 		var night_f := weather_ctrl.night_factor if weather_ctrl else 0.0
 		var rain_f := weather_ctrl.rain_intensity if weather_ctrl else 0.0
-		var dusk_glow := smoothstep(0.08, 0.72, night_f)
-		var wet_glow_boost := 1.0 + rain_f * 0.26
-		var day_tint := Color(0.88, 0.92, 0.96)
-		var night_palettes := {
-			"amber":       Color(1.08, 0.72, 0.36),   # Warm Portland sodium/LED streetlamp glow
-			"crimson":     Color(1.12, 0.44, 0.34),   # Bagdad marquee / Station 9 beacon / Movie Madness ruby
-			"cyan_teal":   Color(0.52, 0.94, 1.05),   # Cyberpunk Belmont & Hawthorne neon cyan-teal bounce
-			"edison_rose": Color(1.06, 0.62, 0.46),   # SE Division Edison string-light & rose neon haze
-		}
-		var base_alpha := lerpf(0.09, 0.30, steam_f) * (1.0 + dusk_glow * 0.14)
-		for key: String in _steam_mats:
-			var sm: StandardMaterial3D = _steam_mats[key]
-			var glow_col: Color = night_palettes.get(key, Color(1.0, 0.72, 0.38)) * wet_glow_boost
-			var c := day_tint.lerp(glow_col, dusk_glow * 0.85)
-			sm.albedo_color = Color(c.r, c.g, c.b, clampf(base_alpha, 0.06, 0.36))
+		if (
+			absf(steam_f - _last_steam_f) > 0.005
+			or absf(night_f - _last_steam_night) > 0.005
+			or absf(rain_f - _last_steam_rain) > 0.005
+		):
+			_last_steam_f = steam_f
+			_last_steam_night = night_f
+			_last_steam_rain = rain_f
+			var dusk_glow := smoothstep(0.08, 0.72, night_f)
+			var wet_glow_boost := 1.0 + rain_f * 0.26
+			var day_tint := Color(0.88, 0.92, 0.96)
+			var base_alpha := clampf(lerpf(0.09, 0.30, steam_f) * (1.0 + dusk_glow * 0.14), 0.06, 0.36)
+			for key: String in _steam_mats:
+				var sm: StandardMaterial3D = _steam_mats[key]
+				var glow_col: Color = (_STEAM_NIGHT_PALETTES.get(key, Color(1.0, 0.72, 0.38)) as Color) * wet_glow_boost
+				var c := day_tint.lerp(glow_col, dusk_glow * 0.85)
+				sm.albedo_color = Color(c.r, c.g, c.b, base_alpha)
 
 		if weather_ctrl:
-			var blow_rad := deg_to_rad(weather_ctrl.wind_dir_deg + 180.0)
-			var w_spd := clampf(weather_ctrl.wind_speed_mph * 0.045, 0.08, 0.85)
-			_steam_pmat.gravity = Vector3(sin(blow_rad) * w_spd, 0.24, -cos(blow_rad) * w_spd)
+			if absf(weather_ctrl.wind_speed_mph - _last_steam_wind_spd) > 0.1 or absf(weather_ctrl.wind_dir_deg - _last_steam_wind_dir) > 0.5:
+				_last_steam_wind_spd = weather_ctrl.wind_speed_mph
+				_last_steam_wind_dir = weather_ctrl.wind_dir_deg
+				var blow_rad := deg_to_rad(weather_ctrl.wind_dir_deg + 180.0)
+				var w_spd := clampf(weather_ctrl.wind_speed_mph * 0.045, 0.08, 0.85)
+				_steam_pmat.gravity = Vector3(sin(blow_rad) * w_spd, 0.24, -cos(blow_rad) * w_spd)
 
 	var cull_r2 := STEAM_CULL_M * STEAM_CULL_M
-	for i in range(_steam_vents.size()):
-		var gp := _steam_vents[i]
-		if not is_instance_valid(gp):
-			continue
-		var vp := _steam_positions[i]
-		var dx := vp.x - cam_pos.x
-		var dz := vp.z - cam_pos.z
-		var in_range := (dx * dx + dz * dz) <= cull_r2
-		var should_emit := active_air and in_range
-		gp.emitting = should_emit
-		if should_emit:
-			gp.amount_ratio = clampf(lerpf(0.38, 1.0, steam_f), 0.25, 1.0)
+	var target_ratio := clampf(lerpf(0.38, 1.0, steam_f), 0.25, 1.0)
+	var vn := _steam_vents.size()
+	var vi := 0
+	while vi < vn:
+		var gp := _steam_vents[vi]
+		if is_instance_valid(gp):
+			var vp := _steam_positions[vi]
+			var dx := vp.x - cam_pos.x
+			var dz := vp.z - cam_pos.z
+			var should_emit := active_air and ((dx * dx + dz * dz) <= cull_r2)
+			if gp.emitting != should_emit:
+				gp.emitting = should_emit
+			if should_emit and absf(gp.amount_ratio - target_ratio) > 0.01:
+				gp.amount_ratio = target_ratio
+		vi += 1
 
 
 # =============================================================================
@@ -1399,8 +1574,9 @@ func _build_drip_curtains() -> void:
 		var mmi := _spawn_rain_multimesh("DripCurtain_" + key, quad, _drip_mat, items)
 		max_radius = maxf(max_radius, _cluster_radius(items))
 		mmi.visibility_range_end = DRIP_CULL_M
+		mmi.visibility_range_end_margin = 6.0
 		_drip_nodes.append(mmi)
-	_drip_mat.set_shader_parameter("fade_end_m", DRIP_CULL_M - max_radius)
+	_drip_mat.set_shader_parameter(_P_FADE_END_M, clampf(DRIP_CULL_M - max_radius, 28.0, DRIP_CULL_M))
 
 
 func _build_drain_swirls() -> void:
@@ -1408,7 +1584,7 @@ func _build_drain_swirls() -> void:
 	sh.code = DRAIN_SHADER_CODE
 	_drain_mat = ShaderMaterial.new()
 	_drain_mat.shader = sh
-	_drain_mat.set_shader_parameter("fade_end_m", DRAIN_FADE_M)
+	_drain_mat.set_shader_parameter(_P_FADE_END_M, DRAIN_FADE_M - 5.0)
 
 	var quad := _quad_mesh(
 		[Vector3(-1, 0, -1), Vector3(1, 0, -1), Vector3(1, 0, 1), Vector3(-1, 0, 1)], Vector3.UP)
@@ -1426,7 +1602,8 @@ func _build_drain_swirls() -> void:
 				Color(fmod(float(drain_swirl_count) * 0.6180339 + 0.21, 1.0), half.x, half.y, 0.0)])
 			drain_swirl_count += 1
 		var mmi := _spawn_rain_multimesh("DrainSwirl_" + key, quad, _drain_mat, items)
-		mmi.visibility_range_end = DRAIN_FADE_M + _cluster_radius(items)
+		mmi.visibility_range_end = DRAIN_FADE_M
+		mmi.visibility_range_end_margin = 5.0
 		_drain_nodes.append(mmi)
 
 
@@ -1514,20 +1691,35 @@ func _spawn_rain_multimesh(node_name: String, mesh: Mesh, mat: Material, items: 
 
 func _update_rain_street_fx() -> void:
 	var rain := clampf(weather_ctrl.rain_intensity, 0.0, 1.0) if weather_ctrl else 0.0
-	var raining := rain > RAIN_FX_ON
-	for mmi in _drip_nodes:
-		mmi.visible = raining
-	for mmi in _drain_nodes:
-		mmi.visible = raining
+	var eff_wet := _compute_effective_puddle_wetness()
+	# Hide rain drips & storm-drain swirls completely in dry weather (wetness < 0.15) or light mist!
+	var raining := (rain > RAIN_FX_ON) and (eff_wet >= RAIN_FX_ON)
+	var vis_int := 1 if raining else 0
+	if _last_rain_fx_vis != vis_int:
+		_last_rain_fx_vis = vis_int
+		var dn := _drip_nodes.size()
+		var di := 0
+		while di < dn:
+			_drip_nodes[di].visible = raining
+			di += 1
+		var sn := _drain_nodes.size()
+		var si := 0
+		while si < sn:
+			_drain_nodes[si].visible = raining
+			si += 1
 	if not raining:
 		return
 	var night := clampf(weather_ctrl.night_factor, 0.0, 1.0)
-	_drip_mat.set_shader_parameter("rain_intensity", rain)
-	_drip_mat.set_shader_parameter("water_color", Color(0.70, 0.78, 0.86).lerp(Color(0.20, 0.24, 0.30), night))
-	_drip_mat.set_shader_parameter("glow_amount", night * 0.75)
-	_drain_mat.set_shader_parameter("rain_intensity", rain)
-	_drain_mat.set_shader_parameter("night_factor", night)
-	_drain_mat.set_shader_parameter("sky_color", Color(0.42, 0.48, 0.55).lerp(Color(0.10, 0.15, 0.24), night))
+	if absf(rain - _last_drip_rain) <= 0.002 and absf(night - _last_drip_night) <= 0.002:
+		return
+	_last_drip_rain = rain
+	_last_drip_night = night
+	_drip_mat.set_shader_parameter(_P_RAIN_INTENSITY, rain)
+	_drip_mat.set_shader_parameter(_P_WATER_COLOR, Color(0.70, 0.78, 0.86).lerp(Color(0.20, 0.24, 0.30), night))
+	_drip_mat.set_shader_parameter(_P_GLOW_AMOUNT, night * 0.75)
+	_drain_mat.set_shader_parameter(_P_RAIN_INTENSITY, rain)
+	_drain_mat.set_shader_parameter(_P_NIGHT_FACTOR, night)
+	_drain_mat.set_shader_parameter(_P_SKY_COLOR, Color(0.42, 0.48, 0.55).lerp(Color(0.10, 0.15, 0.24), night))
 
 
 # =============================================================================
@@ -1560,7 +1752,7 @@ func _apply_lens_strength(value: float) -> void:
 		return
 	_lens_layer.visible = value > 0.004
 	if _lens_layer.visible:
-		_lens_mat.set_shader_parameter("strength", value)
+		_lens_mat.set_shader_parameter(_P_STRENGTH, value)
 
 
 func _update_lens_target() -> void:
@@ -1574,9 +1766,9 @@ func _update_lens_target() -> void:
 	if cam == null or not _is_on_foot_camera(cam) or _is_sheltered(cam):
 		return
 	_lens_target = smoothstep(LENS_RAIN_ON, 0.80, rain)
-	_lens_mat.set_shader_parameter("night_factor", clampf(weather_ctrl.night_factor, 0.0, 1.0))
+	_lens_mat.set_shader_parameter(_P_NIGHT_FACTOR, clampf(weather_ctrl.night_factor, 0.0, 1.0))
 	var view := get_viewport().get_visible_rect().size
-	_lens_mat.set_shader_parameter("aspect", view.x / maxf(view.y, 1.0))
+	_lens_mat.set_shader_parameter(_P_ASPECT, view.x / maxf(view.y, 1.0))
 
 
 ## True for the firefighter's own 1P / 3P cameras. Engine 9's cab and chase cameras, god-mode flight and
@@ -1596,12 +1788,19 @@ func _is_sheltered(cam: Camera3D) -> bool:
 	if world_data:
 		var above := p.y - world_data.sample_height(p.x, p.z)
 		if above < 9.0:
-			for room: Rect2 in STATION9_ROOMS:
-				if room.has_point(Vector2(p.x, p.z)):
+			var rn := STATION9_ROOMS.size()
+			var ri := 0
+			while ri < rn:
+				if STATION9_ROOMS[ri].has_point(Vector2(p.x, p.z)):
 					return true
+				ri += 1
 	# Anything solid overhead (terrain / floors = 1, buildings / roofs = 2)
 	var space := cam.get_world_3d().direct_space_state if cam.get_world_3d() else null
 	if space == null:
 		return false
-	var ray := PhysicsRayQueryParameters3D.create(p + Vector3.UP * 0.25, p + Vector3.UP * 30.0, 1 | 2)
-	return not space.intersect_ray(ray).is_empty()
+	if _scratch_shelter_ray == null:
+		_scratch_shelter_ray = PhysicsRayQueryParameters3D.new()
+		_scratch_shelter_ray.collision_mask = 1 | 2
+	_scratch_shelter_ray.from = Vector3(p.x, p.y + 0.25, p.z)
+	_scratch_shelter_ray.to = Vector3(p.x, p.y + 30.0, p.z)
+	return not space.intersect_ray(_scratch_shelter_ray).is_empty()

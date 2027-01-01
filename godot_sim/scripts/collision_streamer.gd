@@ -8,7 +8,11 @@ extends Node3D
 ##   - Zero physics overhead across 4km x 4km: streams 3x3 cells (~216m radius) seamlessly in <0.1ms!
 
 const CELL_SIZE: float = 72.0
-const ACTIVE_RADIUS: int = 1   # 3x3 cells = 216m x 216m solid collision bubble!
+const ACTIVE_RADIUS: int = 1               # 3x3 immediate synchronous solid collision bubble (216m x 216m)!
+const OUTER_RADIUS: int = 2                # 5x5 prefetched outer bubble ring (360m x 360m) built amortized!
+const MAX_OUTER_BUILDS_PER_FRAME: int = 3
+const MAX_OUTER_FREES_PER_FRAME: int = 3
+const FRAME_BUILD_BUDGET_USEC: int = 1200  # <= 1.2 ms per-frame amortization budget!
 
 const PLAN_RES_PATH := "res://data/interior_floorplans.json"
 const PLAN_REPO_PATH := "../data/interior_floorplans.json"
@@ -31,6 +35,28 @@ var _roof_shapes: Array[CollisionShape3D] = []
 var _roofs_solid: bool = true
 var terrain_body: StaticBody3D
 
+# V13-A5 Zero-stutter amortized collision streaming queues & reusable scratch containers
+var _pending_build_queue: Array[Vector2i] = []  # Sorted farthest-first so pop_back() builds closest cell in O(1)
+var _pending_build_set: Dictionary = {}         # Vector2i -> true
+var _pending_free_queue: Array[Vector2i] = []
+var _pending_free_set: Dictionary = {}          # Vector2i -> true
+var _want_cells: Dictionary = {}                # Vector2i -> true (reused across frames, zero allocations)
+var _has_initial_load: bool = false
+var _roof_shapes_dirty: bool = false
+var _last_world_pos: Vector3 = Vector3.ZERO
+var _has_last_world_pos: bool = false
+var _move_dir_xz: Vector2 = Vector2.ZERO
+var _sort_target_xz: Vector2 = Vector2.ZERO
+var _shared_trunk_shape: CylinderShape3D
+var _shared_pole_shape: CylinderShape3D
+var _shared_hydrant_shape: CylinderShape3D
+
+# Lightweight per-call telemetry for headless frame-pacing verification
+var last_frame_usec: int = 0
+var last_frame_immediate_builds: int = 0
+var last_frame_outer_builds: int = 0
+var last_frame_frees: int = 0
+
 # DEM heightmap cache for exact ground-to-floor threshold ramp placement
 var _hm_n: int = 0
 var _hm_min_x: float = -2100.0
@@ -43,10 +69,12 @@ var _hm_heights: PackedFloat32Array = PackedFloat32Array()
 var _plan_records: Array = []
 var _walkin_door_cache: Dictionary = {}  # key string -> Dictionary door metadata
 var _all_walkin_doors: Array[Dictionary] = []  # [{"key": String, "pos": Vector3, "w": float, "floor_y": float}]
+var _walkin_nearby_doors: Dictionary = {}      # walkin_key -> Array[Dictionary] of nearby neighbor doors (O(1) lookup!)
 var _nested_children: Dictionary = {}          # parent_key -> Array of overlapping child walk-in records w
 
 
 func setup_from_instances(data: Dictionary, st9_z0: float) -> void:
+	_ensure_shared_prop_shapes()
 	_build_dem_heightmap_collider(data.get("dem_heightmap", {}), st9_z0)
 	_load_floorplan_doors()
 
@@ -82,7 +110,9 @@ func setup_from_instances(data: Dictionary, st9_z0: float) -> void:
 			"floor_y": float(info["floor_y"]),
 		})
 	# Harmonize nested overlapping walk-in OBB pairs (e.g. shared base podiums under taller 2-story townhomes!)
+	# AND pre-index nearby neighbor doors per walk-in so _build_walkin_collider() never scans all 241 doors per wall!
 	_nested_children.clear()
+	_walkin_nearby_doors.clear()
 	for a in all_w:
 		if typeof(a) != TYPE_ARRAY or (a as Array).size() < 8:
 			continue
@@ -90,6 +120,17 @@ func setup_from_instances(data: Dictionary, st9_z0: float) -> void:
 		var alu := float(a[2]); var alv := float(a[3]); var ayaw := float(a[4])
 		var a_key := _walkin_key(a)
 		var a_info := get_walkin_door_info(a)
+		var reach2 := (alu + alv) * (alu + alv)
+		for od in _all_walkin_doors:
+			if String(od["key"]) == a_key:
+				continue
+			var odp: Vector3 = od["pos"]
+			var rdx := odp.x - ax
+			var rdz := odp.z - az
+			if rdx * rdx + rdz * rdz <= reach2:
+				if not _walkin_nearby_doors.has(a_key):
+					_walkin_nearby_doors[a_key] = []
+				(_walkin_nearby_doors[a_key] as Array).append(od)
 		for b in all_w:
 			if a == b or typeof(b) != TYPE_ARRAY or (b as Array).size() < 8:
 				continue
@@ -188,11 +229,14 @@ func clear_props_near(world_pos: Vector3, radius: float, rebuild_loaded: bool = 
 					touched[key] = true
 	if rebuild_loaded and not touched.is_empty():
 		for key: Vector2i in touched:
+			_pending_free_set.erase(key)
+			_pending_build_set.erase(key)
 			if _loaded_cells.has(key):
 				var node: Node3D = _loaded_cells[key]
 				_loaded_cells.erase(key)
 				if is_instance_valid(node):
 					node.queue_free()
+				_roof_shapes_dirty = true
 				_last_cell = Vector2i(999999, 999999)
 	return removed
 
@@ -393,106 +437,283 @@ func set_roofs_solid(solid: bool) -> void:
 			cs.disabled = not solid
 
 
-func update_around(world_pos: Vector3) -> void:
+func _ensure_shared_prop_shapes() -> void:
+	if _shared_trunk_shape == null:
+		_shared_trunk_shape = CylinderShape3D.new()
+		_shared_trunk_shape.radius = 0.28
+		_shared_trunk_shape.height = 4.6
+	if _shared_pole_shape == null:
+		_shared_pole_shape = CylinderShape3D.new()
+		_shared_pole_shape.radius = 0.16
+		_shared_pole_shape.height = 7.8
+	if _shared_hydrant_shape == null:
+		_shared_hydrant_shape = CylinderShape3D.new()
+		_shared_hydrant_shape.radius = 0.26
+		_shared_hydrant_shape.height = 0.92
+
+
+func _cmp_cell_far_first(a: Vector2i, b: Vector2i) -> bool:
+	var ax := (float(a.x) + 0.5) * CELL_SIZE - _sort_target_xz.x
+	var az := (float(a.y) + 0.5) * CELL_SIZE - _sort_target_xz.y
+	var bx := (float(b.x) + 0.5) * CELL_SIZE - _sort_target_xz.x
+	var bz := (float(b.y) + 0.5) * CELL_SIZE - _sort_target_xz.y
+	return (ax * ax + az * az) > (bx * bx + bz * bz)
+
+
+func _compact_roof_shapes() -> void:
+	var write_i := 0
+	var count := _roof_shapes.size()
+	for read_i in range(count):
+		var cs := _roof_shapes[read_i]
+		if is_instance_valid(cs):
+			if write_i != read_i:
+				_roof_shapes[write_i] = cs
+			write_i += 1
+	if write_i < count:
+		_roof_shapes.resize(write_i)
+	_roof_shapes_dirty = false
+
+
+## Synchronous full-bubble update (used on boot / teleports / Jolt startup tests so all cells load instantaneously).
+func update_around_immediate(world_pos: Vector3) -> void:
+	var t0 := Time.get_ticks_usec()
+	last_frame_immediate_builds = 0
+	last_frame_outer_builds = 0
+	last_frame_frees = 0
+
 	var c := Vector2i(int(floor(world_pos.x / CELL_SIZE)), int(floor(world_pos.z / CELL_SIZE)))
-	if c == _last_cell:
-		return
 	_last_cell = c
+	_last_world_pos = world_pos
+	_has_last_world_pos = true
+	_has_initial_load = true
 
-	var want: Dictionary = {}
-	for dx in range(-ACTIVE_RADIUS, ACTIVE_RADIUS + 1):
-		for dz in range(-ACTIVE_RADIUS, ACTIVE_RADIUS + 1):
-			want[Vector2i(c.x + dx, c.y + dz)] = true
+	_want_cells.clear()
+	_pending_build_queue.clear()
+	_pending_build_set.clear()
+	_pending_free_queue.clear()
+	_pending_free_set.clear()
 
-	# Unload distant cells cleanly
+	for dx in range(-OUTER_RADIUS, OUTER_RADIUS + 1):
+		for dz in range(-OUTER_RADIUS, OUTER_RADIUS + 1):
+			_want_cells[Vector2i(c.x + dx, c.y + dz)] = true
+
+	# Unload all far cells outside the 5x5 bubble immediately
 	var to_drop: Array[Vector2i] = []
-	for k in _loaded_cells.keys():
-		if not want.has(k):
+	for k: Vector2i in _loaded_cells:
+		if not _want_cells.has(k):
 			to_drop.append(k)
 	for k in to_drop:
 		var node: Node3D = _loaded_cells[k]
 		if is_instance_valid(node):
 			node.queue_free()
 		_loaded_cells.erase(k)
-	# Compact freed roof shapes
-	if not to_drop.is_empty():
-		_roof_shapes = _roof_shapes.filter(func(cs): return is_instance_valid(cs))
+		last_frame_frees += 1
+	if not to_drop.is_empty() or _roof_shapes_dirty:
+		_compact_roof_shapes()
 
-	# Load newly entered cells!
-	for k in want.keys():
+	# Synchronously build immediate 3x3 inner ring first, then outer 5x5 prefetch ring
+	for dx in range(-ACTIVE_RADIUS, ACTIVE_RADIUS + 1):
+		for dz in range(-ACTIVE_RADIUS, ACTIVE_RADIUS + 1):
+			var k := Vector2i(c.x + dx, c.y + dz)
+			if not _loaded_cells.has(k):
+				_loaded_cells[k] = _build_cell(k)
+				last_frame_immediate_builds += 1
+	for k: Vector2i in _want_cells:
 		if not _loaded_cells.has(k):
 			_loaded_cells[k] = _build_cell(k)
+			last_frame_outer_builds += 1
+	last_frame_usec = Time.get_ticks_usec() - t0
+
+
+func get_streaming_stats() -> Dictionary:
+	return {
+		"loaded_cells": _loaded_cells.size(),
+		"pending_builds": _pending_build_queue.size(),
+		"pending_frees": _pending_free_queue.size(),
+		"last_frame_usec": last_frame_usec,
+		"last_frame_immediate_builds": last_frame_immediate_builds,
+		"last_frame_outer_builds": last_frame_outer_builds,
+		"last_frame_frees": last_frame_frees,
+	}
+
+
+func update_around(world_pos: Vector3) -> void:
+	var t0 := Time.get_ticks_usec()
+	last_frame_immediate_builds = 0
+	last_frame_outer_builds = 0
+	last_frame_frees = 0
+
+	if _has_last_world_pos:
+		var mdx := world_pos.x - _last_world_pos.x
+		var mdz := world_pos.z - _last_world_pos.z
+		var md2 := mdx * mdx + mdz * mdz
+		if md2 > 0.0025 and md2 < 1600.0:
+			var inv_d := 1.0 / sqrt(md2)
+			_move_dir_xz = _move_dir_xz.lerp(Vector2(mdx * inv_d, mdz * inv_d), 0.35)
+			var ml := _move_dir_xz.length()
+			if ml > 0.001:
+				_move_dir_xz /= ml
+	_last_world_pos = world_pos
+	_has_last_world_pos = true
+
+	var c := Vector2i(int(floor(world_pos.x / CELL_SIZE)), int(floor(world_pos.z / CELL_SIZE)))
+	if c == _last_cell and _pending_build_queue.is_empty() and _pending_free_queue.is_empty():
+		if _roof_shapes_dirty:
+			_compact_roof_shapes()
+		last_frame_usec = Time.get_ticks_usec() - t0
+		return
+
+	if c != _last_cell:
+		_last_cell = c
+		_want_cells.clear()
+		_pending_build_queue.clear()
+		_pending_build_set.clear()
+
+		# 1. Always build the immediate 3x3 inner ring synchronously so Engine 9 / player NEVER clip!
+		for dx in range(-ACTIVE_RADIUS, ACTIVE_RADIUS + 1):
+			for dz in range(-ACTIVE_RADIUS, ACTIVE_RADIUS + 1):
+				var k := Vector2i(c.x + dx, c.y + dz)
+				_want_cells[k] = true
+				if _pending_free_set.has(k):
+					_pending_free_set.erase(k)
+				if not _loaded_cells.has(k):
+					_loaded_cells[k] = _build_cell(k)
+					last_frame_immediate_builds += 1
+
+		# 2. Queue outer bubble ring cells (> 1 cell away) for budgeted amortized prefetching!
+		for dx in range(-OUTER_RADIUS, OUTER_RADIUS + 1):
+			for dz in range(-OUTER_RADIUS, OUTER_RADIUS + 1):
+				if absi(dx) <= ACTIVE_RADIUS and absi(dz) <= ACTIVE_RADIUS:
+					continue
+				var k := Vector2i(c.x + dx, c.y + dz)
+				_want_cells[k] = true
+				if _pending_free_set.has(k):
+					_pending_free_set.erase(k)
+				if not _loaded_cells.has(k) and not _pending_build_set.has(k):
+					_pending_build_set[k] = true
+					_pending_build_queue.append(k)
+
+		if _pending_build_queue.size() > 1:
+			# Prioritize outer cells directly ahead of travel (farthest-first order -> O(1) pop_back() picks closest!)
+			_sort_target_xz = Vector2(world_pos.x, world_pos.z) + _move_dir_xz * (CELL_SIZE * 0.5)
+			_pending_build_queue.sort_custom(Callable(self, &"_cmp_cell_far_first"))
+
+		# 3. Enqueue far cells outside the 5x5 bubble for smooth deferred freeing across frames
+		for k: Vector2i in _loaded_cells:
+			if not _want_cells.has(k) and not _pending_free_set.has(k):
+				_pending_free_set[k] = true
+				_pending_free_queue.append(k)
+
+		_has_initial_load = true
+
+	# 4. Build at most MAX_OUTER_BUILDS_PER_FRAME outer cells per frame within <= 1.2 ms budget
+	while not _pending_build_queue.is_empty() and last_frame_outer_builds < MAX_OUTER_BUILDS_PER_FRAME:
+		var elapsed := Time.get_ticks_usec() - t0
+		if elapsed >= FRAME_BUILD_BUDGET_USEC:
+			break
+		# Avoid starting a 2nd/3rd cell if remaining budget is tight or next cell has dense walk-in geometry
+		if last_frame_outer_builds > 0:
+			if elapsed >= 550:
+				break
+			var peek_k: Vector2i = _pending_build_queue[_pending_build_queue.size() - 1]
+			if _cell_walkins.has(peek_k) and elapsed >= 220:
+				break
+		var k: Vector2i = _pending_build_queue.pop_back()
+		_pending_build_set.erase(k)
+		if not _want_cells.has(k) or _loaded_cells.has(k):
+			continue
+		_loaded_cells[k] = _build_cell(k)
+		last_frame_outer_builds += 1
+
+	# 5. Defer freeing far cells smoothly across frames without hitches
+	while not _pending_free_queue.is_empty() and last_frame_frees < MAX_OUTER_FREES_PER_FRAME:
+		if last_frame_frees > 0 and (Time.get_ticks_usec() - t0) >= FRAME_BUILD_BUDGET_USEC:
+			break
+		var k: Vector2i = _pending_free_queue.pop_back()
+		if not _pending_free_set.has(k):
+			continue
+		_pending_free_set.erase(k)
+		if _want_cells.has(k):
+			continue
+		if _loaded_cells.has(k):
+			var node: Node3D = _loaded_cells[k]
+			_loaded_cells.erase(k)
+			if is_instance_valid(node):
+				node.queue_free()
+			_roof_shapes_dirty = true
+			last_frame_frees += 1
+
+	if _roof_shapes_dirty and _pending_free_queue.is_empty() and (Time.get_ticks_usec() - t0) < FRAME_BUILD_BUDGET_USEC:
+		_compact_roof_shapes()
+
+	last_frame_usec = Time.get_ticks_usec() - t0
 
 
 func _build_cell(key: Vector2i) -> Node3D:
+	_ensure_shared_prop_shapes()
 	var root := Node3D.new()
 	root.name = "ColCell_%d_%d" % [key.x, key.y]
 
-	# 1. Layer 2: Solid Rotated OBB Buildings + Exact-Doorway Hollow Walk-In Core Buildings!
-	var b_walls := StaticBody3D.new()
-	b_walls.collision_layer = 2
-	b_walls.collision_mask = 0
-	var has_walls := false
+	# 1. Layer 2: Solid Rotated OBB Buildings (exact 1.00 V11-A1 scale!) + Exact-Doorway Hollow Walk-In Core Buildings!
+	var obbs: Array = _cell_obbs.get(key, [])
+	var walkins: Array = _cell_walkins.get(key, [])
+	if not obbs.is_empty() or not walkins.is_empty():
+		var b_walls := StaticBody3D.new()
+		b_walls.collision_layer = 2
+		b_walls.collision_mask = 0
 
-	var b_floors := StaticBody3D.new()
-	b_floors.collision_layer = 1
-	b_floors.collision_mask = 0
-	var has_floors := false
+		for b in obbs:
+			var gx := float(b[0]); var gz := float(b[1])
+			var lu := maxf(1.5, float(b[2])); var lv := maxf(1.5, float(b[3]))
+			var yaw := float(b[4])
+			var y0 := float(b[5]); var y1 := float(b[6])
+			var h := maxf(3.0, y1 - y0)
+			var cs := CollisionShape3D.new()
+			var bx := BoxShape3D.new()
+			bx.size = Vector3(lu, h, lv)
+			cs.shape = bx
+			cs.position = Vector3(gx, 0.5 * (y0 + y1), gz)
+			cs.rotation = Vector3(0.0, yaw, 0.0)
+			b_walls.add_child(cs)
 
-	for b in _cell_obbs.get(key, []):
-		var gx := float(b[0]); var gz := float(b[1])
-		var lu := maxf(1.5, float(b[2])); var lv := maxf(1.5, float(b[3]))
-		var yaw := float(b[4])
-		var y0 := float(b[5]); var y1 := float(b[6])
-		var h := maxf(3.0, y1 - y0)
-		var cs := CollisionShape3D.new()
-		var bx := BoxShape3D.new()
-		bx.size = Vector3(lu, h, lv)
-		cs.shape = bx
-		cs.position = Vector3(gx, 0.5 * (y0 + y1), gz)
-		cs.rotation = Vector3(0.0, yaw, 0.0)
-		b_walls.add_child(cs)
-		has_walls = true
+		if not walkins.is_empty():
+			var b_floors := StaticBody3D.new()
+			b_floors.collision_layer = 1
+			b_floors.collision_mask = 0
+			for w in walkins:
+				_build_walkin_collider(w, b_walls, b_floors)
+			root.add_child(b_floors)
 
-	for w in _cell_walkins.get(key, []):
-		_build_walkin_collider(w, b_walls, b_floors)
-		has_walls = true
-		has_floors = true
+		root.add_child(b_walls)
 
-	if has_walls: root.add_child(b_walls)
-	else: b_walls.queue_free()
-	if has_floors: root.add_child(b_floors)
-	else: b_floors.queue_free()
+	# 2. Layer 5 (bit 16): Solid Tree Trunks, PBOT Streetlight Poles, & 3D Fire Hydrants (shared CylinderShape3Ds!)
+	var trunks: Array = _cell_trunks.get(key, [])
+	var poles: Array = _cell_poles.get(key, [])
+	var hydrants: Array = _cell_hydrants.get(key, [])
+	if not trunks.is_empty() or not poles.is_empty() or not hydrants.is_empty():
+		var props := StaticBody3D.new()
+		props.collision_layer = 16
+		props.collision_mask = 0
 
-	# 2. Layer 5 (bit 16): Solid Tree Trunks, PBOT Streetlight Poles, & 3D Fire Hydrants!
-	var props := StaticBody3D.new()
-	props.collision_layer = 16
-	props.collision_mask = 0
-	var has_props := false
+		for t in trunks:
+			var cs := CollisionShape3D.new()
+			cs.shape = _shared_trunk_shape
+			cs.position = Vector3(float(t[0]), float(t[1]) + 2.3, float(t[2]))
+			props.add_child(cs)
 
-	var trunk_cyl := CylinderShape3D.new(); trunk_cyl.radius = 0.28; trunk_cyl.height = 4.6
-	for t in _cell_trunks.get(key, []):
-		var cs := CollisionShape3D.new()
-		cs.shape = trunk_cyl
-		cs.position = Vector3(float(t[0]), float(t[1]) + 2.3, float(t[2]))
-		props.add_child(cs); has_props = true
+		for p in poles:
+			var cs := CollisionShape3D.new()
+			cs.shape = _shared_pole_shape
+			cs.position = Vector3(float(p[0]), float(p[1]) + 3.9, float(p[2]))
+			props.add_child(cs)
 
-	var pole_cyl := CylinderShape3D.new(); pole_cyl.radius = 0.16; pole_cyl.height = 7.8
-	for p in _cell_poles.get(key, []):
-		var cs := CollisionShape3D.new()
-		cs.shape = pole_cyl
-		cs.position = Vector3(float(p[0]), float(p[1]) + 3.9, float(p[2]))
-		props.add_child(cs); has_props = true
+		for h in hydrants:
+			var cs := CollisionShape3D.new()
+			cs.shape = _shared_hydrant_shape
+			cs.position = Vector3(float(h[0]), float(h[1]) + 0.46, float(h[2]))
+			props.add_child(cs)
 
-	var hyd_cyl := CylinderShape3D.new(); hyd_cyl.radius = 0.26; hyd_cyl.height = 0.92
-	for h in _cell_hydrants.get(key, []):
-		var cs := CollisionShape3D.new()
-		cs.shape = hyd_cyl
-		cs.position = Vector3(float(h[0]), float(h[1]) + 0.46, float(h[2]))
-		props.add_child(cs); has_props = true
-
-	if has_props: root.add_child(props)
-	else: props.queue_free()
+		root.add_child(props)
 
 	add_child(root)
 	return root
@@ -535,6 +756,8 @@ func _build_walkin_collider(w: Array, b_walls: StaticBody3D, b_floors: StaticBod
 		["+X", lv, lu * 0.5 - wt * 0.5, false],
 		["-X", lv, -lu * 0.5 + wt * 0.5, false],
 	]
+	var nearby_doors: Array = _walkin_nearby_doors.get(my_key, [])
+	var nested_list: Array = _nested_children.get(my_key, [])
 	for fs in faces_spec:
 		var fname: String = fs[0]
 		var span: float = fs[1]
@@ -545,12 +768,8 @@ func _build_walkin_collider(w: Array, b_walls: StaticBody3D, b_floors: StaticBod
 		if fname == face:
 			cuts.append(Vector2(door_along - door_w * 0.5, door_along + door_w * 0.5))
 		# Also cut a clear opening if an attached/overlapping neighbor walk-in door sits right on this wall!
-		for od in _all_walkin_doors:
-			if String(od["key"]) == my_key:
-				continue
+		for od in nearby_doors:
 			var rel_w: Vector3 = (od["pos"] as Vector3) - origin_xz
-			if rel_w.x * rel_w.x + rel_w.z * rel_w.z > (lu + lv) * (lu + lv):
-				continue
 			var loc_d := inv_basis_r * rel_w
 			var perp := absf((loc_d.z if along_x else loc_d.x) - plane_pos)
 			var along := loc_d.x if along_x else loc_d.z
@@ -559,7 +778,7 @@ func _build_walkin_collider(w: Array, b_walls: StaticBody3D, b_floors: StaticBod
 				cuts.append(Vector2(clampf(along - ow_h, -half_s, half_s), clampf(along + ow_h, -half_s, half_s)))
 		# Also skip any exterior wall of a base podium that slices right through the interior of a nested child walk-in!
 		var skip_nested := false
-		for child_w in _nested_children.get(my_key, []):
+		for child_w in nested_list:
 			var wall_mid_w := origin_xz + basis_r * (Vector3(0.0, 0.0, plane_pos) if along_x else Vector3(plane_pos, 0.0, 0.0))
 			var cd := Vector2(wall_mid_w.x - float(child_w[0]), wall_mid_w.z - float(child_w[1]))
 			var cyaw := float(child_w[4])

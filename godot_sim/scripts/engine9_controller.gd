@@ -21,12 +21,50 @@ const HULL_HALF_WID := 1.22
 const SUSP_DIVE_RAD := deg_to_rad(2.2)
 const SUSP_SQUAT_RAD := deg_to_rad(1.1)
 const SUSP_ROLL_RAD := deg_to_rad(3.2)
-const SUSP_ROLL_REF_ACCEL := 11.0    # lateral m/s^2 that produces the full roll
-const SUSP_OMEGA := 7.0
-const SUSP_DAMPING := 0.55
+const SUSP_ROLL_REF_ACCEL := 5.5     # lateral m/s^2 that produces the full roll
+const SUSP_OMEGA := 6.5
+const SUSP_DAMPING := 1.0            # critical: settles without a second bounce
+
+# Terrain following: critically damped springs over the plane through the four tyre contact patches
+const AXLE_FRONT_M := 3.1
+const AXLE_REAR_M := 2.15
+const HALF_TRACK_M := 0.95
+const HEAVE_OMEGA := 13.0
+const SLOPE_OMEGA := 7.5
+const TELEPORT_M := 3.0              # a longer move in one tick is a teleport: snap every spring instead of swinging
+
+# Steering. The speed curve caps cornering at STEER_LAT_ACCEL, so the same stick travel is a tight bay-exit turn at
+# walking pace and a lane change at 50 mph.
+const STEER_LAT_ACCEL := 4.6         # m/s^2
+const STEER_OMEGA_SLOW := 8.0        # steering-gear response at rest and at speed, rad/s
+const STEER_OMEGA_FAST := 5.0
+const STEER_RATE_MAX := deg_to_rad(85.0)
+
+# Driveline
+const LAUNCH_JERK := 7.5             # m/s^3, converter & turbo spooling up
+const LIFT_JERK := 14.0              # m/s^3, torque draining away when the pedal is released
+const GEAR_SHIFT_S := 0.22           # stationary pause between drive and reverse
+
+# 3P chase camera
+const CHASE_DIST_M := 9.4
+const CHASE_DIST_FAST_M := 10.6
+const CHASE_HEIGHT_M := 3.35
+const CHASE_PITCH_REST := -0.22
+const CHASE_RECENTER_DELAY := 1.6    # s without camera input
+const CHASE_RECENTER_SPEED := 1.2    # m/s
+const CHASE_RECENTER_OMEGA := 1.9
+const CHASE_YAW_OMEGA := 5.5
+const CHASE_LEAD_S := 0.80           # aims where the rig will point this far ahead; the yaw spring gives back 2 / omega
+const CHASE_LEAD_MAX := 0.45
+const CHASE_FOV_IDLE := 64.0
+const CHASE_FOV_FAST := 74.0
+const CHASE_FOV_SPEED := 45.0 / 2.23694
+const CHASE_HARD_RADIUS := 0.34      # clears the near-plane corners
+const CHASE_SOFT_RADIUS := 0.60      # starts easing in before the hard limit is reached
 
 const PARKED_SLIDE_DECEL := 7.0      # locked tyres on asphalt when a parked rig gets shoved, m/s^2
-const CAB_IDLE_SHIMMER_M := 0.0018
+const CAB_IDLE_SHIMMER_M := 0.0008
+const CAB_ROAD_BUZZ_M := 0.0016
 const WIPER_SWEEP_RAD := deg_to_rad(46.0)
 const WIPER_PARK_RAD := deg_to_rad(-86.0)
 const WIPER_LABELS: Array[String] = ["AUTO RAIN", "OFF", "LOW", "HIGH"]
@@ -67,8 +105,8 @@ var is_reversing: bool = false
 var turn_signal: int = 0             # -1 left, 0 off, +1 right
 var max_speed_mps: float = 28.5
 var max_rev_mps: float = 8.5
-var accel_rate: float = 8.4
-var brake_rate: float = 17.0
+var accel_rate: float = 5.4
+var brake_rate: float = 10.0
 var wheelbase: float = 5.25
 var max_steer_rad: float = deg_to_rad(33.0)
 
@@ -92,7 +130,7 @@ var chase_camera: Camera3D
 var cab_look_yaw: float = 0.0
 var cab_look_pitch: float = -0.02
 var chase_orbit_yaw: float = 0.0
-var chase_orbit_pitch: float = -0.22
+var chase_orbit_pitch: float = CHASE_PITCH_REST
 
 var left_mirror_vp: SubViewport
 var left_mirror_cam: Camera3D
@@ -114,6 +152,31 @@ var cab_dome_light: OmniLight3D
 var _body_pitch: float = 0.0
 var _body_roll: float = 0.0
 var _terrain_pitch: float = 0.0
+var _terrain_roll: float = 0.0
+var _terrain_pitch_vel: float = 0.0
+var _terrain_roll_vel: float = 0.0
+var _heave_vel: float = 0.0
+var _climb_rate: float = 0.0             # m/s, how fast the road rises under the rig
+var _ground_y_prev: float = NAN          # NAN = snap to the ground on the next tick
+var _last_tick_pos: Vector3 = Vector3.INF
+var _steer_vel: float = 0.0
+var _drive_accel: float = 0.0            # m/s^2 along the direction of travel
+var _gear_dir: int = 0
+var _gear_t: float = 0.0
+var _road_phase: float = 0.0
+
+var _cam_idle_t: float = 999.0
+var _orbit_vel: Vector2 = Vector2.ZERO
+var _orbit_view: Vector2 = Vector2(0.0, CHASE_PITCH_REST)    # smoothed yaw & pitch actually shown
+var _chase_lag: float = 0.0              # camera heading relative to the rig, rad
+var _chase_yaw_vel: float = 0.0
+var _chase_len: float = CHASE_DIST_M
+var _chase_y: float = 0.0
+var _chase_y_vel: float = 0.0
+var _chase_pitch_cap: float = 1.0        # keeps the lens above the terrain
+var _chase_snap: bool = true
+var _chase_ball: SphereShape3D
+var _chase_query: PhysicsShapeQueryParameters3D
 var _susp: Vector2 = Vector2.ZERO        # weight-transfer pitch & roll, rad
 var _susp_vel: Vector2 = Vector2.ZERO
 var _brake_pressure: float = 0.0         # 0..1, lags the pedal like real brake chambers filling
@@ -145,13 +208,16 @@ func _ready() -> void:
 	collision_layer = 4
 	collision_mask = 2 | 4 | 16
 	safe_margin = 0.03
+	floor_max_angle = deg_to_rad(52.0)   # curbs, aprons & gentle slopes are ground, never walls
+	floor_block_on_wall = false
+	floor_stop_on_slope = false
+	floor_snap_length = 0.0              # ride height comes from the terrain springs
+	max_slides = 6
 
-	# Clean solid apparatus hull (slides smoothly off walls/vehicles in Jolt Physics without ever wedging!)
+	# Hull with bevelled bumper corners that deflect off piers, and a belly high enough to pass over curbs
 	var col := CollisionShape3D.new()
-	var box := BoxShape3D.new()
-	box.size = Vector3(2.44, 2.70, 9.10)
-	col.shape = box
-	col.position = Vector3(0.0, 1.50, 0.0)
+	col.name = "Hull"
+	col.shape = _make_hull_shape()
 	add_child(col)
 
 	visual_pivot = Node3D.new()
@@ -197,6 +263,19 @@ func _ready() -> void:
 
 	siren_audio = SirenAudioSynthesizer.new()
 	add_child(siren_audio)
+
+
+func _make_hull_shape() -> ConvexPolygonShape3D:
+	var pts := PackedVector3Array()
+	for y: float in [0.40, 2.85]:
+		for side: float in [-1.0, 1.0]:
+			pts.append(Vector3(side * (HULL_HALF_WID - 0.42), y, -HULL_HALF_LEN))
+			pts.append(Vector3(side * HULL_HALF_WID, y, -HULL_HALF_LEN + 0.60))
+			pts.append(Vector3(side * HULL_HALF_WID, y, HULL_HALF_LEN - 0.35))
+			pts.append(Vector3(side * (HULL_HALF_WID - 0.25), y, HULL_HALF_LEN))
+	var hull := ConvexPolygonShape3D.new()
+	hull.points = pts
+	return hull
 
 
 func _build_driver_cab_wipers_and_digital_dash() -> void:
@@ -361,23 +440,29 @@ func _build_cameras() -> void:
 
 	# 3rd-Person Chase Camera: Sees Layer 1 (World) + Layer 2 (Real Pierce Exterior!) + Layer 8 (Outer FMA Skyline!)
 	chase_yaw_pivot = Node3D.new()
-	chase_yaw_pivot.position = Vector3(0.0, 3.35, 0.0)
+	chase_yaw_pivot.position = Vector3(0.0, CHASE_HEIGHT_M, 0.0)
 	add_child(chase_yaw_pivot)
 
 	chase_spring = SpringArm3D.new()
-	chase_spring.spring_length = 9.4
+	chase_spring.spring_length = CHASE_DIST_M
 	chase_spring.collision_mask = 2 | 16   # Pulls cleanly clear of Station 9 brick walls & street poles!
-	chase_spring.margin = 0.55
+	chase_spring.margin = 0.05             # clearance itself comes from _update_chase_rig()
 	chase_spring.add_excluded_object(get_rid())
 	chase_yaw_pivot.add_child(chase_spring)
 
 	chase_camera = Camera3D.new()
 	chase_camera.name = "Engine9_ChaseCamera_3P"
 	chase_camera.cull_mask = 1 | 2 | 8
-	chase_camera.fov = 62.0
+	chase_camera.fov = CHASE_FOV_IDLE
 	chase_camera.near = 0.18
 	chase_camera.far = 6000.0
 	chase_spring.add_child(chase_camera)
+
+	_chase_ball = SphereShape3D.new()
+	_chase_query = PhysicsShapeQueryParameters3D.new()
+	_chase_query.shape = _chase_ball
+	_chase_query.collision_mask = chase_spring.collision_mask
+	_chase_query.exclude = [get_rid()]
 
 
 func _make_mirror_shader(tex: Texture2D, flip_x: bool = true) -> ShaderMaterial:
@@ -667,6 +752,7 @@ func update_active_camera() -> void:
 	cab_camera.current = is_first_person
 	chase_camera.current = not is_first_person
 	if not is_first_person:
+		_chase_snap = true
 		_disable_all_mirrors()
 
 
@@ -685,14 +771,25 @@ func reset_to_clear_road() -> void:
 	steer_angle = 0.0
 	_air_brake_armed = false
 	set_pump_engaged(false)
-	_susp = Vector2.ZERO
-	_susp_vel = Vector2.ZERO
-	_brake_pressure = 0.0
+	_snap_motion_state()
 	clear_impact_state()
 	var gx := world_data.chavez_x + 2.2 if world_data else -33.8
 	var gy := world_data.sample_height(gx, -4.55) if world_data else 48.68
 	global_position = Vector3(gx, gy + 0.04, -4.55)
 	rotation = Vector3(0.0, 0.0, 0.0)
+
+
+func _snap_motion_state() -> void:
+	## After a teleport: drop all spring, steering and driveline momentum so nothing swings at the new spot.
+	_susp = Vector2.ZERO
+	_susp_vel = Vector2.ZERO
+	_brake_pressure = 0.0
+	_steer_vel = 0.0
+	_drive_accel = 0.0
+	_gear_dir = 0
+	_gear_t = 0.0
+	_ground_y_prev = NAN
+	_chase_snap = true
 
 
 func clear_impact_state() -> void:
@@ -745,6 +842,14 @@ func _update_impact_response(delta: float) -> void:
 	_jolt += _jolt_vel * delta
 
 
+static func spring_step(x: float, v: float, goal: float, omega: float, zeta: float, dt: float) -> Vector2:
+	## One implicit step of a damped spring, returned as (position, velocity). Stable at any frame time.
+	var f := 1.0 + 2.0 * dt * zeta * omega
+	var hoo := dt * omega * omega
+	var inv := 1.0 / (f + dt * hoo)
+	return Vector2((f * x + dt * v + dt * hoo * goal) * inv, (v + hoo * (goal - x)) * inv)
+
+
 func compute_suspension_target(accel: float, speed: float, steer: float) -> Vector2:
 	## Steady-state pitch (+ = nose up) and roll (+ = leans left) for a forward acceleration in m/s^2 and a turn.
 	var pitch := accel * (SUSP_SQUAT_RAD / accel_rate if accel > 0.0 else SUSP_DIVE_RAD / brake_rate)
@@ -755,10 +860,233 @@ func compute_suspension_target(accel: float, speed: float, steer: float) -> Vect
 
 
 func _update_suspension(delta: float, accel: float) -> void:
-	var dt := minf(delta, 0.05)
 	var target := compute_suspension_target(accel, speed_mps, steer_angle)
-	_susp_vel += ((target - _susp) * SUSP_OMEGA * SUSP_OMEGA - _susp_vel * 2.0 * SUSP_DAMPING * SUSP_OMEGA) * dt
-	_susp += _susp_vel * dt
+	var p := spring_step(_susp.x, _susp_vel.x, target.x, SUSP_OMEGA, SUSP_DAMPING, delta)
+	var r := spring_step(_susp.y, _susp_vel.y, target.y, SUSP_OMEGA, SUSP_DAMPING, delta)
+	_susp = Vector2(p.x, r.x)
+	_susp_vel = Vector2(p.y, r.y)
+
+
+func get_max_steer_angle(speed: float) -> float:
+	## Road-wheel lock available at a speed: the full mechanical lock when creeping, then whatever corners at
+	## STEER_LAT_ACCEL, blended without a corner in the curve.
+	var tan_lock := tan(max_steer_rad)
+	var load_ratio := speed * speed * tan_lock / (STEER_LAT_ACCEL * wheelbase)
+	return atan(tan_lock / sqrt(1.0 + load_ratio * load_ratio))
+
+
+func _update_steering(steer_in: float, delta: float) -> void:
+	var speed := absf(speed_mps)
+	var omega := lerpf(STEER_OMEGA_SLOW, STEER_OMEGA_FAST, smoothstep(2.0, 20.0, speed))
+	if absf(steer_in) < 0.02:
+		omega *= lerpf(0.75, 1.25, clampf(speed / 6.0, 0.0, 1.0))    # caster self-aligns only a rolling wheel
+	var st := spring_step(steer_angle, _steer_vel, steer_in * get_max_steer_angle(speed), omega, 1.0, delta)
+	_steer_vel = clampf(st.y, -STEER_RATE_MAX, STEER_RATE_MAX)
+	steer_angle = clampf(move_toward(steer_angle, st.x, STEER_RATE_MAX * delta), -max_steer_rad, max_steer_rad)
+
+
+static func _shape_stick(v: float, deadzone: float) -> float:
+	## Deadzone without the jump at its edge, plus a soft centre for small corrections.
+	var m := clampf((absf(v) - deadzone) / (1.0 - deadzone), 0.0, 1.0)
+	return signf(v) * lerpf(m, m * m * m, 0.45)
+
+
+func _update_drivetrain(throttle: float, handbrake: bool, delta: float) -> void:
+	var speed := absf(speed_mps)
+	# Chambers bleed off over the last couple of m/s, so the rig settles to a stop instead of snapping to one.
+	var soft_stop := lerpf(0.4, 1.0, clampf(speed / 2.2, 0.0, 1.0))
+	var brake_force := brake_rate * maxf(0.25, _brake_pressure) * soft_stop
+	var dir := int(signf(throttle)) if absf(throttle) > 0.05 else 0
+	if speed > 0.05:
+		_gear_dir = int(signf(speed_mps))
+		_gear_t = 0.0
+
+	if pump_engaged:
+		speed_mps = move_toward(speed_mps, 0.0, brake_rate * 1.3 * soft_stop * delta)
+		_drive_accel = 0.0
+	elif parking_brake:
+		speed_mps = move_toward(speed_mps, 0.0, PARKED_SLIDE_DECEL * delta)
+		_drive_accel = 0.0
+	elif handbrake:
+		speed_mps = move_toward(speed_mps, 0.0, brake_force * 1.3 * delta)
+		_drive_accel = 0.0
+	elif dir != 0 and dir == -_gear_dir:
+		_drive_accel = 0.0
+		if speed > 0.05:
+			speed_mps = move_toward(speed_mps, 0.0, brake_force * delta)
+		else:
+			speed_mps = 0.0
+			_gear_t += delta
+			if _gear_t >= GEAR_SHIFT_S:
+				_gear_dir = dir
+				_gear_t = 0.0
+	else:
+		var top := max_speed_mps if dir > 0 else max_rev_mps
+		var wanted := top * absf(throttle) if dir != 0 else 0.0
+		if dir != 0 and wanted >= speed:
+			_gear_dir = dir
+			var target := accel_rate * lerpf(0.6, 1.0, clampf(speed / 3.0, 0.0, 1.0)) * lerpf(1.0, 0.5, clampf(speed / max_speed_mps, 0.0, 1.0))
+			target *= clampf((wanted - speed) / 5.0, 0.0, 1.0) * (1.0 if dir > 0 else 0.75)
+			_drive_accel = move_toward(_drive_accel, target, LAUNCH_JERK * delta)
+			speed_mps = float(dir) * clampf(speed + _drive_accel * delta, 0.0, top)
+		else:
+			_drive_accel = move_toward(_drive_accel, -(0.9 + speed * 0.07), LIFT_JERK * delta)
+			var drag := _drive_accel - brake_rate * _brake_pressure * soft_stop
+			speed_mps = signf(speed_mps) * maxf(0.0, speed + drag * delta)
+
+
+func _slide_along_contacts(delta: float, pre_velocity: Vector3, fwd: Vector3) -> void:
+	## Shallow contact: shed only the speed going into the wall and ease the nose parallel to it, so a graze glides on.
+	## Square contact: the rig stops with whatever speed the physics left it.
+	var dir := fwd * (1.0 if speed_mps >= 0.0 else -1.0)
+	var into := 0.0
+	var wall := Vector3.ZERO
+	for i in range(get_slide_collision_count()):
+		var n := get_slide_collision(i).get_normal()
+		if n.y > cos(floor_max_angle):
+			continue
+		n.y = 0.0
+		n = n.normalized()
+		if -dir.dot(n) > into:
+			into = -dir.dot(n)
+			wall = n
+	if into < 0.02:
+		return
+	var before := absf(speed_mps)
+	var actual := Vector2(get_real_velocity().x, get_real_velocity().z).length()
+	if into < 0.55:
+		speed_mps = signf(speed_mps) * move_toward(before, minf(before, actual), (1.0 + 16.0 * into) * delta)
+		var along := dir - wall * dir.dot(wall)
+		var turn := dir.signed_angle_to(along, Vector3.UP)
+		var rate := (0.15 + 1.5 * into) * clampf(before / 4.0, 0.0, 1.0)
+		rotation.y += clampf(turn, -rate * delta, rate * delta)
+	else:
+		speed_mps = signf(speed_mps) * minf(before, actual + 0.4)
+		_drive_accel = minf(_drive_accel, accel_rate * 0.3)
+	var closing := pre_velocity.length() * into
+	if audio_mgr and closing > 1.2 and (Time.get_ticks_msec() - _last_bump_ms) > 450:
+		_last_bump_ms = Time.get_ticks_msec()
+		audio_mgr.play_collision_bump(clampf(closing / 14.0, 0.15, 1.0))
+
+
+func _update_ground_follow(delta: float, fwd: Vector3) -> void:
+	## Ride height, pitch and roll from the plane through the four tyre contact patches, each on its own spring.
+	var right := Vector3(-fwd.z, 0.0, fwd.x) * HALF_TRACK_M
+	var front := global_position + fwd * AXLE_FRONT_M
+	var rear := global_position - fwd * AXLE_REAR_M
+	var fl := world_data.sample_height(front.x - right.x, front.z - right.z)
+	var fr := world_data.sample_height(front.x + right.x, front.z + right.z)
+	var rl := world_data.sample_height(rear.x - right.x, rear.z - right.z)
+	var rr := world_data.sample_height(rear.x + right.x, rear.z + right.z)
+	var h_front := (fl + fr) * 0.5
+	var h_rear := (rl + rr) * 0.5
+	var axle_base := AXLE_FRONT_M + AXLE_REAR_M
+	var ground_y := lerpf(h_rear, h_front, AXLE_REAR_M / axle_base) + 0.02
+	var pitch := clampf(atan2(h_front - h_rear, axle_base), -0.30, 0.30)
+	var roll := clampf(atan2((fr + rr - fl - rl) * 0.5, HALF_TRACK_M * 2.0), -0.14, 0.14)
+
+	if is_nan(_ground_y_prev) or absf(global_position.y - ground_y) > 1.5:
+		global_position.y = ground_y
+		_heave_vel = 0.0
+		_climb_rate = 0.0
+		_terrain_pitch = pitch
+		_terrain_roll = roll
+		_terrain_pitch_vel = 0.0
+		_terrain_roll_vel = 0.0
+	else:
+		# The spring works relative to the moving ground, so a steady climb has no lag to sink the tyres into the hill.
+		# A step (apron lip, pad edge) is faster than any road grade and is left for the spring to absorb.
+		var climb := (ground_y - _ground_y_prev) / maxf(delta, 0.0001)
+		if absf(climb) <= 0.35 * absf(speed_mps) + 0.05:
+			_climb_rate = climb
+		var h := spring_step(global_position.y - ground_y + _climb_rate * delta, _heave_vel - _climb_rate, 0.0, HEAVE_OMEGA, 1.0, delta)
+		global_position.y = ground_y + h.x
+		_heave_vel = h.y + _climb_rate
+		var p := spring_step(_terrain_pitch, _terrain_pitch_vel, pitch, SLOPE_OMEGA, 1.0, delta)
+		var r := spring_step(_terrain_roll, _terrain_roll_vel, roll, SLOPE_OMEGA, 1.0, delta)
+		_terrain_pitch = p.x
+		_terrain_pitch_vel = p.y
+		_terrain_roll = r.x
+		_terrain_roll_vel = r.y
+	_ground_y_prev = ground_y
+
+
+# --- 3P chase camera --------------------------------------------------------------------------------------------
+
+func _update_chase_orbit(delta: float) -> void:
+	## Player orbit, and its return behind the rig once the camera has been left alone while driving.
+	_cam_idle_t += delta
+	if _cam_idle_t >= CHASE_RECENTER_DELAY and absf(speed_mps) > CHASE_RECENTER_SPEED:
+		chase_orbit_yaw = wrapf(chase_orbit_yaw, -PI, PI)
+		var y := spring_step(chase_orbit_yaw, _orbit_vel.x, 0.0, CHASE_RECENTER_OMEGA, 1.0, delta)
+		var p := spring_step(chase_orbit_pitch, _orbit_vel.y, CHASE_PITCH_REST, CHASE_RECENTER_OMEGA, 1.0, delta)
+		chase_orbit_yaw = y.x
+		chase_orbit_pitch = p.x
+		_orbit_vel = Vector2(y.y, p.y)
+	else:
+		_orbit_vel = Vector2.ZERO
+	var k := 1.0 - exp(-28.0 * delta)
+	_orbit_view.x = lerp_angle(_orbit_view.x, chase_orbit_yaw, k)
+	_orbit_view.y = lerpf(_orbit_view.y, chase_orbit_pitch, k)
+
+	var t := smoothstep(0.0, CHASE_FOV_SPEED, absf(speed_mps))
+	chase_camera.fov = lerpf(chase_camera.fov, lerpf(CHASE_FOV_IDLE, CHASE_FOV_FAST, t), 1.0 - exp(-3.0 * delta))
+	_apply_chase_pivot()
+
+
+func _apply_chase_pivot() -> void:
+	chase_yaw_pivot.rotation = Vector3(minf(_orbit_view.y, _chase_pitch_cap), _chase_lag + _orbit_view.x, 0.0)
+
+
+func _update_chase_rig(delta: float, yaw_rate: float, yaw_step: float) -> void:
+	## Runs in the physics tick together with the body, so the camera never beats against the rig's own steps.
+	if not is_driven or is_first_person:
+		return
+	var lead := clampf(yaw_rate * CHASE_LEAD_S, -CHASE_LEAD_MAX, CHASE_LEAD_MAX) if speed_mps > 0.0 else 0.0
+	if _chase_snap:
+		_chase_lag = 0.0
+		_chase_yaw_vel = 0.0
+		_chase_y = global_position.y
+		_chase_y_vel = 0.0
+		_orbit_view = Vector2(chase_orbit_yaw, chase_orbit_pitch)
+	else:
+		# The camera keeps its world heading while the rig turns beneath it, then springs toward the look-ahead.
+		var h := spring_step(wrapf(_chase_lag - yaw_step, -PI, PI), _chase_yaw_vel, lead, CHASE_YAW_OMEGA, 1.0, delta)
+		_chase_lag = clampf(h.x, -0.7, 0.7)
+		_chase_yaw_vel = h.y
+		var y := spring_step(_chase_y - global_position.y + _heave_vel * delta, _chase_y_vel - _heave_vel, 0.0, 7.0, 1.0, delta)
+		_chase_y = global_position.y + clampf(y.x, -0.4, 0.4)
+		_chase_y_vel = y.y + _heave_vel
+	chase_yaw_pivot.position.y = CHASE_HEIGHT_M + _chase_y - global_position.y
+
+	var want := lerpf(CHASE_DIST_M, CHASE_DIST_FAST_M, smoothstep(2.0, 22.0, absf(speed_mps)))
+	var heading := Basis(Vector3.UP, rotation.y + _chase_lag + _orbit_view.x)
+	var pivot := global_position + Vector3(0.0, chase_yaw_pivot.position.y, 0.0)
+	if world_data:
+		var tail := pivot + heading.z * want
+		var rise := pivot.y - world_data.sample_height(tail.x, tail.z) - 0.6
+		var cap := asin(clampf(rise / want, -0.9, 0.9))
+		_chase_pitch_cap = cap if _chase_snap else lerpf(_chase_pitch_cap, cap, 1.0 - exp(-10.0 * delta))
+	_apply_chase_pivot()
+
+	var back := (heading * Basis(Vector3.RIGHT, chase_yaw_pivot.rotation.x)).z
+	var hard := _chase_clearance(pivot, back * want, CHASE_HARD_RADIUS)
+	var soft := minf(hard, _chase_clearance(pivot, back * want, CHASE_SOFT_RADIUS))
+	if _chase_snap:
+		_chase_len = soft
+	else:
+		_chase_len = lerpf(_chase_len, soft, 1.0 - exp(-(14.0 if soft < _chase_len else 2.4) * delta))
+	_chase_len = minf(_chase_len, hard)
+	chase_spring.spring_length = maxf(_chase_len, 0.1)
+	_chase_snap = false
+
+
+func _chase_clearance(from: Vector3, motion: Vector3, radius: float) -> float:
+	## Metres a sphere can travel from the pivot toward the camera before touching a wall, tree or pole.
+	_chase_ball.radius = radius
+	_chase_query.transform = Transform3D(Basis.IDENTITY, from)
+	_chase_query.motion = motion
+	return motion.length() * get_world_3d().direct_space_state.cast_motion(_chase_query)[0]
 
 
 func handle_mouse_look(rel: Vector2) -> void:
@@ -767,34 +1095,58 @@ func handle_mouse_look(rel: Vector2) -> void:
 	if is_first_person:
 		cab_look_yaw = clampf(cab_look_yaw - rel.x * 0.0026, -deg_to_rad(105.0), deg_to_rad(105.0))
 		cab_look_pitch = clampf(cab_look_pitch - rel.y * 0.0024, -deg_to_rad(32.0), deg_to_rad(36.0))
-	else:
+	elif rel != Vector2.ZERO:
+		_cam_idle_t = 0.0
+		_orbit_vel = Vector2.ZERO
 		chase_orbit_yaw -= rel.x * 0.0032
 		chase_orbit_pitch = clampf(chase_orbit_pitch - rel.y * 0.0028, -deg_to_rad(52.0), deg_to_rad(12.0))
 
 
 func get_exit_position() -> Vector3:
-	## Physics-verified NON-TRAPPING exit: tests Driver side, Officer side, Rear, & Front clear of ALL solid walls/vehicles!
-	var bx := global_transform.basis.x
-	var bz := global_transform.basis.z
-	var candidates := [
-		global_position + (-bx * 2.55) + (-bz * 2.5) + Vector3(0.0, 0.18, 0.0),  # Left driver door
-		global_position + ( bx * 2.55) + (-bz * 2.5) + Vector3(0.0, 0.18, 0.0),  # Right officer door
-		global_position + ( bz * 5.60) + Vector3(0.0, 0.18, 0.0),                # Rear step clear
-		global_position + (-bz * 5.60) + Vector3(0.0, 0.18, 0.0),                # Front bumper clear
-	]
+	## Feet position for a driver stepping down: clear of every wall, vehicle & prop, standing on the real ground, and
+	## reachable from the cab without passing through a wall. Driver door first, then the other sides.
+	var b := Basis(Vector3.UP, global_rotation.y)
 	var space := get_world_3d().direct_space_state
-	if space:
-		var cap := CapsuleShape3D.new()
-		cap.radius = 0.30; cap.height = 1.68
-		var q := PhysicsShapeQueryParameters3D.new()
-		q.shape = cap
-		q.collision_mask = 2 | 4 | 16
-		q.exclude = [get_rid()]
-		for c in candidates:
-			q.transform = Transform3D(Basis.IDENTITY, c + Vector3(0.0, 0.90, 0.0))
-			if space.intersect_shape(q, 1).is_empty():
-				return c
-	return candidates[0]
+	var spots: Array[Vector2] = [     # x right, z aft, metres
+		Vector2(-2.30, -2.5), Vector2(-1.95, -2.5), Vector2(-2.9, -2.5), Vector2(-2.30, -1.0), Vector2(-2.30, -4.0),
+		Vector2(-2.30, 1.2), Vector2(-2.30, 3.4), Vector2(2.30, -2.5), Vector2(1.95, -2.5), Vector2(2.30, 0.5),
+		Vector2(2.30, 3.4), Vector2(0.0, 5.6), Vector2(0.0, -5.6),
+	]
+	for k in range(24):
+		var a := TAU * float(k % 12) / 12.0
+		var reach := 1.0 if k < 12 else 1.5
+		spots.append(Vector2(-cos(a) * 3.8, -sin(a) * 6.6) * reach)
+	if space == null:
+		return global_position + b * Vector3(-2.30, 0.18, -2.5)
+
+	var cap := CapsuleShape3D.new()
+	cap.radius = 0.36
+	cap.height = 1.72
+	var q := PhysicsShapeQueryParameters3D.new()
+	q.shape = cap
+	q.collision_mask = 2 | 4 | 16
+	q.exclude = [get_rid()]
+	for spot in spots:
+		var feet := _ground_below(global_position + b * Vector3(spot.x, 0.0, spot.y), space)
+		q.transform = Transform3D(Basis.IDENTITY, feet + Vector3(0.0, 0.94, 0.0))
+		if not space.intersect_shape(q, 1).is_empty():
+			continue
+		# A clear spot on the far side of a wall is not an exit.
+		var inside := global_position + b * Vector3(clampf(spot.x, -0.8, 0.8), 1.3, clampf(spot.y, -4.0, 4.0))
+		var ray := PhysicsRayQueryParameters3D.create(inside, feet + Vector3(0.0, 1.3, 0.0), 2 | 16, [get_rid()])
+		if space.intersect_ray(ray).is_empty():
+			return feet
+	return global_position + Vector3(0.0, 3.0, 0.0)    # boxed in on every side: step out onto the roof
+
+
+func _ground_below(p: Vector3, space: PhysicsDirectSpaceState3D) -> Vector3:
+	var ground := world_data.sample_height(p.x, p.z) if world_data else global_position.y
+	# Rendered slabs and aprons can sit above the DEM.
+	var ray := PhysicsRayQueryParameters3D.create(Vector3(p.x, global_position.y + 1.6, p.z), Vector3(p.x, global_position.y - 2.5, p.z), 1)
+	var hit := space.intersect_ray(ray)
+	if not hit.is_empty():
+		ground = maxf(ground, (hit["position"] as Vector3).y)
+	return Vector3(p.x, ground + 0.12, p.z)
 
 
 func get_speed_mph() -> float:
@@ -846,7 +1198,7 @@ func _process(delta: float) -> void:
 		var rx := Input.get_joy_axis(0, JOY_AXIS_RIGHT_X)
 		var ry := Input.get_joy_axis(0, JOY_AXIS_RIGHT_Y)
 		if absf(rx) > 0.14 or absf(ry) > 0.14:
-			handle_mouse_look(Vector2(rx * 22.0, ry * 18.0) * delta * 60.0)
+			handle_mouse_look(Vector2(_shape_stick(rx, 0.14) * 22.0, _shape_stick(ry, 0.14) * 18.0) * delta * 60.0)
 
 	if siren_audio:
 		siren_audio.inside_cab = (is_driven and is_first_person)
@@ -857,11 +1209,11 @@ func _process(delta: float) -> void:
 	if is_driven and is_first_person:
 		_refresh_dash_readout()
 	_update_cab_vibration(delta)
-	cab_cam_pivot.rotation = Vector3(cab_look_pitch, cab_look_yaw, 0.0)
+	# The driver's neck takes out half of the body's dive, squat and lean.
+	cab_cam_pivot.rotation = Vector3(
+		cab_look_pitch - (_susp.x + _jolt.x) * 0.5, cab_look_yaw, -(_susp.y + _jolt.y) * 0.5)
 	if is_driven and not is_first_person:
-		if absf(speed_mps) > 2.5 and Input.get_mouse_mode() != Input.MOUSE_MODE_VISIBLE:
-			chase_orbit_yaw = lerpf(chase_orbit_yaw, 0.0, delta * 1.4)
-		chase_yaw_pivot.rotation = Vector3(chase_orbit_pitch, chase_orbit_yaw, 0.0)
+		_update_chase_orbit(delta)
 
 
 func _update_wipers(delta: float) -> float:
@@ -975,7 +1327,8 @@ func _update_cab_vibration(delta: float) -> void:
 	var effort := clampf(maxf(rpm, absf(last_throttle) * 0.7), 0.0, 1.0)
 	_diesel_phase = fmod(_diesel_phase + delta * TAU * lerpf(11.0, 19.0, effort), TAU * 100.0)
 	var amp := CAB_IDLE_SHIMMER_M * lerpf(0.75, 1.25, effort)
-	var road := sin(Time.get_ticks_msec() * 0.042) * minf(0.008, absf(speed_mps) * 0.0005)
+	_road_phase = fmod(_road_phase + delta * TAU * 5.5, TAU * 100.0)
+	var road := sin(_road_phase) * CAB_ROAD_BUZZ_M * clampf(absf(speed_mps) / 20.0, 0.0, 1.0)
 	cab_camera.position = Vector3(sin(_diesel_phase * 0.5) * amp * 0.35, sin(_diesel_phase) * amp + road, 0.0)
 
 
@@ -996,7 +1349,7 @@ func _physics_process(delta: float) -> void:
 		if rt > 0.06: throttle += rt
 		if lt > 0.06: throttle -= lt
 		var lx := Input.get_joy_axis(0, JOY_AXIS_LEFT_X)
-		if absf(lx) > 0.12: steer_in -= lx
+		if absf(lx) > 0.12: steer_in -= _shape_stick(lx, 0.12)
 		if Input.is_joy_button_pressed(0, JOY_BUTTON_A): handbrake = true
 
 		siren_audio.air_horn_active = _synth_horn_held or Input.is_key_pressed(KEY_J) or Input.is_joy_button_pressed(0, JOY_BUTTON_LEFT_STICK)
@@ -1014,32 +1367,24 @@ func _physics_process(delta: float) -> void:
 
 	var pedal := 0.0
 	if handbrake: pedal = 1.0
-	elif throttle * speed_mps < 0.0 and absf(throttle) > 0.05 and absf(speed_mps) > 0.5: pedal = absf(throttle)
+	elif throttle * speed_mps < 0.0 and absf(throttle) > 0.05 and absf(speed_mps) > 0.05: pedal = absf(throttle)
 	_brake_pressure = move_toward(_brake_pressure, pedal, delta * (5.0 if pedal > _brake_pressure else 8.0))
 	is_braking = pedal > 0.0
+	var was_reversing := is_reversing
 	is_reversing = is_driven and not pump_engaged \
 			and (speed_mps < -0.25 or (throttle < -0.05 and speed_mps <= 0.05 and not handbrake))
-	var brake_force := brake_rate * maxf(0.25, _brake_pressure)
+	if is_reversing and not was_reversing:
+		# The monitor takes the next mirror slot, so its picture is live as the guidelines fade in.
+		_mirror_accum = 1.0
+		_mirror_frame_parity = 0
 
+	if _last_tick_pos.is_finite() and global_position.distance_to(_last_tick_pos) > TELEPORT_M:
+		_snap_motion_state()
 	var prev_speed := speed_mps
-	if pump_engaged:
-		speed_mps = move_toward(speed_mps, 0.0, brake_rate * 1.45 * delta)
-	elif parking_brake:
-		speed_mps = move_toward(speed_mps, 0.0, PARKED_SLIDE_DECEL * delta)
-	elif handbrake:
-		speed_mps = move_toward(speed_mps, 0.0, brake_force * 1.45 * delta)
-	elif throttle > 0.05:
-		if speed_mps < -0.5: speed_mps = move_toward(speed_mps, 0.0, brake_force * delta)
-		else: speed_mps = move_toward(speed_mps, max_speed_mps * throttle, accel_rate * delta)
-	elif throttle < -0.05:
-		if speed_mps > 0.5: speed_mps = move_toward(speed_mps, 0.0, brake_force * delta)
-		else: speed_mps = move_toward(speed_mps, max_rev_mps * throttle, accel_rate * 0.72 * delta)
-	else:
-		speed_mps = move_toward(speed_mps, 0.0, (2.2 + absf(speed_mps) * 0.12) * delta)
+	_update_drivetrain(throttle, handbrake, delta)
+	_update_steering(steer_in, delta)
 
-	var speed_factor := clampf(1.0 - absf(speed_mps) / 36.0, 0.35, 1.0)
-	steer_angle = move_toward(steer_angle, steer_in * max_steer_rad * speed_factor, deg_to_rad(140.0) * delta)
-
+	var yaw_before := rotation.y
 	var yaw_rate := 0.0
 	if absf(speed_mps) > 0.05 and absf(steer_angle) > 0.001:
 		yaw_rate = (speed_mps / wheelbase) * tan(steer_angle)
@@ -1056,12 +1401,7 @@ func _physics_process(delta: float) -> void:
 	_update_impact_response(delta)
 
 	if get_slide_collision_count() > 0 and not _report_vehicle_impacts(pre_velocity):
-		var prev_abs := absf(speed_mps)
-		var flat_actual := Vector2(get_real_velocity().x, get_real_velocity().z).length()
-		speed_mps = signf(speed_mps) * minf(absf(speed_mps), flat_actual + 0.4)
-		if audio_mgr and prev_abs > 1.8 and (Time.get_ticks_msec() - _last_bump_ms) > 450:
-			_last_bump_ms = Time.get_ticks_msec()
-			audio_mgr.play_collision_bump(clampf(prev_abs / 14.0, 0.2, 1.0))
+		_slide_along_contacts(delta, pre_velocity, fwd)
 
 	# Air-brake exhaust when the rig comes to rest after rolling faster than 3.5 m/s
 	if absf(speed_mps) > 3.5:
@@ -1071,21 +1411,16 @@ func _physics_process(delta: float) -> void:
 		if audio_mgr:
 			audio_mgr.play_air_brake_release()
 
-	# Smooth exact DEM ground hugging (ZERO tire ground clipping — tires sit at exact Y=0.000!)
 	if world_data:
-		var target_y := world_data.sample_height(global_position.x, global_position.z) + 0.02
-		global_position.y = lerpf(global_position.y, target_y, clampf(delta * 16.0, 0.0, 1.0))
-
-		var p_front := global_position + fwd * 3.1
-		var p_rear := global_position - fwd * 2.15
-		var terrain_pitch := atan2(world_data.sample_height(p_front.x, p_front.z) - world_data.sample_height(p_rear.x, p_rear.z), 5.25)
-		_terrain_pitch = lerpf(_terrain_pitch, terrain_pitch, clampf(delta * 8.0, 0.0, 1.0))
+		_update_ground_follow(delta, fwd)
+	_last_tick_pos = global_position
 
 	# Weight transfer on top of the road slope, then any crash jolt
 	_update_suspension(delta, (speed_mps - prev_speed) / maxf(delta, 0.001))
 	_body_pitch = _terrain_pitch + _susp.x
-	_body_roll = _susp.y
+	_body_roll = _terrain_roll + _susp.y
 	visual_pivot.rotation = Vector3(_body_pitch + _jolt.x, 0.0, _body_roll + _jolt.y)
 
 	if steering_wheel_node:
 		steering_wheel_node.rotation.z = steer_angle * 4.5
+	_update_chase_rig(delta, yaw_rate, angle_difference(yaw_before, rotation.y))

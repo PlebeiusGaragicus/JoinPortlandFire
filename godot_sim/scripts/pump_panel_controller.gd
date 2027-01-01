@@ -20,11 +20,67 @@ const TANK_CAPACITY_GAL: float = 500.0
 const TANK_FILL_GPM: float = 250.0
 const MAX_PUMP_PSI: float = 250.0
 const MAX_PUMP_GPM: float = 1500.0
+const QUICK_CHARGE_PSI: float = 125.0
 const RAMP_PSI_PER_SEC: float = 180.0
+const NEEDLE_SPRING_K: float = 118.0
+const NEEDLE_SPRING_DAMP: float = 17.5
 const PANEL_INTERACT_RADIUS_M: float = 2.6
 const FALLBACK_PANEL_LOCAL_POS := Vector3(-1.10, 1.35, -1.15)
 const WARNING_NO_SOURCE := "NO WATER SOURCE — OPEN TANK-TO-PUMP OR HYDRANT INTAKE!"
 const SR_SFX: int = 22050
+
+
+class _AnalogNeedleGauge extends Control:
+	var min_val: float = 0.0
+	var max_val: float = 250.0
+	var value: float = 0.0
+	var accent_color: Color = Color(0.28, 0.98, 0.56)
+	var warn_frac: float = 0.68
+	var danger_frac: float = 0.86
+
+	func _init() -> void:
+		custom_minimum_size = Vector2(96, 48)
+		mouse_filter = Control.MOUSE_FILTER_IGNORE
+
+	func _draw() -> void:
+		var r := minf(size.x * 0.42, size.y * 0.84)
+		var center := Vector2(size.x * 0.5, size.y * 0.84)
+		var a0 := deg_to_rad(-200.0)
+		var a1 := deg_to_rad(20.0)
+		var sweep := a1 - a0
+		var frac := clampf((value - min_val) / maxf(max_val - min_val, 0.001), 0.0, 1.0)
+
+		# Recessed gauge track & color zones
+		draw_arc(center, r, a0, a1, 32, Color(0.16, 0.21, 0.28, 0.95), 5.0, true)
+		draw_arc(center, r, a0 + sweep * warn_frac, a0 + sweep * danger_frac, 12, Color(0.98, 0.64, 0.16, 0.35), 4.0, true)
+		draw_arc(center, r, a0 + sweep * danger_frac, a1, 10, Color(0.98, 0.24, 0.20, 0.42), 4.0, true)
+
+		# Active filled pressure arc
+		if frac > 0.005:
+			var col := accent_color
+			if frac >= danger_frac:
+				col = Color(1.0, 0.28, 0.24)
+			elif frac >= warn_frac:
+				col = Color(1.0, 0.68, 0.18)
+			draw_arc(center, r, a0, a0 + sweep * frac, maxi(6, int(frac * 28.0)), col, 4.5, true)
+
+		# Crisp Pierce bezel tick marks
+		for i in range(9):
+			var tf := float(i) / 8.0
+			var ta := a0 + sweep * tf
+			var dir := Vector2(cos(ta), sin(ta))
+			var inner := r - (7.0 if i % 2 == 0 else 4.5)
+			draw_line(center + dir * inner, center + dir * (r + 1.5), Color(0.74, 0.82, 0.92, 0.72 if i % 2 == 0 else 0.40), 1.4 if i % 2 == 0 else 1.0, true)
+
+		# Smooth spring-damped luminous pointer needle
+		var na := a0 + sweep * frac
+		var ndir := Vector2(cos(na), sin(na))
+		var tip := center + ndir * (r - 3.5)
+		var tail := center - ndir * 5.0
+		draw_line(tail, tip, Color(1.0, 0.34, 0.22, 0.98), 2.4, true)
+		draw_line(center, tip, Color(1.0, 0.90, 0.72, 0.85), 1.1, true)
+		draw_circle(center, 4.2, Color(0.84, 0.70, 0.34, 1.0))
+		draw_circle(center, 2.0, Color(0.14, 0.16, 0.20, 1.0))
 
 const DISCHARGE_SPECS: Array[Dictionary] = [
 	{
@@ -116,6 +172,16 @@ var _ui_refresh_accum: float = 0.0
 var _telemetry_accum: float = 0.0
 var _syncing_ui: bool = false
 
+# Smooth Spring-Damped Visual Gauge Needles & Panel Fade
+var _disp_intake_psi: float = 0.0
+var _vel_intake_psi: float = 0.0
+var _disp_master_psi: float = 125.0
+var _vel_master_psi: float = 0.0
+var _disp_flow_gpm: float = 0.0
+var _vel_flow_gpm: float = 0.0
+var _led_pulse_t: float = 0.0
+var _panel_alpha: float = 0.0
+
 # Mechanical Detent Click Audio
 var _click_player: AudioStreamPlayer = null
 var _wav_detent_heavy: AudioStreamWAV = null
@@ -124,6 +190,11 @@ var _wav_detent_light: AudioStreamWAV = null
 # UI Widgets
 var _panel_root: Control = null
 var _card: PanelContainer = null
+var _btn_quick_charge: Button = null
+var _lbl_quick_charge_sub: Label = null
+var _gauge_intake: _AnalogNeedleGauge = null
+var _gauge_master: _AnalogNeedleGauge = null
+var _gauge_flow: _AnalogNeedleGauge = null
 var _lbl_intake_psi: Label = null
 var _lbl_intake_sub: Label = null
 var _lbl_master_psi: Label = null
@@ -137,8 +208,10 @@ var _warning_box: PanelContainer = null
 var _warning_lbl: Label = null
 var _btn_intake_tank: Button = null
 var _lbl_intake_tank_state: Label = null
+var _led_intake_tank: Dictionary = {}
 var _btn_intake_hydrant: Button = null
 var _lbl_intake_hydrant_state: Label = null
+var _led_intake_hydrant: Dictionary = {}
 var _hydrant_card_panel: PanelContainer = null
 var _discharge_ui: Dictionary = {}
 var _throttle_slider: HSlider = null
@@ -168,6 +241,12 @@ func _init_steady_state() -> void:
 	_compute_targets()
 	intake_psi = _target_intake_psi
 	master_discharge_psi = _target_master_psi
+	_disp_intake_psi = intake_psi
+	_vel_intake_psi = 0.0
+	_disp_master_psi = master_discharge_psi
+	_vel_master_psi = 0.0
+	_disp_flow_gpm = total_gpm
+	_vel_flow_gpm = 0.0
 	for d_id: String in _discharge_psi.keys():
 		_discharge_psi[d_id] = master_discharge_psi * float(discharge_levers.get(d_id, 0.0))
 	_had_source = _has_water_source()
@@ -219,16 +298,102 @@ func toggle_panel(force_state: int = -1) -> bool:
 	elif force_state == 1:
 		next_state = true
 	if next_state == is_panel_open:
-		if _panel_root != null:
-			_panel_root.visible = is_panel_open
+		if _panel_root != null and not is_panel_open and _panel_alpha <= 0.01:
+			_panel_root.visible = false
 		return is_panel_open
 	is_panel_open = next_state
 	if _panel_root != null:
-		_panel_root.visible = is_panel_open
+		if is_panel_open:
+			_panel_root.visible = true
+			_panel_root.mouse_filter = Control.MOUSE_FILTER_STOP
+			if not is_inside_tree() or DisplayServer.get_name() == "headless":
+				_panel_alpha = 1.0
+				_panel_root.modulate.a = 1.0
+		else:
+			_panel_root.mouse_filter = Control.MOUSE_FILTER_IGNORE
+			if not is_inside_tree() or DisplayServer.get_name() == "headless":
+				_panel_alpha = 0.0
+				_panel_root.modulate.a = 0.0
+				_panel_root.visible = false
 	_play_detent(false)
 	_refresh_ui()
 	panel_toggled.emit(is_panel_open)
 	return is_panel_open
+
+
+func quick_charge_attack(close_panel: bool = true) -> Dictionary:
+	## 1-Click Instant-Flow Attack Setup:
+	##   - Auto-selects Hydrant Steamer if connected & flowing, otherwise Tank-to-Pump
+	##   - Opens Preconnect #1 (Red 1.75") to 100% FULL
+	##   - Dials Electronic Pressure Governor to 125 PSI
+	##   - Primes hydraulic discharge immediately so 125 PSI attack flow is live in 1 gesture
+	##   - Smoothly closes the pump panel when open so you can sprint straight back to the nozzle!
+	if hydrant_supply_flowing:
+		intake_hydrant_open = true
+		intake_tank_open = false
+	else:
+		intake_tank_open = true
+		intake_hydrant_open = false
+	discharge_levers["preconnect_1"] = 1.0
+	throttle_psi = QUICK_CHARGE_PSI
+	_play_detent(true)
+	_compute_targets()
+	if _has_water_source():
+		intake_psi = _target_intake_psi
+		master_discharge_psi = _target_master_psi
+		_discharge_psi["preconnect_1"] = master_discharge_psi * float(discharge_levers["preconnect_1"])
+	_check_source_warning(true)
+	_push_3d_telemetry()
+	_refresh_ui()
+	if close_panel and is_panel_open:
+		toggle_panel(0)
+	var src := "hydrant" if (intake_hydrant_open and hydrant_supply_flowing) else ("tank" if (intake_tank_open and tank_gal > 0.1) else "none")
+	return {
+		"ok": _has_water_source(),
+		"source": src,
+		"discharge_id": "preconnect_1",
+		"master_psi": master_discharge_psi,
+		"discharge_psi": float(_discharge_psi["preconnect_1"]),
+		"closed_panel": close_panel,
+	}
+
+
+func get_displayed_master_psi() -> float:
+	return _disp_master_psi
+
+
+func get_displayed_intake_psi() -> float:
+	return _disp_intake_psi
+
+
+func step_gauge_springs(dt: float) -> void:
+	## Advances smooth second-order spring-damped gauge needles (zero jumpy needle teleporting).
+	var safe_dt := clampf(dt, 0.0, 0.05)
+	if safe_dt <= 0.0:
+		return
+	var f_in := (intake_psi - _disp_intake_psi) * NEEDLE_SPRING_K - _vel_intake_psi * NEEDLE_SPRING_DAMP
+	_vel_intake_psi += f_in * safe_dt
+	_disp_intake_psi = clampf(_disp_intake_psi + _vel_intake_psi * safe_dt, 0.0, MAX_PUMP_PSI)
+
+	var f_m := (master_discharge_psi - _disp_master_psi) * NEEDLE_SPRING_K - _vel_master_psi * NEEDLE_SPRING_DAMP
+	_vel_master_psi += f_m * safe_dt
+	_disp_master_psi = clampf(_disp_master_psi + _vel_master_psi * safe_dt, 0.0, MAX_PUMP_PSI)
+
+	var f_g := (total_gpm - _disp_flow_gpm) * NEEDLE_SPRING_K - _vel_flow_gpm * NEEDLE_SPRING_DAMP
+	_vel_flow_gpm += f_g * safe_dt
+	_disp_flow_gpm = clampf(_disp_flow_gpm + _vel_flow_gpm * safe_dt, 0.0, MAX_PUMP_GPM)
+
+	if _gauge_intake != null:
+		_gauge_intake.value = _disp_intake_psi
+		_gauge_intake.queue_redraw()
+	if _gauge_master != null:
+		_gauge_master.value = _disp_master_psi
+		_gauge_master.queue_redraw()
+	if _gauge_flow != null:
+		_gauge_flow.value = _disp_flow_gpm
+		_gauge_flow.queue_redraw()
+	if _bar_master_psi != null:
+		_bar_master_psi.value = _disp_master_psi
 
 
 func set_hydrant_supply(flowing: bool, incoming_psi: float = 65.0) -> void:
@@ -451,7 +616,21 @@ func _process(delta: float) -> void:
 		_telemetry_accum = 0.0
 		_push_3d_telemetry()
 
-	if is_panel_open:
+	# Smooth panel fade-in / fade-out glide
+	if _panel_root != null:
+		var goal_a := 1.0 if is_panel_open else 0.0
+		if not is_equal_approx(_panel_alpha, goal_a):
+			var rate := 9.0 if is_panel_open else 7.0
+			_panel_alpha = move_toward(_panel_alpha, goal_a, delta * rate)
+			_panel_root.modulate.a = _panel_alpha
+			if not is_panel_open and _panel_alpha <= 0.01:
+				_panel_root.visible = false
+
+	# Smooth 60 FPS spring-damped gauge needles & pulsing flow-indicator LEDs
+	step_gauge_springs(delta)
+	if is_panel_open or _panel_alpha > 0.01:
+		_led_pulse_t += delta
+		_update_flow_leds()
 		_ui_refresh_accum += delta
 		if _ui_refresh_accum >= 0.05:
 			_ui_refresh_accum = 0.0
@@ -478,6 +657,8 @@ func _input(event: InputEvent) -> void:
 		match ke.keycode:
 			KEY_ESCAPE, KEY_E, KEY_P:
 				toggle_panel(0)
+			KEY_Q, KEY_ENTER, KEY_KP_ENTER:
+				quick_charge_attack(true)
 			KEY_1:
 				set_intake("tank", not intake_tank_open)
 			KEY_2:
@@ -645,25 +826,67 @@ func _build_ui() -> void:
 	close_btn.pressed.connect(func(): toggle_panel(0))
 	hdr_hb.add_child(close_btn)
 
-	# 2. LIVE DIGITAL TELEMETRY GAUGE STRIP (4 Digital Cards)
+	# 1B. PROMINENT 1-CLICK QUICK CHARGE BAR (INSTANT 125 PSI ATTACK + AUTO-SOURCE + SMOOTH CLOSE)
+	var qc_panel := PanelContainer.new()
+	qc_panel.add_theme_stylebox_override("panel", _make_style(
+		Color(0.05, 0.16, 0.10, 0.96),
+		Color(0.26, 0.96, 0.54, 0.80),
+		8, 2, 7
+	))
+	main_vb.add_child(qc_panel)
+
+	var qc_hb := HBoxContainer.new()
+	qc_hb.add_theme_constant_override("separation", 10)
+	qc_panel.add_child(qc_hb)
+
+	_btn_quick_charge = Button.new()
+	_btn_quick_charge.text = "⚡ QUICK CHARGE: 125 PSI ATTACK  [Q / ENTER]"
+	_btn_quick_charge.custom_minimum_size = Vector2(360, 34)
+	_btn_quick_charge.add_theme_font_size_override("font_size", 13)
+	_style_button(_btn_quick_charge, Color(0.09, 0.48, 0.24), Color(0.13, 0.62, 0.32), Color(0.38, 1.0, 0.60))
+	_btn_quick_charge.pressed.connect(func(): quick_charge_attack(true))
+	qc_hb.add_child(_btn_quick_charge)
+
+	_lbl_quick_charge_sub = Label.new()
+	_lbl_quick_charge_sub.text = "Auto-opens Tank-to-Pump + Preconnect #1 @ 125 PSI & closes panel"
+	_lbl_quick_charge_sub.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_lbl_quick_charge_sub.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	_lbl_quick_charge_sub.autowrap_mode = TextServer.AUTOWRAP_WORD
+	_lbl_quick_charge_sub.add_theme_font_size_override("font_size", 11)
+	_lbl_quick_charge_sub.add_theme_color_override("font_color", Color(0.74, 0.96, 0.82))
+	qc_hb.add_child(_lbl_quick_charge_sub)
+
+	# 2. LIVE SPRING-DAMPED ANALOG + DIGITAL TELEMETRY GAUGE STRIP (4 Cards)
 	var gauges_hb := HBoxContainer.new()
 	gauges_hb.add_theme_constant_override("separation", 8)
 	main_vb.add_child(gauges_hb)
 
 	# Card 1: INTAKE PSI
 	var c_in := _make_gauge_card(gauges_hb, "INTAKE PSI")
+	_gauge_intake = _AnalogNeedleGauge.new()
+	_gauge_intake.max_val = 150.0
+	_gauge_intake.accent_color = Color(0.38, 0.84, 1.0)
+	_gauge_intake.warn_frac = 0.72
+	_gauge_intake.danger_frac = 0.90
+	c_in.add_child(_gauge_intake)
 	_lbl_intake_psi = _add_big_readout(c_in, "0 PSI", Color(0.55, 0.82, 0.96))
 	_lbl_intake_sub = _add_sub_readout(c_in, "TANK GRAVITY")
 
 	# Card 2: MASTER DISCHARGE PSI
 	var c_dis := _make_gauge_card(gauges_hb, "MASTER DISCHARGE")
+	_gauge_master = _AnalogNeedleGauge.new()
+	_gauge_master.max_val = MAX_PUMP_PSI
+	_gauge_master.accent_color = Color(0.28, 0.98, 0.56)
+	_gauge_master.warn_frac = 0.68
+	_gauge_master.danger_frac = 0.86
+	c_dis.add_child(_gauge_master)
 	_lbl_master_psi = _add_big_readout(c_dis, "125 PSI", Color(0.28, 0.98, 0.56))
 	_bar_master_psi = ProgressBar.new()
 	_bar_master_psi.min_value = 0.0
 	_bar_master_psi.max_value = MAX_PUMP_PSI
 	_bar_master_psi.value = 125.0
 	_bar_master_psi.show_percentage = false
-	_bar_master_psi.custom_minimum_size = Vector2(0, 8)
+	_bar_master_psi.custom_minimum_size = Vector2(0, 6)
 	c_dis.add_child(_bar_master_psi)
 
 	# Card 3: BOOSTER TANK + 5-LED REAL SIDE PANEL BAR
@@ -681,7 +904,7 @@ func _build_ui() -> void:
 	]
 	for i in range(5):
 		var r := ColorRect.new()
-		r.custom_minimum_size = Vector2(0, 8)
+		r.custom_minimum_size = Vector2(0, 10)
 		r.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 		r.color = led_cols[i]
 		led_hb.add_child(r)
@@ -690,6 +913,12 @@ func _build_ui() -> void:
 
 	# Card 4: LIVE FLOW GPM
 	var c_fl := _make_gauge_card(gauges_hb, "LIVE FLOW")
+	_gauge_flow = _AnalogNeedleGauge.new()
+	_gauge_flow.max_val = MAX_PUMP_GPM
+	_gauge_flow.accent_color = Color(0.36, 0.92, 1.0)
+	_gauge_flow.warn_frac = 0.72
+	_gauge_flow.danger_frac = 0.90
+	c_fl.add_child(_gauge_flow)
 	_lbl_flow_gpm = _add_big_readout(c_fl, "0 GPM", Color(0.45, 0.90, 1.0))
 	_lbl_flow_sub = _add_sub_readout(c_fl, "MAX 1,500 GPM")
 
@@ -739,11 +968,17 @@ func _build_ui() -> void:
 	tk_vb.add_theme_constant_override("separation", 6)
 	tk_card.add_child(tk_vb)
 
+	var tk_hdr := HBoxContainer.new()
+	tk_hdr.add_theme_constant_override("separation", 6)
+	tk_vb.add_child(tk_hdr)
+
 	var tk_title := Label.new()
 	tk_title.text = "[1] TANK-TO-PUMP"
+	tk_title.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	tk_title.add_theme_font_size_override("font_size", 13)
 	tk_title.add_theme_color_override("font_color", Color(0.86, 0.95, 1.0))
-	tk_vb.add_child(tk_title)
+	tk_hdr.add_child(tk_title)
+	_led_intake_tank = _make_flow_led(tk_hdr)
 
 	_lbl_intake_tank_state = Label.new()
 	_lbl_intake_tank_state.text = "500 GAL BOOSTER TANK — GRAVITY FEED"
@@ -770,11 +1005,17 @@ func _build_ui() -> void:
 	hy_vb.add_theme_constant_override("separation", 6)
 	_hydrant_card_panel.add_child(hy_vb)
 
+	var hy_hdr := HBoxContainer.new()
+	hy_hdr.add_theme_constant_override("separation", 6)
+	hy_vb.add_child(hy_hdr)
+
 	var hy_title := Label.new()
-	hy_title.text = "[2] HYDRANT STEAMER INTAKE"
+	hy_title.text = "[2] HYDRANT STEAMER"
+	hy_title.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	hy_title.add_theme_font_size_override("font_size", 13)
 	hy_title.add_theme_color_override("font_color", Color(0.86, 1.0, 0.90))
-	hy_vb.add_child(hy_title)
+	hy_hdr.add_child(hy_title)
+	_led_intake_hydrant = _make_flow_led(hy_hdr)
 
 	_lbl_intake_hydrant_state = Label.new()
 	_lbl_intake_hydrant_state.text = "STANDBY — CONNECT 5\" LDH AT HYDRANT"
@@ -840,6 +1081,8 @@ func _build_ui() -> void:
 		d_lbl.add_theme_color_override("font_color", Color(0.94, 0.96, 0.99))
 		top_hb.add_child(d_lbl)
 
+		var d_led := _make_flow_led(top_hb)
+
 		var psi_lbl := Label.new()
 		psi_lbl.text = "0 PSI"
 		psi_lbl.custom_minimum_size = Vector2(76, 0)
@@ -901,6 +1144,7 @@ func _build_ui() -> void:
 			"b_shut": b_shut,
 			"b_half": b_half,
 			"b_full": b_full,
+			"led": d_led,
 			"color": d_col,
 		}
 
@@ -970,11 +1214,97 @@ func _build_ui() -> void:
 
 	# 6. FOOTER HINT
 	var foot := Label.new()
-	foot.text = "HOTKEYS:  [1-2] Intakes   |   [3-6] Cycle Discharges (0/50/100%)   |   [↑/↓] Throttle ±10 PSI   |   [E / P / ESC] Close"
+	foot.text = "HOTKEYS:  [Q / ENTER] Quick Charge 125 PSI   |   [1-2] Intakes   |   [3-6] Discharges   |   [↑/↓] Throttle   |   [E / P / ESC] Close"
 	foot.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	foot.add_theme_font_size_override("font_size", 11)
 	foot.add_theme_color_override("font_color", Color(0.66, 0.74, 0.84))
 	main_vb.add_child(foot)
+
+
+func _make_flow_led(parent: HBoxContainer) -> Dictionary:
+	var hb := HBoxContainer.new()
+	hb.add_theme_constant_override("separation", 4)
+	hb.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	hb.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	parent.add_child(hb)
+
+	var dot := PanelContainer.new()
+	dot.custom_minimum_size = Vector2(10, 10)
+	dot.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	dot.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	var st := StyleBoxFlat.new()
+	st.bg_color = Color(0.18, 0.22, 0.28)
+	st.border_color = Color(0.35, 0.42, 0.50, 0.65)
+	st.set_border_width_all(1)
+	st.set_corner_radius_all(5)
+	dot.add_theme_stylebox_override("panel", st)
+	hb.add_child(dot)
+
+	var tag := Label.new()
+	tag.text = "OFF"
+	tag.custom_minimum_size = Vector2(30, 0)
+	tag.add_theme_font_size_override("font_size", 9)
+	tag.add_theme_color_override("font_color", Color(0.50, 0.58, 0.66))
+	tag.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	hb.add_child(tag)
+	return {"style": st, "tag": tag}
+
+
+func _set_flow_led(led: Dictionary, col: Color, tag_text: String, pulse_strength: float = 0.0) -> void:
+	if led.is_empty():
+		return
+	var pulse := 1.0
+	if pulse_strength > 0.0:
+		pulse = 1.0 - pulse_strength * 0.5 * (1.0 - sin(_led_pulse_t * 8.0))
+	var st: StyleBoxFlat = led["style"]
+	var tag: Label = led["tag"]
+	st.bg_color = Color(col.r * pulse, col.g * pulse, col.b * pulse, 1.0)
+	st.border_color = col.lightened(0.35) if pulse_strength > 0.0 or col.v > 0.45 else Color(0.34, 0.40, 0.48, 0.60)
+	tag.text = tag_text
+	tag.add_theme_color_override("font_color", col.lightened(0.18) if col.v > 0.45 else Color(0.50, 0.58, 0.66))
+
+
+func _update_flow_leds() -> void:
+	var hydrant_active := intake_hydrant_open and hydrant_supply_flowing
+	var tank_active := intake_tank_open and tank_gal > 0.1
+
+	# Intake 1: Tank-to-Pump LED
+	if _is_refilling_tank:
+		_set_flow_led(_led_intake_tank, Color(0.24, 1.0, 0.56), "FILL", 0.45)
+	elif tank_active and total_gpm > 1.0 and not hydrant_active:
+		_set_flow_led(_led_intake_tank, Color(0.24, 0.86, 1.0), "FLOW", 0.48)
+	elif tank_active:
+		_set_flow_led(_led_intake_tank, Color(0.26, 0.78, 1.0), "OPEN", 0.0)
+	elif intake_tank_open and tank_gal <= 0.1:
+		_set_flow_led(_led_intake_tank, Color(1.0, 0.24, 0.20), "DRY", 0.60)
+	else:
+		_set_flow_led(_led_intake_tank, Color(0.20, 0.24, 0.30), "OFF", 0.0)
+
+	# Intake 2: Hydrant Steamer LED
+	if hydrant_active:
+		_set_flow_led(_led_intake_hydrant, Color(0.20, 1.0, 0.48), "FLOW", 0.48)
+	elif hydrant_supply_flowing:
+		_set_flow_led(_led_intake_hydrant, Color(1.0, 0.74, 0.20), "RDY", 0.40)
+	elif intake_hydrant_open:
+		_set_flow_led(_led_intake_hydrant, Color(0.95, 0.52, 0.16), "DRY", 0.25)
+	else:
+		_set_flow_led(_led_intake_hydrant, Color(0.20, 0.24, 0.30), "OFF", 0.0)
+
+	# 4 Discharge Flow-Indicator LEDs
+	for d_id: String in _discharge_ui.keys():
+		var ui: Dictionary = _discharge_ui[d_id]
+		var led: Dictionary = ui.get("led", {})
+		var lever := float(discharge_levers.get(d_id, 0.0))
+		var psi := float(_discharge_psi.get(d_id, 0.0))
+		var gpm := float(_discharge_gpm.get(d_id, 0.0))
+		if gpm > 1.0 and psi >= 8.0:
+			_set_flow_led(led, Color(0.24, 1.0, 0.72), "FLOW", 0.50)
+		elif lever > 0.02 and psi >= 8.0:
+			_set_flow_led(led, Color(0.26, 0.96, 0.52), "CHRG", 0.0)
+		elif lever > 0.02:
+			_set_flow_led(led, Color(1.0, 0.66, 0.18), "DRY", 0.35)
+		else:
+			_set_flow_led(led, Color(0.20, 0.24, 0.30), "OFF", 0.0)
 
 
 func _make_gauge_card(parent: HBoxContainer, title: String) -> VBoxContainer:
@@ -1026,6 +1356,15 @@ func _refresh_ui() -> void:
 	var has_src := _has_water_source()
 	var hydrant_active := intake_hydrant_open and hydrant_supply_flowing
 
+	# 0. Quick Charge Context Subtitle
+	if _lbl_quick_charge_sub != null:
+		if hydrant_supply_flowing:
+			_lbl_quick_charge_sub.text = "HYDRANT READY: Opens Steamer Intake + Preconnect #1 @ 125 PSI & closes panel"
+			_lbl_quick_charge_sub.add_theme_color_override("font_color", Color(0.46, 1.0, 0.64))
+		else:
+			_lbl_quick_charge_sub.text = "Auto-opens Tank-to-Pump + Preconnect #1 @ 125 PSI & closes panel"
+			_lbl_quick_charge_sub.add_theme_color_override("font_color", Color(0.74, 0.94, 0.82))
+
 	# 1. Top Gauges
 	_lbl_intake_psi.text = "%d PSI" % roundi(intake_psi)
 	if hydrant_active:
@@ -1042,7 +1381,7 @@ func _refresh_ui() -> void:
 		_lbl_intake_sub.text = "NO INTAKE"
 
 	_lbl_master_psi.text = "%d PSI" % roundi(master_discharge_psi)
-	_bar_master_psi.value = master_discharge_psi
+	_bar_master_psi.value = _disp_master_psi
 	if not has_src or master_discharge_psi < 8.0:
 		_lbl_master_psi.add_theme_color_override("font_color", Color(0.98, 0.32, 0.26))
 	elif master_discharge_psi > 170.0:
@@ -1155,4 +1494,5 @@ func _refresh_ui() -> void:
 		var active := absf(throttle_psi - p_val) <= 2.5
 		_style_button(pb, c.lightened(0.12) if active else c.darkened(0.25), c.lightened(0.20), Color.WHITE if active else c.lightened(0.28))
 
+	_update_flow_leds()
 	_syncing_ui = false

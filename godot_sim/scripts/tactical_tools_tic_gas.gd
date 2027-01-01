@@ -32,6 +32,8 @@ const TIC_SHADER_PATH: String = "res://shaders/thermal_tic_overlay.gdshader"
 const MAX_HEAT_SPOTS: int = 8
 const AMBIENT_TEMP_F: float = 68.0
 const MAX_TEMP_F: float = 1420.0
+const VICTIM_LABEL_RANGE_M: float = 24.0
+const VICTIM_SHAPE_RANGE_M: float = 45.0
 const PIP_SAMPLE_RECT := Vector4(0.24, 0.22, 0.52, 0.56)
 const GAS_VALVE_INTERACT_RANGE_M: float = 4.5
 const GAS_ALARM_LEL_THRESHOLD: float = 10.0
@@ -47,6 +49,7 @@ var audio_manager: Node = null
 var crash_physics: Node = null
 var living_npcs: Node = null
 var camera_override: Camera3D = null
+var victim_rescue: Node = null                   # VictimSearchAndRescue
 
 # Live TIC state
 var tic_mode: int = TicMode.OFF
@@ -81,6 +84,7 @@ var _auto_scan_done: bool = false
 var _heat_spots: PackedVector4Array = PackedVector4Array()
 var _custom_heat_sources: Dictionary = {}  # id -> {"pos", "temp_c", "radius_m", "kind", "concealed"}
 var _candidates: Array[Dictionary] = []
+var _victim_marks: Array[Dictionary] = []  # projected body shapes of this frame, drawn by _TicVictimOverlay
 
 # Shaders & UI nodes
 var _tic_shader: Shader = null
@@ -93,6 +97,7 @@ var _root: Control = null
 var _full_root: Control = null
 var _full_rect: ColorRect = null
 var _full_reticle: _TicReticleOverlay = null
+var _full_victims: _TicVictimOverlay = null
 var _full_temp_bar: _NfpaTempBar = null
 var _full_temp_lbl: Label = null
 var _full_hdr_lbl: Label = null
@@ -104,6 +109,7 @@ var _full_concealed_lbl: Label = null
 var _pip_root: PanelContainer = null
 var _pip_screen_rect: ColorRect = null
 var _pip_reticle: _TicReticleOverlay = null
+var _pip_victims: _TicVictimOverlay = null
 var _pip_temp_bar: _NfpaTempBar = null
 var _pip_temp_lbl: Label = null
 var _pip_battery: _BatteryIcon = null
@@ -174,6 +180,72 @@ class _TicReticleOverlay extends Control:
 			draw_line(ctr + Vector2(0.0, -arm), ctr + Vector2(0.0, -gap), c, w, true)
 			draw_line(ctr + Vector2(0.0, gap), ctr + Vector2(0.0, arm), c, w, true)
 		draw_circle(ctr, 2.0 if is_pip else 2.6, col)
+
+
+## Human shapes seen through smoke and drywall, with a small temperature marker when close enough to act on.
+class _TicVictimOverlay extends Control:
+	const GOLD := Color(1.0, 0.80, 0.34)
+	const BODY := Color(1.0, 0.92, 0.66, 0.94)
+	const CORE := Color(1.0, 0.985, 0.92, 0.96)
+	## [joint a, joint b, thickness in metres], joints in VictimSearchAndRescue.JOINTS order
+	const BONES: Array = [[1, 2, 0.30], [3, 4, 0.11], [4, 5, 0.09], [6, 7, 0.11], [7, 8, 0.09], [9, 10, 0.15], [10, 11, 0.11], [12, 13, 0.15], [13, 14, 0.11]]
+	const HEAD_R: float = 0.125
+
+	var is_pip: bool = false
+	var sample_rect: Vector4 = Vector4(0.0, 0.0, 1.0, 1.0)
+	var marks: Array[Dictionary] = []          # {"uv": PackedVector2Array, "per_m": float, "label": String}
+
+	func show_marks(m: Array[Dictionary]) -> void:
+		marks = m
+		visible = not m.is_empty()
+		if visible:
+			queue_redraw()
+
+	func _draw() -> void:
+		if size.x < 10.0 or size.y < 10.0:
+			return
+		for m in marks:
+			var pts := PackedVector2Array()
+			for uv: Vector2 in m["uv"]:
+				pts.append(Vector2((uv.x - sample_rect.x) / sample_rect.z, (uv.y - sample_rect.y) / sample_rect.w) * size)
+			var px: float = float(m["per_m"]) / sample_rect.w * size.y
+			_shape(pts, px * 1.75, Color(GOLD, 0.10))
+			_shape(pts, px * 1.30, Color(GOLD, 0.16))
+			_shape(pts, px, BODY)
+			_shape(pts, px * 0.55, CORE)
+			if str(m["label"]) != "":
+				_marker(pts, px, str(m["label"]))
+
+	func _shape(pts: PackedVector2Array, px: float, col: Color) -> void:
+		for b: Array in BONES:
+			var w := maxf(float(b[2]) * px, 1.5)
+			draw_line(pts[b[0]], pts[b[1]], col, w)
+			draw_circle(pts[b[0]], w * 0.5, col)
+			draw_circle(pts[b[1]], w * 0.5, col)
+		draw_circle(pts[0], maxf(HEAD_R * px, 2.0), col)
+
+	func _marker(pts: PackedVector2Array, px: float, text: String) -> void:
+		var box := Rect2(pts[0], Vector2.ZERO)
+		for p in pts:
+			box = box.expand(p)
+		box = box.grow(HEAD_R * px + 5.0)
+		var arm := 6.0 if is_pip else 10.0
+		for c: Vector2 in [Vector2(0, 0), Vector2(1, 0), Vector2(0, 1), Vector2(1, 1)]:
+			var at := box.position + box.size * c
+			var into := Vector2.ONE - c * 2.0
+			for pass_i in range(2):
+				var col := Color(0.0, 0.0, 0.0, 0.6) if pass_i == 0 else Color(1.0, 0.90, 0.50, 0.9)
+				var w := 3.0 if pass_i == 0 else 1.4
+				draw_line(at, at + Vector2(into.x * arm, 0.0), col, w)
+				draw_line(at, at + Vector2(0.0, into.y * arm), col, w)
+		var font := ThemeDB.fallback_font
+		if font == null:
+			return
+		var fsize := 10 if is_pip else 14
+		var tw := font.get_string_size(text, HORIZONTAL_ALIGNMENT_LEFT, -1, fsize).x
+		var at := Vector2(clampf(box.get_center().x - tw * 0.5, 4.0, maxf(size.x - tw - 4.0, 4.0)), clampf(box.position.y - 5.0, fsize + 2.0, size.y - 4.0))
+		draw_string_outline(font, at, text, HORIZONTAL_ALIGNMENT_LEFT, -1, fsize, 4, Color(0.0, 0.0, 0.0, 0.8))
+		draw_string(font, at, text, HORIZONTAL_ALIGNMENT_LEFT, -1, fsize, Color(1.0, 0.95, 0.72))
 
 
 class _NfpaTempBar extends Control:
@@ -304,6 +376,11 @@ func set_extra_sources(crash_phys: Node = null, npcs: Node = null) -> void:
 	living_npcs = npcs
 
 
+## VictimSearchAndRescue, or anything with get_victim_heat_signatures(). Pass null to disconnect.
+func set_victim_rescue_controller(vctrl: Node) -> void:
+	victim_rescue = vctrl
+
+
 func set_camera_override(cam: Camera3D) -> void:
 	camera_override = cam
 
@@ -337,6 +414,7 @@ func set_tic_mode(mode: int) -> void:
 	if tic_mode == TicMode.OFF:
 		concealed_hotspot_detected = false
 		active_hotspot_count = 0
+		_victim_marks.clear()
 		spot_temp_f = AMBIENT_TEMP_F
 	_sync_tic_visibility()
 	tic_mode_changed.emit(tic_mode)
@@ -375,6 +453,7 @@ func get_tic_telemetry() -> Dictionary:
 		"hotspot_count": active_hotspot_count,
 		"heat_spots": _heat_spots.duplicate(),
 		"battery_pct": battery_pct,
+		"victims_in_view": _victim_marks.size(),
 	}
 
 
@@ -570,10 +649,13 @@ func update_tic_frame(delta: float, cam_arg: Camera3D = null) -> Dictionary:
 	_gather_dispatch_heat_sources()
 	_gather_scene_patient_and_vehicle_sources()
 	_gather_custom_heat_sources()
+	_gather_victim_heat_sources()
+	_victim_marks.clear()
 
 	# Project candidates into screen UV space & prioritize concealed attic hotspots + hottest flames/patients
 	var chosen_concealed: Array[Dictionary] = []
 	var chosen_general: Array[Dictionary] = []
+	var chosen_victims: Array[Dictionary] = []
 	var best_spot_temp_f := AMBIENT_TEMP_F + sin(_clock * 1.3) * 0.4
 	var peak_visible_f := best_spot_temp_f
 	var saw_concealed := false
@@ -634,16 +716,27 @@ func update_tic_frame(delta: float, cam_arg: Camera3D = null) -> Dictionary:
 				"intensity": intensity,
 				"score": score,
 			}
-			if is_concealed:
+			if kind == "victim":
+				chosen_victims.append(item)
+			elif is_concealed:
 				chosen_concealed.append(item)
 			else:
 				chosen_general.append(item)
+
+		_project_victims(cam, cam_xf, vp_size)
 
 	chosen_concealed.sort_custom(func(a: Dictionary, b: Dictionary) -> bool: return float(a["score"]) > float(b["score"]))
 	chosen_general.sort_custom(func(a: Dictionary, b: Dictionary) -> bool: return float(a["score"]) > float(b["score"]))
 
 	# Reserve up to 4 slots for concealed attic fires so room flames never crowd out hidden attic extension!
+	# A victim's torso always gets a slot: nobody is missed because the room around them is burning.
 	var filled := 0
+	for it: Dictionary in chosen_victims:
+		if filled >= 2:
+			break
+		var uv: Vector2 = it["uv"]
+		_heat_spots[filled] = Vector4(uv.x, uv.y, float(it["rad"]), float(it["intensity"]))
+		filled += 1
 	var max_c := mini(chosen_concealed.size(), 4)
 	for i in range(max_c):
 		var it := chosen_concealed[i]
@@ -713,6 +806,9 @@ func _uv_in_active_tic_frame(uv: Vector2) -> bool:
 
 
 func _temp_to_thermal_intensity(temp_c: float, kind: String, concealed: bool) -> float:
+	if kind == "victim" or kind == "victim_head":
+		# The overlay adds the crisp body, so the halo stays in the palette's golden-white band (two overlapping spots add up)
+		return 0.48 if kind == "victim" else 0.42
 	if kind == "patient" or kind == "person":
 		# Warm human body (~37C / 98.6F): unmistakable bright white-hot glow through blinding black smoke!
 		return clampf(0.49 + (temp_c - 34.0) * 0.012, 0.46, 0.56)
@@ -870,6 +966,47 @@ func _gather_scene_patient_and_vehicle_sources() -> void:
 func _gather_custom_heat_sources() -> void:
 	for id: String in _custom_heat_sources:
 		_candidates.append(_custom_heat_sources[id])
+
+
+func _victim_signatures() -> Array:
+	if victim_rescue == null or not is_instance_valid(victim_rescue) or not victim_rescue.has_method("get_victim_heat_signatures"):
+		return []
+	return (victim_rescue.call("get_victim_heat_signatures") as Array).filter(func(s: Dictionary) -> bool:
+		return not bool(s.get("rescued", false)) and not bool(s.get("carried", false)))
+
+
+func _gather_victim_heat_sources() -> void:
+	for s: Dictionary in _victim_signatures():
+		var temp_c := float(s.get("temp_c", 37.0))
+		_candidates.append({"pos": s["pos"], "temp_c": temp_c, "radius_m": 0.55, "kind": "victim", "concealed": false})
+		var joints: PackedVector3Array = s.get("joints", PackedVector3Array())
+		if not joints.is_empty():
+			_candidates.append({"pos": joints[0], "temp_c": temp_c, "radius_m": 0.26, "kind": "victim_head", "concealed": false})
+
+
+func _project_victims(cam: Camera3D, cam_xf: Transform3D, vp_size: Vector2) -> void:
+	## Body outlines for the overlay. A victim seen in the viewfinder within label range counts as located.
+	var inv := cam_xf.affine_inverse()
+	for s: Dictionary in _victim_signatures():
+		var pos: Vector3 = s["pos"]
+		var dist := cam_xf.origin.distance_to(pos)
+		var depth := -(inv * pos).z
+		if dist > VICTIM_SHAPE_RANGE_M or depth < 0.3 or not _uv_in_active_tic_frame(_project_world_to_uv(cam, pos, vp_size)):
+			continue
+		var near := dist <= VICTIM_LABEL_RANGE_M
+		if near and _hud_visible and victim_rescue.has_method("notify_tic_spotted"):
+			victim_rescue.call("notify_tic_spotted", str(s["name"]))
+		var uvs := PackedVector2Array()
+		for j: Vector3 in s.get("joints", PackedVector3Array()):
+			if -(inv * j).z < 0.15:
+				break                                # a limb is beside or behind the lens
+			uvs.append(_project_world_to_uv(cam, j, vp_size))
+		if uvs.size() < 15:
+			continue
+		_victim_marks.append({
+			"uv": uvs, "per_m": 0.5 / (tan(deg_to_rad(cam.fov * 0.5)) * depth),
+			"label": "VICTIM ~%d°F" % floori(float(s["temp_c"]) * 1.8 + 32.0) if near else "",
+		})
 
 
 # =============================================================================
@@ -1335,6 +1472,13 @@ func _build_fullscreen_tic_ui() -> void:
 	_full_concealed_banner.add_child(_full_concealed_lbl)
 
 	# Center precision thermal reticle overlay
+	_full_victims = _TicVictimOverlay.new()
+	_full_victims.is_pip = false
+	_full_victims.set_anchors_preset(Control.PRESET_FULL_RECT)
+	_full_victims.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_full_victims.visible = false
+	_full_root.add_child(_full_victims)
+
 	_full_reticle = _TicReticleOverlay.new()
 	_full_reticle.is_pip = false
 	_full_reticle.set_anchors_preset(Control.PRESET_FULL_RECT)
@@ -1435,6 +1579,14 @@ func _build_pip_tic_ui() -> void:
 	_pip_screen_rect.material = _tic_pip_mat
 	_pip_screen_rect.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	screen_wrap.add_child(_pip_screen_rect)
+
+	_pip_victims = _TicVictimOverlay.new()
+	_pip_victims.is_pip = true
+	_pip_victims.sample_rect = PIP_SAMPLE_RECT
+	_pip_victims.set_anchors_preset(Control.PRESET_FULL_RECT)
+	_pip_victims.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_pip_victims.visible = false
+	screen_wrap.add_child(_pip_victims)
 
 	_pip_reticle = _TicReticleOverlay.new()
 	_pip_reticle.is_pip = true
@@ -1683,6 +1835,8 @@ func _refresh_tic_ui() -> void:
 		if _full_temp_lbl != null:
 			_full_temp_lbl.text = temp_str
 			_full_temp_lbl.add_theme_color_override("font_color", temp_col)
+		if _full_victims != null:
+			_full_victims.show_marks(_victim_marks)
 		if _full_reticle != null:
 			_full_reticle.spot_temp_f = spot_temp_f
 			_full_reticle.concealed = concealed_hotspot_detected
@@ -1700,6 +1854,8 @@ func _refresh_tic_ui() -> void:
 		if _pip_temp_lbl != null:
 			_pip_temp_lbl.text = temp_str
 			_pip_temp_lbl.add_theme_color_override("font_color", temp_col)
+		if _pip_victims != null:
+			_pip_victims.show_marks(_victim_marks)
 		if _pip_reticle != null:
 			_pip_reticle.spot_temp_f = spot_temp_f
 			_pip_reticle.concealed = concealed_hotspot_detected

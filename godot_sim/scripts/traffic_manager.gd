@@ -4,7 +4,7 @@ extends Node3D
 ##   - Closed right-hand lane loops baked along the real OSM centerlines of the FMA 09 arterials. Chavez is NOT
 ##     straight (x drifts from -55 at Laurelhurst Park to -26 at z=+460), so lanes follow the centerline, not chavez_x.
 ##   - Wheels are snapped to the rendered V7 road mesh; WorldData.sample_height() + 0.06 is the fallback.
-##   - Bumper-to-bumper following, intersection yielding, cyclist passing clearance & Engine 9 siren pull-over.
+##   - Bumper-to-bumper following, intersection yielding, cyclist passing clearance & Engine 9 Code 3 pull-over.
 ##   - Emissive head/tail/brake lights per vehicle (shared materials, so they batch).
 ##   - Every vehicle is an AnimatableBody3D on Layer 3 (collision_layer = 4).
 ##   - V10 fleet + crash hooks: VehicleCrashPhysics takes over a vehicle with mark_crashed() & returns it with recover_vehicle().
@@ -17,12 +17,29 @@ const MIN_SPAWN_GAP := 28.0
 const PERCEPTION_STRIDE := 3        # each vehicle re-evaluates its surroundings every 3rd physics tick
 const STANDSTILL_GAP := 2.4
 const COMFORT_BRAKE := 5.0
-const YIELD_RADIUS := 34.0
-const YIELD_PULL_RIGHT := 0.7
+const YIELD_RADIUS := 34.0          # traffic eases off this close to a parked rig with its strobes on
+
+# Code 3: what traffic does for Engine 9 running with strobes or siren
+const YIELD_AHEAD_M := 75.0         # both directions pull right and stop within this distance ahead of the rig
+const YIELD_RELEASE_M := 28.0       # they stay put until the rig is this far past them...
+const YIELD_MERGE_DELAY := 2.5      # ...plus this many seconds
+const YIELD_LATERAL_M := 12.0       # further to the side is another street
+const YIELD_PULL_RIGHT := 2.2       # m, limited by the room each vehicle has to its curb
+const YIELD_DECEL := 3.4            # m/s^2
+const CROSS_HOLD_M := 55.0          # cross traffic waits at its stop line while the rig is this close to the crossing
+const CODE3_IDLE_S := 6.0           # a rig standing still for longer no longer holds traffic up
+const SHADOW_STRIDE := 4            # physics ticks between shadow-range updates
+const JUNCTION_CELL := 32.0
+const SENSE_DIST := 48.0            # drivers react to other vehicles this close
+const NEIGHBOUR_TICKS := 12         # lifetime of a cached neighbour list, physics ticks
+const NEIGHBOUR_DIST := 56.0        # SENSE_DIST plus the most two vehicles can close in that time
+const FAR_SIM_DIST := 260.0         # beyond the cull distance from both camera & rig: whole vehicle ticks at 1/PERCEPTION_STRIDE
+const LANE_PT_SPACING := 4.5        # longest gap between two baked lane points, m
 
 # V11 City-Wide Camera-Bubble Traffic Streaming (zero extra draw calls, zero CPU spikes)
 const STREAM_INTERVAL := 1.25           # seconds between amortized streaming passes
 const STREAM_MAX_PER_PASS := 2          # max vehicles relocated per pass
+const STREAM_SLOT_CHECKS := 36          # max placement tests per pass; an unlucky pass just tries again next time
 const STREAM_RECYCLE_DIST := 340.0      # cars beyond this distance from camera may relocate
 const STREAM_SPECIAL_DIST := 750.0      # buses & cyclists stay on route unless > 750 m away
 const STREAM_LANE_MIN_DIST := 90.0      # never pop a vehicle inside 90 m of camera
@@ -287,6 +304,16 @@ class AIVehicle:
 	var max_right: float = 0.0       # room between the vehicle's right side and the curb
 	var lat: float = 0.0             # current sideways shift (+ = right, toward the curb)
 	var lat_target: float = 0.0
+	var lat_vel: float = 0.0
+	var yield_t: float = 0.0         # >0: pulled over for Engine 9; refreshed while it approaches, then the merge delay
+	var yield_age: float = 0.0
+	var yield_side: float = 0.0      # sideways distance from Engine 9's line, m
+	var yield_near: bool = false     # Engine 9 is right behind in the same direction
+	var merging: bool = false        # easing back into the lane after a yield
+	var soft_brake: bool = false
+	var near_ids: PackedInt32Array = PackedInt32Array()
+	var near_expiry: int = -1        # tick after which near_ids is rebuilt
+	var far: bool = false            # out of sight: simulated in coarser steps
 	var blocked: bool = false
 	var braking: bool = false
 	var brake_hold: float = 0.0
@@ -310,6 +337,17 @@ class AIVehicle:
 	var crashed: bool = false         # true = VehicleCrashPhysics owns the body, lights & cur_speed
 	var shadow_meshes: Array[GeometryInstance3D] = []
 	var shadows_on: bool = true
+	var turn_state: int = -1         # bit 0 = left lamp lit, bit 1 = right
+
+	func clear_maneuver() -> void:
+		lat = 0.0
+		lat_target = 0.0
+		lat_vel = 0.0
+		yield_t = 0.0
+		yield_age = 0.0
+		yield_near = false
+		merging = false
+		soft_brake = false
 
 
 var world_data: WorldData
@@ -340,6 +378,23 @@ var _bike_lanes: Array[Dictionary] = []
 var _stream_accum: float = 0.0
 var _stream_rng := RandomNumberGenerator.new()
 var _stream_relocated_total: int = 0
+var _stream_lanes: Dictionary = {}      # pool instance key -> lanes near the camera & their free-slot arc lengths, per pass
+var _stream_ready: bool = false
+
+var _junctions: PackedVector3Array = PackedVector3Array()    # x, z, half width of the widest street there
+var _junction_grid: Dictionary = {}                           # Vector2i cell -> PackedInt32Array of junction indices
+
+# Engine 9 as traffic sees it, refreshed once per tick
+var _code3: bool = false
+var _e9_alarm: bool = false
+var _e9_moving: bool = false
+var _e9_still_t: float = 999.0
+var _e9_siren_prev: int = 0
+var _e9_driven_prev: bool = false
+var _e9_xz: Vector2 = Vector2.INF
+var _e9_travel: Vector2 = Vector2.UP
+var _curb_box: BoxShape3D
+var _curb_query: PhysicsShapeQueryParameters3D
 
 
 static func corridor_centerline(corridor: String, step: float = 2.5) -> PackedVector2Array:
@@ -385,12 +440,14 @@ func spawn_traffic(wd: WorldData, e9: Engine9Controller, wx: WeatherLightingCont
 	_spawn_extra_lanes(cars, rng)
 	_register_outer_streaming_lanes()
 	_probe = null    # only needed while baking lanes
+	_build_junctions()
 
 	_pos.resize(vehicles.size())
 	_fwd.resize(vehicles.size())
 	for v in vehicles:
 		_place_vehicle(v, 0.0)
 	_refresh_kinematics()
+	_track_engine9(0.0)
 	_apply_lights()
 	_update_vehicle_shadows()
 
@@ -577,6 +634,61 @@ func _lane_already_covered(p_start: Vector2, p_mid: Vector2, p_end: Vector2) -> 
 		if hits >= 2:
 			return true
 	return false
+
+
+func _build_junctions() -> void:
+	## Finds where two different streets' lanes cross, so drivers know where the stop lines are and never park in the box.
+	_junctions.clear()
+	_junction_grid.clear()
+	var cells: Dictionary = {}
+	for li in range(_car_lanes.size()):
+		var path: LanePath = _car_lanes[li]["path"]
+		for i in range(0, path.pts.size(), 2):
+			var p := Vector2(path.pts[i].x, path.pts[i].z)
+			var key := Vector2i((p / 6.0).floor())
+			if not cells.has(key):
+				cells[key] = []
+			var here: Array = cells[key]
+			for e: Array in here:
+				var other: int = e[0]
+				if other != li and absf(path.dirs[i].dot(e[2])) < 0.6:
+					var mid: Vector2 = (p + (e[1] as Vector2)) * 0.5
+					_add_junction(mid, maxf(_car_lanes[li]["road_half_w"], _car_lanes[other]["road_half_w"]))
+			here.append([li, p, path.dirs[i]])
+	if signal_ctrl != null:
+		for q in signal_ctrl._signal_xz:
+			_add_junction(q, ROAD_HALF_WIDTH["primary"])
+	for i in range(_junctions.size()):
+		var key := Vector2i((Vector2(_junctions[i].x, _junctions[i].y) / JUNCTION_CELL).floor())
+		var ids: PackedInt32Array = _junction_grid.get(key, PackedInt32Array())
+		ids.append(i)
+		_junction_grid[key] = ids
+
+
+func _add_junction(p: Vector2, half_w: float) -> void:
+	## Each crossing is seen once per lane pair; the box of everything within 14 m is the junction.
+	for i in range(_junctions.size()):
+		var j := _junctions[i]
+		if Vector2(j.x, j.y).distance_squared_to(p) < 14.0 * 14.0:
+			_junctions[i] = Vector3(lerpf(j.x, p.x, 0.25), lerpf(j.y, p.y, 0.25), maxf(j.z, half_w))
+			return
+	_junctions.append(Vector3(p.x, p.y, half_w))
+
+
+func _junction_near(p: Vector2, radius: float) -> Vector3:
+	## Nearest junction (x, z, half width) within `radius` (<= JUNCTION_CELL), or Vector3.INF.
+	var best := Vector3.INF
+	var best_d2 := radius * radius
+	var c := Vector2i((p / JUNCTION_CELL).floor())
+	for dx in range(-1, 2):
+		for dy in range(-1, 2):
+			var ids: PackedInt32Array = _junction_grid.get(Vector2i(c.x + dx, c.y + dy), PackedInt32Array())
+			for id in ids:
+				var d2 := Vector2(_junctions[id].x, _junctions[id].y).distance_squared_to(p)
+				if d2 < best_d2:
+					best_d2 = d2
+					best = _junctions[id]
+	return best
 
 
 func _bake_loop(center: PackedVector2Array, off: float) -> LanePath:
@@ -920,8 +1032,11 @@ func _apply_lights() -> void:
 		if v.turn_l_mesh != null:
 			var l_lit := blink_on and (v.signal_mode == 1 or v.signal_mode == 3)
 			var r_lit := blink_on and (v.signal_mode == 2 or v.signal_mode == 3)
-			v.turn_l_mesh.material_override = _amber_mats[1 if l_lit else 0]
-			v.turn_r_mesh.material_override = _amber_mats[1 if r_lit else 0]
+			var turn := (1 if l_lit else 0) | (2 if r_lit else 0)
+			if turn != v.turn_state:
+				v.turn_state = turn
+				v.turn_l_mesh.material_override = _amber_mats[1 if l_lit else 0]
+				v.turn_r_mesh.material_override = _amber_mats[1 if r_lit else 0]
 
 
 # --- Driving ----------------------------------------------------------------------------------------------------
@@ -931,15 +1046,23 @@ func _physics_process(delta: float) -> void:
 		return
 	_tick += 1
 	_blink_t += delta
+	_track_engine9(delta)
+	var tick_delta := delta
 	for i in range(vehicles.size()):
 		var v := vehicles[i]
 		if v.crashed:
+			_refresh_vehicle(i)
 			continue
+		delta = tick_delta
 		if (i + _tick) % PERCEPTION_STRIDE == 0:
-			_perceive(i, delta * float(PERCEPTION_STRIDE))
+			_perceive(i, tick_delta * float(PERCEPTION_STRIDE))
+			if v.far:
+				delta = tick_delta * float(PERCEPTION_STRIDE)
+		elif v.far:
+			continue
 		var prev := v.cur_speed
 		var tgt := minf(v.target_spd, v.path.vmax_at(v.s))
-		v.cur_speed = move_toward(v.cur_speed, tgt, (v.accel if tgt > v.cur_speed else 9.0) * delta)
+		v.cur_speed = move_toward(v.cur_speed, tgt, (v.accel if tgt > v.cur_speed else (YIELD_DECEL if v.soft_brake else 9.0)) * delta)
 		var decel := (prev - v.cur_speed) / maxf(delta, 0.0001)
 		if v.blocked or prev > tgt + 1.2 or decel > 1.0:
 			v.brake_hold = 0.25
@@ -947,15 +1070,18 @@ func _physics_process(delta: float) -> void:
 			v.brake_hold = maxf(0.0, v.brake_hold - delta)
 		v.braking = v.brake_hold > 0.0
 		var prev_lat := v.lat
-		# A stationary vehicle cannot slide sideways.
-		v.lat = move_toward(v.lat, v.lat_target, minf(0.9, v.cur_speed * 0.22) * delta)
+		# A vehicle only moves sideways by steering while it rolls, easing into and out of the lane change.
+		var lat_cap := minf(1.05, v.cur_speed * 0.26)
+		v.lat_vel = clampf(move_toward(v.lat_vel, (v.lat_target - v.lat) * 1.8, 1.6 * delta), -lat_cap, lat_cap)
+		v.lat += v.lat_vel * delta
 		if v.cur_speed > 0.02 or v.lat != prev_lat:
 			v.s = v.path.wrap_s(v.s + v.cur_speed * delta)
 			_place_vehicle(v, (v.lat - prev_lat) / maxf(v.cur_speed * delta, 0.02))
-	_refresh_kinematics()
+			_refresh_vehicle(i)
 	_apply_lights()
-	_update_vehicle_shadows()
-	_stream_bubble_around_camera(delta)
+	if _tick % SHADOW_STRIDE == 0:
+		_update_vehicle_shadows()
+	_stream_bubble_around_camera(tick_delta)
 
 
 func _update_vehicle_shadows() -> void:
@@ -969,7 +1095,9 @@ func _update_vehicle_shadows() -> void:
 		if v.body == null or not is_instance_valid(v.body):
 			continue
 		var p := v.body.global_position if v.body.is_inside_tree() else v.body.position
-		var want_sh := Vector2(p.x, p.z).distance_squared_to(focus2) <= max_d2
+		var d2 := Vector2(p.x, p.z).distance_squared_to(focus2)
+		v.far = d2 > FAR_SIM_DIST * FAR_SIM_DIST and Vector2(p.x, p.z).distance_squared_to(_e9_xz) > FAR_SIM_DIST * FAR_SIM_DIST
+		var want_sh := d2 <= max_d2
 		if want_sh != v.shadows_on:
 			v.shadows_on = want_sh
 			var mode := GeometryInstance3D.SHADOW_CASTING_SETTING_ON if want_sh else GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
@@ -1015,13 +1143,22 @@ func _stream_bubble_around_camera(dt: float, focus_override: Vector3 = Vector3.I
 		_stream_accum += dt
 		if _stream_accum < STREAM_INTERVAL:
 			return 0
-		_stream_accum = 0.0
 	if vehicles.is_empty() or _car_lanes.is_empty():
 		return 0
 	var focus := _resolve_stream_focus(focus_override)
 	if not focus.is_finite():
 		return 0
 	var focus2 := Vector2(focus.x, focus.z)
+	# One tick scans the car lanes, the next relocates, so neither costs a visible slice of the frame.
+	if not _stream_ready or focus_override.is_finite():
+		_stream_lanes.clear()
+		_lanes_in_bubble(_car_lanes, focus2)
+		_stream_ready = true
+		if not focus_override.is_finite():
+			return 0
+	_stream_ready = false
+	_stream_accum = 0.0
+	var checks_left := (1 << 30) if focus_override.is_finite() else STREAM_SLOT_CHECKS
 
 	# Gather eligible distant vehicles (non-crashed, non-bus-dwelling; skip buses/cyclists unless > 750 m away).
 	var eligible: Array = []
@@ -1040,7 +1177,7 @@ func _stream_bubble_around_camera(dt: float, focus_override: Vector3 = Vector3.I
 	var nearby_total := get_vehicle_count_near(focus, STREAM_LANE_MAX_DIST)
 	var relocated := 0
 	for item: Array in eligible:
-		if relocated >= STREAM_MAX_PER_PASS:
+		if relocated >= STREAM_MAX_PER_PASS or checks_left <= 0:
 			break
 		var vi: int = item[1]
 		var v := vehicles[vi]
@@ -1062,8 +1199,9 @@ func _stream_bubble_around_camera(dt: float, focus_override: Vector3 = Vector3.I
 				continue
 			var n_slots := slots.size()
 			var start_idx := _stream_rng.randi_range(0, n_slots - 1)
-			var tries := mini(n_slots, 18)
+			var tries := mini(mini(n_slots, 18), checks_left)
 			for k in range(tries):
+				checks_left -= 1
 				var s := slots[(start_idx + k * 3) % n_slots]
 				var p := path.pos_at(s)
 				var p2 := Vector2(p.x, p.z)
@@ -1073,8 +1211,7 @@ func _stream_bubble_around_camera(dt: float, focus_override: Vector3 = Vector3.I
 				v.s = s
 				v.rank = int(lane_info["rank"])
 				v.max_right = maxf(0.0, float(lane_info["road_half_w"]) - float(lane_info["lane_off"]) - v.half_wid - 0.2)
-				v.lat = 0.0
-				v.lat_target = 0.0
+				v.clear_maneuver()
 				v.cur_speed = v.base_speed * 0.72
 				v.target_spd = v.base_speed
 				v.blocked = false
@@ -1105,29 +1242,8 @@ func _stream_bubble_around_camera(dt: float, focus_override: Vector3 = Vector3.I
 func _find_stream_candidate_lanes(pool: Array[Dictionary], focus2: Vector2, v: AIVehicle) -> Array[Dictionary]:
 	var out: Array[Dictionary] = []
 	var max_r2 := STREAM_LANE_MAX_DIST * STREAM_LANE_MAX_DIST
-	for info: Dictionary in pool:
-		var box: Rect2 = info["bbox"]
-		if not box.grow(STREAM_LANE_MAX_DIST + 12.0).has_point(focus2):
-			continue
-		var path: LanePath = info["path"]
-		var preferred := PackedFloat32Array()
-		var fallback := PackedFloat32Array()
-		var passes_bubble := false
-		var n_pts := path.pts.size()
-		var step := 2 if n_pts > 40 else 1
-		for i in range(0, n_pts, step):
-			var d := Vector2(path.pts[i].x, path.pts[i].z).distance_to(focus2)
-			if d >= STREAM_LANE_MIN_DIST and d <= STREAM_LANE_MAX_DIST:
-				passes_bubble = true
-				if d >= STREAM_SPAWN_MIN_DIST and d <= STREAM_SPAWN_MAX_DIST:
-					preferred.append(path.cum[i])
-				elif d >= STREAM_LANE_MIN_DIST + 4.0:
-					fallback.append(path.cum[i])
-		if not passes_bubble:
-			continue
-		var slots := preferred if not preferred.is_empty() else fallback
-		if slots.is_empty():
-			continue
+	for entry: Dictionary in _lanes_in_bubble(pool, focus2):
+		var path: LanePath = entry["lane"]["path"]
 		var nearby := 0
 		for j in range(vehicles.size()):
 			if vehicles[j].path == path and _pos[j].distance_squared_to(focus2) <= max_r2:
@@ -1135,9 +1251,42 @@ func _find_stream_candidate_lanes(pool: Array[Dictionary], focus2: Vector2, v: A
 		var score := (1000.0 if nearby < STREAM_CORRIDOR_LOW_COUNT else 0.0) - float(nearby) * 50.0 + _stream_rng.randf_range(0.0, 12.0)
 		if v.is_bus and path == v.path:
 			score += 80.0   # keep TriMet buses on their signed route when that route passes near the camera
-		out.append({"lane": info, "slots": slots, "nearby": nearby, "score": score})
+		out.append({"lane": entry["lane"], "slots": entry["slots"], "nearby": nearby, "score": score})
 	out.sort_custom(func(a: Dictionary, b: Dictionary) -> bool: return float(a["score"]) > float(b["score"]))
 	return out
+
+
+func _lanes_in_bubble(pool: Array[Dictionary], focus2: Vector2) -> Array:
+	## Lanes of `pool` passing the camera bubble and the arc lengths on them where a vehicle may appear. Cached per pass.
+	var key := 0 if is_same(pool, _car_lanes) else (1 if is_same(pool, _bus_lanes) else 2)
+	if _stream_lanes.has(key):
+		return _stream_lanes[key]
+	var found: Array = []
+	for info: Dictionary in pool:
+		var box: Rect2 = info["bbox"]
+		if not box.grow(STREAM_LANE_MAX_DIST + 12.0).has_point(focus2):
+			continue
+		var path: LanePath = info["path"]
+		var preferred := PackedFloat32Array()
+		var fallback := PackedFloat32Array()
+		var n_pts := path.pts.size()
+		var step := 2 if n_pts > 40 else 1
+		var i := 0
+		while i < n_pts:
+			var at := i
+			var d := Vector2(path.pts[at].x, path.pts[at].z).distance_to(focus2)
+			# Out of range by this much = no point within that distance along the lane can be in range either.
+			var miss := maxf(d - STREAM_LANE_MAX_DIST, STREAM_LANE_MIN_DIST - d)
+			i += maxi(step, int(miss / LANE_PT_SPACING))
+			if d >= STREAM_SPAWN_MIN_DIST and d <= STREAM_SPAWN_MAX_DIST:
+				preferred.append(path.cum[at])
+			elif d >= STREAM_LANE_MIN_DIST + 4.0 and d <= STREAM_LANE_MAX_DIST:
+				fallback.append(path.cum[at])
+		var slots := preferred if not preferred.is_empty() else fallback
+		if not slots.is_empty():
+			found.append({"lane": info, "slots": slots})
+	_stream_lanes[key] = found
+	return found
 
 
 func _is_stream_slot_clear(p2: Vector2, focus2: Vector2, ignore_idx: int) -> bool:
@@ -1164,9 +1313,14 @@ func _is_stream_slot_clear(p2: Vector2, focus2: Vector2, ignore_idx: int) -> boo
 
 func _refresh_kinematics() -> void:
 	for i in range(vehicles.size()):
-		var t := vehicles[i].body.transform
-		_pos[i] = Vector2(t.origin.x, t.origin.z)
-		_fwd[i] = Vector2(-t.basis.z.x, -t.basis.z.z).normalized()
+		_refresh_vehicle(i)
+		vehicles[i].near_expiry = -1      # callers may have moved anything anywhere
+
+
+func _refresh_vehicle(i: int) -> void:
+	var t := vehicles[i].body.transform
+	_pos[i] = Vector2(t.origin.x, t.origin.z)
+	_fwd[i] = Vector2(-t.basis.z.x, -t.basis.z.z).normalized()
 
 
 func _place_vehicle(v: AIVehicle, steer: float) -> void:
@@ -1178,7 +1332,7 @@ func _place_vehicle(v: AIVehicle, steer: float) -> void:
 	# Chord length, not 2 * wb: in a U-turn the axles are closer together than the arc between them.
 	var run := maxf(Vector2(front.x - back.x, front.z - back.z).length(), wb)
 	var pitch := atan2(front.y - back.y, run)
-	var yaw := atan2(-d.x, -d.y) - clampf(steer, -0.12, 0.12)
+	var yaw := atan2(-d.x, -d.y) - clampf(steer, -0.16, 0.16)
 	var origin := Vector3(p.x - d.y * v.lat, (front.y + back.y) * 0.5, p.z + d.x * v.lat)
 	v.body.transform = Transform3D(Basis.from_euler(Vector3(pitch, yaw, 0.0)), origin)
 
@@ -1199,15 +1353,23 @@ func _perceive(i: int, dt: float) -> void:
 	var cross_stop := false
 	v.ghost_time = maxf(0.0, v.ghost_time - dt)
 	var ghost := v.ghost_time > 0.0
+	v.yield_t = maxf(0.0, v.yield_t - dt)
+	# How far this vehicle can shift before it touches one alongside
+	var room_r := INF
+	var room_l := -INF
 
-	for j in range(vehicles.size()):
-		if j == i:
-			continue
+	if _tick >= v.near_expiry:
+		v.near_expiry = _tick + NEIGHBOUR_TICKS
+		v.near_ids.clear()
+		for j in range(_pos.size()):
+			if j != i and p.distance_squared_to(_pos[j]) < NEIGHBOUR_DIST * NEIGHBOUR_DIST:
+				v.near_ids.append(j)
+	for j in v.near_ids:
 		var o := vehicles[j]
 		if o.crashed:
 			continue    # handled by _avoid_wrecks: it may be sideways or off its lane
 		var rel := _pos[j] - p
-		if rel.length_squared() > 48.0 * 48.0:
+		if rel.length_squared() > SENSE_DIST * SENSE_DIST:
 			continue
 		# Same lane loop: exact spacing along the lane, correct on bends and through U-turns.
 		if o.path == v.path:
@@ -1227,6 +1389,12 @@ func _perceive(i: int, dt: float) -> void:
 		var gap := along - v.half_len - ext_fwd
 
 		if absf(hd) > 0.7:
+			if absf(along) < v.half_len + ext_fwd + 2.5:
+				var need := v.half_wid + ext_lat + 0.2
+				if side > 0.0:
+					room_r = minf(room_r, v.lat + side - need)
+				else:
+					room_l = maxf(room_l, v.lat + side + need)
 			if o.is_cyclist and not v.is_cyclist and hd > 0.0 and along > -(v.half_len + ext_fwd) and gap < 26.0:
 				# Give riders passing room by easing left within the lane.
 				var want := side + v.lat - (v.half_wid + ext_lat + 0.12)
@@ -1274,6 +1442,10 @@ func _perceive(i: int, dt: float) -> void:
 		var e9_res := _react_to_engine9(v, p, f, r, limit, shift)
 		limit = e9_res.x
 		shift = e9_res.y
+		var e9_rel := _e9_xz - p
+		var e9_side := e9_rel.dot(r)
+		if e9_side < 0.0 and absf(e9_rel.dot(f)) < v.half_len + 7.0 and absf(f.dot(_e9_travel)) > 0.7:
+			room_l = maxf(room_l, v.lat + e9_side + v.half_wid + 1.29 + 0.3)    # never merge into the rig
 
 	# Official PBOT Live Traffic Signals, STOP Signs & Real TriMet Bus Stop Pull-Ins!
 	var sig_mode := 0
@@ -1282,8 +1454,13 @@ func _perceive(i: int, dt: float) -> void:
 		# 1. Obey Red & Yellow Traffic Signals (stop cleanly behind stop bar!)
 		var sq := signal_ctrl.query_signal_ahead(vp3, f)
 		if bool(sq.get("should_stop", false)):
-			var s_gap := maxf(float(sq.get("dist_m", 10.0)) - v.half_len - 2.4, 0.0)
-			limit = minf(limit, _speed_for_gap(s_gap, 0.0))
+			var s_dist := float(sq.get("dist_m", 10.0))
+			var box := _junction_near(p + f * s_dist, 15.0)
+			var bar_gap := s_dist - v.half_len - (box.z if box.is_finite() else 6.0) - 1.5
+			if _can_stop_in(v, bar_gap):
+				limit = minf(limit, sqrt(2.0 * COMFORT_BRAKE * maxf(bar_gap, 0.0)))
+			elif int(sq.get("state", 2)) != 1:      # already over the bar on yellow: clear the junction
+				limit = minf(limit, _speed_for_gap(maxf(s_dist - v.half_len - 2.4, 0.0), 0.0))
 		# 2. Obey Official PBOT STOP Signs (full 1.6s stop then proceed!)
 		if v.stop_sign_dwell > 0.0:
 			v.stop_sign_dwell = maxf(0.0, v.stop_sign_dwell - dt)
@@ -1295,7 +1472,7 @@ func _perceive(i: int, dt: float) -> void:
 				if sid != v.stop_sign_id:
 					var sg_gap := maxf(float(stq.get("dist_m", 8.0)) - v.half_len - 1.5, 0.0)
 					limit = minf(limit, _speed_for_gap(sg_gap, 0.0))
-					if sg_gap < 1.2 and v.cur_speed < 0.8:
+					if sg_gap < STANDSTILL_GAP + 0.6 and v.cur_speed < 0.8:    # _speed_for_gap() stops that far short
 						v.stop_sign_id = sid
 						v.stop_sign_dwell = 1.6
 		# 3. Authentic TriMet Bus Behavior: signal right -> pull to curb -> 4-way amber hazards for 5s -> signal left & merge!
@@ -1325,6 +1502,24 @@ func _perceive(i: int, dt: float) -> void:
 			elif v.bus_cooldown > 20.5 and v.lat > 0.08:
 				sig_mode = 1   # Left amber turn signal merging back out of TriMet bus stop!
 
+	# Code 3 pull-over, last so that it can only slow the vehicle further.
+	v.soft_brake = false
+	if v.yield_t > 0.0:
+		v.yield_age += dt
+		v.merging = true
+		shift = _yield_shift(v, room_r)
+		var yield_limit := _yield_speed(v, p, shift)
+		v.soft_brake = yield_limit < limit and limit > v.cur_speed - 0.2
+		limit = minf(limit, yield_limit)
+		sig_mode = 2
+	else:
+		v.yield_age = 0.0
+		v.yield_near = false
+		if v.merging:
+			v.merging = v.lat > 0.12
+			if sig_mode == 0:
+				sig_mode = 1
+
 	# Automatic amber turn signals when pulling right for siren or shifting left around cyclists!
 	if sig_mode == 0:
 		if shift > 0.28 and v.lat < shift - 0.05:
@@ -1334,7 +1529,11 @@ func _perceive(i: int, dt: float) -> void:
 	v.signal_mode = sig_mode
 
 	v.target_spd = maxf(limit, 0.0)
+	if shift > 0.0:
+		shift = minf(shift, maxf(room_r, 0.0))
 	v.lat_target = clampf(shift, -0.65, v.max_right)
+	if v.lat_target < v.lat:
+		v.lat_target = maxf(v.lat_target, minf(v.lat, room_l))
 	v.blocked = v.target_spd < 1.5 and v.target_spd < v.base_speed - 1.0
 
 	# Gridlock release: after 8 s nose-to-nose with cross traffic, ignore *stationary* cross traffic briefly.
@@ -1347,69 +1546,194 @@ func _perceive(i: int, dt: float) -> void:
 		v.jam_time = 0.0
 
 
+func _track_engine9(delta: float) -> void:
+	_code3 = false
+	if engine9_ref == null or not is_instance_valid(engine9_ref):
+		return
+	var e9 := engine9_ref
+	var b := e9.global_transform.basis
+	_e9_xz = Vector2(e9.global_position.x, e9.global_position.z)
+	_e9_moving = absf(e9.speed_mps) > 0.6
+	_e9_travel = Vector2(-b.z.x, -b.z.z).normalized() * (signf(e9.speed_mps) if _e9_moving else 1.0)
+	var siren := e9.siren_audio.siren_mode if e9.siren_audio != null else 0
+	_e9_alarm = e9.strobes_on or siren > 0
+	# Starting the siren or climbing into the cab counts as setting off, even before the wheels turn.
+	if _e9_moving or siren != _e9_siren_prev or (e9.is_driven and not _e9_driven_prev):
+		_e9_still_t = 0.0
+	else:
+		_e9_still_t += delta
+	_e9_siren_prev = siren
+	_e9_driven_prev = e9.is_driven
+	_code3 = _e9_alarm and (e9.is_driven or _e9_moving or siren > 0) and _e9_still_t < CODE3_IDLE_S
+
+
+func is_code3_active() -> bool:
+	## True while traffic is clearing a path for Engine 9.
+	return _code3
+
+
 func _react_to_engine9(v: AIVehicle, p: Vector2, f: Vector2, r: Vector2, limit_in: float, shift_in: float) -> Vector2:
-	## Returns (speed limit, sideways shift) after accounting for Engine 9.
+	## Returns (speed limit, sideways shift) after accounting for Engine 9. Also starts or refreshes a Code 3 pull-over.
 	var limit := limit_in
 	var shift := shift_in
 	var e9 := engine9_ref
-	var rel := Vector2(e9.global_position.x, e9.global_position.z) - p
+	var rel := _e9_xz - p
 	var dist := rel.length()
-	if dist > 60.0:
+	if dist > YIELD_AHEAD_M + 20.0:
 		return Vector2(limit, shift)
-	var b := e9.global_transform.basis
-	var ef := Vector2(-b.z.x, -b.z.z).normalized()
 	var e_speed := absf(e9.speed_mps)
-	var moving := e_speed > 0.6
-	var travel := ef * signf(e9.speed_mps) if moving else ef
+	var travel := _e9_travel
 	var hd := f.dot(travel)
 	var sn := sqrt(maxf(0.0, 1.0 - hd * hd))
 	var ext_lat := 4.7 * sn + 1.29 * absf(hd)
 	var ext_fwd := 4.7 * absf(hd) + 1.29 * sn
-	var along := rel.dot(f)
-	var gap := along - v.half_len - ext_fwd
+	var gap := rel.dot(f) - v.half_len - ext_fwd
 
 	# Solid obstacle in our lane, parked or driving. (gap < -0.6 = it is beside us, so keep rolling past it.)
 	if gap > -0.6 and absf(rel.dot(r)) < v.half_wid + ext_lat + 0.35:
-		limit = minf(limit, _speed_for_gap(gap - 0.8, e_speed * maxf(hd, 0.0) if moving else 0.0))
-	# Pulling out across our lane: the engine always goes first.
-	# With the siren going, traffic also holds short of the apron BEFORE the engine starts to roll.
-	var siren_on := e9.siren_audio != null and e9.siren_audio.siren_mode > 0
-	var alarm := e9.strobes_on or siren_on
-	var responding := moving or (e9.is_driven and alarm)
-	if responding and absf(hd) < 0.8:
-		var det := f.cross(travel)
-		if absf(det) > 0.3:
-			var my_gap := rel.cross(travel) / det - v.half_len - 1.29 - 2.0
-			var t_e9 := rel.cross(f) / det
-			var clear_past := rel.cross(travel) / det + v.half_len + 1.29 + 0.5 < 0.0
-			if not clear_past and t_e9 > -(4.7 + v.half_wid + 1.0) and t_e9 - 4.7 < e_speed * 4.0 + 8.0:
-				var can_stop := v.cur_speed * v.cur_speed < 2.0 * 7.5 * maxf(my_gap, 0.0) or (my_gap > -1.2 and v.cur_speed < 1.0)
-				if can_stop:
-					if moving or siren_on:
-						limit = minf(limit, sqrt(2.0 * COMFORT_BRAKE * maxf(my_gap - 0.6, 0.0)))
-				else:
-					# Too late to stop short, or already in front of the bumper: clear out, don't park there.
-					return Vector2(limit, shift)
+		limit = minf(limit, _speed_for_gap(gap - 0.8, e_speed * maxf(hd, 0.0) if _e9_moving else 0.0))
 
-	if alarm and dist < YIELD_RADIUS:
-		if responding:
-			# Pull toward the curb & crawl; hold still while the engine bears down on us.
-			# A vehicle directly in the engine's path keeps rolling instead, so it can never wall the engine in.
-			var closing := moving and (-rel).dot(travel) > -6.0
-			var in_its_path := hd > 0.7 and absf(rel.dot(r)) < v.half_wid + 1.45
-			var pulled_over := v.lat > minf(YIELD_PULL_RIGHT, v.max_right) - 0.15
-			if in_its_path and along < 0.0:
-				limit = minf(limit, v.base_speed * 0.7)
-			elif closing and dist < 18.0 and pulled_over and absf(hd) > 0.7:
-				limit = 0.0
-			else:
-				limit = minf(limit, v.base_speed * 0.35)
-			if shift > -0.01:
-				shift = YIELD_PULL_RIGHT
-		else:
-			# Strobes flashing on the parked rig (its default state): ease off, but don't freeze Chavez forever.
-			limit = minf(limit, v.base_speed * 0.7)
+	if absf(hd) < 0.7:
+		limit = minf(limit, _hold_for_crossing(v, p, f, rel, e_speed))
+	elif _code3:
+		var ahead := -rel.dot(travel)                                  # of Engine 9
+		v.yield_side = absf(rel.dot(Vector2(-travel.y, travel.x)))
+		v.yield_near = hd > 0.0 and ahead > 0.0 and ahead < 35.0
+		var from := -YIELD_RELEASE_M if v.yield_t > 0.0 else 0.0
+		# Mid U-turn there is no right-hand curb to pull over to, so finish the turn first.
+		if ahead > from and ahead < YIELD_AHEAD_M and v.yield_side < YIELD_LATERAL_M and v.path.vmax_at(v.s) > 6.0:
+			v.yield_t = YIELD_MERGE_DELAY
+
+	if _e9_alarm and not _code3 and dist < YIELD_RADIUS:
+		# Strobes flashing on the parked rig (its default state): ease off, but don't freeze Chavez forever.
+		limit = minf(limit, v.base_speed * 0.7)
 	return Vector2(limit, shift)
+
+
+func _hold_for_crossing(v: AIVehicle, p: Vector2, f: Vector2, rel: Vector2, e_speed: float) -> float:
+	## Speed limit for a vehicle whose path crosses Engine 9's. The engine always goes first. At Code 3 traffic waits at
+	## the stop line from CROSS_HOLD_M out; with the siren going it also holds short of the apron before the rig rolls.
+	var siren_on := _e9_siren_prev > 0
+	if not (_code3 or _e9_moving or (engine9_ref.is_driven and siren_on)):
+		return INF
+	var det := f.cross(_e9_travel)
+	if absf(det) < 0.3:
+		return INF
+	var to_line := rel.cross(_e9_travel) / det      # along our heading to Engine 9's line of travel
+	var to_cross := rel.cross(f) / det              # along Engine 9's line to our crossing point
+	if to_line + v.half_len + 1.79 < 0.0 or to_cross < -(5.7 + v.half_wid):
+		return INF     # we have crossed, or the rig has
+	if _code3 and (_e9_moving or siren_on) and to_cross < CROSS_HOLD_M + 4.7:
+		var junction := _junction_near(p + f * to_line, 15.0)
+		if junction.is_finite():
+			var line_gap := (Vector2(junction.x, junction.y) - p).dot(f) - junction.z - 1.8 - v.half_len
+			if _can_stop_in(v, line_gap):
+				return sqrt(2.0 * COMFORT_BRAKE * maxf(line_gap, 0.0))
+	# No marked junction (the apron, a side street), or already past the stop line: stop short of the rig itself.
+	if to_cross - 4.7 < e_speed * 4.0 + 8.0:
+		var near_gap := to_line - v.half_len - 3.29
+		if _can_stop_in(v, near_gap):
+			return sqrt(2.0 * COMFORT_BRAKE * maxf(near_gap - 0.6, 0.0))
+	return INF         # too late to stop short, or already in front of the bumper: clear out, don't park there
+
+
+static func _can_stop_in(v: AIVehicle, gap: float) -> bool:
+	## Full braking, allowing the nose up to 0.9 m over the line.
+	return v.cur_speed * v.cur_speed < 17.0 * maxf(gap + 0.9, 0.0) or (gap > -1.2 and v.cur_speed < 1.0)
+
+
+func _yield_shift(v: AIVehicle, room_r: float) -> float:
+	## Sideways target of a pull-over: toward the curb as far as the road, the traffic alongside & anything parked allow.
+	if v.cur_speed < 0.05 and v.lat > 0.05:
+		return v.lat                      # stopped: stay put
+	var want := minf(minf(YIELD_PULL_RIGHT, v.max_right), maxf(room_r, 0.0))
+	for share: float in [1.0, 0.5]:
+		if want * share <= v.lat + 0.05 or _curb_is_clear(v, want * share):
+			return want * share
+	return maxf(v.lat, 0.0)
+
+
+func _yield_speed(v: AIVehicle, p: Vector2, shift: float) -> float:
+	## Rolls slowly while steering to the curb, then stops. Never stops in a junction, and never right in front of
+	## Engine 9 where there is no room to get out of its way.
+	var box := _junction_near(p, 16.0)
+	if box.is_finite() and Vector2(box.x, box.y).distance_to(p) < box.z + v.half_len + 0.5:
+		return 5.0
+	if v.yield_near and v.yield_side < v.half_wid + 1.35 and shift < 0.7 and v.cur_speed > 0.05:
+		return v.base_speed * 0.5
+	if v.lat > shift - 0.12 or v.yield_age > 9.0:
+		return 0.0
+	return clampf(v.base_speed * 0.4, 2.2, 4.5)
+
+
+func _curb_is_clear(v: AIVehicle, lat: float) -> bool:
+	## False when a parked car, pole, wall or person stands where the vehicle would pull over. AI traffic is handled by
+	## the spacing rules instead.
+	if _curb_box == null:
+		_curb_box = BoxShape3D.new()
+		_curb_query = PhysicsShapeQueryParameters3D.new()
+		_curb_query.shape = _curb_box
+		_curb_query.collision_mask = 2 | VEHICLE_LAYER | 16
+	_curb_box.size = Vector3(v.half_wid * 2.0 + 0.2, 0.9, v.half_len * 2.0 + 6.0)
+	var xf := v.body.transform
+	_curb_query.transform = Transform3D(xf.basis, xf.origin + xf.basis * Vector3(lat - v.lat, 0.95, -3.0))
+	for hit in get_world_3d().direct_space_state.intersect_shape(_curb_query, 8):
+		var col := hit["collider"] as Node
+		if col != null and col != engine9_ref and col.get_parent() != self:
+			return false
+	return true
+
+
+func push_traffic_clear_of(pos: Vector3, radius_m: float) -> int:
+	## Moves every AI vehicle within `radius_m` of `pos` along its own lane to the nearest free spot outside it, clear of
+	## all other traffic, wrecks & Engine 9. Crashed vehicles stay where they are, as does one with nowhere to go.
+	## Returns the number moved. Cheap to call repeatedly: once the area is clear it only measures distances.
+	var center := Vector2(pos.x, pos.z)
+	var moved := 0
+	for i in range(vehicles.size()):
+		var v := vehicles[i]
+		if v.crashed or v.path == null or not is_instance_valid(v.body) or _pos[i].distance_to(center) > radius_m + v.half_len:
+			continue
+		var s := _nearest_free_s(i, center, radius_m + v.half_len + 2.0)
+		if s < 0.0:
+			continue
+		v.s = s
+		v.clear_maneuver()
+		v.cur_speed = v.base_speed * 0.6
+		v.target_spd = v.base_speed
+		v.bus_dwell = 0.0
+		v.stop_sign_dwell = 0.0
+		v.signal_mode = 0
+		_place_vehicle(v, 0.0)
+		_refresh_vehicle(i)
+		moved += 1
+	if moved > 0:
+		for v in vehicles:
+			v.near_expiry = -1
+	return moved
+
+
+func _nearest_free_s(i: int, center: Vector2, keep_out: float) -> float:
+	var v := vehicles[i]
+	for k in range(1, int(v.path.length / 8.0) + 1):
+		for dir: float in [1.0, -1.0]:
+			var s := v.path.wrap_s(v.s + dir * 4.0 * float(k))
+			var p3 := v.path.pos_at(s)
+			var p := Vector2(p3.x, p3.z)
+			if p.distance_to(center) < keep_out or p.distance_to(_e9_xz) < v.half_len + 12.0:
+				continue
+			var free := true
+			for j in range(vehicles.size()):
+				if j != i and _pos[j].distance_to(p) < v.half_len + vehicles[j].half_len + 5.0:
+					free = false
+					break
+			for w in wrecks:
+				if free and is_instance_valid(w.body):
+					var wp := w.body.transform.origin
+					free = Vector2(wp.x, wp.z).distance_to(p) > v.half_len + w.half_len + 5.0
+			if free:
+				return s
+	return -1.0
 
 
 # --- Crashes (driven by VehicleCrashPhysics) --------------------------------------------------------------------
@@ -1453,6 +1777,7 @@ func find_vehicle(body: Object) -> AIVehicle:
 
 func mark_crashed(v: AIVehicle) -> void:
 	v.crashed = true
+	v.yield_t = 0.0
 	v.braking = false
 	v.bus_dwell = 0.0
 	v.signal_mode = 3
@@ -1483,8 +1808,8 @@ func recover_vehicle(v: AIVehicle, avoid: Vector3 = Vector3.INF) -> void:
 			best_score = score
 			best_s = s
 	v.s = best_s
-	v.lat = 0.0
-	v.lat_target = 0.0
+	v.clear_maneuver()
+	v.turn_state = -1
 	v.cur_speed = v.base_speed * 0.5
 	v.target_spd = v.base_speed
 	v.signal_mode = 0

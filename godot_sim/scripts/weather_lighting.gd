@@ -88,6 +88,39 @@ var follow_camera_node: Node3D = null
 var _pool_tick: float = 0.0
 var _wind_offset: Vector2 = Vector2.ZERO
 
+# V13-A5 Epsilon state guard for apply_all() + zero-allocation streetlight pool scratch buffers
+var _has_applied_once: bool = false
+var _applied_tod: float = -999.0
+var _applied_doy: int = -1
+var _applied_weather: int = -1
+var _applied_live_mode: bool = false
+var _applied_cloud_cover: float = -1.0
+var _applied_rain_intensity: float = -1.0
+var _applied_wind_speed: float = -1.0
+var _applied_wind_dir: float = -999.0
+var _applied_visibility_m: float = -1.0
+var _applied_moon_phase: float = -999.0
+var _applied_road_wetness: float = -1.0
+var _applied_wet_mat_count: int = -1
+var _applied_wet_sh_count: int = -1
+var _applied_int_light_count: int = -1
+var _applied_ssr_enabled: bool = false
+var _applied_vf_enabled: bool = false
+var _applied_fog_density: float = -1.0
+var apply_all_run_count: int = 0
+var apply_all_skip_count: int = 0
+
+var _pool_top_d2: PackedFloat32Array = PackedFloat32Array()
+var _pool_top_idx: PackedInt32Array = PackedInt32Array()
+var _last_pool_cam_pos: Vector3 = Vector3(1e9, 0.0, 1e9)
+var _last_pool_energy: float = -1.0
+var _pool_was_zero: bool = false
+
+const _P_WETNESS: StringName = &"wetness"
+const _P_WIND_OFFSET: StringName = &"wind_offset"
+const _M_WET_KIND: StringName = &"wet_kind"
+const _M_DRY_ALBEDO: StringName = &"dry_albedo"
+
 
 func _ready() -> void:
 	_build_sky_and_environment()
@@ -166,6 +199,7 @@ func _build_sky_and_environment() -> void:
 	env.volumetric_fog_gi_inject = 0.45
 	env.volumetric_fog_anisotropy = 0.55
 	env.volumetric_fog_length = 120.0
+	env.volumetric_fog_detail_spread = 2.0
 
 	world_env.environment = env
 	add_child(world_env)
@@ -179,7 +213,9 @@ func _build_sun_and_moon() -> void:
 	sun_light.shadow_normal_bias = 1.05
 	sun_light.directional_shadow_mode = DirectionalLight3D.SHADOW_ORTHOGONAL if OS.has_feature("web") else DirectionalLight3D.SHADOW_PARALLEL_2_SPLITS
 	sun_light.directional_shadow_max_distance = 55.0 if OS.has_feature("web") else 135.0
-	sun_light.directional_shadow_split_1 = 0.24
+	sun_light.directional_shadow_split_1 = 0.08
+	sun_light.directional_shadow_split_2 = 0.24
+	sun_light.directional_shadow_split_3 = 0.55
 	sun_light.directional_shadow_blend_splits = true
 	sun_light.light_angular_distance = 0.65
 	sun_light.sky_mode = DirectionalLight3D.SKY_MODE_LIGHT_AND_SKY
@@ -248,6 +284,8 @@ func _build_streetlight_pool() -> void:
 		sl.shadow_enabled = false
 		add_child(sl)
 		pooled_streetlights.append(sl)
+	_pool_top_d2.resize(pooled_streetlights.size())
+	_pool_top_idx.resize(pooled_streetlights.size())
 
 
 func set_pbot_streetlights(coords: Array) -> void:
@@ -695,7 +733,7 @@ func _process(delta: float) -> void:
 			var drift_speed := 0.0028 + wind_speed_mph * 0.00055
 			_wind_offset += wind_vec * drift_speed * 0.45
 			_wind_offset = Vector2(fmod(_wind_offset.x, 1024.0), fmod(_wind_offset.y, 1024.0))
-			sky_mat.set_shader_parameter("wind_offset", _wind_offset)
+			sky_mat.set_shader_parameter(_P_WIND_OFFSET, _wind_offset)
 		if follow_camera_node and not pbot_light_positions.is_empty():
 			_update_streetlight_pool(follow_camera_node.global_position)
 
@@ -708,28 +746,56 @@ func _process(delta: float) -> void:
 
 
 func _update_streetlight_pool(cam_pos: Vector3) -> void:
-	# Smooth pop-free dusk/storm energy ramp + soft outer distance fade
+	# Smooth pop-free dusk/storm energy ramp + soft outer distance fade (zero per-tick array allocations!)
 	var dusk_w := smoothstep(0.02, 0.85, night_factor)
 	var rain_w := smoothstep(0.10, 0.75, rain_intensity)
 	var energy := dusk_w * 14.0 + rain_w * 3.5
+	var pool_n := pooled_streetlights.size()
 	if energy < 0.02:
-		for sl in pooled_streetlights:
-			sl.light_energy = 0.0
+		if not _pool_was_zero:
+			for i in range(pool_n):
+				pooled_streetlights[i].light_energy = 0.0
+			_pool_was_zero = true
+			_last_pool_energy = 0.0
 		return
-	# Find nearest 10 official PBOT streetlights to active camera!
-	var cands: Array = []
-	for p in pbot_light_positions:
+	var moved_dx := cam_pos.x - _last_pool_cam_pos.x
+	var moved_dz := cam_pos.z - _last_pool_cam_pos.z
+	if not _pool_was_zero and (moved_dx * moved_dx + moved_dz * moved_dz) < 4.0 and absf(energy - _last_pool_energy) < 0.05:
+		return
+	_pool_was_zero = false
+	_last_pool_cam_pos = cam_pos
+	_last_pool_energy = energy
+
+	if _pool_top_d2.size() != pool_n:
+		_pool_top_d2.resize(pool_n)
+		_pool_top_idx.resize(pool_n)
+	var found := 0
+	var max_d2 := 22500.0  # within 150m
+	var light_n := pbot_light_positions.size()
+	for idx in range(light_n):
+		var p: Array = pbot_light_positions[idx]
 		var dx: float = float(p[0]) - cam_pos.x
 		var dz: float = float(p[2]) - cam_pos.z
 		var d2 := dx * dx + dz * dz
-		if d2 < 22500.0:  # within 150m
-			cands.append([d2, p])
-	cands.sort_custom(func(a, b): return a[0] < b[0])
-	for i in range(pooled_streetlights.size()):
+		if d2 >= max_d2:
+			continue
+		if found == pool_n and d2 >= _pool_top_d2[pool_n - 1]:
+			continue
+		var ins := found if found < pool_n else (pool_n - 1)
+		if found < pool_n:
+			found += 1
+		while ins > 0 and d2 < _pool_top_d2[ins - 1]:
+			_pool_top_d2[ins] = _pool_top_d2[ins - 1]
+			_pool_top_idx[ins] = _pool_top_idx[ins - 1]
+			ins -= 1
+		_pool_top_d2[ins] = d2
+		_pool_top_idx[ins] = idx
+
+	for i in range(pool_n):
 		var sl := pooled_streetlights[i]
-		if i < cands.size():
-			var d2: float = float(cands[i][0])
-			var p: Array = cands[i][1]
+		if i < found:
+			var d2: float = _pool_top_d2[i]
+			var p: Array = pbot_light_positions[_pool_top_idx[i]]
 			var dist_fade := 1.0 - smoothstep(115.0, 150.0, sqrt(d2))
 			sl.global_position = Vector3(float(p[0]), float(p[1]) + 8.15, float(p[2]))
 			sl.light_energy = energy * dist_fade
@@ -737,9 +803,44 @@ func _update_streetlight_pool(cam_pos: Vector3) -> void:
 			sl.light_energy = 0.0
 
 
-func apply_all() -> void:
+func apply_all(force: bool = false) -> void:
 	if sun_light == null or env == null:
 		return
+
+	# V13-A5 Epsilon state guard: skip redundant sky-rebake + shader/material sweeps when nothing changed meaningfully!
+	if not force and _has_applied_once:
+		var tod_delta := absf(time_of_day - _applied_tod)
+		if tod_delta > 12.0:
+			tod_delta = 24.0 - tod_delta
+		var env_drifted := (
+			env.ssr_enabled != _applied_ssr_enabled
+			or env.volumetric_fog_enabled != _applied_vf_enabled
+			or absf(env.fog_density - _applied_fog_density) > 0.00001
+		)
+		var unchanged := (
+			tod_delta < 0.002
+			and day_of_year == _applied_doy
+			and int(weather) == _applied_weather
+			and live_mode == _applied_live_mode
+			and absf(cloud_cover - _applied_cloud_cover) < 0.002
+			and absf(rain_intensity - _applied_rain_intensity) < 0.002
+			and absf(wind_speed_mph - _applied_wind_speed) < 0.05
+			and absf(wind_dir_deg - _applied_wind_dir) < 0.5
+			and absf(visibility_m - _applied_visibility_m) < 5.0
+			and absf(moon_phase - _applied_moon_phase) < 0.002
+			and wet_road_materials.size() == _applied_wet_mat_count
+			and wet_terrain_shaders.size() == _applied_wet_sh_count
+			and interior_lights.size() == _applied_int_light_count
+			and not env_drifted
+		)
+		if unchanged:
+			apply_all_skip_count += 1
+			return
+
+	apply_all_run_count += 1
+	var prev_road_wetness := _applied_road_wetness
+	var prev_wet_mat_count := _applied_wet_mat_count
+	var prev_wet_sh_count := _applied_wet_sh_count
 
 	# 1. True Astronomical Portland Sun Vector & Orientation
 	var sun_dir := _compute_portland_sun_dir()
@@ -771,14 +872,15 @@ func apply_all() -> void:
 		var moon_dir := moon_light.global_basis.z if moon_light.is_inside_tree() else Vector3(-0.42, 0.67, 0.61)
 		sky_mat.set_shader_parameter("cloud_cover", cloud_cover)
 		sky_mat.set_shader_parameter("rain_intensity", rain_f)
-		sky_mat.set_shader_parameter("wind_offset", _wind_offset)
+		sky_mat.set_shader_parameter(_P_WIND_OFFSET, _wind_offset)
 		sky_mat.set_shader_parameter("fog_haze", fog_f)
 		sky_mat.set_shader_parameter("sun_dir_fallback", sun_dir)
 		sky_mat.set_shader_parameter("moon_dir", moon_dir.normalized())
 		sky_mat.set_shader_parameter("moon_phase", get_moon_phase())
 		sky_mat.set_shader_parameter("sky_energy", lerpf(1.08, 0.82, rain_f * 0.45))
 
-	# 4. Crisp Sun & Moon Lighting + Adaptive Penumbra Shadows
+	# 4. Crisp Sun & Moon Lighting + V13-A5 Tight Daylight Shadow Cascade Budget
+	var _web_compat := OS.has_feature("web")
 	var clear_sun_col := Color(1.0, 0.96, 0.90).lerp(Color(1.0, 0.50, 0.22), sunset * 0.88)
 	var sun_col := clear_sun_col.lerp(Color(0.84, 0.88, 0.94), overcast_f * 0.45 * (1.0 - sunset * 0.5))
 	sun_light.light_color = sun_col
@@ -790,11 +892,17 @@ func apply_all() -> void:
 	sun_light.light_energy = maxf(0.0, raw_sun_energy) if elev_deg > -1.5 else 0.0
 	sun_light.light_angular_distance = lerpf(0.65, 3.20, clampf(overcast_f * 0.85 + fog_f * 0.45, 0.0, 1.0))
 	sun_light.shadow_enabled = (sun_light.light_energy > 0.14 and elev_deg > 2.0)
+	if not _web_compat and night_factor < 0.5:
+		sun_light.directional_shadow_mode = DirectionalLight3D.SHADOW_PARALLEL_2_SPLITS
+		sun_light.directional_shadow_max_distance = 135.0
+		sun_light.directional_shadow_split_1 = 0.08
+		sun_light.directional_shadow_split_2 = 0.24
+		sun_light.directional_shadow_split_3 = 0.55
+		sun_light.directional_shadow_blend_splits = true
 
 	_base_moon_energy = night_factor * (0.58 - overcast_f * 0.18)
 
-	# 5. Filmic Exposure, Grounded Contrast & Cinematic Night Bloom
-	var _web_compat := OS.has_feature("web")
+	# 5. Filmic Exposure, Grounded Contrast & Cinematic Night Bloom (Metal 4.0 Fill Budget!)
 	var night_rain_fill_opt := (night_factor > 0.65 and rain_intensity > 0.35)
 	env.ssao_enabled = (not _web_compat) and (not night_rain_fill_opt)
 	env.ssil_enabled = false
@@ -807,7 +915,7 @@ func apply_all() -> void:
 	env.glow_intensity = lerpf(0.35, 0.62, night_factor)
 	env.glow_bloom = lerpf(0.07, 0.14, night_factor) + fog_f * 0.08
 
-	# 6. Atmospheric & Volumetric Fog (off in default daylight for M2 FPS; smooth ramp in rain/fog/night/sunset!)
+	# 6. Atmospheric & Volumetric Fog (off in default daylight for M2 FPS; crisp Metal 4.0 budget in night rain!)
 	var fog_col := Color(0.66, 0.79, 0.94).lerp(Color(0.94, 0.50, 0.28), sunset * 0.78).lerp(Color(0.05, 0.08, 0.16), night_factor)
 	if overcast_f > 0.25 or fog_f > 0.25:
 		var gray_fog := Color(0.47, 0.51, 0.56).lerp(Color(0.28, 0.33, 0.42), rain_f * 0.70)
@@ -830,6 +938,16 @@ func apply_all() -> void:
 	elif sunset > 0.22 and not is_raining:
 		vf_alb = vf_alb.lerp(Color(1.0, 0.72, 0.42), sunset * 0.82)
 	env.volumetric_fog_albedo = vf_alb
+	if night_rain_fill_opt:
+		env.ssr_max_steps = 22
+		env.ssr_depth_tolerance = 0.25
+		env.volumetric_fog_detail_spread = 1.6
+		env.volumetric_fog_length = 96.0
+	else:
+		env.ssr_max_steps = 28
+		env.ssr_depth_tolerance = 0.25
+		env.volumetric_fog_detail_spread = 2.0
+		env.volumetric_fog_length = 120.0
 
 	# Apply base lighting + active sheet-lightning flash overlay (zero extra lights!)
 	_apply_lightning_lighting()
@@ -846,28 +964,61 @@ func apply_all() -> void:
 	# Enable Screen-Space Reflections when roads are wet/rainy (Forward+ desktop only; WebGL2 uses dielectric Fresnel puddles!)
 	env.ssr_enabled = (not _web_compat) and (road_wetness > 0.45 or is_raining or fog_f > 0.45)
 
-	# 8. Wet PNW Asphalt & Concrete Apron Dielectric Reflections (METALLIC = 0.0 so water mirrors sky/neon!)
-	for mat in wet_road_materials:
-		if mat != null:
-			var kind := str(mat.get_meta("wet_kind", "asphalt"))
-			var dry_col: Color = mat.get_meta("dry_albedo", Color.WHITE)
-			mat.metallic = 0.0
-			if kind == "concrete":
-				mat.roughness = lerpf(0.84, 0.22, road_wetness)
-				mat.metallic_specular = lerpf(0.32, 0.82, road_wetness)
-				var dark_k := lerpf(1.0, 0.62, road_wetness)
-				mat.albedo_color = Color(dry_col.r * dark_k, dry_col.g * dark_k, dry_col.b * dark_k, dry_col.a)
-			else:
-				mat.roughness = lerpf(0.78, 0.09, road_wetness)
-				mat.metallic_specular = lerpf(0.36, 0.94, road_wetness)
-				var dark_a := lerpf(1.0, 0.56, road_wetness)
-				mat.albedo_color = Color(dry_col.r * dark_a, dry_col.g * dark_a, dry_col.b * dark_a, dry_col.a)
-	for sh_m in wet_terrain_shaders:
-		if sh_m != null:
-			sh_m.set_shader_parameter("wetness", road_wetness)
+	# 8. Wet PNW Asphalt & Concrete Apron Dielectric Reflections (METALLIC = 0.0; only sweep when wetness or list changes!)
+	var wetness_changed := (
+		force
+		or not _has_applied_once
+		or absf(road_wetness - prev_road_wetness) > 0.002
+		or wet_road_materials.size() != prev_wet_mat_count
+		or wet_terrain_shaders.size() != prev_wet_sh_count
+	)
+	if wetness_changed:
+		var conc_rgh := lerpf(0.84, 0.22, road_wetness)
+		var conc_spec := lerpf(0.32, 0.82, road_wetness)
+		var dark_k := lerpf(1.0, 0.62, road_wetness)
+		var asph_rgh := lerpf(0.78, 0.09, road_wetness)
+		var asph_spec := lerpf(0.36, 0.94, road_wetness)
+		var dark_a := lerpf(1.0, 0.56, road_wetness)
+		for mat in wet_road_materials:
+			if mat != null:
+				var kind := str(mat.get_meta(_M_WET_KIND, "asphalt"))
+				var dry_col: Color = mat.get_meta(_M_DRY_ALBEDO, Color.WHITE)
+				mat.metallic = 0.0
+				if kind == "concrete":
+					mat.roughness = conc_rgh
+					mat.metallic_specular = conc_spec
+					mat.albedo_color = Color(dry_col.r * dark_k, dry_col.g * dark_k, dry_col.b * dark_k, dry_col.a)
+				else:
+					mat.roughness = asph_rgh
+					mat.metallic_specular = asph_spec
+					mat.albedo_color = Color(dry_col.r * dark_a, dry_col.g * dark_a, dry_col.b * dark_a, dry_col.a)
+		for sh_m in wet_terrain_shaders:
+			if sh_m != null:
+				sh_m.set_shader_parameter(_P_WETNESS, road_wetness)
 
+	var int_energy := lerpf(3.0, 9.8, maxf(night_factor, rain_f * 0.55))
 	for il in interior_lights:
 		if is_instance_valid(il):
-			il.light_energy = lerpf(3.0, 9.8, maxf(night_factor, rain_f * 0.55))
+			il.light_energy = int_energy
 	if follow_camera_node:
 		_update_streetlight_pool(follow_camera_node.global_position)
+
+	# Snapshot applied state for epsilon guard
+	_has_applied_once = true
+	_applied_tod = time_of_day
+	_applied_doy = day_of_year
+	_applied_weather = int(weather)
+	_applied_live_mode = live_mode
+	_applied_cloud_cover = cloud_cover
+	_applied_rain_intensity = rain_intensity
+	_applied_wind_speed = wind_speed_mph
+	_applied_wind_dir = wind_dir_deg
+	_applied_visibility_m = visibility_m
+	_applied_moon_phase = moon_phase
+	_applied_road_wetness = road_wetness
+	_applied_wet_mat_count = wet_road_materials.size()
+	_applied_wet_sh_count = wet_terrain_shaders.size()
+	_applied_int_light_count = interior_lights.size()
+	_applied_ssr_enabled = env.ssr_enabled
+	_applied_vf_enabled = env.volumetric_fog_enabled
+	_applied_fog_density = env.fog_density

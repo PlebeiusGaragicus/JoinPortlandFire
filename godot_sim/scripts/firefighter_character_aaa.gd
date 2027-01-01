@@ -34,6 +34,7 @@ const PROBE_HEEL := Vector3(0, 0, 0.075)
 const STAND_REACH := 0.36
 const STRIDE_REACH := 0.54
 const MAX_SOLE_TILT := 0.56
+const MAX_SPINE_BANK := 0.122                         ## 7 degrees
 
 ## Rest joints (parent, position in character space) - only used to build the fallback mannequin.
 const REST := {
@@ -69,25 +70,31 @@ const HOLDS := {
 }
 
 ## Action clips. Each key: [time, right grip, dir, gr, gl, torso deg, pelvis drop, lunge, ease]. "apex" fires tool_hit_apex.
-## ease: 0 smooth in/out, 1 accelerate into the key (strikes), 2 decelerate into it.
+## ease: 0 smooth in/out, 1 accelerate into the key (strikes), 2 decelerate into it, 3 constant speed (carries a strike on).
+## Every swing coils, strikes, drives past the contact point and rebounds before it returns to the hold.
 const ACTIONS := {
-	"pike_pole": {"length": 1.50, "apex": 0.70, "keys": [
-		[0.30, Vector3(0.12, -0.02, -0.31), Vector3(-0.02, 1.0, -0.10), 0.26, 0.42, Vector3(3, -6, 0), 0.06, 0.00, 0],
-		[0.52, Vector3(0.11, 0.24, -0.29), Vector3(-0.01, 1.0, -0.06), 0.26, 0.41, Vector3(9, 2, 0), -0.03, -0.03, 1],
-		[0.68, Vector3(0.11, 0.22, -0.28), Vector3(-0.01, 1.0, -0.03), 0.26, 0.41, Vector3(8, 2, 0), -0.02, -0.02, 0],
-		[0.90, Vector3(0.13, -0.24, -0.27), Vector3(0.00, 1.0, -0.14), 0.26, 0.42, Vector3(-20, -8, 0), 0.17, 0.05, 1],
-		[1.04, Vector3(0.13, -0.19, -0.28), Vector3(-0.03, 1.0, -0.14), 0.26, 0.42, Vector3(-16, -6, 0), 0.14, 0.04, 0]]},
-	"fire_axe": {"length": 1.02, "apex": 0.52, "keys": [
-		[0.32, Vector3(0.27, 0.21, -0.10), Vector3(0.34, 0.66, 0.66), 0.56, 0.13, Vector3(6, -36, -5), 0.02, 0.05, 2],
-		[0.45, Vector3(0.20, 0.26, -0.39), Vector3(0.14, 0.86, -0.48), 0.42, 0.13, Vector3(-4, -4, 0), 0.05, -0.05, 1],
-		[0.53, Vector3(0.05, -0.02, -0.46), Vector3(-0.18, -0.02, -0.98), 0.33, 0.12, Vector3(-19, 20, 5), 0.11, -0.11, 1],
-		[0.66, Vector3(-0.05, -0.26, -0.36), Vector3(-0.38, -0.62, -0.68), 0.31, 0.12, Vector3(-27, 30, 7), 0.15, -0.12, 2]]},
-	"halligan": {"length": 1.30, "apex": 0.45, "keys": [
-		[0.28, Vector3(0.25, -0.08, -0.02), Vector3(-0.24, 0.08, -0.97), 0.18, 0.56, Vector3(-2, -30, 0), 0.06, 0.08, 2],
-		[0.45, Vector3(0.15, -0.05, -0.29), Vector3(-0.14, 0.05, -0.99), 0.18, 0.50, Vector3(-16, 12, 0), 0.11, -0.17, 1],
-		[0.60, Vector3(0.15, -0.05, -0.28), Vector3(-0.16, 0.05, -0.99), 0.18, 0.50, Vector3(-15, 10, 0), 0.11, -0.16, 0],
-		[0.84, Vector3(0.28, 0.04, -0.20), Vector3(-0.52, -0.20, -0.83), 0.18, 0.52, Vector3(-9, -20, -7), 0.13, -0.10, 1],
-		[0.98, Vector3(0.28, 0.03, -0.20), Vector3(-0.50, -0.18, -0.84), 0.18, 0.52, Vector3(-9, -18, -6), 0.12, -0.09, 0]]},
+	"pike_pole": {"length": 1.36, "apex": 0.56, "keys": [
+		[0.27, Vector3(0.12, -0.06, -0.31), Vector3(-0.02, 1.0, -0.11), 0.26, 0.42, Vector3(0, -7, 0), 0.09, 0.01, 2],
+		[0.43, Vector3(0.11, 0.24, -0.29), Vector3(-0.01, 1.0, -0.06), 0.26, 0.41, Vector3(9, 2, 0), -0.03, -0.03, 1],
+		[0.55, Vector3(0.11, 0.22, -0.28), Vector3(-0.01, 1.0, -0.03), 0.26, 0.41, Vector3(8, 2, 0), -0.02, -0.02, 0],
+		[0.72, Vector3(0.13, -0.22, -0.27), Vector3(0.00, 1.0, -0.13), 0.26, 0.42, Vector3(-19, -8, 0), 0.16, 0.05, 1],
+		[0.80, Vector3(0.13, -0.27, -0.27), Vector3(0.01, 1.0, -0.15), 0.26, 0.42, Vector3(-23, -9, 0), 0.19, 0.06, 2],
+		[0.95, Vector3(0.13, -0.19, -0.28), Vector3(-0.03, 1.0, -0.14), 0.26, 0.42, Vector3(-15, -6, 0), 0.13, 0.04, 0]]},
+	"fire_axe": {"length": 1.00, "apex": 0.50, "keys": [
+		[0.28, Vector3(0.27, 0.21, -0.10), Vector3(0.34, 0.66, 0.66), 0.56, 0.13, Vector3(6, -36, -5), 0.02, 0.05, 2],
+		[0.35, Vector3(0.27, 0.22, -0.09), Vector3(0.36, 0.60, 0.72), 0.56, 0.13, Vector3(8, -40, -6), 0.00, 0.06, 0],
+		[0.44, Vector3(0.20, 0.26, -0.39), Vector3(0.14, 0.86, -0.48), 0.42, 0.13, Vector3(-4, -4, 0), 0.05, -0.05, 1],
+		[0.50, Vector3(0.05, -0.02, -0.46), Vector3(-0.18, -0.02, -0.98), 0.33, 0.12, Vector3(-19, 20, 5), 0.11, -0.11, 3],
+		[0.60, Vector3(-0.06, -0.28, -0.35), Vector3(-0.40, -0.66, -0.64), 0.31, 0.12, Vector3(-29, 32, 7), 0.16, -0.13, 2],
+		[0.71, Vector3(-0.03, -0.22, -0.37), Vector3(-0.35, -0.54, -0.76), 0.31, 0.12, Vector3(-24, 27, 6), 0.13, -0.11, 0]]},
+	"halligan": {"length": 1.20, "apex": 0.40, "keys": [
+		[0.25, Vector3(0.25, -0.08, 0.00), Vector3(-0.24, 0.08, -0.97), 0.18, 0.56, Vector3(-1, -33, 0), 0.05, 0.10, 2],
+		[0.40, Vector3(0.15, -0.05, -0.29), Vector3(-0.14, 0.05, -0.99), 0.18, 0.50, Vector3(-16, 12, 0), 0.11, -0.17, 1],
+		[0.47, Vector3(0.15, -0.06, -0.31), Vector3(-0.14, 0.03, -0.99), 0.18, 0.50, Vector3(-19, 15, 0), 0.13, -0.19, 2],
+		[0.56, Vector3(0.15, -0.05, -0.28), Vector3(-0.16, 0.05, -0.99), 0.18, 0.50, Vector3(-15, 10, 0), 0.11, -0.16, 0],
+		[0.74, Vector3(0.28, 0.04, -0.20), Vector3(-0.52, -0.20, -0.83), 0.18, 0.52, Vector3(-9, -20, -7), 0.13, -0.10, 1],
+		[0.81, Vector3(0.29, 0.05, -0.19), Vector3(-0.58, -0.24, -0.78), 0.18, 0.52, Vector3(-8, -24, -8), 0.14, -0.09, 2],
+		[0.93, Vector3(0.28, 0.03, -0.20), Vector3(-0.50, -0.18, -0.84), 0.18, 0.52, Vector3(-9, -18, -6), 0.12, -0.09, 0]]},
 	"carry_prop": {"length": 0.62, "apex": 0.24, "keys": [   # Two-handed chest throw
 		[0.13, Vector3(0.0, 0.02, 0.10), Vector3.UP, 0.0, 0.0, Vector3(6, 0, 0), 0.06, 0.05, 2],
 		[0.25, Vector3(0.0, 0.20, -0.22), Vector3.UP, 0.0, 0.0, Vector3(-16, 0, 0), 0.02, -0.12, 1],
@@ -131,6 +138,8 @@ var is_spraying: bool = false        ## adds nozzle reaction to the hoseline sta
 var foot_ground_mask: int = 1 | 2    ## physics layers probed for slope / stair footing (0 disables)
 var foot_ground_exclude: Array[RID] = []
 var attached_tool_id: String = ""
+var carrying_victim: bool = false    ## read-only, use set_carrying_victim()
+var sliding: bool = false            ## sprint-to-crouch slide: low, leading leg out, torso back
 
 # --- Solver state -----------------------------------------------------------------------------------------------------
 var _rest: Dictionary = {}
@@ -157,6 +166,10 @@ var _super_w := Spring.new()
 var _air_w := Spring.new()
 var _arm_w := Spring.new()
 var _stance_w := Spring.new()
+var _slide_w := Spring.new()
+var _victim_w := Spring.new()
+var _bank_sp := Spring.new()
+var _chest_xf: Transform3D = Transform3D(Basis.IDENTITY, Vector3(0, 1.23, 0))   # character space
 var _foot_off: PackedFloat32Array = [0.0, 0.0]        # sole height above this node's origin
 var _foot_want: PackedFloat32Array = [INF, INF]       # footing height last frame, world space
 var _foot_lag: PackedFloat32Array = [0.0, 0.0]        # what is left of the last jump in footing height
@@ -411,7 +424,7 @@ func clear_tool_visual() -> Node3D:
 
 ## Start a tool action. Returns false for unknown tools or while another action is playing.
 func trigger_tool_action(tool_id: String) -> bool:
-	if _action != "" or not ACTIONS.has(_base(tool_id)):
+	if _action != "" or carrying_victim or not ACTIONS.has(_base(tool_id)):
 		return false
 	_action = tool_id
 	_action_t = 0.0
@@ -430,6 +443,30 @@ func is_tool_action_active() -> bool:
 
 func cancel_tool_action() -> void:
 	_action = ""
+
+
+## The blow comes back up the handle: the tool kicks off its line, the knees give, then both settle.
+func apply_impact_recoil(strength: float = 1.0) -> void:
+	var s := clampf(strength, 0.0, 2.5)
+	_heft.v -= ((_pose["dir"] as Vector3).normalized() * 0.34 + Vector3(0, -0.12, 0)) * s
+	_land.v -= 0.12 * s
+
+
+## Shoulder carry: the right arm comes up to hold the victim's legs, the left stays free. Tools are slung out of sight.
+func set_carrying_victim(active: bool) -> void:
+	if _model == null:
+		_load_model()
+	carrying_victim = active
+	if active:
+		cancel_tool_action()
+	_tool_mount.visible = not active
+
+
+## World transform on top of the right shoulder, turned with the chest (-Z = the way the firefighter faces).
+func get_victim_anchor() -> Transform3D:
+	var base := global_transform if is_inside_tree() else transform
+	var at: Vector3 = (_rest["ShoulderR"] as Vector3) + Vector3(-0.02, 0.13, 0.03)
+	return (base * _chest_xf * Transform3D(Basis.IDENTITY, at)).orthonormalized()
 
 
 ## Half extents of the object being cradled, so the gloves land on its sides.
@@ -556,6 +593,9 @@ func update_animation(delta: float, vel_local: Vector3, is_grounded: bool, is_cr
 		_load_model()
 	delta = clampf(delta, 0.0001, 0.05)
 	_t += delta
+	if carrying_victim:
+		active_tool = ""
+		is_aiming = false
 
 	# --- 1. Spring-damped state weights ---
 	var vel_was := _vel
@@ -571,6 +611,11 @@ func update_animation(delta: float, vel_local: Vector3, is_grounded: bool, is_cr
 	var move := clampf(_move_w.to(smoothstep(0.15, 1.1, speed) if grounded else 0.0, 14.0, delta), 0.0, 1.0)
 	var run := smoothstep(2.4, 4.6, speed)
 	var sprint := smoothstep(5.4, 8.2, speed)
+	var victim := clampf(_victim_w.to(1.0 if carrying_victim else 0.0, 10.0, delta), 0.0, 1.0)
+	var slide := clampf(_slide_w.to(1.0 if sliding and not is_god_mode else 0.0, 20.0 if sliding else 12.0, delta), 0.0, 1.0)
+	move *= 1.0 - slide                                           # No gait while the boots are skidding
+	run *= 1.0 - slide
+	sprint *= 1.0 - slide
 
 	var yaw_now := global_rotation.y if is_inside_tree() else rotation.y
 	if _prev_yaw == INF:
@@ -626,7 +671,7 @@ func update_animation(delta: float, vel_local: Vector3, is_grounded: bool, is_cr
 	_absorb_step(delta, grounded, speed)
 	var splay_crouch := crouch * (1.0 - move)
 	for i in 2:
-		_plan_foot(i, fposmod(ph_l + 0.5 * i, 1.0), duty, half, cycle, heading, crouch, splay_crouch, stance, move, run, sprint, grounded, delta, speed)
+		_plan_foot(i, fposmod(ph_l + 0.5 * i, 1.0), duty, half, cycle, heading, crouch, splay_crouch, stance, move, run, sprint, grounded, delta, speed, slide)
 	var low := minf(_foot_off[0], _foot_off[1])
 	_pelvis_off.to(clampf(low, -STAND_REACH, 0.10) if grounded else 0.0, 17.0, delta)
 
@@ -640,13 +685,18 @@ func update_animation(delta: float, vel_local: Vector3, is_grounded: bool, is_cr
 	var sway := -lerpf(0.026, 0.012, run) * cos(TAU * (ph_l - mid)) * move + sin(_t * 0.55) * 0.011 * (1.0 - move)
 	var twist := -cos(TAU * ph_l) * deg_to_rad(lerpf(6.0, 10.0, run)) * move * fwd
 	var base_drop := lerpf(0.012, lerpf(0.030, 0.062, run), move) + 0.43 * crouch + 0.085 * stance * (1.0 - crouch)
+	base_drop += 0.22 * slide + 0.025 * victim
 	var pose_torso: Vector3 = _pose["torso"] * (PI / 180.0) * arm_w
 	var pelvis_y := 0.94 - base_drop + bob + clampf(_land.x, -0.30, 0.06) - float(_pose["drop"]) * arm_w
 	pelvis_y += _pelvis_off.x * (1.0 - 0.7 * _fp_w) * (1.0 - fly) * (1.0 - air)
 	pelvis_y = lerpf(pelvis_y, 0.98 + sin(_t * 1.3) * 0.03 * (1.0 - sup), fly)
 	var lean := deg_to_rad(lerpf(0.5, lerpf(4.0, lerpf(10.0, 18.0, sprint), run), move)) * clampf(fwd, -0.45, 1.0)
-	lean = lerpf(lean, deg_to_rad(44.0), crouch) + deg_to_rad(6.0) * air
-	var bank := clampf(_yaw_rate * speed * 0.011, -0.24, 0.24) * move - heading.x * 0.07 * run * move
+	lean = lerpf(lean, deg_to_rad(44.0), crouch) + deg_to_rad(6.0) * air + deg_to_rad(7.0) * victim * (1.0 - crouch)
+	lean = lerpf(lean, deg_to_rad(-20.0), slide)
+	# Lean into the turn: hips and spine share it, and the spine's part stays within 7 degrees so the coat hem never opens
+	var bank := _bank_sp.to(clampf(clampf(_yaw_rate * speed * 0.015, -0.24, 0.24) * move - heading.x * 0.07 * run * move, -0.24, 0.24), 13.0, delta)
+	var spine_bank := clampf(bank * 0.55, -MAX_SPINE_BANK, MAX_SPINE_BANK)
+	sway -= bank * 0.20                                           # Weight moves over the inside foot
 	# Superman: whole body pivots about the pelvis into the flight vector
 	var climb := atan2(_vel.y, maxf(speed, 4.0)) * sup
 	var pitch := -(deg_to_rad(82.0) - clampf(climb, -0.9, 0.9)) * sup * fly
@@ -667,8 +717,8 @@ func update_animation(delta: float, vel_local: Vector3, is_grounded: bool, is_cr
 	_sag = lerpf(_sag, sink, 1.0 - exp(-28.0 * delta))
 	pelvis_at.y -= _sag
 	var xf_pelvis := Transform3D(pelvis_b, pelvis_at)
-	var q_spine := Quaternion(Vector3.UP, -twist * 0.9 + pose_torso.y * 0.35) * Quaternion(Vector3.RIGHT, -lean * 0.34 + pose_torso.x * 0.35 + 0.10 * sup * fly) * Quaternion(Vector3.BACK, bank * 0.25 - roll * 0.6)
-	var q_chest := Quaternion(Vector3.UP, -twist * 1.0 + pose_torso.y * 0.40) * Quaternion(Vector3.RIGHT, -lean * 0.32 + pose_torso.x * 0.40 + 0.12 * sup * fly + breathe * breath_amp * 0.008) * Quaternion(Vector3.BACK, bank * 0.3 - roll * 0.4 + pose_torso.z)
+	var q_spine := Quaternion(Vector3.UP, -twist * 0.9 + pose_torso.y * 0.35) * Quaternion(Vector3.RIGHT, -lean * 0.34 + pose_torso.x * 0.35 + 0.10 * sup * fly) * Quaternion(Vector3.BACK, spine_bank * 0.45 - roll * 0.6)
+	var q_chest := Quaternion(Vector3.UP, -twist * 1.0 + pose_torso.y * 0.40) * Quaternion(Vector3.RIGHT, -lean * 0.32 + pose_torso.x * 0.40 + 0.12 * sup * fly + breathe * breath_amp * 0.008) * Quaternion(Vector3.BACK, spine_bank * 0.55 - roll * 0.4 + pose_torso.z + 0.05 * victim)
 	if is_spraying:
 		var j := 0.006
 		q_chest *= Quaternion.from_euler(Vector3(sin(_t * 47.0) * j + 0.02, sin(_t * 39.0) * j, 0))
@@ -714,7 +764,8 @@ func update_animation(delta: float, vel_local: Vector3, is_grounded: bool, is_cr
 	var drag := Vector3(-accel.x * 0.0017 + _yaw_rate * 0.006, 0.0, -accel.z * 0.0017) * (0.4 if _action != "" else 1.0)
 	_heft.to(drag.limit_length(0.045), 15.0, 0.42, delta)
 	_heft.x = _heft.x.limit_length(0.07)
-	_solve_arms(delta, ph_l, move, run, sprint, crouch, air, fly, sup, fwd, arm_w, carrying, side_carry, breathe * breath_amp, xf_chest)
+	_chest_xf = xf_chest
+	_solve_arms(delta, ph_l, move, run, sprint, crouch, air, fly, sup, fwd, arm_w, carrying, side_carry, breathe * breath_amp, xf_chest, slide, victim)
 	_primed = true
 	_update_pack(delta)
 
@@ -776,7 +827,7 @@ func _update_tool_pose(delta: float, tool_id: String, ready: bool, look_pitch: f
 	var u := clampf((_action_t - t0) / maxf(t1 - t0, 0.001), 0.0, 1.0)
 	match ease_mode:
 		0: u = u * u * (3.0 - 2.0 * u)
-		1: u = pow(u, 1.7)
+		1: u = pow(u, 2.1)
 		2: u = 1.0 - pow(1.0 - u, 1.8)
 	for key: String in goal:
 		if key == "dir":
@@ -838,7 +889,7 @@ func _footing(foot: Vector3, foot_yaw: Basis, reach: float, miss: Array) -> Arra
 
 ## Gait phase -> sole position, pitch and footing for one foot. Runs before the pelvis is placed.
 func _plan_foot(i: int, ph: float, duty: float, half: float, cycle: float, heading: Vector3, crouch: float, kneel: float, stance: float, move: float,
-		run: float, sprint: float, grounded: bool, delta: float, speed: float) -> void:
+		run: float, sprint: float, grounded: bool, delta: float, speed: float, slide: float) -> void:
 	var sx := -1.0 if i == 0 else 1.0
 	var swing_u := 0.0
 	var weight := 0.0                                              # how much of the body this leg is carrying
@@ -872,6 +923,9 @@ func _plan_foot(i: int, ph: float, duty: float, half: float, cycle: float, headi
 	var foot := Vector3(sx * rest_x, 0, rest_z) + heading * along
 	var idle_heel := deg_to_rad(-44.0) * kneel * (1.0 if i == 1 else 0.0)
 	foot_pitch += idle_heel
+	if slide > 0.001:                                              # Left leg leads on its heel, right leg folded under
+		foot = foot.lerp(Vector3(sx * 0.11, 0, 0) + heading * (0.70 if i == 0 else 0.20), slide)
+		foot_pitch = lerpf(foot_pitch, 0.42 if i == 0 else 0.0, slide)
 
 	# Footing under the sole; a swinging boot already rises to the step it is about to land on
 	var splay := -sx * deg_to_rad(lerpf(9.0, 3.0, move) + 8.0 * stance + 6.0 * crouch)
@@ -965,7 +1019,7 @@ func _solve_leg(i: int, crouch: float, stance: float, move: float, air: float, f
 	(joints["Ankle" + s] as Node3D).quaternion = q_ankle
 
 	# Footstep exactly at contact
-	if in_stance and _step_armed[i] and grounded and move > 0.35:
+	if in_stance and _step_armed[i] and grounded and move > 0.35 and not sliding:
 		_step_armed[i] = false
 		footstep.emit(i == 0, clampf(speed / 8.0, 0.2, 1.0))
 	elif not in_stance:
@@ -973,7 +1027,7 @@ func _solve_leg(i: int, crouch: float, stance: float, move: float, air: float, f
 
 
 func _solve_arms(delta: float, ph_l: float, move: float, run: float, sprint: float, crouch: float, air: float, fly: float, sup: float, fwd: float,
-		arm_w: float, carrying: bool, side_carry: bool, breathe: float, xf_chest: Transform3D) -> void:
+		arm_w: float, carrying: bool, side_carry: bool, breathe: float, xf_chest: Transform3D, slide: float, victim: float) -> void:
 	# Desired tool frame: butt at the origin, +Y toward the working end, blade leading the swing plane
 	var dir := (_pose["dir"] as Vector3).normalized()
 	var p: Vector3 = _pose["p"]
@@ -1016,6 +1070,12 @@ func _solve_arms(delta: float, ph_l: float, move: float, run: float, sprint: flo
 			elbow = lerpf(elbow, lerpf(0.42, 0.10 if i == 1 else 0.16, sup), fly)
 			abduct = lerpf(abduct, lerpf(0.42, 0.02 if i == 1 else 0.20, sup), fly)
 			inward = lerpf(inward, 0.1, fly)
+		if slide > 0.001:                                                         # Right hand trails for balance, left reaches ahead
+			sh_pitch = lerpf(sh_pitch, 0.75 if i == 0 else -0.55, slide)
+			elbow = lerpf(elbow, 0.55, slide)
+			abduct = lerpf(abduct, 0.50, slide)
+		if i == 0:                                                                # Free arm held out against the victim's weight
+			abduct += 0.20 * victim
 		# Upper arm trails the torso, forearm trails the upper arm; both overshoot a touch and settle
 		if not _primed:
 			_sh_lag[i].x = sh_pitch
@@ -1069,6 +1129,10 @@ func _solve_arms(delta: float, ph_l: float, move: float, run: float, sprint: flo
 			q_ha = q_ha.slerp((b_fo.transposed() * hand_b).get_rotation_quaternion(), arm_w)
 		else:
 			_grip_prev[i] = Vector3.INF
+		if i == 1 and victim > 0.001:                                             # Forearm up in front of the shoulder, glove over the legs
+			q_sh = q_sh.slerp(Quaternion(Vector3.BACK, 0.20) * Quaternion(Vector3.RIGHT, 0.80 + 0.03 * sin(TAU * 2.0 * ph_l) * move), victim)
+			q_el = q_el.slerp(Quaternion(Vector3.RIGHT, 2.10), victim)
+			q_ha = q_ha.slerp(Quaternion(Vector3.RIGHT, 0.45), victim)
 		if _hold_blend > 0.0:
 			var w := smoothstep(0.0, 1.0, _hold_blend)
 			q_sh = q_sh.slerp(_hold_from[i * 3], w)

@@ -33,6 +33,7 @@ var c4_fleet: Node3D                 # V11-E1 Station9C4AndFleet
 var highlighter: Node3D              # V11-F1 InteractionHighlighter
 var firehouse_ui: CanvasLayer        # V11-F1 FirehouseLifeAndUI
 var tactical_tools: CanvasLayer      # V11-G3 TacticalToolsController (FLIR TIC + 4-Gas Meter)
+var victim_rescue: Node3D            # V13-A3 VictimSearchAndRescue (Zero-Vis Search, TIC Heat & Carry-Out)
 var portland_landmarks: Node3D       # V11-H3 PortlandLandmarksV11 (Benson Bubblers, TriMet LEDs, Greenways)
 var food_cart_pods: Node3D           # V11-I1 PortlandFoodCartPods
 var scene_safety: Node3D             # V11-J1 ScenePerimeterAndLighting (Flares, Tripods, Fire-Line Tape, Chocks)
@@ -622,6 +623,34 @@ func _ready() -> void:
 			debrief.record_action("gas_secured")
 			if debrief.is_incident_active():
 				debrief.complete_incident("GAS MAIN SECURED")
+	)
+
+	# 13F2. V13-A3 Zero-Visibility Primary Search, FLIR TIC Human Heat Signatures & Victim Carry-Out Rescue!
+	victim_rescue = preload("res://scripts/victim_search_and_rescue.gd").new()
+	add_child(victim_rescue)
+	victim_rescue.setup(world_data, fire_engine, audio_mgr)
+	if victim_rescue.has_method("set_carrier"):
+		victim_rescue.set_carrier(player)
+	if tactical_tools and tactical_tools.has_method("set_victim_rescue_controller"):
+		tactical_tools.set_victim_rescue_controller(victim_rescue)
+	victim_rescue.victim_located.connect(func(vname: String, _p: Vector3):
+		_show_toast("VICTIM LOCATED (PRIMARY SEARCH) — %s!" % vname, 3.8)
+	)
+	victim_rescue.victim_picked_up.connect(func(_vname: String):
+		if player and player.has_method("set_carrying_victim"):
+			player.set_carrying_victim(true)
+	)
+	victim_rescue.victim_rescued.connect(func(vname: String, rem: int):
+		if player and player.has_method("set_carrying_victim"):
+			player.set_carrying_victim(false)
+		_show_toast("VICTIM TRANSFERRED TO AMR TRIAGE — %s (%d remaining)" % [vname, rem], 4.5)
+		if debrief and debrief.has_method("record_action"):
+			debrief.record_action("patient_assessed")
+	)
+	victim_rescue.all_victims_rescued.connect(func(addr: String, cnt: int):
+		if player and player.has_method("set_carrying_victim"):
+			player.set_carrying_victim(false)
+		_show_toast("PRIMARY SEARCH ALL CLEAR — %d VICTIM(S) RESCUED AT %s!" % [cnt, addr], 5.5)
 	)
 
 	# 13G. V11-WEB1 Mobile Multitouch Thumbsticks & Driving Pedals (Auto-Enabled on Touchscreens & Mobile Web, [F2] Toggle on Desktop!)
@@ -1317,6 +1346,8 @@ func _clear_all_active_incident_state() -> void:
 		destructible_mgr.call("reset_all")
 	if world_fx: world_fx.reset_all()
 	if ems_ctrl and ems_ctrl.has_method("clear_ems_scene"): ems_ctrl.clear_ems_scene()
+	if victim_rescue and victim_rescue.has_method("clear_victims"): victim_rescue.clear_victims()
+	if player and player.has_method("set_carrying_victim"): player.set_carrying_victim(false)
 	if scene_safety: scene_safety.clear_all_scene_safety()
 	if c4_fleet: c4_fleet.clear_responding_units()
 	if pfr_crewmates: pfr_crewmates.clear_active_call()
@@ -1415,6 +1446,8 @@ func _on_call_activated(call: Dictionary) -> void:
 				destructible_mgr.activate_building_near(cpos, addr)
 			if fire_engine:
 				fire_engine.ignite_structure_at(cpos, addr, true)
+			if victim_rescue and victim_rescue.has_method("spawn_victims_for_fire"):
+				victim_rescue.spawn_victims_for_fire(cpos, addr, 2)
 		"car_fire":
 			if fire_engine: fire_engine.reset_fire()
 			if world_fx: world_fx.spawn_car_fire(spos, addr)
@@ -1789,6 +1822,10 @@ func _set_mouse_capture(cap: bool) -> void:
 
 
 func _enter_engine9() -> void:
+	if victim_rescue and victim_rescue.has_method("set_down_victim"):
+		victim_rescue.set_down_victim(player.global_position)
+	if player and player.has_method("set_carrying_victim"):
+		player.set_carrying_victim(false)
 	if ladders_ctrl and ladders_ctrl.has_method("cancel_carry"):
 		ladders_ctrl.cancel_carry()
 	player.set_god_mode(false)
@@ -1813,6 +1850,10 @@ func _toggle_drive_engine9() -> void:
 
 
 func _teleport_to(idx: int) -> void:
+	if victim_rescue and victim_rescue.has_method("set_down_victim"):
+		victim_rescue.set_down_victim(player.global_position)
+	if player and player.has_method("set_carrying_victim"):
+		player.set_carrying_victim(false)
 	if idx == 2:
 		engine9.is_first_person = true
 		_enter_engine9()
@@ -1985,6 +2026,15 @@ func _wire_firefighter_gameplay_signals() -> void:
 			player.interact_consumed = true
 			player.start_pole_slide()
 			return
+		# 00. V13-A3 Zero-Visibility Victim Carry-Out & EMS Triage Hand-Over
+		if victim_rescue and victim_rescue.has_method("interact"):
+			var vres: Dictionary = victim_rescue.interact(wpos)
+			if bool(vres.get("consumed", false)):
+				player.interact_consumed = true
+				if player.has_method("set_carrying_victim"):
+					player.set_carrying_victim(bool(vres.get("carrying", false)))
+				if str(vres.get("msg", "")) != "": _show_toast(str(vres["msg"]), 3.5)
+				return
 		# 0. V11-H1 24-ft Aluminum Ground Ladder Grab / Deploy / Climb
 		if ladders_ctrl and ladders_ctrl.has_method("interact"):
 			var lres: Dictionary = ladders_ctrl.interact(wpos, aim_d, player.equipped_tool_id)
@@ -2128,6 +2178,8 @@ func _wire_firefighter_gameplay_signals() -> void:
 			if psi >= 8.0 and delivered > 0.0:
 				if fire_engine: fire_engine.apply_water_stream(origin, dir, dt, psi)
 				if world_fx: world_fx.cool_world_fires(origin, dir, dt, psi)
+				if hose_system and hose_system.has_method("get_nozzle_recoil_strength") and player.has_method("apply_tool_impact_feedback"):
+					player.apply_tool_impact_feedback(hose_system.get_nozzle_recoil_strength() * 0.25)
 			elif psi < 8.0:
 				_show_toast("OPEN PUMP PANEL [P] & CHARGE %s TO FLOW WATER!" % line_id.to_upper(), 2.0)
 		else:
@@ -2199,7 +2251,14 @@ func _process(delta: float) -> void:
 	if ems_ctrl and player and player.is_active and not engine9.is_driven:
 		var xr: Dictionary = ems_ctrl.tick_extrication(player.global_position, player.equipped_tool_id, player.is_using_tool(), delta)
 		if bool(xr.get("completed", false)):
+			if player.has_method("apply_tool_impact_feedback"):
+				player.apply_tool_impact_feedback(1.4)
 			_show_toast(str(xr.get("msg", "DOOR EXTRICATED!")), 4.2)
+
+	# V13-A3 Zero-Visibility Primary Search & Victim Shoulder Carry-Out Tick
+	if victim_rescue and player and victim_rescue.has_method("update_rescue"):
+		var carry_xf: Transform3D = player.get_victim_carry_anchor() if player.has_method("get_victim_carry_anchor") else victim_rescue.get_shoulder_anchor(player)
+		victim_rescue.update_rescue(player.global_position, carry_xf, delta)
 
 	# V11-H1 Smooth Ladder Climbing Step (supports keyboard, arrows & left stick!)
 	if ladders_ctrl and ladders_ctrl.has_method("is_climbing") and ladders_ctrl.is_climbing() and player:
@@ -2324,6 +2383,9 @@ func _refresh_hud(actor_pos: Vector3, act_cam: Camera3D, disp_state: Dictionary)
 		var ppos := player.global_position
 		if player.near_brass_fire_pole():
 			_active_context_prompt = "[E] Slide Down Brass Fire Pole"
+		if _active_context_prompt == "" and victim_rescue and victim_rescue.has_method("get_prompt_for_player"):
+			var vp_r: Dictionary = victim_rescue.get_prompt_for_player(ppos)
+			if bool(vp_r.get("found", false)): _active_context_prompt = str(vp_r.get("prompt", ""))
 		if _active_context_prompt == "" and ladders_ctrl and ladders_ctrl.has_method("get_prompt_for_player"):
 			var lp: Dictionary = ladders_ctrl.get_prompt_for_player(ppos, player.equipped_tool_id)
 			if bool(lp.get("found", false)): _active_context_prompt = str(lp.get("prompt", ""))

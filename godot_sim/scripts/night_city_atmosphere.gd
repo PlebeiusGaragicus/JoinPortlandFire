@@ -31,7 +31,9 @@ const STROBE_OFF_POS: Vector3 = Vector3(0.0, -9999.0, 0.0)
 const CHUNK_SIZE: float = 260.0
 
 const MAX_CONES: int = 480
-const CONE_RANGE: float = 340.0
+const CONE_RANGE: float = 145.0             # V13-A5 hard visibility_range_end <= 145 m
+const CONE_CELL: float = 100.0              # Balanced spatial cells: fewer chunks + smooth 20 m fade before 145 m cull
+const CONE_FADE_MARGIN: float = 20.0
 const LAMP_HEAD_Y: float = 8.25
 const LAMP_HEAD_FORWARD: float = 2.36       # Along local -Z of the pole
 const CONE_LENGTH: float = 8.2
@@ -41,9 +43,10 @@ const CONE_SIDES: int = 32
 const LAMP_MIN_SPACING: float = 2.5         # Twin records of one pole would double the light
 const CORRIDOR_PRIORITY: float = 0.45       # Corridor lamps sort as if this much closer
 
-const POOL_CULL: float = 260.0              # Hard visibility_range_end of every pool chunk
-const POOL_CELL: float = 130.0
-const POOL_CELL_SHIFT_Z: float = 65.0       # Else a cell boundary at z = -650 would split Belmont in two
+const POOL_CULL: float = 165.0              # V13-A5 hard visibility_range_end <= 165 m with smooth 20 m fade
+const POOL_FADE_MARGIN: float = 20.0
+const POOL_CELL: float = 80.0
+const POOL_CELL_SHIFT_Z: float = 40.0       # Keeps Belmont (z = -650) cleanly inside its cell
 const POOL_STREAK_MARGIN: float = 8.0       # The shader slides wet pools toward the camera
 const POOL_WET_ON: float = 0.15
 const POOL_LIFT: float = 0.035
@@ -371,7 +374,37 @@ var _glow_mat: ShaderMaterial
 var _pool_items: Array = []         # [Transform3D, Color, Color]
 var _tri_count: int = 0
 var _tick: float = 0.0
-var _last_state: PackedFloat32Array = PackedFloat32Array()
+var _has_last_state: bool = false
+var _last_s_night: float = -1.0
+var _last_s_wetness: float = -1.0
+var _last_s_rain: float = -1.0
+var _last_s_boost: float = -1.0
+var _last_s_density: float = -1.0
+var _last_s_cloud: float = -1.0
+
+# Pre-cached StringName uniform keys (zero per-frame allocations!)
+const _P_NIGHT_FACTOR: StringName = &"night_factor"
+const _P_FOG_DENSITY: StringName = &"fog_density"
+const _P_WETNESS: StringName = &"wetness"
+const _P_RAIN_INTENSITY: StringName = &"rain_intensity"
+const _P_RAIN_FOG_BOOST: StringName = &"rain_fog_boost"
+const _P_CLOUD_COVER: StringName = &"cloud_cover"
+const _P_STROBE_WORLD_POS: StringName = &"strobe_world_pos"
+const _P_STROBE_STRENGTH: StringName = &"strobe_strength"
+const _P_STROBE_PHASE: StringName = &"strobe_phase"
+const _P_STROBE_POS_A: StringName = &"strobe_pos_a"
+const _P_STROBE_COL_A: StringName = &"strobe_col_a"
+const _P_STROBE_ENERGY_A: StringName = &"strobe_energy_a"
+const _P_STROBE_POS_B: StringName = &"strobe_pos_b"
+const _P_STROBE_COL_B: StringName = &"strobe_col_b"
+const _P_STROBE_ENERGY_B: StringName = &"strobe_energy_b"
+const _P_RAIN_RIPPLE_TIME: StringName = &"rain_ripple_time"
+const _P_BEAM_STRENGTH: StringName = &"beam_strength"
+const _P_RAIN_SCATTER: StringName = &"rain_scatter"
+const _P_LENGTH_SCALE: StringName = &"length_scale"
+const _P_STEAM_STRENGTH: StringName = &"steam_strength"
+const _P_STEAM_COLOR: StringName = &"steam_color"
+const _P_DRIFT_VELOCITY: StringName = &"drift_velocity"
 
 # V11-G3 Wet-Asphalt Emergency Lightbar Strobe Reflections (30 Hz, zero per-frame allocations)
 var _asphalt_mats: Array[ShaderMaterial] = []
@@ -624,22 +657,22 @@ func _update_emergency_strobes(dt: float, force: bool) -> void:
 	_last_strobe_active = any_active
 
 	# The V12 pools mirror the primary lightbar only; the asphalt shader below also takes the secondary
-	if _pool_mat != null:
+	if _pool_mat != null and (force or any_active or (_pools_root != null and _pools_root.visible)):
 		var lit := _strobe_pos_a != STROBE_OFF_POS
-		_pool_mat.set_shader_parameter("strobe_world_pos", _strobe_pos_a)
-		_pool_mat.set_shader_parameter("strobe_strength", energy_scale if lit else 0.0)
-		_pool_mat.set_shader_parameter("strobe_phase", fmod(_strobe_phase_t * 3.25, 1.0))
+		_pool_mat.set_shader_parameter(_P_STROBE_WORLD_POS, _strobe_pos_a)
+		_pool_mat.set_shader_parameter(_P_STROBE_STRENGTH, energy_scale if lit else 0.0)
+		_pool_mat.set_shader_parameter(_P_STROBE_PHASE, fmod(_strobe_phase_t * 3.25, 1.0))
 
 	for mat: ShaderMaterial in _asphalt_mats:
 		if mat == null:
 			continue
-		mat.set_shader_parameter("strobe_pos_a", _strobe_pos_a)
-		mat.set_shader_parameter("strobe_col_a", _strobe_col_a)
-		mat.set_shader_parameter("strobe_energy_a", _strobe_energy_a)
-		mat.set_shader_parameter("strobe_pos_b", _strobe_pos_b)
-		mat.set_shader_parameter("strobe_col_b", _strobe_col_b)
-		mat.set_shader_parameter("strobe_energy_b", _strobe_energy_b)
-		mat.set_shader_parameter("rain_ripple_time", _rain_ripple_t)
+		mat.set_shader_parameter(_P_STROBE_POS_A, _strobe_pos_a)
+		mat.set_shader_parameter(_P_STROBE_COL_A, _strobe_col_a)
+		mat.set_shader_parameter(_P_STROBE_ENERGY_A, _strobe_energy_a)
+		mat.set_shader_parameter(_P_STROBE_POS_B, _strobe_pos_b)
+		mat.set_shader_parameter(_P_STROBE_COL_B, _strobe_col_b)
+		mat.set_shader_parameter(_P_STROBE_ENERGY_B, _strobe_energy_b)
+		mat.set_shader_parameter(_P_RAIN_RIPPLE_TIME, _rain_ripple_t)
 
 
 func _update_state(force: bool) -> void:
@@ -655,36 +688,47 @@ func _update_state(force: bool) -> void:
 		haze = 1.0
 	var boost := 1.0 - (1.0 - rain) * (1.0 - haze)
 	var density: float = _wx.env.fog_density if _wx.env != null else 0.00004
+	var density_scaled := density * 100.0
+	var rw := _wx.road_wetness
+	var cc := _wx.cloud_cover
 
-	var state := PackedFloat32Array([night, _wx.road_wetness, rain, boost, density * 100.0, _wx.cloud_cover])
-	if not force and _last_state.size() == state.size():
-		var changed := false
-		for i in range(state.size()):
-			if absf(state[i] - _last_state[i]) > 0.002:
-				changed = true
-				break
-		if not changed:
+	if not force and _has_last_state:
+		if (
+			absf(night - _last_s_night) <= 0.002
+			and absf(rw - _last_s_wetness) <= 0.002
+			and absf(rain - _last_s_rain) <= 0.002
+			and absf(boost - _last_s_boost) <= 0.002
+			and absf(density_scaled - _last_s_density) <= 0.002
+			and absf(cc - _last_s_cloud) <= 0.002
+		):
 			return
-	_last_state = state
+	_has_last_state = true
+	_last_s_night = night
+	_last_s_wetness = rw
+	_last_s_rain = rain
+	_last_s_boost = boost
+	_last_s_density = density_scaled
+	_last_s_cloud = cc
 
 	var on := night >= NIGHT_ON
 	var wet := _effective_wetness()
 	_cones_root.visible = on
 	_pools_root.visible = on or wet > POOL_WET_ON
 	_skyline_glow.visible = on
-	_sky_mat.set_shader_parameter("night_factor", night)
+	_sky_mat.set_shader_parameter(_P_NIGHT_FACTOR, night)
 	if _pools_root.visible:
-		_pool_mat.set_shader_parameter("night_factor", night)
-		_pool_mat.set_shader_parameter("fog_density", density)
-		_pool_mat.set_shader_parameter("wetness", wet)
-		_pool_mat.set_shader_parameter("rain_intensity", rain)
+		_pool_mat.set_shader_parameter(_P_NIGHT_FACTOR, night)
+		_pool_mat.set_shader_parameter(_P_FOG_DENSITY, density)
+		_pool_mat.set_shader_parameter(_P_WETNESS, wet)
+		_pool_mat.set_shader_parameter(_P_RAIN_INTENSITY, rain)
 	if not on:
 		return
-	for mat: ShaderMaterial in [_cone_mat, _glow_mat]:
-		mat.set_shader_parameter("night_factor", night)
-		mat.set_shader_parameter("fog_density", density)
-	_cone_mat.set_shader_parameter("rain_fog_boost", boost)
-	_glow_mat.set_shader_parameter("cloud_cover", clampf(_wx.cloud_cover, 0.0, 1.0))
+	_cone_mat.set_shader_parameter(_P_NIGHT_FACTOR, night)
+	_cone_mat.set_shader_parameter(_P_FOG_DENSITY, density)
+	_cone_mat.set_shader_parameter(_P_RAIN_FOG_BOOST, boost)
+	_glow_mat.set_shader_parameter(_P_NIGHT_FACTOR, night)
+	_glow_mat.set_shader_parameter(_P_FOG_DENSITY, density)
+	_glow_mat.set_shader_parameter(_P_CLOUD_COVER, clampf(cc, 0.0, 1.0))
 
 
 ## WeatherLightingController never lets road_wetness drop below 0.14, even on a dry clear day.
@@ -737,7 +781,8 @@ func _hash01(x: float, z: float, salt: float) -> float:
 ## Splits [Transform3D, Color, Color custom] items into `cell` metre squares, one MultiMesh each.
 ## With `hard_cull` > 0 that is the chunks' visibility_range_end, whatever `reach` is.
 func _spawn_chunks(prefix: String, mesh: Mesh, mat: Material, items: Array, reach: float,
-		use_colors: bool, parent: Node3D, cell: float = CHUNK_SIZE, shift_z: float = 0.0, hard_cull: float = 0.0) -> int:
+		use_colors: bool, parent: Node3D, cell: float = CHUNK_SIZE, shift_z: float = 0.0,
+		hard_cull: float = 0.0, fade_margin: float = 0.0) -> int:
 	var cells: Dictionary = {}
 	for it: Array in items:
 		var o: Vector3 = (it[0] as Transform3D).origin
@@ -771,6 +816,8 @@ func _spawn_chunks(prefix: String, mesh: Mesh, mat: Material, items: Array, reac
 		# The range is measured to the chunk's AABB centre, so pad it by the cell half-diagonal. Each
 		# instance has already faded to nothing at `reach` in the shader: no popping.
 		mmi.visibility_range_end = hard_cull if hard_cull > 0.0 else reach + cell * 0.7072
+		if fade_margin > 0.0:
+			mmi.visibility_range_end_margin = fade_margin
 		parent.add_child(mmi)
 	return cells.size()
 
@@ -852,7 +899,12 @@ func _build_lamp_cones(lights: Array) -> void:
 	stats["cones"] = items.size()
 	stats["cones_led"] = led_count
 	stats["cones_sodium"] = items.size() - led_count
-	stats["cone_chunks"] = _spawn_chunks("Cones", _cone_mesh(), _cone_mat, items, CONE_RANGE, false, _cones_root)
+	var cone_reach := clampf(CONE_RANGE - _max_chunk_radius(items, CONE_CELL, 0.0), 82.0, CONE_RANGE - 6.0)
+	_cone_mat.set_shader_parameter(&"fade_start_m", maxf(cone_reach - CONE_FADE_MARGIN, cone_reach * 0.72))
+	_cone_mat.set_shader_parameter(&"fade_end_m", cone_reach)
+	stats["cone_reach_m"] = cone_reach
+	stats["cone_chunks"] = _spawn_chunks("Cones", _cone_mesh(), _cone_mat, items, cone_reach, false, _cones_root,
+			CONE_CELL, 0.0, CONE_RANGE, CONE_FADE_MARGIN)
 
 
 ## Open truncated cone hanging from y = 0, with exact smooth normals so the Fresnel edge is clean.
@@ -908,13 +960,13 @@ func _build_neon_pools() -> void:
 		PackedVector3Array([Vector3.UP, Vector3.UP, Vector3.UP, Vector3.UP]),
 		PackedInt32Array([0, 1, 2, 0, 2, 3]))
 	stats["pools"] = _pool_items.size()
-	# Every pool has faded out in the shader before its chunk reaches the hard cull distance
+	# Every pool has faded out smoothly over 20 m in the shader before its chunk reaches the 165 m hard cull!
 	var reach := POOL_CULL - _max_chunk_radius(_pool_items, POOL_CELL, POOL_CELL_SHIFT_Z) - POOL_STREAK_MARGIN
-	_pool_mat.set_shader_parameter("fade_start_m", reach * 0.72)
-	_pool_mat.set_shader_parameter("fade_end_m", reach)
+	_pool_mat.set_shader_parameter(&"fade_start_m", maxf(reach - POOL_FADE_MARGIN, reach * 0.72))
+	_pool_mat.set_shader_parameter(&"fade_end_m", reach)
 	stats["pool_reach_m"] = reach
 	stats["pool_chunks"] = _spawn_chunks("Pools", quad, _pool_mat, _pool_items, reach, true, _pools_root,
-			POOL_CELL, POOL_CELL_SHIFT_Z, POOL_CULL)
+			POOL_CELL, POOL_CELL_SHIFT_Z, POOL_CULL, POOL_FADE_MARGIN)
 	for c: Node in _pools_root.get_children():
 		(c as GeometryInstance3D).extra_cull_margin = POOL_STREAK_MARGIN
 	_pool_items.clear()
@@ -1375,24 +1427,32 @@ func _update_engine_fx_state() -> void:
 	var beam := maxf(dark * (0.55 + 0.45 * air), 0.30 * smoothstep(0.15, 0.7, air)) * (1.45 if high else 1.0)
 	_beam_node.visible = lamps_on and beam > 0.01
 	if _beam_node.visible:
-		_beam_mat.set_shader_parameter("beam_strength", beam)
-		_beam_mat.set_shader_parameter("rain_scatter", rain)
-		_beam_mat.set_shader_parameter("length_scale", BEAM_HIGH_SCALE if high else 1.0)
+		_beam_mat.set_shader_parameter(_P_BEAM_STRENGTH, beam)
+		_beam_mat.set_shader_parameter(_P_RAIN_SCATTER, rain)
+		_beam_mat.set_shader_parameter(_P_LENGTH_SCALE, BEAM_HIGH_SCALE if high else 1.0)
 
 	var steam := maxf(smoothstep(STEAM_RAIN_ON, 0.45, rain), 0.55 * dark)
 	_steam_node.visible = steam > 0.01
 	if _steam_node.visible:
-		_steam_mat.set_shader_parameter("steam_strength", steam * (1.0 - smoothstep(4.0, 13.0, _rig_velocity.length())))
+		_steam_mat.set_shader_parameter(_P_STEAM_STRENGTH, steam * (1.0 - smoothstep(4.0, 13.0, _rig_velocity.length())))
 		# Unshaded, so dim it by hand: grey daylight to streetlight-amber night
-		_steam_mat.set_shader_parameter("steam_color", Color(0.78, 0.83, 0.88).lerp(Color(0.40, 0.33, 0.28), dark))
+		_steam_mat.set_shader_parameter(_P_STEAM_COLOR, Color(0.78, 0.83, 0.88).lerp(Color(0.40, 0.33, 0.28), dark))
 
 
-## Puffs hang in the air while the rig drives on: 30 Hz, only while the steam is visible.
+## Puffs hang in the air while the rig drives on: 30 Hz, only while the steam is visible and near camera.
 func _update_steam_drift(dt: float) -> void:
 	if not is_instance_valid(_steam_node) or not _steam_node.visible or not _engine_fx_rig.is_inside_tree():
 		_rig_pos_valid = false
 		return
 	var p := _engine_fx_rig.global_position
+	if is_instance_valid(_wx) and is_instance_valid(_wx.follow_camera_node):
+		var cp := _wx.follow_camera_node.global_position
+		var dx := p.x - cp.x
+		var dz := p.z - cp.z
+		if (dx * dx + dz * dz) > (STEAM_RANGE + 15.0) * (STEAM_RANGE + 15.0):
+			_rig_last_pos = p
+			_rig_pos_valid = true
+			return
 	if _rig_pos_valid and dt > 0.0001:
 		var v := (p - _rig_last_pos) / dt
 		if v.length_squared() > 2500.0:
@@ -1404,5 +1464,5 @@ func _update_steam_drift(dt: float) -> void:
 	_rig_pos_valid = true
 	var blow := deg_to_rad(_wx.wind_dir_deg + 180.0) if is_instance_valid(_wx) else 0.0
 	var wind := clampf(_wx.wind_speed_mph * 0.04, 0.05, 0.7) if is_instance_valid(_wx) else 0.1
-	_steam_mat.set_shader_parameter("drift_velocity",
+	_steam_mat.set_shader_parameter(_P_DRIFT_VELOCITY,
 			Vector3(sin(blow) * wind, 0.0, -cos(blow) * wind) - _rig_velocity)

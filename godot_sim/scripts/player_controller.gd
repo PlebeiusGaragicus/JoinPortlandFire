@@ -26,6 +26,9 @@ extends CharacterBody3D
 ##   set_crouch(active) / toggle_crouch() : same crouch as the C key, for HUD buttons and controllers.
 ##   update_smoke_exposure(in_smoke, neutral_plane_world_y, on_air, delta) : once per frame. Heights are world Y:
 ##                        floor height + SMOKE_NEUTRAL_PLANE_M, or + FirePropagationEngine stats "smoke_layer_m".
+##   apply_tool_impact_feedback(strength, dir) : camera punch + follow-through. Swing tools already call it when they connect;
+##                        a second call for the same blow only adds the strength the first one lacked.
+##   set_carrying_victim(active) / get_victim_carry_anchor() : rescue carry. The caller moves the victim to the anchor each frame.
 ##   tool_dropped       : take `last_dropped_visual` in the handler to reuse the mesh; it is freed if nobody adopts it.
 
 signal interact_requested(world_pos: Vector3, aim_origin: Vector3, aim_dir: Vector3)
@@ -58,8 +61,9 @@ const ARM_SPRINT := 3.55
 const ARM_AIM := 2.15
 const ARM_FLY := 4.30
 const FOV_WALK := 64.0
-const FOV_SPRINT := 71.0
-const FOV_AIM := 56.0
+const FOV_SPRINT := FOV_WALK + 3.5      ## Velocity-weighted: only a full sprint gets all of it
+const FOV_AIM := FOV_WALK - 4.5
+const FOV_FLY := 73.0
 const FOV_1P := 72.0
 const CAMERA_MASK := 1 | 2 | 4 | 16
 # Wall-safe camera. Every pose is solved as anchor (inside the player capsule) -> raised pivot -> shoulder -> camera,
@@ -74,7 +78,26 @@ const CAM_PIVOT_RADIUS := CAM_MARGIN + CAM_EYE_PUSH  ## Pivot clearance, so the 
 const CAM_SKIN := 0.002                 ## Overlap tolerance: a probe starting this close to a surface counts as touching
 const CAM_TIGHT := 0.65                 ## Boom length below which the body is hidden
 const CAM_FADE := 1.05                  ## Boom length at which the body starts to fade
-const CAM_EASE_OUT := 7.5               ## Spring-out rate (1/s). Pulling in is always instant
+const CAM_EASE_OUT := 7.5               ## Spring-out rate (1/s)
+const CAM_PULL_IN := 24.0               ## Boom pull-in rate (1/s), instant where easing would break CAM_MARGIN
+const CAM_OUT_HOLD := 0.10              ## Seconds a freed path must stay free before the camera moves back out
+const CAM_OUT_RAMP := 0.20              ## Seconds for the spring-out to reach its full rate
+const CAM_LOOK_RATE := 42.0             ## View rotation damping (1/s), about 24 ms of glide
+const CAM_LOOK_RATE_FOCUS := 70.0       ## Same while aiming, flowing water or in first person
+# Locomotion feel
+const STEP_MAX := 0.34                  ## Tallest curb, porch or stair riser taken without jumping
+const STEP_DECAY := 16.0                ## How fast the visual offset left by a step fades (1/s)
+const STEP_LAG_MAX := 0.45
+const COYOTE_TIME := 0.12
+const JUMP_BUFFER := 0.10
+const GROUND_ACCEL := 22.0              ## Exponential velocity response (1/s)
+const GROUND_DECEL := 18.0
+const AIR_CONTROL := 7.5
+const AIR_COAST := 4.0                  ## Airborne without input: momentum carries
+const SLIDE_TIME := 0.42
+const SLIDE_MIN_SPEED := 4.5
+const VICTIM_SPEED_SCALE := 0.62
+const TOOL_IMPACT := {"fire_axe": 1.0, "flathead_axe": 1.0, "halligan": 1.15, "pike_pole": 0.8, "ny_hook": 0.8, "vent_saw": 0.7}
 const PROP_LAYERS := 16 | 32            ## Physics layers 5 and 6: loose, liftable RigidBody3D props
 const TOOL_MASK := 1 | 2 | 4 | 16 | 32
 const HOSELINE := "hoseline"
@@ -126,6 +149,10 @@ var interact_consumed: bool = false     ## Set true inside an interact_requested
 var last_impact: Dictionary = {}        ## Ray result of the latest tool strike; empty = hit nothing
 var last_dropped_visual: Node3D = null  ## Valid during tool_dropped only
 var require_mouse_capture: bool = true  ## Mouse buttons only act while the cursor is captured
+var is_carrying_victim: bool = false    ## Read-only for other systems: use set_carrying_victim()
+var is_sliding: bool:                   ## True during the sprint-to-crouch slide
+	get:
+		return _slide_t > 0.0
 var smoke_state: Dictionary = {"in_upper_layer": false, "coughing": false, "visibility_obscure": 0.0, "thermal_stress": 0.0}
 var external_camera: bool = false      ## True while Photo Mode or a scripted shot owns the view: never claim `current`
 var camera_shoulder_side: float = 1.0   ## +1.0 right-shoulder (character left-of-center, default); -1.0 left-shoulder
@@ -182,6 +209,36 @@ var _carry_saved: Dictionary = {}
 var _carry_offset: Transform3D = Transform3D.IDENTITY
 var _carry_blend: float = 0.0
 var _carry_from: Transform3D = Transform3D.IDENTITY
+# Steps: the capsule moves at once, body and camera follow through these offsets (per physics tick, interpolated to draw)
+var _step_smooth_y: float = 0.0
+var _step_smooth_prev: float = 0.0
+var _step_nudge: Vector3 = Vector3.ZERO
+var _step_nudge_prev: Vector3 = Vector3.ZERO
+var _step_roll_t: float = 0.0           # Still rolling over the edge of the last step
+var _step_down_t: float = 0.0           # Dropping off a curb, not falling
+var _step_col: KinematicCollision3D = KinematicCollision3D.new()
+var _coyote_t: float = 0.0
+var _air_t: float = 0.0
+var _jump_buf_t: float = 0.0
+var _slide_t: float = 0.0
+var _slide_v0: float = 0.0
+var _slide_dir: Vector3 = Vector3.FORWARD
+var _turn_v: float = 0.0                # Body yaw velocity (rad/s)
+var _victim_w: float = 0.0
+var _view_yaw: float = 0.0              # Damped view angles; look_yaw / look_pitch stay the exact input
+var _view_pitch: float = 0.0
+var _boom_slack: float = 0.0            # How far past the boom goal the lens may trail without touching anything
+var _boom_hold: float = 0.0
+var _boom_ramp: float = 1.0
+var _side_hold: float = 0.0
+var _side_ramp: float = 1.0
+var _cam_shake_t: float = 0.0           # Trauma, 0..1
+var _kick: Vector3 = Vector3.ZERO       # Under-damped recoil: pitch, yaw, roll (rad)
+var _kick_v: Vector3 = Vector3.ZERO
+var _shake_clock: float = 0.0
+var _hose_shake_w: float = 0.0
+var _impact_age: float = 1.0
+var _impact_strength: float = 0.0
 
 
 func _ready() -> void:
@@ -190,7 +247,7 @@ func _ready() -> void:
 	collision_layer = 8
 	collision_mask = 1 | 2 | 4 | 16
 	floor_max_angle = deg_to_rad(54.0)
-	floor_snap_length = 0.30
+	floor_snap_length = STEP_MAX + 0.02
 	safe_margin = 0.02
 
 	collider = CollisionShape3D.new()
@@ -294,6 +351,7 @@ func set_god_mode(enabled: bool) -> void:
 	is_god_mode = enabled
 	collider.disabled = (not is_active) or is_god_mode
 	velocity = Vector3.ZERO
+	_clear_ground_state()
 	if is_god_mode:
 		_crouch_toggle = false
 		_set_crouched(false)
@@ -371,6 +429,10 @@ func update_camera_and_mesh() -> void:
 		return
 	_view_3p = 0.0 if is_first_person else 1.0
 	_body_yaw = look_yaw
+	_turn_v = 0.0
+	_view_yaw = look_yaw
+	_view_pitch = look_pitch
+	_clear_ground_state()
 	rotation.y = look_yaw
 	if character:                                                 # Child of this body: zero offset = facing look_yaw
 		character.position = Vector3.ZERO
@@ -420,7 +482,7 @@ func start_pole_slide() -> void:
 func get_aim_ray() -> Dictionary:
 	var cam := get_active_camera()
 	var o := cam.global_position
-	var d := -cam.global_transform.basis.z
+	var d := _steady_forward(cam)
 	if not is_first_person:                                       # Start level with the firefighter, not behind them
 		o += d * maxf(0.0, (head_pivot.global_position - o).dot(d))
 	var hit := _ray(o, o + d * 120.0, TOOL_MASK)
@@ -435,7 +497,7 @@ func get_crosshair_ray() -> Dictionary:
 		var fallback_d := (-global_transform.basis.z).normalized()
 		return {"origin": fallback_o, "dir": fallback_d, "cam_origin": fallback_o, "start_offset": 0.0}
 	var cam_o := cam.global_position
-	var d := (-cam.global_transform.basis.z).normalized()
+	var d := _steady_forward(cam)
 	var start_off := 0.0
 	if not is_first_person and head_pivot != null:
 		# Start slightly ahead of the firefighter's back plane so close-up rig/door/tool aims never miss
@@ -448,14 +510,62 @@ func get_crosshair_ray() -> Dictionary:
 	}
 
 
+## View direction without recoil: the cameras' own rotation only ever holds the shake, which must not move the aim.
+func _steady_forward(cam: Camera3D) -> Vector3:
+	return -(cam.get_parent() as Node3D).global_transform.basis.z.normalized()
+
+
 ## True while the trigger is held on the equipped tool.
 func is_using_tool() -> bool:
-	return _primary_down or forced_tool_use
+	return (_primary_down or forced_tool_use) and not is_carrying_victim
 
 
 ## True when a HUD should draw a reticle in third person.
 func wants_crosshair() -> bool:
 	return is_active and (is_first_person or is_aiming or is_spraying_hose)
+
+
+# =============================================================================
+# IMPACT FEEDBACK & VICTIM CARRY
+# =============================================================================
+
+## Recoil punch for a blow that connected: breached door, pulled ceiling, smashed prop, vent cut. `dir` is the world
+## direction of the blow (zero = straight ahead). Rotates the view only, so it can never push the lens into a wall.
+func apply_tool_impact_feedback(strength: float = 1.0, dir: Vector3 = Vector3.ZERO) -> void:
+	var s := clampf(strength, 0.0, 2.5)
+	if _impact_age < 0.06:                                        # Same blow reported twice: only top it up
+		s = maxf(0.0, s - _impact_strength)
+		_impact_strength += s
+	else:
+		_impact_strength = s
+	_impact_age = 0.0
+	if s <= 0.0:
+		return
+	var local := dir.normalized().rotated(Vector3.UP, -look_yaw) if dir.length_squared() > 0.0001 else Vector3.FORWARD
+	_kick_v += Vector3(-0.60 + 0.90 * maxf(0.0, local.y), -0.40 * local.x, -0.30 * local.x + 0.14) * s
+	_cam_shake_t = minf(1.0, _cam_shake_t + 0.55 * s)
+	character.apply_impact_recoil(s)
+
+
+## Start or end a rescue carry: 0.62x pace, no sprint, jump or tool use. Any equipped tool is slung out of sight meanwhile.
+func set_carrying_victim(active: bool) -> void:
+	if active == is_carrying_victim:
+		return
+	is_carrying_victim = active
+	if active:
+		if carried_object:
+			drop_carried_object()
+		is_spraying_hose = false
+		_sprinting = false
+		_sprint_latch = false
+		_jump_buf_t = 0.0
+		_slide_t = 0.0
+	character.set_carrying_victim(active)
+
+
+## Where the victim rests: on top of the right shoulder, -Z along the firefighter's chest. World space, follows the animation.
+func get_victim_carry_anchor() -> Transform3D:
+	return character.get_victim_anchor()
 
 
 # =============================================================================
@@ -571,6 +681,8 @@ func _on_tool_hit_apex(tool_id: String) -> void:
 	var at: Vector3 = hit.get("position", character.get_tool_tip())
 	if hit.get("collider") is RigidBody3D:
 		(hit["collider"] as RigidBody3D).apply_impulse(dir * 26.0, at - (hit["collider"] as RigidBody3D).global_position)
+	if not hit.is_empty():
+		apply_tool_impact_feedback(float(TOOL_IMPACT.get(actual_tool_id, 1.0)), dir)
 	tool_impact.emit(at, dir, actual_tool_id)
 
 
@@ -645,7 +757,7 @@ func find_nearest_pickup() -> RigidBody3D:
 
 ## Cradle a rigid body in both arms. It stays where it is in the scene tree.
 func pick_up_object(rb: RigidBody3D) -> bool:
-	if rb == null or carried_object or equipped_tool_id != "":
+	if rb == null or carried_object or equipped_tool_id != "" or is_carrying_victim:
 		return false
 	carried_object = rb
 	_carry_saved = {"layer": rb.collision_layer, "mask": rb.collision_mask, "freeze": rb.freeze, "mode": rb.freeze_mode}
@@ -770,6 +882,7 @@ func _sync_input_edges() -> void:
 	is_aiming = false
 	is_spraying_hose = false
 	_sprinting = false
+	_jump_buf_t = 0.0
 
 
 var forced_hose_spray: bool = false
@@ -796,8 +909,8 @@ func _read_actions(delta: float) -> void:
 		_sprint_latch = not _sprint_latch
 
 	# Primary: throw, flow water or swing (holding keeps swinging)
-	is_spraying_hose = (_primary_down or forced_hose_spray) and equipped_tool_id == HOSELINE and not _pole_sliding
-	if _primary_down and not _pole_sliding:
+	is_spraying_hose = (_primary_down or forced_hose_spray) and equipped_tool_id == HOSELINE and not _pole_sliding and not is_carrying_victim
+	if _primary_down and not _pole_sliding and not is_carrying_victim:
 		if carried_object:
 			if clicked:
 				character.trigger_tool_action(CARRY_PROP)
@@ -821,7 +934,7 @@ func _read_actions(delta: float) -> void:
 		return
 	if e:
 		request_interact()
-	if q:
+	if q and not is_carrying_victim:
 		if carried_object:
 			drop_carried_object()
 		else:
@@ -851,7 +964,21 @@ func _set_crouched(want: bool) -> void:
 		return
 	if not want and not is_god_mode and not _has_headroom():
 		return
+	if want:
+		_try_start_slide()
+	else:
+		_slide_t = 0.0
 	is_crouching = want
+
+
+## Crouching out of a sprint drops into a short slide that bleeds off into the low crawl.
+func _try_start_slide() -> void:
+	var h := Vector3(velocity.x, 0.0, velocity.z)
+	if not _sprinting or is_god_mode or is_carrying_victim or h.length() <= SLIDE_MIN_SPEED or not _has_footing():
+		return
+	_slide_t = SLIDE_TIME
+	_slide_dir = h.normalized()
+	_slide_v0 = h.length() * 1.05
 
 
 ## Capsule height for a crouch fraction. The feet stay where they are; only the top moves.
@@ -905,9 +1032,15 @@ func _process(delta: float) -> void:
 	if not global_position.is_equal_approx(_pos_cur):             # Moved from outside (teleport, exit rig)
 		if global_position.distance_to(_pos_cur) > 1.5:
 			_cam_snap = true                                      # Teleport: take the new pose at once, do not ease into it
-		_reset_interpolation()
-	var offset := _pos_prev.lerp(_pos_cur, Engine.get_physics_interpolation_fraction()) - global_position
-	var local_off := offset.rotated(Vector3.UP, -look_yaw)
+			_reset_interpolation()
+		else:                                                     # A nudge (taut hose, scripted hold): keep the smoothing
+			_pos_cur = global_position
+			_pos_prev = _pos_cur
+	var frac := Engine.get_physics_interpolation_fraction()
+	var offset := _pos_prev.lerp(_pos_cur, frac) - global_position
+	var step_off := _step_nudge_prev.lerp(_step_nudge, frac)
+	step_off.y = lerpf(_step_smooth_prev, _step_smooth_y, frac)
+	var local_off := (offset + step_off).rotated(Vector3.UP, -look_yaw)
 
 	_sync_tool_visual()
 	_update_facing(delta)
@@ -920,10 +1053,12 @@ func _process(delta: float) -> void:
 	_superman_frac = lerpf(_superman_frac, super_goal, 1.0 - exp(-7.5 * delta))
 	character.head_yaw = wrapf(look_yaw - _body_yaw, -PI, PI)
 	character.is_spraying = is_spraying_hose
-	character.update_animation(delta, velocity.rotated(Vector3.UP, -_body_yaw), is_on_floor() and not _pole_sliding, is_crouching,
+	character.sliding = is_sliding
+	character.update_animation(delta, velocity.rotated(Vector3.UP, -_body_yaw), _has_footing() and not _pole_sliding, is_crouching,
 		is_god_mode, _superman_frac, look_pitch, CARRY_PROP if carried_object else _anim_tool_id(equipped_tool_id), is_aiming)
 	_update_carried(delta)
-	_update_camera(delta, offset, hspd)
+	_update_camera(delta, offset, step_off, hspd)
+	_update_shake(delta)
 	_update_body_visibility()
 
 	_prompt_t -= delta
@@ -937,6 +1072,18 @@ func _reset_interpolation() -> void:
 	_pos_prev = _pos_cur
 	_cam_y = _pos_cur.y
 	_cam_lag = Vector3.ZERO
+	_step_smooth_y = 0.0
+	_step_smooth_prev = 0.0
+	_step_nudge = Vector3.ZERO
+	_step_nudge_prev = Vector3.ZERO
+
+
+func _clear_ground_state() -> void:
+	_coyote_t = 0.0
+	_jump_buf_t = 0.0
+	_slide_t = 0.0
+	_step_roll_t = 0.0
+	_step_down_t = 0.0
 
 
 func _sync_tool_visual() -> void:
@@ -972,15 +1119,25 @@ func _update_facing(delta: float) -> void:
 		rate = 40.0 if is_first_person else 15.0
 	elif hspd > (1.5 if is_god_mode else 0.45):
 		goal = atan2(-velocity.x, -velocity.z)
-		rate = lerpf(11.0, 7.5, clampf((hspd - 4.0) / 5.0, 0.0, 1.0))
+		rate = lerpf(13.0, 7.0, clampf((hspd - 1.5) / 7.0, 0.0, 1.0)) # Quick on the spot, wider arcs at speed
 	elif is_god_mode:
 		goal = look_yaw
 		rate = 4.0
 	var diff := wrapf(goal - _body_yaw, -PI, PI)
-	_body_yaw = wrapf(_body_yaw + clampf(diff * (1.0 - exp(-rate * delta)), -14.0 * delta, 14.0 * delta) if not is_first_person else goal, -PI, PI)
+	if is_first_person:
+		_body_yaw = wrapf(goal, -PI, PI)
+		_turn_v = 0.0
+		return
+	# The turn itself eases in and out, and may never run past its goal
+	var want_v := clampf(diff * (1.0 - exp(-rate * delta)) / maxf(delta, 0.0001), -14.0, 14.0)
+	_turn_v = lerpf(_turn_v, want_v, 1.0 - exp(-32.0 * delta))
+	var turn := _turn_v * delta
+	if turn * diff < 0.0:
+		turn = 0.0
+	_body_yaw = wrapf(_body_yaw + clampf(turn, -absf(diff), absf(diff)), -PI, PI)
 
 
-func _update_camera(delta: float, offset: Vector3, hspd: float) -> void:
+func _update_camera(delta: float, offset: Vector3, step_off: Vector3, hspd: float) -> void:
 	# 3P <-> 1P blend: the camera dollies into the helmet, then the eye camera takes over
 	_view_3p = move_toward(_view_3p, 0.0 if is_first_person else 1.0, delta / 0.30)
 	if external_camera:
@@ -995,26 +1152,52 @@ func _update_camera(delta: float, offset: Vector3, hspd: float) -> void:
 	_eye_y = lerpf(_eye_y, EYE_CROUCH if is_crouching else EYE_STAND, 1.0 - exp(-11.0 * delta))
 	_eye_y = minf(_eye_y, maxf(EYE_CROUCH, _capsule.height - 0.12))  # Rising: the lens never leads the capsule
 	var bob := 0.0
-	if is_first_person and is_on_floor() and hspd > 0.5 and not is_god_mode:
+	if is_first_person and _has_footing() and not is_sliding and hspd > 0.5 and not is_god_mode:
 		_bob_t += delta * hspd * 2.1
 		bob = sin(_bob_t) * 0.03
 	var real := global_position + offset
-	_cam_y = lerpf(_cam_y, real.y, 1.0 - exp(-(16.0 if is_on_floor() else 40.0) * delta))
-	_cam_y = clampf(_cam_y, real.y - 0.45, real.y + 0.45)
+	var soft_y := real.y + step_off.y                             # Steps are already eased; this only rounds off the rest
+	_cam_y = lerpf(_cam_y, soft_y, 1.0 - exp(-(30.0 if _has_footing() else 40.0) * delta))
+	_cam_y = clampf(_cam_y, soft_y - 0.35, soft_y + 0.35)
 	var inv := Basis(Vector3.UP, -look_yaw)
 	head_pivot.position = Vector3(0.0, _eye_y + bob, 0.0) + inv * Vector3(offset.x, _cam_y - global_position.y, offset.z)
-	head_pivot.rotation = Vector3(look_pitch, 0.0, 0.0)
+	var look_k := 1.0 if _cam_snap else 1.0 - exp(-(CAM_LOOK_RATE_FOCUS if is_first_person or is_aiming or is_spraying_hose else CAM_LOOK_RATE) * delta)
+	_view_yaw = wrapf(_view_yaw + wrapf(look_yaw - _view_yaw, -PI, PI) * look_k, -PI, PI)
+	_view_pitch = lerpf(_view_pitch, look_pitch, look_k)
+	head_pivot.rotation = Vector3(_view_pitch, wrapf(_view_yaw - look_yaw, -PI, PI), 0.0)
 
 	_update_framing(delta, hspd, _cam_snap)
-	_solve_camera(delta, offset, _cam_snap)
+	_solve_camera(delta, offset, _cam_snap, Vector3(step_off.x, 0.0, step_off.z))
 	_cam_snap = false
+
+
+## Recoil and nozzle vibration, as rotation of the camera about its own lens.
+func _update_shake(delta: float) -> void:
+	_impact_age += delta
+	_shake_clock = fposmod(_shake_clock + delta, 1000.0)
+	var n := maxi(1, ceili(delta * 120.0))
+	var h := delta / n
+	for _i in n:
+		_kick_v += (_kick * -900.0 - _kick_v * 25.0) * h          # 30 rad/s, damping ratio 0.42
+		_kick += _kick_v * h
+	_kick = _kick.limit_length(0.06)
+	_cam_shake_t = maxf(0.0, _cam_shake_t - 4.5 * delta)
+	_hose_shake_w = lerpf(_hose_shake_w, 1.0 if is_spraying_hose else 0.0, 1.0 - exp(-9.0 * delta))
+	var shake := Vector3.ZERO
+	if not external_camera:
+		var c := _shake_clock
+		var rattle := _cam_shake_t * _cam_shake_t * 0.0055
+		shake = _kick + Vector3(sin(c * 71.0), sin(c * 59.0 + 1.3), sin(c * 47.0 + 2.1) * 0.7) * rattle
+		shake += Vector3(sin(c * 63.0) * 0.0011 + sin(c * 7.3) * 0.0010, sin(c * 51.0 + 0.7) * 0.0009 + sin(c * 5.1) * 0.0008, sin(c * 43.0) * 0.0006) * _hose_shake_w
+	cam_3p.rotation = shake
+	cam_1p.rotation = shake
 
 
 ## Boom length, left-of-center over-the-shoulder offset and lens for the current state. `snap` skips all easing.
 func _update_framing(delta: float, hspd: float, snap: bool) -> void:
 	var v := _view_blend()
 	var focus := is_aiming or is_spraying_hose
-	var moving_fast := clampf((hspd - walk_speed) / maxf(0.1, sprint_speed - walk_speed), 0.0, 1.0) if _sprinting and not is_god_mode else 0.0
+	var moving_fast := clampf((hspd - walk_speed) / maxf(0.1, sprint_speed - walk_speed), 0.0, 1.0) if (_sprinting or is_sliding) and not is_god_mode else 0.0
 	var len_goal := lerpf(ARM_WALK, ARM_SPRINT, moving_fast)
 	var fov_goal := lerpf(FOV_WALK, FOV_SPRINT, moving_fast)
 	_shoulder_side_blend = camera_shoulder_side if snap else lerpf(_shoulder_side_blend, camera_shoulder_side, 1.0 - exp(-10.0 * delta))
@@ -1022,7 +1205,7 @@ func _update_framing(delta: float, hspd: float, snap: bool) -> void:
 	var side_y := lerpf(SHOULDER_Y_WALK, SHOULDER_Y_SPRINT, moving_fast)
 	if is_god_mode:
 		len_goal = lerpf(ARM_WALK + 0.4, ARM_FLY, _superman_frac)
-		fov_goal = lerpf(FOV_WALK, FOV_SPRINT + 2.0, _superman_frac)
+		fov_goal = lerpf(FOV_WALK, FOV_FLY, _superman_frac)
 		side_x_mag = lerpf(SHOULDER_X_WALK, 0.25, _superman_frac)
 		side_y = lerpf(SHOULDER_Y_WALK, 0.45, _superman_frac)
 	elif is_crouching:
@@ -1051,8 +1234,9 @@ func _view_blend() -> float:
 
 
 ## Places the shoulder pivot and camera so that neither ever enters or looks through solid geometry.
-## Obstructions pull in on the same frame; freed space is eased back into at CAM_EASE_OUT.
-func _solve_camera(delta: float, offset: Vector3, snap: bool) -> void:
+## Obstructions pull the boom in at CAM_PULL_IN, or on the same frame if easing would put the lens into a surface. Freed
+## space is eased back into at CAM_EASE_OUT once it has stayed free for CAM_OUT_HOLD, so grazing an edge cannot pump the view.
+func _solve_camera(delta: float, offset: Vector3, snap: bool, nudge: Vector3 = Vector3.ZERO) -> void:
 	var v := _view_blend()
 	var ease_k := 1.0 if snap else 1.0 - exp(-CAM_EASE_OUT * delta)
 	var head := head_pivot.global_transform.orthonormalized()
@@ -1063,7 +1247,7 @@ func _solve_camera(delta: float, offset: Vector3, snap: bool) -> void:
 
 	# Stage 1: up to head height (ceilings), then sideways (walls, door frames). Separate legs, so a wall at the
 	# shoulder slides the pivot inward along it without also dropping the camera.
-	var lift := head.origin + (cam_basis.y * _side.y + _cam_lag) * v - anchor
+	var lift := head.origin + (cam_basis.y * _side.y + _cam_lag + nudge) * v - anchor
 	var radius := CAM_PIVOT_RADIUS                                # First leg is a touch wider, so the second never starts in contact
 	var lift_free := _sweep_free(anchor, lift, radius + 3.0 * CAM_SKIN)
 	if lift_free <= 0.0:                                          # Squeezed tighter than the capsule (crowd, moving door)
@@ -1077,9 +1261,15 @@ func _solve_camera(delta: float, offset: Vector3, snap: bool) -> void:
 	var side_free := _sweep_free(raised, cam_basis.x * want_x, radius)
 	var safe_x := side_sgn * side_free
 	if snap or (safe_x * _shoulder_signed >= 0.0 and absf(safe_x) <= absf(_shoulder_signed)):
+		if absf(_shoulder_signed - safe_x) > 0.01 and side_free < absf(want_x) - 0.005:
+			_side_hold = CAM_OUT_HOLD                             # Pushed in by a wall, not by the framing
+			_side_ramp = 0.0
 		_shoulder_signed = safe_x
 	else:
-		var next_x := lerpf(_shoulder_signed, safe_x, ease_k)
+		_side_hold -= delta
+		if _side_hold <= 0.0:
+			_side_ramp = minf(1.0, _side_ramp + delta / CAM_OUT_RAMP)
+		var next_x := lerpf(_shoulder_signed, safe_x, ease_k * _side_ramp)
 		if next_x * safe_x < 0.0:
 			var opp_free := _sweep_free(raised, cam_basis.x * next_x, radius)
 			next_x = (-side_sgn) * minf(absf(next_x), opp_free)
@@ -1090,7 +1280,26 @@ func _solve_camera(delta: float, offset: Vector3, snap: bool) -> void:
 	var pivot := raised + cam_basis.x * _shoulder_signed
 
 	# Stage 2: the boom
-	_boom_len = _ease_out(_boom_len, _boom_free(anchor, pivot, cam_basis, _arm_goal * v), ease_k)
+	var free := _boom_free(anchor, pivot, cam_basis, _arm_goal * v)
+	if snap:
+		_boom_len = free
+		_boom_hold = 0.0
+		_boom_ramp = 1.0
+		_side_hold = 0.0
+		_side_ramp = 1.0
+	elif free < _boom_len:
+		if _boom_len - free > 0.01 and free < _arm_goal * v - 0.01:
+			_boom_hold = CAM_OUT_HOLD
+			_boom_ramp = 0.0
+		var eased := lerpf(_boom_len, free, 1.0 - exp(-CAM_PULL_IN * delta))
+		if eased > free + _boom_slack and not _lens_clear(pivot, pivot + cam_basis.z * eased):
+			eased = free + _boom_slack
+		_boom_len = eased
+	else:
+		_boom_hold -= delta
+		if _boom_hold <= 0.0:
+			_boom_ramp = minf(1.0, _boom_ramp + delta / CAM_OUT_RAMP)
+		_boom_len = lerpf(_boom_len, free, ease_k * _boom_ramp)
 	var z := _boom_len
 	if z < CAM_TIGHT:                                             # Back against a wall: glide through to just ahead of the eyes
 		z = lerpf(-CAM_EYE_PUSH * v, CAM_TIGHT, z / CAM_TIGHT)
@@ -1108,15 +1317,19 @@ func _ease_out(cur: float, free: float, k: float) -> float:
 
 
 ## How far a camera can back away from `pivot`: a swept sphere, four rays to the corners of the view, and a clear line
-## back to the chest at `anchor`.
+## back to the chest at `anchor`. Also sets `_boom_slack`: how much further the lens may trail and still keep CAM_MARGIN.
 func _boom_free(anchor: Vector3, pivot: Vector3, cam_basis: Basis, want: float) -> float:
+	_boom_slack = 0.0
 	if want < 0.001:
 		return 0.0
 	var motion := cam_basis.z * want
 	var free := _sweep_free(pivot, motion, CAM_RADIUS)
 	if free <= 0.0:                                               # Already touching the wall beside us: use what the pivot has
 		free = _sweep_free(pivot, motion, CAM_PIVOT_RADIUS - 2.0 * CAM_SKIN)
+	else:                                                         # A wide probe has clearance left over at the end of its path
+		_boom_slack = CAM_RADIUS - CAM_MARGIN
 	if free < minf(want, CAM_COMFORT):
+		_boom_slack = 0.0
 		# Hugging a wall would collapse the wide probe at the slightest angle; a slimmer one keeps a usable boom
 		free = maxf(free, minf(CAM_COMFORT, _sweep_free(pivot, motion, CAM_RADIUS_TIGHT)))
 	for sx: float in [-CAM_WHISKER, CAM_WHISKER]:
@@ -1124,10 +1337,13 @@ func _boom_free(anchor: Vector3, pivot: Vector3, cam_basis: Basis, want: float) 
 			var tip := motion + cam_basis.x * sx + cam_basis.y * sy
 			var hit := _ray(pivot, pivot + tip, CAMERA_MASK)
 			if not hit.is_empty():
-				free = minf(free, want * pivot.distance_to(hit["position"]) / tip.length() - CAM_MARGIN)
+				var lim := want * pivot.distance_to(hit["position"]) / tip.length() - CAM_MARGIN
+				_boom_slack = clampf(lim - minf(free, lim), 0.0, _boom_slack)
+				free = minf(free, lim)
 	free = maxf(0.0, free)
 	# The shoulder can see past a door frame or lintel that still hides the body: come in until the chest is in view
 	if not _ray(anchor, pivot + cam_basis.z * free, 1 | 2).is_empty():
+		_boom_slack = 0.0
 		var near := 0.0
 		for i in 9:
 			var mid := (near + free) * 0.5
@@ -1137,6 +1353,26 @@ func _boom_free(anchor: Vector3, pivot: Vector3, cam_basis: Basis, want: float) 
 				free = mid
 		free = maxf(0.0, near - 0.02)
 	return free
+
+
+## May the lens pass through `at` while it is being pulled in? It needs CAM_MARGIN all round and must not be inside anything.
+## A corner between it and the firefighter is fine: that lasts a few frames and shows the outside of the corner.
+func _lens_clear(pivot: Vector3, at: Vector3) -> bool:
+	_probe.radius = CAM_MARGIN
+	var q := PhysicsShapeQueryParameters3D.new()
+	q.shape = _probe
+	q.transform = Transform3D(Basis.IDENTITY, at)
+	q.collision_mask = CAMERA_MASK
+	q.exclude = _ray_exclude()
+	var space := get_world_3d().direct_space_state
+	if not space.intersect_shape(q, 1).is_empty():
+		return false
+	if _ray(pivot, at, CAMERA_MASK).is_empty():
+		return true
+	# Blocked from the pivot's side: outside a solid the way back meets its front face, inside it meets nothing
+	var back := PhysicsRayQueryParameters3D.create(at, pivot, CAMERA_MASK, _ray_exclude())
+	back.hit_back_faces = false
+	return not space.intersect_ray(back).is_empty()
 
 
 ## Distance a sphere can travel along `motion` before touching anything the camera must not enter.
@@ -1182,7 +1418,7 @@ func _set_fade_transparency(amount: float) -> void:
 
 
 func _update_body_visibility() -> void:
-	var hands_full := equipped_tool_id != "" or carried_object != null
+	var hands_full := equipped_tool_id != "" or carried_object != null or is_carrying_victim
 	var eyes := cam_1p.current
 	# In 3P hide the body once the camera is pushed into it; in 1P show arms and tool while working
 	var show_3p := (not eyes) and _fade < 0.999
@@ -1197,6 +1433,9 @@ func _update_prompt() -> void:
 		return
 	if near_brass_fire_pole():
 		context_prompt = "[E] SLIDE DOWN BRASS FIRE POLE"
+		return
+	if is_carrying_victim:
+		context_prompt = ""                                       # The rescue system owns this prompt
 		return
 	if carried_object:
 		context_prompt = "[LMB / RT] THROW  |  [Q] SET DOWN"
@@ -1228,7 +1467,7 @@ func _object_label(rb: RigidBody3D) -> String:
 
 
 func _on_footstep(_is_left: bool, _intensity: float) -> void:
-	if audio_mgr and is_active and not is_god_mode and is_on_floor():
+	if audio_mgr and is_active and not is_god_mode and _has_footing():
 		var on_grass := absf(global_position.x - (-36.03)) > 7.2 and (global_position.x < -42.5 or global_position.z < -18.0 or global_position.z > 16.0)
 		audio_mgr.play_footstep(on_grass)
 
@@ -1243,6 +1482,11 @@ func _physics_process(delta: float) -> void:
 	_pos_prev = _pos_cur if _pos_cur.distance_to(global_position) < 0.01 else global_position
 	_read_actions(delta)
 	_step_crouch(delta)
+	_step_smooth_prev = _step_smooth_y
+	_step_nudge_prev = _step_nudge
+	_step_smooth_y *= exp(-STEP_DECAY * delta)
+	_step_nudge *= exp(-STEP_DECAY * delta)
+	_victim_w = move_toward(_victim_w, 1.0 if is_carrying_victim else 0.0, delta / 0.35)
 	_move(delta)
 	_pos_cur = global_position
 	if is_spraying_hose and not input_blocked:
@@ -1254,7 +1498,103 @@ func _physics_process(delta: float) -> void:
 		hose_spray_tick.emit(tip, dir, delta)
 
 
+## Standing on something, counting the instants spent dropping off a curb or rolling over the edge of a step.
+func _has_footing() -> bool:
+	return is_on_floor() or (not is_god_mode and velocity.y <= 0.0 and (_step_down_t > 0.0 or _air_t < 0.06))
+
+
+## Will a falling firefighter touch down within the jump buffer?
+func _landing_soon() -> bool:
+	if velocity.y >= 0.0:
+		return false
+	var drop := -velocity.y * JUMP_BUFFER + 0.5 * gravity_acc * JUMP_BUFFER * JUMP_BUFFER
+	return not _ray(global_position + Vector3.UP * 0.1, global_position + Vector3.DOWN * drop, collision_mask).is_empty()
+
+
+## move_and_slide with curbs and stairs. The capsule goes up or down at once; `_step_smooth_y` hides the jump.
+func _slide_with_steps(delta: float) -> void:
+	var was_floor := is_on_floor()
+	var from := global_position
+	if velocity.y <= 0.0 and (was_floor or _coyote_t > 0.0) and _try_step_up(delta):
+		_step_roll_t = 0.12
+	move_and_slide()
+	var moved := global_position - from
+	var run := Vector2(moved.x, moved.z).length()
+	if is_on_floor():
+		_step_down_t = 0.0
+		if was_floor and moved.y < -(run * 1.4 + 0.012):          # Steeper than any walkable slope: snapped down a step
+			_soften_step(moved.y)
+	elif was_floor and velocity.y <= 0.0:
+		# The round capsule hangs on the edge where floor snapping cannot reach: a curb, or a real drop?
+		var c := global_position
+		if not _ray(c + Vector3.UP * 0.1, c + Vector3.DOWN * (STEP_MAX + 0.04), collision_mask).is_empty():
+			_step_down_t = 0.20
+	if _step_roll_t > 0.0:
+		_step_roll_t -= delta
+		if moved.y > 0.0:
+			_soften_step(moved.y)
+	elif _step_down_t > 0.0 and moved.y < 0.0:
+		_soften_step(moved.y)
+	_step_down_t = maxf(0.0, _step_down_t - delta)
+
+
+func _soften_step(dy: float) -> void:
+	_step_smooth_y = clampf(_step_smooth_y - dy, -STEP_LAG_MAX, STEP_LAG_MAX)
+
+
+## Lifts the capsule over a riser of up to STEP_MAX that blocks this tick's motion. Costs one shape test when nothing does.
+func _try_step_up(delta: float) -> bool:
+	var motion := Vector3(velocity.x, 0.0, velocity.z) * delta
+	if motion.length() < 0.25 * delta:
+		return false
+	if is_on_floor():
+		motion = motion.slide(get_floor_normal())
+	var xf := global_transform
+	# Look a little past the body's safe margin: a riser it already rests against is further away than a slow tick's motion
+	if not test_move(xf, motion + motion.normalized() * (safe_margin + 0.015), _step_col, 0.001, false, 4):
+		return false
+	var min_ny := cos(floor_max_angle)
+	for i in _step_col.get_collision_count():
+		var n := _step_col.get_normal(i)
+		var inward := Vector3(-n.x, 0.0, -n.z)
+		if n.y >= min_ny or n.y < -0.1 or inward.length() < 0.1 or inward.dot(motion) <= 0.0:
+			continue
+		var body := _step_col.get_collider(i)
+		if body is CharacterBody3D or (body is RigidBody3D and not (body as RigidBody3D).freeze):
+			continue                                              # People and loose props are shouldered aside, not climbed
+		inward = inward.normalized()
+		var at := _step_col.get_position(i)
+		var probe := Vector3(at.x, xf.origin.y, at.z) + inward * 0.05
+		var top := _ray(probe + Vector3.UP * (STEP_MAX + 0.03), probe + Vector3.UP * 0.02, collision_mask)
+		if top.is_empty() or (top["normal"] as Vector3).y < min_ny:
+			continue
+		var rise := (top["position"] as Vector3).y - xf.origin.y
+		if rise > STEP_MAX + 0.005:
+			continue
+		var up := Vector3.UP * (rise + 0.02)
+		if test_move(xf, up):
+			continue
+		# Far enough over the edge for the capsule's round foot to rest on it instead of sliding back off
+		var edge := (at - xf.origin).dot(inward)
+		var nudge := inward * clampf(edge - 0.20 - motion.dot(inward), 0.0, 0.12)
+		var flat := Vector3(motion.x, 0.0, motion.z) + nudge
+		if test_move(xf.translated(up), flat, _step_col) and _step_col.get_travel().dot(inward) < edge - 0.22:
+			return false
+		global_position += up + nudge
+		_step_nudge = (_step_nudge - nudge).limit_length(0.15)
+		return true
+	return false
+
+
 func _move(delta: float) -> void:
+	_jump_buf_t = maxf(0.0, _jump_buf_t - delta)
+	if is_on_floor() and not is_god_mode:
+		_coyote_t = COYOTE_TIME
+		_air_t = 0.0
+	else:
+		_coyote_t = maxf(0.0, _coyote_t - delta)
+		_air_t += delta
+
 	if _pole_sliding and world_data:
 		global_position.y = move_toward(global_position.y, world_data.st9_z0 + 0.25, 7.5 * delta)
 		if global_position.y <= world_data.st9_z0 + 0.30:
@@ -1263,18 +1603,19 @@ func _move(delta: float) -> void:
 
 	if input_blocked:
 		_sprinting = false
+		_slide_t = 0.0
 		_jump_was_pressed = Input.is_key_pressed(KEY_SPACE) or Input.is_joy_button_pressed(0, JOY_BUTTON_A)
 		if is_god_mode:
 			velocity = Vector3.ZERO
 			return
-		var stop_grip := 1.0 - exp(-(12.0 if is_on_floor() else 4.0) * delta)
+		var stop_grip := 1.0 - exp(-(GROUND_DECEL if is_on_floor() else AIR_COAST) * delta)
 		velocity.x = lerpf(velocity.x, 0.0, stop_grip)
 		velocity.z = lerpf(velocity.z, 0.0, stop_grip)
 		if not is_on_floor():
 			velocity.y -= gravity_acc * delta
 		else:
 			velocity.y = -0.25
-		move_and_slide()
+		_slide_with_steps(delta)
 		if world_data:
 			var dem_y_b := world_data.sample_height(global_position.x, global_position.z)
 			if global_position.y < dem_y_b - 0.10:
@@ -1286,12 +1627,15 @@ func _move(delta: float) -> void:
 	var jump_now := Input.is_key_pressed(KEY_SPACE) or Input.is_joy_button_pressed(0, JOY_BUTTON_A)
 	var jump_just_pressed := jump_now and not _jump_was_pressed
 	_jump_was_pressed = jump_now
-	if jump_just_pressed:
+	var can_jump := is_on_floor() or (_coyote_t > 0.0 and velocity.y <= 0.0)
+	if jump_just_pressed and (is_god_mode or not is_carrying_victim):
 		var now_ms := Time.get_ticks_msec()
 		var dt_ms := now_ms - _last_jump_press_ms
 		_last_jump_press_ms = now_ms
 		if not is_god_mode:
-			if (not is_on_floor()) or dt_ms <= 420:
+			if dt_ms > 420 and (can_jump or _landing_soon()):     # Just off a ledge or just about to land: an ordinary jump
+				_jump_buf_t = JUMP_BUFFER + delta
+			else:
 				# DOUBLE-JUMP ENGAGES SUPERMAN FLIGHT MODE!
 				var v := velocity
 				set_god_mode(true)
@@ -1345,31 +1689,53 @@ func _move(delta: float) -> void:
 	var dir := yaw_basis.x * ix + yaw_basis.z * iz
 	dir.y = 0.0
 	if dir.length() > 1.0: dir = dir.normalized()
-	_sprinting = sprint and not (is_aiming or is_spraying_hose or is_crouching) and dir.length() > 0.1
+	_sprinting = sprint and not (is_aiming or is_spraying_hose or is_crouching or is_carrying_victim) and dir.length() > 0.1
 	var spd_w := sprint_speed if _sprinting else walk_speed
 	if is_crouching: spd_w = crouch_speed
 	if is_aiming: spd_w = minf(spd_w, aim_speed)
 	if is_spraying_hose: spd_w = minf(spd_w, spray_speed)
 	if character.is_tool_action_active(): spd_w = minf(spd_w, walk_speed * 0.5)
 	if is_instance_valid(carried_object): spd_w *= clampf(1.0 - carried_object.mass / 120.0, 0.55, 1.0)
-	var grip := 1.0 - exp(-(12.0 if is_on_floor() else 4.0) * delta)
-	velocity.x = lerpf(velocity.x, dir.x * spd_w, grip)
-	velocity.z = lerpf(velocity.z, dir.z * spd_w, grip)
-
-	if not is_on_floor():
-		velocity.y -= gravity_acc * delta
+	spd_w *= lerpf(1.0, VICTIM_SPEED_SCALE, _victim_w)
+	if _slide_t > 0.0 and not can_jump:
+		_slide_t = 0.0                                            # Slid off an edge
+	if _slide_t > 0.0:
+		_slide_t = maxf(0.0, _slide_t - delta)
+		var u := 1.0 - _slide_t / SLIDE_TIME
+		if dir.length() > 0.1 and dir.dot(_slide_dir) > 0.0:      # A little steering, no reversing
+			_slide_dir = _slide_dir.slerp(dir.normalized(), 1.0 - exp(-2.5 * delta)).normalized()
+		var v_slide := lerpf(_slide_v0, crouch_speed, u * u)
+		velocity.x = _slide_dir.x * v_slide
+		velocity.z = _slide_dir.z * v_slide
 	else:
+		var wants_move := dir.length() > 0.1
+		var rate := (GROUND_ACCEL if wants_move else GROUND_DECEL) if _has_footing() else (AIR_CONTROL if wants_move else AIR_COAST)
+		var grip := 1.0 - exp(-rate * delta)
+		velocity.x = lerpf(velocity.x, dir.x * spd_w, grip)
+		velocity.z = lerpf(velocity.z, dir.z * spd_w, grip)
+
+	if is_on_floor():
 		velocity.y = -0.25
-		if jump_just_pressed:
-			if is_crouching:
-				_crouch_toggle = false                            # First press stands up
-				_set_crouched(false)
-			else:
-				velocity.y = jump_velocity
-				if audio_mgr: audio_mgr.play_jump()
+	else:
+		velocity.y -= gravity_acc * delta
+		if _step_down_t > 0.0:
+			velocity.y = minf(velocity.y, -3.0)                   # Put the foot down instead of floating off the curb
+	if _jump_buf_t > 0.0 and can_jump:
+		_jump_buf_t = 0.0
+		if is_crouching:
+			_crouch_toggle = false                                # First press stands up
+			_set_crouched(false)
+		else:
+			velocity.y = jump_velocity
+			_coyote_t = 0.0
+			_step_down_t = 0.0
+			_step_roll_t = 0.0
+			if audio_mgr: audio_mgr.play_jump()
 
 	var push_v := Vector3(velocity.x, 0.0, velocity.z)
-	move_and_slide()
+	_slide_with_steps(delta)
+	if _slide_t > 0.0 and _slide_t < SLIDE_TIME - 0.05 and Vector2(get_real_velocity().x, get_real_velocity().z).length() < 1.0:
+		_slide_t = 0.0                                            # Ran into something solid
 	for i in get_slide_collision_count():                         # Shoulder loose props out of the way
 		var col := get_slide_collision(i)
 		var rb := col.get_collider() as RigidBody3D
@@ -1382,5 +1748,6 @@ func _move(delta: float) -> void:
 	if world_data:
 		var dem_y := world_data.sample_height(global_position.x, global_position.z)
 		if global_position.y < dem_y - 0.10:
+			_soften_step(dem_y + 0.05 - global_position.y)
 			global_position.y = dem_y + 0.05
 			velocity.y = maxf(0.0, velocity.y)

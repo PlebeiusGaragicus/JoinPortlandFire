@@ -1256,6 +1256,25 @@ func get_fire_center() -> Vector3:
 	return _frame.origin + Vector3.UP * 1.2
 
 
+## The burning compartment, for placing people and props inside it. `frame` has its origin on the floor at the middle of the
+## compartment; the walls are at +-half.x and +-half.y (local Z). `outer` is the whole facade rectangle in the same frame.
+func get_active_compartment_info() -> Dictionary:
+	return {
+		"active": _active, "extinguished": _extinguished, "frame": _frame, "half": _half, "outer": _outer,
+		"floor_y": _floor_y, "ceiling_y": _ceiling_y, "address": _address, "flashover": _flashed,
+		"room_avg_temp_c": _average_temp(ROOM) if not cells.is_empty() else AMBIENT_C,
+	}
+
+
+## Footprint records whose centre lies within `radius` of p (horizontally). One pass over the city: not for every frame.
+func get_buildings_near(p: Vector3, radius: float) -> Array[Dictionary]:
+	var out: Array[Dictionary] = []
+	for b in _buildings:
+		if absf(float(b["x"]) - p.x) < radius and absf(float(b["z"]) - p.z) < radius:
+			out.append(b)
+	return out
+
+
 func get_smoke_neutral_plane_y() -> float:
 	if not _active or _extinguished or cells.is_empty():
 		return _floor_y + 10.0

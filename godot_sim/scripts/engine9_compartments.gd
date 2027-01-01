@@ -35,8 +35,8 @@ const REAR_BED_GLB := "rear_hosebed_supply.glb"
 
 const LAYER_EXTERIOR := 2      # Same layer as the Pierce shell: excluded from the driver's cab camera
 const LAYER_WORLD := 1         # Tools leave the rig once they are in a firefighter's hands
-const REACH_M := 2.3
-const DOOR_TIME := 0.55
+const REACH_M := 2.85          # Generous zero-friction reach with smart camera-facing tool priority
+const DOOR_TIME := 0.35        # Snappy, butter-smooth roll-up door glide
 const LIGHT_POOL := 3          # One light per open bay, for the bays nearest the camera
 
 # Door GLB dimensions
@@ -51,7 +51,7 @@ const SIDE_FACE_X := 1.070
 const REAR_FACE_Z := 4.715     # Front of the livery kit's chevron panel
 const BED_POS := Vector3(0.0, 2.845, 0.36)
 const CROSSLAY_Z := [0.188, 0.532]                    # Red front bay, blue rear bay
-const CROSSLAY_AIM := 0.16                            # Looking within 9 degrees of a hose end picks it
+const CROSSLAY_AIM := 0.34                            # Generous ~19.5 deg magnetic cone when looking up at crosslay ends
 # The supply bed is sunk into the rear deck above the chevrons: opening cut through the shell, and the bed's floor centre
 const REAR_BED_CUT := AABB(Vector3(-0.730, 2.60, 3.437), Vector3(1.460, 0.52, 1.136))
 const REAR_BED_POS := Vector3(0.0, 2.455, 4.005)
@@ -72,6 +72,32 @@ const TOOLS := {
 }
 
 const LINE_IDS := {"hoseline": "preconnect_1", "hoseline_2": "preconnect_2"}     # rack slot -> pump discharge
+const TOOL_SHORT_NAMES := {
+	"hoseline": "Preconnect #1",
+	"hoseline_2": "Preconnect #2",
+	"fire_axe": "Pickhead Axe",
+	"halligan": "Halligan",
+	"pike_pole": "Pike Pole",
+	"ny_hook": "NY Roof Hook",
+	"extinguisher": "Extinguisher",
+	"hydrant_wrench": "Hydrant Wrench",
+	"traffic_cone": "Traffic Cones",
+	"flathead_axe": "Flathead Axe",
+	"holmatro": "Holmatro Jaws",
+}
+const TOOL_PREVIEW_PRIORITY := {
+	"holmatro": 0,
+	"hoseline": 1,
+	"hoseline_2": 2,
+	"fire_axe": 3,
+	"halligan": 4,
+	"pike_pole": 5,
+	"ny_hook": 6,
+	"hydrant_wrench": 7,
+	"flathead_axe": 8,
+	"traffic_cone": 9,
+	"extinguisher": 10,
+}
 
 # side: -1 driver, +1 officer, 0 rear. u0..u1 runs along the truck's Z (X for the rear bay), y0..y1 is height.
 # Openings follow the doors on the shell. Officer doors stop below the belt stripe to clear the ground ladder,
@@ -114,6 +140,9 @@ class Bay:
 	var marking: Node3D              # Belt stripe or chevrons cut from the livery kit
 	var rail: Node3D
 	var led: MeshInstance3D
+	var highlight_rim: MeshInstance3D
+	var highlight_mat: StandardMaterial3D
+	var highlight_alpha: float = 0.0
 	var slots: Array[Slot] = []
 	var is_open: bool = false
 	var t: float = 0.0               # 0 closed .. 1 open
@@ -201,6 +230,9 @@ var _mat_line_blue: StandardMaterial3D
 var _bed_lines := {"hoseline": [], "hoseline_2": []}     # crosslay props shown while the line is stowed
 var _rear_load: Array[Node3D] = []
 var _rear_storz: Node3D
+var _highlighted_bay: Bay = null
+var _highlight_hold_t: float = 0.0
+var _rim_pulse_t: float = 0.0
 
 var _sfx: AudioStreamPlayer3D
 var _sfx_stop_s: float = 0.0
@@ -340,7 +372,43 @@ func _build_bay(def: Dictionary) -> Bay:
 	header.position.y = h
 	header.scale.x = w
 	_build_frame(b)
+	_build_highlight_rim(b)
 	return b
+
+
+func _build_highlight_rim(b: Bay) -> void:
+	## Subtle golden pulsing highlight rim around the compartment trim, parented directly under
+	## Engine9_Compartments (outside b.root) so InteractionHighlighter never duplicates its material.
+	var w := b.size.x
+	var h := b.size.y
+	var st := SurfaceTool.new()
+	for q: Array in [
+		[Vector3(-w * 0.5 - 0.012, h * 0.5, 0.020), Vector3(0.016, h + 0.044, 0.018)],
+		[Vector3(w * 0.5 + 0.012, h * 0.5, 0.020), Vector3(0.016, h + 0.044, 0.018)],
+		[Vector3(0.0, h + 0.012, 0.020), Vector3(w + 0.044, 0.016, 0.018)],
+		[Vector3(0.0, -0.012, 0.020), Vector3(w + 0.044, 0.016, 0.018)],
+	]:
+		var bm := BoxMesh.new()
+		bm.size = q[1]
+		st.append_from(bm, 0, Transform3D(Basis.IDENTITY, q[0]))
+	var mat := StandardMaterial3D.new()
+	mat.albedo_color = Color(1.0, 0.82, 0.28, 0.0)
+	mat.emission_enabled = true
+	mat.emission = Color(1.0, 0.78, 0.22)
+	mat.emission_energy_multiplier = 1.6
+	mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	var mi := MeshInstance3D.new()
+	mi.name = "HighlightRim_" + b.id
+	mi.mesh = st.commit()
+	mi.transform = b.root.transform
+	mi.material_override = mat
+	mi.layers = LAYER_EXTERIOR
+	mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	mi.visible = false
+	add_child(mi)
+	b.highlight_rim = mi
+	b.highlight_mat = mat
 
 
 func _build_frame(b: Bay) -> void:
@@ -957,12 +1025,39 @@ func _process(delta: float) -> void:
 			_apply_door(b)
 		busy = busy or b.is_open or b.t > 0.0
 	_update_lights()
+	busy = _update_highlight_rims(delta) or busy
 	if _sfx_stop_s > 0.0:
 		busy = true
 		_sfx_stop_s -= delta
 		if _sfx_stop_s <= 0.0:
 			_sfx.stop()
 	set_process(busy)
+
+
+func _update_highlight_rims(delta: float) -> bool:
+	if _highlight_hold_t > 0.0:
+		_highlight_hold_t = maxf(0.0, _highlight_hold_t - delta)
+		if _highlight_hold_t <= 0.0:
+			_highlighted_bay = null
+	_rim_pulse_t += delta
+	var any_active := _highlighted_bay != null
+	for b in bays:
+		if b.highlight_rim == null or b.highlight_mat == null:
+			continue
+		var target_a := 0.0
+		if b == _highlighted_bay:
+			var pulse := 0.5 + 0.5 * sin(_rim_pulse_t * 4.6)
+			target_a = lerpf(0.46, 0.80, pulse) if not b.is_open else lerpf(0.20, 0.36, pulse)
+		b.highlight_alpha = move_toward(b.highlight_alpha, target_a, delta * 4.8)
+		var vis := b.highlight_alpha > 0.01
+		b.highlight_rim.visible = vis
+		if vis:
+			any_active = true
+			var gold := Color(1.0, 0.80, 0.24, b.highlight_alpha) if not b.is_open else Color(1.0, 0.88, 0.44, b.highlight_alpha)
+			b.highlight_mat.albedo_color = gold
+			b.highlight_mat.emission = Color(gold.r, gold.g, gold.b)
+			b.highlight_mat.emission_energy_multiplier = lerpf(1.0, 2.0, b.highlight_alpha)
+	return any_active
 
 
 func _update_lights() -> void:
@@ -988,12 +1083,41 @@ func _update_lights() -> void:
 
 # --- INTERACTION ----------------------------------------------------------------------------------
 
+func get_bay_contents_preview(bay_id: String) -> String:
+	## Clear summary of stocked tools inside a bay so players see what is inside BEFORE opening it.
+	var b := _bay(bay_id)
+	if b == null:
+		return ""
+	if b.side == 0 and b.slots.is_empty():
+		return "SCBA & Reserve Hose"
+	var stocked: Array[Slot] = []
+	for s in b.slots:
+		if s.count > 0:
+			stocked.append(s)
+	stocked.sort_custom(func(p: Slot, q: Slot) -> bool:
+		return int(TOOL_PREVIEW_PRIORITY.get(p.tool_id, 99)) < int(TOOL_PREVIEW_PRIORITY.get(q.tool_id, 99))
+	)
+	var names: PackedStringArray = []
+	for s in stocked:
+		var short_nm := String(TOOL_SHORT_NAMES.get(s.tool_id, TOOLS[s.tool_id].name))
+		if not (short_nm in names):
+			names.append(short_nm)
+	if names.is_empty():
+		return "Empty"
+	return " / ".join(names)
+
+
 func get_prompt_for_player(player_pos: Vector3, player_held_tool: String) -> Dictionary:
 	var r := _resolve(player_pos, player_held_tool)
 	var out := {"found": false, "prompt": "", "action": "", "compartment_id": "", "tool_id": "", "dist_m": r.dist}
 	if r.bay == null:
+		_highlighted_bay = null
 		return out
 	var b: Bay = r.bay
+	_highlighted_bay = b if not r.crosslay else null
+	_highlight_hold_t = 0.35 if _highlighted_bay != null else 0.0
+	if _highlighted_bay != null:
+		set_process(true)
 	out.found = true
 	out.action = r.action
 	out.compartment_id = b.id
@@ -1005,13 +1129,23 @@ func get_prompt_for_player(player_pos: Vector3, player_held_tool: String) -> Dic
 		return out
 	if LINE_IDS.has(r.tool):
 		out.tool_id = "hoseline"
-	var title := b.label if b.side == 0 else "Compartment %s — %s" % [b.id, b.label]
+	var bay_name := "Rear Bay" if b.side == 0 else "Bay " + b.id
 	var short := "Rear Bay" if b.side == 0 else b.id
+	var held_slot := _slot_id(player_held_tool)
 	match r.action:
-		"open": out.prompt = "[E] Open " + title
-		"close": out.prompt = "[E] Close " + title
-		"grab": out.prompt = "[E] Grab %s  |  [G] Close %s" % [TOOLS[r.tool].name, short]
-		"stow": out.prompt = "[E] Stow %s back in %s" % [TOOLS[r.tool].name, short]
+		"open":
+			var home := _slot_for(b, held_slot) if held_slot != "" else null
+			if home and home.count < home.rack.size():
+				out.prompt = "[E] Open %s (Stow %s)" % [bay_name, String(TOOL_SHORT_NAMES.get(held_slot, TOOLS[held_slot].name))]
+			else:
+				var preview := get_bay_contents_preview(b.id)
+				out.prompt = "[E] Open %s (%s)" % [bay_name, preview] if preview != "" else ("[E] Open " + bay_name)
+		"close":
+			out.prompt = "[E] Close %s — %s" % [bay_name, b.label]
+		"grab":
+			out.prompt = "[E] Grab %s (%s)  |  [G] Close %s" % [TOOLS[r.tool].name, bay_name, short]
+		"stow":
+			out.prompt = "[E] Stow %s in %s" % [TOOLS[r.tool].name, bay_name]
 	return out
 
 
@@ -1126,13 +1260,13 @@ func _slot_id(held: String) -> String:
 
 func _crosslay_at(player_pos: Vector3, held: String) -> String:
 	## Slot of the preconnect within reach on top of the rig, or "". Doors keep their own fronts: the crosslay answers from the
-	## pillar between them (front half red, rear half blue), or from anywhere close by while looking up at a hose end.
+	## pillar between them (front half red, rear half blue), or generously from anywhere close by while looking up at a hose end.
 	var rig := engine9.visual_pivot.global_transform
 	var p := rig.affine_inverse() * player_pos
-	if absf(p.x) < 1.0 or absf(p.x) > 2.45 or p.z < -0.55 or p.z > 1.25 or p.y < -1.2 or p.y > 1.4:
+	if absf(p.x) < 0.85 or absf(p.x) > 3.10 or p.z < -0.85 or p.z > 1.55 or p.y < -1.4 or p.y > 1.8:
 		return ""
 	var want := ""
-	var cam := get_viewport().get_camera_3d()
+	var cam := get_viewport().get_camera_3d() if is_inside_tree() else null
 	if cam:
 		var best := CROSSLAY_AIM
 		for k in range(2):
@@ -1141,7 +1275,7 @@ func _crosslay_at(player_pos: Vector3, held: String) -> String:
 			if ang < best:
 				best = ang
 				want = "hoseline_2" if k == 1 else "hoseline"
-	if want == "" and p.z > 0.47 and p.z < 0.66:
+	if want == "" and p.z > 0.43 and p.z < 0.70:
 		want = "hoseline" if p.z < 0.565 else "hoseline_2"
 	if want == "":
 		return ""
@@ -1156,19 +1290,40 @@ func _crosslay_at(player_pos: Vector3, held: String) -> String:
 	return ""
 
 
+func _slot_world_pos(b: Bay, s: Slot) -> Vector3:
+	if s.count > 0 and s.count <= s.rack.size():
+		var prop := s.rack[s.count - 1]
+		if is_instance_valid(prop) and prop.is_inside_tree():
+			return prop.global_position
+	return b.root.global_transform * Vector3(s.local_x, b.size.y * 0.5, -b.size.z * 0.45)
+
+
 func _resolve(player_pos: Vector3, held_id: String) -> Dictionary:
 	var r := {"bay": null, "action": "", "tool": "", "slot": null, "dist": INF, "crosslay": false}
 	if not _ready_done:
 		return r
 	var held := _slot_id(held_id)
+	var cam := get_viewport().get_camera_3d() if is_inside_tree() else null
+	var cam_pos := cam.global_position if cam else Vector3.ZERO
+	var cam_fwd := (-cam.global_basis.z).normalized() if cam else Vector3.ZERO
 	var best: Bay = null
-	var best_d := INF
+	var best_score := INF
 	for b in bays:
 		var d := _distance_to(b, player_pos)
-		if d < REACH_M and held != "" and _slot_for(b, held):
-			d -= REACH_M                    # a held tool's own bay wins over its neighbours
-		if d < best_d:
-			best_d = d
+		if d >= REACH_M:
+			continue
+		var score := d
+		if held != "" and _slot_for(b, held):
+			score -= REACH_M                    # a held tool's own bay wins over its neighbours
+		if b.is_open:
+			score -= 0.22                       # open bay stays magnetically sticky for 1-press grab
+		if cam != null:
+			var b_center := b.root.global_transform * Vector3(0.0, b.size.y * 0.5, 0.0)
+			var to_b := (b_center - cam_pos).normalized()
+			var align := clampf(cam_fwd.dot(to_b), -1.0, 1.0)
+			score += (1.0 - align) * 0.72 * smoothstep(0.4, 1.4, d)
+		if score < best_score:
+			best_score = score
 			best = b
 	if best == null:
 		return r
@@ -1195,12 +1350,20 @@ func _resolve(player_pos: Vector3, held_id: String) -> Dictionary:
 		else:
 			r.action = "close"
 		return r
-	# Empty hands: the racked tool the player is standing closest to
+	# Empty hands + open bay: smart 1-press grab picking the closest tool you're facing!
 	var px := (best.root.global_transform.affine_inverse() * player_pos).x
-	var near := INF
+	var best_slot_score := INF
 	for s in best.slots:
-		if s.count > 0 and absf(s.local_x - px) < near:
-			near = absf(s.local_x - px)
+		if s.count <= 0:
+			continue
+		var dx := absf(s.local_x - px)
+		var slot_score := dx
+		if cam != null:
+			var tpos := _slot_world_pos(best, s)
+			var ang := cam_fwd.angle_to(tpos - cam_pos)
+			slot_score = ang * 1.85 + dx * 0.35
+		if slot_score < best_slot_score:
+			best_slot_score = slot_score
 			r.slot = s
 			r.tool = s.tool_id
 	r.action = "grab" if r.slot else "close"
@@ -1218,7 +1381,7 @@ func _distance_to(b: Bay, player_pos: Vector3) -> float:
 	## Ground-plane distance to the middle of the door; INF from the wrong side of the rig, the roof or the air.
 	var p := b.root.global_transform.affine_inverse() * player_pos
 	var above_ground := p.y + b.root.position.y
-	if p.z < -0.05 or above_ground < -1.2 or above_ground > 1.4:
+	if p.z < -0.20 or above_ground < -1.4 or above_ground > 1.8:
 		return INF
 	return Vector2(p.x, p.z).length()
 
@@ -1227,10 +1390,12 @@ func _set_stock(s: Slot, count: int) -> void:
 	var back := count > s.count
 	s.count = count
 	for i in range(s.rack.size()):
-		s.rack[i].visible = i < count
+		if is_instance_valid(s.rack[i]):
+			s.rack[i].visible = i < count
 	if LINE_IDS.has(s.tool_id):
 		for n: Node3D in _bed_lines[s.tool_id]:
-			n.visible = count > 0
+			if is_instance_valid(n):
+				n.visible = count > 0
 		if back:
 			hoseline_returned.emit(LINE_IDS[s.tool_id])
 
@@ -1492,7 +1657,7 @@ func _bake_rattle(opening: bool) -> PackedVector2Array:
 	## Slats clattering over the drum: a quickening train of ringing clicks, drum rumble and an end stop.
 	var rng := RandomNumberGenerator.new()
 	rng.seed = 909 if opening else 910
-	var n := int(22050.0 * 0.68)
+	var n := int(22050.0 * (DOOR_TIME + 0.14))
 	var s := PackedFloat32Array()
 	s.resize(n)
 	var t := 0.012
