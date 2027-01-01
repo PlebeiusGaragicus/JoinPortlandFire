@@ -68,6 +68,21 @@ func _ready() -> void:
 	_playback = _player.get_stream_playback() as AudioStreamGeneratorPlayback
 
 
+## Silences the siren for good and lets go of the generator stream, so nothing is left behind when the game quits. The
+## audio thread frees the playback on its next mix: wait a frame or two before calling get_tree().quit().
+func shutdown() -> void:
+	set_process(false)
+	siren_mode = 0
+	air_horn_active = false
+	_horn_env = 0.0
+	_electronic_env = 0.0
+	_rotor_hz = 0.0
+	_playback = null
+	if is_instance_valid(_player):
+		_player.stop()
+		_player.stream = null
+
+
 func cycle_siren() -> String:
 	siren_mode = (siren_mode + 1) % 4
 	return get_siren_label()

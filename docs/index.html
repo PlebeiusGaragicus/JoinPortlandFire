@@ -901,7 +901,7 @@
           <div class="cta-row" id="heroCtaRow">
             <button id="playLiteBtn" class="btn btn-pwa" type="button">
               <span id="playLiteIcon">📱</span>
-              <span id="playLiteLabel">Play iPhone Mobile PWA (Fast ~18 MB)</span>
+              <span id="playLiteLabel">Play V14 iPhone Safari WebGL2 PWA</span>
             </button>
             <button id="playDemoBtn" class="btn btn-desktop" type="button">
               <span id="playDemoIcon">▶</span>
@@ -913,10 +913,10 @@
           </div>
           <div id="demoStatusBadge" class="demo-status" role="status" aria-live="polite">
             <span class="dot"></span>
-            <span id="demoStatusText">Probing <code>play/lite/index.html</code> &amp; <code>play/index.html</code> for live WebGL2 builds…</span>
+            <span id="demoStatusText">Probing <code>play/lite/index.html</code> (V14 iPhone Safari PWA) &amp; <code>play/index.html</code>…</span>
           </div>
-          <div id="pwaInstallHint" class="pwa-install-hint" role="note">
-            <span id="pwaInstallText"><strong>Install as App:</strong> On iPhone Safari, tap <strong>Share ↑</strong> → <strong>Add to Home Screen</strong> for fullscreen offline Station 9!</span>
+          <div id="pwaInstallHint" class="pwa-install-hint visible" role="note">
+            <span id="pwaInstallText"><strong>V14 iPhone Options:</strong> Tap <strong>Share ↑ → Add to Home Screen</strong> for fullscreen landscape WebGL2 PWA (solid walls &amp; vehicles, CoD thumbstick + inertia look, direct touch 3D pump panel &amp; Linux live diagnostics) — or build the <strong>60 FPS Native iOS Metal App</strong> for Xcode / TestFlight via <code>scripts/build_ios_xcode_project.py</code>.</span>
             <button id="pwaInstallBtn" class="btn-mini" type="button" hidden>＋ Install App</button>
           </div>
         </div>
@@ -930,8 +930,8 @@
             loading="eager"
           />
           <div class="hero-caption">
-            <span><strong>V13 Live Capture</strong> • Metal 4.0 Forward+ (31–56 FPS)</span>
-            <span>560+ AI Facades • Direct 3D Pump Panel • Rescue &amp; PPV</span>
+            <span><strong>V14 Desktop + iPhone</strong> • Metal 4.0 (31–56 FPS) &amp; iOS Mobile</span>
+            <span>680+ AI Facades • Direct 3D Pump Panel • 4.74 MB Safari PWA</span>
           </div>
         </div>
       </div>
@@ -939,20 +939,20 @@
       <!-- Live Stats Strip -->
       <div class="stats-strip" aria-label="Simulator technical specifications">
         <div class="stat-card" style="--accent: var(--crimson);">
-          <div class="stat-val">4 km × 4 km · 560+ AI Facades</div>
-          <div class="stat-lbl">18 BC7 GPU atlases, 25K parallax windows &amp; LiDAR DEM</div>
+          <div class="stat-val">4 km × 4 km · 680+ AI Facades</div>
+          <div class="stat-lbl">22 BC7 GPU atlases, 25K parallax windows &amp; LiDAR DEM</div>
         </div>
         <div class="stat-card" style="--accent: var(--gold);">
           <div class="stat-val">Direct 3D Pump · Rescue · PPV</div>
           <div class="stat-lbl">Drag 3D levers &amp; governor, FLIR 99°F search &amp; overhaul</div>
         </div>
         <div class="stat-card" style="--accent: var(--cyan);">
-          <div class="stat-val">2nd-Alarm Command · E9 · C4 · PPB</div>
-          <div class="stat-lbl">6-order radio wheel, waving PPB officers &amp; AMR medics</div>
+          <div class="stat-val">V14 iPhone Metal + Safari PWA</div>
+          <div class="stat-lbl">4.74 MB .pck (83 MB VRAM), 0-clip walls &amp; ~76 MB iOS IPA</div>
         </div>
         <div class="stat-card" style="--accent: var(--emerald);">
           <div class="stat-val">Godot 4.8 Metal 4.0 + Jolt</div>
-          <div class="stat-lbl">31–56 FPS (1.66 GB VRAM) · 24-Hr Shift Career &amp; Splats</div>
+          <div class="stat-lbl">31–56 FPS (1.63 GB VRAM) · 24-Hr Shift Career &amp; Splats</div>
         </div>
       </div>
     </section>
@@ -1008,28 +1008,28 @@
 
           <ul id="mobileTabOnfoot" class="ctrl-list">
             <li class="ctrl-item">
-              <span class="ctrl-key"><span class="pill-chip pill-cyan">Left Analog Stick</span></span>
-              <span class="ctrl-val">140px floating thumbstick (0.12 deadzone) • Push &gt; 85% to Sprint</span>
+              <span class="ctrl-key"><span class="pill-chip pill-cyan">CoD Floating Stick</span></span>
+              <span class="ctrl-val">Dynamic left-zone analog thumbstick (0.12 deadzone) • Push &gt; 85% to Sprint</span>
             </li>
             <li class="ctrl-item">
-              <span class="ctrl-key"><span class="pill-chip">Right Half Drag</span></span>
-              <span class="ctrl-val">True multitouch camera yaw/pitch independent of movement finger</span>
+              <span class="ctrl-key"><span class="pill-chip">Right Half Inertia Look</span></span>
+              <span class="ctrl-val">Silky multitouch yaw/pitch with smooth angular inertia + direct 3D pump-panel touch</span>
             </li>
             <li class="ctrl-item">
               <span class="ctrl-key"><span class="pill-chip pill-crimson">USE / SPRAY</span></span>
               <span class="ctrl-val">Hold to swing Axe / Halligan / NY Hook or flow 1.75&quot; hoseline</span>
             </li>
             <li class="ctrl-item">
-              <span class="ctrl-key"><span class="pill-chip pill-gold">[E] ACT</span></span>
-              <span class="ctrl-val">Context-aware interact (Compartments, Tools, Hydrants, Bunks)</span>
+              <span class="ctrl-key"><span class="pill-chip pill-gold">[E] ACT</span> &amp; <span class="pill-chip pill-emerald">3D PUMP</span></span>
+              <span class="ctrl-val">Touch-drag physical 3D pump levers &amp; governor dial, compartments, hydrants &amp; doors</span>
             </li>
             <li class="ctrl-item">
               <span class="ctrl-key"><span class="pill-chip pill-cyan">DRIVE (F)</span> &amp; <span class="pill-chip">JUMP</span></span>
-              <span class="ctrl-val">Board Engine 9 • Double-tap JUMP for Superman aerial flight</span>
+              <span class="ctrl-val">Board Engine 9 (solid walls &amp; vehicles) • Double-tap JUMP for aerial flight</span>
             </li>
             <li class="ctrl-item">
-              <span class="ctrl-key"><span class="pill-chip">Top-Right Pills</span></span>
-              <span class="ctrl-val">3P/1P • TURNOUTS • ON AIR (SCBA) • TIC • DISPATCH • PUMP</span>
+              <span class="ctrl-key"><span class="pill-chip">DBG Pill &amp; Native iOS</span></span>
+              <span class="ctrl-val">Top-left Linux live console + 1.0x Safe Mode • Native 60 FPS Metal via <code>build_ios_xcode_project.py</code></span>
             </li>
           </ul>
 
@@ -1196,12 +1196,15 @@
         <button id="pendingCloseBtn" class="icon-btn" type="button" aria-label="Close dialog">✕</button>
       </div>
       <p>
-        No compiled WebGL2 bundle was found at the requested path yet. Export the ultra-lean <strong>&le; 22 MB iPhone Mobile PWA</strong> (<code>docs/play/lite/</code>) or the <strong>Full 4 km Portland WebGL2</strong> build (<code>docs/play/</code>):
+        No compiled WebGL2 bundle was found at the requested path yet. Export the <strong>V14 iPhone Safari WebGL2 PWA</strong> (<code>docs/play/lite/</code>), the <strong>Native iOS Metal Xcode/TestFlight project</strong>, or the <strong>Full 4 km Portland WebGL2</strong> build (<code>docs/play/</code>):
       </p>
-      <div class="code-box"># 1. Export ultra-lean &lt;= 22 MB iPhone Mobile PWA -&gt; docs/play/lite/
+      <div class="code-box"># 1. Export V14 iPhone Safari WebGL2 PWA -&gt; docs/play/lite/
 python3 scripts/build_iphone_lite_pwa.py --export
 
-# 2. Export Full 4 km x 4 km Desktop WebGL2 -&gt; docs/play/
+# 2. Generate 60 FPS Native iOS Metal Xcode / TestFlight Project
+python3 scripts/build_ios_xcode_project.py
+
+# 3. Export Full 4 km x 4 km Desktop WebGL2 -&gt; docs/play/
 python3 scripts/build_mobile_web_export.py --export</div>
       <div class="cta-row" style="margin-bottom:0;">
         <a class="btn btn-primary" href="https://github.com/PlebeiusGaragicus/JoinPortlandFire" target="_blank" rel="noopener noreferrer">Open GitHub Repository ↗</a>
@@ -1214,18 +1217,38 @@ python3 scripts/build_mobile_web_export.py --export</div>
     (function () {
       const SHOTS = [
         {
+          src: "media/v14_mobile/anim_iphone_night_rain_code3.gif",
+          title: "LIVE MOTION (V14 iPhone): Night-Rain Code-3 Chase, Smoked-Glass Pedals & Wet Strobes",
+          desc: "Rebuilt V14 iPhone mobile experience: 4.74 MB .pck, 83 MB WebGL2 VRAM, crimson/blue wet-asphalt strobe sheen, tilt-steer & zero wall/vehicle clipping."
+        },
+        {
+          src: "media/v14_mobile/02_iphone_direct_touch_3d_pump.jpg",
+          title: "V14 iPhone: Direct-Touch Physical 3D Pierce 1500 GPM Pump Panel",
+          desc: "Slide physical 3D T-handles, spin the FRC PumpBoss governor dial & tap valves right on Engine 9 with point-scaled Dynamic Island safe-area ergonomics."
+        },
+        {
+          src: "media/v14_mobile/01_iphone_station9_touch_hud.jpg",
+          title: "V14 iPhone 16 Pro Landscape: Station 9, 317 Solid Buildings & CoD-Style Touch HUD",
+          desc: "Real iOS point-sized floating thumbstick, inertia drag-to-look, Bluetooth controller auto-hide & decimated 11 MB mobile hero pack."
+        },
+        {
+          src: "media/v14_mobile/04_iphone_house_fire_attack.jpg",
+          title: "V14 iPhone: 1713 SE 39th Ave Working House Fire, 125 PSI Foaming Jet & Rescue",
+          desc: "Walkable burning Craftsman with exterior flame tongues, pressurized foaming water arc, steam conversion, and trapped victim rescue on iPhone."
+        },
+        {
           src: "media/v13_gameplay/anim_01_code3_chase_driving.gif",
-          title: "LIVE MOTION (V13): Cyberpunk Night-Rain Code-3 GTA 3P Chase Driving (56 FPS)",
+          title: "LIVE MOTION (Desktop Metal 4.0): Cyberpunk Night-Rain Code-3 Chase Driving (56 FPS)",
           desc: "36-frame smooth loop: Engine 9 screaming north on rain-drenched SE Cesar Chavez Blvd under crimson strobes, cherry blossoms & live turn-by-turn GPS."
         },
         {
           src: "media/v13_gameplay/anim_02_rescue_ppv_ops.gif",
-          title: "LIVE MOTION (V13): Fireman's-Carry Victim Rescue & Spinning PPV Fan Ops",
+          title: "LIVE MOTION (Desktop Metal 4.0): Fireman's-Carry Victim Rescue & Spinning PPV Fan Ops",
           desc: "36-frame smooth loop: Weighted firefighter carry-out past the spinning yellow Honda PPV blower fan directly to the glowing emerald EMS Triage pad."
         },
         {
           src: "media/v13_gameplay/06_direct_3d_pump_panel.jpg",
-          title: "Direct Physical 3D 1500 GPM Pierce Pump Panel — No 2D Menu! (53 FPS)",
+          title: "Desktop Metal 4.0: Direct Physical 3D 1500 GPM Pierce Pump Panel — No 2D Menu! (53 FPS)",
           desc: "Click, drag & scroll real 3D T-handle pull-levers, intake knobs, Quick-125 toggle switch & knurled FRC PumpBoss governor dial with 6 live 3D gauge needles & OLED display."
         },
         {
@@ -1443,9 +1466,9 @@ python3 scripts/build_mobile_web_export.py --export</div>
         fullDemoLive = fullOk;
 
         if (liteDemoLive) {
-          playLiteLabel.textContent = "Play iPhone Mobile PWA (Fast ~18 MB • Live)";
+          playLiteLabel.textContent = "Play V14 iPhone Safari WebGL2 PWA • Live";
         } else {
-          playLiteLabel.textContent = "Play iPhone Mobile PWA (Fast ~18 MB)";
+          playLiteLabel.textContent = "Play V14 iPhone Safari WebGL2 PWA";
         }
         if (fullDemoLive) {
           playBtn.classList.add("is-live");
@@ -1456,15 +1479,15 @@ python3 scripts/build_mobile_web_export.py --export</div>
 
         if (liteDemoLive && fullDemoLive) {
           statusBadge.classList.add("live");
-          statusText.innerHTML = "Both live! <code>play/lite/</code> (~18 MB iPhone Safari PWA) &amp; <code>play/</code> (Full 4 km Desktop WebGL2) ready.";
+          statusText.innerHTML = "V14 live! <code>play/lite/</code> (iPhone Safari WebGL2 PWA w/ Linux diagnostics, CoD touch &amp; 3D pump) + <code>play/</code> (4 km Desktop) • Native 60 FPS iOS Metal: <code>scripts/build_ios_xcode_project.py</code>.";
         } else if (liteDemoLive) {
           statusBadge.classList.add("live");
-          statusText.innerHTML = "iPhone Mobile PWA live at <code>play/lite/index.html</code> — tap to play at 60 FPS with touch controls!";
+          statusText.innerHTML = "V14 iPhone Safari WebGL2 PWA live at <code>play/lite/index.html</code> — solid walls &amp; vehicles, CoD thumbstick + inertia look, direct 3D pump &amp; Linux diagnostics! Native iOS Metal: <code>scripts/build_ios_xcode_project.py</code>.";
         } else if (fullDemoLive) {
           statusBadge.classList.add("live");
-          statusText.innerHTML = "Full 4 km Desktop WebGL2 live at <code>play/index.html</code> • iPhone Lite PWA ready to export via <code>build_iphone_lite_pwa.py --export</code>.";
+          statusText.innerHTML = "Full 4 km Desktop WebGL2 live at <code>play/index.html</code> • Build V14 iPhone PWA via <code>build_iphone_lite_pwa.py --export</code> or Native iOS Metal via <code>scripts/build_ios_xcode_project.py</code>.";
         } else {
-          statusText.innerHTML = "Exports pending — run <code>scripts/build_iphone_lite_pwa.py --export</code> (iPhone PWA) or <code>build_mobile_web_export.py --export</code> (Full City).";
+          statusText.innerHTML = "Exports pending — run <code>scripts/build_iphone_lite_pwa.py --export</code> (iPhone PWA), <code>scripts/build_ios_xcode_project.py</code> (Native iOS Metal), or <code>build_mobile_web_export.py --export</code>.";
         }
       }
       detectWebDemos();
@@ -1517,8 +1540,8 @@ python3 scripts/build_mobile_web_export.py --export</div>
         launchWebBuild(
           "play/lite/index.html",
           liteDemoLive,
-          "Station 9 — iPhone Mobile PWA (~18 MB Lite)",
-          "60 FPS WebGL2 + GodotPhysics3D Offline-Ready Sandbox"
+          "Station 9 — V14 iPhone Safari WebGL2 PWA",
+          "Solid Walls & Vehicles • CoD Floating Stick + Inertia Look • Direct 3D Pump • Linux Diagnostics"
         );
       });
 

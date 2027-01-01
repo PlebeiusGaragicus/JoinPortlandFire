@@ -101,6 +101,7 @@ var mouse_captured: bool = true
 var _hud_tick: float = 0.0
 var _capture_mode: bool = false
 var _boot_done: bool = false
+var perf_tier: Node
 
 # V12 F9 Photo Mode free camera. The capture run also uses it for hero framings.
 const PHOTO_FOV_MIN := 28.0
@@ -742,10 +743,14 @@ func _ready() -> void:
 		if engine9.is_driven: engine9.handle_mouse_look(d)
 		else: player.handle_mouse_look(d)
 	)
-	if OS.has_feature("web") and (mobile_touch.is_enabled() or DisplayServer.is_touchscreen_available() or OS.has_feature("web_ios") or OS.has_feature("web_android") or get_viewport().get_visible_rect().size.x <= 1024.0):
+	var handheld := OS.has_feature("ios") or OS.has_feature("android")
+	if handheld or (OS.has_feature("web") and (mobile_touch.is_enabled() or DisplayServer.is_touchscreen_available() or OS.has_feature("web_ios") or OS.has_feature("web_android") or get_viewport().get_visible_rect().size.x <= 1024.0)):
 		mobile_touch.set_enabled(true)
 		if hud and hud.has_method("set_mobile_mode"): hud.set_mobile_mode(true)
 		if minimap_hud and minimap_hud.has_method("set_mobile_mode"): minimap_hud.set_mobile_mode(true)
+	if mobile_touch.has_signal("layout_changed"):
+		mobile_touch.connect("layout_changed", _sync_pump_panel_touch_ui)
+	_sync_pump_panel_touch_ui()
 
 	# 13H. V11-PAD1 GTA-Style 8-Slice Radial Action Wheel (Hold LB/L1 or Tab), Bluetooth Gamepad Shortcuts & Auto-Glyphs!
 	# Added strictly AFTER mobile_touch so raw touches see radial wheel first!
@@ -788,6 +793,17 @@ func _ready() -> void:
 			if audio_mgr and audio_mgr.has_method("trigger_thunder"):
 				audio_mgr.call("trigger_thunder")
 		)
+
+	perf_tier = preload("res://scripts/mobile_perf_tier.gd").new()
+	add_child(perf_tier)
+	perf_tier.setup({
+		"weather_ctrl": weather_ctrl,
+		"collision_streamer": collision_streamer,
+		"multimesh_world": multimesh_world,
+		"cull": [traffic_mgr, living_npcs, living_props, street_camps, night_life],
+		"shed_warning": [post_fx, night_atmosphere],
+		"shed_critical": [living_props, street_camps, detailed_interiors],
+	})
 
 	_boot_done = true
 	if _capture_mode:
@@ -1975,6 +1991,14 @@ func _sync_modal_mouse_state() -> void:
 		radial_pad.set_shortcuts_enabled(not menu_open)
 
 
+## The pump panel draws its touch HUD at the same point size and inside the same safe margins as the touch controls.
+func _sync_pump_panel_touch_ui() -> void:
+	if pump_panel == null or mobile_touch == null:
+		return
+	pump_panel.set_ui_metrics(mobile_touch.get_ui_scale(), mobile_touch.get_safe_insets())
+	pump_panel.set_touch_ui(mobile_touch.is_enabled())
+
+
 func _on_touch_action_pressed(action_name: String) -> void:
 	if _in_photo_mode():
 		return
@@ -2210,6 +2234,7 @@ func _input(event: InputEvent) -> void:
 				if mobile_touch:
 					mobile_touch.toggle_enabled()
 					var mob_on: bool = mobile_touch.is_enabled()
+					_sync_pump_panel_touch_ui()
 					if hud and hud.has_method("set_mobile_mode"): hud.set_mobile_mode(mob_on)
 					if minimap_hud and minimap_hud.has_method("set_mobile_mode"): minimap_hud.set_mobile_mode(mob_on)
 					_show_toast("Mobile Touch Controls: %s" % ("ON" if mob_on else "OFF"), 2.0)

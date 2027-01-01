@@ -14,6 +14,14 @@ const MAX_OUTER_BUILDS_PER_FRAME: int = 3
 const MAX_OUTER_FREES_PER_FRAME: int = 3
 const FRAME_BUILD_BUDGET_USEC: int = 1200  # <= 1.2 ms per-frame amortization budget!
 
+# Mobile budget mode (set_mobile_budget_mode). Desktop never reads these.
+const MOBILE_ACTIVE_RADIUS_M: float = 85.0   # cells whose nearest edge is this close stay solid
+const MOBILE_FREE_RADIUS_M: float = 101.0    # and are dropped only past this, so walking along an edge never thrashes
+const MOBILE_SYNC_RADIUS_M: float = 30.0     # anything this close is built at once, whatever the budget says
+const MOBILE_POLE_RADIUS_M: float = 55.0
+const MOBILE_REFRESH_STEP_M: float = 6.0
+const MOBILE_BUILDS_PER_FRAME: int = 2
+
 const PLAN_RES_PATH := "res://data/interior_floorplans.json"
 const PLAN_REPO_PATH := "../data/interior_floorplans.json"
 
@@ -50,6 +58,12 @@ var _sort_target_xz: Vector2 = Vector2.ZERO
 var _shared_trunk_shape: CylinderShape3D
 var _shared_pole_shape: CylinderShape3D
 var _shared_hydrant_shape: CylinderShape3D
+
+# Mobile budget mode state
+var _mobile_budget: bool = false
+var _mobile_refresh_pos: Vector3 = Vector3(INF, 0.0, INF)
+var _mobile_pole_body: StaticBody3D = null
+var _mobile_poles: Dictionary = {}              # pole record position (Vector3) -> CollisionShape3D
 
 # Lightweight per-call telemetry for headless frame-pacing verification
 var last_frame_usec: int = 0
@@ -239,6 +253,147 @@ func clear_props_near(world_pos: Vector3, radius: float, rebuild_loaded: bool = 
 				_roof_shapes_dirty = true
 				_last_cell = Vector2i(999999, 999999)
 	return removed
+
+
+# =============================================================================
+# MOBILE BUDGET MODE (iPhone / iPad / Web). OFF BY DEFAULT: DESKTOP STREAMING IS UNTOUCHED
+# =============================================================================
+
+## Trades how far ahead colliders are prepared for memory and frame time. Never what is solid next to the player:
+##   - keeps cells within 85 m instead of the 5x5 block (up to 180 m)
+##   - builds at most 2 cells a frame, except cells within 30 m, which are always built at once
+##   - only streetlight poles within 55 m get a collider
+## Buildings, walk-in interiors, trunks and hydrants keep their exact 1.00x shapes.
+func set_mobile_budget_mode(enabled: bool) -> void:
+	if _mobile_budget == enabled:
+		return
+	_mobile_budget = enabled
+	# Cells built in the other mode carry the wrong set of poles
+	for k: Vector2i in _loaded_cells:
+		var node: Node3D = _loaded_cells[k]
+		if is_instance_valid(node):
+			node.queue_free()
+	_loaded_cells.clear()
+	_roof_shapes.clear()
+	_roof_shapes_dirty = false
+	_pending_build_queue.clear()
+	_pending_build_set.clear()
+	_pending_free_queue.clear()
+	_pending_free_set.clear()
+	_want_cells.clear()
+	_last_cell = Vector2i(999999, 999999)
+	if is_instance_valid(_mobile_pole_body):
+		_mobile_pole_body.queue_free()
+	_mobile_pole_body = null
+	_mobile_poles.clear()
+	_mobile_refresh_pos = Vector3(INF, 0.0, INF)
+	if _has_initial_load:
+		update_around_immediate(_last_world_pos)
+
+
+func is_mobile_budget_mode() -> bool:
+	return _mobile_budget
+
+
+func _cell_edge_distance(key: Vector2i, pos: Vector3) -> float:
+	var dx := maxf(maxf(float(key.x) * CELL_SIZE - pos.x, pos.x - float(key.x + 1) * CELL_SIZE), 0.0)
+	var dz := maxf(maxf(float(key.y) * CELL_SIZE - pos.z, pos.z - float(key.y + 1) * CELL_SIZE), 0.0)
+	return sqrt(dx * dx + dz * dz)
+
+
+func _update_around_mobile(world_pos: Vector3, build_all: bool) -> void:
+	var t0 := Time.get_ticks_usec()
+	last_frame_immediate_builds = 0
+	last_frame_outer_builds = 0
+	last_frame_frees = 0
+	_last_world_pos = world_pos
+	_has_last_world_pos = true
+
+	var c := Vector2i(int(floor(world_pos.x / CELL_SIZE)), int(floor(world_pos.z / CELL_SIZE)))
+	var moved := Vector2(world_pos.x - _mobile_refresh_pos.x, world_pos.z - _mobile_refresh_pos.z).length()
+	if build_all or c != _last_cell or not moved < MOBILE_REFRESH_STEP_M:
+		_last_cell = c
+		_has_initial_load = true
+		_pending_build_queue.clear()
+		_pending_build_set.clear()
+		for dx in range(-OUTER_RADIUS, OUTER_RADIUS + 1):
+			for dz in range(-OUTER_RADIUS, OUTER_RADIUS + 1):
+				var k := Vector2i(c.x + dx, c.y + dz)
+				if _loaded_cells.has(k):
+					continue
+				var d := _cell_edge_distance(k, world_pos)
+				if d <= MOBILE_SYNC_RADIUS_M or (build_all and d <= MOBILE_ACTIVE_RADIUS_M):
+					_loaded_cells[k] = _build_cell(k)
+					last_frame_immediate_builds += 1
+				elif d <= MOBILE_ACTIVE_RADIUS_M:
+					_pending_build_set[k] = true
+					_pending_build_queue.append(k)
+		if _pending_build_queue.size() > 1:
+			_sort_target_xz = Vector2(world_pos.x, world_pos.z)
+			_pending_build_queue.sort_custom(Callable(self, &"_cmp_cell_far_first"))
+		_pending_free_queue.clear()
+		_pending_free_set.clear()
+		for k: Vector2i in _loaded_cells:
+			if _cell_edge_distance(k, world_pos) > MOBILE_FREE_RADIUS_M:
+				_pending_free_set[k] = true
+				_pending_free_queue.append(k)
+		_refresh_mobile_poles(world_pos)
+		_mobile_refresh_pos = world_pos
+
+	var refreshed_at := _mobile_refresh_pos    # _build_cell() resets it, for callers outside this function
+	while not _pending_build_queue.is_empty() and last_frame_outer_builds < MOBILE_BUILDS_PER_FRAME:
+		if last_frame_outer_builds > 0 and Time.get_ticks_usec() - t0 >= FRAME_BUILD_BUDGET_USEC:
+			break
+		var k: Vector2i = _pending_build_queue.pop_back()
+		_pending_build_set.erase(k)
+		_loaded_cells[k] = _build_cell(k)
+		last_frame_outer_builds += 1
+
+	while not _pending_free_queue.is_empty() and (build_all or last_frame_frees < MOBILE_BUILDS_PER_FRAME):
+		var k: Vector2i = _pending_free_queue.pop_back()
+		_pending_free_set.erase(k)
+		if _loaded_cells.has(k):
+			var node: Node3D = _loaded_cells[k]
+			_loaded_cells.erase(k)
+			if is_instance_valid(node):
+				node.queue_free()
+			_roof_shapes_dirty = true
+			last_frame_frees += 1
+
+	_mobile_refresh_pos = refreshed_at
+	if _roof_shapes_dirty and _pending_free_queue.is_empty():
+		_compact_roof_shapes()
+	last_frame_usec = Time.get_ticks_usec() - t0
+
+
+func _refresh_mobile_poles(world_pos: Vector3) -> void:
+	if not is_instance_valid(_mobile_pole_body):
+		_ensure_shared_prop_shapes()
+		_mobile_poles.clear()
+		_mobile_pole_body = StaticBody3D.new()
+		_mobile_pole_body.name = "MobileNearPoles_Layer5"
+		_mobile_pole_body.collision_layer = 16
+		_mobile_pole_body.collision_mask = 0
+		add_child(_mobile_pole_body)
+	var keep: Dictionary = {}
+	var c := Vector2i(int(floor(world_pos.x / CELL_SIZE)), int(floor(world_pos.z / CELL_SIZE)))
+	for dx in range(-1, 2):
+		for dz in range(-1, 2):
+			for p: Array in _cell_poles.get(Vector2i(c.x + dx, c.y + dz), []):
+				var at := Vector3(float(p[0]), float(p[1]), float(p[2]))
+				if Vector2(at.x - world_pos.x, at.z - world_pos.z).length() > MOBILE_POLE_RADIUS_M:
+					continue
+				keep[at] = true
+				if not _mobile_poles.has(at):
+					var cs := CollisionShape3D.new()
+					cs.shape = _shared_pole_shape
+					cs.position = at + Vector3(0.0, 3.9, 0.0)
+					_mobile_pole_body.add_child(cs)
+					_mobile_poles[at] = cs
+	for at: Vector3 in _mobile_poles.keys():
+		if not keep.has(at):
+			(_mobile_poles[at] as Node).queue_free()
+			_mobile_poles.erase(at)
 
 
 func _walkin_key(w: Array) -> String:
@@ -476,6 +631,9 @@ func _compact_roof_shapes() -> void:
 
 ## Synchronous full-bubble update (used on boot / teleports / Jolt startup tests so all cells load instantaneously).
 func update_around_immediate(world_pos: Vector3) -> void:
+	if _mobile_budget:
+		_update_around_mobile(world_pos, true)
+		return
 	var t0 := Time.get_ticks_usec()
 	last_frame_immediate_builds = 0
 	last_frame_outer_builds = 0
@@ -538,6 +696,9 @@ func get_streaming_stats() -> Dictionary:
 
 
 func update_around(world_pos: Vector3) -> void:
+	if _mobile_budget:
+		_update_around_mobile(world_pos, false)
+		return
 	var t0 := Time.get_ticks_usec()
 	last_frame_immediate_builds = 0
 	last_frame_outer_builds = 0
@@ -651,6 +812,8 @@ func update_around(world_pos: Vector3) -> void:
 
 func _build_cell(key: Vector2i) -> Node3D:
 	_ensure_shared_prop_shapes()
+	if _mobile_budget:
+		_mobile_refresh_pos = Vector3(INF, 0.0, INF)     # A cell rebuilt from outside may have lost a pole
 	var root := Node3D.new()
 	root.name = "ColCell_%d_%d" % [key.x, key.y]
 
@@ -688,7 +851,7 @@ func _build_cell(key: Vector2i) -> Node3D:
 
 	# 2. Layer 5 (bit 16): Solid Tree Trunks, PBOT Streetlight Poles, & 3D Fire Hydrants (shared CylinderShape3Ds!)
 	var trunks: Array = _cell_trunks.get(key, [])
-	var poles: Array = _cell_poles.get(key, [])
+	var poles: Array = [] if _mobile_budget else _cell_poles.get(key, [])   # Mobile tracks near poles separately
 	var hydrants: Array = _cell_hydrants.get(key, [])
 	if not trunks.is_empty() or not poles.is_empty() or not hydrants.is_empty():
 		var props := StaticBody3D.new()

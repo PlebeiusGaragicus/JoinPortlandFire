@@ -191,6 +191,12 @@ var _brake_pressure: float = 0.0         # 0..1, lags the pedal like real brake 
 var _diesel_phase: float = 0.0
 var _synth_horn_held: bool = false
 
+# Touch driving (MobileTouchControls finds this node through group "touch_rig")
+var touch_mode: bool = false             # read-only for other systems: use set_touch_mode()
+var _touch_throttle: float = 0.0
+var _touch_brake: float = 0.0
+var _touch_steer: float = 0.0
+
 var _backup_mat: ShaderMaterial
 var _guide_strength: float = 0.0
 var _brake_lamps: Array[MeshInstance3D] = []
@@ -212,6 +218,7 @@ var _jolt_vel: Vector2 = Vector2.ZERO
 
 func _ready() -> void:
 	name = "Engine9_Drivable"
+	add_to_group(&"touch_rig")
 	# Layer 3 (bit 4 = Vehicles); Mask Layer 2 (Buildings/Walls/Bay Doors) | Layer 3 (Other Vehicles/Buses!) | Layer 5 (Poles/Trees/Hydrants!)
 	collision_layer = 4
 	collision_mask = 2 | 4 | 16
@@ -670,6 +677,7 @@ func _build_lights() -> void:
 
 func set_driven(active: bool) -> void:
 	is_driven = active
+	set_touch_driving_input(0.0, 0.0, 0.0)
 	if active:
 		update_active_camera()
 	else:
@@ -1111,6 +1119,43 @@ func handle_mouse_look(rel: Vector2) -> void:
 		chase_orbit_pitch = clampf(chase_orbit_pitch - rel.y * 0.0028, -deg_to_rad(52.0), deg_to_rad(12.0))
 
 
+# --- Touch driving ----------------------------------------------------------------------------------------------
+
+func set_touch_driving_input(throttle: float, brake_rev: float, steer: float) -> void:
+	## Pedals 0..1 and steering -1 (left) .. +1 (right). Holds until the next call; send zeros on release. Runs through
+	## the same steering gear, drivetrain and suspension as the keyboard, whose WASD keys it replaces while in use.
+	_touch_throttle = clampf(throttle, 0.0, 1.0) if is_finite(throttle) else 0.0
+	_touch_brake = clampf(brake_rev, 0.0, 1.0) if is_finite(brake_rev) else 0.0
+	_touch_steer = clampf(steer, -1.0, 1.0) if is_finite(steer) else 0.0
+
+
+func apply_touch_chase_orbit(delta_rad: Vector2) -> void:
+	## Turns the chase camera (or the driver's head in 1P) by an angle in radians: +x = right, +y = down. Recentres
+	## behind the rig like the mouse orbit does.
+	if not is_driven or not delta_rad.is_finite() or delta_rad == Vector2.ZERO:
+		return
+	set_touch_mode(true)
+	if is_first_person:
+		cab_look_yaw = clampf(cab_look_yaw - delta_rad.x, -deg_to_rad(105.0), deg_to_rad(105.0))
+		cab_look_pitch = clampf(cab_look_pitch - delta_rad.y, -deg_to_rad(32.0), deg_to_rad(36.0))
+		return
+	_cam_idle_t = 0.0
+	_orbit_vel = Vector2.ZERO
+	chase_orbit_yaw -= delta_rad.x
+	chase_orbit_pitch = clampf(chase_orbit_pitch - delta_rad.y, -deg_to_rad(52.0), deg_to_rad(12.0))
+
+
+func set_touch_mode(active: bool) -> void:
+	## Touch mode also keeps the chase camera out of other vehicles. Off restores the desktop camera and lets go of the pedals.
+	if not active:
+		set_touch_driving_input(0.0, 0.0, 0.0)
+	if active == touch_mode:
+		return
+	touch_mode = active
+	if _chase_query:
+		_chase_query.collision_mask = chase_spring.collision_mask | (4 if active else 0)
+
+
 func get_exit_position() -> Vector3:
 	## Feet position for a driver stepping down: clear of every wall, vehicle & prop, standing on the real ground, and
 	## reachable from the cab without passing through a wall. Driver door first, then the other sides.
@@ -1347,10 +1392,14 @@ func _physics_process(delta: float) -> void:
 	var handbrake := false
 
 	if is_driven:
-		if Input.is_key_pressed(KEY_W) or Input.is_key_pressed(KEY_UP): throttle += 1.0
-		if Input.is_key_pressed(KEY_S) or Input.is_key_pressed(KEY_DOWN): throttle -= 1.0
-		if Input.is_key_pressed(KEY_A) or Input.is_key_pressed(KEY_LEFT): steer_in += 1.0
-		if Input.is_key_pressed(KEY_D) or Input.is_key_pressed(KEY_RIGHT): steer_in -= 1.0
+		if _touch_throttle > 0.0 or _touch_brake > 0.0 or _touch_steer != 0.0:
+			throttle = _touch_throttle - _touch_brake
+			steer_in = -_touch_steer
+		else:
+			if Input.is_key_pressed(KEY_W) or Input.is_key_pressed(KEY_UP): throttle += 1.0
+			if Input.is_key_pressed(KEY_S) or Input.is_key_pressed(KEY_DOWN): throttle -= 1.0
+			if Input.is_key_pressed(KEY_A) or Input.is_key_pressed(KEY_LEFT): steer_in += 1.0
+			if Input.is_key_pressed(KEY_D) or Input.is_key_pressed(KEY_RIGHT): steer_in -= 1.0
 		handbrake = Input.is_key_pressed(KEY_SPACE)
 
 		var rt := clampf(Input.get_joy_axis(0, JOY_AXIS_TRIGGER_RIGHT), 0.0, 1.0)

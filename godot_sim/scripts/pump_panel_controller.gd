@@ -27,6 +27,7 @@ const NEEDLE_SPRING_K: float = 118.0
 const NEEDLE_SPRING_DAMP: float = 17.5
 const PANEL_INTERACT_RADIUS_M: float = 2.6
 const FALLBACK_PANEL_LOCAL_POS := Vector3(-1.10, 1.35, -1.15)
+const STANDALONE_OUTSET := Vector3(-0.02, 0.0, 0.0)  # The decimated phone rig bulges 12 mm past the faceplate at the header
 const WARNING_NO_SOURCE := "NO WATER SOURCE — OPEN TANK-TO-PUMP OR HYDRANT INTAKE!"
 const SR_SFX: int = 22050
 
@@ -41,6 +42,7 @@ const DISCHARGE_SPECS: Array[Dictionary] = [
 const PUMP_ZC := 0.14
 const PUMP_Z0 := -0.19
 const PANEL_GLB := "res://assets_v4/e9_pump_panel_aaa.glb"
+const PANEL_GLB_MOBILE := "res://assets_mobile/e9_pump_panel_mobile.glb"   # Phone edition only, when packed
 const LAYER_EXTERIOR := 2
 const VIEW_LAYERS := 1 | 2 | 8                       # Same as every exterior camera: no cab interior (4)
 const DRAW_RANGE_M := 30.0                           # Hardware is a few pixels beyond this
@@ -88,8 +90,10 @@ const INTAKE_DIAL_MIN := -30.0
 
 # Close-up operator camera: frames the whole 1 m panel between the hood light and the running board
 const VIEW_POS := Vector3(-1.14, 0.04, PUMP_ZC + 0.04)
-const VIEW_TARGET := Vector3(0.0, -0.02, PUMP_ZC)
-const VIEW_FOV := 45.0
+const VIEW_TARGET := Vector3(0.0, 0.0, PUMP_ZC)      # Phone: a touch higher, so the hood light is not on the screen edge
+const VIEW_TARGET_DESKTOP := Vector3(0.0, -0.02, PUMP_ZC)
+const VIEW_FOV := 54.0                               # Phone: header and lower caps both clear the screen edges
+const VIEW_FOV_DESKTOP := 45.0
 const VIEW_HALF_WIDTH := 0.38                        # Panel plus rails, kept in frame on tall phone screens
 const VIEW_BLEND_S := 0.45
 
@@ -103,6 +107,23 @@ const PAD_STEP_PSI := 10.0
 const PAD_STEP_FRAC := 0.10
 const TRIGGER_PSI_PER_S := 90.0
 const TRIGGER_FRAC_PER_S := 0.8
+
+# Fingers: controls are 22 % bigger to a touch than to the cursor, and a near miss still takes the closest one.
+# Everything in PT is in points and multiplied by `_u()`.
+const TOUCH_HIT_SCALE := 1.22
+const TOUCH_SLOP_PT := 14.0                          # reach past the enlarged outline
+const TOUCH_TAP_PT := 10.0                           # a finger rolls further than a mouse before it means to drag
+const TOUCH_HANDLE_DRAG_PT := 110.0
+const TOUCH_PSI_PER_PT := 1.6
+const TOUCH_TURN_RAD := deg_to_rad(60.0)             # circling the governor this far switches it to turn by angle
+const TOUCH_TURN_MIN_PT := 12.0                      # angles this close to the knob's centre are noise
+const TOUCH_PILL_PT := Vector2(120.0, 44.0)
+const TOUCH_PILL_FONT_PT := 15.0
+const TOUCH_GAP_PT := 8.0
+const TOUCH_INSETS_PT := Vector4(60.0, 14.0, 60.0, 21.0)   # Until set_ui_metrics() is called: clear of a landscape notch
+## Box around the faceplate and around the controls at full stroke, which the callout keeps clear of: x, half height, half width
+const PANEL_BOUNDS := Vector3(-0.088, 0.500, 0.345)
+const CONTROL_BOUNDS := Vector3(-0.149, 0.40, 0.305)
 
 const OLED_W := 256
 const OLED_H := 112
@@ -209,7 +230,7 @@ var _prev_cam: Camera3D = null
 var _view_player: Node = null           # Player whose camera and body make way while the view is open
 var _view_player_external: bool = false
 var _view_from := Transform3D.IDENTITY  # Where the blend started, in the pump root's frame
-var _view_from_fov: float = VIEW_FOV
+var _view_from_fov: float = VIEW_FOV_DESKTOP
 var _view_t: float = 1.0
 var _parallax := Vector2.ZERO
 var _parallax_goal := Vector2.ZERO
@@ -228,8 +249,23 @@ var _stick_latched: bool = false
 var _triggers := Vector2.ZERO           # x = LT, y = RT
 var _trigger_accum: float = 0.0
 
+# Touch: one finger works the panel, the rest are ignored until it lifts
+var _touch_ui: bool = false             # Touch hints and the STEP BACK pill instead of key hints
+var _touch_idx: int = -1
+var _touch_on_pill: bool = false
+var _touch_last := Vector2.ZERO
+var _touch_from := Vector2.ZERO
+var _touch_axis: int = -1               # T-handle drag axis, chosen once: 0 = x, 1 = y
+var _touch_angle: float = 0.0           # How far this finger has gone round the governor, rad
+var _touch_turning: bool = false
+var _touch_pill: Button = null
+var _ui_scale: float = 0.0              # Canvas units per point, and safe margins (left, top, right, bottom) in canvas
+var _ui_insets := Vector4.ZERO          # units. 0 = nobody has called set_ui_metrics() yet
+var _standalone: bool = false           # On its own faceplate: the phone edition
+
 # HUD: one hint line while stepped up, and a callout beside the hovered control
 var _panel_root: Control = null
+var _strip: PanelContainer = null
 var _strip_lbl: Label = null
 var _btn_step_back: Button = null
 var _tip: PanelContainer = null
@@ -332,8 +368,11 @@ func toggle_panel(force_state: int = -1) -> bool:
 	_stick_latched = false
 	_triggers = Vector2.ZERO
 	_drag_id = ""
+	_touch_idx = -1
+	_touch_on_pill = false
 	_set_hover("")
 	if is_panel_open:
+		_touch_ui = _touch_ui or _is_touch_platform()
 		_ensure_hardware(true)
 		_enter_operator_view()
 		_fit_strip_text()
@@ -344,6 +383,42 @@ func toggle_panel(force_state: int = -1) -> bool:
 	_play_detent(false)
 	panel_toggled.emit(is_panel_open)
 	return is_panel_open
+
+
+## Sizes the touch HUD in real points. `ui_scale` = canvas units per point; `insets` = safe margins in canvas units
+## (x = left, y = top, z = right, w = bottom), both as MobileTouchControls reports them. Mouse and pad HUDs ignore it.
+func set_ui_metrics(ui_scale: float, insets: Vector4) -> void:
+	if is_equal_approx(ui_scale, _ui_scale) and insets.is_equal_approx(_ui_insets):
+		return
+	_ui_scale = maxf(ui_scale, 0.1)
+	_ui_insets = insets
+	if _touch_ui:
+		_fit_strip_text()
+
+
+## Touch hints, STEP BACK pill and phone framing instead of key hints. A first touch on the panel turns it on as well.
+func set_touch_ui(on: bool) -> void:
+	if on == _touch_ui:
+		return
+	_touch_ui = on
+	_oled_shown = []
+	_fit_strip_text()
+
+
+## Canvas units per point for touch sizes. The desktop HUD is laid out in canvas units, so 1 there.
+func _u() -> float:
+	if not _touch_ui:
+		return 1.0
+	if _ui_scale > 0.0:
+		return _ui_scale
+	var window_h := float(DisplayServer.window_get_size().y)
+	if window_h <= 0.0 or not is_inside_tree():
+		return 1.0
+	return clampf(get_viewport().get_visible_rect().size.y * maxf(1.0, DisplayServer.screen_get_scale()) / window_h, 0.75, 5.0)
+
+
+func _touch_insets() -> Vector4:
+	return _ui_insets if _ui_scale > 0.0 else TOUCH_INSETS_PT * _u()
 
 
 ## Puts the golden ring and callout on one control ("governor", "preconnect_1", ... see CONTROL_ORDER) and keeps them
@@ -765,6 +840,13 @@ func _input(event: InputEvent) -> void:
 
 
 func _panel_input(event: InputEvent) -> bool:
+	if event is InputEventScreenTouch:
+		return _touch_button(event as InputEventScreenTouch)
+	if event is InputEventScreenDrag:
+		return _touch_drag(event as InputEventScreenDrag)
+	# Godot repeats every touch as a mouse event. The touch has been handled; only the HUD buttons want the copy.
+	if event is InputEventMouse and event.device == InputEvent.DEVICE_ID_EMULATION:
+		return false
 	if event is InputEventMouseMotion:
 		var mm := event as InputEventMouseMotion
 		if mm.relative.is_zero_approx():
@@ -790,6 +872,119 @@ func _panel_input(event: InputEvent) -> bool:
 	if event is InputEventKey and event.pressed:
 		return _handle_key(event as InputEventKey)
 	return false
+
+
+# --- Touch: fingers on the 3D hardware ---------------------------------------
+
+static func _is_touch_platform() -> bool:
+	return DisplayServer.is_touchscreen_available() or OS.has_feature("web_ios") or OS.has_feature("web_android") \
+		or OS.has_feature("ios") or OS.has_feature("android")
+
+
+## Tap works a control the way a click does. Claims every finger, so none reaches the game behind the panel.
+func _touch_button(te: InputEventScreenTouch) -> bool:
+	if te.pressed:
+		set_touch_ui(true)
+		if _touch_idx != -1:
+			return true
+		_touch_idx = te.index
+		_touch_last = te.position
+		_touch_from = te.position
+		_touch_axis = -1
+		_touch_angle = 0.0
+		_touch_turning = false
+		_using_pad = false
+		_touch_on_pill = _on_step_back(te.position, TOUCH_GAP_PT * _u())
+		if not _touch_on_pill:
+			_set_hover(pick_control_for_touch(te.position))
+			_press_control(_hover_id)
+		return true
+	if te.index != _touch_idx:
+		return true
+	_touch_idx = -1
+	if _touch_on_pill:
+		_touch_on_pill = false
+		if _on_step_back(te.position, TOUCH_GAP_PT * _u()) and not te.canceled:
+			toggle_panel(0)
+		return true
+	var id := _drag_id
+	_drag_id = ""
+	if id != "" and not _drag_moved and not te.canceled:
+		activate_control(id)
+	return true
+
+
+func _touch_drag(de: InputEventScreenDrag) -> bool:
+	if de.index != _touch_idx:
+		return true
+	var prev := _touch_last
+	_touch_last = de.position                                  # Positions, not `relative`: nothing is lost to a dropped event
+	if _drag_id == "" or _touch_on_pill:
+		return true
+	if not _drag_moved:
+		var off := de.position - _touch_from
+		if off.length() < TOUCH_TAP_PT * _u():
+			return true
+		_drag_moved = true
+		_touch_axis = 0 if absf(off.x) >= absf(off.y) else 1
+		prev = _touch_from
+	var rel := de.position - prev
+	if _drag_id == "governor":
+		var turn := _governor_turn(prev, de.position)
+		_touch_angle += turn
+		_touch_turning = _touch_turning or absf(_touch_angle) > TOUCH_TURN_RAD
+		_drag_governor(rad_to_deg(turn) * MAX_PUMP_PSI / (KNOB_SWEEP_DEG * 2.0) if _touch_turning else (rel.x - rel.y) * TOUCH_PSI_PER_PT / _u())
+	else:
+		_drag_handle(rel[_touch_axis] / (TOUCH_HANDLE_DRAG_PT * _u()))
+	return true
+
+
+## Clockwise angle the finger went round the governor between two screen points, rad.
+func _governor_turn(from: Vector2, to: Vector2) -> float:
+	var at: Vector3 = CONTROL_POS["governor"]
+	var centre := _panel_cam.unproject_position(_hw_root.global_transform * (at + Vector3(-0.024, 0.0, 0.0)))
+	var a := from - centre
+	var b := to - centre
+	if minf(a.length(), b.length()) < TOUCH_TURN_MIN_PT * _u():
+		return 0.0
+	return a.angle_to(b)
+
+
+func _on_step_back(screen_pos: Vector2, reach: float = 0.0) -> bool:
+	for b: Button in [_touch_pill, _btn_step_back]:
+		if b != null and b.is_visible_in_tree() and b.get_global_rect().grow(reach).has_point(screen_pos):
+			return true
+	return false
+
+
+## The control under a fingertip: an exact hit first, else the nearest outline within reach.
+func pick_control_for_touch(screen_pos: Vector2) -> String:
+	var exact := pick_control_at_screen(screen_pos)
+	if exact != "" or _panel_cam == null or not _panel_cam.is_inside_tree():
+		return exact
+	var best := ""
+	var best_d := TOUCH_SLOP_PT * _u()
+	for id in CONTROL_ORDER:
+		var r := get_control_screen_rect(id)
+		var grown := Rect2(r.get_center() - r.size * 0.5 * TOUCH_HIT_SCALE, r.size * TOUCH_HIT_SCALE)
+		var d := screen_pos.distance_to(screen_pos.clamp(grown.position, grown.end))
+		if d == 0.0:                                           # Inside an enlarged outline beats any near miss
+			d = -1.0 / (1.0 + screen_pos.distance_to(r.get_center()))
+		if d < best_d:
+			best_d = d
+			best = id
+	return best
+
+
+## Where a control is on screen in the close-up view, in canvas pixels.
+func get_control_screen_rect(id: String) -> Rect2:
+	if _panel_cam == null or not _panel_cam.is_inside_tree() or not CONTROL_POS.has(id):
+		return Rect2()
+	var box := _control_box(id)
+	var r := Rect2(_panel_cam.unproject_position(_hw_root.global_transform * box.get_endpoint(0)), Vector2.ZERO)
+	for i in range(1, 8):
+		r = r.expand(_panel_cam.unproject_position(_hw_root.global_transform * box.get_endpoint(i)))
+	return r
 
 
 ## Crosshair use without stepping up. Only claims the mouse while a control is under the crosshair.
@@ -841,17 +1036,24 @@ func _drag_by(rel: Vector2) -> void:
 		return
 	_drag_moved = true
 	if _drag_id == "governor":
-		_drag_value = clampf(_drag_value + (rel.x - rel.y) * KNOB_PSI_PER_PX, 0.0, MAX_PUMP_PSI)
-		var psi := roundf(_drag_value)
-		if floorf(psi / 10.0) != floorf(throttle_psi / 10.0):
-			_play_detent(false)
-		_move_throttle(psi)
+		_drag_governor((rel.x - rel.y) * KNOB_PSI_PER_PX)
 	else:
-		var along := rel.x if absf(rel.x) >= absf(rel.y) else rel.y
-		_drag_value = clampf(_drag_value + along / HANDLE_DRAG_PX, 0.0, 1.0)
-		if floorf(_drag_value * 10.0) != floorf(float(discharge_levers[_drag_id]) * 10.0):
-			_play_detent(_drag_value <= 0.0 or _drag_value >= 1.0)
-		_move_discharge(_drag_id, _drag_value)
+		_drag_handle((rel.x if absf(rel.x) >= absf(rel.y) else rel.y) / HANDLE_DRAG_PX)
+
+
+func _drag_governor(psi_step: float) -> void:
+	_drag_value = clampf(_drag_value + psi_step, 0.0, MAX_PUMP_PSI)
+	var psi := roundf(_drag_value)
+	if floorf(psi / 10.0) != floorf(throttle_psi / 10.0):
+		_play_detent(false)
+	_move_throttle(psi)
+
+
+func _drag_handle(frac_step: float) -> void:
+	_drag_value = clampf(_drag_value + frac_step, 0.0, 1.0)
+	if floorf(_drag_value * 10.0) != floorf(float(discharge_levers[_drag_id]) * 10.0):
+		_play_detent(_drag_value <= 0.0 or _drag_value >= 1.0)
+	_move_discharge(_drag_id, _drag_value)
 
 
 ## Works one control the way a click does: snaps a T-handle, moves a valve, flips the switch or pushes a button.
@@ -1041,7 +1243,7 @@ func _set_hover(id: String) -> void:
 func pick_control_at_screen(screen_pos: Vector2) -> String:
 	if _panel_cam == null or not _panel_cam.is_inside_tree():
 		return ""
-	if _btn_step_back != null and _btn_step_back.get_global_rect().has_point(screen_pos):
+	if _on_step_back(screen_pos):
 		return ""
 	return pick_control(_panel_cam.project_ray_origin(screen_pos), _panel_cam.project_ray_normal(screen_pos), 4.0)
 
@@ -1233,10 +1435,12 @@ func _step_operator_view(delta: float) -> void:
 	_parallax = _parallax.lerp(_parallax_goal.limit_length(1.2), 1.0 - exp(-5.0 * delta))
 	var breathe := Vector2(sin(_anim_t * 0.9), sin(_anim_t * 0.63)) * 0.0022
 	var at := VIEW_POS + Vector3(0.0, -_parallax.y * 0.018 + breathe.y, _parallax.x * 0.026 + breathe.x)
-	var goal := Transform3D(Basis.looking_at(VIEW_TARGET - at, Vector3.UP), at)
+	var phone := _touch_ui or _standalone
+	var goal := Transform3D(Basis.looking_at((VIEW_TARGET if phone else VIEW_TARGET_DESKTOP) - at, Vector3.UP), at)
 	var size := _panel_cam.get_viewport().get_visible_rect().size
 	var need := rad_to_deg(2.0 * atan(VIEW_HALF_WIDTH * size.y / (absf(VIEW_POS.x) * maxf(size.x, 1.0))))
-	var fov := clampf(maxf(VIEW_FOV, need), VIEW_FOV, 100.0)
+	var base_fov := VIEW_FOV if phone else VIEW_FOV_DESKTOP
+	var fov := clampf(need, base_fov, 100.0)
 	_view_t = minf(1.0, _view_t + delta / VIEW_BLEND_S)
 	var k := smoothstep(0.0, 1.0, _view_t)
 	_panel_cam.transform = goal if k >= 1.0 else _view_from.interpolate_with(goal, k)
@@ -1295,7 +1499,7 @@ func _build_hardware(mount: Node3D) -> void:
 	_panel_cam = Camera3D.new()
 	_panel_cam.name = "PumpPanel_OperatorCam"
 	_panel_cam.near = 0.03
-	_panel_cam.fov = VIEW_FOV
+	_panel_cam.fov = VIEW_FOV if _touch_ui or _standalone else VIEW_FOV_DESKTOP
 	_panel_cam.position = VIEW_POS
 	_hw_root.add_child(_panel_cam)
 
@@ -1429,7 +1633,9 @@ func _build_governor(chrome: Material, black: Material) -> void:
 
 
 func _build_oled() -> void:
-	_oled_img = Image.create_empty(OLED_W, OLED_H, false, Image.FORMAT_RGB8)
+	# On a phone the screen is a third of its texels wide: without mipmaps the digits break up
+	var mips := _touch_ui or _standalone or _is_touch_platform()
+	_oled_img = Image.create_empty(OLED_W, OLED_H, mips, Image.FORMAT_RGB8)
 	_oled_tex = ImageTexture.create_from_image(_oled_img)
 	_oled_shown = []
 	var quad := QuadMesh.new()
@@ -1438,7 +1644,7 @@ func _build_oled() -> void:
 	m.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
 	m.albedo_texture = _oled_tex
 	m.albedo_color = Color(1.25, 1.25, 1.25)
-	m.texture_filter = BaseMaterial3D.TEXTURE_FILTER_LINEAR
+	m.texture_filter = BaseMaterial3D.TEXTURE_FILTER_LINEAR_WITH_MIPMAPS if mips else BaseMaterial3D.TEXTURE_FILTER_LINEAR
 	var mi := _add_mesh(_hw_root, "Governor_OLED", quad, m)
 	mi.position = Vector3(-0.0035, -0.2085, -0.060)
 	mi.rotation.y = -PI * 0.5                                  # Faces -X with its right edge toward +Z
@@ -1450,15 +1656,21 @@ func _build_standalone_panel() -> Node3D:
 	if is_instance_valid(engine9):
 		host = engine9.visual_pivot if engine9.visual_pivot != null else engine9
 	elif get_parent() != null:
-		host = get_parent().get("engine9_body") as Node3D
+		# The phone edition draws its rig on a pivot of its own
+		host = get_parent().get("engine9_visual") as Node3D
+		if host == null:
+			host = get_parent().get("engine9_body") as Node3D
 	if host == null or not host.is_inside_tree():
 		return null
 	var root := Node3D.new()
 	root.name = "PumpPanel_Standalone"
-	root.position = FALLBACK_PANEL_LOCAL_POS
+	root.position = FALLBACK_PANEL_LOCAL_POS + STANDALONE_OUTSET
+	root.physics_interpolation_mode = Node.PHYSICS_INTERPOLATION_MODE_OFF      # Its handles are animated per frame
 	host.add_child(root)
-	if ResourceLoader.exists(PANEL_GLB):
-		var inst := (load(PANEL_GLB) as PackedScene).instantiate() as Node3D
+	_standalone = true
+	var panel_glb := PANEL_GLB_MOBILE if ResourceLoader.exists(PANEL_GLB_MOBILE) else PANEL_GLB
+	if ResourceLoader.exists(panel_glb):
+		var inst := (load(panel_glb) as PackedScene).instantiate() as Node3D
 		root.add_child(inst)
 		for mi: MeshInstance3D in inst.find_children("*", "MeshInstance3D", true, false):
 			mi.layers = LAYER_EXTERIOR
@@ -1739,6 +1951,9 @@ func _refresh_oled() -> void:
 	var green := Color(0.30, 1.0, 0.50)
 	var amber := Color(1.0, 0.68, 0.18)
 	var red := Color(1.0, 0.26, 0.18)
+	if _touch_ui or _standalone:
+		_draw_phone_oled(now, cyan, green, amber, red)
+		return
 	_oled_img.fill(Color(0.008, 0.016, 0.024))
 	_oled_text("SET %d PSI" % now[0], 10, 8, 3, cyan)
 	_oled_text("OUT %d PSI" % now[1], 10, 36, 3, red if now[1] < 8 else (amber if now[1] > 170 else green))
@@ -1752,6 +1967,30 @@ func _refresh_oled() -> void:
 	_oled_text("TANK %dG" % now[4], 10, 91, 2, tank_col)
 	_oled_img.fill_rect(Rect2i(146, 92, 98, 12), Color(0.10, 0.16, 0.20))
 	_oled_img.fill_rect(Rect2i(147, 93, int(96.0 * clampf(tank_gal / TANK_CAPACITY_GAL, 0.0, 1.0)), 10), tank_col)
+	if _oled_img.has_mipmaps():
+		_oled_img.generate_mipmaps()
+	_oled_tex.update(_oled_img)
+
+
+## Same figures for a phone: four even rows, all in the large digits.
+func _draw_phone_oled(now: Array, cyan: Color, green: Color, amber: Color, red: Color) -> void:
+	var line := Color(0.20, 0.34, 0.42)
+	_oled_img.fill(Color8(0x02, 0x06, 0x0A))
+	_oled_text("SET %d PSI" % now[0], 6, 5, 3, cyan)
+	_oled_text("OUT %d PSI" % now[1], 6, 32, 3, red if now[1] < 8 else (amber if now[1] > 170 else green))
+	if now[5]:
+		_oled_text("IN %d" % now[2], 6, 59, 3, cyan)
+		_oled_img.fill_rect(Rect2i(117, 59, 2, 21), line)
+		_oled_text("%d GPM" % now[3] if now[3] < 1000 else "%dGPM" % now[3], 125, 59, 3, green if now[3] > 0 else cyan)
+	else:
+		_oled_text("NO SOURCE", 6, 59, 3, red)
+	var tank_col := red if now[4] < 90 else green
+	_oled_text("TANK %dG" % now[4], 6, 86, 3, tank_col)
+	_oled_img.fill_rect(Rect2i(174, 86, 76, 21), line)
+	_oled_img.fill_rect(Rect2i(176, 88, 72, 17), Color8(0x02, 0x06, 0x0A))
+	_oled_img.fill_rect(Rect2i(176, 88, int(72.0 * clampf(tank_gal / TANK_CAPACITY_GAL, 0.0, 1.0)), 17), tank_col)
+	if _oled_img.has_mipmaps():
+		_oled_img.generate_mipmaps()
 	_oled_tex.update(_oled_img)
 
 
@@ -1791,20 +2030,15 @@ func _build_hud() -> void:
 	_panel_root.visible = false
 	add_child(_panel_root)
 
-	var strip := PanelContainer.new()
-	strip.name = "HintStrip"
-	strip.add_theme_stylebox_override("panel", _make_style(Color(0.03, 0.04, 0.06, 0.62), Color(1.0, 0.76, 0.28, 0.35), 12, 3))
-	strip.set_anchors_and_offsets_preset(Control.PRESET_CENTER_BOTTOM)
-	strip.grow_horizontal = Control.GROW_DIRECTION_BOTH
-	strip.grow_vertical = Control.GROW_DIRECTION_BEGIN
-	strip.offset_top = -8.0
-	strip.offset_bottom = -8.0
-	strip.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	_panel_root.add_child(strip)
+	_strip = PanelContainer.new()
+	_strip.name = "HintStrip"
+	_strip.grow_vertical = Control.GROW_DIRECTION_BEGIN
+	_strip.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_panel_root.add_child(_strip)
 	var row := HBoxContainer.new()
 	row.add_theme_constant_override("separation", 12)
 	row.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	strip.add_child(row)
+	_strip.add_child(row)
 	_strip_lbl = _add_hud_label(row, 12, Color(0.90, 0.94, 0.98))
 	_btn_step_back = Button.new()                              # The only way out on a touch screen
 	_btn_step_back.flat = true
@@ -1813,11 +2047,24 @@ func _build_hud() -> void:
 	_btn_step_back.add_theme_color_override("font_color", Color(1.0, 0.80, 0.36))
 	_btn_step_back.pressed.connect(func() -> void: toggle_panel(0))
 	row.add_child(_btn_step_back)
-	_fit_strip_text()
+
+	_touch_pill = Button.new()
+	_touch_pill.name = "TouchStepBack"
+	_touch_pill.text = "STEP BACK"
+	_touch_pill.focus_mode = Control.FOCUS_NONE
+	_touch_pill.visible = false
+	var bold := FontVariation.new()
+	bold.base_font = ThemeDB.fallback_font
+	bold.variation_embolden = 0.7
+	_touch_pill.add_theme_font_override("font", bold)
+	for state: String in ["font_color", "font_hover_color", "font_pressed_color"]:
+		_touch_pill.add_theme_color_override(state, Color(1.0, 0.86, 0.46))
+	_touch_pill.set_anchors_preset(Control.PRESET_TOP_RIGHT)
+	_touch_pill.pressed.connect(func() -> void: toggle_panel(0))
+	_panel_root.add_child(_touch_pill)
 
 	_tip = PanelContainer.new()
 	_tip.name = "ControlCallout"
-	_tip.add_theme_stylebox_override("panel", _make_style(Color(0.03, 0.04, 0.06, 0.84), Color(1.0, 0.76, 0.28, 0.85), 10, 5))
 	_tip.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	_tip.visible = false
 	add_child(_tip)
@@ -1827,6 +2074,7 @@ func _build_hud() -> void:
 	_tip.add_child(col)
 	_tip_title = _add_hud_label(col, 14, Color(1.0, 0.97, 0.90))
 	_tip_hint = _add_hud_label(col, 11, Color(0.72, 0.80, 0.88))
+	_fit_strip_text()
 
 
 func _add_hud_label(parent: Control, font_size: int, col: Color) -> Label:
@@ -1845,6 +2093,48 @@ func _fit_strip_text() -> void:
 	_strip_lbl.text = "DIRECT 3D PUMP PANEL — Drag 3D T-Handles  •  Spin Governor Knob  •  Click Valves  |  [Q] Quick 125  |" if wide \
 		else "Drag handles  •  Turn knob  •  Tap valves"
 	_btn_step_back.text = "[E / Esc / B] Step Back" if wide else "Step Back"
+	_touch_pill.visible = _touch_ui
+	_btn_step_back.visible = not _touch_ui
+	if _touch_ui:
+		_strip_lbl.text = "Slide 3D T-handles\nSpin governor • Tap valves"
+	_layout_hud()
+
+
+## Desktop: hint line along the bottom, in canvas units. Touch: hint in the bottom-left corner and STEP BACK at the top
+## right, sized in points and inside the safe margins.
+func _layout_hud() -> void:
+	var u := _u()
+	var strip_bg := Color(0.03, 0.04, 0.06, 0.62)
+	var strip_rim := Color(1.0, 0.76, 0.28, 0.35)
+	_strip.add_theme_stylebox_override("panel", _make_style(strip_bg, strip_rim, roundi(12.0 * u), roundi(3.0 * u)))
+	_strip_lbl.add_theme_font_size_override("font_size", roundi(12.0 * u))
+	_tip.add_theme_stylebox_override("panel", _make_style(Color(0.03, 0.04, 0.06, 0.84), Color(1.0, 0.76, 0.28, 0.85), roundi(10.0 * u), roundi(5.0 * u)))
+	_tip_title.add_theme_font_size_override("font_size", roundi(13.0 * u) if _touch_ui else 14)
+	_tip_hint.add_theme_font_size_override("font_size", roundi(12.0 * u) if _touch_ui else 11)
+	if not _touch_ui:
+		_strip.grow_horizontal = Control.GROW_DIRECTION_BOTH
+		_strip.set_anchors_and_offsets_preset(Control.PRESET_CENTER_BOTTOM)
+		_strip.offset_top = -8.0
+		_strip.offset_bottom = -8.0
+		return
+	var ins := _touch_insets()
+	_strip.grow_horizontal = Control.GROW_DIRECTION_END
+	_strip.set_anchors_preset(Control.PRESET_BOTTOM_LEFT)
+	_strip.offset_left = ins.x
+	_strip.offset_right = ins.x
+	_strip.offset_top = -ins.w
+	_strip.offset_bottom = -ins.w
+	var pill := TOUCH_PILL_PT * u
+	_touch_pill.add_theme_font_size_override("font_size", roundi(TOUCH_PILL_FONT_PT * u))
+	for state: String in ["normal", "hover", "pressed"]:
+		var sb := _make_style(Color(0.16, 0.11, 0.03, 0.94) if state == "pressed" else Color(0.03, 0.04, 0.06, 0.78), Color(1.0, 0.76, 0.28, 0.90), roundi(8.0 * u), roundi(4.0 * u))
+		sb.set_corner_radius_all(roundi(pill.y * 0.5))
+		sb.set_border_width_all(maxi(1, roundi(1.5 * u)))
+		_touch_pill.add_theme_stylebox_override(state, sb)
+	_touch_pill.offset_left = -ins.z - pill.x
+	_touch_pill.offset_right = -ins.z
+	_touch_pill.offset_top = ins.y
+	_touch_pill.offset_bottom = ins.y + pill.y
 
 
 func _update_callout() -> void:
@@ -1857,10 +2147,13 @@ func _update_callout() -> void:
 	if cam == null or cam.is_position_behind(world):
 		_tip.visible = false
 		return
-	_tip_title.text = _control_status(_hover_id)
+	_tip_title.text = _control_status(_hover_id).replace(" — ", "\n") if _touch_ui else _control_status(_hover_id)
 	_tip_hint.text = _control_hint(_hover_id)
 	_tip.visible = true
 	_tip.reset_size()
+	if _touch_ui and is_panel_open:
+		_tip.position = _margin_spot(_tip.size, cam.unproject_position(world).y).round()
+		return
 	# Up and to the right of the ring, flipped to the left where the screen runs out
 	var half: Vector2 = CONTROL_HALF[_hover_id]
 	var p := cam.unproject_position(world)
@@ -1870,6 +2163,33 @@ func _update_callout() -> void:
 	if pos.x + _tip.size.x > view.x - 8.0:
 		pos.x = p.x - rim - 12.0 - _tip.size.x
 	_tip.position = pos.clamp(Vector2(8.0, 8.0), (view - _tip.size - Vector2(8.0, 44.0)).max(Vector2(8.0, 8.0)))
+
+
+## Touch: a spot for a callout of `sz` beside the panel, level with `y`, never over the hardware. It goes on the side away
+## from the hand working the control. A tall screen has no side margins, so there it sits above or below the panel.
+func _margin_spot(sz: Vector2, y: float) -> Vector2:
+	var u := _u()
+	var gap := TOUCH_GAP_PT * u
+	var view := _panel_root.get_viewport_rect().size
+	var ins := _touch_insets()
+	var panel := _bounds_on_screen(PANEL_BOUNDS)
+	var controls := _bounds_on_screen(CONTROL_BOUNDS)
+	var top := ins.y + TOUCH_PILL_PT.y * u + gap
+	var bottom := view.y - ins.w - _strip.size.y - gap
+	var on_left: bool = CONTROL_POS[_hover_id].z > PUMP_ZC
+	var x := maxf(ins.x, panel.position.x - gap - sz.x) if on_left else minf(view.x - ins.z, panel.end.x + gap + sz.x) - sz.x
+	if x + sz.x <= controls.position.x or x >= controls.end.x:
+		return Vector2(x, clampf(y - sz.y * 0.5, top, maxf(top, bottom - sz.y)))
+	x = clampf(panel.get_center().x - sz.x * 0.5, ins.x, maxf(ins.x, view.x - ins.z - sz.x))
+	if panel.position.y - gap - sz.y >= top:
+		return Vector2(x, panel.position.y - gap - sz.y)
+	return Vector2(x, clampf(panel.end.y + gap, top, maxf(top, bottom - sz.y)))
+
+
+func _bounds_on_screen(b: Vector3) -> Rect2:
+	var xf := _hw_root.global_transform
+	var r := Rect2(_panel_cam.unproject_position(xf * Vector3(b.x, -b.y, PUMP_ZC - b.z)), Vector2.ZERO)
+	return r.expand(_panel_cam.unproject_position(xf * Vector3(b.x, b.y, PUMP_ZC + b.z)))
 
 
 func _control_status(id: String) -> String:
@@ -1892,6 +2212,10 @@ func _control_status(id: String) -> String:
 
 
 func _control_hint(id: String) -> String:
+	if _touch_ui and not _using_pad:
+		if discharge_levers.has(id):
+			return "Drag to feather • Tap to snap"
+		return "Swipe up or turn" if id == "governor" else "Tap"
 	if discharge_levers.has(id):
 		return "[A] Toggle • [D-Pad ↑↓ / RT LT] Feather" if _using_pad else "Drag to feather • Click to toggle"
 	match id:

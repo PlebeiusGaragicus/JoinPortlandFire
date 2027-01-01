@@ -4,7 +4,7 @@ Real-world 1:1 3D architectural digital twin & native **Godot 4.8 (Apple Silicon
 
 **[Live Showcase Portal (GitHub Pages) ↗](https://plebeiusgaragicus.github.io/JoinPortlandFire/)** · **[Station 9 iPhone Video -> 3D Gaussian Splatting Guide](docs/STATION9_GAUSSIAN_SPLAT_CAPTURE_GUIDE.md)**
 
-Built from official City of Portland GIS (`PortlandMaps` & `PBOT_Assets`), USGS 3DEP Bare-Earth LiDAR DEM, OpenStreetMap (`51.8 km` routed street network), live Portland weather & solar/lunar telemetry, **560+ AI-rectified real Portland street-level building facades** packed into 18 BC7/ASTC GPU atlases, and bespoke Blender 5.3 sculpted PBR apparatus & firefighting gear.
+Built from official City of Portland GIS (`PortlandMaps` & `PBOT_Assets`), USGS 3DEP Bare-Earth LiDAR DEM, OpenStreetMap (`51.8 km` routed street network), live Portland weather & solar/lunar telemetry, **680+ AI-rectified real Portland street-level building facades** packed into 22 BC7/ASTC GPU atlases, bespoke Blender 5.3 sculpted PBR apparatus & firefighting gear, and a **V14 Native iOS Metal + Rebuilt iPhone Safari WebGL2 PWA (`4.74 MB` `.pck`, `75–83 MB` VRAM)** edition!
 
 <p align="center">
   <img src="docs/media/v13_gameplay/v13_highlights_tour.gif" alt="Portland Fire Station 9 & FMA 09 V13 Gameplay & Rescue Showcase Tour" width="760"/>
@@ -16,7 +16,24 @@ Built from official City of Portland GIS (`PortlandMaps` & `PBOT_Assets`), USGS 
 | :---: | :---: |
 | ![Cyberpunk Night Rain Code-3 Chase Driving](docs/media/v13_gameplay/anim_01_code3_chase_driving.gif)<br/><sub>[480p H.264 MP4 Video (1.0 MB)](docs/media/v13_gameplay/video_01_code3_chase_driving.mp4)</sub> | ![Victim Carry-Out & Spinning PPV Fan Ops](docs/media/v13_gameplay/anim_02_rescue_ppv_ops.gif)<br/><sub>[480p H.264 MP4 Video (625 KB)](docs/media/v13_gameplay/video_02_rescue_ppv_ops.mp4)</sub> |
 
-## V13 Visual Showcase (480p Live Metal 4.0 Captures — `31–56 FPS` · `1.66 GB VRAM` · `9/9` Jolt Physics)
+## V14 iPhone & Mobile Optimization (Native iOS Metal + Rebuilt `4.74 MB` WebGL2 Safari PWA)
+
+| iPhone Night-Rain Code-3 Chase — Smoked-Glass Pedals & Crimson/Blue Wet Sheen | iPhone Direct-Touch 3D Physical Pierce Pump Panel (Drag T-Handles & Spin Dial) |
+| :---: | :---: |
+| ![iPhone Night Rain Code-3 Driving](docs/media/v14_mobile/anim_iphone_night_rain_code3.gif)<br/><sub>[iPhone 480p H.264 MP4 Video (338 KB)](docs/media/v14_mobile/video_iphone_night_rain_code3.mp4) · **[Play Live on iPhone Safari ↗](https://plebeiusgaragicus.github.io/JoinPortlandFire/play/lite/)**</sub> | ![iPhone Direct Touch 3D Pump Panel](docs/media/v14_mobile/02_iphone_direct_touch_3d_pump.jpg)<br/><sub>Zero 2D menu • Point-scaled Dynamic Island safe insets • `119 FPS` Forward Mobile / `300 FPS` (`82 MB` VRAM) WebGL2</sub> |
+
+| iPhone 16 Pro Landscape — Station 9, Engine 9, Chief C4 & 317 Solid Buildings | iPhone Active Structure Fire — 125 PSI Foaming Hose Arc & Victim Rescue |
+| :---: | :---: |
+| ![iPhone Station 9 & CoD-Style Touch HUD](docs/media/v14_mobile/01_iphone_station9_touch_hud.jpg) | ![iPhone House Fire Hose Attack](docs/media/v14_mobile/04_iphone_house_fire_attack.jpg) |
+
+- **Zero Wall / Vehicle Clipping (`0.000 m` Penetration):** Water-tight swept colliders for Station 9 walls/piers/bay doors, Engine 9, Chief C4 + slide-out tray, AMR Medic 309, TriMet bus, and 317 real 800 m × 800 m Portland buildings (`19,612 → 8` surface audit reduction; `0 / 3,240` camera wall-clips!).
+- **Call-of-Duty / GTA-Mobile Touch Feel & Bluetooth Controller Auto-Hide:** Real iOS point-sized floating left virtual thumbstick, DPI-normalized drag-to-look with `0.11 s` velocity inertia, smoked-glass treaded driving pedals + iPhone tilt-steering option, Dynamic Island & Home Bar safe insets, and auto-hiding touch overlays when a Backbone / Xbox / PlayStation controller connects.
+- **Direct Finger Touch on the 3D Pump Panel:** Slide physical 3D T-handles (`0..100%`), spin the 3D FRC PumpBoss Governor dial (`~1.6 PSI/pt`), and tap intake/quick-charge switches right on Engine 9's stainless panel (`STEP BACK` safe-area pill top-right).
+- **Turnkey Native iOS Metal Xcode Pipeline (`~76 MB` Compact `.ipa`) & Bulletproof Safari PWA (`4.74 MB` `.pck`):**
+  - Export an Xcode project ready for iPhone/TestFlight: `python3 scripts/build_ios_xcode_project.py --check` / `--download-ios-template` / `--export --mode compact` (`MobilePerfTier` dynamic thermal resolution scaling + `< 900 MB` Jetsam guard + `Forward Mobile` Metal renderer!).
+  - Bulletproof Safari WebGL2 shell with authentic Linux `systemd` boot console, Retina DPR cap (`<= 1.5×`) eliminating post-load black screens, fixed `touchend` WebKit audio unlock, bottom-center live `DBG` toggle & 1-tap safe-mode retry, and network-first `sw.js`.
+
+## V13 Desktop Visual Showcase (480p Live Metal 4.0 Forward+ — `31–56 FPS` · `1.63 GB VRAM` · `680+` Facades · `9/9` Jolt)
 
 | Direct 3D Physical 1500 GPM Pierce Pump Panel — Drag Levers, Spin Governor & Live 3D Needles (`53 FPS`) | Cyberpunk Rain-Night Code-3 Chase Driving — Wet Strobes, Rain & Live GPS (`56 FPS`) |
 | :---: | :---: |
@@ -30,11 +47,11 @@ Built from official City of Portland GIS (`PortlandMaps` & `PBOT_Assets`), USGS 
 | :---: | :---: |
 | ![Incident Command Radio Orders Wheel & 2nd Alarm](docs/media/v13_gameplay/05_incident_command_orders_2nd_alarm.jpg) | ![MVC Holmatro Jaws, Articulated AMR & PPB Officer](docs/media/v13_gameplay/07_mvc_holmatro_ppb_stryker.jpg) |
 
-| Hero Fleet & 560+ M1 Ultra Facades — 4-Wheel Grounded AMR Medic 309, Firefighter, Chief C4 & Engine 9 | 24-Hr Shift Loop & Persistent Career Progression (`user://career_save.json`) (`45 FPS`) |
+| Hero Fleet & 680+ M1 Ultra Facades — 4-Wheel Grounded AMR Medic 309, Firefighter, Chief C4 & Engine 9 | 24-Hr Shift Loop & Persistent Career Progression (`user://career_save.json`) (`45 FPS`) |
 | :---: | :---: |
-| ![V13 Hero Fleet & 560+ Portland Facades](docs/media/v13_gameplay/01_hero_fleet_560_facades.jpg) | ![24-Hr Shift & Career Menu](docs/media/v13_gameplay/08_shift_career_station9.jpg) |
+| ![V13 Hero Fleet & 680+ Portland Facades](docs/media/v13_gameplay/01_hero_fleet_560_facades.jpg) | ![24-Hr Shift & Career Menu](docs/media/v13_gameplay/08_shift_career_station9.jpg) |
 
-| 4 km × 4 km SE Portland & Mt. Tabor Golden-Sunset Aerial — 560+ Real Facades (`56 FPS`) | Earlier V12 Live Motion & Landmarks Archive |
+| 4 km × 4 km SE Portland & Mt. Tabor Golden-Sunset Aerial — 680+ Real Facades (`56 FPS`) | Earlier V12 Live Motion & Landmarks Archive |
 | :---: | :---: |
 | ![4 km SE Portland Sunset Aerial](docs/media/v13_gameplay/09_se_portland_sunset_aerial.jpg) | ![SE Hawthorne 3D Parallax Windows](docs/media/v12_aaa/03_hawthorne_parallax_windows.jpg) |
 
@@ -90,4 +107,5 @@ Double-click `Launch_Station9_Simulator.command` or run:
 1. **GIS, LiDAR DEM & PBOT Streetscape:** `scripts/fetch_gis_data.py`, `scripts/build_v6_pbot_roads_and_streetscape.py`
 2. **Blender 5.3 Master World & V10–V13 Sculpted PBR Assets:** `scripts/build_fma9_scene.py`, `scripts/build_v10_cab_details.py`, `scripts/build_v13_ppv_fan_and_tools.py`, `scripts/v10_facade_atlas_packer.py`
 3. **VRAM Texture Compression & Headless Import:** `python3 scripts/optimize_v10_texture_imports.py && Godot --headless --path godot_sim --import --quit`
-4. **Compact 480p Showcase Media Packer:** `python3 scripts/pack_github_media.py img|gif|mp4 ...`
+4. **V14 Mobile Asset Pack, iPhone Safari WebGL2 PWA & Native iOS Xcode Pipeline:** `scripts/build_mobile_asset_pack.py`, `python3 scripts/build_mobile_web_export.py --export-lite`, `python3 scripts/build_ios_xcode_project.py --check`
+5. **Compact 480p Showcase Media Packer:** `python3 scripts/pack_github_media.py img|gif|mp4 ...`

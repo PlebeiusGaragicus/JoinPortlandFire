@@ -29,6 +29,8 @@ extends CharacterBody3D
 ##   apply_tool_impact_feedback(strength, dir) : camera punch + follow-through. Swing tools already call it when they connect;
 ##                        a second call for the same blow only adds the strength the first one lacked.
 ##   set_carrying_victim(active) / get_victim_carry_anchor() : rescue carry. The caller moves the victim to the anchor each frame.
+##   set_touch_move(vec, sprint) / apply_touch_look(delta_rad) / set_touch_primary(held) : analog touch controls. +x = right,
+##                        +y = down (so y < 0 walks forward). MobileTouchControls finds this node through group "touch_player".
 ##   tool_dropped       : take `last_dropped_visual` in the handler to reuse the mesh; it is freed if nobody adopts it.
 
 signal interact_requested(world_pos: Vector3, aim_origin: Vector3, aim_dir: Vector3)
@@ -84,6 +86,17 @@ const CAM_OUT_HOLD := 0.10              ## Seconds a freed path must stay free b
 const CAM_OUT_RAMP := 0.20              ## Seconds for the spring-out to reach its full rate
 const CAM_LOOK_RATE := 42.0             ## View rotation damping (1/s), about 24 ms of glide
 const CAM_LOOK_RATE_FOCUS := 70.0       ## Same while aiming, flowing water or in first person
+# Touch flicks swing the boom several times faster than a mouse does, so touch mode trades easing for clearance
+const CAM_TOUCH_MARGIN := 0.24
+const CAM_TOUCH_RADIUS_TIGHT := 0.20    ## Hugging a wall: still twice what the near plane needs
+const CAM_TOUCH_LOOK_RATE := 90.0       ## The touch layer has already smoothed the motion
+const CAM_TOUCH_LEAD := 0.09            ## Seconds the whiskers look ahead along the swing ...
+const CAM_TOUCH_LEAD_MAX := 0.70        ## ... and at most this far (rad)
+# Controller sticks
+const PAD_DEADZONE := 0.14
+const PAD_LOOK_RATE := Vector2(24.0, 20.0) * 60.0   ## Mouse pixels per second at full deflection
+const PAD_LOOK_ATTACK := 16.0           ## 1/s, about 60 ms to get up to speed
+const PAD_LOOK_RELEASE := 45.0
 # Locomotion feel
 const STEP_MAX := 0.34                  ## Tallest curb, porch or stair riser taken without jumping
 const STEP_DECAY := 16.0                ## How fast the visual offset left by a step fades (1/s)
@@ -195,6 +208,12 @@ var _side: Vector3 = SHOULDER_OFFSET
 var _arm_goal: float = ARM_WALK
 var _probe: SphereShape3D
 var _cam_snap: bool = false
+var touch_mode: bool = false            ## Read-only for other systems: use set_touch_mode()
+var _touch_move: Vector2 = Vector2.ZERO
+var _touch_sprint: bool = false
+var _touch_primary: bool = false
+var _pad_look: Vector2 = Vector2.ZERO   # Smoothed right stick, -1..1
+var _swing_v: Vector2 = Vector2.ZERO    # How fast the drawn view turns: yaw, pitch (rad/s)
 var _fade_meshes: Array[GeometryInstance3D] = []
 var _fade_tool: Node = null
 var _fade: float = 0.0                  # 0 = solid body, 1 = hidden
@@ -248,6 +267,7 @@ var _impact_strength: float = 0.0
 
 func _ready() -> void:
 	name = "Player_Firefighter"
+	add_to_group(&"touch_player")
 	# Layer 4 (bit 8 = Player); Mask 1 (Terrain/Floors) | 2 (Buildings/Walls/Roofs) | 4 (Vehicles!) | 16 (Props/Trees/Lockers!)
 	collision_layer = 8
 	collision_mask = 1 | 2 | 4 | 16
@@ -325,6 +345,7 @@ func set_active(active: bool) -> void:
 	_mouse_armed = false
 	is_spraying_hose = false
 	is_aiming = false
+	_clear_touch_input()
 	if active:
 		_body_yaw = look_yaw
 		_reset_interpolation()
@@ -466,6 +487,70 @@ func handle_mouse_look(rel: Vector2) -> void:
 	var k := 0.62 if is_aiming else 1.0
 	look_yaw -= rel.x * 0.0025 * k
 	look_pitch = clampf(look_pitch - rel.y * 0.0024 * k, -deg_to_rad(86.0), deg_to_rad(86.0))
+
+
+# =============================================================================
+# TOUCH & CONTROLLER INPUT
+# =============================================================================
+
+## Turns the view by an angle in radians: +x = right, +y = down. Takes the same aim slowdown as the mouse.
+func apply_touch_look(delta_rad: Vector2) -> void:
+	if not is_active or input_blocked or not delta_rad.is_finite():
+		return
+	touch_mode = true
+	var k := 0.62 if is_aiming else 1.0
+	look_yaw -= delta_rad.x * k
+	look_pitch = clampf(look_pitch - delta_rad.y * k, -deg_to_rad(86.0), deg_to_rad(86.0))
+
+
+## Analog thumbstick: +x = right, +y = backward, length 0..1. Holds until the next call; send Vector2.ZERO on release.
+## While it is deflected it replaces the WASD keys, which the touch layer may be injecting for other systems.
+func set_touch_move(vec: Vector2, sprint: bool) -> void:
+	_touch_move = vec.limit_length(1.0) if vec.is_finite() else Vector2.ZERO
+	_touch_sprint = sprint and _touch_move != Vector2.ZERO
+	if _touch_move != Vector2.ZERO:
+		touch_mode = true
+
+
+## USE button: swings the equipped tool, flows the hoseline or throws the carried prop, without a captured mouse.
+func set_touch_primary(held: bool) -> void:
+	_touch_primary = held
+
+
+## Touch mode keeps the 3P camera further from walls and pulls it in without easing. Off restores the desktop camera.
+func set_touch_mode(active: bool) -> void:
+	touch_mode = active
+	if not active:
+		_clear_touch_input()
+
+
+func _clear_touch_input() -> void:
+	_touch_move = Vector2.ZERO
+	_touch_sprint = false
+	_touch_primary = false
+
+
+## Radial deadzone: full circle of directions, and no jump at its edge.
+static func pad_deadzone(raw: Vector2, inner: float = PAD_DEADZONE) -> Vector2:
+	var m := raw.length()
+	return raw / m * clampf((m - inner) / (1.0 - inner), 0.0, 1.0) if m > inner else Vector2.ZERO
+
+
+## Aim response on top of the deadzone: fine around the centre, the unchanged top speed at the rim.
+static func pad_aim_curve(raw: Vector2) -> Vector2:
+	var v := pad_deadzone(raw)
+	return v * lerpf(0.30, 1.0, v.length_squared())
+
+
+func _step_pad_look(delta: float) -> void:
+	var goal := Vector2.ZERO
+	if not input_blocked:
+		goal = pad_aim_curve(Vector2(Input.get_joy_axis(0, JOY_AXIS_RIGHT_X), Input.get_joy_axis(0, JOY_AXIS_RIGHT_Y)))
+	if goal == Vector2.ZERO and _pad_look.length() < 0.004:
+		_pad_look = Vector2.ZERO
+		return
+	_pad_look = _pad_look.lerp(goal, 1.0 - exp(-(PAD_LOOK_ATTACK if goal.length() > _pad_look.length() else PAD_LOOK_RELEASE) * delta))
+	handle_mouse_look(_pad_look * PAD_LOOK_RATE * delta)
 
 
 func near_brass_fire_pole() -> bool:
@@ -875,7 +960,7 @@ func _sync_input_edges() -> void:
 	var lmb := Input.is_mouse_button_pressed(MOUSE_BUTTON_LEFT)
 	var armed := equipped_tool_id != "" or carried_object != null
 	var rt := Input.get_joy_axis(0, JOY_AXIS_TRIGGER_RIGHT) > 0.35
-	_keys_prev["primary"] = (lmb and captured) or (rt and armed)
+	_keys_prev["primary"] = (lmb and captured) or ((rt or _touch_primary) and armed)
 	_keys_prev["l3"] = Input.is_joy_button_pressed(0, JOY_BUTTON_LEFT_STICK)
 	_keys_prev["e"] = Input.is_key_pressed(KEY_E)
 	_keys_prev["q"] = Input.is_key_pressed(KEY_Q)
@@ -905,7 +990,7 @@ func _read_actions(delta: float) -> void:
 		_mouse_armed = true                                       # The click that grabs the cursor must not swing the axe
 	var armed := equipped_tool_id != "" or carried_object != null
 	var rt := Input.get_joy_axis(0, JOY_AXIS_TRIGGER_RIGHT) > 0.35
-	var primary := (lmb and _mouse_armed) or (rt and armed)
+	var primary := (lmb and _mouse_armed) or ((rt or _touch_primary) and armed)
 	var clicked := _edge("primary", primary)
 	_primary_down = primary
 	is_aiming = (not _pole_sliding) and ((captured and Input.is_mouse_button_pressed(MOUSE_BUTTON_RIGHT)) or Input.get_joy_axis(0, JOY_AXIS_TRIGGER_LEFT) > 0.35)
@@ -1026,11 +1111,7 @@ func _has_headroom() -> bool:
 func _process(delta: float) -> void:
 	if not is_active:
 		return
-	if not input_blocked:
-		var rx := Input.get_joy_axis(0, JOY_AXIS_RIGHT_X)
-		var ry := Input.get_joy_axis(0, JOY_AXIS_RIGHT_Y)
-		if absf(rx) > 0.14 or absf(ry) > 0.14:
-			handle_mouse_look(Vector2(rx * 24.0, ry * 20.0) * delta * 60.0)
+	_step_pad_look(delta)
 	rotation.y = look_yaw
 
 	# Render between physics ticks so the body and camera glide on high-refresh displays
@@ -1216,7 +1297,11 @@ func _update_camera(delta: float, offset: Vector3, step_off: Vector3, hspd: floa
 	_cam_y = clampf(_cam_y, soft_y - 0.35, soft_y + 0.35)
 	var inv := Basis(Vector3.UP, -look_yaw)
 	head_pivot.position = Vector3(0.0, _eye_y + bob, 0.0) + inv * Vector3(offset.x, _cam_y - global_position.y, offset.z)
-	var look_k := 1.0 if _cam_snap else 1.0 - exp(-(CAM_LOOK_RATE_FOCUS if is_first_person or is_aiming or is_spraying_hose else CAM_LOOK_RATE) * delta)
+	var look_rate := CAM_LOOK_RATE_FOCUS if is_first_person or is_aiming or is_spraying_hose else CAM_LOOK_RATE
+	if touch_mode:
+		look_rate = CAM_TOUCH_LOOK_RATE
+	var look_k := 1.0 if _cam_snap else 1.0 - exp(-look_rate * delta)
+	_swing_v = Vector2(wrapf(look_yaw - _view_yaw, -PI, PI), look_pitch - _view_pitch) * look_k / maxf(delta, 0.0001)
 	_view_yaw = wrapf(_view_yaw + wrapf(look_yaw - _view_yaw, -PI, PI) * look_k, -PI, PI)
 	_view_pitch = lerpf(_view_pitch, look_pitch, look_k)
 	head_pivot.rotation = Vector3(_view_pitch, wrapf(_view_yaw - look_yaw, -PI, PI), 0.0)
@@ -1336,12 +1421,19 @@ func _solve_camera(delta: float, offset: Vector3, snap: bool, nudge: Vector3 = V
 
 	# Stage 2: the boom
 	var free := _boom_free(anchor, pivot, cam_basis, _arm_goal * v)
+	var ahead := _swing_free(pivot, cam_basis, _arm_goal * v, free) if touch_mode else free
 	if snap:
 		_boom_len = free
 		_boom_hold = 0.0
 		_boom_ramp = 1.0
 		_side_hold = 0.0
 		_side_ramp = 1.0
+	elif touch_mode and ahead < _boom_len:
+		# What the swing is about to meet is eased toward; what is there already is a hard limit, on this very frame
+		if _boom_len - free > 0.01 and free < _arm_goal * v - 0.01:
+			_boom_hold = CAM_OUT_HOLD
+			_boom_ramp = 0.0
+		_boom_len = minf(free, lerpf(_boom_len, ahead, 1.0 - exp(-CAM_PULL_IN * delta)))
 	elif free < _boom_len:
 		if _boom_len - free > 0.01 and free < _arm_goal * v - 0.01:
 			_boom_hold = CAM_OUT_HOLD
@@ -1354,7 +1446,7 @@ func _solve_camera(delta: float, offset: Vector3, snap: bool, nudge: Vector3 = V
 		_boom_hold -= delta
 		if _boom_hold <= 0.0:
 			_boom_ramp = minf(1.0, _boom_ramp + delta / CAM_OUT_RAMP)
-		_boom_len = lerpf(_boom_len, free, ease_k * _boom_ramp)
+		_boom_len = lerpf(_boom_len, ahead, ease_k * _boom_ramp)
 	var z := _boom_len
 	if z < CAM_TIGHT:                                             # Back against a wall: glide through to just ahead of the eyes
 		z = lerpf(-CAM_EYE_PUSH * v, CAM_TIGHT, z / CAM_TIGHT)
@@ -1367,6 +1459,20 @@ func _solve_camera(delta: float, offset: Vector3, snap: bool, nudge: Vector3 = V
 	_apply_close_cam_fade(ARM_WALK if external_camera else minf(_boom_len, near_pt.distance_to(pivot + cam_basis.z * z) + 0.20))
 
 
+## Boom length that will be free a moment from now if the view keeps turning like this. `free` is the answer for a still view.
+func _swing_free(pivot: Vector3, cam_basis: Basis, want: float, free: float) -> float:
+	var lead := (_swing_v * CAM_TOUCH_LEAD).limit_length(CAM_TOUCH_LEAD_MAX)
+	if lead.length() < 0.04 or want < 0.001:
+		return free
+	var out := free
+	for part: float in [0.5, 1.0]:                                # Two whiskers: a thin door frame fits between now and then
+		var ahead := Basis(Vector3.UP, lead.x * part) * cam_basis * Basis(Vector3.RIGHT, lead.y * part)
+		var hit := _ray(pivot, pivot + ahead.z * (want + CAM_TOUCH_MARGIN), CAMERA_MASK)
+		if not hit.is_empty():
+			out = minf(out, maxf(0.0, pivot.distance_to(hit["position"]) - CAM_TOUCH_MARGIN))
+	return out
+
+
 func _ease_out(cur: float, free: float, k: float) -> float:
 	return free if free <= cur else lerpf(cur, free, k)
 
@@ -1377,32 +1483,35 @@ func _boom_free(anchor: Vector3, pivot: Vector3, cam_basis: Basis, want: float) 
 	_boom_slack = 0.0
 	if want < 0.001:
 		return 0.0
+	var margin := CAM_TOUCH_MARGIN if touch_mode else CAM_MARGIN
+	var tight := CAM_TOUCH_RADIUS_TIGHT if touch_mode else CAM_RADIUS_TIGHT
+	var sight_mask := 1 | 2 | 4 if touch_mode else 1 | 2         # Touch: never look past the corner of a vehicle either
 	var motion := cam_basis.z * want
 	var free := _sweep_free(pivot, motion, CAM_RADIUS)
 	if free <= 0.0:                                               # Already touching the wall beside us: use what the pivot has
 		free = _sweep_free(pivot, motion, CAM_PIVOT_RADIUS - 2.0 * CAM_SKIN)
 	else:                                                         # A wide probe has clearance left over at the end of its path
-		_boom_slack = CAM_RADIUS - CAM_MARGIN
+		_boom_slack = CAM_RADIUS - margin
 	if free < minf(want, CAM_COMFORT):
 		_boom_slack = 0.0
 		# Hugging a wall would collapse the wide probe at the slightest angle; a slimmer one keeps a usable boom
-		free = maxf(free, minf(CAM_COMFORT, _sweep_free(pivot, motion, CAM_RADIUS_TIGHT)))
+		free = maxf(free, minf(CAM_COMFORT, _sweep_free(pivot, motion, tight)))
 	for sx: float in [-CAM_WHISKER, CAM_WHISKER]:
 		for sy: float in [-CAM_WHISKER, CAM_WHISKER]:
 			var tip := motion + cam_basis.x * sx + cam_basis.y * sy
 			var hit := _ray(pivot, pivot + tip, CAMERA_MASK)
 			if not hit.is_empty():
-				var lim := want * pivot.distance_to(hit["position"]) / tip.length() - CAM_MARGIN
+				var lim := want * pivot.distance_to(hit["position"]) / tip.length() - margin
 				_boom_slack = clampf(lim - minf(free, lim), 0.0, _boom_slack)
 				free = minf(free, lim)
 	free = maxf(0.0, free)
 	# The shoulder can see past a door frame or lintel that still hides the body: come in until the chest is in view
-	if not _ray(anchor, pivot + cam_basis.z * free, 1 | 2).is_empty():
+	if not _ray(anchor, pivot + cam_basis.z * free, sight_mask).is_empty():
 		_boom_slack = 0.0
 		var near := 0.0
 		for i in 9:
 			var mid := (near + free) * 0.5
-			if _ray(anchor, pivot + cam_basis.z * mid, 1 | 2).is_empty():
+			if _ray(anchor, pivot + cam_basis.z * mid, sight_mask).is_empty():
 				near = mid
 			else:
 				free = mid
@@ -1707,20 +1816,23 @@ func _move(delta: float) -> void:
 
 	var ix := 0.0
 	var iz := 0.0
-	if Input.is_key_pressed(KEY_W) or Input.is_key_pressed(KEY_UP): iz -= 1.0
-	if Input.is_key_pressed(KEY_S) or Input.is_key_pressed(KEY_DOWN): iz += 1.0
-	if Input.is_key_pressed(KEY_A) or Input.is_key_pressed(KEY_LEFT): ix -= 1.0
-	if Input.is_key_pressed(KEY_D) or Input.is_key_pressed(KEY_RIGHT): ix += 1.0
-	var lx := Input.get_joy_axis(0, JOY_AXIS_LEFT_X)
-	var ly := Input.get_joy_axis(0, JOY_AXIS_LEFT_Y)
-	if absf(lx) > 0.12: ix += lx
-	if absf(ly) > 0.12: iz += ly
+	if _touch_move != Vector2.ZERO:
+		ix = _touch_move.x
+		iz = _touch_move.y
+	else:
+		if Input.is_key_pressed(KEY_W) or Input.is_key_pressed(KEY_UP): iz -= 1.0
+		if Input.is_key_pressed(KEY_S) or Input.is_key_pressed(KEY_DOWN): iz += 1.0
+		if Input.is_key_pressed(KEY_A) or Input.is_key_pressed(KEY_LEFT): ix -= 1.0
+		if Input.is_key_pressed(KEY_D) or Input.is_key_pressed(KEY_RIGHT): ix += 1.0
+	var stick := pad_deadzone(Vector2(Input.get_joy_axis(0, JOY_AXIS_LEFT_X), Input.get_joy_axis(0, JOY_AXIS_LEFT_Y)))
+	ix += stick.x
+	iz += stick.y
 	if Vector2(ix, iz).length() < 0.2:
 		_sprint_latch = false
 
 	# RT stays a sprint / boost trigger whenever it is not working a tool or a carried prop
 	var rt_free := equipped_tool_id == "" and carried_object == null
-	var sprint := Input.is_key_pressed(KEY_SHIFT) or _sprint_latch or (rt_free and Input.get_joy_axis(0, JOY_AXIS_TRIGGER_RIGHT) > 0.35)
+	var sprint := Input.is_key_pressed(KEY_SHIFT) or _touch_sprint or _sprint_latch or (rt_free and Input.get_joy_axis(0, JOY_AXIS_TRIGGER_RIGHT) > 0.35)
 
 	if is_god_mode:
 		_sprinting = sprint

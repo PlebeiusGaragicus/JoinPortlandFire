@@ -1,31 +1,39 @@
 #!/usr/bin/env python3
 """
-V11-WEB2: Portland Fire Station 9 & FMA 09 — Full 4 km × 4 km WebGL2 GitHub Pages Exporter
+V14-A4: Portland Fire Station 9 & FMA 09 — Mobile Lite PWA (`assets_mobile/`), Full 4 km WebGL2
+Exporter & Native iOS Metal Budget Auditor
 ===========================================================================================
 
-Builds a single-threaded WebGL2 (`gl_compatibility`, `threads/enabled=false`) playable web
-export directly into `docs/play/` while NEVER modifying the live desktop `godot_sim/` project:
-  1. Stages ALL active V11 4 km × 4 km Portland world assets, 232+ AI-rectified facades,
-     all 20 gameplay subsystems, vehicles, trees, NPCs, firefighting gear, and JSON data.
-  2. Applies aggressive Lossy WebP (`quality=0.68`, `512px` PBR / `1024px` atlases) texture
-     import compression ONLY inside the temporary staging directory so `docs/play/index.pck`
-     stays safely below GitHub's 100 MB single-file hard limit (`<= 94 MB`) and iOS Safari RAM.
-  3. Automatically fits the maximum possible city geometry under the 94 MB `.pck` cap
-     (including `pbot_sidewalks_v4.glb` if it fits, or gracefully dropping only redundant
-     overlay GLBs if needed to stay under GitHub's 100 MB hard ceiling).
-  4. Writes a sleek, iOS Safari-ready custom HTML5 shell (`docs/play/index.html`) with live
-     MB download progress bar, fullscreen safe-area support, and automatic mobile touch HUD.
+Supports both:
+  A) Ultra-Lean Mobile Lite PWA (`--export-lite`, `--audit` -> `docs/play/lite/index.html`):
+     - Bundles `res://scenes/mobile_lite_main.tscn`, `godot_sim/assets_mobile/` (11 decimated
+       mobile hero GLBs + `portland_800m_mobile.glb` + `portland_800m_mobile_data.json`, with
+       safe fallback to minimal `assets_v4/` if `assets_mobile/` is absent), and core mobile
+       GDScripts (`mobile_lite_main.gd`, `mobile_touch_controls.gd`, `mobile_perf_tier.gd`,
+       `pump_panel_controller.gd`, `radial_wheel_and_gamepad.gd`, `siren_audio.gd`).
+     - Uses `scripts/mobile_safari_shell.html` (V14-A5 custom Safari boot shell) when present,
+       injecting `{{GODOT_CONFIG_JSON}}`, `{{PCK_BYTES}}`, `{{WASM_BYTES}}`, `{{BUILD_VERSION}}`,
+       and `{{BUILD_DESC}}`, with a clean inline fallback if absent.
+     - Enforces strict `<= 55.0 MB` `.pck` and `<= 80.0 MB` total PWA budgets for fast iPhone
+       Safari load times and low WebGL2 RAM footprint.
+  B) Native iOS Metal IPA Inventory & Size Auditor (`--audit-ios`):
+     - Reports exact `assets_mobile/` + iOS Metal ASTC/ETC2 + Godot ARM64 runtime budget (< 350 MB).
+  C) Full 4 km x 4 km Desktop WebGL2 GitHub Pages Exporter (`--export` -> `docs/play/index.html`):
+     - Unchanged full-city staging pipeline with `<= 48 MB` ReadableStream `.pck` chunking.
 
 Usage:
+  python3 scripts/build_mobile_web_export.py --audit
+  python3 scripts/build_mobile_web_export.py --audit-ios
+  python3 scripts/build_mobile_web_export.py --export-lite
   python3 scripts/build_mobile_web_export.py --check-templates
   python3 scripts/build_mobile_web_export.py --export
-  python3 scripts/build_mobile_web_export.py --export --include-sidewalks
 """
 
 from __future__ import annotations
 
 import argparse
 import glob
+import gzip
 import hashlib
 import json
 import os
@@ -35,14 +43,91 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 GODOT_SIM_DIR = REPO_ROOT / "godot_sim"
+ASSETS_MOBILE_DIR = GODOT_SIM_DIR / "assets_mobile"
 DEFAULT_OUTPUT_HTML = REPO_ROOT / "docs" / "play" / "index.html"
+DEFAULT_LITE_OUTPUT_HTML = REPO_ROOT / "docs" / "play" / "lite" / "index.html"
+MOBILE_SAFARI_SHELL_TEMPLATE = REPO_ROOT / "scripts" / "mobile_safari_shell.html"
 DEFAULT_GODOT_BIN = Path("/Applications/Godot.app/Contents/MacOS/Godot")
 DEFAULT_GODOT_VERSION = "4.8.stable"
 GITHUB_SAFE_MAX_MB = 94.0
+
+# Strict V14 Mobile Lite PWA & Native iOS Metal budgets
+LITE_MAX_PCK_MB = 55.0
+LITE_MAX_TOTAL_PWA_MB = 80.0
+IOS_MAX_IPA_MB = 350.0
+EST_WEB_WASM_RAW_MB = 36.5
+EST_WEB_WASM_GZ_MB = 11.5
+EST_IOS_ARM64_RUNTIME_MB = 48.0
+
+MOBILE_LITE_SCENES: List[str] = [
+    "scenes/mobile_lite_main.tscn",
+]
+
+MOBILE_LITE_SCRIPTS: List[str] = [
+    "scripts/mobile_lite_main.gd",
+    "scripts/mobile_touch_controls.gd",
+    "scripts/mobile_perf_tier.gd",
+    "scripts/pump_panel_controller.gd",
+    "scripts/radial_wheel_and_gamepad.gd",
+    "scripts/siren_audio.gd",
+]
+
+# Auxiliary compact props still needed alongside `assets_mobile/` (total ~0.9 MB)
+MOBILE_LITE_AUX_GLBS: List[str] = [
+    "assets/station9_bay1_door.glb",
+    "assets_v4/fire_hydrant_real.glb",
+    "assets_v4/e9_water_nozzle.glb",
+    "assets_v4/pfr_ny_roof_hook.glb",
+    "assets_v4/v10_veh_trimet_bus.glb",
+]
+
+# Fallback minimal desktop GLBs used ONLY if `godot_sim/assets_mobile/` has not been generated yet
+MOBILE_LITE_FALLBACK_GLBS: List[str] = [
+    "assets/station9_hero.glb",
+    "assets_v4/engine9_exterior_pierce.glb",
+    "assets_v4/e9_pump_panel_aaa.glb",
+    "assets_v4/v11_chief_c4_truck.glb",
+    "assets_v4/v11_chief_c4_tray.glb",
+    "assets_v4/v11_amr_ambulance.glb",
+    "assets_v4/hero_firefighter_pfr.glb",
+    "assets_v4/anim_pedestrian_casual.glb",
+]
+
+# Packed for the full game only. Left out of the Lite PWA unless one of its scripts or scenes names them (~0.6 MB of .pck)
+MOBILE_LITE_ONLY_IF_REFERENCED: Set[str] = {
+    "assets_mobile/v12_stryker_stretcher_mobile.glb",
+    "assets_mobile/v12_holmatro_spreader_mobile.glb",
+    "assets_mobile/v13_ppv_fan_mobile.glb",
+    "audio/boec/pfbr_station9_tones.wav",
+    "audio/engine9_diesel_idle.wav",
+}
+
+MOBILE_LITE_AUDIO_KEEP: List[str] = [
+    "audio/boec/pfbr_station9_tones.wav",
+    "audio/engine9_diesel_idle.wav",
+]
+
+# Lightweight type stubs written ONLY inside the temporary Mobile Lite staging directory so
+# `pump_panel_controller.gd` parses cleanly without dragging 140 KB of heavy desktop scripts.
+MOBILE_LITE_STAGING_STUBS: Dict[str, str] = {
+    "scripts/engine9_controller.gd": (
+        "class_name Engine9Controller\n"
+        "extends CharacterBody3D\n"
+        "var visual_pivot: Node3D = null\n"
+    ),
+    "scripts/engine9_cab_upgrade.gd": (
+        "class_name Engine9CabUpgrade\n"
+        "extends Node3D\n"
+    ),
+    "scripts/audio_manager.gd": (
+        "class_name SimAudioManager\n"
+        "extends Node\n"
+    ),
+}
 
 # Legacy / desktop-only files excluded from the WebGL2 staging copy
 EXCLUDED_GLBS: Set[str] = {
@@ -581,7 +666,7 @@ def collect_referenced_assets(sim_dir: Path, include_sidewalks: bool) -> List[st
             d for d in sorted(dirs)
             if not d.startswith(".")
             and not (Path(root).relative_to(sim_dir) == Path("textures") and d in ("ai_facades",))
-            and not (Path(root) == sim_dir and d in ("hdri", "splats"))
+            and not (Path(root) == sim_dir and d in ("hdri", "splats", "assets_mobile"))
         ]
         for fn in sorted(filenames):
             if fn.startswith(".") or fn.endswith((".import", ".uid", ".log", ".tmp", ".DS_Store")):
@@ -794,25 +879,574 @@ def run_staged_export(
             shutil.rmtree(stage_root, ignore_errors=True)
 
 
+# =============================================================================
+# V14 MOBILE LITE PWA (`assets_mobile/` + `scripts/mobile_safari_shell.html`)
+# =============================================================================
+
+FALLBACK_MOBILE_SAFARI_SHELL = r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="Station 9" />
+  <meta name="theme-color" content="#0b1018" />
+  <title>Portland Fire Station 9 — {{BUILD_VERSION}}</title>
+  <style>
+    html, body { margin:0; padding:0; width:100%; height:100%; overflow:hidden; background:#070b11; color:#e6ecf5; font-family:system-ui,-apple-system,sans-serif; touch-action:none; }
+    #canvas { display:block; width:100%; height:100%; outline:none; background:#0b1018; }
+    #loading { position:fixed; inset:0; z-index:60; background:#070b11; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:0.75rem; padding:1.5rem; box-sizing:border-box; }
+    #loading.hidden { display:none; }
+    #prog { width:min(90vw, 28rem); height:6px; border-radius:999px; background:rgba(255,255,255,0.14); overflow:hidden; }
+    #progFill { height:100%; width:4%; background:linear-gradient(90deg,#e12d39,#f5b83d,#2ee58d); transition:width .15s ease; }
+    #status { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:0.78rem; color:#9fb3c8; text-align:center; }
+  </style>
+</head>
+<body>
+  <canvas id="canvas">WebGL2 is required.</canvas>
+  <div id="loading">
+    <h1 style="margin:0;font-size:1rem;letter-spacing:.04em;">PF&amp;R Station 9 :: {{BUILD_VERSION}}</h1>
+    <div style="font-size:.82rem;color:#9fb3c8;">{{BUILD_DESC}}</div>
+    <div id="prog"><div id="progFill"></div></div>
+    <div id="status">Booting WebGL2 runtime...</div>
+  </div>
+  <script>
+    (function () {
+      const capped = Math.min(window.devicePixelRatio || 1, 1.0);
+      try { Object.defineProperty(window, 'devicePixelRatio', { get: () => capped, configurable: true }); } catch (_e) {}
+    })();
+  </script>
+  <script src="index.js"></script>
+  <script>
+    const EXPECTED_PCK_BYTES = {{PCK_BYTES}};
+    const EXPECTED_WASM_BYTES = {{WASM_BYTES}};
+    const GODOT_CONFIG = {{GODOT_CONFIG_JSON}};
+    GODOT_CONFIG.ensureCrossOriginIsolationHeaders = false;
+    const loadingEl = document.getElementById('loading');
+    const progFill = document.getElementById('progFill');
+    const statusEl = document.getElementById('status');
+    GODOT_CONFIG.onPrint = function (...args) {
+      const msg = args.join(' ');
+      if (msg.indexOf('[BOOT_READY]') !== -1) loadingEl.classList.add('hidden');
+    };
+    const engine = new Engine(GODOT_CONFIG);
+    engine.startGame({
+      onProgress(cur, tot) {
+        const denom = tot > 0 ? tot : (EXPECTED_PCK_BYTES + EXPECTED_WASM_BYTES);
+        if (denom > 0) {
+          const pct = Math.min(99, Math.round((cur / denom) * 100));
+          progFill.style.width = Math.max(4, pct) + '%';
+          statusEl.textContent = 'Downloading ' + (cur / 1048576).toFixed(1) + ' / ' + (denom / 1048576).toFixed(1) + ' MB (' + pct + '%)';
+        }
+      }
+    }).then(() => {
+      progFill.style.width = '100%';
+      setTimeout(() => loadingEl.classList.add('hidden'), 1800);
+    }).catch((err) => {
+      statusEl.textContent = 'Boot error: ' + (err && err.message ? err.message : String(err));
+    });
+  </script>
+</body>
+</html>
+"""
+
+
+def collect_mobile_lite_manifest(sim_dir: Path) -> Dict[str, Any]:
+    """
+    Collects the compact V14 Mobile Lite PWA manifest:
+      - `res://scenes/mobile_lite_main.tscn`
+      - Core mobile GDScripts (`mobile_lite_main.gd`, `mobile_touch_controls.gd`, `mobile_perf_tier.gd`, ...)
+      - Dedicated `godot_sim/assets_mobile/` GLBs + `portland_800m_mobile_data.json` (when generated!),
+        falling back safely to minimal `assets_v4/` / `assets/` hero GLBs if `assets_mobile/` is absent.
+      - Lightweight auxiliary props (`station9_bay1_door.glb`, `fire_hydrant_real.glb`, nozzle, hook, TriMet bus)
+      - Core WAV audio, when a Lite script plays it (`MOBILE_LITE_ONLY_IF_REFERENCED`)
+    """
+    mobile_dir = sim_dir / "assets_mobile"
+    has_mobile_pack = mobile_dir.is_dir() and any(mobile_dir.glob("*.glb"))
+
+    categories: Dict[str, List[str]] = {
+        "scenes": [],
+        "scripts": [],
+        "mobile_hero_glbs": [],
+        "mobile_district": [],
+        "fallback_glbs": [],
+        "aux_glbs": [],
+        "audio": [],
+    }
+    missing: List[str] = []
+
+    for rel in MOBILE_LITE_SCENES:
+        if (sim_dir / rel).is_file():
+            categories["scenes"].append(rel)
+        else:
+            missing.append(rel)
+
+    for rel in MOBILE_LITE_SCRIPTS:
+        if (sim_dir / rel).is_file():
+            categories["scripts"].append(rel)
+        else:
+            missing.append(rel)
+
+    lite_source = "".join(
+        (sim_dir / rel).read_text(encoding="utf-8") for rel in categories["scenes"] + categories["scripts"]
+    )
+
+    def is_dead_weight(rel: str) -> bool:
+        return rel in MOBILE_LITE_ONLY_IF_REFERENCED and Path(rel).stem not in lite_source
+
+    if has_mobile_pack:
+        for p in sorted(mobile_dir.iterdir()):
+            if not p.is_file() or p.name.startswith("."):
+                continue
+            rel = p.relative_to(sim_dir).as_posix()
+            if is_dead_weight(rel):
+                continue
+            if p.name.startswith("portland_800m_mobile"):
+                categories["mobile_district"].append(rel)
+            elif p.suffix.lower() == ".glb":
+                categories["mobile_hero_glbs"].append(rel)
+    else:
+        for rel in MOBILE_LITE_FALLBACK_GLBS:
+            if (sim_dir / rel).is_file():
+                categories["fallback_glbs"].append(rel)
+            else:
+                missing.append(rel)
+
+    for rel in MOBILE_LITE_AUX_GLBS:
+        if (sim_dir / rel).is_file():
+            categories["aux_glbs"].append(rel)
+
+    for rel in MOBILE_LITE_AUDIO_KEEP:
+        if (sim_dir / rel).is_file() and not is_dead_weight(rel):
+            categories["audio"].append(rel)
+
+    all_files: List[str] = []
+    for k in ("scenes", "scripts", "mobile_hero_glbs", "mobile_district", "fallback_glbs", "aux_glbs", "audio"):
+        all_files.extend(categories[k])
+
+    return {
+        "using_assets_mobile": has_mobile_pack,
+        "categories": categories,
+        "files": all_files,
+        "missing": missing,
+    }
+
+
+def load_mobile_safari_shell_template() -> Tuple[str, str]:
+    """
+    Cross-agent contract with V14-A5:
+      If `scripts/mobile_safari_shell.html` exists, read it as the HTML shell template.
+      Otherwise use the inline fallback template.
+    """
+    if MOBILE_SAFARI_SHELL_TEMPLATE.is_file():
+        return MOBILE_SAFARI_SHELL_TEMPLATE.read_text(encoding="utf-8"), str(MOBILE_SAFARI_SHELL_TEMPLATE)
+    return FALLBACK_MOBILE_SAFARI_SHELL, "<inline-fallback>"
+
+
+def prepare_staging_safari_shell(template_text: str) -> str:
+    """
+    Prepares the template for Godot's `html/custom_html_shell`:
+      Godot replaces `$GODOT_CONFIG` with the exact generated JSON config during export.
+      If the template uses `{{GODOT_CONFIG_JSON}}` (V14-A5 contract), temporarily map it to
+      `$GODOT_CONFIG` for Godot export while keeping `{{PCK_BYTES}}`, `{{WASM_BYTES}}`,
+      `{{BUILD_VERSION}}`, and `{{BUILD_DESC}}` intact for post-export exact byte injection.
+    """
+    if "{{GODOT_CONFIG_JSON}}" in template_text and "$GODOT_CONFIG" not in template_text:
+        return template_text.replace("{{GODOT_CONFIG_JSON}}", "$GODOT_CONFIG")
+    return template_text
+
+
+def finalize_mobile_safari_html(
+    html_text: str,
+    *,
+    pck_bytes: int,
+    wasm_bytes: int,
+    build_version: str,
+    build_desc: str,
+    godot_config_override: Optional[Dict[str, Any]] = None,
+) -> str:
+    """Replaces all V14-A5 contract placeholders with exact post-export build metadata."""
+    out = html_text
+    if "{{GODOT_CONFIG_JSON}}" in out:
+        cfg = godot_config_override or {
+            "args": [],
+            "canvasResizePolicy": 2,
+            "emscriptenPoolSize": 8,
+            "ensureCrossOriginIsolationHeaders": False,
+            "executable": "index",
+            "experimentalVK": False,
+            "fileSizes": {"index.pck": pck_bytes, "index.wasm": wasm_bytes},
+            "focusCanvas": True,
+            "gdextensionLibs": [],
+            "godotPoolSize": 4,
+        }
+        out = out.replace("{{GODOT_CONFIG_JSON}}", json.dumps(cfg, separators=(",", ":")))
+    out = out.replace("{{PCK_BYTES}}", str(int(pck_bytes)))
+    out = out.replace("{{WASM_BYTES}}", str(int(wasm_bytes)))
+    out = out.replace("{{BUILD_VERSION}}", build_version)
+    out = out.replace("{{BUILD_DESC}}", build_desc)
+    return out
+
+
+def build_mobile_lite_project_godot() -> str:
+    return """; Staging project.godot for Portland Fire Station 9 — V14 Mobile Lite PWA (<= 55 MB .pck)
+
+config_version=5
+
+[application]
+
+config/name="Portland Fire Station 9 — Mobile Lite"
+config/description="60 FPS iPhone Safari WebGL2 PWA featuring decimated Station 9, Engine 9, Chief C4, AMR, and 800m real Portland district."
+run/main_scene="res://scenes/mobile_lite_main.tscn"
+config/features=PackedStringArray("4.8", "GL Compatibility")
+
+[display]
+
+window/size/viewport_width=1280
+window/size/viewport_height=720
+window/stretch/mode="canvas_items"
+window/stretch/aspect="expand"
+
+[physics]
+
+3d/physics_engine="DEFAULT"
+
+[rendering]
+
+renderer/rendering_method="gl_compatibility"
+renderer/rendering_method.mobile="gl_compatibility"
+lights_and_shadows/directional_shadow/size=512
+lights_and_shadows/directional_shadow/soft_shadow_filter_quality=0
+textures/vram_compression/import_etc2_astc=false
+"""
+
+
+def build_mobile_lite_export_presets(output_html: Path, shell_path: Path) -> str:
+    return f"""[preset.0]
+
+name="WebLite"
+platform="Web"
+runnable=true
+advanced_options=false
+dedicated_server=false
+custom_features="web_iphone_lite,mobile_assets_pack"
+export_filter="all_resources"
+include_filter="*.gd, *.tscn, *.glb, *.json, *.wav, *.ogg"
+exclude_filter=""
+export_path="{output_html.as_posix()}"
+encryption_include_filters=""
+encryption_exclude_filters=""
+encrypt_pck=false
+encrypt_directory=false
+script_export_mode=2
+
+[preset.0.options]
+
+custom_template/debug=""
+custom_template/release=""
+variant/extensions_support=false
+variant/thread_support=false
+threads/enabled=false
+vram_texture_compression/for_desktop=false
+vram_texture_compression/for_mobile=false
+html/export_icon=false
+html/custom_html_shell="{shell_path.as_posix()}"
+html/head_include=""
+html/canvas_resize_policy=2
+html/focus_canvas_on_start=true
+html/experimental_virtual_keyboard=false
+html/ensure_cross_origin_isolation_headers=false
+progressive_web_app/enabled=false
+"""
+
+
+def run_staged_lite_export(
+    output_html: Path,
+    godot_bin: Path,
+    max_tex_px: int,
+    quality: float,
+    build_version: str,
+    build_desc: str,
+    keep_staging: bool,
+) -> int:
+    tpl_ok, _, _ = check_export_templates(godot_bin)
+    if not tpl_ok:
+        return 3
+
+    manifest = collect_mobile_lite_manifest(GODOT_SIM_DIR)
+    shell_template, shell_src = load_mobile_safari_shell_template()
+    stage_root = Path(tempfile.mkdtemp(prefix=".station9_web_lite_", dir=str(REPO_ROOT)))
+    env = os.environ.copy()
+
+    try:
+        files = manifest["files"]
+        raw_mb = sum((GODOT_SIM_DIR / r).stat().st_size for r in files) / 1048576.0
+        pack_mode = "godot_sim/assets_mobile/" if manifest["using_assets_mobile"] else "FALLBACK assets_v4/"
+        print(f"[1/5] Staging {len(files)} Mobile Lite files ({raw_mb:.2f} MB raw, pack={pack_mode}) -> {stage_root.name}")
+        print(f"      HTML shell template: {shell_src}")
+        for rel in files:
+            src = GODOT_SIM_DIR / rel
+            dst = stage_root / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+
+        for stub_rel, stub_txt in MOBILE_LITE_STAGING_STUBS.items():
+            stub_dst = stage_root / stub_rel
+            if not stub_dst.exists():
+                stub_dst.parent.mkdir(parents=True, exist_ok=True)
+                stub_dst.write_text(stub_txt, encoding="utf-8")
+
+        shell_path = stage_root / "_mobile_safari_shell_staging.html"
+        shell_path.write_text(prepare_staging_safari_shell(shell_template), encoding="utf-8")
+        (stage_root / "project.godot").write_text(build_mobile_lite_project_godot(), encoding="utf-8")
+        (stage_root / "export_presets.cfg").write_text(build_mobile_lite_export_presets(output_html, shell_path), encoding="utf-8")
+
+        print("[2/5] Running Godot headless --import (Pass 1: extract & register mobile resources)...")
+        r1 = subprocess.run([str(godot_bin), "--headless", "--path", str(stage_root), "--import", "--quit"], env=env, check=False)
+        if r1.returncode != 0:
+            print(f"ERROR: Mobile Lite Import Pass 1 failed (rc={r1.returncode})", file=sys.stderr)
+            return r1.returncode
+
+        n_opt = optimize_staging_imports(stage_root, max_tex_px=max_tex_px, atlas_max_px=512, quality=quality)
+        print(f"[3/5] Rewrote {n_opt} staging texture .import specs -> Lossy WebP (max={max_tex_px}px, q={quality}). Reimporting...")
+        r2 = subprocess.run([str(godot_bin), "--headless", "--path", str(stage_root), "--import", "--quit"], env=env, check=False)
+        if r2.returncode != 0:
+            print(f"ERROR: Mobile Lite Import Pass 2 failed (rc={r2.returncode})", file=sys.stderr)
+            return r2.returncode
+
+        output_html.parent.mkdir(parents=True, exist_ok=True)
+        print(f"[4/5] Exporting single-threaded WebGL2 Mobile Lite release -> {output_html}")
+        r3 = subprocess.run(
+            [str(godot_bin), "--headless", "--path", str(stage_root), "--export-release", "WebLite", str(output_html)],
+            env=env,
+            check=False,
+        )
+        if r3.returncode != 0:
+            print(f"ERROR: Godot WebLite export failed (rc={r3.returncode})", file=sys.stderr)
+            return r3.returncode
+
+        print("[5/5] Injecting exact V14-A5 Safari shell placeholders & enforcing <= 55 MB .pck / <= 80 MB PWA budget:")
+        pck_path = output_html.with_suffix(".pck")
+        wasm_path = output_html.with_suffix(".wasm")
+        pck_bytes = pck_path.stat().st_size if pck_path.is_file() else 0
+        wasm_bytes = wasm_path.stat().st_size if wasm_path.is_file() else 0
+
+        final_html = finalize_mobile_safari_html(
+            output_html.read_text(encoding="utf-8"),
+            pck_bytes=pck_bytes,
+            wasm_bytes=wasm_bytes,
+            build_version=build_version,
+            build_desc=build_desc,
+        )
+        output_html.write_text(final_html, encoding="utf-8")
+
+        total_bytes = 0
+        for p in sorted(output_html.parent.iterdir()):
+            if p.is_file():
+                total_bytes += p.stat().st_size
+                print(f"  - {p.name:<34} {mb(p.stat().st_size):7.2f} MB")
+
+        pck_mb = mb(pck_bytes)
+        total_mb = mb(total_bytes)
+        pck_ok = pck_mb <= LITE_MAX_PCK_MB
+        total_ok = total_mb <= LITE_MAX_TOTAL_PWA_MB
+        print(f"  PCK SIZE        : {pck_mb:6.2f} MB / {LITE_MAX_PCK_MB:.1f} MB -> {'PASS' if pck_ok else 'EXCEEDS BUDGET!'}")
+        print(f"  TOTAL PWA SIZE  : {total_mb:6.2f} MB / {LITE_MAX_TOTAL_PWA_MB:.1f} MB -> {'PASS' if total_ok else 'EXCEEDS BUDGET!'}")
+        return 0 if (pck_ok and total_ok) else 4
+    finally:
+        if not keep_staging and stage_root.exists():
+            shutil.rmtree(stage_root, ignore_errors=True)
+
+
+def run_audit_lite() -> int:
+    """
+    Audits the Mobile Lite PWA bundle manifest, `assets_mobile/` assets, `mobile_safari_shell.html`
+    template integration, and strict `<= 55 MB` .pck / `<= 80 MB` total PWA budgets WITHOUT running Godot.
+    """
+    manifest = collect_mobile_lite_manifest(GODOT_SIM_DIR)
+    shell_txt, shell_src = load_mobile_safari_shell_template()
+    required_placeholders = ("{{GODOT_CONFIG_JSON}}", "{{PCK_BYTES}}", "{{WASM_BYTES}}", "{{BUILD_VERSION}}", "{{BUILD_DESC}}")
+    present_ph = [ph for ph in required_placeholders if ph in shell_txt]
+
+    print("=" * 88)
+    print("  V14-A4 MOBILE LITE PWA BUDGET AUDIT (docs/play/lite/)")
+    print("=" * 88)
+    print(f"  Asset Source   : {'godot_sim/assets_mobile/ (ACTIVE)' if manifest['using_assets_mobile'] else 'FALLBACK assets_v4/ (assets_mobile missing!)'}")
+    print(f"  HTML Template  : {shell_src}")
+    print(f"  Placeholders   : {len(present_ph)}/{len(required_placeholders)} matched ({', '.join(present_ph)})")
+    print("-" * 88)
+    print(f"  {'CATEGORY':22s} {'FILES':>6s} {'RAW MB':>9s} {'GZ MB':>9s}  DETAILS")
+    print("-" * 88)
+
+    total_raw = 0
+    total_gz = 0
+    for cat_key, label in (
+        ("scenes", "Scenes (.tscn)"),
+        ("scripts", "Mobile GDScripts"),
+        ("mobile_hero_glbs", "Mobile Hero GLBs"),
+        ("mobile_district", "800m District Pack"),
+        ("fallback_glbs", "Fallback Hero GLBs"),
+        ("aux_glbs", "Auxiliary Prop GLBs"),
+        ("audio", "Core WAV Audio"),
+    ):
+        rels = manifest["categories"][cat_key]
+        if not rels:
+            continue
+        cat_raw = 0
+        cat_gz = 0
+        for rel in rels:
+            data = (GODOT_SIM_DIR / rel).read_bytes()
+            cat_raw += len(data)
+            cat_gz += len(gzip.compress(data, compresslevel=6))
+        total_raw += cat_raw
+        total_gz += cat_gz
+        sample = ", ".join(Path(r).name for r in rels[:3])
+        if len(rels) > 3:
+            sample += f", ... (+{len(rels) - 3})"
+        print(f"  {label:22s} {len(rels):6d} {mb(cat_raw):9.2f} {mb(cat_gz):9.2f}  {sample}")
+
+    # Godot .pck stores imported resources uncompressed (Lossy WebP textures + binary mesh scenes),
+    # typically ~1.10x–1.22x of compact mobile GLBs + WAVs + scripts.
+    raw_mb = mb(total_raw)
+    gz_mb = mb(total_gz)
+    est_pck_mb = raw_mb * 1.18
+    est_total_raw_mb = est_pck_mb + EST_WEB_WASM_RAW_MB + 0.5
+    est_total_gz_mb = gz_mb * 1.05 + EST_WEB_WASM_GZ_MB + 0.2
+
+    pck_pass = est_pck_mb <= LITE_MAX_PCK_MB
+    pwa_raw_pass = est_total_raw_mb <= LITE_MAX_TOTAL_PWA_MB
+    pwa_gz_pass = est_total_gz_mb <= LITE_MAX_TOTAL_PWA_MB
+
+    print("-" * 88)
+    print(f"  TOTAL STAGED ASSETS           : {len(manifest['files']):3d} files | {raw_mb:6.2f} MB raw | {gz_mb:6.2f} MB gzipped")
+    print(f"  EST. docs/play/lite/index.pck : {est_pck_mb:6.2f} MB   (Hard cap <= {LITE_MAX_PCK_MB:4.1f} MB) -> {'PASS' if pck_pass else 'FAIL'}")
+    print(f"  EST. TOTAL PWA ON DISK        : {est_total_raw_mb:6.2f} MB   (Hard cap <= {LITE_MAX_TOTAL_PWA_MB:4.1f} MB) -> {'PASS' if pwa_raw_pass else 'FAIL'}")
+    print(f"  EST. TOTAL PWA OVER-THE-WIRE  : {est_total_gz_mb:6.2f} MB   (Gzipped Safari download)  -> {'PASS' if pwa_gz_pass else 'FAIL'}")
+
+    if manifest["missing"]:
+        print("\n  MISSING OPTIONAL/REQUIRED FILES:")
+        for m in manifest["missing"]:
+            print(f"    - {m}")
+    print("=" * 88)
+    return 0 if (pck_pass and pwa_raw_pass) else 4
+
+
+def run_audit_ios() -> int:
+    """
+    Audits the Native iOS Metal IPA asset inventory & estimated IPA size (< 350 MB budget).
+    """
+    manifest = collect_mobile_lite_manifest(GODOT_SIM_DIR)
+    print("=" * 88)
+    print("  V14-A4 NATIVE iOS METAL IPA ASSET INVENTORY & BUDGET AUDIT (< 350 MB)")
+    print("=" * 88)
+
+    # Core iOS bundle = mobile_lite_main + assets_mobile + aux props + ALL scripts & shaders + core audio
+    ios_categories: Dict[str, List[Path]] = {
+        "Mobile Hero GLBs (assets_mobile)": [],
+        "800m District GLB + JSON": [],
+        "Auxiliary Prop GLBs": [],
+        "All Scenes & GDScripts & Shaders": [],
+        "Core BOEC & Engine 9 Audio": [],
+    }
+
+    if ASSETS_MOBILE_DIR.is_dir():
+        for p in sorted(ASSETS_MOBILE_DIR.iterdir()):
+            if not p.is_file() or p.name.startswith("."):
+                continue
+            if p.name.startswith("portland_800m_mobile"):
+                ios_categories["800m District GLB + JSON"].append(p)
+            elif p.suffix.lower() == ".glb":
+                ios_categories["Mobile Hero GLBs (assets_mobile)"].append(p)
+
+    for rel in MOBILE_LITE_AUX_GLBS:
+        p = GODOT_SIM_DIR / rel
+        if p.is_file():
+            ios_categories["Auxiliary Prop GLBs"].append(p)
+
+    for sub in ("scenes", "scripts", "shaders"):
+        d = GODOT_SIM_DIR / sub
+        if d.is_dir():
+            for p in sorted(d.rglob("*")):
+                if p.is_file() and p.suffix.lower() in (".tscn", ".gd", ".gdshader", ".tres"):
+                    ios_categories["All Scenes & GDScripts & Shaders"].append(p)
+
+    for rel in sorted(CORE_AUDIO_KEEP):
+        p = GODOT_SIM_DIR / rel
+        if p.is_file():
+            ios_categories["Core BOEC & Engine 9 Audio"].append(p)
+
+    print(f"  {'COMPONENT':36s} {'FILES':>6s} {'RAW MB':>9s} {'IPA ZIP MB':>11s}")
+    print("-" * 88)
+    total_raw = 0
+    total_zip = 0
+    for label, paths in ios_categories.items():
+        r_bytes = sum(p.stat().st_size for p in paths)
+        # ASTC 6x6/8x8 Metal VRAM textures + ZIP deflate inside .ipa
+        z_bytes = sum(len(gzip.compress(p.read_bytes(), compresslevel=6)) for p in paths)
+        total_raw += r_bytes
+        total_zip += z_bytes
+        print(f"  {label:36s} {len(paths):6d} {mb(r_bytes):9.2f} {mb(z_bytes):11.2f}")
+
+    # ASTC Metal texture expansion inside .pck (~1.35x on GLB textures) + Godot 4.8 ARM64 Metal engine
+    astc_pck_raw_mb = mb(total_raw) * 1.35
+    astc_pck_zip_mb = mb(total_zip) * 1.25
+    est_ipa_mb = astc_pck_zip_mb + EST_IOS_ARM64_RUNTIME_MB
+    est_unpacked_mb = astc_pck_raw_mb + EST_IOS_ARM64_RUNTIME_MB * 1.45
+
+    print(f"  {'Godot 4.8 iOS ARM64 Metal Runtime':36s} {'1':>6s} {EST_IOS_ARM64_RUNTIME_MB * 1.45:9.2f} {EST_IOS_ARM64_RUNTIME_MB:11.2f}")
+    print("-" * 88)
+    print(f"  ASSETS PACK STATUS            : {'godot_sim/assets_mobile/ READY' if manifest['using_assets_mobile'] else 'MISSING — run build_mobile_asset_pack.py!'}")
+    print(f"  EST. NATIVE iOS .IPA SIZE     : {est_ipa_mb:6.2f} MB   (Budget < {IOS_MAX_IPA_MB:5.1f} MB) -> {'PASS' if est_ipa_mb < IOS_MAX_IPA_MB else 'FAIL'}")
+    print(f"  EST. INSTALLED APP FOOTPRINT  : {est_unpacked_mb:6.2f} MB   (On-device storage)")
+    print(f"  HEADROOM REMAINING FOR iOS    : {max(0.0, IOS_MAX_IPA_MB - est_ipa_mb):6.2f} MB   (Room for full audio / extra districts)")
+    print("=" * 88)
+    return 0 if (manifest["using_assets_mobile"] and est_ipa_mb < IOS_MAX_IPA_MB) else 4
+
+
 def main(argv: Optional[List[str]] = None) -> int:
-    ap = argparse.ArgumentParser(description="Build Full 4 km Portland WebGL2 GitHub Pages export.")
+    ap = argparse.ArgumentParser(description="Build & Audit Portland Fire Station 9 Mobile Lite PWA, Full 4 km WebGL2, and Native iOS Metal budgets.")
     ap.add_argument("--check-templates", action="store_true")
-    ap.add_argument("--export", action="store_true")
-    ap.add_argument("--include-sidewalks", action="store_true", help="Attempt to include 20 MB pbot_sidewalks_v4.glb too")
+    ap.add_argument("--audit", action="store_true", help="Audit Mobile Lite PWA manifest & <= 55 MB .pck / <= 80 MB PWA budgets")
+    ap.add_argument("--audit-ios", action="store_true", help="Audit Native iOS Metal IPA asset inventory & < 350 MB budget")
+    ap.add_argument("--export-lite", action="store_true", help="Export compact Mobile Lite PWA into docs/play/lite/index.html")
+    ap.add_argument("--export", action="store_true", help="Export Full 4 km desktop WebGL2 bundle into docs/play/index.html")
+    ap.add_argument("--include-sidewalks", action="store_true", help="Attempt to include 20 MB pbot_sidewalks_v4.glb too (full export)")
     ap.add_argument("--max-texture-size", type=int, default=512)
     ap.add_argument("--atlas-max-size", type=int, default=1024)
     ap.add_argument("--quality", type=float, default=0.68)
-    ap.add_argument("--output", type=Path, default=DEFAULT_OUTPUT_HTML)
+    ap.add_argument("--output", type=Path, default=None, help="Output HTML path (defaults to docs/play/lite/index.html for --export-lite, docs/play/index.html for --export)")
+    ap.add_argument("--build-version", type=str, default="v14-mobile-lite", help="Value injected into {{BUILD_VERSION}}")
+    ap.add_argument("--build-desc", type=str, default="Portland Fire Station 9 & 800m FMA 09 Mobile Edition (WebP + WebGL2 mobile textures)", help="Value injected into {{BUILD_DESC}}")
     ap.add_argument("--godot-bin", type=Path, default=DEFAULT_GODOT_BIN)
     ap.add_argument("--keep-staging", action="store_true")
     args = ap.parse_args(argv)
 
+    if args.audit or args.audit_ios:
+        rc = 0
+        if args.audit:
+            rc = max(rc, run_audit_lite())
+        if args.audit_ios:
+            rc = max(rc, run_audit_ios())
+        return rc
     if args.check_templates:
         ok, _, _ = check_export_templates(args.godot_bin)
         return 0 if ok else 3
+    if args.export_lite:
+        out_html = (args.output or DEFAULT_LITE_OUTPUT_HTML).resolve()
+        return run_staged_lite_export(
+            output_html=out_html,
+            godot_bin=args.godot_bin,
+            max_tex_px=args.max_texture_size,
+            quality=args.quality,
+            build_version=args.build_version,
+            build_desc=args.build_desc,
+            keep_staging=args.keep_staging,
+        )
     if args.export:
+        out_html = (args.output or DEFAULT_OUTPUT_HTML).resolve()
         return run_staged_export(
-            output_html=args.output.resolve(),
+            output_html=out_html,
             godot_bin=args.godot_bin,
             include_sidewalks=args.include_sidewalks,
             max_tex_px=args.max_texture_size,
