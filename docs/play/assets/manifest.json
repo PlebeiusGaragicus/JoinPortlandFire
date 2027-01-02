@@ -1,9 +1,9 @@
 {
  "version": "V16",
- "git_sha": "0639920",
- "updated_at": "2027-01-02T03:33:16Z",
+ "git_sha": "2f7d9d7",
+ "updated_at": "2027-01-02T04:14:42Z",
  "core_bytes": 4680872,
- "total_bytes": 60191704,
+ "total_bytes": 74374856,
  "core": [
   {
    "id": "station9_hero",
@@ -345,6 +345,15 @@
    "recipe": "r2 tex512 q78 d1.00"
   },
   {
+   "id": "v16_hero_avalon_theatre",
+   "file": "v16_hero_avalon_theatre.glb",
+   "tier": "landmark",
+   "bytes": 1728484,
+   "label": "Avalon Theatre & Wunderland Nickel Arcade",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q80 d0.85 world"
+  },
+  {
    "id": "v16_hero_bagdad_theater",
    "file": "v16_hero_bagdad_theater.glb",
    "tier": "landmark",
@@ -359,6 +368,15 @@
    "tier": "landmark",
    "bytes": 1854156,
    "label": "Belmont Library",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q80 d0.85 world"
+  },
+  {
+   "id": "v16_hero_belmont_station",
+   "file": "v16_hero_belmont_station.glb",
+   "tier": "landmark",
+   "bytes": 1792692,
+   "label": "Belmont Station Biercafe & Bottle Shop",
    "default_color": "#b8b2a6",
    "recipe": "r2 tex1024 q80 d0.85 world"
   },
@@ -381,6 +399,42 @@
    "recipe": "r2 tex1024 q80 d0.85 world"
   },
   {
+   "id": "v16_hero_gas_76_division",
+   "file": "v16_hero_gas_76_division.glb",
+   "tier": "landmark",
+   "bytes": 787816,
+   "label": "76 Gas & Division St Food Mart",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q80 d0.85 world"
+  },
+  {
+   "id": "v16_hero_gas_arco_belmont",
+   "file": "v16_hero_gas_arco_belmont.glb",
+   "tier": "landmark",
+   "bytes": 815604,
+   "label": "ARCO & Food Mart",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q80 d0.85 world"
+  },
+  {
+   "id": "v16_hero_gas_shell_stark",
+   "file": "v16_hero_gas_shell_stark.glb",
+   "tier": "landmark",
+   "bytes": 810688,
+   "label": "Shell & Jacksons Food Mart",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q80 d0.85 world"
+  },
+  {
+   "id": "v16_hero_goodfoot_babydoll",
+   "file": "v16_hero_goodfoot_babydoll.glb",
+   "tier": "landmark",
+   "bytes": 1790204,
+   "label": "The Goodfoot Pub & Baby Doll Pizza",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q80 d0.85 world"
+  },
+  {
    "id": "v16_hero_hawthorne_theatre",
    "file": "v16_hero_hawthorne_theatre.glb",
    "tier": "landmark",
@@ -390,11 +444,56 @@
    "recipe": "r2 tex1024 q80 d0.85 world"
   },
   {
+   "id": "v16_hero_hmart_belmont",
+   "file": "v16_hero_hmart_belmont.glb",
+   "tier": "landmark",
+   "bytes": 1269168,
+   "label": "H Mart Belmont (1929 Belmont Dairy)",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q80 d0.85 world"
+  },
+  {
+   "id": "v16_hero_horse_brass",
+   "file": "v16_hero_horse_brass.glb",
+   "tier": "landmark",
+   "bytes": 1198444,
+   "label": "The Horse Brass Pub & Old Belmont Square",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q80 d0.85 world"
+  },
+  {
    "id": "v16_hero_jiffy_lube",
    "file": "v16_hero_jiffy_lube.glb",
    "tier": "landmark",
    "bytes": 3023496,
    "label": "Jiffy Lube",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q80 d0.85 world"
+  },
+  {
+   "id": "v16_hero_laurelhurst_theater",
+   "file": "v16_hero_laurelhurst_theater.glb",
+   "tier": "landmark",
+   "bytes": 1599660,
+   "label": "Laurelhurst Theater & Pub",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q80 d0.85 world"
+  },
+  {
+   "id": "v16_hero_movie_madness",
+   "file": "v16_hero_movie_madness.glb",
+   "tier": "landmark",
+   "bytes": 1195884,
+   "label": "Movie Madness Video & More",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q80 d0.85 world"
+  },
+  {
+   "id": "v16_hero_music_millennium",
+   "file": "v16_hero_music_millennium.glb",
+   "tier": "landmark",
+   "bytes": 1194508,
+   "label": "Music Millennium",
    "default_color": "#b8b2a6",
    "recipe": "r2 tex1024 q80 d0.85 world"
   },
@@ -761,6 +860,15 @@
    "recipe": "r2 tex512 q78 d1.00"
   },
   {
+   "id": "v16_hero_avalon_theatre",
+   "file": "v16_hero_avalon_theatre.glb",
+   "tier": "landmark",
+   "bytes": 1728484,
+   "label": "Avalon Theatre & Wunderland Nickel Arcade",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q80 d0.85 world"
+  },
+  {
    "id": "v16_hero_bagdad_theater",
    "file": "v16_hero_bagdad_theater.glb",
    "tier": "landmark",
@@ -775,6 +883,15 @@
    "tier": "landmark",
    "bytes": 1854156,
    "label": "Belmont Library",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q80 d0.85 world"
+  },
+  {
+   "id": "v16_hero_belmont_station",
+   "file": "v16_hero_belmont_station.glb",
+   "tier": "landmark",
+   "bytes": 1792692,
+   "label": "Belmont Station Biercafe & Bottle Shop",
    "default_color": "#b8b2a6",
    "recipe": "r2 tex1024 q80 d0.85 world"
   },
@@ -797,6 +914,42 @@
    "recipe": "r2 tex1024 q80 d0.85 world"
   },
   {
+   "id": "v16_hero_gas_76_division",
+   "file": "v16_hero_gas_76_division.glb",
+   "tier": "landmark",
+   "bytes": 787816,
+   "label": "76 Gas & Division St Food Mart",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q80 d0.85 world"
+  },
+  {
+   "id": "v16_hero_gas_arco_belmont",
+   "file": "v16_hero_gas_arco_belmont.glb",
+   "tier": "landmark",
+   "bytes": 815604,
+   "label": "ARCO & Food Mart",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q80 d0.85 world"
+  },
+  {
+   "id": "v16_hero_gas_shell_stark",
+   "file": "v16_hero_gas_shell_stark.glb",
+   "tier": "landmark",
+   "bytes": 810688,
+   "label": "Shell & Jacksons Food Mart",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q80 d0.85 world"
+  },
+  {
+   "id": "v16_hero_goodfoot_babydoll",
+   "file": "v16_hero_goodfoot_babydoll.glb",
+   "tier": "landmark",
+   "bytes": 1790204,
+   "label": "The Goodfoot Pub & Baby Doll Pizza",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q80 d0.85 world"
+  },
+  {
    "id": "v16_hero_hawthorne_theatre",
    "file": "v16_hero_hawthorne_theatre.glb",
    "tier": "landmark",
@@ -806,11 +959,56 @@
    "recipe": "r2 tex1024 q80 d0.85 world"
   },
   {
+   "id": "v16_hero_hmart_belmont",
+   "file": "v16_hero_hmart_belmont.glb",
+   "tier": "landmark",
+   "bytes": 1269168,
+   "label": "H Mart Belmont (1929 Belmont Dairy)",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q80 d0.85 world"
+  },
+  {
+   "id": "v16_hero_horse_brass",
+   "file": "v16_hero_horse_brass.glb",
+   "tier": "landmark",
+   "bytes": 1198444,
+   "label": "The Horse Brass Pub & Old Belmont Square",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q80 d0.85 world"
+  },
+  {
    "id": "v16_hero_jiffy_lube",
    "file": "v16_hero_jiffy_lube.glb",
    "tier": "landmark",
    "bytes": 3023496,
    "label": "Jiffy Lube",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q80 d0.85 world"
+  },
+  {
+   "id": "v16_hero_laurelhurst_theater",
+   "file": "v16_hero_laurelhurst_theater.glb",
+   "tier": "landmark",
+   "bytes": 1599660,
+   "label": "Laurelhurst Theater & Pub",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q80 d0.85 world"
+  },
+  {
+   "id": "v16_hero_movie_madness",
+   "file": "v16_hero_movie_madness.glb",
+   "tier": "landmark",
+   "bytes": 1195884,
+   "label": "Movie Madness Video & More",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q80 d0.85 world"
+  },
+  {
+   "id": "v16_hero_music_millennium",
+   "file": "v16_hero_music_millennium.glb",
+   "tier": "landmark",
+   "bytes": 1194508,
+   "label": "Music Millennium",
    "default_color": "#b8b2a6",
    "recipe": "r2 tex1024 q80 d0.85 world"
   },

@@ -40,6 +40,17 @@ const DEFAULT_LANDMARKS = [
   { id: "v16_hero_game_exchange", file: "v16_hero_game_exchange.glb" },
   { id: "v16_hero_toms_bar", file: "v16_hero_toms_bar.glb" },
   { id: "v16_hero_belmont_library", file: "v16_hero_belmont_library.glb" },
+  { id: "v16_hero_gas_arco_belmont", file: "v16_hero_gas_arco_belmont.glb" },
+  { id: "v16_hero_gas_shell_stark", file: "v16_hero_gas_shell_stark.glb" },
+  { id: "v16_hero_gas_76_division", file: "v16_hero_gas_76_division.glb" },
+  { id: "v16_hero_horse_brass", file: "v16_hero_horse_brass.glb" },
+  { id: "v16_hero_avalon_theatre", file: "v16_hero_avalon_theatre.glb" },
+  { id: "v16_hero_movie_madness", file: "v16_hero_movie_madness.glb" },
+  { id: "v16_hero_hmart_belmont", file: "v16_hero_hmart_belmont.glb" },
+  { id: "v16_hero_belmont_station", file: "v16_hero_belmont_station.glb" },
+  { id: "v16_hero_goodfoot_babydoll", file: "v16_hero_goodfoot_babydoll.glb" },
+  { id: "v16_hero_laurelhurst_theater", file: "v16_hero_laurelhurst_theater.glb" },
+  { id: "v16_hero_music_millennium", file: "v16_hero_music_millennium.glb" },
 ];
 
 const DEFAULT_FLEET = Object.keys(FLEET_SPECS).map((id) => ({

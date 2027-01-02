@@ -3820,6 +3820,9 @@ func _run_v5_visual_and_collision_verification() -> void:
 	if "--v16-p3" in (OS.get_cmdline_args() + OS.get_cmdline_user_args()):
 		await _run_v16_p3_visual_verification()
 		return
+	if "--v16-p4" in (OS.get_cmdline_args() + OS.get_cmdline_user_args()):
+		await _run_v16_p4_visual_verification()
+		return
 	if "--v15a" in (OS.get_cmdline_args() + OS.get_cmdline_user_args()):
 		await _run_v15a_visual_verification()
 		return
@@ -5985,6 +5988,7 @@ func _run_v16_p1_visual_verification() -> void:
 	for e in _error_tally.first:
 		print("    " + e)
 	OS.remove_logger(_error_tally)
+	_error_tally = null
 	get_tree().quit(0)
 
 
@@ -6218,6 +6222,7 @@ func _run_v16_p2_visual_verification() -> void:
 	for e in _error_tally.first:
 		print("    " + e)
 	OS.remove_logger(_error_tally)
+	_error_tally = null
 	get_tree().quit(0)
 
 
@@ -6321,4 +6326,209 @@ func _run_v16_p3_visual_verification() -> void:
 	for e in _error_tally.first:
 		print("    " + e)
 	OS.remove_logger(_error_tally)
+	_error_tally = null
+	get_tree().quit(0)
+
+
+func _run_v16_p4_visual_verification() -> void:
+	var out_p4 := "/Users/anon/Documents/Station9FMA/renders/godot_v16_p4"
+	DirAccess.make_dir_recursive_absolute(out_p4)
+	print("\n=== V16 Phase 4 Ground-Truth Utility Grid, Photo-Accurate Meters & Shoulder Hose Verification ===")
+	_quiet_hud()
+	if weather_ctrl:
+		weather_ctrl.set_time_of_day(15.2)
+		weather_ctrl.set_weather(0 as WeatherLightingController.Weather)
+	await _wait_seconds(0.8)
+
+	var checks_pass := 0
+	var checks_total := 0
+
+	# 1. Powerline Grid Integrity Audit (0 pierces, 0 floating drops, 0 oblique diagonals)
+	var grid_ok := false
+	if utility_grid and utility_grid.has_method("verify_grid_integrity"):
+		var audit: Dictionary = utility_grid.call("verify_grid_integrity")
+		grid_ok = int(audit.get("building_pierces", 99)) == 0 and int(audit.get("floating_drops", 99)) == 0 and int(audit.get("oblique_diagonals", 99)) == 0 and int(audit.get("spans_checked", 0)) > 5000
+		print("  [%s] V16-P4 Utility Grid Integrity: spans=%d feeders=%d drops=%d pierces=%d floating=%d oblique=%d" % [
+			"PASS" if grid_ok else "FAIL",
+			int(audit.get("spans_checked", 0)), int(audit.get("feeder_spans", 0)), int(audit.get("drops", 0)),
+			int(audit.get("building_pierces", -1)), int(audit.get("floating_drops", -1)), int(audit.get("oblique_diagonals", -1))])
+	checks_total += 1
+	if grid_ok:
+		checks_pass += 1
+
+	var p4_chavez := Vector3(-34.0, world_data.sample_height(-34.0, 58.0), 58.0)
+	if collision_streamer:
+		collision_streamer.update_around_immediate(p4_chavez)
+	_push_traffic(p4_chavez, 60.0)
+	_hero_view(Vector3(-42.5, p4_chavez.y + 4.8, 72.0), Vector3(-24.0, p4_chavez.y + 7.2, 46.0), 54.0)
+	_quiet_hud()
+	await _wait_and_snap(out_p4 + "/V16P4_01_OverheadPowerlines_CleanStreetDrops.png", 22)
+
+	# 2. Downed Energized Powerline & Live Arcing (tree fall / wire snap)
+	var downed_ok := false
+	if utility_grid and utility_grid.has_method("snap_powerline_near"):
+		if weather_ctrl:
+			weather_ctrl.set_time_of_day(20.6)
+		var snap_target := Vector3(-27.0, world_data.sample_height(-27.0, 48.0) + 8.5, 48.0)
+		var snapped: Variant = utility_grid.call("snap_powerline_near", snap_target, "tree_fall", true)
+		await _wait_seconds(0.8)
+		var live_cnt := 0
+		if utility_grid.has_method("get_active_downed_count"):
+			live_cnt = int(utility_grid.call("get_active_downed_count"))
+		elif "_downed" in utility_grid:
+			live_cnt = (utility_grid.get("_downed") as Array).size()
+		downed_ok = live_cnt > 0 or bool(snapped)
+		print("  [%s] V16-P4 Live Downed Powerline Arcing: downed_count=%d" % ["PASS" if downed_ok else "FAIL", live_cnt])
+		_hero_view(Vector3(-39.0, world_data.sample_height(-39.0, 56.0) + 2.6, 56.0), Vector3(-27.0, world_data.sample_height(-27.0, 48.0) + 0.8, 48.0), 50.0)
+		await _wait_and_snap(out_p4 + "/V16P4_02_DownedPowerline_LiveArcs.png", 24)
+		if utility_grid.has_method("reset_all"):
+			utility_grid.call("reset_all")
+		if weather_ctrl:
+			weather_ctrl.set_time_of_day(15.2)
+	checks_total += 1
+	if downed_ok:
+		checks_pass += 1
+
+	# 3. Photo-Accurate Oregon NW Natural AC-250 Gas Meter & PGE Smart Electric Meter Close-Up
+	var meter_ok := false
+	if safety != null and "_meters" in safety:
+		var meters: Array = safety.get("_meters")
+		if meters.size() > 0:
+			var m0: Dictionary = meters[0]
+			var mpos: Vector3 = m0.get("pos", Vector3.ZERO)
+			var myaw: float = float(m0.get("yaw", 0.0))
+			var fwd := Vector3(sin(myaw), 0.0, cos(myaw)).normalized()
+			var right := Vector3(cos(myaw), 0.0, -sin(myaw)).normalized()
+			var focus := mpos + right * 0.65 + Vector3(0.0, 0.72, 0.0)
+			var cam_m := focus + fwd * 1.95 + Vector3(0.0, 0.25, 0.0)
+			if collision_streamer:
+				collision_streamer.update_around_immediate(mpos)
+			_clear_npcs_near(mpos, 20.0)
+			_hero_view(cam_m, focus, 46.0)
+			_quiet_hud()
+			await _wait_and_snap(out_p4 + "/V16P4_03_NWNatural_PGE_Meters_Closeup.png", 22)
+			meter_ok = true
+	checks_total += 1
+	if meter_ok:
+		checks_pass += 1
+	print("  [%s] V16-P4 NW Natural & PGE Utility Meters Mounted & Captured" % ["PASS" if meter_ok else "FAIL"])
+
+	# 4. Authentic PF&R 100-ft 8-Fold Shoulder-Loaded Attack Hose Deployment & Payout
+	var hose_ok := false
+	if hose_system != null and rig_compartments != null and engine9 != null and player != null:
+		var rig_xf: Transform3D = engine9.visual_pivot.global_transform if engine9.visual_pivot != null else engine9.global_transform
+		var crosslay_pt := rig_xf * Vector3(-1.74, 0.1, 0.50)
+		crosslay_pt.y = world_data.sample_height(crosslay_pt.x, crosslay_pt.z)
+		# Pull direction: WEST across Station 9's open concrete apron toward SE Chavez Blvd (unobstructed!)
+		var pull_dir := Vector3(-1.0, 0.0, 0.25).normalized()
+		_pose_player(crosslay_pt.x, crosslay_pt.z, crosslay_pt + pull_dir * 6.0, false, 0.22)
+		await _wait_seconds(0.35)
+		var res_h: Dictionary = rig_compartments.interact(player.global_position, "")
+		print("    [V16-P4 Crosslay Interact] did=%s tool=%s name=%s" % [str(res_h.get("did", "")), str(res_h.get("tool_id", "")), str(res_h.get("tool_name", ""))])
+		if str(res_h.get("did", "")) == "grabbed":
+			player.equip_tool(str(res_h.get("tool_id", "")), str(res_h.get("tool_name", "")), res_h.get("tool_node", null) as Node3D)
+		await _wait_seconds(0.35)
+		var st0: Dictionary = hose_system.call("get_shoulder_load_state") if hose_system.has_method("get_shoulder_load_state") else {}
+		var carrying0 := bool(st0.get("carrying", false))
+		var folds0 := int(st0.get("folds_remaining", 0))
+		# Step 2.5 m clear of Engine 9 so the camera has a crystal-clear unobstructed 3/4 view of the right-shoulder 8-fold bundle
+		var pose0 := crosslay_pt + pull_dir * 2.5
+		pose0.y = world_data.sample_height(pose0.x, pose0.z)
+		_pose_player(pose0.x, pose0.z, pose0 + pull_dir * 6.0, false, 0.22)
+		var hand0 := rig_compartments.get_nozzle_inlet(pose0 + Vector3(0.0, 1.15, 0.0))
+		hose_system.update_held_hose(hand0, false, 0.08)
+		await _wait_seconds(0.20)
+		var right_cam := pose0 + Vector3(-1.35, 1.62, -1.35)
+		_hero_view(right_cam, pose0 + Vector3(0.0, 1.32, 0.0), 42.0)
+		_quiet_hud()
+		await _wait_and_snap(out_p4 + "/V16P4_04_ShoulderHose_3P_8FoldBundle.png", 22)
+
+		# Advance 18 m west across Station 9 apron paying out accordion folds onto pavement behind firefighter
+		for step_i in range(3, 19):
+			var adv := crosslay_pt + pull_dir * float(step_i)
+			adv.y = world_data.sample_height(adv.x, adv.z)
+			player.global_position = adv
+			var hand_pos := rig_compartments.get_nozzle_inlet(adv + Vector3(0.0, 1.15, 0.0))
+			hose_system.update_held_hose(hand_pos, false, 0.08)
+			await _wait_seconds(0.06)
+		var st1: Dictionary = hose_system.call("get_shoulder_load_state") if hose_system.has_method("get_shoulder_load_state") else {}
+		var folds1 := int(st1.get("folds_remaining", folds0))
+		hose_ok = carrying0 and folds0 == 8 and folds1 < folds0
+		print("  [%s] V16-P4 Shoulder-Loaded 100-ft Hose Payout: carrying=%s folds %d -> %d (paid=%.1fm)" % [
+			"PASS" if hose_ok else "FAIL", str(carrying0), folds0, folds1, float(st1.get("paid_out_m", 0.0))])
+		var adv_pos := player.global_position
+		_hero_view(adv_pos + Vector3(-4.5, 3.2, -5.8), (crosslay_pt + adv_pos) * 0.5 + Vector3(0.0, 0.7, 0.0), 50.0)
+		await _wait_and_snap(out_p4 + "/V16P4_05_ShoulderHose_Payout_Trail.png", 22)
+		var old_tool := player.unequip_tool()
+		if old_tool:
+			old_tool.queue_free()
+		if hose_system.has_method("reset_all"):
+			hose_system.call("reset_all")
+	checks_total += 1
+	if hose_ok:
+		checks_pass += 1
+
+	# 5. Bonus Confirmation: Chase Bank SE Hawthorne Pink Bus Lane (ZERO tree in road!)
+	var cb_cam := Vector3(-36.5, world_data.sample_height(-36.5, -162.5) + 4.2, -162.5)
+	var cb_look := Vector3(-15.0, world_data.sample_height(-15.0, -137.0) + 3.2, -137.0)
+	if collision_streamer:
+		collision_streamer.update_around_immediate(cb_look)
+	_push_traffic(cb_look, 55.0)
+	_clear_npcs_near(cb_look, 40.0)
+	_hero_view(cb_cam, cb_look, 50.0)
+	_quiet_hud()
+	await _wait_and_snap(out_p4 + "/V16P4_06_ChaseBank_ZeroRoadTree.png", 22)
+
+	# 6. Wave 3C Live Metal 4.0 Verification — Belmont, Stark, Burnside & 3 Portland Gas Stations
+	var w3c_shots: Array[Dictionary] = [
+		{"file": "V16W3C_01_GasArcoBelmont.png",    "cam": Vector3(-39.0, 0.0, -648.0),   "ch": 4.6, "look": Vector3(-69.5, 0.0, -622.0),   "lh": 3.0, "tod": 15.2},
+		{"file": "V16W3C_02_GasShellStark.png",     "cam": Vector3(-47.0, 0.0, -966.0),   "ch": 4.6, "look": Vector3(-86.0, 0.0, -940.0),   "lh": 3.2, "tod": 15.2},
+		{"file": "V16W3C_03_Gas76Division.png",     "cam": Vector3(-18.0, 0.0, 650.0),    "ch": 4.8, "look": Vector3(-48.5, 0.0, 681.0),    "lh": 3.2, "tod": 15.2},
+		{"file": "V16W3C_04_HorseBrassPub.png",     "cam": Vector3(528.0, 0.0, -660.0),   "ch": 2.6, "look": Vector3(531.5, 0.0, -645.0),   "lh": 3.6, "tod": 15.2},
+		{"file": "V16W3C_05_MovieMadness.png",      "cam": Vector3(410.0, 0.0, -666.0),   "ch": 4.2, "look": Vector3(394.5, 0.0, -646.0),   "lh": 3.6, "tod": 15.2},
+		{"file": "V16W3C_06_AvalonTheatre_Dusk.png","cam": Vector3(-465.0, 0.0, -638.0),  "ch": 4.8, "look": Vector3(-487.0, 0.0, -660.0),  "lh": 4.6, "tod": 20.3},
+		{"file": "V16W3C_07_HMartBelmont.png",      "cam": Vector3(-684.0, 0.0, -636.0),  "ch": 5.2, "look": Vector3(-646.0, 0.0, -662.0),  "lh": 4.8, "tod": 15.2},
+		{"file": "V16W3C_08_BelmontStation.png",    "cam": Vector3(476.0, 0.0, -969.0),   "ch": 4.4, "look": Vector3(495.5, 0.0, -944.0),   "lh": 3.6, "tod": 15.2},
+		{"file": "V16W3C_09_GoodfootBabyDoll.png",  "cam": Vector3(-1086.0, 0.0, -954.0), "ch": 4.6, "look": Vector3(-1108.0, 0.0, -978.0), "lh": 4.0, "tod": 15.2},
+		{"file": "V16W3C_10_Laurelhurst_Dusk.png",  "cam": Vector3(-1164.0, 0.0, -1355.0),"ch": 5.8, "look": Vector3(-1186.0, 0.0, -1382.0),"lh": 5.4, "tod": 20.4},
+		{"file": "V16W3C_11_MusicMillennium.png",   "cam": Vector3(-738.0, 0.0, -1366.0), "ch": 4.6, "look": Vector3(-756.0, 0.0, -1341.0), "lh": 4.2, "tod": 15.2},
+	]
+	for sh: Dictionary in w3c_shots:
+		if weather_ctrl:
+			weather_ctrl.set_time_of_day(float(sh["tod"]))
+		var cam_p: Vector3 = sh["cam"]
+		var look_p: Vector3 = sh["look"]
+		cam_p.y = world_data.sample_height(cam_p.x, cam_p.z) + float(sh["ch"])
+		look_p.y = world_data.sample_height(look_p.x, look_p.z) + float(sh["lh"])
+		if collision_streamer:
+			collision_streamer.update_around_immediate(look_p)
+		_push_traffic(look_p, 48.0)
+		_clear_npcs_near(look_p, 32.0)
+		_hero_view(cam_p, look_p, 52.0)
+		_quiet_hud()
+		await _wait_and_snap(out_p4 + "/" + String(sh["file"]), 20)
+
+	# Verify all 20 V16 Hero Landmarks loaded cleanly!
+	var heroes_loaded := 0
+	var heroes_total := 20
+	if v16_hero_landmarks != null and "stats" in v16_hero_landmarks:
+		heroes_loaded = int(v16_hero_landmarks.stats.get("loaded_count", 0))
+		heroes_total = int(v16_hero_landmarks.stats.get("total_specs", 20))
+	var all_heroes_ok := heroes_loaded >= 20
+	checks_total += 1
+	if all_heroes_ok:
+		checks_pass += 1
+	print("  [%s] V16-W3C Hero Landmarks Loaded: %d/%d" % ["PASS" if all_heroes_ok else "FAIL", heroes_loaded, heroes_total])
+
+	_end_hero_view()
+	_restore_npcs()
+
+	print("=== V16 Phase 4 Verification Complete (%d/%d PASS) ===" % [checks_pass, checks_total])
+	print("  FPS: %d" % Engine.get_frames_per_second())
+	print("  VRAM: %.0f MB" % (RenderingServer.get_rendering_info(RenderingServer.RENDERING_INFO_VIDEO_MEM_USED) / 1048576.0))
+	print("  Active errors since boot: %d (warnings: %d)" % [_error_tally.errors, _error_tally.warnings])
+	for e in _error_tally.first:
+		print("    " + e)
+	OS.remove_logger(_error_tally)
+	_error_tally = null
 	get_tree().quit(0)

@@ -183,6 +183,7 @@ var _arm_w := Spring.new()
 var _stance_w := Spring.new()
 var _slide_w := Spring.new()
 var _victim_w := Spring.new()
+var _shoulder_w := Spring.new()
 var _bank_sp := Spring.new()
 var _chest_xf: Transform3D = Transform3D(Basis.IDENTITY, Vector3(0, 1.23, 0))   # character space
 var _foot_off: PackedFloat32Array = [0.0, 0.0]        # sole height above this node's origin
@@ -232,6 +233,28 @@ var _pass_mode: int = -1                              # -1 = untouched (legacy h
 var _pass_color: Color = Color(0.25, 1.0, 0.35)
 var _pass_base_energy: float = 1.8
 var _pass_light: OmniLight3D
+
+## V16 Phase 4C: Authentic PF&R 8-fold 100-ft accordion / minute-man shoulder hose pack
+const SHOULDER_HOSE_FOLDS := 8
+const SHOULDER_HOSE_BASE := Vector3(0.218, 0.205, 0.015)   # atop right shoulder relative to Chest
+const SHOULDER_FOLD_LEN := 0.54
+const SHOULDER_FOLD_W := 0.072
+const SHOULDER_FOLD_H := 0.017
+const SHOULDER_FOLD_PITCH := 0.0185
+var _shoulder_hose_mount: Node3D
+var _shoulder_hose_pack: Node3D
+var _shoulder_fold_nodes: Array[Node3D] = []
+var _shoulder_bight_nodes: Array[Node3D] = []
+var _shoulder_coupling_node: Node3D
+var _shoulder_nozzle_node: Node3D
+var _shoulder_exit_marker: Node3D
+var _shoulder_hose_mat: StandardMaterial3D
+var _shoulder_stripe_mat: StandardMaterial3D
+var _shoulder_hose_active: bool = false
+var _shoulder_hose_ratio: float = 0.0
+var _shoulder_hose_folds: int = 0
+var _shoulder_hose_color: Color = Color(0.88, 0.72, 0.14)
+var _shoulder_jolt: float = 0.0
 
 
 class Spring:
@@ -430,6 +453,7 @@ func attach_tool_visual(tool_id: String, node: Node3D) -> void:
 	# Nodes whose origin is already on the grip keep it; otherwise hold near the top
 	_side_grip = -box.position.y if box.position.y < -0.02 else box.size.y * 0.88
 	_tool_flip = tool_id == "halligan"                           # Fork (the butt end of the GLB) leads
+	_sync_tool_mount_visibility()
 
 
 ## Detach and return the current tool visual (null if none). The caller owns the returned node.
@@ -443,6 +467,7 @@ func clear_tool_visual() -> Node3D:
 		for c in _tool_mount.get_children():
 			_tool_mount.remove_child(c)
 			c.queue_free()
+	_sync_tool_mount_visibility()
 	return node if is_instance_valid(node) else null
 
 
@@ -483,7 +508,12 @@ func set_carrying_victim(active: bool) -> void:
 	carrying_victim = active
 	if active:
 		cancel_tool_action()
-	_tool_mount.visible = not active
+	_sync_tool_mount_visibility()
+
+
+func _sync_tool_mount_visibility() -> void:
+	if _tool_mount:
+		_tool_mount.visible = (not carrying_victim) and not (_shoulder_hose_active and attached_tool_id == HOSELINE)
 
 
 ## World transform on top of the right shoulder, turned with the chest (-Z = the way the firefighter faces).
@@ -633,6 +663,7 @@ func update_animation(delta: float, vel_local: Vector3, is_grounded: bool, is_cr
 	var air := clampf(_air_w.to(0.0 if (is_grounded or is_god_mode) else 1.0, 11.0, delta), 0.0, 1.0)
 	var crouch := clampf(_crouch_w.to(1.0 if is_crouching and not is_god_mode else 0.0, 11.0, delta), 0.0, 1.0)
 	var victim := clampf(_victim_w.to(1.0 if carrying_victim else 0.0, 10.0, delta), 0.0, 1.0)
+	var sh_hose := clampf(_shoulder_w.to(1.0 if (_shoulder_hose_active and not carrying_victim) else 0.0, 11.0, delta), 0.0, 1.0)
 	# Under a person's weight even a shuffle is a real step
 	var move := clampf(_move_w.to(smoothstep(lerpf(0.15, 0.08, victim), lerpf(1.1, 0.55, victim), speed) if grounded else 0.0, 14.0, delta), 0.0, 1.0)
 	var run := smoothstep(2.4, 4.6, speed)
@@ -802,7 +833,8 @@ func update_animation(delta: float, vel_local: Vector3, is_grounded: bool, is_cr
 	_heft.to(drag.limit_length(0.045), 15.0, 0.42, delta)
 	_heft.x = _heft.x.limit_length(0.07)
 	_chest_xf = xf_chest
-	_solve_arms(delta, ph_l, move, run, sprint, crouch, air, fly, sup, fwd, arm_w, carrying, side_carry, breathe * breath_amp, xf_chest, slide, victim)
+	_solve_arms(delta, ph_l, move, run, sprint, crouch, air, fly, sup, fwd, arm_w, carrying, side_carry, breathe * breath_amp, xf_chest, slide, victim, sh_hose)
+	_update_shoulder_hose_motion(delta, ph_l, move, breathe * breath_amp, sh_hose)
 	_primed = true
 	_update_pack(delta)
 
@@ -1129,7 +1161,7 @@ func _solve_leg(i: int, crouch: float, stance: float, move: float, air: float, f
 
 
 func _solve_arms(delta: float, ph_l: float, move: float, run: float, sprint: float, crouch: float, air: float, fly: float, sup: float, fwd: float,
-		arm_w: float, carrying: bool, side_carry: bool, breathe: float, xf_chest: Transform3D, slide: float, victim: float) -> void:
+		arm_w: float, carrying: bool, side_carry: bool, breathe: float, xf_chest: Transform3D, slide: float, victim: float, sh_hose: float = 0.0) -> void:
 	# Desired tool frame: butt at the origin, +Y toward the working end, blade leading the swing plane
 	var dir := (_pose["dir"] as Vector3).normalized()
 	var p: Vector3 = _pose["p"]
@@ -1200,7 +1232,8 @@ func _solve_arms(delta: float, ph_l: float, move: float, run: float, sprint: flo
 
 		# --- IK: glove onto the shaft or the cradled object ---
 		var lift := 0.0
-		if arm_w > 0.001 and not (side_carry and i == 0):
+		var eff_arm_w := arm_w * (1.0 - sh_hose)
+		if eff_arm_w > 0.001 and not (side_carry and i == 0):
 			var grip: Vector3
 			var thumb: Vector3
 			if carrying or _action == CARRY_PROP:
@@ -1214,7 +1247,7 @@ func _solve_arms(delta: float, ph_l: float, move: float, run: float, sprint: flo
 				grip = _tool_xf * Vector3(0, float(_pose["gr" if i == 1 else "gl"]) * _tool_len, 0)
 				thumb = _tool_xf.basis.y.normalized()
 			var sh_pos := xf_chest * shoulder_rest
-			lift = clampf((grip.y - sh_pos.y) * 0.16, 0.0, 0.045) * arm_w       # Scapula rises on overhead work
+			lift = clampf((grip.y - sh_pos.y) * 0.16, 0.0, 0.045) * eff_arm_w       # Scapula rises on overhead work
 			sh_pos += xf_chest.basis.y * lift
 			# Elbows trail the hands through a swing; the grip itself never leaves the tool
 			var grip_v := Vector3.ZERO if _grip_prev[i] == Vector3.INF else ((grip - _grip_prev[i]) / delta).limit_length(5.0)
@@ -1234,11 +1267,23 @@ func _solve_arms(delta: float, ph_l: float, move: float, run: float, sprint: flo
 			var hinge := (-(sol[0] as Vector3)).cross(sol[1])
 			var b_up := _limb_basis(((sol[2] as Vector3) - sh_pos).normalized(), hinge) * _limb_basis(r1.normalized(), Vector3.RIGHT).transposed()
 			var b_fo := _limb_basis(fore, hinge) * _limb_basis(r2.normalized(), Vector3.RIGHT).transposed()
-			q_sh = q_sh.slerp((xf_chest.basis.transposed() * b_up).get_rotation_quaternion(), arm_w)
-			q_el = q_el.slerp((b_up.transposed() * b_fo).get_rotation_quaternion(), arm_w)
-			q_ha = q_ha.slerp((b_fo.transposed() * hand_b).get_rotation_quaternion(), arm_w)
+			q_sh = q_sh.slerp((xf_chest.basis.transposed() * b_up).get_rotation_quaternion(), eff_arm_w)
+			q_el = q_el.slerp((b_up.transposed() * b_fo).get_rotation_quaternion(), eff_arm_w)
+			q_ha = q_ha.slerp((b_fo.transposed() * hand_b).get_rotation_quaternion(), eff_arm_w)
 		else:
 			_grip_prev[i] = Vector3.INF
+		if i == 1 and sh_hose > 0.001 and victim < 0.5:                           # Right glove steadies front nozzle/bight of shoulder load
+			var pack_top := float(maxi(_shoulder_hose_folds, 1)) * SHOULDER_FOLD_PITCH
+			var grip_sh := xf_chest * (SHOULDER_HOSE_BASE + Vector3(0.012, pack_top * 0.55 - 0.025, -SHOULDER_FOLD_LEN * 0.48))
+			var sh_at2 := xf_chest * shoulder_rest
+			var stead := _two_bone(sh_at2, grip_sh, r1.length(), r2.length(), xf_chest.basis * Vector3(0.95, -0.55, 0.25))
+			var bend2 := (-(stead[0] as Vector3)).cross(stead[1])
+			var s_up := _limb_basis(((stead[2] as Vector3) - sh_at2).normalized(), bend2) * _limb_basis(r1.normalized(), Vector3.RIGHT).transposed()
+			var s_fo := _limb_basis(((stead[3] as Vector3) - (stead[2] as Vector3)).normalized(), bend2) * _limb_basis(r2.normalized(), Vector3.RIGHT).transposed()
+			var sw := sh_hose * (1.0 - victim)
+			q_sh = q_sh.slerp((xf_chest.basis.transposed() * s_up).get_rotation_quaternion(), sw)
+			q_el = q_el.slerp((s_up.transposed() * s_fo).get_rotation_quaternion(), sw)
+			q_ha = q_ha.slerp(Quaternion(Vector3.RIGHT, 0.42), sw)
 		if i == 1 and victim > 0.001:                                             # Forearm clamped round both thighs, glove hooked behind them
 			var seat := xf_chest * (shoulder_rest + VICTIM_SEAT)
 			var hug := seat + xf_chest.basis * (VICTIM_GRIP + Vector3(0, 0.008 * sin(TAU * 2.0 * ph_l) * move, 0))
@@ -1279,7 +1324,7 @@ func get_body_hull() -> PackedVector3Array:
 
 
 func _add_hull(n: Node3D, parent_xf: Transform3D, out: PackedVector3Array) -> void:
-	if n == null or n == _tool_mount:
+	if n == null or n == _tool_mount or n == _shoulder_hose_mount:
 		return
 	var xf := parent_xf * n.transform
 	var mi := n as MeshInstance3D
@@ -1434,3 +1479,333 @@ func _apply_pass_pattern() -> void:
 		_pass_light.light_color = col
 		_pass_light.light_energy = clampf(e * 0.6, 0.0, 14.0)
 		_pass_light.visible = _pass_mode >= 2
+
+
+# =============================================================================
+# V16 PHASE 4C: AUTHENTIC PF&R 8-FOLD 100-FT SHOULDER HOSE PACK
+# =============================================================================
+
+## Mount or update the 3D accordion-folded 1.75" Minute-Man / flat shoulder hose load on the right shoulder.
+## Dynamically hides/shrinks individual folds 8 -> 7 -> ... -> 1 -> 0 as remaining_ratio drops from 1.0 to 0.0.
+func set_shoulder_hose_load(active: bool, remaining_ratio: float, hose_color: Color = Color(0.88, 0.72, 0.14)) -> void:
+	if _model == null:
+		_load_model()
+	var clamped := clampf(remaining_ratio, 0.0, 1.0)
+	var show_pack := active and clamped > 0.0
+	if show_pack and _shoulder_hose_mount == null:
+		_build_shoulder_hose_load()
+	var new_folds := clampi(roundi(clamped * float(SHOULDER_HOSE_FOLDS)), 1, SHOULDER_HOSE_FOLDS) if show_pack else 0
+	if show_pack and _shoulder_hose_active and new_folds < _shoulder_hose_folds:
+		_shoulder_jolt = minf(_shoulder_jolt + 1.0, 1.35)
+	_shoulder_hose_active = show_pack
+	_shoulder_hose_ratio = clamped if show_pack else 0.0
+	_shoulder_hose_folds = new_folds
+	_shoulder_hose_color = hose_color
+	_sync_tool_mount_visibility()
+	if _shoulder_hose_mount == null:
+		return
+	_shoulder_hose_mount.visible = show_pack
+	if not show_pack:
+		for fn in _shoulder_fold_nodes:
+			fn.visible = false
+		for bn in _shoulder_bight_nodes:
+			bn.visible = false
+		if _shoulder_coupling_node:
+			_shoulder_coupling_node.visible = false
+		if _shoulder_nozzle_node:
+			_shoulder_nozzle_node.visible = false
+		return
+
+	if _shoulder_hose_mat:
+		_shoulder_hose_mat.albedo_color = hose_color
+	if _shoulder_stripe_mat:
+		# Contrast PF&R identification stripe: red stripe on hi-vis yellow/gold, hi-vis gold stripe on red/blue crosslay
+		var is_yellowish := hose_color.r > 0.65 and hose_color.g > 0.50 and hose_color.b < 0.35
+		_shoulder_stripe_mat.albedo_color = Color(0.76, 0.10, 0.08) if is_yellowish else Color(0.92, 0.78, 0.16)
+
+	var frac_in_fold := clampf(clamped * float(SHOULDER_HOSE_FOLDS) - float(new_folds - 1), 0.18, 1.0)
+	for i in range(_shoulder_fold_nodes.size()):
+		var fn := _shoulder_fold_nodes[i]
+		var vis := i < new_folds
+		fn.visible = vis
+		if vis:
+			# Bottom-most active peel layer (index 0) subtly shortens as it pays out off the rear shoulder
+			var z_scale := lerpf(0.74, 1.0, frac_in_fold) if i == 0 and new_folds < SHOULDER_HOSE_FOLDS else 1.0
+			fn.scale = Vector3(1.0, 1.0, z_scale)
+	for i in range(_shoulder_bight_nodes.size()):
+		# Inter-layer U-bight connects fold i to fold i + 1
+		_shoulder_bight_nodes[i].visible = (i + 1) < new_folds
+	if _shoulder_coupling_node:
+		_shoulder_coupling_node.visible = new_folds >= 3
+		var couple_layer := mini(new_folds - 1, 3)
+		_shoulder_coupling_node.position.y = float(couple_layer) * SHOULDER_FOLD_PITCH + 0.008
+	if _shoulder_nozzle_node:
+		_shoulder_nozzle_node.visible = true
+		_shoulder_nozzle_node.position.y = float(new_folds) * SHOULDER_FOLD_PITCH + 0.014
+
+
+func is_shoulder_hose_active() -> bool:
+	return _shoulder_hose_active
+
+
+func get_shoulder_hose_visible_folds() -> int:
+	return _shoulder_hose_folds
+
+
+## Exact world-space position of the rear shoulder payout exit where the uncharged line drapes to the pavement.
+func get_shoulder_hose_exit_world_pos() -> Vector3:
+	if is_instance_valid(_shoulder_exit_marker) and _shoulder_exit_marker.is_inside_tree():
+		return _shoulder_exit_marker.global_position
+	var base := global_transform if is_inside_tree() else transform
+	var local_exit := SHOULDER_HOSE_BASE + Vector3(0.0, 0.02, SHOULDER_FOLD_LEN * 0.52)
+	return base * _chest_xf * local_exit
+
+
+func _update_shoulder_hose_motion(delta: float, ph_l: float, move: float, breathe: float, _sh_hose: float) -> void:
+	if _shoulder_hose_mount == null or not _shoulder_hose_mount.visible:
+		_shoulder_jolt = 0.0
+		return
+	_shoulder_jolt *= exp(-14.0 * delta)
+	var stride_bob := cos(2.0 * TAU * (ph_l - 0.15)) * 0.011 * move - _give * 0.50 + clampf(_land.x, -0.06, 0.03) * 0.45
+	var breath_rise := breathe * 0.0038
+	var jolt_drop := -sin(minf(_shoulder_jolt, 1.0) * PI) * 0.014
+	var fp_offset := Vector3(0.032, -0.022, -0.115) * _fp_w
+	_shoulder_hose_mount.position = SHOULDER_HOSE_BASE + fp_offset + Vector3(0.0, stride_bob + breath_rise + jolt_drop, 0.0)
+	var stride_pitch := sin(2.0 * TAU * (ph_l - 0.15)) * 0.028 * move + breathe * 0.012 - _shoulder_jolt * 0.045
+	var stride_roll := cos(TAU * (ph_l - 0.15)) * 0.022 * move
+	_shoulder_hose_mount.rotation = Vector3(stride_pitch, deg_to_rad(6.5) * _fp_w, stride_roll)
+
+
+func _build_shoulder_hose_load() -> void:
+	if _shoulder_hose_mount != null:
+		return
+	var parent: Node3D = Chest if Chest != null else self
+	_shoulder_hose_mount = Node3D.new()
+	_shoulder_hose_mount.name = "ShoulderHoseMount"
+	_shoulder_hose_mount.position = SHOULDER_HOSE_BASE
+	_shoulder_hose_mount.visible = false
+	parent.add_child(_shoulder_hose_mount)
+
+	_shoulder_hose_pack = Node3D.new()
+	_shoulder_hose_pack.name = "MinuteManPack"
+	_shoulder_hose_pack.rotation = Vector3(deg_to_rad(-8.5), deg_to_rad(-3.5), deg_to_rad(-5.0))
+	_shoulder_hose_mount.add_child(_shoulder_hose_pack)
+
+	# Procedural woven double-jacket canvas texture & materials
+	var weave_tex := _make_hose_weave_texture()
+	_shoulder_hose_mat = StandardMaterial3D.new()
+	_shoulder_hose_mat.albedo_color = _shoulder_hose_color
+	_shoulder_hose_mat.albedo_texture = weave_tex
+	_shoulder_hose_mat.uv1_scale = Vector3(3.0, 12.0, 1.0)
+	_shoulder_hose_mat.roughness = 0.89
+	_shoulder_hose_mat.metallic = 0.0
+	_shoulder_hose_mat.metallic_specular = 0.24
+
+	_shoulder_stripe_mat = StandardMaterial3D.new()
+	_shoulder_stripe_mat.albedo_color = Color(0.76, 0.10, 0.08)
+	_shoulder_stripe_mat.roughness = 0.84
+
+	var brass_mat := StandardMaterial3D.new()
+	brass_mat.albedo_color = Color(0.86, 0.64, 0.26)
+	brass_mat.metallic = 0.94
+	brass_mat.roughness = 0.22
+
+	var nozzle_mat := StandardMaterial3D.new()
+	nozzle_mat.albedo_color = Color(0.035, 0.038, 0.045)
+	nozzle_mat.metallic = 0.35
+	nozzle_mat.roughness = 0.38
+
+	var rubber_mat := StandardMaterial3D.new()
+	rubber_mat.albedo_color = Color(0.048, 0.050, 0.054)
+	rubber_mat.roughness = 0.84
+
+	# Shared primitive meshes for clean geometry and minimal memory footprint
+	var strip_box := BoxMesh.new()
+	strip_box.size = Vector3(SHOULDER_FOLD_W - SHOULDER_FOLD_H, SHOULDER_FOLD_H, SHOULDER_FOLD_LEN)
+
+	var edge_cyl := CylinderMesh.new()
+	edge_cyl.top_radius = SHOULDER_FOLD_H * 0.5
+	edge_cyl.bottom_radius = SHOULDER_FOLD_H * 0.5
+	edge_cyl.height = SHOULDER_FOLD_LEN
+	edge_cyl.radial_segments = 10
+	edge_cyl.rings = 1
+
+	var stripe_box := BoxMesh.new()
+	stripe_box.size = Vector3(SHOULDER_FOLD_W + 0.0012, SHOULDER_FOLD_H * 0.24, SHOULDER_FOLD_LEN * 0.96)
+
+	var end_roll := CylinderMesh.new()
+	end_roll.top_radius = SHOULDER_FOLD_H * 0.56
+	end_roll.bottom_radius = SHOULDER_FOLD_H * 0.56
+	end_roll.height = SHOULDER_FOLD_W * 0.98
+	end_roll.radial_segments = 12
+	end_roll.rings = 1
+
+	var bight_loop := CylinderMesh.new()
+	bight_loop.top_radius = SHOULDER_FOLD_PITCH * 0.86
+	bight_loop.bottom_radius = SHOULDER_FOLD_PITCH * 0.86
+	bight_loop.height = SHOULDER_FOLD_W * 0.99
+	bight_loop.radial_segments = 14
+	bight_loop.rings = 1
+
+	_shoulder_fold_nodes.clear()
+	_shoulder_bight_nodes.clear()
+	var half_len := SHOULDER_FOLD_LEN * 0.5
+	var edge_x := (SHOULDER_FOLD_W - SHOULDER_FOLD_H) * 0.5
+
+	# Build 8 stacked flat accordion folds
+	for i in range(SHOULDER_HOSE_FOLDS):
+		var fold := Node3D.new()
+		fold.name = "HoseFold_%d" % (i + 1)
+		var jitter_x := sin(float(i) * 1.85) * 0.0022
+		var jitter_z := cos(float(i) * 2.15) * 0.0045
+		fold.position = Vector3(jitter_x, float(i) * SHOULDER_FOLD_PITCH, jitter_z)
+		_shoulder_hose_pack.add_child(fold)
+
+		# Flat canvas body + rounded side folds
+		var body_mi := MeshInstance3D.new()
+		body_mi.mesh = strip_box
+		body_mi.material_override = _shoulder_hose_mat
+		fold.add_child(body_mi)
+
+		for sx: float in [-1.0, 1.0]:
+			var edge_mi := MeshInstance3D.new()
+			edge_mi.mesh = edge_cyl
+			edge_mi.material_override = _shoulder_hose_mat
+			edge_mi.position = Vector3(sx * edge_x, 0.0, 0.0)
+			edge_mi.rotation.x = PI * 0.5
+			fold.add_child(edge_mi)
+
+		# PF&R contrast stripe band
+		var stripe_mi := MeshInstance3D.new()
+		stripe_mi.mesh = stripe_box
+		stripe_mi.material_override = _shoulder_stripe_mat
+		fold.add_child(stripe_mi)
+
+		# Rounded front & rear hose fold rolls
+		for sz: float in [-1.0, 1.0]:
+			var roll_mi := MeshInstance3D.new()
+			roll_mi.mesh = end_roll
+			roll_mi.material_override = _shoulder_hose_mat
+			roll_mi.position = Vector3(0.0, 0.0, sz * half_len)
+			roll_mi.rotation.z = PI * 0.5
+			fold.add_child(roll_mi)
+
+		_shoulder_fold_nodes.append(fold)
+
+		# Alternating curved U-bight loops bridging fold i -> fold i + 1 at front (-Z) & rear (+Z)
+		if i < SHOULDER_HOSE_FOLDS - 1:
+			var bight := Node3D.new()
+			bight.name = "HoseBight_%d" % (i + 1)
+			var at_front := (i % 2) == 0
+			var bz := (-half_len - 0.008) if at_front else (half_len + 0.008)
+			bight.position = Vector3(jitter_x * 0.5, (float(i) + 0.5) * SHOULDER_FOLD_PITCH, bz)
+			var b_mi := MeshInstance3D.new()
+			b_mi.mesh = bight_loop
+			b_mi.material_override = _shoulder_hose_mat
+			b_mi.rotation.z = PI * 0.5
+			b_mi.scale = Vector3(1.0, 1.0, 1.25)
+			bight.add_child(b_mi)
+			_shoulder_hose_pack.add_child(bight)
+			_shoulder_bight_nodes.append(bight)
+
+	# Mid-pack brass threaded coupling collar (50-ft section joint tucked on side of shoulder load)
+	_shoulder_coupling_node = Node3D.new()
+	_shoulder_coupling_node.name = "ShoulderBrassCoupling"
+	_shoulder_coupling_node.position = Vector3(0.0, 3.0 * SHOULDER_FOLD_PITCH + 0.008, -0.04)
+	_shoulder_hose_pack.add_child(_shoulder_coupling_node)
+	var mid_collar := CylinderMesh.new()
+	mid_collar.top_radius = 0.032
+	mid_collar.bottom_radius = 0.032
+	mid_collar.height = 0.056
+	mid_collar.radial_segments = 16
+	var mid_mi := MeshInstance3D.new()
+	mid_mi.mesh = mid_collar
+	mid_mi.material_override = brass_mat
+	mid_mi.rotation.x = PI * 0.5
+	mid_mi.scale = Vector3(1.22, 1.0, 0.62)
+	_shoulder_coupling_node.add_child(mid_mi)
+	var lug_mesh := BoxMesh.new()
+	lug_mesh.size = Vector3(0.010, 0.010, 0.016)
+	for ang_i in range(3):
+		var a := float(ang_i) * (TAU / 3.0)
+		var lug := MeshInstance3D.new()
+		lug.mesh = lug_mesh
+		lug.material_override = brass_mat
+		lug.position = Vector3(cos(a) * 0.040, sin(a) * 0.022, 0.0)
+		_shoulder_coupling_node.add_child(lug)
+
+	# Pistol-grip fog nozzle tucked cleanly at the front (-Z) of the shoulder load
+	_shoulder_nozzle_node = Node3D.new()
+	_shoulder_nozzle_node.name = "ShoulderFogNozzle"
+	_shoulder_nozzle_node.position = Vector3(0.0, float(SHOULDER_HOSE_FOLDS) * SHOULDER_FOLD_PITCH + 0.014, -half_len + 0.06)
+	_shoulder_hose_pack.add_child(_shoulder_nozzle_node)
+
+	# Nozzle parts run forward along -Z from brass swivel collar to fog bumper
+	for seg: Array in [
+		[0.028, 0.028, 0.044, 0.020, brass_mat],     # brass swivel threaded collar
+		[0.022, 0.024, 0.095, -0.048, nozzle_mat],   # anodized valve body
+		[0.028, 0.032, 0.062, -0.122, nozzle_mat],   # fog barrel
+		[0.034, 0.036, 0.042, -0.172, rubber_mat],   # fluted rubber bumper
+		[0.0365, 0.0365, 0.010, -0.155, brass_mat],  # brass pattern selector band
+	]:
+		var cm := CylinderMesh.new()
+		cm.bottom_radius = seg[0]
+		cm.top_radius = seg[1]
+		cm.height = seg[2]
+		cm.radial_segments = 16
+		cm.rings = 1
+		var smi := MeshInstance3D.new()
+		smi.mesh = cm
+		smi.material_override = seg[4]
+		smi.rotation.x = -PI * 0.5
+		smi.position = Vector3(0.0, 0.0, seg[3])
+		_shoulder_nozzle_node.add_child(smi)
+
+	# Brass rocker lugs on the nozzle swivel coupling
+	for ang_i in range(3):
+		var a := float(ang_i) * (TAU / 3.0) + 0.4
+		var nlug := MeshInstance3D.new()
+		nlug.mesh = lug_mesh
+		nlug.material_override = brass_mat
+		nlug.position = Vector3(cos(a) * 0.031, sin(a) * 0.031, 0.020)
+		_shoulder_nozzle_node.add_child(nlug)
+
+	# Pistol grip hanging below the valve body
+	var grip_mesh := CapsuleMesh.new()
+	grip_mesh.radius = 0.014
+	grip_mesh.height = 0.105
+	var grip_mi := MeshInstance3D.new()
+	grip_mi.mesh = grip_mesh
+	grip_mi.material_override = rubber_mat
+	grip_mi.position = Vector3(0.0, -0.056, -0.040)
+	grip_mi.rotation.x = deg_to_rad(-18.0)
+	_shoulder_nozzle_node.add_child(grip_mi)
+
+	# Closed shutoff bail arched cleanly above the valve body
+	var bail_mesh := BoxMesh.new()
+	bail_mesh.size = Vector3(0.052, 0.010, 0.064)
+	var bail_mi := MeshInstance3D.new()
+	bail_mi.mesh = bail_mesh
+	bail_mi.material_override = nozzle_mat
+	bail_mi.position = Vector3(0.0, 0.032, -0.058)
+	_shoulder_nozzle_node.add_child(bail_mi)
+
+	# Rear exit marker where the uncharged flat hose drapes off the shoulder onto the pavement
+	_shoulder_exit_marker = Node3D.new()
+	_shoulder_exit_marker.name = "ShoulderPayoutExit"
+	_shoulder_exit_marker.position = Vector3(0.0, 0.012, half_len + 0.035)
+	_shoulder_hose_pack.add_child(_shoulder_exit_marker)
+
+
+static func _make_hose_weave_texture() -> ImageTexture:
+	var sz := 64
+	var img := Image.create(sz, sz, false, Image.FORMAT_RGB8)
+	for y in range(sz):
+		for x in range(sz):
+			var warp := ((x >> 1) + (y >> 2)) & 1
+			var weft := ((y >> 1) + (x >> 2)) & 1
+			var rib := sin(float(x) * TAU / 4.0) * 0.04 + sin(float(y) * TAU / 6.0) * 0.03
+			var v := clampf(0.86 + (0.06 if warp == weft else -0.06) + rib, 0.68, 1.0)
+			img.set_pixel(x, y, Color(v, v, v))
+	img.generate_mipmaps()
+	return ImageTexture.create_from_image(img)

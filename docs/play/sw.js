@@ -9,7 +9,7 @@
 
 "use strict";
 
-const CACHE_VERSION = "station9-three-v16-r3";
+const CACHE_VERSION = "station9-three-v16-r4";
 const SHELL_CACHE = CACHE_VERSION + "-shell";
 const ASSET_CACHE = CACHE_VERSION + "-assets";
 const ACTIVE_CACHES = [SHELL_CACHE, ASSET_CACHE];

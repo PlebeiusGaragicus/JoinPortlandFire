@@ -1,11 +1,9 @@
 class_name SirenAudioSynthesizer
 extends Node
-## Portland Fire & Rescue apparatus siren and air horn synthesizer:
-##   - Mode 0: OFF    (a spinning Q2B rotor coasts down over about 9 seconds, as the real one does)
-##   - Mode 1: WAIL   (Federal Q2B style mechanical siren: motor-driven rotor with real inertia)
-##   - Mode 2: YELP   (electronic, rapid intersection-clearing sweep)
-##   - Mode 3: PHASER (electronic, urgent high-rate burst)
-##   - Air Horn: dual-trumpet brass fire engine air horn (hold J / L3)
+## Portland Fire & Rescue Engine 9 siren and air horn synthesizer:
+##   - Federal Signal Q2B Mechanical Growler: momentary push-button spins rotor UP while pressed;
+##     releasing lets the heavy bronze rotor coast/wind down naturally over ~9 seconds (NO electronic Yelp/Phaser!).
+##   - Air Horn: dual-trumpet Grover brass fire engine air horn (hold J / L3 / pull cord)
 
 # Trumpet pitches, a major third apart. Whole numbers: SimAudioManager bakes its horn loop from them too.
 const HORN_LOW_HZ: float = 185.0
@@ -23,6 +21,7 @@ const WAIL_RELEASE_S: float = 3.0    # foot off: the pitch falls
 const TABLE_SIZE: int = 2048
 
 var siren_mode: int = 0
+var growler_pressed: bool = false
 var air_horn_active: bool = false
 var inside_cab: bool = false
 
@@ -83,19 +82,25 @@ func shutdown() -> void:
 		_player.stream = null
 
 
+func set_growler(pressed: bool) -> void:
+	growler_pressed = pressed
+	siren_mode = 1 if pressed else 0
+
+
 func cycle_siren() -> String:
-	siren_mode = (siren_mode + 1) % 4
+	# Authentic PF&R Engine 9: Federal Q2B Growler ONLY (no 3-mode Yelp/Phaser electronic siren!)
+	siren_mode = 1 if siren_mode == 0 else 0
+	growler_pressed = (siren_mode == 1)
 	return get_siren_label()
 
 
 func get_siren_label() -> String:
 	if air_horn_active:
 		return "AIR HORN"
-	match siren_mode:
-		0: return "OFF"
-		1: return "WAIL"
-		2: return "YELP"
-		3: return "PHASER"
+	if siren_mode > 0 or growler_pressed:
+		return "Q2B GROWLER"
+	if _rotor_hz > ROTOR_SILENT_HZ:
+		return "Q2B COAST"
 	return "OFF"
 
 
@@ -131,21 +136,16 @@ func _process(_delta: float) -> void:
 
 	var dt := 1.0 / _sample_rate
 	var horn_target := 1.0 if air_horn_active else 0.0
-	var electronic_target := 1.0 if siren_mode >= 2 else 0.0
-	var sweep_rate := 6.8 if siren_mode == 2 else 18.5
-	if siren_mode != 1:
-		_wail_t = 0.0
+	var electronic_target := 0.0
+	var sweep_rate := 6.8
 	for i in range(frames):
 		_t += dt
 		var sample := 0.0
 
-		# Motor torque fades toward top speed; off power the rotor is slowed by the air it pumps
-		var powered := false
-		if siren_mode == 1:
-			powered = _wail_t < WAIL_POWER_S
-			_wail_t += dt
-			if _wail_t >= WAIL_POWER_S + WAIL_RELEASE_S:
-				_wail_t = 0.0
+		# Authentic Federal Signal Q2B Mechanical Growler:
+		# Motor torque drives rotor UP while button is held (or siren_mode > 0);
+		# releasing lets the heavy rotor coast/wind down naturally with zero electronic modes.
+		var powered := growler_pressed or siren_mode > 0
 		if powered:
 			_rotor_hz += (ROTOR_TOP_HZ - _rotor_hz) * dt / ROTOR_SPIN_UP_S
 		elif _rotor_hz > 0.0:

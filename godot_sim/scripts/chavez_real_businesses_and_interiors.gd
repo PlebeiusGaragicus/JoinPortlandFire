@@ -388,6 +388,11 @@ func setup(wd: WorldData, wx: WeatherLightingController, instances_dict: Diction
 		"1S1E01DA-8600-B1": "res://assets_v4/v16_hero_hawthorne_theatre.glb",
 		"1S1E01DA-8500-B1": "res://assets_v4/v16_hero_chase_bank.glb",
 		"1S1E01DD-13000-B1": "res://assets_v4/v16_hero_toms_bar.glb",
+		# Wave 3C Portland Gas Station Heroes
+		"1S1E01AA-6700-B1": "res://assets_v4/v16_hero_gas_arco_belmont.glb",
+		"1S1E01AA-12900-B1": "res://assets_v4/v16_hero_gas_shell_stark.glb",
+		"1S1E01AA-12900-B2": "res://assets_v4/v16_hero_gas_shell_stark.glb",
+		"1S1E12AA-17600-B1": "res://assets_v4/v16_hero_gas_76_division.glb",
 	}
 	for bid: String in V16_HERO_CHAVEZ_BIDS:
 		if not hero_replaced_bids.has(bid) and ResourceLoader.exists(String(V16_HERO_CHAVEZ_BIDS[bid])):

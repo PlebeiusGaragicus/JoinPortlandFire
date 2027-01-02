@@ -151,7 +151,7 @@ def main() -> None:
             rel_posix = imp.relative_to(GODOT_ROOT).as_posix().lower()
             if not keep_full_res(imp):
                 cap = 1024
-                if is_auxiliary_pbr_map(low_name) and ("v15_" in low_name or "v10_" in low_name):
+                if is_auxiliary_pbr_map(low_name) and ("v16_" in low_name or "v15_" in low_name or "v10_" in low_name):
                     cap = 512
                 new_txt = set_param(new_txt, "process/size_limit", str(cap))
                 capped_1k_total += 1

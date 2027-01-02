@@ -344,6 +344,7 @@ class FallenTree:
 	var trunk: CollisionShape3D = null
 	var length: float = 8.0
 	var radius: float = 0.3
+	var crown: float = 1.5                   # radius that catches overhead wires
 	var fir: bool = false
 	var bark: Material = null
 	var root: Vector3 = Vector3.ZERO
@@ -404,6 +405,7 @@ var _interiors: DetailedBuildingInteriors = null
 var _player: Node3D = null
 var _engine9: Node3D = null
 var _vehicle_crash: Node = null
+var _utility_grid: PortlandUtilityGridAndDownedLines = null
 var _method_sig_cache: Dictionary = {}       # "id:method" -> Array[Dictionary]
 
 # Fires
@@ -583,6 +585,8 @@ func _find_links() -> void:
 			_interiors = n
 		elif n is PlayerController:
 			_player = n
+		elif n is PortlandUtilityGridAndDownedLines:
+			_utility_grid = n
 		elif n is Engine9Controller:
 			_engine9 = n
 		elif n.has_method("apply_fire_damage_near") or (n.get_script() != null and str(n.get_script().resource_path).ends_with("vehicle_crash_physics.gd")):
@@ -2142,6 +2146,9 @@ func _fell_tree(t: Target, dir: Vector3, speed: float, carried_fire: Fire = null
 	f.root = t.xf.origin
 	f.length = s * (stood - 0.40)
 	f.radius = 0.23 * s
+	f.crown = (1.1 if fir else 1.8) * s
+	if not is_instance_valid(_utility_grid):
+		_find_links()
 	var push := Vector3(dir.x, 0.0, dir.z)
 	push = push.normalized() if push.length_squared() > 1e-4 else Vector3.FORWARD
 
@@ -2259,6 +2266,7 @@ func _step_trees(delta: float) -> void:
 			f.hinge.queue_free()                             # the last fibres let go
 			f.hinge = null
 		if not f.landed:
+			_snag_wires(f, delta)
 			if f.body.get_contact_count() == 0 or f.tip_vel == Vector3.ZERO:
 				var arm := f.body.global_basis * (Vector3.UP * f.length - f.body.center_of_mass)
 				f.tip_vel = f.body.linear_velocity + f.body.angular_velocity.cross(arm)
@@ -2273,8 +2281,24 @@ func _step_trees(delta: float) -> void:
 			f.body.freeze = true
 
 
+## Overhead lines in the way of a falling tree: they hold it back a little, stretch, and tear. `down` is the last look, as it lands.
+func _snag_wires(f: FallenTree, delta: float, down: bool = false) -> void:
+	if not is_instance_valid(_utility_grid):
+		return
+	var xf := f.body.global_transform
+	var progress := 1.0 if down else minf(xf.basis.y.angle_to(Vector3.UP) / (PI * 0.5), PortlandUtilityGridAndDownedLines.SNAG_PROGRESS_MAX)
+	if progress < PortlandUtilityGridAndDownedLines.SNAG_PROGRESS_MIN:
+		return
+	var snag := _utility_grid.check_falling_tree_wire_snag(xf.origin, xf * (Vector3.UP * f.length), f.crown, progress, f.body.angular_velocity.length())
+	if snag["drag"] > 0.0:
+		var keep := exp(-float(snag["drag"]) * delta)
+		f.body.angular_velocity *= keep
+		f.body.linear_velocity *= keep
+
+
 func _land_tree(f: FallenTree) -> void:
 	f.landed = true
+	_snag_wires(f, 0.0, true)
 	_unarmed.append([f.body, f.trunk, LAYER_VEHICLE | LAYER_PROPS, LAYER_VEHICLE, _clock])
 	var crown := f.body.global_transform * Transform3D(Basis.IDENTITY, Vector3.UP * f.length * 0.62)
 	_big_burst("leaves", crown, Vector3(1.8, f.length * 0.28, 1.8), 1.0, LEAF)

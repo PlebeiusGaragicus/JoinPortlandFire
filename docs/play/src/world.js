@@ -46,6 +46,17 @@ const HERO_SHELL_CUTS = {
   v16_hero_game_exchange: [-347.8, -197.8, -304.6, -165.8],
   v16_hero_toms_bar: [-56.4, 604.6, -34.2, 641.6],
   v16_hero_belmont_library: [-37.8, -533.5, -14.8, -498.7],
+  v16_hero_gas_arco_belmont: [-81.6, -637.4, -56.8, -610.6],
+  v16_hero_gas_shell_stark: [-110.2, -952.4, -76.2, -925.2],
+  v16_hero_gas_76_division: [-59.4, 672.5, -37.0, 691.2],
+  v16_hero_horse_brass: [512.0, -651.5, 548.5, -626.5],
+  v16_hero_avalon_theatre: [-509.5, -690.0, -463.5, -654.0],
+  v16_hero_movie_madness: [386.0, -651.4, 403.2, -611.8],
+  v16_hero_hmart_belmont: [-666.0, -687.5, -603.5, -655.8],
+  v16_hero_belmont_station: [487.2, -954.4, 504.6, -924.0],
+  v16_hero_goodfoot_babydoll: [-1134.0, -1005.0, -1088.0, -972.0],
+  v16_hero_laurelhurst_theater: [-1196.0, -1428.3, -1175.6, -1372.5],
+  v16_hero_music_millennium: [-770.8, -1347.5, -740.2, -1322.8],
 };
 
 const CURATED_BUSINESSES = [

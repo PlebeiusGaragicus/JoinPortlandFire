@@ -206,6 +206,21 @@ func setup(wd: WorldData, wx: WeatherLightingController, instances_dict: Diction
 		"1S1E01AC-2800-B1": "res://assets_v4/v16_hero_game_exchange.glb",
 		"1S1E01DD-13000-B1": "res://assets_v4/v16_hero_toms_bar.glb",
 		"1S1E01AD-4500-B1": "res://assets_v4/v16_hero_belmont_library.glb",
+		# Wave 3C Belmont, Stark, Burnside & Gas Station Hero Landmarks
+		"1S1E01AA-6700-B1": "res://assets_v4/v16_hero_gas_arco_belmont.glb",
+		"1S1E01AA-12900-B2": "res://assets_v4/v16_hero_gas_shell_stark.glb",
+		"1S1E01AA-12900-B1": "res://assets_v4/v16_hero_gas_shell_stark.glb",
+		"1S1E12AA-17600-B1": "res://assets_v4/v16_hero_gas_76_division.glb",
+		"1S1E12AA-17600-B2": "res://assets_v4/v16_hero_gas_76_division.glb",
+		"1S2E06BB-9702-B3": "res://assets_v4/v16_hero_horse_brass.glb",
+		"1S1E01AB-20000-B2": "res://assets_v4/v16_hero_avalon_theatre.glb",
+		"1S2E06BB-13400-B1": "res://assets_v4/v16_hero_movie_madness.glb",
+		"1S1E01AB-23100-B3": "res://assets_v4/v16_hero_hmart_belmont.glb",
+		"1S2E06BB-2000-B1": "res://assets_v4/v16_hero_belmont_station.glb",
+		"1N1E36CC-5300-B1": "res://assets_v4/v16_hero_goodfoot_babydoll.glb",
+		"1N1E36CC-5400-B1": "res://assets_v4/v16_hero_goodfoot_babydoll.glb",
+		"1N1E36CB-4700-B1": "res://assets_v4/v16_hero_laurelhurst_theater.glb",
+		"1N1E36CD-20200-B1": "res://assets_v4/v16_hero_music_millennium.glb",
 	}
 
 	for w in instances_dict.get("walkin_colliders", []):

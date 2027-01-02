@@ -1,66 +1,94 @@
 class_name PortlandUtilityGridAndDownedLines
 extends Node3D
-## V15G-UTILITY: Authentic Portland PGE pole-mounted distribution transformers, full 3-tier overhead
-## utility lines (primary 12.5 kV HV + secondary neutral/triplex + telephone/cable/fiber + house drops),
-## AND a 100%% realistic downed-powerlines hazard system with authentic silent-live vs. intermittent-arc
-## behaviour, radiant-heat/tree/vehicle snap hooks, real step-potential electrocution checks, hose-stream
-## water-arc danger and PGE de-energize resolution.
+## V16-P4A: Portland PGE overhead distribution (12.4 kV primary, secondary triplex, telecom, service drops) and
+## downed-line hazards.
+##
+## Every wire is checked against the real poles and the rotated footprint of every building before it is built:
+##   - feeders run pole to pole along one curb line (12-75 m, <= 4.5 m lateral) or square across a roadway (10-28 m);
+##   - a feeder over a building clears its roof by >= 1.5 m, or the span is not built;
+##   - a service drop ends on a weatherhead mast and spool insulators bolted to the nearest outside wall, never
+##     passes through a building and never crosses a street at a slant.
+## Each span is in a 16 m hash (`_wire_cells`), so falling trees can find, stretch and rip it.
 ##
 ## Usage (main.gd):
 ##     var util := PortlandUtilityGridAndDownedLines.new()
 ##     add_child(util)
 ##     util.setup(world_data, weather_ctrl, v5_inst)
-##     # hooks for other systems:
+##     util.check_falling_tree_wire_snag(base, tip, crown_radius, fall_progress, angular_vel)   # each physics tick of a fall
 ##     util.snap_powerline_near(fire_pos, "fire_heat")
 ##     var hz: Dictionary = util.check_hazard_near(player_pos)
 ##     util.request_pge_deenergize()
-##
-## Performance:
-##   - Ultra-low static draw calls: <= 14 (hardware MultiMeshes + 3 wire ArrayMeshes + drops + downed)
-##   - Zero shadow casters on overhead hardware / wires / FX
-##   - Visibility cull: 220 m
-##   - Setup typically < 260 ms for ~3,000 poles
+##     util.verify_grid_integrity()                                                             # audit of what was built
 
 signal downed_line_created(line_id: int, pos: Vector3, cause: String, energized: bool)
 signal electrical_arc_ignition(pos: Vector3)
 signal live_wire_shock_warning(pos: Vector3, severity: String)
 signal line_deenergized(line_id: int, pos: Vector3)
+signal wire_snagged(span_id: int, pos: Vector3)
+signal wire_ripped(span_id: int, insulator_pos: Vector3)
 
 const HARDWARE_KIT_PATH: String = "res://assets_v4/v15_utility_hardware_kit.glb"
 const INSTANCES_PATH: String = "res://data/sim_v4_instances.json"
 
-# Pole hardware attach heights (anchored to the exact conventions in portland_micro_landscaping.gd so
-# every wire, transformer & drop lines up to the millimetre against the shared PGE pole GLBs!)
-const POLE_SECONDARY_Y: float = 8.85      # secondary neutral / insulated triplex
-const POLE_CROSSARM_Y: float = 10.55      # top HV crossarm (3 primary insulators)
-const POLE_TELECOM_Y: float = 7.55        # lashed telephone / cable / fiber communications
-const POLE_FIBER_Y: float = 7.15          # second communications tier below telephone
-const POLE_TRANSFORMER_Y: float = 8.90    # can bracket centre
-const POLE_ATTACH_H_M: float = 8.65       # existing eave-drop attach (matches portland_micro_landscaping)
-const POLE_TELECOM_DROP_Y: float = 7.40   # telecom drop attach into buildings
+# Attach heights above the foot of power_pole_pge.glb and v15_utility_hardware_kit.glb
+const POLE_CROSSARM_Y: float = 10.55      # primary crossarm of the kit
+const POLE_BUCKARM_Y: float = 11.08       # second crossarm where a feeder leaves a corner pole at 90 degrees
+const INSULATOR_TOP_M: float = 0.26       # crossarm -> top of its pin insulators
+const POLE_SECONDARY_Y: float = 9.43      # insulators on the lower arm of the pole model
+const POLE_SECONDARY_BUCK_Y: float = 9.16 # spools on the pole itself, for the second direction of a corner pole
+const POLE_DROP_RACK_Y: float = POLE_CROSSARM_Y - 1.10
+const POLE_TELECOM_Y: float = 7.55        # lashed telephone / cable
+const POLE_FIBER_Y: float = 7.15
+const POLE_TELECOM_DROP_Y: float = 7.40
+const POLE_TRANSFORMER_Y: float = 8.90
+const POLE_RADIUS_M: float = 0.14
 
-const SPAN_MIN_M: float = 14.0
-const SPAN_MAX_M: float = 58.0
+const SPAN_MIN_M: float = 12.0
+const SPAN_MAX_M: float = 75.0
+const SPAN_LATERAL_M: float = 4.5
+const ALIGNED_MAX_DEG: float = 25.0       # span to street axis
+const SQUARE_MIN_DEG: float = 75.0
+const CROSS_MIN_M: float = 10.0
+const CROSS_MAX_M: float = 28.0
+const ROOF_CLEAR_M: float = 1.5
 const SPAN_SAG_HV: float = 0.42
 const SPAN_SAG_SECONDARY: float = 0.54
 const SPAN_SAG_TELECOM: float = 0.68
 
-const TRANSFORMER_EVERY: int = 4          # every 3rd-4th pole along feeders/residential streets
-# V15 DISTANT-OVERHEAD CULL: 1.5 cm wires are sub-pixel invisible beyond 175 m, so chunked wire meshes
-# cull there; pole-mounted hardware holds to 185 m because transformer cans remain pixel-large further out.
-const WIRE_CULL_M: float = 175.0
-const HW_CULL_M: float = 185.0
-const WIRE_CHUNK_M: float = 260.0          # spatial grid cell for chunked wire span & drop mesh nodes
+const DROP_MAX_M: float = 38.0
+const DROP_MIN_M: float = 2.0
+const DROP_ALONG_MAX_M: float = 24.0      # half the distance between poles: a house further along hangs on the next one
+const DROP_MIN_H_M: float = 3.2
+const DROP_MAX_H_M: float = 7.5
+const DROP_SQUARE_MIN_DEG: float = 69.0    # drop to centreline, where it crosses a street
+const DROP_SLANT_MAX_M: float = 19.5
+const DROP_ROAD_LATERAL_M: float = 4.5    # past this, on the roadway side, a drop is over the street
+const DROP_MIN_AREA_M2: float = 34.0      # sheds and garages have no service of their own
+const WALL_GAP_M: float = 0.07            # wall face -> wire clamp
+const WALL_EDGE_M: float = 0.35
 
-# HV primary conductor lateral offsets on the crossarm (3 phases)
+const TRANSFORMER_EVERY: int = 4
+# Godot measures visibility ranges to the centre of a node's AABB, so each limit adds half the chunk's diagonal
+const WIRE_CHUNK_M: float = 160.0
+const HW_CHUNK_M: float = 260.0
+const WIRE_CULL_M: float = 175.0 + WIRE_CHUNK_M * 0.71
+const HW_CULL_M: float = 185.0 + HW_CHUNK_M * 0.71
+const POLE_CELL_M: float = 48.0
+const BLDG_CELL_M: float = 32.0
+const WIRE_CELL_M: float = 16.0
+const LANE_CELL_M: float = 48.0
+const POLE_TO_CENTRE_M: float = 5.5
+const LANE_HALF_M: float = 46.0           # each pole vouches for its street this far either way
+
 const HV_PHASE_DX: Array[float] = [-0.85, 0.0, 0.85]
-# Secondary conductor lateral offsets (2-3 conductors)
-const SEC_PHASE_DX: Array[float] = [-0.18, 0.18]
-# Station 9 apron hard-clear exclusion (never hang HV over the rig bays!)
+const SEC_PHASE_DX: Array[float] = [-0.68, 0.68]
+const SEC_BUCK_DX: Array[float] = [-0.20, 0.20]
+## No wire over the Station 9 apron
 const STATION9_CLEAR := Rect2(-46.5, -20.0, 64.0, 38.0)
 
 const HAZARD_ZONE_10M: float = 10.0
-const HAZARD_ELECTROCUTION_M: float = 3.5
+const HAZARD_ELECTROCUTION_M: float = 3.5  # step potential around a 12.4 kV conductor on the ground
+const HAZARD_SECONDARY_M: float = 1.2      # and around a 120/240 V one
 const HAZARD_WATER_STREAM_M: float = 2.5
 const HAZARD_HUM_M: float = 5.0
 
@@ -69,86 +97,193 @@ const ARC_ACTIVE_MAX_S: float = 0.85
 const ARC_REST_MIN_S: float = 2.5
 const ARC_REST_MAX_S: float = 9.0
 
-const RADIANT_SNAP_KW: float = 18.0       # >= 18 kW/m^2 sustained weakens overhead lines
+const RADIANT_SNAP_KW: float = 18.0
 const RADIANT_SNAP_DWELL_S: float = 3.0
-const TREE_SNAP_RADIUS_M: float = 14.0
+const TREE_SNAP_RADIUS_M: float = 24.0
 const POLE_STRUCK_RADIUS_M: float = 2.6
 const SNAP_SEARCH_RADIUS_M: float = 45.0
 
-const LIGHT_POOL_SIZE: int = 2            # max 2 active OmniLight3D nodes at once (mobile-safe)
+const SNAG_PROGRESS_MIN: float = 0.05
+const SNAG_PROGRESS_MAX: float = 0.98
+const SNAP_STRETCH_M: float = 0.85         # elongation at which the tie wire lets go of the insulator
+const TRUNK_RADIUS_M: float = 0.35
+const TREE_MASS_KG: float = 950.0          # WorldDestructionAndFire.TREE_KG
+## Momentum (kg m/s) of the trunk at the wire that breaks it, by tier: primary, secondary, telecom, service drop
+const TENSILE_LIMIT: Array[float] = [9800.0, 8200.0, 7200.0, 4200.0]
+const TIER_HALF_WIDTH: Array[float] = [0.85, 0.68, 0.05, 0.05]
+const SNAG_FORGET_S: float = 0.5
+
+const LIGHT_POOL_SIZE: int = 2
+const MAX_DOWNED: int = 32
+const MAX_FX: int = 10
+const ROPE_NODES: int = 16
+const ROPE_SETTLE_S: float = 4.5
+const SAMPLE_RATE: int = 22050
 
 enum ArcMode { SILENT_LIVE, INTERMITTENT_ARC }
+enum Tier { PRIMARY, SECONDARY, TELECOM, DROP }
 
 
-# --- public stats -----------------------------------------------------------
 var stats: Dictionary = {}
+## The baked powerlines_fma9_v8.glb and PortlandMicroLandscaping's drops cover the same streets with unchecked wires that
+## cannot be torn down. setup() hides them; set this to false before setup() to keep them.
+var hide_legacy_wires: bool = true
 
-
-# --- internal state ---------------------------------------------------------
 var _wd: WorldData
 var _wx: WeatherLightingController
 var _rng := RandomNumberGenerator.new()
-
-# Poles: each entry [x, y_ground, z, yaw]
-var _poles: Array = []
-# Spatial grid of pole indices for nearest lookups
-var _pole_grid: Dictionary = {}
-const POLE_CELL_M: float = 48.0
-
-# Spans indexed by id: {a: int, b: int, tier: int, broken: bool, downed_id: int}
-# tier: 0 = HV primary (3 parallel conductors), 1 = secondary, 2 = telecom/fiber
-var _spans: Array = []
-var _span_bycell: Dictionary = {}
-const SPAN_CELL_M: float = 56.0
-
-# House drops: {pole_idx, eave_pos: Vector3, tier}
-var _drops: Array = []
-
-# Hardware kit: per-part MeshInstance3D template via MultiMeshInstance3D
-var _mm_transformers: MultiMeshInstance3D
-var _mm_crossarms: MultiMeshInstance3D
-var _mm_splices: MultiMeshInstance3D
-var _mm_weatherheads: MultiMeshInstance3D
-
-# Wire meshes (3 tiers) -- single ArrayMesh per tier, added to a Node3D root
-var _wire_root: Node3D
-var _wire_mat_hv: StandardMaterial3D
-var _wire_mat_sec: StandardMaterial3D
-var _wire_mat_tel: StandardMaterial3D
-
-# Downed-line registry
-var _downed: Array = []      # Array of DownedLine
-var _next_line_id: int = 1
-
-# Sparks/arc FX pool
-var _light_pool: Array = []  # Array[OmniLight3D]
-var _active_arcs: int = 0
-
-# Mute/locked state so a test can freeze the process loop cleanly
+var _headless_mode: bool = false
 var _tick_enabled: bool = true
 
-# Radiant dwell accumulators keyed by span id
-var _radiant_dwell: Dictionary = {}
+# Poles, one entry each
+var _pole_pos := PackedVector3Array()
+var _pole_yaw := PackedFloat32Array()
+var _pole_axis := PackedVector2Array()       # unit street direction in (x, z)
+var _pole_road := PackedFloat32Array()       # +1 / -1: the side of the crossarm axis the roadway is on
+var _pole_bad := PackedByteArray()           # inside a building or on the Station 9 apron: carries no wire
+var _pole_corner := PackedByteArray()        # feeders leave it in two directions
+var _pole_grid: Dictionary = {}
 
-# Heuristic: are we in a headless/test context (skips embedded scene-tree FX children)
-var _headless_mode: bool = false
+# Buildings near the poles, one entry each
+var _b_mid := PackedVector2Array()
+var _b_half := PackedVector2Array()
+var _b_cs := PackedVector2Array()            # cos, sin of the yaw
+var _b_base := PackedFloat32Array()
+var _b_eave := PackedFloat32Array()
+var _b_top := PackedFloat32Array()           # highest wall or roof height on record
+var _b_peak := PackedFloat32Array()          # ridge, or its upper bound where the record has none
+var _b_stamp := PackedInt32Array()
+var _b_mark: int = 0
+var _bldg_grid: Dictionary = {}
+
+var _lane_grid: Dictionary = {}              # Vector2i -> Array of street centreline pieces [a, b]
+
+var _wire_spans: Array[WireSpan] = []
+var _wire_cells: Dictionary = {}             # Vector2i -> PackedInt32Array of span ids
+var _chunks: Dictionary = {}                 # Vector2i -> WireChunk
+var _mast_xf: Array[Transform3D] = []
+var _spool_xf: Array[Transform3D] = []
+
+var _hw_root: Node3D
+var _wire_root: Node3D
+var _wire_mat: StandardMaterial3D
+var _wire_mat_hv: StandardMaterial3D
+var _legacy_hidden: Array[Node3D] = []
+
+var _tension: Dictionary = {}                # span id -> Tension
+var _sweeps: Array[Dictionary] = []          # last pose of each falling tree
+var _downed: Array[DownedLine] = []
+var _next_line_id: int = 1
+var _active_arcs: int = 0
+var _fx: Array[Dictionary] = []              # {"node", "left"}
+var _radiant_dwell: Dictionary = {}
+var _player: PlayerController = null
+var _hazard_t: float = 0.0
+var _warn_t: float = 0.0
+
+var _voices: Array[AudioStreamPlayer3D] = []
+var _voice_i: int = 0
+var _wavs: Dictionary = {}
+var _bake_task: int = -1
+
+
+## One bundle of parallel conductors between two attachments.
+class WireSpan:
+    extends RefCounted
+    var id: int
+    var p0: Vector3                  # centre of the bundle at pole_a
+    var p1: Vector3                  # at pole_b, or on the wall
+    var sag: float
+    var tier: int
+    var is_primary: bool
+    var is_drop: bool
+    var pole_a: int
+    var pole_b: int = -1             # -1 for a service drop
+    var bldg: int = -1
+    var square: bool = false         # crosses the roadway at 90 degrees
+    var intact: bool = true
+    var downed_id: int = 0
+    var cond := PackedVector3Array() # start, end of each conductor
+    var spool: int = -1              # first of its insulators in _spool_xf
+    var mesh_ref: WireChunk
+    var vert_start: int = 0
+    var vert_count: int = 0
+
+    func at(t: float) -> Vector3:
+        return p0.lerp(p1, t) - Vector3(0.0, 4.0 * sag * t * (1.0 - t), 0.0)
+
+
+class WireChunk:
+    extends RefCounted
+    var origin: Vector3
+    var verts := PackedVector3Array()    # as built
+    var live := PackedVector3Array()     # as drawn: a span that is down is folded into one point
+    var norms := PackedVector3Array()
+    var cols := PackedColorArray()
+    var idx := PackedInt32Array()
+    var node: MeshInstance3D
+
+    func commit() -> void:
+        var am := node.mesh as ArrayMesh
+        am.clear_surfaces()
+        var arr: Array = []
+        arr.resize(Mesh.ARRAY_MAX)
+        arr[Mesh.ARRAY_VERTEX] = live
+        arr[Mesh.ARRAY_NORMAL] = norms
+        arr[Mesh.ARRAY_COLOR] = cols
+        arr[Mesh.ARRAY_INDEX] = idx
+        am.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arr)
+
+
+## A wire being dragged down by a tree.
+class Tension:
+    extends RefCounted
+    var span: WireSpan
+    var wire_t: float                # where on the wire the tree caught it
+    var trunk_t: float               # and where on the trunk
+    var offset: Vector3
+    var rest: Vector3                # the caught point before it was touched
+    var tree_base: Vector3
+    var point: Vector3
+    var pull: float = 0.0
+    var stretch: float = 0.0
+    var idle: float = 0.0
+    var node: MeshInstance3D
 
 
 class DownedLine:
+    extends RefCounted
     var id: int
-    var pos: Vector3           # ground landing point (wire coiled end)
-    var pole_pos: Vector3      # originating pole
-    var span_idx: int          # -1 if drop
+    var pos: Vector3                 # where the end lies on the ground
+    var pole_pos: Vector3            # foot of the pole, or of the wall, it hangs from
+    var anchor: Vector3
+    var span_idx: int = -1
+    var partner: int = 0             # the other end of the same break
     var cause: String
     var energized: bool
-    var arc_mode: int          # ArcMode
-    var arc_active: bool       # currently sparking this frame
-    var arc_timer: float       # time until next state change
-    var arc_count: int         # telemetry: total arc bursts since snap
+    var is_primary: bool
+    var lethal_r: float
+    var arc_mode: int
+    var arc_active: bool = false
+    var arc_timer: float = INF
+    var arc_count: int = 0
     var mesh_node: MeshInstance3D
-    var light: OmniLight3D     # assigned only during an active burst
-    var arc_fx_root: Node3D    # HDR electric blue-white plasma bolt + molten copper spark shower
-    var created_at_ms: int
+    var light: OmniLight3D
+    var arc_fx_root: Node3D
+    var scorch: MeshInstance3D
+    var glow: MeshInstance3D
+    var heat: float = 0.0
+    var sizzle: AudioStreamPlayer3D
+    # Rope
+    var pts := PackedVector3Array()
+    var prev := PackedVector3Array()
+    var floor_y := PackedFloat32Array()
+    var seg: float = 0.0
+    var age: float = 0.0
+    var still: bool = false
+    var whip: Vector3
+    var spread: Vector3              # half the distance between the outer conductors at the anchor
+    var wires: int = 1
 
 
 # ============================================================================
@@ -161,32 +296,44 @@ func setup(wd: WorldData, wx: WeatherLightingController = null, instances_data: 
     _wx = wx
     _headless_mode = DisplayServer.get_name() == "headless"
     _rng.seed = 0x9CE4F23A
+    for k: String in ["feeders_built", "feeders_rejected_pierce", "feeders_rejected_oblique", "drops_built", "drops_rejected_pierce",
+            "drops_rejected_oblique", "wires_snagged", "wires_ripped", "active_downed_wires"]:
+        stats[k] = 0
 
     var inst: Dictionary = instances_data
     if inst.is_empty() or not inst.has("power_poles"):
         inst = _load_instances()
     _index_poles(inst)
+    _index_buildings(inst)
+    _index_lanes()
+    _find_road_sides()
     _build_materials()
-    _build_hardware()
-    _build_wire_spans()
-    _build_house_drops(inst)
+    _wire_root = Node3D.new()
+    _wire_root.name = "UtilityWires"
+    add_child(_wire_root)
+    _hw_root = Node3D.new()
+    _hw_root.name = "UtilityHardware"
+    add_child(_hw_root)
+    var buck_arms: Dictionary = {}
+    _build_feeders(buck_arms)
+    _build_service_drops()
+    for key: Vector2i in _chunks:
+        _install_chunk(key, _chunks[key])
+    _build_hardware(buck_arms)
+    _build_audio()
+    if hide_legacy_wires:
+        _hide_legacy_wires()
 
-    var ms: int = Time.get_ticks_msec() - t0_ms
-    stats = {
-        "poles": _poles.size(),
-        "transformers": _mm_transformers.multimesh.instance_count if _mm_transformers and _mm_transformers.multimesh else 0,
-        "crossarms": _mm_crossarms.multimesh.instance_count if _mm_crossarms and _mm_crossarms.multimesh else 0,
-        "splices": _mm_splices.multimesh.instance_count if _mm_splices and _mm_splices.multimesh else 0,
-        "weatherheads": _mm_weatherheads.multimesh.instance_count if _mm_weatherheads and _mm_weatherheads.multimesh else 0,
-        "hv_spans": _count_spans(0),
-        "secondary_spans": _count_spans(1),
-        "telecom_spans": _count_spans(2),
-        "house_drops": _drops.size(),
-        "setup_ms": ms,
-    }
-    print("  PortlandUtilityGridAndDownedLines: %d poles | %d transformers | %d crossarms | %d telecom splices | %d weatherheads | HV %d | SEC %d | TEL %d spans | %d drops | %d ms" % [
-        _poles.size(), stats["transformers"], stats["crossarms"], stats["splices"], stats["weatherheads"],
-        stats["hv_spans"], stats["secondary_spans"], stats["telecom_spans"], _drops.size(), ms])
+    stats["poles"] = _pole_pos.size()
+    stats["hv_spans"] = _count_spans(Tier.PRIMARY)
+    stats["secondary_spans"] = _count_spans(Tier.SECONDARY)
+    stats["telecom_spans"] = _count_spans(Tier.TELECOM)
+    stats["house_drops"] = stats["drops_built"]
+    stats["setup_ms"] = Time.get_ticks_msec() - t0_ms
+    print("  PortlandUtilityGridAndDownedLines: %d poles | %d feeder spans (%d square crossings; %d rejected at buildings, %d oblique) | %d service drops (%d rejected at buildings, %d oblique) | %d transformers | %d crossarms | %d weatherheads | %d legacy wire meshes hidden | %d ms" % [
+        stats["poles"], stats["feeders_built"], stats["square_crossings"], stats["feeders_rejected_pierce"], stats["feeders_rejected_oblique"],
+        stats["drops_built"], stats["drops_rejected_pierce"], stats["drops_rejected_oblique"], stats["transformers"], stats["crossarms"],
+        stats["weatherheads"], _legacy_hidden.size(), stats["setup_ms"]])
 
 
 func _load_instances() -> Dictionary:
@@ -201,83 +348,592 @@ func _load_instances() -> Dictionary:
     return parsed
 
 
+static func _cell(x: float, z: float, size: float) -> Vector2i:
+    return Vector2i(floori(x / size), floori(z / size))
+
+
 func _index_poles(inst: Dictionary) -> void:
-    _poles.clear()
-    _pole_grid.clear()
     for p: Variant in inst.get("power_poles", []):
-        if typeof(p) != TYPE_ARRAY or p.size() < 3:
+        if typeof(p) != TYPE_ARRAY or (p as Array).size() < 3:
             continue
-        var gx: float = float(p[0])
-        var gy: float = float(p[1])
-        var gz: float = float(p[2])
-        var yaw: float = float(p[3]) if p.size() >= 4 else 0.0
-        var idx: int = _poles.size()
-        _poles.append([gx, gy, gz, yaw])
-        var key := Vector2i(int(floor(gx / POLE_CELL_M)), int(floor(gz / POLE_CELL_M)))
+        var at := Vector3(float(p[0]), float(p[1]), float(p[2]))
+        var yaw: float = float(p[3]) if (p as Array).size() >= 4 else 0.0
+        var key := _cell(at.x, at.z, POLE_CELL_M)
         if not _pole_grid.has(key):
-            _pole_grid[key] = PackedInt32Array()
-        var arr: PackedInt32Array = _pole_grid[key]
-        arr.append(idx)
-        _pole_grid[key] = arr
+            _pole_grid[key] = []
+        (_pole_grid[key] as Array).append(_pole_pos.size())
+        _pole_pos.append(at)
+        _pole_yaw.append(yaw)
+        _pole_axis.append(Vector2(-sin(yaw), -cos(yaw)))
+    _pole_road.resize(_pole_pos.size())
+    _pole_bad.resize(_pole_pos.size())
+    _pole_corner.resize(_pole_pos.size())
+
+
+func _poles_near(x: float, z: float, r: float) -> Array[int]:
+    var out: Array[int] = []
+    var a := _cell(x - r, z - r, POLE_CELL_M)
+    var b := _cell(x + r, z + r, POLE_CELL_M)
+    for gx in range(a.x, b.x + 1):
+        for gz in range(a.y, b.y + 1):
+            out.append_array(_pole_grid.get(Vector2i(gx, gz), []))
+    return out
+
+
+## building_obbs: [x, z, length, width, yaw, ground - 0.5, eave + part of the roof]. walkin_colliders: [..., ground, eave, ridge].
+## Lengths are full, not half, and the local axes are u = (cos, -sin), v = (sin, cos) in (x, z), as in CollisionStreamer.
+func _index_buildings(inst: Dictionary) -> void:
+    var lo := Vector2(INF, INF)
+    var hi := Vector2(-INF, -INF)
+    for p in _pole_pos:
+        lo = lo.min(Vector2(p.x, p.z))
+        hi = hi.max(Vector2(p.x, p.z))
+    lo -= Vector2.ONE * 60.0
+    hi += Vector2.ONE * 60.0
+    for key: String in ["building_obbs", "walkin_colliders"]:
+        var walkin := key == "walkin_colliders"
+        for b: Variant in inst.get(key, []):
+            if typeof(b) != TYPE_ARRAY or (b as Array).size() < (8 if walkin else 7):
+                continue
+            var mid := Vector2(float(b[0]), float(b[1]))
+            var half := Vector2(float(b[2]), float(b[3])) * 0.5
+            var reach := half.length()
+            if mid.x + reach < lo.x or mid.y + reach < lo.y or mid.x - reach > hi.x or mid.y - reach > hi.y:
+                continue
+            var c := cos(float(b[4]))
+            var s := sin(float(b[4]))
+            var id := _b_mid.size()
+            _b_mid.append(mid)
+            _b_half.append(half)
+            _b_cs.append(Vector2(c, s))
+            if walkin:
+                _b_base.append(float(b[5]))
+                _b_eave.append(float(b[6]))
+                _b_top.append(float(b[7]))
+                _b_peak.append(float(b[7]))
+            else:
+                # The world builder stores eave + 0.6 for flat roofs and eave + 0.45 x rise (1.35-3.6 m) for pitched ones
+                _b_base.append(float(b[5]) + 0.5)
+                _b_eave.append(float(b[6]) - 1.0)
+                _b_top.append(float(b[6]))
+                _b_peak.append(float(b[6]) + 2.0)
+            var ex := absf(half.x * c) + absf(half.y * s)
+            var ez := absf(half.x * s) + absf(half.y * c)
+            var g0 := _cell(mid.x - ex, mid.y - ez, BLDG_CELL_M)
+            var g1 := _cell(mid.x + ex, mid.y + ez, BLDG_CELL_M)
+            for gx in range(g0.x, g1.x + 1):
+                for gz in range(g0.y, g1.y + 1):
+                    var k := Vector2i(gx, gz)
+                    if not _bldg_grid.has(k):
+                        _bldg_grid[k] = []
+                    (_bldg_grid[k] as Array).append(id)
+    _b_stamp.resize(_b_mid.size())
+
+
+func _bldgs_near_segment(a: Vector2, b: Vector2, grow: float) -> Array[int]:
+    var out: Array[int] = []
+    _b_mark += 1
+    var g0 := _cell(minf(a.x, b.x) - grow, minf(a.y, b.y) - grow, BLDG_CELL_M)
+    var g1 := _cell(maxf(a.x, b.x) + grow, maxf(a.y, b.y) + grow, BLDG_CELL_M)
+    for gx in range(g0.x, g1.x + 1):
+        for gz in range(g0.y, g1.y + 1):
+            for id: int in _bldg_grid.get(Vector2i(gx, gz), []):
+                if _b_stamp[id] != _b_mark:
+                    _b_stamp[id] = _b_mark
+                    out.append(id)
+    return out
+
+
+func _to_local_2d(id: int, p: Vector2) -> Vector2:
+    var d := p - _b_mid[id]
+    var cs := _b_cs[id]
+    return Vector2(d.x * cs.x - d.y * cs.y, d.x * cs.y + d.y * cs.x)
+
+
+func _to_world_2d(id: int, l: Vector2) -> Vector2:
+    var cs := _b_cs[id]
+    return _b_mid[id] + Vector2(l.x * cs.x + l.y * cs.y, -l.x * cs.y + l.y * cs.x)
+
+
+## The part of a -> b inside the building's footprint grown by `grow`, as (t0, t1). t0 > t1 when it misses.
+func _clip(id: int, a: Vector2, b: Vector2, grow: float) -> Vector2:
+    var p := _to_local_2d(id, a)
+    var d := _to_local_2d(id, b) - p
+    var h := _b_half[id] + Vector2(grow, grow)
+    var t0 := 0.0
+    var t1 := 1.0
+    if absf(d.x) < 1e-6:
+        if absf(p.x) >= h.x:
+            return Vector2(1.0, 0.0)
+    else:
+        var u := (-h.x - p.x) / d.x
+        var v := (h.x - p.x) / d.x
+        t0 = maxf(t0, minf(u, v))
+        t1 = minf(t1, maxf(u, v))
+    if absf(d.y) < 1e-6:
+        if absf(p.y) >= h.y:
+            return Vector2(1.0, 0.0)
+    else:
+        var u := (-h.y - p.y) / d.y
+        var v := (h.y - p.y) / d.y
+        t0 = maxf(t0, minf(u, v))
+        t1 = minf(t1, maxf(u, v))
+    return Vector2(t0, t1)
+
+
+## Centrelines of the through streets.
+func _index_lanes() -> void:
+    if _wd == null:
+        return
+    for lane: Dictionary in _wd.traffic_lanes:
+        var pts: Array = lane.get("pts", [])
+        for i in range(pts.size() - 1):
+            _add_lane(Vector2(float(pts[i][0]), float(pts[i][1])), Vector2(float(pts[i + 1][0]), float(pts[i + 1][1])))
+
+
+## The pole builder sets every pole on the left curb of its street, except the Chavez run at the head of the list, which is on the
+## right. That gives the roadway's side, and so the centreline of every street that has poles, including the many that
+## traffic_lanes leaves out.
+func _find_road_sides() -> void:
+    var chavez := 0
+    while chavez + 1 < _pole_pos.size() and _pole_pos[chavez].distance_to(_pole_pos[chavez + 1]) < 110.0 \
+            and absf(_pole_yaw[chavez + 1]) < 0.4:
+        chavez += 1
+    for i in range(_pole_pos.size()):
+        var at := Vector2(_pole_pos[i].x, _pole_pos[i].z)
+        var axis := _pole_axis[i]
+        _pole_road[i] = -1.0 if i <= chavez else 1.0
+        var centre := at + Vector2(-axis.y, axis.x) * _pole_road[i] * (POLE_TO_CENTRE_M if i > chavez else 8.15)
+        _add_lane(centre - axis * LANE_HALF_M, centre + axis * LANE_HALF_M)
+        if STATION9_CLEAR.has_point(at):
+            _pole_bad[i] = 1
+            continue
+        for id in _bldgs_near_segment(at, at, 0.1):
+            if _clip(id, at, at, 0.05).x <= 0.0:
+                _pole_bad[i] = 1
+
+
+func _add_lane(a: Vector2, b: Vector2) -> void:
+    var g0 := _cell(minf(a.x, b.x), minf(a.y, b.y), LANE_CELL_M)
+    var g1 := _cell(maxf(a.x, b.x), maxf(a.y, b.y), LANE_CELL_M)
+    for gx in range(g0.x, g1.x + 1):
+        for gz in range(g0.y, g1.y + 1):
+            var k := Vector2i(gx, gz)
+            if not _lane_grid.has(k):
+                _lane_grid[k] = []
+            (_lane_grid[k] as Array).append([a, b])
 
 
 func _build_materials() -> void:
+    _wire_mat = StandardMaterial3D.new()
+    _wire_mat.vertex_color_use_as_albedo = true
+    _wire_mat.vertex_color_is_srgb = true
+    _wire_mat.roughness = 0.68
+    _wire_mat.metallic = 0.10
     _wire_mat_hv = StandardMaterial3D.new()
     _wire_mat_hv.albedo_color = Color(0.050, 0.055, 0.060)
     _wire_mat_hv.roughness = 0.62
     _wire_mat_hv.metallic = 0.18
-    _wire_mat_hv.shading_mode = BaseMaterial3D.SHADING_MODE_PER_PIXEL
-    _wire_mat_hv.texture_filter = BaseMaterial3D.TEXTURE_FILTER_LINEAR
-
-    _wire_mat_sec = StandardMaterial3D.new()
-    _wire_mat_sec.albedo_color = Color(0.085, 0.090, 0.095)
-    _wire_mat_sec.roughness = 0.70
-    _wire_mat_sec.metallic = 0.08
-
-    _wire_mat_tel = StandardMaterial3D.new()
-    _wire_mat_tel.albedo_color = Color(0.040, 0.042, 0.045)
-    _wire_mat_tel.roughness = 0.86
-    _wire_mat_tel.metallic = 0.02
 
 
 # ---------------------------------------------------------------------------
-# HARDWARE MULTIMESH BUILD
+# FEEDERS
 # ---------------------------------------------------------------------------
 
-func _build_hardware() -> void:
-    var kit_root: Node3D = _load_hardware_kit()
-    var tf_mesh: Mesh = _find_mesh(kit_root, "PGE_Transformer_Can")
-    var xa_mesh: Mesh = _find_mesh(kit_root, "PGE_Crossarm_Insulators")
-    var sp_mesh: Mesh = _find_mesh(kit_root, "Telecom_Splice_Enclosure")
-    var wh_mesh: Mesh = _find_mesh(kit_root, "House_Weatherhead_Mast")
+## Angle between two directions as undirected lines, 0..90 degrees.
+static func _line_angle(a: Vector2, b: Vector2) -> float:
+    return rad_to_deg(acos(clampf(absf(a.normalized().dot(b.normalized())), 0.0, 1.0)))
 
-    var tf_xforms: Array[Transform3D] = []
-    var xa_xforms: Array[Transform3D] = []
-    var sp_xforms: Array[Transform3D] = []
 
-    for i in range(_poles.size()):
-        var p: Array = _poles[i]
-        var base_y: float = float(p[1])
-        var yaw: float = float(p[3])
-        var origin_pole := Vector3(float(p[0]), base_y, float(p[2]))
-        if STATION9_CLEAR.has_point(Vector2(origin_pole.x, origin_pole.z)):
+static func _crosses_rect(a: Vector2, b: Vector2, r: Rect2) -> bool:
+    if r.has_point(a) or r.has_point(b):
+        return true
+    var c: Array[Vector2] = [r.position, Vector2(r.end.x, r.position.y), r.end, Vector2(r.position.x, r.end.y)]
+    for k in range(4):
+        if Geometry2D.segment_intersects_segment(a, b, c[k], c[(k + 1) % 4]) != null:
+            return true
+    return false
+
+
+func _build_feeders(buck_arms: Dictionary) -> void:
+    var done: Dictionary = {}
+    var crossings := 0
+    for i in range(_pole_pos.size()):
+        if _pole_bad[i]:
             continue
-        # Transformers on roughly every 3rd-4th pole
-        if i % TRANSFORMER_EVERY == 0:
-            var tx := Transform3D(Basis.from_euler(Vector3(0.0, yaw, 0.0)), origin_pole + Vector3(0.0, POLE_TRANSFORMER_Y, 0.0))
-            tf_xforms.append(tx)
-        # Crossarms on every pole (HV primary)
-        var cax := Transform3D(Basis.from_euler(Vector3(0.0, yaw, 0.0)), origin_pole + Vector3(0.0, POLE_CROSSARM_Y, 0.0))
-        xa_xforms.append(cax)
-        # Telecom splice enclosures on ~every 5th pole (communications nodes)
-        if i % 5 == 0:
-            var spx := Transform3D(Basis.from_euler(Vector3(0.0, yaw, 0.0)), origin_pole + Vector3(0.0, POLE_TELECOM_Y, 0.0))
-            sp_xforms.append(spx)
+        var a := Vector2(_pole_pos[i].x, _pole_pos[i].z)
+        var axis := _pole_axis[i]
+        var arm := Vector2(-axis.y, axis.x) * _pole_road[i]
+        # The next pole up the street, the next one down it, and the one straight across
+        var best: Array[int] = [-1, -1, -1]
+        var best_d: Array[float] = [INF, INF, INF]
+        for j in _poles_near(a.x, a.y, SPAN_MAX_M):
+            if j == i or _pole_bad[j]:
+                continue
+            var d := Vector2(_pole_pos[j].x, _pole_pos[j].z) - a
+            var span := d.length()
+            if span < CROSS_MIN_M or span > SPAN_MAX_M:
+                continue
+            var ang_i := _line_angle(d, axis)
+            var ang_j := _line_angle(d, _pole_axis[j])
+            var slot := -1
+            if span >= SPAN_MIN_M and ang_i <= ALIGNED_MAX_DEG and absf(d.cross(axis)) <= SPAN_LATERAL_M:
+                if ang_j > ALIGNED_MAX_DEG and ang_j < SQUARE_MIN_DEG:
+                    stats["feeders_rejected_oblique"] += 1
+                    continue
+                slot = 0 if d.dot(axis) > 0.0 else 1
+            elif span <= CROSS_MAX_M and ang_i >= SQUARE_MIN_DEG and ang_j >= SQUARE_MIN_DEG and d.dot(arm) > 0.0:
+                var back := _pole_axis[j]
+                if (-d).dot(Vector2(-back.y, back.x) * _pole_road[j]) > 0.0:
+                    slot = 2
+            if slot >= 0 and span < best_d[slot]:
+                best_d[slot] = span
+                best[slot] = j
+        for slot in range(3):
+            var j := best[slot]
+            if j < 0:
+                continue
+            var key := Vector2i(mini(i, j), maxi(i, j))
+            if done.has(key):
+                continue
+            done[key] = true
+            if _crosses_rect(a, Vector2(_pole_pos[j].x, _pole_pos[j].z), STATION9_CLEAR):
+                continue
+            var bundle := _string_feeder(i, j)
+            if not _feeder_clears_buildings(bundle):
+                stats["feeders_rejected_pierce"] += 1
+                continue
+            for s in bundle:
+                s.square = slot == 2
+                _add_span(s)
+            crossings += 1 if slot == 2 else 0
+            stats["feeders_built"] += 1
+            for end: int in [i, j]:
+                if not _on_main_arm(end, i, j):
+                    buck_arms[end] = true
+    stats["square_crossings"] = crossings
+    for end: int in buck_arms:
+        _pole_corner[end] = 1
 
-    _mm_transformers = _make_mm("Transformers", tf_mesh, tf_xforms)
-    _mm_crossarms = _make_mm("Crossarms", xa_mesh, xa_xforms)
-    _mm_splices = _make_mm("TelecomSplices", sp_mesh, sp_xforms)
-    _mm_weatherheads = _make_mm("Weatherheads", wh_mesh, [])  # populated in _build_house_drops
+
+## Whether the span i-j runs along the street pole `at` belongs to, so that its crossarm carries it.
+func _on_main_arm(at: int, i: int, j: int) -> bool:
+    var d := _pole_pos[j] - _pole_pos[i]
+    return _line_angle(Vector2(d.x, d.z), _pole_axis[at]) < 45.0
+
+
+## The three tiers of a span, each conductor tied to an insulator of the poles at both ends.
+func _string_feeder(i: int, j: int) -> Array[WireSpan]:
+    var d := _pole_pos[j] - _pole_pos[i]
+    var side := Vector3(-d.z, 0.0, d.x).normalized()
+    var ends: Array[int] = [i, j]
+    var arms: Array[Vector3] = []
+    var fore: Array[Vector3] = []
+    var main: Array[bool] = []
+    for e in ends:
+        var ax := Vector3(_pole_axis[e].x, 0.0, _pole_axis[e].y)
+        var on_main := _on_main_arm(e, i, j)
+        var arm := Vector3(-ax.z, 0.0, ax.x) if on_main else ax
+        arms.append(arm if arm.dot(side) >= 0.0 else -arm)
+        fore.append(ax * 0.13 if on_main else Vector3.ZERO)
+        main.append(on_main)
+    var out: Array[WireSpan] = []
+    for tier: int in [Tier.PRIMARY, Tier.SECONDARY, Tier.TELECOM]:
+        var s := WireSpan.new()
+        s.tier = tier
+        s.is_primary = tier == Tier.PRIMARY
+        s.pole_a = i
+        s.pole_b = j
+        match tier:
+            Tier.PRIMARY:
+                s.sag = SPAN_SAG_HV
+                for dx in HV_PHASE_DX:
+                    for e in range(2):
+                        var y := (POLE_CROSSARM_Y if main[e] else POLE_BUCKARM_Y) + INSULATOR_TOP_M
+                        s.cond.append(_pole_pos[ends[e]] + Vector3(0.0, y, 0.0) + arms[e] * dx)
+            Tier.SECONDARY:
+                s.sag = SPAN_SAG_SECONDARY
+                for k in range(2):
+                    for e in range(2):
+                        if main[e]:
+                            s.cond.append(_pole_pos[ends[e]] + Vector3(0.0, POLE_SECONDARY_Y, 0.0) + arms[e] * SEC_PHASE_DX[k] + fore[e])
+                        else:
+                            s.cond.append(_pole_pos[ends[e]] + Vector3(0.0, POLE_SECONDARY_BUCK_Y, 0.0) + arms[e] * SEC_BUCK_DX[k])
+            Tier.TELECOM:
+                s.sag = SPAN_SAG_TELECOM
+                for y: float in [POLE_TELECOM_Y, POLE_FIBER_Y]:
+                    for e in range(2):
+                        s.cond.append(_pole_pos[ends[e]] + Vector3(0.0, y, 0.0))
+        var n := s.cond.size() / 2
+        for k in range(n):
+            s.p0 += s.cond[k * 2] / n
+            s.p1 += s.cond[k * 2 + 1] / n
+        out.append(s)
+    return out
+
+
+func _feeder_clears_buildings(bundle: Array[WireSpan]) -> bool:
+    var a := Vector2(bundle[0].p0.x, bundle[0].p0.z)
+    var b := Vector2(bundle[0].p1.x, bundle[0].p1.z)
+    for id in _bldgs_near_segment(a, b, 1.2):
+        var near := _clip(id, a, b, 1.2)
+        if near.x > near.y:
+            continue
+        for s in bundle:
+            for k in range(0, s.cond.size(), 2):
+                var p := s.cond[k]
+                var q := s.cond[k + 1]
+                var hit := _clip(id, Vector2(p.x, p.z), Vector2(q.x, q.z), 0.05)
+                if hit.x <= hit.y and _lowest(p, q, s.sag, hit.x, hit.y) < _b_peak[id] + ROOF_CLEAR_M:
+                    return false
+    return true
+
+
+## Lowest point of a sagging conductor between t0 and t1.
+static func _lowest(p: Vector3, q: Vector3, sag: float, t0: float, t1: float) -> float:
+    var t := clampf(0.5 - (q.y - p.y) / maxf(8.0 * sag, 1e-4), t0, t1)
+    return lerpf(p.y, q.y, t) - 4.0 * sag * t * (1.0 - t)
+
+
+func _add_span(s: WireSpan) -> void:
+    s.id = _wire_spans.size()
+    _wire_spans.append(s)
+    var mid := (s.p0 + s.p1) * 0.5
+    var key := _cell(mid.x, mid.z, WIRE_CHUNK_M)
+    if not _chunks.has(key):
+        var fresh := WireChunk.new()
+        fresh.origin = Vector3((key.x + 0.5) * WIRE_CHUNK_M, mid.y, (key.y + 0.5) * WIRE_CHUNK_M)
+        _chunks[key] = fresh
+    var chunk: WireChunk = _chunks[key]
+    s.mesh_ref = chunk
+    s.vert_start = chunk.verts.size()
+    var radius: float = [0.018, 0.020, 0.023, 0.017][s.tier]
+    var tint: Color = [Color(0.19, 0.20, 0.21), Color(0.25, 0.26, 0.27), Color(0.17, 0.175, 0.18), Color(0.20, 0.205, 0.21)][s.tier]
+    for k in range(0, s.cond.size(), 2):
+        _emit_catenary(chunk, s.cond[k], s.cond[k + 1], s.sag, radius, tint)
+    s.vert_count = chunk.verts.size() - s.vert_start
+    var steps := maxi(1, ceili(s.p0.distance_to(s.p1) / 4.0))
+    var last := Vector2i(2147483647, 0)
+    for k in range(steps + 1):
+        var p := s.p0.lerp(s.p1, float(k) / steps)
+        var c := _cell(p.x, p.z, WIRE_CELL_M)
+        if c == last:
+            continue
+        last = c
+        if not _wire_cells.has(c):
+            _wire_cells[c] = PackedInt32Array()
+        var ids: PackedInt32Array = _wire_cells[c]
+        ids.append(s.id)
+        _wire_cells[c] = ids
+
+
+## Five straight pieces of a three-sided tube.
+static func _emit_catenary(chunk: WireChunk, p0: Vector3, p1: Vector3, sag: float, radius: float, tint: Color) -> void:
+    var side := Vector3(p0.z - p1.z, 0.0, p1.x - p0.x).normalized()
+    var r1 := side * 0.866 - Vector3.UP * 0.5
+    var r2 := side * -0.866 - Vector3.UP * 0.5
+    var v := chunk.verts.size()
+    for i in range(6):
+        var t := i * 0.2
+        var c := p0.lerp(p1, t) - Vector3(0.0, 4.0 * sag * t * (1.0 - t), 0.0) - chunk.origin
+        chunk.verts.append_array([c + Vector3.UP * radius, c + r1 * radius, c + r2 * radius])
+        chunk.norms.append_array([Vector3.UP, r1, r2])
+        chunk.cols.append_array([tint, tint, tint])
+    for i in range(5):
+        chunk.idx.append_array([v, v + 3, v + 4, v, v + 4, v + 1, v + 1, v + 4, v + 5, v + 1, v + 5, v + 2, v + 2, v + 5, v + 3, v + 2, v + 3, v])
+        v += 3
+
+
+func _install_chunk(key: Vector2i, chunk: WireChunk) -> void:
+    chunk.live = chunk.verts.duplicate()
+    chunk.node = MeshInstance3D.new()
+    chunk.node.name = "Wires_%d_%d" % [key.x, key.y]
+    chunk.node.mesh = ArrayMesh.new()
+    chunk.node.material_override = _wire_mat
+    chunk.node.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+    chunk.node.visibility_range_end = WIRE_CULL_M
+    chunk.node.visibility_range_end_margin = 20.0
+    chunk.node.position = chunk.origin
+    chunk.commit()
+    _wire_root.add_child(chunk.node)
+
+
+func _show_span(s: WireSpan, shown: bool) -> void:
+    var chunk := s.mesh_ref
+    for v in range(s.vert_start, s.vert_start + s.vert_count):
+        chunk.live[v] = chunk.verts[v if shown else s.vert_start]
+    chunk.commit()
+
+
+func _count_spans(tier: int) -> int:
+    var n := 0
+    for s in _wire_spans:
+        n += 1 if s.tier == tier else 0
+    return n
+
+
+# ---------------------------------------------------------------------------
+# SERVICE DROPS
+# ---------------------------------------------------------------------------
+
+func _build_service_drops() -> void:
+    for id in range(_b_mid.size()):
+        var half := _b_half[id]
+        if half.x * half.y * 4.0 < DROP_MIN_AREA_M2 or minf(half.x, half.y) < 1.0 or _b_top[id] - _b_base[id] < DROP_MIN_H_M + 0.1:
+            continue
+        var mid := _b_mid[id]
+        var near: Array = []
+        for p in _poles_near(mid.x, mid.y, DROP_MAX_M + half.length()):
+            if _pole_bad[p]:
+                continue
+            var l := _to_local_2d(id, Vector2(_pole_pos[p].x, _pole_pos[p].z)).abs() - half
+            var gap := l.max(Vector2.ZERO).length()
+            if gap >= DROP_MIN_M and gap <= DROP_MAX_M:
+                near.append([gap, p])
+        if near.is_empty():
+            continue
+        near.sort_custom(func(x: Array, y: Array) -> bool: return x[0] < y[0])
+        var why := ""
+        for e: Array in near:
+            why = _try_drop(id, e[1])
+            if why.is_empty():
+                break
+        if why.is_empty():
+            stats["drops_built"] += 1
+        elif why == "pierce":
+            stats["drops_rejected_pierce"] += 1
+        elif why == "oblique":
+            stats["drops_rejected_oblique"] += 1
+
+
+## Hangs the drop from pole `p` to building `id`. Returns "" or what was in the way.
+func _try_drop(id: int, p: int) -> String:
+    var pole := _pole_pos[p]
+    var at := Vector2(pole.x, pole.z)
+    var half := _b_half[id]
+    var l := _to_local_2d(id, at)
+    var out := l.abs() - half
+    # The wall nearest the pole; from off a corner, the one it faces less squarely is second choice
+    var why := "far"
+    for on_u: bool in ([true, false] if out.x >= out.y else [false, true]):
+        if (out.x if on_u else out.y) <= 0.05:
+            continue
+        var hu := maxf(half.x - WALL_EDGE_M, 0.0)
+        var hv := maxf(half.y - WALL_EDGE_M, 0.0)
+        var foot := Vector2(signf(l.x) * half.x, clampf(l.y, -hv, hv)) if on_u else Vector2(clampf(l.x, -hu, hu), signf(l.y) * half.y)
+        var wall := _to_world_2d(id, foot)
+        var n := (_to_world_2d(id, foot + (Vector2(signf(l.x), 0.0) if on_u else Vector2(0.0, signf(l.y)))) - wall).normalized()
+        var end := wall + n * WALL_GAP_M
+        if at.distance_to(end) > DROP_MAX_M or absf((end - at).dot(_pole_axis[p])) > DROP_ALONG_MAX_M or _crosses_rect(at, end, STATION9_CLEAR):
+            continue
+        if _slants_over_street(p, at, end):
+            why = "oblique"
+            continue
+        var base := maxf(_b_base[id], _ground_y(end.x, end.y))
+        var y := clampf(_b_eave[id] - 0.35, base + DROP_MIN_H_M, base + DROP_MAX_H_M)
+        if y > _b_top[id] - 0.1 or y > pole.y + POLE_TELECOM_DROP_Y - 0.1:
+            why = "low"
+            continue
+        var toward := (end - at).normalized() * POLE_RADIUS_M
+        var x_dir := Vector3(n.y, 0.0, -n.x)
+        var p0 := pole + Vector3(toward.x, POLE_DROP_RACK_Y, toward.y)
+        var p1 := Vector3(end.x, y, end.y)
+        var q0 := pole + Vector3(toward.x, POLE_TELECOM_DROP_Y, toward.y)
+        var q1 := p1 + x_dir * 0.28
+        if not _drop_is_clear(id, at, end):
+            why = "pierce"
+            continue
+        var s := WireSpan.new()
+        s.tier = Tier.DROP
+        s.is_drop = true
+        s.pole_a = p
+        s.bldg = id
+        s.p0 = p0
+        s.p1 = p1
+        s.sag = clampf(at.distance_to(end) * 0.018, 0.10, 0.60)
+        s.cond.append_array([p0, p1])
+        s.spool = _spool_xf.size()
+        var facing := Basis(x_dir, Vector3.UP, Vector3(n.x, 0.0, n.y))
+        _mast_xf.append(Transform3D(facing, p1 - facing * Vector3(0.18, 1.22, WALL_GAP_M - 0.04)))
+        _spool_xf.append(Transform3D(facing, p1))
+        if _drop_is_clear(id, at, Vector2(q1.x, q1.z)) and not _slants_over_street(p, at, Vector2(q1.x, q1.z)):
+            s.cond.append_array([q0, q1])
+            _spool_xf.append(Transform3D(facing, q1))
+        _add_span(s)
+        return ""
+    return why
+
+
+## No other building under it, and none of its own.
+func _drop_is_clear(id: int, a: Vector2, b: Vector2) -> bool:
+    for other in _bldgs_near_segment(a, b, 0.1):
+        var hit := _clip(other, a, b, -0.01 if other == id else 0.03)
+        if hit.x <= hit.y:
+            return false
+    return true
+
+
+## True when a -> b leaves pole `p` over a roadway at anything but a right angle.
+func _slants_over_street(p: int, a: Vector2, b: Vector2) -> bool:
+    var d := b - a
+    var axis := _pole_axis[p]
+    var ang := _line_angle(d, axis)
+    var arm := Vector2(-axis.y, axis.x) * _pole_road[p]
+    if d.dot(arm) > DROP_ROAD_LATERAL_M and ang < DROP_SQUARE_MIN_DEG:
+        return true
+    # Streets without poles or traffic lanes are on no record here, so a long drop may not slant at all
+    if d.length() > DROP_SLANT_MAX_M and ang > ALIGNED_MAX_DEG and ang < DROP_SQUARE_MIN_DEG:
+        return true
+    # Another street meets this one at a corner pole
+    if _pole_corner[p] and absf(d.dot(axis)) > DROP_ROAD_LATERAL_M and ang > ALIGNED_MAX_DEG:
+        return true
+    var k0 := _cell(minf(a.x, b.x), minf(a.y, b.y), LANE_CELL_M)
+    var k1 := _cell(maxf(a.x, b.x), maxf(a.y, b.y), LANE_CELL_M)
+    for gx in range(k0.x, k1.x + 1):
+        for gz in range(k0.y, k1.y + 1):
+            for lane: Array in _lane_grid.get(Vector2i(gx, gz), []):
+                if Geometry2D.segment_intersects_segment(a, b, lane[0], lane[1]) != null \
+                        and _line_angle(d, (lane[1] as Vector2) - (lane[0] as Vector2)) < DROP_SQUARE_MIN_DEG:
+                    return true
+    return false
+
+
+# ---------------------------------------------------------------------------
+# HARDWARE
+# ---------------------------------------------------------------------------
+
+func _build_hardware(buck_arms: Dictionary) -> void:
+    var kit_root: Node3D = _load_hardware_kit()
+    var cans: Array[Transform3D] = []
+    var arms: Array[Transform3D] = []
+    var splices: Array[Transform3D] = []
+    for i in range(_pole_pos.size()):
+        var at := _pole_pos[i]
+        if STATION9_CLEAR.has_point(Vector2(at.x, at.z)):
+            continue
+        var turn := Basis(Vector3.UP, _pole_yaw[i])
+        arms.append(Transform3D(turn, at + Vector3.UP * POLE_CROSSARM_Y))
+        if i % TRANSFORMER_EVERY == 0:
+            cans.append(Transform3D(turn, at + Vector3.UP * POLE_TRANSFORMER_Y))
+        if i % 5 == 0:
+            splices.append(Transform3D(turn, at + Vector3.UP * POLE_TELECOM_Y))
+        if buck_arms.has(i):
+            arms.append(Transform3D(Basis(Vector3.UP, _pole_yaw[i] + PI * 0.5), at + Vector3.UP * POLE_BUCKARM_Y))
+            var ax := Vector3(_pole_axis[i].x, 0.0, _pole_axis[i].y)
+            for dx in SEC_BUCK_DX:
+                _spool_xf.append(Transform3D(turn, at + Vector3.UP * POLE_SECONDARY_BUCK_Y + ax * dx))
+    _add_hardware("Transformers", _find_mesh(kit_root, "PGE_Transformer_Can"), cans)
+    _add_hardware("Crossarms", _find_mesh(kit_root, "PGE_Crossarm_Insulators"), arms)
+    _add_hardware("TelecomSplices", _find_mesh(kit_root, "Telecom_Splice_Enclosure"), splices)
+    _add_hardware("Weatherheads", _find_mesh(kit_root, "House_Weatherhead_Mast"), _mast_xf)
+    _add_hardware("SpoolInsulators", _spool_mesh(), _spool_xf)
+    if kit_root != null:
+        kit_root.free()
+    stats["transformers"] = cans.size()
+    stats["crossarms"] = arms.size()
+    stats["splices"] = splices.size()
+    stats["weatherheads"] = _mast_xf.size()
+    stats["spool_insulators"] = _spool_xf.size()
 
 
 func _load_hardware_kit() -> Node3D:
@@ -303,412 +959,587 @@ func _find_mesh(root: Node3D, name_hint: String) -> Mesh:
     return null
 
 
-func _make_mm(node_name: String, mesh: Mesh, xforms: Array) -> MultiMeshInstance3D:
-    var mm := MultiMesh.new()
-    mm.transform_format = MultiMesh.TRANSFORM_3D
-    mm.mesh = mesh
-    mm.instance_count = xforms.size()
-    for i in range(xforms.size()):
-        mm.set_instance_transform(i, xforms[i])
-    var mmi := MultiMeshInstance3D.new()
-    mmi.name = node_name
-    mmi.multimesh = mm
-    mmi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-    mmi.extra_cull_margin = 2.0
-    mmi.visibility_range_end = HW_CULL_M
-    mmi.visibility_range_end_margin = 16.0
-    add_child(mmi)
-    return mmi
+## Porcelain spool on a galvanised bolt that reaches back (-Z) into the wall.
+func _spool_mesh() -> Mesh:
+    var am := ArrayMesh.new()
+    var body := CylinderMesh.new()
+    body.top_radius = 0.042
+    body.bottom_radius = 0.042
+    body.height = 0.085
+    body.radial_segments = 8
+    body.rings = 1
+    am.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, body.get_mesh_arrays())
+    var porcelain := StandardMaterial3D.new()
+    porcelain.albedo_color = Color(0.82, 0.80, 0.75)
+    porcelain.roughness = 0.22
+    am.surface_set_material(0, porcelain)
+    var bolt := BoxMesh.new()
+    bolt.size = Vector3(0.03, 0.13, WALL_GAP_M + 0.02)
+    var arr := bolt.get_mesh_arrays()
+    var v: PackedVector3Array = arr[Mesh.ARRAY_VERTEX]
+    for i in range(v.size()):
+        v[i] += Vector3(0.0, 0.0, -WALL_GAP_M * 0.5)
+    arr[Mesh.ARRAY_VERTEX] = v
+    am.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arr)
+    var steel := StandardMaterial3D.new()
+    steel.albedo_color = Color(0.60, 0.62, 0.64)
+    steel.metallic = 0.8
+    steel.roughness = 0.42
+    am.surface_set_material(1, steel)
+    return am
+
+
+func _add_hardware(label: String, mesh: Mesh, xforms: Array[Transform3D]) -> void:
+    if mesh == null:
+        return
+    var cells: Dictionary = {}
+    for xf in xforms:
+        var key := _cell(xf.origin.x, xf.origin.z, HW_CHUNK_M)
+        if not cells.has(key):
+            cells[key] = []
+        (cells[key] as Array).append(xf)
+    for key: Vector2i in cells:
+        var list: Array = cells[key]
+        var centre := Vector3((key.x + 0.5) * HW_CHUNK_M, (list[0] as Transform3D).origin.y, (key.y + 0.5) * HW_CHUNK_M)
+        var mm := MultiMesh.new()
+        mm.transform_format = MultiMesh.TRANSFORM_3D
+        mm.mesh = mesh
+        mm.instance_count = list.size()
+        for i in range(list.size()):
+            mm.set_instance_transform(i, (list[i] as Transform3D).translated(-centre))
+        var mmi := MultiMeshInstance3D.new()
+        mmi.name = "%s_%d_%d" % [label, key.x, key.y]
+        mmi.multimesh = mm
+        mmi.position = centre
+        mmi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+        mmi.visibility_range_end = HW_CULL_M
+        mmi.visibility_range_end_margin = 16.0
+        _hw_root.add_child(mmi)
+
+
+func _hide_legacy_wires() -> void:
+    if get_parent() == null:
+        return
+    for n in get_parent().get_children():
+        if n is PortlandMicroLandscaping:
+            for m: Node in n.find_children("PGEServiceDrops*", "MeshInstance3D", true, false):
+                _hide_legacy(m as Node3D)
+        elif n.name == &"Portland_FMA9_V5_World":
+            for g in n.get_children():
+                if g.scene_file_path.ends_with("powerlines_fma9_v8.glb"):
+                    _hide_legacy(g as Node3D)
+
+
+func _hide_legacy(n: Node3D) -> void:
+    if n != null and n.visible:
+        n.visible = false
+        _legacy_hidden.append(n)
 
 
 # ---------------------------------------------------------------------------
-# WIRE SPAN BUILD: HV, secondary, telecom/fiber
+# AUDIT
 # ---------------------------------------------------------------------------
 
-func _build_wire_spans() -> void:
-    _wire_root = Node3D.new()
-    _wire_root.name = "UtilityWires"
-    add_child(_wire_root)
-
-    # V15: chunk every span emission into 260 m spatial cells so each MeshInstance3D has a tight
-    # AABB and visibility_range_end = 175 m actually culls it. Prior builds funnelled every span into
-    # one giant unchunked mesh, which forced the engine to draw 1.5 cm wires 2+ km away.
-    var hv_chunks: Dictionary = {}     # Vector2i -> _WireBuf
-    var sec_chunks: Dictionary = {}    # Vector2i -> _WireBuf
-    var tel_chunks: Dictionary = {}    # Vector2i -> _WireBuf
-
-    # Pair neighbouring poles once: pick the up-to-2 nearest within SPAN_MAX_M (on either side along
-    # the dominant axis). Span index stored in _spans for runtime snap lookups.
-    _spans.clear()
-    _span_bycell.clear()
-    var paired: Dictionary = {}
-    for i in range(_poles.size()):
-        var pa: Array = _poles[i]
-        var a := Vector3(float(pa[0]), float(pa[1]), float(pa[2]))
-        if STATION9_CLEAR.has_point(Vector2(a.x, a.z)):
-            continue
-        var cell := Vector2i(int(floor(a.x / POLE_CELL_M)), int(floor(a.z / POLE_CELL_M)))
-        var candidates: Array[int] = []
-        for dz in range(-1, 2):
-            for dx in range(-1, 2):
-                var key := Vector2i(cell.x + dx, cell.y + dz)
-                if not _pole_grid.has(key):
-                    continue
-                var arr: PackedInt32Array = _pole_grid[key]
-                for j in arr:
-                    if j <= i:
-                        continue
-                    candidates.append(j)
-        candidates.sort_custom(func(j1: int, j2: int) -> bool:
-            var p1: Array = _poles[j1]
-            var p2: Array = _poles[j2]
-            var d1: float = Vector2(a.x - float(p1[0]), a.z - float(p1[2])).length_squared()
-            var d2: float = Vector2(a.x - float(p2[0]), a.z - float(p2[2])).length_squared()
-            return d1 < d2)
-        var paired_count: int = 0
-        for j: int in candidates:
-            if paired_count >= 2:
+## Checks what was built against the building footprints, without the tests that built it: footprint edges are intersected one by
+## one and roof clearance is sampled every half metre.
+func verify_grid_integrity() -> Dictionary:
+    var res := {"spans_checked": _wire_spans.size(), "feeder_spans": 0, "drops": 0, "building_pierces": 0, "floating_drops": 0,
+        "floating_feeder_ends": 0, "oblique_diagonals": 0, "ok": false}
+    for s in _wire_spans:
+        for k in range(0, s.cond.size(), 2):
+            if _audit_pierce(s, s.cond[k], s.cond[k + 1]):
+                res["building_pierces"] += 1
                 break
-            var pb: Array = _poles[j]
-            var b := Vector3(float(pb[0]), float(pb[1]), float(pb[2]))
-            if STATION9_CLEAR.has_point(Vector2(b.x, b.z)):
-                continue
-            var d: float = Vector2(a.x - b.x, a.z - b.z).length()
-            if d < SPAN_MIN_M or d > SPAN_MAX_M:
-                continue
-            # Avoid double-pair (i,j) already present
-            var k: String = "%d_%d" % [mini(i, j), maxi(i, j)]
-            if paired.has(k):
-                continue
-            paired[k] = true
-            paired_count += 1
-            _emit_span(i, j, a, b, hv_chunks, sec_chunks, tel_chunks)
-
-    _install_chunked_wires(hv_chunks, _wire_mat_hv, "HV_Primary_12_5kV")
-    _install_chunked_wires(sec_chunks, _wire_mat_sec, "Secondary_Neutral_Triplex")
-    _install_chunked_wires(tel_chunks, _wire_mat_tel, "Telecom_Telephone_Cable_Fiber")
-
-
-func _wire_chunk_key(mid: Vector3) -> Vector2i:
-    return Vector2i(int(floor(mid.x / WIRE_CHUNK_M)), int(floor(mid.z / WIRE_CHUNK_M)))
-
-
-func _get_chunk_buf(chunks: Dictionary, key: Vector2i) -> _WireBuf:
-    if not chunks.has(key):
-        chunks[key] = _WireBuf.new()
-    return chunks[key]
-
-
-func _install_chunked_wires(chunks: Dictionary, mat: StandardMaterial3D, label: String) -> void:
-    if chunks.is_empty():
-        return
-    for key: Vector2i in chunks.keys():
-        var buf: _WireBuf = chunks[key]
-        var centre := Vector3((float(key.x) + 0.5) * WIRE_CHUNK_M, 0.0, (float(key.y) + 0.5) * WIRE_CHUNK_M)
-        buf.translate(-centre)
-        var am: ArrayMesh = buf.to_array_mesh()
-        if am == null:
+        var d := Vector2(s.p1.x - s.p0.x, s.p1.z - s.p0.z)
+        if s.is_drop:
+            res["drops"] += 1
+            if not _audit_drop_ends(s):
+                res["floating_drops"] += 1
+            var a := Vector2(_pole_pos[s.pole_a].x, _pole_pos[s.pole_a].z)
+            for k in range(1, s.cond.size(), 2):
+                if _slants_over_street(s.pole_a, a, Vector2(s.cond[k].x, s.cond[k].z)):
+                    res["oblique_diagonals"] += 1
+                    break
             continue
-        var mi := MeshInstance3D.new()
-        mi.name = "%s_%d_%d" % [label, key.x, key.y]
-        mi.mesh = am
-        mi.material_override = mat
-        mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-        mi.visibility_range_end = WIRE_CULL_M
-        mi.visibility_range_end_margin = 20.0
-        mi.position = centre
-        _wire_root.add_child(mi)
+        res["feeder_spans"] += 1
+        for end: int in [s.pole_a, s.pole_b]:
+            var ang := _line_angle(Vector2(_pole_pos[s.pole_b].x - _pole_pos[s.pole_a].x, _pole_pos[s.pole_b].z - _pole_pos[s.pole_a].z), _pole_axis[end])
+            if ang > ALIGNED_MAX_DEG and ang < 90.0 - ALIGNED_MAX_DEG:
+                res["oblique_diagonals"] += 1
+                break
+        for k in range(s.cond.size()):
+            var pole := _pole_pos[s.pole_a if k % 2 == 0 else s.pole_b]
+            var at := s.cond[k]
+            if Vector2(at.x - pole.x, at.z - pole.z).length() > 1.2 or at.y < pole.y + 6.5 or at.y > pole.y + 11.4:
+                res["floating_feeder_ends"] += 1
+                break
+        if d.length() > SPAN_MAX_M + 2.5:
+            res["oblique_diagonals"] += 1
+    res["ok"] = res["building_pierces"] + res["floating_drops"] + res["floating_feeder_ends"] + res["oblique_diagonals"] == 0
+    return res
 
 
-func _emit_span(i: int, j: int, a: Vector3, b: Vector3,
-        hv_chunks: Dictionary, sec_chunks: Dictionary, tel_chunks: Dictionary) -> void:
-    var yaw: float = atan2(b.z - a.z, b.x - a.x)
-    var side := Vector3(-sin(yaw), 0.0, cos(yaw))
-    var mid := (a + b) * 0.5
-    var chunk_key := _wire_chunk_key(mid)
-    var hv: _WireBuf = _get_chunk_buf(hv_chunks, chunk_key)
-    var sec: _WireBuf = _get_chunk_buf(sec_chunks, chunk_key)
-    var tel: _WireBuf = _get_chunk_buf(tel_chunks, chunk_key)
-    # HV primary tier: 3 parallel conductors across the crossarm
-    for dx: float in HV_PHASE_DX:
-        var pa := a + Vector3(0.0, POLE_CROSSARM_Y, 0.0) + side * dx
-        var pb := b + Vector3(0.0, POLE_CROSSARM_Y, 0.0) + side * dx
-        hv.add_catenary(pa, pb, SPAN_SAG_HV, 0.018, 5)
-    _spans.append({"a": i, "b": j, "tier": 0, "broken": false, "downed_id": 0})
-    _register_span_cell(_spans.size() - 1, mid)
-
-    # Secondary tier: 2-3 conductors
-    for dx: float in SEC_PHASE_DX:
-        var pa := a + Vector3(0.0, POLE_SECONDARY_Y, 0.0) + side * dx
-        var pb := b + Vector3(0.0, POLE_SECONDARY_Y, 0.0) + side * dx
-        sec.add_catenary(pa, pb, SPAN_SAG_SECONDARY, 0.020, 5)
-    _spans.append({"a": i, "b": j, "tier": 1, "broken": false, "downed_id": 0})
-    _register_span_cell(_spans.size() - 1, mid)
-
-    # Telecom tier: telephone trunk AT POLE_TELECOM_Y, fiber/cable AT POLE_FIBER_Y (slightly lower)
-    var pa_tel := a + Vector3(0.0, POLE_TELECOM_Y, 0.0)
-    var pb_tel := b + Vector3(0.0, POLE_TELECOM_Y, 0.0)
-    tel.add_catenary(pa_tel, pb_tel, SPAN_SAG_TELECOM, 0.022, 5)
-    var pa_fib := a + Vector3(0.0, POLE_FIBER_Y, 0.0)
-    var pb_fib := b + Vector3(0.0, POLE_FIBER_Y, 0.0)
-    tel.add_catenary(pa_fib, pb_fib, SPAN_SAG_TELECOM * 1.05, 0.024, 5)
-    _spans.append({"a": i, "b": j, "tier": 2, "broken": false, "downed_id": 0})
-    _register_span_cell(_spans.size() - 1, mid)
-
-
-func _register_span_cell(span_id: int, mid: Vector3) -> void:
-    var key := Vector2i(int(floor(mid.x / SPAN_CELL_M)), int(floor(mid.z / SPAN_CELL_M)))
-    if not _span_bycell.has(key):
-        _span_bycell[key] = PackedInt32Array()
-    var arr: PackedInt32Array = _span_bycell[key]
-    arr.append(span_id)
-    _span_bycell[key] = arr
-
-
-func _count_spans(tier: int) -> int:
-    var n: int = 0
-    for s: Dictionary in _spans:
-        if int(s["tier"]) == tier:
-            n += 1
-    return n
-
-
-func _install_wire_mesh(buf: _WireBuf, mat: StandardMaterial3D, label: String) -> void:
-    var am: ArrayMesh = buf.to_array_mesh()
-    if am == null:
-        return
-    var mi := MeshInstance3D.new()
-    mi.name = label
-    mi.mesh = am
-    mi.material_override = mat
-    mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-    mi.visibility_range_end = WIRE_CULL_M
-    mi.visibility_range_end_margin = 20.0
-    _wire_root.add_child(mi)
-
-
-# ---------------------------------------------------------------------------
-# HOUSE SERVICE DROPS (pole secondary -> building eave weatherhead, plus telecom drop)
-# ---------------------------------------------------------------------------
-
-func _build_house_drops(inst: Dictionary) -> void:
-    var drop_chunks: Dictionary = {}    # Vector2i -> _WireBuf, chunked to 260 m so the drop mesh culls cleanly
-    var wh_xforms: Array[Transform3D] = []
-    var obbs: Array = inst.get("building_obbs", [])
-    if obbs.is_empty():
-        _install_chunked_wires(drop_chunks, _wire_mat_sec, "HouseServiceDrops")
-        return
-    var seen: Dictionary = {}
-    for ob: Variant in obbs:
-        if typeof(ob) != TYPE_ARRAY or ob.size() < 5:
+func _audit_pierce(s: WireSpan, p: Vector3, q: Vector3) -> bool:
+    var a := Vector2(p.x, p.z)
+    var b := Vector2(q.x, q.z)
+    for id in _bldgs_near_segment(a, b, 0.5):
+        var ring: Array[Vector2] = []
+        for c: Vector2 in [Vector2(-1, -1), Vector2(1, -1), Vector2(1, 1), Vector2(-1, 1)]:
+            ring.append(_to_world_2d(id, c * _b_half[id]))
+        var poly := PackedVector2Array(ring)
+        var crosses := Geometry2D.is_point_in_polygon(a, poly) or Geometry2D.is_point_in_polygon(b, poly)
+        for e in range(4):
+            crosses = crosses or Geometry2D.segment_intersects_segment(a, b, ring[e], ring[(e + 1) % 4]) != null
+        if not crosses:
             continue
-        var cx: float = float(ob[0])
-        var cz: float = float(ob[1])
-        var half_w: float = float(ob[2])
-        var half_d: float = float(ob[3])
-        var yaw: float = float(ob[4])
-        # Skip buildings fully inside the inner micro-landscaping core (already covered)
-        if cx >= -265.0 and cx <= 175.0 and cz >= -265.0 and cz <= 265.0:
-            # still cover Chavez strip buildings; portland_micro_landscaping.gd handles the core,
-            # so only pick far-outside buildings here
+        if s.is_drop:
+            return true
+        var steps := ceili(a.distance_to(b) * 2.0)
+        for i in range(steps + 1):
+            var t := float(i) / steps
+            if Geometry2D.is_point_in_polygon(a.lerp(b, t), poly) \
+                    and lerpf(p.y, q.y, t) - 4.0 * s.sag * t * (1.0 - t) < _b_peak[id] + ROOF_CLEAR_M - 0.02:
+                return true
+    return false
+
+
+## Both conductors end at the pole, and on an insulator on the outside of the wall between 3.2 m and the top of the building.
+func _audit_drop_ends(s: WireSpan) -> bool:
+    var pole := _pole_pos[s.pole_a]
+    for k in range(0, s.cond.size(), 2):
+        var top := s.cond[k]
+        var end := s.cond[k + 1]
+        if Vector2(top.x - pole.x, top.z - pole.z).length() > 0.2 or top.y > pole.y + 11.4 or top.y < pole.y + 6.5:
+            return false
+        var l := _to_local_2d(s.bldg, Vector2(end.x, end.z)).abs() - _b_half[s.bldg]
+        var gap := maxf(l.x, l.y)
+        if gap < 0.0 or gap > 0.12 or minf(l.x, l.y) > 0.0:
+            return false
+        if end.y < _b_base[s.bldg] + DROP_MIN_H_M - 0.01 or end.y > _b_top[s.bldg]:
+            return false
+        if _spool_xf[s.spool + k / 2].origin.distance_to(end) > 0.01:
+            return false
+    return true
+
+
+# ============================================================================
+# FALLING TREES
+# ============================================================================
+
+## One physics tick of a falling tree. `trunk_base` -> `trunk_tip` is the trunk now, `crown_radius` the crown's, `fall_progress` 0
+## upright to 1 on the ground, `angular_vel` in rad/s. Wires ahead of the tree are caught, dragged down with it, and torn off their
+## insulator when they have stretched SNAP_STRETCH_M or the trunk carries more momentum than they can hold.
+## "drag" is how much the wires brake the fall, per second.
+func check_falling_tree_wire_snag(trunk_base: Vector3, trunk_tip: Vector3, crown_radius: float, fall_progress: float, angular_vel: float) -> Dictionary:
+    var res := {"contact": false, "snagged": 0, "ripped": 0, "drag": 0.0, "stretch": 0.0, "contact_point": Vector3.ZERO, "line_ids": []}
+    if _wire_spans.is_empty() or fall_progress < SNAG_PROGRESS_MIN:
+        return res
+    var touching := fall_progress <= SNAG_PROGRESS_MAX
+    if touching:
+        res["snagged"] = _sweep_tree(trunk_base, trunk_tip, crown_radius)
+
+    for id: int in _tension.keys():
+        var t: Tension = _tension[id]
+        if Vector2(t.tree_base.x - trunk_base.x, t.tree_base.z - trunk_base.z).length() > 2.5:
             continue
-        var pole_idx: int = _find_nearest_pole_idx(cx, cz, 48.0)
-        if pole_idx < 0:
-            continue
-        var pa_arr: Array = _poles[pole_idx]
-        var pole := Vector3(float(pa_arr[0]), float(pa_arr[1]), float(pa_arr[2]))
-        if STATION9_CLEAR.has_point(Vector2(pole.x, pole.z)):
-            continue
-        # Skip twice onto same pole
-        if seen.has(pole_idx):
-            continue
-        seen[pole_idx] = true
-        # Derive a pole-facing eave point on the building OBB
-        var ou := Vector2(cos(yaw), sin(yaw))
-        var ov := Vector2(-sin(yaw), cos(yaw))
-        var to_pole := Vector2(pole.x - cx, pole.z - cz)
-        var pu: float = clampf(to_pole.dot(ou), -half_w, half_w)
-        var pv: float = clampf(to_pole.dot(ov), -half_d, half_d)
-        # push to the nearer edge along the axis that the pole lies farther out on
-        if abs(to_pole.dot(ou)) > abs(to_pole.dot(ov)):
-            pu = signf(to_pole.dot(ou)) * half_w
+        t.idle = 0.0
+        t.tree_base = trunk_base
+        _pull_wire(t, trunk_base.lerp(trunk_tip, t.trunk_t) + t.offset)
+        res["contact"] = true
+        res["contact_point"] = t.point
+        res["stretch"] = maxf(res["stretch"], t.stretch)
+        var momentum := TREE_MASS_KG * absf(angular_vel) * t.point.distance_to(trunk_base)
+        var overloaded: bool = momentum > TENSILE_LIMIT[t.span.tier] and t.pull > 0.30
+        if t.stretch > SNAP_STRETCH_M or overloaded or (not touching and t.pull > 0.45):
+            res["ripped"] += 1
+            res["line_ids"].append_array(_rip(t, "tree_fell"))
+        elif not touching:
+            _release(t)
         else:
-            pv = signf(to_pole.dot(ov)) * half_d
-        var eave_xz := Vector2(cx, cz) + ou * pu + ov * pv
-        var eave_y: float = 3.6 if _wd == null else _wd.sample_height(eave_xz.x, eave_xz.y) + 3.6
-        var drop_height_limit: float = pole.y + POLE_ATTACH_H_M - 0.35
-        if eave_y > drop_height_limit:
-            eave_y = drop_height_limit
-        # Electric triplex drop: pole secondary -> eave weatherhead
-        var p0 := pole + Vector3(0.0, POLE_ATTACH_H_M, 0.0)
-        var p1 := Vector3(eave_xz.x, eave_y, eave_xz.y)
-        var drop_chunk_key := _wire_chunk_key((p0 + p1) * 0.5)
-        var drop_buf: _WireBuf = _get_chunk_buf(drop_chunks, drop_chunk_key)
-        drop_buf.add_catenary(p0, p1, 0.26, 0.018, 5)
-        # Telecom drop: pole telecom -> eave -0.35 m
-        var t0 := pole + Vector3(0.0, POLE_TELECOM_DROP_Y, 0.0)
-        var t1 := Vector3(eave_xz.x, max(eave_y - 0.35, p1.y - 0.6), eave_xz.y)
-        drop_buf.add_catenary(t0, t1, 0.30, 0.016, 5)
-        # Weatherhead mast at the eave, facing the pole
-        var face_yaw: float = atan2(pole.x - eave_xz.x, pole.z - eave_xz.y)
-        var wh_xform := Transform3D(Basis.from_euler(Vector3(0.0, face_yaw, 0.0)), Vector3(eave_xz.x, eave_y - 0.6, eave_xz.y))
-        wh_xforms.append(wh_xform)
-        _drops.append({"pole_idx": pole_idx, "eave": p1, "tier": 1})
-        _drops.append({"pole_idx": pole_idx, "eave": t1, "tier": 2})
-
-    _install_chunked_wires(drop_chunks, _wire_mat_sec, "HouseServiceDrops")
-    # Re-populate the weatherhead MultiMesh now that we have eave counts
-    if _mm_weatherheads and _mm_weatherheads.multimesh:
-        var mm: MultiMesh = _mm_weatherheads.multimesh
-        mm.instance_count = wh_xforms.size()
-        for i in range(wh_xforms.size()):
-            mm.set_instance_transform(i, wh_xforms[i])
+            _draw_tension(t)
+            res["drag"] += 0.55 * clampf(t.stretch / SNAP_STRETCH_M, 0.1, 1.0)
+    res["drag"] = minf(res["drag"], 1.6)
+    return res
 
 
-func _find_nearest_pole_idx(gx: float, gz: float, max_dist: float) -> int:
-    var cx := int(floor(gx / POLE_CELL_M))
-    var cz := int(floor(gz / POLE_CELL_M))
-    var best_idx: int = -1
-    var best_d2: float = max_dist * max_dist
-    for dz in range(-1, 2):
-        for dx in range(-1, 2):
-            var key := Vector2i(cx + dx, cz + dz)
-            if not _pole_grid.has(key):
-                continue
-            var arr: PackedInt32Array = _pole_grid[key]
-            for idx: int in arr:
-                var p: Array = _poles[idx]
-                var ddx: float = float(p[0]) - gx
-                var ddz: float = float(p[2]) - gz
-                var d2: float = ddx * ddx + ddz * ddz
-                if d2 < best_d2:
-                    best_d2 = d2
-                    best_idx = idx
-    return best_idx
+## Looks for new contacts between the last pose of this tree and the one it has now.
+func _sweep_tree(base: Vector3, tip: Vector3, crown: float) -> int:
+    var now := Engine.get_physics_frames()
+    var last: Dictionary = {}
+    for i in range(_sweeps.size() - 1, -1, -1):
+        if now - int(_sweeps[i]["frame"]) > 12:
+            _sweeps.remove_at(i)
+        elif (_sweeps[i]["base"] as Vector3).distance_to(base) < 1.5:
+            last = _sweeps[i]
+    var from: Vector3 = last.get("tip", tip)
+    if last.is_empty():
+        last = {}
+        _sweeps.append(last)
+    last["base"] = base
+    last["tip"] = tip
+    last["frame"] = now
+
+    var near: Array[WireSpan] = []
+    var seen: Dictionary = {}
+    var grow := crown + 1.5
+    var g0 := _cell(minf(base.x, minf(tip.x, from.x)) - grow, minf(base.z, minf(tip.z, from.z)) - grow, WIRE_CELL_M)
+    var g1 := _cell(maxf(base.x, maxf(tip.x, from.x)) + grow, maxf(base.z, maxf(tip.z, from.z)) + grow, WIRE_CELL_M)
+    for gx in range(g0.x, g1.x + 1):
+        for gz in range(g0.y, g1.y + 1):
+            for id: int in _wire_cells.get(Vector2i(gx, gz), PackedInt32Array()):
+                if not seen.has(id) and _wire_spans[id].intact and not _tension.has(id):
+                    seen[id] = true
+                    near.append(_wire_spans[id])
+    if near.is_empty():
+        return 0
+    var found := 0
+    var steps := clampi(ceili(from.distance_to(tip) / 0.35), 1, 16)
+    for k in range(1, steps + 1):
+        var head := from.lerp(tip, float(k) / steps)
+        for i in range(near.size() - 1, -1, -1):
+            if _catch(near[i], base, head, crown):
+                near.remove_at(i)
+                found += 1
+    return found
 
 
-# ---------------------------------------------------------------------------
-# WIRE BUFFER (3-sided triangular-prism catenary — matches portland_micro_landscaping.gd pattern)
-# ---------------------------------------------------------------------------
+func _catch(s: WireSpan, base: Vector3, tip: Vector3, crown: float) -> bool:
+    var trunk := tip - base
+    var length := trunk.length()
+    var flat := Vector3(trunk.x, 0.0, trunk.z)
+    if length < 1.0 or flat.length() < 0.05:
+        return false
+    # The way every part of the trunk is moving as it goes over
+    var moving := flat.normalized() * (trunk.y / length) - Vector3.UP * (flat.length() / length)
+    var heart := base.lerp(tip, 0.72)
+    var soft := crown * 0.85
+    var best := INF
+    var wire_t := 0.0
+    var trunk_t := 0.0
+    var a := s.at(0.0)
+    for i in range(5):
+        var b := s.at((i + 1) * 0.2)
+        var c := Geometry3D.get_closest_points_between_segments(a, b, base, tip)
+        var gap := c[0].distance_to(c[1]) - TRUNK_RADIUS_M - TIER_HALF_WIDTH[s.tier]
+        if gap <= 0.0 and gap < best and (c[0] - c[1]).dot(moving) > -0.25:
+            best = gap
+            wire_t = (i + _fraction(a, b, c[0])) * 0.2
+            trunk_t = _fraction(base, tip, c[1])
+        var w := Geometry3D.get_closest_point_to_segment(heart, a, b)
+        gap = w.distance_to(heart) - soft
+        if gap <= 0.0 and gap < best and (w - heart).dot(moving) > 0.0:
+            best = gap
+            wire_t = (i + _fraction(a, b, w)) * 0.2
+            trunk_t = 0.72
+        a = b
+    if best == INF:
+        return false
+    var t := Tension.new()
+    t.span = s
+    t.wire_t = clampf(wire_t, 0.03, 0.97)
+    t.trunk_t = trunk_t
+    t.rest = s.at(t.wire_t)
+    t.offset = t.rest - base.lerp(tip, trunk_t)
+    t.tree_base = base
+    t.point = t.rest
+    t.node = MeshInstance3D.new()
+    t.node.name = "WireUnderTension"
+    t.node.mesh = ArrayMesh.new()
+    t.node.material_override = _wire_mat_hv
+    t.node.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+    add_child(t.node)
+    _tension[s.id] = t
+    _show_span(s, false)
+    _draw_tension(t)
+    stats["wires_snagged"] += 1
+    var knob := s.p0 if t.wire_t < 0.5 else s.p1
+    _spawn_burst(knob, false)
+    _play("creak", knob, 2.0, _rng.randf_range(0.85, 1.15))
+    wire_snagged.emit(s.id, t.rest)
+    return true
 
-class _WireBuf:
-    var verts := PackedVector3Array()
-    var norms := PackedVector3Array()
-    var idx := PackedInt32Array()
 
-    ## Shifts every emitted vertex by `offset` in place, so chunked MeshInstance3Ds can sit at their
-    ## chunk centre and Godot's visibility_range_end works off the node's world position.
-    func translate(offset: Vector3) -> void:
-        for i in range(verts.size()):
-            verts[i] = verts[i] + offset
+static func _fraction(a: Vector3, b: Vector3, p: Vector3) -> float:
+    return clampf((p - a).dot(b - a) / maxf((b - a).length_squared(), 1e-6), 0.0, 1.0)
 
-    func add_catenary(p0: Vector3, p1: Vector3, sag_m: float, radius: float, segs: int) -> void:
-        var dir: Vector3 = p1 - p0
-        var h_len: float = Vector2(dir.x, dir.z).length()
-        if h_len < 0.5:
-            return
-        var side: Vector3 = Vector3(-dir.z, 0.0, dir.x).normalized()
-        var up := Vector3.UP
-        var ring_dirs: Array[Vector3] = [up, side * 0.866 - up * 0.5, -side * 0.866 - up * 0.5]
-        var base_start: int = verts.size()
-        for i in range(segs + 1):
-            var t: float = float(i) / float(segs)
-            var sag: float = 4.0 * sag_m * t * (1.0 - t)
-            var c: Vector3 = p0.lerp(p1, t) - Vector3(0.0, sag, 0.0)
-            for rd: Vector3 in ring_dirs:
-                verts.append(c + rd * radius)
-                norms.append(rd)
-        for i in range(segs):
-            var r0: int = base_start + i * 3
-            var r1: int = r0 + 3
-            for k in range(3):
-                var kn: int = (k + 1) % 3
-                idx.append(r0 + k); idx.append(r1 + k); idx.append(r1 + kn)
-                idx.append(r0 + k); idx.append(r1 + kn); idx.append(r0 + kn)
 
-    func to_array_mesh() -> ArrayMesh:
-        if verts.is_empty():
-            return null
-        var arr: Array = []
-        arr.resize(Mesh.ARRAY_MAX)
-        arr[Mesh.ARRAY_VERTEX] = verts
-        arr[Mesh.ARRAY_NORMAL] = norms
-        arr[Mesh.ARRAY_INDEX] = idx
-        var am := ArrayMesh.new()
-        am.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arr)
-        return am
+func _pull_wire(t: Tension, to: Vector3) -> void:
+    var s := t.span
+    t.point = Vector3(to.x, clampf(to.y, minf(_ground_y(to.x, to.z) + 0.12, t.rest.y), t.rest.y), to.z)
+    t.pull = t.point.distance_to(t.rest)
+    var chord := s.p0.distance_to(s.p1)
+    var slack := 8.0 * s.sag * s.sag / (3.0 * chord)
+    t.stretch = maxf(0.0, s.p0.distance_to(t.point) + t.point.distance_to(s.p1) - chord - slack)
+
+
+## The conductors run straight to where the tree holds them. What sag is left goes as the wire comes taut.
+func _draw_tension(t: Tension) -> void:
+    var s := t.span
+    var buf := _WireBuf.new()
+    var sag := s.sag * 0.6 * clampf(1.0 - t.pull * 1.5, 0.05, 1.0)
+    for k in range(0, s.cond.size(), 2):
+        var held := t.point + (s.cond[k].lerp(s.cond[k + 1], t.wire_t) - s.p0.lerp(s.p1, t.wire_t)) * 0.6
+        var line := PackedVector3Array()
+        for i in range(5):
+            line.append(s.cond[k].lerp(held, i * 0.25) - Vector3(0.0, 4.0 * sag * t.wire_t * i * 0.25 * (1.0 - i * 0.25), 0.0))
+        for i in range(1, 5):
+            line.append(held.lerp(s.cond[k + 1], i * 0.25) - Vector3(0.0, 4.0 * sag * (1.0 - t.wire_t) * i * 0.25 * (1.0 - i * 0.25), 0.0))
+        buf.add_polyline(line, 0.02)
+    buf.write_to(t.node.mesh as ArrayMesh)
+
+
+func _release(t: Tension) -> void:
+    _tension.erase(t.span.id)
+    t.node.queue_free()
+    _show_span(t.span, t.span.intact)
+
+
+func _rip(t: Tension, cause: String) -> Array[int]:
+    var s := t.span
+    _tension.erase(s.id)
+    t.node.queue_free()
+    return _break_span(s, t.point, Vector3.INF, cause, true, "intermittent_arc", t.pull)
+
+
+## Takes the span down. The insulator nearer to `at` lets go: the long end hangs from the other pole and lies where it was pulled
+## down, and a short one is left hanging from the insulator. Returns the ids of the long end and the short one.
+func _break_span(s: WireSpan, at: Vector3, landing: Vector3, cause: String, energized: bool, mode: String, pull: float = 0.0) -> Array[int]:
+    if s.intact:
+        _show_span(s, false)
+    s.intact = false
+    stats["wires_ripped"] += 1
+    _radiant_dwell.erase(s.id)
+    var near_a := Vector2(at.x - s.p0.x, at.z - s.p0.z).length() < Vector2(at.x - s.p1.x, at.z - s.p1.z).length()
+    if s.is_drop:
+        near_a = false                                   # the house end gives way first and the pole keeps the live one
+    var torn := s.p0 if near_a else s.p1
+    var holds := s.p1 if near_a else s.p0
+    _spawn_burst(torn, true)
+    _play("bang", torn, 9.0, _rng.randf_range(0.92, 1.08))
+    wire_ripped.emit(s.id, torn)
+
+    var live := energized and s.tier != Tier.TELECOM     # telephone and fiber carry no dangerous voltage
+    var spot := landing if landing.x != INF else _clear_landing(holds, at)
+    var long_end := _spawn_downed(holds, spot, s, cause, live, mode, pull)
+    var away := Vector3(at.x - torn.x, 0.0, at.z - torn.z)
+    var gap := away.length()
+    var drop_h := maxf(torn.y - _ground_y(torn.x, torn.z), 1.0)
+    away = away.normalized() if gap > 0.1 else Vector3(holds.x - torn.x, 0.0, holds.z - torn.z).normalized()
+    var short_end := _spawn_downed(torn, _clear_landing(torn, torn + away * clampf(gap * 0.5, 0.6, drop_h * 0.45)), s, cause, live and not s.is_drop, mode, pull)
+    long_end.partner = short_end.id
+    short_end.partner = long_end.id
+    s.downed_id = long_end.id
+    if s.tier != Tier.TELECOM:
+        downed_line_created.emit(long_end.id, long_end.pos, cause, long_end.energized)
+        if live:
+            live_wire_shock_warning.emit(long_end.pos, "arcing" if long_end.arc_mode == ArcMode.INTERMITTENT_ARC else "silent_live")
+    return [long_end.id, short_end.id]
+
+
+## The ground under `at`, moved back towards `anchor` if that is inside a building.
+func _clear_landing(anchor: Vector3, at: Vector3) -> Vector3:
+    var a := Vector2(anchor.x, anchor.z)
+    var b := Vector2(at.x, at.z)
+    var t := 1.0
+    for id in _bldgs_near_segment(a, b, 0.5):
+        var hit := _clip(id, a, b, 0.25)
+        if hit.x <= hit.y and hit.y >= t - 0.001 and hit.x > 0.0:
+            t = minf(t, hit.x)
+    var p := a.lerp(b, t)
+    return _on_ground(p.x, p.y)
+
+
+func _on_ground(x: float, z: float) -> Vector3:
+    if _wd == null:
+        return Vector3(x, 0.04, z)
+    return Vector3(x, _wd.sample_drive_height(x, z) + 0.04, z)
+
+
+func _ground_y(gx: float, gz: float) -> float:
+    return 0.0 if _wd == null else _wd.sample_height(gx, gz)
 
 
 # ============================================================================
-# DOWNED POWERLINES — snap, arc state, de-energize
+# DOWNED LINES
 # ============================================================================
 
-func snap_powerline_near(world_pos: Vector3, cause: String = "fire_heat", force_energized: bool = true, force_mode: String = "") -> Dictionary:
-    var result: Dictionary = {"ok": false}
-    if _poles.is_empty():
-        return result
+## Hangs one live broken end from `pole_anchor` with its tip on the ground at `ground_impact_pt`. Returns its line id.
+func spawn_downed_wire_from_snap(pole_anchor: Vector3, ground_impact_pt: Vector3, is_primary: bool) -> int:
+    var s := WireSpan.new()
+    s.id = -1
+    s.tier = Tier.PRIMARY if is_primary else Tier.SECONDARY
+    s.is_primary = is_primary
+    var dl := _spawn_downed(pole_anchor, ground_impact_pt, s, "snap", true, "intermittent_arc", 1.0)
+    downed_line_created.emit(dl.id, dl.pos, dl.cause, true)
+    return dl.id
 
-    var span_idx: int = _find_snappable_span(world_pos, SNAP_SEARCH_RADIUS_M)
-    var pole_pos: Vector3
-    var landing: Vector3
 
-    if span_idx >= 0:
-        var span: Dictionary = _spans[span_idx]
-        var a_arr: Array = _poles[int(span["a"])]
-        var b_arr: Array = _poles[int(span["b"])]
-        var pa := Vector3(float(a_arr[0]), float(a_arr[1]), float(a_arr[2]))
-        var pb := Vector3(float(b_arr[0]), float(b_arr[1]), float(b_arr[2]))
-        pole_pos = pa if pa.distance_squared_to(world_pos) < pb.distance_squared_to(world_pos) else pb
-        span["broken"] = true
-    else:
-        # fallback: spawn a pole-drop fault anchored to the nearest pole
-        var idx: int = _find_nearest_pole_idx(world_pos.x, world_pos.z, SNAP_SEARCH_RADIUS_M)
-        if idx < 0:
-            return result
-        var p_arr: Array = _poles[idx]
-        pole_pos = Vector3(float(p_arr[0]), float(p_arr[1]), float(p_arr[2]))
-
-    var ground_y: float = _ground_y(world_pos.x, world_pos.z)
-    landing = Vector3(world_pos.x, ground_y + 0.04, world_pos.z)
-
-    var energized: bool = force_energized
-    var mode: int = _pick_arc_mode(landing, force_mode)
-
+func _spawn_downed(anchor: Vector3, landing: Vector3, s: WireSpan, cause: String, energized: bool, mode: String, pull: float) -> DownedLine:
+    while _downed.size() >= MAX_DOWNED:
+        _remove_downed(_downed.pop_front())
     var dl := DownedLine.new()
     dl.id = _next_line_id
     _next_line_id += 1
     dl.pos = landing
-    dl.pole_pos = pole_pos
-    dl.span_idx = span_idx
+    dl.anchor = anchor
+    dl.pole_pos = Vector3(anchor.x, _ground_y(anchor.x, anchor.z), anchor.z)
+    dl.span_idx = s.id
     dl.cause = cause
     dl.energized = energized
-    dl.arc_mode = mode
-    dl.arc_active = false
-    dl.arc_timer = _rng.randf_range(ARC_REST_MIN_S, ARC_REST_MAX_S) if mode == ArcMode.INTERMITTENT_ARC else INF
-    dl.arc_count = 0
-    dl.created_at_ms = Time.get_ticks_msec()
-    dl.mesh_node = _build_downed_mesh(pole_pos, landing)
-    if dl.mesh_node != null:
-        add_child(dl.mesh_node)
+    dl.is_primary = s.is_primary
+    dl.lethal_r = HAZARD_ELECTROCUTION_M if s.is_primary else HAZARD_SECONDARY_M
+    dl.arc_mode = _pick_arc_mode(landing, mode) if energized else ArcMode.SILENT_LIVE
+    if energized and dl.arc_mode == ArcMode.INTERMITTENT_ARC:
+        dl.arc_timer = 0.35 if cause in ["tree_fell", "snap"] else _rng.randf_range(ARC_REST_MIN_S, ARC_REST_MAX_S)
+    dl.wires = maxi(1, s.cond.size() / 2)
+    var run := Vector3(landing.x - anchor.x, 0.0, landing.z - anchor.z)
+    dl.spread = Vector3(-run.z, 0.0, run.x).normalized() * TIER_HALF_WIDTH[s.tier]
+    dl.whip = (dl.spread.normalized() * _rng.randf_range(-1.0, 1.0) + Vector3.UP * 0.8) * clampf(0.5 + pull * 0.35, 0.5, 2.2)
+    dl.seg = (anchor.distance_to(landing) * 1.02 + 0.6) / (ROPE_NODES - 1)
+    for i in range(ROPE_NODES):
+        var t := float(i) / (ROPE_NODES - 1)
+        var p := anchor.lerp(landing + Vector3.UP * 1.5, t)
+        dl.floor_y.append(_ground_y(p.x, p.z) if t < 0.8 else landing.y - 0.01)
+        dl.pts.append(p)
+        dl.prev.append(p - dl.whip * t * 0.06)
+    dl.mesh_node = MeshInstance3D.new()
+    dl.mesh_node.name = "DownedLine_%d" % dl.id
+    dl.mesh_node.mesh = ArrayMesh.new()
+    dl.mesh_node.material_override = _wire_mat_hv
+    dl.mesh_node.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+    dl.mesh_node.visibility_range_end = WIRE_CULL_M
+    add_child(dl.mesh_node)
+    if energized:
+        dl.scorch = _ground_patch(landing, 0.95 if s.is_primary else 0.55, Color(0.015, 0.014, 0.013), false)
+        dl.glow = _ground_patch(landing + Vector3.UP * 0.01, 1.3 if s.is_primary else 0.7, Color(0.50, 0.76, 1.0), true)
+        dl.glow.visible = false
     _downed.append(dl)
+    _draw_rope(dl)
+    stats["active_downed_wires"] = _downed.size()
+    return dl
 
-    if span_idx >= 0:
-        var span2: Dictionary = _spans[span_idx]
-        span2["downed_id"] = dl.id
 
-    downed_line_created.emit(dl.id, landing, cause, energized)
-    if energized and mode == ArcMode.INTERMITTENT_ARC:
-        live_wire_shock_warning.emit(landing, "arcing")
-    elif energized:
-        live_wire_shock_warning.emit(landing, "silent_live")
+func _ground_patch(at: Vector3, radius: float, tint: Color, glows: bool) -> MeshInstance3D:
+    var fade := Gradient.new()
+    fade.set_color(0, Color(tint, 0.9))
+    fade.set_color(1, Color(tint, 0.0))
+    var tex := GradientTexture2D.new()
+    tex.gradient = fade
+    tex.width = 64
+    tex.height = 64
+    tex.fill = GradientTexture2D.FILL_RADIAL
+    tex.fill_from = Vector2(0.5, 0.5)
+    tex.fill_to = Vector2(1.0, 0.5)
+    var mat := StandardMaterial3D.new()
+    mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+    mat.albedo_texture = tex
+    if glows:
+        mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+        mat.blend_mode = BaseMaterial3D.BLEND_MODE_ADD
+    var quad := PlaneMesh.new()
+    quad.size = Vector2.ONE * radius * 2.0
+    quad.material = mat
+    var mi := MeshInstance3D.new()
+    mi.name = "ArcGlow" if glows else "ArcScorch"
+    mi.mesh = quad
+    mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+    mi.visibility_range_end = 90.0
+    var up := Vector3.UP if _wd == null else _wd.sample_normal(at.x, at.z)
+    mi.transform = Transform3D(Basis(Quaternion(Vector3.UP, up)), at)
+    add_child(mi)
+    return mi
 
+
+## Verlet rope held at the anchor. Its tip thrashes, then comes to rest on dl.pos.
+func _step_rope(dl: DownedLine, delta: float) -> void:
+    var h := minf(delta, 1.0 / 30.0)
+    dl.age += delta
+    var n := dl.pts.size()
+    for i in range(1, n):
+        var p := dl.pts[i]
+        dl.pts[i] = p + (p - dl.prev[i]) * 0.985 + Vector3.DOWN * 9.8 * h * h
+        dl.prev[i] = p
+    var calm := exp(-1.1 * dl.age)
+    var lash := dl.whip * calm * sin(dl.age * 11.0)
+    if dl.arc_active:
+        lash += Vector3(_rng.randf_range(-0.12, 0.12), _rng.randf_range(0.0, 0.16), _rng.randf_range(-0.12, 0.12))
+    var tip := dl.pos + Vector3(lash.x, absf(lash.y), lash.z)
+    var hold := smoothstep(0.0, 0.9, dl.age)
+    for pass_i in range(8):
+        dl.pts[0] = dl.anchor
+        dl.pts[n - 1] = dl.pts[n - 1].lerp(tip, hold)
+        for i in range(n - 1):
+            var d := dl.pts[i + 1] - dl.pts[i]
+            var fix := d * (0.5 * (1.0 - dl.seg / maxf(d.length(), 1e-4)))
+            dl.pts[i] += fix
+            dl.pts[i + 1] -= fix
+        for i in range(1, n):
+            if dl.pts[i].y < dl.floor_y[i] + 0.03:
+                dl.pts[i].y = dl.floor_y[i] + 0.03
+                dl.prev[i] = dl.prev[i].lerp(dl.pts[i], 0.4)
+    dl.pts[0] = dl.anchor
+    dl.still = dl.age >= ROPE_SETTLE_S and not dl.arc_active
+    if dl.still:
+        dl.pts[n - 1] = dl.pos
+    _draw_rope(dl)
+
+
+func _draw_rope(dl: DownedLine) -> void:
+    var buf := _WireBuf.new()
+    for w in range(dl.wires):
+        var side := 0.0 if dl.wires == 1 else lerpf(-1.0, 1.0, float(w) / (dl.wires - 1))
+        var line := PackedVector3Array()
+        for i in range(dl.pts.size()):
+            line.append(dl.pts[i] + dl.spread * side * lerpf(1.0, 0.25, float(i) / (dl.pts.size() - 1)))
+        buf.add_polyline(line, 0.021)
+    buf.write_to(dl.mesh_node.mesh as ArrayMesh)
+
+
+func _remove_downed(dl: DownedLine) -> void:
+    _end_arc(dl)
+    for n: Node in [dl.mesh_node, dl.scorch, dl.glow]:
+        if n != null and is_instance_valid(n):
+            n.queue_free()
+    stats["active_downed_wires"] = _downed.size()
+
+
+## Brings down the feeder nearest to `world_pos`, its end landing there. Without one in reach, a wire drops from the nearest pole.
+func snap_powerline_near(world_pos: Vector3, cause: String = "fire_heat", force_energized: bool = true, force_mode: String = "") -> Dictionary:
+    var result: Dictionary = {"ok": false}
+    var landing := _on_ground(world_pos.x, world_pos.z)
+    var sid := _find_snappable_span(world_pos, SNAP_SEARCH_RADIUS_M)
+    var dl: DownedLine = null
+    if sid >= 0:
+        var s := _wire_spans[sid]
+        var at := _nearest_on_span(s, world_pos)
+        if _tension.has(sid):
+            _release(_tension[sid])
+        var ids := _break_span(s, at, landing, cause, force_energized, force_mode)
+        dl = _line(ids[0])
+    else:
+        var best := INF
+        var foot := -1
+        for p in _poles_near(world_pos.x, world_pos.z, SNAP_SEARCH_RADIUS_M):
+            var d := Vector2(_pole_pos[p].x - world_pos.x, _pole_pos[p].z - world_pos.z).length()
+            if d < minf(best, SNAP_SEARCH_RADIUS_M):
+                best = d
+                foot = p
+        if foot < 0:
+            return result
+        var s := WireSpan.new()
+        s.id = -1
+        s.is_primary = true
+        dl = _spawn_downed(_pole_pos[foot] + Vector3.UP * (POLE_CROSSARM_Y + INSULATOR_TOP_M), landing, s, cause, force_energized, force_mode, 0.5)
+        downed_line_created.emit(dl.id, landing, cause, force_energized)
+        if force_energized:
+            live_wire_shock_warning.emit(landing, "arcing" if dl.arc_mode == ArcMode.INTERMITTENT_ARC else "silent_live")
     result["ok"] = true
     result["line_id"] = dl.id
-    result["pos"] = landing
-    result["pole_pos"] = pole_pos
-    result["span_idx"] = span_idx
-    result["energized"] = energized
-    result["arc_mode"] = "intermittent_arc" if mode == ArcMode.INTERMITTENT_ARC else "silent_live"
+    result["pos"] = dl.pos
+    result["pole_pos"] = dl.pole_pos
+    result["span_idx"] = sid
+    result["energized"] = dl.energized
+    result["arc_mode"] = "intermittent_arc" if dl.arc_mode == ArcMode.INTERMITTENT_ARC else "silent_live"
     result["cause"] = cause
     return result
 
@@ -728,78 +1559,45 @@ func _pick_arc_mode(landing: Vector3, force_mode: String) -> int:
     return ArcMode.INTERMITTENT_ARC if _rng.randf() < 0.60 else ArcMode.SILENT_LIVE
 
 
-func _ground_y(gx: float, gz: float) -> float:
-    if _wd == null:
-        return 0.0
-    return _wd.sample_height(gx, gz)
+func _nearest_on_span(s: WireSpan, p: Vector3) -> Vector3:
+    var a := Vector2(s.p0.x, s.p0.z)
+    var b := Vector2(s.p1.x, s.p1.z)
+    var d := b - a
+    return s.at(clampf((Vector2(p.x, p.z) - a).dot(d) / maxf(d.length_squared(), 1e-6), 0.0, 1.0))
 
 
+## The intact electric feeder that passes closest to `world_pos`, primaries first, or -1.
 func _find_snappable_span(world_pos: Vector3, radius: float) -> int:
-    var cx := int(floor(world_pos.x / SPAN_CELL_M))
-    var cz := int(floor(world_pos.z / SPAN_CELL_M))
-    var best_idx: int = -1
-    var best_d2: float = radius * radius
-    for dz in range(-1, 2):
-        for dx in range(-1, 2):
-            var key := Vector2i(cx + dx, cz + dz)
-            if not _span_bycell.has(key):
-                continue
-            var arr: PackedInt32Array = _span_bycell[key]
-            for sid: int in arr:
-                var s: Dictionary = _spans[sid]
-                if bool(s["broken"]):
+    var best := -1
+    var best_d := radius
+    var g0 := _cell(world_pos.x - radius, world_pos.z - radius, WIRE_CELL_M)
+    var g1 := _cell(world_pos.x + radius, world_pos.z + radius, WIRE_CELL_M)
+    for gx in range(g0.x, g1.x + 1):
+        for gz in range(g0.y, g1.y + 1):
+            for id: int in _wire_cells.get(Vector2i(gx, gz), PackedInt32Array()):
+                var s := _wire_spans[id]
+                if not s.intact or s.is_drop or s.tier == Tier.TELECOM:
                     continue
-                var a_arr: Array = _poles[int(s["a"])]
-                var b_arr: Array = _poles[int(s["b"])]
-                var pa := Vector3(float(a_arr[0]), float(a_arr[1]), float(a_arr[2]))
-                var pb := Vector3(float(b_arr[0]), float(b_arr[1]), float(b_arr[2]))
-                var mid := (pa + pb) * 0.5
-                var d2: float = (Vector2(mid.x, mid.z) - Vector2(world_pos.x, world_pos.z)).length_squared()
-                if d2 < best_d2:
-                    best_d2 = d2
-                    best_idx = sid
-    return best_idx
-
-
-func _build_downed_mesh(pole_pos: Vector3, landing: Vector3) -> MeshInstance3D:
-    # Severed catenary + coiled end on the ground
-    var buf := _WireBuf.new()
-    var p_top: Vector3 = pole_pos + Vector3(0.0, POLE_CROSSARM_Y - 0.15, 0.0)
-    # Drooping section from the insulator down to 2 m above the landing (strong sag -> realistic slack)
-    var p_mid := Vector3(
-        (p_top.x + landing.x) * 0.5,
-        landing.y + 2.4,
-        (p_top.z + landing.z) * 0.5
-    )
-    buf.add_catenary(p_top, p_mid, 1.6, 0.020, 6)
-    buf.add_catenary(p_mid, landing + Vector3(0.0, 0.08, 0.0), 0.8, 0.022, 4)
-    # Coiled loop on the ground: 2 flat loops around the landing point
-    var up := Vector3.UP
-    for loop in range(2):
-        var r: float = 0.30 + 0.12 * float(loop)
-        var steps: int = 8
-        var prev: Vector3
-        for k in range(steps + 1):
-            var ang: float = TAU * float(k) / float(steps)
-            var pt := Vector3(landing.x + r * cos(ang), landing.y + 0.04 + 0.01 * float(loop), landing.z + r * sin(ang))
-            if k > 0:
-                buf.add_catenary(prev, pt, 0.02, 0.020, 2)
-            prev = pt
-    var am: ArrayMesh = buf.to_array_mesh()
-    if am == null:
-        return null
-    var mi := MeshInstance3D.new()
-    mi.name = "DownedLine"
-    mi.mesh = am
-    mi.material_override = _wire_mat_hv
-    mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-    mi.visibility_range_end = WIRE_CULL_M
-    return mi
+                var at := _nearest_on_span(s, world_pos)
+                var d := Vector2(at.x - world_pos.x, at.z - world_pos.z).length() + (0.0 if s.is_primary else 0.5)
+                if d < best_d:
+                    best_d = d
+                    best = id
+    return best
 
 
 # ---------------------------------------------------------------------------
 # HAZARD / HOOK API
 # ---------------------------------------------------------------------------
+
+## How far `p` is from the end on the ground, or from any stretch of the wire hanging within reach.
+func _hazard_gap(dl: DownedLine, p: Vector3) -> float:
+    var best := Vector2(dl.pos.x - p.x, dl.pos.z - p.z).length()
+    for q in dl.pts:
+        if q.y < p.y + 2.3:
+            best = minf(best, Vector2(q.x - p.x, q.z - p.z).length())
+    return best
+
 
 func check_hazard_near(actor_pos: Vector3, water_stream_hit: Vector3 = Vector3.INF) -> Dictionary:
     var out: Dictionary = {
@@ -811,9 +1609,8 @@ func check_hazard_near(actor_pos: Vector3, water_stream_hit: Vector3 = Vector3.I
         "line_id": 0,
         "dist_m": INF,
     }
-    var water_check: bool = water_stream_hit.x != INF
-    for dl: DownedLine in _downed:
-        var d: float = Vector2(dl.pos.x - actor_pos.x, dl.pos.z - actor_pos.z).length()
+    for dl in _downed:
+        var d := _hazard_gap(dl, actor_pos)
         if d < float(out["dist_m"]):
             out["dist_m"] = d
             out["line_id"] = dl.id
@@ -821,13 +1618,39 @@ func check_hazard_near(actor_pos: Vector3, water_stream_hit: Vector3 = Vector3.I
             out["arcing_now"] = dl.arc_active
         if d <= HAZARD_ZONE_10M:
             out["in_perimeter_10m"] = true
-        if dl.energized and d <= HAZARD_ELECTROCUTION_M:
+        if dl.energized and d <= dl.lethal_r:
             out["electrocution_zone"] = true
-        if water_check and dl.energized:
-            var dw: float = Vector2(dl.pos.x - water_stream_hit.x, dl.pos.z - water_stream_hit.z).length()
-            if dw <= HAZARD_WATER_STREAM_M:
-                out["water_arc_danger"] = true
+        if dl.energized and water_stream_hit.x != INF \
+                and Vector2(dl.pos.x - water_stream_hit.x, dl.pos.z - water_stream_hit.z).length() <= HAZARD_WATER_STREAM_M:
+            out["water_arc_danger"] = true
     return out
+
+
+## Current through the legs of a firefighter on foot inside the step-potential radius: a burn near the edge, fatal near the wire.
+func _shock_player(delta: float) -> void:
+    if not is_instance_valid(_player):
+        _player = null
+        if get_parent() != null:
+            for n in get_parent().get_children():
+                if n is PlayerController:
+                    _player = n
+        if _player == null:
+            return
+    if not _player.is_active or _player.is_god_mode or _player.is_incapacitated or _player._revive_grace > 0.0:
+        return
+    var at := _player.global_position
+    var worst := 0.0
+    for dl in _downed:
+        if dl.energized and absf(dl.pos.y - at.y) < 5.0:
+            worst = maxf(worst, 1.0 - _hazard_gap(dl, at) / dl.lethal_r)
+    if worst <= 0.0:
+        return
+    if _warn_t <= 0.0:
+        _warn_t = 4.0
+        live_wire_shock_warning.emit(at, "step_potential")
+    _player.health_pct = maxf(0.0, _player.health_pct - lerpf(18.0, 400.0, worst * worst) * delta)
+    if _player.health_pct <= 0.0:
+        _player._incapacitate("electrocution")
 
 
 func apply_radiant_heat_to_lines(fire_pos: Vector3, hrr_kw: float, delta: float) -> void:
@@ -839,128 +1662,156 @@ func apply_radiant_heat_to_lines(fire_pos: Vector3, hrr_kw: float, delta: float)
     var dwell: float = float(_radiant_dwell.get(sid, 0.0)) + delta
     _radiant_dwell[sid] = dwell
     if dwell >= RADIANT_SNAP_DWELL_S:
-        _radiant_dwell.erase(sid)
-        snap_powerline_near(fire_pos, "radiant_heat", true)
+        snap_powerline_near(_nearest_on_span(_wire_spans[sid], fire_pos), "radiant_heat", true)
 
 
-func on_tree_fell(tip_pos: Vector3) -> void:
-    var sid: int = _find_snappable_span(tip_pos, TREE_SNAP_RADIUS_M)
-    if sid >= 0:
-        snap_powerline_near(tip_pos, "tree_fell", true)
+## The tree rooted at `root_pos` has come down. Wires it still holds tear or spring back; wires it never touched stay up.
+func on_tree_fell(root_pos: Vector3) -> void:
+    for id: int in _tension.keys():
+        var t: Tension = _tension[id]
+        if t.tree_base.distance_to(root_pos) < TREE_SNAP_RADIUS_M * 0.25:
+            _settle(t)
+
+
+func _settle(t: Tension) -> void:
+    if t.pull > 0.45:
+        _rip(t, "tree_fell")
+    else:
+        _release(t)
 
 
 func on_pole_struck(pole_pos: Vector3) -> void:
-    var sid: int = _find_snappable_span(pole_pos, POLE_STRUCK_RADIUS_M)
-    if sid >= 0:
+    if _find_snappable_span(pole_pos, POLE_STRUCK_RADIUS_M) >= 0:
         snap_powerline_near(pole_pos, "pole_struck", true)
 
 
 func request_pge_deenergize(line_id: int = -1, instant: bool = false) -> void:
-    if instant:
+    if instant or not is_inside_tree():
         _do_deenergize(line_id)
         return
-    var tree: SceneTree = get_tree()
-    if tree == null:
-        _do_deenergize(line_id)
-        return
-    var t := tree.create_timer(_rng.randf_range(2.0, 5.5))
-    t.timeout.connect(func() -> void: _do_deenergize(line_id))
+    get_tree().create_timer(_rng.randf_range(2.0, 5.5)).timeout.connect(_do_deenergize.bind(line_id))
 
 
+## Opening the cutout kills both ends of the break.
 func _do_deenergize(line_id: int) -> void:
-    for dl: DownedLine in _downed:
-        if line_id >= 0 and dl.id != line_id:
-            continue
-        if not dl.energized:
+    for dl in _downed:
+        if (line_id >= 0 and dl.id != line_id and dl.partner != line_id) or not dl.energized:
             continue
         dl.energized = false
-        if dl.arc_active:
-            _end_arc(dl)
+        _end_arc(dl)
         line_deenergized.emit(dl.id, dl.pos)
 
 
 func reset_all() -> void:
-    for dl: DownedLine in _downed:
-        if dl.mesh_node != null and is_instance_valid(dl.mesh_node):
-            dl.mesh_node.queue_free()
-        if dl.light != null and is_instance_valid(dl.light):
-            dl.light.queue_free()
-        if dl.arc_fx_root != null and is_instance_valid(dl.arc_fx_root):
-            dl.arc_fx_root.queue_free()
-    _downed.clear()
+    for id: int in _tension.keys():
+        _release(_tension[id])
+    while not _downed.is_empty():
+        _remove_downed(_downed.pop_back())
+    for e in _fx:
+        if is_instance_valid(e["node"]):
+            (e["node"] as Node).queue_free()
+    _fx.clear()
+    _sweeps.clear()
     _active_arcs = 0
     _radiant_dwell.clear()
-    # Restore intact spans
-    for s: Dictionary in _spans:
-        s["broken"] = false
-        s["downed_id"] = 0
+    for v in _voices:
+        v.stop()
+    var changed: Dictionary = {}
+    for s in _wire_spans:
+        if s.intact:
+            continue
+        s.intact = true
+        s.downed_id = 0
+        for v in range(s.vert_start, s.vert_start + s.vert_count):
+            s.mesh_ref.live[v] = s.mesh_ref.verts[v]
+        changed[s.mesh_ref] = true
+    for c: WireChunk in changed:
+        c.commit()
+    stats["active_downed_wires"] = 0
 
 
 func _exit_tree() -> void:
-    # V15 RID-leak audit: explicitly free every downed-line mesh & arc light before the node is wiped.
-    # Children of self (multimesh nodes, wire chunks, pole body) are released automatically by Godot,
-    # but downed-line mesh/light nodes sometimes outlive their parent if emitted via deferred signals.
-    for dl: DownedLine in _downed:
-        if dl.mesh_node != null and is_instance_valid(dl.mesh_node):
-            dl.mesh_node.queue_free()
-        if dl.light != null and is_instance_valid(dl.light):
-            dl.light.queue_free()
-        if dl.arc_fx_root != null and is_instance_valid(dl.arc_fx_root):
-            dl.arc_fx_root.queue_free()
-    _downed.clear()
-    _active_arcs = 0
-    _radiant_dwell.clear()
-    _pole_grid.clear()
-    _span_bycell.clear()
+    if _bake_task >= 0:
+        WorkerThreadPool.wait_for_task_completion(_bake_task)
+        _bake_task = -1
 
 
 # ---------------------------------------------------------------------------
-# PROCESS — intermittent-arc state machine, 60 Hz hum proximity, FX lifecycle
+# PROCESS
 # ---------------------------------------------------------------------------
 
 func _process(delta: float) -> void:
-    if not _tick_enabled:
-        return
-    _tick_downed(delta)
+    if _tick_enabled:
+        _tick_downed(delta)
 
 
 func _tick_downed(delta: float) -> void:
-    for dl: DownedLine in _downed:
-        if not dl.energized:
-            continue
-        if dl.arc_mode == ArcMode.SILENT_LIVE:
-            # Zero sparks, zero light. (Audio hum handled by callers that sample _hum_gain_for().)
+    for i in range(_fx.size() - 1, -1, -1):
+        _fx[i]["left"] -= delta
+        if _fx[i]["left"] <= 0.0:
+            if is_instance_valid(_fx[i]["node"]):
+                (_fx[i]["node"] as Node).queue_free()
+            _fx.remove_at(i)
+    for id: int in _tension.keys():
+        var t: Tension = _tension[id]
+        t.idle += delta
+        if t.idle > SNAG_FORGET_S:                       # the tree was cut up or taken away
+            _settle(t)
+    if _downed.is_empty():
+        return
+    _warn_t -= delta
+    _hazard_t += delta
+    if _hazard_t >= 0.1:
+        _shock_player(_hazard_t)
+        _hazard_t = 0.0
+    for dl in _downed:
+        if dl.arc_active or not dl.still:
+            _step_rope(dl, delta)
+        if dl.glow != null and dl.glow.visible:
+            dl.heat = 1.0 if dl.arc_active else maxf(0.0, dl.heat - delta * 0.7)
+            var flicker := _rng.randf_range(0.55, 1.0) if dl.arc_active else 1.0
+            ((dl.glow.mesh as PlaneMesh).material as StandardMaterial3D).albedo_color = Color(1.0, 1.0, 1.0, dl.heat * flicker)
+            dl.glow.visible = dl.heat > 0.0
+        if not dl.energized or dl.arc_mode == ArcMode.SILENT_LIVE:
             continue
         dl.arc_timer -= delta
+        if dl.arc_timer > 0.0:
+            continue
         if dl.arc_active:
-            if dl.arc_timer <= 0.0:
-                _end_arc(dl)
-                dl.arc_active = false
-                dl.arc_timer = _rng.randf_range(ARC_REST_MIN_S, ARC_REST_MAX_S)
+            _end_arc(dl)
+            dl.arc_timer = _rng.randf_range(ARC_REST_MIN_S, ARC_REST_MAX_S)
         else:
-            if dl.arc_timer <= 0.0:
-                dl.arc_active = true
-                dl.arc_timer = _rng.randf_range(ARC_ACTIVE_MIN_S, ARC_ACTIVE_MAX_S)
-                dl.arc_count += 1
-                _begin_arc(dl)
+            dl.arc_timer = _rng.randf_range(ARC_ACTIVE_MIN_S, ARC_ACTIVE_MAX_S)
+            _begin_arc(dl)
 
 
 func _begin_arc(dl: DownedLine) -> void:
-    # Max 2 concurrent OmniLight3D + visible HDR blue-white electric plasma arc & spark shower (ZERO orange wood fire!)
-    if _active_arcs < LIGHT_POOL_SIZE and not _headless_mode:
-        var ol := OmniLight3D.new()
-        ol.name = "ArcFlash"
-        ol.light_color = Color(0.58, 0.82, 1.0)
-        ol.light_energy = 24.0
-        ol.omni_range = 13.0
-        ol.shadow_enabled = false
-        ol.position = dl.pos + Vector3(0.0, 0.25, 0.0)
-        add_child(ol)
-        dl.light = ol
-        _active_arcs += 1
-    if not _headless_mode and dl.arc_fx_root == null:
-        dl.arc_fx_root = _spawn_arc_plasma_fx(dl.pos)
+    dl.arc_active = true
+    dl.arc_count += 1
+    if dl.glow != null:
+        dl.glow.visible = true
+        dl.heat = 1.0
+    if not _headless_mode:
+        if _active_arcs < LIGHT_POOL_SIZE and dl.light == null:
+            dl.light = _arc_light(dl.pos + Vector3(0.0, 0.25, 0.0), 24.0)
+            _active_arcs += 1
+        if dl.arc_fx_root == null:
+            dl.arc_fx_root = _spawn_arc_plasma_fx(dl.pos)
+    if dl.sizzle == null:
+        dl.sizzle = _play("sizzle", dl.pos, 3.0 if dl.is_primary else -4.0, _rng.randf_range(0.9, 1.1))
     electrical_arc_ignition.emit(dl.pos)
+
+
+func _arc_light(at: Vector3, energy: float) -> OmniLight3D:
+    var ol := OmniLight3D.new()
+    ol.name = "ArcFlash"
+    ol.light_color = Color(0.58, 0.82, 1.0)
+    ol.light_energy = energy
+    ol.omni_range = 13.0
+    ol.shadow_enabled = false
+    ol.position = at
+    add_child(ol)
+    return ol
 
 
 func _spawn_arc_plasma_fx(pos: Vector3) -> Node3D:
@@ -1039,42 +1890,181 @@ func _spawn_arc_plasma_fx(pos: Vector3) -> Node3D:
     return root
 
 
+## At an insulator: a few sparks off a straining tie wire, or the flash as 12.4 kV lets go.
+func _spawn_burst(at: Vector3, flash: bool) -> void:
+    if _headless_mode:
+        return
+    while _fx.size() >= MAX_FX:
+        var old: Dictionary = _fx.pop_front()
+        if is_instance_valid(old["node"]):
+            (old["node"] as Node).queue_free()
+    var root := _spawn_arc_plasma_fx(at)
+    if flash:
+        root.scale = Vector3.ONE * 2.2
+        _fx.append({"node": _arc_light(at, 40.0), "left": 0.22})
+    else:
+        for n in root.get_children():
+            if n is MeshInstance3D:
+                (n as MeshInstance3D).visible = false
+    _fx.append({"node": root, "left": 0.55 if flash else 0.4})
+
+
 func force_arc_now(line_id: int = -1, duration_s: float = 2.0) -> bool:
-    for dl: DownedLine in _downed:
-        if line_id >= 0 and dl.id != line_id:
-            continue
-        if not dl.energized:
+    for dl in _downed:
+        if (line_id >= 0 and dl.id != line_id) or not dl.energized:
             continue
         dl.arc_mode = ArcMode.INTERMITTENT_ARC
-        dl.arc_active = true
         dl.arc_timer = duration_s
-        dl.arc_count += 1
         _begin_arc(dl)
         return true
     return false
 
 
 func _end_arc(dl: DownedLine) -> void:
-    if dl.light != null and is_instance_valid(dl.light):
-        dl.light.queue_free()
+    dl.arc_active = false
+    if dl.light != null:
         _active_arcs = maxi(0, _active_arcs - 1)
+        if is_instance_valid(dl.light):
+            dl.light.queue_free()
     dl.light = null
     if dl.arc_fx_root != null and is_instance_valid(dl.arc_fx_root):
         dl.arc_fx_root.queue_free()
     dl.arc_fx_root = null
+    if dl.sizzle != null and dl.sizzle.stream == _wavs.get("sizzle"):
+        dl.sizzle.stop()
+    dl.sizzle = null
 
 
 # 60 Hz electrical hum gain sampler: callers (boec_radio_audio, player HUD, etc.) can query
 # how close any energized downed line is and mix a low-volume 60 Hz buzz. Returns [0,1].
 func hum_gain_for(actor_pos: Vector3) -> float:
     var best: float = 0.0
-    for dl: DownedLine in _downed:
-        if not dl.energized:
-            continue
-        var d: float = dl.pos.distance_to(actor_pos)
-        if d < HAZARD_HUM_M:
-            best = maxf(best, 1.0 - d / HAZARD_HUM_M)
+    for dl in _downed:
+        if dl.energized:
+            best = maxf(best, 1.0 - dl.pos.distance_to(actor_pos) / HAZARD_HUM_M)
     return best
+
+
+# ---------------------------------------------------------------------------
+# SOUND
+# ---------------------------------------------------------------------------
+
+func _build_audio() -> void:
+    for i in range(6):
+        var p := AudioStreamPlayer3D.new()
+        p.name = "Wire_Voice_%d" % i
+        p.unit_size = 9.0
+        p.max_distance = 140.0
+        add_child(p)
+        _voices.append(p)
+    _bake_task = WorkerThreadPool.add_task(_bake_audio)
+
+
+func _play(sound: String, at: Vector3, volume_db: float, pitch: float) -> AudioStreamPlayer3D:
+    if _voices.is_empty() or not is_inside_tree():
+        return null
+    if _bake_task >= 0:
+        WorkerThreadPool.wait_for_task_completion(_bake_task)
+        _bake_task = -1
+    var p := _voices[_voice_i]
+    for i in range(_voices.size()):                      # a free one if there is one
+        if not _voices[(_voice_i + i) % _voices.size()].playing:
+            p = _voices[(_voice_i + i) % _voices.size()]
+            break
+    _voice_i = (_voice_i + 1) % _voices.size()
+    p.stream = _wavs[sound]
+    p.global_position = at
+    p.volume_db = volume_db
+    p.pitch_scale = pitch
+    p.play()
+    return p
+
+
+## Worker thread. creak: a wire coming taut. bang: the arc flash. sizzle: 120 Hz buzz and crackle, looped.
+func _bake_audio() -> void:
+    var rng := RandomNumberGenerator.new()
+    rng.seed = 12400
+    var creak := PackedFloat32Array()
+    creak.resize(int(0.8 * SAMPLE_RATE))
+    var phase := 0.0
+    for i in range(creak.size()):
+        var t := float(i) / SAMPLE_RATE
+        phase += TAU * (170.0 + 260.0 * t) / SAMPLE_RATE
+        creak[i] = (sin(phase) + 0.5 * sin(phase * 2.71) + 0.3 * sin(phase * 5.13)) * exp(-3.5 * t) + rng.randf_range(-0.5, 0.5) * exp(-60.0 * fmod(t, 0.07))* (0.8 - t)
+    _wavs["creak"] = _wav(creak, false)
+    var bang := PackedFloat32Array()
+    bang.resize(int(1.3 * SAMPLE_RATE))
+    var low := 0.0
+    for i in range(bang.size()):
+        var t := float(i) / SAMPLE_RATE
+        var white := rng.randf_range(-1.0, 1.0)
+        low += (white - low) * 0.08
+        bang[i] = white * exp(-45.0 * t) + low * 4.0 * exp(-5.0 * t) + sin(TAU * 58.0 * t) * exp(-9.0 * t) + signf(sin(TAU * 120.0 * t)) * 0.25 * exp(-6.0 * t) * rng.randf()
+    _wavs["bang"] = _wav(bang, false)
+    var sizzle := PackedFloat32Array()
+    sizzle.resize(SAMPLE_RATE)                           # one second holds whole periods of 120 Hz, so it loops without a click
+    var snap := 0.0
+    for i in range(sizzle.size()):
+        if rng.randf() < 0.004:
+            snap = rng.randf_range(0.5, 1.6)
+        snap *= 0.985
+        var buzz := absf(sin(TAU * 60.0 * i / SAMPLE_RATE))
+        sizzle[i] = rng.randf_range(-1.0, 1.0) * (0.35 * buzz * buzz + snap) + 0.3 * sin(TAU * 120.0 * i / SAMPLE_RATE)
+    _wavs["sizzle"] = _wav(sizzle, true)
+
+
+static func _wav(mix: PackedFloat32Array, loops: bool) -> AudioStreamWAV:
+    var bytes := PackedByteArray()
+    bytes.resize(mix.size() * 2)
+    for i in range(mix.size()):
+        var fade := 1.0 if loops else minf(1.0, float(mix.size() - i) / 400.0)
+        bytes.encode_s16(i * 2, int(tanh(mix[i]) * 0.85 * fade * 32767.0))
+    var w := AudioStreamWAV.new()
+    w.format = AudioStreamWAV.FORMAT_16_BITS
+    w.mix_rate = SAMPLE_RATE
+    w.data = bytes
+    if loops:
+        w.loop_mode = AudioStreamWAV.LOOP_FORWARD
+        w.loop_end = mix.size()
+    return w
+
+
+# ---------------------------------------------------------------------------
+# WIRE BUFFER
+# ---------------------------------------------------------------------------
+
+## Three-sided tubes along polylines, for the few wires that move.
+class _WireBuf:
+    var verts := PackedVector3Array()
+    var norms := PackedVector3Array()
+    var idx := PackedInt32Array()
+
+    func add_polyline(line: PackedVector3Array, radius: float) -> void:
+        var v := verts.size()
+        var side := Vector3.RIGHT
+        for i in range(line.size()):
+            var dir := (line[mini(i + 1, line.size() - 1)] - line[maxi(i - 1, 0)]).normalized()
+            var flat := Vector3(-dir.z, 0.0, dir.x)
+            if flat.length() > 0.05:
+                side = flat.normalized()
+            var up := side.cross(dir).normalized()
+            for n: Vector3 in [up, side * 0.866 - up * 0.5, side * -0.866 - up * 0.5]:
+                verts.append(line[i] + n * radius)
+                norms.append(n)
+        for i in range(line.size() - 1):
+            for k in range(3):
+                var j := (k + 1) % 3
+                idx.append_array([v + k, v + 3 + k, v + 3 + j, v + k, v + 3 + j, v + j])
+            v += 3
+
+    func write_to(am: ArrayMesh) -> void:
+        am.clear_surfaces()
+        var arr: Array = []
+        arr.resize(Mesh.ARRAY_MAX)
+        arr[Mesh.ARRAY_VERTEX] = verts
+        arr[Mesh.ARRAY_NORMAL] = norms
+        arr[Mesh.ARRAY_INDEX] = idx
+        am.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arr)
 
 
 # ---------------------------------------------------------------------------
@@ -1085,20 +2075,32 @@ func debug_set_tick_enabled(enabled: bool) -> void:
     _tick_enabled = enabled
 
 
-func get_downed_line(line_id: int) -> Dictionary:
-    for dl: DownedLine in _downed:
+func _line(line_id: int) -> DownedLine:
+    for dl in _downed:
         if dl.id == line_id:
-            return {
-                "id": dl.id,
-                "pos": dl.pos,
-                "energized": dl.energized,
-                "arc_mode": "intermittent_arc" if dl.arc_mode == ArcMode.INTERMITTENT_ARC else "silent_live",
-                "arc_active": dl.arc_active,
-                "arc_count": dl.arc_count,
-                "cause": dl.cause,
-                "span_idx": dl.span_idx,
-            }
-    return {}
+            return dl
+    return null
+
+
+func get_downed_line(line_id: int) -> Dictionary:
+    var dl := _line(line_id)
+    if dl == null:
+        return {}
+    return {
+        "id": dl.id,
+        "pos": dl.pos,
+        "anchor": dl.anchor,
+        "tip": dl.pts[dl.pts.size() - 1],
+        "energized": dl.energized,
+        "is_primary": dl.is_primary,
+        "lethal_radius_m": dl.lethal_r,
+        "arc_mode": "intermittent_arc" if dl.arc_mode == ArcMode.INTERMITTENT_ARC else "silent_live",
+        "arc_active": dl.arc_active,
+        "arc_count": dl.arc_count,
+        "cause": dl.cause,
+        "span_idx": dl.span_idx,
+        "partner_id": dl.partner,
+    }
 
 
 func debug_step(delta: float, steps: int = 1) -> void:

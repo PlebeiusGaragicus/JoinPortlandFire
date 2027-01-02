@@ -28,10 +28,15 @@ const RAMP_INTERVAL: float = 0.5
 const NORTH := Vector3(0.0, 0.0, 1.0)    # Building on north side of street, facade looks south (+Z)
 const SOUTH := Vector3(0.0, 0.0, -1.0)   # Building on south side of street, facade looks north (-Z)
 
-## V16 3D Hero Landmark footprints where flat procedural storefront plaques must NEVER be double-placed:
-## Tom's Restaurant & Bar (3871 SE Division St, v16_hero_toms_bar.glb: X in [-56.4..-34.2], Z in [604.6..641.6])
+## V16 3D Hero Landmark footprints where flat procedural storefront plaques & walk-in suites must NEVER be double-placed:
 const HERO_EXCLUSION_RECTS: Array[Rect2] = [
 	Rect2(-56.4, 604.6, 22.2, 37.0),     # Tom's Restaurant & Bar (3871 SE Division St)
+	Rect2(512.0, -651.5, 36.5, 25.0),    # The Horse Brass Pub & Old Belmont Square (4520-4534 SE Belmont St)
+	Rect2(386.0, -651.4, 17.2, 39.6),    # Movie Madness Video & More (4320 SE Belmont St)
+	Rect2(-666.0, -687.5, 62.5, 31.7),   # H Mart Belmont / 1929 Belmont Dairy (3301 SE Belmont St)
+	Rect2(-507.6, -688.2, 42.4, 31.4),   # Avalon Theatre & Wunderland Arcade (3433-3451 SE Belmont St)
+	Rect2(487.2, -954.4, 17.4, 30.4),    # Belmont Station Biercafe & Bottle Shop (4500 SE Stark St)
+	Rect2(-1134.0, -1005.0, 46.0, 33.0), # The Goodfoot Pub & Baby Doll Pizza (2821-2845 SE Stark St)
 ]
 
 ## Verified road centerlines + asphalt half-widths [ax, az, bx, bz, hw] across Belmont, Stark,

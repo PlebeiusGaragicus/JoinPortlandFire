@@ -35,6 +35,12 @@ const CHARGED_PSI := 20.0
 const SECTION_M := 15.24                       # 50 ft
 const PRECONNECT_M := 61.0                     # 200 ft
 const SUPPLY_BED_M := 182.88                   # 600 ft
+# V16 Phase 4C: Authentic PF&R 100-ft shoulder-loaded Minute-Man / flat attack hose pack (8 folds x 3.81 m)
+const SHOULDER_LOAD_M := 30.48
+const SHOULDER_FOLDS := 8
+const SHOULDER_FOLD_M := 3.81
+const SHOULDER_PAYOUT_STEP_M := 0.50
+const SHOULDER_AUTO_DROP_RATIO := 0.02
 const LAY_HEIGHT := 0.055
 const PRESSURE_SWELL := 1.32
 const TAIL_REACH_M := 3.9                      # Widened ~39% for effortless rear bed pickup
@@ -157,6 +163,13 @@ class HoseLine:
 	var mm_f: MultiMeshInstance3D
 	var mm_m: MultiMeshInstance3D
 	var nozzle: Node3D               # Nozzle lying on the ground at end b
+	# V16 Phase 4C: 100-ft shoulder-loaded Minute-Man payout state
+	var shoulder_carrying: bool = false
+	var shoulder_paid_out_m: float = 0.0
+	var shoulder_last_folds: int = 0
+	var shoulder_anchor_pos: Vector3 = Vector3.ZERO
+	var shoulder_anchor_valid: bool = false
+	var shoulder_color: Color = Color(0.88, 0.72, 0.14)
 
 	func length() -> float:
 		return cs[cs.size() - 1] - cs[0] if cs.size() > 1 else 0.0
@@ -205,6 +218,7 @@ var _is_spraying_held: bool = false
 var _hud_visible: bool = true
 var _sim_hud_ref: Node = null
 var _sim_hud_checked: bool = false
+var _ff_char: Node3D = null
 var _hand: Vector3 = Vector3.INF
 var _rig_last: Transform3D
 var _meshes: Dictionary = {}
@@ -403,6 +417,100 @@ func get_active_snap_pulse_count() -> int:
 	return _snap_pulses.size()
 
 
+## Optional explicit binding for tests or custom rigs; automatically discovered from the parent scene otherwise.
+func set_firefighter_character(ff: Node3D) -> void:
+	_ff_char = ff
+	_sync_shoulder_visual()
+
+
+## Live 100-ft PF&R Minute-Man shoulder-load state for HUD feedback & automated verification.
+func get_shoulder_load_state() -> Dictionary:
+	if held_line != null and held_line.kind == "attack" and held_line.shoulder_carrying:
+		var paid := clampf(held_line.shoulder_paid_out_m, 0.0, SHOULDER_LOAD_M)
+		var rem := clampf(1.0 - paid / SHOULDER_LOAD_M, 0.0, 1.0)
+		return {
+			"carrying": true,
+			"remaining_ratio": rem,
+			"folds_remaining": _calc_folds_remaining(rem, true),
+			"paid_out_m": paid,
+			"total_load_m": SHOULDER_LOAD_M,
+		}
+	var last_paid := clampf(held_line.shoulder_paid_out_m, 0.0, SHOULDER_LOAD_M) if (held_line != null and held_line.kind == "attack") else 0.0
+	return {
+		"carrying": false,
+		"remaining_ratio": 0.0,
+		"folds_remaining": 0,
+		"paid_out_m": last_paid,
+		"total_load_m": SHOULDER_LOAD_M,
+	}
+
+
+## Cleanly drop any remaining shoulder-loaded fold onto the pavement and bring the pistol-grip nozzle into hands.
+func drop_shoulder_load(reason: String = "manual") -> bool:
+	if held_line == null or not held_line.shoulder_carrying:
+		return false
+	_drop_shoulder_load(held_line, reason)
+	return true
+
+
+static func _calc_folds_remaining(remaining_ratio: float, carrying: bool) -> int:
+	if not carrying or remaining_ratio <= 0.0:
+		return 0
+	return clampi(roundi(clampf(remaining_ratio, 0.0, 1.0) * float(SHOULDER_FOLDS)), 1, SHOULDER_FOLDS)
+
+
+func _get_firefighter() -> Node3D:
+	if is_instance_valid(_ff_char):
+		return _ff_char
+	var p := get_parent()
+	if p != null:
+		var pl = p.get("player")
+		if pl is Object:
+			var ch = (pl as Object).get("character")
+			if ch is Node3D and (ch as Node3D).has_method("set_shoulder_hose_load"):
+				_ff_char = ch as Node3D
+				return _ff_char
+		for nm: String in ["FirefighterVisual", "FirefighterCharacterAAA"]:
+			var found := p.find_child(nm, true, false)
+			if found is Node3D and found.has_method("set_shoulder_hose_load"):
+				_ff_char = found as Node3D
+				return _ff_char
+	return null
+
+
+func _sync_shoulder_visual() -> void:
+	var ff := _get_firefighter()
+	if not is_instance_valid(ff) or not ff.has_method("set_shoulder_hose_load"):
+		return
+	if held_line != null and held_line.kind == "attack" and held_line.shoulder_carrying:
+		var rem := clampf(1.0 - held_line.shoulder_paid_out_m / SHOULDER_LOAD_M, 0.0, 1.0)
+		ff.call("set_shoulder_hose_load", true, rem, held_line.shoulder_color)
+	else:
+		ff.call("set_shoulder_hose_load", false, 0.0, Color(0.88, 0.72, 0.14))
+
+
+func _drop_shoulder_load(l: HoseLine, reason: String) -> void:
+	if not l.shoulder_carrying:
+		return
+	l.shoulder_carrying = false
+	l.shoulder_last_folds = 0
+	if reason == "depleted":
+		l.shoulder_paid_out_m = SHOULDER_LOAD_M
+	_sync_shoulder_visual()
+	if reason != "reset" and reason != "stow":
+		_play("shoulder_drop", _hand if _hand != Vector3.INF else l.pts[l.pts.size() - 1])
+	if l.pts.size() >= 1 and l == held_line:
+		_controls(l)
+		_rebuild(l, maxi(l.cp.size() - l.n_b - 6, 0))
+	if reason == "depleted":
+		_notify("100 ft Minute-Man shoulder load deployed — pistol-grip nozzle in hands!")
+	elif reason == "charged":
+		_notify("Line charged — remaining shoulder fold dropped, nozzle ready!")
+	elif reason == "nozzle_open":
+		_notify("Shoulder load dropped — pistol-grip nozzle in hands!")
+	_update_pressures()
+
+
 func get_hose_path(line_id: String) -> PackedVector3Array:
 	## Ground waypoints of a line, by preconnect id or the numeric id from get_status_summary().
 	for l in lines:
@@ -452,7 +560,11 @@ func _update_pressures() -> void:
 		var hyd := l.end_of("hydrant")
 		if hyd and (hydrant_states[hyd.hydrant] as Hydrant).valve_open:
 			psi = maxf(psi, HYDRANT_PSI)
-		l.psi = psi
+		if l.shoulder_carrying:
+			# Keep flat Minute-Man accordion bundle dry on shoulder until 100 ft pays out or player opens nozzle/drops load
+			l.psi = 0.0
+		else:
+			l.psi = psi
 		if l.press != (1.0 if l.charged() else 0.0):
 			set_process(true)
 	var flowing := is_hydrant_supply_flowing()
@@ -626,6 +738,8 @@ func handle_tool_dropped(tool_id: String, _world_pos: Vector3) -> Dictionary:
 	var out := _result()
 	if held_line == null or not (tool_id == SUPPLY or tool_id in HOSELINES):
 		return out
+	if held_line.shoulder_carrying:
+		_drop_shoulder_load(held_line, "dropped")
 	_ground_held_end()
 	_empty_hands(out)
 	out.unequip = false                            # the player controller already emptied the hands
@@ -655,6 +769,7 @@ func reset_all() -> void:
 		if _wrench_pocketed:
 			compartments.restock(WRENCH)
 	_wrench_pocketed = false
+	_sync_shoulder_visual()
 	_update_pressures()
 	_update_bed_load()
 	_update_nozzle_telemetry()
@@ -983,7 +1098,20 @@ func _joint_near(pos: Vector3, reach: float, aim_origin: Vector3 = Vector3.ZERO,
 func _on_preconnect_taken(line_id: String, side: int) -> void:
 	_on_preconnect_returned(line_id)
 	var l := _new_line("attack", HoseEnd.make("crosslay", line_id, -1, side), PRECONNECT_M, line_id)
+	# Always mount the 100-ft (30.48 m) 8-fold PF&R flat / Minute-Man shoulder load when pulling off the crosslay;
+	# line stays dry on shoulder while folds pay out, and instantly charges when depleted or when the nozzle opens.
+	l.shoulder_carrying = true
+	l.shoulder_paid_out_m = 0.0
+	l.shoulder_last_folds = SHOULDER_FOLDS
+	l.shoulder_color = Color(0.88, 0.72, 0.14) if line_id != "preconnect_2" else Color(0.14, 0.36, 0.78)
+	var ff := _get_firefighter()
+	if is_instance_valid(ff) and ff.is_inside_tree() and _flat(ff.global_position, l.pts[0]) <= 4.5:
+		l.shoulder_anchor_pos = ff.global_position
+	else:
+		l.shoulder_anchor_pos = l.pts[0]
+	l.shoulder_anchor_valid = true
 	_hold(l, l.pts[0] + Vector3(0.0, 1.0, 0.0))
+	_sync_shoulder_visual()
 	_update_pressures()
 
 
@@ -1043,9 +1171,11 @@ func _remove_line(l: HoseLine) -> void:
 			h.line = null
 			h.valve_open = false
 	if held_line == l:
+		l.shoulder_carrying = false
 		held_line = null
 		_at_limit = false
 		_is_spraying_held = false
+		_sync_shoulder_visual()
 	lines.erase(l)
 	l.root.queue_free()
 	_update_nozzle_telemetry()
@@ -1066,9 +1196,12 @@ func _ground_held_end() -> void:
 	var l := held_line
 	if l == null:
 		return
+	if l.shoulder_carrying:
+		l.shoulder_carrying = false
 	held_line = null
 	_at_limit = false
 	_is_spraying_held = false
+	_sync_shoulder_visual()
 	l.b = HoseEnd.make("ground")
 	var last := l.pts[l.pts.size() - 1]
 	var run := Vector3(_hand.x - last.x, 0.0, _hand.z - last.z)
@@ -1248,6 +1381,8 @@ func update_held_hose(nozzle_world_pos: Vector3, is_spraying: bool, delta: float
 	_is_spraying_held = is_spraying and l.kind == "attack"
 	if l.kind == "attack" and compartments:
 		compartments.animate_nozzle(delta, is_spraying and l.charged())
+	if l.shoulder_carrying and is_spraying:
+		_drop_shoulder_load(l, "nozzle_open")
 	if nozzle_world_pos.distance_squared_to(_hand) < 0.000016:
 		_update_nozzle_telemetry()
 		return
@@ -1260,6 +1395,8 @@ func update_held_hose(nozzle_world_pos: Vector3, is_spraying: bool, delta: float
 		_wrench_pocketed = false
 		held_end_lost.emit(tool)
 		return
+	if l.shoulder_carrying:
+		_advance_shoulder_payout(l, _hand)
 	var dirty := _lay_to(l, _hand)
 	var over := l.length() - l.max_len
 	if over > 0.0 and _pull_taut(l):
@@ -1271,6 +1408,39 @@ func update_held_hose(nozzle_world_pos: Vector3, is_spraying: bool, delta: float
 	if l.kind == "supply" and l.a.state == "bed":
 		_update_bed_load()
 	_update_nozzle_telemetry()
+
+
+func _advance_shoulder_payout(l: HoseLine, pos: Vector3) -> void:
+	if not l.shoulder_anchor_valid:
+		l.shoulder_anchor_pos = pos
+		l.shoulder_anchor_valid = true
+		return
+	var step_d := _flat(l.shoulder_anchor_pos, pos)
+	if step_d < 0.12:
+		return
+	l.shoulder_paid_out_m = minf(l.shoulder_paid_out_m + step_d, SHOULDER_LOAD_M)
+	l.shoulder_anchor_pos = pos
+	var rem := clampf(1.0 - l.shoulder_paid_out_m / SHOULDER_LOAD_M, 0.0, 1.0)
+	if rem <= SHOULDER_AUTO_DROP_RATIO:
+		_drop_shoulder_load(l, "depleted")
+		return
+	var folds_now := _calc_folds_remaining(rem, true)
+	if folds_now < l.shoulder_last_folds:
+		l.shoulder_last_folds = folds_now
+		var sfx_at := _shoulder_exit_pos(l, l.pts[l.pts.size() - 1])
+		_play("fold_drop", sfx_at)
+	_sync_shoulder_visual()
+
+
+func _shoulder_exit_pos(_l: HoseLine, ground: Vector3) -> Vector3:
+	var ff := _get_firefighter()
+	if is_instance_valid(ff) and ff.is_inside_tree() and ff.has_method("get_shoulder_hose_exit_world_pos"):
+		var p: Vector3 = ff.call("get_shoulder_hose_exit_world_pos")
+		if _flat(p, _hand) < 2.2:
+			return p
+	var away := Vector3(_hand.x - ground.x, 0.0, _hand.z - ground.z)
+	var fwd := away.normalized() if away.length() > 0.05 else Vector3.FORWARD
+	return Vector3(_hand.x, _hand.y + 0.34, _hand.z) - fwd * 0.26
 
 
 func limit_player_position(player_pos: Vector3) -> Vector3:
@@ -1293,8 +1463,12 @@ func _flat(p: Vector3, q: Vector3) -> float:
 
 
 func _lay_to(l: HoseLine, hand: Vector3) -> int:
-	## Pays hose out behind the hand, or takes up the last waypoints when walking back along it. Returns the first dirty control.
+	## Pays hose out behind the hand (or off the rear shoulder pack every ~0.5 m), or takes up waypoints when backing up.
 	var before := l.pts.size()
+	if l.shoulder_carrying:
+		_walk_to(l, hand, 0.72 + SHOULDER_PAYOUT_STEP_M, l.max_len - 1.0, SHOULDER_PAYOUT_STEP_M)
+		_controls(l)
+		return maxi(l.n_a + before - 9, 0)
 	while l.pts.size() > 1 and _flat(l.pts[l.pts.size() - 2], hand) < LAG_M:
 		_pop(l)
 	var low := l.pts.size()
@@ -1303,18 +1477,18 @@ func _lay_to(l: HoseLine, hand: Vector3) -> int:
 	return maxi(l.n_a + mini(before, low) - 9, 0)
 
 
-func _walk_to(l: HoseLine, goal: Vector3, keep: float, cap := INF) -> void:
+func _walk_to(l: HoseLine, goal: Vector3, keep: float, cap := INF, step_m: float = STEP_M) -> void:
 	var start := l.cs[0] if not l.cs.is_empty() else l.ss[0]
 	for _i in range(400):
 		var last := l.pts[l.pts.size() - 1]
 		var d := _flat(last, goal)
-		if d <= keep or l.ss[l.ss.size() - 1] + STEP_M - start > cap:
+		if d <= keep or l.ss[l.ss.size() - 1] + step_m - start > cap:
 			return
 		var dir := Vector3(goal.x - last.x, 0.0, goal.z - last.z) / d
-		var p := _clear_of_rig(last + dir * STEP_M)
+		var p := _clear_of_rig(last + dir * step_m)
 		if _flat(p, last) < 0.05:                   # pressed against the body: slide past the corner
-			p = last + dir * STEP_M
-		_append(l, _grounded(p, lerpf(last.y, goal.y, STEP_M / d)))
+			p = last + dir * step_m
+		_append(l, _grounded(p, lerpf(last.y, goal.y, step_m / d)))
 
 
 func _pull_taut(l: HoseLine) -> bool:
@@ -1359,8 +1533,19 @@ func _clear_of_rig(p: Vector3) -> Vector3:
 
 
 func _grounded(p: Vector3, near_y: float) -> Vector3:
-	## Floors and pavement have colliders on layer 1 when streamed in; elsewhere use the DEM.
-	var y := world_data.sample_height(p.x, p.z)
+	## Floors and pavement have colliders on layer 1 when streamed in; elsewhere use walkable surface / DEM.
+	var y := 0.0
+	if world_data != null:
+		if world_data.has_method("sample_walkable_surface"):
+			var s = world_data.call("sample_walkable_surface", p.x, p.z)
+			if s is Dictionary:
+				y = float(s.get("y", s.get("height", 0.0)))
+			elif s is float or s is int:
+				y = float(s)
+		elif world_data.has_method("sample_walk_height"):
+			y = world_data.sample_walk_height(p.x, p.z)
+		else:
+			y = world_data.sample_height(p.x, p.z)
 	if is_inside_tree():
 		var from := maxf(near_y, y) + 0.7
 		var q := PhysicsRayQueryParameters3D.create(Vector3(p.x, from, p.z), Vector3(p.x, minf(near_y, y) - 1.5, p.z), 1)
@@ -1409,13 +1594,29 @@ func _lead(l: HoseLine, e: HoseEnd, ground: Vector3) -> PackedVector3Array:
 			for q: Vector2 in [Vector2(0.0, 1.0), Vector2(0.20, 0.97), Vector2(0.42, 0.66), Vector2(0.62, 0.24)]:
 				out.append(Vector3(p.x + d.x * q.x, ground.y + h * q.y, p.z + d.z * q.x))
 		"held":
-			var run := Vector3(_hand.x - ground.x, 0.0, _hand.z - ground.z)
-			if run.length() < 0.15:
-				run = (_rig().basis.x * 0.15)
-			var h := _hand.y - ground.y
-			var sag := lerpf(1.0, 1.5, l.press)     # a charged line stands up stiffer behind the nozzle
-			for q: Vector2 in [Vector2(1.0, 1.0), Vector2(0.80, 0.86), Vector2(0.55, minf(0.40 * sag, 0.62)), Vector2(0.28, 0.09 * sag)]:
-				out.append(ground + run * q.x + Vector3(0.0, h * q.y, 0.0))
+			if l.shoulder_carrying:
+				var exit_pos := _shoulder_exit_pos(l, ground)
+				var run := Vector3(exit_pos.x - ground.x, 0.0, exit_pos.z - ground.z)
+				if run.length() < 0.15:
+					run = (_rig().basis.x * 0.18)
+				var h := maxf(exit_pos.y - ground.y, 0.35)
+				# Drooping catenary paying out smoothly from the rear of the right shoulder pack down onto pavement
+				for q: Vector2 in [
+					Vector2(1.00, 1.00),
+					Vector2(0.84, 0.78),
+					Vector2(0.62, 0.44),
+					Vector2(0.38, 0.16),
+					Vector2(0.16, 0.03),
+				]:
+					out.append(ground + run * q.x + Vector3(0.0, h * q.y, 0.0))
+			else:
+				var run := Vector3(_hand.x - ground.x, 0.0, _hand.z - ground.z)
+				if run.length() < 0.15:
+					run = (_rig().basis.x * 0.15)
+				var h := _hand.y - ground.y
+				var sag := lerpf(1.0, 1.5, l.press)     # a charged line stands up stiffer behind the nozzle
+				for q: Vector2 in [Vector2(1.0, 1.0), Vector2(0.80, 0.86), Vector2(0.55, minf(0.40 * sag, 0.62)), Vector2(0.28, 0.09 * sag)]:
+					out.append(ground + run * q.x + Vector3(0.0, h * q.y, 0.0))
 	return out
 
 
@@ -2156,6 +2357,8 @@ func _bake_audio() -> void:
 	_snd.couple = _bake(rng, [[0.0, 0.6, 940.0, 30.0], [0.09, 0.7, 1420.0, 22.0], [0.24, 0.4, 1180.0, 26.0]], 0.5, 0.0, 1.0, 0.5)
 	_snd.drop = _bake(rng, [[0.0, 0.5, 210.0, 32.0], [0.05, 0.3, 1250.0, 24.0]], 0.35, 0.0, 1.0, 0.5)
 	_snd.drag = _bake(rng, [], 0.6, 0.30, 4.0, 0.12)
+	_snd.fold_drop = _bake(rng, [[0.04, 0.24, 1560.0, 28.0], [0.11, 0.16, 1180.0, 32.0]], 0.34, 0.26, 5.5, 0.16)
+	_snd.shoulder_drop = _bake(rng, [[0.02, 0.42, 320.0, 26.0], [0.09, 0.32, 1340.0, 24.0]], 0.42, 0.30, 4.2, 0.14)
 
 
 func _bake(rng: RandomNumberGenerator, hits: Array, seconds: float, hiss: float, hiss_decay: float, low_pass: float) -> AudioStreamWAV:
