@@ -1,0 +1,431 @@
+{
+ "version": "V16",
+ "git_sha": "4fff557",
+ "updated_at": "2027-01-02T02:34:01Z",
+ "core_bytes": 1459824,
+ "total_bytes": 6401444,
+ "core": [
+  {
+   "id": "station9_hero",
+   "file": "station9_hero.glb",
+   "tier": "core",
+   "bytes": 889112,
+   "label": "Portland Fire Station 9",
+   "default_color": "#9c4a36"
+  },
+  {
+   "id": "station9_bay1_door",
+   "file": "station9_bay1_door.glb",
+   "tier": "core",
+   "bytes": 2944,
+   "label": "Station 9 Bay 1 Door",
+   "default_color": "#b3201f"
+  },
+  {
+   "id": "engine9_exterior_pierce",
+   "file": "engine9_exterior_pierce.glb",
+   "tier": "core",
+   "bytes": 467400,
+   "label": "Engine 9 (Pierce Enforcer)",
+   "default_color": "#b3141a"
+  },
+  {
+   "id": "firefighter_player",
+   "file": "firefighter_player.glb",
+   "tier": "core",
+   "bytes": 95892,
+   "label": "PF&R Firefighter",
+   "default_color": "#c9a24b"
+  },
+  {
+   "id": "fire_hydrant_real",
+   "file": "fire_hydrant_real.glb",
+   "tier": "core",
+   "bytes": 4476,
+   "label": "Fire Hydrant",
+   "default_color": "#d9a81e"
+  }
+ ],
+ "fleet": [
+  {
+   "id": "v15_trimet_walkin_bus",
+   "file": "v15_trimet_walkin_bus.glb",
+   "tier": "fleet",
+   "bytes": 343412,
+   "label": "TriMet Bus",
+   "default_color": "#1f4e8c"
+  },
+  {
+   "id": "v15_ppb_interceptor",
+   "file": "v15_ppb_interceptor.glb",
+   "tier": "fleet",
+   "bytes": 218820,
+   "label": "PPB Interceptor",
+   "default_color": "#f2f3f5"
+  },
+  {
+   "id": "v15_ppb_sert_bearcat",
+   "file": "v15_ppb_sert_bearcat.glb",
+   "tier": "fleet",
+   "bytes": 238500,
+   "label": "PPB SERT BearCat",
+   "default_color": "#23272b"
+  },
+  {
+   "id": "v15_mcso_sheriff_suv",
+   "file": "v15_mcso_sheriff_suv.glb",
+   "tier": "fleet",
+   "bytes": 197400,
+   "label": "MCSO Sheriff SUV",
+   "default_color": "#1d5c3a"
+  },
+  {
+   "id": "v15_federal_tactical_suv",
+   "file": "v15_federal_tactical_suv.glb",
+   "tier": "fleet",
+   "bytes": 210580,
+   "label": "Federal Tactical SUV",
+   "default_color": "#15171a"
+  },
+  {
+   "id": "v15_pge_bucket_truck",
+   "file": "v15_pge_bucket_truck.glb",
+   "tier": "fleet",
+   "bytes": 224508,
+   "label": "PGE Bucket Truck",
+   "default_color": "#f4f5f6"
+  },
+  {
+   "id": "v15_pbot_maintenance_truck",
+   "file": "v15_pbot_maintenance_truck.glb",
+   "tier": "fleet",
+   "bytes": 218160,
+   "label": "PBOT Maintenance Truck",
+   "default_color": "#f0a11c"
+  },
+  {
+   "id": "v15_trimet_supervisor_suv",
+   "file": "v15_trimet_supervisor_suv.glb",
+   "tier": "fleet",
+   "bytes": 192516,
+   "label": "TriMet Supervisor SUV",
+   "default_color": "#f2f3f5"
+  },
+  {
+   "id": "v15_portland_garbage_truck",
+   "file": "v15_portland_garbage_truck.glb",
+   "tier": "fleet",
+   "bytes": 243064,
+   "label": "Portland Garbage Truck",
+   "default_color": "#2f6b3c"
+  },
+  {
+   "id": "v15_car_subaru_outback",
+   "file": "v15_car_subaru_outback.glb",
+   "tier": "fleet",
+   "bytes": 195592,
+   "label": "Subaru Outback",
+   "default_color": "#3f5a4a"
+  },
+  {
+   "id": "v15_car_toyota_prius",
+   "file": "v15_car_toyota_prius.glb",
+   "tier": "fleet",
+   "bytes": 181448,
+   "label": "Toyota Prius",
+   "default_color": "#b9bec3"
+  },
+  {
+   "id": "v15_car_honda_crv",
+   "file": "v15_car_honda_crv.glb",
+   "tier": "fleet",
+   "bytes": 192096,
+   "label": "Honda CR-V",
+   "default_color": "#6d7378"
+  },
+  {
+   "id": "v15_car_rivian_r1s",
+   "file": "v15_car_rivian_r1s.glb",
+   "tier": "fleet",
+   "bytes": 174136,
+   "label": "Rivian R1S",
+   "default_color": "#4a5d52"
+  },
+  {
+   "id": "v15_car_ford_f150",
+   "file": "v15_car_ford_f150.glb",
+   "tier": "fleet",
+   "bytes": 174640,
+   "label": "Ford F-150",
+   "default_color": "#1f3f6e"
+  },
+  {
+   "id": "v15_car_sprinter_van",
+   "file": "v15_car_sprinter_van.glb",
+   "tier": "fleet",
+   "bytes": 164452,
+   "label": "Sprinter Van",
+   "default_color": "#eceef0"
+  },
+  {
+   "id": "v15_car_tesla_cybertruck",
+   "file": "v15_car_tesla_cybertruck.glb",
+   "tier": "fleet",
+   "bytes": 204280,
+   "label": "Tesla Cybertruck",
+   "default_color": "#a9adb1"
+  },
+  {
+   "id": "v15_car_tesla_modely",
+   "file": "v15_car_tesla_modely.glb",
+   "tier": "fleet",
+   "bytes": 200348,
+   "label": "Tesla Model Y",
+   "default_color": "#e9ebed"
+  },
+  {
+   "id": "v15_car_tesla_cybercab",
+   "file": "v15_car_tesla_cybercab.glb",
+   "tier": "fleet",
+   "bytes": 214216,
+   "label": "Tesla Cybercab",
+   "default_color": "#b59a63"
+  }
+ ],
+ "landmarks": [
+  {
+   "id": "v15_fred_meyer_hero",
+   "file": "v15_fred_meyer_hero.glb",
+   "tier": "landmark",
+   "bytes": 991612,
+   "label": "Fred Meyer Hawthorne",
+   "default_color": "#e2dbcb"
+  },
+  {
+   "id": "v15_portland_bins_dumpsters",
+   "file": "v15_portland_bins_dumpsters.glb",
+   "tier": "landmark",
+   "bytes": 104524,
+   "label": "Bins & Dumpsters",
+   "default_color": "#2f5d3a"
+  },
+  {
+   "id": "v15_portland_utility_meters",
+   "file": "v15_portland_utility_meters.glb",
+   "tier": "landmark",
+   "bytes": 57316,
+   "label": "Utility Meters",
+   "default_color": "#8e9499"
+  }
+ ],
+ "assets": [
+  {
+   "id": "station9_hero",
+   "file": "station9_hero.glb",
+   "tier": "core",
+   "bytes": 889112,
+   "label": "Portland Fire Station 9",
+   "default_color": "#9c4a36"
+  },
+  {
+   "id": "station9_bay1_door",
+   "file": "station9_bay1_door.glb",
+   "tier": "core",
+   "bytes": 2944,
+   "label": "Station 9 Bay 1 Door",
+   "default_color": "#b3201f"
+  },
+  {
+   "id": "engine9_exterior_pierce",
+   "file": "engine9_exterior_pierce.glb",
+   "tier": "core",
+   "bytes": 467400,
+   "label": "Engine 9 (Pierce Enforcer)",
+   "default_color": "#b3141a"
+  },
+  {
+   "id": "firefighter_player",
+   "file": "firefighter_player.glb",
+   "tier": "core",
+   "bytes": 95892,
+   "label": "PF&R Firefighter",
+   "default_color": "#c9a24b"
+  },
+  {
+   "id": "fire_hydrant_real",
+   "file": "fire_hydrant_real.glb",
+   "tier": "core",
+   "bytes": 4476,
+   "label": "Fire Hydrant",
+   "default_color": "#d9a81e"
+  },
+  {
+   "id": "v15_trimet_walkin_bus",
+   "file": "v15_trimet_walkin_bus.glb",
+   "tier": "fleet",
+   "bytes": 343412,
+   "label": "TriMet Bus",
+   "default_color": "#1f4e8c"
+  },
+  {
+   "id": "v15_ppb_interceptor",
+   "file": "v15_ppb_interceptor.glb",
+   "tier": "fleet",
+   "bytes": 218820,
+   "label": "PPB Interceptor",
+   "default_color": "#f2f3f5"
+  },
+  {
+   "id": "v15_ppb_sert_bearcat",
+   "file": "v15_ppb_sert_bearcat.glb",
+   "tier": "fleet",
+   "bytes": 238500,
+   "label": "PPB SERT BearCat",
+   "default_color": "#23272b"
+  },
+  {
+   "id": "v15_mcso_sheriff_suv",
+   "file": "v15_mcso_sheriff_suv.glb",
+   "tier": "fleet",
+   "bytes": 197400,
+   "label": "MCSO Sheriff SUV",
+   "default_color": "#1d5c3a"
+  },
+  {
+   "id": "v15_federal_tactical_suv",
+   "file": "v15_federal_tactical_suv.glb",
+   "tier": "fleet",
+   "bytes": 210580,
+   "label": "Federal Tactical SUV",
+   "default_color": "#15171a"
+  },
+  {
+   "id": "v15_pge_bucket_truck",
+   "file": "v15_pge_bucket_truck.glb",
+   "tier": "fleet",
+   "bytes": 224508,
+   "label": "PGE Bucket Truck",
+   "default_color": "#f4f5f6"
+  },
+  {
+   "id": "v15_pbot_maintenance_truck",
+   "file": "v15_pbot_maintenance_truck.glb",
+   "tier": "fleet",
+   "bytes": 218160,
+   "label": "PBOT Maintenance Truck",
+   "default_color": "#f0a11c"
+  },
+  {
+   "id": "v15_trimet_supervisor_suv",
+   "file": "v15_trimet_supervisor_suv.glb",
+   "tier": "fleet",
+   "bytes": 192516,
+   "label": "TriMet Supervisor SUV",
+   "default_color": "#f2f3f5"
+  },
+  {
+   "id": "v15_portland_garbage_truck",
+   "file": "v15_portland_garbage_truck.glb",
+   "tier": "fleet",
+   "bytes": 243064,
+   "label": "Portland Garbage Truck",
+   "default_color": "#2f6b3c"
+  },
+  {
+   "id": "v15_car_subaru_outback",
+   "file": "v15_car_subaru_outback.glb",
+   "tier": "fleet",
+   "bytes": 195592,
+   "label": "Subaru Outback",
+   "default_color": "#3f5a4a"
+  },
+  {
+   "id": "v15_car_toyota_prius",
+   "file": "v15_car_toyota_prius.glb",
+   "tier": "fleet",
+   "bytes": 181448,
+   "label": "Toyota Prius",
+   "default_color": "#b9bec3"
+  },
+  {
+   "id": "v15_car_honda_crv",
+   "file": "v15_car_honda_crv.glb",
+   "tier": "fleet",
+   "bytes": 192096,
+   "label": "Honda CR-V",
+   "default_color": "#6d7378"
+  },
+  {
+   "id": "v15_car_rivian_r1s",
+   "file": "v15_car_rivian_r1s.glb",
+   "tier": "fleet",
+   "bytes": 174136,
+   "label": "Rivian R1S",
+   "default_color": "#4a5d52"
+  },
+  {
+   "id": "v15_car_ford_f150",
+   "file": "v15_car_ford_f150.glb",
+   "tier": "fleet",
+   "bytes": 174640,
+   "label": "Ford F-150",
+   "default_color": "#1f3f6e"
+  },
+  {
+   "id": "v15_car_sprinter_van",
+   "file": "v15_car_sprinter_van.glb",
+   "tier": "fleet",
+   "bytes": 164452,
+   "label": "Sprinter Van",
+   "default_color": "#eceef0"
+  },
+  {
+   "id": "v15_car_tesla_cybertruck",
+   "file": "v15_car_tesla_cybertruck.glb",
+   "tier": "fleet",
+   "bytes": 204280,
+   "label": "Tesla Cybertruck",
+   "default_color": "#a9adb1"
+  },
+  {
+   "id": "v15_car_tesla_modely",
+   "file": "v15_car_tesla_modely.glb",
+   "tier": "fleet",
+   "bytes": 200348,
+   "label": "Tesla Model Y",
+   "default_color": "#e9ebed"
+  },
+  {
+   "id": "v15_car_tesla_cybercab",
+   "file": "v15_car_tesla_cybercab.glb",
+   "tier": "fleet",
+   "bytes": 214216,
+   "label": "Tesla Cybercab",
+   "default_color": "#b59a63"
+  },
+  {
+   "id": "v15_fred_meyer_hero",
+   "file": "v15_fred_meyer_hero.glb",
+   "tier": "landmark",
+   "bytes": 991612,
+   "label": "Fred Meyer Hawthorne",
+   "default_color": "#e2dbcb"
+  },
+  {
+   "id": "v15_portland_bins_dumpsters",
+   "file": "v15_portland_bins_dumpsters.glb",
+   "tier": "landmark",
+   "bytes": 104524,
+   "label": "Bins & Dumpsters",
+   "default_color": "#2f5d3a"
+  },
+  {
+   "id": "v15_portland_utility_meters",
+   "file": "v15_portland_utility_meters.glb",
+   "tier": "landmark",
+   "bytes": 57316,
+   "label": "Utility Meters",
+   "default_color": "#8e9499"
+  }
+ ]
+}

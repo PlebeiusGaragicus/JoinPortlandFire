@@ -1,10 +1,10 @@
 {
   "name": "Portland Fire Station 9 — FMA 09",
   "short_name": "Station 9",
-  "description": "1:1 3D Firefighting & Apparatus Simulator for Portland Fire Station 9 (1706 SE Cesar E Chavez Blvd) & FMA 09 — V14 iPhone Safari WebGL2 PWA.",
-  "start_url": "./play/lite/index.html",
+  "description": "1:1 3D Firefighting & Apparatus Simulator for Portland Fire Station 9 (1706 SE Cesar E Chavez Blvd) & FMA 09 — V16 Native Three.js 60-FPS Landscape PWA.",
+  "start_url": "./play/index.html",
   "scope": "./",
-  "display": "fullscreen",
+  "display": "standalone",
   "display_override": ["fullscreen", "standalone"],
   "orientation": "landscape",
   "background_color": "#070b11",
@@ -38,23 +38,10 @@
   ],
   "shortcuts": [
     {
-      "name": "Play Station 9 V14 Mobile PWA",
-      "short_name": "Play V14",
-      "description": "Launch the Station 9 V14 iPhone Safari WebGL2 Simulator in fullscreen landscape",
-      "url": "./play/lite/index.html",
-      "icons": [
-        {
-          "src": "./icon-192.png",
-          "sizes": "192x192",
-          "type": "image/png"
-        }
-      ]
-    },
-    {
-      "name": "Play Safe Low-Res Mode (1.0x DPR)",
-      "short_name": "Safe Mode",
-      "description": "Launch Station 9 with 1.0x DPR low-RAM WebGL2 framebuffer cap",
-      "url": "./play/lite/index.html?safe=1&dpr=1.0",
+      "name": "Launch Station 9 Simulator",
+      "short_name": "Play Station 9",
+      "description": "Launch the Station 9 V16 Native 60-FPS Landscape 3D Simulator",
+      "url": "./play/index.html",
       "icons": [
         {
           "src": "./icon-192.png",
@@ -66,7 +53,7 @@
     {
       "name": "Station 9 Showcase Portal",
       "short_name": "Portal",
-      "description": "Open the Station 9 & FMA 09 visual showcase and controls reference",
+      "description": "Open the Station 9 & FMA 09 showcase and macOS Desktop App guide",
       "url": "./index.html",
       "icons": [
         {

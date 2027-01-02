@@ -5,672 +5,614 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
-  <meta name="theme-color" content="#0d1014" />
-  <title>Portland Fire Station 9 &mdash; FMA 09 Simulator (V16 Unified Adaptive Web)</title>
+  <meta name="apple-mobile-web-app-title" content="Station 9" />
+  <meta name="theme-color" content="#0b0f16" />
+  <link rel="manifest" href="./manifest.webmanifest" />
+  <link rel="apple-touch-icon" sizes="180x180" href="../apple-touch-icon.png" />
+  <link rel="icon" type="image/png" sizes="192x192" href="../icon-192.png" />
+  <title>Portland Fire Station 9 &mdash; FMA 09 3D Browser Simulator</title>
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+        "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+      }
+    }
+  </script>
   <style>
-    :root { color-scheme: dark; }
+    :root {
+      color-scheme: dark;
+      --bg: #090d14;
+      --glass: rgba(11, 16, 26, 0.72);
+      --glass-strong: rgba(10, 14, 22, 0.86);
+      --border: rgba(255, 255, 255, 0.13);
+      --border-hi: rgba(255, 255, 255, 0.28);
+      --crimson: #e12d39;
+      --amber: #f59e0b;
+      --emerald: #34d399;
+      --sky: #38bdf8;
+      --text: #eef3fa;
+      --muted: #9aa7bc;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      --sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+
+    * { box-sizing: border-box; }
     html, body {
       margin: 0; padding: 0; width: 100%; height: 100%;
-      overflow: hidden; background: #0d1014; color: #e6e6e6;
-      font-family: system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+      overflow: hidden; background: var(--bg); color: var(--text);
+      font-family: var(--sans);
       overscroll-behavior: none;
-      touch-action: none; -webkit-user-select: none; user-select: none;
-      -webkit-touch-callout: none; -webkit-tap-highlight-color: transparent;
+      touch-action: none;
+      -webkit-user-select: none; user-select: none;
+      -webkit-tap-highlight-color: transparent;
     }
-    #canvas {
-      display: block; width: 100%; height: 100%;
-      outline: none; touch-action: none; background: #10151d;
+
+    #viewport {
+      position: fixed; inset: 0; width: 100%; height: 100%;
+      display: block; outline: none; cursor: grab;
     }
-    /* Linux dmesg-style full-bleed boot console (V16 unified adaptive web) */
-    #loading {
-      position: fixed; inset: 0; z-index: 60;
-      background: #0d1014;
-      display: flex; flex-direction: column; align-items: center; justify-content: flex-start;
-      gap: 0.65rem;
-      padding: max(1.1rem, env(safe-area-inset-top)) 1rem max(1rem, env(safe-area-inset-bottom));
-      box-sizing: border-box; overflow: hidden;
-      transition: opacity 0.4s ease;
+    #viewport.dragging { cursor: grabbing; }
+
+    /* ---- Boot Splash (< 3s) ---- */
+    #boot-overlay {
+      position: fixed; inset: 0; z-index: 100;
+      display: flex; flex-direction: column; align-items: center; justify-content: center;
+      padding: 1.5rem;
+      background:
+        radial-gradient(circle at 50% 35%, rgba(225, 45, 57, 0.18), transparent 55%),
+        linear-gradient(180deg, rgba(8, 12, 20, 0.86), rgba(6, 9, 15, 0.94));
+      transition: opacity 0.45s ease, visibility 0.45s ease;
     }
-    #loading.hidden { opacity: 0; pointer-events: none; visibility: hidden; }
-    #loading::before {
-      content: ""; position: absolute; inset: 0; z-index: -2;
-      background: url("../media/showcase/11_aerial_4km_portland_fma09.jpg") center / cover no-repeat;
-      filter: brightness(0.75) saturate(0.92);
+    #boot-overlay.hidden {
+      opacity: 0; visibility: hidden; pointer-events: none;
     }
-    #loading::after {
-      content: ""; position: absolute; inset: 0; z-index: -1;
-      background: linear-gradient(to bottom, rgba(8, 10, 14, 0.80) 0%, rgba(8, 10, 14, 0.56) 48%, rgba(8, 10, 14, 0.84) 100%);
+    .boot-card {
+      width: min(520px, 100%);
+      padding: 1.6rem 1.75rem;
+      border-radius: 18px;
+      background: rgba(12, 17, 28, 0.84);
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.65);
+      backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px);
     }
-    #bootbar {
-      width: min(100%, 62rem);
-      display: flex; align-items: center; gap: 0.6rem; flex-wrap: wrap;
+    .boot-brand {
+      display: flex; align-items: center; gap: 0.75rem; margin-bottom: 0.85rem;
     }
-    .spinner {
-      width: 14px; height: 14px; border-radius: 50%;
-      border: 2px solid rgba(255, 255, 255, 0.22);
-      border-top-color: #7fd487;
-      animation: spin 0.85s linear infinite;
+    .boot-badge {
+      width: 42px; height: 42px; border-radius: 12px;
+      background: linear-gradient(135deg, #e12d39, #9b111e);
+      display: grid; place-items: center;
+      font-weight: 800; font-size: 1.05rem; letter-spacing: 0.02em;
+      box-shadow: 0 8px 22px rgba(225, 45, 57, 0.42);
       flex-shrink: 0;
     }
-    @keyframes spin { to { transform: rotate(360deg); } }
-    #bootbar h1 {
-      flex: 1 1 auto; margin: 0;
-      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-      font-size: 0.86rem; font-weight: 700; letter-spacing: 0.04em;
-      color: #eef3fa;
-      text-shadow: 0 1px 6px rgba(0, 0, 0, 0.95);
+    .boot-title h1 {
+      margin: 0; font-size: 1.08rem; font-weight: 700; letter-spacing: 0.01em;
     }
-    #bootbar button, #bootbar a {
-      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-      font-size: 0.72rem; padding: 0.28rem 0.68rem; border-radius: 999px;
-      border: 1px solid rgba(230, 238, 250, 0.22);
-      background: rgba(10, 13, 18, 0.62); color: #cdd6e4;
+    .boot-title p {
+      margin: 0.15rem 0 0; font-size: 0.78rem; color: var(--muted);
+    }
+    .boot-bar {
+      width: 100%; height: 6px; border-radius: 999px;
+      background: rgba(255, 255, 255, 0.10); overflow: hidden; margin: 1rem 0 0.6rem;
+    }
+    .boot-bar-fill {
+      height: 100%; width: 8%; border-radius: 999px;
+      background: linear-gradient(90deg, #e12d39 0%, #f59e0b 55%, #34d399 100%);
+      transition: width 0.2s ease;
+    }
+    .boot-status {
+      display: flex; justify-content: space-between; align-items: center;
+      font-family: var(--mono); font-size: 0.73rem; color: #c7d4e6;
+    }
+    .boot-error {
+      display: none; margin-top: 0.85rem; padding: 0.65rem 0.8rem;
+      border-radius: 10px; background: rgba(185, 28, 28, 0.28);
+      border: 1px solid rgba(255, 115, 105, 0.45); color: #ffd4cf;
+      font-family: var(--mono); font-size: 0.72rem; line-height: 1.45;
+      white-space: pre-wrap;
+    }
+
+    /* ---- Tactical Glassmorphic HUD ---- */
+    #hud {
+      position: fixed; inset: 0; z-index: 20; pointer-events: none;
+      padding: max(12px, env(safe-area-inset-top)) max(12px, env(safe-area-inset-right))
+               max(12px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left));
+      display: flex; flex-direction: column; justify-content: space-between;
+      transition: opacity 0.22s ease;
+    }
+    #hud.collapsed .hud-collapsible { display: none !important; }
+
+    .glass {
+      pointer-events: auto;
+      background: var(--glass);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);
+      box-shadow: 0 10px 28px rgba(0, 0, 0, 0.36);
+    }
+
+    /* Top Row */
+    .hud-top {
+      display: flex; align-items: flex-start; justify-content: space-between;
+      gap: 10px; flex-wrap: wrap;
+    }
+    .hud-location {
+      padding: 9px 14px; min-width: 240px; max-width: min(440px, 70vw);
+    }
+    .loc-kicker {
+      display: flex; align-items: center; gap: 8px;
+      font-family: var(--mono); font-size: 0.68rem; letter-spacing: 0.08em;
+      text-transform: uppercase; color: var(--amber); font-weight: 700;
+    }
+    .pulse-dot {
+      width: 7px; height: 7px; border-radius: 50%; background: var(--emerald);
+      box-shadow: 0 0 8px var(--emerald);
+    }
+    .loc-street {
+      font-size: 0.98rem; font-weight: 700; margin-top: 2px;
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
+    .loc-landmark {
+      font-size: 0.76rem; color: var(--muted); margin-top: 1px;
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
+
+    .hud-top-right {
+      display: flex; align-items: center; gap: 8px; flex-wrap: wrap; justify-content: flex-end;
+    }
+    .telemetry-pill {
+      display: flex; align-items: center; gap: 10px;
+      padding: 7px 12px; font-family: var(--mono); font-size: 0.71rem; color: #d6e2f2;
+    }
+    .badge-renderer {
+      padding: 2px 7px; border-radius: 999px; font-weight: 700; font-size: 0.66rem;
+      background: rgba(56, 189, 248, 0.16); color: #7dd3fc;
+      border: 1px solid rgba(56, 189, 248, 0.35);
+    }
+    .badge-fleet {
+      padding: 2px 7px; border-radius: 999px; font-weight: 700; font-size: 0.66rem;
+      background: rgba(52, 211, 153, 0.14); color: #6ee7b7;
+      border: 1px solid rgba(52, 211, 153, 0.32);
+    }
+    .pill-btn {
+      pointer-events: auto;
+      appearance: none; border: 1px solid var(--border);
+      background: var(--glass); color: var(--text);
+      padding: 7px 11px; border-radius: 11px;
+      font-family: var(--sans); font-size: 0.75rem; font-weight: 600;
       text-decoration: none; cursor: pointer;
-      backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px);
+      display: inline-flex; align-items: center; gap: 5px;
+      backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
+      transition: background 0.15s, border-color 0.15s, transform 0.1s;
     }
-    #bootbar button:hover, #bootbar a:hover, #bootbar button:focus, #bootbar a:focus { background: rgba(30, 38, 50, 0.82); outline: 2px solid #7fd487; outline-offset: 2px; }
-    #tierbadge {
-      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-      font-size: 0.70rem; letter-spacing: 0.05em;
-      padding: 0.20rem 0.55rem; border-radius: 999px;
-      background: rgba(127, 212, 135, 0.14); color: #b8e8be;
-      border: 1px solid rgba(127, 212, 135, 0.38);
+    .pill-btn:hover { background: rgba(30, 41, 59, 0.84); border-color: var(--border-hi); }
+    .pill-btn:active { transform: scale(0.97); }
+    .pill-btn.active {
+      background: rgba(225, 45, 57, 0.28); border-color: rgba(225, 45, 57, 0.75); color: #fff;
     }
-    #progwrap {
-      width: min(100%, 62rem); height: 5px; border-radius: 999px;
-      background: rgba(255, 255, 255, 0.12); overflow: hidden;
+    .pill-btn.accent-sky.active {
+      background: rgba(56, 189, 248, 0.24); border-color: rgba(56, 189, 248, 0.7);
     }
-    #progfill {
-      height: 100%; width: 3%; border-radius: 999px;
-      background: linear-gradient(90deg, #e12d39 0%, #f0b45c 55%, #7fd487 100%);
-      transition: width 0.16s ease;
+
+    /* Middle Row: Dispatch Banner & Right Tactical Dock */
+    .hud-middle {
+      display: flex; align-items: flex-start; justify-content: space-between;
+      gap: 12px; margin: 10px 0 auto;
     }
-    #bootcrash {
-      display: none; width: min(100%, 62rem); box-sizing: border-box;
-      padding: 0.55rem 0.75rem; border-radius: 8px;
-      background: rgba(185, 28, 28, 0.32); border: 1px solid rgba(255, 125, 112, 0.55);
-      color: #ffd6d1; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-      font-size: 0.72rem; line-height: 1.45; white-space: pre-wrap;
+    .dispatch-card {
+      padding: 10px 14px; width: min(330px, 78vw);
+      border-left: 3px solid var(--crimson);
     }
-    #bootlog {
-      width: min(100%, 62rem); flex: 1 1 auto; min-height: 0;
-      overflow-y: auto; overflow-x: hidden;
-      margin: 0; padding: 0.2rem 0; box-sizing: border-box;
-      color: #c2cddc;
-      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-      font-size: 0.72rem; line-height: 1.52;
-      white-space: pre-wrap; overflow-wrap: anywhere;
-      -webkit-overflow-scrolling: touch;
-      text-shadow: 0 1px 5px rgba(0, 0, 0, 0.96), 0 0 16px rgba(0, 0, 0, 0.80);
-      scrollbar-width: none;
+    .dispatch-hdr {
+      display: flex; justify-content: space-between; align-items: center; gap: 8px;
+      font-family: var(--mono); font-size: 0.67rem; font-weight: 700;
+      letter-spacing: 0.08em; color: #fca5a5; text-transform: uppercase;
     }
-    #bootlog::-webkit-scrollbar { display: none; }
-    #bootlog > div { animation: linein 0.28s ease both; }
-    @keyframes linein {
-      from { opacity: 0; transform: translateY(0.25rem); }
-      to { opacity: 1; transform: none; }
+    .dispatch-target {
+      font-size: 0.92rem; font-weight: 700; margin-top: 3px;
     }
-    #bootlog .l-ok { color: #7fd487; }
-    #bootlog .l-warn { color: #f0b45c; }
-    #bootlog .l-fail { color: #ff7d70; }
-    #bootlog .l-chunk { color: #9ec7ff; }
-    #dmesgToggle {
-      position: fixed; top: max(6px, env(safe-area-inset-top)); left: 50%;
-      transform: translateX(-50%); z-index: 70;
-      display: none;
-      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-      font-size: 0.68rem; padding: 0.22rem 0.62rem; border-radius: 999px;
-      border: 1px solid rgba(127, 212, 135, 0.38);
-      background: rgba(10, 14, 20, 0.68); color: #b8e8be;
-      cursor: pointer;
+    .dispatch-meta {
+      font-family: var(--mono); font-size: 0.72rem; color: var(--muted);
+      margin-top: 3px; display: flex; gap: 10px; flex-wrap: wrap;
     }
-    /* WebGL2 context-lost recovery banner (non-silent, always visible over canvas) */
-    #ctxlost {
-      display: none;
-      position: fixed; left: 50%; top: 50%; transform: translate(-50%, -50%);
-      z-index: 80; max-width: min(92vw, 34rem);
-      padding: 0.95rem 1.1rem; border-radius: 12px;
-      background: rgba(13, 16, 20, 0.92);
-      border: 1px solid rgba(240, 180, 92, 0.65);
-      box-shadow: 0 12px 34px rgba(0, 0, 0, 0.55);
-      color: #f5efe3; text-align: center;
-      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-      font-size: 0.80rem; line-height: 1.50;
+    .fire-meter-wrap {
+      margin-top: 7px; height: 6px; border-radius: 999px;
+      background: rgba(255, 255, 255, 0.10); overflow: hidden;
     }
-    #ctxlost strong { color: #f0b45c; display: block; margin-bottom: 0.35rem; letter-spacing: 0.04em; font-size: 0.88rem; }
-    #ctxlost .row { margin-top: 0.70rem; display: flex; gap: 0.55rem; justify-content: center; flex-wrap: wrap; }
-    #ctxlost button {
-      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-      font-size: 0.74rem; padding: 0.40rem 0.85rem; border-radius: 999px;
-      border: 1px solid rgba(127, 212, 135, 0.55);
-      background: rgba(30, 48, 30, 0.85); color: #dff4e4;
-      cursor: pointer;
+    .fire-meter-fill {
+      height: 100%; width: 100%; border-radius: 999px;
+      background: linear-gradient(90deg, #34d399, #f59e0b 45%, #ef4444 100%);
+      transition: width 0.15s ease;
     }
-    #ctxlost button:hover, #ctxlost button:focus { background: rgba(50, 76, 50, 0.95); outline: 2px solid #7fd487; outline-offset: 2px; }
-    /* First-tap prompt for iOS Safari WebAudio unlock */
-    #audiotap {
-      display: none;
-      position: fixed; left: 50%; bottom: max(1rem, env(safe-area-inset-bottom));
-      transform: translateX(-50%); z-index: 72;
-      padding: 0.45rem 0.85rem; border-radius: 999px;
-      background: rgba(10, 14, 20, 0.88); color: #b8e8be;
-      border: 1px solid rgba(127, 212, 135, 0.45);
-      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-      font-size: 0.72rem;
+    .radio-toast {
+      margin-top: 8px; padding: 7px 11px; border-radius: 10px;
+      background: rgba(16, 185, 129, 0.18); border: 1px solid rgba(52, 211, 153, 0.4);
+      font-family: var(--mono); font-size: 0.72rem; color: #a7f3d0;
+      opacity: 0; transform: translateY(-4px); transition: opacity 0.25s, transform 0.25s;
       pointer-events: none;
     }
+    .radio-toast.show { opacity: 1; transform: translateY(0); }
+
+    .tactical-dock {
+      padding: 10px; width: 224px;
+      display: flex; flex-direction: column; gap: 8px;
+    }
+    .dock-label {
+      font-family: var(--mono); font-size: 0.64rem; text-transform: uppercase;
+      letter-spacing: 0.09em; color: var(--muted); padding: 0 2px;
+    }
+    .dock-grid {
+      display: grid; grid-template-columns: 1fr 1fr; gap: 5px;
+    }
+    .dock-stack {
+      display: flex; flex-direction: column; gap: 5px;
+    }
+    .dock-btn {
+      appearance: none; border: 1px solid rgba(255, 255, 255, 0.11);
+      background: rgba(255, 255, 255, 0.05); color: #e2eaf6;
+      padding: 6px 8px; border-radius: 9px;
+      font-size: 0.72rem; font-weight: 600; text-align: left;
+      cursor: pointer; display: flex; align-items: center; justify-content: space-between; gap: 4px;
+      transition: background 0.14s, border-color 0.14s;
+    }
+    .dock-btn:hover { background: rgba(255, 255, 255, 0.12); border-color: var(--border-hi); }
+    .dock-btn.active {
+      background: rgba(225, 45, 57, 0.28); border-color: rgba(225, 45, 57, 0.72); color: #fff;
+    }
+    .dock-btn.sky.active {
+      background: rgba(56, 189, 248, 0.24); border-color: rgba(56, 189, 248, 0.68);
+    }
+    .kbd {
+      font-family: var(--mono); font-size: 0.63rem; color: #94a3b8;
+      padding: 1px 5px; border-radius: 5px; background: rgba(0, 0, 0, 0.35);
+      border: 1px solid rgba(255, 255, 255, 0.12); flex-shrink: 0;
+    }
+
+    /* Bottom Row: Speedometer + Action Bar */
+    .hud-bottom {
+      display: flex; align-items: flex-end; justify-content: space-between;
+      gap: 10px; flex-wrap: wrap;
+    }
+    .controls-hint {
+      padding: 8px 12px; font-family: var(--mono); font-size: 0.69rem; color: #cbd5e1;
+      line-height: 1.5; max-width: 440px;
+    }
+    .rig-cluster {
+      margin: 0 auto;
+      padding: 9px 16px; display: flex; align-items: center; gap: 16px;
+    }
+    .speed-readout {
+      text-align: center; min-width: 72px;
+    }
+    .speed-num {
+      font-family: var(--mono); font-size: 1.55rem; font-weight: 800; line-height: 1;
+      color: #f8fafc;
+    }
+    .speed-unit {
+      font-family: var(--mono); font-size: 0.64rem; color: var(--muted);
+      letter-spacing: 0.08em; margin-top: 2px;
+    }
+    .cluster-divider {
+      width: 1px; height: 32px; background: rgba(255, 255, 255, 0.14);
+    }
+    .rig-stat {
+      font-family: var(--mono); font-size: 0.71rem; line-height: 1.45;
+    }
+    .rig-stat strong { color: #f8fafc; }
+    .rig-actions {
+      display: flex; gap: 6px; flex-wrap: wrap;
+    }
+
+    /* Crosshair for On-Foot / Hose Aiming */
+    #crosshair {
+      position: fixed; left: 50%; top: 50%; z-index: 15;
+      width: 18px; height: 18px; transform: translate(-50%, -50%);
+      pointer-events: none; opacity: 0.65;
+    }
+    #crosshair::before, #crosshair::after {
+      content: ""; position: absolute; background: rgba(255, 255, 255, 0.85);
+      box-shadow: 0 0 4px rgba(0, 0, 0, 0.8);
+    }
+    #crosshair::before { left: 8px; top: 0; width: 2px; height: 18px; }
+    #crosshair::after { top: 8px; left: 0; width: 18px; height: 2px; }
+
+    /* Context Prompt */
+    #context-prompt {
+      position: fixed; left: 50%; bottom: 96px; z-index: 25;
+      transform: translateX(-50%);
+      padding: 7px 14px; border-radius: 999px;
+      background: rgba(15, 23, 42, 0.88); border: 1px solid rgba(251, 191, 36, 0.6);
+      color: #fef3c7; font-size: 0.8rem; font-weight: 600;
+      pointer-events: none; opacity: 0; transition: opacity 0.18s;
+      white-space: nowrap;
+    }
+    #context-prompt.show { opacity: 1; }
+
+    /* Mobile Dual-Thumb Controls */
+    #touch-controls {
+      display: none; position: fixed; inset: 0; z-index: 22; pointer-events: none;
+    }
+    body.touch-device #touch-controls { display: block; }
+    body.touch-device .controls-hint { display: none; }
+    body.touch-device .tactical-dock { width: 174px; }
+
+    .touch-stick-zone {
+      pointer-events: auto;
+      position: fixed; left: max(18px, env(safe-area-inset-left)); bottom: max(22px, env(safe-area-inset-bottom));
+      width: 126px; height: 126px; border-radius: 50%;
+      background: rgba(15, 23, 42, 0.45); border: 2px solid rgba(255, 255, 255, 0.22);
+      backdrop-filter: blur(8px);
+    }
+    .touch-stick-knob {
+      position: absolute; left: 50%; top: 50%;
+      width: 52px; height: 52px; margin: -26px 0 0 -26px; border-radius: 50%;
+      background: rgba(248, 250, 252, 0.78);
+      box-shadow: 0 4px 14px rgba(0, 0, 0, 0.45);
+      pointer-events: none;
+    }
+    .touch-actions {
+      pointer-events: auto;
+      position: fixed; right: max(16px, env(safe-area-inset-right)); bottom: max(22px, env(safe-area-inset-bottom));
+      display: grid; grid-template-columns: repeat(2, 62px); gap: 9px;
+    }
+    .touch-btn {
+      width: 62px; height: 62px; border-radius: 50%;
+      border: 1.5px solid rgba(255, 255, 255, 0.25);
+      background: rgba(15, 23, 42, 0.68); color: #f8fafc;
+      font-size: 0.68rem; font-weight: 700; text-align: center;
+      display: grid; place-items: center; line-height: 1.15;
+      backdrop-filter: blur(8px);
+    }
+    .touch-btn.fire { background: rgba(14, 165, 233, 0.35); border-color: rgba(56, 189, 248, 0.7); }
+    .touch-btn.red { background: rgba(225, 45, 57, 0.38); border-color: rgba(248, 113, 113, 0.7); }
+
+    @media (max-width: 760px) {
+      .tactical-dock { display: none; }
+      .rig-cluster { padding: 7px 11px; gap: 10px; }
+      .telemetry-pill { font-size: 0.66rem; padding: 5px 9px; }
+    }
+
+    /* Landscape-Only Enforcement (No Portrait Mode Supported) */
+    #landscape-lock {
+      display: none;
+      position: fixed; inset: 0; z-index: 999;
+      background: rgba(6, 10, 18, 0.97);
+      backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);
+      color: #f8fafc;
+      flex-direction: column; align-items: center; justify-content: center;
+      gap: 14px; text-align: center; padding: 24px;
+    }
+    #landscape-lock .rot-icon {
+      width: 68px; height: 46px; border: 3px solid #f59e0b; border-radius: 10px;
+      position: relative; box-shadow: 0 0 24px rgba(245, 158, 11, 0.35);
+      animation: rotHint 1.8s ease-in-out infinite;
+    }
+    #landscape-lock .rot-icon::after {
+      content: ""; position: absolute; right: 5px; top: 50%; transform: translateY(-50%);
+      width: 4px; height: 14px; border-radius: 2px; background: #f59e0b;
+    }
+    @keyframes rotHint {
+      0%, 100% { transform: rotate(-90deg); }
+      45%, 75% { transform: rotate(0deg); }
+    }
+    #landscape-lock h2 { margin: 0; font-size: 1.25rem; letter-spacing: 0.02em; }
+    #landscape-lock p { margin: 0; max-width: 360px; color: #94a3b8; font-size: 0.9rem; line-height: 1.45; }
+    @media (orientation: portrait) {
+      #landscape-lock { display: flex; }
+    }
+
+    /* Mobile Phone Mandatory PWA Gate (Add to Home Screen Required on Phones) */
+    #pwa-mobile-gate {
+      display: none;
+      position: fixed; inset: 0; z-index: 1050;
+      background: radial-gradient(circle at 50% 20%, #162238 0%, #070b12 78%);
+      color: #f8fafc;
+      flex-direction: column; align-items: center; justify-content: center;
+      padding: max(22px, env(safe-area-inset-top)) 20px max(22px, env(safe-area-inset-bottom));
+      text-align: center;
+    }
+    #pwa-mobile-gate.active { display: flex; }
+    .pwa-card {
+      width: min(100%, 440px);
+      background: rgba(12, 18, 30, 0.90);
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      border-radius: 18px;
+      padding: 22px 20px;
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.65);
+    }
+    .pwa-badge {
+      width: 56px; height: 56px; margin: 0 auto 12px; border-radius: 14px;
+      background: linear-gradient(135deg, #e12d39 0%, #8f141e 100%);
+      border: 1.5px solid rgba(251, 191, 36, 0.65);
+      display: grid; place-items: center; font-weight: 800; font-size: 1.15rem;
+    }
+    .pwa-card h2 { margin: 0 0 6px; font-size: 1.18rem; }
+    .pwa-sub { margin: 0 0 16px; color: #94a3b8; font-size: 0.86rem; line-height: 1.45; }
+    .pwa-steps {
+      text-align: left; list-style: none; margin: 0; padding: 0;
+      display: flex; flex-direction: column; gap: 10px;
+    }
+    .pwa-steps li {
+      display: flex; align-items: flex-start; gap: 10px;
+      background: rgba(255, 255, 255, 0.05);
+      border: 1px solid rgba(255, 255, 255, 0.09);
+      border-radius: 11px; padding: 10px 12px;
+      font-size: 0.84rem; line-height: 1.4; color: #e2e8f0;
+    }
+    .pwa-step-num {
+      flex: 0 0 22px; height: 22px; border-radius: 50%;
+      background: #e12d39; color: #fff; font-weight: 800; font-size: 0.74rem;
+      display: grid; place-items: center; margin-top: 1px;
+    }
+    #btn-pwa-install {
+      display: none; margin-top: 14px; width: 100%;
+      padding: 12px 16px; border-radius: 12px; border: none;
+      background: linear-gradient(135deg, #e12d39, #b91c1c);
+      color: #fff; font-weight: 700; font-size: 0.92rem; cursor: pointer;
+    }
+    .pwa-foot { margin-top: 14px; font-size: 0.76rem; color: #64748b; }
   </style>
 </head>
 <body>
-  <canvas id="canvas">Your browser does not support WebGL2 HTML5 canvas.</canvas>
-  <button id="dmesgToggle" type="button">dmesg</button>
-  <div id="audiotap">tap once to unlock audio</div>
-  <div id="ctxlost" role="alertdialog" aria-live="assertive">
-    <strong>WebGL2 GPU context lost</strong>
-    <div id="ctxlostmsg">Safari reclaimed GPU memory. Engine 9 will resume automatically when the context is restored.</div>
-    <div class="row">
-      <button id="ctxlostRetry" type="button">Reload Sim</button>
-      <button id="ctxlostDmesg" type="button">View dmesg</button>
+  <div id="pwa-mobile-gate" role="dialog" aria-modal="true" aria-label="Install Station 9 App">
+    <div class="pwa-card">
+      <div class="pwa-badge">E9</div>
+      <h2>Add Station 9 to Home Screen</h2>
+      <p class="pwa-sub">On mobile phones, Portland Fire Station 9 runs exclusively as a full-screen <strong>Landscape Home Screen App (PWA)</strong> for full GPU memory and zero browser bars.</p>
+      <ol class="pwa-steps" id="pwa-steps-ios">
+        <li><span class="pwa-step-num">1</span><span>Tap the <strong>Share</strong> button (<strong>&#8679;</strong>) in Safari&rsquo;s toolbar.</span></li>
+        <li><span class="pwa-step-num">2</span><span>Scroll down and tap <strong>&ldquo;Add to Home Screen&rdquo;</strong>, then tap <strong>Add</strong>.</span></li>
+        <li><span class="pwa-step-num">3</span><span>Launch <strong>Station 9</strong> from your Home Screen and rotate to <strong>Landscape</strong>.</span></li>
+      </ol>
+      <button id="btn-pwa-install" type="button">Install Station 9 App</button>
+      <div class="pwa-foot">Playing on iPad or Desktop? Open in landscape mode directly in your browser.</div>
+    </div>
+  </div>
+  <div id="landscape-lock" role="alert" aria-live="polite">
+    <div class="rot-icon"></div>
+    <h2>Rotate to Landscape</h2>
+    <p>Portland Fire Station 9 Simulator is landscape-only for full tactical HUD, dual-thumb controls, and widescreen 3D visibility.</p>
+  </div>
+  <canvas id="viewport" tabindex="0" aria-label="Portland Fire Station 9 3D Simulator"></canvas>
+  <div id="crosshair"></div>
+  <div id="context-prompt"></div>
+
+  <!-- Fast Boot Splash -->
+  <div id="boot-overlay">
+    <div class="boot-card">
+      <div class="boot-brand">
+        <div class="boot-badge">E9</div>
+        <div class="boot-title">
+          <h1>Portland Fire Station 9 &mdash; FMA 09</h1>
+          <p>Native Three.js PBR Browser Simulator &bull; SE Cesar Chavez &amp; Hawthorne</p>
+        </div>
+      </div>
+      <div class="boot-bar"><div class="boot-bar-fill" id="boot-bar-fill"></div></div>
+      <div class="boot-status">
+        <span id="boot-msg">Initializing 3D renderer &amp; FMA 09 terrain...</span>
+        <span id="boot-pct">8%</span>
+      </div>
+      <div class="boot-error" id="boot-error"></div>
     </div>
   </div>
 
-  <div id="loading">
-    <div id="bootbar">
-      <div class="spinner" id="bootSpin"></div>
-      <h1>pf&amp;r-station9-fma09 :: v16 unified adaptive web boot</h1>
-      <span id="tierbadge">tier: detecting&hellip;</span>
-      <button id="copylog" type="button">Copy Log</button>
-      <a href="../index.html">&larr; Showcase</a>
+  <!-- Glassmorphic Tactical HUD -->
+  <div id="hud">
+    <div class="hud-top">
+      <div class="glass hud-location hud-collapsible">
+        <div class="loc-kicker">
+          <span class="pulse-dot"></span>
+          <span id="hud-mode-label">ON FOOT &bull; STATION 9 APRON</span>
+        </div>
+        <div class="loc-street" id="hud-street">SE Cesar E Chavez Blvd</div>
+        <div class="loc-landmark" id="hud-landmark">Portland Fire &amp; Rescue Station 9 &mdash; 1706 SE 39th Ave</div>
+      </div>
+
+      <div class="hud-top-right">
+        <div class="glass telemetry-pill hud-collapsible">
+          <span class="badge-renderer" id="hud-renderer">WebGL2 PBR</span>
+          <span id="hud-fps">60 FPS</span>
+          <span id="hud-draws">0 DC</span>
+          <span id="hud-tris">0K tris</span>
+          <span class="badge-fleet" id="hud-fleet">Fleet 0/18</span>
+        </div>
+        <button class="pill-btn" id="btn-hud-toggle" title="Toggle HUD (U)">HUD</button>
+        <a class="pill-btn" href="../index.html" title="Download Native Desktop App">Desktop App</a>
+      </div>
     </div>
-    <div id="progwrap"><div id="progfill"></div></div>
-    <div id="bootcrash"></div>
-    <div id="bootlog" role="log" aria-live="polite"></div>
+
+    <div class="hud-middle hud-collapsible">
+      <div>
+        <div class="glass dispatch-card">
+          <div class="dispatch-hdr">
+            <span>BOEC 911 DISPATCH</span>
+            <span id="hud-score">KNOCKDOWNS: 0</span>
+          </div>
+          <div class="dispatch-target" id="hud-dispatch-name">Standby &mdash; Press [N] for 911 Call</div>
+          <div class="dispatch-meta">
+            <span id="hud-dispatch-dist">-- m</span>
+            <span id="hud-dispatch-cat">FMA 09 Ready</span>
+            <span id="hud-fire-pct">Fire 0%</span>
+          </div>
+          <div class="fire-meter-wrap"><div class="fire-meter-fill" id="hud-fire-bar" style="width:0%"></div></div>
+        </div>
+        <div class="radio-toast" id="radio-toast">Engine 9 to Dispatch, responding Code 3!</div>
+      </div>
+
+      <div class="glass tactical-dock">
+        <div class="dock-label">Quick-Jump Showcase</div>
+        <div class="dock-stack">
+          <button class="dock-btn" data-jump="1"><span>Station 9 Apron</span><span class="kbd">1</span></button>
+          <button class="dock-btn" data-jump="2"><span>Hawthorne Fred Meyer</span><span class="kbd">2</span></button>
+          <button class="dock-btn" data-jump="3"><span>Emergency &amp; Civic Fleet</span><span class="kbd">3</span></button>
+          <button class="dock-btn" data-jump="4"><span>Portland &amp; Tesla Lineup</span><span class="kbd">4</span></button>
+          <button class="dock-btn" data-jump="5"><span>Active 911 Fire Scene</span><span class="kbd">5</span></button>
+        </div>
+
+        <div class="dock-label">Atmosphere &amp; Weather</div>
+        <div class="dock-grid">
+          <button class="dock-btn sky active" data-weather="day"><span>Day</span></button>
+          <button class="dock-btn sky" data-weather="sunset"><span>Sunset</span></button>
+          <button class="dock-btn sky" data-weather="overcast"><span>PNW</span></button>
+          <button class="dock-btn sky" data-weather="night_rain"><span>Rain</span></button>
+        </div>
+
+        <div class="dock-label">Tactical Controls</div>
+        <div class="dock-grid">
+          <button class="dock-btn" id="btn-dispatch"><span>911 Call</span><span class="kbd">N</span></button>
+          <button class="dock-btn" id="btn-bay-door"><span>Bay Door</span><span class="kbd">G</span></button>
+          <button class="dock-btn" id="btn-lights"><span>Strobes</span><span class="kbd">L</span></button>
+          <button class="dock-btn" id="btn-siren"><span>Q2B Siren</span><span class="kbd">Q</span></button>
+        </div>
+      </div>
+    </div>
+
+    <div class="hud-bottom hud-collapsible">
+      <div class="glass controls-hint" id="controls-hint">
+        <strong>WASD</strong> Move/Drive &bull; <strong>Mouse Drag</strong> Look &bull; <strong>Click / Space</strong> Water Hose &bull; <strong>E</strong> Drive Engine 9 &bull; <strong>L</strong> Lights &bull; <strong>Q</strong> Q2B Siren &bull; <strong>F/H</strong> Air Horn &bull; <strong>1-5</strong> Jump &bull; <strong>N</strong> 911 Fire
+      </div>
+
+      <div class="glass rig-cluster">
+        <div class="speed-readout">
+          <div class="speed-num" id="hud-speed">0</div>
+          <div class="speed-unit" id="hud-speed-unit">MPH</div>
+        </div>
+        <div class="cluster-divider"></div>
+        <div class="rig-stat">
+          <div>HOSE <strong id="hud-psi">125 PSI</strong></div>
+          <div>RIG <strong id="hud-rig-state">PARKED</strong></div>
+        </div>
+        <div class="cluster-divider"></div>
+        <div class="rig-actions">
+          <button class="pill-btn" id="btn-drive-toggle">Drive Engine 9 [E]</button>
+          <button class="pill-btn" id="btn-horn">Horn [F]</button>
+          <button class="pill-btn" id="btn-cam-view">Cam [V]</button>
+        </div>
+      </div>
+    </div>
   </div>
 
+  <!-- Mobile / iPad Dual-Thumb Controls -->
+  <div id="touch-controls">
+    <div class="touch-stick-zone" id="touch-stick">
+      <div class="touch-stick-knob" id="touch-knob"></div>
+    </div>
+    <div class="touch-actions">
+      <button class="touch-btn fire" id="touch-hose">WATER<br>HOSE</button>
+      <button class="touch-btn red" id="touch-drive">ENGINE 9<br>DRIVE</button>
+      <button class="touch-btn" id="touch-siren">Q2B<br>SIREN</button>
+      <button class="touch-btn" id="touch-jump">NEW<br>911</button>
+    </div>
+  </div>
+
+  <script type="module" src="./src/main.js"></script>
   <script>
-    /* V16 Adaptive Pre-Engine Device Tier Detector
-       Runs BEFORE Godot loads so DPR/MSAA hints reach the runtime via window.__V16_TIER. */
-    (function () {
-      var rawDpr = window.devicePixelRatio || 1;
-      var ua = navigator.userAgent || "";
-      var uaLow = ua.toLowerCase();
-      var touchPts = navigator.maxTouchPoints || 0;
-      var mem = navigator.deviceMemory || 0;
-      var sw = window.innerWidth || 0;
-      var sh = window.innerHeight || 0;
-      var shortEdge = (sw && sh) ? Math.min(sw, sh) : 0;
-      var isIOSMac = uaLow.indexOf("macintosh") !== -1 && touchPts >= 2;
-      var isFireTV = (
-        uaLow.indexOf("aft") !== -1 && (uaLow.indexOf("amazon") !== -1 || uaLow.indexOf("silk") !== -1 || uaLow.indexOf("fire") !== -1) ||
-        uaLow.indexOf("vegaos") !== -1 || uaLow.indexOf("firetv") !== -1 || uaLow.indexOf("fire tv") !== -1 ||
-        (uaLow.indexOf("silk/") !== -1 && uaLow.indexOf("tv") !== -1)
-      );
-      var isPhone = uaLow.indexOf("iphone") !== -1 || uaLow.indexOf("ipod") !== -1 ||
-                    (uaLow.indexOf("android") !== -1 && uaLow.indexOf("mobile") !== -1);
-      var isTablet = uaLow.indexOf("ipad") !== -1 || isIOSMac ||
-                     (uaLow.indexOf("android") !== -1 && uaLow.indexOf("mobile") === -1);
-      var tier;
-      if (isFireTV) tier = "VEGAOS_FIRESTICK";
-      else if (isPhone) tier = "IPHONE_SAFARI";
-      else if (isTablet) tier = "IPAD_BROWSER";
-      else if (shortEdge > 0 && shortEdge <= 500) tier = "IPHONE_SAFARI";
-      else tier = "DESKTOP_BROWSER";
-      /* Cap DPR before Godot initializes: phones/Fire TV 0.85x, iPad 1.0x, desktop 1.25x */
-      var dprCap = 1.25;
-      if (tier === "IPHONE_SAFARI" || tier === "VEGAOS_FIRESTICK") dprCap = 1.0;
-      else if (tier === "IPAD_BROWSER") dprCap = 1.0;
-      var capped = Math.min(rawDpr, dprCap);
-      try {
-        Object.defineProperty(window, "devicePixelRatio", { get: function () { return capped; }, configurable: true });
-      } catch (_e) {}
-      var msaaLabel = (tier === "DESKTOP_BROWSER") ? "4x" :
-                      (tier === "IPAD_BROWSER") ? "2x" : "off";
-      var scale3d = (tier === "IPHONE_SAFARI" || tier === "VEGAOS_FIRESTICK") ? 0.85 : 1.0;
-      window.__V16_TIER = {
-        tier: tier,
-        rawDpr: rawDpr,
-        cappedDpr: capped,
-        msaa: msaaLabel,
-        scale3d: scale3d,
-        touchPts: touchPts,
-        deviceMemoryGB: mem,
-        screen: { w: sw, h: sh, shortEdge: shortEdge },
-        ua: ua
-      };
-      /* Expose so Godot scripts can read via JavaScriptBridge.eval() */
-      try { window.__CAPPED_DPR = capped; window.__RAW_DPR = rawDpr; } catch (_e) {}
-    })();
-  </script>
-  <script src="index.js"></script>
-  <script>
-    "use strict";
-    var STORE_KEY = "station9:bootlog:v16";
-    var t0 = performance.now();
-    var logEl = document.getElementById("bootlog");
-    var crashEl = document.getElementById("bootcrash");
-    var loadingEl = document.getElementById("loading");
-    var progFill = document.getElementById("progfill");
-    var copyBtn = document.getElementById("copylog");
-    var dmesgBtn = document.getElementById("dmesgToggle");
-    var tierBadge = document.getElementById("tierbadge");
-    var ctxLostEl = document.getElementById("ctxlost");
-    var ctxLostMsg = document.getElementById("ctxlostmsg");
-    var ctxLostRetryBtn = document.getElementById("ctxlostRetry");
-    var ctxLostDmesgBtn = document.getElementById("ctxlostDmesg");
-    var audioTapEl = document.getElementById("audiotap");
-    var canvasEl = document.getElementById("canvas");
-    var bootLines = [];
-    var bootFinished = false;
-    var chunkStats = { loaded: 0, evicted: 0, bytes: 0 };
-
-    function stamp(ms) {
-      return "[" + (ms / 1000).toFixed(3).padStart(9) + "]";
-    }
-    function persistLog() {
-      try {
-        sessionStorage.setItem(STORE_KEY, JSON.stringify({ lines: bootLines.slice(-160), finished: bootFinished }));
-      } catch (_e) {}
-    }
-    function logLine(text, level) {
-      level = level || "info";
-      var s = stamp(performance.now() - t0) + " " + text;
-      bootLines.push(s);
-      var div = document.createElement("div");
-      div.className = "l-" + level;
-      div.textContent = s;
-      logEl.appendChild(div);
-      logEl.scrollTop = logEl.scrollHeight;
-      persistLog();
-      if (level === "fail") console.error(s);
-      else if (level === "warn") console.warn(s);
-      else console.log(s);
-    }
-    function logOk(text) { logLine("[ OK ] " + text, "ok"); }
-    function logWarn(text) { logLine("[WARN] " + text, "warn"); }
-    function logFail(text) { logLine("[FAIL] " + text, "fail"); }
-
-    /* Detect previous boot crash (iOS Safari silent OOM tab reload) */
-    try {
-      var prevRaw = sessionStorage.getItem(STORE_KEY);
-      if (prevRaw) {
-        var prev = JSON.parse(prevRaw);
-        if (prev && !prev.finished && prev.lines && prev.lines.length > 0) {
-          var last = prev.lines[prev.lines.length - 1];
-          crashEl.style.display = "block";
-          crashEl.textContent = "PREVIOUS BOOT TERMINATED EARLY (possible iOS Safari OOM reload)\nLast line reached: " + last;
-          logWarn("prev boot died at: " + last);
-        }
-      }
-    } catch (_e) {}
-    persistLog();
-
-    copyBtn.addEventListener("click", function () {
-      var txt = bootLines.join("\n");
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        navigator.clipboard.writeText(txt).then(function () {
-          copyBtn.textContent = "Copied!";
-          setTimeout(function () { copyBtn.textContent = "Copy Log"; }, 1500);
-        }).catch(function () {});
-      }
-    });
-    dmesgBtn.addEventListener("click", function () {
-      var showing = !loadingEl.classList.contains("hidden");
-      loadingEl.classList.toggle("hidden", showing);
-      dmesgBtn.textContent = showing ? "dmesg" : "hide log";
-    });
-    ctxLostDmesgBtn.addEventListener("click", function () {
-      loadingEl.classList.remove("hidden");
-    });
-    ctxLostRetryBtn.addEventListener("click", function () {
-      /* User-initiated reload only — never silent */
-      location.reload();
-    });
-
-    window.addEventListener("error", function (ev) {
-      logFail("UNCAUGHT ERROR: " + (ev.message || ev.error || "unknown"));
-    });
-    window.addEventListener("unhandledrejection", function (ev) {
-      var reason = (ev.reason && ev.reason.message) ? ev.reason.message : String(ev.reason);
-      logFail("UNHANDLED REJECTION: " + reason);
-    });
-
-    /* WebGL2 context-lost graceful auto-recovery (no mysterious reload on iMac Safari or iPhone!) */
-    canvasEl.addEventListener("webglcontextlost", function (ev) {
-      if (ev && ev.preventDefault) ev.preventDefault();
-      logFail("WEBGL2 CONTEXT LOST (browser reclaimed GPU memory) — awaiting restore");
-      ctxLostEl.style.display = "block";
-      ctxLostMsg.textContent = "Safari reclaimed GPU memory. Engine 9 will resume automatically when the context is restored.";
-    }, false);
-    canvasEl.addEventListener("webglcontextrestored", function () {
-      logOk("WEBGL2 CONTEXT RESTORED — resuming render");
-      ctxLostEl.style.display = "none";
-    }, false);
-
-    var _origConErr = console.error.bind(console);
-    console.error = function () {
-      var args = Array.prototype.slice.call(arguments);
-      _origConErr.apply(null, args);
-      var s = args.map(function (a) { return (a && a.stack) ? a.stack : String(a); }).join(" ");
-      if (s && s.charAt(0) !== "[") {
-        logFail("console.error: " + s);
-      }
-    };
-
-    /* iOS Safari WebAudio first-touch unlock */
-    (function () {
-      var unlocked = false;
-      var AC = window.AudioContext || window.webkitAudioContext;
-      if (!AC) { logWarn("audio: AudioContext API unavailable (no WebAudio)"); return; }
-      audioTapEl.style.display = "inline-block";
-      function unlock() {
-        if (unlocked) return;
-        unlocked = true;
-        audioTapEl.style.display = "none";
-        try {
-          var ctx = new AC();
-          window.__V16_AUDIO_CTX = ctx;
-          var buf = ctx.createBuffer(1, 1, 22050);
-          var src = ctx.createBufferSource();
-          src.buffer = buf;
-          src.connect(ctx.destination);
-          if (src.start) src.start(0); else if (src.noteOn) src.noteOn(0);
-          if (ctx.resume) { ctx.resume().then(function () { logOk("WebAudio unlocked & AudioContext resumed (state=" + ctx.state + ")"); }).catch(function () {}); }
-          else { logOk("WebAudio unlocked (legacy)"); }
-        } catch (e) {
-          logWarn("audio: unlock attempt failed: " + e);
-        }
-        window.removeEventListener("touchstart", unlock, true);
-        window.removeEventListener("pointerdown", unlock, true);
-        window.removeEventListener("click", unlock, true);
-        window.removeEventListener("keydown", unlock, true);
-      }
-      window.addEventListener("touchstart", unlock, { capture: true, passive: true });
-      window.addEventListener("pointerdown", unlock, { capture: true, passive: true });
-      window.addEventListener("click", unlock, true);
-      window.addEventListener("keydown", unlock, true);
-    })();
-
-    /* Gamepad / Fire TV D-Pad bridge: map HID buttons & axes to ArrowKeys/Enter/Escape */
-    (function () {
-      var pollHandle = null;
-      var lastState = {};
-      var BTN_MAP = {
-        12: "ArrowUp", 13: "ArrowDown", 14: "ArrowLeft", 15: "ArrowRight",
-        0: "Enter", 1: "Escape"
-      };
-      function synthKey(code, down) {
-        try {
-          var ev = new KeyboardEvent(down ? "keydown" : "keyup", {
-            key: code, code: code, bubbles: true, cancelable: true
-          });
-          document.dispatchEvent(ev);
-        } catch (_e) {}
-      }
-      function pollPads() {
-        if (!navigator.getGamepads) return;
-        var pads = navigator.getGamepads() || [];
-        var seen = false;
-        for (var i = 0; i < pads.length; i++) {
-          var p = pads[i];
-          if (!p) continue;
-          seen = true;
-          var ax = p.axes || [];
-          var ay = ax[1] || 0, axx = ax[0] || 0;
-          var pressUp = ay < -0.55, pressDown = ay > 0.55;
-          var pressLeft = axx < -0.55, pressRight = axx > 0.55;
-          var state = lastState[p.index] || {};
-          var curUp = !!(state[12]), curDown = !!(state[13]), curLeft = !!(state[14]), curRight = !!(state[15]);
-          if (pressUp !== curUp) { synthKey("ArrowUp", pressUp); state[12] = pressUp; }
-          if (pressDown !== curDown) { synthKey("ArrowDown", pressDown); state[13] = pressDown; }
-          if (pressLeft !== curLeft) { synthKey("ArrowLeft", pressLeft); state[14] = pressLeft; }
-          if (pressRight !== curRight) { synthKey("ArrowRight", pressRight); state[15] = pressRight; }
-          var btns = p.buttons || [];
-          for (var b = 0; b < btns.length; b++) {
-            var mapped = BTN_MAP[b];
-            if (!mapped) continue;
-            if (b === 12 || b === 13 || b === 14 || b === 15) continue;
-            var pressed = !!(btns[b] && btns[b].pressed);
-            var prev = !!state["b" + b];
-            if (pressed !== prev) { synthKey(mapped, pressed); state["b" + b] = pressed; }
-          }
-          lastState[p.index] = state;
-        }
-        if (seen && !pollHandle) {
-          /* keep polling */
-        }
-      }
-      window.addEventListener("gamepadconnected", function (ev) {
-        logOk("gamepad: connected idx=" + ev.gamepad.index + " id=" + ev.gamepad.id);
-        if (pollHandle == null) {
-          pollHandle = setInterval(pollPads, 50);
-        }
-      });
-      window.addEventListener("gamepaddisconnected", function (ev) {
-        logWarn("gamepad: disconnected idx=" + ev.gamepad.index);
-      });
-      /* On Fire TV the remote surfaces as a gamepad; also map TV D-pad keyboard fallback */
-      window.addEventListener("keydown", function (ev) {
-        if (!ev || !ev.code) return;
-        if (ev.code === "MediaPlayPause" || ev.code === "Space") {
-          /* swallow TV Play/Pause to prevent focus shift during sim */
-        }
-      }, true);
-    })();
-
-    /* V16 adaptive tier resolved in pre-engine detector */
-    var V16_TIER = window.__V16_TIER || { tier: "DESKTOP_BROWSER", msaa: "4x", scale3d: 1.0, cappedDpr: 1.0, rawDpr: 1.0 };
-    tierBadge.textContent = "tier: " + V16_TIER.tier + " \u00b7 msaa " + V16_TIER.msaa + " \u00b7 dpr " + V16_TIER.cappedDpr.toFixed(2);
-
-    /* Probe device & WebGL2 capabilities before touching network */
-    logOk("kernel: Portland Fire Station 9 & FMA 09 (Godot 4.8 WebGL2 + Jolt, V16 Unified Adaptive Web)");
-    logLine("ua: " + navigator.userAgent);
-    logLine("hw: cpu=" + (navigator.hardwareConcurrency || "?") + " \u00b7 ramHint=" + (navigator.deviceMemory ? navigator.deviceMemory + "GB" : "hidden") + " \u00b7 screen=" + window.innerWidth + "x" + window.innerHeight + " \u00b7 dpr=" + V16_TIER.rawDpr + "->" + V16_TIER.cappedDpr);
-    logOk("Detected Tier: " + V16_TIER.tier + " (msaa=" + V16_TIER.msaa + ", scale3d=" + V16_TIER.scale3d + ", dpr=" + V16_TIER.cappedDpr.toFixed(2) + ")");
-    (function probeGL() {
-      try {
-        var cv = document.createElement("canvas");
-        var gl = cv.getContext("webgl2");
-        if (!gl) {
-          logFail("webgl2: UNAVAILABLE (check Safari Lockdown Mode / WebGL2 setting)");
-          return;
-        }
-        var dbg = gl.getExtension("WEBGL_debug_renderer_info");
-        var ren = dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER);
-        var maxTex = gl.getParameter(gl.MAX_TEXTURE_SIZE);
-        logOk("WebGL2 Context & Audio Unlocked \u00b7 gpu=\"" + ren + "\" \u00b7 maxTex=" + maxTex);
-        var lose = gl.getExtension("WEBGL_lose_context");
-        if (lose) lose.loseContext();
-      } catch (e) {
-        logFail("webgl2 probe failed: " + e);
-      }
-    })();
-
-    /* Register the V16 service worker (cache-bust clean, supports chunked PCK range streaming) */
     if ("serviceWorker" in navigator) {
-      navigator.serviceWorker.register("sw.js", { scope: "./" }).then(function (reg) {
-        logOk("sw: registered (scope=" + reg.scope + ")");
-        if (reg.waiting) logLine("sw: update waiting (will activate on reload)");
-        reg.addEventListener("updatefound", function () {
-          var nw = reg.installing;
-          if (nw) nw.addEventListener("statechange", function () {
-            logLine("sw: state=" + nw.state);
-          });
-        });
-      }).catch(function (err) {
-        logWarn("sw: register failed: " + err);
+      window.addEventListener("load", () => {
+        navigator.serviceWorker.register("./sw.js", { scope: "./" }).catch(() => {});
       });
-    }
-
-    /* Live RAM trap (JS heap) — surfaces Safari Jetsam pressure before tab dies */
-    (function () {
-      if (!performance || !performance.memory) return;
-      setInterval(function () {
-        try {
-          var used = performance.memory.usedJSHeapSize / 1048576;
-          var lim = performance.memory.jsHeapSizeLimit / 1048576;
-          if (used > lim * 0.88) {
-            logWarn("ram: JS heap " + used.toFixed(0) + " MB / " + lim.toFixed(0) + " MB (" + Math.round(used / lim * 100) + "%)");
-          }
-        } catch (_e) {}
-      }, 8000);
-    })();
-
-    /* ========================================================================
-       GODOT 4.8 ENGINE LOADER (preserved) + V16 chunked PCK ReadableStream
-       ======================================================================== */
-    var GODOT_CONFIG = {"args":[],"canvasResizePolicy":2,"emscriptenPoolSize":8,"executable":"index","experimentalVK":false,"fileSizes":{"index.pck":141265332,"index.wasm":32012415},"focusCanvas":true,"gdextensionLibs":[],"godotPoolSize":4};
-    GODOT_CONFIG.ensureCrossOriginIsolationHeaders = false;
-    /* Hand the pre-engine detected tier to Godot via args so WebChunkStreamer.set_tier_config() can honor it */
-    GODOT_CONFIG.args = ["--v16-tier", V16_TIER.tier, "--v16-msaa", V16_TIER.msaa, "--v16-scale3d", String(V16_TIER.scale3d)];
-    GODOT_CONFIG.onExit = function (code) {
-      logLine("godot onExit(" + code + ")", code === 0 ? "info" : "fail");
-    };
-    GODOT_CONFIG.onPrint = function () {
-      var args = Array.prototype.slice.call(arguments);
-      var msg = args.join(" ").trim();
-      if (!msg) return;
-      if (msg.indexOf("[BOOT_READY]") !== -1) {
-        logOk(msg);
-        bootFinished = true;
-        persistLog();
-        progFill.style.width = "100%";
-        setTimeout(function () {
-          loadingEl.classList.add("hidden");
-          dmesgBtn.style.display = "inline-block";
-        }, 280);
-      } else if (msg.indexOf("[CHUNK_LOAD]") !== -1) {
-        chunkStats.loaded += 1;
-        logLine(msg, "chunk");
-      } else if (msg.indexOf("[CHUNK_EVICT]") !== -1) {
-        chunkStats.evicted += 1;
-        logLine(msg, "chunk");
-      } else if (msg.indexOf("[CHUNK_PROGRESS]") !== -1) {
-        logLine(msg, "chunk");
-      } else if (msg.indexOf("[BOOT]") !== -1 || msg.indexOf("[PASS]") !== -1) {
-        logOk(msg);
-      } else {
-        logLine("godot: " + msg);
-      }
-    };
-    GODOT_CONFIG.onPrintError = function () {
-      var args = Array.prototype.slice.call(arguments);
-      var msg = args.join(" ").trim();
-      if (!msg) return;
-      var lvl = msg.toLowerCase().indexOf("warning") !== -1 ? "warn" : "fail";
-      logLine("godot-err: " + msg, lvl);
-    };
-
-    /* V16 unified .pck strategy:
-       - If boot_core.pck exists at this directory, stream it as the Godot main pack.
-       - Otherwise fall back to legacy multi-part index.pck.part0..2 (V15 build).
-       HEAD probe stays cheap; SW caches the result cleanly. */
-    var PCK_LEGACY_PARTS = ["index.pck.part0", "index.pck.part1", "index.pck.part2"];
-    var PCK_LEGACY_TOTAL = 141265332;
-    var _origFetch = window.fetch.bind(window);
-
-    function streamMultipartPck(init) {
-      var stream = new ReadableStream({
-        start: function (controller) {
-          (async function () {
-            try {
-              for (var pi = 0; pi < PCK_LEGACY_PARTS.length; pi++) {
-                var part = PCK_LEGACY_PARTS[pi];
-                var pt0 = performance.now();
-                logLine("net: fetch " + part + " (" + (pi + 1) + "/" + PCK_LEGACY_PARTS.length + ") ...");
-                var r = await _origFetch(part, init);
-                if (!r.ok) throw new Error("Failed loading " + part + ": HTTP " + r.status);
-                var reader = r.body.getReader();
-                var got = 0;
-                while (true) {
-                  var chunk = await reader.read();
-                  if (chunk.done) break;
-                  got += chunk.value.byteLength;
-                  controller.enqueue(chunk.value);
-                }
-                logLine("net: " + part + " ok (" + (got / 1048576).toFixed(1) + " MB in " + ((performance.now() - pt0) / 1000).toFixed(2) + "s)", "ok");
-              }
-              controller.close();
-            } catch (err) {
-              logFail("net: stream error: " + err);
-              controller.error(err);
-            }
-          })();
-        }
-      });
-      return new Response(stream, {
-        status: 200,
-        headers: { "Content-Type": "application/octet-stream", "Content-Length": String(PCK_LEGACY_TOTAL) }
-      });
-    }
-
-    window.fetch = function (input, init) {
-      var url = typeof input === "string" ? input : (input && input.url ? input.url : "");
-      if (url === "index.pck" || url.endsWith("/index.pck")) {
-        /* First try boot_core.pck (V16 chunked); on 404 fall back to part-streamed legacy */
-        return _origFetch("boot_core.pck", init).then(function (r) {
-          if (r.ok) {
-            logOk("[ OK ] Mounted Portland FMA 09 Boot Core (boot_core.pck streamed)");
-            return r;
-          }
-          logWarn("boot_core.pck unavailable (HTTP " + r.status + ") \u00b7 streaming legacy parts");
-          return Promise.resolve(streamMultipartPck(init));
-        }).catch(function (err) {
-          logWarn("boot_core.pck probe failed (" + err + ") \u00b7 streaming legacy parts");
-          return Promise.resolve(streamMultipartPck(init));
-        });
-      }
-      /* Emit lightweight streaming telemetry for V16 spatial chunk fetches */
-      if (url.indexOf("/chunks/") !== -1 || url.indexOf("chunks/chunk_") !== -1) {
-        var t1 = performance.now();
-        return _origFetch(input, init).then(function (r) {
-          var ms = (performance.now() - t1).toFixed(0);
-          var len = r.headers && r.headers.get ? (r.headers.get("Content-Length") || "?") : "?";
-          logLine("[CHUNK_PROGRESS] " + url + " \u00b7 HTTP " + r.status + " \u00b7 " + ms + "ms \u00b7 " + len + " B", r.ok ? "chunk" : "warn");
-          return r;
-        });
-      }
-      return _origFetch(input, init);
-    };
-
-    var engine = new Engine(GODOT_CONFIG);
-
-    function revealFail(err) {
-      var m = (err && err.message) ? err.message : String(err);
-      logFail("FATAL: " + m);
-      crashEl.style.display = "block";
-      crashEl.textContent = "WebGL2 boot failed: " + m;
-    }
-
-    if (!Engine.isWebGLAvailable()) {
-      revealFail("WebGL2 is not available in this browser.");
-    } else {
-      var lastPctLogged = -10;
-      logLine("net: starting WASM + chunked PCK stream ...");
-      engine.startGame({
-        onProgress: function (current, total) {
-          if (total > 0) {
-            var pct = Math.min(99, Math.round((current / total) * 100));
-            progFill.style.width = Math.max(4, Math.round(pct * 0.80)) + "%";
-            if (pct >= lastPctLogged + 20 || pct === 99) {
-              lastPctLogged = pct;
-              logLine("net: downloaded " + (current / 1048576).toFixed(1) + " / " + (total / 1048576).toFixed(1) + " MB (" + pct + "%)");
-            }
-          }
-        }
-      }).then(function () {
-        progFill.style.width = "88%";
-        logOk("wasm: Godot 4.8 runtime initialized \u2014 Streaming Core Neighborhood Chunk ...");
-        /* Safety fallback if [BOOT_READY] not printed within 90s */
-        setTimeout(function () {
-          if (!bootFinished) {
-            logWarn("watchdog: scene still running after 90s \u2014 revealing canvas (tap dmesg to inspect)");
-            bootFinished = true;
-            persistLog();
-            loadingEl.classList.add("hidden");
-            dmesgBtn.style.display = "inline-block";
-          }
-        }, 90000);
-      }).catch(revealFail);
     }
   </script>
 </body>
