@@ -162,7 +162,8 @@ func _ready() -> void:
 	var _all_args := OS.get_cmdline_args() + OS.get_cmdline_user_args()
 	var _has_v16_shots := false
 	for _a in _all_args:
-		if String(_a).begins_with("--v16-shots="):
+		var _as := String(_a)
+		if _as.begins_with("--v16-shots=") or _as == "--v17-stair-audit" or _as.begins_with("--v17-reel="):
 			_has_v16_shots = true
 			break
 	if "--v16-p0" in _all_args or "--v16-p1" in _all_args or "--v16-p2" in _all_args or "--v16-p3" in _all_args or "--v16-p4" in _all_args or _has_v16_shots:
@@ -3830,6 +3831,9 @@ func _run_v5_visual_and_collision_verification() -> void:
 		return
 	for _arg in (OS.get_cmdline_args() + OS.get_cmdline_user_args()):
 		var _s := String(_arg)
+		if _s == "--v17-stair-audit":
+			await _run_v17_stair_and_human_audit()
+			return
 		if _s.begins_with("--v16-shots="):
 			await _run_v16_json_shots(_s.substr(12))
 			return
@@ -6600,6 +6604,142 @@ func _run_v16_json_shots(json_path: String) -> void:
 	_restore_npcs()
 	print("=== V16 Shot Patrol Complete: %d shots | Heroes %d/%d | Avg FPS %.1f | VRAM %.0f MB | Errors %d (warnings %d) ===" % [
 		shots.size(), heroes_loaded, heroes_total, fps_avg,
+		RenderingServer.get_rendering_info(RenderingServer.RENDERING_INFO_VIDEO_MEM_USED) / 1048576.0,
+		_error_tally.errors if _error_tally else 0,
+		_error_tally.warnings if _error_tally else 0,
+	])
+	if _error_tally:
+		for e in _error_tally.first:
+			print("    " + e)
+		OS.remove_logger(_error_tally)
+		_error_tally = null
+	await _clean_quit(0)
+
+
+func _run_v17_stair_and_human_audit() -> void:
+	printerr("[V17-AUDIT] START")
+	print("=== V17 Wave P1+P3 Live Metal 4.0 Stair Physics Audit & Visual Verification ===")
+	var out_dir := "/tmp/v16_renders/v17_p1_live"
+	DirAccess.make_dir_recursive_absolute(out_dir)
+	await get_tree().create_timer(1.2).timeout
+	printerr("[V17-AUDIT] TIMER OK, awaiting 2 physics frames")
+
+	# 1. Deterministic Layer-1 ray + capsule + riser audit across all 12 AUDIT_SITES
+	var audit: Dictionary = {}
+	if v16_hero_landmarks != null and v16_hero_landmarks.has_method("run_stair_physics_audit"):
+		await get_tree().physics_frame
+		await get_tree().physics_frame
+		printerr("[V17-AUDIT] Running run_stair_physics_audit()...")
+		audit = v16_hero_landmarks.run_stair_physics_audit(get_world_3d().direct_space_state)
+		printerr("[V17-AUDIT] run_stair_physics_audit() DONE ok=%s samples=%d" % [str(audit.get("ok", false)), int(audit.get("samples", 0))])
+		print("  STAIR_AUDIT ok=%s samples=%d ray_hits=%d pass_through=%d out_of_tol=%d cap_pass=%d cap_sunk=%d risers=%d/%d max_err=%.4fm" % [
+			str(audit.get("ok", false)),
+			int(audit.get("samples", 0)),
+			int(audit.get("ray_hits", 0)),
+			int(audit.get("pass_through", 0)),
+			int(audit.get("out_of_tolerance", 0)),
+			int(audit.get("capsule_pass_through", 0)),
+			int(audit.get("capsule_sunk", 0)),
+			int(audit.get("riser_checks", 0)) - int(audit.get("riser_pass_through", 0)),
+			int(audit.get("riser_checks", 0)),
+			float(audit.get("max_abs_err", 0.0)),
+		])
+		var sites_dict: Dictionary = audit.get("sites", {})
+		for lbl in sites_dict:
+			var sr: Dictionary = sites_dict[lbl]
+			print("    SITE %-42s loaded=%s n=%d pass=%d tol=%d cap=%d riser_fail=%d max_err=%.4fm" % [
+				String(lbl), str(sr.get("loaded", false)), int(sr.get("samples", 0)),
+				int(sr.get("pass_through", 0)), int(sr.get("out_of_tolerance", 0)),
+				int(sr.get("capsule_fail", 0)), int(sr.get("riser_pass_through", 0)),
+				float(sr.get("max_abs_err", 0.0)),
+			])
+		for f_item in audit.get("failures", []):
+			print("    FAIL: %s" % str(f_item))
+
+	# 2. Live CharacterBody3D walk test up Hawthorne Theatre SE 39th Ave stairs!
+	printerr("[V17-AUDIT] Starting live 39th Ave stair walk")
+	if weather_ctrl:
+		weather_ctrl.set_time_of_day(14.5)
+	var start_pos := Vector3(-47.10, world_data.sample_height(-47.10, -136.20) + 0.08, -136.20)
+	if collision_streamer:
+		collision_streamer.update_around_immediate(start_pos)
+	_push_traffic(start_pos, 48.0)
+	_clear_npcs_near(start_pos, 26.0)
+	if player != null:
+		player.global_position = start_pos
+		player.velocity = Vector3.ZERO
+		player.look_yaw = PI * 0.5
+		player._body_yaw = PI * 0.5
+		player.rotation.y = PI * 0.5  # facing West (-X) directly up the 39th Ave steps
+		for _s in range(10):
+			await get_tree().physics_frame
+		var y_start := player.global_position.y
+		var y_mid := y_start
+		var y_top := y_start
+		var x_samples: Array[String] = []
+		var mid_snapped := false
+		player.set_touch_move(Vector2(0.0, -1.0), false)
+		for step_i in range(140):
+			await get_tree().physics_frame
+			var px := player.global_position.x
+			var py := player.global_position.y
+			if step_i % 20 == 0:
+				x_samples.append("(x=%.2f,y=%.3f,flr=%s)" % [px, py, str(player.is_on_floor())])
+			if not mid_snapped and px <= -48.15:
+				mid_snapped = true
+				y_mid = py
+				player.set_touch_move(Vector2.ZERO, false)
+				for _p in range(12):
+					await get_tree().physics_frame
+				_hero_view(Vector3(-45.4, py + 1.35, -133.4), Vector3(px, py + 0.85, -136.2), 42.0)
+				_quiet_hud()
+				await _wait_and_snap(out_dir + "/01_hawthorne_39th_midstair.png", 18)
+				player.set_touch_move(Vector2(0.0, -1.0), false)
+			if px <= -49.25:
+				y_top = py
+				break
+		player.set_touch_move(Vector2.ZERO, false)
+		player.set_touch_mode(false)
+		for _p in range(12):
+			await get_tree().physics_frame
+		y_top = player.global_position.y
+		printerr("[V17-AUDIT] LIVE_WALK_39TH y_start=%.3f -> y_mid=%.3f -> y_top=%.3f (climb=+%.3fm) end_x=%.2f" % [
+			y_start, y_mid, y_top, y_top - y_start, player.global_position.x
+		])
+		print("  LIVE_WALK_39TH y_start=%.3f -> y_mid=%.3f -> y_top=%.3f (climb=+%.3fm) end_x=%.2f samples=%s" % [
+			y_start, y_mid, y_top, y_top - y_start, player.global_position.x, ", ".join(x_samples)
+		])
+		_hero_view(Vector3(-45.3, y_top + 1.35, -138.8), Vector3(player.global_position.x, y_top + 0.85, -136.2), 42.0)
+		_quiet_hud()
+		await _wait_and_snap(out_dir + "/02_hawthorne_39th_landing.png", 18)
+
+		# 3. Standing check on Belmont Library 1924 stone steps + Hawthorne Plaza steps + Station 9 crew
+		var spots := [
+			{"file": "03_hawthorne_plaza_steps.png", "p": Vector3(-60.95, 0.0, -145.40), "yaw": 0.0, "cam": Vector3(-57.2, 1.5, -149.2)},
+			{"file": "04_belmont_library_steps.png", "p": Vector3(-47.50, 0.0, -518.50), "yaw": PI * 0.5, "cam": Vector3(-42.5, 1.9, -514.2)},
+			{"file": "05_station9_crew_and_citizens.png", "p": Vector3(-23.80, 0.0, -5.80), "yaw": -PI * 0.5, "cam": Vector3(-28.4, 2.0, -10.8)},
+		]
+		for sp in spots:
+			var sp_p: Vector3 = sp["p"]
+			var g_y := world_data.sample_height(sp_p.x, sp_p.z)
+			if collision_streamer:
+				collision_streamer.update_around_immediate(Vector3(sp_p.x, g_y, sp_p.z))
+			player.global_position = Vector3(sp_p.x, g_y + 1.2, sp_p.z)
+			player.velocity = Vector3.ZERO
+			player.rotation.y = float(sp["yaw"])
+			for _f in range(28):
+				await get_tree().physics_frame
+			var settled := player.global_position
+			var cam_rel: Vector3 = sp["cam"]
+			_hero_view(Vector3(cam_rel.x, settled.y + cam_rel.y, cam_rel.z), settled + Vector3(0, 1.0, 0), 46.0)
+			_quiet_hud()
+			await _wait_and_snap(out_dir + "/" + String(sp["file"]), 18)
+
+	_end_hero_view()
+	_restore_npcs()
+	printerr("[V17-AUDIT] COMPLETE -> quitting")
+	print("=== V17 Stair & Human Audit Done | FPS %d | VRAM %.0f MB | Errors %d (warnings %d) ===" % [
+		Engine.get_frames_per_second(),
 		RenderingServer.get_rendering_info(RenderingServer.RENDERING_INFO_VIDEO_MEM_USED) / 1048576.0,
 		_error_tally.errors if _error_tally else 0,
 		_error_tally.warnings if _error_tally else 0,

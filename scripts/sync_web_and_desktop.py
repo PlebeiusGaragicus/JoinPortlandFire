@@ -865,6 +865,184 @@ def hero_rects(assets, planned):
     return rects
 
 
+HERO_WALK_RADIUS_M = 650.0
+HERO_WALK_MAX_SURFACE_M = 760.0
+WALK_MARKER_PREFIXES = ("FLOOR_", "RAMP_", "STAIR_", "STEP_", "SILL_")
+ENTRY_RAMP_M = 1.35
+
+
+def _glb_json(path):
+    """Reads only the JSON chunk of a GLB file without loading the binary payload."""
+    with open(path, "rb") as f:
+        magic, _version, _length = struct.unpack("<4sII", f.read(12))
+        size, kind = struct.unpack("<I4s", f.read(8))
+        if magic != b"glTF" or kind != b"JSON":
+            raise ValueError(f"{path} is not a valid GLB")
+        return json.loads(f.read(size))
+
+
+def _mat4_mul(a, b):
+    """Column-major 4x4 matrix product a @ b (glTF convention)."""
+    out = [0.0] * 16
+    for col in range(4):
+        c4 = col * 4
+        b0, b1, b2, b3 = b[c4], b[c4 + 1], b[c4 + 2], b[c4 + 3]
+        out[c4] = a[0] * b0 + a[4] * b1 + a[8] * b2 + a[12] * b3
+        out[c4 + 1] = a[1] * b0 + a[5] * b1 + a[9] * b2 + a[13] * b3
+        out[c4 + 2] = a[2] * b0 + a[6] * b1 + a[10] * b2 + a[14] * b3
+        out[c4 + 3] = a[3] * b0 + a[7] * b1 + a[11] * b2 + a[15] * b3
+    return out
+
+
+def _node_local_mat4(node):
+    if "matrix" in node:
+        return [float(v) for v in node["matrix"]]
+    tx, ty, tz = node.get("translation", (0.0, 0.0, 0.0))
+    qx, qy, qz, qw = node.get("rotation", (0.0, 0.0, 0.0, 1.0))
+    sx, sy, sz = node.get("scale", (1.0, 1.0, 1.0))
+    x2, y2, z2 = qx + qx, qy + qy, qz + qz
+    xx, xy, xz = qx * x2, qx * y2, qx * z2
+    yy, yz, zz = qy * y2, qy * z2, qz * z2
+    wx, wy, wz = qw * x2, qw * y2, qw * z2
+    return [
+        (1.0 - (yy + zz)) * sx, (xy + wz) * sx, (xz - wy) * sx, 0.0,
+        (xy - wz) * sy, (1.0 - (xx + zz)) * sy, (yz + wx) * sy, 0.0,
+        (xz + wy) * sz, (yz - wx) * sz, (1.0 - (xx + yy)) * sz, 0.0,
+        float(tx), float(ty), float(tz), 1.0,
+    ]
+
+
+def _gltf_world_matrices(g):
+    nodes = g.get("nodes", [])
+    n_count = len(nodes)
+    has_parent = [False] * n_count
+    for node in nodes:
+        for ch in node.get("children", ()):
+            if 0 <= ch < n_count:
+                has_parent[ch] = True
+    identity = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+    world = [None] * n_count
+
+    def visit(idx, parent_m):
+        m = _mat4_mul(parent_m, _node_local_mat4(nodes[idx]))
+        world[idx] = m
+        for ch in nodes[idx].get("children", ()):
+            if 0 <= ch < n_count:
+                visit(ch, m)
+
+    for i in range(n_count):
+        if not has_parent[i]:
+            visit(i, identity)
+    return world
+
+
+def _walk_surface_from_node(name, m, dem):
+    """Extracts compact [cx, cz, hx, hz, yaw, topY, slopeX, slopeZ] from a marker empty's world matrix."""
+    px, py, pz = m[12], m[13], m[14]
+    vx, vy, vz = (m[0], m[1], m[2]), (m[4], m[5], m[6]), (m[8], m[9], m[10])
+    sx = math.hypot(*vx)
+    sy = math.hypot(*vy)
+    sz = math.hypot(*vz)
+    if sx < 0.05 or sy < 0.01 or sz < 0.05:
+        return None
+    ux = (vx[0] / sx, vx[1] / sx, vx[2] / sx)
+    uy = (vy[0] / sy, vy[1] / sy, vy[2] / sy)
+    uz = (vz[0] / sz, vz[1] / sz, vz[2] / sz)
+
+    if name.startswith("SILL_"):
+        uz_h = math.hypot(uz[0], uz[2])
+        if uz_h < 0.1:
+            return None
+        ox, oz = uz[0] / uz_h, uz[2] / uz_h
+        foot_x, foot_z = px + ox * ENTRY_RAMP_M, pz + oz * ENTRY_RAMP_M
+        foot_y = dem_height(dem, foot_x, foot_z)
+        rise = py - foot_y
+        if rise < 0.02:
+            return None
+        cx = px + ox * (ENTRY_RAMP_M * 0.5)
+        cz = pz + oz * (ENTRY_RAMP_M * 0.5)
+        top_y = (py + foot_y) * 0.5
+        hx, hz = sx * 0.5, ENTRY_RAMP_M * 0.5 + 0.06
+        yaw = math.atan2(ox, oz)
+        slope_x = -ox * (rise / ENTRY_RAMP_M)
+        slope_z = -oz * (rise / ENTRY_RAMP_M)
+    else:
+        if uy[1] < 0.0:
+            uy = (-uy[0], -uy[1], -uy[2])
+        if uy[1] < 0.3:
+            return None
+        ux_h = math.hypot(ux[0], ux[2])
+        uz_h = math.hypot(uz[0], uz[2])
+        hx = 0.5 * sx * ux_h
+        hz = 0.5 * sz * uz_h
+        if hx < 0.04 or hz < 0.04:
+            return None
+        hy = 0.5 * sy
+        cx = px + uy[0] * hy
+        top_y = py + uy[1] * hy
+        cz = pz + uy[2] * hy
+        yaw = math.atan2(-ux[2], ux[0]) if ux_h >= uz_h else math.atan2(uz[0], uz[2])
+        slope_x = -uy[0] / uy[1]
+        slope_z = -uy[2] / uy[1]
+
+    if abs(yaw) < 0.0005:
+        yaw = 0.0
+    if abs(slope_x) < 0.0005:
+        slope_x = 0.0
+    if abs(slope_z) < 0.0005:
+        slope_z = 0.0
+    return [num(cx, 2), num(cz, 2), num(hx, 2), num(hz, 2), num(yaw, 3), num(top_y, 2), num(slope_x, 3), num(slope_z, 3)]
+
+
+def web_hero_walk_surfaces(assets, dem, z0):
+    """Compact walkable FLOOR_/RAMP_/STAIR_/STEP_/SILL_ boxes for core nearby heroes (within 650 m of Station 9).
+
+    Format: [cx, cz, hx, hz, yaw, topY, slopeX, slopeZ].
+    """
+    # Station 9 Floor 1 interior bay/living slab, Floor 2 crew quarters deck, and smooth stairwell ramp (main.gd)
+    st9_ramp_rad = math.radians(48.0)
+    st9_ramp_cos = math.cos(st9_ramp_rad)
+    st9_ramp_slope = math.tan(st9_ramp_rad)
+    surfaces = [
+        [-11, -2.5, 15, 12, 0, num(z0 + 0.16, 2), 0, 0],
+        [-12.2, 3.75, 13.1, 4.45, 0, num(z0 + 4.19, 2), 0, 0],
+        [1.9, 5.2, 1.25, 3, 0, num(z0 + 4.19, 2), 0, 0],
+        [1.2, 0.2, num(2.6 * st9_ramp_cos, 2), 0.7, 0, num(z0 + 2.15 + 0.10 / st9_ramp_cos, 2), num(st9_ramp_slope, 3), 0],
+    ]
+    for a in assets:
+        if a["tier"] != "landmark" and a["id"] != "station9_hero":
+            continue
+        path = a["src"] if a["src"].is_file() else (a["dst"] if a["dst"].is_file() else None)
+        if path is None:
+            continue
+        try:
+            g = _glb_json(path)
+        except (OSError, ValueError, struct.error):
+            continue
+        nodes = g.get("nodes", [])
+        if not any(n.get("name", "").upper().startswith(WALK_MARKER_PREFIXES) for n in nodes):
+            continue
+        world = _gltf_world_matrices(g)
+        hero_rows = []
+        min_d = math.inf
+        for i, n in enumerate(nodes):
+            nm = n.get("name", "").upper()
+            if not nm.startswith(WALK_MARKER_PREFIXES) or world[i] is None:
+                continue
+            row = _walk_surface_from_node(nm, world[i], dem)
+            if row is None:
+                continue
+            d = math.hypot(row[0], row[1])
+            if d < min_d:
+                min_d = d
+            hero_rows.append((d, row))
+        if min_d <= HERO_WALK_RADIUS_M:
+            for d, row in hero_rows:
+                if d <= HERO_WALK_MAX_SURFACE_M:
+                    surfaces.append(row)
+    return surfaces
+
+
 def hero_placements(z0, dem):
     """Mount points, as in main.gd and portland_hero_landmarks.gd.
 
@@ -916,6 +1094,7 @@ def build_web_data(sha, now, assets, planned):
         "hero_placements": hero_placements(z0, rt["dem"]),
         "inner_radius_m": INNER_RADIUS_M, "inner_mesh_radius_m": INNER_MESH_RADIUS_M,
         "hero_rects": hero_rects(assets, planned),
+        "hero_walk_surfaces": web_hero_walk_surfaces(assets, rt["dem"], z0),
     }
 
 
@@ -931,7 +1110,7 @@ def write_json(path, obj, indent=None):
 def sync_data(sha, now, assets, planned, dry_run):
     data = build_web_data(sha, now, assets, planned)
     counts = ", ".join(f"{len(data[k])} {k}" for k in ("buildings", "trees", "hydrants", "streetlights", "businesses",
-                                                       "traffic_lanes", "dispatch_targets", "street_names", "hero_rects",
+                                                       "traffic_lanes", "dispatch_targets", "street_names", "hero_rects", "hero_walk_surfaces",
                                                        "signal_gantries", "power_poles", "signs_stop", "signs_speed20", "signs_streetname", "bushes",
                                                        "hedges_boxwood", "fences_cedar", "curb_bins", "parked_cars", "lot_poles"))
     size = len(json.dumps(data, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode())

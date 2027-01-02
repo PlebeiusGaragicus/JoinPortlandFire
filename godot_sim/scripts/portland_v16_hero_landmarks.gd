@@ -11,11 +11,15 @@ extends Node3D
 ##      surfaces, double-sided transparent glass, wet-weather material registration, and emissive night glow.
 ##   2. Reads the GLB's *_Markers empty hierarchy to build exact Jolt StaticBody3D colliders:
 ##        - BOX_* / OBOX_*    -> Layer 2 wall colliders (BoxShape3D)
-##        - FLOOR_* / SILL_*  -> Layer 1 walkable floor / vestibule / bay colliders
-##        - RAMP_*            -> Layer 1 | 2 ramp colliders
+##        - FLOOR_* / STAIR_* / STEP_* / SILL_* -> Layer 1 walkable floor / stair / vestibule / bay colliders
+##        - RAMP_*            -> Layer 1 ramp colliders (never Layer 2: wall probes must not read a ramp as a wall)
 ##        - BOLLARD_* / POLE_*-> Layer 16 cylinder prop colliders
 ##        - PROP_* / CORRAL_* -> Layer 16 box prop colliders
 ##      and frees the markers node cleanly afterward.
+##   2b. Builds <node_name>_AutoWalkFloors: one Layer 1 ConcavePolygonShape3D holding every visible stair tread, stoop,
+##      landing, porch, deck, platform and raised plaza the markers missed, plus the low risers in front of them, so the
+##      firefighter stands on (and steps up) every hero staircase instead of clipping into hollow stair meshes.
+##      run_stair_physics_audit() verifies the result against the visual mesh with rays and capsule sweeps.
 ##   3. Removes overlapping old generic shell/roof/AI-facade triangles (including late-streaming GLBs),
 ##      hides overlapping procedural storefront plaques/signs/windows inside loaded hero footprints,
 ##      and removes matching old CollisionStreamer building colliders so new markers own physics cleanly.
@@ -33,6 +37,72 @@ const HERO_CULL_M := 900.0
 const HERO_CULL_MARGIN := 40.0
 const ENTRY_RAMP_M := 1.35
 const OBB_MATCH_RADIUS_M := 0.85
+
+# --- Automatic walkable-surface colliders ---
+const AUTO_WALK_MIN_AREA := 0.015         ## m². Smaller slivers (bevels, trim) never become colliders
+const AUTO_WALK_TREAD_NY := 0.50          ## Up-facing from here: tread, ramp, landing. |ny| below it: riser candidate
+const AUTO_WALK_BELOW_M := 0.20           ## Walkable band around the DEM: gy - 0.20 ..
+const AUTO_WALK_ABOVE_M := 2.60           ## .. gy + 2.60
+const AUTO_WALK_RISER_TOP_M := 2.20       ## Vertical faces topping out above gy + 2.20 are facade, not stairs
+const AUTO_WALK_RISER_MIN_TOP_M := 0.05   ## Tops at the DEM add nothing the terrain collider does not already stop
+const AUTO_WALK_RISER_MAX_M := 0.45       ## Tallest exposed riser / porch skirt (top minus the surface in front of it)
+const AUTO_WALK_LINK_M := 0.08            ## A riser's top must meet a tread within this height
+const AUTO_WALK_COVER_BELOW_M := 0.10     ## A marker box already owns surfaces inside it, down to 0.10 under it ...
+const AUTO_WALK_COVER_ABOVE_M := 0.06     ## ... and up to 0.06 over its top (tighter than 0.10, so it stays inside the audit tolerance)
+const AUTO_WALK_WALL_INSET_M := 0.02      ## This far inside a BOX_ wall volume a surface is hidden and skipped
+const AUTO_WALK_OBB_CELL := 4.0           ## m, grid cell for the marker lookup
+const AUTO_WALK_SUPPORT_CELL := 1.0       ## m, grid cell for the riser -> tread lookup
+const AUTO_WALK_SKIP_WORDS: Array[String] = [
+	"glass", "canopy", "awning", "roof", "foliage", "tree", "bush", "hedge", "shrub", "ivy", "vine", "leaf", "leaves",
+	"grass", "garden", "plant", "sign", "neon", "marquee", "emissive", "lamp", "interior", "window", "wire", "cable",
+	"flag", "curtain", "antenna", "decal", "cutout", "chainlink", "mural",
+]
+## Atlas names mix both ("RoofGround", "TrimInterior", "AwningTerrazzo", "RoofAndWalks"): these keep a surface walkable.
+const AUTO_WALK_KEEP_WORDS: Array[String] = [
+	"ground", "terrazzo", "plaza", "pavement", "paving", "stair", "step", "deck", "floor", "porch", "walk",
+	"platform", "landing", "trim", "site", "concrete",
+]
+
+# --- Stair physics audit ---
+const AUDIT_TOL_M := 0.06                 ## Layer 1 hit must be this close to the visual walkable top
+const AUDIT_STEP_M := 0.05                ## Spacing of the sweep samples
+const AUDIT_SAMPLES_PER_HERO := 24        ## Elevated tread centroids kept per hero for the audit
+const AUDIT_CAPSULE_R := 0.28             ## Same capsule as the player controller
+const AUDIT_CAPSULE_H := 1.80
+const AUDIT_DROP_M := 0.40                ## Capsule drop starts this far above the visual top
+const AUDIT_RISER_LIFT_M := 0.10          ## Riser sweep: capsule foot this far above the sidewalk
+const AUDIT_MAX_FAILURES := 64
+## Key stair / entrance sites. "sweeps" run sidewalk -> door threshold (world XZ); every site is also checked on the
+## elevated tread centroids recorded when its AutoWalkFloors were built.
+const AUDIT_SITES: Array[Dictionary] = [
+	{
+		"id": "hawthorne_theatre",
+		"label": "Hawthorne Theatre SE 39th Ave entrance",
+		"sweeps": [
+			[Vector2(-47.62, -134.40), Vector2(-49.90, -134.40)],
+			[Vector2(-47.62, -136.20), Vector2(-49.90, -136.20)],
+			[Vector2(-47.62, -137.90), Vector2(-49.90, -137.90)],
+		],
+	},
+	{
+		"id": "hawthorne_theatre",
+		"label": "Hawthorne Theatre Hawthorne Blvd plaza steps",
+		"sweeps": [
+			[Vector2(-61.40, -147.82), Vector2(-61.40, -142.92)],
+			[Vector2(-60.50, -147.82), Vector2(-60.50, -142.92)],
+		],
+	},
+	{"id": "game_exchange", "label": "Game Exchange"},
+	{"id": "nicks_rudys", "label": "Nick's Coney Island / Rudy's"},
+	{"id": "bagdad_theater", "label": "McMenamins Bagdad Theater"},
+	{"id": "belmont_library", "label": "Belmont Library"},
+	{"id": "sunnyside_school", "label": "Sunnyside Environmental School"},
+	{"id": "franklin_high", "label": "Franklin High School"},
+	{"id": "taborspace", "label": "TaborSpace"},
+	{"id": "laurelhurst_park_hero", "label": "Laurelhurst Park 1914 Pavilion"},
+	{"id": "mt_tabor_architecture", "label": "Mt. Tabor Gatehouse #5 & park architecture"},
+	{"id": "belmont_firehouse", "label": "Belmont Firehouse"},
+]
 
 const SHELL_GLBS: Array[String] = [
 	"buildings_inner_v4.glb",
@@ -993,6 +1063,14 @@ var _watched_parent: Node = null
 var _listening_tree := false
 var _night := -1.0
 var _tick := 0.0
+# Marker volumes of the hero being mounted, read by _build_auto_walk_colliders()
+var _cur_marker_root: Node = null
+var _cur_floor_pose: Array[Transform3D] = []   # FLOOR_ / RAMP_ / STAIR_ / STEP_ boxes and SILL_ entry ramps
+var _cur_floor_half: PackedVector3Array = PackedVector3Array()
+var _cur_wall_pose: Array[Transform3D] = []    # BOX_ / OBOX_
+var _cur_wall_half: PackedVector3Array = PackedVector3Array()
+var _audit_samples: Dictionary = {}    # landmark_id -> PackedVector3Array, elevated tread centroids (visual top)
+var _audit_support: Dictionary = {}    # landmark_id -> PackedVector3Array, visual walkable triangles along the AUDIT_SITES sweeps
 
 
 func setup(wd: WorldData, wx: WeatherLightingController) -> void:
@@ -1015,6 +1093,10 @@ func setup(wd: WorldData, wx: WeatherLightingController) -> void:
 		"wall_shapes": 0,
 		"floor_shapes": 0,
 		"prop_shapes": 0,
+		"auto_walk_tris": 0,
+		"auto_walk_risers": 0,
+		"auto_walk_bodies": 0,
+		"auto_walk_ms": 0.0,
 		"sign_materials": 0,
 		"window_materials": 0,
 		"shell_triangles_removed": 0,
@@ -1038,13 +1120,17 @@ func setup(wd: WorldData, wx: WeatherLightingController) -> void:
 	stats["window_materials"] = _window_mats.size()
 	stats["setup_ms"] = Time.get_ticks_msec() - t0
 
-	print("  PortlandV16HeroLandmarks: %d/%d heroes mounted (%d tris, %d wall/%d floor/%d prop colliders) | %d shell tris, %d panel pieces (%d tris), %d wall pieces, %d old colliders cleared, %d ms" % [
+	print("  PortlandV16HeroLandmarks: %d/%d heroes mounted (%d tris, %d wall/%d floor/%d prop colliders, %d auto-walk stair/floor tris incl. %d risers in %d bodies, %.0f ms) | %d shell tris, %d panel pieces (%d tris), %d wall pieces, %d old colliders cleared, %d ms" % [
 		stats["loaded_count"],
 		stats["total_specs"],
 		stats["triangles"],
 		stats["wall_shapes"],
 		stats["floor_shapes"],
 		stats["prop_shapes"],
+		stats["auto_walk_tris"],
+		stats["auto_walk_risers"],
+		stats["auto_walk_bodies"],
+		stats["auto_walk_ms"],
 		stats["shell_triangles_removed"],
 		stats["panel_pieces_hidden"],
 		stats["panel_triangles_removed"],
@@ -1105,6 +1191,9 @@ func _exit_tree() -> void:
 	_active_shell_cuts.clear()
 	_active_old_obbs.clear()
 	_hero_aabbs.clear()
+	_audit_samples.clear()
+	_audit_support.clear()
+	_cur_marker_root = null
 	_sign_mats.clear()
 	_window_mats.clear()
 	_seen_mat_ids.clear()
@@ -1129,6 +1218,8 @@ func _mount_landmark(spec: Dictionary) -> void:
 		"wall_shapes": 0,
 		"floor_shapes": 0,
 		"prop_shapes": 0,
+		"auto_walk_tris": 0,
+		"auto_walk_risers": 0,
 		"markers_found": false,
 	}
 	if not ResourceLoader.exists(glb_path):
@@ -1171,6 +1262,7 @@ func _mount_landmark(spec: Dictionary) -> void:
 
 	_dress_hero(inst, id, per)
 	_read_markers(inst, spec, per)
+	_build_auto_walk_colliders(inst, spec, per)
 	stats["per_landmark"][id] = per
 
 
@@ -1272,6 +1364,11 @@ func _register_night_material(mat: StandardMaterial3D, mat_name_l: String) -> vo
 
 
 func _read_markers(hero_node: Node3D, spec: Dictionary, per: Dictionary) -> void:
+	_cur_marker_root = null
+	_cur_floor_pose.clear()
+	_cur_floor_half.clear()
+	_cur_wall_pose.clear()
+	_cur_wall_half.clear()
 	var markers_name: String = spec["markers"]
 	var root := hero_node.find_child(markers_name, true, false) as Node3D
 	if root == null:
@@ -1283,10 +1380,11 @@ func _read_markers(hero_node: Node3D, spec: Dictionary, per: Dictionary) -> void
 		return
 
 	per["markers_found"] = true
+	_cur_marker_root = root
 	var prefix: String = spec["node_name"]
 	var walls := _make_body(prefix + "_Walls", LAYER_WALL)
 	var floors := _make_body(prefix + "_Floors", LAYER_FLOOR)
-	var ramps := _make_body(prefix + "_Ramps", LAYER_FLOOR | LAYER_WALL)
+	var ramps := _make_body(prefix + "_Ramps", LAYER_FLOOR)      # Layer 1 only: wall detection must never see a stair ramp as a wall
 	var props := _make_body(prefix + "_Props", LAYER_PROP)
 
 	for child in root.get_children():
@@ -1303,18 +1401,27 @@ func _read_markers(hero_node: Node3D, spec: Dictionary, per: Dictionary) -> void
 				if _add_box_shape(walls, pose, size):
 					per["wall_shapes"] += 1
 					stats["wall_shapes"] += 1
-			"FLOOR":
+					_cur_wall_pose.append(pose)
+					_cur_wall_half.append(size * 0.5)
+			"FLOOR", "STAIR", "STAIRS", "STEP", "STEPS":
 				if _add_box_shape(floors, pose, size):
 					per["floor_shapes"] += 1
 					stats["floor_shapes"] += 1
+					_record_floor_obb(pose, size)
 			"RAMP":
 				if _add_box_shape(ramps, pose, size):
 					per["floor_shapes"] += 1
 					stats["floor_shapes"] += 1
+					_record_floor_obb(pose, size)
 			"SILL":
-				if _add_entry_ramp(floors, pose, size.x):
-					per["floor_shapes"] += 1
-					stats["floor_shapes"] += 1
+				var entry := _entry_ramp_box(pose, size.x)
+				if not entry.is_empty():
+					var e_pose: Transform3D = entry[0]
+					var e_size: Vector3 = entry[1]
+					if _add_box_shape(floors, e_pose, e_size):
+						per["floor_shapes"] += 1
+						stats["floor_shapes"] += 1
+						_record_floor_obb(e_pose, e_size)
 			"BOLLARD":
 				var b_rad := 0.10 if (absf(size.x - 1.0) < 0.02 and absf(size.z - 1.0) < 0.02) else clampf(maxf(size.x, size.z) * 0.5, 0.06, 0.35)
 				var b_h := 1.05 if absf(size.y - 1.0) < 0.02 else clampf(size.y, 0.30, 2.20)
@@ -1371,17 +1478,548 @@ func _add_cylinder_shape(body: StaticBody3D, foot: Vector3, radius: float, heigh
 	body.add_child(cs)
 
 
-func _add_entry_ramp(body: StaticBody3D, sill: Transform3D, width: float) -> bool:
+func _record_floor_obb(pose: Transform3D, size: Vector3) -> void:
+	if size.x < 0.005 or size.y < 0.005 or size.z < 0.005:
+		return
+	_cur_floor_pose.append(pose)
+	_cur_floor_half.append(size * 0.5)
+
+
+## Pose and size of the sloped box that carries a SILL_ marker down to the sidewalk, or [] when no ramp is needed.
+func _entry_ramp_box(sill: Transform3D, width: float) -> Array:
 	if _wd == null or width < 0.05:
-		return false
+		return []
 	var foot := sill * Vector3(0.0, 0.0, ENTRY_RAMP_M)
 	var rise := sill.origin.y - _wd.sample_height(foot.x, foot.z)
 	if rise < 0.02:
-		return false
+		return []
 	var slope := atan2(rise, ENTRY_RAMP_M)
 	var tilt := Basis(Vector3.RIGHT, slope)
 	var mid := Vector3(0.0, -rise * 0.5, ENTRY_RAMP_M * 0.5) - tilt.y * 0.12
-	return _add_box_shape(body, sill * Transform3D(tilt, mid), Vector3(width, 0.24, Vector2(rise, ENTRY_RAMP_M).length() + 0.06))
+	return [sill * Transform3D(tilt, mid), Vector3(width, 0.24, Vector2(rise, ENTRY_RAMP_M).length() + 0.06)]
+
+
+# =============================================================================
+# AUTOMATIC WALKABLE-SURFACE COLLIDERS (stairs, stoops, landings, decks, plazas the markers missed)
+# =============================================================================
+
+## Packs every visible walkable surface of the hero that no marker covers into one Layer 1 ConcavePolygonShape3D:
+##   (a) up-facing treads, ramps, landings, porches, decks, platforms and raised plazas in the gy-0.20 .. gy+2.60 band, and
+##   (b) the vertical risers / skirts between such a tread and the lower surface in front of it (<= 0.45 m exposed), so a
+##       walking capsule meets the riser and _try_step_up() lifts it instead of sliding into hollow stair geometry.
+## Skips non-walkable meshes and materials (glass, canopies, roofs, foliage, signs, interiors ...), triangles hidden inside a
+## BOX_ wall volume and triangles an explicit FLOOR_ / RAMP_ / STAIR_ / STEP_ / SILL_ box already owns.
+func _build_auto_walk_colliders(hero_node: Node3D, spec: Dictionary, per: Dictionary) -> void:
+	var id: String = spec["id"]
+	per["auto_walk_tris"] = 0
+	per["auto_walk_risers"] = 0
+	if not _hero_aabbs.has(id):
+		_clear_marker_volumes()
+		return
+	var t0 := Time.get_ticks_usec()
+	var box: AABB = _hero_aabbs[id]
+	var base_y := box.position.y
+
+	# Height band of the ground under the hero, so whole meshes far above the walkable band cost nothing
+	var band_lo := INF
+	var band_hi := -INF
+	for ix in 5:
+		for iz in 5:
+			var g := _ground_y(box.position.x + box.size.x * 0.25 * float(ix), box.position.z + box.size.z * 0.25 * float(iz), base_y)
+			band_lo = minf(band_lo, g)
+			band_hi = maxf(band_hi, g)
+	var slack := 3.0 + 0.04 * maxf(box.size.x, box.size.z)      # DEM relief between the samples
+	band_lo -= AUTO_WALK_BELOW_M + slack
+	band_hi += AUTO_WALK_ABOVE_M + slack
+
+	var floor_inv: Array[Transform3D] = []
+	var floor_grid: Dictionary = {}
+	for i in _cur_floor_pose.size():
+		floor_inv.append(_cur_floor_pose[i].affine_inverse())
+		_grid_add(floor_grid, _obb_rect(_cur_floor_pose[i], _cur_floor_half[i]), i, AUTO_WALK_OBB_CELL)
+	var wall_inv: Array[Transform3D] = []
+	var wall_grid: Dictionary = {}
+	for i in _cur_wall_pose.size():
+		wall_inv.append(_cur_wall_pose[i].affine_inverse())
+		_grid_add(wall_grid, _obb_rect(_cur_wall_pose[i], _cur_wall_half[i]), i, AUTO_WALK_OBB_CELL)
+
+	var sweep_rects: Array[Rect2] = []
+	for site: Dictionary in AUDIT_SITES:
+		if String(site["id"]) != id:
+			continue
+		for sw: Array in site.get("sweeps", []):
+			var sa: Vector2 = sw[0]
+			var sb: Vector2 = sw[1]
+			sweep_rects.append(Rect2(sa, Vector2.ZERO).expand(sb).grow(0.6))
+
+	var faces := PackedVector3Array()
+	var riser_tris := PackedVector3Array()
+	var riser_nrm := PackedVector3Array()
+	var sup := PackedVector3Array()          # Every elevated up-facing triangle, any size: what a riser may lead up to
+	var sup_grid: Dictionary = {}
+	var audit_sup := PackedVector3Array()
+	var audit_cands := PackedVector3Array()
+	var marker_root: Node = _cur_marker_root if is_instance_valid(_cur_marker_root) else null
+
+	for n in hero_node.find_children("*", "MeshInstance3D", true, false):
+		var mi := n as MeshInstance3D
+		if mi == null or mi.mesh == null or not mi.is_visible_in_tree():
+			continue
+		if marker_root != null and marker_root.is_ancestor_of(mi):
+			continue
+		if _auto_walk_skip_node(mi, hero_node):
+			continue
+		var xf := mi.global_transform
+		var mbox := xf * mi.mesh.get_aabb()
+		if mbox.position.y > band_hi or mbox.end.y < band_lo:
+			continue
+		var nxf := Transform3D(xf.basis.inverse().transposed(), Vector3.ZERO)
+		var amesh := mi.mesh as ArrayMesh
+		for s in mi.mesh.get_surface_count():
+			if amesh != null and amesh.surface_get_primitive_type(s) != Mesh.PRIMITIVE_TRIANGLES:
+				continue
+			var mat := mi.get_active_material(s)
+			if mat != null:
+				if _auto_walk_skip_name(mat.resource_name):
+					continue
+				var bm := mat as BaseMaterial3D
+				if bm != null and (bm.transparency == BaseMaterial3D.TRANSPARENCY_ALPHA or bm.transparency == BaseMaterial3D.TRANSPARENCY_ALPHA_DEPTH_PRE_PASS):
+					continue                                      # Blended glass and chain link
+			var arr := mi.mesh.surface_get_arrays(s)
+			if arr.size() < Mesh.ARRAY_MAX or not (arr[Mesh.ARRAY_VERTEX] is PackedVector3Array):
+				continue
+			var wv: PackedVector3Array = xf * (arr[Mesh.ARRAY_VERTEX] as PackedVector3Array)
+			var wn := PackedVector3Array()
+			if arr[Mesh.ARRAY_NORMAL] is PackedVector3Array and (arr[Mesh.ARRAY_NORMAL] as PackedVector3Array).size() == wv.size():
+				wn = nxf * (arr[Mesh.ARRAY_NORMAL] as PackedVector3Array)
+			var idx := PackedInt32Array()
+			if arr[Mesh.ARRAY_INDEX] is PackedInt32Array:
+				idx = arr[Mesh.ARRAY_INDEX]
+			var indexed := not idx.is_empty()
+			var has_n := not wn.is_empty()
+			var tri_n: int = (idx.size() if indexed else wv.size()) / 3
+			for t in tri_n:
+				var i0 := t * 3
+				var i1 := i0 + 1
+				var i2 := i0 + 2
+				if indexed:
+					i0 = idx[i0]
+					i1 = idx[i1]
+					i2 = idx[i2]
+				var a := wv[i0]
+				var b := wv[i1]
+				var c := wv[i2]
+				var mid := (a + b + c) / 3.0
+				if mid.y < band_lo or mid.y > band_hi:
+					continue
+				var cr := (c - a).cross(b - a)                    # Godot's front face is clockwise
+				var dbl := cr.length()
+				if dbl < 0.0002:
+					continue
+				var nrm := cr / dbl
+				var flip := has_n and (wn[i0] + wn[i1] + wn[i2]).dot(nrm) < 0.0
+				if flip:
+					nrm = -nrm                                    # The shading normals know which side is seen
+				var area := dbl * 0.5
+				var up := nrm.y >= AUTO_WALK_TREAD_NY
+				if not up and (absf(nrm.y) >= AUTO_WALK_TREAD_NY or area < AUTO_WALK_MIN_AREA):
+					continue                                      # Ceilings, soffits, slivers
+				var gy := _ground_y(mid.x, mid.z, base_y)
+				if mid.y < gy - AUTO_WALK_BELOW_M or mid.y > gy + AUTO_WALK_ABOVE_M:
+					continue
+				if _in_obbs(mid, wall_grid, wall_inv, _cur_wall_half, -AUTO_WALK_WALL_INSET_M, -AUTO_WALK_WALL_INSET_M, -AUTO_WALK_WALL_INSET_M):
+					continue                                      # Hidden inside a solid wall volume
+				if flip:                                          # Wound so the physics front face is the visible one
+					var sw_v := b
+					b = c
+					c = sw_v
+				if up:
+					var rel := mid.y - gy
+					if rel >= 0.04:
+						_grid_add(sup_grid, _tri_rect(a, b, c), sup.size() / 3, AUTO_WALK_SUPPORT_CELL)
+						sup.append(a)
+						sup.append(b)
+						sup.append(c)
+					if area < AUTO_WALK_MIN_AREA:
+						continue
+					if not sweep_rects.is_empty() and _rect_hits_any(_tri_rect(a, b, c), sweep_rects):
+						audit_sup.append(a)
+						audit_sup.append(b)
+						audit_sup.append(c)
+					if rel >= 0.06 and rel <= 1.60 and nrm.y >= 0.90 and area >= 0.05:
+						audit_cands.append(mid)
+					if _in_obbs(mid, floor_grid, floor_inv, _cur_floor_half, 0.02, AUTO_WALK_COVER_BELOW_M, AUTO_WALK_COVER_ABOVE_M):
+						continue                                  # An explicit marker box already carries it
+					faces.append(a)
+					faces.append(b)
+					faces.append(c)
+				else:
+					var top := maxf(a.y, maxf(b.y, c.y))
+					if top > gy + AUTO_WALK_RISER_TOP_M or top < gy + AUTO_WALK_RISER_MIN_TOP_M:
+						continue
+					if _in_obbs(mid, floor_grid, floor_inv, _cur_floor_half, 0.02, AUTO_WALK_COVER_BELOW_M, AUTO_WALK_COVER_ABOVE_M):
+						continue
+					riser_tris.append(a)
+					riser_tris.append(b)
+					riser_tris.append(c)
+					riser_nrm.append(nrm)
+
+	# Keep only real risers: a tread at their top on one side, a lower tread or the ground within 0.45 m on the other
+	var risers_kept := 0
+	for r in riser_nrm.size():
+		var ra := riser_tris[r * 3]
+		var rb := riser_tris[r * 3 + 1]
+		var rc := riser_tris[r * 3 + 2]
+		var top := maxf(ra.y, maxf(rb.y, rc.y))
+		var rmid := (ra + rb + rc) / 3.0
+		var tp := Vector3(rmid.x, top, rmid.z)                    # On the top edge, inside the triangle's span
+		var out := Vector3(riser_nrm[r].x, 0.0, riser_nrm[r].z).normalized()
+		if _riser_links(tp, out, top, sup, sup_grid, base_y) or _riser_links(tp, -out, top, sup, sup_grid, base_y):
+			faces.append(ra)
+			faces.append(rb)
+			faces.append(rc)
+			risers_kept += 1
+
+	var n_tris: int = faces.size() / 3
+	if n_tris > 0:
+		var shape := ConcavePolygonShape3D.new()
+		shape.backface_collision = true                          # Hollow stair shells stay solid from either side
+		shape.set_faces(faces)
+		var body := _make_body(String(spec["node_name"]) + "_AutoWalkFloors", LAYER_FLOOR)
+		var cs := CollisionShape3D.new()
+		cs.shape = shape
+		if is_inside_tree():
+			cs.transform = global_transform.affine_inverse()      # Faces are in world space
+		body.add_child(cs)
+		add_child(body)
+		stats["auto_walk_bodies"] += 1
+	per["auto_walk_tris"] = n_tris
+	per["auto_walk_risers"] = risers_kept
+	stats["auto_walk_tris"] += n_tris
+	stats["auto_walk_risers"] += risers_kept
+	_audit_samples[id] = _pick_evenly(audit_cands, AUDIT_SAMPLES_PER_HERO)
+	if not audit_sup.is_empty():
+		_audit_support[id] = audit_sup
+	stats["auto_walk_ms"] += float(Time.get_ticks_usec() - t0) / 1000.0
+	_clear_marker_volumes()
+
+
+func _clear_marker_volumes() -> void:
+	_cur_marker_root = null
+	_cur_floor_pose.clear()
+	_cur_floor_half.clear()
+	_cur_wall_pose.clear()
+	_cur_wall_half.clear()
+
+
+func _ground_y(x: float, z: float, fallback: float) -> float:
+	return _wd.sample_height(x, z) if _wd != null else fallback
+
+
+## A riser counts when, at its top edge, the tread it leads up to lies on the `back` side and the surface it rises from
+## (a lower tread, or the ground) lies on the other side, no more than AUTO_WALK_RISER_MAX_M below.
+func _riser_links(tp: Vector3, back: Vector3, top: float, sup: PackedVector3Array, grid: Dictionary, base_y: float) -> bool:
+	var upper := false
+	for d: float in [0.06, 0.15]:
+		if _support_between(tp + back * d, top - AUTO_WALK_LINK_M, top + AUTO_WALK_LINK_M, sup, grid):
+			upper = true
+			break
+	if not upper:
+		return false
+	for d: float in [0.06, 0.15]:
+		var q := tp - back * d
+		var g := _ground_y(q.x, q.z, base_y)
+		if g >= top - AUTO_WALK_RISER_MAX_M and g <= top - 0.03:
+			return true
+		if _support_between(q, top - AUTO_WALK_RISER_MAX_M, top - 0.03, sup, grid):
+			return true
+	return false
+
+
+static func _support_between(q: Vector3, lo: float, hi: float, sup: PackedVector3Array, grid: Dictionary) -> bool:
+	var key := Vector2i(floori(q.x / AUTO_WALK_SUPPORT_CELL), floori(q.z / AUTO_WALK_SUPPORT_CELL))
+	if not grid.has(key):
+		return false
+	for si: int in grid[key]:
+		var y := _tri_y_at(sup[si * 3], sup[si * 3 + 1], sup[si * 3 + 2], q.x, q.z)
+		if not is_nan(y) and y >= lo and y <= hi:
+			return true
+	return false
+
+
+## Height of triangle abc above (px, pz), or NAN when the point lies outside it in plan.
+static func _tri_y_at(a: Vector3, b: Vector3, c: Vector3, px: float, pz: float) -> float:
+	var v0x := b.x - a.x
+	var v0z := b.z - a.z
+	var v1x := c.x - a.x
+	var v1z := c.z - a.z
+	var den := v0x * v1z - v1x * v0z
+	if absf(den) < 1e-9:
+		return NAN
+	var v2x := px - a.x
+	var v2z := pz - a.z
+	var u := (v2x * v1z - v1x * v2z) / den
+	var v := (v0x * v2z - v2x * v0z) / den
+	if u < -1e-4 or v < -1e-4 or u + v > 1.0001:
+		return NAN
+	return a.y + u * (b.y - a.y) + v * (c.y - a.y)
+
+
+## Inside any of the grid's boxes? pad widens the footprint; below / above widen the box under its bottom / over its top.
+## Negative values shrink it ("strictly inside").
+static func _in_obbs(p: Vector3, grid: Dictionary, inv: Array[Transform3D], half: PackedVector3Array, pad: float, below: float, above: float) -> bool:
+	var key := Vector2i(floori(p.x / AUTO_WALK_OBB_CELL), floori(p.z / AUTO_WALK_OBB_CELL))
+	if not grid.has(key):
+		return false
+	for i: int in grid[key]:
+		var l := inv[i] * p
+		var h := half[i]
+		if absf(l.x) <= h.x + pad and absf(l.z) <= h.z + pad and l.y >= -h.y - below and l.y <= h.y + above:
+			return true
+	return false
+
+
+static func _grid_add(grid: Dictionary, r: Rect2, idx: int, cell: float) -> void:
+	var x0 := floori(r.position.x / cell)
+	var x1 := floori(r.end.x / cell)
+	var z0 := floori(r.position.y / cell)
+	var z1 := floori(r.end.y / cell)
+	if (x1 - x0 + 1) * (z1 - z0 + 1) > 20000:
+		return                                                    # Pathologically large: not worth the memory
+	for gx in range(x0, x1 + 1):
+		for gz in range(z0, z1 + 1):
+			var key := Vector2i(gx, gz)
+			if grid.has(key):
+				(grid[key] as Array).append(idx)
+			else:
+				grid[key] = [idx]
+
+
+static func _obb_rect(pose: Transform3D, half: Vector3) -> Rect2:
+	var w := pose * AABB(-half, half * 2.0)
+	return Rect2(w.position.x, w.position.z, w.size.x, w.size.z).grow(0.05)
+
+
+static func _tri_rect(a: Vector3, b: Vector3, c: Vector3) -> Rect2:
+	var x0 := minf(a.x, minf(b.x, c.x))
+	var z0 := minf(a.z, minf(b.z, c.z))
+	return Rect2(x0, z0, maxf(a.x, maxf(b.x, c.x)) - x0, maxf(a.z, maxf(b.z, c.z)) - z0)
+
+
+static func _rect_hits_any(r: Rect2, rects: Array[Rect2]) -> bool:
+	for o: Rect2 in rects:
+		if r.intersects(o, true):
+			return true
+	return false
+
+
+static func _pick_evenly(src: PackedVector3Array, k: int) -> PackedVector3Array:
+	if src.size() <= k:
+		return src
+	var out := PackedVector3Array()
+	for i in k:
+		out.append(src[int(float(i) * float(src.size()) / float(k))])
+	return out
+
+
+## Non-walkable by name (the mesh or any parent up to the hero root).
+func _auto_walk_skip_node(mi: Node, hero_node: Node) -> bool:
+	var n: Node = mi
+	while n != null and n != hero_node:
+		if _auto_walk_skip_name(String(n.name)):
+			return true
+		n = n.get_parent()
+	return false
+
+
+static func _auto_walk_skip_name(s: String) -> bool:
+	if s.is_empty():
+		return false
+	var l := s.to_lower().replace("street", "").replace("flagstone", "").replace("design", "")
+	var hit := false
+	for w: String in AUTO_WALK_SKIP_WORDS:
+		if l.contains(w):
+			hit = true
+			break
+	if not hit:
+		return false
+	for w: String in AUTO_WALK_KEEP_WORDS:
+		if l.contains(w):
+			return false
+	return true
+
+
+# =============================================================================
+# STAIR PHYSICS AUDIT
+# =============================================================================
+
+## Deterministic stair / entrance physics audit. Call it from _physics_process (at least one physics frame after setup(),
+## so the new bodies are in the space) with get_world_3d().direct_space_state. For every AUDIT_SITES hero it
+##   - walks each sidewalk -> door-threshold sweep every AUDIT_STEP_M: a downward Layer 1 ray must land within AUDIT_TOL_M
+##     of the visual walkable top, and a player-sized capsule dropped from AUDIT_DROP_M above must stop on it (never fall
+##     through, never sink more than AUDIT_TOL_M below it);
+##   - casts that capsule horizontally from the sidewalk toward the door just above the sidewalk: where the sweep climbs,
+##     it must meet a riser instead of sliding into the stair (the Hawthorne Theatre 39th Ave bug);
+##   - repeats the ray + capsule drop on up to AUDIT_SAMPLES_PER_HERO elevated tread centroids recorded at build time.
+## Returns {ok, samples, ray_hits, pass_through, out_of_tolerance, capsule_pass_through, capsule_sunk,
+##          capsule_start_overlap, riser_checks, riser_pass_through, skipped_no_visual, max_abs_err, tolerance_m,
+##          sites: {label: {...}}, failures: [{site, kind, at, err}]}.
+func run_stair_physics_audit(space_state: PhysicsDirectSpaceState3D) -> Dictionary:
+	var report := {
+		"ok": false,
+		"samples": 0,
+		"ray_hits": 0,
+		"pass_through": 0,
+		"out_of_tolerance": 0,
+		"capsule_pass_through": 0,
+		"capsule_sunk": 0,
+		"capsule_start_overlap": 0,
+		"riser_checks": 0,
+		"riser_pass_through": 0,
+		"skipped_no_visual": 0,
+		"max_abs_err": 0.0,
+		"tolerance_m": AUDIT_TOL_M,
+		"sites": {},
+		"failures": [],
+	}
+	if space_state == null:
+		report["error"] = "no PhysicsDirectSpaceState3D"
+		return report
+	var ray := PhysicsRayQueryParameters3D.new()
+	ray.collision_mask = LAYER_FLOOR
+	ray.hit_back_faces = true
+	ray.hit_from_inside = false
+	var cap := CapsuleShape3D.new()
+	cap.radius = AUDIT_CAPSULE_R
+	cap.height = AUDIT_CAPSULE_H
+	var q := PhysicsShapeQueryParameters3D.new()
+	q.shape = cap
+	q.collision_mask = LAYER_FLOOR
+
+	for site: Dictionary in AUDIT_SITES:
+		var id: String = site["id"]
+		var label: String = site["label"]
+		var sr := {
+			"id": id,
+			"loaded": heroes.has(id),
+			"samples": 0,
+			"pass_through": 0,
+			"out_of_tolerance": 0,
+			"capsule_fail": 0,
+			"riser_checks": 0,
+			"riser_pass_through": 0,
+			"max_abs_err": 0.0,
+		}
+		report["sites"][label] = sr
+		if not heroes.has(id):
+			continue
+		for sw: Array in site.get("sweeps", []):
+			var p0: Vector2 = sw[0]
+			var p1: Vector2 = sw[1]
+			var steps := maxi(1, ceili(p0.distance_to(p1) / AUDIT_STEP_M))
+			var hi := -INF
+			for k in steps + 1:
+				var p := p0.lerp(p1, float(k) / float(steps))
+				var vis := _audit_visual_top(id, p)
+				if is_nan(vis):
+					report["skipped_no_visual"] += 1
+					continue
+				hi = maxf(hi, vis)
+				_audit_point(space_state, ray, q, Vector3(p.x, vis, p.y), label, report, sr)
+			var start_y := _audit_visual_top(id, p0)
+			if is_nan(start_y) and _wd != null:
+				start_y = _wd.sample_height(p0.x, p0.y)
+			if not is_nan(start_y) and hi > start_y + AUDIT_RISER_LIFT_M + 0.04:
+				_audit_riser(space_state, q, Vector3(p0.x, start_y, p0.y), Vector3(p1.x - p0.x, 0.0, p1.y - p0.y), label, report, sr)
+		var samples: PackedVector3Array = _audit_samples.get(id, PackedVector3Array())
+		for s: Vector3 in samples:
+			_audit_point(space_state, ray, q, s, label, report, sr)
+
+	report["ok"] = (
+		int(report["samples"]) > 0
+		and int(report["pass_through"]) == 0
+		and int(report["out_of_tolerance"]) == 0
+		and int(report["capsule_pass_through"]) == 0
+		and int(report["capsule_sunk"]) == 0
+		and int(report["riser_pass_through"]) == 0
+	)
+	return report
+
+
+## Highest visual walkable surface recorded for the audit sweeps of `id` above world (p.x, p.y), or NAN.
+func _audit_visual_top(id: String, p: Vector2) -> float:
+	if not _audit_support.has(id):
+		return NAN
+	var sup: PackedVector3Array = _audit_support[id]
+	var best := -INF
+	for i in range(0, sup.size() - 2, 3):
+		var y := _tri_y_at(sup[i], sup[i + 1], sup[i + 2], p.x, p.y)
+		if not is_nan(y) and y > best:
+			best = y
+	return best if best > -INF else NAN
+
+
+func _audit_point(space: PhysicsDirectSpaceState3D, ray: PhysicsRayQueryParameters3D, q: PhysicsShapeQueryParameters3D, top: Vector3, label: String, report: Dictionary, sr: Dictionary) -> void:
+	report["samples"] += 1
+	sr["samples"] += 1
+	ray.from = top + Vector3.UP * 0.5
+	ray.to = top + Vector3.DOWN * 1.5
+	var hit := space.intersect_ray(ray)
+	if hit.is_empty():
+		report["pass_through"] += 1
+		sr["pass_through"] += 1
+		_audit_fail(report, label, "ray_pass_through", top, NAN)
+	else:
+		report["ray_hits"] += 1
+		var err := (hit["position"] as Vector3).y - top.y
+		report["max_abs_err"] = maxf(float(report["max_abs_err"]), absf(err))
+		sr["max_abs_err"] = maxf(float(sr["max_abs_err"]), absf(err))
+		if absf(err) > AUDIT_TOL_M:
+			report["out_of_tolerance"] += 1
+			sr["out_of_tolerance"] += 1
+			_audit_fail(report, label, "ray_out_of_tolerance", top, err)
+
+	var drop := AUDIT_DROP_M + 1.0
+	q.transform = Transform3D(Basis.IDENTITY, top + Vector3.UP * (AUDIT_DROP_M + AUDIT_CAPSULE_H * 0.5))
+	q.motion = Vector3.DOWN * drop
+	var frac := space.cast_motion(q)
+	if frac.size() < 2:
+		return
+	if frac[0] <= 0.0 and frac[1] <= 0.0:
+		report["capsule_start_overlap"] += 1                     # Something solid overhead: inconclusive, not a failure
+	elif frac[1] >= 1.0:
+		report["capsule_pass_through"] += 1
+		sr["capsule_fail"] += 1
+		_audit_fail(report, label, "capsule_pass_through", top, NAN)
+	else:
+		var foot := top.y + AUDIT_DROP_M - drop * frac[0]
+		if foot < top.y - AUDIT_TOL_M:
+			report["capsule_sunk"] += 1
+			sr["capsule_fail"] += 1
+			_audit_fail(report, label, "capsule_sunk", top, foot - top.y)
+
+
+## The walking capsule, moved from the sidewalk toward the door just above the sidewalk, must hit the stair.
+func _audit_riser(space: PhysicsDirectSpaceState3D, q: PhysicsShapeQueryParameters3D, foot: Vector3, run: Vector3, label: String, report: Dictionary, sr: Dictionary) -> void:
+	report["riser_checks"] += 1
+	sr["riser_checks"] += 1
+	q.transform = Transform3D(Basis.IDENTITY, foot + Vector3.UP * (AUDIT_RISER_LIFT_M + AUDIT_CAPSULE_H * 0.5))
+	q.motion = run
+	var frac := space.cast_motion(q)
+	if frac.size() < 2:
+		return
+	if frac[0] <= 0.0 and frac[1] <= 0.0:
+		report["capsule_start_overlap"] += 1
+	elif frac[1] >= 1.0:
+		report["riser_pass_through"] += 1
+		sr["riser_pass_through"] += 1
+		_audit_fail(report, label, "riser_pass_through", foot, NAN)
+
+
+func _audit_fail(report: Dictionary, label: String, kind: String, at: Vector3, err: float) -> void:
+	var list: Array = report["failures"]
+	if list.size() < AUDIT_MAX_FAILURES:
+		list.append({"site": label, "kind": kind, "at": at, "err": err})
 
 
 # =============================================================================

@@ -43,10 +43,52 @@ import tempfile
 import zlib
 from pathlib import Path
 
-import bpy
 import numpy as np
-from mathutils import Matrix, Vector
-from mathutils.geometry import tessellate_polygon
+
+try:
+    import bpy
+    from mathutils import Matrix, Vector
+    from mathutils.geometry import tessellate_polygon
+except ImportError:                    # --dry-run outside Blender: geometry, colliders and budgets only, nothing written
+    if "--dry-run" not in sys.argv:
+        raise
+    bpy = None
+
+    class Matrix:
+        @staticmethod
+        def Rotation(a, n, axis):
+            assert n == 3 and axis == "Y"
+            c, s = math.cos(a), math.sin(a)
+            return np.array([[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]])
+
+    def Vector(v):
+        return np.array(v, dtype=float)
+
+    def tessellate_polygon(loops):
+        """Ear clipping, same triangle count as mathutils for the simple roof outlines used here."""
+        P = [(float(q[0]), float(q[1])) for q in loops[0]]
+        idx = list(range(len(P)))
+        area = sum(P[i][0] * P[(i + 1) % len(P)][1] - P[(i + 1) % len(P)][0] * P[i][1] for i in range(len(P)))
+        sgn = 1.0 if area > 0 else -1.0
+        cr = lambda a, b, c: (P[b][0] - P[a][0]) * (P[c][1] - P[a][1]) - (P[b][1] - P[a][1]) * (P[c][0] - P[a][0])
+        out = []
+        while len(idx) > 3:
+            for k in range(len(idx)):
+                a, b, c = idx[k - 1], idx[k], idx[(k + 1) % len(idx)]
+                if cr(a, b, c) * sgn <= 1e-12:
+                    continue
+                if any(cr(a, b, p) * sgn >= 0 and cr(b, c, p) * sgn >= 0 and cr(c, a, p) * sgn >= 0 for p in idx if p not in (a, b, c)):
+                    continue
+                out.append((a, b, c))
+                idx.pop(k)
+                break
+            else:
+                out.append(tuple(idx[:3]))
+                idx.pop(1)
+        out.append(tuple(idx))
+        return out
+
+DRY = bpy is None
 
 sys.dont_write_bytecode = True
 
@@ -159,6 +201,7 @@ class HeroBuilder:
         self.rng = random.Random(seed)
         self.buckets = {}
         self.markers = []
+        self.doors = []                # entry audit records: every doorway, its grade and its walk-in treatment
         self.obj = "Building"
 
     def set_obj(self, name: str):
@@ -416,6 +459,203 @@ class Wall:
         if bottom:
             c_bot = mul(col, 0.78) if isinstance(col[0], (int, float)) else col
             self.B.quad(mat, [self.p(u0, v0, d0), self.p(u1, v0, d0), self.p(u1, v0, d1), self.p(u0, v0, d1)], c_bot)
+
+
+# =============================================================================
+# 2b. WALK-IN ENTRY CONTRACT: ALCOVE CARVES, THRESHOLDS, APRONS, STOOPS, SIDEWALK FLOORS
+#     FLOOR_* -> Layer-1 box (any orientation), RAMP_* -> Layer 1|2 sloped box, BOX_* -> Layer-2 wall.
+#     Front doors are judged against the hero's own draped sidewalk (DEM + WALK_LIFT); rear doors, which
+#     have no sidewalk, against the raw DEM that WorldData.sample_height() returns.
+# =============================================================================
+
+STEP_MAXR = 0.175                      # riser limit for every added step
+STEP_TREAD = 0.34                      # tread depth for every added step
+Y_UP = V(0.0, 1.0, 0.0)
+
+
+def wall_box(B: HeroBuilder, w: Wall, u0, u1, v0, v1, d0, d1, kind="FLOOR"):
+    """Collider box in the wall frame (u along, v world Y, d outward)."""
+    p = w.p((u0 + u1) * 0.5, (v0 + v1) * 0.5, (d0 + d1) * 0.5)
+    B.mark(f"{kind}_{len(B.markers):03d}", p, math.atan2(-w.u[2], w.u[0]), (abs(u1 - u0), abs(v1 - v0), abs(d1 - d0)))
+
+
+def wall_ramp(B: HeroBuilder, w: Wall, u0, u1, d0, v0, d1, v1, t=0.25, kind="RAMP"):
+    """Sloped collider whose top face runs exactly from (d0, v0) to (d1, v1) across u0..u1."""
+    D = w.n * (d1 - d0) + Y_UP * (v1 - v0)
+    L = float(np.linalg.norm(D))
+    ex = D / L
+    ey = Y_UP - ex * float(Y_UP @ ex)
+    ey /= np.linalg.norm(ey)
+    ez = np.cross(ex, ey)
+    c = w.p((u0 + u1) * 0.5, (v0 + v1) * 0.5, (d0 + d1) * 0.5) - ey * (t * 0.5)
+    B.mark(f"{kind}_{len(B.markers):03d}", c, 0.0, (L + 0.02, t, abs(u1 - u0)), np.column_stack([ex, ey, ez]))
+
+
+def front_zone_solids(B: HeroBuilder, w: Wall, u_lo, u_hi, v0, head, v1, dmax, carves):
+    """BOX_* for the facade band d in [-dmax, 0] with every entry alcove (u0, u1, depth) left open below the door head."""
+    cuts = sorted({u_lo, u_hi, *[min(max(c, u_lo), u_hi) for a, b, _ in carves for c in (a, b)]})
+    for a, b in zip(cuts, cuts[1:]):
+        if b - a < 1e-4:
+            continue
+        m = (a + b) * 0.5
+        c = max([dd for ca, cb, dd in carves if ca < m < cb], default=0.0)
+        if c < dmax - 1e-4:
+            wall_box(B, w, a, b, v0, head, -dmax, -c, "BOX")
+    wall_box(B, w, u_lo, u_hi, head, v1, -dmax, 0.0, "BOX")
+
+
+def sidewalk_at(w: Wall, u0, u1, d):
+    return min(dem(*w.p(u, 0.0, d)[[0, 2]]) for u in (u0, (u0 + u1) * 0.5, u1)) + WALK_LIFT
+
+
+def alcove_entry(B: HeroBuilder, w: Wall, u0, u1, d_door, FL, mat, col, label, mouth=None, draw_floor=True):
+    """Storefront door at d_door (< 0) behind an alcove open to the sidewalk at d = 0.
+
+    rise = threshold - sidewalk:  > +0.02  level alcove + sloped concrete apron outside (<= 1:8) down to the sidewalk
+                                  < -0.02  alcove floor slopes down from the sidewalk to the threshold
+                                  else     level alcove flush with the sidewalk
+    Every case gets a FLOOR_ threshold slab under the door and a FLOOR_/RAMP_ over the whole alcove.
+    """
+    ua, ub = mouth if mouth else (u0, u1)
+    sw = sidewalk_at(w, ua, ub, 0.05)
+    rise = FL - sw
+    bury = min(sw, FL) - 0.30
+    wall_box(B, w, u0, u1, bury, FL, d_door - 0.12, min(d_door + 0.10, 0.0), "FLOOR")                  # door threshold
+    if rise > 0.02:
+        ap = max(0.45, rise * 8.0)
+        e0, e1 = ua - 0.15, ub + 0.15
+        wall_box(B, w, ua, ub, bury, FL, d_door, 0.02, "FLOOR")
+        top = sw + 0.004
+        B.quad(mat, [w.p(e0, FL, 0.0), w.p(e0, top, ap), w.p(e1, top, ap), w.p(e1, FL, 0.0)], col)
+        B.face(mat, [w.p(e0, sw - 0.02, 0.0), w.p(e0, sw - 0.02, ap), w.p(e0, FL, 0.0)], [(0, 0), (1, 0), (0, 1)], mul(col, 0.88))
+        B.face(mat, [w.p(e1, sw - 0.02, 0.0), w.p(e1, FL, 0.0), w.p(e1, sw - 0.02, ap)], [(0, 0), (0, 1), (1, 0)], mul(col, 0.88))
+        wall_ramp(B, w, e0, e1, 0.0, FL, ap, sw)
+        how = f"level alcove + {ap:.2f} m apron 1:{ap / rise:.0f}"
+    elif rise < -0.02:
+        if draw_floor:
+            B.quad(mat, [w.p(ua, sw, 0.0), w.p(ub, sw, 0.0), w.p(u1, FL + 0.006, d_door), w.p(u0, FL + 0.006, d_door)], col)
+        wall_ramp(B, w, ua, ub, 0.05, sw + (sw - FL) / max(-d_door, 1e-3) * 0.05, d_door, FL)
+        how = f"alcove slopes {-rise:.3f} m down to the door"
+    else:
+        wall_box(B, w, ua, ub, bury, FL, d_door, 0.05, "FLOOR")
+        how = "level, flush with the sidewalk"
+    B.doors.append(dict(label=label, w=w, u=(u0, u1), d=d_door, FL=FL, grade=sw, rise=rise, how=how))
+
+
+def stoop(B: HeroBuilder, w: Wall, u0, u1, FL, mat, col, label, land=1.0):
+    """Rear / side door on a flush wall: concrete landing + equal risers down to the raw DEM, FLOOR_ per tread, RAMP_ flight."""
+    nmax = 3
+    reach = land + nmax * STEP_TREAD
+    grade = min(dem(*w.p(u, 0.0, d)[[0, 2]]) for u in (u0, u1) for d in (0.3, land, reach))
+    rise = FL - grade
+    bury = grade - 0.30
+    if rise <= 0.03:
+        wall_box(B, w, u0, u1, bury, FL, -0.10, 0.60, "FLOOR")
+        B.doors.append(dict(label=label, w=w, u=(u0, u1), d=0.0, FL=FL, grade=grade, rise=rise, how="flush threshold"))
+        return
+    n = max(1, math.ceil(rise / STEP_MAXR - 1e-9))
+    r = rise / n
+    w.b(mat, u0, u1, grade - 0.25, FL - 0.004, 0.0, land, col)
+    wall_box(B, w, u0, u1, bury, FL, -0.10, land, "FLOOR")
+    for k in range(n - 1):
+        d0 = land + k * STEP_TREAD
+        v = FL - (k + 1) * r
+        w.b(mat, u0 - 0.03, u1 + 0.03, grade - 0.25, v, d0, d0 + STEP_TREAD, mul(col, 0.95 - 0.02 * k))
+        wall_box(B, w, u0 - 0.03, u1 + 0.03, bury, v, d0, d0 + STEP_TREAD, "FLOOR")
+    wall_ramp(B, w, u0, u1, land, FL, land + n * STEP_TREAD, grade)
+    B.doors.append(dict(label=label, w=w, u=(u0, u1), d=0.0, FL=FL, grade=grade, rise=rise,
+                        how=f"{land:.2f} m landing + {n} riser(s) x {r:.3f} m"))
+
+
+def plane_floors(B: HeroBuilder, x0, x1, z0, z1, lift=WALK_LIFT, tol=0.02, t=0.30, depth=0):
+    """FLOOR_ slabs whose top planes follow a draped DEM + lift apron within tol, split until they do."""
+    xm, zm = (x0 + x1) * 0.5, (z0 + z1) * 0.5
+    P = np.array([(x, z, dem(x, z) + lift) for x in np.linspace(x0, x1, 7) for z in np.linspace(z0, z1, 7)])
+    A = np.c_[P[:, 0] - xm, P[:, 1] - zm, np.ones(len(P))]
+    coef = np.linalg.lstsq(A, P[:, 2], rcond=None)[0]
+    if np.abs(A @ coef - P[:, 2]).max() > tol and depth < 4:
+        if x1 - x0 >= z1 - z0:
+            plane_floors(B, x0, xm, z0, z1, lift, tol, t, depth + 1); plane_floors(B, xm, x1, z0, z1, lift, tol, t, depth + 1)
+        else:
+            plane_floors(B, x0, x1, z0, zm, lift, tol, t, depth + 1); plane_floors(B, x0, x1, zm, z1, lift, tol, t, depth + 1)
+        return
+    a, b, c = coef
+    ey = V(-a, 1.0, -b); ey /= np.linalg.norm(ey)
+    ex = V(1.0, a, 0.0); ex -= ey * float(ex @ ey); ex /= np.linalg.norm(ex)
+    ez = np.cross(ex, ey)
+    top = V(xm, c, zm)
+    corners = [V(x, c + a * (x - xm) + b * (z - zm), z) - top for x in (x0, x1) for z in (z0, z1)]
+    sx = max(abs(float(q @ ex)) for q in corners) * 2.0
+    sz = max(abs(float(q @ ez)) for q in corners) * 2.0
+    B.mark(f"FLOOR_{len(B.markers):03d}", top - ey * (t * 0.5), 0.0, (sx, t, sz), np.column_stack([ex, ey, ez]))
+
+
+def _obb_overlap(ca, Ra, ha, cb, Rb, hb, eps=2e-3):
+    """Separating-axis test; touching faces do not count as overlap."""
+    axes = [Ra[:, i] for i in range(3)] + [Rb[:, i] for i in range(3)]
+    axes += [np.cross(Ra[:, i], Rb[:, j]) for i in range(3) for j in range(3)]
+    for ax in axes:
+        n = float(np.linalg.norm(ax))
+        if n < 1e-6:
+            continue
+        ax = ax / n
+        ra = sum(ha[i] * abs(float(ax @ Ra[:, i])) for i in range(3))
+        rb = sum(hb[i] * abs(float(ax @ Rb[:, i])) for i in range(3))
+        if abs(float(ax @ (cb - ca))) >= ra + rb - eps:
+            return False
+    return True
+
+
+def _inside(p, c, R, h):
+    q = np.array(R, float).T @ (p - c)
+    return all(abs(q[i]) <= h[i] + 1e-4 for i in range(3))
+
+
+def audit_entries(B: HeroBuilder, title: str):
+    """Every door: threshold + 1 m outside supported by FLOOR_/RAMP_, no BOX_ in the doorway or its alcove."""
+    boxes = [(V(*p), np.array(R, float), V(*s) * 0.5, n) for n, p, R, s in B.markers if n.startswith("BOX_")]
+    walk = [(V(*p), np.array(R, float), V(*s) * 0.5) for n, p, R, s in B.markers if n.startswith(("FLOOR_", "RAMP_"))]
+    print(f"  [ENTRY AUDIT {title}]")
+    for e in B.doors:
+        w, (u0, u1), d, FL = e["w"], e["u"], e["d"], e["FL"]
+        Rw = np.column_stack([w.u, Y_UP, w.n])
+        d1 = max(d, 0.0) + 0.9
+        zc = w.p((u0 + u1) * 0.5, FL + 1.0, (d + 0.005 + d1) * 0.5)
+        zh = V((u1 - u0) * 0.5 - 0.02, 0.95, (d1 - d - 0.005) * 0.5)
+        for c, R, h, n in boxes:
+            assert not _obb_overlap(c, R, h, zc, Rw, zh), f"{title}: {n} blocks the {e['label']} doorway"
+        for dd in (d + 0.03, (d + 0.0) * 0.5, 0.30):
+            for uu in (u0 + 0.05, (u0 + u1) * 0.5, u1 - 0.05):
+                base = w.p(uu, 0.0, dd)
+                top = max([FL, e["grade"]]) + 0.05
+                probe = [base + V(0.0, y, 0.0) for y in np.linspace(min(FL, e["grade"]) - 0.12, top, 9)]
+                assert any(_inside(q, c, R, h) for q in probe for c, R, h in walk), \
+                    f"{title}: no FLOOR_/RAMP_ under the {e['label']} entry at u={uu:.2f} d={dd:.2f}"
+        print(f"    {e['label']:<26s} threshold {FL:.3f}  grade {e['grade']:.3f}  rise {e['rise']:+.3f}  -> {e['how']}")
+
+
+def marker_counts(B: HeroBuilder):
+    return {k: sum(1 for m in B.markers if m[0].startswith(k + "_")) for k in ("BOX", "FLOOR", "RAMP", "SILL")}
+
+
+def dry_report(B: HeroBuilder, name: str, tri_range: tuple, expected_xz: tuple):
+    tris = B.tri_count()
+    pts = np.array([p for b in B.buckets.values() for p in b.v])
+    lo, hi = pts.min(0), pts.max(0)
+    for key, b in B.buckets.items():                   # finite vertices, no zero-area triangle
+        v = np.array(b.v, float)
+        t = np.array([(f[0], f[i], f[i + 1]) for f in b.f for i in range(1, len(f) - 1)])
+        assert np.isfinite(v).all() and np.isfinite(np.array(b.uv, float)).all(), f"{name}: non-finite data in {key}"
+        area = np.linalg.norm(np.cross(v[t[:, 1]] - v[t[:, 0]], v[t[:, 2]] - v[t[:, 0]]), axis=1) * 0.5
+        assert area.min() > 1e-7, f"{name}: {int((area <= 1e-7).sum())} degenerate triangles in {key}"
+    cnt = marker_counts(B)
+    assert cnt["FLOOR"] >= 6 and cnt["RAMP"] >= 1 and sum(cnt.values()) == len(B.markers) == len({m[0] for m in B.markers}), f"{name}: {cnt}"
+    print(f"  [DRY {name}] tris={tris:,} (target {tri_range[0]:,}..{tri_range[1]:,})  X=[{lo[0]:.2f}..{hi[0]:.2f}]  "
+          f"Y=[{lo[1]:.2f}..{hi[1]:.2f}]  Z=[{lo[2]:.2f}..{hi[2]:.2f}]  markers {cnt}")
+    ex0, ex1, ez0, ez1 = expected_xz
+    assert lo[0] <= ex0 + 0.5 and hi[0] >= ex1 - 0.5 and lo[2] <= ez0 + 0.5 and hi[2] >= ez1 - 0.5, f"{name}: footprint coverage"
+    assert tri_range[0] <= tris <= tri_range[1], f"{name}: triangle count {tris} outside {tri_range}"
+    return {"tris": tris, "worst_peak": "n/a (dry run)", "boxes": cnt["BOX"], **{k.lower(): v for k, v in cnt.items()}}
 
 
 # =============================================================================
@@ -1465,7 +1705,8 @@ def add_conduit_and_meter(B: HeroBuilder, mat_metal: str, w: Wall, u: float, fl:
 def build_nicks_and_rudys():
     """Build Nick's Famous Coney Island & Rudy's Barbershop and export v16_hero_nicks_rudys.glb."""
     print("\n=== Building HERO A: Nick's Famous Coney Island & Rudy's Barbershop (1S1E01DA-12200-B1) ===")
-    bpy.ops.wm.read_factory_settings(use_empty=True)
+    if not DRY:
+        bpy.ops.wm.read_factory_settings(use_empty=True)
 
     uv_scale = {
         "NR_Brick": 1.0 / 2.4,
@@ -1633,8 +1874,14 @@ def build_nicks_and_rudys():
     splay_L_out, splay_R_out = nm - 1.32, nm + 1.32
     splay_L_in, splay_R_in = nm - door_hw, nm + door_hw
 
-    B.quad("NR_RoofConcrete", [w_front.p(splay_L_out, FL + 0.01, 0.02), w_front.p(splay_R_out, FL + 0.01, 0.02),
+    # Vestibule floor: the Hawthorne sidewalk stands above FL here, so the terrazzo slopes from the sidewalk edge down
+    # to the threshold instead of leaving a lip (level at FL + 0.01 wherever the threshold is not below the sidewalk).
+    sw_nick = sidewalk_at(w_front, splay_L_out, splay_R_out, 0.05)
+    mouth_y = sw_nick if FL - sw_nick < -0.02 else FL + 0.01
+    B.quad("NR_RoofConcrete", [w_front.p(splay_L_out, mouth_y, 0.02), w_front.p(splay_R_out, mouth_y, 0.02),
                                w_front.p(splay_R_in, FL + 0.01, vest_d), w_front.p(splay_L_in, FL + 0.01, vest_d)], STONE)
+    nr_carves = [(nm - 1.07, nm + 1.07, 0.29), (nm - 0.81, nm + 0.81, 0.59), (nm - door_hw, nm + door_hw, -(vest_d + 0.02))]
+    nr_alcoves = [(splay_L_in, splay_R_in, vest_d + 0.02, "Nick's 3746 vestibule", (splay_L_out, splay_R_out), False)]
     B.quad("NR_WoodTrim", [w_front.p(splay_L_in, trans_y - 0.08, vest_d), w_front.p(splay_R_in, trans_y - 0.08, vest_d),
                            w_front.p(splay_R_out, trans_y - 0.08, 0.02), w_front.p(splay_L_out, trans_y - 0.08, 0.02)], CRIMSON_DARK)
 
@@ -1739,6 +1986,8 @@ def build_nicks_and_rudys():
         w_front.b("NR_Metal", um - 0.035, um + 0.035, trans_y + 0.06, HEAD_SF - 0.09, -0.10, 0.04, IRON_BLACK, top=False)
 
     door_u0, door_u1 = ru1 - 2.35, ru1 - 1.15
+    nr_carves.append((door_u0 + 0.04, door_u1 - 0.04, 0.34))
+    nr_alcoves.append((door_u0 + 0.04, door_u1 - 0.04, -0.34, "Rudy's 3738 door", None, True))
     w_front.b("NR_Brick", ru0 + 0.09, door_u0, BOT, r_bulk, -0.18, 0.05, WHITE, top=True)
     w_front.b("NR_Brick", door_u1, ru1 - 0.09, BOT, r_bulk, -0.18, 0.05, WHITE, top=True)
     w_front.q("NR_Glass", ru0 + 0.09, door_u0, r_bulk, trans_y - 0.06, -0.02, GLASS_DARK)
@@ -1864,6 +2113,8 @@ def build_nicks_and_rudys():
     ]
     for (u0, u1, tag), accent, sign_key, has_awning, awn_cols, int_wall in west_specs:
         du0, du1 = u0 + 1.05, u0 + 2.25
+        nr_carves.append((du0 + 0.04, du1 - 0.04, 0.50))
+        nr_alcoves.append((du0 + 0.04, du1 - 0.04, -0.50, f"{sign_key[-4:]} SE Hawthorne door", None, True))
         w_front.b("NR_Metal", u0, u0 + 0.08, FL, HEAD_SF, -0.16, 0.05, IRON_BLACK, top=False)
         w_front.b("NR_Metal", u1 - 0.08, u1, FL, HEAD_SF, -0.16, 0.05, IRON_BLACK, top=False)
         w_front.b("NR_Metal", u0, u1, HEAD_SF - 0.08, HEAD_SF, -0.16, 0.05, IRON_BLACK, ends=False)
@@ -1940,6 +2191,7 @@ def build_nicks_and_rudys():
             w.b("NR_Metal", du - 0.62, du + 0.62, FL + 2.25, FL + 2.38, 0.0, 0.14, DARK_BRONZE)
             B.cyl("NR_Metal", w.p(0.65, BOT + 0.5, 0.08), w.p(0.65, PARAPET_TOP - 0.1, 0.08), 0.045, 0.045, 8, GALV, cap_top=False)
             add_conduit_and_meter(B, "NR_Metal", w, du + 1.4, FL, PARAPET_TOP)
+            stoop(B, w, du - 0.85, du + 0.85, FL, "NR_RoofConcrete", CONCRETE_C, f"rear door (wall {idx})")
             for wu in (w.L * 0.62, w.L * 0.78):
                 w.b("NR_Metal", wu - 0.80, wu + 0.80, FL + 1.85, FL + 2.85, -0.06, 0.06, IRON_BLACK)
                 w.q("NR_Glass", wu - 0.74, wu + 0.74, FL + 1.91, FL + 2.79, 0.01, GLASS_DARK)
@@ -1982,11 +2234,20 @@ def build_nicks_and_rudys():
     B.drape("NR_RoofConcrete", X_W_MAIN, X_E_MAIN, Z_N_FRONT - 2.65, Z_N_FRONT + 0.05, WALK_LIFT, step=3.2, col=CONCRETE_C)
     B.skirt("NR_RoofConcrete", [(X_W_MAIN, Z_N_FRONT - 2.65), (X_E_MAIN, Z_N_FRONT - 2.65)], WALK_LIFT, down=0.22, col=STONE)
 
-    # --- 8. EXACT JOLT LAYER-2 COLLIDER MARKERS (NicksRudys_Markers / BOX_*) ---
-    B.solid(X_W_MAIN, X_E_MAIN, BOT, MANSARD_TOP, Z_N_FRONT, Z_S_MAIN)
+    # --- 8. EXACT JOLT COLLIDER MARKERS (NicksRudys_Markers: BOX_* walls, FLOOR_* / RAMP_* walkable entries) ---
+    # Facade band behind the storefront line stays open at every entry alcove, right back to the door face.
+    front_zone_solids(B, w_front, 0.0, w_front.L, BOT, HEAD_SF, MANSARD_TOP, 0.86, nr_carves)
+    B.solid(X_W_MAIN, X_E_MAIN, BOT, MANSARD_TOP, Z_N_FRONT + 0.86, Z_S_MAIN)
     B.solid(X_W_JOG, X_W_MAIN, BOT, PARAPET_TOP, -146.31, -129.68)
     B.solid(X_E_MAIN, X_E_ANNEX, BOT, PARAPET_TOP, -130.69, Z_S_MAIN)
     B.solid(X_SW_L, X_SW_R, BOT, PARAPET_TOP, Z_S_MAIN, Z_S_WING)
+    B.set_obj("NR_SideRearAndRoof")
+    for u0, u1, dd, label, mouth, draw in nr_alcoves:
+        alcove_entry(B, w_front, u0, u1, dd, FL, "NR_RoofConcrete", STONE, label, mouth=mouth, draw_floor=draw)
+    plane_floors(B, X_W_MAIN, X_E_MAIN, Z_N_FRONT - 2.65, Z_N_FRONT)          # draped Hawthorne sidewalk apron
+    audit_entries(B, "v16_hero_nicks_rudys.glb")
+    if DRY:
+        return dry_report(B, OUT_NICKS.name, (11000, 15500), (-230.34, -178.42, -147.47, -114.06))
 
     mats = {
         "NR_Brick":          build_pbr_material("NR_Brick", tex_nr_brick(), "nr"),
@@ -2030,7 +2291,8 @@ def build_nicks_and_rudys():
 def build_game_exchange():
     """Build Hawthorne Game Exchange & 3615-3623 SE Hawthorne block and export v16_hero_game_exchange.glb."""
     print("\n=== Building HERO B: Hawthorne Game Exchange (1S1E01AC-2800-B1) ===")
-    bpy.ops.wm.read_factory_settings(use_empty=True)
+    if not DRY:
+        bpy.ops.wm.read_factory_settings(use_empty=True)
 
     uv_scale = {
         "GE_WhiteSiding": 1.0 / 2.4,
@@ -2217,6 +2479,8 @@ def build_game_exchange():
 
     # Black-framed glass entry door with decals, panic bar & welcome mat
     d_u0, d_u1 = u_n0 + 0.16, u_n0 + 1.24
+    ge_carves = [(u_n0, 2.76, 0.40), (u_n0, u_n1, -(niche_d + 0.07))]
+    ge_alcoves = [(w_ge_s, d_u0, d_u1, niche_d + 0.07, "Game Exchange 1428 SE 36th", (u_n0, u_win0 - 0.14), False)]
     d_top = FL + 2.38
     w_ge_s.b("GE_Metal", d_u0, d_u1, FL, d_top + 0.08, niche_d - 0.02, niche_d + 0.07, IRON_BLACK)
     w_ge_s.q("GE_Glass", d_u0 + 0.11, d_u1 - 0.11, FL + 0.34, d_top - 0.08, niche_d + 0.075, GLASS_DARK)
@@ -2387,6 +2651,7 @@ def build_game_exchange():
 
         iu0, iu1 = u0 + 0.55, u1 - 0.55
         du0, du1 = (iu1 - 1.55, iu1 - 0.35) if door_right else (iu0 + 0.35, iu0 + 1.55)
+        ge_east_doors.append((w, du0 + 0.06, du1 - 0.06, sign_key[-4:]))
         w.b("GE_Metal", iu0, iu0 + 0.07, FL, head_y, -0.14, 0.04, trim_col, top=False)
         w.b("GE_Metal", iu1 - 0.07, iu1, FL, head_y, -0.14, 0.04, trim_col, top=False)
         w.b("GE_Metal", iu0, iu1, trans_y - 0.04, trans_y + 0.04, -0.12, 0.04, trim_col, ends=False)
@@ -2423,6 +2688,7 @@ def build_game_exchange():
             add_pendant_globe(B, "GE_Metal", "GE_ArtSignage", w.p(pu, FL + 2.38, -1.45), head_y - 0.02, 0.16, GE_UV["SW_WARM"])
 
     w_mid_s = Wall(B, (X_SW_E, Z_S_MID), (X_MID_E, Z_S_MID))
+    ge_east_doors = []
     build_east_retail_bay(w_mid_s, 0.0, 7.38, SAND_MASONRY, DARK_BRONZE, "EAST_3619",
                           awning_cols=(BURGUNDY, CREAM), door_right=False)
     build_east_retail_bay(w_mid_s, 7.38, w_mid_s.L, SAGE_MASONRY, IRON_BLACK, "EAST_3621",
@@ -2447,6 +2713,9 @@ def build_game_exchange():
     # Continuous Hawthorne south sidewalk strip
     B.drape("GE_ConcreteRoof", X_W - 1.95, X_E + 0.05, Z_S_E - 0.05, Z_S_E + 2.55, WALK_LIFT, step=3.5, col=CONCRETE_C)
     B.skirt("GE_ConcreteRoof", [(X_E + 0.05, Z_S_E + 2.55), (X_W - 1.95, Z_S_E + 2.55)], WALK_LIFT, down=0.22, col=STONE)
+    # Infill between the apron / SW corner front and that strip, so there is no bare DEM seam to trip into
+    B.drape("GE_ConcreteRoof", X_W - 1.95, X_APRON_E + 0.05, Z_S_SW + 0.10, Z_S_E, WALK_LIFT, step=4.0, col=CONCRETE_C)
+    B.drape("GE_ConcreteRoof", X_APRON_E, X_SW_E + 0.05, Z_S_SW - 0.05, Z_S_E, WALK_LIFT, step=4.0, col=CONCRETE_C)
 
     # =========================================================================
     # 4. REAR/EAST MASONRY WALLS, FLAT ROOFS & ROOFTOP HVAC UNITS
@@ -2480,6 +2749,7 @@ def build_game_exchange():
             w.b("GE_Metal", du - 0.62, du + 0.62, FL + 2.22, FL + 2.34, 0.0, 0.14, DARK_BRONZE)
             B.cyl("GE_Metal", w.p(0.75, BOT + 0.5, 0.08), w.p(0.75, top_y - 0.1, 0.08), 0.045, 0.045, 8, GALV, cap_top=False)
             add_conduit_and_meter(B, "GE_Metal", w, du + 1.45, FL, top_y)
+            stoop(B, w, du - 0.85, du + 0.85, FL, "GE_ConcreteRoof", CONCRETE_C, f"rear door (wall {idx})")
 
     ge_roof_poly = [
         (X_W + 0.15, Z_N_GE + 0.15),
@@ -2519,11 +2789,29 @@ def build_game_exchange():
     for vx, vz, ry in ((-336.5, -192.0, ROOF_GE), (-322.0, -189.5, ROOF_EAST), (-309.5, -183.5, ROOF_EAST), (-315.0, -186.0, ROOF_EAST)):
         B.cyl("GE_Metal", (vx, ry, vz), (vx, ry + 0.72, vz), 0.075, 0.075, 8, CHARCOAL)
 
-    # --- 5. EXACT JOLT LAYER-2 COLLIDER MARKERS (GameExchange_Markers / BOX_*) ---
-    B.solid(X_W, X_SW_E, BOT, MANSARD_GE, Z_N_GE, Z_S_GE)
-    B.solid(X_APRON_E, X_SW_E, BOT, MANSARD_GE, Z_S_GE, Z_S_SW)
-    B.solid(X_SW_E, X_MID_E, BOT, PARAPET_EAST, Z_N_MID, Z_S_MID)
-    B.solid(X_MID_E, X_E, BOT, PARAPET_EAST, Z_N_E, Z_S_E)
+    # --- 5. EXACT JOLT COLLIDER MARKERS (GameExchange_Markers: BOX_* walls, FLOOR_* / RAMP_* walkable entries) ---
+    # Facade bands stay open at the Game Exchange niche and the three 1956 entry alcoves, right back to each door face.
+    front_zone_solids(B, w_ge_s, 0.0, w_ge_s.L, BOT, EAVE_GE, MANSARD_GE, 0.85, ge_carves)
+    B.solid(X_W, X_SW_E, BOT, MANSARD_GE, Z_N_GE, Z_S_GE - 0.85)
+    B.solid(X_APRON_E, X_SW_E, BOT, MANSARD_GE, Z_S_GE - 0.85, Z_S_SW)
+    for w_f in (w_mid_s, w_east_s):
+        cv = [(a, b, 0.44) for w_d, a, b, _ in ge_east_doors if w_d is w_f]
+        front_zone_solids(B, w_f, 0.0, w_f.L, BOT, FL + 3.22, PARAPET_EAST, 0.44, cv)
+    B.solid(X_SW_E, X_MID_E, BOT, PARAPET_EAST, Z_N_MID, Z_S_MID - 0.44)
+    B.solid(X_MID_E, X_E, BOT, PARAPET_EAST, Z_N_E, Z_S_E - 0.44)
+    B.set_obj("GE_BikeRacksAndApron")
+    for w_a, u0, u1, dd, label, mouth, draw in ge_alcoves:
+        alcove_entry(B, w_a, u0, u1, dd, FL, "GE_ConcreteRoof", CONCRETE_C, label, mouth=mouth, draw_floor=draw)
+    for w_d, u0, u1, tag in ge_east_doors:
+        alcove_entry(B, w_d, u0, u1, -0.44, FL, "GE_ConcreteRoof", CONCRETE_C, f"{tag} SE Hawthorne door")
+    plane_floors(B, X_W - 1.95, X_APRON_E, Z_S_GE, Z_S_E)                  # bike-rack apron + infill to the strip
+    plane_floors(B, X_APRON_E, X_SW_E, Z_S_SW, Z_S_E)                      # in front of the SW corner glazing
+    plane_floors(B, X_W - 1.95, X_W, Z_N_GE - 0.10, Z_S_GE)                # SE 36th Ave mural-side strip
+    plane_floors(B, X_SW_E, X_MID_E, Z_S_MID, Z_S_E)                       # 1956 recessed forecourt
+    plane_floors(B, X_W - 1.95, X_E, Z_S_E, Z_S_E + 2.55)                  # Hawthorne sidewalk strip
+    audit_entries(B, "v16_hero_game_exchange.glb")
+    if DRY:
+        return dry_report(B, OUT_GAME.name, (10000, 14500), (-346.02, -306.30, -196.07, -167.51))
 
     mats = {
         "GE_WhiteSiding":  build_pbr_material("GE_WhiteSiding", tex_ge_white_siding(), "ge"),
@@ -2628,12 +2916,15 @@ def verify_glb(path: Path, glass_mats: set, marker_root: str, expected_xz: tuple
     assert len(root_nodes) == 1, f"{path.name}: missing marker root {marker_root}!"
     box_children = [nodes[ci].get("name", "") for ci in root_nodes[0].get("children", []) if nodes[ci].get("name", "").startswith("BOX_")]
     assert len(box_children) >= 3, f"{path.name}: expected >=3 BOX_* markers under {marker_root}, got {box_children}"
+    kids = [nodes[ci].get("name", "") for ci in root_nodes[0].get("children", [])]
+    kinds = {k: sum(1 for n in kids if n.startswith(k + "_")) for k in ("BOX", "FLOOR", "RAMP", "SILL")}
+    assert kinds["FLOOR"] >= 6 and sum(kinds.values()) == len(kids), f"{path.name}: walkable markers missing {kinds}"
 
     ex0, ex1, ez0, ez1 = expected_xz
     print(
         f"  [VERIFY {path.name}] tris={tris:,} (target {tri_range[0]:,}..{tri_range[1]:,})  "
         f"mats={len(j.get('materials', []))}  darkestPNG={worst_peak}  size={path.stat().st_size/1e6:.2f} MB  "
-        f"markers={marker_root}({len(box_children)} BOX_*)"
+        f"markers={marker_root}({kinds['BOX']} BOX_*, {kinds['FLOOR']} FLOOR_*, {kinds['RAMP']} RAMP_*)"
     )
     print(
         f"  [BOUNDS] X=[{min_b[0]:.2f}..{max_b[0]:.2f}] (footprint {ex0:.2f}..{ex1:.2f})  "
@@ -2645,7 +2936,8 @@ def verify_glb(path: Path, glass_mats: set, marker_root: str, expected_xz: tuple
     assert tri_range[0] <= tris <= tri_range[1], (
         f"{path.name}: triangle count {tris} outside target budget {tri_range[0]}..{tri_range[1]}!"
     )
-    return {"tris": tris, "bounds": (min_b, max_b), "worst_peak": worst_peak, "boxes": len(box_children)}
+    return {"tris": tris, "bounds": (min_b, max_b), "worst_peak": worst_peak, "boxes": len(box_children),
+            "box": kinds["BOX"], "floor": kinds["FLOOR"], "ramp": kinds["RAMP"], "sill": kinds["SILL"]}
 
 
 # =============================================================================
@@ -2758,9 +3050,14 @@ def main():
     res_b = build_game_exchange()
     print(
         f"\nALL DONE:"
-        f"\n  Hero A ({OUT_NICKS.name}): {res_a['tris']:,} tris | darkestPNG={res_a['worst_peak']} | {res_a['boxes']} BOX_* markers"
-        f"\n  Hero B ({OUT_GAME.name}): {res_b['tris']:,} tris | darkestPNG={res_b['worst_peak']} | {res_b['boxes']} BOX_* markers"
+        f"\n  Hero A ({OUT_NICKS.name}): {res_a['tris']:,} tris | darkestPNG={res_a['worst_peak']} | "
+        f"BOX {res_a['box']}  FLOOR {res_a['floor']}  RAMP {res_a['ramp']}  SILL {res_a['sill']}"
+        f"\n  Hero B ({OUT_GAME.name}): {res_b['tris']:,} tris | darkestPNG={res_b['worst_peak']} | "
+        f"BOX {res_b['box']}  FLOOR {res_b['floor']}  RAMP {res_b['ramp']}  SILL {res_b['sill']}"
     )
+    if DRY:
+        print("dry run passed (no Blender, nothing written)")
+        return
     if RENDER_DIR is not None:
         render_inspection_sheet(RENDER_DIR)
 

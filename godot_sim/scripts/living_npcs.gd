@@ -1,11 +1,13 @@
 class_name LivingCityNPCManager
 extends Node3D
-## V15 SKELETON3D LIVING PORTLAND: 19-bone skinned citizens (11 motion clips from npc_motion_clips.json),
+## V17 SKELETON3D LIVING PORTLAND: 19-bone skinned citizens (up to 18 motion clips from npc_motion_clips.json),
 ## real Jolt Physics 6-segment articulated ragdolls, rich Portland social AI, dog-walkers, TriMet riders,
 ## cyclists, stray cats & ground crows.
-##   - Citizens use v15_skeleton_citizen.glb bound to the exact 19 bones in npc_motion_clips.json with fluid
+##   - Citizens are drawn from SKELETON_ARCHETYPE_MODELS, all bound to the exact 19 bones in npc_motion_clips.json with fluid
 ##     0.22 s AnimationPlayer crossfade blending across walk_casual, walk_phone, jog, idle_chat_a/b, window_shop,
 ##     sit_bench, film_emergency, cover_ears_siren, flee_sprint, and proactive dive_dodge.
+##   - V17: coffee, groceries, brisk commuting, rain umbrellas, phone checks, smoke coughing & triage have clips of their own.
+##     Every archetype, accessory, material slot and V17 clip is optional: what is missing on disk is simply not used.
 ##   - Real Jolt Physics ragdolls launch on vehicle, tool, or falling-tree impacts (no driving through NPCs!),
 ##     capped at 6 simultaneous active ragdolls with automatic settling freeze and [E] ALS first-aid stabilization.
 ##   - V16: every path, spawn and step is kept 0.55 m clear of every building footprint (see `stats`), cyclists stop only
@@ -73,6 +75,15 @@ const PET_CALM_SEC := 2.5
 const PET_MARGIN := 0.55
 const PET_CURB := 1.55                # dogs on a leash stay this close to the sidewalk line, off the asphalt
 const LEASH_LEN := 1.9
+# V17 micro-life, inside SKEL_LOD0_DIST only
+const GAZE_PLAYER_DIST := 6.0         # the player on foot is worth a glance
+const GAZE_E9_DIST := 60.0            # Engine 9 running Code 3
+const GAZE_FIRE_DIST := 55.0
+const GAZE_MAX_YAW := 1.05            # how far neck & head turn; anything more than GAZE_BEHIND off is ignored
+const GAZE_BEHIND := 1.75
+const LEG_THIGH := 0.43               # hip to knee & knee to ankle of the 19-bone skeleton
+const LEG_SHIN := 0.415
+const FOOT_PROBE := 0.34              # ground is compared this far ahead & behind
 enum PetAct { MOVE, LOOK, SNIFF, SIT, GROOM, ALERT, FLEE, COWER }
 enum { PB_HIPS = 0, PB_CHEST = 1, PB_NECK = 2, PB_HEAD = 3, PB_EAR_L = 4, PB_EAR_R = 5, PB_TAIL = 6, PB_LEGS = 10 }
 const PET_BONES: Array[String] = ["Hips", "Chest", "Neck", "Head", "Ear_L", "Ear_R", "Tail_0", "Tail_1", "Tail_2", "Tail_3",
@@ -123,6 +134,17 @@ const PORTLAND_NAMES := [
 	"Mateo", "Elena", "Julian", "Keiko", "Avery", "Ben", "Mila", "Rowan",
 	"Sadie", "Omar", "Clara", "Isaac", "Nadia", "Finn", "Phoebe", "Leo",
 ]
+## Names in PORTLAND_NAMES that steer the choice of body, hair & beard. The others may be anybody.
+const FEMININE_NAMES: Array[String] = [
+	"Maya", "Chloe", "Priya", "Tessa", "Hannah", "Claire", "Naomi", "Zoe", "Nora", "Iris",
+	"Ruby", "Simone", "Audrey", "Elena", "Keiko", "Mila", "Sadie", "Clara", "Nadia", "Phoebe",
+]
+const MASCULINE_NAMES: Array[String] = [
+	"Liam", "Owen", "Noah", "Diego", "Gabe", "Ethan", "Caleb", "Lucas",
+	"Theo", "Mateo", "Julian", "Ben", "Omar", "Isaac", "Finn", "Leo",
+]
+## [from z, to z] of Hawthorne, Belmont, Division & Burnside with their sidewalks: where the markets are
+const MARKET_Z_BANDS: Array[Vector2] = [Vector2(-175.0, -138.0), Vector2(-675.0, -628.0), Vector2(570.0, 666.0), Vector2(-1445.0, -1342.0)]
 const WALKER_PERSONAS := [
 	"Sunnyside Resident", "Hawthorne Local", "Belmont Regular",
 	"Richmond Neighbor", "Buckman Local", "Laurelhurst Resident",
@@ -174,7 +196,35 @@ const OUTER_SIDEWALK_PATROLS := [
 ]
 
 const SKELETON_PED_MODEL := "res://assets_v4/v15_skeleton_citizen.glb"
+const CITIZEN_COAT_MODEL := "res://assets_v4/v17_citizen_female_coat.glb"
+const CITIZEN_HIKER_MODEL := "res://assets_v4/v17_citizen_pnw_hiker.glb"
+const CITIZEN_PUFFER_MODEL := "res://assets_v4/v17_citizen_puffer_casual.glb"
+const CITIZEN_RUNNER_MODEL := "res://assets_v4/v17_citizen_runner_senior.glb"
+## Sculpted bodies on one skeleton. Those on disk are used, the rest are skipped.
+const SKELETON_ARCHETYPE_MODELS: Array[String] = [
+	SKELETON_PED_MODEL, CITIZEN_COAT_MODEL, CITIZEN_HIKER_MODEL, CITIZEN_PUFFER_MODEL, CITIZEN_RUNNER_MODEL,
+]
+const CITIZEN_BONES: Array[String] = ["Pelvis", "Spine", "Chest", "Neck", "Head",
+	"Shoulder_L", "UpperArm_L", "Forearm_L", "Hand_L", "Shoulder_R", "UpperArm_R", "Forearm_R", "Hand_R",
+	"Thigh_L", "Shin_L", "Foot_L", "Thigh_R", "Shin_R", "Foot_R"]
+## One of these at a time, so no two ever overlap: [accessory node, weight on feminine-named citizens, weight on others]
+const HEAD_STYLES := [
+	["Hair_Short", 0.12, 0.40], ["Hair_Long", 0.30, 0.06], ["Hair_Bun", 0.20, 0.03], ["Hair_Curly", 0.18, 0.15],
+	["Beanie", 0.13, 0.21], ["Cap", 0.07, 0.15],
+]
 const MOTION_CLIPS_JSON := "res://assets_v4/npc_motion_clips.json"
+## Ground speed (m/s) at which a clip's feet do not slide. move_speed_mps in the JSON wins over these.
+const CLIP_SPEEDS := {
+	"walk_casual": 1.35, "walk_phone": 1.05, "jog": 3.05, "flee_sprint": 5.2,
+	"walk_coffee": 1.25, "walk_groceries": 1.15, "walk_umbrella_rain": 1.30, "walk_brisk": 1.70,
+}
+## Walk cycles, crossfaded in step with each other
+const GAIT_CLIPS: Array[String] = ["walk_casual", "walk_phone", "walk_coffee", "walk_groceries", "walk_umbrella_rain", "walk_brisk"]
+## Clips that leave a cup or a shopping bag in the hand
+const CARRY_CLIPS: Array[String] = ["walk_casual", "walk_coffee", "walk_groceries", "idle_chat_a", "idle_chat_b", "window_shop"]
+## Clips in which the umbrella is down, and those in which the head has something better to do than look around
+const NO_UMBRELLA_CLIPS: Array[String] = ["cover_ears_siren", "film_emergency", "flee_sprint", "dive_dodge", "idle_smoke_cough"]
+const GAZE_BUSY_CLIPS: Array[String] = ["cover_ears_siren", "film_emergency", "flee_sprint", "dive_dodge", "walk_phone", "idle_phone_check"]
 const PED_MODEL := "res://assets_v4/anim_pedestrian_casual.glb"
 const DOG_MODEL := "res://assets_v4/anim_dog_trotting.glb"
 const CAT_MODEL := "res://assets_v4/anim_stray_cat.glb"
@@ -243,22 +293,49 @@ enum Ride { NONE, WAIT, BOARD, ABOARD, ALIGHT, STROLL, RETURN }
 enum CrowDo { IDLE, PECK, HOP, FLUTTER, FLY }
 enum BystanderAct { NONE, FILM_PHONE, POINT_TALK, COUGH_RETREAT }
 enum SocialRole { ROAM, WALK_PHONE, CHAT_DUO, WINDOW_SHOP, BENCH_SIT }
+enum StreetLife { CASUAL, COFFEE, GROCERIES, BRISK }
 
-## 10 Pacific Northwest outfits: [jacket, trousers, beanie / pack pocket, shoes]
+## 24 Pacific Northwest outfits: [jacket, trousers, beanie / cap / pack, shoes]
 const OUTFITS := [
-	[Color("d9a520"), Color("2b3a55"), Color("2f4a3a"), Color("3a2a20")],   # yellow rain shell, dark denim
+	[Color("d9a520"), Color("2b3a55"), Color("2f4a3a"), Color("3a2a20")],   # mustard rain shell, dark denim
 	[Color("1f5f4a"), Color("7a6a50"), Color("c8552b"), Color("2a2622")],   # forest fleece, khakis
 	[Color("a52a2a"), Color("27303f"), Color("20242c"), Color("4a3323")],   # brick flannel, indigo jeans
 	[Color("2a5d8f"), Color("3b3d42"), Color("d8d2c0"), Color("dcdcd8")],   # blue softshell, charcoal
-	[Color("7a8b6f"), Color("41597a"), Color("6b3e2e"), Color("53402f")],   # sage hoodie, washed jeans
-	[Color("1e2024"), Color("1b1c20"), Color("8a1f2d"), Color("e4e2dc")],   # all-black, white trainers
+	[Color("8fa086"), Color("41597a"), Color("6b3e2e"), Color("53402f")],   # sage Gore-Tex, washed jeans
+	[Color("1e2024"), Color("1b1c20"), Color("8a1f2d"), Color("e4e2dc")],   # all black, white trainers
 	[Color("c65d3a"), Color("4b5b6e"), Color("274b5c"), Color("35302c")],   # rust sweater, slate jeans
 	[Color("e6dcc6"), Color("5a4636"), Color("9a7b3f"), Color("6a4a33")],   # oatmeal knit, brown cords
 	[Color("6a4a86"), Color("2e3544"), Color("bfc3c9"), Color("25252a")],   # plum puffer, navy jeans
 	[Color("2f8f8a"), Color("8a8478"), Color("e0a93a"), Color("4b4b50")],   # teal anorak, stone chinos
+	[Color("b8692a"), Color("3c4534"), Color("e3d6b8"), Color("4c3524")],   # burnt ochre fleece, olive trousers
+	[Color("3f434a"), Color("23262d"), Color("a8553a"), Color("2b1d16")],   # charcoal wool peacoat, black denim
+	[Color("70203a"), Color("343a46"), Color("d9cbb0"), Color("e2dfd8")],   # burgundy puffer, graphite jeans
+	[Color("2c3f66"), Color("1f2b47"), Color("c7963c"), Color("7a5232")],   # raw indigo denim on denim, tan boots
+	[Color("6c7046"), Color("4a3d2e"), Color("b5482c"), Color("5a4028")],   # olive canvas, duck-brown work trousers
+	[Color("7c4a6b"), Color("57606b"), Color("ece4d4"), Color("3a3034")],   # plum knit, pewter wool
+	[Color("2d4a36"), Color("2a3342"), Color("d08a2e"), Color("443022")],   # forest parka, ink jeans
+	[Color("9c4a2c"), Color("3a4a60"), Color("33504a"), Color("5c3d2a")],   # rust corduroy, mid-blue denim
+	[Color("c19a68"), Color("2c2d33"), Color("6b2836"), Color("2e211a")],   # camel overcoat, black trousers
+	[Color("5b6b7c"), Color("20232a"), Color("e06a3a"), Color("c9d24a")],   # slate athletic vest, running tights
+	[Color("d4573f"), Color("262a33"), Color("2c3e50"), Color("dfe3e6")],   # salmon-red trail shell, black tights
+	[Color("3b6e8c"), Color("a39274"), Color("7d2e2e"), Color("6d5038")],   # Columbia-blue rain jacket, sand chinos
+	[Color("a9b7bd"), Color("38465c"), Color("d4a63c"), Color("49423c")],   # fog-grey windbreaker, navy jeans
+	[Color("4a3a5c"), Color("6e5a48"), Color("8fae9a"), Color("31272a")],   # blackberry hoodie, walnut cords
 ]
-const SKIN_TONES := [Color("e8bfa0"), Color("d2a07c"), Color("b27a55"), Color("8a5a3c"), Color("5b3a28")]
-const HAIR_TONES := [Color("1c1410"), Color("3d2618"), Color("6e4526"), Color("b98b4e"), Color("8c8a86"), Color("7c3018")]
+## Tints over a near-white skin texture, light to deep: 0-3 fair, 4-6 medium, 7-9 deep. All keep a warm undertone.
+const SKIN_TONES := [
+	Color("f2cfb6"), Color("e9bd9d"), Color("dfae89"), Color("d29d76"), Color("c08a61"),
+	Color("ab7650"), Color("94603f"), Color("7b4c31"), Color("633b27"), Color("4c2c1d"),
+]
+## Raven, espresso, dark chestnut, chestnut, auburn, copper, golden blonde, silver-grey, salt & pepper
+const HAIR_TONES := [
+	Color("15110f"), Color("2c1c12"), Color("47291a"), Color("6a4226"), Color("7a3219"),
+	Color("a5532a"), Color("c29a5b"), Color("a29e98"), Color("5f5851"),
+]
+const HAIR_SILVER := 7                # first of the grey tones
+const LENS_TINTS := [Color(0.86, 0.91, 0.93, 0.20), Color(0.88, 0.90, 0.88, 0.16), Color(0.20, 0.22, 0.25, 0.62), Color(0.42, 0.28, 0.16, 0.52)]
+## Slots that get a surface finish even where no tint applies
+const FINISHED_SLOTS: Array[String] = ["Skin", "Eye", "Eye_Cornea", "Hair", "GlassLens"]
 
 ## [main, light, dark ears, collar, size]: Golden Retriever, Black Lab, Husky, Brown Terrier
 const DOG_COATS := [
@@ -501,6 +578,23 @@ class CityNPC:
 	var mesh_backpack: MeshInstance3D = null
 	var mesh_smartphone: MeshInstance3D = null
 	var mesh_umbrella: MeshInstance3D = null
+	var mesh_glasses: MeshInstance3D = null
+	var mesh_beard: MeshInstance3D = null
+	var mesh_coffee: MeshInstance3D = null
+	var mesh_grocery: MeshInstance3D = null
+	var archetype: String = ""              # model path of the body
+	var street: StreetLife = StreetLife.CASUAL
+	var umbrella_raise: float = 0.0         # 0 = stowed, 1 = held overhead
+	var umbrella_hold: float = 0.0          # share of the arm pose laid over clips that know nothing of umbrellas
+	var carry_hold: float = 0.0             # the same for a cup or bag
+	# V17 micro-life inside SKEL_LOD0_DIST
+	var gaze_on: bool = false
+	var gaze_pos: Vector3 = Vector3.ZERO
+	var grade: float = 0.0                  # rise of the ground per metre ahead, smoothed
+	var grade_goal: float = 0.0
+	var crest: float = 0.0                  # ground at the feet relative to the ground under the body
+	var crest_goal: float = 0.0
+	var foot_reach: float = 0.0             # recent largest distance of a foot ahead of or behind the hips
 	var has_umbrella: bool = false
 	var social_role: SocialRole = SocialRole.ROAM
 	var social_timer: float = 0.0
@@ -789,7 +883,10 @@ var _player_speed: float = 0.0
 var _last_bark_time: float = -10.0
 var _walls: PackedVector3Array = PackedVector3Array()
 var _scenes: Dictionary = {}          # model path -> PackedScene
-var _mats: Dictionary = {}            # "slot|colour" -> shared tinted material, so characters keep batching
+var _mats: Dictionary = {}            # "base material id|colour" -> shared tinted material, so characters keep batching
+var _citizen_models: Array[String] = []    # archetypes that are on disk and carry the 19 bones
+var _citizens_loaded: bool = false
+var _style_rng := RandomNumberGenerator.new()    # looks & habits, apart from _rng so that nobody's position depends on them
 var _aboard: Array[CityNPC] = []
 var _leash_mesh: CylinderMesh
 var _phone_mesh: BoxMesh
@@ -819,9 +916,14 @@ var _e9_speed: float = 0.0
 var _e9_vel: Vector3 = Vector3.ZERO
 var _e9_code3: bool = false
 var _e9_siren_active: bool = false
-# V15-B5 shared AnimationLibrary (11 clips), weather state, procedural impact audio & Jolt ragdoll pool
+# V15-B5 shared AnimationLibrary, weather state, procedural impact audio & Jolt ragdoll pool
 var _motion_lib: AnimationLibrary = null
 var _loaded_clip_names: PackedStringArray = PackedStringArray()
+var _clip_speed: Dictionary = {}                 # clip -> move_speed_mps from the JSON
+var _clip_strides: Dictionary = {}               # clip -> gait cycles in one loop
+var _held_arms: Dictionary = {}                  # clip -> how its left arm carries a cup or a bag
+var _umbrella_grips: Dictionary = {}             # archetype -> [side of the hand that holds it, direction of its pole in hand space]
+var _umbrella_clip_side: String = ""             # the hand walk_umbrella_rain raises, "" without that clip
 var _pelvis_rest: Vector3 = Vector3(0.0, 0.94, 0.0)
 var _active_ragdolls: Array[RagdollInstance] = []
 var _frozen_ragdolls: Array[RagdollInstance] = []
@@ -833,6 +935,10 @@ var _bark_wav: AudioStreamWAV = null
 var _impact_audio_pool: Array[AudioStreamPlayer3D] = []
 var _audio_pool_i: int = 0
 var _is_raining: bool = false
+var _is_daytime: bool = true
+var _weather_known: bool = false
+var _weather_t: float = 999.0                    # since rain last started or stopped
+var _player_on_foot: bool = false
 var _last_horn_time: float = -10.0
 # V16 kinetic trauma
 var _incidents: Array[BusIncident] = []
@@ -866,6 +972,7 @@ func spawn_living_npcs(wd: WorldData, e9: Engine9Controller = null, traffic_mgr_
 	if traffic_ref == null:
 		_find_traffic()
 	_rng.seed = 39091706
+	_style_rng.seed = 97214017
 	ensure_motion_library()
 	_init_ragdoll_resources()
 	_build_trauma_resources()
@@ -886,7 +993,7 @@ func spawn_living_npcs(wd: WorldData, e9: Engine9Controller = null, traffic_mgr_
 	_hero = TrafficManager.SurfaceProbe.new()
 	_hero.add_glb("res://assets_v4/station9_v4_pbr.glb")
 
-	if _scenes.has(SKELETON_PED_MODEL) or _scenes.has(PED_MODEL):
+	if not _citizen_models.is_empty() or _scenes.has(PED_MODEL):
 		for row: Array in SIDEWALK_PATROLS:
 			var center := _slice(_centerline(row[0], 1.5), row[1], row[2], row[3])
 			_spawn_patrol(center, float(row[4]), row[5], row[6], 0, row[0] == "chavez")
@@ -915,6 +1022,7 @@ func spawn_living_npcs(wd: WorldData, e9: Engine9Controller = null, traffic_mgr_
 	_hero = null
 	_obstacles.clear()
 	_walls.clear()
+	_refresh_weather_state()
 	for n in npcs:
 		_place(n)
 		_guard_npc(n)
@@ -928,8 +1036,8 @@ func spawn_living_npcs(wd: WorldData, e9: Engine9Controller = null, traffic_mgr_
 	stats["wall_clips_prevented"] = 0
 	stats["runtime_pushouts"] = 0
 	var c := population()
-	print("  LivingCityNPCManager V15: %d Skeleton3D citizens (%d motion clips), %d dog-walkers, %d riders at %d TriMet stops (+%d on buses), %d cyclists, %d cats, %d yard dogs, %d crows (%d building footprints solid)" % [
-		c["walkers"] + c["joggers"], _loaded_clip_names.size(), c["dog_walkers"], c["waiting"], bus_stops.size(), c["aboard"], c["cyclists"], c["cats"], dogs.size(), c["crows"], _wall_boxes.size() / 6])
+	print("  LivingCityNPCManager V17: %d Skeleton3D citizens (%d archetypes, %d motion clips), %d dog-walkers, %d riders at %d TriMet stops (+%d on buses), %d cyclists, %d cats, %d yard dogs, %d crows (%d building footprints solid)" % [
+		c["walkers"] + c["joggers"], _citizen_models.size(), _loaded_clip_names.size(), c["dog_walkers"], c["waiting"], bus_stops.size(), c["aboard"], c["cyclists"], c["cats"], dogs.size(), c["crows"], _wall_boxes.size() / 6])
 
 
 ## Head count by role, e.g. {"walkers": 118, "dog_walkers": 28, ...}.
@@ -960,7 +1068,7 @@ func _find_traffic() -> void:
 			return
 
 
-# --- V15-B5 Skeleton3D Assets, 11-Clip Motion Library & Ragdoll Resources ---------------------------------------
+# --- V15-B5 Skeleton3D Assets, Motion Library & Ragdoll Resources ---------------------------------------
 
 func _load_glb_scene(path: String) -> PackedScene:
 	## Loads an imported GLB PackedScene, with seamless GLTFDocument fallback if not yet imported in headless mode.
@@ -992,23 +1100,52 @@ func _set_owner_recursive(node: Node, root_owner: Node) -> void:
 
 
 func _load_citizen_scenes() -> void:
-	if not _scenes.has(SKELETON_PED_MODEL):
-		var sk_sc := _load_glb_scene(SKELETON_PED_MODEL)
-		if sk_sc != null:
-			_scenes[SKELETON_PED_MODEL] = sk_sc
+	## Looks for every model once. Absent archetypes are skipped without a word.
+	if _citizens_loaded:
+		return
+	_citizens_loaded = true
+	for p in SKELETON_ARCHETYPE_MODELS:
+		var body := _load_glb_scene(p)
+		if body == null:
+			continue
+		if p != SKELETON_PED_MODEL and not _has_citizen_bones(body):
+			push_warning("LivingCityNPCManager: %s lacks the 19-bone citizen skeleton and is not used." % p)
+			continue
+		_scenes[p] = body
+		_citizen_models.append(p)
 	for p: String in [PED_MODEL, DOG_MODEL, CAT_MODEL, CROW_MODEL, CYCLIST_MODEL]:
 		if _scenes.has(p):
 			continue
 		var sc := _load_glb_scene(p)
 		if sc != null:
 			_scenes[p] = sc
-		elif p != PED_MODEL or not _scenes.has(SKELETON_PED_MODEL):
+		elif p != PED_MODEL or _citizen_models.is_empty():
 			push_warning("LivingCityNPCManager: %s is missing." % p)
 
 
+func _find_skeleton(root: Node) -> Skeleton3D:
+	var skel := root.find_child("Skeleton3D", true, false) as Skeleton3D
+	if skel == null:
+		for c in root.find_children("*", "Skeleton3D", true, false):
+			return c as Skeleton3D
+	return skel
+
+
+func _has_citizen_bones(scene: PackedScene) -> bool:
+	var inst := scene.instantiate()
+	var skel := _find_skeleton(inst)
+	var ok := skel != null
+	if ok:
+		for bone in CITIZEN_BONES:
+			ok = ok and skel.find_bone(bone) >= 0
+	inst.free()
+	return ok
+
+
 func ensure_motion_library() -> AnimationLibrary:
-	## Parses res://assets_v4/npc_motion_clips.json ONCE into a shared Godot AnimationLibrary with all 11 clips
-	## (Animation.TYPE_ROTATION_3D SLERP tracks for all 19 bones + Pelvis TYPE_POSITION_3D root motion track).
+	## Parses res://assets_v4/npc_motion_clips.json ONCE into a shared Godot AnimationLibrary with every clip in it
+	## (Animation.TYPE_ROTATION_3D tracks for all 19 bones + Pelvis TYPE_POSITION_3D root motion track). Each clip has its own
+	## frame rate: sparse 30 FPS keys are interpolated cubically, dense 60 FPS keys by slerp, which looks the same & costs less.
 	if _motion_lib != null:
 		return _motion_lib
 	_motion_lib = AnimationLibrary.new()
@@ -1034,34 +1171,43 @@ func ensure_motion_library() -> AnimationLibrary:
 	for clip_name_v: Variant in clips.keys():
 		var clip_name := str(clip_name_v)
 		var clip: Dictionary = clips[clip_name]
-		var fps := maxf(float(clip.get("fps", 30.0)), 1.0)
+		var fps := maxf(float(clip.get("fps", data.get("fps", 30.0))), 1.0)
 		var is_loop := bool(clip.get("loop", clip_name != "dive_dodge"))
 		var root_pos_arr: Array = clip.get("root_pos", [])
 		var num_frames := int(clip.get("num_frames", root_pos_arr.size()))
 		var dur := float(clip.get("duration_s", float(num_frames) / fps))
 		if dur <= 0.0:
 			dur = maxf(float(num_frames) / fps, 0.1)
+		if num_frames > 2 and absf(float(num_frames) / dur - fps) > fps * 0.12:
+			fps = float(num_frames) / dur        # the stated rate does not fit the frames: trust the duration
+		var native := float(clip.get("move_speed_mps", 0.0))
+		if native > 0.1:
+			_clip_speed[clip_name] = native
+		_clip_strides[clip_name] = maxi(int((clip.get("stats", {}) as Dictionary).get("strides_per_loop", clip.get("strides", 1))), 1)
 
 		var anim := Animation.new()
 		anim.length = dur
 		anim.step = 1.0 / fps
 		anim.loop_mode = Animation.LOOP_LINEAR if is_loop else Animation.LOOP_NONE
+		# In a loop, a frame that falls on the end is the first one again.
+		var last_key := dur - 0.5 / fps if is_loop else INF
 
-		# Pelvis vertical/sway root motion track (TYPE_POSITION_3D relative to Skeleton3D root ".")
+		# Pelvis vertical/sway root motion track (TYPE_POSITION_3D relative to Skeleton3D root "."). Cubic across the seam:
+		# loop_wrap interpolates from the last key to the first, so no closing key is needed.
 		if not root_pos_arr.is_empty():
 			var tr_pos := anim.add_track(Animation.TYPE_POSITION_3D)
 			anim.track_set_path(tr_pos, NodePath(".:Pelvis"))
-			anim.track_set_interpolation_type(tr_pos, Animation.INTERPOLATION_LINEAR)
+			anim.track_set_interpolation_type(tr_pos, Animation.INTERPOLATION_CUBIC)
 			anim.track_set_interpolation_loop_wrap(tr_pos, is_loop)
 			for f in range(root_pos_arr.size()):
+				if float(f) / fps > last_key:
+					break
 				var p: Array = root_pos_arr[f]
 				var pos := _pelvis_rest + Vector3(float(p[0]), float(p[1]), float(p[2]))
 				anim.position_track_insert_key(tr_pos, float(f) / fps, pos)
-			if is_loop:
-				var p0: Array = root_pos_arr[0]
-				anim.position_track_insert_key(tr_pos, dur, _pelvis_rest + Vector3(float(p0[0]), float(p0[1]), float(p0[2])))
 
-		# All 19 bone rotation tracks (TYPE_ROTATION_3D -> SLERP quaternion interpolation in Godot 4)
+		# All 19 bone rotation tracks
+		var smooth := fps < 45.0
 		var bones_dict: Dictionary = clip.get("bones", {})
 		for bname_v: Variant in bones_dict.keys():
 			var bname := str(bname_v)
@@ -1070,26 +1216,56 @@ func ensure_motion_library() -> AnimationLibrary:
 				continue
 			var tr_rot := anim.add_track(Animation.TYPE_ROTATION_3D)
 			anim.track_set_path(tr_rot, NodePath(".:" + bname))
-			anim.track_set_interpolation_type(tr_rot, Animation.INTERPOLATION_LINEAR)
+			anim.track_set_interpolation_type(tr_rot, Animation.INTERPOLATION_CUBIC if smooth else Animation.INTERPOLATION_LINEAR)
 			anim.track_set_interpolation_loop_wrap(tr_rot, is_loop)
 			var last_q := Quaternion.IDENTITY
 			for f in range(q_arr.size()):
+				if float(f) / fps > last_key:
+					break
 				var qa: Array = q_arr[f]
 				var q := Quaternion(float(qa[0]), float(qa[1]), float(qa[2]), float(qa[3])).normalized()
 				if f > 0 and q.dot(last_q) < 0.0:
 					q = -q
 				last_q = q
 				anim.rotation_track_insert_key(tr_rot, float(f) / fps, q)
-			if is_loop:
-				var q0a: Array = q_arr[0]
-				var q0 := Quaternion(float(q0a[0]), float(q0a[1]), float(q0a[2]), float(q0a[3])).normalized()
-				if q0.dot(last_q) < 0.0:
-					q0 = -q0
-				anim.rotation_track_insert_key(tr_rot, dur, q0)
+		# A bone the clip leaves out goes to rest, or the head look & umbrella laid over it would add up tick by tick.
+		for bone in CITIZEN_BONES:
+			if not bones_dict.has(bone) or (bones_dict[bone] as Array).is_empty():
+				var tr_rest := anim.add_track(Animation.TYPE_ROTATION_3D)
+				anim.track_set_path(tr_rest, NodePath(".:" + bone))
+				anim.rotation_track_insert_key(tr_rest, 0.0, Quaternion.IDENTITY)
 
 		_motion_lib.add_animation(clip_name, anim)
 		_loaded_clip_names.append(clip_name)
+	# What a cup or bag looks like in the hand of somebody who stands still, and which arm is up under the umbrella.
+	for carry: String in ["walk_coffee", "walk_groceries"]:
+		var pose := _clip_pose(carry, 0.0)
+		for bone: String in pose.keys():
+			if not bone in ["Shoulder_L", "UpperArm_L", "Forearm_L", "Hand_L"]:
+				pose.erase(bone)
+		_held_arms[carry] = pose
+	var rain := _clip_pose("walk_umbrella_rain", 0.0)
+	if rain.has("Forearm_L") and rain.has("Forearm_R"):
+		_umbrella_clip_side = "_L" if (rain["Forearm_L"] as Quaternion).get_angle() > (rain["Forearm_R"] as Quaternion).get_angle() else "_R"
 	return _motion_lib
+
+
+func _pick_clip(preferred: String, fallback: String) -> String:
+	## `preferred` if it is loaded, else `fallback`.
+	return preferred if _motion_lib != null and _motion_lib.has_animation(preferred) else fallback
+
+
+func _clip_pose(clip_name: String, time: float) -> Dictionary:
+	## Bone -> rotation of a clip at `time`, without playing it. {} when the clip is not loaded.
+	var pose := {}
+	if _motion_lib == null or not _motion_lib.has_animation(clip_name):
+		return pose
+	var anim := _motion_lib.get_animation(clip_name)
+	var at := fposmod(time, anim.length)
+	for ti in range(anim.get_track_count()):
+		if anim.track_get_type(ti) == Animation.TYPE_ROTATION_3D:
+			pose[String(anim.track_get_path(ti).get_concatenated_subnames())] = anim.rotation_track_interpolate(ti, at)
+	return pose
 
 
 func get_motion_library() -> AnimationLibrary:
@@ -1283,7 +1459,7 @@ func _ensure_bystander_phone(n: CityNPC) -> void:
 
 func _set_bystander_phone_visible(n: CityNPC, show_phone: bool) -> void:
 	if n.mesh_smartphone != null and is_instance_valid(n.mesh_smartphone):
-		n.mesh_smartphone.visible = show_phone or n.current_clip == "walk_phone" or n.current_clip == "film_emergency"
+		n.mesh_smartphone.visible = show_phone or n.current_clip in ["walk_phone", "film_emergency", "idle_phone_check"]
 		return
 	if show_phone:
 		_ensure_bystander_phone(n)
@@ -1293,10 +1469,10 @@ func _set_bystander_phone_visible(n: CityNPC, show_phone: bool) -> void:
 		n.idle_phone.visible = not show_phone
 
 
-func _make_skeleton_rig(tints: Dictionary) -> Rig:
-	## Instantiate v15_skeleton_citizen.glb, apply shared tinted PBR overrides, and configure smooth 135 m LOD fade.
+func _make_skeleton_rig(tints: Dictionary, model: String) -> Rig:
+	## Instantiate a citizen archetype, apply shared tinted PBR overrides, and configure smooth 135 m LOD fade.
 	var r := Rig.new()
-	r.vis = (_scenes[SKELETON_PED_MODEL] as PackedScene).instantiate() as Node3D
+	r.vis = (_scenes[model] as PackedScene).instantiate() as Node3D
 	_collect_meshes(r.vis, r.meshes)
 	for mi in r.meshes:
 		mi.visibility_range_end = SKEL_CULL_DIST
@@ -1305,8 +1481,11 @@ func _make_skeleton_rig(tints: Dictionary) -> Rig:
 		mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 		for i in range(mi.mesh.get_surface_count()):
 			var base := mi.mesh.surface_get_material(i) as StandardMaterial3D
-			if base != null and tints.has(base.resource_name):
-				mi.set_surface_override_material(i, _tinted(base, tints[base.resource_name]))
+			if base == null:
+				continue
+			var slot := base.resource_name.get_slice(".", 0)
+			if tints.has(slot) or FINISHED_SLOTS.has(slot):
+				mi.set_surface_override_material(i, _citizen_material(base, slot, tints.get(slot)))
 	return r
 
 
@@ -1362,12 +1541,49 @@ func _collect_meshes(n: Node, out: Array[MeshInstance3D]) -> void:
 
 
 func _tinted(base: StandardMaterial3D, col: Color) -> StandardMaterial3D:
-	var key := "%s|%s" % [base.resource_name, col.to_html(false)]
+	var key := "%d|%s" % [base.get_instance_id(), col.to_html(false)]      # not by name: every model has its own "Jacket"
 	if not _mats.has(key):
 		var m := base.duplicate() as StandardMaterial3D
 		m.albedo_color = col
 		_mats[key] = m
 	return _mats[key]
+
+
+func _citizen_material(base: StandardMaterial3D, slot: String, tint: Variant) -> StandardMaterial3D:
+	## Shared material of one slot of one archetype: tinted, then finished as skin, wet eye, hair or lens.
+	var key := "%d|%s|%s" % [base.get_instance_id(), slot, (tint as Color).to_html(true) if tint is Color else "-"]
+	if _mats.has(key):
+		return _mats[key]
+	var m := base.duplicate() as StandardMaterial3D
+	if tint is Color:
+		m.albedo_color = tint
+	match slot:
+		"Skin":
+			# Avoid subsurf_scatter_skin_mode Metal 4.0 first-frame uber-shader compile stalls on 149 crowds
+			m.subsurf_scatter_enabled = false
+			m.metallic = 0.0
+			if m.roughness_texture == null:
+				m.roughness = 0.48
+		"Eye", "Eye_Cornea":
+			m.clearcoat_enabled = true
+			m.clearcoat = 1.0
+			m.clearcoat_roughness = 0.04
+			m.roughness = 0.06
+			m.metallic = 0.0
+			m.metallic_specular = 0.85
+		"Hair":
+			m.roughness = 0.56
+			m.metallic_specular = 0.28
+		"GlassLens":
+			m.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+			m.clearcoat_enabled = true
+			m.clearcoat = 1.0
+			m.clearcoat_roughness = 0.02
+			m.roughness = 0.04
+			m.metallic = 0.0
+			m.metallic_specular = 0.75
+	_mats[key] = m
+	return m
 
 
 func _set_tier(r: Rig, root: Node3D, d2: float, is_skel: bool = false) -> int:
@@ -2042,16 +2258,20 @@ func _make_npc(kind: Kind) -> CityNPC:
 	# Independent strides through the lists, so the same jacket rarely comes with the same head.
 	var hair: int = (_model_i * 7 + _model_i / 10) % 3
 	var skin := (_model_i * 3 + _model_i / 5) % SKIN_TONES.size()
-	var hair_tone := (_model_i * 5 + _model_i / 6) % (HAIR_TONES.size() if skin < 2 else 3 if skin == 2 else 2)
-	var umb_col: Color = UMBRELLA_COLORS[_model_i % UMBRELLA_COLORS.size()]
+	var hair_tone := (_model_i * 7 + _model_i / 6) % (HAIR_TONES.size() if skin < 4 else 5 if skin < 7 else 3)
+	var umb_col: Color = UMBRELLA_COLORS[(_model_i * 3 + _model_i / 8) % UMBRELLA_COLORS.size()]
+	n.archetype = _pick_archetype(n)
+	if n.archetype == CITIZEN_RUNNER_MODEL and _style_rng.randf() < 0.45:
+		hair_tone = HAIR_SILVER + _model_i % 2
 	var tints := {
 		"Jacket": fit[0], "Pants": fit[1], "Beanie": fit[2], "Shoes": fit[3],
 		"Backpack": fit[2], "Umbrella": umb_col,
 		"Skin": SKIN_TONES[skin], "Hair": HAIR_TONES[hair_tone],
+		"GlassLens": LENS_TINTS[_model_i % LENS_TINTS.size()],
 	}
-	if _scenes.has(SKELETON_PED_MODEL):
-		n.rig = _make_skeleton_rig(tints)
-		_bind_skeleton_citizen(n, hair, kind)
+	if n.archetype != "":
+		n.rig = _make_skeleton_rig(tints, n.archetype)
+		_bind_skeleton_citizen(n, kind)
 	else:
 		var drop: Array = [["Beanie", "Hair_Long"], ["Beanie", "Hair_Short"], ["Hair_Short", "Hair_Long"]][hair].duplicate()
 		if kind == Kind.JOGGER or _rng.randf() < 0.62:
@@ -2077,35 +2297,104 @@ func _make_npc(kind: Kind) -> CityNPC:
 	return n
 
 
-func _bind_skeleton_citizen(n: CityNPC, hair_choice: int, kind: Kind) -> void:
+func _pick_archetype(n: CityNPC) -> String:
+	## Body model that suits this person, out of those on disk. "" when there is none.
+	if _citizen_models.is_empty():
+		return ""
+	var feminine := FEMININE_NAMES.has(n.npc_name)
+	var masculine := MASCULINE_NAMES.has(n.npc_name)
+	var w := {SKELETON_PED_MODEL: 0.22, CITIZEN_COAT_MODEL: 0.20, CITIZEN_HIKER_MODEL: 0.20, CITIZEN_PUFFER_MODEL: 0.24, CITIZEN_RUNNER_MODEL: 0.14}
+	if n.kind == Kind.DOG_WALKER or n.persona.contains("Hiker"):
+		w = {CITIZEN_HIKER_MODEL: 0.40, CITIZEN_COAT_MODEL: 0.30, SKELETON_PED_MODEL: 0.30}
+	elif n.kind == Kind.JOGGER:
+		w = {CITIZEN_RUNNER_MODEL: 0.64, CITIZEN_PUFFER_MODEL: 0.36}
+	elif feminine:
+		w = {CITIZEN_COAT_MODEL: 0.46, CITIZEN_PUFFER_MODEL: 0.30, SKELETON_PED_MODEL: 0.24}
+	elif masculine:
+		w = {CITIZEN_HIKER_MODEL: 0.34, CITIZEN_PUFFER_MODEL: 0.28, SKELETON_PED_MODEL: 0.22, CITIZEN_RUNNER_MODEL: 0.16}
+	if masculine:
+		w.erase(CITIZEN_COAT_MODEL)
+	elif feminine:
+		w.erase(CITIZEN_HIKER_MODEL)
+	var total := 0.0
+	for model in _citizen_models:
+		total += float(w.get(model, 0.0))
+	if total <= 0.0:
+		return _citizen_models[0]
+	var at := _style_rng.randf() * total
+	var pick := ""
+	for model in _citizen_models:
+		if float(w.get(model, 0.0)) <= 0.0:
+			continue
+		pick = model
+		at -= float(w[model])
+		if at <= 0.0:
+			break
+	return pick
+
+
+func _accessory(n: CityNPC, nm: String) -> MeshInstance3D:
+	## An optional part, hidden until somebody shows it. null when the archetype has no such part.
+	var mi := n.rig.vis.find_child(nm, true, false) as MeshInstance3D
+	if mi != null:
+		mi.visible = false
+	return mi
+
+
+func _pick_head_style(n: CityNPC, feminine: bool) -> void:
+	## Shows one hairstyle or hat and hides all others.
+	var on_hand: Array = []
+	var total := 0.0
+	for row: Array in HEAD_STYLES:
+		var mi := _accessory(n, row[0])
+		if mi == null:
+			continue
+		var weight := float(row[1 if feminine else 2])
+		if n.kind == Kind.JOGGER and (row[0] == "Cap" or row[0] == "Hair_Bun"):
+			weight *= 2.0
+		on_hand.append([mi, weight])
+		total += weight
+	var at := _style_rng.randf() * total
+	for i in range(on_hand.size()):
+		at -= float(on_hand[i][1])
+		if at <= 0.0 or i == on_hand.size() - 1:
+			(on_hand[i][0] as MeshInstance3D).visible = true
+			return
+
+
+func _bind_skeleton_citizen(n: CityNPC, kind: Kind) -> void:
 	## Wires Skeleton3D, AnimationPlayer (manual LOD-throttled stepping), and toggleable Portland accessories.
-	var skel := n.rig.vis.find_child("Skeleton3D", true, false) as Skeleton3D
+	var skel := _find_skeleton(n.rig.vis)
 	n.skeleton = skel
 	n.mesh_hair_short = n.rig.vis.find_child("Hair_Short", true, false) as MeshInstance3D
 	n.mesh_hair_long = n.rig.vis.find_child("Hair_Long", true, false) as MeshInstance3D
 	n.mesh_beanie = n.rig.vis.find_child("Beanie", true, false) as MeshInstance3D
-	n.mesh_backpack = n.rig.vis.find_child("Backpack", true, false) as MeshInstance3D
-	n.mesh_smartphone = n.rig.vis.find_child("Smartphone", true, false) as MeshInstance3D
-	n.mesh_umbrella = n.rig.vis.find_child("Umbrella", true, false) as MeshInstance3D
-
-	if n.mesh_hair_short != null:
-		n.mesh_hair_short.visible = (hair_choice == 0)
-	if n.mesh_hair_long != null:
-		n.mesh_hair_long.visible = (hair_choice == 1)
-	if n.mesh_beanie != null:
-		n.mesh_beanie.visible = (hair_choice == 2)
+	n.mesh_backpack = _accessory(n, "Backpack")
+	n.mesh_smartphone = _accessory(n, "Smartphone")
+	n.mesh_umbrella = _accessory(n, "Umbrella")
+	n.mesh_glasses = _accessory(n, "Glasses")
+	n.mesh_beard = _accessory(n, "Beard")
+	n.mesh_coffee = _accessory(n, "CoffeeCup")
+	n.mesh_grocery = _accessory(n, "GroceryBag")
+	var feminine := FEMININE_NAMES.has(n.npc_name)
+	_pick_head_style(n, feminine or n.archetype == CITIZEN_COAT_MODEL)
+	if n.mesh_glasses != null:
+		n.mesh_glasses.visible = _style_rng.randf() < 0.27
+	if n.mesh_beard != null:
+		n.mesh_beard.visible = not feminine and n.archetype != CITIZEN_COAT_MODEL and _style_rng.randf() < 0.36
+	var pack := kind != Kind.JOGGER and _rng.randf() < 0.42
 	if n.mesh_backpack != null:
-		n.mesh_backpack.visible = (kind != Kind.JOGGER and _rng.randf() < 0.42)
+		n.mesh_backpack.visible = pack
 	if n.mesh_smartphone != null:
 		n.mesh_smartphone.visible = n.phone
-	n.has_umbrella = (kind != Kind.JOGGER and kind != Kind.DOG_WALKER and _rng.randf() < 0.58)
-	if n.mesh_umbrella != null:
-		n.mesh_umbrella.visible = false
+	n.has_umbrella = (kind != Kind.JOGGER and kind != Kind.DOG_WALKER and _rng.randf() < 0.65)
 
 	if skel != null:
 		skel.motion_scale = 1.0
 		for bi in range(skel.get_bone_count()):
 			n.bone_idx[skel.get_bone_name(bi)] = bi
+		if n.mesh_umbrella != null:
+			_umbrella_grip(n)                # reads the mesh back now rather than when it starts to rain
 		var ap := AnimationPlayer.new()
 		ap.name = "CitizenAnimPlayer"
 		skel.add_child(ap)
@@ -2133,11 +2422,15 @@ func spawn_skeleton_citizen_at(world_pos: Vector3, yaw_rad: float = 0.0, role_na
 	n.yaw = yaw_rad
 	n.home_yaw = yaw_rad
 	n.speed = 3.0 if k == Kind.JOGGER else 1.35
-	n.cur_speed = n.speed if role_name in ["walker", "walk_casual", "walk_phone", "jogger"] else 0.0
+	n.cur_speed = n.speed if role_name in ["walker", "walk_casual", "walk_phone", "walk_coffee", "walk_groceries", "walk_brisk", "walk_umbrella_rain", "jogger"] else 0.0
 	if role_name == "walk_phone":
 		n.social_role = SocialRole.WALK_PHONE
 		n.speed = 1.05
 		n.cur_speed = 1.05
+	elif role_name == "walk_coffee" or role_name == "walk_groceries" or role_name == "walk_brisk":
+		_set_street_life(n, {"walk_coffee": StreetLife.COFFEE, "walk_groceries": StreetLife.GROCERIES, "walk_brisk": StreetLife.BRISK}[role_name])
+	elif role_name == "walk_umbrella_rain":
+		n.has_umbrella = true
 	elif role_name == "window_shop":
 		n.social_role = SocialRole.WINDOW_SHOP
 		n.social_paused = true
@@ -2440,12 +2733,18 @@ func _refresh_weather_state() -> void:
 	elif engine9_ref != null and engine9_ref.weather_ctrl != null:
 		wx = engine9_ref.weather_ctrl
 	if wx != null:
+		var was := _is_raining
 		_is_raining = wx.weather == WeatherLightingController.Weather.RAIN or wx.rain_intensity > 0.15
+		_is_daytime = wx.time_of_day >= 5.5 and wx.time_of_day < 19.5
+		if _weather_known and _is_raining != was:
+			_weather_t = 0.0
+		_weather_known = true
 
 
 func _physics_process(delta: float) -> void:
 	_tick += 1
 	_time += delta
+	_weather_t += delta
 	_refresh_engine9_state()
 	if _tick % 24 == 1:
 		_refresh_weather_state()
@@ -2567,7 +2866,7 @@ func _physics_process(delta: float) -> void:
 		# and the early-out above short-circuits. Non-skeleton dummies keep the old half-rate pose at tier 1.
 		if is_skel:
 			if not n.skel_far_hidden:
-				_update_skeleton_animation(n, dt)
+				_update_skeleton_animation(n, dt, d2_eye if has_cam else INF)
 		elif tier == 0 or (tier == 1 and (near_e9 or ((i + _tick) & 1) == 0)):
 			_pose_person(n)
 		if d2_eye < WALL_GUARD_DIST * WALL_GUARD_DIST:
@@ -3792,10 +4091,12 @@ func _refresh_pet_senses(eye: Vector3, has_cam: bool) -> void:
 						_fire_points.append(c.call("get_fire_center"))
 	_player_pos = eye if has_cam else Vector3.INF
 	_player_speed = 0.0
+	_player_on_foot = false
 	if _player_ref != null and is_instance_valid(_player_ref) and _player_ref.is_inside_tree():
 		var vel: Variant = _player_ref.get("velocity")
 		var driving := _e9_valid and bool(engine9_ref.get("is_driven"))
 		if not driving:
+			_player_on_foot = true
 			_player_pos = _player_ref.global_position + Vector3.UP * 1.6
 			if vel is Vector3:
 				_player_speed = Vector2((vel as Vector3).x, (vel as Vector3).z).length()
@@ -4204,6 +4505,9 @@ func _exit_tree() -> void:
 	_impact_audio_pool.clear()
 	_mats.clear()
 	_scenes.clear()
+	_citizen_models.clear()
+	_umbrella_grips.clear()
+	_citizens_loaded = false
 	_bystander_phone_mesh = null
 	_bystander_phone_mat = null
 	_phone_mesh = null
@@ -5096,11 +5400,12 @@ func _pick_chat_dialogue(n: CityNPC, npos: Vector3, equipped_tool: String, conte
 	return pool[(n.npc_id + _line_counter) % pool.size()]
 
 
-# --- V15-B5 Portland Social AI, 11-Clip Skeleton3D Animation, Weather Umbrellas & Jolt Ragdolls -----------------
+# --- V15-B5 Portland Social AI, Skeleton3D Animation, Weather Umbrellas & Jolt Ragdolls -----------------
 
 func _assign_portland_social_roles() -> void:
 	## Assigns rich Portland sidewalk life: paired idle chatters (idle_chat_a + idle_chat_b),
-	## texting walkers (walk_phone), storefront window shoppers (window_shop), and TriMet bench sitters (sit_bench).
+	## texting walkers (walk_phone), storefront window shoppers (window_shop), TriMet bench sitters (sit_bench), and
+	## what everybody else is up to: coffee (~22% of walkers), groceries (~16%, more near the markets), or a brisk commute (~20%).
 	for b in bus_stops:
 		if not b.slots.is_empty() and b.slots[0] != null:
 			var sitter := b.slots[0]
@@ -5174,6 +5479,40 @@ func _assign_portland_social_roles() -> void:
 				n.social_yaw = atan2(-face_shop.x, -face_shop.y)
 				n.yaw = n.social_yaw
 				n.cur_speed = 0.0
+		# Roamers are 60% of the walkers & window shoppers 16%, hence the larger shares here.
+		if n.social_role == SocialRole.ROAM and _style_rng.randf() < 0.33:
+			_set_street_life(n, StreetLife.BRISK)
+		elif n.social_role != SocialRole.WALK_PHONE:
+			var groceries := 0.34 if _near_market(n) else 0.20
+			var h := _style_rng.randf()
+			if h < groceries:
+				_set_street_life(n, StreetLife.GROCERIES)
+			elif h < groceries + 0.39:
+				_set_street_life(n, StreetLife.COFFEE)
+
+
+func _near_market(n: CityNPC) -> bool:
+	if n.path == null:
+		return false
+	var z := n.path.pos_at(n.s).z
+	for band in MARKET_Z_BANDS:
+		if z >= band.x and z <= band.y:
+			return true
+	return false
+
+
+func _set_street_life(n: CityNPC, life: StreetLife) -> void:
+	n.street = life
+	match life:
+		StreetLife.BRISK:
+			n.speed = _style_rng.randf_range(1.6, 1.8)
+			n.step_len = 0.94
+		StreetLife.COFFEE:
+			n.speed = _style_rng.randf_range(1.15, 1.40)
+		StreetLife.GROCERIES:
+			n.speed = _style_rng.randf_range(1.05, 1.30)
+	if n.cur_speed > 0.0:
+		n.cur_speed = n.speed
 
 
 func _step_social_behavior(n: CityNPC, dt: float) -> void:
@@ -5211,6 +5550,20 @@ func _step_social_behavior(n: CityNPC, dt: float) -> void:
 			pass
 
 
+func _umbrella_wanted(n: CityNPC) -> bool:
+	## In the rain, for those who own one. Within three seconds or so, not everybody at once.
+	if not n.has_umbrella or n.mesh_umbrella == null or n.injured or n.dive_timer > 0.0:
+		return false
+	return _is_raining == (_weather_t >= float(n.npc_id % 16) * 0.2)
+
+
+func _checks_phone(n: CityNPC) -> bool:
+	## Now and then while standing about; those who have n.phone most of the time.
+	if n.mesh_smartphone == null or n.dog != null or n.code3_watch or _umbrella_wanted(n):
+		return false
+	return fposmod(_time + n.mood * 1.7, 19.0) < (13.0 if n.phone else 5.0)
+
+
 func _select_citizen_clip(n: CityNPC) -> String:
 	if n.dive_timer > 0.0:
 		return "dive_dodge"
@@ -5223,7 +5576,7 @@ func _select_citizen_clip(n: CityNPC) -> String:
 			BystanderAct.FILM_PHONE:
 				return "film_emergency"
 			BystanderAct.COUGH_RETREAT:
-				return "cover_ears_siren"
+				return _pick_clip("idle_smoke_cough", "cover_ears_siren")
 			BystanderAct.POINT_TALK:
 				return "idle_chat_a"
 			_:
@@ -5233,27 +5586,47 @@ func _select_citizen_clip(n: CityNPC) -> String:
 	if n.ride == Ride.WAIT:
 		if n.social_role == SocialRole.BENCH_SIT:
 			return "sit_bench"
-		return "walk_phone" if n.phone else "idle_chat_b"
+		# Not walk_phone as a fallback: its legs would march on the spot.
+		return _pick_clip("idle_phone_check", "window_shop") if _checks_phone(n) else "idle_chat_b"
 	if n.social_role == SocialRole.CHAT_DUO and n.social_paused:
 		return "idle_chat_a" if n.chat_is_speaker else "idle_chat_b"
 	if n.social_role == SocialRole.WINDOW_SHOP and n.social_paused:
-		return "window_shop"
+		return _pick_clip("idle_phone_check", "window_shop") if _checks_phone(n) else "window_shop"
 	if n.cur_speed < 0.08:
 		return "idle_chat_b"
 	if n.kind == Kind.JOGGER:
 		return "jog"
+	if _umbrella_wanted(n):
+		# Should the model carry it in the other hand than the clip, a plain walk with the arm laid over it looks right.
+		return _pick_clip("walk_umbrella_rain", "walk_casual") if _umbrella_grip(n)[0] == _umbrella_clip_side else "walk_casual"
 	if n.social_role == SocialRole.WALK_PHONE:
 		return "walk_phone"
+	match n.street:
+		StreetLife.COFFEE:
+			if n.mesh_coffee != null and _is_daytime:
+				return _pick_clip("walk_coffee", "walk_casual")
+		StreetLife.GROCERIES:
+			if n.mesh_grocery != null:
+				return _pick_clip("walk_groceries", "walk_casual")
+		StreetLife.BRISK:
+			return _pick_clip("walk_brisk", "walk_casual")
 	return "walk_casual"
 
 
 func play_npc_clip(n: CityNPC, clip_name: String, blend_sec: float = ANIM_BLEND_SEC) -> bool:
-	## Crossfades a Skeleton3D citizen smoothly into any of the 11 motion clips from npc_motion_clips.json.
+	## Crossfades a Skeleton3D citizen smoothly into any loaded clip of npc_motion_clips.json. One walk cycle takes over from
+	## another at the same point of the stride, so the feet do not shuffle.
 	if n == null or n.anim_player == null or not n.anim_player.has_animation(clip_name):
 		return false
 	if n.current_clip != clip_name or (clip_name == "dive_dodge" and not n.anim_player.is_playing()):
 		var use_blend := 0.0 if n.current_clip == "" else blend_sec
+		var stride := -1.0
+		if GAIT_CLIPS.has(clip_name) and GAIT_CLIPS.has(n.current_clip) and n.anim_player.is_playing():
+			stride = n.anim_player.current_animation_position / maxf(n.anim_player.current_animation_length, 0.05) * float(_clip_strides.get(n.current_clip, 1))
 		n.anim_player.play(clip_name, use_blend)
+		if stride >= 0.0:
+			var strides := int(_clip_strides.get(clip_name, 1))
+			n.anim_player.seek((fposmod(stride, 1.0) + float(n.npc_id % strides)) / float(strides) * n.anim_player.get_animation(clip_name).length)
 		if n.current_clip == "" and clip_name != "dive_dodge":
 			var anim := n.anim_player.get_animation(clip_name)
 			if anim != null and anim.length > 0.05:
@@ -5262,7 +5635,8 @@ func play_npc_clip(n: CityNPC, clip_name: String, blend_sec: float = ANIM_BLEND_
 	return true
 
 
-func _update_skeleton_animation(n: CityNPC, dt: float) -> void:
+func _update_skeleton_animation(n: CityNPC, dt: float, d2_eye: float = INF) -> void:
+	## d2_eye: squared camera distance. Glances & footing on slopes are worked out inside SKEL_LOD0_DIST only.
 	if n.skeleton == null or n.anim_player == null:
 		return
 	var target := _select_citizen_clip(n)
@@ -5270,62 +5644,258 @@ func _update_skeleton_animation(n: CityNPC, dt: float) -> void:
 
 	# Speed-match locomotion playback so feet plant cleanly on Portland sidewalks
 	var spd_scale := 1.0
-	if target == "walk_casual":
-		spd_scale = clampf(n.cur_speed / 1.35, 0.65, 1.45)
-	elif target == "walk_phone":
-		spd_scale = clampf(n.cur_speed / 1.05, 0.65, 1.35)
-	elif target == "jog":
-		spd_scale = clampf(n.cur_speed / 3.05, 0.72, 1.35)
-	elif target == "flee_sprint":
-		spd_scale = clampf(n.cur_speed / 4.6, 0.75, 1.35)
+	if CLIP_SPEEDS.has(target):
+		var ratio := n.cur_speed / float(_clip_speed.get(target, CLIP_SPEEDS[target]))
+		if target == "jog":
+			spd_scale = clampf(ratio, 0.72, 1.35)
+		elif target == "flee_sprint":
+			spd_scale = clampf(ratio, 0.75, 1.35)
+		else:
+			spd_scale = clampf(ratio, 0.65, 1.45)
 	n.anim_player.speed_scale = spd_scale
 	n.anim_player.advance(maxf(dt, 0.0))
 	n.pivot.position = Vector3.ZERO
 	n.pivot.rotation = Vector3.ZERO
 
-	# Toggle glowing Smartphone in Hand_R when texting or filming emergencies
+	var near := d2_eye <= SKEL_LOD0_DIST * SKEL_LOD0_DIST
+	_level_footing(n, target, dt, near)
+	_update_props(n, target, dt)
+	_update_head_look(n, target, dt, near)
+
+
+func _update_props(n: CityNPC, target: String, dt: float) -> void:
+	## Phone, umbrella, cup & shopping bag. The umbrella needs a hand, so it puts the other two away.
 	if n.mesh_smartphone != null:
-		n.mesh_smartphone.visible = (target == "walk_phone" or target == "film_emergency" or (n.phone and n.cur_speed < 0.08 and n.react_mode == 0))
-
-	# Auto-pop rain umbrellas when weather_ctrl is raining & hold left arm upright cleanly!
-	var show_umb := _is_raining and n.has_umbrella and not n.injured and n.dive_timer <= 0.0 \
-		and target != "cover_ears_siren" and target != "film_emergency" and target != "flee_sprint"
+		n.mesh_smartphone.visible = target == "walk_phone" or target == "film_emergency" or target == "idle_phone_check" \
+			or (target == "window_shop" and _checks_phone(n))
+	var umbrella := _umbrella_wanted(n) and not NO_UMBRELLA_CLIPS.has(target)
+	n.umbrella_raise = move_toward(n.umbrella_raise, 1.0 if umbrella else 0.0, 4.0 * dt)
 	if n.mesh_umbrella != null:
-		n.mesh_umbrella.visible = show_umb
-	if show_umb:
-		_apply_umbrella_pose(n)
+		n.mesh_umbrella.visible = n.umbrella_raise > 0.4 and not NO_UMBRELLA_CLIPS.has(target)
+	var lay_over := n.umbrella_raise > 0.0 and target != "walk_umbrella_rain" and not NO_UMBRELLA_CLIPS.has(target)
+	n.umbrella_hold = move_toward(n.umbrella_hold, n.umbrella_raise if lay_over else 0.0, 4.5 * dt)
+	if n.umbrella_hold > 0.0:
+		_apply_umbrella_pose(n, smoothstep(0.0, 1.0, n.umbrella_hold))
+	var hands_free := n.umbrella_raise < 0.4 and CARRY_CLIPS.has(target) and not (n.mesh_smartphone != null and n.mesh_smartphone.visible)
+	var cup := hands_free and n.mesh_coffee != null and n.street == StreetLife.COFFEE and _is_daytime
+	var bag := hands_free and n.mesh_grocery != null and n.street == StreetLife.GROCERIES
+	if n.mesh_coffee != null:
+		n.mesh_coffee.visible = cup
+	if n.mesh_grocery != null:
+		n.mesh_grocery.visible = bag
+	# Standing with a cup: the clip has to be told to keep it level.
+	var carry := "walk_coffee" if n.street == StreetLife.COFFEE else "walk_groceries"
+	n.carry_hold = move_toward(n.carry_hold, 1.0 if (cup or bag) and target != carry else 0.0, 4.5 * dt)
+	if n.carry_hold > 0.0:
+		var arm: Dictionary = _held_arms.get(carry, {})
+		for bone: String in arm:
+			if n.bone_idx.has(bone):
+				var i := int(n.bone_idx[bone])
+				n.skeleton.set_bone_pose_rotation(i, n.skeleton.get_bone_pose_rotation(i).slerp(arm[bone], n.carry_hold))
 
-	# Smooth Code-3 head watch overlay onto Head & Neck bones
+
+func _update_head_look(n: CityNPC, target: String, dt: float, near: bool) -> void:
+	## Head & neck over the clip: Engine 9 running Code 3 first, then whatever _choose_gaze() found.
+	if not near:
+		n.gaze_on = false
+	elif (_tick + n.npc_id) % 6 == 0:
+		_choose_gaze(n)
+	var yaw := 0.0
+	var pitch := 0.0
+	var rate := 4.5
 	if n.code3_watch and target != "cover_ears_siren" and target != "dive_dodge":
-		n.head_yaw_cur = move_toward(n.head_yaw_cur, n.code3_look_yaw, 5.5 * dt)
-		_apply_skeletal_head_look(n, n.head_yaw_cur)
-	elif absf(n.head_yaw_cur) > 0.005:
-		n.head_yaw_cur = move_toward(n.head_yaw_cur, 0.0, 4.5 * dt)
-		_apply_skeletal_head_look(n, n.head_yaw_cur)
+		yaw = n.code3_look_yaw
+		rate = 5.5
+	elif n.gaze_on and not GAZE_BUSY_CLIPS.has(target):
+		var rel := n.gaze_pos - (n.body.position + Vector3.UP * 1.6 * n.size)
+		yaw = clampf(wrapf(atan2(-rel.x, -rel.z) - n.yaw, -PI, PI), -GAZE_MAX_YAW, GAZE_MAX_YAW)
+		pitch = clampf(atan2(rel.y, maxf(Vector2(rel.x, rel.z).length(), 0.4)), -0.38, 0.42)
+		rate = minf(3.4, 0.25 + 6.0 * absf(yaw - n.head_yaw_cur))       # eases in
+	n.head_yaw_cur = move_toward(n.head_yaw_cur, yaw, rate * dt)
+	n.head_pitch_cur = move_toward(n.head_pitch_cur, pitch, 1.6 * dt)
+	if absf(n.head_yaw_cur) > 0.005 or absf(n.head_pitch_cur) > 0.005:
+		_apply_skeletal_head_look(n, n.head_yaw_cur, n.head_pitch_cur)
 
 
-func _apply_umbrella_pose(n: CityNPC) -> void:
-	## Raises left forearm cleanly to carry the umbrella shaft upright above the head in Portland rain.
-	if not n.bone_idx.has("UpperArm_L") or not n.bone_idx.has("Forearm_L") or not n.bone_idx.has("Hand_L"):
+func _choose_gaze(n: CityNPC) -> void:
+	## What is worth looking at from here. Nobody stares: most of it comes & goes with a rhythm of the person's own.
+	var p := n.body.position
+	var beat := fposmod(_time + n.mood * 2.3, 6.5)
+	n.gaze_on = true
+	if _e9_code3 and absf(_e9_speed) > 1.0 and _e9_pos.distance_squared_to(p) < GAZE_E9_DIST * GAZE_E9_DIST and _in_view(n, _e9_pos):
+		n.gaze_pos = _e9_pos + Vector3.UP * 1.9
 		return
-	var ua := int(n.bone_idx["UpperArm_L"])
-	var fa := int(n.bone_idx["Forearm_L"])
-	var ha := int(n.bone_idx["Hand_L"])
-	# Keep Hand_L upright (world vertical) while holding handle slightly ahead of left shoulder
-	n.skeleton.set_bone_pose_rotation(ua, Quaternion.from_euler(Vector3(0.42, 0.0, -0.06)))
-	n.skeleton.set_bone_pose_rotation(fa, Quaternion.from_euler(Vector3(0.68, 0.0, 0.04)))
-	n.skeleton.set_bone_pose_rotation(ha, Quaternion.from_euler(Vector3(-1.10, 0.0, 0.02)))
+	if n.react_mode == 1 and _player_on_foot and _in_view(n, _player_pos):
+		n.gaze_pos = _player_pos
+		return
+	if beat < 4.2 or n.react_mode >= 3:
+		var best := GAZE_FIRE_DIST * GAZE_FIRE_DIST
+		var found := false
+		for f in _fire_points:
+			var d2 := f.distance_squared_to(p)
+			if d2 < best and _in_view(n, f):
+				best = d2
+				found = true
+				n.gaze_pos = f + Vector3.UP
+		if not found and _emergency_active and _active_emergency_pos.is_finite() \
+				and _active_emergency_pos.distance_squared_to(p) < best and _in_view(n, _active_emergency_pos):
+			found = true
+			n.gaze_pos = _active_emergency_pos + Vector3.UP * 1.4
+		if found:
+			return
+	if n.social_role == SocialRole.CHAT_DUO and n.chat_partner != null and beat < 5.2:
+		n.gaze_pos = n.chat_partner.body.position + Vector3.UP * 1.6 * n.chat_partner.size
+		if _in_view(n, n.gaze_pos):
+			return
+	if _player_on_foot and beat < 2.6 and _player_pos.distance_squared_to(p + Vector3.UP * 1.6) < GAZE_PLAYER_DIST * GAZE_PLAYER_DIST and _in_view(n, _player_pos):
+		n.gaze_pos = _player_pos
+		return
+	n.gaze_on = false
 
 
-func _apply_skeletal_head_look(n: CityNPC, yaw_rad: float) -> void:
-	if n.bone_idx.has("Neck"):
-		var ni := int(n.bone_idx["Neck"])
-		var base_n := n.skeleton.get_bone_pose_rotation(ni)
-		n.skeleton.set_bone_pose_rotation(ni, (Quaternion(Vector3.UP, yaw_rad * 0.40) * base_n).normalized())
-	if n.bone_idx.has("Head"):
-		var hi := int(n.bone_idx["Head"])
-		var base_h := n.skeleton.get_bone_pose_rotation(hi)
-		n.skeleton.set_bone_pose_rotation(hi, (Quaternion(Vector3.UP, yaw_rad * 0.60) * base_h).normalized())
+func _in_view(n: CityNPC, at: Vector3) -> bool:
+	var rel := at - n.body.position
+	return absf(wrapf(atan2(-rel.x, -rel.z) - n.yaw, -PI, PI)) < GAZE_BEHIND
+
+
+func _level_footing(n: CityNPC, target: String, dt: float, near: bool) -> void:
+	## On a slope the clip, made for flat ground, leaves the downhill foot in the air and the uphill one in the pavement. So the
+	## hips come down toward the lower foot, and both legs bend to fit. Nothing to do on the flat.
+	if not near or target == "sit_bench" or target == "dive_dodge" or not (n.ride == Ride.NONE or n.ride == Ride.STROLL or n.ride == Ride.WAIT):
+		n.grade_goal = 0.0
+		n.crest_goal = 0.0
+	elif (_tick + n.npc_id) % 3 == 0:
+		_probe_slope(n)
+	var k := 1.0 - exp(-7.0 * dt)
+	n.grade = lerpf(n.grade, n.grade_goal, k)
+	n.crest = lerpf(n.crest, n.crest_goal, k)
+	if absf(n.grade) < 0.004 and absf(n.crest) < 0.003:
+		return
+	n.pivot.position.y = n.crest
+	if absf(n.grade) < 0.004 or not near:
+		return
+	var skel := n.skeleton
+	var legs: Array[Vector3] = []      # hip angle, knee angle, distance of the foot ahead of the hip
+	var thighs: Array[int] = []
+	var farthest := 0.0
+	for side: String in ["_L", "_R"]:
+		if not (n.bone_idx.has("Thigh" + side) and n.bone_idx.has("Shin" + side) and n.bone_idx.has("Foot" + side)):
+			return
+		var ti := int(n.bone_idx["Thigh" + side])
+		var qt := skel.get_bone_pose_rotation(ti)
+		var qs := skel.get_bone_pose_rotation(int(n.bone_idx["Shin" + side]))
+		var hip := wrapf(2.0 * atan2(qt.x, qt.w), -PI, PI)
+		var knee := wrapf(2.0 * atan2(qs.x, qs.w), -PI, PI)
+		var ahead := LEG_THIGH * sin(hip) + LEG_SHIN * sin(hip + knee)
+		legs.append(Vector3(hip, knee, ahead))
+		thighs.append(ti)
+		farthest = maxf(farthest, absf(ahead))
+	n.foot_reach = maxf(farthest, n.foot_reach * exp(-1.2 * dt))
+	var drop := 0.6 * absf(n.grade) * n.foot_reach      # the trailing heel lifts anyway; all of it would look crouched
+	n.pivot.position.y -= drop * n.size
+	for i in range(2):
+		var leg := legs[i]
+		var side := "_L" if i == 0 else "_R"
+		var down := LEG_THIGH * cos(leg.x) + LEG_SHIN * cos(leg.x + leg.y) - clampf(n.grade * leg.z + drop, 0.0, 0.14)
+		var span := clampf(Vector2(leg.z, down).length(), 0.25, LEG_THIGH + LEG_SHIN - 0.00001)
+		var knee := -acos(clampf((span * span - LEG_THIGH * LEG_THIGH - LEG_SHIN * LEG_SHIN) / (2.0 * LEG_THIGH * LEG_SHIN), -1.0, 1.0))
+		var hip := atan2(leg.z, down) + atan2(LEG_SHIN * sin(-knee), LEG_THIGH + LEG_SHIN * cos(knee))
+		var si := int(n.bone_idx["Shin" + side])
+		var fi := int(n.bone_idx["Foot" + side])
+		skel.set_bone_pose_rotation(thighs[i], Quaternion(Vector3.RIGHT, hip - leg.x) * skel.get_bone_pose_rotation(thighs[i]))
+		skel.set_bone_pose_rotation(si, Quaternion(Vector3.RIGHT, knee - leg.y) * skel.get_bone_pose_rotation(si))
+		# The sole lies along the slope.
+		skel.set_bone_pose_rotation(fi, Quaternion(Vector3.RIGHT, atan(n.grade) - (hip - leg.x) - (knee - leg.y)) * skel.get_bone_pose_rotation(fi))
+
+
+func _probe_slope(n: CityNPC) -> void:
+	## Ground a short step ahead & behind, from the baked sidewalk line (the pavement people see), else from the terrain.
+	var reach := FOOT_PROBE * n.size
+	var facing := Vector2(-sin(n.yaw), -cos(n.yaw))
+	var here := 0.0
+	var fore := 0.0
+	var aft := 0.0
+	if n.path != null:
+		var step := facing.dot(n.path.dir_at(n.s)) * reach
+		here = n.path.pos_at(n.s).y
+		fore = n.path.pos_at(clampf(n.s + step, 0.0, n.path.length)).y
+		aft = n.path.pos_at(clampf(n.s - step, 0.0, n.path.length)).y
+	elif world_data != null:
+		var p := Vector2(n.body.position.x, n.body.position.z)
+		here = world_data.sample_height(p.x, p.y)
+		fore = world_data.sample_height(p.x + facing.x * reach, p.y + facing.y * reach)
+		aft = world_data.sample_height(p.x - facing.x * reach, p.y - facing.y * reach)
+	n.grade_goal = clampf((fore - aft) / (2.0 * reach), -0.28, 0.28)
+	n.crest_goal = clampf((fore + aft) * 0.5 - here, -0.05, 0.05)
+
+
+func _umbrella_grip(n: CityNPC) -> Array:
+	## [side of the hand the umbrella is skinned to, direction of its pole in that hand's space], read off the mesh once per
+	## archetype.
+	if _umbrella_grips.has(n.archetype):
+		return _umbrella_grips[n.archetype]
+	var grip := ["_L", Vector3.UP]
+	var mi := n.mesh_umbrella
+	if mi != null and mi.mesh != null and mi.skin != null and n.skeleton != null:
+		var box := AABB()
+		var bone := ""
+		for si in range(mi.mesh.get_surface_count()):
+			var arrays := mi.mesh.surface_get_arrays(si)
+			if arrays.size() < Mesh.ARRAY_MAX or not (arrays[Mesh.ARRAY_VERTEX] is PackedVector3Array \
+					and arrays[Mesh.ARRAY_BONES] is PackedInt32Array and arrays[Mesh.ARRAY_WEIGHTS] is PackedFloat32Array):
+				continue
+			var verts: PackedVector3Array = arrays[Mesh.ARRAY_VERTEX]
+			var binds: PackedInt32Array = arrays[Mesh.ARRAY_BONES]
+			var weights: PackedFloat32Array = arrays[Mesh.ARRAY_WEIGHTS]
+			if verts.is_empty() or binds.is_empty() or weights.size() != binds.size():
+				continue
+			if bone == "":
+				box = AABB(verts[0], Vector3.ZERO)
+				var top := 0
+				for k in range(1, binds.size() / verts.size()):
+					if weights[k] > weights[top]:
+						top = k
+				bone = String(mi.skin.get_bind_name(binds[top]))
+				if bone == "" and mi.skin.get_bind_bone(binds[top]) >= 0:
+					bone = n.skeleton.get_bone_name(mi.skin.get_bind_bone(binds[top]))
+			for v in verts:
+				box = box.expand(v)
+		if n.bone_idx.has(bone):
+			# The canopy is the far end, so the middle of the umbrella lies along the pole; it may be off-centre, to cover the
+			# head, hence the nearest axis. Bones rest unrotated.
+			var pole := box.get_center() - n.skeleton.get_bone_global_rest(int(n.bone_idx[bone])).origin
+			if pole.length() > 0.05:
+				var axis := Vector3.ZERO
+				axis[pole.abs().max_axis_index()] = signf(pole[pole.abs().max_axis_index()])
+				grip = ["_R" if bone.ends_with("_R") else "_L", axis]
+	_umbrella_grips[n.archetype] = grip
+	return grip
+
+
+func _apply_umbrella_pose(n: CityNPC, weight: float = 1.0) -> void:
+	## Raises the forearm that carries the umbrella and turns the hand so that the pole stands upright overhead.
+	var grip := _umbrella_grip(n)
+	var side: String = grip[0]
+	var pole: Vector3 = grip[1]
+	if not n.bone_idx.has("UpperArm" + side) or not n.bone_idx.has("Forearm" + side) or not n.bone_idx.has("Hand" + side):
+		return
+	var out := 1.0 if side == "_R" else -1.0
+	var upper := _e(0.42, 0.0, out * 0.06)
+	var fore := _e(0.68, 0.0, -out * 0.04)
+	var pose := {"UpperArm" + side: upper, "Forearm" + side: fore, "Hand" + side: (upper * fore).inverse() * Quaternion(pole, Vector3.UP)}
+	for bone: String in pose:
+		var i := int(n.bone_idx[bone])
+		n.skeleton.set_bone_pose_rotation(i, n.skeleton.get_bone_pose_rotation(i).slerp(pose[bone], weight))
+
+
+func _apply_skeletal_head_look(n: CityNPC, yaw_rad: float, pitch_rad: float = 0.0) -> void:
+	## Laid over the clip, which rewrites both bones on every advance. +yaw = left, +pitch = up.
+	for row: Array in [["Neck", 0.40], ["Head", 0.60]]:
+		if n.bone_idx.has(row[0]):
+			var i := int(n.bone_idx[row[0]])
+			var share: float = row[1]
+			var turn := Quaternion(Vector3.UP, yaw_rad * share) * Quaternion(Vector3.RIGHT, pitch_rad * share)
+			n.skeleton.set_bone_pose_rotation(i, (turn * n.skeleton.get_bone_pose_rotation(i)).normalized())
 
 
 # --- V15-B5 Proactive Last-Second Dive-Dodge (Fast Vehicle <= 11 m) ---------------------------------------------
@@ -6145,7 +6715,7 @@ func trigger_bus_crash_casualties(impact_pos: Vector3, impact_dir: Vector3, delt
 	_build_trauma_resources()
 	if _bubble_pool.is_empty():
 		_build_bubble_pool()
-	if not (_scenes.has(SKELETON_PED_MODEL) or _scenes.has(PED_MODEL)):
+	if _citizen_models.is_empty() and not _scenes.has(PED_MODEL):
 		return {}
 	if bus_body != null:
 		for old in _incidents:
@@ -6553,9 +7123,16 @@ func _assign_trauma(n: CityNPC, triage: String, delta_v: float, mass: float, mec
 	if n.anim_player != null:
 		n.anim_player.stop()
 		n.current_clip = ""
-	for extra: MeshInstance3D in [n.mesh_umbrella, n.mesh_smartphone, n.bystander_phone]:
+	for extra: MeshInstance3D in [n.mesh_umbrella, n.mesh_smartphone, n.mesh_coffee, n.mesh_grocery, n.bystander_phone]:
 		if extra != null and is_instance_valid(extra):
 			extra.visible = false
+	n.umbrella_raise = 0.0
+	n.umbrella_hold = 0.0
+	n.carry_hold = 0.0
+	n.gaze_on = false
+	n.head_yaw_cur = 0.0
+	n.head_pitch_cur = 0.0
+	n.pivot.position = Vector3.ZERO
 	if t.wound != "" and n.skeleton != null:
 		_wrap(n, t.wound, _stain_mat, 1.0, 0.16, 0.0)
 	return t
@@ -7083,6 +7660,18 @@ func _down_pose(n: CityNPC) -> Dictionary:
 			p["Forearm_R"] = _e(0.30, 0.0, 0.0)
 		_:      # SEATED on the ground or curb: the bad leg out straight, the good knee up
 			var rock := sin(time * (1.1 if t.calm else 2.1)) * (0.02 if t.calm else 0.06)
+			var clip := _pick_clip("injured_triage", "sit_bench")
+			p = _clip_pose(clip, time)
+			if clip == "injured_triage" and not p.is_empty():
+				if a == "_R":
+					p = _mirrored(p)         # the clip has the left side hurt
+				# _resting_height() puts it on the ground. Until they are treated, the hands hold what hurts.
+				if not t.treated:
+					_guard_arms(t, p, a, b, hurt, rock)
+				_bend_fractures(t, p)
+				return p
+			# There is no bench here: of sit_bench only the hands & shoulders are left, the rest sits on the ground.
+			p["Foot" + a] = Quaternion.IDENTITY
 			p["Pelvis"] = _e(0.10, 0.0, 0.0)
 			p["Spine"] = _e(-0.22 + rock, 0.0, 0.0)
 			p["Chest"] = _e(-0.14 + 0.03 * breath, 0.0, 0.0)
@@ -7096,6 +7685,20 @@ func _down_pose(n: CityNPC) -> Dictionary:
 			_guard_arms(t, p, a, b, hurt, rock)
 	_bend_fractures(t, p)
 	return p
+
+
+func _mirrored(pose: Dictionary) -> Dictionary:
+	## Left & right swapped.
+	var m := {}
+	for bone: String in pose:
+		var q: Quaternion = pose[bone]
+		var other := bone
+		if bone.ends_with("_L"):
+			other = bone.trim_suffix("_L") + "_R"
+		elif bone.ends_with("_R"):
+			other = bone.trim_suffix("_R") + "_L"
+		m[other] = Quaternion(q.x, -q.y, -q.z, q.w)
+	return m
 
 
 func _guard_arms(t: TraumaState, p: Dictionary, a: String, b: String, hurt: float, rock: float) -> void:

@@ -20,6 +20,12 @@ const CULL_DISTANCE: float = 52.0
 const FADE_START: float = 42.0
 const DECOR_CULL_DISTANCE: float = 38.0
 const DECOR_FADE_START: float = 30.0
+const EXTERIOR_STEP_CULL_DISTANCE: float = 85.0
+const EXTERIOR_STEP_FADE_START: float = 72.0
+const EXTERIOR_STEP_MIN_ELEV: float = 0.12
+const EXTERIOR_STEP_MAX_RISER: float = 0.18
+const EXTERIOR_STEP_TREAD: float = 0.34
+const EXTERIOR_STOOP_DEPTH: float = 0.36
 const CULL_HYSTERESIS: float = 4.0
 const REFRESH_INTERVAL: float = 0.25
 const RENDER_LAYER: int = 8            # visible to player/cab/chase cameras, skipped by the mirrors
@@ -95,7 +101,7 @@ const NIGHTSTAND_TOP: float = 0.5525
 const BEDSIDE_OFFSET := Vector2(-0.09, -0.05)
 const BEDSIDE_SHADE_SCALE: float = 0.62
 
-const STRUCTURE_PARTS: Array[String] = ["DrywallWalls", "WoodTrim", "StairSteps"]
+const STRUCTURE_PARTS: Array[String] = ["DrywallWalls", "WoodTrim", "StairSteps", "ExteriorSteps"]
 
 const TINTS: Dictionary = {
 	"Sofas": [Color(0.40, 0.45, 0.50), Color(0.56, 0.50, 0.42), Color(0.30, 0.40, 0.36), Color(0.50, 0.32, 0.24), Color(0.62, 0.60, 0.56)],
@@ -162,15 +168,19 @@ class Interior:
 	var size: Vector2 = Vector2.ZERO                  # OBB lu x lv
 	var floor_ys: PackedFloat32Array = PackedFloat32Array()
 	var has_partitions: bool = false
+	var exterior_steps_count: int = 0                 # Wave P1-C: visible exterior architectural entry steps
 
 
 var interiors: Array[Interior] = []
 var stats: Dictionary = {}
 
+var _wd: WorldData = null
 var _wx: WeatherLightingController = null
+var _collision_streamer: Node = null
 var _mmis: Dictionary = {}                 # archetype -> MultiMeshInstance3D
 var _active: Dictionary = {}               # index -> true (buildings within CULL_DISTANCE = 52 m)
 var _decor_active: Dictionary = {}         # index -> true (buildings within DECOR_CULL_DISTANCE = 38 m)
+var _exterior_active: Dictionary = {}      # index -> true (buildings within EXTERIOR_STEP_CULL_DISTANCE = 85 m)
 var _shade_mat: StandardMaterial3D = null
 var _tv_mat: ShaderMaterial = null
 var _glb_kit: Dictionary = {}              # archetype String -> Mesh (sculpted V16 PBR kit)
@@ -186,9 +196,14 @@ var _last_night: float = -1.0
 
 func setup(wd: WorldData, wx: WeatherLightingController, instances_dict: Dictionary) -> void:
 	name = "DetailedBuildingInteriors"
+	_wd = wd
 	_wx = wx
+	_collision_streamer = _find_collision_streamer()
 	interiors.clear()
 	_stairwell_cuts.clear()
+	_active.clear()
+	_decor_active.clear()
+	_exterior_active.clear()
 	var plan := _load_plan()
 	var templates: Dictionary = plan.get("templates", {})
 
@@ -251,7 +266,7 @@ func setup(wd: WorldData, wx: WeatherLightingController, instances_dict: Diction
 		var bid := String(rec.get("id", ""))
 		if V16_HERO_SKIP_BIDS.has(bid) and ResourceLoader.exists(String(V16_HERO_SKIP_BIDS[bid])):
 			continue
-		_add_interior(rec, templates)
+		_add_interior(rec, templates, w)
 	for s in plan.get("shells", []):
 		if typeof(s) == TYPE_DICTIONARY:
 			_add_interior(s, templates)
@@ -278,9 +293,20 @@ func setup(wd: WorldData, wx: WeatherLightingController, instances_dict: Diction
 	var origin := Vector3(0.0, wd.st9_z0 if wd != null else 48.6, 0.0)
 	_refresh(_camera_position(origin))
 	_update_night(true)
-	print("  DetailedBuildingInteriors: %d buildings, %d rooms, %d stairs (%d mesh stairwells cut), %d furniture pieces, %d wall panels in %d MultiMeshes (%d V16 GLB archetypes)" % [
-		stats["buildings"], stats["rooms"], stats["stairs"], stats["stairwells_cut"], stats["furniture"], stats["wall_panels"], _mmis.size(), _glb_kit.size()
+	print("  DetailedBuildingInteriors: %d buildings, %d rooms, %d stairs (%d mesh stairwells cut, %d landing colliders), %d elevated walk-in exterior staircases (%d steps), %d furniture pieces, %d wall panels in %d MultiMeshes (%d V16 GLB archetypes)" % [
+		stats["buildings"], stats["rooms"], stats["stairs"], stats["stairwells_cut"], stats["stair_landing_colliders"],
+		stats["exterior_entry_stairs"], stats["exterior_entry_steps"], stats["furniture"], stats["wall_panels"], _mmis.size(), _glb_kit.size()
 	])
+
+
+func _find_collision_streamer() -> Node:
+	var p := get_parent()
+	if p == null:
+		return null
+	for c in p.get_children():
+		if c.has_method("get_walkin_entry_spec"):
+			return c
+	return null
 
 
 func _load_plan() -> Dictionary:
@@ -382,7 +408,7 @@ func _real_doors_for_record(rec: Dictionary, lu: float, lv: float) -> Array[Vect
 	return out
 
 
-func _add_interior(rec: Dictionary, templates: Dictionary) -> void:
+func _add_interior(rec: Dictionary, templates: Dictionary, walkin_raw: Array = []) -> void:
 	var lu := float(rec.get("lu", 0.0))
 	var lv := float(rec.get("lv", 0.0))
 	if lu < 2.0 or lv < 2.0:
@@ -466,7 +492,7 @@ func _add_interior(rec: Dictionary, templates: Dictionary) -> void:
 			var landing_clear: Rect2 = prev_stair["top_landing"]
 			c.blocked.append(incoming_well.grow(0.10))
 			c.blocked.append(landing_clear)
-			c.stair_corridors.append(incoming_well.grow(-0.02))
+			c.stair_corridors.append(incoming_well.grow(0.06))
 			c.stair_corridors.append(landing_clear)
 			_build_upper_floor(c, walk, incoming_well, prev_stair, fl.get("walls", []))
 
@@ -483,7 +509,7 @@ func _add_interior(rec: Dictionary, templates: Dictionary) -> void:
 				var bot_l: Rect2 = next_stair["bot_landing"]
 				c.blocked.append(sw.grow(0.08))
 				c.blocked.append(bot_l)
-				c.stair_corridors.append(sw.grow(-0.02))
+				c.stair_corridors.append(sw.grow(0.06))
 				c.stair_corridors.append(bot_l)
 				it.stairs_info.append(next_stair)
 
@@ -500,6 +526,11 @@ func _add_interior(rec: Dictionary, templates: Dictionary) -> void:
 			_build_clean_empty_upper_plan(c, height, level)
 
 		prev_stair = next_stair
+
+	# Wave P1-C: Visible matching architectural exterior entry steps for every elevated walk-in building
+	# (interior floor > 0.12m above exterior sidewalk/DEM, matched 1:1 to CollisionStreamer's threshold ramp!)
+	if not walkin_raw.is_empty() and not it.floor_ys.is_empty():
+		_build_exterior_entry_steps(it, walkin_raw, rec)
 
 	it.has_partitions = it.buffers.has("DrywallWalls")
 	interiors.append(it)
@@ -672,7 +703,7 @@ func _build_stairs(c: Ctx, st: Dictionary, rise: float, level: int, foyers: Arra
 	var max_z_bot := minf(c.walk.end.y - 0.62, hall.end.y + 0.65)
 	var want_run := maxf(MIN_STAIR_RUN, rise * 1.18)
 	var run_len := clampf(want_run, MIN_STAIR_RUN, maxf(MIN_STAIR_RUN, max_z_bot - min_z_top))
-	var z_bot := hall.end.y - STAIR_FOOT_GAP
+	var z_bot := minf(hall.end.y - STAIR_FOOT_GAP, max_z_bot)
 	if z_bot - run_len < min_z_top:
 		z_bot = minf(max_z_bot, min_z_top + run_len)
 	var z_top := z_bot - run_len
@@ -787,29 +818,52 @@ func _emit_stair_flight_z(c: Ctx, x0: float, x1: float, z_top: float, z_bot: flo
 		var pz := z_bot - (float(i) + 0.5) * tread
 		var py := rise * float(i + 1) / float(steps)
 		_emit_box(c, "WoodTrim", Rect2(rail_x, pz - 0.02, 0.04, 0.04), py, py + 0.88, white)
-	# Sloped smooth invisible Layer-1 ramp overlay meeting Floor 2 cleanly as a true convex crest
-	var y_bot := c.floor_y - 0.02
-	var y_top := c.floor_y + rise + 0.05
+	# Continuous snag-free Layer-1 sloped ramp + top & bottom landing slab colliders!
+	# Top crest overlaps 3cm past well_cut (z_top - 0.05) onto the flush top landing slab -> ZERO gap or lip!
+	var upper_y := c.floor_y + rise + FLOOR_LIFT
+	var y_bot := c.floor_y - 0.015
+	var y_top := upper_y + 0.012
 	var eff_rise := y_top - y_bot
-	var z_crest := z_top - 0.05
-	var eff_run := z_bot - z_crest
+	var z_crest := z_top - 0.08
+	var z_foot_col := z_bot + 0.04
+	var eff_run := z_foot_col - z_crest
 	var angle := atan2(eff_rise, eff_run)
 	var ramp_len := Vector2(eff_rise, eff_run).length()
-	var mid := Vector3(0.5 * (x0 + x1), 0.5 * (y_bot + y_top), 0.5 * (z_crest + z_bot))
+	var ramp_thick := 0.18
+	var mid := Vector3(0.5 * (x0 + x1), 0.5 * (y_bot + y_top), 0.5 * (z_crest + z_foot_col))
 	var ramp_basis := Basis(Vector3.RIGHT, angle)
-	var local := Transform3D(ramp_basis, mid - ramp_basis.y * 0.08 + ramp_basis.z * 0.06)
-	c.interior.solids.append({"xf": c.interior.frame * local, "size": Vector3(width, 0.16, ramp_len + 0.12), "layer": 1})
+	var local := Transform3D(ramp_basis, mid - ramp_basis.y * (ramp_thick * 0.5))
+	c.interior.solids.append({"xf": c.interior.frame * local, "size": Vector3(width + 0.04, ramp_thick, ramp_len + 0.04), "layer": 1})
+
+	# Flush Layer-1 top landing slab bridging cleanly from ramp crest across upper-floor stairwell cutout
+	var lx0 := maxf(c.walk.position.x, x0 - 0.05)
+	var lx1 := minf(c.walk.end.x, x1 + 0.05)
+	var top_l_z0 := maxf(c.walk.position.y, z_top - 0.90)
+	var top_l_z1 := z_top - 0.04
+	if lx1 - lx0 > 0.20 and top_l_z1 - top_l_z0 > 0.12:
+		var top_slab_r := Rect2(lx0, top_l_z0, lx1 - lx0, top_l_z1 - top_l_z0)
+		var top_mid := top_slab_r.get_center()
+		var top_local := Transform3D(Basis.IDENTITY, Vector3(top_mid.x, upper_y - 0.09, top_mid.y))
+		c.interior.solids.append({"xf": c.interior.frame * top_local, "size": Vector3(top_slab_r.size.x, 0.18, top_slab_r.size.y), "layer": 1})
+
+	# Flush Layer-1 bottom landing slab eliminating any seam dip at the stair foot
+	var bot_l_z0 := z_bot - 0.06
+	var bot_l_z1 := minf(c.walk.end.y, z_bot + 0.80)
+	if lx1 - lx0 > 0.20 and bot_l_z1 - bot_l_z0 > 0.12:
+		var bot_slab_r := Rect2(lx0, bot_l_z0, lx1 - lx0, bot_l_z1 - bot_l_z0)
+		_add_solid(c, bot_slab_r, -0.16, 0.0, 1)
+
 	var well := Rect2(x0, z_top, width, run_len)
 	return {
 		"level": level,
 		"axis": "Z",
 		"well": well,
-		"top_landing": Rect2(x0 + 0.06, z_top - 0.95, maxf(0.4, width - 0.12), 0.97),
-		"bot_landing": Rect2(x0 + 0.06, z_bot - 0.02, maxf(0.4, width - 0.12), 0.95),
+		"top_landing": Rect2(x0 - 0.04, z_top - 1.05, width + 0.08, 1.08),
+		"bot_landing": Rect2(x0 - 0.04, z_bot - 0.03, width + 0.08, 1.05),
 		"bot_local": Vector3(0.5 * (x0 + x1), c.floor_y, minf(c.walk.end.y - 0.42, z_bot + 0.50)),
-		"top_local": Vector3(0.5 * (x0 + x1), c.floor_y + rise, maxf(c.walk.position.y + 0.42, z_top - 0.48)),
+		"top_local": Vector3(0.5 * (x0 + x1), upper_y, maxf(c.walk.position.y + 0.42, z_top - 0.48)),
 		"floor_y": c.floor_y,
-		"upper_y": c.floor_y + rise,
+		"upper_y": upper_y,
 		"width": width,
 		"run_len": run_len,
 		"step_h": step_h,
@@ -835,33 +889,204 @@ func _emit_stair_flight_x(c: Ctx, x_top: float, x_bot: float, z0: float, z1: flo
 		var px := x_bot - (float(i) + 0.5) * tread
 		var py := rise * float(i + 1) / float(steps)
 		_emit_box(c, "WoodTrim", Rect2(px - 0.02, rail_z, 0.04, 0.04), py, py + 0.88, white)
-	# Smooth invisible Layer-1 ramp overlay ascending along -X meeting Floor 2 cleanly as a true convex crest
-	var y_bot := c.floor_y - 0.02
-	var y_top := c.floor_y + rise + 0.05
+	# Continuous snag-free Layer-1 sloped ramp + top & bottom landing slab colliders ascending along -X!
+	var upper_y := c.floor_y + rise + FLOOR_LIFT
+	var y_bot := c.floor_y - 0.015
+	var y_top := upper_y + 0.012
 	var eff_rise := y_top - y_bot
-	var x_crest := x_top - 0.05
-	var eff_run := x_bot - x_crest
+	var x_crest := x_top - 0.08
+	var x_foot_col := x_bot + 0.04
+	var eff_run := x_foot_col - x_crest
 	var angle := atan2(eff_rise, eff_run)
 	var ramp_len := Vector2(eff_rise, eff_run).length()
-	var mid := Vector3(0.5 * (x_crest + x_bot), 0.5 * (y_bot + y_top), 0.5 * (z0 + z1))
+	var ramp_thick := 0.18
+	var mid := Vector3(0.5 * (x_crest + x_foot_col), 0.5 * (y_bot + y_top), 0.5 * (z0 + z1))
 	var ramp_basis := Basis(Vector3.BACK, -angle)
-	var local := Transform3D(ramp_basis, mid - ramp_basis.y * 0.08 + ramp_basis.x * 0.06)
-	c.interior.solids.append({"xf": c.interior.frame * local, "size": Vector3(ramp_len + 0.12, 0.16, width), "layer": 1})
+	var local := Transform3D(ramp_basis, mid - ramp_basis.y * (ramp_thick * 0.5))
+	c.interior.solids.append({"xf": c.interior.frame * local, "size": Vector3(ramp_len + 0.04, ramp_thick, width + 0.04), "layer": 1})
+
+	# Flush Layer-1 top landing slab bridging cleanly across upper-floor stairwell cutout
+	var lz0 := maxf(c.walk.position.y, z0 - 0.05)
+	var lz1 := minf(c.walk.end.y, z1 + 0.05)
+	var top_l_x0 := maxf(c.walk.position.x, x_top - 0.90)
+	var top_l_x1 := x_top - 0.04
+	if lz1 - lz0 > 0.20 and top_l_x1 - top_l_x0 > 0.12:
+		var top_slab_r := Rect2(top_l_x0, lz0, top_l_x1 - top_l_x0, lz1 - lz0)
+		var top_mid := top_slab_r.get_center()
+		var top_local := Transform3D(Basis.IDENTITY, Vector3(top_mid.x, upper_y - 0.09, top_mid.y))
+		c.interior.solids.append({"xf": c.interior.frame * top_local, "size": Vector3(top_slab_r.size.x, 0.18, top_slab_r.size.y), "layer": 1})
+
+	# Flush Layer-1 bottom landing slab eliminating any seam dip at the stair foot
+	var bot_l_x0 := x_bot - 0.06
+	var bot_l_x1 := minf(c.walk.end.x, x_bot + 0.80)
+	if lz1 - lz0 > 0.20 and bot_l_x1 - bot_l_x0 > 0.12:
+		var bot_slab_r := Rect2(bot_l_x0, lz0, bot_l_x1 - bot_l_x0, lz1 - lz0)
+		_add_solid(c, bot_slab_r, -0.16, 0.0, 1)
+
 	var well := Rect2(x_top, z0, run_len, width)
 	return {
 		"level": level,
 		"axis": "X",
 		"well": well,
-		"top_landing": Rect2(x_top - 0.95, z0 + 0.06, 0.97, maxf(0.4, width - 0.12)),
-		"bot_landing": Rect2(x_bot - 0.02, z0 + 0.06, 0.95, maxf(0.4, width - 0.12)),
+		"top_landing": Rect2(x_top - 1.05, z0 - 0.04, 1.08, width + 0.08),
+		"bot_landing": Rect2(x_bot - 0.03, z0 - 0.04, 1.05, width + 0.08),
 		"bot_local": Vector3(minf(c.walk.end.x - 0.42, x_bot + 0.50), c.floor_y, 0.5 * (z0 + z1)),
-		"top_local": Vector3(maxf(c.walk.position.x + 0.42, x_top - 0.48), c.floor_y + rise, 0.5 * (z0 + z1)),
+		"top_local": Vector3(maxf(c.walk.position.x + 0.42, x_top - 0.48), upper_y, 0.5 * (z0 + z1)),
 		"floor_y": c.floor_y,
-		"upper_y": c.floor_y + rise,
+		"upper_y": upper_y,
 		"width": width,
 		"run_len": run_len,
 		"step_h": step_h,
 		"exit_edge": "W",
+	}
+
+
+## Wave P1-C: Builds visible architectural exterior entry steps (top stoop, concrete/timber risers +
+## treads, and solid cheek stringers reaching all the way down to local DEM) for every walk-in building
+## whose interior floor sits > 0.12 m above exterior sidewalk/DEM, matched 1:1 to CollisionStreamer's
+## Layer-1 threshold ramp so there are zero "invisible ramps into floating doors"!
+func _build_exterior_entry_steps(it: Interior, w: Array, rec: Dictionary) -> void:
+	var spec: Dictionary = {}
+	if _collision_streamer != null and is_instance_valid(_collision_streamer) and _collision_streamer.has_method("get_walkin_entry_spec"):
+		spec = _collision_streamer.call("get_walkin_entry_spec", w)
+	else:
+		spec = _fallback_walkin_entry_spec(it, w, rec)
+	if spec.is_empty() or not bool(spec.get("has_steps", false)):
+		return
+
+	var n_steps: int = int(spec.get("n_steps", 0))
+	if n_steps <= 0:
+		return
+	var floor_y: float = float(spec.get("floor_y", it.floor_ys[0]))
+	var step_h: float = float(spec.get("step_h", 0.16))
+	var tread_d: float = maxf(0.30, float(spec.get("tread_d", EXTERIOR_STEP_TREAD)))
+	var stoop_out: float = float(spec.get("stoop_out", EXTERIOR_STOOP_DEPTH))
+	var door_w: float = float(spec.get("door_w", 1.70))
+	var dem_near: float = float(spec.get("dem_near", floor_y - 0.20))
+	var dem_foot: float = float(spec.get("dem_foot", dem_near))
+	var door_wpos: Vector3 = spec.get("door_wpos", it.center)
+	var out_dir: Vector3 = spec.get("out_dir", Vector3(0.0, 0.0, 1.0))
+	var face_basis: Basis = spec.get("face_basis", Basis.IDENTITY)
+
+	var step_w: float = door_w + 0.40
+	var is_residential := not (it.template.contains("store") or it.template.contains("shop") or it.template.contains("cafe") or it.template.contains("apartment"))
+	var use_timber := is_residential and (it.seed_id % 3 == 1)
+	var base_col := Color(0.64, 0.63, 0.60) if not use_timber else Color(0.56, 0.55, 0.52)
+	var tread_col := Color(0.71, 0.70, 0.67) if not use_timber else Color(0.46, 0.29, 0.17)
+	var cheek_col := Color(0.58, 0.57, 0.54)
+
+	var door_origin := Vector3(door_wpos.x, 0.0, door_wpos.z)
+	var door_xf := Transform3D(face_basis, door_origin)
+
+	# 1. Top landing stoop slab (extends from -0.08m inside doorframe out to +stoop_out, buried solidly below DEM!)
+	var stoop_z0 := -0.08
+	var stoop_z1 := stoop_out
+	var stoop_len := stoop_z1 - stoop_z0
+	var stoop_top := floor_y - 0.004
+	var stoop_bot := minf(dem_near, dem_foot) - 0.26
+	var stoop_h := maxf(0.24, stoop_top - stoop_bot)
+	var stoop_local := Transform3D(
+		Basis.from_scale(Vector3(step_w, stoop_h, stoop_len)),
+		Vector3(0.0, 0.5 * (stoop_top + stoop_bot), 0.5 * (stoop_z0 + stoop_z1))
+	)
+	_emit(it, "ExteriorSteps", door_xf * stoop_local, base_col)
+	# Crisp top stoop cap/nosing plate
+	var cap_local := Transform3D(
+		Basis.from_scale(Vector3(step_w + 0.03, 0.042, stoop_len + 0.025)),
+		Vector3(0.0, stoop_top - 0.021, 0.5 * (stoop_z0 + stoop_z1) + 0.012)
+	)
+	_emit(it, "ExteriorSteps", door_xf * cap_local, tread_col)
+
+	# 2. Stepped architectural risers + treads descending cleanly all the way down to local DEM!
+	for si in range(n_steps):
+		var sz0 := stoop_out + float(si) * tread_d
+		var sz1 := sz0 + tread_d
+		var sz_mid := 0.5 * (sz0 + sz1)
+		var s_top := floor_y - float(si + 1) * step_h
+		var sample_pt := door_origin + out_dir * sz_mid
+		var s_dem := dem_foot
+		if _wd != null:
+			s_dem = minf(s_dem, _wd.sample_height(sample_pt.x, sample_pt.z))
+		var s_bot := s_dem - 0.24
+		var s_h := maxf(0.16, s_top - s_bot)
+		var riser_local := Transform3D(
+			Basis.from_scale(Vector3(step_w, s_h, tread_d + 0.02)),
+			Vector3(0.0, 0.5 * (s_top + s_bot), sz_mid)
+		)
+		_emit(it, "ExteriorSteps", door_xf * riser_local, base_col.darkened(0.03 if si % 2 == 1 else 0.0))
+		# Crisp projecting architectural tread slab with 2cm bullnose overhang
+		var tread_local := Transform3D(
+			Basis.from_scale(Vector3(step_w + 0.03, 0.042, tread_d + 0.035)),
+			Vector3(0.0, s_top - 0.021, sz_mid + 0.015)
+		)
+		_emit(it, "ExteriorSteps", door_xf * tread_local, tread_col if si % 2 == 0 else tread_col.darkened(0.04))
+
+	# 3. Flanking solid concrete cheek stringer curbs along left & right sides of the stair flight
+	var total_z1 := stoop_out + float(n_steps) * tread_d
+	var cheek_len := total_z1 - stoop_z0
+	var cheek_mid_z := 0.5 * (stoop_z0 + total_z1)
+	var cheek_top := floor_y - step_h * 0.45
+	var cheek_bot := minf(dem_near, dem_foot) - 0.26
+	var cheek_h := maxf(0.22, cheek_top - cheek_bot)
+	for sgn: float in [-1.0, 1.0]:
+		var cheek_x := sgn * (step_w * 0.5 + 0.05)
+		var cheek_local := Transform3D(
+			Basis.from_scale(Vector3(0.10, cheek_h, cheek_len)),
+			Vector3(cheek_x, 0.5 * (cheek_top + cheek_bot), cheek_mid_z)
+		)
+		_emit(it, "ExteriorSteps", door_xf * cheek_local, cheek_col)
+
+	it.exterior_steps_count = n_steps
+
+
+func _fallback_walkin_entry_spec(it: Interior, w: Array, _rec: Dictionary) -> Dictionary:
+	if _wd == null or it.doors_local.is_empty():
+		return {}
+	var lu := float(w[2])
+	var lv := float(w[3])
+	var yaw := float(w[4])
+	var floor_y := float(it.floor_ys[0])
+	var rd: Vector2 = it.doors_local[0]
+	var d_pz := absf(lv * 0.5 - rd.y)
+	var d_mz := absf(-lv * 0.5 - rd.y)
+	var d_px := absf(lu * 0.5 - rd.x)
+	var d_mx := absf(-lu * 0.5 - rd.x)
+	var min_d := minf(minf(d_pz, d_mz), minf(d_px, d_mx))
+	var face_yaw := 0.0
+	var out_local := Vector3(0.0, 0.0, 1.0)
+	var door_edge := Vector3(rd.x, floor_y, lv * 0.5)
+	if min_d == d_mz:
+		face_yaw = PI; out_local = Vector3(0.0, 0.0, -1.0); door_edge = Vector3(rd.x, floor_y, -lv * 0.5)
+	elif min_d == d_px:
+		face_yaw = PI * 0.5; out_local = Vector3(1.0, 0.0, 0.0); door_edge = Vector3(lu * 0.5, floor_y, rd.y)
+	elif min_d == d_mx:
+		face_yaw = -PI * 0.5; out_local = Vector3(-1.0, 0.0, 0.0); door_edge = Vector3(-lu * 0.5, floor_y, rd.y)
+	var basis_r := Basis(Vector3.UP, yaw)
+	var origin_xz := Vector3(float(w[0]), 0.0, float(w[1]))
+	var door_wpos := origin_xz + basis_r * (Vector3(rd.x, floor_y, rd.y) if min_d > 0.35 else door_edge)
+	var out_dir := (basis_r * out_local).normalized()
+	var face_basis := basis_r * Basis(Vector3.UP, face_yaw)
+	var dem_near := _wd.sample_height(door_wpos.x + out_dir.x * 0.55, door_wpos.z + out_dir.z * 0.55)
+	var dem_mid := _wd.sample_height(door_wpos.x + out_dir.x * 1.45, door_wpos.z + out_dir.z * 1.45)
+	var raw_rise := floor_y - minf(dem_near, dem_mid)
+	if raw_rise <= EXTERIOR_STEP_MIN_ELEV:
+		return {"has_steps": false}
+	var n_steps := clampi(ceili(raw_rise / 0.175), 1, 6)
+	var tread_d := EXTERIOR_STEP_TREAD
+	var stoop_out := EXTERIOR_STOOP_DEPTH
+	var foot_pt := door_wpos + out_dir * (stoop_out + float(n_steps) * tread_d)
+	var dem_foot := _wd.sample_height(foot_pt.x, foot_pt.z)
+	var rise := floor_y - minf(dem_foot, dem_mid)
+	if rise > float(n_steps) * EXTERIOR_STEP_MAX_RISER and n_steps < 7:
+		n_steps = clampi(ceili(rise / 0.175), n_steps + 1, 7)
+		foot_pt = door_wpos + out_dir * (stoop_out + float(n_steps) * tread_d)
+		dem_foot = _wd.sample_height(foot_pt.x, foot_pt.z)
+	var step_h := clampf((floor_y - minf(dem_foot, dem_mid)) / float(n_steps), 0.06, EXTERIOR_STEP_MAX_RISER)
+	return {
+		"has_steps": true, "n_steps": n_steps, "step_h": step_h, "tread_d": tread_d,
+		"stoop_out": stoop_out, "door_w": 1.70, "floor_y": floor_y,
+		"dem_near": dem_near, "dem_foot": dem_foot,
+		"door_wpos": door_wpos, "out_dir": out_dir, "face_basis": face_basis,
 	}
 
 
@@ -1445,6 +1670,8 @@ func _refresh(cam: Vector3) -> void:
 		var now := d < CULL_DISTANCE + (CULL_HYSTERESIS if was else 0.0)
 		var was_decor := _decor_active.has(i)
 		var now_decor := d < DECOR_CULL_DISTANCE + (CULL_HYSTERESIS if was_decor else 0.0)
+		var was_ext := _exterior_active.has(i)
+		var now_ext := d < EXTERIOR_STEP_CULL_DISTANCE + (CULL_HYSTERESIS if was_ext else 0.0)
 		if now != was:
 			changed = true
 			if now:
@@ -1461,6 +1688,12 @@ func _refresh(cam: Vector3) -> void:
 				_decor_active[i] = true
 			else:
 				_decor_active.erase(i)
+		if now_ext != was_ext:
+			changed = true
+			if now_ext:
+				_exterior_active[i] = true
+			else:
+				_exterior_active.erase(i)
 	if changed:
 		_upload()
 
@@ -1468,7 +1701,7 @@ func _refresh(cam: Vector3) -> void:
 func _upload() -> void:
 	for part in _mmis:
 		var part_name := str(part)
-		var src_active: Dictionary = _decor_active if _is_decor_part(part_name) else _active
+		var src_active: Dictionary = _exterior_active if part_name == "ExteriorSteps" else (_decor_active if _is_decor_part(part_name) else _active)
 		var data := PackedFloat32Array()
 		var part_bounds := AABB()
 		for i in src_active:
@@ -1728,11 +1961,16 @@ func _collect_stats() -> void:
 	var furniture := 0
 	var panels := 0
 	var stairs := 0
+	var exterior_entry_stairs := 0
+	var exterior_entry_steps := 0
 	var by_part: Dictionary = {}
 	var by_template: Dictionary = {}
 	for it in interiors:
 		rooms += it.rooms.size()
 		stairs += it.stairs_info.size()
+		if it.exterior_steps_count > 0:
+			exterior_entry_stairs += 1
+			exterior_entry_steps += it.exterior_steps_count
 		by_template[it.template] = int(by_template.get(it.template, 0)) + 1
 		for f in it.footprints:
 			if PARTS.has(f["part"]):
@@ -1743,7 +1981,11 @@ func _collect_stats() -> void:
 			if part == "DrywallWalls":
 				panels += n
 	stats = {
-		"buildings": interiors.size(), "rooms": rooms, "stairs": stairs, "furniture": furniture, "wall_panels": panels,
+		"buildings": interiors.size(), "rooms": rooms, "stairs": stairs,
+		"stair_landing_colliders": stairs * 2,
+		"exterior_entry_stairs": exterior_entry_stairs,
+		"exterior_entry_steps": exterior_entry_steps,
+		"furniture": furniture, "wall_panels": panels,
 		"instances_by_archetype": by_part, "buildings_by_template": by_template,
 	}
 
@@ -1839,11 +2081,11 @@ func _build_multimeshes() -> void:
 		mmi.multimesh = mm
 		if mat_override != null:
 			mmi.material_override = mat_override
-		mmi.layers = RENDER_LAYER
+		mmi.layers = (1 | RENDER_LAYER) if part_name == "ExteriorSteps" else RENDER_LAYER
 		mmi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 		mmi.gi_mode = GeometryInstance3D.GI_MODE_DISABLED
-		# Strict per-archetype distance culling (<= 42 m for small decor, <= 55 m for walls/furniture)
-		mmi.visibility_range_end = (DECOR_CULL_DISTANCE + 4.0) if _is_decor_part(part_name) else (CULL_DISTANCE + 3.0)
+		# Strict per-archetype distance culling (<= 42 m for small decor, <= 55 m for interiors, <= 88 m for exterior steps)
+		mmi.visibility_range_end = (EXTERIOR_STEP_CULL_DISTANCE + 3.0) if part_name == "ExteriorSteps" else ((DECOR_CULL_DISTANCE + 4.0) if _is_decor_part(part_name) else (CULL_DISTANCE + 3.0))
 		mmi.visibility_range_end_margin = 6.0
 		mmi.visible = false
 		add_child(mmi)
@@ -1856,12 +2098,16 @@ func _material(part: String) -> StandardMaterial3D:
 	m.vertex_color_use_as_albedo = true
 	m.vertex_color_is_srgb = true
 	m.roughness = 0.72
-	# Per-pixel dither fade: tighter <= 38 m for small decor, <= 52 m for walls/furniture
+	# Per-pixel dither fade: tighter <= 38 m for small decor, <= 52 m for interiors, <= 85 m for exterior steps
 	var is_decor := _is_decor_part(part)
+	var is_ext := part == "ExteriorSteps"
 	m.distance_fade_mode = BaseMaterial3D.DISTANCE_FADE_PIXEL_DITHER
-	m.distance_fade_min_distance = DECOR_CULL_DISTANCE if is_decor else CULL_DISTANCE
-	m.distance_fade_max_distance = DECOR_FADE_START if is_decor else FADE_START
+	m.distance_fade_min_distance = EXTERIOR_STEP_CULL_DISTANCE if is_ext else (DECOR_CULL_DISTANCE if is_decor else CULL_DISTANCE)
+	m.distance_fade_max_distance = EXTERIOR_STEP_FADE_START if is_ext else (DECOR_FADE_START if is_decor else FADE_START)
 	match part:
+		"ExteriorSteps":
+			m.roughness = 0.84
+			m.metallic = 0.0
 		"DrywallWalls":
 			m.roughness = 0.94
 			m.albedo_color = Color(0.93, 0.91, 0.86)
@@ -2147,7 +2393,7 @@ func _make_mesh(part: String) -> ArrayMesh:
 	var granite := Color(0.20, 0.21, 0.22)
 	var porcelain := Color(0.95, 0.95, 0.93)
 	match part:
-		"DrywallWalls", "WoodTrim", "StairSteps":
+		"DrywallWalls", "WoodTrim", "StairSteps", "ExteriorSteps":
 			g.box(0, 0, 0, 1, 1, 1, white)
 		"Sofas":
 			# L-shape: back along -Z, chaise at the -X end

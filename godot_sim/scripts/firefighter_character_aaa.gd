@@ -8,6 +8,7 @@ extends Node3D
 ##   - Arms: counter-swing FK that cross-fades into two-bone IK, so BOTH gloves stay on the tool through every swing.
 ##     Shoulders, elbows and the tool itself are under-damped: they trail, overshoot and settle.
 ##   - Breathing deepens and quickens with exertion; the head leads turns and settles on the camera's line of sight.
+##   - Skin scatters light, eyes are wet and blink. swap_custom_head() puts another sculpted face on the Head joint.
 ##   - Faces -Z, feet on Y = 0. All positions below are metres in this node's local space.
 ##
 ## Usage:
@@ -40,6 +41,13 @@ const SURFACE_SLACK := 0.42                           ## the drawn ground may li
 const STAND_REACH := 0.36
 const STRIDE_REACH := 0.54
 const MAX_SOLE_TILT := 0.56
+const EDGE_SOLE_TILT := 0.14                          ## on treads and curbs the sole stays this close to level
+## On a flight of stairs the next landing is further up or down than a single stride on a curb ever is.
+const CLIMB_REACH := 0.95
+const CLIMB_STRIDE := 0.70                            ## and this much of it may be under the boot that is already up there
+const CLIMB_RATE := 0.45                              ## m/s of rise that counts as climbing in earnest
+const CLIMB_LEAD := 0.30                              ## a rising boot looks this far ahead of its ankle for the next nosing
+const CLIMB_LIFT := 0.06                              ## most extra knee lift over a riser
 const VICTIM_SEAT := Vector3(0.0, 0.09, 0.03)         ## from the right shoulder joint to where a carried person rests
 ## Right glove of a shoulder carry, from the victim anchor: round the outside of the thighs and onto the far one.
 const VICTIM_GRIP := Vector3(0.0, -0.36, -0.30)
@@ -143,8 +151,12 @@ var AnkleR: Node3D
 # --- Public state -----------------------------------------------------------------------------------------------------
 var using_fallback: bool = false     ## true when the GLB could not be loaded
 var head_yaw: float = 0.0            ## camera yaw relative to the body, for head tracking
+## World point the eyes go to instead of head_yaw / look_pitch. INF = none. Ignored while it is behind the shoulders.
+var look_target_world: Vector3 = Vector3.INF
+var gaze_bias: Vector2 = Vector2.ZERO   ## (yaw, pitch) in radians, added to wherever the head is looking
 var is_spraying: bool = false        ## adds nozzle reaction to the hoseline stance
-var foot_ground_mask: int = 1 | 2    ## physics layers probed for slope / stair footing (0 disables)
+## Physics layers probed for slope / stair footing (0 disables). 1: terrain, hero stairs and floors. 2: roofs and walk-in buildings.
+var foot_ground_mask: int = 1 | 2
 var foot_ground_exclude: Array[RID] = []
 ## Optional: (ray hit: Dictionary) -> [height, normal] of the ground that is drawn there, or [] to take the collider as it is.
 ## Sidewalks and streets are meshes without collision, up to 0.36 m above the terrain collider the capsule stands on.
@@ -190,6 +202,10 @@ var _foot_off: PackedFloat32Array = [0.0, 0.0]        # sole height above this n
 var _foot_want: PackedFloat32Array = [INF, INF]       # footing height last frame, world space
 var _foot_lag: PackedFloat32Array = [0.0, 0.0]        # what is left of the last jump in footing height
 var _foot_n: PackedVector3Array = [Vector3.UP, Vector3.UP]   # ground normal under each sole, character space
+var _foot_edge: PackedFloat32Array = [0.0, 0.0]       # 1 while that sole bridges a tread or curb edge
+var _climb_rate: float = 0.0                          # smoothed rise of the body, m/s
+var _climb: float = 0.0                               # 1 while going up stairs or a steep slope
+var _foot_from: PackedVector3Array = [Vector3.INF, Vector3.INF]     # where each boot last stood, world space
 var _feet: Array[Dictionary] = [{}, {}]               # this frame's foot plan
 var _ray: PhysicsRayQueryParameters3D
 var _pelvis_off := Spring.new()
@@ -198,6 +214,17 @@ var _sag: float = 0.0                                 # extra hip drop so a load
 var _prev_y: float = INF
 var _look_yaw := Spring.new()
 var _look_pitch := Spring.new()
+var _gaze_w := Spring.new()                           # 0 head_yaw / look_pitch .. 1 look_target_world
+var _gaze_at: Vector2 = Vector2.ZERO                  # (yaw, pitch) toward the last look target, character space
+var _dart: Vector2 = Vector2.ZERO                     # small involuntary shifts of attention
+var _dart_t: float = 0.0
+var _lids: MeshInstance3D                             # both upper lids on one hinge through the eyeballs, drawn only in a blink
+var _blink_t: float = -1.0                            # seconds into a blink, < 0 between two
+var _blink_wait: float = 1.5
+var _custom_head: Node3D
+var _custom_straps: Array[Node3D] = []
+var _strap_hidden: bool = false
+var _head_mesh_own: Mesh                              # the rig's own face while a custom head is worn
 var _exert: float = 0.0                               # 0 rested .. 1 winded
 var _breath_ph: float = 0.0
 var _sh_lag: Array[Wobble] = [Wobble.new(), Wobble.new()]
@@ -355,6 +382,10 @@ func _load_model() -> void:
 	if pack:
 		_mask_key = pack.find_blend_shape_by_name(&"mask_on_face")
 	_rigid_coat = Chest is MeshInstance3D and not Spine is MeshInstance3D
+	if not using_fallback:
+		polish_human_materials(_model)
+		_fit_eyelids(Head)
+	_blink_wait = randf_range(0.4, 4.0)                           # A crew never blinks in step
 
 
 func _build_fallback() -> Node3D:
@@ -409,6 +440,249 @@ func _fallback_limb(parent: Node3D, to: Vector3, r: float, mat: Material) -> voi
 	mi.position = to * 0.5
 	mi.basis = Basis(Quaternion(Vector3.UP, to.normalized()) if absf(to.normalized().y + 1.0) > 0.001 else Quaternion(Vector3.RIGHT, PI))
 	parent.add_child(mi)
+
+
+# =============================================================================
+# FACE: SKIN, EYES, HAIR, INTERCHANGEABLE HEADS
+# =============================================================================
+
+## Light response of every FF_Skin*, FF_Eye* and FF_Hair* surface at or below `node`. Call it on anything newly attached.
+func polish_human_materials(node: Node) -> void:
+	_polish_human_materials(node)
+
+
+## Works on the material itself, not on a copy per rig: the values are the same for everyone, and turnout_donning_controller
+## swaps the Head mesh for one with fewer surfaces, which would slide per-surface overrides onto the wrong surface.
+## Calling it twice changes nothing.
+func _polish_human_materials(root: Node) -> void:
+	if root == null:
+		return
+	var mi := root as MeshInstance3D
+	if mi and mi.mesh:
+		for i in mi.mesh.get_surface_count():
+			_polish_material(mi.mesh.surface_get_material(i) as BaseMaterial3D)
+			_polish_material(mi.get_surface_override_material(i) as BaseMaterial3D)
+	for c in root.get_children():
+		_polish_human_materials(c)
+
+
+static func _polish_material(mat: BaseMaterial3D) -> void:
+	if mat == null:
+		return
+	var nm := mat.resource_name
+	if nm.begins_with("FF_Skin"):
+		# Note: subsurf_scatter_skin_mode triggers multi-minute Metal 4.0 uber-shader stalls on Apple M2;
+		# rely on 2048px chromatic vascular zones + pore normal/ORM + calibrated warm dermal roughness instead.
+		mat.subsurf_scatter_enabled = false
+		# The painted map knows the shiny T-zone from the dry cheek, so it is taken at full value
+		mat.roughness = 1.0 if mat.roughness_texture else clampf(mat.roughness, 0.42, 0.56)
+		mat.metallic = 0.0
+		mat.metallic_specular = 0.42
+	elif nm.begins_with("FF_Eye"):
+		mat.clearcoat_enabled = true
+		mat.clearcoat = 1.0
+		mat.clearcoat_roughness = 0.04
+		mat.roughness_texture = null                              # A map would multiply the value below
+		mat.roughness = 0.06
+		mat.metallic = 0.0
+		mat.metallic_specular = 0.85
+	elif nm.begins_with("FF_Hair"):
+		mat.roughness_texture = null
+		mat.roughness = 0.54
+		mat.metallic = 0.0
+		mat.metallic_specular = 0.30
+
+
+## Wear `head_scene_node` (authored around the Head joint) instead of the rig's own face. Helmet, facepiece and everything else
+## that hangs on Head stays. Any head worn before is freed; null puts the rig's own face back. Takes ownership of the node and
+## returns true, or returns false and leaves it alone on the fallback mannequin.
+func swap_custom_head(head_scene_node: Node3D, hide_chinstrap: bool = false) -> bool:
+	if _model == null:
+		_load_model()
+	var face := Head as MeshInstance3D
+	if using_fallback or face == null:
+		return false
+	if is_instance_valid(_custom_head) and _custom_head != head_scene_node:
+		_custom_head.queue_free()
+	_custom_head = head_scene_node
+	_custom_straps.clear()
+	_strap_hidden = hide_chinstrap
+	if head_scene_node == null:
+		if _head_mesh_own:
+			face.mesh = _head_mesh_own
+			_head_mesh_own = null
+		_fit_eyelids(Head)
+		return true
+	if face.mesh:
+		_head_mesh_own = face.mesh
+		face.mesh = null
+	if head_scene_node.get_parent():
+		head_scene_node.get_parent().remove_child(head_scene_node)
+	Head.add_child(head_scene_node)
+	head_scene_node.transform = Transform3D.IDENTITY
+	for n in head_scene_node.find_children("Chinstrap*", "Node3D", true, false):
+		_custom_straps.append(n as Node3D)
+	_sync_chinstrap()
+	polish_human_materials(head_scene_node)
+	_fit_eyelids(head_scene_node)
+	return true
+
+
+func has_custom_head() -> bool:
+	return is_instance_valid(_custom_head)
+
+
+## Chin strap of a custom head, for changes between turnouts and a uniform without a helmet. It also goes wherever the helmet goes.
+func set_chinstrap_visible(on: bool) -> void:
+	_strap_hidden = not on
+	_sync_chinstrap()
+
+
+func _sync_chinstrap() -> void:
+	for strap in _custom_straps:
+		if is_instance_valid(strap):
+			strap.visible = Helmet.visible and not _strap_hidden
+
+
+## Blinks and small shifts of attention. update_animation() calls it; call it yourself when you pose the rig without that.
+func update_face(delta: float) -> void:
+	_sync_chinstrap()
+	_dart_t -= delta
+	if _dart_t <= 0.0:                                            # Under 1 degree: alive, yet no "movement" to a PASS device
+		_dart_t = randf_range(0.5, 2.4)
+		_dart = Vector2(randf_range(-0.014, 0.014), randf_range(-0.008, 0.008))
+	if not is_instance_valid(_lids):
+		return
+	if _blink_t < 0.0:
+		_blink_wait -= delta * lerpf(1.0, 1.5, _exert)
+		if _blink_wait > 0.0:
+			return
+		_blink_t = 0.0
+	_blink_t += delta
+	# Down in 0.07 s, a moment shut, up again more slowly
+	var shut := smoothstep(0.0, 0.07, _blink_t) * (1.0 - smoothstep(0.10, 0.22, _blink_t))
+	_lids.visible = shut > 0.02
+	_lids.rotation.x = LID_OPEN * (1.0 - shut)
+	if _blink_t >= 0.22:
+		_lids.visible = false
+		_blink_t = -1.0
+		_blink_wait = 0.12 if randf() < 0.14 else randf_range(2.2, 6.0)     # Now and then two in a row
+
+
+const LID_OPEN := 1.35                                        ## radians the lids roll back under the brow
+
+## The sculpts have open eyes and no morph targets, so the lids are two patches of sphere just outside the eyeballs, in the skin's
+## own material and colour. Eyes that are not where a pair of eyes belongs get none.
+func _fit_eyelids(face: Node3D) -> void:
+	if is_instance_valid(_lids):
+		_lids.queue_free()
+	_lids = null
+	_blink_t = -1.0
+	var lo := [Vector3.INF, Vector3.INF]
+	var hi := [-Vector3.INF, -Vector3.INF]
+	var skin_v := PackedVector3Array()
+	var skin_uv := PackedVector2Array()
+	var skin: Material = null
+	var parts: Array[Node] = [face]
+	if face != Head:                                              # Below Head itself hang helmets and masks
+		parts.append_array(face.find_children("*", "MeshInstance3D", true, false))
+	for part in parts:
+		var mi := part as MeshInstance3D
+		if mi == null or mi.mesh == null:
+			continue
+		var xf := Transform3D.IDENTITY
+		var up: Node = mi
+		while up != face and up is Node3D:
+			xf = (up as Node3D).transform * xf
+			up = up.get_parent()
+		for i in mi.mesh.get_surface_count():
+			var mat := mi.get_active_material(i)
+			var nm := mat.resource_name if mat else ""
+			if nm.begins_with("FF_Eye"):
+				for v: Vector3 in (mi.mesh.surface_get_arrays(i)[Mesh.ARRAY_VERTEX] as PackedVector3Array):
+					var p := xf * v
+					var side := 0 if p.x < 0.0 else 1
+					lo[side] = (lo[side] as Vector3).min(p)
+					hi[side] = (hi[side] as Vector3).max(p)
+			elif nm.begins_with("FF_Skin") and skin == null:
+				var arr := mi.mesh.surface_get_arrays(i)
+				if arr[Mesh.ARRAY_TEX_UV] != null:
+					skin = mat
+					skin_uv = arr[Mesh.ARRAY_TEX_UV]
+					skin_v = xf * (arr[Mesh.ARRAY_VERTEX] as PackedVector3Array)
+	if skin == null or not (lo[0] as Vector3).is_finite() or not (lo[1] as Vector3).is_finite():
+		return
+	var mid: Array[Vector3] = []
+	var radius := 0.0
+	for side in 2:
+		var size: Vector3 = hi[side] - lo[side]
+		var r := maxf(size.x, size.y) * 0.5
+		if r < 0.007 or r > 0.020:
+			return
+		radius = maxf(radius, r)
+		mid.append(Vector3((lo[side].x + hi[side].x) * 0.5, (lo[side].y + hi[side].y) * 0.5, lo[side].z + r))
+	var hinge := (mid[0] + mid[1]) * 0.5
+	if absf(mid[0].y - mid[1].y) > 0.004 or absf(mid[0].z - mid[1].z) > 0.004:     # One hinge has to fit both
+		return
+	_lids = MeshInstance3D.new()
+	_lids.name = "FF_Eyelids"
+	_lids.mesh = _build_eyelids(mid, hinge, radius * 1.045, skin, skin_v, skin_uv)
+	_lids.position = hinge
+	_lids.visible = false
+	_lids.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	face.add_child(_lids)
+
+
+static func _build_eyelids(mid: Array[Vector3], hinge: Vector3, r: float, skin: Material, skin_v: PackedVector3Array, skin_uv: PackedVector2Array) -> ArrayMesh:
+	const COLS := 10
+	const ROWS := 7
+	var v := PackedVector3Array()
+	var n := PackedVector3Array()
+	var uv := PackedVector2Array()
+	var tangents := PackedFloat32Array()
+	var index := PackedInt32Array()
+	for eye in mid:
+		# One texel for the whole lid: the skin just above this eye
+		var over := eye + Vector3(0.0, r * 1.15, -r * 0.75)
+		var near := 0
+		var best := INF
+		for i in skin_v.size():
+			var d := over.distance_squared_to(skin_v[i])
+			if d < best:
+				best = d
+				near = i
+		var base := v.size()
+		for row in ROWS + 1:
+			var b := lerpf(-0.55, 1.20, float(row) / ROWS)          # Shut, from below the iris to under the brow
+			for col in COLS + 1:
+				var a := lerpf(-1.25, 1.25, float(col) / COLS)
+				var out := Vector3(sin(a), cos(a) * sin(b), -cos(a) * cos(b))
+				v.append(eye - hinge + out * r)
+				n.append(out)
+				uv.append(skin_uv[near])
+				tangents.append_array([cos(a), -sin(a) * sin(b), sin(a) * cos(b), 1.0])
+				if row < ROWS and col < COLS:
+					var k := base + row * (COLS + 1) + col
+					index.append_array([k, k + 1, k + COLS + 1, k + 1, k + COLS + 2, k + COLS + 1])
+	var arr: Array = []
+	arr.resize(Mesh.ARRAY_MAX)
+	arr[Mesh.ARRAY_VERTEX] = v
+	arr[Mesh.ARRAY_NORMAL] = n
+	arr[Mesh.ARRAY_TANGENT] = tangents
+	arr[Mesh.ARRAY_TEX_UV] = uv
+	arr[Mesh.ARRAY_INDEX] = index
+	var mesh := ArrayMesh.new()
+	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arr)
+	mesh.surface_set_material(0, skin)
+	return mesh
+
+
+## (yaw, pitch) from the face to a world point, in this node's space.
+func _gaze_toward(at: Vector3) -> Vector2:
+	var base := global_transform if is_inside_tree() else transform
+	var eye := _chest_xf * ((_rest["Neck"] as Vector3) + (_rest["Head"] as Vector3) + Vector3(0, 0.08, -0.06))
+	var d := base.affine_inverse() * at - eye
+	return Vector2(atan2(-d.x, -d.z), atan2(d.y, maxf(Vector2(d.x, d.z).length(), 0.05)))
 
 
 # =============================================================================
@@ -731,11 +1005,14 @@ func update_animation(delta: float, vel_local: Vector3, is_grounded: bool, is_cr
 
 	# --- 4. Where the boots go, then how far the hips must sink for both to reach ---
 	_absorb_step(delta, grounded, speed)
+	_climb = clampf(_climb_rate / CLIMB_RATE, 0.0, 1.0) * move
 	var splay_crouch := crouch * (1.0 - move)
 	for i in 2:
 		_plan_foot(i, fposmod(ph_l + 0.5 * i, 1.0), duty, half, cycle, heading, crouch, splay_crouch, stance, move, run, sprint, grounded, delta, speed, slide)
 	var low := minf(_foot_off[0], _foot_off[1])
-	_pelvis_off.to(clampf(low, -STAND_REACH, 0.10) if grounded else 0.0, 17.0, delta)
+	# Going up, the hips already travel toward the higher boot instead of waiting on the lower one and folding the knees
+	var hips := low + (minf(maxf(_foot_off[0], _foot_off[1]) - low, 0.40) * 0.30 + minf(maxf(_climb_rate, 0.0), 1.6) * 0.04) * _climb
+	_pelvis_off.to(clampf(hips, -STAND_REACH, 0.10) if grounded else 0.0, lerpf(17.0, 24.0, _climb), delta)
 
 	# --- 5. Pelvis, spine, chest ---
 	var effort := clampf((0.55 * run + 0.45 * sprint) * move + (0.55 if _action != "" and _action != CARRY_PROP else 0.0) + 0.15 * float(is_spraying), 0.0, 1.0)
@@ -805,10 +1082,21 @@ func update_animation(delta: float, vel_local: Vector3, is_grounded: bool, is_cr
 
 	# --- 6. Head tracks the camera, whatever the torso is doing, and looks into a turn before the body gets there ---
 	var hy := clampf(wrapf(head_yaw, -PI, PI), -1.15, 1.15) * (1.0 - smoothstep(1.9, 2.5, absf(wrapf(head_yaw, -PI, PI))))
+	var hp := look_pitch * 0.85
+	var gaze_goal := 0.0
+	if look_target_world.is_finite():
+		var to := _gaze_toward(look_target_world)
+		if absf(to.x) < 1.75:                                     # Nobody looks over their own back
+			gaze_goal = 1.0
+			_gaze_at = to if _gaze_w.x < 0.02 else _gaze_at.lerp(to, 1.0 - exp(-9.0 * delta))
+	var gaze_w := clampf(_gaze_w.to(gaze_goal, 7.0, delta), 0.0, 1.0)
+	hy = lerpf(hy, clampf(_gaze_at.x, -1.15, 1.15), gaze_w) + gaze_bias.x
+	hp = lerpf(hp, _gaze_at.y, gaze_w) + gaze_bias.y
 	hy = clampf(hy + clampf(_yaw_rate * 0.05, -0.22, 0.22) * move, -1.2, 1.2)
-	hy = _look_yaw.to(hy, 15.0, delta)
-	var hp := _look_pitch.to(clampf(look_pitch * 0.85, -0.95, 0.85), 17.0, delta)
 	var calm := (1.0 - move) * (1.0 - fly) * (1.0 - 0.8 * stance)
+	update_face(delta)
+	hy = _look_yaw.to(hy + _dart.x * calm, 15.0, delta)
+	hp = _look_pitch.to(clampf(hp + _dart.y * calm, -0.95, 0.85), 17.0, delta)
 	var drift := Vector2(sin(_t * 0.61) * sin(_t * 0.23 + 1.0), sin(_t * 0.47 + 2.0) * sin(_t * 0.31)) * calm     # Never quite still
 	var want := Basis(Vector3.UP, (hy + drift.x * 0.045) * (1.0 - 0.7 * sup)) * Basis(Vector3.RIGHT, hp + drift.y * 0.022 - breathe * breath_amp * 0.004)
 	want = want * Basis(Vector3.BACK, sin(_t * 0.43) * 0.012 - hy * 0.07 + bank * 0.35)
@@ -922,11 +1210,15 @@ func _update_tool_pose(delta: float, tool_id: String, ready: bool, look_pitch: f
 ## Steps and curbs move the physics body in one tick. Hold the hips where they were and let their spring catch up.
 func _absorb_step(delta: float, grounded: bool, speed: float) -> void:
 	var y := global_position.y if is_inside_tree() else position.y
+	var rate := 0.0
 	if _prev_y != INF and grounded:
 		var dy := y - _prev_y
+		if absf(dy) < 0.6:
+			rate = dy / delta
 		if absf(dy) > speed * delta * 1.3 + 0.012 and absf(dy) < 0.6:
 			_pelvis_off.x = clampf(_pelvis_off.x - dy, -0.60, 0.40)
 	_prev_y = y if grounded else INF
+	_climb_rate = lerpf(_climb_rate, rate, 1.0 - exp(-5.0 * delta))     # One riser after another reads as a steady climb
 
 
 ## Height (world) and normal (world) of the ground at a world position, or an empty array.
@@ -952,6 +1244,7 @@ func _probe_span(at: Vector3, floor_y: float, span: float, reach: float) -> Arra
 
 
 ## What a rigid sole rests on at `foot` (character space): [world height at the foot origin, world normal], or `miss`.
+## A third element means it bridges the edge of a tread or curb.
 ## No probed point ever ends up above the sole. `wide` also looks under its four corners (a boot set half on a curb).
 func _footing(foot: Vector3, foot_yaw: Basis, reach: float, miss: Array, wide: bool = false) -> Array:
 	var floor_y := global_position.y
@@ -960,7 +1253,7 @@ func _footing(foot: Vector3, foot_yaw: Basis, reach: float, miss: Array, wide: b
 	var out := miss
 	var flat := false
 	if toe.is_empty() != heel.is_empty():                          # Half the boot hangs over an edge
-		out = [(heel if toe.is_empty() else toe)[0], Vector3.UP]
+		out = [(heel if toe.is_empty() else toe)[0], Vector3.UP, true]
 	elif not toe.is_empty():
 		var span := global_basis * (foot_yaw * (PROBE_TOE - PROBE_HEEL))
 		var n: Vector3 = ((toe[1] as Vector3) + (heel[1] as Vector3)).normalized()
@@ -971,7 +1264,7 @@ func _footing(foot: Vector3, foot_yaw: Basis, reach: float, miss: Array, wide: b
 			var along := PROBE_HEEL.z / (PROBE_HEEL.z - PROBE_TOE.z)
 			out = [lerpf(heel[0], toe[0], along) + maxf(off * (1.0 - along), -off * along), n]
 		else:
-			out = [maxf(toe[0], heel[0]), Vector3.UP]              # Curb or tread edge: the sole bridges on the high side
+			out = [maxf(toe[0], heel[0]), Vector3.UP, true]        # Curb or tread edge: the sole bridges on the high side
 	if not wide:
 		return out
 	for edge in PROBE_EDGES:
@@ -982,7 +1275,7 @@ func _footing(foot: Vector3, foot_yaw: Basis, reach: float, miss: Array, wide: b
 		var n: Vector3 = out[1]
 		var over := float(side[0]) - (float(out[0]) - (n.x * d.x + n.z * d.z) / n.y)
 		if over > 0.03 or (over > 0.0 and not flat):
-			out = [maxf(float(side[0]), float(out[0])), Vector3.UP]
+			out = [maxf(float(side[0]), float(out[0])), Vector3.UP, true]
 			flat = false
 		elif over > 0.0:
 			out = [float(out[0]) + over, n]
@@ -998,6 +1291,19 @@ func _blocked_end(foot: Vector3, foot_yaw: Basis, back: float, under: Array) -> 
 		if got.is_empty() or float(under[0]) - float(got[0]) < 0.05 + 0.3 * (1.0 - (got[1] as Vector3).y):
 			return false
 	return (under[1] as Vector3).y > 0.999
+
+
+## Where a swinging boot comes down, `stride` further along `heading`. Going up stairs the search reaches as high as the flight
+## does, but only takes ground the flight leads to: there has to be a tread in between, or it is a counter or a railing.
+func _landing(foot: Vector3, heading: Vector3, stride: float, foot_yaw: Basis, under: Array) -> Array:
+	var climbing := _climb > 0.12
+	var ahead := _footing(foot + heading * stride, foot_yaw, CLIMB_REACH if climbing else STRIDE_REACH, under)
+	var rise := float(ahead[0]) - global_position.y
+	if climbing and absf(rise) > STRIDE_REACH:
+		var mid := _probe(global_transform * (foot + heading * stride * 0.5), global_position.y, CLIMB_REACH)
+		if mid.is_empty() or (float(mid[0]) - global_position.y) / rise < 0.2:
+			return _footing(foot + heading * stride, foot_yaw, STRIDE_REACH, under)
+	return ahead
 
 
 ## Gait phase -> sole position, pitch and footing for one foot. Runs before the pelvis is placed.
@@ -1047,12 +1353,13 @@ func _plan_foot(i: int, ph: float, duty: float, half: float, cycle: float, headi
 	var want_y := body_y
 	var want_n := Vector3.UP
 	var solid_y := -INF                                            # ground directly under this boot right now
+	var edge := 0.0
 	if grounded and foot_ground_mask != 0 and limp <= 0.0 and is_inside_tree():
 		if _ray == null:
 			_ray = PhysicsRayQueryParameters3D.new()
 		_ray.collision_mask = foot_ground_mask
 		_ray.exclude = foot_ground_exclude
-		var under := _footing(foot, yaw_b, STRIDE_REACH if move > 0.2 else STAND_REACH, [body_y, Vector3.UP], true)
+		var under := _footing(foot, yaw_b, lerpf(STRIDE_REACH, CLIMB_STRIDE, _climb) if move > 0.2 else STAND_REACH, [body_y, Vector3.UP], true)
 		if move <= 0.2 and float(under[0]) - body_y > -STAND_REACH:
 			for back: float in [NUDGE_BACK, -NUDGE_BACK]:
 				var moved := foot + yaw_b * Vector3(0.0, 0.0, back)
@@ -1064,12 +1371,29 @@ func _plan_foot(i: int, ph: float, duty: float, half: float, cycle: float, headi
 		want_y = under[0]
 		solid_y = want_y
 		want_n = under[1]
+		edge = 1.0 if under.size() > 2 else 0.0
 		if not in_stance and move > 0.2:
 			var remain := (1.0 - swing_u) * (1.0 - duty) * cycle
-			var ahead := _footing(foot + heading * minf(half - along + speed * remain, 1.1), yaw_b, STRIDE_REACH, under)
+			var stride := minf(half - along + speed * remain, 1.1)
+			var ahead := _landing(foot, heading, stride, yaw_b, under)
+			var rise := float(ahead[0]) - want_y
 			# Climb early to clear the nosing, drop late for the same reason
-			want_y = lerpf(want_y, ahead[0], smoothstep(0.0, 0.6, swing_u) if float(ahead[0]) > want_y else smoothstep(0.65, 0.97, swing_u))
+			want_y = lerpf(want_y, ahead[0], smoothstep(0.0, 0.6, swing_u) if rise > 0.0 else smoothstep(0.65, 0.97, swing_u))
 			want_n = want_n.lerp(ahead[1], swing_u).normalized()
+			if rise > 0.03:
+				# Straight from the tread it left to the one it lands on, by distance covered, so it runs along the flight of stairs
+				if _foot_from[i].is_finite():
+					var land := global_transform * (foot + heading * stride)
+					var whole := Vector2(land.x - _foot_from[i].x, land.z - _foot_from[i].z).length()
+					var left := clampf(stride / maxf(whole, 0.05), 0.0, 1.0)
+					want_y = lerpf(_foot_from[i].y, ahead[0], 1.0 - pow(left, 1.3))
+				# and up before the toe gets to the next riser, however early that is, but never higher than the landing
+				var next := _probe(global_transform * (foot + heading * (CLIMB_LEAD + 0.05 * speed)), body_y, CLIMB_REACH if _climb > 0.12 else STRIDE_REACH)
+				if not next.is_empty():
+					want_y = maxf(want_y, minf(next[0], ahead[0]))
+				lift += minf(rise * 0.30, CLIMB_LIFT) * sin(PI * swing_u) * move
+			if ahead.size() > 2:
+				edge = maxf(edge, swing_u)
 		if want_y < body_y and body_y - want_y < 0.006:           # Hides solver noise, and only ever upward
 			want_y = body_y
 	# Continuous ground is followed exactly, in world space, so a planted boot ignores whatever the body does.
@@ -1082,12 +1406,18 @@ func _plan_foot(i: int, ph: float, duty: float, half: float, cycle: float, headi
 	else:
 		_foot_lag[i] = 0.0
 	_foot_want[i] = want_y
-	_foot_lag[i] *= exp(-(34.0 if in_stance else lerpf(20.0, 34.0, swing_u)) * delta)
-	_foot_off[i] = clampf(want_y + _foot_lag[i] - body_y, -STRIDE_REACH, STRIDE_REACH)
+	if not grounded:
+		_foot_from[i] = Vector3.INF
+	elif in_stance or move <= 0.2:
+		var stood := global_transform * foot if is_inside_tree() else transform * foot
+		_foot_from[i] = Vector3(stood.x, want_y, stood.z)
+	_foot_lag[i] *= exp(-((34.0 if in_stance else lerpf(20.0, 34.0, swing_u)) + 14.0 * _climb) * delta)
+	_foot_off[i] = clampf(want_y + _foot_lag[i] - body_y, -STRIDE_REACH, lerpf(STRIDE_REACH, CLIMB_STRIDE, _climb))
 	if solid_y > -INF:                                            # Whatever is being smoothed, never through the ground
 		_foot_off[i] = maxf(_foot_off[i], solid_y - body_y - lift)
 	var local_n := (global_basis.inverse() * want_n).normalized() if is_inside_tree() else Vector3.UP
 	_foot_n[i] = _foot_n[i].lerp(local_n, 1.0 - exp(-20.0 * delta)).normalized()
+	_foot_edge[i] = lerpf(_foot_edge[i], edge, 1.0 - exp(-20.0 * delta))
 
 	# Roll about the ball (heel-off) or the heel (toe-up)
 	var pivot := Vector3(0, 0, -0.135) if foot_pitch < 0.0 else Vector3(0, 0, 0.085)
@@ -1098,7 +1428,7 @@ func _plan_foot(i: int, ph: float, duty: float, half: float, cycle: float, headi
 	var tilt := Quaternion.IDENTITY
 	var angle := Vector3.UP.angle_to(_foot_n[i])
 	if angle > 0.002:
-		tilt = Quaternion(Vector3.UP.cross(_foot_n[i]).normalized(), minf(angle, MAX_SOLE_TILT) * (1.0 - 0.5 * sin(PI * swing_u) * move))
+		tilt = Quaternion(Vector3.UP.cross(_foot_n[i]).normalized(), minf(angle, lerpf(MAX_SOLE_TILT, EDGE_SOLE_TILT, _foot_edge[i])) * (1.0 - 0.5 * sin(PI * swing_u) * move))
 	_feet[i] = {"stance": in_stance, "load": weight, "basis": Basis(tilt) * yaw_b * Basis(Vector3.RIGHT, foot_pitch),
 		"ankle": foot + Vector3(0, _foot_off[i] + lift, 0) + Basis(tilt) * (yaw_b * ankle_rel)}
 

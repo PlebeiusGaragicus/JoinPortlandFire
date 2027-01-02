@@ -150,6 +150,9 @@ const GROUND_MESHES := {"Sidewalks_V7_Chunk": 0.40, "Roads_V7_Chunk": 0.40, "Ter
 	"Station9_Site": 0.15, "Station9_Neighbors": 0.05}      ## name prefix -> how far above the collider it may still be ground
 const GROUND_SINK_MAX := 0.40           ## ... and how far below
 const GROUND_NEAR := 6.0                ## Chunks this close to the firefighter are searched
+const FOOT_GROUND_MASK := 1 | 2         ## Layer 1 (terrain, floors, hero stairs / AutoWalkFloors) | 2: always probed by foot IK
+const HERO_LANDMARKS_NODE := "PortlandV16HeroLandmarks"
+const HERO_EXACT_SUFFIXES: Array[String] = ["_Floors", "_Ramps", "_AutoWalkFloors"]  ## Hero Layer 1 bodies: exact drawn surface
 const LIFT_RATE := 15.0                 ## 1/s, body height follows the drawn ground. The boots follow it exactly
 # Burns. Skin is one thin layer that perfusion cools; turnouts are a heat store that starts to leak once it fills up.
 const SKIN_REST_C := 34.0
@@ -406,6 +409,7 @@ func _ready() -> void:
 	# ARTICULATED PF&R HERO FIREFIGHTER
 	character = CharacterRig.new()
 	character.foot_ground_exclude = [get_rid()]
+	character.foot_ground_mask = FOOT_GROUND_MASK              # Boots plant on Layer 1 hero treads from the first frame
 	character.ground_refiner = _drawn_ground
 	character.tool_hit_apex.connect(_on_tool_hit_apex)
 	character.footstep.connect(_on_footstep)
@@ -2145,8 +2149,10 @@ func _try_step_up(delta: float) -> bool:
 	if is_on_floor():
 		motion = motion.slide(get_floor_normal())
 	var xf := global_transform
-	# Look a little past the body's safe margin: a riser it already rests against is further away than a slow tick's motion
-	if not test_move(xf, motion + motion.normalized() * (safe_margin + 0.015), _step_col, 0.001, false, 4):
+	# Look a little past the body's safe margin: a riser it already rests against is further away than a slow tick's motion.
+	# Up to 8 contacts: on a ConcavePolygonShape3D staircase the tread triangles under the feet are reported too, and with
+	# only 4 slots they could crowd out the riser ahead, so the step would snag.
+	if not test_move(xf, motion + motion.normalized() * (safe_margin + 0.015), _step_col, 0.001, false, 8):
 		return false
 	var min_ny := cos(floor_max_angle)
 	for i in _step_col.get_collision_count():
@@ -2421,8 +2427,7 @@ func _drawn_ground(hit: Dictionary) -> Array:
 		return []
 	var id := body.get_instance_id()
 	if not _ground_kind.has(id):
-		var nm := String(body.name)
-		_ground_kind[id] = 1 if nm.begins_with("Jolt_DEM") else (2 if nm.begins_with("Station9_SolidFloors") else 0)
+		_ground_kind[id] = _ground_kind_of(body)
 	var kind: int = _ground_kind[id]
 	if kind == 0:
 		return []
@@ -2449,6 +2454,26 @@ func _drawn_ground(hit: Dictionary) -> Array:
 		return []
 	n = n if n.y >= 0.0 else -n
 	return [best, n if n.y > 0.6 else hit["normal"]]
+
+
+## 0 = the collider is the drawn surface, 1 = DEM terrain (refined onto the street / sidewalk / lawn meshes), 2 = Station 9 pad.
+## Hero landmark *_Floors, *_Ramps and *_AutoWalkFloors bodies (and anything else PortlandV16HeroLandmarks spawns) are the
+## exact stairs, stoops, landings and decks that are drawn: checked first, so they can never be taken for terrain and the
+## drawn-ground lift never pulls the boots down to the DEM on a hero staircase.
+static func _ground_kind_of(body: Node) -> int:
+	var nm := String(body.name)
+	if nm.begins_with("Hero_"):
+		for suffix: String in HERO_EXACT_SUFFIXES:
+			if nm.ends_with(suffix):
+				return 0
+	var host := body.get_parent()
+	if host != null and String(host.name) == HERO_LANDMARKS_NODE:
+		return 0
+	if nm.begins_with("Jolt_DEM"):
+		return 1
+	if nm.begins_with("Station9_SolidFloors"):
+		return 2
+	return 0
 
 
 func _refresh_near_ground() -> void:
@@ -2499,8 +2524,9 @@ func _step_ground_lift(delta: float) -> void:
 		if hit.is_empty():
 			goal = 0.0 if _air_t > 0.5 else _lift                 # In a jump, keep it: the landing is on the same ground
 		else:
-			# Standing on a tailboard, a dock plate or a crate: the boots must feel for that surface too
-			character.foot_ground_mask = 1 | 2 | (int((hit["collider"] as CollisionObject3D).collision_layer) & (4 | 16) if hit["collider"] is CollisionObject3D else 0)
+			# Standing on a tailboard, a dock plate or a crate: the boots must feel for that surface too. Layer 1 (terrain, floors,
+			# hero stairs and AutoWalkFloors) and Layer 2 are always in the mask.
+			character.foot_ground_mask = FOOT_GROUND_MASK | (int((hit["collider"] as CollisionObject3D).collision_layer) & (4 | 16) if hit["collider"] is CollisionObject3D else 0)
 			var drawn := _drawn_ground(hit)
 			goal = 0.0 if drawn.is_empty() else float(drawn[0]) - (hit["position"] as Vector3).y
 	if _lift_snap:

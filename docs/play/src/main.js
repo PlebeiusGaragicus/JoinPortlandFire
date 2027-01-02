@@ -1228,6 +1228,9 @@ class Station9Simulator {
       this.isDriving = false;
       this.vehicles.setCockpitView(false);
       this.player.pos.copy(this.vehicles.getEngine9ExitPosition());
+      this.player.pos.y = this.world.sampleWalkHeight(this.player.pos.x, this.player.pos.z, this.player.pos.y);
+      this.player.velY = 0;
+      this.player.grounded = true;
       this.player.yaw = this.vehicles.engine9.yaw;
       this.player.root.visible = !this.firstPerson;
       this.camYaw = this.vehicles.engine9.yaw;
@@ -1336,7 +1339,10 @@ class Station9Simulator {
       this.player.root.visible = !this.firstPerson;
       const x = -30.5;
       const z = 1.6;
-      this.player.pos.set(x, this.world.sampleHeight(x, z), z);
+      const baseY = this.world.sampleHeight(x, z);
+      this.player.pos.set(x, this.world.sampleWalkHeight(x, z, baseY), z);
+      this.player.velY = 0;
+      this.player.grounded = true;
       this.player.yaw = -Math.PI * 0.42;
       this.camYaw = -Math.PI * 0.42;
       this.camPitch = 0.14;
@@ -1350,7 +1356,10 @@ class Station9Simulator {
         this.vehicles.resetEngine9(x, z, Math.PI * 0.35);
         this.camYaw = Math.PI * 0.35;
       } else {
-        this.player.pos.set(x, y, z);
+        const baseY = this.world.sampleHeight(x, z);
+        this.player.pos.set(x, Math.max(y, this.world.sampleWalkHeight(x, z, baseY)), z);
+        this.player.velY = 0;
+        this.player.grounded = true;
         this.player.yaw = Math.PI * 0.32;
         this.camYaw = Math.PI * 0.32;
       }
@@ -1362,7 +1371,10 @@ class Station9Simulator {
       this.player.root.visible = !this.firstPerson;
       const x = -36.0;
       const z = 15.0;
-      this.player.pos.set(x, this.world.sampleDriveHeight(x, z), z);
+      const baseY = this.world.sampleHeight(x, z);
+      this.player.pos.set(x, Math.max(this.world.sampleDriveHeight(x, z), this.world.sampleWalkHeight(x, z, baseY)), z);
+      this.player.velY = 0;
+      this.player.grounded = true;
       this.player.yaw = Math.PI;
       this.camYaw = Math.PI;
       this.camPitch = 0.20;
@@ -1374,7 +1386,10 @@ class Station9Simulator {
       this.player.root.visible = !this.firstPerson;
       const x = -78.0;
       const z = -149.5;
-      this.player.pos.set(x, this.world.sampleDriveHeight(x, z), z);
+      const baseY = this.world.sampleHeight(x, z);
+      this.player.pos.set(x, Math.max(this.world.sampleDriveHeight(x, z), this.world.sampleWalkHeight(x, z, baseY)), z);
+      this.player.velY = 0;
+      this.player.grounded = true;
       this.player.yaw = 0.0;
       this.camYaw = 0.0;
       this.camPitch = 0.16;
@@ -1395,7 +1410,10 @@ class Station9Simulator {
         } else {
           const px = fire.pos.x + Math.sin(aimYaw) * 15.0;
           const pz = fire.pos.z + Math.cos(aimYaw) * 15.0;
-          this.player.pos.set(px, this.world.sampleDriveHeight(px, pz), pz);
+          const baseY = this.world.sampleHeight(px, pz);
+          this.player.pos.set(px, Math.max(this.world.sampleDriveHeight(px, pz), this.world.sampleWalkHeight(px, pz, baseY)), pz);
+          this.player.velY = 0;
+          this.player.grounded = true;
           this.player.yaw = aimYaw;
           this.camYaw = aimYaw;
         }
@@ -1543,18 +1561,46 @@ class Station9Simulator {
     this.player.moveSpeed = lerp(this.player.moveSpeed, actualSpeed, Math.min(1, dt * 12));
     this.player.isSprinting = sprint;
 
+    const prevY = this.player.pos.y;
+    let jumped = false;
     if ((k.has("Space") || gp?.a) && this.player.grounded) {
       this.player.velY = 6.2;
       this.player.grounded = false;
+      jumped = true;
     }
-    this.player.velY -= 16.5 * dt;
-    this.player.pos.y += this.player.velY * dt;
 
-    const groundY = this.world.sampleHeight(this.player.pos.x, this.player.pos.z);
-    if (this.player.pos.y <= groundY) {
-      this.player.pos.y = groundY;
-      this.player.velY = 0;
-      this.player.grounded = true;
+    const walkY = this.world.sampleWalkHeight(this.player.pos.x, this.player.pos.z, prevY);
+
+    if (this.player.grounded && !jumped) {
+      const dy = walkY - prevY;
+      if (dy >= -0.42 && dy <= 0.42) {
+        // Smooth stair / ramp / porch step-up & step-down with tight anti-clip floor
+        if (dy > 0) {
+          const damped = lerp(prevY, walkY, Math.min(1, dt * 24));
+          this.player.pos.y = Math.max(damped, walkY - 0.025);
+        } else {
+          this.player.pos.y = Math.max(walkY, lerp(prevY, walkY, Math.min(1, dt * 22)));
+        }
+        this.player.velY = 0;
+        this.player.grounded = true;
+      } else if (dy < -0.42) {
+        // Stepped off an elevated landing / balcony — transition cleanly to gravity drop
+        this.player.grounded = false;
+        this.player.velY -= 16.5 * dt;
+        this.player.pos.y += this.player.velY * dt;
+      } else {
+        this.player.pos.y = walkY;
+        this.player.velY = 0;
+      }
+    } else {
+      this.player.velY -= 16.5 * dt;
+      this.player.pos.y += this.player.velY * dt;
+      const landY = this.world.sampleWalkHeight(this.player.pos.x, this.player.pos.z, Math.max(prevY, this.player.pos.y));
+      if (this.player.velY <= 0 && this.player.pos.y <= landY) {
+        this.player.pos.y = landY;
+        this.player.velY = 0;
+        this.player.grounded = true;
+      }
     }
 
     this.player.root.position.copy(this.player.pos);
@@ -1631,7 +1677,7 @@ class Station9Simulator {
         const cx = this._tmpCamTarget.x + Math.sin(this.camYaw) * Math.cos(this.camPitch) * dist;
         const cy = this._tmpCamTarget.y + Math.sin(this.camPitch) * dist + 0.65;
         const cz = this._tmpCamTarget.z + Math.cos(this.camYaw) * Math.cos(this.camPitch) * dist;
-        const minGround = this.world.sampleHeight(cx, cz) + 0.65;
+        const minGround = this.world.sampleWalkHeight(cx, cz, this.player.pos.y) + 0.65;
         this.camera.position.set(cx, Math.max(cy, minGround), cz);
         this.camera.lookAt(this._tmpCamTarget);
       }

@@ -3,6 +3,8 @@
 V16 HERO LANDMARK: BELMONT LIBRARY (1038 SE Cesar E Chavez Blvd, Portland OR)
 =============================================================================
 Blender --background --python scripts/build_v16_hero_belmont_library.py
+Geometry, collider and budget checks only (NumPy, no Blender, writes nothing):
+python3 scripts/build_v16_hero_belmont_library.py --dry-run
 Inspection sheet:
 Blender --background --python scripts/build_v16_hero_belmont_library.py \
     -- --render /tmp/v16_hero_belmont_library_sheet
@@ -32,7 +34,8 @@ Coordinate system:
   Authored 1:1 in Godot world meters (+X east, +Y up, +Z south) draped on
   godot_sim/data/sim_runtime.json["dem"], exported to
   godot_sim/assets_v4/v16_hero_belmont_library.glb (mounts at Vector3.ZERO).
-  Jolt Layer-2 collision & floor markers travel under BelmontLibrary_Markers.
+  Jolt colliders travel under BelmontLibrary_Markers: BOX_* walls, FLOOR_* plaza,
+  beds, terrace and every stair tread, RAMP_* the ADA ramp and the portico flight.
 """
 import json
 import math
@@ -43,10 +46,53 @@ import sys
 import zlib
 from pathlib import Path
 
-import bpy
 import numpy as np
-from mathutils import Matrix, Vector
-from mathutils.geometry import tessellate_polygon
+
+try:
+    import bpy
+    from mathutils import Matrix, Vector
+    from mathutils.geometry import tessellate_polygon
+except ImportError:                    # --dry-run outside Blender: geometry, colliders and budget only, nothing written
+    if "--dry-run" not in sys.argv:
+        raise
+    bpy = None
+
+    class Matrix:
+        def __init__(self, rows):
+            self.rows = rows
+
+        @staticmethod
+        def Rotation(a, n, axis):
+            assert n == 3 and axis == "Y"
+            c, s = math.cos(a), math.sin(a)
+            return np.array([[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]])
+
+    def Vector(v):
+        return np.array(v, dtype=float)
+
+    def tessellate_polygon(loops):
+        """Ear clipping, same triangle count as mathutils for the simple roof outlines used here."""
+        P = [(float(q[0]), float(q[1])) for q in loops[0]]
+        idx = list(range(len(P)))
+        area = sum(P[i][0] * P[(i + 1) % len(P)][1] - P[(i + 1) % len(P)][0] * P[i][1] for i in range(len(P)))
+        sgn = 1.0 if area > 0 else -1.0
+        cr = lambda a, b, c: (P[b][0] - P[a][0]) * (P[c][1] - P[a][1]) - (P[b][1] - P[a][1]) * (P[c][0] - P[a][0])
+        out = []
+        while len(idx) > 3:
+            for k in range(len(idx)):
+                a, b, c = idx[k - 1], idx[k], idx[(k + 1) % len(idx)]
+                if cr(a, b, c) * sgn <= 1e-12:
+                    continue
+                if any(cr(a, b, p) * sgn >= 0 and cr(b, c, p) * sgn >= 0 and cr(c, a, p) * sgn >= 0 for p in idx if p not in (a, b, c)):
+                    continue
+                out.append((a, b, c))
+                idx.pop(k)
+                break
+            else:
+                out.append(tuple(idx[:3]))
+                idx.pop(1)
+        out.append(tuple(idx))
+        return out
 
 # =============================================================================
 # 1. CONSTANTS, PATHS & REAL-WORLD FOOTPRINT GROUND TRUTH
@@ -144,6 +190,29 @@ L_CANOPY_Y = B + 3.92
 L_ROOF_TOP = B + 5.42
 
 
+# Walkable plaza layout, shared by the mesh (build_civic_plaza) and the colliders (build_markers)
+TERRACE_Y = FLOOR_Y - 0.01                                     # Bora entry terrace and ADA landing
+COURT = (-35.65, -32.70, -521.92, -519.10)                     # entry terrace outside the sliding doors
+RAMP_X = (-36.95, -35.55)
+RAMP_Z_BOT, RAMP_Z_TOP, LANDING_Z = -514.2, -519.4, -521.65
+RAMP_Y_BOT = dem(0.5 * (RAMP_X[0] + RAMP_X[1]), RAMP_Z_BOT) + WALK
+STEP_N, STEP_TREAD, STEP_X0 = 3, 0.36, -37.05                  # 1924 portico steps; the top one is the door landing
+STEP_Z = (PZ_N + 0.15, PZ_S - 0.15)
+STEP_Y0 = dem(-36.9, -509.9) + WALK
+STEP_R = (FLOOR_Y - STEP_Y0) / STEP_N
+PORTICO_DOOR_U, PORTICO_DOOR_D = 0.92, 0.52                    # door reveal: inset from each portico corner, depth
+SIGN = (-37.85, -512.55, 0.22)                                 # monument sign x, z, yaw (1.1 m clear of the ramp foot)
+PLAZA_DRAPES = (                                               # x0, x1, z0, z1, all at dem + WALK
+    (-39.0, -34.2, -533.0, -499.4), (-34.5, -15.8, -500.5, -499.1), (-18.5, -15.8, -522.0, -500.5),
+)
+BEDS = (
+    (-36.2, -34.6, -507.2, -500.6),   # SW Historic facade planter bed (Chavez)
+    (-35.2, -34.4, -518.6, -512.5),   # Middle Chavez planter bed beside ADA ramp
+    (-35.2, -22.0, -533.4, -532.0),   # North Salmon pavilion border bed
+    (-33.8, -19.2, -500.2, -499.2),   # South Taylor border bed
+    (-18.3, -16.9, -519.2, -502.4),   # East Rear Reading Garden lush bed
+)
+
 # =============================================================================
 # 3. COLOR PALETTE & MESH BUCKET ENGINE
 # =============================================================================
@@ -210,6 +279,12 @@ def V(*a):
 
 
 def face(mat, pts, uvs, cols, smooth=False):
+    keep = [k for k in range(len(pts)) if np.abs(V(*pts[k]) - V(*pts[k - 1])).sum() > 1e-6]
+    if len(keep) < len(pts):           # a quad with two corners in one place (roof fascia ends) is written as a triangle
+        if len(keep) < 3:
+            return
+        pts, uvs = [pts[k] for k in keep], [uvs[k] for k in keep]
+        cols = cols if isinstance(cols[0], (int, float)) else [cols[k] for k in keep]
     b = BUCKETS.setdefault((OBJ, mat), Bucket())
     i = len(b.v)
     b.v += [tuple(p) for p in pts]
@@ -424,11 +499,6 @@ def mark(name, pos, yaw=0.0, scale=(1.0, 1.0, 1.0), basis=None):
 def solid_box(x0, x1, y0, y1, z0, z1):
     idx = sum(1 for m in MARK if m[0].startswith("BOX_"))
     mark(f"BOX_{idx:03d}", ((x0 + x1) * 0.5, (y0 + y1) * 0.5, (z0 + z1) * 0.5), 0.0, (x1 - x0, y1 - y0, z1 - z0))
-
-
-def floor_box(x0, x1, y_top, z0, z1, thick=0.28):
-    idx = sum(1 for m in MARK if m[0].startswith("FLOOR_"))
-    mark(f"FLOOR_{idx:03d}", ((x0 + x1) * 0.5, y_top - thick * 0.5, (z0 + z1) * 0.5), 0.0, (x1 - x0, thick, z1 - z0))
 
 
 # =============================================================================
@@ -1842,6 +1912,9 @@ def build_civic_plaza():
     # Vertical apron under entry terrace
     quad("BL_Concrete", [(-35.65, B - 0.4, -521.92), (-35.65, B - 0.4, -519.10),
                          (-35.65, FLOOR_Y - 0.01, -519.10), (-35.65, FLOOR_Y - 0.01, -521.92)], CONC_CURB)
+    # South riser of the terrace, between the ramp cheek and the 1924 north wall
+    quad("BL_Concrete", [(-35.65, B - 0.4, -519.10), (HX_W, B - 0.4, -519.10),
+                         (HX_W, TERRACE_Y, -519.10), (-35.65, TERRACE_Y, -519.10)], CONC_CURB)
 
     # South Taylor perimeter apron & East rear garden walkway
     drape("BL_Concrete", -34.5, -15.8, -500.5, -499.1, WALK, step=3.5, col=CONC_PLAZA)
@@ -1851,10 +1924,9 @@ def build_civic_plaza():
 
     # ------------------------------------------------------------------ Accessible ADA Entry Ramp & Brushed Steel Handrails
     # Runs smoothly north along X = -36.95 .. -35.55 from Z = -514.2 (plaza grade) up to Z = -519.5 (entry court FLOOR_Y)!
-    rx0, rx1 = -36.95, -35.55
-    rz_bot, rz_top = -514.2, -519.4
-    y_bot = dem(0.5 * (rx0 + rx1), rz_bot) + WALK
-    y_top = FLOOR_Y - 0.01
+    rx0, rx1 = RAMP_X
+    rz_bot, rz_top = RAMP_Z_BOT, RAMP_Z_TOP
+    y_bot, y_top = RAMP_Y_BOT, TERRACE_Y
     # Sloped concrete ramp surface & solid cheek walls
     quad("BL_Concrete", [(rx0, y_bot, rz_bot), (rx1, y_bot, rz_bot), (rx1, y_top, rz_top), (rx0, y_top, rz_top)], CONC_STEP)
     quad("BL_Concrete", [(rx0, y_bot - 0.45, rz_top), (rx0, y_bot - 0.45, rz_bot), (rx0, y_bot, rz_bot), (rx0, y_top, rz_top)], CONC_CURB)
@@ -1881,13 +1953,12 @@ def build_civic_plaza():
             cyl("BL_Metal", (hx, y_top - 0.02, -521.55), (hx, y_top + 0.90, -521.55), 0.022, 0.022, 5, STEEL_BRUSHED, cap=False)
 
     # Broad civic granite/concrete steps up to the 1924 Historic Chavez Portico
-    ps_y0 = dem(-36.9, -509.9) + WALK
-    for st in range(3):
-        frac = (st + 1) / 3.0
-        sy = ps_y0 + (FLOOR_Y - ps_y0) * frac
-        sx_w = -37.05 + st * 0.36
+    ps_y0 = STEP_Y0
+    for st in range(STEP_N):
+        sy = ps_y0 + STEP_R * (st + 1)
+        sx_w = STEP_X0 + st * STEP_TREAD
         box("BL_Concrete", (0.5 * (sx_w + PX_W), 0.5 * (ps_y0 - 0.10 + sy), 0.5 * (PZ_N + PZ_S)),
-            (PX_W - sx_w, sy - (ps_y0 - 0.10), PZ_S - PZ_N - 0.30), CONC_STEP, skip="b")
+            (PX_W - sx_w, sy - (ps_y0 - 0.10), STEP_Z[1] - STEP_Z[0]), CONC_STEP, skip="b")
     # Center brushed steel stair handrail on historic steps
     zc_p = 0.5 * (PZ_N + PZ_S)
     cyl("BL_Metal", (-36.95, ps_y0 + 0.88, zc_p), (PX_W - 0.05, FLOOR_Y + 0.88, zc_p), 0.022, 0.022, 5, STEEL_BRUSHED)
@@ -1899,7 +1970,7 @@ def build_civic_plaza():
     book_drop_bin(-37.85, -520.6, yaw=-0.12)
 
     # Crisp Civic Monument Sign: BELMONT LIBRARY — 1038 SE CESAR E CHAVEZ BLVD
-    civic_monument_sign(-37.85, -513.2, yaw=0.22)
+    civic_monument_sign(SIGN[0], SIGN[1], yaw=SIGN[2])
 
     # 4 Sculpted concrete & western red cedar civic benches + 2 architectural cedar entry planters
     civic_bench(-37.85, -524.2, yaw=math.pi * 0.5)
@@ -1907,7 +1978,7 @@ def build_civic_plaza():
     civic_bench(-37.85, -504.2, yaw=math.pi * 0.5)
     civic_bench(-16.95, -510.2, yaw=math.pi * 0.5)
 
-    for px_p, pz_p in ((-36.2, -522.4), (-36.2, -518.6)):
+    for px_p, pz_p in ((-36.2, -522.4), (-37.55, -518.4)):      # second one stands beside the ADA ramp, not on it
         py = dem(px_p, pz_p) + WALK
         box("BL_Concrete", (px_p, py + 0.26, pz_p), (0.92, 0.52, 0.92), CONC_CURB, skip="b")
         box("BL_CedarSiding", (px_p, py + 0.28, pz_p), (0.96, 0.38, 0.96), CEDAR_RICH, skip="tb")
@@ -1930,14 +2001,7 @@ def build_civic_plaza():
         bollard_light(bx, bz)
 
     # ------------------------------------------------------------------ Low PNW Fern & Rhododendron Landscaped Beds
-    beds = [
-        (-36.2, -34.6, -507.2, -500.6),   # SW Historic facade planter bed (Chavez)
-        (-35.2, -34.4, -518.6, -512.5),   # Middle Chavez planter bed beside ADA ramp
-        (-35.2, -22.0, -533.4, -532.0),   # North Salmon pavilion border bed
-        (-33.8, -19.2, -500.2, -499.2),   # South Taylor border bed
-        (-18.3, -16.9, -519.2, -502.4),   # East Rear Reading Garden lush bed
-    ]
-    for x0, x1, z0, z1 in beds:
+    for x0, x1, z0, z1 in BEDS:
         drape("BL_BarkDust", x0 + 0.12, x1 - 0.12, z0 + 0.12, z1 - 0.12, KERB - 0.02, step=3.2)
         for a, b, c, d in (
             (x0, x1, z0, z0 + 0.13), (x0, x1, z1 - 0.13, z1),
@@ -1978,11 +2042,58 @@ def build_civic_plaza():
 # =============================================================================
 # 10. JOLT LAYER-2 COLLIDERS & FLOOR MARKERS (BelmontLibrary_Markers)
 # =============================================================================
+def add(kind, c, size, yaw=0.0, basis=None):
+    idx = sum(1 for m in MARK if m[0].startswith(kind + "_"))
+    mark(f"{kind}_{idx:03d}", c, yaw, size, basis)
+
+
+def floor_solid(x0, x1, y_top, z0, z1):
+    """Level walkable block, buried 0.30 m below the lowest DEM point under it."""
+    lo = min(dem(x, z) for x in (x0, x1) for z in (z0, z1)) - 0.30
+    add("FLOOR", ((x0 + x1) * 0.5, (lo + y_top) * 0.5, (z0 + z1) * 0.5), (x1 - x0, y_top - lo, z1 - z0))
+
+
+def draped_floor(x0, x1, z0, z1, lift, tol=0.012, t=0.55, depth=0):
+    """FLOOR_ slabs whose tilted tops follow dem + lift within tol (split until they do); undersides 0.3 m below the DEM."""
+    xm, zm = (x0 + x1) * 0.5, (z0 + z1) * 0.5
+    P = np.array([(x - xm, z - zm, dem(x, z) + lift) for x in np.linspace(x0, x1, 9) for z in np.linspace(z0, z1, 9)])
+    A = np.c_[P[:, :2], np.ones(len(P))]
+    a, b, c = np.linalg.lstsq(A, P[:, 2], rcond=None)[0]
+    if np.abs(A @ (a, b, c) - P[:, 2]).max() > tol and depth < 6:
+        halves = ((x0, xm, z0, z1), (xm, x1, z0, z1)) if x1 - x0 >= z1 - z0 else ((x0, x1, z0, zm), (x0, x1, zm, z1))
+        for h in halves:
+            draped_floor(*h, lift, tol, t, depth + 1)
+        return
+    ey = V(-a, 1.0, -b)
+    ey /= np.linalg.norm(ey)
+    ex = V(1.0, a, 0.0)
+    ex /= np.linalg.norm(ex)
+    ez = np.cross(ex, ey)
+    q = [V(sx * (x1 - x0) * 0.5, a * sx * (x1 - x0) * 0.5 + b * sz * (z1 - z0) * 0.5, sz * (z1 - z0) * 0.5) for sx in (-1, 1) for sz in (-1, 1)]
+    size = (2.0 * max(abs(k @ ex) for k in q), t, 2.0 * max(abs(k @ ez) for k in q))
+    add("FLOOR", V(xm, c, zm) - ey * (t * 0.5), size, basis=np.column_stack([ex, ey, ez]))
+
+
+def slope_ramp(p_hi, p_lo, width, t=0.25):
+    """RAMP_ box whose top face centreline runs exactly from p_hi down to p_lo."""
+    p_hi, p_lo = V(*p_hi), V(*p_lo)
+    L = float(np.linalg.norm(p_lo - p_hi))
+    ex = (p_lo - p_hi) / L
+    ey = V(0.0, 1.0, 0.0) - ex * ex[1]
+    ey /= np.linalg.norm(ey)
+    add("RAMP", (p_hi + p_lo) * 0.5 - ey * (t * 0.5), (L + 0.02, t, width), basis=np.column_stack([ex, ey, np.cross(ex, ey)]))
+
+
 def build_markers():
-    """Exact BOX_* solid walls & FLOOR_* walkable plaza/terrace markers."""
+    """BOX_* walls with both entrances left open; FLOOR_* / RAMP_* under the whole plaza, steps, ramp and terrace."""
     # Historic 1924 Brick Wing solid perimeter walls & roof mass
     solid_box(HX_W, HX_E, FOUND_LO, H_RIDGE_Y, HZ_N, HZ_S)
-    solid_box(PX_W, PX_E, FOUND_LO, H_EAVE_Y, PZ_N, PZ_S)
+    # Chavez portico: two piers, header and the mass behind the doors, so the 0.52 m door reveal can be walked into
+    dz0, dz1, dx = PZ_N + PORTICO_DOOR_U, PZ_S - PORTICO_DOOR_U, PX_W + PORTICO_DOOR_D
+    solid_box(dx, PX_E, FOUND_LO, H_EAVE_Y, PZ_N, PZ_S)
+    solid_box(PX_W, dx, FOUND_LO, H_EAVE_Y, PZ_N, dz0)
+    solid_box(PX_W, dx, FOUND_LO, H_EAVE_Y, dz1, PZ_S)
+    solid_box(PX_W, dx, H_FRIEZE_BOT - 0.10, H_EAVE_Y, dz0, dz1)
 
     # North Mass-Timber & Glass Pavilion solid perimeter & roof mass
     solid_box(NX_W, NX_E, FOUND_LO, N_CROWN_Y, NZ_N, NZ_S)
@@ -1998,16 +2109,123 @@ def build_markers():
     solid_box(LX_W + 3.2, LX_E, FOUND_LO, L_ROOF_TOP, LZ_N, LZ_S)
 
     # Plaza furniture collision boxes (Monument Sign & Book Drop)
-    y_ms = dem(-37.85, -513.2) + WALK
-    solid_box(-39.2, -36.5, y_ms, y_ms + 1.72, -513.5, -512.9)
+    y_ms = dem(*SIGN[:2]) + WALK
+    add("BOX", (SIGN[0], y_ms + 0.86, SIGN[1]), (2.94, 1.72, 0.48), SIGN[2])
     y_bd = dem(-37.85, -520.6) + WALK
     solid_box(-38.35, -37.35, y_bd, y_bd + 1.35, -521.1, -520.1)
 
-    # FLOOR_* walkable plaza, entry court, ADA ramp landing & interior floor markers
-    floor_box(-39.0, -34.2, dem(-36.6, -516.0) + WALK, -533.0, -499.4)
-    floor_box(-35.65, -32.70, FLOOR_Y - 0.01, -521.92, -519.10)
-    floor_box(-36.95, -35.55, FLOOR_Y - 0.01, -521.65, -514.20)
-    floor_box(-32.73, -18.54, FLOOR_Y, -531.84, -500.35)
+    # Plaza, Taylor apron, rear garden walk (tilted with the DEM) and the raised planting beds
+    for r in PLAZA_DRAPES:
+        draped_floor(*r, WALK)
+    for r in BEDS:
+        draped_floor(*r, KERB - 0.01)
+    # Bora entrance: terrace, ADA landing, ADA ramp, interior floor
+    floor_solid(COURT[0], COURT[1], TERRACE_Y, COURT[2], COURT[3])
+    floor_solid(RAMP_X[0], RAMP_X[1], TERRACE_Y, LANDING_Z, RAMP_Z_TOP)
+    xc = 0.5 * (RAMP_X[0] + RAMP_X[1])
+    slope_ramp((xc, TERRACE_Y, RAMP_Z_TOP), (xc, RAMP_Y_BOT, RAMP_Z_BOT), RAMP_X[1] - RAMP_X[0])
+    # Interior floor, wing by wing (one big slab used to stick out over the south-east notch of the footprint)
+    for r in ((NX_W, NX_E, NZ_N, NZ_S), (LX_W, EX_E, LZ_N, LZ_S), (HX_W, HX_E, HZ_N, HZ_S), (EX_W, EX_E, EZ_N, EZ_S)):
+        floor_solid(r[0], r[1], FLOOR_Y, r[2], r[3])
+    # 1924 portico: one block per stone tread, the door landing through the reveal, and one ramp grazing every nosing
+    for st in range(STEP_N - 1):
+        x0 = STEP_X0 + st * STEP_TREAD
+        floor_solid(x0, x0 + STEP_TREAD, STEP_Y0 + STEP_R * (st + 1), *STEP_Z)
+    x_land, zc = STEP_X0 + (STEP_N - 1) * STEP_TREAD, 0.5 * (STEP_Z[0] + STEP_Z[1])
+    floor_solid(x_land, PX_W, FLOOR_Y, *STEP_Z)
+    floor_solid(PX_W - 0.02, dx, FLOOR_Y, dz0, dz1)
+    slope_ramp((x_land, FLOOR_Y, zc), (STEP_X0 - STEP_TREAD, STEP_Y0, zc), STEP_Z[1] - STEP_Z[0])
+
+
+def marker_counts():
+    cnt = {k: sum(m[0].startswith(k + "_") for m in MARK) for k in ("BOX", "FLOOR", "RAMP")}
+    assert sum(cnt.values()) == len(MARK) == len({m[0] for m in MARK}), f"duplicate or unknown marker names: {cnt}"
+    assert cnt["BOX"] >= 6 and cnt["FLOOR"] >= 12 and cnt["RAMP"] >= 2, f"insufficient markers: {cnt}"
+    return cnt
+
+
+def _overlap(ca, Ra, ha, cb, Rb, hb, eps=2e-3):
+    """Separating-axis test of two oriented boxes; touching faces do not count."""
+    axes = [Ra[:, i] for i in range(3)] + [Rb[:, i] for i in range(3)] + [np.cross(Ra[:, i], Rb[:, j]) for i in range(3) for j in range(3)]
+    for ax in axes:
+        n = float(np.linalg.norm(ax))
+        if n < 1e-6:
+            continue
+        ax = ax / n
+        if abs(ax @ (cb - ca)) >= np.abs(ax @ Ra) @ ha + np.abs(ax @ Rb) @ hb - eps:
+            return False
+    return True
+
+
+def audit_walkable(step=0.10):
+    """Samples every walkable surface of the plaza: the highest FLOOR_/RAMP_ top must match what is drawn there."""
+    walk = [(V(*p), np.array(R, float), V(*sc) * 0.5) for n, p, R, sc in MARK if n.startswith(("FLOOR_", "RAMP_"))]
+    boxes = [(n, V(*p), np.array(R, float), V(*sc) * 0.5) for n, p, R, sc in MARK if n.startswith("BOX_")]
+
+    def top(x, z):
+        """Highest collider top on the vertical line through each (x, z)."""
+        best = np.full(len(x), -np.inf)
+        for c, R, h in walk:
+            y = c[1] + h[1] / R[1, 1] - (R[0, 1] * (x - c[0]) + R[2, 1] * (z - c[2])) / R[1, 1]
+            q = np.column_stack([x - c[0], y - c[1], z - c[2]]) @ R
+            hit = (np.abs(q[:, 0]) <= h[0] + 2e-3) & (np.abs(q[:, 2]) <= h[2] + 2e-3)
+            best = np.where(hit, np.maximum(best, y), best)
+        return best
+
+    level = lambda v: (lambda x, z: np.full(len(x), v))
+    drape_y = lambda lift: (lambda x, z: np.array([dem(a, b) for a, b in zip(x, z)]) + lift)
+    surf = [("plaza, aprons, garden walk", r, drape_y(WALK)) for r in PLAZA_DRAPES]
+    surf += [("planting beds", r, drape_y(KERB - 0.01)) for r in BEDS]
+    surf += [("Bora entry terrace", COURT, level(TERRACE_Y)), ("ADA landing", (*RAMP_X, LANDING_Z, RAMP_Z_TOP), level(TERRACE_Y)),
+             ("ADA ramp", (*RAMP_X, RAMP_Z_TOP, RAMP_Z_BOT),
+              lambda x, z: RAMP_Y_BOT + (TERRACE_Y - RAMP_Y_BOT) * (z - RAMP_Z_BOT) / (RAMP_Z_TOP - RAMP_Z_BOT))]
+    for st in range(STEP_N):
+        x0 = STEP_X0 + st * STEP_TREAD
+        surf.append((f"portico step {st + 1}", (x0, x0 + STEP_TREAD if st < STEP_N - 1 else PX_W, *STEP_Z), level(STEP_Y0 + STEP_R * (st + 1))))
+    surf.append(("portico door reveal", (PX_W, PX_W + PORTICO_DOOR_D, PZ_N + PORTICO_DOOR_U, PZ_S - PORTICO_DOOR_U), level(FLOOR_Y)))
+
+    def drawn(x, z):
+        best = np.full(len(x), -np.inf)
+        for _, (x0, x1, z0, z1), fn in surf:
+            k = (x >= x0 - 2e-3) & (x <= x1 + 2e-3) & (z >= z0 - 2e-3) & (z <= z1 + 2e-3)
+            best[k] = np.maximum(best[k], fn(x[k], z[k]))
+        return best
+
+    rows = {}
+    for name, (x0, x1, z0, z1), fn in surf:
+        nx, nz = max(2, math.ceil((x1 - x0) / step)), max(2, math.ceil((z1 - z0) / step))
+        gx, gz = np.meshgrid(x0 + (np.arange(nx) + 0.5) * (x1 - x0) / nx, z0 + (np.arange(nz) + 0.5) * (z1 - z0) / nz)
+        x, z = gx.ravel(), gz.ravel()
+        want, have = drawn(x, z), top(x, z)
+        buried = np.zeros(len(x), bool)                # drawn under a wall: no one can stand there
+        for _, p, R, h in boxes:
+            buried |= (np.abs(np.column_stack([x - p[0], want + 0.05 - p[1], z - p[2]]) @ R) <= h).all(1)
+        # a smooth ramp may stand up to one riser over the tread it bridges, never below it
+        flight = (x > STEP_X0 - STEP_TREAD - 0.02) & (x < PX_W) & (z > STEP_Z[0]) & (z < STEP_Z[1])
+        hi = np.where(flight, STEP_R + 0.005, 0.03)
+        bad = ((have < want - 0.03) | (have > want + hi)) & ~buried
+        if bad.any():
+            for k in np.flatnonzero(bad)[::max(1, int(bad.sum()) // 6)]:
+                print(f"    {name}: off at x={x[k]:.2f} z={z[k]:.2f} drawn {want[k]:.3f} collider {have[k]:.3f}")
+        cell = (x1 - x0) * (z1 - z0) / (nx * nz)
+        a, b = rows.get(name, (0.0, 0.0))
+        rows[name] = (a + (x1 - x0) * (z1 - z0), b + cell * bad.sum())
+    print("  [WALKABLE AUDIT v16_hero_belmont_library.glb]")
+    for name, (area, bad) in rows.items():
+        print(f"    {name:<28s} {area:7.2f} m2   uncollided {bad:.2f} m2")
+    assert sum(b for _, b in rows.values()) == 0.0, "walkable surface without an exact FLOOR_/RAMP_"
+
+    # Nothing on Layer 2 may stand in an entrance, on the steps or ramp, or within 0.9 m of their foot
+    zones = [("portico steps + reveal", (STEP_X0 - 0.90, PX_W, FLOOR_Y + 0.02, FLOOR_Y + 2.0, *STEP_Z)),
+             ("portico doorway", (PX_W, PX_W + PORTICO_DOOR_D, FLOOR_Y + 0.02, FLOOR_Y + 2.4, PZ_N + PORTICO_DOOR_U, PZ_S - PORTICO_DOOR_U)),
+             ("ADA ramp + foot", (*RAMP_X, TERRACE_Y + 0.02, FLOOR_Y + 2.0, LANDING_Z, RAMP_Z_BOT + 0.90)),
+             ("Bora terrace + sliding doors", (RAMP_X[0], LX_W + 1.0, FLOOR_Y + 0.02, FLOOR_Y + 2.4, -521.24, -519.76))]
+    for what, (x0, x1, y0, y1, z0, z1) in zones:
+        c, h = V((x0 + x1) * 0.5, (y0 + y1) * 0.5, (z0 + z1) * 0.5), V((x1 - x0) * 0.5, (y1 - y0) * 0.5, (z1 - z0) * 0.5)
+        for n, p, R, hb in boxes:
+            assert not _overlap(c, np.eye(3), h, p, R, hb), f"{n} blocks the {what}"
+    assert STEP_R <= 0.18 and STEP_TREAD >= 0.34
+    print(f"    steps {STEP_N} x {STEP_R:.3f} m rise, {STEP_TREAD} m treads; ADA ramp 1:{(RAMP_Z_BOT - RAMP_Z_TOP) / (TERRACE_Y - RAMP_Y_BOT):.0f}; no BOX_ in any entrance")
 
 
 # =============================================================================
@@ -2079,6 +2297,29 @@ def patch_glb_materials(path):
     path.write_bytes(struct.pack("<4sII", b"glTF", 2, 20 + len(s) + len(rest)) + struct.pack("<I4s", len(s), b"JSON") + s + rest)
 
 
+def check_bounds(lo, hi):
+    assert -40.5 <= lo[0] <= -35.8 and -16.8 <= hi[0] <= -14.5, f"Unexpected X bounds: {lo[0]:.2f}..{hi[0]:.2f}"
+    assert -534.5 <= lo[2] <= -531.5 and -500.5 <= hi[2] <= -497.5, f"Unexpected Z bounds: {lo[2]:.2f}..{hi[2]:.2f}"
+    assert 49.5 <= lo[1] <= 51.6 and 60.5 <= hi[1] <= 61.6, f"Unexpected Y bounds: {lo[1]:.2f}..{hi[1]:.2f}"
+
+
+def dry_run():
+    """Mesh, collider and budget checks without Blender; textures and the GLB are not produced."""
+    tris, lo, hi = 0, np.full(3, 1e9), np.full(3, -1e9)
+    for key, b in BUCKETS.items():
+        v = np.array(b.v, float)
+        assert np.isfinite(v).all() and np.isfinite(np.array(b.uv, float)).all(), f"non-finite data in {key}"
+        t = np.array([(f[0], f[i], f[i + 1]) for f in b.f for i in range(1, len(f) - 1)])
+        area = np.linalg.norm(np.cross(v[t[:, 1]] - v[t[:, 0]], v[t[:, 2]] - v[t[:, 0]]), axis=1) * 0.5
+        assert area.min() > 1e-7, f"{int((area <= 1e-7).sum())} degenerate triangles in {key}"
+        tris, lo, hi = tris + len(t), np.minimum(lo, v.min(0)), np.maximum(hi, v.max(0))
+    assert MIN_TRIS <= tris <= MAX_TRIS, f"Triangle count {tris} outside [{MIN_TRIS}, {MAX_TRIS}]"
+    check_bounds(lo, hi)
+    cnt = marker_counts()
+    print(f"  {tris:,} tris, 0 degenerate   X=[{lo[0]:.2f} .. {hi[0]:.2f}]  Y=[{lo[1]:.2f} .. {hi[1]:.2f}]  Z=[{lo[2]:.2f} .. {hi[2]:.2f}]")
+    print(f"dry run passed, markers {len(MARK)} " + " ".join(f"{k} {v}" for k, v in cnt.items()) + " (nothing written)")
+
+
 def verify_glb(path):
     """Re-imports exported GLB cleanly and validates non-black PNGs, exact bounds, markers & tri budget."""
     data = path.read_bytes()
@@ -2111,22 +2352,21 @@ def verify_glb(path):
     node_names = {n["name"] for n in g.get("nodes", [])}
     box_cnt = sum(1 for nm in node_names if nm.startswith("BOX_"))
     flr_cnt = sum(1 for nm in node_names if nm.startswith("FLOOR_"))
+    rmp_cnt = sum(1 for nm in node_names if nm.startswith("RAMP_"))
 
     print(f"\n== Verifying {path.name} ==")
     print(f"    Size      : {path.stat().st_size / 1e6:.2f} MB")
     print(f"    Triangles : {total_tris:,} (required {MIN_TRIS:,}..{MAX_TRIS:,})")
     print(f"    Materials : {len(g['materials'])}  ({[m['name'] for m in g['materials']]})")
-    print(f"    Markers   : BelmontLibrary_Markers ({box_cnt} BOX_*, {flr_cnt} FLOOR_*)")
+    print(f"    Markers   : BelmontLibrary_Markers ({box_cnt} BOX_*, {flr_cnt} FLOOR_*, {rmp_cnt} RAMP_*)")
     print(f"    X span    : {lo[0]:+.2f} .. {hi[0]:+.2f}  (W {hi[0] - lo[0]:.2f} m)")
     print(f"    Y span    : {lo[1]:+.2f} .. {hi[1]:+.2f}  (H {hi[1] - lo[1]:.2f} m, top above B={hi[1] - B:.2f} m)")
     print(f"    Z span    : {lo[2]:+.2f} .. {hi[2]:+.2f}  (D {hi[2] - lo[2]:.2f} m)")
 
     assert "BelmontLibrary_Markers" in node_names, "Missing BelmontLibrary_Markers empty"
-    assert box_cnt >= 6 and flr_cnt >= 3, f"Insufficient markers: BOX={box_cnt}, FLOOR={flr_cnt}"
+    assert {"BOX": box_cnt, "FLOOR": flr_cnt, "RAMP": rmp_cnt} == marker_counts(), "markers lost in export"
     assert MIN_TRIS <= total_tris <= MAX_TRIS, f"Triangle count {total_tris} outside [{MIN_TRIS}, {MAX_TRIS}]"
-    assert -40.5 <= lo[0] <= -35.8 and -16.8 <= hi[0] <= -14.5, f"Unexpected X bounds: {lo[0]:.2f}..{hi[0]:.2f}"
-    assert -534.5 <= lo[2] <= -531.5 and -500.5 <= hi[2] <= -497.5, f"Unexpected Z bounds: {lo[2]:.2f}..{hi[2]:.2f}"
-    assert 49.5 <= lo[1] <= 51.6 and 60.5 <= hi[1] <= 61.6, f"Unexpected Y bounds: {lo[1]:.2f}..{hi[1]:.2f}"
+    check_bounds(lo, hi)
 
     # Verify glass & cutout material flags
     mat_map = {m["name"]: m for m in g["materials"]}
@@ -2287,18 +2527,26 @@ def render_inspection_sheet(out_dir, glb_path):
 # =============================================================================
 # 13. MAIN ENTRY POINT
 # =============================================================================
+def build_geometry():
+    build_historic_1924()
+    build_timber_pavilion()
+    build_interior()
+    build_civic_plaza()
+    build_markers()
+    audit_walkable()
+
+
 def main():
+    if "--dry-run" in sys.argv:
+        build_geometry()
+        return dry_run()
     bpy.ops.wm.read_factory_settings(use_empty=True)
     shutil.rmtree(TMP, ignore_errors=True)
     TMP.mkdir(parents=True, exist_ok=True)
     OUT.parent.mkdir(parents=True, exist_ok=True)
 
     print("Building Belmont Library (1038 SE Cesar E Chavez Blvd)...", flush=True)
-    build_historic_1924()
-    build_timber_pavilion()
-    build_interior()
-    build_civic_plaza()
-    build_markers()
+    build_geometry()
 
     mats = make_materials()
     _, stats = to_blender_objects(mats)
@@ -2327,4 +2575,5 @@ if __name__ == "__main__":
     try:
         main()
     finally:
-        shutil.rmtree(TMP, ignore_errors=True)
+        if bpy is not None:
+            shutil.rmtree(TMP, ignore_errors=True)

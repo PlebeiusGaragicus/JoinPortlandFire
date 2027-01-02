@@ -30,7 +30,13 @@ const WALKIN_DOOR_MIN_W: float = 1.65      # Generous >= 1.35m snag-free clear d
 const WALKIN_DOOR_CLEAR_H: float = 2.50    # Generous >= 2.45m clear vertical doorway opening!
 const WALKIN_WALL_T: float = 0.26
 const WALKIN_FLOOR_T: float = 0.36
-const WALKIN_RAMP_MAX_DEG: float = 18.0
+const WALKIN_RAMP_MAX_DEG: float = 28.0    # Strictly <= 32 deg smooth climbable entry slope matching exterior steps
+const WALKIN_THRESHOLD_IN_OVERLAP: float = 0.42  # >= +0.35m overlap inside interior oak floor (zero doorframe seam!)
+const WALKIN_RAMP_EXTRA_W: float = 0.44    # Generous >= door_w + 0.30m ramp & bridge width
+const WALKIN_STEP_MIN_ELEV: float = 0.12   # Threshold above exterior DEM/sidewalk requiring architectural entry steps
+const WALKIN_STEP_MAX_RISER: float = 0.18  # Max architectural riser height (<= 0.18m)
+const WALKIN_STEP_TREAD: float = 0.34      # Min architectural tread depth (>= 0.30m)
+const WALKIN_STOOP_DEPTH: float = 0.36     # Top landing stoop depth outside doorway threshold
 
 # Pitched roofs. Building records are rounded to 0.1 m and say nothing about hip or gable ends, so the planes are read
 # from the roof meshes on screen and the collider is the same surface, whatever build_v4_pbr_world.py drew.
@@ -74,6 +80,8 @@ var _cell_hydrants: Dictionary = {}    # Vector2i -> Array of [gx, gy, gz]
 var _cell_powerpoles: Dictionary = {}  # Vector2i -> Array of [gx, gy, gz]              (3,013 PGE wood power poles)
 var _cell_signposts: Dictionary = {}   # Vector2i -> Array of [gx, gy, gz]              (STOP/Speed/PedBike/StreetName posts)
 var _cell_trafpoles: Dictionary = {}   # Vector2i -> Array of [gx, gy, gz]              (TriMet stops, gantries)
+var _cell_porch_steps: Dictionary = {} # Vector2i -> Array of [Transform3D, Vector3]    (Layer-1 residential porch stair colliders)
+var _porch_step_collider_count: int = 0
 
 var _loaded_cells: Dictionary = {}    # Vector2i -> Node3D
 var _last_cell: Vector2i = Vector2i(999999, 999999)
@@ -271,6 +279,34 @@ func _put(dict: Dictionary, x: float, z: float, rec) -> void:
 	if not dict.has(key):
 		dict[key] = []
 	dict[key].append(rec)
+
+
+## Registers a lean Layer-1 (collision_layer = 1, collision_mask = 0) BoxShape3D porch stair/landing collider
+## into the 72m spatial cell hash so players and NPCs walk solidly on top of every residential porch staircase.
+## If the target cell is already streamed in, attaches the shape immediately.
+func add_porch_step_collider(world_pos: Vector3, xf: Transform3D, size: Vector3) -> void:
+	if size.x <= 0.01 or size.y <= 0.01 or size.z <= 0.01:
+		return
+	var key := Vector2i(int(floor(world_pos.x / CELL_SIZE)), int(floor(world_pos.z / CELL_SIZE)))
+	if not _cell_porch_steps.has(key):
+		_cell_porch_steps[key] = []
+	(_cell_porch_steps[key] as Array).append([xf, size])
+	_porch_step_collider_count += 1
+	if _loaded_cells.has(key):
+		var cell_root: Node3D = _loaded_cells[key]
+		if is_instance_valid(cell_root):
+			var body := cell_root.get_node_or_null("PorchSteps_Layer1") as StaticBody3D
+			if body == null:
+				body = StaticBody3D.new()
+				body.name = "PorchSteps_Layer1"
+				body.collision_layer = 1
+				body.collision_mask = 0
+				cell_root.add_child(body)
+			_add_box_collider(body, xf, size)
+
+
+func get_porch_step_collider_count() -> int:
+	return _porch_step_collider_count
 
 
 func _load_floorplan_doors() -> void:
@@ -699,6 +735,104 @@ func get_walkin_door_info(w: Array) -> Dictionary:
 	return info
 
 
+## Computes the exact deterministic entry threshold ramp & architectural step geometry for a walk-in doorway.
+## Shared by CollisionStreamer (Layer-1 ramp + stoop bridge collider) and DetailedBuildingInteriors (visible matching steps)
+## so zero "invisible ramps into floating doors" or step/collider mismatches can exist.
+func get_walkin_entry_spec(w: Array) -> Dictionary:
+	var info := get_walkin_door_info(w)
+	var yaw := float(w[4])
+	var face_yaw: float = info["face_yaw"]
+	var door_w: float = maxf(float(info["door_w"]), WALKIN_DOOR_MIN_W)
+	var floor_y: float = float(info["floor_y"])
+	var inset_m: float = float(info.get("inset_m", 0.0))
+	var door_wpos: Vector3 = info["real_door_world"] if inset_m > 0.35 else info["door_world"]
+	var out_dir: Vector3 = info["outward_world"]
+	var face_basis := Basis(Vector3.UP, yaw) * Basis(Vector3.UP, face_yaw)
+
+	var dem_near := sample_walkable_surface(door_wpos.x + out_dir.x * 0.55, door_wpos.z + out_dir.z * 0.55, floor_y - 0.12)
+	var dem_mid := sample_walkable_surface(door_wpos.x + out_dir.x * 1.45, door_wpos.z + out_dir.z * 1.45, dem_near)
+	var raw_rise := floor_y - minf(dem_near, dem_mid)
+	var max_tan := tan(deg_to_rad(WALKIN_RAMP_MAX_DEG))
+	var y_crest := floor_y + 0.008
+	var ramp_w := door_w + WALKIN_RAMP_EXTRA_W
+
+	var has_steps := raw_rise > WALKIN_STEP_MIN_ELEV
+	var n_steps := 0
+	var tread_d := 0.0
+	var step_h := 0.0
+	var stoop_out := 0.18
+	var stair_run := 0.0
+	var dem_foot := dem_mid
+	var y_foot := dem_mid - 0.025
+	var ramp_slope_len := 1.05
+	var rise := raw_rise
+
+	if has_steps:
+		stoop_out = WALKIN_STOOP_DEPTH
+		tread_d = WALKIN_STEP_TREAD
+		n_steps = clampi(ceili(raw_rise / 0.175), 1, 6)
+		stair_run = float(n_steps) * tread_d
+		var foot_pt := door_wpos + out_dir * (stoop_out + stair_run)
+		dem_foot = sample_walkable_surface(foot_pt.x, foot_pt.z, dem_mid)
+		rise = floor_y - minf(dem_foot, dem_mid)
+		if rise > float(n_steps) * WALKIN_STEP_MAX_RISER and n_steps < 7:
+			n_steps = clampi(ceili(rise / 0.175), n_steps + 1, 7)
+			stair_run = float(n_steps) * tread_d
+			foot_pt = door_wpos + out_dir * (stoop_out + stair_run)
+			dem_foot = sample_walkable_surface(foot_pt.x, foot_pt.z, dem_mid)
+			rise = floor_y - minf(dem_foot, dem_mid)
+		y_foot = minf(dem_foot, dem_mid) - 0.025
+		var drop := maxf(0.05, y_crest - y_foot)
+		var min_len := drop / max_tan
+		if min_len > stair_run:
+			stair_run = min_len
+			tread_d = stair_run / float(n_steps)
+			foot_pt = door_wpos + out_dir * (stoop_out + stair_run)
+			dem_foot = sample_walkable_surface(foot_pt.x, foot_pt.z, dem_foot)
+			y_foot = minf(dem_foot, dem_mid) - 0.025
+		ramp_slope_len = stair_run
+		step_h = clampf((floor_y - minf(dem_foot, dem_mid)) / float(n_steps), 0.06, WALKIN_STEP_MAX_RISER)
+	else:
+		var est_drop := floor_y - dem_mid
+		ramp_slope_len = clampf(absf(est_drop) / tan(deg_to_rad(18.0)), 0.95, 2.25)
+		var foot_pt := door_wpos + out_dir * (stoop_out + ramp_slope_len)
+		dem_foot = sample_walkable_surface(foot_pt.x, foot_pt.z, dem_mid)
+		if dem_foot > floor_y + 0.02 or dem_near > floor_y + 0.04:
+			# Sunken entrance: slope gently down from sidewalk into threshold (<= 1.5cm outer lip)
+			y_foot = maxf(dem_foot, dem_near) + 0.015
+		else:
+			# Flush / slight grade: bury outer edge 2.5cm into sidewalk/DEM (zero lip!)
+			y_foot = minf(dem_foot, dem_near) - 0.025
+		var drop := y_crest - y_foot
+		ramp_slope_len = clampf(maxf(ramp_slope_len, absf(drop) / max_tan), 0.95, 2.65)
+		rise = floor_y - minf(dem_foot, dem_near)
+
+	var final_drop := y_crest - y_foot
+	var slope_deg := rad_to_deg(atan2(absf(final_drop), maxf(0.05, ramp_slope_len)))
+	return {
+		"has_steps": has_steps,
+		"n_steps": n_steps,
+		"step_h": step_h,
+		"tread_d": tread_d,
+		"stoop_out": stoop_out,
+		"stair_run": stair_run,
+		"ramp_slope_len": ramp_slope_len,
+		"ramp_w": ramp_w,
+		"door_w": door_w,
+		"floor_y": floor_y,
+		"y_crest": y_crest,
+		"y_foot": y_foot,
+		"dem_near": dem_near,
+		"dem_foot": dem_foot,
+		"rise": rise,
+		"slope_deg": slope_deg,
+		"door_wpos": door_wpos,
+		"out_dir": out_dir,
+		"face_basis": face_basis,
+		"face": info["face"],
+	}
+
+
 func _build_dem_heightmap_collider(hm: Dictionary, st9_z0: float) -> void:
 	if hm.is_empty():
 		return
@@ -1119,6 +1253,17 @@ func _build_cell(key: Vector2i) -> Node3D:
 	elif _surface_task != -1:
 		_cells_need_surface_attach[key] = true
 
+	# 1C. Layer 1: Streamed Residential Porch Stair & Landing Colliders (ultra-lean BoxShape3Ds per stepped porch!)
+	var porch_steps: Array = _cell_porch_steps.get(key, [])
+	if not porch_steps.is_empty():
+		var porch_body := StaticBody3D.new()
+		porch_body.name = "PorchSteps_Layer1"
+		porch_body.collision_layer = 1
+		porch_body.collision_mask = 0
+		for ps in porch_steps:
+			_add_box_collider(porch_body, ps[0], ps[1])
+		root.add_child(porch_body)
+
 	# 2. Layer 5 (bit 16): Solid Tree Trunks, PBOT Streetlight Poles, 3D Fire Hydrants,
 	#    PGE Power Poles, PBOT Sign Posts, TriMet Transit Poles & Signal Gantries (shared CylinderShape3Ds!)
 	var trunks: Array = _cell_trunks.get(key, [])
@@ -1187,14 +1332,13 @@ func _build_walkin_collider(w: Array, b_walls: StaticBody3D, b_floors: StaticBod
 	var yp := float(w[7])
 
 	var info := get_walkin_door_info(w)
+	var entry_spec := get_walkin_entry_spec(w)
 	var face: String = info["face"]
-	var face_yaw: float = info["face_yaw"]
 	var door_along: float = info["door_along"]
-	var door_w: float = info["door_w"]
-	var door_clear_h: float = info["door_clear_h"]
+	var door_w: float = maxf(float(info["door_w"]), WALKIN_DOOR_MIN_W)
+	var door_clear_h: float = maxf(float(info["door_clear_h"]), WALKIN_DOOR_CLEAR_H)
 	var floor_y: float = info["floor_y"]
 	var top_floor_y: float = info["top_floor_y"]
-	var inset_m: float = float(info.get("inset_m", 0.0))
 
 	var wall_bot := minf(y0, floor_y) - 0.35
 	var wall_top := maxf(maxf(ye, floor_y + 2.85), top_floor_y + 2.45)
@@ -1211,15 +1355,19 @@ func _build_walkin_collider(w: Array, b_walls: StaticBody3D, b_floors: StaticBod
 	var my_key := _walkin_key(w)
 	var nearby_doors: Array = _walkin_nearby_doors.get(my_key, [])
 	var nested_list: Array = _nested_children.get(my_key, [])
-	var door_wpos: Vector3 = info["real_door_world"] if inset_m > 0.35 else info["door_world"]
-	var out_dir: Vector3 = info["outward_world"]
+	var door_wpos: Vector3 = entry_spec["door_wpos"]
+	var out_dir: Vector3 = entry_spec["out_dir"]
+	var face_basis: Basis = entry_spec["face_basis"]
+	var inv_face_basis := face_basis.inverse()
 
 	var exact_tris := _get_building_wall_tris(my_key)
 	var used_exact := not exact_tris.is_empty()
 	if used_exact:
 		# Exact rendered wall triangles from buildings_inner_v4.glb (<= 0.01m error, ZERO invisible L-shape walls!).
-		# Keep our own doorway, any overlapping neighbor doorway, and any nested child interior 100% unobstructed.
-		var door_r2 := (door_w * 0.45) * (door_w * 0.45)
+		# Keep our own doorway clear opening (>= WALKIN_DOOR_MIN_W x WALKIN_DOOR_CLEAR_H) + entry ramp corridor,
+		# any overlapping neighbor doorway, and any nested child interior 100% unobstructed.
+		var door_half_clear := door_w * 0.5 + 0.08
+		var ramp_clear_out := maxf(0.65, float(entry_spec["stoop_out"]) + 0.25)
 		var door_top_y := floor_y + door_clear_h
 		var n_t := exact_tris.size()
 		var k := 0
@@ -1229,17 +1377,18 @@ func _build_walkin_collider(w: Array, b_walls: StaticBody3D, b_floors: StaticBod
 			var c := exact_tris[k + 2]
 			k += 3
 			var tri_c := (a + b + c) * (1.0 / 3.0)
+			var tri_min_y := minf(a.y, minf(b.y, c.y))
+			var tri_max_y := maxf(a.y, maxf(b.y, c.y))
 			var skip := false
-			if tri_c.y < door_top_y:
-				var ddx := tri_c.x - door_wpos.x
-				var ddz := tri_c.z - door_wpos.z
-				if ddx * ddx + ddz * ddz < door_r2:
+			if tri_min_y < door_top_y - 0.02 and tri_max_y > floor_y - 0.50:
+				var dl := inv_face_basis * (tri_c - door_wpos)
+				if absf(dl.x) < door_half_clear and dl.z > -0.45 and dl.z < ramp_clear_out:
 					skip = true
 			if not skip and not nearby_doors.is_empty():
 				for od in nearby_doors:
 					var odp: Vector3 = od["pos"]
-					if tri_c.y < float(od["floor_y"]) + WALKIN_DOOR_CLEAR_H:
-						var od_r := float(od["w"]) * 0.5 + 0.12
+					if tri_min_y < float(od["floor_y"]) + WALKIN_DOOR_CLEAR_H and tri_max_y > float(od["floor_y"]) - 0.50:
+						var od_r := maxf(float(od["w"]), WALKIN_DOOR_MIN_W) * 0.5 + 0.14
 						var ddx2 := tri_c.x - odp.x
 						var ddz2 := tri_c.z - odp.z
 						if ddx2 * ddx2 + ddz2 * ddz2 < od_r * od_r:
@@ -1274,14 +1423,15 @@ func _build_walkin_collider(w: Array, b_walls: StaticBody3D, b_floors: StaticBod
 			var half_s := span * 0.5
 			var cuts: Array[Vector2] = []
 			if fname == face:
-				cuts.append(Vector2(door_along - door_w * 0.5, door_along + door_w * 0.5))
+				var cut_half := door_w * 0.5 + 0.04
+				cuts.append(Vector2(clampf(door_along - cut_half, -half_s, half_s), clampf(door_along + cut_half, -half_s, half_s)))
 			# Also cut a clear opening if an attached/overlapping neighbor walk-in door sits right on this wall!
 			for od in nearby_doors:
 				var rel_w: Vector3 = (od["pos"] as Vector3) - origin_xz
 				var loc_d := inv_basis_r * rel_w
 				var perp := absf((loc_d.z if along_x else loc_d.x) - plane_pos)
 				var along := loc_d.x if along_x else loc_d.z
-				var ow_h := float(od["w"]) * 0.5 + 0.15
+				var ow_h := maxf(float(od["w"]), WALKIN_DOOR_MIN_W) * 0.5 + 0.15
 				if perp < 0.85 and along + ow_h > -half_s and along - ow_h < half_s:
 					cuts.append(Vector2(clampf(along - ow_h, -half_s, half_s), clampf(along + ow_h, -half_s, half_s)))
 			# Also skip any exterior wall of a base podium that slices right through the interior of a nested child walk-in!
@@ -1370,40 +1520,39 @@ func _build_walkin_collider(w: Array, b_walls: StaticBody3D, b_floors: StaticBod
 			Vector3(lu + 0.10, WALKIN_FLOOR_T, lv + 0.10)
 		)
 
-	# Smooth angled Layer-1 entry threshold ramp + proud crest landing pad so capsule NEVER snags
-	# on the vertical front edge of the horizontal floor slab!
-	var sample_out := door_wpos + out_dir * 1.9
-	var dem_out := sample_walkable_surface(sample_out.x, sample_out.z, floor_y - 0.12)
-	var dem_mid := sample_walkable_surface(door_wpos.x + out_dir.x * 0.8, door_wpos.z + out_dir.z * 0.8, dem_out)
-	var y_crest := floor_y + 0.02
-	var y_out := minf(dem_out, dem_mid) - 0.10 if dem_out <= floor_y + 0.04 else maxf(dem_out, dem_mid) + 0.02
-	var drop := y_crest - y_out
-	var max_tan := tan(deg_to_rad(WALKIN_RAMP_MAX_DEG))
-	var ramp_crest_out := 0.14   # Crest sits 14cm OUTSIDE the floor slab edge -> zero edge lip snag!
-	var ramp_slope_len := clampf(absf(drop) / max_tan, 1.45, 2.75)
-	var ramp_angle := atan2(drop, ramp_slope_len)
+	# Smooth angled Layer-1 entry threshold ramp + flush stoop landing bridge pad matching
+	# get_walkin_entry_spec(w) 1:1 (zero lip > 0.05m, slope <= 28 deg, width >= door_w + 0.30m,
+	# and >= +0.42m overlap inside the interior oak floor so you NEVER fall into a doorframe seam!).
+	var y_crest: float = entry_spec["y_crest"]
+	var y_foot: float = entry_spec["y_foot"]
+	var ramp_crest_out: float = entry_spec["stoop_out"]
+	var ramp_slope_len: float = entry_spec["ramp_slope_len"]
+	var ramp_w: float = entry_spec["ramp_w"]
+	var drop := y_crest - y_foot
+	var ramp_angle := atan2(drop, maxf(0.05, ramp_slope_len))
 	var ramp_diag := sqrt(ramp_slope_len * ramp_slope_len + drop * drop)
 	var ramp_thick := 0.24
-	var ramp_w := door_w + 0.55
 
-	# Sloped exterior ramp from (z = ramp_crest_out + ramp_slope_len, y = y_out) up to (z = ramp_crest_out, y = y_crest)
-	var face_basis := basis_r * Basis(Vector3.UP, face_yaw)
+	# Sloped exterior ramp from (z = ramp_crest_out + ramp_slope_len, y = y_foot) up to (z = ramp_crest_out, y = y_crest)
 	var ramp_rot := face_basis * Basis(Vector3.RIGHT, ramp_angle)
 	var mid_out_dist := ramp_crest_out + ramp_slope_len * 0.5
-	var top_mid_w := Vector3(door_wpos.x, 0.5 * (y_crest + y_out), door_wpos.z) + out_dir * mid_out_dist
+	var top_mid_w := Vector3(door_wpos.x, 0.5 * (y_crest + y_foot), door_wpos.z) + out_dir * mid_out_dist
 	var center_w := top_mid_w - ramp_rot.y * (ramp_thick * 0.5)
 	_add_box_collider(
 		b_floors,
 		Transform3D(ramp_rot, center_w),
-		Vector3(ramp_w, ramp_thick, ramp_diag + 0.12)
+		Vector3(ramp_w, ramp_thick, ramp_diag + 0.10)
 	)
-	# Flush horizontal threshold bridge pad (from +0.18m outside to -0.35m inside, top at y_crest)
-	var bridge_len := 0.54
-	var bridge_mid := Vector3(door_wpos.x, y_crest - 0.10, door_wpos.z) + out_dir * (-0.08)
+	# Flush horizontal threshold stoop & interior overlap bridge pad (+ramp_crest_out outside to -0.42m inside!)
+	var bridge_in := WALKIN_THRESHOLD_IN_OVERLAP
+	var bridge_out := ramp_crest_out + 0.04
+	var bridge_len := bridge_out + bridge_in
+	var bridge_thick := 0.24
+	var bridge_mid := Vector3(door_wpos.x, y_crest - bridge_thick * 0.5, door_wpos.z) + out_dir * (0.5 * (bridge_out - bridge_in))
 	_add_box_collider(
 		b_floors,
 		Transform3D(face_basis, bridge_mid),
-		Vector3(ramp_w, 0.20, bridge_len)
+		Vector3(ramp_w, bridge_thick, bridge_len)
 	)
 	return used_exact
 

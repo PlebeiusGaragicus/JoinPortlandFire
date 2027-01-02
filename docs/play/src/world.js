@@ -124,6 +124,10 @@ const STREET_CELL_M = 280;
 const PROP_GRID_M = 16;
 const COLLIDER_GRID_M = 32;
 const COLLIDER_GRID_PAD_M = 4;      // largest radius resolveBuildingCollision() is asked for
+const WALK_GRID_M = 32;
+const WALK_EDGE_PAD_M = 0.04;
+const HERO_STEP_UP_M = 0.42;
+const ENTRY_RAMP_M = 1.35;
 
 // Attachment heights on power_pole_pge.glb, from portland_utility_grid_and_downed_lines.gd
 const POLE_CROSSARM_Y = 10.55;
@@ -366,8 +370,12 @@ export class WorldManager {
 
     this.businesses = this._buildBusinesses();
     this.streetNames = Array.isArray(this.data.street_names) ? this.data.street_names : [];
-    this.buildingColliders = []; // { cx, cz, hx, hz, cos, sin, topY }
+    this.buildingColliders = []; // { cx, cz, hx, hz, cos, sin, topY, minY?, maxY?, heroId?, disabledByHero? }
     this._colliderGrid = new Map();
+    this.heroWalkSurfaces = []; // { heroId, cx, cz, hx, hz, cos, sin, topY, baseY, slopeX, slopeZ, isRamp, minX, maxX, minZ, maxZ }
+    this._walkSurfaceGrid = new Map();
+    this._heroWallColliders = new Map();
+    this._heroDisabledGeneric = new Map();
     this.hydrantPositions = [];
     this.streetlampPositions = [];
     const forcePhone = /[?&]phone=1\b/.test(location.search || "");
@@ -461,6 +469,7 @@ export class WorldManager {
     this._initLightingAndSky();
     this._buildProceduralTextures();
     this._buildTerrain();
+    this._loadPreExtractedWalkSurfaces();
     this._buildRoadNetwork();
     this._buildBuildings();
     this._buildTrees();
@@ -560,6 +569,145 @@ export class WorldManager {
     const offPad = Math.max(PAD_Z_MIN - gz, gz - PAD_Z_MAX);
     const flat = this.st9Z0 + lerp(PAD_RISE, STREET_RISE, clamp(offPad / PAD_LIP, 0.0, 1.0));
     return sw >= 1.0 ? flat : lerp(this._sampleDem(gx, gz), flat, sw);
+  }
+
+  sampleWalkHeight(gx, gz, curY = null) {
+    const baseY = this.sampleHeight(gx, gz);
+    if (!this.heroWalkSurfaces.length) return baseY;
+    const cell = this._walkSurfaceGrid.get(`${Math.floor(gx / WALK_GRID_M)}_${Math.floor(gz / WALK_GRID_M)}`);
+    if (!cell || !cell.length) return baseY;
+
+    let bestY = baseY;
+    const hasCur = curY !== null && curY !== undefined && Number.isFinite(curY);
+    const maxStepY = hasCur ? curY + HERO_STEP_UP_M : Infinity;
+    const minSurfY = baseY - 0.05;
+
+    for (let i = 0; i < cell.length; i++) {
+      const s = cell[i];
+      if (gx < s.minX || gx > s.maxX || gz < s.minZ || gz > s.maxZ) continue;
+      const dx = gx - s.cx;
+      const dz = gz - s.cz;
+      const lx = dx * s.cos - dz * s.sin;
+      const lz = dx * s.sin + dz * s.cos;
+      if (Math.abs(lx) > s.hx + WALK_EDGE_PAD_M || Math.abs(lz) > s.hz + WALK_EDGE_PAD_M) continue;
+      let surfY;
+      if (s.slopeX !== 0 || s.slopeZ !== 0) {
+        const clx = clamp(lx, -s.hx, s.hx);
+        const clz = clamp(lz, -s.hz, s.hz);
+        const cdx = clx * s.cos + clz * s.sin;
+        const cdz = -clx * s.sin + clz * s.cos;
+        surfY = s.topY + s.slopeX * cdx + s.slopeZ * cdz;
+      } else {
+        surfY = s.topY;
+      }
+      if (surfY < minSurfY || surfY > maxStepY) continue;
+      if (surfY > bestY) bestY = surfY;
+    }
+    return bestY;
+  }
+
+  _registerWalkSurface(entry) {
+    const cos = entry.cos ?? Math.cos(entry.yaw || 0);
+    const sin = entry.sin ?? Math.sin(entry.yaw || 0);
+    const ex = entry.hx * Math.abs(cos) + entry.hz * Math.abs(sin) + WALK_EDGE_PAD_M;
+    const ez = entry.hx * Math.abs(sin) + entry.hz * Math.abs(cos) + WALK_EDGE_PAD_M;
+    const s = {
+      heroId: entry.heroId,
+      cx: entry.cx,
+      cz: entry.cz,
+      hx: entry.hx,
+      hz: entry.hz,
+      cos,
+      sin,
+      topY: entry.topY,
+      baseY: entry.baseY ?? (entry.topY - 0.3),
+      slopeX: entry.slopeX || 0,
+      slopeZ: entry.slopeZ || 0,
+      isRamp: Boolean(entry.isRamp),
+      minX: entry.cx - ex,
+      maxX: entry.cx + ex,
+      minZ: entry.cz - ez,
+      maxZ: entry.cz + ez,
+    };
+    this.heroWalkSurfaces.push(s);
+    this._insertWalkSurfaceIntoGrid(s);
+    return s;
+  }
+
+  _insertWalkSurfaceIntoGrid(s) {
+    const gx0 = Math.floor(s.minX / WALK_GRID_M);
+    const gx1 = Math.floor(s.maxX / WALK_GRID_M);
+    const gz0 = Math.floor(s.minZ / WALK_GRID_M);
+    const gz1 = Math.floor(s.maxZ / WALK_GRID_M);
+    for (let gx = gx0; gx <= gx1; gx++) {
+      for (let gz = gz0; gz <= gz1; gz++) {
+        const key = `${gx}_${gz}`;
+        let bucket = this._walkSurfaceGrid.get(key);
+        if (!bucket) {
+          bucket = [];
+          this._walkSurfaceGrid.set(key, bucket);
+        }
+        bucket.push(s);
+      }
+    }
+  }
+
+  _removeHeroWalkSurfaces(heroId) {
+    const before = this.heroWalkSurfaces.length;
+    if (!before) return;
+    let removed = false;
+    const kept = [];
+    for (let i = 0; i < before; i++) {
+      if (this.heroWalkSurfaces[i].heroId === heroId) removed = true;
+      else kept.push(this.heroWalkSurfaces[i]);
+    }
+    if (!removed) return;
+    this.heroWalkSurfaces = kept;
+    this._walkSurfaceGrid.clear();
+    for (let i = 0; i < kept.length; i++) {
+      this._insertWalkSurfaceIntoGrid(kept[i]);
+    }
+  }
+
+  _loadPreExtractedWalkSurfaces() {
+    const rows = Array.isArray(this.data.hero_walk_surfaces) ? this.data.hero_walk_surfaces : [];
+    for (let i = 0; i < rows.length; i++) {
+      const r = rows[i];
+      if (!Array.isArray(r) || r.length < 8) continue;
+      const cx = Number(r[0]);
+      const cz = Number(r[1]);
+      const hx = Number(r[2]);
+      const hz = Number(r[3]);
+      const yaw = Number(r[4]);
+      const topY = Number(r[5]);
+      const slopeX = Number(r[6]);
+      const slopeZ = Number(r[7]);
+      if (!Number.isFinite(cx) || !Number.isFinite(cz) || !Number.isFinite(topY) || hx < 0.04 || hz < 0.04) continue;
+      this._registerWalkSurface({
+        heroId: "__pre__",
+        cx,
+        cz,
+        hx,
+        hz,
+        yaw,
+        topY,
+        baseY: topY - 0.3,
+        slopeX,
+        slopeZ,
+        isRamp: Math.hypot(slopeX, slopeZ) > 0.015,
+      });
+    }
+  }
+
+  _registerStation9WalkSurfaces() {
+    const z0 = this.st9Z0;
+    const rampRad = THREE.MathUtils.degToRad(48.0);
+    const rampCos = Math.cos(rampRad);
+    const rampSlope = Math.tan(rampRad);
+    this._registerWalkSurface({ heroId: "station9_hero", cx: -11.0, cz: -2.5, hx: 15.0, hz: 12.0, yaw: 0, topY: z0 + 0.16, baseY: z0 - 0.34, slopeX: 0, slopeZ: 0, isRamp: false });
+    this._registerWalkSurface({ heroId: "station9_hero", cx: -12.2, cz: 3.75, hx: 13.1, hz: 4.45, yaw: 0, topY: z0 + 4.19, baseY: z0 + 3.97, slopeX: 0, slopeZ: 0, isRamp: false });
+    this._registerWalkSurface({ heroId: "station9_hero", cx: 1.9, cz: 5.2, hx: 1.25, hz: 3.0, yaw: 0, topY: z0 + 4.19, baseY: z0 + 3.97, slopeX: 0, slopeZ: 0, isRamp: false });
+    this._registerWalkSurface({ heroId: "station9_hero", cx: 1.2, cz: 0.2, hx: 2.6 * rampCos, hz: 0.7, yaw: 0, topY: z0 + 2.15 + 0.10 / rampCos, baseY: z0 + 0.16, slopeX: rampSlope, slopeZ: 0, isRamp: true });
   }
 
   sampleDriveHeight(gx, gz) {
@@ -1223,14 +1371,226 @@ export class WorldManager {
   _addBuildingCollider(cx, cz, w, d, yaw) {
     const c = { cx, cz, hx: w * 0.5, hz: d * 0.5, cos: Math.cos(-yaw), sin: Math.sin(-yaw) };
     this.buildingColliders.push(c);
+    this._insertColliderIntoGrid(c);
+    return c;
+  }
+
+  _insertColliderIntoGrid(c) {
     const ex = c.hx * Math.abs(c.cos) + c.hz * Math.abs(c.sin) + COLLIDER_GRID_PAD_M;
     const ez = c.hx * Math.abs(c.sin) + c.hz * Math.abs(c.cos) + COLLIDER_GRID_PAD_M;
-    for (let gx = Math.floor((cx - ex) / COLLIDER_GRID_M); gx <= Math.floor((cx + ex) / COLLIDER_GRID_M); gx++) {
-      for (let gz = Math.floor((cz - ez) / COLLIDER_GRID_M); gz <= Math.floor((cz + ez) / COLLIDER_GRID_M); gz++) {
+    for (let gx = Math.floor((c.cx - ex) / COLLIDER_GRID_M); gx <= Math.floor((c.cx + ex) / COLLIDER_GRID_M); gx++) {
+      for (let gz = Math.floor((c.cz - ez) / COLLIDER_GRID_M); gz <= Math.floor((c.cz + ez) / COLLIDER_GRID_M); gz++) {
         const key = `${gx}_${gz}`;
-        if (!this._colliderGrid.has(key)) this._colliderGrid.set(key, []);
-        this._colliderGrid.get(key).push(c);
+        let bucket = this._colliderGrid.get(key);
+        if (!bucket) {
+          bucket = [];
+          this._colliderGrid.set(key, bucket);
+        }
+        bucket.push(c);
       }
+    }
+  }
+
+  _removeHeroWallColliders(heroId) {
+    const walls = this._heroWallColliders.get(heroId);
+    if (walls && walls.length) {
+      const wallSet = new Set(walls);
+      for (const c of walls) {
+        const ex = c.hx * Math.abs(c.cos) + c.hz * Math.abs(c.sin) + COLLIDER_GRID_PAD_M;
+        const ez = c.hx * Math.abs(c.sin) + c.hz * Math.abs(c.cos) + COLLIDER_GRID_PAD_M;
+        for (let gx = Math.floor((c.cx - ex) / COLLIDER_GRID_M); gx <= Math.floor((c.cx + ex) / COLLIDER_GRID_M); gx++) {
+          for (let gz = Math.floor((c.cz - ez) / COLLIDER_GRID_M); gz <= Math.floor((c.cz + ez) / COLLIDER_GRID_M); gz++) {
+            const key = `${gx}_${gz}`;
+            const bucket = this._colliderGrid.get(key);
+            if (!bucket) continue;
+            for (let i = bucket.length - 1; i >= 0; i--) {
+              if (wallSet.has(bucket[i])) bucket.splice(i, 1);
+            }
+          }
+        }
+      }
+      this._heroWallColliders.delete(heroId);
+    }
+    const disabled = this._heroDisabledGeneric.get(heroId);
+    if (disabled) {
+      for (const c of disabled) {
+        if (c.disabledByHero === heroId) c.disabledByHero = null;
+      }
+      this._heroDisabledGeneric.delete(heroId);
+    }
+  }
+
+  _extractHeroMarkers(heroId, gltfScene) {
+    this._removeHeroWalkSurfaces(heroId);
+    this._removeHeroWallColliders(heroId);
+
+    const pos = new THREE.Vector3();
+    const quat = new THREE.Quaternion();
+    const scale = new THREE.Vector3();
+    const ux = new THREE.Vector3();
+    const uy = new THREE.Vector3();
+    const uz = new THREE.Vector3();
+    const heroWalls = [];
+    const extractedWalks = [];
+
+    gltfScene.traverse((o) => {
+      const nm = o.name || "";
+      if (!/^(FLOOR|RAMP|STAIR|STEP|SILL|BOX|OBOX)_/i.test(nm)) return;
+      o.matrixWorld.decompose(pos, quat, scale);
+      const sx = Math.abs(scale.x);
+      const sy = Math.abs(scale.y);
+      const sz = Math.abs(scale.z);
+      if (sx < 0.04 || sy < 0.01 || sz < 0.04) return;
+
+      ux.set(1, 0, 0).applyQuaternion(quat);
+      uy.set(0, 1, 0).applyQuaternion(quat);
+      uz.set(0, 0, 1).applyQuaternion(quat);
+
+      if (/^SILL_/i.test(nm)) {
+        const uzH = Math.hypot(uz.x, uz.z);
+        if (uzH < 0.1 || sx < 0.05) return;
+        const ox = uz.x / uzH;
+        const oz = uz.z / uzH;
+        const footX = pos.x + ox * ENTRY_RAMP_M;
+        const footZ = pos.z + oz * ENTRY_RAMP_M;
+        const footY = this.sampleHeight(footX, footZ);
+        const rise = pos.y - footY;
+        if (rise < 0.02) return;
+        const s = this._registerWalkSurface({
+          heroId,
+          cx: pos.x + ox * (ENTRY_RAMP_M * 0.5),
+          cz: pos.z + oz * (ENTRY_RAMP_M * 0.5),
+          hx: sx * 0.5,
+          hz: ENTRY_RAMP_M * 0.5 + 0.06,
+          yaw: Math.atan2(ox, oz),
+          topY: (pos.y + footY) * 0.5,
+          baseY: footY,
+          slopeX: -ox * (rise / ENTRY_RAMP_M),
+          slopeZ: -oz * (rise / ENTRY_RAMP_M),
+          isRamp: true,
+        });
+        extractedWalks.push(s);
+        return;
+      }
+
+      if (/^(FLOOR|RAMP|STAIR|STEP)_/i.test(nm)) {
+        if (uy.y < 0) uy.negate();
+        if (uy.y < 0.3) return;
+        const uxH = Math.hypot(ux.x, ux.z);
+        const uzH = Math.hypot(uz.x, uz.z);
+        const hx = sx * 0.5 * uxH;
+        const hz = sz * 0.5 * uzH;
+        if (hx < 0.04 || hz < 0.04) return;
+        const hy = sy * 0.5;
+        const cx = pos.x + uy.x * hy;
+        const topY = pos.y + uy.y * hy;
+        const cz = pos.z + uy.z * hy;
+        const baseY = pos.y - uy.y * hy;
+        const yaw = uxH >= uzH ? Math.atan2(-ux.z, ux.x) : Math.atan2(uz.x, uz.z);
+        const slopeX = -uy.x / uy.y;
+        const slopeZ = -uy.z / uy.y;
+        const isRamp = /^(RAMP|STAIR|STEP)_/i.test(nm) || /_RAMP_/i.test(nm) || Math.hypot(slopeX, slopeZ) > 0.015;
+        const s = this._registerWalkSurface({
+          heroId,
+          cx,
+          cz,
+          hx,
+          hz,
+          yaw,
+          topY,
+          baseY,
+          slopeX,
+          slopeZ,
+          isRamp,
+        });
+        extractedWalks.push(s);
+        return;
+      }
+
+      // BOX_ / OBOX_ solid wall markers (filtered vertically in resolveBuildingCollision so overhead canopies & low curbs never block!)
+      const halfY = 0.5 * (Math.abs(ux.y) * sx + Math.abs(uy.y) * sy + Math.abs(uz.y) * sz);
+      const minY = pos.y - halfY;
+      const maxY = pos.y + halfY;
+      const groundY = this.sampleHeight(pos.x, pos.z);
+      if (maxY - minY < 0.42 || maxY - groundY < 0.42) return; // never block low curbs/steps/floor slabs
+      const uxH = Math.hypot(ux.x, ux.z);
+      const uzH = Math.hypot(uz.x, uz.z);
+      const hx = Math.max(sx * 0.5 * uxH, 0.04);
+      const hz = Math.max(sz * 0.5 * uzH, 0.04);
+      const yaw = uxH >= uzH ? Math.atan2(-ux.z, ux.x) : Math.atan2(uz.x, uz.z);
+      const c = {
+        heroId,
+        cx: pos.x,
+        cz: pos.z,
+        hx,
+        hz,
+        cos: Math.cos(yaw),
+        sin: Math.sin(yaw),
+        minY,
+        maxY,
+      };
+      heroWalls.push(c);
+    });
+
+    // Fallback for heroes with very few FLOOR_ markers that expose named low exterior step/stoop/porch/ramp meshes
+    if (extractedWalks.length < 2) {
+      const meshBox = new THREE.Box3();
+      const meshSize = new THREE.Vector3();
+      const meshCenter = new THREE.Vector3();
+      gltfScene.traverse((o) => {
+        if (!o.isMesh || !o.name) return;
+        if (!/(stair|step|stoop|porch|ramp|landing|platform)/i.test(o.name)) return;
+        meshBox.setFromObject(o);
+        if (meshBox.isEmpty()) return;
+        meshBox.getSize(meshSize);
+        meshBox.getCenter(meshCenter);
+        const groundY = this.sampleHeight(meshCenter.x, meshCenter.z);
+        if (meshSize.y > 0.55 || meshSize.x < 0.35 || meshSize.z < 0.25) return;
+        if (meshBox.max.y < groundY + 0.04 || meshBox.max.y > groundY + 1.25) return;
+        const alreadyCovered = extractedWalks.some(
+          (w) => Math.abs(w.cx - meshCenter.x) < w.hx + 0.25 && Math.abs(w.cz - meshCenter.z) < w.hz + 0.25
+        );
+        if (alreadyCovered) return;
+        const s = this._registerWalkSurface({
+          heroId,
+          cx: meshCenter.x,
+          cz: meshCenter.z,
+          hx: meshSize.x * 0.5,
+          hz: meshSize.z * 0.5,
+          yaw: 0,
+          topY: meshBox.max.y,
+          baseY: meshBox.min.y,
+          slopeX: 0,
+          slopeZ: 0,
+          isRamp: /ramp|stair/i.test(o.name),
+        });
+        extractedWalks.push(s);
+      });
+    }
+
+    if (heroWalls.length > 0) {
+      // Disable overlapping generic city OBB boxes inside this hero's shell cut so doorways, vestibules & stairs stay open!
+      const rawCut = HERO_SHELL_CUTS[heroId];
+      if (rawCut) {
+        const cutRects = Array.isArray(rawCut[0]) ? rawCut : [rawCut];
+        const disabled = [];
+        for (let i = 0; i < this.buildingColliders.length; i++) {
+          const bc = this.buildingColliders[i];
+          if (bc.disabledByHero) continue;
+          for (let r = 0; r < cutRects.length; r++) {
+            if (isInsideRect(bc.cx, bc.cz, cutRects[r], 1.5)) {
+              bc.disabledByHero = heroId;
+              disabled.push(bc);
+              break;
+            }
+          }
+        }
+        if (disabled.length > 0) this._heroDisabledGeneric.set(heroId, disabled);
+      }
+      for (let i = 0; i < heroWalls.length; i++) {
+        this._insertColliderIntoGrid(heroWalls[i]);
+      }
+      this._heroWallColliders.set(heroId, heroWalls);
     }
   }
 
@@ -2539,16 +2899,27 @@ export class WorldManager {
     if (this.station9Root) this.worldGroup.remove(this.station9Root);
 
     gltfScene.updateMatrixWorld(true);
-    const box = new THREE.Box3().setFromObject(gltfScene);
-    if (box.max.y < 35) {
+    const box = new THREE.Box3();
+    gltfScene.traverse((o) => {
+      if (o.isMesh && !/_Markers$/i.test(o.name) && !/^(BOX|OBOX|FLOOR|RAMP|STAIR|STEP|SILL|BOLLARD|POLE|PROP|CORRAL)_/i.test(o.name)) {
+        box.expandByObject(o);
+      }
+    });
+    if (!box.isEmpty() && box.max.y < 35) {
       const p = this.heroPlacements.station9;
       gltfScene.position.set(p.x, p.y, p.z);
       gltfScene.rotation.y = THREE.MathUtils.degToRad(p.yaw_deg);
     } else {
       gltfScene.position.set(0, 0, 0);
     }
+    gltfScene.updateMatrixWorld(true);
+    this._extractHeroMarkers("station9_hero", gltfScene);
+    this._registerStation9WalkSurfaces();
     gltfScene.traverse((o) => {
-      if (o.isMesh) {
+      if (/_Markers$/i.test(o.name) || /^(BOX|OBOX|FLOOR|RAMP|STAIR|STEP|SILL|BOLLARD|POLE|PROP|CORRAL)_/i.test(o.name)) {
+        o.visible = false;
+      }
+      if (o.isMesh && o.visible) {
         o.castShadow = true;
         o.receiveShadow = true;
         const mats = Array.isArray(o.material) ? o.material : [o.material];
@@ -2597,17 +2968,12 @@ export class WorldManager {
       this.worldGroup.remove(this.heroLandmarks.get(id));
     }
 
-    // Hide Godot invisible collider/marker helper nodes inside V16 hero GLBs
-    gltfScene.traverse((o) => {
-      if (/_Markers$/i.test(o.name) || /^(BOX|OBOX|FLOOR|RAMP|SILL|BOLLARD|POLE|PROP|CORRAL)_/i.test(o.name)) {
-        o.visible = false;
-      }
-    });
-
     gltfScene.updateMatrixWorld(true);
     const box = new THREE.Box3();
     gltfScene.traverse((o) => {
-      if (o.isMesh && o.visible) box.expandByObject(o);
+      if (o.isMesh && !/_Markers$/i.test(o.name) && !/^(BOX|OBOX|FLOOR|RAMP|STAIR|STEP|SILL|BOLLARD|POLE|PROP|CORRAL)_/i.test(o.name)) {
+        box.expandByObject(o);
+      }
     });
 
     if (!box.isEmpty() && box.max.y < 35) {
@@ -2621,6 +2987,17 @@ export class WorldManager {
     } else {
       gltfScene.position.set(0, 0, 0);
     }
+
+    // Parse FLOOR_/RAMP_/STAIR_/STEP_/SILL_ walkable surfaces & BOX_/OBOX_ wall colliders BEFORE hiding *_Markers!
+    gltfScene.updateMatrixWorld(true);
+    this._extractHeroMarkers(id, gltfScene);
+
+    // Hide Godot invisible collider/marker helper nodes inside V16 hero GLBs
+    gltfScene.traverse((o) => {
+      if (/_Markers$/i.test(o.name) || /^(BOX|OBOX|FLOOR|RAMP|STAIR|STEP|SILL|BOLLARD|POLE|PROP|CORRAL)_/i.test(o.name)) {
+        o.visible = false;
+      }
+    });
 
     const seenMats = new Set();
     gltfScene.traverse((o) => {
@@ -2686,6 +3063,8 @@ export class WorldManager {
   unmountHeroLandmarkGLB(id) {
     const root = this.heroLandmarks.get(id);
     if (!root) return false;
+    this._removeHeroWalkSurfaces(id);
+    this._removeHeroWallColliders(id);
     this.worldGroup.remove(root);
     this.heroLandmarks.delete(id);
     const disposedMats = this._disposeTree(root);
@@ -3679,8 +4058,14 @@ export class WorldManager {
     let hit = false;
     const near = this._colliderGrid.get(`${Math.floor(pos.x / COLLIDER_GRID_M)}_${Math.floor(pos.z / COLLIDER_GRID_M)}`);
     if (!near) return false;
+    const bodyTop = pos.y + (radius > 0.8 ? 3.1 : 1.85);
+    const stepClear = pos.y + 0.40;
     for (let i = 0; i < near.length; i++) {
       const b = near[i];
+      if (b.disabledByHero) continue;
+      if (b.minY !== undefined && b.maxY !== undefined) {
+        if (b.minY > bodyTop || b.maxY < stepClear) continue;
+      }
       const dx = pos.x - b.cx;
       const dz = pos.z - b.cz;
       const lx = dx * b.cos - dz * b.sin;

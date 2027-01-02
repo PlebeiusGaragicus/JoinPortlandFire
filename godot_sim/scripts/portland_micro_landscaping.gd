@@ -50,6 +50,13 @@ const BARK_SKIP_CELL_M: float = 16.0
 const BLDG_CELL_M: float = 48.0
 const BLDG_OBB_MARGIN_M: float = 0.35      ## V16 Phase 1C: +0.35 m strict rotated-OBB clearance!
 const HERO_EXCLUDE_MARGIN_M: float = 1.50  ## Wave 8B: +1.5 m strict exclusion envelope around ALL HERO_SPECS!
+const PORCH_MIN_ELEV_M: float = 0.10       ## Wave P1-C: elevated doorway/porch threshold requiring stepped stairs
+const PORCH_MAX_RISER_M: float = 0.18      ## Building-code max riser height (<= 0.18 m)
+const PORCH_TREAD_DEPTH_M: float = 0.32    ## Generous tread depth (>= 0.30 m)
+const PORCH_STOOP_DEPTH_M: float = 0.42    ## Solid top porch landing slab depth
+const PORCH_STEP_WIDTH_M: float = 1.56     ## Full width of concrete/timber porch staircase
+const PORCH_COLLIDER_CELL_M: float = 72.0  ## Spatial cell size for fallback Layer-1 porch stair StaticBody3Ds
+const WALKIN_DOOR_CELL_M: float = 32.0     ## Spatial hash cell for walk-in doorway clear corridors
 const QUAD_SPLIT_X: float = -36.0
 const QUAD_SPLIT_Z: float = 0.0
 const RAMP_INTERVAL_S: float = 0.6
@@ -600,6 +607,7 @@ const COL_PORCH_CREAM := Color(0.88, 0.85, 0.78)
 const COL_PORCH_SAGE := Color(0.38, 0.48, 0.40)
 const COL_WROUGHT := Color(0.09, 0.10, 0.11)
 const COL_CONC_STEP := Color(0.64, 0.63, 0.60)
+const COL_TIMBER_STEP := Color(0.42, 0.27, 0.16)
 const COL_TERRACOTTA := Color(0.68, 0.32, 0.18)
 const COL_BRASS := Color(0.84, 0.66, 0.24)
 const COL_MAIL_GREEN := Color(0.14, 0.30, 0.20)
@@ -651,6 +659,9 @@ var _digit_halves: Array[DigitBuf] = []   # 2 halves (North/South)
 var _ada_items: Array = []                # [Transform3D, Color, Color custom] -> 1 MultiMesh draw call!
 var _joint_items: Array = []              # [Transform3D, Color, Color custom] -> 1 MultiMesh draw call!
 var _curb_items: Array = []               # [Transform3D, Color, Color custom] -> 1 MultiMesh draw call!
+var _porch_step_items: Array = []         # [Transform3D, Color, Color custom] -> dedicated PorchSteps MultiMeshes (not PorchBoxes!)
+var _fallback_porch_colliders: Dictionary = {}  # Vector2i -> Array of [Transform3D, Vector3] (when CollisionStreamer absent)
+var _walkin_door_zones: Dictionary = {}   # Vector2i (32m cell) -> Array of [Vector2 door_2d, Vector2 out_2d, float half_w]
 var _tick: float = 0.0
 var _last_wet: float = -1.0
 
@@ -778,7 +789,8 @@ func setup(wd: WorldData, wx: WeatherLightingController, instances_dict: Diction
 
 	for key: String in [
 		"lots_dressed", "bark_beds", "tree_wells", "front_walks", "driveway_aprons",
-		"porch_railings", "mailboxes", "planters", "house_plaques", "service_drops",
+		"porch_railings", "porch_step_flights", "porch_steps", "porch_step_colliders",
+		"mailboxes", "planters", "house_plaques", "service_drops",
 		"ada_tactile_domes", "ada_intersections", "sidewalk_joints", "curb_reveals",
 		"draw_calls", "streetscape_draw_calls", "prop_instances", "asphalt_overlaps", "setup_ms",
 		"obb_rejected", "obb_rejected_bark", "obb_rejected_walks", "obb_rejected_railings",
@@ -792,6 +804,7 @@ func setup(wd: WorldData, wx: WeatherLightingController, instances_dict: Diction
 		inst = _load_json_dict(INSTANCES_PATH)
 
 	_find_collision_streamer()
+	_index_walkin_door_zones(inst)
 	_build_hero_exclude_rects()
 	_build_streetscape_road_index()
 	_build_road_grid()
@@ -818,13 +831,17 @@ func setup(wd: WorldData, wx: WeatherLightingController, instances_dict: Diction
 	_ada_items.clear()
 	_joint_items.clear()
 	_curb_items.clear()
+	_porch_step_items.clear()
+	_fallback_porch_colliders.clear()
+	_walkin_door_zones.clear()
 	_apply_wetness(true)
 	stats["setup_ms"] = Time.get_ticks_msec() - t0
 
-	print("  PortlandMicroLandscaping: %d lots dressed | %d bark-dust beds (%d foundation + %d tree wells) | %d walks, %d aprons | %d railings, %d mailboxes, %d planters, %d plaques | %d ADA tactile domes (%d intersections), %d sidewalk joints, %d curb reveals | %d OBB-rejected | %d Hero-rejected (%d lots, %d props against %d HERO_SPECS rects) | %d PGE drops | %d draw calls (+%d streetscape) in %d ms" % [
+	print("  PortlandMicroLandscaping: %d lots dressed | %d bark-dust beds (%d foundation + %d tree wells) | %d walks, %d aprons | %d railings, %d porch flights (%d steps, %d Layer-1 colliders), %d mailboxes, %d planters, %d plaques | %d ADA tactile domes (%d intersections), %d sidewalk joints, %d curb reveals | %d OBB-rejected | %d Hero-rejected (%d lots, %d props against %d HERO_SPECS rects) | %d PGE drops | %d draw calls (+%d streetscape) in %d ms" % [
 		stats["lots_dressed"], stats["bark_beds"] + stats["tree_wells"], stats["bark_beds"], stats["tree_wells"],
-		stats["front_walks"], stats["driveway_aprons"], stats["porch_railings"], stats["mailboxes"],
-		stats["planters"], stats["house_plaques"], stats["ada_tactile_domes"], stats["ada_intersections"],
+		stats["front_walks"], stats["driveway_aprons"], stats["porch_railings"],
+		stats["porch_step_flights"], stats["porch_steps"], stats["porch_step_colliders"],
+		stats["mailboxes"], stats["planters"], stats["house_plaques"], stats["ada_tactile_domes"], stats["ada_intersections"],
 		stats["sidewalk_joints"], stats["curb_reveals"], stats["obb_rejected"],
 		int(stats["hero_rejected_lots"]) + int(stats["hero_rejected_props"]),
 		stats["hero_rejected_lots"], stats["hero_rejected_props"], stats["hero_rects_indexed"],
@@ -1177,8 +1194,9 @@ func _collect_core_lots(inst: Dictionary) -> Array:
 
 			var entry: Dictionary = {
 				"cx": cx, "cz": cz, "sx": sx, "sz": sz,
-				"yaw": yaw, "y1": float(r[6]),
+				"yaw": yaw, "y0": float(r[5]), "y1": float(r[6]),
 				"area": area, "is_core": is_core,
+				"is_walkin": (key == "walkin_colliders"),
 				"score": pt.distance_squared_to(Vector2(-36.0, 0.0)),
 			}
 
@@ -1372,8 +1390,10 @@ func _dress_lot(lot: Dictionary) -> void:
 	var sx: float = float(lot["sx"])
 	var sz: float = float(lot["sz"])
 	var yaw: float = float(lot["yaw"])
+	var y0: float = float(lot.get("y0", _wd.sample_height(cx, cz)))
 	var y1: float = float(lot["y1"])
 	var area: float = float(lot["area"])
+	var is_walkin: bool = bool(lot.get("is_walkin", false))
 
 	var pt := Vector2(cx, cz)
 	var rinfo: Dictionary = _nearest_road_info(pt)
@@ -1444,11 +1464,20 @@ func _dress_lot(lot: Dictionary) -> void:
 				else:
 					_note_obb_reject("obb_rejected_bark")
 
-	# 2. RESIDENTIAL CONCRETE FRONT WALK, STEPPED LANDING, FLARED DRIVEWAY APRON & CRAFTSMAN PORCH DETAILS
+	# 2. RESIDENTIAL CONCRETE FRONT WALK, STEPPED PORCH STAIRS (WITH LAYER-1 COLLIDERS), FLARED DRIVEWAY & CRAFTSMAN PORCH
 	if is_residential:
-		var walk_len: float = clampf(wall_clr - 1.85, 0.0, 11.5)
-		if walk_len >= 1.4:
-			var walk_start: Vector2 = wall_center + out_n * 0.96
+		var lot_hash: int = abs(int(cx * 13.0 + cz * 7.0))
+
+		# Craftsman porch steps (risers <= 0.18 m, treads >= 0.30 m, Layer-1 ramp + stoop collider),
+		# railings (wood or wrought iron), planters & brass house-number plaque!
+		var porch_foot_z: float = 0.96
+		if wall_clr >= 1.95:
+			porch_foot_z = _add_craftsman_porch(q, facade_frame, wall_center, out_n, tan_2d, front_w, lot_hash, cx, cz, y0, is_walkin)
+
+		var walk_z0: float = maxf(0.96, porch_foot_z - 0.06)
+		var walk_len: float = clampf(wall_clr - (walk_z0 + 0.85), 0.0, 11.5)
+		if walk_len >= 1.15:
+			var walk_start: Vector2 = wall_center + out_n * walk_z0
 			var walk_end: Vector2 = walk_start + out_n * walk_len
 			if road_clearance(walk_end) >= CURB_MARGIN_M:
 				if not _is_segment_clear_of_hero(walk_start, walk_end, tan_2d, 0.575):
@@ -1471,7 +1500,6 @@ func _dress_lot(lot: Dictionary) -> void:
 						_note_obb_reject("obb_rejected_mailboxes")
 
 		# Flared concrete driveway apron & curb cut on ~68% of residential lots with clear side yard
-		var lot_hash: int = abs(int(cx * 13.0 + cz * 7.0))
 		if wall_clr >= 4.2 and (lot_hash % 10) < 7:
 			var drv_side: float = 1.0 if (lot_hash % 2 == 0) else -1.0
 			var drv_off: float = drv_side * (front_w * 0.5 + 1.85)
@@ -1489,10 +1517,6 @@ func _dress_lot(lot: Dictionary) -> void:
 						stats["driveway_aprons"] += 1
 					else:
 						_note_obb_reject("obb_rejected_walks")
-
-		# Craftsman porch steps, railings (wood or wrought iron), planters & brass house-number plaque!
-		if wall_clr >= 1.95:
-			_add_craftsman_porch(q, facade_frame, front_w, lot_hash, cx, cz)
 
 	# 3. OVERHEAD PGE UTILITY SERVICE DROP (REAL POLE -> WEATHERHEAD EAVE!)
 	var pole: Vector3 = _find_nearest_pole(pt, 36.0)
@@ -1631,41 +1655,224 @@ func _add_flared_driveway_apron(
 # CRAFTSMAN PORCH RAILINGS, STEPS, PLANTERS, MAILBOXES & BRASS PLAQUES
 # =============================================================================
 
-func _add_craftsman_porch(q: QuadChunk, f: Transform3D, front_w: float, lot_hash: int, cx: float, cz: float) -> void:
+func _push_porch_step_box(world_xf: Transform3D, col: Color, rough: float = 0.88, pat: float = 0.0) -> void:
+	_porch_step_items.append([world_xf, col.srgb_to_linear(), Color(rough, 0.0, pat)])
+	stats["prop_instances"] += 1
+
+
+func _register_porch_collider(world_pos: Vector3, xf: Transform3D, size: Vector3) -> void:
+	stats["porch_step_colliders"] = int(stats["porch_step_colliders"]) + 1
+	if _collision_streamer != null and is_instance_valid(_collision_streamer) and _collision_streamer.has_method("add_porch_step_collider"):
+		_collision_streamer.call("add_porch_step_collider", world_pos, xf, size)
+		return
+	var key := Vector2i(int(floor(world_pos.x / PORCH_COLLIDER_CELL_M)), int(floor(world_pos.z / PORCH_COLLIDER_CELL_M)))
+	if not _fallback_porch_colliders.has(key):
+		_fallback_porch_colliders[key] = []
+	(_fallback_porch_colliders[key] as Array).append([xf, size])
+
+
+func _index_walkin_door_zones(inst: Dictionary) -> void:
+	_walkin_door_zones.clear()
+	for w: Variant in inst.get("walkin_colliders", []):
+		if not (w is Array) or (w as Array).size() < 8:
+			continue
+		var door_2d: Vector2
+		var out_2d: Vector2
+		var half_w: float = 1.15
+		if _collision_streamer != null and is_instance_valid(_collision_streamer) and _collision_streamer.has_method("get_walkin_door_info"):
+			var info: Dictionary = _collision_streamer.call("get_walkin_door_info", w)
+			var dw: Vector3 = info.get("real_door_world", info.get("door_world", Vector3.ZERO)) if float(info.get("inset_m", 0.0)) > 0.35 else info.get("door_world", Vector3.ZERO)
+			var ow: Vector3 = info.get("outward_world", Vector3(0.0, 0.0, 1.0))
+			door_2d = Vector2(dw.x, dw.z)
+			out_2d = Vector2(ow.x, ow.z).normalized()
+			half_w = float(info.get("door_w", 1.70)) * 0.5 + 0.40
+		else:
+			var gx: float = float(w[0])
+			var gz: float = float(w[1])
+			var lu: float = float(w[2])
+			var lv: float = float(w[3])
+			var yaw: float = float(w[4])
+			var n_w: int = clampi(int(lu / 4.2), 1, 4)
+			var lx: float = -lu * 0.5 + lu * (0.5 / float(n_w))
+			var lz: float = lv * 0.5
+			var cy: float = cos(yaw)
+			var sy: float = sin(yaw)
+			door_2d = Vector2(gx + lx * cy + lz * sy, gz - lx * sy + lz * cy)
+			out_2d = Vector2(sy, cy).normalized()
+		var key := Vector2i(int(floor(door_2d.x / WALKIN_DOOR_CELL_M)), int(floor(door_2d.y / WALKIN_DOOR_CELL_M)))
+		if not _walkin_door_zones.has(key):
+			_walkin_door_zones[key] = []
+		(_walkin_door_zones[key] as Array).append([door_2d, out_2d, half_w])
+
+
+func _overlaps_walkin_door(p: Vector2, pad: float = 0.0) -> bool:
+	if _walkin_door_zones.is_empty():
+		return false
+	var cx: int = int(floor(p.x / WALKIN_DOOR_CELL_M))
+	var cz: int = int(floor(p.y / WALKIN_DOOR_CELL_M))
+	for dx in range(-1, 2):
+		for dz in range(-1, 2):
+			var list: Variant = _walkin_door_zones.get(Vector2i(cx + dx, cz + dz))
+			if list == null:
+				continue
+			for rec: Array in (list as Array):
+				var d2: Vector2 = rec[0]
+				var o2: Vector2 = rec[1]
+				var hw: float = float(rec[2]) + pad
+				var rel: Vector2 = p - d2
+				var along_out: float = rel.dot(o2)
+				if along_out < -0.55 - pad or along_out > 2.85 + pad:
+					continue
+				var side_d: float = absf(rel.x * (-o2.y) + rel.y * o2.x)
+				if side_d <= hw:
+					return true
+	return false
+
+
+func _add_craftsman_porch(
+	q: QuadChunk, f: Transform3D, wall_center: Vector2, out_n: Vector2, tan_2d: Vector2,
+	front_w: float, lot_hash: int, cx: float, cz: float, y0: float, is_walkin: bool
+) -> float:
 	var iron_style: bool = (lot_hash % 3 == 0)
 	var rail_col: Color = COL_WROUGHT if iron_style else (COL_PORCH_CREAM if (lot_hash % 2 == 0) else COL_CEDAR)
 	var rail_metal: float = 0.72 if iron_style else 0.0
 	var rail_rough: float = 0.36 if iron_style else 0.74
 	var rail_pat: float = 0.0 if iron_style else 1.0
 
-	# Two stepped concrete porch entry steps bridging the front walk up to the porch stoop
-	# Positioned strictly >= +0.35 m outside EVERY building OBB & +1.5 m outside EVERY HERO_SPECS footprint!
-	var step1_w := f * Vector3(0.0, 0.08, 0.78)
-	var step2_w := f * Vector3(0.0, 0.16, 0.58)
-	var s1_p2 := Vector2(step1_w.x, step1_w.z)
-	var s2_p2 := Vector2(step2_w.x, step2_w.z)
-	var steps_ok: bool = (not _is_in_hero_exclusion(s1_p2)) and (not _is_in_hero_exclusion(s2_p2)) \
-		and _is_clear_of_buildings(s1_p2, BLDG_OBB_MARGIN_M) \
-		and _is_clear_of_buildings(s2_p2, BLDG_OBB_MARGIN_M)
-	if steps_ok:
-		_push_box(q, f * Transform3D(Basis.from_scale(Vector3(1.42, 0.16, 0.40)), Vector3(0.0, 0.08, 0.78)), COL_CONC_STEP, 0.88)
-		_push_box(q, f * Transform3D(Basis.from_scale(Vector3(1.56, 0.32, 0.40)), Vector3(0.0, 0.16, 0.58)), COL_CONC_STEP, 0.88)
+	var ground_y: float = f.origin.y
+	# Authentic elevated Portland Craftsman/Foursquare porch floor height above local DEM grade
+	var porch_top_y: float = clampf(maxf(ground_y + 0.32, y0 + 0.42), ground_y + 0.16, ground_y + 0.72)
+	var stoop_z0: float = BLDG_OBB_MARGIN_M + 0.02
+	var stoop_z1: float = stoop_z0 + PORCH_STOOP_DEPTH_M
+	var z_foot: float = stoop_z1 + PORCH_TREAD_DEPTH_M * 2.0
+	var dem_foot: float = _wd.sample_height((wall_center + out_n * z_foot).x, (wall_center + out_n * z_foot).y)
+	var built_stairs: bool = false
+	var stair_angle: float = 0.26
 
-	# Flanking porch newel posts & top/bottom handrails (extending cleanly on both sides of steps!)
+	# Skip generic fake-center porch stairs on walk-in buildings (DetailedBuildingInteriors + CollisionStreamer
+	# build the exact architectural entry steps & Layer-1 threshold ramp at the real walk-in doorway!).
+	var center_walkin_blocked: bool = is_walkin or _overlaps_walkin_door(wall_center + out_n * 0.90, 0.95)
+	if not center_walkin_blocked:
+		var walk_sample_p2: Vector2 = wall_center + out_n * (stoop_z1 + PORCH_TREAD_DEPTH_M)
+		var dem_walk: float = minf(dem_foot, _wd.sample_height(walk_sample_p2.x, walk_sample_p2.y))
+		var raw_rise: float = porch_top_y - dem_walk
+		if raw_rise > PORCH_MIN_ELEV_M:
+			var n_steps: int = clampi(ceili(raw_rise / 0.175), 1, 6)
+			var stair_run: float = float(n_steps) * PORCH_TREAD_DEPTH_M
+			z_foot = stoop_z1 + stair_run
+			var foot_p2: Vector2 = wall_center + out_n * z_foot
+			dem_foot = _wd.sample_height(foot_p2.x, foot_p2.y)
+			var total_rise: float = porch_top_y - dem_foot
+			if total_rise > float(n_steps) * PORCH_MAX_RISER_M and n_steps < 7:
+				n_steps = clampi(ceili(total_rise / 0.175), n_steps + 1, 7)
+				stair_run = float(n_steps) * PORCH_TREAD_DEPTH_M
+				z_foot = stoop_z1 + stair_run
+				foot_p2 = wall_center + out_n * z_foot
+				dem_foot = _wd.sample_height(foot_p2.x, foot_p2.y)
+				total_rise = porch_top_y - dem_foot
+
+			var flight_mid_z: float = 0.5 * (stoop_z0 + z_foot)
+			var flight_depth: float = z_foot - stoop_z0
+			var flight_mid_p2: Vector2 = wall_center + out_n * flight_mid_z
+			var stairs_clear: bool = (
+				total_rise > PORCH_MIN_ELEV_M
+				and road_clearance(foot_p2) >= CURB_MARGIN_M
+				and _is_strip_clear_of_hero(flight_mid_p2, tan_2d, out_n, PORCH_STEP_WIDTH_M + 0.12, flight_depth + 0.12)
+				and _is_strip_clear_of_buildings(flight_mid_p2, tan_2d, out_n, PORCH_STEP_WIDTH_M, flight_depth, BLDG_OBB_MARGIN_M)
+				and not _overlaps_walkin_door(flight_mid_p2, 0.70)
+			)
+			if not stairs_clear:
+				if not _is_strip_clear_of_hero(flight_mid_p2, tan_2d, out_n, PORCH_STEP_WIDTH_M + 0.12, flight_depth + 0.12):
+					_note_hero_reject()
+			else:
+				var timber_steps: bool = (lot_hash % 4 == 1)
+				var step_col: Color = COL_TIMBER_STEP if timber_steps else COL_CONC_STEP
+				var step_rough: float = 0.78 if timber_steps else 0.88
+				var step_pat: float = 1.0 if timber_steps else 0.0
+				var step_h: float = clampf(total_rise / float(n_steps), 0.06, PORCH_MAX_RISER_M)
+
+				# 1. Top porch stoop landing slab (grounded solidly below local DEM -> zero floating underside!)
+				var stoop_mid_z: float = 0.5 * (stoop_z0 + stoop_z1)
+				var stoop_p2: Vector2 = wall_center + out_n * stoop_mid_z
+				var stoop_dem: float = minf(_wd.sample_height(stoop_p2.x, stoop_p2.y), minf(ground_y, dem_foot))
+				var stoop_bot: float = stoop_dem - 0.24
+				var stoop_h: float = maxf(0.24, porch_top_y - stoop_bot)
+				var stoop_cy: float = 0.5 * (porch_top_y + stoop_bot) - ground_y
+				_push_porch_step_box(
+					f * Transform3D(Basis.from_scale(Vector3(PORCH_STEP_WIDTH_M, stoop_h, PORCH_STOOP_DEPTH_M)), Vector3(0.0, stoop_cy, stoop_mid_z)),
+					step_col, step_rough, step_pat
+				)
+
+				# 2. Stepped concrete/timber risers & treads descending cleanly all the way down to local DEM!
+				for si in range(n_steps):
+					var sz0: float = stoop_z1 + float(si) * PORCH_TREAD_DEPTH_M
+					var sz_mid: float = sz0 + PORCH_TREAD_DEPTH_M * 0.5
+					var s_top_y: float = porch_top_y - float(si + 1) * step_h
+					var s_p2: Vector2 = wall_center + out_n * sz_mid
+					var s_dem: float = minf(_wd.sample_height(s_p2.x, s_p2.y), dem_foot)
+					var s_bot_y: float = s_dem - 0.22
+					var s_h: float = maxf(0.14, s_top_y - s_bot_y)
+					var s_cy: float = 0.5 * (s_top_y + s_bot_y) - ground_y
+					var s_w: float = PORCH_STEP_WIDTH_M - 0.04 * float(si) / maxf(1.0, float(n_steps))
+					var s_tint: Color = step_col if (si % 2 == 0) else step_col.darkened(0.04)
+					_push_porch_step_box(
+						f * Transform3D(Basis.from_scale(Vector3(s_w, s_h, PORCH_TREAD_DEPTH_M + 0.02)), Vector3(0.0, s_cy, sz_mid)),
+						s_tint, step_rough, step_pat
+					)
+				stats["porch_step_flights"] = int(stats["porch_step_flights"]) + 1
+				stats["porch_steps"] = int(stats["porch_steps"]) + n_steps + 1
+
+				# 3. CRITICAL: Streamed Layer-1 (collision_layer = 1, collision_mask = 0) solid stair colliders:
+				#    2 ultra-lean BoxShape3Ds per stepped porch (top stoop slab + smooth sloped incline ramp)!
+				var stoop_col_thick: float = 0.22
+				var stoop_col_len: float = PORCH_STOOP_DEPTH_M + 0.14
+				var stoop_col_local := Transform3D(
+					Basis.IDENTITY,
+					Vector3(0.0, (porch_top_y - stoop_col_thick * 0.5) - ground_y, stoop_mid_z - 0.04)
+				)
+				var stoop_col_xf: Transform3D = f * stoop_col_local
+				_register_porch_collider(
+					stoop_col_xf.origin, stoop_col_xf,
+					Vector3(PORCH_STEP_WIDTH_M + 0.08, stoop_col_thick, stoop_col_len)
+				)
+
+				var ramp_y_top: float = porch_top_y + 0.006
+				var ramp_y_bot: float = dem_foot - 0.025
+				var ramp_rise: float = maxf(0.05, ramp_y_top - ramp_y_bot)
+				stair_angle = atan2(ramp_rise, maxf(0.20, stair_run))
+				var ramp_diag: float = sqrt(stair_run * stair_run + ramp_rise * ramp_rise)
+				var ramp_thick: float = 0.20
+				var ramp_basis_local := Basis(Vector3.RIGHT, stair_angle)
+				var ramp_top_mid := Vector3(0.0, 0.5 * (ramp_y_top + ramp_y_bot) - ground_y, stoop_z1 + stair_run * 0.5)
+				var ramp_local := Transform3D(ramp_basis_local, ramp_top_mid - ramp_basis_local.y * (ramp_thick * 0.5))
+				var ramp_xf: Transform3D = f * ramp_local
+				_register_porch_collider(
+					ramp_xf.origin, ramp_xf,
+					Vector3(PORCH_STEP_WIDTH_M + 0.04, ramp_thick, ramp_diag + 0.08)
+				)
+				built_stairs = true
+
+	# Flanking porch newel posts & top/bottom handrails (grounded to local DEM & clear of walk-in doors!)
 	var wing_w: float = clampf(front_w * 0.24, 0.85, 1.85)
+	var rail_front_z: float = z_foot - 0.08 if built_stairs else 0.90
+	var rail_back_z: float = stoop_z0 + 0.06
+	var stoop_top_rel: float = porch_top_y - ground_y
+	var foot_dem_rel: float = dem_foot - ground_y
 	var any_rail: bool = false
 	for sgn: float in [-1.0, 1.0]:
-		var step_x: float = sgn * 0.74
-		var p_front := f * Vector3(step_x, 0.48, 0.90)
-		var p_back := f * Vector3(step_x, 0.66, 0.42)
-		var p_wing_outer := f * Vector3(sgn * (0.76 + wing_w), 0.80, 0.42)
-		var p_wing_mid := f * Vector3(sgn * (0.76 + wing_w * 0.5), 0.80, 0.42)
+		var step_x: float = sgn * 0.82
+		var p_front := f * Vector3(step_x, foot_dem_rel + 0.48, rail_front_z)
+		var p_back := f * Vector3(step_x, stoop_top_rel + 0.48, rail_back_z)
+		var p_wing_outer := f * Vector3(sgn * (0.84 + wing_w), stoop_top_rel + 0.48, rail_back_z)
+		var p_wing_mid := f * Vector3(sgn * (0.84 + wing_w * 0.5), stoop_top_rel + 0.48, rail_back_z)
 		var pf2 := Vector2(p_front.x, p_front.z)
 		var pb2 := Vector2(p_back.x, p_back.z)
 		var pm2 := Vector2(p_wing_mid.x, p_wing_mid.z)
 		var po2 := Vector2(p_wing_outer.x, p_wing_outer.z)
 		if _is_in_hero_exclusion(pf2) or _is_in_hero_exclusion(pb2) or _is_in_hero_exclusion(pm2) or _is_in_hero_exclusion(po2):
 			_note_hero_reject()
+			continue
+		if _overlaps_walkin_door(pf2, 0.15) or _overlaps_walkin_door(pb2, 0.15) or _overlaps_walkin_door(pm2, 0.15) or _overlaps_walkin_door(po2, 0.15):
 			continue
 		if not (_is_clear_of_buildings(pf2, BLDG_OBB_MARGIN_M)
 				and _is_clear_of_buildings(pb2, BLDG_OBB_MARGIN_M)
@@ -1674,27 +1881,40 @@ func _add_craftsman_porch(q: QuadChunk, f: Transform3D, front_w: float, lot_hash
 			_note_obb_reject("obb_rejected_railings")
 			continue
 		any_rail = true
-		# Step-flank handrail post + angled handrail
-		_push_box(q, f * Transform3D(Basis.from_scale(Vector3(0.08, 0.96, 0.08)), Vector3(step_x, 0.48, 0.90)), rail_col, rail_rough, rail_metal, rail_pat)
-		_push_box(q, f * Transform3D(Basis.from_scale(Vector3(0.08, 1.04, 0.08)), Vector3(step_x, 0.66, 0.42)), rail_col, rail_rough, rail_metal, rail_pat)
-		var hand_rot := Basis(Vector3.RIGHT, 0.26)
-		_push_box(q, f * Transform3D(hand_rot * Basis.from_scale(Vector3(0.06, 0.055, 0.54)), Vector3(step_x, 1.03, 0.66)), rail_col, rail_rough, rail_metal, rail_pat)
+		# Step-flank handrail posts (grounded below local DEM -> zero floating posts!) + pitched handrail
+		var front_post_bot: float = minf(foot_dem_rel, 0.0) - 0.14
+		var front_post_top: float = foot_dem_rel + 0.92
+		var front_post_h: float = maxf(0.86, front_post_top - front_post_bot)
+		var back_post_bot: float = minf(foot_dem_rel, 0.0) - 0.14
+		var back_post_top: float = stoop_top_rel + 0.88
+		var back_post_h: float = maxf(0.92, back_post_top - back_post_bot)
+		_push_box(q, f * Transform3D(Basis.from_scale(Vector3(0.08, front_post_h, 0.08)), Vector3(step_x, 0.5 * (front_post_top + front_post_bot), rail_front_z)), rail_col, rail_rough, rail_metal, rail_pat)
+		_push_box(q, f * Transform3D(Basis.from_scale(Vector3(0.08, back_post_h, 0.08)), Vector3(step_x, 0.5 * (back_post_top + back_post_bot), rail_back_z)), rail_col, rail_rough, rail_metal, rail_pat)
+		var h_dz: float = maxf(0.25, rail_front_z - rail_back_z)
+		var h_dy: float = back_post_top - front_post_top
+		var hand_ang: float = atan2(h_dy, h_dz)
+		var hand_len: float = sqrt(h_dz * h_dz + h_dy * h_dy) + 0.06
+		var hand_rot := Basis(Vector3.RIGHT, hand_ang)
+		_push_box(q, f * Transform3D(hand_rot * Basis.from_scale(Vector3(0.06, 0.055, hand_len)), Vector3(step_x, 0.5 * (front_post_top + back_post_top) - 0.04, 0.5 * (rail_front_z + rail_back_z))), rail_col, rail_rough, rail_metal, rail_pat)
 
 		# Horizontal porch wing balustrade + balusters
-		var wing_cx: float = sgn * (0.76 + wing_w * 0.5)
-		_push_box(q, f * Transform3D(Basis.from_scale(Vector3(wing_w, 0.06, 0.07)), Vector3(wing_cx, 1.12, 0.42)), rail_col, rail_rough, rail_metal, rail_pat)
-		_push_box(q, f * Transform3D(Basis.from_scale(Vector3(wing_w, 0.05, 0.06)), Vector3(wing_cx, 0.46, 0.42)), rail_col, rail_rough, rail_metal, rail_pat)
+		var wing_cx: float = sgn * (0.84 + wing_w * 0.5)
+		var wing_top_y: float = stoop_top_rel + 0.82
+		var wing_bot_y: float = stoop_top_rel + 0.16
+		var wing_bal_h: float = maxf(0.45, wing_top_y - wing_bot_y)
+		_push_box(q, f * Transform3D(Basis.from_scale(Vector3(wing_w, 0.06, 0.07)), Vector3(wing_cx, wing_top_y, rail_back_z)), rail_col, rail_rough, rail_metal, rail_pat)
+		_push_box(q, f * Transform3D(Basis.from_scale(Vector3(wing_w, 0.05, 0.06)), Vector3(wing_cx, wing_bot_y, rail_back_z)), rail_col, rail_rough, rail_metal, rail_pat)
 		var n_bal: int = maxi(2, mini(4, int(wing_w / 0.40)))
 		for bi in range(n_bal):
-			var bx: float = sgn * (0.94 + float(bi) * (wing_w - 0.32) / maxf(1.0, float(n_bal - 1)))
-			var bw := f * Vector3(bx, 0.79, 0.42)
+			var bx: float = sgn * (1.02 + float(bi) * (wing_w - 0.32) / maxf(1.0, float(n_bal - 1)))
+			var bw := f * Vector3(bx, 0.5 * (wing_top_y + wing_bot_y), rail_back_z)
 			var bw2 := Vector2(bw.x, bw.z)
-			if _is_in_hero_exclusion(bw2) or not _is_clear_of_buildings(bw2, BLDG_OBB_MARGIN_M):
+			if _is_in_hero_exclusion(bw2) or _overlaps_walkin_door(bw2, 0.10) or not _is_clear_of_buildings(bw2, BLDG_OBB_MARGIN_M):
 				continue
 			if iron_style:
-				_push_cyl(q, f * Transform3D(Basis.from_scale(Vector3(0.022, 0.64, 0.022)), Vector3(bx, 0.79, 0.42)), rail_col, rail_rough, rail_metal)
+				_push_cyl(q, f * Transform3D(Basis.from_scale(Vector3(0.022, wing_bal_h, 0.022)), Vector3(bx, 0.5 * (wing_top_y + wing_bot_y), rail_back_z)), rail_col, rail_rough, rail_metal)
 			else:
-				_push_box(q, f * Transform3D(Basis.from_scale(Vector3(0.036, 0.64, 0.036)), Vector3(bx, 0.79, 0.42)), rail_col, rail_rough, 0.0, 1.0)
+				_push_box(q, f * Transform3D(Basis.from_scale(Vector3(0.036, wing_bal_h, 0.036)), Vector3(bx, 0.5 * (wing_top_y + wing_bot_y), rail_back_z)), rail_col, rail_rough, 0.0, 1.0)
 	if any_rail:
 		stats["porch_railings"] += 1
 
@@ -1703,23 +1923,26 @@ func _add_craftsman_porch(q: QuadChunk, f: Transform3D, front_w: float, lot_hash
 	var fol_col: Color = FOLIAGE_COLS[lot_hash % FOLIAGE_COLS.size()]
 	var blm_col: Color = BLOOM_COLS[(lot_hash / 2) % BLOOM_COLS.size()]
 	for sgn: float in [-1.0, 1.0]:
-		var px: float = sgn * 1.04
-		var pz: float = 0.74
+		var px: float = sgn * 1.12
+		var pz: float = rail_front_z - 0.08
 		var pl_w := f * Vector3(px, 0.25, pz)
 		var pl2 := Vector2(pl_w.x, pl_w.z)
 		if _is_in_hero_exclusion(pl2):
 			_note_hero_reject()
 			continue
+		if _overlaps_walkin_door(pl2, 0.20):
+			continue
 		if not _is_clear_of_buildings(pl2, BLDG_OBB_MARGIN_M + 0.20):
 			_note_obb_reject("obb_rejected_planters")
 			continue
+		var pl_dem_rel: float = _wd.sample_height(pl2.x, pl2.y) - ground_y
 		if use_cedar_box:
-			_push_box(q, f * Transform3D(Basis.from_scale(Vector3(0.36, 0.38, 0.36)), Vector3(px, 0.19, pz)), COL_CEDAR, 0.78, 0.0, 1.0)
+			_push_box(q, f * Transform3D(Basis.from_scale(Vector3(0.36, 0.38, 0.36)), Vector3(px, pl_dem_rel + 0.19, pz)), COL_CEDAR, 0.78, 0.0, 1.0)
 		else:
-			_push_cyl(q, f * Transform3D(Basis.from_scale(Vector3(0.36, 0.36, 0.36)), Vector3(px, 0.18, pz)), COL_TERRACOTTA, 0.80, 0.0, 2.0)
-		_push_ball(q, f * Transform3D(Basis.from_scale(Vector3(0.42, 0.38, 0.42)), Vector3(px, 0.48, pz)), fol_col, 0.76)
+			_push_cyl(q, f * Transform3D(Basis.from_scale(Vector3(0.36, 0.36, 0.36)), Vector3(px, pl_dem_rel + 0.18, pz)), COL_TERRACOTTA, 0.80, 0.0, 2.0)
+		_push_ball(q, f * Transform3D(Basis.from_scale(Vector3(0.42, 0.38, 0.42)), Vector3(px, pl_dem_rel + 0.48, pz)), fol_col, 0.76)
 		if (lot_hash % 3) != 2:
-			_push_ball(q, f * Transform3D(Basis.from_scale(Vector3(0.16, 0.14, 0.16)), Vector3(px + sgn * 0.05, 0.62, pz + 0.04)), blm_col, 0.65)
+			_push_ball(q, f * Transform3D(Basis.from_scale(Vector3(0.16, 0.14, 0.16)), Vector3(px + sgn * 0.05, pl_dem_rel + 0.62, pz + 0.04)), blm_col, 0.65)
 		stats["planters"] += 1
 
 	# Brushed-brass house-number plaque mounted cleanly beside the front door!
@@ -1730,6 +1953,8 @@ func _add_craftsman_porch(q: QuadChunk, f: Transform3D, front_w: float, lot_hash
 		var addr_num: String = _portland_house_number(cx, cz)
 		_stamp_house_digits(f, plaque_pos + Vector3(0.0, 0.0, 0.014), addr_num, cz)
 		stats["house_plaques"] += 1
+
+	return z_foot if built_stairs else 0.96
 
 
 func _add_mailbox(q: QuadChunk, p2: Vector2, out_n: Vector2) -> void:
@@ -1925,6 +2150,41 @@ func _commit_all() -> void:
 		stats["streetscape_draw_calls"] += 1
 	if _add_streetscape_mm(sc_root, "SidewalkCurbReveals_South", _unit_box, _curb_mat, crb_s, CURB_REVEAL_CULL_M):
 		stats["streetscape_draw_calls"] += 1
+
+	# Wave P1-C: Dedicated batched PorchSteps MultiMeshes (North/South, NOT named PorchBoxes so
+	# YardAndPropPhysicsStreamer keeps railings on Layer 5 while porch stairs walk smoothly on Layer 1!).
+	if not _porch_step_items.is_empty():
+		var steps_root := Node3D.new()
+		steps_root.name = "PortlandPorchSteps"
+		add_child(steps_root)
+		var st_n: Array = []
+		var st_s: Array = []
+		for it: Array in _porch_step_items:
+			if ((it[0] as Transform3D).origin.z) < 0.0:
+				st_n.append(it)
+			else:
+				st_s.append(it)
+		_add_streetscape_mm(steps_root, "PorchSteps_North", _unit_box, _prop_mat, st_n, PORCH_CULL_M)
+		_add_streetscape_mm(steps_root, "PorchSteps_South", _unit_box, _prop_mat, st_s, PORCH_CULL_M)
+
+	# Standalone fallback Layer-1 cell StaticBody3Ds when CollisionStreamer is not present in scene tree
+	if not _fallback_porch_colliders.is_empty():
+		var col_root := Node3D.new()
+		col_root.name = "PorchStairColliders"
+		add_child(col_root)
+		for cell_k: Vector2i in _fallback_porch_colliders:
+			var sb := StaticBody3D.new()
+			sb.name = "PorchStepsCell_%d_%d" % [cell_k.x, cell_k.y]
+			sb.collision_layer = 1
+			sb.collision_mask = 0
+			for rec: Array in (_fallback_porch_colliders[cell_k] as Array):
+				var cs := CollisionShape3D.new()
+				var bx := BoxShape3D.new()
+				bx.size = rec[1]
+				cs.shape = bx
+				cs.transform = rec[0]
+				sb.add_child(cs)
+			col_root.add_child(sb)
 
 
 func _add_streetscape_mm(parent: Node3D, node_name: String, mesh: Mesh, mat: Material, items: Array, cull: float) -> bool:

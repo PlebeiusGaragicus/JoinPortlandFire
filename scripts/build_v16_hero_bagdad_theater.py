@@ -30,9 +30,28 @@ import sys
 import zlib
 from pathlib import Path
 
-import bpy
 import numpy as np
-from mathutils import Matrix, Vector
+
+try:
+    import bpy
+    from mathutils import Matrix, Vector
+except ImportError:                    # --dry-run outside Blender: geometry, colliders and budget only, nothing written
+    if "--dry-run" not in sys.argv:
+        raise
+    bpy = None
+
+    class Matrix:
+        @staticmethod
+        def Rotation(a, n, axis):
+            assert n == 3 and axis == "Y"
+            c, s = math.cos(a), math.sin(a)
+            return np.array([[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]])
+
+    def Vector(v):
+        return np.array(v, dtype=float)
+
+DRY = bpy is None
+DRY_LETTERS = []                       # channel letters skipped in --dry-run (their tessellation needs Blender's font engine)
 
 # =============================================================================
 # PATHS, BUDGETS & CLI
@@ -56,9 +75,10 @@ NP = np.random.default_rng(1927)
 
 
 def parse_args():
-    argv = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
+    argv = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else (sys.argv[1:] if DRY else [])
     ap = argparse.ArgumentParser(description="Build 1927 McMenamins Bagdad Theater hero GLB")
     ap.add_argument("--render", type=str, default=None, help="Output folder for 2x2 Cycles inspection sheet")
+    ap.add_argument("--dry-run", action="store_true", help="Geometry, colliders and budget only (NumPy, no Blender)")
     return ap.parse_args(argv)
 
 
@@ -381,6 +401,9 @@ def text_mesh(body, font_path=FONT_SANS, res=1, extrude=0.0):
 
 def channel_letter(w, ch, uc, vc, target_h, d, depth=0.11, face_sw="neon_cream", side_col=BURGUNDY, res=1):
     """Single 3D extruded glowing neon channel letter mounted on wall w."""
+    if DRY:
+        DRY_LETTERS.append(ch)
+        return
     vs, ts = text_mesh(ch, FONT_SANS, res=res, extrude=0.5)
     lo, hi = vs.min(0), vs.max(0)
     k = target_h / max(hi[1] - lo[1], 1e-5)
@@ -1841,6 +1864,146 @@ def build_colliders():
 
 
 # =============================================================================
+# WALK-IN ENTRIES: TERRAZZO STEPS, STOOPS, LOADING-DOCK APRON + THEIR FLOOR_* / RAMP_* MARKERS
+# This hero draws no sidewalk of its own, so every threshold is measured against the raw DEM that
+# WorldData.sample_height() returns: anything above it gets real risers (<= 0.175 m) or a sloped apron.
+# =============================================================================
+STEP_MAXR, STEP_TREAD = 0.175, 0.34
+ENTRIES = []
+ADDED_TRIS = [0]
+
+
+def _tris():
+    return sum(sum(len(f) - 2 for f in b.f) for b in BUCKETS.values())
+
+
+def wall_box(w, name, u0, u1, v0, v1, d0, d1):
+    """Collider box in a wall's frame (u along, v world height, d outward)."""
+    p = w.p((u0 + u1) * 0.5, (v0 + v1) * 0.5, (d0 + d1) * 0.5)
+    add_marker(name, p, math.atan2(-w.u[2], w.u[0]), (abs(u1 - u0), abs(v1 - v0), abs(d1 - d0)))
+
+
+def wall_ramp(w, name, u0, u1, d0, v0, d1, v1, t=0.25):
+    """Sloped collider whose top face runs exactly from (d0, v0) to (d1, v1) across u0..u1."""
+    up = V(0.0, 1.0, 0.0)
+    D = w.n * (d1 - d0) + up * (v1 - v0)
+    L = float(np.linalg.norm(D))
+    ex = D / L
+    ey = up - ex * float(up @ ex)
+    ey /= np.linalg.norm(ey)
+    ez = np.cross(ex, ey)
+    c = w.p((u0 + u1) * 0.5, (v0 + v1) * 0.5, (d0 + d1) * 0.5) - ey * (t * 0.5)
+    MARK.append((name, tuple(c), np.column_stack([ex, ey, ez]), (L + 0.02, t, abs(u1 - u0))))
+
+
+def _step_block(w, u0, u1, lo, top, d0, d1):
+    """Terrazzo tread on a dark stucco riser block with a brass nosing."""
+    quad("Bagdad_AwningTerrazzo", [w.p(u0, top, d1), w.p(u1, top, d1), w.p(u1, top, d0), w.p(u0, top, d0)], WHITE, AT_TERRAZZO)
+    w.b("Bagdad_Stucco", u0, u1, lo, top, d0, d1, STUCCO_DARK, top=False, bottom=False)
+    w.b("Bagdad_Metal", u0, u1, top - 0.03, top + 0.004, d1 - 0.05, d1 + 0.006, BRASS, ends=False, bottom=False)
+
+
+def entry_steps(w, name, u0, u1, v_top, depth, label, door, d_door, landing=True):
+    """Landing flush with the threshold (or the existing terrazzo when landing=False) + equal risers down to the DEM."""
+    t0 = _tris()
+    grade = min(dem(*w.p(u, 0.0, d)[0::2]) for u in (u0, (u0 + u1) * 0.5, u1) for d in (depth, depth + 0.45, depth + 1.0))
+    rise = v_top - grade
+    n = max(1, math.ceil(rise / STEP_MAXR - 1e-9))
+    r = rise / n
+    lo, bury = grade - 0.22, grade - 0.30
+    if landing:
+        _step_block(w, u0, u1, lo, v_top, 0.0, depth)
+    else:                                                  # riser + nosing on the edge of an existing terrazzo floor
+        w.q("Bagdad_Stucco", u0, u1, lo, v_top, depth, STUCCO_DARK)
+        w.b("Bagdad_Metal", u0, u1, v_top - 0.03, v_top + 0.004, depth - 0.05, depth + 0.006, BRASS, ends=False, bottom=False)
+    wall_box(w, f"FLOOR_{name}_LANDING", u0, u1, bury, v_top, -0.10, depth)
+    for k in range(1, n):
+        d0 = depth + (k - 1) * STEP_TREAD
+        _step_block(w, u0 - 0.03 * k, u1 + 0.03 * k, lo, v_top - k * r, d0, d0 + STEP_TREAD)
+        wall_box(w, f"FLOOR_{name}_TREAD{k}", u0 - 0.03 * k, u1 + 0.03 * k, bury, v_top - k * r, d0, d0 + STEP_TREAD)
+    reach = depth + max(n * STEP_TREAD, 0.45)
+    wall_ramp(w, f"RAMP_{name}", u0, u1, depth, v_top, reach, grade)
+    ADDED_TRIS[0] += _tris() - t0
+    ENTRIES.append(dict(label=label, w=w, u=door, d=d_door, FL=v_top, grade=grade, rise=rise, reach=reach,
+                        how=f"{'landing ' + format(depth, '.2f') + ' m + ' if landing else ''}{n} riser(s) x {r:.3f} m"))
+
+
+def dock_apron(w, name, u0, u1, v_top, label):
+    """Stage loading dock: broom-finished concrete apron sloping (<= 1:8) from the door sill down to the alley DEM."""
+    t0 = _tris()
+    grade = min(dem(*w.p(u, 0.0, d)[0::2]) for u in (u0, u1) for d in (0.3, 1.2, 2.0))
+    rise = v_top - grade
+    ap = max(1.2, rise * 8.0)
+    quad("Bagdad_Stucco", [w.p(u0, v_top, 0.0), w.p(u0, grade + 0.004, ap), w.p(u1, grade + 0.004, ap), w.p(u1, v_top, 0.0)], STUCCO_DARK)
+    face("Bagdad_Stucco", [w.p(u0, grade - 0.02, 0.0), w.p(u0, grade - 0.02, ap), w.p(u0, v_top, 0.0)], [(0, 0), (1, 0), (0, 1)], mul(STUCCO_DARK, 0.88))
+    face("Bagdad_Stucco", [w.p(u1, grade - 0.02, 0.0), w.p(u1, v_top, 0.0), w.p(u1, grade - 0.02, ap)], [(0, 0), (0, 1), (1, 0)], mul(STUCCO_DARK, 0.88))
+    wall_box(w, f"FLOOR_{name}_SILL", u0, u1, grade - 0.30, v_top, -0.10, 0.05)
+    wall_ramp(w, f"RAMP_{name}_APRON", u0, u1, 0.0, v_top, ap, grade)
+    ADDED_TRIS[0] += _tris() - t0
+    ENTRIES.append(dict(label=label, w=w, u=(u0 + 0.2, u1 - 0.2), d=0.06, FL=v_top, grade=grade, rise=rise, reach=ap,
+                        how=f"{ap:.2f} m apron 1:{ap / max(rise, 1e-3):.0f}"))
+
+
+def build_entries():
+    """Every Bagdad doorway: Hawthorne vestibule + lobby doors, bay-2 twin doors, Backstage Bar side entry, exit, dock."""
+    global OBJ
+    OBJ = "Bagdad_Front"
+    w = Wall(FP_NE, FP_NW)
+    # Recessed terrazzo vestibule: the floor runs out to d = +0.12; give it a real riser + brass nosing to the DEM
+    entry_steps(w, "VEST_STEP", 11.15, 18.05, VEST_Y, 0.12, "Hawthorne vestibule mouth", (11.2, 18.0), 0.0, landing=False)
+    for side in (-1, 1):                                   # twin lobby double doors at the back of the vestibule
+        dc = 14.6 + side * 1.65
+        ENTRIES.append(dict(label=f"lobby doors {'east' if side < 0 else 'west'}", w=w, u=(dc - 0.9, dc + 0.9), d=-3.67,
+                            FL=VEST_Y, grade=VEST_Y, rise=0.0, reach=-2.8, how="inside the FLOOR_VESTIBULE terrazzo"))
+    # Bay 2 twin terracotta arched doors (flush, proud casings to d = +0.12)
+    entry_steps(w, "BAY2_STOOP", 6.30, 10.10, VEST_Y, 0.80, "bay 2 twin terracotta doors", (6.39, 10.01), 0.13)
+    OBJ = "Bagdad_West37th"
+    ww = Wall(FP_NW, FP_SW)
+    fl_w = lambda u: dem(*ww.p(u, 0.0, 0.0)[0::2]) + WALK_LIFT
+    entry_steps(ww, "BACKSTAGE_STOOP", 10.55, 14.25, fl_w(12.4), 0.80, "Backstage Bar 37th Ave doors", (10.64, 14.16), 0.13)
+    bm = (29.8 + 0.65 + 35.1 - 0.65) * 0.5                  # centre auditorium bay, as in build_west_37th_ave()
+    entry_steps(ww, "EXIT_STOOP", bm - 1.25, bm + 1.25, fl_w(bm), 1.00, "auditorium emergency exit", (bm - 1.0, bm + 1.0), 0.07)
+    OBJ = "Bagdad_EastSouth"
+    ws = Wall(FP_SW, FP_SE)
+    dock_apron(ws, "DOCK", 11.2, 16.0, dem(*ws.p(ws.L * 0.5, 0.0, 0.0)[0::2]) + 0.12, "stage loading dock")
+
+
+def _obb_overlap(ca, Ra, ha, cb, Rb, hb, eps=2e-3):
+    axes = [Ra[:, i] for i in range(3)] + [Rb[:, i] for i in range(3)] + [np.cross(Ra[:, i], Rb[:, j]) for i in range(3) for j in range(3)]
+    for ax in axes:
+        n = float(np.linalg.norm(ax))
+        if n < 1e-6:
+            continue
+        ax = ax / n
+        ra = sum(ha[i] * abs(float(ax @ Ra[:, i])) for i in range(3))
+        rb = sum(hb[i] * abs(float(ax @ Rb[:, i])) for i in range(3))
+        if abs(float(ax @ (cb - ca))) >= ra + rb - eps:
+            return False
+    return True
+
+
+def audit_entries():
+    """No BOX_* in any doorway (0.9 m in front of the door face); FLOOR_*/RAMP_* under every step of every entry."""
+    up = V(0.0, 1.0, 0.0)
+    boxes = [(V(*p), np.array(R, float), V(*s) * 0.5, n) for n, p, R, s in MARK if n.startswith("BOX_")]
+    walk = [(V(*p), np.array(R, float), V(*s) * 0.5) for n, p, R, s in MARK if n.startswith(("FLOOR_", "RAMP_"))]
+    inside = lambda q, c, R, h: all(abs(x) <= h[i] + 1e-4 for i, x in enumerate(R.T @ (q - c)))
+    print("  [ENTRY AUDIT v16_hero_bagdad_theater.glb]")
+    for e in ENTRIES:
+        w, (u0, u1), d, FL = e["w"], e["u"], e["d"], e["FL"]
+        zc = w.p((u0 + u1) * 0.5, FL + 1.0, d + 0.455)
+        zh = V((u1 - u0) * 0.5 - 0.02, 0.95, 0.45)
+        for c, R, h, n in boxes:
+            assert not _obb_overlap(c, R, h, zc, np.column_stack([w.u, up, w.n]), zh), f"{n} blocks the {e['label']}"
+        lo_v, hi_v = min(FL, e["grade"]) - 0.12, max(FL, e["grade"]) + 0.05
+        for dd in np.linspace(d + 0.03, e["reach"] - 0.03, 4):
+            for uu in (u0 + 0.05, (u0 + u1) * 0.5, u1 - 0.05):
+                base = w.p(uu, 0.0, dd)
+                assert any(inside(base + up * y, c, R, h) for y in np.linspace(lo_v, hi_v, 9) for c, R, h in walk), \
+                    f"no FLOOR_/RAMP_ under the {e['label']} at u={uu:.2f} d={dd:.2f}"
+        print(f"    {e['label']:<30s} threshold {FL:.3f}  DEM {e['grade']:.3f}  rise {e['rise']:+.3f}  -> {e['how']}")
+
+# =============================================================================
 # BLENDER OBJECT ASSEMBLY, GLB EXPORT & VERIFICATION
 # =============================================================================
 def to_objects(mats):
@@ -1889,6 +2052,48 @@ def to_objects(mats):
     return stats
 
 
+def check_bounds(lo, hi):
+    assert -261.2 <= lo[0] <= -258.4 and -231.0 <= hi[0] <= -228.5, f"X bounds out of spec: {lo[0]:.2f}..{hi[0]:.2f}"
+    assert 47.5 <= lo[1] <= 49.0 and 68.8 <= hi[1] <= 71.5, f"Y bounds out of spec: {lo[1]:.2f}..{hi[1]:.2f}"
+    assert -151.6 <= lo[2] <= -149.4 and -97.0 <= hi[2] <= -94.0, f"Z bounds out of spec: {lo[2]:.2f}..{hi[2]:.2f}"
+
+
+def check_marker_counts():
+    cnt = {k: sum(m[0].startswith(k + "_") for m in MARK) for k in ("BOX", "FLOOR", "RAMP")}
+    assert len({m[0] for m in MARK}) == len(MARK) == sum(cnt.values()), f"duplicate or unknown marker names {cnt}"
+    assert cnt["BOX"] >= 6 and cnt["FLOOR"] >= 6 and cnt["RAMP"] >= 5, cnt
+    return cnt
+
+
+def check_mesh():
+    """Finite vertices and no zero-area triangle in any bucket; returns (triangles, lo, hi)."""
+    tris, lo, hi = 0, np.full(3, 1e9), np.full(3, -1e9)
+    for key, b in BUCKETS.items():
+        v = np.array(b.v, float)
+        assert np.isfinite(v).all() and np.isfinite(np.array(b.uv, float)).all(), f"non-finite data in {key}"
+        t = np.array([(f[0], f[i], f[i + 1]) for f in b.f for i in range(1, len(f) - 1)])
+        area = np.linalg.norm(np.cross(v[t[:, 1]] - v[t[:, 0]], v[t[:, 2]] - v[t[:, 0]]), axis=1) * 0.5
+        assert area.min() > 1e-7, f"{int((area <= 1e-7).sum())} degenerate triangles in {key}"
+        tris, lo, hi = tris + len(t), np.minimum(lo, v.min(0)), np.maximum(hi, v.max(0))
+    return tris, lo, hi
+
+
+LETTER_TRIS = 738                      # B-A-G-D-A-D channel letters x 2 faces, measured on the exported GLB
+
+
+def dry_run():
+    """Geometry, colliders and budget without Blender; channel letters are the only thing counted from LETTER_TRIS."""
+    tris, lo, hi = check_mesh()
+    assert "".join(DRY_LETTERS[::2]) == "".join(DRY_LETTERS[1::2]) == "BAGDAD" or not DRY, DRY_LETTERS
+    total = tris + (LETTER_TRIS if DRY else 0)
+    assert MIN_TRIS <= total <= MAX_TRIS, f"Triangle count {total} outside [{MIN_TRIS}, {MAX_TRIS}]"
+    check_bounds(lo, hi)
+    cnt = check_marker_counts()
+    print(f"  {total:,} tris ({tris:,} built here + {total - tris} channel letters; entries add {ADDED_TRIS[0]})  0 degenerate")
+    print(f"  X=[{lo[0]:.2f} .. {hi[0]:.2f}]  Y=[{lo[1]:.2f} .. {hi[1]:.2f}]  Z=[{lo[2]:.2f} .. {hi[2]:.2f}]")
+    print(f"dry run passed, markers {len(MARK)} " + " ".join(f"{k} {v}" for k, v in cnt.items()) + " (nothing written)")
+
+
 def verify_glb(path):
     """Patch glTF alpha/doubleSided flags, verify non-black embedded PNGs, exact bounds, markers & tri budget."""
     raw = path.read_bytes()
@@ -1932,7 +2137,10 @@ def verify_glb(path):
     assert "Bagdad_Markers" in node_names, "Missing Bagdad_Markers node"
     box_markers = [n for n in node_names if n.startswith("BOX_")]
     floor_markers = [n for n in node_names if n.startswith("FLOOR_")]
-    assert len(box_markers) >= 6 and len(floor_markers) >= 1, (box_markers, floor_markers)
+    ramp_markers = [n for n in node_names if n.startswith("RAMP_")]
+    root = next(n for n in j["nodes"] if n["name"] == "Bagdad_Markers")
+    assert len(root["children"]) == len(MARK) == len(box_markers) + len(floor_markers) + len(ramp_markers), "markers lost in export"
+    check_marker_counts()
 
     # Verify all embedded PNGs are valid and non-black
     worst = 255
@@ -1954,15 +2162,13 @@ def verify_glb(path):
 
     print(
         f"\nRESULT {path.name}: {tris:,} tris | {len(j['materials'])} materials | {len(j.get('images', []))} PNGs (min peak {worst}) | "
-        f"{path.stat().st_size / 1e6:.2f} MB | {len(box_markers)} BOX + {len(floor_markers)} FLOOR markers"
+        f"{path.stat().st_size / 1e6:.2f} MB | {len(box_markers)} BOX + {len(floor_markers)} FLOOR + {len(ramp_markers)} RAMP markers"
     )
     print(f"  BOUNDS X=[{lo[0]:.2f} .. {hi[0]:.2f}] (W={hi[0]-lo[0]:.2f}m)  Y=[{lo[1]:.2f} .. {hi[1]:.2f}] (H={hi[1]-lo[1]:.2f}m)  Z=[{lo[2]:.2f} .. {hi[2]:.2f}] (D={hi[2]-lo[2]:.2f}m)")
 
     assert MIN_TRIS <= tris <= MAX_TRIS, f"Triangle count {tris} outside [{MIN_TRIS}, {MAX_TRIS}]"
     assert len(j["materials"]) <= MAT_BUDGET, f"Material count {len(j['materials'])} > {MAT_BUDGET}"
-    assert -261.2 <= lo[0] <= -258.4 and -231.0 <= hi[0] <= -228.5, f"X bounds out of spec: {lo[0]:.2f}..{hi[0]:.2f}"
-    assert 47.5 <= lo[1] <= 49.0 and 68.8 <= hi[1] <= 71.5, f"Y bounds out of spec: {lo[1]:.2f}..{hi[1]:.2f}"
-    assert -151.6 <= lo[2] <= -149.4 and -97.0 <= hi[2] <= -94.0, f"Z bounds out of spec: {lo[2]:.2f}..{hi[2]:.2f}"
+    check_bounds(lo, hi)
     return tris
 
 
@@ -2094,17 +2300,28 @@ def render_sheet(folder: Path):
 # =============================================================================
 # ENTRY POINT
 # =============================================================================
+def build_geometry():
+    build_front_hawthorne()
+    build_west_37th_ave()
+    build_east_and_south()
+    build_auditorium_and_flytower()
+    build_colliders()
+    build_entries()
+    audit_entries()
+
+
 def main():
     args = parse_args()
+    if args.dry_run:
+        build_geometry()
+        return dry_run()
+    if bpy is None:
+        sys.exit("Run this inside Blender, or pass --dry-run")
     bpy.ops.wm.read_factory_settings(use_empty=True)
     shutil.rmtree(TMP, ignore_errors=True)
     TMP.mkdir(parents=True, exist_ok=True)
     try:
-        build_front_hawthorne()
-        build_west_37th_ave()
-        build_east_and_south()
-        build_auditorium_and_flytower()
-        build_colliders()
+        build_geometry()
 
         mats = make_materials()
         stats = to_objects(mats)

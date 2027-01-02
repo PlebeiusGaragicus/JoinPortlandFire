@@ -16,7 +16,8 @@ the west and rear elevations, fire escape and roof plant.
 
 Geometry is authored in Godot world metres (x east, y up, z south) and exported 1:1, so the GLB mounts at Vector3.ZERO.
 Colliders travel in the GLB as empties under HawthorneTheatre_Markers (unit box x scale, same contract as FM_Markers):
-BOX_* solid walls, piers, pedestals and fence; FLOOR_* plaza, step, landings and ADA ramp.
+BOX_* solid walls, piers, pedestals and fence; FLOOR_* plaza, steps, landings, ADA ramp, the 39th Ave portico landing and
+every tread, and the rear stage / load-in stoops; RAMP_* one smooth slope over the 39th Ave flight; SILL_* the plaza gate kerb.
 """
 import json
 import math
@@ -146,6 +147,10 @@ def V(*a):
 
 
 def face(mat, pts, uvs, cols=WHITE, smooth=False):
+    keep = [k for k in range(len(pts)) if sum(abs(float(a) - float(b)) for a, b in zip(pts[k], pts[k - 1])) > 1e-6]
+    if len(keep) < len(pts):                           # a quad whose corners meet (arch crowns) is written as a triangle
+        if len(keep) < 3: return
+        pts, uvs = [pts[k] for k in keep], [uvs[k] for k in keep]; cols = cols if isinstance(cols[0], (int, float)) else [cols[k] for k in keep]
     b = BUCKETS.setdefault((OBJ, mat), Bucket())
     i = len(b.v)
     b.v += [tuple(float(k) for k in p) for p in pts]
@@ -586,6 +591,20 @@ def solid(x0, x1, v0, v1, z0, z1, kind="BOX"):
     mark(f"{kind}_{len(MARK):03d}", ((x0 + x1) / 2, (v0 + v1) / 2, (z0 + z1) / 2), 0.0, (x1 - x0, v1 - v0, z1 - z0))
 
 
+def wall_solid(w, u0, u1, v0, v1, d0, d1, kind="FLOOR"):
+    """Collider box in a wall's own frame (u along, v above B, d outward), so skewed walls get exact markers."""
+    p = w.p((u0 + u1) / 2, 0, (d0 + d1) / 2); yaw = math.atan2(-w.u[2], w.u[0])
+    mark(f"{kind}_{len(MARK):03d}", (p[0], (v0 + v1) / 2, p[2]), yaw, (u1 - u0, v1 - v0, d1 - d0))
+
+
+def wall_ramp(w, u0, u1, d0, v0, d1, v1, t=.25, kind="RAMP"):
+    """Sloped collider whose top face runs exactly from (d0, v0) to (d1, v1) across u0..u1 of wall w."""
+    run, rise = d1 - d0, v1 - v0; L = math.hypot(run, rise); Y = V(0, 1, 0)
+    ex = (w.n * run + Y * rise) / L; ey = (-w.n * rise + Y * run) / L; ey = ey if ey[1] > 0 else -ey; ez = np.cross(ex, ey)
+    top = w.p((u0 + u1) / 2, (v0 + v1) / 2, (d0 + d1) / 2) - V(0, B, 0); c = top - ey * (t / 2)
+    mark(f"{kind}_{len(MARK):03d}", c, 0.0, (L + .02, t, u1 - u0), np.column_stack([ex, ey, ez]))
+
+
 # ------------------------------------------------------------------------------------------------ plan constants
 W_ = [Wall(FOOT[i], FOOT[(i + 1) % len(FOOT)]) for i in range(len(FOOT))]
 W_W2, W_S, W_E1, W_E2, W_NR1, W_NB, W_NR2, W_EC, W_NE, W_R1, W_NREC, W_R2, W_NW, W_W1 = W_
@@ -702,16 +721,64 @@ def build_chavez():
     window(w, up, [1, 2, 1], 4, pic=1, sky=.7, fine="under"); entry(w, dn, True)
     OBJ = "HT_Detail"; cream_border(w, up[0], up[1], LINTEL + .05, SILL2 - .16)
     brass_sconce(w, dn[0] - .26, 2.98); brass_sconce(w, dn[1] + .26, 2.98)
-    OBJ = "HT_Plaza"
-    # Concrete entrance threshold landing & steps leading down from the 39th Ave / Chavez portico doors to sidewalk
-    gy_c = dem(*w.p(c, 0, .95)[[0, 2]]) - B
-    w.b(CONC, dn[0] - .55, dn[1] + .55, gy_c - .35, FL - .01, -.22, 1.05, WHITE, skip="b")
-    w.b(CONC, dn[0] - .45, dn[1] + .45, gy_c - .35, (FL + gy_c) * 0.5, 1.05, 1.42, WHITE, skip="b")
+    build_chavez_steps(w, dn)
     OBJ = "HT_Shell"
     for r in (W_NR1, W_NR2): masonry(r, BASE, ARCH0 + .1, [])
     for u in (.60, w.L - .60): p = w.p(u, 0, .22); column(p[0], p[2], r=.39)
     w = W_EATT; entablature(w, 0, w.L, .68); OBJ = "HT_Columns"; pediment(w, .02, w.L - .02, ARCH1, .68, 0); OBJ = "HT_Shell"
     attic(w); w = W_EC; attic(w)
+
+
+# SE 39th Ave / Chavez portico stair: level landing flush with the door threshold, then CH_NR equal risers down to the
+# sidewalk DEM. Everything lives in HT_Plaza (the building-bounds check ignores it) and every surface has a collider.
+CH_LAND = 1.20                                         # landing reaches 1.20 m past the wall face (1.32 m past the leaves)
+CH_TREAD = .35                                         # tread depth
+CH_CHEEK = .20                                         # cheek curb width at each end of the flight
+CH_MAXR = .175                                         # riser limit
+CH = {}                                                # filled by build_chavez_steps, read by the self-check
+
+
+def build_chavez_steps(w, dn):
+    """Landing, CH_NR - 1 concrete treads, cheek curbs and black steel handrails on W_NB, plus their exact colliders."""
+    global OBJ
+    OBJ = "HT_Plaza"; top = FL - .01; u0, u1 = 0.0, w.L; f0, f1 = u0 + CH_CHEEK, u1 - CH_CHEEK
+    nr = 3
+    for _ in range(3):                                 # grade is sampled where the bottom riser actually lands
+        toe = CH_LAND + (nr - 1) * CH_TREAD
+        gy_c = min(dem(*w.p(u, 0, d)[[0, 2]]) for u in (u0, (u0 + u1) / 2, u1) for d in (toe, toe + CH_TREAD)) - B
+        nr = max(3, math.ceil((top - gy_c) / CH_MAXR - 1e-9))
+    toe = CH_LAND + (nr - 1) * CH_TREAD; r = (top - gy_c) / nr; lo = gy_c - .35; bury = gy_c - .30
+    CH.update(gy=gy_c, top=top, nr=nr, r=r, toe=toe, u=(f0, f1), door=(dn[0], dn[1]))
+    # landing, the full width of the portico recess so both column pedestals stand on it
+    w.b(CONC, u0, u1, lo, top, -.22, CH_LAND, WHITE, skip="b")
+    quad(TRIM, [w.p(f1, top + .003, CH_LAND - .055), w.p(f0, top + .003, CH_LAND - .055), w.p(f0, top + .003, CH_LAND - .005), w.p(f1, top + .003, CH_LAND - .005)], WHITE, R_IRON)
+    wall_solid(w, u0, u1, bury, top, -.22, CH_LAND, "FLOOR")
+    # treads: each a solid block from below grade, front face is the riser, black anti-slip strip on the nosing
+    for k in range(nr - 1):
+        d0, d1, v = CH_LAND + k * CH_TREAD, CH_LAND + (k + 1) * CH_TREAD, top - (k + 1) * r
+        w.b(CONC, f0, f1, lo, v, d0, d1, grey(.97 - .02 * k), skip="blr")
+        quad(TRIM, [w.p(f1, v + .003, d1 - .055), w.p(f0, v + .003, d1 - .055), w.p(f0, v + .003, d1 - .005), w.p(f1, v + .003, d1 - .005)], WHITE, R_IRON)
+        wall_solid(w, f0, f1, bury, v, d0, d1, "FLOOR")
+    # cheek curbs: solid concrete strings whose sloped top follows the nosing line, square end on the sidewalk
+    nose = lambda d: top - (d - CH_LAND) * r / CH_TREAD
+    for a, b in ((u0, f0), (f1, u1)):
+        P = lambda u, d, v: w.p(u, v, d)
+        quad(CONC, [P(a, toe, nose(toe)), P(b, toe, nose(toe)), P(b, CH_LAND, top), P(a, CH_LAND, top)], grey(.93))      # sloped top
+        quad(CONC, [P(a, toe, lo), P(b, toe, lo), P(b, toe, nose(toe)), P(a, toe, nose(toe))], grey(.88))                 # end face
+        for e, flip in ((a, True), (b, False)):                                                                         # -u side, +u side
+            pts = [P(e, CH_LAND, lo), P(e, toe, lo), P(e, toe, nose(toe)), P(e, CH_LAND, top)]
+            quad(CONC, pts if flip else pts[::-1], grey(.86))
+    # handrails on the cheeks: level return over the landing edge, sloped run 0.90 m over the nosings, three posts
+    hr, rad = .90, .024
+    for uc in ((u0 + f0) / 2, (f1 + u1) / 2):
+        R3 = lambda d, v: w.p(uc, v, d)
+        a, b, e = CH_LAND - .45, CH_LAND, toe - .07
+        tube(R3(a, top + hr), R3(b, top + hr), rad, rad, 6, R_IRON); tube(R3(b, top + hr), R3(e, nose(e) + hr), rad, rad, 6, R_IRON)
+        for d in (a + .03, (b + e) / 2, e):
+            tube(R3(d, nose(min(max(d, b), e)) - .01), R3(d, nose(min(max(d, b), e)) + hr - .02), .021, .021, 6, R_IRON)
+        tube(R3(e, nose(e) + hr), R3(e + .02, nose(e) + hr - .10), rad, rad, 6, R_IRON)                              # rounded drop at the foot
+    # one smooth ramp over the whole flight (cheeks included): top face on the landing edge and every nosing, down to grade
+    wall_ramp(w, u0, u1, CH_LAND, top, CH_LAND + nr * CH_TREAD, gy_c)
 
 
 def build_west_and_rear():
@@ -742,7 +809,14 @@ def build_west_and_rear():
             w.q(TRIM, h[0] + t * k + .01, h[0] + t * (k + 1) - .01, h[2], h[3], -.18, WHITE, R_STEELDOOR, True)
             x = h[0] + t * (k + (.88 if k == 0 and leaves > 1 else .12)); w.b(TRIM, x - .03, x + .03, 1.05, 1.25, -.18, -.11, WHITE, R_STEEL)
         w.b(TRIM, h[0] - .25, h[1] + .25, h[3] + .12, h[3] + .20, 0, .85, WHITE, R_STEEL)
-        gy = dem(*w.p(h[0], 0, .6)[[0, 2]]) - B; w.b(CONC, h[0] - .2, h[1] + .2, gy - .3, .09, 0, 1.15, WHITE, skip="b")
+        su0, su1 = h[0] - .2, h[1] + .2
+        gy = min(dem(*w.p(u, 0, d)[[0, 2]]) for u in (su0, su1) for d in (.6, 1.15)) - B
+        if .09 - gy <= .175:                           # one riser: single stoop
+            w.b(CONC, su0, su1, gy - .3, .09, 0, 1.15, WHITE, skip="b"); wall_solid(w, su0, su1, gy - .3, .09, 0, 1.15, "FLOOR")
+        else:                                          # two equal risers inside the same 1.15 m footprint
+            m = (.09 + gy) / 2
+            w.b(CONC, su0, su1, gy - .3, .09, 0, .81, WHITE, skip="b"); w.b(CONC, su0 - .04, su1 + .04, gy - .3, m, .81, 1.15, grey(.95), skip="b")
+            wall_solid(w, su0, su1, gy - .3, .09, 0, .81, "FLOOR"); wall_solid(w, su0 - .04, su1 + .04, gy - .3, m, .81, 1.15, "FLOOR")
         u = h[1] + .32; w.b(TRIM, u - .09, u + .09, h[3] - .30, h[3] - .05, 0, .12, WHITE, R_STEEL, "b")
         quad(TRIM, [w.p(u - .08, h[3] - .30, .01), w.p(u + .08, h[3] - .30, .01), w.p(u + .08, h[3] - .30, .11), w.p(u - .08, h[3] - .30, .11)], WHITE, R_LAMP, True)
     fire_escape(w, pos)
@@ -907,7 +981,7 @@ def build_plaza():
     n = 4                                              # plaza sits level, its skirt reaches down to the draped sidewalk
     for i in range(n): slab(CONC, PX0 + (PX1 - PX0) * i / n, PX0 + (PX1 - PX0) * (i + 1) / n, PLAZA_Z, -144.0, PL, edges="n" + ("w" if i == 0 else "") + ("e" if i == n - 1 else ""), drop=.34)
     slab(CONC, FOOT[11][0], FOOT[10][0], -144.0, -142.95, PL)
-    solid(PX0, PX1, PL - .3, PL, PLAZA_Z, -144.0, "FLOOR"); solid(FOOT[12][0], FOOT[9][0], PL - .3, PL, -144.0, -142.95, "FLOOR")
+    solid(PX0, PX1, PL - .6, PL, PLAZA_Z, -144.0, "FLOOR"); solid(FOOT[12][0], FOOT[9][0], PL - .6, PL, -144.0, -142.95, "FLOOR")
     r = (FL - PL) / 2
     for i in (1, 2):                                   # landing flush with the pedestals, one tread below it
         a, b = nx(COLS[i + 1] - .53), nx(COLS[i] + .53)
@@ -935,13 +1009,18 @@ def build_plaza():
     z = PLAZA_Z + .06; fence((PX1, z), (GATE[1], z)); fence((GATE[0], z), (PX0, z)); fence((PX1, -144.06), (PX1, z), posts=(False, False)); fence((PX0, z), (PX0, -144.06), posts=(False, False))
     g = (GATE[1] - GATE[0]) / 2 - .05
     for x, yaw in ((GATE[1], 1.38), (GATE[0], 1.76)): fence((x, z + .05), (x + g * math.cos(yaw), z + .05 + g * math.sin(yaw)), 1.06, (False, True), .175, PL + .03)
+    # gate threshold: the plaza kerb stands ~0.24 m over the raw DEM here, so a SILL eases it down to grade (+Z local = north)
+    mark(f"SILL_{len(MARK):03d}", ((GATE[0] + GATE[1]) / 2, PL, PLAZA_Z), math.pi, (GATE[1] - GATE[0], 1, 1))
     OBJ = "HT_Shell"
 
 
 def colliders():
     """Layer-2 solids. The building is not walk-in, so the shell is closed behind the recesses."""
     x = {k: FOOT[k][0] for k in range(14)}; lo = BASE
-    solid(-78.17, -49.95, lo, ROOF, -142.99, -116.17)                                                # main mass
+    # main mass, with the 39th Ave door reveal left open down to the leaf plane so the landing reaches the doors
+    w = W_NB; c = w.L / 2; dz0, dz1 = w.p(c + 2.05, 0, 0)[2], w.p(c - 2.05, 0, 0)[2]; xl = w.p(c, 0, -.12)[0]
+    solid(-78.17, xl, lo, ROOF, -142.99, -116.17)
+    solid(xl, -49.95, lo, ROOF, -142.99, dz0); solid(xl, -49.95, lo, ROOF, dz1, -116.17); solid(xl, -49.95, LINTEL, ROOF, dz0, dz1)
     solid(-49.95, -49.31, lo, ROOF, -132.74, -116.10); solid(-49.95, -49.25, lo, ROOF, -142.99, -139.60)     # Chavez front, corner return
     solid(x[9], -49.20, lo, ROOF, -144.00, -142.99); solid(-78.04, x[12], lo, ROOF, -144.00, -142.99)        # wing piers
     solid(x[12], x[9], ARCH0, ROOF, -144.02, -142.99); solid(-49.95, -49.30, ARCH0, ROOF, -139.60, -132.74)  # entablatures over the columns
@@ -1349,7 +1428,7 @@ def check_geometry(pos, tris):
     assert abs(lo[0] - F[:, 0].min()) < .35 and abs(hi[0] - F[:, 0].max()) < .35, "X off the footprint"       # cornice overhang only
     assert abs(lo[2] - F[:, 1].min()) < .45, "north face off the footprint"; assert hi[2] - F[:, 1].max() < 1.25, "south side beyond the fire escape"
     sh = pos["HT_Shell"]; assert abs(sh[:, 2].max() - F[:, 1].max()) < .35, "south wall off the footprint"
-    assert abs(hi[1] - (B + TOP)) < .02, f"height {hi[1] - B:.2f} m, lidar says {TOP}"; p = pos["HT_Plaza"]; assert p[:, 2].min() > PLAZA_Z - .15 and p[:, 0].min() > -78.2 and p[:, 0].max() < -48.2
+    assert abs(hi[1] - (B + TOP)) < .02, f"height {hi[1] - B:.2f} m, lidar says {TOP}"; p = pos["HT_Plaza"]; assert p[:, 2].min() > PLAZA_Z - .15 and p[:, 0].min() > -78.2 and p[:, 0].max() < -47.4
     assert TRI_MIN <= tris <= TRI_MAX, f"{tris} triangles"
 
 
@@ -1369,8 +1448,9 @@ def verify_glb(path):
         for p in j["meshes"][nd["mesh"]]["primitives"]:
             a = j["accessors"][p["attributes"]["POSITION"]]; tris += j["accessors"][p["indices"]]["count"] // 3; pos.setdefault(nd["name"], []).extend([a["min"], a["max"]])
     check_geometry({k: np.array(v) for k, v in pos.items()}, tris); root = next(q for q in j["nodes"] if q.get("name") == "HawthorneTheatre_Markers"); kids = [j["nodes"][i]["name"] for i in root["children"]]
-    nb, nf = sum(k.startswith("BOX_") for k in kids), sum(k.startswith("FLOOR_") for k in kids); assert nb >= 15 and nf >= 5 and nb + nf == len(kids) == len(MARK)
-    print(f"RESULT tris {tris}  materials {len(j['materials'])}  surfaces {sum(len(m['primitives']) for m in j['meshes'])}  BOX {nb}  FLOOR {nf}  size {path.stat().st_size / 1e6:.1f} MB")
+    nb, nf, nr, ns = (sum(k.startswith(p) for k in kids) for p in ("BOX_", "FLOOR_", "RAMP_", "SILL_"))
+    assert nb >= 15 and nf >= 12 and nr >= 1 and ns >= 1 and nb + nf + nr + ns == len(kids) == len(MARK), (nb, nf, nr, ns, len(kids), len(MARK))
+    print(f"RESULT tris {tris}  materials {len(j['materials'])}  surfaces {sum(len(m['primitives']) for m in j['meshes'])}  BOX {nb}  FLOOR {nf}  RAMP {nr}  SILL {ns}  size {path.stat().st_size / 1e6:.1f} MB")
 
 
 # ------------------------------------------------------------------------------------------------ inspection sheet
@@ -1406,6 +1486,49 @@ def render(folder):
 
 
 # ------------------------------------------------------------------------------------------------ entry points
+def check_mesh():
+    """Finite vertices and no zero-area triangle anywhere."""
+    for key, b in BUCKETS.items():
+        v = np.array(b.v, float); t = np.array([(f[0], f[i], f[i + 1]) for f in b.f for i in range(1, len(f) - 1)])
+        assert np.isfinite(v).all() and np.isfinite(np.array(b.uv, float)).all(), f"non-finite data in {key}"
+        area = np.linalg.norm(np.cross(v[t[:, 1]] - v[t[:, 0]], v[t[:, 2]] - v[t[:, 0]]), axis=1) / 2
+        assert area.min() > 1e-7, f"{int((area <= 1e-7).sum())} degenerate triangles in {key}"
+
+
+def check_chavez():
+    """39th Ave stair contract: riser/tread limits, landing depth, a FLOOR per tread + landing, one RAMP, no BOX in the way."""
+    w = W_NB; c = CH; f0, f1 = c["u"]; top, gy, toe = c["top"], c["gy"], c["toe"]
+    assert c["r"] <= .18 + 1e-9 and CH_TREAD >= .34 and CH_LAND >= 1.15 and 2 <= c["nr"] - 1 <= 3, c
+    assert abs(top - (FL - .01)) < 1e-9 and f0 < c["door"][0] and f1 > c["door"][1]
+    toW = lambda p: ((p - w.o) @ w.u, p[1] - B, (p - w.o) @ w.n)
+
+    def sat(ca, Ra, ha, cb, Rb, hb):                   # exact OBB / OBB overlap (separating axis test), touching does not count
+        for ax in [Ra[:, i] for i in range(3)] + [Rb[:, i] for i in range(3)] + [np.cross(Ra[:, i], Rb[:, j]) for i in range(3) for j in range(3)]:
+            n = np.linalg.norm(ax)
+            if n < 1e-6: continue
+            ax = ax / n; ra = sum(ha[i] * abs(ax @ Ra[:, i]) for i in range(3)); rb = sum(hb[i] * abs(ax @ Rb[:, i]) for i in range(3))
+            if abs(ax @ (cb - ca)) >= ra + rb - 2e-3: return False
+        return True
+    Rw = np.column_stack([w.u, V(0, 1, 0), w.n])
+    zones = []
+    for (a0, a1), (v0, v1), (d0, d1), what in ((c["u"], (gy, top + 2.2), (CH_LAND, toe + CH_TREAD), "39th Ave stair"),
+                                               (c["door"], (top, LINTEL - .05), (-.115, CH_LAND), "39th Ave doorway")):
+        zones.append((w.p((a0 + a1) / 2, (v0 + v1) / 2, (d0 + d1) / 2), V((a1 - a0) / 2, (v1 - v0) / 2, (d1 - d0) / 2), what))
+    fl = rp = 0
+    for name, p, R, s in MARK:
+        P = V(*p); corners = [P + R @ V(a * s[0] / 2, b * s[1] / 2, e * s[2] / 2) for a in (-1, 1) for b in (-1, 1) for e in (-1, 1)]
+        q = np.array([toW(k) for k in corners]); lo, hi = q.min(0), q.max(0)
+        if name.startswith("BOX_"):
+            for zc, zh, what in zones:
+                assert not sat(P, np.array(R, float), V(*s) / 2, zc, Rw, zh), f"{name} intrudes into the {what}"
+        elif name.startswith("FLOOR_") and lo[0] <= f0 + 1e-3 and hi[0] >= f1 - 1e-3 and lo[2] > -.5 and hi[2] < toe + .01 and lo[1] <= gy - .30 + 1e-3:
+            fl += 1
+        elif name.startswith("RAMP_") and lo[2] < CH_LAND + .05 and hi[2] > toe:
+            rp += 1
+    assert fl == c["nr"] and rp == 1, f"39th Ave stair colliders: {fl} FLOOR (want {c['nr']}), {rp} RAMP"
+    print(f"  39th Ave stair  grade {gy + B:.3f}  door {top + B:.3f}  {c['nr']} risers x {c['r']:.3f} m  {c['nr'] - 1} treads x {CH_TREAD} m  landing {CH_LAND} m  FLOOR {fl}  RAMP {rp}  BOX in the way 0")
+
+
 def report():
     by, tot = {}, 0
     for (o, m), b in BUCKETS.items(): t = sum(len(q) - 2 for q in b.f); by[o] = by.get(o, 0) + t; tot += t
@@ -1415,8 +1538,11 @@ def report():
 def main():
     global TMP
     argv = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else sys.argv[1:]; build(); tris = report()
-    check_geometry({o: np.array([p for (k, _), b in BUCKETS.items() if k == o for p in b.v]) for o in {k[0] for k in BUCKETS}}, tris)
-    if "--dry-run" in argv: print("dry run passed, markers", len(MARK)); return
+    check_geometry({o: np.array([p for (k, _), b in BUCKETS.items() if k == o for p in b.v]) for o in {k[0] for k in BUCKETS}}, tris); check_mesh(); check_chavez()
+    if "--dry-run" in argv:
+        cnt = {k: sum(m[0].startswith(k + "_") for m in MARK) for k in ("BOX", "FLOOR", "RAMP", "SILL")}
+        assert cnt["BOX"] >= 15 and cnt["FLOOR"] >= 12 and cnt["RAMP"] >= 1 and cnt["SILL"] >= 1 and sum(cnt.values()) == len(MARK) == len({m[0] for m in MARK}), cnt
+        print("dry run passed, 0 degenerate, markers", len(MARK), " ".join(f"{k} {v}" for k, v in cnt.items())); return
     if bpy is None: sys.exit("Run this inside Blender, or pass --dry-run")
     folder = None
     if "--render" in argv: k = argv.index("--render") + 1; assert k < len(argv), "--render needs a folder"; folder = Path(argv[k])

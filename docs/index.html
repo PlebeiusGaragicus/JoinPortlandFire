@@ -1,1799 +1,445 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <meta name="theme-color" content="#0b1018" />
-  <meta name="apple-mobile-web-app-capable" content="yes" />
-  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
-  <meta name="apple-mobile-web-app-title" content="Station 9" />
-  <link rel="manifest" href="manifest.webmanifest" />
-  <link rel="apple-touch-icon" sizes="180x180" href="apple-touch-icon.png" />
-  <link rel="icon" type="image/png" sizes="192x192" href="icon-192.png" />
-  <meta name="description" content="Portland Fire Station 9 — Open-World 3D Firefighting Simulator set across 4 km × 4 km of Southeast Portland. Play in your browser or launch the native macOS Desktop App." />
-  <title>Portland Fire Station 9 — Open-World Firefighting Simulator</title>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Portland Fire Station 9</title>
+  <meta name="description" content="An open-world 3D firefighting simulator built 1:1 from Southeast Portland's Fire Management Area 09. Play in your browser or download for macOS.">
+  <meta name="theme-color" content="#0b0c0e">
+  <meta name="color-scheme" content="dark">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Station 9">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Portland Fire Station 9">
+  <meta property="og:description" content="An open-world 3D firefighting simulator built 1:1 from Southeast Portland's Fire Management Area 09.">
+  <meta property="og:url" content="https://plebeiusgaragicus.github.io/JoinPortlandFire/">
+  <meta property="og:image" content="https://plebeiusgaragicus.github.io/JoinPortlandFire/media/v16_digital_twin/v16_26_fire_pyrolysis_roof_smoke.jpg">
+  <meta name="twitter:card" content="summary_large_image">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="apple-touch-icon" sizes="180x180" href="apple-touch-icon.png">
+  <link rel="icon" type="image/png" sizes="192x192" href="icon-192.png">
   <style>
     :root {
-      --bg-0: #06090f;
-      --bg-1: #0c1320;
-      --glass: rgba(14, 21, 34, 0.76);
-      --glass-strong: rgba(10, 16, 26, 0.92);
-      --border: rgba(255, 255, 255, 0.12);
-      --border-hi: rgba(255, 255, 255, 0.24);
-      --text: #eef3fa;
-      --muted: #9aa9be;
-      --crimson: #e12d39;
-      --crimson-hi: #ff565e;
-      --amber: #ff6b35;
-      --gold: #f5b83d;
-      --cyan: #38d9f5;
-      --emerald: #2ee58d;
-      --radius: 16px;
-      --shadow: 0 18px 46px rgba(0, 0, 0, 0.52);
+      --bg: #0b0c0e;
+      --surface: #121418;
+      --ink: #f2f1ed;
+      --muted: #989ca6;
+      --line: rgba(255, 255, 255, 0.09);
+      --accent: #c8372d;
+      --accent-hover: #dc4439;
+      --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+      --gutter: max(20px, env(safe-area-inset-left), env(safe-area-inset-right));
     }
 
     * { box-sizing: border-box; margin: 0; padding: 0; }
-    html { scroll-behavior: smooth; background: var(--bg-0); color: var(--text); }
+    [hidden] { display: none !important; }
+    html { background: var(--bg); scroll-padding-top: 88px; -webkit-text-size-adjust: 100%; }
     body {
-      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-      line-height: 1.55;
-      background:
-        radial-gradient(960px 480px at 12% -6%, rgba(225, 45, 57, 0.22), transparent 64%),
-        radial-gradient(900px 500px at 88% 2%, rgba(56, 217, 245, 0.14), transparent 62%),
-        radial-gradient(820px 560px at 50% 104%, rgba(255, 107, 53, 0.12), transparent 65%),
-        linear-gradient(180deg, var(--bg-0) 0%, var(--bg-1) 52%, var(--bg-0) 100%);
-      min-height: 100vh;
-      overflow-x: hidden;
+      background: var(--bg);
+      color: var(--ink);
+      font: 400 16px/1.6 -apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter", sans-serif;
       -webkit-font-smoothing: antialiased;
     }
+    a { color: inherit; text-decoration: none; }
+    button { font: inherit; color: inherit; background: none; border: 0; cursor: pointer; }
+    :focus-visible { outline: 2px solid var(--ink); outline-offset: 3px; }
+    .wrap { max-width: calc(1080px + 2 * var(--gutter)); margin: 0 auto; padding: 0 var(--gutter); }
+    .quiet { color: var(--muted); transition: color 0.15s; }
+    .quiet:hover { color: var(--ink); }
 
-    a { color: var(--cyan); text-decoration: none; }
-    a:hover { text-decoration: underline; }
-    code, kbd {
-      font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
-      font-size: 0.86em;
-    }
-    kbd {
-      display: inline-block;
-      padding: 2px 7px;
-      border-radius: 6px;
-      background: rgba(255, 255, 255, 0.08);
-      border: 1px solid rgba(255, 255, 255, 0.18);
-      color: #fff;
-      font-weight: 600;
-      box-shadow: inset 0 -1px 0 rgba(0, 0, 0, 0.45);
-    }
-
-    .wrap {
-      width: 100%;
-      max-width: 1240px;
-      margin: 0 auto;
-      padding: 0 max(16px, env(safe-area-inset-left)) 0 max(16px, env(safe-area-inset-right));
-    }
-
-    /* Top Nav */
-    .topbar {
-      position: sticky;
-      top: 0;
-      z-index: 40;
-      backdrop-filter: blur(18px);
-      -webkit-backdrop-filter: blur(18px);
-      background: rgba(6, 9, 15, 0.82);
-      border-bottom: 1px solid var(--border);
-    }
-    .topbar-inner {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 12px;
-      min-height: 62px;
-      padding: 8px 0;
-    }
-    .brand {
-      display: flex;
-      align-items: center;
-      gap: 10px;
-      font-weight: 700;
-      letter-spacing: 0.02em;
-      color: var(--text);
-      font-size: 0.96rem;
-    }
-    .brand-badge {
-      width: 36px;
-      height: 36px;
-      border-radius: 10px;
-      background: linear-gradient(135deg, var(--crimson) 0%, #8f141e 100%);
-      border: 1px solid rgba(255, 196, 86, 0.58);
-      display: grid;
-      place-items: center;
-      font-weight: 800;
-      font-size: 0.84rem;
-      color: #fff;
-      box-shadow: 0 0 18px rgba(225, 45, 57, 0.38);
-      flex-shrink: 0;
-    }
-    .brand-sub {
-      display: block;
-      font-size: 0.72rem;
-      font-weight: 500;
-      color: var(--muted);
-      letter-spacing: 0.05em;
-      text-transform: uppercase;
-    }
-    .nav-links {
-      display: flex;
-      align-items: center;
-      gap: 16px;
-      font-size: 0.86rem;
-      font-weight: 500;
-    }
-    .nav-links a { color: var(--muted); transition: color 0.16s ease; }
-    .nav-links a:hover { color: var(--text); text-decoration: none; }
-    .nav-changelog {
-      color: var(--gold) !important;
-      font-weight: 600;
-    }
-    .nav-gh {
-      padding: 7px 13px;
-      border-radius: 999px;
-      border: 1px solid var(--border-hi);
-      background: rgba(255, 255, 255, 0.06);
-      color: var(--text) !important;
-      font-weight: 600;
-      white-space: nowrap;
-    }
-    .nav-gh:hover { background: rgba(255, 255, 255, 0.13); }
+    /* Header */
+    header { position: sticky; top: 0; z-index: 10; background: var(--bg); border-bottom: 1px solid var(--line); padding-top: env(safe-area-inset-top); }
+    header .wrap { height: 56px; display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+    .wordmark { font-weight: 600; white-space: nowrap; }
+    .wordmark span { margin-left: 8px; font-weight: 400; color: var(--muted); }
+    nav { display: flex; gap: 28px; font-size: 14px; }
+    nav a { padding: 12px 0; }
 
     /* Hero */
-    .hero { padding: 34px 0 24px; }
-    .hero-grid {
-      display: grid;
-      grid-template-columns: 1.02fr 1.08fr;
-      gap: 28px;
-      align-items: center;
-    }
-    .eyebrow {
-      display: inline-flex;
-      align-items: center;
-      gap: 8px;
-      padding: 5px 12px;
-      border-radius: 999px;
-      background: rgba(225, 45, 57, 0.16);
-      border: 1px solid rgba(255, 86, 94, 0.38);
-      color: #ffc5c8;
-      font-size: 0.75rem;
-      font-weight: 700;
-      letter-spacing: 0.07em;
-      text-transform: uppercase;
-      margin-bottom: 14px;
-    }
-    .pulse-dot {
-      width: 8px;
-      height: 8px;
-      border-radius: 50%;
-      background: var(--crimson-hi);
-      box-shadow: 0 0 10px var(--crimson-hi);
-      animation: pulse 2s infinite;
-    }
-    @keyframes pulse {
-      0%, 100% { opacity: 1; transform: scale(1); }
-      50% { opacity: 0.45; transform: scale(0.82); }
-    }
-    h1 {
-      font-size: clamp(1.9rem, 3.5vw, 3.05rem);
-      line-height: 1.09;
-      font-weight: 800;
-      letter-spacing: -0.02em;
-      margin-bottom: 14px;
-      background: linear-gradient(180deg, #ffffff 0%, #d3e0f2 100%);
-      -webkit-background-clip: text;
-      -webkit-text-fill-color: transparent;
-    }
-    .hero-lead {
-      color: var(--muted);
-      font-size: clamp(0.95rem, 1.25vw, 1.04rem);
-      margin-bottom: 20px;
-      max-width: 58ch;
-    }
-    .hero-lead strong { color: var(--text); font-weight: 600; }
+    .hero { padding-top: clamp(48px, 8vw, 88px); }
+    h1 { font-size: clamp(2.5rem, 7.6vw, 5.25rem); font-weight: 650; line-height: 1.02; letter-spacing: -0.035em; text-wrap: balance; }
+    .intro { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 32px 64px; align-items: start; margin: 28px 0 48px; }
+    .lead { max-width: 34em; font-size: 1.125rem; color: var(--muted); text-wrap: pretty; }
+    .actions { display: flex; gap: 12px; }
+    .btn { display: inline-flex; align-items: center; justify-content: center; min-height: 48px; padding: 0 22px; border: 1px solid transparent; border-radius: 6px; font-weight: 600; white-space: nowrap; transition: background-color 0.15s, border-color 0.15s; }
+    .btn-play { background: var(--accent); color: #fff; }
+    .btn-play:hover { background: var(--accent-hover); }
+    .btn-mac { border-color: rgba(255, 255, 255, 0.24); }
+    .btn-mac:hover { border-color: var(--ink); }
+    .meta { margin-top: 12px; font: 12px/1.6 var(--mono); color: var(--muted); text-align: right; }
+    .meta a { text-decoration: underline; text-underline-offset: 3px; }
 
-    .cta-row {
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      gap: 12px;
-      margin-bottom: 14px;
-    }
-    .btn {
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      gap: 9px;
-      padding: 13px 20px;
-      border-radius: 12px;
-      font-weight: 700;
-      font-size: 0.94rem;
-      cursor: pointer;
-      border: 1px solid transparent;
-      transition: transform 0.14s ease, box-shadow 0.18s ease, background 0.18s ease, border-color 0.18s ease;
-      text-decoration: none !important;
-    }
-    .btn:active { transform: translateY(1px) scale(0.99); }
-    .btn-play {
-      background: linear-gradient(135deg, #169859 0%, #0c6d3f 100%);
-      border-color: rgba(46, 229, 141, 0.68);
-      color: #fff;
-      box-shadow: 0 10px 28px rgba(46, 229, 141, 0.30);
-    }
-    .btn-play:hover {
-      background: linear-gradient(135deg, #1eb56c 0%, #10824c 100%);
-      box-shadow: 0 12px 34px rgba(46, 229, 141, 0.44);
-    }
-    .btn-crimson {
-      background: linear-gradient(135deg, var(--crimson) 0%, #a51621 100%);
-      border-color: rgba(255, 126, 130, 0.55);
-      color: #fff;
-      box-shadow: 0 10px 26px rgba(225, 45, 57, 0.32);
-    }
-    .btn-crimson:hover {
-      background: linear-gradient(135deg, var(--crimson-hi) 0%, var(--crimson) 100%);
-    }
-    .btn-secondary {
-      background: rgba(255, 255, 255, 0.06);
-      border-color: var(--border-hi);
-      color: var(--text);
-    }
-    .btn-secondary:hover { background: rgba(255, 255, 255, 0.13); }
+    /* Media: the background image on .frame shows through whenever a clip or its poster is missing */
+    .frame { display: block; position: relative; width: 100%; aspect-ratio: 16 / 9; overflow: hidden; background: var(--surface) top / cover no-repeat; }
+    .frame video, .frame img { display: block; width: 100%; height: 100%; object-fit: cover; object-position: top; }
+    button.frame { cursor: zoom-in; }
+    figcaption { padding-top: 12px; font-size: 14px; line-height: 1.5; color: var(--muted); }
+    figcaption strong { display: block; font-size: 16px; font-weight: 600; color: var(--ink); }
+    .reel figcaption { display: flex; justify-content: space-between; gap: 12px 40px; }
+    .reel-controls { display: flex; gap: 20px; flex: none; }
+    .reel-controls button { padding: 8px 0; margin: -8px 0; }
 
-    .demo-status {
-      display: inline-flex;
-      align-items: center;
-      gap: 8px;
-      padding: 7px 12px;
-      border-radius: 10px;
-      font-size: 0.80rem;
-      background: rgba(15, 22, 34, 0.84);
-      border: 1px solid var(--border);
-      color: var(--muted);
-    }
-    .demo-status .dot {
-      width: 8px;
-      height: 8px;
-      border-radius: 50%;
-      background: var(--gold);
-      flex-shrink: 0;
-    }
-    .demo-status.live .dot { background: var(--emerald); box-shadow: 0 0 10px var(--emerald); }
-    .demo-status.live { color: #c7f9df; border-color: rgba(46, 229, 141, 0.36); }
+    section { padding-top: clamp(72px, 11vw, 128px); }
+    h2 { margin-bottom: 28px; font-size: 1.75rem; font-weight: 600; line-height: 1.2; letter-spacing: -0.02em; }
+    .clips { display: grid; grid-template-columns: 1fr 1fr; gap: 40px 24px; }
+    .stills { display: grid; grid-template-columns: repeat(3, 1fr); gap: 32px 24px; margin-top: 56px; }
+    .more { margin-top: 32px; text-align: right; font-size: 14px; }
 
-    .pwa-install-hint {
-      margin-top: 10px;
-      display: none;
-      align-items: center;
-      flex-wrap: wrap;
-      gap: 10px;
-      padding: 9px 13px;
-      border-radius: 12px;
-      background: rgba(56, 217, 245, 0.09);
-      border: 1px solid rgba(56, 217, 245, 0.32);
-      color: #d6f4ff;
-      font-size: 0.80rem;
-    }
-    .pwa-install-hint.visible { display: flex; }
-    .pwa-install-hint strong { color: #fff; }
-    .pwa-install-hint .btn-mini {
-      padding: 5px 11px;
-      border-radius: 999px;
-      border: 1px solid rgba(46, 229, 141, 0.65);
-      background: rgba(22, 152, 89, 0.85);
-      color: #fff;
-      font-size: 0.76rem;
-      font-weight: 700;
-      cursor: pointer;
-    }
-
-    /* Hero Preview Frame */
-    .hero-frame {
-      position: relative;
-      border-radius: 18px;
-      overflow: hidden;
-      background: #05080d;
-      border: 1px solid var(--border-hi);
-      box-shadow: var(--shadow), 0 0 0 1px rgba(255, 255, 255, 0.04);
-    }
-    .hero-frame::before {
-      content: "";
-      display: block;
-      height: 3px;
-      background: linear-gradient(90deg, var(--crimson), var(--amber), var(--gold), var(--cyan));
-    }
-    .hero-frame img, .hero-frame video {
-      display: block;
-      width: 100%;
-      height: auto;
-      aspect-ratio: 16 / 9;
-      object-fit: cover;
-      background: #04060a;
-    }
-    .hero-caption {
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      justify-content: space-between;
-      gap: 8px;
-      padding: 10px 14px;
-      background: rgba(8, 12, 19, 0.94);
-      border-top: 1px solid var(--border);
-      font-size: 0.78rem;
-      color: var(--muted);
-    }
-    .hero-caption strong { color: var(--gold); letter-spacing: 0.04em; text-transform: uppercase; }
-
-    /* Two Launch Cards Strip */
-    .launch-strip {
-      display: grid;
-      grid-template-columns: repeat(2, 1fr);
-      gap: 16px;
-      margin: 26px 0 34px;
-    }
-    .launch-card {
-      background: var(--glass);
-      border: 1px solid var(--border);
-      border-radius: 16px;
-      padding: 18px 20px;
-      backdrop-filter: blur(12px);
-      -webkit-backdrop-filter: blur(12px);
-      position: relative;
-      overflow: hidden;
-    }
-    .launch-card::after {
-      content: "";
-      position: absolute;
-      inset: 0 auto 0 0;
-      width: 3px;
-      background: var(--accent, var(--emerald));
-    }
-    .launch-card h3 {
-      font-size: 1.04rem;
-      font-weight: 800;
-      color: #fff;
-      margin-bottom: 5px;
-    }
-    .launch-card p {
-      font-size: 0.84rem;
-      color: var(--muted);
-      margin-bottom: 10px;
-    }
-    .launch-card .launch-meta {
-      font-size: 0.78rem;
-      color: #c8d7eb;
-    }
-
-    /* Sections */
-    section { padding: 18px 0 34px; }
-    .sec-head {
-      display: flex;
-      flex-wrap: wrap;
-      align-items: flex-end;
-      justify-content: space-between;
-      gap: 10px;
-      margin-bottom: 18px;
-    }
-    .sec-kicker {
-      font-size: 0.74rem;
-      font-weight: 700;
-      text-transform: uppercase;
-      letter-spacing: 0.09em;
-      color: var(--gold);
-      margin-bottom: 4px;
-    }
-    h2 {
-      font-size: clamp(1.35rem, 2.2vw, 1.85rem);
-      font-weight: 800;
-      letter-spacing: -0.015em;
-    }
-    .sec-sub { color: var(--muted); font-size: 0.88rem; }
-
-    /* Inline Motion Reels Grid */
-    .reels-grid {
-      display: grid;
-      grid-template-columns: repeat(2, 1fr);
-      gap: 16px;
-    }
-    .reel-card {
-      border-radius: 15px;
-      overflow: hidden;
-      background: var(--glass);
-      border: 1px solid var(--border);
-      display: flex;
-      flex-direction: column;
-      transition: transform 0.16s ease, border-color 0.18s ease, box-shadow 0.18s ease;
-    }
-    .reel-card:hover {
-      transform: translateY(-2px);
-      border-color: rgba(255, 107, 53, 0.55);
-      box-shadow: 0 16px 36px rgba(0, 0, 0, 0.48);
-    }
-    .reel-stage {
-      position: relative;
-      width: 100%;
-      aspect-ratio: 16 / 9;
-      background: #05080d;
-      overflow: hidden;
-      cursor: pointer;
-    }
-    .reel-stage video, .reel-stage img {
-      width: 100%;
-      height: 100%;
-      object-fit: cover;
-      display: block;
-    }
-    .reel-row {
-      display: flex;
-      align-items: baseline;
-      justify-content: space-between;
-      gap: 10px;
-    }
-    .reel-dl {
-      font-size: 0.74rem;
-      font-weight: 700;
-      color: var(--cyan);
-      white-space: nowrap;
-      flex-shrink: 0;
-    }
-
-    /* Filter Bar */
-    .filter-bar {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 8px;
-      margin-bottom: 16px;
-    }
-    .filter-pill {
-      padding: 7px 13px;
-      border-radius: 999px;
-      border: 1px solid var(--border);
-      background: rgba(255, 255, 255, 0.04);
-      color: var(--muted);
-      font-size: 0.80rem;
-      font-weight: 700;
-      cursor: pointer;
-      transition: background 0.16s ease, color 0.16s ease, border-color 0.16s ease;
-    }
-    .filter-pill:hover { background: rgba(255, 255, 255, 0.10); color: #fff; }
-    .filter-pill.active {
-      background: rgba(225, 45, 57, 0.88);
-      border-color: rgba(255, 130, 134, 0.65);
-      color: #fff;
-    }
-
-    /* Gallery Grid */
-    .gallery-grid {
-      display: grid;
-      grid-template-columns: repeat(3, 1fr);
-      gap: 14px;
-    }
-    .shot-card {
-      position: relative;
-      border-radius: 14px;
-      overflow: hidden;
-      background: var(--glass);
-      border: 1px solid var(--border);
-      cursor: pointer;
-      transition: transform 0.16s ease, border-color 0.18s ease, box-shadow 0.18s ease;
-      text-align: left;
-      color: inherit;
-      padding: 0;
-      display: flex;
-      flex-direction: column;
-    }
-    .shot-card:hover, .shot-card:focus-visible {
-      transform: translateY(-3px);
-      border-color: rgba(56, 217, 245, 0.55);
-      box-shadow: 0 14px 32px rgba(0, 0, 0, 0.45);
-      outline: none;
-    }
-    .shot-thumb {
-      position: relative;
-      width: 100%;
-      aspect-ratio: 16 / 9;
-      background: #06090f;
-      overflow: hidden;
-    }
-    .shot-thumb img, .shot-thumb video {
-      width: 100%;
-      height: 100%;
-      object-fit: cover;
-      display: block;
-      transition: transform 0.28s ease;
-    }
-    .shot-card:hover .shot-thumb img { transform: scale(1.04); }
-    .shot-num {
-      position: absolute;
-      top: 10px;
-      left: 10px;
-      padding: 3px 9px;
-      border-radius: 999px;
-      font-size: 0.68rem;
-      font-weight: 700;
-      letter-spacing: 0.04em;
-      background: rgba(7, 11, 17, 0.84);
-      border: 1px solid rgba(255, 255, 255, 0.22);
-      color: #fff;
-      backdrop-filter: blur(6px);
-    }
-    .shot-meta {
-      padding: 11px 13px 13px;
-      display: flex;
-      flex-direction: column;
-      gap: 4px;
-    }
-    .shot-title { font-size: 0.89rem; font-weight: 700; color: var(--text); }
-    .shot-desc { font-size: 0.77rem; color: var(--muted); }
-
-    .changelog-banner {
-      margin-top: 20px;
-      padding: 16px 20px;
-      border-radius: 14px;
-      background: linear-gradient(135deg, rgba(245, 184, 61, 0.12) 0%, rgba(225, 45, 57, 0.10) 100%);
-      border: 1px solid rgba(245, 184, 61, 0.34);
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      justify-content: space-between;
-      gap: 14px;
-    }
-    .changelog-banner strong { color: #fff; font-size: 0.96rem; display: block; }
-    .changelog-banner span { color: var(--muted); font-size: 0.83rem; }
-
-    /* Gameplay Pillars */
-    .pillars-grid {
-      display: grid;
-      grid-template-columns: repeat(2, 1fr);
-      gap: 16px;
-    }
-    .glass-card {
-      background: var(--glass);
-      border: 1px solid var(--border);
-      border-radius: var(--radius);
-      padding: 20px;
-      backdrop-filter: blur(14px);
-      -webkit-backdrop-filter: blur(14px);
-      box-shadow: var(--shadow);
-    }
-    .pillar-card { position: relative; overflow: hidden; }
-    .pillar-card::before {
-      content: "";
-      position: absolute;
-      inset: 0 0 auto 0;
-      height: 3px;
-      background: var(--accent, var(--crimson));
-    }
-    .pillar-num {
-      font-size: 0.72rem;
-      font-weight: 800;
-      text-transform: uppercase;
-      letter-spacing: 0.08em;
-      color: var(--accent, var(--gold));
-      margin-bottom: 6px;
-    }
-    .pillar-card h3 { font-size: 1.08rem; font-weight: 800; margin-bottom: 6px; }
-    .pillar-sub { font-size: 0.83rem; color: var(--muted); margin-bottom: 12px; }
-    .pillar-list {
-      list-style: none;
-      display: grid;
-      gap: 8px;
-      font-size: 0.83rem;
-      color: #c8d5e8;
-    }
-    .pillar-list li { padding-left: 14px; position: relative; }
-    .pillar-list li::before {
-      content: "▸";
-      position: absolute;
-      left: 0;
-      color: var(--accent, var(--cyan));
-    }
-    .pillar-list strong { color: #fff; }
+    /* Inside */
+    .inside { display: grid; grid-template-columns: repeat(4, 1fr); gap: 40px 32px; }
+    .inside h3 { margin-bottom: 10px; font-size: 1rem; font-weight: 600; line-height: 1.35; }
+    .inside p { font-size: 15px; color: var(--muted); text-wrap: pretty; }
 
     /* Controls */
-    .controls-grid {
-      display: grid;
-      grid-template-columns: 1fr 1fr;
-      gap: 18px;
-    }
-    .card-header {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 10px;
-      margin-bottom: 14px;
-      padding-bottom: 10px;
-      border-bottom: 1px solid var(--border);
-    }
-    .card-header h3 { font-size: 1.08rem; font-weight: 800; }
-    .tag {
-      font-size: 0.70rem;
-      font-weight: 700;
-      letter-spacing: 0.06em;
-      text-transform: uppercase;
-      padding: 4px 9px;
-      border-radius: 999px;
-      border: 1px solid var(--border-hi);
-      color: var(--cyan);
-      background: rgba(56, 217, 245, 0.10);
-    }
-    .tag.gold { color: var(--gold); background: rgba(245, 184, 61, 0.10); border-color: rgba(245, 184, 61, 0.35); }
-    .ctrl-tabs {
-      display: inline-flex;
-      background: rgba(255, 255, 255, 0.05);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 3px;
-      margin-bottom: 14px;
-      gap: 4px;
-    }
-    .ctrl-tab {
-      background: transparent;
-      border: none;
-      color: var(--muted);
-      padding: 6px 12px;
-      border-radius: 7px;
-      font-size: 0.80rem;
-      font-weight: 700;
-      cursor: pointer;
-    }
-    .ctrl-tab.active { background: rgba(225, 45, 57, 0.85); color: #fff; }
-    .ctrl-list { list-style: none; display: grid; gap: 8px; }
-    .ctrl-item {
-      display: flex;
-      align-items: flex-start;
-      justify-content: space-between;
-      gap: 12px;
-      padding: 8px 10px;
-      border-radius: 10px;
-      background: rgba(255, 255, 255, 0.03);
-      border: 1px solid rgba(255, 255, 255, 0.06);
-      font-size: 0.84rem;
-    }
-    .ctrl-key { font-weight: 700; color: #fff; white-space: nowrap; flex-shrink: 0; }
-    .ctrl-val { color: var(--muted); text-align: right; }
-    .pill-chip {
-      display: inline-block;
-      padding: 2px 8px;
-      border-radius: 999px;
-      font-size: 0.74rem;
-      font-weight: 700;
-      border: 1px solid rgba(255, 255, 255, 0.22);
-      background: rgba(255, 255, 255, 0.07);
-      color: #fff;
-    }
-    .pill-crimson { background: rgba(225, 45, 57, 0.30); border-color: rgba(255, 86, 94, 0.65); }
-    .pill-gold { background: rgba(245, 184, 61, 0.26); border-color: rgba(245, 184, 61, 0.65); }
-    .pill-cyan { background: rgba(56, 217, 245, 0.22); border-color: rgba(56, 217, 245, 0.60); }
-    .pill-emerald { background: rgba(46, 229, 141, 0.22); border-color: rgba(46, 229, 141, 0.60); }
+    .controls { display: grid; grid-template-columns: 1fr 1fr; gap: 48px 64px; align-items: start; }
+    table { width: 100%; border-collapse: collapse; font-size: 14px; line-height: 1.5; }
+    table + table { margin-top: 40px; }
+    th, td { padding: 9px 12px 9px 0; border-bottom: 1px solid var(--line); text-align: left; vertical-align: baseline; }
+    th:last-child, td:last-child { padding-right: 0; }
+    thead th { font-weight: 400; color: var(--muted); }
+    thead th:first-child { font-size: 16px; font-weight: 600; color: var(--ink); }
+    tbody th { width: 44%; font-weight: 400; }
+    tbody td { width: 28%; color: var(--muted); }
+    .touch tbody td { width: 56%; }
+    kbd { display: inline-block; min-width: 24px; padding: 1px 6px; border: 1px solid rgba(255, 255, 255, 0.2); border-radius: 4px; font: 12px/1.5 var(--mono); color: var(--ink); text-align: center; }
 
-    footer {
-      border-top: 1px solid var(--border);
-      padding: 24px 0 38px;
-      margin-top: 12px;
-      color: var(--muted);
-      font-size: 0.82rem;
-    }
-    .foot-inner {
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      justify-content: space-between;
-      gap: 12px;
-    }
+    footer { margin-top: clamp(72px, 11vw, 128px); border-top: 1px solid var(--line); font-size: 14px; color: var(--muted); }
+    footer .wrap { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 16px 40px; padding-top: 28px; padding-bottom: calc(40px + env(safe-area-inset-bottom)); }
+    footer nav { gap: 24px; }
+    footer nav a { padding: 0; }
 
-    /* Modals */
-    .modal-backdrop {
-      position: fixed;
-      inset: 0;
-      z-index: 90;
-      background: rgba(4, 7, 12, 0.93);
-      backdrop-filter: blur(14px);
-      -webkit-backdrop-filter: blur(14px);
-      display: none;
-      align-items: center;
-      justify-content: center;
-      padding: max(16px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-right)) max(16px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));
-    }
-    .modal-backdrop.open { display: flex; }
-    .lightbox-box {
-      width: 100%;
-      max-width: 1080px;
-      display: flex;
-      flex-direction: column;
-      gap: 12px;
-      position: relative;
-    }
-    .lightbox-bar {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 10px;
-    }
-    .lightbox-count {
-      font-size: 0.82rem;
-      font-weight: 700;
-      color: var(--gold);
-      letter-spacing: 0.06em;
-    }
-    .icon-btn {
-      width: 40px;
-      height: 40px;
-      border-radius: 10px;
-      border: 1px solid var(--border-hi);
-      background: rgba(255, 255, 255, 0.08);
-      color: #fff;
-      font-size: 1.15rem;
-      cursor: pointer;
-      display: grid;
-      place-items: center;
-    }
-    .icon-btn:hover { background: rgba(255, 255, 255, 0.16); }
-    .lightbox-stage {
-      position: relative;
-      border-radius: 14px;
-      overflow: hidden;
-      border: 1px solid var(--border-hi);
-      background: #000;
-    }
-    .lightbox-stage img, .lightbox-stage video {
-      display: block;
-      width: 100%;
-      max-height: 74vh;
-      object-fit: contain;
-      margin: 0 auto;
-    }
-    .lb-nav {
-      position: absolute;
-      top: 50%;
-      transform: translateY(-50%);
-      width: 44px;
-      height: 44px;
-      border-radius: 50%;
-      border: 1px solid rgba(255, 255, 255, 0.28);
-      background: rgba(8, 12, 19, 0.76);
-      color: #fff;
-      font-size: 1.25rem;
-      cursor: pointer;
-      display: grid;
-      place-items: center;
-      z-index: 3;
-    }
-    .lb-nav:hover { background: rgba(225, 45, 57, 0.88); }
-    .lb-prev { left: 12px; }
-    .lb-next { right: 12px; }
-    .lightbox-cap {
-      background: var(--glass);
-      border: 1px solid var(--border);
-      border-radius: 12px;
-      padding: 12px 15px;
-    }
-    .lightbox-cap strong { display: block; font-size: 0.96rem; margin-bottom: 2px; }
-    .lightbox-cap span { font-size: 0.84rem; color: var(--muted); }
-
-    /* Browser Player Overlay */
-    .player-shell {
-      width: 100%;
-      height: 100%;
-      display: flex;
-      flex-direction: column;
-      gap: 10px;
-      max-width: 1380px;
-    }
-    .player-header {
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      justify-content: space-between;
-      gap: 10px;
-      padding: 10px 14px;
-      border-radius: 12px;
-      background: var(--glass-strong);
-      border: 1px solid var(--border-hi);
-    }
-    .player-frame-wrap {
-      flex: 1;
-      min-height: 64vh;
-      border-radius: 14px;
-      overflow: hidden;
-      border: 1px solid var(--border-hi);
-      background: #000;
-      position: relative;
-    }
-    .player-frame-wrap iframe {
-      width: 100%;
-      height: 100%;
-      min-height: 64vh;
-      border: 0;
-      display: block;
-    }
-    .player-guide {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 8px;
-      padding: 10px 12px;
-      border-radius: 12px;
-      background: var(--glass);
-      border: 1px solid var(--border);
-      font-size: 0.78rem;
-      color: var(--muted);
-    }
+    /* Lightbox */
+    dialog { width: 100vw; height: 100vh; height: 100dvh; max-width: none; max-height: none; border: 0; background: var(--bg); color: var(--ink); }
+    dialog[open] { display: flex; flex-direction: column; }
+    .stage { flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; padding: 24px 24px 0; }
+    .stage img, .stage video { display: block; max-width: 100%; max-height: 100%; width: auto; height: auto; }
+    .bar { display: flex; justify-content: space-between; align-items: center; gap: 8px 32px; padding: 12px 24px calc(12px + env(safe-area-inset-bottom)); font-size: 14px; }
+    .bar div { display: flex; align-items: center; gap: 20px; flex: none; }
+    .bar button { min-height: 44px; }
+    .bar span { font: 12px var(--mono); color: var(--muted); }
 
     @media (max-width: 960px) {
-      .hero-grid { grid-template-columns: 1fr; }
-      .launch-strip { grid-template-columns: 1fr; }
-      .reels-grid { grid-template-columns: 1fr; }
-      .gallery-grid { grid-template-columns: repeat(2, 1fr); }
-      .pillars-grid { grid-template-columns: 1fr; }
-      .controls-grid { grid-template-columns: 1fr; }
+      .intro { grid-template-columns: 1fr; }
+      .meta { text-align: left; }
+      .inside { grid-template-columns: 1fr 1fr; }
+      .stills { grid-template-columns: 1fr 1fr; }
+    }
+    @media (max-width: 760px) {
+      .controls { grid-template-columns: 1fr; }
+      .reel figcaption { flex-direction: column; }
     }
     @media (max-width: 600px) {
-      .nav-links a:not(.nav-gh):not(.nav-changelog) { display: none; }
-      .gallery-grid { grid-template-columns: 1fr; }
-      .cta-row .btn { width: 100%; }
-      .ctrl-item { flex-direction: column; gap: 4px; }
-      .ctrl-val { text-align: left; }
+      .wordmark span { display: none; }
+      header .wrap { gap: 12px; }
+      header nav { gap: 12px; font-size: 13px; }
+      .clips, .stills { grid-template-columns: 1fr; }
+      .actions { flex-direction: column; }
+      .bar { flex-wrap: wrap; }
+      thead th:first-child { font-size: 15px; white-space: nowrap; }
     }
+    @media (max-width: 440px) { .inside { grid-template-columns: 1fr; } }
+    @media (max-width: 359px) { header nav a:last-child { display: none; } }
+    @media (prefers-reduced-motion: no-preference) { html { scroll-behavior: smooth; } }
   </style>
 </head>
 <body>
-  <header class="topbar">
-    <div class="wrap topbar-inner">
-      <div class="brand">
-        <div class="brand-badge">E9</div>
-        <div>
-          Portland Fire Station 9
-          <span class="brand-sub">Southeast Portland • FMA 09</span>
-        </div>
-      </div>
-      <nav class="nav-links" aria-label="Primary navigation">
-        <a href="#showcase">Showcase</a>
-        <a href="#features">Features</a>
-        <a class="nav-changelog" href="changelog.html">Visual Changelog</a>
-        <a href="#controls">Controls</a>
-        <a class="nav-gh" href="https://github.com/PlebeiusGaragicus/JoinPortlandFire" target="_blank" rel="noopener noreferrer">GitHub ↗</a>
+  <header>
+    <div class="wrap">
+      <a class="wordmark" href="./">Station 9<span>Portland, OR</span></a>
+      <nav aria-label="Main">
+        <a class="quiet" href="#footage">Footage</a>
+        <a class="quiet" href="#controls">Controls</a>
+        <a class="quiet" href="changelog.html">Changelog</a>
+        <a class="quiet" href="https://github.com/PlebeiusGaragicus/JoinPortlandFire">GitHub</a>
       </nav>
     </div>
   </header>
 
   <main class="wrap">
-    <!-- Hero Banner -->
-    <section class="hero">
-      <div class="hero-grid">
+    <div class="hero">
+      <h1>Portland Fire Station 9</h1>
+      <div class="intro">
+        <p class="lead">An open-world 3D firefighting simulator built 1:1 from Southeast Portland's Fire Management Area 09 — real reading smoke, backdraft physics, SCBA survival, and Engine 9 apparatus operations.</p>
         <div>
-          <div class="eyebrow"><span class="pulse-dot"></span> 1706 SE Cesar E Chavez Blvd • Portland, OR</div>
-          <h1>Portland Fire Station 9</h1>
-          <p class="hero-lead">
-            Step onto the apparatus floor and respond across <strong>4 km × 4 km of real Southeast Portland</strong>.
-            Read living smoke, go on-air in first-person SCBA, call live voice MAYDAYs, drive Engine 9 through rain-slicked
-            intersections, and fight fire across over <strong>1,000+ real neighborhood buildings</strong>.
-          </p>
-          <div class="cta-row">
-            <a id="playBrowserBtn" class="btn btn-play" href="play/">
-              <span>▶</span>
-              <span id="playBrowserLabel">Play in Your Browser</span>
-            </a>
-            <a class="btn btn-crimson" href="#desktop-launch">
-              <span></span>
-              <span>Native macOS Desktop App</span>
-            </a>
-            <a class="btn btn-secondary" href="changelog.html">
-              Visual Changelog
-            </a>
+          <div class="actions">
+            <a class="btn btn-play" href="play/">Play in Browser</a>
+            <a class="btn btn-mac" id="macDownloadBtn" href="https://github.com/PlebeiusGaragicus/JoinPortlandFire/releases/latest">Download for macOS</a>
           </div>
-          <div id="demoStatusBadge" class="demo-status" role="status" aria-live="polite">
-            <span class="dot"></span>
-            <span id="demoStatusText">Checking browser play portal…</span>
-          </div>
-          <div id="pwaInstallHint" class="pwa-install-hint" role="note">
-            <span id="pwaInstallText"><strong>Add to Home Screen:</strong> Tap <strong>Share ↑ → Add to Home Screen</strong> on iPhone or iPad for fullscreen browser play.</span>
-            <button id="pwaInstallBtn" class="btn-mini" type="button" hidden>＋ Install App</button>
-          </div>
-        </div>
-
-        <div class="hero-frame">
-          <img src="media/v15_truelife/v15_highlights_tour.gif" alt="Portland Fire Station 9 — Gameplay Highlights Tour" width="854" height="480" loading="eager" />
-          <div class="hero-caption">
-            <span><strong>Station 9 &amp; FMA 09</strong> • Open-World Firefighting Simulator</span>
-            <span>Reading Smoke • 1P SCBA • Real SE Portland</span>
-          </div>
+          <p class="meta"><span id="macMeta">Apple Silicon · macOS</span> · <a class="quiet" href="https://github.com/PlebeiusGaragicus/JoinPortlandFire/releases">All releases</a></p>
         </div>
       </div>
 
-      <!-- Strictly Two Ways to Play -->
-      <div class="launch-strip" id="desktop-launch" aria-label="Ways to play">
-        <div class="launch-card" style="--accent: var(--emerald);">
-          <h3>1. Play in Your Browser (Instant)</h3>
-          <p>Launch straight into Station 9 with no installation — automatically adapts graphics and controls for <strong>Desktop browsers, iPad, iPhone, and Fire TV / VegaOS</strong>.</p>
-          <div class="launch-meta"><a href="play/"><strong>Open play/ ↗</strong></a> · Touch &amp; Bluetooth controllers supported</div>
+      <figure class="reel">
+        <div class="frame" style="background-image: url('media/v16_digital_twin/v16_26_fire_pyrolysis_roof_smoke.jpg')">
+          <video id="reel" src="media/v17_showcase/house_fire_smoke_explosion.mp4" poster="media/v17_showcase/house_fire_smoke_explosion.jpg" autoplay loop muted playsinline preload="metadata" aria-label="A house fire builds to a smoke explosion and is knocked down with a hoseline"></video>
         </div>
-        <div class="launch-card" style="--accent: var(--crimson);">
-          <h3>2. Native macOS Desktop App (Full Fidelity)</h3>
-          <p>Double-click <strong>Station 9 Simulator.app</strong> (or <strong>Launch_Station9_Simulator.command</strong>) for full native <strong>Apple HDR/EDR</strong> fire lighting, <strong>60 FPS</strong> desktop fidelity, and live mic MAYDAY radio.</p>
-          <div class="launch-meta">Drag <code>Station 9 Simulator.app</code> onto your Dock for one-click launch</div>
+        <figcaption>
+          <span>Structure Fire &amp; Backdraft — Reading Smoke progression, pressurized attic pyrolysis, smoke explosion, and 1.75" hoseline steam knockdown.</span>
+          <span class="reel-controls" id="reelControls" hidden>
+            <button class="quiet" type="button" id="reelPlay">Play</button>
+            <button class="quiet" type="button" id="reelSound">Unmute</button>
+            <button class="quiet" type="button" id="reelFull">Fullscreen</button>
+          </span>
+        </figcaption>
+      </figure>
+    </div>
+
+    <section id="footage">
+      <h2>Footage</h2>
+      <div class="clips">
+        <figure>
+          <button class="frame" type="button" data-group="clips" data-still="media/v16_digital_twin/v16_01_laurelhurst_theater_dusk.jpg" style="background-image: url('media/v16_digital_twin/v16_01_laurelhurst_theater_dusk.jpg')" aria-label="View FMA 09, Real Southeast Portland, fullscreen">
+            <video src="media/v17_showcase/station9_fma9_showcase.mp4" poster="media/v17_showcase/station9_fma9_showcase.jpg" loop muted playsinline preload="none"></video>
+          </button>
+          <figcaption><strong>FMA 09 — Real Southeast Portland</strong> Engine 9 responds across Hawthorne, Belmont, Division and Burnside, past 69 individually modeled landmarks.</figcaption>
+        </figure>
+        <figure>
+          <button class="frame" type="button" data-group="clips" data-still="media/v16_digital_twin/v16_22_shoulder_hose_8fold_bundle.jpg" style="background-image: url('media/v16_digital_twin/v16_22_shoulder_hose_8fold_bundle.jpg')" aria-label="View Station 9 Crew and SCBA Operations fullscreen">
+            <video src="media/v17_showcase/scba_and_crew_showcase.mp4" poster="media/v17_showcase/scba_and_crew_showcase.jpg" loop muted playsinline preload="none"></video>
+          </button>
+          <figcaption><strong>Station 9 Crew &amp; SCBA Operations</strong> The four-person Engine 9 company, Battalion Chief C4, AMR Medic 309, and the view from inside the facepiece.</figcaption>
+        </figure>
+      </div>
+
+      <!-- Each still asks for its V17 render first and falls back to the V16 capture of the same subject. -->
+      <div class="stills">
+        <figure>
+          <button class="frame" type="button" data-group="stills"><img src="media/v17_showcase/still_station9_apron.jpg" onerror="this.onerror=null;this.src='media/v16_digital_twin/v16_23_shoulder_hose_payout_station9.jpg'" alt="A firefighter pulls a red hoseline away from Station 9, with Engine 9 in the bay"></button>
+          <figcaption>Station 9, Cesar E Chavez Blvd</figcaption>
+        </figure>
+        <figure>
+          <button class="frame" type="button" data-group="stills"><img src="media/v17_showcase/still_bagdad_theater_night.jpg" onerror="this.onerror=null;this.src='media/v16_digital_twin/v16_03_bagdad_theater_night.jpg'" alt="The Bagdad Theater at night with its marquee lit"></button>
+          <figcaption>Bagdad Theater, Hawthorne</figcaption>
+        </figure>
+        <figure>
+          <button class="frame" type="button" data-group="stills"><img src="media/v17_showcase/still_engine9_fire_damage.jpg" onerror="this.onerror=null;this.src='media/v16_digital_twin/v16_27_engine9_fire_damage_blown_tire.jpg'" alt="Engine 9 stopped in the street with scorched paint"></button>
+          <figcaption>Engine 9, scorched by radiant heat</figcaption>
+        </figure>
+        <figure>
+          <button class="frame" type="button" data-group="stills"><img src="media/v17_showcase/still_belmont_firehouse_dusk.jpg" onerror="this.onerror=null;this.src='media/v16_digital_twin/v16_28_belmont_firehouse_1912_dusk.jpg'" alt="The brick 1912 Belmont Firehouse at dusk"></button>
+          <figcaption>Belmont Firehouse, built 1912</figcaption>
+        </figure>
+        <figure>
+          <button class="frame" type="button" data-group="stills"><img src="media/v17_showcase/still_bus_collision.jpg" onerror="this.onerror=null;this.src='media/v16_digital_twin/v16_21_bus_crash_npc_trauma.jpg'" alt="A pickup crashed into the side of a TriMet bus, with steam rising"></button>
+          <figcaption>Collision with a TriMet bus</figcaption>
+        </figure>
+        <figure>
+          <button class="frame" type="button" data-group="stills"><img src="media/v17_showcase/still_laurelhurst_park.jpg" onerror="this.onerror=null;this.src='media/v16_digital_twin/v16_29_laurelhurst_park_pavilion.jpg'" alt="The green pavilion and stone terrace in Laurelhurst Park"></button>
+          <figcaption>Laurelhurst Park pavilion</figcaption>
+        </figure>
+      </div>
+      <p class="more"><a class="quiet" href="changelog.html">View full release history →</a></p>
+    </section>
+
+    <section id="inside">
+      <h2>What's inside</h2>
+      <div class="inside">
+        <div>
+          <h3>Reading Smoke &amp; Fire</h3>
+          <p>Smoke changes volume, speed, density and color as a fire grows. Open a door at the wrong moment and the room flashes over. Put water on the seat and it turns to steam.</p>
+        </div>
+        <div>
+          <h3>SCBA &amp; Crew Ops</h3>
+          <p>Go on air and see through a fogged facepiece with a limited supply. Search with a thermal camera, give orders to your crew, and call a MAYDAY over your own microphone.</p>
+        </div>
+        <div>
+          <h3>1:1 SE Portland (FMA 09)</h3>
+          <p>Four by four kilometers of real streets, from Laurelhurst to Division and up Mt. Tabor. Sixty-nine landmarks are modeled individually, including all ten public schools.</p>
+        </div>
+        <div>
+          <h3>Desktop &amp; Browser</h3>
+          <p>The Mac version is the full simulation. The browser version covers driving, exploring and hose work on desktop and iPad. On iPhone, add it to your Home Screen to play.</p>
         </div>
       </div>
     </section>
 
-    <!-- In-Game Motion Showcase -->
-    <section id="motion-reels">
-      <div class="sec-head">
-        <div>
-          <div class="sec-kicker">Live In-Engine Clips</div>
-          <h2>In-Game Motion Showcase</h2>
-        </div>
-        <p class="sec-sub">Click any clip for fullscreen theater view</p>
-      </div>
-      <div class="reels-grid">
-        <article class="reel-card" data-motion-idx="0">
-          <div class="reel-stage" role="button" tabindex="0" aria-label="Expand Volumetric Reading Smoke &amp; HDR Fire in Motion">
-            <img src="media/v15_truelife/anim_01_reading_smoke_progression.gif" alt="Volumetric Reading Smoke &amp; HDR Fire in Motion" loading="lazy" decoding="async" />
-            <span class="shot-num" style="border-color:#ff6b35;">Fire &amp; Reading Smoke</span>
-          </div>
-          <div class="shot-meta">
-            <div class="reel-row">
-              <div class="shot-title">Volumetric Reading Smoke &amp; HDR Fire in Motion</div>
-              <a class="reel-dl" href="media/v15_truelife/anim_01_reading_smoke_progression.gif" target="_blank" rel="noopener noreferrer">GIF ↗</a>
-            </div>
-            <div class="shot-desc">Watch smoke build from light incipient plumes and brown attic eaves to pumping black fire, HDR flashover, and white steam.</div>
-          </div>
-        </article>
-        <article class="reel-card" data-motion-idx="1">
-          <div class="reel-stage" role="button" tabindex="0" aria-label="Expand 1P SCBA Visor Wipe, PASS Strobe &amp; MAYDAY Survival">
-            <img src="media/v15_truelife/anim_02_scba_visor_and_wipe.gif" alt="1P SCBA Visor Wipe, PASS Strobe &amp; MAYDAY Survival" loading="lazy" decoding="async" />
-            <span class="shot-num" style="border-color:#e12d39;">Survival &amp; SCBA</span>
-          </div>
-          <div class="shot-meta">
-            <div class="reel-row">
-              <div class="shot-title">1P SCBA Visor Wipe, PASS Strobe &amp; MAYDAY Survival</div>
-              <a class="reel-dl" href="media/v15_truelife/anim_02_scba_visor_and_wipe.gif" target="_blank" rel="noopener noreferrer">GIF ↗</a>
-            </div>
-            <div class="shot-desc">First-person facepiece condensation, gloved visor wipe, internal air LEDs, and emergency PASS strobe.</div>
-          </div>
-        </article>
-        <article class="reel-card" data-motion-idx="2">
-          <div class="reel-stage" role="button" tabindex="0" aria-label="Expand Southeast Portland Corridor &amp; Neighborhood Landmarks">
-            <img src="media/v15_truelife/anim_04_portland_code3_night_rain.gif" alt="Southeast Portland Corridor &amp; Neighborhood Landmarks" loading="lazy" decoding="async" />
-            <span class="shot-num" style="border-color:#2ee58d;">SE Portland &amp; Fleet</span>
-          </div>
-          <div class="shot-meta">
-            <div class="reel-row">
-              <div class="shot-title">Southeast Portland Corridor &amp; Neighborhood Landmarks</div>
-              <a class="reel-dl" href="media/v15_truelife/anim_04_portland_code3_night_rain.gif" target="_blank" rel="noopener noreferrer">GIF ↗</a>
-            </div>
-            <div class="shot-desc">Sweep past real SE Portland storefronts, Hawthorne Fred Meyer, Coe Circle, Laurelhurst gates, and PNW greenery.</div>
-          </div>
-        </article>
-        <article class="reel-card" data-motion-idx="3">
-          <div class="reel-stage" role="button" tabindex="0" aria-label="Expand Solid-Mass Engine 9, Multi-Part Crashes &amp; Destruction">
-            <img src="media/v15_truelife/anim_03_beamng_crash_and_airbags.gif" alt="Solid-Mass Engine 9, Multi-Part Crashes &amp; Destruction" loading="lazy" decoding="async" />
-            <span class="shot-num" style="border-color:#38d9f5;">Destruction &amp; Apparatus</span>
-          </div>
-          <div class="shot-meta">
-            <div class="reel-row">
-              <div class="shot-title">Solid-Mass Engine 9, Multi-Part Crashes &amp; Destruction</div>
-              <a class="reel-dl" href="media/v15_truelife/anim_03_beamng_crash_and_airbags.gif" target="_blank" rel="noopener noreferrer">GIF ↗</a>
-            </div>
-            <div class="shot-desc">Articulating aluminum roll-up doors, rotating wheels, multi-hit car crashes, falling trees, and 12 m hydrant geysers.</div>
-          </div>
-        </article>
-      </div>
-    </section>
-
-    <!-- Interactive Gameplay Gallery -->
-    <section id="showcase">
-      <div class="sec-head">
-        <div>
-          <div class="sec-kicker">In-Game Screenshots &amp; Clips</div>
-          <h2>Gameplay Showcase</h2>
-        </div>
-        <p class="sec-sub">Filter by feature • Click any capture for fullscreen lightbox</p>
-      </div>
-
-      <div class="filter-bar" role="toolbar" aria-label="Filter gallery by feature">
-        <button class="filter-pill active" type="button" data-chapter="all" aria-pressed="true">All Highlights</button><button class="filter-pill" type="button" data-chapter="fire_smoke" aria-pressed="false">Fire &amp; Reading Smoke</button><button class="filter-pill" type="button" data-chapter="scba_survival" aria-pressed="false">Survival &amp; SCBA</button><button class="filter-pill" type="button" data-chapter="portland_fleet" aria-pressed="false">SE Portland &amp; Fleet</button><button class="filter-pill" type="button" data-chapter="apparatus_destruction" aria-pressed="false">Destruction &amp; Apparatus</button>
-      </div>
-
-      <div id="galleryGrid" class="gallery-grid"></div>
-
-      <div class="changelog-banner">
-        <div>
-          <strong>Visual Changelog — See Every New Prop, Vehicle &amp; Facade</strong>
-          <span>Browse categorized screenshots of fire upgrades, firefighter gear, Portland civic fleet additions, landmarks, and destruction physics.</span>
-        </div>
-        <a class="btn btn-secondary" href="changelog.html">Open Visual Changelog →</a>
-      </div>
-    </section>
-
-    <!-- 4 Gameplay Pillars -->
-    <section id="features">
-      <div class="sec-head">
-        <div>
-          <div class="sec-kicker">Authentic Fireground Experience</div>
-          <h2>What You Do on Shift</h2>
-        </div>
-        <p class="sec-sub">From first-due apparatus response and reading smoke to primary search and overhaul</p>
-      </div>
-      <div class="pillars-grid">
-        <article class="glass-card pillar-card" style="--accent:#ff6b35;">
-          <div class="pillar-num">01 • Fire &amp; Reading Smoke</div>
-          <h3>Fire &amp; Reading Smoke</h3>
-          <p class="pillar-sub">Every plume tells a story — read the smoke before you force the door.</p>
-          <ul class="pillar-list"><li><strong>Live Six-Stage Smoke Behavior:</strong> Watch fires evolve from thin, light-grey incipient smoke and pressurized brown attic eaves to turbulent black fire, sudden door-open flashover, backdraft fireballs, and clean white steam when your water hits the seat.</li><li><strong>Radiant Heat &amp; Overhead Hazards:</strong> Intense heat blisters neighboring siding, warps curbside Portland bins, ignites nearby shrubs, and severs overhead PGE powerlines that stay live or arc violently across rain-slicked streets.</li><li><strong>Chief 360° Smoke Size-Up (<code>[F4]</code>):</strong> Toggle the Battalion Chief size-up view to read Volume, Velocity, Density, and Color in real time alongside live radio cues.</li></ul>
-        </article>
-        <article class="glass-card pillar-card" style="--accent:#e12d39;">
-          <div class="pillar-num">02 • Survival &amp; SCBA</div>
-          <h3>Firefighter Survival &amp; SCBA</h3>
-          <p class="pillar-sub">Step into blackout smoke where every breath, sound, and radio call counts.</p>
-          <ul class="pillar-list"><li><strong>First-Person SCBA Facepiece (<code>[Hold O]</code>):</strong> Go On-Air with realistic breathing, steam fog, beaded water droplets you wipe clear with a gloved hand (<code>[V]</code>), and internal lower-visor air-pressure and PASS status LEDs.</li><li><strong>Zero-Visibility Search &amp; Roof Safety:</strong> Orient yourself along walls and hoselines in pitch-black rooms, cut through smoke with the FLIR K65 thermal camera (<code>[T]</code>) and ALTAIR 4XR 4-gas detector (<code>[Z]</code>), and sound spongy pitched roofs before stepping onto weakened decking.</li><li><strong>Live Mic MAYDAY (<code>[M]</code>) &amp; RIT Rescue:</strong> Call an actual voice MAYDAY over your microphone with an on-screen LUNAR guide, trigger your 95 dB PASS strobe (<code>[Shift+M]</code>), and watch a Rapid Intervention Team deploy to pull you out.</li></ul>
-        </article>
-        <article class="glass-card pillar-card" style="--accent:#2ee58d;">
-          <div class="pillar-num">03 • SE Portland &amp; Fleet</div>
-          <h3>Real SE Portland &amp; Official Fleet</h3>
-          <p class="pillar-sub">Four square kilometers of Southeast Portland — real blocks, real landmarks, living traffic.</p>
-          <ul class="pillar-list"><li><strong>21 Bespoke 1:1 SE Portland Landmarks + Over 1,000 Real Local Facades:</strong> Respond out of Station 9 (<code>1706 SE Cesar E Chavez Blvd</code>) past Laurelhurst Theater, Avalon Theatre, Bagdad Theater, Powell&#x27;s Books, Hawthorne Theatre, Tom&#x27;s Bar, Belmont Library, H Mart (1929 Belmont Dairy), The Horse Brass Pub, Movie Madness, Belmont Station, Goodfoot &amp; Baby Doll Pizza, Music Millennium, Chase Bank, Jiffy Lube, Hawthorne Fred Meyer, and three corner gas stations (ARCO, Shell &amp; 76).</li><li><strong>17 Rebuilt Emergency, Civic &amp; Portland Fleet Vehicles:</strong> Share the road with PPB Interceptors, SERT BearCat G3, MCSO Sheriff, Federal Suburban, PGE Altec Bucket Truck, PBOT crews, TriMet Supervisor &amp; walk-in Gillig Bus, Automated Garbage Truck, Tesla Cybertruck, Model Y Performance &amp; Cybercab, Rivian R1S, and Portland commuters.</li><li><strong>49 Authentic BOEC 911 Calls (<code>[N]</code>):</strong> Dispatch to house fires, attic extensions, multi-car wrecks, ruptured NW Natural gas meters, downed arcing PGE wires, and mass-casualty bus collisions with street-by-street navigation and tactical radar (<code>[F3]</code>).</li></ul>
-        </article>
-        <article class="glass-card pillar-card" style="--accent:#38d9f5;">
-          <div class="pillar-num">04 • Destruction &amp; Apparatus</div>
-          <h3>Realistic Destruction &amp; Apparatus</h3>
-          <p class="pillar-sub">Real rigs, real tools, and structures that break apart the way real buildings do.</p>
-          <ul class="pillar-list"><li><strong>Solid-Mass Engine 9 &amp; Hands-On Equipment:</strong> Roll up articulating aluminum compartment doors, pull attack lines from the live hose bed, work the interactive 3D 1,500 GPM pump panel (<code>[P]</code>), throw 24-ft ladders onto any facade, stage the BlowHard BH-20 PPV fan, spread jammed car doors with Holmatro Jaws of Life, and run Stryker LIFEPAK 35 EMS care.</li><li><strong>True Interior Framing &amp; Crash Destruction:</strong> Open walls down to 16&quot;-on-center timber studs, pink insulation, copper pipes, and wiring; vent pitched roofs with a Stihl chainsaw; and respond to multi-hit car crashes with peeling panels, deployed airbags, and engine fires.</li><li><strong>Dynamic Street Consequences &amp; Safety Review:</strong> Struck hydrants erupt into 12-meter water geysers, compromised trees crash across lanes, sheared NW Natural gas meters vent explosive plumes, and preventable accidents trigger an official PF&amp;R Safety Officer debrief.</li></ul>
-        </article>
-      </div>
-    </section>
-
-    <!-- Controls -->
     <section id="controls">
-      <div class="sec-head">
+      <h2>Controls</h2>
+      <div class="controls">
+        <table>
+          <thead><tr><th scope="col">Keyboard &amp; mouse</th><th scope="col">Mac</th><th scope="col">Browser</th></tr></thead>
+          <tbody>
+            <tr><th scope="row">Move</th><td><kbd>WASD</kbd></td><td><kbd>WASD</kbd></td></tr>
+            <tr><th scope="row">Sprint</th><td><kbd>Shift</kbd></td><td><kbd>Shift</kbd></td></tr>
+            <tr><th scope="row">Jump</th><td><kbd>Space</kbd></td><td><kbd>Space</kbd></td></tr>
+            <tr><th scope="row">Change camera</th><td><kbd>V</kbd></td><td><kbd>V</kbd></td></tr>
+            <tr><th scope="row">Spray hose</th><td>Left click</td><td>Left click</td></tr>
+            <tr><th scope="row">Drive Engine 9</th><td><kbd>F</kbd></td><td><kbd>E</kbd></td></tr>
+            <tr><th scope="row">Emergency lights</th><td><kbd>L</kbd></td><td><kbd>L</kbd></td></tr>
+            <tr><th scope="row">Siren</th><td><kbd>H</kbd></td><td>Hold <kbd>Q</kbd></td></tr>
+            <tr><th scope="row">Air horn</th><td><kbd>J</kbd></td><td><kbd>F</kbd></td></tr>
+            <tr><th scope="row">Bay door</th><td><kbd>G</kbd></td><td><kbd>G</kbd></td></tr>
+            <tr><th scope="row">911 dispatch</th><td><kbd>N</kbd></td><td><kbd>N</kbd></td></tr>
+            <tr><th scope="row">Interact</th><td><kbd>E</kbd></td><td>–</td></tr>
+            <tr><th scope="row">Crouch under smoke</th><td><kbd>C</kbd></td><td>–</td></tr>
+            <tr><th scope="row">SCBA mask</th><td>Hold <kbd>O</kbd></td><td>–</td></tr>
+            <tr><th scope="row">Thermal camera</th><td><kbd>T</kbd></td><td>–</td></tr>
+            <tr><th scope="row">MAYDAY</th><td><kbd>M</kbd></td><td>–</td></tr>
+            <tr><th scope="row">Pump panel</th><td><kbd>P</kbd></td><td>–</td></tr>
+            <tr><th scope="row">All controls</th><td><kbd>?</kbd></td><td>–</td></tr>
+          </tbody>
+        </table>
         <div>
-          <div class="sec-kicker">Press [?] Anytime In-Game</div>
-          <h2>Keyboard, Controller &amp; Touch Controls</h2>
+          <table>
+            <thead><tr><th scope="col">Gamepad</th><th scope="col">Mac</th><th scope="col">Browser</th></tr></thead>
+            <tbody>
+              <tr><th scope="row">Move and look</th><td>Sticks</td><td>Sticks</td></tr>
+              <tr><th scope="row">Jump</th><td><kbd>A</kbd></td><td><kbd>A</kbd></td></tr>
+              <tr><th scope="row">Spray, throttle</th><td><kbd>RT</kbd></td><td><kbd>RT</kbd></td></tr>
+              <tr><th scope="row">Brake, reverse</th><td><kbd>LT</kbd></td><td><kbd>LT</kbd></td></tr>
+              <tr><th scope="row">Drive Engine 9</th><td><kbd>Y</kbd></td><td><kbd>X</kbd></td></tr>
+              <tr><th scope="row">Emergency lights</th><td>D-pad up</td><td><kbd>Y</kbd></td></tr>
+              <tr><th scope="row">SCBA air, siren</th><td><kbd>RB</kbd></td><td>–</td></tr>
+              <tr><th scope="row">Action wheel</th><td>Hold <kbd>LB</kbd></td><td>–</td></tr>
+            </tbody>
+          </table>
+          <table class="touch">
+            <thead><tr><th scope="col">Touch</th><th scope="col">Browser</th></tr></thead>
+            <tbody>
+              <tr><th scope="row">Move</th><td>Left stick</td></tr>
+              <tr><th scope="row">Look</th><td>Drag the view</td></tr>
+              <tr><th scope="row">Spray, drive</th><td>Hose and Drive E9 buttons</td></tr>
+              <tr><th scope="row">Steer</th><td>Slide the wheel</td></tr>
+              <tr><th scope="row">Throttle, brake</th><td>Gas and Brake pedals</td></tr>
+              <tr><th scope="row">Air horn</th><td>Pull the overhead cord</td></tr>
+            </tbody>
+          </table>
         </div>
-        <p class="sec-sub">Press <kbd>?</kbd> anytime in-game to open the interactive Keyboard &amp; Controller overlay</p>
-      </div>
-
-      <div class="controls-grid">
-        <article class="glass-card">
-          <div class="card-header">
-            <h3>Keyboard &amp; Mouse</h3>
-            <span class="tag gold">Press [?] In-Game</span>
-          </div>
-          <ul class="ctrl-list">
-            <li class="ctrl-item">
-              <span class="ctrl-key"><kbd>?</kbd></span>
-              <span class="ctrl-val">Open interactive Keyboard &amp; Controller Controls Overlay</span>
-            </li>
-            <li class="ctrl-item">
-              <span class="ctrl-key"><kbd>M</kbd> &amp; <kbd>Shift</kbd>+<kbd>M</kbd></span>
-              <span class="ctrl-val">Live Mic MAYDAY (LUNAR) · Manual PASS Panic Alarm Strobe</span>
-            </li>
-            <li class="ctrl-item">
-              <span class="ctrl-key">Hold <kbd>O</kbd> &amp; <kbd>V</kbd></span>
-              <span class="ctrl-val">Go On-Air (1P SCBA Visor) · Wipe Visor Droplets / 1P–3P Camera</span>
-            </li>
-            <li class="ctrl-item">
-              <span class="ctrl-key"><kbd>F4</kbd> &amp; <kbd>F3</kbd></span>
-              <span class="ctrl-val">Chief 360° Reading Smoke Overlay · Tactical Minimap Radar</span>
-            </li>
-            <li class="ctrl-item">
-              <span class="ctrl-key"><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> + <kbd>Shift</kbd> + <kbd>C</kbd></span>
-              <span class="ctrl-val">Move, Sprint, Smoke-Layer Crouch · <kbd>Space</kbd> Jump</span>
-            </li>
-            <li class="ctrl-item">
-              <span class="ctrl-key"><kbd>T</kbd> · <kbd>Z</kbd> · <kbd>B</kbd></span>
-              <span class="ctrl-val">FLIR K65 Thermal Camera · ALTAIR 4XR Gas Detector · Turnouts</span>
-            </li>
-            <li class="ctrl-item">
-              <span class="ctrl-key"><kbd>F</kbd> · <kbd>P</kbd> · <kbd>L</kbd> · <kbd>H</kbd> · <kbd>K</kbd></span>
-              <span class="ctrl-val">Drive Engine 9 · 3D Pump Panel · Strobes · Siren · Headlights</span>
-            </li>
-            <li class="ctrl-item">
-              <span class="ctrl-key"><kbd>E</kbd> · <kbd>N</kbd> · <kbd>`</kbd></span>
-              <span class="ctrl-val">Interact (Hose, Doors, Ladders, Victims) · 911 Dispatch · Command Wheel</span>
-            </li>
-          </ul>
-        </article>
-
-        <article class="glass-card">
-          <div class="card-header">
-            <h3>Controller &amp; Touch Play</h3>
-            <span class="tag">Xbox • DualSense • Touch</span>
-          </div>
-
-          <div class="ctrl-tabs" role="tablist" aria-label="Controller and touch tabs">
-            <button class="ctrl-tab active" type="button" data-mobile-tab="gamepad" role="tab" aria-selected="true">Controller</button>
-            <button class="ctrl-tab" type="button" data-mobile-tab="onfoot" role="tab" aria-selected="false">Touch On-Foot</button>
-            <button class="ctrl-tab" type="button" data-mobile-tab="driving" role="tab" aria-selected="false">Touch Driving</button>
-          </div>
-
-          <ul id="mobileTabGamepad" class="ctrl-list">
-            <li class="ctrl-item">
-              <span class="ctrl-key"><span class="pill-chip pill-crimson">Hold LB / L1</span></span>
-              <span class="ctrl-val">Radial Action &amp; Gear Wheel (SCBA, MAYDAY, Tools, Lights)</span>
-            </li>
-            <li class="ctrl-item">
-              <span class="ctrl-key"><span class="pill-chip pill-cyan">LS / RS / R3</span></span>
-              <span class="ctrl-val">Move, Look &amp; toggle 1P–3P Camera · <kbd>B</kbd>/<kbd>○</kbd> Crouch</span>
-            </li>
-            <li class="ctrl-item">
-              <span class="ctrl-key"><span class="pill-chip pill-gold">Y / △</span> &amp; <span class="pill-chip">RT / LT</span></span>
-              <span class="ctrl-val">Board / Drive Engine 9 · Throttle &amp; Brake (or Use Tool / Aim)</span>
-            </li>
-            <li class="ctrl-item">
-              <span class="ctrl-key"><span class="pill-chip pill-emerald">D-Pad</span></span>
-              <span class="ctrl-val">Up: Thermal/Strobes · Down: 911 CAD · Left: Orders · Right: Pump Panel</span>
-            </li>
-            <li class="ctrl-item">
-              <span class="ctrl-key"><span class="pill-chip">RB / R1</span> &amp; <span class="pill-chip">X / □</span></span>
-              <span class="ctrl-val">Toggle SCBA Air / Siren · Context Interact &amp; Bay Door</span>
-            </li>
-          </ul>
-
-          <ul id="mobileTabOnfoot" class="ctrl-list" hidden>
-            <li class="ctrl-item">
-              <span class="ctrl-key"><span class="pill-chip pill-cyan">Left Thumbstick</span></span>
-              <span class="ctrl-val">Dynamic movement stick • Push forward past 85% to Sprint</span>
-            </li>
-            <li class="ctrl-item">
-              <span class="ctrl-key"><span class="pill-chip">Right Drag Look</span></span>
-              <span class="ctrl-val">Smooth look &amp; direct touch on Engine 9's 3D pump panel</span>
-            </li>
-            <li class="ctrl-item">
-              <span class="ctrl-key"><span class="pill-chip pill-crimson">USE / SPRAY</span></span>
-              <span class="ctrl-val">Swing tools, cut roof vents, or flow your attack hoseline</span>
-            </li>
-            <li class="ctrl-item">
-              <span class="ctrl-key"><span class="pill-chip pill-gold">ACT</span> &amp; <span class="pill-chip pill-emerald">ON AIR</span></span>
-              <span class="ctrl-val">Open doors, rescue victims, stage PPV fans &amp; wipe SCBA visor</span>
-            </li>
-          </ul>
-
-          <ul id="mobileTabDriving" class="ctrl-list" hidden>
-            <li class="ctrl-item">
-              <span class="ctrl-key"><span class="pill-chip pill-cyan">◄ STEER ►</span></span>
-              <span class="ctrl-val">Smooth analog steering slider or tilt steering</span>
-            </li>
-            <li class="ctrl-item">
-              <span class="ctrl-key"><span class="pill-chip pill-emerald">GAS</span> &amp; <span class="pill-chip pill-crimson">BRAKE</span></span>
-              <span class="ctrl-val">Responsive throttle, air brakes &amp; reverse camera</span>
-            </li>
-            <li class="ctrl-item">
-              <span class="ctrl-key"><span class="pill-chip pill-crimson">SIREN</span> &amp; <span class="pill-chip pill-cyan">STROBES</span></span>
-              <span class="ctrl-val">Code-3 emergency lighting, siren tones &amp; intersection priority</span>
-            </li>
-            <li class="ctrl-item">
-              <span class="ctrl-key"><span class="pill-chip pill-gold">BAY DOOR</span> &amp; <span class="pill-chip">EXIT</span></span>
-              <span class="ctrl-val">Open Station 9 Bay 1 roll-up door or dismount on scene</span>
-            </li>
-          </ul>
-        </article>
       </div>
     </section>
   </main>
 
   <footer>
-    <div class="wrap foot-inner">
-      <div>Portland Fire Station 9 &amp; FMA 09 (Updated 2027-01-02)</div>
-      <div>
-        <a href="play/">Play in Browser</a> ·
-        <a href="changelog.html">Visual Changelog</a> ·
-        <a href="IPHONE_GAUSSIAN_SPLAT_HOWTO.md">iPhone Gaussian Splatting Guide</a> ·
-        <a href="AGENT_ARCHITECTURE.md">Developer &amp; Agent Reference</a>
-      </div>
+    <div class="wrap">
+      <span>Portland Fire Station 9 · 1706 SE Cesar E Chavez Blvd</span>
+      <nav aria-label="Footer">
+        <a class="quiet" href="play/">Play</a>
+        <a class="quiet" href="https://github.com/PlebeiusGaragicus/JoinPortlandFire/releases/latest">macOS Release</a>
+        <a class="quiet" href="changelog.html">Changelog</a>
+        <a class="quiet" href="https://github.com/PlebeiusGaragicus/JoinPortlandFire">GitHub</a>
+      </nav>
     </div>
   </footer>
 
-  <!-- Lightbox Modal -->
-  <div id="lightboxModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-label="Media lightbox viewer">
-    <div class="lightbox-box">
-      <div class="lightbox-bar">
-        <span id="lbCounter" class="lightbox-count">1 / 1</span>
-        <button id="lbClose" class="icon-btn" type="button" aria-label="Close lightbox">✕</button>
-      </div>
-      <div class="lightbox-stage">
-        <button id="lbPrev" class="lb-nav lb-prev" type="button" aria-label="Previous capture">‹</button>
-        <img id="lbImg" src="" alt="" hidden />
-        <video id="lbVideo" controls autoplay loop muted playsinline hidden></video>
-        <button id="lbNext" class="lb-nav lb-next" type="button" aria-label="Next capture">›</button>
-      </div>
-      <div class="lightbox-cap">
-        <strong id="lbTitle"></strong>
-        <span id="lbDesc"></span>
+  <dialog id="lightbox" aria-label="Media viewer">
+    <div class="stage"></div>
+    <div class="bar">
+      <p></p>
+      <div>
+        <span></span>
+        <button class="quiet" type="button" data-step="-1">Previous</button>
+        <button class="quiet" type="button" data-step="1">Next</button>
+        <button class="quiet" type="button" data-close>Close</button>
       </div>
     </div>
-  </div>
-
-  <!-- Browser Player Modal -->
-  <div id="playerModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-label="Station 9 Browser Simulator">
-    <div class="player-shell">
-      <div class="player-header">
-        <div>
-          <strong>Portland Fire Station 9</strong>
-          <span style="color: var(--muted); font-size: 0.80rem; margin-left: 8px;">Instant Browser Play</span>
-        </div>
-        <div style="display:flex; gap:8px; align-items:center;">
-          <button id="playerFsBtn" class="btn btn-secondary" style="padding:7px 12px; font-size:0.80rem;" type="button">⛶ Fullscreen</button>
-          <a href="play/" target="_blank" rel="noopener noreferrer" class="btn btn-secondary" style="padding:7px 12px; font-size:0.80rem;">Open Full Tab ↗</a>
-          <button id="playerCloseBtn" class="icon-btn" type="button" aria-label="Close simulator">✕</button>
-        </div>
-      </div>
-      <div id="playerFrameWrap" class="player-frame-wrap">
-        <iframe id="playerIframe" title="Portland Fire Station 9 Browser Simulator" allow="fullscreen; autoplay; gamepad"></iframe>
-      </div>
-      <div class="player-guide">
-        <span><strong style="color:#fff;">[?]:</strong> Controls Overlay</span>
-        <span>•</span>
-        <span><strong style="color:#fff;">WASD / Stick:</strong> Move</span>
-        <span>•</span>
-        <span><strong style="color:var(--crimson-hi);">[M]:</strong> MAYDAY</span>
-        <span>•</span>
-        <span><strong style="color:var(--gold);">[F4]:</strong> Reading Smoke</span>
-        <span>•</span>
-        <span><strong style="color:var(--cyan);">[F]:</strong> Drive Engine 9</span>
-      </div>
-    </div>
-  </div>
+  </dialog>
 
   <script>
-    (function () {
-      const GALLERY = [
-  { "id": "v16_28_belmont_firehouse", "kind": "still", "chapter": "portland_fleet", "chapterLabel": "SE Portland & Fleet", "accent": "#2ee58d", "title": "Historic Belmont Firehouse Museum (1912, 900 SE 35th Ave)", "desc": "Original 1912 Station 9 clinker-brick firehouse with glowing crest, bronze firefighter memorial, Gamewell box, and apparatus bay.", "src": "media/v16_digital_twin/v16_28_belmont_firehouse_1912_dusk.jpg" },
-  { "id": "v16_29_laurelhurst_park", "kind": "still", "chapter": "portland_fleet", "chapterLabel": "SE Portland & Fleet", "accent": "#2ee58d", "title": "Laurelhurst Park 1914 Pavilion & Stone Terrace", "desc": "Historic mint-stucco comfort station, river-stone wainscot, cedar pergola, curved stone plaza, and rhododendrons.", "src": "media/v16_digital_twin/v16_29_laurelhurst_park_pavilion.jpg" },
-  { "id": "v16_30_mt_tabor", "kind": "still", "chapter": "portland_fleet", "chapterLabel": "SE Portland & Fleet", "accent": "#2ee58d", "title": "Mt. Tabor Park 1911 Reservoir #5 Gatehouse & Amphitheater", "desc": "Crenellated Beaux-Arts stone gatehouses, 1928 Visitor Center, basalt amphitheater, and triple-globe park lamps.", "src": "media/v16_digital_twin/v16_30_mt_tabor_gatehouse5.jpg" },
-  { "id": "v16_31_lone_fir", "kind": "still", "chapter": "portland_fleet", "chapterLabel": "SE Portland & Fleet", "accent": "#2ee58d", "title": "Historic Lone Fir Cemetery & 1877 Macleay Mausoleum", "desc": "Gothic Revival stained-glass limestone mausoleum, 1855 wrought-iron gates, Soldiers Monument obelisk, and headstones.", "src": "media/v16_digital_twin/v16_31_lone_fir_cemetery_macleay.jpg" },
-  { "id": "v16_32_providence", "kind": "still", "chapter": "portland_fleet", "chapterLabel": "SE Portland & Fleet", "accent": "#2ee58d", "title": "Providence Portland Medical Center (4805 NE Glisan St)", "desc": "11-story teal-glass Cancer Center tower, brick campus, elevated skybridges, EMERGENCY bay, and rooftop Life Flight helipad.", "src": "media/v16_digital_twin/v16_32_providence_hospital_tower.jpg" },
-  { "id": "v16_34_schools", "kind": "still", "chapter": "portland_fleet", "chapterLabel": "SE Portland & Fleet", "accent": "#2ee58d", "title": "All 10 FMA 09 Public Schools & Yellow School-Zone Crosswalks", "desc": "Sunnyside Environmental (shown with gardens & chicken coop), Franklin High, Richmond, Glencoe, Mt. Tabor, Laurelhurst, Hosford, Atkinson, Creston & da Vinci.", "src": "media/v16_digital_twin/v16_34_sunnyside_school_crosswalks.jpg" },
-  { "id": "v16_35_hawthorne", "kind": "still", "chapter": "portland_fleet", "chapterLabel": "SE Portland & Fleet", "accent": "#2ee58d", "title": "Complete SE Hawthorne Blvd — Space Room & QuarterWorld", "desc": "Full 20th–51st Ave coverage: Space Room cosmic mural, QuarterWorld marquee, Apizza Scholls, Zach's Shack, Waffle Window & Jam.", "src": "media/v16_digital_twin/v16_35_spaceroom_quarterworld_hawthorne.jpg" },
-  { "id": "v16_36_division_fx2", "kind": "still", "chapter": "portland_fleet", "chapterLabel": "SE Portland & Fleet", "accent": "#2ee58d", "title": "Complete SE Division St & 12 TriMet FX2-Division BRT Stations", "desc": "Bollywood Theater, Salt & Straw, St. Honore, Lauretta Jean's, Cibo, Reel M Inn, Woodsman Tavern & glowing green FX2 canopies.", "src": "media/v16_digital_twin/v16_36_bollywood_theater_fx2_division.jpg" },
-  { "id": "v16_33_kens_pizza", "kind": "still", "chapter": "portland_fleet", "chapterLabel": "SE Portland & Fleet", "accent": "#2ee58d", "title": "Ken's Artisan Pizza & SE 28th / East Burnside Row", "desc": "Ken's Pizza cedar portico & wood-fired oven, Laurelhurst Market patio, Heart Coffee, Screen Door, Matador & Tusk.", "src": "media/v16_digital_twin/v16_33_kens_artisan_pizza_28th.jpg" },
-  { "id": "v16_39_neighborhoods", "kind": "still", "chapter": "portland_fleet", "chapterLabel": "SE Portland & Fleet", "accent": "#2ee58d", "title": "27,540+ Era-Styled Portland Homes, 333 Parking Lots & 6 Greenways", "desc": "All 8 FMA 09 neighborhoods upgraded house-by-house with 839 3D Craftsman dormers, 1,469 Tudor chimneys, hillside foundations & Tesla fleet.", "src": "media/v16_digital_twin/v16_39_sunnyside_craftsman_grid.jpg" },
-  { "id": "v16_01_laurelhurst", "kind": "still", "chapter": "portland_fleet", "chapterLabel": "SE Portland & Fleet", "accent": "#2ee58d", "title": "Laurelhurst Theater & Pub (2735 E Burnside St)", "desc": "1923 Art Deco pleated gold tower with green/gold neon sunburst, pink L pylons, and glowing showtime marquee.", "src": "media/v16_digital_twin/v16_01_laurelhurst_theater_dusk.jpg" },
-  { "id": "v16_02_avalon", "kind": "still", "chapter": "portland_fleet", "chapterLabel": "SE Portland & Fleet", "accent": "#2ee58d", "title": "Avalon Theatre & Wunderland Arcade (3451 SE Belmont)", "desc": "Stepped blue Art Deco neon blade, Electric Castle 5¢ arcade frontage, and vintage mosaic ticket booth.", "src": "media/v16_digital_twin/v16_02_avalon_theatre_dusk.jpg" },
-  { "id": "v16_09_horse_brass", "kind": "still", "chapter": "portland_fleet", "chapterLabel": "SE Portland & Fleet", "accent": "#2ee58d", "title": "The Horse Brass Pub & Old Belmont Square (4534 SE Belmont)", "desc": "English Tudor half-timber brick, wrought-iron tavern sign, furnished pub interior, and central gate.", "src": "media/v16_digital_twin/v16_09_horse_brass_pub.jpg" },
-  { "id": "v16_10_movie_madness", "kind": "still", "chapter": "portland_fleet", "chapterLabel": "SE Portland & Fleet", "accent": "#2ee58d", "title": "Movie Madness Video & Film Museum (4320 SE Belmont)", "desc": "Illuminated film-strip marquee, 90,000+ rental shelf windows, and corner Belmont streetscape.", "src": "media/v16_digital_twin/v16_10_movie_madness_belmont.jpg" },
-  { "id": "v16_12_goodfoot", "kind": "still", "chapter": "portland_fleet", "chapterLabel": "SE Portland & Fleet", "accent": "#2ee58d", "title": "Goodfoot Pub, Baby Doll Pizza & Bonfire (2821–2845 SE Stark)", "desc": "Iconic SE 28th & Stark nightlife trio with neon marquee, red-and-white awnings, and street patios.", "src": "media/v16_digital_twin/v16_12_goodfoot_babydoll_stark.jpg" },
-  { "id": "v16_13_music_millennium", "kind": "still", "chapter": "portland_fleet", "chapterLabel": "SE Portland & Fleet", "accent": "#2ee58d", "title": "Music Millennium (3158 E Burnside St)", "desc": "Portland's oldest record store since 1969 — bold blue-and-yellow facade, crescent blade, and vinyl bins.", "src": "media/v16_digital_twin/v16_13_music_millennium_burnside.jpg" },
-  { "id": "v16_16_gas_arco", "kind": "still", "chapter": "portland_fleet", "chapterLabel": "SE Portland & Fleet", "accent": "#2ee58d", "title": "Real SE Portland Gas Stations (ARCO, Shell & 76)", "desc": "Full-scale corner forecourts, fuel dispensers, illuminated canopies, and price pylons on Belmont, Stark & Division.", "src": "media/v16_digital_twin/v16_16_gas_arco_belmont.jpg" },
-  { "id": "v16_19_tesla_fleet", "kind": "still", "chapter": "portland_fleet", "chapterLabel": "SE Portland & Fleet", "accent": "#2ee58d", "title": "Tesla Cybertruck, Model Y Performance & Cybercab", "desc": "17 rebuilt 10k–16.5k tri vehicles featuring 30X stainless exoskeleton, fastback Model Y, and autonomous Cybercab.", "src": "media/v16_digital_twin/v16_19_tesla_fleet_cybertruck_modely_cybercab.jpg" },
-  { "id": "v16_21_bus_trauma", "kind": "still", "chapter": "apparatus_destruction", "chapterLabel": "Destruction & Apparatus", "accent": "#38d9f5", "title": "5-Star Heavy Impact Momentum & Bus Mass-Casualty Trauma", "desc": "Heavy vehicle collisions trigger fractures, arterial bleeding, altered mentation, frantic crowds, and EMS triage.", "src": "media/v16_digital_twin/v16_21_bus_crash_npc_trauma.jpg" },
-  { "id": "v16_22_shoulder_hose", "kind": "still", "chapter": "apparatus_destruction", "chapterLabel": "Destruction & Apparatus", "accent": "#38d9f5", "title": "PF&R 100-ft 8-Fold Minute-Man Shoulder Hose Load", "desc": "Pulling a crosslay mounts an 8-fold double-jacket accordion hose bundle on your shoulder that pays out as you advance.", "src": "media/v16_digital_twin/v16_22_shoulder_hose_8fold_bundle.jpg" },
-  { "id": "v16_26_roof_pyrolysis", "kind": "still", "chapter": "fire_smoke", "chapterLabel": "Fire & Reading Smoke", "accent": "#ff6b35", "title": "Roof-Anchored Pyrolysis Smoke & Gas-Phase Rollover", "desc": "Smoke vents flush from true eaves, windows, and roof cuts, progressing from pyrolysis off-gassing to flame rollover.", "src": "media/v16_digital_twin/v16_26_fire_pyrolysis_roof_smoke.jpg" },
-  { "id": "v16_27_engine9_fire", "kind": "still", "chapter": "apparatus_destruction", "chapterLabel": "Destruction & Apparatus", "accent": "#38d9f5", "title": "Engine 9 Radiant Heat Damage & Blown Tires", "desc": "Parking too close to radiant heat blisters apparatus paint, blows individual tires with chassis tilt, and stalls the diesel.", "src": "media/v16_digital_twin/v16_27_engine9_fire_damage_blown_tire.jpg" },
-  {
-    "id": "anim_01_reading_smoke_progression",
-    "kind": "motion",
-    "chapter": "fire_smoke",
-    "chapterLabel": "Fire & Reading Smoke",
-    "accent": "#ff6b35",
-    "title": "Volumetric Reading Smoke & HDR Fire in Motion",
-    "desc": "Watch smoke build from light incipient plumes and brown attic eaves to pumping black fire, HDR flashover, and white steam.",
-    "src": "media/v15_truelife/anim_01_reading_smoke_progression.gif",
-    "gif": "media/v15_truelife/anim_01_reading_smoke_progression.gif"
-  },
-  {
-    "id": "v15d_02_readingsmoke_atticeave_brownwood",
-    "kind": "still",
-    "chapter": "fire_smoke",
-    "chapterLabel": "Fire & Reading Smoke",
-    "accent": "#ff6b35",
-    "title": "Attic Eave Push — Pressurized Brown Wood Smoke",
-    "desc": "Dense brown-tan structural wood smoke pushing out along roof soffits and gable eaves.",
-    "src": "media/v15_truelife/v15d_02_readingsmoke_atticeave_brownwood.jpg"
-  },
-  {
-    "id": "v15d_03_readingsmoke_hdr_flashover_vvdc",
-    "kind": "still",
-    "chapter": "fire_smoke",
-    "chapterLabel": "Fire & Reading Smoke",
-    "accent": "#ff6b35",
-    "title": "Door-Open Flow Path — HDR Flashover Ignition",
-    "desc": "Fresh intake air feeds superheated upper gases, igniting rollover jets and full-room flashover.",
-    "src": "media/v15_truelife/v15d_03_readingsmoke_hdr_flashover_vvdc.jpg"
-  },
-  {
-    "id": "v15d_23_backdraft_hdr_fireballexplosion",
-    "kind": "still",
-    "chapter": "fire_smoke",
-    "chapterLabel": "Fire & Reading Smoke",
-    "accent": "#ff6b35",
-    "title": "Backdraft Detonation — Exterior Fireball",
-    "desc": "Inrushing oxygen sweeps under trapped gases and erupts into an explosive exterior fireball.",
-    "src": "media/v15_truelife/v15d_23_backdraft_hdr_fireballexplosion.jpg"
-  },
-  {
-    "id": "v15d_04_readingsmoke_chiefwaterread_steam",
-    "kind": "still",
-    "chapter": "fire_smoke",
-    "chapterLabel": "Fire & Reading Smoke",
-    "accent": "#ff6b35",
-    "title": "Chief 360° \"Reading Water\" — White Steam Conversion",
-    "desc": "Interior hoseline knockdown shifts doorway exhaust to soft white steam while remaining brown eaves flag attic extension.",
-    "src": "media/v15_truelife/v15d_04_readingsmoke_chiefwaterread_steam.jpg"
-  },
-  {
-    "id": "v15d_08_portland_officialfleet_ppb_sert_pge_truck25",
-    "kind": "still",
-    "chapter": "fire_smoke",
-    "chapterLabel": "Fire & Reading Smoke",
-    "accent": "#ff6b35",
-    "title": "Overhead PGE Transformers & Live Arcing Powerlines",
-    "desc": "Storm- and fire-severed utility lines remain silently energized or erupt in violent arcs across wet streets.",
-    "src": "media/v15_truelife/v15d_08_portland_officialfleet_ppb_sert_pge_truck25.jpg"
-  },
-  {
-    "id": "v15d_11_nw_natural_gasmeter_pge_electric_glassdomes",
-    "kind": "still",
-    "chapter": "fire_smoke",
-    "chapterLabel": "Fire & Reading Smoke",
-    "accent": "#ff6b35",
-    "title": "Overhead PGE Transformers & Live Arcing Powerlines",
-    "desc": "Storm- and fire-severed utility lines remain silently energized or erupt in violent arcs across wet streets.",
-    "src": "media/v15_truelife/v15d_11_nw_natural_gasmeter_pge_electric_glassdomes.jpg"
-  },
-  {
-    "id": "v15d_14_nightrain_pge_downedarc_buckettruck",
-    "kind": "still",
-    "chapter": "fire_smoke",
-    "chapterLabel": "Fire & Reading Smoke",
-    "accent": "#ff6b35",
-    "title": "Overhead PGE Transformers & Live Arcing Powerlines",
-    "desc": "Storm- and fire-severed utility lines remain silently energized or erupt in violent arcs across wet streets.",
-    "src": "media/v15_truelife/v15d_14_nightrain_pge_downedarc_buckettruck.jpg"
-  },
-  {
-    "id": "anim_02_scba_visor_and_wipe",
-    "kind": "motion",
-    "chapter": "scba_survival",
-    "chapterLabel": "Survival & SCBA",
-    "accent": "#e12d39",
-    "title": "1P SCBA Visor Wipe, PASS Strobe & MAYDAY Survival",
-    "desc": "First-person facepiece condensation, gloved visor wipe, internal air LEDs, and emergency PASS strobe.",
-    "src": "media/v15_truelife/anim_02_scba_visor_and_wipe.gif",
-    "gif": "media/v15_truelife/anim_02_scba_visor_and_wipe.gif"
-  },
-  {
-    "id": "v15d_05_1p_scba_visor_droplets_wallhug",
-    "kind": "still",
-    "chapter": "scba_survival",
-    "chapterLabel": "Survival & SCBA",
-    "accent": "#e12d39",
-    "title": "First-Person SCBA Visor, Steam Droplets & Wall-Hug Search",
-    "desc": "External facepiece fog and droplets you wipe clear with [V], internal MSA G1 air LEDs, and blackout wall orientation.",
-    "src": "media/v15_truelife/v15d_05_1p_scba_visor_droplets_wallhug.jpg"
-  },
-  {
-    "id": "v15d_06_mayday_lunar_pass_strobe_rit",
-    "kind": "still",
-    "chapter": "scba_survival",
-    "chapterLabel": "Survival & SCBA",
-    "accent": "#e12d39",
-    "title": "Live Mic MAYDAY, LUNAR Card & PASS Rescue Strobe",
-    "desc": "Call a real voice MAYDAY with [M], follow the LUNAR prompt card, activate your 95 dB PASS strobe, and summon RIT.",
-    "src": "media/v15_truelife/v15d_06_mayday_lunar_pass_strobe_rit.jpg"
-  },
-  {
-    "id": "v15d_01_hero_engine9_blowhardppv_studiohud",
-    "kind": "still",
-    "chapter": "scba_survival",
-    "chapterLabel": "Survival & SCBA",
-    "accent": "#e12d39",
-    "title": "BlowHard BH-20 PPV Fan & Smoke Clearing",
-    "desc": "Stage the battery-powered positive-pressure fan at the front doorway to clear interior smoke.",
-    "src": "media/v15_truelife/v15d_01_hero_engine9_blowhardppv_studiohud.jpg"
-  },
-  {
-    "id": "v15d_07_beamng_realportlandcars_airbags_lifepak35",
-    "kind": "still",
-    "chapter": "scba_survival",
-    "chapterLabel": "Survival & SCBA",
-    "accent": "#e12d39",
-    "title": "Stryker LIFEPAK 35 Cardiac Monitor & EMS Care",
-    "desc": "Hands-on emergency medical gear and patient transport alongside AMR crews.",
-    "src": "media/v15_truelife/v15d_07_beamng_realportlandcars_airbags_lifepak35.jpg"
-  },
-  {
-    "id": "anim_04_portland_code3_night_rain",
-    "kind": "motion",
-    "chapter": "portland_fleet",
-    "chapterLabel": "SE Portland & Fleet",
-    "accent": "#2ee58d",
-    "title": "Southeast Portland Corridor & Neighborhood Landmarks",
-    "desc": "Sweep past real SE Portland storefronts, Hawthorne Fred Meyer, Coe Circle, Laurelhurst gates, and PNW greenery.",
-    "src": "media/v15_truelife/anim_04_portland_code3_night_rain.gif",
-    "gif": "media/v15_truelife/anim_04_portland_code3_night_rain.gif"
-  },
-  {
-    "id": "v15d_12_hawthorne_fredmeyer_hero_parkinglot",
-    "kind": "still",
-    "chapter": "portland_fleet",
-    "chapterLabel": "SE Portland & Fleet",
-    "accent": "#2ee58d",
-    "title": "Hawthorne Fred Meyer — Surface Lot & West Roof Deck",
-    "desc": "3805 SE Hawthorne flagship with its full north parking lot, covered west roof deck, and neighborhood traffic.",
-    "src": "media/v15_truelife/v15d_12_hawthorne_fredmeyer_hero_parkinglot.jpg"
-  },
-  {
-    "id": "v15d_13_coecircle_joanofarc_monument",
-    "kind": "still",
-    "chapter": "portland_fleet",
-    "chapterLabel": "SE Portland & Fleet",
-    "accent": "#2ee58d",
-    "title": "Coe Circle — Joan of Arc Equestrian Monument",
-    "desc": "Portland's gilded bronze Joan of Arc statue centering the historic NE Chavez & Glisan roundabout.",
-    "src": "media/v15_truelife/v15d_13_coecircle_joanofarc_monument.jpg"
-  },
-  {
-    "id": "v15d_15_laurelhurst_1910_sandstonegates",
-    "kind": "still",
-    "chapter": "portland_fleet",
-    "chapterLabel": "SE Portland & Fleet",
-    "accent": "#2ee58d",
-    "title": "Laurelhurst 1910 Sandstone Gates & Neighborhood Parking",
-    "desc": "Historic sandstone entry arches at NE Chavez & Stark beside hundreds of real Portland parking lots.",
-    "src": "media/v15_truelife/v15d_15_laurelhurst_1910_sandstonegates.jpg"
-  },
-  {
-    "id": "v15d_21_farcry_pnw_foliage_microlandscaping",
-    "kind": "still",
-    "chapter": "portland_fleet",
-    "chapterLabel": "SE Portland & Fleet",
-    "accent": "#2ee58d",
-    "title": "Lush Pacific Northwest Greenery & Micro-Landscaped Yards",
-    "desc": "Over 23,000 sword ferns, salal, hydrangeas, and rhododendrons lining 478 residential SE Portland yards.",
-    "src": "media/v15_truelife/v15d_21_farcry_pnw_foliage_microlandscaping.jpg"
-  },
-  {
-    "id": "v15d_22_chavez_realstorefronts_utilitygrid_cars",
-    "kind": "still",
-    "chapter": "portland_fleet",
-    "chapterLabel": "SE Portland & Fleet",
-    "accent": "#2ee58d",
-    "title": "SE Cesar Chavez Blvd Storefronts & Depth-Lit Windows",
-    "desc": "Real named neighborhood businesses with furnished parallax interiors, utility lines, and curbside bins.",
-    "src": "media/v15_truelife/v15d_22_chavez_realstorefronts_utilitygrid_cars.jpg"
-  },
-  {
-    "id": "v15d_18_trimet_walkin_bus_exterior_boarding",
-    "kind": "still",
-    "chapter": "portland_fleet",
-    "chapterLabel": "SE Portland & Fleet",
-    "accent": "#2ee58d",
-    "title": "Walk-In TriMet Gillig Low-Floor Bus",
-    "desc": "Portland TriMet bus with glowing LED route sign and open front and rear boarding doors.",
-    "src": "media/v15_truelife/v15d_18_trimet_walkin_bus_exterior_boarding.jpg"
-  },
-  {
-    "id": "v15d_09_walkin_trimet_gillig_bus_interior",
-    "kind": "still",
-    "chapter": "portland_fleet",
-    "chapterLabel": "SE Portland & Fleet",
-    "accent": "#2ee58d",
-    "title": "Walk-In TriMet Bus Cabin — Full Walkable Aisle",
-    "desc": "Step aboard to check riders along the walkable aisle, priority seating, yellow grab rails, and driver seat.",
-    "src": "media/v15_truelife/v15d_09_walkin_trimet_gillig_bus_interior.jpg"
-  },
-  {
-    "id": "v15_00_bootsplash",
-    "kind": "still",
-    "chapter": "portland_fleet",
-    "chapterLabel": "SE Portland & Fleet",
-    "accent": "#2ee58d",
-    "title": "Station 9 Pre-Flight Launch & Clean Studio HUD",
-    "desc": "Fast startup directly into Station 9 with a crisp top-right radar minimap and uncluttered screen.",
-    "src": "media/v15_truelife/v15_00_bootsplash.jpg"
-  },
-  {
-    "id": "anim_03_beamng_crash_and_airbags",
-    "kind": "motion",
-    "chapter": "apparatus_destruction",
-    "chapterLabel": "Destruction & Apparatus",
-    "accent": "#38d9f5",
-    "title": "Solid-Mass Engine 9, Multi-Part Crashes & Destruction",
-    "desc": "Articulating aluminum roll-up doors, rotating wheels, multi-hit car crashes, falling trees, and 12 m hydrant geysers.",
-    "src": "media/v15_truelife/anim_03_beamng_crash_and_airbags.gif",
-    "gif": "media/v15_truelife/anim_03_beamng_crash_and_airbags.gif"
-  },
-  {
-    "id": "v15d_17_engine9_articulatingslats_alcoawheels",
-    "kind": "still",
-    "chapter": "apparatus_destruction",
-    "chapterLabel": "Destruction & Apparatus",
-    "accent": "#38d9f5",
-    "title": "Solid-Mass Engine 9 — Articulating Roll-Up Doors",
-    "desc": "Sixteen-slat aluminum compartment doors sliding cleanly into overhead tracks with rotating forged Alcoa wheels.",
-    "src": "media/v15_truelife/v15d_17_engine9_articulatingslats_alcoawheels.jpg"
-  },
-  {
-    "id": "v15d_16_wallskeleton_studs_batt_pipes_romex",
-    "kind": "still",
-    "chapter": "apparatus_destruction",
-    "chapterLabel": "Destruction & Apparatus",
-    "accent": "#38d9f5",
-    "title": "16\"-OC Structural Wall Skeletons",
-    "desc": "Breaching walls reveals Douglas fir studs, pink fiberglass insulation, copper water pipes, and yellow wiring.",
-    "src": "media/v15_truelife/v15d_16_wallskeleton_studs_batt_pipes_romex.jpg"
-  },
-  {
-    "id": "v15d_10_wholefallingtree_and_12m_hydrantgeyser",
-    "kind": "still",
-    "chapter": "apparatus_destruction",
-    "chapterLabel": "Destruction & Apparatus",
-    "accent": "#38d9f5",
-    "title": "Falling Roadside Trees & 12 m Sheared Hydrant Geyser",
-    "desc": "Sheared hydrants erupt 12 meters skyward while struck roadside trees topple dynamically across lanes.",
-    "src": "media/v15_truelife/v15d_10_wholefallingtree_and_12m_hydrantgeyser.jpg"
-  },
-  {
-    "id": "v15d_19_skeleton3d_citizens_and_joltragdoll",
-    "kind": "still",
-    "chapter": "apparatus_destruction",
-    "chapterLabel": "Destruction & Apparatus",
-    "accent": "#38d9f5",
-    "title": "Articulated Portland Citizens & Realistic Ragdolls",
-    "desc": "Animated neighborhood pedestrians with realistic full-body physics for emergency rescue and MVC scenes.",
-    "src": "media/v15_truelife/v15d_19_skeleton3d_citizens_and_joltragdoll.jpg"
-  },
-  {
-    "id": "v15d_20_pfr_safetyaccountability_investigationdebrief",
-    "kind": "still",
-    "chapter": "apparatus_destruction",
-    "chapterLabel": "Destruction & Apparatus",
-    "accent": "#38d9f5",
-    "title": "PF&R Safety Officer Accountability Debrief",
-    "desc": "Apparatus crashes, building strikes, or civilian hazards trigger a formal Safety Officer review and shift debrief.",
-    "src": "media/v15_truelife/v15d_20_pfr_safetyaccountability_investigationdebrief.jpg"
-  }
-];
-      const MOTION_LIGHTBOX_MAP = [
-  0,
-  8,
-  13,
-  22
-];
+    (() => {
+      const $ = (id) => document.getElementById(id);
+      const still = matchMedia("(prefers-reduced-motion: reduce)").matches;
+      const failed = (v) => Boolean(v.error) || v.networkState === HTMLMediaElement.NETWORK_NO_SOURCE;
 
-      const galleryEl = document.getElementById("galleryGrid");
-      let activeChapter = "all";
-      let filtered = GALLERY.slice();
+      // Lead reel: controls appear only once the clip is known to be playable.
+      const reel = $("reel");
+      const showControls = () => { $("reelControls").hidden = failed(reel); };
+      const syncLabels = () => {
+        $("reelPlay").textContent = reel.paused ? "Play" : "Pause";
+        $("reelSound").textContent = reel.muted ? "Unmute" : "Mute";
+      };
+      if (still) { reel.autoplay = false; reel.pause(); }
+      if (reel.readyState >= 1) showControls();
+      reel.addEventListener("loadedmetadata", showControls);
+      reel.addEventListener("error", showControls);
+      ["play", "pause", "volumechange"].forEach((e) => reel.addEventListener(e, syncLabels));
+      syncLabels();
+      $("reelPlay").onclick = () => (reel.paused ? reel.play().catch(() => {}) : reel.pause());
+      $("reelSound").onclick = () => { reel.muted = !reel.muted; };
+      $("reelFull").onclick = () => {
+        if (reel.requestFullscreen) reel.requestFullscreen().catch(() => {});
+        else if (reel.webkitEnterFullscreen) reel.webkitEnterFullscreen();
+      };
 
-      function escHtml(s) {
-        return String(s == null ? "" : s)
-          .replace(/&/g, "&amp;")
-          .replace(/</g, "&lt;")
-          .replace(/>/g, "&gt;")
-          .replace(/"/g, "&quot;");
+      // Secondary clips play only while they are on screen.
+      const clips = document.querySelectorAll(".clips video");
+      if (!still && "IntersectionObserver" in window) {
+        const io = new IntersectionObserver((entries) => entries.forEach(({ target, isIntersecting }) => {
+          if (isIntersecting) target.play().catch(() => {});
+          else target.pause();
+        }), { threshold: 0.4 });
+        clips.forEach((v) => io.observe(v));
       }
-
-      function renderGallery() {
-        galleryEl.innerHTML = "";
-        filtered = activeChapter === "all"
-          ? GALLERY.slice()
-          : GALLERY.filter((g) => g.chapter === activeChapter);
-
-        filtered.forEach((item) => {
-          const card = document.createElement("button");
-          card.type = "button";
-          card.className = "shot-card";
-          card.setAttribute("aria-label", "Inspect " + item.title);
-
-          let mediaHtml = "";
-          if (item.mp4) {
-            const pAttr = item.poster ? ` poster="${escHtml(item.poster)}"` : "";
-            mediaHtml = `<video autoplay loop muted playsinline preload="metadata"${pAttr}><source src="${escHtml(item.mp4)}" type="video/mp4" /></video>`;
-          } else {
-            mediaHtml = `<img src="${escHtml(item.src)}" alt="${escHtml(item.title)}" loading="lazy" decoding="async" />`;
-          }
-
-          card.innerHTML = `
-            <div class="shot-thumb">
-              ${mediaHtml}
-              <span class="shot-num" style="border-color:${escHtml(item.accent)};">${escHtml(item.chapterLabel)}</span>
-            </div>
-            <div class="shot-meta">
-              <div class="shot-title">${escHtml(item.title)}</div>
-              <div class="shot-desc">${escHtml(item.desc)}</div>
-            </div>
-          `;
-          card.addEventListener("click", () => openLightbox(GALLERY.indexOf(item)));
-          galleryEl.appendChild(card);
-        });
-      }
-      renderGallery();
-
-      document.querySelectorAll(".filter-pill").forEach((btn) => {
-        btn.addEventListener("click", () => {
-          activeChapter = btn.getAttribute("data-chapter") || "all";
-          document.querySelectorAll(".filter-pill").forEach((b) => {
-            const on = b === btn;
-            b.classList.toggle("active", on);
-            b.setAttribute("aria-pressed", on ? "true" : "false");
-          });
-          renderGallery();
-        });
-      });
 
       // Lightbox
-      const lbModal = document.getElementById("lightboxModal");
-      const lbImg = document.getElementById("lbImg");
-      const lbVideo = document.getElementById("lbVideo");
-      const lbTitle = document.getElementById("lbTitle");
-      const lbDesc = document.getElementById("lbDesc");
-      const lbCounter = document.getElementById("lbCounter");
-      let currentIdx = 0;
-      let touchStartX = null;
-
-      function showShot(idx) {
-        if (!GALLERY.length) return;
-        currentIdx = (idx + GALLERY.length) % GALLERY.length;
-        const s = GALLERY[currentIdx];
-        if (s.mp4) {
-          lbImg.hidden = true;
-          lbImg.src = "";
-          lbVideo.hidden = false;
-          if (s.poster) lbVideo.poster = s.poster;
-          else lbVideo.removeAttribute("poster");
-          lbVideo.src = s.mp4;
-          lbVideo.play().catch(() => {});
+      const box = $("lightbox");
+      const stage = box.querySelector(".stage");
+      let group = [];
+      let index = 0;
+      const show = (i) => {
+        index = (i + group.length) % group.length;
+        const item = group[index];
+        const clip = item.querySelector("video");
+        const caption = item.parentNode.querySelector("figcaption");
+        const media = document.createElement(clip && !failed(clip) ? "video" : "img");
+        if (media.tagName === "VIDEO") {
+          Object.assign(media, { controls: true, autoplay: true, loop: true, playsInline: true, src: clip.src, poster: clip.poster });
+          media.onerror = () => { const img = new Image(); img.src = item.dataset.still; media.replaceWith(img); };
         } else {
-          lbVideo.pause();
-          lbVideo.hidden = true;
-          lbVideo.removeAttribute("src");
-          lbImg.hidden = false;
-          lbImg.src = s.src;
-          lbImg.alt = s.title;
+          media.src = clip ? item.dataset.still : item.querySelector("img").src;
+          media.alt = clip ? "" : item.querySelector("img").alt;
         }
-        lbTitle.textContent = s.title;
-        lbDesc.textContent = s.desc;
-        lbCounter.textContent = `${currentIdx + 1} / ${GALLERY.length}`;
-      }
-
-      function openLightbox(idx) {
-        showShot(idx);
-        lbModal.classList.add("open");
-        document.body.style.overflow = "hidden";
-      }
-
-      function closeLightbox() {
-        lbModal.classList.remove("open");
-        lbVideo.pause();
-        document.body.style.overflow = "";
-      }
-
-      document.querySelectorAll(".reel-card .reel-stage").forEach((stage) => {
-        const card = stage.closest(".reel-card");
-        const mIdx = Number(card ? card.getAttribute("data-motion-idx") : 0);
-        const openFn = () => openLightbox(MOTION_LIGHTBOX_MAP[mIdx] || 0);
-        stage.addEventListener("click", openFn);
-        stage.addEventListener("keydown", (e) => {
-          if (e.key === "Enter" || e.key === " ") { e.preventDefault(); openFn(); }
-        });
+        stage.replaceChildren(media);
+        box.querySelector("p").textContent = (caption.querySelector("strong") || caption).textContent;
+        box.querySelector(".bar span").textContent = `${index + 1} / ${group.length}`;
+      };
+      document.querySelectorAll("[data-group]").forEach((item) => item.addEventListener("click", () => {
+        group = [...document.querySelectorAll(`[data-group="${item.dataset.group}"]`)];
+        show(group.indexOf(item));
+        box.showModal();
+      }));
+      box.addEventListener("click", (e) => {
+        const step = e.target.closest("[data-step]");
+        if (step) show(index + Number(step.dataset.step));
+        else if (e.target === stage || e.target.closest("[data-close]")) box.close();
       });
-
-      document.getElementById("lbClose").addEventListener("click", closeLightbox);
-      document.getElementById("lbPrev").addEventListener("click", () => showShot(currentIdx - 1));
-      document.getElementById("lbNext").addEventListener("click", () => showShot(currentIdx + 1));
-      lbModal.addEventListener("click", (e) => { if (e.target === lbModal) closeLightbox(); });
-      lbModal.addEventListener("touchstart", (e) => {
-        if (e.touches.length === 1) touchStartX = e.touches[0].clientX;
-      }, { passive: true });
-      lbModal.addEventListener("touchend", (e) => {
-        if (touchStartX === null || e.changedTouches.length !== 1) return;
-        const dx = e.changedTouches[0].clientX - touchStartX;
-        touchStartX = null;
-        if (Math.abs(dx) > 45) showShot(currentIdx + (dx < 0 ? 1 : -1));
-      }, { passive: true });
-
-      // Controls tabs
-      document.querySelectorAll("[data-mobile-tab]").forEach((btn) => {
-        btn.addEventListener("click", () => {
-          const target = btn.getAttribute("data-mobile-tab");
-          document.querySelectorAll("[data-mobile-tab]").forEach((b) => {
-            const on = b === btn;
-            b.classList.toggle("active", on);
-            b.setAttribute("aria-selected", on ? "true" : "false");
-          });
-          document.getElementById("mobileTabGamepad").hidden = target !== "gamepad";
-          document.getElementById("mobileTabOnfoot").hidden = target !== "onfoot";
-          document.getElementById("mobileTabDriving").hidden = target !== "driving";
-        });
+      box.addEventListener("keydown", (e) => {
+        if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+        e.preventDefault();
+        show(index + (e.key === "ArrowRight" ? 1 : -1));
       });
+      box.addEventListener("close", () => stage.replaceChildren());
 
-      // Service Worker & PWA Install Hint
+      // macOS download: point the button straight at the release asset when one exists.
+      const REPO = "https://api.github.com/repos/PlebeiusGaragicus/JoinPortlandFire/releases/latest";
+      const KEY = "station9-release";
+      const applyRelease = ({ none, url, tag, size }) => {
+        if (none) { $("macMeta").textContent = "No macOS build published yet"; return; }
+        $("macDownloadBtn").href = url;
+        $("macMeta").textContent = `${tag} · macOS Apple Silicon · ${Math.max(1, Math.round(size / 1e6))} MB`;
+      };
+      const readRelease = async () => {
+        const res = await fetch(REPO, { headers: { Accept: "application/vnd.github+json" } });
+        if (res.status === 404) return { none: true };
+        if (!res.ok) throw new Error(`GitHub API ${res.status}`);
+        const { tag_name, assets = [] } = await res.json();
+        const mac = assets.find((a) => /\.dmg$/i.test(a.name))
+          || assets.find((a) => /\.zip$/i.test(a.name) && !/windows|win32|win64|linux|android|ios|web/i.test(a.name));
+        return mac ? { url: mac.browser_download_url, tag: tag_name, size: mac.size } : { none: true };
+      };
+      (async () => {
+        try {
+          const saved = JSON.parse(sessionStorage.getItem(KEY) || "null");
+          if (saved && Date.now() - saved.at < 6e5) return applyRelease(saved);
+          const release = await readRelease();
+          applyRelease(release);
+          sessionStorage.setItem(KEY, JSON.stringify({ ...release, at: Date.now() }));
+        } catch { /* Offline or rate-limited: the button still opens the latest release page. */ }
+      })();
+
       if ("serviceWorker" in navigator && location.protocol.startsWith("http")) {
-        window.addEventListener("load", () => {
-          navigator.serviceWorker.register("./sw.js").catch(() => {});
-        });
+        addEventListener("load", () => navigator.serviceWorker.register("./sw.js").catch(() => {}));
       }
-      const pwaHint = document.getElementById("pwaInstallHint");
-      const pwaInstallBtn = document.getElementById("pwaInstallBtn");
-      const isIOS = /iPhone|iPad|iPod/i.test(navigator.userAgent);
-      const isMobile = /Mobi|Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
-      const isStandalone = window.matchMedia("(display-mode: standalone)").matches || window.navigator.standalone === true;
-      let deferredPrompt = null;
-      if (isIOS && !isStandalone && pwaHint) pwaHint.classList.add("visible");
-      window.addEventListener("beforeinstallprompt", (e) => {
-        e.preventDefault();
-        deferredPrompt = e;
-        if (pwaHint && pwaInstallBtn) {
-          pwaInstallBtn.hidden = false;
-          pwaHint.classList.add("visible");
-        }
-      });
-      if (pwaInstallBtn) {
-        pwaInstallBtn.addEventListener("click", async () => {
-          if (!deferredPrompt) return;
-          deferredPrompt.prompt();
-          try { await deferredPrompt.userChoice; } catch (_e) {}
-          deferredPrompt = null;
-          pwaHint.classList.remove("visible");
-        });
-      }
-
-      // Browser Play Portal Probe & Modal Launch on Desktop
-      const playBtn = document.getElementById("playBrowserBtn");
-      const playLabel = document.getElementById("playBrowserLabel");
-      const statusBadge = document.getElementById("demoStatusBadge");
-      const statusText = document.getElementById("demoStatusText");
-      const playerModal = document.getElementById("playerModal");
-      const playerIframe = document.getElementById("playerIframe");
-      const playerFrameWrap = document.getElementById("playerFrameWrap");
-      let playLive = false;
-
-      async function probePlay() {
-        try {
-          const r = await fetch("play/index.html", { method: "HEAD", cache: "no-store" });
-          playLive = r.ok;
-        } catch (_e) {
-          playLive = false;
-        }
-        if (playLive) {
-          statusBadge.classList.add("live");
-          playLabel.textContent = "Play in Your Browser • Live";
-          statusText.textContent = "Ready in your browser — auto-adapts for Desktop, iPad, iPhone & Fire TV.";
-        } else {
-          statusText.textContent = "Open play/ directly to launch the adaptive browser version.";
-        }
-      }
-      probePlay();
-
-      playBtn.addEventListener("click", (e) => {
-        if (isMobile || !playLive) return;
-        e.preventDefault();
-        playerIframe.src = "play/index.html";
-        playerModal.classList.add("open");
-        document.body.style.overflow = "hidden";
-      });
-
-      function closePlayer() {
-        playerModal.classList.remove("open");
-        playerIframe.src = "about:blank";
-        document.body.style.overflow = "";
-        if (document.fullscreenElement && document.exitFullscreen) {
-          document.exitFullscreen().catch(() => {});
-        }
-      }
-      document.getElementById("playerFsBtn").addEventListener("click", async () => {
-        try {
-          if (playerFrameWrap.requestFullscreen) await playerFrameWrap.requestFullscreen();
-          else if (playerFrameWrap.webkitRequestFullscreen) playerFrameWrap.webkitRequestFullscreen();
-        } catch (_e) {}
-      });
-      document.getElementById("playerCloseBtn").addEventListener("click", closePlayer);
-      playerModal.addEventListener("click", (e) => { if (e.target === playerModal) closePlayer(); });
-
-      document.addEventListener("keydown", (e) => {
-        if (lbModal.classList.contains("open")) {
-          if (e.key === "Escape") closeLightbox();
-          else if (e.key === "ArrowLeft") showShot(currentIdx - 1);
-          else if (e.key === "ArrowRight") showShot(currentIdx + 1);
-        } else if (playerModal.classList.contains("open") && e.key === "Escape") {
-          closePlayer();
-        }
-      });
     })();
   </script>
 </body>

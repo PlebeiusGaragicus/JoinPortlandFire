@@ -7,7 +7,8 @@ Blender --background --python scripts/build_v16_hero_powells_block.py -- --rende
 python3 scripts/build_v16_hero_powells_block.py --dry-run        (numpy only: geometry, atlas and budget checks, writes nothing)
 
 Writes godot_sim/assets_v4/v16_hero_powells_block.glb, authored 1:1 in Godot world metres (x east, y up, z south), so it
-mounts at Vector3.ZERO. Collider boxes travel in the GLB as empties under PowellsBlock_Markers.
+mounts at Vector3.ZERO. Colliders travel in the GLB as empties under PowellsBlock_Markers: BOX_* walls with every entry
+alcove open to its door, FLOOR_* alcoves, sidewalk aprons and stoops, RAMP_* the sloped threshold aprons, PROP_* furniture.
 
 Sources (measured, not invented):
   data/buildings.geojson              the five footprints; every wall stands on them
@@ -1110,24 +1111,27 @@ def gooseneck(w, u, v):
 MARK = []
 
 
-def mark(name, c, size, yaw=0.0):
-    MARK.append((name, tuple(map(float, c)), yaw, tuple(map(float, size))))
+def mark(name, c, size, yaw=0.0, R=None):
+    MARK.append((name, tuple(map(float, c)), rot_y(yaw) if R is None else np.array(R, float), tuple(map(float, size))))
 
 
 def solid(x0, x1, y0, y1, z0, z1, kind="BOX"):
     if x1 - x0 > .02 and y1 - y0 > .02 and z1 - z0 > .02: mark(f"{kind}_{len(MARK):03d}", ((x0 + x1) / 2, (y0 + y1) / 2, (z0 + z1) / 2), (x1 - x0, y1 - y0, z1 - z0))
 
 
-def shell_colliders(key, head, plan, rects, depth=1.6):
-    """Solid building with its real entry recesses. plan: [(u0, u1, setback)] along the front; rects: footprint [(x0, x1, z0, z1)]."""
+def shell_colliders(key, head, plan, rects, depth=1.6, side=None):
+    """Solid building with its real entry recesses. plan: [(u0, u1, setback)] along the front; rects: footprint [(x0, x1, z0, z1)].
+    side: (z0, z1, x_door, v_top) leaves a west-side door reveal open in the first rect."""
     b = BLD[key]; (xw, zw), (xe, ze) = b["poly"][:2]; zf = min(zw, ze); lo, F = b["F"] - 1.2, b["F"]
-    for i, (x0, x1, z0, z1) in enumerate(rects): solid(x0, x1, lo, b["deck"], z0, zf - depth if i == 0 else z1)
+    for i, (x0, x1, z0, z1) in enumerate(rects):
+        z1 = zf - depth if i == 0 else z1
+        if i == 0 and side:
+            s0, s1, xd, vt = side; solid(x0, xd, lo, b["deck"], z0, s0); solid(x0, xd, lo, b["deck"], s1, z1); solid(x0, xd, vt, b["deck"], s0, s1); x0 = xd
+        solid(x0, x1, lo, b["deck"], z0, z1)
     for u0, u1, s in plan: solid(xw + u0, xw + u1, lo, head, zf - depth, zf - s)
     solid(xw, xe, head, b["deck"], zf - depth, zf)
     x0, x1, z0 = min(r[0] for r in rects), max(r[1] for r in rects), min(r[2] for r in rects); t = .25
     for a in ((x0, x1, zf - t, zf), (x0, x1, z0, z0 + t), (x0, x0 + t, z0, zf), (x1 - t, x1, z0, zf)): solid(a[0], a[1], b["deck"], b["top"], a[2], a[3])
-    for (p0, p1, s), nxt in zip(plan, plan[1:]):      # threshold slab in each recess
-        if nxt[0] - p1 > .3: solid(xw + p1, xw + nxt[0], F - .3, F, zf - depth, zf, "FLOOR")
 
 
 # ------------------------------------------------------------------------------------------------ 3709-3715: two storeys, 1911
@@ -1176,7 +1180,7 @@ def build_3709():
     platform(w, 16.8, 20.55, F, F + .55); platform(w, 23.2, 25.6, F, F + .55); mannequin(w.p(24.3, F + .55, -.85), .1, dress="i_red"); cyl(I, w.p(25.1, F + .55, -.8), w.p(25.1, F + .90, -.8), .20, .20, 10, WHITE, "i_rust"); cyl(I, w.p(23.7, F + .55, -.7), w.p(23.7, F + .88, -.7), .07, .11, 8, WHITE, "i_green")
     for u in (17.3, 18.5, 19.8): cyl(I, w.p(u, F + .55, -.78), w.p(u, F + .95, -.78), .10, .05, 8, WHITE, ("i_rust", "i_green", "i_cream")[int(u) % 3]); stack(w.p(u + .5, F + .55, -.75), w.R(), 3)
     for u in (18.0, 20.0, 24.0, 26.0): pendant(w.p(u, F + 2.55, -1.8), H, .13)
-    shell_colliders("3709", H, [(0, .75, 0), (.75, 9.0, .35), (10.2, 12.35, .35), (12.35, 13.25, 0), (13.25, 15.5, .45), (15.5, 16.75, 0), (16.75, 20.6, .35), (20.6, 22.15, .75), (22.15, 23.15, 0), (23.15, 25.65, .35), (25.65, 27.15, .60), (27.15, L, 0)], [(-270.30, -241.86, -193.05, -168.7)])
+    shell_colliders("3709", H, [(0, .75, 0), (.75, 9.0, .35), (10.2, 12.35, .35), (12.35, 13.25, 0), (13.25, 15.5, .45), (15.5, 16.75, 0), (16.75, 20.6, .35), (20.6, 22.15, .75), (22.15, 23.15, 0), (23.15, 25.65, .35), (25.65, 27.15, .60), (27.15, L, 0)], [(-270.30, -241.86, -193.05, -168.7)], side=(side.p(1.0, 0)[2], side.p(2.1, 0)[2], side.p(1.55, 0, -.16)[0], F + 2.5))
 
 
 # ------------------------------------------------------------------------------------------------ 3723: Powell's Books on Hawthorne
@@ -1395,7 +1399,7 @@ def build_shells():
     box(PL, (-268.0, D["3709"] + .25, -190.3), (1.1, .5, 1.3), MEMBRANE); box(A, (-268.0, D["3709"] + .54, -190.3), (1.2, .08, 1.4), GALV, None, "", "metal"); box(BR, (-245.2, D["3709"] + 1.0, -190.8), (.95, 2.0, .7), WHITE); box(PL, (-245.2, D["3709"] + 2.05, -190.8), (1.1, .12, .85), CONCRETE, None, "")
     # rears: loading doors and service doors on the lanes behind
     for key, i, roll, man in (("3723", 2, None, 7.9), ("3729", 2, None, 2.6), ("3739", 4, 3.6, 8.6), ("3747", 4, 4.2, 9.6)):
-        p = BLD[key]["poly"]; w = Wall(p[i], p[i + 1]); q = w.p(w.L / 2, 0); y = dem(q[0], q[2]) + .10
+        w, y = rear_sill(key, i)
         if roll: roll_door(w, roll, y)
         rear_door(w, man, y); w.b(A, man + .9, man + 1.35, y + .8, y + 1.45, 0, .18, GALV, "metal", top=True, bottom=True); cyl(A, w.p(man + 1.1, y + 1.45, .07), w.p(man + 1.1, BLD[key]["top"] - .1, .07), .03, .03, 5, GALV, cap=False)
 
@@ -1445,10 +1449,131 @@ def build_sidewalk():
     q = w.p(2.3, g + .23, .40); mark(f"PROP_{len(MARK):03d}", q, (2.5, .47, .46))
 
 
+# ------------------------------------------------------------------------------------------------ walk-in entries
+# The shop floors are flush with the highest point of the walk in front of each parcel, so along the sloping DEM every sill
+# stands 0.03-0.09 m proud of it. Each bay gets a terrazzo sill riser, each doorway a sloped terrazzo apron (<= 1:8) down to
+# the walk, each rear or side door a concrete landing with a bevelled foot. Every one has its exact FLOOR_* and RAMP_* marker.
+TERRAZZO, MAX_RISE = srgb(196, 186, 168), .175
+ENTRIES, UP = [], V(0, 1, 0)
+# parcel: storefront bays (u0, u1) and doors (u0, u1, d of the leaf, mouth u0, mouth u1), in the frame of the front wall
+M23, M39 = (Wall(*BLD[k]["poly"][:2]).L / 2 for k in ("3723", "3739"))
+FRONTS = {
+    "3709": ([(.75, 6.20), (7.05, 12.35), (13.25, 15.50), (16.75, 22.15), (23.15, 27.15)],
+             [(9.20, 10.20, -1.20, 9.00, 10.40, "3709 west shop"), (13.25, 15.50, -.45, 13.25, 15.50, "3709 upstairs lobby"),
+              (20.70, 21.85, -.75, 20.60, 22.15, "3713 Curios"), (25.73, 26.85, -.60, 25.65, 27.15, "3715")]),
+    "3723": ([(.52, 2 * M23 - .52)], [(M23 - 1.30, M23 + 1.30, -1.50, M23 - 1.62, M23 + 1.62, "3723 Powell's Books")]),
+    "3729": ([(.30, Wall(*BLD["3729"]["poly"][:2]).L - .30)], [(3.85, 4.95, -1.15, 3.55, 4.97, "3729 coffee"), (5.65, 6.70, -1.15, 5.63, 7.50, "3731 The Meadow")]),
+    "3739": ([(.35, 2 * M39 - .35)], [(M39 - 1.55, M39 - .42, -1.25, M39 - 1.75, M39, "3739 2nd STREET west"), (M39 + .42, M39 + 1.55, -1.25, M39, M39 + 1.75, "3739 2nd STREET east")]),
+    "3747": ([(7.35, 9.75), (9.95, Wall(*BLD["3747"]["poly"][:2]).L - .35)], [(8.53, 9.57, -.22, 7.35, 9.75, "3747 Pallet")]),
+}
+# rear doors: (parcel, wall index, u, width, loading door). build_shells() draws them, build_entries() gives them landings.
+REARS = [("3723", 2, 7.9, 1.05, False), ("3729", 2, 2.6, 1.05, False), ("3739", 4, 3.6, 2.6, True), ("3739", 4, 8.6, 1.05, False), ("3747", 4, 4.2, 2.6, True), ("3747", 4, 9.6, 1.05, False)]
+
+
+def rear_sill(key, i):
+    """Wall and door-sill height shared by the drawn rear doors and their landings."""
+    p = BLD[key]["poly"]; w = Wall(p[i], p[i + 1]); q = w.p(w.L / 2, 0); return w, dem(q[0], q[2]) + .10
+
+
+def wall_floor(w, u0, u1, v0, v1, d0, d1):
+    mark(f"FLOOR_{len(MARK):03d}", w.p((u0 + u1) / 2, (v0 + v1) / 2, (d0 + d1) / 2), (u1 - u0, v1 - v0, d1 - d0), R=w.R())
+
+
+def wall_ramp(w, u0, u1, d0, v0, d1, v1, t=.25):
+    """Sloped collider whose top face runs exactly from (d0, v0) to (d1, v1) across u0..u1."""
+    D = w.n * (d1 - d0) + UP * (v1 - v0); L = float(np.linalg.norm(D)); ex = D / L; ey = UP - ex * ex[1]; ey /= np.linalg.norm(ey)
+    mark(f"RAMP_{len(MARK):03d}", w.p((u0 + u1) / 2, (v0 + v1) / 2, (d0 + d1) / 2) - ey * (t / 2), (L + .02, t, u1 - u0), R=np.c_[ex, ey, np.cross(ex, ey)])
+
+
+def draped_floor(x0, x1, z0, z1, lift, tol=.012, t=.55, n=0):
+    """FLOOR_ slabs tilted with the DEM, tops within tol of dem + lift, undersides 0.3 m below grade."""
+    xm, zm = (x0 + x1) / 2, (z0 + z1) / 2; P = np.array([(x - xm, z - zm, dem(x, z) + lift) for x in np.linspace(x0, x1, 9) for z in np.linspace(z0, z1, 9)]); M = np.c_[P[:, :2], np.ones(len(P))]
+    a, b, c = np.linalg.lstsq(M, P[:, 2], rcond=None)[0]
+    if np.abs(M @ (a, b, c) - P[:, 2]).max() > tol and n < 6:
+        for q in (((x0, xm, z0, z1), (xm, x1, z0, z1)) if x1 - x0 >= z1 - z0 else ((x0, x1, z0, zm), (x0, x1, zm, z1))): draped_floor(*q, lift, tol, t, n + 1)
+        return
+    ey = V(-a, 1, -b); ey /= np.linalg.norm(ey); ex = V(1, a, 0); ex /= np.linalg.norm(ex); ez = np.cross(ex, ey); hx, hz = (x1 - x0) / 2, (z1 - z0) / 2
+    K = [V(i * hx, a * i * hx + b * j * hz, j * hz) for i in (-1, 1) for j in (-1, 1)]
+    mark(f"FLOOR_{len(MARK):03d}", V(xm, c, zm) - ey * (t / 2), (2 * max(abs(k @ ex) for k in K), t, 2 * max(abs(k @ ez) for k in K)), R=np.c_[ex, ey, ez])
+
+
+def slope(w, mat, u0, u1, d0, v0, d1, g0, g1, col, lo):
+    """Sloped slab from (d0, v0) to (d1, g0 at u0 / g1 at u1) with closed cheeks."""
+    quad(mat, [w.p(u0, g0, d1), w.p(u1, g1, d1), w.p(u1, v0, d0), w.p(u0, v0, d0)], col); m = [(0, 0), (.1, 0), (0, .1)]
+    face(mat, [w.p(u0, lo, d0), w.p(u0, g0, d1), w.p(u0, v0, d0)], m, mul(col, .85)); face(mat, [w.p(u1, g1, d1), w.p(u1, lo, d0), w.p(u1, v0, d0)], m, mul(col, .85))
+
+
+def landing(w, u0, u1, v, depth, run, lift, label, col, door):
+    """Level landing at sill height plus a bevelled foot (or, with depth = 0, a plain apron) down to dem + lift."""
+    gs = [dem(*w.xz(u, d)) + lift for u in (u0, u1) for d in (depth, depth + run)]; g = min(gs); rise = v - g; lo = g - lift - .25; assert 0 < rise <= MAX_RISE, (label, rise)
+    g0, g1 = (dem(*w.xz(u, depth + run)) + lift + .004 for u in (u0, u1))
+    if depth: w.b(PL, u0, u1, lo, v, 0, depth, col, top=True)
+    slope(w, PL, u0, u1, depth, v, depth + run, g0, g1, mul(col, .97), lo)
+    wall_floor(w, u0, u1, lo - .05, v, -.10, max(depth, .02)); wall_ramp(w, u0, u1, depth, v, depth + run, (g0 + g1) / 2 - .004)
+    ENTRIES.append(dict(label=label, w=w, door=door, F=v, grade=g, reach=depth + run, how=f"{depth:.2f} m landing + {run:.2f} m foot" if depth else f"{run:.2f} m apron 1:{run / rise:.0f}"))
+
+
+def build_entries():
+    """Terrazzo sills and aprons on Hawthorne, landings at the SE 37th and rear doors, and all walkable colliders."""
+    global OBJ
+    OBJ = "PB_Sidewalk"
+    for key, (bays, doors) in FRONTS.items():
+        b = BLD[key]; w, F = Wall(*b["poly"][:2]), b["F"]
+        for a, c in bays:                             # riser under the open edge of the shop floor, and the alcove floor itself
+            g = min(dem(*w.xz(u)) for u in (a, c)); w.q(PL, a, c, g - .05, F, .004, mul(TERRAZZO, .9)); wall_floor(w, a, c, g - .30, F, -1.62, .004)
+        for u0, u1, d, m0, m1, label in doors:
+            walk = [dem(*w.xz(u, e)) + WALK for u in (m0, m1) for e in (.45, .9)]; g = min(walk); rise = F - g; run = max(.45, rise * 8); assert 0 < rise <= MAX_RISE and run < 1.1, (label, rise)
+            g0, g1 = (dem(*w.xz(u, run)) + WALK + .004 for u in (m0, m1)); slope(w, PL, m0, m1, .004, F, run, g0, g1, TERRAZZO, g - WALK - .05)
+            wall_ramp(w, m0, m1, 0, F, run, (g0 + g1) / 2 - .004); ENTRIES.append(dict(label=label, w=w, door=(u0, u1, d), F=F, grade=g, reach=run, how=f"{run:.2f} m terrazzo apron 1:{run / rise:.0f}"))
+    p = BLD["3709"]["poly"]; side = Wall(p[3], p[0]); landing(side, .85, 2.25, BLD["3709"]["F"], .50, .40, WALK, "3709 side door, SE 37th", CONCRETE, (1.0, 2.1, -.16))
+    wall_floor(side, 1.0, 2.1, dem(*side.xz(1.55)) - .30, BLD["3709"]["F"], -.17, 0); side.q(PL, 1.0, 2.1, BLD["3709"]["F"] - .6, BLD["3709"]["F"], .001, CONCRETE)
+    quad(PL, [side.p(1.0, BLD["3709"]["F"], .0), side.p(2.1, BLD["3709"]["F"], .0), side.p(2.1, BLD["3709"]["F"], -.16), side.p(1.0, BLD["3709"]["F"], -.16)], CONCRETE)
+    for key, i, u, W, roll in REARS:                  # the lanes behind are only 0.75-0.85 m wide at the man doors
+        w, y = rear_sill(key, i); h = W / 2 + (.12 if roll else .15)
+        rise = y - min(dem(*w.xz(q, d)) for q in (u - h, u + h) for d in (0, 1)); landing(w, u - h, u + h, y, 0 if roll else .40, max(.6, rise * 8) if roll else .34, 0, f"{key} rear {'loading' if roll else 'service'} door", CONCRETE, (u - W / 2, u + W / 2, .17 if roll else .06))
+    zf = -168.72
+    for i, b in enumerate(BLD.values()): draped_floor(b["poly"][0][0] - (0 if i else 1.3), b["poly"][1][0], zf - .1, zf + 1.45, WALK)
+    draped_floor(-271.68, -270.30, -193.0, -168.82, WALK)
+
+
+def obb_overlap(ca, Ra, ha, cb, Rb, hb):
+    """Separating-axis test; touching faces do not count."""
+    for ax in [*Ra.T, *Rb.T, *(np.cross(a, b) for a in Ra.T for b in Rb.T)]:
+        n = np.linalg.norm(ax)
+        if n > 1e-6 and abs(ax @ (cb - ca)) / n >= (np.abs(ax @ Ra) @ ha + np.abs(ax @ Rb) @ hb) / n - 2e-3: return False
+    return True
+
+
+def audit_entries():
+    """Every door: its alcove and 0.7 m outside free of BOX_*, and a FLOOR_/RAMP_ top on the drawn surface from the leaf to the walk."""
+    M = [(n, V(*c), R, V(*s) / 2) for n, c, R, s in MARK]; walk = [m for m in M if m[0][:5] in ("FLOOR", "RAMP_")]; print("    entry audit")
+
+    def top(p):
+        best = -1e9
+        for _, c, R, h in walk:
+            y = c[1] + (h[1] - R[0, 1] * (p[0] - c[0]) - R[2, 1] * (p[2] - c[2])) / R[1, 1]; q = R.T @ (V(p[0], y, p[2]) - c)
+            if abs(q[0]) <= h[0] + 2e-3 and abs(q[2]) <= h[2] + 2e-3: best = max(best, y)
+        return best
+    for e in ENTRIES:
+        w, (u0, u1, d), F = e["w"], e["door"], e["F"]; out = max(d, 0) + .70; z = w.p((u0 + u1) / 2, F + 1.0, (d + out) / 2 + .005); h = V((u1 - u0) / 2 - .02, .95, (out - d) / 2 - .01)
+        for n, c, R, s in M: assert not (n.startswith(("BOX_", "PROP_")) and obb_overlap(c, R, s, z, w.R(), h)), f"{n} blocks {e['label']}"
+        last = F
+        for dd in np.linspace(d + .01, e["reach"] - .01, 24):
+            ys = [top(w.p(u, 0, dd)) for u in np.linspace(u0 + .03, u1 - .03, 5)]; assert min(ys) >= e["grade"] - .012 and max(ys) <= F + .002, (e["label"], dd, ys); assert abs(ys[2] - last) < .06, f"lip at {e['label']} d={dd:.2f}"; last = ys[2]
+        g = dem(*w.xz((u0 + u1) / 2, e["reach"])); assert abs(last - e["grade"]) < .03, (e["label"], last, e["grade"])
+        print(f"      {e['label']:28s} sill {F:.3f}  grade {e['grade']:.3f}  dem {g:.3f}  rise {F - e['grade']:+.3f}  {e['how']}")
+
+
+def marker_counts():
+    cnt = {k: sum(m[0].startswith(k + "_") for m in MARK) for k in ("BOX", "FLOOR", "RAMP", "PROP")}
+    assert sum(cnt.values()) == len(MARK) == len({m[0] for m in MARK}) and cnt["FLOOR"] >= 15 and cnt["RAMP"] == len(ENTRIES) == sum(len(d) for _, d in FRONTS.values()) + len(REARS) + 1, cnt
+    return cnt
+
+
 # ------------------------------------------------------------------------------------------------ assembly and checks
 def build_geometry():
     used = build_atlas(); print(f"  atlas: {len(REG)} regions, {used} of {N} rows used")
-    build_3709(); build_3723(); build_3729(); build_3739(); build_3747(); build_shells(); build_sidewalk()
+    build_3709(); build_3723(); build_3729(); build_3739(); build_3747(); build_shells(); build_sidewalk(); build_entries(); audit_entries()
     for (_, m), b in BUCKETS.items():
         assert len(b.v) == len(b.uv) == len(b.c) and len(b.f) == len(b.s), m
 
@@ -1470,7 +1595,7 @@ def check_bounds(box):
         assert x0 - west < lo[0] < x0 + .35 and x1 - .60 < hi[0] < x1 + .35, (name, "x", lo[0], hi[0]); reach = .65 if key == "3739" else 1.2; assert reach - .25 < hi[2] - zs < reach + .25, (name, "street side", hi[2])      # lamps only on 3739, awnings or a ledge elsewhere
         ceil = b["top"] + (2.9 if key == "3747" else .30); assert b["top"] - .01 <= hi[1] <= ceil, (name, "height", hi[1])
     lo, hi = np.min([v[0] for v in box.values()], 0), np.max([v[1] for v in box.values()], 0); want = [v["box"] for v in BLD.values()]
-    assert abs(lo[0] - min(w[0] for w in want)) < 1.4 and abs(hi[0] - max(w[1] for w in want)) < .2 and abs(lo[2] - min(w[2] for w in want)) < .4 and KERB_Z - .6 < hi[2] < KERB_Z, (lo, hi)
+    assert abs(lo[0] - min(w[0] for w in want)) < 1.4 and abs(hi[0] - max(w[1] for w in want)) < .2 and -211.0 < lo[2] < min(w[2] for w in want) + .1 and KERB_Z - .6 < hi[2] < KERB_Z, (lo, hi)
     r = box["PB_Roofs"]; assert abs(r[0][0] - -270.38) < .2 and abs(r[1][0] - -191.98) < .2 and abs(r[0][2] - -209.84) < .4, r
     print(f"    x {lo[0]:.2f}..{hi[0]:.2f}   y {lo[1]:.2f}..{hi[1]:.2f}   z {lo[2]:.2f}..{hi[2]:.2f}")
 
@@ -1530,8 +1655,8 @@ def to_objects(mats):
         ca = me.color_attributes.new("Color", "FLOAT_COLOR", "POINT"); ca.data.foreach_set("color", np.clip(np.array(c, np.float32), 0, 1).ravel()); me.color_attributes.active_color = ca
         me.update(); ob = bpy.data.objects.new(name, me); sc.objects.link(ob)
     root = bpy.data.objects.new("PowellsBlock_Markers", None); sc.objects.link(root)
-    for n, p, yaw, size in MARK:
-        e = bpy.data.objects.new(n, None); sc.objects.link(e); e.parent = root; r = TO_B @ Matrix(rot_y(yaw).tolist()) @ TO_B.transposed()
+    for n, p, R, size in MARK:
+        e = bpy.data.objects.new(n, None); sc.objects.link(e); e.parent = root; r = TO_B @ Matrix(R.tolist()) @ TO_B.transposed()
         e.matrix_world = Matrix.Translation(TO_B @ Vector(p)) @ r.to_4x4() @ Matrix.Diagonal((size[0], size[2], size[1], 1))
 
 
@@ -1572,7 +1697,7 @@ def verify_glb(path):
     print(f"\n  {path.name}: {path.stat().st_size / 1e6:.1f} MB, {tris:,} tris, {len(box)} meshes, {surf} surfaces, {len(j['materials'])} materials")
     assert MIN_TRIS <= tris <= MAX_TRIS, tris
     check_bounds(box)
-    names = [n["name"] for n in j["nodes"]]; root = next(n for n in j["nodes"] if n["name"] == "PowellsBlock_Markers"); assert len(root["children"]) == len(MARK), "markers lost"; print(f"    {check_markers(names)} BOX colliders, {len(MARK)} markers")
+    names = [n["name"] for n in j["nodes"]]; root = next(n for n in j["nodes"] if n["name"] == "PowellsBlock_Markers"); assert len(root["children"]) == len(MARK), "markers lost"; check_markers(names); print("    markers", len(MARK), marker_counts())
     mats = {m["name"]: m for m in j["materials"]}; assert set(mats) == set(MATERIALS), set(mats); assert mats[GLASS]["alphaMode"] == "BLEND" and abs(mats[GLASS]["pbrMetallicRoughness"]["baseColorFactor"][3] - .32) < 1e-6; assert "emissiveTexture" in mats[I] and "emissiveTexture" in mats[E]
     assert len(j["images"]) >= 11, "textures missing"
     for i, im in enumerate(j["images"]):
@@ -1625,7 +1750,9 @@ def dry_run():
     build_geometry(); total = report(); assert MIN_TRIS <= total <= MAX_TRIS, total; box = {}
     for (o, m), b in BUCKETS.items():
         v = np.array(b.v); assert np.isfinite(v).all() and np.isfinite(np.array(b.uv)).all(), (o, m); lo, hi = box.get(o, (np.full(3, 1e9), np.full(3, -1e9))); box[o] = (np.minimum(lo, v.min(0)), np.maximum(hi, v.max(0)))
-    check_bounds(box); print(f"    {check_markers([m[0] for m in MARK])} BOX colliders, {len(MARK)} markers")
+        t = np.array([(f[0], f[i], f[i + 1]) for f in b.f for i in range(1, len(f) - 1)]); area = np.linalg.norm(np.cross(v[t[:, 1]] - v[t[:, 0]], v[t[:, 2]] - v[t[:, 0]]), axis=1) / 2
+        assert area.min() > 1e-7, f"{int((area <= 1e-7).sum())} degenerate triangles in {(o, m)}"
+    check_bounds(box); check_markers([m[0] for m in MARK]); print(f"    0 degenerate, markers {len(MARK)} " + " ".join(f"{k} {v}" for k, v in marker_counts().items()))
     for k, v in {**ATLAS, **dict(zip(("painted", "bare", "brick_n", "brick_orm"), tex_brick())), **dict(zip(("plaster", "plaster_n", "plaster_orm"), tex_plaster()))}.items(): print(f"    {k:12s} {v.shape[1]}x{v.shape[0]}  max {v[..., :3].max() * 255:.0f}  mean {v[..., :3].mean() * 255:.1f}"); assert v.shape[:2] == (N, N) and np.isfinite(v).all() and v[..., :3].max() * 255 >= 100
     print("  dry run passed (no Blender, nothing written)")
 

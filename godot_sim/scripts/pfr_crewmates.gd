@@ -21,6 +21,7 @@ extends Node3D
 ##   - V15: every one of the seven is a FirefighterCharacterAAA (hero_firefighter_pfr.glb), the player's own rig: planted-foot gait,
 ##     breathing, nozzle stance. This script adds what only the crew does: weight shifts, talking hands, radio, pump panel,
 ##     hydrant wrench, patient care and the cab seats. See "Crew poses".
+##   - V17: seven sculpted faces (pfr_crew_heads_v17.glb) and eyes that go to the fire, the eaves, each other and you. See _attention().
 ##   - V13 Incident Command orders: execute_command_order() overrides a crewmate at any time, before arrival
 ##     or mid-scene. An order holds until the next order, a new or cleared call, or Engine 9 driving off.
 
@@ -64,7 +65,8 @@ const HELMET_RED := Color("#d91e18")     # Company Officer (Captain)
 const HELMET_WHITE := Color("#f4f6f8")   # Battalion Chief C4
 
 const UNIFORM_GLB := "res://assets_v4/pfr_station_uniform_kit.glb"     # Same joints as the hero rig
-## Multiplies the sculpted face, so the crew are not seven twins
+const CREW_HEADS_GLB := "res://assets_v4/pfr_crew_heads_v17.glb"       # Head_<role>, each authored around the rig's Head joint
+## Multiplies the hero rig's face, so the crew are not seven twins. Only while CREW_HEADS_GLB is missing: its faces are painted.
 const SKIN_TINTS := {"driver": Color(0.80, 0.70, 0.64), "officer": Color(1.0, 0.98, 0.96), "nozzle": Color(0.94, 0.84, 0.76), "hydrant": Color(0.66, 0.54, 0.47),
 	"chief_c4": Color(1.0, 0.93, 0.90), "amr_lead": Color(0.98, 0.92, 0.86), "amr_partner": Color(0.76, 0.64, 0.56)}
 const NO_REACH := Vector3.INF            # This arm is left to the rig's own swing
@@ -177,6 +179,12 @@ void fragment() {
 	ALPHA = soft * v_alpha * 0.48;
 }
 """
+
+# V17 Attention
+const NOTICE_DIST := 8.0                 # Someone walking up from this near gets a look
+const NOTICE_HOLD := 2.4
+const PEER_DIST := 7.0
+const EYE_HEIGHT := 1.62
 
 # V13-B1 Incident Command orders
 const COMMAND_ORDERS := ["hydrant", "attack_line", "sizeup_search", "amr_triage", "regroup"]
@@ -291,6 +299,8 @@ class CrewMember:
 	var anim_dt: float = 0.0              # Time since the rig was last posed (far crewmates skip ticks)
 	var anim_tick: int = 0
 	var prev_pos: Vector3 = Vector3.INF
+	var player_near: bool = false         # Has already noticed the player who is standing here
+	var notice_t: float = 0.0
 	var still_w: float = 0.0              # 1 once standing at ease
 	var kneel_w: float = 0.0
 	var palm_w: PackedFloat32Array = [0.0, 0.0]
@@ -373,6 +383,8 @@ var _on_scene_deployed: bool = false
 var _cam_pos: Vector3 = Vector3.INF
 var _override_mats: Dictionary = {}      # Helmet, shield & skin materials shared between rigs
 var _medic_meshes: Dictionary = {}       # joint name -> EMS uniform mesh
+var _crew_heads: Node = null             # CREW_HEADS_GLB, kept only while the crew is being built
+var _crew_heads_tried: bool = false
 var _c4_station_xz: Vector2 = STATION_IDLE_SPOTS["chief_c4"][0]
 var _hydrant_cache_pos: Vector3 = Vector3.ZERO
 var _hydrant_cache_valid: bool = false
@@ -438,6 +450,7 @@ func setup(wd: WorldData, e9: Node3D, player_node: Node3D = null) -> void:
 	_build_tactical_fx_pool()
 	_spawn_all_crewmates()
 	_spawn_amr_medics()
+	_release_crew_heads()
 	set_player_role(player_role)
 	_ensure_building_index()                  # At boot, so the first dispatch or order does not hitch
 	print("[PFRCrewmatesController] Spawned %d PF&R crew (%s): 3 Yellow / 1 Red / 1 White C4 + %d AMR Medics | Player role: %s" % [
@@ -951,6 +964,7 @@ func _build_crewmate_node(m: CrewMember) -> void:
 	m.vis_root = vis_root
 
 	_mount_rig(m)
+	_wear_crew_head(m, false)
 	_apply_pfr_uniform_and_helmet(m)
 	if m.role == "hydrant":
 		m.wrench = _build_hydrant_wrench()
@@ -1027,6 +1041,44 @@ func _mount_rig(m: CrewMember) -> void:
 	m.elbow_r = rig.ElbowR
 
 
+## Their own sculpted face on the rig's Head joint. False, with the hero face left as it was, when there is none for this role.
+func _wear_crew_head(m: CrewMember, helmetless: bool) -> bool:
+	if m.rig.using_fallback:
+		return false
+	var heads := _crew_head_template()
+	var src := heads.find_child("Head_" + m.role, true, false) as Node3D if heads != null else null
+	if src == null:
+		return false
+	var head := src.duplicate() as Node3D     # Meshes and materials stay shared, and no other role uses them
+	if m.rig.swap_custom_head(head, helmetless):     # Also drops the joint offset the node was exported with
+		return true
+	head.free()
+	return false
+
+
+func _crew_head_template() -> Node:
+	if _crew_heads_tried:
+		return _crew_heads
+	_crew_heads_tried = true
+	if ResourceLoader.exists(CREW_HEADS_GLB):
+		var ps := load(CREW_HEADS_GLB) as PackedScene
+		if ps != null:
+			_crew_heads = ps.instantiate()
+	elif FileAccess.file_exists(CREW_HEADS_GLB):     # On disk but not imported yet
+		var doc := GLTFDocument.new()
+		var st := GLTFState.new()
+		if doc.append_from_file(CREW_HEADS_GLB, st) == OK:
+			_crew_heads = doc.generate_scene(st)
+	return _crew_heads
+
+
+func _release_crew_heads() -> void:
+	if _crew_heads != null:
+		_crew_heads.free()
+	_crew_heads = null
+	_crew_heads_tried = false
+
+
 func _apply_pfr_uniform_and_helmet(m: CrewMember) -> void:
 	## Cairns helmet in the rank colour (Yellow/Red/White) and front shield ("9" is in the sculpt, "C4" goes over it). The PBI
 	## turnouts, their lime/silver triple trim and the Scott pack come as sculpted.
@@ -1045,7 +1097,7 @@ func _apply_pfr_uniform_and_helmet(m: CrewMember) -> void:
 					sm.roughness = 0.35
 					_override_mats["chief_shield"] = sm
 				mi.set_surface_override_material(s, _override_mats["chief_shield"])
-			elif nm == "FF_Skin":
+			elif nm == "FF_Skin" and not m.rig.has_custom_head():
 				mi.set_surface_override_material(s, _skin_material(m, base))
 
 	if m.role == "chief_c4":
@@ -1097,7 +1149,7 @@ func _dress_medic(m: CrewMember) -> void:
 	if m.rig.using_fallback:
 		return
 	if _medic_meshes.is_empty():
-		_build_medic_meshes()
+		_build_medic_meshes(m.head as MeshInstance3D)
 	for joint: String in _medic_meshes:
 		var node := m.rig.joints[joint] as Node3D
 		if not node is MeshInstance3D:        # Under the turnout coat the waist is a bare joint
@@ -1108,10 +1160,45 @@ func _dress_medic(m: CrewMember) -> void:
 		(node as MeshInstance3D).mesh = _medic_meshes[joint]
 	m.helmet.visible = false
 	m.scba.visible = false
-	var head := m.head as MeshInstance3D
-	head.add_child(_build_ems_cap())
-	head.set_surface_override_material(0, _skin_material(m, head.mesh.surface_get_material(0) as StandardMaterial3D))
+	var cap := _build_ems_cap()
+	m.head.add_child(cap)
+	if _wear_crew_head(m, true):
+		_fit_cap_over_hair(m, cap)
+		return
+	var meshes: Array[MeshInstance3D] = []
+	_collect_meshes(m.head, meshes)
+	for mi in meshes:
+		for s in range(mi.mesh.get_surface_count()):
+			var base := mi.mesh.surface_get_material(s) as StandardMaterial3D
+			if base != null and base.resource_name == "FF_Skin":
+				mi.set_surface_override_material(s, _skin_material(m, base))
 
+
+func _fit_cap_over_hair(m: CrewMember, cap: MeshInstance3D) -> void:
+	## The cap was cut for the bald hero head. Let it out until the sculpted hair above its edge is inside.
+	var need := 1.0
+	var meshes: Array[MeshInstance3D] = []
+	_collect_meshes(m.head, meshes)
+	for mi in meshes:
+		for s in range(mi.mesh.get_surface_count()):
+			var mat := mi.mesh.surface_get_material(s)
+			if mat == null or not mat.resource_name.begins_with("FF_Hair"):
+				continue
+			var xf := mi.transform
+			var up := mi.get_parent()
+			while up != m.head and up is Node3D:
+				xf = (up as Node3D).transform * xf
+				up = up.get_parent()
+			for v: Vector3 in (mi.mesh.surface_get_arrays(s)[Mesh.ARRAY_VERTEX] as PackedVector3Array):
+				var p := xf * v - CAP_CENTER
+				if p.y > 0.0:
+					need = maxf(need, (p / CAP_RADII).length() + 0.02)
+	need = minf(need, 1.20)
+	cap.transform = Transform3D(Basis.from_scale(Vector3.ONE * need), CAP_CENTER * (1.0 - need))
+
+
+const CAP_CENTER := Vector3(0.0, 0.172, -0.006)
+const CAP_RADII := Vector3(0.090, 0.088, 0.112)
 
 func _build_ems_cap() -> MeshInstance3D:
 	var crown := SphereMesh.new()
@@ -1128,7 +1215,7 @@ func _build_ems_cap() -> MeshInstance3D:
 	brim.rings = 1
 	var st := SurfaceTool.new()
 	st.begin(Mesh.PRIMITIVE_TRIANGLES)
-	st.append_from(crown, 0, Transform3D(Basis.from_scale(Vector3(0.090, 0.088, 0.112)), Vector3(0.0, 0.172, -0.006)))
+	st.append_from(crown, 0, Transform3D(Basis.from_scale(CAP_RADII), CAP_CENTER))
 	st.append_from(brim, 0, Transform3D(Basis(Vector3.RIGHT, -0.16) * Basis.from_scale(Vector3(0.074, 0.006, 0.085)), Vector3(0.0, 0.170, -0.100)))
 	var navy := StandardMaterial3D.new()
 	navy.albedo_color = Color(0.035, 0.055, 0.115)
@@ -1140,7 +1227,7 @@ func _build_ems_cap() -> MeshInstance3D:
 	return mi
 
 
-func _build_medic_meshes() -> void:
+func _build_medic_meshes(head: MeshInstance3D) -> void:
 	var ps := load(UNIFORM_GLB) as PackedScene if ResourceLoader.exists(UNIFORM_GLB) else null
 	if ps == null:
 		push_warning("PFRCrewmatesController: %s is missing, AMR medics stay in turnouts" % UNIFORM_GLB)
@@ -1194,14 +1281,17 @@ func _build_medic_meshes() -> void:
 		_medic_meshes[joint] = mesh
 	kit.free()
 	# The face without the helmet's chin strap
-	var head := (amr_medics[0] if not amr_medics.is_empty() else members[0]).head as MeshInstance3D
+	if head == null or head.mesh == null:
+		return
+	var face := ArrayMesh.new()
 	for s in range(head.mesh.get_surface_count()):
 		var mat := head.mesh.surface_get_material(s)
-		if mat != null and mat.resource_name == "FF_Skin":
-			var face := ArrayMesh.new()
-			face.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, head.mesh.surface_get_arrays(s))
-			face.surface_set_material(0, mat)
-			_medic_meshes["Head"] = face
+		if mat != null and mat.resource_name == "FF_Aramid_Black":
+			continue
+		face.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, head.mesh.surface_get_arrays(s))
+		face.surface_set_material(face.get_surface_count() - 1, mat)
+	if face.get_surface_count() > 0:
+		_medic_meshes["Head"] = face
 
 
 func _build_hydrant_wrench() -> MeshInstance3D:
@@ -3969,6 +4059,7 @@ func _animate_member(m: CrewMember, dt: float) -> void:
 		m.palm_w.fill(0.0)
 		m.prev_pos = Vector3.INF
 		_pose_seated(m, t)
+		m.rig.update_face(d)
 		return
 	m.vis_root.position.y = 0.0
 
@@ -4064,6 +4155,7 @@ func _animate_member(m: CrewMember, dt: float) -> void:
 	m.rig.is_spraying = braced and attack_water_flowing
 	var rig_aiming := braced or rit_swinging
 	var rig_crouching := (braced and attack_water_flowing) or smoke_crouch
+	_look_at(m, _attention(m, t, d, braced, standing), look)
 	_step_rig(m, d, look, active_tool, rig_aiming, rig_crouching)
 
 	m.kneel_w = move_toward(m.kneel_w, 1.0 if kneeling else 0.0, d / 0.45)
@@ -4104,6 +4196,12 @@ func _animate_amr_medic(m: CrewMember, dt: float) -> void:
 	m.anim_dt = 0.0
 	var t := _time + m.mood
 	var look := _glance(m, t) * (1.0 if m.cur_speed < 0.05 else 0.3)
+	var watch := Vector3.INF
+	if m.state == CrewState.TALKING:
+		watch = _player_eyes()
+	elif m.state == CrewState.ON_SCENE_MOVE and _eyes_of(m).distance_to(_amr_patient_pos) < 14.0:
+		watch = _amr_patient_pos + Vector3(0.0, 0.5, 0.0)     # Sizing the patient up on the way in
+	_look_at(m, watch, look * (0.3 if m.state == CrewState.TALKING else 1.0))
 	_step_rig(m, d, look, "", false, false)
 	m.still_w = move_toward(m.still_w, 1.0 if m.cur_speed < 0.05 and m.care_w < 0.01 else 0.0, d / 0.6)
 	if m.still_w > 0.0:
@@ -4163,6 +4261,121 @@ func _hold_tool(m: CrewMember, tool_id: String) -> void:
 		var old := m.rig.clear_tool_visual()
 		if old != null:
 			old.queue_free()
+
+
+func _look_at(m: CrewMember, at: Vector3, look: Vector2) -> void:
+	## Eyes on a world point (INF: wherever `look` says). Nods and small scans of the pose stay on top of it.
+	m.rig.look_target_world = at
+	if not at.is_finite():
+		m.rig.gaze_bias = Vector2.ZERO
+	elif m.state == CrewState.TALKING:
+		m.rig.gaze_bias = look
+	else:
+		m.rig.gaze_bias = Vector2(look.x * 0.25, 0.0)
+
+
+func _attention(m: CrewMember, t: float, d: float, braced: bool, standing: bool) -> Vector3:
+	## The world point this crewmate's eyes are on, INF when the pose itself knows better (gauges, command board, patient).
+	var here := _eyes_of(m)
+	var player := _player_eyes()
+	var gap := here.distance_to(player) if player.is_finite() else INF
+	m.notice_t = maxf(0.0, m.notice_t - d)
+	if gap > NOTICE_DIST + 2.0:
+		m.player_near = false
+	elif gap < NOTICE_DIST and not m.player_near:
+		m.player_near = true
+		m.notice_t = NOTICE_HOLD
+
+	if m.state == CrewState.TALKING:
+		return player
+	if m.state == CrewState.RIT_RESCUE or m.smoke_crouching or m.smoke_retreat_active:
+		return Vector3.INF
+	var fire := _fire_seat(here)
+	if braced:
+		return fire
+	if m.notice_t > 0.0:
+		return player
+
+	var beat := fposmod(t / 11.0, 1.0)
+	if m.smoke_stance == "track_eaves":              # Mostly the roofline, as posed, and down to the seat of it
+		return fire if beat < 0.30 else Vector3.INF
+	if m.smoke_stance in ["defensive_caution", "overhaul_ready"] and standing:
+		return fire if beat < 0.55 else Vector3.INF
+
+	match m.state:
+		CrewState.ON_SCENE_MOVE, CrewState.ON_SCENE_WORK:
+			var working := m.state == CrewState.ON_SCENE_WORK
+			match m.role:
+				"officer":                                  # Reads the building while walking round it
+					if not m.waypoints.is_empty() and beat < 0.45:
+						var eaves := 6.0 if _call_type() in ["structure_fire", "commercial_fire"] or _structure_fire_burning() else 1.5
+						return Vector3(m.action_target.x, m.body.position.y + eaves, m.action_target.z)
+					if working and beat < 0.70:
+						return fire
+				"nozzle":
+					return fire
+				"chief_c4":                                 # In step with the marker leaving the board
+					if working and sin(t * 0.65) > 0.65:
+						return fire
+				"driver":                                   # In step with the glance off the gauges
+					if working and sin(t * 0.5) > 0.67:
+						return fire
+				"hydrant":
+					if working and beat < 0.40:
+						return _e9_world_xf() * STEAMER_INTAKE_LOCAL
+					if working and beat > 0.55 and beat < 0.80:
+						return fire
+		CrewState.STATION_IDLE:
+			if standing:
+				var peer := _peer_to_watch(m, here)
+				if peer != null and peer.state == CrewState.TALKING:
+					return _eyes_of(peer)
+				if gap < 2.6 or (gap < NOTICE_DIST and beat > 0.55 and beat < 0.75):
+					return player
+				if peer != null and beat > 0.12 and beat < 0.34:
+					return _eyes_of(peer)
+	return Vector3.INF
+
+
+func _peer_to_watch(m: CrewMember, here: Vector3) -> CrewMember:
+	## Whoever is talking nearby, otherwise the nearest crewmate on foot.
+	var best: CrewMember = null
+	var best_d := PEER_DIST
+	for o in members:
+		if o == m or o.is_player_role or not o.body.visible or o.state == CrewState.SEATED:
+			continue
+		var gap := here.distance_to(_eyes_of(o))
+		if gap >= PEER_DIST:
+			continue
+		if o.state == CrewState.TALKING:
+			return o
+		if gap < best_d:
+			best_d = gap
+			best = o
+	return best
+
+
+func _eyes_of(m: CrewMember) -> Vector3:
+	var at := m.body.global_position if m.body.is_inside_tree() else m.body.position
+	return at + Vector3(0.0, EYE_HEIGHT - 0.55 * m.kneel_w, 0.0)
+
+
+func _player_eyes() -> Vector3:
+	if not is_instance_valid(player_ref) or not player_ref.is_inside_tree() or not player_ref.is_visible_in_tree():
+		return Vector3.INF
+	var at := player_ref.global_position
+	at.y = float(player_ref.call("get_head_world_y")) if player_ref.has_method("get_head_world_y") else at.y + EYE_HEIGHT
+	return at
+
+
+func _fire_seat(from: Vector3) -> Vector3:
+	## What is burning, or INF when nothing is or it is too far off to be looked at.
+	var at := Vector3.INF
+	if _smoke_posture != "":
+		at = _smoke_fire_center
+	elif _attack_line_working():
+		at = _fire_aim_pos
+	return at if at.is_finite() and at != Vector3.ZERO and from.distance_to(at) < ON_SCENE_RADIUS else Vector3.INF
 
 
 static func _glance(m: CrewMember, t: float) -> Vector2:
