@@ -246,11 +246,16 @@ class Station9Simulator {
     this.landmarkCatalog = [];
     this.landmarkLoading = new Set();
     this.landmarkStreamTimer = 0;
-    this.isTouchDevice = "ontouchstart" in window || navigator.maxTouchPoints > 0;
-    this.maxMountedLandmarks = this.isTouchDevice ? 6 : 12;
+    const forcePhone = /[?&]phone=1\b/.test(location.search || "");
+    this.isTouchDevice = forcePhone || "ontouchstart" in window || navigator.maxTouchPoints > 0;
+    this.isPhone = forcePhone || (this.isTouchDevice && (
+      /iPhone|iPod|Android.*Mobile|Mobile/i.test(navigator.userAgent || "") ||
+      Math.min(window.screen?.width || window.innerWidth, window.screen?.height || window.innerHeight) <= 500
+    ));
+    this.maxMountedLandmarks = this.isPhone ? 2 : (this.isTouchDevice ? 5 : 12);
     this.facadeCatalog = [];
     this.facadeLoading = null; // id of the one tile being decoded
-    this.maxFacadeTiles = this.isTouchDevice ? 4 : 8;
+    this.maxFacadeTiles = this.isPhone ? 1 : (this.isTouchDevice ? 3 : 8);
     this.coeItem = null;
     this.coeLoading = false;
     this.vault = new AssetVault();
@@ -275,16 +280,18 @@ class Station9Simulator {
     this._tmpEuler = new THREE.Euler(0, 0, 0, "YXZ");
   }
 
-  // Full Retina, except that an iPad renders at most 4.2 megapixels: its multisampled half-float target would pass 250 MB
+  // Full Retina on Desktop/iPad; cap iPhone at 1.5x DPR (4x smaller framebuffer, razor-sharp on 6-inch screens)
   _pickMaxDpr() {
     const dpr = Math.min(window.devicePixelRatio || 1, 2.0);
+    if (this.isPhone) return Math.min(dpr, 1.5);
     if (!this.isTouchDevice) return dpr;
-    const fit = Math.sqrt(4.2e6 / Math.max(1, window.innerWidth * window.innerHeight));
+    const fit = Math.sqrt(3.6e6 / Math.max(1, window.innerWidth * window.innerHeight));
     return Math.min(dpr, Math.max(1.5, fit));
   }
 
-  // ---- HDR pipeline: scene -> multisampled half-float buffer -> bloom -> ACES + sRGB ----
+  // ---- HDR pipeline: scene -> multisampled half-float buffer -> bloom -> ACES + sRGB (skipped on iPhone to prevent Jetsam OOM!) ----
   _buildComposer() {
+    if (this.isPhone) return; // iPhone uses direct WebGL2 MSAA + ACES Filmic (saves ~110 MB GPU framebuffer RAM!)
     const ext = this.renderer.extensions;
     if (!ext.has("EXT_color_buffer_float") && !ext.has("EXT_color_buffer_half_float")) return; // plain rendering still works
     const size = this.renderer.getDrawingBufferSize(new THREE.Vector2());
@@ -331,12 +338,17 @@ class Station9Simulator {
       const hasWebGPU = Boolean(navigator.gpu);
       this.hud.setRendererBadge(hasWebGPU ? "WebGPU Ready · WebGL2 PBR" : "WebGL2 PBR");
 
-      // High-craft WebGL2 PBR Renderer (full Retina clarity on M1+ iPad & Desktop!)
+      // High-craft WebGL2 PBR Renderer (direct MSAA on iPhone to save ~110 MB VRAM; HDR EffectComposer on iPad & Desktop!)
       this.renderer = new THREE.WebGLRenderer({
         canvas: this.canvas,
-        antialias: false, // the composer's own target is multisampled; the canvas only receives the finished image
+        antialias: this.isPhone, // phone renders directly with MSAA; iPad/Desktop use multisampled EffectComposer target
         powerPreference: "high-performance",
       });
+      this.canvas.addEventListener("webglcontextlost", (e) => {
+        e.preventDefault();
+        console.error("[Station9Simulator] WebGL context lost!");
+        this.hud.showBootError("WebGL graphics context was interrupted by iOS/GPU memory pressure. Tap Reload to recover.");
+      }, false);
       this.renderer.setPixelRatio(this.currentDpr);
       this.renderer.setSize(window.innerWidth, window.innerHeight);
       this.renderer.outputColorSpace = THREE.SRGBColorSpace;
@@ -387,16 +399,22 @@ class Station9Simulator {
       if (!worldItems.length) worldItems = [...DEFAULT_WORLD];
       this.coeItem = worldItems.find((it) => it.id === COE_CIRCLE_ID) || null;
       worldItems = worldItems.filter((it) => it.id !== COE_CIRCLE_ID);
+      if (this.isPhone) {
+        // On iPhone, skip faraway >390m outer building/roof meshes (saves ~114 MB); real inner buildings + 69 streamed heroes + horizon cover all of FMA 09!
+        worldItems = worldItems.filter((it) => it.id !== "buildings_outer_chunks_v4" && it.id !== "buildings_outer_roofs_v4");
+      }
       // A manifest without this tier was published before these models existed
       const streetItems = Array.isArray(this.manifest.streetscape) ? this.manifest.streetscape : this.manifest.assets ? [] : DEFAULT_STREETSCAPE;
       this.facadeCatalog = Array.isArray(this.manifest.facade_tiles) ? this.manifest.facade_tiles : [];
       const start = this.world.heroPlacements.station9;
-      const nearFacades = this.facadeCatalog
-        .map((t) => ({ t, d: Math.hypot(t.cx - start.x, t.cz - start.z) }))
-        .filter((x) => x.d < FACADE_MOUNT_M)
-        .sort((a, b) => a.d - b.d)
-        .slice(0, this.isTouchDevice ? 2 : 4)
-        .map((x) => x.t);
+      const nearFacades = this.isPhone
+        ? []
+        : this.facadeCatalog
+            .map((t) => ({ t, d: Math.hypot(t.cx - start.x, t.cz - start.z) }))
+            .filter((x) => x.d < FACADE_MOUNT_M)
+            .sort((a, b) => a.d - b.d)
+            .slice(0, this.isTouchDevice ? 2 : 4)
+            .map((x) => x.t);
       worldItems.sort((a, b) => {
         const ia = WORLD_PRIORITY.indexOf(a.id);
         const ib = WORLD_PRIORITY.indexOf(b.id);
@@ -414,18 +432,28 @@ class Station9Simulator {
       this.landmarkCatalog = landmarkItems;
       this.landmarksTotalCount = landmarkItems.length;
 
-      const fleetItems = Array.isArray(this.manifest.fleet) && this.manifest.fleet.length
+      let fleetItems = Array.isArray(this.manifest.fleet) && this.manifest.fleet.length
         ? this.manifest.fleet
         : DEFAULT_FLEET;
+      if (this.isPhone) {
+        const PHONE_FLEET_KEEP = new Set([
+          "v15_trimet_walkin_bus", "v15_ppb_interceptor", "v15_ppb_sert_bearcat", "v15_pge_bucket_truck",
+          "v15_car_tesla_cybertruck", "v15_car_tesla_modely", "v15_car_tesla_cybercab",
+          "v15_car_subaru_outback", "v15_car_toyota_prius", "v15_car_ford_f150",
+        ]);
+        fleetItems = fleetItems.filter((f) => PHONE_FLEET_KEEP.has(f.id));
+      }
       this.worldTotalCount = worldItems.length + streetItems.length;
       this.vehicles.fleetTotalCount = fleetItems.length;
 
-      // Nearest 5 hero landmarks around Station 9 & Hawthorne (preload before first playable frame!)
-      const nearLandmarks = [...landmarkItems]
-        .sort((a, b) => Math.hypot(a.center.x, a.center.z) - Math.hypot(b.center.x, b.center.z))
-        .slice(0, this.isTouchDevice ? 4 : 6);
+      // Nearest hero landmarks around Station 9 (on iPhone, stream right AFTER Frame 1 so boot stays well under iOS Jetsam cap!)
+      const nearLandmarks = this.isPhone
+        ? []
+        : [...landmarkItems]
+            .sort((a, b) => Math.hypot(a.center.x, a.center.z) - Math.hypot(b.center.x, b.center.z))
+            .slice(0, this.isTouchDevice ? 3 : 6);
 
-      // STEP 1: Persist all Core + World + Nearby Landmarks + Fleet into IndexedDB ONCE (instant on repeat runs!)
+      // STEP 1: Persist Core + World + Nearby Landmarks + Fleet into IndexedDB ONCE (instant on repeat runs!)
       const bootItems = [...coreItems, ...worldItems, ...streetItems, ...nearLandmarks, ...nearFacades, ...fleetItems];
       const missingCount = bootItems.filter((it) => !this.vault.hasCached(it.id, AssetVault.versionKey(it))).length;
       if (missingCount > 0) {
@@ -446,13 +474,17 @@ class Station9Simulator {
             );
           }
         };
-        await Promise.all(Array.from({ length: this.isTouchDevice ? 3 : 5 }, () => dlWorker()));
+        await Promise.all(Array.from({ length: this.isPhone ? 2 : (this.isTouchDevice ? 3 : 5) }, () => dlWorker()));
       } else {
         this.hud.setBootProgress(68, `Loaded from device storage (${bootItems.length}/${bootItems.length} cached — 0 MB downloaded!)`);
       }
 
-      // STEP 2: Decode & mount Core (5) + FULL Desktop World (11) + Nearest Landmarks BEFORE first playable frame!
-      // Guarantees frame 1 is 100% full desktop quality — zero fallback green cone trees or blurry pops!
+      // Position camera on Station 9 apron BEFORE mounting so GPU flushes upload directly against real view!
+      this.quickJump(1, true);
+      this._updateCamera(0.016);
+      window.__station9 = this;
+
+      // STEP 2: Decode & mount Core + World sequentially on mobile, flushing GPU uploads after heavy GLBs so CPU arrays & ImageBitmaps release BEFORE the next GLB decodes!
       const mountList = [
         ...coreItems.map((it) => ({ kind: "core", it })),
         ...worldItems.map((it) => ({ kind: "world", it })),
@@ -461,7 +493,7 @@ class Station9Simulator {
         ...nearFacades.map((it) => ({ kind: "facade", it })),
       ];
       let mountedDone = 0;
-      const mountConcurrency = this.isTouchDevice ? 2 : 4;
+      const mountConcurrency = this.isPhone ? 1 : (this.isTouchDevice ? 2 : 4);
       const mQueue = [...mountList];
       const mWorker = async () => {
         while (mQueue.length > 0) {
@@ -493,6 +525,11 @@ class Station9Simulator {
             68 + (mountedDone / mountList.length) * 30,
             `Building Portland scene (${mountedDone}/${mountList.length})...`
           );
+          // Flush WebGL upload & release CPU TypedArrays/ImageBitmaps between heavy GLBs on iOS so RAM never spikes!
+          if (this.isTouchDevice && (kind === "core" || kind === "world" || kind === "landmark") && (it.bytes || 0) > 250_000) {
+            this._renderFrame();
+            await new Promise((r) => requestAnimationFrame(r));
+          }
         }
       };
       await Promise.all(Array.from({ length: mountConcurrency }, () => mWorker()));
@@ -581,10 +618,13 @@ class Station9Simulator {
           keepInMemory: false,
         });
         if (glb) this.vehicles.registerFleetTemplate(it.id, glb);
-        await new Promise((r) => setTimeout(r, this.isTouchDevice ? 80 : 15));
+        await new Promise((r) => setTimeout(r, this.isPhone ? 150 : (this.isTouchDevice ? 80 : 15)));
       }
     };
     await Promise.all(Array.from({ length: this.isTouchDevice ? 1 : 2 }, () => fWorker()));
+
+    // On iPhone, skip bulk-downloading 105 MB of faraway hero GLBs in the background (avoids Safari memory/storage pressure; heroes cache into IndexedDB on-demand as you drive near them!)
+    if (this.isPhone) return;
 
     // 2. Quietly save the faraway hero landmarks, facade tiles and Coe Circle to IndexedDB (DISK ONLY, 0 MB GPU RAM until driven near!)
     const far = [...landmarkItems, ...this.facadeCatalog, ...(this.coeItem ? [this.coeItem] : [])];
@@ -638,15 +678,15 @@ class Station9Simulator {
 
   _updateProximityLandmarks(focusPos) {
     if (!this.world) return;
-    this.world.updateTreeChunkVisibility(focusPos.x, focusPos.z, this.isTouchDevice ? 680 : 1000);
+    this.world.updateTreeChunkVisibility(focusPos.x, focusPos.z, this.isPhone ? 450 : (this.isTouchDevice ? 680 : 1000));
     this.world.updateStreetscapeVisibility(focusPos.x, focusPos.z);
     if (this.assetLoader) {
       this._updateFacadeTiles(focusPos);
       this._updateCoeCircle(focusPos);
     }
     if (!this.landmarkCatalog.length || !this.assetLoader) return;
-    const MOUNT_RADIUS = this.isTouchDevice ? 460 : 620;
-    const UNMOUNT_RADIUS = this.isTouchDevice ? 660 : 880;
+    const MOUNT_RADIUS = this.isPhone ? 340 : (this.isTouchDevice ? 460 : 620);
+    const UNMOUNT_RADIUS = this.isPhone ? 480 : (this.isTouchDevice ? 660 : 880);
 
     // 1. Unmount faraway hero landmarks & dispose their WebGL textures/geometries (keeps iPad Safari < 500 MB VRAM!)
     for (const id of [...this.world.heroLandmarks.keys()]) {

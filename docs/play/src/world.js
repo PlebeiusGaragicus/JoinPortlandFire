@@ -370,7 +370,13 @@ export class WorldManager {
     this._colliderGrid = new Map();
     this.hydrantPositions = [];
     this.streetlampPositions = [];
-    this.isTouch = "ontouchstart" in window || navigator.maxTouchPoints > 0;
+    const forcePhone = /[?&]phone=1\b/.test(location.search || "");
+    this.isTouch = forcePhone || "ontouchstart" in window || navigator.maxTouchPoints > 0;
+    this.isPhone = forcePhone || (this.isTouch && (
+      /iPhone|iPod|Android.*Mobile|Mobile/i.test(navigator.userAgent || "") ||
+      Math.min(window.screen?.width || window.innerWidth, window.screen?.height || window.innerHeight) <= 500
+    ));
+    this.maxAnisotropy = Math.min(renderer.capabilities.getMaxAnisotropy?.() || 8, this.isPhone ? 4 : 16);
 
     // Procedural fallback references (seamlessly replaced as real desktop GLBs stream in!)
     this.fallbackTerrainMesh = null;
@@ -611,7 +617,7 @@ export class WorldManager {
     this.envRenderTarget = null;
 
     this.shadowHalf = 34;
-    this.shadowMapSize = this.isTouch ? 2048 : 4096;
+    this.shadowMapSize = this.isPhone ? 1024 : (this.isTouch ? 2048 : 4096);
     this.sunLight = new THREE.DirectionalLight(0xfff4e0, 2.45);
     this.sunLight.castShadow = true;
     this.sunLight.shadow.mapSize.set(this.shadowMapSize, this.shadowMapSize);
@@ -1740,11 +1746,161 @@ export class WorldManager {
     }
   }
 
-  // ---- REAL Desktop World GLB Mounting (Terrain, Seamless Roads, PBOT Sidewalks, PBR Inner Buildings & Roofs) ----
-  _polishTexturesAnisotropy(mat) {
+  // ---- REAL Desktop World GLB Mounting & Mobile-Safe GPU Memory Hygiene ----
+  _scheduleBitmapClose(img) {
+    if (!img || typeof img.close !== "function") return;
+    if (!this._deferredBitmapClose) this._deferredBitmapClose = new Set();
+    if (this._deferredBitmapClose.has(img)) return;
+    this._deferredBitmapClose.add(img);
+    queueMicrotask(() => {
+      this._deferredBitmapClose.delete(img);
+      try { img.close(); } catch {}
+    });
+  }
+
+  // Deduplicated by tex.source so shared ORM (ao/roughness/metalness) and multi-chunk materials
+  // share ONE downscaled CanvasTexture and never detach a live ImageBitmap before upload.
+  _downscaleTexture(tex, maxDim, isColor) {
+    if (!tex || !tex.source) return tex;
+    if (!this._slimTexCache) this._slimTexCache = new WeakMap();
+    let perSource = this._slimTexCache.get(tex.source);
+    if (!perSource) {
+      perSource = new Map();
+      this._slimTexCache.set(tex.source, perSource);
+    }
+    const cacheKey = `${maxDim}_${isColor ? 1 : 0}`;
+    const existing = perSource.get(cacheKey);
+    if (existing) return existing;
+
+    const img = tex.image;
+    const w = img?.width || 0;
+    const h = img?.height || 0;
+    if (!w || !h || (w <= maxDim && h <= maxDim)) {
+      perSource.set(cacheKey, tex);
+      return tex;
+    }
+    const scale = maxDim / Math.max(w, h);
+    const nw = Math.max(16, Math.round(w * scale));
+    const nh = Math.max(16, Math.round(h * scale));
+    const c = document.createElement("canvas");
+    c.width = nw;
+    c.height = nh;
+    const ctx = c.getContext("2d");
+    ctx.imageSmoothingQuality = "high";
+    ctx.drawImage(img, 0, 0, nw, nh);
+    const small = new THREE.CanvasTexture(c);
+    small.colorSpace = isColor ? THREE.SRGBColorSpace : THREE.NoColorSpace;
+    small.wrapS = tex.wrapS;
+    small.wrapT = tex.wrapT;
+    small.flipY = tex.flipY;
+    small.repeat.copy(tex.repeat);
+    small.offset.copy(tex.offset);
+    small.center.copy(tex.center);
+    small.rotation = tex.rotation;
+    small.anisotropy = this.maxAnisotropy;
+    perSource.set(cacheKey, small);
+    tex.dispose();
+    this._scheduleBitmapClose(img);
+    return small;
+  }
+
+  _polishTexturesAnisotropy(mat, opts = {}) {
     if (!mat) return;
-    for (const k of ["map", "normalMap", "roughnessMap", "metalnessMap", "aoMap", "emissiveMap"]) {
-      if (mat[k]) mat[k].anisotropy = this.maxAnisotropy;
+    if (mat.userData?._polished) return;
+    if (!mat.userData) mat.userData = {};
+    mat.userData._polished = true;
+
+    const maxAlbedo = this.isPhone ? (opts.maxAlbedo || 512) : 0;
+    const maxSecondary = this.isPhone ? 256 : (this.isTouch ? 512 : 0);
+    const dropNormals = this.isPhone && !opts.keepNormals;
+    const dropPbrMaps = this.isPhone && !opts.keepPbrMaps;
+
+    // On iPhone, drop normalMap (and secondary ORM maps on world/building layers where scalar roughness/metalness handles dry & wet rain sheen!)
+    // Saves >110 MB GPU VRAM so iOS Safari WebContent stays far below the Jetsam kill limit on 4-6 GB iPhones!
+    if (dropNormals && mat.normalMap) {
+      const oldN = mat.normalMap;
+      mat.normalMap = null;
+      this._scheduleBitmapClose(oldN.image);
+      oldN.dispose();
+    }
+    if (dropPbrMaps) {
+      for (const pk of ["roughnessMap", "metalnessMap", "aoMap"]) {
+        if (!mat[pk]) continue;
+        const oldP = mat[pk];
+        mat[pk] = null;
+        this._scheduleBitmapClose(oldP.image);
+        oldP.dispose();
+      }
+      if (mat.roughness === 1.0 && !/glass|chrome|metal/i.test(mat.name || "")) mat.roughness = 0.84;
+      if (mat.metalness === 1.0 && !/chrome|steel|stainless|metal|brass/i.test(mat.name || "")) mat.metalness = 0.08;
+    }
+
+    for (const k of ["map", "emissiveMap"]) {
+      if (!mat[k]) continue;
+      if (maxAlbedo > 0) mat[k] = this._downscaleTexture(mat[k], maxAlbedo, true);
+      mat[k].anisotropy = this.maxAnisotropy;
+    }
+    for (const k of ["normalMap", "roughnessMap", "metalnessMap", "aoMap"]) {
+      if (!mat[k]) continue;
+      if (maxSecondary > 0) mat[k] = this._downscaleTexture(mat[k], maxSecondary, false);
+      mat[k].anisotropy = this.maxAnisotropy;
+    }
+  }
+
+  optimizeVehicleTextures(root, opts = {}) {
+    if (!root) return;
+    const seen = new Set();
+    root.traverse((o) => {
+      if (!o.isMesh) return;
+      for (const m of Array.isArray(o.material) ? o.material : [o.material]) {
+        if (!m || seen.has(m)) continue;
+        seen.add(m);
+        this._polishTexturesAnisotropy(m, opts);
+      }
+    });
+  }
+
+  // Frees CPU-side TypedArrays immediately after WebGL2 bufferData() upload (cuts RAM in half on iOS & Desktop!).
+  _releaseCpuGeometry(root, keepPosForClip = false) {
+    if (!root) return;
+    const seen = new Set();
+    root.traverse((o) => {
+      if (!o.isMesh || !o.geometry || seen.has(o.geometry)) return;
+      const geo = o.geometry;
+      seen.add(geo);
+      if (!geo.boundingBox) geo.computeBoundingBox();
+      if (!geo.boundingSphere) geo.computeBoundingSphere();
+      for (const [name, attr] of Object.entries(geo.attributes)) {
+        if (!attr || attr.isInterleavedBufferAttribute) continue;
+        if (keepPosForClip && name === "position") continue;
+        if (attr.onUpload) attr.onUpload(function () { this.array = null; });
+      }
+      if (!keepPosForClip && geo.index && !geo.index.isInterleavedBufferAttribute && geo.index.onUpload) {
+        geo.index.onUpload(function () { this.array = null; });
+      }
+    });
+  }
+
+  // On iPhone, drop off-horizon 4x4 grid chunks beyond maxRadiusM BEFORE GPU upload (keeps seamless 2.2 km core at 1/3 RAM!)
+  _pruneFarChunksOnPhone(root, maxRadiusM = 1150, nameRegex = null) {
+    if (!this.isPhone || !root) return;
+    root.updateMatrixWorld(true);
+    const box = new THREE.Box3();
+    const center = new THREE.Vector3();
+    const toRemove = [];
+    root.traverse((o) => {
+      if (!o.isMesh) return;
+      if (nameRegex && !nameRegex.test(o.name || "")) return;
+      box.setFromObject(o);
+      if (box.isEmpty()) return;
+      box.getCenter(center);
+      if (Math.hypot(center.x, center.z) > maxRadiusM) {
+        toRemove.push(o);
+      }
+    });
+    for (const o of toRemove) {
+      if (o.parent) o.parent.remove(o);
+      if (o.geometry) o.geometry.dispose();
     }
   }
 
@@ -1763,7 +1919,7 @@ export class WorldManager {
       const mats = Array.isArray(o.material) ? o.material : [o.material];
       for (const m of mats) {
         if (!m) continue;
-        this._polishTexturesAnisotropy(m);
+        this._polishTexturesAnisotropy(m, { maxAlbedo: 1024 });
         if (o.geometry?.attributes?.color) m.vertexColors = true;
         const nm = (m.name || "").toLowerCase();
         if (nm.includes("water") || nm.includes("reservoir") || nm.includes("pond")) {
@@ -1779,6 +1935,7 @@ export class WorldManager {
       }
     });
 
+    this._releaseCpuGeometry(gltfScene, false);
     this.realTerrainRoot = gltfScene;
     this.worldGroup.add(gltfScene);
 
@@ -1856,6 +2013,7 @@ export class WorldManager {
     gltfScene.updateMatrixWorld(true);
     const box = new THREE.Box3().setFromObject(gltfScene);
     gltfScene.position.set(0, box.max.y < 35 ? this.st9Z0 : 0, 0);
+    this._pruneFarChunksOnPhone(gltfScene, 1150);
 
     const seenMats = new Set();
     gltfScene.traverse((o) => {
@@ -1881,6 +2039,7 @@ export class WorldManager {
       }
     });
 
+    this._releaseCpuGeometry(gltfScene, false);
     this.realRoadsRoot = gltfScene;
     this.realRoadsMounted = true;
     this.worldGroup.add(gltfScene);
@@ -1899,6 +2058,7 @@ export class WorldManager {
     gltfScene.updateMatrixWorld(true);
     const box = new THREE.Box3().setFromObject(gltfScene);
     gltfScene.position.set(0, box.max.y < 35 ? this.st9Z0 : 0, 0);
+    this._pruneFarChunksOnPhone(gltfScene, 1150);
 
     gltfScene.traverse((o) => {
       if (!o.isMesh) return;
@@ -1915,6 +2075,7 @@ export class WorldManager {
       }
     });
 
+    this._releaseCpuGeometry(gltfScene, false);
     this.realSidewalksRoot = gltfScene;
     this.worldGroup.add(gltfScene);
   }
@@ -1986,6 +2147,7 @@ export class WorldManager {
     this.innerBuildingsMounted = true;
     this.worldGroup.add(gltfScene);
     this._clipByActiveHeroes(gltfScene);
+    this._releaseCpuGeometry(gltfScene, true);
     this._rebuildFallbackBuildings();
   }
 
@@ -1996,6 +2158,7 @@ export class WorldManager {
     this.realRoofsRoot = gltfScene;
     this.worldGroup.add(gltfScene);
     this._clipByActiveHeroes(gltfScene);
+    this._releaseCpuGeometry(gltfScene, true);
   }
 
   // Real Portland houses beyond 390 m. Once they stand, the last synthetic boxes go.
@@ -2007,6 +2170,7 @@ export class WorldManager {
     this.outerBuildingsMounted = true;
     this.worldGroup.add(gltfScene);
     this._clipByActiveHeroes(gltfScene);
+    this._releaseCpuGeometry(gltfScene, true);
     this._rebuildFallbackBuildings();
   }
 
@@ -2017,6 +2181,7 @@ export class WorldManager {
     this.realOuterRoofsRoot = gltfScene;
     this.worldGroup.add(gltfScene);
     this._clipByActiveHeroes(gltfScene);
+    this._releaseCpuGeometry(gltfScene, true);
   }
 
   // About half of the panes are lit at dusk, each block of roughly one room with its own warmth
@@ -2059,6 +2224,7 @@ export class WorldManager {
       this.realRoadMaterials.push({ mat: m, baseRoughness: clamp(m.roughness ?? 0.62, 0.5, 0.9), baseMetalness: 0, wetRoughness: 0.3 });
     });
     gltfScene.traverse((o) => { if (o.isMesh) o.renderOrder = 1; });
+    this._releaseCpuGeometry(gltfScene, false);
     this.roadMarkingsRoot = gltfScene;
     this.worldGroup.add(gltfScene);
     this._applyWeatherToMaterialLists(WEATHER_PRESETS[this.weatherKey] || WEATHER_PRESETS.day);
@@ -2072,6 +2238,7 @@ export class WorldManager {
     const lots = new THREE.Group();
     lots.name = "Portland_Parking_Lots";
     gltfScene.updateMatrixWorld(true);
+    this._pruneFarChunksOnPhone(gltfScene, 1150, /^ParkingLots_Chunk_/);
     const chunks = [];
     gltfScene.traverse((o) => {
       if (!o.isMesh) return;
@@ -2098,6 +2265,7 @@ export class WorldManager {
       }
       lots.add(o);
     }
+    this._releaseCpuGeometry(lots, false);
     this.parkingLotsRoot = lots;
     this.worldGroup.add(lots);
 
@@ -2251,6 +2419,7 @@ export class WorldManager {
       m.envMapIntensity = 0.6;
     });
     this._clipByActiveHeroes(gltfScene);
+    this._releaseCpuGeometry(gltfScene, true);
     this.facadeTiles.set(id, gltfScene);
     this.worldGroup.add(gltfScene);
   }
@@ -2392,6 +2561,7 @@ export class WorldManager {
         }
       }
     });
+    this._releaseCpuGeometry(gltfScene, false);
     this.station9Root = gltfScene;
     this.worldGroup.add(gltfScene);
   }
@@ -2489,6 +2659,7 @@ export class WorldManager {
       }
     });
 
+    this._releaseCpuGeometry(gltfScene, false);
     this.heroLandmarks.set(id, gltfScene);
     this.worldGroup.add(gltfScene);
 
@@ -3149,6 +3320,7 @@ export class WorldManager {
 
   mountStreetscapeGLB(id, gltfScene) {
     if (!gltfScene) return false;
+    this.optimizeVehicleTextures(gltfScene);
     const sp = this.streetProps;
     const simple = (key, opts = {}, polish = null) => {
       const parts = this._streetParts(gltfScene, null, polish);

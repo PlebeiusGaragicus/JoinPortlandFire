@@ -157,9 +157,14 @@ export class AssetLoader {
     this.vault = vault;
     this.draco = new DRACOLoader();
     this.draco.setDecoderPath(DRACO_DECODER_URL);
-    const isTouch = "ontouchstart" in window || navigator.maxTouchPoints > 0;
-    // Use 2 Draco workers on iPad/iPhone to prevent WebKit Jetsam memory spikes; 4 on Desktop
-    this.draco.setWorkerLimit(isTouch ? 2 : Math.min(navigator.hardwareConcurrency || 4, 4));
+    const forcePhone = /[?&]phone=1\b/.test(location.search || "");
+    const isTouch = forcePhone || "ontouchstart" in window || navigator.maxTouchPoints > 0;
+    const isPhone = forcePhone || (isTouch && (
+      /iPhone|iPod|Android.*Mobile|Mobile/i.test(navigator.userAgent || "") ||
+      Math.min(window.screen?.width || window.innerWidth, window.screen?.height || window.innerHeight) <= 500
+    ));
+    // Use 1 Draco worker on iPhone (prevents WebKit Jetsam RAM spikes), 2 on iPad, up to 4 on Desktop
+    this.draco.setWorkerLimit(isPhone ? 1 : isTouch ? 2 : Math.min(navigator.hardwareConcurrency || 4, 4));
     this.draco.preload();
     this.gltf = new GLTFLoader();
     this.gltf.setDRACOLoader(this.draco);
@@ -665,6 +670,7 @@ export class VehicleSystem {
 
   mountEngine9CockpitGLB(gltfScene) {
     if (!gltfScene) return;
+    if (this.world?.optimizeVehicleTextures) this.world.optimizeVehicleTextures(gltfScene, { keepNormals: true });
     if (this.engine9.cockpitModel) {
       this.engine9.cockpitGroup.remove(this.engine9.cockpitModel);
     }
@@ -770,6 +776,7 @@ export class VehicleSystem {
 
   mountEngine9GLB(gltfScene) {
     if (!gltfScene) return;
+    if (this.world?.optimizeVehicleTextures) this.world.optimizeVehicleTextures(gltfScene, { keepNormals: true });
     if (this.engine9.model) {
       this.engine9.bodyPivot.remove(this.engine9.model);
     }
@@ -1023,6 +1030,7 @@ export class VehicleSystem {
   // ---- Vehicle Template Normalization & Clearcoat PBR Material Crafting ----
   registerFleetTemplate(id, rawScene) {
     if (!rawScene) return;
+    if (this.world?.optimizeVehicleTextures) this.world.optimizeVehicleTextures(rawScene);
     const spec = FLEET_SPECS[id] || { label: id, group: "civilian", w: 1.95, h: 1.65, speed: 11.2 };
 
     rawScene.traverse((o) => {

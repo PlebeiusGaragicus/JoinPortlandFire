@@ -720,12 +720,8 @@
   <script type="module" src="./src/main.js"></script>
   <script>
     if ("serviceWorker" in navigator) {
-      let swReloading = false;
-      navigator.serviceWorker.addEventListener("controllerchange", () => {
-        if (swReloading) return;
-        swReloading = true;
-        window.location.reload();
-      });
+      // Never force-reload mid-boot/mid-gameplay on controllerchange (which causes endless reload loops on iOS Safari!).
+      // sw.js uses Network-First for HTML/JS/manifests, so updates already arrive cleanly on launch.
       window.addEventListener("load", () => {
         navigator.serviceWorker.register("./sw.js", { scope: "./", updateViaCache: "none" })
           .then((reg) => { reg.update().catch(() => {}); })
