@@ -1161,66 +1161,280 @@ class PropBatch(Batch):
         s = p.shape[:2]
         self.pos.append(p)
         self.nrm.append(np.asarray(n, float))
-        self.uv.append(np.broadcast_to([rough, metal], s + (2,)).copy())
+        r_arr = np.broadcast_to(np.asarray(rough, float), s)
+        m_arr = np.broadcast_to(np.asarray(metal, float), s)
+        self.uv.append(np.stack([r_arr, m_arr], axis=-1).copy())
         self.uv2.append(np.broadcast_to([paint, glow], s + (2,)).copy())
-        self.col.append(np.broadcast_to([*rgb, 1.0], s + (4,)).copy())
+        rgb_arr = np.broadcast_to(np.asarray(rgb, float), s + (3,))
+        self.col.append(np.concatenate([rgb_arr, np.ones(s + (1,))], axis=-1).copy())
+
+
+CAR_MODELS = (
+    ("v15_car_subaru_outback.glb", "ParkedCar_Subaru"),
+    ("v15_car_toyota_prius.glb", "ParkedCar_Prius"),
+    ("v15_car_honda_crv.glb", "ParkedCar_CRV"),
+    ("v15_car_rivian_r1s.glb", "ParkedCar_Rivian"),
+    ("v15_car_ford_f150.glb", "ParkedCar_F150"),
+)
+SKIP_CAR_OBJ_PREFIXES = ("Airbag", "Engine_Bay")
+SKIP_CAR_MAT_NAMES = {"InteriorDark", "Car_Nylon"}
+PAINT_MAT_NAMES = {"Car_Paint", "BodyPaint"}
+GLASS_MAT_NAMES = {"Car_Glass", "Windshield_Glass", "GlassTinted"}
+HEADLIGHT_MAT_NAMES = {"Headlight_Glass", "HeadlightGlow"}
+TAILLIGHT_MAT_NAMES = {"Taillight_Glass", "TaillightRed", "BrakeLight"}
+DECIMATE_MIN_TRIS = 200
+DECIMATE_RATIOS = {
+    "Car_Paint": 0.55,
+    "BodyPaint": 0.55,
+    "Car_Body": 0.42,
+    "Car_Body_Parts": 0.42,
+    "BodyCladding": 0.45,
+    "TireRubber": 0.35,
+    "WheelAlloy": 0.40,
+    "ChromeTrim": 0.38,
+    "Car_Glass": 0.45,
+    "Windshield_Glass": 0.45,
+}
+
+
+def _srgb_to_linear(c):
+    c = np.clip(np.asarray(c, dtype=np.float64), 0.0, 1.0)
+    return np.where(c <= 0.04045, c / 12.92, ((c + 0.055) / 1.055) ** 2.4)
+
+
+def _trace_image_socket(socket, default_chan=None, depth=0):
+    """Walk upstream links from a BSDF input socket to find a linked Image Texture, channel index, and scalar factor."""
+    if depth > 6 or socket is None or not socket.is_linked:
+        return None, default_chan, 1.0
+    link = socket.links[0]
+    node = link.from_node
+    if node.type == "TEX_IMAGE":
+        return node.image, default_chan, 1.0
+    if node.type in ("SEPARATE_COLOR", "SEPRGB"):
+        chan_map = {"Red": 0, "R": 0, "Green": 1, "G": 1, "Blue": 2, "B": 2}
+        chan = chan_map.get(link.from_socket.name, default_chan)
+        return _trace_image_socket(node.inputs[0], chan, depth + 1)
+    if node.type == "MATH" and node.operation == "MULTIPLY":
+        scale = 1.0
+        linked_inp = None
+        for inp in node.inputs:
+            if inp.is_linked and linked_inp is None:
+                linked_inp = inp
+            elif not inp.is_linked:
+                scale *= float(inp.default_value)
+        img, chan, sub_scale = _trace_image_socket(linked_inp, default_chan, depth + 1)
+        return img, chan, scale * sub_scale
+    for inp in node.inputs:
+        if inp.is_linked:
+            return _trace_image_socket(inp, default_chan, depth + 1)
+    return None, default_chan, 1.0
+
+
+def _sample_image_uv(img, tri_uv, img_cache):
+    """Sample RGBA float32 pixels from a Blender image at per-triangle-corner UVs (T, 3, 2), inset from tile borders."""
+    if img is None or tri_uv is None:
+        return None
+    key = img.name
+    if key not in img_cache:
+        n_px = len(img.pixels)
+        w, h = img.size[0], img.size[1]
+        if w <= 0 or h <= 0 or n_px != w * h * 4:
+            img_cache[key] = None
+        else:
+            buf = np.empty(n_px, dtype=np.float32)
+            img.pixels.foreach_get(buf)
+            img_cache[key] = buf.reshape(h, w, 4)
+    arr = img_cache[key]
+    if arr is None:
+        return None
+    h, w, _ = arr.shape
+    cen = tri_uv.mean(axis=1, keepdims=True)
+    uv = tri_uv * 0.85 + cen * 0.15
+    u = np.where((uv[..., 0] >= 0.0) & (uv[..., 0] <= 1.0), uv[..., 0], uv[..., 0] % 1.0)
+    v = np.where((uv[..., 1] >= 0.0) & (uv[..., 1] <= 1.0), uv[..., 1], uv[..., 1] % 1.0)
+    ix = np.clip(np.floor(u * (w - 1) + 0.5).astype(np.int32), 0, w - 1)
+    iy = np.clip(np.floor(v * (h - 1) + 0.5).astype(np.int32), 0, h - 1)
+    return arr[iy, ix]
 
 
 def car_template(glb, name, mat):
-    """One-surface low-poly copy of a traffic vehicle; the cabin interior is dropped behind dark glass."""
+    """One-surface sculpted MultiMesh copy of a V16 vehicle; skips airbags/engine bay and bakes per-corner PBR + paint mask."""
+    import bmesh
+
     before = set(bpy.data.objects)
     bpy.ops.import_scene.gltf(filepath=str(ASSETS / glb))
     new = [o for o in bpy.data.objects if o not in before]
     batch = PropBatch()
-    ratio = {"BodyPaint": 0.60, "TireRubber": 0.13, "WheelAlloy": 0.24, "ChromeTrim": 0.15, "BodyCladding": 0.5}
+    img_cache = {}
+
     for o in [o for o in new if o.type == "MESH"]:
+        o_base = o.name.split(".")[0]
+        if o_base.startswith(SKIP_CAR_OBJ_PREFIXES):
+            continue
+        is_wheel = o_base.startswith("Wheel")
+        is_interior = o_base == "Interior_Cabin"
+        neg_scale = o.matrix_world.determinant() < 0.0
+
         for i, slot in enumerate(o.material_slots):
-            nm = slot.material.name.split(".")[0]
-            if nm == "InteriorDark":
+            if slot.material is None:
                 continue
-            bsdf = next(n for n in slot.material.node_tree.nodes if n.type == "BSDF_PRINCIPLED")
-            col = list(bsdf.inputs["Base Color"].default_value)[:3]
-            if bsdf.inputs["Base Color"].is_linked:
-                col = [0.75, 0.77, 0.80]
-            if nm == "GlassTinted":
-                col = [0.018, 0.024, 0.030]
+            nm = slot.material.name.split(".")[0]
+            if nm in SKIP_CAR_MAT_NAMES:
+                continue
+            bsdf = None
+            if slot.material.use_nodes and slot.material.node_tree is not None:
+                bsdf = next((n for n in slot.material.node_tree.nodes if n.type == "BSDF_PRINCIPLED"), None)
+
+            is_paint = nm in PAINT_MAT_NAMES
+            is_glass = nm in GLASS_MAT_NAMES
+            is_headlight = nm in HEADLIGHT_MAT_NAMES
+            is_taillight = nm in TAILLIGHT_MAT_NAMES
+
             me = o.data.copy()
             part = bpy.data.objects.new("part", me)
             bpy.context.scene.collection.objects.link(part)
             part.matrix_world = o.matrix_world
-            import bmesh
             bm = bmesh.new()
             bm.from_mesh(me)
             bmesh.ops.delete(bm, geom=[f for f in bm.faces if f.material_index != i], context="FACES")
+            if not bm.faces:
+                bm.free()
+                bpy.data.objects.remove(part)
+                bpy.data.meshes.remove(me)
+                continue
             bmesh.ops.remove_doubles(bm, verts=bm.verts, dist=0.0008)
+            tri_count = sum(max(len(f.verts) - 2, 1) for f in bm.faces)
             bm.to_mesh(me)
             bm.free()
-            if nm in ratio:
-                mod = part.modifiers.new("d", "DECIMATE")
-                mod.ratio = ratio[nm]
+
+            if tri_count >= DECIMATE_MIN_TRIS:
+                if is_paint:
+                    ratio = DECIMATE_RATIOS.get(nm, 0.55)
+                elif is_interior:
+                    ratio = 0.35
+                elif is_wheel:
+                    ratio = 0.40
+                else:
+                    ratio = DECIMATE_RATIOS.get(nm, 0.40)
+                if ratio < 0.999:
+                    mod = part.modifiers.new("d", "DECIMATE")
+                    mod.decimate_type = "COLLAPSE"
+                    mod.ratio = ratio
+                    mod.delimit = {"UV"}
+
             ev = part.evaluated_get(bpy.context.evaluated_depsgraph_get())
             em = ev.to_mesh()
             em.calc_loop_triangles()
-            if len(em.loop_triangles):
-                v = np.array([o.matrix_world @ q.co for q in em.vertices])
-                F = np.array([t.vertices[:] for t in em.loop_triangles])
+            n_tris = len(em.loop_triangles)
+            if n_tris:
+                v = np.array([o.matrix_world @ q.co for q in em.vertices], dtype=np.float64)
+                F = np.array([t.vertices[:] for t in em.loop_triangles], dtype=np.int32)
+                tri_loops = np.empty(n_tris * 3, dtype=np.int32)
+                em.loop_triangles.foreach_get("loops", tri_loops)
+                tri_loops = tri_loops.reshape(n_tris, 3)
+                if neg_scale:
+                    F = F[:, ::-1]
+                    tri_loops = tri_loops[:, ::-1]
                 P = v[F]
                 fn = np.cross(P[:, 1] - P[:, 0], P[:, 2] - P[:, 0])
                 un = fn / np.maximum(np.linalg.norm(fn, axis=1, keepdims=True), 1e-12)
                 # Smooth across edges under 40 degrees
                 around = defaultdict(list)
-                for t, f in enumerate(F.tolist()):
+                for t_idx, f in enumerate(F.tolist()):
                     for q in f:
-                        around[q].append(t)
-                N = np.array([[(fn[[k for k in around[q] if un[k] @ un[t] > 0.766]]).sum(0) for q in f] for t, f in enumerate(F.tolist())])
+                        around[q].append(t_idx)
+                N = np.array([[(fn[[k for k in around[q] if un[k] @ un[t_idx] > 0.766]]).sum(0) for q in f]
+                              for t_idx, f in enumerate(F.tolist())], dtype=np.float64)
                 N = N.reshape(-1, 3, 3)
                 N /= np.maximum(np.linalg.norm(N, axis=2, keepdims=True), 1e-12)
-                batch.add(P, N, col, bsdf.inputs["Roughness"].default_value, min(bsdf.inputs["Metallic"].default_value, 0.9),
-                          1.0 if nm == "BodyPaint" else 0.0)
+
+                tri_uv = None
+                uv_layer = em.uv_layers.active
+                if uv_layer is not None and len(uv_layer.data) == len(em.loops) and len(em.loops) > 0:
+                    all_uv = np.empty(len(em.loops) * 2, dtype=np.float32)
+                    uv_layer.data.foreach_get("uv", all_uv)
+                    tri_uv = all_uv.reshape(len(em.loops), 2)[tri_loops]
+
+                if is_paint:
+                    col = [1.0, 1.0, 1.0]
+                    rough = 0.22
+                    metal = 0.38
+                    paint_flag = 1.0
+                elif is_glass:
+                    col = [0.025, 0.032, 0.042]
+                    rough = 0.06
+                    metal = 0.25
+                    paint_flag = 0.0
+                elif is_headlight:
+                    col = [0.88, 0.92, 0.96]
+                    rough = 0.08
+                    metal = 0.05
+                    paint_flag = 0.0
+                elif is_taillight:
+                    col = [0.58, 0.03, 0.03]
+                    rough = 0.10
+                    metal = 0.05
+                    paint_flag = 0.0
+                else:
+                    paint_flag = 0.0
+                    # Sample packed albedo/ORM atlas per triangle corner when textured (preserves tires, alloy wheels, trim, chrome)
+                    alb_img, _, _ = _trace_image_socket(bsdf.inputs["Base Color"] if bsdf else None)
+                    sampled_alb = _sample_image_uv(alb_img, tri_uv, img_cache)
+                    if sampled_alb is not None:
+                        rgb = sampled_alb[..., :3].astype(np.float64)
+                        if alb_img.colorspace_settings.name == "sRGB":
+                            rgb = _srgb_to_linear(rgb)
+                        lum = rgb[..., 0] * 0.2126 + rgb[..., 1] * 0.7152 + rgb[..., 2] * 0.0722
+                        col = np.where((lum < 0.032)[..., None], np.maximum(rgb, 0.026), rgb)
+                    elif bsdf is not None and not bsdf.inputs["Base Color"].is_linked:
+                        col = list(bsdf.inputs["Base Color"].default_value)[:3]
+                    elif nm == "TireRubber":
+                        col = [0.042, 0.044, 0.048]
+                    elif nm in ("WheelAlloy", "ChromeTrim"):
+                        col = [0.76, 0.78, 0.82]
+                    else:
+                        col = [0.065, 0.068, 0.074]
+
+                    r_img, r_chan, r_scale = _trace_image_socket(bsdf.inputs["Roughness"] if bsdf else None, default_chan=1)
+                    sampled_r = _sample_image_uv(r_img, tri_uv, img_cache)
+                    if sampled_r is not None and r_chan is not None:
+                        rough = np.clip(sampled_r[..., r_chan].astype(np.float64) * r_scale, 0.06, 0.95)
+                    elif bsdf is not None and not bsdf.inputs["Roughness"].is_linked:
+                        rough = float(np.clip(bsdf.inputs["Roughness"].default_value, 0.06, 0.95))
+                    elif nm == "TireRubber":
+                        rough = 0.82
+                    elif nm in ("WheelAlloy", "ChromeTrim"):
+                        rough = 0.20
+                    else:
+                        rough = 0.65
+
+                    m_img, m_chan, m_scale = _trace_image_socket(bsdf.inputs["Metallic"] if bsdf else None, default_chan=2)
+                    sampled_m = _sample_image_uv(m_img, tri_uv, img_cache)
+                    if sampled_m is not None and m_chan is not None:
+                        metal = np.clip(sampled_m[..., m_chan].astype(np.float64) * m_scale, 0.0, 0.90)
+                    elif bsdf is not None and not bsdf.inputs["Metallic"].is_linked:
+                        metal = float(np.clip(bsdf.inputs["Metallic"].default_value, 0.0, 0.90))
+                    elif nm in ("WheelAlloy", "ChromeTrim"):
+                        metal = 0.88
+                    else:
+                        metal = 0.05
+
+                batch.add(P, N, col, rough, metal, paint_flag)
             ev.to_mesh_clear()
             bpy.data.objects.remove(part)
+            bpy.data.meshes.remove(me)
     for o in new:
         bpy.data.objects.remove(o)
+
+    if not batch.pos:
+        raise RuntimeError(f"car_template({glb}): no mesh geometry baked for {name}")
+    # Normalize tire contact plane to exact Z=0.000 in Blender (= min_y=0.000 in Godot Y-up GLB)
+    min_z = min(float(p[:, :, 2].min()) for p in batch.pos)
+    if abs(min_z) > 1e-6:
+        for p in batch.pos:
+            p[:, :, 2] -= min_z
+    min_z_after = min(float(p[:, :, 2].min()) for p in batch.pos)
+    assert abs(min_z_after) < 1e-5, f"{name}: min_z={min_z_after} != 0"
     ob = batch.to_object(name, mat)
     return ob, batch.count()
 
@@ -1338,8 +1552,7 @@ def main():
         hero.to_object("ParkingLots_FredMeyerHero", mat, tuple(o))
         tris["ParkingLots_FredMeyerHero"] = hero.count()
     pm = prop_material()
-    for glb, nm in (("v10_veh_subaru_outback.glb", "ParkedCar_Subaru"), ("v10_veh_toyota_prius.glb", "ParkedCar_Prius"),
-                    ("v10_veh_rivian_suv.glb", "ParkedCar_Rivian")):
+    for glb, nm in CAR_MODELS:
         tris[nm] = car_template(glb, nm, pm)[1]
     tris["LotLightPole"] = pole_template(pm)[1]
 
@@ -1406,6 +1619,14 @@ def report(lots, W, tris, skipped, info):
     j = json.loads(b[20:20 + jl])
     for m in j["meshes"]:
         assert len(m["primitives"]) == 1, m["name"]
+    for nd in j["nodes"]:
+        if nd.get("name", "").startswith("ParkedCar_") and "mesh" in nd:
+            pr = j["meshes"][nd["mesh"]]["primitives"][0]
+            pos_acc = j["accessors"][pr["attributes"]["POSITION"]]
+            min_y = float(pos_acc["min"][1])
+            sz = [round(pos_acc["max"][k] - pos_acc["min"][k], 2) for k in range(3)]
+            print(f"   {nd['name']:<28} min_y={min_y:.4f} size={sz}")
+            assert abs(min_y) < 1e-3, f"{nd['name']} min_y={min_y}"
     for im in j["images"]:
         v = j["bufferViews"][im["bufferView"]]
         raw = b[20 + jl + 8 + v.get("byteOffset", 0):][:v["byteLength"]]

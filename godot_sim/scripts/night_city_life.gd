@@ -52,16 +52,60 @@ const ARCH_FADE_MARGIN: float = 20.0
 const ARCH_GUTTER_BASE_H: float = 4.60
 const ARCH_BAND_QUOTAS: Array[int] = [28, 28, 28, 28]  # Station 9 / Hawthorne / Sunnyside / Belmont (~80-112 houses)
 
-# [glb, half_width, half_length, height, spawn weight] measured from the GLB AABBs
+# [glb, half width incl. mirrors, half length, height, spawn weight, body half width, v10 stand-in used only if the glb is
+# missing]. Sizes are measured from the GLBs with the airbags left out.
 const CAR_MODELS: Dictionary = {
-	"subaru_v10": ["res://assets_v4/v10_veh_subaru_outback.glb", 0.94, 2.43, 1.72, 0.28],
-	"prius_v10":  ["res://assets_v4/v10_veh_toyota_prius.glb",   0.90, 2.28, 1.45, 0.26],
-	"rivian_v10": ["res://assets_v4/v10_veh_rivian_suv.glb",     1.01, 2.53, 1.86, 0.22],
-	"tesla":      ["res://assets_v4/v10_veh_toyota_prius.glb",   0.90, 2.28, 1.45, 0.06],
-	"sedan":      ["res://assets_v4/v10_veh_subaru_outback.glb", 0.94, 2.43, 1.72, 0.06],
-	"suv":        ["res://assets_v4/v10_veh_rivian_suv.glb",     1.01, 2.53, 1.86, 0.06],
-	"hatch":      ["res://assets_v4/v10_veh_toyota_prius.glb",   0.90, 2.28, 1.45, 0.02],
-	"van":        ["res://assets_v4/v10_veh_delivery_van.glb",   1.08, 3.05, 2.65, 0.04],
+	"subaru_outback":   ["res://assets_v4/v15_car_subaru_outback.glb",   1.13, 2.48, 1.66, 0.20, 0.92, "res://assets_v4/v10_veh_subaru_outback.glb"],
+	"toyota_prius":     ["res://assets_v4/v15_car_toyota_prius.glb",     1.09, 2.33, 1.46, 0.17, 0.88, "res://assets_v4/v10_veh_toyota_prius.glb"],
+	"honda_crv":        ["res://assets_v4/v15_car_honda_crv.glb",        1.13, 2.39, 1.68, 0.14, 0.93, "res://assets_v4/v10_veh_subaru_outback.glb"],
+	"rivian_r1s":       ["res://assets_v4/v15_car_rivian_r1s.glb",       1.12, 2.66, 1.92, 0.12, 0.99, "res://assets_v4/v10_veh_rivian_suv.glb"],
+	"ford_f150":        ["res://assets_v4/v15_car_ford_f150.glb",        1.15, 2.86, 1.98, 0.11, 1.00, "res://assets_v4/v10_veh_rivian_suv.glb"],
+	"sprinter_van":     ["res://assets_v4/v15_car_sprinter_van.glb",     1.14, 3.03, 2.68, 0.07, 1.05, "res://assets_v4/v10_veh_delivery_van.glb"],
+	# V16 Phase 2: 5-Star Tesla Fleet (weights sum cleanly to 1.00; gracefully skipped if GLB missing on disk)
+	"tesla_modely":     ["res://assets_v4/v15_car_tesla_modely.glb",     1.07, 2.38, 1.62, 0.11, 0.96, ""],
+	"tesla_cybertruck": ["res://assets_v4/v15_car_tesla_cybertruck.glb", 1.12, 2.84, 1.79, 0.05, 1.02, ""],
+	"tesla_cybercab":   ["res://assets_v4/v15_car_tesla_cybercab.glb",   1.00, 2.21, 1.44, 0.03, 0.94, ""],
+}
+
+## Models whose native GLB finish must be preserved (30X brushed stainless on Cybertruck, champagne-gold on Cybercab).
+const NATIVE_FINISH_MODELS: Array[String] = ["tesla_cybertruck", "tesla_cybercab"]
+
+## Pacific Northwest clearcoat paints: name -> [colour, metallic, roughness]. TrafficManager paints its cars from this table too.
+const PAINT_PALETTE: Dictionary = {
+	"pearl_white":       [Color(0.93, 0.93, 0.90), 0.25, 0.20],
+	"forest_green":      [Color(0.06, 0.23, 0.13), 0.40, 0.22],
+	"slate_blue":        [Color(0.20, 0.35, 0.52), 0.45, 0.22],
+	"midnight_navy":     [Color(0.05, 0.09, 0.25), 0.45, 0.20],
+	"ruby_red":          [Color(0.40, 0.03, 0.08), 0.45, 0.20],
+	"metallic_silver":   [Color(0.70, 0.71, 0.72), 0.55, 0.24],
+	"sandstone_bronze":  [Color(0.54, 0.41, 0.27), 0.50, 0.25],
+	"charcoal_graphite": [Color(0.20, 0.20, 0.22), 0.50, 0.24],
+	"obsidian_black":    [Color(0.025, 0.025, 0.03), 0.30, 0.18],
+	"burnt_copper":      [Color(0.64, 0.26, 0.07), 0.50, 0.22],
+	"sage_green":        [Color(0.42, 0.52, 0.38), 0.35, 0.26],
+	"ice_silver":        [Color(0.81, 0.85, 0.88), 0.50, 0.22],
+	"royal_blue":        [Color(0.04, 0.18, 0.58), 0.45, 0.20],
+	"crimson":           [Color(0.68, 0.04, 0.05), 0.35, 0.20],
+	# Authentic 6-colour Tesla Model Y factory palette
+	"tesla_pearl_white": [Color(0.95, 0.95, 0.93), 0.22, 0.16],
+	"tesla_stealth_grey":[Color(0.24, 0.25, 0.27), 0.55, 0.22],
+	"tesla_deep_blue":   [Color(0.05, 0.14, 0.34), 0.52, 0.18],
+	"tesla_ultra_red":   [Color(0.62, 0.05, 0.06), 0.48, 0.16],
+	"tesla_solid_black": [Color(0.025, 0.025, 0.03), 0.28, 0.15],
+	"tesla_quicksilver": [Color(0.68, 0.70, 0.73), 0.68, 0.19],
+}
+
+## Which paints each model is sold in, and how often: model -> {paint: weight}
+const MODEL_PAINTS: Dictionary = {
+	"subaru_outback":   {"forest_green": 0.22, "slate_blue": 0.18, "pearl_white": 0.15, "ruby_red": 0.14, "sandstone_bronze": 0.11, "sage_green": 0.08, "burnt_copper": 0.07, "obsidian_black": 0.05},
+	"toyota_prius":     {"pearl_white": 0.18, "royal_blue": 0.16, "crimson": 0.15, "sage_green": 0.13, "slate_blue": 0.12, "metallic_silver": 0.10, "ice_silver": 0.08, "obsidian_black": 0.08},
+	"honda_crv":        {"ruby_red": 0.19, "midnight_navy": 0.18, "pearl_white": 0.16, "forest_green": 0.13, "sandstone_bronze": 0.12, "royal_blue": 0.10, "metallic_silver": 0.07, "charcoal_graphite": 0.05},
+	"rivian_r1s":       {"forest_green": 0.24, "royal_blue": 0.17, "pearl_white": 0.17, "burnt_copper": 0.14, "sandstone_bronze": 0.11, "crimson": 0.09, "charcoal_graphite": 0.08},
+	"ford_f150":        {"midnight_navy": 0.22, "crimson": 0.21, "pearl_white": 0.18, "obsidian_black": 0.13, "metallic_silver": 0.10, "burnt_copper": 0.08, "forest_green": 0.08},
+	"sprinter_van":     {"pearl_white": 0.50, "metallic_silver": 0.16, "charcoal_graphite": 0.14, "ice_silver": 0.08, "midnight_navy": 0.07, "sandstone_bronze": 0.05},
+	"tesla_modely":     {"tesla_pearl_white": 0.26, "tesla_stealth_grey": 0.22, "tesla_deep_blue": 0.14, "tesla_ultra_red": 0.14, "tesla_solid_black": 0.12, "tesla_quicksilver": 0.12},
+	"tesla_cybertruck": {"raw_stainless": 1.0},
+	"tesla_cybercab":   {"champagne_gold": 1.0},
 }
 
 # [street, car quota, anchor x, anchor z] — cars fill outward from each anchor
@@ -259,10 +303,13 @@ var _wd: WorldData
 var _wx: WeatherLightingController
 var _rng := RandomNumberGenerator.new()
 
-var _car_scenes: Dictionary = {}          # key -> PackedScene
+var _car_kits: Dictionary = {}            # model key -> {path, mesh, paint (surface index or -1), wheels}: one merged mesh per model
+var _car_mats: Dictionary = {}            # paint name or lens kind -> StandardMaterial3D shared by every parked car
+var _paint_rng := RandomNumberGenerator.new()      # Its own stream, so paint never changes where cars or lit windows end up
+var _last_paint := ""
 var _car_body: StaticBody3D
 var _car_positions: Array[Vector2] = []
-var _pending_cars: Array = []             # Cars awaiting grounding: {model, pos, dir, road, tint}
+var _pending_cars: Array = []             # Cars awaiting grounding: {model, pos, dir, road, paint}
 var _keepout: Dictionary = {}             # KEEPOUT_CELL cell -> Array of [a: Vector2, b: Vector2, street: String, clearance: float]
 var _street_points: Dictionary = {}       # 48 m cell -> Array[Vector2] sampled along every street
 var _hydrant_xz: Array[Vector2] = []
@@ -311,6 +358,7 @@ func setup(wd: WorldData, wx: WeatherLightingController, instances_dict: Diction
 	_wx = wx
 	_rng.seed = 9092025
 	_arch_rng.seed = 12092026
+	_paint_rng.seed = 16022027
 	_index_ai_facades(instances_dict)
 	_build_parked_cars(instances_dict)
 	_build_windows_and_porches(instances_dict)
@@ -345,14 +393,18 @@ func setup(wd: WorldData, wx: WeatherLightingController, instances_dict: Diction
 func _build_parked_cars(instances_dict: Dictionary) -> void:
 	for key: String in CAR_MODELS:
 		var path: String = CAR_MODELS[key][0]
-		if ResourceLoader.exists(path):
-			var sc := load(path) as PackedScene
-			if sc:
-				_car_scenes[key] = sc
+		if not ResourceLoader.exists(path):
+			path = CAR_MODELS[key][6]
+		if path.is_empty():
+			continue
+		var kit := _build_car_kit(path, key in NATIVE_FINISH_MODELS)
+		if not kit.is_empty():
+			_car_kits[key] = kit
 	stats["curb_cars"] = 0
 	stats["driveway_cars"] = 0
 	stats["curb_by_street"] = {}
-	if _car_scenes.is_empty():
+	stats["car_paints"] = {}
+	if _car_kits.is_empty():
 		push_warning("NightCityLifeController: no parked car GLBs found")
 		return
 
@@ -596,17 +648,17 @@ func _point_at(line: PackedVector2Array, s: float) -> Vector2:
 
 func _pick_model(avoid: String) -> String:
 	var total := 0.0
-	for key: String in _car_scenes:
+	for key: String in _car_kits:
 		if key != avoid:
 			total += float(CAR_MODELS[key][4])
 	var r := _rng.randf() * total
-	for key: String in _car_scenes:
+	for key: String in _car_kits:
 		if key == avoid:
 			continue
 		r -= float(CAR_MODELS[key][4])
 		if r <= 0.0:
 			return key
-	return "" if _car_scenes.is_empty() else str(_car_scenes.keys()[0])
+	return "" if _car_kits.is_empty() else str(_car_kits.keys()[0])
 
 
 func _try_place_curb_car(street: String, line: PackedVector2Array, s: float, side: float, model: String) -> bool:
@@ -651,7 +703,7 @@ func _try_place_curb_car(street: String, line: PackedVector2Array, s: float, sid
 					return false   # Keep driveways and alleys open
 
 	var yawed := dir.rotated(deg_to_rad(_rng.randf_range(-1.0, 1.0)))
-	_queue_car(model, pos, yawed, true, Color.WHITE)
+	_queue_car(model, pos, yawed, true, _pick_paint(model))
 	return true
 
 
@@ -660,30 +712,49 @@ func _place_driveway_cars() -> void:
 	#   1734 — maroon minivan side-on in the front yard, nose south
 	#   1800 — dark SUV + dark hatchback side by side, nose-in on the shared north driveway
 	var specs := [
-		["suv",   Vector2(-20.4, 37.9), Vector2(0.0, 1.0), Color(0.24, 0.035, 0.05)],
-		["suv",   Vector2(-20.9, 45.55), Vector2(1.0, 0.0), Color(0.23, 0.24, 0.27)],
-		["hatch", Vector2(-20.6, 48.15), Vector2(1.0, 0.0), Color(0.20, 0.22, 0.24)],
+		["honda_crv",    Vector2(-20.4, 37.9), Vector2(0.0, 1.0), "ruby_red"],
+		["rivian_r1s",   Vector2(-20.9, 45.55), Vector2(1.0, 0.0), "charcoal_graphite"],
+		["toyota_prius", Vector2(-20.6, 48.15), Vector2(1.0, 0.0), "obsidian_black"],
 	]
 	for sp in specs:
-		if _car_scenes.has(sp[0]):
+		if _car_kits.has(sp[0]):
 			_queue_car(sp[0], sp[1], sp[2], false, sp[3])
 			stats["driveway_cars"] = int(stats["driveway_cars"]) + 1
 
 
-func _queue_car(model: String, pos: Vector2, dir: Vector2, on_road: bool, tint: Color) -> void:
-	_pending_cars.append({"model": model, "pos": pos, "dir": dir, "road": on_road, "tint": tint})
+func _pick_paint(model: String) -> String:
+	## Weighted for the model, and never the colour of the car placed just before it.
+	var paints: Dictionary = MODEL_PAINTS[model]
+	if paints.size() == 1:
+		return str(paints.keys()[0])
+	var total := 0.0
+	for nm: String in paints:
+		if nm != _last_paint:
+			total += float(paints[nm])
+	var r := _paint_rng.randf() * total
+	var pick := ""
+	for nm: String in paints:
+		if nm == _last_paint:
+			continue
+		pick = nm
+		r -= float(paints[nm])
+		if r <= 0.0:
+			break
+	_last_paint = pick
+	return pick
+
+
+func _queue_car(model: String, pos: Vector2, dir: Vector2, on_road: bool, paint: String) -> void:
+	_pending_cars.append({"model": model, "pos": pos, "dir": dir, "road": on_road, "paint": paint})
 	_car_positions.append(pos)
 
 
 func _wheel_points(car: Dictionary) -> Array[Vector2]:
-	var half_w: float = CAR_MODELS[car["model"]][1]
-	var half_l: float = CAR_MODELS[car["model"]][2]
+	var at: Vector3 = _car_kits[car["model"]]["wheels"]
 	var pos: Vector2 = car["pos"]
 	var dir: Vector2 = car["dir"]
-	var right := Vector2(-dir.y, dir.x)
-	var ax := half_l * 0.64
-	var tr := minf(half_w * 0.80, 0.95)
-	return [pos + dir * ax - right * tr, pos + dir * ax + right * tr, pos - dir * ax - right * tr, pos - dir * ax + right * tr]
+	var side := Vector2(-dir.y, dir.x) * at.x
+	return [pos - dir * at.y - side, pos - dir * at.y + side, pos - dir * at.z - side, pos - dir * at.z + side]
 
 
 func _ground_and_spawn_cars() -> void:
@@ -713,7 +784,7 @@ func _ground_and_spawn_cars() -> void:
 				h = _wd.sample_height(q.x, q.y) + 0.04
 				missed += 1
 			wheels.append(Vector3(q.x, h, q.y))
-		_spawn_car(car["model"], car["pos"], wheels, car["tint"])
+		_spawn_car(car["model"], car["pos"], wheels, car["paint"])
 	_pending_cars.clear()
 	stats["wheels_on_dem_fallback"] = missed
 
@@ -780,8 +851,8 @@ func _raster_mesh_heights(node: Node, parent_xf: Transform3D, points: Array[Vect
 		_raster_mesh_heights(child, xf, points, near, dem, best)
 
 
-func _spawn_car(model: String, pos: Vector2, wheels: Array[Vector3], tint: Color) -> void:
-	var half_w: float = CAR_MODELS[model][1]
+func _spawn_car(model: String, pos: Vector2, wheels: Array[Vector3], paint: String) -> void:
+	var kit: Dictionary = _car_kits[model]
 	var half_l: float = CAR_MODELS[model][2]
 	var height: float = CAR_MODELS[model][3]
 	# Hill pitch + cross slope from the four contact heights (wheels: FL, FR, RL, RR)
@@ -790,56 +861,161 @@ func _spawn_car(model: String, pos: Vector2, wheels: Array[Vector3], tint: Color
 	rgt = (rgt - fwd * rgt.dot(fwd)).normalized()
 	var z_axis := -fwd
 	var basis_c := Basis(rgt, z_axis.cross(rgt), z_axis)   # Model nose is -Z
-	var y := (wheels[0].y + wheels[1].y + wheels[2].y + wheels[3].y) * 0.25 + 0.005
+	# The tyres touch Y = 0 in the kit mesh, so its origin goes on the contact plane. The axles need not be centred on it.
+	var at: Vector3 = kit["wheels"]
+	var touch := (wheels[0] + wheels[1] + wheels[2] + wheels[3]) * 0.25
+	var y := (touch - basis_c.z * ((at.y + at.z) * 0.5)).y
 	var xf := Transform3D(basis_c, Vector3(pos.x, y, pos.y))
 
-	var inst := (_car_scenes[model] as PackedScene).instantiate() as Node3D
-	inst.transform = xf
+	var car := Node3D.new()
+	car.name = "Parked_%s_%d" % [model, _car_body.get_child_count()]
+	car.scene_file_path = kit["path"]      # How VehicleCrashPhysics & WorldDestructionAndFire recognise a parked car
+	car.transform = xf
+	var mi := MeshInstance3D.new()
+	mi.name = "Body"
+	mi.mesh = kit["mesh"]
+	if int(kit["paint"]) >= 0 and _car_mats.has(paint):
+		mi.set_surface_override_material(kit["paint"], _car_mats[paint])
+	mi.visibility_range_end = CAR_CULL_DIST
+	mi.visibility_range_end_margin = 20.0
 	var cast_sh := pos.distance_to(ST9_LOT_CENTER) <= CAR_SHADOW_RADIUS
-	_configure_car_visuals(inst, tint, cast_sh)
-	add_child(inst)
+	mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON if cast_sh else GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	car.add_child(mi)
+	add_child(car)
+	var paints: Dictionary = stats["car_paints"]
+	paints[paint] = int(paints.get(paint, 0)) + 1
 
 	var cs := CollisionShape3D.new()
 	var bx := BoxShape3D.new()
-	var body_w := minf(half_w * 2.0 - 0.14, 2.6)   # Trim the wing mirrors off the solid hull
-	bx.size = Vector3(body_w, height * 0.94, half_l * 2.0 - 0.06)
+	bx.size = Vector3(float(CAR_MODELS[model][5]) * 2.0, height * 0.94, half_l * 2.0 - 0.06)   # No wing mirrors on the solid hull
 	cs.shape = bx
 	cs.transform = xf * Transform3D(Basis.IDENTITY, Vector3(0.0, bx.size.y * 0.5 + 0.02, 0.0))
 	_car_body.add_child(cs)
 
 
-func _configure_car_visuals(node: Node, tint: Color, cast_sh: bool = false) -> void:
-	if node is GeometryInstance3D:
-		var gi := node as GeometryInstance3D
-		gi.visibility_range_end = CAR_CULL_DIST
-		gi.visibility_range_end_margin = 20.0
-		gi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON if cast_sh else GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-	if node is MeshInstance3D:
-		var mi := node as MeshInstance3D
-		if mi.mesh:
-			for i in range(mi.mesh.get_surface_count()):
-				var mat := mi.get_active_material(i)
-				if mat is StandardMaterial3D:
-					var sm := mat as StandardMaterial3D
-					var nm := sm.resource_name.to_lower()
-					if "glass" in nm or "window" in nm:
-						var gdup := sm.duplicate() as StandardMaterial3D
-						gdup.transparency = BaseMaterial3D.TRANSPARENCY_DISABLED
-						gdup.cull_mode = BaseMaterial3D.CULL_BACK
-						gdup.albedo_color = Color(0.025, 0.036, 0.050, 1.0)
-						gdup.metallic = 0.22
-						gdup.roughness = 0.045
-						gdup.metallic_specular = 1.0
-						gdup.clearcoat_enabled = true
-						gdup.clearcoat = 1.0
-						gdup.clearcoat_roughness = 0.02
-						mi.set_surface_override_material(i, gdup)
-					elif tint != Color.WHITE:
-						var dup := sm.duplicate() as StandardMaterial3D
-						dup.albedo_color = dup.albedo_color * tint
-						mi.set_surface_override_material(i, dup)
+func _build_car_kit(path: String, preserve_native_finish: bool = false) -> Dictionary:
+	## A parked car never opens a door or turns a wheel, so its ~19 parts become one mesh with a surface per material: a
+	## handful of draws instead of ~35. Airbags are left out, the tyres stand on Y = 0 and the length is centred on Z = 0.
+	if not ResourceLoader.exists(path):
+		return {}
+	var scene := load(path) as PackedScene
+	if scene == null:
+		return {}
+	var root := scene.instantiate()
+	var parts: Array = []                  # [Mesh, Transform3D]
+	var axles: Dictionary = {}             # Wheel_FL.. -> hub
+	_collect_car_parts(root, Transform3D.IDENTITY, parts, axles)
+	root.free()
+	if parts.is_empty():
+		return {}
+
+	var box := AABB()
+	for i in range(parts.size()):
+		var b := (parts[i][1] as Transform3D) * (parts[i][0] as Mesh).get_aabb()
+		box = b if i == 0 else box.merge(b)
+	var shift := Transform3D(Basis.IDENTITY, Vector3(0.0, -box.position.y, -box.get_center().z))
+
+	var tools: Dictionary = {}             # material -> SurfaceTool
+	var paint_mat: Material = null
+	for part: Array in parts:
+		var mesh: Mesh = part[0]
+		for s in range(mesh.get_surface_count()):
+			var mat := _parked_material(mesh.surface_get_material(s))
+			if not preserve_native_finish and mat != null and _is_paint(mat):
+				paint_mat = mat
+			if not tools.has(mat):
+				var st := SurfaceTool.new()
+				st.begin(Mesh.PRIMITIVE_TRIANGLES)
+				tools[mat] = st
+			(tools[mat] as SurfaceTool).append_from(mesh, s, shift * (part[1] as Transform3D))
+	if paint_mat != null:
+		_build_paints(paint_mat as StandardMaterial3D)
+
+	var im := ImporterMesh.new()           # Unlike ArrayMesh it can make LODs, which the merged parts would otherwise lose
+	var paint_surface := -1
+	for mat: Material in tools:
+		if not preserve_native_finish and mat == paint_mat and mat != null:
+			paint_surface = im.get_surface_count()
+		im.add_surface(Mesh.PRIMITIVE_TRIANGLES, (tools[mat] as SurfaceTool).commit_to_arrays(), [], {}, mat, mat.resource_name if mat != null else "")
+	im.generate_lods(25.0, 60.0, [])
+
+	var wheels := Vector3(box.size.x * 0.40, -box.size.z * 0.32, box.size.z * 0.32)   # half track, front axle z, rear axle z
+	if axles.size() == 4:
+		var fl: Vector3 = shift * (axles["Wheel_FL"] as Vector3)
+		var rr: Vector3 = shift * (axles["Wheel_RR"] as Vector3)
+		wheels = Vector3(absf(rr.x - fl.x) * 0.5, fl.z, rr.z)
+	return {"path": path, "mesh": im.get_mesh(), "paint": paint_surface, "wheels": wheels}
+
+
+func _collect_car_parts(node: Node, parent_xf: Transform3D, parts: Array, axles: Dictionary) -> void:
+	if node.name.begins_with("Airbag_"):
+		return
+	var xf := parent_xf
+	if node is Node3D:
+		xf = parent_xf * (node as Node3D).transform
+	if str(node.name) in ["Wheel_FL", "Wheel_FR", "Wheel_RL", "Wheel_RR"]:
+		axles[str(node.name)] = xf.origin
+	if node is MeshInstance3D and (node as MeshInstance3D).mesh != null:
+		parts.append([(node as MeshInstance3D).mesh, xf])
 	for c in node.get_children():
-		_configure_car_visuals(c, tint, cast_sh)
+		_collect_car_parts(c, xf, parts, axles)
+
+
+func _is_paint(mat: Material) -> bool:
+	return "Car_Paint" in mat.resource_name or "BodyPaint" in mat.resource_name
+
+
+func _parked_material(src: Material) -> Material:
+	## Glass and lamp lenses are shared by all models. Paint, rubber, alloy & trim keep the material they came with.
+	if not (src is StandardMaterial3D) or _is_paint(src):
+		return src
+	var nm := src.resource_name.to_lower()
+	if not ("glass" in nm or "window" in nm):
+		return src
+	var kind := "Car_Glass"
+	if "headlight" in nm:
+		kind = "Headlight_Glass"
+	elif "taillight" in nm:
+		kind = "Taillight_Glass"
+	if not _car_mats.has(kind):
+		var m := StandardMaterial3D.new()
+		m.resource_name = kind
+		m.albedo_color = {"Car_Glass": Color(0.03, 0.045, 0.06, 0.44), "Headlight_Glass": Color(0.90, 0.93, 0.96), "Taillight_Glass": Color(0.60, 0.025, 0.02)}[kind]
+		m.metallic = 0.16 if kind == "Car_Glass" else 0.05
+		m.roughness = 0.045
+		m.metallic_specular = 1.0 if kind == "Car_Glass" else 0.6
+		m.clearcoat_enabled = true
+		m.clearcoat = 1.0
+		m.clearcoat_roughness = 0.02
+		if kind == "Car_Glass":
+			m.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+			m.cull_mode = BaseMaterial3D.CULL_DISABLED
+		else:
+			m.cull_mode = BaseMaterial3D.CULL_DISABLED
+		_car_mats[kind] = m
+	return _car_mats[kind]
+
+
+func _build_paints(src: StandardMaterial3D) -> void:
+	## One material per palette colour for the whole city. The GLB paint maps are a flat white swatch whose UVs differ per
+	## model, so they are dropped: that is what lets every model share the same set.
+	if _car_mats.has(PAINT_PALETTE.keys()[0]):
+		return
+	for nm: String in PAINT_PALETTE:
+		var m := src.duplicate() as StandardMaterial3D
+		m.resource_name = "Car_Paint_" + nm
+		m.albedo_texture = null
+		m.metallic_texture = null
+		m.roughness_texture = null
+		m.normal_enabled = false
+		m.normal_texture = null
+		m.albedo_color = PAINT_PALETTE[nm][0]
+		m.metallic = PAINT_PALETTE[nm][1]
+		m.roughness = PAINT_PALETTE[nm][2]
+		m.clearcoat_enabled = true
+		m.clearcoat = 1.0
+		m.clearcoat_roughness = 0.05
+		_car_mats[nm] = m
 
 
 # =============================================================================

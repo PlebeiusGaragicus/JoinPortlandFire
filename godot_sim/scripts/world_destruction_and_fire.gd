@@ -175,6 +175,24 @@ const STANDALONE: Dictionary = {
 	"v10_veh_rivian_suv": ["car", "PARKED CAR", "vehicle", Vector3(1.01, 1.86, 2.53), 0.45, Color(0.26, 0.34, 0.30)],
 	"v10_veh_delivery_van": ["car", "DELIVERY VAN", "vehicle", Vector3(1.08, 2.65, 3.05), 0.45, Color(0.84, 0.84, 0.82)],
 	"v10_veh_ppb_interceptor": ["car", "POLICE CAR", "vehicle", Vector3(0.98, 1.82, 2.50), 0.45, Color(0.10, 0.11, 0.13)],
+	"v15_car_subaru_outback": ["car", "PARKED SUBARU", "vehicle", Vector3(0.94, 1.72, 2.43), 0.45, Color(0.18, 0.28, 0.16)],
+	"v15_car_toyota_prius": ["car", "PARKED PRIUS", "vehicle", Vector3(0.90, 1.45, 2.28), 0.45, Color(0.22, 0.40, 0.54)],
+	"v15_car_honda_crv": ["car", "PARKED CR-V", "vehicle", Vector3(0.95, 1.75, 2.35), 0.45, Color(0.45, 0.08, 0.08)],
+	"v15_car_rivian_r1s": ["car", "PARKED RIVIAN", "vehicle", Vector3(1.02, 1.92, 2.55), 0.45, Color(0.76, 0.74, 0.70)],
+	"v15_car_ford_f150": ["car", "PARKED F-150", "vehicle", Vector3(1.04, 1.98, 2.95), 0.45, Color(0.08, 0.14, 0.28)],
+	"v15_car_sprinter_van": ["car", "DELIVERY VAN", "vehicle", Vector3(1.08, 2.68, 3.05), 0.45, Color(0.92, 0.92, 0.90)],
+	"v15_ppb_interceptor": ["car", "POLICE CAR", "vehicle", Vector3(0.99, 1.82, 2.53), 0.45, Color(0.08, 0.09, 0.11)],
+	"v15_car_tesla_cybertruck": ["car", "CYBERTRUCK", "vehicle", Vector3(1.02, 1.79, 2.84), 0.45, Color(0.80, 0.82, 0.84)],
+	"v15_car_tesla_modely": ["car", "TESLA MODEL Y", "vehicle", Vector3(0.96, 1.62, 2.38), 0.45, Color(0.62, 0.05, 0.06)],
+	"v15_car_tesla_cybercab": ["car", "TESLA CYBERCAB", "vehicle", Vector3(0.94, 1.44, 2.21), 0.45, Color(0.82, 0.73, 0.54)],
+}
+
+## High-durability 5-star EVs & thermal-runaway lithium-ion battery fire profiles:
+## [max_hp, burn_duration_s, water_needed_mult, peak_temp_c]
+const EV_VEHICLE_PROFILES: Dictionary = {
+	"v15_car_tesla_cybertruck": [175.0, 360.0, 1.65, 1020.0],
+	"v15_car_tesla_modely":     [135.0, 320.0, 1.50, 980.0],
+	"v15_car_tesla_cybercab":   [130.0, 300.0, 1.45, 960.0],
 }
 
 ## Interior pieces: [label, material, height, bottom, flammability]. Everything else uses the default.
@@ -241,6 +259,8 @@ class Target:
 	var xf: Transform3D = Transform3D.IDENTITY     # unscaled, origin at the base
 	var flam: float = 0.0
 	var hp: float = 100.0
+	var max_hp: float = 100.0
+	var model_id: String = ""
 	var heat: float = 0.0
 	var heat_at: float = 0.0
 	var smashed: bool = false
@@ -728,11 +748,13 @@ func _node_target(n: Node3D) -> Target:
 	var key := "n%d" % n.get_instance_id()
 	if _targets.has(key):
 		return _targets[key]
-	var spec: Array = STANDALONE.get(n.scene_file_path.get_file().get_basename(), [])
+	var model_id := n.scene_file_path.get_file().get_basename()
+	var spec: Array = STANDALONE.get(model_id, [])
 	if spec.is_empty():
 		return null
 	var t := Target.new()
 	t.key = key
+	t.model_id = model_id
 	t.node = n
 	t.rest = n.transform
 	t.kind = spec[0]
@@ -741,6 +763,9 @@ func _node_target(n: Node3D) -> Target:
 	t.half = spec[3]
 	t.flam = spec[4]
 	t.color = spec[5]
+	if EV_VEHICLE_PROFILES.has(model_id):
+		t.max_hp = float(EV_VEHICLE_PROFILES[model_id][0])
+		t.hp = t.max_hp
 	t.xf = n.global_transform.orthonormalized()
 	if t.kind == "shelter" and _street != null:
 		t.shelter = _street.shelter_index_of(n)
@@ -946,7 +971,7 @@ func _hit_target(t: Target, at: Vector3, dir: Vector3, tool_id: String) -> Dicti
 		last_label = str({"tree": "TIMBER!", "hydrant": "HYDRANT SHEARED!", "shelter": "SHELTER SHATTERED!"}.get(t.kind, "SMASHED %s!" % t.label))
 		spawned = _smash(t, dir, true)
 	else:
-		last_label = "DAMAGED %s (%d%%)" % [t.kind.to_upper(), roundi(t.hp)]
+		last_label = "DAMAGED %s (%d%%)" % [t.kind.to_upper(), roundi(100.0 * t.hp / maxf(t.max_hp, 1.0))]
 		t.shake = 1.0
 		if not t in _shaking:
 			_shaking.append(t)
@@ -1165,7 +1190,7 @@ func spawn_car_fire(world_pos: Vector3, address: String = "") -> Dictionary:
 	f.label = "CAR FIRE"
 	f.intensity = maxf(f.intensity, 0.85)
 	f.age = maxf(f.age, 30.0)
-	f.fuel = float(FIRE["car"][1])
+	f.fuel = f.burn_duration_s
 	f.next_pop = f.age + _rng.randf_range(1.5, 3.0)
 	_char_car(car)
 	_update_char(f)
@@ -1179,7 +1204,7 @@ func spawn_car_fire(world_pos: Vector3, address: String = "") -> Dictionary:
 func _stage_car(world_pos: Vector3) -> Target:
 	while _staged.size() >= MAX_STAGED_CARS:
 		_drop_staged(_staged[0])
-	var model: String = ["v10_veh_subaru_outback", "v10_veh_toyota_prius"][_next_fire % 2]
+	var model: String = ["v15_car_subaru_outback", "v15_car_toyota_prius", "v15_car_honda_crv", "v15_car_ford_f150"][_next_fire % 4]
 	var spec: Array = STANDALONE[model]
 	var half: Vector3 = spec[3]
 	var at := world_pos
@@ -1358,6 +1383,12 @@ func _start_fire(t: Target, kind: String, at: Vector3, forced: bool, ft: FallenT
 	_next_fire += 1
 	f.kind = kind
 	f.prof = FIRE[kind]
+	if kind == "car" and t != null and EV_VEHICLE_PROFILES.has(t.model_id):
+		var ev_prof: Array = EV_VEHICLE_PROFILES[t.model_id]
+		var custom_prof: Array = (FIRE["car"] as Array).duplicate()
+		custom_prof[1] = float(ev_prof[1])                             # lithium-ion thermal-runaway burn duration
+		custom_prof[5] = float(custom_prof[5]) * float(ev_prof[2])     # extra water needed to cool EV battery pack
+		f.prof = custom_prof
 	f.seed_f = _rng.randf() * 40.0
 	if kind == "tree":
 		f.burn_duration_s = lerpf(TREE_BURN_MIN_S, TREE_BURN_MAX_S, fposmod(f.seed_f * 0.37, 1.0))
@@ -1543,7 +1574,8 @@ func step_fires(delta: float) -> void:
 			f.fuel_remaining = clampf(f.fuel / maxf(f.burn_duration_s, 1.0), 0.0, 1.0)
 			f.char_ratio = maxf(f.char_ratio, clampf(1.0 - f.fuel_remaining, 0.0, 1.0))
 			f.pyrolysis_stage = _stage_for_progress(1.0 - f.fuel_remaining)
-			f.surface_temp_c = lerpf(160.0, 820.0, f.intensity)
+			var car_peak_c := float(EV_VEHICLE_PROFILES[f.target.model_id][3]) if (f.target != null and EV_VEHICLE_PROFILES.has(f.target.model_id)) else 820.0
+			f.surface_temp_c = lerpf(160.0, car_peak_c, f.intensity)
 			if f.fuel <= 0.0:
 				f.intensity -= delta * 0.12
 				if f.intensity <= 0.03:

@@ -18,6 +18,8 @@ extends Node3D
 ##       2  bumper & a wheel come off, the hood buckles open over the engine, oil & coolant leak, steam and dark smoke
 ##       3  windshield out, airbags & cabin in view, doors & tailgate torn or thrown open; from 2.5 on a frontal wreck burns
 ##     Buses and bicycles have no kit parts: they only dent, smoke and leak.
+##   - V16 mass & rigidity: VEHICLE_MASS_KG and VEHICLE_RIGIDITY decide who pays for a crash (see crush_exchange()). A vehicle
+##     driven into a TriMet bus raises bus_crash_trauma and hands the passengers to living_npcs.
 
 ## info: {pos, address, severity 0..1, closing_mps, delta_v_mps, engine9, vehicle, body}
 signal crash_occurred(info: Dictionary)
@@ -36,6 +38,9 @@ signal vehicle_tire_blown(wheel_idx: int, pos: Vector3)
 signal building_impact_severe(pos: Vector3, speed_mps: float, is_engine9: bool)
 ## One hard hit on a vehicle. stage: 0..3 after this hit. When two cars collide, each of them reports.
 signal vehicle_collision_reported(pos: Vector3, speed_mps: float, stage: int, is_engine9: bool)
+## Something drove into a TriMet bus. info: {pos, dir, delta_v_mps, closing_mps, striker, striker_mass_kg, engine9, bus_body,
+## address, casualties}. casualties is what living_npcs.trigger_bus_crash_casualties() returned, {} without such a node.
+signal bus_crash_trauma(info: Dictionary)
 
 const MIN_CRASH_SPEED := 2.6           # Engine 9 or a moving wreck against a vehicle, m/s closing
 const AI_AI_CRASH_SPEED := 4.5         # two drivers on their lanes; below this it is just a tight squeeze
@@ -64,6 +69,38 @@ const SNAP_RADIUS := 22.0
 const PUNCH := &"punch_vehicle_breach"
 const BLDG_SITE := 100                 # CrashRecord.site of the first building scene; MVC scenes use 0..5
 
+const BUS_SITE := 50                   # CrashRecord.site of the staged bus crash
+const BUS_TRAUMA_DELTA_V := 3.5        # a bus thrown this hard hurts its passengers, whoever was moving
+const ENGINE9_KEY := "engine9"
+const CYBERTRUCK_GLB := "res://assets_v4/v15_car_tesla_cybertruck.glb"
+## Kerb mass in kg by model file name. Models not listed keep the mass TrafficManager gives them.
+const VEHICLE_MASS_KG := {
+	"v15_car_tesla_cybertruck": 3104.0, "v15_car_tesla_modely": 2003.0, "v15_car_tesla_cybercab": 1750.0,
+	"v15_trimet_walkin_bus": 12500.0, "v10_veh_trimet_bus": 12500.0, "portland_trimet_bus": 12500.0,
+	"engine9": 19500.0,
+	"v15_car_ford_f150": 2400.0, "v15_car_rivian_r1s": 2950.0, "v10_veh_rivian_suv": 2950.0,
+	"v15_car_toyota_prius": 1550.0, "v10_veh_toyota_prius": 1550.0,
+	"v15_car_subaru_outback": 1850.0, "v10_veh_subaru_outback": 1850.0, "v15_car_honda_crv": 1850.0,
+}
+## Structural stiffness relative to an ordinary unibody car (1.0, the default).
+const VEHICLE_RIGIDITY := {
+	"v15_car_tesla_cybertruck": 1.80, "v15_car_tesla_modely": 1.35, "v15_car_tesla_cybercab": 1.30,
+	"v15_trimet_walkin_bus": 1.45, "v10_veh_trimet_bus": 1.45, "portland_trimet_bus": 1.45,
+	"engine9": 1.90,
+	"v15_car_ford_f150": 1.0, "v15_car_rivian_r1s": 1.40, "v10_veh_rivian_suv": 1.40,
+	"v15_car_toyota_prius": 1.0, "v10_veh_toyota_prius": 1.0,
+	"v15_car_subaru_outback": 1.0, "v10_veh_subaru_outback": 1.0, "v15_car_honda_crv": 1.0,
+}
+## Their passenger cell holds until STAGE_3 * rigidity; up to there only the crumple zones give.
+const FIVE_STAR: Array[String] = ["v15_car_tesla_cybertruck", "v15_car_tesla_modely", "v15_car_tesla_cybercab"]
+const CRUMPLE_ZONE := Vector2(0.45, 0.10)     # metres of crush before the cabin shrinks: nose or tail, door
+## TrafficManager model rows for the staged scenes, used only while the traffic fleet does not list these models itself.
+const TESLA_SPECS := {
+	"v15_car_tesla_cybertruck": ["res://assets_v4/v15_car_tesla_cybertruck.glb", 2.03, 1.79, 1.01, 11.6, 1.08, 0.98],
+	"v15_car_tesla_modely": ["res://assets_v4/v15_car_tesla_modely.glb", 1.92, 1.62, 0.94, 11.6, 0.98, 0.72],
+	"v15_car_tesla_cybercab": ["res://assets_v4/v15_car_tesla_cybercab.glb", 1.86, 1.42, 0.92, 11.4, 0.86, 0.66],
+}
+
 const EXTRICATION_TIME := 3.2          # seconds of active spreading
 const DOOR_SWING := 0.38               # radians the door is bent open before it lets go
 const SPARK_COUNT := 72
@@ -75,6 +112,17 @@ const DOORS := {
 	"v10_veh_subaru_outback": {"box": Vector4(-0.94, -0.03, 0.42, 1.42), "cabin": Vector4(-0.66, 1.18, 1.00, 0.70)},
 	"v10_veh_rivian_suv": {"box": Vector4(-0.94, 0.03, 0.52, 1.74), "cabin": Vector4(-0.74, 1.48, 1.21, 0.78)},
 	"v10_veh_delivery_van": {"box": Vector4(-1.76, -1.00, 0.84, 2.16), "cabin": Vector4(-1.72, 2.10, 1.32, 0.87)},
+	"v15_car_toyota_prius": {"box": Vector4(-0.88, 0.02, 0.34, 1.35), "cabin": Vector4(-0.45, 1.10, 0.92, 0.70)},
+	"v15_car_subaru_outback": {"box": Vector4(-0.94, -0.03, 0.42, 1.42), "cabin": Vector4(-0.66, 1.18, 1.00, 0.70)},
+	"v15_car_honda_crv": {"box": Vector4(-0.90, 0.02, 0.44, 1.50), "cabin": Vector4(-0.64, 1.24, 1.02, 0.72)},
+	"v15_car_rivian_r1s": {"box": Vector4(-0.94, 0.03, 0.52, 1.74), "cabin": Vector4(-0.74, 1.48, 1.21, 0.78)},
+	"v15_car_ford_f150": {"box": Vector4(-0.96, 0.08, 0.54, 1.80), "cabin": Vector4(-0.76, 1.54, 1.24, 0.80)},
+	"v15_car_sprinter_van": {"box": Vector4(-1.76, -1.00, 0.84, 2.16), "cabin": Vector4(-1.72, 2.10, 1.32, 0.87)},
+	"v15_ppb_interceptor": {"box": Vector4(-0.92, 0.04, 0.46, 1.62), "cabin": Vector4(-0.66, 1.34, 1.06, 0.74)},
+	# Measured from the models, whose own sculpted doors come first.
+	"v15_car_tesla_cybertruck": {"box": Vector4(-1.16, -0.18, 0.50, 1.72), "cabin": Vector4(-0.26, 1.52, 1.25, 0.74)},
+	"v15_car_tesla_modely": {"box": Vector4(-0.98, 0.02, 0.28, 1.50), "cabin": Vector4(-0.18, 1.00, 0.97, 0.70)},
+	"v15_car_tesla_cybercab": {"box": Vector4(-0.99, 0.47, 0.27, 1.28), "cabin": Vector4(-0.26, 1.02, 0.93, 0.68)},
 }
 
 const KIT_PATH := "res://assets_v4/v15_crash_parts.glb"
@@ -135,6 +183,27 @@ const PANELS := {
 		"hatch": [Vector2(2.12, 1.77), Vector2(2.57, 1.00)], "bumper": 0.80, "wheel": Vector3(-1.408, 1.476, 0.410), "rear_door": 1.02},
 	"v10_veh_delivery_van": {"hood": [Vector2(-2.96, 1.11), Vector2(-2.40, 1.27)], "shield": [Vector2(-2.38, 1.32), Vector2(-1.88, 2.13), 0.80],
 		"hatch": [Vector2(2.89, 2.50), Vector2(2.92, 0.75)], "bumper": 0.76, "wheel": Vector3(-1.929, 1.579, 0.370), "rear_door": -INF},
+	"v15_car_toyota_prius": {"hood": [Vector2(-2.12, 0.67), Vector2(-1.27, 0.86)], "shield": [Vector2(-1.25, 0.89), Vector2(-0.46, 1.37), 0.66],
+		"hatch": [Vector2(1.20, 1.37), Vector2(2.27, 0.90)], "bumper": 0.60, "wheel": Vector3(-1.285, 1.275, 0.325), "rear_door": 0.92},
+	"v15_car_subaru_outback": {"hood": [Vector2(-2.34, 0.86), Vector2(-1.27, 1.04)], "shield": [Vector2(-1.23, 1.05), Vector2(-0.67, 1.46), 0.68],
+		"hatch": [Vector2(1.80, 1.46), Vector2(2.41, 0.84)], "bumper": 0.68, "wheel": Vector3(-1.373, 1.277, 0.355), "rear_door": 0.92},
+	"v15_car_honda_crv": {"hood": [Vector2(-2.24, 0.92), Vector2(-1.22, 1.08)], "shield": [Vector2(-1.18, 1.10), Vector2(-0.62, 1.56), 0.70],
+		"hatch": [Vector2(1.84, 1.56), Vector2(2.32, 0.88)], "bumper": 0.70, "wheel": Vector3(-1.35, 1.35, 0.36), "rear_door": 0.96},
+	"v15_car_rivian_r1s": {"hood": [Vector2(-2.44, 1.16), Vector2(-1.29, 1.24)], "shield": [Vector2(-1.27, 1.28), Vector2(-0.75, 1.81), 0.74],
+		"hatch": [Vector2(2.12, 1.80), Vector2(2.52, 1.00)], "bumper": 0.80, "wheel": Vector3(-1.489, 1.449, 0.408), "rear_door": 1.02},
+	"v15_car_ford_f150": {"hood": [Vector2(-2.78, 1.20), Vector2(-1.48, 1.28)], "shield": [Vector2(-1.44, 1.30), Vector2(-0.88, 1.88), 0.76],
+		"hatch": [Vector2(2.75, 1.32), Vector2(2.85, 0.88)], "bumper": 0.82, "wheel": Vector3(-1.72, 1.72, 0.41), "rear_door": 1.02},
+	"v15_car_sprinter_van": {"hood": [Vector2(-2.96, 1.11), Vector2(-2.40, 1.27)], "shield": [Vector2(-2.38, 1.32), Vector2(-1.88, 2.13), 0.80],
+		"hatch": [Vector2(2.89, 2.50), Vector2(2.92, 0.75)], "bumper": 0.76, "wheel": Vector3(-1.929, 1.579, 0.370), "rear_door": -INF},
+	"v15_ppb_interceptor": {"hood": [Vector2(-2.42, 1.03), Vector2(-1.24, 1.16)], "shield": [Vector2(-1.21, 1.18), Vector2(-0.63, 1.70), 0.72],
+		"hatch": [Vector2(2.02, 1.70), Vector2(2.52, 1.00)], "bumper": 0.72, "wheel": Vector3(-1.475, 1.475, 0.370), "rear_door": 1.00},
+	# Measured from their models, like their DOORS. The Cybertruck's hatch is its tailgate; the Cybercab has two doors.
+	"v15_car_tesla_cybertruck": {"hood": [Vector2(-2.81, 1.05), Vector2(-1.64, 1.38)], "shield": [Vector2(-1.63, 1.39), Vector2(-0.26, 1.77), 0.80],
+		"hatch": [Vector2(2.62, 1.22), Vector2(2.84, 0.80)], "bumper": 0.72, "wheel": Vector3(-1.935, 1.705, 0.445), "rear_door": 0.88},
+	"v15_car_tesla_modely": {"hood": [Vector2(-2.27, 0.72), Vector2(-1.00, 0.97)], "shield": [Vector2(-1.06, 0.95), Vector2(-0.18, 1.55), 0.70],
+		"hatch": [Vector2(1.28, 1.50), Vector2(2.35, 0.90)], "bumper": 0.66, "wheel": Vector3(-1.495, 1.395, 0.355), "rear_door": 0.96},
+	"v15_car_tesla_cybercab": {"hood": [Vector2(-2.15, 0.68), Vector2(-1.09, 0.96)], "shield": [Vector2(-1.21, 0.91), Vector2(-0.26, 1.34), 0.68],
+		"hatch": [Vector2(0.72, 1.39), Vector2(2.15, 0.80)], "bumper": 0.58, "wheel": Vector3(-1.395, 1.355, 0.365), "rear_door": -INF},
 }
 
 const V10 := "res://assets_v4/v10_veh_"
@@ -377,6 +446,11 @@ class BurnLook:
 
 class CrashRecord:
 	var dmg := CrashDamageState.new()
+	var model: String = ""            # key into VEHICLE_MASS_KG & VEHICLE_RIGIDITY
+	var rigidity: float = 1.0
+	var cabin_limit: float = STAGE_3  # damage at which the passenger cell gives way
+	var hardest_delta_v: float = 0.0  # what the worst hit so far did to the occupants, m/s
+	var bus_alerted: bool = false     # its passengers have already been dealt with
 	var cuts: Array[PanelCut] = []
 	var v: TrafficManager.AIVehicle
 	var vel: Vector3 = Vector3.ZERO
@@ -1464,6 +1538,7 @@ var _parked_hosts: Dictionary = {}           # node with static vehicle bodies b
 var _parked_scans: Dictionary = {}           # place -> time of the last search for such nodes
 
 var _destructible_mgr: Node
+var _living_npcs: Node
 var _scars: Array[WallScar] = []
 var _custom_serial: int = 0
 var _e9_wall_cool: float = 0.0
@@ -1586,6 +1661,83 @@ func spawn_car_into_building_scene(at_pos: Vector3 = Vector3.INF, address: Strin
 		address if pick == wanted else str(s["address"]), s["desc"], s["model"], s["skew"])
 
 
+func stage_bus_crash_scenario(at_pos: Vector3, striker_glb: String = CYBERTRUCK_GLB) -> Dictionary:
+	## Drives a vehicle into the street side of a TriMet bus at 14 m/s, at at_pos. The crash itself is solved live, so both
+	## keep sliding & crumpling for a moment; the passengers are hurt at once. One such scene exists at a time. Returns {pos,
+	## address, desc, index, closing_mps, delta_v_bus_mps, striker, striker_mass_kg, striker_stand_in, striker_body, bus_body,
+	## striker_damage, bus_damage, casualties}, or {} when no models are loaded.
+	const SPEED := 14.0
+	if traffic == null or world_data == null or not at_pos.is_finite():
+		return {}
+	var crowd := _find_living_npcs()
+	for rec in records:
+		if rec.site == BUS_SITE and crowd != null and crowd.has_method("clear_bus_casualties"):
+			crowd.call("clear_bus_casualties", rec.v.body)
+	_clear_site(BUS_SITE)
+	var key := model_key(striker_glb)
+	var bus := traffic.create_wreck([str(traffic._bus_spec[0]) if not traffic._bus_spec.is_empty() else ""])
+	if bus != null and not _is_bus(bus):
+		bus.body.queue_free()
+		bus = null
+	var truck := _create_striker(striker_glb) if bus != null else null
+	if truck == null:
+		if bus != null:
+			bus.body.queue_free()
+		push_warning("VehicleCrashPhysics: no bus or striker model is loaded, bus crash not staged")
+		return {}
+	# The bus runs along the nearest lane, its doors toward the curb.
+	var center := _flat(at_pos)
+	var fwd := Vector3.FORWARD
+	var near := 30.0
+	for lane: Array in _lanes_around(center, 30.0):
+		var gap := _flat((lane[0] as Vector3) - center).length()
+		if gap < near:
+			near = gap
+			fwd = lane[1]
+	if engine9 != null:
+		# Never on top of the rig: slide the scene along the street instead.
+		var rel := _flat(engine9.global_position) - center
+		if rel.length() < 16.0:
+			center += fwd * (rel.dot(fwd) - 20.0 if rel.dot(fwd) >= 0.0 else rel.dot(fwd) + 20.0)
+	for v in traffic.vehicles:
+		if not v.crashed and _flat(v.body.position - center).length() < 16.0:
+			traffic.recover_vehicle(v, center)
+	var right := fwd.cross(Vector3.UP)
+	var rb := _begin_crash(bus)
+	var ra := _begin_crash(truck)
+	rb.yaw = atan2(-fwd.x, -fwd.z)
+	ra.yaw = atan2(-right.x, -right.z)
+	rb.vel = Vector3.ZERO
+	ra.vel = right * SPEED
+	_rest_pose(rb, center)
+	var touch := center + fwd * 0.8 - right * bus.half_wid
+	_rest_pose(ra, touch - right * (truck.half_len - 0.04))
+	_paint_slide(ra, touch - right * (truck.half_len + 9.0), ra.yaw, touch - right * truck.half_len, ra.yaw)
+	for rec: CrashRecord in [ra, rb]:
+		rec.site = BUS_SITE
+	var ground := _ground_y(rb, touch.x, touch.z)
+	var at := Vector3(touch.x, ground + 0.75, touch.z)
+	var address := world_data.find_nearest_street(center.x, center.z)
+	var casualties := {}
+	var hook := func(info: Dictionary) -> void: casualties.merge(info["casualties"])
+	bus_crash_trauma.connect(hook)
+	_vehicle_contact(truck, bus, at, right, MIN_CRASH_SPEED)
+	bus_crash_trauma.disconnect(hook)
+	if bus.rig != null:                 # a wreck opens its doors by itself, but only traffic's own buses are stepped
+		bus.rig.open = 1.0
+		traffic._pose_doors(bus)
+	var label := _striker_label(truck)
+	var info := {
+		"pos": Vector3(center.x, ground, center.z), "address": address, "index": BUS_SITE,
+		"desc": "%s into TriMet bus, multiple casualties" % label, "closing_mps": SPEED,
+		"delta_v_bus_mps": rb.hardest_delta_v, "striker": label, "striker_mass_kg": truck.mass,
+		"striker_stand_in": model_key(truck.model_path) != key, "striker_body": truck.body, "bus_body": bus.body,
+		"striker_damage": _damage_info(ra), "bus_damage": _damage_info(rb), "casualties": casualties,
+	}
+	mvc_scene_spawned.emit(info)
+	return info
+
+
 func get_nearest_trapped_door(world_pos: Vector3, max_dist: float = 4.2) -> Dictionary:
 	## Nearest jammed door of a staged wreck, or an already opened one when no jammed door is in range. Returns {found,
 	## door_pos, vehicle_id, address, progress, opened}, plus normal (out of the car), aft (toward its tail) & ground_y.
@@ -1705,6 +1857,42 @@ static func solve_impact(ma: float, ia: float, ra: Vector3, va: Vector3, wa: flo
 	}
 
 
+static func model_key(path: String) -> String:
+	return path.get_file().get_basename()
+
+
+static func mass_for_model(path: String, fallback: float = 1600.0) -> float:
+	return float(VEHICLE_MASS_KG.get(model_key(path), fallback))
+
+
+static func rigidity_for_model(path: String) -> float:
+	return float(VEHICLE_RIGIDITY.get(model_key(path), 1.0))
+
+
+static func crush_exchange(m_a: float, rig_a: float, m_b: float, rig_b: float, closing: float) -> Dictionary:
+	## Who pays for a crash at `closing` m/s. delta_v_*: 2 * m_other / (m_a + m_b) * closing, so two equal cars each get the
+	## closing speed and a light car gets more. crush_*: the same scaled by the other's rigidity over its own, as the speed of
+	## an equal-car crash that does this much damage. The bodies themselves move by solve_impact(), which conserves momentum;
+	## this 2x figure is the elastic limit, about 1.8 times the velocity change solve_impact() produces.
+	var dv_a := 2.0 * m_b / (m_a + m_b) * closing
+	var dv_b := 2.0 * m_a / (m_a + m_b) * closing
+	# Below its yield point sheet metal springs back whatever it meets, so the stiffer one's advantage grows with speed.
+	var bite := smoothstep(6.0, 12.0, closing)
+	var ratio := rig_a / rig_b
+	return {
+		"delta_v_a": dv_a, "delta_v_b": dv_b,
+		"crush_a": dv_a * (1.0 / ratio if ratio > 1.0 else lerpf(1.0, 1.0 / ratio, bite)),
+		"crush_b": dv_b * (ratio if ratio < 1.0 else lerpf(1.0, ratio, bite)),
+	}
+
+
+static func occupant_triage(delta_v: float, intrusion_m: float) -> String:
+	## START category to expect for a belted occupant.
+	if delta_v >= 14.0 or intrusion_m >= 0.25 and delta_v >= 8.0:
+		return "RED"
+	return "YELLOW" if delta_v >= 8.0 or intrusion_m >= 0.15 else "GREEN"
+
+
 static func _yaw_inertia(mass: float, half_len: float, half_wid: float) -> float:
 	return mass * (half_len * half_len + half_wid * half_wid) / 3.0
 
@@ -1749,16 +1937,20 @@ func _engine9_contact(v: TrafficManager.AIVehicle, point: Vector3, normal: Vecto
 	var ra := _flat(point - engine9.global_position)
 	var rb := _flat(point - v.body.global_position)
 	var e := lerpf(0.22, 0.06, clampf(closing / 18.0, 0.0, 1.0)) if hard else 0.0
-	var res := solve_impact(Engine9Controller.MASS_KG,
-		_yaw_inertia(Engine9Controller.MASS_KG, Engine9Controller.HULL_HALF_LEN, Engine9Controller.HULL_HALF_WID), ra, ve, 0.0,
+	var e9_mass: float = VEHICLE_MASS_KG[ENGINE9_KEY]
+	var res := solve_impact(e9_mass,
+		_yaw_inertia(e9_mass, Engine9Controller.HULL_HALF_LEN, Engine9Controller.HULL_HALF_WID), ra, ve, 0.0,
 		1.0 / v.mass, 1.0 / _yaw_inertia(v.mass, v.half_len, v.half_wid), rb, rec.vel, rec.ang, n, e, 0.35 if hard else 0.15)
 	if res.is_empty():
 		return true
 	var severity := clampf(closing / 14.0, 0.0, 1.0) if hard else 0.0
+	var own := maxf(_ai_velocity(v).dot(-n), 0.0)
 	engine9.apply_crash_impulse(res["dva"], res["dwa"], severity)
 	_kick(rec, res["dvb"], res["dwb"])
 	if hard:
-		var info := _damage(rec, point, n, severity, patch, closing, (res["dvb"] as Vector3).length(), true)
+		var ex := crush_exchange(e9_mass, VEHICLE_RIGIDITY[ENGINE9_KEY], v.mass, rec.rigidity, closing)
+		var info := _damage(rec, point, n, clampf(float(ex["crush_b"]) / 14.0, 0.0, 1.0), patch, closing, (res["dvb"] as Vector3).length(), true, ex["crush_b"], ex["delta_v_b"])
+		_check_bus_crash(rec, null, point, n, closing, closing - own, ex["delta_v_b"])
 		if engine9.audio_mgr != null:
 			engine9.audio_mgr.play_collision_bump(0.4 + 0.6 * severity)
 		engine9.vehicle_impact.emit(info)
@@ -1796,15 +1988,83 @@ func _vehicle_contact(a: TrafficManager.AIVehicle, b: TrafficManager.AIVehicle, 
 		n, 0.12 if hard else 0.0, 0.35)
 	if res.is_empty():
 		return true
+	var drive_a := ra_rec.vel.dot(n)      # how fast each was driving at the other
+	var drive_b := rb_rec.vel.dot(-n)
 	_kick(ra_rec, res["dva"], res["dwa"])
 	_kick(rb_rec, res["dvb"], res["dwb"])
 	if hard:
-		# The lighter vehicle takes more of the crush.
-		var sev := clampf(closing / 14.0, 0.0, 1.0)
-		var share := clampf(b.mass / (a.mass + b.mass) * 2.0, 0.35, 1.2)
-		_damage(ra_rec, point, -n, clampf(sev * share, 0.0, 1.0), patch, closing, (res["dva"] as Vector3).length(), false)
-		_damage(rb_rec, point, n, clampf(sev * (2.0 - share), 0.0, 1.0), patch, closing, (res["dvb"] as Vector3).length(), false)
+		# The lighter & softer vehicle takes more of the crush.
+		var ex := crush_exchange(a.mass, ra_rec.rigidity, b.mass, rb_rec.rigidity, closing)
+		_damage(ra_rec, point, -n, clampf(float(ex["crush_a"]) / 14.0, 0.0, 1.0), patch, closing, (res["dva"] as Vector3).length(), false, ex["crush_a"], ex["delta_v_a"])
+		_damage(rb_rec, point, n, clampf(float(ex["crush_b"]) / 14.0, 0.0, 1.0), patch, closing, (res["dvb"] as Vector3).length(), false, ex["crush_b"], ex["delta_v_b"])
+		_check_bus_crash(ra_rec, b, point, -n, closing, drive_b, ex["delta_v_a"])
+		_check_bus_crash(rb_rec, a, point, n, closing, drive_a, ex["delta_v_b"])
 	return true
+
+
+static func _is_bus(v: TrafficManager.AIVehicle) -> bool:
+	var nm := model_key(v.model_path).to_lower()
+	return v.is_bus or "trimet" in nm or nm.ends_with("_bus") or nm.begins_with("bus_")
+
+
+func _striker_label(v: TrafficManager.AIVehicle) -> String:
+	## What a witness would shout. null is Engine 9.
+	if v == null:
+		return "Engine 9"
+	var nm := str(v.body.get_meta("crash_model", model_key(v.model_path)))
+	return nm.trim_prefix("v10_veh_").trim_prefix("v15_car_").trim_prefix("v15_").replace("modely", "model_y").trim_prefix("tesla_").capitalize()
+
+
+func _find_living_npcs() -> Node:
+	if is_instance_valid(_living_npcs):
+		return _living_npcs
+	_living_npcs = null
+	if not is_inside_tree():
+		return null
+	var found: Variant = get_parent().get("living_npcs") if get_parent() != null else null
+	if not (found is Node and is_instance_valid(found)):
+		found = get_tree().get_first_node_in_group("living_npcs")
+	if found is Node and (found as Node).has_method("trigger_bus_crash_casualties"):
+		_living_npcs = found
+	return _living_npcs
+
+
+func _check_bus_crash(rec: CrashRecord, striker: TrafficManager.AIVehicle, point: Vector3, dir: Vector3, closing: float, drive: float, delta_v: float) -> void:
+	## Hurts the passengers when rec is a bus that something drove into at `drive` m/s, or that was itself stopped dead.
+	if rec.bus_alerted or not _is_bus(rec.v) or (striker != null and striker.is_cyclist):
+		return
+	if drive < MIN_CRASH_SPEED and delta_v < BUS_TRAUMA_DELTA_V:
+		return
+	rec.bus_alerted = true
+	var label := _striker_label(striker)
+	var at := Vector3(point.x, _ground_y(rec, point.x, point.z) + 0.75, point.z)
+	var casualties: Variant = {}
+	var crowd := _find_living_npcs()
+	if crowd != null:
+		casualties = crowd.call("trigger_bus_crash_casualties", at, dir, delta_v, rec.v.body, label)
+	bus_crash_trauma.emit({
+		"pos": at, "dir": dir, "delta_v_mps": delta_v, "closing_mps": closing, "striker": label,
+		"striker_mass_kg": striker.mass if striker != null else float(VEHICLE_MASS_KG[ENGINE9_KEY]), "engine9": striker == null,
+		"bus_body": rec.v.body, "address": world_data.find_nearest_street(at.x, at.z),
+		"casualties": casualties if casualties is Dictionary else {},
+	})
+
+
+func _create_striker(glb: String) -> TrafficManager.AIVehicle:
+	## The asked model, or the nearest thing that is loaded carrying that model's mass & rigidity.
+	var key := model_key(glb)
+	if TESLA_SPECS.has(key) and not traffic._models.has(glb) and traffic._prepare_model(TESLA_SPECS[key]):
+		var own := TrafficManager.AIVehicle.new()
+		traffic._build_body(own, TESLA_SPECS[key], "", "Wreck_%d" % (Time.get_ticks_usec() % 100000000))
+		traffic.add_child(own.body)
+		return own
+	var v := traffic.create_wreck([glb, "res://assets_v4/v15_car_rivian_r1s.glb", V10 + "rivian_suv.glb"])
+	if v == null or model_key(v.model_path) == key:
+		return v
+	push_warning("VehicleCrashPhysics: %s is not loaded, %s stands in with its mass & rigidity" % [key, model_key(v.model_path)])
+	v.body.set_meta("crash_model", key)
+	_style_wreck_materials(v.body, Color(0.60, 0.61, 0.63) if key == model_key(CYBERTRUCK_GLB) else Color(0.34, 0.05, 0.05))
+	return v
 
 
 static func _obb_contact(ca: Vector3, fa: Vector3, la: float, wa: float, cb: Vector3, fb: Vector3, lb: float, wb: float, margin: float) -> Dictionary:
@@ -1871,6 +2131,10 @@ func _record_of(v: TrafficManager.AIVehicle) -> CrashRecord:
 func _begin_crash(v: TrafficManager.AIVehicle) -> CrashRecord:
 	var rec := CrashRecord.new()
 	rec.v = v
+	rec.model = str(v.body.get_meta("crash_model", model_key(v.model_path)))
+	rec.rigidity = rigidity_for_model(rec.model)
+	rec.cabin_limit = STAGE_3 * (rec.rigidity if rec.model in FIVE_STAR else 1.0)
+	v.mass = mass_for_model(rec.model, v.mass)
 	rec.vel = _flat(-v.body.transform.basis.z).normalized() * v.cur_speed
 	rec.yaw = v.body.transform.basis.get_euler().y
 	rec.phase = _rng.randf() * TAU
@@ -1956,8 +2220,13 @@ func _viewer_position() -> Vector3:
 	return engine9.global_position if engine9 != null else Vector3.ZERO
 
 
-func _damage(rec: CrashRecord, point: Vector3, dir: Vector3, severity: float, patch: float, closing: float, delta_v: float, by_e9: bool) -> Dictionary:
-	## Crumple, glass, plume, debris & sound for one hard hit. dir points into the vehicle.
+func _damage(rec: CrashRecord, point: Vector3, dir: Vector3, severity: float, patch: float, closing: float, delta_v: float, by_e9: bool,
+		crush_speed: float = -1.0, occupant_dv: float = -1.0) -> Dictionary:
+	## Crumple, glass, plume, debris & sound for one hard hit. dir points into the vehicle. crush_speed & occupant_dv come from
+	## crush_exchange(); left out, the closing speed and delta_v stand for them.
+	if crush_speed < 0.0:
+		crush_speed = closing
+	rec.hardest_delta_v = maxf(rec.hardest_delta_v, occupant_dv if occupant_dv >= 0.0 else delta_v)
 	rec.last_hit = _clock
 	var v := rec.v
 	var ground := _ground_y(rec, point.x, point.z)
@@ -1974,7 +2243,7 @@ func _damage(rec: CrashRecord, point: Vector3, dir: Vector3, severity: float, pa
 	var slide := rec.vel.length()
 	if slide > 2.5 and not v.is_cyclist:
 		_play("screech", at, lerpf(-10.0, 0.0, clampf(slide / 12.0, 0.0, 1.0)), _rng.randf_range(0.92, 1.05), slide / (_grip() * GRAVITY))
-	_accumulate(rec, at, dir, closing)
+	_accumulate(rec, at, dir, closing, crush_speed)
 	# V15K Explosive SRS Airbag Deployment: fires once per crashed multi-part car at frontal/side hits >= 7.5 m/s.
 	if rec.dmg.v15k and not rec.dmg.airbags_deployed and closing >= AIRBAG_DEPLOY_SPEED and not v.is_cyclist:
 		var local_dir := v.body.global_transform.basis.inverse() * dir
@@ -1985,7 +2254,8 @@ func _damage(rec: CrashRecord, point: Vector3, dir: Vector3, severity: float, pa
 	var info := {
 		"pos": at, "address": world_data.find_nearest_street(at.x, at.z), "severity": severity, "closing_mps": closing,
 		"delta_v_mps": delta_v, "engine9": by_e9, "vehicle": v.model_path.get_file().get_basename(), "body": v.body,
-		"stage": rec.dmg.stage, "damage": rec.dmg.damage,
+		"stage": rec.dmg.stage, "damage": rec.dmg.damage, "crush_mps": crush_speed, "occupant_delta_v_mps": rec.hardest_delta_v,
+		"cabin_intrusion_m": _cabin_intrusion(rec), "occupant_triage": occupant_triage(rec.hardest_delta_v, _cabin_intrusion(rec)),
 	}
 	crash_occurred.emit(info)
 	vehicle_collision_reported.emit(at, closing, rec.dmg.stage, by_e9)
@@ -2020,7 +2290,7 @@ func _queue_dent(rec: CrashRecord, world_point: Vector3, world_dir: Vector3, sev
 	dent.center = p
 	dent.dir = d
 	dent.radius = lerpf(0.85, 1.65, severity)
-	dent.depth = lerpf(0.12, 0.78, severity) * (0.65 if v.is_bus else 1.0)
+	dent.depth = lerpf(0.12, 0.78, severity) * (0.65 if v.is_bus else 1.0 / maxf(rec.rigidity, 1.0))
 	if absf(d.x) > 0.7:
 		dent.depth = minf(dent.depth, v.half_wid * 0.62)    # the far door stays put
 	# Repeated blows share one crush budget per side, or the metal would end up pushed through the cabin.
@@ -4269,7 +4539,17 @@ func _shear_wheel(rec: CrashRecord, corner: int, vel: Vector3, throw_it: bool = 
 
 # The stages -------------------------------------------------------------------------------------------------------
 
-func _accumulate(rec: CrashRecord, world_point: Vector3, world_dir: Vector3, closing: float) -> void:
+func _cabin_intrusion(rec: CrashRecord) -> float:
+	## Metres by which the blows so far pushed into the passenger cell, past the crumple zone that is there to be used up.
+	var c := rec.dmg.crush
+	return maxf(maxf(maxf(c.x, c.y) - CRUMPLE_ZONE.x, maxf(c.z, c.w) - CRUMPLE_ZONE.y), 0.0)
+
+
+func _stage_of(rec: CrashRecord, damage: float) -> int:
+	return mini(stage_for_damage(damage), 3 if damage >= rec.cabin_limit else 2)
+
+
+func _accumulate(rec: CrashRecord, world_point: Vector3, world_dir: Vector3, closing: float, crush_speed: float) -> void:
 	## Adds one blow to the car's history and breaks whatever that history no longer holds.
 	var d := rec.dmg
 	var v := rec.v
@@ -4277,16 +4557,16 @@ func _accumulate(rec: CrashRecord, world_point: Vector3, world_dir: Vector3, clo
 	var p := inv * world_point
 	var dir := inv.basis * world_dir
 	var zone := ("front" if dir.z > 0.0 else "rear") if absf(dir.z) >= absf(dir.x) else ("left" if dir.x > 0.0 else "right")
-	var add := damage_for_speed(closing) * (REPEAT_FACTOR if d.hits > 0 else 1.0) * (0.45 if v.is_bus else 1.0)
+	var add := damage_for_speed(crush_speed) * (REPEAT_FACTOR if d.hits > 0 else 1.0) * (0.45 if v.is_bus else 1.0)
 	# One ram takes a car one stage further, unless it alone is enough for more.
-	if d.hits > 0 and closing < 16.0 and d.stage < 2:
-		add = minf(add, ([STAGE_2, STAGE_3][d.stage] as float) - 0.01 - d.damage)
+	if d.hits > 0 and crush_speed < 16.0 and d.stage < 2:
+		add = minf(add, ([STAGE_2, rec.cabin_limit][d.stage] as float) - 0.01 - d.damage)
 	d.hits += 1
 	d.damage = minf(d.damage + add, MAX_DAMAGE)
 	d.zones[zone] = float(d.zones[zone]) + add
 	d.last_zone = zone
 	var before := d.stage
-	d.stage = maxi(before, stage_for_damage(d.damage))
+	d.stage = maxi(before, _stage_of(rec, d.damage))
 	if d.stage == 0 or v.is_cyclist:
 		return
 	_break_lamps(rec, p.z < 0.0)
@@ -5459,7 +5739,9 @@ func _damage_info(rec: CrashRecord) -> Dictionary:
 		"hood": d.state.get("Hood_Panel", "shut"), "trunk": d.state.get("Trunk_Lid", "shut"), "doors": doors,
 		"windshield": d.state.get("Windshield", "intact"), "wheels_off": d.wheels_off.size(),
 		"engine_bay": d.shown.has("Engine_Bay_Interior"), "cabin": d.shown.has("Cabin_Interior_Reveal"),
-		"airbag": d.shown.has("Cabin_Interior_Reveal"), "puddles": d.puddles.size(), "steam": rec.steam != null and rec.steam.emitting, "on_fire": d.fire != null,
+		"airbag": d.shown.has("Cabin_Interior_Reveal"), "mass_kg": rec.v.mass, "rigidity": rec.rigidity,
+		"delta_v_mps": rec.hardest_delta_v, "cabin_intrusion_m": _cabin_intrusion(rec), "occupant_triage": occupant_triage(rec.hardest_delta_v, _cabin_intrusion(rec)),
+		"puddles": d.puddles.size(), "steam": rec.steam != null and rec.steam.emitting, "on_fire": d.fire != null,
 	}
 
 
@@ -5489,7 +5771,7 @@ func _stage_damage(rec: CrashRecord, zone: String, damage: float) -> bool:
 	## Common part of every staged wreck: history, lamps, glass, cabin with the airbags out. False when there is no kit.
 	var d := rec.dmg
 	d.damage = damage
-	d.stage = stage_for_damage(damage)
+	d.stage = _stage_of(rec, damage)
 	d.hits = 1
 	d.zones[zone] = damage
 	d.last_zone = zone

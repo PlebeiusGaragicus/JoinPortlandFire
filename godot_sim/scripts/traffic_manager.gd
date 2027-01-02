@@ -112,14 +112,16 @@ const EXTRA_LANE_CARS := 8
 ## [path, target width incl. mirrors, target height, body half width, cruise m/s]. Length is native. The bus, van &
 ## Subaru GLBs are up to 40% too wide/tall for a Portland lane, so width/height are normalized like Engine 9's.
 const CAR_MODELS := [
-	# Pure V10 AAA Portland fleet (retired legacy blobby shells; nose = -Z, exact real-world dimensions)
+	# Liveried units, plus the V10 civilian fleet as stand-ins (retired legacy blobby shells; nose = -Z, exact real-world dimensions)
 	["res://assets_v4/v10_veh_subaru_outback.glb", 1.88, 1.72, 0.92, 11.4, 0.86, 0.73],
 	["res://assets_v4/v10_veh_toyota_prius.glb", 1.80, 1.45, 0.88, 11.5, 0.97, 0.65],
 	["res://assets_v4/v10_veh_rivian_suv.glb", 2.02, 1.86, 0.98, 11.8, 1.13, 1.03],
-	["res://assets_v4/v10_veh_ppb_interceptor.glb", 1.98, 1.82, 0.96, 12.0, 1.02, 0.88],
+	["res://assets_v4/v15_ppb_interceptor.glb", 2.30, 1.82, 0.99, 12.0, 1.00, 0.91],
 	["res://assets_v4/v10_veh_pfr_battalion.glb", 2.02, 1.92, 0.98, 11.6, 1.06, 0.94],
 	["res://assets_v4/v10_veh_delivery_van.glb", 2.15, 2.65, 1.04, 10.4, 0.84, 0.88],
 ]
+## Stands in for the patrol car only when its GLB is missing.
+const PPB_MODEL_V10 := ["res://assets_v4/v10_veh_ppb_interceptor.glb", 1.98, 1.82, 0.96, 12.0, 1.02, 0.88]
 ## V15K Museum-Grade Multi-Part Real Portland Fleet: every GLB holds the exact 19-node hierarchy (Chassis_Body,
 ## Interior_Cabin, Engine_Bay, Bumper_Front/Rear, Hood, Trunk_Tailgate, Door_FL/FR/RL/RR, Windshield, Wheel_FL/FR/RL/RR,
 ## Airbag_Driver/Passenger/Curtain). When a GLB is missing or incomplete, traffic gracefully falls back to V15K_FALLBACK.
@@ -130,6 +132,10 @@ const V15K_CAR_MODELS := [
 	["res://assets_v4/v15_car_rivian_r1s.glb", 2.04, 1.92, 0.99, 11.8, 1.14, 1.04],
 	["res://assets_v4/v15_car_ford_f150.glb", 2.08, 1.98, 1.00, 11.5, 1.08, 0.94],
 	["res://assets_v4/v15_car_sprinter_van.glb", 2.16, 2.68, 1.05, 10.4, 0.84, 0.88],
+	# V16 Phase 2: 5-Star Tesla Fleet (gracefully skipped until Blender GLB export is present on disk)
+	["res://assets_v4/v15_car_tesla_cybertruck.glb", 2.03, 1.79, 1.02, 12.4, 1.14, 0.98],
+	["res://assets_v4/v15_car_tesla_modely.glb", 1.92, 1.62, 0.96, 12.2, 0.94, 0.72],
+	["res://assets_v4/v15_car_tesla_cybercab.glb", 1.88, 1.44, 0.94, 11.4, 0.88, 0.64],
 ]
 const V15K_PARTS := ["Chassis_Body", "Interior_Cabin", "Engine_Bay", "Bumper_Front", "Bumper_Rear", "Hood", "Trunk_Tailgate",
 	"Door_FL", "Door_FR", "Door_RL", "Door_RR", "Windshield", "Wheel_FL", "Wheel_FR", "Wheel_RL", "Wheel_RR",
@@ -152,14 +158,18 @@ const V15K_REPLACED_LEGACY := {
 	"res://assets_v4/v15_car_rivian_r1s.glb": "res://assets_v4/v10_veh_rivian_suv.glb",
 	"res://assets_v4/v15_car_sprinter_van.glb": "res://assets_v4/v10_veh_delivery_van.glb",
 }
-## Authentic per-model Portland paint palettes tinted onto the Car_Paint material per instance.
+## Paints per model, by name in NightCityLifeController.PAINT_PALETTE, so moving and parked cars wear the same colours.
 const V15K_PAINTS := {
-	"res://assets_v4/v15_car_subaru_outback.glb": [Color(0.22, 0.40, 0.54), Color(0.18, 0.28, 0.16), Color(0.93, 0.93, 0.93)],
-	"res://assets_v4/v15_car_toyota_prius.glb": [Color(0.72, 0.74, 0.76), Color(0.56, 0.70, 0.66), Color(0.14, 0.15, 0.16)],
-	"res://assets_v4/v15_car_honda_crv.glb": [Color(0.38, 0.39, 0.42), Color(0.52, 0.06, 0.06), Color(0.09, 0.12, 0.22)],
-	"res://assets_v4/v15_car_rivian_r1s.glb": [Color(0.76, 0.74, 0.70), Color(0.10, 0.22, 0.14), Color(0.94, 0.94, 0.94)],
-	"res://assets_v4/v15_car_ford_f150.glb": [Color(0.07, 0.12, 0.26), Color(0.95, 0.95, 0.95), Color(0.52, 0.08, 0.05), Color(0.04, 0.04, 0.05)],
-	"res://assets_v4/v15_car_sprinter_van.glb": [Color(0.95, 0.95, 0.95), Color(0.74, 0.74, 0.76), Color(0.22, 0.22, 0.24)],
+	"res://assets_v4/v15_car_subaru_outback.glb": ["forest_green", "slate_blue", "ruby_red", "pearl_white", "sandstone_bronze", "sage_green", "burnt_copper"],
+	"res://assets_v4/v15_car_toyota_prius.glb": ["royal_blue", "pearl_white", "crimson", "sage_green", "slate_blue", "metallic_silver", "obsidian_black"],
+	"res://assets_v4/v15_car_honda_crv.glb": ["ruby_red", "midnight_navy", "pearl_white", "forest_green", "sandstone_bronze", "royal_blue", "charcoal_graphite"],
+	"res://assets_v4/v15_car_rivian_r1s.glb": ["forest_green", "royal_blue", "burnt_copper", "pearl_white", "crimson", "sandstone_bronze", "charcoal_graphite"],
+	"res://assets_v4/v15_car_ford_f150.glb": ["midnight_navy", "crimson", "pearl_white", "obsidian_black", "burnt_copper", "metallic_silver", "forest_green"],
+	"res://assets_v4/v15_car_sprinter_van.glb": ["pearl_white", "metallic_silver", "charcoal_graphite", "midnight_navy", "ice_silver", "sandstone_bronze"],
+	# Model Y wears Tesla's 6 factory paint colours; Cybertruck & Cybercab keep their native raw 30X brushed stainless & champagne-gold finishes.
+	"res://assets_v4/v15_car_tesla_modely.glb": ["tesla_pearl_white", "tesla_stealth_grey", "tesla_deep_blue", "tesla_ultra_red", "tesla_solid_black", "tesla_quicksilver"],
+	"res://assets_v4/v15_car_tesla_cybertruck.glb": [],
+	"res://assets_v4/v15_car_tesla_cybercab.glb": [],
 }
 const V15K_STEER_MAX := 0.48
 const V15K_STEER_GAIN := 0.45
@@ -167,20 +177,23 @@ const BUS_MODEL := ["res://assets_v4/v15_trimet_walkin_bus.glb", 2.59, 3.15, 1.2
 const BUS_MODEL_V10 := ["res://assets_v4/v10_veh_trimet_bus.glb", 2.52, 3.05, 1.24, 9.2, 0.88, 0.78]
 const BUS_MODEL_FALLBACK := ["res://assets_v4/portland_trimet_bus.glb", 3.08, 3.20, 1.30, 9.2]
 ## Liveried one-off units: at most this many on the road at once (there is only one Battalion 4).
-const FLEET_CAP := {"res://assets_v4/v10_veh_pfr_battalion.glb": 1, "res://assets_v4/v10_veh_ppb_interceptor.glb": 3}
+const FLEET_CAP := {"res://assets_v4/v10_veh_pfr_battalion.glb": 1, "res://assets_v4/v15_ppb_interceptor.glb": 3, "res://assets_v4/v10_veh_ppb_interceptor.glb": 3}
 ## Kerb mass in kg. Realistic per-model weights used by crash & pedestrian impact physics.
 const VEHICLE_MASS := {
 	"res://assets_v4/v15_trimet_walkin_bus.glb": 12500.0,
 	"res://assets_v4/v10_veh_trimet_bus.glb": 12500.0, "res://assets_v4/portland_trimet_bus.glb": 12500.0,
+	"res://assets_v4/v15_car_tesla_cybertruck.glb": 3104.0,
+	"res://assets_v4/v15_car_tesla_modely.glb": 2003.0,
+	"res://assets_v4/v15_car_tesla_cybercab.glb": 1750.0,
 	"res://assets_v4/v15_car_toyota_prius.glb": 1550.0, "res://assets_v4/v10_veh_toyota_prius.glb": 1550.0,
 	"res://assets_v4/v15_car_subaru_outback.glb": 1850.0, "res://assets_v4/v10_veh_subaru_outback.glb": 1850.0,
 	"res://assets_v4/v15_car_honda_crv.glb": 1850.0,
 	"res://assets_v4/v15_car_ford_f150.glb": 2400.0,
-	"res://assets_v4/v15_car_rivian_r1s.glb": 2400.0, "res://assets_v4/v10_veh_rivian_suv.glb": 2400.0,
+	"res://assets_v4/v15_car_rivian_r1s.glb": 2950.0, "res://assets_v4/v10_veh_rivian_suv.glb": 2950.0,
 	"res://assets_v4/v15_car_sprinter_van.glb": 2400.0, "res://assets_v4/v10_veh_delivery_van.glb": 2400.0,
 	"res://assets_v4/car_delivery_van.glb": 2400.0, "res://assets_v4/v10_veh_pfr_battalion.glb": 2400.0,
-	"res://assets_v4/v10_veh_ppb_interceptor.glb": 2150.0, "res://assets_v4/car_white_suv.glb": 1850.0,
-	"res://assets_v4/car_tesla_y.glb": 1850.0, "res://assets_v4/cyclist_portland.glb": 95.0,
+	"res://assets_v4/v15_ppb_interceptor.glb": 2150.0, "res://assets_v4/v10_veh_ppb_interceptor.glb": 2150.0, "res://assets_v4/car_white_suv.glb": 1850.0,
+	"res://assets_v4/car_tesla_y.glb": 2003.0, "res://assets_v4/cyclist_portland.glb": 95.0,
 }
 const CYCLIST_MODEL := ["res://assets_v4/cyclist_portland.glb", 0.65, 1.78, 0.33, 4.7]
 
@@ -552,6 +565,7 @@ var _player_bus: AIVehicle                    # the bus the player is riding
 var _glide_bus: AIVehicle                     # the bus whose visuals are currently drawn between physics ticks
 var _bus_prompt: String = ""
 var _fleet_count: Dictionary = {}
+var _paint_count: Dictionary = {}                  # V15K car path -> how many have been painted
 var _car_lanes: Array[Dictionary] = []   # {path, lane_off, road_half_w, hw, rank, name, bbox}
 var _bus_lanes: Array[Dictionary] = []
 var _bike_lanes: Array[Dictionary] = []
@@ -605,15 +619,54 @@ static func get_vehicle_mass_kg(path: String, is_bus_flag: bool = false, is_cycl
 	if is_cyclist_flag:
 		return 95.0
 	var low := path.to_lower()
+	if "cybertruck" in low:
+		return 3104.0
+	if "modely" in low or "model_y" in low or "tesla_y" in low:
+		return 2003.0
+	if "cybercab" in low:
+		return 1750.0
+	if "rivian" in low:
+		return 2950.0
 	if "prius" in low:
 		return 1550.0
 	if "outback" in low or "crv" in low or "cr_v" in low:
 		return 1850.0
-	if "f150" in low or "rivian" in low or "sprinter" in low or "delivery" in low or "battalion" in low:
+	if "interceptor" in low:
+		return 2150.0
+	if "f150" in low or "f_150" in low or "sprinter" in low or "delivery" in low or "battalion" in low:
 		return 2400.0
 	if "bus" in low:
 		return 12500.0
+	if "cyclist" in low:
+		return 95.0
 	return 1600.0
+
+
+## V16 5-Star NHTSA crash mass & structural rigidity profile for a vehicle model path.
+static func get_vehicle_crash_profile(model_path: String) -> Dictionary:
+	var low := model_path.to_lower()
+	var is_bus_flag := "bus" in low
+	var is_cyc_flag := "cyclist" in low
+	var mass_kg := get_vehicle_mass_kg(model_path, is_bus_flag, is_cyc_flag)
+	if "cybertruck" in low:
+		return {"mass_kg": 3104.0, "rigidity": 1.75, "five_star": true}
+	if "modely" in low or "model_y" in low or "tesla_y" in low:
+		return {"mass_kg": 2003.0, "rigidity": 1.35, "five_star": true}
+	if "cybercab" in low:
+		return {"mass_kg": 1750.0, "rigidity": 1.30, "five_star": true}
+	if is_bus_flag:
+		return {"mass_kg": 12500.0, "rigidity": 1.45, "five_star": true}
+	if "rivian" in low:
+		return {"mass_kg": 2950.0, "rigidity": 1.35, "five_star": true}
+	if "f150" in low or "f_150" in low:
+		return {"mass_kg": 2400.0, "rigidity": 1.15, "five_star": false}
+	if "interceptor" in low or "battalion" in low:
+		return {"mass_kg": mass_kg, "rigidity": 1.20, "five_star": true}
+	if "sprinter" in low or "delivery" in low:
+		return {"mass_kg": 2400.0, "rigidity": 1.05, "five_star": false}
+	if is_cyc_flag:
+		return {"mass_kg": 95.0, "rigidity": 0.35, "five_star": false}
+	return {"mass_kg": mass_kg, "rigidity": 1.0, "five_star": false}
 
 
 static func _vehicle_emergency_decel(path: String, is_bus_flag: bool, is_cyclist_flag: bool) -> float:
@@ -622,8 +675,10 @@ static func _vehicle_emergency_decel(path: String, is_bus_flag: bool, is_cyclist
 	if is_bus_flag:
 		return 9.5
 	var low := path.to_lower()
-	if "prius" in low:
+	if "modely" in low or "model_y" in low or "cybercab" in low or "prius" in low:
 		return 11.5
+	if "cybertruck" in low:
+		return 10.4
 	if "outback" in low or "crv" in low or "interceptor" in low:
 		return 11.0
 	if "f150" in low or "rivian" in low or "sprinter" in low or "delivery" in low or "battalion" in low:
@@ -704,6 +759,9 @@ func spawn_traffic(wd: WorldData, e9: Engine9Controller, wx: WeatherLightingCont
 		var sp_path := str(spec[0])
 		if v15k_paths.has(sp_path) or replaced_legacy.has(sp_path):
 			continue
+		if sp_path.ends_with("v15_ppb_interceptor.glb") and not _prepare_model(spec):
+			spec = PPB_MODEL_V10
+			sp_path = str(spec[0])
 		if _prepare_model(spec):
 			var already := false
 			for c: Array in cars:
@@ -1072,7 +1130,9 @@ func _build_body(v: AIVehicle, spec: Array, headsign: String, tag: String) -> vo
 		v.horn_pitch = lerpf(0.94, 1.04, pitch_seed)
 	elif "prius" in v.model_path:
 		v.horn_pitch = lerpf(1.06, 1.16, pitch_seed)
-	elif "f150" in v.model_path or "sprinter" in v.model_path or "rivian" in v.model_path or "delivery" in v.model_path or "battalion" in v.model_path:
+	elif "modely" in v.model_path or "cybercab" in v.model_path:
+		v.horn_pitch = lerpf(1.00, 1.10, pitch_seed)
+	elif "cybertruck" in v.model_path or "f150" in v.model_path or "sprinter" in v.model_path or "rivian" in v.model_path or "delivery" in v.model_path or "battalion" in v.model_path:
 		v.horn_pitch = lerpf(0.84, 0.94, pitch_seed)
 	else:
 		v.horn_pitch = lerpf(0.96, 1.06, pitch_seed)
@@ -1089,6 +1149,8 @@ func _build_body(v: AIVehicle, spec: Array, headsign: String, tag: String) -> vo
 		_build_walk_in(v, body, inst, headsign)
 	if bool(model.get("v15k", false)):
 		_build_v15k(v, inst, str(spec[0]))
+	elif bool(model["own_wheels"]):
+		_bind_wheel_nodes(v, inst)
 	elif not model["walk_in"] and not v.is_cyclist and model.has("legacy_wheels"):
 		_attach_legacy_wheels(v, inst, model["legacy_wheels"] as Dictionary)
 	var box := BoxShape3D.new()
@@ -1172,16 +1234,37 @@ func _prepare_model(spec: Array) -> bool:
 				root.free()
 				return false
 	var v15k := path.contains("v15_car_")
+	var is_tesla_v15k := path.contains("v15_car_tesla_")
 	if v15k:
-		for part: String in V15K_PARTS:
+		# Tesla fleet (incl. 2-door Cybercab) requires all 4 separate Wheel_FL/FR/RL/RR nodes; standard V15K cars require all 19 parts.
+		var req_parts: Array = V15K_WHEELS if is_tesla_v15k else V15K_PARTS
+		for part: String in req_parts:
 			if root.find_child(part, true, false) == null:
 				push_warning("TrafficManager: %s missing V15K part %s — falling back to v10 stand-in" % [path, part])
 				root.free()
 				return false
 		# Multi-part V15K cars are built to size in Blender; trust their native dimensions.
 		scl = Vector3.ONE
-	var entry := {"scene": sc, "scale": scl, "half_len": ab.size.z * 0.5, "tail": null, "head": null, "walk_in": walk_in, "v15k": v15k}
-	if spec != CYCLIST_MODEL and not walk_in and not v15k:
+	var half_len := ab.size.z * 0.5
+	if is_tesla_v15k:
+		var z_bounds := _collect_non_airbag_z_bounds(root, Transform3D.IDENTITY)
+		if z_bounds.y > z_bounds.x + 1.0:
+			half_len = (z_bounds.y - z_bounds.x) * 0.5
+	var own_wheels := not walk_in and not v15k and spec != CYCLIST_MODEL
+	for part: String in V15K_WHEELS:
+		own_wheels = own_wheels and root.find_child(part, true, false) != null
+	if own_wheels:
+		# Built to size as well: squashing the body would shear the wheels as they steer. The push bumper counts as length.
+		scl = Vector3.ONE
+		var z0 := ab.position.z
+		var z1 := ab.end.z
+		for m in meshes:
+			var at_z := m.position.z       # every part hangs straight off the root
+			z0 = minf(z0, at_z + m.mesh.get_aabb().position.z)
+			z1 = maxf(z1, at_z + m.mesh.get_aabb().end.z)
+		half_len = (z1 - z0) * 0.5
+	var entry := {"scene": sc, "scale": scl, "half_len": half_len, "tail": null, "head": null, "walk_in": walk_in, "v15k": v15k, "own_wheels": own_wheels}
+	if spec != CYCLIST_MODEL and not walk_in and not v15k and not own_wheels:
 		var lw := _extract_legacy_wheels(hull)
 		if not lw.is_empty():
 			entry["legacy_wheels"] = lw
@@ -1217,13 +1300,22 @@ func _collect_meshes(n: Node, out: Array[MeshInstance3D]) -> void:
 					# The walk-in bus has a cabin worth looking into. Plain alpha panes cast no shadow, so daylight gets in too.
 					sm.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
 					sm.cull_mode = BaseMaterial3D.CULL_DISABLED
-				elif "glass" in nm or "window" in nm:
+				elif "headlight_glass" in nm or "taillight_glass" in nm:
+					# Preserve crisp sculpted LED headlight/taillight textures & clearcoat!
 					sm.transparency = BaseMaterial3D.TRANSPARENCY_DISABLED
-					sm.cull_mode = BaseMaterial3D.CULL_BACK
-					sm.albedo_color = Color(0.025, 0.036, 0.050, 1.0)
-					sm.metallic = 0.22
+					if sm.albedo_texture == null:
+						sm.albedo_color = Color(0.90, 0.93, 0.96) if "headlight" in nm else Color(0.60, 0.025, 0.02)
+					sm.clearcoat_enabled = true
+					sm.clearcoat = 0.85
+					sm.clearcoat_roughness = 0.04
+				elif "glass" in nm or "window" in nm:
+					# V16 Phase 2: preserve transparent tinted glass over full 3D sculpted cabins!
+					sm.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+					sm.cull_mode = BaseMaterial3D.CULL_DISABLED
+					if sm.albedo_texture == null:
+						sm.albedo_color = Color(0.03, 0.045, 0.06, 0.42)
+					sm.metallic = 0.16
 					sm.roughness = 0.045
-					sm.metallic_specular = 1.0
 					sm.clearcoat_enabled = true
 					sm.clearcoat = 1.0
 					sm.clearcoat_roughness = 0.02
@@ -2363,35 +2455,73 @@ func _build_v15k(v: AIVehicle, inst: Node3D, path: String) -> void:
 		var node := inst.find_child(nm, true, false) as Node3D
 		if node != null:
 			v.v15k_parts[nm] = node
+	_bind_wheel_nodes(v, inst)
+	for nm: String in V15K_AIRBAGS:
+		var ab := v.v15k_parts.get(nm) as Node3D
+		if ab != null:
+			ab.visible = false
+			if not v.airbag_nodes.has(ab):
+				v.airbag_nodes.append(ab)
+	_hide_airbag_nodes(inst, v.airbag_nodes)
+	_apply_v15k_paint(v, inst, path)
+
+
+static func _hide_airbag_nodes(node: Node, out: Array[Node3D]) -> void:
+	if node is Node3D and String(node.name).begins_with("Airbag_"):
+		var n3 := node as Node3D
+		n3.visible = false
+		if not out.has(n3):
+			out.append(n3)
+	for c in node.get_children():
+		_hide_airbag_nodes(c, out)
+
+
+static func _collect_non_airbag_z_bounds(node: Node, parent_xf: Transform3D) -> Vector2:
+	if String(node.name).begins_with("Airbag_"):
+		return Vector2(INF, -INF)
+	var xf := parent_xf
+	if node is Node3D:
+		xf = parent_xf * (node as Node3D).transform
+	var z0 := INF
+	var z1 := -INF
+	if node is MeshInstance3D and (node as MeshInstance3D).mesh != null:
+		var b := xf * (node as MeshInstance3D).mesh.get_aabb()
+		z0 = minf(z0, b.position.z)
+		z1 = maxf(z1, b.end.z)
+	for c in node.get_children():
+		var cb := _collect_non_airbag_z_bounds(c, xf)
+		z0 = minf(z0, cb.x)
+		z1 = maxf(z1, cb.y)
+	return Vector2(z0, z1)
+
+
+func _bind_wheel_nodes(v: AIVehicle, inst: Node3D) -> void:
+	## Hands the GLB's own Wheel_FL/FR/RL/RR nodes to _update_vehicle_wheels(), which wants them in that order.
 	v.wheel_nodes.clear()
 	for nm: String in V15K_WHEELS:
-		var w := v.v15k_parts.get(nm) as Node3D
+		var w := inst.find_child(nm, true, false) as Node3D
 		if w != null:
 			w.rotation_order = EULER_ORDER_YXZ
 			v.wheel_nodes.append(w)
 	if not v.wheel_nodes.is_empty():
 		v.wheel_radius = maxf(_v15k_wheel_radius(v.wheel_nodes[0]), 0.18)
-	for nm: String in V15K_AIRBAGS:
-		var ab := v.v15k_parts.get(nm) as Node3D
-		if ab != null:
-			ab.visible = false
-			v.airbag_nodes.append(ab)
-	_apply_v15k_paint(v, inst, path)
 
 
 static func _v15k_wheel_radius(wheel: Node3D) -> float:
-	## Largest half-height/half-depth across the wheel node itself and its child meshes; used for exact roll angular velocity.
+	## Largest half-height/half-depth across the wheel node itself and its descendant meshes; used for exact roll angular velocity.
+	var r := _wheel_mesh_radius_recursive(wheel)
+	return r if r > 0.0 else 0.34
+
+
+static func _wheel_mesh_radius_recursive(n: Node) -> float:
 	var r := 0.0
-	if wheel is MeshInstance3D and (wheel as MeshInstance3D).mesh != null:
-		var ab := (wheel as MeshInstance3D).mesh.get_aabb()
+	if n is MeshInstance3D and (n as MeshInstance3D).mesh != null:
+		var ab := (n as MeshInstance3D).mesh.get_aabb()
 		r = maxf(r, ab.size.y * 0.5)
 		r = maxf(r, ab.size.z * 0.5)
-	for c in wheel.get_children():
-		if c is MeshInstance3D and (c as MeshInstance3D).mesh != null:
-			var ab := (c as MeshInstance3D).mesh.get_aabb()
-			r = maxf(r, ab.size.y * 0.5)
-			r = maxf(r, ab.size.z * 0.5)
-	return r if r > 0.0 else 0.34
+	for c in n.get_children():
+		r = maxf(r, _wheel_mesh_radius_recursive(c))
+	return r
 
 
 func _apply_v15k_paint(v: AIVehicle, inst: Node3D, path: String) -> void:
@@ -2399,7 +2529,11 @@ func _apply_v15k_paint(v: AIVehicle, inst: Node3D, path: String) -> void:
 	var palette: Array = V15K_PAINTS.get(path, [])
 	if palette.is_empty():
 		return
-	var col: Color = palette[(vehicles.size() + hash(path)) % palette.size()]
+	# Counted per model: models repeat with a fixed stride through the fleet, so picking by fleet size would repeat colours too.
+	var n := int(_paint_count.get(path, 0))
+	_paint_count[path] = n + 1
+	var finish: Array = NightCityLifeController.PAINT_PALETTE[palette[n % palette.size()]]
+	var col: Color = finish[0]
 	v.base_paint_color = col
 	v.car_paint_mat = null
 	var meshes: Array[MeshInstance3D] = []
@@ -2409,15 +2543,20 @@ func _apply_v15k_paint(v: AIVehicle, inst: Node3D, path: String) -> void:
 			continue
 		for s in range(mi.mesh.get_surface_count()):
 			var mat := mi.mesh.surface_get_material(s)
-			if mat is StandardMaterial3D and (mat as StandardMaterial3D).resource_name == "Car_Paint":
-				if v.car_paint_mat == null:
-					v.car_paint_mat = mat.duplicate() as StandardMaterial3D
-					v.car_paint_mat.albedo_color = col
-					v.car_paint_mat.metallic = maxf(v.car_paint_mat.metallic, 0.45)
-					v.car_paint_mat.clearcoat_enabled = true
-					v.car_paint_mat.clearcoat = 1.0
-					v.car_paint_mat.clearcoat_roughness = 0.05
-				mi.set_surface_override_material(s, v.car_paint_mat)
+			if mat is StandardMaterial3D:
+				var rname := (mat as StandardMaterial3D).resource_name
+				if rname == "Car_Paint" or rname.begins_with("Car_Paint."):
+					if v.car_paint_mat == null:
+						v.car_paint_mat = mat.duplicate() as StandardMaterial3D
+						v.car_paint_mat.albedo_color = col
+						v.car_paint_mat.metallic_texture = null      # a flat swatch that would scale the finish down
+						v.car_paint_mat.roughness_texture = null
+						v.car_paint_mat.metallic = finish[1]
+						v.car_paint_mat.roughness = finish[2]
+						v.car_paint_mat.clearcoat_enabled = true
+						v.car_paint_mat.clearcoat = 1.0
+						v.car_paint_mat.clearcoat_roughness = 0.05
+					mi.set_surface_override_material(s, v.car_paint_mat)
 
 
 func _spin_v15k_wheels(v: AIVehicle, dist: float, delta: float) -> void:
@@ -2961,11 +3100,11 @@ func create_wreck(model_paths: Array) -> AIVehicle:
 	## A vehicle with no route, for scripted MVC scenes, using the first loaded model in model_paths.
 	var spec: Array = []
 	for path: String in model_paths:
-		for s: Array in V15K_CAR_MODELS + CAR_MODELS + [_bus_spec]:
+		for s: Array in V15K_CAR_MODELS + CAR_MODELS + [PPB_MODEL_V10, _bus_spec]:
 			if spec.is_empty() and s[0] == path and _models.has(path):
 				spec = s
 	if spec.is_empty():
-		for s: Array in V15K_CAR_MODELS + CAR_MODELS:
+		for s: Array in V15K_CAR_MODELS + CAR_MODELS + [PPB_MODEL_V10]:
 			if spec.is_empty() and _models.has(s[0]):
 				spec = s
 	if spec.is_empty():

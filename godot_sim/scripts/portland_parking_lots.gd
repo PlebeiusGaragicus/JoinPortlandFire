@@ -4,7 +4,7 @@ extends Node3D
 ##
 ## Usage:  var lots := PortlandParkingLots.new(); add_child(lots); lots.setup(world_data, weather_ctrl)
 ##
-## scripts/build_v15_parking_lots.py bakes the lots into 16 one-material chunks. Cars and poles are four MultiMeshes that
+## scripts/build_v15_parking_lots.py bakes the lots into 16 one-material chunks. Cars and poles are MultiMeshes that
 ## hold only what is near the camera, so their draw calls and their culling do not depend on how many the city has.
 ## Collision exists only around the player:
 ##   layer 1  the slab itself with its wheel stops and islands (the 22 m terrain collider is up to 0.4 m off it)
@@ -25,12 +25,38 @@ const WALK_KEY: int = 20000
 const LAYER_WALK: int = 1
 const LAYER_VEHICLE: int = 4
 const LAYER_PROP: int = 16
-const CAR_NODES: Array[String] = ["ParkedCar_Subaru", "ParkedCar_Prius", "ParkedCar_Rivian"]
-const CAR_BOX: Array[Vector3] = [Vector3(1.88, 1.66, 4.86), Vector3(1.80, 1.45, 4.56), Vector3(2.02, 1.86, 5.06)]
+const CAR_NODES: Array[String] = [
+	"ParkedCar_Subaru",
+	"ParkedCar_Prius",
+	"ParkedCar_CRV",
+	"ParkedCar_Rivian",
+	"ParkedCar_F150",
+]
+const CAR_BOX: Array[Vector3] = [
+	Vector3(1.88, 1.68, 4.86),
+	Vector3(1.76, 1.47, 4.57),
+	Vector3(1.87, 1.68, 4.69),
+	Vector3(2.02, 1.87, 5.10),
+	Vector3(2.03, 1.96, 5.88),
+]
+# 16-color Pacific Northwest automotive palette (linear RGB for MultiMesh INSTANCE_CUSTOM)
 const PAINTS: Array[Color] = [
-	Color(0.80, 0.81, 0.82), Color(0.80, 0.81, 0.82), Color(0.42, 0.44, 0.46), Color(0.16, 0.17, 0.19), Color(0.022, 0.024, 0.028),
-	Color(0.030, 0.034, 0.040), Color(0.055, 0.11, 0.24), Color(0.20, 0.29, 0.38), Color(0.34, 0.030, 0.028), Color(0.075, 0.15, 0.105),
-	Color(0.38, 0.33, 0.25), Color(0.52, 0.17, 0.05),
+	Color(0.83, 0.85, 0.87),     # Pearl White
+	Color(0.51, 0.54, 0.59),     # Metallic Silver
+	Color(0.095, 0.18, 0.32),    # Slate Blue
+	Color(0.028, 0.135, 0.052),  # Forest Green
+	Color(0.51, 0.014, 0.012),   # Crimson Red
+	Color(0.012, 0.033, 0.148),  # Midnight Navy
+	Color(0.055, 0.064, 0.078),  # Charcoal Graphite
+	Color(0.018, 0.020, 0.025),  # Obsidian Black
+	Color(0.16, 0.009, 0.016),   # Deep Burgundy
+	Color(0.34, 0.21, 0.105),    # Warm Bronze / Sandstone
+	Color(0.54, 0.085, 0.014),   # Burnt Copper
+	Color(0.15, 0.23, 0.155),    # Sage Green
+	Color(0.018, 0.108, 0.42),   # Ocean Blue
+	Color(0.23, 0.24, 0.26),     # Pewter Metallic
+	Color(0.69, 0.71, 0.75),     # Glacier Silver-White
+	Color(0.42, 0.285, 0.095),   # Autumn Gold / Champagne
 ]
 
 const LOT_SHADER: String = "
@@ -94,9 +120,17 @@ void vertex() {
 
 void fragment() {
 	// UV = roughness/metallic, UV2 = body paint mask/LED mask, instance colour = car paint or LED tint
-	ALBEDO = mix(COLOR.rgb, inst.rgb, step(0.5, UV2.x));
+	float is_paint = step(0.5, UV2.x);
+	ALBEDO = mix(COLOR.rgb, inst.rgb, is_paint);
 	ROUGHNESS = UV.x;
 	METALLIC = UV.y;
+	if (UV2.x > 0.5) {
+		CLEARCOAT = 0.75;
+		CLEARCOAT_ROUGHNESS = 0.14;
+	} else {
+		CLEARCOAT = 0.0;
+		CLEARCOAT_ROUGHNESS = 0.5;
+	}
 	EMISSION = inst.rgb * (step(0.5, UV2.y) * night * 9.0);
 }
 "
@@ -118,6 +152,7 @@ var _walk_task: int = -1
 var _walk_queue: Array[int] = []           # lots waiting for their collider, one built per frame
 var _walk_tm: Array[TriangleMesh] = []
 var _car_mm: Array[MultiMeshInstance3D] = []
+var _active_car_indices: Array[int] = []   # indices into CAR_NODES present in the loaded GLB (graceful fallback)
 var _pole_mm: MultiMeshInstance3D
 var _bodies: Dictionary = {}               # key -> StaticBody3D
 var _last_cam := Vector3(INF, INF, INF)
@@ -147,6 +182,7 @@ func setup(wd: WorldData, wx: WeatherLightingController = null) -> void:
 	_prop_mat = ShaderMaterial.new()
 	_prop_mat.shader = shader
 	_mount_lots(root)
+	_detect_car_models(root)
 	_read_items(info)
 	_build_pools(root)
 	root.free()
@@ -205,23 +241,40 @@ func _make_lot_material(src: BaseMaterial3D) -> ShaderMaterial:
 	return m
 
 
+func _detect_car_models(root: Node3D) -> void:
+	_active_car_indices.clear()
+	for i in range(CAR_NODES.size()):
+		if root.get_node_or_null(CAR_NODES[i]) is MeshInstance3D:
+			_active_car_indices.append(i)
+	if _active_car_indices.size() < CAR_NODES.size():
+		push_warning("PortlandParkingLots: loaded %d/%d car templates from %s (fallback active)" % [
+			_active_car_indices.size(), CAR_NODES.size(), LOTS_GLB])
+
+
 func _read_items(info: Dictionary) -> void:
 	var rng := RandomNumberGenerator.new()
 	rng.seed = 1509
 	for lot: Dictionary in info["lots"]:
 		if include_fred_meyer_hero or int(lot["hero"]) == 0:
 			_lots.append(lot)
+	var n_models: int = _active_car_indices.size()
 	for c: Array in info["cars"]:           # x, y, z, yaw, slope normal x, z, hero
-		var model := rng.randi() % CAR_NODES.size()
+		var model: int = rng.randi() % n_models if n_models > 0 else -1
 		var paint: Color = PAINTS[rng.randi() % PAINTS.size()]
-		if int(c[6]) == 1 and not include_fred_meyer_hero:
+		if model < 0 or (int(c[6]) == 1 and not include_fred_meyer_hero):
 			continue
 		var up := Vector3(float(c[4]), 1.0, float(c[5])).normalized()
 		var back := Vector3(0.0, 0.0, 1.0).rotated(Vector3.UP, float(c[3]))
 		var right := up.cross(back).normalized()
 		back = right.cross(up)
 		var pos := Vector3(float(c[0]), float(c[1]), float(c[2]))
-		_cars.append({"xf": Transform3D(Basis(right, up, back), pos), "pos": pos, "paint": paint, "model": model})
+		_cars.append({
+			"xf": Transform3D(Basis(right, up, back), pos),
+			"pos": pos,
+			"paint": paint,
+			"model": model,
+			"box": CAR_BOX[_active_car_indices[model]],
+		})
 	for p: Array in info["poles"]:
 		if int(p[4]) == 1 and not include_fred_meyer_hero:
 			continue
@@ -255,16 +308,22 @@ func _exit_tree() -> void:
 
 
 func _build_pools(root: Node3D) -> void:
-	var per_model: Array[int] = [0, 0, 0]
+	var per_model: Array[int] = []
+	per_model.resize(_active_car_indices.size())
+	per_model.fill(0)
 	for c in _cars:
 		per_model[int(c["model"])] += 1
-	for i in range(CAR_NODES.size()):
-		_car_mm.append(_make_pool(root, CAR_NODES[i], per_model[i]))
+	for i in range(_active_car_indices.size()):
+		var pool := _make_pool(root, CAR_NODES[_active_car_indices[i]], per_model[i])
+		if pool != null:
+			_car_mm.append(pool)
 	_pole_mm = _make_pool(root, "LotLightPole", _poles.size())
 
 
 func _make_pool(root: Node3D, template: String, count: int) -> MultiMeshInstance3D:
-	var src := root.get_node(template) as MeshInstance3D
+	var src := root.get_node_or_null(template) as MeshInstance3D
+	if src == null:
+		return null
 	var mm := MultiMesh.new()
 	mm.transform_format = MultiMesh.TRANSFORM_3D
 	mm.use_custom_data = true
@@ -310,22 +369,26 @@ func refresh_around(at: Vector3) -> void:
 	if not _ready_ok or at.distance_squared_to(_last_cam) < REFRESH_STEP * REFRESH_STEP:
 		return
 	_last_cam = at
-	var used: Array[int] = [0, 0, 0]
+	var used: Array[int] = []
+	used.resize(_car_mm.size())
+	used.fill(0)
 	for c in _cars:
 		if at.distance_squared_to(c["pos"]) < CAR_CULL * CAR_CULL:
 			var m: int = c["model"]
-			_car_mm[m].multimesh.set_instance_transform(used[m], c["xf"])
-			_car_mm[m].multimesh.set_instance_custom_data(used[m], c["paint"])
-			used[m] += 1
+			if m >= 0 and m < _car_mm.size():
+				_car_mm[m].multimesh.set_instance_transform(used[m], c["xf"])
+				_car_mm[m].multimesh.set_instance_custom_data(used[m], c["paint"])
+				used[m] += 1
 	for m in range(_car_mm.size()):
 		_finish_pool(_car_mm[m], used[m], at, CAR_CULL)
-	var n := 0
-	for p in _poles:
-		if at.distance_squared_to(p["pos"]) < POLE_CULL * POLE_CULL:
-			_pole_mm.multimesh.set_instance_transform(n, p["xf"])
-			_pole_mm.multimesh.set_instance_custom_data(n, p["tint"])
-			n += 1
-	_finish_pool(_pole_mm, n, at, POLE_CULL)
+	if _pole_mm != null:
+		var n := 0
+		for p in _poles:
+			if at.distance_squared_to(p["pos"]) < POLE_CULL * POLE_CULL:
+				_pole_mm.multimesh.set_instance_transform(n, p["xf"])
+				_pole_mm.multimesh.set_instance_custom_data(n, p["tint"])
+				n += 1
+		_finish_pool(_pole_mm, n, at, POLE_CULL)
 	_stream_bodies(at)
 
 
@@ -372,7 +435,7 @@ func _add_body(key: int, b: StaticBody3D) -> void:
 
 
 func _make_car_body(i: int) -> StaticBody3D:
-	var size := CAR_BOX[int(_cars[i]["model"])]
+	var size: Vector3 = _cars[i]["box"]
 	var shape := BoxShape3D.new()
 	shape.size = size
 	return _solid(shape, _cars[i]["xf"], Vector3(0.0, size.y * 0.5, 0.0), LAYER_VEHICLE)

@@ -1,9 +1,9 @@
 {
  "version": "V16",
- "git_sha": "4fff557",
- "updated_at": "2027-01-02T02:34:01Z",
+ "git_sha": "ac9c79b",
+ "updated_at": "2027-01-02T02:49:32Z",
  "core_bytes": 1459824,
- "total_bytes": 6401444,
+ "total_bytes": 6379716,
  "core": [
   {
    "id": "station9_hero",
@@ -179,7 +179,7 @@
    "id": "v15_car_tesla_modely",
    "file": "v15_car_tesla_modely.glb",
    "tier": "fleet",
-   "bytes": 200348,
+   "bytes": 178620,
    "label": "Tesla Model Y",
    "default_color": "#e9ebed"
   },
@@ -391,7 +391,7 @@
    "id": "v15_car_tesla_modely",
    "file": "v15_car_tesla_modely.glb",
    "tier": "fleet",
-   "bytes": 200348,
+   "bytes": 178620,
    "label": "Tesla Model Y",
    "default_color": "#e9ebed"
   },

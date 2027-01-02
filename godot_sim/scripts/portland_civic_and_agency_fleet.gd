@@ -1311,6 +1311,10 @@ func _apply_pge_boom_pose(u: FleetUnit) -> void:
 			u.boom_node.rotation = Vector3(pitch, boom_yaw, 0.0)
 	elif is_instance_valid(u.boom_node):
 		u.boom_node.rotation = Vector3(pitch, yaw, 0.0)
+	if is_instance_valid(u.boom_node):
+		var bkt := u.boom_node.find_child("Aerial_Bucket", true, false) as Node3D
+		if bkt != null:
+			bkt.rotation.x = -pitch
 
 
 func _complete_pge_arrival(u: FleetUnit) -> void:
@@ -1768,8 +1772,7 @@ func _apply_vis_range_and_glass(node: Node, vis_end: float, geom_out: Array[Geom
 			if mat is StandardMaterial3D:
 				var sm := mat as StandardMaterial3D
 				var nm := sm.resource_name.to_lower()
-				if "glass" in nm or "window" in nm:
-					sm.transparency = BaseMaterial3D.TRANSPARENCY_DISABLED
+				if ("glass" in nm or "window" in nm) and sm.transparency == BaseMaterial3D.TRANSPARENCY_DISABLED:
 					sm.cull_mode = BaseMaterial3D.CULL_BACK
 					sm.albedo_color = Color(0.025, 0.036, 0.050, 1.0)
 					sm.metallic = 0.22

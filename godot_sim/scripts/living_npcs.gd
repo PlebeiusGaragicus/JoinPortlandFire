@@ -13,6 +13,10 @@ extends Node3D
 ##   - People & cyclists are AnimatableBody3D on Layer 5 (collision_layer = 16). Cats & crows have no collision.
 
 signal civilian_struck(npc_name: String, pos: Vector3, cause: String, speed_mps: float, is_player_fault: bool)
+## Passengers of a struck TriMet bus are hurt. info: see trigger_bus_crash_casualties().
+signal bus_mass_casualty(info: Dictionary)
+## A firefighter assessed & treated somebody for the first time. info: one victim of get_trauma_summary().
+signal npc_stabilized(info: Dictionary)
 
 const NPC_LAYER := 16
 const RAGDOLL_LAYER := 32
@@ -203,6 +207,37 @@ const BIKE_THIGH := 0.43
 const BIKE_SHIN := 0.46
 const BIKE_GEAR := 2.6                    # wheel turns per crank turn
 
+# V16 kinetic trauma. Speeds are the change of velocity of the person, m/s.
+const YELLOW_DV := 3.5                   # below: bruises & a fright
+const RED_DV := 8.0
+const RED_DV_HEAVY := 6.0
+const HEAVY_STRIKER_KG := 3000.0
+const PERSON_MASS_KG := 75.0
+const MAX_BLOOD_DECALS := 24
+const MAX_BUS_INCIDENTS := 2
+const MINOR_RECOVER_SEC := 25.0          # a bruised pedestrian walks on after this
+const TRAUMA_MIN_AGE := 120.0            # older & farther away than this, casualties are taken care of off-screen
+const TRAUMA_FORGET_DIST := 240.0
+const CALM_RADIUS := 10.0                # treating somebody calms the frantic this close
+const TRIAGE_WORD := {"RED": "IMMEDIATE", "YELLOW": "DELAYED", "GREEN": "MINOR"}
+## [centre in bone space, half width & half depth] of the clothed body there, measured on v15_skeleton_citizen.glb
+const LIMB_SLEEVE := {
+	"Thigh_L": [Vector3(0.003, -0.19, 0.010), Vector2(0.086, 0.104)], "Thigh_R": [Vector3(-0.003, -0.19, 0.010), Vector2(0.086, 0.104)],
+	"Shin_L": [Vector3(0.0, -0.14, 0.0), Vector2(0.066, 0.076)], "Shin_R": [Vector3(0.0, -0.14, 0.0), Vector2(0.066, 0.076)],
+	"Forearm_L": [Vector3(0.0, -0.13, -0.002), Vector2(0.050, 0.052)], "Forearm_R": [Vector3(0.0, -0.13, -0.002), Vector2(0.050, 0.052)],
+	"Chest": [Vector3(0.0, 0.05, -0.002), Vector2(0.190, 0.140)], "Head": [Vector3(0.0, 0.135, -0.004), Vector2(0.088, 0.110)],
+}
+## Points of each bone that can rest on the ground: [bone space, radius]
+const BODY_CONTACTS := {
+	"Pelvis": [[Vector3(-0.08, 0.0, 0.0), 0.10], [Vector3(0.08, 0.0, 0.0), 0.10], [Vector3(0.0, 0.0, 0.06), 0.08]],
+	"Chest": [[Vector3(-0.09, 0.08, 0.0), 0.10], [Vector3(0.09, 0.08, 0.0), 0.10], [Vector3(0.0, 0.10, 0.05), 0.09]],
+	"Head": [[Vector3(0.0, 0.09, 0.0), 0.10]],
+	"UpperArm": [[Vector3.ZERO, 0.06]], "Forearm": [[Vector3.ZERO, 0.045]], "Hand": [[Vector3(0.0, -0.06, 0.0), 0.03]],
+	"Shin": [[Vector3.ZERO, 0.065]], "Foot": [[Vector3(0.0, -0.03, 0.04), 0.03], [Vector3(0.0, -0.03, -0.14), 0.03]],
+}
+
+enum Mentation { ALERT, CONFUSED, AGITATED, OBTUNDED }
+enum Posture { RAGDOLL, SUPINE, LATERAL, FETAL, PRONE, SEATED, KNEELING, WALKING, PACING, WAVING, STANDING }
 enum Kind { WALKER, DOG_WALKER, JOGGER, WAITING }
 enum Ride { NONE, WAIT, BOARD, ABOARD, ALIGHT, STROLL, RETURN }
 enum CrowDo { IDLE, PECK, HOP, FLUTTER, FLY }
@@ -485,6 +520,99 @@ class CityNPC:
 	# V15-NPC-NIGHT-PERF-FIX distance-tiered skel LOD state (past SKEL_LOD2_DIST pivot is hidden &
 	# AnimationPlayer paused; this flag makes the show/hide transition idempotent once per boundary cross)
 	var skel_far_hidden: bool = false
+	# V16 kinetic trauma
+	var trauma: TraumaState = null          # set = hurt, and stepped by _step_trauma()
+	var trauma_extra: bool = false          # made for a bus crash, and removed with it
+
+
+## One injured person. See "V16 Kinetic trauma".
+class TraumaState:
+	var triage: String = "GREEN"            # RED, YELLOW, GREEN (START)
+	var gcs: int = 15
+	var mentation: Mentation = Mentation.ALERT
+	var resp_rate: int = 16
+	var injuries: Array = []                # as reported to the crew
+	var fractures: Array = []               # bones, plus "Ribs"
+	var wound: String = ""                  # bone that bleeds
+	var treatment: String = ""
+	var bleeding_rate: float = 0.0          # ml/min
+	var delta_v: float = 0.0
+	var mass: float = 0.0                   # kg of what hit them
+	var mechanism: String = ""
+	var age: float = 0.0
+	var phase: float = 0.0
+	var posture: Posture = Posture.RAGDOLL
+	var goal: Posture = Posture.SUPINE      # once in place
+	var treated: bool = false
+	var treated_t: float = 0.0
+	var calm: bool = false
+	var call_t: float = 2.5
+	var down_t: float = 0.0                 # since the ragdoll came to rest
+	var blood: BloodPuddle = null
+	var worn: Array[BoneAttachment3D] = []  # stain, dressing, splint, triage tag
+	var rest_y: float = 0.0                 # pelvis height in posture rest_for
+	var rest_for: int = -1
+	var chest: Quaternion
+	var chest_known: bool = false
+	var home: Vector3 = Vector3.ZERO
+	var pace: float = 1.0
+	# Bus passengers only. Positions are in the bus's frame.
+	var incident: BusIncident = null
+	var spot: Vector3 = Vector3.ZERO        # now, until the bus has stopped
+	var local: Vector3 = Vector3.ZERO       # at the end
+	var local_yaw: float = 0.0
+	var in_bus: bool = false
+	var route := PackedVector3Array()
+	var leg: int = 0
+	var delay: float = 0.0
+	var walk_t: float = 0.0
+	var arrived: bool = false
+	var aid: CityNPC = null                 # whom they kneel beside
+
+
+class BusIncident:
+	var bus_body: Node3D
+	var has_bus: bool = false
+	var walk_in: bool = false               # the aisle is real
+	var half_wid: float = 1.295
+	var half_len: float = 6.1
+	var frame: Transform3D
+	var last_origin: Vector3
+	var settled: bool = false
+	var still: float = 0.0
+	var slid: float = 0.0
+	var impact_pos: Vector3
+	var striker: String = ""
+	var mass: float = 0.0
+	var delta_v: float = 0.0
+	var line: int = 14
+	var members: Array[CityNPC] = []
+	var age: float = 0.0
+	var call_t: float = 0.0
+	var calls: int = 0
+
+
+class BloodPuddle:
+	var node: MeshInstance3D
+	var owner: CityNPC = null               # null = free
+	var serial: int = 0
+	var at: Vector3
+	var turn: Basis
+	var full: float = 0.5                   # metres across when fully spread
+	var fill_sec: float = 9.0
+	var grown: float = 0.0
+
+	func size() -> float:
+		return full * lerpf(0.18, 1.0, sqrt(grown))
+
+	func show_size() -> void:
+		var s := size()
+		node.transform = Transform3D(turn * Basis.from_scale(Vector3(s, 1.0, s)), at)
+
+	func release() -> void:
+		owner = null
+		grown = 0.0
+		node.visible = false
 
 
 class RagdollInstance:
@@ -706,6 +834,24 @@ var _impact_audio_pool: Array[AudioStreamPlayer3D] = []
 var _audio_pool_i: int = 0
 var _is_raining: bool = false
 var _last_horn_time: float = -10.0
+# V16 kinetic trauma
+var _incidents: Array[BusIncident] = []
+var _blood: Array[BloodPuddle] = []              # fixed pool of MAX_BLOOD_DECALS
+var _blood_serial: int = 0
+var _trauma_rng := RandomNumberGenerator.new()
+var _ground_ray: PhysicsRayQueryParameters3D
+var _slot_ball: SphereShape3D
+var _stain_mat: StandardMaterial3D
+var _gauze_mat: StandardMaterial3D
+var _strap_mat: StandardMaterial3D
+var _splint_mesh: BoxMesh
+var _tag_meshes: Dictionary = {}                 # triage -> QuadMesh
+var _slot_offsets: Array[Vector2] = []           # places to try around a wanted one, nearest first
+var _sleeves: Dictionary = {}                    # "bone|height|length|closed" -> ArrayMesh
+
+
+func _enter_tree() -> void:
+	add_to_group(&"living_npcs")
 
 
 func setup(wd: WorldData, e9: Engine9Controller = null, traffic_mgr_ref: TrafficManager = null) -> void:
@@ -722,6 +868,7 @@ func spawn_living_npcs(wd: WorldData, e9: Engine9Controller = null, traffic_mgr_
 	_rng.seed = 39091706
 	ensure_motion_library()
 	_init_ragdoll_resources()
+	_build_trauma_resources()
 	_load_citizen_scenes()
 	_build_leash_mesh()
 	_build_bubble_pool()
@@ -2321,12 +2468,18 @@ func _physics_process(delta: float) -> void:
 	_refresh_pet_senses(eye, cam != null)
 	const SENSE_R2 := CODE3_SENSE_RADIUS * CODE3_SENSE_RADIUS
 	var has_cam := cam != null
+	_step_incidents(delta, eye, has_cam)
 	for i in range(npcs.size()):
 		var n := npcs[i]
 		if n.ride == Ride.ABOARD:
 			continue
 		if n.dive_cooldown > 0.0:
 			n.dive_cooldown = maxf(0.0, n.dive_cooldown - delta)
+		if n.trauma != null:
+			_step_trauma(n, delta, eye, has_cam)
+			if n.trauma != null and n.pet != null and n.dog.visible:
+				_step_leash_dog(n, delta)      # the dog stays by its owner
+			continue
 		if n.injured:
 			n.injured_timer += delta
 			if n.pet != null and n.dog.visible:
@@ -4015,6 +4168,28 @@ func _exit_tree() -> void:
 			old_lbl.queue_free()
 	_bubble_pool.clear()
 	_active_bubbles = 0
+	for inc in _incidents:
+		inc.members.clear()
+	_incidents.clear()
+	for n in npcs:                     # these hold each other
+		if n.trauma != null:
+			n.trauma.incident = null
+			n.trauma.aid = null
+			n.trauma.blood = null
+			n.trauma = null
+	for b in _blood:
+		b.owner = null
+		if is_instance_valid(b.node):
+			b.node.queue_free()
+	_blood.clear()
+	_sleeves.clear()
+	_tag_meshes.clear()
+	_stain_mat = null
+	_gauze_mat = null
+	_strap_mat = null
+	_splint_mesh = null
+	_slot_ball = null
+	_ground_ray = null
 	for rg in _active_ragdolls.duplicate():
 		if rg != null and rg.root != null and is_instance_valid(rg.root):
 			rg.root.queue_free()
@@ -4105,6 +4280,8 @@ func _bubble_anchor(n: CityNPC) -> Vector3:
 	## Over the head of someone standing, just above the torso of someone down.
 	if not n.injured:
 		return n.body.position + Vector3(0.0, 2.08 * n.size, 0.0)
+	if n.trauma != null and n.ragdoll == null:
+		return _trauma_anchor(n) + Vector3(0.0, 0.98 if _trauma_anchor(n).y > n.body.position.y + 0.5 else 0.90, 0.0)
 	var rg := n.ragdoll
 	if rg != null and is_instance_valid(rg.torso):
 		return rg.torso.global_position + Vector3(0.0, BUBBLE_LIFT_INJURED, 0.0)
@@ -4537,7 +4714,7 @@ func get_nearest_interactable_npc(player_pos: Vector3, max_dist: float = 3.3) ->
 	## Finds the closest on-foot NPC within `max_dist` metres for [E] Talk / Warn / Evacuate / ALS First Aid.
 	## Excludes TriMet riders currently ABOARD.
 	var best: CityNPC = null
-	var best_d2 := max_dist * max_dist
+	var best_d2 := INF
 	var best_pos := Vector3.ZERO
 	for n in npcs:
 		if n.ride == Ride.ABOARD or n.ride == Ride.BOARD or n.ride == Ride.ALIGHT:
@@ -4547,7 +4724,9 @@ func get_nearest_interactable_npc(player_pos: Vector3, max_dist: float = 3.3) ->
 		if n.body == null or not is_instance_valid(n.body):
 			continue
 		var p := n.body.global_position if n.body.is_inside_tree() else n.body.position
-		if n.injured:
+		if n.trauma != null:
+			p = _trauma_anchor(n)
+		elif n.injured:
 			if n.ragdoll != null and n.ragdoll.torso != null and is_instance_valid(n.ragdoll.torso):
 				p = n.ragdoll.torso.global_position
 			elif n.body.is_inside_tree():
@@ -4555,6 +4734,11 @@ func get_nearest_interactable_npc(player_pos: Vector3, max_dist: float = 3.3) ->
 		if absf(p.y - player_pos.y) > 2.6:
 			continue
 		var d2 := Vector2(p.x - player_pos.x, p.z - player_pos.z).distance_squared_to(Vector2.ZERO)
+		if d2 > max_dist * max_dist:
+			continue
+		if n.trauma != null:
+			# The worst hurt come first; those already treated last.
+			d2 += 100.0 if n.trauma.treated else {"RED": -40.0, "YELLOW": -20.0, "GREEN": 0.0}[n.trauma.triage]
 		if d2 <= best_d2:
 			best_d2 = d2
 			best = n
@@ -4568,7 +4752,7 @@ func get_nearest_interactable_npc(player_pos: Vector3, max_dist: float = 3.3) ->
 			"node": best.body,
 			"pos": best_pos,
 			"name": best.npc_name,
-			"prompt": "[E] Render ALS First Aid to %s (Injured)" % best.npc_name,
+			"prompt": _trauma_prompt(best) if best.trauma != null else "[E] Render ALS First Aid to %s (Injured)" % best.npc_name,
 		}
 	var near_em := (_emergency_active or (_active_emergency_pos.is_finite() and _emergency_alert_age < EMERGENCY_AUTO_CLEAR_SEC)) \
 		and _active_emergency_pos.is_finite() \
@@ -4601,6 +4785,8 @@ func interact_with_npc(player_pos: Vector3, context: Dictionary = {}) -> Diction
 	var npos: Vector3 = info["pos"]
 
 	# V15-B5: Firefighter renders immediate ALS first aid & stabilizes ragdolled/injured civilian!
+	if n.trauma != null:
+		return _treat_trauma(n)
 	if n.injured:
 		_stabilize_injured_npc(n)
 		var ems_line := "Ugh... thank you, Station 9! I'm breathing okay now — appreciate the fast aid!"
@@ -5212,7 +5398,7 @@ func _check_live_vehicle_hazards(delta: float) -> void:
 			gathered = true
 			const REACH := AI_HAZARD_DIST + 22.0      # a bus's half length plus its braking corridor
 			for n in npcs:
-				if n.ride != Ride.ABOARD and not n.injured and n.pivot != null and n.pivot.visible \
+				if n.ride != Ride.ABOARD and (not n.injured or n.trauma != null) and n.pivot != null and n.pivot.visible \
 						and n.body.position.distance_squared_to(focus) <= REACH * REACH:
 					people.append(n)
 		var vxf := v.body.global_transform if v.body.is_inside_tree() else v.body.transform
@@ -5230,13 +5416,13 @@ func _check_live_vehicle_hazards(delta: float) -> void:
 		var must_brake := false
 		var touching := false
 		for n in people:
-			if n.injured:                      # struck by an earlier vehicle this tick
+			if n.injured and n.trauma == null:
 				continue
 			var np := n.body.global_position if n.body.is_inside_tree() else n.body.position
 			var rel := Vector2(np.x - vpos.x, np.z - vpos.z)
 			if rel.length_squared() > brake_r2 or absf(np.y - vpos.y) > 2.6:
 				continue
-			touching = touching or rel.length_squared() <= touch_r * touch_r
+			touching = touching or not n.injured and rel.length_squared() <= touch_r * touch_r
 			var along := rel.dot(vf2)
 			var side := rel.dot(vrt)
 			if along > v.half_len - 0.2 and along < v.half_len + 9.5 and absf(side) < v.half_wid + 0.95:
@@ -5256,13 +5442,14 @@ func _check_live_vehicle_hazards(delta: float) -> void:
 				break
 			touching = not c.injured and c.body.position.distance_squared_to(vpos) <= (touch_r + 0.6) * (touch_r + 0.6)
 		if touching:                           # the full scan of everybody runs only when somebody is within reach
-			check_vehicle_impacts(vpos, vvel, half_ext, false)
+			check_vehicle_impacts(vpos, vvel, half_ext, false, VehicleCrashPhysics.mass_for_model(v.model_path, v.mass))
 
 
-func check_vehicle_impacts(veh_pos: Vector3, veh_vel: Vector3, veh_half_extents: Vector3, is_engine9: bool) -> Array[Dictionary]:
+func check_vehicle_impacts(veh_pos: Vector3, veh_vel: Vector3, veh_half_extents: Vector3, is_engine9: bool, striker_mass_kg: float = 0.0) -> Array[Dictionary]:
 	## Checks moving vehicle OBB against all visible pedestrians & cyclists.
 	## Fast vehicles within 11 m trigger proactive dive_dodge; direct impacts launch articulated Jolt ragdolls,
-	## emit `civilian_struck`, alert witnesses within 22 m, and return impact event dictionaries.
+	## emit `civilian_struck`, alert witnesses within 22 m, and return impact event dictionaries. striker_mass_kg decides how
+	## badly they are hurt; 0 = Engine 9's, or an average car's.
 	var hits: Array[Dictionary] = []
 	var speed := veh_vel.length()
 	if speed < 0.8:
@@ -5276,6 +5463,8 @@ func check_vehicle_impacts(veh_pos: Vector3, veh_vel: Vector3, veh_half_extents:
 	var broad_r := maxf(veh_half_extents.x, veh_half_extents.z) + DIVE_DETECT_DIST + 1.8
 	var broad_r2 := broad_r * broad_r
 	var cause := "vehicle_engine9" if is_engine9 else "vehicle_traffic"
+	if striker_mass_kg <= 0.0:
+		striker_mass_kg = VehicleCrashPhysics.VEHICLE_MASS_KG["engine9"] if is_engine9 else 1700.0
 
 	for n in npcs:
 		if n.ride == Ride.ABOARD or n.injured:
@@ -5298,7 +5487,7 @@ func check_vehicle_impacts(veh_pos: Vector3, veh_vel: Vector3, veh_half_extents:
 				var lat_sign := 1.0 if side >= 0.0 else -1.0
 				var lateral_deflect := Vector3(rt.x * lat_sign, 0.0, rt.y * lat_sign) * clampf(speed * 0.28, 0.8, 4.2)
 				var launch_vel := veh_vel * 1.15 + Vector3.UP * clampf(speed * 0.42, 1.8, 5.8) + lateral_deflect
-				hits.append(_launch_npc_ragdoll(n, launch_vel, cause, speed, is_engine9))
+				hits.append(_launch_npc_ragdoll(n, launch_vel, cause, speed, is_engine9, striker_mass_kg))
 		elif speed >= DIVE_MIN_VEH_SPEED and along > veh_half_extents.z and along <= veh_half_extents.z + DIVE_DETECT_DIST \
 				and absf(side) <= veh_half_extents.x + 1.45:
 			_trigger_dive_dodge(n, fwd, rt, side)
@@ -5450,8 +5639,11 @@ func _tree_launch(p: Vector3, base_pos: Vector3, tip_pos: Vector3, radius: float
 
 # --- V15-B5 Real Jolt Physics 6-Segment Articulated Ragdoll Engine ----------------------------------------------
 
-func _launch_npc_ragdoll(n: CityNPC, launch_vel: Vector3, cause: String, speed_mps: float, is_player_fault: bool) -> Dictionary:
+func _launch_npc_ragdoll(n: CityNPC, launch_vel: Vector3, cause: String, speed_mps: float, is_player_fault: bool, striker_mass_kg: float = 0.0) -> Dictionary:
 	_init_ragdoll_resources()
+	# A vehicle hardly slows down for a person: they take on its speed. Anything else counts at the speed it struck with.
+	var delta_v := speed_mps * (striker_mass_kg / (striker_mass_kg + PERSON_MASS_KG) if striker_mass_kg > 0.0 else 1.0)
+	var t := _assign_trauma(n, triage_for_impact(delta_v, striker_mass_kg), delta_v, striker_mass_kg, cause)
 	var hit_pos := n.body.global_position if n.body.is_inside_tree() else n.body.position
 	n.injured = true
 	n.injured_timer = 0.0
@@ -5476,7 +5668,7 @@ func _launch_npc_ragdoll(n: CityNPC, launch_vel: Vector3, cause: String, speed_m
 
 	_play_impact_sound(hit_pos, _thud_wav, 1.5)
 	_play_impact_sound(hit_pos, _gasp_wav, 0.0)
-	_show_speech_bubble(n, "AAAHH!! MY LEG!" if (n.npc_id % 2 == 0) else "UGH!! SOMEBODY HELP!", 5.0)
+	_show_speech_bubble(n, "AAAHH!! MY LEG!" if t.wound.begins_with("Thigh") or t.wound.begins_with("Shin") else "UGH!! SOMEBODY HELP!", 5.0)
 	_alert_witnesses_of_strike(hit_pos, n)
 	civilian_struck.emit(n.npc_name, hit_pos, cause, speed_mps, is_player_fault)
 	return {
@@ -5488,6 +5680,10 @@ func _launch_npc_ragdoll(n: CityNPC, launch_vel: Vector3, cause: String, speed_m
 		"is_player_fault": is_player_fault,
 		"is_cyclist": false,
 		"ragdoll_launched": true,
+		"triage": t.triage,
+		"gcs": t.gcs,
+		"injuries": t.injuries.duplicate(),
+		"delta_v_mps": delta_v,
 	}
 
 
@@ -5758,6 +5954,8 @@ func _sync_ragdoll_to_skeleton(rg: RagdollInstance) -> void:
 		skel.set_bone_pose_rotation(int(n.bone_idx["Thigh_R"]), q_lr)
 	if n.bone_idx.has("Shin_R"):
 		skel.set_bone_pose_rotation(int(n.bone_idx["Shin_R"]), Quaternion.from_euler(Vector3(-0.42 - 0.32 * spd_f, 0.0, 0.0)))
+	if n.trauma != null:
+		_break_ragdoll_limbs(n)
 
 
 func _sync_ragdoll_to_cyclist(rg: RagdollInstance) -> void:
@@ -5828,7 +6026,9 @@ func _stabilize_injured_npc(n: CityNPC) -> void:
 
 
 func reset_all_ragdolls() -> int:
-	## Cleanly frees every active & frozen Jolt ragdoll joint/body and restores all injured citizens & cyclists.
+	## Cleanly frees every active & frozen Jolt ragdoll joint/body and restores all injured citizens & cyclists, with their
+	## blood, dressings and bus passengers (see reset_all_trauma()).
+	_clear_all_trauma()
 	var count := 0
 	var all_rgs: Array[RagdollInstance] = []
 	all_rgs.append_array(_active_ragdolls)
@@ -5921,3 +6121,1339 @@ func _alert_witnesses_of_strike(hit_pos: Vector3, victim: CityNPC) -> void:
 			_line_counter += 1
 			_show_speech_bubble(n, SHOCK_LINES[(n.npc_id + _line_counter) % SHOCK_LINES.size()], 5.0)
 			bubbled += 1
+
+
+# --- V16 Kinetic trauma, bleeding, altered mentation & TriMet mass-casualty scenes ------------------------------
+#   Everybody hurt carries a TraumaState and is stepped by _step_trauma() instead of the sidewalk AI until reset_all_trauma(),
+#   recovery, or nobody is around any more. A ragdoll, when there is one, always finishes first. Passengers live in the
+#   bus's own frame (nose -Z, curb side +X) until the wreck has stopped sliding.
+
+static func triage_for_impact(delta_v_mps: float, striker_mass_kg: float = 1600.0) -> String:
+	## START category for an unprotected person. A striker of 3 t or more (Cybertruck, bus, Engine 9) needs less speed.
+	if delta_v_mps >= (RED_DV_HEAVY if striker_mass_kg >= HEAVY_STRIKER_KG else RED_DV):
+		return "RED"
+	return "YELLOW" if delta_v_mps >= YELLOW_DV else "GREEN"
+
+
+func trigger_bus_crash_casualties(impact_pos: Vector3, impact_dir: Vector3, delta_v_mps: float, bus_body: Node3D = null, striker_label: String = "Vehicle") -> Dictionary:
+	## Hurts the passengers of a struck TriMet bus: 2-3 RED, 2-3 YELLOW & 3-4 GREEN, or mostly GREEN when the bus was thrown
+	## by less than YELLOW_DV. impact_dir: travel direction of the striker. Riders already aboard are used first. Calling it
+	## again for the same bus changes nothing. Returns {red, yellow, green, total, line, striker, npc_ids, pos}, {} without models.
+	ensure_motion_library()
+	_init_ragdoll_resources()
+	_load_citizen_scenes()
+	_build_trauma_resources()
+	if _bubble_pool.is_empty():
+		_build_bubble_pool()
+	if not (_scenes.has(SKELETON_PED_MODEL) or _scenes.has(PED_MODEL)):
+		return {}
+	if bus_body != null:
+		for old in _incidents:
+			if old.bus_body == bus_body:
+				return _incident_info(old)
+	while _incidents.size() >= MAX_BUS_INCIDENTS:
+		_clear_incident(_incidents[0])
+	var inc := BusIncident.new()
+	inc.bus_body = bus_body
+	inc.has_bus = bus_body != null
+	inc.impact_pos = impact_pos
+	inc.striker = striker_label
+	inc.delta_v = delta_v_mps
+	inc.mass = _striker_mass_from_label(striker_label)
+	inc.line = _bus_line_at(impact_pos)
+	var dir := Vector3(impact_dir.x, 0.0, impact_dir.z)
+	dir = dir.normalized() if dir.length_squared() > 1e-4 else Vector3.RIGHT
+	if bus_body != null:
+		inc.frame = _bus_frame(bus_body)
+		if traffic_ref != null:
+			var v := traffic_ref.find_vehicle(bus_body)
+			if v != null:
+				inc.half_wid = v.half_wid
+				inc.half_len = v.half_len
+				inc.walk_in = v.rig != null
+	else:
+		# No bus to measure: the passengers come out on the side away from the striker.
+		inc.frame = Transform3D(Basis(dir, Vector3.UP, dir.cross(Vector3.UP)), Vector3(impact_pos.x, _trauma_ground(impact_pos)["y"], impact_pos.z) + dir * inc.half_wid)
+	inc.last_origin = inc.frame.origin
+	inc.settled = bus_body == null
+	_incidents.append(inc)
+
+	var full := delta_v_mps >= YELLOW_DV
+	var reds := _trauma_rng.randi_range(2, 3) if full else 0
+	var yellows := _trauma_rng.randi_range(2, 3) if full else _trauma_rng.randi_range(1, 2)
+	var greens := _trauma_rng.randi_range(3, 4) if full else 5
+	var taken := PackedVector3Array()
+	var red_npcs: Array[CityNPC] = []
+	var doors := [-4.6, -0.1] if inc.half_len > 5.0 else [-inc.half_len * 0.5, 0.0]
+	for i in range(reds):
+		var n := _take_occupant(inc)
+		_assign_trauma(n, "RED", delta_v_mps, inc.mass, "bus", i)
+		var t := n.trauma
+		if i == 0 and inc.walk_in:
+			t.local = Vector3(0.05, TrafficManager.BUS_FLOOR_Y, -2.2)        # on the floor of the aisle
+			t.local_yaw = 0.0
+			t.in_bus = true
+		else:
+			var want: Vector3 = [Vector3(2.7, 0.0, -7.0), Vector3(2.7, 0.0, -2.4), Vector3(2.9, 0.0, 2.6)][i]
+			t.local = _clear_slot(inc, want, taken, 1.5)
+			t.local_yaw = _trauma_rng.randf_range(-0.35, 0.35) + (PI if _trauma_rng.randf() < 0.5 else 0.0)
+			taken.append(t.local)
+		red_npcs.append(n)
+	var walkers: Array[CityNPC] = []
+	for i in range(yellows):
+		var n := _take_occupant(inc)
+		_assign_trauma(n, "YELLOW", delta_v_mps, inc.mass, "bus", i)
+		n.trauma.local = _clear_slot(inc, [Vector3(4.6, 0.0, -0.6), Vector3(3.7, 0.0, -6.2), Vector3(4.2, 0.0, 5.0)][i], taken, 1.1)
+		n.trauma.local_yaw = -PI * 0.5 + _trauma_rng.randf_range(-0.5, 0.5)      # facing away from the bus
+		taken.append(n.trauma.local)
+		walkers.append(n)
+	var outside_reds: Array[CityNPC] = []
+	for r in red_npcs:
+		if not r.trauma.in_bus:
+			outside_reds.append(r)
+	for i in range(greens):
+		var n := _take_occupant(inc)
+		_assign_trauma(n, "GREEN", delta_v_mps, inc.mass, "bus", i)
+		var t := n.trauma
+		if i % 2 == 1 and not outside_reds.is_empty():
+			# Kneels on the far side of somebody bleeding
+			t.aid = outside_reds.pop_front()
+			t.goal = Posture.KNEELING
+			_kneel_beside(n, inc)
+		else:
+			t.goal = Posture.PACING if i == 2 else Posture.WAVING
+			t.local = _clear_slot(inc, [Vector3(4.9, 0.0, -4.2), Vector3(5.2, 0.0, -2.2), Vector3(5.2, 0.0, 1.2), Vector3(5.0, 0.0, 3.4), Vector3(5.6, 0.0, -7.6)][i], taken, 1.1)
+			t.local_yaw = -PI * 0.5
+			taken.append(t.local)
+		walkers.append(n)
+	# The walking wounded leave by the nearer doorway, one after the other.
+	var queue := [0, 0]
+	for n in walkers:
+		var t := n.trauma
+		var d := 0 if t.local.z < (doors[0] + doors[1]) * 0.5 else 1
+		var place: int = queue[d]
+		queue[d] += 1
+		t.delay = 0.25 + 0.55 * float(place)
+		t.in_bus = inc.walk_in
+		var inside := Vector3(0.12, TrafficManager.BUS_FLOOR_Y, doors[d] + 0.46 * float(place))
+		t.route = PackedVector3Array()
+		if inc.walk_in:
+			t.route.append(Vector3(0.45, 0.0, doors[d]))
+		t.route.append(Vector3(inc.half_wid + 0.75, 0.0, doors[d]))
+		if t.local.z > 3.0:
+			t.route.append(Vector3(4.4, 0.0, 1.6))          # around whoever lies by the rear doorway
+		t.route.append(t.local)
+		t.spot = inside if inc.walk_in else Vector3(inc.half_wid + 0.45, 0.0, doors[d] + 0.46 * float(place))
+		t.posture = Posture.WALKING
+	for n in red_npcs:
+		n.trauma.spot = n.trauma.local
+		n.trauma.posture = n.trauma.goal
+	for n in inc.members:
+		_place_in_incident(n)
+		_pose_trauma(n, 0.0, true)
+	_alert_witnesses_of_strike(impact_pos, null)
+	_play_impact_sound(impact_pos, _gasp_wav, 2.0)
+	_incident_callout(inc)
+	inc.call_t = 1.4
+	var info := _incident_info(inc)
+	bus_mass_casualty.emit(info)
+	return info
+
+
+func get_trauma_summary() -> Dictionary:
+	## {total, red, yellow, green, stabilized, active_bleeding, fractures, altered_mentation, min_gcs, frantic, bus_occupants,
+	## incidents, blood_decals, blood_decal_cap, victims: [one dictionary per injured person]}
+	var out := {"total": 0, "red": 0, "yellow": 0, "green": 0, "stabilized": 0, "active_bleeding": 0, "fractures": 0,
+		"altered_mentation": 0, "min_gcs": 15, "frantic": 0, "bus_occupants": 0, "incidents": _incidents.size(),
+		"blood_decals": get_active_blood_decal_count(), "blood_decal_cap": MAX_BLOOD_DECALS}
+	var victims: Array[Dictionary] = []
+	for n in npcs:
+		var t := n.trauma
+		if t == null:
+			continue
+		out["total"] += 1
+		out[t.triage.to_lower()] += 1
+		out["stabilized"] += int(t.treated)
+		out["active_bleeding"] += int(t.bleeding_rate > 0.0)
+		out["fractures"] += int(not t.fractures.is_empty())
+		out["altered_mentation"] += int(t.gcs < 15)
+		out["min_gcs"] = mini(out["min_gcs"], t.gcs)
+		out["frantic"] += int(t.triage == "GREEN" and not t.calm)
+		out["bus_occupants"] += int(t.incident != null)
+		victims.append(_trauma_info(n))
+	out["victims"] = victims
+	return out
+
+
+func get_active_blood_decal_count() -> int:
+	var count := 0
+	for b in _blood:
+		count += int(b.owner != null)
+	return count
+
+
+func reset_all_trauma() -> int:
+	## Everybody is well again: passengers are back aboard, pedestrians on their sidewalk, all blood & dressings gone.
+	## Returns how many people that were. reset_all_ragdolls() does the same.
+	var count := 0
+	for n in npcs:
+		count += int(n.trauma != null)
+	reset_all_ragdolls()
+	return count
+
+
+func clear_bus_casualties(bus_body: Node3D) -> int:
+	## Removes the casualties of one bus, for a wreck that is being cleared away or staged again.
+	for inc in _incidents:
+		if inc.has_bus and inc.bus_body == bus_body:
+			var count := inc.members.size()
+			_clear_incident(inc)
+			return count
+	return 0
+
+
+func _incident_info(inc: BusIncident) -> Dictionary:
+	var out := {"red": 0, "yellow": 0, "green": 0, "total": inc.members.size(), "line": inc.line, "striker": inc.striker,
+		"delta_v_mps": inc.delta_v, "pos": inc.impact_pos}
+	var ids := PackedInt32Array()
+	for n in inc.members:
+		out[n.trauma.triage.to_lower()] += 1
+		ids.append(n.npc_id)
+	out["npc_ids"] = ids
+	return out
+
+
+func _trauma_info(n: CityNPC) -> Dictionary:
+	var t := n.trauma
+	return {"npc_id": n.npc_id, "name": n.npc_name, "triage": t.triage, "gcs": t.gcs, "mentation": Mentation.keys()[t.mentation],
+		"posture": Posture.keys()[t.posture], "injuries": t.injuries.duplicate(), "fractures": t.fractures.duplicate(),
+		"bleeding_rate": t.bleeding_rate, "blood_size_m": t.blood.size() if t.blood != null else 0.0, "delta_v_mps": t.delta_v,
+		"stabilized": t.treated, "bus": t.incident != null, "pos": _trauma_anchor(n)}
+
+
+static func _striker_mass_from_label(label: String) -> float:
+	var low := label.to_lower()
+	if "engine" in low:
+		return VehicleCrashPhysics.VEHICLE_MASS_KG["engine9"]
+	if "cybertruck" in low:
+		return VehicleCrashPhysics.VEHICLE_MASS_KG["v15_car_tesla_cybertruck"]
+	return 12500.0 if "bus" in low or "trimet" in low else 1800.0
+
+
+func _bus_line_at(at: Vector3) -> int:
+	var street := world_data.find_nearest_street(at.x, at.z).to_lower() if world_data != null else ""
+	if "belmont" in street:
+		return 15
+	return 75 if "chavez" in street or "39th" in street else 14
+
+
+func _bus_frame(body: Node3D) -> Transform3D:
+	var xf := body.global_transform if body.is_inside_tree() else body.transform
+	var back := Vector3(xf.basis.z.x, 0.0, xf.basis.z.z).normalized()
+	return Transform3D(Basis(Vector3.UP.cross(back), Vector3.UP, back), xf.origin)
+
+
+func _take_occupant(inc: BusIncident) -> CityNPC:
+	var n: CityNPC
+	if not _aboard.is_empty():
+		n = _aboard.pop_front()
+		n.ride = Ride.NONE
+		n.body.visible = true
+		n.rig.tier = -1
+	else:
+		n = _make_npc(Kind.WALKER)
+		n.persona = "TriMet Passenger"
+		n.trauma_extra = true
+	n.bus = null
+	n.react_mode = 0
+	inc.members.append(n)
+	return n
+
+
+func _clear_slot(inc: BusIncident, want: Vector3, taken: PackedVector3Array, gap: float) -> Vector3:
+	## Free ground near `want` (bus frame): off the walls, away from the striker and from everybody in `taken`.
+	var space := get_world_3d().direct_space_state if is_inside_tree() else null
+	var hit := inc.frame.affine_inverse() * inc.impact_pos
+	var best := want
+	var best_cost := INF
+	if _slot_offsets.is_empty():
+		for dx: float in [0.0, -0.8, 0.9, -1.6, -2.4, 1.8]:
+			for dz: float in [0.0, 1.2, -1.2, 2.4, -2.4, 3.6, -3.6, 5.0, -5.0]:
+				_slot_offsets.append(Vector2(dx, dz))
+		_slot_offsets.sort_custom(func(p: Vector2, q: Vector2) -> bool: return p.length_squared() < q.length_squared())
+	for off in _slot_offsets:
+		var c := Vector3(maxf(want.x + off.x, inc.half_wid + 0.9), 0.0, want.z + off.y)
+		var w := inc.frame * c
+		var cost := off.length()
+		if _wall_hit(Vector2(w.x, w.z), BUILDING_MARGIN) >= 0:
+			cost += 100.0
+		if hit.x > 0.0 and Vector2(c.x - hit.x, c.z - hit.z).length() < 3.6:
+			cost += 60.0
+		for o in taken:
+			if Vector2(o.x - c.x, o.z - c.z).length() < gap:
+				cost += 20.0
+		if space != null and cost < best_cost:
+			var q := PhysicsShapeQueryParameters3D.new()
+			q.shape = _slot_ball
+			q.transform = Transform3D(Basis.IDENTITY, Vector3(w.x, _trauma_ground(w)["y"] + 0.62, w.z))
+			q.collision_mask = 2 | 4 | 16
+			for h in space.intersect_shape(q, 8):
+				if not (h["collider"] is AnimatableBody3D and (h["collider"] as Node).name.begins_with("NPC_")):
+					cost += 40.0
+					break
+		if cost < best_cost:
+			best_cost = cost
+			best = c
+		if cost <= off.length():
+			break
+	return best
+
+
+func _kneel_beside(n: CityNPC, inc: BusIncident) -> void:
+	## On the far side of the patient, or on the bus's side when a wall is in the way.
+	var t := n.trauma
+	t.local = t.aid.trauma.local + Vector3(0.66, 0.0, 0.0)
+	var w := inc.frame * t.local
+	if _wall_hit(Vector2(w.x, w.z), BUILDING_MARGIN) >= 0:
+		t.local = t.aid.trauma.local - Vector3(0.66, 0.0, 0.0)
+	t.local_yaw = PI * 0.5
+
+
+func _refit_slots(inc: BusIncident) -> void:
+	## The bus slid on after the impact. Whoever would now end up in a wall, or in somebody else, gets another place.
+	var taken := PackedVector3Array()
+	for n in inc.members:
+		var t := n.trauma
+		if t.triage == "RED" and t.in_bus or t.aid != null:
+			continue
+		var fit := _clear_slot(inc, t.local, taken, 1.5 if t.triage == "RED" else 1.1)
+		if t.triage == "RED":
+			t.spot = fit
+		else:
+			t.route[-1] = fit
+		t.local = fit
+		taken.append(fit)
+	for n in inc.members:
+		if n.trauma.aid != null:
+			_kneel_beside(n, inc)
+			n.trauma.route[-1] = n.trauma.local
+		_place_in_incident(n)
+
+
+func _trauma_ground(p: Vector3) -> Dictionary:
+	## Surface below p as {y, n}: what the player stands on, or the visible road where no collision is loaded.
+	var seen := world_data.sample_walk_height(p.x, p.z) if world_data != null else p.y
+	if is_inside_tree():
+		_ground_ray.from = Vector3(p.x, maxf(p.y, seen) + 0.9, p.z)
+		_ground_ray.to = Vector3(p.x, minf(p.y, seen) - 1.2, p.z)
+		var hit := get_world_3d().direct_space_state.intersect_ray(_ground_ray)
+		if not hit.is_empty() and (hit["normal"] as Vector3).y > 0.6:
+			var y: float = (hit["position"] as Vector3).y
+			return {"y": maxf(y, seen) if absf(y - seen) < 0.25 else y, "n": hit["normal"]}
+	return {"y": seen, "n": world_data.sample_normal(p.x, p.z) if world_data != null else Vector3.UP}
+
+
+# Who has what ---------------------------------------------------------------------------------------------------
+
+func _assign_trauma(n: CityNPC, triage: String, delta_v: float, mass: float, mechanism: String, variant: int = -1) -> TraumaState:
+	_build_trauma_resources()
+	var t := TraumaState.new()
+	n.trauma = t
+	t.triage = triage
+	t.delta_v = delta_v
+	t.mass = mass
+	t.mechanism = mechanism
+	t.phase = _trauma_rng.randf() * TAU
+	t.incident = _incidents[-1] if mechanism == "bus" else null
+	if variant < 0:
+		variant = _trauma_rng.randi_range(0, 3)
+	var right := _trauma_rng.randf() < 0.5
+	var s := "_R" if right else "_L"
+	var side := "RIGHT" if right else "LEFT"
+	match triage:
+		"RED":
+			match variant % 4:
+				0:
+					t.injuries = ["OPEN %s FEMUR FRACTURE" % side, "ACTIVE ARTERIAL HEMORRHAGE"]
+					t.fractures = ["Thigh" + s]
+					t.wound = "Thigh" + s
+					t.gcs = _trauma_rng.randi_range(8, 11)
+					t.bleeding_rate = 300.0
+					t.treatment = "Tourniquet high & tight, bleeding controlled, %s leg splinted" % side.to_lower()
+				1:
+					t.injuries = ["CLOSED HEAD INJURY / TBI", "SCALP LACERATION WITH HEAVY BLEEDING", "%s WRIST FRACTURE" % side]
+					t.fractures = ["Forearm" + s]
+					t.wound = "Head"
+					t.gcs = _trauma_rng.randi_range(6, 8)
+					t.bleeding_rate = 140.0
+					t.treatment = "Direct pressure & dressing on the scalp, C-spine held, airway open, high-flow O2"
+				2:
+					t.injuries = ["UNSTABLE PELVIC FRACTURE", "DEEP %s THIGH LACERATION" % side, "CONCUSSION"]
+					t.fractures = ["Pelvis"]
+					t.wound = "Thigh" + s
+					t.gcs = _trauma_rng.randi_range(7, 10)
+					t.bleeding_rate = 220.0
+					t.treatment = "Pelvic binder on, wound packed, direct pressure holding"
+				_:
+					t.injuries = ["FLAIL CHEST, %s RIBS 4-8" % side, "%s FOREARM LACERATION, ACTIVE BLEEDING" % side]
+					t.fractures = ["Ribs", "Forearm" + s]
+					t.wound = "Forearm" + s
+					t.gcs = _trauma_rng.randi_range(9, 12)
+					t.bleeding_rate = 160.0
+					t.treatment = "Forearm tourniquet, chest wall supported, high-flow O2"
+			t.goal = [Posture.SUPINE, Posture.LATERAL, Posture.SUPINE, Posture.FETAL][variant % 4]
+			if mechanism == "bus":
+				t.gcs = mini(t.gcs, 9)
+			t.mentation = Mentation.OBTUNDED if t.gcs <= 10 else Mentation.CONFUSED
+			t.resp_rate = 8 if t.gcs <= 8 else 32
+		"YELLOW":
+			t.goal = Posture.SEATED
+			match variant % 4:
+				0:
+					t.injuries = ["CLOSED %s RADIUS FRACTURE" % side, "FOREARM LACERATION"]
+					t.fractures = ["Forearm" + s]
+					t.wound = "Forearm" + s
+					t.treatment = "Bleeding controlled, %s forearm splinted & slung" % side.to_lower()
+				1:
+					t.injuries = ["%s CLAVICLE FRACTURE" % side, "FOREHEAD LACERATION", "CONCUSSION"]
+					t.fractures = ["Shoulder" + s]
+					t.wound = "Head"
+					t.treatment = "Forehead dressed, sling & swathe on, watching for head-injury signs"
+					if mechanism == "bus":
+						t.goal = Posture.WALKING         # wanders about, confused
+				2:
+					t.injuries = ["%s TIB-FIB FRACTURE" % side, "SHIN LACERATION"]
+					t.fractures = ["Shin" + s]
+					t.wound = "Shin" + s
+					t.treatment = "Bleeding controlled, %s lower leg splinted, not bearing weight" % side.to_lower()
+				_:
+					t.injuries = ["%s RIB FRACTURES" % side, "FLANK LACERATION"]
+					t.fractures = ["Ribs"]
+					t.wound = "Chest"
+					t.treatment = "Flank dressed, position of comfort, O2 on"
+			t.gcs = _trauma_rng.randi_range(12, 13) if mechanism == "bus" else _trauma_rng.randi_range(13, 14)
+			t.mentation = Mentation.AGITATED if variant % 4 == 3 else Mentation.CONFUSED
+			t.bleeding_rate = 40.0
+			t.resp_rate = 24
+		_:
+			t.injuries = [["CONTUSIONS", "ABRASIONS"], ["NECK STRAIN", "BRUISED SHOULDER"], ["ACUTE STRESS REACTION"], ["BRUISED KNEE", "ABRASIONS"]][variant % 4]
+			t.gcs = 15
+			t.mentation = Mentation.ALERT
+			t.goal = Posture.PACING
+			t.treatment = "Minor injuries only, checked over & moved to the walking-wounded area"
+			t.resp_rate = 26
+	n.injured = true
+	n.injured_timer = 0.0
+	n.cur_speed = 0.0
+	n.dive_timer = 0.0
+	n.react_mode = 0
+	n.siren_cover = false
+	n.social_paused = false
+	n.body.collision_layer = 0
+	if n.anim_player != null:
+		n.anim_player.stop()
+		n.current_clip = ""
+	for extra: MeshInstance3D in [n.mesh_umbrella, n.mesh_smartphone, n.bystander_phone]:
+		if extra != null and is_instance_valid(extra):
+			extra.visible = false
+	if t.wound != "" and n.skeleton != null:
+		_wrap(n, t.wound, _stain_mat, 1.0, 0.16, 0.0)
+	return t
+
+
+# Stepping -------------------------------------------------------------------------------------------------------
+
+func _step_incidents(delta: float, eye: Vector3, has_cam: bool) -> void:
+	for inc: BusIncident in _incidents.duplicate():
+		inc.age += delta
+		if inc.has_bus:
+			if not is_instance_valid(inc.bus_body):
+				_clear_incident(inc)
+				continue
+			var now := _bus_frame(inc.bus_body)
+			if not inc.settled:
+				var moved := now.origin.distance_to(inc.last_origin)
+				inc.still = inc.still + delta if moved < 0.15 * delta else 0.0
+				inc.settled = inc.still > 0.2 or inc.age > 6.0
+				inc.slid += moved
+				inc.frame = now
+				inc.last_origin = now.origin
+				if inc.settled and inc.slid > 0.3:
+					_refit_slots(inc)
+			elif now.origin.distance_to(inc.frame.origin) > 8.0:
+				_clear_incident(inc)            # repaired & back on its route
+				continue
+		if has_cam and inc.age > TRAUMA_MIN_AGE and eye.distance_to(inc.frame.origin) > TRAUMA_FORGET_DIST:
+			_clear_incident(inc)
+			continue
+		inc.call_t -= delta
+		if inc.call_t <= 0.0:
+			inc.call_t = _trauma_rng.randf_range(2.0, 3.2)
+			_incident_callout(inc)
+
+
+func _step_trauma(n: CityNPC, delta: float, eye: Vector3, has_cam: bool) -> void:
+	var t := n.trauma
+	t.age += delta
+	n.injured_timer += delta
+	if n.ragdoll != null:
+		if not n.ragdoll.frozen:
+			return                      # still tumbling
+		t.down_t += delta
+		if t.triage != "RED" and t.down_t > (1.3 if t.triage == "YELLOW" else 0.7):
+			_rise_from_ragdoll(n)
+	var d2 := n.body.position.distance_squared_to(eye) if has_cam else 0.0
+	if has_cam and (_tick + n.npc_id) % 8 == 0:
+		_set_tier(n.rig, n.body, d2, n.skeleton != null)
+	n.skel_far_hidden = false
+	n.pivot.visible = true
+	var inc := t.incident
+	if inc != null:
+		if inc.settled and n.ragdoll == null:
+			_walk_out(n, delta)
+		elif not inc.settled:
+			_place_in_incident(n)
+	elif n.ragdoll == null:
+		_wander_hurt(n, delta)
+		if t.triage == "GREEN" and t.age > MINOR_RECOVER_SEC and not t.treated or t.treated and t.triage == "GREEN" and t.treated_t > 6.0:
+			_recover(n)
+			return
+	t.treated_t += delta if t.treated else 0.0
+	if t.incident == null and has_cam and t.age > TRAUMA_MIN_AGE and d2 > TRAUMA_FORGET_DIST * TRAUMA_FORGET_DIST:
+		_recover(n)
+		return
+	_step_bleeding(n, delta)
+	if n.ragdoll == null:
+		var every := 1 if d2 < SKEL_LOD0_DIST * SKEL_LOD0_DIST else (3 if d2 < SKEL_LOD2_DIST * SKEL_LOD2_DIST else 12)
+		if (_tick + n.npc_id) % every == 0:
+			_pose_trauma(n, delta * float(every), false)
+	elif t.triage == "RED":
+		_breathe_down(n)
+	if t.incident == null and not t.calm:
+		t.call_t -= delta
+		if t.call_t <= 0.0 and d2 < 40.0 * 40.0:
+			t.call_t = _trauma_rng.randf_range(5.0, 8.0)
+			_show_speech_bubble(n, _trauma_line(n), 3.4)
+
+
+func _place_in_incident(n: CityNPC) -> void:
+	var t := n.trauma
+	var w := t.incident.frame * t.spot
+	if not t.in_bus:
+		w.y = _trauma_ground(w)["y"]
+	n.yaw = t.incident.frame.basis.get_euler().y + t.local_yaw
+	n.body.transform = Transform3D(Basis(Vector3.UP, n.yaw), w)
+
+
+func _walk_out(n: CityNPC, dt: float) -> void:
+	## Out of the doorway and along the route to the place this person ends up in, then whatever they do there.
+	var t := n.trauma
+	var inc := t.incident
+	if t.arrived:
+		_act_in_place(n, dt)
+		return
+	if t.delay > 0.0:
+		t.delay -= dt
+		return
+	t.walk_t += dt
+	if t.leg >= t.route.size() or t.walk_t > 14.0:      # late: something is in the way, so here will do
+		t.arrived = true
+		n.cur_speed = 0.0
+		t.posture = t.goal
+		t.home = n.body.position
+		if t.goal in [Posture.WAVING, Posture.PACING, Posture.WALKING, Posture.STANDING]:
+			n.body.collision_layer = NPC_LAYER
+		return
+	var to := inc.frame * t.route[t.leg]
+	var spd := 0.8 if t.triage == "YELLOW" else (2.3 if t.leg > 0 or not inc.walk_in else 1.3)
+	if _hurry_to(n, to, spd, dt):
+		t.leg += 1
+
+
+func _hurry_to(n: CityNPC, to: Vector3, spd: float, dt: float) -> bool:
+	## Walks straight to a world position. True on arrival.
+	var t := n.trauma
+	var p := n.body.position
+	var rel := Vector2(to.x - p.x, to.z - p.z)
+	var dist := rel.length()
+	if dist < 0.08:
+		return true
+	var err := wrapf(atan2(-rel.x, -rel.y) - n.yaw, -PI, PI)
+	n.yaw = wrapf(n.yaw + clampf(err, -8.0 * dt, 8.0 * dt), -PI, PI)
+	n.cur_speed = move_toward(n.cur_speed, spd, 5.0 * dt)
+	var go := minf(n.cur_speed * clampf(cos(err) + 0.2, 0.0, 1.0) * dt, dist)
+	p.x += rel.x / dist * go
+	p.z += rel.y / dist * go
+	var y := INF
+	if t.incident != null and t.in_bus:
+		var at := t.incident.frame.affine_inverse() * p
+		if at.x < t.incident.half_wid - 0.02:
+			y = t.incident.frame.origin.y + TrafficManager.BUS_FLOOR_Y
+		else:
+			var down := smoothstep(0.0, 0.6, at.x - t.incident.half_wid + 0.02)
+			y = lerpf(t.incident.frame.origin.y + TrafficManager.BUS_FLOOR_Y, _trauma_ground(p)["y"], down)
+			t.in_bus = down < 1.0
+	p.y = _trauma_ground(p)["y"] if y == INF else y
+	n.body.transform = Transform3D(Basis(Vector3.UP, n.yaw), p)
+	if not t.in_bus:
+		_guard_npc(n)
+	return false
+
+
+func _act_in_place(n: CityNPC, dt: float) -> void:
+	var t := n.trauma
+	match t.posture:
+		Posture.PACING:
+			if t.calm:
+				t.posture = Posture.STANDING
+			elif _hurry_to(n, t.home + (t.incident.frame.basis.z if t.incident != null else Vector3.BACK.rotated(Vector3.UP, t.phase)) * 1.4 * t.pace, 1.9, dt):
+				t.pace = -t.pace
+		Posture.WALKING:
+			# Disoriented: a few slow steps one way, a halt, a few steps another
+			if t.calm:
+				t.posture = Posture.SEATED
+				n.body.collision_layer = 0
+				return
+			t.delay -= dt
+			if t.delay > 0.0:
+				n.cur_speed = move_toward(n.cur_speed, 0.0, 3.0 * dt)
+			elif _hurry_to(n, t.home + Vector3.RIGHT.rotated(Vector3.UP, t.pace * 2.4 + t.phase) * 0.9, 0.55, dt):
+				t.pace += 1.0
+				t.delay = _trauma_rng.randf_range(1.2, 3.0)
+		Posture.KNEELING:
+			n.cur_speed = 0.0
+			if t.aid != null and t.aid.trauma != null:
+				_turn_to(n, _trauma_anchor(t.aid), dt)
+		Posture.WAVING, Posture.STANDING:
+			n.cur_speed = 0.0
+			if t.calm:
+				t.posture = Posture.STANDING
+			_turn_to(n, _help_position(n), dt)
+		_:
+			n.cur_speed = 0.0
+
+
+func _wander_hurt(n: CityNPC, dt: float) -> void:
+	## A struck pedestrian who is back up, or sat down.
+	var t := n.trauma
+	if not t.arrived:
+		t.arrived = true
+		t.home = n.body.position
+		t.posture = t.goal
+	_act_in_place(n, dt)
+
+
+func _turn_to(n: CityNPC, at: Vector3, dt: float) -> void:
+	var rel := Vector2(at.x - n.body.position.x, at.z - n.body.position.z)
+	if rel.length_squared() > 0.01:
+		n.yaw = rotate_toward(n.yaw, atan2(-rel.x, -rel.y), 4.0 * dt)
+		n.body.basis = Basis(Vector3.UP, n.yaw)
+
+
+func _help_position(n: CityNPC) -> Vector3:
+	## Whoever they are waving at: the player on foot, else Engine 9, else the street.
+	var p := n.body.position
+	if _player_pos.is_finite() and _player_pos.distance_to(p) < 45.0:
+		return _player_pos
+	if _e9_valid and _e9_pos.distance_to(p) < 120.0:
+		return _e9_pos
+	return n.trauma.incident.impact_pos if n.trauma.incident != null else p - n.body.basis.z
+
+
+func _rise_from_ragdoll(n: CityNPC) -> void:
+	## From where the ragdoll came to rest into the seated or standing pose, without a jump: the pelvis keeps its world pose
+	## and _pose_trauma() blends from there.
+	var t := n.trauma
+	var skel := n.skeleton
+	var pi := int(n.bone_idx.get("Pelvis", -1)) if skel != null else -1
+	var was := skel.global_transform * skel.get_bone_global_pose(pi) if pi >= 0 and skel.is_inside_tree() else Transform3D.IDENTITY
+	var p := _trauma_anchor(n)
+	_free_ragdoll_physics(n.ragdoll)
+	n.ragdoll = null
+	p.y = _trauma_ground(p)["y"]
+	n.body.transform = Transform3D(Basis(Vector3.UP, n.yaw), p)
+	_guard_npc(n)
+	t.posture = t.goal
+	if pi >= 0 and skel.is_inside_tree():
+		var now := skel.global_transform.affine_inverse() * was
+		skel.set_bone_pose_position(pi, now.origin)
+		skel.set_bone_pose_rotation(pi, now.basis.orthonormalized().get_rotation_quaternion())
+	if t.goal != Posture.SEATED:
+		n.body.collision_layer = NPC_LAYER
+
+
+func _recover(n: CityNPC) -> void:
+	## Well enough to go: back to the sidewalk.
+	var inc := n.trauma.incident
+	if inc != null:
+		inc.members.erase(n)
+	_drop_trauma(n)
+	_stabilize_injured_npc(n)
+	n.react_mode = 0
+	n.talk_timer = 0.0
+	n.paused = false
+	_guard_npc(n)
+
+
+# Blood ----------------------------------------------------------------------------------------------------------
+
+func _step_bleeding(n: CityNPC, delta: float) -> void:
+	var t := n.trauma
+	if t.bleeding_rate <= 0.0 or t.incident != null and not t.incident.settled:
+		return
+	var down := t.posture in [Posture.SUPINE, Posture.LATERAL, Posture.FETAL, Posture.PRONE, Posture.SEATED] or n.ragdoll != null
+	if not down or t.age < 0.5 or t.incident != null and not t.arrived and t.triage != "RED":
+		return
+	if t.blood == null:
+		t.blood = _take_blood(n)
+	var b := t.blood
+	if b.owner != n:
+		t.blood = null                  # the pool needed it elsewhere
+		return
+	if b.grown < 1.0:
+		b.grown = minf(b.grown + delta / b.fill_sec, 1.0)
+		b.show_size()
+
+
+func _take_blood(n: CityNPC) -> BloodPuddle:
+	var t := n.trauma
+	var b: BloodPuddle = null
+	for c in _blood:
+		if c.owner == null:
+			b = c
+			break
+	if b == null:
+		b = _blood[0]
+		for c in _blood:
+			if c.serial < b.serial:
+				b = c
+	_blood_serial += 1
+	b.serial = _blood_serial
+	b.owner = n
+	b.grown = 0.0
+	b.full = clampf(0.30 + sqrt(t.bleeding_rate) * 0.045, 0.3, 1.15)
+	b.fill_sec = 12.0 - 6.0 * clampf(t.bleeding_rate / 300.0, 0.0, 1.0)      # 6 s for an artery, 12 s for an ooze
+	# Below the wound, a little to its outside so it is not hidden under the body
+	var at := _trauma_anchor(n)
+	if n.skeleton != null and n.skeleton.is_inside_tree() and n.bone_idx.has(t.wound):
+		var g := n.skeleton.global_transform * n.skeleton.get_bone_global_pose(int(n.bone_idx[t.wound]))
+		at = g * (Vector3(0.0, 0.12, 0.0) if t.wound == "Head" or t.wound == "Chest" else Vector3(0.0, -0.2, 0.0))
+	var n_up := Vector3.UP
+	if t.in_bus and t.incident != null:
+		at.y = t.incident.frame.origin.y + TrafficManager.BUS_FLOOR_Y
+	else:
+		var g := _trauma_ground(Vector3(at.x, n.body.position.y if n.ragdoll == null else at.y, at.z))
+		at.y = g["y"]
+		n_up = g["n"]
+	b.at = at + n_up * (0.012 + 0.0006 * float(b.serial % 8))       # overlapping pools never flicker
+	b.turn = Basis(Quaternion(Vector3.UP, n_up)) * Basis(Vector3.UP, _trauma_rng.randf() * TAU)
+	b.show_size()
+	b.node.visible = true
+	return b
+
+
+func _build_trauma_resources() -> void:
+	if not _blood.is_empty():
+		return
+	_trauma_rng.seed = 91120
+	_ground_ray = PhysicsRayQueryParameters3D.new()
+	_ground_ray.collision_mask = 1
+	_slot_ball = SphereShape3D.new()
+	_slot_ball.radius = 0.34
+	var meshes: Array[PlaneMesh] = [_blood_mesh(4141), _blood_mesh(977)]
+	for i in range(MAX_BLOOD_DECALS):
+		var b := BloodPuddle.new()
+		b.node = MeshInstance3D.new()
+		b.node.name = "BloodPool_%d" % i
+		b.node.mesh = meshes[i % 2]
+		b.node.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		b.node.gi_mode = GeometryInstance3D.GI_MODE_DISABLED
+		b.node.visibility_range_end = 70.0
+		b.node.visible = false
+		add_child(b.node)
+		_blood.append(b)
+	_stain_mat = StandardMaterial3D.new()
+	_stain_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	_stain_mat.albedo_texture = (meshes[1].material as StandardMaterial3D).albedo_texture
+	_stain_mat.albedo_color = Color(1.0, 0.85, 0.85, 0.88)
+	_stain_mat.roughness = 0.42
+	_gauze_mat = StandardMaterial3D.new()
+	_gauze_mat.albedo_color = Color(0.86, 0.84, 0.79)
+	_gauze_mat.roughness = 0.95
+	_strap_mat = StandardMaterial3D.new()
+	_strap_mat.albedo_color = Color(0.04, 0.04, 0.045)
+	_strap_mat.roughness = 0.8
+	var splint := StandardMaterial3D.new()
+	splint.albedo_color = Color(0.90, 0.36, 0.06)
+	splint.roughness = 0.75
+	_splint_mesh = BoxMesh.new()
+	_splint_mesh.size = Vector3(0.018, 0.30, 0.085)
+	_splint_mesh.material = splint
+	for tag: String in ["RED", "YELLOW", "GREEN"]:
+		var m := StandardMaterial3D.new()
+		m.albedo_color = {"RED": Color(0.78, 0.04, 0.05), "YELLOW": Color(0.95, 0.76, 0.06), "GREEN": Color(0.06, 0.50, 0.16)}[tag]
+		m.roughness = 0.6
+		m.cull_mode = BaseMaterial3D.CULL_DISABLED
+		var q := QuadMesh.new()
+		q.size = Vector2(0.075, 0.13)
+		q.material = m
+		_tag_meshes[tag] = q
+
+
+func _blood_mesh(noise_seed: int) -> PlaneMesh:
+	## Irregular wet pool, 1 m across: almost black where it is deep, crimson at the thin rim.
+	const SIZE := 96
+	var noise := FastNoiseLite.new()
+	noise.seed = noise_seed
+	noise.noise_type = FastNoiseLite.TYPE_SIMPLEX_SMOOTH
+	noise.fractal_octaves = 3
+	noise.frequency = 0.9
+	var img := Image.create_empty(SIZE, SIZE, false, Image.FORMAT_RGBA8)
+	for y in range(SIZE):
+		for x in range(SIZE):
+			var q := (Vector2(x + 0.5, y + 0.5) / SIZE) * 2.0 - Vector2.ONE
+			var r := q.length()
+			var way := q / maxf(r, 0.001)
+			var edge := 0.74 + 0.22 * noise.get_noise_2d(way.x * 1.4, way.y * 1.4) + 0.05 * noise.get_noise_2d(q.x * 5.0 + 9.0, q.y * 5.0)
+			var u := r / edge
+			var deep := 1.0 - smoothstep(0.55, 0.95, u)
+			var a := lerpf(0.72, 0.96, deep) * (1.0 - smoothstep(0.90, 1.03, u)) * (1.0 - smoothstep(0.92, 1.0, r))
+			img.set_pixel(x, y, Color(Color(0.26, 0.008, 0.010).lerp(Color(0.085, 0.003, 0.005), deep), a))
+	img.generate_mipmaps()
+	var m := StandardMaterial3D.new()
+	m.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	m.albedo_texture = ImageTexture.create_from_image(img)
+	m.roughness = 0.08
+	m.metallic_specular = 0.6
+	m.clearcoat_enabled = true
+	m.clearcoat = 1.0
+	m.clearcoat_roughness = 0.05
+	m.render_priority = 1
+	var mesh := PlaneMesh.new()
+	mesh.size = Vector2.ONE * 1.3
+	mesh.material = m
+	return mesh
+
+
+func _wrap(n: CityNPC, bone: String, mat: Material, height: float, arc_len: float, turns: float, lift: float = 0.0) -> void:
+	## A sleeve around a body part: a stain over the front of it (turns = 0) or a dressing or strap all the way around (1).
+	if n.skeleton == null or not LIMB_SLEEVE.has(bone):
+		return
+	var spec: Array = LIMB_SLEEVE[bone]
+	var key := "%s|%.2f|%.2f|%d" % [bone, height, arc_len, int(turns)]
+	if not _sleeves.has(key):
+		var rx: float = (spec[1] as Vector2).x + (0.006 if turns > 0.0 else 0.002)
+		var rz: float = (spec[1] as Vector2).y + (0.006 if turns > 0.0 else 0.002)
+		var span := TAU if turns > 0.0 else PI * 0.85
+		var st := SurfaceTool.new()
+		st.begin(Mesh.PRIMITIVE_TRIANGLES)
+		const SEG := 16
+		for i in range(SEG + 1):
+			var u := float(i) / float(SEG)
+			var a := (u - 0.5) * span
+			var out := Vector3(sin(a), 0.0, -cos(a))             # u = 0.5 faces forward
+			for v in range(2):
+				st.set_normal(out)
+				st.set_uv(Vector2(u, float(v)))
+				st.add_vertex(Vector3(out.x * rx, (0.5 - float(v)) * arc_len * height, out.z * rz))
+		for i in range(SEG):
+			var k := i * 2
+			for idx: int in [k, k + 1, k + 2, k + 2, k + 1, k + 3]:
+				st.add_index(idx)
+		_sleeves[key] = st.commit()
+	var mi := MeshInstance3D.new()
+	mi.mesh = _sleeves[key]
+	mi.material_override = mat
+	mi.position = (spec[0] as Vector3) + Vector3(0.0, lift, 0.0)
+	_hang(n, bone, mi)
+
+
+func _hang(n: CityNPC, bone: String, mi: MeshInstance3D) -> void:
+	mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	mi.visibility_range_end = 40.0
+	var at := BoneAttachment3D.new()
+	at.name = "Trauma_%s_%d" % [bone, n.trauma.worn.size()]
+	n.skeleton.add_child(at)
+	at.bone_name = bone
+	at.add_child(mi)
+	n.trauma.worn.append(at)
+
+
+func _take_off(n: CityNPC) -> void:
+	for at in n.trauma.worn:
+		if is_instance_valid(at):
+			at.get_parent().remove_child(at)
+			at.queue_free()
+	n.trauma.worn.clear()
+
+
+# Posing ---------------------------------------------------------------------------------------------------------
+
+func _pose_trauma(n: CityNPC, dt: float, snap: bool) -> void:
+	var t := n.trauma
+	if n.skeleton == null:
+		return
+	var walking := n.cur_speed > 0.05
+	if t.posture in [Posture.WALKING, Posture.WAVING, Posture.PACING, Posture.STANDING]:
+		_pose_on_feet(n, dt, walking)
+		return
+	if n.anim_player != null and n.current_clip != "":
+		n.anim_player.stop(true)
+		n.current_clip = ""
+	n.pivot.rotation = Vector3.ZERO
+	var pose := _down_pose(n)
+	var skel := n.skeleton
+	if t.rest_for != t.posture:
+		t.rest_for = t.posture
+		t.rest_y = _resting_height(n, pose)
+	var k := 1.0 if snap else 1.0 - exp(-6.0 * dt)
+	for bone: String in n.bone_idx:
+		var i := int(n.bone_idx[bone])
+		var q: Quaternion = pose.get(bone, Quaternion.IDENTITY)
+		skel.set_bone_pose_rotation(i, skel.get_bone_pose_rotation(i).slerp(q, k))
+	var pi := int(n.bone_idx["Pelvis"])
+	skel.set_bone_pose_position(pi, skel.get_bone_pose_position(pi).lerp(Vector3(0.0, t.rest_y, 0.0), k))
+	_shorten_bones(n)
+
+
+func _down_pose(n: CityNPC) -> Dictionary:
+	## Bone -> rotation for everybody who is not on their feet. Rest is arms & legs straight down, +X lifts a limb forward.
+	var t := n.trauma
+	var time := _time + t.phase
+	var breath := sin(time * TAU * float(t.resp_rate) / 60.0)
+	var hurt := -1.0 if t.fractures.any(func(f: String) -> bool: return f.ends_with("_L")) else 1.0
+	var a := "_R" if hurt > 0.0 else "_L"           # injured side
+	var b := "_L" if hurt > 0.0 else "_R"
+	var p := {}
+	match t.posture:
+		Posture.SUPINE:
+			p["Pelvis"] = Quaternion(Vector3.RIGHT, PI * 0.5)
+			p["Chest"] = _e(0.03 * breath, 0.0, 0.0)
+			p["Neck"] = _e(0.0, 0.25, 0.0)
+			p["Head"] = _e(0.02 * breath, 0.35, 0.0)
+			p["UpperArm" + a] = _e(-0.14, 0.0, hurt * 0.75)
+			p["Forearm" + a] = _e(0.35, 0.0, hurt * 0.2)
+			p["UpperArm" + b] = _e(0.25, 0.0, hurt * 0.10)        # the good hand on the belly
+			p["Forearm" + b] = Quaternion(Vector3.UP, -hurt * 1.0) * Quaternion(Vector3.RIGHT, 1.2)
+			p["Thigh" + a] = _e(-0.02, 0.0, hurt * 0.18)
+			p["Shin" + a] = _e(-0.06, 0.0, 0.0)
+			p["Thigh" + b] = _e(0.62, 0.0, -hurt * 0.10)
+			p["Shin" + b] = _e(-1.05, 0.0, 0.0)
+		Posture.LATERAL, Posture.FETAL:
+			var curl := 1.0 if t.posture == Posture.FETAL else 0.45
+			p["Pelvis"] = Quaternion(Vector3.RIGHT, PI * 0.5) * Quaternion(Vector3.UP, -hurt * PI * 0.48)     # injured side up
+			p["Spine"] = _e(-0.30 * curl, 0.0, 0.0)
+			p["Chest"] = _e(-0.28 * curl + 0.03 * breath, 0.0, 0.0)
+			p["Neck"] = _e(-0.25 * curl, 0.0, hurt * 0.22)
+			p["Head"] = _e(-0.2 * curl, 0.0, hurt * 0.20)
+			p["Thigh" + a] = _e(1.45 * curl, 0.0, 0.0)
+			p["Shin" + a] = _e(-1.5 * curl, 0.0, 0.0)
+			p["Thigh" + b] = _e(1.15 * curl, 0.0, 0.0)
+			p["Shin" + b] = _e(-1.3 * curl, 0.0, 0.0)
+			p["UpperArm" + a] = _e(0.7, 0.0, 0.0)
+			p["Forearm" + a] = Quaternion(Vector3.UP, hurt * 0.5) * Quaternion(Vector3.RIGHT, 1.5)
+			p["UpperArm" + b] = _e(1.1, 0.0, 0.0)
+			p["Forearm" + b] = _e(1.2, 0.0, 0.0)
+		Posture.PRONE:
+			p["Pelvis"] = Quaternion(Vector3.RIGHT, -PI * 0.5)
+			p["Chest"] = _e(0.03 * breath, 0.0, 0.0)
+			p["Neck"] = _e(0.1, hurt * 0.5, 0.0)
+			p["Head"] = _e(0.1, hurt * 0.7, 0.0)
+			p["UpperArm_L"] = _e(0.1, 0.0, -1.1)
+			p["UpperArm_R"] = _e(0.1, 0.0, 1.6)
+			p["Forearm_R"] = _e(0.1, 0.0, 1.0)
+			p["Thigh_L"] = _e(0.02, 0.0, -0.16)
+			p["Thigh_R"] = _e(0.02, 0.0, 0.16)
+		Posture.KNEELING:
+			var push := sin(time * 2.2) * 0.03
+			p["Pelvis"] = _e(-0.35, 0.0, 0.0)
+			p["Spine"] = _e(-0.22 + push, 0.0, 0.0)
+			p["Chest"] = _e(-0.15 + 0.03 * breath, 0.0, 0.0)
+			p["Head"] = _e(-0.25, sin(time * 0.9) * (0.5 if not t.calm else 0.1), 0.0)
+			p["Thigh_L"] = _e(0.62, 0.0, -0.10)
+			p["Thigh_R"] = _e(0.62, 0.0, 0.10)
+			p["Shin_L"] = _e(-1.85, 0.0, 0.0)
+			p["Shin_R"] = _e(-1.85, 0.0, 0.0)
+			p["Foot_L"] = _e(-1.1, 0.0, 0.0)
+			p["Foot_R"] = _e(-1.1, 0.0, 0.0)
+			# Both hands press on the wound
+			p["UpperArm_L"] = _e(1.05 - push, 0.0, 0.16)
+			p["UpperArm_R"] = _e(1.05 - push, 0.0, -0.16)
+			p["Forearm_L"] = _e(0.30, 0.0, 0.0)
+			p["Forearm_R"] = _e(0.30, 0.0, 0.0)
+		_:      # SEATED on the ground or curb: the bad leg out straight, the good knee up
+			var rock := sin(time * (1.1 if t.calm else 2.1)) * (0.02 if t.calm else 0.06)
+			p["Pelvis"] = _e(0.10, 0.0, 0.0)
+			p["Spine"] = _e(-0.22 + rock, 0.0, 0.0)
+			p["Chest"] = _e(-0.14 + 0.03 * breath, 0.0, 0.0)
+			p["Neck"] = _e(-0.12, 0.0, 0.0)
+			p["Head"] = _e(-0.20 + rock, sin(time * 0.6) * 0.22, sin(time * 0.43) * 0.10)
+			p["Thigh" + a] = _e(1.45, 0.0, hurt * 0.16)
+			p["Shin" + a] = _e(-0.08, 0.0, 0.0)
+			p["Thigh" + b] = _e(2.12, 0.0, -hurt * 0.10)
+			p["Shin" + b] = _e(-1.50, 0.0, 0.0)
+			p["Foot" + b] = _e(-0.62, 0.0, 0.0)
+			_guard_arms(t, p, a, b, hurt, rock)
+	_bend_fractures(t, p)
+	return p
+
+
+func _guard_arms(t: TraumaState, p: Dictionary, a: String, b: String, hurt: float, rock: float) -> void:
+	## What the hands protect: a broken forearm cradled across the chest, the ribs, a cut head, or the broken leg.
+	if t.wound == "Head":
+		p["UpperArm" + b] = _e(1.35 + rock, 0.0, hurt * 0.25)
+		p["Forearm" + b] = _e(2.20, 0.0, 0.0)
+		p["UpperArm" + a] = _e(0.35, 0.0, -hurt * 0.12)
+		p["Forearm" + a] = Quaternion(Vector3.UP, hurt * 1.0) * Quaternion(Vector3.RIGHT, 1.45)
+	elif t.fractures.has("Ribs"):
+		p["UpperArm" + a] = _e(0.10, 0.0, hurt * 0.10)
+		p["Forearm" + a] = Quaternion(Vector3.UP, hurt * 1.25) * Quaternion(Vector3.RIGHT, 1.55)
+		p["UpperArm" + b] = _e(0.35, 0.0, hurt * 0.15)
+		p["Forearm" + b] = Quaternion(Vector3.UP, -hurt * 1.15) * Quaternion(Vector3.RIGHT, 1.25)
+	elif t.wound.begins_with("Shin") or t.wound.begins_with("Thigh"):
+		p["UpperArm" + a] = _e(0.85 + rock, 0.0, 0.0)
+		p["Forearm" + a] = _e(0.30, 0.0, 0.0)
+		p["UpperArm" + b] = _e(0.75 + rock, 0.0, hurt * 0.25)
+		p["Forearm" + b] = _e(0.45, 0.0, hurt * 0.2)
+	else:
+		p["UpperArm" + a] = _e(0.42, 0.0, -hurt * 0.10)
+		p["Forearm" + a] = Quaternion(Vector3.UP, hurt * 1.05) * Quaternion(Vector3.RIGHT, 1.50)
+		p["UpperArm" + b] = _e(0.55, 0.0, hurt * 0.18)
+		p["Forearm" + b] = Quaternion(Vector3.UP, -hurt * 0.95) * Quaternion(Vector3.RIGHT, 1.25)
+
+
+func _bend_fractures(t: TraumaState, p: Dictionary) -> void:
+	## Limbs that no longer hang straight. A splint takes most of it out again.
+	var f := 0.25 if t.treated else 1.0
+	for bone: String in t.fractures:
+		var s := 1.0 if bone.ends_with("_R") else -1.0
+		var side := bone.right(2)
+		if bone.begins_with("Thigh"):
+			p[bone] = _bone_of(p, bone) * Quaternion(Vector3.UP, -s * 0.60 * f)        # shortened & rolled outward
+			p["Shin" + side] = _bone_of(p, "Shin" + side) * Quaternion(Vector3.BACK, s * 0.38 * f)
+		elif bone.begins_with("Shin"):
+			p[bone] = _bone_of(p, bone) * _e(0.0, -s * 0.25 * f, s * 0.42 * f)
+			p["Foot" + side] = _bone_of(p, "Foot" + side) * _e(-0.25 * f, -s * 0.50 * f, s * 0.20 * f)
+		elif bone.begins_with("Forearm"):
+			p["Hand" + side] = _bone_of(p, "Hand" + side) * _e(-0.55 * f, 0.0, s * 0.30 * f)
+		elif bone.begins_with("Shoulder"):
+			p[bone] = _bone_of(p, bone) * _e(-0.10 * f, 0.0, -s * 0.24 * f)            # the shoulder drops
+		elif bone == "Pelvis":
+			for leg: String in ["_L", "_R"]:
+				var o := 1.0 if leg == "_R" else -1.0
+				p["Thigh" + leg] = _bone_of(p, "Thigh" + leg) * Quaternion(Vector3.UP, -o * 0.55 * f)
+
+
+func _shorten_bones(n: CityNPC) -> void:
+	## Overriding ends of a broken thigh: the leg is a few centimetres short until it is splinted.
+	for side: String in ["_L", "_R"]:
+		if n.trauma.fractures.has("Thigh" + side) and n.bone_idx.has("Shin" + side):
+			var i := int(n.bone_idx["Shin" + side])
+			n.skeleton.set_bone_pose_position(i, n.skeleton.get_bone_rest(i).origin + Vector3(0.0, 0.0 if n.trauma.treated else 0.045, 0.0))
+
+
+func _bone_of(p: Dictionary, bone: String) -> Quaternion:
+	return p.get(bone, Quaternion.IDENTITY)
+
+
+static func _e(x: float, y: float, z: float) -> Quaternion:
+	return Quaternion.from_euler(Vector3(x, y, z))
+
+
+func _resting_height(n: CityNPC, pose: Dictionary) -> float:
+	## Pelvis height at which the lowest point of the posed body touches the ground.
+	var skel := n.skeleton
+	var global := {}
+	var low := INF
+	for i in range(skel.get_bone_count()):           # parents come first
+		var nm := skel.get_bone_name(i)
+		var local := Transform3D(Basis(_bone_of(pose, nm)), Vector3.ZERO if nm == "Pelvis" else skel.get_bone_rest(i).origin)
+		var up := skel.get_bone_parent(i)
+		global[i] = local if up < 0 else (global[up] as Transform3D) * local
+		for c: Array in BODY_CONTACTS.get(nm.trim_suffix("_L").trim_suffix("_R"), []):
+			low = minf(low, ((global[i] as Transform3D) * (c[0] as Vector3)).y - float(c[1]))
+	return -low
+
+
+func _pose_on_feet(n: CityNPC, dt: float, walking: bool) -> void:
+	## Motion clip first, then the injury over it: a limp, a guarded arm, arms waved overhead, swaying.
+	var t := n.trauma
+	if n.anim_player == null:
+		return
+	var clip := "idle_chat_b"
+	if walking:
+		clip = "walk_casual" if n.cur_speed < 1.7 else "jog"
+	play_npc_clip(n, clip)
+	n.anim_player.speed_scale = clampf(n.cur_speed / (3.05 if clip == "jog" else 1.35), 0.55, 1.4) if walking else 1.0
+	n.anim_player.advance(dt)
+	var skel := n.skeleton
+	var time := _time + t.phase
+	var hurt := -1.0 if t.fractures.any(func(f: String) -> bool: return f.ends_with("_L")) else 1.0
+	var a := "_R" if hurt > 0.0 else "_L"
+	var b := "_L" if hurt > 0.0 else "_R"
+	var p := {}
+	for bone: String in n.bone_idx:
+		p[bone] = skel.get_bone_pose_rotation(int(n.bone_idx[bone]))
+	var sway := Vector3.ZERO
+	if t.mentation == Mentation.CONFUSED:
+		sway = Vector3(sin(time * 0.9) * 0.05, 0.0, sin(time * 1.3) * 0.08 + sin(time * 0.57) * 0.05)
+		p["Head"] = _e(-0.15, sin(time * 0.7) * 0.35, sin(time * 0.5) * 0.18)
+	if walking and (t.triage == "YELLOW" or t.injuries.has("BRUISED KNEE")):
+		# The bad leg barely swings and the body drops over the good one.
+		var bad := _bone_of(p, "Thigh" + a)
+		p["Thigh" + a] = bad.slerp(_e(0.10, 0.0, 0.0), 0.6)
+		p["Shin" + a] = _bone_of(p, "Shin" + a).slerp(_e(-0.22, 0.0, 0.0), 0.6)
+		sway.z += hurt * (0.05 + 0.09 * clampf(bad.x * 2.0, -1.0, 1.0))
+	n.pivot.rotation = sway
+	if t.triage == "YELLOW":
+		p["Spine"] = _bone_of(p, "Spine") * _e(-0.14, 0.0, 0.0)
+		_guard_arms(t, p, a, b, hurt, 0.0)
+	elif not t.calm and (t.posture == Posture.WAVING or t.posture == Posture.PACING and fposmod(time, 5.0) < 2.2) and t.arrived:
+		var w := time * 9.0
+		p["UpperArm_L"] = _e(2.80, 0.0, -0.22 - 0.30 * sin(w))
+		p["UpperArm_R"] = _e(2.80, 0.0, 0.22 + 0.30 * sin(w + 0.5))
+		p["Forearm_L"] = _e(0.35, 0.0, -0.20 * sin(w - 0.6))
+		p["Forearm_R"] = _e(0.35, 0.0, 0.20 * sin(w - 0.1))
+		p["Chest"] = _bone_of(p, "Chest") * _e(0.05 * sin(time * 3.6), 0.0, 0.0)
+	elif not t.calm and t.arrived:
+		# Hands to the head, breathing hard
+		for s: float in [-1.0, 1.0]:
+			var side := "_R" if s > 0.0 else "_L"
+			p["UpperArm" + side] = _e(1.55, 0.0, s * 0.45)
+			p["Forearm" + side] = _e(2.15, 0.0, 0.0)
+		p["Chest"] = _bone_of(p, "Chest") * _e(0.05 * sin(time * 3.6), 0.0, 0.0)
+	_bend_fractures(t, p)
+	for bone: String in p:
+		skel.set_bone_pose_rotation(int(n.bone_idx[bone]), p[bone])
+
+
+func _break_ragdoll_limbs(n: CityNPC) -> void:
+	## Over the pose the ragdoll sync has just written, which covers neither hands, feet nor shoulders.
+	var p := {}
+	for bone: String in n.bone_idx:
+		var loose := bone.begins_with("Hand") or bone.begins_with("Foot") or bone.begins_with("Shoulder")
+		p[bone] = Quaternion.IDENTITY if loose else n.skeleton.get_bone_pose_rotation(int(n.bone_idx[bone]))
+	_bend_fractures(n.trauma, p)
+	for bone: String in p:
+		n.skeleton.set_bone_pose_rotation(int(n.bone_idx[bone]), p[bone])
+	_shorten_bones(n)
+
+
+func _breathe_down(n: CityNPC) -> void:
+	if n.skeleton == null or not n.bone_idx.has("Chest"):
+		return
+	var t := n.trauma
+	var i := int(n.bone_idx["Chest"])
+	if not t.chest_known:
+		t.chest_known = true
+		t.chest = n.skeleton.get_bone_pose_rotation(i)
+	n.skeleton.set_bone_pose_rotation(i, t.chest * _e(0.035 * sin((_time + t.phase) * TAU * float(t.resp_rate) / 60.0), 0.0, 0.0))
+
+
+func _trauma_anchor(n: CityNPC) -> Vector3:
+	## Middle of the injured person: where to reach them, and below their speech bubble.
+	if n.ragdoll != null:
+		if is_instance_valid(n.ragdoll.torso):
+			return n.ragdoll.torso.global_position
+		return n.body.transform * Vector3(0.0, 1.16 * n.size, 0.0)      # the ragdoll is gone, the pose stays
+	return n.body.position + Vector3.UP * (1.1 if n.trauma.posture in [Posture.WALKING, Posture.WAVING, Posture.PACING, Posture.STANDING] else 0.3)
+
+
+# What they say --------------------------------------------------------------------------------------------------
+
+func _incident_callout(inc: BusIncident) -> void:
+	## One of the people who can still shout does so. The first line always says what happened.
+	var pool: Array[CityNPC] = []
+	for n in inc.members:
+		if not n.trauma.calm:
+			pool.append(n)
+	if pool.is_empty():
+		return
+	var n: CityNPC = pool[_trauma_rng.randi_range(0, pool.size() - 1)]
+	var text := ""
+	if inc.calls == 0:
+		for c in pool:
+			if c.trauma.triage == "GREEN":
+				n = c
+				break
+		var who := inc.striker.to_upper()
+		if not who.begins_with("ENGINE"):
+			who = ("AN " if who.left(1) in "AEIOU" else "A ") + who
+		text = "SOMEBODY HELP! %s JUST T-BONED THE LINE %d BUS!" % [who, inc.line]
+	elif inc.calls == 1:
+		for c in pool:
+			if c.trauma.aid != null:
+				n = c
+				break
+	inc.calls += 1
+	_show_speech_bubble(n, text if text != "" else _trauma_line(n), 3.8)
+
+
+func _trauma_line(n: CityNPC) -> String:
+	var t := n.trauma
+	var lines: Array[String] = []
+	_line_counter += 1
+	if t.aid != null and t.aid.trauma != null and not t.aid.trauma.treated:
+		var w := t.aid.trauma.wound
+		if w == "Head":
+			lines = ["SHE HIT HER HEAD, SHE'S NOT MAKING SENSE!", "STAY WITH ME! Hey, keep your eyes open!"]
+		elif w.begins_with("Thigh"):
+			lines = ["HE'S BLEEDING BAD — HIS LEG IS BROKEN!", "I'm pressing as hard as I can, it won't stop bleeding!"]
+		else:
+			lines = ["They can barely breathe! WE NEED A MEDIC OVER HERE!", "There's so much blood — somebody help me!"]
+	elif t.mentation == Mentation.OBTUNDED:
+		lines = ["...nnnhh...", "*shallow, labored breathing*", "...hhh... can't..."]
+	elif t.triage == "RED":
+		lines = ["I can't... get a breath...", "Wha... where... am I...?"]
+	elif t.mentation == Mentation.CONFUSED and t.incident != null:
+		lines = ["Wait... what bus am I on? Why is my head spinning?", "Is it Tuesday? I can't see out of my left eye...", "Did I... did I miss my stop?"]
+	elif t.mentation == Mentation.CONFUSED:
+		lines = ["What happened? Did something hit me?", "I was just... walking... wasn't I?", "I think it's broken. Don't touch it!"]
+	elif t.mentation == Mentation.AGITATED:
+		lines = ["Get it off me! GET IT OFF — I can't breathe!", "No no no, don't touch my ribs! Where's my bag?!", "WHERE ARE THEY?! WHERE IS EVERYBODY?!"]
+	elif t.incident != null:
+		lines = ["OVER HERE! THERE'S PEOPLE HURT ON THE BUS!", "ENGINE 9! OVER HERE! HURRY!", "Somebody's still on the floor in there!", "We need ambulances — like, a LOT of them!"]
+	else:
+		lines = ["I'm okay, I'm okay... oh god, my hands are shaking.", "They came out of nowhere!"]
+	return lines[(n.npc_id + _line_counter) % lines.size()]
+
+
+# Treatment ------------------------------------------------------------------------------------------------------
+
+func _trauma_prompt(n: CityNPC) -> String:
+	var t := n.trauma
+	if t.treated:
+		return "[E] Reassess %s (%s, stabilized)" % [n.npc_name, t.triage]
+	return "[E] Assess & Treat %s (%s — %s)" % [n.npc_name, t.triage, TRIAGE_WORD[t.triage]]
+
+
+func _treat_trauma(n: CityNPC) -> Dictionary:
+	## Firefighter [E]: START tag, GCS, findings, and the treatment that stops the bleeding.
+	var t := n.trauma
+	var first := not t.treated
+	var state: String = Mentation.keys()[t.mentation]
+	var found := " + ".join(PackedStringArray(t.injuries))
+	var line := "%s / %s — %s, GCS %d %s, RR %d. %s." % [t.triage, TRIAGE_WORD[t.triage], found, t.gcs, state, t.resp_rate,
+		t.treatment if first else "Stabilized, holding for AMR transport"]
+	if first:
+		t.treated = true
+		t.calm = true
+		t.bleeding_rate = 0.0
+		_take_off(n)
+		if n.skeleton != null:
+			if t.wound != "":
+				_wrap(n, t.wound, _gauze_mat, 1.0, 0.11 if t.wound != "Head" else 0.06, 1.0)
+			if t.triage == "RED" and (t.wound.begins_with("Thigh") or t.wound.begins_with("Forearm")):
+				_wrap(n, t.wound, _strap_mat, 1.0, 0.04, 1.0, 0.10)
+			for bone: String in t.fractures:
+				var at := "Shin" + bone.right(2) if bone.begins_with("Thigh") else bone
+				if at.begins_with("Shin") or at.begins_with("Forearm"):
+					var board := MeshInstance3D.new()
+					board.mesh = _splint_mesh
+					var out := 1.0 if at.ends_with("_R") else -1.0
+					board.position = (LIMB_SLEEVE[at][0] as Vector3) + Vector3(out * ((LIMB_SLEEVE[at][1] as Vector2).x + 0.014), 0.0, 0.0)
+					_hang(n, at, board)
+			var tag := MeshInstance3D.new()
+			tag.mesh = _tag_meshes[t.triage]
+			tag.transform = Transform3D(Basis(Vector3.UP, PI), Vector3(0.07, 0.02, -0.158))
+			_hang(n, "Chest", tag)
+			if n.ragdoll != null:
+				_settle_broken_ragdoll(n)
+		# Help has arrived: whoever was panicking around this patient settles down.
+		var here := _trauma_anchor(n)
+		for o in npcs:
+			if o.trauma != null and o.trauma.triage == "GREEN" and _trauma_anchor(o).distance_to(here) < CALM_RADIUS:
+				o.trauma.calm = true
+		if t.triage == "GREEN" and t.posture == Posture.PACING:
+			t.posture = Posture.STANDING
+		var book: Variant = get_parent().get("debrief") if get_parent() != null else null
+		if book is Node and is_instance_valid(book) and (book as Node).has_method("record_action"):
+			(book as Node).call("record_action", "patient_assessed", "%s (%s)" % [n.npc_name, t.triage])
+		npc_stabilized.emit(_trauma_info(n))
+	var reply := "..."
+	if t.triage == "GREEN":
+		reply = "Okay... okay. I'm alright. Please, help the others!"
+	elif t.mentation == Mentation.OBTUNDED:
+		reply = "*breathing steadies*"
+	else:
+		reply = "Okay... that's better. Thank you, Station 9. Don't go anywhere..."
+	_show_speech_bubble(n, reply, BUBBLE_DURATION + 1.0)
+	return {"did": "ems_stabilized", "npc_name": n.npc_name, "line": line, "node": n.body, "triage": t.triage, "gcs": t.gcs,
+		"mentation": state, "injuries": t.injuries.duplicate(), "treatment": t.treatment, "first_contact": first}
+
+
+func _settle_broken_ragdoll(n: CityNPC) -> void:
+	## Splinting somebody who still lies as the ragdoll left them: straighten what _break_ragdoll_limbs() had bent.
+	if not n.ragdoll.frozen:
+		return                          # the next ragdoll sync does it
+	var t := n.trauma
+	var bent := {}
+	var less := {}
+	t.treated = false
+	_bend_fractures(t, bent)
+	t.treated = true
+	_bend_fractures(t, less)
+	for bone: String in bent:
+		var i := int(n.bone_idx[bone])
+		n.skeleton.set_bone_pose_rotation(i, (n.skeleton.get_bone_pose_rotation(i) * (bent[bone] as Quaternion).inverse() * _bone_of(less, bone)).normalized())
+	_shorten_bones(n)
+
+
+# Clearing -------------------------------------------------------------------------------------------------------
+
+func _drop_trauma(n: CityNPC) -> void:
+	## Takes the injury away: blood, dressings, links to others. The caller puts the person somewhere.
+	var t := n.trauma
+	if t == null:
+		return
+	_take_off(n)
+	for b in _blood:
+		if b.owner == n:
+			b.release()
+	for o in npcs:
+		if o.trauma != null and o.trauma.aid == n:
+			o.trauma.aid = null
+	t.blood = null
+	t.aid = null
+	t.incident = null
+	n.trauma = null
+	n.current_clip = ""
+	n.cur_speed = 0.0
+
+
+func _clear_incident(inc: BusIncident) -> void:
+	_incidents.erase(inc)
+	var extra := false
+	for n in inc.members:
+		_drop_trauma(n)
+		n.injured = false
+		n.pivot.rotation = Vector3.ZERO
+		if n.skeleton != null:
+			n.skeleton.reset_bone_poses()
+		for entry: Dictionary in _bubble_pool:
+			if entry["owner"] == n:
+				entry["owner"] = null
+				entry["timer"] = 0.0
+				(entry["label"] as Label3D).visible = false
+				n.bubble_label = null
+		if n.trauma_extra:
+			extra = true
+			npcs.erase(n)
+			remove_child(n.body)
+			n.body.queue_free()
+		else:
+			_send_aboard(n)
+	inc.members.clear()
+	if extra:
+		for i in range(npcs.size()):        # interact_with_npc() looks people up by it
+			npcs[i].npc_id = i
+
+
+func _clear_all_trauma() -> void:
+	for inc: BusIncident in _incidents.duplicate():
+		_clear_incident(inc)
+	for n in npcs:
+		if n.trauma != null:
+			_drop_trauma(n)                 # still flagged injured: reset_all_ragdolls() stands them up
+	for b in _blood:
+		b.release()

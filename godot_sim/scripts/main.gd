@@ -159,7 +159,7 @@ var _photo_busy: bool = false
 
 func _ready() -> void:
 	var _all_args := OS.get_cmdline_args() + OS.get_cmdline_user_args()
-	if "--v16-p0" in _all_args or "--v16-p1" in _all_args:
+	if "--v16-p0" in _all_args or "--v16-p1" in _all_args or "--v16-p2" in _all_args:
 		_error_tally = ErrorTally.new()
 		OS.add_logger(_error_tally)
 	print("=== Starting V5 AAA Portland Fire Station 9 & FMA 09 Simulator (Godot 4.8 Metal + Jolt Physics) ===")
@@ -1639,16 +1639,20 @@ func _populate_v5_solid_hero_props_and_npcs() -> void:
 
 	# 3. Legacy static V5 firefighter mannequins removed — live AAA animated PF&R crewmates live in PFRCrewmatesController!
 
-	# 4. SOLID MODERN V10 PARKED CARS IN CREW LOT & CESAR APARTMENTS!
+	# 4. SOLID SCULPTED V16 PARKED CARS IN CREW LOT & CESAR APARTMENTS!
 	var cz_apt := world_data.sample_height(-3.0, -42.0) + 0.12
 	var parked := [
-		["res://assets_v4/v10_veh_subaru_outback.glb", Vector3(13.5, z0 + 0.10, 2.2),  90.0],
-		["res://assets_v4/v10_veh_toyota_prius.glb",   Vector3(13.5, z0 + 0.10, -0.6), 90.0],
-		["res://assets_v4/v10_veh_rivian_suv.glb",     Vector3(5.5, cz_apt, -34.0),   -90.0],
+		["res://assets_v4/v15_car_subaru_outback.glb", Vector3(13.5, z0 + 0.10, 2.2),  90.0],
+		["res://assets_v4/v15_car_toyota_prius.glb",   Vector3(13.5, z0 + 0.10, -0.6), 90.0],
+		["res://assets_v4/v15_car_rivian_r1s.glb",     Vector3(5.5, cz_apt, -34.0),   -90.0],
 		["res://assets_v4/v10_veh_pfr_battalion.glb",  Vector3(5.5, cz_apt, -42.0),   -90.0],
 	]
 	for pk in parked:
-		_place_prop(pk[0], pk[1], pk[2], Vector3.ONE, world_root, 240.0)
+		var pk_node := _place_prop(pk[0], pk[1], pk[2], Vector3.ONE, world_root, 240.0)
+		if pk_node != null:
+			for ch in pk_node.find_children("Airbag*", "", true, false):
+				if ch is Node3D:
+					(ch as Node3D).visible = false
 		_add_box_col(veh_body, (pk[1] as Vector3) + Vector3(0.0, 0.85, 0.0), Vector3(4.8, 1.70, 2.0))
 
 	# 5. SOLID STREET FURNITURE, BICYCLES (CLEAR OF PLANTERS!), BUS SHELTER & SIDEWALK PEDESTRIANS!
@@ -3804,6 +3808,9 @@ func _run_v5_visual_and_collision_verification() -> void:
 		return
 	if "--v16-p1" in (OS.get_cmdline_args() + OS.get_cmdline_user_args()):
 		await _run_v16_p1_visual_verification()
+		return
+	if "--v16-p2" in (OS.get_cmdline_args() + OS.get_cmdline_user_args()):
+		await _run_v16_p2_visual_verification()
 		return
 	if "--v15a" in (OS.get_cmdline_args() + OS.get_cmdline_user_args()):
 		await _run_v15a_visual_verification()
@@ -5964,6 +5971,239 @@ func _run_v16_p1_visual_verification() -> void:
 	_end_hero_view()
 
 	print("=== V16 Phase 1 Verification Complete (%d/%d PASS) ===" % [checks_pass, checks_total])
+	print("  FPS: %d" % Engine.get_frames_per_second())
+	print("  VRAM: %.0f MB" % (RenderingServer.get_rendering_info(RenderingServer.RENDERING_INFO_VIDEO_MEM_USED) / 1048576.0))
+	print("  Active errors since boot: %d (warnings: %d)" % [_error_tally.errors, _error_tally.warnings])
+	for e in _error_tally.first:
+		print("    " + e)
+	OS.remove_logger(_error_tally)
+	get_tree().quit(0)
+
+
+func _run_v16_p2_visual_verification() -> void:
+	var out_p2 := "/Users/anon/Documents/Station9FMA/renders/godot_v16_p2"
+	DirAccess.make_dir_recursive_absolute(out_p2)
+	if hud and hud.controls_drawer:
+		hud.controls_drawer.visible = false
+	for _i in range(60):
+		await get_tree().process_frame
+	await _verify_jolt_collisions()
+
+	var checks_pass := 0
+	var checks_total := 0
+	var stage_root := Node3D.new()
+	stage_root.name = "V16P2_ShowcaseStage"
+	add_child(stage_root)
+
+	var _spawn_lineup := func(items: Array, origin_x: float, origin_z: float, spacing: float, yaw: float) -> Array[Node3D]:
+		var out_nodes: Array[Node3D] = []
+		for idx in range(items.size()):
+			var spec: Array = items[idx]
+			var path: String = spec[0]
+			var tint: Variant = spec[1] if spec.size() > 1 else null
+			var ps := load(path) as PackedScene
+			if ps == null:
+				print("  [FAIL] V16-P2 missing GLB: %s" % path)
+				continue
+			var inst := ps.instantiate() as Node3D
+			var px := origin_x + float(idx) * spacing * cos(yaw)
+			var pz := origin_z - float(idx) * spacing * sin(yaw)
+			var py := world_data.sample_height(px, pz)
+			if collision_streamer and collision_streamer.has_method("sample_walkable_surface"):
+				py = float(collision_streamer.call("sample_walkable_surface", px, pz, py))
+			inst.position = Vector3(px, py, pz)
+			inst.rotation.y = yaw
+			stage_root.add_child(inst)
+			# Hide any undeployed airbags and optionally tint Car_Paint for civilian showcase
+			var stack: Array[Node] = [inst]
+			while not stack.is_empty():
+				var cur: Node = stack.pop_back()
+				if cur is Node3D and String(cur.name).begins_with("Airbag"):
+					(cur as Node3D).visible = false
+				if tint is Color and cur is MeshInstance3D:
+					var mi := cur as MeshInstance3D
+					if mi.mesh != null:
+						for si in range(mi.mesh.get_surface_count()):
+							var sm := mi.mesh.surface_get_material(si)
+							if sm != null and ("Car_Paint" in sm.resource_name or "BodyPaint" in sm.resource_name):
+								var dup := sm.duplicate() as StandardMaterial3D
+								if dup != null:
+									dup.albedo_color = tint as Color
+									dup.clearcoat_enabled = true
+									dup.clearcoat = 0.78
+									dup.clearcoat_roughness = 0.14
+									mi.set_surface_override_material(si, dup)
+				stack.append_array(cur.get_children())
+			out_nodes.append(inst)
+		return out_nodes
+
+	# 1. LAW ENFORCEMENT HERO LINEUP (PPB Interceptor, SERT BearCat, MCSO Sheriff, Federal Suburban)
+	_clear_all_active_incident_state()
+	_set_capture_sky(15.2, WeatherLightingController.Weather.CLEAR, 0.22)
+	var leo_base := Vector3(-34.0, world_data.sample_height(-34.0, 22.0), 22.0)
+	if collision_streamer:
+		collision_streamer.update_around_immediate(leo_base)
+	_push_traffic(leo_base, 130.0)
+	_clear_npcs_near(leo_base, 50.0)
+	_pose_player(-18.0, 22.0, leo_base, false, 0.22)
+	var leo_items := [
+		["res://assets_v4/v15_ppb_interceptor.glb", null],
+		["res://assets_v4/v15_ppb_sert_bearcat.glb", null],
+		["res://assets_v4/v15_mcso_sheriff_suv.glb", null],
+		["res://assets_v4/v15_federal_tactical_suv.glb", null],
+	]
+	var leo_nodes: Array[Node3D] = _spawn_lineup.call(leo_items, -34.5, 16.0, 3.6, PI * 0.5)
+	checks_total += 1
+	if leo_nodes.size() == 4:
+		checks_pass += 1
+	print("  [%s] V16-P2 Law Enforcement Fleet Spawned: %d/4" % ["PASS" if leo_nodes.size() == 4 else "FAIL", leo_nodes.size()])
+	_hero_view(Vector3(-42.5, leo_base.y + 2.5, 30.5), Vector3(-34.0, leo_base.y + 1.15, 22.0), 46.0)
+	_quiet_hud()
+	await _wait_and_snap(out_p2 + "/V16P2_01A_LawEnforcement_Front34.png", 24)
+	_hero_view(Vector3(-25.5, leo_base.y + 2.4, 31.0), Vector3(-34.0, leo_base.y + 1.15, 21.0), 46.0)
+	await _wait_and_snap(out_p2 + "/V16P2_01B_LawEnforcement_Rear34.png", 20)
+	for n in leo_nodes:
+		n.free()
+
+	# 2. PGE ALTEC BUCKET TRUCK (LIVE DISPATCH + BOOM ELEVATION) + UTILITY & MUNICIPAL LINEUP
+	var util_items := [
+		["res://assets_v4/v15_pge_bucket_truck.glb", null],
+		["res://assets_v4/v15_pbot_maintenance_truck.glb", null],
+		["res://assets_v4/v15_trimet_supervisor_suv.glb", null],
+		["res://assets_v4/v15_portland_garbage_truck.glb", null],
+	]
+	var util_nodes: Array[Node3D] = _spawn_lineup.call(util_items, -34.5, 14.0, 4.4, PI * 0.5)
+	checks_total += 1
+	if util_nodes.size() == 4:
+		checks_pass += 1
+	print("  [%s] V16-P2 Municipal & Utility Fleet Spawned: %d/4" % ["PASS" if util_nodes.size() == 4 else "FAIL", util_nodes.size()])
+	# Elevate PGE boom slightly on showcase copy to prove real articulated hydraulic boom & fiberglass bucket!
+	if util_nodes.size() >= 1:
+		var pge_n := util_nodes[0]
+		var boom := pge_n.find_child("Aerial_Boom", true, false) as Node3D
+		if boom != null:
+			boom.rotation_degrees.x = 32.0
+			var bkt := boom.find_child("Aerial_Bucket", true, false) as Node3D
+			if bkt != null:
+				bkt.rotation_degrees.x = -32.0
+		_hero_view(pge_n.global_position + Vector3(-5.8, 2.6, 5.8), pge_n.global_position + Vector3(0.0, 1.85, 0.0), 46.0)
+		_quiet_hud()
+		await _wait_and_snap(out_p2 + "/V16P2_02A_PGE_BucketTruck_CloseUp.png", 22)
+	_hero_view(Vector3(-44.0, leo_base.y + 3.2, 31.5), Vector3(-34.0, leo_base.y + 1.5, 20.5), 48.0)
+	await _wait_and_snap(out_p2 + "/V16P2_02B_MunicipalUtility_Lineup.png", 22)
+	for n in util_nodes:
+		n.free()
+
+	# 3. CIVILIAN PORTLAND FLEET (6 REBUILT SCULPTED MODELS IN REAL METALLIC COLORS)
+	var civ_items := [
+		["res://assets_v4/v15_car_subaru_outback.glb", Color(0.14, 0.28, 0.16)],
+		["res://assets_v4/v15_car_toyota_prius.glb", Color(0.22, 0.42, 0.56)],
+		["res://assets_v4/v15_car_honda_crv.glb", Color(0.56, 0.07, 0.08)],
+		["res://assets_v4/v15_car_rivian_r1s.glb", Color(0.76, 0.74, 0.68)],
+		["res://assets_v4/v15_car_ford_f150.glb", Color(0.08, 0.14, 0.30)],
+		["res://assets_v4/v15_car_sprinter_van.glb", Color(0.94, 0.95, 0.96)],
+	]
+	var civ_nodes: Array[Node3D] = _spawn_lineup.call(civ_items, -34.5, 10.0, 3.2, PI * 0.5)
+	checks_total += 1
+	if civ_nodes.size() == 6:
+		checks_pass += 1
+	print("  [%s] V16-P2 Civilian Fleet Spawned: %d/6" % ["PASS" if civ_nodes.size() == 6 else "FAIL", civ_nodes.size()])
+	_hero_view(Vector3(-43.0, leo_base.y + 2.4, 28.0), Vector3(-34.2, leo_base.y + 1.0, 18.0), 48.0)
+	_quiet_hud()
+	await _wait_and_snap(out_p2 + "/V16P2_03_CivilianFleet_6Models.png", 24)
+	for n in civ_nodes:
+		n.free()
+
+	# 3B. TESLA FLEET LINEUP (Cybertruck 30X Stainless, Model Y Ultra Red, Cybercab Champagne Gold)
+	var tesla_items := [
+		["res://assets_v4/v15_car_tesla_cybertruck.glb", null],
+		["res://assets_v4/v15_car_tesla_modely.glb", Color(0.62, 0.05, 0.06)],
+		["res://assets_v4/v15_car_tesla_cybercab.glb", null],
+	]
+	var tesla_nodes: Array[Node3D] = _spawn_lineup.call(tesla_items, -34.5, 16.0, 3.6, PI * 0.5)
+	checks_total += 1
+	if tesla_nodes.size() == 3:
+		checks_pass += 1
+	print("  [%s] V16-P2 Tesla Fleet Spawned: %d/3 (Cybertruck, Model Y, Cybercab)" % ["PASS" if tesla_nodes.size() == 3 else "FAIL", tesla_nodes.size()])
+	_hero_view(Vector3(-42.5, leo_base.y + 2.2, 28.5), Vector3(-34.2, leo_base.y + 0.95, 20.0), 46.0)
+	_quiet_hud()
+	await _wait_and_snap(out_p2 + "/V16P2_03B_TeslaFleet_Cybertruck_ModelY_Cybercab.png", 22)
+	for n in tesla_nodes:
+		n.free()
+	stage_root.free()
+
+	# 3C. HIGH-ENERGY CYBERTRUCK-VS-TRIMET-BUS CRASH + NPC TRAUMA / BLOOD / FRACTURES / FRANTIC CROWD
+	var bus_crash_ok := false
+	var crash_pt := Vector3(-34.5, world_data.sample_height(-34.5, -90.0), -90.0)
+	if collision_streamer:
+		collision_streamer.update_around_immediate(crash_pt)
+	_push_traffic(crash_pt, 120.0)
+	if crash_physics and crash_physics.has_method("stage_bus_crash_scenario"):
+		var bcr: Dictionary = crash_physics.call("stage_bus_crash_scenario", crash_pt, "res://assets_v4/v15_car_tesla_cybertruck.glb")
+		await _wait_seconds(1.5)
+		var tsum: Dictionary = living_npcs.call("get_trauma_summary") if (living_npcs and living_npcs.has_method("get_trauma_summary")) else {}
+		bus_crash_ok = (not bcr.is_empty()) and int(tsum.get("total", 0)) >= 4 and (not bool(bcr.get("striker_stand_in", false)))
+		print("  [%s] V16-P2 Bus Crash Mass-Casualty Trauma: striker=%s (%.0f kg, dv=%.1f m/s) total=%d (R=%d Y=%d G=%d, minGCS=%d, blood=%d, frantic=%d)" % [
+			"PASS" if bus_crash_ok else "FAIL",
+			str(bcr.get("striker", "?")), float(bcr.get("striker_mass_kg", 0.0)), float(bcr.get("delta_v_bus_mps", 0.0)),
+			int(tsum.get("total", 0)), int(tsum.get("red", 0)), int(tsum.get("yellow", 0)), int(tsum.get("green", 0)),
+			int(tsum.get("min_gcs", 15)), int(tsum.get("blood_decals", 0)), int(tsum.get("frantic", 0))])
+		_hero_view(crash_pt + Vector3(-8.5, 3.2, 9.5), crash_pt + Vector3(0.0, 1.1, 0.0), 50.0)
+		_quiet_hud()
+		await _wait_and_snap(out_p2 + "/V16P2_05_BusCrash_NPC_Trauma_Blood_FranticCrowd.png", 22)
+		_hero_view(crash_pt + Vector3(11.5, 2.8, -6.5), crash_pt + Vector3(2.5, 0.9, 0.0), 48.0)
+		await _wait_and_snap(out_p2 + "/V16P2_05B_BusCrash_CurbsideCasualties.png", 20)
+		if living_npcs and living_npcs.has_method("reset_all_trauma"):
+			living_npcs.call("reset_all_trauma")
+		crash_physics.reset_all_crashes()
+	checks_total += 1
+	if bus_crash_ok:
+		checks_pass += 1
+
+	# 4. FRED MEYER PARKING LOT (UPGRADED V16 MULTI-COLOR CARS) & CURB PARKED CARS
+	var lot_p := Vector3(-105.0, world_data.sample_height(-105.0, -285.0), -285.0)
+	if collision_streamer:
+		collision_streamer.update_around_immediate(lot_p)
+	_pose_player(-105.0, -270.0, lot_p, false, 0.22)
+	_hero_view(Vector3(-92.0, lot_p.y + 4.5, -268.0), Vector3(-118.0, lot_p.y + 0.9, -296.0), 50.0)
+	_quiet_hud()
+	await _wait_and_snap(out_p2 + "/V16P2_04A_ParkingLot_MultiColorCars.png", 24)
+	var curb_p := Vector3(-34.0, world_data.sample_height(-34.0, 72.0), 72.0)
+	_pose_player(-34.0, 88.0, curb_p, false, 0.22)
+	_hero_view(Vector3(-30.5, curb_p.y + 2.2, 86.0), Vector3(-38.0, curb_p.y + 0.9, 64.0), 50.0)
+	await _wait_and_snap(out_p2 + "/V16P2_04B_Neighborhood_CurbParkedCars.png", 24)
+
+	# 5. LIVE TRAFFIC 4-WHEEL SPIN + ZERO V10 CIVILIAN/PPB CHECK
+	var moving_checked := 0
+	var spinning_ok := 0
+	var legacy_v10_count := 0
+	if traffic_mgr != null and "vehicles" in traffic_mgr:
+		var init_rx: Dictionary = {}
+		for vi in range(traffic_mgr.vehicles.size()):
+			var v = traffic_mgr.vehicles[vi]
+			if v.is_cyclist:
+				continue
+			if "v10_veh_subaru" in v.model_path or "v10_veh_toyota" in v.model_path or "v10_veh_rivian" in v.model_path or "v10_veh_ppb" in v.model_path:
+				legacy_v10_count += 1
+			if v.cur_speed > 1.5 and v.wheel_nodes.size() >= 4 and is_instance_valid(v.wheel_nodes[0]):
+				init_rx[vi] = float(v.wheel_nodes[0].rotation.x)
+		await _wait_seconds(0.55)
+		for vi: int in init_rx:
+			var v = traffic_mgr.vehicles[vi]
+			if v.wheel_nodes.size() >= 4 and is_instance_valid(v.wheel_nodes[0]):
+				moving_checked += 1
+				var d_ang := absf(angle_difference(float(init_rx[vi]), float(v.wheel_nodes[0].rotation.x)))
+				if d_ang > 0.05:
+					spinning_ok += 1
+	checks_total += 1
+	var spin_pass := moving_checked > 0 and spinning_ok == moving_checked and legacy_v10_count == 0
+	if spin_pass:
+		checks_pass += 1
+	print("  [%s] V16-P2 Live Traffic Wheel Spin: %d/%d spinning, legacy_v10=%d" % ["PASS" if spin_pass else "FAIL", spinning_ok, moving_checked, legacy_v10_count])
+	_end_hero_view()
+	_restore_npcs()
+
+	print("=== V16 Phase 2 Verification Complete (%d/%d PASS) ===" % [checks_pass, checks_total])
 	print("  FPS: %d" % Engine.get_frames_per_second())
 	print("  VRAM: %.0f MB" % (RenderingServer.get_rendering_info(RenderingServer.RENDERING_INFO_VIDEO_MEM_USED) / 1048576.0))
 	print("  Active errors since boot: %d (warnings: %d)" % [_error_tally.errors, _error_tally.warnings])

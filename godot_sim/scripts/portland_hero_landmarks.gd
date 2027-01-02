@@ -53,12 +53,17 @@ const PANEL_RECT := Rect2(-101.0, -240.0, 48.4, 73.5)
 const OLD_WALL_RECT := Rect2(-161.5, -258.1, 108.75, 90.75)
 const OLD_OBBS: Array[Vector2] = [Vector2(-107.1, -209.7), Vector2(-74.0, -252.4), Vector2(-156.2, -310.0)]
 
-## [glb, share, half width, length, height]
+## [glb, share, half width, length, height, native_finish]
 const CAR_MODELS: Array = [
-	["res://assets_v4/v10_veh_subaru_outback.glb", 0.36, 0.94, 4.84, 1.66],
-	["res://assets_v4/v10_veh_toyota_prius.glb",   0.34, 0.90, 4.56, 1.42],
-	["res://assets_v4/v10_veh_rivian_suv.glb",     0.27, 1.01, 5.06, 1.84],
-	["res://assets_v4/v10_veh_delivery_van.glb",   0.03, 1.08, 6.10, 2.60],
+	["res://assets_v4/v15_car_subaru_outback.glb",   0.23, 0.94, 4.86, 1.68, false],
+	["res://assets_v4/v15_car_toyota_prius.glb",     0.20, 0.89, 4.60, 1.43, false],
+	["res://assets_v4/v15_car_honda_crv.glb",        0.18, 0.93, 4.69, 1.69, false],
+	["res://assets_v4/v15_car_rivian_r1s.glb",       0.12, 1.04, 5.10, 1.87, false],
+	["res://assets_v4/v15_car_ford_f150.glb",        0.10, 1.02, 5.88, 1.96, false],
+	["res://assets_v4/v15_car_sprinter_van.glb",     0.03, 1.01, 5.93, 2.62, false],
+	["res://assets_v4/v15_car_tesla_modely.glb",     0.08, 0.96, 4.75, 1.62, false],
+	["res://assets_v4/v15_car_tesla_cybertruck.glb", 0.04, 1.02, 5.68, 1.79, true],
+	["res://assets_v4/v15_car_tesla_cybercab.glb",   0.02, 0.94, 4.35, 1.44, true],
 ]
 const CAR_COLOURS: Array[Color] = [
 	Color(0.80, 0.81, 0.82), Color(0.80, 0.81, 0.82), Color(0.46, 0.48, 0.50), Color(0.46, 0.48, 0.50), Color(0.16, 0.17, 0.18),
@@ -289,8 +294,14 @@ func _park_cars(groups: Dictionary) -> void:
 				r -= float(CAR_MODELS[k][1])
 				k += 1
 			if (kits[k] as Array).is_empty():
-				continue
-			(picks[k] as Array).append([pose, CAR_COLOURS[_rng.randi() % CAR_COLOURS.size()]])
+				k = 0
+				while k < kits.size() and (kits[k] as Array).is_empty():
+					k += 1
+				if k >= kits.size():
+					continue
+			var native_finish := bool(CAR_MODELS[k][5]) if CAR_MODELS[k].size() > 5 else false
+			var tint := Color.WHITE if native_finish else CAR_COLOURS[_rng.randi() % CAR_COLOURS.size()]
+			(picks[k] as Array).append([pose, tint])
 			var spec: Array = CAR_MODELS[k]
 			_box(body, pose * Transform3D(Basis.IDENTITY, Vector3(0.0, float(spec[4]) * 0.5, 0.0)), Vector3(float(spec[2]) * 2.0, spec[4], spec[3]))
 			stats["parked_cars"] += 1
@@ -304,21 +315,20 @@ func _park_cars(groups: Dictionary) -> void:
 				_batch("Cars_%s_%d_%d" % [g, k, part], mesh, picks[k], centre, part == 0, 0.0, CAR_CULL_M, GeometryInstance3D.SHADOW_CASTING_SETTING_OFF)
 
 
-## [painted mesh, rest mesh]. A dozen plain-coloured surfaces collapse into one vertex-coloured surface plus glass.
+## [painted mesh, rest mesh]. Preserves full V16 PBR textures/UVs while allowing per-car MultiMesh clearcoat tinting.
 func _car_kit(path: String) -> Array:
 	var scene := load(path) as PackedScene if ResourceLoader.exists(path) else null
 	if scene == null:
 		return []
 	var root := scene.instantiate()
-	var paint := SurfaceTool.new()
-	var trim := SurfaceTool.new()
-	var glass := SurfaceTool.new()
-	for st: SurfaceTool in [paint, trim, glass]:
-		st.begin(Mesh.PRIMITIVE_TRIANGLES)
+	var paint_st := SurfaceTool.new()
+	paint_st.begin(Mesh.PRIMITIVE_TRIANGLES)
 	var paint_mat: StandardMaterial3D = null
-	var glass_mat: StandardMaterial3D = null
+	var rest_buckets: Dictionary = {}   # mat_key -> {"st": SurfaceTool, "mat": Material}
 	for n in root.find_children("*", "MeshInstance3D", true, false):
 		var mi := n as MeshInstance3D
+		if mi.name.begins_with("Airbag"):
+			continue
 		var xf := Transform3D.IDENTITY
 		var at: Node = mi
 		while at is Node3D:
@@ -327,44 +337,59 @@ func _car_kit(path: String) -> Array:
 		for s in range(mi.mesh.get_surface_count()):
 			var mat := mi.mesh.surface_get_material(s) as StandardMaterial3D
 			var label := mat.resource_name if mat else ""
-			var st := trim
-			var col := mat.albedo_color if mat else Color(0.2, 0.2, 0.2)
-			if label.begins_with("BodyPaint"):
-				st = paint
-				paint_mat = mat
-				col = Color.WHITE
-			elif label.begins_with("Glass"):
-				st = glass
-				glass_mat = mat
-				col = Color.WHITE
-			else:
-				col = col.srgb_to_linear()
 			var arr := mi.mesh.surface_get_arrays(s)
 			var verts: PackedVector3Array = arr[Mesh.ARRAY_VERTEX]
 			var normals: PackedVector3Array = arr[Mesh.ARRAY_NORMAL]
-			for i: int in (arr[Mesh.ARRAY_INDEX] as PackedInt32Array):
-				st.set_color(col)
-				st.set_normal((xf.basis * normals[i]).normalized())
-				st.add_vertex(xf * verts[i])
+			var uvs: Variant = arr[Mesh.ARRAY_TEX_UV]
+			var has_uv := uvs is PackedVector2Array and (uvs as PackedVector2Array).size() == verts.size()
+			var idx: PackedInt32Array = arr[Mesh.ARRAY_INDEX] if arr[Mesh.ARRAY_INDEX] != null else PackedInt32Array()
+			var is_paint := label.begins_with("BodyPaint") or label == "Car_Paint"
+			var st: SurfaceTool
+			if is_paint:
+				st = paint_st
+				if paint_mat == null:
+					paint_mat = mat
+			else:
+				var mkey := label if not label.is_empty() else ("mat_%d" % s)
+				if not rest_buckets.has(mkey):
+					var bst := SurfaceTool.new()
+					bst.begin(Mesh.PRIMITIVE_TRIANGLES)
+					var dup_mat := mat.duplicate() as StandardMaterial3D if mat else StandardMaterial3D.new()
+					var nl := mkey.to_lower()
+					if "glass" in nl and not ("headlight" in nl or "taillight" in nl):
+						dup_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+						dup_mat.cull_mode = BaseMaterial3D.CULL_DISABLED
+					rest_buckets[mkey] = {"st": bst, "mat": dup_mat}
+				st = rest_buckets[mkey]["st"]
+			if idx.is_empty():
+				for i in range(verts.size()):
+					if has_uv:
+						st.set_uv((uvs as PackedVector2Array)[i])
+					st.set_normal((xf.basis * normals[i]).normalized())
+					st.add_vertex(xf * verts[i])
+			else:
+				for i: int in idx:
+					if has_uv:
+						st.set_uv((uvs as PackedVector2Array)[i])
+					st.set_normal((xf.basis * normals[i]).normalized())
+					st.add_vertex(xf * verts[i])
 	root.free()
-	var pm := StandardMaterial3D.new()
+	var pm := paint_mat.duplicate() as StandardMaterial3D if paint_mat else StandardMaterial3D.new()
 	pm.resource_name = "FM_CarPaint"
 	pm.vertex_color_use_as_albedo = true
-	pm.metallic = paint_mat.metallic if paint_mat else 0.3
-	pm.roughness = minf(paint_mat.roughness, 0.35) if paint_mat else 0.3
+	pm.metallic = clampf(pm.metallic, 0.25, 0.85)
+	pm.roughness = clampf(pm.roughness, 0.14, 0.34)
 	pm.clearcoat_enabled = true
-	pm.clearcoat = 0.7
-	pm.clearcoat_roughness = 0.12
-	var tm := StandardMaterial3D.new()
-	tm.resource_name = "FM_CarTrim"
-	tm.vertex_color_use_as_albedo = true
-	tm.metallic = 0.25
-	tm.roughness = 0.48
-	paint.index()
-	trim.index()
-	glass.index()
-	var rest := _with_lods([[trim.commit_to_arrays(), tm], [glass.commit_to_arrays(), glass_mat]])
-	return [_with_lods([[paint.commit_to_arrays(), pm]]), rest]
+	pm.clearcoat = 0.85
+	pm.clearcoat_roughness = 0.06
+	paint_st.index()
+	var rest_surfaces: Array = []
+	for mkey in rest_buckets:
+		var bst: SurfaceTool = rest_buckets[mkey]["st"]
+		bst.index()
+		rest_surfaces.append([bst.commit_to_arrays(), rest_buckets[mkey]["mat"]])
+	var rest := _with_lods(rest_surfaces)
+	return [_with_lods([[paint_st.commit_to_arrays(), pm]]), rest]
 
 
 func _with_lods(surfaces: Array) -> ArrayMesh:
