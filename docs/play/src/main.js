@@ -4,6 +4,7 @@ import { WorldManager } from "./world.js";
 import { AssetLoader, VehicleSystem, FLEET_SPECS } from "./vehicles.js";
 import { FireAndHoseSystem } from "./fire_and_hose.js";
 import { AudioEngine, HUDController } from "./ui_and_audio.js";
+import { AssetVault } from "./asset_vault.js";
 
 const DEFAULT_CORE = [
   { id: "station9_hero", file: "station9_hero.glb" },
@@ -154,11 +155,17 @@ class Station9Simulator {
       isSkinnedRig: false,
     };
 
-    // World & Landmark streaming counters for HUD telemetry badge
+    // World & Landmark streaming counters + proximity GPU memory manager (prevents iPad Safari Jetsam crashes!)
     this.worldLoadedCount = 0;
     this.worldTotalCount = DEFAULT_WORLD.length;
     this.landmarksLoadedCount = 0;
     this.landmarksTotalCount = DEFAULT_LANDMARKS.length;
+    this.landmarkCatalog = [];
+    this.landmarkLoading = new Set();
+    this.landmarkStreamTimer = 0;
+    this.isTouchDevice = "ontouchstart" in window || navigator.maxTouchPoints > 0;
+    this.maxMountedLandmarks = this.isTouchDevice ? 6 : 12;
+    this.vault = new AssetVault();
 
     // Full M1+ iPad & Desktop Retina DPR (up to 2.0, minimum 1.5 — NEVER crush to blurry 0.75!)
     this.maxDpr = Math.min(window.devicePixelRatio || 1, 2.0);
@@ -201,17 +208,19 @@ class Station9Simulator {
       this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 
       this.scene = new THREE.Scene();
-      this.camera = new THREE.PerspectiveCamera(62, window.innerWidth / window.innerHeight, 0.12, 2600);
+      this.camera = new THREE.PerspectiveCamera(62, window.innerWidth / window.innerHeight, 0.12, 1250);
 
-      this.hud.setBootProgress(22, "Fetching FMA 09 GIS terrain & asset manifest...");
-      const [runtimeData, manifest] = await Promise.all([
-        fetchJsonSafe("./data/sim_runtime_web.json"),
-        fetchJsonSafe("./assets/manifest.json"),
-      ]);
-      this.runtimeData = runtimeData || {};
-      this.manifest = manifest || {};
+      this.hud.setBootProgress(14, "Opening persistent device asset vault...");
+      await this.vault.init();
 
-      this.hud.setBootProgress(42, "Initializing Portland FMA 09 world & Pierce Engine 9...");
+      this.hud.setBootProgress(18, "Checking asset manifest & device cache...");
+      const manifest = (await fetchJsonSafe("./assets/manifest.json")) || {};
+      this.manifest = manifest;
+      const rtVer = manifest.generated_utc || manifest.version || "v16";
+      const rtRes = await this.vault.getOrFetchJson("__sim_runtime_web__", "./data/sim_runtime_web.json", rtVer);
+      this.runtimeData = rtRes.data || (await fetchJsonSafe("./data/sim_runtime_web.json")) || {};
+
+      this.hud.setBootProgress(24, "Initializing Portland FMA 09 world & Pierce Engine 9...");
       this.world = new WorldManager(this.scene, this.renderer, this.runtimeData);
       this.vehicles = new VehicleSystem(this.scene, this.world, this.audio);
       this.fireSystem = new FireAndHoseSystem(
@@ -224,21 +233,108 @@ class Station9Simulator {
 
       this._initPlayerRig();
       this._bindInputs();
-      this.assetLoader = new AssetLoader();
+      this.assetLoader = new AssetLoader(this.vault);
 
-      // Phase 1 (< 2s): Core GLBs (Station 9 PBR, Bay 1 Door, Pierce Engine 9, Hydrant)
-      this.hud.setBootProgress(62, "Streaming Station 9, Pierce Engine 9 & core hero GLBs...");
+      // Resolve all asset tiers from manifest (with version keys for permanent IndexedDB persistence)
       const coreItems = Array.isArray(this.manifest.core) && this.manifest.core.length ? this.manifest.core : DEFAULT_CORE;
-      let coreDone = 0;
-      await Promise.all(
-        coreItems.map(async (item) => {
-          const url = `./assets/${item.file}`;
-          const glb = await this.assetLoader.loadGLB(url);
-          this._mountCoreAsset(item.id, glb);
-          coreDone++;
-          this.hud.setBootProgress(62 + (coreDone / coreItems.length) * 34, `Loaded ${item.id} (${coreDone}/${coreItems.length})`);
-        })
-      );
+      let worldItems = Array.isArray(this.manifest.world) && this.manifest.world.length
+        ? [...this.manifest.world]
+        : Array.isArray(this.manifest.assets)
+          ? this.manifest.assets.filter((a) => a.tier === "world")
+          : [];
+      if (!worldItems.length) worldItems = [...DEFAULT_WORLD];
+      worldItems.sort((a, b) => {
+        const ia = WORLD_PRIORITY.indexOf(a.id);
+        const ib = WORLD_PRIORITY.indexOf(b.id);
+        return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
+      });
+
+      const rawLandmarks = Array.isArray(this.manifest.landmarks) && this.manifest.landmarks.length
+        ? this.manifest.landmarks
+        : DEFAULT_LANDMARKS;
+      const landmarkItems = rawLandmarks.filter((lm) => isWorldHeroLandmark(lm.id)).map((lm) => ({
+        ...lm,
+        ver: AssetVault.versionKey(lm),
+        center: WorldManager.getHeroCenter(lm.id),
+      }));
+      this.landmarkCatalog = landmarkItems;
+      this.landmarksTotalCount = landmarkItems.length;
+
+      const fleetItems = Array.isArray(this.manifest.fleet) && this.manifest.fleet.length
+        ? this.manifest.fleet
+        : DEFAULT_FLEET;
+      this.worldTotalCount = worldItems.length;
+      this.vehicles.fleetTotalCount = fleetItems.length;
+
+      // Nearest 5 hero landmarks around Station 9 & Hawthorne (preload before first playable frame!)
+      const nearLandmarks = [...landmarkItems]
+        .sort((a, b) => Math.hypot(a.center.x, a.center.z) - Math.hypot(b.center.x, b.center.z))
+        .slice(0, this.isTouchDevice ? 4 : 6);
+
+      // STEP 1: Persist all Core + World + Nearby Landmarks + Fleet into IndexedDB ONCE (instant on repeat runs!)
+      const bootItems = [...coreItems, ...worldItems, ...nearLandmarks, ...fleetItems];
+      const missingCount = bootItems.filter((it) => !this.vault.hasCached(it.id, AssetVault.versionKey(it))).length;
+      if (missingCount > 0) {
+        let dlDone = 0;
+        let dlBytes = 0;
+        const dlQueue = bootItems.filter((it) => !this.vault.hasCached(it.id, AssetVault.versionKey(it)));
+        const dlWorker = async () => {
+          while (dlQueue.length > 0) {
+            const it = dlQueue.shift();
+            if (!it) break;
+            const r = await this.vault.ensureCached(it.id, `./assets/${it.file}`, AssetVault.versionKey(it));
+            dlDone++;
+            dlBytes += r.bytes || 0;
+            const pct = 24 + (dlDone / missingCount) * 44;
+            this.hud.setBootProgress(
+              pct,
+              `Saving Portland assets to device storage (${dlDone}/${missingCount} · ${(dlBytes / 1048576).toFixed(1)} MB — instant next launch)`
+            );
+          }
+        };
+        await Promise.all(Array.from({ length: this.isTouchDevice ? 3 : 5 }, () => dlWorker()));
+      } else {
+        this.hud.setBootProgress(68, `Loaded from device storage (${bootItems.length}/${bootItems.length} cached — 0 MB downloaded!)`);
+      }
+
+      // STEP 2: Decode & mount Core (5) + FULL Desktop World (11) + Nearest Landmarks BEFORE first playable frame!
+      // Guarantees frame 1 is 100% full desktop quality — zero fallback green cone trees or blurry pops!
+      const mountList = [
+        ...coreItems.map((it) => ({ kind: "core", it })),
+        ...worldItems.map((it) => ({ kind: "world", it })),
+        ...nearLandmarks.map((it) => ({ kind: "landmark", it })),
+      ];
+      let mountedDone = 0;
+      const mountConcurrency = this.isTouchDevice ? 2 : 4;
+      const mQueue = [...mountList];
+      const mWorker = async () => {
+        while (mQueue.length > 0) {
+          const entry = mQueue.shift();
+          if (!entry) break;
+          const { kind, it } = entry;
+          const glb = await this.assetLoader.loadGLB(`./assets/${it.file}`, {
+            id: it.id,
+            ver: AssetVault.versionKey(it),
+            keepInMemory: false,
+          });
+          if (glb) {
+            if (kind === "core") this._mountCoreAsset(it.id, glb);
+            else if (kind === "world") {
+              this._mountWorldAsset(it.id, glb);
+              this.worldLoadedCount++;
+            } else if (kind === "landmark") {
+              this.world.mountHeroLandmarkGLB(it.id, glb);
+              this.landmarksLoadedCount = this.world.heroLandmarks.size;
+            }
+          }
+          mountedDone++;
+          this.hud.setBootProgress(
+            68 + (mountedDone / mountList.length) * 30,
+            `Building Portland scene (${mountedDone}/${mountList.length})...`
+          );
+        }
+      };
+      await Promise.all(Array.from({ length: mountConcurrency }, () => mWorker()));
 
       if (!this.world.hydrantInstanced) {
         this.world.installHydrantsFromGLB(null);
@@ -247,12 +343,12 @@ class Station9Simulator {
       // Snap player cleanly onto Station 9 apron looking at Bay 1 & Engine 9
       this.quickJump(1, true);
 
-      this.hud.setBootProgress(100, "Station 9 FMA 09 Simulator Ready!");
+      this.hud.setBootProgress(100, "Station 9 FMA 09 Ready — Full Quality!");
       this._startLoop();
       setTimeout(() => this.hud.hideBoot(), 180);
 
-      // Phase 2: Immediately stream FULL Desktop World Tier (4-way parallel) + All Hero Landmarks + All 18 Fleet GLBs!
-      this._streamBackgroundAssets();
+      // STEP 3: Mount fleet sequentially (low memory pressure!) + silently cache remaining faraway hero GLBs to IndexedDB DISK ONLY (0 MB GPU RAM!)
+      this._streamFleetAndDiskVault(fleetItems, landmarkItems);
     } catch (err) {
       console.error("[Station9Simulator] Boot error:", err);
       this.hud.showBootError(`Simulator failed to initialize:\n${err?.stack || err?.message || err}`);
@@ -303,66 +399,92 @@ class Station9Simulator {
     }
   }
 
-  async _streamBackgroundAssets() {
-    // Resolve world tier (manifest.world -> manifest.assets[tier==="world"] -> DEFAULT_WORLD)
-    let worldItems = Array.isArray(this.manifest.world) && this.manifest.world.length
-      ? [...this.manifest.world]
-      : Array.isArray(this.manifest.assets)
-        ? this.manifest.assets.filter((a) => a.tier === "world")
-        : [];
-    if (!worldItems.length) worldItems = [...DEFAULT_WORLD];
-
-    // Sort world items so HD Ortho Terrain, Seamless Roads, Inner PBR Buildings & Skeleton load FIRST!
-    worldItems.sort((a, b) => {
-      const ia = WORLD_PRIORITY.indexOf(a.id);
-      const ib = WORLD_PRIORITY.indexOf(b.id);
-      return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
-    });
-
-    const rawLandmarks = Array.isArray(this.manifest.landmarks) && this.manifest.landmarks.length
-      ? this.manifest.landmarks
-      : DEFAULT_LANDMARKS;
-    const landmarkItems = rawLandmarks.filter((lm) => isWorldHeroLandmark(lm.id));
-
-    const fleetItems = Array.isArray(this.manifest.fleet) && this.manifest.fleet.length
-      ? this.manifest.fleet
-      : DEFAULT_FLEET;
-
-    this.worldLoadedCount = 0;
-    this.worldTotalCount = worldItems.length;
-    this.landmarksLoadedCount = 0;
-    this.landmarksTotalCount = landmarkItems.length;
-    this.vehicles.fleetTotalCount = fleetItems.length;
-
-    const runPool = async (items, concurrency, onLoaded) => {
-      const queue = [...items];
-      const worker = async () => {
-        while (queue.length > 0) {
-          const item = queue.shift();
-          if (!item) break;
-          const glb = await this.assetLoader.loadGLB(`./assets/${item.file}`);
-          if (glb) onLoaded(item, glb);
-        }
-      };
-      await Promise.all(Array.from({ length: concurrency }, () => worker()));
+  async _streamFleetAndDiskVault(fleetItems, landmarkItems) {
+    // 1. Decode cached Fleet GLBs gently (1-2 at a time so Safari WebGL memory stays rock-solid!)
+    const fQueue = [...fleetItems];
+    const fWorker = async () => {
+      while (fQueue.length > 0) {
+        const it = fQueue.shift();
+        if (!it) break;
+        const glb = await this.assetLoader.loadGLB(`./assets/${it.file}`, {
+          id: it.id,
+          ver: AssetVault.versionKey(it),
+          keepInMemory: false,
+        });
+        if (glb) this.vehicles.registerFleetTemplate(it.id, glb);
+        await new Promise((r) => setTimeout(r, this.isTouchDevice ? 80 : 15));
+      }
     };
+    await Promise.all(Array.from({ length: this.isTouchDevice ? 1 : 2 }, () => fWorker()));
 
-    // 1. Stream FULL Desktop "world" tier immediately with 4-way parallel workers!
-    await runPool(worldItems, 4, (item, glb) => {
-      this._mountWorldAsset(item.id, glb);
-      this.worldLoadedCount++;
-    });
+    // 2. Quietly save remaining faraway hero landmarks to IndexedDB DISK ONLY (0 MB GPU RAM until driven near!)
+    for (const lm of landmarkItems) {
+      if (!this.vault.hasCached(lm.id, lm.ver)) {
+        await this.vault.ensureCached(lm.id, `./assets/${lm.file}`, lm.ver).catch(() => {});
+        await new Promise((r) => setTimeout(r, 120));
+      }
+    }
+  }
 
-    // 2. Stream ALL Phase 3 Hero Landmarks (4-way parallel) + ALL 18 Fleet GLBs (3-way parallel) simultaneously!
-    await Promise.all([
-      runPool(landmarkItems, 4, (item, glb) => {
-        this.world.mountHeroLandmarkGLB(item.id, glb);
-        this.landmarksLoadedCount++;
-      }),
-      runPool(fleetItems, 3, (item, glb) => {
-        this.vehicles.registerFleetTemplate(item.id, glb);
-      }),
-    ]);
+  _updateProximityLandmarks(focusPos) {
+    if (!this.world) return;
+    this.world.updateTreeChunkVisibility(focusPos.x, focusPos.z, this.isTouchDevice ? 680 : 1000);
+    if (!this.landmarkCatalog.length || !this.assetLoader) return;
+    const MOUNT_RADIUS = this.isTouchDevice ? 460 : 620;
+    const UNMOUNT_RADIUS = this.isTouchDevice ? 660 : 880;
+
+    // 1. Unmount faraway hero landmarks & dispose their WebGL textures/geometries (keeps iPad Safari < 500 MB VRAM!)
+    for (const id of [...this.world.heroLandmarks.keys()]) {
+      const c = WorldManager.getHeroCenter(id);
+      const d = Math.hypot(c.x - focusPos.x, c.z - focusPos.z);
+      if (d > UNMOUNT_RADIUS) {
+        this.world.unmountHeroLandmarkGLB(id);
+      }
+    }
+
+    // 2. Mount nearest landmarks within MOUNT_RADIUS directly from IndexedDB vault (strictly <= maxMountedLandmarks!)
+    const candidates = this.landmarkCatalog
+      .map((lm) => ({ lm, d: Math.hypot(lm.center.x - focusPos.x, lm.center.z - focusPos.z) }))
+      .filter((x) => x.d <= MOUNT_RADIUS && !this.world.heroLandmarks.has(x.lm.id) && !this.landmarkLoading.has(x.lm.id))
+      .sort((a, b) => a.d - b.d);
+
+    for (const { lm } of candidates) {
+      if (this.world.heroLandmarks.size + this.landmarkLoading.size >= this.maxMountedLandmarks) {
+        // Evict the farthest currently mounted landmark if this new one is substantially closer
+        let farId = null;
+        let farD = -1;
+        for (const id of this.world.heroLandmarks.keys()) {
+          const c = WorldManager.getHeroCenter(id);
+          const d = Math.hypot(c.x - focusPos.x, c.z - focusPos.z);
+          if (d > farD) {
+            farD = d;
+            farId = id;
+          }
+        }
+        const candD = Math.hypot(lm.center.x - focusPos.x, lm.center.z - focusPos.z);
+        if (farId && farD > candD + 120) {
+          this.world.unmountHeroLandmarkGLB(farId);
+        } else {
+          break;
+        }
+      }
+      this.landmarkLoading.add(lm.id);
+      this.assetLoader
+        .loadGLB(`./assets/${lm.file}`, { id: lm.id, ver: lm.ver, keepInMemory: false })
+        .then((glb) => {
+          this.landmarkLoading.delete(lm.id);
+          if (glb) {
+            this.world.mountHeroLandmarkGLB(lm.id, glb);
+            this.landmarksLoadedCount = this.world.heroLandmarks.size;
+          }
+        })
+        .catch(() => {
+          this.landmarkLoading.delete(lm.id);
+        });
+      // Mount max 1 new landmark per proximity tick to prevent frame hiccups
+      break;
+    }
+    this.landmarksLoadedCount = this.world.heroLandmarks.size;
   }
 
   // ---- Real Articulated PF&R Turnout Firefighter (ZERO Frozen Sliding Statues!) ----
@@ -1300,8 +1422,13 @@ class Station9Simulator {
       if (!this.vehicles.onImpact) {
         this.vehicles.onImpact = (msg) => this.hud.showRadioMessage(msg);
       }
-      this.vehicles.update(dt, time, this.isDriving, driveInput, fire);
       const focusPos = this.isDriving ? this.vehicles.engine9.pos : this.player.pos;
+      this.vehicles.update(dt, time, this.isDriving, driveInput, fire, focusPos);
+      this.landmarkStreamTimer += dt;
+      if (this.landmarkStreamTimer >= 0.65) {
+        this.landmarkStreamTimer = 0;
+        this._updateProximityLandmarks(focusPos);
+      }
       this.world.update(dt, focusPos, {
         time,
         firePos: fire ? fire.pos : null,

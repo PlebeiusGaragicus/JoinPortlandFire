@@ -9,14 +9,16 @@
 
 "use strict";
 
-const CACHE_VERSION = "station9-three-v16-r5";
-const SHELL_CACHE = CACHE_VERSION + "-shell";
-const ASSET_CACHE = CACHE_VERSION + "-assets";
+const SHELL_VERSION = "station9-shell-v16-r7";
+const SHELL_CACHE = SHELL_VERSION;
+// Permanent GLB asset vault cache: NEVER deleted on UI/code updates so downloaded models persist across visits!
+const ASSET_CACHE = "station9-glb-vault-v1";
 const ACTIVE_CACHES = [SHELL_CACHE, ASSET_CACHE];
 
 const SHELL_PRECACHE = [
   "./index.html",
   "./manifest.webmanifest",
+  "./src/asset_vault.js",
   "./src/main.js",
   "./src/world.js",
   "./src/vehicles.js",

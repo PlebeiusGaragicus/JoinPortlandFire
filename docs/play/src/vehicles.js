@@ -81,31 +81,64 @@ function clamp(v, lo, hi) {
 }
 
 export class AssetLoader {
-  constructor() {
+  constructor(vault = null) {
+    this.vault = vault;
     this.draco = new DRACOLoader();
     this.draco.setDecoderPath(DRACO_DECODER_URL);
-    this.draco.setWorkerLimit(Math.min(navigator.hardwareConcurrency || 4, 4));
+    const isTouch = "ontouchstart" in window || navigator.maxTouchPoints > 0;
+    // Use 2 Draco workers on iPad/iPhone to prevent WebKit Jetsam memory spikes; 4 on Desktop
+    this.draco.setWorkerLimit(isTouch ? 2 : Math.min(navigator.hardwareConcurrency || 4, 4));
     this.draco.preload();
     this.gltf = new GLTFLoader();
     this.gltf.setDRACOLoader(this.draco);
     this.cache = new Map();
   }
 
-  async loadGLB(url) {
-    if (this.cache.has(url)) return this.cache.get(url);
-    const promise = new Promise((resolve) => {
-      this.gltf.load(
-        url,
+  _parseArrayBuffer(buf, url) {
+    return new Promise((resolve) => {
+      this.gltf.parse(
+        buf,
+        "./assets/",
         (gltf) => resolve(gltf.scene),
-        undefined,
         (err) => {
-          console.warn(`[AssetLoader] Failed to load ${url}:`, err?.message || err);
+          console.warn(`[AssetLoader] Parse failed for ${url}:`, err?.message || err);
           resolve(null);
         }
       );
     });
-    this.cache.set(url, promise);
-    return promise;
+  }
+
+  async loadGLB(url, opts = {}) {
+    const id = opts.id || url;
+    const ver = opts.ver || "";
+    const keepInMemory = Boolean(opts.keepInMemory);
+    if (keepInMemory && this.cache.has(id)) return this.cache.get(id);
+
+    const run = (async () => {
+      try {
+        if (this.vault) {
+          const { buffer } = await this.vault.fetchAndStoreBuffer(id, url, ver);
+          return await this._parseArrayBuffer(buffer, url);
+        }
+        return await new Promise((resolve) => {
+          this.gltf.load(
+            url,
+            (gltf) => resolve(gltf.scene),
+            undefined,
+            (err) => {
+              console.warn(`[AssetLoader] Failed to load ${url}:`, err?.message || err);
+              resolve(null);
+            }
+          );
+        });
+      } catch (err) {
+        console.warn(`[AssetLoader] Failed to load ${url}:`, err?.message || err);
+        return null;
+      }
+    })();
+
+    if (keepInMemory) this.cache.set(id, run);
+    return run;
   }
 }
 
@@ -1303,9 +1336,10 @@ export class VehicleSystem {
     return { origin, dir };
   }
 
-  update(dt, time, isDriving, input, activeFire = null) {
+  update(dt, time, isDriving, input, activeFire = null, focusPos = null) {
     const e9 = this.engine9;
     e9.impactCooldown = Math.max(0, (e9.impactCooldown || 0) - dt);
+    const cullRef = focusPos || e9.pos;
 
     // 1. Update Engine 9 driving physics
     let throttle = 0;
@@ -1460,9 +1494,12 @@ export class VehicleSystem {
     const e9Vx = e9Fx * e9.speed;
     const e9Vz = e9Fz * e9.speed;
 
-    // 2A. Check Engine 9 <-> Staged Showcase Vehicles (solid collision + full crash physics!)
+    // 2A. Check Engine 9 <-> Staged Showcase Vehicles (solid collision + full crash physics + distance culling!)
     for (const slot of this.showcaseSlots.values()) {
       if (!slot.mounted || !slot.holder) continue;
+      const dCull = Math.hypot(slot.holder.position.x - cullRef.x, slot.holder.position.z - cullRef.z);
+      slot.holder.visible = dCull < 260;
+      if (!slot.holder.visible && !slot.crashed) continue;
       const spec = FLEET_SPECS[slot.id] || {};
       const dx = slot.holder.position.x - e9.pos.x;
       const dz = slot.holder.position.z - e9.pos.z;
@@ -1513,13 +1550,15 @@ export class VehicleSystem {
       }
     }
 
-    // 2B. Live Traffic Agents + Engine 9 <-> Traffic Crash Collisions!
+      // 2B. Live Traffic Agents + Engine 9 <-> Traffic Crash Collisions + Distance Culling!
     for (let i = 0; i < this.trafficAgents.length; i++) {
       const a = this.trafficAgents[i];
       if (!a.mounted) continue;
       if (a.hitCd > 0) a.hitCd -= dt;
       const spec = FLEET_SPECS[a.id] || {};
       const curPos = a.root.position;
+      const dCam = Math.hypot(curPos.x - cullRef.x, curPos.z - cullRef.z);
+      a.root.visible = dCam < 320;
 
       // Solid collision check between Engine 9 and traffic vehicle!
       const cdx = curPos.x - e9.pos.x;

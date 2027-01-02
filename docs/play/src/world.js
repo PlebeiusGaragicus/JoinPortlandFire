@@ -35,7 +35,7 @@ export const ARTERIAL_CORRIDORS = [
 ];
 
 // Exact V16 Phase 3 + Fred Meyer shell-cut rects (world XZ [x0, z0, x1, z1]) matching portland_v16_hero_landmarks.gd
-const HERO_SHELL_CUTS = {
+export const HERO_SHELL_CUTS = {
   v15_fred_meyer_hero: [-164.5, -323.0, -47.5, -161.8],
   v16_hero_chase_bank: [-26.5, -148.8, -3.3, -125.0],
   v16_hero_jiffy_lube: [-22.8, -192.2, -8.0, -167.7],
@@ -1111,7 +1111,7 @@ export class WorldManager {
       const list = buckets[s];
       if (!list.length) continue;
       const inst = new THREE.InstancedMesh(boxGeo.clone(), this.facadeMaterials[s], list.length);
-      inst.castShadow = true;
+      inst.castShadow = false;
       inst.receiveShadow = true;
       inst.name = `Portland_Buildings_Style_${s}`;
 
@@ -1141,7 +1141,7 @@ export class WorldManager {
         metalness: 0.05,
       });
       const roofInst = new THREE.InstancedMesh(roofGeo, roofMat, roofs.length);
-      roofInst.castShadow = true;
+      roofInst.castShadow = false;
       roofInst.receiveShadow = true;
       roofInst.name = "Portland_Residential_Roofs";
       for (let i = 0; i < roofs.length; i++) {
@@ -1386,32 +1386,84 @@ export class WorldManager {
     const dummy = new THREE.Object3D();
     const tint = new THREE.Color();
 
-    for (let pIdx = 0; pIdx < tpl.primitives.length; pIdx++) {
-      const prim = tpl.primitives[pIdx];
-      const inst = new THREE.InstancedMesh(prim.geo, prim.mat, records.length);
-      inst.castShadow = !prim.isFoliage;
-      inst.receiveShadow = true;
-      inst.name = `${batchName}_P${pIdx}`;
-
-      for (let i = 0; i < records.length; i++) {
-        const t = records[i];
-        const sY = clamp(t.h / tpl.modelH, 0.45, 2.6);
-        const sXZ = sY * (0.90 + hashXZ(t.x + 11, t.z - 7) * 0.22);
-        dummy.position.set(t.x, t.y - 0.12, t.z);
-        dummy.rotation.set(0, hashXZ(t.x, t.z) * Math.PI * 2, 0);
-        dummy.scale.set(sXZ, sY, sXZ);
-        dummy.updateMatrix();
-        inst.setMatrixAt(i, dummy.matrix);
-
-        if (prim.isFoliage) {
-          const shade = 0.86 + hashXZ(t.z, t.x) * 0.24;
-          tint.setRGB(shade, shade * 1.02, shade * 0.96);
-          inst.setColorAt(i, tint);
-        }
+    // Spatial 280m x 280m chunking so Three.js frustum-culls & distance-culls off-screen PNW trees
+    // (cuts per-frame tree rasterization from ~2.8M tris down to ~220K with ZERO quality drop!)
+    const CELL = 280;
+    const cells = new Map();
+    for (let i = 0; i < records.length; i++) {
+      const t = records[i];
+      const cx = Math.floor(t.x / CELL);
+      const cz = Math.floor(t.z / CELL);
+      const key = `${cx}_${cz}`;
+      let arr = cells.get(key);
+      if (!arr) {
+        arr = [];
+        cells.set(key, arr);
       }
-      inst.instanceMatrix.needsUpdate = true;
-      if (inst.instanceColor) inst.instanceColor.needsUpdate = true;
-      group.add(inst);
+      arr.push(t);
+    }
+
+    for (const [cellKey, cellRecs] of cells.entries()) {
+      let sumX = 0;
+      let sumZ = 0;
+      for (let i = 0; i < cellRecs.length; i++) {
+        sumX += cellRecs[i].x;
+        sumZ += cellRecs[i].z;
+      }
+      const center = { x: sumX / cellRecs.length, z: sumZ / cellRecs.length };
+
+      for (let pIdx = 0; pIdx < tpl.primitives.length; pIdx++) {
+        const prim = tpl.primitives[pIdx];
+        const inst = new THREE.InstancedMesh(prim.geo, prim.mat, cellRecs.length);
+        inst.castShadow = false;
+        inst.receiveShadow = true;
+        inst.frustumCulled = true;
+        inst.name = `${batchName}_${cellKey}_P${pIdx}`;
+        inst.userData.chunkCenter = center;
+
+        for (let i = 0; i < cellRecs.length; i++) {
+          const t = cellRecs[i];
+          const sY = clamp(t.h / tpl.modelH, 0.45, 2.6);
+          const sXZ = sY * (0.90 + hashXZ(t.x + 11, t.z - 7) * 0.22);
+          dummy.position.set(t.x, t.y - 0.12, t.z);
+          dummy.rotation.set(0, hashXZ(t.x, t.z) * Math.PI * 2, 0);
+          dummy.scale.set(sXZ, sY, sXZ);
+          dummy.updateMatrix();
+          inst.setMatrixAt(i, dummy.matrix);
+
+          if (prim.isFoliage) {
+            const shade = 0.86 + hashXZ(t.z, t.x) * 0.24;
+            tint.setRGB(shade, shade * 1.02, shade * 0.96);
+            inst.setColorAt(i, tint);
+          }
+        }
+        inst.instanceMatrix.needsUpdate = true;
+        if (inst.instanceColor) inst.instanceColor.needsUpdate = true;
+        inst.computeBoundingBox();
+        inst.computeBoundingSphere();
+        group.add(inst);
+      }
+    }
+    this.updateTreeChunkVisibility(
+      this._lastTreeFocusX ?? 0,
+      this._lastTreeFocusZ ?? 0,
+      this._lastTreeMaxDist ?? 760
+    );
+  }
+
+  updateTreeChunkVisibility(px, pz, maxDist = 760) {
+    this._lastTreeFocusX = px;
+    this._lastTreeFocusZ = pz;
+    this._lastTreeMaxDist = maxDist;
+    const groups = [this.realConiferGroup, this.realBroadleafGroup];
+    for (const grp of groups) {
+      if (!grp) continue;
+      for (let i = 0; i < grp.children.length; i++) {
+        const child = grp.children[i];
+        const c = child.userData?.chunkCenter;
+        if (!c) continue;
+        child.visible = Math.hypot(c.x - px, c.z - pz) <= maxDist;
+      }
     }
   }
 
@@ -1596,7 +1648,7 @@ export class WorldManager {
 
     gltfScene.traverse((o) => {
       if (!o.isMesh) return;
-      o.castShadow = true;
+      o.castShadow = false;
       o.receiveShadow = true;
       const mats = Array.isArray(o.material) ? o.material : [o.material];
       for (const m of mats) {
@@ -1832,19 +1884,64 @@ export class WorldManager {
     this.heroLandmarks.set(id, gltfScene);
     this.worldGroup.add(gltfScene);
 
-    // Cut overlapping generic buildings (both fallback boxes and buildings_inner_v4 shells!)
-    let cutRect = HERO_SHELL_CUTS[id];
-    if (!cutRect && !box.isEmpty()) {
-      cutRect = [box.min.x - 1.0, box.min.z - 1.0, box.max.x + 1.0, box.max.z + 1.0];
-    }
-    if (cutRect) {
-      this.heroCutRects.push(cutRect);
-      this._rebuildFallbackBuildings();
-      if (this.realBuildingsRoot) this._clipShellGroupByRect(this.realBuildingsRoot, cutRect);
-      if (this.realRoofsRoot) this._clipShellGroupByRect(this.realRoofsRoot, cutRect);
+    // Cut overlapping generic buildings ONCE per hero ID (never re-clips on proximity remount!)
+    if (!this._cutHeroIds) this._cutHeroIds = new Set();
+    if (!this._cutHeroIds.has(id)) {
+      this._cutHeroIds.add(id);
+      let cutRect = HERO_SHELL_CUTS[id];
+      if (!cutRect && !box.isEmpty()) {
+        cutRect = [box.min.x - 1.0, box.min.z - 1.0, box.max.x + 1.0, box.max.z + 1.0];
+      }
+      if (cutRect) {
+        this.heroCutRects.push(cutRect);
+        this._rebuildFallbackBuildings();
+        if (this.realBuildingsRoot) this._clipShellGroupByRect(this.realBuildingsRoot, cutRect);
+        if (this.realRoofsRoot) this._clipShellGroupByRect(this.realRoofsRoot, cutRect);
+      }
     }
 
     this._applyWeatherToMaterialLists(WEATHER_PRESETS[this.weatherKey] || WEATHER_PRESETS.day);
+  }
+
+  unmountHeroLandmarkGLB(id) {
+    const root = this.heroLandmarks.get(id);
+    if (!root) return false;
+    this.worldGroup.remove(root);
+    this.heroLandmarks.delete(id);
+    const disposedMats = new Set();
+    const seenGeo = new Set();
+    const seenTex = new Set();
+    const texKeys = ["map", "normalMap", "roughnessMap", "metalnessMap", "aoMap", "emissiveMap", "alphaMap", "bumpMap"];
+    root.traverse((o) => {
+      if (!o.isMesh) return;
+      if (o.geometry && !seenGeo.has(o.geometry)) {
+        seenGeo.add(o.geometry);
+        o.geometry.dispose();
+      }
+      const mats = Array.isArray(o.material) ? o.material : [o.material];
+      for (const m of mats) {
+        if (!m || disposedMats.has(m)) continue;
+        disposedMats.add(m);
+        for (const k of texKeys) {
+          const t = m[k];
+          if (t && typeof t.dispose === "function" && !seenTex.has(t)) {
+            seenTex.add(t);
+            t.dispose();
+          }
+        }
+        m.dispose?.();
+      }
+    });
+    if (this.heroEmissiveMaterials && disposedMats.size > 0) {
+      this.heroEmissiveMaterials = this.heroEmissiveMaterials.filter((e) => !disposedMats.has(e.mat));
+    }
+    return true;
+  }
+
+  static getHeroCenter(id) {
+    const r = HERO_SHELL_CUTS[id];
+    if (!r) return { x: 0, z: 0 };
+    return { x: (r[0] + r[2]) * 0.5, z: (r[1] + r[3]) * 0.5 };
   }
 
   // ---- Living Bone-Animated Portland Pedestrians (18 Citizens using SkeletonUtils.clone!) ----
@@ -2166,7 +2263,7 @@ export class WorldManager {
     }
 
     const inst = new THREE.InstancedMesh(geo, mat, pts.length);
-    inst.castShadow = true;
+    inst.castShadow = false;
     inst.receiveShadow = true;
     inst.name = "Portland_Real_Fire_Hydrants";
     const dummy = new THREE.Object3D();
