@@ -21,6 +21,7 @@ const TOOL_ID := "holmatro"
 const TOOL_NAME := "HOLMATRO JAWS OF LIFE"
 const SPREADER_GLB := "res://assets_v4/v12_holmatro_spreader.glb"
 const STRETCHER_GLB := "res://assets_v4/v12_stryker_stretcher.glb"
+const LIFEPAK_GLB := "res://assets_v4/v15_lifepak35_monitor.glb"
 const PED_GLB := "res://assets_v4/anim_pedestrian_casual.glb"
 
 const TOOL_REACH := 4.2
@@ -31,6 +32,8 @@ const SEAT_TIME := 0.55                # the door is off, the patient is still i
 const RELEASE_TIME := 1.5
 const LOAD_TIME := 1.6
 const MATTRESS_Y := 0.80               # matches build_v12_extrication_and_ems.py
+const LIFEPAK_GROUND_OFF := 0.92       # distance from patient to the ground LIFEPAK 35
+const LIFEPAK_MOUNT := Vector3(0.0, 0.888, 1.052)   # head-end monitor bracket on the Stryker, in its local space
 const ADOPT_RANGE := 16.0
 const DOOR_RANGE := 14.0
 const AUDIO_GAP := 0.45                # seconds between pump sound calls
@@ -52,6 +55,8 @@ var address: String = ""
 var _stretcher: Node3D
 var _solid: StaticBody3D
 var _figure: MeshInstance3D            # our own patient
+var _lifepak_ground: Node3D            # LIFEPAK 35 staged on the ground beside the patient
+var _lifepak_cot: Node3D               # second LIFEPAK 35 mounted on the Stryker head bracket for transport
 var _bodies: Dictionary = {}           # pose -> ArrayMesh
 var _patient: Node3D                   # _figure, or the dispatch system's patient
 var _adopted: bool = false
@@ -98,6 +103,7 @@ func setup(wd: WorldData, crash: VehicleCrashPhysics, audio: Node) -> void:
 		for pose: String in ["seated", "supine", "packaged"]:
 			_bodies[pose] = _bake_person(pose)
 		_build_sparks()
+		_build_lifepaks()
 
 
 # =============================================================================
@@ -246,6 +252,7 @@ func stage_ems_stretcher(scene_pos: Vector3, p_call_type: String, p_address: Str
 		_show_figure("supine", Transform3D(Basis.IDENTITY, _on_ground(scene_pos)))
 		_adopt_in = 0.4                 # the dispatch patient may still be on its way into the tree
 	_park_stretcher_beside_patient()
+	_stage_lifepaks()
 	return _stretcher
 
 
@@ -285,6 +292,10 @@ func _reset_scene() -> void:
 		_stretcher.visible = false
 		_solid.collision_layer = 0
 		_figure.visible = false
+	if _lifepak_ground != null:
+		_lifepak_ground.visible = false
+	if _lifepak_cot != null:
+		_lifepak_cot.visible = false
 
 
 func _stage_at_door(door: Dictionary, kind: String, addr: String) -> void:
@@ -300,6 +311,7 @@ func _stage_at_door(door: Dictionary, kind: String, addr: String) -> void:
 	# Behind the opening and a lane's width out, clear of where the door lands. Head end toward the front of the car.
 	var at := _door_ground() + n * 2.45 + aft * 1.55
 	_place_stretcher(Transform3D(_lying_basis(-aft), at))
+	_stage_lifepaks()
 
 
 func _door_ground() -> Vector3:
@@ -736,6 +748,97 @@ static func _merge_person(n: Node, xf: Transform3D, tints: Dictionary, out: Bloc
 			out.add(one, here, col)
 	for c in n.get_children():
 		_merge_person(c, here, tints, out)
+
+
+# --- LIFEPAK 35 monitor ---------------------------------------------------------------------------------------
+
+func _build_lifepaks() -> void:
+	_lifepak_ground = _make_lifepak_node("LIFEPAK35_Ground")
+	add_child(_lifepak_ground)
+	_lifepak_cot = _make_lifepak_node("LIFEPAK35_Cot")
+	# The cot monitor rides with the stretcher once the patient is loaded.
+	_stretcher.add_child(_lifepak_cot)
+	_lifepak_cot.transform = Transform3D(Basis.IDENTITY, LIFEPAK_MOUNT)
+
+
+func _make_lifepak_node(node_name: String) -> Node3D:
+	var root := Node3D.new()
+	root.name = node_name
+	var model := _instance(LIFEPAK_GLB)
+	root.add_child(model if model != null else _plain_lifepak())
+	_no_shadows(root)
+	for n in root.find_children("*", "GeometryInstance3D", true, false):
+		(n as GeometryInstance3D).visibility_range_end = DRAW_DIST
+	root.visible = false
+	return root
+
+
+func _stage_lifepaks() -> void:
+	if _lifepak_ground == null or _lifepak_cot == null or _stretcher == null or not _stretcher.visible:
+		return
+	_place_lifepak_ground()
+	_lifepak_cot.visible = true
+
+
+func _place_lifepak_ground() -> void:
+	# Opposite the stretcher from the patient, angled to face the responders working on the patient.
+	var anchor_pos: Vector3
+	var anchor_basis: Basis
+	if is_instance_valid(_patient) and _patient.is_inside_tree():
+		anchor_pos = _patient.global_position
+		anchor_basis = _patient.global_transform.basis
+	else:
+		anchor_pos = _stretcher.global_position
+		anchor_basis = _stretcher.global_transform.basis
+	var side := anchor_basis.x.normalized()
+	var stretcher_off := _stretcher.global_position - anchor_pos
+	var toward_stretcher := side.dot(Vector3(stretcher_off.x, 0.0, stretcher_off.z))
+	var away_sign := -1.0 if toward_stretcher >= 0.0 else 1.0
+	var dir := side * away_sign
+	var pos := anchor_pos + dir * LIFEPAK_GROUND_OFF
+	if world_data != null:
+		pos.y = world_data.sample_height(pos.x, pos.z) + 0.02
+	# Face the monitor screen back toward the patient: monitor's -Z faces operator, so point +Z away from patient.
+	var look_from_monitor := (anchor_pos - pos)
+	look_from_monitor.y = 0.0
+	var fwd := look_from_monitor.normalized() if look_from_monitor.length() > 0.001 else -dir
+	var up := Vector3.UP
+	var right := up.cross(fwd).normalized()
+	var b := Basis(right, up, -fwd)
+	_lifepak_ground.global_transform = Transform3D(b, pos)
+	_lifepak_ground.visible = true
+
+
+static func _plain_lifepak() -> Node3D:
+	var root := Node3D.new()
+	var charcoal := Color(0.10, 0.11, 0.12)
+	var amber := Color(0.98, 0.72, 0.10)
+	var red := Color(0.90, 0.10, 0.08)
+	var screen := Color(0.10, 0.80, 0.34)
+	var slate := Color(0.14, 0.16, 0.20)
+	var b := Blocks.new()
+	b.box(Vector3(0.0, 0.135, 0.0), Vector3(0.340, 0.230, 0.180), charcoal)
+	b.box(Vector3(0.0, 0.252, 0.0), Vector3(0.200, 0.020, 0.036), charcoal)          # carry handle bar
+	b.box(Vector3(0.0, 0.244, 0.060), Vector3(0.300, 0.010, 0.006), amber)           # Stryker accent
+	b.box(Vector3(-0.036, 0.135, -0.093), Vector3(0.220, 0.165, 0.004), screen)      # glowing screen
+	for k in 3:
+		b.box(Vector3(0.118, 0.195 - 0.050 * k, -0.093), Vector3(0.040, 0.034, 0.004), red)
+	# Side pockets
+	for s: float in [-1.0, 1.0]:
+		b.box(Vector3(s * 0.206, 0.110, 0.0), Vector3(0.072, 0.150, 0.195), slate)
+	# Rear bag
+	b.box(Vector3(0.0, 0.110, 0.125), Vector3(0.260, 0.160, 0.070), slate)
+	root.add_child(b.node("LIFEPAK35"))
+	return root
+
+
+func _exit_tree() -> void:
+	if _lifepak_ground != null and is_instance_valid(_lifepak_ground):
+		_lifepak_ground.queue_free()
+		_lifepak_ground = null
+	if _lifepak_cot != null and is_instance_valid(_lifepak_cot):
+		_lifepak_cot.queue_free()
+		_lifepak_cot = null
 
 
 static func _plain_person() -> Node3D:

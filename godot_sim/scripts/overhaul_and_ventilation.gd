@@ -1,8 +1,10 @@
 class_name OverhaulAndVentilationController
 extends Node3D
 ## V13-B2 PPV BLOWER & POST-KNOCKDOWN OVERHAUL
-##   - One 18" positive-pressure fan. Set it up facing the fire building within 14 m and it clears the smoke and cools the
-##     rooms in about 15 seconds. Out of range, or aimed past the building, it only idles.
+##   - One 18" positive-pressure fan. Set it up facing the fire building within 14 m. Out of range, or aimed past the
+##     building, it only idles.
+##   - V15S: its air goes into the fire engine's gas model. It clears smoke only through real openings, and on a fire that
+##     has not been knocked down it feeds the flames as well. "Smoke cleared" is measured, not timed.
 ##   - At 82 % knockdown 2-3 hot spots stay hidden in the walls and ceiling of the burned rooms. Two blows with a hook or axe, or
 ##     a second or two of water, put one out. Opening the wall or ceiling first makes both work about twice as fast or better.
 ##     The last one soaks the compartment, so what is left of the fire cannot grow back.
@@ -26,7 +28,11 @@ const SOLID_MASK: int = 2 | 4 | 16
 const DEPLOY_DIST_M: float = 1.6
 const PICKUP_RANGE_M: float = 2.2
 const PPV_RANGE_M: float = 14.0
-const PURGE_SEC: float = 15.0
+const PURGE_SEC: float = 15.0                    # only for a fire engine without set_ppv_airflow()
+const PPV_FLOW_M3S: float = 6.5                  # 18" blower at full speed, about 13,800 CFM
+const PPV_PRESSURE_PA: float = 35.0
+const WORKING_FIRE_KW: float = 250.0
+const CLEAR_SMOKE: float = 0.02                  # smoke level (density x depth) that counts as cleared
 const FAN_RPM: float = 1800.0
 const IDLE_RPM: float = 700.0
 const SPOOL_SEC: float = 1.8
@@ -323,6 +329,7 @@ func _drop_overhaul() -> void:
 func _stow_fan() -> void:
 	_fan_out = false
 	_fan_working = false
+	_send_airflow()
 	_rpm = 0.0
 	_air_level = 0.0
 	_purge = 0.0
@@ -381,7 +388,29 @@ func _blows_at_building(info: Dictionary, p: Vector3, dir: Vector3) -> bool:
 	return false
 
 
-## The engine has no ventilation call, so this works on its smoke level and on the public `cells`. Smoke only ever goes down.
+func _has_gas_model() -> bool:
+	return fire_engine != null and is_instance_valid(fire_engine) and fire_engine.has_method("set_ppv_airflow")
+
+
+## What the fan is pushing into the building right now; zero unless it is running, in range and aimed at it.
+func _send_airflow() -> void:
+	if _has_gas_model():
+		var flow := PPV_FLOW_M3S * clampf(_rpm / FAN_RPM, 0.0, 1.0) if _fan_out and _fan_working else 0.0
+		fire_engine.call("set_ppv_airflow", flow, PPV_PRESSURE_PA)
+
+
+## Smoke left in the rooms, 0..1.
+func _smoke_level() -> float:
+	var v: Dictionary = fire_engine.call("get_vvdc_state") if fire_engine.has_method("get_vvdc_state") else {}
+	return clampf(float(v.get("density", 0.0)) * float(v.get("smoke_fill", 1.0)), 0.0, 1.0)
+
+
+## A working fire makes smoke as fast as the fan moves it, so nothing is "cleared" until it is knocked down.
+func _still_burning() -> bool:
+	return float(_status().get("hrr_kw", 0.0)) > WORKING_FIRE_KW
+
+
+## For a fire engine without a gas model: this works on its smoke level and on the public `cells`. Smoke only ever goes down.
 func _ventilate(smoke_cap: float, dt: float) -> void:
 	if "_smoke_fill" in fire_engine:
 		fire_engine.set("_smoke_fill", minf(float(fire_engine.get("_smoke_fill")), smoke_cap))
@@ -547,6 +576,7 @@ func _step_fan(dt: float) -> void:
 	_airflow.visible = _air_level > 0.01
 	_air_mat.set_shader_parameter("strength", _air_level)
 	_fan_audio()
+	_send_airflow()
 	if not _fan_working:
 		return
 
@@ -556,8 +586,17 @@ func _step_fan(dt: float) -> void:
 		_purge = 0.0
 		_smoke_cleared = false
 		_purge_from = clampf(float(fire_engine.get("_smoke_fill")), 0.0, 1.0) if "_smoke_fill" in fire_engine else 1.0
-	_purge = minf(_purge + dt / PURGE_SEC, 1.0)
-	_ventilate(_purge_from * (1.0 - _purge), dt)
+		if _has_gas_model():
+			_purge_from = _smoke_level()
+	if _has_gas_model():
+		var left := _smoke_level()
+		_purge_from = maxf(_purge_from, left)
+		# A fire that has only just started has made no smoke to clear yet
+		if _purge_from > CLEAR_SMOKE and not _still_burning():
+			_purge = clampf((_purge_from - left) / (_purge_from - CLEAR_SMOKE), 0.0, 1.0)
+	else:
+		_purge = minf(_purge + dt / PURGE_SEC, 1.0)
+		_ventilate(_purge_from * (1.0 - _purge), dt)
 	if _purge >= 1.0 and not _smoke_cleared:
 		_smoke_cleared = true
 		smoke_cleared_by_ppv.emit(address)

@@ -71,6 +71,27 @@ var mt_tabor: MtTaborHeroPark
 var street_camps: PortlandStreetCamps
 var post_fx: CinematicPostFX
 var night_atmosphere: NightCityAtmosphere
+var parking_lots: Node3D             # V15-C1 PortlandParkingLots (333 OSM parking lots, 8k stalls, poles, cars)
+var hero_landmarks: Node3D           # V15-C2 PortlandHeroLandmarks (Hawthorne Fred Meyer + parking lot + roof deck)
+var monuments_v15: Node3D            # V15-C3 PortlandMonumentsV15 (Coe Circle Joan of Arc + Laurelhurst Gates)
+var chavez_shops: Node3D             # V15-C5 ChavezRealBusinessesAndInteriors (42 SE Chavez storefronts)
+var micro_land: Node3D               # V15-C5 PortlandMicroLandscaping (478 lots: bark-dust, walks, PGE drops)
+var utility_grid: Node3D             # V15G-UTILITY PortlandUtilityGridAndDownedLines (PGE transformers, 3-tier wires, downed lines)
+var civic_fleet: Node3D              # V15L-CIVIC PortlandCivicAndAgencyFleet (PPB/SERT/MCSO/Fed/PGE/PBOT/TriMet/Garbage patrols & staging)
+var bins_ctrl: Node3D                # V15G-BINS PortlandBinsAndDumpsters (green/blue/curby bins, business dumpsters, melting)
+var exposure_engine: Node3D          # V15G-RADIANT RadiantHeatExposureEngine (siding melt, shrub/tree/exposure spread)
+var yard_physics: Node3D             # V15I-YARD YardAndPropPhysicsStreamer (solid low walls, knockable BBQs/plants, brush drag)
+var interior_furniture_physics: Node3D # V15I-INT InteriorFurniturePhysics (solid Jolt beds/couches/tables + smashable TVs/lamps!)
+var street_microdetail: Node3D       # V15H-PNW-ROAD PNWStreetMicrodetail (PBOT bike boxes, tar cracks, grates, leaves, moss)
+var facade_parallax: Node            # V15H-PARALLAX FacadeParallaxEnhancer (3D interior room parallax on 927+ AI facades)
+var hydraulics_engine: Node3D        # V15H-HYDRAULICS HydraulicsAndFoamEngine (IFSTA FL, elevation head, Class-A foam)
+var ai_ic_client: Node               # V15H-AI-IC AICommandRadioClient (local Whisper/LLM/TTS Battalion Chief radio)
+var reading_smoke_hud: CanvasLayer   # V15S-CHIEF-HUD ReadingSmokeSizeUpHUD ([F4] Battalion Chief VVDC)
+var scba_mask_overlay: CanvasLayer   # V15F-SCBA-MASK SCBAMaskOverlay (Layer 12 1P facepiece, steam/zero-vis, MSA G1 LEDs)
+var tactile_wall: CanvasLayer        # V15F-WALLHUG TactileWallContact (Layer 13 zero-vis wall/hose feel)
+var roof_sounding: Node3D            # V15F-ROOF-SOUNDING RoofSoundingAndCollapse (deck sounding & fall-through)
+var mayday_voice: CanvasLayer        # V15F-MAYDAY-MIC MaydayVoiceSystem (Layer 22 live mic [M] Mayday + LUNAR)
+var controls_help: CanvasLayer       # V15I-CONTROLS ControlsHelpOverlay (Layer 26 studio [?] shortcuts modal)
 var aerial_lod: Node
 var gaussian_splats: GaussianSplatLoader
 var dispatch_mgr: DispatchManager
@@ -102,6 +123,8 @@ var _hud_tick: float = 0.0
 var _capture_mode: bool = false
 var _boot_done: bool = false
 var _outer_done: bool = false
+var safety: Node
+var _red_ahead: bool = false
 signal boot_progress(pct: float, stage_text: String)   # boot_splash.gd listens
 var _stream_outer: bool = false                        # distant districts arrive after the start, in the background
 var perf_tier: Node
@@ -160,7 +183,7 @@ func _ready() -> void:
 	live_weather.clock_tick.connect(weather_ctrl.apply_live_clock)
 	add_child(live_weather)
 
-	audio_mgr = SimAudioManager.new()
+	audio_mgr = preload("res://scripts/sim_audio_manager.gd").new()
 	add_child(audio_mgr)
 
 	boec_radio = BOECRadioAudio.new()
@@ -308,6 +331,23 @@ func _ready() -> void:
 	fire_engine = FirePropagationEngine.new()
 	add_child(fire_engine)
 	fire_engine.setup(world_data, weather_ctrl, destructible_mgr, v5_inst)
+	if fire_engine.has_signal("thermal_window_failed"):
+		fire_engine.connect("thermal_window_failed", func(p: Vector3):
+			if audio_mgr and audio_mgr.has_method("trigger_thermal_glass_pop") and player:
+				audio_mgr.call("trigger_thermal_glass_pop", player.global_position.distance_to(p))
+		)
+	if fire_engine.has_signal("backdraft_inrush_started"):
+		fire_engine.connect("backdraft_inrush_started", func(p: Vector3, s: float):
+			if audio_mgr and audio_mgr.has_method("trigger_backdraft_inrush") and player:
+				audio_mgr.call("trigger_backdraft_inrush", player.global_position.distance_to(p), s)
+		)
+	if fire_engine.has_signal("backdraft_detonated"):
+		fire_engine.connect("backdraft_detonated", func(p: Vector3, _pa: float):
+			if audio_mgr and audio_mgr.has_method("trigger_backdraft_explosion") and player:
+				audio_mgr.call("trigger_backdraft_explosion", player.global_position.distance_to(p))
+			if interior_furniture_physics and interior_furniture_physics.has_method("apply_blast_or_collapse"):
+				interior_furniture_physics.call("apply_blast_or_collapse", p, 6.0)
+		)
 	fire_engine.attic_extension.connect(func(_p: Vector3):
 		_show_toast("WARNING: FIRE EXTENDING INTO ATTIC — GRAB NY HOOK / PIKE POLE & PULL CEILING!")
 	)
@@ -329,11 +369,43 @@ func _ready() -> void:
 			_finish_fire_call()
 	)
 
-	# 10B7. V11-E1 5-Stage Animated Turnout Gear Donning, Crossbody Radio Sling, 5-Step 3M Scott SCBA On-Air & Yellow/Red/White Helmets!
+	# 10B7. V11-E1 / V15F 5-Stage Animated Turnout Gear Donning, Breath-by-Breath 3M Scott SCBA & NFPA 1982 PASS!
 	turnout_ctrl = preload("res://scripts/turnout_donning_controller.gd").new()
 	add_child(turnout_ctrl)
 	turnout_ctrl.setup(player, world_data, audio_mgr)
 	turnout_ctrl.donning_stage_changed.connect(func(msg: String): _show_toast(msg, 2.2))
+	turnout_ctrl.on_air_state_changed.connect(func(on_air: bool):
+		if player and player.has_method("force_first_person_mask"):
+			player.call("force_first_person_mask", on_air)
+		if scba_mask_overlay and scba_mask_overlay.has_method("set_mask_active"):
+			scba_mask_overlay.call("set_mask_active", on_air)
+	)
+	if turnout_ctrl.has_signal("pass_full_alarm_triggered"):
+		turnout_ctrl.connect("pass_full_alarm_triggered", func(pos: Vector3):
+			_show_toast("PASS FULL ALARM ACTIVATED! RIT DEPLOYED — PRESS [M] TO CALL MAYDAY!", 6.0)
+			if pfr_crewmates and pfr_crewmates.has_method("deploy_rit_rescue"):
+				pfr_crewmates.call("deploy_rit_rescue", pos, {"trigger": "pass_full_alarm"})
+			if c4_fleet and c4_fleet.has_method("set_mayday_command_mode"):
+				c4_fleet.call("set_mayday_command_mode", true, _last_call_scene_pos if _last_call_scene_pos != Vector3.ZERO else pos)
+		)
+
+	# 10B7B. V15F Long-Tool Roof Sounding & Structural Roof/Floor Collapse Fall-Through
+	roof_sounding = preload("res://scripts/roof_sounding_and_collapse.gd").new()
+	add_child(roof_sounding)
+	roof_sounding.setup(world_data, fire_engine, player)
+	if roof_sounding.has_signal("roof_sounded"):
+		roof_sounding.connect("roof_sounded", func(_p: Vector3, _integ: float, verdict: String, status_text: String):
+			if verdict != "solid":
+				_show_toast(status_text, 2.4)
+		)
+	if roof_sounding.has_signal("firefighter_fell_through"):
+		roof_sounding.connect("firefighter_fell_through", func(pos: Vector3, surface_type: String, _bid: String, drop_m: float):
+			_show_toast("STRUCTURAL %s COLLAPSE (%.1f m DROP)! PRESS [M] TO CALL MAYDAY!" % [surface_type.to_upper(), drop_m], 6.5)
+			if turnout_ctrl and turnout_ctrl.get("pass_audio") != null and turnout_ctrl.pass_audio.has_method("play_mayday_emergency_tone"):
+				turnout_ctrl.pass_audio.play_mayday_emergency_tone()
+			if hud and hud.has_method("show_radio_subtitle"):
+				hud.show_radio_subtitle("CHIEF C4", "FIREFIGHTER THROUGH THE %s — CALL YOUR MAYDAY [M]! RIT STANDING BY!" % surface_type.to_upper(), 6.0)
+		)
 
 	await _boot_stage(33, "Parking Battalion Chief C4...")
 	# 10B8. V11-E1 Station 9 Battalion Chief C4 Command Pickup w/ Slide-Out Extendobed Tray + Multi-Agency AMR/PPB/C4 Fleet Spawner!
@@ -382,6 +454,11 @@ func _ready() -> void:
 		detailed_interiors.setup(world_data, weather_ctrl, v5_inst)
 		detailed_interiors.cut_stairwell_openings(world_root)
 
+		# 10G2. V15I Solid Jolt Interior Furniture Colliders (Beds/Couches/Tables/Counters) & Smashable TVs/Lamps/Chairs!
+		interior_furniture_physics = preload("res://scripts/interior_furniture_physics.gd").new()
+		add_child(interior_furniture_physics)
+		interior_furniture_physics.setup(detailed_interiors, audio_mgr)
+
 	await _boot_stage(59, "Switching On Hawthorne & Belmont Neon...")
 	# 10H. V8/V9 Belmont Nightlife + Bagdad Theater Marquee (216 Chase Bulbs, 56 Belmont Storefronts, Edison Patios, Painted Cabinets & Station 9 Beacons!)
 	nightlife_corridor = HawthorneBelmontNightlife.new()
@@ -409,6 +486,63 @@ func _ready() -> void:
 		add_child(bd_interiors)
 		bd_interiors.setup(world_data, weather_ctrl, v5_inst)
 		bd_interiors.open_shells(world_root, collision_streamer)
+
+		# 10H5. V15-C5 SE Cesar Chavez Blvd Real Named Storefronts (42 shops) & Neighborhood Micro-Landscaping (478 lots + PGE drops!)
+		chavez_shops = preload("res://scripts/chavez_real_businesses_and_interiors.gd").new()
+		add_child(chavez_shops)
+		chavez_shops.setup(world_data, weather_ctrl, v5_inst)
+
+		micro_land = preload("res://scripts/portland_micro_landscaping.gd").new()
+		add_child(micro_land)
+		micro_land.setup(world_data, weather_ctrl, v5_inst)
+
+		# 10H5A. V15H PNW Street Surface Storytelling (PBOT green bike boxes, tar cracks, storm grates, fallen maple leaves & moss!)
+		street_microdetail = preload("res://scripts/pnw_street_microdetail.gd").new()
+		add_child(street_microdetail)
+		street_microdetail.setup(world_data, weather_ctrl, v5_inst)
+
+		# 10H5B. V15G Portland Curbside Bins (783 Green/Blue/Yellow Curby Clusters) & 230 Business Dumpsters + Melting Physics!
+		bins_ctrl = preload("res://scripts/portland_bins_and_dumpsters.gd").new()
+		add_child(bins_ctrl)
+		bins_ctrl.setup(world_data, weather_ctrl, v5_inst)
+
+		# 10H5C. V15I Solid Low Brick Walls, Knockable BBQs/Potted Plants/Patio Chairs & Knee-High Shrubbery Physics!
+		yard_physics = preload("res://scripts/yard_and_prop_physics_streamer.gd").new()
+		yard_physics.name = "Jolt_YardAndPropPhysics"
+		add_child(yard_physics)
+		yard_physics.setup(world_data, [living_props, micro_land, street_life], multimesh_world, audio_mgr)
+
+		# 10H6. V15G PGE Pole-Mounted Transformers, 3-Tier Overhead Utility Lines & Live Downed Powerlines!
+		utility_grid = preload("res://scripts/portland_utility_grid_and_downed_lines.gd").new()
+		add_child(utility_grid)
+		utility_grid.setup(world_data, weather_ctrl, v5_inst)
+		if utility_grid.has_signal("downed_line_created"):
+			utility_grid.connect("downed_line_created", func(_lid: int, pos: Vector3, cause: String, energized: bool):
+				_show_toast("LIVE DOWNED POWERLINE (%s)! KEEP 10M BACK — REQUEST PGE SHUTOFF!" % cause.to_upper() if energized else "POWERLINE DOWN (DE-ENERGIZED)", 5.5)
+				if hud and hud.has_method("show_radio_subtitle"):
+					hud.show_radio_subtitle("BOEC DISPATCH", "ADVISORY: DOWNED POWERLINE REPORTED — ESTABLISH 35-FT EXCLUSION ZONE, PGE EN ROUTE!", 5.5)
+				if energized and civic_fleet and civic_fleet.has_method("dispatch_pge_bucket_truck"):
+					civic_fleet.call("dispatch_pge_bucket_truck", pos, _last_call_road_dir, _capture_mode)
+			)
+		if utility_grid.has_signal("live_wire_shock_warning"):
+			utility_grid.connect("live_wire_shock_warning", func(_p: Vector3, sev: String):
+				_show_toast("DANGER: ENERGIZED WIRE HAZARD (%s) — STEP BACK!" % sev.to_upper(), 3.2)
+			)
+		if utility_grid.has_signal("line_deenergized"):
+			utility_grid.connect("line_deenergized", func(_lid: int, _p: Vector3):
+				_show_toast("PGE CONFIRMS FEEDER DE-ENERGIZED — LINE SAFE!", 4.0)
+			)
+
+		# 10H7. V15L Official Portland Public Safety & Municipal Fleet (PPB, SERT, MCSO, Federal, PGE, PBOT, TriMet Sup, Garbage!)
+		civic_fleet = preload("res://scripts/portland_civic_and_agency_fleet.gd").new()
+		add_child(civic_fleet)
+		civic_fleet.setup(world_data, weather_ctrl, utility_grid)
+		if civic_fleet.has_signal("pge_crew_arrived"):
+			civic_fleet.connect("pge_crew_arrived", func(_p: Vector3):
+				_show_toast("PGE BUCKET TRUCK ON SCENE — BOOM ELEVATED, DE-ENERGIZING FEEDER!", 4.5)
+				if hud and hud.has_method("show_radio_subtitle"):
+					hud.show_radio_subtitle("PGE UTILITY CREW", "Bucket truck staged clear of downed line; opening cutout now.", 4.5)
+			)
 
 	# 10I. V8 Hollywood Laurelhurst Park (9,710 m² Rippling Firwood Lake Pond, Arch Footbridge, Ferns, Rhodies, Willows & Ducks!)
 	if _is_web:
@@ -476,6 +610,26 @@ func _ready() -> void:
 	if crash_physics.has_signal("building_impact_occurred"):
 		crash_physics.building_impact_occurred.connect(func(info: Dictionary):
 			_show_toast("VEHICLE INTO BUILDING — %s" % str(info.get("address", "FMA 09")), 5.0)
+			if safety:
+				var by_e9 := bool(info.get("engine9", false))
+				safety.report_building_crash(info["pos"], float(info.get("speed_mps", 10.0)), by_e9)
+				safety.rupture_gas_meter_near(info["pos"], float(info.get("speed_mps", 10.0)), by_e9)
+		)
+	if crash_physics.has_signal("vehicle_fire_ignited"):
+		crash_physics.vehicle_fire_ignited.connect(func(p: Vector3, desc: String):
+			_show_toast("VEHICLE FIRE — %s" % desc, 5.0)
+			if safety: safety.check_ignition_sources(p, 8.0)
+		)
+	if crash_physics.has_signal("vehicle_fire_extinguished"):
+		crash_physics.vehicle_fire_extinguished.connect(func(_p: Vector3):
+			_show_toast("VEHICLE FIRE KNOCKED DOWN", 3.5)
+			if debrief and debrief.has_method("record_action"):
+				debrief.record_action("water_on_fire")
+		)
+	if crash_physics.has_signal("vehicle_collision_reported"):
+		crash_physics.vehicle_collision_reported.connect(func(p: Vector3, speed_mps: float, _stage: int, is_e9: bool):
+			if is_e9 and engine9.is_driven and absf(engine9.speed_mps) > 2.5 and _red_ahead and safety:
+				safety.report_red_light_violation(world_data.find_nearest_street(p.x, p.z), speed_mps, true)
 		)
 
 	# 11A1. V12-B2 Holmatro "Jaws of Life" Hydraulic Extrication & Stryker Power-PRO XT EMS Stretcher!
@@ -521,6 +675,38 @@ func _ready() -> void:
 					debrief.record_action("water_on_fire")
 					debrief.complete_incident("VEHICLE FIRE EXTINGUISHED")
 		)
+		if world_fx.has_signal("tree_felled"):
+			world_fx.tree_felled.connect(func(p: Vector3, blocked: bool):
+				_show_toast("TREE DOWN — ROAD BLOCKED! BUCK IT WITH THE SAW OR AXE" if blocked else "TREE DOWN", 4.0)
+				if utility_grid and utility_grid.has_method("on_tree_fell"):
+					utility_grid.call("on_tree_fell", p)
+				if living_npcs and world_fx.has_method("get_last_fallen_tree_segment") and living_npcs.has_method("check_falling_tree_segment"):
+					var seg: Dictionary = world_fx.get_last_fallen_tree_segment()
+					if seg.has("base") and seg.has("tip"):
+						living_npcs.check_falling_tree_segment(seg["base"], seg["tip"], float(seg.get("radius", 1.8)), seg.get("vel", Vector3(0, -6.5, 0)))
+						if blocked and traffic_mgr and traffic_mgr.has_method("register_road_obstacle"):
+							traffic_mgr.register_road_obstacle("tree_%d_%d" % [roundi(p.x), roundi(p.z)], ((seg["base"] as Vector3) + (seg["tip"] as Vector3)) * 0.5, 4.0)
+				elif living_npcs and living_npcs.has_method("check_falling_tree_impact"):
+					living_npcs.check_falling_tree_impact(p, 3.6, Vector3(0.0, -6.5, 0.0))
+					if blocked and traffic_mgr and traffic_mgr.has_method("register_road_obstacle"):
+						traffic_mgr.register_road_obstacle("tree_%d_%d" % [roundi(p.x), roundi(p.z)], p, 4.0)
+			)
+		if world_fx.has_signal("hydrant_sheared"):
+			world_fx.hydrant_sheared.connect(func(p: Vector3, addr: String):
+				_show_toast("PORTLAND WATER BUREAU: HYDRANT SHEARED @ %s — SHUT THE CURB VALVE [E]!" % addr, 5.0)
+				if world_data and world_data.has_method("mark_hydrant_sheared"):
+					world_data.mark_hydrant_sheared(p)
+				if traffic_mgr and traffic_mgr.has_method("register_road_obstacle"):
+					traffic_mgr.register_road_obstacle("hydrant_%d_%d" % [roundi(p.x), roundi(p.z)], p, 3.0)
+			)
+		if world_fx.has_signal("street_prop_destroyed"):
+			world_fx.street_prop_destroyed.connect(func(kind: String, p: Vector3, cost: int):
+				_show_toast("%s DESTROYED — $%d" % [kind.to_upper().replace("_", " "), cost], 2.2)
+				if kind == "stop_sign" and signal_ctrl and signal_ctrl.has_method("mark_stop_sign_down"):
+					signal_ctrl.mark_stop_sign_down(p)
+				if safety and safety.has_method("on_street_prop_destroyed"):
+					safety.on_street_prop_destroyed(kind, p, cost)
+			)
 
 	await _boot_stage(89, "Waking Up the Neighborhood...")
 	# 11B. V9/V11-D2 Dynamic 4km Pedestrian Streaming + GTA Interactive NPCs + 28 Dog-Walkers, Cats, Crows, Cyclists & TriMet Boarding!
@@ -546,6 +732,25 @@ func _ready() -> void:
 				# The radio only knows four voices and captions by voice, so put the real speaker on the caption.
 				if hud and hud.has_method("show_radio_subtitle"):
 					hud.show_radio_subtitle(who[1], msg.trim_prefix(role_name + ": "))
+		)
+	if pfr_crewmates.has_signal("crew_radio_callout"):
+		pfr_crewmates.connect("crew_radio_callout", func(speaker: String, msg: String):
+			_show_toast("%s: %s" % [speaker, msg], 5.0)
+			if boec_radio and boec_radio.has_method("announce_tactical_transmission"):
+				var voice := "CHIEF_C4" if ("CHIEF" in speaker or "C4" in speaker) else "ENGINE9_OFFICER"
+				boec_radio.announce_tactical_transmission(voice, msg)
+			if hud and hud.has_method("show_radio_subtitle"):
+				hud.show_radio_subtitle(speaker, msg, 5.5)
+		)
+	if pfr_crewmates.has_signal("rit_contact_made"):
+		pfr_crewmates.connect("rit_contact_made", func(_pos: Vector3, _rescuers: int):
+			_show_toast("RIT CONTACT MADE — TRANSFILL AIR CONNECTED (4500 PSI)!", 5.0)
+			if turnout_ctrl and turnout_ctrl.has_method("refill_air_bottle"):
+				turnout_ctrl.call("refill_air_bottle", 4500.0)
+			if turnout_ctrl and turnout_ctrl.has_method("reset_pass_alarm"):
+				turnout_ctrl.call("reset_pass_alarm")
+			if c4_fleet and c4_fleet.has_method("set_mayday_command_mode"):
+				c4_fleet.call("set_mayday_command_mode", false)
 		)
 
 	# 11C. V11-J1 Fireground Road Flares, Telescoping LED Scene Floodlight Tripods, Yellow Fire-Line Tape & Engine 9 Wheel Chocks!
@@ -668,6 +873,7 @@ func _ready() -> void:
 
 	# 13F. V11-G3 Handheld FLIR K65 Thermal Imaging Camera ([T]) & MSA Altair 4XR 4-Gas Detector + NW Natural Gas Valve Shutoff!
 	tactical_tools = preload("res://scripts/tactical_tools_tic_gas.gd").new()
+	tactical_tools.layer = 14 # Draws ABOVE SCBA mask veil (layer 12) & tactile wall HUD (layer 13) so TIC sees through zero-vis smoke!
 	add_child(tactical_tools)
 	tactical_tools.setup(world_data, fire_engine, dispatch_mgr, audio_mgr)
 	tactical_tools.gas_leak_mitigated.connect(func(addr: String):
@@ -678,6 +884,18 @@ func _ready() -> void:
 			if debrief.is_incident_active():
 				debrief.complete_incident("GAS MAIN SECURED")
 	)
+
+	# 13F1B. V15-B4 Real-World PF&R Safety Accountability, NFPA 1500 Investigation & 450 Rupturable NW Natural Gas Meters!
+	if not _is_web:
+		safety = preload("res://scripts/safety_accountability_system.gd").new()
+		add_child(safety)
+		safety.setup(world_data, tactical_tools, boec_radio, debrief, fire_engine, world_fx, multimesh_world)
+		if safety.has_method("set_crash_physics") and crash_physics:
+			safety.set_crash_physics(crash_physics)
+		safety.investigation_toggled.connect(func(_open: bool): _sync_modal_mouse_state())
+		safety.shift_record_reset.connect(_clear_all_active_incident_state)
+		if living_npcs and living_npcs.has_signal("civilian_struck"):
+			living_npcs.connect("civilian_struck", safety.report_civilian_struck)
 
 	# 13F2. V13-A3 Zero-Visibility Primary Search, FLIR TIC Human Heat Signatures & Victim Carry-Out Rescue!
 	victim_rescue = preload("res://scripts/victim_search_and_rescue.gd").new()
@@ -782,9 +1000,106 @@ func _ready() -> void:
 		_show_toast("2ND ALARM BOX REQUESTED — REINFORCEMENTS EN ROUTE (%s)!" % addr, 5.0)
 		if c4_fleet and c4_fleet.has_method("spawn_second_alarm_box") and _last_call_scene_pos != Vector3.ZERO:
 			c4_fleet.spawn_second_alarm_box(_last_call_scene_pos, _last_call_road_dir, _capture_mode)
+		if civic_fleet and civic_fleet.has_method("dispatch_scene_support") and _last_call_scene_pos != Vector3.ZERO:
+			civic_fleet.call("dispatch_scene_support", "2nd_alarm", _last_call_scene_pos, _last_call_road_dir, _capture_mode)
 		if audio_mgr and audio_mgr.has_method("play_radio_order_ack"):
 			audio_mgr.play_radio_order_ack()
 	)
+
+	# 13H3. V15S Battalion Chief 360° "Reading Smoke" (VVDC) Size-Up HUD ([F4]) & C4 Radio Advisor
+	reading_smoke_hud = preload("res://scripts/reading_smoke_sizeup_hud.gd").new()
+	add_child(reading_smoke_hud)
+	reading_smoke_hud.setup(fire_engine, player, false)
+	reading_smoke_hud.connect_radio_sink(boec_radio, hud)
+	reading_smoke_hud.chief_smoke_callout.connect(func(_hl: String, line: String, _sev: String):
+		if hud and hud.has_method("show_radio_subtitle"):
+			hud.show_radio_subtitle("CHIEF C4 (SIZE-UP)", line, 5.5)
+	)
+
+	# 13H4. V15F 1P SCBA Facepiece Overlay (Layer 12), Zero-Vis Tactile Wall-Hug HUD (Layer 13) & Live Mic [M] MAYDAY System (Layer 22)
+	scba_mask_overlay = preload("res://scripts/scba_mask_overlay.gd").new()
+	add_child(scba_mask_overlay)
+	scba_mask_overlay.set_mask_active(false)
+
+	if not _is_web:
+		hydraulics_engine = preload("res://scripts/hydraulics_and_foam_engine.gd").new()
+		add_child(hydraulics_engine)
+		hydraulics_engine.setup(world_data, pump_panel, hose_system)
+
+	if not _is_web and mayday_voice:
+		ai_ic_client = preload("res://scripts/ai_command_radio_client.gd").new()
+		add_child(ai_ic_client)
+		if ai_ic_client.has_method("bind_to_mayday_system"):
+			ai_ic_client.call("bind_to_mayday_system", mayday_voice)
+		if ai_ic_client.has_signal("ic_response_ready"):
+			ai_ic_client.connect("ic_response_ready", func(_tr: String, reply: String, actions: Array, _lunar: Dictionary, _wav: String):
+				if hud and hud.has_method("show_radio_subtitle") and reply != "":
+					hud.show_radio_subtitle("AI CHIEF C4 (IC)", reply, 6.5)
+				for a in actions:
+					if str(a) == "REQUEST_2ND_ALARM" and _last_call_scene_pos != Vector3.ZERO:
+						if c4_fleet and c4_fleet.has_method("spawn_second_alarm_box"):
+							c4_fleet.spawn_second_alarm_box(_last_call_scene_pos, _last_call_road_dir, _capture_mode)
+						if civic_fleet and civic_fleet.has_method("dispatch_scene_support"):
+							civic_fleet.call("dispatch_scene_support", "2nd_alarm", _last_call_scene_pos, _last_call_road_dir, _capture_mode)
+			)
+
+	# 13H4B. V15G SFPE Radiant Heat Exposure Engine (Melting Siding/Bins, Shrub/Tree/Grass & Exposure Building Ignition!)
+	if not _is_web:
+		exposure_engine = preload("res://scripts/radiant_heat_exposure_engine.gd").new()
+		add_child(exposure_engine)
+		exposure_engine.setup(world_data, fire_engine, bins_ctrl, utility_grid, v5_inst, world_fx, crash_physics)
+		if exposure_engine.has_signal("exposure_threatened"):
+			exposure_engine.connect("exposure_threatened", func(label: String, addr: String, _wp: Vector3, temp_c: float):
+				_show_toast("EXPOSURE ALERT: %s (%s) SMOKING AT %d°C — PROTECT EXPOSURES!" % [label, addr, int(temp_c)], 4.5)
+				if hud and hud.has_method("show_radio_subtitle"):
+					hud.show_radio_subtitle("CHIEF C4", "%s (%s) TAKING HEAVY RADIANT HEAT — GET A LINE ON EXPOSURES!" % [label, addr], 5.0)
+			)
+		if exposure_engine.has_signal("exposure_ignited"):
+			exposure_engine.connect("exposure_ignited", func(label: String, addr: String, _wp: Vector3):
+				_show_toast("FIRE EXTENSION: %s (%s) HAS IGNITED!" % [label, addr], 5.5)
+			)
+		if exposure_engine.has_signal("exposure_saved"):
+			exposure_engine.connect("exposure_saved", func(label: String, _p: Vector3):
+				_show_toast("EXPOSURE SAVED: %s KNOCKED DOWN!" % label, 3.2)
+			)
+		if utility_grid and utility_grid.has_signal("electrical_arc_ignition"):
+			utility_grid.connect("electrical_arc_ignition", func(pos: Vector3):
+				var rw: float = clampf(weather_ctrl.rain_intensity if weather_ctrl else 0.0, 0.0, 1.0)
+				if exposure_engine and exposure_engine.has_method("ignite_vegetation_at"):
+					exposure_engine.call("ignite_vegetation_at", pos, "electrical_arc_ignition", rw)
+				if safety and safety.has_method("check_ignition_sources"):
+					safety.call("check_ignition_sources", pos, 6.0)
+			)
+
+	tactile_wall = preload("res://scripts/tactile_wall_contact.gd").new()
+	add_child(tactile_wall)
+	tactile_wall.setup(player, world_data, hose_system, victim_rescue)
+
+	mayday_voice = preload("res://scripts/mayday_voice_system.gd").new()
+	add_child(mayday_voice)
+	mayday_voice.setup(world_data, boec_radio)
+
+	controls_help = preload("res://scripts/controls_help_overlay.gd").new()
+	add_child(controls_help)
+	if controls_help.has_signal("overlay_toggled"):
+		controls_help.connect("overlay_toggled", func(_open: bool): _sync_modal_mouse_state())
+	if mayday_voice.has_signal("mayday_radio_callout"):
+		mayday_voice.connect("mayday_radio_callout", func(speaker: String, msg: String):
+			if hud and hud.has_method("show_radio_subtitle"):
+				hud.show_radio_subtitle(speaker, msg, 6.5)
+		)
+	if mayday_voice.has_signal("rit_dispatch_requested"):
+		mayday_voice.connect("rit_dispatch_requested", func(pos: Vector3, lunar_ctx: Dictionary):
+			if pfr_crewmates and pfr_crewmates.has_method("deploy_rit_rescue"):
+				pfr_crewmates.call("deploy_rit_rescue", pos, lunar_ctx)
+			if c4_fleet and c4_fleet.has_method("set_mayday_command_mode"):
+				c4_fleet.call("set_mayday_command_mode", true, _last_call_scene_pos if _last_call_scene_pos != Vector3.ZERO else pos)
+		)
+	if mayday_voice.has_signal("mayday_transcript_ready"):
+		mayday_voice.connect("mayday_transcript_ready", func(transcript: String, _parsed: Dictionary):
+			if hud and hud.has_method("show_radio_subtitle"):
+				hud.show_radio_subtitle("MAYDAY LUNAR", transcript, 5.5)
+		)
 
 	# 13I. V11-H1 24-ft Aluminum Extension Ground Ladders, Smooth Rung Climbing & Stihl Roof Vertical Ventilation Chainsaw!
 	ladders_ctrl = preload("res://scripts/ladders_and_ventilation.gd").new()
@@ -814,6 +1129,8 @@ func _ready() -> void:
 		"shed_warning": [post_fx, night_atmosphere],
 		"shed_critical": [living_props, street_camps, detailed_interiors],
 	})
+	if _is_web and weather_ctrl:
+		CinematicPostFX.apply_photoreal_aa_and_grading(get_viewport(), weather_ctrl.env, "web")
 
 	_boot_done = true
 	if _stream_outer:
@@ -872,6 +1189,10 @@ func _mount_city_facades() -> void:
 		_load_glb_clean(FACADES_GLB, world_root, 1200.0, 1, false)
 	else:
 		_load_glb_clean("res://assets_v4/ai_hero_facades_v9.glb", world_root, 900.0, 1, false)
+	if not OS.has_feature("web") and facade_parallax == null:
+		facade_parallax = preload("res://scripts/facade_parallax_enhancer.gd").new()
+		add_child(facade_parallax)
+		facade_parallax.call("apply_to_world", world_root, weather_ctrl)
 
 
 ## Laurelhurst Park, Mt. Tabor and the street camps.
@@ -889,6 +1210,18 @@ func _build_parks_and_camps() -> void:
 	street_camps = PortlandStreetCamps.new()
 	add_child(street_camps)
 	street_camps.setup(world_data, weather_ctrl)
+	if _stream_outer: await get_tree().process_frame
+	parking_lots = preload("res://scripts/portland_parking_lots.gd").new()
+	add_child(parking_lots)
+	parking_lots.setup(world_data, weather_ctrl)
+	if _stream_outer: await get_tree().process_frame
+	hero_landmarks = preload("res://scripts/portland_hero_landmarks.gd").new()
+	add_child(hero_landmarks)
+	hero_landmarks.setup(world_data, weather_ctrl)
+	if _stream_outer: await get_tree().process_frame
+	monuments_v15 = preload("res://scripts/portland_monuments_v15.gd").new()
+	add_child(monuments_v15)
+	monuments_v15.setup(world_data, weather_ctrl, world_root)
 
 
 func _load_glb_clean(path: String, parent: Node, vis_end: float = 0.0, layer_mask: int = 1, cast_sh: bool = true) -> Node3D:
@@ -1281,15 +1614,7 @@ func _populate_v5_solid_hero_props_and_npcs() -> void:
 	_place_prop("res://assets_v4/amr_ambulance.glb", Vector3(11.8, z0 + 0.10, 4.6), 90.0, Vector3(2.42 / 2.74, 2.85 / 3.31, 0.96), world_root, 360.0)
 	_add_box_col(veh_body, Vector3(11.8, z0 + 1.55, 4.6), Vector3(7.0, 2.85, 2.45))
 
-	# 3. SOLID FIREFIGHTERS ON APRON & INSIDE STATION 9 BAY!
-	var ffs := [
-		["res://assets_v4/firefighter_male.glb",   Vector3(-25.8, z0 + 0.11, -6.5),  82.0],
-		["res://assets_v4/firefighter_female.glb", Vector3(-12.2, z0 + 0.16, -2.6),  10.0],
-		["res://assets_v4/firefighter_male.glb",   Vector3(-16.2, z0 + 0.16, -6.4), 105.0],
-	]
-	for ff in ffs:
-		_place_prop(ff[0], ff[1], ff[2], Vector3.ONE, world_root, 200.0)
-		_add_cyl_col(prop_body, (ff[1] as Vector3) + Vector3(0.0, 0.90, 0.0), 0.34, 1.80)
+	# 3. Legacy static V5 firefighter mannequins removed — live AAA animated PF&R crewmates live in PFRCrewmatesController!
 
 	# 4. SOLID MODERN V10 PARKED CARS IN CREW LOT & CESAR APARTMENTS!
 	var cz_apt := world_data.sample_height(-3.0, -42.0) + 0.12
@@ -1492,8 +1817,31 @@ func _on_mode_action(action: String) -> void:
 				elif rig_compartments:
 					rig_compartments.restock(tid)
 				_show_toast("Stowed / Dropped Tool", 1.8)
-		"toggle_radar":
+		"toggle_radar", "minimap_radar":
 			if minimap_hud: minimap_hud.toggle_radar()
+		"reading_smoke":
+			if reading_smoke_hud and reading_smoke_hud.has_method("toggle_visible"):
+				var shown: bool = bool(reading_smoke_hud.call("toggle_visible"))
+				_show_toast("Chief 360° Reading Smoke HUD: %s" % ("ON" if shown else "OFF"), 2.0)
+		"mayday":
+			if mayday_voice and player and not _any_modal_open():
+				if turnout_ctrl and turnout_ctrl.get("pass_audio") != null and turnout_ctrl.pass_audio.has_method("play_mayday_emergency_tone"):
+					turnout_ctrl.pass_audio.play_mayday_emergency_tone()
+				var psi_now := float(turnout_ctrl.get("air_psi")) if (turnout_ctrl and turnout_ctrl.get("air_psi") != null) else 4500.0
+				var assign_s := "ROOF OPERATIONS" if (roof_sounding and roof_sounding.has_method("is_in_sounding_mode") and bool(roof_sounding.call("is_in_sounding_mode"))) else "INTERIOR FIRE ATTACK"
+				mayday_voice.call("trigger_or_toggle_mayday", {
+					"pos": player.global_position,
+					"unit": "ENGINE 9",
+					"name": "FF ENGINE 9",
+					"assignment": assign_s,
+					"air_psi": int(round(psi_now)),
+					"air_pct": clampf(psi_now / 45.0, 0.0, 100.0),
+					"resources": "RIT TEAM, THERMAL CAMERA, SPARE SCBA AIR",
+				})
+		"pass_panic":
+			if turnout_ctrl and turnout_ctrl.has_method("trigger_manual_pass_panic"):
+				turnout_ctrl.call("trigger_manual_pass_panic")
+				_show_toast("MANUAL PASS PANIC ACTIVATED — FULL ALARM!", 4.5)
 		"interact":
 			if player and player.is_active:
 				var ray: Dictionary = player.get_crosshair_ray() if player.has_method("get_crosshair_ray") else {"origin": player.global_position + Vector3.UP * 1.5, "dir": -player.get_active_camera().global_transform.basis.z}
@@ -1514,6 +1862,9 @@ func _on_mode_action(action: String) -> void:
 		"flashlight":
 			if player.is_active: player.toggle_flashlight()
 		"reset":
+			if safety and safety.has_method("is_stood_down") and safety.is_stood_down():
+				safety.show_investigation_debrief()
+				return
 			_clear_all_active_incident_state()
 			if engine9.is_driven: engine9.reset_to_clear_road()
 			else: _teleport_to(1)
@@ -1613,6 +1964,11 @@ func _reset_scene_for_new_call() -> void:
 	if destructible_mgr and destructible_mgr.has_method("reset_all"):
 		destructible_mgr.call("reset_all")
 	if world_fx: world_fx.reset_all()
+	if traffic_mgr and traffic_mgr.has_method("clear_all_road_obstacles"): traffic_mgr.clear_all_road_obstacles()
+	if signal_ctrl and signal_ctrl.has_method("restore_all_stop_signs"): signal_ctrl.restore_all_stop_signs()
+	if world_data and world_data.has_method("restore_all_hydrants"): world_data.restore_all_hydrants()
+	if safety and safety.has_method("clear_scene"): safety.clear_scene()
+	if living_npcs and living_npcs.has_method("reset_all_ragdolls"): living_npcs.reset_all_ragdolls()
 	if ems_ctrl and ems_ctrl.has_method("clear_ems_scene"): ems_ctrl.clear_ems_scene()
 	if victim_rescue and victim_rescue.has_method("clear_victims"): victim_rescue.clear_victims()
 	if player and player.has_method("set_carrying_victim"): player.set_carrying_victim(false)
@@ -1621,11 +1977,30 @@ func _reset_scene_for_new_call() -> void:
 	if minimap_hud and minimap_hud.has_method("clear_tactical_markers"): minimap_hud.clear_tactical_markers()
 	if scene_safety: scene_safety.clear_all_scene_safety()
 	if c4_fleet: c4_fleet.clear_responding_units()
+	if civic_fleet and civic_fleet.has_method("clear_staged_units"): civic_fleet.call("clear_staged_units")
 	if pfr_crewmates: pfr_crewmates.clear_active_call()
 	if living_npcs and living_npcs.has_method("clear_emergency_alert"):
 		living_npcs.clear_emergency_alert()
 	if tactical_tools and tactical_tools.has_method("clear_gas_leak_incident"):
 		tactical_tools.call("clear_gas_leak_incident")
+	if reading_smoke_hud and reading_smoke_hud.has_method("reset_for_new_incident"):
+		reading_smoke_hud.call("reset_for_new_incident")
+	if roof_sounding and roof_sounding.has_method("reset_all"):
+		roof_sounding.call("reset_all")
+	if mayday_voice and mayday_voice.has_method("reset_mayday"):
+		mayday_voice.call("reset_mayday")
+	if exposure_engine and exposure_engine.has_method("reset_all"):
+		exposure_engine.call("reset_all")
+	if utility_grid and utility_grid.has_method("reset_all"):
+		utility_grid.call("reset_all")
+	if bins_ctrl and bins_ctrl.has_method("reset_all"):
+		bins_ctrl.call("reset_all")
+	if hydraulics_engine and hydraulics_engine.has_method("reset_all"):
+		hydraulics_engine.call("reset_all")
+	if yard_physics and yard_physics.has_method("reset_all"):
+		yard_physics.call("reset_all")
+	if interior_furniture_physics and interior_furniture_physics.has_method("reset_all"):
+		interior_furniture_physics.call("reset_all")
 	_set_subfloor(false)
 
 
@@ -1741,6 +2116,8 @@ func _on_call_activated(call: Dictionary) -> void:
 		_last_call_road_dir = road_dir
 		_last_call_scene_pos = spos
 		c4_fleet.spawn_responding_units(ctype, spos, road_dir, agencies, _capture_mode)
+		if civic_fleet and civic_fleet.has_method("dispatch_scene_support"):
+			civic_fleet.call("dispatch_scene_support", ctype, spos, road_dir, _capture_mode)
 
 	# 5. Stage Call-Specific Physical Hazard
 	match ctype:
@@ -1885,6 +2262,10 @@ func _on_photo_mode_changed(on: bool) -> void:
 	var overlays := not on and _photo_prev_hud
 	if minimap_hud: minimap_hud.set_hud_visible(overlays)
 	if tactical_tools and tactical_tools.has_method("set_hud_visible"): tactical_tools.set_hud_visible(overlays)
+	if reading_smoke_hud and reading_smoke_hud.has_method("set_hud_visible"): reading_smoke_hud.set_hud_visible(overlays)
+	if scba_mask_overlay and scba_mask_overlay.has_method("set_hud_visible"): scba_mask_overlay.set_hud_visible(overlays)
+	if tactile_wall and tactile_wall.has_method("set_hud_visible"): tactile_wall.set_hud_visible(overlays)
+	if mayday_voice and mayday_voice.has_method("set_hud_visible"): mayday_voice.set_hud_visible(overlays)
 	if post_fx and post_fx.has_method("set_hud_visible"): post_fx.set_hud_visible(overlays)
 	if highlighter and highlighter.has_method("set_photo_mode"): highlighter.set_photo_mode(on)
 	if on:
@@ -2012,7 +2393,12 @@ func _take_photo() -> void:
 	while FileAccess.file_exists(path):       # second shot within the same second
 		path = "%s/station9_%d_%d.png" % [PHOTO_DIR, stamp, n]
 		n += 1
-	var saved := img != null and not img.is_empty() and img.save_png(path) == OK
+	var saved := false
+	if img != null and not img.is_empty():
+		if get_viewport().use_hdr_2d:
+			img.convert(Image.FORMAT_RGBA8)
+			img.linear_to_srgb()
+		saved = img.save_png(path) == OK
 	if _in_photo_mode():
 		hud.set_photo_bar_hidden(bar_was_hidden)
 		hud.flash_shutter()
@@ -2023,12 +2409,14 @@ func _take_photo() -> void:
 
 
 func _any_modal_open() -> bool:
+	if safety and safety.has_method("is_open") and safety.is_open(): return true
 	if debrief and debrief.has_method("is_open") and debrief.is_open(): return true
 	if boec_menu and boec_menu.has_method("is_open") and boec_menu.is_open(): return true
 	if pump_panel and pump_panel.get("is_panel_open") == true: return true
 	if firehouse_ui and firehouse_ui.has_method("is_blocking_input") and firehouse_ui.is_blocking_input(): return true
 	if radial_pad and radial_pad.has_method("is_wheel_open") and radial_pad.is_wheel_open(): return true
 	if cmd_orders and cmd_orders.has_method("is_open") and cmd_orders.is_open(): return true
+	if controls_help and controls_help.has_method("is_open") and controls_help.is_open(): return true
 	return false
 
 
@@ -2040,6 +2428,13 @@ func _sync_modal_mouse_state() -> void:
 		_set_mouse_capture(not open)
 	if player:
 		player.set("input_blocked", open)
+	var safety_open: bool = safety != null and safety.has_method("is_open") and bool(safety.is_open())
+	if engine9 and "input_blocked" in engine9:
+		engine9.set("input_blocked", safety_open)
+	if hud and hud.has_method("set_hud_visible") and not _in_photo_mode():
+		hud.set_hud_visible(not safety_open)
+	if minimap_hud and not _in_photo_mode():
+		minimap_hud.set_hud_visible(not safety_open)
 	if highlighter:
 		highlighter.set("reticle_enabled", not open)
 	var menu_open: bool = (debrief != null and debrief.has_method("is_open") and debrief.is_open()) \
@@ -2221,6 +2616,8 @@ func _input(event: InputEvent) -> void:
 		return
 	if debrief and debrief.has_method("is_open") and debrief.is_open():
 		return
+	if controls_help and controls_help.has_method("is_open") and controls_help.is_open():
+		return
 	if boec_menu and boec_menu.has_method("is_open") and boec_menu.is_open():
 		if event is InputEventKey and event.pressed and not event.echo and (event.keycode == KEY_ESCAPE or event.keycode == KEY_N):
 			boec_menu.close_menu()
@@ -2250,7 +2647,10 @@ func _input(event: InputEvent) -> void:
 			KEY_ESCAPE: _set_mouse_capture(not mouse_captured)
 			KEY_F: _toggle_drive_engine9()
 			KEY_V:
-				if event.shift_pressed and player.is_active and player.has_method("swap_camera_shoulder"):
+				if not engine9.is_driven and turnout_ctrl and turnout_ctrl.get("is_on_air") == true and scba_mask_overlay and scba_mask_overlay.has_method("trigger_visor_wipe"):
+					scba_mask_overlay.call("trigger_visor_wipe")
+					_show_toast("Wiped SCBA Mask Visor", 1.5)
+				elif event.shift_pressed and player.is_active and player.has_method("swap_camera_shoulder"):
 					player.swap_camera_shoulder()
 					_show_toast("Swapped 3P Camera Shoulder", 1.5)
 				else:
@@ -2292,7 +2692,12 @@ func _input(event: InputEvent) -> void:
 				if player.is_active and player.near_brass_fire_pole(): player.start_pole_slide()
 			KEY_U: hud.toggle_drawer()
 			KEY_M:
-				if minimap_hud: minimap_hud.toggle_radar()
+				if event.shift_pressed:
+					_on_mode_action("pass_panic")
+				else:
+					_on_mode_action("mayday")
+			KEY_F3:
+				_on_mode_action("minimap_radar")
 			KEY_QUOTELEFT, KEY_COMMA:
 				_on_mode_action("command_orders")
 			KEY_F2:
@@ -2308,6 +2713,10 @@ func _input(event: InputEvent) -> void:
 				hud.set_hud_visible(next_vis)
 				if minimap_hud: minimap_hud.set_hud_visible(next_vis)
 				if tactical_tools and tactical_tools.has_method("set_hud_visible"): tactical_tools.set_hud_visible(next_vis)
+				if reading_smoke_hud and reading_smoke_hud.has_method("set_hud_visible"): reading_smoke_hud.set_hud_visible(next_vis)
+				if scba_mask_overlay and scba_mask_overlay.has_method("set_hud_visible"): scba_mask_overlay.set_hud_visible(next_vis)
+				if tactile_wall and tactile_wall.has_method("set_hud_visible"): tactile_wall.set_hud_visible(next_vis)
+				if mayday_voice and mayday_voice.has_method("set_hud_visible"): mayday_voice.set_hud_visible(next_vis)
 				if post_fx and post_fx.has_method("set_hud_visible"): post_fx.set_hud_visible(next_vis)
 			KEY_1: _teleport_to(1)
 			KEY_2: _teleport_to(2)
@@ -2358,6 +2767,13 @@ func _wire_firefighter_gameplay_signals() -> void:
 			player.interact_consumed = true
 			player.start_pole_slide()
 			return
+		# 000. V15-B3 Sheared Hydrant Curb Shutoff Valve (before hose grabs the hydrant!)
+		if world_fx and world_fx.has_method("interact"):
+			var gr: Dictionary = world_fx.interact(wpos, aim_d, player.equipped_tool_id)
+			if str(gr.get("msg", "")) != "": _show_toast(str(gr["msg"]), 3.0)
+			if bool(gr.get("consumed", false)):
+				player.interact_consumed = true
+				return
 		# 00. V13-A3 Zero-Visibility Victim Carry-Out & EMS Triage Hand-Over
 		if victim_rescue and victim_rescue.has_method("interact"):
 			var vres: Dictionary = victim_rescue.interact(wpos)
@@ -2517,6 +2933,16 @@ func _wire_firefighter_gameplay_signals() -> void:
 				return
 	)
 	player.tool_impact.connect(func(hit_pos: Vector3, hit_dir: Vector3, tool_id: String):
+		# V15-B5 Reckless Tool Strike on Civilian -> Jolt Ragdoll + Safety Accountability!
+		if living_npcs and living_npcs.has_method("check_tool_strike"):
+			var ts: Dictionary = living_npcs.check_tool_strike(hit_pos, hit_dir, tool_id)
+			if bool(ts.get("hit", false)):
+				return
+		# V15-B4 Exterior NW Natural Gas Meter Rupture (tight 0.45 m tool radius so door chops don't trigger false ruptures!)
+		if safety and tool_id in ["fire_axe", "flathead_axe", "halligan"]:
+			safety.rupture_gas_meter_near(hit_pos, 6.0, true, 0.45)
+		if safety and tool_id == "vent_saw":
+			safety.check_ignition_sources(hit_pos, 0.5)
 		# V11-H1 / V15-A2 Vertical Roof Ventilation Cut (smoke & debrief credit ONLY when burning below!)
 		if ladders_ctrl and ladders_ctrl.has_method("try_cut_roof_vent") and tool_id in ["vent_saw", "fire_axe", "ny_hook"]:
 			var vr: Dictionary = ladders_ctrl.try_cut_roof_vent(player.global_position, hit_dir, tool_id)
@@ -2527,6 +2953,18 @@ func _wire_firefighter_gameplay_signals() -> void:
 				if has_fire and debrief and debrief.has_method("record_action"):
 					debrief.record_action("roof_vented")
 				return
+		# V15I Smashable Interior Furnishings (TVs, Lamps, Chairs, Tables, Appliances!)
+		if interior_furniture_physics and interior_furniture_physics.has_method("apply_tool_hit"):
+			var ifr: Dictionary = interior_furniture_physics.call("apply_tool_hit", hit_pos, hit_dir, tool_id, 1.65)
+			if bool(ifr.get("hit", false)):
+				if audio_mgr and audio_mgr.has_method("trigger_haptic"): audio_mgr.trigger_haptic(0.32, 0.65, 0.14)
+				if str(ifr.get("label", "")) != "": _show_toast(str(ifr["label"]), 1.8)
+		# V15I Smashable Yard Props (BBQs, Potted Plants, Low Walls, Shrubbery Chop!)
+		if yard_physics and yard_physics.has_method("apply_tool_hit"):
+			var yr: Dictionary = yard_physics.call("apply_tool_hit", hit_pos, hit_dir, tool_id, 1.65)
+			if bool(yr.get("hit", false)):
+				if audio_mgr and audio_mgr.has_method("trigger_haptic"): audio_mgr.trigger_haptic(0.28, 0.55, 0.12)
+				if str(yr.get("label", "")) != "": _show_toast(str(yr["label"]), 1.6)
 		# V11-C1 Universal Fortnite-Style Destruction (forwards internally to destructible_mgr!)
 		if world_fx:
 			var res: Dictionary = world_fx.apply_world_tool_hit(hit_pos, hit_dir, tool_id)
@@ -2551,7 +2989,15 @@ func _wire_firefighter_gameplay_signals() -> void:
 					var ws: Dictionary = fire_engine.apply_water_stream(origin, dir, dt, psi)
 					if overhaul_ctrl and overhaul_ctrl.has_method("on_water_hit") and bool(ws.get("hit", false)):
 						overhaul_ctrl.on_water_hit(ws["impact"] as Vector3, psi, dt)
+					if exposure_engine and exposure_engine.has_method("apply_water_cooling") and bool(ws.get("hit", false)):
+						exposure_engine.call("apply_water_cooling", ws["impact"] as Vector3, 4.2, clampf(psi * 1.25, 60.0, 250.0), dt)
+					if utility_grid and utility_grid.has_method("check_hazard_near") and bool(ws.get("hit", false)):
+						var uh: Dictionary = utility_grid.call("check_hazard_near", player.global_position, ws["impact"] as Vector3)
+						if bool(uh.get("water_arc_danger", false)):
+							_show_toast("WARNING: LIVE POWERLINE — DO NOT DIRECT STRAIGHT STREAM AT ENERGIZED WIRES!", 3.2)
 				if world_fx: world_fx.cool_world_fires(origin, dir, dt, psi)
+				if crash_physics and crash_physics.has_method("cool_vehicle_fires"):
+					crash_physics.cool_vehicle_fires(origin, dir, dt, psi)
 				if hose_system and hose_system.has_method("get_nozzle_recoil_strength") and player.has_method("apply_tool_impact_feedback"):
 					player.apply_tool_impact_feedback(hose_system.get_nozzle_recoil_strength() * 0.25)
 			elif psi < 8.0:
@@ -2583,6 +3029,18 @@ func _process(delta: float) -> void:
 	# V15-A3 Solid-Mass Engine 9 rotating & Ackermann-steering 3D Alcoa wheels
 	if rig_compartments and engine9 and rig_compartments.has_method("update_wheels"):
 		rig_compartments.update_wheels(engine9.speed_mps, engine9.steer_angle, delta)
+
+	# V15-B3 / V15-B4 / V15-B5 Live Engine 9 Impacts (Trees, Hydrants, Signs, Gas Meters, Red Lights & Citizens!)
+	if engine9 and engine9.is_driven and not (safety and safety.is_open()):
+		if world_fx and world_fx.has_method("check_vehicle_impacts") and absf(engine9.speed_mps) >= 1.5:
+			for h: Dictionary in world_fx.check_vehicle_impacts(engine9.global_position, engine9.velocity, 1.6, true):
+				engine9.speed_mps *= float(h.get("speed_kept", 0.92))
+		if living_npcs and living_npcs.has_method("check_vehicle_impacts") and absf(engine9.speed_mps) >= 1.4:
+			var e9_fwd := -engine9.global_transform.basis.z.normalized()
+			living_npcs.check_vehicle_impacts(engine9.global_position, e9_fwd * engine9.speed_mps, Vector3(1.30, 1.55, 4.75), true)
+		if bins_ctrl and bins_ctrl.has_method("knock_bins_near") and absf(engine9.speed_mps) >= 1.6:
+			bins_ctrl.call("knock_bins_near", engine9.global_position, -engine9.global_transform.basis.z * engine9.speed_mps, 2.8)
+		_tick_safety()
 
 	if _status_toast_t > 0.0:
 		_status_toast_t = maxf(0.0, _status_toast_t - delta)
@@ -2616,6 +3074,54 @@ func _process(delta: float) -> void:
 				obscure = float(smk_res.get("visibility_obscure", 0.0))
 				thermal = float(smk_res.get("thermal_stress", 0.0))
 		turnout_ctrl.update_smoke_exposure(_last_in_smoke, delta)
+		var on_air_now: bool = turnout_ctrl.get("is_on_air") == true
+		var vvdc_live: Dictionary = fire_engine.call("get_vvdc_state") if (fire_engine and fire_engine.has_method("get_vvdc_state")) else {}
+		if turnout_ctrl.has_method("set_workload_metrics") and player.has_method("get_exertion_snapshot"):
+			var ex_snap: Dictionary = player.call("get_exertion_snapshot")
+			var loc_temp := float(vvdc_live.get("temp_upper_c", 22.0)) if _last_in_smoke else 22.0
+			var stress_now: bool = (mayday_voice != null and mayday_voice.has_method("is_mayday_active") and bool(mayday_voice.call("is_mayday_active")))
+			turnout_ctrl.call("set_workload_metrics",
+				float(ex_snap.get("exertion_01", 0.0)),
+				loc_temp,
+				bool(ex_snap.get("carrying_victim", false)),
+				float(ex_snap.get("tool_impulse", 0.0)),
+				bool(ex_snap.get("is_moving_for_pass", false)),
+				stress_now)
+		if scba_mask_overlay and scba_mask_overlay.has_method("update_mask_state") and on_air_now:
+			var scba_tel: Dictionary = turnout_ctrl.call("get_scba_pass_telemetry") if turnout_ctrl.has_method("get_scba_pass_telemetry") else {}
+			var smk_dens := maxf(obscure, clampf(float(vvdc_live.get("density_sigma", 0.0)) / 4.2, 0.0, 1.0) if _last_in_smoke else 0.0)
+			var smk_col := Color(0.10, 0.09, 0.09)
+			if vvdc_live.has("color_rgb") and vvdc_live["color_rgb"] is Color:
+				smk_col = vvdc_live["color_rgb"]
+			var stm_frac := float(vvdc_live.get("steam_fraction", 0.0)) if _last_in_smoke else 0.0
+			var fire_gl := clampf(float(vvdc_live.get("flame_intensity", 0.0)), 0.0, 1.0) if _last_in_smoke else 0.0
+			var tic_fs: bool = tactical_tools != null and tactical_tools.has_method("is_tic_fullscreen") and bool(tactical_tools.call("is_tic_fullscreen"))
+			scba_mask_overlay.call("update_mask_state", {
+				"air_frac": float(scba_tel.get("air_frac", 1.0)),
+				"air_psi": float(scba_tel.get("air_psi", 4500.0)),
+				"pass_state": str(scba_tel.get("pass_state_name", "ARMED")),
+				"smoke_density": smk_dens,
+				"smoke_color": smk_col,
+				"steam_fraction": stm_frac,
+				"temp_c": float(vvdc_live.get("temp_upper_c", 22.0)) if _last_in_smoke else 22.0,
+				"wetness": 0.65 if player.is_spraying_hose else (weather_ctrl.rain_intensity * 0.45 if weather_ctrl else 0.0),
+				"exhale_pulse": float(scba_tel.get("exhale_fog_pulse", 0.0)),
+				"fire_glow": fire_gl,
+				"tic_fullscreen": tic_fs,
+			})
+		if tactile_wall and tactile_wall.has_method("set_visibility_obscure"):
+			tactile_wall.call("set_visibility_obscure", obscure, on_air_now)
+		# V15F Roof Sounding Mode & Thermal Collapse Fall-Through
+		if roof_sounding and roof_sounding.has_method("tick"):
+			roof_sounding.call("tick", delta, player.global_position, -player.global_transform.basis.z, player.is_on_floor(), player.equipped_tool_id, Input.is_key_pressed(KEY_SHIFT))
+			if player.has_method("set_roof_sounding_mode") and roof_sounding.has_method("is_in_sounding_mode"):
+				player.call("set_roof_sounding_mode", bool(roof_sounding.call("is_in_sounding_mode")))
+		# V15F RIT Live Target Tracking & Crew Reading-Smoke Reactions
+		if pfr_crewmates:
+			if pfr_crewmates.get("rit_active") == true and pfr_crewmates.has_method("update_rit_target"):
+				pfr_crewmates.call("update_rit_target", player.global_position)
+			if pfr_crewmates.has_method("update_reading_smoke_reaction") and fire_engine:
+				pfr_crewmates.call("update_reading_smoke_reaction", vvdc_live, fire_engine.get_fire_center())
 		var in_t := true if turnout_ctrl.get("is_in_turnouts") == true else false
 		if in_t != _last_locker_in_turnouts:
 			_last_locker_in_turnouts = in_t
@@ -2653,8 +3159,26 @@ func _process(delta: float) -> void:
 	var actor_pos := engine9.global_position if engine9.is_driven else player.global_position
 	if collision_streamer:
 		collision_streamer.update_around(actor_pos)
+	if interior_furniture_physics and interior_furniture_physics.has_method("update_around"):
+		interior_furniture_physics.call("update_around", actor_pos)
+	if yard_physics and yard_physics.has_method("update_around"):
+		var y_vel: Vector3 = (-engine9.global_transform.basis.z * engine9.speed_mps) if (engine9 and engine9.is_driven) else (player.velocity if player else Vector3.ZERO)
+		var y_veh: bool = engine9 != null and engine9.is_driven
+		var brush: Dictionary = yard_physics.call("update_around", actor_pos, y_vel, y_veh, delta)
+		if player and player.is_active and not y_veh and bool(brush.get("in_brush", false)):
+			var bm := clampf(float(brush.get("speed_mult", 0.72)), 0.45, 1.0)
+			player.velocity.x *= lerpf(1.0, bm, clampf(delta * 10.0, 0.0, 1.0))
+			player.velocity.z *= lerpf(1.0, bm, clampf(delta * 10.0, 0.0, 1.0))
+			var pout: Vector3 = brush.get("push_out", Vector3.ZERO)
+			if pout.length_squared() > 0.0001:
+				player.velocity.x += pout.x * 2.2 * delta
+				player.velocity.z += pout.z * 2.2 * delta
 	if multimesh_world and engine9 and multimesh_world.has_method("apply_vehicle_wind_gust"):
 		multimesh_world.apply_vehicle_wind_gust(engine9.global_position, engine9.speed_mps)
+	if exposure_engine and exposure_engine.has_method("tick"):
+		exposure_engine.call("tick", delta, clampf(weather_ctrl.rain_intensity if weather_ctrl else 0.0, 0.0, 1.0))
+	if utility_grid and utility_grid.has_method("check_hazard_near") and player and player.is_active and not engine9.is_driven:
+		utility_grid.call("check_hazard_near", player.global_position)
 
 	if audio_mgr:
 		var dist_e9 := player.global_position.distance_to(engine9.global_position)
@@ -2677,7 +3201,15 @@ func _process(delta: float) -> void:
 			var f_act := bool(fs_aud.get("active", false))
 			var f_int := clampf(1.0 - float(fs_aud.get("knockdown_pct", 0.0)) / 100.0, 0.0, 1.0) if f_act else 0.0
 			var f_dist := actor_pos.distance_to(fire_engine.get_fire_center()) if f_act else 999.0
-			audio_mgr.call("set_fire_audio", f_int, f_dist)
+			if audio_mgr.has_method("set_fire_vvdc_audio") and fire_engine.has_method("get_vvdc_state"):
+				var vvdc_aud: Dictionary = fire_engine.call("get_vvdc_state") if f_act else {}
+				audio_mgr.call("set_fire_vvdc_audio", vvdc_aud, f_dist)
+			else:
+				audio_mgr.call("set_fire_audio", f_int, f_dist)
+			if post_fx and post_fx.has_method("set_active_fire_hdr_boost"):
+				post_fx.set_active_fire_hdr_boost(f_int * (1.0 - smoothstep(12.0, 60.0, f_dist)))
+		if reading_smoke_hud and reading_smoke_hud.has_method("set_actor_node"):
+			reading_smoke_hud.call("set_actor_node", engine9 if engine9.is_driven else player)
 
 	var disp_state := dispatch_mgr.update_tracking(delta, actor_pos)
 	if not _any_modal_open() and not _capture_mode and dispatch_mgr.has_method("tick_shift_auto_dispatch"):
@@ -2909,6 +3441,19 @@ func _refresh_hud(actor_pos: Vector3, act_cam: Camera3D, disp_state: Dictionary)
 			"on_air": on_air_b,
 			"air_psi": air_psi_f,
 		})
+	if hud and hud.has_method("update_scba_pass_status"):
+		var scba_t: Dictionary = turnout_ctrl.call("get_scba_pass_telemetry") if (turnout_ctrl and turnout_ctrl.has_method("get_scba_pass_telemetry")) else {}
+		var rs_stat: Dictionary = roof_sounding.call("get_sounding_status") if (roof_sounding and roof_sounding.has_method("get_sounding_status")) else {}
+		hud.update_scba_pass_status({
+			"on_air": on_air_b,
+			"air_psi": air_psi_f,
+			"breath_rate_bpm": float(scba_t.get("breath_rate_bpm", 14.0)),
+			"exertion_01": float(scba_t.get("exertion_01", 0.0)),
+			"pass_state": str(scba_t.get("pass_state_name", "OFF")),
+			"vibralert": bool(scba_t.get("vibralert_active", false)),
+			"roof_sounding_text": str(rs_stat.get("status_text", "")) if bool(rs_stat.get("in_sounding_mode", false)) else "",
+			"roof_sounding_severity": str(rs_stat.get("verdict", "")) if bool(rs_stat.get("in_sounding_mode", false)) else "",
+		})
 
 	hud.update_hud({
 		"mode": mode_s,
@@ -3023,6 +3568,8 @@ func _quiet_hud() -> void:
 
 ## Moves moving traffic within `radius` of `center` along its own lane until it is 90 m away, to the north where the lane allows.
 func _push_traffic(center: Vector3, radius: float = 75.0) -> void:
+	if civic_fleet and civic_fleet.has_method("clear_near"):
+		civic_fleet.call("clear_near", center, maxf(radius, 110.0))
 	if traffic_mgr == null:
 		return
 	var moved := false
@@ -3150,6 +3697,24 @@ func _wait_seconds(sec: float, on_frame: Callable = Callable()) -> void:
 func _run_v5_visual_and_collision_verification() -> void:
 	if "--v15a" in (OS.get_cmdline_args() + OS.get_cmdline_user_args()):
 		await _run_v15a_visual_verification()
+		return
+	if "--v15b" in (OS.get_cmdline_args() + OS.get_cmdline_user_args()):
+		await _run_v15b_visual_verification()
+		return
+	if "--v15c" in (OS.get_cmdline_args() + OS.get_cmdline_user_args()):
+		await _run_v15c_visual_verification()
+		return
+	if "--v15s" in (OS.get_cmdline_args() + OS.get_cmdline_user_args()):
+		await _run_v15s_visual_verification()
+		return
+	if "--v15fg" in (OS.get_cmdline_args() + OS.get_cmdline_user_args()):
+		await _run_v15fg_visual_verification()
+		return
+	if "--v15d-showcase" in (OS.get_cmdline_args() + OS.get_cmdline_user_args()):
+		await _run_v15d_showcase_capture()
+		return
+	if "--v15d-fix5" in (OS.get_cmdline_args() + OS.get_cmdline_user_args()):
+		await _run_v15d_fix5_capture()
 		return
 	var out_v13 := "/Users/anon/Documents/Station9FMA/renders/godot_v13_gameplay"
 	DirAccess.make_dir_recursive_absolute(out_v13)
@@ -3579,6 +4144,9 @@ func _save_frame(path: String) -> void:
 		return
 	await RenderingServer.frame_post_draw
 	var img := get_viewport().get_texture().get_image()
+	if img != null and not img.is_empty() and get_viewport().use_hdr_2d:
+		img.convert(Image.FORMAT_RGBA8)
+		img.linear_to_srgb()
 	if img == null or img.is_empty() or img.save_png(path) != OK:
 		push_warning("Capture not saved: " + path)
 
@@ -3736,4 +4304,1046 @@ func _run_v15a_visual_verification() -> void:
 	_restore_npcs()
 
 	print("=== V15 Wave 15A Live Metal 4.0 Verification Complete! Final FPS: %d ===" % Engine.get_frames_per_second())
+	get_tree().quit(0)
+
+
+func _tick_safety() -> void:
+	if safety == null or not engine9.is_driven or safety.is_open():
+		_red_ahead = false
+		return
+	var p := engine9.global_position
+	var fwd := -engine9.global_transform.basis.z
+	safety.check_vehicle_meter_impact(p, engine9.speed_mps, true, fwd)
+	if signal_ctrl and signal_ctrl.has_method("query_signal_ahead"):
+		var sig: Dictionary = signal_ctrl.query_signal_ahead(p, Vector2(fwd.x, fwd.z))
+		if _red_ahead and not bool(sig.get("active", false)):
+			safety.report_red_light_violation(world_data.find_nearest_street(p.x, p.z), engine9.speed_mps, false)
+		_red_ahead = bool(sig.get("active", false)) and int(sig.get("state", 0)) == TrafficSignalController.LightState.RED and float(sig.get("dist_m", 99.0)) < 8.0
+
+
+func _run_v15b_visual_verification() -> void:
+	var out_v15b := "/Users/anon/Documents/Station9FMA/renders/godot_v15b"
+	DirAccess.make_dir_recursive_absolute(out_v15b)
+	if hud and hud.controls_drawer:
+		hud.controls_drawer.visible = false
+	for _i in range(50):
+		await get_tree().process_frame
+	await _verify_jolt_collisions()
+
+	var z0 := world_data.st9_z0
+	var apron := Vector3(-34.0, z0, -6.0)
+
+	# 1. V15B_01: Predetermined Architectural Building Skeleton (16"-OC Douglas Fir Studs, Pink Batt, Copper Pipe & Romex!)
+	_clear_all_active_incident_state()
+	_set_capture_sky(16.2, WeatherLightingController.Weather.CLEAR, 0.25)
+	var h1713 := Vector3(-56.5, world_data.sample_height(-56.5, 9.5), 9.5)
+	if collision_streamer: collision_streamer.update_around(h1713)
+	for _i in range(10): await get_tree().process_frame
+	var w_aim := Vector3(-52.0, h1713.y + 1.35, 9.5)
+	var w_out := Vector3(1.0, 0.0, 0.0)
+	if destructible_mgr:
+		destructible_mgr.activate_building_near(h1713, "1713 SE 39th Ave")
+		# Raycast horizontally from open front walk (-45.5, 8.2) straight west into the clear east wall of 1713!
+		var sp_w := get_world_3d().direct_space_state
+		var wh := sp_w.intersect_ray(PhysicsRayQueryParameters3D.create(Vector3(-45.5, h1713.y + 1.4, 7.6), Vector3(-62.0, h1713.y + 1.4, 7.6), 2))
+		if not wh.is_empty():
+			w_aim = wh["position"] as Vector3
+			w_out = (wh["normal"] as Vector3).normalized()
+		# Hit 1 at w_aim peels drywall/siding revealing intact 16"-OC Douglas fir studs, pink batt & pipes; Hits 2-4 adjacent sever studs!
+		destructible_mgr.apply_tool_hit(w_aim + w_out * 1.6, -w_out, "fire_axe", 3.5)
+		var side_v := w_out.cross(Vector3.UP).normalized()
+		for _k in range(4):
+			destructible_mgr.apply_tool_hit(w_aim + side_v * 1.15 + w_out * 1.6, -w_out, "fire_axe", 3.5)
+		if destructible_mgr.has_method("get_skeleton_stats"):
+			print("  [V15-B1 Skeleton Stats] ", destructible_mgr.get_skeleton_stats())
+	var p_b1 := w_aim + w_out * 2.1 - w_out.cross(Vector3.UP).normalized() * 1.4
+	_pose_player(p_b1.x, p_b1.z, w_aim)
+	player.equip_tool("fire_axe")
+	_clear_npcs_near(h1713, 28.0)
+	_hero_view(w_aim + w_out * 2.55 + Vector3(0.0, 0.25, 0.0) + w_out.cross(Vector3.UP).normalized() * 0.5, w_aim + w_out.cross(Vector3.UP).normalized() * 0.45, 52.0)
+	_quiet_hud()
+	await _wait_and_snap(out_v15b + "/V15B_01_WallSkeleton_Studs_Batt_Pipes_Romex.png", 44)
+	var old_axe := player.unequip_tool()
+	if old_axe: old_axe.queue_free()
+	_end_hero_view()
+
+	# 2. V15B_02: BeamNG-Inspired Stage 3 Multi-Hit Car Crash (Detached Bumper, Sheared Wheel, Open Hood/Doors, SRS Airbag & Car Fire!)
+	_clear_all_active_incident_state()
+	_set_capture_sky(17.2, WeatherLightingController.Weather.CLEAR, 0.28)
+	var mvc_d: Dictionary = crash_physics.spawn_mvc_scene(0) if crash_physics else {}
+	var mpos: Vector3 = mvc_d.get("pos", Vector3(-35.0, z0, -148.0))
+	if crash_physics and crash_physics.has_method("apply_repeated_impact_to_nearest"):
+		crash_physics.apply_repeated_impact_to_nearest(mpos, Vector3(0.0, 0.0, -1.0), 17.5)
+		for _f in range(8): await get_tree().physics_frame
+		crash_physics.apply_repeated_impact_to_nearest(mpos, Vector3(0.7, 0.0, -0.7).normalized(), 21.0)
+		for _f in range(8): await get_tree().physics_frame
+		crash_physics.apply_repeated_impact_to_nearest(mpos, Vector3(-0.6, 0.0, -0.8).normalized(), 22.0)
+		if crash_physics.has_method("get_crash_damage_summary"):
+			print("  [V15-B2 Crash Summary] ", crash_physics.get_crash_damage_summary())
+	_push_traffic(mpos, 85.0)
+	_clear_npcs_near(mpos, 26.0)
+	for _i in range(45): await get_tree().physics_frame
+	_hero_view(mpos + Vector3(6.8, 2.35, 7.6), mpos + Vector3(0.0, 0.85, 0.0), 50.0)
+	_quiet_hud()
+	await _wait_and_snap(out_v15b + "/V15B_02_BeamNG_Stage3_MultiHit_CarCrash_Fire.png", 44)
+	_end_hero_view()
+
+	# 3. V15B_03: Whole Falling Douglas Fir Tree (Off Jagged Stump) + 12m Exploding Sheared Fire Hydrant Geyser!
+	_clear_all_active_incident_state()
+	_set_capture_sky(16.6, WeatherLightingController.Weather.CLEAR, 0.24)
+	var hyd_d := world_data.find_nearest_hydrant(-34.0, -34.0)
+	var hpos: Vector3 = hyd_d["pos"]
+	hpos.y = world_data.sample_height(hpos.x, hpos.z)
+	if world_fx and world_fx.has_method("check_vehicle_impacts"):
+		world_fx.check_vehicle_impacts(hpos + Vector3(0.0, 0.6, 0.0), Vector3(0.0, 0.0, -15.0), 2.4, true)
+		# Also fell the nearest tree to that block so BOTH whole falling tree & 12m hydrant geyser shine together!
+		var best_tp := Vector3.INF
+		var best_td := 9999.0
+		for pid: int in world_fx._props_near(hpos, 28.0):
+			var pt: Variant = world_fx._prop_target(pid)
+			if pt != null and pt.kind == "tree":
+				var tp: Vector3 = pt.xf.origin
+				var dd := tp.distance_to(hpos)
+				if dd > 3.0 and dd < best_td:
+					best_td = dd
+					best_tp = tp
+		if best_tp.is_finite():
+			world_fx.check_vehicle_impacts(best_tp + Vector3(0.0, 1.0, 0.0), Vector3(14.0, 0.0, 2.0), 2.4, true)
+			print("  [V15-B3 Tree & Hydrant] hydrant=%s tree=%s (dist=%.1fm)" % [str(hpos), str(best_tp), best_td])
+	_push_traffic(hpos, 90.0)
+	_clear_npcs_near(hpos, 26.0)
+	await _wait_seconds(2.8)
+	# Stand cleanly in the wide open center lanes of SE Cesar Chavez Blvd looking straight west at the 12m geyser & fallen whole tree!
+	_pose_player(-34.8, hpos.z + 4.5, hpos + Vector3(0.0, 3.8, 0.0))
+	_hero_view(Vector3(-31.8, hpos.y + 4.2, hpos.z + 14.5), hpos + Vector3(1.5, 3.6, 1.5), 56.0)
+	_quiet_hud()
+	await _wait_and_snap(out_v15b + "/V15B_03_WholeFallingTree_And_12m_HydrantGeyser.png", 44)
+	_end_hero_view()
+
+	# 4. V15B_04: Authentic Sculpted NW Natural 4-Dial Glass-Dome Gas Meter + PGE Electric Glass-Dome Meter + 100% LEL HUD!
+	_clear_all_active_incident_state()
+	_set_capture_sky(16.8, WeatherLightingController.Weather.CLEAR, 0.30)
+	var m_pos := Vector3(-52.0, z0, -6.0)
+	var m_yaw := 0.0
+	if safety and safety.has_method("get_meter"):
+		var gm: Dictionary = safety.get_meter(0)
+		if gm.has("pos"): m_pos = gm["pos"] as Vector3
+		if gm.has("yaw"): m_yaw = float(gm["yaw"])
+		var r_res: Dictionary = safety.rupture_gas_meter_near(m_pos, 14.0, true)
+		print("  [V15-B4 Gas Meter Rupture] ", r_res)
+		if r_res.has("pos"): m_pos = r_res["pos"] as Vector3
+	if tactical_tools and tactical_tools.has_method("set_gas_meter_visible"):
+		tactical_tools.set_gas_meter_visible(true)
+	var m_fwd := Vector3(sin(m_yaw), 0.0, cos(m_yaw)).normalized()
+	var m_side := Vector3(m_fwd.z, 0.0, -m_fwd.x)
+	_pose_player(m_pos.x + m_fwd.x * 2.4 - m_side.x * 1.4, m_pos.z + m_fwd.z * 2.4 - m_side.z * 1.4, m_pos + Vector3(0.0, 0.85, 0.0))
+	for _i in range(25): await get_tree().process_frame
+	# Tight 45-degree hero framing showing BOTH the NW Natural AC-250 gas meter (with glass 4-dial dome) AND the adjacent PGE glass-dome electric meter!
+	_hero_view(m_pos + m_fwd * 2.6 + m_side * 1.15 + Vector3(0.0, 1.35, 0.0), m_pos + m_side * 0.55 + Vector3(0.0, 0.92, 0.0), 46.0)
+	_quiet_hud()
+	await _wait_and_snap(out_v15b + "/V15B_04_RupturedGasMeter_LEL100_And_Plume.png", 44)
+	if tactical_tools and tactical_tools.has_method("set_gas_meter_visible"):
+		tactical_tools.set_gas_meter_visible(false)
+	_end_hero_view()
+
+	# 5. V15B_05: High-Detail 19-Bone Skeleton3D Portland Citizens + Live Jolt Articulated Ragdoll Launch!
+	_clear_all_active_incident_state()
+	_restore_npcs()
+	_set_capture_sky(16.0, WeatherLightingController.Weather.CLEAR, 0.25)
+	var npc_center := Vector3(-39.0, z0, -18.0)
+	if living_npcs and not living_npcs.npcs.is_empty():
+		# Pick an active visible citizen near Station 9 / Chavez sidewalk and stage 3 visible citizens nearby + trigger 1 ragdoll!
+		var picked: Array = []
+		for n in living_npcs.npcs:
+			if n.body != null and is_instance_valid(n.body) and n.pivot != null and n.pivot.visible:
+				picked.append(n)
+				if picked.size() >= 4: break
+		if not picked.is_empty():
+			npc_center = picked[0].body.global_position
+			# Keep picked[1..3] standing cleanly 4.2-6.5 m clear of the impact box showing crisp Skeleton3D anatomy/animation, and launch ONLY picked[0] with Jolt ragdoll!
+			for k in range(1, picked.size()):
+				var ox := 4.4 + float(k - 1) * 1.65
+				var oz := -1.2 + float(k % 2) * 1.8
+				var sy := world_data.sample_height(npc_center.x + ox, npc_center.z + oz)
+				picked[k].body.global_position = Vector3(npc_center.x + ox, sy, npc_center.z + oz)
+			var hits: Array = living_npcs.check_vehicle_impacts(npc_center, Vector3(0.0, 0.0, -12.0), Vector3(1.4, 1.8, 1.8), true)
+			print("  [V15-B5 Skeleton3D & Ragdoll] struck=%d center=%s" % [hits.size(), str(npc_center)])
+	for _i in range(38): await get_tree().physics_frame
+	if safety and safety.has_method("continue_scene_aid"):
+		safety.continue_scene_aid()
+	_hero_view(npc_center + Vector3(6.8, 2.2, 6.2), npc_center + Vector3(2.0, 0.9, -2.5), 50.0)
+	_quiet_hud()
+	await _wait_and_snap(out_v15b + "/V15B_05_Skeleton3D_Citizens_And_JoltRagdoll.png", 40)
+	_end_hero_view()
+
+	# 6. V15B_06: PF&R Office of the Safety Officer / NFPA 1500 Safety Investigation & Disciplinary Debrief!
+	_push_traffic(Vector3(-34.0, z0, -4.0), 120.0)
+	_clear_npcs_near(Vector3(-34.0, z0, -4.0), 40.0)
+	if safety and safety.has_method("show_investigation_debrief"):
+		safety.report_building_crash(Vector3(-52.0, z0, -6.0), 13.5, true)
+		safety.report_civilian_struck("Jordan Vance", npc_center, "vehicle_engine9", 12.0, true)
+		safety.show_investigation_debrief()
+	_hero_view(Vector3(-34.0, z0 + 2.2, -1.0), Vector3(-24.0, z0 + 1.5, -5.0), 50.0)
+	_quiet_hud()
+	await _wait_and_snap(out_v15b + "/V15B_06_PFR_SafetyAccountability_InvestigationDebrief.png", 40)
+	if safety and safety.has_method("reset_shift_record"):
+		safety.reset_shift_record()
+	_end_hero_view()
+
+	print("=== V15 Wave 15B Live Metal 4.0 Verification Complete! Final FPS: %d ===" % Engine.get_frames_per_second())
+	get_tree().quit(0)
+
+
+func _run_v15c_visual_verification() -> void:
+	var out_v15c := "/Users/anon/Documents/Station9FMA/renders/godot_v15c"
+	DirAccess.make_dir_recursive_absolute(out_v15c)
+	if hud and hud.controls_drawer:
+		hud.controls_drawer.visible = false
+	for _i in range(50):
+		await get_tree().process_frame
+	await _verify_jolt_collisions()
+
+	var z0 := world_data.st9_z0
+
+	# 1. V15C_01: Street-View Hero Hawthorne Fred Meyer (3805 SE Hawthorne) — NE North Parking Lot & Roof Deck Hero Angle!
+	_clear_all_active_incident_state()
+	_set_capture_sky(17.1, WeatherLightingController.Weather.CLEAR, 0.24)
+	var fm_target := Vector3(-112.0, world_data.sample_height(-112.0, -245.0) + 4.0, -245.0)
+	if collision_streamer: collision_streamer.update_around(fm_target)
+	_push_traffic(fm_target, 120.0)
+	_clear_npcs_near(fm_target, 45.0)
+	_hero_view(Vector3(-52.0, world_data.sample_height(-52.0, -326.0) + 13.5, -326.0), fm_target, 54.0)
+	_quiet_hud()
+	await _wait_and_snap(out_v15c + "/V15C_01_Hawthorne_FredMeyer_Hero_ParkingLot.png", 44)
+	_end_hero_view()
+
+	# 2. V15C_02: Coe Circle Gilded Bronze Joan of Arc Equestrian Statue (NE Chavez & Glisan — clean between lamps!)
+	_set_capture_sky(17.2, WeatherLightingController.Weather.CLEAR, 0.22)
+	var joan_p := Vector3(-53.05, world_data.sample_height(-53.05, -1742.76), -1742.76)
+	if collision_streamer: collision_streamer.update_around(joan_p)
+	_push_traffic(joan_p, 110.0)
+	_hero_view(Vector3(-46.5, joan_p.y + 4.2, -1725.0), joan_p + Vector3(0.0, 3.6, 0.0), 46.0)
+	_quiet_hud()
+	await _wait_and_snap(out_v15c + "/V15C_02_CoeCircle_JoanOfArc_Monument.png", 44)
+	_end_hero_view()
+
+	# 3. V15C_03: Laurelhurst 1910 Sandstone Arched Gates (NE Chavez & Stark)!
+	_set_capture_sky(16.8, WeatherLightingController.Weather.CLEAR, 0.22)
+	var gate_p := Vector3(-46.55, world_data.sample_height(-46.55, -974.0), -974.0)
+	if collision_streamer: collision_streamer.update_around(gate_p)
+	_push_traffic(gate_p, 110.0)
+	_hero_view(Vector3(-55.5, gate_p.y + 3.4, -956.0), gate_p + Vector3(0.0, 2.5, 0.0), 50.0)
+	_quiet_hud()
+	await _wait_and_snap(out_v15c + "/V15C_03_Laurelhurst_SandstoneGates.png", 44)
+	_end_hero_view()
+
+	# 4. V15C_04: Far-Cry PNW Vegetation Volume + Roof-Clear 1705 SE 39th + Portland Bins + Micro-Landscaping!
+	_set_capture_sky(16.8, WeatherLightingController.Weather.CLEAR, 0.24)
+	var pnw_p := Vector3(-56.0, world_data.sample_height(-56.0, -6.0), -6.0)
+	if collision_streamer: collision_streamer.update_around(pnw_p)
+	_push_traffic(pnw_p, 110.0)
+	_pose_player(-43.0, -4.0, pnw_p + Vector3(0.0, 2.5, 0.0))
+	_hero_view(Vector3(-34.5, pnw_p.y + 3.2, 2.5), pnw_p + Vector3(-2.0, 2.6, -4.0), 52.0)
+	_quiet_hud()
+	await _wait_and_snap(out_v15c + "/V15C_04_FarCry_PNW_Foliage_RoofClear_MicroLandscaping.png", 44)
+	_end_hero_view()
+
+	# 5. V15C_05: SE Cesar Chavez Blvd Real Named Storefronts + Furnished Interiors + PGE Utility Grid & Portland Bins!
+	_set_capture_sky(18.6, WeatherLightingController.Weather.CLEAR, 0.28)
+	var chavez_p := Vector3(-58.0, world_data.sample_height(-58.0, -425.0), -425.0)
+	if collision_streamer: collision_streamer.update_around(chavez_p)
+	_push_traffic(chavez_p, 110.0)
+	_hero_view(Vector3(-36.5, chavez_p.y + 2.8, -408.0), Vector3(-58.0, chavez_p.y + 2.6, -425.0), 52.0)
+	_quiet_hud()
+	await _wait_and_snap(out_v15c + "/V15C_05_Chavez_RealStorefronts_UtilityGrid_Bins.png", 44)
+	_end_hero_view()
+
+	# 6. V15C_06: Engine 9 Cab Clearcoat Cohesion + AAA Animated Crewmates + Station 9 Hero (ZERO photobomb traffic!)
+	_set_capture_sky(17.2, WeatherLightingController.Weather.CLEAR, 0.24)
+	engine9.position = Vector3(-26.2, z0 + 0.08, -4.55)
+	engine9.rotation.y = PI * 0.5
+	engine9.strobes_on = true
+	_push_traffic(Vector3(-32.0, z0, -5.0), 120.0)
+	_clear_npcs_near(Vector3(-32.0, z0, -5.0), 42.0)
+	_pose_player(-33.5, -7.8, engine9.global_position + Vector3(0.0, 1.4, 0.0))
+	_hero_view(Vector3(-37.8, z0 + 2.25, -1.8), Vector3(-25.8, z0 + 1.55, -5.2), 52.0)
+	_quiet_hud()
+	await _wait_and_snap(out_v15c + "/V15C_06_Engine9_Clearcoat_AAACrew_AgX_HDR.png", 44)
+	engine9.strobes_on = false
+	_end_hero_view()
+
+	print("=== V15 Wave 15C Live Metal 4.0 Verification Complete! Final FPS: %d ===" % Engine.get_frames_per_second())
+	get_tree().quit(0)
+
+
+func _run_v15s_visual_verification() -> void:
+	var out_v15s := "/Users/anon/Documents/Station9FMA/renders/godot_v15s"
+	DirAccess.make_dir_recursive_absolute(out_v15s)
+	if hud and hud.controls_drawer:
+		hud.controls_drawer.visible = false
+	for _i in range(50):
+		await get_tree().process_frame
+	await _verify_jolt_collisions()
+
+	# Unobstructed Hero Craftsman House: 1737 SE 39th Ave (-58.0, 45.3) — ZERO front-corridor trees!
+	var house_pos := Vector3(-58.0, world_data.sample_height(-58.0, 45.3), 45.3)
+	var fire_addr := "1737 SE 39th Ave"
+	if collision_streamer: collision_streamer.update_around(house_pos)
+	for _i in range(10): await get_tree().process_frame
+	_push_traffic(house_pos, 125.0)
+	_clear_npcs_near(house_pos, 45.0)
+
+	# Prime house fire at 1737 SE 39th Ave with clean Battalion Chief 360° street-level vantage!
+	_set_capture_sky(18.7, WeatherLightingController.Weather.OVERCAST, 0.42)
+	var cam_from := Vector3(-34.0, house_pos.y + 2.8, 49.5)
+	var cam_look := house_pos + Vector3(0.0, 3.1, 0.0)
+	if destructible_mgr:
+		destructible_mgr.activate_building_near(house_pos, fire_addr)
+	if fire_engine:
+		fire_engine.ignite_structure_at(house_pos, fire_addr)
+	if reading_smoke_hud and reading_smoke_hud.has_method("set_overlay_enabled"):
+		reading_smoke_hud.call("set_overlay_enabled", true)
+
+	var scenarios := [
+		["incipient", "V15S_01_Incipient_LaminarLightGrey.png", 1.2],
+		["attic_eave_push", "V15S_02_AtticEavePush_BrownWoodSmoke.png", 1.4],
+		["vent_limited_pumping", "V15S_03_VentLimited_PumpingBlackSmoke.png", 1.6],
+		["door_open_flashover", "V15S_04_DoorOpen_FlowPath_HDR_Flashover.png", 1.4],
+		["pre_backdraft", "V15S_05_Backdraft_HDR_FireballExplosion.png", 1.2],
+		["water_steam_shift", "V15S_06_ChiefWaterRead_WhiteSteam_BrownEaves.png", 1.5],
+	]
+
+	for sc_entry in scenarios:
+		var sc_name: String = sc_entry[0]
+		var fname: String = sc_entry[1]
+		var wait_s: float = float(sc_entry[2])
+		_push_traffic(house_pos, 125.0)
+		_clear_npcs_near(house_pos, 45.0)
+		if exposure_engine and exposure_engine.has_method("reset_all"):
+			exposure_engine.call("reset_all")
+		if fire_engine and fire_engine.has_method("preset_reading_smoke_scenario"):
+			var res: Dictionary = fire_engine.call("preset_reading_smoke_scenario", sc_name, true)
+			if sc_name == "door_open_flashover" and fire_engine.zone_dynamics != null:
+				# Step ODE cleanly to true flashover (>= 620C) so HDR flames lick out doorway & windows!
+				for _st in range(45):
+					fire_engine._step_fire(0.20)
+					if fire_engine.zone_dynamics.flashover_active:
+						break
+			elif sc_name == "pre_backdraft" and fire_engine.zone_dynamics != null:
+				var door_id: String = fire_engine.zone_dynamics._first_vent("door")
+				if door_id != "":
+					fire_engine.zone_dynamics.open_vent(door_id)
+				# Step right to exact peak backdraft detonation fireball (stage 2)!
+				for _bd in range(40):
+					fire_engine._step_fire(0.10)
+					if int(fire_engine.zone_dynamics.get_vvdc_state().get("backdraft_stage", 0)) == 2:
+						break
+			elif sc_name == "water_steam_shift" and fire_engine.zone_dynamics != null:
+				fire_engine.zone_dynamics.apply_water(180.0, 125.0, 2.2)
+				for _ws in range(12):
+					fire_engine._step_fire(0.12)
+				fire_engine.apply_water_stream(Vector3(-47.5, house_pos.y + 1.35, 45.8), (house_pos + Vector3(2.2, 1.5, 0.0) - Vector3(-47.5, house_pos.y + 1.35, 45.8)).normalized(), 0.25, 125.0)
+			var vv_now: Dictionary = fire_engine.get_vvdc_state() if fire_engine.has_method("get_vvdc_state") else res
+			print("  [V15S Scenario %s] regime=%s T=%.0fC O2=%.1f%% HRR=%.0fkW" % [
+				sc_name, str(vv_now.get("stage", vv_now.get("regime_name", vv_now.get("regime", "")))),
+				float(vv_now.get("temp_upper_c", 0.0)), float(vv_now.get("o2_pct", 20.9)), float(vv_now.get("hrr_kw", 0.0))
+			])
+		if sc_name == "water_steam_shift":
+			_pose_player(-47.5, 45.8, house_pos + Vector3(0.0, 1.6, 0.0), true)
+			if turnout_ctrl: turnout_ctrl.set_turnouts_immediate(true)
+		else:
+			_pose_player(-43.5, 48.0, cam_look)
+		_hero_view(cam_from, cam_look, 52.0)
+		_quiet_hud()
+		await _wait_seconds(wait_s)
+		if sc_name == "water_steam_shift" and fire_engine:
+			fire_engine.apply_water_stream(Vector3(-47.5, house_pos.y + 1.35, 45.8), (house_pos + Vector3(2.2, 1.5, 0.0) - Vector3(-47.5, house_pos.y + 1.35, 45.8)).normalized(), 0.25, 125.0)
+		if reading_smoke_hud and reading_smoke_hud.has_method("update_from_fire_source"):
+			reading_smoke_hud.call("update_from_fire_source", fire_engine, 24.0)
+		await _wait_and_snap(out_v15s + "/" + fname, 14)
+		_end_hero_view()
+
+	if reading_smoke_hud and reading_smoke_hud.has_method("set_overlay_enabled"):
+		reading_smoke_hud.call("set_overlay_enabled", false)
+	print("=== V15S Volumetric Reading-Smoke & HDR Live Metal 4.0 Verification Complete! Final FPS: %d ===" % Engine.get_frames_per_second())
+	get_tree().quit(0)
+
+
+func _run_v15fg_visual_verification() -> void:
+	var out_v15fg := "/Users/anon/Documents/Station9FMA/renders/godot_v15fg"
+	DirAccess.make_dir_recursive_absolute(out_v15fg)
+	if hud and hud.controls_drawer:
+		hud.controls_drawer.visible = false
+	for _i in range(50):
+		await get_tree().process_frame
+
+	var z0 := world_data.st9_z0
+	var house_pos := Vector3(-58.0, world_data.sample_height(-58.0, 45.3), 45.3)
+	if collision_streamer: collision_streamer.update_around(house_pos)
+	for _i in range(10): await get_tree().process_frame
+	_push_traffic(house_pos, 120.0)
+	_clear_npcs_near(house_pos, 40.0)
+
+	# 1. V15FG_01: 1P SCBA Facepiece Visor INSIDE burning room + Organic Steam Droplets + Dark Smoke + Fire Glow + Wall-Hug HUD!
+	_set_capture_sky(19.2, WeatherLightingController.Weather.OVERCAST, 0.45)
+	if destructible_mgr: destructible_mgr.activate_building_near(house_pos, "1737 SE 39th Ave")
+	if fire_engine:
+		fire_engine.ignite_structure_at(house_pos, "1737 SE 39th Ave")
+		if fire_engine.has_method("preset_reading_smoke_scenario"):
+			fire_engine.call("preset_reading_smoke_scenario", "door_open_flashover", true)
+			for _f1 in range(25): fire_engine._step_fire(0.20)
+	# Stand crouched inside the room beside a solid wall looking toward the fire seat!
+	_pose_player(-55.2, 46.8, house_pos + Vector3(-2.5, 1.8, -1.2), true)
+	if turnout_ctrl:
+		turnout_ctrl.set_turnouts_immediate(true)
+	if player and player.has_method("force_first_person_mask"):
+		player.call("force_first_person_mask", true)
+	if scba_mask_overlay and scba_mask_overlay.has_method("set_mask_active"):
+		scba_mask_overlay.call("set_mask_active", true)
+		scba_mask_overlay.call("update_mask_state", {
+			"air_frac": 0.42, "air_psi": 1890.0, "pass_state": "PRE_ALARM",
+			"smoke_density": 0.56, "smoke_color": Color(0.08, 0.07, 0.07),
+			"steam_fraction": 0.58, "temp_c": 310.0, "wetness": 0.72,
+			"exhale_pulse": 0.45, "fire_glow": 0.68, "tic_fullscreen": false,
+		})
+	if tactile_wall and tactile_wall.has_method("set_visibility_obscure"):
+		tactile_wall.call("set_visibility_obscure", 0.78, true)
+	if hud and hud.has_method("update_scba_pass_status"):
+		hud.update_scba_pass_status({
+			"on_air": true, "air_psi": 1890.0, "breath_rate_bpm": 31.0,
+			"exertion_01": 0.78, "pass_state": "PRE_ALARM", "vibralert": false,
+			"roof_sounding_text": "", "roof_sounding_severity": "",
+		})
+	_quiet_hud()
+	await _wait_seconds(0.8)
+	await _wait_and_snap(out_v15fg + "/V15FG_01_1P_SCBA_Mask_SteamDroplets_WallHug.png", 18)
+	if scba_mask_overlay and scba_mask_overlay.has_method("set_mask_active"):
+		scba_mask_overlay.call("set_mask_active", false)
+	if player and player.has_method("force_first_person_mask"):
+		player.call("force_first_person_mask", false)
+
+	# 2. V15FG_02: Compact [M] Live Mic MAYDAY LUNAR Card + Glowing PASS Strobe + Approaching RIT Crew!
+	_set_capture_sky(18.6, WeatherLightingController.Weather.OVERCAST, 0.40)
+	_push_traffic(house_pos, 120.0)
+	_pose_player(-48.5, 45.3, house_pos + Vector3(0.0, 2.2, 0.0))
+	if player.character and player.character.has_method("set_pass_led_visual"):
+		player.character.call("set_pass_led_visual", 3, Color(1.0, 0.08, 0.04), 6.5)
+	if pfr_crewmates and pfr_crewmates.has_method("deploy_rit_rescue"):
+		pfr_crewmates.call("deploy_rit_rescue", player.global_position, {"trigger": "roof_collapse"})
+	if mayday_voice and mayday_voice.has_method("trigger_or_toggle_mayday"):
+		mayday_voice.call("trigger_or_toggle_mayday", {
+			"pos": player.global_position, "unit": "ENGINE 9", "name": "FF ENGINE 9",
+			"assignment": "ROOF COLLAPSE — 1737 SE 39TH", "air_psi": 1350, "air_pct": 30.0,
+			"resources": "RIT TEAM, SPARE AIR, LADDER",
+		})
+	if hud and hud.has_method("update_scba_pass_status"):
+		hud.update_scba_pass_status({
+			"on_air": true, "air_psi": 1350.0, "breath_rate_bpm": 36.0,
+			"exertion_01": 0.92, "pass_state": "FULL_ALARM", "vibralert": true,
+			"roof_sounding_text": "CRITICAL DECK — COLLAPSE IMMINENT! BACK OFF!", "roof_sounding_severity": "critical",
+		})
+	_hero_view(Vector3(-39.5, house_pos.y + 2.4, 51.0), Vector3(-51.0, house_pos.y + 1.5, 45.3), 50.0)
+	_quiet_hud()
+	await _wait_seconds(1.2)
+	await _wait_and_snap(out_v15fg + "/V15FG_02_Mayday_LUNAR_PASS_Strobe_RIT.png", 18)
+	if mayday_voice and mayday_voice.has_method("reset_mayday"):
+		mayday_voice.call("reset_mayday")
+	_end_hero_view()
+
+	# 3. V15FG_03: SFPE Radiant Heat Exposure (Real Flashover -> Blistered Exposure B Siding, Melted Green/Blue Portland Bins & Spread!)
+	_clear_all_active_incident_state()
+	_set_capture_sky(18.8, WeatherLightingController.Weather.OVERCAST, 0.42)
+	_push_traffic(house_pos, 120.0)
+	if destructible_mgr: destructible_mgr.activate_building_near(house_pos, "1737 SE 39th Ave")
+	if fire_engine:
+		fire_engine.ignite_structure_at(house_pos, "1737 SE 39th Ave")
+		if fire_engine.has_method("preset_reading_smoke_scenario"):
+			fire_engine.call("preset_reading_smoke_scenario", "door_open_flashover", true)
+			for _ef in range(45):
+				fire_engine._step_fire(0.20)
+				if fire_engine.zone_dynamics and fire_engine.zone_dynamics.flashover_active:
+					break
+	if exposure_engine and exposure_engine.has_method("tick"):
+		for _et in range(120):
+			exposure_engine.call("tick", 0.25, 0.0)
+		print("  [V15G Exposure Summary] ", exposure_engine.call("get_exposure_summary"))
+	_hero_view(Vector3(-38.5, house_pos.y + 2.8, 55.5), house_pos + Vector3(0.0, 2.2, 4.0), 52.0)
+	_quiet_hud()
+	await _wait_and_snap(out_v15fg + "/V15FG_03_RadiantHeat_Exposure_MeltedBins_Spread.png", 24)
+	_end_hero_view()
+
+	# 4. V15FG_04: PGE Pole-Mounted Transformer, 3-Tier Overhead Utility Lines, Brilliant Blue-White Downed Arc & PGE Bucket Truck (ZERO wet asphalt campfire!)
+	_clear_all_active_incident_state()
+	_set_capture_sky(20.6, WeatherLightingController.Weather.RAIN, 0.85)
+	var arc_pos := Vector3(-42.5, z0, -72.0)
+	_push_traffic(arc_pos, 120.0)
+	_clear_npcs_near(arc_pos, 45.0)
+	if utility_grid and utility_grid.has_method("snap_powerline_near"):
+		var dl: Dictionary = utility_grid.call("snap_powerline_near", arc_pos, "fire_heat", true, "intermittent_arc")
+		print("  [V15G Downed Powerline] ", dl)
+		if dl.has("pos"): arc_pos = dl["pos"] as Vector3
+		if utility_grid.has_method("force_arc_now"):
+			utility_grid.call("force_arc_now", int(dl.get("line_id", -1)), 3.5)
+	if civic_fleet and civic_fleet.has_method("dispatch_pge_bucket_truck"):
+		civic_fleet.call("dispatch_pge_bucket_truck", arc_pos, Vector3(0.0, 0.0, -1.0), true)
+	_hero_view(arc_pos + Vector3(11.5, 3.6, 13.5), arc_pos + Vector3(-1.5, 2.8, -2.0), 52.0)
+	_quiet_hud()
+	await _wait_seconds(0.8)
+	await _wait_and_snap(out_v15fg + "/V15FG_04_PGE_Transformers_3TierWires_DownedArc.png", 18)
+	_end_hero_view()
+
+	print("=== V15FG SCBA/Mayday/Exposure/Powerline Verification Complete! Final FPS: %d ===" % Engine.get_frames_per_second())
+	get_tree().quit(0)
+
+
+func _snap_anim_frames(dir_path: String, count: int, step_fn: Callable, settle_frames: int = 2) -> void:
+	DirAccess.make_dir_recursive_absolute(dir_path)
+	for i in range(count):
+		var t_norm := float(i) / float(maxi(count - 1, 1))
+		step_fn.call(i, t_norm)
+		for _f in range(settle_frames):
+			await get_tree().process_frame
+		await _save_frame("%s/f_%02d.png" % [dir_path, i])
+
+
+func _run_v15d_showcase_capture() -> void:
+	var out_d := "/Users/anon/Documents/Station9FMA/renders/godot_v15_truelife"
+	DirAccess.make_dir_recursive_absolute(out_d)
+	if hud and hud.controls_drawer:
+		hud.controls_drawer.visible = false
+	for _i in range(50):
+		await get_tree().process_frame
+	await _verify_jolt_collisions()
+
+	var z0 := world_data.st9_z0
+	var house_pos := Vector3(-58.0, world_data.sample_height(-58.0, 45.3), 45.3)
+	var fire_addr := "1737 SE 39th Ave"
+
+	# ── 1. HERO: Engine 9 Solid-Mass Roll-Up Slats, BlowHard BH-20 PPV, AAA Crew & Clean Studio HUD (Top-Right Minimap!) ──
+	_clear_all_active_incident_state()
+	_set_capture_sky(17.1, WeatherLightingController.Weather.CLEAR, 0.24)
+	engine9.position = Vector3(-26.2, z0 + 0.08, -4.55)
+	engine9.rotation.y = PI * 0.5
+	engine9.strobes_on = true
+	if rig_compartments:
+		rig_compartments.open_all_bays_for_showcase(true, true)
+		rig_compartments.update_wheels(3.0, 0.44, 0.12)
+	if overhaul_ctrl and overhaul_ctrl.has_method("interact"):
+		overhaul_ctrl.call("interact", Vector3(-31.8, z0, -2.5), Vector3(1.0, 0.0, -0.35).normalized())
+	_push_traffic(Vector3(-32.0, z0, -5.0), 125.0)
+	_clear_npcs_near(Vector3(-32.0, z0, -5.0), 42.0)
+	_pose_player(-33.5, -7.8, engine9.global_position + Vector3(0.0, 1.4, 0.0))
+	_hero_view(Vector3(-38.2, z0 + 2.25, -1.4), Vector3(-26.0, z0 + 1.55, -5.0), 52.0)
+	_quiet_hud()
+	await _wait_and_snap(out_d + "/V15D_01_Hero_Engine9_BlowHardPPV_StudioHUD.png", 36)
+	if rig_compartments:
+		rig_compartments.close_all_doors()
+		rig_compartments.update_wheels(0.0, 0.0, 0.016)
+	engine9.strobes_on = false
+	_end_hero_view()
+
+	# ── 2-4. VOLUMETRIC READING SMOKE STILLS + ANIM 01 (36-frame 6-Stage Progression!) ──
+	_clear_all_active_incident_state()
+	if collision_streamer: collision_streamer.update_around(house_pos)
+	for _i in range(8): await get_tree().process_frame
+	_push_traffic(house_pos, 130.0)
+	_clear_npcs_near(house_pos, 45.0)
+	_set_capture_sky(18.7, WeatherLightingController.Weather.OVERCAST, 0.42)
+	if destructible_mgr: destructible_mgr.activate_building_near(house_pos, fire_addr)
+	if fire_engine: fire_engine.ignite_structure_at(house_pos, fire_addr)
+	if reading_smoke_hud and reading_smoke_hud.has_method("set_overlay_enabled"):
+		reading_smoke_hud.call("set_overlay_enabled", true)
+	var s_cam_from := Vector3(-37.0, house_pos.y + 3.1, 34.0)
+	var s_cam_look := house_pos + Vector3(0.0, 2.7, 0.0)
+
+	# Still 2: Attic Eave Push (Rich Brown Wood Smoke)
+	if fire_engine and fire_engine.has_method("preset_reading_smoke_scenario"):
+		fire_engine.call("preset_reading_smoke_scenario", "attic_eave_push", true)
+	_pose_player(-43.5, 48.0, s_cam_look)
+	_hero_view(s_cam_from, s_cam_look, 52.0)
+	_quiet_hud()
+	await _wait_seconds(1.2)
+	if reading_smoke_hud: reading_smoke_hud.call("update_from_fire_source", fire_engine, 24.0)
+	await _wait_and_snap(out_d + "/V15D_02_ReadingSmoke_AtticEave_BrownWood.png", 12)
+
+	# Still 3: Door-Open Flow Path + Blazing HDR Flashover
+	if fire_engine and fire_engine.has_method("preset_reading_smoke_scenario"):
+		fire_engine.call("preset_reading_smoke_scenario", "door_open_flashover", true)
+		if fire_engine.zone_dynamics:
+			for _sf in range(45):
+				fire_engine._step_fire(0.20)
+				if fire_engine.zone_dynamics.flashover_active: break
+	await _wait_seconds(1.1)
+	if reading_smoke_hud: reading_smoke_hud.call("update_from_fire_source", fire_engine, 24.0)
+	await _wait_and_snap(out_d + "/V15D_03_ReadingSmoke_HDR_Flashover_VVDC.png", 12)
+
+	# Still 4: Chief 360° Water Read — Live Stream -> White Steam vs. Brown Eaves
+	if fire_engine and fire_engine.has_method("preset_reading_smoke_scenario"):
+		fire_engine.call("preset_reading_smoke_scenario", "water_steam_shift", true)
+		if fire_engine.zone_dynamics:
+			fire_engine.zone_dynamics.apply_water(180.0, 125.0, 2.2)
+			for _ws2 in range(12): fire_engine._step_fire(0.12)
+	if fire_engine:
+		fire_engine.apply_water_stream(Vector3(-47.5, house_pos.y + 1.35, 45.8), (house_pos + Vector3(2.2, 1.5, 0.0) - Vector3(-47.5, house_pos.y + 1.35, 45.8)).normalized(), 0.25, 125.0)
+	_push_traffic(house_pos, 160.0)
+	_pose_player(-47.5, 45.8, house_pos + Vector3(0.0, 1.6, 0.0), true)
+	if turnout_ctrl: turnout_ctrl.set_turnouts_immediate(true)
+	await _wait_seconds(1.1)
+	_push_traffic(house_pos, 160.0)
+	if fire_engine:
+		fire_engine.apply_water_stream(Vector3(-47.5, house_pos.y + 1.35, 45.8), (house_pos + Vector3(2.2, 1.5, 0.0) - Vector3(-47.5, house_pos.y + 1.35, 45.8)).normalized(), 0.25, 125.0)
+	if reading_smoke_hud: reading_smoke_hud.call("update_from_fire_source", fire_engine, 24.0)
+	await _wait_and_snap(out_d + "/V15D_04_ReadingSmoke_ChiefWaterRead_Steam.png", 12)
+
+	# ANIM 01: 36-Frame Volumetric Reading Smoke Progression (6 frames per regime with smooth Chief 360° arc!)
+	var anim_stages := ["incipient", "attic_eave_push", "vent_limited_pumping", "door_open_flashover", "pre_backdraft", "water_steam_shift"]
+	await _snap_anim_frames(out_d + "/anim_01_reading_smoke_progression", 36, func(idx: int, t: float):
+		var st_i := mini(idx / 6, 5)
+		if idx % 6 == 0 and fire_engine and fire_engine.has_method("preset_reading_smoke_scenario"):
+			var sn: String = anim_stages[st_i]
+			fire_engine.call("preset_reading_smoke_scenario", sn, true)
+			if sn == "door_open_flashover" and fire_engine.zone_dynamics:
+				for _a1 in range(45):
+					fire_engine._step_fire(0.20)
+					if fire_engine.zone_dynamics.flashover_active: break
+			elif sn == "pre_backdraft" and fire_engine.zone_dynamics:
+				var did: String = fire_engine.zone_dynamics._first_vent("door")
+				if did != "": fire_engine.zone_dynamics.open_vent(did)
+				for _a2 in range(40):
+					fire_engine._step_fire(0.10)
+					if int(fire_engine.zone_dynamics.get_vvdc_state().get("backdraft_stage", 0)) == 2: break
+			elif sn == "water_steam_shift" and fire_engine.zone_dynamics:
+				fire_engine.zone_dynamics.apply_water(180.0, 125.0, 2.2)
+				for _a3 in range(12): fire_engine._step_fire(0.12)
+		if fire_engine: fire_engine._step_fire(0.10)
+		if reading_smoke_hud: reading_smoke_hud.call("update_from_fire_source", fire_engine, 24.0)
+		var arc_z := lerpf(32.5, 48.0, t)
+		_hero_view(Vector3(-36.5, house_pos.y + 3.0, arc_z), s_cam_look, 52.0)
+	, 2)
+	if reading_smoke_hud: reading_smoke_hud.call("set_overlay_enabled", false)
+	_end_hero_view()
+
+	# ── 5. STILL 5 + ANIM 02: 1P SCBA Visor Steam Droplets, Gloved Wipe & Tactile Wall-Hug ──
+	if fire_engine and fire_engine.has_method("preset_reading_smoke_scenario"):
+		fire_engine.call("preset_reading_smoke_scenario", "door_open_flashover", true)
+		for _f2 in range(25): fire_engine._step_fire(0.20)
+	_pose_player(-55.2, 46.8, house_pos + Vector3(-2.5, 1.8, -1.2), true)
+	if player and player.has_method("force_first_person_mask"):
+		player.call("force_first_person_mask", true)
+	if scba_mask_overlay and scba_mask_overlay.has_method("set_mask_active"):
+		scba_mask_overlay.call("set_mask_active", true)
+		scba_mask_overlay.call("update_mask_state", {
+			"air_frac": 0.44, "air_psi": 1980.0, "pass_state": "PRE_ALARM",
+			"smoke_density": 0.56, "smoke_color": Color(0.08, 0.07, 0.07),
+			"steam_fraction": 0.60, "temp_c": 310.0, "wetness": 0.72,
+			"exhale_pulse": 0.42, "fire_glow": 0.72, "tic_fullscreen": false,
+		})
+	if tactile_wall and tactile_wall.has_method("set_visibility_obscure"):
+		tactile_wall.call("set_visibility_obscure", 0.78, true)
+	_quiet_hud()
+	await _wait_and_snap(out_d + "/V15D_05_1P_SCBA_Visor_Droplets_WallHug.png", 16)
+	await _snap_anim_frames(out_d + "/anim_02_scba_visor_and_wipe", 36, func(idx: int, t: float):
+		if idx == 16 and scba_mask_overlay and scba_mask_overlay.has_method("trigger_visor_wipe"):
+			scba_mask_overlay.call("trigger_visor_wipe")
+		if scba_mask_overlay and scba_mask_overlay.has_method("update_mask_state"):
+			scba_mask_overlay.call("update_mask_state", {
+				"air_frac": lerpf(0.46, 0.34, t), "air_psi": lerpf(2070.0, 1530.0, t),
+				"pass_state": "PRE_ALARM" if t < 0.65 else "VIBRALERT",
+				"smoke_density": 0.48 + 0.16 * sin(t * TAU),
+				"smoke_color": Color(0.08, 0.07, 0.07),
+				"steam_fraction": clampf(0.45 + 0.35 * sin(t * PI), 0.15, 0.85),
+				"temp_c": 295.0 + 45.0 * sin(t * PI), "wetness": 0.75,
+				"exhale_pulse": maxf(0.0, sin(t * TAU * 3.0)), "fire_glow": 0.55 + 0.30 * sin(t * TAU * 2.0),
+				"tic_fullscreen": false,
+			})
+	, 2)
+	if scba_mask_overlay: scba_mask_overlay.call("set_mask_active", false)
+	if player and player.has_method("force_first_person_mask"):
+		player.call("force_first_person_mask", false)
+
+	# ── 6. STILL 6: Compact [M] Live Mic MAYDAY LUNAR Card + PASS Strobe + RIT Rescue ──
+	_pose_player(-48.5, 45.3, house_pos + Vector3(0.0, 2.2, 0.0))
+	if player.character and player.character.has_method("set_pass_led_visual"):
+		player.character.call("set_pass_led_visual", 3, Color(1.0, 0.08, 0.04), 6.5)
+	if pfr_crewmates and pfr_crewmates.has_method("deploy_rit_rescue"):
+		pfr_crewmates.call("deploy_rit_rescue", player.global_position, {"trigger": "roof_collapse"})
+	if mayday_voice and mayday_voice.has_method("trigger_or_toggle_mayday"):
+		mayday_voice.call("trigger_or_toggle_mayday", {
+			"pos": player.global_position, "unit": "ENGINE 9", "name": "FF ENGINE 9",
+			"assignment": "ROOF COLLAPSE — 1737 SE 39TH", "air_psi": 1350, "air_pct": 30.0,
+			"resources": "RIT TEAM, SPARE AIR, LADDER",
+		})
+	_hero_view(Vector3(-39.5, house_pos.y + 2.4, 51.0), Vector3(-51.0, house_pos.y + 1.5, 45.3), 50.0)
+	_quiet_hud()
+	await _wait_seconds(1.0)
+	await _wait_and_snap(out_d + "/V15D_06_Mayday_LUNAR_PASS_Strobe_RIT.png", 16)
+	if mayday_voice: mayday_voice.call("reset_mayday")
+	_end_hero_view()
+
+	# ── 7. STILL 7 + ANIM 03: Real 19-Part BeamNG Portland Cars Crash + SRS Airbags + Stryker LIFEPAK 35 + 12m Hydrant Geyser! ──
+	_clear_all_active_incident_state()
+	_set_capture_sky(17.0, WeatherLightingController.Weather.CLEAR, 0.26)
+	var mvc_d: Dictionary = crash_physics.spawn_mvc_scene(0) if crash_physics else {}
+	var mpos: Vector3 = mvc_d.get("pos", Vector3(-35.0, z0, -148.0))
+	if crash_physics and crash_physics.has_method("apply_repeated_impact_to_nearest"):
+		crash_physics.apply_repeated_impact_to_nearest(mpos, Vector3(0.0, 0.0, -1.0), 17.5)
+		for _f in range(6): await get_tree().physics_frame
+		crash_physics.apply_repeated_impact_to_nearest(mpos, Vector3(0.7, 0.0, -0.7).normalized(), 21.0)
+		for _f in range(6): await get_tree().physics_frame
+		crash_physics.apply_repeated_impact_to_nearest(mpos, Vector3(-0.6, 0.0, -0.8).normalized(), 22.0)
+	if ems_ctrl and ems_ctrl.has_method("stage_ems_stretcher"):
+		ems_ctrl.call("stage_ems_stretcher", mpos + Vector3(3.2, 0.0, 2.2), "mvc", "SE Cesar Chavez & Hawthorne")
+	if civic_fleet and civic_fleet.has_method("clear_staged_units"):
+		civic_fleet.call("clear_staged_units")
+	_push_traffic(mpos, 100.0)
+	_clear_npcs_near(mpos, 32.0)
+	for _i in range(36): await get_tree().physics_frame
+	if civic_fleet and civic_fleet.has_method("clear_staged_units"):
+		civic_fleet.call("clear_staged_units")
+	_hero_view(mpos + Vector3(6.4, 2.2, 7.2), mpos + Vector3(0.0, 0.9, 0.0), 50.0)
+	_quiet_hud()
+	await _wait_and_snap(out_d + "/V15D_07_BeamNG_RealPortlandCars_Airbags_LIFEPAK35.png", 24)
+	# Orbit 36-frame animation around live smoking multi-part car crash w/ deployed airbags!
+	await _snap_anim_frames(out_d + "/anim_03_beamng_crash_and_airbags", 36, func(_idx: int, t: float):
+		var ang := lerpf(-0.65, 1.35, t)
+		var r := 8.8
+		_hero_view(mpos + Vector3(cos(ang) * r, 2.15 + 0.45 * sin(t * PI), sin(ang) * r), mpos + Vector3(0.0, 0.9, 0.0), 50.0)
+	, 2)
+	_end_hero_view()
+
+	# ── 8. STILL 8: Official Portland Multi-Agency & Civic Fleet Lineup (PPB, SERT BearCat, MCSO, Fed, PGE, PBOT, TriMet Sup, Truck 25!) ──
+	_clear_all_active_incident_state()
+	_set_capture_sky(16.8, WeatherLightingController.Weather.CLEAR, 0.24)
+	var fleet_c := Vector3(-34.5, world_data.sample_height(-34.5, -52.0), -52.0)
+	_push_traffic(fleet_c, 130.0)
+	_clear_npcs_near(fleet_c, 45.0)
+	if c4_fleet and c4_fleet.has_method("spawn_second_alarm_box"):
+		c4_fleet.spawn_second_alarm_box(fleet_c, Vector3(0.0, 0.0, -1.0), true)
+	if civic_fleet and civic_fleet.has_method("dispatch_scene_support"):
+		civic_fleet.call("dispatch_scene_support", "mvc", fleet_c, Vector3(0.0, 0.0, -1.0), true)
+		civic_fleet.call("dispatch_scene_support", "bus_incident", fleet_c, Vector3(0.0, 0.0, -1.0), true)
+		civic_fleet.call("dispatch_scene_support", "2nd_alarm", fleet_c, Vector3(0.0, 0.0, -1.0), true)
+	if civic_fleet and civic_fleet.has_method("dispatch_pge_bucket_truck"):
+		civic_fleet.call("dispatch_pge_bucket_truck", fleet_c + Vector3(0.0, 0.0, -18.0), Vector3(0.0, 0.0, -1.0), true)
+	_hero_view(fleet_c + Vector3(14.5, 6.2, 26.0), fleet_c + Vector3(-1.5, 1.8, -6.0), 54.0)
+	_quiet_hud()
+	await _wait_and_snap(out_d + "/V15D_08_Portland_OfficialFleet_PPB_SERT_PGE_Truck25.png", 36)
+	_end_hero_view()
+
+	# ── 9. STILL 9: Walk-In Real Portland TriMet Gillig Low-Floor Bus Interior ──
+	_clear_all_active_incident_state()
+	_set_capture_sky(16.4, WeatherLightingController.Weather.CLEAR, 0.24)
+	var bus_d: Variant = null
+	if traffic_mgr:
+		for v in traffic_mgr.vehicles:
+			if v.is_bus and is_instance_valid(v.body):
+				bus_d = v
+				break
+	if bus_d != null:
+		var bx := -33.6
+		var bz := -4.5
+		var by := world_data.sample_height(bx, bz)
+		bus_d.cur_speed = 0.0
+		bus_d.body.global_position = Vector3(bx, by, bz)
+		bus_d.body.global_rotation = Vector3(0.0, 0.0, 0.0)
+		traffic_mgr._open_bus(bus_d, 45.0)
+		for _fb in range(30):
+			traffic_mgr._step_bus(bus_d, 0.05)
+			await get_tree().process_frame
+		_clear_npcs_near(Vector3(bx, by, bz), 28.0)
+		_hero_view(Vector3(bx, by + 1.72, bz - 4.4), Vector3(bx, by + 1.48, bz + 4.8), 64.0)
+		_quiet_hud()
+		await _wait_and_snap(out_d + "/V15D_09_WalkIn_TriMet_Gillig_Bus_Interior.png", 30)
+		_end_hero_view()
+
+	# ── 10. STILL 10: Breached 16"-OC Wall Skeleton + Whole Falling Fir & 12m Exploding Hydrant Geyser ──
+	_clear_all_active_incident_state()
+	_set_capture_sky(16.6, WeatherLightingController.Weather.CLEAR, 0.24)
+	var hyd_d := world_data.find_nearest_hydrant(-34.0, -34.0)
+	var hpos: Vector3 = hyd_d["pos"]
+	hpos.y = world_data.sample_height(hpos.x, hpos.z)
+	if world_fx and world_fx.has_method("check_vehicle_impacts"):
+		world_fx.check_vehicle_impacts(hpos + Vector3(0.0, 0.6, 0.0), Vector3(0.0, 0.0, -15.0), 2.4, true)
+		var best_tp := Vector3.INF
+		var best_td := 9999.0
+		for pid: int in world_fx._props_near(hpos, 28.0):
+			var pt: Variant = world_fx._prop_target(pid)
+			if pt != null and pt.kind == "tree":
+				var tp: Vector3 = pt.xf.origin
+				var dd := tp.distance_to(hpos)
+				if dd > 3.0 and dd < best_td:
+					best_td = dd
+					best_tp = tp
+		if best_tp.is_finite():
+			world_fx.check_vehicle_impacts(best_tp + Vector3(0.0, 1.0, 0.0), Vector3(-11.0, 0.0, -7.0), 2.4, true)
+	_push_traffic(hpos, 100.0)
+	_clear_npcs_near(hpos, 30.0)
+	await _wait_seconds(2.4)
+	_hero_view(Vector3(-34.5, hpos.y + 4.4, hpos.z + 15.5), hpos + Vector3(-1.5, 3.8, -1.5), 56.0)
+	_quiet_hud()
+	await _wait_and_snap(out_d + "/V15D_10_WholeFallingTree_And_12m_HydrantGeyser.png", 26)
+	_end_hero_view()
+
+	# ── 11. STILL 11: Authentic Sculpted NW Natural AC-250 Gas Meter + PGE Electric Glass-Dome Meter + Portland Bins ──
+	_clear_all_active_incident_state()
+	_set_capture_sky(16.8, WeatherLightingController.Weather.CLEAR, 0.26)
+	var mp := Vector3(-52.0, z0, -6.0)
+	var myaw := 0.0
+	if safety and safety.has_method("get_meter"):
+		var best_d2 := 999999.0
+		var want_m := Vector3(-53.0, z0, 9.5)
+		for mi in range(120):
+			var gmi: Dictionary = safety.get_meter(mi)
+			if gmi.is_empty() or not gmi.has("pos"): continue
+			var gp := gmi["pos"] as Vector3
+			var d2 := gp.distance_squared_to(want_m)
+			if d2 < best_d2:
+				best_d2 = d2
+				mp = gp
+				myaw = float(gmi.get("yaw", 0.0))
+	var mfwd := Vector3(sin(myaw), 0.0, cos(myaw)).normalized()
+	var mside := Vector3(mfwd.z, 0.0, -mfwd.x)
+	_hero_view(mp + mfwd * 2.45 + mside * 0.75 + Vector3(0.0, 1.25, 0.0), mp + mside * 0.50 + Vector3(0.0, 0.85, 0.0), 46.0)
+	_quiet_hud()
+	await _wait_and_snap(out_d + "/V15D_11_NW_Natural_GasMeter_PGE_Electric_GlassDomes.png", 28)
+	_end_hero_view()
+
+	# ── 12. STILL 12: Street-View Hero Hawthorne Fred Meyer + Parking Lot + 1,000+ Real M1 Ultra Parallax Facades ──
+	_clear_all_active_incident_state()
+	_set_capture_sky(17.1, WeatherLightingController.Weather.CLEAR, 0.24)
+	var fm_t := Vector3(-112.0, world_data.sample_height(-112.0, -245.0) + 4.0, -245.0)
+	if collision_streamer: collision_streamer.update_around(fm_t)
+	_push_traffic(fm_t, 125.0)
+	_clear_npcs_near(fm_t, 45.0)
+	_hero_view(Vector3(-52.0, world_data.sample_height(-52.0, -326.0) + 13.5, -326.0), fm_t, 54.0)
+	_quiet_hud()
+	await _wait_and_snap(out_d + "/V15D_12_Hawthorne_FredMeyer_Hero_ParkingLot.png", 32)
+	_end_hero_view()
+
+	# ── 13. STILL 13: Coe Circle Gilded Bronze Joan of Arc Equestrian Monument + Natural PNW Turf ──
+	_set_capture_sky(17.2, WeatherLightingController.Weather.CLEAR, 0.22)
+	var joan_p := Vector3(-53.05, world_data.sample_height(-53.05, -1742.76), -1742.76)
+	if collision_streamer: collision_streamer.update_around(joan_p)
+	_push_traffic(joan_p, 115.0)
+	_hero_view(Vector3(-46.5, joan_p.y + 4.2, -1725.0), joan_p + Vector3(0.0, 3.6, 0.0), 46.0)
+	_quiet_hud()
+	await _wait_and_snap(out_d + "/V15D_13_CoeCircle_JoanOfArc_Monument.png", 32)
+	_end_hero_view()
+
+	# ── 13B. STILL 15: Laurelhurst 1910 Sandstone Arched Gates (NE Chavez & Stark — Fixed Alignment!) ──
+	var gate_d := Vector3(-46.55, world_data.sample_height(-46.55, -974.0), -974.0)
+	if collision_streamer: collision_streamer.update_around(gate_d)
+	_push_traffic(gate_d, 115.0)
+	_hero_view(Vector3(-55.5, gate_d.y + 3.4, -956.0), gate_d + Vector3(0.0, 2.5, 0.0), 50.0)
+	_quiet_hud()
+	await _wait_and_snap(out_d + "/V15D_15_Laurelhurst_1910_SandstoneGates.png", 30)
+	_end_hero_view()
+
+	# ── 13C. STILL 16: Breached 16"-OC Douglas Fir Wall Skeleton (Pink Batt, Copper Pipes & Yellow Romex!) ──
+	_clear_all_active_incident_state()
+	_set_capture_sky(16.3, WeatherLightingController.Weather.CLEAR, 0.24)
+	var h1713_d := Vector3(-56.5, world_data.sample_height(-56.5, 9.5), 9.5)
+	if collision_streamer: collision_streamer.update_around(h1713_d)
+	for _i in range(8): await get_tree().process_frame
+	var wa_d := Vector3(-52.0, h1713_d.y + 1.35, 9.5)
+	var wo_d := Vector3(1.0, 0.0, 0.0)
+	if destructible_mgr:
+		destructible_mgr.activate_building_near(h1713_d, "1713 SE 39th Ave")
+		var sp_wd := get_world_3d().direct_space_state
+		var wh_d := sp_wd.intersect_ray(PhysicsRayQueryParameters3D.create(Vector3(-45.5, h1713_d.y + 1.4, 5.2), Vector3(-62.0, h1713_d.y + 1.4, 5.2), 2))
+		if not wh_d.is_empty():
+			wa_d = wh_d["position"] as Vector3
+			wo_d = (wh_d["normal"] as Vector3).normalized()
+		destructible_mgr.apply_tool_hit(wa_d + wo_d * 1.6, -wo_d, "fire_axe", 3.5)
+		var sv_d := wo_d.cross(Vector3.UP).normalized()
+		for _kd in range(4):
+			destructible_mgr.apply_tool_hit(wa_d + sv_d * 1.15 + wo_d * 1.6, -wo_d, "fire_axe", 3.5)
+	_pose_player(wa_d.x + wo_d.x * 2.1 - wo_d.cross(Vector3.UP).normalized().x * 1.4, wa_d.z + wo_d.z * 2.1 - wo_d.cross(Vector3.UP).normalized().z * 1.4, wa_d)
+	player.equip_tool("fire_axe")
+	_clear_npcs_near(h1713_d, 28.0)
+	_hero_view(wa_d + wo_d * 2.55 + Vector3(0.0, 0.25, 0.0) + wo_d.cross(Vector3.UP).normalized() * 0.5, wa_d + wo_d.cross(Vector3.UP).normalized() * 0.45, 52.0)
+	_quiet_hud()
+	await _wait_and_snap(out_d + "/V15D_16_WallSkeleton_Studs_Batt_Pipes_Romex.png", 30)
+	var old_axe_d := player.unequip_tool()
+	if old_axe_d: old_axe_d.queue_free()
+	_end_hero_view()
+
+	# ── 14. STILL 14 + ANIM 04: Cyberpunk Night Rain — Engine 9 Code-3, Blue-White Downed PGE Arc & Bucket Truck! ──
+	_clear_all_active_incident_state()
+	_set_capture_sky(20.6, WeatherLightingController.Weather.RAIN, 0.85)
+	var arc_p := Vector3(-42.5, z0, -72.0)
+	_push_traffic(arc_p, 125.0)
+	_clear_npcs_near(arc_p, 45.0)
+	engine9.position = Vector3(-34.8, world_data.sample_height(-34.8, -56.0) + 0.08, -56.0)
+	engine9.rotation.y = 0.0
+	engine9.strobes_on = true
+	if utility_grid and utility_grid.has_method("snap_powerline_near"):
+		var dl2: Dictionary = utility_grid.call("snap_powerline_near", arc_p, "fire_heat", true, "intermittent_arc")
+		if dl2.has("pos"): arc_p = dl2["pos"] as Vector3
+		if utility_grid.has_method("force_arc_now"):
+			utility_grid.call("force_arc_now", int(dl2.get("line_id", -1)), 8.0)
+	if civic_fleet and civic_fleet.has_method("dispatch_pge_bucket_truck"):
+		civic_fleet.call("dispatch_pge_bucket_truck", arc_p, Vector3(0.0, 0.0, -1.0), true)
+	_hero_view(arc_p + Vector3(13.8, 4.1, 17.8), arc_p + Vector3(-2.0, 2.5, -2.5), 52.0)
+	_quiet_hud()
+	await _wait_seconds(0.8)
+	await _wait_and_snap(out_d + "/V15D_14_NightRain_PGE_DownedArc_BucketTruck.png", 20)
+	await _snap_anim_frames(out_d + "/anim_04_portland_code3_night_rain", 36, func(_idx: int, t: float):
+		var cz := lerpf(-42.0, -68.0, t)
+		var cx := lerpf(-28.0, -31.5, t)
+		_hero_view(Vector3(cx, world_data.sample_height(cx, cz) + 3.4, cz), arc_p + Vector3(-1.5, 2.4, -2.0), 52.0)
+	, 2)
+	engine9.strobes_on = false
+	_end_hero_view()
+
+	print("=== V15D Showcase & Visual Changelog Capture Complete! Final FPS: %d ===" % Engine.get_frames_per_second())
+	get_tree().quit(0)
+
+
+func _run_v15d_fix5_capture() -> void:
+	var out_d := "/Users/anon/Documents/Station9FMA/renders/godot_v15_truelife"
+	DirAccess.make_dir_recursive_absolute(out_d)
+	if hud and hud.controls_drawer:
+		hud.controls_drawer.visible = false
+	for _i in range(45):
+		await get_tree().process_frame
+
+	var z0 := world_data.st9_z0
+
+	# 1. V15D_07 + ANIM 03: Unobstructed Real 19-Part BeamNG Portland Car Crash + Peeled Parts + Airbags + Stryker LIFEPAK 35!
+	_clear_all_active_incident_state()
+	if civic_fleet: civic_fleet.visible = false
+	_set_capture_sky(17.0, WeatherLightingController.Weather.CLEAR, 0.26)
+	var mvc_d: Dictionary = crash_physics.spawn_mvc_scene(0) if crash_physics else {}
+	var mpos: Vector3 = mvc_d.get("pos", Vector3(-35.0, z0, -148.0))
+	if crash_physics and crash_physics.has_method("apply_repeated_impact_to_nearest"):
+		crash_physics.apply_repeated_impact_to_nearest(mpos, Vector3(0.0, 0.0, -1.0), 17.5)
+		for _f in range(6): await get_tree().physics_frame
+		crash_physics.apply_repeated_impact_to_nearest(mpos, Vector3(0.7, 0.0, -0.7).normalized(), 21.0)
+		for _f in range(6): await get_tree().physics_frame
+		crash_physics.apply_repeated_impact_to_nearest(mpos, Vector3(-0.6, 0.0, -0.8).normalized(), 22.0)
+	if ems_ctrl and ems_ctrl.has_method("stage_ems_stretcher"):
+		ems_ctrl.call("stage_ems_stretcher", mpos + Vector3(3.4, 0.0, 2.0), "mvc", "SE Cesar Chavez & Hawthorne")
+	_push_traffic(mpos, 130.0)
+	_clear_npcs_near(mpos, 35.0)
+	for _i in range(30): await get_tree().physics_frame
+	_hero_view(mpos + Vector3(6.2, 2.05, 6.8), mpos + Vector3(0.5, 0.85, 0.4), 50.0)
+	_quiet_hud()
+	await _wait_and_snap(out_d + "/V15D_07_BeamNG_RealPortlandCars_Airbags_LIFEPAK35.png", 20)
+	await _snap_anim_frames(out_d + "/anim_03_beamng_crash_and_airbags", 36, func(_idx: int, t: float):
+		var ang := lerpf(-0.65, 1.35, t)
+		var r := 8.4
+		_hero_view(mpos + Vector3(cos(ang) * r, 2.05 + 0.35 * sin(t * PI), sin(ang) * r), mpos + Vector3(0.4, 0.85, 0.3), 50.0)
+	, 2)
+	if civic_fleet: civic_fleet.visible = true
+	_end_hero_view()
+
+	# 2. V15D_08: Official Portland Multi-Agency & Civic Fleet Lineup straight down wide-open SE Cesar Chavez Blvd!
+	_clear_all_active_incident_state()
+	_set_capture_sky(16.8, WeatherLightingController.Weather.CLEAR, 0.24)
+	var fleet_c := Vector3(-34.5, world_data.sample_height(-34.5, -52.0), -52.0)
+	_push_traffic(fleet_c, 150.0)
+	_clear_npcs_near(fleet_c, 45.0)
+	if c4_fleet and c4_fleet.has_method("spawn_second_alarm_box"):
+		c4_fleet.spawn_second_alarm_box(fleet_c, Vector3(0.0, 0.0, -1.0), true)
+	if civic_fleet and civic_fleet.has_method("dispatch_scene_support"):
+		civic_fleet.call("dispatch_scene_support", "mvc", fleet_c, Vector3(0.0, 0.0, -1.0), true)
+		civic_fleet.call("dispatch_scene_support", "bus_incident", fleet_c, Vector3(0.0, 0.0, -1.0), true)
+		civic_fleet.call("dispatch_scene_support", "2nd_alarm", fleet_c, Vector3(0.0, 0.0, -1.0), true)
+	if civic_fleet and civic_fleet.has_method("dispatch_pge_bucket_truck"):
+		civic_fleet.call("dispatch_pge_bucket_truck", fleet_c + Vector3(0.0, 0.0, -18.0), Vector3(0.0, 0.0, -1.0), true)
+	var cam_f := Vector3(-32.8, world_data.sample_height(-32.8, -18.0) + 3.2, -18.0)
+	_hero_view(cam_f, fleet_c + Vector3(-1.0, 1.5, -10.0), 54.0)
+	_quiet_hud()
+	await _wait_and_snap(out_d + "/V15D_08_Portland_OfficialFleet_PPB_SERT_PGE_Truck25.png", 32)
+	_end_hero_view()
+
+	# 3. V15D_11: Full Uncropped NW Natural AC-250 4-Dial Glass-Dome Gas Meter + PGE 5-Dial Glass-Dome Electric Meter!
+	_clear_all_active_incident_state()
+	_set_capture_sky(16.8, WeatherLightingController.Weather.CLEAR, 0.26)
+	var mp := Vector3(-52.0, z0, -6.0)
+	var myaw := 0.0
+	if safety and safety.has_method("get_meter"):
+		var best_d2 := 999999.0
+		var want_m := Vector3(-53.0, z0, 9.5)
+		for mi in range(120):
+			var gmi: Dictionary = safety.get_meter(mi)
+			if gmi.is_empty() or not gmi.has("pos"): continue
+			var gp := gmi["pos"] as Vector3
+			var d2 := gp.distance_squared_to(want_m)
+			if d2 < best_d2:
+				best_d2 = d2
+				mp = gp
+				myaw = float(gmi.get("yaw", 0.0))
+	var mfwd := Vector3(sin(myaw), 0.0, cos(myaw)).normalized()
+	var mside := Vector3(mfwd.z, 0.0, -mfwd.x)
+	_hero_view(mp + mfwd * 2.65 + mside * 0.72 + Vector3(0.0, 0.92, 0.0), mp + mside * 0.52 + Vector3(0.0, 0.55, 0.0), 48.0)
+	_quiet_hud()
+	await _wait_and_snap(out_d + "/V15D_11_NW_Natural_GasMeter_PGE_Electric_GlassDomes.png", 26)
+	_end_hero_view()
+
+	# 4. V15D_16: 100% Unobstructed Breached 16"-OC Douglas Fir Wall Skeleton (North open-lawn wall of 1737 SE 39th!)
+	_clear_all_active_incident_state()
+	_set_capture_sky(16.4, WeatherLightingController.Weather.CLEAR, 0.24)
+	var h1737 := Vector3(-58.0, world_data.sample_height(-58.0, 45.3), 45.3)
+	if collision_streamer: collision_streamer.update_around(h1737)
+	for _i in range(8): await get_tree().process_frame
+	var wa_d := Vector3(-58.0, h1737.y + 1.35, 39.0)
+	var wo_d := Vector3(0.0, 0.0, -1.0)
+	if destructible_mgr:
+		destructible_mgr.activate_building_near(h1737, "1737 SE 39th Ave")
+		var sp_wd := get_world_3d().direct_space_state
+		var wh_d := sp_wd.intersect_ray(PhysicsRayQueryParameters3D.create(Vector3(-58.5, h1737.y + 1.4, 30.0), Vector3(-58.5, h1737.y + 1.4, 46.0), 2))
+		if not wh_d.is_empty():
+			wa_d = wh_d["position"] as Vector3
+			wo_d = (wh_d["normal"] as Vector3).normalized()
+		destructible_mgr.apply_tool_hit(wa_d + wo_d * 1.6, -wo_d, "fire_axe", 3.5)
+		var sv_d := wo_d.cross(Vector3.UP).normalized()
+		for _kd in range(4):
+			destructible_mgr.apply_tool_hit(wa_d + sv_d * 1.15 + wo_d * 1.6, -wo_d, "fire_axe", 3.5)
+	_pose_player(wa_d.x + wo_d.x * 2.2 - wo_d.cross(Vector3.UP).normalized().x * 1.5, wa_d.z + wo_d.z * 2.2 - wo_d.cross(Vector3.UP).normalized().z * 1.5, wa_d)
+	player.equip_tool("fire_axe")
+	_clear_npcs_near(h1737, 28.0)
+	_hero_view(wa_d + wo_d * 2.75 + Vector3(0.0, 0.25, 0.0) + wo_d.cross(Vector3.UP).normalized() * 0.45, wa_d + wo_d.cross(Vector3.UP).normalized() * 0.40, 52.0)
+	_quiet_hud()
+	await _wait_and_snap(out_d + "/V15D_16_WallSkeleton_Studs_Batt_Pipes_Romex.png", 26)
+	var old_axe_d := player.unequip_tool()
+	if old_axe_d: old_axe_d.queue_free()
+	_end_hero_view()
+
+	# 5. V15D_14 + ANIM 04: Cyberpunk Night Rain — Engine 9 Code-3 + Blinding Blue-White Downed PGE Arc + Bucket Truck!
+	_clear_all_active_incident_state()
+	_set_capture_sky(20.6, WeatherLightingController.Weather.RAIN, 0.85)
+	var arc_p := Vector3(-42.5, z0, -72.0)
+	_push_traffic(arc_p, 130.0)
+	_clear_npcs_near(arc_p, 45.0)
+	engine9.position = Vector3(-34.2, world_data.sample_height(-34.2, -55.0) + 0.08, -55.0)
+	engine9.rotation.y = 0.0
+	engine9.strobes_on = true
+	var arc_lid := -1
+	if utility_grid and utility_grid.has_method("snap_powerline_near"):
+		var dl2: Dictionary = utility_grid.call("snap_powerline_near", arc_p, "fire_heat", true, "intermittent_arc")
+		if dl2.has("pos"): arc_p = dl2["pos"] as Vector3
+		arc_lid = int(dl2.get("line_id", -1))
+	if civic_fleet and civic_fleet.has_method("dispatch_pge_bucket_truck"):
+		civic_fleet.call("dispatch_pge_bucket_truck", arc_p, Vector3(0.0, 0.0, -1.0), true)
+	if utility_grid and utility_grid.has_method("force_arc_now"):
+		utility_grid.call("force_arc_now", arc_lid, 15.0)
+	_hero_view(arc_p + Vector3(13.5, 4.0, 17.5), arc_p + Vector3(-1.5, 2.2, -1.5), 52.0)
+	_quiet_hud()
+	await _wait_seconds(0.4)
+	if utility_grid and utility_grid.has_method("force_arc_now"):
+		utility_grid.call("force_arc_now", arc_lid, 15.0)
+	await _wait_and_snap(out_d + "/V15D_14_NightRain_PGE_DownedArc_BucketTruck.png", 18)
+	await _snap_anim_frames(out_d + "/anim_04_portland_code3_night_rain", 36, func(idx: int, t: float):
+		if idx % 10 == 0 and utility_grid and utility_grid.has_method("force_arc_now"):
+			utility_grid.call("force_arc_now", arc_lid, 6.0)
+		var cz := lerpf(-44.0, -64.0, t)
+		var cx := lerpf(-27.5, -31.0, t)
+		_hero_view(Vector3(cx, world_data.sample_height(cx, cz) + 3.6, cz), arc_p + Vector3(-1.5, 2.0, -1.5), 52.0)
+	, 2)
+	engine9.strobes_on = false
+	_end_hero_view()
+
+	print("=== V15D Fix-5 Reshoot Complete! Final FPS: %d ===" % Engine.get_frames_per_second())
 	get_tree().quit(0)

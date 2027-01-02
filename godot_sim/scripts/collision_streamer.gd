@@ -4,7 +4,8 @@ extends Node3D
 ## Makes EVERY SINGLE object in Portland FMA 09 100% SOLID while keeping < 250 active shapes:
 ##   - Layer 1 (bit 1): Continuous 4km x 4km USGS DEM HeightMapShape3D + flush walk-in floors + smooth entry threshold ramps
 ##   - Layer 2 (bit 2): Exact rotated OBB colliders for ALL ~27,700 buildings + exact-doorway hollow walk-in shells!
-##   - Layer 5 (bit 16): Solid tree trunks (Cylinder), PBOT streetlight poles (Cylinder), & 3D fire hydrants (Cylinder)!
+##   - Layer 5 (bit 16): Solid tree trunks (Cylinder), PBOT streetlight poles (Cylinder), 3,013 PGE wood power poles,
+##     STOP/Speed/Ped-Bike/Street-Name sign posts, TriMet transit poles, signal gantries, & 3D fire hydrants!
 ##   - Zero physics overhead across 4km x 4km: streams 3x3 cells (~216m radius) seamlessly in <0.1ms!
 
 const CELL_SIZE: float = 72.0
@@ -48,11 +49,14 @@ const ST9_SLAB_RISE: float = 0.08
 const ST9_PATCH_HALF: float = 87.5
 const ST9_PATCH_N: int = 129
 
-var _cell_obbs: Dictionary = {}       # Vector2i -> Array of [gx, gz, lu, lv, yaw, y0, y1]
-var _cell_walkins: Dictionary = {}    # Vector2i -> Array of [gx, gz, lu, lv, yaw, y0, yeave, ypeak]
-var _cell_trunks: Dictionary = {}     # Vector2i -> Array of [gx, gy, gz]
-var _cell_poles: Dictionary = {}      # Vector2i -> Array of [gx, gy, gz]
-var _cell_hydrants: Dictionary = {}   # Vector2i -> Array of [gx, gy, gz]
+var _cell_obbs: Dictionary = {}        # Vector2i -> Array of [gx, gz, lu, lv, yaw, y0, y1]
+var _cell_walkins: Dictionary = {}     # Vector2i -> Array of [gx, gz, lu, lv, yaw, y0, yeave, ypeak]
+var _cell_trunks: Dictionary = {}      # Vector2i -> Array of [gx, gy, gz]
+var _cell_poles: Dictionary = {}       # Vector2i -> Array of [gx, gy, gz]              (streetlights)
+var _cell_hydrants: Dictionary = {}    # Vector2i -> Array of [gx, gy, gz]
+var _cell_powerpoles: Dictionary = {}  # Vector2i -> Array of [gx, gy, gz]              (3,013 PGE wood power poles)
+var _cell_signposts: Dictionary = {}   # Vector2i -> Array of [gx, gy, gz]              (STOP/Speed/PedBike/StreetName posts)
+var _cell_trafpoles: Dictionary = {}   # Vector2i -> Array of [gx, gy, gz]              (TriMet stops, gantries)
 
 var _loaded_cells: Dictionary = {}    # Vector2i -> Node3D
 var _last_cell: Vector2i = Vector2i(999999, 999999)
@@ -75,6 +79,9 @@ var _sort_target_xz: Vector2 = Vector2.ZERO
 var _shared_trunk_shape: CylinderShape3D
 var _shared_pole_shape: CylinderShape3D
 var _shared_hydrant_shape: CylinderShape3D
+var _shared_power_pole_shape: CylinderShape3D   # 0.26 m x 9.0 m wood PGE distribution pole
+var _shared_sign_post_shape: CylinderShape3D    # 0.16 m x 2.8 m metal PBOT sign post
+var _shared_traf_pole_shape: CylinderShape3D    # 0.18 m x 7.5 m transit/gantry steel pole
 
 # Mobile budget mode state
 var _mobile_budget: bool = false
@@ -131,6 +138,28 @@ func setup_from_instances(data: Dictionary, st9_z0: float) -> void:
 		_put(_cell_poles, float(p[0]), float(p[2]), [float(p[0]), float(p[1]), float(p[2])])
 	for h in data.get("hydrants_3d", []):
 		_put(_cell_hydrants, float(h[0]), float(h[2]), [float(h[0]), float(h[1]), float(h[2])])
+	# V15 SOLID POLES & SIGNS: every PGE power pole, PBOT sign, TriMet stop & signal gantry gets a Layer-5 cylinder.
+	for p in data.get("power_poles", []):
+		if typeof(p) == TYPE_ARRAY and (p as Array).size() >= 3:
+			_put(_cell_powerpoles, float(p[0]), float(p[2]), [float(p[0]), float(p[1]), float(p[2])])
+	for s in data.get("signs_stop", []):
+		if typeof(s) == TYPE_ARRAY and (s as Array).size() >= 3:
+			_put(_cell_signposts, float(s[0]), float(s[2]), [float(s[0]), float(s[1]), float(s[2])])
+	for s in data.get("signs_speed20", []):
+		if typeof(s) == TYPE_ARRAY and (s as Array).size() >= 3:
+			_put(_cell_signposts, float(s[0]), float(s[2]), [float(s[0]), float(s[1]), float(s[2])])
+	for s in data.get("signs_pedbike", []):
+		if typeof(s) == TYPE_ARRAY and (s as Array).size() >= 3:
+			_put(_cell_signposts, float(s[0]), float(s[2]), [float(s[0]), float(s[1]), float(s[2])])
+	for s in data.get("signs_streetname", []):
+		if typeof(s) == TYPE_ARRAY and (s as Array).size() >= 3:
+			_put(_cell_signposts, float(s[0]), float(s[2]), [float(s[0]), float(s[1]), float(s[2])])
+	for p in data.get("trimet_poles", []):
+		if typeof(p) == TYPE_ARRAY and (p as Array).size() >= 3:
+			_put(_cell_trafpoles, float(p[0]), float(p[2]), [float(p[0]), float(p[1]), float(p[2])])
+	for p in data.get("signal_gantries", []):
+		if typeof(p) == TYPE_ARRAY and (p as Array).size() >= 3:
+			_put(_cell_trafpoles, float(p[0]), float(p[2]), [float(p[0]), float(p[1]), float(p[2])])
 
 	# Precompute exact door placements, harmonize nested overlapping OBB roofs, and keep doorways clear!
 	var cleared_props := 0
@@ -187,8 +216,9 @@ func setup_from_instances(data: Dictionary, st9_z0: float) -> void:
 					_nested_children[a_key] = []
 				(_nested_children[a_key] as Array).append(b)
 
-	print("  CollisionStreamer indexed %d OBB cells, %d walk-in cells (%d exact doors, %d doorway props cleared), %d tree cells, %d pole cells!" % [
-		_cell_obbs.size(), _cell_walkins.size(), _walkin_door_cache.size(), cleared_props, _cell_trunks.size(), _cell_poles.size()
+	print("  CollisionStreamer indexed %d OBB cells, %d walk-in cells (%d exact doors, %d doorway props cleared), %d tree cells, %d streetlight cells, %d power-pole cells, %d sign-post cells, %d transit/gantry cells!" % [
+		_cell_obbs.size(), _cell_walkins.size(), _walkin_door_cache.size(), cleared_props, _cell_trunks.size(),
+		_cell_poles.size(), _cell_powerpoles.size(), _cell_signposts.size(), _cell_trafpoles.size()
 	])
 
 
@@ -256,7 +286,8 @@ func clear_props_near(world_pos: Vector3, radius: float, rebuild_loaded: bool = 
 	for cx in range(min_cx, max_cx + 1):
 		for cz in range(min_cz, max_cz + 1):
 			var key := Vector2i(cx, cz)
-			for dict: Dictionary in [_cell_trunks, _cell_poles, _cell_hydrants]:
+			for dict: Dictionary in [_cell_trunks, _cell_poles, _cell_hydrants,
+					_cell_powerpoles, _cell_signposts, _cell_trafpoles]:
 				if not dict.has(key):
 					continue
 				var src: Array = dict[key]
@@ -667,6 +698,18 @@ func _ensure_shared_prop_shapes() -> void:
 		_shared_hydrant_shape = CylinderShape3D.new()
 		_shared_hydrant_shape.radius = 0.26
 		_shared_hydrant_shape.height = 0.92
+	if _shared_power_pole_shape == null:
+		_shared_power_pole_shape = CylinderShape3D.new()
+		_shared_power_pole_shape.radius = 0.26
+		_shared_power_pole_shape.height = 9.0
+	if _shared_sign_post_shape == null:
+		_shared_sign_post_shape = CylinderShape3D.new()
+		_shared_sign_post_shape.radius = 0.16
+		_shared_sign_post_shape.height = 2.8
+	if _shared_traf_pole_shape == null:
+		_shared_traf_pole_shape = CylinderShape3D.new()
+		_shared_traf_pole_shape.radius = 0.18
+		_shared_traf_pole_shape.height = 7.5
 
 
 func _cmp_cell_far_first(a: Vector2i, b: Vector2i) -> bool:
@@ -917,11 +960,16 @@ func _build_cell(key: Vector2i) -> Node3D:
 
 		root.add_child(b_walls)
 
-	# 2. Layer 5 (bit 16): Solid Tree Trunks, PBOT Streetlight Poles, & 3D Fire Hydrants (shared CylinderShape3Ds!)
+	# 2. Layer 5 (bit 16): Solid Tree Trunks, PBOT Streetlight Poles, 3D Fire Hydrants,
+	#    PGE Power Poles, PBOT Sign Posts, TriMet Transit Poles & Signal Gantries (shared CylinderShape3Ds!)
 	var trunks: Array = _cell_trunks.get(key, [])
-	var poles: Array = [] if _mobile_budget else _cell_poles.get(key, [])   # Mobile tracks near poles separately
+	var poles: Array = [] if _mobile_budget else _cell_poles.get(key, [])   # Mobile tracks streetlights separately
 	var hydrants: Array = _cell_hydrants.get(key, [])
-	if not trunks.is_empty() or not poles.is_empty() or not hydrants.is_empty():
+	var powerpoles: Array = _cell_powerpoles.get(key, [])
+	var signposts: Array = _cell_signposts.get(key, [])
+	var trafpoles: Array = _cell_trafpoles.get(key, [])
+	if not trunks.is_empty() or not poles.is_empty() or not hydrants.is_empty() \
+			or not powerpoles.is_empty() or not signposts.is_empty() or not trafpoles.is_empty():
 		var props := StaticBody3D.new()
 		props.collision_layer = 16
 		props.collision_mask = 0
@@ -942,6 +990,24 @@ func _build_cell(key: Vector2i) -> Node3D:
 			var cs := CollisionShape3D.new()
 			cs.shape = _shared_hydrant_shape
 			cs.position = Vector3(float(h[0]), float(h[1]) + 0.46, float(h[2]))
+			props.add_child(cs)
+
+		for pp in powerpoles:
+			var cs := CollisionShape3D.new()
+			cs.shape = _shared_power_pole_shape
+			cs.position = Vector3(float(pp[0]), float(pp[1]) + 4.5, float(pp[2]))
+			props.add_child(cs)
+
+		for sp in signposts:
+			var cs := CollisionShape3D.new()
+			cs.shape = _shared_sign_post_shape
+			cs.position = Vector3(float(sp[0]), float(sp[1]) + 1.4, float(sp[2]))
+			props.add_child(cs)
+
+		for tp in trafpoles:
+			var cs := CollisionShape3D.new()
+			cs.shape = _shared_traf_pole_shape
+			cs.position = Vector3(float(tp[0]), float(tp[1]) + 3.75, float(tp[2]))
 			props.add_child(cs)
 
 		root.add_child(props)

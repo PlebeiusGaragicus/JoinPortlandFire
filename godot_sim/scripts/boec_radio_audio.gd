@@ -68,11 +68,14 @@ var ambient_enabled: bool = true
 var inside_cab: bool = false
 var last_announced_callout: String = ""
 
-# Loaded WAV assets
-var _wav_tones: AudioStreamWAV
-var _wav_calls: Array[AudioStreamWAV] = []
-var _wav_amb_day: AudioStreamWAV
-var _wav_amb_night: AudioStreamWAV
+# Loaded .ogg / .wav assets, or the synthesized stand-ins when a build ships without them
+var _wav_tones: AudioStream
+var _wav_calls: Array[AudioStream] = []
+var _wav_amb_day: AudioStream
+var _wav_amb_night: AudioStream
+var _synth_call: AudioStreamWAV
+var _recorded_tones: bool = false
+var _recorded_call_count: int = 0
 
 # Pre-baked tactical status radio PTT chirps & chimes
 var _wav_status_hydrant: AudioStreamWAV
@@ -140,33 +143,113 @@ func _ensure_initialized() -> void:
 
 
 func _load_all_boec_wavs() -> void:
-	_wav_tones = _load_wav(TONES_PATH)
+	_wav_tones = _load_recording(TONES_PATH)
+	_recorded_tones = _wav_tones != null
+	if not _recorded_tones:
+		_wav_tones = _synth_two_tone_page(0.42, 0.62)
 	_wav_calls.clear()
+	_recorded_call_count = 0
 	for i in range(1, CALL_COUNT + 1):
-		var p := "%s/boec_call_%02d.wav" % [AUDIO_DIR, i]
-		_wav_calls.append(_load_wav(p))
-	_wav_amb_day = _load_wav(AMB_DAY_PATH)
-	if _wav_amb_day != null:
-		_enable_seamless_loop(_wav_amb_day)
-	_wav_amb_night = _load_wav(AMB_NIGHT_PATH)
-	if _wav_amb_night != null:
-		_enable_seamless_loop(_wav_amb_night)
+		var clip := _load_recording("%s/boec_call_%02d.wav" % [AUDIO_DIR, i])
+		if clip != null:
+			_recorded_call_count += 1
+		else:
+			if _synth_call == null:
+				_synth_call = _synth_two_tone_page(0.11, 0.16)
+			clip = _synth_call
+		_wav_calls.append(clip)
+	# No stand-in for the ambience: a missing city bed is silence, never a looping chime
+	_wav_amb_day = _load_ambience(AMB_DAY_PATH)
+	_wav_amb_night = _load_ambience(AMB_NIGHT_PATH)
 
 
-func _load_wav(path: String) -> AudioStreamWAV:
-	## Loads directly from disk when available (works before editor import),
-	## falling back to ResourceLoader for exported PCK builds.
-	var wav: AudioStreamWAV = null
-	if FileAccess.file_exists(path):
-		wav = AudioStreamWAV.load_from_file(path)
-	elif ResourceLoader.exists(path):
-		var res := load(path) as AudioStreamWAV
-		if res != null:
-			wav = res.duplicate() as AudioStreamWAV
-	if wav != null and wav.get_length() > 0.05:
-		return wav
-	push_warning("BOECRadioAudio: missing or unreadable WAV at %s (run scripts/generate_boec_radio_audio.py)." % path)
-	return null
+func _load_recording(wav_path: String) -> AudioStream:
+	## Compact .ogg first, then the imported .wav (both work inside an exported .pck), then the raw .wav on disk.
+	## Returns null without logging when the build has none of them.
+	for path: String in [wav_path.get_basename() + ".ogg", wav_path]:
+		if _is_loadable(path):
+			var res := ResourceLoader.load(path) as AudioStream
+			if res != null and res.get_length() > 0.05:
+				return res
+	return _load_raw_wav(wav_path)
+
+
+func _load_ambience(wav_path: String) -> AudioStream:
+	# Raw PCM before the imported copy: only 16-bit data can get the loop-seam padding in _enable_seamless_loop()
+	var stream: AudioStream = null
+	if not _is_loadable(wav_path.get_basename() + ".ogg"):
+		stream = _load_raw_wav(wav_path)
+	if stream == null:
+		stream = _load_recording(wav_path)
+		if stream != null:
+			stream = stream.duplicate() as AudioStream   # the loop settings must not leak into the shared resource
+	if stream is AudioStreamWAV:
+		_enable_seamless_loop(stream as AudioStreamWAV)
+	elif stream is AudioStreamOggVorbis:
+		(stream as AudioStreamOggVorbis).loop = true
+	return stream
+
+
+static func _is_loadable(path: String) -> bool:
+	if not ResourceLoader.exists(path):
+		return false
+	# In a fresh clone the .import file is there but the imported data is not, and load() would print errors
+	var import_path := path + ".import"
+	if not FileAccess.file_exists(import_path):
+		return true
+	var cfg := ConfigFile.new()
+	if cfg.load(import_path) != OK:
+		return false
+	var target := str(cfg.get_value("remap", "path", ""))
+	return not target.is_empty() and FileAccess.file_exists(target)
+
+
+static func _load_raw_wav(path: String) -> AudioStreamWAV:
+	if not FileAccess.file_exists(path):
+		return null
+	var f := FileAccess.open(path, FileAccess.READ)
+	if f == null or f.get_length() < 44:
+		return null
+	var head := f.get_buffer(12)
+	f.close()
+	# Git LFS pointers and truncated files would make load_from_file() print errors
+	if head.slice(0, 4).get_string_from_ascii() != "RIFF" or head.slice(8, 12).get_string_from_ascii() != "WAVE":
+		return null
+	var wav := AudioStreamWAV.load_from_file(path)
+	return wav if wav != null and wav.get_length() > 0.05 else null
+
+
+static func _synth_two_tone_page(a_s: float, b_s: float) -> AudioStreamWAV:
+	## Station 9 two-tone page (569.1 then 855.5 Hz) and a squelch tail, for builds without the recordings.
+	## 11 kHz covers the radio voice band, and keeps this under 3 ms.
+	const SR := 11025
+	const TAIL_S := 0.13
+	var n_a := int(a_s * SR)
+	var n_tone := n_a + int(b_s * SR)
+	var n := n_tone + int(TAIL_S * SR)
+	var bytes := PackedByteArray()
+	bytes.resize(n * 2)
+	var w := TAU * 569.1 / SR
+	var ph := 0.0
+	for i in range(n_tone):
+		if i == n_a:
+			w = TAU * 855.5 / SR             # phase carries over, so the step does not click
+		ph += w
+		bytes.encode_s16(i * 2, int(sin(ph) * 15000.0 * minf(1.0, minf(i, n_tone - i) * 0.015)))
+	var rng := RandomNumberGenerator.new()
+	rng.seed = 909909
+	var hi := 0.0
+	var lo := 0.0
+	var n_tail := n - n_tone
+	for i in range(n_tail):
+		hi += (rng.randf_range(-1.0, 1.0) - hi) * 0.75
+		lo += (hi - lo) * 0.18
+		bytes.encode_s16((n_tone + i) * 2, int((hi - lo) * 13000.0 * minf(1.0, minf(i * 0.03, (n_tail - i) * 0.02))))
+	var wav := AudioStreamWAV.new()
+	wav.format = AudioStreamWAV.FORMAT_16_BITS
+	wav.mix_rate = SR
+	wav.data = bytes
+	return wav
 
 
 func _enable_seamless_loop(wav: AudioStreamWAV) -> void:
@@ -295,7 +378,7 @@ func announce_dispatch(call_dict: Dictionary) -> void:
 		_tones_player.volume_db = tones_volume_db + radio_boost
 		_tones_player.play()
 	else:
-		# Fallback if tones WAV is missing: play voice directly
+		# Not in the tree yet: nothing to wait for
 		_play_callout_wav(call_idx)
 	dispatch_announced.emit(call_idx, summary)
 	radio_caption.emit(TACTICAL_DISPLAY_NAMES["BOEC"], summary)
@@ -708,17 +791,10 @@ func get_ambient_mix_state() -> Dictionary:
 		"night_db": _last_night_db,
 		"day_playing": _amb_day_player != null and _amb_day_player.playing,
 		"night_playing": _amb_night_player != null and _amb_night_player.playing,
-		"tones_loaded": _wav_tones != null,
-		"calls_loaded": _count_loaded_calls(),
+		"tones_loaded": _recorded_tones,
+		"calls_loaded": _recorded_call_count,
+		"calls_synthesized": _wav_calls.size() - _recorded_call_count,
 	}
-
-
-func _count_loaded_calls() -> int:
-	var c := 0
-	for w in _wav_calls:
-		if w != null:
-			c += 1
-	return c
 
 
 func _stop_dispatch_channels() -> void:
@@ -740,13 +816,12 @@ func _on_tones_finished() -> void:
 
 func _play_callout_wav(call_idx: int) -> void:
 	var arr_idx := clampi(call_idx - 1, 0, _wav_calls.size() - 1)
-	if _wav_calls.is_empty() or _wav_calls[arr_idx] == null:
-		push_warning("BOECRadioAudio: callout WAV #%d is not loaded." % call_idx)
+	if _wav_calls.is_empty():
 		return
 	_play_voice_clip(_wav_calls[arr_idx])
 
 
-func _play_voice_clip(clip: AudioStreamWAV) -> void:
+func _play_voice_clip(clip: AudioStream) -> void:
 	if _voice_player == null or not _voice_player.is_inside_tree():
 		return
 	_voice_player.stop()

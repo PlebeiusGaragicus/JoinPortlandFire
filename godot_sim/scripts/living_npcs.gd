@@ -1,21 +1,49 @@
 class_name LivingCityNPCManager
 extends Node3D
-## V9 ARTICULATED LIVING PORTLAND: walkers, joggers, dog-walkers, TriMet riders, cyclists, stray cats & ground crows
-##   - Every character is a limb-split GLB from scripts/build_v9_animated_characters.py. Each limb node pivots at its
-##     joint, so the gait is rotations only. Stride length is matched to hip swing, so planted feet do not slide.
-##   - Patrols follow the real sidewalk strips beside the OSM centerlines and the real park footpaths, are snapped to
-##     the rendered surface, sidestep street furniture and never cross a street carrying AI traffic.
-##   - Riders wait at real TriMet stops. When a bus dwells there they walk to its front door and board, while 1-2
-##     passengers leave by the rear door, stroll off, and later come back to wait for the next bus.
-##   - Limbs move within ANIM_DIST of the camera, shadows are cast within SHADOW_DIST, everything fades out at
-##     CULL_DIST, and off-screen characters only advance every FAR_STRIDE ticks.
+## V15 SKELETON3D LIVING PORTLAND: 19-bone skinned citizens (11 motion clips from npc_motion_clips.json),
+## real Jolt Physics 6-segment articulated ragdolls, rich Portland social AI, dog-walkers, TriMet riders,
+## cyclists, stray cats & ground crows.
+##   - Citizens use v15_skeleton_citizen.glb bound to the exact 19 bones in npc_motion_clips.json with fluid
+##     0.22 s AnimationPlayer crossfade blending across walk_casual, walk_phone, jog, idle_chat_a/b, window_shop,
+##     sit_bench, film_emergency, cover_ears_siren, flee_sprint, and proactive dive_dodge.
+##   - Real Jolt Physics ragdolls launch on vehicle, tool, or falling-tree impacts (no driving through NPCs!),
+##     capped at 6 simultaneous active ragdolls with automatic settling freeze and [E] ALS first-aid stabilization.
 ##   - People & cyclists are AnimatableBody3D on Layer 5 (collision_layer = 16). Cats & crows have no collision.
 
+signal civilian_struck(npc_name: String, pos: Vector3, cause: String, speed_mps: float, is_player_fault: bool)
+
 const NPC_LAYER := 16
+const RAGDOLL_LAYER := 32
+const RAGDOLL_MASK := 7               # ground(1) | walls(2) | vehicles(4) (excludes NPC layer 16 to avoid crowd depenetration!)
 const SHADOW_DIST := 45.0
 const ANIM_DIST := 110.0
 const CULL_DIST := 210.0
 const HIDE_DIST := 228.0              # past the fade-out band the whole character is switched off
+const SKEL_SHADOW_DIST := 36.0        # V15 Skeleton3D shadow casting distance
+const SKEL_NEAR_DIST := 58.0          # V15 Skeleton3D full-rate animation distance
+const SKEL_CULL_DIST := 135.0         # V15 Skeleton3D smooth LOD fade & cull distance (45-60 FPS budget)
+const SKEL_HIDE_DIST := 148.0
+const SKEL_TIER_DISTS := [SKEL_SHADOW_DIST, SKEL_NEAR_DIST, SKEL_HIDE_DIST]
+# V15-NPC-NIGHT-PERF-FIX distance-tiered skeletal LOD update cadence (crushes `V15B_05` 22 FPS CPU skinning bottleneck
+# across 149 citizens): 0..28 m full 60 Hz, 28..58 m every 4th tick (15 Hz), 58..92 m every 10th tick (6 Hz),
+# > 92 m pivot hidden and AnimationPlayer stopped. Active ragdolls always run at full physics rate in _step_ragdolls().
+const SKEL_LOD0_DIST := 28.0          # full 60 Hz smooth skeletal animation & ground tracking
+const SKEL_LOD1_DIST := 58.0          # 15 Hz tier boundary
+const SKEL_LOD2_DIST := 92.0          # 6 Hz tier boundary (past this: pivot hidden, AnimationPlayer stopped)
+const SKEL_LOD1_STRIDE := 4
+const SKEL_LOD2_STRIDE := 10
+const ANIM_BLEND_SEC := 0.22          # fluid AnimationPlayer crossfade blend duration
+const MAX_ACTIVE_RAGDOLLS := 6        # strict simultaneous active Jolt ragdoll cap
+const SPINE_SHARE: Array[float] = [0.14, 0.18, 0.28, 0.40]      # Spine, Chest, Neck, Head: parts of one bend, so they sum to 1
+const RAGDOLL_FREEZE_SEC := 6.0       # freeze settled ragdoll bodies after 6 s while keeping injured pose
+const DIVE_DETECT_DIST := 11.0        # proactive last-second dive_dodge detection range ahead of fast vehicles
+const DIVE_MIN_VEH_SPEED := 5.5       # vehicle speed threshold (m/s) triggering dive_dodge
+const TOOL_STRIKE_RADIUS := 0.55      # a tool's line must pass this close to a body to hit it
+const AI_HAZARD_DIST := 48.0          # AI traffic farther from the camera is not checked against pedestrians
+const AI_HAZARD_NEAR := 24.0          # every tick inside this, every AI_HAZARD_STRIDE ticks beyond it
+const AI_HAZARD_STRIDE := 3
+const WITNESS_RADIUS := 22.0          # bystanders within 22 m gasp, turn, film/check & call 911
+const SIREN_COVER_RADIUS := 18.0      # pedestrians within 18 m of Code-3 siren cover their ears
 const MID_STRIDE := 2                 # tick interval between ANIM_DIST and HIDE_DIST...
 const FAR_STRIDE := 10                # ...and beyond it
 const DEM_RISE := 0.16
@@ -34,6 +62,14 @@ const PED_BUBBLE_TARGET := 16         # desired lively sidewalk density within 2
 const BUBBLE_POOL_SIZE := 4           # pooled billboard Label3D speech bubbles (zero per-NPC cost)
 const BUBBLE_DURATION := 4.5
 const BUBBLE_FADE_TIME := 0.85
+const BUBBLE_LIFT_INJURED := 0.55     # label height above a downed torso
+const BUBBLE_CROWD_DIST := 3.0        # labels this close together are stacked instead of overlapping
+const BUBBLE_PILL := Color(0.035, 0.05, 0.085, 0.84)
+# V15-NPC-NIGHT-PERF-FIX crisp speech-pill readability: warm readable white/amber text & crisp dark subtle
+# outline so "OH GOD! CALL 911!!" bystander labels never blend grey-on-asphalt on rainy Portland nights.
+const BUBBLE_TEXT := Color(0.98, 0.96, 0.92, 1.0)
+const BUBBLE_OUTLINE := Color(0.03, 0.04, 0.06, 0.92)
+const BUBBLE_OUTLINE_SIZE := 10
 
 # V12 Cinematic Emergency Bystander Behavior
 const BYSTANDER_ALERT_RADIUS := 45.0     # Pedestrians within 45 m react to active fire/crash/emergency
@@ -106,11 +142,18 @@ const OUTER_SIDEWALK_PATROLS := [
 	["belmont", 0, 420.0, 1160.0, -7.80, "Mt. Tabor"],
 ]
 
+const SKELETON_PED_MODEL := "res://assets_v4/v15_skeleton_citizen.glb"
+const MOTION_CLIPS_JSON := "res://assets_v4/npc_motion_clips.json"
 const PED_MODEL := "res://assets_v4/anim_pedestrian_casual.glb"
 const DOG_MODEL := "res://assets_v4/anim_dog_trotting.glb"
 const CAT_MODEL := "res://assets_v4/anim_stray_cat.glb"
 const CROW_MODEL := "res://assets_v4/anim_crow_ground.glb"
 const CYCLIST_MODEL := "res://assets_v4/anim_cyclist_pedaling.glb"
+
+const UMBRELLA_COLORS := [
+	Color("1f5a46"), Color("7f2432"), Color("233b5c"), Color("c99624"),
+	Color("3d4550"), Color("2c7874"), Color("6c4278"), Color("b84c2c"),
+]
 
 # Joint dimensions of the GLBs (metres, character space).
 const HIP_Y := 0.88
@@ -141,6 +184,7 @@ enum Kind { WALKER, DOG_WALKER, JOGGER, WAITING }
 enum Ride { NONE, WAIT, BOARD, ABOARD, ALIGHT, STROLL, RETURN }
 enum CrowDo { IDLE, PECK, HOP, FLUTTER, FLY }
 enum BystanderAct { NONE, FILM_PHONE, POINT_TALK, COUGH_RETREAT }
+enum SocialRole { ROAM, WALK_PHONE, CHAT_DUO, WINDOW_SHOP, BENCH_SIT }
 
 ## 10 Pacific Northwest outfits: [jacket, trousers, beanie / pack pocket, shoes]
 const OUTFITS := [
@@ -379,6 +423,56 @@ class CityNPC:
 	var code3_look_yaw: float = 0.0
 	var head_yaw_cur: float = 0.0
 	var head_pitch_cur: float = 0.0
+	# V15-B5 Skeleton3D, 11-clip AnimationPlayer, Portland social AI, weather umbrellas & Jolt ragdoll state
+	var skeleton: Skeleton3D = null
+	var anim_player: AnimationPlayer = null
+	var current_clip: String = ""
+	var bone_idx: Dictionary = {}
+	var mesh_hair_short: MeshInstance3D = null
+	var mesh_hair_long: MeshInstance3D = null
+	var mesh_beanie: MeshInstance3D = null
+	var mesh_backpack: MeshInstance3D = null
+	var mesh_smartphone: MeshInstance3D = null
+	var mesh_umbrella: MeshInstance3D = null
+	var has_umbrella: bool = false
+	var social_role: SocialRole = SocialRole.ROAM
+	var social_timer: float = 0.0
+	var social_paused: bool = false
+	var social_yaw: float = 0.0
+	var chat_partner: CityNPC = null
+	var chat_is_speaker: bool = false
+	var siren_cover: bool = false
+	var dive_timer: float = 0.0
+	var dive_total: float = 1.4
+	var dive_dir_xz: Vector2 = Vector2.ZERO
+	var dive_start_pos: Vector3 = Vector3.ZERO
+	var dive_cooldown: float = 0.0
+	var injured: bool = false
+	var injured_timer: float = 0.0
+	var ragdoll: RagdollInstance = null
+	# V15-NPC-NIGHT-PERF-FIX distance-tiered skel LOD state (past SKEL_LOD2_DIST pivot is hidden &
+	# AnimationPlayer paused; this flag makes the show/hide transition idempotent once per boundary cross)
+	var skel_far_hidden: bool = false
+
+
+class RagdollInstance:
+	var root: Node3D
+	var npc: CityNPC = null
+	var cyclist: CityCyclist = null
+	var torso: RigidBody3D
+	var head: RigidBody3D
+	var arm_l: RigidBody3D
+	var arm_r: RigidBody3D
+	var leg_l: RigidBody3D
+	var leg_r: RigidBody3D
+	var bodies: Array[RigidBody3D] = []
+	var joints: Array[Joint3D] = []
+	var age: float = 0.0
+	var settle_time: float = 0.0
+	var frozen: bool = false
+	var start_pos: Vector3 = Vector3.ZERO
+	var ground_y: float = 0.0
+	var scale_f: float = 1.0
 
 
 class BusStop:
@@ -413,6 +507,9 @@ class CityCyclist:
 	var gates: PackedFloat32Array = PackedFloat32Array()   # arc lengths where an arterial U-turn begins
 	var gate_wait: float = 0.0
 	var gate_open: int = -1
+	var npc_name: String = ""
+	var injured: bool = false
+	var ragdoll: RagdollInstance = null
 
 
 class StreetCat:
@@ -492,7 +589,28 @@ var _e9_pos: Vector3 = Vector3.ZERO
 var _e9_fwd: Vector2 = Vector2(0.0, -1.0)
 var _e9_right: Vector2 = Vector2(1.0, 0.0)
 var _e9_speed: float = 0.0
+var _e9_vel: Vector3 = Vector3.ZERO
 var _e9_code3: bool = false
+var _e9_siren_active: bool = false
+# V15-B5 shared AnimationLibrary (11 clips), weather state, procedural impact audio & Jolt ragdoll pool
+var _motion_lib: AnimationLibrary = null
+var _loaded_clip_names: PackedStringArray = PackedStringArray()
+var _pelvis_rest: Vector3 = Vector3(0.0, 0.94, 0.0)
+var _active_ragdolls: Array[RagdollInstance] = []
+var _frozen_ragdolls: Array[RagdollInstance] = []
+var _ragdoll_phys_mat: PhysicsMaterial = null
+var _thud_wav: AudioStreamWAV = null
+var _gasp_wav: AudioStreamWAV = null
+var _horn_wav: AudioStreamWAV = null
+var _impact_audio_pool: Array[AudioStreamPlayer3D] = []
+var _audio_pool_i: int = 0
+var _is_raining: bool = false
+var _last_horn_time: float = -10.0
+
+
+func setup(wd: WorldData, e9: Engine9Controller = null, traffic_mgr_ref: TrafficManager = null) -> void:
+	## Public V15 alias for spawn_living_npcs().
+	spawn_living_npcs(wd, e9, traffic_mgr_ref)
 
 
 func spawn_living_npcs(wd: WorldData, e9: Engine9Controller = null, traffic_mgr_ref: TrafficManager = null) -> void:
@@ -501,17 +619,14 @@ func spawn_living_npcs(wd: WorldData, e9: Engine9Controller = null, traffic_mgr_
 	traffic_ref = traffic_mgr_ref
 	if traffic_ref == null:
 		_find_traffic()
-	if world_data == null:
-		return
 	_rng.seed = 39091706
-	for p: String in [PED_MODEL, DOG_MODEL, CAT_MODEL, CROW_MODEL, CYCLIST_MODEL]:
-		var sc: PackedScene = load(p) as PackedScene if ResourceLoader.exists(p) else null
-		if sc != null:
-			_scenes[p] = sc
-		else:
-			push_warning("LivingCityNPCManager: %s is missing. Run scripts/build_v9_animated_characters.py and re-import." % p)
+	ensure_motion_library()
+	_init_ragdoll_resources()
+	_load_citizen_scenes()
 	_build_leash_mesh()
 	_build_bubble_pool()
+	if world_data == null:
+		return
 	_stream_patrols.clear()
 	_load_obstacles()
 	_probe = TrafficManager.SurfaceProbe.new()
@@ -522,7 +637,7 @@ func spawn_living_npcs(wd: WorldData, e9: Engine9Controller = null, traffic_mgr_
 	_hero = TrafficManager.SurfaceProbe.new()
 	_hero.add_glb("res://assets_v4/station9_v4_pbr.glb")
 
-	if _scenes.has(PED_MODEL):
+	if _scenes.has(SKELETON_PED_MODEL) or _scenes.has(PED_MODEL):
 		for row: Array in SIDEWALK_PATROLS:
 			var center := _slice(_centerline(row[0], 1.5), row[1], row[2], row[3])
 			_spawn_patrol(center, float(row[4]), row[5], row[6], 0, row[0] == "chavez")
@@ -534,6 +649,7 @@ func spawn_living_npcs(wd: WorldData, e9: Engine9Controller = null, traffic_mgr_
 		if not bus_stops.is_empty():
 			for i in range(RIDERS_ABOARD):
 				_send_aboard(_make_rider(bus_stops[i % bus_stops.size()]))
+		_assign_portland_social_roles()
 	if _scenes.has(CYCLIST_MODEL):
 		for row: Array in CYCLIST_ROUTES:
 			_spawn_cyclists(row)
@@ -551,10 +667,13 @@ func spawn_living_npcs(wd: WorldData, e9: Engine9Controller = null, traffic_mgr_
 	_walls.clear()
 	for n in npcs:
 		_place(n)
-		_pose_person(n)
+		if n.skeleton != null:
+			_update_skeleton_animation(n, 0.016)
+		else:
+			_pose_person(n)
 	var c := population()
-	print("  LivingCityNPCManager V9: %d walkers & joggers, %d dog-walkers, %d riders at %d TriMet stops (+%d on buses), %d cyclists, %d cats, %d crows" % [
-		c["walkers"] + c["joggers"], c["dog_walkers"], c["waiting"], bus_stops.size(), c["aboard"], c["cyclists"], c["cats"], c["crows"]])
+	print("  LivingCityNPCManager V15: %d Skeleton3D citizens (%d motion clips), %d dog-walkers, %d riders at %d TriMet stops (+%d on buses), %d cyclists, %d cats, %d crows" % [
+		c["walkers"] + c["joggers"], _loaded_clip_names.size(), c["dog_walkers"], c["waiting"], bus_stops.size(), c["aboard"], c["cyclists"], c["cats"], c["crows"]])
 
 
 ## Head count by role, e.g. {"walkers": 118, "dog_walkers": 28, ...}.
@@ -583,6 +702,249 @@ func _find_traffic() -> void:
 		if c is TrafficManager:
 			traffic_ref = c as TrafficManager
 			return
+
+
+# --- V15-B5 Skeleton3D Assets, 11-Clip Motion Library & Ragdoll Resources ---------------------------------------
+
+func _load_glb_scene(path: String) -> PackedScene:
+	## Loads an imported GLB PackedScene, with seamless GLTFDocument fallback if not yet imported in headless mode.
+	if ResourceLoader.exists(path):
+		var sc := load(path) as PackedScene
+		if sc != null:
+			return sc
+	var abs_p := ProjectSettings.globalize_path(path)
+	if not FileAccess.file_exists(abs_p) and not FileAccess.file_exists(path):
+		return null
+	var doc := GLTFDocument.new()
+	var state := GLTFState.new()
+	if doc.append_from_file(abs_p, state) != OK:
+		return null
+	var gen := doc.generate_scene(state)
+	if gen == null:
+		return null
+	_set_owner_recursive(gen, gen)
+	var packed := PackedScene.new()
+	var err := packed.pack(gen)
+	gen.free()
+	return packed if err == OK else null
+
+
+func _set_owner_recursive(node: Node, root_owner: Node) -> void:
+	for c in node.get_children():
+		c.owner = root_owner
+		_set_owner_recursive(c, root_owner)
+
+
+func _load_citizen_scenes() -> void:
+	if not _scenes.has(SKELETON_PED_MODEL):
+		var sk_sc := _load_glb_scene(SKELETON_PED_MODEL)
+		if sk_sc != null:
+			_scenes[SKELETON_PED_MODEL] = sk_sc
+	for p: String in [PED_MODEL, DOG_MODEL, CAT_MODEL, CROW_MODEL, CYCLIST_MODEL]:
+		if _scenes.has(p):
+			continue
+		var sc := _load_glb_scene(p)
+		if sc != null:
+			_scenes[p] = sc
+		elif p != PED_MODEL or not _scenes.has(SKELETON_PED_MODEL):
+			push_warning("LivingCityNPCManager: %s is missing." % p)
+
+
+func ensure_motion_library() -> AnimationLibrary:
+	## Parses res://assets_v4/npc_motion_clips.json ONCE into a shared Godot AnimationLibrary with all 11 clips
+	## (Animation.TYPE_ROTATION_3D SLERP tracks for all 19 bones + Pelvis TYPE_POSITION_3D root motion track).
+	if _motion_lib != null:
+		return _motion_lib
+	_motion_lib = AnimationLibrary.new()
+	_loaded_clip_names = PackedStringArray()
+	if not FileAccess.file_exists(MOTION_CLIPS_JSON):
+		push_warning("LivingCityNPCManager: %s is missing." % MOTION_CLIPS_JSON)
+		return _motion_lib
+	var parsed: Variant = JSON.parse_string(FileAccess.get_file_as_string(MOTION_CLIPS_JSON))
+	if typeof(parsed) != TYPE_DICTIONARY:
+		push_warning("LivingCityNPCManager: failed to parse %s." % MOTION_CLIPS_JSON)
+		return _motion_lib
+	var data: Dictionary = parsed
+	var skel_info: Dictionary = data.get("skeleton", {})
+	var bones_list: Array = skel_info.get("bones", [])
+	for bdict: Variant in bones_list:
+		if bdict is Dictionary and str((bdict as Dictionary).get("name", "")) == "Pelvis":
+			var rp: Array = (bdict as Dictionary).get("rest_pos", [0.0, 0.94, 0.0])
+			if rp.size() >= 3:
+				_pelvis_rest = Vector3(float(rp[0]), float(rp[1]), float(rp[2]))
+			break
+
+	var clips: Dictionary = data.get("clips", {})
+	for clip_name_v: Variant in clips.keys():
+		var clip_name := str(clip_name_v)
+		var clip: Dictionary = clips[clip_name]
+		var fps := maxf(float(clip.get("fps", 30.0)), 1.0)
+		var is_loop := bool(clip.get("loop", clip_name != "dive_dodge"))
+		var root_pos_arr: Array = clip.get("root_pos", [])
+		var num_frames := int(clip.get("num_frames", root_pos_arr.size()))
+		var dur := float(clip.get("duration_s", float(num_frames) / fps))
+		if dur <= 0.0:
+			dur = maxf(float(num_frames) / fps, 0.1)
+
+		var anim := Animation.new()
+		anim.length = dur
+		anim.step = 1.0 / fps
+		anim.loop_mode = Animation.LOOP_LINEAR if is_loop else Animation.LOOP_NONE
+
+		# Pelvis vertical/sway root motion track (TYPE_POSITION_3D relative to Skeleton3D root ".")
+		if not root_pos_arr.is_empty():
+			var tr_pos := anim.add_track(Animation.TYPE_POSITION_3D)
+			anim.track_set_path(tr_pos, NodePath(".:Pelvis"))
+			anim.track_set_interpolation_type(tr_pos, Animation.INTERPOLATION_LINEAR)
+			anim.track_set_interpolation_loop_wrap(tr_pos, is_loop)
+			for f in range(root_pos_arr.size()):
+				var p: Array = root_pos_arr[f]
+				var pos := _pelvis_rest + Vector3(float(p[0]), float(p[1]), float(p[2]))
+				anim.position_track_insert_key(tr_pos, float(f) / fps, pos)
+			if is_loop:
+				var p0: Array = root_pos_arr[0]
+				anim.position_track_insert_key(tr_pos, dur, _pelvis_rest + Vector3(float(p0[0]), float(p0[1]), float(p0[2])))
+
+		# All 19 bone rotation tracks (TYPE_ROTATION_3D -> SLERP quaternion interpolation in Godot 4)
+		var bones_dict: Dictionary = clip.get("bones", {})
+		for bname_v: Variant in bones_dict.keys():
+			var bname := str(bname_v)
+			var q_arr: Array = bones_dict[bname]
+			if q_arr.is_empty():
+				continue
+			var tr_rot := anim.add_track(Animation.TYPE_ROTATION_3D)
+			anim.track_set_path(tr_rot, NodePath(".:" + bname))
+			anim.track_set_interpolation_type(tr_rot, Animation.INTERPOLATION_LINEAR)
+			anim.track_set_interpolation_loop_wrap(tr_rot, is_loop)
+			var last_q := Quaternion.IDENTITY
+			for f in range(q_arr.size()):
+				var qa: Array = q_arr[f]
+				var q := Quaternion(float(qa[0]), float(qa[1]), float(qa[2]), float(qa[3])).normalized()
+				if f > 0 and q.dot(last_q) < 0.0:
+					q = -q
+				last_q = q
+				anim.rotation_track_insert_key(tr_rot, float(f) / fps, q)
+			if is_loop:
+				var q0a: Array = q_arr[0]
+				var q0 := Quaternion(float(q0a[0]), float(q0a[1]), float(q0a[2]), float(q0a[3])).normalized()
+				if q0.dot(last_q) < 0.0:
+					q0 = -q0
+				anim.rotation_track_insert_key(tr_rot, dur, q0)
+
+		_motion_lib.add_animation(clip_name, anim)
+		_loaded_clip_names.append(clip_name)
+	return _motion_lib
+
+
+func get_motion_library() -> AnimationLibrary:
+	return ensure_motion_library()
+
+
+func get_loaded_clip_names() -> PackedStringArray:
+	ensure_motion_library()
+	return _loaded_clip_names
+
+
+func verify_skeleton_clip_bindings(skel: Skeleton3D = null) -> Dictionary:
+	## Verifies every track across all loaded AnimationLibrary clips resolves 1:1 to an existing bone on Skeleton3D.
+	var lib := ensure_motion_library()
+	var target_skel := skel
+	if target_skel == null:
+		for n in npcs:
+			if n.skeleton != null:
+				target_skel = n.skeleton
+				break
+	var missing: Array[String] = []
+	var tracks_checked := 0
+	var clip_list := lib.get_animation_list()
+	if target_skel != null:
+		for cname: StringName in clip_list:
+			var anim := lib.get_animation(cname)
+			for ti in range(anim.get_track_count()):
+				var path := anim.track_get_path(ti)
+				var bname := path.get_concatenated_subnames()
+				tracks_checked += 1
+				if target_skel.find_bone(bname) < 0:
+					missing.append("%s:%s" % [str(cname), bname])
+	return {
+		"clips": clip_list.size(),
+		"tracks_checked": tracks_checked,
+		"missing_bones": missing,
+		"skeleton_bones": target_skel.get_bone_count() if target_skel != null else 0,
+	}
+
+
+func _init_ragdoll_resources() -> void:
+	if _ragdoll_phys_mat == null:
+		_ragdoll_phys_mat = PhysicsMaterial.new()
+		_ragdoll_phys_mat.friction = 0.76
+		_ragdoll_phys_mat.bounce = 0.14
+	if _thud_wav == null:
+		_thud_wav = _make_procedural_wav(0.28, 0)
+		_gasp_wav = _make_procedural_wav(0.26, 1)
+		_horn_wav = _make_procedural_wav(0.32, 2)
+	if _impact_audio_pool.is_empty():
+		for i in range(3):
+			var ap := AudioStreamPlayer3D.new()
+			ap.name = "NPCImpactAudio_%d" % i
+			ap.unit_size = 8.0
+			ap.max_distance = 55.0
+			ap.volume_db = -3.0
+			add_child(ap)
+			_impact_audio_pool.append(ap)
+
+
+func _make_procedural_wav(dur_s: float, kind: int) -> AudioStreamWAV:
+	## Zero-dependency procedural PCM WAV (kind 0 = body/hood impact thud, 1 = startled vocal gasp, 2 = car horn).
+	const RATE := 22050
+	var n_samples := int(dur_s * float(RATE))
+	var pcm := PackedByteArray()
+	pcm.resize(n_samples * 2)
+	var seed_v := 917 + kind * 313
+	for i in range(n_samples):
+		var t := float(i) / float(RATE)
+		var u := t / maxf(dur_s, 0.01)
+		seed_v = (seed_v * 1103515245 + 12345) & 0x7fffffff
+		var white := (float(seed_v & 0xffff) / 32768.0) - 1.0
+		var s := 0.0
+		if kind == 0:
+			# Soft visceral hood/asphalt impact thud (60..135 Hz falling pitch + muffled cloth scuff)
+			var env := exp(-t * 14.0) * smoothstep(0.0, 0.006, t)
+			var f := lerpf(130.0, 48.0, minf(u * 1.8, 1.0))
+			s = (sin(TAU * f * t) * 0.72 + sin(TAU * f * 1.9 * t) * 0.18 + white * 0.22 * exp(-t * 24.0)) * env
+		elif kind == 1:
+			# Short startled human gasp/shock formant burst
+			var env := sin(minf(u, 1.0) * PI) * exp(-t * 6.5)
+			var f0 := lerpf(320.0, 490.0, u)
+			s = (sin(TAU * f0 * t) * 0.45 + sin(TAU * f0 * 2.15 * t) * 0.25 + white * 0.28) * env * 0.75
+		else:
+			# Dual-tone Portland commuter car horn (400 Hz + 500 Hz)
+			var env := smoothstep(0.0, 0.02, t) * (1.0 - smoothstep(dur_s - 0.04, dur_s, t))
+			s = (sin(TAU * 400.0 * t) * 0.45 + sin(TAU * 500.0 * t) * 0.42 + sin(TAU * 800.0 * t) * 0.12) * env * 0.65
+		var v16 := clampi(int(round(s * 28000.0)), -32767, 32767)
+		pcm[i * 2] = v16 & 0xff
+		pcm[i * 2 + 1] = (v16 >> 8) & 0xff
+	var wav := AudioStreamWAV.new()
+	wav.format = AudioStreamWAV.FORMAT_16_BITS
+	wav.mix_rate = RATE
+	wav.stereo = false
+	wav.data = pcm
+	return wav
+
+
+func _play_impact_sound(pos: Vector3, wav: AudioStreamWAV, db_off: float = 0.0) -> void:
+	if wav == null or _impact_audio_pool.is_empty() or not is_inside_tree():
+		return
+	if DisplayServer.get_name() == "headless":
+		return
+	var ap := _impact_audio_pool[_audio_pool_i % _impact_audio_pool.size()]
+	_audio_pool_i += 1
+	if not is_instance_valid(ap):
+		return
+	ap.global_position = pos
+	ap.stream = wav
+	ap.volume_db = -3.0 + db_off
+	ap.play()
 
 
 # --- Assets -----------------------------------------------------------------------------------------------------
@@ -657,12 +1019,32 @@ func _ensure_bystander_phone(n: CityNPC) -> void:
 
 
 func _set_bystander_phone_visible(n: CityNPC, show_phone: bool) -> void:
+	if n.mesh_smartphone != null and is_instance_valid(n.mesh_smartphone):
+		n.mesh_smartphone.visible = show_phone or n.current_clip == "walk_phone" or n.current_clip == "film_emergency"
+		return
 	if show_phone:
 		_ensure_bystander_phone(n)
 	if n.bystander_phone != null and is_instance_valid(n.bystander_phone):
 		n.bystander_phone.visible = show_phone
 	if n.idle_phone != null and is_instance_valid(n.idle_phone):
 		n.idle_phone.visible = not show_phone
+
+
+func _make_skeleton_rig(tints: Dictionary) -> Rig:
+	## Instantiate v15_skeleton_citizen.glb, apply shared tinted PBR overrides, and configure smooth 135 m LOD fade.
+	var r := Rig.new()
+	r.vis = (_scenes[SKELETON_PED_MODEL] as PackedScene).instantiate() as Node3D
+	_collect_meshes(r.vis, r.meshes)
+	for mi in r.meshes:
+		mi.visibility_range_end = SKEL_CULL_DIST
+		mi.visibility_range_end_margin = 12.0
+		mi.visibility_range_fade_mode = GeometryInstance3D.VISIBILITY_RANGE_FADE_SELF
+		mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		for i in range(mi.mesh.get_surface_count()):
+			var base := mi.mesh.surface_get_material(i) as StandardMaterial3D
+			if base != null and tints.has(base.resource_name):
+				mi.set_surface_override_material(i, _tinted(base, tints[base.resource_name]))
+	return r
 
 
 func _make_rig(model: String, tints: Dictionary, drop: Array = []) -> Rig:
@@ -732,12 +1114,13 @@ func _tinted(base: StandardMaterial3D, col: Color) -> StandardMaterial3D:
 	return _mats[key]
 
 
-func _set_tier(r: Rig, root: Node3D, d2: float) -> int:
+func _set_tier(r: Rig, root: Node3D, d2: float, is_skel: bool = false) -> int:
 	## Detail level from squared camera distance, with a few metres of hysteresis at each boundary.
+	var dists: Array = SKEL_TIER_DISTS if is_skel else TIER_DISTS
 	var t := 3
 	for i in range(3):
 		var slack := 4.0 if r.tier <= i and r.tier >= 0 else 0.0
-		var lim: float = TIER_DISTS[i] + slack
+		var lim: float = float(dists[i]) + slack
 		if d2 < lim * lim:
 			t = i
 			break
@@ -748,6 +1131,26 @@ func _set_tier(r: Rig, root: Node3D, d2: float) -> int:
 		root.visible = t < 3
 		r.tier = t
 	return t
+
+
+## V15-NPC-NIGHT-PERF-FIX hide pivot + stop AnimationPlayer past SKEL_LOD2_DIST (92 m), and cleanly
+## restore them when the citizen crosses back inside. Ragdolled NPCs return early elsewhere, so their
+## physics sync in _step_ragdolls() is never throttled here. Idempotent via the skel_far_hidden flag:
+## no per-frame property write once the state is stable.
+func _apply_skel_lod_visibility(n: CityNPC, d2_eye: float) -> void:
+	var hide_far := d2_eye > SKEL_LOD2_DIST * SKEL_LOD2_DIST
+	if hide_far:
+		if not n.skel_far_hidden:
+			n.skel_far_hidden = true
+			if n.pivot != null:
+				n.pivot.visible = false
+			if n.anim_player != null and n.anim_player.is_playing():
+				n.anim_player.stop()
+				n.current_clip = ""
+	elif n.skel_far_hidden:
+		n.skel_far_hidden = false
+		if n.pivot != null and n.body != null and n.body.visible:
+			n.pivot.visible = true
 
 
 func _load_obstacles() -> void:
@@ -1203,17 +1606,26 @@ func _make_npc(kind: Kind) -> CityNPC:
 	var fit: Array = OUTFITS[_model_i % OUTFITS.size()]
 	# Independent strides through the lists, so the same jacket rarely comes with the same head.
 	var hair: int = (_model_i * 7 + _model_i / 10) % 3
-	var drop: Array = [["Beanie", "Hair_Long"], ["Beanie", "Hair_Short"], ["Hair_Short", "Hair_Long"]][hair].duplicate()
-	if kind == Kind.JOGGER or _rng.randf() < 0.62:
-		drop.append("Backpack")
 	var skin := (_model_i * 3 + _model_i / 5) % SKIN_TONES.size()
 	var hair_tone := (_model_i * 5 + _model_i / 6) % (HAIR_TONES.size() if skin < 2 else 3 if skin == 2 else 2)
-	n.rig = _make_rig(PED_MODEL, {"Jacket": fit[0], "Pants": fit[1], "Beanie": fit[2], "Shoes": fit[3],
-		"Skin": SKIN_TONES[skin], "Hair": HAIR_TONES[hair_tone]}, drop)
+	var umb_col: Color = UMBRELLA_COLORS[_model_i % UMBRELLA_COLORS.size()]
+	var tints := {
+		"Jacket": fit[0], "Pants": fit[1], "Beanie": fit[2], "Shoes": fit[3],
+		"Backpack": fit[2], "Umbrella": umb_col,
+		"Skin": SKIN_TONES[skin], "Hair": HAIR_TONES[hair_tone],
+	}
+	if _scenes.has(SKELETON_PED_MODEL):
+		n.rig = _make_skeleton_rig(tints)
+		_bind_skeleton_citizen(n, hair, kind)
+	else:
+		var drop: Array = [["Beanie", "Hair_Long"], ["Beanie", "Hair_Short"], ["Hair_Short", "Hair_Long"]][hair].duplicate()
+		if kind == Kind.JOGGER or _rng.randf() < 0.62:
+			drop.append("Backpack")
+		n.rig = _make_rig(PED_MODEL, tints, drop)
 	_model_i += 1
 	n.rig.vis.scale = Vector3.ONE * n.size
 	n.pivot.add_child(n.rig.vis)
-	if n.phone and n.rig.forearm_r != null:
+	if n.skeleton == null and n.phone and n.rig.forearm_r != null:
 		var phone := MeshInstance3D.new()
 		phone.name = "Phone"
 		phone.mesh = _phone_mesh
@@ -1227,6 +1639,81 @@ func _make_npc(kind: Kind) -> CityNPC:
 		_attach_dog(n)
 	add_child(n.body)
 	npcs.append(n)
+	return n
+
+
+func _bind_skeleton_citizen(n: CityNPC, hair_choice: int, kind: Kind) -> void:
+	## Wires Skeleton3D, AnimationPlayer (manual LOD-throttled stepping), and toggleable Portland accessories.
+	var skel := n.rig.vis.find_child("Skeleton3D", true, false) as Skeleton3D
+	n.skeleton = skel
+	n.mesh_hair_short = n.rig.vis.find_child("Hair_Short", true, false) as MeshInstance3D
+	n.mesh_hair_long = n.rig.vis.find_child("Hair_Long", true, false) as MeshInstance3D
+	n.mesh_beanie = n.rig.vis.find_child("Beanie", true, false) as MeshInstance3D
+	n.mesh_backpack = n.rig.vis.find_child("Backpack", true, false) as MeshInstance3D
+	n.mesh_smartphone = n.rig.vis.find_child("Smartphone", true, false) as MeshInstance3D
+	n.mesh_umbrella = n.rig.vis.find_child("Umbrella", true, false) as MeshInstance3D
+
+	if n.mesh_hair_short != null:
+		n.mesh_hair_short.visible = (hair_choice == 0)
+	if n.mesh_hair_long != null:
+		n.mesh_hair_long.visible = (hair_choice == 1)
+	if n.mesh_beanie != null:
+		n.mesh_beanie.visible = (hair_choice == 2)
+	if n.mesh_backpack != null:
+		n.mesh_backpack.visible = (kind != Kind.JOGGER and _rng.randf() < 0.42)
+	if n.mesh_smartphone != null:
+		n.mesh_smartphone.visible = n.phone
+	n.has_umbrella = (kind != Kind.JOGGER and kind != Kind.DOG_WALKER and _rng.randf() < 0.58)
+	if n.mesh_umbrella != null:
+		n.mesh_umbrella.visible = false
+
+	if skel != null:
+		skel.motion_scale = 1.0
+		for bi in range(skel.get_bone_count()):
+			n.bone_idx[skel.get_bone_name(bi)] = bi
+		var ap := AnimationPlayer.new()
+		ap.name = "CitizenAnimPlayer"
+		skel.add_child(ap)
+		ap.root_node = NodePath("..")
+		ap.callback_mode_process = AnimationPlayer.ANIMATION_CALLBACK_MODE_PROCESS_MANUAL
+		var lib := ensure_motion_library()
+		if lib != null and not lib.get_animation_list().is_empty():
+			ap.add_animation_library("", lib)
+		n.anim_player = ap
+
+
+func spawn_skeleton_citizen_at(world_pos: Vector3, yaw_rad: float = 0.0, role_name: String = "walker") -> CityNPC:
+	## Public utility spawning a single high-detail Skeleton3D citizen at `world_pos` (great for tests & hero scenes).
+	ensure_motion_library()
+	_init_ragdoll_resources()
+	_load_citizen_scenes()
+	if _bubble_pool.is_empty():
+		_build_bubble_pool()
+	var k := Kind.WALKER
+	if role_name == "jogger":
+		k = Kind.JOGGER
+	elif role_name == "waiting" or role_name == "bench":
+		k = Kind.WAITING
+	var n := _make_npc(k)
+	n.yaw = yaw_rad
+	n.home_yaw = yaw_rad
+	n.speed = 3.0 if k == Kind.JOGGER else 1.35
+	n.cur_speed = n.speed if role_name in ["walker", "walk_casual", "walk_phone", "jogger"] else 0.0
+	if role_name == "walk_phone":
+		n.social_role = SocialRole.WALK_PHONE
+		n.speed = 1.05
+		n.cur_speed = 1.05
+	elif role_name == "window_shop":
+		n.social_role = SocialRole.WINDOW_SHOP
+		n.social_paused = true
+		n.social_timer = 10.0
+		n.social_yaw = yaw_rad
+	elif role_name == "bench" or role_name == "sit_bench":
+		n.social_role = SocialRole.BENCH_SIT
+		n.ride = Ride.WAIT
+	n.body.transform = Transform3D(Basis(Vector3.UP, yaw_rad), world_pos)
+	if n.skeleton != null:
+		_update_skeleton_animation(n, 0.016)
 	return n
 
 
@@ -1280,6 +1767,7 @@ func _spawn_cyclists(row: Array) -> void:
 		gates = PackedFloat32Array([path.cum[center.size() - 1], path.cum[mini(_loop_return_end(center, row[4]), path.cum.size() - 1)]])
 	for i in range(count):
 		var c := CityCyclist.new()
+		c.npc_name = PORTLAND_NAMES[(cyclists.size() * 11 + 3) % PORTLAND_NAMES.size()] + " (Cyclist)"
 		c.body = _make_body("NPC_CYCLIST_%d" % cyclists.size(), 0.34, 1.75)
 		c.pivot = Node3D.new()
 		c.pivot.name = "Lean"
@@ -1438,7 +1926,9 @@ func _refresh_engine9_state() -> void:
 	_e9_valid = engine9_ref != null and is_instance_valid(engine9_ref)
 	if not _e9_valid:
 		_e9_code3 = false
+		_e9_siren_active = false
 		_e9_speed = 0.0
+		_e9_vel = Vector3.ZERO
 		return
 	var xf := engine9_ref.global_transform if engine9_ref.is_inside_tree() else engine9_ref.transform
 	_e9_pos = xf.origin
@@ -1446,15 +1936,31 @@ func _refresh_engine9_state() -> void:
 	_e9_fwd = f2.normalized() if f2.length_squared() > 1e-6 else Vector2(0.0, -1.0)
 	_e9_right = Vector2(-_e9_fwd.y, _e9_fwd.x)
 	_e9_speed = engine9_ref.speed_mps
+	_e9_vel = Vector3(_e9_fwd.x * _e9_speed, 0.0, _e9_fwd.y * _e9_speed)
 	var siren_mode := engine9_ref.siren_audio.siren_mode if engine9_ref.siren_audio != null else 0
 	var horn_on := engine9_ref.siren_audio.air_horn_active if engine9_ref.siren_audio != null else false
-	_e9_code3 = engine9_ref.strobes_on or siren_mode > 0 or horn_on
+	_e9_siren_active = siren_mode > 0 or horn_on
+	_e9_code3 = engine9_ref.strobes_on or _e9_siren_active
+
+
+func _refresh_weather_state() -> void:
+	var wx: WeatherLightingController = null
+	if traffic_ref != null and traffic_ref.weather_ref != null:
+		wx = traffic_ref.weather_ref
+	elif engine9_ref != null and engine9_ref.weather_ctrl != null:
+		wx = engine9_ref.weather_ctrl
+	if wx != null:
+		_is_raining = wx.weather == WeatherLightingController.Weather.RAIN or wx.rain_intensity > 0.15
 
 
 func _physics_process(delta: float) -> void:
 	_tick += 1
 	_time += delta
 	_refresh_engine9_state()
+	if _tick % 24 == 1:
+		_refresh_weather_state()
+	_step_ragdolls(delta)
+	_check_live_vehicle_hazards(delta)
 	_emergency_alert_age = minf(_emergency_alert_age + delta, 999.0)
 	if _emergency_active:
 		if _emergency_alert_age >= EMERGENCY_AUTO_CLEAR_SEC:
@@ -1475,18 +1981,28 @@ func _physics_process(delta: float) -> void:
 		var n := npcs[i]
 		if n.ride == Ride.ABOARD:
 			continue
-		var tier := 1
+		if n.dive_cooldown > 0.0:
+			n.dive_cooldown = maxf(0.0, n.dive_cooldown - delta)
+		if n.injured:
+			n.injured_timer += delta
+			continue
+		var is_skel := n.skeleton != null
+		# V15-NPC-NIGHT-PERF-FIX pull per-frame squared distance once for skel distance-tiered LOD cadence
+		# (149 citizens × one distance_squared_to is negligible; ragdoll physics is untouched & runs full rate).
+		var npos := n.body.position if n.body != null else Vector3.ZERO
+		var pos_loaded := n.body != null
+		var d2_eye := npos.distance_squared_to(eye) if has_cam and pos_loaded else 0.0
+		if is_skel and has_cam and pos_loaded:
+			_apply_skel_lod_visibility(n, d2_eye)
+		if n.pivot != null and not n.pivot.visible:
+			continue
+		var tier := 0 if not has_cam else 1
 		var need_tier := has_cam and (n.rig.tier < 0 or ((i + _tick) & 3) == 0)
-		var pos_loaded := false
-		var npos := Vector3.ZERO
 		if has_cam:
 			if need_tier:
-				npos = n.body.position
-				pos_loaded = true
-				var d2_eye := npos.distance_squared_to(eye)
-				tier = _set_tier(n.rig, n.body, d2_eye)
+				tier = _set_tier(n.rig, n.body, d2_eye, is_skel)
 				if n.dog_rig != null and n.dog_rig.tier != tier:
-					_set_tier(n.dog_rig, n.dog, d2_eye)
+					_set_tier(n.dog_rig, n.dog, d2_eye, false)
 			else:
 				tier = n.rig.tier
 		var near_e9 := false
@@ -1494,47 +2010,73 @@ func _physics_process(delta: float) -> void:
 		var dz_e9 := 0.0
 		var d2_e9 := INF
 		if _e9_valid and (tier < 2 or n.code3_yield or ((i + _tick) & 3) == 0):
-			if not pos_loaded:
-				npos = n.body.position
 			dx_e9 = npos.x - _e9_pos.x
 			dz_e9 = npos.z - _e9_pos.z
 			d2_e9 = dx_e9 * dx_e9 + dz_e9 * dz_e9
 			near_e9 = d2_e9 <= SENSE_R2
-			if not near_e9 and (n.code3_watch or n.code3_yield):
+			if not near_e9 and (n.code3_watch or n.code3_yield or n.siren_cover):
 				n.code3_watch = false
 				n.code3_yield = false
-		# Nobody can read a gait from afar, so distant characters advance in fewer, longer steps.
-		var every := 1 if (tier < 2 or near_e9 or (n.react_mode != 0 and tier < 3)) else (MID_STRIDE if tier == 2 else FAR_STRIDE)
+				n.siren_cover = false
+		# V15-NPC-NIGHT-PERF-FIX skeletons use distance-tiered cadence (0..28 full, 28..58 every 4th,
+		# 58..92 every 10th; > 92 already pivot-hidden above). Non-skeletons keep original tier stride.
+		# Active ragdolls, dive-dodges, near-E9 and active reactions always get full rate.
+		var every := 1
+		if is_skel and has_cam and pos_loaded and not (near_e9 or n.dive_timer > 0.0 or n.react_mode == 2):
+			if d2_eye >= SKEL_LOD1_DIST * SKEL_LOD1_DIST:
+				every = SKEL_LOD2_STRIDE
+			elif d2_eye >= SKEL_LOD0_DIST * SKEL_LOD0_DIST:
+				every = SKEL_LOD1_STRIDE
+		elif not is_skel:
+			every = 1 if (tier < 2 or near_e9 or n.dive_timer > 0.0 or (n.react_mode != 0 and tier < 3)) else (MID_STRIDE if tier == 2 else FAR_STRIDE)
 		if (i + _tick) % every != 0:
 			continue
 		var dt := delta * float(every)
 		if near_e9:
 			_update_code3_pedestrian(n, dx_e9, dz_e9, d2_e9, dt)
 		var moved := true
-		if n.react_mode != 0:
+		if n.dive_timer > 0.0:
+			_step_dive_dodge(n, dt)
+			moved = false
+		elif n.react_mode != 0:
 			_step_npc_reaction(n, dt)
-			moved = not (n.react_mode == 3 and n.cur_speed < 0.01 and absf(wrapf(n.react_yaw - n.yaw, -PI, PI)) < 0.01)
+			moved = n.path != null and not (n.react_mode == 3 and n.cur_speed < 0.01 and absf(wrapf(n.react_yaw - n.yaw, -PI, PI)) < 0.01)
 		elif n.ride == Ride.NONE or n.ride == Ride.STROLL:
-			if every > 2 or (i + _tick) % 6 == 0:
-				_look_around(n)
-			if n.code3_yield:
-				n.paused = true
-				n.cur_speed = move_toward(n.cur_speed, 0.0, 6.5 * dt)
-			if n.cur_speed > 0.001 or not n.paused:
-				_walk(n, dt)
-			else:
+			if n.path == null:
 				moved = false
+			else:
+				if every > 2 or (i + _tick) % 6 == 0:
+					_look_around(n)
+				_step_social_behavior(n, dt)
+				if n.code3_yield or n.social_paused:
+					n.paused = true
+					n.cur_speed = move_toward(n.cur_speed, 0.0, 6.5 * dt)
+					if n.social_paused:
+						n.yaw = rotate_toward(n.yaw, n.social_yaw, 4.5 * dt)
+				if n.cur_speed > 0.001 or not n.paused:
+					_walk(n, dt)
+				else:
+					moved = n.social_paused
 		else:
 			_ride(n, dt)
 		if n.ride == Ride.ABOARD:
 			continue
-		if moved:
+		if moved and n.path != null:
 			_place(n)
-		# Full 60 Hz limb posing inside 45 m (or near Code-3 Engine 9); 30 Hz limb posing at 45-110 m.
-		if tier == 0 or (tier == 1 and (near_e9 or ((i + _tick) & 1) == 0)):
+		# V15-NPC-NIGHT-PERF-FIX skel animation advance runs at the stride this NPC was already gated at
+		# above (0..28 m every frame, 28..58 m every 4th, 58..92 m every 10th); past 92 m pivot is hidden
+		# and the early-out above short-circuits. Non-skeleton dummies keep the old half-rate pose at tier 1.
+		if is_skel:
+			if not n.skel_far_hidden:
+				_update_skeleton_animation(n, dt)
+		elif tier == 0 or (tier == 1 and (near_e9 or ((i + _tick) & 1) == 0)):
 			_pose_person(n)
 	for i in range(cyclists.size()):
 		var c := cyclists[i]
+		if c.injured:
+			continue
+		if c.pivot != null and not c.pivot.visible:
+			continue
 		var tier := 1
 		if has_cam:
 			if c.rig.tier < 0 or ((i + _tick) & 3) == 0:
@@ -1630,13 +2172,15 @@ func _update_code3_pedestrian(n: CityNPC, dx: float, dz: float, d2_e9: float, dt
 
 	if not _e9_code3 or d2_e9 > WATCH_R2:
 		n.code3_watch = false
+		n.siren_cover = false
 		n.code3_yield = hard_bumper and absf(spd) > 0.35
 		if n.code3_yield:
 			n.cur_speed = 0.0
 		return
 
-	# Watch Engine 9 pass smoothly with head tracking!
+	# Watch Engine 9 pass smoothly with head tracking — and cover ears when the Q2B siren wails <= 18 m!
 	n.code3_watch = true
+	n.siren_cover = _e9_siren_active and d2_e9 <= (SIREN_COVER_RADIUS * SIREN_COVER_RADIUS) and n.dog == null and ((n.npc_id % 11) < 6)
 	var yaw_to_e9 := atan2(dx, dz)
 	n.code3_look_yaw = clampf(wrapf(yaw_to_e9 - n.yaw, -PI, PI), -1.18, 1.18)
 
@@ -1716,6 +2260,9 @@ func _dodge_at(path: TrafficManager.LanePath, dodge: PackedFloat32Array, s: floa
 
 
 func _place(n: CityNPC) -> void:
+	if n.path == null:
+		n.body.transform = Transform3D(Basis(Vector3.UP, n.yaw), n.body.position)
+		return
 	# Single binary search seg_at(s) reused for pos, dir, and furniture dodge (3x faster than 3 lookups).
 	var lp := n.path
 	var seg := lp.seg_at(n.s)
@@ -1863,8 +2410,28 @@ func _pose_person(n: CityNPC) -> void:
 				glance = sin(t * 0.65) * 0.18
 				n.pivot.rotation.x = -0.09 * cough_pulse
 			_:
-				nod = 0.04
-				glance = sin(t * 0.75) * 0.14
+				# V15-NPC-NIGHT-PERF-FIX natural asymmetric startle pose (replaces Playmobil Y-pose):
+				# dominant hand rises to ear dialing 911, off-hand stays low shielding/pointing forward,
+				# slight torso turn and a small knee bend so the stance is never mirror-symmetric.
+				var side_sign := 1.0 if (n.npc_id % 2 == 0) else -1.0
+				var tremor := sin(t * 7.1 + n.mood) * 0.04
+				if n.dog != null:
+					arm_l = 1.72 + tremor
+					elbow_l = 1.42
+					arm_l_z = 0.20 * side_sign
+				else:
+					arm_r = 1.70 + tremor
+					elbow_r = 1.40 + cos(t * 1.6) * 0.04
+					arm_r_z = -0.16
+					arm_l = 0.68 + sin(t * 0.9) * 0.05
+					elbow_l = 0.82
+					arm_l_z = 0.22 * side_sign
+				nod = 0.12 + tremor * 0.4
+				glance = side_sign * 0.34 + sin(t * 1.1) * 0.10
+				n.pivot.rotation = Vector3(-0.05, side_sign * 0.18 + sin(t * 0.52) * 0.06, sin(t * 0.7) * 0.015)
+				# Subtle asymmetric knee bend: plant weight on one foot, slight flex on the other
+				r.shin_l.rotation.x = minf(r.shin_l.rotation.x - (0.12 if side_sign > 0.0 else 0.04), 0.0)
+				r.shin_r.rotation.x = minf(r.shin_r.rotation.x - (0.04 if side_sign > 0.0 else 0.12), 0.0)
 	if n.code3_watch and n.react_mode != 1:
 		# Smoothly turn head to watch roaring Code-3 Engine 9 pass!
 		glance = n.code3_look_yaw
@@ -1908,8 +2475,13 @@ func _pose_dog(n: CityNPC, gait: float, arm: float, elbow: float) -> void:
 	n.dog.position = Vector3(DOG_RIGHT, ground - DOG_LEG * n.dog_size * (1.0 - cos(sw)) * 0.6, -ahead)
 	n.dog.rotation = Vector3(atan2(nose - ground, 0.3) + sin(ph * 2.0) * 0.012 * gait, sin(t * 0.8) * 0.05, 0.0)
 	# Taut leash from the walker's hand to the collar.
-	var hand := SHOULDER + Vector3(0.0, -UPPER_ARM * cos(arm) - FOREARM * cos(arm + elbow), -UPPER_ARM * sin(arm) - FOREARM * sin(arm + elbow))
-	var a := n.pivot.transform * (hand * n.size)
+	var a: Vector3
+	if n.skeleton != null and n.bone_idx.has("Hand_R"):
+		var hand_p := n.skeleton.get_bone_global_pose(int(n.bone_idx["Hand_R"])).origin
+		a = n.pivot.transform * (hand_p * n.size)
+	else:
+		var hand := SHOULDER + Vector3(0.0, -UPPER_ARM * cos(arm) - FOREARM * cos(arm + elbow), -UPPER_ARM * sin(arm) - FOREARM * sin(arm + elbow))
+		a = n.pivot.transform * (hand * n.size)
 	var c := n.dog.transform * (DOG_COLLAR * n.dog_size)
 	var span := c - a
 	var len_m := maxf(span.length(), 0.05)
@@ -2414,12 +2986,47 @@ func _next_crow_act(c: GroundCrow) -> void:
 
 # --- V11 Dynamic Pedestrian Bubble Streaming & GTA Interactive NPCs ---------------------------------------------
 
+func _exit_tree() -> void:
+	## V15-NPC-NIGHT-PERF-FIX clean release of pooled Label3D bubbles, ragdoll physics bodies/joints,
+	## impact audio players and shared tinted materials so no Mesh/Material/Body RIDs leak on scene teardown.
+	for entry: Dictionary in _bubble_pool:
+		var old_lbl := entry.get("label") as Label3D
+		if old_lbl != null and is_instance_valid(old_lbl):
+			old_lbl.queue_free()
+	_bubble_pool.clear()
+	_active_bubbles = 0
+	for rg in _active_ragdolls.duplicate():
+		if rg != null and rg.root != null and is_instance_valid(rg.root):
+			rg.root.queue_free()
+	for rg in _frozen_ragdolls.duplicate():
+		if rg != null and rg.root != null and is_instance_valid(rg.root):
+			rg.root.queue_free()
+	_active_ragdolls.clear()
+	_frozen_ragdolls.clear()
+	for p in _impact_audio_pool:
+		if p != null and is_instance_valid(p):
+			p.queue_free()
+	_impact_audio_pool.clear()
+	_mats.clear()
+	_scenes.clear()
+	_bystander_phone_mesh = null
+	_bystander_phone_mat = null
+	_phone_mesh = null
+	_leash_mesh = null
+	_thud_wav = null
+	_gasp_wav = null
+	_horn_wav = null
+	_motion_lib = null
+	_ragdoll_phys_mat = null
+
+
 func _build_bubble_pool() -> void:
 	for entry: Dictionary in _bubble_pool:
 		var old_lbl := entry.get("label") as Label3D
 		if old_lbl != null and is_instance_valid(old_lbl):
 			old_lbl.queue_free()
 	_bubble_pool.clear()
+	var pill_tex := _make_pill_texture()
 	for i in range(BUBBLE_POOL_SIZE):
 		var lbl := Label3D.new()
 		lbl.name = "NPCSpeechBubble_%d" % i
@@ -2430,13 +3037,77 @@ func _build_bubble_pool() -> void:
 		lbl.width = 560.0
 		lbl.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 		lbl.vertical_alignment = VERTICAL_ALIGNMENT_BOTTOM
-		lbl.modulate = Color(0.98, 0.99, 1.0, 1.0)
-		lbl.outline_modulate = Color(0.05, 0.07, 0.11, 0.96)
-		lbl.outline_size = 12
+		# V15-NPC-NIGHT-PERF-FIX crisp pill readability: warm readable text, crisp dark subtle outline so
+		# "OH GOD! CALL 911!!" labels never blend grey-on-asphalt on rainy Portland nights.
+		lbl.modulate = BUBBLE_TEXT
+		lbl.outline_modulate = BUBBLE_OUTLINE
+		lbl.outline_size = BUBBLE_OUTLINE_SIZE
 		lbl.visibility_range_end = 56.0
 		lbl.visible = false
 		add_child(lbl)
-		_bubble_pool.append({"label": lbl, "owner": null, "timer": 0.0, "max_time": BUBBLE_DURATION})
+		var pill := MeshInstance3D.new()
+		pill.name = "Pill"
+		pill.mesh = QuadMesh.new()
+		var pmat := StandardMaterial3D.new()
+		pmat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+		pmat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+		pmat.billboard_mode = BaseMaterial3D.BILLBOARD_ENABLED
+		pmat.albedo_texture = pill_tex
+		pmat.albedo_color = BUBBLE_PILL
+		pmat.render_priority = lbl.outline_render_priority - 1      # behind the outline and the text
+		pill.material_override = pmat
+		pill.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		pill.visibility_range_end = lbl.visibility_range_end
+		lbl.add_child(pill)
+		_bubble_pool.append({"label": lbl, "pill": pill, "height": 0.2, "owner": null, "timer": 0.0, "max_time": BUBBLE_DURATION})
+
+
+func _make_pill_texture() -> ImageTexture:
+	## White rounded rectangle with soft edges, tinted and stretched behind each label.
+	const W := 128
+	const H := 40
+	const R := 12.0
+	var img := Image.create_empty(W, H, false, Image.FORMAT_RGBA8)
+	for y in range(H):
+		for x in range(W):
+			var q := Vector2(absf(x + 0.5 - W * 0.5) - (W * 0.5 - R), absf(y + 0.5 - H * 0.5) - (H * 0.5 - R))
+			var d := q.max(Vector2.ZERO).length() + minf(maxf(q.x, q.y), 0.0) - R
+			img.set_pixel(x, y, Color(1.0, 1.0, 1.0, clampf(-d, 0.0, 1.0)))
+	return ImageTexture.create_from_image(img)
+
+
+func _bubble_anchor(n: CityNPC) -> Vector3:
+	## Over the head of someone standing, just above the torso of someone down.
+	if not n.injured:
+		return n.body.position + Vector3(0.0, 2.08 * n.size, 0.0)
+	var rg := n.ragdoll
+	if rg != null and is_instance_valid(rg.torso):
+		return rg.torso.global_position + Vector3(0.0, BUBBLE_LIFT_INJURED, 0.0)
+	# The ragdoll is gone but the body still lies where it put it
+	return n.body.transform * Vector3(0.0, 1.16 * n.size, 0.0) + Vector3(0.0, BUBBLE_LIFT_INJURED, 0.0)
+
+
+func _layout_bubbles() -> void:
+	## Places every live label. Injured people's labels go first, lowest; any label crowding a placed one moves up over it.
+	var placed: Array[Dictionary] = []
+	for injured_pass: bool in [true, false]:
+		for entry: Dictionary in _bubble_pool:
+			var n := entry["owner"] as CityNPC
+			if n == null or n.injured != injured_pass or not is_instance_valid(n.body):
+				continue
+			var at := _bubble_anchor(n)
+			var h := float(entry["height"])
+			var moved := true
+			while moved:
+				moved = false
+				for o: Dictionary in placed:
+					var op: Vector3 = o["at"]
+					if Vector2(op.x - at.x, op.z - at.z).length() < BUBBLE_CROWD_DIST \
+							and at.y < op.y + float(o["h"]) + 0.05 and op.y < at.y + h + 0.05:
+						at.y = op.y + float(o["h"]) + 0.06
+						moved = true
+			placed.append({"at": at, "h": h})
+			(entry["label"] as Label3D).position = at
 
 
 func _show_speech_bubble(n: CityNPC, text: String, duration: float = BUBBLE_DURATION) -> void:
@@ -2467,10 +3138,17 @@ func _show_speech_bubble(n: CityNPC, text: String, duration: float = BUBBLE_DURA
 	_active_bubbles = BUBBLE_POOL_SIZE
 	n.bubble_label = lbl
 	lbl.text = "%s: \"%s\"" % [n.npc_name, text]
-	lbl.modulate = Color(0.98, 0.99, 1.0, 1.0)
-	lbl.outline_modulate = Color(0.05, 0.07, 0.11, 0.96)
-	var base_p := n.body.global_position if n.body.is_inside_tree() else n.body.position
-	lbl.position = base_p + Vector3(0.0, 2.08 * n.size, 0.0)
+	lbl.modulate = BUBBLE_TEXT
+	lbl.outline_modulate = BUBBLE_OUTLINE
+	var font := lbl.font if lbl.font != null else ThemeDB.fallback_font
+	var px := font.get_multiline_string_size(lbl.text, HORIZONTAL_ALIGNMENT_CENTER, lbl.width, lbl.font_size)
+	var pill_size := (px + Vector2(36.0, 20.0)) * lbl.pixel_size
+	var pill := chosen["pill"] as MeshInstance3D
+	(pill.mesh as QuadMesh).size = pill_size
+	(pill.mesh as QuadMesh).center_offset = Vector3(0.0, px.y * 0.5 * lbl.pixel_size, 0.0)      # the text stands on the label's origin
+	(pill.material_override as StandardMaterial3D).albedo_color = BUBBLE_PILL
+	chosen["height"] = pill_size.y
+	_layout_bubbles()
 	lbl.visible = true
 
 
@@ -2494,12 +3172,13 @@ func _update_speech_bubbles(delta: float) -> void:
 			lbl.visible = false
 			continue
 		live += 1
-		var base_p := owner.body.position
-		lbl.position = base_p + Vector3(0.0, 2.08 * owner.size, 0.0)
 		var alpha := clampf(t / BUBBLE_FADE_TIME, 0.0, 1.0)
-		lbl.modulate = Color(0.98, 0.99, 1.0, alpha)
-		lbl.outline_modulate = Color(0.05, 0.07, 0.11, 0.96 * alpha)
+		lbl.modulate = Color(BUBBLE_TEXT.r, BUBBLE_TEXT.g, BUBBLE_TEXT.b, alpha)
+		lbl.outline_modulate = Color(BUBBLE_OUTLINE.r, BUBBLE_OUTLINE.g, BUBBLE_OUTLINE.b, BUBBLE_OUTLINE.a * alpha)
+		((entry["pill"] as MeshInstance3D).material_override as StandardMaterial3D).albedo_color = Color(BUBBLE_PILL, BUBBLE_PILL.a * alpha)
 	_active_bubbles = live
+	if live > 0:
+		_layout_bubbles()
 
 
 func _step_npc_reaction(n: CityNPC, dt: float) -> void:
@@ -2515,6 +3194,11 @@ func _step_npc_reaction(n: CityNPC, dt: float) -> void:
 		2:  # Stepping/jogging briskly back along safe sidewalk away from emergency
 			n.react_timer -= dt
 			n.wave_timer = maxf(0.0, n.wave_timer - dt)
+			if n.path == null:
+				n.cur_speed = 0.0
+				if n.react_timer <= 0.0:
+					_release_bystander(n)
+				return
 			var p := n.path.pos_at(n.s)
 			var d_away := Vector2(p.x - n.evac_from.x, p.z - n.evac_from.z).length()
 			var evac_spd := clampf(maxf(n.speed * 1.9, 2.95), 2.85, 3.4) if n.evac_is_manual else maxf(n.speed * 1.48, 2.15)
@@ -2552,6 +3236,10 @@ func _step_npc_reaction(n: CityNPC, dt: float) -> void:
 				_release_bystander(n)
 		4:  # Walking casually along safe sidewalk into the 14-26 m viewing ring (film / point-talk bystanders)
 			n.react_timer -= dt
+			if n.path == null:
+				n.cur_speed = 0.0
+				n.react_mode = 3
+				return
 			var p := n.path.pos_at(n.s)
 			var d2 := Vector2(p.x - n.evac_from.x, p.z - n.evac_from.z).length_squared()
 			var d := sqrt(d2)
@@ -2594,6 +3282,8 @@ func _release_bystander(n: CityNPC) -> void:
 
 
 func _pick_away_heading(n: CityNPC, hazard: Vector3) -> int:
+	if n.path == null:
+		return 1
 	var h2 := Vector2(hazard.x, hazard.z)
 	var p_fwd := n.path.pos_at(clampf(n.s + 4.0, n.s_lo, n.s_hi))
 	var p_bwd := n.path.pos_at(clampf(n.s - 4.0, n.s_lo, n.s_hi))
@@ -2604,6 +3294,8 @@ func _pick_away_heading(n: CityNPC, hazard: Vector3) -> int:
 
 func _pick_best_evac_heading(n: CityNPC, hazard: Vector3, target_dist: float) -> int:
 	## Picks the sidewalk direction that actually reaches the 30+ m safe perimeter instead of dead-ending at a corner!
+	if n.path == null:
+		return 1
 	var h2 := Vector2(hazard.x, hazard.z)
 	var p_hi := n.path.pos_at(n.s_hi)
 	var p_lo := n.path.pos_at(n.s_lo)
@@ -2700,7 +3392,7 @@ func _stream_pedestrian_bubble(dt: float, focus: Vector3, force: bool = false) -
 	var eligible: Array = []
 	var far2 := PED_STREAM_FAR_DIST * PED_STREAM_FAR_DIST
 	for n in npcs:
-		if n.ride != Ride.NONE or n.react_mode != 0 or n.talk_timer > 0.0:
+		if n.ride != Ride.NONE or n.react_mode != 0 or n.talk_timer > 0.0 or n.injured or n.dive_timer > 0.0 or n.social_role == SocialRole.CHAT_DUO:
 			continue
 		if n.kind != Kind.WALKER and n.kind != Kind.DOG_WALKER:
 			continue
@@ -2817,7 +3509,7 @@ func get_npc_count_near(center: Vector3, radius: float = 220.0) -> int:
 
 
 func get_nearest_interactable_npc(player_pos: Vector3, max_dist: float = 3.3) -> Dictionary:
-	## Finds the closest on-foot NPC within `max_dist` metres for [E] Talk / Warn / Evacuate.
+	## Finds the closest on-foot NPC within `max_dist` metres for [E] Talk / Warn / Evacuate / ALS First Aid.
 	## Excludes TriMet riders currently ABOARD.
 	var best: CityNPC = null
 	var best_d2 := max_dist * max_dist
@@ -2830,6 +3522,11 @@ func get_nearest_interactable_npc(player_pos: Vector3, max_dist: float = 3.3) ->
 		if n.body == null or not is_instance_valid(n.body):
 			continue
 		var p := n.body.global_position if n.body.is_inside_tree() else n.body.position
+		if n.injured:
+			if n.ragdoll != null and n.ragdoll.torso != null and is_instance_valid(n.ragdoll.torso):
+				p = n.ragdoll.torso.global_position
+			elif n.body.is_inside_tree():
+				p = n.body.global_transform * Vector3(0.0, 0.95 * n.size, 0.0)
 		if absf(p.y - player_pos.y) > 2.6:
 			continue
 		var d2 := Vector2(p.x - player_pos.x, p.z - player_pos.z).distance_squared_to(Vector2.ZERO)
@@ -2839,6 +3536,15 @@ func get_nearest_interactable_npc(player_pos: Vector3, max_dist: float = 3.3) ->
 			best_pos = p
 	if best == null:
 		return {"found": false, "npc_id": -1, "node": null, "pos": Vector3.ZERO, "name": "", "prompt": ""}
+	if best.injured:
+		return {
+			"found": true,
+			"npc_id": best.npc_id,
+			"node": best.body,
+			"pos": best_pos,
+			"name": best.npc_name,
+			"prompt": "[E] Render ALS First Aid to %s (Injured)" % best.npc_name,
+		}
 	var near_em := (_emergency_active or (_active_emergency_pos.is_finite() and _emergency_alert_age < EMERGENCY_AUTO_CLEAR_SEC)) \
 		and _active_emergency_pos.is_finite() \
 		and Vector2(best_pos.x - _active_emergency_pos.x, best_pos.z - _active_emergency_pos.z).length() <= 65.0
@@ -2857,8 +3563,8 @@ func get_nearest_interactable_npc(player_pos: Vector3, max_dist: float = 3.3) ->
 
 
 func interact_with_npc(player_pos: Vector3, context: Dictionary = {}) -> Dictionary:
-	## GTA-style [E] interaction: turns NPC smoothly toward player, pauses to chat with wave/nod &
-	## Portland context-aware 3D speech bubble, OR triggers brisk 30+ m evacuation jog when near an emergency!
+	## GTA-style [E] interaction: renders ALS first aid to injured citizens, turns healthy NPC smoothly
+	## toward player to chat with 3D speech bubble, OR triggers brisk 30+ m evacuation jog near emergencies!
 	var max_dist := float(context.get("max_dist", 3.6))
 	var info := get_nearest_interactable_npc(player_pos, max_dist)
 	if not bool(info.get("found", false)):
@@ -2868,6 +3574,13 @@ func interact_with_npc(player_pos: Vector3, context: Dictionary = {}) -> Diction
 		return {"did": "", "npc_name": "", "line": "", "node": null}
 	var n := npcs[idx]
 	var npos: Vector3 = info["pos"]
+
+	# V15-B5: Firefighter renders immediate ALS first aid & stabilizes ragdolled/injured civilian!
+	if n.injured:
+		_stabilize_injured_npc(n)
+		var ems_line := "Ugh... thank you, Station 9! I'm breathing okay now — appreciate the fast aid!"
+		_show_speech_bubble(n, ems_line, BUBBLE_DURATION + 1.0)
+		return {"did": "ems_stabilized", "npc_name": n.npc_name, "line": ems_line, "node": n.body}
 
 	var em_active := bool(context.get("emergency_active", false))
 	var em_pos: Vector3 = context.get("emergency_pos", Vector3.INF) if context.has("emergency_pos") else _active_emergency_pos
@@ -2937,7 +3650,7 @@ func alert_npcs_near_emergency(center: Vector3, radius: float = 48.0, evacuate_r
 	var alerted := 0
 	var bubbled := 0
 	for n in npcs:
-		if n.ride == Ride.ABOARD or n.ride == Ride.BOARD or n.ride == Ride.ALIGHT:
+		if n.ride == Ride.ABOARD or n.ride == Ride.BOARD or n.ride == Ride.ALIGHT or n.injured:
 			continue
 		if n.pivot == null or not is_instance_valid(n.pivot) or not n.pivot.visible:
 			continue
@@ -3170,3 +3883,1020 @@ func _pick_chat_dialogue(n: CityNPC, npos: Vector3, equipped_tool: String, conte
 			"Just walking over toward Belmont — stay safe if the tones drop!",
 		]
 	return pool[(n.npc_id + _line_counter) % pool.size()]
+
+
+# --- V15-B5 Portland Social AI, 11-Clip Skeleton3D Animation, Weather Umbrellas & Jolt Ragdolls -----------------
+
+func _assign_portland_social_roles() -> void:
+	## Assigns rich Portland sidewalk life: paired idle chatters (idle_chat_a + idle_chat_b),
+	## texting walkers (walk_phone), storefront window shoppers (window_shop), and TriMet bench sitters (sit_bench).
+	for b in bus_stops:
+		if not b.slots.is_empty() and b.slots[0] != null:
+			var sitter := b.slots[0]
+			sitter.social_role = SocialRole.BENCH_SIT
+			sitter.phone = false
+
+	# Pair up nearby sidewalk walkers into natural facing conversation duos along Hawthorne/Belmont/Chavez
+	var paired_ids: Dictionary = {}
+	var pair_count := 0
+	for i in range(npcs.size()):
+		if pair_count >= 12:
+			break
+		var a := npcs[i]
+		if a.kind != Kind.WALKER or a.ride != Ride.NONE or a.path == null or paired_ids.has(a.npc_id):
+			continue
+		if a.others.size() < 4 or (a.npc_id % 9) != 0:
+			continue
+		for o_v: Variant in a.others:
+			var b := o_v as CityNPC
+			if b == null or b == a or b.kind != Kind.WALKER or b.ride != Ride.NONE or paired_ids.has(b.npc_id):
+				continue
+			var s_mid := clampf(a.s, a.s_lo + 2.0, a.s_hi - 2.0)
+			a.s = s_mid
+			b.s = clampf(s_mid + 1.25, b.s_lo + 0.8, b.s_hi - 0.8)
+			a.lat = 0.42
+			b.lat = 0.42
+			a.lat_target = 0.42
+			b.lat_target = 0.42
+			var pa := a.path.pos_at(a.s)
+			var pb := b.path.pos_at(b.s)
+			var ab := Vector2(pb.x - pa.x, pb.z - pa.z)
+			if ab.length_squared() < 0.04:
+				continue
+			a.social_role = SocialRole.CHAT_DUO
+			b.social_role = SocialRole.CHAT_DUO
+			a.social_paused = true
+			b.social_paused = true
+			a.chat_partner = b
+			b.chat_partner = a
+			a.chat_is_speaker = true
+			b.chat_is_speaker = false
+			a.social_timer = _rng.randf_range(7.0, 12.0)
+			b.social_timer = a.social_timer
+			a.social_yaw = atan2(-ab.x, -ab.y)
+			b.social_yaw = atan2(ab.x, ab.y)
+			a.yaw = a.social_yaw
+			b.yaw = b.social_yaw
+			a.cur_speed = 0.0
+			b.cur_speed = 0.0
+			paired_ids[a.npc_id] = true
+			paired_ids[b.npc_id] = true
+			pair_count += 1
+			break
+
+	# Assign texting walkers (walk_phone) and storefront window shoppers (window_shop)
+	for n in npcs:
+		if n.kind != Kind.WALKER or n.ride != Ride.NONE or n.social_role != SocialRole.ROAM:
+			continue
+		var r := _rng.randf()
+		if r < 0.24:
+			n.social_role = SocialRole.WALK_PHONE
+			n.speed = _rng.randf_range(0.95, 1.15)
+			n.cur_speed = n.speed
+		elif r < 0.40:
+			n.social_role = SocialRole.WINDOW_SHOP
+			n.social_paused = _rng.randf() < 0.28
+			n.social_timer = _rng.randf_range(5.0, 13.0)
+			if n.social_paused and n.path != null:
+				var d := n.path.dir_at(n.s)
+				var face_shop := Vector2(-d.y, d.x) * (1.0 if (n.npc_id % 2 == 0) else -1.0)
+				n.social_yaw = atan2(-face_shop.x, -face_shop.y)
+				n.yaw = n.social_yaw
+				n.cur_speed = 0.0
+
+
+func _step_social_behavior(n: CityNPC, dt: float) -> void:
+	if n.react_mode != 0 or n.dive_timer > 0.0 or n.code3_yield:
+		if n.social_role == SocialRole.CHAT_DUO:
+			n.social_paused = false
+		return
+	match n.social_role:
+		SocialRole.CHAT_DUO:
+			if n.chat_partner == null or n.chat_partner.injured or n.chat_partner.react_mode != 0 or n.chat_partner.dive_timer > 0.0:
+				n.social_role = SocialRole.ROAM
+				n.social_paused = false
+				n.chat_partner = null
+				return
+			n.social_paused = true
+			n.social_timer -= dt
+			if n.social_timer <= 0.0:
+				n.social_timer = _rng.randf_range(7.0, 12.0)
+				n.chat_is_speaker = not n.chat_is_speaker
+				if n.chat_partner != null:
+					n.chat_partner.chat_is_speaker = not n.chat_is_speaker
+					n.chat_partner.social_timer = n.social_timer
+		SocialRole.WINDOW_SHOP:
+			n.social_timer -= dt
+			if n.social_timer <= 0.0:
+				n.social_paused = not n.social_paused
+				if n.social_paused and n.path != null:
+					n.social_timer = _rng.randf_range(6.0, 10.5)
+					var d := n.path.dir_at(n.s)
+					var shop_dir := Vector2(-d.y, d.x) * (1.0 if (n.npc_id % 2 == 0) else -1.0)
+					n.social_yaw = atan2(-shop_dir.x, -shop_dir.y)
+				else:
+					n.social_timer = _rng.randf_range(12.0, 22.0)
+		_:
+			pass
+
+
+func _select_citizen_clip(n: CityNPC) -> String:
+	if n.dive_timer > 0.0:
+		return "dive_dodge"
+	if n.react_mode == 2:
+		return "flee_sprint" if (n.evac_is_manual or n.cur_speed > 2.1) else "jog"
+	if n.siren_cover:
+		return "cover_ears_siren"
+	if n.react_mode == 3:
+		match n.bystander_act:
+			BystanderAct.FILM_PHONE:
+				return "film_emergency"
+			BystanderAct.COUGH_RETREAT:
+				return "cover_ears_siren"
+			BystanderAct.POINT_TALK:
+				return "idle_chat_a"
+			_:
+				return "idle_chat_b"
+	if n.react_mode == 1:
+		return "idle_chat_a"
+	if n.ride == Ride.WAIT:
+		if n.social_role == SocialRole.BENCH_SIT:
+			return "sit_bench"
+		return "walk_phone" if n.phone else "idle_chat_b"
+	if n.social_role == SocialRole.CHAT_DUO and n.social_paused:
+		return "idle_chat_a" if n.chat_is_speaker else "idle_chat_b"
+	if n.social_role == SocialRole.WINDOW_SHOP and n.social_paused:
+		return "window_shop"
+	if n.cur_speed < 0.08:
+		return "idle_chat_b"
+	if n.kind == Kind.JOGGER:
+		return "jog"
+	if n.social_role == SocialRole.WALK_PHONE:
+		return "walk_phone"
+	return "walk_casual"
+
+
+func play_npc_clip(n: CityNPC, clip_name: String, blend_sec: float = ANIM_BLEND_SEC) -> bool:
+	## Crossfades a Skeleton3D citizen smoothly into any of the 11 motion clips from npc_motion_clips.json.
+	if n == null or n.anim_player == null or not n.anim_player.has_animation(clip_name):
+		return false
+	if n.current_clip != clip_name or (clip_name == "dive_dodge" and not n.anim_player.is_playing()):
+		var use_blend := 0.0 if n.current_clip == "" else blend_sec
+		n.anim_player.play(clip_name, use_blend)
+		if n.current_clip == "" and clip_name != "dive_dodge":
+			var anim := n.anim_player.get_animation(clip_name)
+			if anim != null and anim.length > 0.05:
+				n.anim_player.seek(fposmod(n.mood * 0.37, anim.length), true)
+		n.current_clip = clip_name
+	return true
+
+
+func _update_skeleton_animation(n: CityNPC, dt: float) -> void:
+	if n.skeleton == null or n.anim_player == null:
+		return
+	var target := _select_citizen_clip(n)
+	play_npc_clip(n, target, 0.08 if target == "dive_dodge" else ANIM_BLEND_SEC)
+
+	# Speed-match locomotion playback so feet plant cleanly on Portland sidewalks
+	var spd_scale := 1.0
+	if target == "walk_casual":
+		spd_scale = clampf(n.cur_speed / 1.35, 0.65, 1.45)
+	elif target == "walk_phone":
+		spd_scale = clampf(n.cur_speed / 1.05, 0.65, 1.35)
+	elif target == "jog":
+		spd_scale = clampf(n.cur_speed / 3.05, 0.72, 1.35)
+	elif target == "flee_sprint":
+		spd_scale = clampf(n.cur_speed / 4.6, 0.75, 1.35)
+	n.anim_player.speed_scale = spd_scale
+	n.anim_player.advance(maxf(dt, 0.0))
+	n.pivot.position = Vector3.ZERO
+	n.pivot.rotation = Vector3.ZERO
+
+	# Toggle glowing Smartphone in Hand_R when texting or filming emergencies
+	if n.mesh_smartphone != null:
+		n.mesh_smartphone.visible = (target == "walk_phone" or target == "film_emergency" or (n.phone and n.cur_speed < 0.08 and n.react_mode == 0))
+
+	# Auto-pop rain umbrellas when weather_ctrl is raining & hold left arm upright cleanly!
+	var show_umb := _is_raining and n.has_umbrella and not n.injured and n.dive_timer <= 0.0 \
+		and target != "cover_ears_siren" and target != "film_emergency" and target != "flee_sprint"
+	if n.mesh_umbrella != null:
+		n.mesh_umbrella.visible = show_umb
+	if show_umb:
+		_apply_umbrella_pose(n)
+
+	# Smooth Code-3 head watch overlay onto Head & Neck bones
+	if n.code3_watch and target != "cover_ears_siren" and target != "dive_dodge":
+		n.head_yaw_cur = move_toward(n.head_yaw_cur, n.code3_look_yaw, 5.5 * dt)
+		_apply_skeletal_head_look(n, n.head_yaw_cur)
+	elif absf(n.head_yaw_cur) > 0.005:
+		n.head_yaw_cur = move_toward(n.head_yaw_cur, 0.0, 4.5 * dt)
+		_apply_skeletal_head_look(n, n.head_yaw_cur)
+
+	if n.dog != null and n.path != null:
+		var gait := clampf(n.cur_speed / maxf(n.speed, 0.1), 0.0, 1.0)
+		_pose_dog(n, gait, 0.34, 0.50)
+
+
+func _apply_umbrella_pose(n: CityNPC) -> void:
+	## Raises left forearm cleanly to carry the umbrella shaft upright above the head in Portland rain.
+	if not n.bone_idx.has("UpperArm_L") or not n.bone_idx.has("Forearm_L") or not n.bone_idx.has("Hand_L"):
+		return
+	var ua := int(n.bone_idx["UpperArm_L"])
+	var fa := int(n.bone_idx["Forearm_L"])
+	var ha := int(n.bone_idx["Hand_L"])
+	# Keep Hand_L upright (world vertical) while holding handle slightly ahead of left shoulder
+	n.skeleton.set_bone_pose_rotation(ua, Quaternion.from_euler(Vector3(0.42, 0.0, -0.06)))
+	n.skeleton.set_bone_pose_rotation(fa, Quaternion.from_euler(Vector3(0.68, 0.0, 0.04)))
+	n.skeleton.set_bone_pose_rotation(ha, Quaternion.from_euler(Vector3(-1.10, 0.0, 0.02)))
+
+
+func _apply_skeletal_head_look(n: CityNPC, yaw_rad: float) -> void:
+	if n.bone_idx.has("Neck"):
+		var ni := int(n.bone_idx["Neck"])
+		var base_n := n.skeleton.get_bone_pose_rotation(ni)
+		n.skeleton.set_bone_pose_rotation(ni, (Quaternion(Vector3.UP, yaw_rad * 0.40) * base_n).normalized())
+	if n.bone_idx.has("Head"):
+		var hi := int(n.bone_idx["Head"])
+		var base_h := n.skeleton.get_bone_pose_rotation(hi)
+		n.skeleton.set_bone_pose_rotation(hi, (Quaternion(Vector3.UP, yaw_rad * 0.60) * base_h).normalized())
+
+
+# --- V15-B5 Proactive Last-Second Dive-Dodge (Fast Vehicle <= 11 m) ---------------------------------------------
+
+func _trigger_dive_dodge(n: CityNPC, veh_fwd: Vector2, veh_rt: Vector2, side_off: float) -> void:
+	if n == null or n.injured or n.dive_timer > 0.0 or n.dive_cooldown > 0.0 or n.ride == Ride.ABOARD:
+		return
+	if n.pivot == null or not is_instance_valid(n.pivot) or not n.pivot.visible:
+		return
+	var lat_sign := 1.0 if side_off >= 0.0 else -1.0
+	var esc := (veh_rt * lat_sign + veh_fwd * 0.18).normalized()
+	n.dive_timer = 1.40
+	n.dive_total = 1.40
+	n.dive_cooldown = 4.2
+	n.dive_dir_xz = esc
+	n.dive_start_pos = n.body.global_position if n.body.is_inside_tree() else n.body.position
+	# Orient citizen so sideways +X dive_dodge root motion leaps directly along escape vector
+	n.yaw = atan2(-esc.y, esc.x)
+	n.cur_speed = 0.0
+	n.social_paused = false
+	n.siren_cover = false
+	if n.skeleton != null:
+		play_npc_clip(n, "dive_dodge", 0.06)
+	_play_impact_sound(n.dive_start_pos, _gasp_wav, -2.0)
+	_show_speech_bubble(n, "WHOA!! LOOK OUT!" if (n.npc_id % 2 == 0) else "HEY!! WATCH IT!", 2.8)
+
+
+func _step_dive_dodge(n: CityNPC, dt: float) -> void:
+	n.dive_timer = maxf(0.0, n.dive_timer - dt)
+	var u := clampf(1.0 - n.dive_timer / maxf(n.dive_total, 0.01), 0.0, 1.0)
+	var lunge := smoothstep(0.14, 0.64, u) * 1.35
+	var pos := n.dive_start_pos + Vector3(n.dive_dir_xz.x * lunge, 0.0, n.dive_dir_xz.y * lunge)
+	n.body.transform = Transform3D(Basis(Vector3.UP, n.yaw), pos)
+	if n.dive_timer <= 0.0:
+		# Snap back to path offset cleanly if on a sidewalk patrol
+		if n.path != null:
+			var p_cur := n.path.pos_at(n.s)
+			var d_cur := n.path.dir_at(n.s)
+			var rel := Vector2(pos.x - p_cur.x, pos.z - p_cur.z)
+			n.lat = clampf(rel.dot(Vector2(-d_cur.y, d_cur.x)), -2.2, 2.2)
+		n.cur_speed = n.speed
+
+
+# --- V15-B5 Vehicle, Tool & Falling Tree Impact APIs + Live Traffic Protection ----------------------------------
+
+func _check_live_vehicle_hazards(delta: float) -> void:
+	## Prevents Engine 9 and AI traffic cars/buses from ever driving through pedestrians or cyclists!
+	if _e9_valid and absf(_e9_speed) >= 1.4:
+		check_vehicle_impacts(_e9_pos, _e9_vel, Vector3(1.30, 1.55, 4.75), true)
+	if traffic_ref == null or traffic_ref.vehicles.is_empty():
+		return
+	var cam := get_viewport().get_camera_3d() if is_inside_tree() and get_viewport() != null else null
+	var focus := cam.global_position if cam != null else (_e9_pos if _e9_valid else Vector3.ZERO)
+	var people: Array[CityNPC] = []            # everyone near enough to matter, gathered once per tick on first use
+	var gathered := false
+	for vi in range(traffic_ref.vehicles.size()):
+		var v := traffic_ref.vehicles[vi]
+		if v == null or v.body == null or not is_instance_valid(v.body) or v.is_cyclist:
+			continue
+		if absf(v.cur_speed) < 0.4:
+			continue
+		var vpos := v.body.global_position if v.body.is_inside_tree() else v.body.position
+		var cam_d2 := vpos.distance_squared_to(focus)
+		if cam_d2 > AI_HAZARD_DIST * AI_HAZARD_DIST:
+			continue
+		var stride := 1 if cam_d2 <= AI_HAZARD_NEAR * AI_HAZARD_NEAR else AI_HAZARD_STRIDE
+		if (vi + _tick) % stride != 0:
+			continue
+		if not gathered:
+			gathered = true
+			const REACH := AI_HAZARD_DIST + 22.0      # a bus's half length plus its braking corridor
+			for n in npcs:
+				if n.ride != Ride.ABOARD and not n.injured and n.pivot != null and n.pivot.visible \
+						and n.body.position.distance_squared_to(focus) <= REACH * REACH:
+					people.append(n)
+		var vxf := v.body.global_transform if v.body.is_inside_tree() else v.body.transform
+		var vf2 := Vector2(-vxf.basis.z.x, -vxf.basis.z.z)
+		if vf2.length_squared() < 1e-6:
+			continue
+		vf2 = vf2.normalized()
+		var vrt := Vector2(-vf2.y, vf2.x)
+		var vvel := Vector3(vf2.x * v.cur_speed, 0.0, vf2.y * v.cur_speed)
+		var half_ext := Vector3(v.half_wid, 1.35 if v.is_bus else 0.85, v.half_len)
+
+		# Hard-brake & honk if any pedestrian steps into this AI vehicle's 9.5 m braking corridor
+		var brake_r2 := (v.half_len + 10.0) * (v.half_len + 10.0)
+		var touch_r := Vector2(v.half_len, v.half_wid).length() + 1.0
+		var must_brake := false
+		var touching := false
+		for n in people:
+			if n.injured:                      # struck by an earlier vehicle this tick
+				continue
+			var np := n.body.global_position if n.body.is_inside_tree() else n.body.position
+			var rel := Vector2(np.x - vpos.x, np.z - vpos.z)
+			if rel.length_squared() > brake_r2 or absf(np.y - vpos.y) > 2.6:
+				continue
+			touching = touching or rel.length_squared() <= touch_r * touch_r
+			var along := rel.dot(vf2)
+			var side := rel.dot(vrt)
+			if along > v.half_len - 0.2 and along < v.half_len + 9.5 and absf(side) < v.half_wid + 0.95:
+				must_brake = true
+				if v.cur_speed >= DIVE_MIN_VEH_SPEED:
+					_trigger_dive_dodge(n, vf2, vrt, side)
+		if must_brake:
+			v.cur_speed = move_toward(v.cur_speed, 0.0, 15.0 * delta * stride)
+			if _time - _last_horn_time > 1.8:
+				_last_horn_time = _time
+				_play_impact_sound(vpos, _horn_wav, -1.0)
+		# Physical contact at speed >= 1.5 m/s launches full Jolt ragdoll (never drives through NPCs!)
+		if v.cur_speed < 1.5:
+			continue
+		for c in cyclists:
+			if touching:
+				break
+			touching = not c.injured and c.body.position.distance_squared_to(vpos) <= (touch_r + 0.6) * (touch_r + 0.6)
+		if touching:                           # the full scan of everybody runs only when somebody is within reach
+			check_vehicle_impacts(vpos, vvel, half_ext, false)
+
+
+func check_vehicle_impacts(veh_pos: Vector3, veh_vel: Vector3, veh_half_extents: Vector3, is_engine9: bool) -> Array[Dictionary]:
+	## Checks moving vehicle OBB against all visible pedestrians & cyclists.
+	## Fast vehicles within 11 m trigger proactive dive_dodge; direct impacts launch articulated Jolt ragdolls,
+	## emit `civilian_struck`, alert witnesses within 22 m, and return impact event dictionaries.
+	var hits: Array[Dictionary] = []
+	var speed := veh_vel.length()
+	if speed < 0.8:
+		return hits
+	var fwd := Vector2(veh_vel.x, veh_vel.z)
+	if fwd.length_squared() < 1e-5:
+		fwd = _e9_fwd if (is_engine9 and _e9_valid) else Vector2(0.0, -1.0)
+	else:
+		fwd = fwd.normalized()
+	var rt := Vector2(-fwd.y, fwd.x)
+	var broad_r := maxf(veh_half_extents.x, veh_half_extents.z) + DIVE_DETECT_DIST + 1.8
+	var broad_r2 := broad_r * broad_r
+	var cause := "vehicle_engine9" if is_engine9 else "vehicle_traffic"
+
+	for n in npcs:
+		if n.ride == Ride.ABOARD or n.injured:
+			continue
+		if n.pivot == null or not is_instance_valid(n.pivot) or not n.pivot.visible:
+			continue
+		if n.body == null or not is_instance_valid(n.body):
+			continue
+		var p := n.body.global_position if n.body.is_inside_tree() else n.body.position
+		var rel := Vector2(p.x - veh_pos.x, p.z - veh_pos.z)
+		if rel.length_squared() > broad_r2:
+			continue
+		if absf((p.y + 0.85) - veh_pos.y) > veh_half_extents.y + 1.35:
+			continue
+		var along := rel.dot(fwd)
+		var side := rel.dot(rt)
+		const PED_R := 0.38
+		if absf(along) <= veh_half_extents.z + PED_R and absf(side) <= veh_half_extents.x + PED_R:
+			if speed >= 1.2:
+				var lat_sign := 1.0 if side >= 0.0 else -1.0
+				var lateral_deflect := Vector3(rt.x * lat_sign, 0.0, rt.y * lat_sign) * clampf(speed * 0.28, 0.8, 4.2)
+				var launch_vel := veh_vel * 1.15 + Vector3.UP * clampf(speed * 0.42, 1.8, 5.8) + lateral_deflect
+				hits.append(_launch_npc_ragdoll(n, launch_vel, cause, speed, is_engine9))
+		elif speed >= DIVE_MIN_VEH_SPEED and along > veh_half_extents.z and along <= veh_half_extents.z + DIVE_DETECT_DIST \
+				and absf(side) <= veh_half_extents.x + 1.45:
+			_trigger_dive_dodge(n, fwd, rt, side)
+
+	for c in cyclists:
+		if c.injured or c.body == null or not is_instance_valid(c.body):
+			continue
+		if c.pivot == null or not is_instance_valid(c.pivot) or not c.pivot.visible:
+			continue
+		var cp := c.body.global_position if c.body.is_inside_tree() else c.body.position
+		var crel := Vector2(cp.x - veh_pos.x, cp.z - veh_pos.z)
+		if crel.length_squared() > broad_r2 or absf((cp.y + 0.9) - veh_pos.y) > veh_half_extents.y + 1.4:
+			continue
+		var calong := crel.dot(fwd)
+		var cside := crel.dot(rt)
+		const CYC_R := 0.52
+		if absf(calong) <= veh_half_extents.z + CYC_R and absf(cside) <= veh_half_extents.x + CYC_R and speed >= 1.2:
+			var lat_s := 1.0 if cside >= 0.0 else -1.0
+			var lat_v := Vector3(rt.x * lat_s, 0.0, rt.y * lat_s) * clampf(speed * 0.30, 0.9, 4.4)
+			var lvel := veh_vel * 1.15 + Vector3.UP * clampf(speed * 0.42, 1.8, 5.8) + lat_v
+			hits.append(_launch_cyclist_ragdoll(c, lvel, cause, speed, is_engine9))
+
+	return hits
+
+
+func check_tool_strike(hit_pos: Vector3, hit_dir: Vector3, tool_id: String) -> Dictionary:
+	## Did this swing (fire_axe, halligan, pike_pole, vent_saw...) land on someone? Only a body within TOOL_STRIKE_RADIUS of
+	## the tool's own line counts, and never one behind a wall, door or vehicle: a hit here ends the player's career.
+	var best_npc: CityNPC = null
+	var best_cyc: CityCyclist = null
+	var best_d := TOOL_STRIKE_RADIUS
+	var dir := hit_dir.normalized() if hit_dir.length_squared() > 1e-5 else Vector3.FORWARD
+	var chest := _tool_user_chest(hit_pos, dir)
+	var from := chest + dir * 0.35
+	var to := chest + dir * maxf((hit_pos - chest).dot(dir), 0.6)
+	for n in npcs:
+		if n.ride == Ride.ABOARD or n.injured:
+			continue
+		if n.pivot == null or not is_instance_valid(n.pivot) or not n.pivot.visible:
+			continue
+		if n.body == null or not is_instance_valid(n.body):
+			continue
+		var p := n.body.global_position if n.body.is_inside_tree() else n.body.position
+		var d := _tool_miss_distance(from, to, p, n.size)
+		if d <= best_d and _tool_path_clear(chest, p + Vector3.UP * 1.1 * n.size):
+			best_d = d
+			best_npc = n
+	for c in cyclists:
+		if c.injured or c.body == null or not is_instance_valid(c.body):
+			continue
+		if c.pivot == null or not is_instance_valid(c.pivot) or not c.pivot.visible:
+			continue
+		var cp := c.body.global_position if c.body.is_inside_tree() else c.body.position
+		var d := _tool_miss_distance(from, to, cp, 1.0)
+		if d <= best_d and _tool_path_clear(chest, cp + Vector3.UP * 1.1):
+			best_d = d
+			best_cyc = c
+			best_npc = null
+
+	if best_npc == null and best_cyc == null:
+		return {"hit": false, "npc_name": "", "cause": "", "ragdoll_launched": false}
+
+	var tid := tool_id.to_lower()
+	var strike_spd := 7.2 if ("axe" in tid or "sledge" in tid or "halligan" in tid or "saw" in tid) else 5.5
+	var up_pop := 2.4 if strike_spd > 6.5 else 1.8
+	var launch_vel := Vector3(dir.x, 0.0, dir.z).normalized() * strike_spd + Vector3.UP * up_pop
+	var cause := "tool_" + (tid if tid != "" else "impact")
+	var res: Dictionary
+	if best_npc != null:
+		res = _launch_npc_ragdoll(best_npc, launch_vel, cause, strike_spd, true)
+	else:
+		res = _launch_cyclist_ragdoll(best_cyc, launch_vel, cause, strike_spd, true)
+	res["hit"] = true
+	res["tool_id"] = tool_id
+	return res
+
+
+func _tool_user_chest(hit_pos: Vector3, dir: Vector3) -> Vector3:
+	## The swing starts at the firefighter's chest. Without one in reach it is taken to start an arm and a handle back.
+	if is_inside_tree() and get_parent() != null:
+		var pl := get_parent().get_node_or_null("Player_Firefighter") as Node3D
+		if pl != null:
+			var chest := pl.global_position + Vector3.UP * (0.80 if pl.get("is_crouching") == true else 1.30)
+			if chest.distance_to(hit_pos) <= 3.2:
+				return chest
+	return hit_pos - dir * 1.2
+
+
+static func _tool_miss_distance(from: Vector3, to: Vector3, feet: Vector3, size: float) -> float:
+	## Gap between the tool's line and the person's upright axis.
+	var pts := Geometry3D.get_closest_points_between_segments(from, to, feet + Vector3.UP * 0.15, feet + Vector3.UP * 1.62 * size)
+	return pts[0].distance_to(pts[1])
+
+
+func _tool_path_clear(from: Vector3, to: Vector3) -> bool:
+	if not is_inside_tree():
+		return true
+	var q := PhysicsRayQueryParameters3D.create(from, to, 2 | 4)      # walls & closed doors | vehicles
+	q.hit_from_inside = true
+	return get_world_3d().direct_space_state.intersect_ray(q).is_empty()
+
+
+func check_falling_tree_impact(tree_pos: Vector3, radius: float, impact_vel: Vector3) -> Array[Dictionary]:
+	## Round strike zone for heavy debris. A whole falling tree is better described by check_falling_tree_segment().
+	return check_falling_tree_segment(tree_pos, tree_pos, radius, impact_vel)
+
+
+func check_falling_tree_segment(base_pos: Vector3, tip_pos: Vector3, radius: float, impact_vel: Vector3) -> Array[Dictionary]:
+	## Strikes every visible pedestrian & cyclist under the line from stump to tip, `radius` being the trunk/crown half width.
+	var hits: Array[Dictionary] = []
+	var spd := maxf(impact_vel.length(), 4.5)
+	for n in npcs:
+		if n.ride == Ride.ABOARD or n.injured:
+			continue
+		if n.pivot == null or not is_instance_valid(n.pivot) or not n.pivot.visible:
+			continue
+		if n.body == null or not is_instance_valid(n.body):
+			continue
+		var p := n.body.global_position if n.body.is_inside_tree() else n.body.position
+		var launch_vel := _tree_launch(p, base_pos, tip_pos, radius, spd, impact_vel)
+		if launch_vel != Vector3.ZERO:
+			hits.append(_launch_npc_ragdoll(n, launch_vel, "falling_tree", spd, false))
+	for c in cyclists:
+		if c.injured or c.body == null or not is_instance_valid(c.body):
+			continue
+		if c.pivot == null or not is_instance_valid(c.pivot) or not c.pivot.visible:
+			continue
+		var cp := c.body.global_position if c.body.is_inside_tree() else c.body.position
+		var lvel := _tree_launch(cp, base_pos, tip_pos, radius, spd, impact_vel)
+		if lvel != Vector3.ZERO:
+			hits.append(_launch_cyclist_ragdoll(c, lvel, "falling_tree", spd, false))
+	return hits
+
+
+func _tree_launch(p: Vector3, base_pos: Vector3, tip_pos: Vector3, radius: float, spd: float, impact_vel: Vector3) -> Vector3:
+	## Launch velocity for someone standing at p, away from the trunk; zero when the tree misses them.
+	var a := Vector2(base_pos.x, base_pos.z)
+	var b := Vector2(tip_pos.x, tip_pos.z)
+	var near := Geometry2D.get_closest_point_to_segment(Vector2(p.x, p.z), a, b)
+	var rel := Vector2(p.x, p.z) - near
+	var trunk_y := lerpf(base_pos.y, tip_pos.y, a.distance_to(near) / maxf(a.distance_to(b), 0.001))
+	if rel.length() > maxf(radius, 0.5) + 0.45 or absf(p.y - trunk_y) > 4.5:
+		return Vector3.ZERO
+	var out_dir := rel.normalized() if rel.length_squared() > 0.01 else (b - a).orthogonal().normalized()
+	if out_dir == Vector2.ZERO:
+		out_dir = Vector2.RIGHT
+	return Vector3(out_dir.x * spd * 0.85 + impact_vel.x * 0.4, 2.2, out_dir.y * spd * 0.85 + impact_vel.z * 0.4)
+
+
+# --- V15-B5 Real Jolt Physics 6-Segment Articulated Ragdoll Engine ----------------------------------------------
+
+func _launch_npc_ragdoll(n: CityNPC, launch_vel: Vector3, cause: String, speed_mps: float, is_player_fault: bool) -> Dictionary:
+	_init_ragdoll_resources()
+	var hit_pos := n.body.global_position if n.body.is_inside_tree() else n.body.position
+	n.injured = true
+	n.injured_timer = 0.0
+	n.cur_speed = 0.0
+	n.dive_timer = 0.0
+	n.react_mode = 0
+	n.social_paused = false
+	n.body.collision_layer = 0
+	n.body.visible = true
+	if n.mesh_umbrella != null:
+		n.mesh_umbrella.visible = false
+	if n.mesh_smartphone != null:
+		n.mesh_smartphone.visible = false
+	if n.anim_player != null:
+		n.anim_player.stop()
+	n.pivot.position = Vector3.ZERO
+	n.pivot.rotation = Vector3.ZERO
+
+	var rg := _create_jolt_ragdoll("Ragdoll_NPC_%d" % n.npc_id, n.body.global_transform if n.body.is_inside_tree() else n.body.transform, n.size, launch_vel, hit_pos.y)
+	rg.npc = n
+	n.ragdoll = rg
+
+	_play_impact_sound(hit_pos, _thud_wav, 1.5)
+	_play_impact_sound(hit_pos, _gasp_wav, 0.0)
+	_show_speech_bubble(n, "AAAHH!! MY LEG!" if (n.npc_id % 2 == 0) else "UGH!! SOMEBODY HELP!", 5.0)
+	_alert_witnesses_of_strike(hit_pos, n)
+	civilian_struck.emit(n.npc_name, hit_pos, cause, speed_mps, is_player_fault)
+	return {
+		"npc_id": n.npc_id,
+		"npc_name": n.npc_name,
+		"pos": hit_pos,
+		"speed_mps": speed_mps,
+		"cause": cause,
+		"is_player_fault": is_player_fault,
+		"is_cyclist": false,
+		"ragdoll_launched": true,
+	}
+
+
+func _launch_cyclist_ragdoll(c: CityCyclist, launch_vel: Vector3, cause: String, speed_mps: float, is_player_fault: bool) -> Dictionary:
+	_init_ragdoll_resources()
+	var hit_pos := c.body.global_position if c.body.is_inside_tree() else c.body.position
+	c.injured = true
+	c.cur_speed = 0.0
+	c.body.collision_layer = 0
+	c.body.visible = true
+	var rg := _create_jolt_ragdoll("Ragdoll_CYC_%d" % cyclists.find(c), c.body.global_transform if c.body.is_inside_tree() else c.body.transform, 1.0, launch_vel, hit_pos.y)
+	rg.cyclist = c
+	c.ragdoll = rg
+
+	_play_impact_sound(hit_pos, _thud_wav, 1.5)
+	_play_impact_sound(hit_pos, _gasp_wav, 0.0)
+	_alert_witnesses_of_strike(hit_pos, null)
+	var cname := c.npc_name if c.npc_name != "" else "Portland Cyclist"
+	civilian_struck.emit(cname, hit_pos, cause, speed_mps, is_player_fault)
+	return {
+		"npc_id": -1,
+		"npc_name": cname,
+		"pos": hit_pos,
+		"speed_mps": speed_mps,
+		"cause": cause,
+		"is_player_fault": is_player_fault,
+		"is_cyclist": true,
+		"ragdoll_launched": true,
+	}
+
+
+func _make_ragdoll_segment(nm: String, shape: Shape3D, mass_kg: float, xf: Transform3D) -> RigidBody3D:
+	var rb := RigidBody3D.new()
+	rb.name = nm
+	rb.mass = mass_kg
+	rb.collision_layer = RAGDOLL_LAYER
+	rb.collision_mask = RAGDOLL_MASK
+	rb.physics_material_override = _ragdoll_phys_mat
+	rb.linear_damp = 0.65
+	rb.angular_damp = 1.45
+	rb.continuous_cd = true      # limbs are thin and fast: without it they tunnel through walls and stretch the joints
+	rb.can_sleep = true
+	var cs := CollisionShape3D.new()
+	cs.shape = shape
+	rb.add_child(cs)
+	rb.transform = xf
+	return rb
+
+
+func _add_ragdoll_joint(parent_root: Node3D, nm: String, a: RigidBody3D, b: RigidBody3D, world_pivot: Vector3, twist_dir_world: Vector3, swing_rad: float, twist_rad: float) -> ConeTwistJoint3D:
+	## Aligns ConeTwistJoint3D local +X axis along `twist_dir_world` (exact zero rest error in Jolt SwingTwistConstraint!).
+	var j := ConeTwistJoint3D.new()
+	j.name = nm
+	parent_root.add_child(j)
+	var x_ax := twist_dir_world.normalized()
+	var ref := Vector3.FORWARD if absf(x_ax.dot(Vector3.FORWARD)) < 0.9 else Vector3.RIGHT
+	var y_ax := ref.cross(x_ax).normalized()
+	var z_ax := x_ax.cross(y_ax).normalized()
+	var j_xf := Transform3D(Basis(x_ax, y_ax, z_ax), world_pivot)
+	if parent_root.is_inside_tree():
+		j.global_transform = j_xf
+	else:
+		j.transform = j_xf
+	j.node_a = j.get_path_to(a)
+	j.node_b = j.get_path_to(b)
+	j.exclude_nodes_from_collision = true
+	j.set_param(ConeTwistJoint3D.PARAM_SWING_SPAN, swing_rad)
+	j.set_param(ConeTwistJoint3D.PARAM_TWIST_SPAN, twist_rad)
+	return j
+
+
+func _create_jolt_ragdoll(nm: String, base_xf: Transform3D, scale_f: float, launch_vel: Vector3, ground_y: float) -> RagdollInstance:
+	## Spawns a 6-segment Jolt Physics articulated ragdoll (Torso, Head, Arm_L, Arm_R, Leg_L, Leg_R)
+	## connected via 5 ConeTwistJoint3D anatomical joints. Strictly enforces <= MAX_ACTIVE_RAGDOLLS (6).
+	while _active_ragdolls.size() >= MAX_ACTIVE_RAGDOLLS:
+		_evict_one_ragdoll()
+	while _frozen_ragdolls.size() > MAX_ACTIVE_RAGDOLLS:
+		_free_ragdoll_physics(_frozen_ragdolls[0])      # the citizen keeps the pose it lies in
+
+	var rg := RagdollInstance.new()
+	rg.root = Node3D.new()
+	rg.root.name = nm
+	rg.start_pos = base_xf.origin
+	rg.ground_y = ground_y
+	rg.scale_f = scale_f
+	add_child(rg.root)
+
+	var b_rot := base_xf.basis.orthonormalized()
+	var origin := base_xf.origin + Vector3(0.0, 0.08, 0.0)
+	var xf_of := func(local_p: Vector3) -> Transform3D:
+		return Transform3D(b_rot, origin + b_rot * (local_p * scale_f))
+
+	var s_torso := CapsuleShape3D.new()
+	s_torso.radius = 0.165 * scale_f
+	s_torso.height = 0.56 * scale_f
+	rg.torso = _make_ragdoll_segment("Torso", s_torso, 36.0, xf_of.call(Vector3(0.0, 1.16, 0.0)))
+
+	var s_head := SphereShape3D.new()
+	s_head.radius = 0.115 * scale_f
+	rg.head = _make_ragdoll_segment("Head", s_head, 5.0, xf_of.call(Vector3(0.0, 1.62, 0.0)))
+
+	var s_arm := CapsuleShape3D.new()
+	s_arm.radius = 0.062 * scale_f
+	s_arm.height = 0.50 * scale_f
+	rg.arm_l = _make_ragdoll_segment("Arm_L", s_arm, 4.2, xf_of.call(Vector3(-0.22, 1.12, 0.0)))
+	rg.arm_r = _make_ragdoll_segment("Arm_R", s_arm, 4.2, xf_of.call(Vector3(0.22, 1.12, 0.0)))
+
+	var s_leg := CapsuleShape3D.new()
+	s_leg.radius = 0.082 * scale_f
+	s_leg.height = 0.76 * scale_f
+	rg.leg_l = _make_ragdoll_segment("Leg_L", s_leg, 12.5, xf_of.call(Vector3(-0.10, 0.48, 0.0)))
+	rg.leg_r = _make_ragdoll_segment("Leg_R", s_leg, 12.5, xf_of.call(Vector3(0.10, 0.48, 0.0)))
+
+	rg.bodies = [rg.torso, rg.head, rg.arm_l, rg.arm_r, rg.leg_l, rg.leg_r]
+	for rb in rg.bodies:
+		rg.root.add_child(rb)
+
+	# 5 anatomical ConeTwistJoint3D links aligned along each limb's true axis (zero Jolt frame-0 constraint error!)
+	var up_ax := b_rot.y
+	var down_ax := -b_rot.y
+	rg.joints = [
+		_add_ragdoll_joint(rg.root, "Joint_Neck", rg.torso, rg.head, origin + b_rot * (Vector3(0.0, 1.44, 0.0) * scale_f), up_ax, 0.68, 0.55),
+		_add_ragdoll_joint(rg.root, "Joint_ShL", rg.torso, rg.arm_l, origin + b_rot * (Vector3(-0.20, 1.385, 0.0) * scale_f), down_ax, 1.45, 1.10),
+		_add_ragdoll_joint(rg.root, "Joint_ShR", rg.torso, rg.arm_r, origin + b_rot * (Vector3(0.20, 1.385, 0.0) * scale_f), down_ax, 1.45, 1.10),
+		_add_ragdoll_joint(rg.root, "Joint_HipL", rg.torso, rg.leg_l, origin + b_rot * (Vector3(-0.095, 0.905, 0.0) * scale_f), down_ax, 1.15, 0.55),
+		_add_ragdoll_joint(rg.root, "Joint_HipR", rg.torso, rg.leg_r, origin + b_rot * (Vector3(0.095, 0.905, 0.0) * scale_f), down_ax, 1.15, 0.55),
+	]
+
+	# Cohesive momentum transfer + realistic forward/cartwheel tumble spin!
+	var spd := launch_vel.length()
+	var horiz := Vector3(launch_vel.x, 0.0, launch_vel.z)
+	var spin_axis := Vector3.UP.cross(horiz).normalized() if horiz.length_squared() > 0.04 else Vector3.RIGHT
+	var spin_vec := spin_axis * clampf(spd * 0.45, 1.8, 6.5) + Vector3(0.0, clampf((launch_vel.x - launch_vel.z) * 0.18, -2.5, 2.5), 0.0)
+	for rb in rg.bodies:
+		rb.linear_velocity = launch_vel
+		rb.angular_velocity = spin_vec
+	rg.head.linear_velocity = launch_vel * 0.94 + Vector3(0.0, 0.25, 0.0)
+	rg.arm_l.linear_velocity = launch_vel * 0.96 + b_rot.x * (-0.55)
+	rg.arm_r.linear_velocity = launch_vel * 0.96 + b_rot.x * 0.55
+	rg.leg_l.linear_velocity = launch_vel * 1.04
+	rg.leg_r.linear_velocity = launch_vel * 1.02
+
+	_active_ragdolls.append(rg)
+	return rg
+
+
+func _ragdoll_ground_y(rg: RagdollInstance) -> float:
+	var p := rg.torso.global_position
+	return world_data.sample_height(p.x, p.z) if world_data != null else rg.ground_y
+
+
+func _evict_one_ragdoll() -> void:
+	## Makes room for a new ragdoll: a finished one if there is any, else the calmest on the ground, an airborne one last.
+	var pick: RagdollInstance = null
+	var pick_score := INF
+	var pick_airborne := false
+	for rg: RagdollInstance in _active_ragdolls.duplicate():
+		if rg == null or rg.frozen or not is_instance_valid(rg.torso):
+			_active_ragdolls.erase(rg)
+			return
+		var spd := rg.torso.linear_velocity.length()
+		var airborne := rg.torso.global_position.y - _ragdoll_ground_y(rg) > 0.85 * rg.scale_f or absf(rg.torso.linear_velocity.y) > 1.5
+		var score := spd - rg.settle_time * 4.0 - rg.age * 0.1 + (1000.0 if airborne else 0.0)
+		if score < pick_score:
+			pick = rg
+			pick_score = score
+			pick_airborne = airborne
+	if pick_airborne:
+		# Nobody has landed yet: set this one down rather than leave it hanging in the air
+		var drop := pick.torso.global_position.y - (_ragdoll_ground_y(pick) + 0.2)
+		var body := pick.npc.body if pick.npc != null else pick.cyclist.body
+		if drop > 0.0 and is_instance_valid(body):
+			body.position.y -= drop
+	_freeze_ragdoll(pick, true)
+
+
+func _step_ragdolls(delta: float) -> void:
+	if _active_ragdolls.is_empty():
+		return
+	var idx := 0
+	while idx < _active_ragdolls.size():
+		var rg := _active_ragdolls[idx]
+		if rg == null or rg.frozen or rg.torso == null or not is_instance_valid(rg.torso):
+			_active_ragdolls.remove_at(idx)
+			continue
+		rg.age += delta
+		# Safety ground floor fallback ONLY if below terrain (never interferes with Jolt StaticBody3D floors)
+		var floor_y := rg.ground_y - 0.08
+		if world_data != null:
+			var tpos := rg.torso.global_position
+			floor_y = minf(floor_y, world_data.sample_height(tpos.x, tpos.z) - 0.12)
+		for rb in rg.bodies:
+			if rb.global_position.y < floor_y + 0.12:
+				var gp := rb.global_position
+				gp.y = floor_y + 0.12
+				rb.global_position = gp
+				var lv := rb.linear_velocity
+				if lv.y < 0.0:
+					lv.y = -lv.y * 0.12
+				lv.x *= 0.84
+				lv.z *= 0.84
+				rb.linear_velocity = lv
+				rb.angular_velocity *= 0.82
+
+		if rg.npc != null:
+			_sync_ragdoll_to_skeleton(rg)
+		elif rg.cyclist != null:
+			_sync_ragdoll_to_cyclist(rg)
+
+		if rg.torso.linear_velocity.length_squared() < 0.05 and rg.torso.angular_velocity.length_squared() < 0.08:
+			rg.settle_time += delta
+		else:
+			rg.settle_time = 0.0
+
+		if rg.age >= RAGDOLL_FREEZE_SEC or (rg.age >= 2.2 and rg.settle_time >= 1.5):
+			_freeze_ragdoll(rg, false)
+			continue
+		idx += 1
+
+
+func _sync_ragdoll_to_skeleton(rg: RagdollInstance) -> void:
+	## Synchronizes the 6 Jolt Physics rigid body segments directly onto the clothed Skeleton3D citizen!
+	var n := rg.npc
+	if n == null or n.body == null or not is_instance_valid(n.body):
+		return
+	var torso_xf := rg.torso.global_transform
+	var tb := torso_xf.basis.orthonormalized()
+	var tb_inv := tb.inverse()
+	# Place citizen root so its torso center (0, 1.16 * size, 0) matches Jolt torso RigidBody3D 1:1
+	n.body.global_transform = Transform3D(tb, torso_xf.origin - tb * Vector3(0.0, 1.16 * rg.scale_f, 0.0))
+
+	if n.skeleton == null:
+		return
+	var skel := n.skeleton
+	if n.bone_idx.has("Pelvis"):
+		var pi := int(n.bone_idx["Pelvis"])
+		skel.set_bone_pose_position(pi, _pelvis_rest)
+		skel.set_bone_pose_rotation(pi, Quaternion.IDENTITY)
+
+	var q_head := (tb_inv * rg.head.global_transform.basis.orthonormalized()).get_rotation_quaternion().normalized()
+	var q_al := (tb_inv * rg.arm_l.global_transform.basis.orthonormalized()).get_rotation_quaternion().normalized()
+	var q_ar := (tb_inv * rg.arm_r.global_transform.basis.orthonormalized()).get_rotation_quaternion().normalized()
+	var q_ll := (tb_inv * rg.leg_l.global_transform.basis.orthonormalized()).get_rotation_quaternion().normalized()
+	var q_lr := (tb_inv * rg.leg_r.global_transform.basis.orthonormalized()).get_rotation_quaternion().normalized()
+
+	var spd_f := clampf(rg.torso.linear_velocity.length() / 10.0, 0.0, 1.0)
+	if n.bone_idx.has("Spine"):
+		skel.set_bone_pose_rotation(int(n.bone_idx["Spine"]), Quaternion.IDENTITY.slerp(q_head, SPINE_SHARE[0]))
+	if n.bone_idx.has("Chest"):
+		skel.set_bone_pose_rotation(int(n.bone_idx["Chest"]), Quaternion.IDENTITY.slerp(q_head, SPINE_SHARE[1]))
+	if n.bone_idx.has("Neck"):
+		skel.set_bone_pose_rotation(int(n.bone_idx["Neck"]), Quaternion.IDENTITY.slerp(q_head, SPINE_SHARE[2]))
+	if n.bone_idx.has("Head"):
+		skel.set_bone_pose_rotation(int(n.bone_idx["Head"]), Quaternion.IDENTITY.slerp(q_head, SPINE_SHARE[3]))
+	if n.bone_idx.has("UpperArm_L"):
+		skel.set_bone_pose_rotation(int(n.bone_idx["UpperArm_L"]), q_al)
+	if n.bone_idx.has("Forearm_L"):
+		skel.set_bone_pose_rotation(int(n.bone_idx["Forearm_L"]), Quaternion.from_euler(Vector3(0.42 + 0.35 * spd_f, 0.0, 0.0)))
+	if n.bone_idx.has("UpperArm_R"):
+		skel.set_bone_pose_rotation(int(n.bone_idx["UpperArm_R"]), q_ar)
+	if n.bone_idx.has("Forearm_R"):
+		skel.set_bone_pose_rotation(int(n.bone_idx["Forearm_R"]), Quaternion.from_euler(Vector3(0.48 + 0.30 * spd_f, 0.0, 0.0)))
+	if n.bone_idx.has("Thigh_L"):
+		skel.set_bone_pose_rotation(int(n.bone_idx["Thigh_L"]), q_ll)
+	if n.bone_idx.has("Shin_L"):
+		skel.set_bone_pose_rotation(int(n.bone_idx["Shin_L"]), Quaternion.from_euler(Vector3(-0.34 - 0.38 * spd_f, 0.0, 0.0)))
+	if n.bone_idx.has("Thigh_R"):
+		skel.set_bone_pose_rotation(int(n.bone_idx["Thigh_R"]), q_lr)
+	if n.bone_idx.has("Shin_R"):
+		skel.set_bone_pose_rotation(int(n.bone_idx["Shin_R"]), Quaternion.from_euler(Vector3(-0.42 - 0.32 * spd_f, 0.0, 0.0)))
+
+
+func _sync_ragdoll_to_cyclist(rg: RagdollInstance) -> void:
+	var c := rg.cyclist
+	if c == null or c.body == null or not is_instance_valid(c.body):
+		return
+	var torso_xf := rg.torso.global_transform
+	var tb := torso_xf.basis.orthonormalized()
+	var tb_inv := tb.inverse()
+	c.body.global_transform = Transform3D(tb, torso_xf.origin - tb * Vector3(0.0, 1.08, 0.0))
+	if c.rig != null and c.rig.head != null:
+		c.rig.head.basis = tb_inv * rg.head.global_transform.basis.orthonormalized()
+	if c.rig != null and c.rig.leg_l != null:
+		c.rig.leg_l.basis = tb_inv * rg.leg_l.global_transform.basis.orthonormalized()
+	if c.rig != null and c.rig.leg_r != null:
+		c.rig.leg_r.basis = tb_inv * rg.leg_r.global_transform.basis.orthonormalized()
+
+
+func _freeze_ragdoll(rg: RagdollInstance, free_physics_now: bool) -> void:
+	if rg == null:
+		return
+	rg.frozen = true
+	_active_ragdolls.erase(rg)
+	for rb in rg.bodies:
+		if is_instance_valid(rb):
+			rb.freeze = true
+			rb.collision_layer = 0
+			rb.collision_mask = 0
+	if free_physics_now:
+		_free_ragdoll_physics(rg)
+	else:
+		if not _frozen_ragdolls.has(rg):
+			_frozen_ragdolls.append(rg)
+
+
+func _free_ragdoll_physics(rg: RagdollInstance) -> void:
+	if rg == null:
+		return
+	_active_ragdolls.erase(rg)
+	_frozen_ragdolls.erase(rg)
+	if rg.root != null and is_instance_valid(rg.root):
+		rg.root.queue_free()
+	rg.root = null
+	rg.bodies.clear()
+	rg.joints.clear()
+
+
+func _stabilize_injured_npc(n: CityNPC) -> void:
+	## Firefighter ALS first-aid stabilization: clears ragdoll physics, restores citizen safely onto their feet!
+	if n.ragdoll != null:
+		_free_ragdoll_physics(n.ragdoll)
+		n.ragdoll = null
+	var p := n.body.global_position if n.body.is_inside_tree() else n.body.position
+	if world_data != null:
+		p.y = maxf(p.y, world_data.sample_height(p.x, p.z))
+	n.injured = false
+	n.injured_timer = 0.0
+	n.body.collision_layer = NPC_LAYER
+	n.body.transform = Transform3D(Basis(Vector3.UP, n.yaw), p)
+	n.pivot.position = Vector3.ZERO
+	n.pivot.rotation = Vector3.ZERO
+	n.react_mode = 1
+	n.talk_timer = 4.5
+	n.cur_speed = 0.0
+	if n.skeleton != null:
+		n.skeleton.reset_bone_poses()
+		play_npc_clip(n, "idle_chat_b", 0.15)
+
+
+func reset_all_ragdolls() -> int:
+	## Cleanly frees every active & frozen Jolt ragdoll joint/body and restores all injured citizens & cyclists.
+	var count := 0
+	var all_rgs: Array[RagdollInstance] = []
+	all_rgs.append_array(_active_ragdolls)
+	all_rgs.append_array(_frozen_ragdolls)
+	for rg in all_rgs:
+		if rg != null:
+			_free_ragdoll_physics(rg)
+			count += 1
+	_active_ragdolls.clear()
+	_frozen_ragdolls.clear()
+	for n in npcs:
+		if n.injured or n.ragdoll != null:
+			if n.ragdoll != null:
+				_free_ragdoll_physics(n.ragdoll)
+				n.ragdoll = null
+			n.injured = false
+			n.injured_timer = 0.0
+			n.body.collision_layer = NPC_LAYER
+			n.pivot.position = Vector3.ZERO
+			n.pivot.rotation = Vector3.ZERO
+			if n.path != null:
+				_place(n)
+			else:
+				var pos := n.body.position
+				n.body.transform = Transform3D(Basis(Vector3.UP, n.yaw), pos)
+			if n.skeleton != null:
+				n.skeleton.reset_bone_poses()
+				n.current_clip = ""
+				play_npc_clip(n, "walk_casual", 0.0)
+	for c in cyclists:
+		if c.injured or c.ragdoll != null:
+			if c.ragdoll != null:
+				_free_ragdoll_physics(c.ragdoll)
+				c.ragdoll = null
+			c.injured = false
+			c.cur_speed = c.base_speed
+			c.body.collision_layer = NPC_LAYER
+			_place_cyclist(c, 0.0)
+	return count
+
+
+func get_active_ragdoll_count() -> int:
+	return _active_ragdolls.size()
+
+
+func _alert_witnesses_of_strike(hit_pos: Vector3, victim: CityNPC) -> void:
+	## Nearby bystanders within 22 m immediately gasp, turn toward the victim, film or rush to check, & pop 911 bubbles!
+	const SHOCK_LINES := [
+		"OH GOD! CALL 911!",
+		"HE'S DOWN! MEDIC!",
+		"SOMEBODY HELP! CALL AN AMBULANCE!",
+		"OH NO! ARE THEY BREATHING?!",
+	]
+	var r2 := WITNESS_RADIUS * WITNESS_RADIUS
+	var bubbled := 0
+	var checkers := 0
+	for n in npcs:
+		if n == victim or n.injured or n.ride == Ride.ABOARD:
+			continue
+		if n.pivot == null or not is_instance_valid(n.pivot) or not n.pivot.visible:
+			continue
+		if n.body == null or not is_instance_valid(n.body):
+			continue
+		var p := n.body.global_position if n.body.is_inside_tree() else n.body.position
+		var to_v := Vector2(hit_pos.x - p.x, hit_pos.z - p.z)
+		var d2 := to_v.length_squared()
+		if d2 > r2:
+			continue
+		n.social_paused = false
+		n.talk_timer = 0.0
+		if to_v.length_squared() > 0.01:
+			n.react_yaw = atan2(-to_v.x, -to_v.y)
+		n.evac_from = hit_pos
+		n.evac_is_manual = false
+		n.bystander_act = BystanderAct.FILM_PHONE if ((n.npc_id % 3) != 0) else BystanderAct.POINT_TALK
+		if checkers < 2 and d2 > 3.5 * 3.5 and n.path != null:
+			# Closest 1-2 witnesses hurry closer along the sidewalk to check on the victim
+			n.react_mode = 4
+			n.evac_target_dist = 3.2
+			n.prev_approach_d2 = d2
+			n.react_timer = 6.0
+			n.heading = _pick_toward_heading(n, hit_pos)
+			checkers += 1
+		else:
+			n.react_mode = 3
+			n.react_timer = 16.0
+			n.cur_speed = 0.0
+		_set_bystander_phone_visible(n, n.bystander_act == BystanderAct.FILM_PHONE)
+		if bubbled < 2:
+			_line_counter += 1
+			_show_speech_bubble(n, SHOCK_LINES[(n.npc_id + _line_counter) % SHOCK_LINES.size()], 5.0)
+			bubbled += 1

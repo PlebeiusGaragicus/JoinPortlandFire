@@ -3,8 +3,8 @@ extends Node3D
 ## V10-C DESTRUCTIBLE STRUCTURE: pull ceilings, open walls, force doors, break glass, burn joists down.
 ##
 ## activate_building_near() turns one real building into a layered assembly fitted to its footprint:
-##   ceiling  drywall tiles > 2x8 joists, pink batts, Romex > attic void with rafters and roof deck
-##   walls    drywall both faces > 2x6 studs, plates, batts, Romex (0.18 m overall)
+##   ceiling  4 x 4 ft drywall sheets > 2x8 joists, pink batts, Romex > attic void with rafters and roof deck
+##   walls    4 x 4 ft drywall sheets both faces > 2x4 studs, plates, batts, copper, Romex (0.12 m overall)
 ##   openings a forceable entry door, one interior door, breakable window panes
 ##
 ## Walk-in houses keep their rooms and furniture: the partitions drawn by DetailedBuildingInteriors are
@@ -18,7 +18,13 @@ extends Node3D
 ## V12: boards, framing and doors share charred_surface_v12.gdshader. Fire heat chars them and lights the cracks;
 ## cool_surface_at() puts the embers out and leaves wet, steaming char that is slow to burn again.
 ##
-## Static pieces are MultiMesh instances (about 15 draws per building). Each breakable piece also owns a
+## V15: nothing behind a wall is invented when it breaks. Activation draws up a blueprint of every wall: 2x4 studs 16 inches
+## on centre, plates, king and jack studs, headers, and what each stud bay holds, seeded by the building alone. Breaking in
+## takes three steps: a blow strips the sheet it lands on, further blows cut the studs behind it, and two neighbouring studs
+## down open a way through. Framing comes from v15_framing_kit.glb and is not drawn before a sheet comes off.
+## get_skeleton_stats() and get_blueprint() report it.
+##
+## Static pieces are MultiMesh instances (framing: at most 10 draws per building). Each breakable piece also owns a
 ## StaticBody3D on layer 2 with the metadata "destructible_kind", "destructible_id" and "building_id".
 
 signal ceiling_pulled(world_pos: Vector3, building_id: String)
@@ -41,18 +47,20 @@ const LAYER_DEBRIS: int = 32             # not in the player's mask, so rubble n
 const RENDER_LAYER: int = 8              # drawn by the player, cab and chase cameras; skipped by mirrors
 
 const CEILING_HEIGHT: float = 2.65
-const TILE: float = 1.2
+const TILE: float = 1.2                   # size of the lookup grid
+const SHEET: float = 1.2192              # 4 ft: board edges land on every third stud
 const TILE_T: float = 0.04
 const JOIST_W: float = 0.038
 const JOIST_D: float = 0.184
-const JOIST_OC: float = 0.6
+const JOIST_OC: float = 0.4064
+const STUD_OC: float = 0.4064            # 16 in
+const PLATE_T: float = 0.038
 const ATTIC_VOID: float = 1.1
 const SHELL_T: float = 0.24
-const WALL_T: float = 0.18
-const BOARD_T: float = 0.02
-const STUD_D: float = 0.14
-const STUD_BAY: float = 1.1              # one panel spans two stud spaces, 0.55 m on centre
-const PANEL_SPLIT: float = 1.25
+const WALL_T: float = 0.122
+const BOARD_T: float = 0.016
+const STUD_D: float = 0.089
+const MIN_PASSAGE: float = 0.85          # clear width that lets a firefighter in full gear through
 const DOOR_H: float = 2.08
 const OPEN_AT: float = 0.35              # a board lets go once its integrity is this low
 
@@ -75,25 +83,36 @@ const SURFACE_TICK: float = 0.25
 
 const HOOK_TOOLS: Array[String] = ["pike_pole", "ny_hook"]     # raised into ceilings, pass between studs
 const MIN_BOX: float = 0.05              # no collision box is ever thinner than this on any axis
-const BREACH_TOOLS: Array[String] = ["ny_hook", "pike_pole", "fire_axe", "flathead_axe", "halligan"]
+const BREACH_TOOLS: Array[String] = ["ny_hook", "pike_pole", "fire_axe", "flathead_axe", "halligan", "vent_saw"]
 const NY_HOOK_EXTRA_REACH: float = 0.35
 const AUTO_ACTIVATE_DIST: float = 12.0   # operator to building
 const STRIKE_GAP: float = 1.5            # the blow itself must land this close to the footprint
-const SHELL_TOUGHNESS: float = 0.55      # siding, sheathing and studs against bare drywall
-const SHELL_CELL: float = 1.1
+const SHELL_TOUGHNESS: float = 0.95      # siding and sheathing against bare drywall
 const VEHICLE_ACTIVATION_DIST: float = 28.0
 const VEHICLE_BREACH_MIN_MPS: float = 8.0
+const LEAK_TIME: float = 6.0             # a cut riser sprays until the pressure in the branch is gone
+
+const KIT_GLB := "res://assets_v4/v15_framing_kit.glb"
+## Framing batches: mesh name in the kit and its size in metres. Origins sit at the bottom centre.
+const KIT: Dictionary = {
+	"stud": ["Stud_2x4", Vector3(0.038, 1.0, 0.089)], "stub": ["Stud_Fractured_Stub", Vector3(0.038, 0.276, 0.089)],
+	"plate": ["Plate_2x4", Vector3(1.0, 0.038, 0.089)], "header": ["Header_2x8", Vector3(1.0, 0.184, 0.089)],
+	"batt": ["Batt_Insulation", Vector3(0.368, 1.0, 0.085)], "pipe": ["Copper_Pipe_Run", Vector3(0.03, 1.0, 0.03)],
+	"wirebox": ["Romex_Wire_Box", Vector3(0.06, 1.0, 0.07)], "joist": ["Joist_2x8", Vector3(0.038, 0.184, 1.0)],
+	"sheet": ["Drywall_Sheet_Chunk", Vector3(0.60, 0.08, 0.016)],
+}
 
 enum Kind { CEILING, WALL, STUD, DOOR, WINDOW }
 const KIND_NAMES: Array[String] = ["ceiling", "wall", "stud", "door", "window"]
 
 ## Damage range per tool and kind, in Kind order.
 const TOOLS: Dictionary = {
-	"pike_pole":    [Vector2(0.65, 1.0), Vector2(0.30, 0.45), Vector2(0.0, 0.05), Vector2(0.04, 0.08), Vector2(1.0, 1.0)],
-	"ny_hook":      [Vector2(0.85, 1.30), Vector2(0.39, 0.585), Vector2(0.0, 0.05), Vector2(0.45, 0.75), Vector2(1.0, 1.0)],
-	"fire_axe":     [Vector2(0.35, 0.50), Vector2(0.55, 0.85), Vector2(0.45, 0.65), Vector2(0.38, 0.55), Vector2(1.0, 1.0)],
-	"flathead_axe": [Vector2(0.30, 0.45), Vector2(0.55, 0.80), Vector2(0.40, 0.60), Vector2(0.38, 0.55), Vector2(1.0, 1.0)],
-	"halligan":     [Vector2(0.35, 0.50), Vector2(0.55, 0.75), Vector2(0.10, 0.20), Vector2(0.60, 1.0), Vector2(1.0, 1.0)],
+	"pike_pole":    [Vector2(0.65, 1.0), Vector2(0.40, 0.60), Vector2(0.0, 0.05), Vector2(0.04, 0.08), Vector2(1.0, 1.0)],
+	"ny_hook":      [Vector2(0.85, 1.30), Vector2(0.72, 1.00), Vector2(0.50, 0.65), Vector2(0.45, 0.75), Vector2(1.0, 1.0)],
+	"fire_axe":     [Vector2(0.65, 0.90), Vector2(0.75, 1.00), Vector2(0.96, 1.20), Vector2(0.38, 0.55), Vector2(1.0, 1.0)],
+	"flathead_axe": [Vector2(0.65, 0.85), Vector2(0.75, 1.00), Vector2(0.96, 1.20), Vector2(0.38, 0.55), Vector2(1.0, 1.0)],
+	"halligan":     [Vector2(0.65, 0.90), Vector2(0.72, 1.00), Vector2(0.96, 1.10), Vector2(0.60, 1.0), Vector2(1.0, 1.0)],
+	"vent_saw":     [Vector2(0.70, 1.00), Vector2(0.80, 1.00), Vector2(1.00, 1.30), Vector2(0.50, 0.70), Vector2(1.0, 1.0)],
 }
 const OTHER_TOOL: Array = [Vector2(0.10, 0.20), Vector2(0.10, 0.20), Vector2(0.0, 0.0), Vector2(0.05, 0.10), Vector2(0.5, 1.0)]
 
@@ -139,7 +158,13 @@ class Part:
 	var fill: Array = []                     # batts
 	var wires: Array = []
 	var joist_char: float = 0.0              # ceiling only: burned from the attic side
-	var bay: Bay = null
+	var wall: WallPlan = null                # sheets and studs: the wall they belong to
+	var s: float = 0.0                       # studs: distance along it
+	var exposed: bool = false                # framing that a sheet no longer covers
+	var stubs: Array = []                    # studs: [Batch, index] of the stump and the hanging end
+	var cell_key: Vector3i = Vector3i.ZERO   # sheets: side, column, row
+	var rects: Array[Rect2] = []             # sheets: what is left of it, in wall coordinates
+	var more: Array = []                     # sheets: [Batch, index] of the rectangles after the first
 	var hinge: Node3D = null
 	var cell: int = -1                       # its place in the assembly's scorch map
 	var mat: ShaderMaterial = null
@@ -157,76 +182,168 @@ class Part:
 		return (q - q.clamp(-h, h)).length()
 
 
-## One panel-wide module of a stud wall.
-class Bay:
+## The space between two studs and what it holds.
+class StudBay:
 	extends RefCounted
-	var panels: Array[Part] = []
-	var mid_stud: Part = null
-	var fill: Array = []                     # [Batch, index, row]
-	var wires: Array = []
-	var full_rims: Array = []                # [outward normal, [Batch, index, Transform3D]] once a whole side is open
+	var s0: float = 0.0                      # clear space between two studs
+	var s1: float = 0.0
+	var y0: float = 0.0
+	var y1: float = 0.0
+	var batt: Array = []                     # lists of [Batch, index] or [Batch, index, Transform3D]
+	var torn: Array = []                     # what is left of the batt after a breach
+	var pipe: Array = []
+	var bent: Array = []
+	var wire: Array = []
+	var pipe_s: float = 0.0
+	var wire_s: float = 0.0
+	var shown: bool = false
+	var ripped: bool = false
+	var leaked: bool = false
+	var arced: bool = false
 
-	func side_open(n: Vector3) -> bool:
-		for p in panels:
-			if p.basis.z.dot(n) > 0.9 and not p.opened:
-				return false
-		return true
-
-	func is_clear() -> bool:
-		for p in panels:
-			if not p.opened:
-				return false
-		return true
+	func mid() -> float:
+		return 0.5 * (s0 + s1)
 
 
-## MultiMesh under construction, then a handle for editing single instances.
+## Blueprint of one wall on one storey. Wall coordinates: X along it, Y up from grade, Z out of the +1 side.
+class WallPlan:
+	extends RefCounted
+	var index: int = 0
+	var band: int = 0
+	var level: int = 0
+	var exterior: bool = false               # a solid shell until struck; partitions are sheets and studs from the start
+	var hull: bool = false                   # street side of the building
+	var header: bool = false                 # the piece over a partition doorway
+	var doubled: Array[bool] = [false, false]
+	var frame: Transform3D = Transform3D.IDENTITY
+	var length: float = 0.0
+	var y0: float = 0.0
+	var y1: float = 0.0
+	var depth: float = 0.0                   # street face to room face, outside walls only
+	var zc: float = 0.0                      # middle of the studs
+	var face_z: Dictionary = {}              # side -> middle of its sheets
+	var openings: Array[Rect2] = []
+	var studs: Array[Part] = []              # everything that stands on the sole plate, in order
+	var upper: Array[Part] = []              # cripple studs over headers
+	var bays: Array[StudBay] = []
+	var members: Array = []                  # [Batch, index, from, to, tag] plates, headers and sills
+	var cols: int = 1
+	var rows: Array[Vector2] = []
+	var sheets: Dictionary = {}              # Vector3i(side, column, row) -> Part
+	var built: Dictionary = {}               # cells of an outside wall that are sheets by now
+	var open: Dictionary = {1: [], -1: []}   # side -> Array of Rect2
+	var edges: Dictionary = {1: [], -1: []}  # side -> [Batch, index] of the torn board around the holes
+	var gaps: Array[Rect2] = []              # ways through
+
+	func at(along: float, y: float) -> Vector3:
+		return frame * Vector3(along, y, zc)
+
+
+## MultiMesh under construction, then a handle for editing single instances. Only what is shown takes up a slot, so
+## framing that waits behind a wall costs nothing.
 class Batch:
 	extends RefCounted
-	const HIDDEN := Transform3D(Vector3.ZERO, Vector3.ZERO, Vector3.ZERO, Vector3(0.0, -50.0, 0.0))
-	var xfs: Array[Transform3D] = []
+	var xfs: Array[Transform3D] = []         # where each piece belongs
 	var custom: Array[Color] = []
+	var now: Array[Transform3D] = []         # where it is drawn at the moment
+	var slot: PackedInt32Array = PackedInt32Array()   # place in the MultiMesh, -1 while not drawn
+	var live: PackedInt32Array = PackedInt32Array()   # slot -> piece
+	var spare: Array[int] = []
 	var mm: MultiMesh = null
+	var node: MultiMeshInstance3D = null
 
 	func add(xf: Transform3D, c: Color, shown: bool = true) -> int:
-		xfs.append(xf if shown else HIDDEN)
+		var i := xfs.size()
+		xfs.append(xf)
 		custom.append(c)
-		return xfs.size() - 1
+		now.append(xf)
+		slot.append(-1)
+		if shown:
+			move(i, xf)
+		return i
+
+	## Like add(), but takes over the number of a dropped piece if there is one.
+	func put(xf: Transform3D, c: Color) -> int:
+		if spare.is_empty():
+			return add(xf, c)
+		var i: int = spare.pop_back()
+		xfs[i] = xf
+		custom[i] = c
+		move(i, xf)
+		return i
 
 	func build(nm: String, mesh: Mesh, mat: Material, parent: Node3D, bounds: AABB, shadows: bool) -> void:
-		if xfs.is_empty():
-			return
 		mm = MultiMesh.new()
 		mm.transform_format = MultiMesh.TRANSFORM_3D
 		mm.use_custom_data = true
 		mm.mesh = mesh
-		mm.instance_count = xfs.size()
-		for i in range(xfs.size()):
-			mm.set_instance_transform(i, xfs[i])
-			mm.set_instance_custom_data(i, custom[i])
-		var mmi := MultiMeshInstance3D.new()
-		mmi.name = nm
-		mmi.multimesh = mm
-		mmi.material_override = mat
-		mmi.layers = RENDER_LAYER
-		mmi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON if shadows else GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-		mmi.custom_aabb = bounds
-		mmi.visibility_range_end = 110.0
-		parent.add_child(mmi)
+		node = MultiMeshInstance3D.new()
+		node.name = nm
+		node.multimesh = mm
+		node.material_override = mat
+		node.layers = RENDER_LAYER
+		node.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON if shadows else GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		node.custom_aabb = bounds
+		node.visibility_range_end = 110.0
+		_resize(maxi(live.size(), 8))
+		parent.add_child(node)
+
+	func _resize(count: int) -> void:
+		mm.instance_count = count                # clears the buffer
+		for k in range(live.size()):
+			_write(k)
+		_trim()
+
+	func _write(k: int) -> void:
+		var i := live[k]
+		mm.set_instance_transform(k, now[i])
+		mm.set_instance_custom_data(k, custom[i])
+		if not node.custom_aabb.has_point(now[i].origin):
+			node.custom_aabb = node.custom_aabb.expand(now[i].origin).grow(1.5)
+
+	func _trim() -> void:
+		mm.visible_instance_count = live.size()
+		node.visible = not live.is_empty()       # an empty batch costs no draw call
 
 	func move(i: int, xf: Transform3D) -> void:
-		if mm != null:
-			mm.set_instance_transform(i, xf)
+		now[i] = xf
+		if slot[i] < 0:
+			slot[i] = live.size()
+			live.append(i)
+			if mm != null:
+				if live.size() > mm.instance_count:
+					_resize(live.size() * 2)
+					return
+				_write(slot[i])
+				_trim()
+		elif mm != null:
+			_write(slot[i])
 
 	func hide(i: int) -> void:
-		move(i, HIDDEN)
+		var k := slot[i]
+		if k < 0:
+			return
+		var last := live[live.size() - 1]
+		live[k] = last
+		slot[last] = k
+		live.remove_at(live.size() - 1)
+		slot[i] = -1
+		if mm != null:
+			if last != i:
+				_write(k)
+			_trim()
+
+	func drop(i: int) -> void:
+		hide(i)
+		spare.append(i)
 
 	func set_burn(i: int, char_level: float, damage: float) -> void:
 		var c := custom[i]
 		c.r = char_level
 		c.g = damage
 		custom[i] = c
-		if mm != null:
-			mm.set_instance_custom_data(i, c)
+		if mm != null and slot[i] >= 0:
+			mm.set_instance_custom_data(slot[i], c)
 
 
 ## One activated building. Local space: origin at grade in the footprint centre, +Z = front.
@@ -262,7 +379,15 @@ class Assembly:
 	var attic_scorch: PackedFloat32Array = PackedFloat32Array()
 	var meshes: Array = []                   # MeshInstance3Ds with geometry removed for this building
 	var outline: Array = []                  # outside walls of the whole building; `walls` may be one compartment
-	var shell_hp: Dictionary = {}            # Vector3i(edge, cell along it, storey) -> integrity of the outside wall
+	var openings: Array[Dictionary] = []     # doors and windows in the outside walls
+	var edges: Array[Dictionary] = []        # {"a", "b", "inward", "hull"} every wall that can be broken from outside or in
+	var bands: Array[Vector2] = []           # floor and ceiling of each storey that has wall plans
+	var plans: Array[WallPlan] = []
+	var outside: Dictionary = {}             # Vector2i(edge, band) -> WallPlan
+	var rafters: Array = []                  # [Batch, index]
+	var rafters_shown: bool = false
+	var energized: bool = true
+	var shell_hp: Dictionary = {}            # Vector4i(plan, side, column, row) -> integrity while it is still solid
 	var breaches: Array[Dictionary] = []     # {"edge", "s", "w", "y0", "y1", "frame"} holes already in the outside walls
 	var mats: Dictionary = {}                # this building's own copies of the scorched board materials
 	var bounds: AABB = AABB()
@@ -286,6 +411,7 @@ var _walkins: Array = []
 var _obbs: Array = []
 var _plans: Array = []
 var _rng := RandomNumberGenerator.new()
+var _blue := RandomNumberGenerator.new()     # blueprints only: always reseeded from the building, never by what the player does
 var _next_id: int = 1
 var _clock: float = 0.0
 var _poll: float = 0.0
@@ -308,6 +434,13 @@ var _clouds: Array[GPUParticles3D] = []
 var _embers: Array[GPUParticles3D] = []
 var _cloud_i: int = 0
 var _ember_i: int = 0
+var _mists: Array[GPUParticles3D] = []       # cut water pipes
+var _mist_i: int = 0
+var _furnished: bool = false                 # real interiors were there when the houses were drawn up
+var _leaks: Array[Dictionary] = []           # {"emitter", "until", "asm"}
+var _arcs: GPUParticles3D = null
+var _flash: OmniLight3D = null
+var _flash_until: float = 0.0
 var _voices: Array[Dictionary] = []          # {"player", "until"}
 var _voice_i: int = 0
 var _sounds: Dictionary = {}                 # name -> PackedVector2Array
@@ -323,6 +456,7 @@ func setup(wd: WorldData, instances_dict: Dictionary) -> void:
 	_walkins = instances_dict.get("walkin_colliders", [])
 	_obbs = instances_dict.get("building_obbs", [])
 	_find_links()
+	_furnished = detailed_interiors != null
 	_load_plans()
 	_make_materials()
 	_make_meshes()
@@ -405,11 +539,14 @@ func activate_building_near(world_pos: Vector3, label: String = "") -> Dictionar
 	else:
 		partitions = _fit_solid_building(asm, world_pos)
 	for lv in range(asm.levels.size()):
+		_seed_blueprint(asm, "ceiling", 0, lv)
 		_build_ceiling(asm, lv)
 	for w: Dictionary in partitions:
-		_build_wall(asm, w)
+		_build_wall(asm, w, partitions)
+	_plan_outside_walls(asm)
 	_detach_streamed_collider(asm)
 	_finish(asm)
+	_arm_colliders(asm)
 	assemblies.append(asm)
 	_make_current(asm)
 	return _describe(asm, best_dist, false)
@@ -502,8 +639,12 @@ func reset_all() -> void:
 		b.freeze = true
 		_park_debris(b)
 	_debris_live.clear()
-	for e: GPUParticles3D in _clouds + _embers:
+	for e: GPUParticles3D in _clouds + _embers + _mists:
 		e.emitting = false
+	_leaks.clear()
+	if _arcs != null:
+		_arcs.emitting = false
+		_flash.visible = false
 	for v in _voices:
 		v["until"] = 0.0
 		(v["player"] as AudioStreamPlayer3D).stop()
@@ -558,8 +699,22 @@ func _release(asm: Assembly) -> void:
 		var table := streamer._cell_walkins if asm.source == "walkin" else streamer._cell_obbs
 		streamer._put(table, float(asm.record[0]), float(asm.record[1]), asm.record)
 		_rebuild_streamed_cell(asm)
-	for p in asm.parts:            # parts point at each other through their bays
-		p.bay = null
+	for l in _leaks:
+		if l["asm"] == asm:
+			(l["emitter"] as GPUParticles3D).emitting = false
+	_leaks = _leaks.filter(func(l: Dictionary) -> bool: return l["asm"] != asm)
+	for wall in asm.plans:         # parts and walls point at each other
+		for p in wall.studs + wall.upper:
+			p.wall = null
+			p.asm = null
+		wall.studs.clear()
+		wall.upper.clear()
+		wall.sheets.clear()
+	_silence_colliders(asm)
+	asm.plans.clear()
+	asm.outside.clear()
+	for p in asm.parts:
+		p.wall = null
 		p.asm = null
 	asm.queue_free()
 
@@ -613,6 +768,7 @@ func _fit_walkin(asm: Assembly, plan: Dictionary) -> Array:
 		_add_entry_door(asm, door)
 	_build_shell_colliders(asm, asm.walls, 0.0, eave, openings, SHELL_T, 0.012)
 	_cover_tall_windows(asm, openings)
+	asm.openings = openings
 
 	# Floor and roof the streamer used to provide
 	_box_shape(asm.floors, Vector3(0.0, -0.04, 0.0), Vector3(asm.half.x * 2.0, 0.24, asm.half.y * 2.0))
@@ -838,6 +994,7 @@ func _fit_solid_building(asm: Assembly, target: Vector3) -> Array:
 			Vector3(hw * 2.0, float(o["y1"]) - float(o["y0"]), 0.9)))
 	_cut(asm, "ChunkWall", "vertical", holes)
 	_cut(asm, "InnerWall", "vertical", holes)
+	asm.openings = openings
 	_add_entry_door(asm, openings[0])
 	_outside_casing(asm, openings[0], Vector2(INF, 0.0))
 	for i in range(1, openings.size()):
@@ -1174,6 +1331,12 @@ func _box_shape(body: PhysicsBody3D, at: Vector3, size: Vector3, b: Basis = Basi
 
 
 func _add_part(asm: Assembly, kind: int, at: Vector3, b: Basis, size: Vector3, level: int, solid: Vector3 = Vector3.ZERO) -> Part:
+	var p := _make_part(asm, kind, at, b, size, level)
+	_register(asm, p, solid if solid != Vector3.ZERO else size)
+	return p
+
+
+func _make_part(asm: Assembly, kind: int, at: Vector3, b: Basis, size: Vector3, level: int) -> Part:
 	var p := Part.new()
 	p.kind = kind
 	p.id = _next_id
@@ -1184,23 +1347,28 @@ func _add_part(asm: Assembly, kind: int, at: Vector3, b: Basis, size: Vector3, l
 	p.size = size
 	p.level = level
 	p.seed_f = _rng.randf()
+	return p
+
+
+## Gives a part its body and files it where swings and fire can find it. Zero `solid`: shapes are added later.
+func _register(asm: Assembly, p: Part, solid: Vector3) -> void:
 	p.body = StaticBody3D.new()
-	p.body.name = "%s_%d" % [KIND_NAMES[kind], p.id]
+	p.body.name = "%s_%d" % [KIND_NAMES[p.kind], p.id]
 	p.body.collision_layer = LAYER_WALL
 	p.body.collision_mask = 0
-	p.body.transform = Transform3D(b, at)
-	p.body.set_meta("destructible_kind", KIND_NAMES[kind])
+	p.body.transform = Transform3D(p.basis, p.pos)
+	p.body.set_meta("destructible_kind", KIND_NAMES[p.kind])
 	p.body.set_meta("destructible_id", p.id)
 	p.body.set_meta("building_id", asm.building_id)
 	p.body.set_meta("destructible_part", p)
-	_box_shape(p.body, Vector3.ZERO, solid if solid != Vector3.ZERO else size)
+	if solid != Vector3.ZERO:
+		_box_shape(p.body, Vector3.ZERO, solid)
 	asm.add_child(p.body)
 	asm.parts.append(p)
-	var key := Vector2i(floori(at.x / TILE), floori(at.z / TILE))
+	var key := Vector2i(floori(p.pos.x / TILE), floori(p.pos.z / TILE))
 	if not asm.grid.has(key):
 		asm.grid[key] = []
 	(asm.grid[key] as Array).append(p)
-	return p
 
 
 # ------------------------------------------------------------------------------ ceiling and attic
@@ -1213,6 +1381,7 @@ func _build_ceiling(asm: Assembly, lv: int) -> void:
 	var inset := SHELL_T if asm.source == "walkin" else 0.20
 	var xs := _tile_lines(asm, true, inset)
 	var zs := _tile_lines(asm, false, inset)
+	level["joist_x"] = xs[0].x                  # joists line up with the sheet edges
 	var columns: Array = []                 # [x0, x1, z min, z max] of the covered ceiling
 	var holes: Array = level["holes"]
 	var cell: Dictionary = {}               # Vector2i -> 1 tile, 2 stairwell
@@ -1254,7 +1423,8 @@ func _build_ceiling(asm: Assembly, lv: int) -> void:
 		_build_attic(asm, level, columns, joist_top)
 
 
-## Cell intervals along one axis: about 1.2 m each, broken at every wall line of the outline.
+## Cell intervals along one axis: 4 ft sheets, broken at every wall line of the outline. The last sheet is ripped to fit, and
+## the one before it too rather than leave a sliver.
 func _tile_lines(asm: Assembly, along_x: bool, inset: float) -> Array[Vector2]:
 	var marks: Array[float] = []
 	var h := asm.half.x if along_x else asm.half.y
@@ -1277,9 +1447,12 @@ func _tile_lines(asm: Assembly, along_x: bool, inset: float) -> Array[Vector2]:
 	var out: Array[Vector2] = []
 	for i in range(marks.size() - 1):
 		var span := marks[i + 1] - marks[i]
-		var n := maxi(1, ceili(span / (TILE + 0.05)))
-		for k in range(n):
-			out.append(Vector2(marks[i] + span * float(k) / float(n), marks[i] + span * float(k + 1) / float(n)))
+		var from := marks[i]
+		while marks[i + 1] - from > SHEET + 0.02:
+			var w := SHEET if marks[i + 1] - from - SHEET > JOIST_OC - 0.02 else JOIST_OC * 2.0
+			out.append(Vector2(from, from + w))
+			from += w
+		out.append(Vector2(from, marks[i + 1]))
 	return out
 
 
@@ -1302,23 +1475,26 @@ func _build_tile(asm: Assembly, lv: int, r: Rect2, y: float, joist_y: float, joi
 	var rb := _batch(asm, "tile_rim")
 	p.rim = [rb, rb.add(rim_xf, _seed_color(), false), rim_xf]
 
-	var k0 := ceili(r.position.x / JOIST_OC - 0.001)
-	var k1 := ceili(r.end.x / JOIST_OC - 0.001)
+	# The framing above is fixed now and drawn once a sheet near it comes down
+	var x0: float = asm.levels[lv]["joist_x"]
+	var k0 := ceili((r.position.x - x0) / JOIST_OC - 0.001)
+	var k1 := ceili((r.end.x - x0) / JOIST_OC - 0.001)
 	for k in range(k0, k1):
-		p.joists.append(_add_box(asm, "wood", Vector3(float(k) * JOIST_OC, joist_y, c.y), Basis.IDENTITY, Vector3(JOIST_W, JOIST_D, r.size.y + 0.002), 0.55))
+		p.joists.append(_add_member(asm, "joist", _fit("joist", Vector3(x0 + float(k) * JOIST_OC, joist_y, c.y), Basis.IDENTITY, Vector3(JOIST_W, JOIST_D, r.size.y + 0.002)), 0.55))
+	var lying := Basis(Vector3.RIGHT, Vector3.BACK, Vector3.DOWN)       # unfaced side down, as seen from the room
 	for k in range(k0 - 1, k1):
-		var b0 := maxf(float(k) * JOIST_OC + 0.021, r.position.x)
-		var b1 := minf(float(k + 1) * JOIST_OC - 0.021, r.end.x)
+		var b0 := maxf(x0 + float(k) * JOIST_OC + 0.021, r.position.x)
+		var b1 := minf(x0 + float(k + 1) * JOIST_OC - 0.021, r.end.x)
 		if b1 - b0 > 0.10:
-			p.fill.append(_add_box(asm, "batt", Vector3((b0 + b1) * 0.5, y + TILE_T + 0.078, c.y), Basis.IDENTITY,
-				Vector3(b1 - b0, 0.14, r.size.y * 0.985), 0.65))
+			p.fill.append(_add_member(asm, "batt", _fit("batt", Vector3((b0 + b1) * 0.5, y + TILE_T + 0.078, c.y), lying,
+				Vector3(b1 - b0, r.size.y * 0.985, 0.14)), 0.65))
 	if lv == 0 and asm.source == "walkin":
 		# The rendered floor stops short of the walls: carry it to the edge, just below its surface
 		_add_box(asm, "floor", Vector3(c.x, float(asm.levels[0]["floor"]) - 0.029, c.y), Basis.IDENTITY, Vector3(r.size.x, 0.05, r.size.y))
 	if row % 2 == 0:
-		for cable: Array in [["romex_yellow", 0.16, 0.0], ["romex_white", 0.24, 0.02]]:
-			p.wires.append(_add_box(asm, cable[0], Vector3(c.x, joist_y + 0.02 + float(cable[2]), c.y + float(cable[1]) * r.size.y),
-				Basis.IDENTITY, Vector3(r.size.x + 0.004, 1.0, 1.0), 0.6))
+		for cable: Vector2 in [Vector2(0.16, 0.02), Vector2(0.24, 0.04)]:
+			p.wires.append(_add_member(asm, "cable", Transform3D(Basis.from_scale(Vector3(r.size.x + 0.004, 1.0, 1.0)),
+				Vector3(c.x, joist_y + cable.y, c.y + cable.x * r.size.y)), 0.6))
 	if not bool(asm.levels[lv]["top"]):
 		_add_box(asm, "deck", Vector3(c.x, joist_top + 0.009, c.y), Basis.IDENTITY, Vector3(r.size.x + 0.002, 0.018, r.size.y + 0.002), 0.35)
 
@@ -1350,8 +1526,8 @@ func _build_attic(asm: Assembly, level: Dictionary, columns: Array, joist_top: f
 			# In short lengths, so a fire below chars only the part it reaches
 			var n_len := maxi(1, roundi(a.distance_to(b) / 1.2))
 			for k in range(n_len):
-				asm.attic.append(_add_beam(asm, "wood", a.lerp(b, float(k) / float(n_len)) + Vector3(0.0, -0.09, 0.0),
-					a.lerp(b, float(k + 1) / float(n_len)) + Vector3(0.0, -0.09, 0.0), Vector2(JOIST_W, 0.14), 0.32))
+				_add_rafter(asm, a.lerp(b, float(k) / float(n_len)) + Vector3(0.0, -0.09, 0.0),
+					a.lerp(b, float(k + 1) / float(n_len)) + Vector3(0.0, -0.09, 0.0), Vector2(JOIST_W, 0.14), 0.32)
 			if i < n:
 				var o := Vector3(step * 0.5, -0.008, 0.0)
 				for k in range(n_len):
@@ -1364,7 +1540,7 @@ func _build_attic(asm: Assembly, level: Dictionary, columns: Array, joist_top: f
 						Vector3(step + 0.004, wall_y - foot, 0.016), 0.2))
 		var rp := Vector3(x, ridge_y - 0.11, ridge_z)
 		if ridge_prev != Vector3.INF and absf(ridge_prev.z - ridge_z) < 0.3:
-			asm.attic.append(_add_beam(asm, "wood", ridge_prev, rp, Vector2(JOIST_W, JOIST_D), 0.2))
+			_add_rafter(asm, ridge_prev, rp, Vector2(JOIST_W, JOIST_D), 0.2)
 		ridge_prev = rp
 	level["attic_y"] = highest
 	_close_gables(asm, level, columns, joist_top)
@@ -1429,10 +1605,56 @@ func _add_beam(asm: Assembly, key: String, a: Vector3, b: Vector3, section: Vect
 	return _add_box(asm, key, (a + b) * 0.5, Basis(x, z.cross(x), z), Vector3(section.x, section.y, a.distance_to(b)), occlusion)
 
 
-# ------------------------------------------------------------------------------ stud walls
+func _add_rafter(asm: Assembly, a: Vector3, b: Vector3, section: Vector2, occlusion: float) -> void:
+	var z := (b - a).normalized()
+	var x := Vector3.UP.cross(z).normalized()
+	var e := _add_member(asm, "joist", _fit("joist", (a + b) * 0.5, Basis(x, z.cross(x), z), Vector3(section.x, section.y, a.distance_to(b))), occlusion)
+	asm.attic.append(e)
+	asm.rafters.append(e)
 
-## w: {"a", "b": plan points, "level", "y0": 0 for a full wall, door-head height for a header}
-func _build_wall(asm: Assembly, w: Dictionary) -> void:
+
+## Uncovers joists, batts and cables around a spot in a ceiling, and the rafters over the top storey.
+func _expose_ceiling(asm: Assembly, lp: Vector3, level: int) -> void:
+	for q in _parts_near(asm, lp, 2.6):
+		if q.kind != Kind.CEILING or q.level != level or q.exposed:
+			continue
+		q.exposed = true
+		for e: Array in q.joists + q.fill + q.wires:
+			_reveal([e[0], e[1]])
+		_show_burn(q)
+	if bool(asm.levels[level]["top"]) and not asm.rafters_shown:
+		asm.rafters_shown = true
+		for e: Array in asm.rafters:
+			_reveal([e[0], e[1]])
+
+
+# ============================================================================== wall blueprints
+
+## Places a kit member. `at` is its middle and `size` its real size; kit origins sit at the bottom centre.
+func _fit(key: String, at: Vector3, b: Basis, size: Vector3) -> Transform3D:
+	return Transform3D(b * Basis.from_scale(size / (KIT[key][1] as Vector3)), at - b.y * size.y * 0.5)
+
+
+## Framing is stored with the building but not drawn until something uncovers it.
+func _add_member(asm: Assembly, key: String, xf: Transform3D, occlusion: float = 0.8) -> Array:
+	var bt := _batch(asm, key)
+	return [bt, bt.add(xf, Color(0.0, 0.0, _blue.randf(), occlusion), false)]
+
+
+func _reveal(e: Array) -> void:
+	(e[0] as Batch).move(int(e[1]), e[2] if e.size() > 2 else (e[0] as Batch).xfs[int(e[1])])
+
+
+func _conceal(e: Array) -> void:
+	(e[0] as Batch).hide(int(e[1]))
+
+
+func _seed_blueprint(asm: Assembly, what: String, index: int, level: int) -> void:
+	_blue.seed = hash("%s|%s|%d|%d" % [asm.building_id, what, index, level])
+
+
+## Partition. w: {"a", "b": plan points, "level", "y0": 0 for a full wall, door-head height for a header}
+func _build_wall(asm: Assembly, w: Dictionary, all: Array) -> void:
 	var level := asm.levels[int(w["level"])]
 	var a: Vector2 = w["a"]
 	var b: Vector2 = w["b"]
@@ -1444,57 +1666,32 @@ func _build_wall(asm: Assembly, w: Dictionary) -> void:
 		return
 	var header := float(w["y0"]) > 0.5
 	var d := (b - a) / length
-	var n := d.orthogonal()
-	var front := _facing(n)
-	var at := func(s: float, y: float, off: float) -> Vector3:
-		var q: Vector2 = a + d * s + n * off
-		return Vector3(q.x, y, q.y)
-
-	# Plates
-	var plate := 0.038
-	_add_box(asm, "wood", at.call(length * 0.5, base + plate * 0.5, 0.0), front, Vector3(length, plate, STUD_D), 0.8)
-	_add_box(asm, "wood", at.call(length * 0.5, top - plate, 0.0), front, Vector3(length, plate * 2.0, STUD_D), 0.7)
-
-	var n_bays := maxi(1, roundi(length / STUD_BAY))
-	var bw := length / float(n_bays)
-	var stud_h := height - plate * 3.0
-	var stud_y := base + plate + stud_h * 0.5
-	# A header under a low ceiling is all plates: no room left for cripple studs
-	for i in range(n_bays + 1 if stud_h > MIN_BOX else 0):
-		_add_stud(asm, at.call(clampf(bw * float(i), 0.019, length - 0.019), stud_y, 0.0), front, stud_h, int(w["level"]))
-
-	var rows: Array[Vector2] = [Vector2(base, top)]
-	if not header and height > PANEL_SPLIT + 0.4:
-		rows = [Vector2(base, base + PANEL_SPLIT), Vector2(base + PANEL_SPLIT, top)]
-	for i in range(n_bays):
-		var bay := Bay.new()
-		var mid := bw * (float(i) + 0.5)
-		if bw > 0.72 and stud_h > 0.1:
-			bay.mid_stud = _add_stud(asm, at.call(mid, stud_y, 0.0), front, stud_h, int(w["level"]))
-			bay.mid_stud.bay = bay
-		for row in range(rows.size()):
-			var y0 := rows[row].x
-			var y1 := rows[row].y
-			for side: float in [1.0, -1.0]:
-				_add_wall_panel(asm, bay, at.call(mid, 0.5 * (y0 + y1), side * (WALL_T - BOARD_T) * 0.5), _facing(n * side),
-					Vector3(bw, y1 - y0, BOARD_T), int(w["level"]), row == 0 and not header)
-			# About half the cavities are insulated
-			if not header and _rng.randf() < 0.5:
-				var spaces: Array = [[mid, bw - 0.05]] if bay.mid_stud == null else [[mid - bw * 0.25, bw * 0.5 - 0.045], [mid + bw * 0.25, bw * 0.5 - 0.045]]
-				for sp: Array in spaces:
-					var e := _add_box(asm, "batt", at.call(float(sp[0]), 0.5 * (y0 + y1), 0.0), front * Basis(Vector3.RIGHT, PI * 0.5),
-						Vector3(float(sp[1]), 0.10, (y1 - y0) * 0.96), 0.8)
-					bay.fill.append([e[0], e[1], row])
-		if rows.size() > 1:
-			for side: float in [1.0, -1.0]:
-				var fb := _facing(n * side)
-				var fx := Transform3D(fb * Basis.from_scale(Vector3(bw, height, BOARD_T)), at.call(mid, base + height * 0.5, side * (WALL_T - BOARD_T) * 0.5))
-				var rb := _batch(asm, "panel_rim")
-				bay.full_rims.append([fb.z, [rb, rb.add(fx, _seed_color(), false), fx]])
-		if not header:
-			bay.wires = _add_box(asm, "romex_yellow", at.call(mid, base + 0.46, 0.012), front, Vector3(bw + 0.004, 1.0, 1.0), 0.8)
+	var front := _facing(-d.orthogonal())                   # X runs from a to b
+	var wall := WallPlan.new()
+	wall.index = asm.plans.size()
+	wall.frame = Transform3D(front, Vector3(a.x, 0.0, a.y))
+	wall.length = length
+	wall.y0 = base
+	wall.y1 = top
+	wall.level = int(w["level"])
+	wall.header = header
+	wall.face_z = {1: (WALL_T - BOARD_T) * 0.5, -1: -(WALL_T - BOARD_T) * 0.5}
+	for q: Dictionary in all:                               # a doorway next to this end: jack and king stud
+		if float(q["y0"]) > 0.5 and int(q["level"]) == wall.level and not header:
+			for e: Vector2 in [q["a"], q["b"]]:
+				wall.doubled[0] = wall.doubled[0] or e.distance_to(a) < 0.06
+				wall.doubled[1] = wall.doubled[1] or e.distance_to(b) < 0.06
+	_build_wall_blueprint(asm, wall)
+	for p: Part in wall.studs + wall.upper:
+		_register(asm, p, Vector3(JOIST_W, p.size.y, STUD_D))
+	for c in range(wall.cols):
+		for r in range(wall.rows.size()):
+			for side: int in [1, -1]:
+				_add_sheet(asm, wall, side, c, r)
 
 	# Painted end caps double as door jambs; headers get a head jamb
+	var at := func(s: float, y: float, off: float) -> Vector3:
+		return wall.frame * Vector3(s, y, off)
 	if header:
 		_add_box(asm, "trim", at.call(length * 0.5, base - 0.009, 0.0), front, Vector3(length, 0.018, WALL_T + 0.03))
 		for side: float in [1.0, -1.0]:
@@ -1506,23 +1703,721 @@ func _build_wall(asm: Assembly, w: Dictionary) -> void:
 			_add_box(asm, "trim", at.call(s, base + height * 0.5, 0.0), front, Vector3(0.014, height - 0.002, WALL_T + 0.012))
 
 
-func _add_stud(asm: Assembly, at: Vector3, b: Basis, h: float, level: int) -> Part:
-	var p := _add_part(asm, Kind.STUD, at, b, Vector3(JOIST_W, h, STUD_D), level)
-	p.main = _add_box(asm, "wood", at, b, p.size, 0.8)
+## Outside walls, and the walls of a compartment that do not stand on one. Each gets a plan per storey.
+func _plan_outside_walls(asm: Assembly) -> void:
+	for w: Array in asm.outline:
+		asm.edges.append({"a": w[0], "b": w[1], "inward": _inward(asm.outline, w), "hull": true})
+	if asm.source == "obb":
+		for w: Array in asm.walls:
+			var mid: Vector2 = ((w[0] as Vector2) + w[1]) * 0.5
+			var d: Vector2 = ((w[1] as Vector2) - (w[0] as Vector2)).normalized()
+			var on_hull := false
+			for e: Array in asm.outline:
+				if absf(d.dot(((e[1] as Vector2) - e[0]).normalized())) > 0.95 and Geometry2D.get_closest_point_to_segment(mid, e[0], e[1]).distance_to(mid) < 0.5:
+					on_hull = true
+			if not on_hull:
+				asm.edges.append({"a": w[0], "b": w[1], "inward": _inward(asm.walls, w), "hull": false})
+	for lv in asm.levels:
+		asm.bands.append(Vector2(float(lv["floor"]), float(lv["ceil"])))
+	if asm.source == "obb":
+		var y := asm.bands[0].y + 0.35
+		var top := float((asm.levels[0]["roof"] as Dictionary)["eave"]) - 0.1
+		while y + 2.2 < top:
+			asm.bands.append(Vector2(y, minf(y + 2.57, top)))
+			y += 2.95
+	for i in range(asm.edges.size()):
+		for band in range(asm.levels.size()):
+			_outside_plan(asm, i, band)
+
+
+## The plan of one outside wall on one storey, or null for a stub of a wall. Storeys above an opened compartment are
+## drawn up when first needed: the seed is the same, so the outcome is too.
+func _outside_plan(asm: Assembly, edge: int, band: int) -> WallPlan:
+	var key := Vector2i(edge, band)
+	if asm.outside.has(key):
+		return asm.outside[key]
+	var e := asm.edges[edge]
+	var out: Vector2 = -(e["inward"] as Vector2)
+	var b := _facing(out)
+	var along := Vector2(b.x.x, b.x.z)
+	var from: Vector2 = e["a"] if ((e["b"] as Vector2) - e["a"]).dot(along) > 0.0 else e["b"]
+	var wall := WallPlan.new()
+	wall.exterior = true
+	wall.hull = e["hull"]
+	wall.index = edge
+	wall.band = band
+	wall.length = (e["a"] as Vector2).distance_to(e["b"])
+	if wall.length < 0.3:
+		asm.outside[key] = null
+		return null
+	wall.frame = Transform3D(b, Vector3(from.x, 0.0, from.y))
+	wall.y0 = asm.bands[band].x
+	wall.y1 = asm.bands[band].y
+	wall.level = mini(band, asm.levels.size() - 1)
+	wall.depth = (SHELL_T + 0.012) if asm.source == "walkin" else (0.22 if wall.hull else 0.20)
+	wall.zc = -wall.depth * 0.5
+	wall.face_z = {1: -0.010, -1: -wall.depth + BOARD_T * 0.5}
+	if wall.hull:
+		for o in asm.openings:
+			var rel := (o["pos"] as Vector2) - from
+			var s := rel.dot(along)
+			if absf(rel.dot(out)) < 0.40 and absf(along.dot(o["dir"])) > 0.9 and s > 0.0 and s < wall.length \
+					and float(o["y1"]) > wall.y0 + 0.05 and float(o["y0"]) < wall.y1 - 0.05:
+				var hw := float(o["width"]) * 0.5
+				var lo := Vector2(maxf(s - hw, 0.0), float(o["y0"]))
+				wall.openings.append(Rect2(lo, Vector2(minf(s + hw, wall.length), float(o["y1"])) - lo))
+		wall.openings.sort_custom(func(p: Rect2, q: Rect2) -> bool: return p.position.x < q.position.x)
+	asm.outside[key] = wall
+	_build_wall_blueprint(asm, wall)
+	return wall
+
+
+## Draws up the whole skeleton of a wall before anything touches it: plates, studs 16 inches on centre, king and jack
+## studs, sill and header around each opening, and what is inside each stud bay. Seeded by building and wall alone, so the
+## same wall always holds the same things in the same places. Nothing here is visible until a sheet comes off.
+func _build_wall_blueprint(asm: Assembly, wall: WallPlan) -> void:
+	_seed_blueprint(asm, "outside" if wall.exterior else "partition", wall.index, wall.band if wall.exterior else wall.level)
+	asm.plans.append(wall)
+	var b := wall.frame.basis
+	var n := wall.length
+	wall.cols = maxi(1, ceili((n - 0.05) / SHEET))
+	var y := wall.y0
+	while wall.y1 - y > SHEET + 0.04 and not wall.header:
+		wall.rows.append(Vector2(y, y + SHEET))
+		y += SHEET
+	wall.rows.append(Vector2(y, wall.y1))
+
+	# Plates, left out where a door or a tall window runs through them
+	var lo := wall.y0 + PLATE_T
+	var hi := wall.y1 - PLATE_T * 2.0
+	_add_plates(asm, wall, wall.y0, PLATE_T)
+	_add_plates(asm, wall, hi, PLATE_T * 2.0)
+	if hi - lo < MIN_BOX:
+		return                                              # a header under a low ceiling is all plates
+
+	# Where the studs stand: [centre, foot, head]
+	var marks: Array = [[0.019, lo, hi]]
+	var k := 1
+	while STUD_OC * float(k) < n - 0.06:
+		marks.append([STUD_OC * float(k), lo, hi])
+		k += 1
+	if n > 0.08:
+		marks.append([n - 0.019, lo, hi])
+	if wall.doubled[0] and n > 0.2:
+		marks.append([0.057, lo, hi])
+	if wall.doubled[1] and n > 0.2:
+		marks.append([n - 0.057, lo, hi])
+	var upper: Array = []
+	for o in wall.openings:
+		var left := o.position.x
+		var right := o.end.x
+		var head_h := minf(0.184, hi - o.end.y)
+		var kept: Array = []
+		for m: Array in marks:
+			var s := float(m[0])
+			if s < left - 0.095 or s > right + 0.095:
+				kept.append(m)
+			elif s > left + 0.03 and s < right - 0.03:      # cripple studs keep the 16-inch layout
+				if o.position.y - PLATE_T - lo > 0.10:
+					kept.append([s, lo, o.position.y - PLATE_T])
+				if hi - (o.end.y + head_h) > MIN_BOX:
+					upper.append([s, o.end.y + head_h, hi])
+		for j: Array in [[left - 0.019, minf(o.end.y, hi)], [right + 0.019, minf(o.end.y, hi)], [left - 0.057, hi], [right + 0.057, hi]]:
+			if float(j[0]) > 0.0 and float(j[0]) < n:
+				kept.append([j[0], lo, j[1]])
+		marks = kept
+		if head_h > 0.03:
+			wall.members.append(_add_member(asm, "header", _fit("header", wall.at(0.5 * (left + right), o.end.y + head_h * 0.5), b,
+				Vector3(right - left + 0.076, head_h, STUD_D))) + [left, right, "header"])
+		if o.position.y - lo > 0.10:
+			wall.members.append(_add_member(asm, "plate", _fit("plate", wall.at(0.5 * (left + right), o.position.y - PLATE_T * 0.5), b,
+				Vector3(right - left, PLATE_T, STUD_D))) + [left, right, "sill"])
+	if wall.header:                                         # partition over a doorway: the header is the wall
+		var h := minf(0.184, hi - lo)
+		wall.members.append(_add_member(asm, "header", _fit("header", wall.at(n * 0.5, lo + h * 0.5), b, Vector3(n, h, STUD_D))) + [0.0, n, "header"])
+		marks = []
+		if hi - lo - h > MIN_BOX:
+			for s in range(1, ceili(n / STUD_OC)):
+				upper.append([STUD_OC * float(s), lo + h, hi])
+	marks.sort_custom(func(p: Array, q: Array) -> bool: return p[0] < q[0])
+	var last := -1.0
+	for m: Array in marks:
+		if float(m[0]) - last > 0.03:
+			last = m[0]
+			wall.studs.append(_plan_stud(asm, wall, m))
+	for m: Array in upper:
+		wall.upper.append(_plan_stud(asm, wall, m))
+	_fill_bays(asm, wall, lo, hi)
+
+
+func _add_plates(asm: Assembly, wall: WallPlan, y: float, t: float) -> void:
+	var from := 0.0
+	for o: Rect2 in wall.openings + [Rect2(wall.length, -1e3, 1.0, 2e3)]:
+		if o.position.y > y + t * 0.5 or o.end.y < y + t * 0.5:
+			continue
+		if o.position.x - from > 0.02:
+			wall.members.append(_add_member(asm, "plate", _fit("plate", wall.at(0.5 * (from + o.position.x), y + t * 0.5), wall.frame.basis,
+				Vector3(o.position.x - from, t, STUD_D))) + [from, o.position.x, "plate"])
+		from = maxf(from, o.end.x)
+
+
+## One stud with both of its fractured ends already decided: a low stump and what stays hanging from the top plate.
+func _plan_stud(asm: Assembly, wall: WallPlan, m: Array) -> Part:
+	var s := float(m[0])
+	var h := float(m[2]) - float(m[1])
+	var b := wall.frame.basis
+	var p := _make_part(asm, Kind.STUD, wall.at(s, float(m[1]) + h * 0.5), b, Vector3(JOIST_W, h, STUD_D), wall.level)
+	p.wall = wall
+	p.s = s
+	p.main = _add_member(asm, "stud", _fit("stud", p.pos, b, p.size))
+	var low := minf(_blue.randf_range(0.10, 0.22), h * 0.4)
+	var high := minf(_blue.randf_range(0.24, 0.40), h * 0.4)
+	for e: Array in [[float(m[1]), low, 0.0], [float(m[2]), high, PI]]:
+		var turn := Basis(Vector3.BACK, float(e[2]) + _blue.randf_range(-0.05, 0.05)) * Basis(Vector3.UP, PI if _blue.randf() < 0.5 else 0.0)
+		p.stubs.append(_add_member(asm, "stub", Transform3D(b * turn * Basis.from_scale(Vector3(1.0, float(e[1]) / (KIT["stub"][1] as Vector3).y, 1.0)),
+			wall.at(s, float(e[0])))))
 	return p
 
 
-func _add_wall_panel(asm: Assembly, bay: Bay, at: Vector3, b: Basis, size: Vector3, level: int, baseboard: bool) -> void:
-	# The collider reaches into the cavity: 20 mm alone is easy to tunnel through
-	var p := _add_part(asm, Kind.WALL, at, b, size, level, Vector3(size.x, size.y, 0.05))
-	(p.body.get_child(0) as CollisionShape3D).position.z = -0.015
-	p.bay = bay
-	bay.panels.append(p)
-	p.main = _add_box(asm, "panel_base" if baseboard else "panel", at, b, size)
-	var turn := Basis(Vector3.BACK, PI) if p.seed_f > 0.5 else Basis.IDENTITY
-	var xf := Transform3D(b * Basis.from_scale(size) * turn, at)
-	var rb := _batch(asm, "panel_rim")
-	p.rim = [rb, rb.add(xf, _seed_color(), false), xf]
+## Decides what every stud bay holds: insulation in about 70 %, a cable and outlet box in every fourth, and a copper riser
+## in the plumbing bays.
+func _fill_bays(asm: Assembly, wall: WallPlan, lo: float, hi: float) -> void:
+	var full: Array[StudBay] = []
+	for i in range(wall.studs.size() - 1):
+		var bay := StudBay.new()
+		bay.s0 = wall.studs[i].s + 0.019
+		bay.s1 = wall.studs[i + 1].s - 0.019
+		bay.y0 = lo
+		bay.y1 = hi
+		var mid := bay.mid()
+		for o in wall.openings:
+			if mid > o.position.x and mid < o.end.x:
+				bay.y1 = o.position.y - PLATE_T
+		if bay.s1 - bay.s0 < 0.10 or bay.y1 - bay.y0 < 0.25:
+			continue
+		wall.bays.append(bay)
+		if bay.y1 == hi and bay.s1 - bay.s0 > 0.25:
+			full.append(bay)
+	var wired := _blue.randi() % maxi(1, mini(4, full.size()))
+	var plumbed := _blue.randi() % maxi(1, full.size())
+	if plumbed % 4 == wired:
+		plumbed += 1
+	var has_riser := wall.index == 0 or _blue.randf() < 0.4
+	for bay in wall.bays:
+		var i := full.find(bay)
+		var h := bay.y1 - bay.y0
+		var w := bay.s1 - bay.s0
+		var b := wall.frame.basis
+		var insulated := _blue.randf() < 0.70
+		if has_riser and i >= 0 and i == plumbed:
+			insulated = false
+			bay.pipe_s = bay.s0 + 0.13
+			var count := maxi(1, roundi(h))
+			var step := h / float(count)
+			for k in range(count):
+				bay.pipe.append(_add_member(asm, "pipe", Transform3D(b * Basis.from_scale(Vector3(1.0, step, 1.0)), wall.at(bay.pipe_s, bay.y0 + step * float(k)))))
+			# After a breach: a bent stump, and the rest of the riser hanging out of the top plate
+			var bend := _blue.randf_range(0.30, 0.55) * (1.0 if _blue.randf() < 0.5 else -1.0)
+			bay.bent.append(bay.pipe[0].slice(0, 2) + [Transform3D(b * Basis(Vector3.BACK, bend) * Basis(Vector3.RIGHT, 0.35) * Basis.from_scale(Vector3(1.0, 0.42, 1.0)),
+				wall.at(bay.pipe_s, bay.y0))])
+			if count > 1:
+				bay.bent.append(bay.pipe[-1].slice(0, 2) + [Transform3D(b * Basis(Vector3.BACK, PI - bend * 0.7) * Basis(Vector3.RIGHT, -0.3) * Basis.from_scale(Vector3(1.0, 0.45, 1.0)),
+					wall.at(bay.pipe_s, bay.y1))])
+		var is_wired := i >= 0 and i % 4 == wired and bay.pipe.is_empty()
+		if insulated:
+			var turned := Basis(Vector3.UP, PI) if not wall.exterior and _blue.randf() < 0.5 else Basis.IDENTITY       # kraft faces the room
+			bay.batt.append(_add_member(asm, "batt", _fit("batt", wall.at(bay.mid(), bay.y0 + h * 0.5), b * turned, Vector3(w, h, 0.085))))
+			if is_wired:                                    # split around the cable: the box stays in front of the wool
+				var behind := (0.022 if wall.exterior else -0.022) * b.z
+				(bay.batt[0][0] as Batch).xfs[int(bay.batt[0][1])] = _fit("batt", wall.at(bay.mid(), bay.y0 + h * 0.5) + behind, b * turned, Vector3(w, h, 0.042))
+			var left := minf(_blue.randf_range(0.28, 0.55), h * 0.5)
+			var hang := b * turned * Basis(Vector3.BACK, _blue.randf_range(-0.16, 0.16)) * Basis(Vector3.RIGHT, _blue.randf_range(-0.22, 0.22))
+			bay.torn.append(_add_member(asm, "batt", _fit("batt", wall.at(bay.mid(), bay.y1 - left * 0.5), hang, Vector3(w * 0.9, left, 0.08))))
+		if is_wired:
+			# Nailed to a stud with the open front towards the room
+			var flip := wall.exterior
+			var s := bay.s1 if flip else bay.s0
+			var foot := wall.y0 + 0.42 - 0.0475
+			bay.wire_s = s + (-0.03 if flip else 0.03)
+			bay.wire.append(_add_member(asm, "wirebox", Transform3D(b * (Basis(Vector3.UP, PI) if flip else Basis.IDENTITY), wall.at(s, foot))))
+			var rest := bay.y1 - foot - 1.0
+			if rest > 0.05:
+				bay.wire.append(_add_member(asm, "cable", Transform3D(b * Basis(Vector3.UP * rest, Vector3.LEFT, Vector3.BACK),
+					wall.at(s + (-0.005 if flip else 0.005), foot + 1.0 + rest * 0.5))))
+
+
+# ------------------------------------------------------------------------------ sheets
+
+func _sheet_cell(wall: WallPlan, c: int, r: int) -> Rect2:
+	var s0 := SHEET * float(c)
+	var s1 := wall.length if c == wall.cols - 1 else SHEET * float(c + 1)
+	return Rect2(s0, wall.rows[r].x, s1 - s0, wall.rows[r].y - wall.rows[r].x)
+
+
+static func _rect_minus(r: Rect2, hole: Rect2) -> Array[Rect2]:
+	var h := r.intersection(hole)
+	if h.size.x < 0.004 or h.size.y < 0.004:
+		return [r]
+	var out: Array[Rect2] = []
+	for q: Rect2 in [Rect2(r.position, Vector2(h.position.x - r.position.x, r.size.y)), Rect2(h.end.x, r.position.y, r.end.x - h.end.x, r.size.y),
+			Rect2(h.position.x, r.position.y, h.size.x, h.position.y - r.position.y), Rect2(h.position.x, h.end.y, h.size.x, r.end.y - h.end.y)]:
+		if q.size.x > 0.02 and q.size.y > 0.02:
+			out.append(q)
+	return out
+
+
+## The parts of a 4 x 4 ft cell that are wall and not window or door.
+func _sheet_rects(wall: WallPlan, c: int, r: int) -> Array[Rect2]:
+	var left: Array[Rect2] = [_sheet_cell(wall, c, r)]
+	for o in wall.openings:
+		var next: Array[Rect2] = []
+		for q in left:
+			next.append_array(_rect_minus(q, o))
+		left = next
+	return left
+
+
+func _add_sheet(asm: Assembly, wall: WallPlan, side: int, c: int, r: int) -> void:
+	var rects := _sheet_rects(wall, c, r)
+	if rects.is_empty():
+		return
+	var box := rects[0]
+	for q in rects:
+		box = box.merge(q)
+	var turn := Basis.IDENTITY if side > 0 else Basis(Vector3.UP, PI)
+	var mid := box.get_center()
+	var p := _make_part(asm, Kind.WALL, wall.frame * Vector3(mid.x, mid.y, float(wall.face_z[side])), wall.frame.basis * turn,
+		Vector3(box.size.x, box.size.y, BOARD_T), wall.level)
+	p.wall = wall
+	p.cell_key = Vector3i(side, c, r)
+	p.rects = rects
+	wall.sheets[p.cell_key] = p
+	_register(asm, p, Vector3.ZERO)
+	_hang_sheet(asm, p)
+
+
+## Draws the rectangles of a sheet and gives each a collider.
+func _hang_sheet(asm: Assembly, p: Part) -> void:
+	var wall := p.wall
+	for e: Array in [p.main] + p.more:
+		if not e.is_empty():
+			(e[0] as Batch).drop(int(e[1]))
+	p.main = []
+	p.more = []
+	for n in p.body.get_children():
+		(n as CollisionShape3D).disabled = true
+		n.queue_free()
+	var inv := Transform3D(p.basis, p.pos).affine_inverse()
+	for q in p.rects:
+		var at := wall.frame * Vector3(q.get_center().x, q.get_center().y, float(wall.face_z[p.cell_key.x]))
+		# The collider reaches into the cavity: 16 mm alone is easy to tunnel through
+		_box_shape(p.body, inv * at + Vector3(0.0, 0.0, -0.015), Vector3(q.size.x, q.size.y, 0.05))
+		var key := "panel"
+		var t := BOARD_T
+		if wall.exterior:
+			key = "lining" if p.cell_key.x < 0 else "deck"  # the siding itself belongs to the rendered shell
+			t = BOARD_T if p.cell_key.x < 0 else 0.012
+		elif p.cell_key.z == 0 and not wall.header and absf(q.size.y - SHEET) < 0.01:
+			key = "panel_base"
+		var bt := _batch(asm, key)
+		var e := [bt, bt.put(Transform3D(p.basis * Basis.from_scale(Vector3(q.size.x, q.size.y, t)), at), _seed_color())]
+		if p.main.is_empty():
+			p.main = e
+		else:
+			p.more.append(e)
+	_show_burn(p)
+
+
+## Outside walls are one solid shell until they are struck. This turns the given cells into sheets over real studs.
+func _open_cells(asm: Assembly, wall: WallPlan, area: Rect2) -> void:
+	var fresh := false
+	for c in range(wall.cols):
+		for r in range(wall.rows.size()):
+			var key := Vector2i(c, r)
+			if wall.built.has(key) or not _sheet_cell(wall, c, r).grow(-0.01).intersects(area):
+				continue
+			wall.built[key] = true
+			fresh = true
+			for q in _sheet_rects(wall, c, r):
+				var hole := AABB(Vector3(q.position.x, q.position.y, -SHELL_T - 0.06), Vector3(q.size.x, q.size.y, SHELL_T + 0.14))
+				_carve_colliders(asm.statics, wall.frame, hole)
+				_carve_boxes(asm, "lining", wall.frame, hole)
+			for side: int in [1, -1]:
+				_add_sheet(asm, wall, side, c, r)
+			var cell := _sheet_cell(wall, c, r).grow(0.03)
+			for p in wall.studs:
+				if p.body == null and not p.opened and p.s > cell.position.x and p.s < cell.end.x:
+					_register(asm, p, Vector3(JOIST_W, p.size.y, STUD_D))
+	if fresh:
+		for key: Vector3i in wall.sheets:
+			var p: Part = wall.sheets[key]
+			p.cell = _scorch_index(asm, p.pos)
+		for p in wall.studs:
+			p.cell = _scorch_index(asm, p.pos)
+
+
+## Cuts the rendered shell. cuts: [side, Rect2], side 1 street face, -1 room face, 0 both. One call, one mesh rebuild.
+func _cut_faces(asm: Assembly, wall: WallPlan, cuts: Array) -> void:
+	if not wall.hull:
+		return
+	var boxes: Array = []
+	var outside := false
+	for c: Array in cuts:
+		var side: int = c[0]
+		var q: Rect2 = c[1]
+		var z0 := wall.zc if side > 0 else -wall.depth - 0.24
+		var z1 := wall.zc if side < 0 else 0.36
+		outside = outside or side >= 0
+		boxes.append(AABB(Vector3(q.position.x, q.position.y, z0), Vector3(q.size.x, q.size.y, z1 - z0)))
+	if outside:
+		for shell_name: String in ["InnerWall", "ChunkWall", "InnerGlass", "AIChunk", "AIHero"]:
+			_cut(asm, shell_name, "all", boxes, wall.frame)
+	elif asm.source == "walkin" and not boxes.is_empty():
+		_cut(asm, "InnerWall", "all", boxes, wall.frame)
+
+
+## Shows the framing behind a stretch of wall.
+func _expose(wall: WallPlan, s0: float, s1: float) -> void:
+	for p: Part in wall.studs + wall.upper:
+		if not p.exposed and p.s > s0 - 0.03 and p.s < s1 + 0.03:
+			p.exposed = true
+			if not p.opened:
+				_reveal(p.main)
+				_show_burn(p)
+	for e: Array in wall.members:
+		if float(e[3]) > s0 and float(e[2]) < s1 and not e[4] in ["", "shown"]:
+			_reveal([e[0], e[1]])
+			e[4] = "shown" if e[4] != "sill" else "sill"
+	for bay in wall.bays:
+		if not bay.shown and bay.mid() > s0 and bay.mid() < s1:
+			bay.shown = true
+			if not bay.ripped:
+				for e: Array in bay.batt + bay.pipe + bay.wire:
+					_reveal(e)
+
+
+## Ragged board around everything that is open on one face, worked out afresh from the open area.
+func _tear_edges(asm: Assembly, wall: WallPlan, side: int) -> void:
+	for e: Array in wall.edges[side]:
+		(e[0] as Batch).drop(int(e[1]))
+	(wall.edges[side] as Array).clear()
+	var holes: Array = wall.open[side]
+	if holes.is_empty():
+		return
+	var xs: Array[float] = []
+	var ys: Array[float] = []
+	for h: Rect2 in holes + wall.openings:
+		for v: Array in [[xs, h.position.x], [xs, h.end.x], [ys, h.position.y], [ys, h.end.y]]:
+			var list: Array[float] = v[0]
+			var at := float(v[1])
+			if not list.any(func(q: float) -> bool: return absf(q - at) < 0.004):
+				list.append(at)
+	xs.sort()
+	ys.sort()
+	var covers := func(list: Array, x: float, y: float) -> bool:
+		for h: Rect2 in list:
+			if x > h.position.x and x < h.end.x and y > h.position.y and y < h.end.y:
+				return true
+		return false
+	# 1 = open, 2 = window or door, 0 = board, 3 = the shell carries on past floor or ceiling, hollow
+	var state := func(x: float, y: float) -> int:
+		if covers.call(wall.openings, x, y):
+			return 2
+		return 1 if covers.call(holes, x, y) else (2 if x < 0.0 or x > wall.length else (0 if y > wall.y0 and y < wall.y1 else (3 if wall.exterior else 2)))
+	for upright: bool in [true, false]:
+		var across: Array[float] = xs if upright else ys
+		var along: Array[float] = ys if upright else xs
+		for line in across:
+			for dir: float in [1.0, -1.0]:                      # which way the open side lies
+				var from := INF
+				var bare := false
+				for i in range(along.size()):
+					var hit := false
+					if i + 1 < along.size():
+						var m := 0.5 * (along[i] + along[i + 1])
+						var inner := Vector2(line + dir * 0.005, m) if upright else Vector2(m, line + dir * 0.005)
+						var outer := Vector2(line - dir * 0.005, m) if upright else Vector2(m, line - dir * 0.005)
+						var beyond: int = state.call(outer.x, outer.y)
+						hit = state.call(inner.x, inner.y) == 1 and (beyond == 0 or beyond == 3)
+						bare = beyond == 3 if hit else bare
+					if hit and from == INF:
+						from = along[i]
+					elif not hit and from != INF:
+						_add_torn_run(asm, wall, side, upright, line, dir, from, along[i], bare)
+						from = INF
+
+
+func _add_torn_run(asm: Assembly, wall: WallPlan, side: int, upright: bool, line: float, dir: float, from: float, to: float, bare: bool) -> void:
+	var into := Vector3(dir, 0.0, 0.0) if upright else Vector3(0.0, dir, 0.0)
+	var face := Vector3(0.0, 0.0, float(side))
+	var b := wall.frame.basis * Basis(into.cross(face), into, face)
+	var spot := func(t: float, back: float, z: float) -> Vector3:
+		return wall.frame * (Vector3(line - dir * back, t, z) if upright else Vector3(t, line - dir * back, z))
+	var n := maxi(1, roundi((to - from) / 0.6))
+	var bt := _batch(asm, "sheet")
+	for i in range(0 if bare else n):
+		var t := lerpf(from, to, (float(i) + 0.5) / float(n))
+		var deep := 0.75 + 0.5 * absf(fposmod(t * 7.31 + line * 3.77, 1.0))
+		(wall.edges[side] as Array).append([bt, bt.put(Transform3D(b * Basis.from_scale(Vector3((to - from) / float(n) / 0.6, deep, 1.0)),
+			spot.call(t, 0.003, float(wall.face_z[side]))), Color(0.0, 0.0, fposmod(t * 3.1, 1.0), 1.0))])
+	if wall.exterior:
+		# Sheathing, siding and plaster make up the rest of the thickness outside the studs
+		var t0 := 0.0 if side > 0 else -wall.depth
+		var t1 := wall.zc + float(side) * STUD_D * 0.5
+		var pb := _batch(asm, "plate")
+		(wall.edges[side] as Array).append([pb, pb.put(_fit("plate", spot.call(0.5 * (from + to), 0.006, 0.5 * (t0 + t1)), b,
+			Vector3(to - from, 0.012, absf(t1 - t0) - 0.004)), Color(0.0, 0.0, 0.4, 0.8))])
+
+
+# ------------------------------------------------------------------------------ breaching
+
+## Called when a stud goes. Two neighbours down with at least 0.85 m between what still stands: a way through.
+func _check_passage(asm: Assembly, wall: WallPlan, p: Part, dir: Vector3) -> void:
+	var i := wall.studs.find(p)
+	if i < 0:
+		return
+	var a := i
+	var b := i
+	while a > 0 and wall.studs[a - 1].opened and not _doorway_after(wall, a - 1):
+		a -= 1
+	while b < wall.studs.size() - 1 and wall.studs[b + 1].opened and not _doorway_after(wall, b):
+		b += 1
+	if b == a:
+		return
+	var s0 := 0.04 if a == 0 else (wall.studs[a].s - 0.019 if _doorway_after(wall, a - 1) else wall.studs[a - 1].s + 0.019)
+	var s1 := wall.length - 0.04 if b == wall.studs.size() - 1 else (wall.studs[b].s + 0.019 if _doorway_after(wall, b) else wall.studs[b + 1].s - 0.019)
+	if s1 - s0 >= MIN_PASSAGE:
+		_open_gap(asm, wall, s0, s1, minf(wall.y0 + 2.08, wall.y1 - 0.12), dir)
+
+
+func _doorway_after(wall: WallPlan, i: int) -> bool:
+	if i < 0 or i + 1 >= wall.studs.size():
+		return false
+	var mid := 0.5 * (wall.studs[i].s + wall.studs[i + 1].s)
+	for o in wall.openings:
+		if mid > o.position.x and mid < o.end.x and o.position.y < wall.y0 + 0.15:
+			return true
+	return false
+
+
+func _gap_at(wall: WallPlan, s: float) -> bool:
+	for g in wall.gaps:
+		if s > g.position.x - 0.05 and s < g.end.x + 0.05:
+			return true
+	return false
+
+
+## Opens a hole right through a wall between two standing studs. Returns its middle in world space.
+func _open_gap(asm: Assembly, wall: WallPlan, s0: float, s1: float, y1: float, dir: Vector3) -> Vector3:
+	var hole := Rect2(s0, wall.y0, s1 - s0, y1 - wall.y0)
+	var mid := asm.global_transform * wall.at(hole.get_center().x, hole.get_center().y)
+	var widened := false
+	for g in wall.gaps:
+		if g.grow(0.02).encloses(hole):
+			return mid
+		widened = widened or g.intersects(hole)
+	wall.gaps.append(hole)
+	if wall.exterior:
+		_open_cells(asm, wall, hole)
+		var deep := AABB(Vector3(hole.position.x, hole.position.y, -SHELL_T - 0.24), Vector3(hole.size.x, hole.size.y, SHELL_T + 0.60))
+		_carve_colliders(asm.statics, wall.frame, deep)
+		_carve_boxes(asm, "trim", wall.frame, deep)
+		var inv := wall.frame.affine_inverse()
+		for p in asm.windows + asm.doors:                       # openings that were in the way
+			if not deep.grow(0.12).has_point(inv * p.pos) or not wall.hull:
+				continue
+			if p.kind == Kind.WINDOW:
+				_shatter(p, Vector3.ZERO, 0.0)
+				_conceal(p.rim)
+			else:
+				_force_door(p, dir)
+				p.hinge.visible = false
+				_disable_body(p)
+		if not widened:
+			_back_gap(asm, wall, hole)
+		asm.breaches.append({"edge": wall.index, "s": hole.get_center().x, "w": hole.size.x, "y0": hole.position.y, "y1": hole.end.y,
+			"frame": Transform3D(wall.frame.basis, wall.at(hole.get_center().x, hole.position.y) - wall.frame.basis.z * wall.zc)})
+	var cuts: Array = [[0, hole]]
+	for key: Vector3i in wall.sheets:
+		for q in _clip_sheet(asm, wall.sheets[key], hole):
+			cuts.append([key.x, q])
+	_cut_faces(asm, wall, cuts)
+	for side: int in [1, -1]:
+		(wall.open[side] as Array).append(hole)
+	_expose(wall, s0, s1)
+	for e: Array in wall.members:
+		if e[4] == "sill" and float(e[2]) < s1 - 0.1 and float(e[3]) > s0 + 0.1:
+			_conceal(e)
+			e[4] = ""
+			for p in wall.studs:                                # cripples no longer have anything to hang from
+				if p.opened and p.s > float(e[2]) and p.s < float(e[3]):
+					_conceal(p.stubs[1])
+	for bay in wall.bays:
+		if bay.mid() > s0 and bay.mid() < s1:
+			_rip_bay(asm, wall, bay)
+	for side: int in [1, -1]:
+		_tear_edges(asm, wall, side)
+	return mid
+
+
+## A building with no interior behind this wall gets a bare room, so the hole does not look into nothing.
+func _back_gap(asm: Assembly, wall: WallPlan, hole: Rect2) -> void:
+	if asm.source != "obb":
+		return
+	var x := hole.get_center().x
+	var frame := Transform3D(wall.frame.basis, wall.frame * Vector3(x, hole.position.y, 0.0))
+	if wall.hull:
+		var q := frame * Vector3(0.0, 0.5, -1.0)
+		if not _inside(asm.walls, Vector2(q.x, q.z)):
+			_add_bare_room(asm, frame, hole.size.x, hole.size.y)
+	else:
+		var q := frame * Vector3(0.0, 0.5, 1.0)
+		if _inside(asm.outline, Vector2(q.x, q.z)):
+			_add_bare_room(asm, Transform3D(frame.basis * Basis(Vector3.UP, PI), frame * Vector3(0.0, 0.0, -wall.depth)), hole.size.x, hole.size.y)
+
+
+## Takes a hole out of a sheet. Returns the slivers that came down with it.
+func _clip_sheet(asm: Assembly, p: Part, hole: Rect2) -> Array[Rect2]:
+	if p.opened:
+		return []
+	var left: Array[Rect2] = []
+	var area := 0.0
+	var cut := false
+	for q in p.rects:
+		var rest := _rect_minus(q, hole)
+		cut = cut or rest.size() != 1 or rest[0] != q
+		left.append_array(rest)
+	if not cut:
+		return []
+	for q in left:
+		area += q.get_area()
+	if area < 0.12:                                             # a sliver would not stay up
+		(p.wall.open[p.cell_key.x] as Array).append_array(p.rects)
+		_open_part(p)
+		return left
+	p.rects = left
+	_hang_sheet(asm, p)
+	return []
+
+
+## Torn open: the insulation is mostly gone, the riser is bent over and the cable is down.
+func _rip_bay(asm: Assembly, wall: WallPlan, bay: StudBay) -> void:
+	if bay.ripped:
+		return
+	bay.ripped = true
+	for e: Array in bay.batt + bay.pipe + bay.wire:
+		_conceal(e)
+	for e: Array in bay.torn + bay.bent:
+		_reveal(e)
+	if not bay.batt.is_empty():
+		_spawn_debris("batt", asm.global_transform * wall.at(bay.mid(), bay.y0 + 0.9), Vector3(_rng.randf_range(-0.5, 0.5), 0.3, _rng.randf_range(-0.5, 0.5)), 0.85)
+	if not bay.pipe.is_empty():
+		_burst_pipe(asm, wall, bay, 0.40, wall.frame.basis.z)
+	if not bay.wire.is_empty():
+		_arc_wire(asm, wall, bay, 0.9)
+
+
+## A blade that lands on a riser or a cable inside an open bay. Returns "pipe", "wire" or "".
+func _strike_services(asm: Assembly, wall: WallPlan, s: float, y: float, out: Vector3) -> String:
+	for bay in wall.bays:
+		if s < bay.s0 - 0.02 or s > bay.s1 + 0.02 or y > bay.y1 or not bay.shown or bay.ripped:
+			continue
+		if not bay.pipe.is_empty() and absf(s - bay.pipe_s) < 0.10:
+			_burst_pipe(asm, wall, bay, y - wall.y0, out)
+			return "pipe"
+		if not bay.wire.is_empty() and absf(s - bay.wire_s) < 0.10 and y > wall.y0 + 0.30:
+			return "wire" if _arc_wire(asm, wall, bay, y - wall.y0) else ""
+	return ""
+
+
+func _burst_pipe(asm: Assembly, wall: WallPlan, bay: StudBay, up: float, out: Vector3) -> void:
+	if bay.leaked:
+		return
+	bay.leaked = true
+	var at := asm.global_transform * (wall.at(bay.pipe_s, wall.y0 + up) + out * 0.03)
+	var e := _mists[_mist_i]
+	_mist_i = (_mist_i + 1) % _mists.size()
+	_leaks = _leaks.filter(func(l: Dictionary) -> bool: return l["emitter"] != e)
+	(e.process_material as ParticleProcessMaterial).direction = (asm.global_transform.basis * out + Vector3.UP * 0.25).normalized()
+	e.global_position = at
+	e.restart()
+	e.emitting = true
+	_leaks.append({"emitter": e, "until": _clock + LEAK_TIME, "asm": asm})
+	_play("hiss", at, 0.0, _rng.randf_range(0.95, 1.05))
+
+
+## False when this circuit is already dead.
+func _arc_wire(asm: Assembly, wall: WallPlan, bay: StudBay, up: float) -> bool:
+	if bay.arced or not asm.energized:
+		return false
+	bay.arced = true                                            # the breaker trips
+	var at := asm.global_transform * wall.at(bay.wire_s, wall.y0 + up)
+	_arcs.global_position = at
+	_arcs.restart()
+	_flash.global_position = at
+	_flash_until = _clock + 0.38
+	_play("arc", at, 2.0, _rng.randf_range(0.95, 1.1))
+	return true
+
+
+## Utilities cut or restored: a dead building throws no sparks when a cable is hit.
+func set_building_energized(building_id: String, on: bool) -> void:
+	for a in assemblies:
+		if a.building_id == building_id:
+			a.energized = on
+
+
+## The swing traced into walls that have already lost a sheet on this side. Finds the stud it lands on, or the back of the
+## far sheet. `limit` is how far along the swing something solid was met.
+func _cavity_target(start: Vector3, dir: Vector3, reach: float, limit: float, tool_id: String) -> Dictionary:
+	var best: Dictionary = {}
+	var best_t := minf(reach, limit + 0.12)
+	for asm in assemblies:
+		var inv := asm.global_transform.affine_inverse()
+		for wall in asm.plans:
+			if (wall.open[1] as Array).is_empty() and (wall.open[-1] as Array).is_empty():
+				continue
+			var to_wall := wall.frame.affine_inverse() * inv
+			var o := to_wall * start
+			var d := to_wall.basis * dir
+			if absf(d.z) < 0.08:
+				continue
+			var side := 1 if d.z < 0.0 else -1
+			var t := (wall.zc + float(side) * STUD_D * 0.5 - o.z) / d.z
+			if t < -0.05 or t > best_t:
+				continue
+			var q := o + d * t
+			if not (wall.open[side] as Array).any(func(h: Rect2) -> bool: return h.has_point(Vector2(q.x, q.y))):
+				continue
+			var hit: Part = null
+			if tool_id != "pike_pole":                          # a pike pole passes between studs
+				var near := 0.25 if _gap_at(wall, q.x) else 0.47
+				for p in wall.studs:
+					if p.opened or not p.exposed or absf(p.pos.y - q.y) > p.size.y * 0.5 + 0.25:
+						continue
+					var ds := absf(p.s - q.x)
+					if ds > 0.06 and not _sheet_open(wall, side, p.s, q.y):
+						ds += 0.22                              # half of it is still behind the next sheet
+					if ds < near:
+						near = ds
+						hit = p
+			if hit == null:
+				for key: Vector3i in wall.sheets:
+					var p: Part = wall.sheets[key]
+					if key.x == -side and not p.opened and p.rects.any(func(h: Rect2) -> bool: return h.has_point(Vector2(q.x, q.y))):
+						hit = p
+			if hit != null:
+				best_t = t
+				best = {"part": hit, "at": start + dir * t, "wall": wall, "s": q.x, "y": q.y, "side": side}
+	return best
+
+
+## Is the whole width of this stud uncovered on one side?
+func _sheet_open(wall: WallPlan, side: int, s: float, y: float) -> bool:
+	for x: float in [s - 0.03, s + 0.03]:
+		if not (wall.open[side] as Array).any(func(h: Rect2) -> bool: return h.has_point(Vector2(x, clampf(y, h.position.y, h.end.y - 0.001)))):
+			return false
+	return true
 
 
 # ------------------------------------------------------------------------------ shell, doors, windows
@@ -1704,10 +2599,13 @@ func _finish(asm: Assembly) -> void:
 	var box := AABB(Vector3(-asm.half.x - 3.0, -2.0, -asm.half.y - 3.0), Vector3(asm.half.x * 2.0 + 6.0, top + 4.0, asm.half.y * 2.0 + 6.0))
 	var setup_for: Dictionary = {
 		"tile": ["tile", "board"], "tile_rim": ["tile_rim", "board_2s"], "panel": ["panel", "board"], "panel_base": ["panel_base", "board"],
-		"panel_rim": ["panel_rim", "board_2s"], "wood": ["box", "wood"], "deck": ["box", "deck"], "batt": ["batt", "batt"],
-		"romex_yellow": ["romex", "romex_yellow"], "romex_white": ["romex", "romex_white"], "trim": ["box", "trim"],
+		"deck": ["box", "deck"], "cable": ["romex", "romex_yellow"], "trim": ["box", "trim"],
 		"lining": ["box", "lining"], "glass": ["box", "glass"], "glass_rim": ["glass_rim", "glass"], "concrete": ["box", "concrete"], "floor": ["box", "floor"],
 	}
+	for key: String in KIT:
+		setup_for[key] = [key, "frame"]
+	for key: String in KIT.keys() + ["cable", "lining", "deck", "trim"]:
+		_batch(asm, key)                     # breaking in adds to these later
 	asm.scorch_size = Vector2i((asm.half * 2.0 / CHAR_CELL).ceil())
 	asm.scorch.resize(asm.scorch_size.x * asm.scorch_size.y * asm.levels.size())
 	asm.attic_scorch.resize(asm.scorch_size.x * asm.scorch_size.y)
@@ -1723,7 +2621,7 @@ func _finish(asm: Assembly) -> void:
 	_upload_scorch(asm)
 	var storey := 100.0 if asm.levels.size() < 2 else float(asm.levels[1]["base"]) - float(asm.levels[0]["base"])
 	var own: Dictionary = {}
-	for key: String in ["board", "board_2s", "trim", "lining", "wood", "deck"]:
+	for key: String in ["board", "board_2s", "trim", "lining", "deck", "frame"]:
 		var m := (_mats[key] as ShaderMaterial).duplicate() as ShaderMaterial
 		m.set_shader_parameter("state_map", asm.scorch_tex)
 		m.set_shader_parameter("to_assembly", Projection(asm.global_transform.affine_inverse()))
@@ -1759,8 +2657,32 @@ func _rebuild_streamed_cell(asm: Assembly) -> void:
 	if streamer._loaded_cells.has(key):
 		var old: Node = streamer._loaded_cells[key]
 		if is_instance_valid(old):
+			_silence_colliders(old)
 			old.queue_free()
 		streamer._loaded_cells[key] = streamer._build_cell(key)   # same frame, so nobody falls through
+
+
+## The assembly is moved onto its building after these bodies were made, and Godot passes such moves on to the physics
+## server at the end of the frame. Passing them on now makes the new shell solid where it stands within this frame.
+func _arm_colliders(asm: Assembly) -> void:
+	if asm.is_inside_tree():
+		asm.statics.force_update_transform()
+		asm.floors.force_update_transform()
+
+
+## queue_free() only acts at the end of the frame. Until then the old walls would still stop rays and tools, so they leave
+## the physics space right now, all shapes at once.
+func _silence_colliders(root: Node) -> void:
+	var bodies := root.find_children("*", "CollisionObject3D", true, false)
+	if root is CollisionObject3D:
+		bodies.append(root)
+	for n: CollisionObject3D in bodies:
+		n.collision_layer = 0
+		n.collision_mask = 0
+		if n is PhysicsBody3D:
+			PhysicsServer3D.body_set_space(n.get_rid(), RID())
+		elif n is Area3D:
+			PhysicsServer3D.area_set_space(n.get_rid(), RID())
 
 
 # ------------------------------------------------------------------------------ editing the rendered shell
@@ -1894,20 +2816,28 @@ func _rebuild_mesh(e: Dictionary) -> void:
 	var all: Array = []
 	for k: String in e["cuts"]:
 		all.append_array(e["cuts"][k])
-	mi.mesh = e["original"] if all.is_empty() else _clip_mesh(e["original"], all)
+	mi.mesh = e["original"] if all.is_empty() else _clip_mesh(e, all)
 	e["result"] = mi.mesh
 
 
-func _clip_mesh(src: Mesh, cuts: Array) -> ArrayMesh:
+## These meshes span whole districts. The first cut sorts out the triangles of the neighbourhood, later ones only look there.
+func _clip_mesh(e: Dictionary, cuts: Array) -> ArrayMesh:
+	var src: Mesh = e["original"]
 	var out := ArrayMesh.new()
 	var reach: AABB = cuts[0]["near"]
 	for c: Dictionary in cuts:
 		reach = reach.merge(c["near"])
+	if not e.has("area") or not (e["area"] as AABB).encloses(reach):
+		e["area"] = reach.grow(14.0)
+		e["split"] = []
+		for s in range(src.get_surface_count()):
+			var arr := src.surface_get_arrays(s)
+			(e["split"] as Array).append([arr] + _split_triangles(arr, e["area"]))
 	for s in range(src.get_surface_count()):
-		var arr := src.surface_get_arrays(s)
+		var arr: Array = (e["split"][s][0] as Array).duplicate()      # the packed arrays inside copy themselves when changed
 		var v: PackedVector3Array = arr[Mesh.ARRAY_VERTEX]
-		var idx: PackedInt32Array = arr[Mesh.ARRAY_INDEX]
-		var keep := PackedInt32Array()
+		var idx: PackedInt32Array = e["split"][s][2]
+		var keep: PackedInt32Array = (e["split"][s][1] as PackedInt32Array).duplicate()
 		var pieces: Array = []
 		for i in range(0, idx.size(), 3):
 			var a := v[idx[i]]
@@ -1948,6 +2878,30 @@ func _clip_mesh(src: Mesh, cuts: Array) -> ArrayMesh:
 		out.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arr)
 		out.surface_set_material(s, src.surface_get_material(s))
 	return out
+
+
+## Index lists [out of reach, in reach] of `area`.
+func _split_triangles(arr: Array, area: AABB) -> Array:
+	var v: PackedVector3Array = arr[Mesh.ARRAY_VERTEX]
+	var idx: PackedInt32Array = arr[Mesh.ARRAY_INDEX]
+	var far := PackedInt32Array()
+	var near := PackedInt32Array()
+	var lo := area.position
+	var hi := area.end
+	for i in range(0, idx.size(), 3):
+		var a := v[idx[i]]
+		var b := v[idx[i + 1]]
+		var c := v[idx[i + 2]]
+		if (a.x < lo.x and b.x < lo.x and c.x < lo.x) or (a.x > hi.x and b.x > hi.x and c.x > hi.x) \
+				or (a.z < lo.z and b.z < lo.z and c.z < lo.z) or (a.z > hi.z and b.z > hi.z and c.z > hi.z):
+			far.append(idx[i])
+			far.append(idx[i + 1])
+			far.append(idx[i + 2])
+		else:
+			near.append(idx[i])
+			near.append(idx[i + 1])
+			near.append(idx[i + 2])
+	return [far, near]
 
 
 ## Parts of a convex polygon outside an axis-aligned box. Corners are [position, source vertex weights].
@@ -2024,6 +2978,9 @@ func apply_tool_hit(hit_pos: Vector3, hit_dir: Vector3, tool_id: String, reach_m
 	if assemblies.is_empty():
 		return miss
 	var found := _find_target(hit_pos, dir, tool_id, reach, fresh)
+	var struck := ""                         # a pipe or cable in the way of the blade
+	if found.has("wall") and not tool_id in ["pike_pole"]:
+		struck = _strike_services(found["part"].asm, found["wall"], found["s"], found["y"], (found["wall"] as WallPlan).frame.basis.z * float(found["side"]))
 	if found.is_empty():
 		return miss
 	if found.has("shell"):
@@ -2041,15 +2998,16 @@ func apply_tool_hit(hit_pos: Vector3, hit_dir: Vector3, tool_id: String, reach_m
 		if next != null:
 			_open_ceiling(next, -dir)
 			opened += 1
-	elif p.kind == Kind.WALL and p.opened:
-		for q in p.bay.panels:
-			if not q.opened and q.basis.z.dot(p.basis.z) > 0.9:
+	elif p.kind == Kind.WALL and p.opened and p.wall != null:
+		for q: Part in p.wall.sheets.values():
+			if not q.opened and q.cell_key.x == p.cell_key.x and q.cell_key.y == p.cell_key.y:
 				_set_integrity(q, q.integrity - 0.30)       # the sheet above or below cracks too
 	return {
 		"hit": true, "opened": p.opened, "panels_opened": opened, "kind": KIND_NAMES[p.kind], "tool": tool_id,
 		"damage": damage, "integrity": p.integrity, "char_level": p.char_level, "position": at,
 		"part_id": p.id, "building_id": p.asm.building_id,
-		"passable": p.kind == Kind.WALL and p.bay != null and p.bay.is_clear(),
+		"passable": p.wall != null and _gap_at(p.wall, (p.wall.frame.affine_inverse() * (p.asm.global_transform.affine_inverse() * at)).x),
+		"exterior": p.wall != null and p.wall.hull, "struck": struck,
 	}
 
 
@@ -2061,6 +3019,7 @@ func _find_target(from: Vector3, dir: Vector3, tool_id: String, reach: float, fr
 	var hit: Dictionary = {}
 	var shell: Assembly = null               # the swing ended on this building's outside wall
 	var from_outside := false
+	var limit := INF                         # how far the swing gets before it meets something solid
 	if not fresh.is_empty():
 		if fresh.has("at"):
 			hit = {"position": fresh["at"], "normal": -dir}
@@ -2073,10 +3032,16 @@ func _find_target(from: Vector3, dir: Vector3, tool_id: String, reach: float, fr
 		q.hit_from_inside = true
 		hit = get_world_3d().direct_space_state.intersect_ray(q)
 		if not hit.is_empty():
+			limit = start.distance_to(hit["position"])
+		if not (tool_id in HOOK_TOOLS and dir.y > 0.6):
+			var inside := _cavity_target(start, dir, reach + 0.15, limit, tool_id)
+			if not inside.is_empty():
+				return inside
+		if not hit.is_empty():
 			var body := hit["collider"] as Node
 			if body.has_meta("destructible_part"):
 				var p: Part = body.get_meta("destructible_part")
-				if not p.opened and not (tool_id in HOOK_TOOLS and p.kind == Kind.STUD):
+				if not p.opened and not (tool_id == "pike_pole" and p.kind == Kind.STUD):
 					return {"part": p, "at": hit["position"]}
 			elif body.get_parent() is Assembly and body == (body.get_parent() as Assembly).statics:
 				shell = body.get_parent()
@@ -2091,13 +3056,15 @@ func _find_target(from: Vector3, dir: Vector3, tool_id: String, reach: float, fr
 			return tile
 
 	# Glancing blow: nearest intact piece around the end of the swing, then around the start
-	for probe: Vector3 in [stop, from]:
+	for probe: Vector3 in ([stop, from] if shell == null else [stop]):
 		var best: Part = null
 		var best_d := 0.55
+		if shell != null:                                       # it landed on solid wall: the window beside it is not hit
+			best_d = 0.30 if not fresh.is_empty() else 0.12
 		for a in assemblies:
 			var lp := a.global_transform.affine_inverse() * probe
 			for p in _parts_near(a, lp, 1.6):
-				if p.opened or (p.kind == Kind.STUD and tool_id in HOOK_TOOLS):
+				if p.opened or (p.kind == Kind.STUD and (tool_id == "pike_pole" or not p.exposed)):
 					continue
 				if from_outside and a == shell and p.kind != Kind.DOOR and p.kind != Kind.WINDOW:
 					continue                                    # a partition on the far side of this wall
@@ -2150,154 +3117,113 @@ func _activate_struck(from: Vector3, dir: Vector3, reach: float) -> Dictionary:
 # ============================================================================== outside walls
 
 func _hit_shell(asm: Assembly, at: Vector3, dir: Vector3, tool_id: String) -> Dictionary:
-	var lp := asm.global_transform.affine_inverse() * at
-	var spot := _wall_spot(asm, Vector2(lp.x, lp.z), Vector2.ZERO, 0.0)
+	var inv := asm.global_transform.affine_inverse()
+	var lp := inv * at
+	var ld := inv.basis * dir
+	var spot := _wall_spot(asm, Vector2(lp.x, lp.z), Vector2(ld.x, ld.z), 0.0, false)
+	var wall: WallPlan = null
+	if not spot.is_empty():
+		wall = _outside_plan(asm, int(spot["edge"]), _band_at(asm, lp.y))
+	if wall == null:
+		return {"hit": false, "opened": false, "kind": "", "tool": tool_id}
+	var q := wall.frame.affine_inverse() * lp
+	var side := 1 if (wall.frame.basis.inverse() * ld).z < 0.0 else -1
+	var cell := _nearest_cell(wall, side, q.x, clampf(q.y, wall.y0 + 0.02, wall.y1 - 0.02))
+	if cell.x < 0:
+		return {"hit": false, "opened": false, "kind": "", "tool": tool_id}
 	var range_v: Vector2 = (TOOLS.get(tool_id, OTHER_TOOL) as Array)[Kind.WALL]
 	var damage := _rng.randf_range(range_v.x, range_v.y) * SHELL_TOUGHNESS
-	var lv := _level_at(asm, lp.y)
-	var cell := Vector3i(int(spot["edge"]), floori(float(spot["s"]) / SHELL_CELL), lv)
-	var left := maxf(0.0, float(asm.shell_hp.get(cell, 1.0)) - damage)
-	asm.shell_hp[cell] = left
+	var key := Vector4i(asm.plans.find(wall), side, cell.x, cell.y)
+	var left := maxf(0.0, float(asm.shell_hp.get(key, 1.0)) - damage)
+	asm.shell_hp[key] = left
 	_make_current(asm)
 	var opened := left <= OPEN_AT
+	var part_id := 0
 	if opened:
-		var level := asm.levels[lv]
-		var y0 := float(level["floor"])
-		var y1 := minf(y0 + 2.05, float(level["ceil"]) - 0.12)
-		if lp.y > y1 + 0.4:                                     # from a ladder, above the top ceiling
-			y0 = lp.y - 0.7
-			y1 = lp.y + 0.7
-		_breach_shell(asm, spot, 1.05, y0, y1, false)
-		for i in range(5):
-			_spawn_debris("masonry" if i < 2 else ("timber" if i == 2 else "drywall"), at - dir * 0.2 + Vector3(0.0, _rng.randf_range(-0.5, 0.4), 0.0),
-				-dir * _rng.randf_range(0.6, 2.0) + Vector3(_rng.randf_range(-0.5, 0.5), 0.4, _rng.randf_range(-0.5, 0.5)), 0.7)
-		_splinters(at, -dir, 4)
-		_puff(at, Vector3(0.45, 0.8, 0.45), Color(0.80, 0.74, 0.68, 0.55), 36, 1.1)
-		_play("crunch", at, 2.0, 0.85)
-		wall_breached.emit(at, asm.building_id)
+		_open_cells(asm, wall, _sheet_cell(wall, cell.x, cell.y).grow(-0.05))
+		var p: Part = wall.sheets[Vector3i(side, cell.x, cell.y)]
+		part_id = p.id
+		if side > 0:
+			for i in range(3):
+				_spawn_debris("masonry" if i < 2 else "timber", at - dir * 0.2 + Vector3(0.0, _rng.randf_range(-0.5, 0.4), 0.0),
+					-dir * _rng.randf_range(0.6, 2.0) + Vector3(_rng.randf_range(-0.5, 0.5), 0.4, _rng.randf_range(-0.5, 0.5)), 0.6)
+			_splinters(at, -dir, 2)
+		_open_wall(p, dir, true)
 	else:
 		_splinters(at, -dir, 2)
 		_spawn_debris("masonry", at - dir * 0.12, -dir * 1.4, 0.35)
 		_puff(at, Vector3(0.12, 0.12, 0.12), Color(0.78, 0.72, 0.66, 0.5), 12, 0.6)
-	_play("chop", at, 0.0, 0.82)
+		_play("chop", at, 0.0, 0.82)
 	return {
 		"hit": true, "opened": opened, "panels_opened": 1 if opened else 0, "kind": "wall", "tool": tool_id, "exterior": true,
-		"damage": damage, "integrity": left, "char_level": 0.0, "position": at, "part_id": 0,
-		"building_id": asm.building_id, "passable": opened,
+		"damage": damage, "integrity": left, "char_level": 0.0, "position": at, "part_id": part_id,
+		"building_id": asm.building_id, "passable": _gap_at(wall, q.x), "struck": "",
 	}
 
 
-## Point on the outside wall nearest to `p`: {"edge", "s", "length", "a", "d", "inward"}. With `heading` given,
-## walls facing the blow win over nearer ones it would only graze, and short jogs lose out to walls that fit `want_w`.
-func _wall_spot(asm: Assembly, p: Vector2, heading: Vector2, want_w: float) -> Dictionary:
-	var best: Dictionary = {}
-	var best_score := INF
-	for i in range(asm.outline.size()):
-		var a: Vector2 = asm.outline[i][0]
-		var b: Vector2 = asm.outline[i][1]
-		var length := a.distance_to(b)
-		if length < 0.3:
-			continue
-		var inward := _inward(asm.outline, asm.outline[i])
-		var q := Geometry2D.get_closest_point_to_segment(p, a, b)
-		var score := q.distance_to(p)
-		if heading != Vector2.ZERO:
-			score += 2.5 * clampf(0.35 - heading.dot(inward), 0.0, 1.0)
-			score += maxf(0.0, want_w - length)
-		if score < best_score:
-			best_score = score
-			best = {"edge": i, "s": a.distance_to(q), "length": length, "a": a, "d": (b - a) / length, "inward": inward}
+func _band_at(asm: Assembly, y: float) -> int:
+	var best := 0
+	for i in range(asm.bands.size()):
+		if y > asm.bands[i].x - 0.15:
+			best = i
 	return best
 
 
-## Cuts a real hole through the outside wall: rendered shell, photo facade, colliders, lining and trim.
-## Returns the middle of the hole in world space.
-func _breach_shell(asm: Assembly, spot: Dictionary, width: float, y0: float, y1: float, wrecked: bool) -> Vector3:
-	var length: float = spot["length"]
-	var w := minf(width, length)
-	var s := clampf(float(spot["s"]), w * 0.5, length - w * 0.5)
-	var inward: Vector2 = spot["inward"]
-	var q: Vector2 = (spot["a"] as Vector2) + (spot["d"] as Vector2) * s
-	var frame := Transform3D(_facing(-inward), Vector3(q.x, y0, q.y))      # X along the wall, Y up, Z outward
-	var h := y1 - y0
-	var mid := asm.global_transform * (frame * Vector3(0.0, h * 0.5, 0.0))
-	for b in asm.breaches:
-		if int(b["edge"]) == int(spot["edge"]) and absf(float(b["s"]) - s) + w * 0.5 <= float(b["w"]) * 0.5 + 0.25 \
-				and float(b["y0"]) < y1 and float(b["y1"]) > y0:
-			return mid                                          # already open here
-	asm.breaches.append({"edge": spot["edge"], "s": s, "w": w, "y0": y0, "y1": y1, "frame": frame})
+## The cell with solid wall nearest to a spot, (-1, -1) if there is none.
+func _nearest_cell(wall: WallPlan, side: int, s: float, y: float) -> Vector2i:
+	var best := Vector2i(-1, -1)
+	var best_d := INF
+	for c in range(wall.cols):
+		for r in range(wall.rows.size()):
+			var p: Part = wall.sheets.get(Vector3i(side, c, r))
+			if p != null and p.opened:
+				continue
+			for q in _sheet_rects(wall, c, r):
+				var d := Vector2(s, y).distance_to(Vector2(clampf(s, q.position.x, q.end.x), clampf(y, q.position.y, q.end.y)))
+				if d < best_d and d < 1.5:
+					best_d = d
+					best = Vector2i(c, r)
+	return best
 
-	var hole := AABB(Vector3(-w * 0.5, 0.0, -SHELL_T - 0.24), Vector3(w, h, SHELL_T + 0.24 + 0.36))
-	for shell_name: String in ["InnerWall", "ChunkWall", "InnerGlass", "AIChunk", "AIHero"]:
-		_cut(asm, shell_name, "all", [hole], frame)
-	_carve_colliders(asm.statics, frame, hole)
-	var tag := "~%d" % asm.breaches.size()
-	_carve_boxes(asm, "lining", frame, hole, tag)
-	_carve_boxes(asm, "trim", frame, hole, tag)
 
-	# Openings that were in the way
-	var inv := frame.affine_inverse()
-	for p in asm.windows + asm.doors:
-		if not hole.grow(0.12).has_point(inv * p.pos):
+## Wall nearest to `p`: {"edge", "length"}. Walls facing the blow win over nearer ones it would only graze. For a vehicle
+## (`hull_only`) short jogs lose out to walls that fit `want_w`.
+func _wall_spot(asm: Assembly, p: Vector2, heading: Vector2, want_w: float, hull_only: bool = true) -> Dictionary:
+	var best: Dictionary = {}
+	var best_score := INF
+	for i in range(asm.edges.size()):
+		var e := asm.edges[i]
+		var a: Vector2 = e["a"]
+		var b: Vector2 = e["b"]
+		var length := a.distance_to(b)
+		if length < 0.3 or (hull_only and not e["hull"]):
 			continue
-		if p.kind == Kind.WINDOW:
-			_shatter(p, Vector3.ZERO, 0.0)
-			(p.rim[0] as Batch).hide(int(p.rim[1]))
+		var inward: Vector2 = e["inward"]
+		var score := Geometry2D.get_closest_point_to_segment(p, a, b).distance_to(p)
+		if hull_only:
+			score += 2.5 * clampf(0.35 - heading.dot(inward), 0.0, 1.0)
+			score += maxf(0.0, want_w - length)
 		else:
-			_force_door(p, asm.global_transform.basis * -frame.basis.z)
-			p.hinge.visible = false
-			_disable_body(p)
-
-	# A building with no interior behind this wall gets a bare room, so the hole does not look into nothing
-	var behind := frame * Vector3(0.0, 0.5, -1.0)
-	if asm.source == "obb" and not _inside(asm.walls, Vector2(behind.x, behind.z)):
-		_add_bare_room(asm, frame, w, h, tag)
-
-	# Torn edges on both faces, and the framing that shows in the thickness of the wall
-	var rim := Batch.new()
-	for z: float in [0.012, -SHELL_T - 0.012]:
-		rim.add(frame * Transform3D(Basis.from_scale(Vector3(w + 0.05, h + 0.05, 0.03)) * (Basis(Vector3.BACK, PI) if z < 0.0 else Basis.IDENTITY),
-			Vector3(0.0, h * 0.5, z)), _seed_color())
-	asm.batches["rim" + tag] = rim
-	rim.build("MM_BreachRim_%d" % asm.breaches.size(), _meshes["panel_rim"], asm.mats["board_2s"], asm, asm.bounds, false)
-	var wood := Batch.new()
-	var stud := func(at: Vector3, size: Vector3, lean: float) -> void:
-		wood.add(frame * Transform3D(Basis(Vector3.BACK, lean) * Basis.from_scale(size), at), _seed_color(0.85))
-	for side: float in [-1.0, 1.0]:
-		stud.call(Vector3(side * (w * 0.5 + 0.005), h * 0.5, -SHELL_T * 0.5), Vector3(JOIST_W, h, SHELL_T - 0.03), 0.0)
-	stud.call(Vector3(0.0, h + 0.005, -SHELL_T * 0.5), Vector3(w, JOIST_W, SHELL_T - 0.03), 0.0)
-	if wrecked:
-		# Snapped studs still nailed to the plates
-		var n := int(w / 0.41)
-		for i in range(1, n):
-			var x := -w * 0.5 + w * float(i) / float(n)
-			var up := _rng.randf_range(0.08, 0.34)
-			var down := _rng.randf_range(0.15, 0.55)
-			stud.call(Vector3(x, up * 0.5, -SHELL_T * 0.5), Vector3(JOIST_W, up, STUD_D), _rng.randf_range(-0.25, 0.25))
-			stud.call(Vector3(x, h - down * 0.5, -SHELL_T * 0.5), Vector3(JOIST_W, down, STUD_D), _rng.randf_range(-0.2, 0.2))
-	asm.batches["wood" + tag] = wood
-	wood.build("MM_BreachWood_%d" % asm.breaches.size(), _meshes["box"], asm.mats["wood"], asm, asm.bounds, false)
-	return mid
+			score += 0.6 * clampf(0.35 - absf(heading.dot(inward)), 0.0, 1.0)      # from either side
+		if score < best_score:
+			best_score = score
+			best = {"edge": i, "length": length}
+	return best
 
 
-func _add_bare_room(asm: Assembly, frame: Transform3D, w: float, h: float, tag: String) -> void:
+func _add_bare_room(asm: Assembly, frame: Transform3D, w: float, h: float) -> void:
 	var rw := w + 1.4
 	var depth := 3.4
 	var top := h + 0.25
 	var z := -SHELL_T - depth * 0.5
-	var walls := Batch.new()
+	var walls := _batch(asm, "lining")
 	for b: Array in [[Vector3(0.0, top * 0.5, -SHELL_T - depth), Vector3(rw, top, 0.06)], [Vector3(-rw * 0.5, top * 0.5, z), Vector3(0.06, top, depth)],
 			[Vector3(rw * 0.5, top * 0.5, z), Vector3(0.06, top, depth)], [Vector3(0.0, top, z), Vector3(rw, 0.06, depth)]]:
 		var at: Vector3 = frame * (b[0] as Vector3)
-		walls.add(Transform3D(frame.basis * Basis.from_scale(b[1]), at), _seed_color(0.55))
+		walls.put(Transform3D(frame.basis * Basis.from_scale(b[1]), at), _seed_color(0.55))
 		_box_shape(asm.statics, at, b[1], frame.basis)
-	asm.batches["lining_room" + tag] = walls
-	walls.build("MM_BreachRoom_%d" % asm.breaches.size(), _meshes["box"], asm.mats["lining"], asm, asm.bounds, true)
 	var floor_at := frame * Vector3(0.0, -0.03, z)
-	var deck := Batch.new()
-	deck.add(Transform3D(frame.basis * Basis.from_scale(Vector3(rw, 0.06, depth)), floor_at), _seed_color(0.7))
-	asm.batches["deck" + tag] = deck
-	deck.build("MM_BreachFloor_%d" % asm.breaches.size(), _meshes["box"], asm.mats["deck"], asm, asm.bounds, true)
+	_batch(asm, "deck").put(Transform3D(frame.basis * Basis.from_scale(Vector3(rw, 0.06, depth)), floor_at), _seed_color(0.7))
 	_box_shape(asm.floors, floor_at - Vector3(0.0, 0.06, 0.0), Vector3(rw, 0.18, depth), frame.basis)
 
 
@@ -2339,36 +3265,29 @@ func _carve_colliders(body: StaticBody3D, frame: Transform3D, hole: AABB) -> voi
 		cs.queue_free()
 
 
-## Same for the rendered boxes of one batch. The leftovers go into a new batch: a built one cannot grow.
-func _carve_boxes(asm: Assembly, kind: String, frame: Transform3D, hole: AABB, tag: String) -> void:
-	var rest := Batch.new()
-	for key: String in asm.batches.keys():
-		if not key.begins_with(kind):
+## Same for the rendered boxes of one batch.
+func _carve_boxes(asm: Assembly, key: String, frame: Transform3D, hole: AABB) -> void:
+	var bt := _batch(asm, key)
+	for i in range(bt.xfs.size()):
+		if bt.slot[i] < 0:
 			continue
-		var bt: Batch = asm.batches[key]
-		for i in range(bt.xfs.size()):
-			var xf := bt.xfs[i]
-			var size := xf.basis.get_scale().abs()
-			if size.x < 1e-4:
-				continue
-			var turn := Transform3D(xf.basis.orthonormalized(), xf.origin)
-			var left: Variant = _box_minus(turn, size, frame, hole)
-			if left == null:
-				continue
-			bt.hide(i)
-			bt.xfs[i] = Batch.HIDDEN
-			for piece: Array in left:
-				rest.add(Transform3D(turn.basis * Basis.from_scale(piece[1]), turn * (piece[0] as Vector3)), bt.custom[i])
-	if not rest.xfs.is_empty():
-		asm.batches[kind + "_cut" + tag] = rest
-		rest.build("MM_%s_cut_%d" % [kind, asm.breaches.size()], _meshes["box"], asm.mats[kind], asm, asm.bounds, asm.source == "obb" and kind == "lining")
+		var xf := bt.xfs[i]
+		var turn := Transform3D(xf.basis.orthonormalized(), xf.origin)
+		var left: Variant = _box_minus(turn, xf.basis.get_scale().abs(), frame, hole)
+		if left == null:
+			continue
+		var c := bt.custom[i]
+		bt.drop(i)
+		for piece: Array in left:
+			bt.put(Transform3D(turn.basis * Basis.from_scale(piece[1]), turn * (piece[0] as Vector3)), c)
 
 
-## A vehicle hits a building: opens a 2.4 - 3.6 m crater in the nearest outside wall, blows out the windows around it
+## A vehicle hits a building: snaps 5 to 7 neighbouring studs, which opens the nearest outside wall between the two that
+## still stand (2.4 - 3.2 m), blows out the windows around it
 ## and throws rubble. Activates the building first if it has to (within 28 m). Slower than 8 m/s only dents.
 ## impact_dir is the vehicle's heading. Returns {"ok", "building_id", "debris_spawned", "breach_pos", ...}.
 func punch_vehicle_breach(world_pos: Vector3, impact_dir: Vector3, impact_speed_mps: float) -> Dictionary:
-	var out := {"ok": false, "building_id": "", "debris_spawned": 0, "breach_pos": world_pos, "breach_width_m": 0.0, "reason": ""}
+	var out := {"ok": false, "building_id": "", "debris_spawned": 0, "breach_pos": world_pos, "breach_width_m": 0.0, "studs_snapped": 0, "reason": ""}
 	if impact_speed_mps < VEHICLE_BREACH_MIN_MPS:
 		out["reason"] = "too slow"
 		_puff(world_pos, Vector3(0.3, 0.3, 0.3), Color(0.78, 0.72, 0.66, 0.5), 14, 0.7)
@@ -2383,7 +3302,8 @@ func punch_vehicle_breach(world_pos: Vector3, impact_dir: Vector3, impact_speed_
 	if flat.length_squared() < 1e-4:
 		flat = Vector3(float(rec[0]) - world_pos.x, 0.0, float(rec[1]) - world_pos.z)
 	flat = flat.normalized()
-	var width := clampf(remap(impact_speed_mps, VEHICLE_BREACH_MIN_MPS, 22.0, 2.4, 3.6), 2.4, 3.6)
+	var count_studs := clampi(roundi(remap(impact_speed_mps, VEHICLE_BREACH_MIN_MPS, 20.0, 5.0, 7.0)), 5, 7)
+	var width := STUD_OC * float(count_studs + 1) - JOIST_W
 	var at := world_pos
 	var is_active := assemblies.any(func(a: Assembly) -> bool: return is_same(a.record, rec))
 	if not is_active and _is_furnished_shop(rec, near["walkin"]):
@@ -2400,11 +3320,13 @@ func punch_vehicle_breach(world_pos: Vector3, impact_dir: Vector3, impact_speed_
 		var inv := asm.global_transform.affine_inverse()
 		var lp := inv * world_pos
 		var ld := inv.basis * flat
-		var level := asm.levels[0]
-		var y0 := float(level["floor"])
 		var spot := _wall_spot(asm, Vector2(lp.x, lp.z), Vector2(ld.x, ld.z), width)
-		at = _breach_shell(asm, spot, width, y0, minf(y0 + 2.35, float(level["ceil"]) - 0.06), true)
-		out["breach_width_m"] = minf(width, float(spot["length"]))
+		var wall := _outside_plan(asm, int(spot["edge"]), 0)
+		var hole := _snap_studs(asm, wall, (wall.frame.affine_inverse() * lp).x, count_studs, flat)
+		at = _open_gap(asm, wall, hole.position.x, hole.end.x, minf(wall.y0 + 2.35, wall.y1 - 0.06), flat)
+		out["breach_width_m"] = hole.size.x
+		out["studs_snapped"] = int(hole.size.y)
+		width = hole.size.x
 		_wreck_around(asm, at, flat)
 	out["breach_pos"] = at
 
@@ -2426,6 +3348,26 @@ func punch_vehicle_breach(world_pos: Vector3, impact_dir: Vector3, impact_speed_
 	return out
 
 
+## Breaks `count` studs of the 16-inch layout around `s`. Returns the space between the two that hold as position.x and
+## size.x; size.y is how many went, which is more than `count` where a window had its own studs.
+func _snap_studs(asm: Assembly, wall: WallPlan, s: float, count: int, dir: Vector3) -> Rect2:
+	var bays := floori((wall.length - 0.01) / STUD_OC)
+	count = mini(count, maxi(bays - 1, 0))
+	var k := clampi(roundi(s / STUD_OC - 0.5 * float(count + 1)), 0, maxi(bays - count - 1, 0))
+	var s0 := maxf(STUD_OC * float(k) + 0.019, 0.04)
+	var s1 := minf(STUD_OC * float(k + count + 1) - 0.019, wall.length - 0.04)
+	if count == 0:
+		s0 = 0.04
+		s1 = maxf(wall.length - 0.04, 0.08)
+	var broken := 0
+	for p in wall.studs:
+		if p.s > s0 + 0.01 and p.s < s1 - 0.01:
+			broken += 1
+			p.exposed = true
+			_break_stud(p, dir, false)
+	return Rect2(s0, 0.0, s1 - s0, float(broken))
+
+
 ## The shock takes out nearby glass, and the first partition behind the wall.
 func _wreck_around(asm: Assembly, at: Vector3, heading: Vector3) -> void:
 	var near: Array = []
@@ -2440,9 +3382,12 @@ func _wreck_around(asm: Assembly, at: Vector3, heading: Vector3) -> void:
 	for probe: Vector3 in [at + heading * 0.6, at + heading * 1.3]:
 		var lp := asm.global_transform.affine_inverse() * probe
 		for p in _parts_near(asm, lp, 1.2):
-			if opened < 4 and p.kind == Kind.WALL and not p.opened and p.distance(lp) < 1.1:
+			if opened < 4 and p.kind == Kind.WALL and not p.opened and p.wall != null and not p.wall.exterior and p.distance(lp) < 1.1:
 				_open_wall(p, heading, false, true)
 				opened += 1
+		for p in _parts_near(asm, lp, 1.2):
+			if p.kind == Kind.STUD and p.exposed and not p.opened and not p.wall.exterior and p.distance(lp) < 0.7:
+				_break_stud(p, heading)
 
 
 func _tile_hit(from: Vector3, dir: Vector3, reach: float) -> Dictionary:
@@ -2536,6 +3481,7 @@ func _damage(p: Part, amount: float, at: Vector3, dir: Vector3) -> void:
 func _open_ceiling(p: Part, dir: Vector3) -> void:
 	if p.opened:
 		return
+	_expose_ceiling(p.asm, p.pos, p.level)
 	_open_part(p)
 	var xf := p.asm.global_transform
 	var burnt := p.char_level > 0.35
@@ -2565,50 +3511,50 @@ func _open_ceiling(p: Part, dir: Vector3) -> void:
 	ceiling_pulled.emit(p.world_pos(), p.asm.building_id)
 
 
+## Strips one sheet. The studs behind it still block the way.
 func _open_wall(p: Part, dir: Vector3, by_tool: bool, quiet: bool = false) -> void:
 	if p.opened:
 		return
-	_open_part(p)
+	var wall := p.wall
+	var side := p.cell_key.x
 	var n := p.world_normal()
-	var xf := p.asm.global_transform
 	var burnt := p.char_level > 0.35
-	for i in range(_rng.randi_range(3, 5)):
-		var at := xf * (p.pos + p.basis * Vector3(_rng.randf_range(-0.34, 0.34) * p.size.x, _rng.randf_range(-0.34, 0.34) * p.size.y, 0.09 + 0.05 * float(i % 3)))
+	for i in range(_rng.randi_range(4, 6)):
+		var q := p.rects[i % p.rects.size()]
+		var at := p.asm.global_transform * (wall.frame * Vector3(q.position.x + q.size.x * _rng.randf_range(0.15, 0.85), q.position.y + q.size.y * _rng.randf_range(0.15, 0.85),
+			float(wall.face_z[side]) + float(side) * (0.09 + 0.05 * float(i % 3))))
 		_spawn_debris("drywall_burnt" if burnt else "drywall", at, n * _rng.randf_range(0.7, 2.0) + Vector3(0.0, _rng.randf_range(-0.4, 0.8), 0.0), 0.85)
-	var row := 1 if p.pos.y > float(p.asm.levels[p.level]["floor"]) + PANEL_SPLIT else 0
-	var clear := p.bay.is_clear()
-	for f: Array in p.bay.fill:
-		if clear or (int(f[2]) == row and _rng.randf() < 0.5):
-			(f[0] as Batch).hide(int(f[1]))
-			if _rng.randf() < 0.6:
-				_spawn_debris("batt", p.world_pos() + n * 0.3, n * 0.8, 0.8)
-	for fr: Array in p.bay.full_rims:
-		if (fr[0] as Vector3).dot(p.basis.z) > 0.9 and p.bay.side_open(fr[0]):
-			for q in p.bay.panels:
-				if q.basis.z.dot(p.basis.z) > 0.9:
-					(q.rim[0] as Batch).hide(int(q.rim[1]))
-			(fr[1][0] as Batch).move(int(fr[1][1]), fr[1][2])
-	_puff(p.world_pos() + n * 0.15, Vector3(0.4, 0.45, 0.4), Color(0.30, 0.28, 0.27, 0.55) if burnt else Color(0.96, 0.95, 0.92, 0.55), 30, 0.95)
+	if wall.exterior:
+		_cut_faces(p.asm, wall, p.rects.map(func(q: Rect2) -> Array: return [side, q]))
+	(wall.open[side] as Array).append_array(p.rects)
+	_open_part(p)
+	var s0 := INF
+	var s1 := -INF
+	for q in p.rects:
+		s0 = minf(s0, q.position.x)
+		s1 = maxf(s1, q.end.x)
+	_expose(wall, s0, s1)                    # the framing was there all along
+	_tear_edges(p.asm, wall, side)
+	_puff(p.world_pos() + n * 0.15, Vector3(0.4, 0.45, 0.4), Color(0.30, 0.28, 0.27, 0.55) if burnt else Color(0.96, 0.95, 0.92, 0.55), 34, 1.0)
 	_play("crunch", p.world_pos(), 0.0, _rng.randf_range(1.05, 1.2))
 	if by_tool:
-		_play("chop", p.world_pos(), 0.0, 1.0)
-	# Through and through: the stud in the middle goes too, leaving a bay wide enough to walk through
-	if clear and p.bay.mid_stud != null and not p.bay.mid_stud.opened:
-		_break_stud(p.bay.mid_stud, dir)
-	if clear and not p.bay.wires.is_empty():
-		(p.bay.wires[0] as Batch).hide(int(p.bay.wires[1]))
+		_play("chop", p.world_pos() - dir * 0.05, 0.0, 1.0)
 	if not quiet:
 		wall_breached.emit(p.world_pos(), p.asm.building_id)
 
 
-func _break_stud(p: Part, dir: Vector3) -> void:
+## Swaps a stud for its two fractured ends. `may_pass`: see whether that leaves a way through.
+func _break_stud(p: Part, dir: Vector3, may_pass: bool = true) -> void:
 	if p.opened:
 		return
 	_open_part(p)
-	_splinters(p.world_pos(), dir, 5)
-	if p.char_level > 0.3:
-		_spawn_debris("joist", p.world_pos(), dir * 0.8)
+	for e: Array in p.stubs:
+		_reveal(e)
+	_splinters(p.world_pos(), dir, 5 if may_pass else 2)
+	_spawn_debris("joist" if p.char_level > 0.3 else "timber", p.world_pos() + dir * 0.1, dir * 0.8, 0.9)
 	_play("snap", p.world_pos(), -2.0, 1.1)
+	if may_pass and p.wall != null:
+		_check_passage(p.asm, p.wall, p, dir)
 
 
 func _force_door(p: Part, dir: Vector3) -> void:
@@ -2658,6 +3604,8 @@ func _open_part(p: Part) -> void:
 	p.integrity = 0.0
 	if not p.main.is_empty():
 		(p.main[0] as Batch).hide(int(p.main[1]))
+	for e: Array in p.more:
+		(e[0] as Batch).hide(int(e[1]))
 	if not p.rim.is_empty():
 		(p.rim[0] as Batch).move(int(p.rim[1]), p.rim[2])
 	_disable_body(p)
@@ -2665,7 +3613,11 @@ func _open_part(p: Part) -> void:
 
 
 func _disable_body(p: Part) -> void:
-	(p.body.get_child(0) as CollisionShape3D).set_deferred("disabled", true)
+	if p.body == null:
+		return
+	for n in p.body.get_children():
+		if n is CollisionShape3D:
+			n.set_deferred("disabled", true)
 
 
 func _show_burn(p: Part) -> void:
@@ -2675,6 +3627,10 @@ func _show_burn(p: Part) -> void:
 		return
 	if not p.main.is_empty():
 		(p.main[0] as Batch).set_burn(int(p.main[1]), p.char_level, cracks if p.kind != Kind.STUD else 0.0)
+	for e: Array in p.more:
+		(e[0] as Batch).set_burn(int(e[1]), p.char_level, cracks)
+	for e: Array in p.stubs:
+		(e[0] as Batch).set_burn(int(e[1]), p.char_level, 0.0)
 	if not p.rim.is_empty():
 		(p.rim[0] as Batch).set_burn(int(p.rim[1]), p.char_level, 0.0)
 	# A closed ceiling shields its joists; once it is down they char with it
@@ -2771,7 +3727,7 @@ func _upload_scorch(a: Assembly) -> void:
 		a.scorch_tex.update(img)
 	for key: String in a.mats:
 		var m := a.mats[key] as ShaderMaterial
-		if not key in ["wood", "deck"]:      # framing has its char level per member
+		if key != "deck":                    # has its char level per board
 			m.set_shader_parameter("char_amount", peak.x)
 		m.set_shader_parameter("ember_heat", peak.y)
 		m.set_shader_parameter("wetness", peak.z)
@@ -2885,7 +3841,7 @@ func _heat_part(p: Part, dose: float) -> void:
 		if p.kind == Kind.CEILING and p.opened:
 			p.frame_integrity -= burn                   # joists burn faster without the board below them
 		elif p.kind == Kind.STUD:
-			p.integrity = maxf(0.0, p.integrity - burn * 0.5)
+			p.integrity = maxf(0.0, p.integrity - burn * (0.5 if p.exposed else 0.15))     # board shields the studs
 		else:
 			p.integrity = maxf(0.0, p.integrity - burn)
 	_show_burn(p)
@@ -2910,6 +3866,7 @@ func _heat_part(p: Part, dose: float) -> void:
 func _start_sag(p: Part) -> void:
 	if p.sag >= 0.0 or p.collapsed:
 		return
+	_expose_ceiling(p.asm, p.pos, p.level)
 	p.sag = 0.0
 	_sagging.append(p)
 	_play("groan", p.world_pos(), 4.0, _rng.randf_range(0.9, 1.05))
@@ -3063,6 +4020,70 @@ func trigger_window_blowout(world_pos: Vector3) -> void:
 		_sparks(best.world_pos() + out * 0.2, 30)
 
 
+## Counts over all active buildings. "studs", "pipes" and "wires" are what the blueprints hold; "exposed_*" is what open
+## walls show, "severed_studs" what has been cut, broken or burned through.
+func get_skeleton_stats() -> Dictionary:
+	var out := {"active_blueprints": 0, "wall_blueprints": 0, "predetermined_studs": 0, "exposed_studs": 0, "severed_studs": 0,
+		"predetermined_pipes": 0, "exposed_pipes": 0, "leaking_pipes": 0, "predetermined_wires": 0, "exposed_wires": 0, "arced_wires": 0,
+		"predetermined_batts": 0, "exposed_batts": 0, "stud_bays": 0, "predetermined_joists": 0, "exposed_joists": 0,
+		"open_sheets": 0, "passages": 0, "stub_instances": 0, "framing_draw_calls": 0, "max_framing_draw_calls": 0}
+	for a in assemblies:
+		out["active_blueprints"] += 1
+		for wall in a.plans:
+			out["wall_blueprints"] += 1
+			out["passages"] += wall.gaps.size()
+			for p in wall.studs + wall.upper:
+				out["predetermined_studs"] += 1
+				out["exposed_studs"] += 1 if p.exposed else 0
+				out["severed_studs"] += 1 if p.opened else 0
+			for bay in wall.bays:
+				out["stud_bays"] += 1
+				for e: Array in [["pipes", bay.pipe], ["wires", bay.wire], ["batts", bay.batt]]:
+					if not (e[1] as Array).is_empty():
+						out["predetermined_" + str(e[0])] += 1
+						out["exposed_" + str(e[0])] += 1 if bay.shown else 0
+				out["leaking_pipes"] += 1 if bay.leaked else 0
+				out["arced_wires"] += 1 if bay.arced else 0
+			for p: Part in wall.sheets.values():
+				out["open_sheets"] += 1 if p.opened else 0
+		for p in a.tiles:
+			out["predetermined_joists"] += p.joists.size()
+			out["exposed_joists"] += p.joists.size() if p.exposed else 0
+			out["open_sheets"] += 1 if p.opened else 0
+		out["stub_instances"] += (a.batches["stub"] as Batch).live.size()
+		var draws := 0
+		for key: String in KIT.keys() + ["cable"]:
+			draws += 1 if (a.batches[key] as Batch).node.visible else 0
+		out["framing_draw_calls"] += draws
+		out["max_framing_draw_calls"] = maxi(out["max_framing_draw_calls"], draws)
+	return out
+
+
+## The framing plan of an active building, one entry per wall: world position of its start, direction, stud positions along
+## it in metres, and the bays that hold insulation, water pipes and cables.
+func get_blueprint(building_id: String) -> Array[Dictionary]:
+	var out: Array[Dictionary] = []
+	for a in assemblies:
+		if a.building_id != building_id:
+			continue
+		for wall in a.plans:
+			var studs: Array[float] = []
+			for p in wall.studs:
+				studs.append(snappedf(p.s, 0.001))
+			var held := {"batts": [], "pipes": [], "wires": []}
+			for bay in wall.bays:
+				for e: Array in [["batts", bay.batt, bay.mid()], ["pipes", bay.pipe, bay.pipe_s], ["wires", bay.wire, bay.wire_s]]:
+					if not (e[1] as Array).is_empty():
+						(held[e[0]] as Array).append(snappedf(e[2], 0.001))
+			var xf := a.global_transform * wall.frame
+			var entry := {"start": (xf * Vector3(0.0, wall.y0, 0.0)).snapped(Vector3.ONE * 0.01), "along": xf.basis.x.snapped(Vector3.ONE * 0.001),
+				"out": xf.basis.z.snapped(Vector3.ONE * 0.001), "length": snappedf(wall.length, 0.001), "height": snappedf(wall.y1 - wall.y0, 0.001),
+				"exterior": wall.exterior, "hull": wall.hull, "header": wall.header, "storey": wall.band if wall.exterior else wall.level, "openings": wall.openings.size(), "studs": studs}
+			entry.merge(held)
+			out.append(entry)
+	return out
+
+
 func get_debris_count() -> int:
 	return _debris_live.size()
 
@@ -3075,6 +4096,8 @@ func _process(delta: float) -> void:
 	if _poll > 0.5:
 		_poll = 0.0
 		_follow_dispatch()
+		if not _furnished:
+			_adopt_interiors()
 	_heat_t += delta
 	if not _heat_queue.is_empty():
 		_work_heat(_heat_step)
@@ -3090,10 +4113,41 @@ func _process(delta: float) -> void:
 	if not _sagging.is_empty():
 		_update_sag(delta)
 	_update_debris(delta)
+	for i in range(_leaks.size() - 1, -1, -1):
+		if _clock > float(_leaks[i]["until"]):
+			(_leaks[i]["emitter"] as GPUParticles3D).emitting = false
+			_leaks.remove_at(i)
+	if _flash_until > 0.0:
+		_flash.visible = _clock < _flash_until
+		_flash.light_energy = _rng.randf_range(0.5, 7.0)
+		if not _flash.visible:
+			_flash_until = 0.0
 	for v in _voices:
 		if float(v["until"]) > 0.0 and _clock > float(v["until"]):
 			v["until"] = 0.0
 			(v["player"] as AudioStreamPlayer3D).stop()
+
+
+## Houses activated before their interiors were furnished got stand-in partitions. Once the real ones are there, untouched
+## houses are drawn up again around them, so a house has the same framing now and after a restart.
+func _adopt_interiors() -> void:
+	_find_links()
+	if detailed_interiors == null or detailed_interiors.interiors.is_empty():
+		return
+	_furnished = true
+	var was := active
+	for a in assemblies.duplicate():
+		if a.source != "walkin" or a.interior != null or not a.shell_hp.is_empty() or a.parts.any(func(p: Part) -> bool: return p.opened or p.integrity < 1.0):
+			continue
+		var at := Vector3(float(a.record[0]), float(a.record[5]), float(a.record[1]))
+		var label: String = a.label
+		var current: bool = a == was
+		_release(a)
+		activate_building_near(at, label)
+		if current:
+			was = active
+	if was != null:
+		_make_current(was)
 
 
 ## Every new BOEC callout opens up its incident building.
@@ -3238,7 +4292,7 @@ func _load_debris() -> void:
 	_debris_mat["masonry"] = brick
 
 
-func _mesh_from_glb(path: String) -> Mesh:
+func _scene_from_glb(path: String) -> Node:
 	var root: Node = null
 	if ResourceLoader.exists(path):
 		var sc := load(path) as PackedScene
@@ -3250,6 +4304,11 @@ func _mesh_from_glb(path: String) -> Mesh:
 		var state := GLTFState.new()
 		if doc.append_from_file(path, state) == OK:
 			root = doc.generate_scene(state)
+	return root
+
+
+func _mesh_from_glb(path: String) -> Mesh:
+	var root := _scene_from_glb(path)
 	if root == null:
 		return null
 	var out: Mesh = null
@@ -3333,6 +4392,50 @@ func _make_particles() -> void:
 		pm.scale_max = 1.4
 		pm.color_ramp = _ramp([Color(1, 1, 0.8, 1), Color(1, 0.6, 0.3, 1), Color(0.6, 0.1, 0.0, 0)], [0.0, 0.5, 1.0])
 		_embers.append(_emitter("Embers_%d" % i, pm, glow, Vector2(0.028, 0.028), 2.2))
+
+	# Water under mains pressure: a fan of fine spray
+	var spray := dust.duplicate() as StandardMaterial3D
+	spray.shading_mode = BaseMaterial3D.SHADING_MODE_PER_PIXEL
+	spray.roughness = 0.2
+	for i in range(2):
+		var pm := ParticleProcessMaterial.new()
+		pm.direction = Vector3.BACK
+		pm.spread = 16.0
+		pm.initial_velocity_min = 2.6
+		pm.initial_velocity_max = 5.2
+		pm.gravity = Vector3(0.0, -7.5, 0.0)
+		pm.damping_min = 0.6
+		pm.damping_max = 1.6
+		pm.scale_min = 0.5
+		pm.scale_max = 1.5
+		pm.scale_curve = _curve([Vector2(0.0, 0.35), Vector2(0.4, 1.0), Vector2(1.0, 1.9)])
+		pm.color_ramp = _ramp([Color(0.86, 0.93, 1.0, 0.75), Color(0.88, 0.94, 1.0, 0.35), Color(0.9, 0.95, 1.0, 0.0)], [0.0, 0.45, 1.0])
+		var e := _emitter("PipeLeak_%d" % i, pm, spray, Vector2(0.07, 0.07), 0.75)
+		e.one_shot = false
+		e.explosiveness = 0.0
+		e.amount = 160
+		_mists.append(e)
+
+	var arc := glow.duplicate() as StandardMaterial3D
+	arc.albedo_color = Color(2.2, 3.4, 6.0)
+	var am := ParticleProcessMaterial.new()
+	am.direction = Vector3.UP
+	am.spread = 180.0
+	am.initial_velocity_min = 1.0
+	am.initial_velocity_max = 5.0
+	am.gravity = Vector3(0.0, -9.0, 0.0)
+	am.scale_min = 0.4
+	am.scale_max = 1.3
+	am.color_ramp = _ramp([Color(1, 1, 1, 1), Color(1, 0.85, 0.5, 1), Color(0.8, 0.3, 0.1, 0)], [0.0, 0.4, 1.0])
+	_arcs = _emitter("WireArc", am, arc, Vector2(0.022, 0.022), 0.6)
+	_arcs.amount = 70
+	_flash = OmniLight3D.new()
+	_flash.name = "WireArcFlash"
+	_flash.light_color = Color(0.62, 0.78, 1.0)
+	_flash.omni_range = 5.0
+	_flash.shadow_enabled = false
+	_flash.visible = false
+	add_child(_flash)
 
 
 func _emitter(nm: String, pm: ParticleProcessMaterial, mat: Material, size: Vector2, life: float) -> GPUParticles3D:
@@ -3461,6 +4564,11 @@ func _bake_sounds() -> void:
 		rings.append([rng.randf_range(2300.0, 7800.0), rng.randf_range(14.0, 42.0), rng.randf_range(0.05, 0.20), absf(rng.randfn(0.0, 0.32))])
 	_sounds["glass"] = _render(rng, 1.3, [[0.0, 0.02, 0.9, 1.0], [0.02, 0.07, 0.4, 0.9]], rings, 0.0, 1.0)
 	_sounds["groan"] = _groan(rng)
+	_sounds["hiss"] = _render(rng, 2.4, [[0.0, 0.02, 0.9, 0.9], [0.0, 0.9, 0.45, 0.85]], [[1900.0, 3.0, 0.06, 0.0]], 0.5, 2.4)
+	var zaps: Array = []
+	for i in range(16):
+		zaps.append([float(i) / 60.0 + rng.randf_range(0.0, 0.004), 0.004, rng.randf_range(0.4, 1.0), 1.0])
+	_sounds["arc"] = _render(rng, 0.45, zaps, [[120.0, 7.0, 0.8, 0.0], [240.0, 9.0, 0.4, 0.0]], 0.0, 1.0)
 	var falls: Array = [[0.0, 0.05, 1.0, 0.25]]
 	for i in range(18):
 		falls.append([rng.randf_range(0.0, 0.9), rng.randf_range(0.02, 0.09), rng.randf_range(0.3, 0.9), rng.randf_range(0.05, 0.45)])
@@ -3590,7 +4698,40 @@ const KRAFT := Color(1.0, 0.0, 0.0)
 const TRIM := Color(0.0, 1.0, 0.0)
 
 
+## The framing kit: nine meshes sharing one set of textures.
+func _load_kit() -> void:
+	var found: Dictionary = {}
+	var root := _scene_from_glb(KIT_GLB)
+	if root != null:
+		for n in root.find_children("*", "MeshInstance3D", true, false):
+			found[String(n.name)] = (n as MeshInstance3D).mesh
+		root.free()
+	var skin: BaseMaterial3D = null
+	for key: String in KIT:
+		var mesh: Mesh = found.get(KIT[key][0])
+		if mesh == null:
+			push_warning("DestructibleStructureManager: no %s in %s, using a box" % [KIT[key][0], KIT_GLB])
+			var size: Vector3 = KIT[key][1]
+			var s := Soup.new()
+			s.box(Vector3(-size.x * 0.5, 0.0, -size.z * 0.5), Vector3(size.x * 0.5, size.y, size.z * 0.5), [PAINT])
+			mesh = s.commit()
+		elif skin == null:
+			skin = mesh.surface_get_material(0) as BaseMaterial3D
+		_meshes[key] = mesh
+	var shader := Shader.new()
+	shader.code = FRAME_SHADER
+	var m := ShaderMaterial.new()
+	m.shader = shader
+	if skin != null:
+		m.set_shader_parameter("kit_albedo", skin.albedo_texture)
+		m.set_shader_parameter("kit_normal", skin.normal_texture)
+		m.set_shader_parameter("kit_orm", skin.roughness_texture)
+		m.set_shader_parameter("textured", true)
+	_mats["frame"] = m
+
+
 func _make_meshes() -> void:
+	_load_kit()
 	var h := Vector3.ONE * 0.5
 	var s := Soup.new()
 	s.box(-h, h, [PAINT])
@@ -3601,13 +4742,11 @@ func _make_meshes() -> void:
 	s = Soup.new()
 	s.box(-h, h, [CORE, CORE, CORE, CORE, PAINT, KRAFT])
 	_meshes["panel"] = s.commit()
-	# Lower panel carries the 140 x 14 mm baseboard (unit space: 1.25 m tall, 20 mm thick)
-	s.box(Vector3(-0.5, -0.5, 0.5), Vector3(0.5, -0.5 + 0.14 / PANEL_SPLIT, 0.5 + 0.014 / BOARD_T), [TRIM])
+	# Lower panel carries the 140 x 14 mm baseboard (unit space: 1.22 m tall, 16 mm thick)
+	s.box(Vector3(-0.5, -0.5, 0.5), Vector3(0.5, -0.5 + 0.14 / SHEET, 0.5 + 0.014 / BOARD_T), [TRIM])
 	_meshes["panel_base"] = s.commit()
-	_meshes["tile_rim"] = _torn_ring(false, 0.045, 0.11, 13)
-	_meshes["panel_rim"] = _torn_ring(true, 0.035, 0.10, 15)
+	_meshes["tile_rim"] = _torn_ring(false, 0.022, 0.062, 23)
 	_meshes["glass_rim"] = _torn_ring(true, 0.01, 0.26, 7)
-	_meshes["batt"] = _batt_mesh()
 	_meshes["romex"] = _romex_mesh()
 
 
@@ -3640,50 +4779,6 @@ func _torn_ring(upright: bool, bite_min: float, bite_max: float, per_side: int) 
 		var mid := (inner[i] + inner[j]) * 0.5
 		s.quad(lip, (place.call(-mid, 0.0) as Vector3).normalized(), CORE)
 	return s.commit()
-
-
-## Lumpy unit pillow: X across the bay, Y thickness, Z along it.
-func _batt_mesh() -> ArrayMesh:
-	var noise := FastNoiseLite.new()
-	noise.frequency = 1.6
-	noise.fractal_octaves = 3
-	var st := SurfaceTool.new()
-	st.begin(Mesh.PRIMITIVE_TRIANGLES)
-	st.set_smooth_group(0)
-	var nx := 8
-	var nz := 14
-	var at := func(i: int, k: int, side: float) -> Vector3:
-		var x := float(i) / float(nx) - 0.5
-		var z := float(k) / float(nz) - 0.5
-		var round_off := 1.0 - pow(absf(x) * 2.0, 6.0) * 0.55
-		return Vector3(x, side * (0.5 * round_off) + 0.16 * noise.get_noise_3d(x * 1.2, side * 3.0, z * 2.4), z)
-	for side: float in [-1.0, 1.0]:
-		for i in range(nx):
-			for k in range(nz):
-				var a: Vector3 = at.call(i, k, side)
-				var b: Vector3 = at.call(i + 1, k, side)
-				var c: Vector3 = at.call(i + 1, k + 1, side)
-				var d: Vector3 = at.call(i, k + 1, side)
-				for p: Vector3 in ([a, b, c, a, c, d] if side > 0.0 else [a, c, b, a, d, c]):
-					st.add_vertex(p)
-	for k in range(nz):
-		for i: int in [0, nx]:
-			var a: Vector3 = at.call(i, k, -1.0)
-			var b: Vector3 = at.call(i, k, 1.0)
-			var c: Vector3 = at.call(i, k + 1, 1.0)
-			var d: Vector3 = at.call(i, k + 1, -1.0)
-			for p: Vector3 in ([a, b, c, a, c, d] if i == 0 else [a, c, b, a, d, c]):
-				st.add_vertex(p)
-	for i in range(nx):
-		for k: int in [0, nz]:
-			var a: Vector3 = at.call(i, k, -1.0)
-			var b: Vector3 = at.call(i + 1, k, -1.0)
-			var c: Vector3 = at.call(i + 1, k, 1.0)
-			var d: Vector3 = at.call(i, k, 1.0)
-			for p: Vector3 in ([a, b, c, a, c, d] if k == 0 else [a, c, b, a, d, c]):
-				st.add_vertex(p)
-	st.generate_normals()
-	return st.commit()
 
 
 ## Flat 12 x 6 mm cable along X with a little slack. Y and Z are in metres, only X is stretched.
@@ -3762,56 +4857,104 @@ func _door_mesh(size: Vector3) -> ArrayMesh:
 
 # ============================================================================== materials
 
-const SHADER_COMMON := "
-uniform vec3 tint : source_color = vec3(1.0);
-varying vec3 v_local;                     // metres from the centre of the member
-varying vec3 v_face;
-varying flat vec4 v_state;                // char, damage, seed, occlusion
+## Framing kit: its own textures, and char, embers and water from the building's scorch map like charred_surface_v12.
+## INSTANCE_CUSTOM = char, unused, seed, occlusion. Members are stretched to length, so V is multiplied by the stretch.
+const FRAME_SHADER := "
+shader_type spatial;
+render_mode blend_mix, cull_back;
+
+uniform sampler2D kit_albedo : source_color, repeat_enable, filter_linear_mipmap_anisotropic, hint_default_white;
+uniform sampler2D kit_normal : hint_normal, repeat_enable, filter_linear_mipmap_anisotropic;
+uniform sampler2D kit_orm : repeat_enable, filter_linear_mipmap_anisotropic, hint_default_white;
+uniform bool textured = false;
+uniform float char_amount : hint_range(0.0, 1.0) = 0.0;
+uniform float ember_heat : hint_range(0.0, 1.0) = 0.0;
+uniform float wetness : hint_range(0.0, 1.0) = 0.0;
+uniform sampler2D state_map : filter_linear, repeat_disable, hint_default_white;
+uniform mat4 to_assembly = mat4(1.0);
+uniform vec4 state_area = vec4(1e6, 1e6, 2e6, 2e6);
+uniform vec3 state_levels = vec3(1.0, 100.0, 0.0);
+
+varying vec3 v_world;
+varying flat vec4 v_state;
 
 float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
 float vnoise(vec2 p) {
 	vec2 i = floor(p); vec2 f = fract(p); f = f * f * (3.0 - 2.0 * f);
-	return mix(mix(hash(i), hash(i + vec2(1, 0)), f.x), mix(hash(i + vec2(0, 1)), hash(i + vec2(1, 1)), f.x), f.y);
+	return mix(mix(hash(i), hash(i + vec2(1.0, 0.0)), f.x), mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), f.x), f.y);
 }
 float fbm(vec2 p) { return 0.5 * vnoise(p) + 0.3 * vnoise(p * 2.1 + 7.3) + 0.2 * vnoise(p * 4.3 + 1.7); }
-vec2 flat_uv(vec3 p, vec3 n) { vec3 a = abs(n); return a.y > a.x && a.y > a.z ? p.xz : (a.x > a.z ? p.zy : p.xy); }
+
+vec3 surface_state(vec3 world) {
+	vec3 p = (to_assembly * vec4(world, 1.0)).xyz;
+	float lv = clamp(floor((p.y - state_levels.z - 0.06) / state_levels.y), 0.0, state_levels.x - 1.0);
+	float up = clamp((p.y - state_levels.z - lv * state_levels.y) / 2.6, 0.0, 1.0);
+	vec2 uv = (p.xz + state_area.xy) / state_area.zw;
+	float half_row = 0.5 / float(textureSize(state_map, 0).y);
+	uv.y = clamp((lv + clamp(uv.y, 0.0, 1.0)) / state_levels.x, lv / state_levels.x + half_row, (lv + 1.0) / state_levels.x - half_row);
+	vec3 s = textureLod(state_map, uv, 0.0).rgb * vec3(char_amount, ember_heat, wetness);
+	vec2 past = abs(p.xz) - state_area.xy;
+	s *= 1.0 - smoothstep(0.5, 1.2, max(past.x, past.y));
+	s.xy *= mix(0.30, 1.0, smoothstep(0.0, 0.85, up));
+	return s;
+}
+
 void vertex() {
-	vec3 sc = vec3(length(MODEL_MATRIX[0].xyz), length(MODEL_MATRIX[1].xyz), length(MODEL_MATRIX[2].xyz));
-	v_local = VERTEX * sc;
-	v_face = NORMAL;
+	v_world = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
 	v_state = INSTANCE_CUSTOM;
+	// Strips left of 0.734 run along a member and repeat; end grain sits between 0.281 and 0.375
+	bool sawn_end = UV.x > 0.281 && UV.x < 0.375;
+	if (UV.x < 0.734 && !sawn_end) {
+		float stretch = length(mat3(MODEL_MATRIX) * BINORMAL) / max(length(BINORMAL), 1e-4);
+		UV.y = UV.y * stretch + INSTANCE_CUSTOM.z * 3.0;
+	}
 }
-"
 
-const BATT_FRAGMENT := "
 void fragment() {
-	vec2 uv = flat_uv(v_local * 1.0 + v_state.z * 5.0, v_face);
-	float fluff = fbm(uv * vec2(26.0, 60.0));
-	float clump = fbm(uv * 7.0);
-	vec3 col = tint * (0.62 + 0.45 * fluff + 0.25 * clump);
-	float heat = clamp(v_state.x * 1.5 + (clump - 0.5) * 0.6 * smoothstep(0.0, 0.2, v_state.x), 0.0, 1.0);
-	col = mix(col, vec3(0.05, 0.04, 0.035) * (0.5 + fluff), smoothstep(0.15, 0.7, heat));
+	vec3 col = textured ? texture(kit_albedo, UV).rgb : vec3(0.74, 0.55, 0.34);
+	vec3 orm = textured ? texture(kit_orm, UV).rgb : vec3(1.0, 0.8, 0.0);
+	bool wood = UV.x < 0.375;
+	if (wood) {
+		col *= mix(vec3(1.05, 1.0, 0.93), vec3(0.90, 0.90, 0.92), v_state.z);        // no two boards from the same tree
+	}
+	vec3 state = surface_state(v_world);
+	float level = clamp(max(v_state.x, state.x * 0.6), 0.0, 1.0);                    // the board in front took the worst of it
+	float ember = state.y;
+	float wet = clamp(state.z, 0.0, 1.0);
+	float charred = 0.0;
+	vec3 emit = vec3(0.0);
+	if (level > 0.004) {
+		vec2 p = UV * vec2(5.0, 1.0);
+		float n = fbm(p * vec2(34.0, 22.0));
+		float heat = clamp(level * 1.6 + (n - 0.5) * 0.8 * smoothstep(0.0, 0.2, level), 0.0, 1.4);
+		charred = smoothstep(0.35, 0.8, heat) * (1.0 - 0.45 * orm.b);                // metal only soots over
+		float crack = 1.0 - smoothstep(0.0, 0.07, abs(fbm(p * vec2(60.0, 46.0) + 3.0) - 0.5));
+		col = mix(col, col * vec3(0.42, 0.30, 0.22), smoothstep(0.05, 0.4, heat));
+		col = mix(col, vec3(0.030, 0.028, 0.026) * (0.4 + n) * (1.0 - 0.7 * crack), charred);
+		float hot = ember * smoothstep(0.2, 0.75, level) * charred * (1.0 - orm.b);
+		float pulse = 0.65 + 0.35 * sin(TIME * 2.3 + 9.0 * n);
+		emit = mix(vec3(0.85, 0.06, 0.012), vec3(0.95, 0.14, 0.015), hot) * hot * pulse * (crack * 2.2 + 0.15);
+	}
+	float rough = mix(orm.g, 0.95, charred);
+	SPECULAR = 0.3;
+	if (wet > 0.004) {
+		float soaked = smoothstep(0.0, 0.55, wet);
+		col *= mix(1.0, 0.60, soaked);
+		rough = mix(rough, 0.24, soaked);
+		emit *= 1.0 - 0.85 * soaked;
+		SPECULAR = mix(0.3, 0.55, soaked);
+	}
+	if (textured) {
+		NORMAL_MAP = texture(kit_normal, UV).rgb;
+	}
 	ALBEDO = col;
-	ROUGHNESS = 1.0;
-	SPECULAR = 0.05;
-	BACKLIGHT = tint * 0.12;
-	AO = v_state.w * (0.72 + 0.28 * clump);
-	AO_LIGHT_AFFECT = 0.4;
+	METALLIC = orm.b * (1.0 - charred);
+	ROUGHNESS = rough;
+	EMISSION = emit;
+	AO = orm.r * v_state.w;
+	AO_LIGHT_AFFECT = 0.5;
 }
 "
-
-
-func _shader(modes: String, extra: String, fragment: String) -> Shader:
-	var s := Shader.new()
-	s.code = "shader_type spatial;\nrender_mode %s;\n%s\n%s\n%s" % [modes, extra, SHADER_COMMON, fragment]
-	return s
-
-
-func _shader_mat(shader: Shader, tint: Color) -> ShaderMaterial:
-	var m := ShaderMaterial.new()
-	m.shader = shader
-	m.set_shader_parameter("tint", tint)
-	return m
 
 
 func _char_mat(shader: Shader, color: Color, params: Dictionary = {}) -> ShaderMaterial:
@@ -3834,15 +4977,12 @@ func _make_materials() -> void:
 	_mats["lining"] = _char_mat(surface, Color(0.90, 0.89, 0.84), faded)
 	_mats["trim"] = _char_mat(surface, Color(0.94, 0.93, 0.90), faded)
 	_mats["concrete"] = _char_mat(surface, Color(0.58, 0.57, 0.55))
-	_mats["wood"] = _char_mat(surface, Color(0.80, 0.60, 0.38), {"is_wood": true, "base_roughness": 0.8})
 	_mats["deck"] = _char_mat(surface, Color(0.46, 0.34, 0.22), {"is_wood": true, "base_roughness": 0.8})
 	_mats["door"] = _char_mat(surface, Color.WHITE, {"is_wood": true, "painted_wood": true, "base_roughness": 0.42})
-	_mats["batt"] = _shader_mat(_shader("cull_disabled", "", BATT_FRAGMENT), Color(1.0, 0.60, 0.64))
-	for cable: Array in [["romex_yellow", Color(0.92, 0.76, 0.16)], ["romex_white", Color(0.90, 0.89, 0.84)]]:
-		var m := StandardMaterial3D.new()
-		m.albedo_color = cable[1]
-		m.roughness = 0.45
-		_mats[cable[0]] = m
+	var cable := StandardMaterial3D.new()
+	cable.albedo_color = Color(0.92, 0.76, 0.16)
+	cable.roughness = 0.45
+	_mats["romex_yellow"] = cable
 	var brass := StandardMaterial3D.new()
 	brass.albedo_color = Color(0.78, 0.60, 0.30)
 	brass.metallic = 0.9

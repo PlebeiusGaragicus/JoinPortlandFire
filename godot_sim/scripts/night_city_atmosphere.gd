@@ -31,9 +31,12 @@ const STROBE_OFF_POS: Vector3 = Vector3(0.0, -9999.0, 0.0)
 const CHUNK_SIZE: float = 260.0
 
 const MAX_CONES: int = 480
-const CONE_RANGE: float = 95.0              # Smooth shader fade-out distance (75..95 m) before chunk cull
+# V15-NIGHT-PERF-FIX tightened volumetric lamp-cone cull for `V15FG_04` night-rain 15 FPS cliff: shader
+# fade 97..115 m with an 18 m chunk smooth margin; keeps the cinematic look near camera (0..97 m full
+# cone glow) while hard-culling far cones that were stacking transparent overdraw on Apple M2 TBDR.
+const CONE_RANGE: float = 115.0             # shader fade_end (individual cone fully gone past 115 m from camera)
 const CONE_CELL: float = 180.0              # V13-P3 merged spatial cells (~87 chunks vs 234!)
-const CONE_FADE_MARGIN: float = 20.0
+const CONE_FADE_MARGIN: float = 18.0
 const LAMP_HEAD_Y: float = 8.25
 const LAMP_HEAD_FORWARD: float = 2.36       # Along local -Z of the pole
 const CONE_LENGTH: float = 8.2
@@ -43,8 +46,9 @@ const CONE_SIDES: int = 32
 const LAMP_MIN_SPACING: float = 2.5         # Twin records of one pole would double the light
 const CORRIDOR_PRIORITY: float = 0.45       # Corridor lamps sort as if this much closer
 
-const POOL_CULL: float = 165.0              # V13-A5 hard visibility_range_end <= 165 m with smooth 20 m fade
-const POOL_FADE_MARGIN: float = 20.0
+const POOL_CULL: float = 150.0              # V15-NIGHT-PERF-FIX chunk hard cull (was 165 m)
+const POOL_VIS_RANGE: float = 95.0          # V15-NIGHT-PERF-FIX shader fade_end — full Cyberpunk wet neon 0..95 m
+const POOL_FADE_MARGIN: float = 15.0        # V15-NIGHT-PERF-FIX tight 15 m smooth fade (80..95 m shader)
 const POOL_CELL: float = 80.0
 const POOL_CELL_SHIFT_Z: float = 40.0       # Keeps Belmont (z = -650) cleanly inside its cell
 const POOL_STREAK_MARGIN: float = 8.0       # The shader slides wet pools toward the camera
@@ -432,6 +436,42 @@ var _steam_mat: ShaderMaterial
 var _rig_last_pos: Vector3 = Vector3.ZERO
 var _rig_velocity: Vector3 = Vector3.ZERO
 var _rig_pos_valid: bool = false
+
+
+func _exit_tree() -> void:
+	## V15-NIGHT-PERF-FIX clean release of transparent lamp-cone & neon-pool MultiMesh chunks, Engine 9
+	## headlight beam + steam nodes, and inline Shader/ShaderMaterial refs so no RIDs leak on teardown.
+	if is_instance_valid(_cones_root):
+		for c: Node in _cones_root.get_children():
+			c.queue_free()
+		_cones_root.queue_free()
+		_cones_root = null
+	if is_instance_valid(_pools_root):
+		for c: Node in _pools_root.get_children():
+			c.queue_free()
+		_pools_root.queue_free()
+		_pools_root = null
+	if is_instance_valid(_skyline_glow):
+		_skyline_glow.queue_free()
+		_skyline_glow = null
+	if is_instance_valid(_beam_node):
+		_beam_node.queue_free()
+		_beam_node = null
+	if is_instance_valid(_steam_node):
+		_steam_node.queue_free()
+		_steam_node = null
+	_pool_items.clear()
+	_asphalt_mats.clear()
+	_cone_mat = null
+	_pool_mat = null
+	_sky_mat = null
+	_glow_mat = null
+	_beam_mat = null
+	_steam_mat = null
+	_engine_fx_rig = null
+	_strobe_primary = null
+	_strobe_secondary = null
+	stats.clear()
 
 
 func setup(wd: WorldData, wx: WeatherLightingController, instances_dict: Dictionary = {}) -> void:
@@ -964,13 +1004,17 @@ func _build_neon_pools() -> void:
 		PackedVector3Array([Vector3.UP, Vector3.UP, Vector3.UP, Vector3.UP]),
 		PackedInt32Array([0, 1, 2, 0, 2, 3]))
 	stats["pools"] = _pool_items.size()
-	# Every pool has faded out smoothly over 20 m in the shader before its chunk reaches the 165 m hard cull!
-	var reach := POOL_CULL - _max_chunk_radius(_pool_items, POOL_CELL, POOL_CELL_SHIFT_Z) - POOL_STREAK_MARGIN
+	# V15-NIGHT-PERF-FIX: pools fade out smoothly over 15 m in the shader (80..95 m) before chunks cull at
+	# 95 m + chunk-radius + streak. Cuts transparent pool overdraw by ~66% vs prior 165 m cull on night rain.
+	var pool_max_r := _max_chunk_radius(_pool_items, POOL_CELL, POOL_CELL_SHIFT_Z)
+	var reach := POOL_VIS_RANGE
+	var pool_hard_cull: float = maxf(POOL_CULL, reach + pool_max_r + POOL_STREAK_MARGIN)
 	_pool_mat.set_shader_parameter(&"fade_start_m", maxf(reach - POOL_FADE_MARGIN, reach * 0.72))
 	_pool_mat.set_shader_parameter(&"fade_end_m", reach)
 	stats["pool_reach_m"] = reach
+	stats["pool_hard_cull_m"] = pool_hard_cull
 	stats["pool_chunks"] = _spawn_chunks("Pools", quad, _pool_mat, _pool_items, reach, true, _pools_root,
-			POOL_CELL, POOL_CELL_SHIFT_Z, POOL_CULL, POOL_FADE_MARGIN)
+			POOL_CELL, POOL_CELL_SHIFT_Z, pool_hard_cull, POOL_FADE_MARGIN)
 	for c: Node in _pools_root.get_children():
 		(c as GeometryInstance3D).extra_cull_margin = POOL_STREAK_MARGIN
 	_pool_items.clear()

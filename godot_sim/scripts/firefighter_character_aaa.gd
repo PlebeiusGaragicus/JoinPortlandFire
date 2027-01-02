@@ -212,6 +212,14 @@ var _fp_view: bool = false
 var _fp_w: float = 0.0
 var _tool_xf: Transform3D = Transform3D.IDENTITY      # butt-origin tool frame, character space
 var _frame: Transform3D = Transform3D.IDENTITY        # chest-anchored frame the arm targets live in
+## V15F Roof sounding overlay & PASS strobe - additive on top of the gait & tool solvers.
+const SOUND_CYCLE := 0.38
+var _sound_t: float = 0.0                             # counts DOWN from SOUND_CYCLE to 0 during a sounding thrust
+var _sound_strength: float = 1.0
+var _pass_mode: int = -1                              # -1 = untouched (legacy heartbeat); 0 OFF / 1 ARMED / 2 PRE / 3 FULL
+var _pass_color: Color = Color(0.25, 1.0, 0.35)
+var _pass_base_energy: float = 1.8
+var _pass_light: OmniLight3D
 
 
 class Spring:
@@ -787,7 +795,11 @@ func update_animation(delta: float, vel_local: Vector3, is_grounded: bool, is_cr
 
 ## PASS lamp heartbeat, and the facepiece leaves its harness clip while it is on the wearer's face.
 func _update_pack(delta: float) -> void:
-	if _led_mat:
+	if _sound_t > 0.0:
+		_sound_t = maxf(0.0, _sound_t - delta)
+	if _pass_mode >= 0:
+		_apply_pass_pattern()
+	elif _led_mat:
 		_led_mat.emission_energy_multiplier = 0.5 + 2.6 * pow(maxf(0.0, sin(_t * PI)), 10.0)
 	if _mask_key < 0:
 		return
@@ -1209,3 +1221,112 @@ static func _curve(x: float, xs: Array, ys: Array) -> float:
 
 static func _ease_q(n: Node3D, q: Quaternion, rate: float, delta: float) -> void:
 	n.quaternion = n.quaternion.normalized().slerp(q.normalized(), 1.0 - exp(-rate * delta))
+
+
+# =============================================================================
+# V15F ROOF SOUNDING + PASS STROBE (additive overlays; no existing pose logic changed)
+# =============================================================================
+
+## Crisp downward long-tool sounding thrust (~0.38 s: slight lift -> firm strike -> recoil),
+## blended on top of whatever gait / tool pose the solver is already running.
+func trigger_roof_sound_strike(strength: float = 1.0) -> void:
+	if _model == null:
+		_load_model()
+	var s := clampf(strength, 0.1, 2.5)
+	_sound_strength = s
+	_sound_t = SOUND_CYCLE
+	# Under-damped heft wobble does the lift -> strike -> recoil: x lifts the tool a touch,
+	# v drives it down hard, the spring overshoots and settles inside the cycle window.
+	_heft.x += Vector3(0.0, 0.020 * s, 0.0)
+	_heft.v += Vector3(0.0, -0.80 * s, 0.0)
+	# Knees bleed the strike so the torso doesn't look stiff.
+	_land.v -= 0.06 * s
+	# The same blow comes back up the handle into the shoulders for 0.06-0.10 s.
+	for i in 2:
+		_el_lag[i].v -= 0.18 * s
+		_ab_lag[i].v += 0.06 * s
+
+
+## PASS LED visual state: updates the emissive material on the SCBA harness, ensures ONE local
+## omni light (4.5 m, no shadows) exists, and only makes it visible in PRE_ALARM / FULL_ALARM.
+## pass_mode: 0 OFF, 1 ARMED (low green heartbeat), 2 PRE_ALARM (amber/red), 3 FULL_ALARM (HDR strobe).
+func set_pass_led_visual(pass_mode: int, color: Color, energy: float) -> void:
+	if _model == null:
+		_load_model()
+	_pass_mode = clampi(pass_mode, 0, 3)
+	_pass_color = color
+	_pass_base_energy = maxf(energy, 0.0)
+	# Make sure there is an emissive material to drive. The GLB path already built _led_mat;
+	# the fallback mannequin only has a dark override, so we lift one and enable emission.
+	if _led_mat == null:
+		var mi: MeshInstance3D = null
+		if joints.has("PASS_LED"):
+			mi = joints["PASS_LED"] as MeshInstance3D
+		if mi == null and joints.has("SCBA_Pack"):
+			mi = joints["SCBA_Pack"] as MeshInstance3D
+		if mi != null and mi.mesh != null:
+			var src: Material = mi.material_override
+			if src == null and mi.mesh.get_surface_count() > 0:
+				src = mi.mesh.surface_get_material(0)
+			var m: StandardMaterial3D = null
+			if src is StandardMaterial3D:
+				m = (src as StandardMaterial3D).duplicate() as StandardMaterial3D
+			if m == null:
+				m = StandardMaterial3D.new()
+			m.emission_enabled = true
+			m.emission = color
+			m.emission_energy_multiplier = _pass_base_energy
+			_led_mat = m
+			mi.set_surface_override_material(0, _led_mat)
+	if _led_mat:
+		_led_mat.emission_enabled = true
+		_led_mat.emission = color
+	# One tiny local omni light on the harness, pierces smoke for crewmates / RIT.
+	if _pass_light == null:
+		var parent: Node3D = SCBA_Pack if SCBA_Pack != null else self
+		_pass_light = OmniLight3D.new()
+		_pass_light.name = "PASS_Omni"
+		_pass_light.omni_range = 4.5
+		_pass_light.shadow_enabled = false
+		_pass_light.light_color = color
+		_pass_light.light_energy = clampf(_pass_base_energy * 0.6, 0.0, 12.0)
+		_pass_light.visible = _pass_mode >= 2
+		parent.add_child(_pass_light)
+	_pass_light.light_color = color
+	_pass_light.light_energy = clampf(_pass_base_energy * 0.6, 0.0, 12.0)
+	_pass_light.visible = _pass_mode >= 2
+	# Push a first frame of the pattern so callers see the right color without waiting for update_animation.
+	_apply_pass_pattern()
+
+
+func _apply_pass_pattern() -> void:
+	if _led_mat == null:
+		if _pass_light:
+			_pass_light.visible = _pass_mode >= 2
+		return
+	var col := _pass_color
+	var e := 0.0
+	match _pass_mode:
+		0:
+			e = 0.0
+		1:
+			# Green 1 Hz heartbeat: a narrow flash per second, dim in between.
+			e = _pass_base_energy * (0.18 + 0.82 * pow(maxf(0.0, sin(_t * TAU)), 8.0))
+		2:
+			# Alternating amber / red at ~4 Hz, steady-ish brightness.
+			var alt: float = fposmod(_t * 4.0, 1.0)
+			col = Color(1.0, 0.55, 0.08) if alt < 0.5 else Color(1.0, 0.12, 0.06)
+			e = _pass_base_energy * (0.70 + 0.30 * sin(_t * TAU * 4.0))
+		3:
+			# Piercing HDR crimson / amber strobe, ~6 Hz.
+			var s: float = fposmod(_t * 6.0, 1.0)
+			col = Color(1.0, 0.05, 0.02) if s < 0.5 else Color(1.0, 0.45, 0.02)
+			e = _pass_base_energy * (1.5 + 2.8 * pow(maxf(0.0, sin(_t * TAU * 6.0)), 3.0))
+		_:
+			e = _pass_base_energy
+	_led_mat.emission = col
+	_led_mat.emission_energy_multiplier = e
+	if _pass_light:
+		_pass_light.light_color = col
+		_pass_light.light_energy = clampf(e * 0.6, 0.0, 14.0)
+		_pass_light.visible = _pass_mode >= 2

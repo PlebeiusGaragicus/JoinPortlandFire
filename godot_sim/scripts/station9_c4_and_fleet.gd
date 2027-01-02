@@ -41,6 +41,14 @@ const INTERACT_REACH_M := 3.6
 const C4_TRUCK_VIS_END := 180.0
 const C4_TRAY_VIS_END := 45.0   # Small Scott / medical / whiteboard items
 
+# V15F MAYDAY Command Post Alpha & Priority Red Command Beacon constants
+const MAYDAY_CP_ALPHA_DIST := 25.0      # 22-28 m street view of scene_pos for Command Post Alpha
+const MAYDAY_CP_ALPHA_MIN := 22.0
+const MAYDAY_CP_ALPHA_MAX := 28.0
+const MAYDAY_BEACON_PEAK_ENERGY := 12.0
+const MAYDAY_BEACON_BASE_ENERGY := 2.2
+const MAYDAY_BEACON_RANGE := 24.0
+
 ## Dispatch agency code -> unit kind (Engine 9 "E9" is the player's rig, so it is never spawned here)
 const AGENCY_UNIT_KIND := {"C4": "c4", "AMR": "amr", "PPB": "ppb", "E2": "e2"}
 
@@ -238,6 +246,9 @@ class CommandRigState:
 	var tray_node: Node3D
 	var tray_body: AnimatableBody3D
 	var work_light: OmniLight3D
+	var command_beacon: OmniLight3D
+	var beacon_dome: MeshInstance3D
+	var beacon_mat: StandardMaterial3D
 	var tray_open: bool = false
 	var tray_frac: float = 0.0   # 0.0 stowed .. 1.0 extended 1.45m rearward
 
@@ -313,6 +324,8 @@ var crash_physics: Node  # Optional VehicleCrashPhysics reference for wreck-boun
 var station9_c4_root: Node3D
 var c4_tray_open: bool = false
 var c4_tray_frac: float = 0.0
+var is_mayday_command_active: bool = false
+var mayday_scene_pos: Vector3 = Vector3.ZERO
 var active_responding_units: Array[Node3D] = []
 var active_ppb_officers: Array[Node3D] = []
 
@@ -321,6 +334,7 @@ var _is_setup: bool = false
 var _z0: float = 48.60
 var _station_c4: CommandRigState
 var _scene_c4_rigs: Array[CommandRigState] = []
+var _mayday_enabled_station_lights: bool = false
 var _flashers: Array[FlasherRig] = []
 var _flash_t: float = 0.0
 var _responding_root: Node3D
@@ -463,6 +477,45 @@ func _build_chief_c4_rig(rig_id: String, parent: Node3D, world_pos: Vector3, yaw
 
 	# 5. Emergency Lightbar Flashers & Headlights
 	_attach_emergency_lights(root, "c4", Vector3(0.0, 2.24, -0.14), Vector3(0.0, 1.00, -3.05), strobes_active)
+
+	# 6. V15F Battalion Chief C4 Red Roof Command Beacon (0 draw calls / off until MAYDAY Command mode)
+	var beacon := OmniLight3D.new()
+	beacon.name = "Chief_C4_Command_Beacon"
+	beacon.position = Vector3(0.0, 2.38, -0.14)
+	beacon.light_color = Color(1.0, 0.05, 0.04)
+	beacon.light_energy = 0.0
+	beacon.omni_range = 16.0
+	beacon.omni_attenuation = 1.35
+	beacon.shadow_enabled = false
+	beacon.distance_fade_enabled = true
+	beacon.distance_fade_begin = 140.0
+	beacon.distance_fade_length = 25.0
+	beacon.visible = false
+	root.add_child(beacon)
+	st.command_beacon = beacon
+
+	var dome := MeshInstance3D.new()
+	dome.name = "Chief_C4_Command_Beacon_Dome"
+	var sph := SphereMesh.new()
+	sph.radius = 0.11
+	sph.height = 0.16
+	sph.radial_segments = 12
+	sph.rings = 6
+	dome.mesh = sph
+	var bmat := StandardMaterial3D.new()
+	bmat.albedo_color = Color(0.95, 0.08, 0.06)
+	bmat.emission_enabled = true
+	bmat.emission = Color(1.0, 0.08, 0.05)
+	bmat.emission_energy_multiplier = 6.0
+	bmat.roughness = 0.18
+	dome.material_override = bmat
+	dome.position = Vector3(0.0, 2.31, -0.14)
+	dome.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	dome.visibility_range_end = C4_TRUCK_VIS_END
+	dome.visible = false
+	root.add_child(dome)
+	st.beacon_dome = dome
+	st.beacon_mat = bmat
 	return st
 
 
@@ -494,6 +547,172 @@ func set_c4_emergency_lights(enabled: bool) -> void:
 			if not enabled:
 				fl.light_a.light_energy = 0.0
 				fl.light_b.light_energy = 0.0
+
+
+func set_mayday_command_mode(active: bool, scene_pos: Vector3 = Vector3.ZERO) -> void:
+	## V15F MAYDAY / PASS Full Alarm Command Mode:
+	##   - active = true: ramps Battalion Chief C4's red roof command beacon to high-intensity priority pulse
+	##     on staged/visible C4 rigs and ensures Chief C4 is staged at Command Post Alpha (~22-28 m street
+	##     view of scene_pos) if a scene is active.
+	##   - active = false: resets MAYDAY command mode and restores normal C4 strobes cleanly.
+	if not active:
+		is_mayday_command_active = false
+		mayday_scene_pos = Vector3.ZERO
+		if _mayday_enabled_station_lights:
+			_mayday_enabled_station_lights = false
+			set_c4_emergency_lights(false)
+		_apply_mayday_command_beacons()
+		return
+
+	is_mayday_command_active = true
+	mayday_scene_pos = scene_pos
+
+	# Check whether a scene Chief C4 rig is already staged
+	var has_scene_c4 := false
+	for st in _scene_c4_rigs:
+		if st != null and is_instance_valid(st.root):
+			has_scene_c4 = true
+			break
+
+	# If a scene is active and Chief C4 is not staged yet, stage Chief C4 at Command Post Alpha (~22-28 m)
+	if not has_scene_c4 and scene_pos != Vector3.ZERO:
+		if _stage_mayday_chief_c4_alpha(scene_pos) != null:
+			has_scene_c4 = true
+
+	# Ensure active C4 flashers are running on staged scene C4 rigs (or Station 9 C4 when no scene C4 exists)
+	if has_scene_c4:
+		for st in _scene_c4_rigs:
+			if st == null or not is_instance_valid(st.root):
+				continue
+			for fl in _flashers:
+				if is_instance_valid(fl.light_a) and fl.light_a.get_parent() == st.root:
+					fl.active = true
+	elif _station_c4 != null and is_instance_valid(_station_c4.root):
+		var was_on := false
+		for fl in _flashers:
+			if is_instance_valid(fl.light_a) and fl.light_a.get_parent() == _station_c4.root:
+				was_on = fl.active
+				fl.active = true
+		if not was_on:
+			_mayday_enabled_station_lights = true
+
+	_apply_mayday_command_beacons()
+
+
+func _infer_mayday_road_dir(scene_pos: Vector3) -> Vector3:
+	# 1. Nearest roadway tangent from world_data.traffic_lanes if available
+	if world_data != null and not world_data.traffic_lanes.is_empty():
+		var s2 := Vector2(scene_pos.x, scene_pos.z)
+		var best_d2 := 900.0  # within 30 m
+		var best_dir := Vector3.ZERO
+		for lane_v: Variant in world_data.traffic_lanes:
+			if typeof(lane_v) != TYPE_DICTIONARY:
+				continue
+			var pts: Array = (lane_v as Dictionary).get("pts", [])
+			for i in range(pts.size() - 1):
+				var a := Vector2(float(pts[i][0]), float(pts[i][1]))
+				var b := Vector2(float(pts[i + 1][0]), float(pts[i + 1][1]))
+				var d2 := Geometry2D.get_closest_point_to_segment(s2, a, b).distance_squared_to(s2)
+				if d2 < best_d2:
+					var seg := b - a
+					if seg.length_squared() > 0.25:
+						best_d2 = d2
+						best_dir = Vector3(seg.x, 0.0, seg.y).normalized()
+		if best_dir.length_squared() > 0.25:
+			return best_dir
+
+	# 2. Approach direction from Engine 9 if near scene
+	if engine9 != null and is_instance_valid(engine9):
+		var e9_pos := engine9.global_position if engine9.is_inside_tree() else engine9.position
+		var to_scene := Vector3(scene_pos.x - e9_pos.x, 0.0, scene_pos.z - e9_pos.z)
+		if to_scene.length() > 3.0 and to_scene.length() < 120.0:
+			return to_scene.normalized()
+	return Vector3.FORWARD
+
+
+func _stage_mayday_chief_c4_alpha(scene_pos: Vector3) -> CommandRigState:
+	if _responding_root == null:
+		_responding_root = Node3D.new()
+		_responding_root.name = "Responding_MultiAgency_Fleet"
+		add_child(_responding_root)
+
+	var road_dir := _infer_mayday_road_dir(scene_pos)
+	var basis_info := _corridor_basis(road_dir)
+	var fwd: Vector3 = basis_info["fwd"]
+	var right: Vector3 = basis_info["right"]
+	var base_yaw: float = float(basis_info["base_yaw"])
+	var road_fwd := Vector2(fwd.x, fwd.z)
+	var road_right := Vector2(right.x, right.z)
+
+	var wrecks := _query_wreck_bounds()
+	var reserved: Array[Vector3] = []
+	for existing in active_responding_units:
+		if not is_instance_valid(existing):
+			continue
+		var ekind := str(existing.get_meta("unit_kind", "ppb"))
+		var erad := _unit_footprint(ekind).length()
+		var tv: Vector3 = existing.get_meta("target_pos", existing.position) as Vector3
+		reserved.append(Vector3(tv.x, tv.z, erad))
+
+	var fp := _unit_footprint("c4")
+	var unit_rad := fp.length()
+	var s2 := Vector2(scene_pos.x, scene_pos.z)
+	var raw_xz := s2 - road_fwd * MAYDAY_CP_ALPHA_DIST - road_right * 3.6
+	var target_xz := _resolve_clear_staging_xz(raw_xz, road_fwd, unit_rad, wrecks, reserved)
+	# Keep Command Post Alpha cleanly within ~22-28 m street view of scene_pos
+	var d_scene := target_xz.distance_to(s2)
+	if d_scene < MAYDAY_CP_ALPHA_MIN or d_scene > MAYDAY_CP_ALPHA_MAX:
+		var dir_out := (target_xz - s2).normalized() if d_scene > 0.1 else -road_fwd
+		target_xz = s2 + dir_out * clampf(d_scene, MAYDAY_CP_ALPHA_MIN, MAYDAY_CP_ALPHA_MAX)
+
+	var target_gy := _drive_y(target_xz.x, target_xz.y)
+	var target_pos := Vector3(target_xz.x, target_gy, target_xz.y)
+	# Angle rear command whiteboard (+Z local) toward scene_pos
+	var to_scene2 := s2 - target_xz
+	var target_yaw := atan2(to_scene2.x, to_scene2.y) if to_scene2.length_squared() > 0.25 else (base_yaw + deg_to_rad(165.0))
+
+	var tag := "mayday_%d" % _unit_serial
+	_unit_serial += 1
+	var c4_st := _build_chief_c4_rig(tag, _responding_root, target_pos, target_yaw, true, true)
+	var unit := c4_st.root
+	unit.set_meta("unit_kind", "c4")
+	unit.set_meta("call_type", _last_call_type if _last_call_type != "" else "structure_fire")
+	unit.set_meta("second_alarm", false)
+	unit.set_meta("mayday_cp_alpha", true)
+	unit.set_meta("target_pos", target_pos)
+	unit.set_meta("arriving", false)
+	_align_to_terrain_slope(unit, target_xz.x, target_xz.y, target_yaw)
+
+	_scene_c4_rigs.append(c4_st)
+	active_responding_units.append(unit)
+	return c4_st
+
+
+func _apply_mayday_command_beacons() -> void:
+	var has_scene_c4 := false
+	for st in _scene_c4_rigs:
+		if st != null and is_instance_valid(st.root) and st.root.visible:
+			has_scene_c4 = true
+			break
+
+	# Priority triple-flash red roof command pulse cadence when MAYDAY is active
+	var cyc := fposmod(_flash_t * 3.8, 1.0)
+	var pulse_on := (cyc < 0.16) or (cyc > 0.24 and cyc < 0.40) or (cyc > 0.48 and cyc < 0.64)
+	var beacon_energy := MAYDAY_BEACON_PEAK_ENERGY if pulse_on else MAYDAY_BEACON_BASE_ENERGY
+
+	for st in _all_command_rigs():
+		if st == null or not is_instance_valid(st.root):
+			continue
+		var is_scene_rig := (st != _station_c4)
+		var pulse_this := is_mayday_command_active and st.root.visible and (is_scene_rig or not has_scene_c4)
+		if is_instance_valid(st.command_beacon):
+			st.command_beacon.visible = pulse_this
+			st.command_beacon.light_energy = beacon_energy if pulse_this else 0.0
+			st.command_beacon.omni_range = MAYDAY_BEACON_RANGE if pulse_this else 16.0
+		if is_instance_valid(st.beacon_dome):
+			st.beacon_dome.visible = pulse_this
+			if st.beacon_mat != null:
+				st.beacon_mat.emission_energy_multiplier = (9.0 if pulse_on else 2.2) if pulse_this else 0.0
 
 
 func _all_command_rigs() -> Array[CommandRigState]:
@@ -887,6 +1106,7 @@ func clear_responding_units() -> void:
 			kept.append(fl)
 	_flashers = kept
 	_beams = _beams.filter(func(bm: BeamRig) -> bool: return kept.has(bm.flasher))
+	set_mayday_command_mode(false)
 
 
 func despawn_scene_units() -> void:
@@ -1531,11 +1751,20 @@ func _update_emergency_flashers(delta: float) -> void:
 			fl.light_b.light_energy = 0.0
 			continue
 		# Authentic Whelen double-flash alternating emergency strobe pattern!
-		var cyc := fposmod(_flash_t * 2.6 + fl.phase_off, 1.0)
-		var a_on := (cyc < 0.14) or (cyc > 0.22 and cyc < 0.36)
-		var b_on := (cyc > 0.50 and cyc < 0.64) or (cyc > 0.72 and cyc < 0.86)
-		fl.light_a.light_energy = 5.5 if a_on else 0.15
-		fl.light_b.light_energy = 5.5 if b_on else 0.15
+		if is_mayday_command_active and fl.unit_type == "c4":
+			var mcyc := fposmod(_flash_t * 4.2 + fl.phase_off, 1.0)
+			var ma_on := (mcyc < 0.18) or (mcyc > 0.26 and mcyc < 0.44)
+			var mb_on := (mcyc > 0.50 and mcyc < 0.68) or (mcyc > 0.74 and mcyc < 0.90)
+			fl.light_a.light_energy = 9.5 if ma_on else 0.85
+			fl.light_b.light_energy = 7.5 if mb_on else 0.65
+		else:
+			var cyc := fposmod(_flash_t * 2.6 + fl.phase_off, 1.0)
+			var a_on := (cyc < 0.14) or (cyc > 0.22 and cyc < 0.36)
+			var b_on := (cyc > 0.50 and cyc < 0.64) or (cyc > 0.72 and cyc < 0.86)
+			fl.light_a.light_energy = 5.5 if a_on else 0.15
+			fl.light_b.light_energy = 5.5 if b_on else 0.15
+	if is_mayday_command_active:
+		_apply_mayday_command_beacons()
 
 
 ## Darkness and rain as (beam output, wetness). Clear daylight is (0, 0).

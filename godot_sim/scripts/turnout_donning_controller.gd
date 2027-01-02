@@ -35,6 +35,9 @@ signal turnout_state_changed(in_turnouts: bool)
 signal on_air_state_changed(on_air: bool)
 signal helmet_rank_changed(rank: String)
 signal air_psi_changed(psi: float)
+signal breath_event(phase: String, psi_drop: float, breath_rate_bpm: float, exertion_01: float)
+signal pass_state_changed(state_name: String, state_id: int)
+signal pass_full_alarm_triggered(pos: Vector3)
 
 const UNIFORM_GLB := "res://assets_v4/pfr_station_uniform_kit.glb"
 const GEAR_GLB := "res://assets_v4/pfr_radio_sling_scott.glb"
@@ -44,10 +47,27 @@ const DOFF_DURATION := 2.2
 const MASK_ON_DURATION := 3.6
 const MASK_OFF_DURATION := 2.4
 const AIR_MAX_PSI := 4500.0
-const AIR_BURN_PSI_PER_SEC := 2.5   # 150 PSI/min realistic working firefighter air consumption
-const AIR_LOW_WARN_PSI := 1125.0    # 25% NFPA Scott Vibralert low-air alarm threshold
+const AIR_BURN_PSI_PER_SEC := 2.5   # 150 PSI/min realistic working firefighter air consumption (legacy fallback)
+const AIR_LOW_WARN_PSI := 1500.0    # 33% NFPA 1981 EoSTI / Scott Vibralert low-air alarm threshold
 const HOLD_O_TRIGGER_SEC := 0.45
 const SR_SFX := 22050
+
+# --- NFPA 1982 P.A.S.S. timing constants ---
+const PASS_PRE_ALARM_SEC := 20.0
+const PASS_FULL_ALARM_SEC := 30.0
+const PASS_MOTION_VEL_THRESHOLD := 0.12
+const PASS_LOOK_DELTA_THRESHOLD := 0.03
+
+# --- Breath-by-breath physiology constants ---
+const REST_BPM := 14.0
+const MAX_BPM := 35.0
+const REST_PSI_PER_BREATH := 7.0    # 14 BPM * 7.0 PSI = 98 PSI/min = ~39 L/min (rest RMV)
+const MAX_PSI_PER_BREATH := 8.8     # 35 BPM * 8.8 PSI = 308 PSI/min = ~123 L/min (heavy RMV)
+const REST_HR_BPM := 72.0
+const MAX_HR_BPM := 188.0
+const BREATH_INHALE_FRAC := 0.42
+
+enum PassState { OFF = 0, ARMED = 1, PRE_ALARM = 2, FULL_ALARM = 3 }
 
 const RANK_ORDER: Array[String] = ["firefighter", "officer", "chief"]
 const RANK_LABELS := {
@@ -103,6 +123,16 @@ var is_coughing: bool = false
 var smoke_warning: String = ""
 var current_stage_text: String = ""
 
+# --- V15F Breath-by-Breath Physiology & NFPA 1982 P.A.S.S. Telemetry ---
+var pass_state: int = PassState.OFF
+var pass_motionless_sec: float = 0.0
+var current_exertion: float = 0.0
+var heart_rate_bpm: float = REST_HR_BPM
+var breath_rate_bpm: float = REST_BPM
+var exhale_fog_pulse: float = 0.0
+var pass_led_color: Color = Color(0.1, 0.95, 0.35)
+var pass_led_energy: float = 0.0
+
 # --- References ---
 var _player: PlayerController
 var _character: FirefighterCharacterAAA
@@ -110,6 +140,31 @@ var _world_data: WorldData
 var _audio_mgr: SimAudioManager
 var _z0: float = 48.60
 var _is_setup: bool = false
+var pass_audio: PassAndScbaAudio = null
+
+# --- Breath-by-breath state ---
+var _breath_cycle_t: float = 0.0
+var _breath_is_inhaling: bool = false
+var _pending_inhale_psi_drop: float = 0.0
+var _last_breath_cycle_len: float = 60.0 / REST_BPM
+
+# --- Workload inputs (set via set_workload_metrics) ---
+var _workload_target_exertion: float = 0.0
+var _workload_carrying_victim: bool = false
+var _workload_tool_impulse: float = 0.0
+var _workload_temp_c: float = 22.0
+var _workload_is_moving: bool = false
+var _workload_high_stress: bool = false
+var _workload_is_moving_manual_set: bool = false
+
+# --- PASS LED blink state ---
+var _pass_blink_t: float = 0.0
+
+# --- Fallback motion tracking ---
+var _last_head_yaw: float = 0.0
+var _last_head_pitch: float = 0.0
+var _last_player_pos: Vector3 = Vector3.ZERO
+var _motion_detected_this_frame: bool = false
 
 # --- Mounted Wearables & Cached Meshes ---
 var _turnout_meshes: Dictionary = {}        # joint_name -> Mesh (original hero_firefighter_pfr mesh)
@@ -189,6 +244,9 @@ func setup(player_ref: PlayerController, wd: WorldData, audio_ref: SimAudioManag
 		_is_setup = true
 		_setup_audio_players()
 		_bake_procedural_audio()
+		if pass_audio == null:
+			pass_audio = PassAndScbaAudio.new()
+			add_child(pass_audio)
 
 	if _player:
 		if _player.character == null:
@@ -411,6 +469,81 @@ func get_status_dict() -> Dictionary:
 
 
 # =============================================================================
+# V15F — BREATH-BY-BREATH PHYSIOLOGY, NFPA 1982 P.A.S.S. & WORKLOAD METRICS
+# =============================================================================
+
+func set_workload_metrics(
+		exertion_01: float,
+		temp_c: float = 22.0,
+		carrying_victim: bool = false,
+		tool_impulse: float = 0.0,
+		is_moving: bool = false,
+		high_stress: bool = false) -> void:
+	## Live physiology inputs: firefighter workload, ambient heat, burden & motion.
+	## Smooth inertia is applied each frame in _update_physiology().
+	var e := clampf(exertion_01, 0.0, 1.0)
+	if carrying_victim:
+		e = maxf(e, 0.55)
+	if temp_c > 100.0:
+		e = clampf(e + 0.15 * clampf((temp_c - 100.0) / 200.0, 0.0, 1.0), 0.0, 1.0)
+	if tool_impulse > 0.01:
+		e = clampf(e + 0.18 * clampf(tool_impulse, 0.0, 1.5) / 1.5, 0.0, 1.0)
+	if high_stress:
+		e = clampf(e + 0.12, 0.0, 1.0)
+	_workload_target_exertion = e
+	_workload_temp_c = temp_c
+	_workload_carrying_victim = carrying_victim
+	_workload_tool_impulse = tool_impulse
+	_workload_is_moving = is_moving
+	_workload_high_stress = high_stress
+	_workload_is_moving_manual_set = true
+
+
+func reset_pass_alarm() -> void:
+	## Explicitly reset PASS back to ARMED (while On Air) or OFF (otherwise).
+	pass_motionless_sec = 0.0
+	_pass_blink_t = 0.0
+	if is_on_air:
+		_set_pass_state(PassState.ARMED)
+	else:
+		_set_pass_state(PassState.OFF)
+
+
+func trigger_manual_pass_panic() -> void:
+	## Manual red panic-button activation -> immediate FULL ALARM.
+	if not is_on_air:
+		return
+	_set_pass_state(PassState.FULL_ALARM)
+
+
+func get_scba_pass_telemetry() -> Dictionary:
+	return {
+		"on_air": is_on_air,
+		"air_psi": air_psi,
+		"air_frac": clampf(air_psi / AIR_MAX_PSI, 0.0, 1.0),
+		"breath_rate_bpm": breath_rate_bpm,
+		"heart_rate_bpm": heart_rate_bpm,
+		"exertion_01": current_exertion,
+		"exhale_fog_pulse": exhale_fog_pulse,
+		"pass_state": pass_state,
+		"pass_state_name": _pass_state_name(pass_state),
+		"pass_motionless_sec": pass_motionless_sec,
+		"vibralert_active": is_on_air and air_psi <= AIR_LOW_WARN_PSI,
+		"pass_led_color": pass_led_color,
+		"pass_led_energy": pass_led_energy,
+	}
+
+
+static func _pass_state_name(st: int) -> String:
+	match st:
+		PassState.OFF: return "OFF"
+		PassState.ARMED: return "ARMED"
+		PassState.PRE_ALARM: return "PRE_ALARM"
+		PassState.FULL_ALARM: return "FULL_ALARM"
+	return "OFF"
+
+
+# =============================================================================
 # PER-FRAME UPDATE & DETERMINISTIC STEPPER
 # =============================================================================
 
@@ -424,8 +557,24 @@ func step_animation(delta: float) -> void:
 		# Keep first-person camera clear of torso/helmet/mask wearables
 		_sync_first_person_occlusion()
 
+	# Smooth physiology inertia runs every frame (even off air, to recover heart rate!)
+	_update_physiology(delta)
+
+	# Decay the exhale fog pulse smoothly
+	if exhale_fog_pulse > 0.0:
+		exhale_fog_pulse = maxf(0.0, exhale_fog_pulse - delta * 1.35)
+
 	if is_on_air and _anim_mode == AnimMode.NONE:
 		_update_on_air_consumption(delta)
+		_update_pass_state(delta)
+		_update_pass_led_visual(delta)
+	else:
+		# Off air: PASS is OFF, LED dimmed
+		if pass_state != PassState.OFF:
+			_set_pass_state(PassState.OFF)
+		pass_led_energy = 0.0
+		pass_motionless_sec = 0.0
+		_push_led_to_character()
 
 	if _anim_mode == AnimMode.NONE:
 		return
@@ -905,40 +1054,194 @@ static func _envelope(t: float, dur: float, fade_in: float, fade_out: float) -> 
 # =============================================================================
 
 func _update_on_air_consumption(delta: float) -> void:
-	var prev_psi := air_psi
-	air_psi = maxf(0.0, air_psi - AIR_BURN_PSI_PER_SEC * delta)
-	if int(prev_psi / 25.0) != int(air_psi / 25.0):
-		air_psi_changed.emit(air_psi)
-
 	if air_psi <= 0.0:
-		is_on_air = false
-		_show_regulator = false
-		_apply_wearables()
-		if _breath_player and _breath_player.playing:
-			_breath_player.stop()
-		current_stage_text = "SCBA AIR DEPLETED (0 PSI) — Swap Bottle at Chief C4!"
-		donning_stage_changed.emit(current_stage_text)
-		on_air_state_changed.emit(false)
+		_on_air_starvation()
 		return
 
-	# Rhythmic 3M Scott EZ-Flo+ inhalation / exhalation breathing audio cycle (~3.2s per breath)
-	_breath_t -= delta
-	if _breath_t <= 0.0:
-		if _breath_phase == 0:
-			_breath_phase = 1
-			_breath_t = 1.45
-			_play_breath(_wav_breath_in, -14.5)
-		else:
-			_breath_phase = 0
-			_breath_t = 1.85
-			_play_breath(_wav_breath_out, -15.5)
+	# ---- Breath-by-breath cycle ----
+	var cycle_len: float = 60.0 / maxf(breath_rate_bpm, 1.0)
+	_last_breath_cycle_len = cycle_len
+	_breath_cycle_t += delta
+	if _breath_cycle_t >= cycle_len:
+		_breath_cycle_t -= cycle_len
+	var inhale_end := cycle_len * BREATH_INHALE_FRAC
+	var want_inhaling := _breath_cycle_t < inhale_end
 
-	# NFPA 25% Scott Vibralert low-air warning pulse!
-	if air_psi <= AIR_LOW_WARN_PSI:
-		_vibralert_t -= delta
-		if _vibralert_t <= 0.0:
-			_vibralert_t = 4.5
-			_play_sfx(_wav_vibralert, -11.0, 1.0)
+	if want_inhaling and not _breath_is_inhaling:
+		# ---- Start INHALE: drop PSI by one full breath's worth & play audio ----
+		_breath_is_inhaling = true
+		var psi_per_breath: float = lerpf(REST_PSI_PER_BREATH, MAX_PSI_PER_BREATH, current_exertion)
+		var prev_psi := air_psi
+		air_psi = maxf(0.0, air_psi - psi_per_breath)
+		_pending_inhale_psi_drop = prev_psi - air_psi
+		var low_air: bool = air_psi <= AIR_LOW_WARN_PSI
+		if pass_audio:
+			pass_audio.play_scba_inhale(current_exertion, low_air)
+		# Legacy inhale fallback (kept so existing UI reacts)
+		_play_breath(_wav_breath_in, lerpf(-15.0, -9.0, current_exertion))
+		air_psi_changed.emit(air_psi)
+		breath_event.emit("inhale", _pending_inhale_psi_drop, breath_rate_bpm, current_exertion)
+		# Vibralert pulses once per inhale when <= 33%
+		if low_air:
+			var severity: float = clampf(1.0 - (air_psi / AIR_LOW_WARN_PSI), 0.0, 1.0)
+			if pass_audio:
+				pass_audio.play_vibralert_pulse(severity)
+			_play_sfx(_wav_vibralert, lerpf(-12.0, -6.0, severity), 1.0)
+		if air_psi <= 0.0:
+			_on_air_starvation()
+			return
+	elif not want_inhaling and _breath_is_inhaling:
+		# ---- Start EXHALE: PSI holds flat, trigger mask-fog pulse & audio ----
+		_breath_is_inhaling = false
+		exhale_fog_pulse = clampf(0.35 + 0.55 * current_exertion, 0.0, 1.0)
+		if pass_audio:
+			pass_audio.play_scba_exhale(current_exertion)
+		_play_breath(_wav_breath_out, lerpf(-16.0, -11.0, current_exertion))
+		breath_event.emit("exhale", 0.0, breath_rate_bpm, current_exertion)
+
+
+func _on_air_starvation() -> void:
+	is_on_air = false
+	_show_regulator = false
+	_apply_wearables()
+	if _breath_player and _breath_player.playing:
+		_breath_player.stop()
+	if pass_audio:
+		pass_audio.play_air_starvation_gasp()
+		pass_audio.set_pass_alarm_mode(PassAndScbaAudio.MODE_OFF)
+	current_stage_text = "SCBA AIR DEPLETED (0 PSI) — Swap Bottle at Chief C4!"
+	donning_stage_changed.emit(current_stage_text)
+	on_air_state_changed.emit(false)
+	_set_pass_state(PassState.OFF)
+
+
+func _update_physiology(delta: float) -> void:
+	# Smoothly approach target exertion with asymmetric inertia (ramps up faster than down)
+	var target := _workload_target_exertion if is_on_air else 0.0
+	var k: float = 0.55 if target > current_exertion else 0.22
+	current_exertion = lerpf(current_exertion, target, clampf(k * delta, 0.0, 1.0))
+	# Breath rate & heart rate track exertion with gentle lag
+	var target_bpm: float = lerpf(REST_BPM, MAX_BPM, current_exertion)
+	var target_hr: float = lerpf(REST_HR_BPM, MAX_HR_BPM, current_exertion)
+	breath_rate_bpm = lerpf(breath_rate_bpm, target_bpm, clampf(0.85 * delta, 0.0, 1.0))
+	heart_rate_bpm = lerpf(heart_rate_bpm, target_hr, clampf(0.60 * delta, 0.0, 1.0))
+
+
+func _detect_motion() -> bool:
+	# Manual override wins when set via set_workload_metrics()
+	if _workload_is_moving_manual_set:
+		return _workload_is_moving
+	# Fallback: inspect player velocity / look delta
+	if _player == null:
+		return false
+	var moved := false
+	var vel_node: Variant = _player.get("velocity")
+	if vel_node is Vector3:
+		if (vel_node as Vector3).length() > PASS_MOTION_VEL_THRESHOLD:
+			moved = true
+	if _character != null and _character.Head:
+		var eul := _character.Head.quaternion.get_euler()
+		if absf(eul.x - _last_head_pitch) > PASS_LOOK_DELTA_THRESHOLD \
+				or absf(eul.y - _last_head_yaw) > PASS_LOOK_DELTA_THRESHOLD:
+			moved = true
+		_last_head_pitch = eul.x
+		_last_head_yaw = eul.y
+	return moved
+
+
+func _update_pass_state(delta: float) -> void:
+	var moving := _detect_motion()
+	match pass_state:
+		PassState.OFF:
+			# Newly on-air: arm PASS, play arm chirp
+			_set_pass_state(PassState.ARMED)
+			pass_motionless_sec = 0.0
+			if pass_audio:
+				pass_audio.play_pass_arm_chirp()
+		PassState.ARMED:
+			if moving:
+				pass_motionless_sec = 0.0
+			else:
+				pass_motionless_sec += delta
+				if pass_motionless_sec >= PASS_PRE_ALARM_SEC:
+					_set_pass_state(PassState.PRE_ALARM)
+		PassState.PRE_ALARM:
+			if moving:
+				# Any movement resets immediately back to ARMED
+				pass_motionless_sec = 0.0
+				_set_pass_state(PassState.ARMED)
+				if pass_audio:
+					pass_audio.play_pass_motion_reset_chirp()
+			else:
+				pass_motionless_sec += delta
+				if pass_motionless_sec >= PASS_FULL_ALARM_SEC:
+					_set_pass_state(PassState.FULL_ALARM)
+		PassState.FULL_ALARM:
+			# Full alarm does NOT auto-clear on jiggle; only reset_pass_alarm / coming off air
+			pass_motionless_sec += delta
+
+
+func _set_pass_state(new_state: int) -> void:
+	if new_state == pass_state:
+		return
+	var was_full := pass_state == PassState.FULL_ALARM
+	var was_armed_or_pre := pass_state == PassState.ARMED or pass_state == PassState.PRE_ALARM
+	pass_state = new_state
+	if pass_audio:
+		match new_state:
+			PassState.OFF:
+				pass_audio.set_pass_alarm_mode(PassAndScbaAudio.MODE_OFF)
+				if was_armed_or_pre:
+					pass_audio.play_pass_disarm_chirp()
+			PassState.ARMED:
+				pass_audio.set_pass_alarm_mode(PassAndScbaAudio.MODE_ARMED)
+			PassState.PRE_ALARM:
+				pass_audio.set_pass_alarm_mode(PassAndScbaAudio.MODE_PRE_ALARM)
+			PassState.FULL_ALARM:
+				pass_audio.set_pass_alarm_mode(PassAndScbaAudio.MODE_FULL_ALARM)
+	pass_state_changed.emit(_pass_state_name(new_state), new_state)
+	if new_state == PassState.FULL_ALARM and not was_full:
+		var pos := Vector3.ZERO
+		if _player != null:
+			var p: Variant = _player.get("global_position")
+			if p is Vector3:
+				pos = p as Vector3
+		pass_full_alarm_triggered.emit(pos)
+
+
+func _update_pass_led_visual(delta: float) -> void:
+	_pass_blink_t += delta
+	match pass_state:
+		PassState.ARMED:
+			# Green @ 1 Hz slow blink
+			var blink: float = 0.5 + 0.5 * sin(TAU * 1.0 * _pass_blink_t)
+			pass_led_color = Color(0.12, 1.0, 0.38)
+			pass_led_energy = lerpf(0.3, 1.2, blink)
+		PassState.PRE_ALARM:
+			# Alternating amber/red @ 3 Hz
+			var phase: float = sin(TAU * 3.0 * _pass_blink_t)
+			if phase >= 0.0:
+				pass_led_color = Color(1.0, 0.72, 0.08)
+			else:
+				pass_led_color = Color(1.0, 0.18, 0.08)
+			pass_led_energy = lerpf(1.0, 3.0, 0.5 + 0.5 * absf(phase))
+		PassState.FULL_ALARM:
+			# Alternating crimson/amber @ 6 Hz, HDR brightness
+			var phase: float = sin(TAU * 6.0 * _pass_blink_t)
+			if phase >= 0.0:
+				pass_led_color = Color(1.0, 0.04, 0.04)
+			else:
+				pass_led_color = Color(1.0, 0.65, 0.0)
+			pass_led_energy = 5.5
+		_:
+			pass_led_color = Color(0.1, 0.95, 0.35)
+			pass_led_energy = 0.0
+	_push_led_to_character()
+
+
+func _push_led_to_character() -> void:
+	if _character and _character.has_method("set_pass_led_visual"):
+		_character.call("set_pass_led_visual", pass_state, pass_led_color, pass_led_energy)
 
 
 # =============================================================================

@@ -10,6 +10,8 @@ extends CanvasLayer
 ##
 ## Score (100): turnout 15 + travel 25 + tactical objectives 45 + SCBA discipline 15.
 ## Grade: S >= 95, A >= 85, B >= 70, else C. A failed or abandoned incident is always C.
+## Safety (set_safety_summary): a written reprimand on the call caps the grade at C. Administrative leave or termination
+## makes it F, with no XP or medals for the call. Rescue XP already paid is never taken back.
 ## The career is static, so it outlives this node, and it is saved to user://career_save.json after every
 ## incident. Turnout medals and best_turnout_s only count calls that toned out with Engine 9 in quarters
 ## (`from_quarters` in the call dictionary, true when absent).
@@ -73,7 +75,12 @@ const RANKS: Array[Dictionary] = [
 	{"title": "Captain", "xp": 7000},
 	{"title": "Battalion Chief", "xp": 10000},
 ]
-const GRADE_XP := {"S": 150, "A": 75, "B": 25, "C": 0}
+const GRADE_XP := {"S": 150, "A": 75, "B": 25, "C": 0, "F": 0}
+const SAFE_XP := 150                   # no violation on the call
+const REPRIMAND_XP := -100
+const CITATION_XP := -25               # each violation too small for discipline
+const STANDDOWN_STATUSES: Array[String] = ["ADMIN_LEAVE", "TERMINATED"]
+const SAFETY_LINES_MAX := 3            # lines under the verdict: itemised violations, or two and a count of the rest
 const LOG_LIMIT := 50
 const RECENT_LIMIT := 10
 const SAVE_VERSION := 1
@@ -86,7 +93,7 @@ const COL_BLUE := Color(0.46, 0.78, 1.0)
 const COL_CRIMSON := Color(1.0, 0.32, 0.27)
 const COL_TEXT := Color(0.93, 0.95, 0.99)
 const COL_DIM := Color(0.62, 0.69, 0.79)
-const GRADE_COLORS := {"S": COL_GOLD, "A": COL_EMERALD, "B": COL_BLUE, "C": COL_AMBER}
+const GRADE_COLORS := {"S": COL_GOLD, "A": COL_EMERALD, "B": COL_BLUE, "C": COL_AMBER, "F": COL_CRIMSON}
 
 static var _career: Dictionary = _new_career()
 static var _loaded_path: String = ""
@@ -110,6 +117,7 @@ var _smoke_on_air_sec: float = 0.0
 var _victims_this_call: int = 0
 var _rescue_xp_paid: int = 0           # already in the career; complete_incident must not pay it twice
 var _new_medals: Array[String] = []    # first earned on this call
+var _safety: Dictionary = {}           # latest SafetyAccountabilitySystem summary; empty when nothing reports one
 
 var _open: bool = false
 var _restore_capture: bool = false
@@ -175,6 +183,32 @@ func start_incident(call: Dictionary) -> void:
 	_new_medals.clear()
 	_active = true
 	incident_started.emit(_call)
+
+
+## Latest state of the safety ledger, from SafetyAccountabilitySystem.get_safety_summary(). Call it whenever that changes.
+## Used: safety_status (whole shift), incident_status, incident_violations and incident_liability_usd (this call only).
+func set_safety_summary(summary: Dictionary) -> void:
+	_safety = summary.duplicate(true)
+
+
+## What the ledger does to this call's grade and XP. "monitored" is false when no safety system ever reported.
+func _safety_result() -> Dictionary:
+	var items: Array = _safety.get("incident_violations", [])
+	var shift := str(_safety.get("safety_status", "CLEAR"))
+	var status := shift if STANDDOWN_STATUSES.has(shift) else str(_safety.get("incident_status", shift))
+	var xp := 0
+	if STANDDOWN_STATUSES.has(status):
+		xp = 0
+	elif status == "WRITTEN_REPRIMAND":
+		xp = REPRIMAND_XP
+	elif not items.is_empty():
+		xp = CITATION_XP * items.size()
+	elif not _safety.is_empty():
+		xp = SAFE_XP
+	return {
+		"monitored": not _safety.is_empty(), "status": status, "violations": items, "xp": xp,
+		"liability_usd": int(_safety.get("incident_liability_usd", 0)), "stand_down": STANDDOWN_STATUSES.has(status),
+	}
 
 
 ## Drops the running incident without scoring or logging it. main.gd calls this when the scene is reset.
@@ -355,6 +389,12 @@ func complete_incident(outcome := "MITIGATED") -> Dictionary:
 		+ PTS_SCBA * scba_pct / 100.0
 	score = snappedf(score, 0.1)
 	var grade := grade_for_score(score) if success else "C"
+	var safety := _safety_result()
+	var stood_down: bool = safety["stand_down"]
+	if stood_down:
+		grade = "F"
+	elif safety["status"] == "WRITTEN_REPRIMAND":
+		grade = "C"
 
 	var bonus := 0
 	for key in BONUS_XP:
@@ -363,6 +403,10 @@ func complete_incident(outcome := "MITIGATED") -> Dictionary:
 	var xp := _actions.size() * 25 + bonus
 	if success:
 		xp += 100 + roundi(score * 2.0) + int(GRADE_XP[grade])
+	if stood_down:
+		xp = _rescue_xp_paid
+	elif success or int(safety["xp"]) < 0:
+		xp = maxi(_rescue_xp_paid, xp + int(safety["xp"]))
 
 	var rank_before := _rank_index(int(_career["xp"]) - _rescue_xp_paid)
 	_career["xp"] += xp - _rescue_xp_paid
@@ -381,7 +425,7 @@ func complete_incident(outcome := "MITIGATED") -> Dictionary:
 		_career["lives_saved"] += patients
 	var from_quarters := bool(_call.get("from_quarters", true))
 	var gold := from_quarters and turnout >= 0.0 and turnout < GOLD_TURNOUT_SEC
-	if success:
+	if success and not stood_down:
 		if gold:
 			_award_medal(MEDAL_TURNOUT)
 		if _actions.has("overhaul_complete"):
@@ -418,6 +462,7 @@ func complete_incident(outcome := "MITIGATED") -> Dictionary:
 		"smoke_exposure_sec": _smoke_sec,
 		"scba_pass": scba_pct >= SCBA_PASS_PCT,
 		"patients_treated": patients,
+		"safety": safety,
 		"promoted": _rank_index(int(_career["xp"])) > rank_before,
 		"rank": str(RANKS[_rank_index(int(_career["xp"]))]["title"]),
 	}
@@ -461,7 +506,7 @@ static func _new_career() -> Dictionary:
 	return {
 		"xp": 0, "calls_completed": 0, "calls_failed": 0, "fastest_turnout_sec": -1.0,
 		"fires_knocked_down": 0, "lives_saved": 0, "victims_rescued": 0, "medals": [],
-		"grades": {"S": 0, "A": 0, "B": 0, "C": 0}, "log": [],
+		"grades": {"S": 0, "A": 0, "B": 0, "C": 0, "F": 0}, "log": [],
 	}
 
 
@@ -526,7 +571,7 @@ func set_demo_career_preview(active: bool) -> void:
 		_career.merge({
 			"xp": 680, "calls_completed": 4, "fastest_turnout_sec": 41.0, "fires_knocked_down": 2, "lives_saved": 3,
 			"victims_rescued": 3, "medals": [MEDAL_TURNOUT, MEDAL_LIFESAVER, MEDAL_OVERHAUL],
-			"grades": {"S": 1, "A": 2, "B": 1, "C": 0},
+			"grades": {"S": 1, "A": 2, "B": 1, "C": 0, "F": 0},
 		}, true)
 		_shift_xp = 680
 		_shift_calls = 4
@@ -766,6 +811,8 @@ func _build_card(s: Dictionary) -> PanelContainer:
 	else:
 		_text(vb, "No smoke exposure on this call", 14, COL_DIM)
 
+	_safety_section(vb, s["safety"], s["success"])
+
 	# Career
 	var c := get_shift_summary()
 	_section(vb, "STATION 9 CAREER & SHIFT XP")
@@ -796,6 +843,52 @@ func _build_card(s: Dictionary) -> PanelContainer:
 	btn.pressed.connect(close_debrief)
 	vb.add_child(btn)
 	return card
+
+
+func _safety_section(parent: Node, r: Dictionary, success: bool) -> void:
+	_section(parent, "SAFETY & NFPA 1500 COMPLIANCE")
+	var items: Array = r["violations"]
+	if not r["monitored"]:
+		_text(parent, "Not monitored on this call", 14, COL_DIM)
+		return
+	if items.is_empty() and not r["stand_down"]:
+		_text(parent, "ZERO VIOLATIONS — EXEMPLARY SAFETY" + (" (+%d XP)" % SAFE_XP if success else ""), 15, COL_EMERALD)
+		return
+	var col := COL_CRIMSON if r["stand_down"] else COL_AMBER
+	var verdict := "%d CITATION%s  (%d XP)" % [items.size(), "" if items.size() == 1 else "S", r["xp"]]
+	if r["stand_down"]:
+		verdict = "F — STAND DOWN  ·  %s  (no XP or medals)" % ("CAREER TERMINATED" if r["status"] == "TERMINATED" else "ADMINISTRATIVE LEAVE")
+	elif r["status"] == "WRITTEN_REPRIMAND":
+		verdict = "FORMAL WRITTEN REPRIMAND  ·  grade capped at C  (%d XP)" % r["xp"]
+	var head := HBoxContainer.new()
+	parent.add_child(head)
+	_text(head, verdict, 15, col).size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_text(head, "Liability %s" % _usd(r["liability_usd"]), 15, col)
+	var lines := VBoxContainer.new()
+	lines.add_theme_constant_override("separation", 1)
+	parent.add_child(lines)
+	var shown := items.size() if items.size() <= SAFETY_LINES_MAX else SAFETY_LINES_MAX - 1
+	for v: Dictionary in items.slice(0, shown):
+		var hb := HBoxContainer.new()
+		lines.add_child(hb)
+		var l := _text(hb, str(v.get("title", "Safety violation")), 13, COL_TEXT)
+		l.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		l.clip_text = true
+		l.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+		_text(hb, _usd(int(v.get("cost_usd", 0))), 13, col)
+	if items.is_empty():
+		_text(lines, "Carried over from an earlier incident on this shift", 13, COL_DIM)
+	elif shown < items.size():
+		_text(lines, "and %d more, included in the total" % (items.size() - shown), 13, COL_DIM)
+
+
+static func _usd(amount: int) -> String:
+	var digits := str(absi(amount))
+	var out := ""
+	while digits.length() > 3:
+		out = "," + digits.right(3) + out
+		digits = digits.left(-3)
+	return ("-$" if amount < 0 else "$") + digits + out
 
 
 func _time_row(parent: Node, label: String, sec: float, bench: float, passed: bool) -> void:

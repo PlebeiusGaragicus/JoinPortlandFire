@@ -21,6 +21,8 @@ const MIN_SPAWN_GAP := 28.0
 const PERCEPTION_STRIDE := 3        # each vehicle re-evaluates its surroundings every 3rd physics tick
 const STANDSTILL_GAP := 2.4
 const COMFORT_BRAKE := 5.0
+const OBSTACLE_STOP_MARGIN := 4.5   # bumper-to-obstacle stopping gap (>= 4.0 m short of fallen trees / geysers)
+const OBSTACLE_SENSE_DIST := 48.0   # lookahead beyond obstacle radius + half_len
 const YIELD_RADIUS := 34.0          # traffic eases off this close to a parked rig with its strobes on
 
 # Code 3: what traffic does for Engine 9 running with strobes or siren
@@ -99,6 +101,42 @@ const CAR_MODELS := [
 	["res://assets_v4/v10_veh_pfr_battalion.glb", 2.02, 1.92, 0.98, 11.6, 1.06, 0.94],
 	["res://assets_v4/v10_veh_delivery_van.glb", 2.15, 2.65, 1.04, 10.4, 0.84, 0.88],
 ]
+## V15K Museum-Grade Multi-Part Real Portland Fleet: every GLB holds the exact 19-node hierarchy (Chassis_Body,
+## Interior_Cabin, Engine_Bay, Bumper_Front/Rear, Hood, Trunk_Tailgate, Door_FL/FR/RL/RR, Windshield, Wheel_FL/FR/RL/RR,
+## Airbag_Driver/Passenger/Curtain). When a GLB is missing or incomplete, traffic gracefully falls back to V15K_FALLBACK.
+const V15K_CAR_MODELS := [
+	["res://assets_v4/v15_car_subaru_outback.glb", 1.88, 1.72, 0.92, 11.4, 0.86, 0.73],
+	["res://assets_v4/v15_car_toyota_prius.glb", 1.80, 1.45, 0.88, 11.5, 0.97, 0.65],
+	["res://assets_v4/v15_car_honda_crv.glb", 1.90, 1.75, 0.93, 11.3, 0.92, 0.75],
+	["res://assets_v4/v15_car_rivian_r1s.glb", 2.04, 1.92, 0.99, 11.8, 1.14, 1.04],
+	["res://assets_v4/v15_car_ford_f150.glb", 2.08, 1.98, 1.00, 11.5, 1.08, 0.94],
+	["res://assets_v4/v15_car_sprinter_van.glb", 2.16, 2.68, 1.05, 10.4, 0.84, 0.88],
+]
+const V15K_PARTS := ["Chassis_Body", "Interior_Cabin", "Engine_Bay", "Bumper_Front", "Bumper_Rear", "Hood", "Trunk_Tailgate",
+	"Door_FL", "Door_FR", "Door_RL", "Door_RR", "Windshield", "Wheel_FL", "Wheel_FR", "Wheel_RL", "Wheel_RR",
+	"Airbag_Driver", "Airbag_Passenger", "Airbag_Curtain"]
+const V15K_WHEELS := ["Wheel_FL", "Wheel_FR", "Wheel_RL", "Wheel_RR"]
+const V15K_AIRBAGS := ["Airbag_Driver", "Airbag_Passenger", "Airbag_Curtain"]
+## Which legacy v10 body stands in for each V15K car while its GLB is not yet imported.
+const V15K_FALLBACK := {
+	"res://assets_v4/v15_car_subaru_outback.glb": "res://assets_v4/v10_veh_subaru_outback.glb",
+	"res://assets_v4/v15_car_toyota_prius.glb": "res://assets_v4/v10_veh_toyota_prius.glb",
+	"res://assets_v4/v15_car_honda_crv.glb": "res://assets_v4/v10_veh_subaru_outback.glb",
+	"res://assets_v4/v15_car_rivian_r1s.glb": "res://assets_v4/v10_veh_rivian_suv.glb",
+	"res://assets_v4/v15_car_ford_f150.glb": "res://assets_v4/v10_veh_pfr_battalion.glb",
+	"res://assets_v4/v15_car_sprinter_van.glb": "res://assets_v4/v10_veh_delivery_van.glb",
+}
+## Authentic per-model Portland paint palettes tinted onto the Car_Paint material per instance.
+const V15K_PAINTS := {
+	"res://assets_v4/v15_car_subaru_outback.glb": [Color(0.22, 0.40, 0.54), Color(0.18, 0.28, 0.16), Color(0.93, 0.93, 0.93)],
+	"res://assets_v4/v15_car_toyota_prius.glb": [Color(0.72, 0.74, 0.76), Color(0.56, 0.70, 0.66), Color(0.14, 0.15, 0.16)],
+	"res://assets_v4/v15_car_honda_crv.glb": [Color(0.38, 0.39, 0.42), Color(0.52, 0.06, 0.06), Color(0.09, 0.12, 0.22)],
+	"res://assets_v4/v15_car_rivian_r1s.glb": [Color(0.76, 0.74, 0.70), Color(0.10, 0.22, 0.14), Color(0.94, 0.94, 0.94)],
+	"res://assets_v4/v15_car_ford_f150.glb": [Color(0.07, 0.12, 0.26), Color(0.95, 0.95, 0.95), Color(0.52, 0.08, 0.05), Color(0.04, 0.04, 0.05)],
+	"res://assets_v4/v15_car_sprinter_van.glb": [Color(0.95, 0.95, 0.95), Color(0.74, 0.74, 0.76), Color(0.22, 0.22, 0.24)],
+}
+const V15K_STEER_MAX := 0.45
+const V15K_STEER_GAIN := 0.45
 const BUS_MODEL := ["res://assets_v4/v15_trimet_walkin_bus.glb", 2.59, 3.15, 1.295, 9.2, 1.10, 0.83]
 const BUS_MODEL_V10 := ["res://assets_v4/v10_veh_trimet_bus.glb", 2.52, 3.05, 1.24, 9.2, 0.88, 0.78]
 const BUS_MODEL_FALLBACK := ["res://assets_v4/portland_trimet_bus.glb", 3.08, 3.20, 1.30, 9.2]
@@ -404,6 +442,16 @@ class AIVehicle:
 	var shadows_on: bool = true
 	var turn_state: int = -1         # bit 0 = left lamp lit, bit 1 = right
 	var rig: BusRig                  # walk-in TriMet buses only
+	# V15K Multi-Part Real Portland Fleet: cached 19-node parts, live-spinning steering wheels & stowed SRS airbags.
+	var v15k: bool = false
+	var v15k_parts: Dictionary = {}                    # part name (see V15K_PARTS) -> Node3D on this instance
+	var wheel_nodes: Array[Node3D] = []                # [FL, FR, RL, RR]
+	var wheel_radius: float = 0.34
+	var wheel_spin: float = 0.0                        # accumulated rolling angle
+	var steer_cur: float = 0.0                         # smoothed steer angle on FL/FR
+	var prev_yaw: float = 0.0                          # to derive yaw rate for steering
+	var airbag_nodes: Array[Node3D] = []               # stowed on intact cars (hidden), unhidden on crash
+	var car_paint_mat: StandardMaterial3D              # per-instance duplicate tinted with V15K_PAINTS
 
 	func clear_maneuver() -> void:
 		lat = 0.0
@@ -425,6 +473,13 @@ var vehicles: Array[AIVehicle] = []
 ## Crashed vehicles every driver must stop for: struck AI vehicles plus MVC scene wrecks. Owned by VehicleCrashPhysics.
 var wrecks: Array[AIVehicle] = []
 var crash_physics: VehicleCrashPhysics
+
+var _road_obstacles: Dictionary = {}                          # id -> Vector3(x, z, radius)
+var _obstacle_xz_r: PackedVector3Array = PackedVector3Array() # flat (x, z, radius) cache for <10 us/frame hot path
+var _obs_min_x: float = INF
+var _obs_max_x: float = -INF
+var _obs_min_z: float = INF
+var _obs_max_z: float = -INF
 
 var _models: Dictionary = {}          # glb path -> {scene, scale, half_len, tail, head}
 var _placed: PackedVector2Array = PackedVector2Array()
@@ -484,9 +539,37 @@ func spawn_traffic(wd: WorldData, e9: Engine9Controller, wx: WeatherLightingCont
 		return
 	_build_light_materials()
 	var cars: Array = []
-	for spec: Array in CAR_MODELS:
+	var v15k_paths: Dictionary = {}
+	# V15K Museum-Grade Multi-Part Real Portland Fleet: preferred primary civilian road fleet. Each missing GLB
+	# gracefully degrades to its V15K_FALLBACK v10 stand-in so headless tests never break before --import.
+	for spec: Array in V15K_CAR_MODELS:
 		if _prepare_model(spec):
 			cars.append(spec)
+			v15k_paths[str(spec[0])] = true
+		else:
+			var fb_path: String = V15K_FALLBACK.get(str(spec[0]), "")
+			if fb_path != "":
+				var fb_spec: Array = spec.duplicate()
+				fb_spec[0] = fb_path
+				if _prepare_model(fb_spec):
+					var already := false
+					for c: Array in cars:
+						if str(c[0]) == fb_path:
+							already = true
+							break
+					if not already:
+						cars.append(fb_spec)
+	for spec: Array in CAR_MODELS:
+		if v15k_paths.has(str(spec[0])):
+			continue
+		if _prepare_model(spec):
+			var already := false
+			for c: Array in cars:
+				if str(c[0]) == str(spec[0]):
+					already = true
+					break
+			if not already:
+				cars.append(spec)
 	if cars.is_empty():
 		push_warning("TrafficManager: no car models available")
 		return
@@ -851,6 +934,8 @@ func _build_body(v: AIVehicle, spec: Array, headsign: String, tag: String) -> vo
 	inst.scale = model["scale"]
 	if model["walk_in"]:
 		_build_walk_in(v, body, inst, headsign)
+	if bool(model.get("v15k", false)):
+		_build_v15k(v, inst, str(spec[0]))
 	var box := BoxShape3D.new()
 	box.size = size
 	var cs := CollisionShape3D.new()
@@ -931,7 +1016,16 @@ func _prepare_model(spec: Array) -> bool:
 				push_warning("TrafficManager: %s has no %s, using the older bus" % [path, part])
 				root.free()
 				return false
-	var entry := {"scene": sc, "scale": scl, "half_len": ab.size.z * 0.5, "tail": null, "head": null, "walk_in": walk_in}
+	var v15k := path.contains("v15_car_")
+	if v15k:
+		for part: String in V15K_PARTS:
+			if root.find_child(part, true, false) == null:
+				push_warning("TrafficManager: %s missing V15K part %s — falling back to v10 stand-in" % [path, part])
+				root.free()
+				return false
+		# Multi-part V15K cars are built to size in Blender; trust their native dimensions.
+		scl = Vector3.ONE
+	var entry := {"scene": sc, "scale": scl, "half_len": ab.size.z * 0.5, "tail": null, "head": null, "walk_in": walk_in, "v15k": v15k}
 	if spec != CYCLIST_MODEL:
 		var is_bus := spec == _bus_spec
 		var h: float = spec[2]
@@ -1178,6 +1272,10 @@ func _physics_process(delta: float) -> void:
 			_refresh_vehicle(i)
 			if v.rig != null:
 				_roll_wheels(v, v.cur_speed * delta)
+			if v.v15k:
+				_spin_v15k_wheels(v, v.cur_speed * delta, delta)
+		elif v.v15k:
+			_spin_v15k_wheels(v, 0.0, delta)
 	_turn_rider()
 	if _tick % 6 == 0:
 		_refresh_bus_prompt()
@@ -1412,6 +1510,13 @@ func _is_stream_slot_clear(p2: Vector2, focus2: Vector2, ignore_idx: int) -> boo
 		var ep := engine9_ref.global_position if engine9_ref.is_inside_tree() else engine9_ref.position
 		if Vector2(ep.x, ep.z).distance_squared_to(p2) < gap2:
 			return false
+	if not _road_obstacles.is_empty():
+		for obs: Vector3 in _obstacle_xz_r:
+			var keep := MIN_SPAWN_GAP + obs.z
+			var ox := obs.x - p2.x
+			var oz := obs.y - p2.y
+			if ox * ox + oz * oz < keep * keep:
+				return false
 	return true
 
 
@@ -1542,6 +1647,13 @@ func _perceive(i: int, dt: float) -> void:
 	if not wrecks.is_empty():
 		limit = _avoid_wrecks(v, p, f, r, limit)
 
+	var obstacle_blocked := false
+	if not _obstacle_xz_r.is_empty() and p.x >= _obs_min_x and p.x <= _obs_max_x and p.y >= _obs_min_z and p.y <= _obs_max_z:
+		var obs_lim := _avoid_road_obstacles(v, p, f, r)
+		if obs_lim < limit:
+			limit = obs_lim
+		obstacle_blocked = obs_lim <= 0.5
+
 	if engine9_ref != null:
 		var e9_res := _react_to_engine9(v, p, f, r, limit, shift)
 		limit = e9_res.x
@@ -1647,6 +1759,9 @@ func _perceive(i: int, dt: float) -> void:
 			sig_mode = 2
 		elif shift < -0.18 and v.lat > shift + 0.05:
 			sig_mode = 1
+	# Flash 4-way amber hazards when halted short of a fallen tree or other dynamic road obstacle.
+	if obstacle_blocked and v.cur_speed < 0.8:
+		sig_mode = 3
 	v.signal_mode = sig_mode
 
 	v.target_spd = maxf(limit, 0.0)
@@ -2030,6 +2145,85 @@ func _roll_wheels(v: AIVehicle, dist: float) -> void:
 		w.rotation.x = wrapf(w.rotation.x - dist / BUS_WHEEL_R, -PI, PI)
 
 
+# --- V15K Multi-Part Real Portland Fleet ----------------------------------------------------------------------------
+
+func _build_v15k(v: AIVehicle, inst: Node3D, path: String) -> void:
+	## Cache the 19 museum-grade sculpted parts, stow the SRS airbags, clone Car_Paint per instance and tint it with an
+	## authentic Portland palette from V15K_PAINTS. Called once per traffic car during _build_body.
+	v.v15k = true
+	v.prev_yaw = 0.0
+	for nm: String in V15K_PARTS:
+		var node := inst.find_child(nm, true, false) as Node3D
+		if node != null:
+			v.v15k_parts[nm] = node
+	for nm: String in V15K_WHEELS:
+		var w := v.v15k_parts.get(nm) as Node3D
+		if w != null:
+			v.wheel_nodes.append(w)
+	if not v.wheel_nodes.is_empty():
+		v.wheel_radius = maxf(_v15k_wheel_radius(v.wheel_nodes[0]), 0.18)
+	for nm: String in V15K_AIRBAGS:
+		var ab := v.v15k_parts.get(nm) as Node3D
+		if ab != null:
+			ab.visible = false
+			v.airbag_nodes.append(ab)
+	_apply_v15k_paint(v, inst, path)
+
+
+static func _v15k_wheel_radius(wheel: Node3D) -> float:
+	## Largest half-height across the wheel node's visible meshes; used for roll speed on that wheel.
+	var r := 0.0
+	for c in wheel.get_children():
+		if c is MeshInstance3D and (c as MeshInstance3D).mesh != null:
+			var ab := (c as MeshInstance3D).mesh.get_aabb()
+			r = maxf(r, ab.size.y * 0.5)
+			r = maxf(r, ab.size.z * 0.5)
+	return r if r > 0.0 else 0.34
+
+
+func _apply_v15k_paint(v: AIVehicle, inst: Node3D, path: String) -> void:
+	## Duplicate the Car_Paint material onto THIS instance only, then tint to the picked V15K palette colour.
+	var palette: Array = V15K_PAINTS.get(path, [])
+	if palette.is_empty():
+		return
+	var col: Color = palette[(vehicles.size() + hash(path)) % palette.size()]
+	v.car_paint_mat = null
+	var meshes: Array[MeshInstance3D] = []
+	_collect_meshes(inst, meshes)
+	for mi in meshes:
+		if mi.mesh == null:
+			continue
+		for s in range(mi.mesh.get_surface_count()):
+			var mat := mi.mesh.surface_get_material(s)
+			if mat is StandardMaterial3D and (mat as StandardMaterial3D).resource_name == "Car_Paint":
+				if v.car_paint_mat == null:
+					v.car_paint_mat = mat.duplicate() as StandardMaterial3D
+					v.car_paint_mat.albedo_color = col
+					v.car_paint_mat.metallic = maxf(v.car_paint_mat.metallic, 0.45)
+					v.car_paint_mat.clearcoat_enabled = true
+					v.car_paint_mat.clearcoat = 1.0
+					v.car_paint_mat.clearcoat_roughness = 0.05
+				mi.set_surface_override_material(s, v.car_paint_mat)
+
+
+func _spin_v15k_wheels(v: AIVehicle, dist: float, delta: float) -> void:
+	## Real spinning & steering animation for every V15K car: all four wheels roll at road speed, FL/FR steer into turns.
+	if v.wheel_nodes.size() < 4:
+		return
+	v.wheel_spin = wrapf(v.wheel_spin - dist / v.wheel_radius, -TAU, TAU)
+	# Yaw rate from two transform snapshots, lightly smoothed. Chord over delta so sharper turns steer further.
+	var cur_yaw := v.body.transform.basis.get_euler().y
+	var dy := wrapf(cur_yaw - v.prev_yaw, -PI, PI)
+	var yaw_rate := dy / maxf(delta, 0.0001)
+	v.prev_yaw = cur_yaw
+	var target := clampf(yaw_rate * V15K_STEER_GAIN, -V15K_STEER_MAX, V15K_STEER_MAX)
+	v.steer_cur = lerpf(v.steer_cur, target, clampf(delta * 6.0, 0.0, 1.0))
+	v.wheel_nodes[0].rotation = Vector3(v.wheel_spin, v.steer_cur, 0.0)
+	v.wheel_nodes[1].rotation = Vector3(v.wheel_spin, v.steer_cur, 0.0)
+	v.wheel_nodes[2].rotation = Vector3(v.wheel_spin, 0.0, 0.0)
+	v.wheel_nodes[3].rotation = Vector3(v.wheel_spin, 0.0, 0.0)
+
+
 func _turn_rider() -> void:
 	## The floor carries the rider's feet; this turns their view with the bus through bends.
 	if _player_bus == null or _player == null or not is_instance_valid(_player) or _player_bus.crashed or not "look_yaw" in _player:
@@ -2187,6 +2381,71 @@ func get_bus_carry_delta(pos: Vector3) -> Vector3:
 	if v == null:
 		return Vector3.ZERO
 	return v.body.transform * (v.rig.prev_xf.affine_inverse() * pos) - pos
+
+
+# --- Dynamic Road Obstacles (fallen trees, sheared hydrant geysers, scene hazards) ------------------------------
+
+func register_road_obstacle(id: String, pos: Vector3, radius: float = 3.2) -> void:
+	## Register a dynamic road hazard (e.g., fallen tree trunk or sheared hydrant geyser) that halts AI traffic.
+	_road_obstacles[id] = Vector3(pos.x, pos.z, maxf(radius, 0.5))
+	_rebuild_road_obstacle_cache()
+
+
+func clear_road_obstacle(id: String) -> void:
+	## Remove a cleared road hazard (e.g., bucked tree or shut-off hydrant) so queued AI traffic resumes.
+	if _road_obstacles.erase(id):
+		_rebuild_road_obstacle_cache()
+
+
+func clear_all_road_obstacles() -> void:
+	_road_obstacles.clear()
+	_obstacle_xz_r.clear()
+	_obs_min_x = INF
+	_obs_max_x = -INF
+	_obs_min_z = INF
+	_obs_max_z = -INF
+
+
+func _rebuild_road_obstacle_cache() -> void:
+	_obstacle_xz_r.resize(_road_obstacles.size())
+	_obs_min_x = INF
+	_obs_max_x = -INF
+	_obs_min_z = INF
+	_obs_max_z = -INF
+	var k := 0
+	for entry in _road_obstacles.values():
+		var obs := entry as Vector3
+		_obstacle_xz_r[k] = obs
+		var pad := OBSTACLE_SENSE_DIST + obs.z + 8.0
+		_obs_min_x = minf(_obs_min_x, obs.x - pad)
+		_obs_max_x = maxf(_obs_max_x, obs.x + pad)
+		_obs_min_z = minf(_obs_min_z, obs.y - pad)
+		_obs_max_z = maxf(_obs_max_z, obs.y + pad)
+		k += 1
+
+
+func _avoid_road_obstacles(v: AIVehicle, p: Vector2, f: Vector2, r: Vector2) -> float:
+	## Brake smoothly to a complete stop >= 4 m short of any registered road obstacle; crawl past adjacent-lane hazards.
+	var limit := INF
+	for obs: Vector3 in _obstacle_xz_r:
+		var ox := obs.x - p.x
+		var oz := obs.y - p.y
+		var rad := obs.z
+		var max_d := OBSTACLE_SENSE_DIST + rad + v.half_len
+		if ox * ox + oz * oz > max_d * max_d:
+			continue
+		var along := ox * f.x + oz * f.y
+		if along <= 0.0:
+			continue
+		var gap := along - v.half_len - rad
+		if gap < -rad:
+			continue
+		var clear := absf(ox * r.x + oz * r.y) - v.half_wid - rad
+		if clear < 0.35:
+			limit = minf(limit, _speed_for_gap(gap - (OBSTACLE_STOP_MARGIN - STANDSTILL_GAP), 0.0))
+		elif clear < 2.8 and gap < 18.0:
+			limit = minf(limit, 4.5)
+	return limit
 
 
 # --- Crashes (driven by VehicleCrashPhysics) --------------------------------------------------------------------

@@ -40,6 +40,17 @@ uniform float opacity = 0.9;
 uniform float history[32];                  // emission strength at evenly spaced past times, newest first
 uniform bool use_history = false;
 
+// V15S reading smoke (modes 1 and 2, shapes 1 and 2). The defaults reproduce the look from before these existed
+uniform bool use_vvdc_history = false;      // shape 2: each puff keeps the colour it left the building with
+uniform vec4 history_rgba[32];              // spaced like history[]: linear albedo rgb, a = density multiplier
+uniform vec4 history_params[32];            // x steam_fraction, y turbulence, z wood_smoke_ratio, w unused
+uniform float steam_fraction : hint_range(0.0, 1.0) = 0.0;   // these three apply when use_vvdc_history is off
+uniform float wood_smoke_ratio : hint_range(0.0, 1.0) = 0.0;
+uniform float turbulence : hint_range(0.0, 1.0) = 0.0;
+uniform float pulse_amp : hint_range(0.0, 1.0) = 0.0;
+uniform float pulse_phase = 0.0;            // rad, integrated on the CPU
+uniform float pulse_rate = 0.0;             // rad/s
+
 // shape 3, also used to dim flames standing in the smoke layer
 uniform mat4 room_from_world = mat4(1.0);
 uniform vec3 room_half = vec3(1.0);
@@ -51,6 +62,11 @@ varying flat vec4 v_data;    // seed, strength, age 0..1, full-screen flag
 varying vec3 v_world;
 varying vec2 v_size;         // card size in metres
 varying flat vec3 v_light;   // xy = sun direction on the card, z = towards the viewer
+varying flat vec4 v_smoke;   // rgb = linear albedo, a = steam fraction
+varying flat float v_turb;
+
+const vec3 STEAM_ALBEDO = vec3(0.86, 0.89, 0.92);
+const vec3 WOOD_ALBEDO = vec3(0.305, 0.171, 0.076);
 
 float hash11(float p) {
 	p = fract(p * 0.1031);
@@ -102,6 +118,8 @@ float layer_transmittance(vec3 cam, vec3 p) {
 void vertex() {
 	v_data = vec4(0.0);
 	v_light = vec3(0.0, 1.0, 0.0);
+	v_smoke = vec4(mix(smoke_rgb, WOOD_ALBEDO, wood_smoke_ratio), steam_fraction);
+	v_turb = turbulence;
 	vec3 origin = MODEL_MATRIX[3].xyz;
 	vec3 cam = CAMERA_POSITION_WORLD;
 
@@ -156,12 +174,25 @@ void vertex() {
 				int i = int(f);
 				strength *= mix(history[i], history[i + 1], fract(f));
 			}
+			if (use_vvdc_history) {
+				float f = clamp(age01, 0.0, 1.0) * 30.99;
+				int i = int(f);
+				vec4 c = mix(history_rgba[i], history_rgba[i + 1], fract(f));
+				vec4 h = mix(history_params[i], history_params[i + 1], fract(f));
+				v_smoke = vec4(mix(c.rgb, WOOD_ALBEDO, clamp(h.z, 0.0, 1.0)), clamp(h.x, 0.0, 1.0));
+				v_turb = clamp(h.y, 0.0, 1.0);
+				strength *= c.a;
+			}
+			// Puffs keep the pulse they left with; the plume smooths it out as it climbs
+			float puff = sin(pulse_phase - pulse_rate * age) * pulse_amp * exp(-age / 6.0);
+			strength *= 1.0 - 0.5 * (pulse_amp * exp(-age / 6.0) - puff);
 			float burst = 1.0 - exp(-age / rise.z);
 			centre += normalize(MODEL_MATRIX[0].xyz) * eject_m * (1.0 - exp(-age * 1.6));
 			centre.y += (rise.x * age + rise.y * burst) * mix(0.72, 1.0, clamp(strength, 0.0, 1.0));
 			centre += wind * age * (1.0 - 0.45 * exp(-age / 7.0));
 			radius = mix(puff_size.x, puff_size.y, pow(age01, puff_size.z)) * INSTANCE_CUSTOM.w;
 			radius *= 0.80 + 0.45 * hash11(seed * 3.7);
+			radius *= 1.0 + 0.22 * puff;
 			float sway = radius * 0.55;
 			centre += vec3(sin(seed * 5.1 + age * 0.23), 0.35 * sin(seed * 9.7), cos(seed * 7.3 + age * 0.19)) * sway;
 			strength *= smoothstep(0.0, 0.035, age01) * (1.0 - smoothstep(0.52, 1.0, age01)) * opacity;
@@ -275,20 +306,28 @@ void fragment() {
 			float n1 = vol(p);
 			float n2 = vol(p * 2.7 + vec3(0.0, -boil * 0.8, 0.0));
 			float n = n1 * 0.62 + n2 * 0.38;
+			float turb = mode == 1 ? v_turb : 0.0;
+			if (turb > 0.01) {
+				// Boiling: hard cauliflower folds. Only the amount follows turbulence, so the noise never jumps
+				float n3 = vol(p * 5.3 + vec3((n1 - 0.5) * 0.3, -boil * 1.7, 0.0));
+				n = mix(n, n * 0.62 + (1.0 - abs(2.0 * n3 - 1.0)) * 0.38, turb * 0.7);
+			}
 			// Same noise a step towards the sun: lit crowns, dark folds
 			float ns = vol(p + vec3(v_light.xy * 0.085, 0.0)) * 0.62 + n2 * 0.38;
-			float relief = clamp((n - ns) * 3.2, -0.5, 0.5);
+			float relief = clamp((n - ns) * (3.2 + 1.4 * turb), -0.5, 0.5);
 			float ball = sqrt(max(1.0 - r * r, 0.0));
 			float ndl = dot(vec3(q, ball), normalize(v_light + vec3(0.0, 0.0, 1e-4)));
-			float cover = smoothstep(1.0, 0.25, r + (0.5 - n) * (mode == 1 ? 1.75 : 2.0)) * smoothstep(1.0, 0.80, r);
+			float cover = smoothstep(1.0, 0.25, r + (0.5 - n) * (mode == 1 ? 1.75 + 0.55 * turb : 2.0)) * smoothstep(1.0, 0.80, r);
 			if (mode == 2) {
 				cover *= pow(max(1.0 - r * r, 0.0), 2.3) * 1.25;
 			}
 			float sun = clamp(ndl * 0.42 + 0.34 + relief, 0.0, 1.0);
 			vec3 light = ambient_rgb * (0.62 + 0.38 * clamp(q.y * 0.6 + 0.5, 0.0, 1.0) + relief * 0.5) + sun_rgb * sun;
 			if (mode == 1) {
-				alpha = cover * clamp(strength, 0.0, 1.0);
-				rgb = smoke_rgb * (0.60 + 0.85 * n) * mix(1.0, 1.9, v_data.z) * light;
+				float steam = v_smoke.a;
+				alpha = cover * clamp(strength, 0.0, 1.0) * mix(1.0, 0.78, steam);
+				vec3 soot = v_smoke.rgb * (0.60 + 0.85 * n) * mix(1.0, 1.9, v_data.z);
+				rgb = mix(soot, STEAM_ALBEDO * (0.72 + 0.40 * n), steam) * light;
 				rgb += fire_glow(v_world) * (0.30 + 1.1 * n * n) * 0.16;
 			} else {
 				alpha = cover * strength * (0.55 + 0.6 * n);

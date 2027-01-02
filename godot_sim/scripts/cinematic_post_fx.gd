@@ -13,6 +13,8 @@ extends Node3D
 ##      bay headers, entry canopy, Bagdad marquee and Hawthorne sign boards (one MultiMesh per cluster, hard
 ##      cull 75 m), and runoff swirls at the curb low spots.
 ##   5. V12 raindrop lens overlay (CanvasLayer 3) at the screen edges, only on foot, outdoors, in steady rain.
+##   6. V15 anti-aliasing and film grade: apply_photoreal_aa_and_grading(), run by setup() on the main viewport.
+##   7. V15S HDR: enable_native_hdr_output() turns on EDR on Apple displays, and the AgX grade uses the extra range.
 
 const PUDDLE_SHADER_PATH := "res://shaders/wet_puddle_overlay.gdshader"
 
@@ -43,6 +45,38 @@ const DRIP_STRIP_M: float = 1.2        # Longest curtain quad; wide edges are sp
 const DRAIN_FADE_M: float = 50.0       # V13-A5 hard visibility_range_end <= 50 m for every storm drain cluster
 const LENS_RAIN_ON: float = 0.25
 const LENS_LAYER: int = 3
+
+# V15S film grade. WeatherLightingController owns the night values, see _maintain_grade()
+const GRADE_EXPOSURE: float = 0.96
+const GRADE_AGX_CONTRAST: float = 1.28
+## Not scaled by the HDR headroom here: the engine already multiplies it by Window.get_output_max_linear_value()
+const GRADE_AGX_WHITE: float = 12.0
+const GRADE_BLOOM: float = 0.14
+const GRADE_GLOW_INTENSITY: float = 0.48
+const GRADE_GLOW_THRESHOLD: float = 1.35
+const GRADE_GLOW_CAP: float = 16.0
+const GRADE_SSAO_RADIUS: float = 1.15
+const GRADE_SSAO_INTENSITY: float = 1.55
+const GRADE_SSAO_POWER: float = 1.65
+const GRADE_SSAO_DETAIL: float = 0.65
+const GRADE_SSAO_LIGHT_AFFECT: float = 0.25
+# Compatibility (WebGL2) always blends glow as SCREEN, so it gets less of it
+const COMPAT_BLOOM: float = 0.08
+const COMPAT_GLOW_INTENSITY: float = 0.42
+# What weather_lighting.gd writes by day and by night
+const WEATHER_DAY_BLOOM: float = 0.05
+const WEATHER_NIGHT_INTENSITY: float = 0.62
+const WEATHER_NIGHT_EXPOSURE: float = 1.22
+## Share of weather's adjustment_contrast kept on top of the AgX contrast. Both in full would crush the shadows
+const ADJUST_CONTRAST_SHARE: float = 0.25
+# Next to a raging fire, at full boost
+const FIRE_AMBIENT_CUT: float = 0.22
+const FIRE_GLOW_GAIN: float = 0.35
+const FIRE_THRESHOLD_DROP: float = 0.15
+const FIRE_CAP_GAIN: float = 0.5
+const FIRE_CONTRAST_ADD: float = 0.05
+## Above this many output pixels (2560 x 1440) the desktop 3D resolution scales down, never below the project setting
+const NATIVE_PIXEL_BUDGET: float = 3686400.0
 
 # Pre-allocated static district steam palettes & StringName uniform keys (zero per-frame allocations!)
 const _STEAM_NIGHT_PALETTES := {
@@ -412,6 +446,18 @@ var _lens_target: float = 0.0
 var _lens_strength: float = 0.0
 var _hud_visible: bool = true
 
+var _grade_env: Environment            # Null where the grade is not maintained (web)
+var _grade_lite: bool = false          # iOS: hold the tonemapper only, MobilePerfTier owns the glow
+var _weather_bloom: float = WEATHER_DAY_BLOOM
+var _graded_threshold: float = GRADE_GLOW_THRESHOLD
+var _weather_contrast: float = 1.0
+var _graded_contrast: float = -1.0
+var _weather_ambient: float = 1.0
+var _graded_ambient: float = -1.0
+var _fire_boost: float = 0.0
+var _fire_boost_target: float = 0.0
+var _hdr_logged: String = ""
+
 var _is_setup: bool = false
 var _fx_tick: float = 0.5
 var _strobe_t: float = 0.0
@@ -454,11 +500,241 @@ func setup(wd: WorldData, wx: WeatherLightingController, instances_dict: Diction
 	_build_drip_curtains()
 	_build_drain_swirls()
 	_build_lens_overlay()
+	_setup_aa_and_grading()
 	_update_all_fx(0.0)
 	print("  [PASS] CinematicPostFX: %d wet puddles (%d chunks) | %d forest sun shafts (%d leaf pools) | %d manhole steam vents | %d drip strips (%d clusters) | %d drain swirls (%d clusters)" % [
 		puddle_count, _puddle_chunks.size(), sun_shaft_count, maple_leaf_emitter_count, steam_vent_count,
 		drip_strip_count, _drip_nodes.size(), drain_swirl_count, _drain_nodes.size()
 	])
+
+
+# =============================================================================
+# V15 ANTI-ALIASING & FILM GRADE
+# =============================================================================
+
+static func detect_quality_tier() -> String:
+	if OS.has_feature("web"):
+		return "web"
+	return "mobile" if OS.has_feature("ios") or OS.has_feature("android") else "desktop"
+
+
+## Anti-aliasing for `viewport` and AgX (ACES on Compatibility), HDR glow and contact shadows for `env`. Either may be null.
+## quality_tier: "desktop" (MSAA 4x, FXAA, SSAO, smooth shadow filter), or "web" / "mobile" (MSAA 2x, FXAA, no SSAO;
+## WebGL2 has no FXAA).
+## Static, so a scene without a CinematicPostFX node can call it too. MobilePerfTier turns AA off again where it runs.
+static func apply_photoreal_aa_and_grading(viewport: Viewport, env: Environment, quality_tier: String = "desktop") -> void:
+	var lite := quality_tier != "desktop"
+	var method := RenderingServer.get_current_rendering_method()
+	var forward_plus := method == "forward_plus"
+
+	if viewport != null:
+		viewport.msaa_3d = Viewport.MSAA_2X if lite else Viewport.MSAA_4X
+		if method != "gl_compatibility":       # No screen-space AA there (WebGL2), and asking for it logs a warning
+			viewport.screen_space_aa = Viewport.SCREEN_SPACE_AA_FXAA
+		viewport.use_debanding = true
+		if not lite:
+			# No TAA: it smears hose spray, strobes and traffic
+			viewport.anisotropic_filtering_level = Viewport.ANISOTROPY_16X
+			apply_adaptive_render_scale(viewport)
+
+	if not lite and forward_plus:
+		# The sun is a soft light, and the project's lowest filter quality draws its penumbra as a visible dot pattern
+		RenderingServer.directional_soft_shadow_filter_set_quality(RenderingServer.SHADOW_QUALITY_SOFT_HIGH)
+		RenderingServer.positional_soft_shadow_filter_set_quality(RenderingServer.SHADOW_QUALITY_SOFT_MEDIUM)
+
+	if env != null:
+		var compat := method == "gl_compatibility"
+		var agx := -1 if compat else _agx_tonemapper()
+		env.glow_enabled = true
+		env.glow_normalized = true
+		env.glow_bloom = COMPAT_BLOOM if compat else GRADE_BLOOM
+		env.glow_intensity = COMPAT_GLOW_INTENSITY if compat else GRADE_GLOW_INTENSITY
+		env.glow_hdr_threshold = GRADE_GLOW_THRESHOLD
+		env.glow_hdr_luminance_cap = GRADE_GLOW_CAP
+		env.glow_blend_mode = _glow_blend(is_hdr_output_active(viewport), 0.0)
+		if agx >= 0:
+			env.tonemap_mode = agx as Environment.ToneMapper
+			env.tonemap_agx_contrast = GRADE_AGX_CONTRAST
+			env.tonemap_agx_white = GRADE_AGX_WHITE
+			env.tonemap_exposure = GRADE_EXPOSURE
+		else:
+			env.tonemap_mode = Environment.TONE_MAPPER_ACES
+		env.ssao_enabled = not lite and forward_plus
+		if env.ssao_enabled:
+			env.ssao_radius = GRADE_SSAO_RADIUS
+			env.ssao_intensity = GRADE_SSAO_INTENSITY
+			env.ssao_power = GRADE_SSAO_POWER
+			env.ssao_detail = GRADE_SSAO_DETAIL
+			env.ssao_light_affect = GRADE_SSAO_LIGHT_AFFECT
+
+
+## The AgX enum value, or -1 in an engine without it.
+static func _agx_tonemapper() -> int:
+	if not ClassDB.class_has_integer_constant(&"Environment", &"TONE_MAPPER_AGX"):
+		return -1
+	return ClassDB.class_get_integer_constant(&"Environment", &"TONE_MAPPER_AGX")
+
+
+## Soft light works on a 0-1 image and skips everything brighter, so flames would lose their glow in HDR.
+static func _glow_blend(hdr: bool, night: float) -> Environment.GlowBlendMode:
+	return Environment.GLOW_BLEND_MODE_SCREEN if hdr or night > 0.30 else Environment.GLOW_BLEND_MODE_SOFTLIGHT
+
+
+# =============================================================================
+# V15S NATIVE HDR / EDR OUTPUT
+# =============================================================================
+
+## Requests HDR output for the window behind `viewport`. Returns true if the request was made; the system then switches
+## between HDR and SDR by itself as the window changes screens. Does nothing in headless, web and on SDR screens.
+##
+## Reference white is left alone: on Apple devices it follows the brightness slider, and setting it logs an error. 2D stays
+## at that white, because a canvas colour of 1.0 is reference white; only the tonemapped 3D view goes above it.
+static func enable_native_hdr_output(viewport: Viewport) -> bool:
+	var win := viewport as Window
+	if win == null or OS.has_feature("web") or DisplayServer.get_name() == "headless":
+		return false
+	if not DisplayServer.has_feature(DisplayServer.FEATURE_HDR_OUTPUT) \
+			or not DisplayServer.window_is_hdr_output_supported(win.get_window_id()):
+		return false
+	win.use_hdr_2d = true
+	win.hdr_output_requested = true            # Also calls DisplayServer.window_request_hdr_output()
+	return true
+
+
+static func is_hdr_output_active(viewport: Viewport = null) -> bool:
+	var win := _hdr_window(viewport)
+	return win != null and DisplayServer.window_is_hdr_output_enabled(win.get_window_id())
+
+
+## How many times brighter than UI white the screen can go right now. 1.0 in SDR; changes with the brightness slider.
+static func get_hdr_headroom(viewport: Viewport = null) -> float:
+	var win := _hdr_window(viewport)
+	return maxf(1.0, win.get_output_max_linear_value()) if win != null else 1.0
+
+
+static func _hdr_window(viewport: Viewport) -> Window:
+	if DisplayServer.get_name() == "headless":
+		return null
+	if viewport != null:
+		return viewport as Window
+	var tree := Engine.get_main_loop() as SceneTree
+	return tree.root if tree != null else null
+
+
+## Logs the output state when it changes.
+func _report_hdr_state() -> void:
+	var vp := get_viewport() if is_inside_tree() else null
+	var on := is_hdr_output_active(vp)
+	# macOS only grants headroom a moment after HDR content appears, so that gets its own line
+	var state := "sdr" if not on else ("hdr" if get_hdr_headroom(vp) > 1.05 else "hdr_waiting")
+	if state == _hdr_logged:
+		return
+	_hdr_logged = state
+	if not on:
+		print("[HDR/EDR] Native Apple HDR Output: SDR fallback")
+		return
+	var id := (vp as Window).get_window_id()
+	print("[HDR/EDR] Native Apple HDR Output: ENABLED (ref=%d nits, peak=%d nits, headroom=%.2fx)" % [
+		roundi(DisplayServer.window_get_hdr_output_current_reference_luminance(id)),
+		roundi(DisplayServer.window_get_hdr_output_current_max_luminance(id)), get_hdr_headroom(vp)])
+
+
+## Share of the output resolution the 3D view should render at.
+static func recommended_render_scale(output_px: Vector2, floor_scale: float) -> float:
+	var px := maxf(1.0, output_px.x * output_px.y)
+	return clampf(sqrt(NATIVE_PIXEL_BUDGET / px), clampf(floor_scale, 0.5, 1.0), 1.0)
+
+
+static func apply_adaptive_render_scale(viewport: Viewport) -> void:
+	var size := Vector2.ZERO
+	if viewport is Window:
+		size = Vector2((viewport as Window).size)
+	elif viewport is SubViewport:
+		size = Vector2((viewport as SubViewport).size)
+	if size.x < 1.0 or size.y < 1.0:
+		return
+	var floor_scale := float(ProjectSettings.get_setting_with_override(&"rendering/scaling_3d/scale"))
+	var scale := recommended_render_scale(size, floor_scale)
+	viewport.scaling_3d_scale = scale
+	# Upscalers only sharpen at native resolution, which brings the stair-steps back
+	viewport.scaling_3d_mode = Viewport.SCALING_3D_MODE_BILINEAR if scale > 0.995 \
+		else int(ProjectSettings.get_setting_with_override(&"rendering/scaling_3d/mode")) as Viewport.Scaling3DMode
+
+
+func _setup_aa_and_grading() -> void:
+	var vp := get_viewport() if is_inside_tree() else null
+	var env: Environment = weather_ctrl.env if weather_ctrl != null else null
+	if env == null and vp != null:
+		var world := vp.find_world_3d()
+		env = world.environment if world != null else null
+	var tier := detect_quality_tier()
+	var weather_ssao := env.ssao_enabled if env != null else false
+	if env != null and weather_ctrl != null:
+		_weather_bloom = env.glow_bloom
+	enable_native_hdr_output(vp)
+	apply_photoreal_aa_and_grading(vp, env, tier)
+	_report_hdr_state()
+	if tier == "web":
+		return
+	process_priority = 100                     # After weather, so its writes never reach the screen ungraded
+	_grade_lite = tier != "desktop"
+	if vp is Window and not _grade_lite:
+		vp.size_changed.connect(func() -> void: apply_adaptive_render_scale(vp))
+	if env != null and weather_ctrl != null:
+		env.ssao_enabled = env.ssao_enabled and weather_ssao   # Weather drops SSAO in night rain to save fill rate
+		_grade_env = env
+		_maintain_grade()
+
+
+## How hard the nearest fire burns, 0-1, already faded by distance. Above 0.2 the fill light drops and the glow opens up.
+## Call it as often as you like; the change eases in over about a second.
+func set_active_fire_hdr_boost(fire_intensity: float) -> void:
+	_fire_boost_target = smoothstep(0.2, 1.0, fire_intensity)
+
+
+## Weather rewrites these whenever the clock or sky changes. Keep the day grade, and blend to its own values at night.
+func _maintain_grade() -> void:
+	var env := _grade_env
+	var n := weather_ctrl.night_factor
+	var b := _fire_boost
+
+	var agx := env.tonemap_mode == _agx_tonemapper()
+	if agx:
+		_hold(env, &"tonemap_exposure", lerpf(GRADE_EXPOSURE, WEATHER_NIGHT_EXPOSURE, n))
+		_hold(env, &"tonemap_agx_white", GRADE_AGX_WHITE)
+		_hold(env, &"tonemap_agx_contrast", GRADE_AGX_CONTRAST + FIRE_CONTRAST_ADD * b)
+		if not is_equal_approx(env.adjustment_contrast, _graded_contrast):
+			_weather_contrast = env.adjustment_contrast
+		_graded_contrast = 1.0 + (_weather_contrast - 1.0) * ADJUST_CONTRAST_SHARE
+		_hold(env, &"adjustment_contrast", _graded_contrast)
+	var blend := _glow_blend(is_hdr_output_active(get_viewport()), n)
+	if env.glow_blend_mode != blend:
+		env.glow_blend_mode = blend
+	if _grade_lite:
+		return
+
+	# Weather writes all glow values together, and its threshold (1.38 and up) never equals the graded one. Its bloom can
+	if not is_equal_approx(env.glow_hdr_threshold, _graded_threshold):
+		_weather_bloom = env.glow_bloom        # Fog haze included
+	var compat := not agx
+	var bloom := _weather_bloom + ((COMPAT_BLOOM if compat else GRADE_BLOOM) - WEATHER_DAY_BLOOM) * (1.0 - n)
+	_hold(env, &"glow_bloom", bloom)
+	_hold(env, &"glow_intensity",
+		lerpf(COMPAT_GLOW_INTENSITY if compat else GRADE_GLOW_INTENSITY, WEATHER_NIGHT_INTENSITY, n) * (1.0 + FIRE_GLOW_GAIN * b))
+	_graded_threshold = GRADE_GLOW_THRESHOLD - FIRE_THRESHOLD_DROP * b
+	_hold(env, &"glow_hdr_threshold", _graded_threshold)
+	_hold(env, &"glow_hdr_luminance_cap", GRADE_GLOW_CAP * (1.0 + FIRE_CAP_GAIN * b))
+
+	if not is_equal_approx(env.ambient_light_energy, _graded_ambient):
+		_weather_ambient = env.ambient_light_energy    # Lightning flashes included
+	_graded_ambient = _weather_ambient * (1.0 - FIRE_AMBIENT_CUT * b)
+	_hold(env, &"ambient_light_energy", _graded_ambient)
+
+
+## Writes only on a change: every write goes to the rendering server.
+static func _hold(env: Environment, property: StringName, value: float) -> void:
+	if not is_equal_approx(float(env.get(property)), value):
+		env.set(property, value)
 
 
 func set_puddle_wetness_override(wet_val: float) -> void:
@@ -485,6 +761,9 @@ func set_hud_visible(vis: bool) -> void:
 func _process(delta: float) -> void:
 	if not _is_setup:
 		return
+	if _grade_env != null and is_instance_valid(weather_ctrl):
+		_fire_boost = move_toward(_fire_boost, _fire_boost_target, delta * 0.9)
+		_maintain_grade()
 	if _lens_strength != _lens_target:
 		_apply_lens_strength(move_toward(_lens_strength, _lens_target, delta * 0.6))
 	# Keep subtle Engine 9 apron red-strobe reflection shimmer alive smoothly when puddles are visible (zero allocations!)
@@ -502,6 +781,9 @@ func _process(delta: float) -> void:
 	if _fx_tick >= 0.28:
 		_fx_tick = 0.0
 		_update_all_fx(delta)
+		if is_inside_tree() and not get_window().hdr_output_requested:
+			enable_native_hdr_output(get_viewport())   # The window may have moved to an HDR screen since
+		_report_hdr_state()
 
 
 func _update_all_fx(_delta: float) -> void:

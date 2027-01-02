@@ -47,6 +47,66 @@ const TURNOUT_LOCKER_SPECS: Array[Dictionary] = [
 	{"role": "chief_c4", "name": "CHIEF VANCE — BATTALION C4",  "plate": "CHIEF VANCE\nBATTALION C4",  "helmet": "white"},
 ]
 
+## Engine 9's shell is one sculpted mesh with one material, so paint and glass are told apart per pixel: paint is the red
+## texels; glass is dark, neutral, fairly smooth texels at window height on the cab. Tyres, chrome, grille and roll-up
+## doors keep their original look. Mesh space, so it survives Engine9Compartments rebuilding the mesh.
+const CAB_SHADER_CODE := """shader_type spatial;
+render_mode blend_mix, depth_draw_opaque, cull_back, diffuse_burley, specular_schlick_ggx;
+
+uniform sampler2D tex_albedo : source_color, filter_linear_mipmap_anisotropic, repeat_enable;
+uniform sampler2D tex_orm : hint_default_white, filter_linear_mipmap_anisotropic, repeat_enable;
+uniform sampler2D tex_normal : hint_normal, filter_linear_mipmap_anisotropic, repeat_enable;
+
+uniform vec3 paint_tint = vec3(0.86, 0.84, 0.84);
+uniform float paint_metallic = 0.18;
+uniform float paint_roughness = 0.24;
+uniform float paint_clearcoat = 0.85;
+uniform float paint_clearcoat_roughness = 0.12;
+uniform float paint_normal_scale = 0.28;
+uniform float paint_dechalk = 0.75;
+
+uniform vec3 glass_color : source_color = vec3(0.06, 0.09, 0.12);
+uniform float glass_metallic = 0.12;
+uniform float glass_roughness = 0.06;
+uniform float glass_clearcoat = 1.0;
+uniform float glass_normal_scale = 0.05;
+uniform float glass_max_z = -0.95;
+uniform float glass_min_y = 2.36;
+
+varying vec3 v_mesh;
+
+void vertex() {
+	v_mesh = VERTEX;
+}
+
+void fragment() {
+	vec3 base = texture(tex_albedo, UV).rgb;
+	vec4 orm = texture(tex_orm, UV);
+	vec3 s = pow(base, vec3(1.0 / 2.2));
+	float hi = max(s.r, max(s.g, s.b));
+	float lo = min(s.r, min(s.g, s.b));
+	float sat = (hi - lo) / max(hi, 0.02);
+	float red = (s.r - max(s.g, s.b)) / max(s.r, 0.02);
+
+	float glass = (1.0 - step(glass_max_z, v_mesh.z)) * smoothstep(glass_min_y, glass_min_y + 0.05, v_mesh.y);
+	glass *= 1.0 - smoothstep(0.26, 0.40, hi);
+	glass *= 1.0 - smoothstep(0.35, 0.60, sat) * smoothstep(0.10, 0.16, hi);
+	glass *= 1.0 - smoothstep(0.62, 0.78, orm.g);
+	float paint = smoothstep(0.16, 0.34, red) * (1.0 - glass);
+
+	// Baked-in pink haze is white light mixed into the red: take most of it out again
+	vec3 crimson = max(base - vec3(min(base.g, base.b) * paint_dechalk), vec3(0.0)) * paint_tint;
+
+	ALBEDO = mix(mix(base, crimson, paint), glass_color, glass);
+	METALLIC = mix(mix(orm.b, paint_metallic, paint), glass_metallic, glass);
+	ROUGHNESS = mix(mix(orm.g, paint_roughness, paint), glass_roughness, glass);
+	CLEARCOAT = mix(paint * paint_clearcoat, glass_clearcoat, glass);
+	CLEARCOAT_ROUGHNESS = mix(paint_clearcoat_roughness, 0.03, glass);
+	NORMAL_MAP = texture(tex_normal, UV).rgb;
+	NORMAL_MAP_DEPTH = mix(mix(1.0, paint_normal_scale, paint), glass_normal_scale, glass);
+}
+"""
+
 var livery: Node3D
 var turnout_lockers_root: Node3D
 var placed_count: int = 0
@@ -148,12 +208,46 @@ func _attach_livery(e9: Engine9Controller) -> void:
 	if e9.visual_pivot == null:   # visual_pivot is created in Engine 9's _ready()
 		e9.ready.connect(_attach_livery.bind(e9), CONNECT_ONE_SHOT)
 		return
+	upgrade_engine9_cab_materials(e9)
 	livery = _instance("pfr_engine9_livery_kit.glb")
 	if livery == null:
 		return
 	livery.name = "PFR_Engine9_LiveryKit"
 	e9.visual_pivot.add_child(livery)
 	_configure(livery, LAYER_EXTERIOR, 0.0, true)   # Keep Engine 9 exterior livery shadow-casting clean; no cull range
+
+
+## Gloss clearcoat paint and dark safety glass for the Pierce shell. Returns the number of surfaces changed.
+## Works before or after Engine9Compartments cuts the shell, and only on this truck: the mesh resource is shared
+## with the Bay 2 rig, so the material goes on the instance.
+func upgrade_engine9_cab_materials(e9: Engine9Controller) -> int:
+	if e9 == null or e9.exterior_pierce == null:
+		return 0
+	var changed := 0
+	var shader: Shader = null
+	var stack: Array[Node] = [e9.exterior_pierce]
+	while not stack.is_empty():
+		var node: Node = stack.pop_back()
+		stack.append_array(node.get_children())
+		var mi := node as MeshInstance3D
+		if mi == null or mi.mesh == null:
+			continue
+		for i in range(mi.mesh.get_surface_count()):
+			var src := mi.get_active_material(i) as BaseMaterial3D
+			if src == null or src.albedo_texture == null:
+				continue                     # Already upgraded, or nothing to tell paint and glass apart by
+			if shader == null:
+				shader = Shader.new()
+				shader.code = CAB_SHADER_CODE
+			var mat := ShaderMaterial.new()
+			mat.resource_name = "Engine9_Pierce_Clearcoat_Glass"
+			mat.shader = shader
+			mat.set_shader_parameter("tex_albedo", src.albedo_texture)
+			mat.set_shader_parameter("tex_orm", src.roughness_texture)
+			mat.set_shader_parameter("tex_normal", src.normal_texture)
+			mi.set_surface_override_material(i, mat)
+			changed += 1
+	return changed
 
 
 # --- STATION 9 ------------------------------------------------------------------------------------

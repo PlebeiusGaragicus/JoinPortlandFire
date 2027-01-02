@@ -12,6 +12,12 @@ extends Node3D
 ##     spawn_car_into_building_scene() stages one.
 ##   - V12 extrication: each staged scene has one jammed front door with a patient behind it. apply_hydraulic_spread() pries
 ##     it over ~3.2 s; the door is cut out of the wreck's own sheet metal, bends open, then flies off and lands on the road.
+##   - V15 progressive damage: every hit adds to the wreck's CrashDamageState, which passes three stages. Panels are cut out of
+##     the car's own mesh and replaced by parts of v15_crash_parts.glb that hang, swing or fly off as Jolt bodies:
+##       1  lamps shatter, a bumper hangs crooked
+##       2  bumper & a wheel come off, the hood buckles open over the engine, oil & coolant leak, steam and dark smoke
+##       3  windshield out, airbags & cabin in view, doors & tailgate torn or thrown open; from 2.5 on a frontal wreck burns
+##     Buses and bicycles have no kit parts: they only dent, smoke and leak.
 
 ## info: {pos, address, severity 0..1, closing_mps, delta_v_mps, engine9, vehicle, body}
 signal crash_occurred(info: Dictionary)
@@ -21,6 +27,13 @@ signal mvc_scene_spawned(info: Dictionary)
 signal building_impact_occurred(info: Dictionary)
 ## A jammed door came off its hinges. world_pos is the middle of the door opening.
 signal door_extricated(world_pos: Vector3, address: String)
+## A wreck's engine bay caught fire. This node draws, grows and (cool_vehicle_fires) extinguishes the fire itself.
+signal vehicle_fire_ignited(pos: Vector3, desc: String)
+signal vehicle_fire_extinguished(pos: Vector3)
+## A car or Engine 9 broke into a building wall. Also sent, with is_engine9 = false, when such a scene is staged.
+signal building_impact_severe(pos: Vector3, speed_mps: float, is_engine9: bool)
+## One hard hit on a vehicle. stage: 0..3 after this hit. When two cars collide, each of them reports.
+signal vehicle_collision_reported(pos: Vector3, speed_mps: float, stage: int, is_engine9: bool)
 
 const MIN_CRASH_SPEED := 2.6           # Engine 9 or a moving wreck against a vehicle, m/s closing
 const AI_AI_CRASH_SPEED := 4.5         # two drivers on their lanes; below this it is just a tight squeeze
@@ -52,6 +65,7 @@ const BLDG_SITE := 100                 # CrashRecord.site of the first building 
 const EXTRICATION_TIME := 3.2          # seconds of active spreading
 const DOOR_SWING := 0.38               # radians the door is bent open before it lets go
 const SPARK_COUNT := 72
+const SCRAPE_COUNT := 180
 ## Front door per model, body space. box: front edge (z), rear edge (z), bottom, top. cabin: where the A-pillar meets the
 ## roof (z), pillar height at the door's front edge, window sill height, roof half width as a fraction of the body's.
 const DOORS := {
@@ -59,6 +73,51 @@ const DOORS := {
 	"v10_veh_subaru_outback": {"box": Vector4(-0.94, -0.03, 0.42, 1.42), "cabin": Vector4(-0.66, 1.18, 1.00, 0.70)},
 	"v10_veh_rivian_suv": {"box": Vector4(-0.94, 0.03, 0.52, 1.74), "cabin": Vector4(-0.74, 1.48, 1.21, 0.78)},
 	"v10_veh_delivery_van": {"box": Vector4(-1.76, -1.00, 0.84, 2.16), "cabin": Vector4(-1.72, 2.10, 1.32, 0.87)},
+}
+
+const KIT_PATH := "res://assets_v4/v15_crash_parts.glb"
+const STAGE_1 := 0.35
+const STAGE_2 := 1.10
+const STAGE_3 := 2.10
+const FIRE_DAMAGE := 2.5
+const MAX_DAMAGE := 4.0
+const REPEAT_FACTOR := 1.35            # an already crashed car has less left to absorb the next hit
+const MAX_LOOSE_PARTS := 28
+const SETTLE_TIME := 6.0               # seconds at rest before a loose part leaves the physics world
+const MAX_LOOSE_AGE := 25.0
+const LAYER_DEBRIS := 32
+const BAY_FLOOR := 0.24
+const CORE := "Chassis_Core_Blocker"
+const ROTOR_RADIUS := 0.16
+const FIRE_FUEL := 300.0
+## V15K Explosive SRS Airbag Deployment: 45 ms pop, 8 s gentle vent to 86% height.
+const AIRBAG_DEPLOY_SPEED := 7.5
+const AIRBAG_POP_TIME := 0.045
+const AIRBAG_VENT_TIME := 8.0
+const AIRBAG_BURST_SCALE := 1.08
+const AIRBAG_REST_SCALE := 1.00
+const AIRBAG_VENT_Y := 0.86
+const AIRBAG_INITIAL_SCALE := 0.05
+const FIRE_SMOKE := Color(0.06, 0.06, 0.07, 0.88)
+const FLAME_HDR := 3.5                 # linear brightness of the flame cards
+const PART_MASS := {"Bumper_Front": 9.0, "Bumper_Rear": 9.0, "Hood_Panel": 17.0, "Trunk_Lid": 24.0, "Wheel_Detached": 21.0,
+	"Door_FL": 30.0, "Door_FR": 30.0, "Door_RL": 27.0, "Door_RR": 27.0}
+## Where the panels are, measured on the meshes, as (z, y) in body space. hood: front edge, rear edge. shield: bottom & top of
+## the windshield, then half its width. hatch: hinge line & lower lip of the tailgate. bumper: its top edge. wheel: front axle
+## z, rear axle z, radius. rear_door: z of its rear edge, -INF = none.
+const PANELS := {
+	"v10_veh_toyota_prius": {"hood": [Vector2(-2.12, 0.67), Vector2(-1.27, 0.86)], "shield": [Vector2(-1.25, 0.89), Vector2(-0.46, 1.37), 0.66],
+		"hatch": [Vector2(1.20, 1.37), Vector2(2.27, 0.90)], "bumper": 0.60, "wheel": Vector3(-1.285, 1.275, 0.325), "rear_door": 0.92},
+	"v10_veh_subaru_outback": {"hood": [Vector2(-2.34, 0.86), Vector2(-1.27, 1.04)], "shield": [Vector2(-1.23, 1.05), Vector2(-0.67, 1.46), 0.68],
+		"hatch": [Vector2(1.80, 1.46), Vector2(2.41, 0.84)], "bumper": 0.68, "wheel": Vector3(-1.373, 1.277, 0.355), "rear_door": 0.92},
+	"v10_veh_rivian_suv": {"hood": [Vector2(-2.44, 1.16), Vector2(-1.29, 1.24)], "shield": [Vector2(-1.27, 1.28), Vector2(-0.75, 1.81), 0.74],
+		"hatch": [Vector2(2.12, 1.80), Vector2(2.52, 1.00)], "bumper": 0.80, "wheel": Vector3(-1.489, 1.449, 0.408), "rear_door": 1.02},
+	"v10_veh_ppb_interceptor": {"hood": [Vector2(-2.42, 1.03), Vector2(-1.24, 1.16)], "shield": [Vector2(-1.21, 1.18), Vector2(-0.63, 1.70), 0.72],
+		"hatch": [Vector2(2.02, 1.70), Vector2(2.52, 1.00)], "bumper": 0.72, "wheel": Vector3(-1.362, 1.447, 0.385), "rear_door": 1.00},
+	"v10_veh_pfr_battalion": {"hood": [Vector2(-2.42, 1.17), Vector2(-1.27, 1.24)], "shield": [Vector2(-1.24, 1.27), Vector2(-0.68, 1.77), 0.74],
+		"hatch": [Vector2(2.12, 1.77), Vector2(2.57, 1.00)], "bumper": 0.80, "wheel": Vector3(-1.408, 1.476, 0.410), "rear_door": 1.02},
+	"v10_veh_delivery_van": {"hood": [Vector2(-2.96, 1.11), Vector2(-2.40, 1.27)], "shield": [Vector2(-2.38, 1.32), Vector2(-1.88, 2.13), 0.80],
+		"hatch": [Vector2(2.89, 2.50), Vector2(2.92, 0.75)], "bumper": 0.76, "wheel": Vector3(-1.929, 1.579, 0.370), "rear_door": -INF},
 }
 
 const V10 := "res://assets_v4/v10_veh_"
@@ -152,7 +211,116 @@ class MeshPart:
 	var names: PackedStringArray = PackedStringArray()
 
 
+## Convex piece of sheet metal to remove. Inside = behind every plane.
+class PanelCut:
+	var planes: Array[Plane] = []
+	var only: PackedStringArray = PackedStringArray()     # material name prefixes; empty = everything
+
+	var spare_wheels: bool = false
+
+	func applies_to(nm: String) -> bool:
+		if spare_wheels and (nm.begins_with("Tire") or nm.begins_with("Wheel") or nm.begins_with("Caliper")):
+			return false
+		if only.is_empty():
+			return true
+		for prefix in only:
+			if nm.begins_with(prefix):
+				return true
+		return false
+
+
+class PanelHinge:
+	var axis: Vector3
+	var angle: float = 0.0
+	var goal: float = 0.0
+	var rate: float = 0.0
+
+
+class FluidPuddle:
+	var node: MeshInstance3D
+	var at: Vector3
+	var basis: Basis
+	var size: float
+	var age: float = 0.0
+
+	func spread() -> void:
+		var s := size * lerpf(0.12, 1.0, 1.0 - exp(-age / 7.0))
+		node.global_transform = Transform3D(basis * Basis.from_scale(Vector3(s, 1.0, s)), at)
+
+
+class EngineFire:
+	var root: Node3D
+	var flames: CPUParticles3D
+	var cabin: CPUParticles3D
+	var smoke: CPUParticles3D
+	var light: OmniLight3D
+	var intensity: float = 0.42
+	var age: float = 0.0
+	var wet: float = 0.0              # seconds until it grows again after the last water
+	var desc: String = ""
+
+
+## A panel or wheel that came off, as a RigidBody3D.
+class LoosePart:
+	var body: RigidBody3D
+	var rec: CrashRecord              # the wreck it belongs to; null for a parked car
+	var ground: CrashRecord           # road heights around it
+	var part: String
+	var hull := PackedVector3Array()  # contact points, body space
+	var face := Vector3.ZERO          # bumpers: the outer face, body space. They come to rest with it up or down
+	var reach: float = 0.5
+	var radius2: float = 0.1          # squared radius of gyration
+	var plane_at: Vector3 = Vector3.INF
+	var plane_n: Vector3 = Vector3.UP
+	var age: float = 0.0
+	var calm: float = 0.0
+	var calm_at: Vector3 = Vector3.INF
+	var sample: float = 0.0
+	var frozen: bool = false
+	var clanged: bool = false
+
+
+## Everything one vehicle has been through since it was last whole.
+class CrashDamageState:
+	var damage: float = 0.0
+	var stage: int = 0
+	var hits: int = 0
+	var zones := {"front": 0.0, "rear": 0.0, "left": 0.0, "right": 0.0}
+	var last_zone: String = ""
+	var kit: bool = false             # a car the kit parts fit on
+	var spec: Dictionary = {}         # see PANELS
+	var crush: Vector4 = Vector4.ZERO # metres pushed in: front, rear, left, right
+	var baked: Vector4 = Vector4.ZERO # the part of it already in the mesh, which is what the next cuts will find
+	var lean: float = 1.0             # +-1: which way things hang
+	var root: Node3D
+	var paint: StandardMaterial3D
+	var shown := {}                   # part name -> MeshInstance3D on the car
+	var liners := {}                  # name -> MeshInstance3D
+	var hinges := {}                  # part name -> PanelHinge
+	var state := {}                   # part name -> "loose", "open", "off"; Windshield -> "cracked", "out"
+	var wheels_off := PackedInt32Array()
+	var sag: Vector3 = Vector3.ZERO   # pitch, roll, drop of a body that lost a wheel
+	var sag_goal: Vector3 = Vector3.ZERO
+	var head_out: bool = false
+	var tail_out: bool = false
+	var dark: bool = false
+	var leaking: bool = false
+	var burnt: bool = false
+	var puddles: Array[FluidPuddle] = []
+	var fire: EngineFire
+	# V15K Museum-Grade Multi-Part Real Portland Fleet: real sculpted nodes on this crash.
+	var v15k: bool = false
+	var v15k_parts: Dictionary = {}                    # part name -> Node3D on the AI vehicle body
+	var v15k_detached: Dictionary = {}                 # part name -> true once the real node is gone
+	var v15k_hood_angle: float = 0.0                   # radians the real hood is pitched upward
+	var airbag_nodes: Array[Node3D] = []               # the three SRS bags on this instance
+	var airbags_deployed: bool = false
+	var airbag_age: float = 0.0                        # seconds since the initiator fired
+
+
 class CrashRecord:
+	var dmg := CrashDamageState.new()
+	var cuts: Array[PanelCut] = []
 	var v: TrafficManager.AIVehicle
 	var vel: Vector3 = Vector3.ZERO
 	var ang: float = 0.0
@@ -291,7 +459,9 @@ class DebrisField:
 	var _n_glass: int = 0
 	var _left: int = 0
 
-	func build(at: Vector3, dir: Vector3, n_glass: int, n_trim: int, floor_y: float, glass_mesh: Mesh, trim_mesh: Mesh, rng: RandomNumberGenerator) -> void:
+	## glass_at: the broken pane. Every cube comes to rest within `spread` metres of it.
+	func build(at: Vector3, dir: Vector3, n_glass: int, n_trim: int, floor_y: float, glass_mesh: Mesh, trim_mesh: Mesh, rng: RandomNumberGenerator,
+			glass_at: Vector3, glass_floor: float, spread: float) -> void:
 		_n_glass = n_glass
 		_left = n_glass + n_trim
 		for pair: Array in [[glass_mesh, n_glass], [trim_mesh, n_trim]]:
@@ -308,13 +478,33 @@ class DebrisField:
 			_mm.append(mm)
 		for i in range(_left):
 			var glass := i < n_glass
+			if glass:
+				_throw_glass(glass_at, dir, glass_floor, spread, rng)
+				continue
 			_pos.append(at + Vector3(rng.randf_range(-0.5, 0.5), rng.randf_range(-0.1, 0.4), rng.randf_range(-0.5, 0.5)))
-			var out := Vector3(rng.randfn(0.0, 1.0), 0.0, rng.randfn(0.0, 1.0)) * (1.5 if glass else 1.1)
+			var out := Vector3(rng.randfn(0.0, 1.0), 0.0, rng.randfn(0.0, 1.0)) * 1.1
 			_vel.append(dir * rng.randf_range(0.3, 4.5) + out + Vector3.UP * rng.randf_range(0.6, 3.4))
 			_rot.append(Vector3(rng.randf() * TAU, rng.randf() * TAU, rng.randf() * TAU))
-			_size.append(rng.randf_range(0.6, 2.0) if glass else rng.randf_range(0.5, 1.5))
+			_size.append(rng.randf_range(0.5, 1.5))
 			_floor.append(floor_y)
 		_write()
+
+	func _throw_glass(from: Vector3, dir: Vector3, floor_y: float, spread: float, rng: RandomNumberGenerator) -> void:
+		## Picks the landing spot first, then the throw that ends there after the bounces of step().
+		var jitter := Vector3(rng.randf_range(-0.35, 0.35), rng.randf_range(-0.15, 0.15), rng.randf_range(-0.2, 0.2))
+		var p := from + jitter
+		var way := Vector3(dir.x, 0.0, dir.z).limit_length(1.0)
+		var turn := rng.randf() * TAU
+		var goal := (Vector3(cos(turn), 0.0, sin(turn)) * pow(rng.randf(), 0.7) * 0.85 + way * 0.25).limit_length(0.95) * spread
+		var rise := rng.randf_range(0.3, 2.2)
+		var fall := sqrt(rise * rise + 2.0 * 9.81 * maxf(p.y - floor_y, 0.05))
+		var air := (rise + fall) / 9.81 + 0.5 * (2.0 * 0.28 * fall / 9.81) / (1.0 - 0.5 * 0.28)
+		var flat := goal - Vector3(jitter.x, 0.0, jitter.z)
+		_pos.append(p)
+		_vel.append(flat / air + Vector3.UP * rise)
+		_rot.append(Vector3(rng.randf() * TAU, rng.randf() * TAU, rng.randf() * TAU))
+		_size.append(rng.randf_range(0.6, 2.0))
+		_floor.append(floor_y)
 
 	func step(dt: float) -> bool:
 		## False once everything has settled.
@@ -385,6 +575,13 @@ class SparkPool:
 			_next = (_next + 1) % _life.size()
 		custom_aabb = AABB(at - Vector3.ONE * 5.0, Vector3.ONE * 10.0)
 		visible = true
+
+	func clear() -> void:
+		for i in range(_life.size()):
+			_life[i] = 0.0
+			_write(i)
+		_due = 0.0
+		visible = false
 
 	func step(dt: float) -> void:
 		if not visible:
@@ -525,13 +722,25 @@ class CrumpleJob:
 	extends RefCounted
 	const MAX_EDGE := 0.18
 	const MAX_INDICES := 90000
+	const MAX_CRUMPLE := 0.78              # metres one blow can push the metal in
+	const CREASE_COS := 0.64               # panels meeting at less than about 50 degrees shade as one surface
 	var dents: Array[Dent] = []
+	var cuts: Array[PanelCut] = []         # done first: they are aimed at the metal as it was before these dents
 	var arrays: Array = []                 # [part][surface] -> surface arrays; replaced with new arrays where changed
 	var names: Array[PackedStringArray] = []
 	var xforms: Array[Transform3D] = []
 	var changed: PackedByteArray = PackedByteArray()
 
 	func run() -> void:
+		for c in cuts:
+			for p in range(arrays.size()):
+				for s in range((arrays[p] as Array).size()):
+					if not c.applies_to(names[p][s]):
+						continue
+					var out := _cut_surface(arrays[p][s], xforms[p], c.planes)
+					if not out.is_empty():
+						arrays[p][s] = out
+						changed[p] = 1
 		for d in dents:
 			for p in range(arrays.size()):
 				for s in range((arrays[p] as Array).size()):
@@ -542,6 +751,101 @@ class CrumpleJob:
 					if not out.is_empty():
 						arrays[p][s] = out
 						changed[p] = 1
+
+	static func _cut_surface(src: Array, xf: Transform3D, planes: Array[Plane]) -> Array:
+		## The surface without what lies behind all planes, or [] when nothing does.
+		var idx := PackedInt32Array()
+		if src[Mesh.ARRAY_INDEX] != null:
+			idx = src[Mesh.ARRAY_INDEX]
+		else:
+			for i in range((src[Mesh.ARRAY_VERTEX] as PackedVector3Array).size()):
+				idx.append(i)
+		if idx.is_empty():
+			return []
+		var body_v: PackedVector3Array = xf * (src[Mesh.ARRAY_VERTEX] as PackedVector3Array)
+		var box := AABB(body_v[idx[0]], Vector3.ZERO)
+		for i in idx:
+			box = box.expand(body_v[i])
+		for pl in planes:
+			if pl.distance_to(box.get_support(-pl.normal)) > 0.0:
+				return []
+		var verts: PackedVector3Array = (src[Mesh.ARRAY_VERTEX] as PackedVector3Array).duplicate()
+		var norms: PackedVector3Array = (src[Mesh.ARRAY_NORMAL] as PackedVector3Array).duplicate()
+		var uvs := PackedVector2Array()
+		if src[Mesh.ARRAY_TEX_UV] != null:
+			uvs = (src[Mesh.ARRAY_TEX_UV] as PackedVector2Array).duplicate()
+		var tans := PackedFloat32Array()
+		if src[Mesh.ARRAY_TANGENT] != null:
+			tans = (src[Mesh.ARRAY_TANGENT] as PackedFloat32Array).duplicate()
+		var cols := PackedColorArray()
+		if src[Mesh.ARRAY_COLOR] != null:
+			cols = (src[Mesh.ARRAY_COLOR] as PackedColorArray).duplicate()
+		var kept := PackedInt32Array()
+		var cut := false
+		for t in range(0, idx.size(), 3):
+			var miss := false
+			for pl in planes:
+				if pl.distance_to(body_v[idx[t]]) > 0.0 and pl.distance_to(body_v[idx[t + 1]]) > 0.0 and pl.distance_to(body_v[idx[t + 2]]) > 0.0:
+					miss = true
+					break
+			if miss:
+				kept.append_array([idx[t], idx[t + 1], idx[t + 2]])
+				continue
+			var poly: Array[int] = [idx[t], idx[t + 1], idx[t + 2]]
+			var spared := PackedInt32Array()
+			for pl in planes:
+				var inside: Array[int] = []
+				var outside: Array[int] = []
+				for k in range(poly.size()):
+					var a := poly[k]
+					var b := poly[(k + 1) % poly.size()]
+					var da := pl.distance_to(body_v[a])
+					var db := pl.distance_to(body_v[b])
+					if da <= 0.0:
+						inside.append(a)
+					else:
+						outside.append(a)
+					if (da <= 0.0) == (db <= 0.0):
+						continue
+					var f := da / (da - db)
+					var m := verts.size()
+					verts.append(verts[a].lerp(verts[b], f))
+					body_v.append(body_v[a].lerp(body_v[b], f))
+					norms.append(norms[a].lerp(norms[b], f).normalized())
+					if not uvs.is_empty():
+						uvs.append(uvs[a].lerp(uvs[b], f))
+					if not cols.is_empty():
+						cols.append(cols[a].lerp(cols[b], f))
+					if not tans.is_empty():
+						for q in range(3):
+							tans.append(lerpf(tans[a * 4 + q], tans[b * 4 + q], f))
+						tans.append(tans[a * 4 + 3])
+					inside.append(m)
+					outside.append(m)
+				for k in range(1, outside.size() - 1):
+					spared.append_array([outside[0], outside[k], outside[k + 1]])
+				poly = inside
+				if poly.size() < 3:
+					break
+			if poly.size() < 3:
+				kept.append_array([idx[t], idx[t + 1], idx[t + 2]])      # only brushed a corner
+				continue
+			cut = true
+			kept.append_array(spared)
+		if not cut:
+			return []
+		var res: Array = []
+		res.resize(Mesh.ARRAY_MAX)
+		res[Mesh.ARRAY_VERTEX] = verts
+		res[Mesh.ARRAY_NORMAL] = norms
+		if not uvs.is_empty():
+			res[Mesh.ARRAY_TEX_UV] = uvs
+		if not tans.is_empty():
+			res[Mesh.ARRAY_TANGENT] = tans
+		if not cols.is_empty():
+			res[Mesh.ARRAY_COLOR] = cols
+		res[Mesh.ARRAY_INDEX] = kept
+		return res
 
 	static func falloff(p: Vector3, d: Dent) -> float:
 		var t := d.dir.cross(Vector3.UP).normalized()
@@ -554,14 +858,15 @@ class CrumpleJob:
 		return w * w * (3.0 - 2.0 * w) * smoothstep(WHEEL_SAFE_Y, WHEEL_SAFE_Y + 0.18, p.y)
 
 	static func displace(p: Vector3, d: Dent, w: float) -> Vector3:
-		## Two crossed families of sharp-ridged waves read as buckled sheet metal rather than a smooth bowl.
-		var r1 := 1.0 - 2.0 * absf(sin(p.dot(Vector3(5.1, 6.4, 3.2)) + d.phase))
-		var r2 := 1.0 - 2.0 * absf(sin(p.dot(Vector3(-3.7, 4.9, 7.3)) + d.phase * 1.7))
-		var buckle := 0.6 * r1 + 0.4 * r2
-		var out := p + d.dir * (d.depth * w * (1.0 + 0.36 * buckle))
+		## A smooth bowl with a few broad, rounded creases. Amplitude & slope are low enough that neighbouring vertices can
+		## never overtake each other, so no triangle folds over and shows its back.
+		var s1 := sin(p.dot(Vector3(3.1, 3.8, 1.9)) + d.phase)
+		var s2 := sin(p.dot(Vector3(-2.2, 2.9, 4.4)) + d.phase * 1.7)
+		var buckle := 0.6 * (1.0 - 2.0 * sqrt(s1 * s1 + 0.03)) + 0.4 * (1.0 - 2.0 * sqrt(s2 * s2 + 0.03))
+		var out := p + d.dir * (minf(d.depth, MAX_CRUMPLE) * w * (1.0 + 0.09 * buckle))
 		# Hoods & trunk lids tent upward when crushed lengthwise; doors mostly fold in.
-		var tent := (0.34 if absf(d.dir.z) > 0.6 else 0.12) * smoothstep(0.62, 0.95, p.y) * (1.0 - smoothstep(1.15, 1.5, p.y))
-		out.y += d.depth * w * (tent * (0.45 + 0.75 * buckle))
+		var tent := (0.15 if absf(d.dir.z) > 0.6 else 0.05) * smoothstep(0.55, 0.95, p.y) * (1.0 - smoothstep(1.0, 1.7, p.y))
+		out.y += minf(d.depth, MAX_CRUMPLE) * w * tent * (0.8 + 0.3 * buckle)
 		out.y = maxf(out.y, WHEEL_SAFE_Y)
 		return out
 
@@ -690,11 +995,28 @@ class CrumpleJob:
 					k = Vector4i(int(q.x), int(q.y), int(q.z), int(n.x + 13.0) + int(n.y + 13.0) * 32 + int(n.z + 13.0) * 1024)
 					key_of[i] = k
 				acc[k] = (acc.get(k, Vector3.ZERO) as Vector3) + fn
+		# Where several of those meet in one point, blend the ones that are nearly parallel; only real creases stay hard.
+		var meet := {}
+		for k: Vector4i in acc:
+			var at := Vector3i(k.x, k.y, k.z)
+			if not meet.has(at):
+				meet[at] = []
+			(meet[at] as Array).append(k)
+		var blended := {}
+		for k: Vector4i in acc:
+			var own := (acc[k] as Vector3).normalized()
+			var sum := Vector3.ZERO
+			for o: Vector4i in meet[Vector3i(k.x, k.y, k.z)]:
+				if (acc[o] as Vector3).normalized().dot(own) > CREASE_COS:
+					sum += acc[o]
+			blended[k] = sum
 		var to_mesh_n := xf.basis.transposed()
 		for i: int in key_of:
-			var n: Vector3 = to_mesh_n * (acc[key_of[i]] as Vector3)
+			var n: Vector3 = to_mesh_n * (blended[key_of[i]] as Vector3)
 			if n.length_squared() > 1e-14:
-				norms[i] = n.normalized()
+				n = n.normalized()
+				if n.dot(norms[i]) > -0.2:            # a sliver must not turn the shading inside out
+					norms[i] = n
 
 		var res: Array = []
 		res.resize(Mesh.ARRAY_MAX)
@@ -753,6 +1075,7 @@ class DoorCutJob:
 	var hinge: Vector3
 	var cabin: Vector4                     # see DOORS
 	var half_wid: float
+	var line: bool = true                  # false when the crash kit's cabin is already in there
 	var door: Array = []                   # finished surface arrays, origin on the hinge line
 	var center: Vector3
 	var hull := PackedVector3Array()
@@ -775,7 +1098,8 @@ class DoorCutJob:
 				if not out.is_empty():
 					arrays[p][s] = out
 					changed[p] = 1
-		_line_opening()
+		if line:
+			_line_opening()
 		_finish_door()
 
 	func _cut(src: Array, xf: Transform3D, col: Color) -> Array:
@@ -1062,6 +1386,20 @@ var _hiss: AudioStreamPlayer3D
 var _hiss_pos: int = 0
 var _door_mat: StandardMaterial3D
 var _sparks: SparkPool
+var _scrape: SparkPool                       # metal on metal & bare rotors on asphalt
+
+var _kit: Dictionary = {}                    # part name -> Mesh
+var _kit_paint: StandardMaterial3D
+var _clear_mat: StandardMaterial3D
+var _liner_mat: StandardMaterial3D
+var _core_mat: StandardMaterial3D
+var _puddles: Dictionary = {}                # "Puddle_Oil" / "Puddle_Coolant" -> PlaneMesh
+var _rotor_mesh: CylinderMesh
+var _flame_mesh: QuadMesh
+var _loose_phys: PhysicsMaterial
+var _loose: Array[LoosePart] = []
+var _parked_damage: Dictionary = {}          # place -> damage of a parked car
+var _parked_cool: float = 0.0
 
 var _destructible_mgr: Node
 var _scars: Array[WallScar] = []
@@ -1087,6 +1425,7 @@ func setup(wd: WorldData, traffic_ref: TrafficManager, engine9_ref: Engine9Contr
 		engine9.crash_physics = self
 	_rng.seed = 90909
 	_build_shared_resources()
+	_load_kit()
 	_build_voices()
 	if _sounds.is_empty() and _sound_task < 0:
 		_sound_task = WorkerThreadPool.add_task(_bake_sounds)
@@ -1229,6 +1568,12 @@ func reset_all_crashes() -> void:
 		_end_crash(rec)
 	for scar in _scars.duplicate():
 		_free_scar(scar)
+	for lp in _loose.duplicate():
+		_free_loose(lp)
+	_parked_damage.clear()
+	_parked_cool = 0.0
+	if _scrape != null:
+		_scrape.clear()
 	_e9_wall_cool = 0.0
 	_e9_last_vel = Vector3.ZERO
 	if engine9 != null:
@@ -1463,6 +1808,17 @@ func _begin_crash(v: TrafficManager.AIVehicle) -> CrashRecord:
 			rec.box = (c as CollisionShape3D).shape as BoxShape3D
 			rec.box_size = rec.box.size
 			rec.box_pos = rec.box_node.position
+	rec.dmg.kit = not _kit.is_empty() and not v.is_bus and not v.is_cyclist
+	rec.dmg.lean = 1.0 if _rng.randf() < 0.5 else -1.0
+	if rec.dmg.kit:
+		rec.dmg.spec = _panel_spec(v)
+	# V15K Museum-Grade Multi-Part Real Portland Fleet: prefer ripping off the real sculpted nodes so we never
+	# stack fake floating bumpers/doors on top of already-crumpled real ones. Falls through to the kit path
+	# for any part the mesh doesn't carry.
+	if v.v15k and not v.v15k_parts.is_empty() and "Chassis_Body" in v.v15k_parts:
+		rec.dmg.v15k = true
+		rec.dmg.v15k_parts = v.v15k_parts
+		rec.dmg.airbag_nodes = v.airbag_nodes
 	v.body.collision_mask = SLIDE_MASK
 	traffic.mark_crashed(v)
 	records.append(rec)
@@ -1475,13 +1831,30 @@ func _end_crash(rec: CrashRecord) -> void:
 		rec.task = -1
 	_join_door_task(rec)
 	if rec.door != null and rec.door.node != null:
-		rec.door.node.queue_free()
+		if rec.dmg.v15k and rec.door.task == -2:
+			# Real sculpted Door_FL/FR: reset its hinge rotation; don't queue_free it out from under a recovering vehicle.
+			if is_instance_valid(rec.door.node):
+				rec.door.node.rotation = Vector3.ZERO
+		else:
+			rec.door.node.queue_free()
 	records.erase(rec)
 	for n: Node in [rec.skid, rec.steam, rec.smoke]:
 		if n != null:
 			n.queue_free()
 	for f in rec.debris:
 		f.queue_free()
+	var d := rec.dmg
+	for lp in _loose.duplicate():
+		if lp.rec == rec:
+			_free_loose(lp)
+	for pd in d.puddles:
+		pd.node.queue_free()
+	d.puddles.clear()
+	for n: Node3D in [d.root, d.fire.root if d.fire != null else null]:
+		if n != null:
+			rec.v.body.remove_child(n)       # at once: the same car may crash again this very frame
+			n.queue_free()
+	d.fire = null
 	for scar in _scars.duplicate():
 		if scar.rec == rec:
 			_free_scar(scar)
@@ -1527,11 +1900,21 @@ func _damage(rec: CrashRecord, point: Vector3, dir: Vector3, severity: float, pa
 	var slide := rec.vel.length()
 	if slide > 2.5 and not v.is_cyclist:
 		_play("screech", at, lerpf(-10.0, 0.0, clampf(slide / 12.0, 0.0, 1.0)), _rng.randf_range(0.92, 1.05), slide / (_grip() * GRAVITY))
+	_accumulate(rec, at, dir, closing)
+	# V15K Explosive SRS Airbag Deployment: fires once per crashed multi-part car at frontal/side hits >= 7.5 m/s.
+	if rec.dmg.v15k and not rec.dmg.airbags_deployed and closing >= AIRBAG_DEPLOY_SPEED and not v.is_cyclist:
+		var local_dir := v.body.global_transform.basis.inverse() * dir
+		var frontal := local_dir.z > 0.6           # into the nose
+		var side := absf(local_dir.x) > 0.6        # T-boned
+		if frontal or side:
+			_deploy_airbags(rec, at)
 	var info := {
 		"pos": at, "address": world_data.find_nearest_street(at.x, at.z), "severity": severity, "closing_mps": closing,
 		"delta_v_mps": delta_v, "engine9": by_e9, "vehicle": v.model_path.get_file().get_basename(), "body": v.body,
+		"stage": rec.dmg.stage, "damage": rec.dmg.damage,
 	}
 	crash_occurred.emit(info)
+	vehicle_collision_reported.emit(at, closing, rec.dmg.stage, by_e9)
 	return info
 
 
@@ -1566,9 +1949,28 @@ func _queue_dent(rec: CrashRecord, world_point: Vector3, world_dir: Vector3, sev
 	dent.depth = lerpf(0.12, 0.78, severity) * (0.65 if v.is_bus else 1.0)
 	if absf(d.x) > 0.7:
 		dent.depth = minf(dent.depth, v.half_wid * 0.62)    # the far door stays put
+	# Repeated blows share one crush budget per side, or the metal would end up pushed through the cabin.
+	var spent := rec.dmg.crush
+	var room := v.half_wid * 0.45 - (spent.z if d.x > 0.0 else spent.w)
+	if absf(d.z) > 0.7:
+		room = 0.6 - spent.x if d.z > 0.0 else 0.5 - spent.y
+	dent.depth = minf(dent.depth, maxf(room / 0.7, 0.05))
 	dent.span = clampf(patch, 0.15, 0.6)
 	dent.phase = _rng.randf() * TAU
 	rec.pending.append(dent)
+	var deep := dent.depth * 0.7
+	var cr := rec.dmg.crush
+	if absf(d.z) > 0.7:
+		if d.z > 0.0:
+			cr.x = minf(cr.x + deep, 0.6)
+		else:
+			cr.y = minf(cr.y + deep, 0.5)
+	elif absf(d.x) > 0.7:
+		if d.x > 0.0:
+			cr.z = minf(cr.z + deep, v.half_wid * 0.45)
+		else:
+			cr.w = minf(cr.w + deep, v.half_wid * 0.45)
+	rec.dmg.crush = cr
 	# Pull the collider in with the sheet metal so contact stays flush.
 	if absf(d.z) > 0.7:
 		var cut := minf(dent.depth * 0.55, rec.box.size.z - rec.box_size.z * 0.7)
@@ -1624,13 +2026,16 @@ func _pump_crumple(rec: CrashRecord) -> void:
 		WorkerThreadPool.wait_for_task_completion(rec.task)
 		rec.task = -1
 		_commit_crumple(rec)
-	if rec.pending.is_empty():
+	if rec.pending.is_empty() and rec.cuts.is_empty():
 		return
 	if rec.parts.is_empty():
 		_collect_parts(rec)
 	var job := CrumpleJob.new()
 	job.dents = rec.pending.duplicate()
 	rec.pending.clear()
+	job.cuts = rec.cuts.duplicate()
+	rec.cuts.clear()
+	rec.dmg.baked = rec.dmg.crush
 	for part in rec.parts:
 		job.arrays.append(part.arrays.duplicate())
 		job.names.append(part.names)
@@ -1668,9 +2073,7 @@ func _rebuild_part(part: MeshPart) -> void:
 func _arm_door(rec: CrashRecord, address: String, blocker: CrashRecord = null, wall: Vector3 = Vector3.ZERO, wall_n: Vector3 = Vector3.ZERO) -> void:
 	## Jams the front door on whichever side the crew can reach: away from the other car, or from the wall.
 	var v := rec.v
-	var spec: Dictionary = DOORS.get(v.model_path.get_file().get_basename(), {
-		"box": Vector4(-v.half_len * 0.38, 0.0, v.height * 0.27, v.height * 0.90),
-		"cabin": Vector4(-v.half_len * 0.24, v.height * 0.74, v.height * 0.62, 0.70)})
+	var spec := _door_spec(v)
 	var box: Vector4 = spec["box"]
 	var d := TrappedDoor.new()
 	d.cabin = spec["cabin"]
@@ -1740,6 +2143,15 @@ func _start_door_cut(rec: CrashRecord) -> void:
 	if rec.parts.is_empty():
 		_collect_parts(rec)
 	var d := rec.door
+	# V15K: the real sculpted Door_FL/FR is already its own node; bend it on its native hinge instead of cutting a
+	# new door mesh out of the chassis. Mark the task done so _step_door proceeds through the same state machine.
+	if rec.dmg.v15k:
+		var real_name := "Door_FR" if d.side > 0.0 else "Door_FL"
+		var real_door := rec.dmg.v15k_parts.get(real_name) as Node3D
+		if real_door != null and is_instance_valid(real_door):
+			d.task = -2                                  # sentinel: finished-without-worker
+			d.node = real_door                           # real sculpted door
+			return
 	var job := DoorCutJob.new()
 	job.side = d.side
 	job.lo = d.lo
@@ -1747,6 +2159,7 @@ func _start_door_cut(rec: CrashRecord) -> void:
 	job.hinge = d.hinge
 	job.cabin = d.cabin
 	job.half_wid = d.half_wid
+	job.line = not rec.dmg.shown.has("Cabin_Interior_Reveal")
 	for part in rec.parts:
 		job.arrays.append(part.arrays.duplicate())
 		job.names.append(part.names)
@@ -1794,6 +2207,19 @@ func _pop_door(rec: CrashRecord) -> void:
 	var n: Vector3 = info["normal"]
 	var aft: Vector3 = info["aft"]
 	var at: Vector3 = info["door_pos"]
+	# V15K: rip the REAL sculpted Door_FL/FR off as a live Jolt RigidBody3D. The non-V15K path keeps the cut mesh.
+	if rec.dmg.v15k and d.task == -2:
+		var real_name := "Door_FR" if d.side > 0.0 else "Door_FL"
+		var fling := n * _rng.randf_range(2.9, 3.5) - aft * _rng.randf_range(1.0, 1.5) + Vector3.UP * _rng.randf_range(1.9, 2.4)
+		var tumble := aft * (-d.side * _rng.randf_range(3.2, 4.6)) + Vector3.UP * _rng.randf_range(-2.2, 2.2)
+		if _v15k_rip_part(rec, real_name, fling, tumble):
+			d.node = null            # already reparented into the loose body
+			if _sparks != null:
+				_sparks.spray(at, n, 46.0, info["ground_y"], _rng)
+			_play("crash", at, -3.0, _rng.randf_range(1.05, 1.2), 1.0)
+			_play("glass", at, -8.0, 1.05)
+			door_extricated.emit(at, d.address)
+			return
 	d.node.rotation = Vector3(0.0, d.side * DOOR_SWING, 0.0)
 	var from := rec.v.body.global_transform * d.node.transform
 	rec.v.body.remove_child(d.node)
@@ -1824,7 +2250,8 @@ func _step_door(rec: CrashRecord, delta: float) -> void:
 	d.idle += delta
 	if d.node != null:
 		d.node.rotation.y = d.side * DOOR_SWING * d.progress * d.progress
-	_set_rattle(rec, clampf(1.0 - d.idle * 3.0, 0.0, 1.0) if d.job != null else 0.0)
+	var rattle_active := d.job != null or (rec.dmg.v15k and d.task == -2 and d.node != null)
+	_set_rattle(rec, clampf(1.0 - d.idle * 3.0, 0.0, 1.0) if rattle_active else 0.0)
 
 
 func _set_rattle(rec: CrashRecord, amount: float) -> void:
@@ -1969,6 +2396,8 @@ func _physics_process(delta: float) -> void:
 	_update_scars(viewer, delta)
 	if _sparks != null:
 		_sparks.step(delta)
+		_scrape.step(delta)
+	_step_loose(delta)
 	for rec in records.duplicate():
 		if not rec.asleep:
 			_slide(rec, delta)
@@ -1977,8 +2406,180 @@ func _physics_process(delta: float) -> void:
 			_step_door(rec, delta)
 		for f in rec.debris:
 			f.step(delta)
+		_step_hinges(rec, delta)
+		if rec.dmg.v15k and rec.dmg.airbags_deployed:
+			_step_airbags(rec, delta)
+		for pd in rec.dmg.puddles:
+			if pd.age < 40.0:
+				pd.age += delta
+				pd.spread()
+		if rec.dmg.leaking and rec.vel.length() < 0.8:
+			_pour(rec, false)
+		if rec.dmg.fire != null:
+			_step_fire(rec, delta)
 		if _expired(rec, viewer, delta):
 			_end_crash(rec)
+
+
+# --- V15K Multi-Part Real Portland Fleet Crash Physics --------------------------------------------------------------
+# Real sculpted Bumper_Front/Rear, Hood, Door_FL/FR/RL/RR, Trunk_Tailgate, Wheel_FL/FR/RL/RR & SRS airbag nodes from
+# the 19-node GLB hierarchy are peeled away as live Jolt RigidBody3Ds instead of fake stand-in kit copies.
+
+func _deploy_airbags(rec: CrashRecord, at: Vector3) -> void:
+	## Authentic SRS airbag deployment: unhides Airbag_Driver/Passenger/Curtain, seeds explosive 0.05 -> 1.08 -> 1.00
+	## scale, plays crisp POP + talcum nitrogen puff. _step_airbags finishes the pop in 45 ms then vents over 8 s.
+	var d := rec.dmg
+	if d.airbags_deployed:
+		return
+	d.airbags_deployed = true
+	d.airbag_age = 0.0
+	for ab in d.airbag_nodes:
+		if is_instance_valid(ab):
+			ab.visible = true
+			ab.scale = Vector3.ONE * AIRBAG_INITIAL_SCALE
+	_play("crunch", at, -3.0, 1.65, 0.12)
+	_airbag_puff(at)
+
+
+func _step_airbags(rec: CrashRecord, delta: float) -> void:
+	var d := rec.dmg
+	d.airbag_age += delta
+	var age := d.airbag_age
+	var pop := AIRBAG_POP_TIME
+	var scale := AIRBAG_REST_SCALE
+	if age < pop * 0.6:
+		scale = lerpf(AIRBAG_INITIAL_SCALE, AIRBAG_BURST_SCALE, age / (pop * 0.6))
+	elif age < pop:
+		scale = lerpf(AIRBAG_BURST_SCALE, AIRBAG_REST_SCALE, (age - pop * 0.6) / (pop * 0.4))
+	var vy := 1.0
+	if age > pop:
+		vy = lerpf(1.0, AIRBAG_VENT_Y, clampf((age - pop) / AIRBAG_VENT_TIME, 0.0, 1.0))
+	for ab in d.airbag_nodes:
+		if is_instance_valid(ab):
+			ab.scale = Vector3(scale, scale * vy, scale)
+
+
+func _airbag_puff(at: Vector3) -> void:
+	## Brief translucent white talcum/nitrogen cloud that puffs inside the cabin at deployment. Frees itself.
+	if not is_inside_tree():
+		return           # no viewport yet (headless smoke tests); deployment visuals are a bonus only
+	var puff := _plume(18, 0.9, Color(0.97, 0.97, 0.96, 0.55), Vector2(0.4, 1.1), Vector2(0.4, 1.6))
+	puff.one_shot = true
+	puff.explosiveness = 0.98
+	puff.emitting = false
+	puff.spread = 72.0
+	add_child(puff)
+	puff.global_position = at
+	puff.finished.connect(puff.queue_free)
+	puff.restart()
+
+
+func _v15k_rip_part(rec: CrashRecord, part: String, vel: Vector3, spin: Vector3) -> bool:
+	## Reparents the real sculpted node into a live Jolt RigidBody3D tumbling on the asphalt, hides the car-side original.
+	## Returns true when the real part was actually ripped off (so callers can skip their kit fallback).
+	var d := rec.dmg
+	if not d.v15k:
+		return false
+	if d.v15k_detached.has(part):
+		return true
+	var node := d.v15k_parts.get(part) as Node3D
+	if node == null or not is_instance_valid(node):
+		return false
+	var v := rec.v
+	var xf_world: Transform3D
+	if node.is_inside_tree():
+		xf_world = node.global_transform
+	elif is_instance_valid(v.body) and v.body.is_inside_tree():
+		xf_world = v.body.global_transform * node.transform
+	else:
+		xf_world = node.transform
+	# Measure size from whatever MeshInstance3Ds the real node holds so the collider hugs it.
+	var ab := AABB()
+	var first := true
+	for c in node.get_children():
+		if c is MeshInstance3D and (c as MeshInstance3D).mesh != null:
+			var mb := (c as MeshInstance3D).mesh.get_aabb()
+			if first:
+				ab = mb
+				first = false
+			else:
+				ab = ab.merge(mb)
+	if first:
+		ab = AABB(Vector3.ZERO, Vector3(0.6, 0.4, 0.6))
+	var scl := xf_world.basis.get_scale().abs()
+	var half := (ab.size * scl) * 0.5
+	if half.length_squared() < 1e-6:
+		half = Vector3(0.3, 0.2, 0.3)
+	# Capacity: free the oldest loose part when we hit the cap.
+	while _loose.size() >= MAX_LOOSE_PARTS:
+		_free_loose(_oldest_loose())
+	var rb := RigidBody3D.new()
+	rb.name = "V15K_Loose_" + part
+	rb.collision_layer = LAYER_DEBRIS
+	rb.collision_mask = 1 | BUILDING_LAYER | 16
+	rb.physics_material_override = _loose_phys
+	rb.mass = float(PART_MASS.get(part, 22.0))
+	rb.linear_damp = 0.05
+	rb.angular_damp = 0.75
+	var cs := CollisionShape3D.new()
+	var bs := BoxShape3D.new()
+	bs.size = (half * 1.9).max(Vector3.ONE * 0.05)
+	cs.shape = bs
+	rb.add_child(cs)
+	# Reparent the sculpted node (after orthonormalizing its world transform so the collider stays sane).
+	if node.get_parent() != null:
+		node.get_parent().remove_child(node)
+	var inner := node.transform          # keep whatever intrinsic scale/orientation the GLB gave it
+	rb.add_child(node)
+	node.transform = inner
+	add_child(rb)
+	rb.global_transform = Transform3D(xf_world.basis.orthonormalized(), xf_world.origin)
+	rb.add_collision_exception_with(v.body)
+	rb.linear_velocity = vel.limit_length(16.0)
+	rb.angular_velocity = spin.limit_length(30.0)
+	var lp := LoosePart.new()
+	lp.rec = rec
+	lp.ground = rec
+	lp.part = part
+	lp.body = rb
+	lp.reach = half.length()
+	lp.radius2 = maxf(half.length_squared() / 3.0, 0.01)
+	for k in range(8):
+		lp.hull.append(Vector3(half.x if k & 1 else -half.x, half.y if k & 2 else -half.y, half.z if k & 4 else -half.z))
+	if part.begins_with("Bumper"):
+		lp.face = Vector3.FORWARD if part == "Bumper_Front" else Vector3.BACK
+	_loose.append(lp)
+	d.v15k_detached[part] = true
+	# Sparks at the rip point, seen from across the street.
+	var at := xf_world.origin
+	if _scrape != null:
+		var ground := _ground_y(rec, at.x, at.z)
+		_scrape.spray(at, vel.normalized() * 1.2 if vel.length_squared() > 1e-4 else Vector3.UP, 36.0, ground, _rng)
+	return true
+
+
+func _v15k_swing_hood(rec: CrashRecord, degrees: float) -> bool:
+	## Real Hood node pitches upward over its hinge (its Blender origin sits at the cowl), exposing Engine_Bay underneath.
+	var d := rec.dmg
+	if not d.v15k or d.v15k_detached.has("Hood"):
+		return false
+	var hood := d.v15k_parts.get("Hood") as Node3D
+	if hood == null or not is_instance_valid(hood):
+		return false
+	d.v15k_hood_angle = clampf(deg_to_rad(degrees), 0.0, deg_to_rad(90.0))
+	hood.rotation.x = d.v15k_hood_angle
+	# Hood is unlatched: also crack the windshield one extra step if it was still intact.
+	return true
+
+
+func _v15k_hide(rec: CrashRecord, part: String) -> bool:
+	## Toggles visibility on a real sculpted node (e.g. Bumper_* original hides the moment the rip-off body spawns).
+	var d := rec.dmg
+	var node := d.v15k_parts.get(part) as Node3D
+	if node == null or not is_instance_valid(node):
+		return false
+	node.visible = false
+	return true
 
 
 func _expired(rec: CrashRecord, viewer: Vector3, delta: float) -> bool:
@@ -2090,8 +2691,15 @@ func _slide(rec: CrashRecord, delta: float) -> void:
 	var hf := _ground_y(rec, pos.x + fwd.x * wb, pos.z + fwd.z * wb)
 	var hr := _ground_y(rec, pos.x - fwd.x * wb, pos.z - fwd.z * wb)
 	var lift := absf(rec.tilt.y) * v.half_wid * 0.5 + absf(rec.tilt.x) * wb * 0.5 + sin(rec.tip) * v.half_wid
-	pos.y = lerpf(pos.y, (hf + hr) * 0.5 + lift, clampf(delta * 14.0, 0.0, 1.0))
-	body.transform = Transform3D(Basis.from_euler(Vector3(atan2(hf - hr, 2.0 * wb) + rec.tilt.x, rec.yaw, rec.tilt.y + rec.tip)), pos)
+	var sag := rec.dmg.sag.move_toward(rec.dmg.sag_goal, 0.5 * delta)
+	rec.dmg.sag = sag
+	pos.y = lerpf(pos.y, (hf + hr) * 0.5 + lift - sag.z, clampf(delta * 14.0, 0.0, 1.0))
+	body.transform = Transform3D(Basis.from_euler(Vector3(atan2(hf - hr, 2.0 * wb) + rec.tilt.x + sag.x, rec.yaw, rec.tilt.y + rec.tip + sag.y)), pos)
+	if not rec.dmg.wheels_off.is_empty() and rec.vel.length() > 2.0:
+		var c := rec.dmg.wheels_off[0]
+		var ax: Vector3 = rec.dmg.spec["wheel"]
+		var hub := body.global_transform * Vector3((v.half_wid - 0.2) * (-1.0 if c % 2 == 0 else 1.0), 0.05, ax.x if c < 2 else ax.y)
+		_scrape.spray(Vector3(hub.x, pos.y + 0.03, hub.z), -rec.vel.normalized() * 1.6, delta * minf(rec.vel.length(), 12.0) * 16.0, pos.y, _rng)
 
 	var motion := rec.vel * delta
 	for _bounce in range(3):
@@ -2105,7 +2713,7 @@ func _slide(rec: CrashRecord, delta: float) -> void:
 		body.position.y = pos.y
 
 	_lay_rubber(rec)
-	if rec.vel.length() < 0.06 and absf(rec.ang) < 0.04 and rec.tilt.length() + rec.tilt_vel.length() < 0.01 and (not v.is_cyclist or rec.tip >= 1.42):
+	if rec.vel.length() < 0.06 and absf(rec.ang) < 0.04 and rec.tilt.length() + rec.tilt_vel.length() < 0.01 and sag == rec.dmg.sag_goal and (not v.is_cyclist or rec.tip >= 1.42):
 		rec.asleep = true
 		rec.vel = Vector3.ZERO
 		rec.ang = 0.0
@@ -2286,6 +2894,7 @@ func _stage_scene(site: int) -> Dictionary:
 	_spawn_debris(rb, at, fwd_a * 2.0, 0.85, ground, true)
 	_spawn_debris(rb, at - fwd_a * push, fwd_a * 1.5, 0.45, ground, true)
 	_arm_door(rb, s["address"], ra)
+	_dress_mvc(ra, rb, pos_a, hit)
 	var info := {"pos": Vector3(center.x, ground, center.z), "address": s["address"], "desc": s["desc"], "index": site}
 	mvc_scene_spawned.emit(info)
 	return info
@@ -2296,7 +2905,8 @@ func _rest_pose(rec: CrashRecord, pos: Vector3) -> void:
 	var f := Basis(Vector3.UP, rec.yaw) * Vector3.FORWARD
 	var hf := _ground_y(rec, pos.x + f.x * wb, pos.z + f.z * wb)
 	var hr := _ground_y(rec, pos.x - f.x * wb, pos.z - f.z * wb)
-	rec.v.body.transform = Transform3D(Basis.from_euler(Vector3(atan2(hf - hr, 2.0 * wb), rec.yaw, 0.0)), Vector3(pos.x, (hf + hr) * 0.5, pos.z))
+	var sag := rec.dmg.sag
+	rec.v.body.transform = Transform3D(Basis.from_euler(Vector3(atan2(hf - hr, 2.0 * wb) + sag.x, rec.yaw, sag.y)), Vector3(pos.x, (hf + hr) * 0.5 - sag.z, pos.z))
 	rec.asleep = true
 
 
@@ -2356,6 +2966,7 @@ func _breach_wall(base: Vector3, n: Vector3, travel: Vector3, width: float, heig
 		"breached": opened["breached"], "address": world_data.find_nearest_street(mid.x, mid.z),
 	}
 	building_impact_occurred.emit(info)
+	building_impact_severe.emit(mid, speed, rec == null)
 	return info
 
 
@@ -2404,12 +3015,16 @@ func _probe_engine9_walls(delta: float) -> void:
 		vel = _e9_last_vel
 	_e9_last_vel = now
 	_e9_last_pos = pos
-	if _e9_wall_cool > 0.0 or vel.length() <= E9_PROBE_SPEED:
+	_parked_cool = maxf(0.0, _parked_cool - delta)
+	if vel.length() < 4.0:
 		return
 	var fwd := _flat(-engine9.global_transform.basis.z).normalized()
 	var right := fwd.cross(Vector3.UP)
 	var dir := fwd * (1.0 if vel.dot(fwd) >= 0.0 else -1.0)
 	var reach := 1.3 + vel.length() * delta * 1.5
+	_probe_parked(pos, vel, dir, right, reach)
+	if _e9_wall_cool > 0.0 or vel.length() <= E9_PROBE_SPEED:
+		return
 	var space := get_world_3d().direct_space_state
 	var best := INF
 	var n := Vector3.ZERO
@@ -2886,6 +3501,11 @@ func _stage_building_scene(site: int, wall: Vector3, n: Vector3, address: String
 	_spawn_debris(rec, base + n * 0.9 + Vector3.UP * 0.6, n * 2.0, 0.8, ground, true)
 
 	_arm_door(rec, address, null, base, n)
+	if _stage_damage(rec, "front", 2.4):
+		# The bumper lies outside the breach, across from the door the crew works on.
+		var clear_side := right * -rec.door.side
+		var litter := base + n * 3.1 + clear_side * (v.half_wid + 1.3)
+		_stage_front_end(rec, litter, rec.yaw - 1.1, 38.0, embed + 0.55)
 
 	var mid := base + Vector3.UP * 0.9
 	var out := n * 2.5
@@ -2896,6 +3516,7 @@ func _stage_building_scene(site: int, wall: Vector3, n: Vector3, address: String
 	building_impact_occurred.emit({
 		"pos": mid, "normal": n, "speed_mps": speed, "severity": severity, "engine9": false, "breached": opened["breached"], "address": address,
 	})
+	building_impact_severe.emit(mid, speed, false)
 	mvc_scene_spawned.emit(info)
 	return info
 
@@ -2922,6 +3543,1381 @@ func _paint_curve(rec: CrashRecord, from: Vector3, from_dir: Vector3, to: Vector
 	rec.skid.commit()
 
 
+# --- V15 progressive damage -------------------------------------------------------------------------------------
+
+static func damage_for_speed(speed: float) -> float:
+	## Damage of a first hit at this closing speed: 4 m/s = 0.35, 9 = 1.10, 16 = 2.10.
+	if speed <= 4.0:
+		return maxf(0.0, speed - 1.5) * 0.14
+	if speed <= 9.0:
+		return remap(speed, 4.0, 9.0, 0.35, 1.10)
+	return remap(speed, 9.0, 16.0, 1.10, 2.10)
+
+
+static func stage_for_damage(damage: float) -> int:
+	return 3 if damage >= STAGE_3 else (2 if damage >= STAGE_2 else (1 if damage >= STAGE_1 else 0))
+
+
+func _load_kit() -> void:
+	if not _kit.is_empty():
+		return
+	var root: Node = null
+	if ResourceLoader.exists(KIT_PATH):
+		var sc := load(KIT_PATH) as PackedScene
+		if sc != null:
+			root = sc.instantiate()
+	elif FileAccess.file_exists(KIT_PATH):       # exported from Blender but not imported by the editor yet
+		var doc := GLTFDocument.new()
+		var state := GLTFState.new()
+		if doc.append_from_file(KIT_PATH, state) == OK:
+			root = doc.generate_scene(state)
+	if root == null:
+		push_warning("VehicleCrashPhysics: missing " + KIT_PATH)
+		return
+	for n in root.find_children("*", "MeshInstance3D", true, false):
+		_kit[String(n.name)] = (n as MeshInstance3D).mesh
+	root.free()
+	for key: String in _kit:
+		var mesh: Mesh = _kit[key]
+		for s in range(mesh.get_surface_count()):
+			var m := mesh.surface_get_material(s) as StandardMaterial3D
+			if m == null:
+				continue
+			if m.resource_name == "CrashPaint":
+				_kit_paint = m
+			elif m.resource_name == "CrashClear" and _clear_mat == null:
+				_clear_mat = m
+				m.cull_mode = BaseMaterial3D.CULL_DISABLED
+				m.metallic_specular = 0.8
+				m.render_priority = 2
+
+
+func _panel_spec(v: TrafficManager.AIVehicle) -> Dictionary:
+	var nm := v.model_path.get_file().get_basename()
+	var hl := v.half_len
+	var h := v.height
+	var s: Dictionary = PANELS.get(nm, {
+		"hood": [Vector2(-hl + 0.12, h * 0.56), Vector2(-hl * 0.52, h * 0.63)],
+		"shield": [Vector2(-hl * 0.50, h * 0.65), Vector2(-hl * 0.24, h * 0.94), v.half_wid * 0.72],
+		"hatch": [Vector2(hl * 0.82, h * 0.95), Vector2(hl, h * 0.52)],
+		"bumper": h * 0.40, "wheel": Vector3(-hl * 0.57, hl * 0.57, h * 0.21), "rear_door": hl * 0.40}).duplicate()
+	s["door"] = _door_spec(v)
+	return s
+
+
+func _door_spec(v: TrafficManager.AIVehicle) -> Dictionary:
+	return DOORS.get(v.model_path.get_file().get_basename(), {
+		"box": Vector4(-v.half_len * 0.38, 0.0, v.height * 0.27, v.height * 0.90),
+		"cabin": Vector4(-v.half_len * 0.24, v.height * 0.74, v.height * 0.62, 0.70)})
+
+
+func _door_box(rec: CrashRecord, part: String) -> AABB:
+	## Opening of a door in body space, or an empty box when this model has no such door.
+	var spec: Dictionary = rec.dmg.spec["door"]
+	var box: Vector4 = spec["box"]
+	var side := 1.0 if part.ends_with("R") else -1.0
+	var hw := rec.v.half_wid
+	var inner := side * hw * ((spec["cabin"] as Vector4).w - 0.03)
+	var z0 := box.x
+	var z1 := box.y
+	if part.begins_with("Door_R"):
+		z0 = box.y + 0.06
+		z1 = float(rec.dmg.spec["rear_door"])
+		if z1 - z0 < 0.3:
+			return AABB()
+	return AABB(Vector3(minf(inner, side * hw), box.z, z0), Vector3(absf(side * hw - inner), box.w - box.z, z1 - z0))
+
+
+func _kit_ready(rec: CrashRecord) -> void:
+	## First damage on this car: note its paint before any kit part joins the scene tree below it.
+	var d := rec.dmg
+	if d.root != null:
+		return
+	if rec.parts.is_empty():
+		_collect_parts(rec)
+	var col := Color(0.45, 0.46, 0.48)
+	for part in rec.parts:
+		for s in range(part.names.size()):
+			if part.names[s].begins_with("BodyPaint") and part.mats[s] is BaseMaterial3D:
+				col = (part.mats[s] as BaseMaterial3D).albedo_color
+	d.paint = _kit_paint.duplicate() as StandardMaterial3D
+	d.paint.albedo_color = Color(col, 1.0)
+	d.root = Node3D.new()
+	d.root.name = "CrashParts"
+	rec.v.body.add_child(d.root)
+
+
+func _kit_mesh(rec: CrashRecord, part: String) -> MeshInstance3D:
+	var mi := MeshInstance3D.new()
+	mi.name = part
+	mi.mesh = _kit[part]
+	for s in range(mi.mesh.get_surface_count()):
+		var m := mi.mesh.surface_get_material(s)
+		if rec != null and m != null and m.resource_name == "CrashPaint":
+			mi.set_surface_override_material(s, rec.dmg.paint)
+	mi.visibility_range_end = 160.0
+	return mi
+
+
+func _kit_xf(rec: CrashRecord, part: String) -> Array:
+	## [pivot without scale, scale] of a kit part on this car, following the crush so far.
+	var v := rec.v
+	var d := rec.dmg
+	var s := d.spec
+	var hl := v.half_len
+	var hw := v.half_wid
+	var cr := d.crush
+	var cowl: Vector2 = s["hood"][1]
+	var nose: Vector2 = s["hood"][0]
+	# Side crush narrows whatever is in the cabin and shifts it away from the blow.
+	var shift := (cr.z - cr.w) * 0.4
+	var narrow := 1.0 - (cr.z + cr.w) * 0.4 / hw
+	match part:
+		"Bumper_Front", "Bumper_Rear":
+			var front := part == "Bumper_Front"
+			var top := float(s["bumper"])
+			var z := -hl + 0.03 + cr.x * 0.75 if front else hl - 0.03 - cr.y * 0.75
+			var b := Basis.IDENTITY
+			var drop := 0.0
+			if d.state.get(part, "") == "loose":
+				b = Basis.from_euler(Vector3(0.06, 0.09 * d.lean, 0.11 * d.lean))
+				drop = 0.05
+			return [Transform3D(b, Vector3(0.0, (top + 0.20) * 0.5 - drop, z)), Vector3(hw / 0.90, (top - 0.20) / 0.46, 0.68)]
+		"Hood_Panel":
+			var run := cowl.x - nose.x
+			var slope := atan2(cowl.y - nose.y, run)
+			return [Transform3D(Basis(Vector3.RIGHT, -slope), Vector3(0.0, cowl.y + 0.015, cowl.x - 0.02)),
+				Vector3((hw - 0.11) / 0.72, 1.0, maxf(run - cr.x * 0.45, run * 0.6))]
+		"Trunk_Lid":
+			var hinge: Vector2 = s["hatch"][0]
+			var lip: Vector2 = s["hatch"][1]
+			var a := atan2(hinge.y - lip.y, lip.x - hinge.x)
+			return [Transform3D(Basis(Vector3.RIGHT, a), Vector3(0.0, hinge.y, hinge.x)), Vector3(hw * 0.80 / 0.65, 1.0, hinge.distance_to(lip))]
+		"Door_FL", "Door_FR", "Door_RL", "Door_RR":
+			var box := _door_box(rec, part)
+			var side := 1.0 if part.ends_with("R") else -1.0
+			var dent := cr.w if side > 0.0 else cr.z
+			var w: float = (s["door"]["cabin"] as Vector4).w
+			return [Transform3D(Basis.IDENTITY, Vector3(side * (hw - 0.02 - dent * 0.5), box.position.y, box.position.z)),
+				Vector3(clampf(hw * (1.0 - w) / 0.27, 0.8, 1.2), box.size.y, box.size.z)]
+		"Engine_Bay_Interior":
+			var run := cowl.x + hl - 0.24 - cr.x * 0.85
+			return [Transform3D(Basis.IDENTITY, Vector3(0.0, BAY_FLOOR, cowl.x - 0.02)),
+				Vector3((hw - 0.13) / 0.72, (nose.y - 0.05 - BAY_FLOOR) / 0.50, maxf(run, 0.35) / 0.95)]
+		"Cabin_Interior_Reveal":
+			var run := _cabin_end(rec) - cowl.x - 0.06
+			var floor_y := _cabin_floor(rec)
+			var roof: float = (s["hatch"][0] as Vector2).y
+			return [Transform3D(Basis.IDENTITY, Vector3(shift, floor_y, cowl.x + 0.06)), Vector3((hw - 0.14) / 0.72 * narrow, (roof - 0.10 - floor_y), run / 2.10)]
+		"Trunk_Interior_Reveal":
+			var run := minf(hl - 0.17 - cr.y * 0.85 - _cabin_end(rec), 1.05)
+			return [Transform3D(Basis.IDENTITY, Vector3(0.0, 0.50, hl - 0.17 - cr.y * 0.85 - run)), Vector3((hw - 0.24) / 0.60, 1.0, maxf(run, 0.3) / 0.90)]
+		"Windshield_Spiderweb":
+			var lo: Vector2 = s["shield"][0]
+			var hi: Vector2 = s["shield"][1]
+			var up := Vector3(0.0, hi.y - lo.y, hi.x - lo.x).normalized()
+			var b := Basis(Vector3.RIGHT, up, Vector3.RIGHT.cross(up))
+			return [Transform3D(b, Vector3(0.0, lo.y, lo.x) - b.z * 0.014), Vector3(float(s["shield"][2]) * 2.0, lo.distance_to(hi), 1.0)]
+	return [Transform3D.IDENTITY, Vector3.ONE]
+
+
+func _cabin_floor(rec: CrashRecord) -> float:
+	return minf((rec.dmg.spec["door"]["box"] as Vector4).z, 0.62) - 0.01
+
+
+func _cabin_end(rec: CrashRecord) -> float:
+	## Back of the rear seat.
+	var cowl: Vector2 = rec.dmg.spec["hood"][1]
+	return minf((rec.dmg.spec["hatch"][0] as Vector2).x - 0.25, cowl.x + 2.35)
+
+
+func _attach(rec: CrashRecord, part: String) -> MeshInstance3D:
+	var d := rec.dmg
+	if d.shown.has(part):
+		return d.shown[part]
+	var mi := _kit_mesh(rec, part)
+	if part == "Windshield_Spiderweb" or part.ends_with("Reveal"):
+		mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	var xf := _kit_xf(rec, part)
+	mi.transform = (xf[0] as Transform3D) * Transform3D(Basis.from_scale(xf[1]), Vector3.ZERO)
+	d.root.add_child(mi)
+	d.shown[part] = mi
+	return mi
+
+
+func _refit(rec: CrashRecord) -> void:
+	## New crush: everything still on the car moves with the sheet metal.
+	var d := rec.dmg
+	for part: String in d.shown:
+		var xf := _kit_xf(rec, part)
+		var turn := Basis.IDENTITY
+		if d.hinges.has(part):
+			var h: PanelHinge = d.hinges[part]
+			turn = Basis(h.axis, h.angle)
+		(d.shown[part] as Node3D).transform = (xf[0] as Transform3D) * Transform3D(turn * Basis.from_scale(xf[1]), Vector3.ZERO)
+
+
+func _cut(rec: CrashRecord, planes: Array[Plane], only: PackedStringArray = PackedStringArray(), spare_wheels: bool = false) -> void:
+	var c := PanelCut.new()
+	c.planes = planes
+	c.only = only
+	c.spare_wheels = spare_wheels
+	rec.cuts.append(c)
+
+
+static func _box_planes(lo: Vector3, hi: Vector3) -> Array[Plane]:
+	return [Plane(Vector3.RIGHT, hi.x), Plane(Vector3.LEFT, -lo.x), Plane(Vector3.UP, hi.y), Plane(Vector3.DOWN, -lo.y),
+		Plane(Vector3.BACK, hi.z), Plane(Vector3.FORWARD, -lo.z)]
+
+
+func _swing(rec: CrashRecord, part: String, axis: Vector3, goal: float, instant: bool) -> void:
+	_attach(rec, part)
+	var h := PanelHinge.new()
+	h.axis = axis
+	h.goal = goal
+	if instant:
+		h.angle = goal
+	rec.dmg.hinges[part] = h
+	rec.dmg.state[part] = "open"
+	_refit(rec)
+
+
+func _step_hinges(rec: CrashRecord, delta: float) -> void:
+	var d := rec.dmg
+	var moved := false
+	for part: String in d.hinges:
+		var h: PanelHinge = d.hinges[part]
+		if h.angle == h.goal and h.rate == 0.0:
+			continue
+		# Thrown open, one overshoot, then it hangs where the bent hinge leaves it.
+		h.rate += ((h.goal - h.angle) * 190.0 - h.rate * 9.0) * minf(delta, 0.03)
+		h.angle += h.rate * minf(delta, 0.03)
+		if absf(h.goal - h.angle) < 0.003 and absf(h.rate) < 0.05:
+			h.angle = h.goal
+			h.rate = 0.0
+		moved = true
+	if moved:
+		_refit(rec)
+
+
+# What gives way ---------------------------------------------------------------------------------------------------
+
+func _break_lamps(rec: CrashRecord, front: bool) -> void:
+	if front:
+		rec.dmg.head_out = true
+	else:
+		rec.dmg.tail_out = true
+
+
+func _loosen_bumper(rec: CrashRecord, part: String) -> void:
+	## Swaps the moulded-in bumper for a separate one hanging crooked.
+	var d := rec.dmg
+	if d.state.has(part):
+		return
+	var hl := rec.v.half_len
+	var hw := rec.v.half_wid + 0.1
+	var top := float(d.spec["bumper"])
+	if part == "Bumper_Front":
+		_cut(rec, _box_planes(Vector3(-hw, 0.0, -hl - 0.4), Vector3(hw, top, -hl + 0.27 + d.baked.x)))
+		_show_bay(rec)
+	else:
+		_cut(rec, _box_planes(Vector3(-hw, 0.0, hl - 0.27 - d.baked.y), Vector3(hw, top, hl + 0.4)))
+		_attach(rec, "Trunk_Interior_Reveal")
+	d.state[part] = "loose"
+	_attach(rec, part)
+
+
+func _trim_ends(rec: CrashRecord) -> void:
+	## Dents never reach below WHEEL_SAFE_Y, so the belly would stick out like a shelf where a bumper is gone.
+	var d := rec.dmg
+	var hl := rec.v.half_len
+	var hw := rec.v.half_wid + 0.1
+	var y := WHEEL_SAFE_Y + 0.08
+	if d.state.has("Bumper_Front") and d.crush.x > 0.1:
+		_cut(rec, _box_planes(Vector3(-hw, 0.0, -hl - 0.4), Vector3(hw, y, -hl + 0.22 + d.crush.x * 0.85)), PackedStringArray(), true)
+	if d.state.has("Bumper_Rear") and d.crush.y > 0.1:
+		_cut(rec, _box_planes(Vector3(-hw, 0.0, hl - 0.16 - d.crush.y * 0.85), Vector3(hw, y, hl + 0.4)), PackedStringArray(), true)
+
+
+func _show_bay(rec: CrashRecord) -> void:
+	if rec.dmg.shown.has("Engine_Bay_Interior"):
+		return
+	_attach(rec, "Engine_Bay_Interior")
+	_add_liner(rec, "BayLiner", _bay_liner(rec))
+
+
+func _pop_hood(rec: CrashRecord, degrees: float, instant: bool = false) -> void:
+	var d := rec.dmg
+	if d.state.has("Hood_Panel"):
+		return
+	# V15K: swing the real sculpted Hood up so the real sculpted Engine_Bay underneath is exposed.
+	if d.v15k:
+		_v15k_swing_hood(rec, degrees)
+	_show_bay(rec)
+	var nose: Vector2 = d.spec["hood"][0]
+	var cowl: Vector2 = d.spec["hood"][1]
+	var x := rec.v.half_wid - 0.10
+	var n := Vector3(0.0, cowl.x - nose.x, -(cowl.y - nose.y)).normalized()      # up, square to the hood
+	var planes := _box_planes(Vector3(-x, nose.y - 0.12, nose.x - 0.06), Vector3(x, cowl.y + 0.9, cowl.x))
+	planes.append(Plane(-n, -(n.dot(Vector3(0.0, cowl.y, cowl.x)) - 0.07)))
+	_cut(rec, planes)
+	_swing(rec, "Hood_Panel", Vector3(1.0, 0.0, 0.10 * d.lean).normalized(), deg_to_rad(degrees), instant)
+
+
+func _pop_trunk(rec: CrashRecord, degrees: float, instant: bool = false) -> void:
+	var d := rec.dmg
+	if d.state.has("Trunk_Lid"):
+		return
+	_attach(rec, "Trunk_Interior_Reveal")
+	_reveal_cabin(rec)
+	var hinge: Vector2 = d.spec["hatch"][0]
+	var lip: Vector2 = d.spec["hatch"][1]
+	var x := rec.v.half_wid * 0.80
+	var n := Vector3(0.0, lip.x - hinge.x, hinge.y - lip.y).normalized()
+	var planes := _box_planes(Vector3(-x, lip.y - 0.02, hinge.x + 0.01 - d.baked.y), Vector3(x, hinge.y + 0.3, rec.v.half_len + 0.3))
+	planes.append(Plane(-n, -(n.dot(Vector3(0.0, hinge.y, hinge.x)) - 0.09 - d.baked.y)))
+	_cut(rec, planes)
+	_swing(rec, "Trunk_Lid", Vector3(1.0, 0.0, 0.06 * d.lean).normalized(), -deg_to_rad(degrees), instant)
+
+
+func _pop_door_open(rec: CrashRecord, part: String, degrees: float, instant: bool = false) -> void:
+	var d := rec.dmg
+	var box := _door_box(rec, part)
+	if d.state.has(part) or box.size.z <= 0.0 or _is_jammed_side(rec, part):
+		return
+	_reveal_cabin(rec)
+	var side := 1.0 if part.ends_with("R") else -1.0
+	var dent := (d.baked.w if side > 0.0 else d.baked.z) * 0.8
+	var lo := box.position
+	var hi := box.end
+	if side > 0.0:
+		lo.x -= dent
+		hi.x += 0.3
+	else:
+		hi.x += dent
+		lo.x -= 0.3
+	_cut(rec, _box_planes(lo, hi))
+	_swing(rec, part, Vector3.UP, side * deg_to_rad(degrees), instant)
+
+
+func _is_jammed_side(rec: CrashRecord, part: String) -> bool:
+	## The side the Holmatro crew works on stays shut until they open it.
+	return rec.door != null and (rec.door.side > 0.0) == part.ends_with("R")
+
+
+func _reveal_cabin(rec: CrashRecord) -> void:
+	var d := rec.dmg
+	if d.shown.has("Cabin_Interior_Reveal"):
+		return
+	var cowl: Vector2 = d.spec["hood"][1]
+	var hw := rec.v.half_wid
+	_cut(rec, _box_planes(Vector3(-hw, _cabin_floor(rec) + 0.02, cowl.x + 0.02), Vector3(hw, rec.v.height, rec.v.half_len - 0.12)), PackedStringArray(["Interior", "Seat"]))
+	# The greenhouse sits on a closed, painted deck at sill height. Hollow it out, a hand's width inside the outer skin.
+	var cab: Vector4 = d.spec["door"]["cabin"]
+	var base: Vector2 = d.spec["shield"][0]
+	var head: Vector2 = d.spec["shield"][1]
+	var hinge: Vector2 = d.spec["hatch"][0]
+	var lip: Vector2 = d.spec["hatch"][1]
+	var roof := minf(head.y, hinge.y) - 0.05
+	var planes := _box_planes(Vector3(-hw + 0.13 + d.baked.z * 1.4, _cabin_floor(rec) + 0.02, cowl.x + 0.05),
+		Vector3(hw - 0.13 - d.baked.w * 1.4, roof, rec.v.half_len - 0.16 - d.baked.y * 1.3))
+	for side: float in [-1.0, 1.0]:
+		var dent := (d.baked.w if side > 0.0 else d.baked.z) * 1.4
+		var n := Vector3(side * (roof - cab.z), hw * (1.0 - cab.w), 0.0).normalized()
+		planes.append(Plane(n, n.dot(Vector3(side * (hw - 0.13 - dent), cab.z, 0.0))))
+	var nf := Vector3(0.0, head.x - base.x, -(head.y - base.y)).normalized()
+	planes.append(Plane(nf, nf.dot(Vector3(0.0, base.y, base.x)) - 0.06))
+	var nr := Vector3(0.0, lip.x - hinge.x, hinge.y - lip.y).normalized()
+	planes.append(Plane(nr, nr.dot(Vector3(0.0, hinge.y, hinge.x)) - 0.12 - d.baked.y))
+	_cut(rec, planes, PackedStringArray(), true)
+	_attach(rec, "Cabin_Interior_Reveal")
+	_attach(rec, "Trunk_Interior_Reveal")
+	_add_liner(rec, "CabinLiner", _cabin_liner(rec))
+
+
+func _mount_core(rec: CrashRecord) -> void:
+	## Opaque floor pan, firewall, tunnel & rear bulkhead below and behind the sculpted interiors. The car bodies are
+	## hollow shells: without this the road or the sky shows through a torn-off door or a crushed roof.
+	if rec.dmg.root == null or rec.dmg.liners.has(CORE):
+		return
+	_add_liner(rec, CORE, _core_blocker(rec))
+	(rec.dmg.liners[CORE] as MeshInstance3D).material_override = _core_mat
+
+
+func _core_blocker(rec: CrashRecord) -> ArrayMesh:
+	var s := rec.dmg.spec
+	var cr := rec.dmg.crush
+	var hl := rec.v.half_len
+	var hw := rec.v.half_wid
+	var cab: Vector4 = s["door"]["cabin"]
+	var cowl: Vector2 = s["hood"][1]
+	var fl := _cabin_floor(rec)
+	var sill := minf(cab.z, cowl.y)
+	var roof := minf((s["shield"][1] as Vector2).y, (s["hatch"][0] as Vector2).y) - 0.10
+	var z_nose := minf(-hl + 0.30 + cr.x, cowl.x - 0.1)
+	var z_tail := hl - 0.28 - cr.y
+	var z_back := minf(_cabin_end(rec) + 0.02, z_tail - 0.05)
+	var left := -maxf(hw - 0.17 - cr.z * 1.45, 0.12)
+	var right := maxf(hw - 0.17 - cr.w * 1.45, 0.12)
+	var mid := (left + right) * 0.5
+	var col := Color(0.03, 0.03, 0.033)
+	var soup := Soup.new()
+	var slab := func(lo: Vector3, hi: Vector3) -> void:
+		soup.box(Transform3D(Basis.IDENTITY, (lo + hi) * 0.5), hi - lo, col)
+	var inner := hw - 0.36                       # between the wheels
+	slab.call(Vector3(-inner, BAY_FLOOR - 0.04, z_nose), Vector3(inner, BAY_FLOOR - 0.025, cowl.x))
+	slab.call(Vector3(maxf(-inner, left), BAY_FLOOR - 0.03, cowl.x), Vector3(minf(inner, right), fl - 0.015, z_back))
+	slab.call(Vector3(-inner, BAY_FLOOR - 0.03, z_back), Vector3(inner, BAY_FLOOR - 0.01, z_tail))
+	# Firewall, full width only above the front wheels
+	var arch := minf((s["wheel"] as Vector3).z * 2.0 + 0.04, sill - 0.08)
+	slab.call(Vector3(maxf(-inner, left), BAY_FLOOR, cowl.x + 0.005), Vector3(minf(inner, right), arch, cowl.x + 0.035))
+	slab.call(Vector3(left, arch, cowl.x + 0.005), Vector3(right, sill - 0.03, cowl.x + 0.035))
+	slab.call(Vector3(mid - 0.09, fl - 0.02, cowl.x + 0.05), Vector3(mid + 0.09, fl + 0.20, z_back))      # tunnel
+	# Rear bulkhead, narrowing from the sill to the roof
+	var tl := minf(-hw * cab.w + 0.15 + cr.z * 0.87, mid - 0.05)
+	var tr := maxf(hw * cab.w - 0.15 - cr.w * 0.87, mid + 0.05)
+	soup.quad(Vector3(left, fl - 0.02, z_back), Vector3(right, fl - 0.02, z_back), Vector3(right, sill, z_back), Vector3(left, sill, z_back), Vector3.FORWARD, col)
+	soup.quad(Vector3(left, sill, z_back), Vector3(right, sill, z_back), Vector3(tr, roof, z_back), Vector3(tl, roof, z_back), Vector3.FORWARD, col)
+	return soup.mesh()
+
+
+func _crack_windshield(rec: CrashRecord) -> void:
+	var d := rec.dmg
+	if not d.state.has("Windshield"):
+		d.state["Windshield"] = "cracked"
+		_attach(rec, "Windshield_Spiderweb")
+
+
+func _blow_windshield(rec: CrashRecord, keep_sheet: bool) -> void:
+	## The pane leaves its frame. With keep_sheet the cracked laminate still hangs in it, so the cabin shows through.
+	var d := rec.dmg
+	if d.state.get("Windshield", "") == "out":
+		return
+	_crack_windshield(rec)
+	d.state["Windshield"] = "out"
+	_reveal_cabin(rec)
+	var lo: Vector2 = d.spec["shield"][0]
+	var hi: Vector2 = d.spec["shield"][1]
+	var n := Vector3(0.0, hi.x - lo.x, -(hi.y - lo.y)).normalized()                 # up & forward
+	var x := float(d.spec["shield"][2]) * 1.06
+	var planes := _box_planes(Vector3(-x, lo.y - 0.08, lo.x - 0.3), Vector3(x, hi.y + 0.02, hi.x + 0.2))
+	planes.append(Plane(-n, -(n.dot(Vector3(0.0, lo.y, lo.x)) - 0.10)))
+	_cut(rec, planes, PackedStringArray(["Glass", "glass"]))
+	if not keep_sheet:
+		(d.shown["Windshield_Spiderweb"] as Node3D).visible = false
+		var at := rec.v.body.global_transform * Vector3(0.0, (lo.y + hi.y) * 0.5, (lo.x + hi.x) * 0.5)
+		_burst(at, rec.vel * 0.4 - rec.v.body.global_transform.basis.z * 3.0, 0.9)
+		_play("glass", at, 0.0, _rng.randf_range(0.8, 0.95))
+
+
+func _add_liner(rec: CrashRecord, nm: String, mesh: ArrayMesh) -> void:
+	var mi := MeshInstance3D.new()
+	mi.name = nm
+	mi.mesh = mesh
+	mi.material_override = _liner_mat
+	mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	mi.visibility_range_end = 160.0
+	rec.dmg.root.add_child(mi)
+	rec.dmg.liners[nm] = mi
+
+
+func _reline(rec: CrashRecord) -> void:
+	for nm: String in rec.dmg.liners:
+		var mi := rec.dmg.liners[nm] as MeshInstance3D
+		match nm:
+			"BayLiner":
+				mi.mesh = _bay_liner(rec)
+			"CabinLiner":
+				mi.mesh = _cabin_liner(rec)
+			CORE:
+				mi.mesh = _core_blocker(rec)
+
+
+func _bay_liner(rec: CrashRecord) -> ArrayMesh:
+	## Inner fenders & firewall up to the hood line. They face inward only, so they never show from outside.
+	var nose: Vector2 = rec.dmg.spec["hood"][0]
+	var cowl: Vector2 = rec.dmg.spec["hood"][1]
+	var x := rec.v.half_wid - 0.12
+	nose.x = minf(maxf(nose.x, -rec.v.half_len + 0.26) + rec.dmg.crush.x, cowl.x - 0.2)
+	var soup := Soup.new()
+	var col := Color(0.16, 0.165, 0.17)
+	for side: float in [-1.0, 1.0]:
+		soup.quad(Vector3(side * x, BAY_FLOOR, cowl.x), Vector3(side * x, cowl.y - 0.02, cowl.x), Vector3(side * x, nose.y - 0.02, nose.x),
+			Vector3(side * x, BAY_FLOOR, nose.x), Vector3(-side, 0.0, 0.0), col)
+	soup.quad(Vector3(-x, BAY_FLOOR, cowl.x), Vector3(x, BAY_FLOOR, cowl.x), Vector3(x, cowl.y, cowl.x), Vector3(-x, cowl.y, cowl.x), Vector3.FORWARD, col)
+	return soup.mesh()
+
+
+func _cabin_liner(rec: CrashRecord) -> ArrayMesh:
+	## Headliner, side trim & bulkheads from the cowl to the tail. Facing inward only. Without them an open door would show
+	## the street through the far side, because the car bodies have no inner skin.
+	var s := rec.dmg.spec
+	var hw := rec.v.half_wid
+	var cab: Vector4 = s["door"]["cabin"]
+	var cowl: Vector2 = s["hood"][1]
+	var head: Vector2 = s["shield"][1]
+	var hinge: Vector2 = s["hatch"][0]
+	var lip: Vector2 = s["hatch"][1]
+	var fl := _cabin_floor(rec)
+	var sill := minf(cab.z, cowl.y)
+	var roof := minf(head.y, hinge.y) - 0.045
+	var z0 := cowl.x + 0.04
+	var z1 := rec.v.half_len - 0.18 - rec.dmg.crush.y
+	var zt := z1 - 0.45                                    # from here the tail tapers in
+	var zs := minf(lip.x - 0.16 - rec.dmg.crush.y, z1)
+	var zr := minf(hinge.x - 0.02, zs - 0.05)
+	var soup := Soup.new()
+	var trim := Color(0.13, 0.13, 0.14)
+	var cloth := Color(0.34, 0.33, 0.31)
+	var wide := [0.0, 0.0]
+	var slim := [0.0, 0.0]
+	for k in range(2):
+		var side := -1.0 if k == 0 else 1.0
+		var inward := Vector3(-side, 0.0, 0.0)
+		var dent: float = (rec.dmg.crush.z if k == 0 else rec.dmg.crush.w) * 1.45
+		var w := side * maxf(hw - 0.09 - dent, 0.1)
+		var t := side * maxf(hw * cab.w - 0.09 - dent * 0.6, 0.1)
+		var e := side * maxf(hw - 0.30 - dent * 0.3, 0.1)
+		wide[k] = w
+		slim[k] = t
+		soup.quad(Vector3(w, fl, z0), Vector3(w, sill, z0), Vector3(w, sill, zt), Vector3(w, fl, zt), inward, trim)
+		soup.quad(Vector3(w, fl, zt), Vector3(w, sill, zt), Vector3(e, sill, z1), Vector3(e, fl, z1), inward, trim)
+		soup.quad(Vector3(w, sill, z0), Vector3(t, roof, head.x + 0.05), Vector3(t, roof, zr), Vector3(w, sill, zt), inward, trim.lightened(0.06))
+		soup.quad(Vector3(w, sill, zt), Vector3(t, roof, zr), Vector3(e, sill, zs), Vector3(e, sill, zs), inward, trim.lightened(0.06))
+	soup.quad(Vector3(slim[0], roof, head.x + 0.05), Vector3(slim[1], roof, head.x + 0.05), Vector3(slim[1], roof, zr), Vector3(slim[0], roof, zr), Vector3.DOWN, cloth)
+	soup.quad(Vector3(wide[0], fl, z0), Vector3(wide[1], fl, z0), Vector3(wide[1], fl, zt), Vector3(wide[0], fl, zt), Vector3.UP, trim)
+	soup.quad(Vector3(wide[0], fl, z0), Vector3(wide[1], fl, z0), Vector3(wide[1], sill, z0), Vector3(wide[0], sill, z0), Vector3.BACK, trim)
+	var b := hw - 0.30
+	soup.quad(Vector3(-b, fl, zt), Vector3(b, fl, zt), Vector3(b, fl, z1), Vector3(-b, fl, z1), Vector3.UP, trim)
+	soup.quad(Vector3(-b, fl, z1), Vector3(b, fl, z1), Vector3(b, minf(lip.y, sill), z1), Vector3(-b, minf(lip.y, sill), z1), Vector3.FORWARD, trim)
+	return soup.mesh()
+
+
+func _tear_off(rec: CrashRecord, part: String, vel: Vector3, spin: Vector3) -> void:
+	## Whatever state the panel is in, it leaves the car now.
+	var d := rec.dmg
+	if d.state.get(part, "") == "off":
+		return
+	# V15K Museum-Grade Multi-Part Real Portland Fleet: rip the REAL sculpted node off the car as a live Jolt
+	# RigidBody3D and hide the original so no fake floating stand-in ever stacks on top of it.
+	if d.v15k:
+		var real_name := _v15k_name(part)
+		if real_name != "" and _v15k_rip_part(rec, real_name, vel, spin):
+			# Matching kit-side bookkeeping so the rest of the state machine still knows this part is off.
+			d.state[part] = "off"
+			if d.shown.has(part):
+				var shown_node: Node = d.shown[part]
+				d.shown.erase(part)
+				d.hinges.erase(part)
+				if d.root != null and shown_node != null:
+					d.root.remove_child(shown_node)
+					shown_node.queue_free()
+			# For bumpers & windshield the cut would only strip mesh we've already reparented; skip it.
+			return
+	match part:
+		"Bumper_Front", "Bumper_Rear":
+			_loosen_bumper(rec, part)
+		"Hood_Panel":
+			_pop_hood(rec, 30.0, true)
+		"Trunk_Lid":
+			_pop_trunk(rec, 40.0, true)
+		_:
+			_pop_door_open(rec, part, 20.0, true)
+	if not d.shown.has(part):
+		return            # no such door, or it is the jammed one
+	var node: MeshInstance3D = d.shown[part]
+	var xf := rec.v.body.global_transform * node.transform
+	d.shown.erase(part)
+	d.hinges.erase(part)
+	d.state[part] = "off"
+	d.root.remove_child(node)
+	node.queue_free()
+	_throw_part(rec, part, xf, vel, spin)
+
+
+static func _v15k_name(kit_part: String) -> String:
+	## Maps a kit part name to the matching V15K sculpted-node name. Returns "" when the concepts don't line up.
+	match kit_part:
+		"Bumper_Front": return "Bumper_Front"
+		"Bumper_Rear": return "Bumper_Rear"
+		"Hood_Panel": return "Hood"
+		"Trunk_Lid": return "Trunk_Tailgate"
+		"Door_FL", "Door_FR", "Door_RL", "Door_RR": return kit_part
+	return ""
+
+
+func _shear_wheel(rec: CrashRecord, corner: int, vel: Vector3, throw_it: bool = true) -> void:
+	## corner: 0 FL, 1 FR, 2 RL, 3 RR. The car drops onto the bare rotor.
+	var d := rec.dmg
+	if d.wheels_off.has(corner):
+		return
+	d.wheels_off.append(corner)
+	# V15K: rip the REAL sculpted Wheel_FL/FR/RL/RR off instead of leaving a kit wheel next to the original.
+	if d.v15k:
+		var wheel_names := PackedStringArray(["Wheel_FL", "Wheel_FR", "Wheel_RL", "Wheel_RR"])
+		var real_name: String = wheel_names[corner]
+		if _v15k_rip_part(rec, real_name, vel, Vector3.UP.cross(_flat(vel)) * 4.0):
+			# Still need the suspension sag the legacy code set up from here on.
+			var w_spec: Vector3 = d.spec.get("wheel", Vector3(-0.6, 0.6, 0.34))
+			var z := w_spec.x if corner < 2 else w_spec.y
+			var side := -1.0 if corner % 2 == 0 else 1.0
+			var drop := clampf(w_spec.z - ROTOR_RADIUS, 0.05, 0.24)
+			d.sag_goal.x += -signf(-z) * atan(0.55 * drop / maxf(w_spec.y - w_spec.x, 0.5))
+			d.sag_goal.y += -side * atan(0.55 * drop / (rec.v.half_wid * 1.7))
+			d.sag_goal.z += 0.25 * drop
+			return
+	var w: Vector3 = d.spec["wheel"]
+	var side := -1.0 if corner % 2 == 0 else 1.0
+	var z := w.x if corner < 2 else w.y
+	var hw := rec.v.half_wid
+	var hub := Vector3(side * (hw - 0.17), w.z, z)
+	var planes := _box_planes(Vector3(minf(side * (hw + 0.1), side * (hw - 0.42)), -0.1, z - 1.0), Vector3(maxf(side * (hw + 0.1), side * (hw - 0.42)), 2.0, z + 1.0))
+	for k in range(8):                # round, so the wheel arch stays; through every material, as some hub caps are painted
+		var n := Vector3(0.0, sin(TAU * k / 8.0), cos(TAU * k / 8.0))
+		planes.append(Plane(n, n.dot(hub) + w.z + 0.01))
+	_cut(rec, planes)
+	var rotor := MeshInstance3D.new()
+	rotor.name = "BrakeRotor_%d" % corner
+	rotor.mesh = _rotor_mesh
+	rotor.transform = Transform3D(Basis(Vector3.BACK, PI * 0.5), hub - Vector3(side * 0.06, 0.0, 0.0))
+	rotor.visibility_range_end = 120.0
+	d.root.add_child(rotor)
+	var drop := clampf(w.z - ROTOR_RADIUS, 0.05, 0.24)
+	d.sag_goal.x += -signf(-z) * atan(0.55 * drop / (w.y - w.x))
+	d.sag_goal.y += -side * atan(0.55 * drop / (hw * 1.7))
+	d.sag_goal.z += 0.25 * drop
+	if throw_it:
+		var turn := Basis.IDENTITY if side > 0.0 else Basis(Vector3.UP, PI)
+		var xf := rec.v.body.global_transform * Transform3D(turn * Basis.from_scale(Vector3.ONE * w.z / 0.34), hub)
+		_throw_part(rec, "Wheel_Detached", xf, vel, Vector3.UP.cross(_flat(vel)) / w.z)
+
+
+# The stages -------------------------------------------------------------------------------------------------------
+
+func _accumulate(rec: CrashRecord, world_point: Vector3, world_dir: Vector3, closing: float) -> void:
+	## Adds one blow to the car's history and breaks whatever that history no longer holds.
+	var d := rec.dmg
+	var v := rec.v
+	var inv := v.body.global_transform.affine_inverse()
+	var p := inv * world_point
+	var dir := inv.basis * world_dir
+	var zone := ("front" if dir.z > 0.0 else "rear") if absf(dir.z) >= absf(dir.x) else ("left" if dir.x > 0.0 else "right")
+	var add := damage_for_speed(closing) * (REPEAT_FACTOR if d.hits > 0 else 1.0) * (0.45 if v.is_bus else 1.0)
+	# One ram takes a car one stage further, unless it alone is enough for more.
+	if d.hits > 0 and closing < 16.0 and d.stage < 2:
+		add = minf(add, ([STAGE_2, STAGE_3][d.stage] as float) - 0.01 - d.damage)
+	d.hits += 1
+	d.damage = minf(d.damage + add, MAX_DAMAGE)
+	d.zones[zone] = float(d.zones[zone]) + add
+	d.last_zone = zone
+	var before := d.stage
+	d.stage = maxi(before, stage_for_damage(d.damage))
+	if d.stage == 0 or v.is_cyclist:
+		return
+	_break_lamps(rec, p.z < 0.0)
+	var fling := rec.vel * 0.75 + _flat(world_dir) * closing * 0.18
+	var ground := _ground_y(rec, world_point.x, world_point.z)
+	_scrape.spray(Vector3(world_point.x, ground + 0.45, world_point.z), _flat(world_dir) * 1.5, [0.0, 14.0, 42.0, 120.0][d.stage], ground, _rng)
+	if d.stage >= 2:
+		_thicken_smoke(rec)
+		d.leaking = true
+	if not d.kit:
+		return
+	_kit_ready(rec)
+	_refit(rec)
+	_reline(rec)
+	if d.stage >= 2:
+		_mount_core(rec)
+	var end := "Front" if p.z < 0.0 else "Rear"
+	_loosen_bumper(rec, "Bumper_" + end)
+	if d.stage >= 2 and before < 2:
+		_enter_stage_2(rec, end, zone, p, fling)
+	if d.stage >= 3:
+		_enter_stage_3(rec, zone, p, fling, before < 3)
+	_trim_ends(rec)
+	if d.fire == null and not d.burnt and d.damage >= FIRE_DAMAGE and float(d.zones["front"]) >= 0.9:
+		_ignite(rec)
+
+
+func _enter_stage_2(rec: CrashRecord, end: String, zone: String, p: Vector3, fling: Vector3) -> void:
+	var b := rec.v.body.global_transform.basis
+	var out := b.z * (-1.0 if end == "Front" else 1.0)
+	var side := 1.0 if p.x > 0.0 else -1.0
+	_tear_off(rec, "Bumper_" + end, fling + out * 1.2 + b.x * side * _rng.randf_range(0.8, 2.2) + Vector3.UP * _rng.randf_range(1.6, 2.8),
+		b.x * _rng.randf_range(-4.0, 4.0) + b.z * _rng.randf_range(-3.0, 3.0) + Vector3.UP * _rng.randf_range(2.0, 5.0) * side)
+	_pop_hood(rec, _rng.randf_range(38.0, 55.0) if zone == "front" else _rng.randf_range(30.0, 38.0))
+	if zone == "rear":
+		_pop_trunk(rec, _rng.randf_range(35.0, 60.0))
+	_shear_wheel(rec, (0 if p.z < 0.0 else 2) + (1 if p.x > 0.0 else 0), fling + b.x * side * _rng.randf_range(2.0, 3.6) + Vector3.UP * _rng.randf_range(0.8, 1.8))
+	_crack_windshield(rec)
+
+
+func _enter_stage_3(rec: CrashRecord, zone: String, p: Vector3, fling: Vector3, first: bool) -> void:
+	var d := rec.dmg
+	var b := rec.v.body.global_transform.basis
+	var side := 1.0 if p.x > 0.0 else -1.0
+	var struck := zone == "left" or zone == "right"
+	if first:
+		_blow_windshield(rec, false)
+		# Most of the force goes through the doors nearest the blow; the far side only bursts its latches.
+		var tail := "F" if p.z < 0.3 else "R"
+		var near := "Door_" + tail + ("R" if side > 0.0 else "L")
+		var far := "Door_" + tail + ("L" if side > 0.0 else "R")
+		var half := "Door_" + ("R" if tail == "F" else "F") + ("R" if side > 0.0 else "L")
+		_throw_door(rec, near, fling)
+		_pop_door_open(rec, far, _rng.randf_range(35.0, 62.0))
+		if struck:
+			_throw_door(rec, half, fling)
+		else:
+			_pop_door_open(rec, half, _rng.randf_range(18.0, 40.0))
+		if zone == "rear" and d.hits > 1:
+			_throw_trunk(rec, fling)
+		else:
+			_pop_trunk(rec, _rng.randf_range(45.0, 70.0))
+		return
+	# Further rams strip the car: hood, tailgate, remaining doors, the other bumper, a second wheel.
+	if zone == "front" and d.state.get("Hood_Panel", "") != "off":
+		_tear_off(rec, "Hood_Panel", fling + b.z * 1.5 + Vector3.UP * _rng.randf_range(3.2, 4.6), b.x * _rng.randf_range(3.0, 6.0) + b.y * _rng.randf_range(-2.0, 2.0))
+		return
+	if zone == "rear" and d.state.get("Trunk_Lid", "") != "off":
+		_throw_trunk(rec, fling)
+		return
+	for part: String in ["Door_FL", "Door_FR", "Door_RL", "Door_RR"]:
+		if d.state.get(part, "") != "off" and _door_box(rec, part).size.z > 0.0 and not _is_jammed_side(rec, part):
+			_throw_door(rec, part, fling)
+			return
+	for end: String in ["Front", "Rear"]:
+		if d.state.get("Bumper_" + end, "") != "off":
+			_tear_off(rec, "Bumper_" + end, fling + b.z * (-1.5 if end == "Front" else 1.5) + Vector3.UP * 2.0, Vector3.UP * 3.0 + b.x * 2.0)
+			return
+	if d.wheels_off.size() < 2:
+		# A staged wreck can still be on all four
+		var corner := (0 if p.z < 0.0 else 2) + (1 if side > 0.0 else 0) if d.wheels_off.is_empty() else d.wheels_off[0] ^ 1
+		_shear_wheel(rec, corner, fling - b.x * side * 2.5 + Vector3.UP)
+
+
+func _throw_door(rec: CrashRecord, part: String, fling: Vector3) -> void:
+	var b := rec.v.body.global_transform.basis
+	var side := 1.0 if part.ends_with("R") else -1.0
+	_tear_off(rec, part, fling * 0.8 + b.x * side * _rng.randf_range(2.2, 4.0) + Vector3.UP * _rng.randf_range(1.6, 3.0),
+		b.z * -side * _rng.randf_range(2.0, 5.0) + b.y * _rng.randf_range(-3.0, 3.0))
+
+
+func _throw_trunk(rec: CrashRecord, fling: Vector3) -> void:
+	var b := rec.v.body.global_transform.basis
+	_tear_off(rec, "Trunk_Lid", fling + b.z * _rng.randf_range(1.0, 2.5) + Vector3.UP * _rng.randf_range(2.6, 4.0), b.x * _rng.randf_range(-6.0, -2.5) + b.y * _rng.randf_range(-2.0, 2.0))
+
+
+func _thicken_smoke(rec: CrashRecord) -> void:
+	if rec.steam == null:
+		_start_plume(rec)
+	if rec.smoke == null or rec.dmg.dark:
+		return
+	rec.dmg.dark = true
+	rec.smoke.amount = 34
+	var ramp := Gradient.new()
+	var tint := Color(0.075, 0.075, 0.085, 0.50)
+	ramp.set_color(0, Color(tint, 0.0))
+	ramp.set_color(1, Color(0.2, 0.2, 0.21, 0.0))
+	ramp.add_point(0.10, tint)
+	ramp.add_point(0.55, Color(tint, 0.26))
+	rec.smoke.color_ramp = ramp
+
+
+# --- Loose parts ------------------------------------------------------------------------------------------------
+
+func _throw_part(rec: CrashRecord, part: String, xf: Transform3D, vel: Vector3, spin: Vector3) -> LoosePart:
+	## A kit part becomes a Jolt body of its own. xf: where the mesh is now, scale included. At most MAX_LOOSE_PARTS exist;
+	## the oldest makes room.
+	if not _kit.has(part):
+		return null
+	while _loose.size() >= MAX_LOOSE_PARTS:
+		_free_loose(_oldest_loose())
+	var lp := LoosePart.new()
+	lp.rec = rec
+	lp.ground = rec if rec != null else CrashRecord.new()
+	lp.part = part
+	var mi := _kit_mesh(rec, part)
+	mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	var scl := xf.basis.get_scale()
+	var box := mi.mesh.get_aabb()
+	var mid := Vector3.ZERO if part == "Wheel_Detached" else box.get_center()
+	mi.transform = Transform3D(Basis.from_scale(scl), -mid * scl)
+	var rb := RigidBody3D.new()
+	rb.name = "Loose_" + part
+	rb.collision_layer = LAYER_DEBRIS
+	rb.collision_mask = 1 | BUILDING_LAYER | 16
+	rb.physics_material_override = _loose_phys
+	rb.mass = float(PART_MASS.get(part, 20.0))
+	rb.linear_damp = 0.05
+	rb.angular_damp = 0.15 if part == "Wheel_Detached" else 0.8
+	var cs := CollisionShape3D.new()
+	var half := box.size * scl * 0.5
+	if part == "Wheel_Detached":
+		var r := 0.34 * scl.y
+		var cyl := CylinderShape3D.new()
+		cyl.radius = r
+		cyl.height = 0.22 * scl.x
+		cs.shape = cyl
+		cs.rotation.z = PI * 0.5
+		for k in range(14):
+			for x: float in [-0.10, 0.10]:
+				lp.hull.append(Vector3(x * scl.x, sin(TAU * k / 14.0) * r, cos(TAU * k / 14.0) * r))
+		lp.radius2 = r * r * 0.6
+	else:
+		var bs := BoxShape3D.new()
+		bs.size = (half * 1.84).max(Vector3.ONE * 0.05)
+		cs.shape = bs
+		for k in range(8):
+			lp.hull.append(Vector3(half.x if k & 1 else -half.x, half.y if k & 2 else -half.y, half.z if k & 4 else -half.z))
+		lp.radius2 = half.length_squared() / 3.0
+		if part.begins_with("Bumper"):
+			# The weight is in the brackets behind the skin, so it tips over onto them instead of standing on an end.
+			lp.face = Vector3.FORWARD if part == "Bumper_Front" else Vector3.BACK
+			rb.center_of_mass_mode = RigidBody3D.CENTER_OF_MASS_MODE_CUSTOM
+			rb.center_of_mass = -lp.face * half.z * 0.5
+	lp.reach = half.length()
+	rb.add_child(cs)
+	rb.add_child(mi)
+	add_child(rb)
+	rb.global_transform = Transform3D(xf.basis.orthonormalized(), xf * mid)
+	if rec != null:
+		rb.add_collision_exception_with(rec.v.body)
+	rb.linear_velocity = vel.limit_length(16.0)
+	rb.angular_velocity = spin.limit_length(30.0)
+	lp.body = rb
+	_loose.append(lp)
+	return lp
+
+
+func _lay_part(rec: CrashRecord, part: String, at: Vector3, yaw: float) -> void:
+	## For staged scenes: the part has been lying there since before anyone arrived.
+	var scl: Vector3 = _kit_xf(rec, part)[1]
+	var lp := _throw_part(rec, part, Transform3D(Basis(Vector3.UP, yaw) * Basis.from_scale(scl), at), Vector3.ZERO, Vector3.ZERO)
+	if lp == null:
+		return
+	var n := _road_normal(rec, at.x, at.z)
+	var b := Basis(Quaternion(Vector3.UP, n)) * Basis(Vector3.UP, yaw)
+	if lp.face != Vector3.ZERO:
+		b *= Basis(Quaternion(lp.face, Vector3.UP))
+	lp.body.global_transform = Transform3D(b, Vector3(at.x, _ground_y(rec, at.x, at.z) + _support_along(b, lp.hull, n) / n.y + 0.004, at.z))
+	_freeze_loose(lp)
+
+
+func _oldest_loose() -> LoosePart:
+	## Parts of a live crash go before those of a staged scene somebody is working at.
+	for lp in _loose:
+		if lp.rec == null or lp.rec.site < 0:
+			return lp
+	return _loose[0]
+
+
+func _free_loose(lp: LoosePart) -> void:
+	_loose.erase(lp)
+	if is_instance_valid(lp.body):
+		remove_child(lp.body)
+		lp.body.queue_free()
+
+
+func _freeze_loose(lp: LoosePart) -> void:
+	lp.frozen = true
+	lp.body.linear_velocity = Vector3.ZERO
+	lp.body.angular_velocity = Vector3.ZERO
+	lp.body.freeze = true
+	lp.body.collision_layer = 0
+	lp.body.collision_mask = 0
+
+
+func _step_loose(delta: float) -> void:
+	for lp in _loose:
+		if lp.frozen:
+			continue
+		lp.age += delta
+		if lp.age > 0.7 and lp.body.collision_mask & 4 == 0:
+			lp.body.collision_mask |= 4         # clear of the bumper that knocked it off: from now on vehicles push it around
+		var v := lp.body.linear_velocity
+		var w := lp.body.angular_velocity
+		# At rest = hardly any ground covered over half a second. Speeds alone never quite reach zero on a slope.
+		lp.calm += delta
+		lp.sample += delta
+		if lp.sample >= 0.5:
+			if lp.body.global_position.distance_to(lp.calm_at) > 0.10:
+				lp.calm = 0.0
+			lp.sample = 0.0
+			lp.calm_at = lp.body.global_position
+		if lp.calm > 1.0:
+			lp.body.linear_velocity = v * 0.6
+			lp.body.angular_velocity = w * 0.6
+		if lp.calm > SETTLE_TIME or lp.age > MAX_LOOSE_AGE:
+			_lay_flat(lp)
+			_freeze_loose(lp)
+			continue
+		_rest_on_road(lp, delta)
+
+
+func _lay_flat(lp: LoosePart) -> void:
+	## Last correction before a bumper on the road freezes.
+	if lp.face == Vector3.ZERO or not lp.plane_at.is_finite():
+		return
+	var xf := lp.body.global_transform
+	var n := lp.plane_n
+	if (xf.origin - lp.plane_at).dot(n) > lp.reach + 0.05:
+		return                      # on top of something
+	var out := xf.basis * lp.face
+	var b := Basis(Quaternion(out, n if out.dot(n) >= 0.0 else -n)) * xf.basis
+	var lift := _support_along(b, lp.hull, n) + 0.004 - (xf.origin - lp.plane_at).dot(n)
+	lp.body.global_transform = Transform3D(b.orthonormalized(), xf.origin + n * lift)
+
+
+func _rest_on_road(lp: LoosePart, delta: float) -> void:
+	## The rendered road is draped a few centimetres off the collision terrain, and that terrain only exists near the player.
+	## This contact plane keeps parts on the asphalt everyone sees.
+	var xf := lp.body.global_transform
+	var c := xf.origin
+	if not lp.plane_at.is_finite() or _flat(c - lp.plane_at).length() > 0.6:
+		var y := 0.0
+		if lp.plane_at.is_finite() and _flat(c - lp.ground.ground_center).length() > 22.0:
+			# Too far out for this wreck's road points: follow the terrain from the last known height.
+			y = lp.plane_at.y + world_data.sample_height(c.x, c.z) - world_data.sample_height(lp.plane_at.x, lp.plane_at.z)
+		else:
+			y = _ground_y(lp.ground, c.x, c.z)
+			lp.plane_n = _road_normal(lp.ground, c.x, c.z)
+		lp.plane_at = Vector3(c.x, y, c.z)
+	var n := lp.plane_n
+	if (c - lp.plane_at).dot(n) > lp.reach + 0.05:
+		return
+	var v := lp.body.linear_velocity
+	var w := lp.body.angular_velocity
+	var deep := 0.0
+	var hit := 0.0
+	var com := xf.basis * lp.body.center_of_mass if lp.face != Vector3.ZERO else Vector3.ZERO
+	for q in lp.hull:
+		var r := xf.basis * q - com
+		var gap := (c + com + r - lp.plane_at).dot(n)
+		if gap >= 0.0:
+			continue
+		deep = maxf(deep, -gap)
+		var vp := v + w.cross(r)
+		var vn := vp.dot(n)
+		if vn >= 0.0:
+			continue
+		hit = maxf(hit, -vn)
+		var rn := r.cross(n)
+		var jn := -(1.28 if vn < -1.2 else 1.0) * vn / (1.0 + rn.length_squared() / lp.radius2)
+		v += n * jn
+		w += rn * (jn / lp.radius2)
+		var vt := vp - n * vn
+		if vt.length() > 0.01:
+			var t := vt.normalized()
+			var rt := r.cross(t)
+			var jt := minf(0.62 * jn, vt.length() / (1.0 + rt.length_squared() / lp.radius2))
+			v -= t * jt
+			w -= rt * (jt / lp.radius2)
+	if lp.face != Vector3.ZERO:
+		# Standing on an end or an edge: topple onto the nearer face.
+		var out := xf.basis * lp.face
+		var axis := out.cross(n if out.dot(n) >= 0.0 else -n)
+		var lean := axis.length()
+		if lean > 0.06:
+			axis /= lean
+			w += axis * clampf(minf(lean * 6.0, 3.5) - w.dot(axis), 0.0, 22.0 * delta)
+			lp.body.angular_velocity = w
+	if deep <= 0.0:
+		return
+	if deep > 0.004:
+		lp.body.global_position = c + n * (deep - 0.003)
+	lp.body.linear_velocity = v
+	lp.body.angular_velocity = w
+	if hit > 1.6 and not lp.clanged:
+		lp.clanged = true
+		_play("crunch", c, clampf(-13.0 + hit, -12.0, -4.0), 1.5 if lp.part == "Wheel_Detached" else _rng.randf_range(1.1, 1.35), 0.5)
+
+
+# --- Fluids -----------------------------------------------------------------------------------------------------
+
+func _pour(rec: CrashRecord, full_grown: bool, z_shift: float = 0.0) -> void:
+	## Motor oil under the engine, coolant under the radiator. Both creep outward for about 20 s.
+	var d := rec.dmg
+	d.leaking = false
+	if not d.puddles.is_empty():
+		return
+	var hl := rec.v.half_len
+	for spec: Array in [["Puddle_Oil", Vector3(0.28 * d.lean, 0.0, -hl * 0.62 + z_shift), _rng.randf_range(1.5, 2.0)],
+			["Puddle_Coolant", Vector3(-0.42 * d.lean, 0.0, -hl * 0.92 + z_shift), _rng.randf_range(1.6, 2.2)]]:
+		var at := rec.v.body.global_transform * (spec[1] as Vector3)
+		var n := _road_normal(rec, at.x, at.z)
+		var pd := FluidPuddle.new()
+		pd.size = spec[2]
+		pd.age = 60.0 if full_grown else 0.0
+		pd.node = MeshInstance3D.new()
+		pd.node.name = spec[0]
+		pd.node.mesh = _puddles[spec[0]]
+		pd.node.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		pd.node.visibility_range_end = 130.0
+		pd.basis = Basis(Quaternion(Vector3.UP, n)) * Basis(Vector3.UP, _rng.randf() * TAU)
+		add_child(pd.node)
+		# Coolant floats a hair above the oil, so the two never flicker where they meet.
+		pd.at = Vector3(at.x, _ground_y(rec, at.x, at.z) + (0.022 if spec[0] == "Puddle_Oil" else 0.026), at.z)
+		pd.spread()
+		d.puddles.append(pd)
+
+
+# --- Engine fire ------------------------------------------------------------------------------------------------
+
+func _ignite(rec: CrashRecord) -> void:
+	var d := rec.dmg
+	var at := Vector3(0.0, rec.v.height * 0.46, -rec.v.half_len * 0.66 + d.crush.x * 0.4)
+	var f := EngineFire.new()
+	f.root = Node3D.new()
+	f.root.name = "EngineBayFire"
+	f.root.position = at
+	rec.v.body.add_child(f.root)
+	f.flames = _flame_cards(54, Vector3(0.42, 0.06, 0.26))
+	f.flames.name = "FlameCards"
+	f.root.add_child(f.flames)
+	f.cabin = _flame_cards(40, Vector3(0.45, 0.10, 0.5))
+	f.cabin.name = "CabinFlames"
+	f.cabin.position = Vector3(0.0, 0.10, rec.v.half_len * 0.55)
+	f.cabin.emitting = false
+	f.root.add_child(f.cabin)
+	# Burning petrol, oil & rubber: black and thick. Steam is for radiators that leak without a fire.
+	f.smoke = _plume(96, 5.5, FIRE_SMOKE, Vector2(1.5, 4.8), Vector2(1.6, 3.2))
+	f.smoke.mesh = _smoke_mesh
+	var ramp := Gradient.new()
+	ramp.set_color(0, Color(FIRE_SMOKE, 0.0))
+	ramp.set_color(1, Color(0.11, 0.11, 0.12, 0.0))
+	ramp.add_point(0.08, FIRE_SMOKE)
+	ramp.add_point(0.55, Color(FIRE_SMOKE, 0.66))
+	f.smoke.color_ramp = ramp
+	if rec.steam != null:
+		rec.steam.emitting = false
+		rec.smoke.emitting = false
+	f.smoke.name = "FirePlume"
+	f.smoke.position.y = 0.7
+	f.smoke.gravity = Vector3(0.45, 0.9, 0.15)
+	f.root.add_child(f.smoke)
+	f.light = OmniLight3D.new()
+	f.light.name = "FireLight"
+	f.light.light_color = Color(1.0, 0.55, 0.20)
+	f.light.omni_range = 14.0
+	f.light.shadow_enabled = false
+	f.light.position.y = 0.9
+	f.light.distance_fade_enabled = true
+	f.light.distance_fade_begin = 90.0
+	f.light.distance_fade_length = 30.0
+	f.root.add_child(f.light)
+	d.fire = f
+	var pos := f.root.global_position
+	f.desc = "Engine-bay fire, crashed %s on %s" % [rec.v.model_path.get_file().get_basename().trim_prefix("v10_veh_").replace("_", " "), world_data.find_nearest_street(pos.x, pos.z)]
+	_step_fire(rec, 0.0)
+	vehicle_fire_ignited.emit(pos, f.desc)
+
+
+func _flame_cards(amount: int, extents: Vector3) -> CPUParticles3D:
+	var e := CPUParticles3D.new()
+	e.mesh = _flame_mesh
+	e.amount = amount
+	e.lifetime = 0.75
+	e.lifetime_randomness = 0.4
+	e.local_coords = false
+	e.emission_shape = CPUParticles3D.EMISSION_SHAPE_BOX
+	e.emission_box_extents = extents
+	e.direction = Vector3.UP
+	e.spread = 9.0
+	e.gravity = Vector3(0.3, 2.4, 0.1)
+	e.initial_velocity_min = 0.8
+	e.initial_velocity_max = 2.0
+	e.angle_min = -14.0
+	e.angle_max = 14.0
+	var shape := Curve.new()
+	shape.add_point(Vector2(0.0, 0.45))
+	shape.add_point(Vector2(0.3, 1.0))
+	shape.add_point(Vector2(1.0, 0.25))
+	e.scale_amount_curve = shape
+	var ramp := Gradient.new()
+	ramp.set_color(0, Color(1.0, 0.92, 0.55, 0.0))
+	ramp.set_color(1, Color(0.60, 0.10, 0.02, 0.0))
+	ramp.add_point(0.08, Color(1.0, 0.92, 0.55, 1.0))
+	ramp.add_point(0.35, Color(1.0, 0.72, 0.30, 0.90))
+	ramp.add_point(0.60, Color(1.0, 0.42, 0.10, 0.75))
+	ramp.add_point(0.82, Color(0.90, 0.20, 0.04, 0.42))
+	e.color_ramp = ramp
+	e.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	e.visibility_range_end = 260.0
+	return e
+
+
+func _step_fire(rec: CrashRecord, delta: float) -> void:
+	var f := rec.dmg.fire
+	f.age += delta
+	f.wet = maxf(0.0, f.wet - delta)
+	if f.age > FIRE_FUEL:
+		f.intensity -= delta * 0.03
+	elif f.wet <= 0.0:
+		f.intensity = minf(1.0, f.intensity + delta * 0.03)
+	if f.intensity <= 0.03:
+		_put_out(rec)
+		return
+	var k := f.intensity
+	f.flames.scale_amount_min = lerpf(0.35, 0.9, k)
+	f.flames.scale_amount_max = lerpf(0.7, 1.9, k)
+	f.cabin.emitting = k > 0.72                     # through the firewall after ten seconds or so
+	f.cabin.scale_amount_min = lerpf(0.2, 0.8, k)
+	f.cabin.scale_amount_max = lerpf(0.4, 1.5, k)
+	f.smoke.scale_amount_max = lerpf(2.0, 4.8, k)
+	# 2.2 .. 3.4 while it burns; only the last embers go dimmer
+	f.light.light_energy = (2.8 + 0.35 * sin(_clock * 13.0) + 0.25 * sin(_clock * 29.0 + 1.7)) * smoothstep(0.0, 0.25, k)
+
+
+func _put_out(rec: CrashRecord) -> void:
+	## Flames stop in a puff of steam from the hose; the wreck smoulders. Its coolant has boiled off and it never relights.
+	var f := rec.dmg.fire
+	var pos := f.root.global_position
+	f.root.queue_free()
+	rec.dmg.fire = null
+	rec.dmg.burnt = true
+	if rec.smoke != null:
+		rec.smoke.emitting = true
+	var puff := _plume(40, 3.0, Color(0.93, 0.95, 0.97, 0.6), Vector2(1.0, 3.2), Vector2(0.8, 2.6))
+	puff.one_shot = true
+	puff.explosiveness = 0.6
+	puff.emitting = false
+	add_child(puff)
+	puff.global_position = pos
+	puff.finished.connect(puff.queue_free)
+	puff.restart()
+	vehicle_fire_extinguished.emit(pos)
+
+
+func cool_vehicle_fires(origin: Vector3, dir: Vector3, dt: float, nozzle_psi: float = 125.0) -> Dictionary:
+	## Hose stream on burning wrecks; same arguments as WorldDestructionAndFire.cool_world_fires(). Returns {hit,
+	## extinguished, remaining, steam_pos}.
+	var out := {"hit": false, "extinguished": 0, "remaining": 0, "steam_pos": origin}
+	var usable := dt > 0.0 and nozzle_psi >= 8.0 and dir.length_squared() > 1e-6
+	var ballistics := FirePropagationEngine.stream_ballistics(nozzle_psi) if usable else Vector2.ZERO
+	for rec in records.duplicate():
+		var f: EngineFire = rec.dmg.fire
+		if f == null:
+			continue
+		out["remaining"] += 1
+		var mid := f.root.global_position + Vector3.UP * 0.3
+		if not usable or mid.distance_to(origin) > ballistics.y + 3.0:
+			continue
+		var p := origin
+		var vel := dir.normalized() * ballistics.x
+		var gap := INF
+		for _i in range(70):
+			var q := p + vel * 0.04
+			vel.y -= GRAVITY * 0.04
+			gap = minf(gap, Geometry3D.get_closest_point_to_segment(mid, p, q).distance_to(mid))
+			p = q
+			if p.y < mid.y - 4.0:
+				break
+		var cover := clampf(1.0 - (gap - 1.0) / 1.1, 0.0, 1.0)
+		if cover <= 0.0:
+			continue
+		f.wet = 0.6
+		f.intensity -= dt * 0.30 * sqrt(minf(nozzle_psi, 250.0) / 100.0) * cover
+		out["hit"] = true
+		out["steam_pos"] = mid
+		if f.intensity <= 0.03:
+			_put_out(rec)
+			out["extinguished"] += 1
+			out["remaining"] -= 1
+	return out
+
+
+func get_vehicle_fires() -> Array[Dictionary]:
+	var out: Array[Dictionary] = []
+	for rec in records:
+		if rec.dmg.fire != null:
+			out.append({"pos": rec.dmg.fire.root.global_position, "intensity": rec.dmg.fire.intensity, "desc": rec.dmg.fire.desc})
+	return out
+
+
+# --- Damage API -------------------------------------------------------------------------------------------------
+
+func apply_repeated_impact_to_nearest(pos: Vector3, impact_dir: Vector3, speed_mps: float) -> Dictionary:
+	## One more hit on the vehicle nearest to pos (within 30 m), crashed already or not. impact_dir: travel direction of
+	## whatever hits it. Returns {hit, vehicle_id, pos, zone, ...} plus the keys of one get_crash_damage_summary() wreck.
+	var dir := _flat(impact_dir).normalized()
+	if traffic == null or dir == Vector3.ZERO or speed_mps <= 0.0:
+		return {"hit": false}
+	var best: TrafficManager.AIVehicle = null
+	var best_d := 30.0
+	for list: Array[TrafficManager.AIVehicle] in [traffic.vehicles, traffic.wrecks]:
+		for v in list:
+			var dist := _flat(v.body.global_position - pos).length()
+			if not v.is_cyclist and dist < best_d:
+				best_d = dist
+				best = v
+	if best == null:
+		return {"hit": false}
+	var rec := _record_of(best)
+	if rec == null:
+		rec = _begin_crash(best)
+	var body := best.body
+	var local := body.global_transform.basis.inverse() * dir
+	var tx := best.half_wid / maxf(absf(local.x), 0.001)
+	var tz := best.half_len / maxf(absf(local.z), 0.001)
+	var point := body.global_transform * (-local * minf(tx, tz))
+	rec.asleep = false
+	var share := Engine9Controller.MASS_KG / (Engine9Controller.MASS_KG + best.mass)
+	var dv := dir * speed_mps * share * 0.5
+	_kick(rec, dv, 0.0)
+	_damage(rec, point, dir, clampf(speed_mps / 14.0, 0.0, 1.0), 0.6, speed_mps, dv.length(), false)
+	var out := _damage_info(rec)
+	out["hit"] = true
+	out["pos"] = point
+	out["zone"] = rec.dmg.last_zone
+	return out
+
+
+func _damage_info(rec: CrashRecord) -> Dictionary:
+	var d := rec.dmg
+	var doors := {}
+	for part: String in d.state:
+		if part.begins_with("Door"):
+			doors[part] = d.state[part]
+	return {
+		"vehicle_id": rec.v.body.get_instance_id(), "vehicle": rec.v.model_path.get_file().get_basename(), "site": rec.site,
+		"damage": d.damage, "stage": d.stage, "hits": d.hits, "zones": d.zones.duplicate(),
+		"bumper_front": d.state.get("Bumper_Front", "on"), "bumper_rear": d.state.get("Bumper_Rear", "on"),
+		"hood": d.state.get("Hood_Panel", "shut"), "trunk": d.state.get("Trunk_Lid", "shut"), "doors": doors,
+		"windshield": d.state.get("Windshield", "intact"), "wheels_off": d.wheels_off.size(),
+		"engine_bay": d.shown.has("Engine_Bay_Interior"), "cabin": d.shown.has("Cabin_Interior_Reveal"),
+		"airbag": d.shown.has("Cabin_Interior_Reveal"), "puddles": d.puddles.size(), "steam": rec.steam != null and rec.steam.emitting, "on_fire": d.fire != null,
+	}
+
+
+func get_crash_damage_summary() -> Dictionary:
+	## {wrecks: [one dictionary per wreck], max_stage, active_parts, settled_parts, total_parts, part_cap, puddles, fires}
+	var wrecks: Array[Dictionary] = []
+	var top := 0
+	var puddles := 0
+	var fires := 0
+	for rec in records:
+		wrecks.append(_damage_info(rec))
+		top = maxi(top, rec.dmg.stage)
+		puddles += rec.dmg.puddles.size()
+		fires += int(rec.dmg.fire != null)
+	var active := 0
+	for lp in _loose:
+		active += int(not lp.frozen)
+	return {"wrecks": wrecks, "max_stage": top, "active_parts": active, "settled_parts": _loose.size() - active, "total_parts": _loose.size(),
+		"part_cap": MAX_LOOSE_PARTS, "puddles": puddles, "fires": fires}
+
+
+# --- Staged damage ----------------------------------------------------------------------------------------------
+
+func _stage_damage(rec: CrashRecord, zone: String, damage: float) -> bool:
+	## Common part of every staged wreck: history, lamps, glass, cabin with the airbags out. False when there is no kit.
+	var d := rec.dmg
+	d.damage = damage
+	d.stage = stage_for_damage(damage)
+	d.hits = 1
+	d.zones[zone] = damage
+	d.last_zone = zone
+	if zone != "rear":
+		_break_lamps(rec, true)
+	else:
+		_break_lamps(rec, false)
+	if not d.kit:
+		return false
+	_kit_ready(rec)
+	if d.stage >= 2:
+		_mount_core(rec)
+	_blow_windshield(rec, true)
+	return true
+
+
+func _stage_front_end(rec: CrashRecord, bumper_at: Vector3, bumper_yaw: float, hood_deg: float, leak_shift: float = 0.0) -> void:
+	## Hood up over the engine, bumper on the asphalt, steam, oil & coolant.
+	_loosen_bumper(rec, "Bumper_Front")
+	_drop_shown(rec, "Bumper_Front")
+	_lay_part(rec, "Bumper_Front", bumper_at, bumper_yaw)
+	_trim_ends(rec)
+	_pop_hood(rec, hood_deg, true)
+	_thicken_smoke(rec)
+	_pour(rec, true, leak_shift)
+
+
+func _drop_shown(rec: CrashRecord, part: String) -> void:
+	var node: Node = rec.dmg.shown.get(part)
+	if node != null:
+		rec.dmg.shown.erase(part)
+		rec.dmg.root.remove_child(node)
+		node.queue_free()
+	rec.dmg.state[part] = "off"
+
+
+func _dress_mvc(ra: CrashRecord, rb: CrashRecord, pos_a: Vector3, hit_b: Vector2) -> void:
+	## a drove its nose into b. b carries the jammed door, so nothing on that side is touched.
+	var body_a := ra.v.body.global_transform
+	var right := _flat(body_a.basis.x).normalized()
+	var fwd := -_flat(body_a.basis.z).normalized()
+	if _stage_damage(ra, "front", 2.3):
+		_stage_front_end(ra, pos_a + right * (ra.v.half_wid + 1.15) + fwd * ra.v.half_len * 0.55, ra.yaw + 0.9, _rng.randf_range(38.0, 48.0))
+		var out := pos_a - right * (ra.v.half_wid + 1.6) - fwd * 0.6
+		_shear_wheel(ra, 0, Vector3.ZERO, false)
+		var wheel := _throw_part(ra, "Wheel_Detached", Transform3D(Basis.from_scale(Vector3.ONE * (ra.dmg.spec["wheel"] as Vector3).z / 0.34), out), Vector3.ZERO, Vector3.ZERO)
+		if wheel != null:             # flat on its side
+			var n := _road_normal(ra, out.x, out.z)
+			var b := Basis(Quaternion(Vector3.RIGHT, n))
+			wheel.body.global_transform = Transform3D(b, Vector3(out.x, _ground_y(ra, out.x, out.z) + 0.115, out.z))
+			_freeze_loose(wheel)
+		_pop_door_open(ra, "Door_FR", 48.0, true)
+		ra.dmg.sag = ra.dmg.sag_goal
+		_rest_pose(ra, pos_a)
+	var zone := ("right" if hit_b.x > 0.0 else "left") if absf(hit_b.x) >= 1.0 else ("front" if hit_b.y < 0.0 else "rear")
+	if not _stage_damage(rb, zone, 2.2):
+		return
+	if zone == "front":
+		_loosen_bumper(rb, "Bumper_Front")
+		_pop_hood(rb, 34.0, true)
+		_thicken_smoke(rb)
+		_pour(rb, true)
+	elif zone == "rear":
+		_loosen_bumper(rb, "Bumper_Rear")
+		_pop_trunk(rb, 52.0, true)
+	else:
+		_loosen_bumper(rb, "Bumper_Front")
+		_pop_hood(rb, 30.0, true)
+
+
+func _probe_parked(pos: Vector3, vel: Vector3, dir: Vector3, right: Vector3, reach: float) -> void:
+	## Parked cars are static props drawn elsewhere, so they cannot crumple. They still shed glass, sparks, a bumper and oil.
+	if _parked_cool > 0.0:
+		return
+	var space := get_world_3d().direct_space_state
+	for k in range(3):
+		var from := pos + Vector3.UP * 0.8 + dir * (Engine9Controller.HULL_HALF_LEN - 1.0) + right * (float(k - 1) * 0.9 * Engine9Controller.HULL_HALF_WID)
+		var hit := space.intersect_ray(PhysicsRayQueryParameters3D.create(from, from + dir * reach, 4, [engine9.get_rid()]))
+		if hit.is_empty() or not hit["collider"] is StaticBody3D:
+			continue
+		var n := _flat(hit["normal"]).normalized()
+		var closing := -vel.dot(n)
+		if n == Vector3.ZERO or closing < 4.0:
+			continue
+		_parked_cool = 1.0
+		var at: Vector3 = hit["position"]
+		var key := Vector3i((at / 4.0).round())
+		var total := minf(float(_parked_damage.get(key, 0.0)) + damage_for_speed(closing) * (REPEAT_FACTOR if _parked_damage.has(key) else 1.0), MAX_DAMAGE)
+		_parked_damage[key] = total
+		var stage := stage_for_damage(total)
+		var severity := clampf(closing / 14.0, 0.0, 1.0)
+		_burst(at, vel * 0.3, severity)
+		_scrape.spray(at, n * 2.0, 20.0 + 70.0 * severity, pos.y, _rng)
+		_play("crash" if severity > 0.3 else "crunch", at, lerpf(-4.0, 6.0, severity), _rng.randf_range(0.9, 1.1))
+		_play("glass", at, lerpf(-9.0, 1.0, severity), 1.0)
+		if stage >= 2:
+			var yaw := atan2(n.x, n.z) + PI
+			_throw_part(null, "Bumper_Front", Transform3D(Basis(Vector3.UP, yaw), at + n * 0.3 - Vector3.UP * 0.3),
+				vel * 0.3 + right * _rng.randf_range(-3.0, 3.0) + Vector3.UP * 2.4, Vector3(1.0, 4.0, 2.0))
+		vehicle_collision_reported.emit(at, closing, stage, true)
+		return
+
+
 # --- Lights & VFX -----------------------------------------------------------------------------------------------
 
 func _process(delta: float) -> void:
@@ -2940,11 +4936,11 @@ func _update_lights(rec: CrashRecord, hazard: bool) -> void:
 	var amber := traffic._amber_mats[1 if hazard else 0]
 	v.turn_l_mesh.material_override = amber
 	v.turn_r_mesh.material_override = amber
-	v.tail_mesh.material_override = traffic._tail_mats[1]
+	v.tail_mesh.material_override = traffic._tail_mats[0 if rec.dmg.tail_out else 1]
 	# Loose wiring: irregular bursts, mostly dark once the front end is badly hit.
 	var t := _clock + rec.phase * 10.0
 	var noise := sin(t * 31.0) * sin(t * 17.3) + 0.5 * sin(t * 4.1)
-	var lit := noise > clampf(rec.front_damage, 0.0, 0.8) - 0.25
+	var lit := noise > clampf(rec.front_damage, 0.0, 0.8) - 0.25 and not rec.dmg.head_out
 	v.head_mesh.material_override = traffic._head_mats[1 if lit else 0]
 	if rec.head_glow != null:
 		rec.head_glow.emission_energy_multiplier = rec.head_glow_energy if lit else 0.0
@@ -2961,7 +4957,7 @@ func _build_shared_resources() -> void:
 
 	var glass := StandardMaterial3D.new()
 	glass.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
-	glass.albedo_color = Color(0.72, 0.88, 0.86, 0.55)
+	glass.albedo_color = Color(0.60, 0.67, 0.65, 0.42)
 	glass.roughness = 0.04
 	glass.metallic_specular = 0.9
 	_glass_mesh = BoxMesh.new()
@@ -2977,7 +4973,7 @@ func _build_shared_resources() -> void:
 	var spark := StandardMaterial3D.new()
 	spark.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
 	spark.billboard_mode = BaseMaterial3D.BILLBOARD_PARTICLES
-	spark.albedo_color = Color(0.86, 0.96, 0.96, 0.85)
+	spark.albedo_color = Color(0.80, 0.85, 0.84, 0.70)
 	spark.roughness = 0.05
 	_spark_mesh = QuadMesh.new()
 	_spark_mesh.size = Vector2(0.022, 0.022)
@@ -3034,6 +5030,105 @@ func _build_shared_resources() -> void:
 		_sparks.name = "SpreaderSparks"
 		_sparks.build(SPARK_COUNT, chip)
 		add_child(_sparks)
+		_scrape = SparkPool.new()
+		_scrape.name = "ScrapeSparks"
+		_scrape.build(SCRAPE_COUNT, chip)
+		add_child(_scrape)
+
+	_liner_mat = StandardMaterial3D.new()
+	_liner_mat.vertex_color_use_as_albedo = true
+	_liner_mat.roughness = 0.95
+	_liner_mat.metallic_specular = 0.2
+	_core_mat = _liner_mat.duplicate() as StandardMaterial3D
+	_core_mat.cull_mode = BaseMaterial3D.CULL_DISABLED
+	_puddles["Puddle_Oil"] = _puddle_mesh(Color(0.045, 0.040, 0.038), 0.90, 11, 1)
+	_puddles["Puddle_Coolant"] = _puddle_mesh(Color(0.03, 0.25, 0.21), 0.66, 27, 2)
+	var steel := StandardMaterial3D.new()
+	steel.albedo_color = Color(0.48, 0.45, 0.43)
+	steel.metallic = 0.85
+	steel.roughness = 0.42
+	_rotor_mesh = CylinderMesh.new()
+	_rotor_mesh.top_radius = ROTOR_RADIUS
+	_rotor_mesh.bottom_radius = ROTOR_RADIUS
+	_rotor_mesh.height = 0.05
+	_rotor_mesh.radial_segments = 24
+	_rotor_mesh.rings = 1
+	_rotor_mesh.material = steel
+	_loose_phys = PhysicsMaterial.new()
+	_loose_phys.friction = 0.65
+	_loose_phys.bounce = 0.22
+	var flame := StandardMaterial3D.new()
+	flame.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	flame.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	flame.blend_mode = BaseMaterial3D.BLEND_MODE_ADD
+	flame.billboard_mode = BaseMaterial3D.BILLBOARD_PARTICLES
+	flame.vertex_color_use_as_albedo = true
+	flame.vertex_color_is_srgb = true
+	flame.albedo_color = Color(FLAME_HDR, FLAME_HDR, FLAME_HDR).linear_to_srgb()     # unshaded materials ignore emission
+	flame.albedo_texture = _flame_texture()
+	_flame_mesh = QuadMesh.new()
+	_flame_mesh.size = Vector2(0.62, 1.0)
+	_flame_mesh.material = flame
+
+
+## One ragged tongue of flame, wide & bright at the bottom, orange-red toward its rim and tip.
+func _flame_texture() -> ImageTexture:
+	const W := 64
+	const H := 96
+	var noise := FastNoiseLite.new()
+	noise.seed = 9
+	noise.noise_type = FastNoiseLite.TYPE_SIMPLEX_SMOOTH
+	noise.fractal_octaves = 3
+	noise.frequency = 0.045
+	var img := Image.create_empty(W, H, false, Image.FORMAT_RGBA8)
+	for y in range(H):
+		var up := 1.0 - (float(y) + 0.5) / H
+		for x in range(W):
+			var u := (float(x) + 0.5) / W * 2.0 - 1.0 + 0.45 * up * noise.get_noise_2d(7.0, y * 1.4)
+			var wide := 0.80 * pow(1.0 - up, 0.62) * smoothstep(0.0, 0.16, up) + 0.02
+			var a := (1.0 - smoothstep(0.25, 1.0, absf(u) / wide)) * clampf(0.75 + 0.9 * noise.get_noise_2d(x * 1.6, y * 0.7), 0.0, 1.0)
+			var hot := 1.0 - clampf(absf(u) / wide * 0.75 + up * 0.55 - 0.15, 0.0, 1.0)
+			var tint := Color(1.0, 0.42, 0.14).lerp(Color.WHITE, smoothstep(0.1, 0.75, hot))
+			img.set_pixel(x, y, Color(tint, a * smoothstep(0.0, 0.06, 1.0 - absf(u) * 0.9)))
+	img.generate_mipmaps()
+	return ImageTexture.create_from_image(img)
+
+
+## Glossy film of liquid on asphalt: irregular outline, feathered rim, and a darker damp border around the tinted middle.
+func _puddle_mesh(tint: Color, alpha: float, noise_seed: int, priority: int) -> PlaneMesh:
+	const SIZE := 128
+	var noise := FastNoiseLite.new()
+	noise.seed = noise_seed
+	noise.noise_type = FastNoiseLite.TYPE_SIMPLEX_SMOOTH
+	noise.fractal_octaves = 3
+	noise.frequency = 0.9
+	var damp := Color(0.03, 0.032, 0.035)
+	var img := Image.create_empty(SIZE, SIZE, false, Image.FORMAT_RGBA8)
+	for y in range(SIZE):
+		for x in range(SIZE):
+			var q := (Vector2(x + 0.5, y + 0.5) / SIZE) * 2.0 - Vector2.ONE
+			var r := q.length()
+			var way := q / maxf(r, 0.001)
+			var edge := 0.74 + 0.22 * noise.get_noise_2d(way.x * 1.3, way.y * 1.3) + 0.05 * noise.get_noise_2d(q.x * 4.0 + 9.0, q.y * 4.0)
+			var t := r / edge                                  # 1 = rim
+			var body := 1.0 - smoothstep(0.66, 0.90, t)
+			var a := lerpf(0.55, alpha, body) * (1.0 - smoothstep(0.78, 1.04, t)) * (1.0 - smoothstep(0.90, 1.0, r))
+			img.set_pixel(x, y, Color(damp.lerp(tint, body), a))
+	img.generate_mipmaps()
+	var m := StandardMaterial3D.new()
+	m.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	m.albedo_texture = ImageTexture.create_from_image(img)
+	m.roughness = 0.06
+	m.metallic = 0.15
+	m.metallic_specular = 0.6
+	m.clearcoat_enabled = true
+	m.clearcoat = 1.0
+	m.clearcoat_roughness = 0.04
+	m.render_priority = priority
+	var mesh := PlaneMesh.new()
+	mesh.size = Vector2.ONE * 1.4                              # the visible part is about 1.1 m wide
+	mesh.material = m
+	return mesh
 
 
 ## Round soft puff with its alpha torn into wisps by fractal noise.
@@ -3131,6 +5226,7 @@ func _start_plume(rec: CrashRecord) -> void:
 	rec.steam = _plume(78, 2.6, Color(0.95, 0.97, 0.99, 0.68), Vector2(0.85, 2.15), Vector2(1.6, 3.4))
 	rec.steam.name = "RadiatorSteam"
 	rec.steam.position = at
+	rec.steam.emitting = rec.dmg.fire == null and not rec.dmg.burnt
 	v.body.add_child(rec.steam)
 	rec.smoke = _plume(18, 4.0, Color(0.24, 0.25, 0.27, 0.24), Vector2(1.0, 2.8), Vector2(0.9, 1.9))
 	rec.smoke.mesh = _smoke_mesh
@@ -3142,9 +5238,11 @@ func _start_plume(rec: CrashRecord) -> void:
 func _spawn_debris(rec: CrashRecord, at: Vector3, fling: Vector3, severity: float, ground: float, settled: bool) -> void:
 	if rec.debris.size() >= 4:
 		return
+	var pane := _broken_pane(rec, at)
 	var f := DebrisField.new()
 	add_child(f)
-	f.build(at, fling.limit_length(6.0) * 0.45, int(lerpf(30.0, 95.0, severity)), int(lerpf(4.0, 16.0, severity)), ground, _glass_mesh, _trim_mesh, _rng)
+	f.build(at, fling.limit_length(6.0) * 0.45, int(lerpf(30.0, 95.0, severity)), int(lerpf(4.0, 16.0, severity)), ground, _glass_mesh, _trim_mesh, _rng,
+		pane, _ground_y(rec, pane.x, pane.z), lerpf(1.5, 4.2, clampf(severity, 0.0, 1.0)))
 	if settled:
 		for _i in range(120):
 			if not f.step(1.0 / 30.0):
@@ -3152,17 +5250,30 @@ func _spawn_debris(rec: CrashRecord, at: Vector3, fling: Vector3, severity: floa
 	rec.debris.append(f)
 
 
+func _broken_pane(rec: CrashRecord, at: Vector3) -> Vector3:
+	## The window nearest to a blow at `at`: windshield, tailgate glass or the door windows on that side.
+	var v := rec.v
+	var s := rec.dmg.spec if rec.dmg.spec.has("shield") else _panel_spec(v)
+	var p := v.body.global_transform.affine_inverse() * at
+	var pair: Array = s["shield"] if p.z < 0.0 else s["hatch"]
+	var mid := ((pair[0] as Vector2) + (pair[1] as Vector2)) * 0.5
+	var q := Vector3(clampf(p.x, -v.half_wid * 0.4, v.half_wid * 0.4), mid.y, mid.x)
+	if absf(p.x) / v.half_wid > absf(p.z) / v.half_len:
+		q = Vector3(signf(p.x) * v.half_wid, v.height * 0.72, clampf(p.z, -v.half_len * 0.35, v.half_len * 0.4))
+	return v.body.global_transform * q
+
+
 func _burst(at: Vector3, fling: Vector3, severity: float) -> void:
 	## Glittering glass spray plus a puff of dust & airbag powder. Both free themselves.
 	var g := CPUParticles3D.new()
 	g.mesh = _spark_mesh
 	g.amount = int(lerpf(40.0, 130.0, severity))
-	g.lifetime = 0.9
+	g.lifetime = 0.7
 	g.gravity = Vector3(0.0, -9.8, 0.0)
 	g.direction = (fling * 0.2 + Vector3.UP).normalized()
 	g.spread = 70.0
 	g.initial_velocity_min = 1.5
-	g.initial_velocity_max = lerpf(4.0, 9.0, severity)
+	g.initial_velocity_max = lerpf(2.6, 5.0, severity)
 	g.scale_amount_min = 0.6
 	g.scale_amount_max = 2.0
 	var d := _plume(14, 1.3, Color(0.62, 0.60, 0.57, 0.30), Vector2(0.6, 1.8), Vector2(0.6, 2.2))
@@ -3245,7 +5356,7 @@ func _update_audio() -> void:
 	var near: CrashRecord = null
 	var best := 45.0
 	for rec in records:
-		if rec.steam != null and rec.steam.global_position.distance_to(viewer) < best:
+		if rec.steam != null and rec.steam.emitting and rec.steam.global_position.distance_to(viewer) < best:
 			best = rec.steam.global_position.distance_to(viewer)
 			near = rec
 	if near == null:

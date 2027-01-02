@@ -12,13 +12,13 @@ extends CanvasLayer
 ##   - Turn-by-turn GPS strip docked above the radar while a call is active, via update_gps_guidance()
 ##   - Responding C4 / AMR / PPB unit blips via update_unit_markers()
 ##   - Floating centered Interaction Prompt pill (e.g. "[E] Open Compartment L2") when context_prompt != ""
-##   - Toggleable via toggle_radar() (M key in main.gd) and synced cleanly with set_hud_visible() (F1)
+##   - Toggleable via toggle_radar() (F3 key in main.gd; V15F moved off [M] now used for MAYDAY Radio) and synced cleanly with set_hud_visible() (F1)
 
 const RADAR_SIZE: float = 210.0
 const RADAR_HALF: float = 105.0
 const RADAR_DISC_R: float = 95.0
 const DEFAULT_ZOOM_M: float = 220.0
-const TOOL_HEADER_TEXT := "EQUIPPED TOOL  [M: RADAR]"
+const TOOL_HEADER_TEXT := "EQUIPPED TOOL  [F3: RADAR]"
 const CARRY_ACCENT := Color(0.30, 0.95, 0.61)
 const STATION9_POS_XZ := Vector2(-10.0, 0.0)
 const GPS_3D_MAX_CHEVRONS: int = 48
@@ -302,56 +302,46 @@ func is_mobile_mode() -> bool:
 
 
 func _apply_mobile_layout() -> void:
+	# V15: AAA Studio HUD — radar lives TOP-RIGHT, tool/hydrant badge TOP-LEFT.
+	# Mobile mode scales the radar 0.78× and nudges the tool card so touch thumbsticks
+	# never overlap the radar card; desktop uses 1:1 spec positions.
 	if _bottom_left_row != null:
 		_bottom_left_row.pivot_offset = Vector2.ZERO
-		if _mobile_mode:
-			_bottom_left_row.anchor_left = 0.0
-			_bottom_left_row.anchor_right = 0.0
-			_bottom_left_row.anchor_top = 0.0
-			_bottom_left_row.anchor_bottom = 0.0
-			_bottom_left_row.offset_left = 14.0
-			_bottom_left_row.offset_right = 490.0
-			_bottom_left_row.offset_top = 114.0
-			_bottom_left_row.offset_bottom = 342.0
-			_bottom_left_row.scale = Vector2(0.72, 0.72)
-		else:
-			_bottom_left_row.anchor_left = 0.0
-			_bottom_left_row.anchor_right = 0.0
-			_bottom_left_row.anchor_top = 1.0
-			_bottom_left_row.anchor_bottom = 1.0
-			_bottom_left_row.offset_left = 14.0
-			_bottom_left_row.offset_right = 490.0
-			_bottom_left_row.offset_top = -292.0
-			_bottom_left_row.offset_bottom = -64.0
-			_bottom_left_row.scale = Vector2.ONE
+		_bottom_left_row.anchor_left = 1.0
+		_bottom_left_row.anchor_right = 1.0
+		_bottom_left_row.anchor_top = 0.0
+		_bottom_left_row.anchor_bottom = 0.0
+		_bottom_left_row.grow_horizontal = Control.GROW_DIRECTION_BEGIN
+		_bottom_left_row.grow_vertical = Control.GROW_DIRECTION_END
+		_bottom_left_row.offset_left = -238.0
+		_bottom_left_row.offset_right = -14.0
+		_bottom_left_row.offset_top = 14.0
+		_bottom_left_row.offset_bottom = 238.0
+		_bottom_left_row.scale = Vector2(0.78, 0.78) if _mobile_mode else Vector2.ONE
 	if _radar_align != null:
-		_radar_align.alignment = BoxContainer.ALIGNMENT_BEGIN if _mobile_mode else BoxContainer.ALIGNMENT_END
+		_radar_align.alignment = BoxContainer.ALIGNMENT_BEGIN
 	if _badge_align != null:
-		_badge_align.alignment = BoxContainer.ALIGNMENT_BEGIN if _mobile_mode else BoxContainer.ALIGNMENT_END
+		_badge_align.alignment = BoxContainer.ALIGNMENT_BEGIN
+		_badge_align.anchor_left = 0.0
+		_badge_align.anchor_right = 0.0
+		_badge_align.anchor_top = 0.0
+		_badge_align.anchor_bottom = 0.0
+		_badge_align.offset_left = 14.0
+		_badge_align.offset_right = 14.0 + 314.0
+		_badge_align.offset_top = 118.0
+		_badge_align.scale = Vector2(0.88, 0.88) if _mobile_mode else Vector2.ONE
 	if _gps_panel != null:
 		_gps_panel.pivot_offset = Vector2.ZERO
-		if _mobile_mode:
-			_gps_panel.anchor_left = 0.0
-			_gps_panel.anchor_right = 0.0
-			_gps_panel.anchor_top = 0.0
-			_gps_panel.anchor_bottom = 0.0
-			_gps_panel.grow_vertical = Control.GROW_DIRECTION_END
-			_gps_panel.offset_left = 14.0
-			_gps_panel.offset_right = 14.0
-			_gps_panel.offset_top = 282.0
-			_gps_panel.offset_bottom = 282.0
-			_gps_panel.scale = Vector2(0.78, 0.78)
-		else:
-			_gps_panel.anchor_left = 0.0
-			_gps_panel.anchor_right = 0.0
-			_gps_panel.anchor_top = 1.0
-			_gps_panel.anchor_bottom = 1.0
-			_gps_panel.grow_vertical = Control.GROW_DIRECTION_BEGIN
-			_gps_panel.offset_left = 14.0
-			_gps_panel.offset_right = 14.0
-			_gps_panel.offset_top = -296.0
-			_gps_panel.offset_bottom = -296.0
-			_gps_panel.scale = Vector2.ONE
+		_gps_panel.anchor_left = 1.0
+		_gps_panel.anchor_right = 1.0
+		_gps_panel.anchor_top = 0.0
+		_gps_panel.anchor_bottom = 0.0
+		_gps_panel.grow_horizontal = Control.GROW_DIRECTION_BEGIN
+		_gps_panel.grow_vertical = Control.GROW_DIRECTION_END
+		_gps_panel.offset_left = -238.0
+		_gps_panel.offset_right = -14.0
+		_gps_panel.offset_top = 242.0
+		_gps_panel.scale = Vector2(0.80, 0.80) if _mobile_mode else Vector2.ONE
 	_on_viewport_resized()
 
 
@@ -367,10 +357,15 @@ func cycle_zoom() -> void:
 
 
 func _sync_visibility() -> void:
+	# V15: radar container (_bottom_left_row) and tool-card container (_badge_align) are now
+	# independent. toggle_radar() / [F3] cleanly collapses the top-right radar + GPS strip
+	# while the top-left tool/hydrant/fire card stays visible with its own hide rules.
 	if _root:
 		_root.visible = hud_visible
 	if _bottom_left_row:
 		_bottom_left_row.visible = hud_visible and radar_enabled
+	if _badge_align:
+		_badge_align.visible = hud_visible
 	if _gps_panel:
 		_gps_panel.visible = hud_visible and radar_enabled and bool(_gps.get("active", false))
 	if _prompt_panel:
@@ -562,9 +557,23 @@ static func _format_distance(m: float) -> String:
 # UI CONSTRUCTION (Matches SimHUD dark glass + Portland Fire red/gold theme!)
 # =============================================================================
 
-func _panel_style(bg := Color(0.05, 0.08, 0.12, 0.84), border := Color(1.0, 1.0, 1.0, 0.16), radius: int = 10, pad: int = 8) -> StyleBoxFlat:
+## V15F — Apple HDR/EDR 2D Glass Readability helper.
+## project.godot has viewport/hdr_2d = true on macOS Metal Forward+, which blends 2D CanvasLayer
+## alpha in linear space, making dark-glass StyleBoxFlat backgrounds (alpha ~0.60..0.70) look
+## noticeably more translucent over bright streets or blazing HDR fire. Boost dark-glass alpha
+## so the minimap frame, equipped-tool badge, hydrant strip, GPS nav strip, fire telemetry card,
+## attic warning badge and floating interaction prompt pill stay crisp on HDR and unchanged on
+## SDR/WebGL2 (where hdr_2d is false).
+func _glass_alpha(sdr_alpha: float) -> float:
+	var vp := get_viewport()
+	if vp != null and vp.use_hdr_2d:
+		return clampf(pow(sdr_alpha, 0.48), 0.78, 0.94)
+	return sdr_alpha
+
+
+func _panel_style(bg := Color(0.045, 0.055, 0.072, 0.78), border := Color(1.0, 1.0, 1.0, 0.14), radius: int = 10, pad: int = 8) -> StyleBoxFlat:
 	var sb := StyleBoxFlat.new()
-	sb.bg_color = bg
+	sb.bg_color = Color(bg.r, bg.g, bg.b, _glass_alpha(bg.a))
 	sb.border_color = border
 	sb.set_border_width_all(1)
 	sb.set_corner_radius_all(radius)
@@ -579,33 +588,38 @@ func _build_ui() -> void:
 	_root.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	add_child(_root)
 
-	# Bottom-Left Row cleanly above SimHUD's bottom prompt bar (-54..-12) -> bottom at -64!
+	# V15 AAA HUD redesign — TOP-RIGHT Radar Container
+	# The minimap lives TOP-RIGHT at offset_left=-238, offset_right=-14, offset_top=14
+	# (crisp 224 × 224 rounded architectural matte-charcoal radar card — GTA V / BF style).
+	# NOTE: _bottom_left_row var name is kept intentionally for backward compatibility so
+	# that toggle_radar()/_sync_visibility and set_mobile_mode() call-sites stay identical.
 	_bottom_left_row = HBoxContainer.new()
-	_bottom_left_row.name = "BottomLeftTacticalRow"
-	_bottom_left_row.set_anchors_preset(Control.PRESET_BOTTOM_LEFT)
-	_bottom_left_row.anchor_left = 0.0
-	_bottom_left_row.anchor_right = 0.0
-	_bottom_left_row.anchor_top = 1.0
-	_bottom_left_row.anchor_bottom = 1.0
-	_bottom_left_row.offset_left = 14.0
-	_bottom_left_row.offset_right = 490.0
-	_bottom_left_row.offset_top = -292.0
-	_bottom_left_row.offset_bottom = -64.0
+	_bottom_left_row.name = "TopRightRadarContainer"
+	_bottom_left_row.anchor_left = 1.0
+	_bottom_left_row.anchor_right = 1.0
+	_bottom_left_row.anchor_top = 0.0
+	_bottom_left_row.anchor_bottom = 0.0
+	_bottom_left_row.grow_horizontal = Control.GROW_DIRECTION_BEGIN
+	_bottom_left_row.grow_vertical = Control.GROW_DIRECTION_END
+	_bottom_left_row.offset_left = -238.0
+	_bottom_left_row.offset_right = -14.0
+	_bottom_left_row.offset_top = 14.0
+	_bottom_left_row.offset_bottom = 238.0
 	_bottom_left_row.alignment = BoxContainer.ALIGNMENT_BEGIN
-	_bottom_left_row.add_theme_constant_override("separation", 10)
+	_bottom_left_row.add_theme_constant_override("separation", 0)
 	_bottom_left_row.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	_root.add_child(_bottom_left_row)
 
 	_build_gps_strip()
 
-	# 1. 210x210 Circular Tactical Radar Frame (anchored at bottom of the row on desktop, top in mobile mode)
+	# 1. 224×224 Circular Tactical Radar Frame (matte-charcoal + 1px slate hairline border)
 	_radar_align = VBoxContainer.new()
-	_radar_align.alignment = BoxContainer.ALIGNMENT_END
+	_radar_align.alignment = BoxContainer.ALIGNMENT_BEGIN
 	_radar_align.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	_bottom_left_row.add_child(_radar_align)
 
 	_radar_frame = PanelContainer.new()
-	_radar_frame.add_theme_stylebox_override("panel", _panel_style(Color(0.04, 0.065, 0.10, 0.86), Color(0.95, 0.30, 0.24, 0.42), 14, 7))
+	_radar_frame.add_theme_stylebox_override("panel", _panel_style(Color(0.045, 0.055, 0.072, 0.76), Color(1.0, 1.0, 1.0, 0.14), 14, 7))
 	_radar_frame.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	_radar_align.add_child(_radar_frame)
 
@@ -615,15 +629,30 @@ func _build_ui() -> void:
 	_radar_canvas.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	_radar_frame.add_child(_radar_canvas)
 
-	# 2. Sleek Equipped Tool, Hydrant Drill & Structure Fire Telemetry Badge (beside minimap)
+	# 2. TOP-LEFT Equipped Tool / Hydrant Drill / Structure Fire Telemetry Badge
+	# Pinned x=[14..328], y=[118..~208] cleanly under SimHUD's top-left Player Stats card.
 	_badge_align = VBoxContainer.new()
-	_badge_align.alignment = BoxContainer.ALIGNMENT_END
+	_badge_align.name = "TopLeftToolCardContainer"
+	_badge_align.anchor_left = 0.0
+	_badge_align.anchor_right = 0.0
+	_badge_align.anchor_top = 0.0
+	_badge_align.anchor_bottom = 0.0
+	_badge_align.offset_left = 14.0
+	_badge_align.offset_right = 14.0 + 314.0
+	_badge_align.offset_top = 118.0
+	_badge_align.alignment = BoxContainer.ALIGNMENT_BEGIN
 	_badge_align.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	_bottom_left_row.add_child(_badge_align)
+	_root.add_child(_badge_align)
 
 	_badge_panel = PanelContainer.new()
-	_badge_panel.add_theme_stylebox_override("panel", _panel_style(Color(0.05, 0.08, 0.12, 0.84), Color(1.0, 1.0, 1.0, 0.16), 9, 10))
-	_badge_panel.custom_minimum_size = Vector2(246.0, 0.0)
+	var badge_style := _panel_style(Color(0.045, 0.055, 0.072, 0.78), Color(1.0, 1.0, 1.0, 0.14), 8, 8)
+	badge_style.border_width_left = 2
+	badge_style.border_width_right = 0
+	badge_style.border_width_top = 0
+	badge_style.border_width_bottom = 0
+	badge_style.border_color = Color(1.0, 0.78, 0.34, 0.75)
+	_badge_panel.add_theme_stylebox_override("panel", badge_style)
+	_badge_panel.custom_minimum_size = Vector2(314.0, 0.0)
 	_badge_panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	_badge_align.add_child(_badge_panel)
 
@@ -778,7 +807,7 @@ func _build_ui() -> void:
 	_root.add_child(_prompt_anchor)
 
 	var prompt_style := StyleBoxFlat.new()
-	prompt_style.bg_color = Color(0.05, 0.08, 0.13, 0.90)
+	prompt_style.bg_color = Color(0.05, 0.08, 0.13, _glass_alpha(0.90))
 	prompt_style.border_color = Color(1.0, 0.78, 0.28, 0.78)
 	prompt_style.border_width_left = 4
 	prompt_style.border_width_top = 1
@@ -807,19 +836,21 @@ func _build_ui() -> void:
 	_prompt_panel.add_child(_prompt_label)
 
 
-## Two-line navigation strip whose bottom edge sits just above the radar frame and which grows upward.
+## V15 AAA HUD: two-line GPS nav strip pinned TOP-RIGHT directly below the radar (y=[242..282]).
 func _build_gps_strip() -> void:
 	_gps_panel = PanelContainer.new()
 	_gps_panel.name = "GpsNavigationStrip"
-	_gps_panel.add_theme_stylebox_override("panel", _panel_style(Color(0.04, 0.09, 0.13, 0.90), Color(0.24, 0.92, 1.0, 0.55), 9, 8))
-	_gps_panel.anchor_top = 1.0
-	_gps_panel.anchor_bottom = 1.0
-	_gps_panel.grow_vertical = Control.GROW_DIRECTION_BEGIN
-	_gps_panel.offset_left = 14.0
-	_gps_panel.offset_right = 14.0
-	_gps_panel.offset_top = -296.0
-	_gps_panel.offset_bottom = -296.0
-	_gps_panel.custom_minimum_size = Vector2(224.0, 0.0)
+	_gps_panel.add_theme_stylebox_override("panel", _panel_style(Color(0.045, 0.055, 0.072, 0.82), Color(0.24, 0.92, 1.0, 0.55), 8, 6))
+	_gps_panel.anchor_left = 1.0
+	_gps_panel.anchor_right = 1.0
+	_gps_panel.anchor_top = 0.0
+	_gps_panel.anchor_bottom = 0.0
+	_gps_panel.grow_horizontal = Control.GROW_DIRECTION_BEGIN
+	_gps_panel.grow_vertical = Control.GROW_DIRECTION_END
+	_gps_panel.offset_left = -238.0
+	_gps_panel.offset_right = -14.0
+	_gps_panel.offset_top = 242.0
+	_gps_panel.custom_minimum_size = Vector2(224.0, 40.0)
 	_gps_panel.visible = false
 	_gps_panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	_root.add_child(_gps_panel)
@@ -1079,6 +1110,8 @@ func _update_tool_and_fire_badge() -> void:
 
 
 func _update_prompt_layout() -> void:
+	# V15 AAA HUD: bottom-left + bottom-center are clean cinema viewport, so the floating
+	# interaction prompt is truly centered. Minor clearance reserves the very edges only.
 	if _prompt_anchor == null or _prompt_panel == null or _prompt_label == null:
 		return
 	var vp := get_viewport()
@@ -1088,29 +1121,10 @@ func _update_prompt_layout() -> void:
 		if vs.x >= 200.0:
 			vp_w = vs.x
 
-	var left_clear := 20.0
-	var right_clear := 20.0
-	if radar_enabled and not _mobile_mode:
-		# Clear bottom-left circular radar (14..238) + 10px gap + fire telemetry card (~264px wide)
-		left_clear = 516.0
-		if _badge_panel != null and _badge_panel.is_inside_tree():
-			var br := _badge_panel.get_global_rect()
-			if br.size.x > 10.0:
-				left_clear = maxf(left_clear, br.end.x + 16.0)
-		left_clear = minf(left_clear, vp_w * 0.45)
-
-	var max_panel_w := 520.0
-	var sym_avail := vp_w - 2.0 * left_clear
-	if sym_avail >= 360.0:
-		# Truly centered on screen while clearing the bottom-left fire telemetry card!
-		_prompt_anchor.offset_left = left_clear
-		_prompt_anchor.offset_right = -left_clear
-		max_panel_w = minf(520.0, sym_avail)
-	else:
-		# Narrower desktop window: dock center-right of the fire telemetry card so zero overlap ever occurs!
-		_prompt_anchor.offset_left = left_clear
-		_prompt_anchor.offset_right = -right_clear
-		max_panel_w = clampf(vp_w - left_clear - right_clear, 220.0, 520.0)
+	var edge_clear := 24.0
+	_prompt_anchor.offset_left = edge_clear
+	_prompt_anchor.offset_right = -edge_clear
+	var max_panel_w := minf(520.0, vp_w - 2.0 * edge_clear)
 
 	var max_label_w := maxf(180.0, max_panel_w - 38.0)
 	var font := ThemeDB.fallback_font

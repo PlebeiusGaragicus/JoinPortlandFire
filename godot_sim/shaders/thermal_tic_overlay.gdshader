@@ -21,6 +21,15 @@ uniform float edge_enhance : hint_range(0.0, 1.0) = 0.58;
 uniform float scanline_strength : hint_range(0.0, 0.25) = 0.065;
 uniform float vignette_strength : hint_range(0.0, 0.8) = 0.34;
 uniform float grain_strength : hint_range(0.0, 0.1) = 0.020;
+uniform float hdr_linear_io : hint_range(0.0, 1.0) = 1.0;
+
+vec3 to_srgb_approx(vec3 c) {
+	return pow(max(c, vec3(0.0)), vec3(1.0 / 2.2));
+}
+
+vec3 to_linear_approx(vec3 c) {
+	return pow(max(c, vec3(0.0)), vec3(2.2));
+}
 
 float hash21(vec2 p) {
 	vec3 p3 = fract(vec3(p.xyx) * 0.1031);
@@ -88,14 +97,19 @@ void fragment() {
 	vec2 pip_uv = sample_rect.xy + UV * sample_rect.zw;
 	vec2 src_uv = clamp(mix(SCREEN_UV, pip_uv, mode_pip), vec2(0.001), vec2(0.999));
 
-	// Sample live Metal framebuffer + 4-tap FLIR FSX edge-detail enhancement
-	vec3 rgb = texture(screen_tex, src_uv).rgb;
+	// Sample live Metal framebuffer + 4-tap FLIR FSX edge-detail enhancement (convert linear HDR 2D -> sRGB for thermal luma!)
+	vec3 rgb_raw = texture(screen_tex, src_uv).rgb;
+	vec3 rgb = mix(rgb_raw, to_srgb_approx(rgb_raw), hdr_linear_io);
 	vec2 px = SCREEN_PIXEL_SIZE * mix(1.4, 2.2, mode_pip);
 	float l_c = dot(rgb, vec3(0.299, 0.587, 0.114));
-	float l_l = dot(texture(screen_tex, clamp(src_uv - vec2(px.x, 0.0), vec2(0.001), vec2(0.999))).rgb, vec3(0.299, 0.587, 0.114));
-	float l_r = dot(texture(screen_tex, clamp(src_uv + vec2(px.x, 0.0), vec2(0.001), vec2(0.999))).rgb, vec3(0.299, 0.587, 0.114));
-	float l_u = dot(texture(screen_tex, clamp(src_uv - vec2(0.0, px.y), vec2(0.001), vec2(0.999))).rgb, vec3(0.299, 0.587, 0.114));
-	float l_d = dot(texture(screen_tex, clamp(src_uv + vec2(0.0, px.y), vec2(0.001), vec2(0.999))).rgb, vec3(0.299, 0.587, 0.114));
+	vec3 s_l = texture(screen_tex, clamp(src_uv - vec2(px.x, 0.0), vec2(0.001), vec2(0.999))).rgb;
+	vec3 s_r = texture(screen_tex, clamp(src_uv + vec2(px.x, 0.0), vec2(0.001), vec2(0.999))).rgb;
+	vec3 s_u = texture(screen_tex, clamp(src_uv - vec2(0.0, px.y), vec2(0.001), vec2(0.999))).rgb;
+	vec3 s_d = texture(screen_tex, clamp(src_uv + vec2(0.0, px.y), vec2(0.001), vec2(0.999))).rgb;
+	float l_l = dot(mix(s_l, to_srgb_approx(s_l), hdr_linear_io), vec3(0.299, 0.587, 0.114));
+	float l_r = dot(mix(s_r, to_srgb_approx(s_r), hdr_linear_io), vec3(0.299, 0.587, 0.114));
+	float l_u = dot(mix(s_u, to_srgb_approx(s_u), hdr_linear_io), vec3(0.299, 0.587, 0.114));
+	float l_d = dot(mix(s_d, to_srgb_approx(s_d), hdr_linear_io), vec3(0.299, 0.587, 0.114));
 	float edge = abs(l_r - l_l) + abs(l_d - l_u);
 
 	// Convert scene RGB into baseline cool microbolometer thermal signal:
@@ -184,6 +198,7 @@ void fragment() {
 	vec2 vig_d = (UV - vec2(0.5)) * vec2(1.12, 1.0);
 	float vig = 1.0 - smoothstep(0.32, 0.82, length(vig_d)) * vignette_strength;
 	col *= vig;
+	col = mix(col, to_linear_approx(col), hdr_linear_io);
 
 	COLOR = vec4(col, 1.0);
 }

@@ -19,10 +19,18 @@ extends Node3D
 ##   nodes_st9_f2.append(st9_interior.floor2_root)  # optional: hide F2 props with Floor 2 toggle
 
 const DIR := "res://assets_v4/"
-const VIS_END := 75.0
-const VIS_MARGIN := 7.5
+# V15B_06 / V15C_06 apron draw-call cut: tighten interior prop + bunk + furniture cull to 28 m
+# (with a smooth 4 m dither margin). Everything Station 9 lives on — hero GLBs, bunks, dining,
+# lockers, placards, reading lamps — vanishes once the camera is driving out on Chavez, while
+# staying 100% rich the moment a firefighter walks through the apparatus bay door.
+const VIS_END := 28.0
+const VIS_MARGIN := 4.0
 const STEAM_VIS_END := 20.0
 const STEAM_VIS_MARGIN := 2.5
+# V15B_06 / V15C_06 interior-light fade: begin at 18 m, 8 m length. Outside Chavez lanes the four
+# interior OmniLight3Ds (warm ceilings, bay fluorescent fill, reading lamps, alarm twins) cost nothing.
+const INT_LIGHT_FADE_BEGIN := 18.0
+const INT_LIGHT_FADE_LENGTH := 8.0
 const LAYER_WORLD := 1
 const COLLISION_PROPS := 16  # Physics Layer 5 (bit 16), shared with lockers & bay gear
 const ALARM_AUTO_DIM_SEC := 18.0
@@ -575,8 +583,8 @@ func _add_boec_station_alerting_system() -> void:
 	alarm_light.omni_attenuation = 1.20
 	alarm_light.shadow_enabled = false
 	alarm_light.distance_fade_enabled = true
-	alarm_light.distance_fade_begin = 26.0
-	alarm_light.distance_fade_length = 12.0
+	alarm_light.distance_fade_begin = INT_LIGHT_FADE_BEGIN
+	alarm_light.distance_fade_length = INT_LIGHT_FADE_LENGTH
 	alarm_light.visible = false
 	floor2_root.add_child(alarm_light)
 
@@ -590,8 +598,8 @@ func _add_boec_station_alerting_system() -> void:
 	bay_alarm_light.omni_attenuation = 1.20
 	bay_alarm_light.shadow_enabled = false
 	bay_alarm_light.distance_fade_enabled = true
-	bay_alarm_light.distance_fade_begin = 26.0
-	bay_alarm_light.distance_fade_length = 12.0
+	bay_alarm_light.distance_fade_begin = INT_LIGHT_FADE_BEGIN
+	bay_alarm_light.distance_fade_length = INT_LIGHT_FADE_LENGTH
 	bay_alarm_light.visible = false
 	floor1_root.add_child(bay_alarm_light)
 
@@ -631,8 +639,8 @@ func _add_warm_ceiling_lights() -> void:
 		l.omni_attenuation = sp[6]
 		l.shadow_enabled = false
 		l.distance_fade_enabled = true
-		l.distance_fade_begin = 26.0
-		l.distance_fade_length = 12.0
+		l.distance_fade_begin = INT_LIGHT_FADE_BEGIN
+		l.distance_fade_length = INT_LIGHT_FADE_LENGTH
 		parent.add_child(l)
 		interior_lights.append(l)
 
@@ -710,8 +718,8 @@ func _build_floor_lamp(parent: Node3D, rel_pos: Vector3) -> void:
 	bulb.omni_range = 6.0
 	bulb.shadow_enabled = false
 	bulb.distance_fade_enabled = true
-	bulb.distance_fade_begin = 26.0
-	bulb.distance_fade_length = 12.0
+	bulb.distance_fade_begin = INT_LIGHT_FADE_BEGIN
+	bulb.distance_fade_length = INT_LIGHT_FADE_LENGTH
 	g.add_child(bulb)
 
 
@@ -1502,3 +1510,26 @@ func _add_solid(body: StaticBody3D, rel_center: Vector3, size: Vector3) -> void:
 	cs.position = rel_center + Vector3(0.0, _z0, 0.0)
 	body.add_child(cs)
 	collider_count += 1
+
+
+func _exit_tree() -> void:
+	# Every mesh, light, body and collider added by this module lives under floor1_root / floor2_root,
+	# which are children of self and are freed with the tree. No temporary GLB instances are kept after
+	# _instantiate_glb() (GLB scenes are consumed into floor roots or freed in place there).
+	# Drop our caches and shared refs so PackedScene, Image, ImageTexture and Material resources collect.
+	_scene_cache.clear()
+	_bunk_beds.clear()
+	_interactive_props.clear()
+	_coffee_steam_emitters.clear()
+	interior_lights.clear()
+	alarm_bars.clear()
+	alarm_light = null
+	bay_alarm_light = null
+	status_board_node = null
+	_tube_mat = null
+	_board_img = null
+	_board_tex = null
+	_body_f1 = null
+	_body_f2 = null
+	floor1_root = null
+	floor2_root = null

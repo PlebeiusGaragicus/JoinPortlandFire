@@ -160,18 +160,18 @@ func _build_sky_and_environment() -> void:
 	env.ambient_light_sky_contribution = 0.90
 	env.reflected_light_source = Environment.REFLECTION_SOURCE_SKY
 
-	# Calibrated AAA Filmic Post-Processing (rich photographic contrast, zero milky washout!)
+	# Calibrated AAA Filmic Post-Processing (V15-C4: rich emerald conifer shadow detail + zero blossom/white HDR clipping!)
 	env.tonemap_mode = Environment.TONE_MAPPER_ACES
-	env.tonemap_exposure = 0.94
-	env.tonemap_white = 6.5
+	env.tonemap_exposure = 0.92
+	env.tonemap_white = 7.5
 	env.adjustment_enabled = true
-	env.adjustment_contrast = 1.10
-	env.adjustment_saturation = 1.12
+	env.adjustment_contrast = 1.08
+	env.adjustment_saturation = 1.13
 
 	var _is_web := OS.has_feature("web")
 	env.ssao_enabled = not _is_web
 	env.ssao_radius = 1.05
-	env.ssao_intensity = 1.82
+	env.ssao_intensity = 1.68
 	env.ssil_enabled = false
 	env.ssr_enabled = false
 	env.ssr_max_steps = 28
@@ -181,24 +181,25 @@ func _build_sky_and_environment() -> void:
 
 	env.glow_enabled = true
 	env.glow_normalized = false
-	env.glow_intensity = 0.35
-	env.glow_strength = 0.72
-	env.glow_bloom = 0.08
-	env.glow_hdr_threshold = 1.85
+	env.glow_intensity = 0.32
+	env.glow_strength = 0.68
+	env.glow_bloom = 0.05
+	env.glow_hdr_threshold = 2.05
 	env.glow_blend_mode = Environment.GLOW_BLEND_MODE_SOFTLIGHT
 
-	# Subtle realistic Pacific NW distance aerial perspective (NEVER milky close up!)
+	# Subtle realistic Pacific NW misty aerial perspective toward Mt. Tabor & West Hills (zero milkiness close up!)
 	env.fog_enabled = true
 	env.fog_mode = Environment.FOG_MODE_EXPONENTIAL
-	env.fog_density = 0.000040
-	env.fog_aerial_perspective = 0.48
-	env.fog_light_color = Color(0.66, 0.79, 0.94)
+	env.fog_density = 0.000058
+	env.fog_aerial_perspective = 0.56
+	env.fog_sun_scatter = 0.22
+	env.fog_light_color = Color(0.64, 0.78, 0.92)
 	env.volumetric_fog_enabled = false
-	env.volumetric_fog_density = 0.0012
-	env.volumetric_fog_albedo = Color(0.76, 0.82, 0.88)
+	env.volumetric_fog_density = 0.0010
+	env.volumetric_fog_albedo = Color(0.80, 0.85, 0.90)
 	env.volumetric_fog_gi_inject = 0.45
-	env.volumetric_fog_anisotropy = 0.55
-	env.volumetric_fog_length = 120.0
+	env.volumetric_fog_anisotropy = 0.62
+	env.volumetric_fog_length = 115.0
 	env.volumetric_fog_detail_spread = 2.0
 
 	world_env.environment = env
@@ -880,19 +881,21 @@ func apply_all(force: bool = false) -> void:
 		sky_mat.set_shader_parameter("moon_phase", get_moon_phase())
 		sky_mat.set_shader_parameter("sky_energy", lerpf(lerpf(1.08, 1.16, clear_sunset), 0.82, rain_f * 0.45))
 
-	# 4. Crisp Sun & Moon Lighting + V13-P3 Tight 95 m Daylight Shadow Budget & Rich Amber-Gold Sunset (19.75-20.05h)
+	# 4. Crisp Dappled PNW Sun & Moon Lighting + V15-C4 Blossom-Safe Peak Energy & Golden-Hour Shafts
 	var _web_compat := OS.has_feature("web")
-	var clear_sun_col := Color(1.0, 0.96, 0.90).lerp(Color(1.0, 0.56, 0.22), sunset * 0.92)
+	var clear_sun_col := Color(1.0, 0.955, 0.88).lerp(Color(1.0, 0.58, 0.25), sunset * 0.90)
 	var sun_col := clear_sun_col.lerp(Color(0.84, 0.88, 0.94), overcast_f * 0.45 * (1.0 - sunset * 0.5))
 	sun_light.light_color = sun_col
 
 	var cloud_atten := clampf(1.0 - pow(maxf(cloud_cover - 0.18, 0.0) / 0.82, 1.35) * 0.72, 0.24, 1.0)
 	var rain_atten := 1.0 - rain_f * 0.36
 	var fog_atten := 1.0 - fog_f * 0.52
-	var golden_sun_boost := lerpf(1.0, 1.48, clear_sunset)
-	var raw_sun_energy := 3.15 * daylight * golden_sun_boost * cloud_atten * rain_atten * fog_atten
+	# Balanced golden boost keeps blush cherry blossoms & white paint unclipped while warming dappled trunks!
+	var golden_sun_boost := lerpf(1.0, 1.34, clear_sunset)
+	var raw_sun_energy := 2.95 * daylight * golden_sun_boost * cloud_atten * rain_atten * fog_atten
 	sun_light.light_energy = maxf(0.0, raw_sun_energy) if elev_deg > -1.5 else 0.0
-	sun_light.light_angular_distance = lerpf(0.65, 3.20, clampf(overcast_f * 0.85 + fog_f * 0.45, 0.0, 1.0))
+	sun_light.light_volumetric_fog_energy = lerpf(0.90, 1.55, clear_sunset)
+	sun_light.light_angular_distance = lerpf(0.72, 3.20, clampf(overcast_f * 0.85 + fog_f * 0.45, 0.0, 1.0))
 	sun_light.shadow_enabled = (sun_light.light_energy > 0.14 and elev_deg > 2.0)
 	if not _web_compat and night_factor < 0.5:
 		sun_light.directional_shadow_mode = DirectionalLight3D.SHADOW_PARALLEL_2_SPLITS
@@ -904,40 +907,48 @@ func apply_all(force: bool = false) -> void:
 
 	_base_moon_energy = night_factor * (0.58 - overcast_f * 0.18)
 
-	# 5. Filmic Exposure, Grounded Contrast & Cinematic Night Bloom (Metal 4.0 Fill Budget!)
+	# 5. V15-C4 Filmic ACES Exposure: Deep Emerald Conifer Shadow Detail + Zero Blossom/White Clipping!
 	var night_rain_fill_opt := (night_factor > 0.65 and rain_intensity > 0.35)
 	env.ssao_enabled = (not _web_compat) and (not night_rain_fill_opt)
 	env.ssil_enabled = false
-	var day_amb_col := Color(0.56, 0.70, 0.90).lerp(Color(0.58, 0.44, 0.54), clear_sunset * 0.52)
+	# Subtle PNW cerulean-jade forest bounce preserves rich emerald detail inside dense fir & fern shadows
+	var day_amb_col := Color(0.54, 0.72, 0.88).lerp(Color(0.62, 0.48, 0.52), clear_sunset * 0.48)
 	env.ambient_light_color = day_amb_col.lerp(Color(0.16, 0.22, 0.36), night_factor)
-	env.ambient_light_sky_contribution = lerpf(0.84, 0.90, night_factor)
-	_base_ambient_energy = lerpf(0.86, 0.52, night_factor) * lerpf(1.0, 0.76, clear_sunset) * (1.0 - rain_f * 0.14)
-	env.tonemap_exposure = lerpf(0.95, 1.22, night_factor)
-	env.adjustment_contrast = lerpf(1.10, 1.16, clear_sunset)
-	env.adjustment_saturation = lerpf(1.12, 1.18, clear_sunset)
+	env.ambient_light_sky_contribution = lerpf(0.82, 0.90, night_factor)
+	_base_ambient_energy = lerpf(0.92, 0.54, night_factor) * lerpf(1.0, 0.80, clear_sunset) * (1.0 - rain_f * 0.12)
+	env.tonemap_exposure = lerpf(0.92, 1.22, night_factor)
+	env.tonemap_white = lerpf(7.5, 6.4, night_factor)
+	env.adjustment_contrast = lerpf(1.08, 1.14, clear_sunset)
+	env.adjustment_saturation = lerpf(1.13, 1.18, clear_sunset)
 	env.glow_blend_mode = Environment.GLOW_BLEND_MODE_SCREEN if night_factor > 0.30 else Environment.GLOW_BLEND_MODE_SOFTLIGHT
-	env.glow_hdr_threshold = lerpf(1.85, 1.38, night_factor)
-	env.glow_intensity = lerpf(0.35, 0.62, night_factor)
-	env.glow_bloom = lerpf(0.07, 0.14, night_factor) + fog_f * 0.08
+	env.glow_hdr_threshold = lerpf(2.05, 1.38, night_factor)
+	env.glow_intensity = lerpf(0.32, 0.62, night_factor)
+	env.glow_bloom = lerpf(0.05, 0.14, night_factor) + fog_f * 0.08
 
-	# 6. Atmospheric & Volumetric Fog (off in default daylight & clear golden hour for crisp contrast + M2 FPS!)
-	var fog_col := Color(0.66, 0.79, 0.94).lerp(Color(0.98, 0.56, 0.26), sunset * 0.88).lerp(Color(0.05, 0.08, 0.16), night_factor)
+	# 6. PNW Misty Distance Aerial Perspective (Mt. Tabor & West Hills depth!) + Warm Golden Sun-Shaft Haze
+	var fog_col := Color(0.64, 0.78, 0.92).lerp(Color(0.96, 0.60, 0.32), sunset * 0.86).lerp(Color(0.05, 0.08, 0.16), night_factor)
 	if overcast_f > 0.25 or fog_f > 0.25:
-		var gray_fog := Color(0.47, 0.51, 0.56).lerp(Color(0.28, 0.33, 0.42), rain_f * 0.70)
+		var gray_fog := Color(0.47, 0.52, 0.56).lerp(Color(0.28, 0.33, 0.42), rain_f * 0.70)
 		fog_col = fog_col.lerp(gray_fog, maxf(overcast_f, fog_f) * (1.0 - night_factor * 0.74))
 	_base_fog_light_color = fog_col
-	env.fog_density = 0.000038 + clear_sunset * 0.000010 + overcast_f * 0.00018 + rain_f * 0.00052 + fog_f * 0.0042
+	env.fog_density = 0.000058 + clear_sunset * 0.000024 + overcast_f * 0.00020 + rain_f * 0.00054 + fog_f * 0.0042
+	env.fog_aerial_perspective = lerpf(0.56, 0.42, clampf(fog_f * 0.8 + night_factor * 0.4, 0.0, 1.0))
+	env.fog_sun_scatter = lerpf(0.20, 0.44, clear_sunset) * (1.0 - overcast_f * 0.65) * (1.0 - night_factor)
 
-	var vf_needed := (not _web_compat) and (is_raining or fog_f > 0.45 or night_factor > 0.42)
+	# Keep volumetric fog off in crisp midday (locked 60 FPS), smoothly engaging for warm golden-hour dappled sun shafts, rain, fog & night!
+	var golden_shaft_w := smoothstep(0.36, 0.74, clear_sunset) * (1.0 - night_factor * 0.8)
+	var vf_needed := (not _web_compat) and (is_raining or fog_f > 0.45 or night_factor > 0.42 or golden_shaft_w > 0.05)
 	env.volumetric_fog_enabled = vf_needed
 	var vf_ramp := maxf(
 		maxf(smoothstep(0.08, 0.35, rain_f), smoothstep(0.45, 0.75, fog_f)),
-		smoothstep(0.42, 0.72, night_factor)
+		maxf(smoothstep(0.42, 0.72, night_factor), golden_shaft_w)
 	)
-	var vf_target_density := 0.0012 + rain_f * 0.0058 + fog_f * 0.020 + night_factor * 0.0018
-	env.volumetric_fog_density = vf_target_density * vf_ramp if vf_needed else 0.0012
-	env.volumetric_fog_anisotropy = clampf(lerpf(0.55, 0.80, rain_f * 0.85), 0.45, 0.84)
-	var vf_alb := fog_col.lerp(Color(0.74, 0.80, 0.88), 0.28)
+	var vf_target_density := 0.00048 * golden_shaft_w + 0.0010 * maxf(rain_f, maxf(fog_f, night_factor)) + rain_f * 0.0056 + fog_f * 0.020 + night_factor * 0.0018
+	env.volumetric_fog_density = vf_target_density * vf_ramp if vf_needed else 0.0010
+	env.volumetric_fog_anisotropy = clampf(lerpf(0.60, 0.80, maxf(rain_f * 0.85, golden_shaft_w * 0.90)), 0.45, 0.84)
+	var vf_alb := fog_col.lerp(Color(0.78, 0.84, 0.90), 0.26)
+	if golden_shaft_w > 0.15 and not is_raining:
+		vf_alb = vf_alb.lerp(Color(1.0, 0.84, 0.60), golden_shaft_w * 0.75)
 	if is_raining and night_factor > 0.20:
 		vf_alb = Color(0.26, 0.36, 0.50)
 	env.volumetric_fog_albedo = vf_alb
@@ -950,7 +961,7 @@ func apply_all(force: bool = false) -> void:
 		env.ssr_max_steps = 28
 		env.ssr_depth_tolerance = 0.25
 		env.volumetric_fog_detail_spread = 2.0
-		env.volumetric_fog_length = 120.0
+		env.volumetric_fog_length = 115.0
 
 	# Apply base lighting + active sheet-lightning flash overlay (zero extra lights!)
 	_apply_lightning_lighting()

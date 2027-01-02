@@ -10,10 +10,21 @@ extends Node3D
 ## Street props are drawn by chunked MultiMeshes owned by other scripts. They are indexed here straight from the JSON
 ## records those scripts read, and a smashed one is shrunk to nothing in the chunk that draws it. Positions never come
 ## from the GPU, so this also works headless. Nothing here costs frame time until something is hit or burning.
+##
+## V15-B3 WHOLE FALLING TREES, HYDRANT GEYSERS & BREAKAWAY STREET FURNITURE
+## check_vehicle_impacts() call every frame for the driven rig: it looks a moment ahead, so posts, hydrants and trees give way
+##                         before the hull reaches their colliders.
+## interact()              [E] with the hydrant wrench shuts the curb valve of a sheared hydrant.
+## Trees fall in one piece, pinned to their stump until they have tipped over, and then block the way until they are bucked.
 
 signal prop_smashed(world_pos: Vector3, kind: String)
 signal world_fire_started(world_pos: Vector3, kind: String)
 signal world_fire_extinguished(world_pos: Vector3, kind: String)
+signal tree_felled(pos: Vector3, road_blocked: bool)          ## when the crown hits the ground
+## Where the trunk lies as it strikes: break -> crown tip. impact_vel: speed of the tip just before. Comes before tree_felled.
+signal tree_impact_segment(base_pos: Vector3, tip_pos: Vector3, impact_vel: Vector3)
+signal hydrant_sheared(pos: Vector3, addr: String)
+signal street_prop_destroyed(kind: String, pos: Vector3, cost_usd: int)   ## kind e.g. "stop_sign", "bus_shelter"
 
 const MAX_FIRES: int = 12
 const MAX_DEBRIS: int = 48
@@ -47,57 +58,98 @@ const TOOL_DAMAGE: Dictionary = {
 	"flathead_axe": {"wood": 46.0, "foliage": 44.0, "plastic": 44.0, "fabric": 38.0, "glass": 50.0, "metal": 38.0, "vehicle": 40.0, "stone": 38.0},
 	"halligan": {"wood": 38.0, "foliage": 34.0, "plastic": 44.0, "fabric": 36.0, "glass": 50.0, "metal": 50.0, "vehicle": 50.0, "stone": 40.0},
 	"ny_hook": {"wood": 42.0, "foliage": 36.0, "plastic": 46.0, "fabric": 44.0, "glass": 50.0, "metal": 50.0, "vehicle": 50.0, "stone": 38.0},
+	"vent_saw": {"wood": 100.0, "foliage": 100.0, "plastic": 60.0, "fabric": 60.0, "glass": 50.0, "metal": 34.0, "vehicle": 34.0, "stone": 34.0},
 	"pike_pole": {"wood": 36.0, "foliage": 34.0, "plastic": 38.0, "fabric": 42.0, "glass": 50.0, "metal": 34.0, "vehicle": 34.0, "stone": 34.0},
 }
 const MIN_DAMAGE: float = 34.0
+
+## Preloaded, so this compiles before the editor has registered the new class name
+const StreetRegistry := preload("res://scripts/traffic_signals_and_stops.gd")
+const KIT_PATH: String = "res://assets_v4/v15_falling_tree_kit.glb"
+const MAX_TREES: int = 8
+const MAX_STUMPS: int = 24
+const MAX_GEYSERS: int = 4
+const MAX_LOOSE: int = 24
+const SETTLE_TIME: float = 7.0
+const LAYER_PROPS: int = 16
+const LAYER_PLAYER: int = 8
+const TREE_KG: float = 950.0
+const LOG_KG: float = 65.0
+const LOG_LEN: float = 1.6
+const BARREL_KG: float = 115.0
+const GEYSER_H: float = 12.0
+const VALVE_CLOSE_TIME: float = 2.5
+const VALVE_REACH: float = 3.2
+const CUT_H: float = 0.50                 # where the trunk breaks, for a tree of scale 1
+
+## Slowest speed (m/s) at which a vehicle takes a thing out. Kinds that are missing stand their ground.
+const VEHICLE_MIN: Dictionary = {"tree": 6.5, "hydrant": 4.5, "sign": 1.5, "shelter": 2.5, "trash": 1.5, "cone": 1.5, "mailbox": 2.5, "bench": 2.5,
+	"furniture": 2.0, "planter": 2.5, "rack": 3.0, "meter": 3.0, "bicycle": 1.5, "cart": 1.5, "appliance": 2.5, "fence": 3.0, "bush": 3.0}
+## These keep their shape and fly off whole; fences and bushes go to pieces.
+const FLIES_WHOLE: Array[String] = ["sign", "trash", "cone", "mailbox", "bench", "furniture", "planter", "rack", "meter", "bicycle", "cart", "appliance"]
+## Part of its speed a vehicle keeps
+const SPEED_KEPT: Dictionary = {"tree": 0.62, "hydrant": 0.85, "shelter": 0.80, "bench": 0.95, "planter": 0.95, "mailbox": 0.95, "fence": 0.96}
+const COST_USD: Dictionary = {"tree": 4800, "hydrant": 9200, "shelter": 14500, "sign": 450, "mailbox": 1100, "bench": 1400, "trash": 350, "rack": 300,
+	"meter": 1900, "bicycle": 700, "fence": 260, "bush": 90, "cone": 30, "planter": 180, "furniture": 400, "appliance": 2200, "cart": 150,
+	"streetlight": 6500, "pole": 8200, "wall": 900, "camp": 250, "car": 28000}
 
 const CEDAR := Color(0.55, 0.39, 0.25)
 const BARN_RED := Color(0.52, 0.13, 0.10)
 const LEAF := Color(0.20, 0.34, 0.13)
 const STEEL := Color(0.56, 0.58, 0.60)
 
+## Chunk sizes come from the script that cuts the chunks: a wrong one leaves the smashed prop standing.
+const TREE: float = MultiMeshWorldBuilder.TREE_CHUNK_SIZE
+const TREE_SHADOW: float = MultiMeshWorldBuilder.TREE_SHADOW_CHUNK_SIZE
+const TREE_FAR: float = MultiMeshWorldBuilder.TREE_LOD_CHUNK_SIZE
+const PROP: float = MultiMeshWorldBuilder.PROP_CHUNK_SIZE
+const YARD: float = MultiMeshWorldBuilder.YARD_CHUNK_SIZE
+const SMALL: float = MultiMeshWorldBuilder.SMALL_PROP_CHUNK_SIZE
+const SIGN: float = StreetRegistry.SIGN_CHUNK_M
+const LIVING: float = 100.0              # LivingPropsLoader.chunk_size
+
 ## Every batched prop: [source, list, draws, kind, label, material, half size (x, height, z), flammability, placement, colour]
 ## draws = [[node prefix, chunk size in metres, split]]. They repeat what the script that draws the prop uses:
 ## MultiMeshWorldBuilder ("inst"), LivingPropsLoader ("living"), PortlandStreetCamps ("camps") and the two parks.
 const SPECS: Array[Array] = [
-	["inst", "fences_cedar", [["MM_Fence_CedarPriv", 160.0, ""]], "fence", "WOOD FENCE", "wood", Vector3(1.23, 1.84, 0.06), 1.0, "scale", CEDAR],
-	["inst", "fences_picket_red", [["MM_Fence_PicketRed", 160.0, ""]], "fence", "PICKET FENCE", "wood", Vector3(1.22, 1.12, 0.06), 1.0, "scale", BARN_RED],
-	["inst", "fences_cedar_wire", [["MM_Fence_CedarWire", 160.0, ""]], "fence", "WIRE FENCE", "wood", Vector3(1.23, 1.08, 0.06), 0.8, "scale", CEDAR],
-	["inst", "fences_chainlink", [["MM_Fence_Chainlink", 160.0, ""]], "fence", "CHAIN-LINK FENCE", "metal", Vector3(1.21, 1.26, 0.05), 0.0, "scale", STEEL],
-	["inst", "arbors_red", [["MM_Arbor_LatticeRed", 160.0, ""]], "fence", "GARDEN ARBOR", "wood", Vector3(0.91, 2.33, 0.46), 1.0, "scale", BARN_RED],
-	["inst", "retaining_walls", [["MM_RetainingWalls", 160.0, ""]], "wall", "GARDEN WALL", "stone", Vector3(1.21, 0.56, 0.20), 0.0, "scale", Color(0.42, 0.42, 0.40)],
-	["inst", "bushes", [["MM_PNW_Bushes", 160.0, ""]], "bush", "BUSH", "foliage", Vector3(0.62, 1.10, 0.62), 0.7, "scale", LEAF],
-	["inst", "flowers_white", [["MM_Flowers_White", 160.0, ""]], "bush", "HYDRANGEA", "foliage", Vector3(0.55, 1.00, 0.55), 0.5, "scale", LEAF],
-	["inst", "flowers_color", [["MM_Flowers_Color", 160.0, ""]], "bush", "FLOWER BED", "foliage", Vector3(0.48, 0.74, 0.48), 0.5, "scale", LEAF],
-	["inst", "hedges_boxwood", [["MM_Hedge_Boxwood", 160.0, ""]], "bush", "BOXWOOD HEDGE", "foliage", Vector3(1.19, 0.88, 0.34), 0.7, "scale", LEAF],
-	["inst", "hedges_arborvitae", [["MM_Hedge_Arborvitae", 160.0, ""]], "bush", "ARBORVITAE", "foliage", Vector3(0.42, 1.80, 0.42), 1.1, "scale", LEAF],
-	["inst", "conifers", [["MM_Fir_Hi", 70.0, ""], ["MM_Fir_Mid", 70.0, ""], ["MM_Fir_LOD", 180.0, ""]], "tree", "DOUGLAS FIR", "wood", Vector3(0.26, 4.0, 0.26), 0.4, "fir", Color(0.36, 0.25, 0.17)],
-	["inst", "broadleaves", [["MM_Maple_Hi", 70.0, "maple"], ["MM_Oak_Hi", 70.0, "oak"], ["MM_Cherry_Hi", 70.0, "cherry"], ["MM_Broad_Mid", 70.0, ""], ["MM_Maple_LOD", 180.0, ""]], "tree", "STREET TREE", "wood", Vector3(0.28, 3.0, 0.28), 0.3, "maple", Color(0.38, 0.29, 0.21)],
-	["inst", "streetlights", [["MM_PBOT_Lights", 180.0, ""]], "streetlight", "STREETLIGHT", "metal", Vector3(0.16, 7.5, 0.16), 0.0, "yaw", STEEL],
-	["inst", "power_poles", [["MM_PGE_PowerPoles", 180.0, ""]], "pole", "POWER POLE", "wood", Vector3(0.18, 9.0, 0.18), 0.25, "yaw", Color(0.34, 0.25, 0.18)],
-	["inst", "hydrants_3d", [["MM_Hydrants", 180.0, ""]], "hydrant", "FIRE HYDRANT", "metal", Vector3(0.21, 0.90, 0.21), 0.0, "none", Color(0.78, 0.62, 0.12)],
-	["inst", "signs_stop", [["MM_Sign_STOP", 180.0, ""]], "sign", "STOP SIGN", "metal", Vector3(0.38, 2.73, 0.05), 0.0, "sign", Color(0.68, 0.08, 0.08)],
-	["inst", "signs_speed20", [["MM_Sign_Speed20", 180.0, ""]], "sign", "SPEED SIGN", "metal", Vector3(0.30, 2.68, 0.05), 0.0, "sign", Color(0.86, 0.86, 0.86)],
-	["inst", "signs_pedbike", [["MM_Sign_PedBike", 180.0, ""]], "sign", "CROSSING SIGN", "metal", Vector3(0.38, 2.73, 0.05), 0.0, "sign", Color(0.82, 0.78, 0.10)],
-	["inst", "signs_streetname", [["MM_Sign_StreetName", 180.0, ""]], "sign", "STREET SIGN", "metal", Vector3(0.30, 3.22, 0.05), 0.0, "yaw", Color(0.06, 0.36, 0.20)],
-	["inst", "trimet_poles", [["MM_TriMet_Poles", 180.0, ""]], "sign", "BUS STOP SIGN", "metal", Vector3(0.22, 2.95, 0.05), 0.0, "yaw", Color(0.10, 0.28, 0.56)],
-	["inst", "bike_racks", [["MM_BikeRacks", 180.0, ""]], "rack", "BIKE RACK", "metal", Vector3(0.39, 0.89, 0.05), 0.0, "yaw", STEEL],
-	["inst", "gas_meters", [["MM_NWN_GasMeters", 180.0, ""]], "meter", "GAS METER", "metal", Vector3(0.28, 0.89, 0.28), 0.0, "yaw", STEEL],
-	["inst", "electric_meters", [["MM_PGE_ElecMeters", 180.0, ""]], "meter", "ELECTRIC METER", "metal", Vector3(0.14, 3.1, 0.26), 0.0, "yaw", STEEL],
-	["living", "bin_garbage_gray", [["LCP_bin_garbage_gray", 240.0, ""]], "trash", "GARBAGE BIN", "plastic", Vector3(0.31, 1.06, 0.36), 0.9, "scale", Color(0.30, 0.31, 0.32)],
-	["living", "bin_recycle_blue", [["LCP_bin_recycle_blue", 240.0, ""]], "trash", "RECYCLING BIN", "plastic", Vector3(0.31, 1.06, 0.36), 0.9, "scale", Color(0.10, 0.25, 0.55)],
-	["living", "bin_compost_green", [["LCP_bin_compost_green", 240.0, ""]], "trash", "COMPOST BIN", "plastic", Vector3(0.31, 1.06, 0.36), 0.8, "scale", Color(0.12, 0.36, 0.18)],
-	["living", "trash_can_city", [["LCP_trash_can_city", 240.0, ""]], "trash", "TRASH CAN", "metal", Vector3(0.29, 1.02, 0.29), 0.8, "scale", Color(0.16, 0.20, 0.18)],
-	["living", "mailbox_usps_blue", [["LCP_mailbox_usps_blue", 240.0, ""]], "mailbox", "USPS MAILBOX", "metal", Vector3(0.27, 1.25, 0.27), 0.0, "scale", Color(0.08, 0.16, 0.42)],
-	["living", "mailbox_porch_post", [["LCP_mailbox_porch_post", 240.0, ""]], "mailbox", "MAILBOX", "wood", Vector3(0.12, 1.11, 0.40), 0.6, "scale", CEDAR],
-	["living", "little_free_library", [["LCP_little_free_library", 240.0, ""]], "furniture", "LITTLE FREE LIBRARY", "wood", Vector3(0.35, 1.64, 0.26), 1.0, "scale", Color(0.30, 0.42, 0.50)],
-	["living", "porch_chair_adirondack", [["LCP_porch_chair_adirondack", 240.0, ""]], "bench", "PORCH CHAIR", "wood", Vector3(0.39, 0.93, 0.42), 0.9, "scale", CEDAR],
-	["living", "potted_plant_terracotta", [["LCP_potted_plant_terracotta", 240.0, ""]], "planter", "PLANTER", "stone", Vector3(0.30, 0.75, 0.30), 0.0, "scale", Color(0.60, 0.31, 0.19)],
-	["living", "ac_condenser_unit", [["LCP_ac_condenser_unit", 240.0, ""]], "appliance", "AC UNIT", "metal", Vector3(0.38, 0.72, 0.38), 0.0, "scale", STEEL],
-	["living", "picnic_table_park", [["LCP_picnic_table_park", 240.0, ""]], "bench", "PICNIC TABLE", "wood", Vector3(1.05, 0.76, 0.83), 0.8, "scale", CEDAR],
-	["living", "cafe_table_umbrella", [["LCP_cafe_table_umbrella", 240.0, ""]], "furniture", "CAFE TABLE", "fabric", Vector3(0.80, 2.40, 0.80), 0.8, "scale", Color(0.52, 0.16, 0.12)],
-	["living", "traffic_cone_orange", [["LCP_traffic_cone_orange", 240.0, ""]], "cone", "TRAFFIC CONE", "plastic", Vector3(0.19, 0.72, 0.19), 0.5, "scale", Color(0.90, 0.30, 0.05)],
-	["living", "bbq_grill_charcoal", [["LCP_bbq_grill_charcoal", 240.0, ""]], "appliance", "BBQ GRILL", "metal", Vector3(0.34, 1.01, 0.30), 0.0, "scale", Color(0.08, 0.08, 0.09)],
+	["inst", "fences_cedar", [["MM_Fence_CedarPriv", YARD, ""]], "fence", "WOOD FENCE", "wood", Vector3(1.23, 1.84, 0.06), 1.0, "scale", CEDAR],
+	["inst", "fences_picket_red", [["MM_Fence_PicketRed", YARD, ""]], "fence", "PICKET FENCE", "wood", Vector3(1.22, 1.12, 0.06), 1.0, "scale", BARN_RED],
+	["inst", "fences_cedar_wire", [["MM_Fence_CedarWire", YARD, ""]], "fence", "WIRE FENCE", "wood", Vector3(1.23, 1.08, 0.06), 0.8, "scale", CEDAR],
+	["inst", "fences_chainlink", [["MM_Fence_Chainlink", YARD, ""]], "fence", "CHAIN-LINK FENCE", "metal", Vector3(1.21, 1.26, 0.05), 0.0, "scale", STEEL],
+	["inst", "arbors_red", [["MM_Arbor_LatticeRed", YARD, ""]], "fence", "GARDEN ARBOR", "wood", Vector3(0.91, 2.33, 0.46), 1.0, "scale", BARN_RED],
+	["inst", "retaining_walls", [["MM_RetainingWalls", YARD, ""]], "wall", "GARDEN WALL", "stone", Vector3(1.21, 0.56, 0.20), 0.0, "scale", Color(0.42, 0.42, 0.40)],
+	["inst", "bushes", [["MM_PNW_Bushes", SMALL, ""]], "bush", "BUSH", "foliage", Vector3(0.62, 1.10, 0.62), 0.7, "scale", LEAF],
+	["inst", "flowers_white", [["MM_Flowers_White", SMALL, ""]], "bush", "HYDRANGEA", "foliage", Vector3(0.55, 1.00, 0.55), 0.5, "scale", LEAF],
+	["inst", "flowers_color", [["MM_Flowers_Color", SMALL, ""]], "bush", "FLOWER BED", "foliage", Vector3(0.48, 0.74, 0.48), 0.5, "scale", LEAF],
+	["inst", "hedges_boxwood", [["MM_Hedge_Boxwood", SMALL, ""]], "bush", "BOXWOOD HEDGE", "foliage", Vector3(1.19, 0.88, 0.34), 0.7, "scale", LEAF],
+	["inst", "hedges_arborvitae", [["MM_Hedge_Arborvitae", YARD, ""]], "bush", "ARBORVITAE", "foliage", Vector3(0.42, 1.80, 0.42), 1.1, "scale", LEAF],
+	["inst", "conifers", [["MM_Fir_Hi", TREE, ""], ["MM_Fir_Mid", TREE, ""], ["MM_Fir_LOD", TREE_FAR, ""], ["MM_Fir_Shadow", TREE_SHADOW, ""]], "tree", "DOUGLAS FIR", "wood", Vector3(0.26, 4.0, 0.26), 0.4, "fir", Color(0.36, 0.25, 0.17)],
+	["inst", "broadleaves", [["MM_Maple_Hi", TREE, "maple"], ["MM_Oak_Hi", TREE, "oak"], ["MM_Cherry_Hi", TREE, "cherry"], ["MM_Broad_Mid", TREE, ""], ["MM_Maple_LOD", TREE_FAR, ""], ["MM_Broad_Shadow", TREE_SHADOW, ""]], "tree", "STREET TREE", "wood", Vector3(0.28, 3.0, 0.28), 0.3, "maple", Color(0.38, 0.29, 0.21)],
+	["inst", "streetlights", [["MM_PBOT_Lights", PROP, ""]], "streetlight", "STREETLIGHT", "metal", Vector3(0.16, 7.5, 0.16), 0.0, "yaw", STEEL],
+	["inst", "power_poles", [["MM_PGE_PowerPoles", PROP, ""]], "pole", "POWER POLE", "wood", Vector3(0.18, 9.0, 0.18), 0.25, "yaw", Color(0.34, 0.25, 0.18)],
+	["inst", "hydrants_3d", [["MM_Hydrants", YARD, ""]], "hydrant", "FIRE HYDRANT", "metal", Vector3(0.21, 0.90, 0.21), 0.0, "none", Color(0.78, 0.62, 0.12)],
+	["inst", "signs_stop", [["MM_Sign_STOP", SIGN, ""]], "sign", "STOP SIGN", "metal", Vector3(0.38, 2.73, 0.05), 0.0, "sign", Color(0.68, 0.08, 0.08)],
+	["inst", "signs_speed20", [["MM_Sign_Speed20", SIGN, ""]], "sign", "SPEED SIGN", "metal", Vector3(0.30, 2.68, 0.05), 0.0, "sign", Color(0.86, 0.86, 0.86)],
+	["inst", "signs_pedbike", [["MM_Sign_PedBike", SIGN, ""]], "sign", "CROSSING SIGN", "metal", Vector3(0.38, 2.73, 0.05), 0.0, "sign", Color(0.82, 0.78, 0.10)],
+	["inst", "signs_streetname", [["MM_Sign_StreetName", SIGN, ""]], "sign", "STREET SIGN", "metal", Vector3(0.30, 3.22, 0.05), 0.0, "yaw", Color(0.06, 0.36, 0.20)],
+	["inst", "trimet_poles", [["MM_TriMet_Poles", SIGN, ""]], "sign", "BUS STOP SIGN", "metal", Vector3(0.22, 2.95, 0.05), 0.0, "yaw", Color(0.10, 0.28, 0.56)],
+	["inst", "bike_racks", [["MM_BikeRacks", SMALL, ""]], "rack", "BIKE RACK", "metal", Vector3(0.39, 0.89, 0.05), 0.0, "yaw", STEEL],
+	["inst", "gas_meters", [["MM_NWN_GasMeters", SMALL, ""]], "meter", "GAS METER", "metal", Vector3(0.28, 0.89, 0.28), 0.0, "yaw", STEEL],
+	["inst", "electric_meters", [["MM_PGE_ElecMeters", SMALL, ""]], "meter", "ELECTRIC METER", "metal", Vector3(0.14, 3.1, 0.26), 0.0, "yaw", STEEL],
+	["living", "bin_garbage_gray", [["LCP_bin_garbage_gray", LIVING, ""]], "trash", "GARBAGE BIN", "plastic", Vector3(0.31, 1.06, 0.36), 0.9, "scale", Color(0.30, 0.31, 0.32)],
+	["living", "bin_recycle_blue", [["LCP_bin_recycle_blue", LIVING, ""]], "trash", "RECYCLING BIN", "plastic", Vector3(0.31, 1.06, 0.36), 0.9, "scale", Color(0.10, 0.25, 0.55)],
+	["living", "bin_compost_green", [["LCP_bin_compost_green", LIVING, ""]], "trash", "COMPOST BIN", "plastic", Vector3(0.31, 1.06, 0.36), 0.8, "scale", Color(0.12, 0.36, 0.18)],
+	["living", "trash_can_city", [["LCP_trash_can_city", LIVING, ""]], "trash", "TRASH CAN", "metal", Vector3(0.29, 1.02, 0.29), 0.8, "scale", Color(0.16, 0.20, 0.18)],
+	["living", "mailbox_usps_blue", [["LCP_mailbox_usps_blue", LIVING, ""]], "mailbox", "USPS MAILBOX", "metal", Vector3(0.27, 1.25, 0.27), 0.0, "scale", Color(0.08, 0.16, 0.42)],
+	["living", "mailbox_porch_post", [["LCP_mailbox_porch_post", LIVING, ""]], "mailbox", "MAILBOX", "wood", Vector3(0.12, 1.11, 0.40), 0.6, "scale", CEDAR],
+	["living", "little_free_library", [["LCP_little_free_library", LIVING, ""]], "furniture", "LITTLE FREE LIBRARY", "wood", Vector3(0.35, 1.64, 0.26), 1.0, "scale", Color(0.30, 0.42, 0.50)],
+	["living", "porch_chair_adirondack", [["LCP_porch_chair_adirondack", LIVING, ""]], "bench", "PORCH CHAIR", "wood", Vector3(0.39, 0.93, 0.42), 0.9, "scale", CEDAR],
+	["living", "potted_plant_terracotta", [["LCP_potted_plant_terracotta", LIVING, ""]], "planter", "PLANTER", "stone", Vector3(0.30, 0.75, 0.30), 0.0, "scale", Color(0.60, 0.31, 0.19)],
+	["living", "ac_condenser_unit", [["LCP_ac_condenser_unit", LIVING, ""]], "appliance", "AC UNIT", "metal", Vector3(0.38, 0.72, 0.38), 0.0, "scale", STEEL],
+	["living", "picnic_table_park", [["LCP_picnic_table_park", LIVING, ""]], "bench", "PICNIC TABLE", "wood", Vector3(1.05, 0.76, 0.83), 0.8, "scale", CEDAR],
+	["living", "cafe_table_umbrella", [["LCP_cafe_table_umbrella", LIVING, ""]], "furniture", "CAFE TABLE", "fabric", Vector3(0.80, 2.40, 0.80), 0.8, "scale", Color(0.52, 0.16, 0.12)],
+	["living", "traffic_cone_orange", [["LCP_traffic_cone_orange", LIVING, ""]], "cone", "TRAFFIC CONE", "plastic", Vector3(0.19, 0.72, 0.19), 0.5, "scale", Color(0.90, 0.30, 0.05)],
+	["living", "bbq_grill_charcoal", [["LCP_bbq_grill_charcoal", LIVING, ""]], "appliance", "BBQ GRILL", "metal", Vector3(0.34, 1.01, 0.30), 0.0, "scale", Color(0.08, 0.08, 0.09)],
 	["camps", "camp_dome_tent_blue", [["Camp_camp_dome_tent_blue", 160.0, ""]], "camp", "TENT", "fabric", Vector3(1.10, 1.25, 1.00), 1.2, "scale", Color(0.14, 0.28, 0.50)],
 	["camps", "camp_dome_tent_green", [["Camp_camp_dome_tent_green", 160.0, ""]], "camp", "TENT", "fabric", Vector3(1.10, 1.25, 1.00), 1.2, "scale", Color(0.18, 0.34, 0.20)],
 	["camps", "camp_tarp_shelter", [["Camp_camp_tarp_shelter", 160.0, ""]], "camp", "TARP SHELTER", "fabric", Vector3(1.40, 1.45, 1.10), 1.2, "scale", Color(0.16, 0.34, 0.58)],
@@ -187,6 +239,7 @@ class Target:
 	var piece: Dictionary = {}
 	var saved: Array = []                    # [[archetype, float offset, 16 floats]]
 	var decals: Array[Decal] = []
+	var shelter: int = -1                    # index in traffic_signals_and_stops.gd
 
 	func centre() -> Vector3:
 		return xf.origin + Vector3.UP * half.y * 0.5
@@ -216,6 +269,40 @@ class Fire:
 
 	func reach() -> float:
 		return clampf(maxf(half.x, half.z), 0.5, 2.6)
+
+
+## A felled tree. The body's origin is the break; the trunk runs up its +Y.
+class FallenTree:
+	extends RefCounted
+	var body: RigidBody3D = null
+	var hinge: PinJoint3D = null
+	var trunk: CollisionShape3D = null
+	var length: float = 8.0
+	var radius: float = 0.3
+	var fir: bool = false
+	var bark: Material = null
+	var root: Vector3 = Vector3.ZERO
+	var tip_vel: Vector3 = Vector3.ZERO      # of the crown tip, on the last tick nothing touched it
+	var hp: float = 100.0
+	var age: float = 0.0
+	var landed: bool = false
+	var since: float = 0.0                   # seconds since it landed
+	var solid: bool = false
+
+
+class Geyser:
+	extends RefCounted
+	var pos: Vector3 = Vector3.ZERO
+	var addr: String = ""
+	var root: Node3D = null
+	var mats: Array[ShaderMaterial] = []
+	var columns: Array[MeshInstance3D] = []
+	var sprays: Array[GPUParticles3D] = []
+	var puddle: Decal = null
+	var sound: AudioStreamPlayer3D = null
+	var age: float = 0.0
+	var closing: float = -1.0                # seconds since the valve was turned, -1 = open
+	var flow: float = 0.0
 
 
 var world_data: WorldData = null
@@ -292,6 +379,25 @@ var _decal_age: PackedFloat32Array = PackedFloat32Array()
 var _crack_img: Image = null
 var _crack_tex: ImageTexture = null
 
+# Falling trees, geysers and breakaway props
+var _street: StreetRegistry = null
+var _kit: Dictionary = {}                    # node name -> Mesh
+var _trees: Array[FallenTree] = []
+var _last_tree_segment: Dictionary = {}
+var _stumps: Array[StaticBody3D] = []
+var _unarmed: Array = []                     # [body, shape node, layer, extra mask, earliest time] waiting for the hull on top of them to leave
+var _geysers: Array[Geyser] = []
+var _flanges: Array[Node3D] = []
+var _loose: Array[Dictionary] = []           # {"body", "age", "armed", "freeze"}
+var _standing: Array[Node3D] = []            # standalone props a vehicle can hit, refreshed every 3 s
+var _standing_at: float = -INF
+var _bursts: Dictionary = {}                 # "leaves", "glass" -> GPUParticles3D
+var _column_shader: Shader = null
+var _shelter_shader: Shader = null
+var _spray_dot: Texture2D = null
+var _puddle_imgs: Array[Image] = []
+var _puddle_tex: Array[ImageTexture] = []
+
 # Sound
 var _voices: Array[AudioStreamPlayer3D] = []
 var _voice_i: int = 0
@@ -312,7 +418,14 @@ func setup(wd: WorldData, wx: WeatherLightingController, dest_mgr: DestructibleS
 	audio_mgr = audio_ref
 	_rng.seed = 1109
 	_find_links()
-	_build_index(instances_dict if not instances_dict.is_empty() else _load_json("res://data/sim_v4_instances.json"))
+	var inst := instances_dict if not instances_dict.is_empty() else _load_json("res://data/sim_v4_instances.json")
+	_build_index(inst)
+	if _street == null:
+		_street = StreetRegistry.new()
+		add_child(_street)
+	_street.setup(get_parent(), inst)
+	if ResourceLoader.exists(KIT_PATH):
+		ResourceLoader.load_threaded_request(KIT_PATH)
 	_build_fire_visuals()
 	_build_impact_effects()
 	_build_audio()
@@ -518,7 +631,33 @@ func _standalone_near(p: Vector3, r: float) -> Array[Target]:
 			var t := _node_target(n3)
 			if t != null and not t.smashed:
 				out.append(t)
+	if _street != null:
+		_street.refresh()
+		for i in range(_street.shelters.size()):
+			var s := _street.shelters[i]
+			if s.node == null and not s.broken and absf(s.xf.origin.x - p.x) <= r and absf(s.xf.origin.z - p.z) <= r:
+				out.append(_shelter_target(i))
 	return out
+
+
+## A shelter out of BelmontDivisionLife's batches.
+func _shelter_target(i: int) -> Target:
+	var key := "b%d" % i
+	if not _targets.has(key):
+		var spec: Array = STANDALONE["trimet_bus_shelter"]
+		var s := _street.shelters[i]
+		var t := Target.new()
+		t.key = key
+		t.kind = spec[0]
+		t.label = spec[1]
+		t.mat = spec[2]
+		t.half = spec[3]
+		t.color = spec[5]
+		t.xf = s.xf
+		t.shelter = i
+		t.draws = [[s.mm, s.slot, s.local_xf]]
+		_targets[key] = t
+	return _targets[key]
 
 
 func _node_target(n: Node3D) -> Target:
@@ -539,6 +678,8 @@ func _node_target(n: Node3D) -> Target:
 	t.flam = spec[4]
 	t.color = spec[5]
 	t.xf = n.global_transform.orthonormalized()
+	if t.kind == "shelter" and _street != null:
+		t.shelter = _street.shelter_index_of(n)
 	for body in _solid_bodies:
 		if not is_instance_valid(body):
 			continue
@@ -644,6 +785,10 @@ func apply_world_tool_hit(hit_pos: Vector3, hit_dir: Vector3, tool_id: String) -
 	if not ray.is_empty() and _is_person(ray):
 		return miss
 
+	var felled := _felled_at(ray, from, from + dir * length)
+	if felled != null:
+		return _hit_felled(felled, hit_pos if ray.is_empty() else ray["position"], dir, tool_id)
+
 	# A hook going up is after the ceiling, whatever stands on the floor
 	if dir.y > 0.25 and tool_id in DestructibleStructureManager.HOOK_TOOLS:
 		var up := _hit_building(hit_pos, dir, tool_id, 3.35)
@@ -734,7 +879,7 @@ func _hit_target(t: Target, at: Vector3, dir: Vector3, tool_id: String) -> Dicti
 	_impact(t.mat, t.color, at, dir)
 	var spawned := 0
 	if t.hp <= 0.0:
-		last_label = "SMASHED %s!" % t.label
+		last_label = str({"tree": "TIMBER!", "hydrant": "HYDRANT SHEARED!", "shelter": "SHELTER SHATTERED!"}.get(t.kind, "SMASHED %s!" % t.label))
 		spawned = _smash(t, dir, true)
 	else:
 		last_label = "DAMAGED %s (%d%%)" % [t.kind.to_upper(), roundi(t.hp)]
@@ -750,13 +895,33 @@ func _hit_target(t: Target, at: Vector3, dir: Vector3, tool_id: String) -> Dicti
 		"material": t.mat, "tool": tool_id, "damage": damage, "debris_spawned": spawned}
 
 
-func _smash(t: Target, dir: Vector3, by_hand: bool) -> int:
+## `speed` is that of the vehicle that did it, 0 for a hand tool. `by_hand` is false when fire used it up.
+func _smash(t: Target, dir: Vector3, by_hand: bool, speed: float = 0.0) -> int:
 	if t.smashed:
 		return 0
 	t.smashed = true
 	t.hp = 0.0
+	_draws_of(t)                                           # the meshes are needed after the prop is gone
 	_remove(t)
 	var at := t.xf.origin
+	if by_hand and t.interior == null:
+		street_prop_destroyed.emit(t.label.to_lower().replace(" ", "_"), at, int(COST_USD.get(t.kind, 200)))
+	var whole := 0
+	if t.kind == "tree":
+		_fell_tree(t, dir, speed)
+		whole = 2
+	elif t.kind == "hydrant":
+		_shear_hydrant(t, dir, speed)
+		whole = 2
+	elif t.kind == "shelter":
+		_break_shelter(t, dir, speed)
+		whole = 1
+	elif (speed > 0.0 and t.kind in FLIES_WHOLE) or t.kind == "pole":
+		_knock_loose(t, dir, speed)
+		whole = 1
+	if whole > 0:
+		prop_smashed.emit(at, t.kind)
+		return whole
 	var count := clampi(6 + int((t.half.x + t.half.z) * 2.0 + t.half.y * 0.7), 6, 12) if by_hand else 6
 	var tint := t.color if by_hand else Color(0.05, 0.045, 0.04)
 	var tall := minf(t.half.y, 2.6)
@@ -766,16 +931,10 @@ func _smash(t: Target, dir: Vector3, by_hand: bool) -> int:
 			mat = ["metal", "glass", "plastic"][i % 3]
 		elif mat == "foliage" and i % 3 == 0:
 			mat = "stick"
-		elif t.kind == "shelter" and i % 2 == 0:
-			mat = "metal"
 		var c := tint if mat != "glass" else Color(0.72, 0.84, 0.86)
 		var local := Vector3(_rng.randf_range(-0.8, 0.8) * t.half.x, _rng.randf_range(0.2, 0.95) * tall, _rng.randf_range(-0.8, 0.8) * t.half.z)
 		_throw(mat, c, t.xf * local, dir * _rng.randf_range(0.6, 3.2) + Vector3(_rng.randf_range(-1.3, 1.3), _rng.randf_range(0.8, 3.2), _rng.randf_range(-1.3, 1.3)))
 	_burst("dust", t.centre(), Vector3.UP, Color(0.62, 0.58, 0.52, 0.5) if by_hand else Color(0.12, 0.11, 0.10, 0.6), 18, 1.0)
-	if t.kind == "hydrant":
-		for i in range(14):
-			_steam_puff(at + Vector3.UP * (0.5 + 0.28 * i), Vector3(_rng.randf_range(-0.8, 0.8), 5.0, _rng.randf_range(-0.8, 0.8)), 1.8, 0.25, 1.1)
-		_play("hiss", at, 2.0, 0.8)
 	if by_hand:
 		_play({"metal": "clang", "vehicle": "clang", "glass": "glass", "foliage": "rustle", "stone": "thud"}.get(t.mat, "crunch"), at, 3.0, _rng.randf_range(0.72, 0.85))
 	prop_smashed.emit(at, t.kind)
@@ -789,6 +948,11 @@ func _remove(t: Target) -> void:
 		if is_instance_valid(d) and d.get_meta("owner_key", "") == t.key:
 			d.visible = false
 	t.decals.clear()
+	var sign_i := _street.sign_index(SPECS[_p_spec[t.prop_id]][1], _p_rec[t.prop_id]) if _street != null and t.prop_id >= 0 and t.kind == "sign" else -1
+	if sign_i >= 0:
+		_street.detach_sign(sign_i)
+	elif t.shelter >= 0:
+		_street.shatter_shelter_at(t.shelter)
 	for e: Array in _draws_of(t):
 		# Zero size where it stood, so the chunk keeps its bounds
 		(e[0] as MultiMesh).set_instance_transform(int(e[1]), Transform3D(Basis.from_scale(Vector3.ZERO), (e[2] as Transform3D).origin))
@@ -1371,6 +1535,9 @@ func reset_all() -> void:
 				buf[int(e[1]) + k] = was[k]
 			it.buffers[e[0]] = buf
 			rooms_changed = true
+	if _street != null:
+		_street.restore_all_broken_signs_and_shelters()
+	_clear_dynamics()
 	_targets.clear()
 	_burning.clear()
 	_shaking.clear()
@@ -1438,6 +1605,934 @@ func _update_shakes(delta: float) -> void:
 			t.node.transform = t.rest if t.shake <= 0.0 else Transform3D(lean * t.rest.basis, t.rest.origin)
 		if t.shake <= 0.0:
 			_shaking.remove_at(i)
+
+
+# ============================================================================== vehicles against the street
+
+## Call every frame for Engine 9 (and for fast traffic, with is_engine9 = false). Everything the hull is about to run over
+## gives way. Returns one {"kind", "label", "pos", "cost_usd", "speed_kept"} per thing hit; multiply the vehicle's speed by
+## "speed_kept". Nothing is hit twice, so repeated calls are safe.
+func check_vehicle_impacts(veh_pos: Vector3, veh_vel: Vector3, veh_radius: float = 1.6, is_engine9: bool = true) -> Array[Dictionary]:
+	var out: Array[Dictionary] = []
+	var flat := Vector3(veh_vel.x, 0.0, veh_vel.z)
+	var speed := flat.length()
+	if speed < 1.5 or _street == null:
+		return out
+	var dir := flat / speed
+	var half_len := 4.7 if is_engine9 else 2.3
+	# The sweep reaches 0.12 s past the bumper: a static collider has to be gone before the hull touches it
+	var a := veh_pos - dir * half_len * 0.6
+	var b := veh_pos + dir * (maxf(0.0, half_len - veh_radius) + speed * 0.12)
+	var mid := (a + b) * 0.5
+	var reach := a.distance_to(b) * 0.5 + veh_radius + 1.4
+	if _clock - _standing_at > 3.0:
+		_find_standing()
+	var near: Array[Target] = []
+	for id in _props_near(mid, reach):
+		if VEHICLE_MIN.has(SPECS[_p_spec[id]][3]):
+			near.append(_prop_target(id))
+	for n in _standing:
+		if is_instance_valid(n) and absf(n.global_position.x - mid.x) < reach and absf(n.global_position.z - mid.z) < reach:
+			near.append(_node_target(n))
+	for i in range(_street.shelters.size()):
+		var s := _street.shelters[i]
+		if s.node == null and not s.broken and s.xf.origin.distance_to(mid) < reach:
+			near.append(_shelter_target(i))
+	for t in near:
+		if t == null or t.smashed or speed < float(VEHICLE_MIN.get(t.kind, INF)) or absf(t.xf.origin.y - veh_pos.y) > 3.5:
+			continue
+		var at := Geometry3D.get_closest_point_to_segment(Vector3(t.xf.origin.x, veh_pos.y, t.xf.origin.z), a, b)
+		if _gap(t, Vector3(at.x, t.xf.origin.y, at.z)) > veh_radius:
+			continue
+		var side := Vector3(t.xf.origin.x - at.x, 0.0, t.xf.origin.z - at.z) / veh_radius
+		_impact(t.mat, t.color, t.xf.origin + Vector3.UP * minf(0.9, t.half.y * 0.6), dir)
+		_smash(t, (dir + side * 0.35).normalized(), true, speed)
+		out.append({"kind": t.kind, "label": t.label, "pos": t.xf.origin, "cost_usd": int(COST_USD.get(t.kind, 200)),
+			"speed_kept": float(SPEED_KEPT.get(t.kind, 1.0))})
+		if out.size() >= 6:                                 # the rest goes next frame
+			break
+	# Things already lying in the road get kicked along
+	for l in _loose:
+		var body: RigidBody3D = l["body"]
+		if float(l["age"]) < 0.6 or body.global_position.distance_to(mid) > reach:
+			continue
+		if Geometry3D.get_closest_point_to_segment(body.global_position, a, b).distance_to(body.global_position) < veh_radius + 0.3:
+			body.freeze = false
+			body.linear_velocity = dir * speed * 1.05 + Vector3.UP * 1.2
+			body.angular_velocity = Vector3.UP.cross(dir) * speed * 0.5
+			l["age"] = 0.0
+	return out
+
+
+func _find_standing() -> void:
+	_standing_at = _clock
+	_find_links()
+	_street.refresh()
+	_standing.clear()
+	for parent in _car_parents:
+		for n in parent.get_children():
+			var spec: Array = STANDALONE.get(n.scene_file_path.get_file().get_basename(), [])
+			if n is Node3D and not spec.is_empty() and VEHICLE_MIN.has(spec[0]):
+				_standing.append(n)
+
+
+# ============================================================================== kit
+
+func _kit_mesh(part: String) -> Mesh:
+	if _kit.is_empty():
+		var root: Node = null
+		if ResourceLoader.exists(KIT_PATH):
+			var packed := (ResourceLoader.load_threaded_get(KIT_PATH) if ResourceLoader.load_threaded_get_status(KIT_PATH) != ResourceLoader.THREAD_LOAD_INVALID_RESOURCE
+				else load(KIT_PATH)) as PackedScene
+			root = packed.instantiate() if packed != null else null
+		elif FileAccess.file_exists(KIT_PATH):                  # not imported yet
+			var doc := GLTFDocument.new()
+			var state := GLTFState.new()
+			if doc.append_from_file(ProjectSettings.globalize_path(KIT_PATH), state) == OK:
+				root = doc.generate_scene(state)
+		if root == null:
+			push_warning("WorldDestructionAndFire: missing " + KIT_PATH)
+			_kit[""] = null
+			return null
+		for mi: MeshInstance3D in root.find_children("*", "MeshInstance3D", true, false):
+			_kit[String(mi.name)] = mi.mesh
+		root.free()
+	return _kit.get(part)
+
+
+func _kit_visual(part: String, size: Vector3) -> MeshInstance3D:
+	var mi := MeshInstance3D.new()
+	mi.name = part
+	mi.mesh = _kit_mesh(part)
+	mi.scale = size
+	return mi
+
+
+func _kit_material(part: String, material_name: String) -> Material:
+	var mesh := _kit_mesh(part)
+	if mesh != null:
+		for i in range(mesh.get_surface_count()):
+			var m := mesh.surface_get_material(i)
+			if m != null and m.resource_name == material_name:
+				return m
+	return null
+
+
+## Overrides the surfaces whose kit material name starts with `prefix`.
+func _dress(mi: MeshInstance3D, prefix: String, mat: Material) -> void:
+	if mi.mesh == null or mat == null:
+		return
+	for i in range(mi.mesh.get_surface_count()):
+		var m := mi.mesh.surface_get_material(i)
+		if m != null and m.resource_name.begins_with(prefix):
+			mi.set_surface_override_material(i, mat)
+
+
+# ============================================================================== falling trees
+
+func _fell_tree(t: Target, dir: Vector3, speed: float) -> void:
+	while _trees.size() >= MAX_TREES:
+		_drop_tree(_trees[0])
+	var spec: Array = SPECS[_p_spec[t.prop_id]]
+	var rec := _p_rec[t.prop_id]
+	var fir: bool = spec[1] == "conifers"
+	var s := _scale_of(spec[8], _items[_p_spec[t.prop_id]][rec])
+	# The standing model (metres at scale 1) against the kit's: the trunk keeps its thickness where it breaks
+	var stood := 14.0 if fir else (10.5 if _in_split("maple", rec) else (10.0 if _in_split("oak", rec) else 8.8))
+	var k := s * (stood - 0.40) / (8.5 if fir else 7.2)
+	var f := FallenTree.new()
+	f.fir = fir
+	f.root = t.xf.origin
+	f.length = s * (stood - 0.40)
+	f.radius = 0.23 * s
+	var push := Vector3(dir.x, 0.0, dir.z)
+	push = push.normalized() if push.length_squared() > 1e-4 else Vector3.FORWARD
+
+	# It falls in the bark and leaves it stood in: species, wind and rain wetness all carry over
+	var leaf: Material = null
+	f.bark = _kit_material("Falling_Conifer_Whole" if fir else "Falling_Deciduous_Whole", "V15_Bark_Fir" if fir else "V15_Bark_Maple")
+	if not t.draws.is_empty():
+		var hero: Mesh = (t.draws[0][0] as MultiMesh).mesh
+		if hero != null and hero.get_surface_count() == 2 and hero.surface_get_material(1) is ShaderMaterial:
+			f.bark = hero.surface_get_material(0)
+			leaf = hero.surface_get_material(1)
+
+	var stump := StaticBody3D.new()
+	stump.name = "TreeStump_%d" % _stumps.size()
+	stump.collision_layer = 0
+	stump.collision_mask = 0
+	stump.transform = t.xf
+	var sm := _kit_visual("Tree_Stump_Jagged", Vector3.ONE * s)
+	_dress(sm, "V15_Bark", f.bark)
+	stump.add_child(sm)
+	var sc := CollisionShape3D.new()
+	var cyl := CylinderShape3D.new()
+	cyl.radius = 0.32 * s
+	cyl.height = 0.56 * s
+	sc.shape = cyl
+	sc.position.y = cyl.height * 0.5
+	stump.add_child(sc)
+	add_child(stump)
+	_stumps.append(stump)
+	_unarmed.append([stump, sc, LAYER_PROPS, 0, _clock + 3.0])   # whatever rammed the tree is still on its way over it
+	if _stumps.size() > MAX_STUMPS:
+		(_stumps.pop_front() as Node).queue_free()
+
+	var body := RigidBody3D.new()
+	body.name = "FallenTree_%d" % t.prop_id
+	body.mass = TREE_KG
+	body.collision_layer = LAYER_DEBRIS                      # tools reach it, hulls do not until it lies still
+	body.collision_mask = 1 | LAYER_WALL
+	body.continuous_cd = true
+	body.contact_monitor = true
+	body.max_contacts_reported = 4
+	body.angular_damp = 0.12
+	body.center_of_mass_mode = RigidBody3D.CENTER_OF_MASS_MODE_CUSTOM
+	body.center_of_mass = Vector3(0.0, f.length * (0.36 if fir else 0.45), 0.0)
+	var pm := PhysicsMaterial.new()
+	pm.friction = 0.95
+	pm.bounce = 0.16
+	body.physics_material_override = pm
+	body.set_meta("no_pickup", true)
+	body.set_meta("display_name", "FALLEN TREE")
+	var vis := _kit_visual("Falling_Conifer_Whole" if fir else "Falling_Deciduous_Whole", Vector3.ONE * k)
+	vis.position.y = -0.16 * k                               # splinters reach down into the stump
+	_dress(vis, "V15_Bark", f.bark)
+	_dress(vis, "V15_Needles" if fir else "V15_Leaves", leaf)
+	body.add_child(vis)
+	f.trunk = CollisionShape3D.new()
+	var cap := CapsuleShape3D.new()
+	cap.radius = f.radius
+	cap.height = f.length * 0.88
+	f.trunk.shape = cap
+	f.trunk.position.y = cap.height * 0.5
+	body.add_child(f.trunk)
+	# The crown's stiff middle. Twigs fold, so it is much thinner than it looks
+	var crown := CollisionShape3D.new()
+	var cc := CapsuleShape3D.new()
+	cc.radius = (0.75 if fir else 1.25) * s
+	cc.height = maxf(f.length * 0.48, cc.radius * 2.0)
+	crown.shape = cc
+	crown.position.y = f.length * (0.50 if fir else 0.66)
+	body.add_child(crown)
+	body.transform = Transform3D(t.xf.basis, t.xf.origin + Vector3.UP * CUT_H * s)
+	add_child(body)
+	f.body = body
+	if is_inside_tree() and not _overlaps(crown, LAYER_WALL, [body.get_rid()]).is_empty():
+		body.collision_mask = 1                              # it grew into a house: falling must not fling it out
+
+	f.hinge = PinJoint3D.new()
+	f.hinge.name = "Hinge_%d" % t.prop_id
+	f.hinge.position = body.position
+	add_child(f.hinge)
+	f.hinge.node_a = f.hinge.get_path_to(stump)
+	f.hinge.node_b = f.hinge.get_path_to(body)
+	var tip := clampf(0.34 + speed * 0.035, 0.34, 0.95)
+	body.angular_velocity = Vector3.UP.cross(push) * tip
+	body.linear_velocity = body.angular_velocity.cross(Vector3.UP * body.center_of_mass.y)
+	_trees.append(f)
+
+	var hit := t.xf.origin + Vector3.UP * (CUT_H * s + 0.1)
+	_burst("chips", hit, push + Vector3.UP * 0.4, Color(0.90, 0.74, 0.50), 24, 5.0)
+	_burst("dust", hit, Vector3.UP, Color(0.62, 0.52, 0.40, 0.5), 14, 1.0)
+	_big_burst("leaves", body.transform * Transform3D(Basis.IDENTITY, Vector3.UP * f.length * 0.6), Vector3(1.6, f.length * 0.25, 1.6), 0.35, LEAF)
+	_play("timber", hit, 6.0, clampf(1.15 - 0.12 * s, 0.8, 1.1))
+
+
+func _step_trees(delta: float) -> void:
+	for f: FallenTree in _trees.duplicate():
+		f.age += delta
+		var up := f.body.global_basis.y.y
+		if f.hinge != null and (up < 0.30 or f.age > 6.0):
+			f.hinge.queue_free()                             # the last fibres let go
+			f.hinge = null
+		if not f.landed:
+			if f.body.get_contact_count() == 0 or f.tip_vel == Vector3.ZERO:
+				var arm := f.body.global_basis * (Vector3.UP * f.length - f.body.center_of_mass)
+				f.tip_vel = f.body.linear_velocity + f.body.angular_velocity.cross(arm)
+			if (up < 0.55 and f.body.get_contact_count() > 0) or f.age > 8.0:
+				_land_tree(f)
+			continue
+		f.since += delta
+		if not f.body.freeze and ((f.since > SETTLE_TIME and f.body.linear_velocity.length() < 0.4) or f.since > SETTLE_TIME * 2.0):
+			if f.hinge != null:
+				f.hinge.queue_free()
+				f.hinge = null
+			f.body.freeze = true
+
+
+func _land_tree(f: FallenTree) -> void:
+	f.landed = true
+	_unarmed.append([f.body, f.trunk, LAYER_VEHICLE | LAYER_PROPS, LAYER_VEHICLE, _clock])
+	var crown := f.body.global_transform * Transform3D(Basis.IDENTITY, Vector3.UP * f.length * 0.62)
+	_big_burst("leaves", crown, Vector3(1.8, f.length * 0.28, 1.8), 1.0, LEAF)
+	for u: float in [0.25, 0.55, 0.85]:
+		var at := f.body.global_transform * (Vector3.UP * f.length * u)
+		_burst("dust", at, Vector3.UP, Color(0.55, 0.50, 0.42, 0.5), 20, 2.2)
+		_burst("chips", at, Vector3.UP, Color(0.30, 0.21, 0.15) if f.fir else Color(0.36, 0.28, 0.20), 20, 3.6)
+	for i in range(6):
+		_throw("stick", Color(0.30, 0.21, 0.14), crown * Vector3(_rng.randf_range(-1, 1), _rng.randf_range(-0.3, 0.3) * f.length, _rng.randf_range(-1, 1)),
+			Vector3(_rng.randf_range(-2.5, 2.5), _rng.randf_range(1.5, 4.0), _rng.randf_range(-2.5, 2.5)))
+	_play("crown", crown.origin, 8.0, _rng.randf_range(0.88, 1.0))
+	var tip := f.body.global_transform * (Vector3.UP * f.length)
+	_last_tree_segment = {"base": f.root, "tip": tip, "radius": f.radius, "vel": f.tip_vel}
+	tree_impact_segment.emit(f.root, tip, f.tip_vel)
+	tree_felled.emit(f.root, _blocks_road(f))
+
+
+## {base, tip, radius, vel} of the tree that struck the ground last, or {} when none has. Already set inside tree_felled.
+func get_last_fallen_tree_segment() -> Dictionary:
+	return _last_tree_segment.duplicate()
+
+
+func _blocks_road(f: FallenTree) -> bool:
+	if world_data == null:
+		return false
+	var a := f.body.global_position
+	var b := f.body.global_transform * (Vector3.UP * f.length)
+	var p := Vector2(a.x, a.z)
+	var q := Vector2(b.x, b.z)
+	# traffic_lanes leaves out most of Chavez
+	if absf(a.z) < 1900.0 and minf(a.x, b.x) < world_data.chavez_x + 6.0 and maxf(a.x, b.x) > world_data.chavez_x - 6.0:
+		return true
+	for lane: Dictionary in world_data.traffic_lanes:
+		var pts: Array = lane.get("pts", [])
+		for i in range(pts.size() - 1):
+			var c := Vector2(float(pts[i][0]), float(pts[i][1]))
+			var d := Vector2(float(pts[i + 1][0]), float(pts[i + 1][1]))
+			var near := Geometry2D.get_closest_points_between_segments(p, q, c, d)
+			if near[0].distance_to(near[1]) < 2.0:
+				return true
+	return false
+
+
+func _overlaps(shape: CollisionShape3D, mask: int, skip: Array[RID]) -> Array[Dictionary]:
+	var q := PhysicsShapeQueryParameters3D.new()
+	q.shape = shape.shape
+	q.transform = shape.global_transform
+	q.collision_mask = mask
+	q.exclude = skip
+	return get_world_3d().direct_space_state.intersect_shape(q, 8)
+
+
+## A trunk or stump turns solid once neither the rig nor the firefighter stands in it; they would be stuck or shoved.
+func _step_unarmed() -> void:
+	for i in range(_unarmed.size() - 1, -1, -1):
+		var e: Array = _unarmed[i]
+		if not is_instance_valid(e[0]) or (e[0] as Node).is_queued_for_deletion():
+			_unarmed.remove_at(i)
+			continue
+		if _clock < float(e[4]):
+			continue
+		var body := e[0] as PhysicsBody3D
+		if _overlaps(e[1], LAYER_VEHICLE | LAYER_PLAYER, [body.get_rid()]).any(func(r: Dictionary) -> bool: return r["collider"] is CharacterBody3D):
+			continue
+		body.collision_layer = e[2]
+		body.collision_mask |= int(e[3])
+		for f in _trees:
+			if f.body == body:
+				f.solid = true
+		_unarmed.remove_at(i)
+
+
+func _felled_at(ray: Dictionary, from: Vector3, to: Vector3) -> FallenTree:
+	for f in _trees:
+		if not ray.is_empty():
+			if ray["collider"] == f.body:
+				return f
+			continue
+		var near := Geometry3D.get_closest_points_between_segments(from, to, f.body.global_position, f.body.global_transform * (Vector3.UP * f.length * 0.9))
+		if near[0].distance_to(near[1]) < f.radius + 0.2:
+			return f
+	return null
+
+
+func _hit_felled(f: FallenTree, at: Vector3, dir: Vector3, tool_id: String) -> Dictionary:
+	var damage: float = (TOOL_DAMAGE.get(tool_id, {}) as Dictionary).get("wood", MIN_DAMAGE)
+	f.hp = maxf(0.0, f.hp - damage)
+	_impact("wood", Color(0.80, 0.64, 0.42), at, dir)
+	var logs := 0
+	if f.hp <= 0.0:
+		logs = _buck(f)
+		last_label = "TREE BUCKED INTO %d LOGS!" % logs
+	else:
+		last_label = "BUCKING FALLEN TREE (%d%%)" % roundi(100.0 - f.hp)
+	return {"hit": true, "category": "prop", "kind": "fallen_tree", "label": last_label, "hp": f.hp, "smashed": logs > 0, "position": at,
+		"material": "wood", "tool": tool_id, "damage": damage, "debris_spawned": logs}
+
+
+## Cuts the trunk into logs where it lies. They are left loose for good: shove them aside or drive through them.
+func _buck(f: FallenTree) -> int:
+	var xf := f.body.global_transform
+	var count := clampi(roundi(f.length * 0.8 / LOG_LEN), 3, 6)
+	var pitch := maxf(f.length * 0.8 / count, LOG_LEN + 0.06)
+	_drop_tree(f)
+	var along := Basis(xf.basis.y, -xf.basis.x, xf.basis.z)          # the log's X runs up the trunk
+	for i in range(count):
+		var thick := f.radius / 0.20 * lerpf(1.05, 0.62, float(i) / count)
+		var vis := _kit_visual("Bucked_Log_Segment", Vector3(1.0, thick, thick))
+		_dress(vis, "V15_Bark", f.bark)
+		var at := Transform3D(along, xf * (Vector3.UP * (pitch * (i + 0.5))))
+		vis.position.y = -0.20 * thick
+		var cyl := CylinderShape3D.new()
+		cyl.radius = 0.19 * thick
+		cyl.height = LOG_LEN
+		var body := _loosen("BuckedLog", "LOG", vis, cyl, Transform3D(Basis(Vector3.BACK, PI * 0.5), Vector3.ZERO), at, LOG_KG, false)
+		body.collision_mask |= LAYER_PROPS | LAYER_VEHICLE | LAYER_PLAYER
+		body.linear_velocity = xf.basis.x * _rng.randf_range(-0.5, 0.5) + Vector3.UP * 0.5
+		_burst("chips", at.origin, Vector3.UP, Color(0.92, 0.78, 0.54), 22, 3.4)
+	_big_burst("leaves", xf * Transform3D(Basis.IDENTITY, Vector3.UP * f.length * 0.62), Vector3(1.8, f.length * 0.28, 1.8), 1.0, LEAF)
+	_play("crunch", xf.origin, 4.0, 0.75)
+	_play("rustle", xf * (Vector3.UP * f.length * 0.6), 4.0, 0.8)
+	return count
+
+
+func _drop_tree(f: FallenTree) -> void:
+	_trees.erase(f)
+	if f.hinge != null:
+		f.hinge.queue_free()
+	f.body.collision_layer = 0
+	f.body.collision_mask = 0
+	f.body.queue_free()
+
+
+# ============================================================================== breakaway props
+
+## Any loose body: `visual` and the collider share the space of `at`. The oldest makes room for the newest.
+func _loosen(nm: String, label: String, visual: Node3D, shape: Shape3D, shape_xf: Transform3D, at: Transform3D, mass: float, settle: bool = true) -> RigidBody3D:
+	while _loose.size() >= MAX_LOOSE:
+		((_loose.pop_front() as Dictionary)["body"] as Node).queue_free()
+	var b := RigidBody3D.new()
+	b.name = nm
+	b.mass = mass
+	b.collision_layer = LAYER_DEBRIS
+	b.collision_mask = 1 | LAYER_WALL | LAYER_DEBRIS
+	b.continuous_cd = true
+	b.angular_damp = 0.5
+	var pm := PhysicsMaterial.new()
+	pm.friction = 0.7
+	pm.bounce = 0.28
+	b.physics_material_override = pm
+	b.set_meta("no_pickup", true)
+	b.set_meta("display_name", label)
+	b.add_child(visual)
+	var cs := CollisionShape3D.new()
+	cs.shape = shape
+	cs.transform = shape_xf
+	b.add_child(cs)
+	b.transform = at
+	add_child(b, true)
+	_loose.append({"body": b, "age": 0.0, "armed": false, "freeze": settle})
+	return b
+
+
+## The same for a model standing on its origin: the body sits at the middle of its box.
+func _loosen_model(nm: String, label: String, visual: Node3D, box: AABB, at: Transform3D, mass: float) -> RigidBody3D:
+	var mid := box.get_center()
+	visual.position -= mid
+	var shape := BoxShape3D.new()
+	shape.size = box.size.max(Vector3.ONE * 0.06)
+	return _loosen(nm, label, visual, shape, Transform3D.IDENTITY, at * Transform3D(Basis.IDENTITY, mid), mass)
+
+
+func _fling(b: RigidBody3D, dir: Vector3, speed: float, lift: float) -> void:
+	b.linear_velocity = dir * speed + Vector3.UP * lift
+	b.angular_velocity = Vector3.UP.cross(dir) * minf(speed * 0.55, 9.0) + Vector3.UP * _rng.randf_range(-0.35, 0.35) * speed
+
+
+func _knock_loose(t: Target, dir: Vector3, speed: float) -> void:
+	var mass: float = {"sign": 24.0, "mailbox": 55.0, "bench": 70.0, "trash": 22.0, "cone": 4.0, "rack": 30.0, "bicycle": 14.0, "planter": 40.0,
+		"meter": 35.0, "pole": 320.0}.get(t.kind, 30.0)
+	var visual: Node3D = null
+	var box := AABB(Vector3(-t.half.x, 0.0, -t.half.z), Vector3(t.half.x * 2.0, t.half.y, t.half.z * 2.0))
+	if t.label == "STOP SIGN":
+		visual = _kit_visual("Breakaway_StopSign", Vector3.ONE)
+	elif is_instance_valid(t.node):
+		visual = t.node.duplicate(0) as Node3D
+		visual.visible = true
+		visual.transform = Transform3D(Basis.from_scale(t.rest.basis.get_scale()), Vector3.ZERO)
+	elif not t.draws.is_empty():
+		var mi := MeshInstance3D.new()
+		mi.mesh = (t.draws[0][0] as MultiMesh).mesh
+		mi.scale = (t.draws[0][2] as Transform3D).basis.get_scale()
+		visual = mi
+	else:
+		return
+	var body := _loosen_model("Breakaway_%s" % t.label.to_pascal_case(), t.label, visual, box, t.xf, mass)
+	if t.kind == "pole":
+		body.angular_velocity = Vector3.UP.cross(Vector3(dir.x, 0.0, dir.z).normalized()) * 0.5
+	else:
+		_fling(body, dir, speed * 1.12 + 0.8, 1.6 + speed * 0.16)
+	_play({"metal": "clang", "stone": "thud", "glass": "glass"}.get(t.mat, "crunch"), t.xf.origin + Vector3.UP, 5.0, _rng.randf_range(0.8, 1.0))
+	_burst("dust", t.xf.origin + Vector3.UP * 0.2, Vector3.UP, Color(0.62, 0.60, 0.56, 0.5), 12, 1.2)
+	if t.mat == "metal":
+		_burst("sparks", t.xf.origin + Vector3.UP * 0.15, dir, Color.WHITE, 22, 6.0)
+
+
+## Glass end blown out and the frame leaning over. The bend is in the shader because the model is a single mesh.
+const SHELTER_SHADER: String = "
+shader_type spatial;
+render_mode cull_disabled;
+uniform sampler2D albedo_tex : source_color, hint_default_white;
+uniform vec4 tint : source_color = vec4(1.0);
+uniform vec2 bend = vec2(0.0);
+varying vec3 lp;
+varying float nx;
+void vertex() {
+	lp = VERTEX;
+	nx = abs(NORMAL.x);
+	float h = VERTEX.y / 2.55;
+	VERTEX.xz += bend * h * h;
+	VERTEX.y -= dot(bend, bend) * h * h * 0.25 + 0.10 * h * sin(VERTEX.x * 2.3) * length(bend);
+}
+void fragment() {
+	if (lp.x > 1.150 && lp.x < 1.235 && abs(lp.z) < 0.57 && lp.y > 0.22 && lp.y < 1.88 && nx > 0.6) { discard; }
+	ALBEDO = texture(albedo_tex, UV).rgb * tint.rgb;
+	METALLIC = 0.55;
+	ROUGHNESS = 0.45;
+}
+"
+
+
+func _break_shelter(t: Target, dir: Vector3, speed: float) -> void:
+	var mesh: Mesh = null
+	if not t.draws.is_empty():
+		mesh = (t.draws[0][0] as MultiMesh).mesh
+	elif is_instance_valid(t.node):
+		for m: MeshInstance3D in t.node.find_children("*", "MeshInstance3D", true, false):
+			mesh = m.mesh
+	var glass := t.xf * Transform3D(Basis.IDENTITY, Vector3(1.19, 1.05, 0.0))
+	_big_burst("glass", glass, Vector3(0.05, 0.8, 0.55), 1.0, Color(0.82, 0.93, 0.95), dir * minf(speed, 8.0) * 0.5)
+	for i in range(12):
+		_throw("glass", Color(0.72, 0.84, 0.86), glass * Vector3(0.0, _rng.randf_range(-0.7, 0.8), _rng.randf_range(-0.5, 0.5)),
+			dir * _rng.randf_range(0.4, 0.9) * maxf(speed, 2.0) + Vector3(_rng.randf_range(-1.5, 1.5), _rng.randf_range(0.5, 3.0), _rng.randf_range(-1.5, 1.5)))
+	_play("glass", glass.origin, 7.0, 0.85)
+	_play("clang", t.xf.origin + Vector3.UP * 1.5, 5.0, 0.62)
+	if mesh == null:
+		return
+	var vis := MeshInstance3D.new()
+	vis.name = "BentFrame"
+	vis.mesh = mesh
+	var m := ShaderMaterial.new()
+	if _shelter_shader == null:
+		_shelter_shader = Shader.new()
+		_shelter_shader.code = SHELTER_SHADER
+	m.shader = _shelter_shader
+	var was := mesh.surface_get_material(0) as BaseMaterial3D
+	if was != null:
+		m.set_shader_parameter("albedo_tex", was.albedo_texture)
+		m.set_shader_parameter("tint", was.albedo_color)
+	var local := t.xf.basis.inverse() * dir
+	m.set_shader_parameter("bend", Vector2(local.x, local.z) * clampf(0.25 + speed * 0.05, 0.25, 0.75))
+	vis.material_override = m
+	var body := _loosen_model("Breakaway_BusShelter", "BUS SHELTER", vis, AABB(Vector3(-1.38, 0.0, -0.84), Vector3(2.76, 2.45, 1.68)), t.xf, 210.0)
+	body.linear_velocity = dir * speed * 0.55 + Vector3.UP * minf(speed * 0.12, 1.6)
+	body.angular_velocity = Vector3.UP.cross(dir) * minf(0.5 + speed * 0.14, 2.4) + Vector3.UP * _rng.randf_range(-0.6, 0.6)
+	_burst("sparks", t.xf.origin + Vector3.UP * 0.1, dir, Color.WHITE, 24, 6.0)
+
+
+func _step_loose(delta: float) -> void:
+	for l in _loose:
+		var b: RigidBody3D = l["body"]
+		if b.freeze:
+			continue
+		var age := float(l["age"]) + delta
+		l["age"] = age
+		if not l["armed"] and age > 0.5:                      # clear of the bumper that launched it
+			l["armed"] = true
+			b.collision_mask |= LAYER_VEHICLE | LAYER_PROPS
+		if l["freeze"] and age > SETTLE_TIME and (b.linear_velocity.length() < 0.5 or age > SETTLE_TIME * 2.0):
+			b.freeze = true
+
+
+# ============================================================================== hydrant geysers
+
+const COLUMN_SHADER: String = "
+shader_type spatial;
+render_mode blend_mix, cull_disabled, depth_draw_never, shadows_disabled, specular_schlick_ggx;
+uniform float flow = 1.0;
+uniform float core = 0.0;
+varying float h;
+float cell(vec2 p) { p.x = mod(p.x, 8.0); return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453); }
+float noise(vec2 p) {
+	vec2 i = floor(p), f = fract(p);
+	f = f * f * (3.0 - 2.0 * f);
+	return mix(mix(cell(i), cell(i + vec2(1.0, 0.0)), f.x), mix(cell(i + vec2(0.0, 1.0)), cell(i + vec2(1.0, 1.0)), f.x), f.y);
+}
+void vertex() {
+	h = clamp(VERTEX.y / 12.0 + 0.5, 0.0, 1.0);
+	float churn = noise(vec2(UV.x * 8.0, h * 7.0 - TIME * 6.0));
+	VERTEX.xz *= mix(1.0, 0.55 + 0.9 * churn, h);
+	VERTEX.xz += vec2(sin(TIME * 7.0 - h * 9.0), cos(TIME * 5.7 - h * 8.0)) * 0.16 * h * h;
+	VERTEX.y = h * 12.0 * flow * (0.97 + 0.03 * sin(TIME * 11.0));
+}
+void fragment() {
+	// Foam torn into long streaks, racing upwards and slowing towards the crest
+	float rise = TIME * 7.5 - h * h * 1.5;
+	float streak = noise(vec2(UV.x * 8.0, h * 10.0 - rise)) * 0.6 + noise(vec2(UV.x * 16.0, h * 26.0 - rise * 2.2)) * 0.4;
+	float foam = smoothstep(0.28, 0.72, streak + h * 0.28 + core * 0.15);
+	float facing = abs(dot(NORMAL, VIEW));
+	ALBEDO = mix(vec3(0.42, 0.72, 0.80), vec3(0.95, 0.98, 1.0), foam);
+	EMISSION = ALBEDO * 0.05;
+	ROUGHNESS = mix(0.08, 0.6, foam);
+	SPECULAR = 0.6;
+	float body = mix(0.34, 0.92, foam) * mix(0.35, 1.0, smoothstep(0.0, 0.6, facing));
+	float ragged = 1.0 - smoothstep(0.70, 1.0, h + (streak - 0.5) * 0.45);
+	ALPHA = clamp(body * ragged * mix(0.75, 1.0, core) * smoothstep(0.0, 0.15, flow), 0.0, 1.0);
+}
+"
+
+
+func _shear_hydrant(t: Target, dir: Vector3, speed: float) -> void:
+	var at := t.xf.origin
+	var flat := Vector3(dir.x, 0.0, dir.z)
+	flat = flat.normalized() if flat.length_squared() > 1e-4 else Vector3.FORWARD
+	var flange := _kit_visual("Hydrant_Flange_Broken", Vector3.ONE)
+	flange.position = at + Vector3.DOWN * 0.03
+	add_child(flange, true)
+	_flanges.append(flange)
+	var body := _loosen_model("Hydrant_Barrel", "FIRE HYDRANT", _kit_visual("Hydrant_Barrel_Flying", Vector3.ONE),
+		AABB(Vector3(-0.20, 0.0, -0.20), Vector3(0.40, 0.88, 0.40)), Transform3D(t.xf.basis, at + Vector3.UP * 0.16), BARREL_KG)
+	# The water throws it as much as the bumper does
+	_fling(body, flat, maxf(speed * 1.1, 4.0), 5.0 + speed * 0.15)
+	body.angular_velocity += Vector3(_rng.randf_range(-3, 3), _rng.randf_range(-5, 5), _rng.randf_range(-3, 3))
+	_play("clang", at + Vector3.UP * 0.4, 8.0, 0.7)
+	_play("pop", at, 6.0, 0.8)
+	_burst("sparks", at + Vector3.UP * 0.1, flat, Color.WHITE, 24, 7.0)
+	_burst("chips", at + Vector3.UP * 0.1, Vector3.UP, Color(0.66, 0.64, 0.60), 24, 5.0)
+	var addr := world_data.find_nearest_street(at.x, at.z) if world_data != null else ""
+	_open_geyser(at, addr)
+	hydrant_sheared.emit(at, addr)
+
+
+func _open_geyser(at: Vector3, addr: String) -> void:
+	if get_active_geyser_count() >= MAX_GEYSERS:
+		for g in _geysers:
+			if g.closing < 0.0:
+				_drop_geyser(g)                               # the main only has pressure for so many
+				break
+	var g := Geyser.new()
+	g.pos = at
+	g.addr = addr
+	g.root = Node3D.new()
+	g.root.name = "HydrantGeyser"
+	g.root.position = at + Vector3.UP * 0.10
+	add_child(g.root, true)
+	if _column_shader == null:
+		_column_shader = Shader.new()
+		_column_shader.code = COLUMN_SHADER
+	for core in range(2):
+		var mesh := CylinderMesh.new()
+		mesh.height = GEYSER_H
+		mesh.bottom_radius = 0.07 if core == 1 else 0.10
+		mesh.top_radius = 0.34 if core == 1 else 0.85
+		mesh.radial_segments = 20
+		mesh.rings = 16
+		mesh.cap_top = false
+		mesh.cap_bottom = false
+		var m := ShaderMaterial.new()
+		m.shader = _column_shader
+		m.render_priority = 1 + core
+		m.set_shader_parameter("core", float(core))
+		m.set_shader_parameter("flow", 0.0)
+		var mi := MeshInstance3D.new()
+		mi.name = "Column_%d" % core
+		mi.mesh = mesh
+		mi.material_override = m
+		mi.layers = RENDER_LAYER
+		mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		mi.custom_aabb = AABB(Vector3(-2, 0, -2), Vector3(4, GEYSER_H + 1.0, 4))
+		g.root.add_child(mi)
+		g.mats.append(m)
+		g.columns.append(mi)
+	# Up at 15.3 m/s (12 m high) and down again 6 - 8 m out
+	g.sprays.append(_spray("Fountain", 800, 3.1, 0.0, 15.3, 9.5, -9.8, Vector2(0.075, 0.42), Color(0.86, 0.95, 1.0, 0.62), true))
+	g.sprays.append(_spray("Crest", 70, 2.6, GEYSER_H * 0.86, 3.4, 75.0, -4.5, Vector2(1.5, 1.5), Color(0.93, 0.97, 1.0, 0.30), false))
+	g.sprays.append(_spray("Mist", 44, 5.5, GEYSER_H * 0.55, 1.5, 180.0, -0.35, Vector2(4.2, 4.2), Color(0.90, 0.95, 1.0, 0.13), false))
+	for e in g.sprays:
+		g.root.add_child(e)
+		e.emitting = true
+	_wait_for_bake()
+	if _puddle_tex.is_empty():
+		for img in _puddle_imgs:
+			_puddle_tex.append(ImageTexture.create_from_image(img))
+	g.puddle = Decal.new()
+	g.puddle.name = "Runoff"
+	g.puddle.texture_albedo = _puddle_tex[0]
+	g.puddle.texture_orm = _puddle_tex[1]
+	g.puddle.size = Vector3(1.5, 1.6, 1.5)
+	g.puddle.upper_fade = 0.02
+	g.puddle.lower_fade = 0.02
+	g.puddle.normal_fade = 0.4
+	g.root.add_child(g.puddle)
+	if sound_enabled:
+		g.sound = AudioStreamPlayer3D.new()
+		g.sound.name = "Roar"
+		g.sound.stream = _wavs["geyser"]
+		g.sound.unit_size = 11.0
+		g.sound.max_distance = 170.0
+		g.sound.volume_db = -60.0
+		g.root.add_child(g.sound)
+		if g.sound.is_inside_tree():
+			g.sound.play(_rng.randf() * 2.0)
+	_geysers.append(g)
+
+
+func _spray(nm: String, amount: int, life: float, height: float, speed: float, spread: float, gravity: float, size: Vector2, color: Color,
+		streaks: bool) -> GPUParticles3D:
+	var pm := _burst_material(gravity, spread)
+	pm.direction = Vector3.UP
+	pm.emission_sphere_radius = 0.07 if streaks else 0.5
+	pm.initial_velocity_min = speed * (0.80 if streaks else 0.3)
+	pm.initial_velocity_max = speed
+	pm.color = color
+	var ramp := GradientTexture1D.new()
+	ramp.gradient = Gradient.new()
+	ramp.gradient.offsets = PackedFloat32Array([0.0, 0.12, 0.7, 1.0])
+	ramp.gradient.colors = PackedColorArray([Color(1, 1, 1, 0.5 if streaks else 0.0), Color.WHITE, Color(1, 1, 1, 0.75), Color(1, 1, 1, 0)])
+	pm.color_ramp = ramp
+	if not streaks:
+		pm.angle_min = -180.0
+		pm.angle_max = 180.0
+	var m := StandardMaterial3D.new()
+	m.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	m.vertex_color_use_as_albedo = true
+	m.albedo_texture = _spray_dot
+	m.roughness = 0.5
+	m.cull_mode = BaseMaterial3D.CULL_DISABLED
+	if not streaks:
+		m.billboard_mode = BaseMaterial3D.BILLBOARD_PARTICLES
+		m.proximity_fade_enabled = true
+		m.proximity_fade_distance = 0.8
+	var q := QuadMesh.new()
+	q.size = size
+	q.material = m
+	var e := GPUParticles3D.new()
+	e.name = nm
+	e.amount = amount
+	e.lifetime = life
+	e.randomness = 0.3
+	e.process_material = pm
+	e.draw_pass_1 = q
+	e.position.y = height
+	if streaks:
+		e.transform_align = GPUParticles3D.TRANSFORM_ALIGN_Z_BILLBOARD_Y_TO_VELOCITY
+	e.visibility_aabb = AABB(Vector3(-12, -height - 2.0, -12), Vector3(24, GEYSER_H + 8.0, 24))
+	e.layers = RENDER_LAYER
+	e.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	return e
+
+
+func _step_geysers(delta: float) -> void:
+	for g: Geyser in _geysers.duplicate():
+		g.age += delta
+		if g.closing < 0.0:
+			g.flow = minf(1.0, g.flow + delta * 2.6)
+		else:
+			g.closing += delta
+			g.flow = 1.0 - smoothstep(0.0, 1.0, g.closing / VALVE_CLOSE_TIME)
+		var on := g.flow > 0.02
+		for i in range(g.columns.size()):
+			g.columns[i].visible = on
+			g.mats[i].set_shader_parameter("flow", g.flow)
+		for e in g.sprays:
+			e.emitting = on
+			e.amount_ratio = clampf(g.flow, 0.05, 1.0)
+		if on:                                                # less pressure, lower arc
+			var v := 15.3 * sqrt(g.flow)
+			var pm := g.sprays[0].process_material as ParticleProcessMaterial
+			if absf(pm.initial_velocity_max - v) > 0.05:
+				pm.initial_velocity_min = v * 0.8
+				pm.initial_velocity_max = v
+			g.sprays[1].position.y = GEYSER_H * 0.86 * g.flow
+			g.sprays[2].position.y = GEYSER_H * 0.55 * g.flow
+		if g.sound != null:
+			g.sound.volume_db = linear_to_db(maxf(g.flow, 0.001)) + 7.0
+			g.sound.pitch_scale = 0.82 + 0.18 * g.flow
+			if not on and g.sound.playing:
+				g.sound.stop()
+		var wide := 1.5 + 12.0 * (1.0 - exp(-minf(g.age, 90.0) / 9.0))
+		if g.closing < 0.0 or g.closing < VALVE_CLOSE_TIME:
+			g.puddle.size = Vector3(wide, 1.6, wide)
+		else:
+			g.puddle.modulate.a = clampf(1.0 - (g.closing - VALVE_CLOSE_TIME) / 45.0, 0.0, 1.0)
+			if g.puddle.modulate.a <= 0.0:
+				_drop_geyser(g)
+
+
+func _drop_geyser(g: Geyser) -> void:
+	_geysers.erase(g)
+	g.root.queue_free()
+
+
+## [E]. With the hydrant wrench in hand next to a sheared hydrant, turns the curb valve. Returns {"consumed", "msg"}; without the
+## wrench nothing is consumed and "msg" says what is missing.
+func interact(world_pos: Vector3, _aim_dir: Vector3, tool_id: String) -> Dictionary:
+	var g := _geyser_near(world_pos, VALVE_REACH)
+	if g == null:
+		return {"consumed": false, "msg": ""}
+	if tool_id != "hydrant_wrench":
+		return {"consumed": false, "msg": "GET THE HYDRANT WRENCH TO SHUT THE CURB VALVE"}
+	g.closing = 0.0
+	if is_instance_valid(audio_mgr):
+		audio_mgr.play_hydrant_wrench()
+	return {"consumed": true, "msg": "CURB VALVE CLOSING: %s" % g.addr if not g.addr.is_empty() else "CURB VALVE CLOSING"}
+
+
+func _geyser_near(p: Vector3, reach: float) -> Geyser:
+	var best: Geyser = null
+	for g in _geysers:
+		var d := Vector2(g.pos.x - p.x, g.pos.z - p.z).length()
+		if g.closing < 0.0 and d < reach and absf(g.pos.y - p.y) < 3.0:
+			reach = d
+			best = g
+	return best
+
+
+## Geysers still running with an open valve.
+func get_active_geyser_count() -> int:
+	var n := 0
+	for g in _geysers:
+		n += int(g.closing < 0.0)
+	return n
+
+
+func get_fallen_tree_count() -> int:
+	return _trees.size()
+
+
+func get_breakaway_count() -> int:
+	return _loose.size()
+
+
+func _physics_process(delta: float) -> void:
+	if not _trees.is_empty():
+		_step_trees(delta)
+	if not _unarmed.is_empty():
+		_step_unarmed()
+	if not _loose.is_empty():
+		_step_loose(delta)
+	if not _geysers.is_empty():
+		_step_geysers(delta)
+
+
+func _clear_dynamics() -> void:
+	_last_tree_segment = {}
+	while not _trees.is_empty():
+		_drop_tree(_trees[0])
+	while not _geysers.is_empty():
+		_drop_geyser(_geysers[0])
+	for l in _loose:
+		(l["body"] as Node).queue_free()
+	for n: Node3D in _stumps + _flanges:
+		n.queue_free()
+	_loose.clear()
+	_stumps.clear()
+	_flanges.clear()
+	_unarmed.clear()
+
+
+# ------------------------------------------------------------------------------ their particles and sounds
+
+func _build_big_bursts(dot: Texture2D) -> void:
+	_spray_dot = dot
+	for type: String in ["leaves", "glass"]:
+		var leafy := type == "leaves"
+		var pm := _burst_material(-2.4 if leafy else -9.8, 180.0 if leafy else 70.0)
+		pm.emission_shape = ParticleProcessMaterial.EMISSION_SHAPE_BOX
+		pm.initial_velocity_min = 0.6
+		pm.initial_velocity_max = 5.0 if leafy else 4.5
+		pm.damping_min = 1.2 if leafy else 0.0
+		pm.damping_max = 2.4 if leafy else 0.2
+		pm.angular_velocity_min = -420.0
+		pm.angular_velocity_max = 420.0
+		pm.particle_flag_rotate_y = true
+		if leafy:
+			pm.turbulence_enabled = true
+			pm.turbulence_noise_strength = 0.8
+		var m := StandardMaterial3D.new()
+		m.vertex_color_use_as_albedo = true
+		m.cull_mode = BaseMaterial3D.CULL_DISABLED
+		m.roughness = 0.85 if leafy else 0.05
+		m.metallic = 0.0 if leafy else 0.6
+		var mesh := PrismMesh.new()
+		mesh.size = Vector3(0.13, 0.11, 0.006) if leafy else Vector3(0.045, 0.04, 0.006)
+		mesh.material = m
+		var e := _emitter("Burst_" + type, pm, mesh, 4.0 if leafy else 1.5)
+		e.amount = 260
+		e.explosiveness = 0.85 if leafy else 0.98
+		e.visibility_aabb = AABB(Vector3(-16, -16, -16), Vector3(32, 32, 32))
+		_bursts[type] = e
+
+
+func _big_burst(type: String, at: Transform3D, extents: Vector3, share: float, color: Color, drift: Vector3 = Vector3.ZERO) -> void:
+	var e: GPUParticles3D = _bursts.get(type)
+	if e == null:
+		return
+	var pm := e.process_material as ParticleProcessMaterial
+	pm.emission_box_extents = extents
+	pm.color = color
+	var local := at.basis.orthonormalized().inverse() * (drift + Vector3.UP * 0.5)
+	pm.direction = local.normalized()
+	e.amount_ratio = share
+	e.global_transform = at.orthonormalized()
+	e.restart()
+
+
+func _bake_v15(rng: RandomNumberGenerator) -> void:
+	# Fibres letting go one by one, then the trunk
+	var cracks: Array = [[0.0, 0.006, 1.0, 0.9], [0.01, 0.05, 0.7, 0.3]]
+	for i in range(34):
+		var u := rng.randf()
+		cracks.append([0.05 + 1.5 * sqrt(u), rng.randf_range(0.003, 0.018), rng.randf_range(0.2, 0.55) + 0.45 * u, rng.randf_range(0.35, 0.9)])
+	cracks.append([1.58, 0.09, 1.3, 0.3])
+	_wavs["timber"] = _wav(_mix(rng, 2.2, cracks, [[96.0, 3.0, 0.20, 0.1], [131.0, 4.0, 0.16, 0.5], [70.0, 7.0, 0.8, 1.58]]))
+	var crash: Array = [[0.0, 0.05, 1.3, 0.12], [0.0, 0.35, 0.7, 0.55], [0.05, 0.6, 0.35, 0.9]]
+	for i in range(44):
+		crash.append([0.9 * pow(rng.randf(), 1.6), rng.randf_range(0.004, 0.03), rng.randf_range(0.2, 0.7), rng.randf_range(0.4, 1.0)])
+	_wavs["crown"] = _wav(_mix(rng, 2.0, crash, [[46.0, 6.0, 1.3, 0.0], [71.0, 9.0, 0.7, 0.0]]))
+
+	# Water main: a broad roar with a hiss on top, the end folded over the start
+	var n := int(2.8 * SAMPLE_RATE)
+	var fold := int(0.3 * SAMPLE_RATE)
+	var roar := PackedFloat32Array()
+	roar.resize(n + fold)
+	var a := 0.0
+	var b := 0.0
+	var c := 0.0
+	for i in range(roar.size()):
+		var white := rng.randf_range(-1.0, 1.0)
+		a += (white - a) * 0.05
+		b += (white - b) * 0.30
+		c += (absf(white) - 0.5 - c) * 0.0008
+		roar[i] = (a * 2.3 + b * 0.55 + (white - b) * 0.16) * (1.0 + c * 6.0)
+	for i in range(fold):                                    # equal power: the two ends are unrelated noise
+		var u := float(i) / float(fold) * PI * 0.5
+		roar[i] = roar[n + i] * cos(u) + roar[i] * sin(u)
+	roar.resize(n)
+	var w := _wav(roar, false)
+	w.loop_mode = AudioStreamWAV.LOOP_FORWARD
+	w.loop_end = n
+	_wavs["geyser"] = w
+
+	# Runoff: dark wet asphalt with a ragged edge; the ORM makes it a mirror
+	var fn := FastNoiseLite.new()
+	fn.seed = 12
+	fn.frequency = 0.022
+	var size := 128
+	var alb := Image.create(size, size, false, Image.FORMAT_RGBA8)
+	var orm := Image.create(size, size, false, Image.FORMAT_RGBA8)
+	for y in range(size):
+		for x in range(size):
+			var p := Vector2(x - size * 0.5 + 0.5, y - size * 0.5 + 0.5) / (size * 0.5)
+			var edge := p.length() + fn.get_noise_2d(x, y) * 0.34
+			var cover := 1.0 - smoothstep(0.66, 0.86, edge)
+			cover *= 1.0 - smoothstep(0.90, 1.0, p.length())
+			alb.set_pixel(x, y, Color(0.045, 0.055, 0.065, cover * 0.62))
+			orm.set_pixel(x, y, Color(1.0, 0.04, 0.0, cover))
+	alb.generate_mipmaps()
+	orm.generate_mipmaps()
+	_puddle_imgs = [alb, orm]
 
 
 # ============================================================================== debris
@@ -1612,6 +2707,7 @@ func _build_impact_effects() -> void:
 		add_child(d)
 		_decals.append(d)
 	_decal_age.resize(MAX_DECALS)
+	_build_big_bursts(dot)
 
 
 func _burst_material(gravity: float, spread: float) -> ParticleProcessMaterial:
@@ -2085,6 +3181,7 @@ func _bake() -> void:
 	w.loop_mode = AudioStreamWAV.LOOP_FORWARD
 	w.loop_end = n
 	_wavs["crackle"] = w
+	_bake_v15(rng)
 	_crack_img = _crack_image(rng)
 
 

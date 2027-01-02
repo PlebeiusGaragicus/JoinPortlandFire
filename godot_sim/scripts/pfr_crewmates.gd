@@ -10,7 +10,7 @@ extends Node3D
 ##           - "officer" : Capt. Sarah Lindholm (Front-Right Seat, Active 360° Perimeter Size-Up w/ Radio)
 ##       * Battalion Chief C4 = WHITE Cairns helmet (#f4f6f8):
 ##           - "chief_c4": Chief Ray Vance   (Station 9 C4 Pad, Command Post beside C4 Slide-Out Board)
-##       * AMR Paramedics (2 lightweight 1-draw articulated medics in dark navy EMS shirts + nitrile gloves):
+##       * AMR Paramedics (the same sculpted rig in navy EMS uniform with hi-vis stripes + nitrile gloves, no helmet or air pack):
 ##           - Auto-deploy on medical / medical_overdose / mvc / car_into_building calls from AMR Medic 309
 ##             to kneel beside the scene patient with CPR / BVM / trauma assessment animation!
 ##   - Dynamic 4-Seat Role Alignment via set_player_role("driver"|"officer"|"nozzle"|"hydrant"):
@@ -18,10 +18,15 @@ extends Node3D
 ##     Engine 9 crewmates fill the remaining seats and execute their fireground assignments!
 ##   - V11/V12 Budget: shadowless crew & props, 85 m cull distance, <= +6 draw calls max on active scene,
 ##     terrain-grounded via world_data, 0 wall clipping via building OBB pushout & asphalt clearance.
+##   - V15: every one of the seven is a FirefighterCharacterAAA (hero_firefighter_pfr.glb), the player's own rig: planted-foot gait,
+##     breathing, nozzle stance. This script adds what only the crew does: weight shifts, talking hands, radio, pump panel,
+##     hydrant wrench, patient care and the cab seats. See "Crew poses".
 ##   - V13 Incident Command orders: execute_command_order() overrides a crewmate at any time, before arrival
 ##     or mid-scene. An order holds until the next order, a new or cleared call, or Engine 9 driving off.
 
 signal crew_action_report(role_name: String, message: String)
+signal rit_contact_made(pos: Vector3, rescuers: int)
+signal crew_radio_callout(speaker: String, message: String)
 
 const CREW_LAYER := 16                   # Physics Layer 5 (solid on foot, 0 while seated/hidden)
 const VISUAL_LAYER := 1                  # Layer 1: visible on foot, 3P chase & inside 1P cab
@@ -58,11 +63,15 @@ const HELMET_YELLOW := Color("#f2c618")  # 3 Firefighters (Driver, Nozzle, Hydra
 const HELMET_RED := Color("#d91e18")     # Company Officer (Captain)
 const HELMET_WHITE := Color("#f4f6f8")   # Battalion Chief C4
 
-const MODEL_CANDIDATES := [
-	"res://assets_v4/hero_firefighter_v10.glb",
-	"res://assets_v4/hero_firefighter_pfr.glb",
-	"res://assets_v4/anim_pedestrian_casual.glb",
-]
+const UNIFORM_GLB := "res://assets_v4/pfr_station_uniform_kit.glb"     # Same joints as the hero rig
+## Multiplies the sculpted face, so the crew are not seven twins
+const SKIN_TINTS := {"driver": Color(0.80, 0.70, 0.64), "officer": Color(1.0, 0.98, 0.96), "nozzle": Color(0.94, 0.84, 0.76), "hydrant": Color(0.66, 0.54, 0.47),
+	"chief_c4": Color(1.0, 0.93, 0.90), "amr_lead": Color(0.98, 0.92, 0.86), "amr_partner": Color(0.76, 0.64, 0.56)}
+const NO_REACH := Vector3.INF            # This arm is left to the rig's own swing
+# Gloves at rest, in the body's own space: feet on Y = 0, facing -Z. Mirrored for the left.
+const PALM_HIP := Vector3(0.262, 1.02, -0.03)
+const PALM_STRAP := Vector3(0.135, 1.30, -0.215)
+const PALM_MIC := Vector3(0.085, 1.385, -0.225)
 
 const VALID_PLAYER_ROLES := ["driver", "officer", "nozzle", "hydrant"]
 
@@ -193,9 +202,24 @@ const STATION_OBBS := [
 const STATION_BAY := Rect2(-17.3, -13.6, 20.2, 12.5)
 const BAY_EXIT := [Vector2(-16.6, -6.25), Vector2(-18.9, -6.55)]   # Out of Bay 1 beside the parked rig
 
-enum CrewState { STATION_IDLE, SEATED, ON_SCENE_MOVE, ON_SCENE_WORK, TALKING }
+enum CrewState { STATION_IDLE, SEATED, ON_SCENE_MOVE, ON_SCENE_WORK, TALKING, RIT_RESCUE }
 
-# AMR Skeleton bone indices
+# V15F RIT (Rapid Intervention Team) & Reading Smoke constants
+const RIT_SPEED_OUTSIDE := 4.8           # Rapid exterior sprint toward MAYDAY / PASS alarm (m/s)
+const RIT_SPEED_INSIDE := 3.0            # Controlled interior advance through smoke/structure (m/s)
+const RIT_CONTACT_RADIUS := 2.6          # Contact & transfill air connection distance (m)
+const RIT_ENTRY_SWING_DIST := 6.0        # Distance from doorway/building wall to swing forcible-entry irons
+const RIT_TELEPORT_CATCHUP_DIST := 140.0 # Stage nearby if player triggered MAYDAY across town from Station 9
+const SMOKE_BACKDRAFT_RADIUS := 24.0     # Crew within this range of fire_center retreat on BACKDRAFT_INRUSH
+const SMOKE_CAUTION_RADIUS := 28.0       # Exterior Engine 9 defensive caution range on VENT_LIMITED_PUMPING
+const SMOKE_EAVES_RADIUS := 48.0         # Chief/Officer roof & eaves tracking range
+const SMOKE_RETREAT_MIN := 5.5
+const SMOKE_RETREAT_TARGET := 6.6        # Clean 5-8 m retreat out of doorway flow path
+const SMOKE_RETREAT_MAX := 7.8
+const SMOKE_RETREAT_SPEED := 3.9
+const SMOKE_DEFENSIVE_STANDOFF := 10.5
+
+# Bones of a person baked by bake_person()
 enum AMRBone { PELVIS, CHEST, HEAD, HIP_L, KNEE_L, HIP_R, KNEE_R, SHOULDER_L, ELBOW_L, SHOULDER_R, ELBOW_R, PROP }
 
 const PERSON_GLB := "res://assets_v4/anim_pedestrian_casual.glb"
@@ -215,10 +239,7 @@ const PERSON_BONES := [
 	["Prop",      10, Vector3(-0.015, -0.30, -0.055)],
 ]
 const PERSON_PARTS := {"Arm_L": 7, "Forearm_L": 8, "Arm_R": 9, "Forearm_R": 10, "Head": 2, "Hair_Short": 2, "Leg_L": 3, "Shin_L": 4, "Leg_R": 5, "Shin_R": 6, "Body": -1}
-const PERSON_THIGH := 0.42
 const PERSON_SHIN := 0.46                # Knee to sole
-const PERSON_UPPER_ARM := 0.275
-const PERSON_FOREARM := 0.290            # Elbow to palm
 
 # AMR patient care
 const COT_HALF := Vector2(0.33, 1.02)    # Stryker frame, wheels and rails included
@@ -246,10 +267,11 @@ class CrewMember:
 	var model_root: Node3D
 	var bubble_label: Label3D
 	var contact_ao: MeshInstance3D
-	var is_hero_rig: bool = false
-	var skel: Skeleton3D = null
+	var rig: FirefighterCharacterAAA
+	var wrench: MeshInstance3D            # Hydrant wrench / bag-valve mask, drawn only while in use
+	var bvm: MeshInstance3D
 
-	# Articulated joint references (supports hero_firefighter_pfr.glb & anim_pedestrian_casual.glb)
+	# Joints of the rig
 	var pelvis: Node3D
 	var spine: Node3D
 	var chest: Node3D
@@ -264,7 +286,16 @@ class CrewMember:
 	var shoulder_r: Node3D
 	var elbow_l: Node3D
 	var elbow_r: Node3D
-	var pelvis_rest_y: float = 0.94
+
+	# Pose state
+	var anim_dt: float = 0.0              # Time since the rig was last posed (far crewmates skip ticks)
+	var anim_tick: int = 0
+	var prev_pos: Vector3 = Vector3.INF
+	var still_w: float = 0.0              # 1 once standing at ease
+	var kneel_w: float = 0.0
+	var palm_w: PackedFloat32Array = [0.0, 0.0]
+	var palm: PackedVector3Array = [Vector3.ZERO, Vector3.ZERO]
+	var pole: PackedVector3Array = [Vector3.ZERO, Vector3.ZERO]
 
 	# Runtime AI & animation state
 	var state: CrewState = CrewState.STATION_IDLE
@@ -297,6 +328,16 @@ class CrewMember:
 	var action_target: Vector3 = Vector3.ZERO
 	var route: Array[Vector3] = []        # Corners still to pass before target_pos (command orders)
 
+	# V15F RIT Rescue & Reading Smoke state
+	var rit_slot: int = -1                # 0 = lead (Officer/Halligan), 1 = partner (FF/Fire Axe), -1 = not RIT
+	var rit_tool_id: String = ""          # "halligan" or "fire_axe" carried on RIT advance
+	var rit_entry_swung: bool = false     # True once forcible-entry posture triggered near doorway/building
+	var rit_entry_timer: float = 0.0      # Seconds holding forcible-entry swing/ready posture
+	var smoke_stance: String = ""         # "", "backdraft_retreat", "defensive_caution", "track_eaves", "overhaul_ready"
+	var smoke_retreat_active: bool = false
+	var smoke_retreat_target: Vector3 = Vector3.ZERO
+	var smoke_crouching: bool = false
+
 
 var world_data: WorldData
 var engine9_ref: Node3D
@@ -314,13 +355,24 @@ var sizeup_360_complete: bool = false
 var chief_at_command_post: bool = false
 var amr_on_patient: bool = false
 
+# V15F RIT Rescue & Reading Smoke live state
+var rit_active: bool = false
+var rit_target: Vector3 = Vector3.ZERO
+var rit_contact_established: bool = false
+var rit_lunar_ctx: Dictionary = {}
+var rit_rescuer_roles: Array[String] = []
+
+var _smoke_posture: String = ""
+var _smoke_fire_center: Vector3 = Vector3.ZERO
+var _smoke_last_announced_posture: String = ""
+
 var _is_setup: bool = false
 var _time: float = 0.0
 var _parked_on_scene_t: float = 0.0
 var _on_scene_deployed: bool = false
-var _model_scene: PackedScene = null
-var _model_path: String = ""
-var _model_is_hero: bool = false
+var _cam_pos: Vector3 = Vector3.INF
+var _override_mats: Dictionary = {}      # Helmet, shield & skin materials shared between rigs
+var _medic_meshes: Dictionary = {}       # joint name -> EMS uniform mesh
 var _c4_station_xz: Vector2 = STATION_IDLE_SPOTS["chief_c4"][0]
 var _hydrant_cache_pos: Vector3 = Vector3.ZERO
 var _hydrant_cache_valid: bool = false
@@ -354,7 +406,6 @@ var _contact_ao_mesh: PlaneMesh
 var _fire_engine: Node = null
 var _crew_water_t: float = 0.0
 var _stream_end: Vector3 = Vector3.INF   # where the traced stream last landed
-var _amr_shared_mat: StandardMaterial3D
 var _amr_deployed: bool = false
 var _amr_patient_pos: Vector3 = Vector3.ZERO
 var _amr_cot: Transform3D = Transform3D.IDENTITY
@@ -384,14 +435,13 @@ func setup(wd: WorldData, e9: Node3D, player_node: Node3D = null) -> void:
 	world_data = wd
 	engine9_ref = e9
 	player_ref = player_node
-	_load_base_model()
 	_build_tactical_fx_pool()
 	_spawn_all_crewmates()
 	_spawn_amr_medics()
 	set_player_role(player_role)
 	_ensure_building_index()                  # At boot, so the first dispatch or order does not hitch
 	print("[PFRCrewmatesController] Spawned %d PF&R crew (%s): 3 Yellow / 1 Red / 1 White C4 + %d AMR Medics | Player role: %s" % [
-		members.size(), _model_path.get_file() if _model_path != "" else "fallback", amr_medics.size(), player_role
+		members.size(), "fallback rig" if members[0].rig.using_fallback else FirefighterCharacterAAA.GLB_PATH.get_file(), amr_medics.size(), player_role
 	])
 
 
@@ -413,6 +463,9 @@ func set_player_role(role: String) -> void:
 		if hide_me:
 			if _orders.has(m.role):
 				_drop_order(m)
+			if m.state == CrewState.RIT_RESCUE:
+				_clear_member_rit(m)
+				rit_rescuer_roles.erase(m.role)
 			m.body.visible = false
 			m.body.collision_layer = 0
 			m.bubble_timer = 0.0
@@ -525,6 +578,11 @@ func get_tactical_status() -> Dictionary:
 		"amr_visible_count": _count_visible_amr(),
 		"last_order": _last_order,
 		"active_orders": _active_order_ids(),
+		"rit_active": rit_active,
+		"rit_contact_established": rit_contact_established,
+		"rit_target": rit_target,
+		"rit_rescuers": rit_rescuer_roles.duplicate(),
+		"smoke_posture": _smoke_posture,
 	}
 
 
@@ -537,6 +595,8 @@ func _count_visible_amr() -> int:
 
 
 func _reset_tactical_state() -> void:
+	cancel_rit_rescue()
+	_clear_smoke_reaction()
 	hydrant_supply_active = false
 	attack_water_flowing = false
 	sizeup_360_complete = false
@@ -564,20 +624,6 @@ func _reset_tactical_state() -> void:
 
 
 # --- Visual Construction ----------------------------------------------------------------------------------------
-
-func _load_base_model() -> void:
-	for path: String in MODEL_CANDIDATES:
-		if ResourceLoader.exists(path):
-			var sc := load(path) as PackedScene
-			if sc != null:
-				_model_scene = sc
-				_model_path = path
-				_model_is_hero = ("hero_firefighter" in path)
-				return
-	_model_scene = null
-	_model_path = ""
-	_model_is_hero = false
-
 
 func _build_tactical_fx_pool() -> void:
 	## Pre-allocates the 4 pooled shadowless fireground tactical VFX meshes (all hidden until deployed):
@@ -705,17 +751,11 @@ func _spawn_all_crewmates() -> void:
 
 
 func _spawn_amr_medics() -> void:
-	## Spawns 2 lightweight 1-draw articulated AMR Paramedics (navy EMS uniforms + blue nitrile gloves).
+	## Spawns 2 AMR Paramedics on the crew's rig (navy EMS uniforms + blue nitrile gloves).
 	## Kept stowed & invisible (0 draws) until an EMS / MVC / Car-Into-Building call is active on scene.
-	_amr_shared_mat = StandardMaterial3D.new()
-	_amr_shared_mat.vertex_color_use_as_albedo = true
-	_amr_shared_mat.vertex_color_is_srgb = true
-	_amr_shared_mat.roughness = 0.76
-	_amr_shared_mat.metallic = 0.04
-
 	var specs := [
-		["amr_lead",    "AMR Medic 309 (Lead)",    "Paramedic", Color("#d8a984"), Color("#2c1e16"), true],
-		["amr_partner", "AMR Medic 309 (Partner)", "EMT-P",     Color("#b47e58"), Color("#181414"), false],
+		["amr_lead",    "AMR Medic 309 (Lead)",    "Paramedic"],
+		["amr_partner", "AMR Medic 309 (Partner)", "EMT-P"],
 	]
 	for idx in range(specs.size()):
 		var sp: Array = specs[idx]
@@ -751,80 +791,22 @@ func _spawn_amr_medics() -> void:
 		body.add_child(vis_root)
 		m.vis_root = vis_root
 
-		var skel := _build_amr_articulated_skeleton(sp[3] as Color, sp[4] as Color, bool(sp[5]))
-		vis_root.add_child(skel)
-		m.skel = skel
-		m.model_root = skel
-
+		_mount_rig(m)
+		_dress_medic(m)
+		m.bvm = _build_bvm()
+		m.rig.add_child(m.bvm)
+		_configure_visual_layers(vis_root)
 		_build_crew_speech_bubble(m)
 		_add_contact_ao(m)
 		amr_medics.append(m)
 		members_by_role[m.role] = m
 
 
-func _build_amr_articulated_skeleton(skin_col: Color, hair_col: Color, has_bvm: bool) -> Skeleton3D:
-	## One skinned surface per medic (1 draw call, no shadows, 85 m cull): the pedestrian model in AMR navy with hi-vis and
-	## white shoulder stripes, black boots and blue nitrile gloves.
-	var navy := Color(0.085, 0.135, 0.275)
-	var navy_dark := Color(0.060, 0.090, 0.180)
-	var white := Color(0.90, 0.93, 0.95)
-	var lime := Color(0.78, 0.95, 0.16)
-	var nitrile := Color(0.16, 0.44, 0.86)
-	var boot := Color(0.065, 0.066, 0.072)
-	var patch := Color(0.16, 0.40, 0.80)
-	var bands: Array = [
-		# [part, colour, lift, [[axis, min, max], ...]]: a strip of the garment itself, laid over it
-		["Body", Color(0.045, 0.045, 0.052), 0.007, [[1, 0.985, 1.022]]],
-		["Body", white, 0.004, [[1, 1.196, 1.206]]], ["Body", lime, 0.005, [[1, 1.206, 1.236]]], ["Body", white, 0.004, [[1, 1.236, 1.246]]],
-		["Body", patch, 0.005, [[1, 1.295, 1.350], [0, -0.105, 0.105], [2, 0.0, 1.0]]],
-		["Body", patch, 0.005, [[1, 1.305, 1.350], [0, -0.120, -0.070], [2, -1.0, 0.0]]],
-	]
-	for side: float in [-1.0, 1.0]:
-		var xs := [0, minf(side * 0.098, side * 0.132), maxf(side * 0.098, side * 0.132)]
-		bands.append(["Body", white, 0.005, [[1, 1.246, 1.460], xs]])
-	for s: String in ["L", "R"]:
-		bands.append(["Arm_" + s, white, 0.004, [[1, -0.212, -0.200]]])
-		bands.append(["Arm_" + s, lime, 0.005, [[1, -0.200, -0.168]]])
-		bands.append(["Arm_" + s, white, 0.004, [[1, -0.168, -0.156]]])
-		bands.append(["Shin_" + s, white, 0.004, [[1, -0.255, -0.225]]])
-	var bag := CapsuleMesh.new()
-	bag.radius = 0.052
-	bag.height = 0.185
-	bag.radial_segments = 14
-	bag.rings = 5
-	var mask := CylinderMesh.new()
-	mask.top_radius = 0.016
-	mask.bottom_radius = 0.046
-	mask.height = 0.050
-	mask.radial_segments = 14
-	mask.rings = 1
-	var pouch := BoxMesh.new()
-	pouch.size = Vector3(0.065, 0.13, 0.125)
-	var extras: Array = [       # [mesh, place in bone space, colour, bone]
-		[bag, Transform3D(Basis(Vector3.RIGHT, PI * 0.5), Vector3(0.0, 0.0, -0.02)), Color(0.34, 0.68, 0.84), AMRBone.PROP],
-		[mask, Transform3D(Basis(Vector3.RIGHT, PI * 0.5), Vector3(0.0, 0.0, -0.145)), Color(0.80, 0.90, 0.94), AMRBone.PROP],
-		[pouch, Transform3D(Basis.IDENTITY, Vector3((-1.0 if has_bvm else 1.0) * 0.182, 0.045, 0.03)), Color(0.72, 0.10, 0.10) if not has_bvm else navy_dark, AMRBone.PELVIS],
-	]
-	var mesh := bake_person({
-		"Jacket": navy, "Trim": navy_dark, "Pants": navy_dark, "Hair": hair_col, "Skin": skin_col, "Eye": Color(0.07, 0.06, 0.06),
-		"Shoes": boot, "Sole": boot * 0.7, "Glove": nitrile}, bands, extras)
-	if mesh == null:
-		return _build_amr_box_skeleton(skin_col, hair_col, has_bvm)
-	var skel := make_person_skeleton(mesh, _amr_shared_mat)
-	skel.name = "AMR_Skeleton"
-	var mi := skel.get_child(0) as MeshInstance3D
-	mi.name = "AMR_Medic_Mesh"
-	mi.layers = VISUAL_LAYER
-	mi.visibility_range_end = CULL_DIST
-	mi.visibility_range_end_margin = CULL_MARGIN
-	skel.set_bone_pose_scale(AMRBone.PROP, Vector3.ONE * 0.001)
-	return skel
-
-
-# --- People baked from the pedestrian model (AMR medics here, the PPB traffic officer in Station9C4AndFleet) ------
+# --- People baked from the pedestrian model (the PPB traffic officer in Station9C4AndFleet) -----------------------
 
 ## The pedestrian in uniform as one skinned surface for make_person_skeleton(), or null when the model is missing.
-## tints: material name -> colour, plus "Glove". bands and extras: see _build_amr_articulated_skeleton().
+## tints: material name -> colour, plus "Glove". bands: [part, colour, lift, [[axis, min, max], ...]], strips of the garment itself
+## laid over it. extras: [mesh, place in bone space, colour, bone].
 static func bake_person(tints: Dictionary, bands: Array = [], extras: Array = []) -> ArrayMesh:
 	var ps := load(PERSON_GLB) as PackedScene if ResourceLoader.exists(PERSON_GLB) else null
 	if ps == null:
@@ -947,131 +929,6 @@ static func _person_band(out: Dictionary, verts: PackedVector3Array, norms: Pack
 				out["i"].append(base + j)
 
 
-## Two-bone leg: [hip, knee] rotations that put the sole on `sole`, given in the skeleton's space.
-static func solve_person_leg(pelvis: Transform3D, hip_rest: Vector3, sole: Vector3) -> Array[Quaternion]:
-	var d := pelvis.affine_inverse() * sole - hip_rest
-	var reach := clampf(d.length(), 0.12, (PERSON_THIGH + PERSON_SHIN) * 0.9995)
-	var bend := PI - acos(clampf((PERSON_THIGH * PERSON_THIGH + PERSON_SHIN * PERSON_SHIN - reach * reach) / (2.0 * PERSON_THIGH * PERSON_SHIN), -1.0, 1.0))
-	var lead := atan2(PERSON_SHIN * sin(bend), PERSON_THIGH + PERSON_SHIN * cos(bend))
-	return [Quaternion(Vector3.DOWN, d.normalized()) * Quaternion(Vector3.RIGHT, lead), Quaternion(Vector3.RIGHT, -bend)]
-
-
-## Two-bone arm: [shoulder, elbow] rotations that put the palm on `palm`. swivel lifts the elbow away from the ribs
-## (positive for the right arm, negative for the left).
-static func solve_person_arm(chest: Transform3D, shoulder_rest: Vector3, palm: Vector3, swivel: float) -> Array[Quaternion]:
-	var d := chest.affine_inverse() * palm - shoulder_rest
-	var reach := clampf(d.length(), 0.10, (PERSON_UPPER_ARM + PERSON_FOREARM) * 0.998)
-	var bend := PI - acos(clampf((PERSON_UPPER_ARM * PERSON_UPPER_ARM + PERSON_FOREARM * PERSON_FOREARM - reach * reach) / (2.0 * PERSON_UPPER_ARM * PERSON_FOREARM), -1.0, 1.0))
-	var lead := atan2(PERSON_FOREARM * sin(bend), PERSON_UPPER_ARM + PERSON_FOREARM * cos(bend))
-	return [Quaternion(Vector3.DOWN, d.normalized()) * Quaternion(Vector3.UP, swivel) * Quaternion(Vector3.RIGHT, -lead), Quaternion(Vector3.RIGHT, bend)]
-
-
-func _build_amr_box_skeleton(skin_col: Color, hair_col: Color, has_bvm: bool) -> Skeleton3D:
-	## Stand-in for projects where the pedestrian model is not imported.
-	var skel := Skeleton3D.new()
-	skel.name = "AMR_Skeleton"
-	var rest_world := _person_joints()
-	for i in range(PERSON_BONES.size()):
-		skel.add_bone(str(PERSON_BONES[i][0]))
-		if int(PERSON_BONES[i][1]) >= 0:
-			skel.set_bone_parent(i, int(PERSON_BONES[i][1]))
-		skel.set_bone_rest(i, Transform3D(Basis.IDENTITY, PERSON_BONES[i][2] as Vector3))
-	skel.reset_bone_poses()
-
-	var navy_shirt := Color("#112340")       # Authentic AMR dark navy EMS uniform shirt
-	var navy_pants := Color("#0c1526")       # Dark navy tactical EMS trousers
-	var silver_trim := Color("#dce8f6")      # Reflective EMS chest/back trim
-	var amr_patch := Color("#1e5ec8")        # AMR royal-blue Star of Life shoulder/badge accent
-	var boot_col := Color("#141518")         # Black EMS duty boots
-	var nitrile := Color("#36b5f0")          # Distinct medical cyan-blue nitrile gloves!
-	var bvm_blue := Color("#4ec7e8")         # Compact bag-valve-mask squeeze bag on lead medic hand
-	var belt_col := Color("#1a1c20")
-
-	var st := SurfaceTool.new()
-	st.begin(Mesh.PRIMITIVE_TRIANGLES)
-
-	# Pelvis / waist belt
-	_st_skinned_box(st, rest_world[AMRBone.PELVIS] + Vector3(0.0, 0.04, 0.0), Vector3(0.32, 0.16, 0.20), navy_pants, AMRBone.PELVIS)
-	_st_skinned_box(st, rest_world[AMRBone.PELVIS] + Vector3(0.0, 0.10, 0.0), Vector3(0.34, 0.05, 0.22), belt_col, AMRBone.PELVIS)
-
-	# Chest / Dark Navy EMS Shirt + Reflective Silver Trim + Shoulder Patches
-	_st_skinned_box(st, rest_world[AMRBone.CHEST] + Vector3(0.0, 0.19, 0.0), Vector3(0.38, 0.42, 0.22), navy_shirt, AMRBone.CHEST)
-	_st_skinned_box(st, rest_world[AMRBone.CHEST] + Vector3(0.0, 0.25, 0.0), Vector3(0.392, 0.045, 0.232), silver_trim, AMRBone.CHEST)
-	_st_skinned_box(st, rest_world[AMRBone.CHEST] + Vector3(-0.09, 0.32, -0.115), Vector3(0.06, 0.05, 0.014), amr_patch, AMRBone.CHEST)
-	_st_skinned_box(st, rest_world[AMRBone.CHEST] + Vector3(0.0, 0.20, 0.118), Vector3(0.22, 0.07, 0.016), amr_patch, AMRBone.CHEST)
-	# Compact red EMS belt trauma pouch on partner medic's side
-	if not has_bvm:
-		_st_skinned_box(st, rest_world[AMRBone.PELVIS] + Vector3(0.19, 0.06, 0.02), Vector3(0.08, 0.14, 0.14), Color("#c42525"), AMRBone.PELVIS)
-
-	# Neck + Head + Hair
-	_st_skinned_box(st, rest_world[AMRBone.HEAD] + Vector3(0.0, 0.02, 0.0), Vector3(0.10, 0.08, 0.10), skin_col, AMRBone.HEAD)
-	_st_skinned_box(st, rest_world[AMRBone.HEAD] + Vector3(0.0, 0.14, 0.0), Vector3(0.18, 0.21, 0.20), skin_col, AMRBone.HEAD)
-	_st_skinned_box(st, rest_world[AMRBone.HEAD] + Vector3(0.0, 0.22, 0.02), Vector3(0.195, 0.10, 0.21), hair_col, AMRBone.HEAD)
-
-	# Legs (Thighs + Shins + Black Duty Boots)
-	for pair: Array in [[AMRBone.HIP_L, AMRBone.KNEE_L], [AMRBone.HIP_R, AMRBone.KNEE_R]]:
-		var hb: int = int(pair[0])
-		var kb: int = int(pair[1])
-		_st_skinned_box(st, rest_world[hb] + Vector3(0.0, -0.22, 0.0), Vector3(0.135, 0.44, 0.145), navy_pants, hb)
-		_st_skinned_box(st, rest_world[kb] + Vector3(0.0, -0.19, 0.0), Vector3(0.115, 0.38, 0.125), navy_pants, kb)
-		_st_skinned_box(st, rest_world[kb] + Vector3(0.0, -0.40, -0.03), Vector3(0.11, 0.10, 0.23), boot_col, kb)
-
-	# Arms (Short/Mid Navy EMS Sleeves + Forearms + Bright Nitrile Gloves!)
-	for pair: Array in [[AMRBone.SHOULDER_L, AMRBone.ELBOW_L, -1.0], [AMRBone.SHOULDER_R, AMRBone.ELBOW_R, 1.0]]:
-		var sb: int = int(pair[0])
-		var eb: int = int(pair[1])
-		var sx: float = float(pair[2])
-		_st_skinned_box(st, rest_world[sb] + Vector3(0.0, -0.13, 0.0), Vector3(0.105, 0.26, 0.105), navy_shirt, sb)
-		_st_skinned_box(st, rest_world[sb] + Vector3(sx * 0.056, -0.06, 0.0), Vector3(0.012, 0.06, 0.055), amr_patch, sb)
-		_st_skinned_box(st, rest_world[eb] + Vector3(0.0, -0.11, 0.0), Vector3(0.085, 0.22, 0.085), skin_col, eb)
-		# Cyan-blue nitrile glove covering hand & wrist!
-		_st_skinned_box(st, rest_world[eb] + Vector3(0.0, -0.255, -0.01), Vector3(0.082, 0.11, 0.092), nitrile, eb)
-
-	# Optional compact Bag-Valve-Mask (BVM) squeeze bulb in Lead Medic's right gloved hand
-	if has_bvm:
-		_st_skinned_box(st, rest_world[AMRBone.ELBOW_R] + Vector3(-0.04, -0.27, -0.09), Vector3(0.10, 0.10, 0.17), bvm_blue, AMRBone.ELBOW_R)
-
-	st.generate_normals()
-	var mesh := st.commit()
-
-	var mi := MeshInstance3D.new()
-	mi.name = "AMR_Medic_Mesh"
-	mi.mesh = mesh
-	mi.material_override = _amr_shared_mat
-	mi.layers = VISUAL_LAYER
-	mi.visibility_range_end = CULL_DIST
-	mi.visibility_range_end_margin = CULL_MARGIN
-	mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-	skel.add_child(mi)
-	mi.skeleton = NodePath("..")
-	mi.skin = skel.create_skin_from_rest_transforms()
-	return skel
-
-
-func _st_skinned_box(st: SurfaceTool, center: Vector3, size: Vector3, col: Color, bone_idx: int) -> void:
-	var hx := size.x * 0.5
-	var hy := size.y * 0.5
-	var hz := size.z * 0.5
-	var c := [
-		center + Vector3(-hx, -hy, -hz), center + Vector3( hx, -hy, -hz),
-		center + Vector3( hx,  hy, -hz), center + Vector3(-hx,  hy, -hz),
-		center + Vector3(-hx, -hy,  hz), center + Vector3( hx, -hy,  hz),
-		center + Vector3( hx,  hy,  hz), center + Vector3(-hx,  hy,  hz),
-	]
-	var faces := [
-		[0, 1, 2, 3], [5, 4, 7, 6], [4, 0, 3, 7],
-		[1, 5, 6, 2], [3, 2, 6, 7], [4, 5, 1, 0],
-	]
-	var bones := PackedInt32Array([bone_idx, 0, 0, 0])
-	var weights := PackedFloat32Array([1.0, 0.0, 0.0, 0.0])
-	for f: Array in faces:
-		for k: int in [0, 1, 2, 0, 2, 3]:
-			st.set_color(col)
-			st.set_bones(bones)
-			st.set_weights(weights)
-			st.add_vertex(c[int(f[k])] as Vector3)
-
-
 func _build_crewmate_node(m: CrewMember) -> void:
 	var body := AnimatableBody3D.new()
 	body.name = "PFR_Crew_%s" % m.role
@@ -1093,20 +950,11 @@ func _build_crewmate_node(m: CrewMember) -> void:
 	body.add_child(vis_root)
 	m.vis_root = vis_root
 
-	var inst: Node3D = null
-	if _model_scene != null:
-		inst = _model_scene.instantiate() as Node3D
-	if inst == null:
-		inst = _build_procedural_firefighter(m)
-		m.is_hero_rig = true
-	else:
-		m.is_hero_rig = _model_is_hero
-	vis_root.add_child(inst)
-	m.model_root = inst
-
-	_bind_joints(m, inst)
-	_apply_pfr_uniform_and_helmet(m, inst)
-	_ground_model_min_y(inst)
+	_mount_rig(m)
+	_apply_pfr_uniform_and_helmet(m)
+	if m.role == "hydrant":
+		m.wrench = _build_hydrant_wrench()
+		m.rig.add_child(m.wrench)
 	_configure_visual_layers(vis_root)
 	_build_crew_speech_bubble(m)
 	_add_contact_ao(m)
@@ -1155,220 +1003,265 @@ func _update_contact_ao(m: CrewMember) -> void:
 		m.contact_ao.basis = Basis(Quaternion(Vector3.UP, n.normalized()))
 
 
-func _bind_joints(m: CrewMember, root: Node3D) -> void:
-	if m.is_hero_rig:
-		m.pelvis = root.find_child("Pelvis", true, false) as Node3D
-		m.spine = root.find_child("Spine", true, false) as Node3D
-		m.chest = root.find_child("Chest", true, false) as Node3D
-		m.head = root.find_child("Head", true, false) as Node3D
-		m.helmet = root.find_child("Helmet", true, false) as Node3D
-		m.scba = root.find_child("SCBA_Pack", true, false) as Node3D
-		m.hip_l = root.find_child("HipL", true, false) as Node3D
-		m.hip_r = root.find_child("HipR", true, false) as Node3D
-		m.knee_l = root.find_child("KneeL", true, false) as Node3D
-		m.knee_r = root.find_child("KneeR", true, false) as Node3D
-		m.shoulder_l = root.find_child("ShoulderL", true, false) as Node3D
-		m.shoulder_r = root.find_child("ShoulderR", true, false) as Node3D
-		m.elbow_l = root.find_child("ElbowL", true, false) as Node3D
-		m.elbow_r = root.find_child("ElbowR", true, false) as Node3D
-		if m.pelvis != null:
-			m.pelvis_rest_y = m.pelvis.position.y
-	else:
-		# anim_pedestrian_casual.glb fallback joint names
-		m.chest = root.find_child("Body", true, false) as Node3D
-		m.head = root.find_child("Head", true, false) as Node3D
-		m.hip_l = root.find_child("Leg_L", true, false) as Node3D
-		m.hip_r = root.find_child("Leg_R", true, false) as Node3D
-		m.knee_l = root.find_child("Shin_L", true, false) as Node3D
-		m.knee_r = root.find_child("Shin_R", true, false) as Node3D
-		m.shoulder_l = root.find_child("Arm_L", true, false) as Node3D
-		m.shoulder_r = root.find_child("Arm_R", true, false) as Node3D
-		m.elbow_l = root.find_child("Forearm_L", true, false) as Node3D
-		m.elbow_r = root.find_child("Forearm_R", true, false) as Node3D
+func _mount_rig(m: CrewMember) -> void:
+	var rig := FirefighterCharacterAAA.new()
+	rig.name = "HeroRig"
+	rig.foot_ground_mask = 0                  # Boots rest at the body's own ground height
+	m.vis_root.add_child(rig)
+	rig.set_carrying_victim(false)            # Loads the model now, also when the controller is not in the tree yet
+	m.rig = rig
+	m.model_root = rig
+	m.pelvis = rig.Pelvis
+	m.spine = rig.Spine
+	m.chest = rig.Chest
+	m.head = rig.Head
+	m.helmet = rig.Helmet
+	m.scba = rig.SCBA_Pack
+	m.hip_l = rig.HipL
+	m.hip_r = rig.HipR
+	m.knee_l = rig.KneeL
+	m.knee_r = rig.KneeR
+	m.shoulder_l = rig.ShoulderL
+	m.shoulder_r = rig.ShoulderR
+	m.elbow_l = rig.ElbowL
+	m.elbow_r = rig.ElbowR
 
 
-func _apply_pfr_uniform_and_helmet(m: CrewMember, root: Node3D) -> void:
-	## Applies authentic Cairns helmet color (Yellow/Red/White), tan/gold PBI turnout coat,
-	## reflective lime/silver NFPA triple trim, and front shield number ("9" or "C4").
-	var helmet_mat := StandardMaterial3D.new()
-	helmet_mat.resource_name = "CairnsHelmet_%s" % m.helmet_color_name
-	helmet_mat.albedo_color = m.helmet_color
-	helmet_mat.roughness = 0.28
-	helmet_mat.metallic = 0.06
-	helmet_mat.clearcoat_enabled = true
-	helmet_mat.clearcoat = 0.85
-	helmet_mat.clearcoat_roughness = 0.14
-
-	var turnout_mat := StandardMaterial3D.new()
-	turnout_mat.albedo_color = Color(0.71, 0.57, 0.34)
-	turnout_mat.roughness = 0.86
-
-	var chief_shield_mat := StandardMaterial3D.new()
-	chief_shield_mat.albedo_color = Color(0.95, 0.94, 0.90)
-	chief_shield_mat.roughness = 0.35
-
-	var found_helmet_surface := false
+func _apply_pfr_uniform_and_helmet(m: CrewMember) -> void:
+	## Cairns helmet in the rank colour (Yellow/Red/White) and front shield ("9" is in the sculpt, "C4" goes over it). The PBI
+	## turnouts, their lime/silver triple trim and the Scott pack come as sculpted.
 	var meshes: Array[MeshInstance3D] = []
-	_collect_meshes(root, meshes)
+	_collect_meshes(m.rig, meshes)
 	for mi in meshes:
-		if mi.mesh == null:
-			continue
 		for s in range(mi.mesh.get_surface_count()):
 			var base := mi.mesh.surface_get_material(s) as StandardMaterial3D
-			var nm := base.resource_name.to_lower() if base != null else ""
-			if "helmet" in nm and not ("shield" in nm):
-				var hm := helmet_mat.duplicate() as StandardMaterial3D
-				if base != null and base.normal_enabled and base.normal_texture != null:
-					hm.normal_enabled = true
-					hm.normal_texture = base.normal_texture
-					hm.normal_scale = base.normal_scale
-				mi.set_surface_override_material(s, hm)
-				found_helmet_surface = true
-			elif "shield" in nm and m.shield_number == "C4":
-				mi.set_surface_override_material(s, chief_shield_mat)
-			elif not m.is_hero_rig:
-				if nm == "jacket" or nm == "pants":
-					mi.set_surface_override_material(s, turnout_mat)
-				elif nm == "shoes":
-					var boot := StandardMaterial3D.new()
-					boot.albedo_color = Color(0.06, 0.06, 0.07)
-					boot.roughness = 0.55
-					mi.set_surface_override_material(s, boot)
+			var nm := base.resource_name if base != null else ""
+			if nm == "FF_Helmet_Leather":
+				mi.set_surface_override_material(s, _helmet_material(m, base))
+			elif nm == "FF_Helmet_Shield" and m.shield_number == "C4":
+				if not _override_mats.has("chief_shield"):
+					var sm := StandardMaterial3D.new()
+					sm.albedo_color = Color(0.95, 0.94, 0.90)
+					sm.roughness = 0.35
+					_override_mats["chief_shield"] = sm
+				mi.set_surface_override_material(s, _override_mats["chief_shield"])
+			elif nm == "FF_Skin":
+				mi.set_surface_override_material(s, _skin_material(m, base))
 
-	# Hide SCBA airpack on Battalion Chief C4 for authentic Incident Commander silhouette
-	if m.role == "chief_c4" and m.scba != null:
-		m.scba.visible = false
-
-	# Fallback pedestrian GLB: remove casual beanie/backpack and attach procedural Cairns helmet + NFPA trim!
-	if not m.is_hero_rig:
-		for drop_nm: String in ["Beanie", "Backpack"]:
-			var extra := root.find_child(drop_nm, true, false)
-			if extra != null:
-				extra.visible = false
-		if m.head != null and not found_helmet_surface:
-			m.helmet = _attach_procedural_cairns_helmet(m.head, helmet_mat)
-		if m.chest != null:
-			_attach_reflective_trim(m.chest)
-
-	# Crisp front shield number ("C4" for Chief Vance, or "9" on fallback helmets without baked texture)
-	if m.helmet != null and (m.shield_number == "C4" or not m.is_hero_rig):
+	if m.role == "chief_c4":
+		m.scba.visible = false                # The Incident Commander does not wear an air pack
+	if m.shield_number == "C4":
 		var shield_lbl := Label3D.new()
-		shield_lbl.name = "HelmetShield_%s" % m.shield_number
-		shield_lbl.text = m.shield_number
+		shield_lbl.name = "HelmetShield_C4"
+		shield_lbl.text = "C4"
 		shield_lbl.font_size = 44
 		shield_lbl.pixel_size = 0.00125
-		shield_lbl.modulate = Color(0.86, 0.68, 0.14) if m.shield_number == "C4" else Color(0.96, 0.84, 0.22)
+		shield_lbl.modulate = Color(0.86, 0.68, 0.14)
 		shield_lbl.outline_modulate = Color(0.08, 0.06, 0.04)
 		shield_lbl.outline_size = 8
 		shield_lbl.double_sided = false
-		shield_lbl.position = Vector3(0.0, 0.065 if m.is_hero_rig else 0.095, -0.158 if m.is_hero_rig else -0.135)
+		shield_lbl.position = Vector3(0.0, 0.065, -0.158)
 		shield_lbl.rotation.y = PI
 		shield_lbl.visibility_range_end = 40.0
 		m.helmet.add_child(shield_lbl)
 
 
-func _attach_procedural_cairns_helmet(parent_head: Node3D, helmet_mat: StandardMaterial3D) -> Node3D:
-	var h_root := Node3D.new()
-	h_root.name = "Helmet"
-	h_root.position = Vector3(0.0, 0.14, 0.0)
-	parent_head.add_child(h_root)
-
-	var dome := MeshInstance3D.new()
-	var sph := SphereMesh.new()
-	sph.radius = 0.125
-	sph.height = 0.19
-	dome.mesh = sph
-	dome.position = Vector3(0.0, 0.05, 0.0)
-	dome.material_override = helmet_mat
-	h_root.add_child(dome)
-
-	var brim := MeshInstance3D.new()
-	var cyl := CylinderMesh.new()
-	cyl.top_radius = 0.145
-	cyl.bottom_radius = 0.165
-	cyl.height = 0.025
-	brim.mesh = cyl
-	brim.position = Vector3(0.0, -0.01, 0.03)
-	brim.scale = Vector3(0.92, 1.0, 1.24)
-	brim.material_override = helmet_mat
-	h_root.add_child(brim)
-	return h_root
+func _helmet_material(m: CrewMember, base: StandardMaterial3D) -> StandardMaterial3D:
+	if not _override_mats.has(m.helmet_color_name):
+		var hm := StandardMaterial3D.new()
+		hm.resource_name = "CairnsHelmet_%s" % m.helmet_color_name
+		hm.albedo_color = m.helmet_color
+		hm.roughness = 0.28
+		hm.metallic = 0.06
+		hm.clearcoat_enabled = true
+		hm.clearcoat = 0.85
+		hm.clearcoat_roughness = 0.14
+		hm.normal_enabled = base.normal_enabled
+		hm.normal_texture = base.normal_texture
+		hm.normal_scale = base.normal_scale
+		_override_mats[m.helmet_color_name] = hm
+	return _override_mats[m.helmet_color_name]
 
 
-func _attach_reflective_trim(parent_chest: Node3D) -> void:
-	var lime := StandardMaterial3D.new()
-	lime.albedo_color = Color(0.76, 0.92, 0.12)
-	lime.roughness = 0.35
-	lime.emission_enabled = true
-	lime.emission = Color(0.32, 0.40, 0.04)
-	lime.emission_energy_multiplier = 0.35
-	for ty: float in [0.92, 1.16]:
-		var band := MeshInstance3D.new()
-		var bm := BoxMesh.new()
-		bm.size = Vector3(0.41, 0.05, 0.25)
-		band.mesh = bm
-		band.position = Vector3(0.0, ty, 0.0)
-		band.material_override = lime
-		parent_chest.add_child(band)
+func _skin_material(m: CrewMember, base: StandardMaterial3D) -> StandardMaterial3D:
+	var key := "skin_" + m.role
+	if not _override_mats.has(key):
+		var sm := base.duplicate() as StandardMaterial3D
+		sm.albedo_color = SKIN_TINTS.get(m.role, Color.WHITE)
+		_override_mats[key] = sm
+	return _override_mats[key]
 
 
-func _build_procedural_firefighter(m: CrewMember) -> Node3D:
-	## Minimal clean fallback mannequin if all GLB files are missing.
-	var root := Node3D.new()
-	root.name = "FallbackFirefighter"
-	var coat := StandardMaterial3D.new()
-	coat.albedo_color = Color(0.71, 0.57, 0.34)
-	coat.roughness = 0.86
-	var hmat := StandardMaterial3D.new()
-	hmat.resource_name = "FF_Helmet_Leather"
-	hmat.albedo_color = m.helmet_color
-	hmat.roughness = 0.28
-
-	var pelvis := Node3D.new(); pelvis.name = "Pelvis"; pelvis.position = Vector3(0, 0.94, 0); root.add_child(pelvis)
-	var spine := Node3D.new(); spine.name = "Spine"; spine.position = Vector3(0, 0.14, 0); pelvis.add_child(spine)
-	var chest := Node3D.new(); chest.name = "Chest"; chest.position = Vector3(0, 0.18, 0); spine.add_child(chest)
-	var torso_mi := MeshInstance3D.new()
-	var t_box := BoxMesh.new(); t_box.size = Vector3(0.40, 0.52, 0.24)
-	torso_mi.mesh = t_box; torso_mi.material_override = coat; torso_mi.position = Vector3(0, 0.12, 0)
-	chest.add_child(torso_mi)
-	var head := Node3D.new(); head.name = "Head"; head.position = Vector3(0, 0.34, 0); chest.add_child(head)
-	_attach_procedural_cairns_helmet(head, hmat)
-	for side: Array in [["L", -1.0], ["R", 1.0]]:
-		var sx: float = side[1]
-		var hip := Node3D.new(); hip.name = "Hip" + side[0]; hip.position = Vector3(sx * 0.11, 0.0, 0); pelvis.add_child(hip)
-		var knee := Node3D.new(); knee.name = "Knee" + side[0]; knee.position = Vector3(0, -0.45, 0); hip.add_child(knee)
-		for seg: Array in [[hip, 0.45], [knee, 0.49]]:
-			var mi := MeshInstance3D.new()
-			var cap := CapsuleMesh.new(); cap.radius = 0.075; cap.height = float(seg[1])
-			mi.mesh = cap; mi.material_override = coat; mi.position = Vector3(0, -float(seg[1]) * 0.5, 0)
-			(seg[0] as Node3D).add_child(mi)
-		var sh := Node3D.new(); sh.name = "Shoulder" + side[0]; sh.position = Vector3(sx * 0.24, 0.20, 0); chest.add_child(sh)
-		var el := Node3D.new(); el.name = "Elbow" + side[0]; el.position = Vector3(0, -0.28, 0); sh.add_child(el)
-		for seg: Array in [[sh, 0.28], [el, 0.28]]:
-			var mi := MeshInstance3D.new()
-			var cap := CapsuleMesh.new(); cap.radius = 0.055; cap.height = float(seg[1])
-			mi.mesh = cap; mi.material_override = coat; mi.position = Vector3(0, -float(seg[1]) * 0.5, 0)
-			(seg[0] as Node3D).add_child(mi)
-	return root
+func _dress_medic(m: CrewMember) -> void:
+	## Swaps the turnouts for the navy station uniform on the same joints. Ball cap, blue gloves, no air pack.
+	if m.rig.using_fallback:
+		return
+	if _medic_meshes.is_empty():
+		_build_medic_meshes()
+	for joint: String in _medic_meshes:
+		var node := m.rig.joints[joint] as Node3D
+		if not node is MeshInstance3D:        # Under the turnout coat the waist is a bare joint
+			var part := MeshInstance3D.new()
+			part.name = "Uniform" + joint
+			node.add_child(part)
+			node = part
+		(node as MeshInstance3D).mesh = _medic_meshes[joint]
+	m.helmet.visible = false
+	m.scba.visible = false
+	var head := m.head as MeshInstance3D
+	head.add_child(_build_ems_cap())
+	head.set_surface_override_material(0, _skin_material(m, head.mesh.surface_get_material(0) as StandardMaterial3D))
 
 
-func _ground_model_min_y(root: Node3D) -> void:
-	## Guarantees min_y == 0.0 so boots rest flush on concrete/terrain.
-	var min_y := INF
-	var meshes: Array[MeshInstance3D] = []
-	_collect_meshes(root, meshes)
-	for mi in meshes:
-		if mi.mesh == null:
-			continue
-		var xf := Transform3D.IDENTITY
-		var cur: Node = mi
-		while cur != null and cur != root and cur is Node3D:
-			xf = (cur as Node3D).transform * xf
-			cur = cur.get_parent()
-		var ab := xf * mi.mesh.get_aabb()
-		min_y = minf(min_y, ab.position.y)
-	if min_y < INF and absf(min_y) > 0.005:
-		root.position.y -= min_y
+func _build_ems_cap() -> MeshInstance3D:
+	var crown := SphereMesh.new()
+	crown.radius = 1.0
+	crown.height = 1.0
+	crown.is_hemisphere = true
+	crown.radial_segments = 24
+	crown.rings = 8
+	var brim := CylinderMesh.new()
+	brim.top_radius = 1.0
+	brim.bottom_radius = 1.0
+	brim.height = 1.0
+	brim.radial_segments = 24
+	brim.rings = 1
+	var st := SurfaceTool.new()
+	st.begin(Mesh.PRIMITIVE_TRIANGLES)
+	st.append_from(crown, 0, Transform3D(Basis.from_scale(Vector3(0.090, 0.088, 0.112)), Vector3(0.0, 0.172, -0.006)))
+	st.append_from(brim, 0, Transform3D(Basis(Vector3.RIGHT, -0.16) * Basis.from_scale(Vector3(0.074, 0.006, 0.085)), Vector3(0.0, 0.170, -0.100)))
+	var navy := StandardMaterial3D.new()
+	navy.albedo_color = Color(0.035, 0.055, 0.115)
+	navy.roughness = 0.85
+	st.set_material(navy)
+	var mi := MeshInstance3D.new()
+	mi.name = "EMSCap"
+	mi.mesh = st.commit()
+	return mi
+
+
+func _build_medic_meshes() -> void:
+	var ps := load(UNIFORM_GLB) as PackedScene if ResourceLoader.exists(UNIFORM_GLB) else null
+	if ps == null:
+		push_warning("PFRCrewmatesController: %s is missing, AMR medics stay in turnouts" % UNIFORM_GLB)
+		return
+	var white := Color(0.90, 0.93, 0.95)
+	var lime := Color(0.78, 0.95, 0.16)
+	var bands := {"Chest": [[white, 0.004, [[1, 0.006, 0.016]]], [lime, 0.005, [[1, 0.016, 0.052]]], [white, 0.004, [[1, 0.052, 0.062]]]]}
+	for side: float in [-1.0, 1.0]:
+		bands["Chest"].append([white, 0.005, [[1, 0.062, 0.235], [0, minf(side * 0.098, side * 0.130), maxf(side * 0.098, side * 0.130)]]])
+	for s: String in ["L", "R"]:
+		bands["UpperArm" + s] = [[white, 0.004, [[1, -0.212, -0.200]]], [lime, 0.005, [[1, -0.200, -0.168]]], [white, 0.004, [[1, -0.168, -0.156]]]]
+		bands["Shin" + s] = [[white, 0.004, [[1, -0.215, -0.185]]]]
+	var stripe := StandardMaterial3D.new()
+	stripe.vertex_color_use_as_albedo = true
+	stripe.vertex_color_is_srgb = true
+	stripe.roughness = 0.45
+	var nitrile := StandardMaterial3D.new()
+	nitrile.albedo_color = Color(0.10, 0.33, 0.78)
+	nitrile.roughness = 0.42
+	var kit := ps.instantiate()
+	for n in kit.find_children("Uni_*", "MeshInstance3D", true, false):
+		var joint := String(n.name).trim_prefix("Uni_")
+		var src := (n as MeshInstance3D).mesh
+		var arr := src.surface_get_arrays(0)
+		var uv: PackedVector2Array = arr[Mesh.ARRAY_TEX_UV]
+		var index: PackedInt32Array = arr[Mesh.ARRAY_INDEX]
+		var keep := PackedInt32Array()
+		for t in range(0, index.size(), 3):
+			# Portland Fire patch, badge and station tab share one corner of the sheet: not on an AMR shirt
+			var at := (uv[index[t]] + uv[index[t + 1]] + uv[index[t + 2]]) / 3.0
+			if at.y > 0.876 and (at.x < 0.5 or at.x < 0.75 and at.y < 0.905):
+				continue
+			keep.append_array(index.slice(t, t + 3))
+		arr[Mesh.ARRAY_INDEX] = keep
+		var mesh := ArrayMesh.new()
+		mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arr)
+		mesh.surface_set_material(0, nitrile if joint.begins_with("Hand") else src.surface_get_material(0))
+		if bands.has(joint):
+			var out := {"v": PackedVector3Array(), "n": PackedVector3Array(), "c": PackedColorArray(), "b": PackedInt32Array(), "w": PackedFloat32Array(), "i": PackedInt32Array()}
+			for band: Array in bands[joint]:
+				_person_band(out, arr[Mesh.ARRAY_VERTEX], arr[Mesh.ARRAY_NORMAL], keep, [joint] + band, Vector3.ZERO, 0)
+			if not (out["i"] as PackedInt32Array).is_empty():
+				var surface: Array = []
+				surface.resize(Mesh.ARRAY_MAX)
+				surface[Mesh.ARRAY_VERTEX] = out["v"]
+				surface[Mesh.ARRAY_NORMAL] = out["n"]
+				surface[Mesh.ARRAY_COLOR] = out["c"]
+				surface[Mesh.ARRAY_INDEX] = out["i"]
+				mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, surface)
+				mesh.surface_set_material(1, stripe)
+		_medic_meshes[joint] = mesh
+	kit.free()
+	# The face without the helmet's chin strap
+	var head := (amr_medics[0] if not amr_medics.is_empty() else members[0]).head as MeshInstance3D
+	for s in range(head.mesh.get_surface_count()):
+		var mat := head.mesh.surface_get_material(s)
+		if mat != null and mat.resource_name == "FF_Skin":
+			var face := ArrayMesh.new()
+			face.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, head.mesh.surface_get_arrays(s))
+			face.surface_set_material(0, mat)
+			_medic_meshes["Head"] = face
+
+
+func _build_hydrant_wrench() -> MeshInstance3D:
+	## Origin on the operating nut, handle along +Z toward the firefighter.
+	var steel := StandardMaterial3D.new()
+	steel.albedo_color = Color(0.60, 0.61, 0.63)
+	steel.metallic = 0.85
+	steel.roughness = 0.38
+	var head := CylinderMesh.new()
+	head.top_radius = 0.042
+	head.bottom_radius = 0.042
+	head.height = 0.045
+	head.radial_segments = 12
+	head.rings = 1
+	var bar := CylinderMesh.new()
+	bar.top_radius = 0.013
+	bar.bottom_radius = 0.016
+	bar.height = 0.48
+	bar.radial_segments = 8
+	bar.rings = 1
+	var st := SurfaceTool.new()
+	st.begin(Mesh.PRIMITIVE_TRIANGLES)
+	st.append_from(head, 0, Transform3D.IDENTITY)
+	st.append_from(bar, 0, Transform3D(Basis(Vector3.RIGHT, PI * 0.5), Vector3(0.0, 0.0, 0.26)))
+	st.set_material(steel)
+	var mi := MeshInstance3D.new()
+	mi.name = "HydrantWrench"
+	mi.mesh = st.commit()
+	mi.visible = false
+	return mi
+
+
+func _build_bvm() -> MeshInstance3D:
+	## Bag-valve mask: origin in the squeezing glove, mask toward -Z.
+	var bag := CapsuleMesh.new()
+	bag.radius = 0.052
+	bag.height = 0.185
+	bag.radial_segments = 14
+	bag.rings = 5
+	var mask := CylinderMesh.new()
+	mask.top_radius = 0.016
+	mask.bottom_radius = 0.046
+	mask.height = 0.050
+	mask.radial_segments = 14
+	mask.rings = 1
+	var mesh := ArrayMesh.new()
+	for e: Array in [[bag, -0.02, Color(0.34, 0.68, 0.84)], [mask, -0.145, Color(0.80, 0.90, 0.94)]]:
+		var st := SurfaceTool.new()
+		st.begin(Mesh.PRIMITIVE_TRIANGLES)
+		st.append_from(e[0] as Mesh, 0, Transform3D(Basis(Vector3.RIGHT, PI * 0.5), Vector3(0.0, 0.0, e[1])))
+		var mat := StandardMaterial3D.new()
+		mat.albedo_color = e[2]
+		mat.roughness = 0.35
+		st.set_material(mat)
+		st.commit(mesh)
+	var mi := MeshInstance3D.new()
+	mi.name = "BagValveMask"
+	mi.mesh = mesh
+	mi.visible = false
+	return mi
 
 
 func _collect_meshes(n: Node, out: Array[MeshInstance3D]) -> void:
@@ -1384,7 +1277,7 @@ func _configure_visual_layers(root: Node) -> void:
 		gi.layers = VISUAL_LAYER
 		gi.visibility_range_end = CULL_DIST
 		gi.visibility_range_end_margin = CULL_MARGIN
-		# ~64 surfaces per crewmate: shadow passes alone cost ~800 draw calls at Station 9
+		# ~20 surfaces per crewmate, and every shadow cascade would draw them all again
 		gi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	for c in root.get_children():
 		_configure_visual_layers(c)
@@ -1831,6 +1724,7 @@ func step_crew(delta: float) -> void:
 
 	var cam := get_viewport().get_camera_3d() if is_inside_tree() and get_viewport() != null else null
 	var cam_pos := cam.global_position if cam != null else Vector3.INF
+	_cam_pos = cam_pos
 
 	for m in members:
 		_update_bubble_timer(m, dt)
@@ -1852,6 +1746,10 @@ func step_crew(delta: float) -> void:
 
 
 func _step_engine9_crewmate(m: CrewMember, dt: float, should_board: bool, on_scene_ready: bool, cam_pos: Vector3) -> void:
+	if rit_active and m.state == CrewState.RIT_RESCUE:
+		_step_rit_rescue(m, dt)
+		return
+
 	var ordered := _update_order(m, on_scene_ready)
 	if should_board and not ordered:
 		m.state = CrewState.SEATED
@@ -1879,6 +1777,9 @@ func _step_engine9_crewmate(m: CrewMember, dt: float, should_board: bool, on_sce
 		_set_member_pose_transform(m, m.body.position, m.cur_yaw)
 		if m.talk_timer <= 0.0:
 			m.state = m.prev_state
+		return
+
+	if _step_smoke_reaction(m, dt):
 		return
 
 	if ordered:
@@ -1995,9 +1896,14 @@ func _step_nozzle_tactics(m: CrewMember, dt: float) -> void:
 			var sweep := sin(_time * 1.35) * 0.11 if is_fire else 0.0
 			m.cur_yaw = rotate_toward(m.cur_yaw, m.work_yaw + sweep, 5.0 * dt)
 			_set_member_pose_transform(m, m.body.position, m.cur_yaw)
-			if is_fire and not attack_water_flowing and not _attack_dry:
-				attack_water_flowing = true
-				_activate_water_vfx(m)
+			if is_fire:
+				if not attack_water_flowing and not _attack_dry:
+					attack_water_flowing = true
+					_activate_water_vfx(m)
+				_attack_hose_update_t += dt
+				if _attack_hose_update_t >= HOSE_UPDATE_INTERVAL:
+					_attack_hose_update_t = 0.0
+					_update_attack_hose(m)
 
 
 func _step_officer_360_tactics(m: CrewMember, dt: float) -> void:
@@ -2065,6 +1971,10 @@ func _step_chief_c4(m: CrewMember, dt: float, on_scene_ready: bool) -> void:
 	m.vis_root.visible = true
 	m.body.collision_layer = CREW_LAYER
 
+	if rit_active and m.state == CrewState.RIT_RESCUE:
+		_step_rit_rescue(m, dt)
+		return
+
 	if m.state == CrewState.TALKING:
 		m.talk_timer -= dt
 		m.cur_speed = move_toward(m.cur_speed, 0.0, 6.0 * dt)
@@ -2072,6 +1982,9 @@ func _step_chief_c4(m: CrewMember, dt: float, on_scene_ready: bool) -> void:
 		_set_member_pose_transform(m, m.body.position, m.cur_yaw)
 		if m.talk_timer <= 0.0:
 			m.state = m.prev_state
+		return
+
+	if _step_smoke_reaction(m, dt):
 		return
 
 	if on_scene_ready and _call_needs_chief_c4(active_call):
@@ -2596,6 +2509,513 @@ func _assign_chief_command_post(m: CrewMember) -> void:
 		var arrive2 := _push_outside_buildings(Vector2(cp.x, cp.z) + Vector2(-0.74, -0.67).normalized() * 7.5, 1.1)
 		_set_member_pose_transform(m, Vector3(arrive2.x, _ground_y(arrive2.x, arrive2.y), arrive2.y), m.work_yaw)
 	m.state = CrewState.ON_SCENE_MOVE
+
+
+# --- V15F Authentic PF&R RIT (Rapid Intervention Team) Rescue & Reading Smoke Crew Behavior --------------------
+
+func deploy_rit_rescue(target_pos: Vector3, lunar_ctx: Dictionary = {}) -> void:
+	## Immediately transitions 2 available PF&R crewmates (Company Officer + Firefighter) into
+	## RIT_RESCUE mode to track the downed firefighter's PASS alarm, advance rapidly with forcible-entry
+	## irons, make contact within 2.6 m, and kneel to connect transfill SCBA air.
+	if not _is_setup or members.is_empty():
+		return
+
+	# Clean any previous RIT assignment before re-deploying
+	if rit_active:
+		for old_role: String in rit_rescuer_roles:
+			var om := get_member(old_role)
+			if om != null:
+				_clear_member_rit(om)
+		rit_rescuer_roles.clear()
+
+	rit_active = true
+	rit_target = target_pos
+	rit_contact_established = false
+	rit_lunar_ctx = lunar_ctx.duplicate(true) if lunar_ctx != null else {}
+
+	_add_clearance_zone(Rect2(_xz(target_pos), Vector2.ZERO).grow(36.0))
+
+	# Select 2 available PF&R crewmates: Company Officer first + Firefighter (always 2 non-player crew)
+	var priority_roles: Array[String] = ["officer", "nozzle", "hydrant", "driver", "chief_c4"]
+	var picked: Array[CrewMember] = []
+	for role_key: String in priority_roles:
+		var cand := get_member(role_key)
+		if cand == null or cand.is_player_role or cand.is_amr_medic:
+			continue
+		picked.append(cand)
+		if picked.size() >= 2:
+			break
+
+	if picked.is_empty():
+		rit_active = false
+		return
+
+	for idx in range(picked.size()):
+		var m := picked[idx]
+		rit_rescuer_roles.append(m.role)
+		if _orders.has(m.role):
+			_orders.erase(m.role)
+		if m.role == "nozzle":
+			_hide_attack_hose_and_water()
+		m.smoke_retreat_active = false
+		m.smoke_crouching = false
+		m.smoke_stance = ""
+
+		if m.state == CrewState.SEATED:
+			var dm := _e9_world_xf() * m.dismount_local
+			var dm2 := _push_outside_buildings(Vector2(dm.x, dm.z), 0.9)
+			_set_member_pose_transform(m, Vector3(dm2.x, _ground_y(dm2.x, dm2.y), dm2.y), m.cur_yaw)
+
+		m.body.visible = true
+		m.vis_root.visible = true
+		m.body.collision_layer = CREW_LAYER
+
+		# If rescuer is stranded far across town (e.g. > 140 m away), stage cleanly ~22 m outside target
+		if m.body.position.distance_to(target_pos) > RIT_TELEPORT_CATCHUP_DIST:
+			var e9_dir := Vector2(_e9_world_pos().x - target_pos.x, _e9_world_pos().z - target_pos.z)
+			var approach := e9_dir.normalized() if e9_dir.length_squared() > 1.0 else Vector2(-1.0, 0.0)
+			var side := Vector2(-approach.y, approach.x) * (1.2 if idx == 0 else -1.2)
+			var stage2 := _push_outside_buildings(_xz(target_pos) + approach * 22.0 + side, 1.0)
+			_set_member_pose_transform(m, Vector3(stage2.x, _ground_y(stage2.x, stage2.y), stage2.y), atan2(approach.x, approach.y))
+
+		m.state = CrewState.RIT_RESCUE
+		m.prev_state = CrewState.RIT_RESCUE
+		m.scene_task = "rit_rescue"
+		m.rit_slot = idx
+		m.rit_tool_id = "halligan" if idx == 0 else "fire_axe"
+		m.rit_entry_swung = false
+		m.rit_entry_timer = 0.0
+		m.tactical_stage = 0
+		m.tactical_timer = 0.0
+		m.stall_timer = 0.0
+		m.best_wp_dist = INF
+		m.route.clear()
+		m.waypoints.clear()
+		m.waypoint_idx = 0
+		m.talk_timer = 0.0
+		m.action_target = target_pos
+		m.target_pos = _rit_flank_spot(target_pos, m.body.position, idx)
+		_hold_tool(m, m.rit_tool_id)
+
+	var deploy_msg := "RIT DEPLOYED — TRACKING YOUR PASS ALARM! HOLD POSITION!"
+	_show_crew_bubble(picked[0], deploy_msg, 5.5)
+	crew_radio_callout.emit("CAPT. LINDHOLM (RIT)", deploy_msg)
+
+
+func update_rit_target(live_player_pos: Vector3) -> void:
+	## Keeps advancing or assisting RIT crewmates locked onto the downed firefighter's live position.
+	if not rit_active:
+		return
+	rit_target = live_player_pos
+	for role_key: String in rit_rescuer_roles:
+		var m := get_member(role_key)
+		if m == null or m.state != CrewState.RIT_RESCUE:
+			continue
+		m.action_target = live_player_pos
+		m.target_pos = _rit_flank_spot(live_player_pos, m.body.position, m.rit_slot)
+		if m.tactical_stage == 1 and m.body.position.distance_to(live_player_pos) > RIT_CONTACT_RADIUS + 1.4:
+			m.tactical_stage = 0
+			m.tactical_timer = 0.0
+
+
+func cancel_rit_rescue() -> void:
+	## Cleanly exits RIT rescue mode and returns assigned crewmates to standard fireground / idle state.
+	var was_active := rit_active or not rit_rescuer_roles.is_empty()
+	rit_active = false
+	rit_contact_established = false
+	rit_target = Vector3.ZERO
+	rit_lunar_ctx.clear()
+	if not was_active:
+		return
+	for role_key: String in rit_rescuer_roles:
+		var m := get_member(role_key)
+		if m != null:
+			_clear_member_rit(m)
+	rit_rescuer_roles.clear()
+
+
+func _clear_member_rit(m: CrewMember) -> void:
+	if m.rig != null and m.rig.attached_tool_id in ["halligan", "fire_axe"]:
+		_hold_tool(m, "")
+	m.rit_slot = -1
+	m.rit_tool_id = ""
+	m.rit_entry_swung = false
+	m.rit_entry_timer = 0.0
+	m.tactical_stage = 0
+	m.tactical_timer = 0.0
+	m.scene_task = ""
+	if m.state == CrewState.RIT_RESCUE:
+		m.state = CrewState.ON_SCENE_MOVE if (_on_scene_deployed and _has_active_call()) else CrewState.STATION_IDLE
+		m.cur_speed = 0.0
+
+
+func _rit_flank_spot(target: Vector3, from_pos: Vector3, slot: int) -> Vector3:
+	var dir2 := Vector2(from_pos.x - target.x, from_pos.z - target.z)
+	var approach := dir2.normalized() if dir2.length_squared() > 0.04 else Vector2(0.0, 1.0)
+	var perp := Vector2(-approach.y, approach.x)
+	var side_sign := -1.0 if slot == 0 else 1.0
+	var p2 := Vector2(target.x, target.z) + approach * 0.95 + perp * (side_sign * 0.72)
+	return Vector3(p2.x, target.y, p2.y)
+
+
+func _is_rit_inside_building(pos: Vector3) -> bool:
+	# Station 9 bay or living wing slabs
+	if pos.x >= -17.3 and pos.x <= 2.9 and pos.z >= -13.6 and pos.z <= -1.1:
+		return true
+	if pos.x >= -25.1 and pos.x <= 2.9 and pos.z >= -0.9 and pos.z <= 8.1:
+		return true
+	if _building_clearance(Vector2(pos.x, pos.z)) < 0.25:
+		return true
+	if bool(rit_lunar_ctx.get("interior", false)) and pos.distance_to(rit_target) <= 8.0:
+		return true
+	return false
+
+
+func _should_trigger_rit_forcible_entry(m: CrewMember, cur: Vector3, inside: bool, horiz_dist: float) -> bool:
+	if m.rit_entry_swung:
+		return false
+	var cur2 := Vector2(cur.x, cur.z)
+	var clearance := _building_clearance(cur2)
+	# Approaching an exterior building wall / doorway toward the downed firefighter
+	if clearance <= 3.8 and clearance >= -0.6 and horiz_dist > RIT_CONTACT_RADIUS:
+		return true
+	if inside and horiz_dist <= RIT_ENTRY_SWING_DIST + 2.0:
+		return true
+	var door_v: Variant = rit_lunar_ctx.get("door_pos", rit_lunar_ctx.get("entry_pos", null))
+	if door_v is Vector3 and cur.distance_to(door_v as Vector3) <= 4.5:
+		return true
+	return false
+
+
+func _step_rit_rescue(m: CrewMember, dt: float) -> void:
+	m.body.visible = true
+	m.vis_root.visible = true
+	m.body.collision_layer = CREW_LAYER
+
+	if m.rit_entry_timer > 0.0:
+		m.rit_entry_timer = maxf(0.0, m.rit_entry_timer - dt)
+
+	var cur := m.body.position
+	var to_target := rit_target - cur
+	var horiz_to := Vector2(to_target.x, to_target.z)
+	var horiz_dist := horiz_to.length()
+	var dist_3d := to_target.length()
+
+	if m.tactical_stage == 0:
+		# Check contact within 2.6 m of downed firefighter
+		if dist_3d <= RIT_CONTACT_RADIUS or (horiz_dist <= RIT_CONTACT_RADIUS and absf(to_target.y) <= 2.2):
+			m.tactical_stage = 1
+			m.tactical_timer = 0.0
+			m.cur_speed = 0.0
+			m.rit_entry_timer = 0.0
+			if horiz_dist > 0.05:
+				m.work_yaw = atan2(-horiz_to.x, -horiz_to.y)
+			_hold_tool(m, "")
+			if not rit_contact_established:
+				rit_contact_established = true
+				var rescuer_count := maxi(rit_rescuer_roles.size(), 1)
+				var contact_msg := "COMMAND FROM RIT — CONTACT MADE WITH DOWNED FIREFIGHTER! TRANSFILL AIR CONNECTED, PREPARING EXTRACTION!"
+				_show_crew_bubble(m, contact_msg, 6.0)
+				rit_contact_made.emit(rit_target, rescuer_count)
+				crew_radio_callout.emit("CAPT. LINDHOLM (RIT)", contact_msg)
+			_set_member_pose_transform(m, cur, m.cur_yaw)
+			return
+
+		var inside := _is_rit_inside_building(cur)
+		if _should_trigger_rit_forcible_entry(m, cur, inside, horiz_dist):
+			m.rit_entry_swung = true
+			m.rit_entry_timer = 1.45
+			if m.rig != null and m.rit_tool_id != "":
+				m.rig.trigger_tool_action(m.rit_tool_id)
+
+		# Advance rapidly straight toward target_pos (slight flank offset only when closing within 3.8 m)
+		var goal := _rit_flank_spot(rit_target, cur, m.rit_slot) if horiz_dist <= 3.8 else rit_target
+		var delta_xz := Vector2(goal.x - cur.x, goal.z - cur.z)
+		var step_dist := delta_xz.length()
+		if step_dist > 0.02:
+			var dir := delta_xz / step_dist
+			var want_yaw := atan2(-dir.x, -dir.y)
+			m.cur_yaw = rotate_toward(m.cur_yaw, want_yaw, 8.5 * dt)
+			var base_spd := RIT_SPEED_INSIDE if inside else RIT_SPEED_OUTSIDE
+			var turn_scale := clampf(1.3 - absf(angle_difference(m.cur_yaw, want_yaw)) * 0.65, 0.35, 1.0)
+			var desired_spd := base_spd * turn_scale
+			m.cur_speed = move_toward(m.cur_speed, desired_spd, 9.5 * dt)
+			var step_len := minf(m.cur_speed * dt, step_dist)
+			var cur2 := Vector2(cur.x, cur.z)
+			var next2 := cur2 + dir * step_len
+			var new_horiz := Vector2(rit_target.x - next2.x, rit_target.z - next2.y).length()
+			var gy := _ground_y(next2.x, next2.y)
+			var desired_y := gy
+			if absf(rit_target.y - gy) > 0.25:
+				var hi_blend := 14.0 if inside else 9.5
+				var blend := 1.0 - smoothstep(1.5, hi_blend, new_horiz)
+				desired_y = lerpf(gy, rit_target.y, blend)
+			var ny := move_toward(cur.y, desired_y, maxf(m.cur_speed * 0.95, 3.2) * dt)
+			m.phase = fposmod(m.phase + step_len * PI / 0.88, TAU * 64.0)
+			_set_member_pose_transform(m, Vector3(next2.x, ny, next2.y), m.cur_yaw)
+		else:
+			_set_member_pose_transform(m, cur, m.cur_yaw)
+	else:
+		# Kneeling/assist stance beside downed firefighter — transfill air connected
+		m.tactical_timer += dt
+		m.cur_speed = move_toward(m.cur_speed, 0.0, 10.0 * dt)
+		if horiz_dist > 0.05:
+			m.work_yaw = atan2(-horiz_to.x, -horiz_to.y)
+		m.cur_yaw = rotate_toward(m.cur_yaw, m.work_yaw, 6.0 * dt)
+		var ny := move_toward(cur.y, rit_target.y if absf(rit_target.y - _ground_y(cur.x, cur.z)) > 0.25 else _ground_y(cur.x, cur.z), 3.0 * dt)
+		_set_member_pose_transform(m, Vector3(cur.x, ny, cur.z), m.cur_yaw)
+		if dist_3d > RIT_CONTACT_RADIUS + 1.4:
+			m.tactical_stage = 0
+			m.tactical_timer = 0.0
+
+
+func update_reading_smoke_reaction(vvdc: Dictionary, fire_center: Vector3) -> void:
+	## Real-world "Reading Smoke" crew tactical reaction:
+	##   - BACKDRAFT_INRUSH / BACKDRAFT (or inrush_pull > 0.35): nearby crew retreats 5-8 m out of
+	##     the doorway flow path and crouches low in protective stance.
+	##   - VENT_LIMITED_PUMPING: exterior Engine 9 crew holds defensive caution outside the door
+	##     while Chief / Company Officer tracks the eaves.
+	##   - WATER_STEAM_SHIFT / SUPPRESSION_STEAM: crew transitions into overhaul readiness stance.
+	if not _is_setup or members.is_empty():
+		return
+	if vvdc.is_empty():
+		_clear_smoke_reaction()
+		return
+
+	var posture := _classify_smoke_posture(vvdc)
+	var prev_posture := _smoke_posture
+	var center_shifted := fire_center.distance_to(_smoke_fire_center) > 14.0
+	_smoke_posture = posture
+	_smoke_fire_center = fire_center
+
+	if posture == "":
+		_clear_smoke_reaction()
+		return
+
+	_add_clearance_zone(Rect2(_xz(fire_center), Vector2.ZERO).grow(32.0))
+
+	match posture:
+		"BACKDRAFT_RETREAT":
+			var fire2 := _xz(fire_center)
+			var entering := (prev_posture != "BACKDRAFT_RETREAT") or center_shifted
+			var speaker_m: CrewMember = null
+			for idx in range(members.size()):
+				var m := members[idx]
+				if m.is_player_role or m.state == CrewState.SEATED or m.state == CrewState.RIT_RESCUE:
+					continue
+				var cur2 := _xz(m.body.position)
+				var dist_fire := cur2.distance_to(fire2)
+				if dist_fire > SMOKE_BACKDRAFT_RADIUS:
+					continue
+				if speaker_m == null or m.role == "officer" or m.role == "chief_c4":
+					speaker_m = m
+				m.smoke_stance = "backdraft_retreat"
+				if entering or not m.smoke_retreat_active:
+					m.smoke_retreat_target = _compute_backdraft_retreat_spot(m, fire_center, idx)
+					m.smoke_retreat_active = true
+					m.smoke_crouching = false
+					m.route.clear()
+			if _smoke_last_announced_posture != "BACKDRAFT_RETREAT":
+				_smoke_last_announced_posture = "BACKDRAFT_RETREAT"
+				var msg := "BACKDRAFT INRUSH! CLEAR THE DOORWAY FLOW PATH — FALL BACK AND GET LOW!"
+				if speaker_m != null:
+					_show_crew_bubble(speaker_m, msg, 5.0)
+				crew_radio_callout.emit("CAPT. LINDHOLM", msg)
+
+		"VENT_LIMITED_CAUTION":
+			var fire2 := _xz(fire_center)
+			var speaker_m: CrewMember = null
+			for m in members:
+				if m.is_player_role or m.state == CrewState.SEATED or m.state == CrewState.RIT_RESCUE:
+					continue
+				var dist_fire := _xz(m.body.position).distance_to(fire2)
+				m.smoke_retreat_active = false
+				m.smoke_crouching = false
+				if m.role == "officer" or m.role == "chief_c4":
+					if dist_fire <= SMOKE_EAVES_RADIUS:
+						m.smoke_stance = "track_eaves"
+						if speaker_m == null or m.role == "chief_c4":
+							speaker_m = m
+				elif dist_fire <= SMOKE_CAUTION_RADIUS:
+					m.smoke_stance = "defensive_caution"
+			if _smoke_last_announced_posture != "VENT_LIMITED_CAUTION":
+				_smoke_last_announced_posture = "VENT_LIMITED_CAUTION"
+				var msg := "VENT-LIMITED PUMPING SMOKE — ENGINE 9 HOLD DEFENSIVE OUTSIDE THE DOOR! WATCHING THE EAVES!"
+				if speaker_m != null:
+					_show_crew_bubble(speaker_m, msg, 5.0)
+				crew_radio_callout.emit("CHIEF VANCE (C4)", msg)
+
+		"OVERHAUL_READY":
+			var fire2 := _xz(fire_center)
+			var speaker_m: CrewMember = null
+			for m in members:
+				if m.is_player_role or m.state == CrewState.SEATED or m.state == CrewState.RIT_RESCUE:
+					continue
+				m.smoke_retreat_active = false
+				m.smoke_crouching = false
+				if _xz(m.body.position).distance_to(fire2) <= SMOKE_EAVES_RADIUS:
+					m.smoke_stance = "overhaul_ready"
+					if speaker_m == null or m.role == "officer":
+						speaker_m = m
+			if _smoke_last_announced_posture != "OVERHAUL_READY":
+				_smoke_last_announced_posture = "OVERHAUL_READY"
+				var msg := "STEAM CONVERSION CONFIRMED — WATER ON THE FIRE! CREW TRANSITION TO OVERHAUL READINESS!"
+				if speaker_m != null:
+					_show_crew_bubble(speaker_m, msg, 5.0)
+				crew_radio_callout.emit("CAPT. LINDHOLM", msg)
+
+
+func get_smoke_reaction_state() -> Dictionary:
+	var retreating: Array[String] = []
+	var crouching: Array[String] = []
+	var stances: Dictionary = {}
+	for m in members:
+		if m.smoke_retreat_active:
+			retreating.append(m.role)
+		if m.smoke_crouching:
+			crouching.append(m.role)
+		if m.smoke_stance != "":
+			stances[m.role] = m.smoke_stance
+	return {
+		"posture": _smoke_posture,
+		"fire_center": _smoke_fire_center,
+		"retreating_roles": retreating,
+		"crouching_roles": crouching,
+		"stances": stances,
+	}
+
+
+func _clear_smoke_reaction() -> void:
+	_smoke_posture = ""
+	_smoke_fire_center = Vector3.ZERO
+	_smoke_last_announced_posture = ""
+	for m in members:
+		m.smoke_stance = ""
+		m.smoke_retreat_active = false
+		m.smoke_retreat_target = Vector3.ZERO
+		m.smoke_crouching = false
+
+
+func _classify_smoke_posture(vvdc: Dictionary) -> String:
+	var inrush_pull := maxf(
+		float(vvdc.get("inrush_pull", 0.0)),
+		maxf(float(vvdc.get("inward_suction", 0.0)), float(vvdc.get("backdraft_inrush_strength", 0.0)))
+	)
+	if inrush_pull > 0.35 or bool(vvdc.get("backdraft_inrush", false)) or bool(vvdc.get("backdraft_active", false)):
+		return "BACKDRAFT_RETREAT"
+
+	var tokens: Array[String] = []
+	for key: String in ["stage", "regime", "regime_name", "vvdc_regime", "fire_regime", "state", "backdraft_stage"]:
+		var v: Variant = vvdc.get(key, null)
+		if v is String and not (v as String).strip_edges().is_empty():
+			tokens.append((v as String).strip_edges().to_upper().replace("-", "_").replace(" ", "_"))
+
+	for tok: String in tokens:
+		if tok in ["BACKDRAFT_INRUSH", "BACKDRAFT", "BACKDRAFT_BLAST", "BACKDRAFT_DETONATED", "SMOKE_EXPLOSION", "INRUSH", "DEFLAGRATION"]:
+			return "BACKDRAFT_RETREAT"
+	for tok: String in tokens:
+		if tok in ["VENT_LIMITED_PUMPING", "VENT_LIMITED", "PUMPING", "BREATHING", "BLACK_FIRE"]:
+			return "VENT_LIMITED_CAUTION"
+	for tok: String in tokens:
+		if tok in ["WATER_STEAM_SHIFT", "SUPPRESSION_STEAM", "WATER_ON_FIRE", "STEAM_SHIFT", "KNOCKDOWN"]:
+			return "OVERHAUL_READY"
+
+	if bool(vvdc.get("backdraft_primed", false)):
+		return "VENT_LIMITED_CAUTION"
+	if float(vvdc.get("steam_fraction", 0.0)) >= 0.45 or bool(vvdc.get("steam_shift", false)):
+		return "OVERHAUL_READY"
+	return ""
+
+
+func _compute_backdraft_retreat_spot(m: CrewMember, fire_center: Vector3, slot_idx: int) -> Vector3:
+	## Computes a clean 5.5-7.8 m retreat spot moving backward & slightly off the doorway flow-path axis.
+	var cur2 := _xz(m.body.position)
+	var fire2 := _xz(fire_center)
+	var away := cur2 - fire2
+	if away.length_squared() < 0.04:
+		away = Vector2(sin(m.cur_yaw), cos(m.cur_yaw))
+	away = away.normalized()
+	var perp := Vector2(-away.y, away.x)
+	var side_sign := -1.0 if (slot_idx % 2 == 0) else 1.0
+	var base_dir := (away + perp * (side_sign * 0.24)).normalized()
+
+	var best := cur2 + base_dir * SMOKE_RETREAT_TARGET
+	var found_clear := false
+	for dist_m: float in [SMOKE_RETREAT_TARGET, 5.8, 7.4]:
+		for deg: float in [0.0, 22.0 * side_sign, -22.0 * side_sign, 42.0 * side_sign, -42.0 * side_sign]:
+			var cand := cur2 + base_dir.rotated(deg_to_rad(deg)) * dist_m
+			if not _point_in_any_building(cand, 0.95) and cand.distance_to(fire2) >= cur2.distance_to(fire2) + 4.5:
+				best = cand
+				found_clear = true
+				break
+		if found_clear:
+			break
+	if not found_clear:
+		best = _push_outside_buildings(best, 0.95)
+	return _grounded(best)
+
+
+func _step_smoke_reaction(m: CrewMember, dt: float) -> bool:
+	if _smoke_posture == "" or m.smoke_stance == "":
+		return false
+
+	var cur := m.body.position
+	var cur2 := _xz(cur)
+	var fire2 := _xz(_smoke_fire_center)
+	var to_fire := fire2 - cur2
+	var fire_yaw := atan2(-to_fire.x, -to_fire.y) if to_fire.length_squared() > 0.04 else m.cur_yaw
+
+	if m.smoke_stance == "backdraft_retreat" and m.smoke_retreat_active:
+		var goal := m.smoke_retreat_target
+		var delta_xz := Vector2(goal.x - cur.x, goal.z - cur.z)
+		var dist := delta_xz.length()
+		if dist <= 0.40:
+			m.cur_speed = move_toward(m.cur_speed, 0.0, 10.0 * dt)
+			m.cur_yaw = rotate_toward(m.cur_yaw, fire_yaw, 7.0 * dt)
+			m.smoke_crouching = true
+			m.state = CrewState.ON_SCENE_WORK
+			_set_member_pose_transform(m, Vector3(cur.x, _ground_y(cur.x, cur.z), cur.z), m.cur_yaw)
+		else:
+			var dir := delta_xz / dist
+			var want_yaw := atan2(-dir.x, -dir.y)
+			m.cur_yaw = rotate_toward(m.cur_yaw, want_yaw, 9.0 * dt)
+			var desired_spd := SMOKE_RETREAT_SPEED * clampf(dist / 1.0, 0.45, 1.0)
+			m.cur_speed = move_toward(m.cur_speed, desired_spd, 10.0 * dt)
+			var step_len := minf(m.cur_speed * dt, dist)
+			var next2 := cur2 + dir * step_len
+			if not _call_obbs.is_empty():
+				next2 = _push_outside_buildings(next2, WALK_CLEARANCE)
+			var ny := move_toward(cur.y, _ground_y(next2.x, next2.y), maxf(m.cur_speed, 1.5) * 0.6 * dt)
+			m.phase = fposmod(m.phase + step_len * PI / 0.88, TAU * 64.0)
+			m.smoke_crouching = false
+			m.state = CrewState.ON_SCENE_MOVE
+			_set_member_pose_transform(m, Vector3(next2.x, ny, next2.y), m.cur_yaw)
+		return true
+
+	if m.smoke_stance == "track_eaves":
+		m.cur_speed = move_toward(m.cur_speed, 0.0, 7.5 * dt)
+		m.cur_yaw = rotate_toward(m.cur_yaw, fire_yaw, 5.5 * dt)
+		m.state = CrewState.ON_SCENE_WORK
+		_set_member_pose_transform(m, Vector3(cur.x, _ground_y(cur.x, cur.z), cur.z), m.cur_yaw)
+		return true
+
+	if m.smoke_stance == "defensive_caution":
+		var dist_fire := cur2.distance_to(fire2)
+		if dist_fire < SMOKE_DEFENSIVE_STANDOFF - 1.0 and m.role != "driver":
+			var away := (cur2 - fire2).normalized() if dist_fire > 0.2 else Vector2(sin(m.cur_yaw), cos(m.cur_yaw))
+			var hold_pt := _push_outside_buildings(fire2 + away * SMOKE_DEFENSIVE_STANDOFF, 1.0)
+			m.target_pos = _grounded(hold_pt)
+			m.work_yaw = fire_yaw
+			_move_toward_target(m, dt, CrewState.ON_SCENE_WORK)
+		else:
+			m.cur_speed = move_toward(m.cur_speed, 0.0, 7.5 * dt)
+			m.cur_yaw = rotate_toward(m.cur_yaw, fire_yaw, 5.5 * dt)
+			m.state = CrewState.ON_SCENE_WORK
+			_set_member_pose_transform(m, Vector3(cur.x, _ground_y(cur.x, cur.z), cur.z), m.cur_yaw)
+		return true
+
+	# "overhaul_ready" lets normal movement/orders proceed while driving overhaul-ready posture in _animate_member
+	return false
 
 
 # --- V13-B1 Incident Command Orders -----------------------------------------------------------------------------
@@ -3200,7 +3620,9 @@ func _move_toward_target(m: CrewMember, dt: float, arrived_state: CrewState) -> 
 	var want_yaw := atan2(-dir.x, -dir.y)
 	m.cur_yaw = rotate_toward(m.cur_yaw, want_yaw, 6.5 * dt)
 	var desired_spd := m.move_speed * (ORDER_RUN_BOOST if ordered else 1.0) * (1.0 if on_route else clampf(dist / 1.5, 0.35, 1.0))
-	m.cur_speed = move_toward(m.cur_speed, desired_spd, 6.0 * dt)
+	# Turn into the run first: going sideways while the hips still spin drags the planted boot along
+	desired_spd *= clampf(1.25 - absf(angle_difference(m.cur_yaw, want_yaw)) * 0.9, 0.10, 1.0)
+	m.cur_speed = move_toward(m.cur_speed, desired_spd, (3.2 if desired_spd > m.cur_speed else 6.0) * dt)
 	var step := minf(m.cur_speed * dt, dist)
 	var cur2 := Vector2(cur.x, cur.z)
 	var next2 := cur2 + dir * step
@@ -3262,8 +3684,9 @@ func _update_attack_hose(m: CrewMember, force: bool = false) -> void:
 	## Updates the animated red 1.75" attack hoseline from Engine 9 crosslay to FF Reyes's nozzle hand!
 	if _attack_hose_mi == null or m == null:
 		return
-	var nozzle_tip := _nozzle_hand_world_pos(m)
-	if not force and _attack_hose_last_tip.is_finite() and nozzle_tip.distance_squared_to(_attack_hose_last_tip) < 0.09:
+	var nozzle_tip := _hose_end_world_pos(m)
+	# Braced, the line has to stay on the coupling through every sweep; on the run nobody sees 30 cm
+	if not force and _attack_hose_last_tip.is_finite() and nozzle_tip.distance_to(_attack_hose_last_tip) < (0.04 if m.tactical_stage >= 1 else 0.30):
 		return
 	_attack_hose_last_tip = nozzle_tip
 	var start_w := _e9_world_xf() * CROSSLAY_PORT_LOCAL
@@ -3272,12 +3695,17 @@ func _update_attack_hose(m: CrewMember, force: bool = false) -> void:
 	_attack_hose_mi.visible = true
 
 
-func _nozzle_hand_world_pos(m: CrewMember) -> Vector3:
-	var base := m.body.position
-	var fwd := Vector3(-sin(m.cur_yaw), 0.0, -cos(m.cur_yaw))
-	var right := Vector3(cos(m.cur_yaw), 0.0, -sin(m.cur_yaw))
-	var crouch_h := 0.94 if m.tactical_stage >= 1 else 1.06
-	return base + Vector3(0.0, crouch_h, 0.0) + fwd * 0.56 + right * 0.14
+func _nozzle_tip_world_pos(m: CrewMember) -> Vector3:
+	if m.rig.attached_tool_id != "" and m.rig.is_inside_tree():
+		return m.rig.get_tool_tip()
+	return m.body.position + Basis(Vector3.UP, m.cur_yaw) * Vector3(0.14, 0.94 if m.tactical_stage >= 1 else 1.06, -0.56)
+
+
+func _hose_end_world_pos(m: CrewMember) -> Vector3:
+	## The coupling behind the nozzle.
+	if m.rig.attached_tool_id != "" and m.rig.is_inside_tree():
+		return m.rig.get_tool_butt()
+	return _nozzle_tip_world_pos(m)
 
 
 func _sample_grounded_hose_polyline(start_w: Vector3, end_w: Vector3, lay_y: float, flake_amp: float, segs: int) -> PackedVector3Array:
@@ -3359,7 +3787,7 @@ func _activate_water_vfx(m: CrewMember) -> void:
 	_fire_aim_pos = _resolve_fire_aim_pos()
 	_stream_end = Vector3.INF
 	_crew_water_t = CREW_WATER_TICK
-	var tip := _nozzle_hand_world_pos(m)
+	var tip := _nozzle_tip_world_pos(m)
 	var delta := _fire_aim_pos - tip
 	_water_arc_base_yaw = atan2(-delta.x, -delta.z)
 	_fit_water_arc(tip, _fire_aim_pos)
@@ -3462,7 +3890,8 @@ func _update_water_vfx(dt: float) -> void:
 	var nozzle := get_member("nozzle")
 	if nozzle == null or nozzle.is_player_role or not _water_arc_mi.visible:
 		return
-	var tip := _nozzle_hand_world_pos(nozzle)
+	var tip := _nozzle_tip_world_pos(nozzle)
+	_water_arc_base_yaw = atan2(tip.x - _fire_aim_pos.x, tip.z - _fire_aim_pos.z)
 	var sweep := sin(_time * 1.35) * 0.11
 	var pitch_bob := sin(_time * 2.1) * 0.04
 	_spray_fire(tip, _water_arc_base_yaw + sweep, dt)
@@ -3507,275 +3936,376 @@ func _hide_attack_hose_and_water() -> void:
 		_water_mist_mm.visible = false
 
 
-# --- Procedural Animation (Idle Breathing, Stride, Seated Cab, Fireground & AMR Gestures) -----------------------
+# --- Crew poses -------------------------------------------------------------------------------------------------
+# FirefighterCharacterAAA walks, breathes, turns the head and holds the nozzle. Everything below is laid over its pose of
+# the same tick. Positions are in the rig's own space: metres, feet on Y = 0, facing -Z.
 
-func _pose_torso(m: CrewMember, rot: Vector3) -> void:
-	## The hero coat is one rigid piece under Chest: bending at the chest joint opens a gap at the hem, so bend the spine.
-	if m.is_hero_rig and m.spine != null:
-		m.spine.rotation = rot
-		if m.chest != null:
-			m.chest.rotation = Vector3.ZERO
-	elif m.chest != null:
-		m.chest.rotation = rot
-
-
-func _animate_member(m: CrewMember, _dt: float) -> void:
+func _animate_member(m: CrewMember, dt: float) -> void:
 	_update_contact_ao(m)
+	if not _pose_due(m, dt):
+		return
+	var d := m.anim_dt
+	m.anim_dt = 0.0
 	var t := _time + m.mood
-	var breathe := sin(t * 2.1)
-
 	if m.state == CrewState.SEATED:
-		# Seated cab posture: rest pelvis directly on the seat cushion (seat_local.y = 1.38 -> eye ~2.06 m,
-		# helmet top ~2.34 m cleanly inside the 2.53 m Pierce cab roof!), thighs forward, knees bent 90 deg.
-		if m.pelvis != null:
-			m.pelvis.position.y = m.pelvis_rest_y
-			m.pelvis.rotation = Vector3(-0.06, 0.0, 0.0)
-			m.vis_root.position.y = -(m.pelvis_rest_y - 0.04)
-		else:
-			m.vis_root.position.y = -0.84
-		_pose_torso(m, Vector3(0.05 + breathe * 0.012, 0.0, 0.0))
-		if m.hip_l != null: m.hip_l.rotation = Vector3(1.42, 0.0, -0.05)
-		if m.hip_r != null: m.hip_r.rotation = Vector3(1.42, 0.0,  0.05)
-		if m.knee_l != null: m.knee_l.rotation = Vector3(-1.42, 0.0, 0.0)
-		if m.knee_r != null: m.knee_r.rotation = Vector3(-1.42, 0.0, 0.0)
-		if m.role == "driver":
-			if m.shoulder_l != null: m.shoulder_l.rotation = Vector3(0.95, 0.0, -0.14)
-			if m.shoulder_r != null: m.shoulder_r.rotation = Vector3(0.95, 0.0,  0.14)
-			if m.elbow_l != null: m.elbow_l.rotation = Vector3(0.55, 0.0, 0.0)
-			if m.elbow_r != null: m.elbow_r.rotation = Vector3(0.55, 0.0, 0.0)
-		else:
-			if m.shoulder_l != null: m.shoulder_l.rotation = Vector3(0.45, 0.0, -0.08)
-			if m.shoulder_r != null: m.shoulder_r.rotation = Vector3(0.45, 0.0,  0.08)
-			if m.elbow_l != null: m.elbow_l.rotation = Vector3(0.85, 0.0, 0.0)
-			if m.elbow_r != null: m.elbow_r.rotation = Vector3(0.85, 0.0, 0.0)
-		if m.head != null:
-			m.head.rotation = Vector3(0.02, sin(t * 0.65) * 0.14, 0.0)
+		_hold_tool(m, "")
+		if m.wrench != null:
+			m.wrench.visible = false
+		m.kneel_w = 0.0
+		m.still_w = 0.0
+		m.palm_w.fill(0.0)
+		m.prev_pos = Vector3.INF
+		_pose_seated(m, t)
 		return
-
-	# Standing / Walking / Fireground work posture
 	m.vis_root.position.y = 0.0
-	var gait := clampf(m.cur_speed / maxf(m.move_speed, 0.5), 0.0, 1.0)
-	var jog := m.cur_speed > 2.6
-	var sl := sin(m.phase)
-	var cl := cos(m.phase)
-	var leg_amp := (0.68 if jog else 0.48) * gait
-	var knee_amp := (1.15 if jog else 0.72) * gait
 
-	var pelvis_y := m.pelvis_rest_y + absf(sl) * (0.032 if jog else 0.018) * gait
-	var pelvis_rot := Vector3(-0.06 * gait if jog else 0.0, sl * 0.05 * gait, cl * 0.015 * gait)
-	var chest_rot := Vector3(breathe * 0.016, -sl * 0.04 * gait, 0.0)
-	var hip_l_rot := Vector3(sl * leg_amp, 0.0, 0.0)
-	var hip_r_rot := Vector3(-sl * leg_amp, 0.0, 0.0)
-	var knee_l_rot := Vector3(-(0.04 * gait + knee_amp * pow(maxf(cl, 0.0), 1.4)), 0.0, 0.0)
-	var knee_r_rot := Vector3(-(0.04 * gait + knee_amp * pow(maxf(-cl, 0.0), 1.4)), 0.0, 0.0)
+	var rit_mode := m.state == CrewState.RIT_RESCUE
+	var rit_assisting := rit_mode and m.tactical_stage >= 1
+	var rit_tool := m.rit_tool_id if (rit_mode and not rit_assisting) else ""
+	var rit_swinging := rit_mode and not rit_assisting and m.rit_entry_timer > 0.0
 
-	var arm_l := -sl * (0.58 if jog else 0.36) * gait + breathe * 0.015
-	var arm_r := sl * (0.58 if jog else 0.36) * gait - breathe * 0.015
-	var el_l := lerpf(0.16, 1.25 if jog else 0.35, gait)
-	var el_r := lerpf(0.16, 1.25 if jog else 0.35, gait)
-	var arm_lz := -0.06
-	var arm_rz := 0.06
-	var head_p := breathe * 0.02
-	var head_y := sin(t * 0.55) * 0.24 * (1.0 - gait * 0.6)
+	var working := m.state == CrewState.ON_SCENE_WORK
+	var standing := m.cur_speed < 0.05
+	var look := _glance(m, t) * (1.0 if standing else 0.35)     # (yaw, pitch)
+	var reach := [NO_REACH, NO_REACH]                           # left & right glove
+	var elbows := Vector3(0.55, -1.0, 0.25)                     # which way the elbows point; mirrored for the left
+	var on_line := (not rit_mode) and m.role == "nozzle" and _attack_line_working() and m.state in [CrewState.ON_SCENE_MOVE, CrewState.ON_SCENE_WORK]
+	var braced := on_line and working and not m.smoke_crouching
+	var hydrant_kneeling := (not rit_mode) and m.role == "hydrant" and working and m.tactical_stage == 1
+	var kneeling := hydrant_kneeling or rit_assisting
+	var smoke_crouch := (not rit_mode) and m.smoke_crouching
 
-	# Pulling attack line while advancing (FF Reyes)
-	if m.state == CrewState.ON_SCENE_MOVE and m.role == "nozzle" and _attack_line_working():
-		arm_r = 0.76
-		el_r = 0.92
-		arm_rz = -0.08
-		chest_rot.x = -0.10
-
-	# Role-specific fireground & dialogue gestures
-	if m.state == CrewState.TALKING:
-		head_p = sin(t * 5.2) * 0.11
-		head_y = sin(t * 1.9) * 0.08
-		arm_r = 0.85 + sin(t * 4.0) * 0.14
-		el_r = 1.05 + sin(t * 4.0) * 0.12
-		arm_rz = 0.18
-	elif m.state == CrewState.ON_SCENE_WORK:
-		match m.role:
-			"officer":
-				# Capt. Lindholm: corner pause / command radio lapel mic posture scanning eaves & smoke!
-				arm_r = 1.15
-				el_r = 1.72
-				arm_rz = -0.22
-				arm_l = 0.38 + sin(t * 1.6) * 0.08
-				el_l = 0.65
-				head_p = 0.10 + sin(t * 1.1) * 0.08
-				head_y = sin(t * 1.05) * 0.48
-			"chief_c4":
-				# Chief Vance: gesturing actively over Chief C4's open tactical whiteboard!
-				var write_wave := sin(t * 2.8)
-				var glance_scene := smoothstep(0.45, 0.85, sin(t * 0.65))
-				arm_r = 0.95 + write_wave * 0.18
-				el_r = 0.95 + cos(t * 2.8) * 0.22
-				arm_rz = -0.12 + sin(t * 1.4) * 0.18
-				arm_l = 0.78
-				el_l = 1.38
-				arm_lz = 0.14
-				chest_rot = Vector3(-0.08, sin(t * 0.8) * 0.12, 0.0)
-				head_p = lerpf(-0.18, 0.06, glance_scene)
-				head_y = lerpf(sin(t * 1.4) * 0.18, 0.48, glance_scene)
-			"driver":
-				# Eng. Cole: operating Engine 9 exterior stainless pump panel valves & throttle
-				arm_l = 0.82 + sin(t * 2.2) * 0.08
-				arm_r = 0.92 + cos(t * 2.8) * 0.10
-				el_l = 0.75
-				el_r = 0.88
-				head_p = -0.08
-				head_y = sin(t * 1.2) * 0.22
-			"nozzle":
-				if _attack_line_working():
-					# FF Reyes: wide firefighter nozzle crouch braced against 150 GPM hose reaction!
-					var recoil := sin(t * 22.0) * 0.014
-					var crouch_drop := 0.22
-					if m.pelvis != null:
-						pelvis_y = m.pelvis_rest_y - crouch_drop
-						pelvis_rot = Vector3(-0.14, 0.12, 0.0)
-					else:
-						m.vis_root.position.y = -crouch_drop
-					chest_rot = Vector3(-0.18 + recoil, -0.08, 0.0)
-					hip_l_rot = Vector3(0.68, 0.0, -0.22)
-					hip_r_rot = Vector3(0.32, 0.0,  0.22)
-					knee_l_rot = Vector3(-0.92, 0.0, 0.0)
-					knee_r_rot = Vector3(-0.62, 0.0, 0.0)
-					arm_l = 0.96 + recoil * 1.4
-					arm_r = 0.82 - recoil * 1.4
-					el_l = 0.78
-					el_r = 1.04
-					arm_lz = 0.18
-					arm_rz = -0.14
-					head_p = 0.12
-					head_y = sin(t * 1.35) * 0.16
-				else:
-					arm_l = 0.72
-					arm_r = 0.68
-					el_l = 0.95
-					el_r = 0.88
-					head_y = sin(t * 0.8) * 0.16
-			"hydrant":
-				if m.tactical_stage == 1:
-					# FF Brooks: kneeling at hydrant cranking hydrant wrench for 2.5 s!
-					var kneel_drop := 0.38
-					if m.pelvis != null:
-						pelvis_y = m.pelvis_rest_y - kneel_drop
-						pelvis_rot = Vector3(-0.18, 0.0, 0.0)
-					else:
-						m.vis_root.position.y = -kneel_drop
-					chest_rot = Vector3(-0.24, sin(t * 5.6) * 0.12, 0.0)
-					hip_l_rot = Vector3(1.18, 0.0, -0.10)
-					knee_l_rot = Vector3(-1.32, 0.0, 0.0)
-					hip_r_rot = Vector3(0.30, 0.0, 0.10)
-					knee_r_rot = Vector3(-1.48, 0.0, 0.0)
-					var crank := sin(t * 5.6) * 0.32
-					arm_l = 0.88 + crank
-					arm_r = 0.88 - crank
-					el_l = 0.92 + cos(t * 5.6) * 0.18
-					el_r = 0.92 - cos(t * 5.6) * 0.18
-					arm_lz = 0.14
-					arm_rz = -0.14
-					head_p = -0.28
-				else:
-					# Secured hydrant valve ready posture
-					arm_l = 0.52
-					arm_r = 0.60 + sin(t * 2.2) * 0.06
-					el_l = 0.72
-					el_r = 0.82
-					head_p = -0.14
-					head_y = sin(t * 0.9) * 0.28
-
-	if m.pelvis != null:
-		m.pelvis.position.y = pelvis_y
-		m.pelvis.rotation = pelvis_rot
-	_pose_torso(m, chest_rot)
-	if m.hip_l != null: m.hip_l.rotation = hip_l_rot
-	if m.hip_r != null: m.hip_r.rotation = hip_r_rot
-	if m.knee_l != null: m.knee_l.rotation = knee_l_rot
-	if m.knee_r != null: m.knee_r.rotation = knee_r_rot
-	if m.shoulder_l != null: m.shoulder_l.rotation = Vector3(arm_l, 0.0, arm_lz)
-	if m.shoulder_r != null: m.shoulder_r.rotation = Vector3(arm_r, 0.0, arm_rz)
-	if m.elbow_l != null: m.elbow_l.rotation = Vector3(el_l, 0.0, 0.0)
-	if m.elbow_r != null: m.elbow_r.rotation = Vector3(el_r, 0.0, 0.0)
-	if m.head != null: m.head.rotation = Vector3(head_p, head_y, 0.0)
-
-
-func _animate_amr_medic(m: CrewMember, _dt: float) -> void:
-	## Jog in on planted boots, sink into the working pose, and treat with both gloves on what they are working on.
-	if m.skel == null:
-		return
-	_update_contact_ao(m)
-	var w := m.care_w * m.care_w * (3.0 - 2.0 * m.care_w)
-	var pose := _amr_gait_pose(m) if w < 1.0 else {}
-	var bag := 0.0
-	if w > 0.0:
-		var care := _amr_care_pose(m)
-		bag = float(care["bag"]) if w > 0.6 else 0.0
-		if pose.is_empty():
-			pose = care
+	if rit_mode:
+		if rit_assisting:
+			look = Vector2(0.0, -0.45)
 		else:
-			pose["at"] = (pose["at"] as Vector3).lerp(care["at"], w)
-			for i in range(AMRBone.PROP):
-				pose["q"][i] = (pose["q"][i] as Quaternion).slerp(care["q"][i], w)
-	m.skel.set_bone_pose_position(AMRBone.PELVIS, pose["at"])
-	for i in range(AMRBone.PROP):
-		m.skel.set_bone_pose_rotation(i, pose["q"][i])
-	if pose.has("prop"):
-		m.skel.set_bone_pose_rotation(AMRBone.PROP, pose["prop"])
-	# The bag-valve mask only exists while it is in use, and gives under the glove that squeezes it
-	m.skel.set_bone_pose_scale(AMRBone.PROP, Vector3(1.0 - 0.34 * bag, 1.0 - 0.34 * bag, 1.0) if bag >= 0.0 and w > 0.6 and bool(pose.get("has_bag", false)) else Vector3.ONE * 0.001)
+			look = Vector2(0.0, -0.04)
+	elif m.state == CrewState.TALKING:
+		# Eyes on the player, small nods, hands that come up with a phrase and rest between two
+		look = Vector2(sin(t * 1.3) * 0.07, sin(t * 4.6) * 0.045 * (0.5 + 0.5 * sin(t * 0.9)))
+		if fposmod(t * 0.31, 1.0) < 0.72:
+			reach[1] = Vector3(0.25 + 0.05 * sin(t * 2.3), 1.13 + 0.055 * sin(t * 3.7), -0.36 - 0.035 * sin(t * 2.9))
+		if fposmod(t * 0.31 + 0.45, 1.0) < 0.40:
+			reach[0] = Vector3(-0.24 - 0.04 * sin(t * 2.6), 1.09 + 0.045 * sin(t * 3.1), -0.33)
+	elif smoke_crouch:
+		# Backdraft protective crouch: ducked low, gloved arms shielding helmet & facepiece
+		look = Vector2(0.0, -0.22)
+		reach = [Vector3(-0.18, 0.98, -0.32), Vector3(0.19, 1.02, -0.30)]
+		elbows = Vector3(0.85, -0.45, -0.25)
+	elif m.smoke_stance == "track_eaves" and standing:
+		# Chief / Officer reading smoke at the roofline & eaves with lapel mic keyed
+		reach[1] = PALM_MIC
+		look = Vector2(sin(t * 0.85) * 0.42, 0.36 + sin(t * 1.05) * 0.08)
+	elif m.smoke_stance == "defensive_caution" and standing and not braced:
+		# Exterior Engine 9 crew holding defensive caution outside the door
+		reach = [PALM_STRAP * Vector3(-1.0, 1.0, 1.0), PALM_STRAP]
+		look = Vector2(sin(t * 0.7) * 0.20, 0.08)
+	elif m.smoke_stance == "overhaul_ready" and standing and not braced:
+		# Overhaul readiness stance after steam conversion
+		reach = [PALM_STRAP * Vector3(-1.0, 1.0, 1.0), PALM_MIC if m.role in ["officer", "chief_c4"] else PALM_STRAP]
+		look = Vector2(sin(t * 0.9) * 0.35, 0.06)
+	elif braced:
+		var aim := _fire_aim_pos - m.body.position
+		look = Vector2(0.0, clampf(atan2(aim.y - 1.1, maxf(Vector2(aim.x, aim.z).length(), 1.0)) + 0.06, -0.25, 0.50))
+	elif working:
+		match m.role:
+			"officer":                                          # Lapel mic up, reading eaves and smoke
+				reach[1] = PALM_MIC
+				look = Vector2(sin(t * 0.85) * 0.55, 0.12 + sin(t * 1.1) * 0.10)
+			"chief_c4":                                         # Marker on the C4 board, glancing up at the scene
+				var up := smoothstep(0.45, 0.85, sin(t * 0.65))
+				reach[1] = (Vector3(0.14, 1.20, -0.50) + Vector3(0.11 * sin(t * 1.4), 0.07 * sin(t * 2.8), 0.0)).lerp(Vector3(0.22, 1.08, -0.34), up)
+				reach[0] = Vector3(-0.13, 1.06, -0.32)
+				look = Vector2(-0.10 + 0.12 * sin(t * 1.4), -0.30).lerp(Vector2(0.55, 0.05), up)
+			"driver":                                           # One hand on the throttle, the other from valve to valve
+				var valve := _care_hand(t * 0.55, [Vector3(0.0, 0.0, 0.0), Vector3(0.13, -0.10, 0.0), Vector3(0.05, 0.12, -0.02), Vector3(0.16, 0.05, 0.0)])
+				reach[0] = Vector3(-0.17, 1.16 + 0.006 * sin(t * 2.2), -0.36)
+				reach[1] = Vector3(0.10, 1.20, -0.37) + Vector3(valve.x, valve.y, valve.z)
+				var check := smoothstep(0.55, 0.8, sin(t * 0.5))
+				look = Vector2(-0.12 - valve.x * 1.6, -0.20 + valve.y).lerp(Vector2(0.75, 0.0), check)
+			"hydrant":
+				if not hydrant_kneeling:
+					reach[0] = PALM_HIP * Vector3(-1.0, 1.0, 1.0)
+					elbows = Vector3(1.0, -0.15, 0.55)
+					look.y -= 0.14
+			"nozzle":
+				reach = [PALM_STRAP * Vector3(-1.0, 1.0, 1.0), PALM_STRAP]
+	elif standing:
+		# At ease: arms hang most of the time, then a habit of their own for a few seconds
+		var beat := fposmod(t / 15.0, 1.0)
+		if beat > 0.42 and beat < 0.80:
+			match m.role:
+				"officer", "hydrant":
+					reach = [PALM_HIP * Vector3(-1.0, 1.0, 1.0), PALM_HIP]
+					elbows = Vector3(1.0, -0.15, 0.55)
+				"nozzle":
+					reach = [PALM_STRAP * Vector3(-1.0, 1.0, 1.0), PALM_STRAP]
+				"chief_c4":
+					reach[1] = PALM_MIC
+					look.x = 0.25
+				"driver":
+					reach[0] = PALM_STRAP * Vector3(-1.0, 1.0, 1.0)
+
+	var active_tool := rit_tool if rit_tool != "" else ("hoseline" if on_line else "")
+	_hold_tool(m, active_tool)
+	m.rig.is_spraying = braced and attack_water_flowing
+	var rig_aiming := braced or rit_swinging
+	var rig_crouching := (braced and attack_water_flowing) or smoke_crouch
+	_step_rig(m, d, look, active_tool, rig_aiming, rig_crouching)
+
+	m.kneel_w = move_toward(m.kneel_w, 1.0 if kneeling else 0.0, d / 0.45)
+	m.still_w = move_toward(m.still_w, 1.0 if standing and not braced and not kneeling and not smoke_crouch else 0.0, d / 0.6)
+	if m.still_w > 0.0:
+		_shift_weight(m, t, smoothstep(0.0, 1.0, m.still_w))
+	if m.kneel_w > 0.0:
+		var w := smoothstep(0.0, 1.0, m.kneel_w)
+		if rit_assisting:
+			# RIT kneeling assist: transfill SCBA air connection & downed-firefighter harness check
+			var assist_l := _care_hand(t * 0.9, [Vector3(-0.18, 0.40, -0.52), Vector3(-0.14, 0.44, -0.56), Vector3(-0.20, 0.38, -0.48)])
+			var assist_r := _care_hand(t * 0.85 + 1.1, [Vector3(0.16, 0.46, -0.50), Vector3(0.10, 0.42, -0.55), Vector3(0.18, 0.44, -0.47)])
+			var watch_pt := Vector3(0.0, 0.40, -0.56)
+			_pose_body(m, w, Vector3(0.0, 0.50, -0.02), Vector3(-0.34, 0.0, 0.0), Vector3(-0.44, 0.0, 0.0), [_sole(-0.16, -0.38), _knee_down(0.14, 0.02)], watch_pt)
+			reach = [assist_l, assist_r]
+			elbows = Vector3(0.85, -0.55, 0.32)
+		elif hydrant_kneeling and m.wrench != null:
+			# Hydrant wrench: the handle sweeps over the nut, both gloves ride on it
+			var plug := m.body.transform.affine_inverse() * m.action_target
+			var nut := Vector3(clampf(plug.x, -0.15, 0.15), 0.90, clampf(plug.z, -1.20, -0.90))
+			var turn := 0.42 * sin(t * 4.4)
+			var bar := Basis(Vector3.UP, turn)
+			m.wrench.transform = Transform3D(bar, nut)
+			_pose_body(m, w, Vector3(0.0, 0.50, 0.0), Vector3(-0.16, turn * 0.10, 0.0), Vector3(-0.34, turn * 0.22, 0.0), [_sole(-0.15, -0.40), _knee_down(0.11, 0.0)], nut)
+			reach = [nut + bar * Vector3(-0.005, 0.02, 0.36), nut + bar * Vector3(0.005, 0.02, 0.46)]
+			elbows = Vector3(0.9, -0.7, 0.3)
+	if m.wrench != null:
+		m.wrench.visible = hydrant_kneeling and m.kneel_w > 0.6
+	_reach(m, d, reach, elbows, 90.0 if hydrant_kneeling else 11.0)
 
 
-func _amr_gait_pose(m: CrewMember) -> Dictionary:
+func _animate_amr_medic(m: CrewMember, dt: float) -> void:
+	## Jog in on planted boots, sink into the working pose, and treat with both gloves on what they are working on.
+	_update_contact_ao(m)
+	if not _pose_due(m, dt):
+		return
+	var d := m.anim_dt
+	m.anim_dt = 0.0
 	var t := _time + m.mood
-	var gait := smoothstep(0.0, 0.55, clampf(m.cur_speed / maxf(m.move_speed, 0.5), 0.0, 1.0))
-	var ph := m.phase / TAU                       # One cycle per 1.76 m of ground, see _move_toward_target()
-	const STRIDE := 1.76
-	const DUTY := 0.35
-	var half := STRIDE * DUTY * 0.5               # A planted boot travels back exactly as fast as the medic moves forward
-	var flight := 0.5 - 0.5 * cos(2.0 * TAU * (ph - DUTY * 0.5))
-	var at := Vector3(sin(TAU * (ph - DUTY * 0.5) + PI * 0.5) * -0.014 * gait, lerpf(0.893 + sin(t * 1.8) * 0.002, 0.838 + 0.042 * flight, gait), 0.0)
-	var twist := -cos(TAU * ph) * 0.13 * gait
-	var q_pelvis := Quaternion.from_euler(Vector3(-0.06 * gait, twist, 0.0))
-	var q: Array[Quaternion] = []
-	q.resize(AMRBone.PROP)
-	q[AMRBone.PELVIS] = q_pelvis
-	q[AMRBone.CHEST] = Quaternion.from_euler(Vector3(-0.11 * gait + sin(t * 1.8) * 0.010, -twist * 1.9, 0.0))
-	q[AMRBone.HEAD] = Quaternion.from_euler(Vector3(0.12 * gait, sin(t * 0.8) * 0.16 * (1.0 - 0.6 * gait) + twist * 0.9, 0.0))
-	var pelvis := Transform3D(Basis(q_pelvis), at)
+	var look := _glance(m, t) * (1.0 if m.cur_speed < 0.05 else 0.3)
+	_step_rig(m, d, look, "", false, false)
+	m.still_w = move_toward(m.still_w, 1.0 if m.cur_speed < 0.05 and m.care_w < 0.01 else 0.0, d / 0.6)
+	if m.still_w > 0.0:
+		_shift_weight(m, t, smoothstep(0.0, 1.0, m.still_w))
+	var w := smoothstep(0.0, 1.0, m.care_w)
+	m.bvm.visible = false
+	if w <= 0.0:
+		return
+	var care := _amr_care_pose(m)
+	_pose_body(m, w, care["at"], care["hips"], care["chest"], care["feet"], care["watch"])
+	var palms: Array = [care["palm_l"], care["palm_r"]]
+	for i in range(2):
+		_arm_to(m, i, palms[i], Vector3(0.85 if i == 1 else -0.85, -0.55, 0.35), w)
+	# The bag-valve mask only exists while it is in use, and gives under the glove that squeezes it
+	if bool(care["has_bag"]) and w > 0.6:
+		var squeeze := 1.0 - 0.34 * float(care["bag"])
+		var at: Vector3 = (palms[1] as Vector3) + Vector3(0.0, -0.02, 0.0)
+		m.bvm.transform = Transform3D(Basis.looking_at((palms[0] as Vector3) + Vector3(0.05, -0.05, 0.0) - at).scaled_local(Vector3(squeeze, squeeze, 1.0)), at)
+		m.bvm.visible = true
+
+
+func _pose_due(m: CrewMember, dt: float) -> bool:
+	## Every tick up close, every 2nd beyond 22 m, every 3rd beyond 45 m, never when culled.
+	m.anim_dt = minf(m.anim_dt + dt, 0.1)
+	m.anim_tick += 1
+	var gap := m.body.position.distance_to(_cam_pos) if _cam_pos.is_finite() else 0.0
+	if gap > CULL_DIST + CULL_MARGIN + 5.0 and m.role != "nozzle" and m.state != CrewState.RIT_RESCUE:     # Water leaves from Reyes's nozzle at any range; RIT always animates
+		m.prev_pos = Vector3.INF
+		return false
+	return m.anim_tick % (1 if gap < 22.0 else (2 if gap < 45.0 else 3)) == 0
+
+
+func _step_rig(m: CrewMember, d: float, look: Vector2, tool: String, aiming: bool, crouching: bool) -> void:
+	# The speed the body really moved at, so a planted boot stays where it is whatever steering or a wall did to the step
+	var v := (m.body.position - m.prev_pos) / d if m.prev_pos.is_finite() else Vector3.ZERO
+	m.prev_pos = m.body.position
+	v.y = 0.0
+	if v.length() > 9.0:                      # Put somewhere else, not walked there
+		v = Vector3.ZERO
+	m.rig.head_yaw = look.x
+	m.rig.update_animation(d, v.rotated(Vector3.UP, -m.cur_yaw), true, crouching, false, 0.0, look.y, tool, aiming)
+
+
+func _hold_nozzle(m: CrewMember, on: bool) -> void:
+	_hold_tool(m, "hoseline" if on else "")
+
+
+func _hold_tool(m: CrewMember, tool_id: String) -> void:
+	if m == null or m.rig == null:
+		return
+	if m.rig.attached_tool_id == tool_id:
+		return
+	if tool_id != "":
+		m.rig.attach_tool_visual(tool_id, null)
+		_configure_visual_layers(m.rig.ToolSocketR)
+	else:
+		var old := m.rig.clear_tool_visual()
+		if old != null:
+			old.queue_free()
+
+
+static func _glance(m: CrewMember, t: float) -> Vector2:
+	## Look at something for about three seconds, then at something else.
+	var k := floorf(t / 3.1)
+	var f := smoothstep(0.0, 0.22, t / 3.1 - k)
+	var out := Vector2.ZERO
+	for j in range(2):
+		var n := (k + j) * 12.9898 + m.mood * 7.7
+		out += Vector2((fposmod(sin(n) * 43758.55, 1.0) - 0.5) * 1.15, (fposmod(sin(n * 1.7) * 24634.63, 1.0) - 0.55) * 0.22) * (f if j == 1 else 1.0 - f)
+	return out
+
+
+func _shift_weight(m: CrewMember, t: float, w: float) -> void:
+	## Contrapposto: the hips settle over one leg, the other knee softens, and every dozen seconds the sides change.
+	var s := clampf(2.4 * sin(t * 0.24), -1.0, 1.0)
+	s *= 1.5 - 0.5 * s * s
+	var ankles := [_ankle_xf(m, 0), _ankle_xf(m, 1)]
+	m.pelvis.position += Vector3(0.040 * s, -0.002 - 0.009 * absf(s), 0.0) * w
+	m.pelvis.quaternion = (Quaternion(Vector3.BACK, 0.050 * s * w) * Quaternion(Vector3.UP, -0.05 * s * w) * m.pelvis.quaternion).normalized()
+	m.spine.quaternion = (Quaternion(Vector3.BACK, -0.070 * s * w) * m.spine.quaternion).normalized()
+	for i in range(2):
+		var xf: Transform3D = ankles[i]
+		xf.origin.z += (-0.035 if (i == 0) == (fposmod(m.mood, 2.0) < 1.0) else 0.035) * w
+		_leg_to(m, i, xf)
+
+
+func _pose_seated(m: CrewMember, t: float) -> void:
+	## Cab posture: pelvis on the cushion (seat_local.y = 1.38 -> eye ~2.06 m, helmet top ~2.34 m inside the 2.53 m Pierce cab
+	## roof), thighs forward, knees bent 90 deg, gloves on the wheel or on the thighs.
+	m.vis_root.position.y = -0.90
+	m.pelvis.transform = Transform3D(Basis(Vector3.RIGHT, -0.06), Vector3(0.0, 0.94, 0.0))
+	m.spine.quaternion = Quaternion(Vector3.RIGHT, 0.05 + 0.012 * sin(t * 1.9))
+	m.chest.quaternion = Quaternion.IDENTITY
+	var look := _glance(m, t) * (0.35 if m.role == "driver" else 0.8)
+	m.rig.Neck.quaternion = Quaternion.from_euler(Vector3(look.y, look.x, 0.0) * 0.4)
+	m.head.quaternion = Quaternion.from_euler(Vector3(look.y, look.x, 0.0) * 0.6)
 	for i in range(2):
 		var sx := -1.0 if i == 0 else 1.0
-		var u := fposmod(ph + 0.5 * i, 1.0)
-		var along := 0.0
-		var lift := 0.0
-		if u < DUTY:
-			along = lerpf(half, -half, u / DUTY)
+		var s := "L" if i == 0 else "R"
+		(m.rig.joints["Hip" + s] as Node3D).quaternion = Quaternion.from_euler(Vector3(1.42, 0.0, sx * 0.05))
+		(m.rig.joints["Knee" + s] as Node3D).quaternion = Quaternion(Vector3.RIGHT, -1.42)
+		(m.rig.joints["Ankle" + s] as Node3D).quaternion = Quaternion.IDENTITY
+		if m.role == "driver":
+			_arm_to(m, i, Vector3(sx * 0.19, 1.23, -0.54), Vector3(sx * 0.7, -1.0, 0.0), 1.0)
 		else:
-			var k := (u - DUTY) / (1.0 - DUTY)
-			var slope := -2.0 * half * (1.0 - DUTY) / DUTY      # Leaves and meets the ground at ground speed
-			along = (2.0 * k * k * k - 3.0 * k * k + 1.0) * -half + (k * k * k - 2.0 * k * k + k) * slope + (3.0 * k * k - 2.0 * k * k * k) * half + (k * k * k - k * k) * slope
-			lift = 0.24 * sin(PI * pow(k, 0.75))
-		var leg := solve_person_leg(pelvis, PERSON_BONES[AMRBone.HIP_L + i * 2][2], Vector3(sx * lerpf(0.105, 0.075, gait), lift * gait, -along * gait))
-		q[AMRBone.HIP_L + i * 2] = leg[0]
-		q[AMRBone.KNEE_L + i * 2] = leg[1]
-		var swing := -cos(TAU * (u - 0.04)) * 0.62 * gait
-		q[AMRBone.SHOULDER_L + i * 2] = Quaternion.from_euler(Vector3(0.06 + swing, 0.0, sx * lerpf(0.13, 0.17, gait)))
-		q[AMRBone.ELBOW_L + i * 2] = Quaternion.from_euler(Vector3(lerpf(0.26, 1.28, gait) + 0.28 * swing, -sx * 0.25 * gait, 0.0))
-	return {"at": at, "q": q}
+			_arm_to(m, i, Vector3(sx * 0.125, 1.065, -0.29), Vector3(sx, -0.5, 0.4), 1.0)
+
+
+func _reach(m: CrewMember, d: float, goal: Array, elbows: Vector3, follow: float) -> void:
+	## Gloves travel to a new place and back into the swing instead of jumping. follow: how tightly they track a moving goal.
+	for i in range(2):
+		var to: Vector3 = goal[i]
+		var side := Vector3(-1.0 if i == 0 else 1.0, 1.0, 1.0)
+		if to.is_finite():
+			var k := 1.0 - exp(-follow * d) if m.palm_w[i] > 0.0 else 1.0
+			m.palm[i] = m.palm[i].lerp(to, k)
+			m.pole[i] = m.pole[i].lerp(elbows * side, k)
+		m.palm_w[i] = move_toward(m.palm_w[i], 1.0 if to.is_finite() else 0.0, d / 0.50)
+		if m.palm_w[i] > 0.0:
+			_arm_to(m, i, m.palm[i], m.pole[i], smoothstep(0.0, 1.0, m.palm_w[i]))
+
+
+func _pose_body(m: CrewMember, w: float, at: Vector3, hips: Vector3, back: Vector3, feet: Array, watch: Vector3) -> void:
+	## Hips, back, boots and eyes of a working posture, faded in by w. feet: an ankle transform for each leg.
+	var ankles := [_ankle_xf(m, 0), _ankle_xf(m, 1)]
+	m.pelvis.transform = m.pelvis.transform.interpolate_with(Transform3D(Basis.from_euler(hips), at), w)
+	m.spine.quaternion = m.spine.quaternion.slerp(Quaternion.from_euler(back), w)
+	for i in range(2):
+		_leg_to(m, i, (ankles[i] as Transform3D).interpolate_with(feet[i], w))
+	var trunk := m.pelvis.transform * m.spine.transform * m.chest.transform
+	var eye := trunk * (m.rig.Neck.position + m.head.position + Vector3(0.0, 0.12, 0.0))
+	var gaze := trunk.basis.inverse() * (watch - eye)
+	var turn := Vector3(clampf(atan2(gaze.y, Vector2(gaze.x, gaze.z).length()), -0.70, 0.95), clampf(atan2(-gaze.x, -gaze.z), -0.95, 0.95), 0.0)
+	m.rig.Neck.quaternion = m.rig.Neck.quaternion.slerp(Quaternion.from_euler(turn * 0.45), w)
+	m.head.quaternion = m.head.quaternion.slerp(Quaternion.from_euler(turn * 0.55), w)
+
+
+## Ankle of a boot flat on the ground.
+static func _sole(x: float, z: float) -> Transform3D:
+	return Transform3D(Basis(Vector3.UP, -signf(x) * 0.14), Vector3(x, 0.11, z))
+
+
+## Ankle of a leg whose knee is on the ground below the hip, toes tucked under.
+static func _knee_down(x: float, z: float) -> Transform3D:
+	return Transform3D(Basis(Vector3.RIGHT, -1.35), Vector3(x, 0.23, z + 0.20))
+
+
+static func _ankle_xf(m: CrewMember, i: int) -> Transform3D:
+	var s := "L" if i == 0 else "R"
+	return m.pelvis.transform * (m.rig.joints["Hip" + s] as Node3D).transform * (m.rig.joints["Knee" + s] as Node3D).transform * (m.rig.joints["Ankle" + s] as Node3D).transform
+
+
+static func _leg_to(m: CrewMember, i: int, ankle: Transform3D) -> void:
+	var s := "L" if i == 0 else "R"
+	var hip := m.rig.joints["Hip" + s] as Node3D
+	var knee := m.rig.joints["Knee" + s] as Node3D
+	var foot := m.rig.joints["Ankle" + s] as Node3D
+	var limb := _bend(m.pelvis.transform * hip.position, ankle.origin, knee.position, foot.position, Vector3(-0.12 if i == 0 else 0.12, 0.0, -1.0), false)
+	hip.quaternion = (m.pelvis.transform.basis.orthonormalized().transposed() * limb[0]).get_rotation_quaternion()
+	knee.quaternion = (limb[0].transposed() * limb[1]).get_rotation_quaternion()
+	foot.quaternion = (limb[1].transposed() * ankle.basis.orthonormalized()).get_rotation_quaternion()
+
+
+static func _arm_to(m: CrewMember, i: int, palm: Vector3, elbow_dir: Vector3, w: float) -> void:
+	## Two-bone arm with the palm on `palm`. The glove runs on from the forearm, a little curled.
+	var s := "L" if i == 0 else "R"
+	var shoulder := m.rig.joints["Shoulder" + s] as Node3D
+	var elbow := m.rig.joints["Elbow" + s] as Node3D
+	var hand := m.rig.joints["Hand" + s] as Node3D
+	var trunk := m.pelvis.transform * m.spine.transform * m.chest.transform
+	var curl := Quaternion(Vector3.RIGHT, 0.12)
+	var to_palm := hand.position + curl * (m.rig.joints["ToolSocket" + s] as Node3D).position
+	var limb := _bend(trunk * shoulder.position, palm, elbow.position, to_palm, elbow_dir, true)
+	shoulder.quaternion = shoulder.quaternion.slerp((trunk.basis.orthonormalized().transposed() * limb[0]).get_rotation_quaternion(), w)
+	elbow.quaternion = elbow.quaternion.slerp((limb[0].transposed() * limb[1]).get_rotation_quaternion(), w)
+	hand.quaternion = hand.quaternion.slerp(curl, w)
+
+
+## Bases of the two segments of a limb from `root` to `end`. r1, r2: the segments at rest. arm: the joint folds forward, not back.
+static func _bend(root: Vector3, end: Vector3, r1: Vector3, r2: Vector3, pole: Vector3, arm: bool) -> Array[Basis]:
+	var l1 := r1.length()
+	var l2 := r2.length()
+	var d := end - root
+	var n := d.normalized()
+	var dist := clampf(d.length(), absf(l1 - l2) + 0.02, (l1 + l2) * 0.9985)
+	var side := (pole - n * pole.dot(n)).normalized()
+	var a := (l1 * l1 - l2 * l2 + dist * dist) / (2.0 * dist)
+	var mid := root + n * a + side * sqrt(maxf(0.0, l1 * l1 - a * a))
+	var hinge := side.cross(n) if arm else n.cross(side)
+	var out: Array[Basis] = []
+	for seg: Array in [[mid - root, r1], [root + n * dist - mid, r2]]:
+		out.append(_limb(seg[0], hinge) * _limb(seg[1], Vector3.RIGHT).transposed())
+	return out
+
+
+## -Y along `dir`, X as near to `hinge` as it gets.
+static func _limb(dir: Vector3, hinge: Vector3) -> Basis:
+	var y := -dir.normalized()
+	var x := (hinge - y * hinge.dot(y)).normalized()
+	return Basis(x, y, x.cross(y))
 
 
 func _amr_care_pose(m: CrewMember) -> Dictionary:
-	## Kneeling on the ground beside the patient, or bent over the stretcher from 0.75 m outside its frame. Gloves are
-	## placed by IK in the medic's own space: -Z toward the patient, X along their body.
+	## Kneeling on the ground beside the patient, or bent over the stretcher from 0.75 m outside its frame: -Z toward the
+	## patient, X along their body.
 	var t := _time + m.mood
 	var ct := _call_type()
 	var lead := m.amr_role_idx == 0
 	var cot := _amr_at_cot
 	var breathe := sin(t * 1.9)
-	var top := (COT_MATTRESS_Y + (0.20 if _amr_patient_here else 0.07)) if cot else 0.25      # What the gloves rest on
+	var top := (COT_MATTRESS_Y + (0.20 if _amr_patient_here else 0.07)) if cot else 0.27      # What the gloves rest on
 	var near := 0.80 if cot else 0.56
-	var at := Vector3(0.0, 0.790, -0.07) if cot else Vector3(0.0, 0.475, 0.02)
-	var hips := Vector3(-0.28, 0.0, 0.0) if cot else Vector3(-0.34, 0.0, 0.0)
-	var chest := Vector3(-0.42 + breathe * 0.012, 0.0, 0.0) if cot else Vector3(-0.44 + breathe * 0.012, 0.0, 0.0)
+	var at := Vector3(0.0, 0.84, -0.10) if cot else Vector3(0.0, 0.50, -0.02)
+	var hips := Vector3(-0.30, 0.0, 0.0) if cot else Vector3(-0.42, 0.0, 0.0)
+	var chest := Vector3(-0.46 + breathe * 0.012, 0.0, 0.0) if cot else Vector3(-0.50 + breathe * 0.012, 0.0, 0.0)
 	var palm_l := Vector3(-0.16, top, -near)
 	var palm_r := Vector3(0.16, top, -near)
 	var watch := Vector3(0.0, top, -near)
@@ -3833,33 +4363,12 @@ func _amr_care_pose(m: CrewMember) -> Dictionary:
 	var up := smoothstep(0.86, 0.90, fposmod(t / 7.5, 1.0)) * (1.0 - smoothstep(0.96, 1.0, fposmod(t / 7.5, 1.0)))
 	watch = watch.lerp(Vector3(0.5 if lead else -0.5, 1.5, -2.2), up)
 
-	var q: Array[Quaternion] = []
-	q.resize(AMRBone.PROP)
-	q[AMRBone.PELVIS] = Quaternion.from_euler(hips)
-	q[AMRBone.CHEST] = Quaternion.from_euler(chest)
-	var pelvis := Transform3D(Basis(q[AMRBone.PELVIS]), at)
-	var trunk := pelvis * Transform3D(Basis(q[AMRBone.CHEST]), PERSON_BONES[AMRBone.CHEST][2])
-	var gaze := trunk.basis.inverse() * (watch - trunk * ((PERSON_BONES[AMRBone.HEAD][2] as Vector3) + Vector3(0.0, 0.14, 0.0)))
-	q[AMRBone.HEAD] = Quaternion.from_euler(Vector3(clampf(atan2(gaze.y, Vector2(gaze.x, gaze.z).length()), -0.62, 0.70), clampf(atan2(-gaze.x, -gaze.z), -0.95, 0.95), 0.0))
-	for i in range(2):
-		var sx := -1.0 if i == 0 else 1.0
-		var hip: int = AMRBone.HIP_L + i * 2
-		var leg: Array[Quaternion]
-		if cot:                                   # Staggered stance, knees soft
-			leg = solve_person_leg(pelvis, PERSON_BONES[hip][2], Vector3(sx * 0.15, 0.0, -0.25 if i == (0 if lead else 1) else 0.24))
-		elif not lead and i == 1:                 # Partner has one boot forward, ready to get up
-			leg = solve_person_leg(pelvis, PERSON_BONES[hip][2], Vector3(0.20, 0.0, -0.30))
-		else:                                     # Knee on the ground, toes tucked behind
-			leg = [Quaternion.from_euler(Vector3(0.10 - hips.x, 0.0, sx * 0.10)), Quaternion.from_euler(Vector3(-1.95, 0.0, 0.0))]
-		q[hip] = leg[0]
-		q[hip + 1] = leg[1]
-		var arm := solve_person_arm(trunk, PERSON_BONES[AMRBone.SHOULDER_L + i * 2][2], palm_l if i == 0 else palm_r, sx * 0.55)
-		q[AMRBone.SHOULDER_L + i * 2] = arm[0]
-		q[AMRBone.ELBOW_L + i * 2] = arm[1]
-	# The bag points from the squeezing glove down to the mask under the other one
-	var fore := trunk.basis * Basis(q[AMRBone.SHOULDER_R]) * Basis(q[AMRBone.ELBOW_R])
-	var prop := Quaternion((fore.inverse() * Basis.looking_at(palm_l + Vector3(0.05, -0.05, 0.0) - palm_r)).orthonormalized())
-	return {"at": at, "q": q, "bag": bag, "has_bag": has_bag, "prop": prop}
+	var feet: Array
+	if cot:                                       # Staggered stance, knees soft
+		feet = [_sole(-0.15, -0.25 if lead else 0.22), _sole(0.15, 0.22 if lead else -0.25)]
+	else:                                         # Both knees down; the partner has one boot forward, ready to get up
+		feet = [_knee_down(-0.12, at.z), _knee_down(0.12, at.z) if lead else _sole(0.20, -0.36)]
+	return {"at": at, "hips": hips, "chest": chest, "feet": feet, "palm_l": palm_l, "palm_r": palm_r, "watch": watch, "bag": bag, "has_bag": has_bag}
 
 
 ## A glove going from one point to the next: lift, settle, press and hold.
@@ -3932,6 +4441,15 @@ func interact_with_crewmate(player_pos: Vector3) -> Dictionary:
 		return {"did": "", "role": "", "name": "", "line": ""}
 
 	var mpos: Vector3 = info["pos"]
+	if m.state == CrewState.RIT_RESCUE:
+		var rit_line := "Capt. Lindholm (RIT): Stay calm — RIT has you! Transfill air is on, we're getting you out!" if rit_contact_established else "Capt. Lindholm (RIT): RIT on the way — stay low, keep your PASS sounding!"
+		_show_crew_bubble(m, rit_line, BUBBLE_DURATION)
+		return {
+			"did": "talked",
+			"role": m.role,
+			"name": m.crew_name,
+			"line": rit_line,
+		}
 	var to_p := Vector2(player_pos.x - mpos.x, player_pos.z - mpos.z)
 	if to_p.length_squared() > 0.001:
 		m.talk_yaw = atan2(-to_p.x, -to_p.y)

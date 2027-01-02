@@ -46,6 +46,7 @@ var _road_boxes: Array[AABB] = []
 var _road_xf: Array[Transform3D] = []
 var _road_tris: Array[TriangleMesh] = []   # null until a wheel first comes near the chunk
 var _roads_read: bool = false
+var _sheared_hydrants: Dictionary = {}     # hydrant index (or fallback Vector3 key) -> Vector3 world pos
 
 
 func load_runtime(json_path: String = "res://data/sim_runtime.json") -> bool:
@@ -75,6 +76,7 @@ func load_runtime(json_path: String = "res://data/sim_runtime.json") -> bool:
 		dem_heights[i] = float(raw_h[i])
 
 	hydrants = parsed.get("hydrants", [])
+	_sheared_hydrants.clear()
 	fire_blocks = parsed.get("fire_blocks", [])
 	traffic_lanes = parsed.get("traffic_lanes", [])
 	street_names = parsed.get("street_names", [])
@@ -222,10 +224,49 @@ func sample_normal(gx: float, gz: float, step: float = 2.0) -> Vector3:
 	return Vector3(hL - hR, 2.0 * step, hD - hU).normalized()
 
 
-func find_nearest_hydrant(gx: float, gz: float) -> Dictionary:
+func mark_hydrant_sheared(pos: Vector3, radius: float = 3.0) -> void:
+	var best_idx := -1
+	var best_d2 := radius * radius
+	for i in range(hydrants.size()):
+		var h: Array = hydrants[i]
+		var dx := float(h[0]) - pos.x
+		var dz := float(h[1]) - pos.z
+		var d2 := dx * dx + dz * dz
+		if d2 <= best_d2:
+			best_d2 = d2
+			best_idx = i
+	if best_idx >= 0:
+		var bh: Array = hydrants[best_idx]
+		_sheared_hydrants[best_idx] = Vector3(float(bh[0]), float(bh[2]), float(bh[1]))
+	else:
+		_sheared_hydrants[pos] = pos
+
+
+func is_hydrant_sheared(pos: Vector3, radius: float = 2.5) -> bool:
+	if _sheared_hydrants.is_empty():
+		return false
+	var r2 := radius * radius
+	for val in _sheared_hydrants.values():
+		var sp := val as Vector3
+		var dx := sp.x - pos.x
+		var dz := sp.z - pos.z
+		if dx * dx + dz * dz <= r2:
+			return true
+	return false
+
+
+func restore_all_hydrants() -> void:
+	_sheared_hydrants.clear()
+
+
+func find_nearest_hydrant(gx: float, gz: float, include_sheared: bool = false) -> Dictionary:
 	var best_d2 := 1e18
 	var best_pos := Vector3(gx, st9_z0, gz)
-	for h in hydrants:
+	var skip_sheared := not include_sheared and not _sheared_hydrants.is_empty()
+	for i in range(hydrants.size()):
+		if skip_sheared and _sheared_hydrants.has(i):
+			continue
+		var h: Array = hydrants[i]
 		var dx: float = float(h[0]) - gx
 		var dz: float = float(h[1]) - gz
 		var d2 := dx * dx + dz * dz

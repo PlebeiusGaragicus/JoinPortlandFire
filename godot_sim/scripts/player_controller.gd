@@ -39,6 +39,7 @@ signal hose_spray_tick(origin: Vector3, dir: Vector3, delta: float)
 signal tool_dropped(tool_id: String, world_pos: Vector3)
 signal object_picked_up(body: RigidBody3D)
 signal object_released(body: RigidBody3D, thrown: bool)
+signal sounding_stride_step(foot_pos: Vector3, fwd: Vector3)
 
 # Preloaded by path so the game still parses before Godot has rescanned global class names
 const CharacterRig := preload("res://scripts/firefighter_character_aaa.gd")
@@ -126,6 +127,16 @@ const NY_HOOK_GLB := "res://assets_v4/pfr_ny_roof_hook.glb"
 const VENT_SAW_GLB := "res://assets_v4/v11_vent_chainsaw.glb"
 const MAX_LIFT_KG := 60.0
 const PICKUP_RANGE := 1.9
+# V15F roof sounding, floor collapse fall-through & exertion/PASS telemetry
+const ROOF_SOUNDING_WALK_SPEED := 2.35
+const ROOF_SOUNDING_URGENT_SPEED := 3.6
+const ROOF_SOUNDING_STRIDE_M := 0.78
+const COLLAPSE_BYPASS_MASK := 1 | 2     ## Layer 1 (terrain/floors) & Layer 2 (buildings/roofs/walls)
+const COLLAPSE_RELEASE_MARGIN_M := 0.35
+const COLLAPSE_MAX_DURATION_SEC := 0.85
+const COLLAPSE_STUMBLE_SEC := 0.55
+const PASS_SPEED_THRESHOLD_MPS := 0.14
+const PASS_LOOK_THRESHOLD_RAD := 0.035
 
 var world_data: WorldData
 var audio_mgr: SimAudioManager
@@ -138,6 +149,9 @@ var input_blocked: bool = false:
 		input_blocked = v
 		_sync_input_edges()
 var is_first_person: bool = false       ## Third person is the flagship mode
+var is_mask_forced_1p: bool = false     ## Locked to First-Person while sealed on SCBA mask
+var _pre_mask_first_person: bool = false
+var is_roof_sounding_mode: bool = false ## Careful roof-sounding pace + periodic stride sounding signal
 var is_god_mode: bool = false
 var flashlight_on: bool = false
 
@@ -269,6 +283,24 @@ var _shake_clock: float = 0.0
 var _hose_shake_w: float = 0.0
 var _impact_age: float = 1.0
 var _impact_strength: float = 0.0
+# V15F roof sounding, floor collapse fall-through & exertion/PASS state
+var _sounding_stride_accum: float = 0.0
+var _sounding_prev_pos: Vector3 = Vector3.ZERO
+var _sounding_pos_valid: bool = false
+var _collapse_drop_active: bool = false
+var _collapse_target_y: float = 0.0
+var _collapse_timer: float = 0.0
+var _collapse_saved_mask: int = 1 | 2 | 4 | 16
+var _collapse_awaiting_landing: bool = false
+var _collapse_land_grace: float = 0.0
+var _stumble_t: float = 0.0
+var _exertion_01: float = 0.0
+var _tool_exertion_impulse: float = 0.0
+var _recent_look_delta_rad: float = 0.0
+var _pass_motion_grace: float = 0.0
+var _exertion_prev_pos: Vector3 = Vector3.ZERO
+var _exertion_pos_valid: bool = false
+var _frame_speed_mps: float = 0.0
 
 
 func _ready() -> void:
@@ -357,6 +389,7 @@ func set_active(active: bool) -> void:
 		_reset_interpolation()
 		update_camera_and_mesh()
 	else:
+		_cancel_collapse_drop()
 		cam_1p.current = false
 		cam_3p.current = false
 		context_prompt = ""
@@ -365,12 +398,226 @@ func set_active(active: bool) -> void:
 
 
 ## Smoothly blends between the shoulder camera and the firefighter's eyes.
+## While sealed in an SCBA mask (`is_mask_forced_1p`), First-Person view stays locked.
 func toggle_perspective() -> void:
+	if is_mask_forced_1p:
+		is_first_person = true
+		_view_3p = 0.0
+		if is_active:
+			if not external_camera and cam_1p != null and cam_3p != null:
+				cam_1p.current = true
+				cam_3p.current = false
+			if character != null and body_mesh != null:
+				_update_body_visibility()
+		return
 	is_first_person = not is_first_person
 	if not is_active:
 		return
 	if not is_first_person and not external_camera:
 		cam_3p.current = true
+
+
+## Locks the camera into First-Person when wearing a sealed SCBA facepiece, saving and restoring prior view cleanly.
+func force_first_person_mask(enabled: bool) -> void:
+	if enabled:
+		if not is_mask_forced_1p:
+			_pre_mask_first_person = is_first_person
+		is_mask_forced_1p = true
+		is_first_person = true
+		_view_3p = 0.0
+		if is_active:
+			if not external_camera and cam_1p != null and cam_3p != null:
+				cam_1p.current = true
+				cam_3p.current = false
+			if character != null and body_mesh != null:
+				_update_body_visibility()
+	else:
+		if not is_mask_forced_1p:
+			return
+		is_mask_forced_1p = false
+		is_first_person = _pre_mask_first_person
+		if is_active:
+			if not is_first_person:
+				if not external_camera and cam_3p != null and cam_1p != null:
+					cam_3p.current = true
+					cam_1p.current = false
+			else:
+				_view_3p = 0.0
+				if not external_camera and cam_1p != null and cam_3p != null:
+					cam_1p.current = true
+					cam_3p.current = false
+			if character != null and body_mesh != null:
+				_update_body_visibility()
+
+
+## Enables careful roof-sounding movement pacing (2.35 m/s walk, 3.6 m/s urgent) and emits `sounding_stride_step`
+## every 0.78 m of grounded horizontal travel so roof sounding checks the deck ahead of each step.
+func set_roof_sounding_mode(enabled: bool) -> void:
+	if enabled == is_roof_sounding_mode:
+		return
+	is_roof_sounding_mode = enabled
+	_sounding_stride_accum = 0.0
+	_sounding_pos_valid = enabled and is_inside_tree()
+	if _sounding_pos_valid:
+		_sounding_prev_pos = global_position
+
+
+## Cleanly drops the firefighter through a collapsed roof or upper floor down to `target_drop_y` without Jolt snagging.
+## Briefly bypasses floor/roof layers (1 | 2) while above `target_drop_y + 0.35` (max safety timer 0.85 s),
+## then restores full collision with a landing camera impact jolt and brief 0.55 s stumble recovery.
+func trigger_floor_collapse_drop(target_drop_y: float) -> void:
+	if is_god_mode:
+		set_god_mode(false)
+	_pole_sliding = false
+	_slide_t = 0.0
+	_coyote_t = 0.0
+	_jump_buf_t = 0.0
+	_resting = false
+	_step_roll_t = 0.0
+	_step_down_t = 0.0
+	if not _collapse_drop_active:
+		_collapse_saved_mask = collision_mask
+	_collapse_target_y = target_drop_y
+	_collapse_timer = COLLAPSE_MAX_DURATION_SEC
+	_collapse_awaiting_landing = false
+	_collapse_land_grace = 0.0
+	velocity.y = minf(velocity.y, -2.6)
+	var cur_y := global_position.y if is_inside_tree() else position.y
+	if cur_y > _collapse_target_y + COLLAPSE_RELEASE_MARGIN_M:
+		_collapse_drop_active = true
+		collision_mask = _collapse_saved_mask & ~COLLAPSE_BYPASS_MASK
+	else:
+		_collapse_drop_active = false
+		collision_mask = _collapse_saved_mask
+		_apply_collapse_landing_impact()
+
+
+func _cancel_collapse_drop() -> void:
+	if _collapse_drop_active:
+		collision_mask = _collapse_saved_mask
+	_collapse_drop_active = false
+	_collapse_awaiting_landing = false
+	_collapse_timer = 0.0
+	_collapse_land_grace = 0.0
+	_stumble_t = 0.0
+
+
+func _apply_collapse_landing_impact() -> void:
+	_stumble_t = COLLAPSE_STUMBLE_SEC
+	_sprinting = false
+	_sprint_latch = false
+	_jump_buf_t = 0.0
+	_kick_v += Vector3(-1.35, randf_range(-0.35, 0.35), randf_range(-0.48, 0.48))
+	_cam_shake_t = minf(1.0, _cam_shake_t + 0.85)
+	if character != null and character.has_method("apply_impact_recoil"):
+		character.apply_impact_recoil(1.35)
+	register_tool_exertion(0.55)
+
+
+## Records physical work impulse from a tool swing, forcible entry blow, vent cut, or heavy impact.
+func register_tool_exertion(impulse: float = 0.45) -> void:
+	var add_val := maxf(0.0, impulse)
+	if add_val <= 0.0:
+		return
+	_tool_exertion_impulse = clampf(_tool_exertion_impulse + add_val, 0.0, 1.5)
+	_pass_motion_grace = maxf(_pass_motion_grace, 0.35)
+	_exertion_01 = clampf(maxf(_exertion_01, _compute_instant_exertion()), 0.0, 1.0)
+
+
+## Live exertion and NFPA 1982 PASS accelerometer motion snapshot for SCBA air consumption & PASS alarm logic.
+func get_exertion_snapshot() -> Dictionary:
+	var climbing := _is_climbing_now()
+	var shown := get_shown_velocity()
+	var vel_spd := Vector2(shown.x, shown.z).length()
+	if climbing:
+		vel_spd = maxf(vel_spd, maxf(absf(shown.y), _frame_speed_mps))
+	elif _collapse_drop_active:
+		vel_spd = maxf(vel_spd, absf(velocity.y))
+	else:
+		vel_spd = maxf(vel_spd, _frame_speed_mps if _frame_speed_mps < 14.0 else 0.0)
+	var tool_active := character != null and character.is_tool_action_active()
+	var moving_for_pass := (
+		vel_spd > PASS_SPEED_THRESHOLD_MPS
+		or _recent_look_delta_rad > PASS_LOOK_THRESHOLD_RAD
+		or _tool_exertion_impulse > 0.08
+		or is_spraying_hose
+		or tool_active
+		or _pass_motion_grace > 0.0
+	)
+	var inst_ex := _compute_instant_exertion(vel_spd, climbing)
+	var out_ex := clampf(maxf(_exertion_01, inst_ex * 0.85) if is_active else 0.0, 0.0, 1.0)
+	return {
+		"exertion_01": out_ex,
+		"speed_mps": vel_spd,
+		"sprinting": _sprinting,
+		"climbing": climbing,
+		"carrying_victim": is_carrying_victim,
+		"is_moving_for_pass": moving_for_pass,
+		"tool_impulse": clampf(_tool_exertion_impulse, 0.0, 1.0),
+	}
+
+
+func _is_climbing_now() -> bool:
+	if not is_active or is_god_mode:
+		return false
+	if is_inside_tree() and not is_physics_processing():
+		return true
+	return _step_roll_t > 0.0 and velocity.y > 0.25
+
+
+func _compute_instant_exertion(speed_override: float = -1.0, climbing_override: Variant = null) -> float:
+	if not is_active:
+		return 0.0
+	var climbing: bool = _is_climbing_now() if climbing_override == null else bool(climbing_override)
+	var spd := speed_override
+	if spd < 0.0:
+		var shown := get_shown_velocity()
+		spd = Vector2(shown.x, shown.z).length()
+		if climbing:
+			spd = maxf(spd, maxf(absf(shown.y), _frame_speed_mps))
+	var ex := 0.05
+	if is_crouching and spd > 0.2:
+		ex += clampf(spd / maxf(crouch_speed, 0.5), 0.0, 1.0) * 0.38
+	else:
+		ex += clampf(spd / maxf(sprint_speed, 1.0), 0.0, 1.0) * 0.72
+	if _sprinting:
+		ex += 0.12
+	if climbing:
+		ex += 0.45
+	if is_carrying_victim:
+		ex += 0.42 if spd < 0.2 else 0.54
+	if is_instance_valid(carried_object):
+		ex += clampf(carried_object.mass / 80.0, 0.12, 0.30)
+	if is_spraying_hose:
+		ex += 0.32
+	ex += clampf(_tool_exertion_impulse, 0.0, 1.0) * 0.48
+	ex += float(smoke_state.get("thermal_stress", 0.0)) * 0.18
+	return clampf(ex, 0.0, 1.0)
+
+
+func _update_exertion_telemetry(delta: float) -> void:
+	if delta <= 0.0:
+		return
+	var cur_p := global_position if is_inside_tree() else position
+	if _exertion_pos_valid:
+		var dp := cur_p.distance_to(_exertion_prev_pos)
+		_frame_speed_mps = (dp / delta) if dp < 1.5 else 0.0
+	else:
+		_frame_speed_mps = 0.0
+		_exertion_pos_valid = true
+	_exertion_prev_pos = cur_p
+
+	_tool_exertion_impulse = maxf(0.0, _tool_exertion_impulse - 0.38 * delta)
+	if is_spraying_hose:
+		_tool_exertion_impulse = maxf(_tool_exertion_impulse, 0.25)
+	_recent_look_delta_rad *= exp(-3.5 * delta)
+	if _recent_look_delta_rad < 0.0005:
+		_recent_look_delta_rad = 0.0
+	_pass_motion_grace = maxf(0.0, _pass_motion_grace - delta)
+
+	var target := _compute_instant_exertion()
+	var rate := 2.8 if target > _exertion_01 else 0.65
+	_exertion_01 = clampf(lerpf(_exertion_01, target, 1.0 - exp(-rate * delta)), 0.0, 1.0)
 
 
 ## Swaps over-the-shoulder side (+1.0 right-shoulder / character-left <-> -1.0 left-shoulder / character-right).
@@ -380,6 +627,8 @@ func swap_camera_shoulder() -> float:
 
 
 func set_god_mode(enabled: bool) -> void:
+	if enabled:
+		_cancel_collapse_drop()
 	is_god_mode = enabled
 	collider.disabled = (not is_active) or is_god_mode
 	velocity = Vector3.ZERO
@@ -491,8 +740,15 @@ func handle_mouse_look(rel: Vector2) -> void:
 	if not is_active or input_blocked:
 		return
 	var k := 0.62 if is_aiming else 1.0
-	look_yaw -= rel.x * 0.0025 * k
-	look_pitch = clampf(look_pitch - rel.y * 0.0024 * k, -deg_to_rad(86.0), deg_to_rad(86.0))
+	var dyaw := rel.x * 0.0025 * k
+	var dpitch := rel.y * 0.0024 * k
+	look_yaw -= dyaw
+	look_pitch = clampf(look_pitch - dpitch, -deg_to_rad(86.0), deg_to_rad(86.0))
+	var look_mag := absf(dyaw) + absf(dpitch)
+	if look_mag > 0.0005:
+		_recent_look_delta_rad = minf(2.0, _recent_look_delta_rad + look_mag)
+		if look_mag > 0.012:
+			_pass_motion_grace = maxf(_pass_motion_grace, 0.25)
 
 
 # =============================================================================
@@ -505,8 +761,15 @@ func apply_touch_look(delta_rad: Vector2) -> void:
 		return
 	touch_mode = true
 	var k := 0.62 if is_aiming else 1.0
-	look_yaw -= delta_rad.x * k
-	look_pitch = clampf(look_pitch - delta_rad.y * k, -deg_to_rad(86.0), deg_to_rad(86.0))
+	var dyaw := delta_rad.x * k
+	var dpitch := delta_rad.y * k
+	look_yaw -= dyaw
+	look_pitch = clampf(look_pitch - dpitch, -deg_to_rad(86.0), deg_to_rad(86.0))
+	var look_mag := absf(dyaw) + absf(dpitch)
+	if look_mag > 0.0005:
+		_recent_look_delta_rad = minf(2.0, _recent_look_delta_rad + look_mag)
+		if look_mag > 0.012:
+			_pass_motion_grace = maxf(_pass_motion_grace, 0.25)
 
 
 ## Analog thumbstick: +x = right, +y = backward, length 0..1. Holds until the next call; send Vector2.ZERO on release.
@@ -749,9 +1012,11 @@ func _free_visual(n: Node3D) -> void:
 
 func _on_tool_hit_apex(tool_id: String) -> void:
 	if tool_id == CARRY_PROP:
+		register_tool_exertion(0.30)
 		_throw_carried_object()
 		return
 	var actual_tool_id := equipped_tool_id if (equipped_tool_id != "" and _anim_tool_id(equipped_tool_id) == tool_id) else tool_id
+	register_tool_exertion(0.45 * clampf(float(TOOL_IMPACT.get(actual_tool_id, 1.0)), 0.6, 1.35))
 	var reach: float = TOOL_REACH.get(actual_tool_id, 1.6)
 	var aim := get_aim_ray()
 	var aim_dir: Vector3 = aim["dir"]
@@ -1155,6 +1420,7 @@ func _process(delta: float) -> void:
 	_update_camera(delta, offset, step_off, hspd)
 	_update_shake(delta)
 	_update_body_visibility()
+	_update_exertion_telemetry(delta)
 
 	_prompt_t -= delta
 	if _prompt_t <= 0.0:
@@ -1661,6 +1927,7 @@ func _physics_process(delta: float) -> void:
 		_step_smooth_y = 0.0
 	_victim_w = move_toward(_victim_w, 1.0 if is_carrying_victim else 0.0, delta / 0.35)
 	_move(delta)
+	_update_roof_sounding_stride()
 	_pos_cur = global_position
 	if is_spraying_hose and not input_blocked:
 		var tip := character.get_tool_tip()
@@ -1805,8 +2072,54 @@ func _try_step_up(delta: float) -> bool:
 	return false
 
 
+func _update_roof_sounding_stride() -> void:
+	if not is_roof_sounding_mode or is_god_mode or _pole_sliding or _collapse_drop_active:
+		_sounding_pos_valid = false
+		return
+	if not _sounding_pos_valid:
+		_sounding_prev_pos = global_position
+		_sounding_pos_valid = true
+		return
+	var dx := global_position.x - _sounding_prev_pos.x
+	var dz := global_position.z - _sounding_prev_pos.z
+	var d_xz := sqrt(dx * dx + dz * dz)
+	_sounding_prev_pos = global_position
+	if d_xz > 2.5 or d_xz < 0.0001:
+		return
+	if not _has_footing():
+		return
+	_sounding_stride_accum += d_xz
+	if _sounding_stride_accum >= ROOF_SOUNDING_STRIDE_M:
+		var shown := get_shown_velocity()
+		var h_vel := Vector3(shown.x, 0.0, shown.z)
+		var fwd := h_vel.normalized() if h_vel.length_squared() > 0.04 else _body_forward()
+		while _sounding_stride_accum >= ROOF_SOUNDING_STRIDE_M:
+			_sounding_stride_accum -= ROOF_SOUNDING_STRIDE_M
+			sounding_stride_step.emit(global_position, fwd)
+
+
 func _move(delta: float) -> void:
+	_stumble_t = maxf(0.0, _stumble_t - delta)
 	_jump_buf_t = maxf(0.0, _jump_buf_t - delta)
+	if _collapse_drop_active:
+		_collapse_timer -= delta
+		velocity.y = minf(velocity.y - gravity_acc * delta, -2.6)
+		var h_damp := exp(-7.5 * delta)
+		velocity.x *= h_damp
+		velocity.z *= h_damp
+		_wants_move = false
+		_sprinting = false
+		move_and_slide()
+		if global_position.y <= _collapse_target_y + COLLAPSE_RELEASE_MARGIN_M or _collapse_timer <= 0.0:
+			collision_mask = _collapse_saved_mask
+			_collapse_drop_active = false
+			if global_position.y < _collapse_target_y:
+				global_position.y = _collapse_target_y
+				velocity.y = minf(velocity.y, 0.0)
+			_collapse_awaiting_landing = true
+			_collapse_land_grace = 0.28
+		return
+
 	if is_on_floor() and not is_god_mode:
 		_coyote_t = COYOTE_TIME
 		_air_t = 0.0
@@ -1837,6 +2150,7 @@ func _move(delta: float) -> void:
 		_wants_move = false
 		_slide_with_steps(delta)
 		_rescue_from_void()
+		_step_collapse_landing(delta)
 		return
 
 	# SUPERMAN DOUBLE-JUMP DETECTION (Space or Gamepad A pressed twice within 0.42s, or mid-air!)
@@ -1909,14 +2223,19 @@ func _move(delta: float) -> void:
 	dir.y = 0.0
 	if dir.length() > 1.0: dir = dir.normalized()
 	_wants_move = dir.length() > 0.02
-	_sprinting = sprint and not (is_aiming or is_spraying_hose or is_crouching or is_carrying_victim) and dir.length() > 0.1
+	_sprinting = sprint and not (is_aiming or is_spraying_hose or is_crouching or is_carrying_victim or _stumble_t > 0.0) and dir.length() > 0.1
 	var spd_w := sprint_speed if _sprinting else walk_speed
+	if is_roof_sounding_mode:
+		spd_w = minf(spd_w, ROOF_SOUNDING_URGENT_SPEED if _sprinting else ROOF_SOUNDING_WALK_SPEED)
 	if is_crouching: spd_w = crouch_speed
 	if is_aiming: spd_w = minf(spd_w, aim_speed)
 	if is_spraying_hose: spd_w = minf(spd_w, spray_speed)
 	if character.is_tool_action_active(): spd_w = minf(spd_w, walk_speed * 0.5)
 	if is_instance_valid(carried_object): spd_w *= clampf(1.0 - carried_object.mass / 120.0, 0.55, 1.0)
 	spd_w *= lerpf(1.0, VICTIM_SPEED_SCALE, _victim_w)
+	if _stumble_t > 0.0:
+		spd_w *= lerpf(1.0, 0.35, clampf(_stumble_t / COLLAPSE_STUMBLE_SEC, 0.0, 1.0))
+		_jump_buf_t = 0.0
 	if _slide_t > 0.0 and not can_jump:
 		_slide_t = 0.0                                            # Slid off an edge
 	if _slide_t > 0.0:
@@ -1965,3 +2284,13 @@ func _move(delta: float) -> void:
 			rb.apply_impulse(n * gain * minf(rb.mass, 35.0) * 0.35, col.get_position() - rb.global_position)
 
 	_rescue_from_void()
+	_step_collapse_landing(delta)
+
+
+func _step_collapse_landing(delta: float) -> void:
+	if not _collapse_awaiting_landing:
+		return
+	_collapse_land_grace -= delta
+	if is_on_floor() or global_position.y <= _collapse_target_y + 0.08 or _collapse_land_grace <= 0.0:
+		_collapse_awaiting_landing = false
+		_apply_collapse_landing_impact()

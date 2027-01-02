@@ -25,6 +25,7 @@ import json
 import math
 import struct
 import sys
+import tempfile
 from pathlib import Path
 
 import bmesh
@@ -38,9 +39,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import build_v12_extrication_and_ems as kit  # noqa: E402  packed_image(): save -> reload -> pack, so nothing embeds black
 from build_v8_pfr_gear import FONT_BLACK, FONT_SANS, G2B, PI, raster_text  # noqa: E402
 
+# The kit shares one scratch prefix between builds; this one keeps its textures to itself
+kit.TMP.rmdir()
+kit.TMP = Path(tempfile.mkdtemp(prefix="v15c6_", dir="/tmp"))
+
 OUT = Path(__file__).resolve().parent.parent / "godot_sim/assets_v4/v15_trimet_walkin_bus.glb"
 RENDER = Path(sys.argv[sys.argv.index("--render") + 1]) if "--render" in sys.argv else None
-MAX_TRIS = 28000
+MAX_TRIS = 15000
 MAX_MATERIALS = 12
 MIN_PEAK = 200
 
@@ -124,6 +129,13 @@ def livery():
     img *= (1 - 0.16 * smooth(0.42, 0.24, h))[..., None]                                # road film along the skirt
     for zz in (-5.15, -2.85, -1.55, 0.55, 1.45, 2.85, 4.15, 5.10):                      # panel joints and access doors
         img *= (1 - 0.35 * (np.abs(z - zz) < 0.004) * (h < SILL - 0.06))[..., None]
+    for zz in (-4.03, -1.46, 0.0, 1.38, 2.76, 4.14, 5.40):                              # roof coves butt together over the window posts
+        img *= (1 - 0.22 * (np.abs(z - zz) < 0.004) * (h > HEAD + 0.05))[..., None]
+    for hh, k in ((SILL - 0.10, 0.20), (HEAD + 0.062, 0.26)):                            # belt and cantrail seams, each with a lit lower lip
+        img *= (1 - k * (np.abs(h - hh) < 0.0035))[..., None]
+        mix(img, WHITE, 0.35 * (np.abs(h - hh + 0.007) < 0.0035))
+    rivet = np.hypot((z + 0.06) % 0.12 - 0.06, h - HEAD - 0.078) < 0.0055
+    img *= (1 - 0.20 * rivet)[..., None]
     full = np.ones((1024, 1024, 3)) * np.array(WHITE)
     full[:LIV_H], full[LIV_H:2 * LIV_H] = img[:, :1024], img[:, 1024:]
     full[2 * LIV_H:] = BLUE
@@ -149,6 +161,7 @@ DECAL = {   # name: (x, y, w, h)
     "plate": (0, 640, 256, 128), "cluster": (256, 640, 256, 128), "hop": (512, 640, 128, 128), "farebox": (640, 640, 128, 128),
     "priority": (768, 640, 256, 128), "ad1": (0, 768, 512, 128), "ad2": (512, 768, 512, 128), "ad3": (0, 896, 512, 128),
     "exit": (512, 896, 256, 64), "holdon": (512, 960, 256, 64), "fan": (768, 896, 128, 128),
+    "emergency": (896, 896, 128, 64), "marker": (896, 960, 64, 64), "redmarker": (960, 960, 64, 64),
 }
 
 
@@ -291,7 +304,49 @@ def atlas():
     mix(a, (0.05, 0.055, 0.06), d < h * 0.45)
     mix(a, (0.25, 0.26, 0.28), (d < h * 0.43) & (np.sin(ang * 7 + d * 0.06) > 0.25))
     mix(a, (0.16, 0.17, 0.18), (d < h * 0.45) & ((d % 9) < 2.2))
-    return alb, orm, emi
+    a, e, w, h = dec("emergency", (0.70, 0.03, 0.03), 0.4, 0.15)
+    text(a, "EMERGENCY EXIT", w * 0.5, h * 0.32, WHITE, width=w * 0.90, height=h * 0.26, emit=e, glow=0.3)
+    text(a, "PULL HANDLES, PUSH OUT", w * 0.5, h * 0.72, WHITE, width=w * 0.90, height=h * 0.17, emit=e, glow=0.3)
+    for key, col in (("marker", (1.0, 0.56, 0.06)), ("redmarker", (0.90, 0.05, 0.04))):   # lit LED clearance lamps behind a ribbed lens
+        a, e, w, h = dec(key, col, 0.14, 0.55)
+        yy, xx = grid(h, w)
+        glow = np.exp(-((xx / w - 0.5) / 0.30) ** 2 - ((yy / h - 0.5) / 0.34) ** 2) * (0.82 + 0.18 * np.sin(xx * 0.8))
+        mix(a, (1.0, 0.86, 0.55) if key == "marker" else (1.0, 0.45, 0.38), glow * 0.7)
+        e += np.array(col) * (glow * 0.45)[..., None]
+    return alb, orm, np.clip(emi, 0, 1)
+
+
+def glass_tint():
+    """RGBA pane: neutral green-grey tint at 22 % with two soft sky reflections, so that it reads as glass from either side."""
+    y, x = grid(256, 256)
+    u, v = x / 256, 1 - y / 256
+    d = u * 0.85 - v * 0.55
+    sheen = 1.0 * smooth(-0.02, 0.05, d) * smooth(0.23, 0.16, d) + 0.45 * smooth(0.28, 0.31, d) * smooth(0.37, 0.34, d)
+    sheen *= 0.35 + 0.65 * v
+    edge = smooth(0.022, 0.008, np.minimum(np.minimum(u, 1 - u), np.minimum(v, 1 - v)))   # dark bonded border
+    img = np.ones((256, 256, 4)) * (0.10, 0.19, 0.20, 0.205)
+    img[..., :3] += (np.array((0.80, 0.90, 0.97)) - img[..., :3]) * (sheen * 0.92)[..., None]
+    img[..., 3] += 0.07 * sheen
+    img[..., :3] *= (1 - 0.9 * edge)[..., None]
+    img[..., 3] = np.maximum(img[..., 3], 0.62 * edge)
+    return np.clip(img, 0, 1)
+
+
+def packed_rgba(name, rgba):
+    """kit.packed_image() for a texture with an alpha channel: save -> reload -> pack."""
+    path = kit.TMP / f"{name}.png"
+    h, w, _ = rgba.shape
+    gen = bpy.data.images.new(name + "_gen", w, h, alpha=True)
+    gen.alpha_mode = "CHANNEL_PACKED"
+    gen.pixels.foreach_set(np.flipud(rgba).astype(np.float32).ravel())
+    gen.update()
+    gen.filepath_raw, gen.file_format = str(path), "PNG"
+    gen.save()
+    bpy.data.images.remove(gen)
+    img = bpy.data.images.load(str(path))
+    img.name, img.alpha_mode = name, "CHANNEL_PACKED"
+    img.pack()
+    return img
 
 
 FONT57 = {  # classic 5 x 7 LED matrix glyphs, one 5-bit row per entry
@@ -371,9 +426,11 @@ def build_materials():
     nt.links.new(tex("led"), b.inputs["Emission Color"])
     b.inputs["Emission Strength"].default_value = 3.6
     m, nt, b, _ = new("TriMetTintedGlass")
-    b.inputs["Base Color"].default_value = (0.045, 0.085, 0.095, 1)
-    b.inputs["Roughness"].default_value, b.inputs["Metallic"].default_value = 0.05, 0.0
-    b.inputs["Alpha"].default_value = 0.30
+    pane = nt.nodes.new("ShaderNodeTexImage")
+    pane.image = packed_rgba("v15_bus_glass", glass_tint())
+    nt.links.new(pane.outputs["Color"], b.inputs["Base Color"])
+    nt.links.new(pane.outputs["Alpha"], b.inputs["Alpha"])
+    b.inputs["Roughness"].default_value, b.inputs["Metallic"].default_value = 0.04, 0.0
     m.surface_render_method = "BLENDED"
     m.use_backface_culling = False                       # one pane, seen from the street and from the seats
     return mats
@@ -452,8 +509,21 @@ class Mesh:
         y += row * 256
         self.face(pts, [(x / 1024, 1 - (y + h) / 1024), ((x + w) / 1024, 1 - (y + h) / 1024), ((x + w) / 1024, 1 - y / 1024), (x / 1024, 1 - y / 1024)], "TriMetLED", facing)
 
-    def glass(self, pts, facing):
-        self.face(pts, [(0, 0), (1, 0), (1, 1), (0, 1)][:len(pts)], "TriMetTintedGlass", facing)
+    def glass(self, pts, facing, u=(0.0, 1.0)):
+        """u: the part of the pane's width this piece covers, for panes made of several pieces."""
+        self.face(pts, [(u[0], 0), (u[1], 0), (u[1], 1), (u[0], 1)][:len(pts)], "TriMetTintedGlass", facing)
+
+    def lamp(self, lo, hi, side, key):
+        """Clearance lamp: a small body with a lit lens on the face named by `side`, e.g. "+x"."""
+        self.box(lo, hi, "plastic", skip=side)
+        ax, out = "xyz".index(side[1]), side[0] == "+"
+        b = 2 if ax == 0 else 0
+        p = [[0.0, 0.0, 0.0] for _ in range(4)]
+        for q, (u, v) in zip(p, ((0, 0), (1, 0), (1, 1), (0, 1))):
+            q[ax], q[b], q[1] = (lo, hi)[out][ax], (lo, hi)[u][b], (lo, hi)[v][1]
+        f = [0, 0, 0]
+        f[ax] = 1 if out else -1
+        self.decal(p, key, f)
 
     def box(self, lo, hi, key, skip="", keys=None, bevel=0.0):
         """Axis-aligned box by its corners. skip: faces left out, e.g. "-y+x". bevel chamfers the vertical-view edges."""
@@ -680,6 +750,8 @@ def emit_side(b, side):
     sign("trimet_small", -1.30, -0.42, 2.515, 2.735)
     b.box((min(s * HW, s * 1.303), 1.02, 4.72), (max(s * HW, s * 1.303), 1.08, 4.84), "orange")     # side marker / repeaters
     b.box((min(s * HW, s * 1.303), 0.58, -2.66), (max(s * HW, s * 1.303), 0.64, -2.52), "orange")
+    for z, key in ((-5.45, "marker"), (0.06, "marker"), (5.72, "redmarker")):              # roofline clearance lamps
+        b.lamp((min(s * 1.285, s * 1.309), 2.755, z - 0.055), (max(s * 1.285, s * 1.309), 2.792, z + 0.055), "+x" if s > 0 else "-x", key)
     # Engine bay louvres behind the last axle
     b.sw([(s * (HW + 0.003), 0.42, 4.50), (s * (HW + 0.003), 0.42, 5.45), (s * (HW + 0.003), 0.86, 5.45), (s * (HW + 0.003), 0.86, 4.50)], "grille", (s, 0, 0))
 
@@ -694,13 +766,15 @@ def rear_z(x, y):
 
 
 XS = [-1.295, -1.22, -1.08, -0.86, -0.55, 0.0, 0.55, 0.86, 1.08, 1.22, 1.295]
+REAR_WIN = (0.78, 1.74, 2.26)             # rear emergency exit: half width, sill, head
+XS_R = sorted(XS + [-REAR_WIN[0], REAR_WIN[0]])
 
 
 def emit_ends(b):
     def row(fn, y0, y1, key, fz, xs=XS, glass=False, dz=0.0, sub=None):
         for x0, x1 in zip(xs, xs[1:]):
             q = [(x0, y0, fn(x0, y0) + dz), (x1, y0, fn(x1, y0) + dz), (x1, y1, fn(x1, y1) + dz), (x0, y1, fn(x0, y1) + dz)]
-            b.glass(q, (0, 0, fz)) if glass else b.sw(q, key, (0, 0, fz))
+            b.glass(q, (0, 0, fz), [(x - xs[0]) / (xs[-1] - xs[0]) for x in (x0, x1)]) if glass else b.sw(q, key, (0, 0, fz))
     # Nose: blue apron, amber line, white cowl, panoramic windshield, destination sign box
     row(front_z, SKIRT, 0.67, "blue", -1)
     row(front_z, 0.67, 0.745, "amber", -1)
@@ -748,8 +822,8 @@ def emit_ends(b):
         for y0, y1 in ((2.01, 2.14), (2.16, 2.39)):
             b.sw([(s * 1.345, y0, -5.893), (s * 1.515, y0, -5.893), (s * 1.515, y1, -5.893), (s * 1.345, y1, -5.893)], "chrome", (0, 0, 1))
     for x in (-0.95, -0.18, 0.0, 0.18, 0.95):                                            # clearance lamps
-        b.box((x - 0.035, 2.885, -5.88), (x + 0.035, 2.925, -5.80), "orange")
-        b.box((x - 0.035, 2.885, 5.96), (x + 0.035, 2.925, 6.03), "red")
+        b.lamp((x - 0.045, 2.880, -5.885), (x + 0.045, 2.925, -5.80), "-z", "marker")
+        b.lamp((x - 0.045, 2.880, 5.96), (x + 0.045, 2.925, 6.035), "+z", "redmarker")
 
     def decal_front(key, cx, w, y0, y1, d=0.008):
         b.decal([(cx + w / 2, y0, FRONT_Z - d), (cx - w / 2, y0, FRONT_Z - d), (cx - w / 2, y1, FRONT_Z - d), (cx + w / 2, y1, FRONT_Z - d)], key, (0, 0, -1))
@@ -766,16 +840,27 @@ def emit_ends(b):
     b.box((-0.10, 0.74, -6.072), (0.10, 0.775, -6.040), "yellow")                        # release handle
 
     # Tail: blue engine door with louvres, amber line sweeping round, LED lamp columns
-    row(rear_z, SKIRT, 2.84, "blue", 1)
-    row(rear_z, 2.84, 2.87, "white", 1)
+    wx, wy0, wy1 = REAR_WIN
+    row(rear_z, SKIRT, wy0, "blue", 1, XS_R)
+    for xs in (XS_R[:XS_R.index(-wx) + 1], XS_R[XS_R.index(wx):]):
+        row(rear_z, wy0, wy1, "blue", 1, xs)
+    row(rear_z, wy1, 2.84, "blue", 1, XS_R)
+    row(rear_z, 2.84, 2.87, "white", 1, XS_R)
     zr = REAR_Z + 0.003
 
     def rear(x0, x1, y0, y1, key, d=0.003):
         b.sw([(x0, y0, zr + d), (x1, y0, zr + d), (x1, y1, zr + d), (x0, y1, zr + d)], key, (0, 0, 1))
-    rear(-0.80, 0.80, 0.98, 1.50, "grille")
-    rear(-0.80, 0.80, 1.95, 2.02, "amber", 0.001)
+    rear(-0.80, 0.80, 0.88, 1.28, "grille")
+    rear(-0.80, 0.80, 1.625, 1.670, "amber", 0.001)
     for x in (-0.82, 0.82):
-        rear(x - 0.005, x + 0.005, 0.56, 1.90, "charcoal", 0.001)
+        rear(x - 0.005, x + 0.005, 0.56, 1.60, "charcoal", 0.001)
+    # Emergency exit window: pane, rubber surround outside, deep reveal through the bulkhead
+    zo, zi = REAR_Z - 0.004, 5.75
+    b.glass([(-wx, wy0, zo), (wx, wy0, zo), (wx, wy1, zo), (-wx, wy1, zo)], (0, 0, 1))
+    for (xa, ya, xb, yb), fc in (((-wx, wy0, wx, wy0), (0, 1, 0)), ((-wx, wy1, wx, wy1), (0, -1, 0)), ((-wx, wy0, -wx, wy1), (1, 0, 0)), ((wx, wy0, wx, wy1), (-1, 0, 0))):
+        b.sw([(xa, ya, zi), (xb, yb, zi), (xb, yb, REAR_Z), (xa, ya, REAR_Z)], "charcoal", fc)
+    for x0, x1, y0, y1 in ((-wx - 0.035, wx + 0.035, wy0 - 0.035, wy0), (-wx - 0.035, wx + 0.035, wy1, wy1 + 0.035), (-wx - 0.035, -wx, wy0, wy1), (wx, wx + 0.035, wy0, wy1)):
+        rear(x0, x1, y0, y1, "rubber", 0.002)
     for s in (-1, 1):
         for y, key in ((1.10, "red"), (1.26, "orange"), (1.42, "red"), (0.94, "lens"), (2.60, "red")):
             z = rear_z(1.06, 0) + 0.004
@@ -790,10 +875,11 @@ def emit_ends(b):
     def decal_rear(key, cx, w, y0, y1):
         b.decal([(cx - w / 2, y0, zr + 0.006), (cx + w / 2, y0, zr + 0.006), (cx + w / 2, y1, zr + 0.006), (cx - w / 2, y1, zr + 0.006)], key, (0, 0, 1))
     decal_rear("plate", 0.0, 0.305, 0.66, 0.812)
-    decal_rear("trimet", 0.0, 1.45, 1.58, 1.87)
-    decal_rear("org", -0.72, 0.62, 2.10, 2.255)
+    decal_rear("trimet", 0.0, 1.35, 1.325, 1.595)
+    decal_rear("org", -0.50, 0.58, 0.655, 0.80)
     rear(-0.40, 0.40, 2.32, 2.66, "charcoal", 0.001)
-    b.sw([(-WI, DECK, 5.75), (WI, DECK, 5.75), (WI, CEIL, 5.75), (-WI, CEIL, 5.75)], "panel", (0, 0, -1))
+    for x0, x1, y0, y1 in ((-WI, WI, DECK, wy0), (-WI, WI, wy1, CEIL), (-WI, -wx, wy0, wy1), (wx, WI, wy0, wy1)):    # bulkhead round the window
+        b.sw([(x0, y0, zi), (x1, y0, zi), (x1, y1, zi), (x0, y1, zi)], "panel", (0, 0, -1))
 
 
 def emit_roof(b):
@@ -850,7 +936,8 @@ def emit_floor(b):
         b.sw([(x0, SKIRT, z0), (x1, SKIRT, z0), (x1, SKIRT, z1), (x0, SKIRT, z1)], "rubber", dn)
     b.tube([(-0.95, WHEEL_R, AXLE_R), (0.95, WHEEL_R, AXLE_R)], 0.07, "rubber", 6)
     for s in (-1, 1):                                                                     # the low floor leaves no room for a front axle
-        b.tube([(s * 0.71, WHEEL_R, AXLE_F), (s * 0.97, WHEEL_R, AXLE_F)], 0.07, "rubber", 6)
+        # Starts outside the arch liner (0.76): any further in and its end shows as a black disc on the wheel box by the door
+        b.tube([(s * 0.775, WHEEL_R, AXLE_F), (s * 0.97, WHEEL_R, AXLE_F)], 0.07, "rubber", 6)
     # Ceiling and the two warm diffuser strips
     b.sw([(-0.98, CEIL, -5.45), (0.98, CEIL, -5.45), (0.98, CEIL, 5.75), (-0.98, CEIL, 5.75)], "ceiling", dn)
     for s in (-1, 1):
@@ -886,6 +973,60 @@ def seat(b, x, y, z, w, yaw, handle=0, lift=0.0, leg=True, count=True):
         SEATS["n"] += 1
 
 
+# Stanchions as (x, z, foot height). One stands on the wheel box by the front door.
+STANCHIONS = [(-0.43, -4.16, FLOOR), (-0.66, -2.86, FLOOR), (-0.66, -1.36, FLOOR), (-0.44, -0.30, FLOOR), (0.78, -3.96, 1.06), (0.66, -2.86, FLOOR), (0.66, -1.83, FLOOR),
+              (0.70, -0.72, FLOOR), (0.70, 0.52, FLOOR)] + [(s * 0.44, z, DECK) for s in (-1, 1) for z in (1.30, 3.24)]
+POLE_R = 0.0165
+RAIL_X, RAIL_LO, RAIL_HI = 0.52, 2.60, 2.69
+CORD_X, CORD_Y = 1.215, 2.385
+CARD_L = 1.20                             # cove cards are 1.2 x 0.3 m
+CARDS = {-1: ("ad2", "holdon", "ad1"), 1: ("ad3", "holdon", "ad2")}                          # front to back
+COVE = np.array(((WI, 2.58), (0.98, CEIL)))   # the sloping panel above the windows, (x, y)
+CARD_T = (0.115, 0.877)                   # where the lower and upper edge of a card sit on it
+READERS = [(0.0, y, z) for y, z in ((1.95, -4.35), (2.10, -3.70), (2.35, 4.40))]           # eyes at both ends of the aisle
+
+
+def card_cover(s, z):
+    """Share of the lettering on the card centred at z that a stanchion, rail or hanger hides: (square on, worst reader)."""
+    def hidden(eye):
+        n = 0
+        for u in np.linspace(-0.46, 0.46, 47):
+            for v in (0.2, 0.5, 0.8):
+                x, y = COVE[0] + (COVE[1] - COVE[0]) * (CARD_T[0] + (CARD_T[1] - CARD_T[0]) * v)
+                p = np.array((s * x, y, z + u * CARD_L))
+                d = p - eye
+                hit = False
+                for x, pz, _ in STANCHIONS:
+                    t = ((x - eye[0]) * d[0] + (pz - eye[2]) * d[2]) / (d[0] ** 2 + d[2] ** 2)
+                    hit |= 0 < t < 1 and math.hypot(eye[0] + d[0] * t - x, eye[2] + d[2] * t - pz) < POLE_R
+                t = s * RAIL_X / d[0]
+                q = eye + d * t
+                rail = RAIL_LO if q[2] < 0.5 else RAIL_HI
+                hit |= -3.87 < q[2] < 5.08 and abs(q[1] - rail) < POLE_R * 1.3
+                n += hit
+        return n / 141
+    return hidden(np.array((0.0, 2.05 if z < 0.8 else 2.33, z))), [hidden(np.array(e)) for e in READERS]
+
+
+def place_cards(s):
+    """Best set of card centres on one side: clear square on, and as clear as possible from the ends of the aisle."""
+    zs = np.arange(-3.30, 4.45, 0.05)
+    cost = []
+    for z in zs:
+        front, far = card_cover(s, z)
+        cost.append(50 * front + sum(c / (1 + 0.25 * abs(z - e[2])) for c, e in zip(far, READERS)))
+    n, gap = len(zs), int(round((CARD_L + 0.12) / 0.05))
+    best = [(c, [i]) for i, c in enumerate(cost)]
+    for _ in CARDS[s][1:]:
+        nxt = []
+        for i in range(n):
+            prev = [best[j] for j in range(max(0, i - gap + 1)) if best[j]]
+            k = min(prev, key=lambda q: q[0]) if prev else None
+            nxt.append((k[0] + cost[i], k[1] + [i]) if k else None)
+        best = nxt
+    return [float(zs[i]) for i in min((q for q in best if q), key=lambda q: q[0])[1]]
+
+
 def emit_interior(b):
     # --- 26 passenger seats ------------------------------------------------------------------------------------------
     w = (WI - AISLE - 0.012) / 2
@@ -910,22 +1051,26 @@ def emit_interior(b):
     b.box((-WI, DECK, 5.24), (WI, DECK + 0.36, 5.72), "plastic", skip="-y+y-x+x+z")
 
     # --- Yellow stanchions, grab rails, pull cords -------------------------------------------------------------------
-    R_ = 0.0165
-    low = [(-0.43, -4.16), (-0.66, -2.86), (-0.66, -1.36), (-0.44, -0.30), (-0.44, 0.30), (0.78, -3.96), (0.66, -2.86), (0.66, -1.83), (0.70, -0.72), (0.70, 0.52)]
-    high = [(s * 0.44, z) for s in (-1, 1) for z in (1.30, 2.18, 3.24, 4.30)]
-    for pts, y0 in ((low, FLOOR), (high, DECK)):
-        for x, z in pts:
-            b.tube([(x, y0, z), (x, CEIL, z)], R_, "yellow", 6, caps=False)
+    for x, z, y0 in STANCHIONS:
+        b.tube([(x, y0, z), (x, CEIL, z)], POLE_R, "yellow", 6, caps=False)
+        b.tube([(x, y0, z), (x, y0 + 0.011, z)], 0.044, "steel", 8)                        # bolted floor flange with a raised collar
+        b.tube([(x, y0 + 0.011, z), (x, y0 + 0.045, z)], 0.024, "yellow", 6)
+        b.tube([(x, CEIL - 0.010, z), (x, CEIL, z)], 0.036, "steel", 8)
     for s in (-1, 1):
-        x = s * 0.52
-        b.tube([(x, CEIL, -3.90), (x, 2.36, -3.84), (x, 2.34, -3.78), (x, 2.34, 0.45), (x, 2.58, 1.35), (x, 2.58, 5.00), (x, 2.60, 5.06), (x, CEIL, 5.10)], R_, "yellow", 6, caps=False)
-        for z, y in ((-2.2, 2.34), (-0.6, 2.34), (2.18, 2.58), (3.9, 2.58)):
-            b.tube([(x, y, z), (x, CEIL, z)], 0.012, "yellow", 5, caps=False)
-        cord = [(-4.00, -0.66), (0.48, 5.05)] if s > 0 else [(-4.15, 5.05)]
-        for z0, z1 in cord:                                                                # stop-request cord, sagging between clips
-            n = max(3, int((z1 - z0) / 1.35))
-            pts = [(s * 1.205, 2.30 - (0.03 if k % 2 else 0.0), z0 + (z1 - z0) * k / (2 * n)) for k in range(2 * n + 1)]
-            b.tube(pts, 0.005, "yellow", 4, caps=False)
+        # High grab rail. Seen by anyone standing in the aisle it lines up above the cards in the cove, and so do its hangers
+        x = s * RAIL_X
+        b.tube([(x, CEIL, -3.86), (x, RAIL_LO + 0.05, -3.86), (x, RAIL_LO, -3.81), (x, RAIL_LO, 0.50), (x, RAIL_HI, 1.25), (x, RAIL_HI, 5.02), (x, RAIL_HI + 0.05, 5.07), (x, CEIL, 5.07)],
+               POLE_R, "yellow", 6, caps=False)
+        for z, y in ((-2.35, RAIL_LO), (-0.90, RAIL_LO), (0.45, RAIL_LO), (2.50, RAIL_HI), (3.80, RAIL_HI)):
+            b.tube([(x, y, z), (x, CEIL, z)], 0.010, "steel", 5, caps=False)
+        # Stop-request cord: clipped to every window post, the same shallow sag in each bay
+        for posts in ([[-4.02, -2.88, -1.72, -0.70], [0.47, 1.38, 2.76, 4.14, 5.02]] if s > 0 else [[-4.17, -2.88, -1.46, 0.0, 1.38, 2.76, 4.14, 5.02]]):
+            pts = [(s * CORD_X, CORD_Y, posts[0])]
+            for z0, z1 in zip(posts, posts[1:]):
+                pts += [(s * CORD_X, CORD_Y - 0.024 * 4 * t * (1 - t), z0 + (z1 - z0) * t) for t in (0.25, 0.5, 0.75, 1.0)]
+            b.tube(pts, 0.0045, "yellow", 4, caps=False)
+            for z in posts:
+                b.box((min(s * 1.207, s * WI), CORD_Y - 0.014, z - 0.011), (max(s * 1.207, s * WI), CORD_Y + 0.014, z + 0.011), "plastic", skip="+x" if s > 0 else "-x")
     for x in (-0.66, 0.70):                                                                # STOP buttons
         b.box((x - 0.025, 1.34, (-1.36 if x < 0 else -0.72) - 0.030), (x + 0.025, 1.43, (-1.36 if x < 0 else -0.72) + 0.030), "red")
     # Modesty panels beside the rear doorway and at the step
@@ -988,17 +1133,32 @@ def emit_interior(b):
 
     # --- Signs ----------------------------------------------------------------------------------------------------------
     b.box((-0.40, 2.64, -4.40), (0.40, CEIL, -4.32), "plastic", skip="+y")                 # STOP REQUESTED housing
-    n = Vector((-1, -0.843, 0)).normalized()
-    for s, ads in ((-1, ((-3.6, "ad1"), (-2.0, "ad2"), (-0.4, "holdon"), (1.9, "ad3"), (3.6, "ad1"))), (1, ((-3.2, "ad2"), (-1.7, "ad3"), (1.3, "holdon"), (2.6, "ad1"), (4.2, "ad2")))):
-        for z, key in ads:                                                                 # cards in the cove above the windows
-            _, _, dw, dh = DECAL[key]
-            hh = 0.30
-            ln = min(hh * dw / dh, 1.2)
+    n = Vector((-(COVE[1][1] - COVE[0][1]), COVE[1][0] - COVE[0][0], 0)).normalized()        # out of the cove, for side +1
+    for s in (-1, 1):
+        for z, key in zip(place_cards(s), CARDS[s]):                                       # cards in the cove, in the bays between the stanchions
+            front, far = card_cover(s, z)
+            print(f"    card {key:7s} side {s:+d} z {z:+.2f}: hidden {front:.0%} square on, {' / '.join(f'{c:.0%}' for c in far)} from the aisle ends")
+            assert front == 0.0, key
+            ln = CARD_L
             a, c = (z + ln / 2, z - ln / 2) if s < 0 else (z - ln / 2, z + ln / 2)
-            lo, hi = Vector((s * WI, 2.595, 0)), Vector((s * 0.995, 2.864, 0))
+            lo, hi = (Vector((s * q[0], q[1], 0)) for q in (COVE[0] + (COVE[1] - COVE[0]) * t for t in CARD_T))
             off = Vector((s * n.x, n.y, 0)) * 0.004
             p, q = lo + off, hi + off
             b.decal([(p.x, p.y, a), (p.x, p.y, c), (q.x, q.y, c), (q.x, q.y, a)], key, (-s, -1, 0))
+    # Rear bulkhead: surround, handles and notice of the emergency exit, return-air grille above it, panel joints
+    wx, wy0, wy1 = REAR_WIN
+    zb = 5.75
+    for x0, x1, y0, y1 in ((-wx - 0.05, wx + 0.05, wy0 - 0.05, wy0), (-wx - 0.05, wx + 0.05, wy1, wy1 + 0.05), (-wx - 0.05, -wx, wy0, wy1), (wx, wx + 0.05, wy0, wy1)):
+        b.box((x0, y0, zb - 0.022), (x1, y1, zb), "rubber", skip="+z")
+    for x in (-0.50, 0.50):
+        b.tube([(x - 0.085, wy0 + 0.02, zb - 0.015), (x - 0.085, wy0 + 0.055, zb - 0.045), (x + 0.085, wy0 + 0.055, zb - 0.045), (x + 0.085, wy0 + 0.02, zb - 0.015)], 0.011, "red", 5)
+    b.decal([(0.19, wy1 + 0.056, zb - 0.004), (-0.19, wy1 + 0.056, zb - 0.004), (-0.19, wy1 + 0.216, zb - 0.004), (0.19, wy1 + 0.216, zb - 0.004)], "emergency", (0, 0, -1))
+    b.box((-0.62, 2.52, zb - 0.020), (0.62, 2.80, zb), "plastic", skip="+z")
+    b.sw([(-0.59, 2.545, zb - 0.0215), (0.59, 2.545, zb - 0.0215), (0.59, 2.775, zb - 0.0215), (-0.59, 2.775, zb - 0.0215)], "grille", (0, 0, -1))
+    for x in (-0.98, 0.98):
+        b.box((x - 0.004, 1.66, zb - 0.003), (x + 0.004, 2.58, zb), "plastic", skip="+z")
+        for y in (1.80, 2.10, 2.40):
+            b.tube([(x + math.copysign(0.03, x), y, zb - 0.006), (x + math.copysign(0.03, x), y, zb)], 0.009, "steel", 6)
     b.decal([(1.168, 2.44, -0.35), (1.168, 2.44, 0.15), (1.168, 2.55, 0.15), (1.168, 2.55, -0.35)], "exit", (-1, 0, 0))
 
 
@@ -1031,7 +1191,7 @@ def emit_fleet_no(key, d):
         z = FRONT_Z - d
         b.decal([(-0.38, 0.555, z), (-0.66, 0.555, z), (-0.66, 0.66, z), (-0.38, 0.66, z)], key, (0, 0, -1))
         z = REAR_Z + d
-        b.decal([(0.42, 2.10, z), (0.80, 2.10, z), (0.80, 2.28, z), (0.42, 2.28, z)], key, (0, 0, 1))
+        b.decal([(0.34, 0.64, z), (0.72, 0.64, z), (0.72, 0.82, z), (0.34, 0.82, z)], key, (0, 0, 1))
     return go
 
 
@@ -1153,6 +1313,8 @@ def check_file():
     assert abs(lo[1]) < 5e-4, lo[1]
     assert tris <= MAX_TRIS and len(g["materials"]) <= MAX_MATERIALS
     assert [m for m in g["materials"] if m["name"] == "TriMetTintedGlass"][0]["alphaMode"] == "BLEND"
+    axle_in = [o for o in bpy.data.objects["TriMet_Bus_Body"].data.vertices if abs(o.co.y + AXLE_F) < 0.08 and abs(o.co.z - WHEEL_R) < 0.08 and 0.5 < abs(o.co.x) < 0.755]
+    assert not axle_in, "front axle pokes through the wheel box"
     for i, im in enumerate(g["images"]):
         bv = g["bufferViews"][im["bufferView"]]
         png = kit.TMP / f"check_{i}.png"
@@ -1262,7 +1424,7 @@ def render(folder):
     sc.camera = cam
     for name, pos, at, lens, doors in (
             ("1_curb_front", (7.2, 2.2, -10.2), (0.2, 1.35, -1.2), 34, 1.0), ("2_street_side", (-10.5, 1.9, -2.0), (0, 1.5, 0.2), 26, 0.0),
-            ("3_rear", (5.2, 2.4, 11.5), (0.0, 1.45, 2.0), 32, 0.0), ("4_aisle_back", (0.0, 1.98, -4.5), (0.0, 1.45, 3.0), 18, 1.0),
+            ("3_rear", (5.2, 2.4, 11.5), (0.0, 1.45, 2.0), 32, 0.0), ("4_aisle_back", (0.0, 1.98, -4.5), (0.0, 1.45, 3.0), 18, 1.0), ("4b_aisle_mid", (0.0, 2.05, -1.9), (-0.9, 2.1, 0.2), 18, 1.0), ("4c_bulkhead", (0.0, 2.2, 2.9), (0.0, 1.95, 5.75), 20, 1.0), ("4d_entry", (2.9, 1.7, -5.3), (-0.74, 0.8, -3.6), 30, 1.0),
             ("5_aisle_front", (0.0, 2.24, 4.6), (0.0, 1.55, -3.0), 18, 1.0), ("6_front_door", (3.0, 1.75, -4.7), (0.0, 1.25, -4.75), 26, 1.0),
             ("7_cockpit", (0.45, 1.95, -3.9), (-0.55, 1.15, -5.4), 20, 1.0), ("9_wheel", (3.4, 0.9, -3.0), (1.2, 0.6, -3.5), 40, 0.0), ("8_side_curb", (10.5, 1.7, 0.4), (0, 1.5, 0.2), 26, 0.5)):
         set_doors(doors)

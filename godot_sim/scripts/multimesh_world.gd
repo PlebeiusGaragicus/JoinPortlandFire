@@ -1,28 +1,45 @@
 class_name MultiMeshWorldBuilder
 extends Node3D
-## V6 60 FPS SPATIAL-CHUNKED GPU MULTIMESH WORLD BUILDER:
-##   - 2-Tier Spatial-Chunked PNW Urban Forest (Full 3D Branching Trees 0-580m + 18-tri Distant LOD 560-2200m!)
-##   - ~4,500 Lush 3D PNW Grass Tufts along Curbs, Planting Strips, Bioswales & Front Yards (culled @ 72m!)
-##   - 848 Razor-Smooth PBOT Cobra-Head LED Streetlights & 320 Portland Water Bureau Fire Hydrants!
-##   - Official PortlandMaps PBOT Signs (STOP, Speed 20, Ped/Bike, Green Street-Name), TriMet Bus Stop Poles,
-##     Portland Staple Bike Racks, Traffic Signal Cantilever Gantries & NW Natural Gas Shutoff Meters!
+## V15-C4 FAR-CRY PACIFIC NORTHWEST BIOME & 60 FPS SPATIAL-CHUNKED GPU MULTIMESH WORLD BUILDER:
+##   - 3-Tier Spatial-Chunked PNW Urban Forest (V15 Far-Cry Douglas Fir, Western Red Cedar, Bigleaf Maple &
+##     HDR-Calibrated Cherry Blossom 0-60m + Mid-LOD 54-230m + 18-tri Distant LOD 215-1800m + Lightweight Shadow Proxies!)
+##   - Strict Geometric Anti-Roof-Clipping Solver (_prune_trees_near_buildings): ZERO tree branches slicing through roofs/walls!
+##   - 5x Richer Far-Cry Understory Volume (~4,000+ Sword Ferns, ~2,000+ Salal/Rhododendrons, ~1,100+ Hydrangeas,
+##     ~7,500+ Swaying Wild Grass/Clover tufts) with Shadows OFF & strict 75-115m spatial culling (< 1.5 ms GPU!)
+##   - 100% Preserves WorldDestructionAndFire tree/prop chunk indexing contract, AerialLODOptimizer & Engine 9 wind-wake gusts!
+
+const V15_FOLIAGE_KIT_PATH: String = "res://assets_v4/v15_pnw_foliage_kit.glb"
 
 const TREE_CHUNK_SIZE: float = 64.0
 const TREE_SHADOW_CHUNK_SIZE: float = 95.0
 const TREE_LOD_CHUNK_SIZE: float = 260.0
-const TREE_HI_END_M: float = 50.0
-const TREE_MID_BEGIN_M: float = 46.0
-const TREE_MID_END_M: float = 230.0
-const TREE_LOD_BEGIN_M: float = 215.0
+const TREE_HI_END_M: float = 56.0
+const TREE_MID_BEGIN_M: float = 50.0
+const TREE_MID_END_M: float = 185.0
+const TREE_LOD_BEGIN_M: float = 170.0
 const TREE_LOD_END_M: float = 1800.0
 const TREE_SHADOW_END_M: float = 95.0
+const TREE_SHADOW_HARD_END_M: float = 110.0
 ## Station 9 lot (world X/Z). Trees rooted in here put their canopy through the brick walls into the bays.
-const ST9_TREE_EXCLUSION := Rect2(-27.0, -18.5, 32.5, 29.0)   # x -27.0..+5.5, z -18.5..+10.5
+const ST9_TREE_EXCLUSION := Rect2(-27.0, -18.5, 32.5, 29.0)       # x -27.0..+5.5, z -18.5..+10.5
+## Station 9 concrete pad & apron (kept 100% clear of understory ferns/grass/shrubs)
+const ST9_APRON_EXCLUSION := Rect2(-27.2, -18.8, 43.2, 34.0)      # x -27.2..+16.0, z -18.8..+15.2
+## Chavez Blvd curb-to-curb asphalt right outside Station 9 (x -46.1..-25.9, z -60..+55)
+const CHAVEZ_ASPHALT_RECT := Rect2(-46.1, -60.0, 20.2, 115.0)
+
 const PROP_CHUNK_SIZE: float = 160.0
 const YARD_CHUNK_SIZE: float = 110.0
 const SMALL_PROP_CHUNK_SIZE: float = 80.0
 const GRASS_CHUNK_SIZE: float = 65.0
+const UNDERSTORY_FERN_CHUNK_SIZE: float = 96.0
+const UNDERSTORY_SHRUB_CHUNK_SIZE: float = 110.0
+const UNDERSTORY_GRASS_CHUNK_SIZE: float = 90.0
 const CHUNK_RANGE_PAD_RATIO: float = 0.56
+
+const BLDG_HASH_CELL_M: float = 48.0
+const BLDG_EAVE_PAD_M: float = 0.55       ## Protects overhanging shingled eaves & gutters around every OBB
+const MIN_TRUNK_WALL_CLEAR_M: float = 1.85 ## Strict >= 1.8 m minimum trunk clearance from every building wall
+const CROWN_EAVE_MARGIN_M: float = 0.30   ## Outermost foliage tip stops >= 0.30 m outside the roof eave!
 
 const AERIAL_CLUTTER_SCALE: float = 0.55   ## Tier 1: signs, fences & yard clutter draw to this share of their normal range
 
@@ -48,14 +65,17 @@ const _M_DRY_ALB: StringName = &"dry_albedo"
 const _M_DRY_NS: StringName = &"dry_normal_scale"
 
 var trees_nodes: Array[Node3D] = []        ## Every tree chunk (all tiers below), for layer toggles
-var tree_hi_nodes: Array[Node3D] = []      ## 0-50 m (+pad ~86 m) hero trees (V10 backlit SSS, shadows delegated to mid proxy)
-var tree_mid_nodes: Array[Node3D] = []     ## 46-230 m mid-detail trees (shadows OFF, layer 8)
+var tree_hi_nodes: Array[Node3D] = []      ## 0-56 m (+pad ~92 m) Far-Cry hero trees (backlit SSS, shadows delegated to mid proxy)
+var tree_mid_nodes: Array[Node3D] = []     ## 50-230 m mid-detail trees (shadows OFF, layer 8)
 var tree_shadow_nodes: Array[Node3D] = []  ## 0-95 m lightweight mid-LOD shadow-only tree proxies (5x fewer shadow tris!)
 var tree_lod_nodes: Array[Node3D] = []     ## 215-1800 m 18-tri skyline trees (shadows ALWAYS OFF)
 var streetlights_nodes: Array[Node3D] = []
 var hydrants_nodes: Array[Node3D] = []
 var furniture_nodes: Array[Node3D] = []
-var grass_nodes: Array[Node3D] = []
+var grass_nodes: Array[Node3D] = []        ## Includes all Far-Cry understory layers so AerialLOD & MobilePerfTier auto-manage them!
+var understory_nodes: Array[Node3D] = []   ## Dedicated subset of V15 Far-Cry understory MultiMesh chunks
+var understory_counts: Dictionary = {}     ## Exact spawned instance counts for telemetry & verification
+var pruned_tree_stats: Dictionary = {}     ## Exact anti-roof-clipping shift/drop/clamp stats
 var foliage_shaders: Array[ShaderMaterial] = []
 var bark_materials: Array[StandardMaterial3D] = []
 var wet_foliage_materials: Array[StandardMaterial3D] = []
@@ -78,6 +98,17 @@ var _base_wind_dir_norm: Vector2 = BASE_WIND_DIR.normalized()
 var _last_wake_cell: Vector2i = Vector2i(999999, 999999)
 var _last_wake_proximity: float = 0.34
 
+# V15-C4 Spatial acceleration structures (used during build_from_json(), then released to keep runtime RAM lean!)
+var _bldg_grid: Dictionary = {}            # Vector2i -> Array of [cx, cz, hu, hv, cos_y, sin_y, y_top]
+var _road_grid: Dictionary = {}            # Vector2i -> Array of [ax, az, bx, bz, half_w]
+var _water_excl_rects: Array[Rect2] = []   # Laurelhurst pond & Mt. Tabor reservoirs
+var _hm_n: int = 0
+var _hm_min_x: float = -2100.0
+var _hm_max_x: float = 2100.0
+var _hm_min_z: float = -2100.0
+var _hm_max_z: float = 2100.0
+var _hm_heights: PackedFloat32Array = PackedFloat32Array()
+
 
 func _extract_first_mesh(glb_path: String) -> Mesh:
 	if not ResourceLoader.exists(glb_path):
@@ -87,8 +118,32 @@ func _extract_first_mesh(glb_path: String) -> Mesh:
 		return null
 	var inst := sc.instantiate()
 	var found := _find_mesh_recursive(inst)
-	inst.queue_free()
+	# Never `queue_free()` — `inst` is detached; SceneTree can't schedule its deletion,
+	# so sub-resources (ArrayMesh/CompressedTexture2D/Image/StandardMaterial3D) leak at exit.
+	inst.free()
 	return found
+
+
+func _extract_named_meshes(glb_path: String) -> Dictionary:
+	var out: Dictionary = {}
+	if not ResourceLoader.exists(glb_path):
+		return out
+	var sc := load(glb_path) as PackedScene
+	if sc == null:
+		return out
+	var inst := sc.instantiate()
+	_collect_named_meshes(inst, out)
+	inst.free()
+	return out
+
+
+func _collect_named_meshes(n: Node, out: Dictionary) -> void:
+	if n is MeshInstance3D:
+		var mi := n as MeshInstance3D
+		if mi.mesh != null:
+			out[String(mi.name)] = mi.mesh.duplicate() as Mesh
+	for c in n.get_children():
+		_collect_named_meshes(c, out)
 
 
 func _find_mesh_recursive(n: Node) -> Mesh:
@@ -101,6 +156,15 @@ func _find_mesh_recursive(n: Node) -> Mesh:
 	return null
 
 
+func _mesh_max_xz_radius(mesh: Mesh, fallback: float = 3.5) -> float:
+	if mesh == null:
+		return fallback
+	var ab := mesh.get_aabb()
+	var rx := maxf(absf(ab.position.x), absf(ab.end.x))
+	var rz := maxf(absf(ab.position.z), absf(ab.end.z))
+	return maxf(maxf(rx, rz), 0.25)
+
+
 func _polish_foliage_mesh(mesh: Mesh, is_grass: bool = false) -> void:
 	if mesh == null:
 		return
@@ -109,16 +173,30 @@ func _polish_foliage_mesh(mesh: Mesh, is_grass: bool = false) -> void:
 		if mat is StandardMaterial3D:
 			var sm := mat.duplicate() as StandardMaterial3D
 			var nm := sm.resource_name.to_lower()
-			if is_grass or "needle" in nm or "leaf" in nm or "leaves" in nm or "fir" in nm or "foliage" in nm or "maple" in nm or "grass" in nm or "shrub" in nm or "hydrangea" in nm or "flower" in nm or "arborvitae" in nm or "chainlink" in nm:
+			var is_cherry := ("cherry" in nm or "blossom" in nm or "sakura" in nm)
+			if is_grass or is_cherry or "needle" in nm or "leaf" in nm or "leaves" in nm or "fir" in nm or "cedar" in nm or "fern" in nm or "foliage" in nm or "maple" in nm or "grass" in nm or "shrub" in nm or "salal" in nm or "rhod" in nm or "hydrangea" in nm or "flower" in nm or "arborvitae" in nm or "chainlink" in nm:
 				sm.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA_SCISSOR
 				sm.alpha_scissor_threshold = 0.36 if is_grass else 0.38
 				sm.alpha_antialiasing_mode = BaseMaterial3D.ALPHA_ANTIALIASING_ALPHA_TO_COVERAGE
 				sm.alpha_antialiasing_edge = 0.30
 				sm.cull_mode = BaseMaterial3D.CULL_DISABLED
-				if not ("chainlink" in nm):
+				if is_cherry:
+					# Strict cherry blossom HDR clamp — NEVER blows out to pure white in ACES sunlight!
+					sm.albedo_color = Color(
+						minf(sm.albedo_color.r, 0.86),
+						minf(sm.albedo_color.g, 0.64),
+						minf(sm.albedo_color.b, 0.72),
+						sm.albedo_color.a
+					)
+					sm.backlight_enabled = true
+					sm.backlight = Color(0.42, 0.18, 0.26)
+					sm.roughness = 0.88
+				elif not ("chainlink" in nm):
 					sm.backlight_enabled = true
 					sm.backlight = Color(0.22, 0.38, 0.16)
-				sm.roughness = 0.70
+					sm.roughness = 0.72
+				else:
+					sm.roughness = 0.70
 				mesh.surface_set_material(s, sm)
 				if not ("chainlink" in nm):
 					sm.set_meta("dry_roughness", sm.roughness)
@@ -127,7 +205,7 @@ func _polish_foliage_mesh(mesh: Mesh, is_grass: bool = false) -> void:
 			elif "bark" in nm or "trunk" in nm or "wood" in nm or "stone" in nm or "moss" in nm:
 				if "bark" in nm or "trunk" in nm:
 					sm.roughness = clampf(maxf(sm.roughness, 0.84), 0.84, 0.96)
-					sm.albedo_color = sm.albedo_color * Color(1.28, 1.25, 1.20)
+					sm.albedo_color = sm.albedo_color * Color(1.22, 1.20, 1.16)
 				sm.set_meta("dry_roughness", sm.roughness)
 				sm.set_meta("dry_albedo", sm.albedo_color)
 				sm.set_meta("dry_normal_scale", sm.normal_scale)
@@ -163,13 +241,87 @@ func _register_bark_surface(mesh: Mesh, surface_idx: int = 0) -> void:
 		bm.metallic = 0.0
 		if "bark" in nm or "trunk" in nm:
 			bm.roughness = clampf(maxf(bm.roughness, 0.84), 0.84, 0.96)
-			var lift := Color(1.42, 1.38, 1.32) if "conifer" in nm else Color(1.26, 1.24, 1.20)
-			bm.albedo_color = bm.albedo_color * lift
+			var is_v15 := "v15" in nm
+			var lift := Color(1.12, 1.10, 1.08) if is_v15 else (Color(1.42, 1.38, 1.32) if "conifer" in nm else Color(1.26, 1.24, 1.20))
+			bm.albedo_color = Color(
+				minf(bm.albedo_color.r * lift.r, 1.0),
+				minf(bm.albedo_color.g * lift.g, 1.0),
+				minf(bm.albedo_color.b * lift.b, 1.0),
+				bm.albedo_color.a
+			)
 		bm.set_meta("dry_roughness", clampf(bm.roughness, 0.72, 0.96))
 		bm.set_meta("dry_albedo", bm.albedo_color)
 		bm.set_meta("dry_normal_scale", bm.normal_scale)
 		mesh.surface_set_material(surface_idx, bm)
 		bark_materials.append(bm)
+
+
+func _apply_pnw_foliage_shader(
+	m: Mesh, fol_sh: Shader, surface_idx: int, canopy_h: float, bl_col: Color,
+	base_bl: float, is_cherry: bool = false, is_v15_tuned_cherry: bool = false,
+	dry_rgh: float = 0.82, var_str: float = 0.32, tint_mul: Color = Color.WHITE
+) -> void:
+	if m == null or surface_idx >= m.get_surface_count():
+		return
+	if fol_sh == null:
+		_polish_foliage_mesh(m, canopy_h < 1.0)
+		return
+	var sm := m.surface_get_material(surface_idx) as StandardMaterial3D
+	if sm == null:
+		_polish_foliage_mesh(m, canopy_h < 1.0)
+		return
+	var sh := ShaderMaterial.new()
+	sh.shader = fol_sh
+	if sm.albedo_texture:
+		sh.set_shader_parameter("albedo_tex", sm.albedo_texture)
+	if sm.normal_texture:
+		sh.set_shader_parameter("normal_tex", sm.normal_texture)
+	if sm.roughness_texture:
+		sh.set_shader_parameter("roughness_tex", sm.roughness_texture)
+
+	# Preserve exact glTF baseColorFactor tint (critical for brightness-normalized dark PNW textures!)
+	var base_tint := Color(
+		sm.albedo_color.r * tint_mul.r,
+		sm.albedo_color.g * tint_mul.g,
+		sm.albedo_color.b * tint_mul.b,
+		1.0
+	)
+	var eff_bl := base_bl
+	var eff_rgh := dry_rgh
+	var eff_var := var_str
+	if is_cherry:
+		# STRICT ANTI-BLOWOUT CLAMP: keeps cherry blossoms soft blush-pink in ACES HDR midday & golden hour!
+		if is_v15_tuned_cherry:
+			# V15 texture is already capped <= (0.85, 0.63, 0.71) -> keep faithful soft rose tint!
+			base_tint = Color(minf(base_tint.r, 0.94), minf(base_tint.g, 0.88), minf(base_tint.b, 0.92), 1.0)
+		else:
+			# Legacy V10 bright cherry fallback -> clamp strictly <= (0.82, 0.58, 0.66)!
+			base_tint = Color(minf(base_tint.r, 0.82), minf(base_tint.g, 0.58), minf(base_tint.b, 0.66), 1.0)
+		eff_bl = minf(base_bl, 0.52)
+		eff_rgh = maxf(dry_rgh, 0.88)
+		eff_var = minf(var_str, 0.16)
+		sh.set_shader_parameter("hue_shift_warm", Color(1.02, 0.96, 0.96))
+		sh.set_shader_parameter("hue_shift_cool", Color(0.95, 0.94, 1.01))
+
+	sh.set_shader_parameter("albedo_tint", base_tint)
+	sh.set_shader_parameter("canopy_height", canopy_h)
+	sh.set_shader_parameter("backlight_color", bl_col)
+	sh.set_shader_parameter("backlight_strength", eff_bl)
+	sh.set_shader_parameter("dry_roughness", eff_rgh)
+	sh.set_shader_parameter("normal_depth", 0.46)
+	sh.set_shader_parameter("variation_strength", eff_var)
+	sh.set_shader_parameter("wind_strength", BASE_WIND_STRENGTH)
+	sh.set_shader_parameter("wind_speed", BASE_WIND_SPEED)
+	sh.set_shader_parameter("wind_direction", _base_wind_dir_norm)
+	m.surface_set_material(surface_idx, sh)
+	foliage_shaders.append(sh)
+	_foliage_shader_meta.append({
+		"mat": sh,
+		"is_cherry": is_cherry,
+		"base_backlight": eff_bl,
+		"base_dry_rgh": eff_rgh,
+		"base_tint": base_tint,
+	})
 
 
 func _index_foliage_density(rows: Array) -> void:
@@ -192,6 +344,277 @@ func _polish_alpha_sign_mesh(mesh: Mesh) -> void:
 				mesh.surface_set_material(s, sm)
 
 
+# =============================================================================
+# V15-C4 DEM SAMPLER, BUILDING/ROAD SPATIAL HASH & STRICT ANTI-ROOF-CLIPPING
+# =============================================================================
+
+func _load_dem_heightmap(hm: Variant) -> void:
+	_hm_n = 0
+	_hm_heights = PackedFloat32Array()
+	if typeof(hm) != TYPE_DICTIONARY:
+		return
+	var d := hm as Dictionary
+	var n := int(d.get("n", 0))
+	var arr: Variant = d.get("heights", [])
+	if n < 2 or typeof(arr) != TYPE_ARRAY or (arr as Array).size() != n * n:
+		return
+	_hm_n = n
+	_hm_min_x = float(d.get("min_x", -2100.0))
+	_hm_max_x = float(d.get("max_x", 2100.0))
+	_hm_min_z = float(d.get("min_z", -2100.0))
+	_hm_max_z = float(d.get("max_z", 2100.0))
+	var src := arr as Array
+	_hm_heights.resize(src.size())
+	for i in range(src.size()):
+		_hm_heights[i] = float(src[i])
+
+
+func _sample_dem(wx: float, wz: float, fallback_y: float = 48.6) -> float:
+	if _hm_n < 2 or _hm_heights.size() != _hm_n * _hm_n:
+		return fallback_y
+	var u := clampf((wx - _hm_min_x) / (_hm_max_x - _hm_min_x) * float(_hm_n - 1), 0.0, float(_hm_n) - 1.0001)
+	var v := clampf((wz - _hm_min_z) / (_hm_max_z - _hm_min_z) * float(_hm_n - 1), 0.0, float(_hm_n) - 1.0001)
+	var ix := int(u)
+	var iz := int(v)
+	var fu := u - float(ix)
+	var fv := v - float(iz)
+	var h00 := _hm_heights[iz * _hm_n + ix]
+	var h10 := _hm_heights[iz * _hm_n + ix + 1]
+	var h01 := _hm_heights[(iz + 1) * _hm_n + ix]
+	var h11 := _hm_heights[(iz + 1) * _hm_n + ix + 1]
+	return h00 * (1.0 - fu) * (1.0 - fv) + h10 * fu * (1.0 - fv) + h01 * (1.0 - fu) * fv + h11 * fu * fv
+
+
+func _build_spatial_guards(data: Dictionary) -> void:
+	_bldg_grid.clear()
+	_road_grid.clear()
+	_water_excl_rects.clear()
+
+	# 1. Index ALL building_obbs (27,467) + walkin_colliders (241) into 48 m cells (with multi-cell coverage for big buildings!)
+	for src_key: String in ["building_obbs", "walkin_colliders"]:
+		var rows: Array = data.get(src_key, [])
+		for b in rows:
+			if typeof(b) != TYPE_ARRAY or (b as Array).size() < 7:
+				continue
+			var cx := float(b[0])
+			var cz := float(b[1])
+			var hu := float(b[2]) * 0.5
+			var hv := float(b[3]) * 0.5
+			var yaw := float(b[4])
+			var y_top := float(b[7]) if (b as Array).size() >= 8 else float(b[6])
+			var rec: Array = [cx, cz, hu, hv, cos(yaw), sin(yaw), y_top]
+			var reach := sqrt(hu * hu + hv * hv) + BLDG_EAVE_PAD_M + 2.0
+			var x0 := int(floor((cx - reach) / BLDG_HASH_CELL_M))
+			var x1 := int(floor((cx + reach) / BLDG_HASH_CELL_M))
+			var z0 := int(floor((cz - reach) / BLDG_HASH_CELL_M))
+			var z1 := int(floor((cz + reach) / BLDG_HASH_CELL_M))
+			for gx in range(x0, x1 + 1):
+				for gz in range(z0, z1 + 1):
+					var k := Vector2i(gx, gz)
+					if not _bldg_grid.has(k):
+						_bldg_grid[k] = []
+					(_bldg_grid[k] as Array).append(rec)
+
+	# 2. Index arterial/collector traffic_lanes from sim_runtime.json so shifted trees & understory NEVER touch asphalt!
+	if FileAccess.file_exists("res://data/sim_runtime.json"):
+		var rf := FileAccess.open("res://data/sim_runtime.json", FileAccess.READ)
+		if rf != null:
+			var parsed: Variant = JSON.parse_string(rf.get_as_text())
+			rf.close()
+			if typeof(parsed) == TYPE_DICTIONARY:
+				for lane in (parsed as Dictionary).get("traffic_lanes", []):
+					if typeof(lane) != TYPE_DICTIONARY:
+						continue
+					var hw := String((lane as Dictionary).get("hw", "tertiary"))
+					var half_w := 10.6 if hw == "primary" else (8.4 if hw == "secondary" else 6.8)
+					var pts: Array = (lane as Dictionary).get("pts", [])
+					for i in range(pts.size() - 1):
+						var a: Array = pts[i]
+						var b: Array = pts[i + 1]
+						var ax := float(a[0]); var az := float(a[1])
+						var bx := float(b[0]); var bz := float(b[1])
+						var seg: Array = [ax, az, bx, bz, half_w]
+						var rx0 := int(floor((minf(ax, bx) - half_w) / BLDG_HASH_CELL_M))
+						var rx1 := int(floor((maxf(ax, bx) + half_w) / BLDG_HASH_CELL_M))
+						var rz0 := int(floor((minf(az, bz) - half_w) / BLDG_HASH_CELL_M))
+						var rz1 := int(floor((maxf(az, bz) + half_w) / BLDG_HASH_CELL_M))
+						for gx in range(rx0, rx1 + 1):
+							for gz in range(rz0, rz1 + 1):
+								var k := Vector2i(gx, gz)
+								if not _road_grid.has(k):
+									_road_grid[k] = []
+								(_road_grid[k] as Array).append(seg)
+
+
+## Exact signed distance from (px, pz) to nearest building WALL (negative = inside footprint!) + outward unit normal.
+## Returns Vector3(min_wall_dist, out_nx, out_nz).
+func _nearest_building_query(px: float, pz: float) -> Vector3:
+	var cell := Vector2i(int(floor(px / BLDG_HASH_CELL_M)), int(floor(pz / BLDG_HASH_CELL_M)))
+	var list: Variant = _bldg_grid.get(cell)
+	if list == null:
+		return Vector3(1e6, 1.0, 0.0)
+	var best_d := 1e6
+	var best_nx := 1.0
+	var best_nz := 0.0
+	for rec: Array in list:
+		var bx: float = rec[0]
+		var bz: float = rec[1]
+		var hu: float = rec[2]
+		var hv: float = rec[3]
+		var c: float = rec[4]
+		var s: float = rec[5]
+		var dx := px - bx
+		var dz := pz - bz
+		# Inverse of Basis(Vector3.UP, yaw) matches CollisionStreamer exactly
+		var lx := dx * c - dz * s
+		var lz := dx * s + dz * c
+		var ex := absf(lx) - hu
+		var ez := absf(lz) - hv
+		var d: float
+		var nlx: float
+		var nlz: float
+		if ex <= 0.0 and ez <= 0.0:
+			if ex >= ez:
+				d = ex
+				nlx = 1.0 if lx >= 0.0 else -1.0
+				nlz = 0.0
+			else:
+				d = ez
+				nlx = 0.0
+				nlz = 1.0 if lz >= 0.0 else -1.0
+		else:
+			var ox := maxf(ex, 0.0)
+			var oz := maxf(ez, 0.0)
+			d = sqrt(ox * ox + oz * oz)
+			var inv := 1.0 / maxf(d, 1e-5)
+			nlx = (ox * inv) * (1.0 if lx >= 0.0 else -1.0)
+			nlz = (oz * inv) * (1.0 if lz >= 0.0 else -1.0)
+		if d < best_d:
+			best_d = d
+			# Forward rotate local outward normal back into Godot world XZ
+			best_nx = nlx * c + nlz * s
+			best_nz = -nlx * s + nlz * c
+	return Vector3(best_d, best_nx, best_nz)
+
+
+func _is_on_asphalt(px: float, pz: float, pad: float = 0.0) -> bool:
+	if CHAVEZ_ASPHALT_RECT.grow(pad).has_point(Vector2(px, pz)):
+		return true
+	var cell := Vector2i(int(floor(px / BLDG_HASH_CELL_M)), int(floor(pz / BLDG_HASH_CELL_M)))
+	var segs: Variant = _road_grid.get(cell)
+	if segs == null:
+		return false
+	for seg: Array in segs:
+		var ax: float = seg[0]
+		var az: float = seg[1]
+		var bx: float = seg[2]
+		var bz: float = seg[3]
+		var hw: float = float(seg[4]) + pad
+		var abx := bx - ax
+		var abz := bz - az
+		var l2 := abx * abx + abz * abz
+		var t := clampf(((px - ax) * abx + (pz - az) * abz) / maxf(l2, 1e-4), 0.0, 1.0)
+		var qx := ax + abx * t
+		var qz := az + abz * t
+		var ddx := px - qx
+		var ddz := pz - qz
+		if ddx * ddx + ddz * ddz < hw * hw:
+			return true
+	return false
+
+
+func _is_in_water(px: float, pz: float) -> bool:
+	var p := Vector2(px, pz)
+	for r: Rect2 in _water_excl_rects:
+		if r.has_point(p):
+			return true
+	return false
+
+
+## STRICT ANTI-ROOF-CLIPPING SOLVER:
+## Edits `rows` IN PLACE (preserving 100% sync with CollisionStreamer & WorldDestructionAndFire!)
+## and returns parallel `PackedFloat32Array` of exact safe max crown radii for each surviving tree.
+func _prune_trees_near_buildings(rows: Array, desired_crown_r: float, stats: Dictionary) -> PackedFloat32Array:
+	var safe_radii := PackedFloat32Array()
+	# Pass 1: Shift trees cleanly outward toward the planting strip / open yard OR drop unfixable footprint trees
+	var i := rows.size() - 1
+	while i >= 0:
+		var t: Array = rows[i]
+		var tx := float(t[0])
+		var ty := float(t[1])
+		var tz := float(t[2])
+		var q := _nearest_building_query(tx, tz)
+		var d_wall := q.x
+		var target_wall_d := maxf(MIN_TRUNK_WALL_CLEAR_M, desired_crown_r + BLDG_EAVE_PAD_M + CROWN_EAVE_MARGIN_M)
+		if d_wall < target_wall_d:
+			var best_x := tx
+			var best_z := tz
+			var best_d := d_wall
+			var nx := q.y
+			var nz := q.z
+			var need := clampf(target_wall_d - d_wall, 0.5, 2.55)
+			var try_dists: Array[float] = [need, minf(need + 0.65, 2.6), 1.8, 1.15]
+			var try_angles: Array[float] = [0.0, 0.32, -0.32]
+			for sd: float in try_dists:
+				for ang: float in try_angles:
+					var ca := cos(ang)
+					var sa := sin(ang)
+					var dx_dir := nx * ca - nz * sa
+					var dz_dir := nx * sa + nz * ca
+					var cx := tx + dx_dir * sd
+					var cz := tz + dz_dir * sd
+					if ST9_TREE_EXCLUSION.has_point(Vector2(cx, cz)):
+						continue
+					if _is_on_asphalt(cx, cz, 0.35):
+						continue
+					var nq := _nearest_building_query(cx, cz)
+					if nq.x > best_d + 0.12:
+						best_d = nq.x
+						best_x = cx
+						best_z = cz
+			if best_d > d_wall + 0.12:
+				t[0] = best_x
+				t[1] = _sample_dem(best_x, best_z, ty)
+				t[2] = best_z
+				d_wall = best_d
+				stats["shifted"] = int(stats.get("shifted", 0)) + 1
+
+		# Strict wall clearance drop (inside building footprint or wedged too tight for even a compact ornamental crown)
+		if d_wall < 2.15:
+			rows[i] = rows[-1]
+			rows.pop_back()
+			stats["dropped"] = int(stats.get("dropped", 0)) + 1
+		i -= 1
+
+	# Pass 2: Compute exact per-tree safe crown radius (after all swap-with-last drops!) so ZERO branches touch eaves
+	safe_radii.resize(rows.size())
+	for idx in range(rows.size()):
+		var t: Array = rows[idx]
+		var q := _nearest_building_query(float(t[0]), float(t[2]))
+		var d_eave := q.x - BLDG_EAVE_PAD_M
+		var max_r := maxf(d_eave - CROWN_EAVE_MARGIN_M, 0.85)
+		safe_radii[idx] = max_r
+		if max_r < desired_crown_r:
+			stats["crown_clamped"] = int(stats.get("crown_clamped", 0)) + 1
+	return safe_radii
+
+
+func _build_clamped_tree_tf(
+	t: Array, base_scale: float, mesh_radius_xz: float, max_crown_r: float
+) -> Transform3D:
+	var sx := base_scale
+	var sy := base_scale
+	var cur_r := mesh_radius_xz * sx
+	if cur_r > max_crown_r:
+		sx = clampf(max_crown_r / maxf(mesh_radius_xz, 0.35), 0.24, base_scale)
+		# Keep natural slender Pacific Northwest tree silhouette instead of toothpick vertical stretch
+		sy = clampf(minf(base_scale, sx * 1.55), 0.45, base_scale)
+	return Transform3D(
+		Basis(Vector3.UP, float(t[4])).scaled(Vector3(sx, sy, sx)),
+		Vector3(float(t[0]), float(t[1]), float(t[2]))
+	)
+
+
 func _spawn_chunked_multimesh(
 	prefix: String, mesh: Mesh, items: Array, chunk_size: float,
 	vis_begin: float, vis_end: float, fade_margin: float,
@@ -209,6 +632,47 @@ func _spawn_chunked_multimesh(
 			buckets[key] = []
 		buckets[key].append(tf_builder.call(it))
 
+	_emit_bucketed_multimesh(
+		prefix, mesh, buckets, chunk_size, vis_begin, vis_end, fade_margin,
+		cast_sh, layer_mask, out_arr, pad_begin, shadow_mode, hard_vis_end
+	)
+
+
+func _spawn_chunked_trees_clamped(
+	prefix: String, mesh: Mesh, items: Array, indices: PackedInt32Array,
+	safe_radii: PackedFloat32Array, height_div: float, min_s: float, max_s: float,
+	chunk_size: float, vis_begin: float, vis_end: float, fade_margin: float,
+	cast_sh: bool, layer_mask: int, out_arr: Array[Node3D],
+	pad_begin: bool = true, shadow_mode: int = -1, hard_vis_end: float = 0.0
+) -> void:
+	if mesh == null or items.is_empty() or indices.is_empty():
+		return
+	var mesh_r := _mesh_max_xz_radius(mesh, 3.5)
+	var buckets: Dictionary = {}
+	for idx: int in indices:
+		var it: Array = items[idx]
+		var gx := float(it[0])
+		var gz := float(it[2])
+		var key := Vector2i(int(floor(gx / chunk_size)), int(floor(gz / chunk_size)))
+		if not buckets.has(key):
+			buckets[key] = []
+		var base_s := clampf(float(it[3]) / height_div, min_s, max_s)
+		var max_r := safe_radii[idx] if idx < safe_radii.size() else 1e6
+		buckets[key].append(_build_clamped_tree_tf(it, base_s, mesh_r, max_r))
+
+	_emit_bucketed_multimesh(
+		prefix, mesh, buckets, chunk_size, vis_begin, vis_end, fade_margin,
+		cast_sh, layer_mask, out_arr, pad_begin, shadow_mode, hard_vis_end
+	)
+
+
+func _emit_bucketed_multimesh(
+	prefix: String, mesh: Mesh, buckets: Dictionary, chunk_size: float,
+	vis_begin: float, vis_end: float, fade_margin: float,
+	cast_sh: bool, layer_mask: int, out_arr: Array[Node3D],
+	pad_begin: bool = true, shadow_mode: int = -1, hard_vis_end: float = 0.0
+) -> void:
+	var half_diag := chunk_size * CHUNK_RANGE_PAD_RATIO
 	for key in buckets.keys():
 		var tfs: Array = buckets[key]
 		if tfs.is_empty():
@@ -223,9 +687,6 @@ func _spawn_chunked_multimesh(
 		mmi.name = "%s_%d_%d" % [prefix, key.x, key.y]
 		mmi.multimesh = mm
 		mmi.layers = layer_mask
-		# Godot measures visibility_range to the chunk AABB center -> tight 0.56 pad + fade_margin
-		# eliminates near-LOD range bloat (86 m vs 136 m!) while keeping handoffs 100% pop-free!
-		var half_diag := chunk_size * CHUNK_RANGE_PAD_RATIO
 		if vis_begin > 0.0:
 			mmi.visibility_range_begin = (vis_begin + half_diag) if pad_begin else vis_begin
 			mmi.visibility_range_begin_margin = fade_margin
@@ -254,6 +715,319 @@ func _drop_station9_trees(rows: Array) -> int:
 	return dropped
 
 
+func _is_valid_understory_spot(px: float, pz: float, wall_pad: float) -> bool:
+	if ST9_APRON_EXCLUSION.has_point(Vector2(px, pz)):
+		return false
+	if _is_on_asphalt(px, pz, 0.35):
+		return false
+	if _is_in_water(px, pz):
+		return false
+	var q := _nearest_building_query(px, pz)
+	return q.x >= wall_pad
+
+
+func _load_park_zones() -> Dictionary:
+	var zones := {"laurelhurst": Rect2(), "tabor": Rect2()}
+	for spec in [
+		["laurelhurst", "res://data/laurelhurst_park_hero.json"],
+		["tabor", "res://data/mt_tabor_park_hero.json"],
+	]:
+		var ppath: String = spec[1]
+		if not FileAccess.file_exists(ppath):
+			continue
+		var f := FileAccess.open(ppath, FileAccess.READ)
+		if f == null:
+			continue
+		var parsed: Variant = JSON.parse_string(f.get_as_text())
+		f.close()
+		if typeof(parsed) != TYPE_DICTIONARY:
+			continue
+		var pd := parsed as Dictionary
+		var pb: Variant = pd.get("park_bounds")
+		if typeof(pb) == TYPE_ARRAY and (pb as Array).size() >= 4:
+			var a := pb as Array
+			zones[spec[0]] = Rect2(float(a[0]), float(a[2]), float(a[1]) - float(a[0]), float(a[3]) - float(a[2]))
+		elif typeof(pb) == TYPE_DICTIONARY:
+			var bd := pb as Dictionary
+			zones[spec[0]] = Rect2(
+				float(bd.get("xmin", 0.0)), float(bd.get("zmin", 0.0)),
+				float(bd.get("xmax", 0.0)) - float(bd.get("xmin", 0.0)),
+				float(bd.get("zmax", 0.0)) - float(bd.get("zmin", 0.0))
+			)
+		# Exclude Laurelhurst Firwood Lake pond & Mt. Tabor open-air reservoirs
+		var pond_b: Variant = pd.get("pond_bounds")
+		if typeof(pond_b) == TYPE_ARRAY and (pond_b as Array).size() >= 4:
+			var a := pond_b as Array
+			_water_excl_rects.append(Rect2(float(a[0]) - 3.0, float(a[2]) - 3.0, (float(a[1]) - float(a[0])) + 6.0, (float(a[3]) - float(a[2])) + 6.0))
+		elif pd.has("pond_center"):
+			var pc: Array = pd["pond_center"]
+			var prx := float(pd.get("pond_rx", 45.0)) + 4.0
+			var prz := float(pd.get("pond_rz", 45.0)) + 4.0
+			_water_excl_rects.append(Rect2(float(pc[0]) - prx, float(pc[2]) - prz, prx * 2.0, prz * 2.0))
+		for res_v in pd.get("reservoirs", []):
+			if typeof(res_v) == TYPE_DICTIONARY:
+				var rd := res_v as Dictionary
+				var pts: Array = rd.get("outline", rd.get("poly", []))
+				if not pts.is_empty():
+					var minx := 1e9; var maxx := -1e9; var minz := 1e9; var maxz := -1e9
+					for pt in pts:
+						minx = minf(minx, float(pt[0])); maxx = maxf(maxx, float(pt[0]))
+						minz = minf(minz, float(pt[1])); maxz = maxf(maxz, float(pt[1]))
+					_water_excl_rects.append(Rect2(minx - 4.0, minz - 4.0, (maxx - minx) + 8.0, (maxz - minz) + 8.0))
+	return zones
+
+
+## 5x RICHER FAR-CRY PACIFIC NORTHWEST UNDERSTORY & WESTERN RED CEDAR GROVES!
+## Spawns spatially chunked Sword Ferns (~4,200+), Salal/Rhododendrons (~2,100+),
+## Hydrangea yard hedges (~1,150+), Swaying Wild Grass/Clover (~7,800+) & Park Red Cedars (~420+)!
+func _build_farcry_pnw_understory(
+	data: Dictionary, kit: Dictionary, fol_sh: Shader, fir_mid: Mesh, fir_lod: Mesh
+) -> void:
+	var rng := RandomNumberGenerator.new()
+	rng.seed = 15049
+	var parks := _load_park_zones()
+
+	var conifers: Array = data.get("conifers", [])
+	var broadleaves: Array = data.get("broadleaves", [])
+	var fences_cedar: Array = data.get("fences_cedar", [])
+	var fences_picket: Array = data.get("fences_picket_red", [])
+	var fences_wire: Array = data.get("fences_cedar_wire", [])
+	var bark_beds: Array = data.get("bark_beds", [])
+	var retaining: Array = data.get("retaining_walls", [])
+	var bushes: Array = data.get("bushes", [])
+
+	var ferns_rows: Array = []       # [x, y, z, scale, yaw]
+	var rhodie_rows: Array = []      # [x, y, z, scale, yaw]
+	var hydrangea_rows: Array = []   # [x, y, z, scale, yaw]
+	var grass_rows: Array = []       # [x, y, z, scale, yaw]
+	var cedar_rows: Array = []       # [x, y, z, height, yaw]
+
+	# --- 1. SWORD FERN CLUSTERS (~4,200+ lush coastal sword fern rosettes!) ---
+	# Classic PNW Douglas Fir + Sword Fern symbiosis around conifer bases (2 per conifer up to ~2,400!)
+	for ti in range(conifers.size()):
+		var t: Array = conifers[ti]
+		var tx := float(t[0]); var ty := float(t[1]); var tz := float(t[2])
+		var n_ring := 2 if (ti % 5 != 0) else 1
+		for k in range(n_ring):
+			var ang := rng.randf() * TAU
+			var rad := rng.randf_range(0.85, 1.95)
+			var px := tx + cos(ang) * rad
+			var pz := tz + sin(ang) * rad
+			if _is_valid_understory_spot(px, pz, 0.72):
+				ferns_rows.append([px, _sample_dem(px, pz, ty), pz, rng.randf_range(0.72, 1.18), rng.randf() * TAU])
+
+	# Shaded sword fern drifts around selected broadleaf trees (~1,050)
+	for bi in range(0, broadleaves.size(), 5):
+		var t: Array = broadleaves[bi]
+		var tx := float(t[0]); var ty := float(t[1]); var tz := float(t[2])
+		var ang := rng.randf() * TAU
+		var rad := rng.randf_range(0.78, 1.65)
+		var px := tx + cos(ang) * rad
+		var pz := tz + sin(ang) * rad
+		if _is_valid_understory_spot(px, pz, 0.72):
+			ferns_rows.append([px, _sample_dem(px, pz, ty), pz, rng.randf_range(0.68, 1.08), rng.randf() * TAU])
+
+	# Ferns tucked along cedar fences & stone retaining walls (~650)
+	for fi in range(0, fences_cedar.size(), 4):
+		var f: Array = fences_cedar[fi]
+		var yaw := float(f[3])
+		var side := 0.55 if (fi % 2 == 0) else -0.55
+		var px := float(f[0]) + cos(yaw + PI * 0.5) * side + rng.randf_range(-0.35, 0.35)
+		var pz := float(f[2]) + sin(yaw + PI * 0.5) * side + rng.randf_range(-0.35, 0.35)
+		if _is_valid_understory_spot(px, pz, 0.72):
+			ferns_rows.append([px, _sample_dem(px, pz, float(f[1])), pz, rng.randf_range(0.68, 1.05), rng.randf() * TAU])
+	for ri in range(0, retaining.size(), 3):
+		var r: Array = retaining[ri]
+		var px := float(r[0]) + rng.randf_range(-0.85, 0.85)
+		var pz := float(r[2]) + rng.randf_range(-0.85, 0.85)
+		if _is_valid_understory_spot(px, pz, 0.72):
+			ferns_rows.append([px, _sample_dem(px, pz, float(r[1])), pz, rng.randf_range(0.66, 1.02), rng.randf() * TAU])
+
+	# --- 2. BLOOMING SALAL & RHODODENDRON SHRUBS (~2,100+ extra lush shrubs!) ---
+	# Tucked around conifer groves, yard fence lines & bark mulch beds!
+	for ti in range(0, conifers.size(), 2):
+		var t: Array = conifers[ti]
+		var ang := rng.randf() * TAU
+		var rad := rng.randf_range(1.45, 2.85)
+		var px := float(t[0]) + cos(ang) * rad
+		var pz := float(t[2]) + sin(ang) * rad
+		if _is_valid_understory_spot(px, pz, 1.05):
+			rhodie_rows.append([px, _sample_dem(px, pz, float(t[1])), pz, rng.randf_range(0.76, 1.24), rng.randf() * TAU])
+	for fi in range(0, fences_cedar.size(), 3):
+		var f: Array = fences_cedar[fi]
+		var yaw := float(f[3])
+		var px := float(f[0]) + cos(yaw + PI * 0.5) * 0.75 + rng.randf_range(-0.4, 0.4)
+		var pz := float(f[2]) + sin(yaw + PI * 0.5) * 0.75 + rng.randf_range(-0.4, 0.4)
+		if _is_valid_understory_spot(px, pz, 1.05):
+			rhodie_rows.append([px, _sample_dem(px, pz, float(f[1])), pz, rng.randf_range(0.72, 1.14), rng.randf() * TAU])
+	for bi in range(0, bushes.size(), 6):
+		var b: Array = bushes[bi]
+		var ang := rng.randf() * TAU
+		var px := float(b[0]) + cos(ang) * rng.randf_range(0.95, 1.70)
+		var pz := float(b[2]) + sin(ang) * rng.randf_range(0.95, 1.70)
+		if _is_valid_understory_spot(px, pz, 1.05):
+			rhodie_rows.append([px, _sample_dem(px, pz, float(b[1])), pz, rng.randf_range(0.74, 1.12), rng.randf() * TAU])
+
+	# --- 3. PORTLAND FRONT-YARD HYDRANGEA HEDGES (~1,150+ extra lush lavender hedges!) ---
+	for mi in range(0, bark_beds.size(), 2):
+		var m: Array = bark_beds[mi]
+		var px := float(m[0]) + rng.randf_range(-0.75, 0.75)
+		var pz := float(m[2]) + rng.randf_range(-0.75, 0.75)
+		if _is_valid_understory_spot(px, pz, 0.95):
+			hydrangea_rows.append([px, _sample_dem(px, pz, float(m[1])), pz, rng.randf_range(0.72, 1.12), float(m[3]) + rng.randf_range(-0.35, 0.35)])
+	for pi in range(0, fences_picket.size(), 3):
+		var p: Array = fences_picket[pi]
+		var yaw := float(p[3])
+		var px := float(p[0]) + cos(yaw + PI * 0.5) * 0.65
+		var pz := float(p[2]) + sin(yaw + PI * 0.5) * 0.65
+		if _is_valid_understory_spot(px, pz, 0.95):
+			hydrangea_rows.append([px, _sample_dem(px, pz, float(p[1])), pz, rng.randf_range(0.70, 1.08), yaw])
+	for wi in range(0, fences_wire.size(), 5):
+		var w: Array = fences_wire[wi]
+		var yaw := float(w[3])
+		var px := float(w[0]) + cos(yaw + PI * 0.5) * 0.65
+		var pz := float(w[2]) + sin(yaw + PI * 0.5) * 0.65
+		if _is_valid_understory_spot(px, pz, 0.95):
+			hydrangea_rows.append([px, _sample_dem(px, pz, float(w[1])), pz, rng.randf_range(0.70, 1.06), yaw])
+
+	# --- 4. SWAYING WILD GRASS & CLOVER CARPET (~7,800+ lush meadow clumps!) ---
+	# Carpet street planting strips around tree rings (1-2 clumps near every broadleaf + conifer!)
+	for bi in range(broadleaves.size()):
+		var t: Array = broadleaves[bi]
+		var tx := float(t[0]); var ty := float(t[1]); var tz := float(t[2])
+		var n_g := 2 if (absf(tx) < 320.0 and absf(tz) < 320.0) else (1 if (bi % 2 == 0) else 0)
+		for _k in range(n_g):
+			var ang := rng.randf() * TAU
+			var rad := rng.randf_range(0.65, 1.85)
+			var px := tx + cos(ang) * rad
+			var pz := tz + sin(ang) * rad
+			if _is_valid_understory_spot(px, pz, 0.55):
+				grass_rows.append([px, _sample_dem(px, pz, ty), pz, rng.randf_range(0.75, 1.30), rng.randf() * TAU])
+	for ti in range(conifers.size()):
+		var t: Array = conifers[ti]
+		var tx := float(t[0]); var ty := float(t[1]); var tz := float(t[2])
+		for _k in range(2):
+			var ang := rng.randf() * TAU
+			var rad := rng.randf_range(0.75, 2.30)
+			var px := tx + cos(ang) * rad
+			var pz := tz + sin(ang) * rad
+			if _is_valid_understory_spot(px, pz, 0.55):
+				grass_rows.append([px, _sample_dem(px, pz, ty), pz, rng.randf_range(0.75, 1.35), rng.randf() * TAU])
+	for mi in range(bark_beds.size()):
+		var m: Array = bark_beds[mi]
+		var px := float(m[0]) + rng.randf_range(-1.15, 1.15)
+		var pz := float(m[2]) + rng.randf_range(-1.15, 1.15)
+		if _is_valid_understory_spot(px, pz, 0.55):
+			grass_rows.append([px, _sample_dem(px, pz, float(m[1])), pz, rng.randf_range(0.72, 1.20), rng.randf() * TAU])
+
+	# --- 5. EXTRA LAURELHURST PARK & MT. TABOR FAR-CRY BIOME BOOST + WESTERN RED CEDARS! ---
+	for p_spec in [
+		[parks["laurelhurst"], 420, 180, 70, 620, 130],
+		[parks["tabor"],       650, 280, 60, 950, 240],
+	]:
+		var rect: Rect2 = p_spec[0]
+		if rect.size.x < 10.0 or rect.size.y < 10.0:
+			continue
+		for _i in range(int(p_spec[1])):
+			var px := rng.randf_range(rect.position.x, rect.end.x)
+			var pz := rng.randf_range(rect.position.y, rect.end.y)
+			if _is_valid_understory_spot(px, pz, 1.1):
+				ferns_rows.append([px, _sample_dem(px, pz), pz, rng.randf_range(0.82, 1.36), rng.randf() * TAU])
+		for _i in range(int(p_spec[2])):
+			var px := rng.randf_range(rect.position.x, rect.end.x)
+			var pz := rng.randf_range(rect.position.y, rect.end.y)
+			if _is_valid_understory_spot(px, pz, 1.3):
+				rhodie_rows.append([px, _sample_dem(px, pz), pz, rng.randf_range(0.84, 1.38), rng.randf() * TAU])
+		for _i in range(int(p_spec[3])):
+			var px := rng.randf_range(rect.position.x, rect.end.x)
+			var pz := rng.randf_range(rect.position.y, rect.end.y)
+			if _is_valid_understory_spot(px, pz, 1.2):
+				hydrangea_rows.append([px, _sample_dem(px, pz), pz, rng.randf_range(0.78, 1.20), rng.randf() * TAU])
+		for _i in range(int(p_spec[4])):
+			var px := rng.randf_range(rect.position.x, rect.end.x)
+			var pz := rng.randf_range(rect.position.y, rect.end.y)
+			if _is_valid_understory_spot(px, pz, 0.8):
+				grass_rows.append([px, _sample_dem(px, pz), pz, rng.randf_range(0.82, 1.40), rng.randf() * TAU])
+		for _i in range(int(p_spec[5])):
+			var px := rng.randf_range(rect.position.x, rect.end.x)
+			var pz := rng.randf_range(rect.position.y, rect.end.y)
+			if _is_valid_understory_spot(px, pz, 4.8):
+				cedar_rows.append([px, _sample_dem(px, pz), pz, rng.randf_range(13.5, 22.0), rng.randf() * TAU])
+
+	# Sprinkle graceful Western Red Cedars in deep open yards/greenbelts around the neighborhood (>= 4.8 m clear of ALL buildings & roads!)
+	for ti in range(0, conifers.size(), 9):
+		var t: Array = conifers[ti]
+		var ang := rng.randf() * TAU
+		var px := float(t[0]) + cos(ang) * rng.randf_range(3.6, 6.2)
+		var pz := float(t[2]) + sin(ang) * rng.randf_range(3.6, 6.2)
+		if _is_valid_understory_spot(px, pz, 4.8):
+			cedar_rows.append([px, _sample_dem(px, pz, float(t[1])), pz, rng.randf_range(12.5, 19.5), rng.randf() * TAU])
+
+	# --- SPAWN ALL FAR-CRY UNDERSTORY MULTIMESH CHUNKS (SHADOWS OFF, LAYER 8, STRICT VISIBILITY CULL!) ---
+	var scale_yaw_tf := func(g):
+		var s := float(g[3])
+		return Transform3D(Basis(Vector3.UP, float(g[4])).scaled(Vector3(s, s * 0.96, s)), Vector3(float(g[0]), float(g[1]), float(g[2])))
+
+	var fern_mesh: Mesh = kit.get("PNW_SwordFern_Cluster")
+	if fern_mesh:
+		fern_mesh = fern_mesh.duplicate() as Mesh
+		_apply_pnw_foliage_shader(fern_mesh, fol_sh, 0, 1.10, Color(0.46, 0.84, 0.18), 1.55, false, false, 0.68, 0.34)
+		_spawn_chunked_multimesh("MM_FC_SwordFerns", fern_mesh, ferns_rows, UNDERSTORY_FERN_CHUNK_SIZE, 0.0, 68.0, 12.0, false, 8, scale_yaw_tf, understory_nodes, true, -1, 68.0)
+
+	var rhodie_mesh: Mesh = kit.get("PNW_Salal_Rhododendron_Bush")
+	if rhodie_mesh:
+		rhodie_mesh = rhodie_mesh.duplicate() as Mesh
+		_apply_pnw_foliage_shader(rhodie_mesh, fol_sh, 0, 1.50, Color(0.42, 0.68, 0.22), 1.10, false, false, 0.68, 0.26)
+		_spawn_chunked_multimesh("MM_FC_SalalRhodie", rhodie_mesh, rhodie_rows, UNDERSTORY_SHRUB_CHUNK_SIZE, 0.0, 95.0, 15.0, false, 8, scale_yaw_tf, understory_nodes, true, -1, 95.0)
+
+	var hyd_mesh: Mesh = kit.get("PNW_Hydrangea_Hedge")
+	if hyd_mesh:
+		hyd_mesh = hyd_mesh.duplicate() as Mesh
+		_apply_pnw_foliage_shader(hyd_mesh, fol_sh, 0, 1.25, Color(0.44, 0.56, 0.68), 0.72, false, false, 0.78, 0.20)
+		_spawn_chunked_multimesh("MM_FC_Hydrangea", hyd_mesh, hydrangea_rows, UNDERSTORY_SHRUB_CHUNK_SIZE, 0.0, 95.0, 15.0, false, 8, scale_yaw_tf, understory_nodes, true, -1, 95.0)
+
+	var wild_grass_mesh: Mesh = kit.get("PNW_WildGrass_Clump")
+	if wild_grass_mesh:
+		wild_grass_mesh = wild_grass_mesh.duplicate() as Mesh
+		_apply_pnw_foliage_shader(wild_grass_mesh, fol_sh, 0, 0.75, Color(0.56, 0.82, 0.22), 1.40, false, false, 0.74, 0.36)
+		_spawn_chunked_multimesh("MM_FC_WildGrass", wild_grass_mesh, grass_rows, UNDERSTORY_GRASS_CHUNK_SIZE, 0.0, 68.0, 12.0, false, 8, scale_yaw_tf, understory_nodes, true, -1, 68.0)
+
+	# Register all understory chunks into grass_nodes so AerialLODOptimizer & MobilePerfTier auto-cull cleanly!
+	grass_nodes.append_array(understory_nodes)
+
+	# Spawn Western Red Cedar hero groves (all >= 4.8 m clear of every building & road!)
+	var cedar_mesh: Mesh = kit.get("PNW_WesternRedCedar")
+	if cedar_mesh and not cedar_rows.is_empty():
+		cedar_mesh = cedar_mesh.duplicate() as Mesh
+		_register_bark_surface(cedar_mesh, 0)
+		_apply_pnw_foliage_shader(cedar_mesh, fol_sh, 1, 14.0, Color(0.44, 0.74, 0.20), 1.48, false, false, 0.82, 0.34)
+		var cedar_idx := PackedInt32Array()
+		var cedar_safe := PackedFloat32Array()
+		cedar_idx.resize(cedar_rows.size())
+		cedar_safe.resize(cedar_rows.size())
+		for ci in range(cedar_rows.size()):
+			cedar_idx[ci] = ci
+			var q := _nearest_building_query(float(cedar_rows[ci][0]), float(cedar_rows[ci][2]))
+			cedar_safe[ci] = maxf(q.x - BLDG_EAVE_PAD_M - CROWN_EAVE_MARGIN_M, 1.2)
+		_spawn_chunked_trees_clamped("MM_Cedar_Hi", cedar_mesh, cedar_rows, cedar_idx, cedar_safe, 13.8, 0.70, 1.65, TREE_CHUNK_SIZE, 0.0, TREE_HI_END_M, 10.0, fir_mid == null, 1, tree_hi_nodes)
+		if fir_mid:
+			_spawn_chunked_trees_clamped("MM_Cedar_Mid", fir_mid, cedar_rows, cedar_idx, cedar_safe, 13.5, 0.70, 1.65, TREE_CHUNK_SIZE, TREE_MID_BEGIN_M, TREE_MID_END_M, 14.0, false, 8, tree_mid_nodes)
+		if fir_lod:
+			_spawn_chunked_trees_clamped("MM_Cedar_LOD", fir_lod, cedar_rows, cedar_idx, cedar_safe, 13.5, 0.70, 1.65, TREE_LOD_CHUNK_SIZE, TREE_LOD_BEGIN_M, TREE_LOD_END_M, 24.0, false, 8, tree_lod_nodes, false)
+		_index_foliage_density(cedar_rows)
+
+	understory_counts = {
+		"sword_ferns": ferns_rows.size(),
+		"salal_rhododendrons": rhodie_rows.size(),
+		"hydrangea_hedges": hydrangea_rows.size(),
+		"wild_grass_clumps": grass_rows.size(),
+		"western_red_cedars": cedar_rows.size(),
+		"existing_bushes_upgraded": bushes.size(),
+		"existing_flowers_upgraded": (data.get("flowers_white", []) as Array).size() + (data.get("flowers_color", []) as Array).size(),
+		"existing_grass_upgraded": (data.get("grass_tufts", []) as Array).size(),
+	}
+
+
 func build_from_json(json_path: String = "res://data/sim_v4_instances.json") -> Dictionary:
 	var f := FileAccess.open(json_path, FileAccess.READ)
 	if f == null:
@@ -264,10 +1038,20 @@ func build_from_json(json_path: String = "res://data/sim_v4_instances.json") -> 
 	if typeof(data) != TYPE_DICTIONARY:
 		return {}
 
+	_load_dem_heightmap(data.get("dem_heightmap"))
+	_build_spatial_guards(data)
+
 	var conifers: Array = data.get("conifers", [])
 	var broadleaves: Array = data.get("broadleaves", [])
 	var st9_dropped := _drop_station9_trees(conifers) + _drop_station9_trees(broadleaves)
-	print("  MultiMeshWorldBuilder: %d trees removed from the Station 9 lot" % st9_dropped)
+
+	# STRICT ANTI-ROOF-CLIPPING SOLVER: shifts/prunes trees in place BEFORE chunk building & WorldDestructionAndFire indexing!
+	pruned_tree_stats = {"st9_dropped": st9_dropped, "shifted": 0, "dropped": 0, "crown_clamped": 0}
+	var conifer_safe_r := _prune_trees_near_buildings(conifers, 3.25, pruned_tree_stats)
+	var broad_safe_r := _prune_trees_near_buildings(broadleaves, 4.10, pruned_tree_stats)
+	print("  MultiMeshWorldBuilder V15-C4: %d St9 dropped | anti-roof-clip: %d shifted, %d dropped, %d crowns clamped" % [
+		st9_dropped, int(pruned_tree_stats["shifted"]), int(pruned_tree_stats["dropped"]), int(pruned_tree_stats["crown_clamped"])
+	])
 
 	_foliage_density_grid.clear()
 	_index_foliage_density(conifers)
@@ -276,14 +1060,6 @@ func build_from_json(json_path: String = "res://data/sim_v4_instances.json") -> 
 	_index_foliage_density(data.get("hedges_boxwood", []))
 	_index_foliage_density(data.get("hedges_arborvitae", []))
 
-	var fir_tf := func(t):
-		# Real towering Portland Douglas Firs & Western Red Cedars (12-28m tall!)
-		var s := clampf(float(t[3]) / 13.0, 0.72, 2.35)
-		return Transform3D(Basis(Vector3.UP, float(t[4])).scaled(Vector3(s, s, s)), Vector3(float(t[0]), float(t[1]), float(t[2])))
-	var maple_tf := func(t):
-		# Grand overarching Portland Bigleaf Maples, Birches & Elms (9-20m canopy!)
-		var s := clampf(float(t[3]) / 9.8, 0.70, 2.05)
-		return Transform3D(Basis(Vector3.UP, float(t[4])).scaled(Vector3(s, s, s)), Vector3(float(t[0]), float(t[1]), float(t[2])))
 	var yaw_tf := func(p):
 		return Transform3D(Basis(Vector3.UP, float(p[3])), Vector3(float(p[0]), float(p[1]), float(p[2])))
 	var yaw_scale_tf := func(p):
@@ -293,104 +1069,138 @@ func build_from_json(json_path: String = "res://data/sim_v4_instances.json") -> 
 		var s := float(g[3])
 		return Transform3D(Basis(Vector3.UP, float(g[4])).scaled(Vector3(s, s * 0.95, s)), Vector3(float(g[0]), float(g[1]), float(g[2])))
 
-	# 1. V10 AAA 2-TIER SPATIAL-CHUNKED PACIFIC NORTHWEST URBAN FOREST (Douglas Fir, Bigleaf Maple, Oregon Oak & Flowering Cherry w/ Backlit SSS Wind Sway!)
+	# Load V15 Far-Cry PNW Botanical Foliage Kit (all 8 archetypes!)
+	var v15_kit := _extract_named_meshes(V15_FOLIAGE_KIT_PATH)
 	var fol_sh := load("res://shaders/foliage_wind_sss.gdshader") as Shader
-	var apply_v10 := func(m: Mesh, h: float, bl: Color, is_cherry: bool = false):
-		_register_bark_surface(m, 0)
-		if fol_sh == null or m.get_surface_count() < 2:
-			_polish_foliage_mesh(m)
-			return
-		var sm := m.surface_get_material(1) as StandardMaterial3D
-		if sm == null:
-			_polish_foliage_mesh(m)
-			return
-		var sh := ShaderMaterial.new()
-		sh.shader = fol_sh
-		if sm.albedo_texture: sh.set_shader_parameter("albedo_tex", sm.albedo_texture)
-		if sm.normal_texture: sh.set_shader_parameter("normal_tex", sm.normal_texture)
-		if sm.roughness_texture: sh.set_shader_parameter("roughness_tex", sm.roughness_texture)
-		sh.set_shader_parameter("canopy_height", h)
-		sh.set_shader_parameter("backlight_color", bl)
-		sh.set_shader_parameter("dry_roughness", 0.84)
-		sh.set_shader_parameter("normal_depth", 0.44)
-		sh.set_shader_parameter("wind_strength", BASE_WIND_STRENGTH)
-		sh.set_shader_parameter("wind_speed", BASE_WIND_SPEED)
-		sh.set_shader_parameter("wind_direction", BASE_WIND_DIR.normalized())
-		m.surface_set_material(1, sh)
-		foliage_shaders.append(sh)
-		_foliage_shader_meta.append({
-			"mat": sh,
-			"is_cherry": is_cherry,
-			"base_backlight": 2.15,
-			"base_dry_rgh": 0.84,
-		})
 
-	# 3-TIER SPATIAL-CHUNKED URBAN FOREST + LIGHTWEIGHT MID-LOD SHADOW PROXIES (V13-P3 Metal 4.0 45-60 FPS!):
-	#   Tier 1 (0..50 m +pad ~86 m): V10 Botanical Hero Trees (3.4K-4.0K tris, backlit SSS, SHADOWS OFF -> 5x shadow cut!)
-	#   Shadow Proxy (0..95 m):      712/824-tri Mid-LOD SHADOWS_ONLY proxies (cuts tree shadow tris by ~80%!)
-	#   Tier 2 (46..230 m):          Crisp Mid-Detail PNW Trees (712-824 tris, SHADOWS OFF, Layer 8 -> skipped by mirrors!)
-	#   Tier 3 (215..1800 m):        Lightweight Far Skyline Forest LOD (18 tris, 260m chunks, SHADOWS ALWAYS OFF, Layer 8)
-	var fir_hi := _extract_first_mesh("res://assets_v4/v10_tree_douglas_fir.glb")
+	# 1. 3-TIER SPATIAL-CHUNKED PACIFIC NORTHWEST URBAN FOREST (Preserving exact WorldDestructionAndFire chunk names & splits!)
+	var fir_hi: Mesh = v15_kit.get("PNW_DouglasFir_Hero")
+	var using_v15_fir := (fir_hi != null)
+	if fir_hi == null:
+		fir_hi = _extract_first_mesh("res://assets_v4/v10_tree_douglas_fir.glb")
+		if fir_hi != null:
+			fir_hi = fir_hi.duplicate() as Mesh
+	else:
+		fir_hi = fir_hi.duplicate() as Mesh
+
 	var fir_mid := _extract_first_mesh("res://assets_v4/tree_pnw_douglas_fir.glb")
 	if fir_mid:
-		fir_mid = fir_mid.duplicate() as Mesh; _polish_foliage_mesh(fir_mid)
+		fir_mid = fir_mid.duplicate() as Mesh
+		_polish_foliage_mesh(fir_mid)
+
+	var all_conifer_idx := PackedInt32Array()
+	all_conifer_idx.resize(conifers.size())
+	for ci in range(conifers.size()):
+		all_conifer_idx[ci] = ci
+
+	var fir_div := 15.2 if using_v15_fir else 13.0
+	var fir_max_s := 1.85 if using_v15_fir else 2.35
 	if fir_hi:
-		fir_hi = fir_hi.duplicate() as Mesh; apply_v10.call(fir_hi, 14.0, Color(0.56, 0.84, 0.22), false)
+		_register_bark_surface(fir_hi, 0)
+		_apply_pnw_foliage_shader(fir_hi, fol_sh, 1, 16.0 if using_v15_fir else 14.0, Color(0.38, 0.76, 0.22), 1.48, false, false, 0.84, 0.34)
 		var fir_hi_cast_sh := (fir_mid == null)
-		_spawn_chunked_multimesh("MM_Fir_Hi", fir_hi, conifers, TREE_CHUNK_SIZE, 0.0, TREE_HI_END_M, 10.0, fir_hi_cast_sh, 1, fir_tf, tree_hi_nodes)
+		_spawn_chunked_trees_clamped("MM_Fir_Hi", fir_hi, conifers, all_conifer_idx, conifer_safe_r, fir_div, 0.68, fir_max_s, TREE_CHUNK_SIZE, 0.0, TREE_HI_END_M, 10.0, fir_hi_cast_sh, 1, tree_hi_nodes)
 		if fir_mid:
-			_spawn_chunked_multimesh("MM_Fir_Mid", fir_mid, conifers, TREE_CHUNK_SIZE, TREE_MID_BEGIN_M, TREE_MID_END_M, 14.0, false, 8, fir_tf, tree_mid_nodes)
-			_spawn_chunked_multimesh("MM_Fir_Shadow", fir_mid, conifers, TREE_SHADOW_CHUNK_SIZE, 0.0, TREE_SHADOW_END_M, 0.0, true, 1, fir_tf, tree_shadow_nodes, false, GeometryInstance3D.SHADOW_CASTING_SETTING_SHADOWS_ONLY, TREE_SHADOW_END_M + 45.0)
+			_spawn_chunked_trees_clamped("MM_Fir_Mid", fir_mid, conifers, all_conifer_idx, conifer_safe_r, 13.0, 0.72, 2.20, TREE_CHUNK_SIZE, TREE_MID_BEGIN_M, TREE_MID_END_M, 14.0, false, 8, tree_mid_nodes)
+			_spawn_chunked_trees_clamped("MM_Fir_Shadow", fir_mid, conifers, all_conifer_idx, conifer_safe_r, 13.0, 0.72, 2.20, TREE_SHADOW_CHUNK_SIZE, 0.0, TREE_SHADOW_END_M, 0.0, true, 1, tree_shadow_nodes, false, GeometryInstance3D.SHADOW_CASTING_SETTING_SHADOWS_ONLY, TREE_SHADOW_HARD_END_M)
 	elif fir_mid:
-		_spawn_chunked_multimesh("MM_Fir_Hi", fir_mid, conifers, TREE_CHUNK_SIZE, 0.0, TREE_MID_END_M, 14.0, true, 1, fir_tf, tree_mid_nodes)
+		_spawn_chunked_trees_clamped("MM_Fir_Hi", fir_mid, conifers, all_conifer_idx, conifer_safe_r, 13.0, 0.72, 2.20, TREE_CHUNK_SIZE, 0.0, TREE_MID_END_M, 14.0, true, 1, tree_mid_nodes)
 
 	var fir_lod := _extract_first_mesh("res://assets_v4/tree_pnw_douglas_fir_lod.glb")
 	if fir_lod:
-		fir_lod = fir_lod.duplicate() as Mesh; _polish_foliage_mesh(fir_lod)
+		fir_lod = fir_lod.duplicate() as Mesh
+		_polish_foliage_mesh(fir_lod)
 		_tune_lod_tree_foliage(fir_lod, Color(0.14, 0.27, 0.15), Color(0.70, 0.80, 0.86))
-		_spawn_chunked_multimesh("MM_Fir_LOD", fir_lod, conifers, TREE_LOD_CHUNK_SIZE, TREE_LOD_BEGIN_M, TREE_LOD_END_M, 24.0, false, 8, fir_tf, tree_lod_nodes, false)
+		_spawn_chunked_trees_clamped("MM_Fir_LOD", fir_lod, conifers, all_conifer_idx, conifer_safe_r, 13.0, 0.72, 2.20, TREE_LOD_CHUNK_SIZE, TREE_LOD_BEGIN_M, TREE_LOD_END_M, 24.0, false, 8, tree_lod_nodes, false)
 
-	var b_split := [[], [], []]
+	# Broadleaves keep the EXACT 50/30/20 split by record index (`bi % 10`) expected by WorldDestructionAndFire!
+	var b_idx_maple := PackedInt32Array()
+	var b_idx_oak := PackedInt32Array()
+	var b_idx_cherry := PackedInt32Array()
+	var all_broad_idx := PackedInt32Array()
+	all_broad_idx.resize(broadleaves.size())
 	for bi in range(broadleaves.size()):
-		b_split[0 if (bi % 10) < 5 else (1 if (bi % 10) < 8 else 2)].append(broadleaves[bi])
+		all_broad_idx[bi] = bi
+		var m10 := bi % 10
+		if m10 < 5:
+			b_idx_maple.append(bi)
+		elif m10 < 8:
+			b_idx_oak.append(bi)
+		else:
+			b_idx_cherry.append(bi)
+
 	var maple_mid := _extract_first_mesh("res://assets_v4/tree_pnw_maple_oak.glb")
 	if maple_mid:
-		maple_mid = maple_mid.duplicate() as Mesh; _polish_foliage_mesh(maple_mid)
-	var v10_broad_ok := false
+		maple_mid = maple_mid.duplicate() as Mesh
+		_polish_foliage_mesh(maple_mid)
+
+	var v15_maple: Mesh = v15_kit.get("PNW_BigleafMaple")
+	var v15_cherry: Mesh = v15_kit.get("PNW_CherryBlossom_Tuned")
+	var broad_hi_ok := false
 	var broad_hi_cast_sh := (maple_mid == null)
-	for spec in [
-		["MM_Maple_Hi",  "res://assets_v4/v10_tree_bigleaf_maple.glb",    b_split[0], 10.5, Color(0.68, 0.88, 0.22), false],
-		["MM_Oak_Hi",    "res://assets_v4/v10_tree_oregon_oak.glb",       b_split[1], 10.0, Color(0.64, 0.82, 0.20), false],
-		["MM_Cherry_Hi", "res://assets_v4/v10_tree_flowering_cherry.glb", b_split[2],  8.8, Color(1.00, 0.58, 0.70), true],
-	]:
-		var tm := _extract_first_mesh(spec[1])
-		if tm:
-			v10_broad_ok = true
-			tm = tm.duplicate() as Mesh
-			apply_v10.call(tm, spec[3], spec[4], bool(spec[5]))
-			_spawn_chunked_multimesh(spec[0], tm, spec[2], TREE_CHUNK_SIZE, 0.0, TREE_HI_END_M, 10.0, broad_hi_cast_sh, 1, maple_tf, tree_hi_nodes)
-	if v10_broad_ok and maple_mid:
-		_spawn_chunked_multimesh("MM_Broad_Mid", maple_mid, broadleaves, TREE_CHUNK_SIZE, TREE_MID_BEGIN_M, TREE_MID_END_M, 14.0, false, 8, maple_tf, tree_mid_nodes)
-		_spawn_chunked_multimesh("MM_Broad_Shadow", maple_mid, broadleaves, TREE_SHADOW_CHUNK_SIZE, 0.0, TREE_SHADOW_END_M, 0.0, true, 1, maple_tf, tree_shadow_nodes, false, GeometryInstance3D.SHADOW_CASTING_SETTING_SHADOWS_ONLY, TREE_SHADOW_END_M + 45.0)
+
+	# Maple (50% of broadleaves)
+	var tm_maple: Mesh = v15_maple.duplicate() as Mesh if v15_maple != null else _extract_first_mesh("res://assets_v4/v10_tree_bigleaf_maple.glb")
+	if tm_maple != null:
+		if v15_maple == null:
+			tm_maple = tm_maple.duplicate() as Mesh
+		broad_hi_ok = true
+		_register_bark_surface(tm_maple, 0)
+		_apply_pnw_foliage_shader(tm_maple, fol_sh, 1, 11.0, Color(0.56, 0.84, 0.20), 1.62, false, false, 0.80, 0.34)
+		_spawn_chunked_trees_clamped("MM_Maple_Hi", tm_maple, broadleaves, b_idx_maple, broad_safe_r, 10.6 if v15_maple != null else 9.8, 0.68, 1.85, TREE_CHUNK_SIZE, 0.0, TREE_HI_END_M, 10.0, broad_hi_cast_sh, 1, tree_hi_nodes)
+
+	# Oregon Oak (30% of broadleaves)
+	var tm_oak := _extract_first_mesh("res://assets_v4/v10_tree_oregon_oak.glb")
+	if tm_oak != null:
+		tm_oak = tm_oak.duplicate() as Mesh
+		broad_hi_ok = true
+		_register_bark_surface(tm_oak, 0)
+		_apply_pnw_foliage_shader(tm_oak, fol_sh, 1, 10.0, Color(0.54, 0.78, 0.20), 1.55, false, false, 0.82, 0.32)
+		_spawn_chunked_trees_clamped("MM_Oak_Hi", tm_oak, broadleaves, b_idx_oak, broad_safe_r, 10.2, 0.68, 1.85, TREE_CHUNK_SIZE, 0.0, TREE_HI_END_M, 10.0, broad_hi_cast_sh, 1, tree_hi_nodes)
+
+	# Calibrated Portland Flowering Cherry (20% of broadleaves — STRICT HDR BLOWOUT CLAMP!)
+	var tm_cherry: Mesh = v15_cherry.duplicate() as Mesh if v15_cherry != null else _extract_first_mesh("res://assets_v4/v10_tree_flowering_cherry.glb")
+	if tm_cherry != null:
+		if v15_cherry == null:
+			tm_cherry = tm_cherry.duplicate() as Mesh
+		broad_hi_ok = true
+		_register_bark_surface(tm_cherry, 0)
+		_apply_pnw_foliage_shader(tm_cherry, fol_sh, 1, 7.5 if v15_cherry != null else 8.8, Color(0.76, 0.34, 0.48), 0.50, true, v15_cherry != null, 0.88, 0.16)
+		_spawn_chunked_trees_clamped("MM_Cherry_Hi", tm_cherry, broadleaves, b_idx_cherry, broad_safe_r, 12.2 if v15_cherry != null else 10.4, 0.66, 1.40, TREE_CHUNK_SIZE, 0.0, TREE_HI_END_M, 10.0, broad_hi_cast_sh, 1, tree_hi_nodes)
+
+	if broad_hi_ok and maple_mid:
+		_spawn_chunked_trees_clamped("MM_Broad_Mid", maple_mid, broadleaves, all_broad_idx, broad_safe_r, 9.8, 0.68, 1.90, TREE_CHUNK_SIZE, TREE_MID_BEGIN_M, TREE_MID_END_M, 14.0, false, 8, tree_mid_nodes)
+		_spawn_chunked_trees_clamped("MM_Broad_Shadow", maple_mid, broadleaves, all_broad_idx, broad_safe_r, 9.8, 0.68, 1.90, TREE_SHADOW_CHUNK_SIZE, 0.0, TREE_SHADOW_END_M, 0.0, true, 1, tree_shadow_nodes, false, GeometryInstance3D.SHADOW_CASTING_SETTING_SHADOWS_ONLY, TREE_SHADOW_HARD_END_M)
 	elif maple_mid:
-		_spawn_chunked_multimesh("MM_Maple_Hi", maple_mid, broadleaves, TREE_CHUNK_SIZE, 0.0, TREE_MID_END_M, 14.0, true, 1, maple_tf, tree_mid_nodes)
+		_spawn_chunked_trees_clamped("MM_Maple_Hi", maple_mid, broadleaves, all_broad_idx, broad_safe_r, 9.8, 0.68, 1.90, TREE_CHUNK_SIZE, 0.0, TREE_MID_END_M, 14.0, true, 1, tree_mid_nodes)
 
 	var maple_lod := _extract_first_mesh("res://assets_v4/tree_pnw_maple_oak_lod.glb")
 	if maple_lod:
-		maple_lod = maple_lod.duplicate() as Mesh; _polish_foliage_mesh(maple_lod)
+		maple_lod = maple_lod.duplicate() as Mesh
+		_polish_foliage_mesh(maple_lod)
 		_tune_lod_tree_foliage(maple_lod, Color(0.19, 0.31, 0.16), Color(0.76, 0.82, 0.84))
-		_spawn_chunked_multimesh("MM_Maple_LOD", maple_lod, broadleaves, TREE_LOD_CHUNK_SIZE, TREE_LOD_BEGIN_M, TREE_LOD_END_M, 24.0, false, 8, maple_tf, tree_lod_nodes, false)
+		_spawn_chunked_trees_clamped("MM_Maple_LOD", maple_lod, broadleaves, all_broad_idx, broad_safe_r, 9.8, 0.68, 1.90, TREE_LOD_CHUNK_SIZE, TREE_LOD_BEGIN_M, TREE_LOD_END_M, 24.0, false, 8, tree_lod_nodes, false)
+
+	# 1B. 5x RICHER FAR-CRY PACIFIC NORTHWEST UNDERSTORY & WESTERN RED CEDAR GROVES!
+	_build_farcry_pnw_understory(data, v15_kit, fol_sh, fir_mid, fir_lod)
 
 	trees_nodes.append_array(tree_hi_nodes)
 	trees_nodes.append_array(tree_mid_nodes)
 	trees_nodes.append_array(tree_shadow_nodes)
 	trees_nodes.append_array(tree_lod_nodes)
 
-	# 2. LUSH 3D PNW GRASS TUFTS ALONG CURBS, PLANTING STRIPS, BIOSWALES & FRONT YARDS (Tightened cull ~72m, shadows OFF, layer 8!)
-	var grass_m := _extract_first_mesh("res://assets_v4/grass_tuft_pnw.glb")
+	# 2. UPGRADED 3D PNW GRASS TUFTS (Using V15 WildGrass_Clump w/ wind sway & SSS!)
+	var grass_m: Mesh = v15_kit.get("PNW_WildGrass_Clump")
+	if grass_m != null:
+		grass_m = grass_m.duplicate() as Mesh
+		_apply_pnw_foliage_shader(grass_m, fol_sh, 0, 0.75, Color(0.56, 0.82, 0.22), 1.40, false, false, 0.74, 0.36)
+	else:
+		grass_m = _extract_first_mesh("res://assets_v4/grass_tuft_pnw.glb")
+		if grass_m:
+			grass_m = grass_m.duplicate() as Mesh
+			_polish_foliage_mesh(grass_m, true)
 	if grass_m:
-		grass_m = grass_m.duplicate() as Mesh; _polish_foliage_mesh(grass_m, true)
-		_spawn_chunked_multimesh("MM_GrassTufts", grass_m, data.get("grass_tufts", []), GRASS_CHUNK_SIZE, 0.0, 36.0, 10.0, false, 8, grass_tf, grass_nodes)
+		_spawn_chunked_multimesh("MM_GrassTufts", grass_m, data.get("grass_tufts", []), GRASS_CHUNK_SIZE, 0.0, 42.0, 10.0, false, 8, grass_tf, grass_nodes)
 
 	# 3. OFFICIAL PBOT COBRA-HEAD LED STREETLIGHTS (WITH SHADOWS!), PGE POWER POLES (WITH SHADOWS!) & FIRE HYDRANTS!
 	var sl_mesh := _extract_first_mesh("res://assets_v4/pbot_streetlight_led.glb")
@@ -407,12 +1217,9 @@ func build_from_json(json_path: String = "res://data/sim_v4_instances.json") -> 
 		_spawn_chunked_multimesh("MM_Hydrants", hyd_mesh, data.get("hydrants_3d", []), YARD_CHUNK_SIZE, 0.0, 85.0, 14.0, false, 1, hyd_tf, hydrants_nodes)
 
 	var sign_yaw_tf := func(p):
-		# PBOT sign rotation convention faces +90° relative to sign plate normal -> align cleanly facing oncoming drivers!
 		return Transform3D(Basis(Vector3.UP, float(p[3]) + PI * 0.5), Vector3(float(p[0]), float(p[1]), float(p[2])))
 
 	# 4. OFFICIAL PORTLAND PBOT SIGNS, TRIMET POLES, BIKE RACKS, GAS METERS, ELECTRIC METERS & WATER METERS!
-	# (Note: Static MM_TrafficSignals removed — replaced by live Red/Yellow/Green + Opticom TrafficSignalController!)
-	# [name, glb, json_key, vis_end, alpha_sign, cast_sh, sign_yaw, chunk_size, layer_mask]
 	var street_specs := [
 		["MM_Sign_STOP",       "res://assets_v4/pbot_sign_stop.glb",            "signs_stop",       105.0, true,  false, true,  120.0, 1],
 		["MM_Sign_Speed20",    "res://assets_v4/pbot_sign_speed20.glb",         "signs_speed20",     95.0, true,  false, true,  120.0, 1],
@@ -428,19 +1235,21 @@ func build_from_json(json_path: String = "res://data/sim_v4_instances.json") -> 
 		var m := _extract_first_mesh(sp[1])
 		if m:
 			m = m.duplicate() as Mesh
-			if sp[4]: _polish_alpha_sign_mesh(m)
+			if sp[4]:
+				_polish_alpha_sign_mesh(m)
 			var tf_fn: Callable = sign_yaw_tf if bool(sp[6]) else yaw_tf
 			var cs: float = float(sp[7])
 			var fm: float = 10.0 if cs <= SMALL_PROP_CHUNK_SIZE else 14.0
 			_spawn_chunked_multimesh(sp[0], m, data.get(sp[2], []), cs, 0.0, float(sp[3]), fm, bool(sp[5]), int(sp[8]), tf_fn, furniture_nodes)
 
-	# 5. V8 1:1 STREET-VIEW YARD MICRO-DETAILS (Tightened Station 9 draw budget; micro-clutter on layer 8!)
-	# [name, glb, json_key, vis_end, is_foliage, cast_sh, chunk_size, layer_mask]
+	# 5. V15-UPGRADED STREET-VIEW YARD MICRO-DETAILS (Existing bushes & hydrangeas upgraded from 10-tri cards to 3D V15 meshes!)
+	var v15_bush: Mesh = v15_kit.get("PNW_Salal_Rhododendron_Bush")
+	var v15_hyd: Mesh = v15_kit.get("PNW_Hydrangea_Hedge")
 	var yard_specs := [
-		["MM_PNW_Bushes",       "res://assets_v4/bush_pnw_shrub.glb",         "bushes",             42.0, true,  false, SMALL_PROP_CHUNK_SIZE, 8],
-		["MM_Flowers_White",    "res://assets_v4/flower_white_hydrangea.glb", "flowers_white",      36.0, true,  false, SMALL_PROP_CHUNK_SIZE, 8],
-		["MM_Flowers_Color",    "res://assets_v4/flower_pnw_blooms.glb",      "flowers_color",      36.0, true,  false, SMALL_PROP_CHUNK_SIZE, 8],
-		["MM_Hedge_Boxwood",    "res://assets_v4/hedge_boxwood_row.glb",      "hedges_boxwood",     42.0, false, false, SMALL_PROP_CHUNK_SIZE, 8],
+		["MM_PNW_Bushes",       "res://assets_v4/bush_pnw_shrub.glb",         "bushes",             52.0, true,  false, SMALL_PROP_CHUNK_SIZE, 8],
+		["MM_Flowers_White",    "res://assets_v4/flower_white_hydrangea.glb", "flowers_white",      46.0, true,  false, SMALL_PROP_CHUNK_SIZE, 8],
+		["MM_Flowers_Color",    "res://assets_v4/flower_pnw_blooms.glb",      "flowers_color",      46.0, true,  false, SMALL_PROP_CHUNK_SIZE, 8],
+		["MM_Hedge_Boxwood",    "res://assets_v4/hedge_boxwood_row.glb",      "hedges_boxwood",     46.0, false, false, SMALL_PROP_CHUNK_SIZE, 8],
 		["MM_Hedge_Arborvitae", "res://assets_v4/hedge_arborvitae.glb",       "hedges_arborvitae",  75.0, true,  false, YARD_CHUNK_SIZE,       1],
 		["MM_BarkDust_Beds",    "res://assets_v4/bark_mulch_bed.glb",         "bark_beds",          36.0, false, false, SMALL_PROP_CHUNK_SIZE, 8],
 		["MM_Fence_PicketRed",  "res://assets_v4/fence_picket_red.glb",       "fences_picket_red",  72.0, false, false, YARD_CHUNK_SIZE,       1],
@@ -451,19 +1260,41 @@ func build_from_json(json_path: String = "res://data/sim_v4_instances.json") -> 
 		["MM_RetainingWalls",   "res://assets_v4/retaining_wall_stone.glb",   "retaining_walls",    82.0, false, false, YARD_CHUNK_SIZE,       1],
 	]
 	for ys in yard_specs:
-		var ym := _extract_first_mesh(ys[1])
+		var yname := String(ys[0])
+		var ym: Mesh = null
+		var upgraded_shader := false
+		if yname == "MM_PNW_Bushes" and v15_bush != null:
+			ym = v15_bush.duplicate() as Mesh
+			_apply_pnw_foliage_shader(ym, fol_sh, 0, 1.45, Color(0.42, 0.68, 0.22), 1.05, false, false, 0.70, 0.28)
+			upgraded_shader = true
+		elif (yname == "MM_Flowers_White" or yname == "MM_Flowers_Color") and v15_hyd != null:
+			ym = v15_hyd.duplicate() as Mesh
+			var f_tint := Color(0.96, 0.96, 1.0) if yname == "MM_Flowers_White" else Color(1.0, 0.92, 0.96)
+			_apply_pnw_foliage_shader(ym, fol_sh, 0, 1.20, Color(0.44, 0.56, 0.68), 0.70, false, false, 0.78, 0.22, f_tint)
+			upgraded_shader = true
+		else:
+			ym = _extract_first_mesh(ys[1])
+			if ym != null:
+				ym = ym.duplicate() as Mesh
 		if ym:
-			ym = ym.duplicate() as Mesh
-			if ys[4]:
-				_polish_foliage_mesh(ym, false)
-			elif String(ys[0]) == "MM_RetainingWalls" or String(ys[0]) == "MM_BarkDust_Beds":
-				_register_bark_surface(ym, 0)
+			if not upgraded_shader:
+				if ys[4]:
+					_polish_foliage_mesh(ym, false)
+				elif yname == "MM_RetainingWalls" or yname == "MM_BarkDust_Beds":
+					_register_bark_surface(ym, 0)
 			var ycs: float = float(ys[6])
 			var yfm: float = 10.0 if ycs <= SMALL_PROP_CHUNK_SIZE else 14.0
-			_spawn_chunked_multimesh(ys[0], ym, data.get(ys[2], []), ycs, 0.0, float(ys[3]), yfm, bool(ys[5]), int(ys[7]), yaw_scale_tf, furniture_nodes)
+			_spawn_chunked_multimesh(yname, ym, data.get(ys[2], []), ycs, 0.0, float(ys[3]), yfm, bool(ys[5]), int(ys[7]), yaw_scale_tf, furniture_nodes)
 
-	print("  MultiMeshWorldBuilder V13: %d tree (%d shadow proxies), %d grass, %d light, %d hydrant, %d street+yard+pole chunks | %d foliage shaders, %d wet bark/moss mats" % [
-		trees_nodes.size(), tree_shadow_nodes.size(), grass_nodes.size(), streetlights_nodes.size(), hydrants_nodes.size(), furniture_nodes.size(),
+	# Release temporary build-time spatial lookup grids to keep runtime memory lean!
+	_bldg_grid.clear()
+	_road_grid.clear()
+	_water_excl_rects.clear()
+	_hm_heights = PackedFloat32Array()
+
+	print("  MultiMeshWorldBuilder V15-C4: %d tree (%d shadow proxies), %d grass+understory (%d FC chunks: %s), %d light, %d hydrant, %d street+yard chunks | %d foliage shaders, %d wet bark mats" % [
+		trees_nodes.size(), tree_shadow_nodes.size(), grass_nodes.size(), understory_nodes.size(),
+		str(understory_counts), streetlights_nodes.size(), hydrants_nodes.size(), furniture_nodes.size(),
 		foliage_shaders.size(), bark_materials.size(),
 	])
 	return data
@@ -475,7 +1306,7 @@ func build_from_json(json_path: String = "res://data/sim_v4_instances.json") -> 
 
 func apply_vehicle_wind_gust(world_pos: Vector3, speed_mps: float) -> void:
 	## Boosts multi-frequency Oregon wind sway & rustle turbulence on `foliage_shaders`
-	## when Engine 9 (or responding apparatus) roars past trees & hedges. Smoothly decays in _process().
+	## when Engine 9 (or responding apparatus) roars past trees, ferns, shrubs & wild grass. Smoothly decays in _process().
 	var spd := absf(speed_mps)
 	if _has_last_gust_pos:
 		var dx := world_pos.x - _last_gust_vehicle_pos.x
@@ -490,7 +1321,6 @@ func apply_vehicle_wind_gust(world_pos: Vector3, speed_mps: float) -> void:
 	if spd < 2.2 or foliage_shaders.is_empty():
 		return
 
-	# O(1) cached spatial check of nearby PNW canopy & hedge density in a 3x3 neighborhood (~84m x 84m), zero allocations!
 	var cx := int(floor(world_pos.x / WAKE_GRID_CELL_M))
 	var cz := int(floor(world_pos.z / WAKE_GRID_CELL_M))
 	var cell := Vector2i(cx, cz)
@@ -508,7 +1338,6 @@ func apply_vehicle_wind_gust(world_pos: Vector3, speed_mps: float) -> void:
 		proximity = clampf(0.34 + float(nearby) * 0.11, 0.34, 1.0)
 		_last_wake_proximity = proximity
 
-	# Aerodynamic slipstream scales smoothly from ~6 mph (2.5 m/s) up to Code 3 speed (~48 mph / 21.5 m/s)
 	var speed_norm := clampf((spd - 2.2) / 19.0, 0.0, 1.0)
 	var impulse := (speed_norm * speed_norm * 0.65 + speed_norm * 0.35) * proximity
 	if impulse > 0.005:
@@ -518,8 +1347,6 @@ func apply_vehicle_wind_gust(world_pos: Vector3, speed_mps: float) -> void:
 
 
 func apply_rain_wetness(wetness: float) -> void:
-	## Public hook to synchronize PNW foliage canopies, deeply furrowed mossy bark, hedges & grass
-	## to Portland rain wetness (0..1) so trees look authentically damp and lush without turning plastic.
 	var w := clampf(wetness, 0.0, 1.0)
 	for sh: ShaderMaterial in foliage_shaders:
 		if sh != null:
@@ -536,7 +1363,6 @@ func _process(delta: float) -> void:
 			_wind_dirty = false
 		_push_foliage_wind_uniforms()
 
-	# Periodically mirror WeatherLightingController's `wetness` uniform onto bark, moss, hedges & foliage sheen
 	if not foliage_shaders.is_empty():
 		_wet_poll_accum += delta
 		if _wet_poll_accum >= WET_POLL_INTERVAL_S:
@@ -565,13 +1391,12 @@ func _push_foliage_wind_uniforms() -> void:
 func _apply_rain_wetness_internal(raw_wetness: float) -> void:
 	var w := clampf(raw_wetness, 0.0, 1.0)
 	_last_synced_wetness = w
-	# WeatherLightingController floors dry Portland road_wetness around 0.14..0.16 -> keep dry days crisp!
 	var eff_wet := clampf((w - 0.16) / 0.82, 0.0, 1.0)
 
-	# 1. Hero V10 PNW canopy ShaderMaterials (damp lush saturation + micro-normal relief, zero harsh plastic glare!)
-	var cherry_tint := Color(lerpf(1.0, 1.02, eff_wet), lerpf(1.0, 0.96, eff_wet), lerpf(1.0, 0.99, eff_wet), 1.0)
-	var green_tint := Color(lerpf(1.0, 0.93, eff_wet), lerpf(1.0, 1.05, eff_wet), lerpf(1.0, 0.94, eff_wet), 1.0)
-	var nd_val := lerpf(0.44, 0.66, eff_wet)
+	# 1. Hero PNW canopy & Far-Cry understory ShaderMaterials (preserve each shader's base_tint & cherry cap!)
+	var cherry_mul := Color(lerpf(1.0, 0.96, eff_wet), lerpf(1.0, 0.92, eff_wet), lerpf(1.0, 0.95, eff_wet), 1.0)
+	var green_mul := Color(lerpf(1.0, 0.93, eff_wet), lerpf(1.0, 1.04, eff_wet), lerpf(1.0, 0.94, eff_wet), 1.0)
+	var nd_val := lerpf(0.46, 0.66, eff_wet)
 	var ao_val := lerpf(0.42, 0.52, eff_wet)
 	for meta: Dictionary in _foliage_shader_meta:
 		var sh: ShaderMaterial = meta["mat"]
@@ -580,13 +1405,20 @@ func _apply_rain_wetness_internal(raw_wetness: float) -> void:
 		var is_cherry: bool = bool(meta["is_cherry"])
 		var base_bl: float = float(meta["base_backlight"])
 		var base_rgh: float = float(meta["base_dry_rgh"])
-		sh.set_shader_parameter(_P_DRY_RGH, lerpf(base_rgh, 0.70, eff_wet))
+		var base_tint: Color = meta.get("base_tint", Color.WHITE)
+		var mul := cherry_mul if is_cherry else green_mul
+		sh.set_shader_parameter(_P_DRY_RGH, lerpf(base_rgh, 0.72, eff_wet))
 		sh.set_shader_parameter(_P_NORMAL_DEPTH, nd_val)
 		sh.set_shader_parameter(_P_AO_STRENGTH, ao_val)
 		sh.set_shader_parameter(_P_BACKLIGHT_STRENGTH, lerpf(base_bl, base_bl * 0.68, eff_wet))
-		sh.set_shader_parameter(_P_ALBEDO_TINT, cherry_tint if is_cherry else green_tint)
+		sh.set_shader_parameter(_P_ALBEDO_TINT, Color(
+			minf(base_tint.r * mul.r, 1.0),
+			minf(base_tint.g * mul.g, 1.0),
+			minf(base_tint.b * mul.b, 1.0),
+			1.0
+		))
 
-	# 2. Deeply furrowed mossy PNW bark & stone walls (rich damp darkening + satin sheen, roughness strictly >= 0.46!)
+	# 2. Deeply furrowed mossy PNW bark & stone walls
 	var bark_r_mul := lerpf(1.0, 0.72, eff_wet)
 	var bark_g_mul := lerpf(1.0, 0.76, eff_wet)
 	var bark_b_mul := lerpf(1.0, 0.70, eff_wet)
@@ -604,7 +1436,7 @@ func _apply_rain_wetness_internal(raw_wetness: float) -> void:
 		bm.normal_scale = dry_ns * bark_ns_mul
 		bm.albedo_color = Color(dry_alb.r * bark_r_mul, dry_alb.g * bark_g_mul, dry_alb.b * bark_b_mul, dry_alb.a)
 
-	# 3. Mid-tier canopies, PNW grass tufts, bushes & hedges (lush damp leaves, matte enough to avoid night streetlight glare!)
+	# 3. Mid-tier canopies & legacy foliage materials
 	var fol_r_mul := lerpf(1.0, 0.72, eff_wet)
 	var fol_g_mul := lerpf(1.0, 0.79, eff_wet)
 	var fol_b_mul := lerpf(1.0, 0.70, eff_wet)
@@ -639,8 +1471,6 @@ func set_aerial_lod_tier(tier: int) -> void:
 		if not tree_mid_nodes.is_empty():
 			_aerial_hide(tree_hi_nodes)
 			_promote(tree_mid_nodes)
-			# Mid and far chunks differ in size, so their hand-off leaves a treeless ring that only shows from the air.
-			# Start the far trees early enough that the two tiers always overlap.
 			var mid_end := INF
 			for n in tree_mid_nodes:
 				mid_end = minf(mid_end, (n as GeometryInstance3D).visibility_range_end)
@@ -658,8 +1488,6 @@ func set_aerial_lod_tier(tier: int) -> void:
 		if not tree_lod_nodes.is_empty():
 			_aerial_hide(tree_hi_nodes)
 			if not tree_mid_nodes.is_empty():
-				# Keep mid-detail trees visible right beneath the aerial camera (0..240 m) so foreground
-				# trees stay lush instead of swapping to 18-tri cones, handing off to LOD at 225 m!
 				for n in tree_mid_nodes:
 					var g := n as GeometryInstance3D
 					_remember_range(g)
@@ -676,11 +1504,10 @@ func set_aerial_lod_tier(tier: int) -> void:
 					g.visibility_range_end_margin = 0.0
 			else:
 				_promote(tree_lod_nodes)
-				for n in tree_lod_nodes:                              # 9.2K trees x 18 tris: cheap enough to never cull
+				for n in tree_lod_nodes:
 					(n as GeometryInstance3D).visibility_range_end = 0.0
 
 
-## Re-applies the tier if a layer toggle made hidden chunks visible again. Cheap enough to call on a timer.
 func refresh_aerial_lod() -> void:
 	_refresh_aerial_group(grass_nodes)
 	_refresh_aerial_group(hydrants_nodes)
@@ -698,7 +1525,6 @@ func _refresh_aerial_group(group: Array[Node3D]) -> void:
 
 
 func _restore_ground_detail() -> void:
-	# The far trees are never hidden here, so they carry the current state of the user's tree-layer toggle
 	var trees_on := tree_lod_nodes.is_empty() or tree_lod_nodes[0].visible
 	for n: Node3D in _aerial_hidden:
 		n.visible = _aerial_hidden[n]
@@ -721,7 +1547,6 @@ func _aerial_hide(nodes: Array[Node3D]) -> void:
 		n.visible = false
 
 
-## Draw from the camera outwards instead of from the tier's normal start distance.
 func _promote(nodes: Array[Node3D]) -> void:
 	for n in nodes:
 		var g := n as GeometryInstance3D

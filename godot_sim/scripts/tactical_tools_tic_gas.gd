@@ -12,15 +12,19 @@ extends CanvasLayer
 ##        burning vehicles) straight through walls and blinding black smoke!
 ##   2. Portable MSA Altair 4XR 4-Gas Combustible Detector (LEL% / CO / O2 / H2S)
 ##      - Auto-surfaces whenever a BOEC Natural Gas Leak (`gas_leak`) call is active, or toggled manually
-##      - Live distance/smoke-based LEL% (0..85%, ALARM > 10% LEL!), CO (0..450 ppm), O2 (20.9..18.8%), H2S (0 ppm)
+##      - Live distance/smoke-based LEL% (0..85%, ALARM > 10% LEL!), CO (0..1,999 ppm), O2 (20.9..7.5%), H2S (0 ppm)
+##      - V15S: at a structure fire CO and O2 are the burning room's own gas (FireZoneDynamics), at the height of the meter
 ##      - Spawns physical NW Natural Gas Meter & Brass Quarter-Turn Curb Shutoff Valve at incident edge
 ##      - Interactive `[E] Shut Off NW Natural Gas Main Valve` rotates brass valve 90 deg closed,
 ##        stops LEL alarm (LEL -> 0%), and emits `gas_leak_mitigated(address)`.
+##      - Any number of ruptured building meters at once (register_dynamic_gas_leak), each with its own curb valve.
+##        Closing one emits `dynamic_gas_leak_secured`, never `gas_leak_mitigated`: that one completes the BOEC call.
 
 signal tic_mode_changed(mode: int)
 signal gas_meter_toggled(visible: bool)
 signal gas_alarm_state_changed(alarm_active: bool, lel_pct: float)
 signal gas_leak_mitigated(address: String)
+signal dynamic_gas_leak_secured(meter_id: int, address: String)
 
 enum TicMode {
 	OFF = 0,
@@ -39,6 +43,20 @@ const GAS_VALVE_INTERACT_RANGE_M: float = 4.5
 const GAS_ALARM_LEL_THRESHOLD: float = 10.0
 const GAS_ALARM_CO_THRESHOLD: float = 35.0
 const GAS_ALARM_O2_THRESHOLD: float = 19.5
+const GAS_HIGH_ALARM_LEL: int = 50
+const GAS_CO_SENSOR_MAX: float = 1999.0          # the ALTAIR 4XR reads CO to 1,999 ppm
+const GAS_FIRE_RANGE_M: float = 12.0
+const GAS_METER_HEIGHT_M: float = 1.15           # clipped to the chest strap
+const GAS_LOWER_LAYER_SHARE: float = 0.12        # smoke mixed into the air under the hot layer
+const GAS_OUTDOOR_SHARE: float = 0.03            # what is left of it a step outside the wall
+# Meter readout colours, all 6:1 or better on its slate screen
+const GAS_COL_CRITICAL := Color("ff6b6b")
+const GAS_COL_WARNING := Color("fbbf24")
+const GAS_COL_SAFE := Color("4ade80")
+const GAS_STROBE_HZ: float = 3.0              # WCAG 2.3.1: no more than three flashes a second
+const GAS_SHUTOFF_COPY := "CLOSE CURB GAS SHUTOFF [E]"
+const DYNAMIC_LEAK_RANGE_M: float = 45.0
+const DYNAMIC_LEAK_SHOW_M: float = 60.0          # the meter comes up by itself this close to an open ruptured meter
 const CHIRP_SAMPLE_RATE: int = 22050
 
 # External scene references (all optional / duck-typed for clean decoupled integration)
@@ -70,6 +88,9 @@ var lel_pct: float = 0.0
 var co_ppm: float = 0.0
 var o2_pct: float = 20.9
 var h2s_ppm: float = 0.0
+## Ruptured building meters: id -> {"pos", "addr", "valve_pos", "closed", "burning", "node", "pivot", "ring", "ring_mat"}
+var _dynamic_leaks: Dictionary = {}
+var _dynamic_near: bool = false
 var gas_alarm_active: bool = false
 
 var _hud_visible: bool = true
@@ -357,6 +378,7 @@ func _exit_tree() -> void:
 	if is_instance_valid(_gas_valve_node):
 		_gas_valve_node.queue_free()
 		_gas_valve_node = null
+	clear_all_dynamic_gas_leaks()
 
 
 func setup(wd: WorldData, fire_eng: Node = null, dispatch_mgr: Node = null, audio_mgr: Node = null) -> void:
@@ -517,7 +539,118 @@ func _valve_world_pos() -> Vector3:
 	return _gas_valve_node.global_position if _gas_valve_node.is_inside_tree() else _gas_valve_node.position
 
 
+## A building meter has been sheared off. `valve_pos` is where its curb valve goes. Registering an id again replaces it.
+func register_dynamic_gas_leak(id: int, pos: Vector3, addr: String, valve_pos: Vector3) -> void:
+	clear_dynamic_gas_leak(id)
+	var leak := {"pos": pos, "addr": addr, "valve_pos": valve_pos, "closed": false, "burning": false}
+	leak.merge(_build_curb_valve(valve_pos))
+	_dynamic_leaks[id] = leak
+	_update_dynamic_near()
+
+
+## Forgets a leak and removes its curb valve.
+func clear_dynamic_gas_leak(id: int) -> void:
+	if not _dynamic_leaks.has(id):
+		return
+	var node: Variant = _dynamic_leaks[id]["node"]
+	if is_instance_valid(node):
+		(node as Node).queue_free()
+	_dynamic_leaks.erase(id)
+	_settle_if_gas_stopped()
+	_update_dynamic_near()
+
+
+func clear_all_dynamic_gas_leaks() -> void:
+	for id: int in _dynamic_leaks.keys():
+		clear_dynamic_gas_leak(id)
+
+
+## A lit jet burns its own gas: far less LEL around it, but carbon monoxide instead.
+func set_dynamic_gas_leak_burning(id: int, burning: bool) -> void:
+	if _dynamic_leaks.has(id):
+		_dynamic_leaks[id]["burning"] = burning
+
+
+func has_open_dynamic_leak() -> bool:
+	for leak: Dictionary in _dynamic_leaks.values():
+		if not bool(leak["closed"]):
+			return true
+	return false
+
+
+func get_open_dynamic_leak_ids() -> Array[int]:
+	var out: Array[int] = []
+	for id: int in _dynamic_leaks:
+		if not bool(_dynamic_leaks[id]["closed"]):
+			out.append(id)
+	return out
+
+
+func _any_gas_flowing() -> bool:
+	return (gas_leak_active and not gas_valve_closed) or has_open_dynamic_leak()
+
+
+## The LEL reading and its alarm stop at once when the last open source is shut.
+func _settle_if_gas_stopped() -> void:
+	if _any_gas_flowing():
+		return
+	var prev_alarm := gas_alarm_active
+	lel_pct = 0.0
+	gas_alarm_active = co_ppm >= GAS_ALARM_CO_THRESHOLD or o2_pct < GAS_ALARM_O2_THRESHOLD
+	if prev_alarm != gas_alarm_active:
+		gas_alarm_state_changed.emit(gas_alarm_active, lel_pct)
+	_refresh_gas_meter_ui()
+
+
+func _update_dynamic_near() -> void:
+	var near := false
+	var actor := _resolve_actor_position()
+	for leak: Dictionary in _dynamic_leaks.values():
+		if not bool(leak["closed"]) and _flat_dist(actor, leak["pos"]) < DYNAMIC_LEAK_SHOW_M:
+			near = true
+			break
+	if near != _dynamic_near:
+		_dynamic_near = near
+		_sync_gas_meter_visibility()
+
+
+static func _flat_dist(a: Vector3, b: Vector3) -> float:
+	return Vector2(a.x - b.x, a.z - b.z).length()
+
+
+## Id of the closest open curb valve in reach, or -1.
+func _dynamic_valve_in_reach(player_pos: Vector3, reach: float) -> int:
+	var best := -1
+	var best_d := reach
+	for id: int in _dynamic_leaks:
+		var leak: Dictionary = _dynamic_leaks[id]
+		var vpos: Vector3 = leak["valve_pos"]
+		var d := _flat_dist(player_pos, vpos)
+		if not bool(leak["closed"]) and d <= best_d and absf(player_pos.y - vpos.y) <= 3.5:
+			best = id
+			best_d = d
+	return best
+
+
+## True when the BOEC incident's own valve is open, in reach, and no farther than curb valve `dyn_id`.
+func _incident_valve_first(player_pos: Vector3, dyn_id: int) -> bool:
+	if not gas_leak_active or gas_valve_closed or not is_instance_valid(_gas_valve_node):
+		return false
+	var d := _flat_dist(player_pos, _valve_world_pos())
+	return d <= GAS_VALVE_INTERACT_RANGE_M and d <= _flat_dist(player_pos, _dynamic_leaks[dyn_id]["valve_pos"])
+
+
 func get_gas_valve_prompt(player_pos: Vector3) -> Dictionary:
+	var dyn := _dynamic_valve_in_reach(player_pos, GAS_VALVE_INTERACT_RANGE_M)
+	if dyn >= 0 and not _incident_valve_first(player_pos, dyn):
+		var leak: Dictionary = _dynamic_leaks[dyn]
+		return {
+			"found": true,
+			"prompt": "[E] Close Curb Gas Shutoff — %s" % str(leak["addr"]),
+			"pos": leak["valve_pos"],
+			"node": leak["node"],
+			"meter_id": dyn,
+		}
 	if not gas_leak_active or gas_valve_closed or not is_instance_valid(_gas_valve_node):
 		return {"found": false, "prompt": "", "pos": Vector3.ZERO, "node": null}
 	var vpos := _valve_world_pos()
@@ -533,7 +666,11 @@ func get_gas_valve_prompt(player_pos: Vector3) -> Dictionary:
 	return {"found": false, "prompt": "", "pos": vpos, "node": _gas_valve_node}
 
 
+## Closes the nearest open valve in reach. "meter_id" is the ruptured building meter it fed, or -1 for the BOEC incident.
 func shut_off_gas_valve(player_pos: Vector3) -> Dictionary:
+	var dyn := _dynamic_valve_in_reach(player_pos, GAS_VALVE_INTERACT_RANGE_M + 0.5)
+	if dyn >= 0 and not _incident_valve_first(player_pos, dyn):
+		return _shut_dynamic_valve(dyn)
 	if not gas_leak_active or not is_instance_valid(_gas_valve_node):
 		return {"did": "", "message": ""}
 	if gas_valve_closed:
@@ -555,19 +692,36 @@ func shut_off_gas_valve(player_pos: Vector3) -> Dictionary:
 		_valve_ring_mat.albedo_color = Color(0.18, 0.94, 0.48, 0.55)
 		_valve_ring_mat.emission = Color(0.12, 0.92, 0.45)
 
-	# Immediately silence LEL alarm & clear LEL reading toward 0%
-	var prev_alarm := gas_alarm_active
-	lel_pct = 0.0
-	gas_alarm_active = (co_ppm >= GAS_ALARM_CO_THRESHOLD or o2_pct < GAS_ALARM_O2_THRESHOLD)
-	if prev_alarm != gas_alarm_active:
-		gas_alarm_state_changed.emit(gas_alarm_active, lel_pct)
-	_refresh_gas_meter_ui()
+	# Immediately silence LEL alarm & clear LEL reading toward 0% (unless a ruptured building meter is still open)
+	_settle_if_gas_stopped()
 	_play_valve_clunk_sfx()
 
 	gas_leak_mitigated.emit(gas_leak_address)
 	return {
 		"did": "shut_off",
+		"meter_id": -1,
 		"message": "Gas main secured — LEL dropping to 0%!",
+	}
+
+
+func _shut_dynamic_valve(id: int) -> Dictionary:
+	var leak: Dictionary = _dynamic_leaks[id]
+	leak["closed"] = true
+	leak["burning"] = false
+	if is_instance_valid(leak["pivot"]):
+		(leak["pivot"] as Node3D).rotation.y = PI * 0.5
+	var ring_mat: StandardMaterial3D = leak["ring_mat"]
+	ring_mat.albedo_color = Color(0.18, 0.94, 0.48, 0.55)
+	ring_mat.emission = Color(0.12, 0.92, 0.45)
+	ring_mat.emission_energy_multiplier = 0.45
+	_settle_if_gas_stopped()
+	_update_dynamic_near()
+	_play_valve_clunk_sfx()
+	dynamic_gas_leak_secured.emit(id, str(leak["addr"]))
+	return {
+		"did": "shut_off",
+		"meter_id": id,
+		"message": "Curb valve closed — gas secured at %s" % str(leak["addr"]),
 	}
 
 
@@ -581,6 +735,7 @@ func get_gas_readings() -> Dictionary:
 		"gas_leak_active": gas_leak_active,
 		"valve_closed": gas_valve_closed,
 		"address": gas_leak_address,
+		"open_dynamic_leaks": get_open_dynamic_leak_ids().size(),
 	}
 
 
@@ -602,6 +757,14 @@ func _process(delta: float) -> void:
 	if _dispatch_poll_timer >= 0.25:
 		_dispatch_poll_timer = 0.0
 		_poll_dispatch_for_gas_leak()
+		if not _dynamic_leaks.is_empty():
+			_update_dynamic_near()
+
+	for leak: Dictionary in _dynamic_leaks.values():
+		if not bool(leak["closed"]) and is_instance_valid(leak["ring"]):
+			var beat := 0.5 + 0.5 * sin(_clock * 5.2)
+			(leak["ring_mat"] as StandardMaterial3D).emission_energy_multiplier = 1.1 + 1.4 * beat
+			(leak["ring"] as Node3D).scale = Vector3(1.0 + 0.08 * beat, 1.0, 1.0 + 0.08 * beat)
 
 	# Animate subtle highlight ring / handle on active NW Natural Gas Main Valve
 	if is_instance_valid(_gas_valve_node):
@@ -619,7 +782,7 @@ func _process(delta: float) -> void:
 		update_tic_frame(dt)
 
 	# 2. 4-Gas Detector update (only when visible or gas leak active!)
-	if gas_meter_visible or gas_leak_active:
+	if gas_meter_visible or gas_leak_active or _dynamic_near:
 		var actor_pos := _resolve_actor_position()
 		update_gas_readings(actor_pos, dt)
 
@@ -1030,12 +1193,34 @@ func update_gas_readings(player_pos: Vector3, delta: float) -> Dictionary:
 			# Subtle turbulent natural-gas wind gust variation
 			var gust := (sin(_clock * 2.3) * 0.6 + cos(_clock * 4.1) * 0.4) * clampf(prox * 4.5, 0.0, 3.8)
 			target_lel = clampf(plume + gust, 0.0, 85.0)
-	elif gas_valve_closed:
-		target_lel = 0.0
+
+	# 1B. Ruptured building meters: 100% LEL at the break, ~82% at 6 m, ~11% at 33 m. The worst one sets the reading.
+	var leak_co := 0.0
+	for leak: Dictionary in _dynamic_leaks.values():
+		if bool(leak["closed"]):
+			continue
+		var d_dyn := _flat_dist(player_pos, leak["pos"])
+		if d_dyn >= DYNAMIC_LEAK_RANGE_M:
+			continue
+		var prox_dyn := 1.0 - d_dyn / DYNAMIC_LEAK_RANGE_M
+		var gust_dyn := (sin(_clock * 2.3) * 0.6 + cos(_clock * 4.1) * 0.4) * clampf(prox_dyn * 4.5, 0.0, 3.0)
+		var plume_dyn := pow(prox_dyn, 1.65) * 110.0 + gust_dyn
+		if bool(leak["burning"]):
+			plume_dyn *= 0.22
+			leak_co = maxf(leak_co, 95.0 * clampf(1.0 - d_dyn / 14.0, 0.0, 1.0))
+		target_lel = maxf(target_lel, clampf(plume_dyn, 0.0, 100.0))
 
 	# 2. Carbon Monoxide (CO ppm) inside/near active structure fire smoke!
 	var target_co := 0.0
-	if fire_engine != null and is_instance_valid(fire_engine) and fire_engine.has_method("get_fire_status"):
+	var fire_o2 := 20.9
+	var measured := false                            # from the gas model, which has its own oxygen
+	if fire_engine != null and is_instance_valid(fire_engine) and fire_engine.has_method("get_vvdc_state") \
+			and fire_engine.has_method("get_active_compartment_info"):
+		var air := _sample_fire_gas(player_pos)
+		target_co = air.x
+		fire_o2 = air.y
+		measured = true
+	elif fire_engine != null and is_instance_valid(fire_engine) and fire_engine.has_method("get_fire_status"):
 		var st: Dictionary = fire_engine.call("get_fire_status")
 		if bool(st.get("active", false)):
 			var fcenter: Vector3 = fire_engine.call("get_fire_center") if fire_engine.has_method("get_fire_center") else Vector3.ZERO
@@ -1057,19 +1242,24 @@ func update_gas_readings(player_pos: Vector3, delta: float) -> Dictionary:
 				if df < 24.0:
 					target_co = clampf(pow(1.0 - df / 24.0, 1.3) * 260.0, 0.0, 320.0)
 
-	# 3. Oxygen (O2%) displacement inside heavy fire smoke / gas plume: 20.9% down to 18.8%
-	var displacement := clampf((target_co / 450.0) * 1.65 + (target_lel / 85.0) * 1.55, 0.0, 2.1)
-	var target_o2 := clampf(20.9 - displacement, 18.8, 20.9)
+	var displacing_co := leak_co if measured else maxf(target_co, leak_co)
+	target_co = maxf(target_co, leak_co)
+
+	# 3. Oxygen (O2%): displaced by a gas plume (20.9% down to 18.8%), or burned up in the fire room, whichever is lower
+	var displacement := clampf((displacing_co / 450.0) * 1.65 + (target_lel / 85.0) * 1.55, 0.0, 2.1)
+	var target_o2 := minf(clampf(20.9 - displacement, 18.8, 20.9), fire_o2)
 
 	# 4. H2S stays 0 ppm for standard Portland natural gas / structural smoke
 	var target_h2s := 0.0
 
 	# Smooth electrochemical/catalytic sensor lag (fast purge when shut off!)
-	var lel_rate := 5.5 if gas_valve_closed else 2.8
+	var flowing := _any_gas_flowing()
+	var shut_off := not flowing and (gas_valve_closed or not _dynamic_leaks.is_empty())
+	var lel_rate := 5.5 if shut_off else 2.8
 	var k_lel := clampf(1.0 - exp(-dt * lel_rate), 0.0, 1.0)
 	var k_gas := clampf(1.0 - exp(-dt * 2.4), 0.0, 1.0)
 	lel_pct = lerpf(lel_pct, target_lel, k_lel)
-	if gas_valve_closed and lel_pct < 0.25:
+	if shut_off and lel_pct < 0.25:
 		lel_pct = 0.0
 	co_ppm = lerpf(co_ppm, target_co, k_gas)
 	if co_ppm < 0.5 and target_co <= 0.0:
@@ -1079,7 +1269,7 @@ func update_gas_readings(player_pos: Vector3, delta: float) -> Dictionary:
 
 	var prev_alarm := gas_alarm_active
 	gas_alarm_active = (
-		(not gas_valve_closed and lel_pct > GAS_ALARM_LEL_THRESHOLD)
+		(not shut_off and lel_pct > GAS_ALARM_LEL_THRESHOLD)
 		or co_ppm >= GAS_ALARM_CO_THRESHOLD
 		or o2_pct < GAS_ALARM_O2_THRESHOLD
 	)
@@ -1099,6 +1289,30 @@ func update_gas_readings(player_pos: Vector3, delta: float) -> Dictionary:
 
 	_refresh_gas_meter_ui()
 	return get_gas_readings()
+
+
+## CO (ppm) and O2 (%) at the meter, from the gas in the burning room. The hot layer holds nearly all of it; below the layer
+## and outside the walls it is thinned with fresh air, down to nothing 12 m away. Stays live after knockdown, until it clears.
+func _sample_fire_gas(player_pos: Vector3) -> Vector2:
+	var clean := Vector2(0.0, 20.9)
+	var info: Dictionary = fire_engine.call("get_active_compartment_info")
+	if not (bool(info.get("active", false)) or bool(info.get("extinguished", false))):
+		return clean
+	var half: Vector2 = info["half"]
+	var local := (info["frame"] as Transform3D).affine_inverse() * player_pos
+	var room_h := float(info["ceiling_y"]) - float(info["floor_y"])
+	var gap := Vector3(maxf(absf(local.x) - half.x, 0.0), maxf(maxf(local.y - room_h, -1.0 - local.y), 0.0), maxf(absf(local.z) - half.y, 0.0)).length()
+	if gap >= GAS_FIRE_RANGE_M:
+		return clean
+	var gas: Dictionary = fire_engine.call("get_vvdc_state")
+	var share := 0.0
+	if gap <= 0.0:
+		var layer := float(gas.get("layer_interface_y", room_h))
+		share = lerpf(GAS_LOWER_LAYER_SHARE, 1.0, smoothstep(layer - 0.20, layer + 0.20, local.y + GAS_METER_HEIGHT_M))
+	else:
+		share = GAS_OUTDOOR_SHARE * pow(1.0 - gap / GAS_FIRE_RANGE_M, 2.0)
+	var co := clampf(float(gas.get("co_ppm", 0.0)) * share, 0.0, GAS_CO_SENSOR_MAX)
+	return Vector2(co, clampf(lerpf(20.9, float(gas.get("o2_pct", 20.9)), share), 0.0, 20.9))
 
 
 func _poll_dispatch_for_gas_leak() -> void:
@@ -1316,6 +1530,48 @@ func _spawn_or_place_gas_valve(world_pos: Vector3) -> void:
 	cs.position = Vector3(-0.04, 0.52, 0.04)
 	sb.add_child(cs)
 	root.add_child(sb)
+
+
+## Cast-iron curb box with a quarter-turn brass stem, set in the planting strip for one ruptured building meter.
+func _build_curb_valve(world_pos: Vector3) -> Dictionary:
+	var root := Node3D.new()
+	root.name = "CurbGasShutoff"
+	_resolve_world_parent().add_child(root)
+	if root.is_inside_tree():
+		root.global_position = world_pos
+	else:
+		root.position = world_pos
+	var iron := _pbr_mat(Color(0.20, 0.21, 0.22), 0.72, 0.55)
+	var yellow := _pbr_mat(Color(0.95, 0.76, 0.06), 0.40, 0.05, Color(0.95, 0.72, 0.05), 0.35)
+	var brass := _pbr_mat(Color(0.84, 0.66, 0.22), 0.26, 0.88, Color(0.86, 0.66, 0.16), 0.22)
+	_add_cyl_mesh(root, "CurbBox", 0.17, 0.19, 0.40, Vector3(0.0, -0.13, 0.0), iron)
+	_add_cyl_mesh(root, "LidRing", 0.145, 0.145, 0.02, Vector3(0.0, 0.075, 0.0), yellow)
+	_add_cyl_mesh(root, "ValveStem", 0.030, 0.030, 0.34, Vector3(0.0, 0.24, 0.0), brass)
+	var pivot := Node3D.new()
+	pivot.name = "CurbValveHandle"
+	pivot.position = Vector3(0.0, 0.43, 0.0)
+	root.add_child(pivot)
+	_add_box_mesh(pivot, "HandleBar", Vector3(0.34, 0.035, 0.045), Vector3.ZERO, brass)
+	_add_box_mesh(pivot, "HandleTip", Vector3(0.05, 0.045, 0.055), Vector3(0.16, 0.0, 0.0), yellow)
+	var torus := TorusMesh.new()
+	torus.inner_radius = 0.38
+	torus.outer_radius = 0.45
+	torus.rings = 18
+	torus.ring_segments = 8
+	var ring := MeshInstance3D.new()
+	ring.name = "CurbValveRing"
+	ring.mesh = torus
+	ring.position = Vector3(0.0, 0.10, 0.0)
+	ring.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	var ring_mat := StandardMaterial3D.new()
+	ring_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	ring_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	ring_mat.albedo_color = Color(1.0, 0.78, 0.08, 0.65)
+	ring_mat.emission_enabled = true
+	ring_mat.emission = Color(1.0, 0.66, 0.05)
+	ring.material_override = ring_mat
+	root.add_child(ring)
+	return {"node": root, "pivot": pivot, "ring": ring, "ring_mat": ring_mat}
 
 
 func _pbr_mat(col: Color, rough: float, metal: float, emit := Color.BLACK, emit_e: float = 0.0) -> StandardMaterial3D:
@@ -1650,7 +1906,7 @@ func _build_gas_meter_ui() -> void:
 	_gas_root.set_anchors_preset(Control.PRESET_TOP_LEFT)
 	_gas_root.offset_left = 14
 	_gas_root.offset_top = 192
-	_gas_root.offset_right = 242
+	_gas_root.offset_right = 274
 	_gas_root.offset_bottom = 368
 	_gas_root.visible = false
 	_gas_root.mouse_filter = Control.MOUSE_FILTER_IGNORE
@@ -1672,10 +1928,7 @@ func _build_gas_meter_ui() -> void:
 	top_h.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	vb.add_child(top_h)
 
-	_gas_led_l = ColorRect.new()
-	_gas_led_l.custom_minimum_size = Vector2(12, 8)
-	_gas_led_l.color = Color(0.16, 0.85, 0.36)
-	top_h.add_child(_gas_led_l)
+	_gas_led_l = _make_gas_led(top_h)
 
 	var brand := Label.new()
 	brand.text = "MSA ALTAIR 4XR"
@@ -1685,10 +1938,7 @@ func _build_gas_meter_ui() -> void:
 	brand.add_theme_color_override("font_color", Color(0.98, 0.82, 0.14))
 	top_h.add_child(brand)
 
-	_gas_led_r = ColorRect.new()
-	_gas_led_r.custom_minimum_size = Vector2(12, 8)
-	_gas_led_r.color = Color(0.16, 0.85, 0.36)
-	top_h.add_child(_gas_led_r)
+	_gas_led_r = _make_gas_led(top_h)
 
 	# Recessed Backlit 4-Gas LCD Readout Grid
 	var lcd := PanelContainer.new()
@@ -1716,18 +1966,45 @@ func _build_gas_meter_ui() -> void:
 	vb.add_child(_gas_alarm_strip)
 
 	_gas_alarm_lbl = Label.new()
-	_gas_alarm_lbl.text = "ALARM > 10% LEL!"
+	_gas_alarm_lbl.text = "ALARM > 10% LEL"
 	_gas_alarm_lbl.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	_gas_alarm_lbl.add_theme_font_size_override("font_size", 11)
-	_gas_alarm_lbl.add_theme_color_override("font_color", Color(1.0, 0.96, 0.85))
+	_gas_alarm_lbl.add_theme_color_override("font_color", Color.WHITE)
 	_gas_alarm_strip.add_child(_gas_alarm_lbl)
 
 	_gas_status_lbl = Label.new()
 	_gas_status_lbl.text = "NORMAL AIR • 4-GAS READY"
 	_gas_status_lbl.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	_gas_status_lbl.add_theme_font_size_override("font_size", 10)
-	_gas_status_lbl.add_theme_color_override("font_color", Color(0.50, 0.92, 0.66))
+	_gas_status_lbl.add_theme_color_override("font_color", GAS_COL_SAFE)
 	vb.add_child(_gas_status_lbl)
+
+
+## One alarm lens. The child panel's soft shadow is its glow.
+func _make_gas_led(parent: Node) -> ColorRect:
+	var led := ColorRect.new()
+	led.custom_minimum_size = Vector2(12, 10)
+	led.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	led.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	parent.add_child(led)
+	var glow := Panel.new()
+	glow.name = "Glow"
+	glow.set_anchors_preset(Control.PRESET_FULL_RECT)
+	glow.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	glow.visible = false
+	var sb := StyleBoxFlat.new()
+	sb.bg_color = Color(1.0, 0.36, 0.30)
+	sb.shadow_color = Color(1.0, 0.10, 0.06, 0.75)
+	sb.shadow_size = 9
+	glow.add_theme_stylebox_override("panel", sb)
+	led.add_child(glow)
+	_set_gas_led(led, false, false)
+	return led
+
+
+func _set_gas_led(led: ColorRect, alarm: bool, lit: bool) -> void:
+	led.color = GAS_COL_SAFE if not alarm else (Color(1.0, 0.16, 0.10) if lit else Color(0.34, 0.04, 0.04))
+	(led.get_node("Glow") as Panel).visible = alarm and lit
 
 
 func _make_gas_cell(grid: GridContainer, gas_name: String, init_val: String) -> Label:
@@ -1740,13 +2017,13 @@ func _make_gas_cell(grid: GridContainer, gas_name: String, init_val: String) -> 
 	var hdr := Label.new()
 	hdr.text = gas_name
 	hdr.add_theme_font_size_override("font_size", 9)
-	hdr.add_theme_color_override("font_color", Color(0.62, 0.78, 0.82))
+	hdr.add_theme_color_override("font_color", Color("cbd5e1"))
 	box.add_child(hdr)
 
 	var val := Label.new()
 	val.text = init_val
 	val.add_theme_font_size_override("font_size", 15)
-	val.add_theme_color_override("font_color", Color(0.84, 0.98, 0.94))
+	val.add_theme_color_override("font_color", GAS_COL_SAFE)
 	box.add_child(val)
 	return val
 
@@ -1808,7 +2085,7 @@ func _sync_tic_visibility() -> void:
 
 
 func _sync_gas_meter_visibility() -> void:
-	gas_meter_visible = gas_meter_manual_visible or gas_leak_active
+	gas_meter_visible = gas_meter_manual_visible or gas_leak_active or _dynamic_near
 	if _gas_root != null:
 		_gas_root.visible = gas_meter_visible
 	if _root != null:
@@ -1874,7 +2151,7 @@ func _refresh_tic_ui() -> void:
 func _refresh_gas_meter_ui() -> void:
 	if _gas_lel_val == null:
 		return
-	var lel_i := roundi(lel_pct)
+	var lel_i := clampi(roundi(lel_pct), 0, 100)
 	var co_i := roundi(co_ppm)
 	var h2s_i := roundi(h2s_ppm)
 
@@ -1883,38 +2160,42 @@ func _refresh_gas_meter_ui() -> void:
 	_gas_o2_val.text = "%.1f%%" % o2_pct
 	_gas_h2s_val.text = "%d ppm" % h2s_i
 
-	_gas_lel_val.add_theme_color_override("font_color", Color(1.0, 0.24, 0.18) if lel_pct > GAS_ALARM_LEL_THRESHOLD else (Color(1.0, 0.84, 0.20) if lel_pct > 2.0 else Color(0.84, 0.98, 0.94)))
-	_gas_co_val.add_theme_color_override("font_color", Color(1.0, 0.24, 0.18) if co_ppm >= 100.0 else (Color(1.0, 0.82, 0.20) if co_ppm >= GAS_ALARM_CO_THRESHOLD else Color(0.84, 0.98, 0.94)))
-	_gas_o2_val.add_theme_color_override("font_color", Color(1.0, 0.24, 0.18) if o2_pct < GAS_ALARM_O2_THRESHOLD else (Color(1.0, 0.84, 0.20) if o2_pct < 20.2 else Color(0.84, 0.98, 0.94)))
+	_gas_lel_val.add_theme_color_override("font_color", GAS_COL_CRITICAL if lel_pct > GAS_ALARM_LEL_THRESHOLD else (GAS_COL_WARNING if lel_pct > 2.0 else GAS_COL_SAFE))
+	_gas_co_val.add_theme_color_override("font_color", GAS_COL_CRITICAL if co_ppm >= 100.0 else (GAS_COL_WARNING if co_ppm >= GAS_ALARM_CO_THRESHOLD else GAS_COL_SAFE))
+	_gas_o2_val.add_theme_color_override("font_color", GAS_COL_CRITICAL if o2_pct < GAS_ALARM_O2_THRESHOLD else (GAS_COL_WARNING if o2_pct < 20.2 else GAS_COL_SAFE))
 
-	var flash_on := fmod(_clock * 6.0, 1.0) < 0.55
+	var flash_on := fmod(_clock * GAS_STROBE_HZ, 1.0) < 0.55
 	if gas_alarm_active:
-		var led_col := Color(1.0, 0.12, 0.08) if flash_on else Color(0.32, 0.04, 0.04)
-		_gas_led_l.color = led_col
-		_gas_led_r.color = Color(0.32, 0.04, 0.04) if flash_on else Color(1.0, 0.12, 0.08)
+		_set_gas_led(_gas_led_l, true, flash_on)
+		_set_gas_led(_gas_led_r, true, not flash_on)
 		_gas_alarm_strip.visible = true
-		_gas_alarm_strip.modulate.a = 1.0 if flash_on else 0.55
-		if lel_pct > GAS_ALARM_LEL_THRESHOLD:
-			_gas_alarm_lbl.text = "ALARM > 10%% LEL! (%d%%)" % lel_i
+		_gas_alarm_strip.modulate.a = 1.0 if flash_on else 0.86      # the text has to stay readable
+		if lel_i >= GAS_HIGH_ALARM_LEL:
+			_gas_alarm_lbl.text = "HIGH ALARM — EXPLOSIVE! (%d%% LEL)" % lel_i
+		elif lel_pct > GAS_ALARM_LEL_THRESHOLD:
+			_gas_alarm_lbl.text = "ALARM > 10%% LEL (%d%%)" % lel_i
 		elif co_ppm >= GAS_ALARM_CO_THRESHOLD:
 			_gas_alarm_lbl.text = "CO HIGH ALARM! (%d PPM)" % co_i
 		else:
 			_gas_alarm_lbl.text = "O2 LOW ALARM! (%.1f%%)" % o2_pct
-		_gas_status_lbl.text = "SHUT OFF GAS MAIN VALVE!" if (gas_leak_active and not gas_valve_closed) else "EVACUATE / SCBA REQUIRED"
-		_gas_status_lbl.add_theme_color_override("font_color", Color(1.0, 0.45, 0.32))
+		_gas_status_lbl.text = GAS_SHUTOFF_COPY if _any_gas_flowing() else "EVACUATE / SCBA REQUIRED"
+		_gas_status_lbl.add_theme_color_override("font_color", GAS_COL_CRITICAL)
 	else:
-		_gas_led_l.color = Color(0.18, 0.88, 0.42)
-		_gas_led_r.color = Color(0.18, 0.88, 0.42)
+		_set_gas_led(_gas_led_l, false, false)
+		_set_gas_led(_gas_led_r, false, false)
 		_gas_alarm_strip.visible = false
-		if gas_valve_closed:
+		if _dynamic_near:
+			_gas_status_lbl.text = GAS_SHUTOFF_COPY
+			_gas_status_lbl.add_theme_color_override("font_color", GAS_COL_WARNING)
+		elif gas_valve_closed:
 			_gas_status_lbl.text = "GAS MAIN SECURED • LEL 0%"
 			_gas_status_lbl.add_theme_color_override("font_color", Color(0.45, 0.94, 0.98))
 		elif gas_leak_active:
 			_gas_status_lbl.text = "GAS CALL ACTIVE • SWEEP AREA"
-			_gas_status_lbl.add_theme_color_override("font_color", Color(1.0, 0.86, 0.30))
+			_gas_status_lbl.add_theme_color_override("font_color", GAS_COL_WARNING)
 		else:
 			_gas_status_lbl.text = "NORMAL AIR • 4-GAS READY"
-			_gas_status_lbl.add_theme_color_override("font_color", Color(0.50, 0.92, 0.66))
+			_gas_status_lbl.add_theme_color_override("font_color", GAS_COL_SAFE)
 
 
 func _get_active_camera() -> Camera3D:

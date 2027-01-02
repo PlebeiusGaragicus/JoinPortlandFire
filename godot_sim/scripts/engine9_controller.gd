@@ -105,6 +105,8 @@ var _dash_lbl_prev_visible: bool = true
 var _last_bump_ms: int = 0
 
 var is_driven: bool = false
+## Set while a blocking modal (NFPA 1500 investigation) is up: pedals, wheel and horn are ignored and the rig brakes to a stop.
+var input_blocked: bool = false
 var is_first_person: bool = true:
 	set(value):
 		if value == is_first_person:
@@ -1441,7 +1443,11 @@ func _physics_process(delta: float) -> void:
 	var steer_in := 0.0
 	var handbrake := false
 
-	if is_driven:
+	if input_blocked:
+		handbrake = true          # full brake; the chambers still fill at their own rate, so the stop is not a jolt
+		if is_driven and siren_audio:
+			siren_audio.air_horn_active = _synth_horn_held
+	elif is_driven:
 		if _touch_throttle > 0.0 or _touch_brake > 0.0 or _touch_steer != 0.0:
 			throttle = _touch_throttle - _touch_brake
 			steer_in = -_touch_steer

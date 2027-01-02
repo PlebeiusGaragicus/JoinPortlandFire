@@ -31,7 +31,8 @@ const COL_CYAN := Color(0.24, 0.92, 1.0)
 const PHOTO_MODE_BAR_TEXT := "PHOTO MODE [F9 Exit]  |  WASD + Space/Ctrl: Dolly  |  Mouse: Look (RMB: Orbit)  |  Q/E: Tilt  |  Scroll: FOV (28°–85°)  |  [P] Snap Shutter  |  [H] Hide Bar"
 const SCBA_FULL_PSI := 4500.0
 const SCBA_LOW_PCT := 33.0        ## Low-air alarm point
-const TELEMETRY_MAX_WIDTH := 366.0
+const TELEMETRY_MAX_WIDTH := 328.0
+const TOOL_CARD_WIDTH := 314.0
 const STREET_ABBREVIATIONS := [
 	["César E. Chávez", "Cesar Chavez"], ["Cesar E. Chavez", "Cesar Chavez"], ["Cesar E Chavez", "Cesar Chavez"],
 	["Southeast ", "SE "], ["Northeast ", "NE "], ["Southwest ", "SW "], ["Northwest ", "NW "],
@@ -50,6 +51,7 @@ var time_readout: Label
 var hud_root: Control
 var crosshair: ColorRect
 var status_pill: PanelContainer
+var _stats_street_label: Label
 
 ## False = clean Game Mode, true = Testing & Dev drawer open.
 var dev_mode: bool = false:
@@ -118,7 +120,7 @@ var _radio_sub_timer: float = 0.0
 var _radio_sub_duration: float = 4.5
 
 # V13-B5 Animated Tactical Objective Checklist & Station 9 Scramble Turnout Timer
-const CHECKLIST_WIDTH := 240.0
+const CHECKLIST_WIDTH := 286.0
 const CHECKLIST_FLASH_DUR := 0.65
 var _checklist_panel: PanelContainer
 var _checklist_style: StyleBoxFlat
@@ -138,6 +140,20 @@ var _pill_scramble_style: StyleBoxFlat
 var _pill_scramble_bar: ProgressBar
 var _pill_scramble_bar_fill: StyleBoxFlat
 
+# V15F Apple HDR/EDR 2D Glass Readability + Live SCBA/Breath-Rate/PASS & Roof-Sounding Status Pill
+var _scba_pass_anchor: HBoxContainer
+var _scba_pass_panel: PanelContainer
+var _scba_pass_style: StyleBoxFlat
+var _scba_pass_label: Label
+var _roof_panel: PanelContainer
+var _roof_style: StyleBoxFlat
+var _roof_label: Label
+var _scba_pass_state: Dictionary = {
+	"on_air": false, "air_psi": SCBA_FULL_PSI, "breath_rate_bpm": 0.0, "exertion_01": 0.0,
+	"pass_state": "OFF", "vibralert": false, "roof_sounding_text": "", "roof_sounding_severity": "",
+}
+var _scba_pass_flash_t: float = 0.0
+
 
 func _ready() -> void:
 	_build_smoke_vignette()      # first child, so it stays behind every card
@@ -154,6 +170,7 @@ func _ready() -> void:
 	_build_controls_drawer()
 	_build_status_pill()
 	_build_objective_checklist()
+	_build_scba_pass_pill()
 	_build_photo_mode_overlay()
 	# main.gd's capture run hides the drawer directly, so follow its visibility rather than assume it.
 	controls_drawer.visibility_changed.connect(func():
@@ -183,6 +200,7 @@ func _process(delta: float) -> void:
 		_shutter_flash.visible = _shutter_flash_alpha > 0.005
 	_tick_objective_checklist(dt)
 	_tick_scramble_timer(dt)
+	_tick_scba_pass_pill(dt)
 
 
 func _unhandled_input(event: InputEvent) -> void:
@@ -209,9 +227,21 @@ func _unhandled_input(event: InputEvent) -> void:
 				vp.set_input_as_handled()
 
 
-func _panel_style(bg := Color(0.05, 0.08, 0.12, 0.80), border := Color(1.0, 1.0, 1.0, 0.16)) -> StyleBoxFlat:
+## V15F — Apple HDR/EDR 2D Glass Readability helper.
+## project.godot has viewport/hdr_2d = true on macOS Metal Forward+, which blends 2D CanvasLayer
+## alpha in linear space, making dark-glass StyleBoxFlat backgrounds (alpha ~0.60..0.70) look
+## noticeably more translucent over bright streets or blazing HDR fire. Boost dark-glass alpha
+## so cards stay crisp on HDR and unchanged on SDR/WebGL2 (where hdr_2d is false).
+func _glass_alpha(sdr_alpha: float) -> float:
+	var vp := get_viewport()
+	if vp != null and vp.use_hdr_2d:
+		return clampf(pow(sdr_alpha, 0.48), 0.78, 0.94)
+	return sdr_alpha
+
+
+func _panel_style(bg := Color(0.045, 0.055, 0.072, 0.76), border := Color(1.0, 1.0, 1.0, 0.14)) -> StyleBoxFlat:
 	var sb := StyleBoxFlat.new()
-	sb.bg_color = bg
+	sb.bg_color = Color(bg.r, bg.g, bg.b, _glass_alpha(bg.a))
 	sb.border_color = border
 	sb.set_border_width_all(1)
 	sb.set_corner_radius_all(8)
@@ -231,9 +261,22 @@ func _build_crosshair() -> void:
 
 
 func _build_telemetry_card() -> void:
+	# V15 AAA Studio Top-Left Player Stats Card (matte obsidian-slate + 2px PF&R red left accent stripe)
 	telemetry_card = PanelContainer.new()
 	telemetry_card.name = "TelemetryCard"
-	telemetry_card.add_theme_stylebox_override("panel", _panel_style())
+	var tc_style := StyleBoxFlat.new()
+	tc_style.bg_color = Color(0.045, 0.055, 0.072, _glass_alpha(0.76))
+	tc_style.border_color = Color(1.0, 0.33, 0.24, 0.88)
+	tc_style.border_width_left = 2
+	tc_style.border_width_right = 0
+	tc_style.border_width_top = 0
+	tc_style.border_width_bottom = 0
+	tc_style.set_corner_radius_all(8)
+	tc_style.content_margin_left = 12
+	tc_style.content_margin_right = 12
+	tc_style.content_margin_top = 8
+	tc_style.content_margin_bottom = 8
+	telemetry_card.add_theme_stylebox_override("panel", tc_style)
 	telemetry_card.anchor_left = 0.0
 	telemetry_card.anchor_right = 0.0
 	telemetry_card.anchor_top = 0.0
@@ -246,17 +289,80 @@ func _build_telemetry_card() -> void:
 	telemetry_card.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	hud_root.add_child(telemetry_card)
 
+	var vb := VBoxContainer.new()
+	vb.name = "StatsVBox"
+	vb.add_theme_constant_override("separation", 3)
+	vb.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	telemetry_card.add_child(vb)
+
+	# Row 1: Bold Street / Location + right-aligned Clock + Role
+	var row1 := HBoxContainer.new()
+	row1.name = "StatsRow1"
+	row1.add_theme_constant_override("separation", 8)
+	row1.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	vb.add_child(row1)
+
+	_stats_street_label = Label.new()
+	_stats_street_label.name = "StreetLabel"
+	_stats_street_label.text = "STATION 9"
+	_stats_street_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_stats_street_label.clip_text = true
+	_stats_street_label.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	_stats_street_label.add_theme_font_size_override("font_size", 13)
+	_stats_street_label.add_theme_color_override("font_color", Color(0.96, 0.98, 1.0))
+	_stats_street_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	row1.add_child(_stats_street_label)
+
+	_pill_clock = Label.new()
+	_pill_clock.name = "ClockLabel"
+	_pill_clock.text = "--:--"
+	_pill_clock.add_theme_font_size_override("font_size", 13)
+	_pill_clock.add_theme_color_override("font_color", Color(0.72, 0.80, 0.90))
+	_pill_clock.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	row1.add_child(_pill_clock)
+
+	_pill_role = Label.new()
+	_pill_role.name = "RoleLabel"
+	_pill_role.text = ""
+	_pill_role.add_theme_font_size_override("font_size", 11)
+	_pill_role.add_theme_color_override("font_color", COL_AMBER)
+	_pill_role.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	row1.add_child(_pill_role)
+
+	# Row 2: Mode · Speed · Heading · Hydrant (tight tabular line via RichTextLabel for BBCode colors)
 	telemetry_label = RichTextLabel.new()
+	telemetry_label.name = "TelemetryRow2"
 	telemetry_label.bbcode_enabled = true
 	telemetry_label.fit_content = true
 	telemetry_label.scroll_active = false
 	telemetry_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	telemetry_label.clip_contents = true
-	telemetry_label.custom_minimum_size = Vector2(TELEMETRY_MAX_WIDTH - 22.0, 0.0)
+	telemetry_label.custom_minimum_size = Vector2(TELEMETRY_MAX_WIDTH - 26.0, 0.0)
 	telemetry_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	telemetry_label.add_theme_font_size_override("normal_font_size", 13)
-	telemetry_label.add_theme_font_size_override("bold_font_size", 13)
-	telemetry_card.add_child(telemetry_label)
+	telemetry_label.add_theme_font_size_override("normal_font_size", 12)
+	telemetry_label.add_theme_font_size_override("bold_font_size", 12)
+	vb.add_child(telemetry_label)
+
+	# Row 3: Whisper-quiet 11px key hint
+	_pill_hint_label = Label.new()
+	_pill_hint_label.name = "HintLabel"
+	_pill_hint_label.text = "[?] Controls  ·  [I] Gear  ·  [N] Dispatch"
+	_pill_hint_label.add_theme_font_size_override("font_size", 11)
+	_pill_hint_label.add_theme_color_override("font_color", Color(0.54, 0.60, 0.70, 0.88))
+	_pill_hint_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
+	_pill_hint_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	vb.add_child(_pill_hint_label)
+
+	# Hidden legacy pill labels kept for API compatibility with update_game_status_pill()
+	_pill_speed = Label.new()
+	_pill_speed.visible = false
+	_pill_speed.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	vb.add_child(_pill_speed)
+
+	_pill_air = Label.new()
+	_pill_air.visible = false
+	_pill_air.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	vb.add_child(_pill_air)
 
 
 func _build_dispatch_banner() -> void:
@@ -348,44 +454,54 @@ func _chip_label(parent: Node, font_size: int, col: Color) -> Label:
 
 
 func _build_status_pill() -> void:
+	# V15 AAA HUD redesign: top-right corner is now owned by the Tactical Minimap Radar.
+	# status_pill stays as an invisible stub so existing API / visibility_changed consumers
+	# keep working; clock/role/speed/air labels now live inside the top-left stats card,
+	# and the Station 9 Scramble Turnout countdown lives as a self-contained panel pinned
+	# directly below the stats card (x=[14..342], y=~116 when active).
 	status_pill = PanelContainer.new()
-	var sb := _panel_style(Color(0.05, 0.08, 0.12, 0.72))
-	sb.set_corner_radius_all(12)
-	sb.set_content_margin_all(8)
-	status_pill.add_theme_stylebox_override("panel", sb)
-	status_pill.set_anchors_preset(Control.PRESET_TOP_RIGHT)
-	status_pill.grow_horizontal = Control.GROW_DIRECTION_BEGIN
-	status_pill.offset_left = -14
-	status_pill.offset_right = -14
-	status_pill.offset_top = 14
+	status_pill.name = "TopRightStatusPill_Deprecated"
+	status_pill.anchor_left = 0.0
+	status_pill.anchor_right = 0.0
+	status_pill.anchor_top = 0.0
+	status_pill.anchor_bottom = 0.0
+	status_pill.visible = false
 	status_pill.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	hud_root.add_child(status_pill)
 
-	var vb := VBoxContainer.new()
-	vb.add_theme_constant_override("separation", 3)
-	vb.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	status_pill.add_child(vb)
-	var row := HBoxContainer.new()
-	row.alignment = BoxContainer.ALIGNMENT_END
-	row.add_theme_constant_override("separation", 6)
-	row.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	vb.add_child(row)
+	# V13-B5 Live Station 9 Scramble Turnout Countdown — standalone pill below top-left stats card
+	var scramble_panel := PanelContainer.new()
+	scramble_panel.name = "ScrambleTurnoutPanel"
+	var scr_style := _panel_style(Color(0.045, 0.055, 0.072, 0.78), Color(COL_EMERALD.r, COL_EMERALD.g, COL_EMERALD.b, 0.60))
+	scr_style.border_width_left = 3
+	scr_style.border_width_right = 0
+	scr_style.border_width_top = 0
+	scr_style.border_width_bottom = 0
+	scr_style.set_corner_radius_all(6)
+	scr_style.content_margin_left = 10
+	scr_style.content_margin_right = 10
+	scr_style.content_margin_top = 4
+	scr_style.content_margin_bottom = 5
+	scramble_panel.add_theme_stylebox_override("panel", scr_style)
+	scramble_panel.anchor_left = 0.0
+	scramble_panel.anchor_right = 0.0
+	scramble_panel.anchor_top = 0.0
+	scramble_panel.anchor_bottom = 0.0
+	scramble_panel.offset_left = 14.0
+	scramble_panel.offset_right = 14.0 + TELEMETRY_MAX_WIDTH
+	scramble_panel.offset_top = 380.0
+	scramble_panel.custom_minimum_size = Vector2(TELEMETRY_MAX_WIDTH, 0.0)
+	scramble_panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	scramble_panel.visible = false
+	hud_root.add_child(scramble_panel)
 
-	_pill_clock = _chip_label(row, 15, Color.WHITE)
-	_pill_speed = _chip_label(row, 11, COL_EMERALD)
-	_pill_speed.add_theme_stylebox_override("normal", _chip_style(Color(1.0, 1.0, 1.0, 0.08)))
-	_pill_role = _chip_label(row, 11, COL_AMBER)
-	_pill_role.add_theme_stylebox_override("normal", _chip_style(Color(1.0, 1.0, 1.0, 0.08)))
-	_pill_air = _chip_label(row, 11, COL_EMERALD)
-	_pill_air.add_theme_stylebox_override("normal", _chip_style(Color(1.0, 1.0, 1.0, 0.08)))
-
-	# V13-B5 Live Station 9 Scramble Turnout Countdown strip inside top-right status pill
 	_pill_scramble_box = VBoxContainer.new()
 	_pill_scramble_box.name = "ScrambleTurnoutBox"
 	_pill_scramble_box.add_theme_constant_override("separation", 3)
 	_pill_scramble_box.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	_pill_scramble_box.visible = false
-	vb.add_child(_pill_scramble_box)
+	scramble_panel.add_child(_pill_scramble_box)
+	_pill_scramble_box.set_meta("host_panel", scramble_panel)
 
 	_pill_scramble_style = _chip_style(Color(0.08, 0.24, 0.16, 0.92))
 	_pill_scramble_label = _chip_label(_pill_scramble_box, 11, COL_EMERALD)
@@ -410,31 +526,34 @@ func _build_status_pill() -> void:
 	_pill_scramble_bar.add_theme_font_size_override("font_size", 1)
 	_pill_scramble_box.add_child(_pill_scramble_bar)
 
-	_pill_hint_label = _chip_label(vb, 10, Color(0.70, 0.77, 0.86, 0.85))
-	_pill_hint_label.text = "[I] Gear  [N] Dispatch  [U] Dev"
-	_pill_hint_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
-	_pill_hint_label.visible = not _mobile_mode
 	_refresh_status_pill()
 
 
 func _build_objective_checklist() -> void:
+	# V15 AAA HUD redesign: Objective Checklist is now pinned TOP-LEFT below the
+	# top-left Tool / Hydrant card at x=[14..300], y=[216..~370]. The ENTIRE right
+	# column (y=[290..586]) is now reserved for ReadingSmokeSizeUpHUD [F4] and the
+	# FLIR K65 TIC PIP (y=[598..852]), matching AAA studio spatial composition.
 	_checklist_panel = PanelContainer.new()
 	_checklist_panel.name = "IncidentObjectiveChecklist"
-	_checklist_style = _panel_style(Color(0.05, 0.08, 0.12, 0.76), Color(1.0, 0.76, 0.28, 0.34))
+	_checklist_style = _panel_style(Color(0.045, 0.055, 0.072, 0.78), Color(1.0, 0.76, 0.28, 0.34))
 	_checklist_style.border_width_left = 3
-	_checklist_style.set_corner_radius_all(9)
+	_checklist_style.border_width_right = 0
+	_checklist_style.border_width_top = 0
+	_checklist_style.border_width_bottom = 0
+	_checklist_style.set_corner_radius_all(8)
 	_checklist_style.content_margin_left = 10
 	_checklist_style.content_margin_right = 10
 	_checklist_style.content_margin_top = 8
 	_checklist_style.content_margin_bottom = 8
 	_checklist_panel.add_theme_stylebox_override("panel", _checklist_style)
-	_checklist_panel.anchor_left = 1.0
-	_checklist_panel.anchor_right = 1.0
+	_checklist_panel.anchor_left = 0.0
+	_checklist_panel.anchor_right = 0.0
 	_checklist_panel.anchor_top = 0.0
 	_checklist_panel.anchor_bottom = 0.0
-	_checklist_panel.offset_left = -(14.0 + CHECKLIST_WIDTH)
-	_checklist_panel.offset_right = -14.0
-	_checklist_panel.offset_top = 78.0
+	_checklist_panel.offset_left = 14.0
+	_checklist_panel.offset_right = 14.0 + CHECKLIST_WIDTH
+	_checklist_panel.offset_top = 216.0
 	_checklist_panel.custom_minimum_size = Vector2(CHECKLIST_WIDTH, 0.0)
 	_checklist_panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	_checklist_panel.visible = false
@@ -471,22 +590,44 @@ func _build_objective_checklist() -> void:
 
 
 func _build_bottom_prompt() -> void:
+	# V15 AAA HUD redesign: the sprawling bottom keybind wall is REMOVED permanently.
+	# This becomes a transient single-line interaction prompt pill (e.g. "[E] Climb Ladder",
+	# "[E] Open Bay L1") that appears ONLY when a short "[KEY] Action" hint is provided,
+	# clamped to y=[-48..-16] at screen-bottom-center.
+	var anchor := CenterContainer.new()
+	anchor.name = "TransientInteractionPromptAnchor"
+	anchor.anchor_left = 0.0
+	anchor.anchor_right = 1.0
+	anchor.anchor_top = 1.0
+	anchor.anchor_bottom = 1.0
+	anchor.offset_left = 20.0
+	anchor.offset_right = -20.0
+	anchor.offset_top = -48.0
+	anchor.offset_bottom = -16.0
+	anchor.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	hud_root.add_child(anchor)
+
 	_bottom_prompt_panel = PanelContainer.new()
-	_bottom_prompt_panel.name = "BottomKeyboardHintBar"
-	_bottom_prompt_panel.add_theme_stylebox_override("panel", _panel_style(Color(0.05, 0.08, 0.12, 0.78)))
-	_bottom_prompt_panel.set_anchors_preset(Control.PRESET_BOTTOM_WIDE)
-	_bottom_prompt_panel.offset_left = 20
-	_bottom_prompt_panel.offset_right = -20
-	_bottom_prompt_panel.offset_top = -54
-	_bottom_prompt_panel.offset_bottom = -12
+	_bottom_prompt_panel.name = "TransientInteractionPrompt"
+	var pill_sb := _panel_style(Color(0.045, 0.055, 0.072, 0.88), Color(1.0, 0.78, 0.28, 0.72))
+	pill_sb.border_width_left = 3
+	pill_sb.border_width_right = 0
+	pill_sb.border_width_top = 0
+	pill_sb.border_width_bottom = 0
+	pill_sb.set_corner_radius_all(10)
+	pill_sb.content_margin_left = 16
+	pill_sb.content_margin_right = 18
+	pill_sb.content_margin_top = 6
+	pill_sb.content_margin_bottom = 6
+	_bottom_prompt_panel.add_theme_stylebox_override("panel", pill_sb)
 	_bottom_prompt_panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	_bottom_prompt_panel.visible = not _mobile_mode
-	hud_root.add_child(_bottom_prompt_panel)
+	_bottom_prompt_panel.visible = false
+	anchor.add_child(_bottom_prompt_panel)
 
 	prompt_label = Label.new()
 	prompt_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	prompt_label.add_theme_font_size_override("font_size", 13)
-	prompt_label.add_theme_color_override("font_color", Color(0.92, 0.95, 0.99))
+	prompt_label.add_theme_color_override("font_color", Color(0.94, 0.97, 1.0))
 	prompt_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	_bottom_prompt_panel.add_child(prompt_label)
 
@@ -684,7 +825,11 @@ func _build_controls_drawer() -> void:
 	_add_btn(g_v11, "BOEC Dispatch Menu (N)", func(): mode_action.emit("dispatch"))
 	_add_btn(g_v11, "Gear & Role Menu (I)", func(): mode_action.emit("gear_menu"))
 	_add_btn(g_v11, "Turnout Gear (B)", func(): mode_action.emit("turnout_toggle"))
-	_add_btn(g_v11, "On Air / SCBA (O)", func(): mode_action.emit("scba_toggle"))
+	_add_btn(g_v11, "On-Air SCBA Mask (O)", func(): mode_action.emit("scba_toggle"))
+	_add_btn(g_v11, "MAYDAY Radio (M)", func(): mode_action.emit("mayday"))
+	_add_btn(g_v11, "PASS Panic (Shift+M)", func(): mode_action.emit("pass_panic"))
+	_add_btn(g_v11, "Minimap Radar (F3)", func(): mode_action.emit("minimap_radar"))
+	_add_btn(g_v11, "Chief Reading Smoke (F4)", func(): mode_action.emit("reading_smoke"))
 	_add_btn(g_v11, "Thermal Camera (T)", func(): mode_action.emit("tic_toggle"))
 	_add_btn(g_v11, "Pump Panel (P)", func(): mode_action.emit("pump_panel"))
 	_add_btn(g_v11, "12x Shift Clock", func(): mode_action.emit("shift_clock"))
@@ -815,10 +960,14 @@ func _apply_hud_mode() -> void:
 	if controls_drawer:
 		controls_drawer.visible = dev_mode
 	if status_pill:
-		status_pill.visible = not dev_mode
+		# V15: status_pill is the deprecated top-right pill — kept as an invisible stub.
+		status_pill.visible = false
 	if _bottom_prompt_panel:
-		_bottom_prompt_panel.visible = not _mobile_mode
+		# Transient interaction prompt shows only on demand via update_hud().
+		# Never force it visible here or the old keybar wall returns.
+		pass
 	if _pill_hint_label:
+		# Top-left whisper hint stays visible on desktop and hides cleanly on mobile touch.
 		_pill_hint_label.visible = not _mobile_mode
 	if dispatch_panel:
 		dispatch_panel.visible = _has_active_dispatch and not _dispatch_banner_suppressed
@@ -826,6 +975,7 @@ func _apply_hud_mode() -> void:
 		_photo_bar_panel.visible = false
 	_sync_radio_subtitle_visibility()
 	_sync_objective_checklist_visibility()
+	_refresh_scba_pass_pill()
 
 
 func _apply_photo_mode_visibility() -> void:
@@ -844,10 +994,18 @@ func _apply_photo_mode_visibility() -> void:
 		_checklist_panel.visible = false
 	if _bottom_prompt_panel:
 		_bottom_prompt_panel.visible = false
+	if _pill_scramble_box != null and _pill_scramble_box.has_meta("host_panel"):
+		var host: PanelContainer = _pill_scramble_box.get_meta("host_panel")
+		if host != null and is_instance_valid(host):
+			host.visible = false
 	if crosshair:
 		crosshair.visible = false
 	if _radio_sub_panel:
 		_radio_sub_panel.visible = false
+	if _scba_pass_panel:
+		_scba_pass_panel.visible = false
+	if _roof_panel:
+		_roof_panel.visible = false
 	if _photo_bar_panel:
 		_photo_bar_panel.visible = _photo_mode and not _photo_bar_hidden
 	_photo_transitioning = false
@@ -975,11 +1133,10 @@ func _sync_radio_subtitle_visibility() -> void:
 		_radio_sub_panel.visible = (_radio_sub_timer > 0.0) and (not _photo_mode) and (hud_root == null or hud_root.visible)
 
 
-## Hides desktop keyboard hint bar and top-right keybind hints while Mobile Touch Controls are active.
+## Hides desktop whisper-quiet top-left key hint while Mobile Touch Controls are active.
+## The transient interaction prompt pill auto-manages visibility via update_hud().
 func set_mobile_mode(is_mobile: bool) -> void:
 	_mobile_mode = is_mobile
-	if _bottom_prompt_panel != null:
-		_bottom_prompt_panel.visible = (not _mobile_mode) and (not _photo_mode)
 	if _pill_hint_label != null:
 		_pill_hint_label.visible = not _mobile_mode
 
@@ -1009,27 +1166,33 @@ func update_game_status_pill(info: Dictionary) -> void:
 
 
 func _refresh_status_pill() -> void:
-	if status_pill == null:
+	# V15: Clock / Role / Speed live inside the top-left Player Stats card now.
+	# Air status is rendered authoritatively by the bottom-center SCBA pill; the
+	# legacy _pill_air label is kept hidden for API compatibility.
+	if _pill_clock == null:
 		return
 	var clock_s := str(_pill_state["time_str"])
 	_pill_clock.text = clock_s if clock_s != "" else "--:--"
-	match str(_pill_state["time_mode"]).to_lower():
-		"shift_12x":
-			_pill_speed.text = "12× SHIFT"
-			_pill_speed.add_theme_color_override("font_color", COL_AMBER)
-		"manual":
-			_pill_speed.text = "MANUAL"
-			_pill_speed.add_theme_color_override("font_color", Color(0.72, 0.80, 0.90))
-		_:
-			_pill_speed.text = "LIVE"
-			_pill_speed.add_theme_color_override("font_color", COL_EMERALD)
-	_pill_role.text = str(_pill_state["role"]).to_upper().replace("_", " ")
-	_pill_role.visible = _pill_role.text != ""
-	_pill_air.visible = bool(_pill_state["on_air"])
-	if _pill_air.visible:
-		var pct := clampf(float(_pill_state["air_pct"]), 0.0, 100.0)
-		_pill_air.text = "AIR %d%%" % roundi(pct)
-		_pill_air.add_theme_color_override("font_color", COL_CRIMSON if pct <= SCBA_LOW_PCT else (COL_AMBER if pct <= 50.0 else COL_EMERALD))
+	if _pill_speed != null:
+		match str(_pill_state["time_mode"]).to_lower():
+			"shift_12x":
+				_pill_speed.text = "12× SHIFT"
+				_pill_speed.add_theme_color_override("font_color", COL_AMBER)
+			"manual":
+				_pill_speed.text = "MANUAL"
+				_pill_speed.add_theme_color_override("font_color", Color(0.72, 0.80, 0.90))
+			_:
+				_pill_speed.text = "LIVE"
+				_pill_speed.add_theme_color_override("font_color", COL_EMERALD)
+	if _pill_role != null:
+		_pill_role.text = str(_pill_state["role"]).to_upper().replace("_", " ")
+		_pill_role.visible = _pill_role.text != ""
+	if _pill_air != null:
+		# Hidden: SCBA pill owns on-air display; keep field for API compat.
+		_pill_air.visible = false
+		if bool(_pill_state["on_air"]):
+			var pct := clampf(float(_pill_state["air_pct"]), 0.0, 100.0)
+			_pill_air.text = "AIR %d%%" % roundi(pct)
 
 
 ## NFPA 1710 travel clock colour: emerald < 4:00, amber 4:00..5:00, crimson > 5:00.
@@ -1092,6 +1255,7 @@ func set_hud_visible(v: bool) -> void:
 	hud_root.visible = v
 	_sync_radio_subtitle_visibility()
 	_sync_objective_checklist_visibility()
+	_refresh_scba_pass_pill()
 
 
 # =============================================================================
@@ -1340,14 +1504,27 @@ func _refresh_checklist_header() -> void:
 
 
 func _sync_checklist_position() -> void:
+	# V15: Objectives now live TOP-LEFT below the Tool/Hydrant card at y=216+.
+	# When the Scramble Turnout strip is active (station only), shift objectives down
+	# cleanly so the pill never overlaps the top-left stack.
 	if _checklist_panel == null:
 		return
-	var top_y := 106.0 if _scramble_active else 78.0
-	if status_pill != null and status_pill.is_inside_tree() and status_pill.size.y > 10.0:
-		top_y = maxf(top_y, status_pill.offset_top + status_pill.size.y + 8.0)
-	_checklist_panel.offset_left = -(14.0 + CHECKLIST_WIDTH)
-	_checklist_panel.offset_right = -14.0
+	var top_y := 248.0 if _scramble_active else 216.0
+	_checklist_panel.anchor_left = 0.0
+	_checklist_panel.anchor_right = 0.0
+	_checklist_panel.anchor_top = 0.0
+	_checklist_panel.anchor_bottom = 0.0
+	_checklist_panel.offset_left = 14.0
+	_checklist_panel.offset_right = 14.0 + CHECKLIST_WIDTH
 	_checklist_panel.offset_top = top_y
+	# Keep the standalone Scramble Turnout pill tucked directly above objectives.
+	if _pill_scramble_box != null and _pill_scramble_box.has_meta("host_panel"):
+		var host: PanelContainer = _pill_scramble_box.get_meta("host_panel")
+		if host != null and is_instance_valid(host):
+			host.offset_left = 14.0
+			host.offset_right = 14.0 + TELEMETRY_MAX_WIDTH
+			host.offset_top = 212.0
+			host.visible = _scramble_active
 
 
 func _sync_objective_checklist_visibility() -> void:
@@ -1393,6 +1570,193 @@ func _tick_scramble_timer(dt: float) -> void:
 		_pill_scramble_label.modulate = Color.WHITE
 
 
+# =============================================================================
+# V15F LIVE SCBA / BREATH-RATE / PASS / ROOF-SOUNDING STATUS PILL
+# Bottom-center micro-strip strictly above the keybar (y ~ 866..896 on 1600×960),
+# with ZERO overlap against the minimap (x<=490), the TIC PIP (x>=1238, y>=598),
+# or the ReadingSmokeSizeUpHUD corridor (x=[1250..1586], y=[248..586]).
+# =============================================================================
+
+func _build_scba_pass_pill() -> void:
+	# V15 AAA HUD redesign: the minimap moved to TOP-RIGHT, so the bottom-left
+	# corridor is now 100% clean. The SCBA / Roof-Sounding micro-strip now sits
+	# cleanly centered at y=[-88..-58] just above the transient interaction prompt pill.
+	_scba_pass_anchor = HBoxContainer.new()
+	_scba_pass_anchor.name = "ScbaPassRoofSoundingStrip"
+	_scba_pass_anchor.anchor_left = 0.0
+	_scba_pass_anchor.anchor_right = 1.0
+	_scba_pass_anchor.anchor_top = 1.0
+	_scba_pass_anchor.anchor_bottom = 1.0
+	_scba_pass_anchor.offset_left = 380.0
+	_scba_pass_anchor.offset_right = -380.0
+	_scba_pass_anchor.offset_top = -88.0
+	_scba_pass_anchor.offset_bottom = -58.0
+	_scba_pass_anchor.alignment = BoxContainer.ALIGNMENT_CENTER
+	_scba_pass_anchor.add_theme_constant_override("separation", 8)
+	_scba_pass_anchor.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	hud_root.add_child(_scba_pass_anchor)
+
+	_scba_pass_style = _panel_style(Color(0.05, 0.08, 0.12, 0.82), Color(0.30, 0.95, 0.61, 0.62))
+	_scba_pass_style.border_width_left = 4
+	_scba_pass_style.set_corner_radius_all(9)
+	_scba_pass_style.content_margin_left = 12
+	_scba_pass_style.content_margin_right = 12
+	_scba_pass_style.content_margin_top = 5
+	_scba_pass_style.content_margin_bottom = 5
+
+	_scba_pass_panel = PanelContainer.new()
+	_scba_pass_panel.name = "ScbaPassStatusPill"
+	_scba_pass_panel.add_theme_stylebox_override("panel", _scba_pass_style)
+	_scba_pass_panel.visible = false
+	_scba_pass_panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_scba_pass_anchor.add_child(_scba_pass_panel)
+
+	_scba_pass_label = Label.new()
+	_scba_pass_label.text = "SCBA 4,500 PSI • 14 BR/MIN • PASS: ARMED"
+	_scba_pass_label.add_theme_font_size_override("font_size", 12)
+	_scba_pass_label.add_theme_color_override("font_color", Color(0.94, 0.98, 1.0))
+	_scba_pass_label.add_theme_color_override("font_outline_color", Color(0.0, 0.0, 0.0, 0.70))
+	_scba_pass_label.add_theme_constant_override("outline_size", 3)
+	_scba_pass_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_scba_pass_panel.add_child(_scba_pass_label)
+
+	_roof_style = _panel_style(Color(0.05, 0.16, 0.10, 0.82), Color(0.30, 0.95, 0.61, 0.62))
+	_roof_style.border_width_left = 4
+	_roof_style.set_corner_radius_all(9)
+	_roof_style.content_margin_left = 12
+	_roof_style.content_margin_right = 12
+	_roof_style.content_margin_top = 5
+	_roof_style.content_margin_bottom = 5
+
+	_roof_panel = PanelContainer.new()
+	_roof_panel.name = "RoofSoundingStrip"
+	_roof_panel.add_theme_stylebox_override("panel", _roof_style)
+	_roof_panel.visible = false
+	_roof_panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_scba_pass_anchor.add_child(_roof_panel)
+
+	_roof_label = Label.new()
+	_roof_label.text = ""
+	_roof_label.add_theme_font_size_override("font_size", 12)
+	_roof_label.add_theme_color_override("font_color", Color(0.90, 0.99, 0.94))
+	_roof_label.add_theme_color_override("font_outline_color", Color(0.0, 0.0, 0.0, 0.70))
+	_roof_label.add_theme_constant_override("outline_size", 3)
+	_roof_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_roof_panel.add_child(_roof_label)
+
+
+## V15F — Feeds the bottom-center SCBA / Breath-Rate / PASS / Roof-Sounding status pill.
+## All keys optional; omitted keys keep their last value.
+##   on_air (bool), air_psi (float 0..4500), breath_rate_bpm (float), exertion_01 (float 0..1),
+##   pass_state (String: "OFF" | "ARMED" | "PRE_ALARM" | "FULL_ALARM"), vibralert (bool),
+##   roof_sounding_text (String; "" hides the strip), roof_sounding_severity (String: "" | "solid" | "spongy" | "critical").
+func update_scba_pass_status(info: Dictionary) -> void:
+	for key in ["on_air", "air_psi", "breath_rate_bpm", "exertion_01", "pass_state", "vibralert", "roof_sounding_text", "roof_sounding_severity"]:
+		if info.has(key):
+			_scba_pass_state[key] = info[key]
+	_refresh_scba_pass_pill()
+
+
+func _refresh_scba_pass_pill() -> void:
+	if _scba_pass_panel == null or _scba_pass_style == null:
+		return
+	var hud_on := hud_root == null or hud_root.visible
+	var on_air := bool(_scba_pass_state.get("on_air", false))
+	var show_scba := on_air and not _photo_mode and hud_on
+	_scba_pass_panel.visible = show_scba
+	if show_scba:
+		var psi := clampf(float(_scba_pass_state.get("air_psi", SCBA_FULL_PSI)), 0.0, SCBA_FULL_PSI)
+		var bpm := clampf(float(_scba_pass_state.get("breath_rate_bpm", 0.0)), 0.0, 240.0)
+		var pass_s := str(_scba_pass_state.get("pass_state", "OFF")).to_upper()
+		var vibra := bool(_scba_pass_state.get("vibralert", false))
+		_scba_pass_label.text = "SCBA %s PSI • %d BR/MIN • PASS: %s" % [
+			_fmt_thousands(int(round(psi))), int(round(bpm)), pass_s.replace("_", " "),
+		]
+		var accent := COL_EMERALD
+		var bg := Color(0.05, 0.08, 0.12, 0.82)
+		var txt_col := Color(0.94, 0.98, 1.0)
+		if pass_s == "FULL_ALARM":
+			accent = COL_CRIMSON
+			bg = Color(0.26, 0.04, 0.04, 0.88)
+			txt_col = Color(1.0, 0.92, 0.88)
+		elif pass_s == "PRE_ALARM" or vibra:
+			accent = COL_AMBER
+			bg = Color(0.20, 0.13, 0.03, 0.85)
+			txt_col = Color(1.0, 0.94, 0.72)
+		elif psi <= SCBA_FULL_PSI * (SCBA_LOW_PCT / 100.0):
+			accent = COL_CRIMSON
+			bg = Color(0.26, 0.04, 0.04, 0.85)
+			txt_col = Color(1.0, 0.88, 0.80)
+		_scba_pass_style.bg_color = Color(bg.r, bg.g, bg.b, _glass_alpha(bg.a))
+		_scba_pass_style.border_color = Color(accent.r, accent.g, accent.b, 0.78)
+		_scba_pass_label.add_theme_color_override("font_color", txt_col)
+		if pass_s != "FULL_ALARM":
+			_scba_pass_flash_t = 0.0
+			_scba_pass_label.modulate = Color.WHITE
+
+	var roof_text := str(_scba_pass_state.get("roof_sounding_text", "")).strip_edges()
+	var roof_sev := str(_scba_pass_state.get("roof_sounding_severity", "")).strip_edges().to_lower()
+	var show_roof := roof_text != "" and not _photo_mode and hud_on
+	_roof_panel.visible = show_roof
+	if show_roof:
+		var sev_accent := COL_EMERALD
+		var sev_bg := Color(0.05, 0.16, 0.10, 0.84)
+		var sev_txt := Color(0.90, 1.0, 0.94)
+		match roof_sev:
+			"spongy":
+				sev_accent = COL_AMBER
+				sev_bg = Color(0.20, 0.14, 0.03, 0.86)
+				sev_txt = Color(1.0, 0.94, 0.72)
+			"critical":
+				sev_accent = COL_CRIMSON
+				sev_bg = Color(0.28, 0.04, 0.04, 0.88)
+				sev_txt = Color(1.0, 0.86, 0.80)
+			_:
+				sev_accent = COL_EMERALD
+				sev_bg = Color(0.05, 0.16, 0.10, 0.84)
+				sev_txt = Color(0.88, 1.0, 0.94)
+		_roof_style.bg_color = Color(sev_bg.r, sev_bg.g, sev_bg.b, _glass_alpha(sev_bg.a))
+		_roof_style.border_color = Color(sev_accent.r, sev_accent.g, sev_accent.b, 0.78)
+		_roof_label.add_theme_color_override("font_color", sev_txt)
+		_roof_label.text = roof_text
+
+
+func _tick_scba_pass_pill(dt: float) -> void:
+	if _scba_pass_panel == null or not _scba_pass_panel.visible:
+		_scba_pass_flash_t = 0.0
+		return
+	var pass_s := str(_scba_pass_state.get("pass_state", "OFF")).to_upper()
+	if pass_s == "FULL_ALARM":
+		_scba_pass_flash_t += dt
+		var pulse := 0.66 + 0.34 * sin(_scba_pass_flash_t * 11.0)
+		_scba_pass_label.modulate = Color(1.0, pulse, pulse, 1.0)
+	elif _scba_pass_label.modulate != Color.WHITE:
+		_scba_pass_flash_t = 0.0
+		_scba_pass_label.modulate = Color.WHITE
+
+
+func is_scba_pass_pill_visible() -> bool:
+	return _scba_pass_panel != null and _scba_pass_panel.visible
+
+
+func is_roof_sounding_visible() -> bool:
+	return _roof_panel != null and _roof_panel.visible
+
+
+## Turns 4210 into "4,210", the format the Scott PAK-TRACKER readout uses.
+static func _fmt_thousands(n: int) -> String:
+	var sign_s := "-" if n < 0 else ""
+	var s := str(absi(n))
+	if s.length() <= 3:
+		return sign_s + s
+	var out := ""
+	for i in range(s.length()):
+		if i > 0 and (s.length() - i) % 3 == 0:
+			out += ","
+		out += s[i]
+	return sign_s + out
+
+
 static func _clip_text(txt: String, max_chars: int) -> String:
 	var clean := txt.strip_edges().replace("[", "[lb]")
 	if clean.length() <= max_chars:
@@ -1416,47 +1780,38 @@ func update_hud(info: Dictionary) -> void:
 	var spd_mph: float = info.get("speed_mph", 0.0)
 	var compass: String = info.get("compass", "N")
 	var street: String = info.get("street", "SE Cesar E Chavez Blvd")
-	var street_dev := _clip_text(street, 34)
 	var street_game := _abbreviate_street(street)
 	var mode_game := str(info.get("mode_short", mode_str))
 	var block: String = info.get("block", "0909")
 	var hyd_m: float = info.get("hyd_m", 0.0)
 	var hyd_ft := hyd_m * 3.28084
 	var tod_s: String = info.get("time_str", "15:12")
-	var wx_s: String = info.get("weather", "Clear")
 	var siren_s: String = info.get("siren", "OFF")
 	var alt_m: float = info.get("alt_m", 48.6)
-	var fly_spd: float = info.get("fly_speed", 38.0)
-	var fps_val: int = int(info.get("fps", 60))
 
-	var txt := "[b][color=#ff5242]STATION 9 — FMA 09[/color][/b]  [color=#6ef2a8][b]%d FPS[/b][/color]\n" % fps_val
-	txt += "[color=#82e8ff]%s[/color]  |  [b]%.0f MPH[/b]  |  HDG [b]%s[/b]  |  ALT %.0fm\n" % [mode_str, spd_mph, compass, alt_m]
-	txt += "LOC: [b]%s[/b]\n" % street_dev
-	txt += "BOEC BLOCK: [color=#ffd04d][b]%s[/b][/color]  |  HYDRANT: [color=#4df29c][b]%.0f ft (%.0fm)[/b][/color]\n" % [block, hyd_ft, hyd_m]
-	txt += "TIME: [b]%s[/b] (%s)  |  SIREN: [b]%s[/b]" % [tod_s, wx_s, siren_s]
-	if "SUPERMAN" in mode_str or "GOD" in mode_str:
-		txt += "  |  FLY: %.0f m/s" % fly_spd
-	var live_line: String = str(info.get("live_weather_line", ""))
-	if not live_line.is_empty():
-		if "[color=" in live_line:
-			txt += "\n" + live_line
-		else:
-			txt += "\n[color=#82f2c8]%s[/color]" % live_line
-	if not dev_mode:
-		txt = "[b][color=#ff5242]STATION 9[/color]  %s[/b]\n" % street_game
-		txt += "[color=#82e8ff]%s[/color]  |  [b]%.0f MPH[/b]  |  HDG [b]%s[/b]\n" % [mode_game, spd_mph, compass]
-		txt += "BLOCK [color=#ffd04d][b]%s[/b][/color]" % block
-		if bool(info.get("aerial", false)):
-			txt += "  |  ALT [b]%.0f ft[/b]" % (alt_m * 3.28084)
-		else:
-			txt += "  |  HYDRANT [color=#4df29c][b]%.0f ft[/b][/color]" % hyd_ft
-		if siren_s != "OFF":
-			txt += "  |  SIREN [b]%s[/b]" % siren_s
-	telemetry_label.text = txt
+	# Row 1 — Street / Location (bold) with left-accent red ST9 tag
+	if _stats_street_label != null:
+		_stats_street_label.text = "ST9  " + street_game.to_upper()
+
+	# Row 2 — MODE · SPEED · HDG · HYD  (tight tabular line via RichTextLabel for color hierarchy)
+	var row2 := "[color=#9ca5b6]%s[/color]  [color=#f4f8ff][b]%.0f MPH[/b][/color]  [color=#6e788c]HDG[/color] [color=#f4f8ff][b]%s[/b][/color]" % [
+		mode_game.to_upper(), spd_mph, compass,
+	]
+	if bool(info.get("aerial", false)):
+		row2 += "  [color=#6e788c]ALT[/color] [color=#8fc6ff][b]%.0f ft[/b][/color]" % (alt_m * 3.28084)
+	else:
+		row2 += "  [color=#6e788c]HYD[/color] [color=#8fe4a6][b]%.0f ft[/b][/color]" % hyd_ft
+	if siren_s != "OFF":
+		row2 += "  [color=#ffb347][b]SIR %s[/b][/color]" % siren_s
+	if block != "" and block != "0909":
+		row2 += "  [color=#6e788c]BLK[/color] [color=#ffd04d][b]%s[/b][/color]" % block
+	telemetry_label.text = row2
+
 	if telemetry_card != null:
 		telemetry_card.offset_right = 14.0 + TELEMETRY_MAX_WIDTH
 		if telemetry_card.size.x > TELEMETRY_MAX_WIDTH:
 			telemetry_card.size.x = TELEMETRY_MAX_WIDTH
+
 	if str(_pill_state["time_str"]) != tod_s:
 		update_game_status_pill({"time_str": tod_s})
 
@@ -1467,5 +1822,15 @@ func update_hud(info: Dictionary) -> void:
 
 	_update_dispatch_banner(info.get("dispatch", {}))
 
-	prompt_label.text = info.get("prompt", "")
+	# Transient interaction prompt pill: show only for short, single-line "[KEY] Action" hints.
+	# Any longer / keybar-wall payload is suppressed so the bottom edge stays 100% clean cinema viewport.
+	var prompt_text: String = info.get("prompt", "")
+	prompt_label.text = prompt_text
+	var trimmed := prompt_text.strip_edges()
+	var is_transient_prompt := (
+		trimmed.begins_with("[") and trimmed.length() <= 64 and
+		not ("WASD" in trimmed) and not ("WALK:" in trimmed) and not ("SPRINT" in trimmed)
+	)
+	if _bottom_prompt_panel != null:
+		_bottom_prompt_panel.visible = is_transient_prompt and (not _photo_mode) and (hud_root == null or hud_root.visible)
 	crosshair.visible = (not _photo_mode) and bool(info.get("show_crosshair", true))

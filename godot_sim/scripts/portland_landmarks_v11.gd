@@ -822,13 +822,17 @@ func _polish_ground_detail_material(mesh: Mesh, kind: String) -> void:
 			var sm := mat.duplicate() as StandardMaterial3D
 			if is_botanical:
 				sm.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA_SCISSOR
-				sm.alpha_scissor_threshold = 0.52 if kind == "petal_drift" else 0.36
+				# V15C_04: raise petal alpha scissor so only the densest blossom cores survive —
+				# no more bubblegum-frosting puddles out in the asphalt lane.
+				sm.alpha_scissor_threshold = 0.68 if kind == "petal_drift" else 0.36
 				sm.alpha_antialiasing_mode = BaseMaterial3D.ALPHA_ANTIALIASING_ALPHA_TO_COVERAGE
 				sm.alpha_antialiasing_edge = 0.30
 				sm.cull_mode = BaseMaterial3D.CULL_DISABLED
 				sm.backlight_enabled = true
 				if kind == "petal_drift":
-					sm.backlight = Color(0.95, 0.56, 0.68)
+					# V15C_04: natural pale-blush/ivory petal tone replaces Pepto-Bismol pink blobs.
+					sm.albedo_color = Color(0.82, 0.72, 0.74, 1.0)
+					sm.backlight = Color(0.42, 0.28, 0.32)
 				elif kind == "maple_leaves":
 					sm.backlight = Color(0.76, 0.46, 0.14)
 				else:
@@ -1104,6 +1108,8 @@ func _build_petal_drift_transforms(rng: RandomNumberGenerator) -> Array:
 	var buckets: Array = [[], [], [], []]
 
 	# District 0: Station 9 & SE Cesar E. Chavez Blvd / 39th Ave (62 drifts)
+	# V15C_04: scales trimmed and curb offsets pulled in ~0.7 m so drifts tuck against the gutter line,
+	# not out on the asphalt lane — and avoid the Chavez maple-leaf gutter (curb offset 6.48, sc>=0.88).
 	# 18 extra-lush cherry drifts nestled along curbs & verges near verified Chavez flowering cherry trees!
 	for h: Array in CHERRY_HOTSPOTS_CHAVEZ:
 		var hx := float(h[0])
@@ -1113,13 +1119,13 @@ func _build_petal_drift_transforms(rng: RandomNumberGenerator) -> Array:
 		for k in range(n_cluster):
 			var dz := (float(k) - float(n_cluster - 1) * 0.5) * 3.1 + rng.randf_range(-0.6, 0.6)
 			var pz := hz + dz
-			var px := _sample_chavez_x(pz) + side * (6.52 + rng.randf_range(-0.18, 0.14))
+			var px := _sample_chavez_x(pz) + side * (5.82 + rng.randf_range(-0.14, 0.10))
 			if _is_station9_blocked(px, pz) or (side > 0.0 and pz >= -14.5 and pz <= -0.5):
-				px = _sample_chavez_x(pz) - 6.52
+				px = _sample_chavez_x(pz) - 5.82
 				side = -1.0
 			var py := _sample_road_y(px, pz, "primary", 0.88) + 0.012
 			var yaw := _sample_chavez_tangent_yaw(pz) + (0.0 if side > 0.0 else PI) + rng.randf_range(-0.12, 0.12)
-			var sc := Vector3(rng.randf_range(0.88, 1.32), rng.randf_range(0.85, 1.15), rng.randf_range(0.86, 1.24))
+			var sc := Vector3(rng.randf_range(0.48, 0.74), rng.randf_range(0.52, 0.72), rng.randf_range(0.50, 0.74))
 			buckets[0].append(_align_transform_to_ground(Vector3(px, py, pz), yaw, sc))
 
 	# 44 curb-gutter petal drifts running along Chavez / 39th curbs (-142..+180)
@@ -1131,15 +1137,17 @@ func _build_petal_drift_transforms(rng: RandomNumberGenerator) -> Array:
 		var side := 1.0 if (i % 2 == 0) else -1.0
 		if side > 0.0 and pz >= -15.0 and pz <= 1.0:
 			side = -1.0
-		var px := _sample_chavez_x(pz) + side * (6.54 + rng.randf_range(-0.16, 0.12))
+		var px := _sample_chavez_x(pz) + side * (5.84 + rng.randf_range(-0.12, 0.10))
 		if _is_station9_blocked(px, pz):
 			continue
 		var py := _sample_road_y(px, pz, "primary", 0.88) + 0.012
 		var yaw := _sample_chavez_tangent_yaw(pz) + (0.0 if side > 0.0 else PI) + rng.randf_range(-0.14, 0.14)
-		var sc := Vector3(rng.randf_range(0.78, 1.28), rng.randf_range(0.85, 1.15), rng.randf_range(0.80, 1.18))
+		var sc := Vector3(rng.randf_range(0.44, 0.70), rng.randf_range(0.52, 0.72), rng.randf_range(0.48, 0.70))
 		buckets[0].append(_align_transform_to_ground(Vector3(px, py, pz), yaw, sc))
 
 	# District 1: SE Hawthorne Blvd (48 drifts: 16 around flowering cherry trees + 32 along curbs)
+	# V15C_04: curb offset pulled in ~0.7 m; scales trimmed so drifts hug the gutter edge, not asphalt.
+	# Hawthorne maple leaves live at 5.36 offset — petals park at 4.66 (inside-shoulder), no overlap.
 	for h: Array in CHERRY_HOTSPOTS_HAWTHORNE:
 		var hx := float(h[0])
 		var hz := float(h[1])
@@ -1148,10 +1156,10 @@ func _build_petal_drift_transforms(rng: RandomNumberGenerator) -> Array:
 			var px := hx + (float(k) - 1.0) * 3.4 + rng.randf_range(-0.5, 0.5)
 			if _is_near_ew_cross_street(px, hz):
 				px += 15.0
-			var pz := _sample_ew_z(HAWTHORNE_LINE, px) + side * (5.38 + rng.randf_range(-0.15, 0.12))
+			var pz := _sample_ew_z(HAWTHORNE_LINE, px) + side * (4.66 + rng.randf_range(-0.12, 0.10))
 			var py := _sample_road_y(px, pz, "secondary", 0.87) + 0.012
 			var yaw := _sample_ew_tangent_yaw(HAWTHORNE_LINE, px) + (PI if side > 0.0 else 0.0) + rng.randf_range(-0.12, 0.12)
-			var sc := Vector3(rng.randf_range(0.90, 1.32), rng.randf_range(0.85, 1.15), rng.randf_range(0.85, 1.20))
+			var sc := Vector3(rng.randf_range(0.50, 0.74), rng.randf_range(0.52, 0.72), rng.randf_range(0.50, 0.72))
 			buckets[1].append(_align_transform_to_ground(Vector3(px, py, pz), yaw, sc))
 
 	for i in range(33):
@@ -1159,22 +1167,23 @@ func _build_petal_drift_transforms(rng: RandomNumberGenerator) -> Array:
 		if _is_near_ew_cross_street(px, -157.0):
 			px += 16.0
 		var side := -1.0 if (i % 2 == 0) else 1.0
-		var pz := _sample_ew_z(HAWTHORNE_LINE, px) + side * (5.40 + rng.randf_range(-0.15, 0.10))
+		var pz := _sample_ew_z(HAWTHORNE_LINE, px) + side * (4.68 + rng.randf_range(-0.12, 0.08))
 		var py := _sample_road_y(px, pz, "secondary", 0.87) + 0.012
 		var yaw := _sample_ew_tangent_yaw(HAWTHORNE_LINE, px) + (PI if side > 0.0 else 0.0) + rng.randf_range(-0.14, 0.14)
-		var sc := Vector3(rng.randf_range(0.78, 1.26), rng.randf_range(0.85, 1.15), rng.randf_range(0.78, 1.16))
+		var sc := Vector3(rng.randf_range(0.44, 0.70), rng.randf_range(0.52, 0.72), rng.randf_range(0.44, 0.68))
 		buckets[1].append(_align_transform_to_ground(Vector3(px, py, pz), yaw, sc))
 
 	# District 2: SE Belmont St + SE Salmon / Taylor side-street curbs (36 drifts)
+	# V15C_04: Belmont maple leaves at 5.36 offset → petals pushed to 4.66 grass verge.
 	for i in range(22):
 		var px := lerpf(-450.0, 130.0, float(i) / 21.0) + rng.randf_range(-1.6, 1.6)
 		if _is_near_ew_cross_street(px, -652.0):
 			px += 16.0
 		var side := 1.0 if (i % 2 == 0) else -1.0
-		var pz := _sample_ew_z(BELMONT_LINE, px) + side * (5.38 + rng.randf_range(-0.14, 0.12))
+		var pz := _sample_ew_z(BELMONT_LINE, px) + side * (4.66 + rng.randf_range(-0.12, 0.10))
 		var py := _sample_road_y(px, pz, "secondary", 0.87) + 0.012
 		var yaw := _sample_ew_tangent_yaw(BELMONT_LINE, px) + (PI if side > 0.0 else 0.0) + rng.randf_range(-0.14, 0.14)
-		var sc := Vector3(rng.randf_range(0.80, 1.24), rng.randf_range(0.85, 1.15), rng.randf_range(0.82, 1.18))
+		var sc := Vector3(rng.randf_range(0.46, 0.70), rng.randf_range(0.52, 0.72), rng.randf_range(0.48, 0.70))
 		buckets[2].append(_align_transform_to_ground(Vector3(px, py, pz), yaw, sc))
 
 	for i in range(14):
@@ -1184,29 +1193,30 @@ func _build_petal_drift_transforms(rng: RandomNumberGenerator) -> Array:
 		if _is_near_ew_cross_street(px, road_z):
 			px += 15.0
 		var side := -1.0 if (i % 2 == 0) else 1.0
-		var pz := road_z + side * (4.35 + rng.randf_range(-0.12, 0.12))
+		var pz := road_z + side * (3.66 + rng.randf_range(-0.10, 0.10))
 		var py := _sample_road_y(px, pz, "tertiary", 0.86) + 0.012
 		var yaw := (PI if side > 0.0 else 0.0) + rng.randf_range(-0.14, 0.14)
-		var sc := Vector3(rng.randf_range(0.76, 1.22), rng.randf_range(0.85, 1.15), rng.randf_range(0.78, 1.15))
+		var sc := Vector3(rng.randf_range(0.42, 0.66), rng.randf_range(0.52, 0.72), rng.randf_range(0.46, 0.68))
 		buckets[2].append(_align_transform_to_ground(Vector3(px, py, pz), yaw, sc))
 
 	# District 3: Laurelhurst Park Perimeter & North Chavez (34 drifts)
+	# V15C_04: Stark maple leaves at 4.65 / Chavez maples at 6.48 → petals held at 3.94 and 5.80 respectively.
 	for i in range(18):
 		var px := lerpf(-625.0, -76.0, float(i) / 17.0) + rng.randf_range(-1.8, 1.8)
 		var side := -1.0 if (i % 3 != 0) else 1.0   # Favor north (park-side) gutter along SE Stark St
-		var pz := STARK_LAURELHURST_Z + side * (4.68 + rng.randf_range(-0.12, 0.10))
+		var pz := STARK_LAURELHURST_Z + side * (3.94 + rng.randf_range(-0.10, 0.08))
 		var py := _sample_road_y(px, pz, "tertiary", 0.87) + 0.012
 		var yaw := (PI if side > 0.0 else 0.0) + rng.randf_range(-0.14, 0.14)
-		var sc := Vector3(rng.randf_range(0.84, 1.32), rng.randf_range(0.85, 1.15), rng.randf_range(0.84, 1.22))
+		var sc := Vector3(rng.randf_range(0.48, 0.74), rng.randf_range(0.52, 0.72), rng.randf_range(0.48, 0.72))
 		buckets[3].append(_align_transform_to_ground(Vector3(px, py, pz), yaw, sc))
 
 	for i in range(16):
 		var pz := lerpf(-1310.0, -980.0, float(i) / 15.0) + rng.randf_range(-1.6, 1.6)
 		var side := -1.0 if (i % 3 != 0) else 1.0   # Favor west (Laurelhurst Park) gutter along Chavez
-		var px := _sample_chavez_x(pz) + side * (6.52 + rng.randf_range(-0.14, 0.12))
+		var px := _sample_chavez_x(pz) + side * (5.80 + rng.randf_range(-0.12, 0.10))
 		var py := _sample_road_y(px, pz, "primary", 0.88) + 0.012
 		var yaw := _sample_chavez_tangent_yaw(pz) + (0.0 if side > 0.0 else PI) + rng.randf_range(-0.14, 0.14)
-		var sc := Vector3(rng.randf_range(0.82, 1.30), rng.randf_range(0.85, 1.15), rng.randf_range(0.82, 1.20))
+		var sc := Vector3(rng.randf_range(0.48, 0.74), rng.randf_range(0.52, 0.72), rng.randf_range(0.48, 0.72))
 		buckets[3].append(_align_transform_to_ground(Vector3(px, py, pz), yaw, sc))
 
 	return buckets

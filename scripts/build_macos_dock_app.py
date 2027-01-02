@@ -399,6 +399,7 @@ def build_app():
             "LSApplicationCategoryType": "public.app-category.simulation-games",
             "LSMinimumSystemVersion": "13.0",
             "NSDocumentsFolderUsageDescription": "The simulator's world and game files are in your Documents folder.",
+            "NSMicrophoneUsageDescription": "Used for live voice-activated firefighter MAYDAY radio calls (LUNAR).",
             "NSHighResolutionCapable": True,
             "NSSupportsAutomaticGraphicsSwitching": False,
         }, f)

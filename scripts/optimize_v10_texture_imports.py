@@ -150,13 +150,16 @@ def main() -> None:
 
             rel_posix = imp.relative_to(GODOT_ROOT).as_posix().lower()
             if not keep_full_res(imp):
-                new_txt = set_param(new_txt, "process/size_limit", "1024")
+                cap = 1024
+                if is_auxiliary_pbr_map(low_name) and ("v15_" in low_name or "v10_" in low_name):
+                    cap = 512
+                new_txt = set_param(new_txt, "process/size_limit", str(cap))
                 capped_1k_total += 1
                 w, h = img_dimensions(imp.with_suffix(""))
                 max_dim = max(w, h)
-                if max_dim > 1024:
+                if max_dim > cap:
                     capped_1k_oversize += 1
-                    scale = 1024.0 / float(max_dim)
+                    scale = float(cap) / float(max_dim)
                     reduction = 1.0 - (scale * scale)
                     cur_bytes = ctex_size_bytes(txt)
                     if cur_bytes <= 0:
@@ -170,6 +173,18 @@ def main() -> None:
                     elif rel_posix.startswith("assets_v4/"):
                         capped_assets_v4_oversize += 1
                         est_saved_bytes_assets_and_atlases += saved
+            elif "ai_city_facades_v10_atlas_" in low_name or "ai_atlases/" in rel_posix:
+                # Cap 4K facade albedo atlases to crisp 2048x2048 BC7 -> saves ~480 MB VRAM at 927-1,200+ buildings!
+                new_txt = set_param(new_txt, "process/size_limit", "2048")
+                w, h = img_dimensions(imp.with_suffix(""))
+                if max(w, h) > 2048:
+                    scale = 2048.0 / float(max(w, h))
+                    cur_bytes = ctex_size_bytes(txt)
+                    if cur_bytes <= 0:
+                        cur_bytes = int(w * h * 1.0 * 1.333)
+                    saved = int(cur_bytes * (1.0 - scale * scale))
+                    est_saved_bytes_all += saved
+                    est_saved_bytes_assets_and_atlases += saved
 
             if new_txt != txt:
                 imp.write_text(new_txt, encoding="utf-8")

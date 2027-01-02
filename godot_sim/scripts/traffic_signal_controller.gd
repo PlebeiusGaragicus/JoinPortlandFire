@@ -32,9 +32,13 @@ const HUD_LATERAL_M := 12.0           # wider than AI corridor: Engine 9 may str
 const GRID_CELL_M := 32.0             # must be >= the longest gridded look-ahead (26 m bus stop query)
 const STREET_SNAP_M := 16.0           # a bus stop further than this from known streets has no known axis
 
-const LENS_LIT_ENERGY := 5.5
-const LENS_OFF_ENERGY := 0.05
-const LENS_COLORS: Array[Color] = [Color(0.03, 1.0, 0.14), Color(1.0, 0.42, 0.02), Color(1.0, 0.05, 0.03)]  # indexed by LightState
+const LENS_DAY_ENERGY := 4.5
+const LENS_NIGHT_ENERGY := 7.5
+const LENS_COLORS: Array[Color] = [Color(0.06, 1.0, 0.36), Color(1.0, 0.62, 0.04), Color(1.0, 0.08, 0.05)]  # indexed by LightState
+## Mean transmission of the LED diode mask, indexed by LightState. ACES bleaches a saturated colour to white when the
+## whole disc emits 4.5x or more, so the mask keeps the average below that point. Raise these and the lenses go white.
+const LENS_MASK_LEVELS: Array[float] = [0.09, 0.12, 0.13]
+const LENS_MASK_PX := 64
 const STATE_NAMES: Array[String] = ["GREEN", "YELLOW", "RED"]
 
 # Rig geometry in approach-local space: the driver travels toward -Z, origin = intersection centre.
@@ -43,6 +47,11 @@ const ARM_Y := 6.65
 const HEAD_Y := 5.95
 const HEAD_XS: Array[float] = [1.6, 4.4]
 const LENS_PITCH_M := 0.34
+const HOUSING_FACE_Z := 0.10          # housing front, relative to the head centre
+const LENS_PROUD_M := 0.012
+const LENS_RADIUS_M := 0.15           # 300 mm lens
+const VISOR_INNER_R := 0.157
+const VISOR_OUTER_R := 0.165
 
 
 ## One mast arm facing one approach.
@@ -101,13 +110,20 @@ var _no_headings: PackedVector2Array = PackedVector2Array()
 var _signal_grid: Dictionary = {}
 var _stop_grid: Dictionary = {}
 var _bus_grid: Dictionary = {}
+var _downed_stop_signs: Dictionary = {}                      # stop sign index -> true
 
 var _mats_lit: Array[StandardMaterial3D] = []
 var _mats_off: Array[StandardMaterial3D] = []
+var _lens_energy: float = LENS_DAY_ENERGY
 var _mat_opticom: StandardMaterial3D
 var _rig_mesh: ArrayMesh
 var _lens_meshes: Array[ArrayMesh] = []
 var _opticom_mesh: SphereMesh
+
+## V15 SOLID MAST-ARM POLE TRUNKS — one StaticBody3D parenting every rigged intersection's 3-4 corner poles,
+## on Layer 5 (bit 16) so the firefighter capsule & Engine 9 collide 100% solid with them.
+var _pole_body: StaticBody3D = null
+var _shared_mast_pole_shape: CylinderShape3D = null
 
 
 func setup(wd: WorldData, e9: Engine9Controller, instances_dict: Dictionary) -> void:
@@ -152,11 +168,12 @@ func setup(wd: WorldData, e9: Engine9Controller, instances_dict: Dictionary) -> 
 
 	_build_shared_resources()
 	var rigged := _build_rigs()
+	var solid_stop_posts := _build_solid_stop_sign_posts()
 	_step_signals(0.0)
 	_update_visuals()
 
-	print("  TrafficSignalController: %d official PBOT signals -> %d controllers (incl. Station 9), %d with 3D heads, %d STOP signs, %d TriMet stops" % [
-		raw_signals.size(), intersections.size(), rigged, stop_sign_positions.size(), bus_stop_positions.size()])
+	print("  TrafficSignalController: %d official PBOT signals -> %d controllers (incl. Station 9), %d with 3D heads, %d STOP signs (%d solid posts), %d TriMet stops" % [
+		raw_signals.size(), intersections.size(), rigged, stop_sign_positions.size(), solid_stop_posts, bus_stop_positions.size()])
 
 
 func _reset() -> void:
@@ -170,7 +187,49 @@ func _reset() -> void:
 	_stop_heading.clear()
 	_bus_xz.clear()
 	_bus_axis.clear()
+	_downed_stop_signs.clear()
+	_pole_body = null
 	_clock = 0.0
+
+
+func _ensure_pole_body() -> void:
+	if _pole_body != null and is_instance_valid(_pole_body):
+		return
+	_pole_body = StaticBody3D.new()
+	_pole_body.name = "SignalMastArmPoles_Layer5"
+	_pole_body.collision_layer = 16
+	_pole_body.collision_mask = 0
+	add_child(_pole_body)
+	if _shared_mast_pole_shape == null:
+		_shared_mast_pole_shape = CylinderShape3D.new()
+		_shared_mast_pole_shape.radius = 0.17
+		_shared_mast_pole_shape.height = 8.2
+
+
+func _add_mast_arm_pole_collider(pole_world: Vector3) -> void:
+	_ensure_pole_body()
+	var cs := CollisionShape3D.new()
+	cs.shape = _shared_mast_pole_shape
+	cs.position = pole_world
+	_pole_body.add_child(cs)
+
+
+## V15 SOLID STOP SIGN POSTS: every STOP sign gets a 4cm-radius 2.6m steel post collider on Layer 5.
+## Shared CylinderShape3D keeps 900 posts cheap and never blocks a crosswalk or road lane
+## since PBOT signs_stop positions are already on the curb.
+func _build_solid_stop_sign_posts() -> int:
+	if stop_sign_positions.is_empty():
+		return 0
+	_ensure_pole_body()
+	var post_shape := CylinderShape3D.new()
+	post_shape.radius = 0.06
+	post_shape.height = 2.6
+	for p in stop_sign_positions:
+		var cs := CollisionShape3D.new()
+		cs.shape = post_shape
+		cs.position = Vector3(p.x, p.y + 1.3, p.z)
+		_pole_body.add_child(cs)
+	return stop_sign_positions.size()
 
 
 func _add_intersection(p: Vector3, station9: bool, chavez_x: float) -> void:
@@ -324,9 +383,18 @@ func _advance_toward(sig: IntersectionSignal, delta: float) -> void:
 func _build_shared_resources() -> void:
 	if _rig_mesh:
 		return
-	for c in LENS_COLORS:
-		_mats_lit.append(_lens_material(c, c, LENS_LIT_ENERGY))
-		_mats_off.append(_lens_material(c * 0.16, c, LENS_OFF_ENERGY))
+	for i in range(LENS_COLORS.size()):
+		# Lit: black albedo, so sunlight adds nothing to the LED colour. Dark: tinted polycarbonate with no emission at all.
+		var lit := _lens_material(Color.BLACK, LENS_COLORS[i], _lens_energy)
+		lit.emission_operator = BaseMaterial3D.EMISSION_OP_MULTIPLY
+		lit.emission_texture = _led_mask(LENS_MASK_LEVELS[i])
+		var off := _lens_material(LENS_COLORS[i] * 0.16, Color.BLACK, 0.0)
+		off.emission_enabled = false
+		for m: StandardMaterial3D in [lit, off]:
+			m.roughness = 0.22
+			m.metallic_specular = 0.2          # a stronger sun glint reads as a white smudge on the flat lens
+		_mats_lit.append(lit)
+		_mats_off.append(off)
 	_mat_opticom = _lens_material(Color.WHITE, Color(0.92, 0.96, 1.0), 9.0)
 
 	var steel := SurfaceTool.new()
@@ -349,6 +417,8 @@ func _build_shared_resources() -> void:
 		st.begin(Mesh.PRIMITIVE_TRIANGLES)
 		lens_tools.append(st)
 
+	var lens_disc := _build_lens_disc()
+	var visor := _build_visor()
 	for hx in HEAD_XS:
 		var c := Vector3(hx, HEAD_Y, -POLE_OFFSET_M + 0.24)
 		_append_box(steel, c + Vector3(0.0, 0.62, -0.12), Vector3(0.07, 0.22, 0.07))
@@ -356,12 +426,10 @@ func _build_shared_resources() -> void:
 		_append_box(black, c + Vector3(0.0, 0.0, 0.045), Vector3(0.56, 1.24, 0.02))   # backplate
 		_append_box(black, c, Vector3(0.36, 1.06, 0.20))
 		for i in range(3):
-			# LightState order is green, yellow, red = bottom to top.
-			var lc := c + Vector3(0.0, (float(i) - 1.0) * LENS_PITCH_M, 0.115)
-			_append_cylinder(lens_tools[i], lc, Basis(Vector3.RIGHT, PI * 0.5), 0.15, 0.15, 0.03)
-			_append_box(black, lc + Vector3(0.0, 0.16, 0.09), Vector3(0.34, 0.015, 0.20))
-			_append_box(black, lc + Vector3(-0.163, 0.06, 0.07), Vector3(0.015, 0.20, 0.16))
-			_append_box(black, lc + Vector3(0.163, 0.06, 0.07), Vector3(0.015, 0.20, 0.16))
+			# LightState order is green, yellow, red = bottom to top. Lens and visor share one axis.
+			var face := c + Vector3(0.0, (float(i) - 1.0) * LENS_PITCH_M, HOUSING_FACE_Z)
+			lens_tools[i].append_from(lens_disc, 0, Transform3D(Basis.IDENTITY, face))
+			black.append_from(visor, 0, Transform3D(Basis.IDENTITY, face))
 
 	_rig_mesh = ArrayMesh.new()
 	_commit_surface(steel, _rig_mesh, _painted_material(Color(0.30, 0.32, 0.33), 0.65, 0.45))
@@ -386,6 +454,82 @@ func _lens_material(albedo: Color, emission: Color, energy: float) -> StandardMa
 	m.emission = emission
 	m.emission_energy_multiplier = energy
 	return m
+
+
+## Hexagonal grid of LED diodes. Stored sRGB-encoded, because emission textures are sampled as sRGB.
+func _led_mask(level: float) -> ImageTexture:
+	var img := Image.create_empty(LENS_MASK_PX, LENS_MASK_PX, false, Image.FORMAT_RGB8)
+	var pitch := float(LENS_MASK_PX) / 10.0
+	var row_h := pitch * 0.866
+	for y in range(LENS_MASK_PX):
+		for x in range(LENS_MASK_PX):
+			var p := Vector2(x + 0.5, y + 0.5)
+			var d := pitch
+			var row := floori(p.y / row_h)
+			for ry in range(row - 1, row + 2):
+				var shift := 0.5 * float(posmod(ry, 2))
+				var col := roundf(p.x / pitch - 0.5 - shift)
+				d = minf(d, p.distance_to(Vector2((col + 0.5 + shift) * pitch, (float(ry) + 0.5) * row_h)))
+			var v := level * lerpf(0.70, 1.75, 1.0 - smoothstep(pitch * 0.18, pitch * 0.45, d))
+			img.set_pixel(x, y, Color(v, v, v).linear_to_srgb())
+	img.generate_mipmaps()
+	return ImageTexture.create_from_image(img)
+
+
+## Flat 300 mm lens facing +Z, LENS_PROUD_M in front of z = 0, with a short skirt sunk into the housing.
+func _build_lens_disc() -> ArrayMesh:
+	var st := SurfaceTool.new()
+	st.begin(Mesh.PRIMITIVE_TRIANGLES)
+	var centre := Vector3(0.0, 0.0, LENS_PROUD_M)
+	var sides := 32
+	for i in range(sides):
+		var d0 := Vector3.RIGHT.rotated(Vector3.BACK, TAU * float(i) / sides)
+		var d1 := Vector3.RIGHT.rotated(Vector3.BACK, TAU * float(i + 1) / sides)
+		var p0 := centre + d0 * LENS_RADIUS_M
+		var p1 := centre + d1 * LENS_RADIUS_M
+		_add_triangle(st, [centre, p0, p1], [Vector3.BACK, Vector3.BACK, Vector3.BACK])
+		var sink := Vector3(0.0, 0.0, -LENS_PROUD_M - 0.004)
+		_add_quad(st, [p0, p1, p1 + sink, p0 + sink], [d0, d1, d1, d0])
+	st.index()
+	return st.commit()
+
+
+## Cutaway tunnel visor around the +Z axis: open at the bottom, deepest at the top, always clear of the lens edge.
+func _build_visor() -> ArrayMesh:
+	var st := SurfaceTool.new()
+	st.begin(Mesh.PRIMITIVE_TRIANGLES)
+	var steps := 18
+	for i in range(steps):
+		var d: Array[Vector3] = []
+		var back: Array[Vector3] = []
+		var front: Array[Vector3] = []
+		for k in range(2):
+			var u := float(i + k) / steps * 2.0 - 1.0          # -1 and 1 at the lower ends, 0 at the top
+			d.append(Vector3.UP.rotated(Vector3.BACK, u * deg_to_rad(135.0)))
+			back.append(Vector3(0.0, 0.0, -0.004))
+			front.append(Vector3(0.0, 0.0, lerpf(0.17, 0.05, pow(absf(u), 1.5))))
+		var a := VISOR_INNER_R
+		var b := VISOR_OUTER_R
+		_add_quad(st, [d[0] * b + back[0], d[1] * b + back[1], d[1] * b + front[1], d[0] * b + front[0]], [d[0], d[1], d[1], d[0]])
+		_add_quad(st, [d[0] * a + back[0], d[1] * a + back[1], d[1] * a + front[1], d[0] * a + front[0]], [-d[0], -d[1], -d[1], -d[0]])
+		var n := Vector3.BACK
+		_add_quad(st, [d[0] * a + front[0], d[1] * a + front[1], d[1] * b + front[1], d[0] * b + front[0]], [n, n, n, n])
+	st.index()
+	return st.commit()
+
+
+func _add_quad(st: SurfaceTool, p: Array[Vector3], n: Array[Vector3]) -> void:
+	_add_triangle(st, [p[0], p[1], p[2]], [n[0], n[1], n[2]])
+	_add_triangle(st, [p[0], p[2], p[3]], [n[0], n[2], n[3]])
+
+
+## Winds the triangle clockwise as seen from the side its normals point to. UVs map the lens face to 0..1.
+func _add_triangle(st: SurfaceTool, p: Array[Vector3], n: Array[Vector3]) -> void:
+	var flip := (p[1] - p[0]).cross(p[2] - p[0]).dot(n[0] + n[1] + n[2]) > 0.0
+	for i: int in ([0, 2, 1] if flip else [0, 1, 2]):
+		st.set_normal(n[i])
+		st.set_uv(Vector2(p[i].x, -p[i].y) / (LENS_RADIUS_M * 2.0) + Vector2(0.5, 0.5))
+		st.add_vertex(p[i])
 
 
 func _painted_material(albedo: Color, metallic: float, roughness: float) -> StandardMaterial3D:
@@ -464,6 +608,11 @@ func _add_rig(sig: IntersectionSignal, root: Node3D, yaw: float, axis: int) -> v
 		var under_heads := root.position + pivot.position + Basis(Vector3.UP, yaw) * Vector3(3.0, 0.0, -POLE_OFFSET_M)
 		pivot.position.y = world_data.sample_height(under_heads.x, under_heads.z) - root.position.y
 
+	# V15 SOLID MAST-ARM POLE TRUNK: pole visual centre matches _build_shared_resources cylinder at (POLE_OFFSET_M, 2.9, -POLE_OFFSET_M).
+	# Build a Layer-5 cylinder collider at the same world position so the player & Engine 9 hit solid corner poles, never the road lane.
+	var pole_world: Vector3 = root.position + pivot.position + Basis(Vector3.UP, yaw) * Vector3(POLE_OFFSET_M, 2.9, -POLE_OFFSET_M)
+	_add_mast_arm_pole_collider(pole_world)
+
 	var rig := SignalRig.new()
 	rig.axis = axis
 	_add_mesh(pivot, _rig_mesh, true)
@@ -507,6 +656,12 @@ func _update_visuals() -> void:
 		night = engine9_ref.weather_ctrl.night_factor
 	var glow_on := night > 0.08
 	var flash := fmod(_clock, 0.6) < 0.18
+	# The lit materials are shared by every head, so one write per colour follows dusk everywhere.
+	var energy := lerpf(LENS_DAY_ENERGY, LENS_NIGHT_ENERGY, clampf(night, 0.0, 1.0))
+	if absf(energy - _lens_energy) > 0.01:
+		_lens_energy = energy
+		for m in _mats_lit:
+			m.emission_energy_multiplier = energy
 
 	for sig in intersections:
 		if sig.rigs.is_empty():
@@ -544,11 +699,13 @@ func _build_grid(points: PackedVector2Array) -> Dictionary:
 ## Nearest point ahead within the given along/lateral window: x = index (-1 if none), y = metres ahead.
 ## headings (optional) rejects points serving other streets; two_way accepts either direction of travel.
 func _find_ahead(points: PackedVector2Array, grid: Dictionary, headings: PackedVector2Array, two_way: bool,
-		pos: Vector3, fwd: Vector2, along_min: float, along_max: float, lat_min: float, lat_max: float) -> Vector2:
+		pos: Vector3, fwd: Vector2, along_min: float, along_max: float, lat_min: float, lat_max: float,
+		skip_ids: Dictionary = {}) -> Vector2:
 	var best := Vector2(-1.0, along_max)
 	var p := Vector2(pos.x, pos.z)
 	var right := Vector2(-fwd.y, fwd.x)
 	var c := Vector2i((p / GRID_CELL_M).floor())
+	var has_skip := not skip_ids.is_empty()
 	for cx in range(c.x - 1, c.x + 2):
 		for cz in range(c.y - 1, c.y + 2):
 			var key := Vector2i(cx, cz)
@@ -556,6 +713,8 @@ func _find_ahead(points: PackedVector2Array, grid: Dictionary, headings: PackedV
 				continue
 			var ids: PackedInt32Array = grid[key]
 			for i in ids:
+				if has_skip and skip_ids.has(i):
+					continue
 				var d := points[i] - p
 				var along := d.dot(fwd)
 				if along < along_min or along > best.y:
@@ -594,11 +753,43 @@ func query_signal_ahead(pos: Vector3, fwd_xz: Vector2) -> Dictionary:
 	return {"active": false, "state": LightState.GREEN, "dist_m": INF, "preempted": false, "should_stop": false}
 
 
+## Mark a knocked-down STOP sign so AI traffic no longer halts at the missing sign.
+## Accepts either an exact signs_stop int index or a world Vector3/Vector2 position matching the nearest sign within radius.
+func mark_stop_sign_down(index_or_pos: Variant, radius: float = 3.5) -> void:
+	if index_or_pos is int:
+		var idx := int(index_or_pos)
+		if idx >= 0 and idx < _stop_xz.size():
+			_downed_stop_signs[idx] = true
+		return
+	var p2 := Vector2.ZERO
+	if index_or_pos is Vector3:
+		var p3 := index_or_pos as Vector3
+		p2 = Vector2(p3.x, p3.z)
+	elif index_or_pos is Vector2:
+		p2 = index_or_pos as Vector2
+	else:
+		return
+	var best_idx := -1
+	var best_d2 := radius * radius
+	for i in range(_stop_xz.size()):
+		var d2 := _stop_xz[i].distance_squared_to(p2)
+		if d2 <= best_d2:
+			best_d2 = d2
+			best_idx = i
+	if best_idx >= 0:
+		_downed_stop_signs[best_idx] = true
+
+
+## Restore all knocked-down STOP signs (e.g. on incident reset).
+func restore_all_stop_signs() -> void:
+	_downed_stop_signs.clear()
+
+
 ## STOP sign controlling this direction of travel, 3-13 m ahead on the right curb.
 func query_stop_sign_ahead(pos: Vector3, fwd_xz: Vector2) -> Dictionary:
 	var fwd := fwd_xz.normalized()
 	if fwd != Vector2.ZERO:
-		var hit := _find_ahead(_stop_xz, _stop_grid, _stop_heading, false, pos, fwd, 3.0, 13.0, -1.5, 9.0)
+		var hit := _find_ahead(_stop_xz, _stop_grid, _stop_heading, false, pos, fwd, 3.0, 13.0, -1.5, 9.0, _downed_stop_signs)
 		if hit.x >= 0.0:
 			return {"found": true, "id": int(hit.x), "dist_m": hit.y}
 	return {"found": false, "id": -1, "dist_m": INF}
