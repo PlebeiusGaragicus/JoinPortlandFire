@@ -800,11 +800,23 @@ func _build_shop(shop: Dictionary) -> void:
 	var n: Vector3 = shop["n"]
 	var x: float = shop["x"]
 	var z: float = shop["z"]
-	# Never double-place flat plaques over dedicated 3D V16 hero landmarks (e.g. Tom's Restaurant & Bar)!
+	# Never double-place flat plaques or walk-in suites over dedicated 3D V16 hero landmarks!
 	var pt2 := Vector2(x, z)
 	for hero_rect: Rect2 in HERO_EXCLUSION_RECTS:
 		if hero_rect.grow(1.5).has_point(pt2):
 			return
+	for spec: Dictionary in PortlandV16HeroLandmarks.HERO_SPECS:
+		var glb_path := String(spec.get("glb", ""))
+		if glb_path == "" or not ResourceLoader.exists(glb_path):
+			continue
+		if spec.has("shell_cuts"):
+			for r in spec["shell_cuts"]:
+				if r is Rect2 and (r as Rect2).size.x > 0.0 and (r as Rect2).grow(1.8).has_point(pt2):
+					return
+		elif spec.has("shell_cut") and spec["shell_cut"] is Rect2:
+			var r0: Rect2 = spec["shell_cut"]
+			if r0.size.x > 0.0 and r0.grow(1.8).has_point(pt2):
+				return
 	var obb := _obb_at(Vector2(x - n.x * 1.5, z - n.z * 1.5), 0.35)
 	if obb.is_empty():
 		push_warning("BelmontDivisionInteriors: no building behind %s, skipped" % shop["name"])

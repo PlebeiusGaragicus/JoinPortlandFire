@@ -83,12 +83,21 @@ const VALVE_REACH: float = 3.2
 const CUT_H: float = 0.50                 # where the trunk breaks, for a tree of scale 1
 
 ## Slowest speed (m/s) at which a vehicle takes a thing out. Kinds that are missing stand their ground.
-const VEHICLE_MIN: Dictionary = {"tree": 6.5, "hydrant": 4.5, "sign": 1.5, "shelter": 2.5, "trash": 1.5, "cone": 1.5, "mailbox": 2.5, "bench": 2.5,
+const VEHICLE_MIN: Dictionary = {"tree": 6.5, "pole": 7.5, "hydrant": 4.5, "sign": 1.5, "shelter": 2.5, "trash": 1.5, "cone": 1.5, "mailbox": 2.5, "bench": 2.5,
 	"furniture": 2.0, "planter": 2.5, "rack": 3.0, "meter": 3.0, "bicycle": 1.5, "cart": 1.5, "appliance": 2.5, "fence": 3.0, "bush": 3.0}
 ## These keep their shape and fly off whole; fences and bushes go to pieces.
 const FLIES_WHOLE: Array[String] = ["sign", "trash", "cone", "mailbox", "bench", "furniture", "planter", "rack", "meter", "bicycle", "cart", "appliance"]
 ## Part of its speed a vehicle keeps
-const SPEED_KEPT: Dictionary = {"tree": 0.62, "hydrant": 0.85, "shelter": 0.80, "bench": 0.95, "planter": 0.95, "mailbox": 0.95, "fence": 0.96}
+const SPEED_KEPT: Dictionary = {"tree": 0.62, "pole": 0.72, "hydrant": 0.85, "shelter": 0.80, "bench": 0.95, "planter": 0.95, "mailbox": 0.95, "fence": 0.96}
+## A power pole is a 300 mm creosoted fir butt: Engine 9 and other heavy trucks cut it from VEHICLE_MIN["pole"], a car needs this
+const POLE_MIN_CAR: float = 11.5
+const HEAVY_KG: float = 7000.0
+const ENGINE9_KG: float = 19500.0
+const CAR_KG: float = 1700.0
+const POLE_CUT_H: float = 0.45
+const POLE_KG: float = 760.0                # eleven metres of fir with its crossarm and transformer
+## What Engine 9's front end feels (kg, against a wall at 100,000). What is not here folds under the bumper and only scuffs it.
+const CRASH_KG: Dictionary = {"tree": 12000.0, "pole": 9000.0, "shelter": 700.0, "hydrant": 420.0}
 const COST_USD: Dictionary = {"tree": 4800, "hydrant": 9200, "shelter": 14500, "sign": 450, "mailbox": 1100, "bench": 1400, "trash": 350, "rack": 300,
 	"meter": 1900, "bicycle": 700, "fence": 260, "bush": 90, "cone": 30, "planter": 180, "furniture": 400, "appliance": 2200, "cart": 150,
 	"streetlight": 6500, "pole": 8200, "wall": 900, "camp": 250, "car": 28000}
@@ -469,6 +478,8 @@ var _last_tree_segment: Dictionary = {}
 var _stumps: Array[StaticBody3D] = []
 var _unarmed: Array = []                     # [body, shape node, layer, extra mask, earliest time] waiting for the hull on top of them to leave
 var _geysers: Array[Geyser] = []
+var _pole_cut: Mesh = null                   # the pole model cut off at POLE_CUT_H, and the one it was made from
+var _pole_cut_of: Mesh = null
 var _flanges: Array[Node3D] = []
 var _loose: Array[Dictionary] = []           # {"body", "age", "armed", "freeze"}
 var _standing: Array[Node3D] = []            # standalone props a vehicle can hit, refreshed every 3 s
@@ -1013,7 +1024,10 @@ func _smash(t: Target, dir: Vector3, by_hand: bool, speed: float = 0.0) -> int:
 	elif t.kind == "shelter":
 		_break_shelter(t, dir, speed)
 		whole = 1
-	elif (speed > 0.0 and t.kind in FLIES_WHOLE) or t.kind == "pole":
+	elif t.kind == "pole":
+		_shear_pole(t, dir, speed)
+		whole = 1
+	elif speed > 0.0 and t.kind in FLIES_WHOLE:
 		_knock_loose(t, dir, speed)
 		whole = 1
 	if whole > 0:
@@ -1053,7 +1067,7 @@ func _remove(t: Target) -> void:
 	for e: Array in _draws_of(t):
 		# Zero size where it stood, so the chunk keeps its bounds
 		(e[0] as MultiMesh).set_instance_transform(int(e[1]), Transform3D(Basis.from_scale(Vector3.ZERO), (e[2] as Transform3D).origin))
-	if t.kind in ["tree", "streetlight", "hydrant"] and t.prop_id >= 0:
+	if t.kind in ["tree", "streetlight", "hydrant", "pole", "sign"] and t.prop_id >= 0:
 		_take_streamed_collider(t)
 	if t.kind == "streetlight" and is_instance_valid(weather_ctrl):
 		if _lamps_before.is_empty():
@@ -1080,7 +1094,8 @@ func _take_streamed_collider(t: Target) -> void:
 		return
 	var p := t.xf.origin
 	var cell := Vector2i(floori(p.x / CollisionStreamer.CELL_SIZE), floori(p.z / CollisionStreamer.CELL_SIZE))
-	for table: Dictionary in [_streamer._cell_trunks, _streamer._cell_poles, _streamer._cell_hydrants]:
+	for table: Dictionary in [_streamer._cell_trunks, _streamer._cell_poles, _streamer._cell_hydrants, _streamer._cell_powerpoles,
+			_streamer._cell_signposts, _streamer._cell_trafpoles]:
 		var kept: Array = []
 		for r: Array in table.get(cell, []):
 			if absf(float(r[0]) - p.x) + absf(float(r[2]) - p.z) < 0.08:
@@ -2012,8 +2027,9 @@ func _update_shakes(delta: float) -> void:
 
 ## Call every frame for Engine 9 (and for fast traffic, with is_engine9 = false). Everything the hull is about to run over
 ## gives way. Returns one {"kind", "label", "pos", "cost_usd", "speed_kept"} per thing hit; multiply the vehicle's speed by
-## "speed_kept". Nothing is hit twice, so repeated calls are safe.
-func check_vehicle_impacts(veh_pos: Vector3, veh_vel: Vector3, veh_radius: float = 1.6, is_engine9: bool = true) -> Array[Dictionary]:
+## "speed_kept". Nothing is hit twice, so repeated calls are safe. `veh_mass_kg` decides whether a power pole shears; left out, it
+## is Engine 9's or that of a car. Trees, poles and the like also wreck the front of Engine 9 (apply_crash_damage).
+func check_vehicle_impacts(veh_pos: Vector3, veh_vel: Vector3, veh_radius: float = 1.6, is_engine9: bool = true, veh_mass_kg: float = 0.0) -> Array[Dictionary]:
 	var out: Array[Dictionary] = []
 	var flat := Vector3(veh_vel.x, 0.0, veh_vel.z)
 	var speed := flat.length()
@@ -2040,7 +2056,10 @@ func check_vehicle_impacts(veh_pos: Vector3, veh_vel: Vector3, veh_radius: float
 		if s.node == null and not s.broken and s.xf.origin.distance_to(mid) < reach:
 			near.append(_shelter_target(i))
 	for t in near:
-		if t == null or t.smashed or speed < float(VEHICLE_MIN.get(t.kind, INF)) or absf(t.xf.origin.y - veh_pos.y) > 3.5:
+		var needs := float(VEHICLE_MIN.get(t.kind, INF)) if t != null else INF
+		if t != null and t.kind == "pole":
+			needs = pole_shear_speed(veh_mass_kg if veh_mass_kg > 0.0 else (ENGINE9_KG if is_engine9 else CAR_KG))
+		if t == null or t.smashed or speed < needs or absf(t.xf.origin.y - veh_pos.y) > 3.5:
 			continue
 		var at := Geometry3D.get_closest_point_to_segment(Vector3(t.xf.origin.x, veh_pos.y, t.xf.origin.z), a, b)
 		if _gap(t, Vector3(at.x, t.xf.origin.y, at.z)) > veh_radius:
@@ -2048,6 +2067,8 @@ func check_vehicle_impacts(veh_pos: Vector3, veh_vel: Vector3, veh_radius: float
 		var side := Vector3(t.xf.origin.x - at.x, 0.0, t.xf.origin.z - at.z) / veh_radius
 		_impact(t.mat, t.color, t.xf.origin + Vector3.UP * minf(0.9, t.half.y * 0.6), dir)
 		_smash(t, (dir + side * 0.35).normalized(), true, speed)
+		if is_engine9 and CRASH_KG.has(t.kind):
+			_hurt_engine9(t, veh_pos, dir, speed)
 		out.append({"kind": t.kind, "label": t.label, "pos": t.xf.origin, "cost_usd": int(COST_USD.get(t.kind, 200)),
 			"speed_kept": float(SPEED_KEPT.get(t.kind, 1.0))})
 		if out.size() >= 6:                                 # the rest goes next frame
@@ -2059,10 +2080,53 @@ func check_vehicle_impacts(veh_pos: Vector3, veh_vel: Vector3, veh_radius: float
 			continue
 		if Geometry3D.get_closest_point_to_segment(body.global_position, a, b).distance_to(body.global_position) < veh_radius + 0.3:
 			body.freeze = false
-			body.linear_velocity = dir * speed * 1.05 + Vector3.UP * 1.2
-			body.angular_velocity = Vector3.UP.cross(dir) * speed * 0.5
+			if body.mass >= POLE_KG:                        # a pole only gets shoved along
+				body.linear_velocity = dir * speed * 0.35
+			else:
+				body.linear_velocity = dir * speed * 1.05 + Vector3.UP * 1.2
+				body.angular_velocity = Vector3.UP.cross(dir) * speed * 0.5
 			l["age"] = 0.0
 	return out
+
+
+## Slowest speed (m/s) at which a vehicle of `mass_kg` shears a power pole.
+static func pole_shear_speed(mass_kg: float) -> float:
+	return float(VEHICLE_MIN["pole"]) if mass_kg >= HEAVY_KG else POLE_MIN_CAR
+
+
+## For whatever finds out about a pole by running into it (a wreck that slides, Engine 9's own contacts): shears the power pole at
+## `pos` if `vel` is enough for `mass_kg`. True if the pole went down; the caller then carries on through instead of bouncing off.
+func strike_power_pole_near(pos: Vector3, vel: Vector3, mass_kg: float = CAR_KG) -> bool:
+	var flat := Vector3(vel.x, 0.0, vel.z)
+	var speed := flat.length()
+	if _street == null or speed < pole_shear_speed(mass_kg):
+		return false
+	var best: Target = null
+	var best_d := 0.9
+	for id in _props_near(pos, 1.5):
+		if SPECS[_p_spec[id]][3] != "pole":
+			continue
+		var t := _prop_target(id)
+		var d := _gap(t, pos)
+		if not t.smashed and d < best_d and absf(t.xf.origin.y - pos.y) < 5.0:
+			best_d = d
+			best = t
+	if best == null:
+		return false
+	var dir := flat / speed
+	_impact(best.mat, best.color, best.xf.origin + Vector3.UP * 0.9, dir)
+	_smash(best, dir, true, speed)
+	return true
+
+
+## The staged tests sweep this past things with the rig parked streets away, so it has to be the one that did it.
+func _hurt_engine9(t: Target, veh_pos: Vector3, dir: Vector3, speed: float) -> void:
+	if not is_instance_valid(_engine9) or not _engine9.has_method("apply_crash_damage"):
+		return
+	if Vector2(_engine9.global_position.x - veh_pos.x, _engine9.global_position.z - veh_pos.z).length() > 3.0:
+		return
+	var at := Vector3(t.xf.origin.x, veh_pos.y + 0.9, t.xf.origin.z) - dir * minf(t.half.x, 0.3)
+	_engine9.call("apply_crash_damage", speed, at, -dir, float(CRASH_KG[t.kind]), t.label)
 
 
 func _find_standing() -> void:
@@ -2483,7 +2547,7 @@ func _fling(b: RigidBody3D, dir: Vector3, speed: float, lift: float) -> void:
 
 func _knock_loose(t: Target, dir: Vector3, speed: float) -> void:
 	var mass: float = {"sign": 24.0, "mailbox": 55.0, "bench": 70.0, "trash": 22.0, "cone": 4.0, "rack": 30.0, "bicycle": 14.0, "planter": 40.0,
-		"meter": 35.0, "pole": 320.0}.get(t.kind, 30.0)
+		"meter": 35.0}.get(t.kind, 30.0)
 	var visual: Node3D = null
 	var box := AABB(Vector3(-t.half.x, 0.0, -t.half.z), Vector3(t.half.x * 2.0, t.half.y, t.half.z * 2.0))
 	if t.label == "STOP SIGN":
@@ -2500,14 +2564,112 @@ func _knock_loose(t: Target, dir: Vector3, speed: float) -> void:
 	else:
 		return
 	var body := _loosen_model("Breakaway_%s" % t.label.to_pascal_case(), t.label, visual, box, t.xf, mass)
-	if t.kind == "pole":
-		body.angular_velocity = Vector3.UP.cross(Vector3(dir.x, 0.0, dir.z).normalized()) * 0.5
-	else:
-		_fling(body, dir, speed * 1.12 + 0.8, 1.6 + speed * 0.16)
+	_fling(body, dir, speed * 1.12 + 0.8, 1.6 + speed * 0.16)
 	_play({"metal": "clang", "stone": "thud", "glass": "glass"}.get(t.mat, "crunch"), t.xf.origin + Vector3.UP, 5.0, _rng.randf_range(0.8, 1.0))
 	_burst("dust", t.xf.origin + Vector3.UP * 0.2, Vector3.UP, Color(0.62, 0.60, 0.56, 0.5), 12, 1.2)
 	if t.mat == "metal":
 		_burst("sparks", t.xf.origin + Vector3.UP * 0.15, dir, Color.WHITE, 22, 6.0)
+
+
+## Cut off at the foot: a splintered stump stays, the rest goes over along `dir` with its crossarm and transformer, and the utility
+## grid lets go of every wire that hung on it.
+func _shear_pole(t: Target, dir: Vector3, speed: float) -> void:
+	if not is_instance_valid(_utility_grid):
+		_find_links()
+	var push := Vector3(dir.x, 0.0, dir.z)
+	push = push.normalized() if push.length_squared() > 1e-4 else Vector3.FORWARD
+	var foot := t.xf.origin
+	var wires: Dictionary = {}
+	if is_instance_valid(_utility_grid):
+		wires = _utility_grid.shear_pole(foot, push, speed)
+
+	var whole: Mesh = (t.draws[0][0] as MultiMesh).mesh if not t.draws.is_empty() else null
+	var timber: Material = whole.surface_get_material(0) if whole != null and whole.get_surface_count() > 0 else null
+	var stump := StaticBody3D.new()                        # on no layer: it is too low to stop anyone and must not trap the rig
+	stump.name = "PoleStump_%d" % t.prop_id
+	stump.collision_layer = 0
+	stump.collision_mask = 0
+	stump.transform = t.xf
+	var torn := _kit_visual("Tree_Stump_Jagged", Vector3(0.40, 0.80, 0.40))
+	_dress(torn, "V15_Bark", timber)
+	stump.add_child(torn)
+	add_child(stump)
+	_stumps.append(stump)
+	if _stumps.size() > MAX_STUMPS:
+		(_stumps.pop_front() as Node).queue_free()
+
+	if whole != null:
+		var top := maxf(whole.get_aabb().end.y, POLE_CUT_H + 2.0)
+		var mid := Vector3(0.0, (top + POLE_CUT_H) * 0.5, 0.0)
+		var visual := Node3D.new()
+		visual.name = "ShearedPole"
+		var mi := MeshInstance3D.new()
+		mi.mesh = _cut_pole(whole)
+		mi.position = -mid
+		visual.add_child(mi)
+		var end := _kit_visual("Tree_Stump_Jagged", Vector3(0.34, 0.75, 0.34))   # the other half of the break, splinters down
+		_dress(end, "V15_Bark", timber)
+		end.rotation.x = PI
+		end.position = Vector3(0.0, POLE_CUT_H + 0.34, 0.0) - mid
+		visual.add_child(end)
+		var at := t.xf * Transform3D(Basis.IDENTITY, mid)
+		for e: Array in wires.get("hardware", []):
+			var bolted := MeshInstance3D.new()
+			bolted.mesh = e[0]
+			bolted.transform = at.affine_inverse() * (e[1] as Transform3D)
+			visual.add_child(bolted)
+		var shaft := CapsuleShape3D.new()
+		shaft.radius = 0.17
+		shaft.height = top - POLE_CUT_H
+		var body := _loosen("ShearedPole_%d" % t.prop_id, "SHEARED POWER POLE", visual, shaft, Transform3D.IDENTITY, at, POLE_KG)
+		body.angular_damp = 0.1
+		for part: Array in [[Vector3(2.3, 0.16, 0.16), Vector3(0.0, 10.55, 0.0)], [Vector3(0.62, 1.0, 0.62), Vector3(0.0, 8.35, 0.32)]]:
+			var cs := CollisionShape3D.new()                # crossarm and transformer, so it comes to rest propped on them
+			var box := BoxShape3D.new()
+			box.size = part[0]
+			cs.shape = box
+			cs.position = (part[1] as Vector3) - mid
+			body.add_child(cs)
+		if is_inside_tree() and not _overlaps(body.get_child(1) as CollisionShape3D, LAYER_WALL, [body.get_rid()]).is_empty():
+			body.collision_mask = 1 | LAYER_DEBRIS          # it stood against a wall: the break must not fling it out
+		# The bumper kicks the butt along, and the top goes over the same way
+		var spin := clampf(0.55 + speed * 0.045, 0.55, 1.7)
+		body.angular_velocity = Vector3.UP.cross(push) * spin + Vector3.UP * _rng.randf_range(-0.25, 0.25)
+		body.linear_velocity = push * clampf(speed * 0.22, 0.0, 5.5) + Vector3.UP * minf(speed * 0.05, 0.9)
+
+	var hit := foot + Vector3.UP * (POLE_CUT_H + 0.15)
+	_burst("chips", hit, push + Vector3.UP * 0.5, Color(0.86, 0.68, 0.44), 24, 7.5)
+	_burst("chips", hit + Vector3.UP * 0.5, Vector3.UP - push * 0.3, t.color.lightened(0.15), 24, 5.0)
+	_burst("dust", hit, Vector3.UP, Color(0.50, 0.42, 0.33, 0.55), 20, 1.6)
+	for i in range(9 if speed > 0.0 else 4):
+		_throw("stick" if i % 3 == 0 else "wood", Color(0.80, 0.62, 0.40) if i % 2 == 0 else t.color,
+			hit + Vector3(_rng.randf_range(-0.2, 0.2), _rng.randf_range(-0.2, 0.8), _rng.randf_range(-0.2, 0.2)),
+			push * _rng.randf_range(0.2, 0.75) * speed + Vector3(_rng.randf_range(-2.4, 2.4), _rng.randf_range(1.5, 4.8), _rng.randf_range(-2.4, 2.4)))
+	_play("crunch", hit, 8.0, _rng.randf_range(0.62, 0.74))
+	_play("timber", hit + Vector3.UP * 2.0, 7.0, _rng.randf_range(0.92, 1.05))
+	if bool(wires.get("energized", false)):
+		var can := foot + Vector3.UP * 8.4                  # the transformer lets go of its oil in the flash
+		_burst("sparks", can, Vector3.DOWN + push * 0.5, Color(0.72, 0.88, 1.0), 24, 9.0)
+		_burst("dust", can, Vector3.DOWN, Color(0.05, 0.045, 0.04, 0.85), 24, 2.4)
+		_play("pop", can, 9.0, _rng.randf_range(0.7, 0.82))
+
+
+## The pole model without what is left in the ground.
+func _cut_pole(whole: Mesh) -> Mesh:
+	if _pole_cut != null and _pole_cut_of == whole:
+		return _pole_cut
+	var am := ArrayMesh.new()
+	for s in range(whole.get_surface_count()):
+		var arr := whole.surface_get_arrays(s)
+		var v: PackedVector3Array = arr[Mesh.ARRAY_VERTEX]
+		for i in range(v.size()):
+			v[i].y = maxf(v[i].y, POLE_CUT_H)
+		arr[Mesh.ARRAY_VERTEX] = v
+		am.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arr)
+		am.surface_set_material(s, whole.surface_get_material(s))
+	_pole_cut = am
+	_pole_cut_of = whole
+	return am
 
 
 ## Glass end blown out and the frame leaning over. The bend is in the shader because the model is a single mesh.

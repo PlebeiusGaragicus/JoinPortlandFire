@@ -60,6 +60,10 @@ const BUILDING_LAYER := 2
 const MAX_WALL_NORMAL_Y := 0.55        # flatter than this is ground or roof, not a wall
 const WALL_BREACH_SPEED := 4.0         # m/s into the wall, for a sliding wreck
 const E9_PROBE_SPEED := 5.0
+const E9_BUILDING_KG := 100000.0       # what a wall weighs against Engine 9's front end
+const PARKED_KG := 1700.0
+const POLE_PROBE_SPEED := 7.5          # no vehicle shears a power pole slower than this
+const POLE_SPEED_KEPT := 0.68
 const E9_BREACH_SPEED := 5.5
 const E9_BREACH_COOLDOWN := 1.5
 const WRECK_BREACH_COOLDOWN := 0.6
@@ -1539,6 +1543,7 @@ var _parked_scans: Dictionary = {}           # place -> time of the last search 
 
 var _destructible_mgr: Node
 var _living_npcs: Node
+var _scenery: Node                           # WorldDestructionAndFire, which owns the power poles
 var _scars: Array[WallScar] = []
 var _custom_serial: int = 0
 var _e9_wall_cool: float = 0.0
@@ -1800,8 +1805,7 @@ func reset_all_crashes() -> void:
 	_parked_scans.clear()
 	_parked_hosts.clear()
 	if engine9 != null:
-		engine9.clear_impact_state()
-		engine9.repair_fire_damage()
+		engine9.repair_apparatus()
 
 
 func get_active_crash_count() -> int:
@@ -1953,6 +1957,8 @@ func _engine9_contact(v: TrafficManager.AIVehicle, point: Vector3, normal: Vecto
 		_check_bus_crash(rec, null, point, n, closing, closing - own, ex["delta_v_b"])
 		if engine9.audio_mgr != null:
 			engine9.audio_mgr.play_collision_bump(0.4 + 0.6 * severity)
+		# What it does to the rig: a stiff Cybertruck or a bus far more than a Prius
+		engine9.apply_crash_damage(closing, point, -n, v.mass * rec.rigidity, "CYCLIST" if v.is_cyclist else _striker_label(v).to_upper())
 		engine9.vehicle_impact.emit(info)
 	return true
 
@@ -3084,6 +3090,9 @@ func _slide_hit(rec: CrashRecord, col: KinematicCollision3D) -> Vector3:
 	if hit == null and other is AnimatableBody3D:
 		rec.v.body.add_collision_exception_with(other as AnimatableBody3D)    # pedestrians & cyclists get out of the way
 		return rest
+	# A wreck that still has the speed for it cuts a power pole off and slides on through
+	if other is StaticBody3D and ((other as StaticBody3D).collision_layer & 16) != 0 and not rec.v.is_cyclist and _shear_pole(rec, col.get_position(), n):
+		return Vector3.ZERO    # its collider goes at the end of this tick
 	# Building, pole, parked vehicle or a driver we only nudged: bounce off.
 	rec.wall_normal = n
 	rec.wall_time = 0.15
@@ -3107,6 +3116,28 @@ func _slide_hit(rec: CrashRecord, col: KinematicCollision3D) -> Vector3:
 			if building and _clock - rec.last_wall > WRECK_BREACH_COOLDOWN:
 				_wreck_hits_building(rec, at, n, travel, closing)
 	return rest.slide(n)
+
+
+## WorldDestructionAndFire owns the poles and knows how fast each weight has to go. False = the pole stands and stops the wreck.
+func _shear_pole(rec: CrashRecord, at: Vector3, n: Vector3) -> bool:
+	if rec.vel.length() < POLE_PROBE_SPEED or not is_inside_tree():
+		return false
+	if not is_instance_valid(_scenery):
+		_scenery = null
+		for s in get_parent().get_children():
+			if s.has_method("strike_power_pole_near"):
+				_scenery = s
+				break
+		if _scenery == null:
+			return false
+	var v := rec.v
+	var closing := maxf(rec.vel.dot(-n), 0.0)
+	if not bool(_scenery.call("strike_power_pole_near", at, rec.vel, v.mass)):
+		return false
+	var lost := rec.vel * (POLE_SPEED_KEPT - 1.0)
+	_kick(rec, lost, 0.0)
+	_damage(rec, at, n, clampf(closing / 15.0, 0.0, 1.0), 0.3, closing, lost.length(), false)
+	return true
 
 
 # --- Skid marks -------------------------------------------------------------------------------------------------
@@ -3410,6 +3441,7 @@ func _probe_engine9_walls(delta: float) -> void:
 	_play("glass", mid, lerpf(-9.0, 1.0, severity), _rng.randf_range(0.92, 1.1))
 	if engine9.audio_mgr != null:
 		engine9.audio_mgr.play_collision_bump(0.4 + 0.6 * severity)
+	engine9.apply_crash_damage(closing, mid, n, E9_BUILDING_KG, "BUILDING")
 
 
 # --- Breach visuals ---------------------------------------------------------------------------------------------
@@ -5871,8 +5903,20 @@ func _probe_parked(pos: Vector3, vel: Vector3, dir: Vector3, right: Vector3, rea
 			var yaw := atan2(n.x, n.z) + PI
 			_throw_part(null, "Bumper_Front", Transform3D(Basis(Vector3.UP, yaw), at + n * 0.3 - Vector3.UP * 0.3),
 				vel * 0.3 + right * _rng.randf_range(-3.0, 3.0) + Vector3.UP * 2.4, Vector3(1.0, 4.0, 2.0))
+		var model := _parked_model(hit["collider"])
+		engine9.apply_crash_damage(closing, at, n, mass_for_model(model, PARKED_KG) * rigidity_for_model(model), "PARKED VEHICLE")
 		vehicle_collision_reported.emit(at, closing, stage, true)
 		return
+
+
+## GLB a parked vehicle's collider belongs to, or "" for the ones that share a body.
+func _parked_model(body: Variant) -> String:
+	var up := body as Node
+	while up != null and up != get_parent():
+		if VEHICLE_MASS_KG.has(model_key(up.scene_file_path)):
+			return up.scene_file_path
+		up = up.get_parent()
+	return ""
 
 
 # --- Lights & VFX -----------------------------------------------------------------------------------------------

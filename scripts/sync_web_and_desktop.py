@@ -5,6 +5,7 @@
     python3 scripts/sync_web_and_desktop.py --data-only      only docs/play/data/sim_runtime_web.json (no Blender, no app)
     python3 scripts/sync_web_and_desktop.py --skip-glb       everything except the Blender pass
     python3 scripts/sync_web_and_desktop.py --skip-desktop   everything except "Station 9 Simulator.app"
+    python3 scripts/sync_web_and_desktop.py --skip-ai-facades  leave the published AI facade tiles as they are
     python3 scripts/sync_web_and_desktop.py --force          recompress every GLB, not just the stale ones
     python3 scripts/sync_web_and_desktop.py --dry-run        print the plan, write nothing
 
@@ -14,7 +15,10 @@ Never writes docs/play/index.html, docs/play/sw.js or docs/play/src/.
 Stale GLBs are compressed (Draco + WebP) in ONE headless Blender, which runs this same file with --blender-batch. A GLB is
 stale when its source is newer or when its settings in CURATED differ from the "recipe" the manifest recorded for it.
 
-Manifest tiers, in streaming order: core (before the first frame), world (the real city), fleet, landmarks.
+Manifest tiers, in streaming order: core (before the first frame), world (the real city), streetscape (small props the
+client instances from sim_runtime_web.json), fleet, landmarks. "facade_tiles" lists the photographic Street View facades:
+ai_city_facades_v10.glb is 284 MB with 32 city-wide atlases, so it is cut into 400 m tiles and each tile gets new 1024 px
+pages that hold only the pixels its own walls use. The client streams them by distance.
 
 World axes are Godot's and Three.js's: x east, y up, z south, metres, origin at Station 9. Only the DEM grid is indexed
 by north: row 0 is ymin, and y = -z (see WorldData._sample_dem).
@@ -24,6 +28,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import mmap
 import os
 import re
 import shutil
@@ -51,7 +56,7 @@ VERSION = "V16"
 CORE_BUDGET_BYTES = 4_000_000       # what a cold load fetches before the first playable frame
 MAX_GLB_BYTES = 18_000_000          # per file. GitHub warns at 50 MB and refuses 100 MB
 EXPORT_REV = 2                      # raise it when the Blender pass itself changes, to recompress everything once
-TIERS = {"core": "core", "world": "world", "fleet": "fleet", "landmarks": "landmark"}       # manifest key: asset tier
+TIERS = {"core": "core", "world": "world", "streetscape": "streetscape", "fleet": "fleet", "landmarks": "landmark"}   # manifest key: asset tier
 HERO_SPECS_GD = GODOT / "scripts" / "portland_v16_hero_landmarks.gd"
 LEGACY_GODOT = ("index.pck.part0", "index.pck.part1", "index.pck.part2", "index.wasm", "index.js",
                 "index.audio.worklet.js", "index.audio.position.worklet.js", "index.png")
@@ -71,29 +76,51 @@ def _world(name, label, color, tex=1024, quality=80, **more):
     return _asset("world", name, label, color, tex=tex, quality=quality, **more)
 
 
+def _prop(name, label, color, **more):
+    return _asset("streetscape", name, label, color, **more)
+
+
 def _car(name, label, color, decimate=0.75):
     return _asset("fleet", f"v15_car_{name}", label, color, decimate=decimate, airbags=True)
 
 
 CURATED = [
     # Core: fetched before the first frame (real Poly Haven PBR Station 9 + sculpted PF&R firefighter!)
-    _asset("core", "station9_hero", "Portland Fire Station 9", "#9c4a36", "assets_v4", tex=1024, quality=80, src_name="station9_v4_pbr"),
+    _asset("core", "station9_hero", "Portland Fire Station 9", "#9c4a36", "assets_v4", tex=1024, quality=82, src_name="station9_v4_pbr"),
     _asset("core", "station9_bay1_door", "Station 9 Bay 1 Door", "#b3201f", "assets"),
     _asset("core", "engine9_exterior_pierce", "Engine 9 (Pierce Enforcer)", "#b3141a", tex=1024, quality=82),
     _asset("core", "firefighter_player", "PF&R Firefighter", "#c9a24b", "assets_v4", tex=512, quality=78, src_name="firefighter_male"),
     _asset("core", "fire_hydrant_real", "Fire Hydrant", "#d9a81e"),
     # World: streamed right after the core, replaces the procedural terrain, roads, houses and trees
-    _world("terrain_roads_v4", "HD Ortho Terrain", "#5f6b4a", world_pos=True),
+    _world("terrain_roads_v4", "HD Ortho Terrain", "#5f6b4a", quality=82, world_pos=True),
     _world("roads_v7_seamless", "PBOT Roads", "#3d3f42", world_pos=True),
     _world("pbot_sidewalks_v4", "PBOT Sidewalks & Verges", "#a8a69f", world_pos=True),
     _world("buildings_inner_v4", "Walk-in Houses", "#b9a98c", tex=512, quality=76, world_pos=True),
     _world("buildings_inner_roofs_v4", "House Roofs", "#4a4744", tex=512, quality=76, world_pos=True),
+    _world("pbot_road_markings_v6", "PBOT Road Markings", "#e8e8e2", quality=82, world_pos=True),
+    _world("v15_parking_lots", "Parking Lots & Parked Cars", "#55585c", quality=82, world_pos=True),
+    # 512 px: these three carry 64 textures between them, which at 1024 px would be over 300 MB of video memory on an iPad
+    _world("buildings_outer_chunks_v4", "Outer Portland Houses", "#b3a58c", tex=512, quality=80, world_pos=True),
+    _world("buildings_outer_roofs_v4", "Outer House Roofs", "#4a4744", tex=512, quality=80, world_pos=True),
+    _world("v15_coe_circle_monument", "Coe Circle & Joan of Arc", "#c79a3a", tex=512, quality=82),
     _world("v10_tree_douglas_fir", "Douglas Fir", "#2f4a2c", tex=512, decimate=0.80),
     _world("v10_tree_bigleaf_maple", "Bigleaf Maple", "#4f7236", tex=512, decimate=0.80),
     _world("v10_tree_flowering_cherry", "Flowering Cherry", "#e3b3c0", tex=512, decimate=0.80),
     _world("v10_tree_oregon_oak", "Oregon White Oak", "#556b35", tex=512, decimate=0.80),
     _world("engine9_cockpit_aaa", "Engine 9 Cab Interior", "#2a2b2e", quality=82, decimate=0.85),
     _world("v15_skeleton_citizen", "Portland Citizen", "#56616e", tex=512, preserve_skin=True),
+    # Streetscape: one GLB each, instanced from the coordinate lists in sim_runtime_web.json
+    _prop("pbot_streetlight_led", "PBOT LED Streetlight", "#8d9296"),
+    _prop("pbot_traffic_signal_gantry", "PBOT Signal Mast Arm", "#3b3f44"),
+    _prop("pbot_sign_stop", "Stop Sign", "#b3201f"),
+    _prop("pbot_sign_speed20", "Speed 20 Sign", "#f2f3f5"),
+    _prop("pbot_sign_streetname", "Street Name Sign", "#0f5c33"),
+    _prop("bush_pnw_shrub", "PNW Shrub", "#3f5c30"),
+    _prop("hedge_boxwood_row", "Boxwood Hedge", "#35512b"),
+    _prop("fence_wood_cedar", "Cedar Fence", "#8a6a48"),
+    _prop("power_pole_pge", "PGE Power Pole", "#6b5138"),
+    _prop("v15_utility_hardware_kit", "Crossarms & Transformers", "#8e9499"),
+    _prop("v15_portland_bins_dumpsters", "Bins & Dumpsters", "#2f5d3a", decimate=0.70),
     # Fleet: streamed after the world
     _asset("fleet", "v15_trimet_walkin_bus", "TriMet Bus", "#1f4e8c", tex=1024),
     _asset("fleet", "v15_ppb_interceptor", "PPB Interceptor", "#f2f3f5", decimate=0.80),
@@ -114,8 +141,7 @@ CURATED = [
     _car("tesla_modely", "Tesla Model Y", "#e9ebed", 0.80),
     _car("tesla_cybercab", "Tesla Cybercab", "#b59a63", 0.80),
     # Landmarks and props
-    _asset("landmark", "v15_fred_meyer_hero", "Fred Meyer Hawthorne", "#e2dbcb", tex=1024, quality=80, decimate=0.85, world_pos=True),
-    _asset("landmark", "v15_portland_bins_dumpsters", "Bins & Dumpsters", "#2f5d3a", decimate=0.85),
+    _asset("landmark", "v15_fred_meyer_hero", "Fred Meyer Hawthorne", "#e2dbcb", tex=1024, quality=82, decimate=0.85, world_pos=True),
     _asset("landmark", "v15_portland_utility_meters", "Utility Meters", "#8e9499"),
 ]
 
@@ -147,7 +173,7 @@ def asset_list():
     found = {p.stem for folder in (GODOT / "assets_v4", WEB_ASSETS) for pattern in LANDMARK_GLOBS for p in folder.glob(pattern)}
     for name in sorted(found - known):
         label = re.sub(r"^(hero|landmark)_|_hero$", "", name[4:]).replace("_", " ").title()
-        assets.append(_asset("landmark", name, specs[name][0] if name in specs else label, "#b8b2a6", tex=1024, quality=80,
+        assets.append(_asset("landmark", name, specs[name][0] if name in specs else label, "#b8b2a6", tex=1024, quality=82,
                              decimate=0.85, world_pos=True))
     return assets
 
@@ -161,7 +187,8 @@ def recipe(asset, no_decimate=False):
 
 def published_recipes():
     try:
-        return {e["id"]: e.get("recipe") for e in json.loads(MANIFEST.read_text(encoding="utf-8"))["assets"]}
+        manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
+        return {e["id"]: e.get("recipe") for e in manifest["assets"] + manifest.get("facade_tiles", [])}
     except (OSError, ValueError, KeyError, TypeError):
         return {}
 
@@ -174,13 +201,14 @@ def read_glb(path):
         if magic != b"glTF" or kind != b"JSON" or length != os.path.getsize(path):
             raise ValueError(f"{path} is not a complete GLB")
         g = json.loads(f.read(size))
-    acc, tris, extent, colored = g.get("accessors", []), 0, 0.0, 0
+    acc, tris, extent, colored, second_uv = g.get("accessors", []), 0, 0.0, 0, 0
     for prim in (p for m in g.get("meshes", []) for p in m["primitives"]):
         pos = acc[prim["attributes"]["POSITION"]]
         tris += (acc[prim["indices"]] if "indices" in prim else pos)["count"] // 3
         extent = max([extent] + [hi - lo for lo, hi in zip(pos.get("min", []), pos.get("max", []))])
         colored += "COLOR_0" in prim["attributes"]
-    return {"tris": tris, "extent": extent, "colored": colored, "extensions": set(g.get("extensionsUsed", [])),
+        second_uv += "TEXCOORD_1" in prim["attributes"]
+    return {"tris": tris, "extent": extent, "colored": colored, "second_uv": second_uv, "extensions": set(g.get("extensionsUsed", [])),
             "mesh_nodes": {n.get("name", "") for n in g.get("nodes", []) if "mesh" in n},
             "skins": len(g.get("skins", [])), "animations": len(g.get("animations", [])),
             "joints": {g["nodes"][j].get("name", "") for s in g.get("skins", []) for j in s["joints"]},
@@ -234,6 +262,8 @@ def check_export(asset):
         bad.append("textures are missing")
     if src["colored"] and not dst["colored"]:
         bad.append("vertex colours are missing")
+    if src["second_uv"] and not dst["second_uv"]:
+        bad.append("the second UV set is missing")
     if src["skins"] or asset["preserve_skin"]:
         if not dst["skins"] or dst["skinned_prims"] < src["skinned_prims"]:
             bad.append(f"skinning lost ({dst['skinned_prims']} of {src['skinned_prims']} skinned primitives)")
@@ -246,7 +276,7 @@ def check_export(asset):
     return bad
 
 
-def sync_glbs(assets, force, no_decimate, dry_run):
+def sync_glbs(assets, tiles, force, no_decimate, dry_run):
     """Compresses what is missing or out of date. Returns the number of failures."""
     stale, failures, recorded = [], 0, published_recipes()
     for a in assets:
@@ -277,14 +307,21 @@ def sync_glbs(assets, force, no_decimate, dry_run):
             continue
         a["reason"] = reason
         stale.append(a)
-    print(f"  {len(stale)} of {len(assets)} GLBs to compress")
-    if not stale:
+    stale_tiles = []
+    for t in tiles:
+        if force or not t["dst"].is_file() or t["dst"].stat().st_mtime < FACADES_SRC.stat().st_mtime or recorded.get(t["id"]) != FACADE_RECIPE:
+            stale_tiles.append(t)
+    print(f"  {len(stale)} of {len(assets)} GLBs to compress, {len(stale_tiles)} of {len(tiles)} AI facade tiles to build")
+    if not stale and not stale_tiles:
         return failures
     if dry_run:
         for a in stale:
             print(f"    {a['tier']:<8} {a['id']}: {a['src'].stat().st_size / 1e6:.2f} MB, {a['info']['tris']} tris, "
                   f"{a['info']['extent']:.0f} m, {recipe(a, no_decimate)}, Draco {a['bits'][0]}-bit xyz {a['bits'][1]}-bit uv"
                   f"{', ' + str(len(a['info']['joints'])) + ' bones' if a['info']['skins'] else ''} ({a['reason']})")
+        for t in stale_tiles:
+            print(f"    facade   {t['id']}: {t['walls']} walls, {t['tris']} tris, {len(t['pages'])} pages of {FACADE_PAGE} px "
+                  f"from {len(t['crops'])} atlases, centre {t['cx']}, {t['cz']}, radius {t['radius']} m")
         return failures
     if not os.access(BLENDER, os.X_OK):
         sys.exit(f"Blender is missing at {BLENDER}. Set BLENDER=/path/to/Blender, or pass --skip-glb.")
@@ -296,6 +333,10 @@ def sync_glbs(assets, force, no_decimate, dry_run):
                          "decimate_ratio": 1.0 if no_decimate else a["decimate_ratio"], "strip_airbags": a["strip_airbags"],
                          "position_bits": a["bits"][0], "texcoord_bits": a["bits"][1],
                          "skinned": a["preserve_skin"] or a["info"]["skins"] > 0, "landmark": a["tier"] == "landmark"})
+        for t in stale_tiles:
+            jobs.append({"src": str(FACADES_SRC), "dst": str(t["dst"]), "facade_tile": t["id"], "max_tex_px": FACADE_PAGE,
+                         "webp_quality": FACADE_QUALITY, "decimate_ratio": 1.0, "strip_airbags": False, "position_bits": 16,
+                         "texcoord_bits": 14, "skinned": False, "landmark": False})
         batch = Path(tmp) / "batch.json"
         batch.write_text(json.dumps({"tmp": tmp, "jobs": jobs}))
         code = subprocess.run([BLENDER, "--background", "--factory-startup", "--python-exit-code", "1", "--python",
@@ -312,33 +353,309 @@ def sync_glbs(assets, force, no_decimate, dry_run):
                 a["dst"].unlink()       # so the next run tries again
         else:
             a["recipe"] = recipe(a, no_decimate)
+    for t in stale_tiles:
+        problems = check_facade_tile(t) if str(t["dst"]) in done else ["not exported, see the Blender log above"]
+        if problems:
+            blender_failures += 1
+            print(f"  FAILED {t['id']}: {'; '.join(problems)}")
+            if str(t["dst"]) in done:
+                t["dst"].unlink()
+        else:
+            t["recipe"] = FACADE_RECIPE
     if code and not blender_failures:
         blender_failures = 1
         print(f"  FAILED: Blender exited with code {code}")
     return failures + blender_failures
 
 
-def write_manifest(assets, sha, now, dry_run):
+def facade_entries(tiles):
+    """Manifest rows of every published facade tile. Without the source GLB the rows of the last manifest are kept."""
+    if not tiles:
+        try:
+            rows = json.loads(MANIFEST.read_text(encoding="utf-8")).get("facade_tiles", [])
+        except (OSError, ValueError):
+            rows = []
+        return [r for r in rows if (WEB_ASSETS / r["file"]).is_file()]
+    recorded = published_recipes()
+    return [{"id": t["id"], "file": t["dst"].name, "tier": "facade", "cx": t["cx"], "cz": t["cz"], "radius": t["radius"],
+             "bytes": t["dst"].stat().st_size, "recipe": t.get("recipe", recorded.get(t["id"]))} for t in tiles if t["dst"].is_file()]
+
+
+def write_manifest(assets, tiles, sha, now, dry_run):
     """Lists every published GLB. Returns how many of them are too large to push."""
     recorded = published_recipes()      # a GLB that was not recompressed in this run keeps the recipe it was made with
     entries = [{"id": a["id"], "file": a["dst"].name, "tier": a["tier"], "bytes": a["dst"].stat().st_size, "label": a["label"],
                 "default_color": a["default_color"], "recipe": a.get("recipe", recorded.get(a["id"]))}
                for a in assets if a["dst"].is_file()]
     tiers = {key: [e for e in entries if e["tier"] == tier] for key, tier in TIERS.items()}
-    core, total = (sum(e["bytes"] for e in rows) for rows in (tiers["core"], entries))
+    facades = facade_entries(tiles)
+    core, total = (sum(e["bytes"] for e in rows) for rows in (tiers["core"], entries + facades))
     if dry_run:
-        print("  known: " + ", ".join(f"{sum(a['tier'] == tier for a in assets)} {key}" for key, tier in TIERS.items()))
+        print("  known: " + ", ".join(f"{sum(a['tier'] == tier for a in assets)} {key}" for key, tier in TIERS.items())
+              + f", {len(tiles)} AI facade tiles")
     else:
         write_json(MANIFEST, {"version": VERSION, "git_sha": sha, "updated_at": now, "core_bytes": core, "total_bytes": total,
-                              **tiers, "assets": entries}, indent=1)
+                              **tiers, "facade_tiles": facades, "assets": entries}, indent=1)
     print(f"  {'published now' if dry_run else 'manifest'}: {len(entries)} GLBs ("
-          + ", ".join(f"{len(rows)} {key}" for key, rows in tiers.items()) + f"), core {core / 1e6:.2f} MB, total {total / 1e6:.2f} MB")
+          + ", ".join(f"{len(rows)} {key}" for key, rows in tiers.items()) + f", plus {len(facades)} facade tiles), core {core / 1e6:.2f} MB, total {total / 1e6:.2f} MB")
     if core > CORE_BUDGET_BYTES:
         print(f"  WARNING: core tier is over its {CORE_BUDGET_BYTES / 1e6:.0f} MB cold-load budget")
-    oversized = [e for e in entries if e["bytes"] >= MAX_GLB_BYTES]
+    oversized = [e for e in entries + facades if e["bytes"] >= MAX_GLB_BYTES]
     for e in oversized:
         print(f"  FAILED {e['id']}: {e['bytes'] / 1e6:.1f} MB published, the limit is {MAX_GLB_BYTES / 1e6:.0f} MB per file")
     return len(oversized)
+
+
+# ------------------------------------------------------------------------------------------------ AI facade tiles
+
+FACADES_SRC = GODOT / "assets_v4" / "ai_city_facades_v10.glb"
+FACADE_TILE_M = 400
+FACADE_PAGE = 1024              # texture page of a tile, at the full resolution of the source atlas
+FACADE_PAD = 4                  # repeated border pixels, so mipmaps do not bleed between neighbouring walls
+FACADE_QUALITY = 82
+FACADE_RECIPE = f"r{EXPORT_REV} facade{FACADE_TILE_M} tex{FACADE_PAGE} q{FACADE_QUALITY} pages1"
+FACADE_PREFIX = "ai_facades_"
+
+
+def open_glb(path):
+    """(JSON, memory map, offset of the binary chunk). The map keeps a 284 MB file off the heap."""
+    with open(path, "rb") as f:
+        data = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
+    size = struct.unpack_from("<I", data, 12)[0]
+    return json.loads(data[20:20 + size]), data, 28 + size
+
+
+def _accessor(g, data, start, index):
+    acc = g["accessors"][index]
+    view, width = g["bufferViews"][acc["bufferView"]], {"SCALAR": 1, "VEC2": 2, "VEC3": 3}[acc["type"]]
+    values = array({5126: "f", 5123: "H", 5125: "I"}[acc["componentType"]])
+    if view.get("byteStride", width * values.itemsize) != width * values.itemsize:
+        raise ValueError("interleaved vertex data is not supported")
+    at = start + view.get("byteOffset", 0) + acc.get("byteOffset", 0)
+    values.frombytes(data[at:at + acc["count"] * width * values.itemsize])
+    return list(values) if width == 1 else [tuple(values[i:i + width]) for i in range(0, len(values), width)]
+
+
+def _walls(indices, count):
+    """Splits triangles into connected pieces. In this GLB each piece is one photographed wall."""
+    parent = list(range(count))
+
+    def find(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    tris = [indices[i:i + 3] for i in range(0, len(indices), 3)]
+    for a, b, c in tris:
+        parent[find(b)] = find(a)
+        parent[find(c)] = find(a)
+    pieces = {}
+    for tri in tris:
+        pieces.setdefault(find(tri[0]), []).append(tri)
+    return list(pieces.values())
+
+
+def _merge_rects(rects):
+    """Unites overlapping pixel rects [x0, y0, x1, y1] wherever one larger crop costs no more than the two."""
+    rects = sorted(set(map(tuple, rects)))
+    merged = True
+    while merged:
+        merged = False
+        for i in range(len(rects)):
+            for j in range(i + 1, len(rects)):
+                a, b = rects[i], rects[j]
+                u = (min(a[0], b[0]), min(a[1], b[1]), max(a[2], b[2]), max(a[3], b[3]))
+                area = lambda r: (r[2] - r[0]) * (r[3] - r[1])
+                if area(u) <= area(a) + area(b) and max(u[2] - u[0], u[3] - u[1]) <= FACADE_PAGE - 2 * FACADE_PAD:
+                    rects = [r for k, r in enumerate(rects) if k not in (i, j)] + [u]
+                    merged = True
+                    break
+            if merged:
+                break
+    return rects
+
+
+def _pack(crops):
+    """Shelf packing. crops: [(material, rect)]. Returns ({(material, rect): (page, x, y)}, number of pages)."""
+    placed, pages = {}, []       # page: list of shelves [y, height, used width]
+    for key in sorted(crops, key=lambda c: (-(c[1][3] - c[1][1]), -(c[1][2] - c[1][0]), c)):
+        w, h = key[1][2] - key[1][0] + 2 * FACADE_PAD, key[1][3] - key[1][1] + 2 * FACADE_PAD
+        if max(w, h) > FACADE_PAGE:
+            raise ValueError(f"facade crop of {w} x {h} px does not fit a {FACADE_PAGE} px page")
+        spot = None
+        for n, shelves in enumerate(pages):
+            for shelf in shelves:
+                if h <= shelf[1] and shelf[2] + w <= FACADE_PAGE:
+                    spot = (n, shelf)
+                    break
+            top = shelves[-1][0] + shelves[-1][1]
+            if spot is None and top + h <= FACADE_PAGE:
+                shelves.append([top, h, 0])
+                spot = (n, shelves[-1])
+            if spot:
+                break
+        if spot is None:
+            pages.append([[0, h, 0]])
+            spot = (len(pages) - 1, pages[-1][0])
+        placed[key] = (spot[0], spot[1][2] + FACADE_PAD, spot[1][0] + FACADE_PAD)
+        spot[1][2] += w
+    return placed, len(pages)
+
+
+def plan_facade_tiles(only=None):
+    """Cuts ai_city_facades_v10.glb into FACADE_TILE_M tiles by the XZ centroid of each wall. Geometry only, no pixels.
+
+    Each tile: id, dst, cx, cz, radius, walls, tris, crops {material: [rect]}, placed, pages [(pos, normal, uv, index)].
+    """
+    if not FACADES_SRC.is_file():
+        return []
+    g, data, start = open_glb(FACADES_SRC)
+    if any({"translation", "rotation", "scale", "matrix"} & set(n) for n in g["nodes"] if "mesh" in n):
+        raise ValueError(f"{FACADES_SRC.name} has transformed nodes, its vertices are not in world metres")
+    sizes = {}
+    for m, mat in enumerate(g["materials"]):
+        view = g["bufferViews"][g["images"][g["textures"][mat["pbrMetallicRoughness"]["baseColorTexture"]["index"]]["source"]]["bufferView"]]
+        sizes[m] = struct.unpack(">II", data[start + view.get("byteOffset", 0) + 16:start + view.get("byteOffset", 0) + 24])
+    tiles = {}
+    for prim in (p for m in g["meshes"] for p in m["primitives"]):
+        pos, normal, uv = (_accessor(g, data, start, prim["attributes"][k]) for k in ("POSITION", "NORMAL", "TEXCOORD_0"))
+        m = prim["material"]
+        w, h = sizes[m]
+        for tris in _walls(_accessor(g, data, start, prim["indices"]), len(pos)):
+            used = sorted({i for t in tris for i in t})
+            cx, cz = (sum(pos[i][k] for i in used) / len(used) for k in (0, 2))
+            u, v = [uv[i][0] * w for i in used], [uv[i][1] * h for i in used]
+            # Even coordinates, because the normal maps are kept at half the resolution
+            rect = (max(0, math.floor(min(u) / 2 + 0.01) * 2), max(0, math.floor(min(v) / 2 + 0.01) * 2),
+                    min(w, math.ceil(max(u) / 2 - 0.01) * 2), min(h, math.ceil(max(v) / 2 - 0.01) * 2))
+            tiles.setdefault((math.floor(cx / FACADE_TILE_M), math.floor(cz / FACADE_TILE_M)), []).append((m, rect, [
+                (pos[i], normal[i], (uv[i][0] * w, uv[i][1] * h)) for i in used], [[used.index(i) for i in t] for t in tris]))
+    out = []
+    for (tx, tz), walls in sorted(tiles.items()):
+        name = f"{FACADE_PREFIX}{tx}_{tz}"
+        if only and name != only:
+            continue
+        crops = {m: _merge_rects([r for n, r, _, _ in walls if n == m]) for m in sorted({w[0] for w in walls})}
+        placed, count = _pack([(m, r) for m, rects in crops.items() for r in rects])
+        pages = [([], [], [], []) for _ in range(count)]
+        for m, r, verts, tris in walls:
+            crop = next(c for c in crops[m] if c[0] <= r[0] and c[1] <= r[1] and c[2] >= r[2] and c[3] >= r[3])
+            page, px, py = placed[(m, crop)]
+            p, n, t, idx = pages[page]
+            idx.extend(len(p) + i for tri in tris for i in tri)
+            for at, nor, (u, v) in verts:
+                p.append(at)
+                n.append(nor)
+                t.append(((u - crop[0] + px) / FACADE_PAGE, (v - crop[1] + py) / FACADE_PAGE))
+        xs, zs = ([v[0][k] for w in walls for v in w[2]] for k in (0, 2))
+        out.append({"id": name, "dst": WEB_ASSETS / f"{name}.glb", "cx": num((min(xs) + max(xs)) / 2), "cz": num((min(zs) + max(zs)) / 2),
+                    "radius": num(math.hypot(max(xs) - min(xs), max(zs) - min(zs)) / 2), "walls": len(walls),
+                    "tris": sum(len(w[3]) for w in walls), "crops": crops, "placed": placed, "pages": pages})
+    data.close()
+    return out
+
+
+def check_facade_tile(tile):
+    dst, bad = read_glb(tile["dst"]), []
+    if dst["tris"] != tile["tris"]:
+        bad.append(f"{dst['tris']} of {tile['tris']} triangles")
+    if "KHR_draco_mesh_compression" not in dst["extensions"]:
+        bad.append("no Draco compression")
+    if dst["image_types"] != {"image/webp"}:
+        bad.append("textures are not WebP")
+    if tile["dst"].stat().st_size >= MAX_GLB_BYTES:
+        bad.append("too large")
+    return bad
+
+
+def purge_old_facade_tiles(tiles, dry_run):
+    """Tiles that the current source no longer fills. Only files this script makes itself."""
+    keep = {t["dst"].name for t in tiles}
+    for f in sorted(WEB_ASSETS.glob(f"{FACADE_PREFIX}*.glb")):
+        if f.name not in keep:
+            print(f"  {'would remove' if dry_run else 'removed'} {f.name}, no walls are left in it")
+            if not dry_run:
+                f.unlink()
+
+
+def compose_pages(np, tile, kind, load_rgb):
+    """The texture pages of one tile as uint8 arrays. kind: "albedo", or "normal" at half size. load_rgb(material, kind)."""
+    k = 2 if kind == "normal" else 1
+    blank = (128, 128, 255) if kind == "normal" else (96, 92, 86)
+    pages = [np.full((FACADE_PAGE // k, FACADE_PAGE // k, 3), blank, np.uint8) for _ in tile["pages"]]
+    for m, rects in tile["crops"].items():
+        atlas = load_rgb(m, kind)
+        for rect in rects:
+            page, px, py = tile["placed"][(m, rect)]
+            crop = atlas[rect[1]:rect[3], rect[0]:rect[2]]
+            if k == 2:
+                h, w = crop.shape[:2]
+                crop = (crop.reshape(h // 2, 2, w // 2, 2, 3).astype(np.uint16).sum((1, 3)) + 2 >> 2).astype(np.uint8)
+            pad = FACADE_PAD // k
+            crop = np.pad(crop, ((pad, pad), (pad, pad), (0, 0)), mode="edge")
+            y, x = py // k - pad, px // k - pad
+            pages[page][y:y + crop.shape[0], x:x + crop.shape[1]] = crop
+    return pages
+
+
+def _png(pixels):
+    h, w = pixels.shape[:2]
+    chunk = lambda tag, body: struct.pack(">I", len(body)) + tag + body + struct.pack(">I", zlib.crc32(tag + body))
+    rows = b"".join(b"\0" + pixels[y].tobytes() for y in range(h))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(rows, 1)) + chunk(b"IEND", b""))
+
+
+def write_facade_glb(path, tile, albedo, normal):
+    """Uncompressed GLB of one tile: one mesh in world metres with one material per page. Blender compresses it next."""
+    blob, views, accessors, prims = bytearray(), [], [], []
+
+    def view(raw):
+        blob.extend(b"\0" * (-len(blob) % 4))
+        views.append({"buffer": 0, "byteOffset": len(blob), "byteLength": len(raw)})
+        blob.extend(raw)
+        return len(views) - 1
+
+    def accessor(rows, kind, code, component):
+        flat = array(code, [v for row in rows for v in row] if kind != "SCALAR" else rows)
+        accessors.append({"bufferView": view(flat.tobytes()), "componentType": component, "count": len(rows), "type": kind})
+        if kind == "VEC3":
+            accessors[-1].update(min=[min(r[i] for r in rows) for i in range(3)], max=[max(r[i] for r in rows) for i in range(3)])
+        return len(accessors) - 1
+
+    for n, (p, nor, t, idx) in enumerate(tile["pages"]):
+        prims.append({"attributes": {"POSITION": accessor(p, "VEC3", "f", 5126), "NORMAL": accessor(nor, "VEC3", "f", 5126),
+                                     "TEXCOORD_0": accessor(t, "VEC2", "f", 5126)}, "indices": accessor(idx, "SCALAR", "I", 5125), "material": n})
+    images = [{"bufferView": view(_png(im)), "mimeType": "image/png", "name": f"{tile['id']}_{kind}_{n}"}
+              for kind, pages in (("albedo", albedo), ("normal", normal)) for n, im in enumerate(pages)]
+    count = len(albedo)
+    gltf = {"asset": {"version": "2.0", "generator": "sync_web_and_desktop.py"}, "scene": 0, "scenes": [{"nodes": [0]}],
+            "nodes": [{"name": tile["id"], "mesh": 0}], "meshes": [{"name": tile["id"], "primitives": prims}],
+            "materials": [{"name": f"AIFacade_Page_{n}", "normalTexture": {"index": count + n, "scale": 0.8}, "pbrMetallicRoughness": {
+                "baseColorTexture": {"index": n}, "metallicFactor": 0, "roughnessFactor": 0.78}} for n in range(count)],
+            "samplers": [{"magFilter": 9729, "minFilter": 9987, "wrapS": 33071, "wrapT": 33071}],
+            "textures": [{"sampler": 0, "source": i} for i in range(len(images))], "images": images,
+            "accessors": accessors, "bufferViews": views, "buffers": [{"byteLength": len(blob)}]}
+    text = json.dumps(gltf, separators=(",", ":")).encode()
+    text += b" " * (-len(text) % 4)
+    blob.extend(b"\0" * (-len(blob) % 4))
+    with open(path, "wb") as f:
+        f.write(struct.pack("<4sIII4s", b"glTF", 2, 28 + len(text) + len(blob), len(text), b"JSON") + text)
+        f.write(struct.pack("<I4s", len(blob), b"BIN\0") + blob)
+
+
+def extract_atlas(folder, m, kind):
+    """Writes one source atlas to a PNG file, as it is in the GLB, and returns the path."""
+    g, data, start = open_glb(FACADES_SRC)
+    mat = g["materials"][m]
+    index = (mat["normalTexture"] if kind == "normal" else mat["pbrMetallicRoughness"]["baseColorTexture"])["index"]
+    view = g["bufferViews"][g["images"][g["textures"][index]["source"]]["bufferView"]]
+    path, at = os.path.join(folder, f"atlas_{m}_{kind}.png"), start + view.get("byteOffset", 0)
+    with open(path, "wb") as f:
+        f.write(data[at:at + view["byteLength"]])
+    data.close()
+    return path
 
 
 # ------------------------------------------------------------------------------------------------ world data
@@ -348,7 +665,15 @@ ST9_RECT = (-26.0, -14.5, 4.0, 9.0)             # walls of station9_hero.glb: x0
 FM_RECT = (-163.9, -322.5, -48.2, -162.3)       # bounds of v15_fred_meyer_hero.glb: store, roof deck and north lot
 INNER_RADIUS_M = 440                            # the web client's switch-over radius between real houses and fallback boxes
 INNER_MESH_RADIUS_M = 390                       # build_v4_pbr_world.py puts a house in buildings_inner_v4.glb up to this far out
-LIMITS = {"buildings": (1000, 1100.0), "trees": (900, 950.0), "streetlights": (260, 950.0), "businesses": (180, 950.0)}
+LIMITS = {"buildings": (1000, 1100.0), "trees": (900, 950.0), "streetlights": (600, 1200.0), "businesses": (180, 950.0),
+          "power_poles": (700, 1200.0), "signs_stop": (250, 1200.0), "signs_speed20": (120, 1200.0), "signs_streetname": (200, 1200.0),
+          "bushes": (1200, 1200.0), "hedges_boxwood": (400, 1200.0), "fences_cedar": (500, 1200.0), "curb_bins": (200, 1200.0),
+          "signal_gantries": (46, math.inf), "colliders": (12000, 1190.0)}
+WEB_JSON_BUDGET = 750_000
+PARKED_CAR_MODELS, PARKED_CAR_PAINTS = 5, 16    # CAR_NODES and PAINTS in portland_parking_lots.gd
+COE_CIRCLE, COE_STATUE = (-51.27, -1755.21), (-53.05, -1742.76)     # portland_monuments_v15.gd
+COE_GATES = ((-46.55, -974.0, 180, 0.22), (-63.45, -974.0, 0, 0.2), (-717.0, -1365.85, 90, 0.22), (-717.0, -1350.95, -90, 0.4),
+             (-717.0, -1763.95, 90, 0.165), (-717.0, -1751.05, -90, 0.125))
 
 
 def num(v, digits=1):
@@ -388,6 +713,16 @@ def resample_dem(dem, n=WEB_DEM_N):
     return {**{k: num(dem[k], 2) for k in ("xmin", "xmax", "ymin", "ymax")}, "nx": n, "ny": n, "heights": out}
 
 
+def dem_height(dem, x, z):
+    """Full-resolution ground height, as WorldData._sample_dem reads it."""
+    nx, ny, h = dem["nx"], dem["ny"], dem["heights"]
+    fx = min(max((x - dem["xmin"]) / (dem["xmax"] - dem["xmin"]) * (nx - 1), 0.0), nx - 1.001)
+    fy = min(max((-z - dem["ymin"]) / (dem["ymax"] - dem["ymin"]) * (ny - 1), 0.0), ny - 1.001)
+    i, j = int(fx), int(fy)
+    tx, ty, a = fx - i, fy - j, j * nx + i
+    return (h[a] * (1 - tx) + h[a + 1] * tx) * (1 - ty) + (h[a + nx] * (1 - tx) + h[a + nx + 1] * tx) * ty
+
+
 def building_style(cx, cz, w, d, height):
     """0 brick commercial, 1 cream stucco, 2 craftsman wood, 3 charcoal modern, 4 sage/blue clapboard, 5 warm tan."""
     big = w * d > 320.0 or height > 11.0
@@ -413,6 +748,93 @@ def web_buildings(inst):
             for x, z, w, d, yaw, y0, y1 in closest(kept, "buildings")]
 
 
+def web_colliders(inst):
+    """Footprints beyond the drawn stand-in boxes, so Engine 9 cannot drive through the outer houses.
+
+    Flat [x, z, width, depth, yaw, ...] in decimetres and hundredths of a radian: 12,000 of them have to fit the JSON.
+    """
+    rows = [b for b in inst["building_obbs"] if b[2] * b[3] >= 30.0 and rect_distance(b[0], b[1], FM_RECT) > 0.0]
+    drawn = {(round(b[0]), round(b[1])) for b in web_buildings(inst)}
+    return [round(v * k) for b in closest(rows, "colliders") if (round(b[0]), round(b[1])) not in drawn
+            for v, k in zip(b[:5], (10, 10, 10, 10, 100))]
+
+
+def web_streetscape(inst):
+    """[x, y, z, yaw] rows, with a scale as fifth number where desktop has one (multimesh_world.gd yaw_scale_tf)."""
+    out = {}
+    for key in ("signal_gantries", "power_poles", "signs_stop", "signs_speed20", "signs_streetname"):
+        out[key] = [[num(x), num(y, 2), num(z), num(yaw, 2)] for x, y, z, yaw in (r[:4] for r in closest(inst[key], key, 0, 2))]
+    for key in ("bushes", "hedges_boxwood", "fences_cedar"):
+        out[key] = [[num(x), num(y, 2), num(z), num(yaw, 2), num(k, 2)] for x, y, z, yaw, k in closest(inst[key], key, 0, 2)]
+    return out
+
+
+def web_curb_bins(inst, dem, lanes):
+    """One row [x, y, z, yaw] per house with its carts out, 0.9 m in front of the wall that faces the nearest street.
+
+    The rule is that of portland_bins_and_dumpsters.gd, measured against the real street centrelines. The client stands
+    a trash cart, a recycling cart and a glass crate on each row.
+    """
+    cells, walls = {}, [b[:5] for b in inst["building_obbs"] + inst["walkin_colliders"]]
+    for b in walls:
+        cells.setdefault((int(b[0] // 40), int(b[1] // 40)), []).append(b)
+    segments = [(*a, *b) for t in lanes for a, b in zip(t["pts"], t["pts"][1:])]
+
+    def nearest_street(x, z):
+        best = (math.inf, 0.0, 0.0)
+        for ax, az, bx, bz in segments:
+            dx, dz = bx - ax, bz - az
+            t = min(max(((x - ax) * dx + (z - az) * dz) / (dx * dx + dz * dz or 1.0), 0.0), 1.0)
+            qx, qz = ax + dx * t - x, az + dz * t - z
+            best = min(best, (math.hypot(qx, qz), qx, qz))
+        return best
+
+    def blocked(x, z):
+        for i in range(int(x // 40) - 1, int(x // 40) + 2):
+            for j in range(int(z // 40) - 1, int(z // 40) + 2):
+                for bx, bz, w, d, yaw in cells.get((i, j), ()):
+                    c, s, dx, dz = math.cos(yaw), math.sin(yaw), x - bx, z - bz
+                    if abs(dx * c - dz * s) < w / 2 + 0.45 and abs(dx * s + dz * c) < d / 2 + 0.45:
+                        return True
+        return False
+
+    out, (count, radius) = [], LIMITS["curb_bins"]
+    for bx, bz, w, d, yaw in sorted(walls, key=lambda b: math.hypot(b[0], b[1])):
+        if len(out) == count or math.hypot(bx, bz) > radius:
+            break
+        if not 34.0 <= w * d <= 420.0 or rect_distance(bx, bz, (-47.0, -37.0, 27.0, 22.0)) == 0.0 or rect_distance(bx, bz, FM_RECT) == 0.0:
+            continue
+        dist, qx, qz = nearest_street(bx, bz)
+        if dist > 45.0:
+            continue
+        u, v = (math.cos(yaw), -math.sin(yaw)), (math.sin(yaw), math.cos(yaw))
+        du, dv = u[0] * qx + u[1] * qz, v[0] * qx + v[1] * qz
+        (nx, nz), depth, sign = (u, w / 2, du) if abs(du) >= abs(dv) else (v, d / 2, dv)
+        nx, nz = (nx, nz) if sign >= 0 else (-nx, -nz)
+        for slide in (0.0, 1.6, -1.6, 3.2, -3.2):
+            x, z = bx + nx * (depth + 0.9) - nz * slide, bz + nz * (depth + 0.9) + nx * slide
+            if nearest_street(x, z)[0] > 6.5 and not any(blocked(x - nz * a, z + nx * a) for a in (-0.76, 0.02, 0.76)):
+                out.append([num(x), num(dem_height(dem, x, z), 2), num(z), num(math.atan2(-nx, -nz), 2)])
+                break
+    return out
+
+
+def web_parking():
+    """(cars, light poles) of v15_parking_lots.glb. They live in node extras, which the Blender export drops.
+
+    Car: [x, y, z, yaw, slope x, slope z, model, paint]. The Fred Meyer hero brings its own lot, as in portland_parking_lots.gd.
+    """
+    src = GODOT / "assets_v4" / "v15_parking_lots.glb"
+    if not src.is_file():
+        return [], []
+    g, data, _ = open_glb(src)
+    data.close()
+    info = json.loads(next(n["extras"]["parking_json"] for n in g["nodes"] if "parking_json" in n.get("extras", {})))
+    cars = [[num(x), num(y, 2), num(z), num(yaw, 2), num(nx, 3), num(nz, 3), _hash(x, z) % PARKED_CAR_MODELS,
+             zlib.crc32(f"{z:.1f},{x:.1f}".encode()) % PARKED_CAR_PAINTS] for x, y, z, yaw, nx, nz, hero in info["cars"] if not hero]
+    return cars, [[num(x), num(y, 2), num(z), num(yaw, 2)] for x, y, z, yaw, hero in info["poles"] if not hero]
+
+
 def web_trees(inst):
     rows = [[*t[:4], 1] for t in inst["conifers"]] + [[*t[:4], 0] for t in inst["broadleaves"]]
     rows = [t for t in rows if rect_distance(t[0], t[2], ST9_RECT) >= 20.0 and rect_distance(t[0], t[2], FM_RECT) > 0.0]
@@ -436,7 +858,7 @@ def hero_rects(assets, planned):
     return rects
 
 
-def hero_placements(z0):
+def hero_placements(z0, dem):
     """Mount points, as in main.gd and portland_hero_landmarks.gd.
 
     station9_hero.glb and v15_fred_meyer_hero.glb are modelled in world metres with their real elevation baked in (Station 9's
@@ -451,6 +873,9 @@ def hero_placements(z0):
         "engine9": at(-22.2, z0 + 0.08, -4.55, 90, asset="engine9_exterior_pierce",
                       scale_xyz=[num(2.58 / 3.91, 4), num(3.08 / 4.10, 4), 1]),
         "player": at(-28.4, z0 + 0.14, -7.8, -118, asset="firefighter_player"),
+        # Parts modelled around their own origin. y is the ground at each spot, the client adds the part offsets.
+        "coe_circle": at(COE_CIRCLE[0], dem_height(dem, *COE_CIRCLE), COE_CIRCLE[1], asset="v15_coe_circle_monument", statue=list(COE_STATUE),
+                         gates=[[x, num(dem_height(dem, x, z) + lift, 2), z, yaw] for x, z, yaw, lift in COE_GATES]),
     }
 
 
@@ -461,6 +886,7 @@ def build_web_data(sha, now, assets, planned):
         sys.exit(f"Missing in {DATA}: {', '.join(missing)}. The web world data cannot be built without them.")
     rt, inst, biz = (json.loads((DATA / n).read_text(encoding="utf-8")) for n in names)
     z0 = float(rt["st9_z0"])
+    parked, lot_poles = web_parking()
     shops = [b for b in biz["businesses"] if b.get("name") and "osm" in b.get("source", "")]    # vlm-only names are unconfirmed
     return {
         "version": VERSION, "git_sha": sha, "updated_at": now,
@@ -476,7 +902,11 @@ def build_web_data(sha, now, assets, planned):
         "dispatch_targets": [{"name": t["name"], "category": t["category"], "x": num(t["x"]), "y": num(t["y"]), "z": num(t["z"]),
                               "eta_min": num(t["eta_min"], 2), "dist_km": num(t["dist_km"], 2)} for t in rt["dispatch_targets"]],
         "street_names": [[num(x), num(z), name] for x, z, name in rt["street_names"]],
-        "hero_placements": hero_placements(z0),
+        **web_streetscape(inst),
+        "curb_bins": web_curb_bins(inst, rt["dem"], rt["traffic_lanes"]),
+        "parked_cars": parked, "lot_poles": lot_poles,
+        "colliders": web_colliders(inst),
+        "hero_placements": hero_placements(z0, rt["dem"]),
         "inner_radius_m": INNER_RADIUS_M, "inner_mesh_radius_m": INNER_MESH_RADIUS_M,
         "hero_rects": hero_rects(assets, planned),
     }
@@ -494,8 +924,13 @@ def write_json(path, obj, indent=None):
 def sync_data(sha, now, assets, planned, dry_run):
     data = build_web_data(sha, now, assets, planned)
     counts = ", ".join(f"{len(data[k])} {k}" for k in ("buildings", "trees", "hydrants", "streetlights", "businesses",
-                                                       "traffic_lanes", "dispatch_targets", "street_names", "hero_rects"))
-    print(f"  {counts}, DEM {data['dem']['nx']} x {data['dem']['ny']}")
+                                                       "traffic_lanes", "dispatch_targets", "street_names", "hero_rects",
+                                                       "signal_gantries", "power_poles", "signs_stop", "signs_speed20", "signs_streetname", "bushes",
+                                                       "hedges_boxwood", "fences_cedar", "curb_bins", "parked_cars", "lot_poles"))
+    size = len(json.dumps(data, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode())
+    print(f"  {counts}, {len(data['colliders']) // 5} outer colliders, DEM {data['dem']['nx']} x {data['dem']['ny']}, {size / 1000:.0f} KB")
+    if size > WEB_JSON_BUDGET:
+        print(f"  WARNING: the world data is over its {WEB_JSON_BUDGET / 1000:.0f} KB budget")
     if dry_run:
         print(f"  would write {WEB_JSON.relative_to(ROOT)}")
         return
@@ -647,8 +1082,32 @@ def _export(bpy, path, job, rigged):
     bpy.ops.export_scene.gltf(filepath=path, **{k: v for k, v in wanted.items() if k in known})
 
 
+def _facade_source(bpy, job, folder):
+    """Builds the uncompressed GLB of one facade tile and returns its path."""
+    import numpy as np
+    tile = plan_facade_tiles(job["facade_tile"])[0]
+
+    def load_rgb(m, kind):
+        path = extract_atlas(folder, m, kind)
+        img = bpy.data.images.load(path)
+        img.colorspace_settings.name = "Non-Color"          # the stored bytes, whatever the texture means
+        w, h = img.size
+        pixels = np.empty(w * h * img.channels, np.float32)
+        img.pixels.foreach_get(pixels)
+        rgb = (pixels.reshape(h, w, img.channels)[::-1, :, :3] * 255.0 + 0.5).astype(np.uint8)       # Blender counts rows from below
+        bpy.data.images.remove(img)
+        os.unlink(path)
+        return rgb
+
+    path = os.path.join(folder, f"{tile['id']}.glb")
+    write_facade_glb(path, tile, compose_pages(np, tile, "albedo", load_rgb), compose_pages(np, tile, "normal", load_rgb))
+    return path
+
+
 def _run_job(bpy, job, folder):
     bpy.ops.wm.read_factory_settings(use_empty=True)        # a reused scene breaks glTF materials in Blender 5.3
+    if job.get("facade_tile"):
+        job = {**job, "src": _facade_source(bpy, job, folder)}
     # Bones keep the axes they have in the file, and no helper mesh is added to draw them with
     bpy.ops.import_scene.gltf(filepath=job["src"], **({"bone_heuristic": "BLENDER", "disable_bone_shape": True} if job["skinned"] else {}))
     if job["strip_airbags"]:
@@ -699,6 +1158,7 @@ def main():
     ap.add_argument("--force", action="store_true", help="recompress every GLB")
     ap.add_argument("--skip-desktop", action="store_true", help="leave the macOS app alone")
     ap.add_argument("--skip-glb", action="store_true", help="do not start Blender")
+    ap.add_argument("--skip-ai-facades", action="store_true", help="do not build AI facade tiles, keep the published ones")
     ap.add_argument("--data-only", action="store_true", help="only the world data JSON: no GLBs, manifest or desktop app")
     ap.add_argument("--no-decimate", action="store_true", help="compress GLBs at full mesh detail")
     ap.add_argument("--dry-run", action="store_true", help="print the plan and write nothing")
@@ -718,11 +1178,16 @@ def main():
     assets = asset_list()
     if not args.data_only:
         print("Web GLBs")
+        tiles = plan_facade_tiles()
+        if not tiles:
+            print(f"  notice: {FACADES_SRC.relative_to(ROOT)} does not exist, keeping the published facade tiles")
         if args.skip_glb:
             print("  compression skipped")
         else:
-            failures += sync_glbs(assets, args.force, args.no_decimate, args.dry_run)
-        failures += write_manifest(assets, sha, now, args.dry_run)
+            failures += sync_glbs(assets, [] if args.skip_ai_facades else tiles, args.force, args.no_decimate, args.dry_run)
+            if tiles and not args.skip_ai_facades:
+                purge_old_facade_tiles(tiles, args.dry_run)
+        failures += write_manifest(assets, tiles, sha, now, args.dry_run)
     print("World data")      # after the GLBs: hero_rects may only list heroes that were really published
     sync_data(sha, now, assets, args.dry_run and not (args.skip_glb or args.data_only), args.dry_run)
     print("Legacy Godot web build")

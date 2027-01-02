@@ -560,8 +560,11 @@ func _spawn_trimet_led_signs() -> void:
 
 	trimet_led_sign_count = 0
 	_led_records.clear()
+	var has_fx2_hero := ResourceLoader.exists("res://assets_v4/v16_hero_div_fx2_stations.glb")
 	for i in range(TRIMET_SIGNS.size()):
 		var spec := TRIMET_SIGNS[i]
+		if has_fx2_hero and bool(spec["fx2"]):
+			continue
 		var gx := float(spec["x"])
 		var gz := float(spec["z"])
 		var gy := _sample_sidewalk_y(gx, gz)

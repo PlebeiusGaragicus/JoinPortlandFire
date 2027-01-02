@@ -57,7 +57,73 @@ export const HERO_SHELL_CUTS = {
   v16_hero_goodfoot_babydoll: [-1134.0, -1005.0, -1088.0, -972.0],
   v16_hero_laurelhurst_theater: [-1196.0, -1428.3, -1175.6, -1372.5],
   v16_hero_music_millennium: [-770.8, -1347.5, -740.2, -1322.8],
+  // Wave 3D: Safeway Hawthorne, TaborSpace, All 10 FMA 09 Public Schools & 3 Grocery Anchors
+  v16_hero_safeway_hawthorne: [-1230.0, -154.0, -1128.5, -81.0],
+  v16_hero_taborspace: [1152.0, -725.5, 1204.5, -665.0],
+  v16_hero_sunnyside_school: [-558.5, -503.0, -467.0, -417.0],
+  v16_hero_richmond_school: [161.0, 403.0, 219.5, 498.0],
+  v16_hero_glencoe_school: [856.0, -779.0, 919.0, -670.5],
+  v16_hero_franklin_high: [[1133.5, 872.0, 1278.5, 1009.0], [1064.0, 972.0, 1134.0, 1009.0], [1261.0, 719.0, 1292.0, 797.0]],
+  v16_hero_mt_tabor_middle: [1372.5, -1204.0, 1493.5, -1095.5],
+  v16_hero_laurelhurst_school: [137.5, -2089.0, 258.5, -2024.5],
+  v16_hero_hosford_middle: [-1243.0, 417.0, -1132.0, 541.0],
+  v16_hero_atkinson_school: [1324.5, 596.0, 1463.5, 683.5],
+  v16_hero_creston_school: [569.5, 1603.0, 716.5, 1717.5],
+  v16_hero_davinci_school: [-1440.5, -1586.0, -1345.0, -1522.0],
+  v16_hero_new_seasons_hawthorne: [90.0, -152.5, 157.5, -117.0],
+  v16_hero_whole_foods_burnside: [-1161.5, -1436.5, -1110.5, -1370.0],
+  v16_hero_safeway_powell: [-8.5, 1488.5, 69.5, 1552.5],
+  // Wave 4: Complete SE Division St Corridor + TriMet FX2 BRT Stations
+  v16_hero_div_salt_straw_block: [[-698.85, 616.0, -671.5, 640.2], [-667.5, 616.0, -633.8, 640.5], [-606.4, 609.2, -574.3, 640.4]],
+  v16_hero_div_lauretta_block: [[-690.0, 657.0, -650.3, 681.8], [-632.8, 657.0, -604.4, 677.2], [-600.0, 670.2, -578.9, 684.1], [-559.8, 657.0, -543.0, 683.0]],
+  v16_hero_div_bollywood_block: [[-950.6, 656.7, -888.4, 688.2], [-960.0, 620.5, -935.7, 638.9], [-879.1, 610.3, -846.9, 639.3]],
+  v16_hero_div_crossing_32nd: [[-875.45, 656.5, -810.0, 680.5], [-791.85, 657.4, -775.95, 686.9], [-846.5, 615.9, -816.5, 639.3], [-802.2, 617.5, -786.81, 639.5], [-786.81, 619.3, -748.91, 640.5]],
+  v16_hero_div_cibo_block: [[-454.0, 608.8, -421.6, 640.5], [-431.1, 657.4, -394.4, 681.8]],
+  v16_hero_div_37th_plaza: [[-255.2, 576.5, -231.4, 640.6], [-232.0, 609.3, -205.6, 640.6]],
+  v16_hero_div_reel_m_inn: [[-1438.9, 656.1, -1421.6, 687.1], [-1450.9, 665.4, -1441.3, 680.2], [-1413.9, 609.1, -1401.2, 639.5]],
+  v16_hero_div_new_seasons_7corners: [-1888.8, 654.8, -1847.6, 733.6],
+  v16_hero_div_woodsman_block: [[519.8, 554.4, 551.2, 585.8], [520.3, 606.3, 537.9, 626.0]],
+  v16_hero_div_fx2_stations: [-540.0, 648.0, -540.0, 648.0],
 };
+
+// Draw distance (m) of each instanced streetscape layer: [iPad / iPhone, desktop]
+const STREET_RANGE = {
+  streetlights: [440, 640], power_poles: [440, 640], wires: [320, 460], signal_gantries: [520, 760],
+  signs_stop: [200, 300], signs_speed20: [200, 300], signs_streetname: [180, 280],
+  bushes: [140, 230], hedges_boxwood: [140, 230], fences_cedar: [170, 280], curb_bins: [140, 230],
+  parked_cars: [260, 420], lot_poles: [300, 460], hardware: [150, 240],
+};
+const TREE_CELL_M = 140;
+const TREE_LOD_M = [150, 240];      // from here on a canopy is drawn with a third of its leaves, each larger [touch, desktop]
+const SHADOW_REACH_M = 52;          // from the player to the far corner of the 68 m shadow box, which sits ahead of them
+const STREET_CELL_M = 280;
+const PROP_GRID_M = 16;
+const COLLIDER_GRID_M = 32;
+const COLLIDER_GRID_PAD_M = 4;      // largest radius resolveBuildingCollision() is asked for
+
+// Attachment heights on power_pole_pge.glb, from portland_utility_grid_and_downed_lines.gd
+const POLE_CROSSARM_Y = 10.55;
+const POLE_TRANSFORMER_Y = 8.9;
+const POLE_STUMP_H = 0.55;
+const WIRE_SEGMENTS = 8;
+const WIRE_TIERS = [
+  { y: 10.81, dx: [-0.85, 0, 0.85], sag: 0.42 },  // 12.4 kV primary
+  { y: 9.43, dx: [-0.68, 0.68], sag: 0.54 },      // 120/240 V secondary
+  { y: 7.55, dx: [0], sag: 0.68 },                // telecom
+];
+const WIRES_PER_SPAN = WIRE_TIERS.reduce((n, t) => n + t.dx.length, 0);
+const STATION9_WIRE_CLEAR = [-46.5, -20.0, 17.5, 18.0];
+
+const PARKED_CAR_NODES = ["ParkedCar_Subaru", "ParkedCar_Prius", "ParkedCar_CRV", "ParkedCar_Rivian", "ParkedCar_F150"];
+const PARKED_CAR_FLEET_IDS = ["v15_car_subaru_outback", "v15_car_toyota_prius", "v15_car_honda_crv", "v15_car_rivian_r1s", "v15_car_ford_f150"];
+// Linear RGB, the 16-colour palette of portland_parking_lots.gd
+const PARKED_CAR_PAINTS = [
+  [0.83, 0.85, 0.87], [0.51, 0.54, 0.59], [0.095, 0.18, 0.32], [0.028, 0.135, 0.052], [0.51, 0.014, 0.012], [0.012, 0.033, 0.148],
+  [0.055, 0.064, 0.078], [0.018, 0.02, 0.025], [0.16, 0.009, 0.016], [0.34, 0.21, 0.105], [0.54, 0.085, 0.014], [0.15, 0.23, 0.155],
+  [0.018, 0.108, 0.42], [0.23, 0.24, 0.26], [0.69, 0.71, 0.75], [0.42, 0.285, 0.095],
+];
+
+const TEXTURE_SLOTS = ["map", "normalMap", "roughnessMap", "metalnessMap", "aoMap", "emissiveMap", "alphaMap", "bumpMap"];
 
 const CURATED_BUSINESSES = [
   { name: "Portland Fire Station 9", x: -16.5, z: -4.5, corridor: "SE Cesar E Chavez Blvd", category: "Fire Station" },
@@ -142,6 +208,7 @@ const WEATHER_PRESETS = {
     exposure: 0.94,
     emissiveScale: 0.12,
     wetness: 0.04,
+    bloom: { strength: 0.16, radius: 0.42, threshold: 2.2 },
     rain: false,
   },
   sunset: {
@@ -162,6 +229,7 @@ const WEATHER_PRESETS = {
     exposure: 1.06,
     emissiveScale: 0.72,
     wetness: 0.16,
+    bloom: { strength: 0.34, radius: 0.42, threshold: 0.88 },
     rain: false,
   },
   overcast: {
@@ -182,6 +250,7 @@ const WEATHER_PRESETS = {
     exposure: 1.04,
     emissiveScale: 0.35,
     wetness: 0.42,
+    bloom: { strength: 0.22, radius: 0.42, threshold: 1.5 },
     rain: false,
   },
   night_rain: {
@@ -202,6 +271,7 @@ const WEATHER_PRESETS = {
     exposure: 1.16,
     emissiveScale: 1.65,
     wetness: 1.0,
+    bloom: { strength: 0.34, radius: 0.42, threshold: 0.88 },
     rain: true,
   },
 };
@@ -267,8 +337,10 @@ export class WorldManager {
     this.businesses = this._buildBusinesses();
     this.streetNames = Array.isArray(this.data.street_names) ? this.data.street_names : [];
     this.buildingColliders = []; // { cx, cz, hx, hz, cos, sin, topY }
+    this._colliderGrid = new Map();
     this.hydrantPositions = [];
     this.streetlampPositions = [];
+    this.isTouch = "ontouchstart" in window || navigator.maxTouchPoints > 0;
 
     // Procedural fallback references (seamlessly replaced as real desktop GLBs stream in!)
     this.fallbackTerrainMesh = null;
@@ -288,6 +360,13 @@ export class WorldManager {
     this.realRoofsRoot = null;
     this.innerBuildingsMounted = false;
     this.realRoadMaterials = [];
+    this.realOuterRoot = null;
+    this.realOuterRoofsRoot = null;
+    this.outerBuildingsMounted = false;
+    this.roadMarkingsRoot = null;
+    this.parkingLotsRoot = null;
+    this.coeCircleRoot = null;
+    this.facadeTiles = new Map(); // id -> root of one streamed 400 m Street View facade tile
     this.heroLandmarks = new Map();
     this.heroCutRects = [];
     this.heroEmissiveMaterials = [];
@@ -305,6 +384,18 @@ export class WorldManager {
     this.pedestrianGroup = new THREE.Group();
     this.pedestrianGroup.name = "Portland_Living_Pedestrians";
     this.pedestrians = [];
+
+    // Instanced streetscape: one record per real pole, sign, shrub, fence panel, cart and parked car
+    this.streetscapeGroup = new THREE.Group();
+    this.streetscapeGroup.name = "Portland_Streetscape";
+    this.streetChunks = []; // { mesh, x, z, r, maxDist }
+    this.streetProps = {};
+    this.wireSpans = [];
+    this.signalPhases = [];
+    this.nightUniform = { value: 0 };
+    this.windowGlowUniform = { value: 0 };
+    this.bloomSettings = WEATHER_PRESETS.day.bloom;
+    this._propGrid = new Map();
 
     this.facadeMaterials = [];
     this.asphaltMaterial = null;
@@ -329,6 +420,7 @@ export class WorldManager {
     this.worldGroup.add(this.realConiferGroup);
     this.worldGroup.add(this.realBroadleafGroup);
     this.worldGroup.add(this.pedestrianGroup);
+    this.worldGroup.add(this.streetscapeGroup);
 
     this._initLightingAndSky();
     this._buildProceduralTextures();
@@ -337,6 +429,7 @@ export class WorldManager {
     this._buildBuildings();
     this._buildTrees();
     this._buildStreetlights();
+    this._buildStreetPropRecords();
     this._buildBusinessSignage();
     this._buildRainParticles();
 
@@ -465,7 +558,7 @@ export class WorldManager {
     return { x, y: demAsXYZ, z: v2 };
   }
 
-  // ---- Sky, PMREM Environment IBL, Directional Sun + Tight 70m Tracking Shadows ----
+  // ---- Sky, PMREM Environment IBL, Directional Sun + Tight 68 m Tracking Shadow Box ----
   _initLightingAndSky() {
     this.pmrem = new THREE.PMREMGenerator(this.renderer);
     this.pmrem.compileEquirectangularShader();
@@ -478,20 +571,28 @@ export class WorldManager {
     this.skyForEnv = new Sky();
     this.skyForEnv.scale.setScalar(400);
     this.skyScene.add(this.skyForEnv);
+    // Without a ground the lower half of every reflection would be sky: chrome and wet asphalt need a dark horizon line
+    this.envGround = new THREE.Mesh(
+      new THREE.CircleGeometry(95, 40).rotateX(-Math.PI / 2),
+      new THREE.MeshBasicMaterial({ color: 0x3b4836 })
+    );
+    this.envGround.position.y = -3;
+    this.skyScene.add(this.envGround);
     this.envRenderTarget = null;
 
-    this.shadowHalf = 70;
+    this.shadowHalf = 34;
+    this.shadowMapSize = this.isTouch ? 2048 : 4096;
     this.sunLight = new THREE.DirectionalLight(0xfff4e0, 2.45);
     this.sunLight.castShadow = true;
-    this.sunLight.shadow.mapSize.set(2048, 2048);
+    this.sunLight.shadow.mapSize.set(this.shadowMapSize, this.shadowMapSize);
     this.sunLight.shadow.camera.left = -this.shadowHalf;
     this.sunLight.shadow.camera.right = this.shadowHalf;
     this.sunLight.shadow.camera.top = this.shadowHalf;
     this.sunLight.shadow.camera.bottom = -this.shadowHalf;
     this.sunLight.shadow.camera.near = 10;
     this.sunLight.shadow.camera.far = 360;
-    this.sunLight.shadow.bias = -0.00035;
-    this.sunLight.shadow.normalBias = 0.025;
+    this.sunLight.shadow.bias = -0.00022;
+    this.sunLight.shadow.normalBias = 0.022;
     this.scene.add(this.sunLight);
     this.scene.add(this.sunLight.target);
 
@@ -528,10 +629,12 @@ export class WorldManager {
       this.asphaltMaterial.color.setHex(this.isRain ? 0x525d6b : 0x8a929e);
     }
     for (const r of this.realRoadMaterials) {
-      r.mat.roughness = lerp(r.baseRoughness, 0.16, p.wetness);
-      r.mat.metalness = lerp(r.baseMetalness, 0.28, p.wetness);
+      r.mat.roughness = lerp(r.baseRoughness, r.wetRoughness ?? 0.16, p.wetness);
+      r.mat.metalness = r.wetRoughness ? 0 : lerp(r.baseMetalness, 0.28, p.wetness);
       r.mat.envMapIntensity = lerp(0.85, 1.65, p.wetness);
     }
+
+    for (const m of this._coeGlobeMats || []) m.emissiveIntensity = this.isNight ? 4.5 : this.weatherKey === "sunset" ? 1.8 : 0.1;
 
     // Toggle Portland umbrellas on living pedestrians during rain!
     for (const ped of this.pedestrians) {
@@ -573,6 +676,7 @@ export class WorldManager {
       this.sky.material.uniforms.turbidity.value = 1.8;
       this.sky.material.uniforms.sunPosition.value.set(0.2, -0.18, -0.95);
     }
+    this.envGround.material.color.setHex(p.hemiGround).multiplyScalar(this.isNight ? 0.5 : 1.0);
     this.envRenderTarget = this.pmrem.fromScene(this.skyScene, 0.03);
     this.scene.environment = this.envRenderTarget.texture;
     this.scene.environmentIntensity = this.isNight ? 0.34 : 0.72;
@@ -587,10 +691,13 @@ export class WorldManager {
     this.renderer.toneMappingExposure = p.exposure;
     this.bayLight.intensity = this.isNight ? 34 : 12;
 
+    this.bloomSettings = p.bloom;
+    this.nightUniform.value = this.isNight ? 1.0 : this.weatherKey === "sunset" ? 0.35 : 0.0;
+    this.windowGlowUniform.value = this.isNight ? 1.5 : this.weatherKey === "sunset" ? 0.85 : this.weatherKey === "overcast" ? 0.12 : 0.0;
     this._applyWeatherToMaterialLists(p);
 
     if (this.lampHeadMaterial) {
-      this.lampHeadMaterial.emissiveIntensity = this.isNight ? 3.2 : this.weatherKey === "sunset" ? 1.5 : 0.2;
+      this.lampHeadMaterial.emissiveIntensity = this.isNight ? 5.5 : this.weatherKey === "sunset" ? 2.0 : 0.15;
     }
     if (this.lampHaloGroup) {
       this.lampHaloGroup.visible = this.isNight || this.weatherKey === "sunset";
@@ -600,18 +707,24 @@ export class WorldManager {
     }
   }
 
-  updateShadowFocus(focusPos) {
-    // Snap shadow camera center to shadow texel increments to eliminate edge shimmer
-    const texelWorld = (this.shadowHalf * 2) / 2048;
-    const fx = Math.round(focusPos.x / texelWorld) * texelWorld;
-    const fy = Math.round(focusPos.y / texelWorld) * texelWorld;
-    const fz = Math.round(focusPos.z / texelWorld) * texelWorld;
-    this.sunLight.target.position.set(fx, fy, fz);
-    this.sunLight.position.set(
-      fx + this.sunDir.x * 165,
-      fy + Math.max(this.sunDir.y, 0.25) * 165,
-      fz + this.sunDir.z * 165
-    );
+  updateShadowFocus(focusPos, viewDir = null) {
+    // The box is only 68 m wide, so it sits ahead of the player, where the camera looks. Its centre moves in whole shadow
+    // texels along the light's own axes, otherwise every edge shimmers while driving.
+    const ahead = this.shadowHalf * 0.42;
+    const px = focusPos.x + (viewDir ? viewDir.x * ahead : 0);
+    const pz = focusPos.z + (viewDir ? viewDir.z * ahead : 0);
+    const dir = this._sunOffset || (this._sunOffset = new THREE.Vector3());
+    dir.set(this.sunDir.x, Math.max(this.sunDir.y, 0.25), this.sunDir.z).normalize();
+    const right = this._sunRight || (this._sunRight = new THREE.Vector3());
+    const up = this._sunUp || (this._sunUp = new THREE.Vector3());
+    right.set(0, 1, 0).cross(dir).normalize();
+    up.copy(dir).cross(right);
+    const texel = (this.shadowHalf * 2) / this.shadowMapSize;
+    const target = this.sunLight.target.position.set(px, focusPos.y, pz);
+    const r = target.dot(right);
+    const u = target.dot(up);
+    target.addScaledVector(right, Math.round(r / texel) * texel - r).addScaledVector(up, Math.round(u / texel) * texel - u);
+    this.sunLight.position.copy(target).addScaledVector(dir, 165);
     this.sunLight.target.updateMatrixWorld();
   }
 
@@ -1055,19 +1168,34 @@ export class WorldManager {
       if (Math.abs(cx - (this.chavezX + 0.015 * cz)) < 11) continue;
 
       this.rawBuildingEntries.push({ cx, cz, w, d, h, yaw, baseY, styleId });
+      this._addBuildingCollider(cx, cz, w, d, yaw);
+    }
 
-      this.buildingColliders.push({
-        cx,
-        cz,
-        hx: w * 0.5,
-        hz: d * 0.5,
-        cos: Math.cos(-yaw),
-        sin: Math.sin(-yaw),
-        topY: baseY + h,
-      });
+    // Every further house is solid as well: flat [x, z, w, d, yaw, ...] in decimetres and hundredths of a radian
+    const outer = Array.isArray(this.data.colliders) ? this.data.colliders : [];
+    for (let i = 0; i + 4 < outer.length; i += 5) {
+      const cx = outer[i] * 0.1;
+      const cz = outer[i + 1] * 0.1;
+      if (Math.abs(cx - (this.chavezX + 0.015 * cz)) < 11) continue;
+      if (cx > -30 && cx < 26 && cz > -24 && cz < 24) continue;
+      this._addBuildingCollider(cx, cz, outer[i + 2] * 0.1, outer[i + 3] * 0.1, outer[i + 4] * 0.01);
     }
 
     this._rebuildFallbackBuildings();
+  }
+
+  _addBuildingCollider(cx, cz, w, d, yaw) {
+    const c = { cx, cz, hx: w * 0.5, hz: d * 0.5, cos: Math.cos(-yaw), sin: Math.sin(-yaw) };
+    this.buildingColliders.push(c);
+    const ex = c.hx * Math.abs(c.cos) + c.hz * Math.abs(c.sin) + COLLIDER_GRID_PAD_M;
+    const ez = c.hx * Math.abs(c.sin) + c.hz * Math.abs(c.cos) + COLLIDER_GRID_PAD_M;
+    for (let gx = Math.floor((cx - ex) / COLLIDER_GRID_M); gx <= Math.floor((cx + ex) / COLLIDER_GRID_M); gx++) {
+      for (let gz = Math.floor((cz - ez) / COLLIDER_GRID_M); gz <= Math.floor((cz + ez) / COLLIDER_GRID_M); gz++) {
+        const key = `${gx}_${gz}`;
+        if (!this._colliderGrid.has(key)) this._colliderGrid.set(key, []);
+        this._colliderGrid.get(key).push(c);
+      }
+    }
   }
 
   _rebuildFallbackBuildings() {
@@ -1084,7 +1212,8 @@ export class WorldManager {
     const hideRadius = Number(this.data?.inner_mesh_radius_m) || INNER_BUILDINGS_HIDE_RADIUS;
     for (const entry of this.rawBuildingEntries) {
       // Once real Poly Haven PBR buildings_inner_v4.glb is mounted, hide ALL synthetic boxes inside inner_mesh_radius_m (390m)!
-      if (this.innerBuildingsMounted && Math.hypot(entry.cx, entry.cz) <= hideRadius) {
+      // and the ones beyond it once buildings_outer_chunks_v4.glb stands there.
+      if (Math.hypot(entry.cx, entry.cz) <= hideRadius ? this.innerBuildingsMounted : this.outerBuildingsMounted) {
         continue;
       }
       // Hide synthetic boxes overlapping any mounted hero landmark (Fred Meyer or V16 Phase 3 heroes)
@@ -1361,7 +1490,7 @@ export class WorldManager {
         mat.envMapIntensity = 0.5;
       }
 
-      primitives.push({ geo, mat, isFoliage });
+      primitives.push({ geo, mat, isFoliage, farGeo: isFoliage ? this._sparseFoliage(geo) : null });
     });
 
     if (!primitives.length) return;
@@ -1374,6 +1503,46 @@ export class WorldManager {
     }
   }
 
+  // Keeps every third leaf card (connected piece of mesh), scaled up around its own middle so the crown stays just as dense
+  _sparseFoliage(geo) {
+    const pos = geo.attributes.position;
+    const idx = geo.index ? geo.index.array : Uint32Array.from({ length: pos.count }, (_, i) => i);
+    const parent = Uint32Array.from({ length: pos.count }, (_, i) => i);
+    const find = (i) => {
+      while (parent[i] !== i) i = parent[i] = parent[parent[i]];
+      return i;
+    };
+    const at = new Map(); // vertices split by normals or UVs still belong to one card
+    for (let i = 0; i < pos.count; i++) {
+      const key = `${Math.round(pos.getX(i) * 500)}_${Math.round(pos.getY(i) * 500)}_${Math.round(pos.getZ(i) * 500)}`;
+      if (at.has(key)) parent[find(i)] = find(at.get(key));
+      else at.set(key, i);
+    }
+    for (let i = 0; i < idx.length; i += 3) {
+      parent[find(idx[i + 1])] = find(idx[i]);
+      parent[find(idx[i + 2])] = find(idx[i]);
+    }
+    const cards = new Map();
+    for (let i = 0; i < pos.count; i++) {
+      const root = find(i);
+      let c = cards.get(root);
+      if (!c) cards.set(root, (c = { n: 0, x: 0, y: 0, z: 0, keep: cards.size % 3 === 0 }));
+      c.n++;
+      c.x += pos.getX(i);
+      c.y += pos.getY(i);
+      c.z += pos.getZ(i);
+    }
+    if (cards.size < 60) return null; // one solid crown, nothing to thin out
+    const far = geo.clone();
+    const fp = far.attributes.position;
+    for (let i = 0; i < fp.count; i++) {
+      const c = cards.get(find(i));
+      fp.setXYZ(i, lerp(c.x / c.n, fp.getX(i), 1.62), lerp(c.y / c.n, fp.getY(i), 1.62), lerp(c.z / c.n, fp.getZ(i), 1.62));
+    }
+    far.setIndex(Array.from(idx).filter((_, i) => cards.get(find(idx[i - (i % 3)])).keep));
+    return far;
+  }
+
   _clearGroupInstancedMeshes(group) {
     while (group.children.length > 0) {
       const child = group.children.pop();
@@ -1381,14 +1550,15 @@ export class WorldManager {
     }
   }
 
-  _createTreeBatch(group, tpl, records, batchName) {
+  _createTreeBatch(group, tpl, allRecords, batchName) {
+    const records = allRecords.filter((t) => !t.down);
     if (!tpl || !records.length) return;
     const dummy = new THREE.Object3D();
     const tint = new THREE.Color();
 
-    // Spatial 280m x 280m chunking so Three.js frustum-culls & distance-culls off-screen PNW trees
+    // Spatial chunking so Three.js frustum-culls & distance-culls off-screen PNW trees
     // (cuts per-frame tree rasterization from ~2.8M tris down to ~220K with ZERO quality drop!)
-    const CELL = 280;
+    const CELL = TREE_CELL_M;
     const cells = new Map();
     for (let i = 0; i < records.length; i++) {
       const t = records[i];
@@ -1411,11 +1581,13 @@ export class WorldManager {
         sumZ += cellRecs[i].z;
       }
       const center = { x: sumX / cellRecs.length, z: sumZ / cellRecs.length };
+      center.r = Math.max(...cellRecs.map((t) => Math.hypot(t.x - center.x, t.z - center.z))) + 8;
 
+      for (const t of cellRecs) t.slots = [];
       for (let pIdx = 0; pIdx < tpl.primitives.length; pIdx++) {
         const prim = tpl.primitives[pIdx];
         const inst = new THREE.InstancedMesh(prim.geo, prim.mat, cellRecs.length);
-        inst.castShadow = false;
+        inst.castShadow = true;
         inst.receiveShadow = true;
         inst.frustumCulled = true;
         inst.name = `${batchName}_${cellKey}_P${pIdx}`;
@@ -1430,6 +1602,7 @@ export class WorldManager {
           dummy.scale.set(sXZ, sY, sXZ);
           dummy.updateMatrix();
           inst.setMatrixAt(i, dummy.matrix);
+          t.slots.push({ inst, i });
 
           if (prim.isFoliage) {
             const shade = 0.86 + hashXZ(t.z, t.x) * 0.24;
@@ -1442,6 +1615,16 @@ export class WorldManager {
         inst.computeBoundingBox();
         inst.computeBoundingSphere();
         group.add(inst);
+        if (prim.farGeo) {
+          const far = new THREE.InstancedMesh(prim.farGeo, prim.mat, cellRecs.length);
+          far.instanceMatrix = inst.instanceMatrix; // shared: a felled tree disappears from both
+          far.instanceColor = inst.instanceColor;
+          far.boundingSphere = inst.boundingSphere;
+          far.name = `${inst.name}_Far`;
+          far.userData = { chunkCenter: center, lod: 1 };
+          inst.userData.lod = 0;
+          group.add(far);
+        }
       }
     }
     this.updateTreeChunkVisibility(
@@ -1462,7 +1645,12 @@ export class WorldManager {
         const child = grp.children[i];
         const c = child.userData?.chunkCenter;
         if (!c) continue;
-        child.visible = Math.hypot(c.x - px, c.z - pz) <= maxDist;
+        const d = Math.hypot(c.x - px, c.z - pz);
+        const { lod } = child.userData;
+        const isFar = d - c.r > TREE_LOD_M[this.isTouch ? 0 : 1];
+        child.visible = d <= maxDist && (lod === undefined || (lod === 1) === isFar);
+        // Leaves are the costliest thing in the shadow pass: only the chunks the shadow box can touch go through it
+        child.castShadow = d - c.r < SHADOW_REACH_M;
       }
     }
   }
@@ -1556,6 +1744,7 @@ export class WorldManager {
           m.roughness = Math.max(m.roughness ?? 0.9, 0.88);
           m.metalness = 0.0;
           m.envMapIntensity = 0.45;
+          if (/ortho/.test(nm)) this._detailOrtho(m);
         }
       }
     });
@@ -1567,6 +1756,67 @@ export class WorldManager {
     if (this.fallbackTerrainMesh) {
       this.fallbackTerrainMesh.visible = false;
     }
+  }
+
+  // At 1024 px the aerial photo has 80 cm pixels: up close its green and shaded parts smear into blue water. It keeps deciding
+  // what is lawn and how bright it is, and a tiling lawn texture supplies the blades.
+  _detailOrtho(mat) {
+    if (!this._lawnTex) {
+      const c = document.createElement("canvas");
+      c.width = c.height = 512;
+      const ctx = c.getContext("2d");
+      const rand = seededRand(2024);
+      ctx.fillStyle = "rgb(112, 124, 66)";
+      ctx.fillRect(0, 0, 512, 512);
+      const wrapped = (x, y, draw) => {
+        for (const ox of [0, -512, 512]) for (const oy of [0, -512, 512]) if (x + ox > -40 && x + ox < 552 && y + oy > -40 && y + oy < 552) draw(x + ox, y + oy);
+      };
+      for (let i = 0; i < 150; i++) {
+        const r = 14 + rand() * 24;
+        const dry = rand() < 0.4;
+        const tone = `${dry ? 150 : 84}, ${dry ? 142 : 112}, ${dry ? 88 : 48}`;
+        wrapped(rand() * 512, rand() * 512, (x, y) => {
+          const g = ctx.createRadialGradient(x, y, 0, x, y, r);
+          g.addColorStop(0, `rgba(${tone}, 0.3)`);
+          g.addColorStop(1, `rgba(${tone}, 0)`);
+          ctx.fillStyle = g;
+          ctx.fillRect(x - r, y - r, r * 2, r * 2);
+        });
+      }
+      for (let i = 0; i < 15000; i++) {
+        const v = rand();
+        const a = rand() * 6.283;
+        const l = 4 + rand() * 7;
+        ctx.strokeStyle = `rgba(${Math.floor(70 + v * 100)}, ${Math.floor(88 + v * 92)}, ${Math.floor(34 + v * 52)}, 0.55)`;
+        wrapped(rand() * 512, rand() * 512, (x, y) => {
+          ctx.beginPath();
+          ctx.moveTo(x, y);
+          ctx.lineTo(x + Math.cos(a) * l, y + Math.sin(a) * l);
+          ctx.stroke();
+        });
+      }
+      this._lawnTex = new THREE.CanvasTexture(c);
+      this._lawnTex.colorSpace = THREE.SRGBColorSpace;
+      this._lawnTex.wrapS = this._lawnTex.wrapT = THREE.RepeatWrapping;
+      this._lawnTex.anisotropy = Math.min(this.maxAnisotropy, 8);
+    }
+    mat.onBeforeCompile = (shader) => {
+      shader.uniforms.uLawn = { value: this._lawnTex };
+      shader.vertexShader = shader.vertexShader
+        .replace("#include <common>", "#include <common>\nvarying vec3 vGround;")
+        .replace("#include <begin_vertex>", "#include <begin_vertex>\nvGround = (modelMatrix * vec4(position, 1.0)).xyz;");
+      shader.fragmentShader = shader.fragmentShader
+        .replace("#include <common>", "#include <common>\nvarying vec3 vGround;\nuniform sampler2D uLawn;")
+        .replace("#include <map_fragment>", `#include <map_fragment>
+          float orthoLum = dot(diffuseColor.rgb, vec3(0.3, 0.55, 0.15));
+          // Roofs, drives and pavement are bright and grey. Lawns and the tree shade over them are dark, or greener than red
+          float lawn = max(smoothstep(0.0, 0.035, diffuseColor.g - diffuseColor.r), smoothstep(0.16, 0.07, orthoLum));
+          vec3 blades = texture2D(uLawn, vGround.xz * 0.37).rgb * 0.62 + texture2D(uLawn, vGround.zx * 0.071).rgb * 0.38;
+          float grain = dot(blades, vec3(0.33)) / 0.145;
+          vec3 turf = blades * clamp(0.42 + orthoLum * 3.4, 0.5, 1.25);
+          diffuseColor.rgb = mix(diffuseColor.rgb * mix(1.0, grain, 0.3), turf, lawn * 0.9);`);
+    };
+    mat.customProgramCacheKey = () => "station9-ortho-lawn";
   }
 
   mountRoadsGLB(gltfScene) {
@@ -1631,6 +1881,7 @@ export class WorldManager {
         if (o.geometry?.attributes?.color) m.vertexColors = true;
         m.roughness = Math.max(m.roughness ?? 0.85, 0.80);
         m.envMapIntensity = 0.55;
+        this._contactShadeKerb(m);
       }
     });
 
@@ -1638,74 +1889,400 @@ export class WorldManager {
     this.worldGroup.add(gltfScene);
   }
 
-  mountInnerBuildingsGLB(gltfScene) {
-    if (!gltfScene) return;
-    if (this.realBuildingsRoot) this.worldGroup.remove(this.realBuildingsRoot);
+  // Kerb faces sit in the gutter, where little sky reaches them: darken everything that is not level
+  _contactShadeKerb(mat) {
+    if (mat.userData.kerbShaded) return;
+    mat.userData.kerbShaded = true;
+    mat.onBeforeCompile = (shader) => {
+      shader.vertexShader = shader.vertexShader
+        .replace("#include <common>", "#include <common>\nvarying float vUpness;")
+        .replace("#include <beginnormal_vertex>", "#include <beginnormal_vertex>\nvUpness = abs(normalize(mat3(modelMatrix) * objectNormal).y);");
+      shader.fragmentShader = shader.fragmentShader
+        .replace("#include <common>", "#include <common>\nvarying float vUpness;")
+        .replace("#include <map_fragment>", "#include <map_fragment>\ndiffuseColor.rgb *= mix(0.72, 1.0, smoothstep(0.25, 0.97, vUpness));");
+    };
+    mat.customProgramCacheKey = () => "station9-kerb-ao";
+  }
 
+  // Common to every city-wide layer: stand it at its elevation, set shadows, sharpen textures, turn vertex colours on
+  _prepareLayer(gltfScene, perMaterial, castShadow = false) {
     gltfScene.updateMatrixWorld(true);
     const box = new THREE.Box3().setFromObject(gltfScene);
     gltfScene.position.set(0, box.max.y < 35 ? this.st9Z0 : 0, 0);
-
+    const seen = new Set();
     gltfScene.traverse((o) => {
       if (!o.isMesh) return;
-      o.castShadow = false;
+      o.castShadow = castShadow;
       o.receiveShadow = true;
-      const mats = Array.isArray(o.material) ? o.material : [o.material];
-      for (const m of mats) {
+      for (const m of Array.isArray(o.material) ? o.material : [o.material]) {
         if (!m) continue;
-        this._polishTexturesAnisotropy(m);
         if (o.geometry?.attributes?.color) m.vertexColors = true;
-        const nm = (m.name || "").toLowerCase();
-        if (nm.includes("glass")) {
-          m.side = THREE.DoubleSide;
-          m.roughness = 0.14;
-          m.metalness = 0.20;
-          m.envMapIntensity = 1.35;
-        } else {
-          m.envMapIntensity = 0.72;
-        }
+        if (seen.has(m)) continue;
+        seen.add(m);
+        this._polishTexturesAnisotropy(m);
+        perMaterial?.(m, (m.name || "").toLowerCase());
       }
     });
+    return gltfScene;
+  }
 
+  _shellRoots() {
+    return [this.realBuildingsRoot, this.realRoofsRoot, this.realOuterRoot, this.realOuterRoofsRoot, ...this.facadeTiles.values()];
+  }
+
+  _clipByActiveHeroes(root) {
+    for (const rect of this.heroCutRects) this._clipShellGroupByRect(root, rect);
+  }
+
+  mountInnerBuildingsGLB(gltfScene) {
+    if (!gltfScene) return;
+    if (this.realBuildingsRoot) this.worldGroup.remove(this.realBuildingsRoot);
+    this._prepareLayer(gltfScene, (m, nm) => {
+      if (nm.includes("glass")) {
+        m.side = THREE.DoubleSide;
+        m.roughness = 0.14;
+        m.metalness = 0.2;
+        m.envMapIntensity = 1.35;
+        this._litWindowGlass(m);
+      } else {
+        m.envMapIntensity = 0.72;
+      }
+    }, true);
+    // Panes cast no shadow, only the walls around them
+    gltfScene.traverse((o) => {
+      if (o.isMesh && /glass/i.test(o.material?.name || "")) o.castShadow = false;
+    });
     this.realBuildingsRoot = gltfScene;
     this.innerBuildingsMounted = true;
     this.worldGroup.add(gltfScene);
-
-    // Clip any hero landmarks that already loaded before buildings_inner_v4.glb
-    for (const rect of this.heroCutRects) {
-      this._clipShellGroupByRect(this.realBuildingsRoot, rect);
-    }
-    // Hide all synthetic box buildings inside 440m (keep only distant skyline > 440m!)
+    this._clipByActiveHeroes(gltfScene);
     this._rebuildFallbackBuildings();
   }
 
   mountInnerRoofsGLB(gltfScene) {
     if (!gltfScene) return;
     if (this.realRoofsRoot) this.worldGroup.remove(this.realRoofsRoot);
-
-    gltfScene.updateMatrixWorld(true);
-    const box = new THREE.Box3().setFromObject(gltfScene);
-    gltfScene.position.set(0, box.max.y < 35 ? this.st9Z0 : 0, 0);
-
-    gltfScene.traverse((o) => {
-      if (!o.isMesh) return;
-      o.castShadow = false;
-      o.receiveShadow = true;
-      const mats = Array.isArray(o.material) ? o.material : [o.material];
-      for (const m of mats) {
-        if (!m) continue;
-        this._polishTexturesAnisotropy(m);
-        if (o.geometry?.attributes?.color) m.vertexColors = true;
-        m.envMapIntensity = 0.65;
-      }
-    });
-
+    this._prepareLayer(gltfScene, (m) => { m.envMapIntensity = 0.65; }, true);
     this.realRoofsRoot = gltfScene;
     this.worldGroup.add(gltfScene);
+    this._clipByActiveHeroes(gltfScene);
+  }
 
-    for (const rect of this.heroCutRects) {
-      this._clipShellGroupByRect(this.realRoofsRoot, rect);
+  // Real Portland houses beyond 390 m. Once they stand, the last synthetic boxes go.
+  mountOuterBuildingsGLB(gltfScene) {
+    if (!gltfScene) return;
+    if (this.realOuterRoot) this.worldGroup.remove(this.realOuterRoot);
+    this._prepareLayer(gltfScene, (m) => { m.envMapIntensity = 0.6; });
+    this.realOuterRoot = gltfScene;
+    this.outerBuildingsMounted = true;
+    this.worldGroup.add(gltfScene);
+    this._clipByActiveHeroes(gltfScene);
+    this._rebuildFallbackBuildings();
+  }
+
+  mountOuterRoofsGLB(gltfScene) {
+    if (!gltfScene) return;
+    if (this.realOuterRoofsRoot) this.worldGroup.remove(this.realOuterRoofsRoot);
+    this._prepareLayer(gltfScene, (m) => { m.envMapIntensity = 0.55; });
+    this.realOuterRoofsRoot = gltfScene;
+    this.worldGroup.add(gltfScene);
+    this._clipByActiveHeroes(gltfScene);
+  }
+
+  // About half of the panes are lit at dusk, each block of roughly one room with its own warmth
+  _litWindowGlass(mat) {
+    mat.onBeforeCompile = (shader) => {
+      shader.uniforms.uWindowGlow = this.windowGlowUniform;
+      shader.vertexShader = shader.vertexShader
+        .replace("#include <common>", "#include <common>\nvarying vec3 vPaneWorld;")
+        .replace("#include <begin_vertex>", "#include <begin_vertex>\nvPaneWorld = (modelMatrix * vec4(position, 1.0)).xyz;");
+      shader.fragmentShader = shader.fragmentShader
+        .replace("#include <common>", "#include <common>\nvarying vec3 vPaneWorld;\nuniform float uWindowGlow;")
+        .replace(
+          "#include <emissivemap_fragment>",
+          `#include <emissivemap_fragment>
+          vec3 paneCell = floor(vPaneWorld / vec3(4.5, 3.0, 4.5));
+          float paneHash = fract(sin(dot(paneCell, vec3(12.9898, 78.233, 37.719))) * 43758.5453);
+          float paneLit = step(0.48, paneHash) * uWindowGlow;
+          totalEmissiveRadiance += mix(vec3(1.0, 0.62, 0.28), vec3(1.0, 0.84, 0.6), fract(paneHash * 7.31)) * paneLit;
+          diffuseColor.a = max(diffuseColor.a, min(paneLit, 0.85));`
+        );
+    };
+    mat.customProgramCacheKey = () => "station9-lit-pane";
+  }
+
+  // ---- PBOT thermoplastic: crosswalks, double yellows, bike lanes, arrows and stop bars ----
+  mountRoadMarkingsGLB(gltfScene) {
+    if (!gltfScene) return;
+    if (this.roadMarkingsRoot) this.worldGroup.remove(this.roadMarkingsRoot);
+    this._prepareLayer(gltfScene, (m, nm) => {
+      // The asphalt below has an offset of -1, so paint wins the depth test at any distance
+      m.polygonOffset = true;
+      m.polygonOffsetFactor = -3;
+      m.polygonOffsetUnits = -3;
+      m.metalness = 0;
+      m.envMapIntensity = 0.5;
+      if (nm.includes("stencil")) {
+        m.transparent = false;
+        m.alphaTest = 0.4;
+      }
+      this.realRoadMaterials.push({ mat: m, baseRoughness: clamp(m.roughness ?? 0.62, 0.5, 0.9), baseMetalness: 0, wetRoughness: 0.3 });
+    });
+    gltfScene.traverse((o) => { if (o.isMesh) o.renderOrder = 1; });
+    this.roadMarkingsRoot = gltfScene;
+    this.worldGroup.add(gltfScene);
+    this._applyWeatherToMaterialLists(WEATHER_PRESETS[this.weatherKey] || WEATHER_PRESETS.day);
+  }
+
+  // ---- 334 real parking lots: striped asphalt chunks, 339 parked cars and 384 LED poles ----
+  mountParkingLotsGLB(gltfScene) {
+    if (!gltfScene) return;
+    if (this.parkingLotsRoot) this.worldGroup.remove(this.parkingLotsRoot);
+    const templates = new Map();
+    const lots = new THREE.Group();
+    lots.name = "Portland_Parking_Lots";
+    gltfScene.updateMatrixWorld(true);
+    const chunks = [];
+    gltfScene.traverse((o) => {
+      if (!o.isMesh) return;
+      const name = o.name || "";
+      if (/^(ParkedCar_|LotLightPole)/.test(name)) templates.set(name, o);
+      // The Fred Meyer hero GLB brings its own north lot
+      else if (/^ParkingLots_/.test(name) && !/FredMeyerHero/.test(name)) chunks.push(o);
+    });
+    const seen = new Set();
+    for (const o of chunks) {
+      o.matrixWorld.decompose(o.position, o.quaternion, o.scale);
+      o.castShadow = false;
+      o.receiveShadow = true;
+      const m = o.material;
+      if (!seen.has(m)) {
+        seen.add(m);
+        m.vertexColors = Boolean(o.geometry.attributes.color);
+        m.metalness = 0;
+        m.polygonOffset = true;
+        m.polygonOffsetFactor = -2;
+        m.polygonOffsetUnits = -2;
+        this._polishTexturesAnisotropy(m);
+        this.realRoadMaterials.push({ mat: m, baseRoughness: clamp(m.roughness ?? 0.85, 0.6, 1), baseMetalness: 0, wetRoughness: 0.24 });
+      }
+      lots.add(o);
     }
+    this.parkingLotsRoot = lots;
+    this.worldGroup.add(lots);
+
+    const mat = this._parkingPropMaterial();
+    const partOf = (name) => {
+      const src = templates.get(name);
+      return src ? [{ geo: this._parkingPropGeometry(src), mat }] : null;
+    };
+    PARKED_CAR_NODES.forEach((name, model) => {
+      const parts = partOf(name);
+      if (!parts) return;
+      parts[0].geo.computeBoundingBox();
+      const size = parts[0].geo.boundingBox.getSize(new THREE.Vector3());
+      const shade = { geo: this.contactShadowGeometry(size.x, size.z), mat: this.contactShadowMaterial() };
+      this._spawnStreetInstances([shade], this.streetProps.parked_cars.filter((r) => r.model === model), { name: `${name}_Contact`, range: "parked_cars" });
+      this._spawnStreetInstances(parts, this.streetProps.parked_cars.filter((r) => r.model === model), {
+        name, range: "parked_cars", castShadow: true, color: (r, c) => c.setRGB(...PARKED_CAR_PAINTS[r.paint % PARKED_CAR_PAINTS.length]),
+      });
+    });
+    const pole = partOf("LotLightPole");
+    if (pole) {
+      this._spawnStreetInstances(pole, this.streetProps.lot_poles, {
+        name: "LotLightPole", range: "lot_poles", castShadow: true,
+        color: (r, c) => (hashXZ(r.x, r.z) < 0.3 ? c.setRGB(1, 0.72, 0.42) : c.setRGB(0.9, 0.95, 1)),
+      });
+    }
+    this._applyWeatherToMaterialLists(WEATHER_PRESETS[this.weatherKey] || WEATHER_PRESETS.day);
+  }
+
+  // These meshes keep numbers in their UVs: UV = roughness, metallic. UV2 = body paint mask, LED mask.
+  _parkingPropGeometry(mesh) {
+    const src = mesh.geometry;
+    const count = src.attributes.position.count;
+    const geo = new THREE.BufferGeometry();
+    geo.setIndex(src.index);
+    geo.setAttribute("position", src.attributes.position);
+    geo.setAttribute("normal", src.attributes.normal);
+    const color = new Float32Array(count * 3);
+    const prop = new Float32Array(count * 4);
+    const { color: c, uv, uv1 } = src.attributes;
+    for (let i = 0; i < count; i++) {
+      color[i * 3] = c ? c.getX(i) : 0.5;
+      color[i * 3 + 1] = c ? c.getY(i) : 0.5;
+      color[i * 3 + 2] = c ? c.getZ(i) : 0.5;
+      prop[i * 4] = uv ? uv.getX(i) : 0.5;
+      prop[i * 4 + 1] = uv ? uv.getY(i) : 0;
+      prop[i * 4 + 2] = uv1 ? uv1.getX(i) : 0;
+      prop[i * 4 + 3] = uv1 ? uv1.getY(i) : 0;
+    }
+    geo.setAttribute("color", new THREE.BufferAttribute(color, 3));
+    geo.setAttribute("aProp", new THREE.BufferAttribute(prop, 4));
+    return geo;
+  }
+
+  _parkingPropMaterial() {
+    const mat = new THREE.MeshStandardMaterial({ vertexColors: true, envMapIntensity: 1.25 });
+    mat.name = "ParkingProp_Instanced";
+    mat.onBeforeCompile = (shader) => {
+      shader.uniforms.uNight = this.nightUniform;
+      shader.vertexShader = shader.vertexShader
+        .replace("#include <common>", "#include <common>\nattribute vec4 aProp;\nvarying vec4 vProp;\nvarying vec3 vTint;")
+        .replace(
+          "#include <color_vertex>",
+          `vProp = aProp;
+          vTint = vec3(1.0);
+          #ifdef USE_INSTANCING_COLOR
+            vTint = instanceColor;
+          #endif
+          vColor = mix(color, vTint, step(0.5, aProp.z));`
+        );
+      shader.fragmentShader = shader.fragmentShader
+        .replace("#include <common>", "#include <common>\nvarying vec4 vProp;\nvarying vec3 vTint;\nuniform float uNight;")
+        .replace("#include <roughnessmap_fragment>", "float roughnessFactor = clamp(vProp.x, 0.05, 1.0);")
+        .replace("#include <metalnessmap_fragment>", "float metalnessFactor = clamp(vProp.y, 0.0, 1.0);")
+        .replace("#include <emissivemap_fragment>", "totalEmissiveRadiance += vTint * step(0.5, vProp.w) * uNight * 6.0;");
+    };
+    mat.customProgramCacheKey = () => "station9-parking-prop";
+    return mat;
+  }
+
+  // ---- Coe Circle: gilded Joan of Arc, pedestal, lawn island, heritage lamps and the 1910 Laurelhurst gates ----
+  getCoeCircleDistance(x, z) {
+    const c = this.data.hero_placements?.coe_circle;
+    if (!c) return Infinity;
+    return Math.min(Math.hypot(c.x - x, c.z - z), ...(c.gates || []).map((g) => Math.hypot(g[0] - x, g[2] - z)));
+  }
+
+  mountCoeCircleGLB(gltfScene) {
+    const c = this.data.hero_placements?.coe_circle;
+    if (!gltfScene || !c) return;
+    this.unmountCoeCircle();
+    const parts = new Map();
+    for (const child of gltfScene.children) parts.set(child.name, child);
+    const root = new THREE.Group();
+    root.name = "Coe_Circle_Monument";
+    this._coeGlobeMats = [];
+    this._prepareLayer(gltfScene, (m, nm) => {
+      if (nm.includes("gildedbronze")) {
+        m.metalness = 1;
+        m.roughness = Math.min(m.roughness ?? 0.3, 0.34);
+        m.envMapIntensity = 1.7;
+      } else if (nm.includes("foliage")) {
+        m.alphaTest = 0.4;
+        m.transparent = false;
+        m.side = THREE.DoubleSide;
+      } else if (nm.includes("globe")) {
+        m.emissive.setRGB(1, 0.74, 0.42);
+        this._coeGlobeMats.push(m);
+      }
+    }, true);
+    const place = (name, x, y, z, yaw = 0) => {
+      const part = parts.get(name)?.clone(true);
+      if (!part) return;
+      part.position.set(x, y, z);
+      part.rotation.set(0, yaw, 0);
+      root.add(part);
+    };
+    // Offsets printed by build_v15_coe_circle_statue.py: island datum 1.710, planting bed 1.411, pedestal 3.06
+    const [sx, sz] = c.statue || [c.x, c.z];
+    const foot = c.y - 1.71 + 1.411 - 0.03;
+    place("CoeCircle_Island", c.x, c.y - 1.71, c.z);
+    place("CoeCircle_Pedestal", sx, foot, sz);
+    place("JoanOfArc_Statue", sx, foot + 3.06, sz);
+    for (let i = 0; i < 4; i++) {
+      const a = Math.PI * 0.25 + i * Math.PI * 0.5;
+      place("Heritage_Lamp", sx + Math.cos(a) * 5.6, foot, sz + Math.sin(a) * 5.6, Math.PI * 0.5 - a);
+    }
+    for (const [x, y, z, yaw] of c.gates || []) place("Laurelhurst_Gate_Pier", x, y - 0.45, z, THREE.MathUtils.degToRad(yaw));
+    this.coeCircleRoot = root;
+    this.worldGroup.add(root);
+    this._applyWeatherToMaterialLists(WEATHER_PRESETS[this.weatherKey] || WEATHER_PRESETS.day);
+  }
+
+  unmountCoeCircle() {
+    if (!this.coeCircleRoot) return;
+    this.worldGroup.remove(this.coeCircleRoot);
+    this._disposeTree(this.coeCircleRoot);
+    this.coeCircleRoot = null;
+    this._coeGlobeMats = [];
+  }
+
+  // ---- Street View facades of 1,015 buildings, streamed in 400 m tiles ----
+  mountFacadeTile(id, gltfScene) {
+    if (!gltfScene || this.facadeTiles.has(id)) return;
+    this._prepareLayer(gltfScene, (m) => {
+      if (this.isTouch) this._slimTileMaterial(m);
+      // The photographs lie a few centimetres in front of the modelled walls
+      m.polygonOffset = true;
+      m.polygonOffsetFactor = -1;
+      m.polygonOffsetUnits = -2;
+      m.envMapIntensity = 0.6;
+    });
+    this._clipByActiveHeroes(gltfScene);
+    this.facadeTiles.set(id, gltfScene);
+    this.worldGroup.add(gltfScene);
+  }
+
+  unmountFacadeTile(id) {
+    const root = this.facadeTiles.get(id);
+    if (!root) return false;
+    this.worldGroup.remove(root);
+    this.facadeTiles.delete(id);
+    this._disposeTree(root);
+    return true;
+  }
+
+  // iPad and iPhone: half-size pages without normal maps, an eighth of the video memory. Nothing is uploaded before this.
+  _slimTileMaterial(m) {
+    if (m.normalMap) {
+      m.normalMap.image?.close?.();
+      m.normalMap.dispose();
+      m.normalMap = null;
+    }
+    const img = m.map?.image;
+    if (!img || img.width <= 512) return;
+    const c = document.createElement("canvas");
+    c.width = img.width >> 1;
+    c.height = img.height >> 1;
+    const ctx = c.getContext("2d");
+    ctx.imageSmoothingQuality = "high";
+    ctx.drawImage(img, 0, 0, c.width, c.height);
+    img.close?.();
+    const small = new THREE.CanvasTexture(c);
+    small.colorSpace = THREE.SRGBColorSpace;
+    small.flipY = m.map.flipY;
+    small.anisotropy = m.map.anisotropy;
+    m.map.dispose();
+    m.map = small;
+  }
+
+  // Frees every geometry, texture and material below root. Returns the materials, for lists that still hold them.
+  _disposeTree(root) {
+    const mats = new Set();
+    const freed = new Set();
+    root.traverse((o) => {
+      if (!o.isMesh) return;
+      if (o.geometry && !freed.has(o.geometry)) {
+        freed.add(o.geometry);
+        o.geometry.dispose();
+      }
+      for (const m of Array.isArray(o.material) ? o.material : [o.material]) {
+        if (!m || mats.has(m)) continue;
+        mats.add(m);
+        for (const k of TEXTURE_SLOTS) {
+          const t = m[k];
+          if (t && !freed.has(t)) {
+            freed.add(t);
+            t.dispose();
+            t.image?.close?.(); // the decoded ImageBitmap is as large as the texture itself
+          }
+        }
+        m.dispose();
+      }
+    });
+    return mats;
   }
 
   // Cleanly removes triangles from buildings_inner_v4 / roofs that overlap a mounted V16 hero landmark
@@ -1713,6 +2290,7 @@ export class WorldManager {
     if (!root || !rect) return;
     root.updateMatrixWorld(true);
     const [x0, z0, x1, z1] = rect;
+    if (x1 <= x0 || z1 <= z0) return;
     const meshBox = new THREE.Box3();
     const va = new THREE.Vector3();
     const vb = new THREE.Vector3();
@@ -1888,15 +2466,16 @@ export class WorldManager {
     if (!this._cutHeroIds) this._cutHeroIds = new Set();
     if (!this._cutHeroIds.has(id)) {
       this._cutHeroIds.add(id);
-      let cutRect = HERO_SHELL_CUTS[id];
-      if (!cutRect && !box.isEmpty()) {
-        cutRect = [box.min.x - 1.0, box.min.z - 1.0, box.max.x + 1.0, box.max.z + 1.0];
-      }
-      if (cutRect) {
-        this.heroCutRects.push(cutRect);
+      let rawCut = HERO_SHELL_CUTS[id];
+      const cutRects = rawCut
+        ? (Array.isArray(rawCut[0]) ? rawCut : [rawCut])
+        : (!box.isEmpty() ? [[box.min.x - 1.0, box.min.z - 1.0, box.max.x + 1.0, box.max.z + 1.0]] : []);
+      if (cutRects.length > 0) {
+        for (const cr of cutRects) {
+          this.heroCutRects.push(cr);
+          for (const shell of this._shellRoots()) this._clipShellGroupByRect(shell, cr);
+        }
         this._rebuildFallbackBuildings();
-        if (this.realBuildingsRoot) this._clipShellGroupByRect(this.realBuildingsRoot, cutRect);
-        if (this.realRoofsRoot) this._clipShellGroupByRect(this.realRoofsRoot, cutRect);
       }
     }
 
@@ -1908,30 +2487,7 @@ export class WorldManager {
     if (!root) return false;
     this.worldGroup.remove(root);
     this.heroLandmarks.delete(id);
-    const disposedMats = new Set();
-    const seenGeo = new Set();
-    const seenTex = new Set();
-    const texKeys = ["map", "normalMap", "roughnessMap", "metalnessMap", "aoMap", "emissiveMap", "alphaMap", "bumpMap"];
-    root.traverse((o) => {
-      if (!o.isMesh) return;
-      if (o.geometry && !seenGeo.has(o.geometry)) {
-        seenGeo.add(o.geometry);
-        o.geometry.dispose();
-      }
-      const mats = Array.isArray(o.material) ? o.material : [o.material];
-      for (const m of mats) {
-        if (!m || disposedMats.has(m)) continue;
-        disposedMats.add(m);
-        for (const k of texKeys) {
-          const t = m[k];
-          if (t && typeof t.dispose === "function" && !seenTex.has(t)) {
-            seenTex.add(t);
-            t.dispose();
-          }
-        }
-        m.dispose?.();
-      }
-    });
+    const disposedMats = this._disposeTree(root);
     if (this.heroEmissiveMaterials && disposedMats.size > 0) {
       this.heroEmissiveMaterials = this.heroEmissiveMaterials.filter((e) => !disposedMats.has(e.mat));
     }
@@ -1939,8 +2495,9 @@ export class WorldManager {
   }
 
   static getHeroCenter(id) {
-    const r = HERO_SHELL_CUTS[id];
-    if (!r) return { x: 0, z: 0 };
+    const raw = HERO_SHELL_CUTS[id];
+    if (!raw) return { x: 0, z: 0 };
+    const r = Array.isArray(raw[0]) ? raw[0] : raw;
     return { x: (r[0] + r[2]) * 0.5, z: (r[1] + r[3]) * 0.5 };
   }
 
@@ -2069,6 +2626,7 @@ export class WorldManager {
       const p = this.pedestrians[i];
       const r = p.route;
       const segLen = Math.max(Math.hypot(r.bx - r.ax, r.bz - r.az), 4.0);
+      if (p.down && this._animateStruckPedestrian(p, dt)) continue;
 
       let mode = "walk"; // "walk" | "flee" | "wave"
       let targetYaw = p.yaw;
@@ -2201,6 +2759,35 @@ export class WorldManager {
     }
   }
 
+  // Knocked over by the rig: slides to rest, lies injured, gets back up after 20 s. Returns false once walking again.
+  _animateStruckPedestrian(p, dt) {
+    const d = p.down;
+    d.t += dt;
+    if (d.t > 20) {
+      p.down = null;
+      p.root.rotation.set(0, p.yaw, 0);
+      return false;
+    }
+    const damp = Math.exp(-2.6 * dt);
+    p.pos.x += d.vx * dt;
+    p.pos.z += d.vz * dt;
+    d.vx *= damp;
+    d.vz *= damp;
+    this.resolveBuildingCollision(p.pos, 0.4);
+    d.vy -= 9.8 * dt;
+    d.lift = Math.max(0, d.lift + d.vy * dt);
+    p.pos.y = this.sampleHeight(p.pos.x, p.pos.z) + 0.08;
+    const lie = smoothstep(0, 0.45, d.t) * (1 - smoothstep(18, 20, d.t));
+    p.root.position.set(p.pos.x, p.pos.y + d.lift + lie * 0.14, p.pos.z);
+    p.root.rotation.set(-lie * Math.PI * 0.49, p.yaw, 0, "YXZ");
+    const b = p.bones;
+    if (b.UpperArm_L) b.UpperArm_L.rotation.z = 0.06 + lie * 0.9;
+    if (b.UpperArm_R) b.UpperArm_R.rotation.z = -0.06 - lie * 0.7;
+    if (b.Thigh_L) b.Thigh_L.rotation.x = lie * 0.5;
+    if (b.Shin_L) b.Shin_L.rotation.x = -lie * 0.8;
+    return true;
+  }
+
   // ---- Real GLB Fire Hydrants (1 InstancedMesh Draw Call for 640+ Hydrants!) ----
   installHydrantsFromGLB(hydrantScene) {
     const raw = Array.isArray(this.data.hydrants) ? this.data.hydrants : [];
@@ -2280,17 +2867,17 @@ export class WorldManager {
     this.worldGroup.add(inst);
   }
 
-  // ---- PBOT Cobra-Head Streetlights + Night Halo Glows ----
+  // ---- PBOT LED cobra-head streetlights: stand-in until pbot_streetlight_led.glb arrives, plus the night glow ----
   _buildStreetlights() {
     let raw = Array.isArray(this.data.streetlights) ? this.data.streetlights : [];
     if (raw.length === 0) {
       raw = [];
       for (let z = -340; z <= 280; z += 42) {
-        raw.push([this.chavezX - 9.5, this.sampleHeight(this.chavezX - 9.5, z), z, 0]);
-        raw.push([this.chavezX + 9.5, this.sampleHeight(this.chavezX + 9.5, z), z, Math.PI]);
+        raw.push([this.chavezX - 9.5, this.sampleHeight(this.chavezX - 9.5, z), z, -Math.PI * 0.5]);
+        raw.push([this.chavezX + 9.5, this.sampleHeight(this.chavezX + 9.5, z), z, Math.PI * 0.5]);
       }
       for (let x = -360; x <= 260; x += 48) {
-        raw.push([x, this.sampleHeight(x, -148), -148, Math.PI * 0.5]);
+        raw.push([x, this.sampleHeight(x, -148), -148, 0]);
       }
     }
 
@@ -2299,83 +2886,481 @@ export class WorldManager {
       const x = Number(sl[0] ?? 0);
       const yRaw = Number(sl[1] ?? 0);
       const z = Number(sl[2] ?? 0);
-      const yaw = Number(sl[3] ?? 0);
-      if (Math.abs(x) > 1050 || Math.abs(z) > 1050) continue;
       const y = this.sampleHeight(x, z);
-      lamps.push({ x, y: Math.abs(yRaw - y) < 12 ? yRaw : y, z, yaw });
+      lamps.push({ kind: "streetlights", x, y: Math.abs(yRaw - y) < 12 ? yRaw : y, z, yaw: Number(sl[3] ?? 0), scale: 1, slots: [] });
     }
     this.streetlampPositions = lamps;
+    this.streetProps.streetlights = lamps;
     if (!lamps.length) return;
 
-    const poleParts = [];
-    const shaft = new THREE.CylinderGeometry(0.08, 0.13, 8.2, 6);
-    shaft.translate(0, 4.1, 0);
-    poleParts.push(shaft.toNonIndexed());
-    const arm = new THREE.BoxGeometry(2.1, 0.12, 0.12);
-    arm.translate(1.0, 8.05, 0);
-    poleParts.push(arm.toNonIndexed());
-    const poleGeo = mergeGeometries(poleParts, false);
+    const shaft = new THREE.CylinderGeometry(0.08, 0.13, 8.2, 6).translate(0, 4.1, 0);
+    const arm = new THREE.BoxGeometry(0.1, 0.1, 2.5).translate(0, 8.25, -1.2);
+    const poleGeo = mergeGeometries([shaft.toNonIndexed(), arm.toNonIndexed()], false);
     const poleMat = new THREE.MeshStandardMaterial({ color: 0x3b424c, roughness: 0.5, metalness: 0.72 });
-
-    const poleInst = new THREE.InstancedMesh(poleGeo, poleMat, lamps.length);
-    poleInst.name = "Portland_Streetlight_Poles";
-
-    const headGeo = new THREE.BoxGeometry(0.68, 0.14, 0.34);
-    this.lampHeadMaterial = new THREE.MeshStandardMaterial({
-      color: 0xffefc9,
-      emissive: 0xffbe66,
-      emissiveIntensity: 0.25,
-      roughness: 0.2,
+    const headGeo = new THREE.BoxGeometry(0.24, 0.04, 0.5).translate(0, 8.3, -2.36);
+    this.lampHeadMaterial = new THREE.MeshStandardMaterial({ color: 0xffefc9, emissive: 0xffd29a, emissiveIntensity: 0.15, roughness: 0.2 });
+    this._spawnStreetInstances([{ geo: poleGeo, mat: poleMat }, { geo: headGeo, mat: this.lampHeadMaterial }], lamps, {
+      name: "Streetlight_Standin", range: "streetlights",
     });
-    const headInst = new THREE.InstancedMesh(headGeo, this.lampHeadMaterial, lamps.length);
-    headInst.name = "Portland_Streetlight_Heads";
 
-    const haloCanvas = document.createElement("canvas");
-    haloCanvas.width = 64;
-    haloCanvas.height = 64;
-    const hctx = haloCanvas.getContext("2d");
-    const hg = hctx.createRadialGradient(32, 32, 2, 32, 32, 30);
-    hg.addColorStop(0, "rgba(255, 224, 155, 0.95)");
-    hg.addColorStop(0.35, "rgba(255, 188, 95, 0.42)");
-    hg.addColorStop(1, "rgba(255, 150, 50, 0)");
-    hctx.fillStyle = hg;
-    hctx.fillRect(0, 0, 64, 64);
-    const haloTex = new THREE.CanvasTexture(haloCanvas);
-    haloTex.colorSpace = THREE.SRGBColorSpace;
-    const haloMat = new THREE.SpriteMaterial({
-      map: haloTex,
-      transparent: true,
-      blending: THREE.AdditiveBlending,
-      depthWrite: false,
+    // One Points cloud for all 600 halos: a single draw call instead of a sprite per lamp
+    const c = document.createElement("canvas");
+    c.width = c.height = 64;
+    const ctx = c.getContext("2d");
+    const g = ctx.createRadialGradient(32, 32, 2, 32, 32, 30);
+    g.addColorStop(0, "rgba(255, 224, 155, 0.9)");
+    g.addColorStop(0.35, "rgba(255, 188, 95, 0.34)");
+    g.addColorStop(1, "rgba(255, 150, 50, 0)");
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, 64, 64);
+    const tex = new THREE.CanvasTexture(c);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    const pos = new Float32Array(lamps.length * 3);
+    lamps.forEach((l, i) => {
+      pos[i * 3] = l.x - Math.sin(l.yaw) * 2.36;
+      pos[i * 3 + 1] = l.y + 8.2;
+      pos[i * 3 + 2] = l.z - Math.cos(l.yaw) * 2.36;
+      l.halo = i;
     });
-    this.lampHaloGroup = new THREE.Group();
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute("position", new THREE.BufferAttribute(pos, 3));
+    this.lampHaloGroup = new THREE.Points(geo, new THREE.PointsMaterial({
+      map: tex, size: 3.6, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false,
+    }));
+    this.lampHaloGroup.name = "Portland_Streetlight_Halos";
     this.lampHaloGroup.visible = false;
+    this.worldGroup.add(this.lampHaloGroup);
+  }
 
-    const dummy = new THREE.Object3D();
-    for (let i = 0; i < lamps.length; i++) {
-      const l = lamps[i];
-      dummy.position.set(l.x, l.y, l.z);
-      dummy.rotation.set(0, l.yaw, 0);
-      dummy.scale.setScalar(1);
-      dummy.updateMatrix();
-      poleInst.setMatrixAt(i, dummy.matrix);
+  // ---- Instanced Portland streetscape: one record per real prop, drawn in 280 m chunks ----
+  _buildStreetPropRecords() {
+    const read = (key, fill) => {
+      const rows = Array.isArray(this.data[key]) ? this.data[key] : [];
+      const out = [];
+      for (const r of rows) {
+        const rec = { kind: key, x: +r[0], y: +r[1], z: +r[2], yaw: +(r[3] ?? 0), scale: 1, slots: [] };
+        if (!Number.isFinite(rec.x + rec.y + rec.z + rec.yaw)) continue;
+        fill?.(rec, r);
+        out.push(rec);
+      }
+      this.streetProps[key] = out;
+      return out;
+    };
+    const scaled = (rec, r) => { rec.scale = clamp(+(r[4] ?? 1) || 1, 0.3, 3); };
+    for (const key of ["signal_gantries", "power_poles", "signs_stop", "signs_speed20", "signs_streetname", "lot_poles"]) read(key);
+    for (const key of ["bushes", "hedges_boxwood", "fences_cedar"]) read(key, scaled);
+    read("parked_cars", (rec, r) => {
+      rec.model = clamp(r[6] | 0, 0, PARKED_CAR_NODES.length - 1);
+      rec.paint = clamp(r[7] | 0, 0, PARKED_CAR_PAINTS.length - 1);
+      rec.fleetId = PARKED_CAR_FLEET_IDS[rec.model];
+      rec.up = new THREE.Vector3(-(+r[4] || 0), 1, -(+r[5] || 0)).normalize();
+    });
 
-      const hx = l.x + Math.cos(l.yaw) * 1.95;
-      const hz = l.z - Math.sin(l.yaw) * 1.95;
-      dummy.position.set(hx, l.y + 7.98, hz);
-      dummy.updateMatrix();
-      headInst.setMatrixAt(i, dummy.matrix);
+    // A house puts out three carts side by side: trash, recycling, glass
+    const carts = [];
+    for (const r of Array.isArray(this.data.curb_bins) ? this.data.curb_bins : []) {
+      const yaw = +(r[3] ?? 0);
+      [-0.76, 0.02, 0.76].forEach((along, cart) => {
+        const x = +r[0] + Math.cos(yaw) * along;
+        const z = +r[2] - Math.sin(yaw) * along;
+        carts.push({ kind: "curb_bins", cart, x, y: +r[1], z, yaw: yaw + (hashXZ(x, z) - 0.5) * 0.3, scale: 1, slots: [] });
+      });
+    }
+    this.streetProps.curb_bins = carts;
 
-      if (i % 2 === 0 && Math.hypot(l.x, l.z) < 520) {
-        const sp = new THREE.Sprite(haloMat);
-        sp.position.set(hx, l.y + 7.85, hz);
-        sp.scale.set(5.2, 5.2, 1);
-        this.lampHaloGroup.add(sp);
+    for (const list of Object.values(this.streetProps)) for (const rec of list) this._indexProp(rec);
+    for (const t of this.treeRecords.conifers) { t.kind = "tree"; t.conifer = true; this._indexProp(t); }
+    for (const t of this.treeRecords.broadleaf) { t.kind = "tree"; this._indexProp(t); }
+    this._linkPowerPoles();
+  }
+
+  // Soft dark patch under a vehicle: the contact darkening a 68 m shadow map cannot resolve, and all there is at night
+  contactShadowMaterial() {
+    if (this._contactMat) return this._contactMat;
+    const c = document.createElement("canvas");
+    c.width = c.height = 64;
+    const ctx = c.getContext("2d");
+    const img = ctx.createImageData(64, 64);
+    for (let i = 0; i < 4096; i++) {
+      const u = Math.abs(((i % 64) + 0.5) / 32 - 1);
+      const v = Math.abs((Math.floor(i / 64) + 0.5) / 32 - 1);
+      const a = (1 - smoothstep(0.5, 1, u)) * (1 - smoothstep(0.7, 1, v));
+      img.data[i * 4 + 3] = a * 165;
+    }
+    ctx.putImageData(img, 0, 0);
+    this._contactMat = new THREE.MeshBasicMaterial({
+      map: new THREE.CanvasTexture(c), transparent: true, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -4, polygonOffsetUnits: -4,
+    });
+    return this._contactMat;
+  }
+
+  contactShadowGeometry(width, length) {
+    return new THREE.PlaneGeometry(width * 1.35, length * 1.12).rotateX(-Math.PI / 2).translate(0, 0.035, 0);
+  }
+
+  _indexProp(rec) {
+    const key = `${Math.floor(rec.x / PROP_GRID_M)}_${Math.floor(rec.z / PROP_GRID_M)}`;
+    if (!this._propGrid.has(key)) this._propGrid.set(key, []);
+    this._propGrid.get(key).push(rec);
+  }
+
+  /** Every standing prop whose origin lies within r of (x, z). */
+  propsNear(x, z, r, out = []) {
+    out.length = 0;
+    for (let gx = Math.floor((x - r) / PROP_GRID_M); gx <= Math.floor((x + r) / PROP_GRID_M); gx++) {
+      for (let gz = Math.floor((z - r) / PROP_GRID_M); gz <= Math.floor((z + r) / PROP_GRID_M); gz++) {
+        const cell = this._propGrid.get(`${gx}_${gz}`);
+        if (!cell) continue;
+        for (const rec of cell) {
+          if (!rec.down && (rec.x - x) ** 2 + (rec.z - z) ** 2 < r * r) out.push(rec);
+        }
       }
     }
-    poleInst.instanceMatrix.needsUpdate = true;
-    headInst.instanceMatrix.needsUpdate = true;
-    this.worldGroup.add(poleInst, headInst, this.lampHaloGroup);
+    return out;
+  }
+
+  // World-space primitives of a GLB, or of one named node in that node's own space
+  _streetParts(gltfScene, nodeName = null, polish = null) {
+    gltfScene.updateMatrixWorld(true);
+    const root = nodeName ? gltfScene.getObjectByName(nodeName) : gltfScene;
+    if (!root) return null;
+    const inv = nodeName ? root.matrixWorld.clone().invert() : new THREE.Matrix4();
+    const local = new THREE.Matrix4();
+    const parts = [];
+    root.traverse((o) => {
+      if (!o.isMesh) return;
+      const mat = Array.isArray(o.material) ? o.material[0] : o.material;
+      const geo = o.geometry.clone().applyMatrix4(local.multiplyMatrices(inv, o.matrixWorld));
+      if (geo.attributes.color) mat.vertexColors = true;
+      this._polishTexturesAnisotropy(mat);
+      if (mat.transparent) {
+        // Leaves and sign faces are cut-outs. Sorted blending would neither write depth nor work inside one instanced draw
+        mat.transparent = false;
+        mat.alphaTest = 0.45;
+        mat.side = THREE.DoubleSide;
+      }
+      mat.envMapIntensity = 0.8;
+      parts.push({ geo, mat: polish?.(mat) || mat });
+    });
+    return parts.length ? parts : null;
+  }
+
+  _recordMatrix(rec, out, yawOffset = 0, lift = 0) {
+    const q = this._recQ || (this._recQ = new THREE.Quaternion());
+    const t = this._recT || (this._recT = new THREE.Quaternion());
+    const up = this._recUp || (this._recUp = new THREE.Vector3(0, 1, 0));
+    const pos = this._recP || (this._recP = new THREE.Vector3());
+    const scl = this._recS || (this._recS = new THREE.Vector3());
+    q.setFromAxisAngle(up, rec.yaw + yawOffset);
+    if (rec.up) q.premultiply(t.setFromUnitVectors(up, rec.up));
+    return out.compose(pos.set(rec.x, rec.y + lift, rec.z), q, scl.setScalar(rec.scale ?? 1));
+  }
+
+  _spawnStreetInstances(parts, records, { name, range, castShadow = false, yawOffset = 0, lift = 0, color = null }) {
+    const standing = records.filter((r) => !r.down);
+    const cells = new Map();
+    for (const rec of standing) {
+      const key = `${Math.floor(rec.x / STREET_CELL_M)}_${Math.floor(rec.z / STREET_CELL_M)}`;
+      if (!cells.has(key)) cells.set(key, []);
+      cells.get(key).push(rec);
+    }
+    const m = new THREE.Matrix4();
+    const c = new THREE.Color();
+    for (const [key, recs] of cells) {
+      for (let p = 0; p < parts.length; p++) {
+        const inst = new THREE.InstancedMesh(parts[p].geo, parts[p].mat, recs.length);
+        inst.name = `${name}_${key}_${p}`;
+        inst.castShadow = castShadow;
+        inst.receiveShadow = true;
+        recs.forEach((rec, i) => {
+          inst.setMatrixAt(i, this._recordMatrix(rec, m, yawOffset, lift));
+          if (color) {
+            color(rec, c);
+            inst.setColorAt(i, c);
+          }
+          rec.slots.push({ inst, i });
+        });
+        inst.computeBoundingSphere();
+        this._addStreetChunk(inst, inst.boundingSphere, STREET_RANGE[range], name);
+      }
+    }
+  }
+
+  _addStreetChunk(mesh, sphere, range, name) {
+    const chunk = { mesh, name, x: sphere.center.x, z: sphere.center.z, r: sphere.radius, maxDist: range[this.isTouch ? 0 : 1] };
+    mesh.visible = Math.hypot(chunk.x - (this._streetFocusX ?? 0), chunk.z - (this._streetFocusZ ?? 0)) - chunk.r <= chunk.maxDist;
+    this.streetChunks.push(chunk);
+    this.streetscapeGroup.add(mesh);
+  }
+
+  _removeStreetChunks(name) {
+    this.streetChunks = this.streetChunks.filter((c) => {
+      if (c.name !== name) return true;
+      this.streetscapeGroup.remove(c.mesh);
+      c.mesh.geometry.dispose();
+      c.mesh.dispose();
+      return false;
+    });
+  }
+
+  updateStreetscapeVisibility(px, pz) {
+    this._streetFocusX = px;
+    this._streetFocusZ = pz;
+    for (const c of this.streetChunks) c.mesh.visible = Math.hypot(c.x - px, c.z - pz) - c.r <= c.maxDist;
+    for (const p of this.pedestrians) {
+      const d = Math.hypot(p.pos.x - px, p.pos.z - pz);
+      p.root.visible = d < (this.isTouch ? 170 : 240);
+      const shadow = d < SHADOW_REACH_M;
+      if (p.shadow === shadow) continue;
+      p.shadow = shadow;
+      p.root.traverse((o) => { if (o.isMesh) o.castShadow = shadow; });
+    }
+  }
+
+  mountStreetscapeGLB(id, gltfScene) {
+    if (!gltfScene) return false;
+    const sp = this.streetProps;
+    const simple = (key, opts = {}, polish = null) => {
+      const parts = this._streetParts(gltfScene, null, polish);
+      if (parts) this._spawnStreetInstances(parts, sp[key] || [], { name: id, range: key, castShadow: true, ...opts });
+    };
+    if (id === "pbot_streetlight_led") {
+      this._removeStreetChunks("Streetlight_Standin");
+      for (const rec of sp.streetlights) rec.slots = [];
+      simple("streetlights", {}, (m) => {
+        if (!/lens/i.test(m.name || "")) return m;
+        m.emissive.setHex(0xffdcae);
+        m.emissiveMap = null;
+        m.emissiveIntensity = this.lampHeadMaterial?.emissiveIntensity ?? 0.15;
+        this.lampHeadMaterial = m;
+        return m;
+      });
+    } else if (id === "pbot_traffic_signal_gantry") {
+      this._mountSignalGantries(gltfScene);
+    } else if (id === "pbot_sign_stop") {
+      simple("signs_stop", { yawOffset: Math.PI * 0.5 });
+    } else if (id === "pbot_sign_speed20") {
+      simple("signs_speed20", { yawOffset: Math.PI * 0.5 });
+    } else if (id === "pbot_sign_streetname") {
+      simple("signs_streetname");
+    } else if (id === "bush_pnw_shrub") {
+      simple("bushes", { castShadow: false });
+    } else if (id === "hedge_boxwood_row") {
+      simple("hedges_boxwood");
+    } else if (id === "fence_wood_cedar") {
+      simple("fences_cedar");
+    } else if (id === "power_pole_pge") {
+      simple("power_poles");
+      this._buildWireMeshes();
+    } else if (id === "v15_utility_hardware_kit") {
+      const poles = (sp.power_poles || []).filter((p) => !p.bare);
+      const kit = (node, list, lift) => {
+        const parts = this._streetParts(gltfScene, node);
+        if (parts) this._spawnStreetInstances(parts, list, { name: node, range: "hardware", castShadow: true, lift });
+      };
+      kit("PGE_Crossarm_Insulators", poles, POLE_CROSSARM_Y);
+      kit("PGE_Transformer_Can", poles.filter((_, i) => i % 4 === 0), POLE_TRANSFORMER_Y);
+      kit("Telecom_Splice_Enclosure", poles.filter((_, i) => i % 5 === 2), 7.55);
+    } else if (id === "v15_portland_bins_dumpsters") {
+      ["Bin_Trash_DarkGreen", "Bin_Recycle_LightBlue", "Bin_Glass_Curby"].forEach((node, cart) => {
+        const parts = this._streetParts(gltfScene, node);
+        if (parts) this._spawnStreetInstances(parts, sp.curb_bins.filter((r) => r.cart === cart), { name: node, range: "curb_bins", castShadow: true });
+      });
+    } else {
+      return false;
+    }
+    return true;
+  }
+
+  // ---- Live signals: 12 s green, 3 s amber, 15 s red, with the cross street on the opposite phase ----
+  _mountSignalGantries(gltfScene) {
+    const list = this.streetProps.signal_gantries || [];
+    const offsets = [];
+    list.forEach((g, i) => {
+      // All gantries of one intersection share a clock
+      const mate = list.findIndex((o, j) => j < i && Math.hypot(o.x - g.x, o.z - g.z) < 45);
+      offsets[i] = mate >= 0 ? offsets[mate] : hashXZ(g.x, g.z) > 0.5 ? 7 : 0;
+      g.phase = (Math.abs(Math.sin(g.yaw)) > 0.7 ? 1 : 0) + (offsets[i] ? 2 : 0);
+    });
+    const base = this._streetParts(gltfScene);
+    if (!base) return;
+    for (let phase = 0; phase < 4; phase++) {
+      const recs = list.filter((g) => g.phase === phase);
+      if (!recs.length) continue;
+      const lenses = {};
+      const parts = base.map(({ geo, mat }) => {
+        const lens = /Sig_(Red|Amber|Green)Lens/.exec(mat.name || "")?.[1];
+        if (!lens) return { geo, mat };
+        const m = mat.clone();
+        m.emissive.setHex({ Red: 0xff1a12, Amber: 0xffa200, Green: 0x14ff86 }[lens]);
+        m.emissiveMap = null;
+        m.color.copy(m.emissive).multiplyScalar(0.22);
+        m.emissiveIntensity = 0;
+        lenses[lens] = m;
+        return { geo, mat: m };
+      });
+      this._spawnStreetInstances(parts, recs, { name: `SignalGantry_${phase}`, range: "signal_gantries", castShadow: true });
+      this.signalPhases.push({ shift: (phase & 1 ? 15 : 0) + (phase & 2 ? 7 : 0), lenses, lit: "" });
+    }
+  }
+
+  _updateSignals(time) {
+    for (const s of this.signalPhases) {
+      const t = (time + s.shift) % 30;
+      const lit = t < 12 ? "Green" : t < 15 ? "Amber" : "Red";
+      if (lit === s.lit) continue;
+      s.lit = lit;
+      for (const [name, m] of Object.entries(s.lenses)) m.emissiveIntensity = name === lit ? 4.2 : 0.02;
+    }
+  }
+
+  // ---- Overhead lines: each pole is strung to the next one ahead of it on the same side of the street ----
+  _linkPowerPoles() {
+    const poles = this.streetProps.power_poles || [];
+    const [cx0, cz0, cx1, cz1] = STATION9_WIRE_CLEAR;
+    const inClear = (x, z) => x > cx0 && x < cx1 && z > cz0 && z < cz1;
+    for (const p of poles) {
+      p.spans = [];
+      p.bare = inClear(p.x, p.z);
+    }
+    const linked = new Set();
+    poles.forEach((a, i) => {
+      if (a.bare) return;
+      const ax = -Math.sin(a.yaw);
+      const az = -Math.cos(a.yaw);
+      for (const dir of [1, -1]) {
+        let best = -1;
+        let bestD = 75;
+        poles.forEach((b, j) => {
+          if (j === i || b.bare) return;
+          const dx = b.x - a.x;
+          const dz = b.z - a.z;
+          const along = (dx * ax + dz * az) * dir;
+          if (along < 12 || along >= bestD || Math.abs(dx * az - dz * ax) > 4.5) return;
+          if (Math.abs(Math.cos(b.yaw - a.yaw)) < 0.906) return; // more than 25 degrees apart
+          best = j;
+          bestD = along;
+        });
+        if (best < 0) continue;
+        const key = i < best ? `${i}_${best}` : `${best}_${i}`;
+        if (linked.has(key)) continue;
+        linked.add(key);
+        const b = poles[best];
+        let crosses = false;
+        for (let k = 1; k < 8; k++) crosses = crosses || inClear(a.x + ((b.x - a.x) * k) / 8, a.z + ((b.z - a.z) * k) / 8);
+        if (crosses) continue;
+        const span = { a, b, attr: null, start: 0 };
+        this.wireSpans.push(span);
+        a.spans.push(span);
+        b.spans.push(span);
+      }
+    });
+  }
+
+  _wireEnd(pole, tier, dx, out) {
+    return out.set(pole.x + Math.cos(pole.yaw) * dx, pole.y + tier.y, pole.z - Math.sin(pole.yaw) * dx);
+  }
+
+  _buildWireMeshes() {
+    const live = this.wireSpans.filter((s) => !s.a.down && !s.b.down);
+    if (!live.length) return;
+    const mat = new THREE.LineBasicMaterial({ color: 0x15181c });
+    const cells = new Map();
+    for (const s of live) {
+      const key = `${Math.floor((s.a.x + s.b.x) / 2 / STREET_CELL_M)}_${Math.floor((s.a.z + s.b.z) / 2 / STREET_CELL_M)}`;
+      if (!cells.has(key)) cells.set(key, []);
+      cells.get(key).push(s);
+    }
+    const p0 = new THREE.Vector3();
+    const p1 = new THREE.Vector3();
+    const vertsPerSpan = WIRES_PER_SPAN * WIRE_SEGMENTS * 2;
+    for (const spans of cells.values()) {
+      const arr = new Float32Array(spans.length * vertsPerSpan * 3);
+      const attr = new THREE.BufferAttribute(arr, 3);
+      let o = 0;
+      spans.forEach((s, n) => {
+        s.attr = attr;
+        s.start = n * vertsPerSpan;
+        s.count = vertsPerSpan;
+        const flip = Math.cos(s.a.yaw - s.b.yaw) < 0 ? -1 : 1; // poles facing opposite ways: do not cross the phases
+        const slack = clamp(Math.hypot(s.a.x - s.b.x, s.a.z - s.b.z) / 45, 0.4, 1.5);
+        for (const tier of WIRE_TIERS) {
+          for (const dx of tier.dx) {
+            this._wireEnd(s.a, tier, dx, p0);
+            this._wireEnd(s.b, tier, dx * flip, p1);
+            for (let k = 0; k < WIRE_SEGMENTS; k++) {
+              for (const t of [k / WIRE_SEGMENTS, (k + 1) / WIRE_SEGMENTS]) {
+                arr[o++] = lerp(p0.x, p1.x, t);
+                arr[o++] = lerp(p0.y, p1.y, t) - tier.sag * slack * 4 * t * (1 - t);
+                arr[o++] = lerp(p0.z, p1.z, t);
+              }
+            }
+          }
+        }
+      });
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute("position", attr);
+      geo.computeBoundingSphere();
+      const lines = new THREE.LineSegments(geo, mat);
+      lines.name = "PGE_Overhead_Lines";
+      this._addStreetChunk(lines, geo.boundingSphere, STREET_RANGE.wires, "wires");
+    }
+  }
+
+  /** Takes the lines off a pole that fell. Returns where each dropped span is still fastened at its far end. */
+  dropWireSpans(pole) {
+    const ends = [];
+    for (const s of pole.spans || []) {
+      if (s.cut) continue;
+      s.cut = true;
+      const far = s.a === pole ? s.b : s.a;
+      if (s.attr) {
+        const { attr, start, count } = s;
+        for (let i = start + 1; i < start + count; i++) attr.setXYZ(i, attr.getX(start), attr.getY(start), attr.getZ(start));
+        attr.addUpdateRange(start * 3, count * 3);
+        attr.needsUpdate = true;
+      }
+      ends.push({ x: far.x, y: far.y + 9.4, z: far.z });
+    }
+    return ends;
+  }
+
+  /**
+   * Takes one prop out of its instanced batches. Returns the very same model as a free group whose origin is the prop's foot,
+   * or null while its GLB has not arrived.
+   */
+  detachProp(rec) {
+    rec.down = true;
+    if (rec.halo !== undefined && this.lampHaloGroup) {
+      this.lampHaloGroup.geometry.attributes.position.setY(rec.halo, -500);
+      this.lampHaloGroup.geometry.attributes.position.needsUpdate = true;
+    }
+    if (!rec.slots?.length) return null;
+    const group = new THREE.Group();
+    group.position.set(rec.x, rec.y, rec.z);
+    const m = new THREE.Matrix4();
+    const gone = new THREE.Matrix4().makeScale(0, 0, 0).setPosition(rec.x, rec.y, rec.z);
+    const c = new THREE.Color();
+    for (const { inst, i } of rec.slots) {
+      inst.getMatrixAt(i, m);
+      m.elements[12] -= rec.x;
+      m.elements[13] -= rec.y;
+      m.elements[14] -= rec.z;
+      // An instanced mesh of one keeps the paint or leaf tint, and every custom shader, exactly as they were
+      const one = new THREE.InstancedMesh(inst.geometry, inst.material, 1);
+      one.setMatrixAt(0, m);
+      if (inst.instanceColor) {
+        inst.getColorAt(i, c);
+        one.setColorAt(0, c);
+      }
+      one.castShadow = true;
+      one.receiveShadow = true;
+      group.add(one);
+      inst.setMatrixAt(i, gone);
+      inst.instanceMatrix.needsUpdate = true;
+    }
+    rec.slots = [];
+    return group;
   }
 
   // ---- Crisp World-Space Landmark & Portland Business Signage ----
@@ -2463,8 +3448,9 @@ export class WorldManager {
       this.bay1DoorPivot.position.y = this.bay1BaseY + this.bay1OpenT * 4.05;
     }
 
-    // Update tight 70m shadow frustum around active player/rig
-    this.updateShadowFocus(focusPos);
+    // Keep the tight 68 m shadow box around the active player/rig
+    this.updateShadowFocus(focusPos, simContext?.viewDir);
+    this._updateSignals(simContext?.time ?? performance.now() * 0.001);
 
     // Animate 18 living bone-rigged Portland pedestrians
     if (this.pedestrians.length > 0) {
@@ -2486,13 +3472,13 @@ export class WorldManager {
   }
 
   // ---- OBB Building Collision Helper for Engine 9 & On-Foot Player ----
-  resolveBuildingCollision(pos, radius) {
+  /** Pushes pos out of every footprint within radius (4 m at most). `normal` receives the direction of the push. */
+  resolveBuildingCollision(pos, radius, normal = null) {
     let hit = false;
-    for (let i = 0; i < this.buildingColliders.length; i++) {
-      const b = this.buildingColliders[i];
-      if (Math.abs(pos.x - b.cx) > b.hx + radius + 8) continue;
-      if (Math.abs(pos.z - b.cz) > b.hz + radius + 8) continue;
-
+    const near = this._colliderGrid.get(`${Math.floor(pos.x / COLLIDER_GRID_M)}_${Math.floor(pos.z / COLLIDER_GRID_M)}`);
+    if (!near) return false;
+    for (let i = 0; i < near.length; i++) {
+      const b = near[i];
       const dx = pos.x - b.cx;
       const dz = pos.z - b.cz;
       const lx = dx * b.cos - dz * b.sin;
@@ -2523,6 +3509,10 @@ export class WorldManager {
         const wz = -pushX * b.sin + pushZ * b.cos;
         pos.x += wx;
         pos.z += wz;
+        if (normal) {
+          const l = Math.hypot(wx, wz) || 1;
+          normal.set(wx / l, 0, wz / l);
+        }
       }
     }
     return hit;

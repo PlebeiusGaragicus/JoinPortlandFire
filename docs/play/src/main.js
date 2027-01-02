@@ -1,5 +1,9 @@
 import * as THREE from "three";
 import * as SkeletonUtils from "three/addons/utils/SkeletonUtils.js";
+import { EffectComposer } from "three/addons/postprocessing/EffectComposer.js";
+import { RenderPass } from "three/addons/postprocessing/RenderPass.js";
+import { UnrealBloomPass } from "three/addons/postprocessing/UnrealBloomPass.js";
+import { OutputPass } from "three/addons/postprocessing/OutputPass.js";
 import { WorldManager } from "./world.js";
 import { AssetLoader, VehicleSystem, FLEET_SPECS } from "./vehicles.js";
 import { FireAndHoseSystem } from "./fire_and_hose.js";
@@ -21,6 +25,11 @@ const DEFAULT_WORLD = [
   { id: "pbot_sidewalks_v4", file: "pbot_sidewalks_v4.glb" },
   { id: "buildings_inner_v4", file: "buildings_inner_v4.glb" },
   { id: "buildings_inner_roofs_v4", file: "buildings_inner_roofs_v4.glb" },
+  { id: "buildings_outer_chunks_v4", file: "buildings_outer_chunks_v4.glb" },
+  { id: "buildings_outer_roofs_v4", file: "buildings_outer_roofs_v4.glb" },
+  { id: "pbot_road_markings_v6", file: "pbot_road_markings_v6.glb" },
+  { id: "v15_parking_lots", file: "v15_parking_lots.glb" },
+  { id: "v15_coe_circle_monument", file: "v15_coe_circle_monument.glb" },
   { id: "v15_skeleton_citizen", file: "v15_skeleton_citizen.glb" },
   { id: "engine9_cockpit_aaa", file: "engine9_cockpit_aaa.glb" },
   { id: "v10_tree_douglas_fir", file: "v10_tree_douglas_fir.glb" },
@@ -28,6 +37,19 @@ const DEFAULT_WORLD = [
   { id: "v10_tree_flowering_cherry", file: "v10_tree_flowering_cherry.glb" },
   { id: "v10_tree_oregon_oak", file: "v10_tree_oregon_oak.glb" },
 ];
+
+// One GLB each, instanced from the coordinate lists of sim_runtime_web.json
+const DEFAULT_STREETSCAPE = [
+  "pbot_streetlight_led", "pbot_traffic_signal_gantry", "pbot_sign_stop", "pbot_sign_speed20", "pbot_sign_streetname",
+  "bush_pnw_shrub", "hedge_boxwood_row", "fence_wood_cedar", "power_pole_pge", "v15_utility_hardware_kit", "v15_portland_bins_dumpsters",
+].map((id) => ({ id, file: `${id}.glb` }));
+
+// Coe Circle stands 1.75 km north of the station: it loads when somebody gets near it, not at boot
+const COE_CIRCLE_ID = "v15_coe_circle_monument";
+const COE_MOUNT_M = [560, 900]; // [touch, desktop]
+
+const FACADE_MOUNT_M = 420;
+const FACADE_UNMOUNT_M = 640;
 
 // All Desktop Hero Landmarks (Fred Meyer + Phase 3 V16 Hero Buildings!)
 const DEFAULT_LANDMARKS = [
@@ -52,6 +74,31 @@ const DEFAULT_LANDMARKS = [
   { id: "v16_hero_goodfoot_babydoll", file: "v16_hero_goodfoot_babydoll.glb" },
   { id: "v16_hero_laurelhurst_theater", file: "v16_hero_laurelhurst_theater.glb" },
   { id: "v16_hero_music_millennium", file: "v16_hero_music_millennium.glb" },
+  { id: "v16_hero_safeway_hawthorne", file: "v16_hero_safeway_hawthorne.glb" },
+  { id: "v16_hero_taborspace", file: "v16_hero_taborspace.glb" },
+  { id: "v16_hero_sunnyside_school", file: "v16_hero_sunnyside_school.glb" },
+  { id: "v16_hero_richmond_school", file: "v16_hero_richmond_school.glb" },
+  { id: "v16_hero_glencoe_school", file: "v16_hero_glencoe_school.glb" },
+  { id: "v16_hero_franklin_high", file: "v16_hero_franklin_high.glb" },
+  { id: "v16_hero_mt_tabor_middle", file: "v16_hero_mt_tabor_middle.glb" },
+  { id: "v16_hero_laurelhurst_school", file: "v16_hero_laurelhurst_school.glb" },
+  { id: "v16_hero_hosford_middle", file: "v16_hero_hosford_middle.glb" },
+  { id: "v16_hero_atkinson_school", file: "v16_hero_atkinson_school.glb" },
+  { id: "v16_hero_creston_school", file: "v16_hero_creston_school.glb" },
+  { id: "v16_hero_davinci_school", file: "v16_hero_davinci_school.glb" },
+  { id: "v16_hero_new_seasons_hawthorne", file: "v16_hero_new_seasons_hawthorne.glb" },
+  { id: "v16_hero_whole_foods_burnside", file: "v16_hero_whole_foods_burnside.glb" },
+  { id: "v16_hero_safeway_powell", file: "v16_hero_safeway_powell.glb" },
+  { id: "v16_hero_div_salt_straw_block", file: "v16_hero_div_salt_straw_block.glb" },
+  { id: "v16_hero_div_lauretta_block", file: "v16_hero_div_lauretta_block.glb" },
+  { id: "v16_hero_div_bollywood_block", file: "v16_hero_div_bollywood_block.glb" },
+  { id: "v16_hero_div_crossing_32nd", file: "v16_hero_div_crossing_32nd.glb" },
+  { id: "v16_hero_div_cibo_block", file: "v16_hero_div_cibo_block.glb" },
+  { id: "v16_hero_div_37th_plaza", file: "v16_hero_div_37th_plaza.glb" },
+  { id: "v16_hero_div_reel_m_inn", file: "v16_hero_div_reel_m_inn.glb" },
+  { id: "v16_hero_div_new_seasons_7corners", file: "v16_hero_div_new_seasons_7corners.glb" },
+  { id: "v16_hero_div_woodsman_block", file: "v16_hero_div_woodsman_block.glb" },
+  { id: "v16_hero_div_fx2_stations", file: "v16_hero_div_fx2_stations.glb" },
 ];
 
 const DEFAULT_FLEET = Object.keys(FLEET_SPECS).map((id) => ({
@@ -63,8 +110,12 @@ const DEFAULT_FLEET = Object.keys(FLEET_SPECS).map((id) => ({
 const WORLD_PRIORITY = [
   "terrain_roads_v4",
   "roads_v7_seamless",
+  "pbot_road_markings_v6",
   "buildings_inner_v4",
   "buildings_inner_roofs_v4",
+  "buildings_outer_chunks_v4",
+  "buildings_outer_roofs_v4",
+  "v15_parking_lots",
   "v15_skeleton_citizen",
   "pbot_sidewalks_v4",
   "engine9_cockpit_aaa",
@@ -98,6 +149,15 @@ async function fetchJsonSafe(url) {
   }
 }
 
+// The query changes with the file's size and recipe, so neither the HTTP cache nor the service worker can hand out an older build
+// of the same name. An unchanged model never gets this far: it comes from IndexedDB.
+function assetUrl(item) {
+  let h = 5381;
+  const key = AssetVault.versionKey(item);
+  for (let i = 0; i < key.length; i++) h = ((h * 33) ^ key.charCodeAt(i)) >>> 0;
+  return `./assets/${item.file}?v=${h.toString(36)}`;
+}
+
 function isWorldHeroLandmark(id) {
   return id === "v15_fred_meyer_hero" || /^v16_(hero|landmark)_/i.test(id);
 }
@@ -118,6 +178,7 @@ class Station9Simulator {
       onHorn: (down) => this.setAirHorn(down),
       onQuickJump: (slot) => this.quickJump(slot),
       onWeather: (key) => this.setWeather(key),
+      onRelief: () => this.dispatchReliefEngine(),
     });
 
     this.keys = new Set();
@@ -165,11 +226,15 @@ class Station9Simulator {
     this.landmarkStreamTimer = 0;
     this.isTouchDevice = "ontouchstart" in window || navigator.maxTouchPoints > 0;
     this.maxMountedLandmarks = this.isTouchDevice ? 6 : 12;
+    this.facadeCatalog = [];
+    this.facadeLoading = null; // id of the one tile being decoded
+    this.maxFacadeTiles = this.isTouchDevice ? 4 : 8;
+    this.coeItem = null;
+    this.coeLoading = false;
     this.vault = new AssetVault();
 
     // Full M1+ iPad & Desktop Retina DPR (up to 2.0, minimum 1.5 — NEVER crush to blurry 0.75!)
-    this.maxDpr = Math.min(window.devicePixelRatio || 1, 2.0);
-    this.minDpr = Math.min(this.maxDpr, 1.5);
+    this.maxDpr = this._pickMaxDpr();
     this.currentDpr = this.maxDpr;
     this.lowFpsStreak = 0;
     this.fpsFrames = 0;
@@ -180,11 +245,62 @@ class Station9Simulator {
 
     this._tmpCamTarget = new THREE.Vector3();
     this._tmpAimDir = new THREE.Vector3();
+    this._viewDir = new THREE.Vector3(0, 0, -1);
     this._tmpNozzle = new THREE.Vector3();
     this._tmpCabPos = new THREE.Vector3();
     this._tmpCabQuat = new THREE.Quaternion();
     this._tmpLookQuat = new THREE.Quaternion();
     this._tmpEuler = new THREE.Euler(0, 0, 0, "YXZ");
+  }
+
+  // Full Retina, except that an iPad renders at most 4.2 megapixels: its multisampled half-float target would pass 250 MB
+  _pickMaxDpr() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2.0);
+    if (!this.isTouchDevice) return dpr;
+    const fit = Math.sqrt(4.2e6 / Math.max(1, window.innerWidth * window.innerHeight));
+    return Math.min(dpr, Math.max(1.5, fit));
+  }
+
+  // ---- HDR pipeline: scene -> multisampled half-float buffer -> bloom -> ACES + sRGB ----
+  _buildComposer() {
+    const ext = this.renderer.extensions;
+    if (!ext.has("EXT_color_buffer_float") && !ext.has("EXT_color_buffer_half_float")) return; // plain rendering still works
+    const size = this.renderer.getDrawingBufferSize(new THREE.Vector2());
+    const target = new THREE.WebGLRenderTarget(size.x, size.y, { type: THREE.HalfFloatType, samples: this.isTouchDevice ? 2 : 4 });
+    this.composer = new EffectComposer(this.renderer, target);
+    this.composer.addPass(new RenderPass(this.scene, this.camera));
+    this.bloomPass = new UnrealBloomPass(size.clone(), 0.34, 0.42, 0.88);
+    // The sun's disc is thousands of times brighter than a lamp. Unclamped it would veil half the picture
+    const high = this.bloomPass.materialHighPassFilter;
+    high.fragmentShader = high.fragmentShader.replace("texture2D( tDiffuse, vUv );", "min( texture2D( tDiffuse, vUv ), vec4( 6.0 ) );");
+    this.composer.addPass(this.bloomPass);
+    this.composer.addPass(new OutputPass());
+    this._resizeRenderer();
+  }
+
+  _resizeRenderer() {
+    const w = window.innerWidth;
+    const h = window.innerHeight;
+    this.renderer.setPixelRatio(this.currentDpr);
+    this.renderer.setSize(w, h);
+    if (!this.composer) return;
+    this.composer.setPixelRatio(this.currentDpr);
+    this.composer.setSize(w, h);
+    // Bloom is a blur: from about 1440p up, half the resolution looks the same and costs a quarter
+    if (this.isTouchDevice || w * h * this.currentDpr ** 2 > 3.2e6) this.bloomPass.setSize(w * this.currentDpr * 0.5, h * this.currentDpr * 0.5);
+  }
+
+  _renderFrame() {
+    this.renderer.info.reset();
+    if (!this.composer) {
+      this.renderer.render(this.scene, this.camera);
+      return;
+    }
+    const b = this.world.bloomSettings;
+    this.bloomPass.strength = b.strength;
+    this.bloomPass.radius = b.radius;
+    this.bloomPass.threshold = b.threshold;
+    this.composer.render();
   }
 
   async boot() {
@@ -196,7 +312,7 @@ class Station9Simulator {
       // High-craft WebGL2 PBR Renderer (full Retina clarity on M1+ iPad & Desktop!)
       this.renderer = new THREE.WebGLRenderer({
         canvas: this.canvas,
-        antialias: true,
+        antialias: false, // the composer's own target is multisampled; the canvas only receives the finished image
         powerPreference: "high-performance",
       });
       this.renderer.setPixelRatio(this.currentDpr);
@@ -206,9 +322,11 @@ class Station9Simulator {
       this.renderer.toneMappingExposure = 1.04;
       this.renderer.shadowMap.enabled = true;
       this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+      this.renderer.info.autoReset = false; // one frame is several passes: count them together
 
       this.scene = new THREE.Scene();
       this.camera = new THREE.PerspectiveCamera(62, window.innerWidth / window.innerHeight, 0.12, 1250);
+      this._buildComposer();
 
       this.hud.setBootProgress(14, "Opening persistent device asset vault...");
       await this.vault.init();
@@ -216,7 +334,7 @@ class Station9Simulator {
       this.hud.setBootProgress(18, "Checking asset manifest & device cache...");
       const manifest = (await fetchJsonSafe("./assets/manifest.json")) || {};
       this.manifest = manifest;
-      const rtVer = manifest.generated_utc || manifest.version || "v16";
+      const rtVer = manifest.updated_at || manifest.git_sha || manifest.version || "v16";
       const rtRes = await this.vault.getOrFetchJson("__sim_runtime_web__", "./data/sim_runtime_web.json", rtVer);
       this.runtimeData = rtRes.data || (await fetchJsonSafe("./data/sim_runtime_web.json")) || {};
 
@@ -231,6 +349,8 @@ class Station9Simulator {
         (msg) => this.hud.showRadioMessage(msg)
       );
 
+      this.vehicles.onIncident = (incident) => this.hud.logIncident(incident);
+
       this._initPlayerRig();
       this._bindInputs();
       this.assetLoader = new AssetLoader(this.vault);
@@ -243,6 +363,18 @@ class Station9Simulator {
           ? this.manifest.assets.filter((a) => a.tier === "world")
           : [];
       if (!worldItems.length) worldItems = [...DEFAULT_WORLD];
+      this.coeItem = worldItems.find((it) => it.id === COE_CIRCLE_ID) || null;
+      worldItems = worldItems.filter((it) => it.id !== COE_CIRCLE_ID);
+      // A manifest without this tier was published before these models existed
+      const streetItems = Array.isArray(this.manifest.streetscape) ? this.manifest.streetscape : this.manifest.assets ? [] : DEFAULT_STREETSCAPE;
+      this.facadeCatalog = Array.isArray(this.manifest.facade_tiles) ? this.manifest.facade_tiles : [];
+      const start = this.world.heroPlacements.station9;
+      const nearFacades = this.facadeCatalog
+        .map((t) => ({ t, d: Math.hypot(t.cx - start.x, t.cz - start.z) }))
+        .filter((x) => x.d < FACADE_MOUNT_M)
+        .sort((a, b) => a.d - b.d)
+        .slice(0, this.isTouchDevice ? 2 : 4)
+        .map((x) => x.t);
       worldItems.sort((a, b) => {
         const ia = WORLD_PRIORITY.indexOf(a.id);
         const ib = WORLD_PRIORITY.indexOf(b.id);
@@ -263,7 +395,7 @@ class Station9Simulator {
       const fleetItems = Array.isArray(this.manifest.fleet) && this.manifest.fleet.length
         ? this.manifest.fleet
         : DEFAULT_FLEET;
-      this.worldTotalCount = worldItems.length;
+      this.worldTotalCount = worldItems.length + streetItems.length;
       this.vehicles.fleetTotalCount = fleetItems.length;
 
       // Nearest 5 hero landmarks around Station 9 & Hawthorne (preload before first playable frame!)
@@ -272,7 +404,7 @@ class Station9Simulator {
         .slice(0, this.isTouchDevice ? 4 : 6);
 
       // STEP 1: Persist all Core + World + Nearby Landmarks + Fleet into IndexedDB ONCE (instant on repeat runs!)
-      const bootItems = [...coreItems, ...worldItems, ...nearLandmarks, ...fleetItems];
+      const bootItems = [...coreItems, ...worldItems, ...streetItems, ...nearLandmarks, ...nearFacades, ...fleetItems];
       const missingCount = bootItems.filter((it) => !this.vault.hasCached(it.id, AssetVault.versionKey(it))).length;
       if (missingCount > 0) {
         let dlDone = 0;
@@ -282,7 +414,7 @@ class Station9Simulator {
           while (dlQueue.length > 0) {
             const it = dlQueue.shift();
             if (!it) break;
-            const r = await this.vault.ensureCached(it.id, `./assets/${it.file}`, AssetVault.versionKey(it));
+            const r = await this.vault.ensureCached(it.id, assetUrl(it), AssetVault.versionKey(it));
             dlDone++;
             dlBytes += r.bytes || 0;
             const pct = 24 + (dlDone / missingCount) * 44;
@@ -302,7 +434,9 @@ class Station9Simulator {
       const mountList = [
         ...coreItems.map((it) => ({ kind: "core", it })),
         ...worldItems.map((it) => ({ kind: "world", it })),
+        ...streetItems.map((it) => ({ kind: "street", it })),
         ...nearLandmarks.map((it) => ({ kind: "landmark", it })),
+        ...nearFacades.map((it) => ({ kind: "facade", it })),
       ];
       let mountedDone = 0;
       const mountConcurrency = this.isTouchDevice ? 2 : 4;
@@ -312,7 +446,7 @@ class Station9Simulator {
           const entry = mQueue.shift();
           if (!entry) break;
           const { kind, it } = entry;
-          const glb = await this.assetLoader.loadGLB(`./assets/${it.file}`, {
+          const glb = await this.assetLoader.loadGLB(assetUrl(it), {
             id: it.id,
             ver: AssetVault.versionKey(it),
             keepInMemory: false,
@@ -322,6 +456,11 @@ class Station9Simulator {
             else if (kind === "world") {
               this._mountWorldAsset(it.id, glb);
               this.worldLoadedCount++;
+            } else if (kind === "street") {
+              this.world.mountStreetscapeGLB(it.id, glb);
+              this.worldLoadedCount++;
+            } else if (kind === "facade") {
+              this.world.mountFacadeTile(it.id, glb);
             } else if (kind === "landmark") {
               this.world.mountHeroLandmarkGLB(it.id, glb);
               this.landmarksLoadedCount = this.world.heroLandmarks.size;
@@ -383,6 +522,14 @@ class Station9Simulator {
       this.world.mountInnerBuildingsGLB(glb);
     } else if (id === "buildings_inner_roofs_v4") {
       this.world.mountInnerRoofsGLB(glb);
+    } else if (id === "buildings_outer_chunks_v4") {
+      this.world.mountOuterBuildingsGLB(glb);
+    } else if (id === "buildings_outer_roofs_v4") {
+      this.world.mountOuterRoofsGLB(glb);
+    } else if (id === "pbot_road_markings_v6") {
+      this.world.mountRoadMarkingsGLB(glb);
+    } else if (id === "v15_parking_lots") {
+      this.world.mountParkingLotsGLB(glb);
     } else if (id === "v10_tree_douglas_fir") {
       this.world.installTreeSpeciesGLB("douglas_fir", glb);
     } else if (id === "v10_tree_bigleaf_maple") {
@@ -406,7 +553,7 @@ class Station9Simulator {
       while (fQueue.length > 0) {
         const it = fQueue.shift();
         if (!it) break;
-        const glb = await this.assetLoader.loadGLB(`./assets/${it.file}`, {
+        const glb = await this.assetLoader.loadGLB(assetUrl(it), {
           id: it.id,
           ver: AssetVault.versionKey(it),
           keepInMemory: false,
@@ -417,18 +564,64 @@ class Station9Simulator {
     };
     await Promise.all(Array.from({ length: this.isTouchDevice ? 1 : 2 }, () => fWorker()));
 
-    // 2. Quietly save remaining faraway hero landmarks to IndexedDB DISK ONLY (0 MB GPU RAM until driven near!)
-    for (const lm of landmarkItems) {
-      if (!this.vault.hasCached(lm.id, lm.ver)) {
-        await this.vault.ensureCached(lm.id, `./assets/${lm.file}`, lm.ver).catch(() => {});
-        await new Promise((r) => setTimeout(r, 120));
-      }
+    // 2. Quietly save the faraway hero landmarks, facade tiles and Coe Circle to IndexedDB (DISK ONLY, 0 MB GPU RAM until driven near!)
+    const far = [...landmarkItems, ...this.facadeCatalog, ...(this.coeItem ? [this.coeItem] : [])];
+    for (const it of far) {
+      const ver = AssetVault.versionKey(it);
+      if (this.vault.hasCached(it.id, ver)) continue;
+      await this.vault.ensureCached(it.id, assetUrl(it), ver).catch(() => {});
+      await new Promise((r) => setTimeout(r, 120));
     }
+  }
+
+  // Street View facades: one 400 m tile is decoded at a time, and everything beyond 640 m is freed from the GPU
+  _updateFacadeTiles(focusPos) {
+    const mounted = this.world.facadeTiles;
+    const dist = (t) => Math.hypot(t.cx - focusPos.x, t.cz - focusPos.z);
+    for (const t of this.facadeCatalog) {
+      if (mounted.has(t.id) && dist(t) > FACADE_UNMOUNT_M) this.world.unmountFacadeTile(t.id);
+    }
+    if (this.facadeLoading) return;
+    const next = this.facadeCatalog.filter((t) => !mounted.has(t.id) && !t.failed && dist(t) < FACADE_MOUNT_M).sort((a, b) => dist(a) - dist(b))[0];
+    if (!next) return;
+    if (mounted.size >= this.maxFacadeTiles) {
+      const farthest = this.facadeCatalog.filter((t) => mounted.has(t.id)).sort((a, b) => dist(b) - dist(a))[0];
+      if (!farthest || dist(farthest) < dist(next) + 60) return; // 60 m: no swapping back and forth on a tile edge
+      this.world.unmountFacadeTile(farthest.id);
+    }
+    this.facadeLoading = next.id;
+    this.assetLoader.loadGLB(assetUrl(next), { id: next.id, ver: AssetVault.versionKey(next), keepInMemory: false }).then((glb) => {
+      this.facadeLoading = null;
+      if (glb) this.world.mountFacadeTile(next.id, glb);
+      else next.failed = true;
+    });
+  }
+
+  _updateCoeCircle(focusPos) {
+    if (!this.coeItem || this.coeLoading) return;
+    const d = this.world.getCoeCircleDistance(focusPos.x, focusPos.z);
+    const range = COE_MOUNT_M[this.isTouchDevice ? 0 : 1];
+    if (this.world.coeCircleRoot) {
+      if (d > range + 200) this.world.unmountCoeCircle();
+      return;
+    }
+    if (d > range) return;
+    this.coeLoading = true;
+    this.assetLoader.loadGLB(assetUrl(this.coeItem), { id: this.coeItem.id, ver: AssetVault.versionKey(this.coeItem), keepInMemory: false }).then((glb) => {
+      if (!glb) return; // coeLoading stays set: a missing file is not asked for again
+      this.coeLoading = false;
+      this.world.mountCoeCircleGLB(glb);
+    });
   }
 
   _updateProximityLandmarks(focusPos) {
     if (!this.world) return;
     this.world.updateTreeChunkVisibility(focusPos.x, focusPos.z, this.isTouchDevice ? 680 : 1000);
+    this.world.updateStreetscapeVisibility(focusPos.x, focusPos.z);
+    if (this.assetLoader) {
+      this._updateFacadeTiles(focusPos);
+      this._updateCoeCircle(focusPos);
+    }
     if (!this.landmarkCatalog.length || !this.assetLoader) return;
     const MOUNT_RADIUS = this.isTouchDevice ? 460 : 620;
     const UNMOUNT_RADIUS = this.isTouchDevice ? 660 : 880;
@@ -470,7 +663,7 @@ class Station9Simulator {
       }
       this.landmarkLoading.add(lm.id);
       this.assetLoader
-        .loadGLB(`./assets/${lm.file}`, { id: lm.id, ver: lm.ver, keepInMemory: false })
+        .loadGLB(assetUrl(lm), { id: lm.id, ver: lm.ver, keepInMemory: false })
         .then((glb) => {
           this.landmarkLoading.delete(lm.id);
           if (glb) {
@@ -1045,6 +1238,22 @@ class Station9Simulator {
     this.audio.setAirHorn(active);
   }
 
+  /** A new Engine 9 after the old one is wrecked, or the same one set upright and repaired. */
+  dispatchReliefEngine() {
+    this.audio.unlock();
+    const e9 = this.vehicles.engine9;
+    if (this.vehicles.hull <= 15) {
+      this.vehicles.dispatchReliefEngine9();
+      this.hud.showRadioMessage("Relief Engine 9 on scene, in service. Old rig towed to the shop.");
+    } else if (this.isDriving) {
+      this.vehicles.resetEngine9(e9.pos.x, e9.pos.z, e9.yaw);
+      this.hud.showRadioMessage("Pierce Engine 9 reset upright on road.");
+    } else {
+      return;
+    }
+    if (this.isDriving) this.camYaw = e9.yaw;
+  }
+
   dispatchNextFire() {
     this.audio.unlock();
     this.fireSystem.dispatchNextCall(false);
@@ -1102,12 +1311,12 @@ class Station9Simulator {
       this.vehicles.setCockpitView(false);
       this.player.root.visible = !this.firstPerson;
       const x = -78.0;
-      const z = -144.0;
+      const z = -149.5;
       this.player.pos.set(x, this.world.sampleDriveHeight(x, z), z);
       this.player.yaw = 0.0;
       this.camYaw = 0.0;
       this.camPitch = 0.16;
-      this.camDist = 8.5;
+      this.camDist = 3.4; // any further back is inside the shops behind
       if (!silent) this.hud.showRadioMessage("Portland Civilian & Tesla Fleet — Cybertruck 30X Stainless, Model Y, Cybercab, Outback & Rivian");
     } else if (slot === 5) {
       if (!this.fireSystem.activeFire || this.fireSystem.activeFire.extinguished) {
@@ -1142,7 +1351,9 @@ class Station9Simulator {
     window.addEventListener("resize", () => {
       this.camera.aspect = window.innerWidth / window.innerHeight;
       this.camera.updateProjectionMatrix();
-      this.renderer.setSize(window.innerWidth, window.innerHeight);
+      this.maxDpr = this._pickMaxDpr();
+      this.currentDpr = Math.min(this.currentDpr, this.maxDpr);
+      this._resizeRenderer();
     });
 
     window.addEventListener("keydown", (e) => {
@@ -1163,9 +1374,8 @@ class Station9Simulator {
         else this.hud.toggleHudCollapse();
       } else if (code === "KeyF") {
         this.setAirHorn(true);
-      } else if (code === "KeyR" && this.isDriving) {
-        this.vehicles.resetEngine9(this.vehicles.engine9.pos.x, this.vehicles.engine9.pos.z, this.vehicles.engine9.yaw);
-        this.hud.showRadioMessage("Pierce Engine 9 reset upright on road.");
+      } else if (code === "KeyR") {
+        this.dispatchReliefEngine();
       } else if (code === "Digit1") this.quickJump(1);
       else if (code === "Digit2") this.quickJump(2);
       else if (code === "Digit3") this.quickJump(3);
@@ -1419,9 +1629,6 @@ class Station9Simulator {
 
       // Update Vehicles (with full solid-mass crash, destruction, hydrant geyser & fire damage physics!), World, and Camera
       const fire = this.fireSystem.activeFire;
-      if (!this.vehicles.onImpact) {
-        this.vehicles.onImpact = (msg) => this.hud.showRadioMessage(msg);
-      }
       const focusPos = this.isDriving ? this.vehicles.engine9.pos : this.player.pos;
       this.vehicles.update(dt, time, this.isDriving, driveInput, fire, focusPos);
       this.landmarkStreamTimer += dt;
@@ -1435,6 +1642,7 @@ class Station9Simulator {
         fireActive: Boolean(fire && !fire.extinguished),
         engine9Pos: this.vehicles.engine9.pos,
         code3Active: this.vehicles.engine9.strobesOn || this.vehicles.engine9.sirenOn,
+        viewDir: this._viewDir,
       });
       this._updateCamera(dt, gp);
       const shake = this.vehicles.consumeCameraShake(dt);
@@ -1443,6 +1651,8 @@ class Station9Simulator {
         this.camera.position.y += (Math.random() - 0.5) * shake * 0.38;
         this.camera.position.z += (Math.random() - 0.5) * shake * 0.45;
       }
+      // The shadow box follows where the camera looks, on the ground plane
+      this.camera.getWorldDirection(this._viewDir).setY(0).normalize();
 
       // Compute exact nozzle world origin (deck gun in Engine 9 or firefighter's hand-held brass fog nozzle!)
       if (this.isDriving) {
@@ -1467,7 +1677,7 @@ class Station9Simulator {
       this.audio.update(dt, time);
 
       // Render frame at full Retina quality
-      this.renderer.render(this.scene, this.camera);
+      this._renderFrame();
 
       // Conservative Retina DPR guard (keeps 2.0 on M1+ iPad/Desktop; only steps down if FPS truly drops < 24!)
       this.fpsFrames++;
@@ -1480,14 +1690,14 @@ class Station9Simulator {
           this.lowFpsStreak++;
           if (this.lowFpsStreak >= 2 && this.currentDpr > 1.25) {
             this.currentDpr = Math.max(1.25, this.currentDpr - 0.25);
-            this.renderer.setPixelRatio(this.currentDpr);
+            this._resizeRenderer();
             this.lowFpsStreak = 0;
           }
         } else {
           this.lowFpsStreak = 0;
           if (this.currentFps >= 48 && this.currentDpr < this.maxDpr) {
             this.currentDpr = Math.min(this.maxDpr, this.currentDpr + 0.25);
-            this.renderer.setPixelRatio(this.currentDpr);
+            this._resizeRenderer();
           }
         }
       }
@@ -1519,6 +1729,7 @@ class Station9Simulator {
           spraying,
           strobesOn: this.vehicles.engine9.strobesOn,
           sirenOn: this.vehicles.engine9.sirenOn,
+          hullPct: this.vehicles.hull,
           bay1Open: this.world.bay1Open,
           fire: fireHud,
         });

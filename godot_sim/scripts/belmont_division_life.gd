@@ -350,6 +350,18 @@ func _collect_keepouts(inst: Dictionary) -> void:
 					_keep(Vector2(p3.x, p3.z), 0.5)
 	# The hand-placed Station 9 shelter in main.gd.
 	_keep(Vector2(_wd.chavez_x + 7.35 + 1.5, 13.5), 2.0)
+	# Reserve the 12 dedicated V16 TriMet FX2-Division BRT station platforms so parklets/planters/corrals never overlap them.
+	if ResourceLoader.exists("res://assets_v4/v16_hero_div_fx2_stations.glb"):
+		for fx2_pt: Vector2 in [
+			Vector2(-1855.6, 651.8), Vector2(-1866.0, 638.7),
+			Vector2(-1315.0, 651.9), Vector2(-1372.7, 641.8),
+			Vector2(-940.4, 653.1),  Vector2(-945.0, 643.7),
+			Vector2(-536.0, 653.5),  Vector2(-598.0, 645.7),
+			Vector2(25.6, 656.3),    Vector2(-52.4, 643.3),
+			Vector2(988.5, 596.2),   Vector2(947.3, 584.7),
+		]:
+			for dx: float in [-8.0, -4.0, 0.0, 4.0, 8.0]:
+				_keep(Vector2(fx2_pt.x + dx, fx2_pt.y), 2.6)
 
 
 ## True when a len x depth rectangle (len along t, centred on c) is free of asphalt, buildings and props.
@@ -483,13 +495,32 @@ func _assign_shops(fronts: Array) -> Array:
 			var w: float = minf(hi - lo, 9.0)
 			if w < MIN_BAY:
 				continue
+			var bay_pos: Vector2 = fp + t * clampf(at[k], lo + w * 0.5, hi - w * 0.5)
+			if _in_v16_hero(bay_pos):
+				continue
 			var bay: Dictionary = f.duplicate()
-			bay["pos"] = fp + t * clampf(at[k], lo + w * 0.5, hi - w * 0.5)
+			bay["pos"] = bay_pos
 			bay["width"] = w
 			bay["shop"] = shops[k]
-			bay["gq"] = _ask((bay["pos"] as Vector2) + n * 0.8)
+			bay["gq"] = _ask(bay_pos + n * 0.8)
 			out.append(bay)
 	return out
+
+
+func _in_v16_hero(p: Vector2) -> bool:
+	for spec: Dictionary in PortlandV16HeroLandmarks.HERO_SPECS:
+		var glb_path := String(spec.get("glb", ""))
+		if glb_path == "" or not ResourceLoader.exists(glb_path):
+			continue
+		if spec.has("shell_cuts"):
+			for r in spec["shell_cuts"]:
+				if r is Rect2 and (r as Rect2).size.x > 0.0 and (r as Rect2).grow(2.4).has_point(p):
+					return true
+		elif spec.has("shell_cut") and spec["shell_cut"] is Rect2:
+			var r0: Rect2 = spec["shell_cut"]
+			if r0.size.x > 0.0 and r0.grow(2.4).has_point(p):
+				return true
+	return false
 
 
 func _chavez_x(z: float) -> float:
@@ -500,6 +531,15 @@ func _chavez_x(z: float) -> float:
 
 
 func _plan_stops(inst: Dictionary) -> Array:
+	var has_fx2_hero: bool = ResourceLoader.exists("res://assets_v4/v16_hero_div_fx2_stations.glb")
+	var fx2_pts: Array[Vector2] = [
+		Vector2(-1855.6, 651.8), Vector2(-1866.0, 638.7),
+		Vector2(-1315.0, 651.9), Vector2(-1372.7, 641.8),
+		Vector2(-940.4, 653.1),  Vector2(-945.0, 643.7),
+		Vector2(-536.0, 653.5),  Vector2(-598.0, 645.7),
+		Vector2(25.6, 656.3),    Vector2(-52.4, 643.3),
+		Vector2(988.5, 596.2),   Vector2(947.3, 584.7),
+	]
 	var found: Array = []
 	for s: Array in inst.get("trimet_stops", []):
 		var p := Vector2(float(s[0]), float(s[2]))
@@ -511,6 +551,14 @@ func _plan_stops(inst: Dictionary) -> Array:
 				best["street"] = street
 		if best.is_empty():
 			continue
+		if has_fx2_hero and int(best["street"]) == DIVISION:
+			var skip_fx2 := false
+			for fp: Vector2 in fx2_pts:
+				if p.distance_to(fp) < 28.0:
+					skip_fx2 = true
+					break
+			if skip_fx2:
+				continue
 		best["pos"] = p
 		found.append(best)
 	found.sort_custom(func(a: Dictionary, b: Dictionary) -> bool:

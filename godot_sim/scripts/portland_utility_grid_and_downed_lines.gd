@@ -16,6 +16,7 @@ extends Node3D
 ##     util.setup(world_data, weather_ctrl, v5_inst)
 ##     util.check_falling_tree_wire_snag(base, tip, crown_radius, fall_progress, angular_vel)   # each physics tick of a fall
 ##     util.snap_powerline_near(fire_pos, "fire_heat")
+##     util.shear_pole(pole_pos, travel_dir, speed_mps)                                         # a vehicle took the pole out
 ##     var hz: Dictionary = util.check_hazard_near(player_pos)
 ##     util.request_pge_deenergize()
 ##     util.verify_grid_integrity()                                                             # audit of what was built
@@ -115,6 +116,8 @@ const SNAG_FORGET_S: float = 0.5
 
 const LIGHT_POOL_SIZE: int = 2
 const MAX_DOWNED: int = 32
+const MAX_SHEAR_ROPES: int = 12            # wires that whip down from one sheared pole; the rest just leave the air
+const SHEAR_FIND_M: float = 1.2
 const MAX_FX: int = 10
 const ROPE_NODES: int = 16
 const ROPE_SETTLE_S: float = 4.5
@@ -174,6 +177,10 @@ var _tension: Dictionary = {}                # span id -> Tension
 var _sweeps: Array[Dictionary] = []          # last pose of each falling tree
 var _downed: Array[DownedLine] = []
 var _next_line_id: int = 1
+var _pole_down: Dictionary = {}              # pole index -> true once a vehicle has sheared it
+var _hw_sets: Array[Dictionary] = []         # {"cell", "mm", "list", "centre"}: every batch of pole hardware, so one pole's can be taken off
+var _hw_hidden: Array[Array] = []            # [MultiMesh, instance, its transform] of the hardware that fell with a pole
+var _oil_slicks: Array[MeshInstance3D] = []
 var _active_arcs: int = 0
 var _fx: Array[Dictionary] = []              # {"node", "left"}
 var _radiant_dwell: Dictionary = {}
@@ -1007,6 +1014,8 @@ func _add_hardware(label: String, mesh: Mesh, xforms: Array[Transform3D]) -> voi
         mm.instance_count = list.size()
         for i in range(list.size()):
             mm.set_instance_transform(i, (list[i] as Transform3D).translated(-centre))
+        if label != "Weatherheads":                      # those are on the houses
+            _hw_sets.append({"cell": key, "mm": mm, "list": list, "centre": centre})
         var mmi := MultiMeshInstance3D.new()
         mmi.name = "%s_%d_%d" % [label, key.x, key.y]
         mmi.multimesh = mm
@@ -1390,7 +1399,7 @@ func _spawn_downed(anchor: Vector3, landing: Vector3, s: WireSpan, cause: String
     dl.lethal_r = HAZARD_ELECTROCUTION_M if s.is_primary else HAZARD_SECONDARY_M
     dl.arc_mode = _pick_arc_mode(landing, mode) if energized else ArcMode.SILENT_LIVE
     if energized and dl.arc_mode == ArcMode.INTERMITTENT_ARC:
-        dl.arc_timer = 0.35 if cause in ["tree_fell", "snap"] else _rng.randf_range(ARC_REST_MIN_S, ARC_REST_MAX_S)
+        dl.arc_timer = 0.35 if cause in ["tree_fell", "snap", "pole_sheared"] else _rng.randf_range(ARC_REST_MIN_S, ARC_REST_MAX_S)
     dl.wires = maxi(1, s.cond.size() / 2)
     var run := Vector3(landing.x - anchor.x, 0.0, landing.z - anchor.z)
     dl.spread = Vector3(-run.z, 0.0, run.x).normalized() * TIER_HALF_WIDTH[s.tier]
@@ -1520,6 +1529,8 @@ func snap_powerline_near(world_pos: Vector3, cause: String = "fire_heat", force_
         var best := INF
         var foot := -1
         for p in _poles_near(world_pos.x, world_pos.z, SNAP_SEARCH_RADIUS_M):
+            if _pole_down.has(p):
+                continue
             var d := Vector2(_pole_pos[p].x - world_pos.x, _pole_pos[p].z - world_pos.z).length()
             if d < minf(best, SNAP_SEARCH_RADIUS_M):
                 best = d
@@ -1685,6 +1696,123 @@ func on_pole_struck(pole_pos: Vector3) -> void:
         snap_powerline_near(pole_pos, "pole_struck", true)
 
 
+## The standing pole closest to `at`, or -1.
+func _pole_at(at: Vector3, radius: float) -> int:
+    var best := -1
+    var best_d := radius
+    for p in _poles_near(at.x, at.z, radius):
+        var d := Vector2(_pole_pos[p].x - at.x, _pole_pos[p].z - at.z).length()
+        if d <= best_d and not _pole_down.has(p):
+            best_d = d
+            best = p
+    return best
+
+
+## A vehicle has cut the pole at `pole_pos` off at its foot and it topples along `dir`. Every wire on it comes down: each one tears
+## off here and hangs from its far end, the primaries and secondaries still live and whipping where the pole falls. The transformer
+## goes with an arc flash. The caller owns the falling pole: "hardware" is [[Mesh, world Transform3D], ...], what was bolted to it.
+## Returns {"ok", "pole_pos", "wires", "line_ids", "energized", "hardware"}; "ok" is false where no pole stands.
+func shear_pole(pole_pos: Vector3, dir: Vector3, speed: float) -> Dictionary:
+    var out: Dictionary = {"ok": false, "pole_pos": pole_pos, "wires": 0, "line_ids": [], "energized": false, "hardware": []}
+    var idx := _pole_at(pole_pos, SHEAR_FIND_M)
+    if idx < 0:
+        return out
+    _pole_down[idx] = true
+    var foot := _pole_pos[idx]
+    var fall := Vector3(dir.x, 0.0, dir.z)
+    fall = fall.normalized() if fall.length_squared() > 1e-4 else Vector3.FORWARD
+    out["ok"] = true
+    out["pole_pos"] = foot
+    out["hardware"] = _strip_hardware(foot)
+
+    var torn: Array[WireSpan] = []
+    for s in _wire_spans:
+        if s.intact and (s.pole_a == idx or s.pole_b == idx):
+            torn.append(s)
+    torn.sort_custom(func(a: WireSpan, b: WireSpan) -> bool: return a.tier < b.tier)   # primaries first
+    var chunks: Dictionary = {}
+    for s in torn:
+        if _tension.has(s.id):
+            var t: Tension = _tension[s.id]
+            _tension.erase(s.id)
+            t.node.queue_free()
+        s.intact = false
+        _radiant_dwell.erase(s.id)
+        for v in range(s.vert_start, s.vert_start + s.vert_count):
+            s.mesh_ref.live[v] = s.mesh_ref.verts[s.vert_start]
+        chunks[s.mesh_ref] = true
+    for c: WireChunk in chunks:
+        c.commit()
+
+    var lead: DownedLine = null
+    var pull := clampf(speed * 0.18, 1.0, 4.0)
+    for i in range(torn.size()):
+        var s := torn[i]
+        stats["wires_ripped"] += 1
+        var near_a := s.pole_a == idx
+        wire_ripped.emit(s.id, s.p0 if near_a else s.p1)
+        if i >= MAX_SHEAR_ROPES:
+            continue
+        var holds := s.p1 if near_a else s.p0
+        var away := Vector3(holds.x - foot.x, 0.0, holds.z - foot.z)
+        var reach := minf(3.0, away.length() * 0.3)
+        var spot := foot + fall * _rng.randf_range(2.0, 6.5) + away.normalized() * reach \
+            + Vector3(_rng.randf_range(-1.0, 1.0), 0.0, _rng.randf_range(-1.0, 1.0))
+        # Telephone and fiber carry no dangerous voltage, and a service drop is fed from the pole that is gone
+        var live := s.tier == Tier.PRIMARY or s.tier == Tier.SECONDARY
+        var dl := _spawn_downed(holds, _clear_landing(holds, spot), s, "pole_sheared", live, "intermittent_arc", pull)
+        s.downed_id = dl.id
+        out["line_ids"].append(dl.id)
+        out["energized"] = out["energized"] or live
+        if lead == null:
+            lead = dl
+        else:
+            dl.partner = lead.id                         # one call to PGE opens the cutout for all of them
+    out["wires"] = torn.size()
+
+    var can := foot + Vector3.UP * POLE_TRANSFORMER_Y
+    if out["energized"]:
+        _spawn_burst(can, true)
+        _spawn_burst(foot + Vector3.UP * POLE_CROSSARM_Y, true)
+        _play("bang", can, 11.0, _rng.randf_range(0.78, 0.90))
+    var slick := _ground_patch(_clear_landing(foot, foot + fall * 6.0) + Vector3.UP * 0.005, 1.7, Color(0.020, 0.016, 0.010), false)
+    slick.name = "TransformerOil"
+    _oil_slicks.append(slick)
+    # One report for the whole pole, not one for each wire
+    if lead != null and lead.energized:
+        downed_line_created.emit(lead.id, lead.pos, "pole_sheared", true)
+        live_wire_shock_warning.emit(lead.pos, "arcing")
+    return out
+
+
+## Hides the crossarms, transformer can and insulators bolted to the pole at `foot`. Returns [[Mesh, world Transform3D], ...].
+func _strip_hardware(foot: Vector3) -> Array:
+    var off: Array = []
+    var cell := _cell(foot.x, foot.z, HW_CHUNK_M)
+    for hw in _hw_sets:
+        var c: Vector2i = hw["cell"]
+        if absi(c.x - cell.x) > 1 or absi(c.y - cell.y) > 1:
+            continue
+        var list: Array = hw["list"]
+        var mm: MultiMesh = hw["mm"]
+        for i in range(list.size()):
+            var xf: Transform3D = list[i]
+            if absf(xf.origin.x - foot.x) > 0.45 or absf(xf.origin.z - foot.z) > 0.45 or xf.origin.y < foot.y + 5.0:
+                continue
+            var local := xf.translated(-(hw["centre"] as Vector3))
+            _hw_hidden.append([mm, i, local])
+            mm.set_instance_transform(i, Transform3D(Basis.from_scale(Vector3.ZERO), local.origin))
+            off.append([mm.mesh, xf])
+    return off
+
+
+func is_pole_down(pole_pos: Vector3) -> bool:
+    for p in _poles_near(pole_pos.x, pole_pos.z, SHEAR_FIND_M):
+        if _pole_down.has(p) and Vector2(_pole_pos[p].x - pole_pos.x, _pole_pos[p].z - pole_pos.z).length() <= SHEAR_FIND_M:
+            return true
+    return false
+
+
 func request_pge_deenergize(line_id: int = -1, instant: bool = false) -> void:
     if instant or not is_inside_tree():
         _do_deenergize(line_id)
@@ -1714,6 +1842,13 @@ func reset_all() -> void:
     _sweeps.clear()
     _active_arcs = 0
     _radiant_dwell.clear()
+    for e: Array in _hw_hidden:
+        (e[0] as MultiMesh).set_instance_transform(int(e[1]), e[2])
+    _hw_hidden.clear()
+    _pole_down.clear()
+    for slick in _oil_slicks:
+        slick.queue_free()
+    _oil_slicks.clear()
     for v in _voices:
         v.stop()
     var changed: Dictionary = {}

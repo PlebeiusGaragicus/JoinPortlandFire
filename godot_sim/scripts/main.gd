@@ -160,7 +160,12 @@ var _photo_busy: bool = false
 
 func _ready() -> void:
 	var _all_args := OS.get_cmdline_args() + OS.get_cmdline_user_args()
-	if "--v16-p0" in _all_args or "--v16-p1" in _all_args or "--v16-p2" in _all_args or "--v16-p3" in _all_args or "--v16-p4" in _all_args:
+	var _has_v16_shots := false
+	for _a in _all_args:
+		if String(_a).begins_with("--v16-shots="):
+			_has_v16_shots = true
+			break
+	if "--v16-p0" in _all_args or "--v16-p1" in _all_args or "--v16-p2" in _all_args or "--v16-p3" in _all_args or "--v16-p4" in _all_args or _has_v16_shots:
 		_error_tally = ErrorTally.new()
 		OS.add_logger(_error_tally)
 	print("=== Starting V5 AAA Portland Fire Station 9 & FMA 09 Simulator (Godot 4.8 Metal + Jolt Physics) ===")
@@ -3823,6 +3828,11 @@ func _run_v5_visual_and_collision_verification() -> void:
 	if "--v16-p4" in (OS.get_cmdline_args() + OS.get_cmdline_user_args()):
 		await _run_v16_p4_visual_verification()
 		return
+	for _arg in (OS.get_cmdline_args() + OS.get_cmdline_user_args()):
+		var _s := String(_arg)
+		if _s.begins_with("--v16-shots="):
+			await _run_v16_json_shots(_s.substr(12))
+			return
 	if "--v15a" in (OS.get_cmdline_args() + OS.get_cmdline_user_args()):
 		await _run_v15a_visual_verification()
 		return
@@ -5992,6 +6002,7 @@ func _run_v16_p1_visual_verification() -> void:
 	await _clean_quit(0)
 
 
+
 func _run_v16_p2_visual_verification() -> void:
 	var out_p2 := "/Users/anon/Documents/Station9FMA/renders/godot_v16_p2"
 	DirAccess.make_dir_recursive_absolute(out_p2)
@@ -6226,6 +6237,7 @@ func _run_v16_p2_visual_verification() -> void:
 	await _clean_quit(0)
 
 
+
 func _run_v16_p3_visual_verification() -> void:
 	var out_p3 := "/Users/anon/Documents/Station9FMA/renders/godot_v16_p3"
 	DirAccess.make_dir_recursive_absolute(out_p3)
@@ -6328,6 +6340,7 @@ func _run_v16_p3_visual_verification() -> void:
 	OS.remove_logger(_error_tally)
 	_error_tally = null
 	await _clean_quit(0)
+
 
 
 func _run_v16_p4_visual_verification() -> void:
@@ -6531,6 +6544,71 @@ func _run_v16_p4_visual_verification() -> void:
 		print("    " + e)
 	OS.remove_logger(_error_tally)
 	_error_tally = null
+	await _clean_quit(0)
+
+
+func _run_v16_json_shots(json_path: String) -> void:
+	print("=== V16 Universal Live Metal 4.0 Shot Patrol: %s ===" % json_path)
+	var fa := FileAccess.open(json_path, FileAccess.READ)
+	if fa == null:
+		push_error("V16 shots JSON not found: " + json_path)
+		await _clean_quit(1)
+		return
+	var parsed: Variant = JSON.parse_string(fa.get_as_text())
+	fa.close()
+	if typeof(parsed) != TYPE_DICTIONARY:
+		push_error("V16 shots JSON must be a dictionary with out_dir and shots")
+		await _clean_quit(1)
+		return
+	var cfg: Dictionary = parsed
+	var out_dir: String = String(cfg.get("out_dir", "/tmp/v16_shots"))
+	DirAccess.make_dir_recursive_absolute(out_dir)
+	var shots: Array = cfg.get("shots", [])
+	await get_tree().create_timer(1.2).timeout
+
+	var fps_samples: Array[int] = []
+	for item in shots:
+		var sh: Dictionary = item
+		if weather_ctrl and sh.has("tod"):
+			weather_ctrl.set_time_of_day(float(sh["tod"]))
+		var c_arr: Array = sh["cam"]
+		var l_arr: Array = sh["look"]
+		var cam_p := Vector3(float(c_arr[0]), 0.0, float(c_arr[1]))
+		var look_p := Vector3(float(l_arr[0]), 0.0, float(l_arr[1]))
+		cam_p.y = world_data.sample_height(cam_p.x, cam_p.z) + float(sh.get("ch", 4.5))
+		look_p.y = world_data.sample_height(look_p.x, look_p.z) + float(sh.get("lh", 3.5))
+		if collision_streamer:
+			collision_streamer.update_around_immediate(look_p)
+		_push_traffic(look_p, 48.0)
+		_clear_npcs_near(look_p, 32.0)
+		_hero_view(cam_p, look_p, float(sh.get("fov", 52.0)))
+		_quiet_hud()
+		await _wait_and_snap(out_dir + "/" + String(sh["file"]), int(sh.get("frames", 20)))
+		fps_samples.append(Engine.get_frames_per_second())
+
+	var heroes_loaded := 0
+	var heroes_total := 0
+	if v16_hero_landmarks != null and "stats" in v16_hero_landmarks:
+		heroes_loaded = int(v16_hero_landmarks.stats.get("loaded_count", 0))
+		heroes_total = int(v16_hero_landmarks.stats.get("total_specs", 0))
+	var fps_avg := 0.0
+	for v in fps_samples:
+		fps_avg += float(v)
+	if not fps_samples.is_empty():
+		fps_avg /= float(fps_samples.size())
+	_end_hero_view()
+	_restore_npcs()
+	print("=== V16 Shot Patrol Complete: %d shots | Heroes %d/%d | Avg FPS %.1f | VRAM %.0f MB | Errors %d (warnings %d) ===" % [
+		shots.size(), heroes_loaded, heroes_total, fps_avg,
+		RenderingServer.get_rendering_info(RenderingServer.RENDERING_INFO_VIDEO_MEM_USED) / 1048576.0,
+		_error_tally.errors if _error_tally else 0,
+		_error_tally.warnings if _error_tally else 0,
+	])
+	if _error_tally:
+		for e in _error_tally.first:
+			print("    " + e)
+		OS.remove_logger(_error_tally)
+		_error_tally = null
 	await _clean_quit(0)
 
 

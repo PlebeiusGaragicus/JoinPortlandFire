@@ -176,7 +176,7 @@ export class AudioEngine {
     this.nodes.horn.gain.gain.setTargetAtTime(active ? 0.22 : 0.0, now, 0.03);
   }
 
-  setEngineRpm(normRpm, active) {
+  setEngineRpm(normRpm, active, stalled = false) {
     if (!this.unlocked || !this.nodes.diesel) return;
     const now = this.ctx.currentTime;
     const d = this.nodes.diesel;
@@ -184,7 +184,7 @@ export class AudioEngine {
     d.osc1.frequency.setTargetAtTime(baseFreq, now, 0.08);
     d.osc2.frequency.setTargetAtTime(baseFreq * 1.98, now, 0.08);
     d.filter.frequency.setTargetAtTime(160 + normRpm * 420, now, 0.08);
-    d.gain.gain.setTargetAtTime(active ? 0.11 + normRpm * 0.08 : 0.015, now, 0.12);
+    d.gain.gain.setTargetAtTime(stalled ? 0 : active ? 0.11 + normRpm * 0.08 : 0.015, now, stalled ? 0.35 : 0.12);
   }
 
   setHoseFlow(level) {
@@ -309,6 +309,58 @@ export class AudioEngine {
     src.start(now);
   }
 
+  _noiseBurst(seconds, type, freq, q, gain) {
+    const ctx = this.ctx;
+    const now = ctx.currentTime;
+    const buf = ctx.createBuffer(1, Math.floor(ctx.sampleRate * seconds), ctx.sampleRate);
+    const d = buf.getChannelData(0);
+    for (let i = 0; i < d.length; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / d.length);
+    const src = ctx.createBufferSource();
+    src.buffer = buf;
+    const filter = ctx.createBiquadFilter();
+    filter.type = type;
+    filter.frequency.value = freq;
+    filter.Q.value = q;
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(gain, now);
+    g.gain.exponentialRampToValueAtTime(0.001, now + seconds);
+    src.connect(filter);
+    filter.connect(g);
+    g.connect(this.nodes.master);
+    src.start(now);
+    return { now, src, g };
+  }
+
+  /** 12.4 kV arc: 120 Hz buzz chopped into crackles, under a bright snap. */
+  playElectricArc(level = 1) {
+    if (!this.unlocked || !this.ctx || !this.nodes.master || level < 0.02) return;
+    const dur = 0.16 + Math.random() * 0.3;
+    const { now } = this._noiseBurst(dur, "highpass", 2600, 0.7, 0.3 * level);
+    const buzz = this.ctx.createOscillator();
+    const bg = this.ctx.createGain();
+    buzz.type = "sawtooth";
+    buzz.frequency.value = 120;
+    bg.gain.setValueAtTime(0.0001, now);
+    for (let t = 0; t < dur; t += 0.03) bg.gain.setValueAtTime(Math.random() > 0.35 ? 0.2 * level : 0.0001, now + t);
+    bg.gain.setValueAtTime(0.0001, now + dur);
+    buzz.connect(bg);
+    bg.connect(this.nodes.master);
+    buzz.start(now);
+    buzz.stop(now + dur + 0.02);
+  }
+
+  playWoodSnap() {
+    if (!this.unlocked || !this.ctx || !this.nodes.master) return;
+    this._noiseBurst(0.09, "bandpass", 1500, 1.1, 0.85);
+    this._noiseBurst(0.5, "bandpass", 420, 0.9, 0.5);
+  }
+
+  playTireBlow() {
+    if (!this.unlocked || !this.ctx || !this.nodes.master) return;
+    this._noiseBurst(0.07, "lowpass", 900, 0.6, 0.9);
+    this._noiseBurst(0.9, "highpass", 3200, 0.5, 0.14);
+  }
+
   update(dt, _time) {
     if (!this.unlocked || !this.nodes.siren) return;
     // Authentic Federal Signal Q2B Mechanical Growler:
@@ -391,11 +443,18 @@ export class HUDController {
       touchDriveCam: document.getElementById("touch-drive-cam"),
       touchMasterCode3: document.getElementById("touch-master-code3"),
       touchGrowler: document.getElementById("touch-growler"),
+      hull: document.getElementById("hud-hull"),
+      recordBadge: document.getElementById("record-badge"),
+      recordCount: document.getElementById("record-count"),
+      recordTotal: document.getElementById("record-total"),
+      recordList: document.getElementById("record-list"),
+      btnClearRecord: document.getElementById("btn-clear-record"),
       airHornCord: document.getElementById("air-horn-cord-wrap"),
       airHornRope: document.getElementById("air-horn-cord-rope"),
     };
 
     this.toastTimer = 0;
+    this.serviceRecord = []; // { timestamp, type, description, severity, cost }
     this.touchState = {
       moveX: 0,
       moveY: 0,
@@ -408,6 +467,7 @@ export class HUDController {
     };
     this._wireControls();
     this._wireTouchControls();
+    this._renderServiceRecord();
   }
 
   setBootProgress(pct, msg) {
@@ -440,14 +500,61 @@ export class HUDController {
     this.el.btnMenuToggle?.classList.remove("active");
   }
 
-  showRadioMessage(msg) {
+  // ---- PF&R Service Record: driving is never interrupted. A 3 s toast, a count on MENU, the details in the drawer ----
+  logIncident({ type = "collision", description, severity = "minor", cost = 0 }) {
+    this.serviceRecord.push({ timestamp: new Date(), type, description, severity, cost: Math.max(0, Math.round(cost)) });
+    this._renderServiceRecord();
+    this.showRadioMessage(description, 3000, true);
+  }
+
+  clearServiceRecord() {
+    this.serviceRecord.length = 0;
+    this._renderServiceRecord();
+  }
+
+  _renderServiceRecord() {
+    const rec = this.serviceRecord;
+    const usd = (v) => `$${v.toLocaleString("en-US")}`;
+    if (this.el.recordBadge) {
+      this.el.recordBadge.textContent = rec.length > 99 ? "99+" : String(rec.length);
+      this.el.recordBadge.classList.toggle("show", rec.length > 0);
+    }
+    if (this.el.recordCount) this.el.recordCount.textContent = `${rec.length} incident${rec.length === 1 ? "" : "s"}`;
+    if (this.el.recordTotal) this.el.recordTotal.textContent = `${usd(rec.reduce((sum, r) => sum + r.cost, 0))} liability`;
+    if (!this.el.recordList) return;
+    const rows = rec.slice(-40).reverse().map((r) => {
+      const row = document.createElement("div");
+      row.className = `record-row ${r.severity}`;
+      const meta = document.createElement("div");
+      meta.className = "record-meta";
+      const when = document.createElement("span");
+      when.textContent = `${r.timestamp.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })} · ${r.severity.toUpperCase()}`;
+      const cost = document.createElement("span");
+      cost.textContent = r.cost ? usd(r.cost) : "no damage";
+      meta.append(when, cost);
+      const text = document.createElement("div");
+      text.textContent = r.description;
+      row.append(meta, text);
+      return row;
+    });
+    if (!rows.length) {
+      const empty = document.createElement("div");
+      empty.className = "record-empty";
+      empty.textContent = "Clean record. No incidents on this shift.";
+      rows.push(empty);
+    }
+    this.el.recordList.replaceChildren(...rows);
+  }
+
+  showRadioMessage(msg, ms = 5200, incident = false) {
     if (!this.el.radioToast) return;
     this.el.radioToast.textContent = msg;
+    this.el.radioToast.classList.toggle("incident", incident);
     this.el.radioToast.classList.add("show");
     clearTimeout(this.toastTimer);
     this.toastTimer = setTimeout(() => {
       this.el.radioToast?.classList.remove("show");
-    }, 5200);
+    }, ms);
   }
 
   setContextPrompt(text) {
@@ -499,6 +606,9 @@ export class HUDController {
       this.el.btnHorn.addEventListener("pointerup", stopHorn);
       this.el.btnHorn.addEventListener("pointerleave", stopHorn);
     }
+
+    this.el.btnClearRecord?.addEventListener("click", () => this.clearServiceRecord());
+    document.querySelectorAll("[data-relief]").forEach((btn) => btn.addEventListener("click", () => this.cb.onRelief?.()));
 
     document.querySelectorAll("[data-jump]").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -749,6 +859,9 @@ export class HUDController {
     if (this.el.fleet) this.el.fleet.textContent = `Fleet ${state.fleetLoaded}/${state.fleetTotal}`;
 
     document.body.classList.toggle("driving-mode", Boolean(state.isDriving));
+    const hull = Math.round(state.hullPct ?? 100);
+    document.body.classList.toggle("e9-disabled", hull <= 15);
+    if (this.el.hull) this.el.hull.textContent = hull > 0 ? `E9 Hull ${hull}%` : "E9 TOTALED";
     const code3Active = Boolean(state.strobesOn);
     this.el.btnMasterCode3?.classList.toggle("active", code3Active);
     this.el.touchMasterCode3?.classList.toggle("active", code3Active);
@@ -768,6 +881,7 @@ export class HUDController {
     }
     if (this.el.rigState) {
       if (state.sirenOn) this.el.rigState.textContent = "CODE 3 Q2B";
+      else if (hull <= 10) this.el.rigState.textContent = "OUT OF SERVICE";
       else if (state.strobesOn) this.el.rigState.textContent = "STROBES ON";
       else this.el.rigState.textContent = state.isDriving ? "DRIVING" : "PARKED";
     }

@@ -9,7 +9,7 @@
 
 "use strict";
 
-const SHELL_VERSION = "station9-shell-v16-r7";
+const SHELL_VERSION = "station9-shell-v16-r8";
 const SHELL_CACHE = SHELL_VERSION;
 // Permanent GLB asset vault cache: NEVER deleted on UI/code updates so downloaded models persist across visits!
 const ASSET_CACHE = "station9-glb-vault-v1";
@@ -100,13 +100,21 @@ async function networkFirst(request, cacheName) {
   }
 }
 
+// Models are requested as name.glb?v=<hash of file, size and recipe>. A new build replaces the old copy instead of piling up
+// next to it, and a model that did not change is never asked for again: the page reads it from IndexedDB.
+async function putReplacingOlder(cache, request, response) {
+  await cache.put(request, response);
+  const same = await cache.keys(request, { ignoreSearch: true });
+  await Promise.all(same.filter((old) => old.url !== request.url).map((old) => cache.delete(old)));
+}
+
 async function cacheFirst(request, cacheName) {
   const cache = await caches.open(cacheName);
   const cached = await cache.match(request);
   if (cached) return cached;
   const fresh = await fetch(request);
   if (isCacheableResponse(fresh)) {
-    cache.put(request, fresh.clone()).catch(() => {});
+    putReplacingOlder(cache, request, fresh.clone()).catch(() => {});
   }
   return fresh;
 }

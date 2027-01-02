@@ -17,6 +17,9 @@ signal tire_blown(wheel_idx: int, world_pos: Vector3)
 signal cab_overheat_triggered(temp_c: float)
 signal apparatus_ignited(world_pos: Vector3)
 signal apparatus_extinguished(world_pos: Vector3)
+## A crash that hurt the rig, for the service record: {"pos", "label", "speed_mps", "mph", "mass_kg", "damage_pct" (this hit),
+## "crash_damage" (total), "stage" (0..4), "stage_name", "new_stage", "totaled"}. Scrapes do not count.
+signal apparatus_crash_damaged(info: Dictionary)
 
 const MASS_KG := 20000.0
 const HULL_HALF_LEN := 4.55
@@ -111,6 +114,24 @@ const HOOD_POS := Vector3(0.0, 1.20, -4.66)
 const WHEEL_IDS: Array[String] = ["FL", "FR", "RL", "RR"]
 const FX_LAYER := 8                  # drawn by every main camera, skipped by the mirrors
 const SFX_RATE := 22050
+
+# Crash damage. A hit costs CRASH_GAIN * mass share * ((speed - CRASH_MIN_MPS) / CRASH_SPAN_MPS) ^ CRASH_POW percent: a wall at
+# 15 m/s takes more than half of the rig, a Prius at the same speed about an eighth.
+const CRASH_MIN_MPS := 3.5           # below this it is paint and sparks
+const CRASH_SPAN_MPS := 18.5
+const CRASH_GAIN := 115.0
+const CRASH_POW := 1.3
+const CRASH_WINDOW_S := 0.6          # one crash arrives from several probes; within this the worst report counts, not the sum
+const CRASH_LOG_PCT := 2.0
+const CRASH_STAGE_PCT: Array[float] = [15.0, 35.0, 60.0, 85.0]
+const CRASH_STAGES: Array[String] = ["SOUND", "FRONT END DENTED", "RADIATOR BURST", "LIMP MODE", "TOTALED"]
+const CRASH_LIMP_THROTTLE := 0.45
+const CRASH_TIRE_CAP: Array[float] = [1000.0, 18.0, 12.8, 7.0, 4.5]    # m/s on 0..4 tires cut in a crash: shredded, not burnt to the rim
+const CRASH_IGNITE_S := 1.4
+const CRASH_SHEAR_KEPT := 0.72       # WorldDestructionAndFire.SPEED_KEPT["pole"]
+const MAX_DENTS := 8
+const MAX_DENT_M := 0.62
+const RELIEF_HINT := "Engine 9 Disabled — Press [R] to Dispatch Relief Engine 9"
 
 var world_data: WorldData
 var weather_ctrl: WeatherLightingController
@@ -288,6 +309,29 @@ var _hiss_cool: float = 0.0
 var _dash_forced: bool = false
 var _baked: Dictionary = {}                     # sounds & scorch images, made on a worker thread at the first real heat
 var _bake_task: int = -1
+
+# Crash damage state. Change it only through apply_crash_damage() and repair_apparatus().
+var crash_damage: float = 0.0                   # 0 sound .. 100 totaled
+var _crash_window_t: float = 0.0
+var _crash_window_pct: float = 0.0
+var _crash_shake: float = 0.0
+var _crash_tires: Array[bool] = [false, false, false, false]     # blown by a crash and not by heat
+var _crash_ignite_t: float = -1.0               # counts down to the engine-bay fire
+var _lamp_dead: Array[bool] = [false, false]    # headlights, left & right
+var _scuff_cool: float = 0.0
+var _knock_t: float = 0.0
+var _crash_hiss_t: float = 0.0
+var _dents: Array[Dictionary] = []              # {"at", "dir", "depth", "radius"} in visual_pivot space
+var _dent_parts: Array[Dictionary] = []         # {"mi", "sound" mesh, "bent" mesh, "xf", "arrays", "mats"}
+var _dent_task: int = -1
+var _dent_out: Array = []                       # written by the worker: per part, per surface [vertices, normals]
+var _dent_again: bool = false
+var _scuffs: Array[Decal] = []
+var _scuff_tex: GradientTexture2D
+var _cracks: Array[MeshInstance3D] = []
+var _crack_mat: StandardMaterial3D
+var _relief_layer: CanvasLayer
+var _scenery: Node                              # WorldDestructionAndFire, which owns the power poles
 
 
 func _ready() -> void:
@@ -870,7 +914,7 @@ func reset_to_clear_road() -> void:
 	set_pump_engaged(false)
 	_snap_motion_state()
 	clear_impact_state()
-	repair_fire_damage()
+	repair_apparatus()
 	var gx := world_data.chavez_x + 2.2 if world_data else -33.8
 	var gy := world_data.sample_height(gx, -4.55) if world_data else 48.68
 	global_position = Vector3(gx, gy + 0.04, -4.55)
@@ -1022,7 +1066,7 @@ func _update_drivetrain(throttle: float, handbrake: bool, delta: float) -> void:
 				_gear_dir = dir
 				_gear_t = 0.0
 	else:
-		var top := minf(max_speed_mps if dir > 0 else max_rev_mps, TIRE_SPEED_CAP[get_blown_tire_count()])
+		var top := minf(max_speed_mps if dir > 0 else max_rev_mps, _tire_cap())
 		var wanted := top * absf(throttle) if dir != 0 else 0.0
 		if dir != 0 and wanted >= speed:
 			_gear_dir = dir
@@ -1042,6 +1086,7 @@ func _slide_along_contacts(delta: float, pre_velocity: Vector3, fwd: Vector3) ->
 	var dir := fwd * (1.0 if speed_mps >= 0.0 else -1.0)
 	var into := 0.0
 	var wall := Vector3.ZERO
+	var struck := -1
 	for i in range(get_slide_collision_count()):
 		var n := get_slide_collision(i).get_normal()
 		if n.y > cos(floor_max_angle):
@@ -1051,7 +1096,10 @@ func _slide_along_contacts(delta: float, pre_velocity: Vector3, fwd: Vector3) ->
 		if -dir.dot(n) > into:
 			into = -dir.dot(n)
 			wall = n
+			struck = i
 	if into < 0.02:
+		return
+	if _crash_into(get_slide_collision(struck), wall, pre_velocity.length() * into, pre_velocity):
 		return
 	var before := absf(speed_mps)
 	var actual := Vector2(get_real_velocity().x, get_real_velocity().z).length()
@@ -1068,6 +1116,59 @@ func _slide_along_contacts(delta: float, pre_velocity: Vector3, fwd: Vector3) ->
 	if audio_mgr and closing > 1.2 and (Time.get_ticks_msec() - _last_bump_ms) > 450:
 		_last_bump_ms = Time.get_ticks_msec()
 		audio_mgr.play_collision_bump(clampf(closing / 14.0, 0.15, 1.0))
+
+
+## Whatever solid thing the hull ran into, except moving vehicles (VehicleCrashPhysics reports those). True if it was a power pole
+## that sheared: the rig carries on over the stump instead of stopping dead.
+func _crash_into(c: KinematicCollision3D, wall: Vector3, closing: float, pre_velocity: Vector3) -> bool:
+	var body := c.get_collider() as CollisionObject3D
+	if body == null or body is AnimatableBody3D or closing < 1.2:
+		return false
+	var at := c.get_position()
+	var mass := 100000.0
+	var label := "BUILDING"
+	if (body.collision_layer & 2) == 0:
+		if (body.collision_layer & 16) != 0:
+			mass = 4500.0
+			label = "STREET POLE"
+			var node := c.get_collider_shape() as CollisionShape3D
+			var cyl := node.shape as CylinderShape3D if node != null else null
+			if cyl == null:
+				mass = 6000.0
+				label = "STREET FIXTURE"
+			elif cyl.height < 1.3:
+				mass = 420.0
+				label = "FIRE HYDRANT"
+			elif cyl.height < 3.5:
+				mass = 160.0
+				label = "SIGN POST"
+			elif cyl.height < 6.0:
+				mass = 12000.0
+				label = "STREET TREE"
+			elif cyl.radius > 0.22:
+				mass = 9000.0
+				label = "POWER POLE"
+			var fx := _find_scenery()
+			if label == "POWER POLE" and closing >= CRASH_MIN_MPS and fx != null and bool(fx.call("strike_power_pole_near", at, pre_velocity, MASS_KG)):
+				apply_crash_damage(pre_velocity.length(), at, wall, mass, label)
+				speed_mps = signf(speed_mps) * pre_velocity.length() * CRASH_SHEAR_KEPT
+				return true
+		else:
+			mass = 1700.0
+			label = "PARKED VEHICLE"
+	apply_crash_damage(closing, at, wall, mass, label)
+	return false
+
+
+func _find_scenery() -> Node:
+	if not is_instance_valid(_scenery):
+		_scenery = null
+		if get_parent() != null:
+			for n in get_parent().get_children():
+				if n.has_method("strike_power_pole_near"):
+					_scenery = n
+					break
+	return _scenery
 
 
 func _update_ground_follow(delta: float, fwd: Vector3) -> void:
@@ -1363,6 +1464,8 @@ func _process(delta: float) -> void:
 	var hl_energy := 24.0 if headlights_high else (12.0 if night_f > 0.22 else 1.8)
 	headlight_l.light_energy = hl_energy
 	headlight_r.light_energy = hl_energy
+	if crash_damage > 0.0 or _crash_shake > 0.0 or _crash_window_t > 0.0 or _dent_task >= 0:
+		_update_crash_damage(delta)
 	headlight_l.spot_range = 125.0 if headlights_high else 70.0
 	headlight_r.spot_range = headlight_l.spot_range
 	headlight_l.light_volumetric_fog_energy = 1.6 if night_f > 0.22 else 0.1
@@ -1388,6 +1491,13 @@ func _process(delta: float) -> void:
 	# The driver's neck takes out half of the body's dive, squat and lean.
 	cab_cam_pivot.rotation = Vector3(
 		cab_look_pitch - (_susp.x + _jolt.x) * 0.5, cab_look_yaw, -(_susp.y + _jolt.y) * 0.5)
+	if _crash_shake > 0.0:
+		var t := _strobe_timer * 60.0
+		var amp := _crash_shake * _crash_shake
+		cab_cam_pivot.rotation += Vector3(sin(t * 0.91), sin(t * 0.67 + 1.3) * 0.6, sin(t * 0.79 + 2.1) * 0.8) * amp * 0.045
+		for cam: Camera3D in [cab_camera, chase_camera]:
+			cam.h_offset = sin(t * 0.83 + 0.4) * amp * (0.03 if cam == cab_camera else 0.16)
+			cam.v_offset = sin(t * 1.07) * amp * (0.03 if cam == cab_camera else 0.16)
 	if is_driven and not is_first_person:
 		_update_chase_orbit(delta)
 
@@ -1545,10 +1655,15 @@ func _physics_process(delta: float) -> void:
 
 		siren_audio.air_horn_active = _synth_horn_held or Input.is_key_pressed(KEY_J) or Input.is_joy_button_pressed(0, JOY_BUTTON_LEFT_STICK)
 
+		if _baked.is_empty() and _bake_task < 0 and absf(speed_mps) > 3.0:      # so that the first crash does not wait for it
+			_bake_task = WorkerThreadPool.add_task(_bake_fire_assets)
+
 	throttle = clampf(throttle, -1.0, 1.0)
 	steer_in = clampf(steer_in, -1.0, 1.0)
 	if pump_engaged or drivetrain_disabled:
 		throttle = 0.0    # the pedal no longer reaches the wheels in pump gear, or with the engine burnt out
+	elif crash_damage >= CRASH_STAGE_PCT[2]:
+		throttle = clampf(throttle, -CRASH_LIMP_THROTTLE, CRASH_LIMP_THROTTLE)
 	steer_in = _flat_tire_steer(steer_in, delta)
 	last_throttle = throttle
 
@@ -1576,9 +1691,11 @@ func _physics_process(delta: float) -> void:
 		_snap_motion_state()
 	var prev_speed := speed_mps
 	_update_drivetrain(throttle, handbrake, delta)
-	var limp := TIRE_SPEED_CAP[get_blown_tire_count()]
+	var limp := _tire_cap()
 	if absf(speed_mps) > limp:       # bare rims dig in
 		speed_mps = signf(speed_mps) * move_toward(absf(speed_mps), limp, 4.0 * delta)
+	if crash_damage >= CRASH_STAGE_PCT[3]:       # seized driveline and a bumper on the asphalt
+		speed_mps = move_toward(speed_mps, 0.0, 3.5 * delta)
 	_update_steering(steer_in, delta)
 
 	var yaw_before := rotation.y
@@ -1626,6 +1743,547 @@ func _physics_process(delta: float) -> void:
 	_update_chase_rig(delta, yaw_rate, angle_difference(yaw_before, rotation.y))
 
 
+# --- Crash damage -----------------------------------------------------------------------------------------------
+# What a wall, a tree, a bus or a car does to the rig: dented nose, then a burst radiator with a dark headlight and a cut front
+# tire, then limp mode, and at last a stalled engine on fire. [R] sends the relief engine: reset_to_clear_road() repairs it all.
+
+## Percent of the rig that a hit at `speed` m/s against `target_mass_kg` costs.
+static func crash_damage_for(speed: float, target_mass_kg: float) -> float:
+	if speed < CRASH_MIN_MPS:
+		return 0.0
+	var share := sqrt(target_mass_kg / (target_mass_kg + MASS_KG))
+	return CRASH_GAIN * share * pow((speed - CRASH_MIN_MPS) / CRASH_SPAN_MPS, CRASH_POW)
+
+
+func get_crash_stage() -> int:
+	var n := 0
+	for pct in CRASH_STAGE_PCT:
+		n += int(crash_damage >= pct)
+	return n
+
+
+## Call when the rig has hit something, once or from every probe that noticed. impact_speed_mps: closing speed along the contact.
+## hit_normal: of the struck surface, back towards the rig. target_mass_kg: its mass, times its rigidity if it is a vehicle.
+## Returns {"applied", "crash_damage", "stage", "new_stage", "cosmetic"}. It never changes the rig's speed.
+func apply_crash_damage(impact_speed_mps: float, hit_point: Vector3, hit_normal: Vector3, target_mass_kg: float = 100000.0, target_label: String = "") -> Dictionary:
+	var before := get_crash_stage()
+	var out := {"applied": 0.0, "crash_damage": crash_damage, "stage": before, "new_stage": false, "cosmetic": true}
+	if not is_finite(impact_speed_mps) or impact_speed_mps < 1.0 or not hit_point.is_finite() or not hit_normal.is_finite() or target_mass_kg <= 0.0:
+		return out
+	var inv := _rig_xf().affine_inverse()
+	var at := (inv * hit_point).clamp(Vector3(-HULL_HALF_WID, 0.45, -4.72), Vector3(HULL_HALF_WID, 2.4, 4.72))
+	var n := inv.basis * hit_normal
+	n.y = 0.0
+	n = n.normalized() if n.length() > 0.2 else Vector3(0.0, 0.0, -signf(at.z))
+	if n.dot(Vector3(at.x, 0.0, at.z)) > 0.0 and absf(at.z) > HULL_HALF_LEN - 0.6:
+		n = -n                                                  # it has to push the rig's own end inwards
+	if impact_speed_mps < CRASH_MIN_MPS:
+		_scrape_paint(hit_point, hit_normal, at, n, impact_speed_mps)
+		return out
+
+	var pct := crash_damage_for(impact_speed_mps, target_mass_kg)
+	if at.z > -1.5:
+		pct *= 0.6                                              # body panels and the tailboard: nothing vital behind them
+	var applied := pct
+	if _crash_window_t > 0.0:
+		applied = maxf(0.0, pct - _crash_window_pct)
+		_crash_window_pct = maxf(_crash_window_pct, pct)
+	else:
+		_crash_window_pct = pct
+	_crash_window_t = CRASH_WINDOW_S
+	applied = minf(applied, 100.0 - crash_damage)
+	if applied <= 0.05:
+		return out
+	crash_damage += applied
+	var stage := get_crash_stage()
+	out.merge({"applied": applied, "crash_damage": crash_damage, "stage": stage, "new_stage": stage > before, "cosmetic": false}, true)
+
+	var hard := clampf(pct / 55.0, 0.0, 1.0)
+	_crash_shake = clampf(maxf(_crash_shake, 0.35 + 0.75 * hard), 0.0, 1.1)
+	_jolt_vel.x = clampf(_jolt_vel.x - (0.10 + 0.30 * hard) * (1.0 if at.z < 0.0 else -1.0), -0.55, 0.55)
+	if audio_mgr:
+		audio_mgr.play_collision_bump(0.45 + 0.55 * hard)
+		audio_mgr.trigger_haptic(0.5 + 0.5 * hard, 0.6 + 0.4 * hard, 0.18 + 0.35 * hard)
+	_join_bake()
+	_build_fire_fx()
+	_play_fire_sfx("crunch", at, lerpf(-4.0, 9.0, hard))
+	var sparks := _fx["crash_sparks"] as CPUParticles3D
+	sparks.position = at - n * 0.1
+	sparks.direction = (-n + Vector3.UP * 0.6).normalized()
+	sparks.restart()
+	if applied >= 3.0:
+		_dent(at, n, applied, target_label)
+		_scuff(at, n, clampf(0.7 + applied / 60.0, 0.7, 1.6))
+
+	var had_flat := tires_blown[0] or tires_blown[1]
+	var near_side := 0 if at.x < 0.0 else 1
+	if before < 2 and stage >= 2:
+		_lamp_dead[near_side] = true
+		_play_fire_sfx("hiss", HOOD_POS, 6.0)
+		_cut_tire(near_side if not tires_blown[near_side] else 1 - near_side)
+	if stage >= 3 and had_flat and pct >= 12.0:
+		_cut_tire(1 if tires_blown[0] else 0)
+	if before < 3 and stage >= 3:
+		_crack_windshield(at)
+		_show_relief_hint()
+	if before < 4 and stage >= 4:
+		_lamp_dead.fill(true)
+		_stall_engine()
+		_crash_ignite_t = CRASH_IGNITE_S
+	_refresh_dash_readout()
+
+	if applied >= CRASH_LOG_PCT or stage > before:
+		apparatus_crash_damaged.emit({"pos": hit_point, "label": target_label, "speed_mps": impact_speed_mps, "mph": impact_speed_mps * 2.23694,
+			"mass_kg": target_mass_kg, "damage_pct": applied, "crash_damage": crash_damage, "stage": stage, "stage_name": CRASH_STAGES[stage],
+			"new_stage": stage > before, "totaled": stage >= 4})
+	return out
+
+
+func get_crash_damage_state() -> Dictionary:
+	return {"crash_damage": crash_damage, "stage": get_crash_stage(), "stage_name": CRASH_STAGES[get_crash_stage()],
+		"headlights_out": _lamp_dead.duplicate(), "tires_cut": _crash_tires.duplicate(), "windshield_cracked": not _cracks.is_empty(),
+		"dents": _dents.size(), "drivetrain_disabled": drivetrain_disabled, "apparatus_on_fire": apparatus_on_fire,
+		"max_throttle": 0.0 if drivetrain_disabled else (CRASH_LIMP_THROTTLE if crash_damage >= CRASH_STAGE_PCT[2] else 1.0)}
+
+
+## Speed the tires still allow. One that burnt off leaves a bare rim; one cut in a crash still has its carcass.
+func _tire_cap() -> float:
+	var burnt := 0
+	for i in range(4):
+		burnt += int(tires_blown[i] and not _crash_tires[i])
+	return TIRE_SPEED_CAP[get_blown_tire_count()] if burnt > 0 else CRASH_TIRE_CAP[get_blown_tire_count()]
+
+
+func _cut_tire(i: int) -> void:
+	if tires_blown[i]:
+		return
+	_crash_tires[i] = true
+	_blow_tire(i)
+
+
+func _scrape_paint(hit_point: Vector3, hit_normal: Vector3, at: Vector3, n: Vector3, speed: float) -> void:
+	if _scuff_cool > 0.0:
+		return
+	_scuff_cool = 0.25
+	_crash_window_t = maxf(_crash_window_t, 0.01)               # keeps _update_crash_damage() running until this has cooled
+	if crash_physics != null and crash_physics._sparks != null:
+		crash_physics._sparks.spray(hit_point, hit_normal, 10.0 + speed * 8.0, global_position.y, crash_physics._rng)
+	if speed > 2.0:
+		_scuff(at, n, 0.5)
+
+
+## Per frame while there is crash damage, a shaking camera or a dent being worked out.
+func _update_crash_damage(delta: float) -> void:
+	_scuff_cool = maxf(0.0, _scuff_cool - delta)
+	_crash_window_t = maxf(0.0, _crash_window_t - delta)
+	if _scuff_cool > 0.0:
+		_crash_window_t = maxf(_crash_window_t, 0.001)
+	if _crash_window_t <= 0.0:
+		_crash_window_pct = 0.0
+	if _crash_shake > 0.0:
+		_crash_shake = maxf(0.0, _crash_shake - delta * 1.9)
+		if _crash_shake <= 0.0:
+			_still_cameras()
+	if _dent_task >= 0 and WorkerThreadPool.is_task_completed(_dent_task):
+		WorkerThreadPool.wait_for_task_completion(_dent_task)
+		_dent_task = -1
+		_show_dents()
+		if _dent_again:
+			_dent_again = false
+			_start_dents()
+	if crash_damage <= 0.0:
+		return
+	var stage := get_crash_stage()
+	headlight_l.light_energy *= _lamp_gain(0, stage)
+	headlight_r.light_energy *= _lamp_gain(1, stage)
+	if stage >= 3:
+		# Cracked lenses on a shorted circuit: the left one only sputters, the right one drops out for seconds at a time
+		var t := _strobe_timer
+		strobe_light_l.light_energy *= 1.0 if sin(t * 37.0) * sin(t * 13.7) > 0.25 else 0.0
+		strobe_light_r.light_energy *= 1.0 if sin(t * 1.7) + 0.5 * sin(t * 23.0) > 0.2 else 0.04
+	if _crash_ignite_t >= 0.0:
+		_crash_ignite_t -= delta
+		if _crash_ignite_t < 0.0 and not apparatus_on_fire:
+			apparatus_on_fire = true
+			_fire_intensity = 0.45
+			hull_temp_c = maxf(hull_temp_c, 130.0)
+			_heat_from = HOOD_POS
+			apparatus_ignited.emit(get_rig_fire_pos())
+	if _crack_mat != null:
+		var night := weather_ctrl.night_factor if weather_ctrl else 0.0
+		_crack_mat.albedo_color.v = lerpf(0.88, 0.20, night)
+	if _relief_layer != null:
+		_relief_layer.visible = is_driven and not input_blocked and crash_damage >= CRASH_STAGE_PCT[2] and _hud_shown()
+
+
+func _lamp_gain(side: int, stage: int) -> float:
+	if _lamp_dead[side]:
+		return 0.0
+	if stage < 2:
+		return 1.0
+	var t := _strobe_timer + side * 3.1
+	return 1.0 if sin(t * 29.0) * sin(t * 11.3) + 0.6 * sin(t * 2.3) > -0.35 else 0.12
+
+
+func _update_crash_fx(delta: float) -> void:
+	var stage := get_crash_stage()
+	_set_emitting("crash_steam", stage >= 2)
+	_set_emitting("crash_smoke", stage >= 2)
+	_set_emitting("crash_oil", stage >= 3)
+	if stage < 2:
+		return
+	_crash_hiss_t -= delta
+	if _crash_hiss_t <= 0.0:
+		_crash_hiss_t = 0.7
+		_play_fire_sfx("hiss", HOOD_POS, -3.0 if stage < 4 else -9.0)
+	if stage >= 3 and not drivetrain_disabled:
+		_knock_t -= delta
+		if _knock_t <= 0.0:
+			var rpm := audio_mgr.engine_rpm_norm if audio_mgr else clampf(absf(speed_mps) / max_speed_mps, 0.0, 1.0)
+			_knock_t = lerpf(0.16, 0.065, clampf(rpm, 0.0, 1.0)) * randf_range(0.85, 1.25)
+			_play_fire_sfx("knock", HOOD_POS, lerpf(-6.0, 1.0, clampf(rpm, 0.0, 1.0)))
+
+
+func _still_cameras() -> void:
+	for cam: Camera3D in [cab_camera, chase_camera]:
+		if cam != null:
+			cam.h_offset = 0.0
+			cam.v_offset = 0.0
+
+
+func _clear_crash_damage() -> void:
+	crash_damage = 0.0
+	_crash_window_t = 0.0
+	_crash_window_pct = 0.0
+	_crash_shake = 0.0
+	_still_cameras()
+	_crash_tires.fill(false)
+	_crash_ignite_t = -1.0
+	_lamp_dead.fill(false)
+	_scuff_cool = 0.0
+	if _dent_task >= 0:
+		WorkerThreadPool.wait_for_task_completion(_dent_task)
+		_dent_task = -1
+	_dent_again = false
+	for part in _dent_parts:
+		var mi: Variant = part["mi"]
+		if is_instance_valid(mi) and part["bent"] != null and (mi as MeshInstance3D).mesh == part["bent"]:
+			(mi as MeshInstance3D).mesh = part["sound"]
+	_dent_parts.clear()
+	_dent_out.clear()
+	_dents.clear()
+	for d in _scuffs:
+		d.queue_free()
+	_scuffs.clear()
+	for c in _cracks:
+		c.queue_free()
+	_cracks.clear()
+	_crack_mat = null
+	if _relief_layer != null:
+		_relief_layer.visible = false
+
+
+# Dents. The shells are shared with the rig in Bay 2, so a hit shell gets its own mesh and the sound one goes back on at repair.
+
+func _dent(at: Vector3, n: Vector3, applied: float, label: String) -> void:
+	if DisplayServer.get_name() == "headless":
+		return                       # no vertex data to bend
+	var narrow := "POLE" in label or "TREE" in label
+	var k := clampf(applied / 65.0, 0.0, 1.0)
+	if _dents.size() >= MAX_DENTS:
+		_dents.pop_front()
+	_dents.append({"at": Vector3(at.x, clampf(at.y, 0.75, 1.45), at.z), "dir": n, "depth": lerpf(0.10, 0.52, sqrt(k)) * (1.15 if narrow else 1.0),
+		"radius": lerpf(0.75, 1.15, k) if narrow else lerpf(1.0, 1.75, k)})
+	if _dent_parts.is_empty():
+		_gather_shells()
+	if _dent_task >= 0:
+		_dent_again = true
+	else:
+		_start_dents()
+
+
+func _gather_shells() -> void:
+	var to_pivot := visual_pivot.global_transform.affine_inverse()
+	for root: Node in [exterior_pierce, visual_pivot.get_node_or_null(^"PFR_Engine9_LiveryKit")]:
+		if root == null:
+			continue
+		var nodes := root.find_children("*", "MeshInstance3D", true, false)
+		nodes.append(root)
+		for node in nodes:
+			var mi := node as MeshInstance3D
+			if mi == null or mi.mesh == null or mi.skin != null:
+				continue
+			var arrays: Array = []
+			var mats: Array = []
+			for i in range(mi.mesh.get_surface_count()):
+				arrays.append(mi.mesh.surface_get_arrays(i))
+				mats.append(mi.mesh.surface_get_material(i))
+			var whole := not arrays.is_empty()
+			for arr: Array in arrays:
+				whole = whole and arr.size() == Mesh.ARRAY_MAX and arr[Mesh.ARRAY_VERTEX] is PackedVector3Array
+			if whole:
+				_dent_parts.append({"mi": mi, "sound": mi.mesh, "bent": null, "xf": to_pivot * mi.global_transform, "arrays": arrays, "mats": mats})
+
+
+func _start_dents() -> void:
+	if _dent_parts.is_empty():
+		return
+	var jobs: Array = []
+	for part in _dent_parts:
+		jobs.append([part["xf"], part["arrays"]])
+	_dent_task = WorkerThreadPool.add_task(_press_dents.bind(jobs, _dents.duplicate(true)))
+
+
+## Worker thread. Pushes every vertex near a dent inwards from where it was on the sound rig, folded rather than smooth.
+func _press_dents(jobs: Array, dents: Array) -> void:
+	var out: Array = []
+	for job: Array in jobs:
+		var xf: Transform3D = job[0]
+		var inv := xf.affine_inverse()
+		var surfaces: Array = []
+		for arr: Array in job[1]:
+			var v: PackedVector3Array = (arr[Mesh.ARRAY_VERTEX] as PackedVector3Array).duplicate()
+			var nrm := PackedVector3Array()
+			if arr[Mesh.ARRAY_NORMAL] is PackedVector3Array:
+				nrm = (arr[Mesh.ARRAY_NORMAL] as PackedVector3Array).duplicate()
+			var moved := false
+			for i in range(v.size()):
+				var p := xf * v[i]
+				var push := Vector3.ZERO
+				var ruffle := 0.0
+				for d: Dictionary in dents:
+					var q := p - (d["at"] as Vector3)
+					var r: float = d["radius"]
+					if absf(q.x) > r or absf(q.z) > r:
+						continue
+					q.y *= 0.7
+					var w := 1.0 - q.length_squared() / (r * r)
+					if w <= 0.0:
+						continue
+					w *= w
+					var fold := sin(p.x * 15.0 + p.y * 9.0) * sin(p.y * 19.0 - p.x * 6.0 + p.z * 5.0)
+					push += (d["dir"] as Vector3) * float(d["depth"]) * w * (1.0 + 0.38 * fold) + Vector3(0.0, 0.10 * float(d["depth"]) * w * sin(p.x * 8.0 + 1.0), 0.0)
+					ruffle = maxf(ruffle, w)
+				if ruffle <= 0.0:
+					continue
+				moved = true
+				v[i] = inv * (p + push.limit_length(MAX_DENT_M))
+				if i < nrm.size():
+					nrm[i] = (nrm[i] + Vector3(sin(p.y * 21.0 + p.z * 7.0), sin(p.x * 17.0 + p.z * 9.0), sin(p.x * 13.0 - p.y * 11.0) * 0.5) * 0.45 * ruffle).normalized()
+			surfaces.append([v, nrm] if moved else [])
+		out.append(surfaces)
+	_dent_out = out
+
+
+func _show_dents() -> void:
+	for i in range(mini(_dent_parts.size(), _dent_out.size())):
+		var part := _dent_parts[i]
+		var mi: Variant = part["mi"]
+		var surfaces: Array = _dent_out[i]
+		if not is_instance_valid(mi) or surfaces.all(func(e: Array) -> bool: return e.is_empty()):
+			continue
+		var shell := mi as MeshInstance3D
+		if shell.mesh != part["sound"] and shell.mesh != part["bent"]:
+			continue                 # somebody has changed the shell since
+		var am := ArrayMesh.new()
+		for k in range(surfaces.size()):
+			var arr: Array = (part["arrays"][k] as Array).duplicate()
+			var bent: Array = surfaces[k]
+			if not bent.is_empty():
+				arr[Mesh.ARRAY_VERTEX] = bent[0]
+				if not (bent[1] as PackedVector3Array).is_empty():
+					arr[Mesh.ARRAY_NORMAL] = bent[1]
+			am.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arr)
+			am.surface_set_material(k, part["mats"][k])
+		var worn: Array[Material] = []
+		for k in range(shell.get_surface_override_material_count()):
+			worn.append(shell.get_surface_override_material(k))
+		shell.mesh = am
+		for k in range(mini(worn.size(), am.get_surface_count())):
+			shell.set_surface_override_material(k, worn[k])
+		part["bent"] = am
+	_dent_out.clear()
+
+
+## Dark rubbed-off paint and soot where the rig was hit.
+func _scuff(at: Vector3, n: Vector3, size: float) -> void:
+	if _scuff_tex == null:
+		var fade := Gradient.new()
+		fade.set_color(0, Color(0.035, 0.032, 0.030, 0.92))
+		fade.set_color(1, Color(0.05, 0.045, 0.04, 0.0))
+		fade.add_point(0.45, Color(0.05, 0.045, 0.042, 0.70))
+		fade.add_point(0.72, Color(0.10, 0.09, 0.085, 0.22))
+		_scuff_tex = GradientTexture2D.new()
+		_scuff_tex.gradient = fade
+		_scuff_tex.width = 128
+		_scuff_tex.height = 128
+		_scuff_tex.fill = GradientTexture2D.FILL_RADIAL
+		_scuff_tex.fill_from = Vector2(0.5, 0.5)
+		_scuff_tex.fill_to = Vector2(1.0, 0.5)
+	for old in _scuffs:
+		if old.position.distance_to(at) < 0.45:
+			old.size = old.size.max(Vector3(1.5 * size, 1.5, 0.95 * size))
+			return
+	if _scuffs.size() >= MAX_DENTS:
+		(_scuffs.pop_front() as Decal).queue_free()
+	var d := Decal.new()
+	d.name = "CrashScuff"
+	d.texture_albedo = _scuff_tex
+	d.size = Vector3(1.5 * size, 1.5, 0.95 * size)
+	d.cull_mask = 2                  # the outside of the rig only
+	var out := -n                    # a decal shines down its own -Y
+	var across := Vector3.UP.cross(out).normalized()
+	d.transform = Transform3D(Basis(across, out, across.cross(out)), at)
+	visual_pivot.add_child(d)
+	_scuffs.append(d)
+
+
+## A spiderweb in each half of the split windshield, seen from the seat and from outside.
+func _crack_windshield(at: Vector3) -> void:
+	if not _cracks.is_empty():
+		return
+	_crack_mat = StandardMaterial3D.new()
+	_crack_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	_crack_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	_crack_mat.cull_mode = BaseMaterial3D.CULL_DISABLED
+	_crack_mat.albedo_color = Color(0.84, 0.88, 0.88, 0.62)
+	_crack_mat.render_priority = 2
+	var rng := RandomNumberGenerator.new()
+	rng.seed = int(crash_damage * 1000.0) + 9
+	var near := 0 if at.x < 0.0 else 1
+	for side in range(2):
+		var web := _spiderweb(rng, Vector2(1.10, 0.94), 1.0 if side == near else 0.55)
+		var middle := Vector3(-0.584 if side == 0 else 0.584, 2.065, -4.362)
+		_add_crack(web, Transform3D(Basis.IDENTITY, middle + Vector3(0.0, 0.0, 0.012)), 4)
+		var face := _outer_glass(middle)
+		if face != Transform3D.IDENTITY:
+			_add_crack(web, face, 2)
+
+
+func _add_crack(web: Mesh, xf: Transform3D, on_layer: int) -> void:
+	var mi := MeshInstance3D.new()
+	mi.name = "WindshieldCrack"
+	mi.mesh = web
+	mi.material_override = _crack_mat
+	mi.layers = on_layer
+	mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	mi.transform = xf
+	visual_pivot.add_child(mi)
+	_cracks.append(mi)
+
+
+## Where the glass of the outer shell is in front of a windshield pane, and how it leans. IDENTITY = not found.
+func _outer_glass(middle: Vector3) -> Transform3D:
+	if exterior_pierce == null or DisplayServer.get_name() == "headless":
+		return Transform3D.IDENTITY
+	var best := Transform3D.IDENTITY
+	var best_z := INF
+	var to_pivot := visual_pivot.global_transform.affine_inverse()
+	var nodes := exterior_pierce.find_children("*", "MeshInstance3D", true, false)
+	nodes.append(exterior_pierce)
+	for node in nodes:
+		var mi := node as MeshInstance3D
+		if mi == null or mi.mesh == null:
+			continue
+		var solid := mi.mesh.generate_triangle_mesh()
+		if solid == null:
+			continue
+		var xf := to_pivot * mi.global_transform
+		var inv := xf.affine_inverse()
+		var from := Vector3(middle.x, middle.y, -6.5)
+		var hit := solid.intersect_ray(inv * from, (inv.basis * Vector3.BACK).normalized())
+		if hit.is_empty():
+			continue
+		var p: Vector3 = xf * (hit["position"] as Vector3)
+		if p.z > -3.6 or p.z >= best_z:
+			continue
+		best_z = p.z
+		var out := (inv.basis.transposed() * (hit["normal"] as Vector3)).normalized()
+		if out.z > 0.0:
+			out = -out
+		if out.z > -0.6:
+			out = Vector3.FORWARD
+		var across := Vector3.UP.cross(out).normalized()
+		best = Transform3D(Basis(across, out.cross(across), out), p + out * 0.02)
+	return best
+
+
+## Cracks running out from one point and the rings that join them, as thin strips in the XY plane.
+static func _spiderweb(rng: RandomNumberGenerator, size: Vector2, share: float) -> Mesh:
+	var half := size * 0.5
+	var hub := Vector2(rng.randf_range(-0.45, 0.45) * half.x, rng.randf_range(-0.5, 0.2) * half.y)
+	var spokes := int(lerpf(8.0, 17.0, share))
+	var rings := int(lerpf(2.0, 6.0, share))
+	var lines: Array[PackedVector2Array] = []
+	for i in range(spokes):
+		var ang := TAU * (float(i) + rng.randf_range(-0.3, 0.3)) / spokes
+		var length := size.x * rng.randf_range(0.45, 1.0) * lerpf(0.55, 1.0, share)
+		var line := PackedVector2Array([hub])
+		for k in range(1, 8):
+			ang += rng.randf_range(-0.13, 0.13)
+			line.append((line[k - 1] + Vector2.from_angle(ang) * length / 7.0).clamp(-half, half))
+		lines.append(line)
+	for r in range(1, rings + 1):
+		for i in range(spokes):
+			if rng.randf() < 0.22:
+				continue
+			var k := mini(r, 7)
+			lines.append(PackedVector2Array([lines[i][k], lines[(i + 1) % spokes][k]]))
+	var st := SurfaceTool.new()
+	st.begin(Mesh.PRIMITIVE_TRIANGLES)
+	for line in lines:
+		for k in range(line.size() - 1):
+			var a := line[k]
+			var b := line[k + 1]
+			if a.distance_squared_to(b) < 1e-6:
+				continue
+			var w := (b - a).orthogonal().normalized() * lerpf(0.0022, 0.0009, clampf(a.distance_to(hub) / size.x, 0.0, 1.0))
+			for q: Vector2 in [a - w, a + w, b + w, a - w, b + w, b - w]:
+				st.add_vertex(Vector3(q.x, q.y, 0.0))
+	return st.commit()
+
+
+## False in photo mode, in staged captures and with the HUD switched off.
+func _hud_shown() -> bool:
+	var host := get_parent()
+	if host == null or host.get("_capture_mode") == true:
+		return false
+	var hud: Variant = host.get("hud")
+	if not is_instance_valid(hud):
+		return true
+	var root: Variant = (hud as Object).get("hud_root")
+	return not bool((hud as Object).call("is_photo_mode")) and not (root is Control and not (root as Control).visible)
+
+
+func _show_relief_hint() -> void:
+	if _relief_layer != null:
+		return
+	_relief_layer = CanvasLayer.new()
+	_relief_layer.name = "ReliefEngineHint"
+	_relief_layer.layer = 12
+	_relief_layer.visible = false
+	add_child(_relief_layer)
+	var box := StyleBoxFlat.new()
+	box.bg_color = Color(0.05, 0.06, 0.08, 0.78)
+	box.border_color = DASH_AMBER
+	box.set_border_width_all(1)
+	box.set_corner_radius_all(16)
+	box.content_margin_left = 20.0
+	box.content_margin_right = 20.0
+	box.content_margin_top = 7.0
+	box.content_margin_bottom = 7.0
+	var hint := Label.new()
+	hint.text = RELIEF_HINT
+	hint.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	hint.add_theme_stylebox_override("normal", box)
+	hint.add_theme_font_size_override("font_size", 17)
+	hint.add_theme_color_override("font_color", Color(1.0, 0.90, 0.72))
+	hint.set_anchors_and_offsets_preset(Control.PRESET_CENTER_TOP)
+	hint.grow_horizontal = Control.GROW_DIRECTION_BOTH
+	hint.offset_top = 152.0          # under the dispatch banner and the radio subtitles
+	_relief_layer.add_child(hint)
+
+
 # --- Fire damage ------------------------------------------------------------------------------------------------
 # Parked in fire the rig fails in the order real ones do: paint blisters, tires burst, the cab alarm sounds, the engine
 # stalls, and at last the rig itself burns. Water stops it at any stage; only repair_fire_damage() undoes it.
@@ -1654,7 +2312,8 @@ func apply_water_cooling(delta: float) -> void:
 
 
 func repair_fire_damage() -> void:
-	## Factory fresh: paint, tires, engine, and every flame, smoke & sound node gone.
+	## Factory fresh: paint, tires, engine, crash damage, and every flame, smoke & sound node gone.
+	_clear_crash_damage()
 	fire_damage_pct = 0.0
 	hull_temp_c = HULL_AMBIENT_C
 	tires_blown.fill(false)
@@ -1682,6 +2341,17 @@ func repair_fire_damage() -> void:
 	_refresh_dash_readout()
 
 
+## Undoes everything fire and crashes have done to the rig, where it stands: dents, glass, lamps, tires, tilt, steam, fire, engine.
+func repair_apparatus() -> void:
+	repair_fire_damage()
+	clear_impact_state()
+
+
+## The relief engine: a sound rig on open road.
+func reset_engine9() -> void:
+	reset_to_clear_road()
+
+
 func get_fire_damage_state() -> Dictionary:
 	var stage := "SOUND"
 	if apparatus_on_fire: stage = "ON FIRE"
@@ -1694,7 +2364,7 @@ func get_fire_damage_state() -> Dictionary:
 		"fire_damage_pct": fire_damage_pct, "hull_temp_c": hull_temp_c, "tires_blown": tires_blown.duplicate(),
 		"tires_blown_count": get_blown_tire_count(), "cab_overheat_alarm": cab_overheat_alarm,
 		"drivetrain_disabled": drivetrain_disabled, "apparatus_on_fire": apparatus_on_fire, "stage": stage,
-		"paint_scorch": _scorch_level(), "corner_drop_m": Array(_tire_drop), "speed_cap_mps": TIRE_SPEED_CAP[get_blown_tire_count()],
+		"paint_scorch": _scorch_level(), "corner_drop_m": Array(_tire_drop), "speed_cap_mps": _tire_cap(),
 		"fire_intensity": _fire_intensity, "hrr_kw": RIG_HRR_KW * _fire_intensity, "fire_pos": get_rig_fire_pos(), "being_cooled": _wet_t > 0.0,
 	}
 
@@ -1764,17 +2434,23 @@ func _advance_fire_damage() -> void:
 	if due > get_blown_tire_count() and _pop_cool <= 0.0:
 		_pop_cool = 0.45
 		_blow_tire(_hottest_tire())
-	if fire_damage_pct >= STALL_PCT and not drivetrain_disabled:
-		drivetrain_disabled = true
-		_drive_accel = 0.0
-		if audio_mgr:                  # has to run after us for the dead engine to stay silent, see _update_fire_damage()
-			audio_mgr.process_priority = maxi(audio_mgr.process_priority, process_priority + 1)
-		_play_fire_sfx("stall", HOOD_POS, 2.0)
-		_update_dash_override()
+	if fire_damage_pct >= STALL_PCT:
+		_stall_engine()
 	if fire_damage_pct >= IGNITE_PCT and hull_temp_c >= IGNITE_C and not apparatus_on_fire and _fire_age < RIG_FIRE_FUEL_S:
 		apparatus_on_fire = true
 		_fire_intensity = 0.35
 		apparatus_ignited.emit(get_rig_fire_pos())
+
+
+func _stall_engine() -> void:
+	if drivetrain_disabled:
+		return
+	drivetrain_disabled = true
+	_drive_accel = 0.0
+	if audio_mgr:                  # has to run after us for the dead engine to stay silent, see _update_fire_damage()
+		audio_mgr.process_priority = maxi(audio_mgr.process_priority, process_priority + 1)
+	_play_fire_sfx("stall", HOOD_POS, 2.0)
+	_update_dash_override()
 
 
 func _hottest_tire() -> int:
@@ -1850,6 +2526,7 @@ func _update_fire_damage(delta: float) -> void:
 		_paint_scorch()
 	if _fx_root != null:
 		_update_fire_fx()
+		_update_crash_fx(delta)
 		_feed_buzzer(delta)
 
 
@@ -1938,7 +2615,7 @@ func _paint_scorch() -> void:
 
 func _bake_fire_assets() -> void:
 	## Worker thread.
-	var out := {"pop": _bake_sfx("pop"), "stall": _bake_sfx("stall"), "hiss": _bake_sfx("hiss")}
+	var out := {"pop": _bake_sfx("pop"), "stall": _bake_sfx("stall"), "hiss": _bake_sfx("hiss"), "crunch": _bake_sfx("crunch"), "knock": _bake_sfx("knock")}
 	out.merge(_bake_scorch_images())
 	_baked = out
 
@@ -2035,6 +2712,22 @@ func _build_fire_fx() -> void:
 	_fx["pop"] = _speaker("TirePop", _baked["pop"], Vector3.ZERO, 22.0, 320.0)
 	_fx["stall"] = _speaker("EngineStall", _baked["stall"], Vector3.ZERO, 9.0, 120.0)
 	_fx["hiss"] = _speaker("SteamHiss", _baked["hiss"], Vector3.ZERO, 8.0, 90.0)
+	# Crash damage
+	var grille := HOOD_POS + Vector3(0.0, 0.05, -0.12)
+	var jet := _emitter("RadiatorSteam", smoke, 84, 3.0, Color(0.95, 0.96, 0.98, 0.62), Vector2(0.8, 3.2), Vector2(1.6, 4.4), grille, Vector3(0.70, 0.28, 0.08))
+	jet.direction = Vector3(0.0, 0.8, -0.6)
+	jet.spread = 26.0
+	_fx["crash_steam"] = jet
+	_fx["crash_smoke"] = _emitter("CrumpledHoodSmoke", smoke, 44, 4.2, Color(0.34, 0.34, 0.35, 0.50), Vector2(0.8, 2.8), Vector2(0.9, 2.2), grille + Vector3(0.0, 0.45, 0.15), Vector3(0.90, 0.15, 0.20))
+	_fx["crash_oil"] = _emitter("BurningOilSmoke", smoke, 56, 4.8, Color(0.05, 0.048, 0.05, 0.80), Vector2(1.0, 3.6), Vector2(1.1, 2.6), grille + Vector3(0.0, -0.25, 0.25), Vector3(0.80, 0.20, 0.25))
+	var sparks := _emitter("CrashSparks", flame, 72, 0.9, Color(1.0, 0.72, 0.30, 1.0), Vector2(0.03, 0.10), Vector2(4.0, 12.0), HOOD_POS, Vector3.ONE * 0.18)
+	sparks.one_shot = true
+	sparks.explosiveness = 0.94
+	sparks.spread = 62.0
+	sparks.gravity = Vector3(0.0, -9.8, 0.0)
+	_fx["crash_sparks"] = sparks
+	_fx["crunch"] = _speaker("CrashCrunch", _baked["crunch"], Vector3.ZERO, 16.0, 260.0)
+	_fx["knock"] = _speaker("RodKnock", _baked["knock"], Vector3.ZERO, 6.0, 70.0)
 
 
 func _free_fire_fx() -> void:
@@ -2053,6 +2746,9 @@ func _notification(what: int) -> void:
 
 
 func _exit_tree() -> void:
+	if _dent_task >= 0:
+		WorkerThreadPool.wait_for_task_completion(_dent_task)
+		_dent_task = -1
 	if _bake_task >= 0:
 		WorkerThreadPool.wait_for_task_completion(_bake_task)
 		_bake_task = -1
@@ -2229,7 +2925,7 @@ func _feed_buzzer(delta: float) -> void:
 static func _bake_sfx(kind: String) -> AudioStreamWAV:
 	var rng := RandomNumberGenerator.new()
 	rng.seed = 909
-	var n := int({"pop": 1.0, "stall": 2.1, "hiss": 0.9}[kind] * SFX_RATE)
+	var n := int({"pop": 1.0, "stall": 2.1, "hiss": 0.9, "crunch": 1.5, "knock": 0.16}[kind] * SFX_RATE)
 	var pcm := PackedByteArray()
 	pcm.resize(n * 2)
 	var low := 0.0
@@ -2253,6 +2949,20 @@ static func _bake_sfx(kind: String) -> AudioStreamWAV:
 			beat_age += 1.0 / SFX_RATE
 			low += (w - low) * 0.06
 			s = (sin(TAU * 62.0 * beat_age) * 0.8 + low * 2.6) * exp(-beat_age / 0.035) + (w - low) * 0.10 * smoothstep(0.3, 1.2, t) * (1.0 - t / 2.1)
+		elif kind == "crunch":
+			# The slam, then sheet steel folding in ever smaller jerks, and glass and trim landing
+			beat += 1.0 / SFX_RATE
+			if beat >= lerpf(0.018, 0.11, t / 1.5) * (0.6 + 0.8 * beat_age) and t > 0.03:
+				beat = 0.0
+				beat_age = rng.randf()
+			low += (w - low) * 0.12
+			s = (sin(TAU * (41.0 * t + 0.9 * (1.0 - exp(-t / 0.04)))) * 1.7 + low * 4.0) * exp(-t / 0.13) + w * exp(-t / 0.012) * 1.4
+			s += (low * 2.4 + sin(TAU * lerpf(310.0, 720.0, beat_age) * beat) * 0.35) * exp(-beat / 0.022) * exp(-t / 0.42) * 1.5
+			s += (w - low) * 0.16 * smoothstep(0.15, 0.4, t) * exp(-(t - 0.15) / 0.35)
+			s = tanh(s * 1.3)
+		elif kind == "knock":
+			low += (w - low) * 0.25
+			s = (sin(TAU * 148.0 * t) * 0.9 + sin(TAU * 395.0 * t) * 0.45 + low * 0.9) * exp(-t / 0.018)
 		else:
 			low += (w - low) * 0.35
 			s = (w - low) * 0.45 * sin(PI * t / 0.9)

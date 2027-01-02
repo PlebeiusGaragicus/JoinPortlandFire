@@ -1,12 +1,17 @@
 import * as THREE from "three";
 import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
 import { DRACOLoader } from "three/addons/loaders/DRACOLoader.js";
+import { mergeGeometries } from "three/addons/utils/BufferGeometryUtils.js";
 import { ARTERIAL_CORRIDORS } from "./world.js";
 
 const DRACO_DECODER_URL = "https://www.gstatic.com/draco/versioned/decoders/1.5.7/";
 
 const AIRBAG_NAMES = new Set(["Airbag_Driver", "Airbag_Passenger", "Airbag_Curtain"]);
 const WHEEL_NAMES = ["Wheel_FL", "Wheel_FR", "Wheel_RL", "Wheel_RR"];
+
+const PAINTED_PART = /chassis|body|door|hood|trunk|bumper|fender|roof/i;
+const PAINTED_MATERIAL = /paint|body|exterior/i;
+const UNPAINTED_MATERIAL = /glass|window|chrome|tire|rubber|black|interior|light|trim/i;
 
 const PAINT_HEX = {
   forest_green: 0x244736,
@@ -52,6 +57,42 @@ export const FLEET_SPECS = {
   v15_car_sprinter_van: { label: "Mercedes Sprinter Van", group: "civilian", w: 2.16, h: 2.68, len: 5.93, massKg: 2650, rigidity: 1.25, speed: 10.4, paints: ["pearl_white", "metallic_silver", "charcoal_graphite", "midnight_navy"] },
 };
 
+// Engine 9's body for every collision: half width, half length, and the circles that stand in for it against walls and cars
+const RIG_HALF_W = 1.29;
+const RIG_HALF_L = 4.7;
+const RIG_CIRCLES = [3.4, 1.13, -1.13, -3.4];
+const RIG_CIRCLE_R = 1.3;
+const RIG_MASS_KG = 18500;
+const RIG_VALUE_USD = 850000;
+const RIG_REPAIR_USD = 3200;   // per hull point
+
+// Hull percentages at which something else on the rig gives up
+const HULL_STEAM = 65;
+const HULL_TIRE_1 = 55;
+const HULL_LIGHTS = 45;
+const HULL_TIRE_2 = 30;
+const HULL_RELIEF = 15;
+const HULL_STALL = 10;
+
+/* Roadside props. r: radius, shear: speed (m/s) from which it gives way, below that it is solid. keep: share of the speed left,
+   hull: [fixed, per m/s] damage to the rig, fall: topples over this height, fly: thrown clear, flat: squashed where it stands. */
+const PROP_HITS = {
+  power_poles: { r: 0.17, shear: 7.0, keep: 0.6, hull: [7, 1.35], cost: 18500, label: "PGE utility pole", wood: true },
+  streetlights: { r: 0.13, shear: 3.5, keep: 0.84, hull: [1.5, 0.45], cost: 6800, label: "PBOT LED streetlight", fall: 8.4 },
+  signal_gantries: { r: 0.16, shear: 7.5, keep: 0.62, hull: [5, 1.0], cost: 86000, label: "PBOT traffic signal mast", fall: 7.6 },
+  lot_poles: { r: 0.13, shear: 4.0, keep: 0.82, hull: [1.5, 0.5], cost: 4200, label: "parking lot light pole", fall: 6.5 },
+  signs_stop: { r: 0.06, shear: 0, keep: 0.985, hull: [0.4, 0.05], cost: 420, label: "stop sign", fall: 2.7 },
+  signs_speed20: { r: 0.06, shear: 0, keep: 0.985, hull: [0.4, 0.05], cost: 380, label: "speed limit sign", fall: 2.7 },
+  signs_streetname: { r: 0.07, shear: 0, keep: 0.985, hull: [0.4, 0.05], cost: 460, label: "street name sign", fall: 3.4 },
+  fences_cedar: { r: 0.25, shear: 1.0, keep: 0.95, hull: [0.4, 0.1], cost: 640, label: "cedar fence", fall: 1.8, wood: true },
+  curb_bins: { r: 0.3, shear: 0, keep: 0.985, hull: [0.1, 0.03], cost: 95, label: "roll cart", fly: true },
+  hedges_boxwood: { r: 0.3, shear: 0, keep: 0.97, hull: [0, 0.02], cost: 260, label: "boxwood hedge", flat: true },
+  bushes: { r: 0.25, shear: 0, keep: 0.985, hull: [0, 0], cost: 0, label: "", flat: true },
+  tree: { r: 0.3, shear: 5.5, keep: 0.45, hull: [6, 1.1], cost: 5200, label: "street tree" },
+};
+
+const UP = new THREE.Vector3(0, 1, 0);
+
 const CIVIC_LINEUP_IDS = [
   "v15_ppb_interceptor",
   "v15_ppb_sert_bearcat",
@@ -78,6 +119,37 @@ const CIVILIAN_LINEUP_IDS = [
 
 function clamp(v, lo, hi) {
   return v < lo ? lo : v > hi ? hi : v;
+}
+
+function smoothstep(e0, e1, x) {
+  const t = clamp((x - e0) / (e1 - e0), 0, 1);
+  return t * t * (3 - 2 * t);
+}
+
+// Continuous in position, so vertices that share a place move together and the dented panels never tear
+function dentNoise(x, y, z) {
+  return 0.5 + 0.5 * Math.sin(x * 4.1 + Math.sin(y * 3.3) * 2.0 + z * 2.7) * Math.cos(y * 5.1 - x * 2.3);
+}
+
+function softSpriteTexture(stops, lumps = 0) {
+  const c = document.createElement("canvas");
+  c.width = c.height = 128;
+  const ctx = c.getContext("2d");
+  const blob = (x, y, r, alpha) => {
+    const g = ctx.createRadialGradient(x, y, 0, x, y, r);
+    for (const [at, rgb, a] of stops) g.addColorStop(at, `rgba(${rgb}, ${a * alpha})`);
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, 128, 128);
+  };
+  if (!lumps) blob(64, 64, 62, 1);
+  for (let i = 0; i < lumps; i++) {
+    const a = i * 2.4;
+    const d = 8 + ((i * 37) % 22);
+    blob(64 + Math.cos(a) * d, 64 + Math.sin(a) * d, 26 + ((i * 13) % 14), 0.5);
+  }
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
 }
 
 export class AssetLoader {
@@ -183,14 +255,22 @@ export class VehicleSystem {
       strobeLightL: null,
       strobeLightR: null,
       wheels: [],
-      damage: 0,
+      damage: 0,               // hull = 100 - damage
       fireHeat: 0,
-      blownTireLean: 0,
+      tires: { front: 0, rear: 0 }, // side of a blown tire: -1 left, 1 right, 0 intact
+      tirePitch: 0,
+      tireRoll: 0,
+      tireDrop: 0,
+      crumple: 0,              // metres the nose is pushed in
+      crumpleSide: 0,
+      deadLight: 0,            // side of the headlight that broke
+      stalled: false,
       impactCooldown: 0,
-      damageSmokeTimer: 0,
+      steamTimer: 0,
+      rimTimer: 0,
     };
     this.cameraShake = 0;
-    this.onImpact = null;
+    this.onIncident = null;    // ({ type, description, severity, cost }) => Service Record
     this.fxGroup = new THREE.Group();
     this.fxGroup.name = "Portland_Crash_Destruction_FX";
     this.scene.add(this.fxGroup);
@@ -200,29 +280,46 @@ export class VehicleSystem {
     this.crashFires = [];
     this.hydrantGeysers = [];
     this.shearedHydrants = new Set();
-    this.fallenTrees = [];
-    this.felledTrees = new Set();
+    this.fallers = [];       // poles, signs, trees and fences on their way down
+    this.tumblers = [];      // roll carts in the air
+    this.arcs = [];          // live 12.4 kV wire ends on the ground
+    this.looseCars = [];     // parked cars that were hit and now obey crash physics
     this.busCasualties = [];
+    this._near = [];
     this._fxGeos = {
       spark: new THREE.BoxGeometry(0.11, 0.11, 0.36),
       panel: new THREE.BoxGeometry(0.95, 0.08, 0.65),
-      puff: new THREE.DodecahedronGeometry(0.55, 0),
-      flame: new THREE.ConeGeometry(0.45, 1.35, 6),
       airbag: new THREE.SphereGeometry(0.32, 8, 6),
       puddle: new THREE.CircleGeometry(1.35, 14),
       geyserJet: new THREE.CylinderGeometry(0.14, 0.34, 11.5, 10, 1, true),
       geyserMist: new THREE.DodecahedronGeometry(0.95, 1),
+      splinter: new THREE.ConeGeometry(0.035, 0.5, 4),
+      stump: new THREE.CylinderGeometry(0.15, 0.17, 0.5, 9).translate(0, 0.22, 0),
+      spike: new THREE.ConeGeometry(0.05, 0.42, 4).translate(0, 0.16, 0),
     };
     this._fxMats = {
-      spark: new THREE.MeshBasicMaterial({ color: 0xffb703 }),
+      // Colours above 1 are what the bloom pass picks up
+      spark: new THREE.MeshBasicMaterial({ color: new THREE.Color(4.2, 2.3, 0.5) }),
+      arcSpark: new THREE.MeshBasicMaterial({ color: new THREE.Color(2.6, 4.2, 7.5) }),
+      arcLine: new THREE.LineBasicMaterial({ color: new THREE.Color(4, 6.5, 11) }),
+      wood: new THREE.MeshStandardMaterial({ color: 0x9a7648, roughness: 0.95 }),
+      bark: new THREE.MeshStandardMaterial({ color: 0x4a3524, roughness: 0.95 }),
+      wire: new THREE.LineBasicMaterial({ color: 0x15181c }),
       steam: new THREE.MeshStandardMaterial({ color: 0xe2e8f0, transparent: true, opacity: 0.55, depthWrite: false, roughness: 1.0 }),
-      smoke: new THREE.MeshStandardMaterial({ color: 0x1e2024, transparent: true, opacity: 0.68, depthWrite: false, roughness: 1.0 }),
-      flame: new THREE.MeshBasicMaterial({ color: 0xff5a00, transparent: true, opacity: 0.88, depthWrite: false }),
       airbag: new THREE.MeshStandardMaterial({ color: 0xf8fafc, roughness: 0.9 }),
       oil: new THREE.MeshStandardMaterial({ color: 0x0a0d12, roughness: 0.12, metalness: 0.4, transparent: true, opacity: 0.82 }),
       blood: new THREE.MeshStandardMaterial({ color: 0x7f1116, roughness: 0.25, transparent: true, opacity: 0.85 }),
       water: new THREE.MeshStandardMaterial({ color: 0xbae6fd, emissive: 0x38bdf8, emissiveIntensity: 0.35, transparent: true, opacity: 0.72, depthWrite: false, side: THREE.DoubleSide }),
     };
+    this._puffTex = softSpriteTexture([[0, "255, 255, 255", 0.9], [0.5, "255, 255, 255", 0.34], [1, "255, 255, 255", 0]], 9);
+    this._flameTex = softSpriteTexture([[0, "255, 236, 170", 1], [0.3, "255, 150, 40", 0.8], [0.7, "225, 55, 8", 0.28], [1, "120, 10, 0", 0]]);
+    this._arcTex = softSpriteTexture([[0, "255, 255, 255", 1], [0.12, "190, 220, 255", 0.9], [0.4, "90, 150, 255", 0.25], [1, "40, 90, 255", 0]]);
+    // One light for arcs and engine fires, there from the start: adding a light later would recompile every shader in the city
+    this.fxLight = new THREE.PointLight(0x9cc4ff, 0, 46, 1.6);
+    this.fxGroup.add(this.fxLight);
+    this.arcFlash = 0;
+    this.arcPos = new THREE.Vector3();
+
     this.engine9.root.name = "Playable_Pierce_Engine_9";
     this.engine9.cockpitGroup.name = "Engine9_Cockpit_AAA_Container";
     this.engine9.cockpitGroup.visible = false;
@@ -237,7 +334,14 @@ export class VehicleSystem {
     this.engine9.root.position.copy(this.engine9.pos);
     this.engine9.root.rotation.y = this.engine9.yaw;
 
+    this._tmpNormal = new THREE.Vector3();
+    this._tmpFwd = new THREE.Vector3();
+    this._tmpRight = new THREE.Vector3();
+    this._tmpHit = new THREE.Vector3();
+    this._tmpPush = new THREE.Vector3();
+
     this._buildEngine9EmergencyLights();
+    this._buildEngine9DamageParts();
     this._mountEngine9Fallback();
     this._buildCockpitWheelAndMDT();
 
@@ -255,10 +359,6 @@ export class VehicleSystem {
     this.showcaseSlots = new Map();
     this._spawnInitialTrafficSlots();
     this._initShowcaseSlots();
-
-    this._tmpNormal = new THREE.Vector3();
-    this._tmpFwd = new THREE.Vector3();
-    this._tmpRight = new THREE.Vector3();
   }
 
   // ---- Playable Pierce Engine 9 Setup & Emergency Lightbar ----
@@ -297,6 +397,7 @@ export class VehicleSystem {
     const hlR = new THREE.Mesh(hlGeo, hlMatR);
     hlR.position.set(0.88, 1.05, -4.68);
     bp.add(hlL, hlR);
+    this.engine9.headlights = [hlL, hlR];
     this.engine9.wigWagL = hlMatL;
     this.engine9.wigWagR = hlMatR;
 
@@ -306,6 +407,101 @@ export class VehicleSystem {
     this.engine9.strobeLightR = new THREE.PointLight(0x93c5fd, 14, 24, 1.8);
     this.engine9.strobeLightR.position.set(0.9, 3.35, -3.15);
     bp.add(this.engine9.strobeLightL, this.engine9.strobeLightR);
+  }
+
+  // ---- What a wrecked Engine 9 shows: cracked windshield, engine-bay fire, contact shadow ----
+  _buildEngine9DamageParts() {
+    const e9 = this.engine9;
+    const c = document.createElement("canvas");
+    c.width = 1024;
+    c.height = 420;
+    const ctx = c.getContext("2d");
+    let seed = 91;
+    const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+    ctx.lineCap = "round";
+    for (const [ox, oy, reach] of [[300, 210, 420], [745, 150, 330]]) {
+      const rays = [];
+      for (let i = 0; i < 19; i++) {
+        let a = (i / 19) * Math.PI * 2 + rnd() * 0.2;
+        const pts = [[ox, oy]];
+        const len = reach * (0.35 + rnd() * 0.65);
+        for (let d = 0; d < len; d += 22 + rnd() * 20) {
+          a += (rnd() - 0.5) * 0.24;
+          const [px, py] = pts[pts.length - 1];
+          pts.push([px + Math.cos(a) * 28, py + Math.sin(a) * 28]);
+        }
+        rays.push(pts);
+        ctx.strokeStyle = `rgba(236, 244, 250, ${0.5 + rnd() * 0.45})`;
+        ctx.lineWidth = 0.8 + rnd() * 1.7;
+        ctx.beginPath();
+        pts.forEach(([x, y], k) => (k ? ctx.lineTo(x, y) : ctx.moveTo(x, y)));
+        ctx.stroke();
+      }
+      // Rings between neighbouring rays make the spider web
+      ctx.lineWidth = 0.9;
+      for (let ring = 1; ring < 8; ring++) {
+        for (let i = 0; i < rays.length; i++) {
+          const p0 = rays[i][ring];
+          const p1 = rays[(i + 1) % rays.length][ring];
+          if (!p0 || !p1 || rnd() < 0.25) continue;
+          ctx.strokeStyle = `rgba(226, 238, 248, ${0.65 - ring * 0.06})`;
+          ctx.beginPath();
+          ctx.moveTo(p0[0], p0[1]);
+          ctx.lineTo(p1[0], p1[1]);
+          ctx.stroke();
+        }
+      }
+      const g = ctx.createRadialGradient(ox, oy, 2, ox, oy, 62);
+      g.addColorStop(0, "rgba(214, 224, 232, 0.5)");
+      g.addColorStop(1, "rgba(246, 250, 253, 0)");
+      ctx.fillStyle = g;
+      ctx.fillRect(ox - 62, oy - 62, 124, 124);
+    }
+    const tex = new THREE.CanvasTexture(c);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.anisotropy = 8;
+    e9.crack = new THREE.Mesh(
+      new THREE.PlaneGeometry(2.16, 0.86),
+      new THREE.MeshStandardMaterial({ map: tex, color: 0x98a4ad, transparent: true, depthWrite: false, side: THREE.DoubleSide, roughness: 0.6, envMapIntensity: 0.4, polygonOffset: true, polygonOffsetFactor: -2 })
+    );
+    e9.crack.visible = false;
+    e9.crack.renderOrder = 3;
+    e9.windshieldZ = -4.72;
+    e9.crack.position.set(0, 2.2, e9.windshieldZ);
+    e9.bodyPivot.add(e9.crack);
+
+    e9.fireGroup = this._makeFlames(16, 1.15);
+    e9.fireGroup.position.set(0, 1.0, -4.5);
+    e9.fireGroup.visible = false;
+    e9.bodyPivot.add(e9.fireGroup);
+
+    e9.contactShadow = new THREE.Mesh(this.world.contactShadowGeometry(2.58, 9.4), this.world.contactShadowMaterial());
+    e9.root.add(e9.contactShadow);
+
+    e9.scorch = { uDamage: { value: 0 }, uSoot: { value: 0 } };
+  }
+
+  _makeFlames(count, size) {
+    const g = new THREE.Group();
+    for (let i = 0; i < count; i++) {
+      const sp = new THREE.Sprite(new THREE.SpriteMaterial({
+        map: this._flameTex, color: new THREE.Color(3.4, 2.0, 1.0), transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+      }));
+      sp.userData = { x: (((i * 0.618) % 1) - 0.5) * 2.0 * size, z: (((i * 0.382) % 1) - 0.5) * 0.7 * size, phase: (i * 0.37) % 1, size };
+      g.add(sp);
+    }
+    return g;
+  }
+
+  _animateFlames(group, time) {
+    for (const sp of group.children) {
+      const u = sp.userData;
+      const t = (time * 1.5 + u.phase) % 1;
+      sp.position.set(u.x * (1 - t * 0.6) + Math.sin(time * 9 + u.phase * 20) * 0.07, t * 1.7 * u.size, u.z * (1 - t * 0.5));
+      const w = (0.85 - t * 0.55) * u.size;
+      sp.scale.set(w, w * 1.7, 1);
+      sp.material.opacity = Math.min(1, t * 6) * (1 - t) * 0.95;
+    }
   }
 
   // ---- Real 3D Pierce Enforcer Rotating Steering Wheel + Illuminated BOEC MDT CAD Display ----
@@ -604,7 +800,224 @@ export class VehicleSystem {
 
     this.engine9.model = gltfScene;
     this.engine9.model.visible = !this.engine9.inCockpitView;
+    this._prepareEngine9Dents(gltfScene);
     this.engine9.bodyPivot.add(gltfScene);
+    this._applyEngine9Crumple();
+  }
+
+  // Keeps the undamaged nose, so it can be dented step by step and come back new, and lets the paint blacken from the front
+  _prepareEngine9Dents(model) {
+    const e9 = this.engine9;
+    e9.dents = [];
+    model.updateMatrixWorld(true); // not parented yet: matrixWorld is mesh -> rig
+    const v = new THREE.Vector3();
+    let glassZ = 0;
+    const patched = new Set();
+    model.traverse((o) => {
+      if (!o.isMesh) return;
+      const pos = o.geometry.attributes.position;
+      const nor = o.geometry.attributes.normal;
+      const rig = new Float32Array(pos.count * 3);
+      const nose = [];
+      for (let i = 0; i < pos.count; i++) {
+        v.fromBufferAttribute(pos, i).applyMatrix4(o.matrixWorld);
+        v.toArray(rig, i * 3);
+        if (v.z < -2.9) nose.push(i);
+        if (v.y > 1.95 && v.y < 2.5 && Math.abs(v.x) < 0.9) glassZ = Math.min(glassZ, v.z);
+      }
+      o.geometry.setAttribute("aRig", new THREE.BufferAttribute(rig, 3));
+      e9.dents.push({
+        pos, nor, rig, nose,
+        normal0: nor ? Float32Array.from(nose.flatMap((i) => [nor.getX(i), nor.getY(i), nor.getZ(i)])) : null,
+        toMesh: o.matrixWorld.clone().invert(),
+      });
+      for (const m of Array.isArray(o.material) ? o.material : [o.material]) {
+        if (!m || patched.has(m)) continue;
+        patched.add(m);
+        this._patchScorch(m);
+      }
+    });
+    if (glassZ < -3.5) e9.windshieldZ = glassZ - 0.03;
+  }
+
+  _patchScorch(mat) {
+    mat.onBeforeCompile = (shader) => {
+      Object.assign(shader.uniforms, this.engine9.scorch);
+      shader.vertexShader = shader.vertexShader
+        .replace("#include <common>", "#include <common>\nattribute vec3 aRig;\nvarying vec3 vRig;")
+        .replace("#include <begin_vertex>", "#include <begin_vertex>\nvRig = aRig;");
+      shader.fragmentShader = shader.fragmentShader
+        .replace("#include <common>", `#include <common>
+          varying vec3 vRig;
+          uniform float uDamage;
+          uniform float uSoot;
+          float rigHash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+          float rigNoise(vec2 p) {
+            vec2 i = floor(p);
+            vec2 f = fract(p);
+            f = f * f * (3.0 - 2.0 * f);
+            return mix(mix(rigHash(i), rigHash(i + vec2(1, 0)), f.x), mix(rigHash(i + vec2(0, 1)), rigHash(i + vec2(1, 1)), f.x), f.y);
+          }`)
+        .replace("#include <map_fragment>", `#include <map_fragment>
+          float rigBlotch = rigNoise(vRig.xy * 2.3 + vRig.z * 1.7) * 0.6 + rigNoise(vRig.zy * 7.0 + vRig.x * 5.0) * 0.4;
+          // Soot creeps back from the engine bay. Scrapes run along the sides and across the bumper
+          float rigSoot = smoothstep(-1.2 - 2.2 * (1.0 - uSoot), -4.7, vRig.z) * smoothstep(0.75 - uSoot * 0.75, 1.05 - uSoot * 0.6, rigBlotch);
+          float rigScrape = smoothstep(0.7, 0.86, rigNoise(vec2(vRig.y * 34.0, vRig.z * 1.3 + vRig.x * 1.1)))
+            * smoothstep(1.9, 0.7, vRig.y) * smoothstep(-1.0, -4.6, vRig.z) * uDamage;
+          diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.34, 0.33, 0.32), rigScrape * 0.75);
+          diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.012, 0.011, 0.010), clamp(rigSoot, 0.0, 0.94));`)
+        .replace("#include <roughnessmap_fragment>", "#include <roughnessmap_fragment>\nroughnessFactor = mix(roughnessFactor, 0.95, clamp(rigSoot + rigScrape * 0.5, 0.0, 1.0));");
+    };
+    mat.customProgramCacheKey = () => "station9-e9-scorch";
+    mat.needsUpdate = true;
+  }
+
+  // The nose folds in, deeper on the side that took the hits. The bumper hangs bent below it.
+  _applyEngine9Crumple() {
+    const e9 = this.engine9;
+    const depth = e9.crumple;
+    const side = e9.crumpleSide;
+    const v = new THREE.Vector3();
+    const n = new THREE.Vector3();
+    for (const d of e9.dents || []) {
+      d.nose.forEach((i, k) => {
+        const x = d.rig[i * 3];
+        const y = d.rig[i * 3 + 1];
+        const z = d.rig[i * 3 + 2];
+        const w = smoothstep(-2.9, -4.6, z);
+        const dent = dentNoise(x * 1.4, y * 1.3, z);
+        const lean = 1 + 0.55 * side * (x / RIG_HALF_W);
+        const low = smoothstep(2.3, 1.0, y); // a wall meets the bumper first, the cab roof moves least
+        v.set(x, y, z);
+        v.z += depth * w * lean * (0.35 + 0.4 * low + 0.45 * dent);
+        v.x += depth * w * 0.22 * (dentNoise(y * 1.7, z, x) - 0.5);
+        v.y -= depth * w * 0.16 * dent;
+        if (y < 1.0 && z < -4.2) {
+          const bent = (side * x) / RIG_HALF_W;
+          v.y -= depth * 0.3 * Math.max(0, bent + 0.25);
+          v.z += depth * 0.35 * Math.max(0, -bent) - depth * 0.12;
+        }
+        v.y = Math.max(v.y, 0.12);
+        v.applyMatrix4(d.toMesh);
+        d.pos.setXYZ(i, v.x, v.y, v.z);
+        if (d.normal0) {
+          n.fromArray(d.normal0, k * 3);
+          const rough = depth * w * 2.4;
+          n.x += (dentNoise(x * 3.1, y * 2.7, z) - 0.5) * rough;
+          n.y += (dentNoise(y * 3.3, x * 2.9, z) - 0.5) * rough;
+          n.normalize();
+          d.nor.setXYZ(i, n.x, n.y, n.z);
+        }
+      });
+      d.pos.needsUpdate = true;
+      if (d.nor) d.nor.needsUpdate = true;
+    }
+    if (!e9.dents?.length && e9.model) {
+      e9.model.scale.z = 1 - depth * 0.07;
+      e9.model.position.z = depth * 0.33;
+    }
+    // Lamps and glass ride on the displaced nose
+    (e9.headlights || []).forEach((h, i) => {
+      const s = i ? 1 : -1;
+      h.position.z = -4.68 + depth * (0.85 + 0.45 * side * s);
+      h.rotation.z = depth * 0.5 * (side === s ? s : 0);
+    });
+    if (e9.crack) e9.crack.position.z = e9.windshieldZ + depth * 0.5;
+    if (e9.fireGroup) e9.fireGroup.position.z = -4.75 + depth * 0.55;
+  }
+
+  // ---- Hull damage: every hit on Engine 9 goes through here ----
+  get hull() {
+    return Math.max(0, 100 - this.engine9.damage);
+  }
+
+  /**
+   * amount: hull points. normalSpeed: m/s into the obstacle, folds the nose when front is set. side: -1 left, 1 right.
+   * Returns what broke, as text for the incident.
+   */
+  _damageEngine9(amount, { normalSpeed = 0, front = false, side = 0 } = {}) {
+    const e9 = this.engine9;
+    const before = this.hull;
+    e9.damage = clamp(e9.damage + amount, 0, 100);
+    const hull = this.hull;
+    const s = side || (Math.random() < 0.5 ? -1 : 1);
+    const broke = [];
+    if (front && normalSpeed > 1.5) {
+      e9.crumpleSide = clamp(e9.crumpleSide * 0.6 + side * 0.5, -1, 1);
+      e9.crumple = Math.min(0.95, e9.crumple + normalSpeed * 0.02);
+      this._applyEngine9Crumple();
+    }
+    const crossed = (limit) => before > limit && hull <= limit;
+    if (crossed(HULL_STEAM)) broke.push("radiator holed");
+    if (!e9.tires.front && (crossed(HULL_TIRE_1) || (front && normalSpeed > 13))) this._blowTire("front", s, broke);
+    if (crossed(HULL_LIGHTS)) {
+      e9.deadLight = s;
+      broke.push("headlight and lightbar failing");
+    }
+    if (!e9.tires.rear && crossed(HULL_TIRE_2)) this._blowTire("rear", e9.tires.front || s, broke);
+    if (crossed(HULL_STALL)) {
+      e9.stalled = true;
+      broke.push("engine dead and burning");
+      this.audio?.playTireBlow?.();
+    }
+    if (before > 0 && hull <= 0) broke.push("TOTALED");
+    this._syncEngine9DamageLook();
+    return broke;
+  }
+
+  _blowTire(axle, side, broke) {
+    this.engine9.tires[axle] = side;
+    broke.push(`${axle} ${side < 0 ? "left" : "right"} tire blown`);
+    this.audio?.playTireBlow?.();
+    this.cameraShake = Math.max(this.cameraShake, 0.4);
+  }
+
+  _syncEngine9DamageLook() {
+    const e9 = this.engine9;
+    const hull = this.hull;
+    e9.crack.visible = hull <= 78;
+    e9.crack.material.opacity = hull <= 50 ? 1 : 0.6;
+    e9.scorch.uDamage.value = clamp(e9.damage / 60, 0, 1);
+    e9.scorch.uSoot.value = clamp(Math.max((e9.damage - 25) / 75, (e9.fireHeat - 20) / 90), 0, 1);
+    e9.fireGroup.visible = e9.stalled;
+    // A flat drops its corner about 17 cm onto the rim. Nose down and left side down are -x and +z rotations of the body
+    const { front, rear } = e9.tires;
+    e9.tirePitch = (front ? -0.03 : 0) + (rear ? 0.03 : 0);
+    e9.tireRoll = -(front + rear) * 0.042;
+    e9.tireDrop = (front ? 0.07 : 0) + (rear ? 0.07 : 0);
+  }
+
+  /** Bare hull percentage and repair bill of one hit, appended to what was hit. */
+  _logIncident(type, what, { hullLoss = 0, cost = 0, broke = [], severity = null } = {}) {
+    const bill = cost + hullLoss * RIG_REPAIR_USD;
+    const level = severity || (this.hull <= HULL_RELIEF || bill > 250000 ? "critical" : bill > 60000 ? "major" : bill > 6000 ? "moderate" : "minor");
+    const detail = broke.length ? `, ${broke.join(", ")}` : "";
+    const hull = hullLoss >= 0.5 || broke.length ? ` (hull ${Math.round(this.hull)}%${detail})` : "";
+    this.onIncident?.({ type, description: `${what}${hull}`, severity: level, cost: Math.round(bill / 10) * 10 });
+  }
+
+  _hitFx(level, pos, sparks = 14) {
+    this.cameraShake = Math.max(this.cameraShake, clamp(level, 0.12, 0.98));
+    this.audio?.playCrashImpact?.(clamp(level, 0.15, 1));
+    if (sparks) this._spawnSparks(pos, sparks);
+  }
+
+  /** Fresh rig on the nearest traffic lane, clear of whatever wrecked the last one. */
+  dispatchReliefEngine9() {
+    const e9 = this.engine9;
+    let best = null;
+    let bestD = 90;
+    for (const lane of this.lanes) {
+      for (let s = 0; s < lane.totalLen; s += 6) {
+        const p = this._sampleLane(lane, s);
+        const d = Math.hypot(p.x - e9.pos.x, p.z - e9.pos.z);
+        if (d >= bestD || this.trafficAgents.some((a) => a.mounted && Math.hypot(a.root.position.x - p.x, a.root.position.z - p.z) < 10)) continue;
+        best = p;
+        bestD = d;
+      }
+    }
+    if (best) this.resetEngine9(best.x, best.z, best.yaw);
+    else this.resetEngine9();
   }
 
   // ---- Vehicle Template Normalization & Clearcoat PBR Material Crafting ----
@@ -660,11 +1073,50 @@ export class VehicleSystem {
     });
 
     wrapper.add(inner);
+    this._mergeStaticParts(wrapper);
     this.templates.set(id, wrapper);
     this.fleetLoadedCount = this.templates.size;
 
     this._populateShowcaseSlot(id);
     this._upgradeTrafficWithTemplate(id);
+  }
+
+  // A car arrives as dozens of meshes. Whatever never moves on its own becomes one mesh per material, painted parts apart
+  _mergeStaticParts(wrapper) {
+    wrapper.updateMatrixWorld(true);
+    const moving = (o) => {
+      for (let n = o; n && n !== wrapper; n = n.parent) {
+        if (!n.visible || WHEEL_NAMES.includes(n.name) || AIRBAG_NAMES.has(n.name) || /^Strobe_/.test(n.name)) return true;
+      }
+      return false;
+    };
+    const groups = new Map();
+    wrapper.traverse((o) => {
+      if (!o.isMesh || o.isSkinnedMesh || Array.isArray(o.material) || o.geometry.morphAttributes?.position || moving(o)) return;
+      const painted = PAINTED_PART.test(o.name) || PAINTED_MATERIAL.test(o.material.name || "");
+      const key = `${o.material.uuid}|${painted}|${Object.keys(o.geometry.attributes).sort().join()}`;
+      if (!groups.has(key)) groups.set(key, { painted, list: [] });
+      groups.get(key).list.push(o);
+    });
+    for (const { painted, list } of groups.values()) {
+      if (list.length < 2) continue;
+      const parts = list.map((o) => {
+        const g = o.geometry.clone().applyMatrix4(o.matrixWorld);
+        return g.index ? g.toNonIndexed() : g;
+      });
+      const merged = mergeGeometries(parts, false);
+      if (!merged) continue; // mixed attribute types: keep the separate meshes
+      const mesh = new THREE.Mesh(merged, list[0].material);
+      mesh.name = painted ? "Body_Merged" : "Static_Merged";
+      mesh.castShadow = true;
+      mesh.receiveShadow = true;
+      wrapper.add(mesh);
+      for (const o of list) {
+        // Its children may still be needed, a wheel for example
+        if (o.children.length) o.geometry = new THREE.BufferGeometry();
+        else o.removeFromParent();
+      }
+    }
   }
 
   _cloneVehicleInstance(id, paintIdx = 0) {
@@ -695,9 +1147,8 @@ export class VehicleSystem {
       if (o.name === "Strobe_Blue") strobeBlue = o;
 
       if (o.isMesh && o.material) {
-        const isBodyPart = /chassis|body|door|hood|trunk|bumper|fender|roof/i.test(o.name) ||
-          (o.material.name && /paint|body|exterior/i.test(o.material.name));
-        if (paintColor && isBodyPart && !/glass|window|chrome|tire|rubber|black|interior|light|trim/i.test(o.material.name || "")) {
+        const isBodyPart = PAINTED_PART.test(o.name) || PAINTED_MATERIAL.test(o.material.name || "");
+        if (paintColor && isBodyPart && !UNPAINTED_MATERIAL.test(o.material.name || "")) {
           const m = o.material.clone();
           m.color.copy(paintColor);
           m.roughness = Math.min(m.roughness ?? 0.3, 0.24);
@@ -722,6 +1173,8 @@ export class VehicleSystem {
       tl.position.set(side * halfW, ly, box.max.z + 0.02);
       clone.add(tl);
     }
+
+    clone.add(new THREE.Mesh(this.world.contactShadowGeometry(spec.w, spec.len ?? 4.8), this.world.contactShadowMaterial()));
 
     return { mesh: clone, wheels, strobeRed, strobeBlue, spec };
   }
@@ -965,8 +1418,14 @@ export class VehicleSystem {
     e9.bodyPivot.rotation.set(0, 0, 0);
     e9.damage = 0;
     e9.fireHeat = 0;
-    e9.blownTireLean = 0;
-    e9.bodyPivot.scale.set(1, 1, 1);
+    e9.tires.front = 0;
+    e9.tires.rear = 0;
+    e9.deadLight = 0;
+    e9.stalled = false;
+    e9.crumple = 0;
+    e9.crumpleSide = 0;
+    this._applyEngine9Crumple();
+    this._syncEngine9DamageLook();
   }
 
   consumeCameraShake(dt) {
@@ -979,17 +1438,17 @@ export class VehicleSystem {
     return val;
   }
 
-  _spawnSparks(pos, count = 14) {
-    for (let i = 0; i < count && this.sparks.length < 75; i++) {
-      const m = new THREE.Mesh(this._fxGeos.spark, this._fxMats.spark);
+  _spawnSparks(pos, count = 14, mat = this._fxMats.spark, power = 1) {
+    for (let i = 0; i < count && this.sparks.length < 110; i++) {
+      const m = new THREE.Mesh(this._fxGeos.spark, mat);
+      m.scale.setScalar(0.28 + Math.random() * 0.4);
       m.position.copy(pos);
       const ang = Math.random() * Math.PI * 2;
-      const spd = 4 + Math.random() * 11;
-      const vx = Math.cos(ang) * spd;
-      const vy = 3.5 + Math.random() * 6.5;
-      const vz = Math.sin(ang) * spd;
+      const spd = (4 + Math.random() * 11) * power;
       this.fxGroup.add(m);
-      this.sparks.push({ mesh: m, vx, vy, vz, life: 0.35 + Math.random() * 0.35 });
+      this.sparks.push({
+        mesh: m, vx: Math.cos(ang) * spd, vy: (3.5 + Math.random() * 6.5) * power, vz: Math.sin(ang) * spd, life: 0.35 + Math.random() * 0.4,
+      });
     }
   }
 
@@ -1018,8 +1477,12 @@ export class VehicleSystem {
   }
 
   _spawnSmokePuff(pos, isDark = false) {
-    if (this.smokePuffs.length >= 65) return;
-    const m = new THREE.Mesh(this._fxGeos.puff, isDark ? this._fxMats.smoke : this._fxMats.steam);
+    if (this.smokePuffs.length >= 90) return;
+    // Sprites are unlit: steam must not glow at night
+    const tone = isDark ? 0.045 : this.world.isNight ? 0.2 : 0.86;
+    const m = new THREE.Sprite(new THREE.SpriteMaterial({
+      map: this._puffTex, color: new THREE.Color(tone, tone, tone * 1.03), transparent: true, depthWrite: false, rotation: Math.random() * 6.28,
+    }));
     m.position.set(pos.x + (Math.random() - 0.5) * 0.6, pos.y + 0.2, pos.z + (Math.random() - 0.5) * 0.6);
     m.scale.setScalar(0.55 + Math.random() * 0.4);
     this.fxGroup.add(m);
@@ -1029,7 +1492,9 @@ export class VehicleSystem {
       vy: 2.2 + Math.random() * 1.8,
       vz: (Math.random() - 0.5) * 1.2,
       age: 0,
-      maxAge: isDark ? 2.4 : 1.5,
+      maxAge: isDark ? 2.8 : 1.7,
+      density: isDark ? 0.62 : 0.5,
+      spin: (Math.random() - 0.5) * 0.8,
     });
   }
 
@@ -1078,18 +1543,16 @@ export class VehicleSystem {
     if (stage >= 3 && !targetObj.burning) {
       targetObj.burning = true;
       this._spawnDetachedDebris(hitPos, targetObj.vx, targetObj.vz, 0x64748b, 5);
-      const fireGroup = new THREE.Group();
-      const f1 = new THREE.Mesh(this._fxGeos.flame, this._fxMats.flame);
-      f1.position.set(0, (spec?.h ?? 1.6) * 0.72, -(spec?.len ?? 4.8) * 0.30);
-      const f2 = new THREE.Mesh(this._fxGeos.flame, this._fxMats.flame);
-      f2.scale.set(0.75, 0.85, 0.75);
-      f2.position.set(0.32, (spec?.h ?? 1.6) * 0.68, -(spec?.len ?? 4.8) * 0.22);
-      fireGroup.add(f1, f2);
+      const fireGroup = this._makeFlames(6, 0.85);
+      fireGroup.position.set(0, (spec?.h ?? 1.6) * 0.55, -(spec?.len ?? 4.8) * 0.3);
       targetRoot.add(fireGroup);
-      this.crashFires.push({ target: targetRoot, group: fireGroup, f1, f2, smokeAcc: 0 });
+      this.crashFires.push({ target: targetRoot, group: fireGroup, smokeAcc: 0 });
       targetRoot.traverse((o) => {
-        if (o.isMesh && o.material && !Array.isArray(o.material) && o.material.color) {
+        if (o.isMesh && o.material && !Array.isArray(o.material) && o.material.color && o.material !== this.world.contactShadowMaterial()) {
+          // clone() drops shader patches, and the parked cars carry their paint in one
+          const { onBeforeCompile, customProgramCacheKey } = o.material;
           o.material = o.material.clone();
+          Object.assign(o.material, { onBeforeCompile, customProgramCacheKey });
           o.material.color.multiplyScalar(0.55);
           o.material.roughness = Math.min(1.0, (o.material.roughness ?? 0.5) + 0.35);
         }
@@ -1102,7 +1565,6 @@ export class VehicleSystem {
     if (spec?.isBus && impactSpeed > 4.5 && !targetObj.mciTriggered) {
       targetObj.mciTriggered = true;
       this._spawnBusMassCasualties(targetRoot.position);
-      this.onImpact?.("MCI ALERT: TriMet Bus collision! 6 injured riders on curb — AMR + Rescue requested!");
     }
   }
 
@@ -1148,76 +1610,551 @@ export class VehicleSystem {
     }
   }
 
-  _checkHydrantAndTreeCollisions(e9, speedAbs) {
-    // 1. Shear any Portland fire hydrant -> 12-meter roaring water geyser!
+  // ---- Engine 9 against the street: hydrants, poles, signs, trees, fences, carts and parked cars ----
+  /** Position of a point in the rig's own frame: along (nose positive), lat (right positive). */
+  _toRig(x, z) {
+    const e9 = this.engine9;
+    const s = Math.sin(e9.yaw);
+    const c = Math.cos(e9.yaw);
+    const dx = x - e9.pos.x;
+    const dz = z - e9.pos.z;
+    return { along: -dx * s - dz * c, lat: dx * c - dz * s };
+  }
+
+  _collideStreetProps(speedAbs) {
+    const e9 = this.engine9;
+    const fx = -Math.sin(e9.yaw);
+    const fz = -Math.cos(e9.yaw);
+
     const hyds = this.world.hydrantPositions || [];
     for (let i = 0; i < hyds.length; i++) {
-      if (this.shearedHydrants.has(i)) continue;
       const h = hyds[i];
-      const dx = h.x - e9.pos.x;
-      const dz = h.z - e9.pos.z;
-      if (dx * dx + dz * dz < 5.5) {
-        this.shearedHydrants.add(i);
-        if (this.world.hydrantInstanced) {
-          const zMat = new THREE.Matrix4().makeScale(0.001, 0.001, 0.001);
-          this.world.hydrantInstanced.setMatrixAt(i, zMat);
-          this.world.hydrantInstanced.instanceMatrix.needsUpdate = true;
-        }
-        const geyser = new THREE.Group();
-        geyser.position.set(h.x, h.y, h.z);
-        const jet = new THREE.Mesh(this._fxGeos.geyserJet, this._fxMats.water);
-        jet.position.y = 5.75;
-        const mist = new THREE.Mesh(this._fxGeos.geyserMist, this._fxMats.steam);
-        mist.position.y = 11.4;
-        mist.scale.set(2.2, 1.4, 2.2);
-        geyser.add(jet, mist);
-        this.fxGroup.add(geyser);
-        this.hydrantGeysers.push({ group: geyser, jet, mist });
-        this.audio?.playHydrantShear?.();
-        this.cameraShake = Math.max(this.cameraShake, 0.35);
-        this.onImpact?.("HYDRANT SHEARED! 12 m water main geyser erupting!");
-        break;
-      }
+      if (Math.abs(h.x - e9.pos.x) > 6 || Math.abs(h.z - e9.pos.z) > 6 || this.shearedHydrants.has(i)) continue;
+      const q = this._toRig(h.x, h.z);
+      if (Math.abs(q.along) < RIG_HALF_L + 0.2 && Math.abs(q.lat) < RIG_HALF_W + 0.2) this._shearHydrant(i, h, speedAbs);
     }
 
-    // 2. Topple roadside trees on high-speed impact (> 5.5 m/s)
-    if (speedAbs > 5.5 && this.world.treeRecords) {
-      const lists = [this.world.treeRecords.conifers || [], this.world.treeRecords.broadleaf || []];
-      for (let li = 0; li < lists.length; li++) {
-        const arr = lists[li];
-        for (let i = 0; i < arr.length; i++) {
-          const key = `${li}_${i}`;
-          if (this.felledTrees.has(key)) continue;
-          const t = arr[i];
-          const dx = t.x - e9.pos.x;
-          const dz = t.z - e9.pos.z;
-          if (dx * dx + dz * dz < 4.8) {
-            this.felledTrees.add(key);
-            const fallDir = Math.atan2(dx, dz);
-            const trunk = new THREE.Group();
-            trunk.position.set(t.x, t.y, t.z);
-            trunk.rotation.y = fallDir;
-            const log = new THREE.Mesh(
-              new THREE.CylinderGeometry(0.18, 0.34, t.h * 0.65, 7),
-              new THREE.MeshStandardMaterial({ color: 0x3b2a1c, roughness: 0.92 })
-            );
-            log.position.y = t.h * 0.32;
-            const crown = new THREE.Mesh(
-              new THREE.ConeGeometry(t.h * 0.24, t.h * 0.55, 7),
-              new THREE.MeshStandardMaterial({ color: li === 0 ? 0x264428 : 0x3c622e, roughness: 0.88 })
-            );
-            crown.position.y = t.h * 0.68;
-            trunk.add(log, crown);
-            this.fxGroup.add(trunk);
-            this.fallenTrees.push({ group: trunk, tilt: 0 });
-            e9.speed *= 0.45;
-            e9.damage = clamp(e9.damage + 14, 0, 100);
-            this.audio?.playCrashImpact?.(0.75);
-            this.cameraShake = Math.max(this.cameraShake, 0.6);
-            this.onImpact?.(`TREE TOPPLED! Engine 9 hull damage ${Math.round(e9.damage)}%`);
-            return;
+    for (const rec of this.world.propsNear(e9.pos.x, e9.pos.z, 7.5, this._near)) {
+      if (rec.kind === "parked_cars") {
+        if (this._rigContact(rec.x, rec.z, rec.yaw, FLEET_SPECS[rec.fleetId])) this._wakeParkedCar(rec);
+        continue;
+      }
+      const hit = PROP_HITS[rec.kind];
+      if (!hit) continue;
+      const q = this._toRig(rec.x, rec.z);
+      const overL = RIG_HALF_L + hit.r - Math.abs(q.along);
+      const overW = RIG_HALF_W + hit.r - Math.abs(q.lat);
+      if (overL <= 0 || overW <= 0) continue;
+      const side = Math.abs(q.lat) < 0.25 ? 0 : Math.sign(q.lat);
+      if (speedAbs < hit.shear) {
+        // Solid: step back out the short way
+        const headOn = overL < overW;
+        const push = headOn ? -Math.sign(q.along) * overL : -Math.sign(q.lat) * overW;
+        e9.pos.x += headOn ? fx * push : Math.cos(e9.yaw) * push;
+        e9.pos.z += headOn ? fz * push : -Math.sin(e9.yaw) * push;
+        if (!headOn) {
+          e9.speed *= 0.97;
+        } else {
+          e9.speed *= -0.18;
+          if (speedAbs > 1.5 && e9.impactCooldown <= 0) {
+            e9.impactCooldown = 0.5;
+            const loss = speedAbs * 1.5;
+            const broke = this._damageEngine9(loss, { normalSpeed: speedAbs, front: q.along > 0, side });
+            this._hitFx(speedAbs / 11, this._tmpHit.set(rec.x, rec.y + 0.9, rec.z), 10);
+            this._logIncident("collision", `Engine 9 struck a ${hit.label}, which held`, { hullLoss: loss, cost: hit.cost * 0.08, broke });
           }
         }
+        continue;
+      }
+      const dir = Math.sign(e9.speed) || 1;
+      const loss = hit.hull[0] + hit.hull[1] * speedAbs;
+      if (rec.kind === "power_poles") this._shearPowerPole(rec, fx * dir, fz * dir, speedAbs);
+      else this._knockDown(rec, hit, fx * dir, fz * dir, speedAbs);
+      e9.speed *= hit.keep;
+      if (!hit.cost) continue;
+      const broke = loss > 0.3 ? this._damageEngine9(loss, { normalSpeed: hit.shear >= 5 ? speedAbs : 0, front: q.along > 0, side }) : [];
+      const heavy = hit.shear > 3;
+      this._hitFx(heavy ? 0.35 + speedAbs / 26 : 0.14, this._tmpHit.set(rec.x, rec.y + 0.8, rec.z), heavy ? 12 : 3);
+      const what = {
+        power_poles: "Sheared a PGE utility pole, 12.4 kV lines down",
+        tree: "Felled a street tree",
+      }[rec.kind] || `Knocked down a ${hit.label}`;
+      this._logIncident("property", what, { hullLoss: loss, cost: hit.cost, broke });
+    }
+  }
+
+  _shearHydrant(i, h, speedAbs) {
+    this.shearedHydrants.add(i);
+    if (this.world.hydrantInstanced) {
+      this.world.hydrantInstanced.setMatrixAt(i, new THREE.Matrix4().makeScale(0.001, 0.001, 0.001));
+      this.world.hydrantInstanced.instanceMatrix.needsUpdate = true;
+    }
+    const geyser = new THREE.Group();
+    geyser.position.set(h.x, h.y, h.z);
+    const jet = new THREE.Mesh(this._fxGeos.geyserJet, this._fxMats.water);
+    jet.position.y = 5.75;
+    const mist = new THREE.Mesh(this._fxGeos.geyserMist, this._fxMats.steam);
+    mist.position.y = 11.4;
+    mist.scale.set(2.2, 1.4, 2.2);
+    geyser.add(jet, mist);
+    this.fxGroup.add(geyser);
+    this.hydrantGeysers.push({ group: geyser, jet, mist });
+    this.audio?.playHydrantShear?.();
+    this.cameraShake = Math.max(this.cameraShake, 0.35);
+    const loss = 2 + speedAbs * 0.35;
+    const broke = this._damageEngine9(loss);
+    this.engine9.speed *= 0.9;
+    this._logIncident("hydrant", "Hydrant sheared, 12 m water main geyser", { hullLoss: loss, cost: 9800, broke });
+  }
+
+  _knockDown(rec, hit, dx, dz, speed) {
+    const world = this.world;
+    const group = world.detachProp(rec) || (rec.kind === "tree" ? this._standInTree(rec) : null);
+    if (!group) return;
+    this.fxGroup.add(group);
+    if (hit.flat) {
+      group.scale.set(1.15, 0.3, 1.15);
+      return;
+    }
+    if (hit.fly) {
+      this.tumblers.push({
+        group, vx: dx * speed * 0.9 + (Math.random() - 0.5) * 3, vy: 1.5 + speed * 0.22, vz: dz * speed * 0.9 + (Math.random() - 0.5) * 3,
+        axis: new THREE.Vector3(dz, (Math.random() - 0.5) * 0.6, -dx).normalize(), spin: 2 + speed * 0.5,
+      });
+      return;
+    }
+    const height = hit.fall || rec.h;
+    if (hit.wood) this._spawnSplinters(rec, dx, dz, speed, 6);
+    this._topple(group, dx, dz, height, speed, rec.kind === "tree" ? rec.h * 0.12 : 0.1);
+  }
+
+  _standInTree(rec) {
+    const g = new THREE.Group();
+    g.position.set(rec.x, rec.y, rec.z);
+    const log = new THREE.Mesh(new THREE.CylinderGeometry(0.18, 0.34, rec.h * 0.65, 7), this._fxMats.bark);
+    log.position.y = rec.h * 0.32;
+    const crown = new THREE.Mesh(new THREE.ConeGeometry(rec.h * 0.24, rec.h * 0.55, 7), new THREE.MeshStandardMaterial({ color: 0x2f4f2b, roughness: 0.9 }));
+    crown.position.y = rec.h * 0.68;
+    g.add(log, crown);
+    return g;
+  }
+
+  /** Lets a group fall over its own origin towards (dx, dz), down to the slope it lands on. rest: thickness it lies on. */
+  _topple(group, dx, dz, height, speed, rest = 0.1, onLand = null) {
+    const p = group.position;
+    const reach = height * 0.9;
+    const rise = this.world.sampleHeight(p.x + dx * reach, p.z + dz * reach) + rest - p.y;
+    this.fallers.push({
+      group, height, onLand,
+      axis: new THREE.Vector3(dz, 0, -dx),
+      angle: 0.03,
+      vel: clamp((speed / height) * 0.55, 0.25, 2.4),
+      stop: Math.PI / 2 - Math.atan2(rise, reach),
+      slideX: dx * speed * 0.22,
+      slideZ: dz * speed * 0.22,
+      groundLift: 0,
+    });
+  }
+
+  _spawnSplinters(rec, dx, dz, speed, count) {
+    for (let i = 0; i < count && this.debris.length < 70; i++) {
+      const m = new THREE.Mesh(this._fxGeos.splinter, i % 3 ? this._fxMats.wood : this._fxMats.bark);
+      m.scale.set(0.7 + Math.random() * 1.6, 0.5 + Math.random() * 1.5, 0.7 + Math.random());
+      m.position.set(rec.x + (Math.random() - 0.5) * 0.4, rec.y + 0.4 + Math.random() * 0.6, rec.z + (Math.random() - 0.5) * 0.4);
+      m.castShadow = true;
+      this.fxGroup.add(m);
+      this.debris.push({
+        mesh: m, vx: dx * speed * 0.6 + (Math.random() - 0.5) * 8, vy: 2 + Math.random() * 5.5, vz: dz * speed * 0.6 + (Math.random() - 0.5) * 8,
+        rx: (Math.random() - 0.5) * 22, ry: (Math.random() - 0.5) * 16, rz: (Math.random() - 0.5) * 22, bounces: 0,
+      });
+    }
+  }
+
+  // ---- Shearing a PGE pole: stump, falling pole with its crossarm, dropped spans, live 12.4 kV on the ground ----
+  _shearPowerPole(rec, dx, dz, speed) {
+    const world = this.world;
+    const ends = world.dropWireSpans(rec);
+    const pole = world.detachProp(rec);
+
+    const stump = new THREE.Group();
+    stump.position.set(rec.x, rec.y, rec.z);
+    const base = new THREE.Mesh(this._fxGeos.stump, this._fxMats.bark);
+    base.castShadow = true;
+    stump.add(base);
+    for (let i = 0; i < 7; i++) {
+      // Torn fibres stand longest on the side the pole broke away from
+      const a = (i / 7) * Math.PI * 2;
+      const away = -(Math.cos(a) * dx + Math.sin(a) * dz);
+      const spike = new THREE.Mesh(this._fxGeos.spike, this._fxMats.wood);
+      spike.position.set(Math.cos(a) * 0.09, 0.45, Math.sin(a) * 0.09);
+      spike.rotation.set(Math.sin(a) * 0.25, a, -Math.cos(a) * 0.25);
+      spike.scale.set(1, 0.7 + Math.max(0, away) * 1.1, 1);
+      stump.add(spike);
+    }
+    this.fxGroup.add(stump);
+    this._spawnSplinters(rec, dx, dz, speed, 14);
+    this.audio?.playWoodSnap?.();
+
+    if (pole) {
+      // The stump stays behind, so the falling part starts half a metre up
+      for (const part of pole.children) {
+        const geo = part.geometry;
+        if (!geo.boundingBox) geo.computeBoundingBox();
+        if (geo.boundingBox.min.y > 0.5) continue;
+        part.getMatrixAt(0, this._tmpMat || (this._tmpMat = new THREE.Matrix4()));
+        if (this._tmpMat.elements[13] > 0.5) continue; // crossarm and transformer hang far above
+        const broken = geo.clone();
+        const pos = broken.attributes.position;
+        for (let i = 0; i < pos.count; i++) if (pos.getY(i) < 0.5) pos.setY(i, 0.5 + dentNoise(pos.getX(i) * 9, 0, pos.getZ(i) * 9) * 0.25);
+        part.geometry = broken;
+      }
+      this.fxGroup.add(pole);
+      this._topple(pole, dx, dz, 11.0, speed, 0.2, () => {
+        this.cameraShake = Math.max(this.cameraShake, 0.4);
+        this.audio?.playCrashImpact?.(0.5);
+        const tip = { x: pole.position.x + dx * 10.4, z: pole.position.z + dz * 10.4 };
+        this._dropLiveWires(rec, tip, ends);
+      });
+    } else {
+      this._dropLiveWires(rec, { x: rec.x + dx * 8, z: rec.z + dz * 8 }, ends);
+    }
+    // The primary faults the instant the insulators go
+    const top = new THREE.Vector3(rec.x, rec.y + 9.8, rec.z);
+    this._flashArc(top, 1);
+    this._spawnSparks(top, 26, this._fxMats.arcSpark, 1.1);
+  }
+
+  _dropLiveWires(rec, tip, ends) {
+    const world = this.world;
+    const ground = (x, z) => world.sampleHeight(x, z) + 0.05;
+    const live = [[tip.x, tip.z]];
+    for (const end of ends) {
+      // Each conductor hangs from the next pole, meets the street short of the break and snakes on to the fallen crossarm
+      for (let w = 0; w < 3; w++) {
+        const pts = [];
+        const touch = 0.3 + w * 0.06;
+        for (let i = 0; i <= 26; i++) {
+          const t = i / 26;
+          const sway = Math.sin(t * 17 + w * 2.1) * 0.55 * smoothstep(touch, touch + 0.2, t) * (1 - t * 0.5);
+          const nx = -(tip.z - end.z);
+          const nz = tip.x - end.x;
+          const nl = Math.hypot(nx, nz) || 1;
+          const off = sway + (w - 1) * (0.85 - 0.4 * t);
+          const x = end.x + (tip.x - end.x) * t + (nx / nl) * off;
+          const z = end.z + (tip.z - end.z) * t + (nz / nl) * off;
+          const g = ground(x, z);
+          const hang = t < touch ? Math.pow(1 - t / touch, 1.7) : 0;
+          pts.push(new THREE.Vector3(x, g + (end.y - g) * hang, z));
+        }
+        const line = new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts), this._fxMats.wire);
+        this.fxGroup.add(line);
+        if (w === 1) live.push([pts[Math.ceil(touch * 26) + 1].x, pts[Math.ceil(touch * 26) + 1].z]);
+      }
+    }
+    for (const [x, z] of live) {
+      const pos = new THREE.Vector3(x, ground(x, z), z);
+      const sprite = new THREE.Sprite(new THREE.SpriteMaterial({
+        map: this._arcTex, color: new THREE.Color(3.5, 4.5, 7), transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+      }));
+      sprite.position.copy(pos).y += 0.25;
+      const bolt = new THREE.LineSegments(
+        new THREE.BufferGeometry().setAttribute("position", new THREE.BufferAttribute(new Float32Array(10 * 6), 3)), this._fxMats.arcLine
+      );
+      bolt.frustumCulled = false;
+      bolt.position.copy(pos);
+      this.fxGroup.add(sprite, bolt);
+      this.arcs.push({ pos, sprite, bolt, life: 20, burst: 0.25, next: 0 });
+    }
+  }
+
+  _flashArc(pos, level) {
+    this.arcFlash = Math.max(this.arcFlash, level);
+    this.arcPos.copy(pos);
+    const ear = this.engine9.pos.distanceTo(pos);
+    this.audio?.playElectricArc?.(level * clamp(1 - ear / 90, 0, 1));
+    if (!this._arcGlow) {
+      this._arcGlow = new THREE.Sprite(new THREE.SpriteMaterial({
+        map: this._arcTex, color: new THREE.Color(5, 7, 11), transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+      }));
+      this.fxGroup.add(this._arcGlow);
+    }
+    this._arcGlow.position.copy(pos);
+  }
+
+  _updateArcs(dt) {
+    for (let i = this.arcs.length - 1; i >= 0; i--) {
+      const a = this.arcs[i];
+      a.life -= dt;
+      a.burst -= dt;
+      a.next -= dt;
+      if (a.life <= 0) {
+        // Recloser locks out: the line is dead
+        this.fxGroup.remove(a.sprite, a.bolt);
+        a.sprite.material.dispose();
+        a.bolt.geometry.dispose();
+        this.arcs.splice(i, 1);
+        continue;
+      }
+      if (a.next <= 0) {
+        a.burst = 0.12 + Math.random() * 0.35;
+        a.next = a.burst + 0.15 + Math.random() * (1.2 + (20 - a.life) * 0.12);
+        this._flashArc(a.pos, 0.45 + Math.random() * 0.3);
+        this._spawnSparks(a.pos, 7, this._fxMats.arcSpark, 0.55);
+      }
+      const on = a.burst > 0 && Math.random() > 0.2;
+      a.sprite.visible = on;
+      a.bolt.visible = on;
+      if (!on) continue;
+      a.sprite.scale.setScalar(0.9 + Math.random() * 1.6);
+      const arr = a.bolt.geometry.attributes.position.array;
+      for (let b = 0, o = 0; b < 2; b++) {
+        let x = 0;
+        let y = 0.03;
+        let z = 0;
+        for (let k = 0; k < 5; k++) {
+          arr[o++] = x; arr[o++] = y; arr[o++] = z;
+          x += (Math.random() - 0.5) * 0.55;
+          y = Math.max(0.02, y + (Math.random() - 0.35) * 0.3);
+          z += (Math.random() - 0.5) * 0.55;
+          arr[o++] = x; arr[o++] = y; arr[o++] = z;
+        }
+      }
+      a.bolt.geometry.attributes.position.needsUpdate = true;
+    }
+
+    this.arcFlash = Math.max(0, this.arcFlash - dt * 3.2);
+    if (this._arcGlow) {
+      this._arcGlow.visible = this.arcFlash > 0.02;
+      this._arcGlow.scale.setScalar(1.5 + this.arcFlash * 9 * (0.7 + Math.random() * 0.3));
+      this._arcGlow.material.opacity = Math.min(1, this.arcFlash * 1.5);
+    }
+    const e9 = this.engine9;
+    if (this.arcFlash > 0.02 || !e9.stalled) {
+      this.fxLight.color.setHex(0x9cc4ff);
+      this.fxLight.intensity = this.arcFlash * 950 * (0.6 + Math.random() * 0.4);
+      this.fxLight.position.copy(this.arcPos).y += 0.7;
+    } else {
+      this.fxLight.color.setHex(0xff7a24);
+      this.fxLight.intensity = (this.world.isNight ? 34 : 16) * (0.8 + Math.random() * 0.4);
+      e9.fireGroup.getWorldPosition(this.fxLight.position).y += 1.2;
+    }
+  }
+
+  // ---- Engine 9 against other vehicles: circles along both bodies instead of one big one around each centre ----
+  _rigContact(x, z, yaw, spec) {
+    const e9 = this.engine9;
+    const len = spec?.len ?? 4.8;
+    const r = (spec?.w ?? 1.95) * 0.5;
+    if (Math.hypot(x - e9.pos.x, z - e9.pos.z) > RIG_HALF_L + len * 0.5 + 0.5) return null;
+    const n = Math.max(2, Math.round(len / (r * 1.7)));
+    let best = null;
+    for (const off of RIG_CIRCLES) {
+      const ax = e9.pos.x - Math.sin(e9.yaw) * off;
+      const az = e9.pos.z - Math.cos(e9.yaw) * off;
+      for (let k = 0; k < n; k++) {
+        const o = (k / (n - 1) - 0.5) * (len - 2 * r);
+        const dx = x - Math.sin(yaw) * o - ax;
+        const dz = z - Math.cos(yaw) * o - az;
+        const d = Math.hypot(dx, dz) || 1e-3;
+        const overlap = RIG_CIRCLE_R + r - d;
+        if (overlap > 0 && (!best || overlap > best.overlap)) best = { nx: dx / d, nz: dz / d, overlap, off };
+      }
+    }
+    return best;
+  }
+
+  /** One contact between Engine 9 and a vehicle. body: { vx, vz } of the struck one. Returns whether it counted as a crash. */
+  _crashInto(state, root, spec, vx, vz) {
+    const e9 = this.engine9;
+    const c = this._rigContact(root.position.x, root.position.z, root.rotation.y, spec);
+    if (!c) return false;
+    root.position.x += c.nx * c.overlap * 0.85;
+    root.position.z += c.nz * c.overlap * 0.85;
+    e9.pos.x -= c.nx * c.overlap * 0.15;
+    e9.pos.z -= c.nz * c.overlap * 0.15;
+    const fx = -Math.sin(e9.yaw);
+    const fz = -Math.cos(e9.yaw);
+    const rx = fx * e9.speed - vx;
+    const rz = fz * e9.speed - vz;
+    const closing = rx * c.nx + rz * c.nz; // m/s along the contact: sliding past is no crash
+    if (closing < -0.5) return false;
+    const rel = Math.max(closing, Math.hypot(rx, rz) * 0.35);
+    if (rel < 1.6 || (state.hitCd || 0) > 0) return false;
+    state.hitCd = 1.2; // shoving a wreck along is one crash, not ten
+    const mass = spec.massKg ?? 1850;
+    const rigid = spec.rigidity ?? 1.0;
+    const before = state.damage || 0;
+    this._applyVehicleCrashDamage(state, root, spec, rel, c.nx, c.nz);
+    e9.speed *= 1 - (1 - clamp(RIG_MASS_KG / (RIG_MASS_KG + mass * rigid * 1.15), 0.32, 0.92)) * clamp(Math.abs(fx * c.nx + fz * c.nz), 0.15, 1);
+    const loss = Math.min(60, rel * (mass / 2800) * rigid);
+    const lat = Math.cos(e9.yaw) * c.nx - Math.sin(e9.yaw) * c.nz;
+    const broke = this._damageEngine9(loss, { normalSpeed: rel * clamp(mass / 6000, 0.35, 1), front: c.off > 2, side: Math.abs(lat) < 0.3 ? 0 : Math.sign(lat) });
+    this._hitFx(0.28 + rel / 17, this._tmpHit.set(e9.pos.x + fx * c.off + c.nx * RIG_CIRCLE_R, e9.pos.y + 0.9, e9.pos.z + fz * c.off + c.nz * RIG_CIRCLE_R), 8);
+    const value = mass * (spec.group === "civic" ? 42 : 22);
+    this._logIncident("vehicle", spec.isBus
+      ? "Collided with a TriMet bus, 6 riders injured, AMR requested"
+      : `Struck a ${spec.label || "vehicle"}, stage ${state.crashStage} damage`, {
+      hullLoss: loss, cost: (((state.damage || 0) - before) / 100) * value, broke, severity: spec.isBus && state.mciTriggered ? "critical" : null,
+    });
+    return true;
+  }
+
+  _slideCrashed(state, root, dt) {
+    const spd = Math.hypot(state.vx || 0, state.vz || 0);
+    if (spd > 0.12 || Math.abs(state.angVel || 0) > 0.05) {
+      root.position.x += (state.vx || 0) * dt;
+      root.position.z += (state.vz || 0) * dt;
+      root.rotation.y += (state.angVel || 0) * dt;
+      root.rotation.x = state.crashPitch || 0;
+      root.rotation.z = state.crashRoll || 0;
+      this.world.resolveBuildingCollision(root.position, 1.6);
+      root.position.y = this.world.sampleDriveHeight(root.position.x, root.position.z);
+      const damp = Math.exp(-3.15 * dt);
+      state.vx *= damp;
+      state.vz *= damp;
+      state.angVel *= Math.exp(-2.7 * dt);
+    }
+    if (state.crashStage >= 1 && !state.burning && Math.random() < dt * 2.2) {
+      this._spawnSmokePuff(this._tmpHit.copy(root.position).setY(root.position.y + 1.2), state.crashStage >= 2);
+    }
+  }
+
+  // A parked car leaves its instanced batch the moment the rig touches it
+  _wakeParkedCar(rec) {
+    const group = this.world.detachProp(rec);
+    if (!group) return;
+    // Batch matrices hold the car's own heading. Crash physics wants it on the root
+    const holder = new THREE.Group();
+    holder.position.copy(group.position);
+    holder.rotation.y = rec.yaw;
+    group.position.set(0, 0, 0);
+    group.rotation.y = -rec.yaw;
+    holder.add(group);
+    this.fxGroup.add(holder);
+    this.looseCars.push({ holder, spec: FLEET_SPECS[rec.fleetId], crashed: false });
+  }
+
+  _checkPedestrians(dt, speedAbs) {
+    const e9 = this.engine9;
+    for (const p of this.world.pedestrians) {
+      if (p.nearCd > 0) p.nearCd -= dt;
+      if (p.down || speedAbs < 1.5) continue;
+      if (Math.abs(p.pos.x - e9.pos.x) > 9 || Math.abs(p.pos.z - e9.pos.z) > 9) continue;
+      const q = this._toRig(p.pos.x, p.pos.z);
+      const gapL = Math.abs(q.along) - RIG_HALF_L;
+      const gapW = Math.abs(q.lat) - RIG_HALF_W;
+      if (gapL < 0.25 && gapW < 0.25) {
+        const dir = Math.sign(e9.speed);
+        const out = Math.sign(q.lat || 1);
+        p.down = {
+          t: 0, lift: 0, vy: 1.5 + speedAbs * 0.12,
+          vx: -Math.sin(e9.yaw) * e9.speed * 0.75 + Math.cos(e9.yaw) * out * 2.5,
+          vz: -Math.cos(e9.yaw) * e9.speed * 0.75 - Math.sin(e9.yaw) * out * 2.5,
+        };
+        p.yaw = e9.yaw + (dir > 0 ? 0 : Math.PI);
+        p.nearCd = 25;
+        e9.speed *= 0.97;
+        this._hitFx(0.2, this._tmpHit.copy(p.pos), 0);
+        this._logIncident("pedestrian", "Pedestrian struck, AMR requested Code 3", { cost: 40000 + speedAbs * 14000, severity: "critical" });
+      } else if (speedAbs > 5 && gapL < 1.8 && gapW < 1.5 && !(p.nearCd > 0)) {
+        p.nearCd = 12;
+        this._logIncident("near-miss", `Pedestrian near-miss at ${Math.round(speedAbs * 2.237)} mph`, { severity: "moderate" });
+      }
+    }
+  }
+
+  // ---- Engine 9 against walls: nose, middle and tail each meet the footprint on their own ----
+  _collideBuildings() {
+    const e9 = this.engine9;
+    let hitOff = null;
+    const normal = this._tmpPush;
+    const sumN = this._tmpRight.set(0, 0, 0);
+    for (const off of [3.35, 0, -3.35]) {
+      const fx = -Math.sin(e9.yaw);
+      const fz = -Math.cos(e9.yaw);
+      const p = this._tmpHit.set(e9.pos.x + fx * off, 0, e9.pos.z + fz * off);
+      const x0 = p.x;
+      const z0 = p.z;
+      if (!this.world.resolveBuildingCollision(p, 1.35, normal)) continue;
+      const px = p.x - x0;
+      const pz = p.z - z0;
+      e9.pos.x += px;
+      e9.pos.z += pz;
+      // A push on one end also turns the rig along the wall
+      if (off) e9.yaw -= clamp((px * Math.cos(e9.yaw) - pz * Math.sin(e9.yaw)) / off, -0.06, 0.06) * 0.6;
+      sumN.add(normal);
+      if (hitOff === null || Math.sign(off) === Math.sign(e9.speed)) hitOff = off;
+    }
+    if (hitOff === null || sumN.lengthSq() < 1e-6) return;
+    sumN.normalize();
+    const fx = -Math.sin(e9.yaw);
+    const fz = -Math.cos(e9.yaw);
+    const into = -(fx * sumN.x + fz * sumN.z) * e9.speed; // m/s straight into the wall
+    if (into <= 0.05) return;
+    const square = clamp(into / Math.max(Math.abs(e9.speed), 1e-3), 0, 1);
+    const point = new THREE.Vector3(e9.pos.x + fx * hitOff - sumN.x * 1.35, e9.pos.y + 1.0, e9.pos.z + fz * hitOff - sumN.z * 1.35);
+    if (square > 0.6) e9.speed *= -0.2;
+    else e9.speed *= 1 - square * 0.5;
+    if (into < 1.6) {
+      if (square <= 0.6 && Math.abs(e9.speed) > 3 && Math.random() < 0.35) this._spawnSparks(point, 2, this._fxMats.spark, 0.5);
+      return;
+    }
+    if (e9.impactCooldown > 0) return;
+    e9.impactCooldown = 0.5;
+    const loss = into * 2.5;
+    const lat = -(Math.cos(e9.yaw) * sumN.x - Math.sin(e9.yaw) * sumN.z);
+    const broke = this._damageEngine9(loss, { normalSpeed: into, front: hitOff > 0, side: Math.abs(lat) < 0.25 ? 0 : Math.sign(lat) });
+    this._hitFx(0.25 + into / 15, point, 18);
+    if (into > 7.5) this._spawnDetachedDebris(point, sumN.x * 5, sumN.z * 5, 0xb91c1c, 3);
+    this._logIncident("building", `${hitOff > 0 ? "Nose" : hitOff < 0 ? "Tailboard" : "Side"} into a building at ${Math.round(into * 2.237)} mph`, {
+      hullLoss: loss, cost: 1800 + into * into * 260, broke,
+    });
+  }
+
+  _updateFallingProps(dt) {
+    for (let i = this.fallers.length - 1; i >= 0; i--) {
+      const f = this.fallers[i];
+      f.vel += ((1.5 * 9.81) / f.height) * Math.sin(f.angle) * dt;
+      f.angle += f.vel * dt;
+      const damp = Math.exp(-2.4 * dt);
+      f.group.position.x += f.slideX * dt;
+      f.group.position.z += f.slideZ * dt;
+      f.slideX *= damp;
+      f.slideZ *= damp;
+      if (f.angle >= f.stop) {
+        f.angle = f.stop;
+        if (!f.landed) {
+          f.landed = true;
+          f.onLand?.();
+        }
+        if (f.vel < 0.35) {
+          f.group.quaternion.setFromAxisAngle(f.axis, f.angle);
+          this.fallers.splice(i, 1);
+          continue;
+        }
+        f.vel *= -0.2;
+      }
+      f.group.quaternion.setFromAxisAngle(f.axis, f.angle);
+    }
+    for (let i = this.tumblers.length - 1; i >= 0; i--) {
+      const t = this.tumblers[i];
+      const p = t.group.position;
+      t.vy -= 14 * dt;
+      p.x += t.vx * dt;
+      p.y += t.vy * dt;
+      p.z += t.vz * dt;
+      t.group.rotateOnWorldAxis(t.axis, t.spin * dt);
+      const gy = this.world.sampleHeight(p.x, p.z) + 0.25;
+      if (p.y > gy) continue;
+      p.y = gy;
+      t.vy = Math.abs(t.vy) * 0.3;
+      t.vx *= 0.6;
+      t.vz *= 0.6;
+      t.spin *= 0.5;
+      if (Math.hypot(t.vx, t.vz) < 0.5) {
+        // Comes to rest on its side
+        t.group.quaternion.setFromAxisAngle(t.axis.setY(0).normalize(), Math.PI / 2);
+        this.tumblers.splice(i, 1);
       }
     }
   }
@@ -1269,27 +2206,28 @@ export class VehicleSystem {
       p.age += dt;
       if (p.age >= p.maxAge) {
         this.fxGroup.remove(p.mesh);
+        p.mesh.material.dispose();
         this.smokePuffs.splice(i, 1);
         continue;
       }
       p.mesh.position.x += p.vx * dt;
       p.mesh.position.y += p.vy * dt;
       p.mesh.position.z += p.vz * dt;
-      const sc = 0.6 + (p.age / p.maxAge) * 2.1;
-      p.mesh.scale.setScalar(sc);
+      const k = p.age / p.maxAge;
+      p.mesh.scale.setScalar(0.8 + k * 3.2);
+      p.mesh.material.opacity = p.density * Math.min(1, k * 8) * (1 - k);
+      p.mesh.material.rotation += p.spin * dt;
     }
 
     // Active engine fires on Stage-3 wrecked vehicles
     for (const cf of this.crashFires) {
-      const flick = 0.85 + Math.sin(time * 22 + cf.target.position.x) * 0.25;
-      cf.f1.scale.set(1.0, flick * 1.15, 1.0);
-      cf.f2.scale.set(0.8, flick * 0.95, 0.8);
+      this._animateFlames(cf.group, time + cf.target.position.x);
       cf.smokeAcc += dt;
       if (cf.smokeAcc >= 0.28) {
         cf.smokeAcc = 0;
         const wp = new THREE.Vector3();
-        cf.f1.getWorldPosition(wp);
-        wp.y += 0.9;
+        cf.group.getWorldPosition(wp);
+        wp.y += 1.3;
         this._spawnSmokePuff(wp, true);
       }
     }
@@ -1303,13 +2241,8 @@ export class VehicleSystem {
       g.mist.scale.setScalar(1.8 + Math.sin(time * 9) * 0.25);
     }
 
-    // Toppling trees
-    for (const ft of this.fallenTrees) {
-      if (ft.tilt < Math.PI * 0.48) {
-        ft.tilt = Math.min(Math.PI * 0.48, ft.tilt + dt * (0.9 + ft.tilt * 2.2));
-        ft.group.rotation.x = ft.tilt;
-      }
-    }
+    this._updateFallingProps(dt);
+    this._updateArcs(dt);
 
     // Frantic walking injured bus passengers
     for (const bc of this.busCasualties) {
@@ -1317,6 +2250,50 @@ export class VehicleSystem {
       bc.group.position.x = bc.baseX + Math.sin(time * 2.2 + bc.phase) * 0.9;
       bc.group.position.z = bc.baseZ + Math.cos(time * 1.8 + bc.phase) * 0.9;
       bc.group.rotation.y = time * 1.4 + bc.phase;
+    }
+  }
+
+  // Steam, smoke, rim sparks and the engine fire, for as long as the rig stays wounded
+  _updateEngine9Wounds(dt, time, speedAbs) {
+    const e9 = this.engine9;
+    const hull = this.hull;
+    const fx = -Math.sin(e9.yaw);
+    const fz = -Math.cos(e9.yaw);
+    const nose = 4.55 - e9.crumple * 0.8;
+    if (hull <= HULL_STEAM || e9.fireHeat >= 35) {
+      e9.steamTimer -= dt;
+      if (e9.steamTimer <= 0) {
+        e9.steamTimer = hull <= 30 ? 0.085 : 0.14;
+        e9.puffs = (e9.puffs || 0) + 1;
+        this._tmpHit.set(e9.pos.x + fx * nose, e9.pos.y + 1.15, e9.pos.z + fz * nose);
+        // White coolant steam throughout. The darker the hood smoke, the closer the engine is to dying
+        this._spawnSmokePuff(this._tmpHit, e9.stalled || e9.puffs % (hull <= 40 ? 2 : 4) === 0);
+      }
+    }
+    if (speedAbs > 1.8 && (e9.tires.front || e9.tires.rear)) {
+      e9.rimTimer -= dt;
+      if (e9.rimTimer <= 0) {
+        e9.rimTimer = 0.05;
+        for (const [axle, off] of [["front", 2.65], ["rear", -2.5]]) {
+          const side = e9.tires[axle];
+          if (!side) continue;
+          this._tmpHit.set(
+            e9.pos.x + fx * off + Math.cos(e9.yaw) * side * 1.15,
+            e9.pos.y + 0.08,
+            e9.pos.z + fz * off - Math.sin(e9.yaw) * side * 1.15
+          );
+          this._spawnSparks(this._tmpHit, speedAbs > 7 ? 3 : 1, this._fxMats.spark, 0.32);
+        }
+      }
+    }
+    if (e9.stalled) {
+      this._animateFlames(e9.fireGroup, time);
+      if (this.hull > 0) {
+        // Nobody puts an engine-bay fire out from the driver's seat: about 40 s from stall to total loss
+        e9.damage = Math.min(100, e9.damage + dt * 0.25);
+        if (this.hull <= 0) this._logIncident("apparatus", "Engine 9 burned out, TOTALED", { cost: RIG_VALUE_USD, severity: "critical" });
+        this._syncEngine9DamageLook();
+      }
     }
   }
 
@@ -1350,6 +2327,9 @@ export class VehicleSystem {
       steerInput = clamp(input.steer ?? 0, -1, 1);
       braking = Boolean(input.brake);
     }
+    const flats = (e9.tires.front ? 1 : 0) + (e9.tires.rear ? 1 : 0);
+    const topSpeed = [26.5, 12.5, 7.0][flats];
+    if (e9.stalled) throttle = 0;
 
     const prevSpeed = e9.speed;
     if (isDriving) {
@@ -1358,12 +2338,12 @@ export class VehicleSystem {
         e9.speed = Math.abs(e9.speed) <= decel ? 0 : e9.speed - Math.sign(e9.speed) * decel;
       } else if (throttle > 0.05) {
         if (e9.speed < -0.5) e9.speed = Math.min(0, e9.speed + 12.0 * dt);
-        else e9.speed = Math.min(26.5, e9.speed + 6.4 * throttle * dt);
+        else e9.speed = e9.speed > topSpeed ? e9.speed - 5.0 * dt : Math.min(topSpeed, e9.speed + 6.4 * throttle * dt);
       } else if (throttle < -0.05) {
         if (e9.speed > 0.5) e9.speed = Math.max(0, e9.speed - 12.0 * dt);
         else e9.speed = Math.max(-8.5, e9.speed + 5.2 * throttle * dt);
       } else {
-        const drag = 2.8 * dt;
+        const drag = (2.8 + flats * 1.6) * dt;
         e9.speed = Math.abs(e9.speed) <= drag ? 0 : e9.speed - Math.sign(e9.speed) * drag;
       }
     } else {
@@ -1373,7 +2353,9 @@ export class VehicleSystem {
 
     const speedAbs = Math.abs(e9.speed);
     const maxSteer = 0.56 / (1 + speedAbs * 0.045);
-    const targetSteer = -steerInput * maxSteer;
+    // A flat drags the nose towards its own side
+    const pull = -(e9.tires.front * 0.055 + e9.tires.rear * 0.02) * clamp(speedAbs / 6, 0, 1);
+    const targetSteer = -steerInput * maxSteer + pull;
     e9.steer += (targetSteer - e9.steer) * Math.min(1, dt * 7.5);
 
     // Smoothly turn the 3D Pierce steering wheel inside the cockpit!
@@ -1397,24 +2379,8 @@ export class VehicleSystem {
       e9.pos.x = clamp(e9.pos.x + fx * e9.speed * dt, -1150, 1150);
       e9.pos.z = clamp(e9.pos.z + fz * e9.speed * dt, -1150, 1150);
 
-      if (this.world.resolveBuildingCollision(e9.pos, 2.2)) {
-        const hitSpd = Math.abs(e9.speed);
-        if (hitSpd > 2.2 && e9.impactCooldown <= 0) {
-          e9.impactCooldown = 0.45;
-          const intensity = clamp(hitSpd / 14, 0.25, 1.0);
-          e9.damage = clamp(e9.damage + hitSpd * 2.4, 0, 100);
-          this.cameraShake = Math.max(this.cameraShake, intensity * 0.72);
-          this.audio?.playCrashImpact?.(intensity);
-          const nosePos = new THREE.Vector3(e9.pos.x + fx * 3.8, e9.pos.y + 1.1, e9.pos.z + fz * 3.8);
-          this._spawnSparks(nosePos, 18);
-          if (hitSpd > 7.5) this._spawnDetachedDebris(nosePos, -fx * 4, -fz * 4, 0xb91c1c, 2);
-          e9.bodyPivot.scale.set(1.0, 1.0, 1.0 - Math.min(0.055, e9.damage * 0.00055));
-          this.onImpact?.(`BUILDING IMPACT! Engine 9 front bumper damaged (Hull ${Math.round(e9.damage)}%)`);
-        }
-        e9.speed *= -0.22;
-      }
-
-      this._checkHydrantAndTreeCollisions(e9, speedAbs);
+      this._collideBuildings();
+      this._collideStreetProps(speedAbs);
 
       for (const w of e9.wheels) {
         w.rotation.x -= (e9.speed * dt) / 0.52;
@@ -1426,25 +2392,16 @@ export class VehicleSystem {
       const dFire = e9.pos.distanceTo(activeFire.pos);
       if (dFire < 9.5 && activeFire.intensity > 0.2) {
         e9.fireHeat = Math.min(100, (e9.fireHeat || 0) + dt * 11 * activeFire.intensity);
-        if (e9.fireHeat > 45 && e9.blownTireLean < 0.01) {
-          e9.blownTireLean = 0.068;
-          this.audio?.playCrashImpact?.(0.65);
-          this.cameraShake = Math.max(this.cameraShake, 0.45);
-          this.onImpact?.("APPARATUS HEAT ALERT: Front tire blown from radiant heat — pull Engine 9 back!");
+        if (e9.fireHeat > 45 && !e9.tires.front) {
+          const broke = [];
+          this._blowTire("front", this._toRig(activeFire.pos.x, activeFire.pos.z).lat < 0 ? -1 : 1, broke);
+          this._syncEngine9DamageLook();
+          this._logIncident("heat", "Parked too close to the fire", { cost: 1900, broke });
         }
       }
     }
-
-    // Damaged Engine 9 emits hood radiator steam/smoke
-    if (e9.damage >= 35 || e9.fireHeat >= 35) {
-      e9.damageSmokeTimer = (e9.damageSmokeTimer || 0) + dt;
-      if (e9.damageSmokeTimer >= 0.26) {
-        e9.damageSmokeTimer = 0;
-        const fx = -Math.sin(e9.yaw);
-        const fz = -Math.cos(e9.yaw);
-        this._spawnSmokePuff(new THREE.Vector3(e9.pos.x + fx * 3.4, e9.pos.y + 1.85, e9.pos.z + fz * 3.4), e9.damage >= 70);
-      }
-    }
+    this._checkPedestrians(dt, speedAbs);
+    this._updateEngine9Wounds(dt, time, speedAbs);
 
     const targetY = this.world.sampleDriveHeight(e9.pos.x, e9.pos.z);
     e9.pos.y += (targetY - e9.pos.y) * Math.min(1, dt * 14);
@@ -1465,34 +2422,47 @@ export class VehicleSystem {
 
     e9.root.position.copy(e9.pos);
     e9.root.rotation.set(0, e9.yaw, 0);
-    e9.bodyPivot.rotation.set(e9.slopePitch + e9.pitch, 0, e9.slopeRoll + e9.roll + (e9.blownTireLean || 0));
+    // The rim hops once per turn of the wheel
+    const hop = flats && speedAbs > 0.5 ? Math.sin(time * speedAbs * 2.4) * 0.007 * flats : 0;
+    const ease = Math.min(1, dt * 9);
+    e9.leanX = (e9.leanX || 0) + (e9.tirePitch - (e9.leanX || 0)) * ease;
+    e9.leanZ = (e9.leanZ || 0) + (e9.tireRoll - (e9.leanZ || 0)) * ease;
+    e9.bodyPivot.position.y += (-e9.tireDrop - e9.bodyPivot.position.y) * ease;
+    e9.bodyPivot.rotation.set(e9.slopePitch + e9.pitch + e9.leanX + hop, 0, e9.slopeRoll + e9.roll + e9.leanZ + hop);
+    e9.contactShadow.rotation.set(e9.slopePitch, 0, e9.slopeRoll);
 
     // Emergency LED strobes + wig-wag headlights
     const phase = Math.floor(time * 9.5) % 4;
     const leftFlash = e9.strobesOn && (phase === 0 || phase === 1);
     const rightFlash = e9.strobesOn && (phase === 2 || phase === 3);
     const doubleBlink = Math.sin(time * 38) > -0.2;
+    // Chafed wiring: below 45 % hull the lamps drop out at random, and one side stays dark
+    const failing = this.hull <= HULL_LIGHTS;
+    const flicker = failing && Math.sin(time * 31.7) + Math.sin(time * 13.3) + Math.sin(time * 71.1) > 0.35 ? 0.06 : 1;
+    const lampL = e9.stalled || (failing && e9.deadLight < 0) ? 0 : flicker;
+    const lampR = e9.stalled || (failing && e9.deadLight > 0) ? 0 : flicker;
 
     if (e9.strobeLeftMat && e9.strobeRightMat) {
-      e9.strobeLeftMat.emissiveIntensity = leftFlash && doubleBlink ? 6.5 : 0.15;
-      e9.strobeRightMat.emissiveIntensity = rightFlash && doubleBlink ? 6.5 : 0.15;
-      e9.strobeLightL.intensity = leftFlash && doubleBlink ? (this.world.isNight ? 36 : 14) : 0;
-      e9.strobeLightR.intensity = rightFlash && doubleBlink ? (this.world.isNight ? 28 : 11) : 0;
+      // The lightbar has its own battery feed: it flickers, but outlives the engine
+      const onL = leftFlash && doubleBlink ? flicker : 0;
+      const onR = rightFlash && doubleBlink && !(failing && e9.deadLight > 0 && e9.stalled) ? flicker : 0;
+      e9.strobeLeftMat.emissiveIntensity = 0.15 + onL * 9.0;
+      e9.strobeRightMat.emissiveIntensity = 0.15 + onR * 7.0;
+      e9.strobeLightL.intensity = onL * (this.world.isNight ? 36 : 14);
+      e9.strobeLightR.intensity = onR * (this.world.isNight ? 28 : 11);
     }
     if (e9.wigWagL && e9.wigWagR) {
-      const baseHl = this.world.isNight ? 3.2 : 0.9;
-      e9.wigWagL.emissiveIntensity = e9.strobesOn ? (phase < 2 ? 5.2 : 0.4) : baseHl;
-      e9.wigWagR.emissiveIntensity = e9.strobesOn ? (phase >= 2 ? 5.2 : 0.4) : baseHl;
+      const baseHl = this.world.isNight ? 4.6 : 0.9;
+      e9.wigWagL.emissiveIntensity = lampL * (e9.strobesOn ? (phase < 2 ? 6.0 : 0.4) : baseHl);
+      e9.wigWagR.emissiveIntensity = lampR * (e9.strobesOn ? (phase >= 2 ? 6.0 : 0.4) : baseHl);
+      e9.wigWagL.color.setScalar(lampL ? 1 : 0.08);
+      e9.wigWagR.color.setScalar(lampR ? 1 : 0.08);
     }
 
-    this.audio?.setEngineRpm(isDriving ? Math.min(1, speedAbs / 24 + Math.abs(throttle) * 0.25) : 0.04, isDriving);
+    this.audio?.setEngineRpm(isDriving ? Math.min(1, speedAbs / 24 + Math.abs(throttle) * 0.25) : 0.04, isDriving, e9.stalled);
 
     // 2. Update Live Portland Traffic + REAL SOLID-MASS VEHICLE CRASH PHYSICS!
     const code3Active = e9.strobesOn || e9.sirenOn;
-    const e9Fx = -Math.sin(e9.yaw);
-    const e9Fz = -Math.cos(e9.yaw);
-    const e9Vx = e9Fx * e9.speed;
-    const e9Vz = e9Fz * e9.speed;
 
     // 2A. Check Engine 9 <-> Staged Showcase Vehicles (solid collision + full crash physics + distance culling!)
     for (const slot of this.showcaseSlots.values()) {
@@ -1501,53 +2471,16 @@ export class VehicleSystem {
       slot.holder.visible = dCull < 260;
       if (!slot.holder.visible && !slot.crashed) continue;
       const spec = FLEET_SPECS[slot.id] || {};
-      const dx = slot.holder.position.x - e9.pos.x;
-      const dz = slot.holder.position.z - e9.pos.z;
-      const minDist = 2.6 + (spec.w ?? 2.0) * 0.72;
-      const dSq = dx * dx + dz * dz;
-      if (dSq < minDist * minDist && dSq > 1e-4) {
-        const d = Math.sqrt(dSq);
-        const nx = dx / d;
-        const nz = dz / d;
-        const overlap = minDist - d;
-        slot.holder.position.x += nx * overlap * 0.85;
-        slot.holder.position.z += nz * overlap * 0.85;
-        e9.pos.x -= nx * overlap * 0.15;
-        e9.pos.z -= nz * overlap * 0.15;
-        const relSpd = Math.hypot(e9Vx - (slot.vx || 0), e9Vz - (slot.vz || 0));
-        if (relSpd > 2.0 && (slot.hitCd || 0) <= 0) {
-          slot.hitCd = 0.4;
-          const mass = spec.massKg ?? 1900;
-          const rigid = spec.rigidity ?? 1.0;
-          this._applyVehicleCrashDamage(slot, slot.holder, spec, relSpd, nx, nz);
-          const e9Keep = clamp(18500 / (18500 + mass * rigid * 1.15), 0.35, 0.92);
-          e9.speed *= e9Keep;
-          e9.damage = clamp(e9.damage + relSpd * (mass / 2800) * rigid, 0, 100);
-          this.cameraShake = Math.max(this.cameraShake, clamp(relSpd / 12, 0.3, 0.95));
-          this.audio?.playCrashImpact?.(clamp(relSpd / 13, 0.3, 1.0));
-          this.onImpact?.(`CRASH: Struck ${spec.label || "vehicle"} (Stage ${slot.crashStage} damage)!`);
-        }
-      }
       if (slot.hitCd > 0) slot.hitCd -= dt;
-      if (slot.crashed) {
-        const spd = Math.hypot(slot.vx || 0, slot.vz || 0);
-        if (spd > 0.12 || Math.abs(slot.angVel || 0) > 0.05) {
-          slot.holder.position.x += (slot.vx || 0) * dt;
-          slot.holder.position.z += (slot.vz || 0) * dt;
-          slot.holder.rotation.y += (slot.angVel || 0) * dt;
-          slot.holder.rotation.x = slot.crashPitch || 0;
-          slot.holder.rotation.z = slot.crashRoll || 0;
-          this.world.resolveBuildingCollision(slot.holder.position, 1.6);
-          slot.holder.position.y = this.world.sampleDriveHeight(slot.holder.position.x, slot.holder.position.z);
-          const damp = Math.exp(-3.2 * dt);
-          slot.vx *= damp;
-          slot.vz *= damp;
-          slot.angVel *= Math.exp(-2.8 * dt);
-        }
-        if (slot.crashStage >= 1 && !slot.burning && Math.random() < dt * 2.2) {
-          this._spawnSmokePuff(slot.holder.position.clone().add(new THREE.Vector3(0, 1.2, 0)), slot.crashStage >= 2);
-        }
-      }
+      this._crashInto(slot, slot.holder, spec, slot.vx || 0, slot.vz || 0);
+      if (slot.crashed) this._slideCrashed(slot, slot.holder, dt);
+    }
+    for (const car of this.looseCars) {
+      car.holder.visible = Math.hypot(car.holder.position.x - cullRef.x, car.holder.position.z - cullRef.z) < 420;
+      if (!car.holder.visible) continue;
+      if (car.hitCd > 0) car.hitCd -= dt;
+      this._crashInto(car, car.holder, car.spec, car.vx || 0, car.vz || 0);
+      if (car.crashed) this._slideCrashed(car, car.holder, dt);
     }
 
       // 2B. Live Traffic Agents + Engine 9 <-> Traffic Crash Collisions + Distance Culling!
@@ -1560,61 +2493,14 @@ export class VehicleSystem {
       const dCam = Math.hypot(curPos.x - cullRef.x, curPos.z - cullRef.z);
       a.root.visible = dCam < 320;
 
-      // Solid collision check between Engine 9 and traffic vehicle!
-      const cdx = curPos.x - e9.pos.x;
-      const cdz = curPos.z - e9.pos.z;
-      const minD = 2.75 + (spec.w ?? 2.0) * 0.72;
-      const dSq = cdx * cdx + cdz * cdz;
-      if (dSq < minD * minD && dSq > 1e-4) {
-        const d = Math.sqrt(dSq);
-        const nx = cdx / d;
-        const nz = cdz / d;
-        const ov = minD - d;
-        curPos.x += nx * ov * 0.85;
-        curPos.z += nz * ov * 0.85;
-        e9.pos.x -= nx * ov * 0.15;
-        e9.pos.z -= nz * ov * 0.15;
-
-        const aFx = -Math.sin(a.root.rotation.y);
-        const aFz = -Math.cos(a.root.rotation.y);
-        const aVx = a.crashed ? (a.vx || 0) : aFx * a.speed;
-        const aVz = a.crashed ? (a.vz || 0) : aFz * a.speed;
-        const relSpd = Math.hypot(e9Vx - aVx, e9Vz - aVz);
-
-        if (relSpd > 1.8 && (a.hitCd || 0) <= 0) {
-          a.hitCd = 0.42;
-          const mass = spec.massKg ?? 1850;
-          const rigid = spec.rigidity ?? 1.0;
-          this._applyVehicleCrashDamage(a, a.root, spec, relSpd, nx, nz);
-          const e9Keep = clamp(18500 / (18500 + mass * rigid * 1.15), 0.32, 0.92);
-          e9.speed *= e9Keep;
-          e9.damage = clamp(e9.damage + relSpd * (mass / 2800) * rigid, 0, 100);
-          this.cameraShake = Math.max(this.cameraShake, clamp(relSpd / 12, 0.3, 0.98));
-          this.audio?.playCrashImpact?.(clamp(relSpd / 13, 0.3, 1.0));
-          if (!spec.isBus) {
-            this.onImpact?.(`CRASH: ${spec.label || "Vehicle"} Stage ${a.crashStage} damage! Engine 9 Hull ${Math.round(e9.damage)}%`);
-          }
-        }
-      }
-
+      const aV = a.crashed ? 0 : a.speed;
+      this._crashInto(
+        a, a.root, spec,
+        a.crashed ? a.vx || 0 : -Math.sin(a.root.rotation.y) * aV,
+        a.crashed ? a.vz || 0 : -Math.cos(a.root.rotation.y) * aV
+      );
       if (a.crashed) {
-        const spd = Math.hypot(a.vx || 0, a.vz || 0);
-        if (spd > 0.12 || Math.abs(a.angVel || 0) > 0.05) {
-          curPos.x += (a.vx || 0) * dt;
-          curPos.z += (a.vz || 0) * dt;
-          a.root.rotation.y += (a.angVel || 0) * dt;
-          a.root.rotation.x = a.crashPitch || 0;
-          a.root.rotation.z = a.crashRoll || 0;
-          this.world.resolveBuildingCollision(curPos, 1.6);
-          curPos.y = this.world.sampleDriveHeight(curPos.x, curPos.z);
-          const damp = Math.exp(-3.1 * dt);
-          a.vx *= damp;
-          a.vz *= damp;
-          a.angVel *= Math.exp(-2.6 * dt);
-        }
-        if (a.crashStage >= 1 && !a.burning && Math.random() < dt * 2.2) {
-          this._spawnSmokePuff(curPos.clone().add(new THREE.Vector3(0, 1.2, 0)), a.crashStage >= 2);
-        }
+        this._slideCrashed(a, a.root, dt);
         continue;
       }
 

@@ -1,18 +1,18 @@
 {
  "version": "V16",
- "git_sha": "a48a00c",
- "updated_at": "2027-01-02T04:21:33Z",
- "core_bytes": 4680872,
- "total_bytes": 74374856,
+ "git_sha": "a8f75d6",
+ "updated_at": "2027-01-02T06:33:25Z",
+ "core_bytes": 5025924,
+ "total_bytes": 140318828,
  "core": [
   {
    "id": "station9_hero",
    "file": "station9_hero.glb",
    "tier": "core",
-   "bytes": 4110160,
+   "bytes": 4455212,
    "label": "Portland Fire Station 9",
    "default_color": "#9c4a36",
-   "recipe": "r2 tex1024 q80 d1.00"
+   "recipe": "r2 tex1024 q82 d1.00"
   },
   {
    "id": "station9_bay1_door",
@@ -56,10 +56,10 @@
    "id": "terrain_roads_v4",
    "file": "terrain_roads_v4.glb",
    "tier": "world",
-   "bytes": 926440,
+   "bytes": 964628,
    "label": "HD Ortho Terrain",
    "default_color": "#5f6b4a",
-   "recipe": "r2 tex1024 q80 d1.00 world"
+   "recipe": "r2 tex1024 q82 d1.00 world"
   },
   {
    "id": "roads_v7_seamless",
@@ -96,6 +96,51 @@
    "label": "House Roofs",
    "default_color": "#4a4744",
    "recipe": "r2 tex512 q76 d1.00 world"
+  },
+  {
+   "id": "pbot_road_markings_v6",
+   "file": "pbot_road_markings_v6.glb",
+   "tier": "world",
+   "bytes": 676208,
+   "label": "PBOT Road Markings",
+   "default_color": "#e8e8e2",
+   "recipe": "r2 tex1024 q82 d1.00 world"
+  },
+  {
+   "id": "v15_parking_lots",
+   "file": "v15_parking_lots.glb",
+   "tier": "world",
+   "bytes": 5116216,
+   "label": "Parking Lots & Parked Cars",
+   "default_color": "#55585c",
+   "recipe": "r2 tex1024 q82 d1.00 world"
+  },
+  {
+   "id": "buildings_outer_chunks_v4",
+   "file": "buildings_outer_chunks_v4.glb",
+   "tier": "world",
+   "bytes": 4701492,
+   "label": "Outer Portland Houses",
+   "default_color": "#b3a58c",
+   "recipe": "r2 tex512 q80 d1.00 world"
+  },
+  {
+   "id": "buildings_outer_roofs_v4",
+   "file": "buildings_outer_roofs_v4.glb",
+   "tier": "world",
+   "bytes": 5115708,
+   "label": "Outer House Roofs",
+   "default_color": "#4a4744",
+   "recipe": "r2 tex512 q80 d1.00 world"
+  },
+  {
+   "id": "v15_coe_circle_monument",
+   "file": "v15_coe_circle_monument.glb",
+   "tier": "world",
+   "bytes": 1411404,
+   "label": "Coe Circle & Joan of Arc",
+   "default_color": "#c79a3a",
+   "recipe": "r2 tex512 q82 d1.00"
   },
   {
    "id": "v10_tree_douglas_fir",
@@ -150,6 +195,107 @@
    "label": "Portland Citizen",
    "default_color": "#56616e",
    "recipe": "r2 tex512 q80 d1.00 skin"
+  }
+ ],
+ "streetscape": [
+  {
+   "id": "pbot_streetlight_led",
+   "file": "pbot_streetlight_led.glb",
+   "tier": "streetscape",
+   "bytes": 4716,
+   "label": "PBOT LED Streetlight",
+   "default_color": "#8d9296",
+   "recipe": "r2 tex512 q78 d1.00"
+  },
+  {
+   "id": "pbot_traffic_signal_gantry",
+   "file": "pbot_traffic_signal_gantry.glb",
+   "tier": "streetscape",
+   "bytes": 6544,
+   "label": "PBOT Signal Mast Arm",
+   "default_color": "#3b3f44",
+   "recipe": "r2 tex512 q78 d1.00"
+  },
+  {
+   "id": "pbot_sign_stop",
+   "file": "pbot_sign_stop.glb",
+   "tier": "streetscape",
+   "bytes": 9988,
+   "label": "Stop Sign",
+   "default_color": "#b3201f",
+   "recipe": "r2 tex512 q78 d1.00"
+  },
+  {
+   "id": "pbot_sign_speed20",
+   "file": "pbot_sign_speed20.glb",
+   "tier": "streetscape",
+   "bytes": 10000,
+   "label": "Speed 20 Sign",
+   "default_color": "#f2f3f5",
+   "recipe": "r2 tex512 q78 d1.00"
+  },
+  {
+   "id": "pbot_sign_streetname",
+   "file": "pbot_sign_streetname.glb",
+   "tier": "streetscape",
+   "bytes": 1596,
+   "label": "Street Name Sign",
+   "default_color": "#0f5c33",
+   "recipe": "r2 tex512 q78 d1.00"
+  },
+  {
+   "id": "bush_pnw_shrub",
+   "file": "bush_pnw_shrub.glb",
+   "tier": "streetscape",
+   "bytes": 18928,
+   "label": "PNW Shrub",
+   "default_color": "#3f5c30",
+   "recipe": "r2 tex512 q78 d1.00"
+  },
+  {
+   "id": "hedge_boxwood_row",
+   "file": "hedge_boxwood_row.glb",
+   "tier": "streetscape",
+   "bytes": 137096,
+   "label": "Boxwood Hedge",
+   "default_color": "#35512b",
+   "recipe": "r2 tex512 q78 d1.00"
+  },
+  {
+   "id": "fence_wood_cedar",
+   "file": "fence_wood_cedar.glb",
+   "tier": "streetscape",
+   "bytes": 9968,
+   "label": "Cedar Fence",
+   "default_color": "#8a6a48",
+   "recipe": "r2 tex512 q78 d1.00"
+  },
+  {
+   "id": "power_pole_pge",
+   "file": "power_pole_pge.glb",
+   "tier": "streetscape",
+   "bytes": 131808,
+   "label": "PGE Power Pole",
+   "default_color": "#6b5138",
+   "recipe": "r2 tex512 q78 d1.00"
+  },
+  {
+   "id": "v15_utility_hardware_kit",
+   "file": "v15_utility_hardware_kit.glb",
+   "tier": "streetscape",
+   "bytes": 51992,
+   "label": "Crossarms & Transformers",
+   "default_color": "#8e9499",
+   "recipe": "r2 tex512 q78 d1.00"
+  },
+  {
+   "id": "v15_portland_bins_dumpsters",
+   "file": "v15_portland_bins_dumpsters.glb",
+   "tier": "streetscape",
+   "bytes": 102856,
+   "label": "Bins & Dumpsters",
+   "default_color": "#2f5d3a",
+   "recipe": "r2 tex512 q78 d0.70"
   }
  ],
  "fleet": [
@@ -321,19 +467,10 @@
    "id": "v15_fred_meyer_hero",
    "file": "v15_fred_meyer_hero.glb",
    "tier": "landmark",
-   "bytes": 3782732,
+   "bytes": 4050624,
    "label": "Fred Meyer Hawthorne",
    "default_color": "#e2dbcb",
-   "recipe": "r2 tex1024 q80 d0.85 world"
-  },
-  {
-   "id": "v15_portland_bins_dumpsters",
-   "file": "v15_portland_bins_dumpsters.glb",
-   "tier": "landmark",
-   "bytes": 106852,
-   "label": "Bins & Dumpsters",
-   "default_color": "#2f5d3a",
-   "recipe": "r2 tex512 q78 d0.85"
+   "recipe": "r2 tex1024 q82 d0.85 world"
   },
   {
    "id": "v15_portland_utility_meters",
@@ -345,184 +482,661 @@
    "recipe": "r2 tex512 q78 d1.00"
   },
   {
+   "id": "v16_hero_atkinson_school",
+   "file": "v16_hero_atkinson_school.glb",
+   "tier": "landmark",
+   "bytes": 2860668,
+   "label": "Atkinson Elementary School",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q82 d0.85 world"
+  },
+  {
    "id": "v16_hero_avalon_theatre",
    "file": "v16_hero_avalon_theatre.glb",
    "tier": "landmark",
-   "bytes": 1728484,
+   "bytes": 1869176,
    "label": "Avalon Theatre & Wunderland Nickel Arcade",
    "default_color": "#b8b2a6",
-   "recipe": "r2 tex1024 q80 d0.85 world"
+   "recipe": "r2 tex1024 q82 d0.85 world"
   },
   {
    "id": "v16_hero_bagdad_theater",
    "file": "v16_hero_bagdad_theater.glb",
    "tier": "landmark",
-   "bytes": 1798888,
+   "bytes": 1916816,
    "label": "McMenamins Bagdad Theater & Pub",
    "default_color": "#b8b2a6",
-   "recipe": "r2 tex1024 q80 d0.85 world"
+   "recipe": "r2 tex1024 q82 d0.85 world"
   },
   {
    "id": "v16_hero_belmont_library",
    "file": "v16_hero_belmont_library.glb",
    "tier": "landmark",
-   "bytes": 1854156,
+   "bytes": 2005588,
    "label": "Belmont Library",
    "default_color": "#b8b2a6",
-   "recipe": "r2 tex1024 q80 d0.85 world"
+   "recipe": "r2 tex1024 q82 d0.85 world"
   },
   {
    "id": "v16_hero_belmont_station",
    "file": "v16_hero_belmont_station.glb",
    "tier": "landmark",
-   "bytes": 1792692,
+   "bytes": 1963528,
    "label": "Belmont Station Biercafe & Bottle Shop",
    "default_color": "#b8b2a6",
-   "recipe": "r2 tex1024 q80 d0.85 world"
+   "recipe": "r2 tex1024 q82 d0.85 world"
   },
   {
    "id": "v16_hero_chase_bank",
    "file": "v16_hero_chase_bank.glb",
    "tier": "landmark",
-   "bytes": 1737572,
+   "bytes": 1984896,
    "label": "Chase Bank",
    "default_color": "#b8b2a6",
-   "recipe": "r2 tex1024 q80 d0.85 world"
+   "recipe": "r2 tex1024 q82 d0.85 world"
+  },
+  {
+   "id": "v16_hero_creston_school",
+   "file": "v16_hero_creston_school.glb",
+   "tier": "landmark",
+   "bytes": 2884264,
+   "label": "Creston Elementary School",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q82 d0.85 world"
+  },
+  {
+   "id": "v16_hero_davinci_school",
+   "file": "v16_hero_davinci_school.glb",
+   "tier": "landmark",
+   "bytes": 1166628,
+   "label": "da Vinci Arts Middle School",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q82 d0.85 world"
+  },
+  {
+   "id": "v16_hero_div_37th_plaza",
+   "file": "v16_hero_div_37th_plaza.glb",
+   "tier": "landmark",
+   "bytes": 3053620,
+   "label": "37th & Division Plaza (Collage, Pinolo Gelato, Harlow)",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q82 d0.85 world"
+  },
+  {
+   "id": "v16_hero_div_bollywood_block",
+   "file": "v16_hero_div_bollywood_block.glb",
+   "tier": "landmark",
+   "bytes": 1223228,
+   "label": "Bollywood Theater, D-Street Village & 30th-31st SE Division",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q82 d0.85 world"
+  },
+  {
+   "id": "v16_hero_div_cibo_block",
+   "file": "v16_hero_div_cibo_block.glb",
+   "tier": "landmark",
+   "bytes": 2810076,
+   "label": "Cibo Wood-Fired Pizza & Tomorrow Theater Block",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q82 d0.85 world"
+  },
+  {
+   "id": "v16_hero_div_crossing_32nd",
+   "file": "v16_hero_div_crossing_32nd.glb",
+   "tier": "landmark",
+   "bytes": 1161348,
+   "label": "Division Crossing & 31st-33rd SE Division Mixed-Use",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q82 d0.85 world"
+  },
+  {
+   "id": "v16_hero_div_fx2_stations",
+   "file": "v16_hero_div_fx2_stations.glb",
+   "tier": "landmark",
+   "bytes": 815072,
+   "label": "TriMet FX2-Division Rapid Transit Stations (12 Platforms)",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q82 d0.85 world"
+  },
+  {
+   "id": "v16_hero_div_lauretta_block",
+   "file": "v16_hero_div_lauretta_block.glb",
+   "tier": "landmark",
+   "bytes": 1532388,
+   "label": "Lauretta Jean's, Wellspent Market & 33rd-34th SE Division South",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q82 d0.85 world"
+  },
+  {
+   "id": "v16_hero_div_new_seasons_7corners",
+   "file": "v16_hero_div_new_seasons_7corners.glb",
+   "tier": "landmark",
+   "bytes": 1114972,
+   "label": "New Seasons Market Seven Corners",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q82 d0.85 world"
+  },
+  {
+   "id": "v16_hero_div_reel_m_inn",
+   "file": "v16_hero_div_reel_m_inn.glb",
+   "tier": "landmark",
+   "bytes": 1529080,
+   "label": "Reel M Inn Tavern & Langlitz Leathers Block",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q82 d0.85 world"
+  },
+  {
+   "id": "v16_hero_div_salt_straw_block",
+   "file": "v16_hero_div_salt_straw_block.glb",
+   "tier": "landmark",
+   "bytes": 1558684,
+   "label": "3333-3377 SE Division (Blue Star, St. Honore, Salt & Straw, Ava Gene's)",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q82 d0.85 world"
+  },
+  {
+   "id": "v16_hero_div_woodsman_block",
+   "file": "v16_hero_div_woodsman_block.glb",
+   "tier": "landmark",
+   "bytes": 1069168,
+   "label": "The Woodsman Tavern, Market & Stumptown Coffee",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q82 d0.85 world"
+  },
+  {
+   "id": "v16_hero_franklin_high",
+   "file": "v16_hero_franklin_high.glb",
+   "tier": "landmark",
+   "bytes": 1225640,
+   "label": "Franklin High School Campus",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q82 d0.85 world"
   },
   {
    "id": "v16_hero_game_exchange",
    "file": "v16_hero_game_exchange.glb",
    "tier": "landmark",
-   "bytes": 1323992,
+   "bytes": 1462124,
    "label": "Hawthorne Game Exchange",
    "default_color": "#b8b2a6",
-   "recipe": "r2 tex1024 q80 d0.85 world"
+   "recipe": "r2 tex1024 q82 d0.85 world"
   },
   {
    "id": "v16_hero_gas_76_division",
    "file": "v16_hero_gas_76_division.glb",
    "tier": "landmark",
-   "bytes": 787816,
+   "bytes": 857096,
    "label": "76 Gas & Division St Food Mart",
    "default_color": "#b8b2a6",
-   "recipe": "r2 tex1024 q80 d0.85 world"
+   "recipe": "r2 tex1024 q82 d0.85 world"
   },
   {
    "id": "v16_hero_gas_arco_belmont",
    "file": "v16_hero_gas_arco_belmont.glb",
    "tier": "landmark",
-   "bytes": 815604,
+   "bytes": 885100,
    "label": "ARCO & Food Mart",
    "default_color": "#b8b2a6",
-   "recipe": "r2 tex1024 q80 d0.85 world"
+   "recipe": "r2 tex1024 q82 d0.85 world"
   },
   {
    "id": "v16_hero_gas_shell_stark",
    "file": "v16_hero_gas_shell_stark.glb",
    "tier": "landmark",
-   "bytes": 810688,
+   "bytes": 879692,
    "label": "Shell & Jacksons Food Mart",
    "default_color": "#b8b2a6",
-   "recipe": "r2 tex1024 q80 d0.85 world"
+   "recipe": "r2 tex1024 q82 d0.85 world"
+  },
+  {
+   "id": "v16_hero_glencoe_school",
+   "file": "v16_hero_glencoe_school.glb",
+   "tier": "landmark",
+   "bytes": 1287428,
+   "label": "Glencoe Elementary School",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q82 d0.85 world"
   },
   {
    "id": "v16_hero_goodfoot_babydoll",
    "file": "v16_hero_goodfoot_babydoll.glb",
    "tier": "landmark",
-   "bytes": 1790204,
+   "bytes": 1969332,
    "label": "The Goodfoot Pub & Baby Doll Pizza",
    "default_color": "#b8b2a6",
-   "recipe": "r2 tex1024 q80 d0.85 world"
+   "recipe": "r2 tex1024 q82 d0.85 world"
   },
   {
    "id": "v16_hero_hawthorne_theatre",
    "file": "v16_hero_hawthorne_theatre.glb",
    "tier": "landmark",
-   "bytes": 1604432,
+   "bytes": 1750904,
    "label": "Hawthorne Theatre",
    "default_color": "#b8b2a6",
-   "recipe": "r2 tex1024 q80 d0.85 world"
+   "recipe": "r2 tex1024 q82 d0.85 world"
   },
   {
    "id": "v16_hero_hmart_belmont",
    "file": "v16_hero_hmart_belmont.glb",
    "tier": "landmark",
-   "bytes": 1269168,
+   "bytes": 1364656,
    "label": "H Mart Belmont (1929 Belmont Dairy)",
    "default_color": "#b8b2a6",
-   "recipe": "r2 tex1024 q80 d0.85 world"
+   "recipe": "r2 tex1024 q82 d0.85 world"
   },
   {
    "id": "v16_hero_horse_brass",
    "file": "v16_hero_horse_brass.glb",
    "tier": "landmark",
-   "bytes": 1198444,
+   "bytes": 1333692,
    "label": "The Horse Brass Pub & Old Belmont Square",
    "default_color": "#b8b2a6",
-   "recipe": "r2 tex1024 q80 d0.85 world"
+   "recipe": "r2 tex1024 q82 d0.85 world"
+  },
+  {
+   "id": "v16_hero_hosford_middle",
+   "file": "v16_hero_hosford_middle.glb",
+   "tier": "landmark",
+   "bytes": 1167632,
+   "label": "Hosford Middle School",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q82 d0.85 world"
   },
   {
    "id": "v16_hero_jiffy_lube",
    "file": "v16_hero_jiffy_lube.glb",
    "tier": "landmark",
-   "bytes": 3023496,
+   "bytes": 3273136,
    "label": "Jiffy Lube",
    "default_color": "#b8b2a6",
-   "recipe": "r2 tex1024 q80 d0.85 world"
+   "recipe": "r2 tex1024 q82 d0.85 world"
+  },
+  {
+   "id": "v16_hero_laurelhurst_school",
+   "file": "v16_hero_laurelhurst_school.glb",
+   "tier": "landmark",
+   "bytes": 1171512,
+   "label": "Laurelhurst School (K-8)",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q82 d0.85 world"
   },
   {
    "id": "v16_hero_laurelhurst_theater",
    "file": "v16_hero_laurelhurst_theater.glb",
    "tier": "landmark",
-   "bytes": 1599660,
+   "bytes": 1727484,
    "label": "Laurelhurst Theater & Pub",
    "default_color": "#b8b2a6",
-   "recipe": "r2 tex1024 q80 d0.85 world"
+   "recipe": "r2 tex1024 q82 d0.85 world"
   },
   {
    "id": "v16_hero_movie_madness",
    "file": "v16_hero_movie_madness.glb",
    "tier": "landmark",
-   "bytes": 1195884,
+   "bytes": 1317272,
    "label": "Movie Madness Video & More",
    "default_color": "#b8b2a6",
-   "recipe": "r2 tex1024 q80 d0.85 world"
+   "recipe": "r2 tex1024 q82 d0.85 world"
+  },
+  {
+   "id": "v16_hero_mt_tabor_middle",
+   "file": "v16_hero_mt_tabor_middle.glb",
+   "tier": "landmark",
+   "bytes": 1214188,
+   "label": "Mt. Tabor Middle School",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q82 d0.85 world"
   },
   {
    "id": "v16_hero_music_millennium",
    "file": "v16_hero_music_millennium.glb",
    "tier": "landmark",
-   "bytes": 1194508,
+   "bytes": 1336536,
    "label": "Music Millennium",
    "default_color": "#b8b2a6",
-   "recipe": "r2 tex1024 q80 d0.85 world"
+   "recipe": "r2 tex1024 q82 d0.85 world"
+  },
+  {
+   "id": "v16_hero_new_seasons_hawthorne",
+   "file": "v16_hero_new_seasons_hawthorne.glb",
+   "tier": "landmark",
+   "bytes": 1131192,
+   "label": "New Seasons Market Hawthorne",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q82 d0.85 world"
   },
   {
    "id": "v16_hero_nicks_rudys",
    "file": "v16_hero_nicks_rudys.glb",
    "tier": "landmark",
-   "bytes": 1469180,
+   "bytes": 1621052,
    "label": "Nick's Famous Coney Island & Rudy's Barbershop",
    "default_color": "#b8b2a6",
-   "recipe": "r2 tex1024 q80 d0.85 world"
+   "recipe": "r2 tex1024 q82 d0.85 world"
   },
   {
    "id": "v16_hero_powells_block",
    "file": "v16_hero_powells_block.glb",
    "tier": "landmark",
-   "bytes": 1422752,
+   "bytes": 1512000,
    "label": "Powell's Books & 3709-3747 SE Hawthorne North Block",
    "default_color": "#b8b2a6",
-   "recipe": "r2 tex1024 q80 d0.85 world"
+   "recipe": "r2 tex1024 q82 d0.85 world"
+  },
+  {
+   "id": "v16_hero_richmond_school",
+   "file": "v16_hero_richmond_school.glb",
+   "tier": "landmark",
+   "bytes": 2142208,
+   "label": "Richmond Elementary School (Japanese Immersion)",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q82 d0.85 world"
+  },
+  {
+   "id": "v16_hero_safeway_hawthorne",
+   "file": "v16_hero_safeway_hawthorne.glb",
+   "tier": "landmark",
+   "bytes": 1354288,
+   "label": "Safeway on Hawthorne",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q82 d0.85 world"
+  },
+  {
+   "id": "v16_hero_safeway_powell",
+   "file": "v16_hero_safeway_powell.glb",
+   "tier": "landmark",
+   "bytes": 1113084,
+   "label": "Safeway on Powell",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q82 d0.85 world"
+  },
+  {
+   "id": "v16_hero_sunnyside_school",
+   "file": "v16_hero_sunnyside_school.glb",
+   "tier": "landmark",
+   "bytes": 1563352,
+   "label": "Sunnyside Environmental School",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q82 d0.85 world"
+  },
+  {
+   "id": "v16_hero_taborspace",
+   "file": "v16_hero_taborspace.glb",
+   "tier": "landmark",
+   "bytes": 2086892,
+   "label": "TaborSpace / Mt. Tabor Presbyterian Church",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q82 d0.85 world"
   },
   {
    "id": "v16_hero_toms_bar",
    "file": "v16_hero_toms_bar.glb",
    "tier": "landmark",
-   "bytes": 955448,
+   "bytes": 1027172,
    "label": "Tom's Restaurant & Bar",
    "default_color": "#b8b2a6",
-   "recipe": "r2 tex1024 q80 d0.85 world"
+   "recipe": "r2 tex1024 q82 d0.85 world"
+  },
+  {
+   "id": "v16_hero_whole_foods_burnside",
+   "file": "v16_hero_whole_foods_burnside.glb",
+   "tier": "landmark",
+   "bytes": 1152860,
+   "label": "Whole Foods Market Burnside",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q82 d0.85 world"
+  }
+ ],
+ "facade_tiles": [
+  {
+   "id": "ai_facades_-5_-2",
+   "file": "ai_facades_-5_-2.glb",
+   "tier": "facade",
+   "cx": -1710.4,
+   "cz": -655.9,
+   "radius": 106.2,
+   "bytes": 129756,
+   "recipe": "r2 facade400 tex1024 q82 pages1"
+  },
+  {
+   "id": "ai_facades_-5_-1",
+   "file": "ai_facades_-5_-1.glb",
+   "tier": "facade",
+   "cx": -1796.6,
+   "cz": -162.2,
+   "radius": 158.6,
+   "bytes": 91604,
+   "recipe": "r2 facade400 tex1024 q82 pages1"
+  },
+  {
+   "id": "ai_facades_-5_1",
+   "file": "ai_facades_-5_1.glb",
+   "tier": "facade",
+   "cx": -1723.5,
+   "cz": 650.7,
+   "radius": 132.1,
+   "bytes": 90076,
+   "recipe": "r2 facade400 tex1024 q82 pages1"
+  },
+  {
+   "id": "ai_facades_-4_-2",
+   "file": "ai_facades_-4_-2.glb",
+   "tier": "facade",
+   "cx": -1400.7,
+   "cz": -640.4,
+   "radius": 204.7,
+   "bytes": 191844,
+   "recipe": "r2 facade400 tex1024 q82 pages1"
+  },
+  {
+   "id": "ai_facades_-4_-1",
+   "file": "ai_facades_-4_-1.glb",
+   "tier": "facade",
+   "cx": -1396.7,
+   "cz": -155.1,
+   "radius": 211.3,
+   "bytes": 120296,
+   "recipe": "r2 facade400 tex1024 q82 pages1"
+  },
+  {
+   "id": "ai_facades_-4_1",
+   "file": "ai_facades_-4_1.glb",
+   "tier": "facade",
+   "cx": -1484.2,
+   "cz": 647.9,
+   "radius": 127.1,
+   "bytes": 152808,
+   "recipe": "r2 facade400 tex1024 q82 pages1"
+  },
+  {
+   "id": "ai_facades_-3_-2",
+   "file": "ai_facades_-3_-2.glb",
+   "tier": "facade",
+   "cx": -1004.9,
+   "cz": -646.4,
+   "radius": 206.6,
+   "bytes": 238712,
+   "recipe": "r2 facade400 tex1024 q82 pages1"
+  },
+  {
+   "id": "ai_facades_-3_-1",
+   "file": "ai_facades_-3_-1.glb",
+   "tier": "facade",
+   "cx": -1010.6,
+   "cz": -150.1,
+   "radius": 196.7,
+   "bytes": 208192,
+   "recipe": "r2 facade400 tex1024 q82 pages1"
+  },
+  {
+   "id": "ai_facades_-2_-2",
+   "file": "ai_facades_-2_-2.glb",
+   "tier": "facade",
+   "cx": -595.6,
+   "cz": -646.7,
+   "radius": 207,
+   "bytes": 372192,
+   "recipe": "r2 facade400 tex1024 q82 pages1"
+  },
+  {
+   "id": "ai_facades_-2_-1",
+   "file": "ai_facades_-2_-1.glb",
+   "tier": "facade",
+   "cx": -602.1,
+   "cz": -160.9,
+   "radius": 210.5,
+   "bytes": 296316,
+   "recipe": "r2 facade400 tex1024 q82 pages1"
+  },
+  {
+   "id": "ai_facades_-1_-2",
+   "file": "ai_facades_-1_-2.glb",
+   "tier": "facade",
+   "cx": -203.3,
+   "cz": -653.7,
+   "radius": 206.5,
+   "bytes": 337104,
+   "recipe": "r2 facade400 tex1024 q82 pages1"
+  },
+  {
+   "id": "ai_facades_-1_-1",
+   "file": "ai_facades_-1_-1.glb",
+   "tier": "facade",
+   "cx": -199.5,
+   "cz": -200,
+   "radius": 281.6,
+   "bytes": 637064,
+   "recipe": "r2 facade400 tex1024 q82 pages1"
+  },
+  {
+   "id": "ai_facades_-1_0",
+   "file": "ai_facades_-1_0.glb",
+   "tier": "facade",
+   "cx": -107.3,
+   "cz": 200.3,
+   "radius": 228.3,
+   "bytes": 691104,
+   "recipe": "r2 facade400 tex1024 q82 pages1"
+  },
+  {
+   "id": "ai_facades_-1_1",
+   "file": "ai_facades_-1_1.glb",
+   "tier": "facade",
+   "cx": -58.3,
+   "cz": 405.2,
+   "radius": 58.3,
+   "bytes": 28120,
+   "recipe": "r2 facade400 tex1024 q82 pages1"
+  },
+  {
+   "id": "ai_facades_0_-2",
+   "file": "ai_facades_0_-2.glb",
+   "tier": "facade",
+   "cx": 198.9,
+   "cz": -644.9,
+   "radius": 207.8,
+   "bytes": 239428,
+   "recipe": "r2 facade400 tex1024 q82 pages1"
+  },
+  {
+   "id": "ai_facades_0_-1",
+   "file": "ai_facades_0_-1.glb",
+   "tier": "facade",
+   "cx": 195.6,
+   "cz": -196.7,
+   "radius": 279,
+   "bytes": 664876,
+   "recipe": "r2 facade400 tex1024 q82 pages1"
+  },
+  {
+   "id": "ai_facades_0_0",
+   "file": "ai_facades_0_0.glb",
+   "tier": "facade",
+   "cx": 74.5,
+   "cz": 201.9,
+   "radius": 218.4,
+   "bytes": 398172,
+   "recipe": "r2 facade400 tex1024 q82 pages1"
+  },
+  {
+   "id": "ai_facades_0_1",
+   "file": "ai_facades_0_1.glb",
+   "tier": "facade",
+   "cx": 70,
+   "cz": 406.3,
+   "radius": 62.1,
+   "bytes": 31356,
+   "recipe": "r2 facade400 tex1024 q82 pages1"
+  },
+  {
+   "id": "ai_facades_1_-2",
+   "file": "ai_facades_1_-2.glb",
+   "tier": "facade",
+   "cx": 597.8,
+   "cz": -658.7,
+   "radius": 204.7,
+   "bytes": 95712,
+   "recipe": "r2 facade400 tex1024 q82 pages1"
+  },
+  {
+   "id": "ai_facades_1_-1",
+   "file": "ai_facades_1_-1.glb",
+   "tier": "facade",
+   "cx": 604.5,
+   "cz": -153.9,
+   "radius": 207,
+   "bytes": 148884,
+   "recipe": "r2 facade400 tex1024 q82 pages1"
+  },
+  {
+   "id": "ai_facades_2_-2",
+   "file": "ai_facades_2_-2.glb",
+   "tier": "facade",
+   "cx": 997.7,
+   "cz": -677,
+   "radius": 207,
+   "bytes": 92796,
+   "recipe": "r2 facade400 tex1024 q82 pages1"
+  },
+  {
+   "id": "ai_facades_2_-1",
+   "file": "ai_facades_2_-1.glb",
+   "tier": "facade",
+   "cx": 996.9,
+   "cz": -158.4,
+   "radius": 201.4,
+   "bytes": 155988,
+   "recipe": "r2 facade400 tex1024 q82 pages1"
+  },
+  {
+   "id": "ai_facades_3_-2",
+   "file": "ai_facades_3_-2.glb",
+   "tier": "facade",
+   "cx": 1390.1,
+   "cz": -683.1,
+   "radius": 193.5,
+   "bytes": 200352,
+   "recipe": "r2 facade400 tex1024 q82 pages1"
+  },
+  {
+   "id": "ai_facades_3_-1",
+   "file": "ai_facades_3_-1.glb",
+   "tier": "facade",
+   "cx": 1394.8,
+   "cz": -158.6,
+   "radius": 207.2,
+   "bytes": 144752,
+   "recipe": "r2 facade400 tex1024 q82 pages1"
+  },
+  {
+   "id": "ai_facades_4_-2",
+   "file": "ai_facades_4_-2.glb",
+   "tier": "facade",
+   "cx": 1716.8,
+   "cz": -675.4,
+   "radius": 120.9,
+   "bytes": 62012,
+   "recipe": "r2 facade400 tex1024 q82 pages1"
   }
  ],
  "assets": [
@@ -530,10 +1144,10 @@
    "id": "station9_hero",
    "file": "station9_hero.glb",
    "tier": "core",
-   "bytes": 4110160,
+   "bytes": 4455212,
    "label": "Portland Fire Station 9",
    "default_color": "#9c4a36",
-   "recipe": "r2 tex1024 q80 d1.00"
+   "recipe": "r2 tex1024 q82 d1.00"
   },
   {
    "id": "station9_bay1_door",
@@ -575,10 +1189,10 @@
    "id": "terrain_roads_v4",
    "file": "terrain_roads_v4.glb",
    "tier": "world",
-   "bytes": 926440,
+   "bytes": 964628,
    "label": "HD Ortho Terrain",
    "default_color": "#5f6b4a",
-   "recipe": "r2 tex1024 q80 d1.00 world"
+   "recipe": "r2 tex1024 q82 d1.00 world"
   },
   {
    "id": "roads_v7_seamless",
@@ -615,6 +1229,51 @@
    "label": "House Roofs",
    "default_color": "#4a4744",
    "recipe": "r2 tex512 q76 d1.00 world"
+  },
+  {
+   "id": "pbot_road_markings_v6",
+   "file": "pbot_road_markings_v6.glb",
+   "tier": "world",
+   "bytes": 676208,
+   "label": "PBOT Road Markings",
+   "default_color": "#e8e8e2",
+   "recipe": "r2 tex1024 q82 d1.00 world"
+  },
+  {
+   "id": "v15_parking_lots",
+   "file": "v15_parking_lots.glb",
+   "tier": "world",
+   "bytes": 5116216,
+   "label": "Parking Lots & Parked Cars",
+   "default_color": "#55585c",
+   "recipe": "r2 tex1024 q82 d1.00 world"
+  },
+  {
+   "id": "buildings_outer_chunks_v4",
+   "file": "buildings_outer_chunks_v4.glb",
+   "tier": "world",
+   "bytes": 4701492,
+   "label": "Outer Portland Houses",
+   "default_color": "#b3a58c",
+   "recipe": "r2 tex512 q80 d1.00 world"
+  },
+  {
+   "id": "buildings_outer_roofs_v4",
+   "file": "buildings_outer_roofs_v4.glb",
+   "tier": "world",
+   "bytes": 5115708,
+   "label": "Outer House Roofs",
+   "default_color": "#4a4744",
+   "recipe": "r2 tex512 q80 d1.00 world"
+  },
+  {
+   "id": "v15_coe_circle_monument",
+   "file": "v15_coe_circle_monument.glb",
+   "tier": "world",
+   "bytes": 1411404,
+   "label": "Coe Circle & Joan of Arc",
+   "default_color": "#c79a3a",
+   "recipe": "r2 tex512 q82 d1.00"
   },
   {
    "id": "v10_tree_douglas_fir",
@@ -669,6 +1328,105 @@
    "label": "Portland Citizen",
    "default_color": "#56616e",
    "recipe": "r2 tex512 q80 d1.00 skin"
+  },
+  {
+   "id": "pbot_streetlight_led",
+   "file": "pbot_streetlight_led.glb",
+   "tier": "streetscape",
+   "bytes": 4716,
+   "label": "PBOT LED Streetlight",
+   "default_color": "#8d9296",
+   "recipe": "r2 tex512 q78 d1.00"
+  },
+  {
+   "id": "pbot_traffic_signal_gantry",
+   "file": "pbot_traffic_signal_gantry.glb",
+   "tier": "streetscape",
+   "bytes": 6544,
+   "label": "PBOT Signal Mast Arm",
+   "default_color": "#3b3f44",
+   "recipe": "r2 tex512 q78 d1.00"
+  },
+  {
+   "id": "pbot_sign_stop",
+   "file": "pbot_sign_stop.glb",
+   "tier": "streetscape",
+   "bytes": 9988,
+   "label": "Stop Sign",
+   "default_color": "#b3201f",
+   "recipe": "r2 tex512 q78 d1.00"
+  },
+  {
+   "id": "pbot_sign_speed20",
+   "file": "pbot_sign_speed20.glb",
+   "tier": "streetscape",
+   "bytes": 10000,
+   "label": "Speed 20 Sign",
+   "default_color": "#f2f3f5",
+   "recipe": "r2 tex512 q78 d1.00"
+  },
+  {
+   "id": "pbot_sign_streetname",
+   "file": "pbot_sign_streetname.glb",
+   "tier": "streetscape",
+   "bytes": 1596,
+   "label": "Street Name Sign",
+   "default_color": "#0f5c33",
+   "recipe": "r2 tex512 q78 d1.00"
+  },
+  {
+   "id": "bush_pnw_shrub",
+   "file": "bush_pnw_shrub.glb",
+   "tier": "streetscape",
+   "bytes": 18928,
+   "label": "PNW Shrub",
+   "default_color": "#3f5c30",
+   "recipe": "r2 tex512 q78 d1.00"
+  },
+  {
+   "id": "hedge_boxwood_row",
+   "file": "hedge_boxwood_row.glb",
+   "tier": "streetscape",
+   "bytes": 137096,
+   "label": "Boxwood Hedge",
+   "default_color": "#35512b",
+   "recipe": "r2 tex512 q78 d1.00"
+  },
+  {
+   "id": "fence_wood_cedar",
+   "file": "fence_wood_cedar.glb",
+   "tier": "streetscape",
+   "bytes": 9968,
+   "label": "Cedar Fence",
+   "default_color": "#8a6a48",
+   "recipe": "r2 tex512 q78 d1.00"
+  },
+  {
+   "id": "power_pole_pge",
+   "file": "power_pole_pge.glb",
+   "tier": "streetscape",
+   "bytes": 131808,
+   "label": "PGE Power Pole",
+   "default_color": "#6b5138",
+   "recipe": "r2 tex512 q78 d1.00"
+  },
+  {
+   "id": "v15_utility_hardware_kit",
+   "file": "v15_utility_hardware_kit.glb",
+   "tier": "streetscape",
+   "bytes": 51992,
+   "label": "Crossarms & Transformers",
+   "default_color": "#8e9499",
+   "recipe": "r2 tex512 q78 d1.00"
+  },
+  {
+   "id": "v15_portland_bins_dumpsters",
+   "file": "v15_portland_bins_dumpsters.glb",
+   "tier": "streetscape",
+   "bytes": 102856,
+   "label": "Bins & Dumpsters",
+   "default_color": "#2f5d3a",
+   "recipe": "r2 tex512 q78 d0.70"
   },
   {
    "id": "v15_trimet_walkin_bus",
@@ -836,19 +1594,10 @@
    "id": "v15_fred_meyer_hero",
    "file": "v15_fred_meyer_hero.glb",
    "tier": "landmark",
-   "bytes": 3782732,
+   "bytes": 4050624,
    "label": "Fred Meyer Hawthorne",
    "default_color": "#e2dbcb",
-   "recipe": "r2 tex1024 q80 d0.85 world"
-  },
-  {
-   "id": "v15_portland_bins_dumpsters",
-   "file": "v15_portland_bins_dumpsters.glb",
-   "tier": "landmark",
-   "bytes": 106852,
-   "label": "Bins & Dumpsters",
-   "default_color": "#2f5d3a",
-   "recipe": "r2 tex512 q78 d0.85"
+   "recipe": "r2 tex1024 q82 d0.85 world"
   },
   {
    "id": "v15_portland_utility_meters",
@@ -860,184 +1609,409 @@
    "recipe": "r2 tex512 q78 d1.00"
   },
   {
+   "id": "v16_hero_atkinson_school",
+   "file": "v16_hero_atkinson_school.glb",
+   "tier": "landmark",
+   "bytes": 2860668,
+   "label": "Atkinson Elementary School",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q82 d0.85 world"
+  },
+  {
    "id": "v16_hero_avalon_theatre",
    "file": "v16_hero_avalon_theatre.glb",
    "tier": "landmark",
-   "bytes": 1728484,
+   "bytes": 1869176,
    "label": "Avalon Theatre & Wunderland Nickel Arcade",
    "default_color": "#b8b2a6",
-   "recipe": "r2 tex1024 q80 d0.85 world"
+   "recipe": "r2 tex1024 q82 d0.85 world"
   },
   {
    "id": "v16_hero_bagdad_theater",
    "file": "v16_hero_bagdad_theater.glb",
    "tier": "landmark",
-   "bytes": 1798888,
+   "bytes": 1916816,
    "label": "McMenamins Bagdad Theater & Pub",
    "default_color": "#b8b2a6",
-   "recipe": "r2 tex1024 q80 d0.85 world"
+   "recipe": "r2 tex1024 q82 d0.85 world"
   },
   {
    "id": "v16_hero_belmont_library",
    "file": "v16_hero_belmont_library.glb",
    "tier": "landmark",
-   "bytes": 1854156,
+   "bytes": 2005588,
    "label": "Belmont Library",
    "default_color": "#b8b2a6",
-   "recipe": "r2 tex1024 q80 d0.85 world"
+   "recipe": "r2 tex1024 q82 d0.85 world"
   },
   {
    "id": "v16_hero_belmont_station",
    "file": "v16_hero_belmont_station.glb",
    "tier": "landmark",
-   "bytes": 1792692,
+   "bytes": 1963528,
    "label": "Belmont Station Biercafe & Bottle Shop",
    "default_color": "#b8b2a6",
-   "recipe": "r2 tex1024 q80 d0.85 world"
+   "recipe": "r2 tex1024 q82 d0.85 world"
   },
   {
    "id": "v16_hero_chase_bank",
    "file": "v16_hero_chase_bank.glb",
    "tier": "landmark",
-   "bytes": 1737572,
+   "bytes": 1984896,
    "label": "Chase Bank",
    "default_color": "#b8b2a6",
-   "recipe": "r2 tex1024 q80 d0.85 world"
+   "recipe": "r2 tex1024 q82 d0.85 world"
+  },
+  {
+   "id": "v16_hero_creston_school",
+   "file": "v16_hero_creston_school.glb",
+   "tier": "landmark",
+   "bytes": 2884264,
+   "label": "Creston Elementary School",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q82 d0.85 world"
+  },
+  {
+   "id": "v16_hero_davinci_school",
+   "file": "v16_hero_davinci_school.glb",
+   "tier": "landmark",
+   "bytes": 1166628,
+   "label": "da Vinci Arts Middle School",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q82 d0.85 world"
+  },
+  {
+   "id": "v16_hero_div_37th_plaza",
+   "file": "v16_hero_div_37th_plaza.glb",
+   "tier": "landmark",
+   "bytes": 3053620,
+   "label": "37th & Division Plaza (Collage, Pinolo Gelato, Harlow)",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q82 d0.85 world"
+  },
+  {
+   "id": "v16_hero_div_bollywood_block",
+   "file": "v16_hero_div_bollywood_block.glb",
+   "tier": "landmark",
+   "bytes": 1223228,
+   "label": "Bollywood Theater, D-Street Village & 30th-31st SE Division",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q82 d0.85 world"
+  },
+  {
+   "id": "v16_hero_div_cibo_block",
+   "file": "v16_hero_div_cibo_block.glb",
+   "tier": "landmark",
+   "bytes": 2810076,
+   "label": "Cibo Wood-Fired Pizza & Tomorrow Theater Block",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q82 d0.85 world"
+  },
+  {
+   "id": "v16_hero_div_crossing_32nd",
+   "file": "v16_hero_div_crossing_32nd.glb",
+   "tier": "landmark",
+   "bytes": 1161348,
+   "label": "Division Crossing & 31st-33rd SE Division Mixed-Use",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q82 d0.85 world"
+  },
+  {
+   "id": "v16_hero_div_fx2_stations",
+   "file": "v16_hero_div_fx2_stations.glb",
+   "tier": "landmark",
+   "bytes": 815072,
+   "label": "TriMet FX2-Division Rapid Transit Stations (12 Platforms)",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q82 d0.85 world"
+  },
+  {
+   "id": "v16_hero_div_lauretta_block",
+   "file": "v16_hero_div_lauretta_block.glb",
+   "tier": "landmark",
+   "bytes": 1532388,
+   "label": "Lauretta Jean's, Wellspent Market & 33rd-34th SE Division South",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q82 d0.85 world"
+  },
+  {
+   "id": "v16_hero_div_new_seasons_7corners",
+   "file": "v16_hero_div_new_seasons_7corners.glb",
+   "tier": "landmark",
+   "bytes": 1114972,
+   "label": "New Seasons Market Seven Corners",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q82 d0.85 world"
+  },
+  {
+   "id": "v16_hero_div_reel_m_inn",
+   "file": "v16_hero_div_reel_m_inn.glb",
+   "tier": "landmark",
+   "bytes": 1529080,
+   "label": "Reel M Inn Tavern & Langlitz Leathers Block",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q82 d0.85 world"
+  },
+  {
+   "id": "v16_hero_div_salt_straw_block",
+   "file": "v16_hero_div_salt_straw_block.glb",
+   "tier": "landmark",
+   "bytes": 1558684,
+   "label": "3333-3377 SE Division (Blue Star, St. Honore, Salt & Straw, Ava Gene's)",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q82 d0.85 world"
+  },
+  {
+   "id": "v16_hero_div_woodsman_block",
+   "file": "v16_hero_div_woodsman_block.glb",
+   "tier": "landmark",
+   "bytes": 1069168,
+   "label": "The Woodsman Tavern, Market & Stumptown Coffee",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q82 d0.85 world"
+  },
+  {
+   "id": "v16_hero_franklin_high",
+   "file": "v16_hero_franklin_high.glb",
+   "tier": "landmark",
+   "bytes": 1225640,
+   "label": "Franklin High School Campus",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q82 d0.85 world"
   },
   {
    "id": "v16_hero_game_exchange",
    "file": "v16_hero_game_exchange.glb",
    "tier": "landmark",
-   "bytes": 1323992,
+   "bytes": 1462124,
    "label": "Hawthorne Game Exchange",
    "default_color": "#b8b2a6",
-   "recipe": "r2 tex1024 q80 d0.85 world"
+   "recipe": "r2 tex1024 q82 d0.85 world"
   },
   {
    "id": "v16_hero_gas_76_division",
    "file": "v16_hero_gas_76_division.glb",
    "tier": "landmark",
-   "bytes": 787816,
+   "bytes": 857096,
    "label": "76 Gas & Division St Food Mart",
    "default_color": "#b8b2a6",
-   "recipe": "r2 tex1024 q80 d0.85 world"
+   "recipe": "r2 tex1024 q82 d0.85 world"
   },
   {
    "id": "v16_hero_gas_arco_belmont",
    "file": "v16_hero_gas_arco_belmont.glb",
    "tier": "landmark",
-   "bytes": 815604,
+   "bytes": 885100,
    "label": "ARCO & Food Mart",
    "default_color": "#b8b2a6",
-   "recipe": "r2 tex1024 q80 d0.85 world"
+   "recipe": "r2 tex1024 q82 d0.85 world"
   },
   {
    "id": "v16_hero_gas_shell_stark",
    "file": "v16_hero_gas_shell_stark.glb",
    "tier": "landmark",
-   "bytes": 810688,
+   "bytes": 879692,
    "label": "Shell & Jacksons Food Mart",
    "default_color": "#b8b2a6",
-   "recipe": "r2 tex1024 q80 d0.85 world"
+   "recipe": "r2 tex1024 q82 d0.85 world"
+  },
+  {
+   "id": "v16_hero_glencoe_school",
+   "file": "v16_hero_glencoe_school.glb",
+   "tier": "landmark",
+   "bytes": 1287428,
+   "label": "Glencoe Elementary School",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q82 d0.85 world"
   },
   {
    "id": "v16_hero_goodfoot_babydoll",
    "file": "v16_hero_goodfoot_babydoll.glb",
    "tier": "landmark",
-   "bytes": 1790204,
+   "bytes": 1969332,
    "label": "The Goodfoot Pub & Baby Doll Pizza",
    "default_color": "#b8b2a6",
-   "recipe": "r2 tex1024 q80 d0.85 world"
+   "recipe": "r2 tex1024 q82 d0.85 world"
   },
   {
    "id": "v16_hero_hawthorne_theatre",
    "file": "v16_hero_hawthorne_theatre.glb",
    "tier": "landmark",
-   "bytes": 1604432,
+   "bytes": 1750904,
    "label": "Hawthorne Theatre",
    "default_color": "#b8b2a6",
-   "recipe": "r2 tex1024 q80 d0.85 world"
+   "recipe": "r2 tex1024 q82 d0.85 world"
   },
   {
    "id": "v16_hero_hmart_belmont",
    "file": "v16_hero_hmart_belmont.glb",
    "tier": "landmark",
-   "bytes": 1269168,
+   "bytes": 1364656,
    "label": "H Mart Belmont (1929 Belmont Dairy)",
    "default_color": "#b8b2a6",
-   "recipe": "r2 tex1024 q80 d0.85 world"
+   "recipe": "r2 tex1024 q82 d0.85 world"
   },
   {
    "id": "v16_hero_horse_brass",
    "file": "v16_hero_horse_brass.glb",
    "tier": "landmark",
-   "bytes": 1198444,
+   "bytes": 1333692,
    "label": "The Horse Brass Pub & Old Belmont Square",
    "default_color": "#b8b2a6",
-   "recipe": "r2 tex1024 q80 d0.85 world"
+   "recipe": "r2 tex1024 q82 d0.85 world"
+  },
+  {
+   "id": "v16_hero_hosford_middle",
+   "file": "v16_hero_hosford_middle.glb",
+   "tier": "landmark",
+   "bytes": 1167632,
+   "label": "Hosford Middle School",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q82 d0.85 world"
   },
   {
    "id": "v16_hero_jiffy_lube",
    "file": "v16_hero_jiffy_lube.glb",
    "tier": "landmark",
-   "bytes": 3023496,
+   "bytes": 3273136,
    "label": "Jiffy Lube",
    "default_color": "#b8b2a6",
-   "recipe": "r2 tex1024 q80 d0.85 world"
+   "recipe": "r2 tex1024 q82 d0.85 world"
+  },
+  {
+   "id": "v16_hero_laurelhurst_school",
+   "file": "v16_hero_laurelhurst_school.glb",
+   "tier": "landmark",
+   "bytes": 1171512,
+   "label": "Laurelhurst School (K-8)",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q82 d0.85 world"
   },
   {
    "id": "v16_hero_laurelhurst_theater",
    "file": "v16_hero_laurelhurst_theater.glb",
    "tier": "landmark",
-   "bytes": 1599660,
+   "bytes": 1727484,
    "label": "Laurelhurst Theater & Pub",
    "default_color": "#b8b2a6",
-   "recipe": "r2 tex1024 q80 d0.85 world"
+   "recipe": "r2 tex1024 q82 d0.85 world"
   },
   {
    "id": "v16_hero_movie_madness",
    "file": "v16_hero_movie_madness.glb",
    "tier": "landmark",
-   "bytes": 1195884,
+   "bytes": 1317272,
    "label": "Movie Madness Video & More",
    "default_color": "#b8b2a6",
-   "recipe": "r2 tex1024 q80 d0.85 world"
+   "recipe": "r2 tex1024 q82 d0.85 world"
+  },
+  {
+   "id": "v16_hero_mt_tabor_middle",
+   "file": "v16_hero_mt_tabor_middle.glb",
+   "tier": "landmark",
+   "bytes": 1214188,
+   "label": "Mt. Tabor Middle School",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q82 d0.85 world"
   },
   {
    "id": "v16_hero_music_millennium",
    "file": "v16_hero_music_millennium.glb",
    "tier": "landmark",
-   "bytes": 1194508,
+   "bytes": 1336536,
    "label": "Music Millennium",
    "default_color": "#b8b2a6",
-   "recipe": "r2 tex1024 q80 d0.85 world"
+   "recipe": "r2 tex1024 q82 d0.85 world"
+  },
+  {
+   "id": "v16_hero_new_seasons_hawthorne",
+   "file": "v16_hero_new_seasons_hawthorne.glb",
+   "tier": "landmark",
+   "bytes": 1131192,
+   "label": "New Seasons Market Hawthorne",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q82 d0.85 world"
   },
   {
    "id": "v16_hero_nicks_rudys",
    "file": "v16_hero_nicks_rudys.glb",
    "tier": "landmark",
-   "bytes": 1469180,
+   "bytes": 1621052,
    "label": "Nick's Famous Coney Island & Rudy's Barbershop",
    "default_color": "#b8b2a6",
-   "recipe": "r2 tex1024 q80 d0.85 world"
+   "recipe": "r2 tex1024 q82 d0.85 world"
   },
   {
    "id": "v16_hero_powells_block",
    "file": "v16_hero_powells_block.glb",
    "tier": "landmark",
-   "bytes": 1422752,
+   "bytes": 1512000,
    "label": "Powell's Books & 3709-3747 SE Hawthorne North Block",
    "default_color": "#b8b2a6",
-   "recipe": "r2 tex1024 q80 d0.85 world"
+   "recipe": "r2 tex1024 q82 d0.85 world"
+  },
+  {
+   "id": "v16_hero_richmond_school",
+   "file": "v16_hero_richmond_school.glb",
+   "tier": "landmark",
+   "bytes": 2142208,
+   "label": "Richmond Elementary School (Japanese Immersion)",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q82 d0.85 world"
+  },
+  {
+   "id": "v16_hero_safeway_hawthorne",
+   "file": "v16_hero_safeway_hawthorne.glb",
+   "tier": "landmark",
+   "bytes": 1354288,
+   "label": "Safeway on Hawthorne",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q82 d0.85 world"
+  },
+  {
+   "id": "v16_hero_safeway_powell",
+   "file": "v16_hero_safeway_powell.glb",
+   "tier": "landmark",
+   "bytes": 1113084,
+   "label": "Safeway on Powell",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q82 d0.85 world"
+  },
+  {
+   "id": "v16_hero_sunnyside_school",
+   "file": "v16_hero_sunnyside_school.glb",
+   "tier": "landmark",
+   "bytes": 1563352,
+   "label": "Sunnyside Environmental School",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q82 d0.85 world"
+  },
+  {
+   "id": "v16_hero_taborspace",
+   "file": "v16_hero_taborspace.glb",
+   "tier": "landmark",
+   "bytes": 2086892,
+   "label": "TaborSpace / Mt. Tabor Presbyterian Church",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q82 d0.85 world"
   },
   {
    "id": "v16_hero_toms_bar",
    "file": "v16_hero_toms_bar.glb",
    "tier": "landmark",
-   "bytes": 955448,
+   "bytes": 1027172,
    "label": "Tom's Restaurant & Bar",
    "default_color": "#b8b2a6",
-   "recipe": "r2 tex1024 q80 d0.85 world"
+   "recipe": "r2 tex1024 q82 d0.85 world"
+  },
+  {
+   "id": "v16_hero_whole_foods_burnside",
+   "file": "v16_hero_whole_foods_burnside.glb",
+   "tier": "landmark",
+   "bytes": 1152860,
+   "label": "Whole Foods Market Burnside",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q82 d0.85 world"
   }
  ]
 }

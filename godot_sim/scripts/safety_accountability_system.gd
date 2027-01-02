@@ -7,9 +7,10 @@ extends Node
 ##   intact -> rupture_gas_meter_near() / check_vehicle_meter_impact() -> LEAKING -> check_ignition_sources() -> BURNING
 ##          -> TacticalToolsController.shut_off_gas_valve() -> SECURED -> clear_scene() -> intact
 ##
-## Ledger: report_*() file violations. Discipline only ever rises until reset_shift_record(). Events that were not the
-## player's fault go to `observations` and cost nothing. ADMIN_LEAVE and TERMINATED raise the notice banner at once and open
-## the investigation report REPORT_DELAY_SEC later, so the player sees what happened first.
+## Ledger: report_*() file violations. The standing only ever worsens until the record is cleared. Events that were not the
+## player's fault go to `observations` and cost nothing. Nothing filed here ever stops the game: each entry shows a small toast
+## that fades by itself, and the RECORD [F9] badge in the corner (or F9) opens the service record, over which the player keeps
+## driving. The full-screen investigation report opens only when somebody calls show_investigation_debrief().
 ##
 ## Add it to the tree after IncidentCommandDebrief, so its keys are read first while the report is up.
 
@@ -30,7 +31,7 @@ const TIER_REPRIMAND := 1
 const TIER_LEAVE := 2
 const TIER_TERMINATED := 3
 const DETERMINATIONS: Array[String] = [
-	"NO DISCIPLINARY ACTION", "FORMAL WRITTEN REPRIMAND", "IMMEDIATE ADMINISTRATIVE LEAVE", "CAREER TERMINATED — BADGE REVOKED",
+	"NO DISCIPLINARY ACTION", "FORMAL WRITTEN REPRIMAND", "SAFETY REVIEW PENDING — REMAINS ON DUTY", "EVOC RETRAINING REQUIRED — REMAINS ON DUTY",
 ]
 
 const IMPACT_RADIUS_M := 2.1           # vehicles; a hand tool has to touch the meter: pass TOOL_RADIUS_M
@@ -71,9 +72,17 @@ const CODE_OSHA := "OAR 437-002-0182 — Oregon OSHA Fire Fighter Safety"
 const CODE_SCENE := "NFPA 1500 Ch. 8 — Emergency Operations"
 
 const DUPLICATE_SEC := 2.5             # one collision is often reported on several frames
-const BANNER_SEC := 5.5
+const BANNER_SEC := 4.5
 const BANNER_FADE_SEC := 0.8
-const REPORT_DELAY_SEC := 2.5          # from a stand-down violation to the report
+const TOAST_WIDTH := 340.0
+const TOAST_TOP := 316.0
+const RECORD_WIDTH := 780.0
+const RECORD_KEY := KEY_F8              # F8 opens PF&R Service Record (F9 stays Photo Mode)
+const RECORD_KEY_NAME := "F8"
+const RECORD_SCROLL_PX := 72
+const CLEAR_CONFIRM_SEC := 3.0
+const APPARATUS_VALUE_USD := 780000    # what replacing Engine 9 costs; a crash bills its share
+const SEVERITIES: Array[String] = ["citation", "serious", "critical"]
 const REPORT_ARM_SEC := 1.2            # keys held as the report opens must not wipe the record
 const TIMELINE_MAX_PX := 210.0
 const POLL_SEC := 0.25
@@ -619,9 +628,19 @@ var _report_center: CenterContainer = null
 var _report_card: PanelContainer = null
 var _open: bool = false
 var _open_for: float = 0.0
-var _report_in: float = -1.0               # seconds until the report opens by itself; negative when none is due
 var _timeline: ScrollContainer = null
 var _restore_capture: bool = false
+var _badge: PanelContainer = null
+var _badge_label: Label = null
+var _record_root: Control = null
+var _record_card: PanelContainer = null
+var _record_scroll: ScrollContainer = null
+var _record_clear: Button = null
+var _record_buttons: Array[Array] = []     # [Button, Callable]: clicks are matched in _input(), ahead of main.gd's mouse capture
+var _record_open: bool = false
+var _record_recapture: bool = false
+var _clear_armed: float = 0.0
+var _cleared_mine: Array[Dictionary] = []  # of the running incident: cleared from the record, still scored at its end
 
 var _hiss_wav: AudioStreamWAV = null
 var _boom_wav: AudioStreamWAV = null
@@ -644,7 +663,7 @@ func setup(wd: WorldData, tools: Node = null, radio: Node = null, debrief_card: 
 	world_fx = world_fires
 	multimesh_world = mm_world
 	if crash_phys != null:
-		crash_physics = crash_phys
+		set_crash_physics(crash_phys)
 	if tactical_tools != null and tactical_tools.has_signal("dynamic_gas_leak_secured"):
 		if not tactical_tools.is_connected("dynamic_gas_leak_secured", _on_leak_secured):
 			tactical_tools.connect("dynamic_gas_leak_secured", _on_leak_secured)
@@ -659,9 +678,26 @@ func setup(wd: WorldData, tools: Node = null, radio: Node = null, debrief_card: 
 	_push_summary()
 
 
-## Burning wrecks then light leaking gas near them.
+## Burning wrecks then light leaking gas near them, and every collision of Engine 9 goes on the service record.
 func set_crash_physics(cp: Node) -> void:
 	crash_physics = cp
+	if cp == null:
+		return
+	if cp.has_signal("vehicle_collision_reported") and not cp.is_connected("vehicle_collision_reported", _on_vehicle_collision):
+		cp.connect("vehicle_collision_reported", _on_vehicle_collision)
+	var rig := _rig()
+	if rig != null and rig.has_signal("apparatus_crash_damaged") and not rig.is_connected("apparatus_crash_damaged", report_apparatus_damage):
+		rig.connect("apparatus_crash_damaged", report_apparatus_damage)
+
+
+func _rig() -> Node:
+	var e: Variant = crash_physics.get("engine9") if is_instance_valid(crash_physics) else null
+	return e as Node if is_instance_valid(e) else null
+
+
+func _rig_is_driven() -> bool:
+	var rig := _rig()
+	return rig != null and bool(rig.get("is_driven"))
 
 
 func _place_meters() -> void:
@@ -810,10 +846,10 @@ func _process(delta: float) -> void:
 	_clock += delta
 	if _open:
 		_open_for += delta
-	if _report_in >= 0.0:
-		_report_in -= delta
-		if _report_in < 0.0:
-			show_investigation_debrief()
+	if _clear_armed > 0.0:
+		_clear_armed -= delta
+		if _clear_armed <= 0.0 and is_instance_valid(_record_clear):
+			_record_clear.text = "Clear Shift Record"
 	if _banner_left > 0.0:
 		_banner_left -= delta
 		_banner.modulate.a = clampf(_banner_left / BANNER_FADE_SEC, 0.0, 1.0)
@@ -823,6 +859,7 @@ func _process(delta: float) -> void:
 	if _poll >= POLL_SEC:
 		_poll = 0.0
 		_poll_ignition()
+		_refresh_badge()
 	var cam := get_viewport().get_camera_3d() if is_inside_tree() else null
 	if cam != null:
 		refresh_meter_batch(cam.global_position)
@@ -1187,6 +1224,44 @@ func report_property_damage(kind: String, pos: Vector3, cost_usd: int) -> Dictio
 	}, true)
 
 
+## For VehicleCrashPhysics.vehicle_collision_reported: Engine 9 against another vehicle, moving or parked.
+func _on_vehicle_collision(pos: Vector3, speed_mps: float, stage: int, is_engine9: bool) -> void:
+	if is_engine9:
+		report_vehicle_collision(pos, speed_mps, stage, _rig_is_driven())
+
+
+## For the service record only: the grade of a call does not depend on it.
+func report_vehicle_collision(pos: Vector3, speed_mps: float, stage: int = 1, is_player_fault: bool = true) -> Dictionary:
+	if _is_duplicate("vehicle_collision", pos, 8.0):
+		return {}
+	var speed := absf(speed_mps)
+	return _file({
+		"kind": "vehicle_collision", "title": "Vehicle Collision (Engine 9)", "codes": [CODE_DRIVING, CODE_ORS_CARE], "pos": pos,
+		"addr": _address(pos), "tier": TIER_NONE, "severity": "critical" if stage >= 3 else ("serious" if stage >= 2 or speed >= LEAVE_CRASH_MPS else "citation"),
+		"cost_usd": _scaled(speed, 2.0, 22.0, 4000, 68000), "detail": "Struck another vehicle, closing at %d mph." % _mph(speed), "record_only": true,
+	}, is_player_fault)
+
+
+## For Engine9Controller.apparatus_crash_damaged; see that signal for the keys. Record only, like report_vehicle_collision().
+func report_apparatus_damage(info: Dictionary) -> Dictionary:
+	var pos: Vector3 = info.get("pos", Vector3.ZERO)
+	var stage := int(info.get("stage", 0))
+	var pct := float(info.get("damage_pct", 0.0))
+	var what := str(info.get("label", ""))
+	var worse := bool(info.get("new_stage", false))
+	if not worse and _is_duplicate("apparatus_crash", pos, 6.0):
+		return {}
+	var detail := "Hit %s at %d mph. Engine 9 is %d%% damaged" % [what.to_lower() if what != "" else "an obstacle", roundi(float(info.get("mph", 0.0))), roundi(float(info.get("crash_damage", pct)))]
+	if stage > 0:
+		detail += ": " + str(info.get("stage_name", "")).to_lower()
+	return _file({
+		"kind": "apparatus_crash", "title": "Apparatus Totaled — Engine 9" if bool(info.get("totaled", false)) else "Apparatus Damage — Engine 9",
+		"codes": [CODE_DRIVING], "pos": pos, "addr": _address(pos), "tier": TIER_NONE,
+		"severity": "critical" if stage >= 3 else ("serious" if stage >= 1 or pct >= 10.0 else "citation"),
+		"cost_usd": maxi(1000, roundi(pct * 0.01 * APPARATUS_VALUE_USD / 1000.0) * 1000), "detail": detail + ".", "record_only": true,
+	}, _rig_is_driven())
+
+
 func _file(entry: Dictionary, at_fault: bool) -> Dictionary:
 	entry["at_sec"] = _clock
 	entry["at_fault"] = at_fault
@@ -1206,12 +1281,10 @@ func _file(entry: Dictionary, at_fault: bool) -> Dictionary:
 	_show_banner(entry["title"], detail, entry["severity"])
 	safety_alert.emit(str(entry["title"]), detail, str(entry["severity"]))
 	if int(entry["tier"]) >= TIER_LEAVE:
-		var summary := get_safety_summary()
-		safety_standdown_triggered.emit(summary)
-		if _open:
-			show_investigation_debrief(summary)
-		elif _report_in < 0.0:             # further strikes meanwhile join the same report and do not postpone it
-			_report_in = REPORT_DELAY_SEC
+		safety_standdown_triggered.emit(get_safety_summary())       # listeners may note it; nothing opens, nobody is sent home
+	_refresh_badge()
+	if _record_open:
+		_rebuild_record()
 	return entry
 
 
@@ -1228,12 +1301,17 @@ func _is_duplicate(kind: String, pos: Vector3, radius: float, subject: String = 
 	return false
 
 
+## Always false: whatever the record says, the crew stays in service, and [R] resets the scene. main.gd asks this before a reset.
+## The standing itself is in `safety_status`.
 func is_stood_down() -> bool:
-	return STATUSES.find(safety_status) >= TIER_LEAVE
+	return false
 
 
 func get_safety_summary() -> Dictionary:
-	var mine := violations.slice(_incident_from)
+	var mine: Array[Dictionary] = []
+	for v: Dictionary in _cleared_mine + violations.slice(_incident_from):
+		if not bool(v.get("record_only", false)):
+			mine.append(v)
 	var tier := TIER_NONE
 	var cost := 0
 	for v: Dictionary in mine:
@@ -1250,6 +1328,7 @@ func get_safety_summary() -> Dictionary:
 ## A new incident starts with a clean sheet. The shift record and its discipline stay. Runs by itself with a debrief card.
 func begin_incident() -> void:
 	_incident_from = violations.size()
+	_cleared_mine.clear()
 	_push_summary()
 
 
@@ -1273,11 +1352,32 @@ func reset_shift_record() -> void:
 	civilians_injured = 0
 	safety_status = "CLEAR"
 	_incident_from = 0
+	_cleared_mine.clear()
 	clear_scene()
 	_hide_banner()
 	_close_report()
+	_refresh_badge()
+	if _record_open:
+		_rebuild_record()
 	_push_summary()
 	shift_record_reset.emit()
+
+
+## The button in the service record: empties the ledger and nothing else. The scene, the call and the rig stay as they are, and a
+## call in progress is still graded on what happened during it.
+func clear_service_record() -> void:
+	_cleared_mine.append_array(violations.slice(_incident_from))
+	violations.clear()
+	observations.clear()
+	total_liability_usd = 0
+	civilians_injured = 0
+	safety_status = "CLEAR"
+	_incident_from = 0
+	_hide_banner()
+	_refresh_badge()
+	if _record_open:
+		_rebuild_record()
+	_push_summary()
 
 
 func _address(pos: Vector3) -> String:
@@ -1326,8 +1426,13 @@ static func usd(amount: int) -> String:
 # BANNER & INVESTIGATION REPORT
 # =============================================================================
 
+## The full-screen investigation report only. main.gd blocks the controls while this is true, so the service record never counts.
 func is_open() -> bool:
 	return _open
+
+
+func is_record_open() -> bool:
+	return _record_open
 
 
 func is_banner_visible() -> bool:
@@ -1341,20 +1446,47 @@ func _build_ui() -> void:
 	add_child(_ui)
 
 	_banner = PanelContainer.new()
-	_banner.set_anchors_preset(Control.PRESET_CENTER_TOP)
-	_banner.grow_horizontal = Control.GROW_DIRECTION_BOTH
-	_banner.offset_top = 74.0
-	_banner.custom_minimum_size = Vector2(660, 0)
+	_banner.name = "SafetyToast"
+	_banner.set_anchors_preset(Control.PRESET_TOP_RIGHT)
+	_banner.grow_horizontal = Control.GROW_DIRECTION_BEGIN
+	_banner.offset_left = -14.0 - TOAST_WIDTH
+	_banner.offset_right = -14.0
+	_banner.offset_top = TOAST_TOP        # under the minimap and its address line
+	_banner.custom_minimum_size = Vector2(TOAST_WIDTH, 0)
 	_banner.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	_banner.visible = false
 	_ui.add_child(_banner)
 	var vb := VBoxContainer.new()
 	vb.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	vb.add_theme_constant_override("separation", 1)
 	_banner.add_child(vb)
-	_label(vb, "PF&R SAFETY OFFICER NOTICE", 13, COL_ROSE)
-	_banner_title = _label(vb, "", 20, COL_TEXT)
-	_banner_detail = _label(vb, "", 14, COL_TEXT)
-	_banner_detail.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_banner_title = _label(vb, "", 13, COL_TEXT)
+	_banner_title.clip_text = true
+	_banner_title.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	_banner_detail = _label(vb, "", 11, COL_DIM)
+	_banner_detail.clip_text = true
+	_banner_detail.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+
+	_badge = PanelContainer.new()
+	_badge.name = "RecordBadge"
+	_badge.set_anchors_preset(Control.PRESET_BOTTOM_RIGHT)
+	_badge.grow_horizontal = Control.GROW_DIRECTION_BEGIN
+	_badge.grow_vertical = Control.GROW_DIRECTION_BEGIN
+	_badge.offset_left = -12.0
+	_badge.offset_right = -12.0
+	_badge.offset_top = -12.0
+	_badge.offset_bottom = -12.0
+	_badge.mouse_filter = Control.MOUSE_FILTER_IGNORE    # _input() tests clicks on it against its rectangle
+	_badge.visible = false
+	_ui.add_child(_badge)
+	_badge_label = _label(_badge, "", 11, COL_TEXT)
+
+	_record_root = Control.new()
+	_record_root.name = "ServiceRecord"
+	_record_root.set_anchors_preset(Control.PRESET_FULL_RECT)
+	_record_root.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_record_root.visible = false
+	_ui.add_child(_record_root)
 
 	_report_root = Control.new()
 	_report_root.set_anchors_preset(Control.PRESET_FULL_RECT)
@@ -1371,15 +1503,17 @@ func _build_ui() -> void:
 
 
 func _show_banner(title: String, detail: String, severity: String) -> void:
-	var rank := ["citation", "serious", "critical"].find(severity)
-	if _banner == null or _open or (_banner_left > BANNER_FADE_SEC and rank < _banner_rank):
+	var rank := SEVERITIES.find(severity)
+	if _banner == null or _open or _record_open or _ui_hidden() or (_banner_left > BANNER_FADE_SEC and rank < _banner_rank):
 		return
 	_banner_rank = rank
 	_banner_left = BANNER_SEC
-	_banner_title.text = title.to_upper()
+	_banner_title.text = title
 	_banner_detail.text = detail
-	var red := severity == "critical"
-	_banner.add_theme_stylebox_override("panel", _box(Color(0.34, 0.03, 0.04, 0.94) if red else Color(0.30, 0.17, 0.02, 0.94), COL_CRIMSON if red else COL_AMBER, 8, 12, 2))
+	var pill := _box(Color(0.045, 0.055, 0.08, 0.84), Color(_severity_color(severity), 0.75), 15, 7)
+	pill.content_margin_left = 14.0
+	pill.content_margin_right = 14.0
+	_banner.add_theme_stylebox_override("panel", pill)
 	_banner.modulate.a = 1.0
 	_banner.visible = true
 
@@ -1391,11 +1525,303 @@ func _hide_banner() -> void:
 		_banner.visible = false
 
 
-## Opens the report, or refreshes it when it is already up. Without a summary it shows the current record.
+func _severity_color(severity: String) -> Color:
+	return {"critical": COL_CRIMSON, "serious": COL_AMBER}.get(severity, COL_HEADER)
+
+
+# --- Service record ----------------------------------------------------------------------------------------------
+# An overlay, not a modal: the sim runs on, the pedals work, and main.gd never hears of it. The mouse is free while it is up.
+
+func toggle_service_record() -> void:
+	if _record_open:
+		close_service_record()
+	else:
+		open_service_record()
+
+
+func open_service_record() -> void:
+	if _record_root == null or _record_open or _open:
+		return
+	_record_open = true
+	_badge.visible = false
+	_hide_banner()
+	_rebuild_record()
+	_record_root.visible = true
+	_record_recapture = Input.get_mouse_mode() == Input.MOUSE_MODE_CAPTURED
+	if _record_recapture:
+		_set_capture(false)
+
+
+func close_service_record() -> void:
+	if not _record_open:
+		return
+	_record_open = false
+	_clear_armed = 0.0
+	_record_root.visible = false
+	_drop_record_card()
+	if _record_recapture and not _main_modal_open():
+		_set_capture(true)
+	_record_recapture = false
+
+
+## main.gd keeps its own note of the capture, so it has to be the one that changes it.
+func _set_capture(on: bool) -> void:
+	var host := get_parent()
+	if host != null and host.has_method("_set_mouse_capture"):
+		host.call("_set_mouse_capture", on)
+	else:
+		Input.set_mouse_mode(Input.MOUSE_MODE_CAPTURED if on else Input.MOUSE_MODE_VISIBLE)
+
+
+func _main_modal_open() -> bool:
+	var host := get_parent()
+	return host != null and host.has_method("_any_modal_open") and bool(host.call("_any_modal_open"))
+
+
+func _in_photo_mode() -> bool:
+	var hud: Variant = get_parent().get("hud") if get_parent() != null else null
+	return is_instance_valid(hud) and (hud as Object).has_method("is_photo_mode") and bool((hud as Object).call("is_photo_mode"))
+
+
+## Staged captures, photo mode and a HUD switched off with F1 show neither the badge nor toasts.
+func _ui_hidden() -> bool:
+	var host := get_parent()
+	if host == null:
+		return false
+	if host.get("_capture_mode") == true or _in_photo_mode():
+		return true
+	var hud: Variant = host.get("hud")
+	var root: Variant = (hud as Object).get("hud_root") if is_instance_valid(hud) else null
+	return is_instance_valid(root) and root is Control and not (root as Control).visible
+
+
+func _refresh_badge() -> void:
+	if _badge == null:
+		return
+	if _record_open and (_main_modal_open() or _in_photo_mode()):
+		_record_recapture = false                  # a card that does take the controls has come up: make way for it
+		close_service_record()
+	_badge.visible = not _open and not _record_open and not _ui_hidden()
+	var worst := -1
+	for v in violations:
+		worst = maxi(worst, SEVERITIES.find(str(v["severity"])))
+	var col: Color = COL_EMERALD if worst < 0 else _severity_color(SEVERITIES[worst])
+	var txt := "RECORD [%s]" % RECORD_KEY_NAME
+	if not violations.is_empty():
+		txt += "  ·  %d" % violations.size()
+	if _badge_label.text == txt and _badge.has_meta("tint") and _badge.get_meta("tint") == col:
+		return
+	_badge_label.text = txt
+	_badge.set_meta("tint", col)
+	_badge_label.add_theme_color_override("font_color", col.lightened(0.35))
+	var pill := _box(Color(0.045, 0.055, 0.08, 0.66), Color(col, 0.55), 10, 3)
+	pill.content_margin_left = 10.0
+	pill.content_margin_right = 10.0
+	_badge.add_theme_stylebox_override("panel", pill)
+
+
+func _drop_record_card() -> void:
+	if is_instance_valid(_record_card):
+		_record_card.queue_free()
+	_record_card = null
+	_record_scroll = null
+	_record_clear = null
+	_record_buttons.clear()
+
+
+## Draws the record as it is now, keeping the place in the list.
+func _rebuild_record() -> void:
+	var at := _record_scroll.scroll_vertical if is_instance_valid(_record_scroll) else 0
+	_drop_record_card()
+	_clear_armed = 0.0
+	_record_card = _build_record()
+	_record_root.add_child(_record_card)
+	if at > 0:
+		_record_scroll.set_deferred("scroll_vertical", at)
+
+
+func _build_record() -> PanelContainer:
+	var s := get_safety_summary()
+	var card := PanelContainer.new()
+	card.anchor_left = 0.5
+	card.anchor_right = 0.5
+	card.anchor_top = 0.12
+	card.anchor_bottom = 0.88
+	card.offset_left = -RECORD_WIDTH * 0.5
+	card.offset_right = RECORD_WIDTH * 0.5
+	card.add_theme_stylebox_override("panel", _box(Color(0.035, 0.05, 0.08, 0.93), Color(0.45, 0.58, 0.78, 0.45), 14, 20))
+	var vb := VBoxContainer.new()
+	vb.add_theme_constant_override("separation", 8)
+	card.add_child(vb)
+	_label(vb, "PORTLAND FIRE & RESCUE  ·  STATION 9, ENGINE 9", 12, COL_DIM)
+	_label(vb, "Service Record & Incident Log", 24, COL_TEXT)
+
+	var cards := HBoxContainer.new()
+	cards.add_theme_constant_override("separation", 10)
+	vb.add_child(cards)
+	var tier := STATUSES.find(safety_status)
+	var standing_col := COL_EMERALD if tier <= TIER_NONE else (COL_AMBER if tier == TIER_REPRIMAND else COL_CRIMSON)
+	_stat(cards, "CURRENT STANDING", str(s["determination"]), standing_col, 2.4)
+	_stat(cards, "TOTAL LIABILITY", usd(total_liability_usd), COL_HEADER if total_liability_usd > 0 else COL_EMERALD, 1.0)
+	_stat(cards, "CIVILIANS INJURED", str(civilians_injured), COL_CRIMSON if civilians_injured > 0 else COL_EMERALD, 0.9)
+
+	var rows: Array[Dictionary] = []
+	rows.append_array(violations)
+	rows.append_array(observations)
+	rows.sort_custom(func(a: Dictionary, b: Dictionary) -> bool: return float(a["at_sec"]) < float(b["at_sec"]))
+	_section(vb, "SHIFT LOG  ·  %d ENTR%s" % [rows.size(), "Y" if rows.size() == 1 else "IES"])
+	_record_scroll = ScrollContainer.new()
+	_record_scroll.name = "RecordLog"
+	_record_scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	_record_scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	vb.add_child(_record_scroll)
+	var inset := MarginContainer.new()
+	inset.add_theme_constant_override("margin_right", 14)
+	inset.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_record_scroll.add_child(inset)
+	var list := VBoxContainer.new()
+	list.add_theme_constant_override("separation", 7)
+	inset.add_child(list)
+	if rows.is_empty():
+		_label(list, "Clean record. No violations, collisions or property damage on this shift.", 14, COL_EMERALD)
+	for v in rows:
+		_record_row(list, v)
+	if int(s["open_gas_leaks"]) > 0:
+		_label(vb, "Gas still flowing from %d ruptured meter%s: close the curb valve" % [s["open_gas_leaks"], "" if s["open_gas_leaks"] == 1 else "s"], 13, COL_AMBER)
+
+	var buttons := HBoxContainer.new()
+	buttons.add_theme_constant_override("separation", 12)
+	vb.add_child(buttons)
+	_record_button(buttons, "Return to Duty  [%s / Esc]" % RECORD_KEY_NAME, Color(0.10, 0.30, 0.24), close_service_record)
+	_record_clear = _record_button(buttons, "Clear Shift Record", Color(0.13, 0.17, 0.24), _ask_clear_record)
+	return card
+
+
+func _stat(parent: Node, caption: String, value: String, col: Color, share: float) -> void:
+	var box := PanelContainer.new()
+	box.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	box.size_flags_stretch_ratio = share
+	box.add_theme_stylebox_override("panel", _box(Color(col, 0.10), Color(col, 0.40), 8, 10))
+	parent.add_child(box)
+	var vb := VBoxContainer.new()
+	vb.add_theme_constant_override("separation", 2)
+	box.add_child(vb)
+	_label(vb, caption, 10, COL_DIM)
+	var l := _label(vb, value, 15, col.lightened(0.2))
+	l.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+
+
+func _record_row(list: Node, v: Dictionary) -> void:
+	var mine := bool(v.get("at_fault", true))
+	var severity := str(v["severity"])
+	var col := _severity_color(severity) if mine else Color(0.62, 0.70, 0.80)
+	var row := HBoxContainer.new()
+	row.add_theme_constant_override("separation", 12)
+	list.add_child(row)
+	_label(row, _mmss(v["at_sec"]), 13, COL_DIM).custom_minimum_size = Vector2(44, 0)
+	var tag := PanelContainer.new()
+	tag.custom_minimum_size = Vector2(84, 0)
+	tag.size_flags_vertical = Control.SIZE_SHRINK_BEGIN
+	tag.add_theme_stylebox_override("panel", _box(Color(col, 0.16), Color(col, 0.65), 9, 3))
+	row.add_child(tag)
+	_label(tag, severity.to_upper() if mine else "NOT AT FAULT", 10, col.lightened(0.25)).horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	var what := VBoxContainer.new()
+	what.add_theme_constant_override("separation", 0)
+	what.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	row.add_child(what)
+	_label(what, str(v["title"]), 14, COL_TEXT).autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_label(what, "%s  ·  %s" % [v["addr"], v["detail"]], 12, Color(COL_DIM, 0.75)).autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_label(row, usd(int(v["cost_usd"])) if int(v["cost_usd"]) > 0 else "—", 14, COL_HEADER)
+
+
+func _record_button(parent: Node, txt: String, col: Color, action: Callable) -> Button:
+	var b := Button.new()
+	b.text = txt
+	b.custom_minimum_size = Vector2(0, 38)
+	b.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	b.focus_mode = Control.FOCUS_NONE               # Space and Enter stay with the rig
+	b.add_theme_font_size_override("font_size", 14)
+	b.add_theme_stylebox_override("normal", _box(col, col.lightened(0.35), 8, 7))
+	b.add_theme_stylebox_override("hover", _box(col.lightened(0.12), col.lightened(0.55), 8, 7))
+	parent.add_child(b)
+	_record_buttons.append([b, action])
+	return b
+
+
+## Asks once more on the button itself; the second click within CLEAR_CONFIRM_SEC does it.
+func _ask_clear_record() -> void:
+	if _clear_armed > 0.0:
+		clear_service_record()
+		return
+	_clear_armed = CLEAR_CONFIRM_SEC
+	_record_clear.text = "Click Again to Clear"
+
+
+func _typing() -> bool:
+	var focus := get_viewport().gui_get_focus_owner()
+	return focus is LineEdit or focus is TextEdit
+
+
+## Only gets here when no modal has taken the key. SimHUD, added earlier, is asked after this.
+func _unhandled_input(event: InputEvent) -> void:
+	var key := event as InputEventKey
+	if key == null or not key.pressed or key.echo or key.keycode != RECORD_KEY or key.shift_pressed:
+		return
+	if _open or _typing() or _in_photo_mode() or _main_modal_open():
+		return
+	get_viewport().set_input_as_handled()
+	toggle_service_record()
+
+
+## What main.gd would take first: Esc and the wheel while the record is up, and clicks on the badge or the record.
+func _record_input(event: InputEvent) -> void:
+	var key := event as InputEventKey
+	if key != null and _record_open and key.pressed and not _main_modal_open():
+		var used := true
+		match key.keycode:
+			KEY_ESCAPE:
+				if not key.echo:
+					close_service_record()
+			KEY_PAGEUP:
+				_record_scroll.scroll_vertical -= RECORD_SCROLL_PX * 4
+			KEY_PAGEDOWN:
+				_record_scroll.scroll_vertical += RECORD_SCROLL_PX * 4
+			_:
+				used = false                       # everything else still drives the rig
+		if used:
+			get_viewport().set_input_as_handled()
+		return
+	var mb := event as InputEventMouseButton
+	if mb == null or Input.get_mouse_mode() == Input.MOUSE_MODE_CAPTURED:
+		return
+	if not _record_open:
+		if mb.pressed and mb.button_index == MOUSE_BUTTON_LEFT and _badge.visible and _badge.get_global_rect().grow(4.0).has_point(mb.position) \
+				and not _main_modal_open():
+			get_viewport().set_input_as_handled()
+			open_service_record()
+		return
+	if not is_instance_valid(_record_card) or not _record_card.get_global_rect().has_point(mb.position):
+		return
+	get_viewport().set_input_as_handled()
+	if not mb.pressed:
+		return
+	if mb.button_index == MOUSE_BUTTON_WHEEL_UP:
+		_record_scroll.scroll_vertical -= RECORD_SCROLL_PX
+	elif mb.button_index == MOUSE_BUTTON_WHEEL_DOWN:
+		_record_scroll.scroll_vertical += RECORD_SCROLL_PX
+	elif mb.button_index == MOUSE_BUTTON_LEFT:
+		for e: Array in _record_buttons:
+			if (e[0] as Button).get_global_rect().has_point(mb.position):
+				(e[1] as Callable).call()
+				return
+
+
+## Opens the full-screen report, or refreshes it when it is already up. Without a summary it shows the current record. Nothing in
+## the game calls this by itself: it takes the controls until it is closed.
 func show_investigation_debrief(summary: Dictionary = {}) -> void:
-	_report_in = -1.0
 	if _report_root == null:
 		return
+	close_service_record()
 	if _report_card != null:
 		_report_card.queue_free()
 	_report_card = _build_report(summary if not summary.is_empty() else get_safety_summary())
@@ -1418,13 +1844,21 @@ func acknowledge_and_reset() -> void:
 		reset_shift_record()
 
 
-## [Esc]: back to the scene with the record standing. Also calls off a report that is still due. show_investigation_debrief() brings the report up again.
+## Other names for the same thing, for menus.
+func open_investigation(summary: Dictionary = {}) -> void:
+	show_investigation_debrief(summary)
+
+
+func show_debrief(summary: Dictionary = {}) -> void:
+	show_investigation_debrief(summary)
+
+
+## [Esc]: back to the scene with the record standing. show_investigation_debrief() brings the report up again.
 func continue_scene_aid() -> void:
 	_close_report()
 
 
 func _close_report() -> void:
-	_report_in = -1.0
 	if not _open:
 		return
 	_open = false
@@ -1436,6 +1870,8 @@ func _close_report() -> void:
 
 func _input(event: InputEvent) -> void:
 	if not _open:
+		if _badge != null:
+			_record_input(event)
 		return
 	# Every key and pad press stops here, or main.gd would act on it behind the report
 	if event is InputEventKey:

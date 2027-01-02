@@ -223,8 +223,29 @@ func setup(wd: WorldData, wx: WeatherLightingController, instances_dict: Diction
 		"1N1E36CD-20200-B1": "res://assets_v4/v16_hero_music_millennium.glb",
 	}
 
+	# Collect geometric cut rects of all V16 hero landmarks that actually exist on disk so NO residential
+	# walk-in interior (beds, sofas, etc.) can EVER spawn inside Jiffy Lube, Chase, schools, or any hero!
+	var hero_cut_rects: Array[Rect2] = []
+	for spec: Dictionary in PortlandV16HeroLandmarks.HERO_SPECS:
+		var glb_p := String(spec.get("glb", ""))
+		if glb_p.is_empty() or not ResourceLoader.exists(glb_p):
+			continue
+		if spec.has("shell_cuts"):
+			for c: Rect2 in spec["shell_cuts"]:
+				hero_cut_rects.append(c.grow(1.5))
+		elif spec.has("shell_cut"):
+			hero_cut_rects.append((spec["shell_cut"] as Rect2).grow(1.5))
+
 	for w in instances_dict.get("walkin_colliders", []):
 		if typeof(w) != TYPE_ARRAY or (w as Array).size() < 8:
+			continue
+		var wpt := Vector2(float(w[0]), float(w[1]))
+		var inside_hero := false
+		for hr: Rect2 in hero_cut_rects:
+			if hr.has_point(wpt):
+				inside_hero = true
+				break
+		if inside_hero:
 			continue
 		var rec := _record_for_walkin(w, plan.get("buildings", []))
 		var bid := String(rec.get("id", ""))

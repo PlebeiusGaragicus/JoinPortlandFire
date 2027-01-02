@@ -130,6 +130,7 @@ const KB_SECTIONS: Array = [
 			{"tokens": [{"kind": "key", "text": "N"}], "desc": "BOEC 911 Dispatch CAD"},
 			{"tokens": [{"kind": "key", "text": "F3"}], "desc": "Toggle Minimap Radar"},
 			{"tokens": [{"kind": "key", "text": "F4"}], "desc": "Chief 360° Reading Smoke VVDC"},
+			{"tokens": [{"kind": "key", "text": "F8"}], "desc": "PF&R Service Record"},
 			{"tokens": [{"kind": "key", "text": "F9"}], "desc": "Photo Mode"},
 			{"tokens": [{"kind": "key", "text": "F1"}], "desc": "Hide All HUD"},
 			{"tokens": [{"kind": "key", "text": "R"}], "desc": "Reset Scene"},

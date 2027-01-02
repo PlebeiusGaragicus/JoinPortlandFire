@@ -857,7 +857,7 @@ func _safety_section(parent: Node, r: Dictionary, success: bool) -> void:
 	var col := COL_CRIMSON if r["stand_down"] else COL_AMBER
 	var verdict := "%d CITATION%s  (%d XP)" % [items.size(), "" if items.size() == 1 else "S", r["xp"]]
 	if r["stand_down"]:
-		verdict = "F — STAND DOWN  ·  %s  (no XP or medals)" % ("CAREER TERMINATED" if r["status"] == "TERMINATED" else "ADMINISTRATIVE LEAVE")
+		verdict = "F — SAFETY FAILURE  ·  %s  (no XP or medals)" % ("EVOC RETRAINING REQUIRED" if r["status"] == "TERMINATED" else "SAFETY REVIEW PENDING")
 	elif r["status"] == "WRITTEN_REPRIMAND":
 		verdict = "FORMAL WRITTEN REPRIMAND  ·  grade capped at C  (%d XP)" % r["xp"]
 	var head := HBoxContainer.new()
