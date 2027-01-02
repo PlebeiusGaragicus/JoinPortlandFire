@@ -161,6 +161,14 @@ export class AudioEngine {
     this.sirenTarget = on ? 1 : 0;
   }
 
+  setGrowler(pressed) {
+    this.sirenTarget = pressed ? 1 : 0;
+  }
+
+  getGrowlerSpin() {
+    return this.sirenSpin;
+  }
+
   setAirHorn(active) {
     this.hornActive = active;
     if (!this.unlocked || !this.nodes.horn) return;
@@ -236,24 +244,26 @@ export class AudioEngine {
     });
   }
 
-  update(dt, time) {
+  update(dt, _time) {
     if (!this.unlocked || !this.nodes.siren) return;
-    // Federal Q2B mechanical rotor wind-up & wail oscillation
+    // Authentic Federal Signal Q2B Mechanical Growler:
+    // Momentary push-button spins heavy bronze rotor UP; releasing lets flywheel WIND DOWN naturally (no electronic wail/yelp/phaser!)
     if (this.sirenTarget > 0.5) {
-      const wail = 0.68 + 0.32 * Math.sin(time * 1.45);
-      this.sirenSpin += (wail - this.sirenSpin) * Math.min(1, dt * 2.2);
+      const accel = 0.56 * (1.08 - 0.35 * this.sirenSpin);
+      this.sirenSpin = Math.min(1.0, this.sirenSpin + dt * accel);
     } else {
-      this.sirenSpin = Math.max(0, this.sirenSpin - dt * 0.42);
+      const drag = 0.125 + 0.095 * this.sirenSpin;
+      this.sirenSpin = Math.max(0.0, this.sirenSpin - dt * drag);
     }
 
     const s = this.nodes.siren;
     const now = this.ctx.currentTime;
-    if (this.sirenSpin > 0.02) {
-      const freq = 240 + this.sirenSpin * 720;
-      s.osc1.frequency.setTargetAtTime(freq, now, 0.04);
-      s.osc2.frequency.setTargetAtTime(freq * 1.5, now, 0.04);
-      s.filter.frequency.setTargetAtTime(freq * 1.35, now, 0.04);
-      s.gain.gain.setTargetAtTime(Math.min(0.16, this.sirenSpin * 0.17), now, 0.05);
+    if (this.sirenSpin > 0.015) {
+      const freq = 95 + Math.pow(this.sirenSpin, 1.18) * 865;
+      s.osc1.frequency.setTargetAtTime(freq, now, 0.035);
+      s.osc2.frequency.setTargetAtTime(freq * 1.98, now, 0.035);
+      s.filter.frequency.setTargetAtTime(freq * 1.45, now, 0.04);
+      s.gain.gain.setTargetAtTime(Math.min(0.20, Math.pow(this.sirenSpin, 0.72) * 0.21), now, 0.04);
     } else {
       s.gain.gain.setTargetAtTime(0.0, now, 0.06);
     }
@@ -297,6 +307,7 @@ export class HUDController {
       btnLights: document.getElementById("btn-lights"),
       btnSiren: document.getElementById("btn-siren"),
       btnDriveToggle: document.getElementById("btn-drive-toggle"),
+      btnMasterCode3: document.getElementById("btn-master-code3"),
       btnHorn: document.getElementById("btn-horn"),
       btnCamView: document.getElementById("btn-cam-view"),
       touchStick: document.getElementById("touch-stick"),
@@ -305,10 +316,29 @@ export class HUDController {
       touchDrive: document.getElementById("touch-drive"),
       touchSiren: document.getElementById("touch-siren"),
       touchJump: document.getElementById("touch-jump"),
+      touchSteerTrack: document.getElementById("touch-steer-track"),
+      touchSteerKnob: document.getElementById("touch-steer-knob"),
+      touchPedalGas: document.getElementById("touch-pedal-gas"),
+      touchPedalBrake: document.getElementById("touch-pedal-brake"),
+      touchDriveExit: document.getElementById("touch-drive-exit"),
+      touchDriveCam: document.getElementById("touch-drive-cam"),
+      touchMasterCode3: document.getElementById("touch-master-code3"),
+      touchGrowler: document.getElementById("touch-growler"),
+      airHornCord: document.getElementById("air-horn-cord-wrap"),
+      airHornRope: document.getElementById("air-horn-cord-rope"),
     };
 
     this.toastTimer = 0;
-    this.touchState = { moveX: 0, moveY: 0, spraying: false, stickId: null };
+    this.touchState = {
+      moveX: 0,
+      moveY: 0,
+      steerX: 0,
+      gas: false,
+      brake: false,
+      spraying: false,
+      stickId: null,
+      steerId: null,
+    };
     this._wireControls();
     this._wireTouchControls();
   }
@@ -361,8 +391,30 @@ export class HUDController {
     this.el.btnHudToggle?.addEventListener("click", () => this.toggleHudCollapse());
     this.el.btnDispatch?.addEventListener("click", () => this.cb.onDispatch?.());
     this.el.btnBayDoor?.addEventListener("click", () => this.cb.onBayDoor?.());
-    this.el.btnLights?.addEventListener("click", () => this.cb.onLights?.());
-    this.el.btnSiren?.addEventListener("click", () => this.cb.onSiren?.());
+    this.el.btnLights?.addEventListener("click", () => this.cb.onMasterCode3?.());
+    // Momentary Q2B Growler push-button (hold to spin up rotor, release to wind down!)
+    const wireMomentaryGrowler = (el) => {
+      if (!el) return;
+      const down = (e) => {
+        if (e && e.cancelable) e.preventDefault();
+        el.classList.add("active");
+        this.cb.onGrowler?.(true);
+      };
+      const up = (e) => {
+        if (e && e.cancelable) e.preventDefault();
+        el.classList.remove("active");
+        this.cb.onGrowler?.(false);
+      };
+      el.addEventListener("touchstart", down, { passive: false });
+      el.addEventListener("touchend", up, { passive: false });
+      el.addEventListener("touchcancel", up, { passive: false });
+      el.addEventListener("mousedown", down);
+      el.addEventListener("mouseup", up);
+      el.addEventListener("mouseleave", up);
+    };
+    wireMomentaryGrowler(this.el.btnSiren);
+    wireMomentaryGrowler(this.el.touchSiren);
+    wireMomentaryGrowler(this.el.touchGrowler);
     this.el.btnDriveToggle?.addEventListener("click", () => this.cb.onDriveToggle?.());
     this.el.btnCamView?.addEventListener("click", () => this.cb.onCameraToggle?.());
 
@@ -455,8 +507,145 @@ export class HUDController {
       this.el.touchHose.addEventListener("touchcancel", stop);
     }
     this.el.touchDrive?.addEventListener("click", () => this.cb.onDriveToggle?.());
-    this.el.touchSiren?.addEventListener("click", () => this.cb.onSiren?.());
     this.el.touchJump?.addEventListener("click", () => this.cb.onDispatch?.());
+
+    // Master Light Switch (Activates Full Code 3: Strobes + Wig-Wags + Q2B Siren)
+    this.el.btnMasterCode3?.addEventListener("click", () => this.cb.onMasterCode3?.());
+    this.el.touchMasterCode3?.addEventListener("click", () => this.cb.onMasterCode3?.());
+
+    // Interactive Overhead Air Horn Pull Cord (Pull Down or Hold to Blast Grover Stuttertone!)
+    const cord = this.el.airHornCord;
+    const rope = this.el.airHornRope;
+    if (cord) {
+      let cordTouchId = null;
+      let startY = 0;
+      const pullDown = (clientY) => {
+        const pullPx = Math.max(0, Math.min(48, clientY - startY));
+        if (rope) rope.style.height = `${42 + Math.max(18, pullPx)}px`;
+        cord.classList.add("pulled");
+        this.cb.onHorn?.(true);
+      };
+      const releaseCord = () => {
+        cordTouchId = null;
+        if (rope) rope.style.height = "";
+        cord.classList.remove("pulled");
+        this.cb.onHorn?.(false);
+      };
+      cord.addEventListener("touchstart", (e) => {
+        e.preventDefault();
+        const t = e.changedTouches[0];
+        cordTouchId = t.identifier;
+        startY = t.clientY;
+        pullDown(t.clientY);
+      }, { passive: false });
+      cord.addEventListener("touchmove", (e) => {
+        e.preventDefault();
+        for (const t of e.changedTouches) {
+          if (t.identifier === cordTouchId) pullDown(t.clientY);
+        }
+      }, { passive: false });
+      const endTouchCord = (e) => {
+        for (const t of e.changedTouches) {
+          if (t.identifier === cordTouchId) releaseCord();
+        }
+      };
+      cord.addEventListener("touchend", endTouchCord);
+      cord.addEventListener("touchcancel", endTouchCord);
+
+      let mouseCordDown = false;
+      cord.addEventListener("mousedown", (e) => {
+        e.preventDefault();
+        mouseCordDown = true;
+        startY = e.clientY;
+        pullDown(e.clientY);
+      });
+      window.addEventListener("mousemove", (e) => {
+        if (mouseCordDown) pullDown(e.clientY);
+      });
+      window.addEventListener("mouseup", () => {
+        if (mouseCordDown) {
+          mouseCordDown = false;
+          releaseCord();
+        }
+      });
+    }
+
+    // Driving Left/Right Linear Steering Control (independent multi-touch ID)
+    const steerTrack = this.el.touchSteerTrack;
+    const steerKnob = this.el.touchSteerKnob;
+    if (steerTrack && steerKnob) {
+      const updateSteer = (clientX) => {
+        const rect = steerTrack.getBoundingClientRect();
+        const cx = rect.left + rect.width * 0.5;
+        const maxX = Math.max(24, rect.width * 0.5 - 36);
+        const dx = Math.max(-maxX, Math.min(maxX, clientX - cx));
+        steerKnob.style.transform = `translate(${dx}px, 0px)`;
+        const norm = dx / maxX;
+        this.touchState.steerX = Math.abs(norm) < 0.04 ? 0 : norm;
+      };
+      const resetSteer = () => {
+        this.touchState.steerId = null;
+        this.touchState.steerX = 0;
+        steerKnob.style.transform = "translate(0px, 0px)";
+      };
+      steerTrack.addEventListener("touchstart", (e) => {
+        e.preventDefault();
+        const t = e.changedTouches[0];
+        this.touchState.steerId = t.identifier;
+        updateSteer(t.clientX);
+      }, { passive: false });
+      steerTrack.addEventListener("touchmove", (e) => {
+        e.preventDefault();
+        for (const t of e.changedTouches) {
+          if (t.identifier === this.touchState.steerId) updateSteer(t.clientX);
+        }
+      }, { passive: false });
+      const endSteer = (e) => {
+        for (const t of e.changedTouches) {
+          if (t.identifier === this.touchState.steerId) resetSteer();
+        }
+      };
+      steerTrack.addEventListener("touchend", endSteer);
+      steerTrack.addEventListener("touchcancel", endSteer);
+    }
+
+    // Driving Gas & Brake/Reverse Pedals (simultaneous multi-touch with linear steering!)
+    const wirePedal = (el, key) => {
+      if (!el) return;
+      const down = (e) => {
+        e.preventDefault();
+        this.touchState[key] = true;
+        el.classList.add("pressed");
+      };
+      const up = (e) => {
+        if (e && e.cancelable) e.preventDefault();
+        this.touchState[key] = false;
+        el.classList.remove("pressed");
+      };
+      el.addEventListener("touchstart", down, { passive: false });
+      el.addEventListener("touchend", up, { passive: false });
+      el.addEventListener("touchcancel", up, { passive: false });
+      el.addEventListener("mousedown", down);
+      el.addEventListener("mouseup", up);
+      el.addEventListener("mouseleave", up);
+    };
+    wirePedal(this.el.touchPedalGas, "gas");
+    wirePedal(this.el.touchPedalBrake, "brake");
+
+    this.el.touchDriveExit?.addEventListener("click", () => this.cb.onDriveToggle?.());
+    this.el.touchDriveCam?.addEventListener("click", () => this.cb.onCameraToggle?.());
+  }
+
+  resetDrivingTouchState() {
+    this.touchState.steerX = 0;
+    this.touchState.steerId = null;
+    this.touchState.gas = false;
+    this.touchState.brake = false;
+    if (this.el.touchSteerKnob) this.el.touchSteerKnob.style.transform = "translate(0px, 0px)";
+    this.el.touchPedalGas?.classList.remove("pressed");
+    this.el.touchPedalBrake?.classList.remove("pressed");
+    this.el.airHornCord?.classList.remove("pulled");
+    if (this.el.airHornRope) this.el.airHornRope.style.height = "";
   }
 
   pollGamepad() {
@@ -483,6 +672,10 @@ export class HUDController {
     if (this.el.tris) this.el.tris.textContent = `${(state.triangles / 1000).toFixed(0)}K tris`;
     if (this.el.fleet) this.el.fleet.textContent = `Fleet ${state.fleetLoaded}/${state.fleetTotal}`;
 
+    document.body.classList.toggle("driving-mode", Boolean(state.isDriving));
+    const code3Active = Boolean(state.strobesOn);
+    this.el.btnMasterCode3?.classList.toggle("active", code3Active);
+    this.el.touchMasterCode3?.classList.toggle("active", code3Active);
     if (this.el.modeLabel) {
       this.el.modeLabel.textContent = state.isDriving
         ? `DRIVING PIERCE ENGINE 9 • ${state.camLabel}`

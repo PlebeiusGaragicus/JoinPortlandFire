@@ -84,7 +84,8 @@ export class AssetLoader {
   constructor() {
     this.draco = new DRACOLoader();
     this.draco.setDecoderPath(DRACO_DECODER_URL);
-    this.draco.setDecoderConfig({ type: "js" });
+    this.draco.setWorkerLimit(Math.min(navigator.hardwareConcurrency || 4, 4));
+    this.draco.preload();
     this.gltf = new GLTFLoader();
     this.gltf.setDRACOLoader(this.draco);
     this.cache = new Map();
@@ -123,6 +124,15 @@ export class VehicleSystem {
       root: new THREE.Group(),
       bodyPivot: new THREE.Group(),
       model: null,
+      cockpitGroup: new THREE.Group(),
+      cockpitModel: null,
+      steeringWheelPivot: null,
+      glbSteeringWheelNode: null,
+      cabDomeLight: null,
+      mdtCanvas: null,
+      mdtCtx: null,
+      mdtTex: null,
+      inCockpitView: false,
       pos: new THREE.Vector3(-22.2, this.world.st9Z0 + 0.08, -4.55),
       yaw: Math.PI * 0.5, // nose -Z rotated +90 deg -> points West (-X) onto Chavez Blvd!
       speed: 0,
@@ -142,7 +152,10 @@ export class VehicleSystem {
       wheels: [],
     };
     this.engine9.root.name = "Playable_Pierce_Engine_9";
+    this.engine9.cockpitGroup.name = "Engine9_Cockpit_AAA_Container";
+    this.engine9.cockpitGroup.visible = false;
     this.engine9.root.add(this.engine9.bodyPivot);
+    this.engine9.bodyPivot.add(this.engine9.cockpitGroup);
     this.scene.add(this.engine9.root);
 
     const sp = this.world.heroPlacements.engine9_spawn;
@@ -154,6 +167,7 @@ export class VehicleSystem {
 
     this._buildEngine9EmergencyLights();
     this._mountEngine9Fallback();
+    this._buildCockpitWheelAndMDT();
 
     // Traffic lanes & active moving Portland vehicles
     this.trafficGroup = new THREE.Group();
@@ -222,6 +236,237 @@ export class VehicleSystem {
     bp.add(this.engine9.strobeLightL, this.engine9.strobeLightR);
   }
 
+  // ---- Real 3D Pierce Enforcer Rotating Steering Wheel + Illuminated BOEC MDT CAD Display ----
+  _buildCockpitWheelAndMDT() {
+    const cg = this.engine9.cockpitGroup;
+
+    // Exact Pierce Enforcer steering column & leather-wrapped wheel pose from engine9_controller.gd!
+    const colMount = new THREE.Group();
+    colMount.position.set(-0.62, 1.615, -3.72);
+    colMount.rotation.x = THREE.MathUtils.degToRad(26.0);
+    cg.add(colMount);
+
+    const colMat = new THREE.MeshStandardMaterial({ color: 0x16191f, roughness: 0.65, metalness: 0.35 });
+    const leatherMat = new THREE.MeshStandardMaterial({ color: 0x181a1e, roughness: 0.42, metalness: 0.12 });
+    const chromeMat = new THREE.MeshStandardMaterial({ color: 0xd9e1ec, roughness: 0.18, metalness: 0.90 });
+    const hornRedMat = new THREE.MeshStandardMaterial({ color: 0x991b1b, roughness: 0.32, metalness: 0.25 });
+
+    const column = new THREE.Mesh(new THREE.CylinderGeometry(0.048, 0.058, 0.42, 12), colMat);
+    column.rotation.x = Math.PI / 2;
+    column.position.set(0, 0, -0.22);
+    colMount.add(column);
+
+    const wheelPivot = new THREE.Group();
+    wheelPivot.name = "Engine9_Steering_Wheel_Pivot";
+    colMount.add(wheelPivot);
+
+    const rim = new THREE.Mesh(new THREE.TorusGeometry(0.225, 0.022, 12, 32), leatherMat);
+    wheelPivot.add(rim);
+
+    // 3 brushed aluminum Pierce spokes + center PF&R crest hub
+    const spokeGeo = new THREE.BoxGeometry(0.036, 0.21, 0.018);
+    for (const ang of [Math.PI * 0.5, -Math.PI * 0.5, Math.PI]) {
+      const sp = new THREE.Mesh(spokeGeo, chromeMat);
+      sp.rotation.z = ang;
+      sp.position.set(-Math.sin(ang) * 0.105, Math.cos(ang) * 0.105, -0.004);
+      wheelPivot.add(sp);
+    }
+    const hub = new THREE.Mesh(new THREE.CylinderGeometry(0.068, 0.072, 0.042, 16), leatherMat);
+    hub.rotation.x = Math.PI / 2;
+    wheelPivot.add(hub);
+    const badge = new THREE.Mesh(new THREE.CylinderGeometry(0.036, 0.036, 0.048, 16), hornRedMat);
+    badge.rotation.x = Math.PI / 2;
+    wheelPivot.add(badge);
+
+    // Subtle top red alignment marker on the steering wheel rim
+    const topMarker = new THREE.Mesh(new THREE.BoxGeometry(0.018, 0.046, 0.046), hornRedMat);
+    topMarker.position.set(0, 0.225, 0);
+    wheelPivot.add(topMarker);
+
+    this.engine9.steeringWheelPivot = wheelPivot;
+
+    // Live Toughbook BOEC MDT CAD Display angled cleanly toward the driver on center console
+    const mdtCanvas = document.createElement("canvas");
+    mdtCanvas.width = 512;
+    mdtCanvas.height = 320;
+    const mdtCtx = mdtCanvas.getContext("2d");
+    const mdtTex = new THREE.CanvasTexture(mdtCanvas);
+    mdtTex.colorSpace = THREE.SRGBColorSpace;
+    this.engine9.mdtCanvas = mdtCanvas;
+    this.engine9.mdtCtx = mdtCtx;
+    this.engine9.mdtTex = mdtTex;
+
+    const mdtGroup = new THREE.Group();
+    mdtGroup.position.set(-0.02, 1.68, -3.96);
+    mdtGroup.rotation.set(-0.14, 0.34, 0);
+    const mdtBezel = new THREE.Mesh(
+      new THREE.BoxGeometry(0.36, 0.24, 0.028),
+      new THREE.MeshStandardMaterial({ color: 0x14181f, roughness: 0.45, metalness: 0.55 })
+    );
+    const mdtScreen = new THREE.Mesh(
+      new THREE.PlaneGeometry(0.32, 0.20),
+      new THREE.MeshStandardMaterial({
+        map: mdtTex,
+        emissive: new THREE.Color(0xffffff),
+        emissiveMap: mdtTex,
+        emissiveIntensity: 0.92,
+        roughness: 0.15,
+      })
+    );
+    mdtScreen.position.z = 0.016;
+    mdtGroup.add(mdtBezel, mdtScreen);
+    cg.add(mdtGroup);
+
+    // Subtle interior cab dome illumination for night/rain driving
+    this.engine9.cabDomeLight = new THREE.PointLight(0xffeed4, 2.2, 5.5, 1.8);
+    this.engine9.cabDomeLight.position.set(-0.2, 2.38, -3.15);
+    cg.add(this.engine9.cabDomeLight);
+
+    this.updateCockpitMDT({
+      street: "SE Cesar E Chavez Blvd",
+      fireName: "FMA 09 Standby",
+      distM: 0,
+      speedMph: 0,
+      strobesOn: true,
+      sirenOn: false,
+    });
+  }
+
+  updateCockpitMDT(info) {
+    const ctx = this.engine9.mdtCtx;
+    const tex = this.engine9.mdtTex;
+    if (!ctx || !tex) return;
+
+    ctx.fillStyle = "#08101c";
+    ctx.fillRect(0, 0, 512, 320);
+
+    // Top BOEC CAD header bar
+    ctx.fillStyle = info.sirenOn ? "#991b1b" : "#12263f";
+    ctx.fillRect(0, 0, 512, 46);
+    ctx.fillStyle = "#f8fafc";
+    ctx.font = "700 22px ui-monospace, SFMono-Regular, monospace";
+    ctx.fillText("PF&R ENGINE 9 • BOEC CAD MDT", 16, 30);
+
+    ctx.fillStyle = info.sirenOn ? "#fca5a5" : "#34d399";
+    ctx.font = "700 18px ui-monospace, SFMono-Regular, monospace";
+    ctx.fillText(info.sirenOn ? "CODE 3" : info.strobesOn ? "STROBES" : "AVAIL", 408, 30);
+
+    // Incident box
+    ctx.fillStyle = "#0f1c2e";
+    ctx.fillRect(14, 60, 484, 118);
+    ctx.strokeStyle = "#f59e0b";
+    ctx.lineWidth = 2;
+    ctx.strokeRect(14, 60, 484, 118);
+
+    ctx.fillStyle = "#fbbf24";
+    ctx.font = "700 16px ui-monospace, SFMono-Regular, monospace";
+    ctx.fillText("ACTIVE 911 INCIDENT", 26, 86);
+
+    ctx.fillStyle = "#f8fafc";
+    ctx.font = "700 24px system-ui, -apple-system, sans-serif";
+    ctx.fillText(String(info.fireName || "FMA 09 Standby").slice(0, 32), 26, 122);
+
+    ctx.fillStyle = "#93c5fd";
+    ctx.font = "600 18px ui-monospace, SFMono-Regular, monospace";
+    ctx.fillText(`DIST: ${info.distM ?? 0} m   LOC: ${String(info.street || "SE Chavez").slice(0, 24)}`, 26, 158);
+
+    // Telemetry strip
+    ctx.fillStyle = "#0d1726";
+    ctx.fillRect(14, 194, 234, 108);
+    ctx.fillRect(264, 194, 234, 108);
+
+    ctx.fillStyle = "#94a3b8";
+    ctx.font = "700 15px ui-monospace, SFMono-Regular, monospace";
+    ctx.fillText("SPEED / PUMP", 28, 220);
+    ctx.fillText("WATER TANK", 278, 220);
+
+    ctx.fillStyle = "#38bdf8";
+    ctx.font = "800 38px ui-monospace, SFMono-Regular, monospace";
+    ctx.fillText(`${Math.round(info.speedMph || 0)} MPH`, 28, 268);
+
+    ctx.fillStyle = "#34d399";
+    ctx.fillText("500 GAL", 278, 268);
+
+    ctx.fillStyle = "#cbd5e1";
+    ctx.font = "600 14px ui-monospace, SFMono-Regular, monospace";
+    ctx.fillText("PIERCE ENFORCER 1500 GPM", 28, 292);
+    ctx.fillText("PRESSURE: 125 PSI READY", 278, 292);
+
+    tex.needsUpdate = true;
+  }
+
+  mountEngine9CockpitGLB(gltfScene) {
+    if (!gltfScene) return;
+    if (this.engine9.cockpitModel) {
+      this.engine9.cockpitGroup.remove(this.engine9.cockpitModel);
+    }
+
+    gltfScene.position.set(0, 0, 0);
+    gltfScene.scale.set(1, 1, 1);
+
+    let foundWheel = null;
+    gltfScene.traverse((o) => {
+      if (o.name && /steer.*wheel|steering_wheel/i.test(o.name)) {
+        foundWheel = o;
+      }
+      if (!o.isMesh) return;
+      o.castShadow = false;
+      o.receiveShadow = true;
+
+      const polishMat = (m) => {
+        if (!m) return m;
+        const mat = m.clone();
+        const nm = (mat.name || "").toLowerCase();
+        // Match Godot's engine9_cab_upgrade.gd material polish (rich matte charcoal aluminum & deep PF&R crimson)
+        if (nm.includes("gauge") || nm.includes("dial")) {
+          mat.emissive = new THREE.Color(0xffe0a3);
+          mat.emissiveIntensity = 0.65;
+          mat.roughness = 0.25;
+        } else if (nm.includes("mdt") || nm.includes("screen")) {
+          mat.emissive = new THREE.Color(0x38bdf8);
+          mat.emissiveIntensity = 0.55;
+          mat.roughness = 0.2;
+        } else if (mat.color && mat.color.r > 0.45 && mat.color.g > 0.12 && mat.color.r > mat.color.g * 1.18) {
+          if (nm.includes("pillar") || nm.includes("frame") || nm.includes("dash") || nm.includes("console") || mat.color.g > 0.30) {
+            mat.color.setRGB(0.11, 0.12, 0.14);
+            mat.metalness = 0.25;
+            mat.roughness = 0.58;
+          } else {
+            mat.color.setRGB(0.28, 0.018, 0.018);
+            mat.roughness = 0.48;
+          }
+        }
+        mat.envMapIntensity = 0.9;
+        return mat;
+      };
+
+      if (Array.isArray(o.material)) o.material = o.material.map(polishMat);
+      else if (o.material) o.material = polishMat(o.material);
+    });
+
+    this.engine9.cockpitModel = gltfScene;
+    this.engine9.glbSteeringWheelNode = foundWheel;
+    this.engine9.cockpitGroup.add(gltfScene);
+  }
+
+  setCockpitView(inCockpit) {
+    const active = Boolean(inCockpit);
+    this.engine9.inCockpitView = active;
+    this.engine9.cockpitGroup.visible = active;
+    if (this.engine9.model) {
+      // Hide opaque exterior shell in 1P driver seat so windshield & side windows are 100% crystal clear!
+      this.engine9.model.visible = !active;
+    }
+  }
+
+  getCabCameraPose(outPos = new THREE.Vector3(), outQuat = new THREE.Quaternion()) {
+    this.engine9.root.updateMatrixWorld(true);
+    // Exact driver eye position inside Pierce Enforcer cab from engine9_controller.gd: (-0.62, 2.06, -3.26)
+    outPos.set(-0.62, 2.06, -3.26).applyMatrix4(this.engine9.bodyPivot.matrixWorld);
+    this.engine9.bodyPivot.getWorldQuaternion(outQuat);
+    return { pos: outPos, quat: outQuat };
+  }
+
   _mountEngine9Fallback() {
     const g = new THREE.Group();
     const redMat = new THREE.MeshStandardMaterial({ color: 0xb8141f, roughness: 0.22, metalness: 0.35 });
@@ -273,8 +518,11 @@ export class VehicleSystem {
       if (o.isMesh) {
         o.castShadow = true;
         o.receiveShadow = true;
-        if (o.material) {
-          o.material.envMapIntensity = 1.25;
+        const mats = Array.isArray(o.material) ? o.material : [o.material];
+        for (const m of mats) {
+          if (!m) continue;
+          if (m.map) m.map.anisotropy = this.world.maxAnisotropy || 8;
+          m.envMapIntensity = 1.3;
         }
       }
       if (o.name && /wheel/i.test(o.name)) {
@@ -283,6 +531,7 @@ export class VehicleSystem {
     });
 
     this.engine9.model = gltfScene;
+    this.engine9.model.visible = !this.engine9.inCockpitView;
     this.engine9.bodyPivot.add(gltfScene);
   }
 
@@ -291,7 +540,6 @@ export class VehicleSystem {
     if (!rawScene) return;
     const spec = FLEET_SPECS[id] || { label: id, group: "civilian", w: 1.95, h: 1.65, speed: 11.2 };
 
-    // Hide airbags before measuring bounding box
     rawScene.traverse((o) => {
       if (AIRBAG_NAMES.has(o.name)) o.visible = false;
     });
@@ -325,15 +573,16 @@ export class VehicleSystem {
       o.receiveShadow = true;
       const mat = o.material;
       if (mat && mat.isMeshStandardMaterial) {
-        mat.envMapIntensity = 1.25;
+        if (mat.map) mat.map.anisotropy = this.world.maxAnisotropy || 8;
+        mat.envMapIntensity = 1.28;
         if (spec.stainless && mat.metalness > 0.4) {
           mat.metalness = 0.92;
           mat.roughness = 0.22;
-          mat.envMapIntensity = 1.55;
+          mat.envMapIntensity = 1.6;
         } else if (spec.champagne && mat.metalness > 0.35) {
           mat.metalness = 0.72;
           mat.roughness = 0.24;
-          mat.envMapIntensity = 1.45;
+          mat.envMapIntensity = 1.48;
         }
       }
     });
@@ -342,7 +591,6 @@ export class VehicleSystem {
     this.templates.set(id, wrapper);
     this.fleetLoadedCount = this.templates.size;
 
-    // Immediately upgrade showcase slot & live traffic slots!
     this._populateShowcaseSlot(id);
     this._upgradeTrafficWithTemplate(id);
   }
@@ -357,7 +605,6 @@ export class VehicleSystem {
     let strobeRed = null;
     let strobeBlue = null;
 
-    // Optional clearcoat body paint variation for civilian fleet & Tesla Model Y
     let paintColor = null;
     if (!spec.nativePaint && Array.isArray(spec.paints) && spec.paints.length > 0) {
       const pName = spec.paints[paintIdx % spec.paints.length];
@@ -383,13 +630,12 @@ export class VehicleSystem {
           m.color.copy(paintColor);
           m.roughness = Math.min(m.roughness ?? 0.3, 0.24);
           m.metalness = Math.max(m.metalness ?? 0.2, 0.32);
-          m.envMapIntensity = 1.35;
+          m.envMapIntensity = 1.38;
           o.material = m;
         }
       }
     });
 
-    // Subtle crisp LED headlights & crimson taillights so traffic pops day and night
     const halfW = spec.w * 0.36;
     const box = new THREE.Box3().setFromObject(clone);
     const hlMat = new THREE.MeshBasicMaterial({ color: 0xfff6dc });
@@ -412,7 +658,7 @@ export class VehicleSystem {
   _buildDirectionalLanes() {
     const lanes = [];
     const offsetByHw = { primary: 3.3, secondary: 2.9, tertiary: 2.4, residential: 2.0 };
-    const major = ARTERIAL_CORRIDORS.slice(0, 5); // Chavez, Hawthorne, Belmont, Division, Stark
+    const major = ARTERIAL_CORRIDORS.slice(0, 5);
 
     for (const corr of major) {
       const off = offsetByHw[corr.hw] ?? 2.9;
@@ -429,7 +675,6 @@ export class VehicleSystem {
           const tl = Math.hypot(tx, tz) || 1;
           tx /= tl;
           tz /= tl;
-          // Right-hand side of travel direction
           const rx = -tz;
           const rz = tx;
           const px = src[i][0] + rx * off;
@@ -465,7 +710,6 @@ export class VehicleSystem {
     const z = a[1] + (b[1] - a[1]) * t;
     const dx = b[0] - a[0];
     const dz = b[1] - a[1];
-    // Nose = -Z -> yaw = atan2(-dx, -dz)
     const yaw = Math.atan2(-dx, -dz);
     return { x, z, yaw };
   }
@@ -502,13 +746,11 @@ export class VehicleSystem {
       "v15_car_sprinter_van",
     ];
 
-    // Weight Chavez (lanes 0,1) and Hawthorne (lanes 2,3) heavily so traffic is lively right outside Station 9!
     const laneOrder = [0, 1, 2, 3, 0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 6, 7, 8, 9, 0, 2];
 
     for (let i = 0; i < desiredIds.length; i++) {
       const laneIdx = laneOrder[i % laneOrder.length] % this.lanes.length;
       const lane = this.lanes[laneIdx];
-      // Start near Station 9 / Hawthorne area along lane
       const baseS = lane.totalLen * 0.42 + ((i * 57) % Math.max(200, lane.totalLen * 0.55));
       const root = new THREE.Group();
       this.trafficGroup.add(root);
@@ -544,22 +786,20 @@ export class VehicleSystem {
 
   // ---- Staged Showcase Fleet Lineups ([3] Emergency/Civic & [4] Portland Civilian/Tesla) ----
   _initShowcaseSlots() {
-    // [3] Emergency & Civic Fleet staged cleanly on open paved SE Chavez Blvd roadway (clear of poles/houses!)
     CIVIC_LINEUP_IDS.forEach((id, idx) => {
       const col = idx < 5 ? 0 : 1;
       const row = idx < 5 ? idx : idx - 5;
       const x = col === 0 ? -31.8 : -40.2;
       const z = 22.0 + row * 11.5;
       const yaw = col === 0 ? Math.PI * 0.22 : -Math.PI * 0.22;
-      this.showcaseSlots.set(id, { id, x, z, yaw, group: "civic", paintIdx: idx, mounted: false });
+      this.showcaseSlots.set(id, { id, x, z, yaw, group: "civic", paintIdx: idx, mounted: false, holder: null });
     });
 
-    // [4] Portland Civilian & Tesla Lineup staged cleanly along SE Hawthorne Blvd paved curb (facing South)
     CIVILIAN_LINEUP_IDS.forEach((id, idx) => {
       const x = -60.0 - idx * 6.8;
       const z = -153.5;
       const yaw = Math.PI * 0.85;
-      this.showcaseSlots.set(id, { id, x, z, yaw, group: "civilian", paintIdx: idx, mounted: false });
+      this.showcaseSlots.set(id, { id, x, z, yaw, group: "civilian", paintIdx: idx, mounted: false, holder: null });
     });
   }
 
@@ -605,20 +845,37 @@ export class VehicleSystem {
     holder.add(plate);
 
     this.showcaseGroup.add(holder);
+    slot.holder = holder;
     slot.mounted = true;
   }
 
+  realignShowcaseHeights() {
+    for (const slot of this.showcaseSlots.values()) {
+      if (slot.holder) {
+        slot.holder.position.y = this.world.sampleDriveHeight(slot.x, slot.z);
+      }
+    }
+  }
+
   // ---- Engine 9 Controls & Driving Physics ----
+  setStrobes(on) {
+    this.engine9.strobesOn = Boolean(on);
+    return this.engine9.strobesOn;
+  }
+
   toggleStrobes() {
     this.engine9.strobesOn = !this.engine9.strobesOn;
     return this.engine9.strobesOn;
   }
 
-  toggleSiren() {
-    this.engine9.sirenOn = !this.engine9.sirenOn;
-    if (this.engine9.sirenOn) this.engine9.strobesOn = true;
-    this.audio?.setSiren(this.engine9.sirenOn);
+  setGrowler(pressed) {
+    this.engine9.sirenOn = Boolean(pressed);
+    this.audio.setGrowler(Boolean(pressed));
     return this.engine9.sirenOn;
+  }
+
+  toggleSiren() {
+    return this.setGrowler(!this.engine9.sirenOn);
   }
 
   resetEngine9(x, z, yaw) {
@@ -638,7 +895,6 @@ export class VehicleSystem {
 
   getEngine9ExitPosition() {
     const e9 = this.engine9;
-    // Left (driver) side of Engine 9: local -X
     const lx = -Math.cos(e9.yaw) * 2.4;
     const lz = Math.sin(e9.yaw) * 2.4;
     const px = e9.pos.x + lx;
@@ -678,45 +934,49 @@ export class VehicleSystem {
         if (e9.speed > 0.5) e9.speed = Math.max(0, e9.speed - 12.0 * dt);
         else e9.speed = Math.max(-8.5, e9.speed + 5.2 * throttle * dt);
       } else {
-        // Rolling drag
         const drag = 2.8 * dt;
         e9.speed = Math.abs(e9.speed) <= drag ? 0 : e9.speed - Math.sign(e9.speed) * drag;
       }
     } else {
-      // Parked damping
       const drag = 8.0 * dt;
       e9.speed = Math.abs(e9.speed) <= drag ? 0 : e9.speed - Math.sign(e9.speed) * drag;
     }
 
-    // Speed-sensitive steering curve
     const speedAbs = Math.abs(e9.speed);
     const maxSteer = 0.56 / (1 + speedAbs * 0.045);
     const targetSteer = -steerInput * maxSteer;
     e9.steer += (targetSteer - e9.steer) * Math.min(1, dt * 7.5);
+
+    // Smoothly turn the 3D Pierce steering wheel inside the cockpit!
+    if (e9.steeringWheelPivot) {
+      e9.steeringWheelPivot.rotation.z = e9.steer * 4.5;
+    }
+    if (e9.glbSteeringWheelNode) {
+      e9.glbSteeringWheelNode.rotation.z = e9.steer * 4.5;
+    }
+    if (e9.cabDomeLight) {
+      e9.cabDomeLight.intensity = this.world.isNight ? 3.8 : 1.1;
+    }
 
     if (speedAbs > 0.05) {
       const wheelbase = 5.25;
       const yawRate = (e9.speed / wheelbase) * Math.tan(e9.steer);
       e9.yaw += yawRate * dt;
 
-      // Forward is local -Z
       const fx = -Math.sin(e9.yaw);
       const fz = -Math.cos(e9.yaw);
       e9.pos.x = clamp(e9.pos.x + fx * e9.speed * dt, -1150, 1150);
       e9.pos.z = clamp(e9.pos.z + fz * e9.speed * dt, -1150, 1150);
 
-      // Building collision bounce
       if (this.world.resolveBuildingCollision(e9.pos, 2.2)) {
         e9.speed *= -0.25;
       }
 
-      // Spin Engine 9 wheels
       for (const w of e9.wheels) {
         w.rotation.x -= (e9.speed * dt) / 0.52;
       }
     }
 
-    // Smooth terrain height & slope alignment
     const targetY = this.world.sampleDriveHeight(e9.pos.x, e9.pos.z);
     e9.pos.y += (targetY - e9.pos.y) * Math.min(1, dt * 14);
     this.world.sampleNormal(e9.pos.x, e9.pos.z, 2.4, this._tmpNormal);
@@ -727,7 +987,6 @@ export class VehicleSystem {
     e9.slopePitch += (goalSlopePitch - e9.slopePitch) * Math.min(1, dt * 8);
     e9.slopeRoll += (goalSlopeRoll - e9.slopeRoll) * Math.min(1, dt * 8);
 
-    // Suspension dive/squat + cornering roll
     const accel = (e9.speed - prevSpeed) / Math.max(dt, 1e-3);
     const goalPitch = clamp(-accel * 0.0045, -0.04, 0.03);
     const latAccel = (e9.speed * e9.speed / 5.25) * Math.tan(e9.steer);
@@ -757,7 +1016,6 @@ export class VehicleSystem {
       e9.wigWagR.emissiveIntensity = e9.strobesOn ? (phase >= 2 ? 5.2 : 0.4) : baseHl;
     }
 
-    // Update diesel engine audio
     this.audio?.setEngineRpm(isDriving ? Math.min(1, speedAbs / 24 + Math.abs(throttle) * 0.25) : 0.04, isDriving);
 
     // 2. Update Live Portland Traffic along OSM Corridors
@@ -767,14 +1025,12 @@ export class VehicleSystem {
       if (!a.mounted) continue;
       const lane = this.lanes[a.laneIdx];
 
-      // Distance check against Engine 9 for Code 3 yielding + avoiding collision
       const curPos = a.root.position;
       const dE9 = curPos.distanceTo(e9.pos);
       let targetSpeed = a.cruise;
       if (dE9 < 14) targetSpeed = 0;
       else if (code3Active && dE9 < 32) targetSpeed = a.cruise * 0.2;
 
-      // Simple headway check against vehicles ahead in same lane
       for (let j = 0; j < this.trafficAgents.length; j++) {
         if (i === j) continue;
         const b = this.trafficAgents[j];
@@ -794,13 +1050,11 @@ export class VehicleSystem {
       a.root.position.set(pose.x, y, pose.z);
       a.root.rotation.y = pose.yaw;
 
-      // Spin real Wheel_FL/FR/RL/RR meshes!
       if (a.speed > 0.05 && a.wheels.length > 0) {
         const dRot = (a.speed * dt) / 0.36;
         for (const w of a.wheels) w.rotation.x -= dRot;
       }
 
-      // Subtle PPB/Law Enforcement lightbar pulse
       if (a.strobeRed || a.strobeBlue) {
         const p = Math.floor(time * 7 + i) % 2;
         if (a.strobeRed) a.strobeRed.visible = p === 0;

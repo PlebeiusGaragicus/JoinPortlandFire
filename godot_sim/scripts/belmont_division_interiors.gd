@@ -28,6 +28,12 @@ const RAMP_INTERVAL: float = 0.5
 const NORTH := Vector3(0.0, 0.0, 1.0)    # Building on north side of street, facade looks south (+Z)
 const SOUTH := Vector3(0.0, 0.0, -1.0)   # Building on south side of street, facade looks north (-Z)
 
+## V16 3D Hero Landmark footprints where flat procedural storefront plaques must NEVER be double-placed:
+## Tom's Restaurant & Bar (3871 SE Division St, v16_hero_toms_bar.glb: X in [-56.4..-34.2], Z in [604.6..641.6])
+const HERO_EXCLUSION_RECTS: Array[Rect2] = [
+	Rect2(-56.4, 604.6, 22.2, 37.0),     # Tom's Restaurant & Bar (3871 SE Division St)
+]
+
 ## Verified road centerlines + asphalt half-widths [ax, az, bx, bz, hw] across Belmont, Stark,
 ## Division & intersecting avenues so every sidewalk prop and threshold ramp stays strictly off asphalt.
 const ROAD_SEGS: Array[float] = [
@@ -91,22 +97,22 @@ const SHOPS: Array[Dictionary] = [
 		"neon": "VIDEO", "goods": "", "accent": Color(0.84, 0.10, 0.14), "badge": "EST. 91", "suite": "movie_madness",
 	},
 	{
-		"name": "ZUPAN'S MARKET", "addr": "3301 SE Belmont St", "corridor": "belmont",
+		"name": "H MART", "addr": "3301 SE Belmont St", "corridor": "belmont",
 		"x": -648.00, "z": -656.33, "n": NORTH, "y": 3.92, "w": 9.4, "h": 0.86,
-		"board": Color(0.14, 0.24, 0.15), "ink": Color(0.98, 0.92, 0.74),
-		"neon": "MARKET", "goods": "", "deck": -4.6, "suite": "zupans",
+		"board": Color(0.92, 0.93, 0.91), "ink": Color(0.84, 0.12, 0.10),
+		"neon": "MARKET", "goods": "", "accent": Color(0.14, 0.56, 0.22), "deck": -4.6, "suite": "hmart",
 	},
 	{
-		"name": "H MART BELMONT", "addr": "3301 SE Belmont St (East)", "corridor": "belmont",
+		"name": "H MART FOOD HALL", "addr": "3301 SE Belmont St (East)", "corridor": "belmont",
 		"x": -618.00, "z": -656.39, "n": NORTH, "y": 3.70, "w": 7.8, "h": 0.84,
 		"board": Color(0.92, 0.93, 0.91), "ink": Color(0.84, 0.12, 0.10),
 		"neon": "K-MARKET", "goods": "produce", "accent": Color(0.14, 0.56, 0.22),
 	},
 	{
-		"name": "PIED COW COFFEEHOUSE", "addr": "3244 SE Belmont St", "corridor": "belmont",
+		"name": "FOXTROT", "addr": "3244 SE Belmont St", "corridor": "belmont",
 		"x": -709.00, "z": -635.05, "n": SOUTH, "y": 3.45, "w": 4.8, "h": 0.70,
-		"board": Color(0.32, 0.10, 0.16), "ink": Color(1.0, 0.82, 0.42),
-		"neon": "COFFEE", "goods": "cafe", "heater": true, "deck": 0.0,
+		"board": Color(0.24, 0.10, 0.14), "ink": Color(1.0, 0.82, 0.42),
+		"neon": "COCKTAILS", "goods": "bottles", "heater": true, "deck": 0.0,
 	},
 	{
 		"name": "LAUGHING PLANET", "addr": "3320 SE Belmont St", "corridor": "belmont",
@@ -115,16 +121,16 @@ const SHOPS: Array[Dictionary] = [
 		"neon": "BURRITOS", "goods": "cafe",
 	},
 	{
-		"name": "THE SWEET HEREAFTER", "addr": "3326 SE Belmont St", "corridor": "belmont",
-		"x": -621.50, "z": -639.25, "n": SOUTH, "y": 3.50, "w": 7.2, "h": 0.74,
-		"board": Color(0.14, 0.10, 0.10), "ink": Color(0.98, 0.70, 0.26),
-		"neon": "COCKTAILS", "goods": "bottles",
+		"name": "BAR LOON", "addr": "3326 SE Belmont St", "corridor": "belmont",
+		"x": -621.50, "z": -639.25, "n": SOUTH, "y": 3.50, "w": 6.6, "h": 0.74,
+		"board": Color(0.14, 0.12, 0.16), "ink": Color(0.98, 0.74, 0.28),
+		"neon": "BAR & GRILL", "goods": "bottles",
 	},
 	{
-		"name": "STUMPTOWN COFFEE", "addr": "3356 SE Belmont St", "corridor": "belmont",
+		"name": "AALTO LOUNGE", "addr": "3356 SE Belmont St", "corridor": "belmont",
 		"x": -580.90, "z": -636.94, "n": SOUTH, "y": 3.50, "w": 7.0, "h": 0.76,
-		"board": Color(0.16, 0.11, 0.09), "ink": Color(0.98, 0.88, 0.68),
-		"neon": "ROASTERS", "goods": "cafe", "heater": true,
+		"board": Color(0.14, 0.11, 0.10), "ink": Color(0.98, 0.84, 0.56),
+		"neon": "LOUNGE", "goods": "bottles", "heater": true,
 	},
 	{
 		"name": "BELMONT INN", "addr": "3357 SE Belmont St", "corridor": "belmont",
@@ -133,10 +139,10 @@ const SHOPS: Array[Dictionary] = [
 		"neon": "TAVERN", "goods": "bottles", "heater": true,
 	},
 	{
-		"name": "SUNNYSIDE MERCANTILE", "addr": "3401 SE Belmont St", "corridor": "belmont",
-		"x": -543.10, "z": -656.22, "n": NORTH, "y": 3.50, "w": 7.4, "h": 0.74,
-		"board": Color(0.18, 0.36, 0.30), "ink": Color(0.98, 0.92, 0.76),
-		"neon": "LOCAL", "goods": "gifts", "deck": 2.4,
+		"name": "ANANSI BEAT", "addr": "3409 SE Belmont St", "corridor": "belmont",
+		"x": -543.10, "z": -656.22, "n": NORTH, "y": 3.50, "w": 7.0, "h": 0.74,
+		"board": Color(0.16, 0.34, 0.28), "ink": Color(0.98, 0.90, 0.68),
+		"neon": "MUSIC", "goods": "gifts", "deck": 2.4,
 	},
 	{
 		"name": "AVALON THEATRE & ARCADE", "addr": "3451 SE Belmont St", "corridor": "belmont",
@@ -152,18 +158,18 @@ const SHOPS: Array[Dictionary] = [
 		"neon": "BIERCAFE", "goods": "", "heater": true, "suite": "belmont_station",
 	},
 	{
-		"name": "MIGRATION BREWING", "addr": "4536 SE Stark St", "corridor": "stark",
-		"x": 543.90, "z": -948.36, "n": SOUTH, "y": 3.45, "w": 6.6, "h": 0.76,
-		"board": Color(0.08, 0.20, 0.28), "ink": Color(0.98, 0.68, 0.16),
-		"neon": "BREWERY", "goods": "bottles", "heater": true, "deck": 1.2,
+		"name": "BABY DOLL PIZZA", "addr": "2835 SE Stark St", "corridor": "stark",
+		"x": -1110.00, "z": -973.24, "n": NORTH, "y": 3.50, "w": 6.8, "h": 0.76,
+		"board": Color(0.68, 0.12, 0.12), "ink": Color(0.99, 0.92, 0.72),
+		"neon": "PIZZA", "goods": "cafe", "heater": true,
 	},
 	{
-		"name": "THE GOODFOOT PUB", "addr": "2845 SE Stark St", "corridor": "stark",
-		"x": -1095.80, "z": -973.11, "n": NORTH, "y": 3.50, "w": 6.6, "h": 0.76,
+		"name": "GOODFOOT PUB & LOUNGE", "addr": "2845 SE Stark St", "corridor": "stark",
+		"x": -1095.80, "z": -973.11, "n": NORTH, "y": 3.50, "w": 6.8, "h": 0.76,
 		"board": Color(0.22, 0.08, 0.24), "ink": Color(1.0, 0.72, 0.20),
 		"neon": "LOUNGE", "goods": "bottles", "heater": true,
 	},
-	# --- SE DIVISION ST (7 businesses, 2 walk-in interiors) ---
+	# --- SE DIVISION ST (7 businesses, 2 walk-in interiors; Tom's Restaurant & Bar at 3871 SE Division uses v16_hero_toms_bar.glb) ---
 	{
 		"name": "BOLLYWOOD THEATER", "addr": "3010 SE Division St", "corridor": "division",
 		"x": -919.50, "z": 657.06, "n": SOUTH, "y": 3.55, "w": 8.0, "h": 0.80,
@@ -171,10 +177,10 @@ const SHOPS: Array[Dictionary] = [
 		"neon": "INDIAN", "goods": "cafe", "accent": Color(0.08, 0.56, 0.58),
 	},
 	{
-		"name": "POK POK", "addr": "3226 SE Division St", "corridor": "division",
-		"x": -767.40, "z": 662.58, "n": SOUTH, "y": 3.48, "w": 6.2, "h": 0.78,
-		"board": Color(0.10, 0.34, 0.20), "ink": Color(1.0, 0.84, 0.20),
-		"neon": "WINGS", "goods": "bottles", "heater": true, "deck": 0.0,
+		"name": "OK CHICKEN & KHAO SOI", "addr": "3226 SE Division St", "corridor": "division",
+		"x": -767.40, "z": 662.58, "n": SOUTH, "y": 3.48, "w": 7.2, "h": 0.78,
+		"board": Color(0.12, 0.32, 0.20), "ink": Color(1.0, 0.86, 0.24),
+		"neon": "THAI", "goods": "cafe", "heater": true, "deck": 0.0,
 	},
 	{
 		"name": "SALT & STRAW", "addr": "3345 SE Division St", "corridor": "division",
@@ -227,10 +233,10 @@ const SUITES: Dictionary = {
 		"wall": Color(0.56, 0.42, 0.25), "floor": Color(0.40, 0.28, 0.16), "floor_pat": 4.0,
 		"ceil_col": Color(0.46, 0.36, 0.24), "wainscot": Color(0.34, 0.22, 0.12),
 	},
-	"zupans": {
+	"hmart": {
 		"kind": "market", "w": 16.0, "d": 18.0, "ceil": 51.60, "door": 0.0, "max_oh": 2.85,
-		"wall": Color(0.84, 0.80, 0.70), "floor": Color(0.76, 0.72, 0.64), "floor_pat": 6.0,
-		"ceil_col": Color(0.86, 0.84, 0.78), "wainscot": Color(0.36, 0.24, 0.14),
+		"wall": Color(0.90, 0.89, 0.84), "floor": Color(0.78, 0.76, 0.70), "floor_pat": 6.0,
+		"ceil_col": Color(0.92, 0.91, 0.88), "wainscot": Color(0.16, 0.42, 0.20),
 	},
 	"salt_straw": {
 		"kind": "icecream", "w": 12.6, "d": 15.0, "ceil": 46.80, "door": -2.0, "max_oh": 2.75,
@@ -439,7 +445,7 @@ func setup(wd: WorldData, wx: WeatherLightingController, instances_dict: Diction
 		"businesses", "signs", "neon_signs", "window_displays", "heaters", "decks",
 		"interiors", "instances", "out_of_bounds_dropped", "street_props_skipped",
 		"horse_brass_taps", "movie_madness_racks", "belmont_station_coolers",
-		"zupans_islands", "salt_straw_tubs", "pine_state_booths",
+		"hmart_islands", "salt_straw_tubs", "pine_state_booths",
 	]:
 		stats[key] = 0
 
@@ -789,6 +795,11 @@ func _build_shop(shop: Dictionary) -> void:
 	var n: Vector3 = shop["n"]
 	var x: float = shop["x"]
 	var z: float = shop["z"]
+	# Never double-place flat plaques over dedicated 3D V16 hero landmarks (e.g. Tom's Restaurant & Bar)!
+	var pt2 := Vector2(x, z)
+	for hero_rect: Rect2 in HERO_EXCLUSION_RECTS:
+		if hero_rect.grow(1.5).has_point(pt2):
+			return
 	var obb := _obb_at(Vector2(x - n.x * 1.5, z - n.z * 1.5), 0.35)
 	if obb.is_empty():
 		push_warning("BelmontDivisionInteriors: no building behind %s, skipped" % shop["name"])
@@ -1035,7 +1046,7 @@ func _build_suite(key: String, street: Transform3D, obb: Array) -> void:
 		"pub": _fill_horse_brass(w, d, h)
 		"video": _fill_movie_madness(w, d, h)
 		"biercafe": _fill_belmont_station(w, d, h)
-		"market": _fill_zupans(w, d, h)
+		"market": _fill_hmart(w, d, h)
 		"icecream": _fill_salt_straw(w, d, h)
 		"diner": _fill_pine_state(w, d, h)
 	_bounded = false
@@ -1044,8 +1055,8 @@ func _build_suite(key: String, street: Transform3D, obb: Array) -> void:
 	# Practical warm interior OmniLights (65-85m fade, shadowless for 60 FPS)
 	var n_lights := 3 if d >= 16.5 else 2
 	for i in range(n_lights):
-		var col := Color(1.0, 0.86, 0.68) if key in ["salt_straw", "zupans"] else Color(1.0, 0.78, 0.50)
-		var peak := 2.4 if key in ["salt_straw", "zupans"] else 1.85
+		var col := Color(1.0, 0.86, 0.68) if key in ["salt_straw", "hmart"] else Color(1.0, 0.78, 0.50)
+		var peak := 2.4 if key in ["salt_straw", "hmart"] else 1.85
 		_add_light(frame * Vector3(0.0, h - 0.35, -d * (i + 0.5) / n_lights), peak, maxf(w, d / n_lights) * 0.70 + 1.8, col)
 	if key == "horse_brass":
 		# Extra warm hearth glow in front of the brick fireplace
@@ -1581,7 +1592,7 @@ func _fill_belmont_station(w: float, d: float, h: float) -> void:
 			_cyl(Vector3(sx, 0.48 + rod_h * 0.5, 0.0), 0.012, rod_h, BLACK)
 		_box(Vector3(0, 0, 0), Vector3(3.6, 0.96, 0.07), OAK, 1.0, 0.5)
 		_box(Vector3(0, 0, 0.015), Vector3(3.44, 0.82, 0.06), Color(0.06, 0.08, 0.07), 0.0, 0.95)
-		_text("BELMONT STATION TAPLIST\n1. PFREIM IPA   2. BREAKSIDE\n3. BONE YARD RPM  4. WAYFINDER\n5. FORT GEORGE   6. BLOCK 15",
+		_text("BELMONT STATION TAPLIST\n1. PFRIEM IPA   2. BREAKSIDE\n3. BONEYARD RPM  4. WAYFINDER\n5. FORT GEORGE   6. BLOCK 15",
 			Vector3(0, 0, 0.06), 0.105, 3.0, Color(0.98, 0.95, 0.84), 0.45)
 		_gbox(Vector3(0, 0.50, 0.16), Vector3(2.8, 0.025, 0.04), WARM, 1.25))
 
@@ -1611,22 +1622,22 @@ func _fill_belmont_station(w: float, d: float, h: float) -> void:
 
 
 # =============================================================================
-# INTERIOR 4: ZUPAN'S MARKET (3301 SE Belmont St)
-# Gourmet grocery produce islands, illuminated bakery display case,
-# Oregon wine racks & 3 illuminated checkout lanes!
+# INTERIOR 4: H MART (3301 SE Belmont St)
+# Asian grocery produce islands, illuminated bakery & deli display case,
+# sake/soju & Oregon wine racks & 3 illuminated checkout lanes!
 # =============================================================================
 
 func _produce_island(p: Vector3, style: int) -> void:
 	_at(p, 0.0, func() -> void:
 		_box(Vector3(0, 0.40, 0), Vector3(2.30, 0.80, 1.32), WOOD, 1.0, 0.65)
 		_box(Vector3(0, 0.82, 0), Vector3(2.40, 0.06, 1.42), OAK, 1.0, 0.45)
-		# Elevated center tier + colorful piles of gourmet organic produce
+		# Elevated center tier + colorful piles of fresh Asian market produce
 		_box(Vector3(0, 0.96, 0), Vector3(1.80, 0.24, 0.64), WOOD.darkened(0.10), 1.0)
 		var palettes := [
-			[Color(0.84, 0.12, 0.10), Color(0.32, 0.68, 0.16), Color(0.96, 0.54, 0.06)], # Apples & Citrus
-			[Color(0.18, 0.52, 0.16), Color(0.92, 0.78, 0.10), Color(0.76, 0.16, 0.22)], # Greens, Lemons & Tomatoes
-			[Color(0.42, 0.14, 0.46), Color(0.92, 0.44, 0.12), Color(0.26, 0.60, 0.22)], # Eggplant, Squash & Peppers
-			[Color(0.88, 0.24, 0.36), Color(0.94, 0.74, 0.22), Color(0.22, 0.56, 0.32)], # Berries & Melons
+			[Color(0.84, 0.12, 0.10), Color(0.32, 0.68, 0.16), Color(0.96, 0.54, 0.06)], # Apples, Bok Choy & Citrus
+			[Color(0.18, 0.52, 0.16), Color(0.92, 0.78, 0.10), Color(0.76, 0.16, 0.22)], # Greens, Asian Pears & Tomatoes
+			[Color(0.42, 0.14, 0.46), Color(0.92, 0.44, 0.12), Color(0.26, 0.60, 0.22)], # Eggplant, Persimmons & Peppers
+			[Color(0.88, 0.24, 0.36), Color(0.94, 0.74, 0.22), Color(0.22, 0.56, 0.32)], # Dragonfruit, Mango & Melons
 		]
 		var pal: Array = palettes[style % palettes.size()]
 		for ix in range(9):
@@ -1636,12 +1647,12 @@ func _produce_island(p: Vector3, style: int) -> void:
 				_ball(Vector3(px, 0.92, sz), Vector3(0.20, 0.14, 0.22), col, 0.45)
 			if ix >= 1 and ix <= 7:
 				_ball(Vector3(px, 1.14, 0.0), Vector3(0.22, 0.16, 0.30), pal[(ix + 1) % 3], 0.45)
-		# Chalkboard organic price placard
+		# Chalkboard fresh-produce price placard
 		_cyl(Vector3(0, 1.38, 0), 0.014, 0.52, BLACK)
 		_box(Vector3(0, 1.62, 0), Vector3(0.68, 0.28, 0.03), Color(0.07, 0.09, 0.08), 0.0, 0.9)
-		_text("ORGANIC", Vector3(0, 1.62, 0.024), 0.10, 0.58, CREAM, 0.45)
+		_text("FRESH", Vector3(0, 1.62, 0.024), 0.10, 0.58, CREAM, 0.45)
 		_solid(Vector3(0, 0.55, 0), Vector3(2.38, 1.10, 1.40)))
-	stats["zupans_islands"] += 1
+	stats["hmart_islands"] += 1
 
 
 func _wine_rack(length: float, rh: float) -> void:
@@ -1660,51 +1671,49 @@ func _wine_rack(length: float, rh: float) -> void:
 	_solid(Vector3(0, rh * 0.5, -0.18), Vector3(length, rh, 0.36))
 
 
-func _fill_zupans(w: float, d: float, h: float) -> void:
+func _fill_hmart(w: float, d: float, h: float) -> void:
 	var hw := w * 0.5
 
-	# 1. 4 Gourmet Grocery Produce Islands in the left & center market floor!
+	# 1. 4 Asian Market Produce Islands in the left & center market floor!
 	_produce_island(Vector3(-3.8, 0.0, -4.4), 0)
 	_produce_island(Vector3(-3.8, 0.0, -8.2), 1)
 	_produce_island(Vector3(-3.8, 0.0, -12.0), 2)
 	_produce_island(Vector3(0.2, 0.0, -8.6), 3)
 
-	# 2. Illuminated Artisan Bakery & Deli Display Case across the rear wall!
+	# 2. Illuminated Asian Bakery, Banchan & Deli Display Case across the rear wall!
 	_at(Vector3(-0.6, 0.0, -d + 2.2), 0.0, func() -> void:
 		var blen := 8.4
 		_box(Vector3(0, 0.46, 0), Vector3(blen, 0.92, 0.82), DARK_OAK, 1.0, 0.45)
 		_box(Vector3(0, 0.95, 0), Vector3(blen + 0.08, 0.06, 0.88), CREAM, 6.0, 0.20)
 		_box(Vector3(0, 1.68, -0.06), Vector3(blen, 0.05, 0.68), BLACK, 0.0, 0.35)
 		_gbox(Vector3(0, 1.64, 0.16), Vector3(blen - 0.20, 0.025, 0.05), WARM, 1.35)
-		# 2 illuminated bakery tiers loaded with sourdough boules, baguettes, tarts & cakes!
+		# 2 illuminated bakery tiers loaded with milk-bread loaves, pastries, tarts & cakes!
 		for sh in range(2):
 			var sy := 1.02 + sh * 0.30
 			_box(Vector3(0, sy, 0.0), Vector3(blen - 0.16, 0.018, 0.60), Color(0.88, 0.88, 0.90), 0.0, 0.15)
 			for i in range(22):
 				var bx := -blen * 0.5 + 0.32 + i * ((blen - 0.64) / 21.0)
 				if sh == 0:
-					# Sourdough boules & frosted artisan layer cakes
 					if i % 3 == 0:
 						_cyl(Vector3(bx, sy + 0.08, 0.04), 0.12, 0.14, Color(0.96, 0.92, 0.86), 0.35)
 						_cyl(Vector3(bx, sy + 0.16, 0.04), 0.10, 0.02, Color(0.82, 0.16, 0.24), 0.3)
 					else:
 						_ball(Vector3(bx, sy + 0.07, 0.02), Vector3(0.22, 0.12, 0.18), Color(0.76, 0.48, 0.20), 0.65)
 				else:
-					# Croissants, brioche & berry tarts
 					_ball(Vector3(bx, sy + 0.05, 0.06), Vector3(0.14, 0.08, 0.16), Color(0.84, 0.56, 0.24), 0.55)
 		_glass(Vector3(0, 1.32, 0.34), Vector3(blen - 0.04, 0.68, 0.015))
 		for e: float in [-blen * 0.5, blen * 0.5]:
 			_glass(Vector3(e, 1.32, 0.0), Vector3(0.015, 0.68, 0.72))
 		_solid(Vector3(0, 0.75, 0), Vector3(blen, 1.50, 0.86)))
-	# Rear bakery bread wall & glowing header
+	# Rear bakery & deli wall + glowing header
 	_box(Vector3(-0.6, 1.65, -d + 0.35), Vector3(8.4, 2.20, 0.42), OAK, 1.0, 0.5)
-	_text("ZUPAN'S ARTISAN BAKERY & DELI", Vector3(-0.6, 3.15, -d + 0.22), 0.32, 7.6, Color(1.0, 0.84, 0.42), 0.95)
+	_text("H MART ASIAN BAKERY & DELI", Vector3(-0.6, 3.15, -d + 0.22), 0.32, 7.6, Color(1.0, 0.84, 0.42), 0.95)
 
-	# 3. Floor-to-Ceiling Oregon Wine Racks along the right wall! (5 racks = 11.5m Wine Cellar!)
+	# 3. Floor-to-Ceiling Sake, Soju & Oregon Wine Racks along the right wall!
 	for i in range(5):
 		var wz := -6.2 - i * 2.25
 		_at(Vector3(hw - 0.44, 0.0, wz), -PI * 0.5, func() -> void: _wine_rack(2.12, 2.38))
-	_text("OREGON WINE CELLAR", Vector3(hw - 0.22, 2.95, -10.7), 0.32, 6.4, Color(0.96, 0.76, 0.36), 0.95, -PI * 0.5)
+	_text("SAKE, SOJU & OREGON WINE", Vector3(hw - 0.22, 2.95, -10.7), 0.32, 6.8, Color(0.96, 0.76, 0.36), 0.95, -PI * 0.5)
 
 	# 4. Specialty Cheese & Refrigerated Gourmet Wall on the left wall
 	for i in range(5):

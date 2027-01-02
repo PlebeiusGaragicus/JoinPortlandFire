@@ -337,6 +337,8 @@ func _facade_inset(face: Vector2) -> float:
 
 
 func _bagdad_facade() -> Dictionary:
+	if ResourceLoader.exists("res://assets_v4/v16_hero_bagdad_theater.glb"):
+		return {}
 	var best: Dictionary = {}
 	var best_d := 40.0
 	for f: Dictionary in _facades:
@@ -731,6 +733,8 @@ func _build_blade_sign(xf: Transform3D, label: String, color_name: String) -> vo
 
 
 func _build_bagdad() -> void:
+	if ResourceLoader.exists("res://assets_v4/v16_hero_bagdad_theater.glb"):
+		return
 	var f := _bagdad_facade()
 	if f.is_empty():
 		push_warning("HawthorneBelmontNightlife: no facade found for the Bagdad marquee")

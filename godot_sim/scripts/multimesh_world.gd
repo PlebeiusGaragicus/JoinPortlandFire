@@ -28,6 +28,12 @@ const ST9_APRON_EXCLUSION := Rect2(-27.2, -18.8, 43.2, 34.0)      # x -27.2..+16
 const FRED_MEYER_EXCLUSION := Rect2(-165.0, -256.0, 115.0, 92.0)  # x -165.0..-50.0, z -256.0..-164.0
 ## Chavez Blvd curb-to-curb asphalt right outside Station 9 (x -46.1..-25.9, z -60..+55)
 const CHAVEZ_ASPHALT_RECT := Rect2(-46.1, -60.0, 20.2, 115.0)
+## Full curb-to-curb + pink bus/bike lane asphalt corridors on SE Hawthorne, SE Belmont & SE Division
+const ARTERIAL_ASPHALT_RECTS: Array[Rect2] = [
+	Rect2(-1200.0, -163.8, 2100.0, 16.6),   # SE Hawthorne Blvd (incl. pink bus/bike lanes -163.8..-147.2)
+	Rect2(-1200.0, -655.5, 2100.0, 15.0),   # SE Belmont St
+	Rect2(-1200.0, 644.5, 2100.0, 15.0),    # SE Division St
+]
 
 ## V16 Phase 0B: Deterministic Property-Line Fence Perimeter Filter constants (shared 1:1 with YardAndPropPhysicsStreamer)
 const FENCE_NEIGHBOR_RADIUS_M: float = 3.2
@@ -455,7 +461,7 @@ func _build_spatial_guards(data: Dictionary) -> void:
 					if typeof(lane) != TYPE_DICTIONARY:
 						continue
 					var hw := String((lane as Dictionary).get("hw", "tertiary"))
-					var half_w := 10.6 if hw == "primary" else (8.4 if hw == "secondary" else 6.8)
+					var half_w := 11.2 if hw == "primary" else (9.4 if hw == "secondary" else 7.0)
 					var pts: Array = (lane as Dictionary).get("pts", [])
 					for i in range(pts.size() - 1):
 						var a: Array = pts[i]
@@ -527,8 +533,12 @@ func _nearest_building_query(px: float, pz: float) -> Vector3:
 
 
 func _is_on_asphalt(px: float, pz: float, pad: float = 0.0) -> bool:
-	if CHAVEZ_ASPHALT_RECT.grow(pad).has_point(Vector2(px, pz)):
+	var pt := Vector2(px, pz)
+	if CHAVEZ_ASPHALT_RECT.grow(pad).has_point(pt):
 		return true
+	for r: Rect2 in ARTERIAL_ASPHALT_RECTS:
+		if r.grow(pad).has_point(pt):
+			return true
 	var cell := Vector2i(int(floor(px / BLDG_HASH_CELL_M)), int(floor(pz / BLDG_HASH_CELL_M)))
 	var segs: Variant = _road_grid.get(cell)
 	if segs == null:
@@ -1095,6 +1105,35 @@ func _prune_trees_near_buildings(rows: Array, desired_crown_r: float, stats: Dic
 		var tx := float(t[0])
 		var ty := float(t[1])
 		var tz := float(t[2])
+		# 0. Strict anti-road-tree guard: NEVER allow any tree trunk to stand on paved roads or pink transit/bike lanes!
+		if _is_on_asphalt(tx, tz, 0.35):
+			var moved_off_road := false
+			for dist: float in [2.2, 3.4, 4.6]:
+				for ang_idx in range(8):
+					var ang := float(ang_idx) * (TAU / 8.0)
+					var cx := tx + cos(ang) * dist
+					var cz := tz + sin(ang) * dist
+					if ST9_TREE_EXCLUSION.has_point(Vector2(cx, cz)):
+						continue
+					if _is_on_asphalt(cx, cz, 0.65):
+						continue
+					if _nearest_building_query(cx, cz).x >= 2.4:
+						tx = cx
+						tz = cz
+						t[0] = tx
+						t[1] = _sample_dem(tx, tz, ty)
+						t[2] = tz
+						stats["road_shifted"] = int(stats.get("road_shifted", 0)) + 1
+						moved_off_road = true
+						break
+				if moved_off_road:
+					break
+			if not moved_off_road:
+				rows[i] = rows[-1]
+				rows.pop_back()
+				stats["road_dropped"] = int(stats.get("road_dropped", 0)) + 1
+				i -= 1
+				continue
 		var q := _nearest_building_query(tx, tz)
 		var d_wall := q.x
 		var target_wall_d := maxf(MIN_TRUNK_WALL_CLEAR_M, desired_crown_r + BLDG_EAVE_PAD_M + CROWN_EAVE_MARGIN_M)

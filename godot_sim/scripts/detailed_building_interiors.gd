@@ -192,10 +192,29 @@ func setup(wd: WorldData, wx: WeatherLightingController, instances_dict: Diction
 	var plan := _load_plan()
 	var templates: Dictionary = plan.get("templates", {})
 
+	const V16_HERO_SKIP_BIDS := {
+		"1S1E01DA-8500-B1": "res://assets_v4/v16_hero_chase_bank.glb",
+		"1S1E01AD-22500-B1": "res://assets_v4/v16_hero_jiffy_lube.glb",
+		"1S1E01DA-8600-B1": "res://assets_v4/v16_hero_hawthorne_theatre.glb",
+		"1S1E01DA-12300-B1": "res://assets_v4/v16_hero_bagdad_theater.glb",
+		"1S1E01AD-23600-B2": "res://assets_v4/v16_hero_powells_block.glb",
+		"1S1E01AD-23600-B1": "res://assets_v4/v16_hero_powells_block.glb",
+		"1S1E01AD-23600-B3": "res://assets_v4/v16_hero_powells_block.glb",
+		"1S1E01AD-23600-B4": "res://assets_v4/v16_hero_powells_block.glb",
+		"1S1E01AD-23600-B5": "res://assets_v4/v16_hero_powells_block.glb",
+		"1S1E01DA-12200-B1": "res://assets_v4/v16_hero_nicks_rudys.glb",
+		"1S1E01AC-2800-B1": "res://assets_v4/v16_hero_game_exchange.glb",
+		"1S1E01DD-13000-B1": "res://assets_v4/v16_hero_toms_bar.glb",
+		"1S1E01AD-4500-B1": "res://assets_v4/v16_hero_belmont_library.glb",
+	}
+
 	for w in instances_dict.get("walkin_colliders", []):
 		if typeof(w) != TYPE_ARRAY or (w as Array).size() < 8:
 			continue
 		var rec := _record_for_walkin(w, plan.get("buildings", []))
+		var bid := String(rec.get("id", ""))
+		if V16_HERO_SKIP_BIDS.has(bid) and ResourceLoader.exists(String(V16_HERO_SKIP_BIDS[bid])):
+			continue
 		_add_interior(rec, templates)
 	for s in plan.get("shells", []):
 		if typeof(s) == TYPE_DICTIONARY:

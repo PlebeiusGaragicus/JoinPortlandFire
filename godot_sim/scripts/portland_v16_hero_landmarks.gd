@@ -1,0 +1,883 @@
+class_name PortlandV16HeroLandmarks
+extends Node3D
+## V16 PHASE 3 ARCHITECTURAL HERO LANDMARKS CONTROLLER (9 Hawthorne, Cesar Chavez & Division Heroes)
+##
+## Mounts all 9 V16 Phase 3 architectural hero GLBs 1:1 in Godot world meters (+X east, +Y up, +Z south)
+## at Vector3.ZERO, gracefully skipping any GLB not yet present on disk so old buildings remain intact
+## until their hero replacement lands.
+##
+## For each loaded hero landmark, this controller:
+##   1. Configures LOD visibility range (900 m / 40 m margin), linear vertex-color albedo on vertex-colored
+##      surfaces, double-sided transparent glass, wet-weather material registration, and emissive night glow.
+##   2. Reads the GLB's *_Markers empty hierarchy to build exact Jolt StaticBody3D colliders:
+##        - BOX_* / OBOX_*    -> Layer 2 wall colliders (BoxShape3D)
+##        - FLOOR_* / SILL_*  -> Layer 1 walkable floor / vestibule / bay colliders
+##        - RAMP_*            -> Layer 1 | 2 ramp colliders
+##        - BOLLARD_* / POLE_*-> Layer 16 cylinder prop colliders
+##        - PROP_* / CORRAL_* -> Layer 16 box prop colliders
+##      and frees the markers node cleanly afterward.
+##   3. Removes overlapping old generic shell/roof/AI-facade triangles (including late-streaming GLBs),
+##      hides overlapping procedural storefront plaques/signs/windows inside loaded hero footprints,
+##      and removes matching old CollisionStreamer building colliders so new markers own physics cleanly.
+##
+## Usage (after corridor detail & city shell nodes exist):
+##   var v16_heroes := PortlandV16HeroLandmarks.new()
+##   add_child(v16_heroes)
+##   v16_heroes.setup(world_data, weather_ctrl)
+
+const LAYER_FLOOR := 1
+const LAYER_WALL := 2
+const LAYER_PROP := 16
+
+const HERO_CULL_M := 900.0
+const HERO_CULL_MARGIN := 40.0
+const ENTRY_RAMP_M := 1.35
+const OBB_MATCH_RADIUS_M := 0.85
+
+const SHELL_GLBS: Array[String] = [
+	"buildings_inner_v4.glb",
+	"buildings_inner_roofs_v4.glb",
+	"buildings_outer_chunks_v4.glb",
+	"buildings_outer_roofs_v4.glb",
+	"ai_city_facades_v10.glb",
+	"ai_hero_facades_v9.glb",
+]
+
+const PANEL_NODE_NAMES: Array[String] = [
+	"HawthorneRealBusinesses",
+	"PortlandLandmarksV11",
+	"ChavezCorridorDetails",
+	"DivisionCorridorDetails",
+	"ChavezRealBusinessesAndInteriors",
+	"BelmontDivisionLife",
+	"BelmontDivisionInteriors",
+	"HawthorneBelmontNightlife",
+]
+
+## All 9 V16 Phase 3 hero landmark specifications (world-space XZ Rect2(x, z, width, depth)).
+const HERO_SPECS: Array[Dictionary] = [
+	{
+		"id": "chase_bank",
+		"name": "Chase Bank",
+		"node_name": "Hero_ChaseBank",
+		"address": "3902 SE Hawthorne Blvd",
+		"bldg_id": "1S1E01DA-8500-B1",
+		"glb": "res://assets_v4/v16_hero_chase_bank.glb",
+		"markers": "Chase_Markers",
+		"shell_cut": Rect2(-26.5, -148.8, 23.2, 23.8),
+		"old_obbs": [Vector2(-14.9, -137.0)],
+	},
+	{
+		"id": "jiffy_lube",
+		"name": "Jiffy Lube",
+		"node_name": "Hero_JiffyLube",
+		"address": "1440 SE Cesar E Chavez Blvd",
+		"bldg_id": "1S1E01AD-22500-B1",
+		"glb": "res://assets_v4/v16_hero_jiffy_lube.glb",
+		"markers": "JiffyLube_Markers",
+		"shell_cut": Rect2(-22.8, -192.2, 14.8, 24.5),
+		"old_obbs": [Vector2(-15.5, -179.9)],
+	},
+	{
+		"id": "hawthorne_theatre",
+		"name": "Hawthorne Theatre",
+		"node_name": "Hero_HawthorneTheatre",
+		"address": "3862 SE Hawthorne Blvd",
+		"bldg_id": "1S1E01DA-8600-B1",
+		"glb": "res://assets_v4/v16_hero_hawthorne_theatre.glb",
+		"markers": "HawthorneTheatre_Markers",
+		"shell_cut": Rect2(-79.8, -145.6, 32.2, 31.2),
+		"old_obbs": [Vector2(-63.7, -130.1)],
+	},
+	{
+		"id": "bagdad_theater",
+		"name": "McMenamins Bagdad Theater & Pub",
+		"node_name": "Hero_BagdadTheater",
+		"address": "3702 SE Hawthorne Blvd",
+		"bldg_id": "1S1E01DA-12300-B1",
+		"glb": "res://assets_v4/v16_hero_bagdad_theater.glb",
+		"markers": "Bagdad_Markers",
+		"shell_cut": Rect2(-261.0, -153.0, 32.5, 58.0),
+		"old_obbs": [Vector2(-244.8, -121.9)],
+	},
+	{
+		"id": "powells_block",
+		"name": "Powell's Books & 3709-3747 SE Hawthorne North Block",
+		"node_name": "Hero_PowellsBlock",
+		"address": "3709-3747 SE Hawthorne Blvd",
+		"bldg_id": "1S1E01AD-23600-B2",
+		"glb": "res://assets_v4/v16_hero_powells_block.glb",
+		"markers": "PowellsBlock_Markers",
+		"shell_cut": Rect2(-272.0, -211.5, 81.6, 44.6),
+		"old_obbs": [
+			Vector2(-256.1, -180.9),
+			Vector2(-235.9, -189.2),
+			Vector2(-224.3, -189.2),
+			Vector2(-212.1, -189.1),
+			Vector2(-198.8, -186.6),
+		],
+	},
+	{
+		"id": "nicks_rudys",
+		"name": "Nick's Famous Coney Island & Rudy's Barbershop",
+		"node_name": "Hero_NicksRudys",
+		"address": "3730-3746 SE Hawthorne Blvd",
+		"bldg_id": "1S1E01DA-12200-B1",
+		"glb": "res://assets_v4/v16_hero_nicks_rudys.glb",
+		"markers": "NicksRudys_Markers",
+		"shell_cut": Rect2(-231.5, -149.0, 54.8, 36.5),
+		"old_obbs": [Vector2(-204.4, -130.8)],
+	},
+	{
+		"id": "game_exchange",
+		"name": "Hawthorne Game Exchange",
+		"node_name": "Hero_GameExchange",
+		"address": "1428 SE 36th Ave / 3615-3623 SE Hawthorne Blvd",
+		"bldg_id": "1S1E01AC-2800-B1",
+		"glb": "res://assets_v4/v16_hero_game_exchange.glb",
+		"markers": "GameExchange_Markers",
+		"shell_cut": Rect2(-347.8, -197.8, 43.2, 32.0),
+		"old_obbs": [Vector2(-326.2, -181.8)],
+	},
+	{
+		"id": "toms_bar",
+		"name": "Tom's Restaurant & Bar",
+		"node_name": "Hero_TomsBar",
+		"address": "3871 SE Division St",
+		"bldg_id": "1S1E01DD-13000-B1",
+		"glb": "res://assets_v4/v16_hero_toms_bar.glb",
+		"markers": "TomsBar_Markers",
+		"shell_cut": Rect2(-56.4, 604.6, 22.2, 37.0),
+		"old_obbs": [Vector2(-45.3, 623.1)],
+	},
+	{
+		"id": "belmont_library",
+		"name": "Belmont Library",
+		"node_name": "Hero_BelmontLibrary",
+		"address": "1038 SE Cesar E Chavez Blvd",
+		"bldg_id": "1S1E01AD-4500-B1",
+		"glb": "res://assets_v4/v16_hero_belmont_library.glb",
+		"markers": "BelmontLibrary_Markers",
+		"shell_cut": Rect2(-37.8, -533.5, 23.0, 34.8),
+		"old_obbs": [Vector2(-26.3, -516.1)],
+	},
+]
+
+var heroes: Dictionary = {}            # landmark_id -> Node3D
+var stats: Dictionary = {}
+
+var _setup_done := false
+var _wd: WorldData
+var _wx: WeatherLightingController
+var _active_shell_cuts: Array[Rect2] = []
+var _active_old_obbs: Array[Vector2] = []
+var _hero_aabbs: Dictionary = {}       # landmark_id -> AABB
+var _sign_mats: Array[Dictionary] = [] # [{mat: StandardMaterial3D, base: float}]
+var _window_mats: Array[Dictionary] = []
+var _seen_mat_ids: Dictionary = {}     # instance_id -> true
+var _processed_nodes: Dictionary = {}  # instance_id -> true
+var _watched_parent: Node = null
+var _listening_tree := false
+var _night := -1.0
+var _tick := 0.0
+
+
+func setup(wd: WorldData, wx: WeatherLightingController) -> void:
+	if _setup_done or wd == null:
+		return
+	_setup_done = true
+	var t0 := Time.get_ticks_msec()
+	_wd = wd
+	_wx = wx
+	name = "PortlandV16HeroLandmarks"
+
+	stats = {
+		"total_specs": HERO_SPECS.size(),
+		"loaded_count": 0,
+		"skipped_count": 0,
+		"loaded_landmarks": [] as Array[String],
+		"skipped_landmarks": [] as Array[String],
+		"triangles": 0,
+		"surfaces": 0,
+		"wall_shapes": 0,
+		"floor_shapes": 0,
+		"prop_shapes": 0,
+		"sign_materials": 0,
+		"window_materials": 0,
+		"shell_triangles_removed": 0,
+		"panel_pieces_hidden": 0,
+		"panel_triangles_removed": 0,
+		"wall_pieces_hidden": 0,
+		"old_colliders_removed": 0,
+		"per_landmark": {},
+		"setup_ms": 0,
+	}
+
+	for spec: Dictionary in HERO_SPECS:
+		_mount_landmark(spec)
+
+	if not _active_shell_cuts.is_empty():
+		_clear_old_world()
+		_connect_late_listeners()
+
+	_apply_night(true)
+	stats["sign_materials"] = _sign_mats.size()
+	stats["window_materials"] = _window_mats.size()
+	stats["setup_ms"] = Time.get_ticks_msec() - t0
+
+	print("  PortlandV16HeroLandmarks: %d/%d heroes mounted (%d tris, %d wall/%d floor/%d prop colliders) | %d shell tris, %d panel pieces (%d tris), %d wall pieces, %d old colliders cleared, %d ms" % [
+		stats["loaded_count"],
+		stats["total_specs"],
+		stats["triangles"],
+		stats["wall_shapes"],
+		stats["floor_shapes"],
+		stats["prop_shapes"],
+		stats["shell_triangles_removed"],
+		stats["panel_pieces_hidden"],
+		stats["panel_triangles_removed"],
+		stats["wall_pieces_hidden"],
+		stats["old_colliders_removed"],
+		stats["setup_ms"],
+	])
+
+
+func get_landmark_stats() -> Dictionary:
+	return stats.duplicate(true)
+
+
+## Returns world-space bounds, cut rects, centers, and load state keyed by landmark id.
+func get_hero_bounds() -> Dictionary:
+	var out: Dictionary = {}
+	for spec: Dictionary in HERO_SPECS:
+		var id: String = spec["id"]
+		var cut: Rect2 = spec["shell_cut"]
+		var cx := cut.position.x + cut.size.x * 0.5
+		var cz := cut.position.y + cut.size.y * 0.5
+		var gy := _wd.sample_height(cx, cz) if _wd != null else 49.5
+		var loaded := heroes.has(id)
+		var box: AABB = _hero_aabbs[id] if _hero_aabbs.has(id) else AABB(
+			Vector3(cut.position.x, gy - 1.0, cut.position.y),
+			Vector3(cut.size.x, 12.0, cut.size.y)
+		)
+		var obbs_copy: Array[Vector2] = []
+		for o: Vector2 in spec["old_obbs"]:
+			obbs_copy.append(o)
+		out[id] = {
+			"id": id,
+			"name": spec["name"],
+			"address": spec["address"],
+			"bldg_id": spec["bldg_id"],
+			"glb": spec["glb"],
+			"loaded": loaded,
+			"shell_cut": cut,
+			"old_obbs": obbs_copy,
+			"center": Vector3(cx, gy, cz),
+			"aabb": box,
+		}
+	return out
+
+
+func _process(delta: float) -> void:
+	if _sign_mats.is_empty() and _window_mats.is_empty():
+		return
+	_tick += delta
+	if _tick >= 0.5:
+		_tick = 0.0
+		_apply_night(false)
+
+
+func _exit_tree() -> void:
+	_disconnect_late_listeners()
+	heroes.clear()
+	_active_shell_cuts.clear()
+	_active_old_obbs.clear()
+	_hero_aabbs.clear()
+	_sign_mats.clear()
+	_window_mats.clear()
+	_seen_mat_ids.clear()
+	_processed_nodes.clear()
+	_wd = null
+	_wx = null
+
+
+# =============================================================================
+# HERO MOUNTING, MATERIALS & COLLIDERS
+# =============================================================================
+
+func _mount_landmark(spec: Dictionary) -> void:
+	var id: String = spec["id"]
+	var glb_path: String = spec["glb"]
+	var per: Dictionary = {
+		"name": spec["name"],
+		"glb": glb_path,
+		"loaded": false,
+		"triangles": 0,
+		"surfaces": 0,
+		"wall_shapes": 0,
+		"floor_shapes": 0,
+		"prop_shapes": 0,
+		"markers_found": false,
+	}
+	if not ResourceLoader.exists(glb_path):
+		stats["skipped_count"] += 1
+		(stats["skipped_landmarks"] as Array[String]).append(id)
+		stats["per_landmark"][id] = per
+		return
+
+	var scene := load(glb_path) as PackedScene
+	if scene == null:
+		push_warning("PortlandV16HeroLandmarks: failed to load %s, keeping existing shell" % glb_path)
+		stats["skipped_count"] += 1
+		(stats["skipped_landmarks"] as Array[String]).append(id)
+		stats["per_landmark"][id] = per
+		return
+
+	var inst := scene.instantiate() as Node3D
+	if inst == null:
+		push_warning("PortlandV16HeroLandmarks: root of %s is not a Node3D" % glb_path)
+		stats["skipped_count"] += 1
+		(stats["skipped_landmarks"] as Array[String]).append(id)
+		stats["per_landmark"][id] = per
+		return
+
+	inst.name = spec["node_name"]
+	inst.position = Vector3.ZERO
+	add_child(inst)
+
+	heroes[id] = inst
+	per["loaded"] = true
+	stats["loaded_count"] += 1
+	(stats["loaded_landmarks"] as Array[String]).append(id)
+	_active_shell_cuts.append(spec["shell_cut"] as Rect2)
+	for obb_center: Vector2 in spec["old_obbs"]:
+		_active_old_obbs.append(obb_center)
+
+	_dress_hero(inst, id, per)
+	_read_markers(inst, spec, per)
+	stats["per_landmark"][id] = per
+
+
+func _dress_hero(hero_node: Node3D, id: String, per: Dictionary) -> void:
+	var meshes: Array[Node] = hero_node.find_children("*", "MeshInstance3D", true, false)
+	if hero_node is MeshInstance3D:
+		meshes.append(hero_node)
+
+	var has_aabb := false
+	var combined_aabb := AABB()
+
+	for n in meshes:
+		var mi := n as MeshInstance3D
+		if mi == null or mi.mesh == null:
+			continue
+		mi.layers = 1
+		mi.visibility_range_end = HERO_CULL_M
+		mi.visibility_range_end_margin = HERO_CULL_MARGIN
+
+		var mi_aabb := mi.global_transform * mi.mesh.get_aabb()
+		if not has_aabb:
+			combined_aabb = mi_aabb
+			has_aabb = true
+		else:
+			combined_aabb = combined_aabb.merge(mi_aabb)
+
+		for s in range(mi.mesh.get_surface_count()):
+			var arr := mi.mesh.surface_get_arrays(s)
+			var tri_count := 0
+			if arr.size() > Mesh.ARRAY_INDEX and arr[Mesh.ARRAY_INDEX] is PackedInt32Array and not (arr[Mesh.ARRAY_INDEX] as PackedInt32Array).is_empty():
+				tri_count = (arr[Mesh.ARRAY_INDEX] as PackedInt32Array).size() / 3
+			elif arr.size() > Mesh.ARRAY_VERTEX and arr[Mesh.ARRAY_VERTEX] is PackedVector3Array:
+				tri_count = (arr[Mesh.ARRAY_VERTEX] as PackedVector3Array).size() / 3
+			per["surfaces"] += 1
+			per["triangles"] += tri_count
+			stats["surfaces"] += 1
+			stats["triangles"] += tri_count
+
+			var has_vcol := (
+				arr.size() > Mesh.ARRAY_COLOR
+				and arr[Mesh.ARRAY_COLOR] is PackedColorArray
+				and not (arr[Mesh.ARRAY_COLOR] as PackedColorArray).is_empty()
+			)
+
+			var mat := mi.get_surface_override_material(s) as StandardMaterial3D
+			if mat == null:
+				mat = mi.mesh.surface_get_material(s) as StandardMaterial3D
+			if mat == null:
+				continue
+
+			if has_vcol:
+				mat.vertex_color_use_as_albedo = true
+				mat.vertex_color_is_srgb = false
+
+			var mat_name_l := mat.resource_name.to_lower()
+			if "glass" in mat_name_l:
+				mat.cull_mode = BaseMaterial3D.CULL_DISABLED
+
+			_register_night_material(mat, mat_name_l)
+
+	if has_aabb:
+		_hero_aabbs[id] = combined_aabb
+
+	if _wx != null:
+		_wx.register_wet_materials_in_tree(hero_node)
+
+
+func _register_night_material(mat: StandardMaterial3D, mat_name_l: String) -> void:
+	var mid := mat.get_instance_id()
+	if _seen_mat_ids.has(mid):
+		return
+
+	var is_sign_name := (
+		"emissive" in mat_name_l
+		or "sign" in mat_name_l
+		or "neon" in mat_name_l
+		or "marquee" in mat_name_l
+	)
+	var is_window_name := (
+		"window" in mat_name_l
+		or "storefront" in mat_name_l
+		or "interior" in mat_name_l
+	)
+	var has_emission := mat.emission_enabled or mat.emission_texture != null
+
+	if not has_emission and not is_sign_name:
+		return
+
+	if mat.emission_texture != null and not mat.emission_enabled:
+		mat.emission_enabled = true
+
+	var base_energy := clampf(mat.emission_energy_multiplier, 0.5, 3.0) if mat.emission_energy_multiplier > 0.05 else 1.0
+	_seen_mat_ids[mid] = true
+
+	if is_window_name and not is_sign_name:
+		_window_mats.append({"mat": mat, "base": base_energy})
+	else:
+		_sign_mats.append({"mat": mat, "base": base_energy})
+
+
+func _read_markers(hero_node: Node3D, spec: Dictionary, per: Dictionary) -> void:
+	var markers_name: String = spec["markers"]
+	var root := hero_node.find_child(markers_name, true, false) as Node3D
+	if root == null:
+		for candidate in hero_node.find_children("*_Markers", "Node3D", true, false):
+			root = candidate as Node3D
+			break
+	if root == null:
+		push_warning("PortlandV16HeroLandmarks: %s missing in %s, no hero colliders spawned" % [markers_name, spec["glb"]])
+		return
+
+	per["markers_found"] = true
+	var prefix: String = spec["node_name"]
+	var walls := _make_body(prefix + "_Walls", LAYER_WALL)
+	var floors := _make_body(prefix + "_Floors", LAYER_FLOOR)
+	var ramps := _make_body(prefix + "_Ramps", LAYER_FLOOR | LAYER_WALL)
+	var props := _make_body(prefix + "_Props", LAYER_PROP)
+
+	for child in root.get_children():
+		var m := child as Node3D
+		if m == null:
+			continue
+		var xf := m.global_transform
+		var size := xf.basis.get_scale().abs()
+		var pose := xf.orthonormalized()
+		var kind := String(m.name).get_slice("_", 0).to_upper()
+
+		match kind:
+			"BOX", "OBOX":
+				if _add_box_shape(walls, pose, size):
+					per["wall_shapes"] += 1
+					stats["wall_shapes"] += 1
+			"FLOOR":
+				if _add_box_shape(floors, pose, size):
+					per["floor_shapes"] += 1
+					stats["floor_shapes"] += 1
+			"RAMP":
+				if _add_box_shape(ramps, pose, size):
+					per["floor_shapes"] += 1
+					stats["floor_shapes"] += 1
+			"SILL":
+				if _add_entry_ramp(floors, pose, size.x):
+					per["floor_shapes"] += 1
+					stats["floor_shapes"] += 1
+			"BOLLARD":
+				var b_rad := 0.10 if (absf(size.x - 1.0) < 0.02 and absf(size.z - 1.0) < 0.02) else clampf(maxf(size.x, size.z) * 0.5, 0.06, 0.35)
+				var b_h := 1.05 if absf(size.y - 1.0) < 0.02 else clampf(size.y, 0.30, 2.20)
+				_add_cylinder_shape(props, pose.origin, b_rad, b_h)
+				per["prop_shapes"] += 1
+				stats["prop_shapes"] += 1
+			"POLE":
+				var p_rad := 0.18 if (absf(size.x - 1.0) < 0.02 and absf(size.z - 1.0) < 0.02) else clampf(maxf(size.x, size.z) * 0.5, 0.10, 0.65)
+				var p_h := clampf(size.y, 1.0, 18.0) if size.y > 0.25 else 4.5
+				_add_cylinder_shape(props, pose.origin, p_rad, p_h)
+				per["prop_shapes"] += 1
+				stats["prop_shapes"] += 1
+			"PROP", "CORRAL":
+				if _add_box_shape(props, pose, size):
+					per["prop_shapes"] += 1
+					stats["prop_shapes"] += 1
+
+	for body: StaticBody3D in [walls, floors, ramps, props]:
+		if body.get_child_count() > 0:
+			add_child(body)
+		else:
+			body.free()
+
+	root.queue_free()
+
+
+func _make_body(label: String, layer: int) -> StaticBody3D:
+	var b := StaticBody3D.new()
+	b.name = label
+	b.collision_layer = layer
+	b.collision_mask = 0
+	return b
+
+
+func _add_box_shape(body: StaticBody3D, pose: Transform3D, size: Vector3) -> bool:
+	if size.x < 0.005 or size.y < 0.005 or size.z < 0.005:
+		return false
+	var shape := BoxShape3D.new()
+	shape.size = size
+	var cs := CollisionShape3D.new()
+	cs.shape = shape
+	cs.transform = pose
+	body.add_child(cs)
+	return true
+
+
+func _add_cylinder_shape(body: StaticBody3D, foot: Vector3, radius: float, height: float) -> void:
+	var shape := CylinderShape3D.new()
+	shape.radius = radius
+	shape.height = height
+	var cs := CollisionShape3D.new()
+	cs.shape = shape
+	cs.position = foot + Vector3(0.0, height * 0.5, 0.0)
+	body.add_child(cs)
+
+
+func _add_entry_ramp(body: StaticBody3D, sill: Transform3D, width: float) -> bool:
+	if _wd == null or width < 0.05:
+		return false
+	var foot := sill * Vector3(0.0, 0.0, ENTRY_RAMP_M)
+	var rise := sill.origin.y - _wd.sample_height(foot.x, foot.z)
+	if rise < 0.02:
+		return false
+	var slope := atan2(rise, ENTRY_RAMP_M)
+	var tilt := Basis(Vector3.RIGHT, slope)
+	var mid := Vector3(0.0, -rise * 0.5, ENTRY_RAMP_M * 0.5) - tilt.y * 0.12
+	return _add_box_shape(body, sill * Transform3D(tilt, mid), Vector3(width, 0.24, Vector2(rise, ENTRY_RAMP_M).length() + 0.06))
+
+
+# =============================================================================
+# SHELL CLIPPING, PANEL HIDING & COLLIDER HANDOVER
+# =============================================================================
+
+func _clear_old_world() -> void:
+	if not is_inside_tree():
+		push_warning("PortlandV16HeroLandmarks: call add_child() before setup(), old shells were not clipped")
+		return
+	var stack: Array[Node] = [get_tree().root]
+	while not stack.is_empty():
+		var n: Node = stack.pop_back()
+		if n == self or not is_instance_valid(n):
+			continue
+		if _process_world_node(n):
+			continue
+		stack.append_array(n.get_children())
+
+
+func _process_world_node(n: Node) -> bool:
+	var nid := n.get_instance_id()
+	if _processed_nodes.has(nid):
+		return true
+
+	var file := n.scene_file_path.get_file()
+	if not file.is_empty() and SHELL_GLBS.has(file):
+		_processed_nodes[nid] = true
+		stats["shell_triangles_removed"] += _cut_tree(n, _active_shell_cuts)
+		return true
+
+	if n is CollisionStreamer:
+		_processed_nodes[nid] = true
+		_release_old_colliders(n as CollisionStreamer)
+		return true
+
+	if _is_panel_owner(n):
+		_processed_nodes[nid] = true
+		_clear_panels_in_tree(n)
+		return true
+
+	if n is NightCityLifeController or n is InteriorAndStreetLife or n is DetailedBuildingInteriors:
+		_processed_nodes[nid] = true
+		stats["wall_pieces_hidden"] += _hide_instances_in_rects(n, _active_shell_cuts, -INF)
+		if n is DetailedBuildingInteriors:
+			stats["panel_triangles_removed"] += _cut_tree(n, _active_shell_cuts)
+		return true
+
+	return false
+
+
+func _connect_late_listeners() -> void:
+	if not is_inside_tree():
+		return
+	var p := get_parent()
+	if p != null and not p.child_entered_tree.is_connected(_on_late_node_added):
+		p.child_entered_tree.connect(_on_late_node_added)
+		_watched_parent = p
+	var tree := get_tree()
+	if tree != null and not tree.node_added.is_connected(_on_late_node_added):
+		tree.node_added.connect(_on_late_node_added)
+		_listening_tree = true
+
+
+func _disconnect_late_listeners() -> void:
+	if is_instance_valid(_watched_parent) and _watched_parent.child_entered_tree.is_connected(_on_late_node_added):
+		_watched_parent.child_entered_tree.disconnect(_on_late_node_added)
+	_watched_parent = null
+	if _listening_tree:
+		var tree := get_tree()
+		if tree != null and tree.node_added.is_connected(_on_late_node_added):
+			tree.node_added.disconnect(_on_late_node_added)
+		_listening_tree = false
+
+
+func _on_late_node_added(n: Node) -> void:
+	if n == self or _active_shell_cuts.is_empty():
+		return
+	var file := n.scene_file_path.get_file()
+	if (not file.is_empty() and SHELL_GLBS.has(file)) or _is_panel_owner(n) or n is CollisionStreamer or n is NightCityLifeController or n is InteriorAndStreetLife or n is DetailedBuildingInteriors:
+		_finish_late_node.call_deferred(n)
+
+
+func _finish_late_node(n: Node) -> void:
+	if not is_inside_tree() or not is_instance_valid(n) or not n.is_inside_tree():
+		return
+	_process_world_node(n)
+
+
+static func _is_panel_owner(n: Node) -> bool:
+	if (
+		n is HawthorneRealBusinesses
+		or n is PortlandLandmarksV11
+		or n is ChavezRealBusinessesAndInteriors
+		or n is BelmontDivisionLife
+		or n is BelmontDivisionInteriors
+		or n is HawthorneBelmontNightlife
+	):
+		return true
+	return PANEL_NODE_NAMES.has(String(n.name))
+
+
+func _clear_panels_in_tree(root: Node) -> void:
+	stats["panel_pieces_hidden"] += _hide_instances_in_rects(root, _active_shell_cuts, -INF)
+	stats["panel_triangles_removed"] += _cut_tree(root, _active_shell_cuts)
+	for lbl_node in root.find_children("*", "Label3D", true, false):
+		var lbl := lbl_node as Label3D
+		if lbl != null and lbl.visible:
+			var gp := lbl.global_position
+			if _point_in_any_rect(Vector2(gp.x, gp.z), _active_shell_cuts):
+				lbl.visible = false
+				stats["panel_pieces_hidden"] += 1
+	for light_node in root.find_children("*", "Light3D", true, false):
+		var l := light_node as Light3D
+		if l != null and l.visible:
+			var gp := l.global_position
+			if _point_in_any_rect(Vector2(gp.x, gp.z), _active_shell_cuts):
+				l.visible = false
+				stats["panel_pieces_hidden"] += 1
+
+
+func _cut_tree(root: Node, rects: Array[Rect2]) -> int:
+	var removed := 0
+	var meshes: Array[Node] = root.find_children("*", "MeshInstance3D", true, false)
+	if root is MeshInstance3D:
+		meshes.append(root)
+	for m in meshes:
+		removed += _cut_mesh(m as MeshInstance3D, rects)
+	return removed
+
+
+static func _touches(box: Rect2, rects: Array[Rect2]) -> bool:
+	for r in rects:
+		if r.intersects(box, true):
+			return true
+	return false
+
+
+static func _point_in_any_rect(pt: Vector2, rects: Array[Rect2]) -> bool:
+	for r in rects:
+		if r.has_point(pt):
+			return true
+	return false
+
+
+## Removes triangles whose world-space XZ centroid falls inside any loaded hero's shell_cut Rect2.
+func _cut_mesh(mi: MeshInstance3D, rects: Array[Rect2]) -> int:
+	if mi == null or mi.mesh == null or not mi.visible or mi.mesh.get_surface_count() == 0:
+		return 0
+	var xf := mi.global_transform
+	var bounds := xf * mi.mesh.get_aabb()
+	if not _touches(Rect2(bounds.position.x, bounds.position.z, bounds.size.x, bounds.size.z), rects):
+		return 0
+
+	var out := ArrayMesh.new()
+	var overrides: Array[Material] = []
+	var touched := 0
+
+	var am := mi.mesh as ArrayMesh
+	for s in range(mi.mesh.get_surface_count()):
+		var prim_type: Mesh.PrimitiveType = am.surface_get_primitive_type(s) if am != null else Mesh.PRIMITIVE_TRIANGLES
+		var arr := mi.mesh.surface_get_arrays(s)
+		var mat := mi.mesh.surface_get_material(s)
+		var surf_name: String = am.surface_get_name(s) if am != null else ""
+		var ov_mat := mi.get_surface_override_material(s)
+
+		if prim_type != Mesh.PRIMITIVE_TRIANGLES or arr.size() <= Mesh.ARRAY_VERTEX or not (arr[Mesh.ARRAY_VERTEX] is PackedVector3Array):
+			out.add_surface_from_arrays(prim_type, arr)
+			var keep_idx := out.get_surface_count() - 1
+			out.surface_set_material(keep_idx, mat)
+			out.surface_set_name(keep_idx, surf_name)
+			overrides.append(ov_mat)
+			continue
+
+		var verts: PackedVector3Array = arr[Mesh.ARRAY_VERTEX]
+		if verts.is_empty():
+			continue
+		var world: PackedVector3Array = xf * verts
+		var idx := PackedInt32Array()
+		if arr.size() > Mesh.ARRAY_INDEX and arr[Mesh.ARRAY_INDEX] is PackedInt32Array:
+			idx = arr[Mesh.ARRAY_INDEX]
+		if idx.is_empty():
+			idx.resize(world.size())
+			for i in range(world.size()):
+				idx[i] = i
+
+		var keep := PackedInt32Array()
+		var hits := 0
+		for t in range(0, idx.size() - 2, 3):
+			var mid := (world[idx[t]] + world[idx[t + 1]] + world[idx[t + 2]]) / 3.0
+			if _point_in_any_rect(Vector2(mid.x, mid.z), rects):
+				hits += 1
+			else:
+				keep.append(idx[t])
+				keep.append(idx[t + 1])
+				keep.append(idx[t + 2])
+
+		touched += hits
+		if keep.is_empty():
+			continue
+		arr[Mesh.ARRAY_INDEX] = keep
+		out.add_surface_from_arrays(prim_type, arr)
+		var at := out.get_surface_count() - 1
+		out.surface_set_material(at, mat)
+		out.surface_set_name(at, surf_name)
+		overrides.append(ov_mat)
+
+	if touched == 0:
+		return 0
+	if out.get_surface_count() == 0:
+		mi.visible = false
+		return touched
+	mi.mesh = out
+	for s in range(overrides.size()):
+		mi.set_surface_override_material(s, overrides[s])
+	return touched
+
+
+func _hide_instances_in_rects(root: Node, rects: Array[Rect2], min_y: float) -> int:
+	var hidden := 0
+	var mmis: Array[Node] = root.find_children("*", "MultiMeshInstance3D", true, false)
+	if root is MultiMeshInstance3D:
+		mmis.append(root)
+	for n in mmis:
+		hidden += _hide_in(n as MultiMeshInstance3D, rects, min_y)
+	return hidden
+
+
+## Shrinks MultiMesh instances standing inside any loaded hero's shell_cut Rect2 to zero scale.
+func _hide_in(mmi: MultiMeshInstance3D, rects: Array[Rect2], min_y: float) -> int:
+	if mmi == null or mmi.multimesh == null or mmi.multimesh.transform_format != MultiMesh.TRANSFORM_3D or mmi.multimesh.instance_count == 0:
+		return 0
+	var xf := mmi.global_transform
+	var hidden := 0
+	for i in range(mmi.multimesh.instance_count):
+		var t := mmi.multimesh.get_instance_transform(i)
+		if t.basis.x.length_squared() <= 0.000001:
+			continue
+		var p := xf * t.origin
+		if p.y >= min_y and _point_in_any_rect(Vector2(p.x, p.z), rects):
+			mmi.multimesh.set_instance_transform(i, Transform3D(Basis.from_scale(Vector3.ONE * 0.00001), t.origin))
+			hidden += 1
+	return hidden
+
+
+## Removes old CollisionStreamer building OBB / walk-in entries matching loaded hero landmarks so
+## our exact *_Markers colliders replace them without overlapping invisible boxes.
+func _release_old_colliders(streamer: CollisionStreamer) -> void:
+	if streamer == null or _active_old_obbs.is_empty():
+		return
+
+	if streamer.has_method("add_exclusion_rect"):
+		for cut: Rect2 in _active_shell_cuts:
+			streamer.call("add_exclusion_rect", cut)
+
+	var dirty_cells: Dictionary = {}
+	for dict_prop: String in ["_cell_obbs", "_cell_walkins"]:
+		var cell_map: Variant = streamer.get(dict_prop)
+		if not (cell_map is Dictionary):
+			continue
+		var cells := cell_map as Dictionary
+		for cell: Vector2i in cells:
+			var records: Array = cells[cell]
+			var kept: Array = []
+			for rec in records:
+				if typeof(rec) != TYPE_ARRAY or (rec as Array).size() < 2:
+					kept.append(rec)
+					continue
+				var center := Vector2(float(rec[0]), float(rec[1]))
+				var matched := _point_in_any_rect(center, _active_shell_cuts)
+				if not matched:
+					for old_c: Vector2 in _active_old_obbs:
+						if center.distance_to(old_c) < 1.5:
+							matched = true
+							break
+				if not matched:
+					kept.append(rec)
+			var gone := records.size() - kept.size()
+			if gone > 0:
+				stats["old_colliders_removed"] += gone
+				cells[cell] = kept
+				dirty_cells[cell] = true
+
+	if dirty_cells.is_empty():
+		return
+	var loaded_var: Variant = streamer.get("_loaded_cells")
+	if loaded_var is Dictionary:
+		var loaded := loaded_var as Dictionary
+		for cell: Vector2i in dirty_cells:
+			if loaded.has(cell):
+				var node: Node = loaded[cell]
+				loaded.erase(cell)
+				if is_instance_valid(node):
+					node.queue_free()
+		streamer.set("_last_cell", Vector2i(999999, 999999))
+
+
+# =============================================================================
+# NIGHT LIGHTING RESPONSE
+# =============================================================================
+
+func _apply_night(force: bool) -> void:
+	var night := clampf(_wx.night_factor, 0.0, 1.0) if _wx != null else 0.0
+	if not force and absf(night - _night) < 0.01:
+		return
+	_night = night
+	var sign_scale := lerpf(0.30, 2.60, night)
+	var win_scale := lerpf(0.22, 1.50, night)
+	for entry: Dictionary in _sign_mats:
+		var mat: StandardMaterial3D = entry["mat"]
+		if is_instance_valid(mat):
+			mat.emission_energy_multiplier = float(entry["base"]) * sign_scale
+	for entry: Dictionary in _window_mats:
+		var mat: StandardMaterial3D = entry["mat"]
+		if is_instance_valid(mat):
+			mat.emission_energy_multiplier = float(entry["base"]) * win_scale

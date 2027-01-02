@@ -54,11 +54,20 @@ from geo_utils import (
     LocalProjection,
     DEMSampler,
     clean_ring_xy,
+    signed_area_2d,
     ear_clip_triangulate,
     point_in_poly_xy,
     points_in_poly_np,
     make_material,
     build_vectorized_mesh_rot,
+)
+# The packer decides which walls get an AI panel and how tall they are; the shell follows the same rules.
+from v10_facade_atlas_packer import (
+    DEFAULT_QC_MIN,
+    building_heights,
+    collect_verified_facades,
+    load_hero_exclusions,
+    panel_edge_indices,
 )
 
 
@@ -543,6 +552,42 @@ def _add_solid_wall_panel(bm, ax, ay, bx, by, zb, zt, inx, iny, thick, ext_mi, i
         except ValueError: pass
 
 
+def _add_window_surround(bm, ga, gb, ws0, ws1, inx, iny, vertical_bar, mi=6):
+    """
+    Trim of one window opening from ga to gb (outer wall plane, left to right): side casings, sloped sill, drip cap and
+    the bars in front of the glass, which sits 0.12 m behind the wall face. 34 triangles, 36 with a vertical bar.
+    """
+    w = math.hypot(gb[0] - ga[0], gb[1] - ga[1])
+    tx, ty = (gb[0] - ga[0]) / w, (gb[1] - ga[1]) / w
+
+    def quad(*pts):    # pts = (along the wall, out of the wall, height), counter-clockwise seen from the visible side
+        f = bm.faces.new([bm.verts.new((ga[0] + tx * t - inx * d, ga[1] + ty * t - iny * d, z)) for t, d, z in pts])
+        f.material_index = mi
+
+    def extrude(t0, t1, prof):    # prof: bottom inner, bottom outer, top outer, top inner
+        for (d0, z0), (d1, z1) in zip(prof, prof[1:]):
+            quad((t0, d0, z0), (t1, d0, z0), (t1, d1, z1), (t0, d1, z1))
+        quad(*((t0, d, z) for d, z in prof))
+        quad(*((t1, d, z) for d, z in reversed(prof)))
+
+    cw, proud = 0.09, 0.03
+    for t0, t1 in ((-cw, 0.0), (w, w + cw)):
+        quad((t0, proud, ws0), (t1, proud, ws0), (t1, proud, ws1), (t0, proud, ws1))
+        quad((t0, 0.0, ws0), (t0, proud, ws0), (t0, proud, ws1), (t0, 0.0, ws1))
+        quad((t1, proud, ws0), (t1, 0.0, ws0), (t1, 0.0, ws1), (t1, proud, ws1))
+    # The sill slopes from the glass down to a nose 0.075 m proud of the wall
+    extrude(-cw - 0.02, w + cw + 0.02, ((0.0, ws0 - 0.065), (0.075, ws0 - 0.065), (0.075, ws0 - 0.008), (-0.12, ws0 + 0.024)))
+    extrude(-cw - 0.02, w + cw + 0.02, ((0.0, ws1), (0.045, ws1), (0.070, ws1 + 0.090), (0.0, ws1 + 0.120)))
+
+    zm = 0.5 * (ws0 + ws1)
+    bars = [(0.0, w, zm - 0.022, zm + 0.022)]
+    if vertical_bar:
+        bars.append((0.5 * w - 0.022, 0.5 * w + 0.022, ws0, ws1))
+    for k, (t0, t1, z0, z1) in enumerate(bars):    # single quads: the trim material exports double-sided
+        d = -0.104 - 0.003 * k
+        quad((t0, d, z0), (t1, d, z0), (t1, d, z1), (t0, d, z1))
+
+
 def build_pbr_chunked_buildings(dem: DEMSampler, proj: LocalProjection, fma9_poly: list, study_xy_bounds: tuple):
     print("\n=== 3. Building SOLID-WALL Walk-In Core + REALISTIC ROOFS (Gabled/Hipped/Parapet+HVAC) + OBB Colliders ===", flush=True)
     t0 = time.time()
@@ -599,55 +644,21 @@ def build_pbr_chunked_buildings(dem: DEMSampler, proj: LocalProjection, fma9_pol
     if bldg_overrides:
         print(f"  Loaded {len(bldg_overrides)} per-building 1:1 street-level override JSON(s)!", flush=True)
 
-    # Dynamically discover ALL buildings covered by AI photographic facade panels (curated heroes +
-    # atlas_manifest.json + godot_sim/textures/ai_facades/*_albedo.png + overnight AI overrides)
-    # so zero procedural white window sills/headers or porch boxes poke through ai_city_facades_v10.glb!
-    ai_facade_dirs = {
-        "1S1E01DA-9300-B2": "E",
-        "1S1E01DA-9400-B1": "E",
-        "1S1E01DA-9500-B2": "E",
-        "1S1E01DA-9700-B1": "E",
-        "1S1E01DA-9200-B1": "E",
-        "1S1E01DA-7500-B1": "W",
-        "1S1E01DA-7400-B1": "W",
-        "1S1E01AD-22600-B1": "SE",
-        "1S1E01AD-22600-B2": "SE",
-        "1S1E01AC-12300-B1": "S",
-        "1S1E01AC-2800-B1": "S",
-    }
-    queue_fdir = {}
-    q_path = DATA_DIR / "overnight_facade_queue.json"
-    if q_path.exists():
-        try:
-            for it in json.loads(q_path.read_text()).get("items", []):
-                qid = str(it.get("id") or "")
-                qf = str(it.get("fdir") or "").upper()
-                if qid and qf:
-                    queue_fdir[qid] = qf
-        except Exception:
-            pass
-    atlas_manifest_path = SIM_DIR / "textures" / "ai_atlases" / "atlas_manifest.json"
-    if atlas_manifest_path.exists():
-        try:
-            for mb in json.loads(atlas_manifest_path.read_text()).get("buildings", []):
-                mbid = str(mb.get("id") or "")
-                mf = str(mb.get("fdir") or "").upper()
-                if mbid and mbid not in ai_facade_dirs:
-                    ai_facade_dirs[mbid] = mf or queue_fdir.get(mbid, "ALL")
-        except Exception:
-            pass
-    ai_tex_dir = SIM_DIR / "textures" / "ai_facades"
-    if ai_tex_dir.exists():
-        for ap in ai_tex_dir.glob("*_albedo.png"):
-            stem = ap.name[:-len("_albedo.png")]
-            if stem and not stem.startswith("haw_") and stem not in ai_facade_dirs:
-                ai_facade_dirs[stem] = queue_fdir.get(stem, "ALL")
-    for obid, od in bldg_overrides.items():
-        src_l = str(od.get("source") or "").lower()
-        if any(tok in src_l for tok in ("overnight", "qwen", "ai_facade", "facade")):
-            if obid not in ai_facade_dirs:
-                ai_facade_dirs[obid] = str(od.get("fdir") or queue_fdir.get(obid, "ALL")).upper()
-    print(f"  Discovered {len(ai_facade_dirs)} AI-facade-covered buildings (flush outer walls, zero trim bleed)!", flush=True)
+    # Walls behind an AI panel (0.065 m proud) get no sills, casings or porches: those would poke through it.
+    # Footprints of the 3D heroes stay bare on every side, because their own models replace this shell.
+    ai_facades, _ = collect_verified_facades(DEFAULT_QC_MIN)
+    hero_ids = load_hero_exclusions()
+    ai_facade_dirs = {bid: rec[1] for bid, rec in ai_facades.items()}
+    for bid in hero_ids:
+        ai_facade_dirs.setdefault(bid, "ALL")
+    print(f"  {len(set(ai_facades) - set(hero_ids))} AI-facade buildings get flush street walls, {len(hero_ids)} 3D-hero footprints stay bare!", flush=True)
+
+    # Storey levels the furnished interiors, stairs and colliders are already placed on (walk-in core only)
+    plan_floors = {}
+    plan_path = DATA_DIR / "interior_floorplans.json"
+    if plan_path.exists():
+        for b in json.loads(plan_path.read_text()).get("buildings", []):
+            plan_floors[(str(b["id"]), b["gx"], b["gz"])] = [fy - b["floor_y"][0] for fy in b["floor_y"]]
 
     def _ai_face_matches(nx: float, ny: float, mode: str, thresh: float = 0.45) -> bool:
         if not mode:
@@ -766,6 +777,19 @@ def build_pbr_chunked_buildings(dem: DEMSampler, proj: LocalProjection, fma9_pol
             try: bm_r.faces.new((vs[fids[0]], vs[fids[1]], vs[fids[2]], vs[fids[3]])).material_index = mi
             except ValueError: pass
 
+    def _add_gutter(bm_r, ax, ay, bx, by, z_top):
+        """Aluminum rain gutter, open at the top, hung on the fascia from a to b (outward = right of a->b)."""
+        el = math.hypot(bx - ax, by - ay)
+        if el < 1.2: return
+        nx, ny = (by - ay) / el, -(bx - ax) / el
+        prof = ((0.0, z_top - 0.115), (0.075, z_top - 0.115), (0.115, z_top))
+        a = [bm_r.verts.new((ax + nx * d, ay + ny * d, z)) for d, z in prof]
+        b = [bm_r.verts.new((bx + nx * d, by + ny * d, z)) for d, z in prof]
+        for k in range(2):
+            bm_r.faces.new((a[k], b[k], b[k + 1], a[k + 1])).material_index = 7
+        bm_r.faces.new(a).material_index = 7
+        bm_r.faces.new(b[::-1]).material_index = 7
+
     def add_realistic_roof(bm_r, ring_xy, obx, oby, lu, lv, ux, uy, vx, vy, poly_area, z_eave, z_peak, is_pitched, roof_mi, is_detailed):
         n = len(ring_xy)
         if is_pitched:
@@ -799,6 +823,10 @@ def build_pbr_chunked_buildings(dem: DEMSampler, proj: LocalProjection, fma9_pol
                         except ValueError: pass
                     try: bm_r.faces.new((e_bot[3], e_bot[2], e_bot[1], e_bot[0])).material_index = 5
                     except ValueError: pass
+                    # Rain gutters along the eaves; gable ends (rake edges) have none
+                    for k in ((0, 2) if hip_inset < 0.1 else range(4)):
+                        pa, pb = e_top[k].co, e_top[(k + 1) % 4].co
+                        _add_gutter(bm_r, pa[0], pa[1], pb[0], pb[1], z_drop - 0.015)
                 # Realistic Portland Brick Chimney on ~55% of detailed Craftsman roofs!
                 if is_detailed and (int(abs(obx * 13 + oby * 5)) % 10 < 6) and lu > 6.5:
                     ch_u = (0.22 if (int(abs(obx)) % 2 == 0) else -0.22) * lu
@@ -822,6 +850,8 @@ def build_pbr_chunked_buildings(dem: DEMSampler, proj: LocalProjection, fma9_pol
                         ni = (i + 1) % n
                         try: bm_r.faces.new((bot_v[i], bot_v[ni], top_v[ni], top_v[i])).material_index = 5
                         except ValueError: pass
+                        pa, pb = top_v[i].co, top_v[ni].co
+                        _add_gutter(bm_r, pa[0], pa[1], pb[0], pb[1], z_drop - 0.015)
                     for i0, i1, i2 in ear_clip_triangulate(ring_xy):
                         try: bm_r.faces.new((bot_v[i2], bot_v[i1], bot_v[i0])).material_index = 5
                         except ValueError: pass
@@ -860,7 +890,7 @@ def build_pbr_chunked_buildings(dem: DEMSampler, proj: LocalProjection, fma9_pol
                             _add_box_r(bm_r, hx_w, hy_w, z_eave + 0.04 + hh * 0.5, uw, vw, hh, ux, uy, vx, vy, 7)
                             _add_box_r(bm_r, hx_w, hy_w, z_eave + 0.04 + hh + 0.04, uw * 0.92, vw * 0.92, 0.08, ux, uy, vx, vy, 5)
 
-    inner_cnt, outer_cnt = 0, 0
+    inner_cnt, outer_cnt, raised_cnt = 0, 0, 0
     for feat in feats:
         if feat.get("id") in excluded: continue
         g = feat.get("geometry")
@@ -873,23 +903,20 @@ def build_pbr_chunked_buildings(dem: DEMSampler, proj: LocalProjection, fma9_pol
         if any(not (xmin + 10 <= vx <= xmax - 10 and ymin + 10 <= vy <= ymax - 10) for vx, vy in ring_xy): continue
 
         p = feat.get("properties", {})
-        avg_h_ft, max_h_ft, stories = p.get("AVG_HEIGHT"), p.get("MAX_HEIGHT"), p.get("NUM_STORY")
-        avg_h = float(avg_h_ft) * FT_TO_M if (avg_h_ft and avg_h_ft > 3.0) else (float(stories) * 3.2 if (stories and stories > 0) else 5.0)
-        max_h = min(float(max_h_ft) * FT_TO_M if (max_h_ft and max_h_ft > 3.0) else avg_h, avg_h + 6.5)
-        roof_type = (p.get("ROOF_TYPE") or "").lower()
+        bldg_id_str = str(p.get("BLDG_ID") or feat.get("id"))
+        ovr = bldg_overrides.get(bldg_id_str, {})
+        stories = p.get("NUM_STORY")
         use = (p.get("BLDG_USE") or "").lower()
-        is_sf = ("single family" in use) or ("residential" in use and "multi" not in use)
-        is_pitched = ("pitch" in roof_type or "shingle" in roof_type or (is_sf and max_h <= 11.5)) and max_h >= 3.2
-        z_eave_h = max(2.8, avg_h * 0.88) if is_pitched else max(3.0, avg_h)
-        z_peak_h = max(z_eave_h + 1.35, min(max_h + 0.5, z_eave_h + 3.6)) if is_pitched else z_eave_h
+        heights = building_heights(p, abs(signed_area_2d(ring_xy)), ovr)
+        is_sf, is_pitched = heights["is_sf"], heights["is_pitched"]
+        z_eave_h, z_peak_h = heights["eave"], heights["peak"]
+        raised_cnt += z_eave_h > heights["lidar_eave"] + 0.01
         corner_zs = [dem.sample(x, y) for x, y in ring_xy]
         z_ground = sum(corner_zs) / len(corner_zs)
         z_base = min(corner_zs) - 2.2
         z_eave, z_peak = z_ground + z_eave_h, z_ground + z_peak_h
 
         h_hash = int(abs(cx * 3.7 + cy * 7.3))
-        bldg_id_str = str(p.get("BLDG_ID") or feat.get("id"))
-        ovr = bldg_overrides.get(bldg_id_str, {})
         if is_sf:
             # 7 authentic SE Portland Craftsman house paint colors (or exact 1:1 Street View override!)
             sf_palette = (0, 1, 7, 8, 12, 13, 14)
@@ -940,12 +967,20 @@ def build_pbr_chunked_buildings(dem: DEMSampler, proj: LocalProjection, fma9_pol
             bmg = in_g[icy][icx]
             bmr = in_r[icy][icx]
 
-            # Match v10_facade_atlas_packer.py exact z_eave height: never let st_n * sh overflow z_eave!
+            # Storey bottoms above grade always end at z_eave, where the AI panels end too
             wall_h = max(2.6, z_eave - z_ground)
             max_fit_stories = max(1, int(wall_h / 2.35))
             raw_stories = int(ovr.get("num_stories") or (stories if (stories and stories > 0) else round(wall_h / 3.1)))
             st_n = max(1, min(5, raw_stories, max_fit_stories))
-            sh = wall_h / float(st_n)
+            floor_zs = plan_floors.get((bldg_id_str, round(obx, 1), round(-oby, 1))) if dist_st9 < 220.0 else None
+            if floor_zs:
+                st_n = len(floor_zs)
+            elif heights["is_commercial"] and st_n > 1:
+                unit = wall_h / (4.1 + 3.3 * (st_n - 1))
+                floor_zs = [0.0] + [unit * (4.1 + 3.3 * k) for k in range(st_n - 1)]
+            else:
+                floor_zs = [wall_h * k / st_n for k in range(st_n)]
+            storey_tops = floor_zs[1:] + [wall_h]
             w_thick = 0.24
 
             # Concrete Foundation Plinth (below ground up to +0.52m above grade — authentic Portland house stem wall!)
@@ -991,7 +1026,7 @@ def build_pbr_chunked_buildings(dem: DEMSampler, proj: LocalProjection, fma9_pol
             inset = [(obx + (x - obx) * 0.92, oby + (y - oby) * 0.92) for x, y in ring_xy]
             tris = ear_clip_triangulate(inset)
             for fl in range(st_n):
-                zf = z_ground + fl * sh + 0.08
+                zf = z_ground + floor_zs[fl] + 0.08
                 fvs = [bmw.verts.new((x, y, zf)) for x, y in inset]
                 for i0, i1, i2 in tris:
                     try: bmw.faces.new((fvs[i0], fvs[i1], fvs[i2])).material_index = 5
@@ -1004,6 +1039,12 @@ def build_pbr_chunked_buildings(dem: DEMSampler, proj: LocalProjection, fma9_pol
 
             # REAL 0.24m SOLID DOUBLE-SIDED WALLS WITH RECESSED WINDOW JAMBS & OPEN FRONT DOORWAY!
             has_ai_facade = bool(ai_fdir)
+            if bldg_id_str in hero_ids:
+                flush_edges = set(range(n))
+            elif bldg_id_str in ai_facades:
+                flush_edges = panel_edge_indices(ring_xy, ai_fdir, ai_facades[bldg_id_str][2])
+            else:
+                flush_edges = set()
             for i in range(n):
                 ni = (i + 1) % n
                 x0, y0 = ring_xy[i]; x1, y1 = ring_xy[ni]
@@ -1012,15 +1053,14 @@ def build_pbr_chunked_buildings(dem: DEMSampler, proj: LocalProjection, fma9_pol
                 if elen < 0.2: continue
                 # CCW polygon -> inward normal is (-dy/elen, +dx/elen), outward is (+dy/elen, -dx/elen)!
                 inx, iny = -dy / elen, dx / elen
-                out_nx, out_ny = dy / elen, -dx / elen
-                is_ai_wall = has_ai_facade and _ai_face_matches(out_nx, out_ny, ai_fdir, thresh=0.45)
+                is_ai_wall = i in flush_edges
 
                 # On ANY AI-facade-covered wall, keep the outer wall 100% flush (zero protruding procedural
-                # sills/headers/glass/porch boxes fighting ai_city_facades_v10.glb at +0.055m!).
+                # sills/casings/glass/porch boxes fighting ai_city_facades_v10.glb at +0.065m!).
                 # Preserve the flush open walkable doorway cutout on walk-in buildings if best_edge lies here.
                 if is_ai_wall:
                     if i == best_edge and elen >= 3.0 and dist_st9 < 220.0:
-                        door_top = min(z_eave - 0.30, z_ground + min(sh * 0.78, 2.30))
+                        door_top = min(z_eave - 0.30, z_ground + max(2.20, min(storey_tops[0] * 0.78, 2.30)))
                         corner_pad_t = min(0.20, 0.42 / max(elen, 0.1))
                         n_w_d = max(1, min(4, int(elen / 4.2)))
                         tc_d = 0.5 / n_w_d
@@ -1042,15 +1082,20 @@ def build_pbr_chunked_buildings(dem: DEMSampler, proj: LocalProjection, fma9_pol
                     # Guarantee >= 0.42m solid corner pier so window sills/headers NEVER clip or extend past wall corners!
                     corner_pad_t = min(0.20, 0.42 / max(elen, 0.1))
                     for fl in range(st_n):
-                        zb = z_ground + fl * sh
-                        zt = z_eave if (fl == st_n - 1) else (z_ground + (fl + 1) * sh)
+                        zb = z_ground + floor_zs[fl]
+                        zt = z_eave if (fl == st_n - 1) else (z_ground + storey_tops[fl])
                         fl_h = max(0.5, zt - zb)
                         ws0 = zb + min(fl_h * 0.28, 1.05)
-                        ws1 = min(zt - 0.35, zb + min(fl_h * 0.78, 2.45))
+                        door_wall = (fl == 0 and i == best_edge)
+                        # Tall storeys get taller windows; the walk-in door stays between 2.20 m and 2.45 m
+                        if door_wall:
+                            head = max(2.20, min(fl_h * 0.78, 2.45))
+                        else:
+                            head = min(fl_h * 0.78, 2.45 + 0.5 * min(1.0, max(0.0, fl_h - 3.3)))
+                        ws1 = min(zt - 0.35, zb + head)
                         if ws1 <= ws0 + 0.45:
                             _add_solid_wall_panel(bmw, x0, y0, x1, y1, zb, zt, inx, iny, w_thick, ext_mi, 4, 6)
                             continue
-                        door_wall = (fl == 0 and i == best_edge)
                         # Top lintel band above windows/door
                         _add_solid_wall_panel(bmw, x0, y0, x1, y1, ws1, zt, inx, iny, w_thick, ext_mi, 4, 6, cap_bot=True)
                         ct = 0.0
@@ -1064,17 +1109,12 @@ def build_pbr_chunked_buildings(dem: DEMSampler, proj: LocalProjection, fma9_pol
                                 continue
                             if ta > ct + 0.008:
                                 pa = (x0 + dx * ct, y0 + dy * ct); pb = (x0 + dx * ta, y0 + dy * ta)
-                                _add_solid_wall_panel(bmw, pa[0], pa[1], pb[0], pb[1], zb, ws1, inx, iny, w_thick, ext_mi, 4, 6, cap_right=True)
+                                _add_solid_wall_panel(bmw, pa[0], pa[1], pb[0], pb[1], zb, ws1, inx, iny, w_thick, ext_mi, 4, 6, cap_left=(ct > 0.0), cap_right=True)
                             ga = (x0 + dx * ta, y0 + dy * ta); gb = (x0 + dx * tb, y0 + dy * tb)
                             if not (door_wall and wi == 0):
-                                # Solid spandrel below window + refined architectural sill/header (0.028m proud, 0.055m deep) + recessed meeting rail + glass!
+                                # Solid spandrel below the window, then trim, sill and bars around the recessed glass
                                 _add_solid_wall_panel(bmw, ga[0], ga[1], gb[0], gb[1], zb, ws0, inx, iny, w_thick, ext_mi, 4, 6, cap_top=True)
-                                wx_o, wy_o = -inx * 0.028, -iny * 0.028
-                                _add_solid_wall_panel(bmw, ga[0]+wx_o, ga[1]+wy_o, gb[0]+wx_o, gb[1]+wy_o, ws0-0.045, ws0+0.015, inx, iny, 0.055, 6, 6, 6, True, True, True, True)
-                                _add_solid_wall_panel(bmw, ga[0]+wx_o, ga[1]+wy_o, gb[0]+wx_o, gb[1]+wy_o, ws1-0.012, ws1+0.048, inx, iny, 0.055, 6, 6, 6, True, True, True, True)
-                                w_mid = 0.5 * (ws0 + ws1)
-                                rail_in = w_thick * 0.36
-                                _add_solid_wall_panel(bmw, ga[0]+inx*rail_in, ga[1]+iny*rail_in, gb[0]+inx*rail_in, gb[1]+iny*rail_in, w_mid-0.018, w_mid+0.018, inx, iny, 0.045, 6, 6, 6)
+                                _add_window_surround(bmw, ga, gb, ws0, ws1, inx, iny, vertical_bar=(tb - ta) * elen >= 1.15)
                                 gx0, gy0 = ga[0] + inx * (w_thick * 0.5), ga[1] + iny * (w_thick * 0.5)
                                 gx1, gy1 = gb[0] + inx * (w_thick * 0.5), gb[1] + iny * (w_thick * 0.5)
                                 try:
@@ -1217,7 +1257,7 @@ def build_pbr_chunked_buildings(dem: DEMSampler, proj: LocalProjection, fma9_pol
                 chunk_roof_objs.append(fin(chunk_r[r][c], f"ChunkRoof_{r}_{c}", roof_mats, 0.36, planar_roof_uv=True))
     _export_glb(chunk_wall_objs, OUT_ASSETS / "buildings_outer_chunks_v4.glb")
     _export_glb(chunk_roof_objs, OUT_ASSETS / "buildings_outer_roofs_v4.glb")
-    print(f"  Built {inner_cnt} V8 ARCHITECTURAL walk-in buildings (9 paint colors, porch railings, {len(gas_meters)} gas + {len(electric_meters)} electric meters, {len(ai_facade_footprints)} AI-facade-flush footprints) "
+    print(f"  Built {inner_cnt} V8 ARCHITECTURAL walk-in buildings (9 paint colors, porch railings, {len(gas_meters)} gas + {len(electric_meters)} electric meters, {len(ai_facade_footprints)} AI-facade-flush footprints, {raised_cnt} eaves raised to full storeys) "
           f"+ {outer_cnt} outer buildings in {time.time()-t0:.2f}s!", flush=True)
     return building_obbs, walkin_colliders, gas_meters, electric_meters, core_house_yards, ai_facade_footprints
 
@@ -1601,13 +1641,7 @@ def export_v4_multimesh_instances(
 
 
 def main():
-    from build_v6_pbot_roads_and_streetscape import (
-        TerrainMeshSampler,
-        build_v7_seamless_roads_and_sidewalks,
-        build_pbot_road_markings_glb,
-        extract_pbot_street_furniture_tables,
-        build_pge_powerlines_and_poles,
-    )
+    buildings_only = "--buildings-only" in sys.argv
     t_all = time.time()
     sa = json.loads((DATA_DIR / "study_area.json").read_text())
     st = sa["station"]
@@ -1616,6 +1650,34 @@ def main():
     study_xy_bounds = (*proj.ll_to_xy(pb[0], pb[1]), *proj.ll_to_xy(pb[2], pb[3]))
     fma9_raw = json.loads((DATA_DIR / "fma9.geojson").read_text())["features"][0]["geometry"]["coordinates"][0]
     fma9_poly = clean_ring_xy([proj.ll_to_xy(c[0], c[1]) for c in fma9_raw], min_edge=0.5)
+
+    if buildings_only:
+        dem = DEMSampler(bpy, DATA_DIR / "dem_fma9.tif", proj, DATA_DIR / "dem_station9.tif")
+        bldg_obbs, walkin_cols, _gas, _elec, _yards, ai_facade_footprints = build_pbr_chunked_buildings(
+            dem, proj, fma9_poly, study_xy_bounds
+        )
+        out_p = OUT_DATA / "sim_v4_instances.json"
+        if out_p.exists():
+            cur = json.loads(out_p.read_text())
+            cur["building_obbs"] = bldg_obbs
+            cur["walkin_colliders"] = walkin_cols
+            cur["ai_facade_footprints"] = ai_facade_footprints or []
+            out_p.write_text(json.dumps(cur))
+            print(
+                f"  [--buildings-only] Updated building_obbs ({len(bldg_obbs)}), "
+                f"walkin_colliders ({len(walkin_cols)}), ai_facade_footprints ({len(ai_facade_footprints or [])}) "
+                f"in {out_p.name} (preserved hydrants/signs/trees/station9) in {time.time()-t_all:.1f}s",
+                flush=True,
+            )
+        return
+
+    from build_v6_pbot_roads_and_streetscape import (
+        TerrainMeshSampler,
+        build_v7_seamless_roads_and_sidewalks,
+        build_pbot_road_markings_glb,
+        extract_pbot_street_furniture_tables,
+        build_pge_powerlines_and_poles,
+    )
 
     # 1. Upgrade Station 9 (silver bay roof!), Clean Terrain (NO Laurelhurst Parks polygon clipping!) & Landmarks
     terr_obj, hd_obj = export_pbr_upgraded_hero_and_terrain()

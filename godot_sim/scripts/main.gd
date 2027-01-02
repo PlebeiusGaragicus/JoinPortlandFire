@@ -73,6 +73,7 @@ var post_fx: CinematicPostFX
 var night_atmosphere: NightCityAtmosphere
 var parking_lots: Node3D             # V15-C1 PortlandParkingLots (333 OSM parking lots, 8k stalls, poles, cars)
 var hero_landmarks: Node3D           # V15-C2 PortlandHeroLandmarks (Hawthorne Fred Meyer + parking lot + roof deck)
+var v16_hero_landmarks: Node3D       # V16-P3 PortlandV16HeroLandmarks (9 bespoke Hawthorne/Chavez/Division hero landmarks)
 var monuments_v15: Node3D            # V15-C3 PortlandMonumentsV15 (Coe Circle Joan of Arc + Laurelhurst Gates)
 var chavez_shops: Node3D             # V15-C5 ChavezRealBusinessesAndInteriors (42 SE Chavez storefronts)
 var micro_land: Node3D               # V15-C5 PortlandMicroLandscaping (478 lots: bark-dust, walks, PGE drops)
@@ -159,7 +160,7 @@ var _photo_busy: bool = false
 
 func _ready() -> void:
 	var _all_args := OS.get_cmdline_args() + OS.get_cmdline_user_args()
-	if "--v16-p0" in _all_args or "--v16-p1" in _all_args or "--v16-p2" in _all_args:
+	if "--v16-p0" in _all_args or "--v16-p1" in _all_args or "--v16-p2" in _all_args or "--v16-p3" in _all_args or "--v16-p4" in _all_args:
 		_error_tally = ErrorTally.new()
 		OS.add_logger(_error_tally)
 	print("=== Starting V5 AAA Portland Fire Station 9 & FMA 09 Simulator (Godot 4.8 Metal + Jolt Physics) ===")
@@ -1223,6 +1224,10 @@ func _build_parks_and_camps() -> void:
 	hero_landmarks = preload("res://scripts/portland_hero_landmarks.gd").new()
 	add_child(hero_landmarks)
 	hero_landmarks.setup(world_data, weather_ctrl)
+	if _stream_outer: await get_tree().process_frame
+	v16_hero_landmarks = preload("res://scripts/portland_v16_hero_landmarks.gd").new()
+	add_child(v16_hero_landmarks)
+	v16_hero_landmarks.setup(world_data, weather_ctrl)
 	if _stream_outer: await get_tree().process_frame
 	monuments_v15 = preload("res://scripts/portland_monuments_v15.gd").new()
 	add_child(monuments_v15)
@@ -3812,6 +3817,9 @@ func _run_v5_visual_and_collision_verification() -> void:
 	if "--v16-p2" in (OS.get_cmdline_args() + OS.get_cmdline_user_args()):
 		await _run_v16_p2_visual_verification()
 		return
+	if "--v16-p3" in (OS.get_cmdline_args() + OS.get_cmdline_user_args()):
+		await _run_v16_p3_visual_verification()
+		return
 	if "--v15a" in (OS.get_cmdline_args() + OS.get_cmdline_user_args()):
 		await _run_v15a_visual_verification()
 		return
@@ -6204,6 +6212,109 @@ func _run_v16_p2_visual_verification() -> void:
 	_restore_npcs()
 
 	print("=== V16 Phase 2 Verification Complete (%d/%d PASS) ===" % [checks_pass, checks_total])
+	print("  FPS: %d" % Engine.get_frames_per_second())
+	print("  VRAM: %.0f MB" % (RenderingServer.get_rendering_info(RenderingServer.RENDERING_INFO_VIDEO_MEM_USED) / 1048576.0))
+	print("  Active errors since boot: %d (warnings: %d)" % [_error_tally.errors, _error_tally.warnings])
+	for e in _error_tally.first:
+		print("    " + e)
+	OS.remove_logger(_error_tally)
+	get_tree().quit(0)
+
+
+func _run_v16_p3_visual_verification() -> void:
+	var out_p3 := "/Users/anon/Documents/Station9FMA/renders/godot_v16_p3"
+	DirAccess.make_dir_recursive_absolute(out_p3)
+	print("\n=== V16 Phase 3 Architectural Hero Landmarks & Streetscape Verification ===")
+	_quiet_hud()
+	if weather_ctrl:
+		weather_ctrl.set_time_of_day(15.2)
+		weather_ctrl.set_weather(0 as WeatherLightingController.Weather)
+	await _wait_seconds(0.8)
+
+	var checks_pass := 0
+	var checks_total := 0
+
+	var stats: Dictionary = v16_hero_landmarks.call("get_landmark_stats") if (v16_hero_landmarks and v16_hero_landmarks.has_method("get_landmark_stats")) else {}
+	var loaded_n := int(stats.get("loaded_count", 0))
+	var total_n := int(stats.get("total_specs", 9))
+	checks_total += 1
+	if loaded_n == total_n and int(stats.get("wall_shapes", 0)) > 0:
+		checks_pass += 1
+	print("  [%s] V16-P3 Hero Landmarks Mounted: %d/%d (tris=%d, walls=%d, floors=%d, props=%d, shell_tris_cut=%d, old_obbs_removed=%d)" % [
+		"PASS" if (loaded_n == total_n) else "FAIL", loaded_n, total_n,
+		int(stats.get("triangles", 0)), int(stats.get("wall_shapes", 0)),
+		int(stats.get("floor_shapes", 0)), int(stats.get("prop_shapes", 0)),
+		int(stats.get("shell_triangles_removed", 0)), int(stats.get("old_colliders_removed", 0))])
+
+	# Capture all 9 bespoke hero landmarks + ADA tactile yellow domes / sidewalk joints
+	var shots := [
+		["V16P3_01_ChaseBank_3902Hawthorne.png", Vector3(-36.5, 49.5 + 4.2, -162.5), Vector3(-15.0, 49.5 + 3.2, -137.0), 50.0, 15.2],
+		["V16P3_02_JiffyLube_1440Chavez.png", Vector3(-37.5, 49.8 + 3.6, -168.0), Vector3(-15.5, 49.8 + 2.8, -180.0), 48.0, 15.2],
+		["V16P3_03_HawthorneTheatre_3862Hawthorne.png", Vector3(-42.0, 49.5 + 5.2, -162.0), Vector3(-63.5, 49.5 + 5.0, -135.0), 52.0, 15.2],
+		["V16P3_04_BagdadTheater_3702Hawthorne.png", Vector3(-244.0, 49.2 + 4.8, -162.5), Vector3(-244.5, 49.2 + 5.2, -143.0), 58.0, 15.2],
+		["V16P3_05_PowellsBooksBlock_3723Hawthorne.png", Vector3(-232.0, 49.3 + 4.2, -153.0), Vector3(-233.0, 49.3 + 3.6, -172.0), 58.0, 15.2],
+		["V16P3_06_NicksRudys_3746Hawthorne.png", Vector3(-196.0, 49.2 + 4.4, -167.5), Vector3(-206.0, 49.2 + 3.0, -143.0), 54.0, 15.2],
+		["V16P3_07_GameExchange_36thHawthorne.png", Vector3(-296.0, 49.1 + 4.2, -155.0), Vector3(-318.0, 49.1 + 3.5, -177.0), 52.0, 15.2],
+		["V16P3_08_TomsBar_3871Division_Day.png", Vector3(-23.0, 50.6 + 4.0, 654.0), Vector3(-45.0, 50.6 + 3.2, 628.0), 50.0, 15.2],
+		["V16P3_09_BelmontLibrary_1038Chavez.png", Vector3(-56.0, 51.8 + 4.8, -504.0), Vector3(-26.0, 51.8 + 3.8, -518.0), 52.0, 15.2],
+		["V16P3_10_ADA_Domes_SidewalkJoints_39thHawthorne.png", Vector3(-34.0, 49.5 + 2.4, -148.0), Vector3(-27.0, 49.5 + 0.2, -153.5), 44.0, 15.2],
+		["V16P3_11_Bagdad_Toms_NightNeon.png", Vector3(-24.0, 50.6 + 3.8, 653.0), Vector3(-43.0, 50.6 + 3.0, 631.0), 50.0, 21.3],
+		["V16P3_12_BagdadTheater_NightMarquee.png", Vector3(-244.0, 49.2 + 4.8, -162.5), Vector3(-244.5, 49.2 + 5.2, -143.0), 58.0, 21.3],
+	]
+	for sh in shots:
+		var fname: String = sh[0]
+		var cam_p: Vector3 = sh[1]
+		var look_p: Vector3 = sh[2]
+		var fov: float = float(sh[3])
+		var tod: float = float(sh[4])
+		if weather_ctrl:
+			weather_ctrl.set_time_of_day(tod)
+		var gy := world_data.sample_height(look_p.x, look_p.z)
+		var dy := gy - (look_p.y - 3.5)
+		var adj_cam := Vector3(cam_p.x, world_data.sample_height(cam_p.x, cam_p.z) + (cam_p.y - (look_p.y - 3.5) if absf(dy) > 10.0 else cam_p.y - world_data.sample_height(cam_p.x, cam_p.z)), cam_p.z)
+		# Keep authored world heights relative to real DEM
+		var cam_h := cam_p.y - 49.5
+		if fname.contains("Toms"): cam_h = cam_p.y - 50.6
+		elif fname.contains("Belmont"): cam_h = cam_p.y - 51.8
+		elif fname.contains("Bagdad") or fname.contains("Nicks"): cam_h = cam_p.y - 49.2
+		elif fname.contains("Jiffy"): cam_h = cam_p.y - 49.8
+		elif fname.contains("Powells"): cam_h = cam_p.y - 49.3
+		elif fname.contains("Game"): cam_h = cam_p.y - 49.1
+		var look_h := look_p.y - (cam_p.y - cam_h)
+		var real_cam := Vector3(cam_p.x, world_data.sample_height(cam_p.x, cam_p.z) + cam_h, cam_p.z)
+		var real_look := Vector3(look_p.x, gy + look_h, look_p.z)
+		if collision_streamer:
+			collision_streamer.update_around_immediate(real_look)
+		_push_traffic(real_look, 55.0)
+		_clear_npcs_near(real_look, 40.0)
+		_hero_view(real_cam, real_look, fov)
+		_quiet_hud()
+		await _wait_and_snap(out_p3 + "/" + fname, 22)
+
+	# Verify Jolt collision against Chase Bank & Tom's Bar markers
+	var space := get_world_3d().direct_space_state
+	var jolt_hits := 0
+	for probe_pair in [
+		[Vector3(-30.0, world_data.sample_height(-15.0, -137.0) + 1.5, -137.0), Vector3(-15.0, world_data.sample_height(-15.0, -137.0) + 1.5, -137.0)],
+		[Vector3(-28.0, world_data.sample_height(-45.0, 623.0) + 1.5, 623.0), Vector3(-45.0, world_data.sample_height(-45.0, 623.0) + 1.5, 623.0)],
+		[Vector3(-244.5, world_data.sample_height(-244.5, -140.0) + 1.5, -158.0), Vector3(-244.5, world_data.sample_height(-244.5, -140.0) + 1.5, -138.0)],
+	]:
+		if collision_streamer:
+			collision_streamer.update_around_immediate(probe_pair[1])
+		await _wait_seconds(0.15)
+		var q := PhysicsRayQueryParameters3D.create(probe_pair[0], probe_pair[1], 2)
+		var res := space.intersect_ray(q)
+		if not res.is_empty():
+			jolt_hits += 1
+	checks_total += 1
+	if jolt_hits == 3:
+		checks_pass += 1
+	print("  [%s] V16-P3 Hero Landmark Jolt Wall Colliders: %d/3 hit" % ["PASS" if jolt_hits == 3 else "FAIL", jolt_hits])
+
+	_end_hero_view()
+	_restore_npcs()
+
+	print("=== V16 Phase 3 Verification Complete (%d/%d PASS) ===" % [checks_pass, checks_total])
 	print("  FPS: %d" % Engine.get_frames_per_second())
 	print("  VRAM: %.0f MB" % (RenderingServer.get_rendering_info(RenderingServer.RENDERING_INFO_VIDEO_MEM_USED) / 1048576.0))
 	print("  Active errors since boot: %d (warnings: %d)" % [_error_tally.errors, _error_tally.warnings])

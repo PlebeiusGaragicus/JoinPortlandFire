@@ -1,4 +1,5 @@
 import * as THREE from "three";
+import * as SkeletonUtils from "three/addons/utils/SkeletonUtils.js";
 import { WorldManager } from "./world.js";
 import { AssetLoader, VehicleSystem, FLEET_SPECS } from "./vehicles.js";
 import { FireAndHoseSystem } from "./fire_and_hose.js";
@@ -12,8 +13,33 @@ const DEFAULT_CORE = [
   { id: "fire_hydrant_real", file: "fire_hydrant_real.glb" },
 ];
 
+// Full Desktop-Parity World Tier GLBs (streamed 4-way parallel immediately after first frame!)
+const DEFAULT_WORLD = [
+  { id: "terrain_roads_v4", file: "terrain_roads_v4.glb" },
+  { id: "roads_v7_seamless", file: "roads_v7_seamless.glb" },
+  { id: "pbot_sidewalks_v4", file: "pbot_sidewalks_v4.glb" },
+  { id: "buildings_inner_v4", file: "buildings_inner_v4.glb" },
+  { id: "buildings_inner_roofs_v4", file: "buildings_inner_roofs_v4.glb" },
+  { id: "v15_skeleton_citizen", file: "v15_skeleton_citizen.glb" },
+  { id: "engine9_cockpit_aaa", file: "engine9_cockpit_aaa.glb" },
+  { id: "v10_tree_douglas_fir", file: "v10_tree_douglas_fir.glb" },
+  { id: "v10_tree_bigleaf_maple", file: "v10_tree_bigleaf_maple.glb" },
+  { id: "v10_tree_flowering_cherry", file: "v10_tree_flowering_cherry.glb" },
+  { id: "v10_tree_oregon_oak", file: "v10_tree_oregon_oak.glb" },
+];
+
+// All Desktop Hero Landmarks (Fred Meyer + Phase 3 V16 Hero Buildings!)
 const DEFAULT_LANDMARKS = [
   { id: "v15_fred_meyer_hero", file: "v15_fred_meyer_hero.glb" },
+  { id: "v16_hero_chase_bank", file: "v16_hero_chase_bank.glb" },
+  { id: "v16_hero_jiffy_lube", file: "v16_hero_jiffy_lube.glb" },
+  { id: "v16_hero_hawthorne_theatre", file: "v16_hero_hawthorne_theatre.glb" },
+  { id: "v16_hero_bagdad_theater", file: "v16_hero_bagdad_theater.glb" },
+  { id: "v16_hero_powells_block", file: "v16_hero_powells_block.glb" },
+  { id: "v16_hero_nicks_rudys", file: "v16_hero_nicks_rudys.glb" },
+  { id: "v16_hero_game_exchange", file: "v16_hero_game_exchange.glb" },
+  { id: "v16_hero_toms_bar", file: "v16_hero_toms_bar.glb" },
+  { id: "v16_hero_belmont_library", file: "v16_hero_belmont_library.glb" },
 ];
 
 const DEFAULT_FLEET = Object.keys(FLEET_SPECS).map((id) => ({
@@ -22,8 +48,26 @@ const DEFAULT_FLEET = Object.keys(FLEET_SPECS).map((id) => ({
   label: FLEET_SPECS[id].label,
 }));
 
+const WORLD_PRIORITY = [
+  "terrain_roads_v4",
+  "roads_v7_seamless",
+  "buildings_inner_v4",
+  "buildings_inner_roofs_v4",
+  "v15_skeleton_citizen",
+  "pbot_sidewalks_v4",
+  "engine9_cockpit_aaa",
+  "v10_tree_douglas_fir",
+  "v10_tree_bigleaf_maple",
+  "v10_tree_oregon_oak",
+  "v10_tree_flowering_cherry",
+];
+
 function clamp(v, lo, hi) {
   return v < lo ? lo : v > hi ? hi : v;
+}
+
+function lerp(a, b, t) {
+  return a + (b - a) * t;
 }
 
 function lerpAngle(a, b, t) {
@@ -42,6 +86,10 @@ async function fetchJsonSafe(url) {
   }
 }
 
+function isWorldHeroLandmark(id) {
+  return id === "v15_fred_meyer_hero" || /^v16_(hero|landmark)_/i.test(id);
+}
+
 class Station9Simulator {
   constructor() {
     this.canvas = document.getElementById("viewport");
@@ -49,8 +97,10 @@ class Station9Simulator {
     this.hud = new HUDController({
       onDispatch: () => this.dispatchNextFire(),
       onBayDoor: () => this.toggleBayDoor(),
-      onLights: () => this.toggleStrobes(),
-      onSiren: () => this.toggleSiren(),
+      onLights: () => this.toggleMasterCode3(),
+      onSiren: () => this.setGrowler(true),
+      onGrowler: (pressed) => this.setGrowler(pressed),
+      onMasterCode3: () => this.toggleMasterCode3(),
       onDriveToggle: () => this.toggleDriveMode(),
       onCameraToggle: () => this.toggleCameraView(),
       onHorn: (down) => this.setAirHorn(down),
@@ -69,23 +119,41 @@ class Station9Simulator {
     this.isDriving = false;
     this.firstPerson = false;
     this.camDist = 5.4;
-    this.camYaw = -Math.PI * 0.42; // Looking East-Northeast toward Station 9 Bay 1 & Engine 9!
+    this.camYaw = -Math.PI * 0.42;
     this.camPitch = 0.14;
+    this.cabLookYaw = 0;
+    this.cabLookPitch = -0.04;
     this.orbitIdleTimer = 0;
 
-    // On-foot firefighter state
+    // Articulated PF&R Firefighter player state (ZERO frozen sliding statues!)
     this.player = {
       root: new THREE.Group(),
       pos: new THREE.Vector3(-30.2, 48.7, 0.5),
       velY: 0,
+      moveSpeed: 0,
+      isSprinting: false,
       yaw: -Math.PI * 0.42,
       grounded: true,
       model: null,
+      bones: {},
+      pelvisRestY: 0.94,
+      nozzleTip: null,
+      walkPhase: 0,
+      hoseAimBlend: 0,
+      isSkinnedRig: false,
     };
 
-    // FPS & adaptive DPR tracking
+    // World & Landmark streaming counters for HUD telemetry badge
+    this.worldLoadedCount = 0;
+    this.worldTotalCount = DEFAULT_WORLD.length;
+    this.landmarksLoadedCount = 0;
+    this.landmarksTotalCount = DEFAULT_LANDMARKS.length;
+
+    // Full M1+ iPad & Desktop Retina DPR (up to 2.0, minimum 1.5 — NEVER crush to blurry 0.75!)
     this.maxDpr = Math.min(window.devicePixelRatio || 1, 2.0);
+    this.minDpr = Math.min(this.maxDpr, 1.5);
     this.currentDpr = this.maxDpr;
+    this.lowFpsStreak = 0;
     this.fpsFrames = 0;
     this.fpsTimer = 0;
     this.currentFps = 60;
@@ -95,15 +163,19 @@ class Station9Simulator {
     this._tmpCamTarget = new THREE.Vector3();
     this._tmpAimDir = new THREE.Vector3();
     this._tmpNozzle = new THREE.Vector3();
+    this._tmpCabPos = new THREE.Vector3();
+    this._tmpCabQuat = new THREE.Quaternion();
+    this._tmpLookQuat = new THREE.Quaternion();
+    this._tmpEuler = new THREE.Euler(0, 0, 0, "YXZ");
   }
 
   async boot() {
     try {
-      this.hud.setBootProgress(10, "Checking GPU capabilities...");
+      this.hud.setBootProgress(10, "Checking Apple Silicon / GPU capabilities...");
       const hasWebGPU = Boolean(navigator.gpu);
       this.hud.setRendererBadge(hasWebGPU ? "WebGPU Ready · WebGL2 PBR" : "WebGL2 PBR");
 
-      // High-craft WebGL2 PBR Renderer (zero black-screens across Safari/Chrome/Firefox/iOS!)
+      // High-craft WebGL2 PBR Renderer (full Retina clarity on M1+ iPad & Desktop!)
       this.renderer = new THREE.WebGLRenderer({
         canvas: this.canvas,
         antialias: true,
@@ -113,12 +185,12 @@ class Station9Simulator {
       this.renderer.setSize(window.innerWidth, window.innerHeight);
       this.renderer.outputColorSpace = THREE.SRGBColorSpace;
       this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-      this.renderer.toneMappingExposure = 1.08;
+      this.renderer.toneMappingExposure = 1.04;
       this.renderer.shadowMap.enabled = true;
       this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 
       this.scene = new THREE.Scene();
-      this.camera = new THREE.PerspectiveCamera(62, window.innerWidth / window.innerHeight, 0.15, 2400);
+      this.camera = new THREE.PerspectiveCamera(62, window.innerWidth / window.innerHeight, 0.12, 2600);
 
       this.hud.setBootProgress(22, "Fetching FMA 09 GIS terrain & asset manifest...");
       const [runtimeData, manifest] = await Promise.all([
@@ -128,7 +200,7 @@ class Station9Simulator {
       this.runtimeData = runtimeData || {};
       this.manifest = manifest || {};
 
-      this.hud.setBootProgress(42, "Building USGS 3DEP DEM terrain, roads & Portland FMA 09...");
+      this.hud.setBootProgress(42, "Initializing Portland FMA 09 world & Pierce Engine 9...");
       this.world = new WorldManager(this.scene, this.renderer, this.runtimeData);
       this.vehicles = new VehicleSystem(this.scene, this.world, this.audio);
       this.fireSystem = new FireAndHoseSystem(
@@ -143,7 +215,7 @@ class Station9Simulator {
       this._bindInputs();
       this.assetLoader = new AssetLoader();
 
-      // Phase 1: Core GLBs (Station 9, Bay 1 Door, Pierce Engine 9, Firefighter, Fire Hydrant)
+      // Phase 1 (< 2s): Core GLBs (Station 9 PBR, Bay 1 Door, Pierce Engine 9, Hydrant)
       this.hud.setBootProgress(62, "Streaming Station 9, Pierce Engine 9 & core hero GLBs...");
       const coreItems = Array.isArray(this.manifest.core) && this.manifest.core.length ? this.manifest.core : DEFAULT_CORE;
       let coreDone = 0;
@@ -157,7 +229,6 @@ class Station9Simulator {
         })
       );
 
-      // Ensure hydrants are always mounted (real GLB if loaded, procedural fallback otherwise)
       if (!this.world.hydrantInstanced) {
         this.world.installHydrantsFromGLB(null);
       }
@@ -167,9 +238,9 @@ class Station9Simulator {
 
       this.hud.setBootProgress(100, "Station 9 FMA 09 Simulator Ready!");
       this._startLoop();
-      setTimeout(() => this.hud.hideBoot(), 220);
+      setTimeout(() => this.hud.hideBoot(), 180);
 
-      // Phase 2: Stream Landmarks (Fred Meyer Hero) & all 18 Fleet GLBs in background without blocking!
+      // Phase 2: Immediately stream FULL Desktop World Tier (4-way parallel) + All Hero Landmarks + All 18 Fleet GLBs!
       this._streamBackgroundAssets();
     } catch (err) {
       console.error("[Station9Simulator] Boot error:", err);
@@ -192,76 +263,574 @@ class Station9Simulator {
     }
   }
 
+  _mountWorldAsset(id, glb) {
+    if (!glb) return;
+    if (id === "terrain_roads_v4") {
+      this.world.mountTerrainGLB(glb);
+    } else if (id === "roads_v7_seamless") {
+      this.world.mountRoadsGLB(glb);
+      this.vehicles.realignShowcaseHeights();
+    } else if (id === "pbot_sidewalks_v4") {
+      this.world.mountSidewalksGLB(glb);
+    } else if (id === "buildings_inner_v4") {
+      this.world.mountInnerBuildingsGLB(glb);
+    } else if (id === "buildings_inner_roofs_v4") {
+      this.world.mountInnerRoofsGLB(glb);
+    } else if (id === "v10_tree_douglas_fir") {
+      this.world.installTreeSpeciesGLB("douglas_fir", glb);
+    } else if (id === "v10_tree_bigleaf_maple") {
+      this.world.installTreeSpeciesGLB("bigleaf_maple", glb);
+    } else if (id === "v10_tree_flowering_cherry") {
+      this.world.installTreeSpeciesGLB("flowering_cherry", glb);
+    } else if (id === "v10_tree_oregon_oak") {
+      this.world.installTreeSpeciesGLB("oregon_oak", glb);
+    } else if (id === "engine9_cockpit_aaa") {
+      this.vehicles.mountEngine9CockpitGLB(glb);
+    } else if (id === "v15_skeleton_citizen") {
+      this.world.installCitizenSkeletonGLB(glb);
+      this._upgradePlayerToSkeleton(glb);
+    }
+  }
+
   async _streamBackgroundAssets() {
-    const landmarks = Array.isArray(this.manifest.landmarks) && this.manifest.landmarks.length
+    // Resolve world tier (manifest.world -> manifest.assets[tier==="world"] -> DEFAULT_WORLD)
+    let worldItems = Array.isArray(this.manifest.world) && this.manifest.world.length
+      ? [...this.manifest.world]
+      : Array.isArray(this.manifest.assets)
+        ? this.manifest.assets.filter((a) => a.tier === "world")
+        : [];
+    if (!worldItems.length) worldItems = [...DEFAULT_WORLD];
+
+    // Sort world items so HD Ortho Terrain, Seamless Roads, Inner PBR Buildings & Skeleton load FIRST!
+    worldItems.sort((a, b) => {
+      const ia = WORLD_PRIORITY.indexOf(a.id);
+      const ib = WORLD_PRIORITY.indexOf(b.id);
+      return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
+    });
+
+    const rawLandmarks = Array.isArray(this.manifest.landmarks) && this.manifest.landmarks.length
       ? this.manifest.landmarks
       : DEFAULT_LANDMARKS;
-    const fleet = Array.isArray(this.manifest.fleet) && this.manifest.fleet.length
+    const landmarkItems = rawLandmarks.filter((lm) => isWorldHeroLandmark(lm.id));
+
+    const fleetItems = Array.isArray(this.manifest.fleet) && this.manifest.fleet.length
       ? this.manifest.fleet
       : DEFAULT_FLEET;
 
-    this.vehicles.fleetTotalCount = fleet.length;
+    this.worldLoadedCount = 0;
+    this.worldTotalCount = worldItems.length;
+    this.landmarksLoadedCount = 0;
+    this.landmarksTotalCount = landmarkItems.length;
+    this.vehicles.fleetTotalCount = fleetItems.length;
 
-    // Load Hawthorne Fred Meyer hero landmark first
-    for (const lm of landmarks) {
-      const glb = await this.assetLoader.loadGLB(`./assets/${lm.file}`);
-      if (glb && lm.id === "v15_fred_meyer_hero") {
-        this.world.mountFredMeyerHero(glb);
+    const runPool = async (items, concurrency, onLoaded) => {
+      const queue = [...items];
+      const worker = async () => {
+        while (queue.length > 0) {
+          const item = queue.shift();
+          if (!item) break;
+          const glb = await this.assetLoader.loadGLB(`./assets/${item.file}`);
+          if (glb) onLoaded(item, glb);
+        }
+      };
+      await Promise.all(Array.from({ length: concurrency }, () => worker()));
+    };
+
+    // 1. Stream FULL Desktop "world" tier immediately with 4-way parallel workers!
+    await runPool(worldItems, 4, (item, glb) => {
+      this._mountWorldAsset(item.id, glb);
+      this.worldLoadedCount++;
+    });
+
+    // 2. Stream ALL Phase 3 Hero Landmarks (4-way parallel) + ALL 18 Fleet GLBs (3-way parallel) simultaneously!
+    await Promise.all([
+      runPool(landmarkItems, 4, (item, glb) => {
+        this.world.mountHeroLandmarkGLB(item.id, glb);
+        this.landmarksLoadedCount++;
+      }),
+      runPool(fleetItems, 3, (item, glb) => {
+        this.vehicles.registerFleetTemplate(item.id, glb);
+      }),
+    ]);
+  }
+
+  // ---- Real Articulated PF&R Turnout Firefighter (ZERO Frozen Sliding Statues!) ----
+  _buildFireHelmet() {
+    const g = new THREE.Group();
+    g.name = "PFR_Leather_Helmet";
+    const redLeather = new THREE.MeshStandardMaterial({ color: 0xb91c1c, roughness: 0.34, metalness: 0.16 });
+    const brassMat = new THREE.MeshStandardMaterial({ color: 0xe5b84b, roughness: 0.25, metalness: 0.85 });
+    const shieldBlack = new THREE.MeshStandardMaterial({ color: 0x16191f, roughness: 0.45 });
+    const visorMat = new THREE.MeshStandardMaterial({ color: 0x93c5fd, roughness: 0.12, metalness: 0.2, transparent: true, opacity: 0.55 });
+
+    // Classic Cairns N6A Houston/Portland ribbed leather dome
+    const dome = new THREE.Mesh(new THREE.SphereGeometry(0.132, 14, 10, 0, Math.PI * 2, 0, Math.PI * 0.58), redLeather);
+    dome.position.set(0, 0.06, 0.0);
+    dome.castShadow = true;
+    g.add(dome);
+
+    // Swept rear ducktail brim (+Z is back of head)
+    const brim = new THREE.Mesh(new THREE.CylinderGeometry(0.155, 0.185, 0.022, 16), redLeather);
+    brim.position.set(0, 0.055, 0.025);
+    brim.scale.set(0.95, 1.0, 1.24);
+    brim.rotation.x = 0.14;
+    brim.castShadow = true;
+    g.add(brim);
+
+    // Brass eagle finial + black leather PF&R E9 front shield facing -Z
+    const shield = new THREE.Mesh(new THREE.BoxGeometry(0.088, 0.105, 0.018), shieldBlack);
+    shield.position.set(0, 0.125, -0.128);
+    shield.rotation.x = -0.14;
+    g.add(shield);
+
+    const badge = new THREE.Mesh(new THREE.BoxGeometry(0.052, 0.052, 0.022), brassMat);
+    badge.position.set(0, 0.125, -0.132);
+    badge.rotation.x = -0.14;
+    g.add(badge);
+
+    const visor = new THREE.Mesh(new THREE.CylinderGeometry(0.132, 0.134, 0.065, 14, 1, true, Math.PI * 0.65, Math.PI * 0.7), visorMat);
+    visor.position.set(0, 0.02, -0.01);
+    g.add(visor);
+
+    return g;
+  }
+
+  _buildSCBAPack() {
+    const g = new THREE.Group();
+    g.name = "PFR_SCBA_AirPack";
+    const yellowMat = new THREE.MeshStandardMaterial({ color: 0xeab308, roughness: 0.28, metalness: 0.22 });
+    const frameMat = new THREE.MeshStandardMaterial({ color: 0x1c2026, roughness: 0.55, metalness: 0.45 });
+    const limeMat = new THREE.MeshStandardMaterial({
+      color: 0xd9f948,
+      emissive: 0x84cc16,
+      emissiveIntensity: 0.28,
+      roughness: 0.4,
+    });
+
+    // Backplate harness (+Z is firefighter's back)
+    const plate = new THREE.Mesh(new THREE.BoxGeometry(0.26, 0.42, 0.05), frameMat);
+    plate.position.set(0, 0.02, 0.14);
+    plate.castShadow = true;
+    g.add(plate);
+
+    // 45-minute carbon-wrapped Scott Air-Pak yellow air cylinder
+    const tank = new THREE.Mesh(new THREE.CylinderGeometry(0.088, 0.088, 0.46, 14), yellowMat);
+    tank.position.set(0, 0.03, 0.22);
+    tank.castShadow = true;
+    g.add(tank);
+
+    const capTop = new THREE.Mesh(new THREE.SphereGeometry(0.088, 12, 8), yellowMat);
+    capTop.position.set(0, 0.26, 0.22);
+    g.add(capTop);
+
+    const valve = new THREE.Mesh(new THREE.CylinderGeometry(0.026, 0.032, 0.07, 8), frameMat);
+    valve.position.set(0, -0.22, 0.22);
+    g.add(valve);
+
+    // High-visibility 3M lime-yellow & silver shoulder straps wrapping over front chest
+    for (const side of [-1, 1]) {
+      const strap = new THREE.Mesh(new THREE.BoxGeometry(0.052, 0.34, 0.28), frameMat);
+      strap.position.set(side * 0.105, 0.08, 0.02);
+      g.add(strap);
+      const stripe = new THREE.Mesh(new THREE.BoxGeometry(0.034, 0.30, 0.015), limeMat);
+      stripe.position.set(side * 0.105, 0.06, -0.125);
+      g.add(stripe);
+    }
+
+    return g;
+  }
+
+  _buildReflectiveTurnoutBands() {
+    const g = new THREE.Group();
+    const limeMat = new THREE.MeshStandardMaterial({
+      color: 0xd9f948,
+      emissive: 0x84cc16,
+      emissiveIntensity: 0.22,
+      roughness: 0.35,
+    });
+    const silverMat = new THREE.MeshStandardMaterial({ color: 0xe2e8f0, roughness: 0.2, metalness: 0.78 });
+
+    // Waist & chest triple-trim 3M Scotchlite bands
+    const bandOuter = new THREE.Mesh(new THREE.CylinderGeometry(0.168, 0.175, 0.065, 16, 1, true), limeMat);
+    bandOuter.position.set(0, -0.05, 0);
+    const bandSilver = new THREE.Mesh(new THREE.CylinderGeometry(0.171, 0.178, 0.024, 16, 1, true), silverMat);
+    bandSilver.position.set(0, -0.05, 0);
+    g.add(bandOuter, bandSilver);
+    return g;
+  }
+
+  _buildBrassFogNozzle() {
+    const g = new THREE.Group();
+    g.name = "PFR_Brass_Fog_Nozzle";
+    const brassMat = new THREE.MeshStandardMaterial({ color: 0xd4a437, roughness: 0.26, metalness: 0.86 });
+    const gripMat = new THREE.MeshStandardMaterial({ color: 0x181b20, roughness: 0.72 });
+    const hoseMat = new THREE.MeshStandardMaterial({ color: 0xca8a04, roughness: 0.65 }); // High-vis yellow 1-3/4" attack line
+
+    // Pistol grip + bail handle + brass fog barrel extending forward (-Z when arm is raised!)
+    const barrel = new THREE.Mesh(new THREE.CylinderGeometry(0.032, 0.038, 0.34, 12), brassMat);
+    barrel.rotation.x = Math.PI / 2;
+    barrel.position.set(0, -0.02, -0.14);
+    g.add(barrel);
+
+    const bumper = new THREE.Mesh(new THREE.CylinderGeometry(0.044, 0.040, 0.065, 12), gripMat);
+    bumper.rotation.x = Math.PI / 2;
+    bumper.position.set(0, -0.02, -0.32);
+    g.add(bumper);
+
+    const coupling = new THREE.Mesh(new THREE.CylinderGeometry(0.034, 0.034, 0.22, 10), hoseMat);
+    coupling.rotation.x = Math.PI / 2;
+    coupling.position.set(0, -0.02, 0.12);
+    g.add(coupling);
+
+    const tip = new THREE.Object3D();
+    tip.position.set(0, -0.02, -0.36);
+    g.add(tip);
+    return { group: g, tip };
+  }
+
+  _initPlayerRig() {
+    this.player.root.name = "Firefighter_Player";
+    this.scene.add(this.player.root);
+    this._buildArticulatedFallbackFirefighter();
+  }
+
+  _buildArticulatedFallbackFirefighter() {
+    if (this.player.model) this.player.root.remove(this.player.model);
+
+    const khakiCoat = new THREE.MeshStandardMaterial({ color: 0xc29b57, roughness: 0.72, metalness: 0.04 });
+    const navyPants = new THREE.MeshStandardMaterial({ color: 0x222938, roughness: 0.78 });
+    const bootMat = new THREE.MeshStandardMaterial({ color: 0x16181c, roughness: 0.45, metalness: 0.12 });
+    const gloveMat = new THREE.MeshStandardMaterial({ color: 0x3b2c1e, roughness: 0.75 });
+    const skinMat = new THREE.MeshStandardMaterial({ color: 0xdcb092, roughness: 0.65 });
+    const limeMat = new THREE.MeshStandardMaterial({ color: 0xd9f948, emissive: 0x84cc16, emissiveIntensity: 0.22, roughness: 0.4 });
+
+    const rig = new THREE.Group();
+    rig.name = "Articulated_PFR_Firefighter";
+    const bones = {};
+
+    // Pelvis (root at hip height 0.94m)
+    const pelvis = new THREE.Group();
+    pelvis.position.set(0, 0.94, 0);
+    rig.add(pelvis);
+    bones.Pelvis = pelvis;
+
+    const hipMesh = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.16, 0.22), khakiCoat);
+    hipMesh.castShadow = true;
+    pelvis.add(hipMesh);
+
+    // Spine -> Chest -> Neck -> Head
+    const spine = new THREE.Group();
+    spine.position.set(0, 0.11, 0);
+    pelvis.add(spine);
+    bones.Spine = spine;
+
+    const lowerTorso = new THREE.Mesh(new THREE.BoxGeometry(0.34, 0.24, 0.23), khakiCoat);
+    lowerTorso.position.y = 0.10;
+    lowerTorso.castShadow = true;
+    spine.add(lowerTorso);
+    spine.add(this._buildReflectiveTurnoutBands());
+
+    const chest = new THREE.Group();
+    chest.position.set(0, 0.20, 0);
+    spine.add(chest);
+    bones.Chest = chest;
+
+    const upperTorso = new THREE.Mesh(new THREE.BoxGeometry(0.39, 0.30, 0.25), khakiCoat);
+    upperTorso.position.y = 0.12;
+    upperTorso.castShadow = true;
+    chest.add(upperTorso);
+    const scba = this._buildSCBAPack();
+    scba.position.set(0, 0.12, 0);
+    chest.add(scba);
+
+    const neck = new THREE.Group();
+    neck.position.set(0, 0.28, 0);
+    chest.add(neck);
+    bones.Neck = neck;
+
+    const head = new THREE.Group();
+    head.position.set(0, 0.08, 0);
+    neck.add(head);
+    bones.Head = head;
+
+    const headMesh = new THREE.Mesh(new THREE.SphereGeometry(0.115, 12, 10), skinMat);
+    headMesh.position.y = 0.05;
+    headMesh.castShadow = true;
+    head.add(headMesh);
+    const helmet = this._buildFireHelmet();
+    helmet.position.set(0, 0.05, 0);
+    head.add(helmet);
+
+    // Articulated Legs (Thigh -> Shin -> Boot)
+    for (const [side, suf] of [[-1, "L"], [1, "R"]]) {
+      const thigh = new THREE.Group();
+      thigh.position.set(side * 0.10, -0.04, 0);
+      pelvis.add(thigh);
+      bones[`Thigh_${suf}`] = thigh;
+
+      const thighMesh = new THREE.Mesh(new THREE.CylinderGeometry(0.082, 0.072, 0.43, 10), navyPants);
+      thighMesh.position.y = -0.215;
+      thighMesh.castShadow = true;
+      thigh.add(thighMesh);
+
+      const shin = new THREE.Group();
+      shin.position.set(0, -0.43, 0);
+      thigh.add(shin);
+      bones[`Shin_${suf}`] = shin;
+
+      const shinMesh = new THREE.Mesh(new THREE.CylinderGeometry(0.068, 0.062, 0.40, 10), navyPants);
+      shinMesh.position.y = -0.19;
+      shinMesh.castShadow = true;
+      shin.add(shinMesh);
+
+      const calfStripe = new THREE.Mesh(new THREE.CylinderGeometry(0.068, 0.066, 0.055, 10), limeMat);
+      calfStripe.position.y = -0.28;
+      shin.add(calfStripe);
+
+      const foot = new THREE.Group();
+      foot.position.set(0, -0.41, 0);
+      shin.add(foot);
+      bones[`Foot_${suf}`] = foot;
+
+      const bootMesh = new THREE.Mesh(new THREE.BoxGeometry(0.11, 0.11, 0.25), bootMat);
+      bootMesh.position.set(0, 0.0, -0.045);
+      bootMesh.castShadow = true;
+      foot.add(bootMesh);
+    }
+
+    // Articulated Arms (UpperArm -> Forearm -> Hand + Brass Fog Nozzle on Hand_R)
+    for (const [side, suf] of [[-1, "L"], [1, "R"]]) {
+      const upperArm = new THREE.Group();
+      upperArm.position.set(side * 0.23, 0.23, 0);
+      chest.add(upperArm);
+      bones[`UpperArm_${suf}`] = upperArm;
+
+      const uaMesh = new THREE.Mesh(new THREE.CylinderGeometry(0.062, 0.055, 0.29, 10), khakiCoat);
+      uaMesh.position.y = -0.145;
+      uaMesh.castShadow = true;
+      upperArm.add(uaMesh);
+
+      const forearm = new THREE.Group();
+      forearm.position.set(0, -0.28, 0);
+      upperArm.add(forearm);
+      bones[`Forearm_${suf}`] = forearm;
+
+      const faMesh = new THREE.Mesh(new THREE.CylinderGeometry(0.054, 0.048, 0.26, 10), khakiCoat);
+      faMesh.position.y = -0.13;
+      faMesh.castShadow = true;
+      forearm.add(faMesh);
+
+      const cuffStripe = new THREE.Mesh(new THREE.CylinderGeometry(0.054, 0.052, 0.045, 10), limeMat);
+      cuffStripe.position.y = -0.20;
+      forearm.add(cuffStripe);
+
+      const hand = new THREE.Group();
+      hand.position.set(0, -0.255, 0);
+      forearm.add(hand);
+      bones[`Hand_${suf}`] = hand;
+
+      const glove = new THREE.Mesh(new THREE.BoxGeometry(0.072, 0.095, 0.082), gloveMat);
+      glove.position.y = -0.04;
+      hand.add(glove);
+
+      if (suf === "R") {
+        const noz = this._buildBrassFogNozzle();
+        noz.group.position.set(0, -0.05, -0.04);
+        noz.group.rotation.x = -Math.PI * 0.5;
+        hand.add(noz.group);
+        this.player.nozzleTip = noz.tip;
       }
     }
 
-    // Stream fleet GLBs with 2 concurrent fetches so 60 FPS stays butter-smooth
-    const queue = [...fleet];
-    const worker = async () => {
-      while (queue.length > 0) {
-        const item = queue.shift();
-        if (!item) break;
-        const glb = await this.assetLoader.loadGLB(`./assets/${item.file}`);
-        if (glb) {
-          this.vehicles.registerFleetTemplate(item.id, glb);
-        }
-      }
-    };
-    await Promise.all([worker(), worker()]);
-  }
-
-  // ---- On-Foot Firefighter Rig ----
-  _initPlayerRig() {
-    this.player.root.name = "Firefighter_Player";
-    const turnoutMat = new THREE.MeshStandardMaterial({ color: 0xc29b59, roughness: 0.75 });
-    const helmetMat = new THREE.MeshStandardMaterial({ color: 0xd92626, roughness: 0.35, metalness: 0.2 });
-    const fallback = new THREE.Group();
-    const torso = new THREE.Mesh(new THREE.CapsuleGeometry(0.24, 0.86, 4, 8), turnoutMat);
-    torso.position.y = 0.92;
-    torso.castShadow = true;
-    const head = new THREE.Mesh(new THREE.SphereGeometry(0.18, 10, 8), helmetMat);
-    head.position.y = 1.62;
-    head.castShadow = true;
-    fallback.add(torso, head);
-    this.player.model = fallback;
-    this.player.root.add(fallback);
-    this.scene.add(this.player.root);
+    this.player.model = rig;
+    this.player.bones = bones;
+    this.player.pelvisRestY = 0.94;
+    this.player.isSkinnedRig = false;
+    this.player.root.add(rig);
   }
 
   _mountPlayerGLB(gltfScene) {
     if (!gltfScene) return;
-    if (this.player.model) this.player.root.remove(this.player.model);
-    gltfScene.updateMatrixWorld(true);
-    const box = new THREE.Box3().setFromObject(gltfScene);
-    const h = box.max.y - box.min.y;
-    if (h > 0.2) {
-      const scale = 1.78 / h;
-      gltfScene.scale.setScalar(scale);
-      gltfScene.position.y = -box.min.y * scale;
-    }
+    // Only replace our articulated turnout rig if firefighter_player.glb actually has a real skeleton!
+    let hasSkin = false;
     gltfScene.traverse((o) => {
-      if (o.isMesh) {
-        o.castShadow = true;
-        o.receiveShadow = true;
+      if (o.isSkinnedMesh || o.isBone) hasSkin = true;
+    });
+    if (!hasSkin) {
+      // Static unskinned statue mesh (e.g. firefighter_male.glb) — keep articulated turnout rig until v15_skeleton_citizen arrives!
+      return;
+    }
+    this._bindSkinnedPlayerRig(gltfScene, false);
+  }
+
+  _upgradePlayerToSkeleton(citizenGlb) {
+    if (!citizenGlb) return;
+    const cloned = SkeletonUtils.clone(citizenGlb);
+    this._bindSkinnedPlayerRig(cloned, true);
+  }
+
+  _bindSkinnedPlayerRig(rigScene, dressAsPFR) {
+    if (this.player.model) this.player.root.remove(this.player.model);
+
+    const bones = {};
+    rigScene.traverse((o) => {
+      if (o.isBone) bones[o.name] = o;
+      if (!o.isMesh) return;
+      o.castShadow = true;
+      o.receiveShadow = true;
+      o.frustumCulled = false;
+
+      if (dressAsPFR) {
+        // Hide ALL civilian accessories (including glTF multi-primitive splits like Umbrella_1, Hair_Short_1, Backpack_1)
+        const nmChain = `${o.name || ""} ${o.parent?.name || ""}`;
+        if (/(backpack|beanie|hair|smartphone|phone|umbrella|canopy|bag)/i.test(nmChain)) {
+          o.visible = false;
+          return;
+        }
+        // Retint CitizenBody materials into authentic PF&R Khaki Turnout Gear + Lime-Yellow 3M Trim + Black Boots!
+        const recolor = (mat) => {
+          if (!mat) return mat;
+          const m = mat.clone();
+          const nm = (m.name || "").toLowerCase();
+          if (nm === "jacket") {
+            m.color.setHex(0xc49c54); // PF&R Tan/Khaki Turnout Coat
+            m.roughness = 0.74;
+          } else if (nm === "trim") {
+            m.color.setHex(0xd9f948); // 3M Lime-Yellow Reflective Trim
+            m.emissive = new THREE.Color(0x84cc16);
+            m.emissiveIntensity = 0.25;
+            m.roughness = 0.35;
+          } else if (nm === "pants") {
+            m.color.setHex(0x232936); // Dark Navy Bunker Pants
+            m.roughness = 0.78;
+          } else if (nm === "shoes" || nm === "sole") {
+            m.color.setHex(0x14171c); // Heavy Black Rubber Firefighter Boots
+            m.roughness = 0.42;
+          }
+          return m;
+        };
+        if (Array.isArray(o.material)) o.material = o.material.map(recolor);
+        else if (o.material) o.material = recolor(o.material);
       }
     });
-    this.player.model = gltfScene;
-    this.player.root.add(gltfScene);
+
+    // Attach 3D Red PF&R Cairns Helmet, Yellow SCBA Air Pack, 3M Reflective Stripes & Brass Fog Nozzle directly to Skeleton Bones!
+    if (dressAsPFR) {
+      if (bones.Head) {
+        const helmet = this._buildFireHelmet();
+        helmet.position.set(0, 0.08, 0.0);
+        bones.Head.add(helmet);
+      }
+      if (bones.Chest) {
+        const scba = this._buildSCBAPack();
+        scba.position.set(0, 0.06, 0.0);
+        bones.Chest.add(scba);
+        const bands = this._buildReflectiveTurnoutBands();
+        bands.position.set(0, -0.02, 0.0);
+        bones.Chest.add(bands);
+      }
+      if (bones.Hand_R) {
+        const noz = this._buildBrassFogNozzle();
+        noz.group.position.set(0, -0.04, -0.03);
+        noz.group.rotation.x = -Math.PI * 0.5;
+        bones.Hand_R.add(noz.group);
+        this.player.nozzleTip = noz.tip;
+      }
+    }
+
+    this.player.model = rigScene;
+    this.player.bones = bones;
+    this.player.pelvisRestY = bones.Pelvis ? bones.Pelvis.position.y : 0.94;
+    this.player.isSkinnedRig = true;
+    this.player.root.add(rigScene);
+  }
+
+  _animatePlayer(dt, time, isSpraying) {
+    const b = this.player.bones;
+    if (!b || !b.Pelvis) return;
+
+    const speed = this.player.moveSpeed;
+    const sprint = this.player.isSprinting && speed > 5.8;
+    const moveMix = clamp(speed / 4.2, 0, 1);
+    const airborne = !this.player.grounded;
+
+    const strideFreq = sprint ? 10.6 : 7.4;
+    if (moveMix > 0.04 && !airborne) {
+      this.player.walkPhase += dt * strideFreq * clamp(speed / 5.4, 0.45, 1.45);
+    }
+    const ph = this.player.walkPhase;
+    const sinP = Math.sin(ph);
+    const cosP = Math.cos(ph);
+
+    // Smooth blend into two-handed hose aiming posture
+    this.player.hoseAimBlend = lerp(this.player.hoseAimBlend, isSpraying ? 1.0 : 0.0, Math.min(1, dt * 11.0));
+    const hose = this.player.hoseAimBlend;
+
+    // 1. Pelvis bounce, sway & breathing
+    const bobAmp = sprint ? 0.068 : 0.038;
+    const breath = Math.sin(time * 2.4) * 0.012;
+    b.Pelvis.position.y = this.player.pelvisRestY + (airborne ? 0.04 : Math.abs(sinP) * bobAmp * moveMix) + breath * (1 - moveMix);
+    b.Pelvis.rotation.y = sinP * (sprint ? 0.10 : 0.06) * moveMix * (1 - hose * 0.65);
+    b.Pelvis.rotation.z = cosP * 0.035 * moveMix;
+
+    // 2. Spine & Chest lean / counter-twist / hose nozzle recoil brace
+    const fwdLean = (sprint ? 0.19 : 0.07) * moveMix - hose * 0.10;
+    if (b.Spine) {
+      b.Spine.rotation.x = -fwdLean + breath * 1.4;
+      b.Spine.rotation.y = -sinP * 0.09 * moveMix * (1 - hose * 0.7);
+    }
+    if (b.Chest) {
+      b.Chest.rotation.x = -(sprint ? 0.11 : 0.04) * moveMix + breath * 1.8;
+      b.Chest.rotation.y = -sinP * 0.07 * moveMix * (1 - hose * 0.75);
+    }
+    if (b.Head) {
+      b.Head.rotation.x = clamp(-this.camPitch * 0.35 * hose, -0.35, 0.35);
+      b.Head.rotation.y = (1 - moveMix) * (1 - hose) * Math.sin(time * 0.85) * 0.12;
+    }
+
+    // 3. Legs: genuine stride, knee bend, boot planting, or airborne tuck!
+    const legSwing = (sprint ? 0.86 : 0.56) * moveMix;
+    const kneeMax = (sprint ? 1.22 : 0.72) * moveMix;
+    if (airborne) {
+      if (b.Thigh_L) b.Thigh_L.rotation.x = 0.42;
+      if (b.Thigh_R) b.Thigh_R.rotation.x = -0.18;
+      if (b.Shin_L) b.Shin_L.rotation.x = -0.68;
+      if (b.Shin_R) b.Shin_R.rotation.x = -0.45;
+      if (b.Foot_L) b.Foot_L.rotation.x = 0.15;
+      if (b.Foot_R) b.Foot_R.rotation.x = 0.15;
+    } else {
+      if (b.Thigh_L) b.Thigh_L.rotation.x = sinP * legSwing;
+      if (b.Thigh_R) b.Thigh_R.rotation.x = -sinP * legSwing;
+      if (b.Shin_L) b.Shin_L.rotation.x = -Math.max(0, -cosP) * kneeMax - 0.06 * moveMix;
+      if (b.Shin_R) b.Shin_R.rotation.x = -Math.max(0, cosP) * kneeMax - 0.06 * moveMix;
+      if (b.Foot_L) b.Foot_L.rotation.x = Math.max(0, sinP) * 0.22 * moveMix;
+      if (b.Foot_R) b.Foot_R.rotation.x = Math.max(0, -sinP) * 0.22 * moveMix;
+    }
+
+    // 4. Arms: dynamic running/walking pump smoothly blended with two-handed fog-nozzle aiming!
+    const armSwing = (sprint ? 0.88 : 0.48) * moveMix;
+    const walkUpperL = -sinP * armSwing;
+    const walkUpperR = sinP * armSwing;
+    const walkElbowL = (sprint ? 1.28 : 0.34) * moveMix + Math.max(0, -sinP) * 0.32 * moveMix + 0.08;
+    const walkElbowR = (sprint ? 1.28 : 0.34) * moveMix + Math.max(0, sinP) * 0.32 * moveMix + 0.08;
+
+    const aimLift = clamp(1.18 - this.camPitch * 0.65, 0.55, 1.75);
+    if (b.UpperArm_L) {
+      b.UpperArm_L.rotation.x = lerp(walkUpperL, aimLift, hose);
+      b.UpperArm_L.rotation.z = lerp(0.08, 0.28, hose);
+    }
+    if (b.Forearm_L) {
+      b.Forearm_L.rotation.x = lerp(walkElbowL, 0.52, hose);
+      b.Forearm_L.rotation.y = lerp(0, 0.32, hose);
+    }
+    if (b.UpperArm_R) {
+      b.UpperArm_R.rotation.x = lerp(walkUpperR, aimLift + 0.06, hose);
+      b.UpperArm_R.rotation.z = lerp(-0.08, -0.18, hose);
+    }
+    if (b.Forearm_R) {
+      b.Forearm_R.rotation.x = lerp(walkElbowR, 0.38, hose);
+      b.Forearm_R.rotation.y = lerp(0, -0.16, hose);
+    }
   }
 
   // ---- Actions & Controls ----
@@ -269,6 +838,7 @@ class Station9Simulator {
     this.audio.unlock();
     if (this.isDriving) {
       this.isDriving = false;
+      this.vehicles.setCockpitView(false);
       this.player.pos.copy(this.vehicles.getEngine9ExitPosition());
       this.player.yaw = this.vehicles.engine9.yaw;
       this.player.root.visible = !this.firstPerson;
@@ -281,19 +851,48 @@ class Station9Simulator {
       this.camYaw = this.vehicles.engine9.yaw;
       this.camPitch = 0.22;
       this.camDist = 10.2;
+      this.cabLookYaw = 0;
+      this.cabLookPitch = -0.04;
       this.orbitIdleTimer = 2.0;
-      this.hud.showRadioMessage("Boarding Pierce Engine 9 — WASD to drive, [L] Strobes, [Q] Q2B Siren, [Space] Deck Gun.");
+      this.vehicles.setCockpitView(this.firstPerson);
+      this.hud.showRadioMessage("Boarding Pierce Engine 9 — WASD or Steer Stick + Gas/Brake Pedals, [V] 3D Cab Cockpit.");
     }
+    document.body.classList.toggle("driving-mode", this.isDriving);
+    this.hud.resetDrivingTouchState();
   }
 
   toggleCameraView() {
     this.firstPerson = !this.firstPerson;
     this.player.root.visible = !this.isDriving && !this.firstPerson;
+    if (this.isDriving) {
+      this.cabLookYaw = 0;
+      this.cabLookPitch = -0.04;
+      this.vehicles.setCockpitView(this.firstPerson);
+      this.hud.showRadioMessage(this.firstPerson ? "Engine 9 Driver Seat — 3D Pierce Enforcer Cockpit" : "Engine 9 3rd-Person Chase Camera");
+    } else {
+      this.vehicles.setCockpitView(false);
+    }
   }
 
   toggleBayDoor() {
     const open = this.world.toggleBayDoor();
     this.hud.showRadioMessage(`Station 9 Bay 1 Overhead Door: ${open ? "OPENING" : "CLOSING"}`);
+  }
+
+  toggleMasterCode3() {
+    this.audio.unlock();
+    const enable = !this.vehicles.engine9.strobesOn;
+    this.vehicles.setStrobes(enable);
+    this.hud.showRadioMessage(
+      enable
+        ? "MASTER LIGHT SWITCH ON — Engine 9 CODE 3 Lights & Wig-Wags Active (Hold GROWLER [Q] or Pull Air Horn Cord)!"
+        : "MASTER LIGHT SWITCH OFF — Code 3 emergency lights secured."
+    );
+  }
+
+  setGrowler(pressed) {
+    this.audio.unlock();
+    this.vehicles.setGrowler(pressed);
   }
 
   toggleStrobes() {
@@ -328,8 +927,8 @@ class Station9Simulator {
     if (!silent) this.audio.unlock();
 
     if (slot === 1) {
-      // [1] Station 9 Apron (looking at open Bay 1 + Pierce Engine 9 + Firefighter)
       this.isDriving = false;
+      this.vehicles.setCockpitView(false);
       this.player.root.visible = !this.firstPerson;
       const x = -30.5;
       const z = 1.6;
@@ -340,7 +939,6 @@ class Station9Simulator {
       this.camDist = 5.6;
       if (!silent) this.hud.showRadioMessage("Station 9 Apron — 1706 SE Cesar E Chavez Blvd");
     } else if (slot === 2) {
-      // [2] Hawthorne & 39th / Fred Meyer Commercial Corridor
       const x = -54.0;
       const z = -156.0;
       const y = this.world.sampleDriveHeight(x, z);
@@ -353,10 +951,10 @@ class Station9Simulator {
         this.camYaw = Math.PI * 0.32;
       }
       this.camPitch = 0.16;
-      if (!silent) this.hud.showRadioMessage("SE Hawthorne Blvd & 39th — Hawthorne Fred Meyer Hero Corridor");
+      if (!silent) this.hud.showRadioMessage("SE Hawthorne Blvd & 39th — Hawthorne Fred Meyer & Hero Corridor");
     } else if (slot === 3) {
-      // [3] Emergency & Civic Fleet Lineup (staged cleanly on paved SE Chavez Blvd)
       this.isDriving = false;
+      this.vehicles.setCockpitView(false);
       this.player.root.visible = !this.firstPerson;
       const x = -36.0;
       const z = 15.0;
@@ -367,8 +965,8 @@ class Station9Simulator {
       this.camDist = 8.5;
       if (!silent) this.hud.showRadioMessage("Emergency & Civic Fleet Showcase — PPB, BearCat, MCSO, Fed SUV, PGE, PBOT, TriMet & Refuse");
     } else if (slot === 4) {
-      // [4] Portland Civilian & Tesla Lineup (Cybertruck, Model Y, Cybercab, Outback, Prius, CR-V, Rivian, F-150, Sprinter)
       this.isDriving = false;
+      this.vehicles.setCockpitView(false);
       this.player.root.visible = !this.firstPerson;
       const x = -78.0;
       const z = -144.0;
@@ -379,7 +977,6 @@ class Station9Simulator {
       this.camDist = 8.5;
       if (!silent) this.hud.showRadioMessage("Portland Civilian & Tesla Fleet — Cybertruck 30X Stainless, Model Y, Cybercab, Outback & Rivian");
     } else if (slot === 5) {
-      // [5] Active 911 Structure Fire Dispatch Scene (framed cleanly facing live flames & smoke!)
       if (!this.fireSystem.activeFire || this.fireSystem.activeFire.extinguished) {
         this.fireSystem.dispatchNextCall(true);
       }
@@ -423,8 +1020,8 @@ class Station9Simulator {
 
       if (code === "KeyE") this.toggleDriveMode();
       else if (code === "KeyG") this.toggleBayDoor();
-      else if (code === "KeyL") this.toggleStrobes();
-      else if (code === "KeyQ") this.toggleSiren();
+      else if (code === "KeyL") this.toggleMasterCode3();
+      else if (code === "KeyQ") this.setGrowler(true);
       else if (code === "KeyN") this.dispatchNextFire();
       else if (code === "KeyV") this.toggleCameraView();
       else if (code === "KeyU") this.hud.toggleHudCollapse();
@@ -447,10 +1044,11 @@ class Station9Simulator {
       this.keys.delete(e.code);
       if (e.code === "KeyF" || e.code === "KeyH") {
         this.setAirHorn(false);
+      } else if (e.code === "KeyQ") {
+        this.setGrowler(false);
       }
     });
 
-    // Mouse drag look + left-click pressurized water hose
     this.canvas.addEventListener("pointerdown", (e) => {
       if (e.button !== 0 && e.pointerType === "mouse") return;
       this.audio.unlock();
@@ -471,8 +1069,13 @@ class Station9Simulator {
       this.lastPtrX = e.clientX;
       this.lastPtrY = e.clientY;
       this.dragDist += Math.hypot(dx, dy);
-      this.camYaw -= dx * 0.0052;
-      this.camPitch = clamp(this.camPitch + dy * 0.0042, -0.45, 1.15);
+      if (this.isDriving && this.firstPerson) {
+        this.cabLookYaw = clamp(this.cabLookYaw - dx * 0.0045, -1.25, 1.25);
+        this.cabLookPitch = clamp(this.cabLookPitch - dy * 0.0038, -0.42, 0.35);
+      } else {
+        this.camYaw -= dx * 0.0052;
+        this.camPitch = clamp(this.camPitch + dy * 0.0042, -0.45, 1.15);
+      }
       this.orbitIdleTimer = 0;
     });
 
@@ -515,23 +1118,26 @@ class Station9Simulator {
     }
 
     const sprint = k.has("ShiftLeft") || k.has("ShiftRight");
-    const speed = sprint ? 9.6 : 5.4;
+    const maxSpeed = sprint ? 9.6 : 5.4;
+    let actualSpeed = 0;
 
     if (len > 0.05) {
       const sinY = Math.sin(this.camYaw);
       const cosY = Math.cos(this.camYaw);
-      // Forward along camera look (-sinY, -cosY), right (+cosY, -sinY)
-      const vx = (-sinY * fwd + cosY * strafe) * speed;
-      const vz = (-cosY * fwd - sinY * strafe) * speed;
+      const vx = (-sinY * fwd + cosY * strafe) * maxSpeed;
+      const vz = (-cosY * fwd - sinY * strafe) * maxSpeed;
       this.player.pos.x = clamp(this.player.pos.x + vx * dt, -1150, 1150);
       this.player.pos.z = clamp(this.player.pos.z + vz * dt, -1150, 1150);
       this.world.resolveBuildingCollision(this.player.pos, 0.55);
 
       const moveYaw = Math.atan2(-vx, -vz);
       this.player.yaw = lerpAngle(this.player.yaw, moveYaw, Math.min(1, dt * 11));
+      actualSpeed = Math.hypot(vx, vz);
     }
 
-    // Jump & gravity
+    this.player.moveSpeed = lerp(this.player.moveSpeed, actualSpeed, Math.min(1, dt * 12));
+    this.player.isSprinting = sprint;
+
     if ((k.has("Space") || gp?.a) && this.player.grounded) {
       this.player.velY = 6.2;
       this.player.grounded = false;
@@ -552,8 +1158,13 @@ class Station9Simulator {
 
   _updateCamera(dt, gp) {
     if (gp && (Math.abs(gp.lookX) > 0.05 || Math.abs(gp.lookY) > 0.05)) {
-      this.camYaw -= gp.lookX * dt * 2.2;
-      this.camPitch = clamp(this.camPitch + gp.lookY * dt * 1.6, -0.42, 1.1);
+      if (this.isDriving && this.firstPerson) {
+        this.cabLookYaw = clamp(this.cabLookYaw - gp.lookX * dt * 1.9, -1.25, 1.25);
+        this.cabLookPitch = clamp(this.cabLookPitch - gp.lookY * dt * 1.4, -0.42, 0.35);
+      } else {
+        this.camYaw -= gp.lookX * dt * 2.2;
+        this.camPitch = clamp(this.camPitch + gp.lookY * dt * 1.6, -0.42, 1.1);
+      }
       this.orbitIdleTimer = 0;
     } else {
       this.orbitIdleTimer += dt;
@@ -561,18 +1172,33 @@ class Station9Simulator {
 
     if (this.isDriving) {
       const e9 = this.vehicles.engine9;
-      // Gently re-center behind Pierce Engine 9 when driving forward after 1.5s without manual orbit
       if (this.orbitIdleTimer > 1.5 && Math.abs(e9.speed) > 1.2) {
-        this.camYaw = lerpAngle(this.camYaw, e9.yaw, Math.min(1, dt * 2.4));
+        if (this.firstPerson) {
+          this.cabLookYaw = lerp(this.cabLookYaw, 0, Math.min(1, dt * 3.0));
+          this.cabLookPitch = lerp(this.cabLookPitch, -0.04, Math.min(1, dt * 3.0));
+        } else {
+          this.camYaw = lerpAngle(this.camYaw, e9.yaw, Math.min(1, dt * 2.4));
+        }
       }
 
       if (this.firstPerson) {
-        // Cab / Hood tactical driving view
-        const eyeOffset = new THREE.Vector3(-0.48, 2.38, -2.55).applyAxisAngle(new THREE.Vector3(0, 1, 0), e9.yaw);
-        this.camera.position.copy(e9.pos).add(eyeOffset);
-        const lookPt = new THREE.Vector3(-Math.sin(e9.yaw), -0.05, -Math.cos(e9.yaw)).multiplyScalar(25).add(this.camera.position);
-        this.camera.lookAt(lookPt);
+        // Real 3D Pierce Enforcer Interior Driver Seat Camera (looking over steering wheel, gauges & BOEC MDT!)
+        if (!e9.inCockpitView) this.vehicles.setCockpitView(true);
+        if (this.camera.fov !== 74) {
+          this.camera.fov = 74;
+          this.camera.updateProjectionMatrix();
+        }
+        this.vehicles.getCabCameraPose(this._tmpCabPos, this._tmpCabQuat);
+        this.camera.position.copy(this._tmpCabPos);
+        this._tmpEuler.set(this.cabLookPitch, this.cabLookYaw, 0, "YXZ");
+        this._tmpLookQuat.setFromEuler(this._tmpEuler);
+        this.camera.quaternion.copy(this._tmpCabQuat).multiply(this._tmpLookQuat);
       } else {
+        if (e9.inCockpitView) this.vehicles.setCockpitView(false);
+        if (this.camera.fov !== 62) {
+          this.camera.fov = 62;
+          this.camera.updateProjectionMatrix();
+        }
         const dist = clamp(this.camDist + Math.abs(e9.speed) * 0.08, 7.2, 22.0);
         this._tmpCamTarget.set(e9.pos.x, e9.pos.y + 2.55, e9.pos.z);
         const cx = this._tmpCamTarget.x + Math.sin(this.camYaw) * Math.cos(this.camPitch) * dist;
@@ -583,6 +1209,11 @@ class Station9Simulator {
         this.camera.lookAt(this._tmpCamTarget);
       }
     } else {
+      if (this.vehicles.engine9.inCockpitView) this.vehicles.setCockpitView(false);
+      if (this.camera.fov !== 62) {
+        this.camera.fov = 62;
+        this.camera.updateProjectionMatrix();
+      }
       if (this.firstPerson) {
         this.camera.position.set(this.player.pos.x, this.player.pos.y + 1.66, this.player.pos.z);
         const lx = this.camera.position.x - Math.sin(this.camYaw) * Math.cos(this.camPitch) * 10;
@@ -618,34 +1249,55 @@ class Station9Simulator {
         this.gpPrevButtons.y = gp.y;
       }
 
-      // Driving inputs
-      let driveInput = null;
-      if (this.isDriving) {
-        const k = this.keys;
-        let throttle = (k.has("KeyW") || k.has("ArrowUp") ? 1 : 0) - (k.has("KeyS") || k.has("ArrowDown") ? 1 : 0);
-        let steer = (k.has("KeyD") || k.has("ArrowRight") ? 1 : 0) - (k.has("KeyA") || k.has("ArrowLeft") ? 1 : 0);
-        throttle += this.hud.touchState.moveY;
-        steer += this.hud.touchState.moveX;
-        if (gp) {
-          throttle += gp.rt - gp.lt + gp.moveY;
-          steer += gp.moveX;
-        }
-        driveInput = { throttle, steer, brake: k.has("ShiftLeft") || k.has("ShiftRight") };
-      } else {
-        this._updateOnFoot(dt, gp);
-      }
-
-      // Update Vehicles, World, Camera
-      this.vehicles.update(dt, time, this.isDriving, driveInput);
-      const focusPos = this.isDriving ? this.vehicles.engine9.pos : this.player.pos;
-      this.world.update(dt, focusPos);
-      this._updateCamera(dt, gp);
-
-      // Pressurized Water Hose (Left Click hold on foot or Space / Touch Spray on foot or deck gun!)
+      // Pressurized Water Hose (Left Click hold or Space / Touch Spray)
       const clickHose = this.mouseDown && this.dragDist < 14;
       const spraying = this.hud.touchState.spraying ||
         (this.isDriving ? (this.keys.has("Space") || clickHose) : (clickHose || Boolean(gp && gp.rt > 0.3)));
 
+      // Driving vs On-Foot updates
+      let driveInput = null;
+      if (this.isDriving) {
+        const k = this.keys;
+        const ts = this.hud.touchState;
+        let throttle = (k.has("KeyW") || k.has("ArrowUp") ? 1 : 0) - (k.has("KeyS") || k.has("ArrowDown") ? 1 : 0);
+        let steer = (k.has("KeyD") || k.has("ArrowRight") ? 1 : 0) - (k.has("KeyA") || k.has("ArrowLeft") ? 1 : 0);
+        if (ts.gas) throttle += 1.0;
+        if (ts.brake) throttle -= 1.0;
+        throttle += ts.moveY;
+        steer += ts.steerX + ts.moveX;
+        if (gp) {
+          throttle += gp.rt - gp.lt + gp.moveY;
+          steer += gp.moveX;
+        }
+        const pedalHardBrake = ts.brake && this.vehicles.engine9.speed > 1.8;
+        driveInput = {
+          throttle: clamp(throttle, -1, 1),
+          steer: clamp(steer, -1, 1),
+          brake: k.has("ShiftLeft") || k.has("ShiftRight") || pedalHardBrake,
+        };
+      } else {
+        this._updateOnFoot(dt, gp);
+        if (spraying) {
+          this.player.yaw = lerpAngle(this.player.yaw, this.camYaw, Math.min(1, dt * 12));
+          this.player.root.rotation.y = this.player.yaw;
+        }
+        this._animatePlayer(dt, time, spraying);
+      }
+
+      // Update Vehicles, World (incl. 18 living pedestrians!), and Camera
+      this.vehicles.update(dt, time, this.isDriving, driveInput);
+      const focusPos = this.isDriving ? this.vehicles.engine9.pos : this.player.pos;
+      const fire = this.fireSystem.activeFire;
+      this.world.update(dt, focusPos, {
+        time,
+        firePos: fire ? fire.pos : null,
+        fireActive: Boolean(fire && !fire.extinguished),
+        engine9Pos: this.vehicles.engine9.pos,
+        code3Active: this.vehicles.engine9.strobesOn || this.vehicles.engine9.sirenOn,
+      });
+      this._updateCamera(dt, gp);
+
+      // Compute exact nozzle world origin (deck gun in Engine 9 or firefighter's hand-held brass fog nozzle!)
       if (this.isDriving) {
         const deck = this.vehicles.getDeckGunNozzle();
         this._tmpNozzle.copy(deck.origin);
@@ -653,35 +1305,43 @@ class Station9Simulator {
         this._tmpAimDir.y = clamp(this._tmpAimDir.y + 0.12, -0.2, 0.55);
         this._tmpAimDir.normalize();
       } else {
-        this._tmpNozzle.set(this.player.pos.x, this.player.pos.y + 1.28, this.player.pos.z);
+        if (!this.firstPerson && this.player.nozzleTip) {
+          this.player.root.updateMatrixWorld(true);
+          this.player.nozzleTip.getWorldPosition(this._tmpNozzle);
+        } else {
+          this._tmpNozzle.set(this.player.pos.x, this.player.pos.y + 1.32, this.player.pos.z);
+        }
         this.camera.getWorldDirection(this._tmpAimDir);
         this._tmpAimDir.y = clamp(this._tmpAimDir.y + 0.08, -0.35, 0.65);
         this._tmpAimDir.normalize();
-        if (spraying) {
-          this.player.yaw = lerpAngle(this.player.yaw, this.camYaw, Math.min(1, dt * 12));
-          this.player.root.rotation.y = this.player.yaw;
-        }
       }
 
       this.fireSystem.update(dt, time, spraying, this._tmpNozzle, this._tmpAimDir, focusPos);
       this.audio.update(dt, time);
 
-      // Render frame
+      // Render frame at full Retina quality
       this.renderer.render(this.scene, this.camera);
 
-      // Adaptive DPR & Telemetry (updated 4x/sec for zero DOM overhead)
+      // Conservative Retina DPR guard (keeps 2.0 on M1+ iPad/Desktop; only steps down if FPS truly drops < 24!)
       this.fpsFrames++;
       this.fpsTimer += dt;
-      if (this.fpsTimer >= 0.75) {
+      if (this.fpsTimer >= 0.8) {
         this.currentFps = Math.round(this.fpsFrames / this.fpsTimer);
         this.fpsFrames = 0;
         this.fpsTimer = 0;
-        if (this.currentFps < 44 && this.currentDpr > 1.0) {
-          this.currentDpr = Math.max(1.0, this.currentDpr - 0.25);
-          this.renderer.setPixelRatio(this.currentDpr);
-        } else if (this.currentFps >= 57 && this.currentDpr < this.maxDpr) {
-          this.currentDpr = Math.min(this.maxDpr, this.currentDpr + 0.15);
-          this.renderer.setPixelRatio(this.currentDpr);
+        if (this.currentFps < 24) {
+          this.lowFpsStreak++;
+          if (this.lowFpsStreak >= 2 && this.currentDpr > 1.25) {
+            this.currentDpr = Math.max(1.25, this.currentDpr - 0.25);
+            this.renderer.setPixelRatio(this.currentDpr);
+            this.lowFpsStreak = 0;
+          }
+        } else {
+          this.lowFpsStreak = 0;
+          if (this.currentFps >= 48 && this.currentDpr < this.maxDpr) {
+            this.currentDpr = Math.min(this.maxDpr, this.currentDpr + 0.25);
+            this.renderer.setPixelRatio(this.currentDpr);
+          }
         }
       }
 
@@ -697,6 +1357,7 @@ class Station9Simulator {
           this.hud.setContextPrompt("");
         }
 
+        const fireHud = this.fireSystem.getHudState(focusPos);
         this.hud.update({
           fps: this.currentFps,
           drawCalls: info.calls,
@@ -704,7 +1365,7 @@ class Station9Simulator {
           fleetLoaded: this.vehicles.fleetLoadedCount,
           fleetTotal: this.vehicles.fleetTotalCount,
           isDriving: this.isDriving,
-          camLabel: this.firstPerson ? "1P VIEW" : "3P CHASE",
+          camLabel: this.firstPerson ? (this.isDriving ? "1P CAB" : "1P VIEW") : "3P CHASE",
           street: loc.street,
           landmark: loc.landmark,
           speedMps: this.isDriving ? this.vehicles.engine9.speed : 0,
@@ -712,8 +1373,25 @@ class Station9Simulator {
           strobesOn: this.vehicles.engine9.strobesOn,
           sirenOn: this.vehicles.engine9.sirenOn,
           bay1Open: this.world.bay1Open,
-          fire: this.fireSystem.getHudState(focusPos),
+          fire: fireHud,
         });
+
+        // Show live Desktop World + Fleet streaming progress cleanly in top-right HUD telemetry badge!
+        if (this.hud.el.fleet) {
+          this.hud.el.fleet.textContent = `World ${this.worldLoadedCount}/${this.worldTotalCount} · Fleet ${this.vehicles.fleetLoadedCount}/${this.vehicles.fleetTotalCount}`;
+        }
+
+        // Refresh Engine 9 cab live BOEC MDT CAD screen when driving in 1P cockpit!
+        if (this.isDriving && this.firstPerson) {
+          this.vehicles.updateCockpitMDT({
+            street: loc.street,
+            fireName: fireHud.name,
+            distM: fireHud.distM,
+            speedMph: Math.abs(this.vehicles.engine9.speed) * 2.23694,
+            strobesOn: this.vehicles.engine9.strobesOn,
+            sirenOn: this.vehicles.engine9.sirenOn,
+          });
+        }
       }
     };
     requestAnimationFrame(tick);

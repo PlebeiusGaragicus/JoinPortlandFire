@@ -382,6 +382,17 @@ func setup(wd: WorldData, wx: WeatherLightingController, instances_dict: Diction
 	_build_shared_resources()
 	_init_zones()
 
+	const V16_HERO_CHAVEZ_BIDS := {
+		"1S1E01AD-4500-B1": "res://assets_v4/v16_hero_belmont_library.glb",
+		"1S1E01AD-22500-B1": "res://assets_v4/v16_hero_jiffy_lube.glb",
+		"1S1E01DA-8600-B1": "res://assets_v4/v16_hero_hawthorne_theatre.glb",
+		"1S1E01DA-8500-B1": "res://assets_v4/v16_hero_chase_bank.glb",
+		"1S1E01DD-13000-B1": "res://assets_v4/v16_hero_toms_bar.glb",
+	}
+	for bid: String in V16_HERO_CHAVEZ_BIDS:
+		if not hero_replaced_bids.has(bid) and ResourceLoader.exists(String(V16_HERO_CHAVEZ_BIDS[bid])):
+			hero_replaced_bids.append(bid)
+
 	for shop_cfg: Dictionary in CHAVEZ_SHOPS:
 		if not hero_replaced_bids.has(String(shop_cfg["bid"])):
 			_build_storefront(shop_cfg)

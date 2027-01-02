@@ -57,6 +57,10 @@ const POOL_LIFT: float = 0.035
 const WALK_Y: float = 0.275                 # Clears the visible sidewalk (0.14 .. 0.27 above the DEM)
 const ROAD_Y: float = 0.125                 # Clears the visible asphalt (0.01 .. 0.13 above the DEM)
 
+## V16 3D Hero Landmark footprint: Tom's Restaurant & Bar (3871 SE Division St, v16_hero_toms_bar.glb)
+## Kept strictly clear of sidewalk/building-overlapping flat pools; road-only reflection sits south on asphalt.
+const TOMS_BAR_HERO_FOOTPRINT: Rect2 = Rect2(-56.4, 604.6, 22.2, 37.0)
+
 ## Areas whose streetlights are picked first: [x min, x max, z min, z max]
 const LAMP_CORRIDORS: Array = [
 	[-900.0, 620.0, -185.0, -132.0],        # Hawthorne
@@ -118,9 +122,11 @@ const BELMONT_POOLS: Array = [
 	[22.1, -1, 5.2, "teal"], [59.6, 1, 5.2, "emerald"], [61.8, -1, 5.2, "emerald"], [75.0, -1, 5.2, "rose"],
 	[90.4, -1, 5.2, "rose"], [112.7, -1, 5.2, "amber"], [117.2, 1, 5.2, "rose"], [128.1, 1, 5.0, "teal"],
 	[138.1, 1, 5.2, "rose"], [148.3, 1, 5.2, "amber"], [148.8, -1, 5.2, "ruby"], [178.3, 1, 5.2, "warm"],
-	# Real shops west and east of the nightlife strip
-	[-709.0, 1, 4.0, "amber"], [-648.0, -1, 6.0, "emerald", 1.1], [-636.6, 1, 4.6, "apricot"],
-	[-621.5, 1, 4.8, "amber"], [-618.0, -1, 5.2, "ruby"], [-589.0, -1, 4.8, "ruby"], [-580.9, 1, 4.8, "warm"],
+	# Real verified SE Belmont shops west and east of the nightlife strip:
+	# Foxtrot (3244), H Mart (3301 W), Laughing Planet (3320), Bar Loon (3326), H Mart Food Hall (3301 E),
+	# Belmont Inn (3357), Aalto Lounge (3356), Anansi Beat (3409), Avalon Theatre (3451), Movie Madness (4320), Horse Brass Pub (4534)
+	[-709.0, 1, 4.0, "amber"], [-648.0, -1, 6.0, "ruby", 1.1], [-636.6, 1, 4.6, "apricot"],
+	[-621.5, 1, 4.8, "amber"], [-618.0, -1, 5.2, "emerald"], [-589.0, -1, 4.8, "ruby"], [-580.9, 1, 4.8, "warm"],
 	[-543.1, -1, 5.0, "emerald", 0.8], [-487.2, -1, 6.4, "rose", 1.4], [394.7, 1, 5.4, "ruby"], [536.5, 1, 5.8, "gold", 1.1],
 ]
 ## Division frontages within 11.5 m of the centerline: warm Edison pools where the dining parklets stand.
@@ -132,8 +138,9 @@ const DIVISION_POOLS: Array = [
 	[-102.2, -1, 5.5, "edison"], [1.5, 1, 5.5, "edison"], [29.4, -1, 5.5, "edison"], [87.9, 1, 5.3, "edison"],
 	[115.6, -1, 5.5, "edison"], [123.5, 1, 5.5, "edison"], [169.6, 1, 5.5, "edison"], [204.6, -1, 5.5, "edison"],
 	[309.0, 1, 5.5, "edison"], [346.3, -1, 3.4, "edison"], [355.7, 1, 5.5, "edison"], [378.4, 1, 5.5, "edison"],
-	# Real shops
-	[-919.5, 1, 5.2, "ruby"], [-767.4, 1, 4.4, "amber"], [-643.1, -1, 5.0, "rose"], [-590.4, -1, 4.4, "warm"],
+	# Real verified SE Division shops: Bollywood Theater (3010), OK Chicken & Khao Soi (3226), Salt & Straw (3345),
+	# Ava Gene's (3377), Lauretta Jean's (3402), Division Wines (3564), Pine State Biscuits (3640)
+	[-919.5, 1, 5.2, "ruby"], [-767.4, 1, 4.6, "amber"], [-643.1, -1, 5.0, "rose"], [-590.4, -1, 4.4, "warm"],
 	[-551.4, 1, 4.6, "apricot"], [-351.5, 1, 4.0, "ruby", 0.8], [-244.1, 1, 5.0, "ruby"],
 ]
 ## Station 9 apron, on the flat pad: [x, z, half x, half z, colour, brightness, strobe-only amount]
@@ -993,6 +1000,10 @@ func _build_neon_pools() -> void:
 	stats["pools_hawthorne"] = _add_street_pools("hawthorne", HAWTHORNE_POOLS, 1.0)
 	stats["pools_belmont"] = _add_street_pools("belmont", BELMONT_POOLS, 0.9)
 	stats["pools_division"] = _add_street_pools("division", DIVISION_POOLS, 0.9, 0.45)
+	# Road-only wet-asphalt reflection for Tom's Restaurant & Bar (3871 SE Division St, v16_hero_toms_bar.glb)
+	# strictly south of the 3D hero building footprint (Z in [604.6..641.6]) on SE Division asphalt!
+	_add_pool(-45.3, 647.8, 5.8, 3.6, ROAD_Y, "amber", 0.82, 0.0, 1.0, 0.55)
+	stats["pools_division"] = int(stats["pools_division"]) + 1
 	stats["pools_chavez"] = _add_chavez_pools()
 	for p: Array in APRON_POOLS:
 		# sample_height() already returns the top of the concrete pad here
@@ -1050,6 +1061,9 @@ func _add_chavez_pools() -> int:
 
 func _add_pool(x: float, z: float, half_x: float, half_z: float, surface: float, color_name: String,
 		bright: float, pulse: float, ripple: float, accent: float = 0.0) -> void:
+	# Guard against flat pools overlapping the 3D Tom's Restaurant & Bar hero building footprint
+	if TOMS_BAR_HERO_FOOTPRINT.intersects(Rect2(x - half_x, z - half_z, half_x * 2.0, half_z * 2.0)):
+		return
 	var up := Vector3.UP if surface == 0.0 else _wd.sample_normal(x, z, 4.0)
 	var right := (Vector3.RIGHT - up * up.x).normalized()
 	var basis_ := Basis(right * half_x, up, right.cross(up) * half_z)

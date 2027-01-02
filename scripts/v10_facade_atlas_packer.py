@@ -81,7 +81,7 @@ DEFAULT_OUT_GLB = SIM_DIR / "assets_v4" / "ai_city_facades_v10.glb"
 V9_GLB = SIM_DIR / "assets_v4" / "ai_hero_facades_v9.glb"
 
 sys.path.insert(0, str(SCRIPT_DIR))
-from geo_utils import FT_TO_M, LocalProjection, DEMSampler, clean_ring_xy
+from geo_utils import FT_TO_M, LocalProjection, DEMSampler, clean_ring_xy, signed_area_2d
 
 
 # Hand-verified hero mappings (take precedence over auto-guessed queue orientation)
@@ -102,27 +102,45 @@ HERO_FACADE_MAP = {
     "1S1E01AC-2800-B1":  ("haw_3600_north",  "S",   9.5),   # 3615 SE Hawthorne Blvd (retail storefront)
 }
 
-# Clears the shell wall plane (0.00 m) and the foundation plinth (0.04 m). The procedural door casings (0.070 m) and
-# window sills (0.075 m) that build_v4_pbr_world.py puts on walk-in buildings still stand proud of it.
+# Clears the shell wall plane (0.00 m) and the foundation plinth (0.04 m). build_v4_pbr_world.py imports
+# `select_panel_edges` and leaves the sills, casings and porches (up to 0.075 m proud and more) off those walls.
 OUTWARD_OFFSET_M = 0.065
 
-# Buildings modelled in real 3D for V16: a flat AI panel must never cover them.
+# Buildings modelled in real 3D: a flat AI panel must never cover them.
 V16_HERO_EXCLUSIONS = {
     "1S1E01AD-22600-B1": "Fred Meyer main store, 3805 SE Hawthorne",
     "1S1E01AD-22600-B2": "Fred Meyer annex, 3805 SE Hawthorne",
+    # V16 Phase 3 heroes (13 footprints)
     "1S1E01DA-8500-B1": "Chase Bank, 3902 SE Hawthorne",
+    "1S1E01AD-22500-B1": "Jiffy Lube, 1440 SE Cesar E Chavez",
+    "1S1E01DA-8600-B1": "Hawthorne Theatre, 3862 SE Hawthorne",
+    "1S1E01AD-23600-B2": "Powell's block, 3709 SE Hawthorne (no GIS address)",
     "1S1E01AD-23900-B5": "Powell's Books, 3723 SE Hawthorne (GIS address 3729)",
+    "1S1E01AD-23900-B6": "Powell's block, 3729 SE Hawthorne",
+    "1S1E01AD-23900-B7": "Powell's block, 3739 SE Hawthorne",
+    "1S1E01AD-24000-B1": "Powell's block, 3747 SE Hawthorne",
     "1S1E01DA-12300-B1": "Bagdad Theater, 3702 SE Hawthorne (GIS address 3708-3726)",
     # OSM and hawthorne_real_interiors_and_shops.gd place the Game Exchange at 1428 SE 36th, on this footprint.
     "1S1E01AC-2800-B1": "Hawthorne Game Exchange, 1428 SE 36th (GIS address 3615 SE Hawthorne)",
-    # Footprint that holds 3728 SE Hawthorne, the address in the V16 brief.
-    "1S1E01DA-12200-B1": "3728 SE Hawthorne storefront row (GIS address 3730-3746)",
+    "1S1E01DA-12200-B1": "Nick's Famous Coney Island & Rudy's Barbershop, 3730-3746 SE Hawthorne",
+    "1S1E01DD-13000-B1": "Tom's Restaurant & Bar, 2419-2431 SE Cesar E Chavez",
+    "1S1E01AD-4500-B1": "Belmont Library, 1038 SE Cesar E Chavez",
 }
 HERO_EXCLUSIONS_JSON = DATA_DIR / "v16_hero_exclusions.json"
 OVERRIDES_DIR = DATA_DIR / "building_overrides"
 
+DEFAULT_QC_MIN = 6.5
+
+# Floor-to-floor heights of the building shell (see `building_heights`)
+RES_STOREY_M = 3.3
+COMM_GROUND_M = 4.1
+MIN_STOREY_M = 2.6         # a lidar top below this per storey contradicts NUM_STORY (usually a newer building)
+OUTBUILDING_M2 = 45.0      # one-storey garages and sheds below this footprint are not stretched to a full storey
+SHOP_M2 = 110.0            # footprints this large with no recorded use are treated as commercial
+COMMERCIAL_USES = ("commercial", "industrial", "institutional", "office", "retail", "restaurant", "hotel")
+
 STOREY_M = 3.25            # floor-to-floor height a detected window row stands for
-MAX_STOREYS = 4            # cap for --lift-eaves and for storey counts read from notes
+MAX_STOREYS = 4            # cap for storey counts read from notes
 MAX_STRETCH = 1.30         # widest horizontal stretch before the texture repeats instead
 HUMAN_OPENING_M = 1.20     # ground-row openings at least this tall are already life-size: no storey crop
 MIN_KEEP_V = 0.40          # never magnify more than 2.5x
@@ -148,15 +166,14 @@ def parse_args():
     p.add_argument("--atlas-res", default="2048x2048", help="Atlas resolution WxH (default: 2048x2048)")
     p.add_argument("--slot-res", default="512x256", help="Per-facade slot resolution WxH (default: 512x256 -> 32/atlas; try 512x512 or 1024x512)")
     p.add_argument("--gutter", type=int, default=4, help="Edge-bleed gutter in pixels per side (default: 4)")
-    p.add_argument("--qc-min", type=float, default=6.5, help="Minimum queue qc_score to include (default: 6.5)")
+    p.add_argument("--qc-min", type=float, default=DEFAULT_QC_MIN, help="Minimum queue qc_score to include (default: 6.5)")
     p.add_argument("--grid", type=int, default=4, help="Spatial chunk grid NxN across FMA 09 (default: 4 -> 4x4)")
     p.add_argument("--atlas-dir", default=str(DEFAULT_ATLAS_DIR), help="Output directory for packed atlas PNGs")
     p.add_argument("--out-glb", default=str(DEFAULT_OUT_GLB), help="Output GLB path")
     p.add_argument("--image-format", choices=("AUTO", "WEBP", "JPEG"), default="AUTO", help="glTF embedded image format (default: AUTO lossless PNG)")
     p.add_argument("--exclude-ids", default="", help="Extra comma-separated BLDG_IDs that get no flat panel")
     p.add_argument("--lift-eaves", action="store_true",
-                   help="Raise panels of multi-storey buildings to storeys x 3.25 m, capped at the lidar MAX_HEIGHT. "
-                        "Only use with a building shell raised by the same rule: otherwise panels cut through the roof")
+                   help="No effect, kept for old command lines: eaves always follow building_heights(), like the shell")
     p.add_argument("--verbose", action="store_true", help="Print per-building UV mapping lines even at large scale")
     return p.parse_args(argv)
 
@@ -352,12 +369,47 @@ def detect_building_storeys(props: dict, notes: str) -> tuple[int, str]:
     return 1, "default"
 
 
-def _load_override_notes(bid: str) -> str:
+def _load_override(bid: str) -> dict:
     try:
         data = json.loads((OVERRIDES_DIR / f"{bid}.json").read_text())
     except (OSError, ValueError):
-        return ""
-    return str(data.get("notes") or "") if isinstance(data, dict) else ""
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def building_heights(props: dict, footprint_m2: float, override: dict | None = None) -> dict:
+    """
+    Eave and peak height above grade. The building shell and the AI panels both use this, so they always meet at the eave.
+
+    The eave starts at the lidar estimate and is raised, never lowered, to full storeys: 3.3 m each, or 4.1 m for a
+    commercial ground floor. Where MAX_HEIGHT agrees with the storey count, the raised roof stays within 0.5 m of it.
+    """
+    avg_ft, max_ft = props.get("AVG_HEIGHT"), props.get("MAX_HEIGHT")
+    stories = (override or {}).get("num_stories") or props.get("NUM_STORY")
+    n = int(stories) if (stories and stories > 0) else 0
+    has_avg, has_max = bool(avg_ft and avg_ft > 3.0), bool(max_ft and max_ft > 3.0)
+    avg_h = float(avg_ft) * FT_TO_M if has_avg else (n * 3.2 if n else 5.0)
+    max_h = min(float(max_ft) * FT_TO_M if has_max else avg_h, avg_h + 6.5)
+    roof_type = (props.get("ROOF_TYPE") or "").lower()
+    use = (props.get("BLDG_USE") or "").lower()
+    is_sf = ("single family" in use) or ("residential" in use and "multi" not in use)
+    is_pitched = ("pitch" in roof_type or "shingle" in roof_type or (is_sf and max_h <= 11.5)) and max_h >= 3.2
+    is_commercial = any(t in use for t in COMMERCIAL_USES) or (not use and footprint_m2 >= SHOP_M2)
+    lidar_eave = max(2.8, avg_h * 0.88) if is_pitched else max(3.0, avg_h)
+
+    want = (COMM_GROUND_M if is_commercial else RES_STOREY_M) + RES_STOREY_M * (n - 1) if n else 0.0
+    if n == 1 and footprint_m2 < OUTBUILDING_M2:
+        want = 0.0
+    top = float(max_ft) * FT_TO_M if has_max else (avg_h if has_avg else 0.0)
+    if top and (n == 1 or top >= n * MIN_STOREY_M):
+        # A pitched roof needs 1.35 m above the eave and may end 0.5 m above the lidar top
+        want = min(want, top - 0.85 if is_pitched else top)
+    eave = max(lidar_eave, want)
+    return {
+        "eave": eave,
+        "peak": max(eave + 1.35, min(max_h + 0.5, eave + 3.6)) if is_pitched else eave,
+        "lidar_eave": lidar_eave, "storeys": n, "is_sf": is_sf, "is_pitched": is_pitched, "is_commercial": is_commercial,
+    }
 
 
 def detect_openings(rgb: np.ndarray, max_w: int = 224) -> list[tuple[float, float, float, float]]:
@@ -489,6 +541,45 @@ def _face_matches(nx: float, ny: float, mode: str, thresh: float = 0.65) -> bool
     if mode == "NE": return (ny > diag_t) or (nx > diag_t)
     if mode == "NW": return (ny > diag_t) or (nx < -diag_t)
     return False
+
+
+def select_panel_edges(ring, fdir: str) -> list[tuple]:
+    """
+    Footprint edges that carry the AI panel, as (edge_index, length, x0, y0, x1, y1, nx, ny). `ring` must be CCW.
+    Strict direction match first, relaxed for oblique lots.
+    """
+    n = len(ring)
+    for thresh in (0.65, 0.45):
+        edges = []
+        for i in range(n):
+            (x0, y0), (x1, y1) = ring[i], ring[(i + 1) % n]
+            dx, dy = x1 - x0, y1 - y0
+            L = math.hypot(dx, dy)
+            if L < 1.2:
+                continue
+            # CCW ring -> outward normal is (+dy/L, -dx/L)
+            nx, ny = dy / L, -dx / L
+            if _face_matches(nx, ny, fdir, thresh=thresh):
+                edges.append((i, L, x0, y0, x1, y1, nx, ny))
+        if edges:
+            return edges
+    return []
+
+
+def front_panel_edges(edges, fdir: str) -> list[tuple]:
+    """Edges within 2.6 m of the street front: single-house textures leave set-back wings bare."""
+    axis, sign = {"E": (0, 1), "W": (0, -1), "N": (1, 1), "S": (1, -1)}.get(fdir, (0, 0))
+    if not sign or not edges:
+        return edges
+    depth = [sign * 0.5 * (e[2 + axis] + e[4 + axis]) for e in edges]
+    front = max(depth)
+    return [e for e, d in zip(edges, depth) if d >= front - 2.6]
+
+
+def panel_edge_indices(ring, fdir: str, tile_w: float | None) -> set[int]:
+    """Indices of the walls an AI panel really covers; the shell keeps exactly these walls free of proud trim."""
+    edges = select_panel_edges(ring, fdir)
+    return {e[0] for e in (front_panel_edges(edges, fdir) if tile_w is None else edges)}
 
 
 def _make_atlas_mat(name: str, alb_path: Path, nor_path: Path):
@@ -895,35 +986,18 @@ def main():
 
         slot = slot_lookup[tex_id]
         openings = slot["openings"]
-        notes = _load_override_notes(bid)
+        override = _load_override(bid)
+        notes = str(override.get("notes") or "")
         note_storeys = storeys_from_notes(notes)
         su0, sv0, su1, sv1 = slot["u0"], slot["v0"], slot["u1"], slot["v1"]
         su_span = su1 - su0
         sv_span = sv1 - sv0
         tex_ar = slot["tex_ar"]
 
-        # Exact PortlandMaps eave height & DEM ground elevation (identical to build_v9_ai_hero_facades.py)
-        avg_h_ft, max_h_ft, stories = p.get("AVG_HEIGHT"), p.get("MAX_HEIGHT"), p.get("NUM_STORY")
-        avg_h = (
-            float(avg_h_ft) * FT_TO_M
-            if (avg_h_ft and avg_h_ft > 3.0)
-            else (float(stories) * 3.2 if (stories and stories > 0) else 5.0)
-        )
-        max_h = min(float(max_h_ft) * FT_TO_M if (max_h_ft and max_h_ft > 3.0) else avg_h, avg_h + 6.5)
-        roof_type = (p.get("ROOF_TYPE") or "").lower()
-        use = (p.get("BLDG_USE") or "").lower()
-        is_sf = ("single family" in use) or ("residential" in use and "multi" not in use)
-        is_pitched = ("pitch" in roof_type or "shingle" in roof_type or (is_sf and max_h <= 11.5)) and max_h >= 3.2
-        z_eave_h = max(2.8, avg_h * 0.88) if is_pitched else max(3.0, avg_h)
-
+        heights = building_heights(p, abs(signed_area_2d(ring)), override)
+        z_eave_h = heights["eave"]
+        lifted = z_eave_h > heights["lidar_eave"] + 0.01
         bldg_storeys, storey_src = detect_building_storeys(p, notes)
-        lifted = False
-        if args.lift_eaves and bldg_storeys > 1:
-            want = min(bldg_storeys, MAX_STOREYS) * STOREY_M
-            if max_h_ft and max_h_ft > 3.0:
-                want = min(want, float(max_h_ft) * FT_TO_M)
-            lifted = want > z_eave_h
-            z_eave_h = max(z_eave_h, want)
 
         corner_zs = [dem.sample(x, y) for x, y in ring]
         z_ground = sum(corner_zs) / len(corner_zs)
@@ -931,25 +1005,7 @@ def main():
         z_top = z_ground + z_eave_h
         H_wall = max(0.5, z_top - z_bot)
 
-        # Find street-facing footprint edges (strict 0.65 first, relaxed 0.45 fallback for oblique lots)
-        n = len(ring)
-        matched_edges = []
-        for thresh in (0.65, 0.45):
-            for i in range(n):
-                ni = (i + 1) % n
-                x0, y0 = ring[i]
-                x1, y1 = ring[ni]
-                dx, dy = x1 - x0, y1 - y0
-                L = math.hypot(dx, dy)
-                if L < 1.2:
-                    continue
-                # CCW ring -> outward normal is (+dy/L, -dx/L)
-                nx, ny = dy / L, -dx / L
-                if _face_matches(nx, ny, fdir, thresh=thresh):
-                    matched_edges.append((L, x0, y0, x1, y1, nx, ny))
-            if matched_edges:
-                break
-
+        matched_edges = select_panel_edges(ring, fdir)
         if not matched_edges:
             continue
 
@@ -971,49 +1027,23 @@ def main():
         plans = []
         if tile_w is None:
             # Continuous stepped-front multi-segment UV mapping across ALL 4 cardinal directions!
-            if fdir == "E":
-                front_x = max(0.5 * (e[1] + e[3]) for e in matched_edges)
-                front_edges = [e for e in matched_edges if 0.5 * (e[1] + e[3]) >= front_x - 2.6]
-                s_vals = [e[2] for e in front_edges] + [e[4] for e in front_edges]
-                s_min, s_max = min(s_vals), max(s_vals)
-                span_m = max(1.0, s_max - s_min)
-                s_fn = lambda px, py: (py - s_min) / span_m
-            elif fdir == "W":
-                front_x = min(0.5 * (e[1] + e[3]) for e in matched_edges)
-                front_edges = [e for e in matched_edges if 0.5 * (e[1] + e[3]) <= front_x + 2.6]
-                s_vals = [e[2] for e in front_edges] + [e[4] for e in front_edges]
-                s_min, s_max = min(s_vals), max(s_vals)
-                span_m = max(1.0, s_max - s_min)
-                s_fn = lambda px, py: (s_max - py) / span_m
-            elif fdir == "N":
-                front_y = max(0.5 * (e[2] + e[4]) for e in matched_edges)
-                front_edges = [e for e in matched_edges if 0.5 * (e[2] + e[4]) >= front_y - 2.6]
-                # Facing North (+Y): viewer looks South (-Y), so left-to-right is East->West (+X -> -X)!
-                s_vals = [e[1] for e in front_edges] + [e[3] for e in front_edges]
-                s_min, s_max = min(s_vals), max(s_vals)
-                span_m = max(1.0, s_max - s_min)
-                s_fn = lambda px, py: (s_max - px) / span_m
-            elif fdir == "S":
-                front_y = min(0.5 * (e[2] + e[4]) for e in matched_edges)
-                front_edges = [e for e in matched_edges if 0.5 * (e[2] + e[4]) <= front_y + 2.6]
-                # Facing South (-Y): viewer looks North (+Y), so left-to-right is West->East (-X -> +X)!
-                s_vals = [e[1] for e in front_edges] + [e[3] for e in front_edges]
-                s_min, s_max = min(s_vals), max(s_vals)
-                span_m = max(1.0, s_max - s_min)
-                s_fn = lambda px, py: (px - s_min) / span_m
+            front_edges = front_panel_edges(matched_edges, fdir)
+            # Left-to-right as the viewer sees the wall: E walls run +Y, W walls -Y, N walls -X, S and corner walls +X
+            axis = 1 if fdir in ("E", "W") else 0
+            s_vals = [e[2 + axis] for e in front_edges] + [e[4 + axis] for e in front_edges]
+            s_min, s_max = min(s_vals), max(s_vals)
+            span_m = max(1.0, s_max - s_min)
+            if fdir in ("W", "N"):
+                s_fn = lambda px, py: (s_max - (px, py)[axis]) / span_m
             else:
-                front_edges = matched_edges
-                s_vals = [e[1] for e in front_edges] + [e[3] for e in front_edges]
-                s_min, s_max = min(s_vals), max(s_vals)
-                span_m = max(1.0, s_max - s_min)
-                s_fn = lambda px, py: (px - s_min) / span_m
+                s_fn = lambda px, py: ((px, py)[axis] - s_min) / span_m
 
             plan = plan_facade_uv(tex_ar, openings, note_storeys, span_m, H_wall)
             plans.append(plan)
             n_tiles = plan["n_tiles"]
             av1 = sv0 + sv_span * plan["v_hi"]
 
-            for L, x0, y0, x1, y1, nx, ny in front_edges:
+            for _, L, x0, y0, x1, y1, nx, ny in front_edges:
                 s0 = max(0.0, min(1.0, s_fn(x0, y0)))
                 s1 = max(0.0, min(1.0, s_fn(x1, y1)))
                 # Split the edge wherever a repeat starts so every quad stays inside its atlas slot
@@ -1034,7 +1064,7 @@ def main():
                     total_quads += 1
         else:
             # Wide commercial/apartment walls: every edge is fitted alone and repeats the texture at its own aspect ratio
-            for L, x0, y0, x1, y1, nx, ny in matched_edges:
+            for _, L, x0, y0, x1, y1, nx, ny in matched_edges:
                 plan = plan_facade_uv(tex_ar, openings, note_storeys, L, H_wall)
                 plans.append(plan)
                 n_tiles = plan["n_tiles"]
@@ -1084,7 +1114,7 @@ def main():
             })
 
     print(
-        f"  V16 fit: {n_storey_cropped} storey-cropped, {n_repeated} repeated across wide walls, {n_lifted} eaves lifted, "
+        f"  V16 fit: {n_storey_cropped} storey-cropped, {n_repeated} repeated across wide walls, {n_lifted} eaves raised to full storeys, "
         f"{col_stats['skipped_3d_hero']} left to 3D heroes",
         flush=True,
     )
@@ -1159,7 +1189,6 @@ def main():
             "qc_min": args.qc_min,
             "image_format": args.image_format,
             "outward_offset_m": OUTWARD_OFFSET_M,
-            "lift_eaves": args.lift_eaves,
             "hero_exclusions": exclusions,
         },
         "bounds_xy": {"xmin": xmin, "ymin": ymin, "xmax": xmax, "ymax": ymax},

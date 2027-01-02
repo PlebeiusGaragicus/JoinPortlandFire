@@ -11,7 +11,10 @@
 Writes docs/play/data/sim_runtime_web.json, docs/play/assets/*.glb and docs/play/assets/manifest.json.
 Never writes docs/play/index.html, docs/play/sw.js or docs/play/src/.
 
-Stale GLBs are compressed (Draco + WebP) in ONE headless Blender, which runs this same file with --blender-batch.
+Stale GLBs are compressed (Draco + WebP) in ONE headless Blender, which runs this same file with --blender-batch. A GLB is
+stale when its source is newer or when its settings in CURATED differ from the "recipe" the manifest recorded for it.
+
+Manifest tiers, in streaming order: core (before the first frame), world (the real city), fleet, landmarks.
 
 World axes are Godot's and Three.js's: x east, y up, z south, metres, origin at Station 9. Only the DEM grid is indexed
 by north: row 0 is ymin, and y = -z (see WorldData._sample_dem).
@@ -22,6 +25,7 @@ import argparse
 import json
 import math
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -29,6 +33,7 @@ import sys
 import tempfile
 import time
 import zlib
+from array import array
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -44,16 +49,26 @@ BLENDER = os.environ.get("BLENDER", "/Applications/Blender.app/Contents/MacOS/Bl
 
 VERSION = "V16"
 CORE_BUDGET_BYTES = 4_000_000       # what a cold load fetches before the first playable frame
+MAX_GLB_BYTES = 18_000_000          # per file. GitHub warns at 50 MB and refuses 100 MB
+EXPORT_REV = 2                      # raise it when the Blender pass itself changes, to recompress everything once
+TIERS = {"core": "core", "world": "world", "fleet": "fleet", "landmarks": "landmark"}       # manifest key: asset tier
+HERO_SPECS_GD = GODOT / "scripts" / "portland_v16_hero_landmarks.gd"
 LEGACY_GODOT = ("index.pck.part0", "index.pck.part1", "index.pck.part2", "index.wasm", "index.js",
                 "index.audio.worklet.js", "index.audio.position.worklet.js", "index.png")
 
 # ------------------------------------------------------------------------------------------------ assets
 
 
-def _asset(tier, name, label, color, folder="assets_v4", tex=512, quality=78, decimate=1.0, airbags=False, src_name=None):
+def _asset(tier, name, label, color, folder="assets_v4", tex=512, quality=78, decimate=1.0, airbags=False, src_name=None,
+           world_pos=False, preserve_skin=False):
+    """world_pos: modelled in world metres, always 16-bit positions. preserve_skin: fail unless the skeleton survives."""
     return {"id": name, "tier": tier, "label": label, "default_color": color, "src": GODOT / folder / f"{src_name or name}.glb",
             "dst": WEB_ASSETS / f"{name}.glb", "max_tex_px": tex, "webp_quality": quality, "decimate_ratio": decimate,
-            "strip_airbags": airbags}
+            "strip_airbags": airbags, "world_pos": world_pos, "preserve_skin": preserve_skin}
+
+
+def _world(name, label, color, tex=1024, quality=80, **more):
+    return _asset("world", name, label, color, tex=tex, quality=quality, **more)
 
 
 def _car(name, label, color, decimate=0.75):
@@ -62,12 +77,24 @@ def _car(name, label, color, decimate=0.75):
 
 CURATED = [
     # Core: fetched before the first frame (real Poly Haven PBR Station 9 + sculpted PF&R firefighter!)
-    _asset("core", "station9_hero", "Portland Fire Station 9", "#9c4a36", "assets_v4", tex=512, quality=74, src_name="station9_v4_pbr"),
+    _asset("core", "station9_hero", "Portland Fire Station 9", "#9c4a36", "assets_v4", tex=1024, quality=80, src_name="station9_v4_pbr"),
     _asset("core", "station9_bay1_door", "Station 9 Bay 1 Door", "#b3201f", "assets"),
     _asset("core", "engine9_exterior_pierce", "Engine 9 (Pierce Enforcer)", "#b3141a", tex=1024, quality=82),
     _asset("core", "firefighter_player", "PF&R Firefighter", "#c9a24b", "assets_v4", tex=512, quality=78, src_name="firefighter_male"),
     _asset("core", "fire_hydrant_real", "Fire Hydrant", "#d9a81e"),
-    # Fleet: streamed after the first frame
+    # World: streamed right after the core, replaces the procedural terrain, roads, houses and trees
+    _world("terrain_roads_v4", "HD Ortho Terrain", "#5f6b4a", world_pos=True),
+    _world("roads_v7_seamless", "PBOT Roads", "#3d3f42", world_pos=True),
+    _world("pbot_sidewalks_v4", "PBOT Sidewalks & Verges", "#a8a69f", world_pos=True),
+    _world("buildings_inner_v4", "Walk-in Houses", "#b9a98c", tex=512, quality=76, world_pos=True),
+    _world("buildings_inner_roofs_v4", "House Roofs", "#4a4744", tex=512, quality=76, world_pos=True),
+    _world("v10_tree_douglas_fir", "Douglas Fir", "#2f4a2c", tex=512, decimate=0.80),
+    _world("v10_tree_bigleaf_maple", "Bigleaf Maple", "#4f7236", tex=512, decimate=0.80),
+    _world("v10_tree_flowering_cherry", "Flowering Cherry", "#e3b3c0", tex=512, decimate=0.80),
+    _world("v10_tree_oregon_oak", "Oregon White Oak", "#556b35", tex=512, decimate=0.80),
+    _world("engine9_cockpit_aaa", "Engine 9 Cab Interior", "#2a2b2e", quality=82, decimate=0.85),
+    _world("v15_skeleton_citizen", "Portland Citizen", "#56616e", tex=512, preserve_skin=True),
+    # Fleet: streamed after the world
     _asset("fleet", "v15_trimet_walkin_bus", "TriMet Bus", "#1f4e8c", tex=1024),
     _asset("fleet", "v15_ppb_interceptor", "PPB Interceptor", "#f2f3f5", decimate=0.80),
     _asset("fleet", "v15_ppb_sert_bearcat", "PPB SERT BearCat", "#23272b", decimate=0.80),
@@ -87,22 +114,56 @@ CURATED = [
     _car("tesla_modely", "Tesla Model Y", "#e9ebed", 0.80),
     _car("tesla_cybercab", "Tesla Cybercab", "#b59a63", 0.80),
     # Landmarks and props
-    _asset("landmark", "v15_fred_meyer_hero", "Fred Meyer Hawthorne", "#e2dbcb", decimate=0.55),
+    _asset("landmark", "v15_fred_meyer_hero", "Fred Meyer Hawthorne", "#e2dbcb", tex=1024, quality=80, decimate=0.85, world_pos=True),
     _asset("landmark", "v15_portland_bins_dumpsters", "Bins & Dumpsters", "#2f5d3a", decimate=0.85),
     _asset("landmark", "v15_portland_utility_meters", "Utility Meters", "#8e9499"),
 ]
 
 
+LANDMARK_GLOBS = ("v16_hero_*.glb", "v16_*_hero.glb", "v16_landmark_*.glb")
+
+
+def hero_specs():
+    """{GLB id: (name, [x0, z0, x1, z1])} from HERO_SPECS in portland_v16_hero_landmarks.gd, the desktop app's own table."""
+    if not HERO_SPECS_GD.is_file():
+        return {}
+    specs, name, glb = {}, None, None
+    for line in HERO_SPECS_GD.read_text(encoding="utf-8").splitlines():
+        if m := re.match(r'\s*"name":\s*"(.+)",', line):
+            name = m[1]
+        elif m := re.match(r'\s*"glb":\s*"res://.*/(\w+)\.glb"', line):
+            glb = m[1]
+        elif (m := re.match(r'\s*"shell_cut":\s*Rect2\(([^)]*)\)', line)) and glb:
+            x, z, w, d = (float(v) for v in m[1].split(","))
+            specs[glb] = (name, [num(x), num(z), num(x + w), num(z + d)])
+            glb = None
+    return specs
+
+
 def asset_list():
-    """The curated list plus every v16_*_hero / v16_landmark_* GLB, whether it is in the sources or already published."""
-    assets = list(CURATED)
+    """The curated list plus every v16 landmark GLB, whether it is in the sources or already published."""
+    assets, specs = list(CURATED), hero_specs()
     known = {a["id"] for a in assets}
-    found = {p.stem for folder in (GODOT / "assets_v4", WEB_ASSETS) for pattern in ("v16_*_hero.glb", "v16_landmark_*.glb")
-             for p in folder.glob(pattern)}
+    found = {p.stem for folder in (GODOT / "assets_v4", WEB_ASSETS) for pattern in LANDMARK_GLOBS for p in folder.glob(pattern)}
     for name in sorted(found - known):
-        label = name[4:].replace("landmark_", "").replace("_hero", "").replace("_", " ").title()
-        assets.append(_asset("landmark", name, label, "#b8b2a6", decimate=0.65))
+        label = re.sub(r"^(hero|landmark)_|_hero$", "", name[4:]).replace("_", " ").title()
+        assets.append(_asset("landmark", name, specs[name][0] if name in specs else label, "#b8b2a6", tex=1024, quality=80,
+                             decimate=0.85, world_pos=True))
     return assets
+
+
+def recipe(asset, no_decimate=False):
+    """The settings a GLB was compressed with. A changed recipe makes the published copy stale."""
+    return (f"r{EXPORT_REV} tex{asset['max_tex_px']} q{asset['webp_quality']} "
+            f"d{1.0 if no_decimate else asset['decimate_ratio']:.2f}{' world' if asset['world_pos'] else ''}"
+            f"{' skin' if asset['preserve_skin'] else ''}")
+
+
+def published_recipes():
+    try:
+        return {e["id"]: e.get("recipe") for e in json.loads(MANIFEST.read_text(encoding="utf-8"))["assets"]}
+    except (OSError, ValueError, KeyError, TypeError):
+        return {}
 
 
 def read_glb(path):
@@ -121,7 +182,39 @@ def read_glb(path):
         colored += "COLOR_0" in prim["attributes"]
     return {"tris": tris, "extent": extent, "colored": colored, "extensions": set(g.get("extensionsUsed", [])),
             "mesh_nodes": {n.get("name", "") for n in g.get("nodes", []) if "mesh" in n},
+            "skins": len(g.get("skins", [])), "animations": len(g.get("animations", [])),
+            "joints": {g["nodes"][j].get("name", "") for s in g.get("skins", []) for j in s["joints"]},
+            "skinned_prims": sum("JOINTS_0" in p["attributes"] for m in g.get("meshes", []) for p in m["primitives"]),
             "image_types": {i.get("mimeType") for i in g.get("images", [])}}
+
+
+def uv_span(path):
+    """Largest UV range of any primitive, in texture repeats. A road chunk repeats its asphalt over 1000 times."""
+    data = Path(path).read_bytes()
+    size = struct.unpack_from("<I", data, 12)[0]
+    g, start, span = json.loads(data[20:20 + size]), 28 + size, 1.0
+    used = {i for m in g.get("meshes", []) for p in m["primitives"] for k, i in p["attributes"].items() if k.startswith("TEXCOORD_")}
+    for acc in (g["accessors"][i] for i in used):
+        if acc["componentType"] != 5126 or "bufferView" not in acc or not acc["count"]:
+            continue        # normalised integers stay within 0..1
+        view = g["bufferViews"][acc["bufferView"]]
+        step = view.get("byteStride", 8) // 4
+        at = start + view.get("byteOffset", 0) + acc.get("byteOffset", 0)
+        floats = array("f", data[at:at + ((acc["count"] - 1) * step + 2) * 4])
+        for axis in (floats[0::step], floats[1::step]):
+            span = max(span, max(axis) - min(axis))
+    return span
+
+
+def draco_bits(asset, info):
+    """(position, texcoord) bits. Draco quantises each primitive over its own range, so large ranges need more of them.
+
+    Positions: 14 bits is 4 mm over 64 m but 4 cm over 634 m. UVs: half a texel, since 12 bits over 1700 repeats would be
+    almost half a texture per step.
+    """
+    position = 16 if asset["world_pos"] or info["extent"] > 64.0 else 14
+    texels = uv_span(asset["src"]) * asset["max_tex_px"]
+    return position, min(22, max(12, math.ceil(math.log2(texels * 2))))
 
 
 def check_export(asset):
@@ -141,73 +234,111 @@ def check_export(asset):
         bad.append("textures are missing")
     if src["colored"] and not dst["colored"]:
         bad.append("vertex colours are missing")
+    if src["skins"] or asset["preserve_skin"]:
+        if not dst["skins"] or dst["skinned_prims"] < src["skinned_prims"]:
+            bad.append(f"skinning lost ({dst['skinned_prims']} of {src['skinned_prims']} skinned primitives)")
+        if src["joints"] - dst["joints"]:
+            bad.append("lost bones " + ", ".join(sorted(src["joints"] - dst["joints"])[:6]))
+    if dst["animations"] < src["animations"]:
+        bad.append(f"{dst['animations']} of {src['animations']} animations left")
+    if asset["dst"].stat().st_size >= MAX_GLB_BYTES:
+        bad.append(f"{asset['dst'].stat().st_size / 1e6:.1f} MB, the limit is {MAX_GLB_BYTES / 1e6:.0f} MB")
     return bad
 
 
 def sync_glbs(assets, force, no_decimate, dry_run):
     """Compresses what is missing or out of date. Returns the number of failures."""
-    stale = []
+    stale, failures, recorded = [], 0, published_recipes()
     for a in assets:
         if not a["src"].is_file():
             state = "keeping the published copy" if a["dst"].is_file() else "skipped"
             print(f"  notice: {a['src'].relative_to(ROOT)} does not exist, {state}")
-        elif force or not a["dst"].is_file() or a["dst"].stat().st_mtime < a["src"].stat().st_mtime:
-            stale.append(a)
+            continue
+        if not a["dst"].is_file():
+            reason = "new"
+        elif a["dst"].stat().st_mtime < a["src"].stat().st_mtime:
+            reason = "source changed"
+        elif recorded.get(a["id"]) != recipe(a, no_decimate):
+            reason = "settings changed"
+        elif force:
+            reason = "forced"
+        else:
+            continue
+        try:
+            a["info"] = read_glb(a["src"])
+            a["bits"] = draco_bits(a, a["info"])
+        except (ValueError, KeyError, struct.error) as e:       # most likely still being written by its build script
+            failures += 1
+            print(f"  FAILED {a['id']}: unreadable source ({e})")
+            continue
+        if a["preserve_skin"] and not a["info"]["skins"]:
+            failures += 1
+            print(f"  FAILED {a['id']}: the source has no skeleton to preserve")
+            continue
+        a["reason"] = reason
+        stale.append(a)
     print(f"  {len(stale)} of {len(assets)} GLBs to compress")
     if not stale:
-        return 0
+        return failures
     if dry_run:
         for a in stale:
-            print(f"    would compress {a['id']} ({a['src'].stat().st_size / 1e6:.2f} MB, {a['tier']})")
-        return 0
+            print(f"    {a['tier']:<8} {a['id']}: {a['src'].stat().st_size / 1e6:.2f} MB, {a['info']['tris']} tris, "
+                  f"{a['info']['extent']:.0f} m, {recipe(a, no_decimate)}, Draco {a['bits'][0]}-bit xyz {a['bits'][1]}-bit uv"
+                  f"{', ' + str(len(a['info']['joints'])) + ' bones' if a['info']['skins'] else ''} ({a['reason']})")
+        return failures
     if not os.access(BLENDER, os.X_OK):
         sys.exit(f"Blender is missing at {BLENDER}. Set BLENDER=/path/to/Blender, or pass --skip-glb.")
     WEB_ASSETS.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="st9_web_glb_") as tmp:
         jobs = []
         for a in stale:
-            # Draco quantises each primitive over its own extent: 14 bits is 4 mm over 64 m but 4 cm over 634 m
-            bits = 14 if read_glb(a["src"])["extent"] <= 64.0 else 16
             jobs.append({"src": str(a["src"]), "dst": str(a["dst"]), "max_tex_px": a["max_tex_px"], "webp_quality": a["webp_quality"],
                          "decimate_ratio": 1.0 if no_decimate else a["decimate_ratio"], "strip_airbags": a["strip_airbags"],
-                         "position_bits": bits})
+                         "position_bits": a["bits"][0], "texcoord_bits": a["bits"][1],
+                         "skinned": a["preserve_skin"] or a["info"]["skins"] > 0, "landmark": a["tier"] == "landmark"})
         batch = Path(tmp) / "batch.json"
         batch.write_text(json.dumps({"tmp": tmp, "jobs": jobs}))
         code = subprocess.run([BLENDER, "--background", "--factory-startup", "--python-exit-code", "1", "--python",
                                str(Path(__file__).resolve()), "--", "--blender-batch", str(batch)], cwd=ROOT).returncode
         done_file = Path(tmp) / "done.json"
         done = set(json.loads(done_file.read_text())) if done_file.is_file() else set()
-    failures = 0
+    blender_failures = 0
     for a in stale:
         problems = check_export(a) if str(a["dst"]) in done else ["not exported, see the Blender log above"]
         if problems:
-            failures += 1
+            blender_failures += 1
             print(f"  FAILED {a['id']}: {'; '.join(problems)}")
             if str(a["dst"]) in done:
                 a["dst"].unlink()       # so the next run tries again
-    if code and not failures:
-        failures = 1
+        else:
+            a["recipe"] = recipe(a, no_decimate)
+    if code and not blender_failures:
+        blender_failures = 1
         print(f"  FAILED: Blender exited with code {code}")
-    return failures
+    return failures + blender_failures
 
 
 def write_manifest(assets, sha, now, dry_run):
+    """Lists every published GLB. Returns how many of them are too large to push."""
+    recorded = published_recipes()      # a GLB that was not recompressed in this run keeps the recipe it was made with
     entries = [{"id": a["id"], "file": a["dst"].name, "tier": a["tier"], "bytes": a["dst"].stat().st_size, "label": a["label"],
-                "default_color": a["default_color"]} for a in assets if a["dst"].is_file()]
-    core = sum(e["bytes"] for e in entries if e["tier"] == "core")
-    total = sum(e["bytes"] for e in entries)
-    if not dry_run:
-        write_json(MANIFEST, {
-            "version": VERSION, "git_sha": sha, "updated_at": now,
-            "core_bytes": core, "total_bytes": total,
-            "core": [e for e in entries if e["tier"] == "core"],
-            "fleet": [e for e in entries if e["tier"] == "fleet"],
-            "landmarks": [e for e in entries if e["tier"] == "landmark"],
-            "assets": entries,
-        }, indent=1)
-    print(f"  manifest: {len(entries)} GLBs, core {core / 1e6:.2f} MB, total {total / 1e6:.2f} MB")
+                "default_color": a["default_color"], "recipe": a.get("recipe", recorded.get(a["id"]))}
+               for a in assets if a["dst"].is_file()]
+    tiers = {key: [e for e in entries if e["tier"] == tier] for key, tier in TIERS.items()}
+    core, total = (sum(e["bytes"] for e in rows) for rows in (tiers["core"], entries))
+    if dry_run:
+        print("  known: " + ", ".join(f"{sum(a['tier'] == tier for a in assets)} {key}" for key, tier in TIERS.items()))
+    else:
+        write_json(MANIFEST, {"version": VERSION, "git_sha": sha, "updated_at": now, "core_bytes": core, "total_bytes": total,
+                              **tiers, "assets": entries}, indent=1)
+    print(f"  {'published now' if dry_run else 'manifest'}: {len(entries)} GLBs ("
+          + ", ".join(f"{len(rows)} {key}" for key, rows in tiers.items()) + f"), core {core / 1e6:.2f} MB, total {total / 1e6:.2f} MB")
     if core > CORE_BUDGET_BYTES:
         print(f"  WARNING: core tier is over its {CORE_BUDGET_BYTES / 1e6:.0f} MB cold-load budget")
+    oversized = [e for e in entries if e["bytes"] >= MAX_GLB_BYTES]
+    for e in oversized:
+        print(f"  FAILED {e['id']}: {e['bytes'] / 1e6:.1f} MB published, the limit is {MAX_GLB_BYTES / 1e6:.0f} MB per file")
+    return len(oversized)
 
 
 # ------------------------------------------------------------------------------------------------ world data
@@ -215,6 +346,8 @@ def write_manifest(assets, sha, now, dry_run):
 WEB_DEM_N = 96
 ST9_RECT = (-26.0, -14.5, 4.0, 9.0)             # walls of station9_hero.glb: x0, z0, x1, z1
 FM_RECT = (-163.9, -322.5, -48.2, -162.3)       # bounds of v15_fred_meyer_hero.glb: store, roof deck and north lot
+INNER_RADIUS_M = 440                            # the web client's switch-over radius between real houses and fallback boxes
+INNER_MESH_RADIUS_M = 390                       # build_v4_pbr_world.py puts a house in buildings_inner_v4.glb up to this far out
 LIMITS = {"buildings": (1000, 1100.0), "trees": (900, 950.0), "streetlights": (260, 950.0), "businesses": (180, 950.0)}
 
 
@@ -286,6 +419,23 @@ def web_trees(inst):
     return [[num(x), num(y), num(z), num(h), conifer] for x, y, z, h, conifer in closest(rows, "trees", 0, 2)]
 
 
+def hero_rects(assets, planned):
+    """World XZ rects [x0, z0, x1, z1] that a published hero GLB fills, so nothing else is drawn there.
+
+    planned also counts heroes that are about to be compressed (dry run).
+    """
+    known = {"station9_hero": list(ST9_RECT), "v15_fred_meyer_hero": list(FM_RECT), **{k: rect for k, (_, rect) in hero_specs().items()}}
+    rects = []
+    for a in assets:
+        if not (a["dst"].is_file() or planned and a["src"].is_file()):
+            continue
+        if a["id"] in known:
+            rects.append({"id": a["id"], "rect": known[a["id"]]})
+        elif a["id"].startswith("v16_"):
+            print(f"  WARNING: {a['id']} has no shell_cut in {HERO_SPECS_GD.name}, so old buildings will show inside it")
+    return rects
+
+
 def hero_placements(z0):
     """Mount points, as in main.gd and portland_hero_landmarks.gd.
 
@@ -304,7 +454,7 @@ def hero_placements(z0):
     }
 
 
-def build_web_data(sha, now):
+def build_web_data(sha, now, assets, planned):
     names = ("sim_runtime.json", "sim_v4_instances.json", "portland_v15_businesses.json")
     missing = [n for n in names if not (DATA / n).is_file()]
     if missing:
@@ -327,6 +477,8 @@ def build_web_data(sha, now):
                               "eta_min": num(t["eta_min"], 2), "dist_km": num(t["dist_km"], 2)} for t in rt["dispatch_targets"]],
         "street_names": [[num(x), num(z), name] for x, z, name in rt["street_names"]],
         "hero_placements": hero_placements(z0),
+        "inner_radius_m": INNER_RADIUS_M, "inner_mesh_radius_m": INNER_MESH_RADIUS_M,
+        "hero_rects": hero_rects(assets, planned),
     }
 
 
@@ -339,10 +491,10 @@ def write_json(path, obj, indent=None):
     os.replace(tmp, path)
 
 
-def sync_data(sha, now, dry_run):
-    data = build_web_data(sha, now)
+def sync_data(sha, now, assets, planned, dry_run):
+    data = build_web_data(sha, now, assets, planned)
     counts = ", ".join(f"{len(data[k])} {k}" for k in ("buildings", "trees", "hydrants", "streetlights", "businesses",
-                                                       "traffic_lanes", "dispatch_targets", "street_names"))
+                                                       "traffic_lanes", "dispatch_targets", "street_names", "hero_rects"))
     print(f"  {counts}, DEM {data['dem']['nx']} x {data['dem']['ny']}")
     if dry_run:
         print(f"  would write {WEB_JSON.relative_to(ROOT)}")
@@ -390,6 +542,8 @@ def sync_desktop(dry_run):
 # ------------------------------------------------------------------------------------------------ inside Blender
 
 MAX_DEVIATION_M = 0.03      # no original vertex may end up further than this from the decimated surface
+LANDMARK_DEVIATION_M = 0.01
+SIGNAGE = re.compile(r"sign|marquee|letter|logo|mural|neon|atlas|emissive|storefront", re.I)
 
 
 def _tris(mesh):
@@ -418,7 +572,7 @@ def _weld(mesh):
     bm.free()
 
 
-def _decimate(bpy, obj, ratio):
+def _decimate(bpy, obj, ratio, tolerance):
     """Decimates one mesh, more gently if the shape suffers. Leaves it untouched if even that is too much."""
     original, colour = obj.data, obj.data.color_attributes.render_color_index
     before, scale = _tris(original), max(abs(s) for s in obj.matrix_world.to_scale())
@@ -435,7 +589,7 @@ def _decimate(bpy, obj, ratio):
         obj.data.set_sharp_from_angle(angle=math.radians(35.0))
         if colour >= 0:
             obj.data.color_attributes.render_color_index = colour
-        if 0 < _tris(obj.data) < before and _deviation(original, obj.data, scale) <= MAX_DEVIATION_M:
+        if 0 < _tris(obj.data) < before and _deviation(original, obj.data, scale) <= tolerance:
             name = original.name
             if original.users == 0:
                 bpy.data.meshes.remove(original)
@@ -443,7 +597,7 @@ def _decimate(bpy, obj, ratio):
             return
         rejected, obj.data = obj.data, original
         bpy.data.meshes.remove(rejected)
-    print(f"    {obj.name}: kept at full detail, decimation moved its surface by more than {MAX_DEVIATION_M * 100:.0f} cm")
+    print(f"    {obj.name}: kept at full detail, decimation moved its surface by more than {tolerance * 100:.0f} cm")
 
 
 def _shrink_images(bpy, limit, folder):
@@ -466,14 +620,26 @@ def _shrink_images(bpy, limit, folder):
         small.name = name
 
 
-def _export(bpy, path, job):
+def _is_rigged(obj):
+    return obj.type == "ARMATURE" or len(obj.vertex_groups) > 0 or any(m.type == "ARMATURE" for m in obj.modifiers)
+
+
+def _has_signage(obj):
+    """Collapsing edges smears the UVs of lettering, so these meshes stay whole."""
+    return any(SIGNAGE.search(n) for n in (obj.name, *(m.name for m in obj.data.materials if m)))
+
+
+def _export(bpy, path, job, rigged):
+    # Applying modifiers would bake the armature's pose into the mesh and drop the skin
     wanted = dict(
-        export_format="GLB", export_yup=True, export_apply=True, export_texcoords=True, export_normals=True, export_materials="EXPORT",
+        export_format="GLB", export_yup=True, export_apply=not rigged, export_skins=True, export_animations=True,
+        export_texcoords=True, export_normals=True, export_materials="EXPORT",
         export_image_format="WEBP", export_image_quality=job["webp_quality"], export_jpeg_quality=job["webp_quality"],
         # COLOR_0 as it was in the source. "All colours" would add a white COLOR_0 in front and hide Fred Meyer's paint.
         export_vertex_color="ACTIVE", export_all_vertex_colors=False, export_active_vertex_color_when_no_material=False,
         export_draco_mesh_compression_enable=True, export_draco_mesh_compression_level=6,
-        export_draco_position_quantization=job["position_bits"], export_draco_normal_quantization=10, export_draco_texcoord_quantization=12)
+        export_draco_position_quantization=job["position_bits"], export_draco_normal_quantization=10,
+        export_draco_texcoord_quantization=job["texcoord_bits"])
     known = set(bpy.ops.export_scene.gltf.get_rna_type().properties.keys())
     ignored = sorted(set(wanted) - known)
     if ignored:
@@ -483,20 +649,22 @@ def _export(bpy, path, job):
 
 def _run_job(bpy, job, folder):
     bpy.ops.wm.read_factory_settings(use_empty=True)        # a reused scene breaks glTF materials in Blender 5.3
-    bpy.ops.import_scene.gltf(filepath=job["src"])
+    # Bones keep the axes they have in the file, and no helper mesh is added to draw them with
+    bpy.ops.import_scene.gltf(filepath=job["src"], **({"bone_heuristic": "BLENDER", "disable_bone_shape": True} if job["skinned"] else {}))
     if job["strip_airbags"]:
         for obj in [o for o in bpy.data.objects if o.name.startswith("Airbag")]:
             bpy.data.objects.remove(obj, do_unlink=True)
     bpy.context.view_layer.update()
     meshes = [o for o in bpy.data.objects if o.type == "MESH"]
     before = sum(_tris(o.data) for o in meshes)
-    if job["decimate_ratio"] < 1.0:
+    rigged = job["skinned"] or any(_is_rigged(o) for o in bpy.data.objects)
+    if job["decimate_ratio"] < 1.0 and not rigged:
         for obj in meshes:
-            if _tris(obj.data) > 400 and not obj.data.shape_keys and not obj.vertex_groups:
-                _decimate(bpy, obj, job["decimate_ratio"])
+            if _tris(obj.data) > 400 and not obj.data.shape_keys and not (job["landmark"] and _has_signage(obj)):
+                _decimate(bpy, obj, job["decimate_ratio"], LANDMARK_DEVIATION_M if job["landmark"] else MAX_DEVIATION_M)
     _shrink_images(bpy, job["max_tex_px"], folder)
     out = os.path.join(folder, "out.glb")
-    _export(bpy, out, job)
+    _export(bpy, out, job, rigged)
     os.makedirs(os.path.dirname(job["dst"]), exist_ok=True)
     shutil.copyfile(out, job["dst"] + ".tmp")
     os.replace(job["dst"] + ".tmp", job["dst"])
@@ -547,16 +715,16 @@ def main():
     failures = 0
 
     print(f"Station 9 release sync, {VERSION} {sha}{' (dry run)' if args.dry_run else ''}")
-    print("World data")
-    sync_data(sha, now, args.dry_run)
+    assets = asset_list()
     if not args.data_only:
         print("Web GLBs")
-        assets = asset_list()
         if args.skip_glb:
             print("  compression skipped")
         else:
             failures += sync_glbs(assets, args.force, args.no_decimate, args.dry_run)
-        write_manifest(assets, sha, now, args.dry_run)
+        failures += write_manifest(assets, sha, now, args.dry_run)
+    print("World data")      # after the GLBs: hero_rects may only list heroes that were really published
+    sync_data(sha, now, assets, args.dry_run and not (args.skip_glb or args.data_only), args.dry_run)
     print("Legacy Godot web build")
     if args.keep_legacy_godot or failures:
         print("  kept" + (" because of the failures above" if failures else ""))
