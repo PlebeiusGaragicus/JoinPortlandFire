@@ -244,6 +244,71 @@ export class AudioEngine {
     });
   }
 
+  playCrashImpact(intensity = 0.7) {
+    if (!this.unlocked || !this.ctx || !this.nodes.master) return;
+    const now = this.ctx.currentTime;
+    const amp = Math.max(0.15, Math.min(1.0, intensity));
+
+    // 1. Heavy metallic crunch noise burst
+    const sr = this.ctx.sampleRate;
+    const len = Math.floor(sr * (0.28 + amp * 0.25));
+    const buf = this.ctx.createBuffer(1, len, sr);
+    const data = buf.getChannelData(0);
+    for (let i = 0; i < len; i++) {
+      const env = Math.pow(1 - i / len, 1.8);
+      data[i] = (Math.random() * 2 - 1) * env;
+    }
+    const src = this.ctx.createBufferSource();
+    src.buffer = buf;
+    const filt = this.ctx.createBiquadFilter();
+    filt.type = "bandpass";
+    filt.frequency.setValueAtTime(620 + amp * 950, now);
+    filt.Q.value = 0.6;
+    const g = this.ctx.createGain();
+    g.gain.setValueAtTime(0.42 * amp, now);
+    g.gain.exponentialRampToValueAtTime(0.001, now + 0.35 + amp * 0.2);
+    src.connect(filt);
+    filt.connect(g);
+    g.connect(this.nodes.master);
+    src.start(now);
+
+    // 2. Low chassis thud
+    const thud = this.ctx.createOscillator();
+    const tg = this.ctx.createGain();
+    thud.type = "triangle";
+    thud.frequency.setValueAtTime(115 + amp * 40, now);
+    thud.frequency.exponentialRampToValueAtTime(34, now + 0.22);
+    tg.gain.setValueAtTime(0.45 * amp, now);
+    tg.gain.exponentialRampToValueAtTime(0.001, now + 0.24);
+    thud.connect(tg);
+    tg.connect(this.nodes.master);
+    thud.start(now);
+    thud.stop(now + 0.26);
+  }
+
+  playHydrantShear() {
+    if (!this.unlocked || !this.ctx || !this.nodes.master) return;
+    this.playCrashImpact(0.55);
+    const now = this.ctx.currentTime;
+    const sr = this.ctx.sampleRate;
+    const buf = this.ctx.createBuffer(1, Math.floor(sr * 1.4), sr);
+    const d = buf.getChannelData(0);
+    for (let i = 0; i < d.length; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / d.length);
+    const src = this.ctx.createBufferSource();
+    src.buffer = buf;
+    const bp = this.ctx.createBiquadFilter();
+    bp.type = "bandpass";
+    bp.frequency.value = 1850;
+    bp.Q.value = 0.45;
+    const g = this.ctx.createGain();
+    g.gain.setValueAtTime(0.28, now);
+    g.gain.exponentialRampToValueAtTime(0.001, now + 1.35);
+    src.connect(bp);
+    bp.connect(g);
+    g.connect(this.nodes.master);
+    src.start(now);
+  }
+
   update(dt, _time) {
     if (!this.unlocked || !this.nodes.siren) return;
     // Authentic Federal Signal Q2B Mechanical Growler:
@@ -301,6 +366,8 @@ export class HUDController {
       rigState: document.getElementById("hud-rig-state"),
       contextPrompt: document.getElementById("context-prompt"),
       crosshair: document.getElementById("crosshair"),
+      menuDrawer: document.getElementById("menu-drawer"),
+      btnMenuToggle: document.getElementById("btn-menu-toggle"),
       btnHudToggle: document.getElementById("btn-hud-toggle"),
       btnDispatch: document.getElementById("btn-dispatch"),
       btnBayDoor: document.getElementById("btn-bay-door"),
@@ -364,7 +431,13 @@ export class HUDController {
   }
 
   toggleHudCollapse() {
-    this.el.hud?.classList.toggle("collapsed");
+    this.el.menuDrawer?.classList.toggle("open");
+    this.el.btnMenuToggle?.classList.toggle("active", Boolean(this.el.menuDrawer?.classList.contains("open")));
+  }
+
+  closeMenu() {
+    this.el.menuDrawer?.classList.remove("open");
+    this.el.btnMenuToggle?.classList.remove("active");
   }
 
   showRadioMessage(msg) {
@@ -389,8 +462,9 @@ export class HUDController {
 
   _wireControls() {
     this.el.btnHudToggle?.addEventListener("click", () => this.toggleHudCollapse());
-    this.el.btnDispatch?.addEventListener("click", () => this.cb.onDispatch?.());
-    this.el.btnBayDoor?.addEventListener("click", () => this.cb.onBayDoor?.());
+    this.el.btnMenuToggle?.addEventListener("click", () => this.toggleHudCollapse());
+    this.el.btnDispatch?.addEventListener("click", () => { this.closeMenu(); this.cb.onDispatch?.(); });
+    this.el.btnBayDoor?.addEventListener("click", () => { this.closeMenu(); this.cb.onBayDoor?.(); });
     this.el.btnLights?.addEventListener("click", () => this.cb.onMasterCode3?.());
     // Momentary Q2B Growler push-button (hold to spin up rotor, release to wind down!)
     const wireMomentaryGrowler = (el) => {
@@ -429,6 +503,7 @@ export class HUDController {
     document.querySelectorAll("[data-jump]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const slot = Number(btn.getAttribute("data-jump"));
+        this.closeMenu();
         this.cb.onQuickJump?.(slot);
       });
     });
@@ -437,6 +512,7 @@ export class HUDController {
       btn.addEventListener("click", () => {
         const key = btn.getAttribute("data-weather");
         this.setActiveWeatherButton(key);
+        this.closeMenu();
         this.cb.onWeather?.(key);
       });
     });
@@ -577,16 +653,16 @@ export class HUDController {
       const updateSteer = (clientX) => {
         const rect = steerTrack.getBoundingClientRect();
         const cx = rect.left + rect.width * 0.5;
-        const maxX = Math.max(24, rect.width * 0.5 - 36);
+        const maxX = Math.max(24, rect.width * 0.5 - 32);
         const dx = Math.max(-maxX, Math.min(maxX, clientX - cx));
-        steerKnob.style.transform = `translate(${dx}px, 0px)`;
         const norm = dx / maxX;
+        steerKnob.style.transform = `translate(${dx}px, 0px) rotate(${(norm * 68).toFixed(1)}deg)`;
         this.touchState.steerX = Math.abs(norm) < 0.04 ? 0 : norm;
       };
       const resetSteer = () => {
         this.touchState.steerId = null;
         this.touchState.steerX = 0;
-        steerKnob.style.transform = "translate(0px, 0px)";
+        steerKnob.style.transform = "translate(0px, 0px) rotate(0deg)";
       };
       steerTrack.addEventListener("touchstart", (e) => {
         e.preventDefault();
@@ -705,11 +781,11 @@ export class HUDController {
     this.el.btnBayDoor?.classList.toggle("active", state.bay1Open);
     if (this.el.crosshair) this.el.crosshair.style.opacity = state.isDriving ? "0.25" : "0.7";
 
-    // Dispatch / Fire status
+    // Dispatch / Fire status (compact single-line pill)
     if (state.fire) {
-      if (this.el.score) this.el.score.textContent = `KNOCKDOWNS: ${state.fire.knockdowns}`;
-      if (this.el.dispatchName) this.el.dispatchName.textContent = state.fire.name;
-      if (this.el.dispatchDist) this.el.dispatchDist.textContent = `${state.fire.distM} m away`;
+      if (this.el.score) this.el.score.textContent = `KD: ${state.fire.knockdowns}`;
+      if (this.el.dispatchName) this.el.dispatchName.textContent = state.fire.intensityPct > 0 ? `🔥 ${state.fire.name}` : "Standby";
+      if (this.el.dispatchDist) this.el.dispatchDist.textContent = state.fire.intensityPct > 0 ? `${state.fire.distM}m` : "";
       if (this.el.dispatchCat) this.el.dispatchCat.textContent = state.fire.category;
       if (this.el.firePct) this.el.firePct.textContent = `Fire ${state.fire.intensityPct}%`;
       if (this.el.fireBar) this.el.fireBar.style.width = `${state.fire.intensityPct}%`;

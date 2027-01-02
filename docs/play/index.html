@@ -23,10 +23,10 @@
     :root {
       color-scheme: dark;
       --bg: #090d14;
-      --glass: rgba(11, 16, 26, 0.72);
-      --glass-strong: rgba(10, 14, 22, 0.86);
-      --border: rgba(255, 255, 255, 0.13);
-      --border-hi: rgba(255, 255, 255, 0.28);
+      --glass: rgba(10, 15, 24, 0.58);
+      --glass-strong: rgba(10, 14, 22, 0.88);
+      --border: rgba(255, 255, 255, 0.14);
+      --border-hi: rgba(255, 255, 255, 0.30);
       --crimson: #e12d39;
       --amber: #f59e0b;
       --emerald: #34d399;
@@ -54,517 +54,405 @@
     }
     #viewport.dragging { cursor: grabbing; }
 
-    /* ---- Boot Splash (< 3s) ---- */
+    /* ---- Fast Boot Splash ---- */
     #boot-overlay {
       position: fixed; inset: 0; z-index: 100;
       display: flex; flex-direction: column; align-items: center; justify-content: center;
-      padding: 1.5rem;
+      padding: 1.25rem;
       background:
         radial-gradient(circle at 50% 35%, rgba(225, 45, 57, 0.18), transparent 55%),
         linear-gradient(180deg, rgba(8, 12, 20, 0.86), rgba(6, 9, 15, 0.94));
-      transition: opacity 0.45s ease, visibility 0.45s ease;
+      transition: opacity 0.4s ease, visibility 0.4s ease;
     }
-    #boot-overlay.hidden {
-      opacity: 0; visibility: hidden; pointer-events: none;
-    }
+    #boot-overlay.hidden { opacity: 0; visibility: hidden; pointer-events: none; }
     .boot-card {
-      width: min(520px, 100%);
-      padding: 1.6rem 1.75rem;
-      border-radius: 18px;
-      background: rgba(12, 17, 28, 0.84);
-      border: 1px solid rgba(255, 255, 255, 0.14);
+      width: min(460px, 100%); padding: 1.25rem 1.4rem; border-radius: 16px;
+      background: rgba(12, 17, 28, 0.86); border: 1px solid rgba(255, 255, 255, 0.14);
       box-shadow: 0 24px 60px rgba(0, 0, 0, 0.65);
       backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px);
     }
-    .boot-brand {
-      display: flex; align-items: center; gap: 0.75rem; margin-bottom: 0.85rem;
-    }
+    .boot-brand { display: flex; align-items: center; gap: 0.7rem; margin-bottom: 0.7rem; }
     .boot-badge {
-      width: 42px; height: 42px; border-radius: 12px;
+      width: 38px; height: 38px; border-radius: 10px;
       background: linear-gradient(135deg, #e12d39, #9b111e);
-      display: grid; place-items: center;
-      font-weight: 800; font-size: 1.05rem; letter-spacing: 0.02em;
-      box-shadow: 0 8px 22px rgba(225, 45, 57, 0.42);
-      flex-shrink: 0;
+      display: grid; place-items: center; font-weight: 800; font-size: 0.98rem;
+      box-shadow: 0 8px 22px rgba(225, 45, 57, 0.42); flex-shrink: 0;
     }
-    .boot-title h1 {
-      margin: 0; font-size: 1.08rem; font-weight: 700; letter-spacing: 0.01em;
-    }
-    .boot-title p {
-      margin: 0.15rem 0 0; font-size: 0.78rem; color: var(--muted);
-    }
-    .boot-bar {
-      width: 100%; height: 6px; border-radius: 999px;
-      background: rgba(255, 255, 255, 0.10); overflow: hidden; margin: 1rem 0 0.6rem;
-    }
-    .boot-bar-fill {
-      height: 100%; width: 8%; border-radius: 999px;
-      background: linear-gradient(90deg, #e12d39 0%, #f59e0b 55%, #34d399 100%);
-      transition: width 0.2s ease;
-    }
-    .boot-status {
-      display: flex; justify-content: space-between; align-items: center;
-      font-family: var(--mono); font-size: 0.73rem; color: #c7d4e6;
-    }
+    .boot-title h1 { margin: 0; font-size: 1rem; font-weight: 700; }
+    .boot-title p { margin: 0.12rem 0 0; font-size: 0.74rem; color: var(--muted); }
+    .boot-bar { width: 100%; height: 5px; border-radius: 999px; background: rgba(255, 255, 255, 0.10); overflow: hidden; margin: 0.85rem 0 0.5rem; }
+    .boot-bar-fill { height: 100%; width: 8%; border-radius: 999px; background: linear-gradient(90deg, #e12d39 0%, #f59e0b 55%, #34d399 100%); transition: width 0.2s ease; }
+    .boot-status { display: flex; justify-content: space-between; align-items: center; font-family: var(--mono); font-size: 0.7rem; color: #c7d4e6; }
     .boot-error {
-      display: none; margin-top: 0.85rem; padding: 0.65rem 0.8rem;
-      border-radius: 10px; background: rgba(185, 28, 28, 0.28);
-      border: 1px solid rgba(255, 115, 105, 0.45); color: #ffd4cf;
-      font-family: var(--mono); font-size: 0.72rem; line-height: 1.45;
-      white-space: pre-wrap;
+      display: none; margin-top: 0.75rem; padding: 0.6rem 0.75rem; border-radius: 10px;
+      background: rgba(185, 28, 28, 0.28); border: 1px solid rgba(255, 115, 105, 0.45);
+      color: #ffd4cf; font-family: var(--mono); font-size: 0.7rem; line-height: 1.4; white-space: pre-wrap;
     }
 
-    /* ---- Tactical Glassmorphic HUD ---- */
+    /* ---- Ultra-Minimalist AAA HUD (92%+ Unobstructed 3D World) ---- */
     #hud {
       position: fixed; inset: 0; z-index: 20; pointer-events: none;
-      padding: max(12px, env(safe-area-inset-top)) max(12px, env(safe-area-inset-right))
-               max(12px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left));
+      padding: max(8px, env(safe-area-inset-top)) max(10px, env(safe-area-inset-right))
+               max(8px, env(safe-area-inset-bottom)) max(10px, env(safe-area-inset-left));
       display: flex; flex-direction: column; justify-content: space-between;
-      transition: opacity 0.22s ease;
     }
-    #hud.collapsed .hud-collapsible { display: none !important; }
 
-    .glass {
+    .hud-bar {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    }
+
+    /* Single Razor-Thin Top-Left Status Pill */
+    .status-strip {
       pointer-events: auto;
-      background: var(--glass);
-      border: 1px solid var(--border);
-      border-radius: 14px;
-      backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);
-      box-shadow: 0 10px 28px rgba(0, 0, 0, 0.36);
-    }
-
-    /* Top Row */
-    .hud-top {
-      display: flex; align-items: flex-start; justify-content: space-between;
-      gap: 10px; flex-wrap: wrap;
-    }
-    .hud-location {
-      padding: 9px 14px; min-width: 240px; max-width: min(440px, 70vw);
-    }
-    .loc-kicker {
-      display: flex; align-items: center; gap: 8px;
-      font-family: var(--mono); font-size: 0.68rem; letter-spacing: 0.08em;
-      text-transform: uppercase; color: var(--amber); font-weight: 700;
+      display: inline-flex; align-items: center; gap: 8px;
+      max-width: min(56vw, 480px);
+      padding: 5px 11px; border-radius: 999px;
+      background: var(--glass); border: 1px solid var(--border);
+      backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
+      box-shadow: 0 4px 16px rgba(0, 0, 0, 0.32);
+      font-size: 0.74rem; line-height: 1.15; white-space: nowrap; overflow: hidden;
     }
     .pulse-dot {
-      width: 7px; height: 7px; border-radius: 50%; background: var(--emerald);
-      box-shadow: 0 0 8px var(--emerald);
+      width: 6px; height: 6px; border-radius: 50%; background: var(--emerald);
+      box-shadow: 0 0 6px var(--emerald); flex-shrink: 0;
     }
-    .loc-street {
-      font-size: 0.98rem; font-weight: 700; margin-top: 2px;
-      white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    .strip-street { font-weight: 700; color: #f8fafc; overflow: hidden; text-overflow: ellipsis; min-width: 72px; }
+    .strip-sep { color: rgba(255, 255, 255, 0.28); flex-shrink: 0; }
+    .strip-speed { font-family: var(--mono); font-weight: 800; color: #fde68a; flex-shrink: 0; }
+    .strip-fire {
+      display: inline-flex; align-items: center; gap: 5px;
+      font-family: var(--mono); font-size: 0.68rem; color: #fca5a5; min-width: 0; overflow: hidden;
     }
-    .loc-landmark {
-      font-size: 0.76rem; color: var(--muted); margin-top: 1px;
-      white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    #hud-dispatch-name { overflow: hidden; text-overflow: ellipsis; }
+    .strip-fire-bar {
+      width: 34px; height: 4px; border-radius: 999px; background: rgba(255, 255, 255, 0.16); overflow: hidden;
+    }
+    .strip-fire-fill {
+      height: 100%; width: 0%; background: linear-gradient(90deg, #34d399, #f59e0b 45%, #ef4444 100%);
+      transition: width 0.15s ease;
     }
 
-    .hud-top-right {
-      display: flex; align-items: center; gap: 8px; flex-wrap: wrap; justify-content: flex-end;
-    }
-    .telemetry-pill {
-      display: flex; align-items: center; gap: 10px;
-      padding: 7px 12px; font-family: var(--mono); font-size: 0.71rem; color: #d6e2f2;
-    }
-    .badge-renderer {
-      padding: 2px 7px; border-radius: 999px; font-weight: 700; font-size: 0.66rem;
-      background: rgba(56, 189, 248, 0.16); color: #7dd3fc;
-      border: 1px solid rgba(56, 189, 248, 0.35);
-    }
-    .badge-fleet {
-      padding: 2px 7px; border-radius: 999px; font-weight: 700; font-size: 0.66rem;
-      background: rgba(52, 211, 153, 0.14); color: #6ee7b7;
-      border: 1px solid rgba(52, 211, 153, 0.32);
-    }
+    /* Compact Top-Right Action Pills (Just CAM + MENU!) */
+    .hud-top-actions { display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0; }
     .pill-btn {
       pointer-events: auto;
       appearance: none; border: 1px solid var(--border);
       background: var(--glass); color: var(--text);
-      padding: 7px 11px; border-radius: 11px;
-      font-family: var(--sans); font-size: 0.75rem; font-weight: 600;
+      padding: 5px 10px; border-radius: 999px;
+      font-family: var(--sans); font-size: 0.72rem; font-weight: 700; letter-spacing: 0.03em;
       text-decoration: none; cursor: pointer;
       display: inline-flex; align-items: center; gap: 5px;
       backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
-      transition: background 0.15s, border-color 0.15s, transform 0.1s;
+      transition: background 0.14s, border-color 0.14s, transform 0.1s;
     }
     .pill-btn:hover { background: rgba(30, 41, 59, 0.84); border-color: var(--border-hi); }
-    .pill-btn:active { transform: scale(0.97); }
-    .pill-btn.active {
-      background: rgba(225, 45, 57, 0.28); border-color: rgba(225, 45, 57, 0.75); color: #fff;
-    }
-    .pill-btn.accent-sky.active {
-      background: rgba(56, 189, 248, 0.24); border-color: rgba(56, 189, 248, 0.7);
-    }
+    .pill-btn:active { transform: scale(0.96); }
+    .pill-btn.active { background: rgba(225, 45, 57, 0.34); border-color: rgba(225, 45, 57, 0.8); color: #fff; }
 
-    /* Middle Row: Dispatch Banner & Right Tactical Dock */
-    .hud-middle {
-      display: flex; align-items: flex-start; justify-content: space-between;
-      gap: 12px; margin: 10px 0 auto;
-    }
-    .dispatch-card {
-      padding: 10px 14px; width: min(330px, 78vw);
-      border-left: 3px solid var(--crimson);
-    }
-    .dispatch-hdr {
-      display: flex; justify-content: space-between; align-items: center; gap: 8px;
-      font-family: var(--mono); font-size: 0.67rem; font-weight: 700;
-      letter-spacing: 0.08em; color: #fca5a5; text-transform: uppercase;
-    }
-    .dispatch-target {
-      font-size: 0.92rem; font-weight: 700; margin-top: 3px;
-    }
-    .dispatch-meta {
-      font-family: var(--mono); font-size: 0.72rem; color: var(--muted);
-      margin-top: 3px; display: flex; gap: 10px; flex-wrap: wrap;
-    }
-    .fire-meter-wrap {
-      margin-top: 7px; height: 6px; border-radius: 999px;
-      background: rgba(255, 255, 255, 0.10); overflow: hidden;
-    }
-    .fire-meter-fill {
-      height: 100%; width: 100%; border-radius: 999px;
-      background: linear-gradient(90deg, #34d399, #f59e0b 45%, #ef4444 100%);
-      transition: width 0.15s ease;
-    }
+    /* Ephemeral Radio Toast (Auto-fades in 3.5s, never blocks gameplay) */
     .radio-toast {
-      margin-top: 8px; padding: 7px 11px; border-radius: 10px;
-      background: rgba(16, 185, 129, 0.18); border: 1px solid rgba(52, 211, 153, 0.4);
-      font-family: var(--mono); font-size: 0.72rem; color: #a7f3d0;
-      opacity: 0; transform: translateY(-4px); transition: opacity 0.25s, transform 0.25s;
-      pointer-events: none;
+      position: fixed; left: 50%; top: max(46px, calc(env(safe-area-inset-top) + 40px));
+      transform: translate(-50%, -6px); z-index: 24;
+      padding: 5px 12px; border-radius: 999px;
+      background: rgba(10, 22, 18, 0.82); border: 1px solid rgba(52, 211, 153, 0.45);
+      font-family: var(--mono); font-size: 0.69rem; color: #a7f3d0;
+      opacity: 0; transition: opacity 0.22s, transform 0.22s;
+      pointer-events: none; max-width: 82vw; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
     }
-    .radio-toast.show { opacity: 1; transform: translateY(0); }
+    .radio-toast.show { opacity: 1; transform: translate(-50%, 0); }
 
-    .tactical-dock {
-      padding: 10px; width: 224px;
-      display: flex; flex-direction: column; gap: 8px;
+    /* Slide-Over Menu Drawer (CLOSED BY DEFAULT — All secondary tools tucked cleanly inside!) */
+    #menu-drawer {
+      display: none; pointer-events: auto;
+      position: fixed; top: max(44px, calc(env(safe-area-inset-top) + 38px));
+      right: max(10px, env(safe-area-inset-right)); z-index: 45;
+      width: min(260px, 76vw); max-height: calc(100vh - 64px); overflow-y: auto;
+      padding: 11px; border-radius: 14px;
+      background: var(--glass-strong); border: 1px solid var(--border-hi);
+      backdrop-filter: blur(18px); -webkit-backdrop-filter: blur(18px);
+      box-shadow: 0 18px 48px rgba(0, 0, 0, 0.62);
+      flex-direction: column; gap: 8px;
+    }
+    #menu-drawer.open { display: flex; }
+    .drawer-hdr {
+      display: flex; justify-content: space-between; align-items: center;
+      font-family: var(--mono); font-size: 0.65rem; font-weight: 700;
+      letter-spacing: 0.08em; text-transform: uppercase; color: var(--amber);
+      padding-bottom: 4px; border-bottom: 1px solid rgba(255, 255, 255, 0.10);
+    }
+    .drawer-stats {
+      display: flex; flex-wrap: wrap; gap: 6px;
+      font-family: var(--mono); font-size: 0.65rem; color: var(--muted);
+    }
+    .drawer-stats span {
+      padding: 2px 6px; border-radius: 6px; background: rgba(255, 255, 255, 0.06);
     }
     .dock-label {
-      font-family: var(--mono); font-size: 0.64rem; text-transform: uppercase;
-      letter-spacing: 0.09em; color: var(--muted); padding: 0 2px;
+      font-family: var(--mono); font-size: 0.62rem; text-transform: uppercase;
+      letter-spacing: 0.08em; color: var(--muted); margin-top: 2px;
     }
-    .dock-grid {
-      display: grid; grid-template-columns: 1fr 1fr; gap: 5px;
-    }
-    .dock-stack {
-      display: flex; flex-direction: column; gap: 5px;
-    }
+    .dock-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 5px; }
+    .dock-stack { display: flex; flex-direction: column; gap: 4px; }
     .dock-btn {
       appearance: none; border: 1px solid rgba(255, 255, 255, 0.11);
-      background: rgba(255, 255, 255, 0.05); color: #e2eaf6;
-      padding: 6px 8px; border-radius: 9px;
-      font-size: 0.72rem; font-weight: 600; text-align: left;
+      background: rgba(255, 255, 255, 0.06); color: #e2eaf6;
+      padding: 6px 8px; border-radius: 8px;
+      font-size: 0.72rem; font-weight: 600; text-align: left; text-decoration: none;
       cursor: pointer; display: flex; align-items: center; justify-content: space-between; gap: 4px;
-      transition: background 0.14s, border-color 0.14s;
     }
-    .dock-btn:hover { background: rgba(255, 255, 255, 0.12); border-color: var(--border-hi); }
-    .dock-btn.active {
-      background: rgba(225, 45, 57, 0.28); border-color: rgba(225, 45, 57, 0.72); color: #fff;
-    }
-    .dock-btn.sky.active {
-      background: rgba(56, 189, 248, 0.24); border-color: rgba(56, 189, 248, 0.68);
-    }
+    .dock-btn:hover { background: rgba(255, 255, 255, 0.14); }
+    .dock-btn.active { background: rgba(225, 45, 57, 0.30); border-color: rgba(225, 45, 57, 0.78); color: #fff; }
+    .dock-btn.sky.active { background: rgba(56, 189, 248, 0.24); border-color: rgba(56, 189, 248, 0.7); }
     .kbd {
-      font-family: var(--mono); font-size: 0.63rem; color: #94a3b8;
-      padding: 1px 5px; border-radius: 5px; background: rgba(0, 0, 0, 0.35);
-      border: 1px solid rgba(255, 255, 255, 0.12); flex-shrink: 0;
+      font-family: var(--mono); font-size: 0.6rem; color: #94a3b8;
+      padding: 1px 5px; border-radius: 4px; background: rgba(0, 0, 0, 0.35);
+      border: 1px solid rgba(255, 255, 255, 0.12);
     }
 
-    /* Bottom Row: Speedometer + Action Bar */
-    .hud-bottom {
-      display: flex; align-items: flex-end; justify-content: space-between;
-      gap: 10px; flex-wrap: wrap;
+    /* Desktop-only slim bottom bar (HIDDEN on touch devices!) */
+    .desktop-bottom-bar {
+      margin: 0 auto; pointer-events: auto;
+      display: inline-flex; align-items: center; gap: 8px;
+      padding: 5px 10px; border-radius: 999px;
+      background: var(--glass); border: 1px solid var(--border);
+      backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
     }
-    .controls-hint {
-      padding: 8px 12px; font-family: var(--mono); font-size: 0.69rem; color: #cbd5e1;
-      line-height: 1.5; max-width: 440px;
-    }
-    .rig-cluster {
-      margin: 0 auto;
-      padding: 9px 16px; display: flex; align-items: center; gap: 16px;
-    }
-    .speed-readout {
-      text-align: center; min-width: 72px;
-    }
-    .speed-num {
-      font-family: var(--mono); font-size: 1.55rem; font-weight: 800; line-height: 1;
-      color: #f8fafc;
-    }
-    .speed-unit {
-      font-family: var(--mono); font-size: 0.64rem; color: var(--muted);
-      letter-spacing: 0.08em; margin-top: 2px;
-    }
-    .cluster-divider {
-      width: 1px; height: 32px; background: rgba(255, 255, 255, 0.14);
-    }
-    .rig-stat {
-      font-family: var(--mono); font-size: 0.71rem; line-height: 1.45;
-    }
-    .rig-stat strong { color: #f8fafc; }
-    .rig-actions {
-      display: flex; gap: 6px; flex-wrap: wrap;
-    }
+    body.touch-device .desktop-bottom-bar { display: none !important; }
 
-    /* Crosshair for On-Foot / Hose Aiming */
+    /* Crosshair (subtle on-foot, hidden while driving) */
     #crosshair {
       position: fixed; left: 50%; top: 50%; z-index: 15;
-      width: 18px; height: 18px; transform: translate(-50%, -50%);
-      pointer-events: none; opacity: 0.65;
+      width: 14px; height: 14px; transform: translate(-50%, -50%);
+      pointer-events: none; opacity: 0.45;
     }
+    body.driving-mode #crosshair { opacity: 0 !important; }
     #crosshair::before, #crosshair::after {
       content: ""; position: absolute; background: rgba(255, 255, 255, 0.85);
-      box-shadow: 0 0 4px rgba(0, 0, 0, 0.8);
+      box-shadow: 0 0 3px rgba(0, 0, 0, 0.8);
     }
-    #crosshair::before { left: 8px; top: 0; width: 2px; height: 18px; }
-    #crosshair::after { top: 8px; left: 0; width: 18px; height: 2px; }
+    #crosshair::before { left: 6px; top: 0; width: 2px; height: 14px; }
+    #crosshair::after { top: 6px; left: 0; width: 14px; height: 2px; }
 
     /* Context Prompt */
     #context-prompt {
-      position: fixed; left: 50%; bottom: 96px; z-index: 25;
+      position: fixed; left: 50%; bottom: 62px; z-index: 25;
       transform: translateX(-50%);
-      padding: 7px 14px; border-radius: 999px;
-      background: rgba(15, 23, 42, 0.88); border: 1px solid rgba(251, 191, 36, 0.6);
-      color: #fef3c7; font-size: 0.8rem; font-weight: 600;
-      pointer-events: none; opacity: 0; transition: opacity 0.18s;
-      white-space: nowrap;
+      padding: 5px 12px; border-radius: 999px;
+      background: rgba(15, 23, 42, 0.84); border: 1px solid rgba(251, 191, 36, 0.55);
+      color: #fef3c7; font-size: 0.74rem; font-weight: 600;
+      pointer-events: none; opacity: 0; transition: opacity 0.16s; white-space: nowrap;
     }
     #context-prompt.show { opacity: 1; }
 
-    /* Mobile Dual-Thumb Controls */
+    /* ---- Touch On-Foot Controls (Clean Left Stick + Just 2 Action Buttons) ---- */
     #touch-controls {
       display: none; position: fixed; inset: 0; z-index: 22; pointer-events: none;
     }
     body.touch-device #touch-controls { display: block; }
-    body.touch-device .controls-hint { display: none; }
-    body.touch-device .tactical-dock { width: 174px; }
+    body.touch-device.driving-mode #touch-controls { display: none; }
 
     .touch-stick-zone {
       pointer-events: auto;
-      position: fixed; left: max(18px, env(safe-area-inset-left)); bottom: max(22px, env(safe-area-inset-bottom));
-      width: 126px; height: 126px; border-radius: 50%;
-      background: rgba(15, 23, 42, 0.45); border: 2px solid rgba(255, 255, 255, 0.22);
-      backdrop-filter: blur(8px);
+      position: fixed; left: max(16px, env(safe-area-inset-left)); bottom: max(16px, env(safe-area-inset-bottom));
+      width: 112px; height: 112px; border-radius: 50%;
+      background: rgba(15, 23, 42, 0.36); border: 1.5px solid rgba(255, 255, 255, 0.22);
+      backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px);
     }
     .touch-stick-knob {
       position: absolute; left: 50%; top: 50%;
-      width: 52px; height: 52px; margin: -26px 0 0 -26px; border-radius: 50%;
+      width: 44px; height: 44px; margin: -22px 0 0 -22px; border-radius: 50%;
       background: rgba(248, 250, 252, 0.78);
-      box-shadow: 0 4px 14px rgba(0, 0, 0, 0.45);
-      pointer-events: none;
+      box-shadow: 0 3px 12px rgba(0, 0, 0, 0.45); pointer-events: none;
     }
     .touch-actions {
       pointer-events: auto;
-      position: fixed; right: max(16px, env(safe-area-inset-right)); bottom: max(22px, env(safe-area-inset-bottom));
-      display: grid; grid-template-columns: repeat(2, 62px); gap: 9px;
+      position: fixed; right: max(16px, env(safe-area-inset-right)); bottom: max(18px, env(safe-area-inset-bottom));
+      display: flex; align-items: center; gap: 10px;
     }
     .touch-btn {
-      width: 62px; height: 62px; border-radius: 50%;
-      border: 1.5px solid rgba(255, 255, 255, 0.25);
-      background: rgba(15, 23, 42, 0.68); color: #f8fafc;
-      font-size: 0.68rem; font-weight: 700; text-align: center;
+      width: 58px; height: 58px; border-radius: 50%;
+      border: 1.5px solid rgba(255, 255, 255, 0.26);
+      background: rgba(15, 23, 42, 0.62); color: #f8fafc;
+      font-size: 0.66rem; font-weight: 800; text-align: center;
       display: grid; place-items: center; line-height: 1.15;
-      backdrop-filter: blur(8px);
+      backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
     }
-    .touch-btn.fire { background: rgba(14, 165, 233, 0.35); border-color: rgba(56, 189, 248, 0.7); }
-    .touch-btn.red { background: rgba(225, 45, 57, 0.38); border-color: rgba(248, 113, 113, 0.7); }
+    .touch-btn.fire { background: rgba(14, 165, 233, 0.36); border-color: rgba(56, 189, 248, 0.75); }
+    .touch-btn.red { background: rgba(225, 45, 57, 0.40); border-color: rgba(248, 113, 113, 0.75); }
 
-    /* Driving Mode: Hide on-foot controls, show Left/Right Steering Thumbstick + Gas & Brake Pedals */
+    /* ---- Touch Driving Console (Linear Steer Left · Pedals Right · Code 3 + Growler Bottom-Center · Pull Cord Top-Center) ---- */
     #touch-driving-controls {
       display: none; position: fixed; inset: 0; z-index: 23; pointer-events: none;
     }
-    body.touch-device.driving-mode #touch-controls { display: none; }
     body.touch-device.driving-mode #touch-driving-controls { display: block; }
 
     .touch-steer-track {
       pointer-events: auto;
-      position: fixed; left: max(18px, env(safe-area-inset-left)); bottom: max(26px, env(safe-area-inset-bottom));
-      width: 186px; height: 82px; border-radius: 42px;
-      background: rgba(15, 23, 42, 0.56);
-      border: 2px solid rgba(255, 255, 255, 0.24);
-      backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px);
+      position: fixed; left: max(14px, env(safe-area-inset-left)); bottom: max(16px, env(safe-area-inset-bottom));
+      width: 176px; height: 70px; border-radius: 36px;
+      background: rgba(15, 23, 42, 0.48);
+      border: 1.5px solid rgba(255, 255, 255, 0.24);
+      backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
       display: flex; align-items: center; justify-content: space-between;
-      padding: 0 18px;
-      box-shadow: 0 10px 28px rgba(0, 0, 0, 0.42);
+      padding: 0 15px;
+      box-shadow: 0 8px 22px rgba(0, 0, 0, 0.38);
     }
     .touch-steer-track::before {
-      content: ""; position: absolute; left: 50%; top: 14px; bottom: 14px;
-      width: 2px; margin-left: -1px; background: rgba(255, 255, 255, 0.16); border-radius: 2px;
-      pointer-events: none;
+      content: ""; position: absolute; left: 50%; top: 12px; bottom: 12px;
+      width: 2px; margin-left: -1px; background: rgba(255, 255, 255, 0.16); border-radius: 2px; pointer-events: none;
     }
-    .steer-arrow {
-      font-size: 0.92rem; font-weight: 800; color: rgba(226, 232, 240, 0.58);
-      letter-spacing: 0.04em; pointer-events: none; user-select: none;
-    }
-    .steer-caption {
-      position: absolute; left: 0; right: 0; top: -20px; text-align: center;
-      font-family: var(--mono); font-size: 0.62rem; font-weight: 700;
-      letter-spacing: 0.1em; text-transform: uppercase; color: rgba(226, 232, 240, 0.72);
-      pointer-events: none; text-shadow: 0 1px 4px rgba(0, 0, 0, 0.75);
-    }
+    .steer-arrow { font-size: 0.85rem; font-weight: 800; color: rgba(226, 232, 240, 0.55); pointer-events: none; }
     .touch-steer-knob {
       position: absolute; left: 50%; top: 50%;
-      width: 60px; height: 60px; margin: -30px 0 0 -30px; border-radius: 50%;
-      background: radial-gradient(circle at 35% 30%, #ffffff 0%, #cbd5e1 75%, #94a3b8 100%);
-      border: 2.5px solid rgba(225, 45, 57, 0.85);
-      box-shadow: 0 5px 16px rgba(0, 0, 0, 0.55);
+      width: 52px; height: 52px; margin: -26px 0 0 -26px; border-radius: 50%;
+      background: radial-gradient(circle at 35% 30%, #1e293b 0%, #0f172a 85%);
+      border: 2.5px solid rgba(225, 45, 57, 0.92);
+      box-shadow: 0 4px 14px rgba(0, 0, 0, 0.6), inset 0 0 8px rgba(255, 255, 255, 0.12);
       pointer-events: none;
+      display: grid; place-items: center;
+    }
+    .touch-steer-knob svg { width: 34px; height: 34px; display: block; pointer-events: none; }
+
+    /* Compact Bottom-Center Apparatus Strip (Never collides with steering or pedals!) */
+    .touch-drive-center {
+      pointer-events: auto;
+      position: fixed; left: 50%; bottom: max(16px, env(safe-area-inset-bottom));
+      transform: translateX(-50%);
+      display: inline-flex; align-items: center; gap: 6px;
     }
 
-    .touch-drive-right {
-      pointer-events: none;
-      position: fixed; right: max(18px, env(safe-area-inset-right)); bottom: max(22px, env(safe-area-inset-bottom));
-      display: flex; flex-direction: column; align-items: flex-end; gap: 10px;
-    }
-    .touch-drive-aux {
-      pointer-events: auto;
-      display: flex; gap: 7px;
-    }
     .touch-aux-btn {
-      height: 36px; padding: 0 11px; border-radius: 10px;
+      height: 34px; padding: 0 10px; border-radius: 999px;
       border: 1.5px solid rgba(255, 255, 255, 0.24);
-      background: rgba(15, 23, 42, 0.72); color: #f8fafc;
-      font-size: 0.68rem; font-weight: 800; letter-spacing: 0.04em;
+      background: rgba(15, 23, 42, 0.68); color: #f8fafc;
+      font-size: 0.66rem; font-weight: 800; letter-spacing: 0.04em;
       backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
     }
-    .touch-aux-btn.red { background: rgba(225, 45, 57, 0.44); border-color: rgba(248, 113, 113, 0.75); }
-    .touch-aux-btn.amber { background: rgba(245, 158, 11, 0.36); border-color: rgba(251, 191, 36, 0.75); }
+    .touch-aux-btn.red { background: rgba(225, 45, 57, 0.44); border-color: rgba(248, 113, 113, 0.78); }
 
-    /* Momentary Q2B Growler Push-Button (Press to wind up, release to wind down) */
+    /* Momentary Federal Signal Q2B Mechanical Growler Button */
     .growler-btn {
       pointer-events: auto;
-      height: 36px; padding: 0 11px; border-radius: 999px;
+      height: 34px; padding: 0 11px; border-radius: 999px;
       border: 2px solid #cbd5e1;
       background: radial-gradient(circle at 35% 30%, #ef4444 0%, #991b1b 80%);
-      color: #fff; font-size: 0.66rem; font-weight: 800; letter-spacing: 0.05em;
+      color: #fff; font-size: 0.65rem; font-weight: 800; letter-spacing: 0.05em;
       cursor: pointer; user-select: none; touch-action: none;
-      box-shadow: 0 4px 14px rgba(0, 0, 0, 0.5), inset 0 1px 0 rgba(255, 255, 255, 0.35);
+      box-shadow: 0 4px 12px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.35);
       transition: transform 0.06s ease, box-shadow 0.08s ease;
     }
     .growler-btn.active {
-      transform: scale(0.94);
-      border-color: #fde047;
+      transform: scale(0.94); border-color: #fde047;
       background: radial-gradient(circle at 35% 30%, #f97316 0%, #dc2626 85%);
-      box-shadow: 0 0 20px rgba(249, 115, 22, 0.85);
+      box-shadow: 0 0 18px rgba(249, 115, 22, 0.85);
     }
 
-    /* Authentic Pierce Enforcer Master Code 3 Rocker Switch */
+    /* Master Light Switch (Activates Code 3) */
     .master-code3-switch {
       pointer-events: auto;
-      display: inline-flex; align-items: center; gap: 7px;
-      height: 36px; padding: 0 11px; border-radius: 10px;
+      display: inline-flex; align-items: center; gap: 6px;
+      height: 34px; padding: 0 10px; border-radius: 999px;
       border: 1.5px solid rgba(248, 113, 113, 0.55);
-      background: linear-gradient(180deg, rgba(69, 10, 10, 0.82), rgba(30, 10, 14, 0.88));
-      color: #fecaca; font-size: 0.68rem; font-weight: 800; letter-spacing: 0.05em;
+      background: linear-gradient(180deg, rgba(69, 10, 10, 0.76), rgba(30, 10, 14, 0.84));
+      color: #fecaca; font-size: 0.65rem; font-weight: 800; letter-spacing: 0.05em;
       cursor: pointer; backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
-      box-shadow: 0 4px 14px rgba(0, 0, 0, 0.45);
       transition: all 0.12s ease;
     }
     .master-code3-switch .rocker-led {
-      width: 9px; height: 9px; border-radius: 50%;
+      width: 8px; height: 8px; border-radius: 50%;
       background: #57181d; border: 1px solid rgba(255, 255, 255, 0.28);
-      transition: all 0.12s ease;
     }
     .master-code3-switch.active {
-      background: linear-gradient(180deg, rgba(225, 45, 57, 0.86), rgba(153, 27, 27, 0.92));
-      border-color: #fde047; color: #ffffff;
-      box-shadow: 0 0 18px rgba(239, 68, 68, 0.75), inset 0 1px 0 rgba(255, 255, 255, 0.35);
+      background: linear-gradient(180deg, rgba(225, 45, 57, 0.88), rgba(153, 27, 27, 0.94));
+      border-color: #fde047; color: #fff;
+      box-shadow: 0 0 16px rgba(239, 68, 68, 0.75);
     }
-    .master-code3-switch.active .rocker-led {
-      background: #fde047; box-shadow: 0 0 10px #fde047;
-    }
+    .master-code3-switch.active .rocker-led { background: #fde047; box-shadow: 0 0 8px #fde047; }
 
-    /* Overhead Air Horn Pull Cord (Interactive Drag-Down Lanyard in Driving Mode) */
+    /* Compact Overhead Air Horn Pull Cord (Top-Center in Driving Mode) */
     #air-horn-cord-wrap {
       display: none; pointer-events: auto;
-      position: fixed; top: max(68px, calc(env(safe-area-inset-top) + 56px));
+      position: fixed; top: max(4px, env(safe-area-inset-top));
       left: 50%; transform: translateX(-50%);
       z-index: 26; cursor: grab; user-select: none; touch-action: none;
-      padding: 0 16px 14px;
+      padding: 0 14px 10px;
     }
     body.driving-mode #air-horn-cord-wrap { display: flex; flex-direction: column; align-items: center; }
     .cord-anchor {
-      width: 34px; height: 8px; border-radius: 4px;
+      width: 28px; height: 6px; border-radius: 3px;
       background: linear-gradient(180deg, #94a3b8, #475569);
-      border: 1px solid rgba(255, 255, 255, 0.32);
-      box-shadow: 0 2px 6px rgba(0, 0, 0, 0.5);
+      border: 1px solid rgba(255, 255, 255, 0.30);
     }
     .cord-rope {
-      width: 5px; height: 42px;
+      width: 4px; height: 24px;
       background: repeating-linear-gradient(45deg, #f59e0b 0 4px, #b45309 4px 8px);
-      border-radius: 2px;
-      box-shadow: 0 2px 6px rgba(0, 0, 0, 0.55);
-      transform-origin: top center;
-      transition: height 0.08s ease;
+      border-radius: 2px; transition: height 0.08s ease;
     }
     .cord-handle {
-      margin-top: -2px;
-      padding: 5px 11px; border-radius: 999px;
+      margin-top: -1px; padding: 3px 9px; border-radius: 999px;
       background: linear-gradient(180deg, #ef4444, #991b1b);
       border: 1.5px solid #fde047;
-      color: #fff; font-family: var(--mono); font-size: 0.62rem; font-weight: 800;
-      letter-spacing: 0.08em; text-transform: uppercase;
-      box-shadow: 0 6px 16px rgba(0, 0, 0, 0.55);
-      transition: transform 0.08s ease, box-shadow 0.08s ease;
+      color: #fff; font-family: var(--mono); font-size: 0.58rem; font-weight: 800;
+      letter-spacing: 0.07em; text-transform: uppercase;
+      box-shadow: 0 4px 12px rgba(0, 0, 0, 0.5);
     }
-    #air-horn-cord-wrap.pulled .cord-rope { height: 74px; }
+    #air-horn-cord-wrap.pulled .cord-rope { height: 52px; }
     #air-horn-cord-wrap.pulled .cord-handle {
       background: linear-gradient(180deg, #f59e0b, #dc2626);
-      box-shadow: 0 0 22px rgba(251, 191, 36, 0.85);
-      transform: scale(1.06);
+      box-shadow: 0 0 18px rgba(251, 191, 36, 0.85); transform: scale(1.06);
     }
 
+    /* Right-Hand Brake/Rev & Gas Pedals */
     .touch-pedals {
       pointer-events: auto;
-      display: flex; align-items: flex-end; gap: 14px;
+      position: fixed; right: max(14px, env(safe-area-inset-right)); bottom: max(14px, env(safe-area-inset-bottom));
+      display: flex; align-items: flex-end; gap: 10px;
     }
     .touch-pedal {
-      border-radius: 14px 14px 10px 10px;
+      border-radius: 12px 12px 8px 8px;
       display: flex; flex-direction: column; align-items: center; justify-content: space-between;
-      padding: 10px 8px 9px;
-      color: #f8fafc; font-weight: 800; letter-spacing: 0.06em;
+      padding: 8px 6px 7px;
+      color: #f8fafc; font-weight: 800; letter-spacing: 0.05em;
       backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
-      box-shadow: 0 10px 26px rgba(0, 0, 0, 0.48), inset 0 1px 0 rgba(255, 255, 255, 0.24);
+      box-shadow: 0 8px 22px rgba(0, 0, 0, 0.44), inset 0 1px 0 rgba(255, 255, 255, 0.22);
       transition: transform 0.06s ease, filter 0.06s ease;
     }
-    .touch-pedal .pedal-treads {
-      width: 78%; display: flex; flex-direction: column; gap: 5px; pointer-events: none;
-    }
-    .touch-pedal .pedal-treads span {
-      display: block; height: 4px; border-radius: 2px;
-      background: rgba(255, 255, 255, 0.24);
-    }
-    .touch-pedal .pedal-label {
-      font-size: 0.68rem; line-height: 1.1; text-align: center; pointer-events: none;
-    }
+    .touch-pedal .pedal-treads { width: 76%; display: flex; flex-direction: column; gap: 4px; pointer-events: none; }
+    .touch-pedal .pedal-treads span { display: block; height: 3px; border-radius: 2px; background: rgba(255, 255, 255, 0.24); }
+    .touch-pedal .pedal-label { font-size: 0.62rem; line-height: 1.05; text-align: center; pointer-events: none; }
     .touch-pedal.brake {
-      width: 74px; height: 92px;
-      background: linear-gradient(180deg, rgba(220, 38, 38, 0.52) 0%, rgba(127, 29, 29, 0.76) 100%);
-      border: 2px solid rgba(248, 113, 113, 0.78);
+      width: 64px; height: 76px;
+      background: linear-gradient(180deg, rgba(220, 38, 38, 0.48) 0%, rgba(127, 29, 29, 0.72) 100%);
+      border: 1.5px solid rgba(248, 113, 113, 0.78);
     }
     .touch-pedal.gas {
-      width: 78px; height: 118px;
-      background: linear-gradient(180deg, rgba(16, 185, 129, 0.52) 0%, rgba(6, 95, 70, 0.78) 100%);
-      border: 2px solid rgba(52, 211, 153, 0.82);
+      width: 68px; height: 98px;
+      background: linear-gradient(180deg, rgba(16, 185, 129, 0.48) 0%, rgba(6, 95, 70, 0.72) 100%);
+      border: 1.5px solid rgba(52, 211, 153, 0.82);
     }
-    .touch-pedal.pressed {
-      transform: translateY(4px) scale(0.96);
-      filter: brightness(1.25);
-    }
+    .touch-pedal.pressed { transform: translateY(3px) scale(0.96); filter: brightness(1.25); }
 
-    @media (max-width: 760px) {
-      .tactical-dock { display: none; }
-      .rig-cluster { padding: 7px 11px; gap: 10px; }
-      .telemetry-pill { font-size: 0.66rem; padding: 5px 9px; }
+    /* Compact Phone Landscape Scaling (iPhone ~844x390) */
+    @media (max-height: 500px) {
+      .status-strip { padding: 4px 9px; font-size: 0.68rem; max-width: 44vw; }
+      .touch-stick-zone { width: 96px; height: 96px; }
+      .touch-stick-knob { width: 38px; height: 38px; margin: -19px 0 0 -19px; }
+      .touch-btn { width: 52px; height: 52px; font-size: 0.61rem; }
+      .touch-steer-track { width: 164px; height: 60px; }
+      .touch-steer-knob { width: 46px; height: 46px; margin: -23px 0 0 -23px; }
+      .touch-steer-knob svg { width: 30px; height: 30px; }
+      .touch-pedal.brake { width: 56px; height: 66px; }
+      .touch-pedal.gas { width: 60px; height: 84px; }
+      .cord-rope { height: 18px; }
+      .growler-btn, .master-code3-switch, .touch-aux-btn { height: 30px; font-size: 0.6rem; padding: 0 8px; }
     }
 
     /* Landscape-Only Enforcement (No Portrait Mode Supported) */
     #landscape-lock {
-      display: none;
-      position: fixed; inset: 0; z-index: 999;
+      display: none; position: fixed; inset: 0; z-index: 999;
       background: rgba(6, 10, 18, 0.97);
       backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);
-      color: #f8fafc;
-      flex-direction: column; align-items: center; justify-content: center;
+      color: #f8fafc; flex-direction: column; align-items: center; justify-content: center;
       gap: 14px; text-align: center; padding: 24px;
     }
     #landscape-lock .rot-icon {
@@ -576,33 +464,23 @@
       content: ""; position: absolute; right: 5px; top: 50%; transform: translateY(-50%);
       width: 4px; height: 14px; border-radius: 2px; background: #f59e0b;
     }
-    @keyframes rotHint {
-      0%, 100% { transform: rotate(-90deg); }
-      45%, 75% { transform: rotate(0deg); }
-    }
-    #landscape-lock h2 { margin: 0; font-size: 1.25rem; letter-spacing: 0.02em; }
+    @keyframes rotHint { 0%, 100% { transform: rotate(-90deg); } 45%, 75% { transform: rotate(0deg); } }
+    #landscape-lock h2 { margin: 0; font-size: 1.25rem; }
     #landscape-lock p { margin: 0; max-width: 360px; color: #94a3b8; font-size: 0.9rem; line-height: 1.45; }
-    @media (orientation: portrait) {
-      #landscape-lock { display: flex; }
-    }
+    @media (orientation: portrait) { #landscape-lock { display: flex; } }
 
     /* Mobile Phone Mandatory PWA Gate (Add to Home Screen Required on Phones) */
     #pwa-mobile-gate {
-      display: none;
-      position: fixed; inset: 0; z-index: 1050;
+      display: none; position: fixed; inset: 0; z-index: 1050;
       background: radial-gradient(circle at 50% 20%, #162238 0%, #070b12 78%);
-      color: #f8fafc;
-      flex-direction: column; align-items: center; justify-content: center;
+      color: #f8fafc; flex-direction: column; align-items: center; justify-content: center;
       padding: max(22px, env(safe-area-inset-top)) 20px max(22px, env(safe-area-inset-bottom));
       text-align: center;
     }
     #pwa-mobile-gate.active { display: flex; }
     .pwa-card {
-      width: min(100%, 440px);
-      background: rgba(12, 18, 30, 0.90);
-      border: 1px solid rgba(255, 255, 255, 0.16);
-      border-radius: 18px;
-      padding: 22px 20px;
+      width: min(100%, 440px); background: rgba(12, 18, 30, 0.90);
+      border: 1px solid rgba(255, 255, 255, 0.16); border-radius: 18px; padding: 22px 20px;
       box-shadow: 0 24px 60px rgba(0, 0, 0, 0.65);
     }
     .pwa-badge {
@@ -613,27 +491,19 @@
     }
     .pwa-card h2 { margin: 0 0 6px; font-size: 1.18rem; }
     .pwa-sub { margin: 0 0 16px; color: #94a3b8; font-size: 0.86rem; line-height: 1.45; }
-    .pwa-steps {
-      text-align: left; list-style: none; margin: 0; padding: 0;
-      display: flex; flex-direction: column; gap: 10px;
-    }
+    .pwa-steps { text-align: left; list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 10px; }
     .pwa-steps li {
       display: flex; align-items: flex-start; gap: 10px;
-      background: rgba(255, 255, 255, 0.05);
-      border: 1px solid rgba(255, 255, 255, 0.09);
-      border-radius: 11px; padding: 10px 12px;
-      font-size: 0.84rem; line-height: 1.4; color: #e2e8f0;
+      background: rgba(255, 255, 255, 0.05); border: 1px solid rgba(255, 255, 255, 0.09);
+      border-radius: 11px; padding: 10px 12px; font-size: 0.84rem; line-height: 1.4; color: #e2e8f0;
     }
     .pwa-step-num {
-      flex: 0 0 22px; height: 22px; border-radius: 50%;
-      background: #e12d39; color: #fff; font-weight: 800; font-size: 0.74rem;
-      display: grid; place-items: center; margin-top: 1px;
+      flex: 0 0 22px; height: 22px; border-radius: 50%; background: #e12d39; color: #fff;
+      font-weight: 800; font-size: 0.74rem; display: grid; place-items: center; margin-top: 1px;
     }
     #btn-pwa-install {
-      display: none; margin-top: 14px; width: 100%;
-      padding: 12px 16px; border-radius: 12px; border: none;
-      background: linear-gradient(135deg, #e12d39, #b91c1c);
-      color: #fff; font-weight: 700; font-size: 0.92rem; cursor: pointer;
+      display: none; margin-top: 14px; width: 100%; padding: 12px 16px; border-radius: 12px; border: none;
+      background: linear-gradient(135deg, #e12d39, #b91c1c); color: #fff; font-weight: 700; font-size: 0.92rem; cursor: pointer;
     }
     .pwa-foot { margin-top: 14px; font-size: 0.76rem; color: #64748b; }
   </style>
@@ -656,11 +526,12 @@
   <div id="landscape-lock" role="alert" aria-live="polite">
     <div class="rot-icon"></div>
     <h2>Rotate to Landscape</h2>
-    <p>Portland Fire Station 9 Simulator is landscape-only for full tactical HUD, dual-thumb controls, and widescreen 3D visibility.</p>
+    <p>Portland Fire Station 9 Simulator is landscape-only for full widescreen visibility and driving controls.</p>
   </div>
   <canvas id="viewport" tabindex="0" aria-label="Portland Fire Station 9 3D Simulator"></canvas>
   <div id="crosshair"></div>
   <div id="context-prompt"></div>
+  <div class="radio-toast" id="radio-toast">Engine 9 responding Code 3!</div>
 
   <!-- Fast Boot Splash -->
   <div id="boot-overlay">
@@ -669,168 +540,149 @@
         <div class="boot-badge">E9</div>
         <div class="boot-title">
           <h1>Portland Fire Station 9 &mdash; FMA 09</h1>
-          <p>Native Three.js PBR Browser Simulator &bull; SE Cesar Chavez &amp; Hawthorne</p>
+          <p>Full Desktop-Parity SE Portland Digital Twin</p>
         </div>
       </div>
       <div class="boot-bar"><div class="boot-bar-fill" id="boot-bar-fill"></div></div>
       <div class="boot-status">
-        <span id="boot-msg">Initializing 3D renderer &amp; FMA 09 terrain...</span>
+        <span id="boot-msg">Loading Station 9 &amp; FMA 09...</span>
         <span id="boot-pct">8%</span>
       </div>
       <div class="boot-error" id="boot-error"></div>
     </div>
   </div>
 
-  <!-- Glassmorphic Tactical HUD -->
+  <!-- Ultra-Minimalist HUD: Single Slim Top Strip + Top-Right CAM & MENU Only -->
   <div id="hud">
-    <div class="hud-top">
-      <div class="glass hud-location hud-collapsible">
-        <div class="loc-kicker">
-          <span class="pulse-dot"></span>
-          <span id="hud-mode-label">ON FOOT &bull; STATION 9 APRON</span>
-        </div>
-        <div class="loc-street" id="hud-street">SE Cesar E Chavez Blvd</div>
-        <div class="loc-landmark" id="hud-landmark">Portland Fire &amp; Rescue Station 9 &mdash; 1706 SE 39th Ave</div>
+    <div class="hud-bar">
+      <div class="status-strip">
+        <span class="pulse-dot"></span>
+        <span class="strip-street" id="hud-street">SE Cesar E Chavez Blvd</span>
+        <span class="strip-sep">&bull;</span>
+        <span class="strip-speed"><span id="hud-speed">0</span> MPH</span>
+        <span class="strip-sep">&bull;</span>
+        <span class="strip-fire">
+          <span id="hud-dispatch-name">Standby</span>
+          <span id="hud-dispatch-dist"></span>
+          <span class="strip-fire-bar"><span class="strip-fire-fill" id="hud-fire-bar"></span></span>
+        </span>
       </div>
 
-      <div class="hud-top-right">
-        <div class="glass telemetry-pill hud-collapsible">
-          <span class="badge-renderer" id="hud-renderer">WebGL2 PBR</span>
-          <span id="hud-fps">60 FPS</span>
-          <span id="hud-draws">0 DC</span>
-          <span id="hud-tris">0K tris</span>
-          <span class="badge-fleet" id="hud-fleet">Fleet 0/18</span>
-        </div>
-        <button class="pill-btn" id="btn-hud-toggle" title="Toggle HUD (U)">HUD</button>
-        <a class="pill-btn" href="../index.html" title="Download Native Desktop App">Desktop App</a>
+      <div class="hud-top-actions">
+        <button class="pill-btn" id="btn-cam-view" title="Camera View (V)">CAM</button>
+        <button class="pill-btn" id="btn-menu-toggle" title="Tactical Menu (U)">MENU</button>
       </div>
     </div>
 
-    <div class="hud-middle hud-collapsible">
-      <div>
-        <div class="glass dispatch-card">
-          <div class="dispatch-hdr">
-            <span>BOEC 911 DISPATCH</span>
-            <span id="hud-score">KNOCKDOWNS: 0</span>
-          </div>
-          <div class="dispatch-target" id="hud-dispatch-name">Standby &mdash; Press [N] for 911 Call</div>
-          <div class="dispatch-meta">
-            <span id="hud-dispatch-dist">-- m</span>
-            <span id="hud-dispatch-cat">FMA 09 Ready</span>
-            <span id="hud-fire-pct">Fire 0%</span>
-          </div>
-          <div class="fire-meter-wrap"><div class="fire-meter-fill" id="hud-fire-bar" style="width:0%"></div></div>
-        </div>
-        <div class="radio-toast" id="radio-toast">Engine 9 to Dispatch, responding Code 3!</div>
-      </div>
-
-      <div class="glass tactical-dock">
-        <div class="dock-label">Quick-Jump Showcase</div>
-        <div class="dock-stack">
-          <button class="dock-btn" data-jump="1"><span>Station 9 Apron</span><span class="kbd">1</span></button>
-          <button class="dock-btn" data-jump="2"><span>Hawthorne Fred Meyer</span><span class="kbd">2</span></button>
-          <button class="dock-btn" data-jump="3"><span>Emergency &amp; Civic Fleet</span><span class="kbd">3</span></button>
-          <button class="dock-btn" data-jump="4"><span>Portland &amp; Tesla Lineup</span><span class="kbd">4</span></button>
-          <button class="dock-btn" data-jump="5"><span>Active 911 Fire Scene</span><span class="kbd">5</span></button>
-        </div>
-
-        <div class="dock-label">Atmosphere &amp; Weather</div>
-        <div class="dock-grid">
-          <button class="dock-btn sky active" data-weather="day"><span>Day</span></button>
-          <button class="dock-btn sky" data-weather="sunset"><span>Sunset</span></button>
-          <button class="dock-btn sky" data-weather="overcast"><span>PNW</span></button>
-          <button class="dock-btn sky" data-weather="night_rain"><span>Rain</span></button>
-        </div>
-
-        <div class="dock-label">Tactical Controls</div>
-        <div class="dock-grid">
-          <button class="dock-btn" id="btn-dispatch"><span>911 Call</span><span class="kbd">N</span></button>
-          <button class="dock-btn" id="btn-bay-door"><span>Bay Door</span><span class="kbd">G</span></button>
-          <button class="dock-btn" id="btn-lights"><span>Master C3</span><span class="kbd">L</span></button>
-          <button class="dock-btn" id="btn-siren"><span>Growler</span><span class="kbd">Q</span></button>
-        </div>
-      </div>
-    </div>
-
-    <div class="hud-bottom hud-collapsible">
-      <div class="glass controls-hint" id="controls-hint">
-        <strong>WASD</strong> Move/Drive &bull; <strong>Mouse Drag</strong> Look &bull; <strong>Click / Space</strong> Water Hose &bull; <strong>E</strong> Drive Engine 9 &bull; <strong>L</strong> Lights &bull; <strong>Q</strong> Q2B Siren &bull; <strong>F/H</strong> Air Horn &bull; <strong>1-5</strong> Jump &bull; <strong>N</strong> 911 Fire
-      </div>
-
-      <div class="glass rig-cluster">
-        <div class="speed-readout">
-          <div class="speed-num" id="hud-speed">0</div>
-          <div class="speed-unit" id="hud-speed-unit">MPH</div>
-        </div>
-        <div class="cluster-divider"></div>
-        <div class="rig-stat">
-          <div>HOSE <strong id="hud-psi">125 PSI</strong></div>
-          <div>RIG <strong id="hud-rig-state">PARKED</strong></div>
-        </div>
-        <div class="cluster-divider"></div>
-        <div class="rig-actions">
-          <button class="pill-btn" id="btn-drive-toggle">Drive Engine 9 [E]</button>
-          <button class="master-code3-switch" id="btn-master-code3" type="button" title="Master Light Switch — Code 3 (C)"><span class="rocker-led"></span><span>MASTER CODE 3</span></button>
-          <button class="pill-btn" id="btn-horn">Horn [F]</button>
-          <button class="pill-btn" id="btn-cam-view">Cam [V]</button>
-        </div>
-      </div>
+    <!-- Desktop-only slim bottom control pill (never shown on touch screens) -->
+    <div class="desktop-bottom-bar">
+      <button class="pill-btn" id="btn-drive-toggle">Drive E9 [E]</button>
+      <button class="master-code3-switch" id="btn-master-code3" type="button"><span class="rocker-led"></span><span>CODE 3</span></button>
+      <button class="growler-btn" id="btn-siren" type="button">GROWLER [Q]</button>
+      <button class="pill-btn" id="btn-horn">Horn [F]</button>
     </div>
   </div>
 
-  <!-- Mobile / iPad On-Foot Dual-Thumb Controls -->
+  <!-- Slide-Over Menu Drawer (Closed by Default — Keeps 92%+ of Screen Pure 3D Portland!) -->
+  <div id="menu-drawer" role="dialog" aria-label="Station 9 Menu">
+    <div class="drawer-hdr">
+      <span id="hud-mode-label">STATION 9 &bull; FMA 09</span>
+      <span id="hud-score">KD: 0</span>
+    </div>
+    <div class="drawer-stats">
+      <span id="hud-renderer">WebGL2</span>
+      <span id="hud-fps">60 FPS</span>
+      <span id="hud-draws">0 DC</span>
+      <span id="hud-tris">0K</span>
+      <span id="hud-fleet">World/Fleet</span>
+    </div>
+    <div class="dock-label">Quick Jump</div>
+    <div class="dock-stack">
+      <button class="dock-btn" data-jump="1"><span>Station 9 Apron</span><span class="kbd">1</span></button>
+      <button class="dock-btn" data-jump="2"><span>Hawthorne Fred Meyer</span><span class="kbd">2</span></button>
+      <button class="dock-btn" data-jump="3"><span>Emergency &amp; Civic Fleet</span><span class="kbd">3</span></button>
+      <button class="dock-btn" data-jump="4"><span>Portland &amp; Tesla Lineup</span><span class="kbd">4</span></button>
+      <button class="dock-btn" data-jump="5"><span>Active 911 Fire Scene</span><span class="kbd">5</span></button>
+    </div>
+    <div class="dock-label">Weather &amp; Time</div>
+    <div class="dock-grid">
+      <button class="dock-btn sky active" data-weather="day"><span>Day</span></button>
+      <button class="dock-btn sky" data-weather="sunset"><span>Sunset</span></button>
+      <button class="dock-btn sky" data-weather="overcast"><span>PNW</span></button>
+      <button class="dock-btn sky" data-weather="night_rain"><span>Rain</span></button>
+    </div>
+    <div class="dock-label">Operations</div>
+    <div class="dock-grid">
+      <button class="dock-btn" id="btn-dispatch"><span>New 911</span><span class="kbd">N</span></button>
+      <button class="dock-btn" id="btn-bay-door"><span>Bay Door</span><span class="kbd">G</span></button>
+      <button class="dock-btn" id="btn-lights"><span>Code 3</span><span class="kbd">L</span></button>
+      <a class="dock-btn" href="../index.html"><span>Desktop</span><span class="kbd">&#8599;</span></a>
+    </div>
+  </div>
+
+  <!-- Touch On-Foot Controls: Clean Left Stick + Just 2 Buttons -->
   <div id="touch-controls">
     <div class="touch-stick-zone" id="touch-stick">
       <div class="touch-stick-knob" id="touch-knob"></div>
     </div>
     <div class="touch-actions">
-      <button class="touch-btn fire" id="touch-hose">WATER<br>HOSE</button>
-      <button class="touch-btn red" id="touch-drive">ENGINE 9<br>DRIVE</button>
-      <button class="touch-btn" id="touch-siren">Q2B<br>GROWLER</button>
-      <button class="touch-btn" id="touch-jump">NEW<br>911</button>
+      <button class="touch-btn fire" id="touch-hose">HOSE</button>
+      <button class="touch-btn red" id="touch-drive">DRIVE<br>E9</button>
     </div>
   </div>
 
-  <!-- Overhead Air Horn Pull Cord (Active While Driving Engine 9) -->
+  <!-- Overhead Air Horn Pull Cord (Driving Mode Only) -->
   <div id="air-horn-cord-wrap" role="button" aria-label="Pull Air Horn Cord">
     <div class="cord-anchor"></div>
     <div class="cord-rope" id="air-horn-cord-rope"></div>
-    <div class="cord-handle">PULL AIR HORN</div>
+    <div class="cord-handle">AIR HORN</div>
   </div>
 
-  <!-- Mobile / iPad Driving Controls: Linear Steering Control + Gas & Brake/Rev Pedals + Master Code 3 -->
+  <!-- Touch Driving Controls: (< (Steering Wheel) >) Linear Gauge Left · Code 3 / Growler / Exit Center · Pedals Right -->
   <div id="touch-driving-controls">
-    <div class="touch-steer-track" id="touch-steer-track">
-      <span class="steer-caption">LINEAR STEER</span>
-      <span class="steer-arrow">&#9664;</span>
-      <div class="touch-steer-knob" id="touch-steer-knob"></div>
-      <span class="steer-arrow">&#9654;</span>
+    <div class="touch-steer-track" id="touch-steer-track" aria-label="Linear Steering Control">
+      <span class="steer-arrow">&lsaquo;</span>
+      <div class="touch-steer-knob" id="touch-steer-knob">
+        <svg viewBox="0 0 64 64" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+          <circle cx="32" cy="32" r="24" stroke="#f8fafc" stroke-width="6"/>
+          <circle cx="32" cy="32" r="7" fill="#e12d39" stroke="#fde047" stroke-width="2.5"/>
+          <line x1="10" y1="30" x2="25" y2="31" stroke="#cbd5e1" stroke-width="5" stroke-linecap="round"/>
+          <line x1="54" y1="30" x2="39" y2="31" stroke="#cbd5e1" stroke-width="5" stroke-linecap="round"/>
+          <line x1="32" y1="39" x2="32" y2="54" stroke="#cbd5e1" stroke-width="5" stroke-linecap="round"/>
+        </svg>
+      </div>
+      <span class="steer-arrow">&rsaquo;</span>
     </div>
-    <div class="touch-drive-right">
-      <div class="touch-drive-aux">
-        <button class="master-code3-switch" id="touch-master-code3" type="button"><span class="rocker-led"></span><span>CODE 3</span></button>
-        <button class="growler-btn" id="touch-growler" type="button">GROWLER</button>
-        <button class="touch-aux-btn" id="touch-drive-cam" type="button">CAB</button>
-        <button class="touch-aux-btn red" id="touch-drive-exit" type="button">EXIT</button>
-      </div>
-      <div class="touch-pedals">
-        <button class="touch-pedal brake" id="touch-pedal-brake" type="button" aria-label="Brake and Reverse Pedal">
-          <div class="pedal-treads"><span></span><span></span><span></span><span></span></div>
-          <span class="pedal-label">BRAKE<br>REV</span>
-        </button>
-        <button class="touch-pedal gas" id="touch-pedal-gas" type="button" aria-label="Gas Pedal">
-          <div class="pedal-treads"><span></span><span></span><span></span><span></span><span></span></div>
-          <span class="pedal-label">GAS</span>
-        </button>
-      </div>
+    <div class="touch-drive-center">
+      <button class="master-code3-switch" id="touch-master-code3" type="button"><span class="rocker-led"></span><span>CODE 3</span></button>
+      <button class="growler-btn" id="touch-growler" type="button">GROWLER</button>
+      <button class="touch-aux-btn red" id="touch-drive-exit" type="button">EXIT</button>
+    </div>
+    <div class="touch-pedals">
+      <button class="touch-pedal brake" id="touch-pedal-brake" type="button" aria-label="Brake and Reverse Pedal">
+        <div class="pedal-treads"><span></span><span></span><span></span></div>
+        <span class="pedal-label">BRAKE<br>REV</span>
+      </button>
+      <button class="touch-pedal gas" id="touch-pedal-gas" type="button" aria-label="Gas Pedal">
+        <div class="pedal-treads"><span></span><span></span><span></span><span></span></div>
+        <span class="pedal-label">GAS</span>
+      </button>
     </div>
   </div>
 
   <script type="module" src="./src/main.js"></script>
   <script>
     if ("serviceWorker" in navigator) {
+      let swReloading = false;
+      navigator.serviceWorker.addEventListener("controllerchange", () => {
+        if (swReloading) return;
+        swReloading = true;
+        window.location.reload();
+      });
       window.addEventListener("load", () => {
-        navigator.serviceWorker.register("./sw.js", { scope: "./" }).catch(() => {});
+        navigator.serviceWorker.register("./sw.js", { scope: "./", updateViaCache: "none" })
+          .then((reg) => { reg.update().catch(() => {}); })
+          .catch(() => {});
       });
     }
   </script>

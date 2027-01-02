@@ -1295,10 +1295,13 @@ class Station9Simulator {
         this._animatePlayer(dt, time, spraying);
       }
 
-      // Update Vehicles, World (incl. 18 living pedestrians!), and Camera
-      this.vehicles.update(dt, time, this.isDriving, driveInput);
-      const focusPos = this.isDriving ? this.vehicles.engine9.pos : this.player.pos;
+      // Update Vehicles (with full solid-mass crash, destruction, hydrant geyser & fire damage physics!), World, and Camera
       const fire = this.fireSystem.activeFire;
+      if (!this.vehicles.onImpact) {
+        this.vehicles.onImpact = (msg) => this.hud.showRadioMessage(msg);
+      }
+      this.vehicles.update(dt, time, this.isDriving, driveInput, fire);
+      const focusPos = this.isDriving ? this.vehicles.engine9.pos : this.player.pos;
       this.world.update(dt, focusPos, {
         time,
         firePos: fire ? fire.pos : null,
@@ -1307,6 +1310,12 @@ class Station9Simulator {
         code3Active: this.vehicles.engine9.strobesOn || this.vehicles.engine9.sirenOn,
       });
       this._updateCamera(dt, gp);
+      const shake = this.vehicles.consumeCameraShake(dt);
+      if (shake > 0.002) {
+        this.camera.position.x += (Math.random() - 0.5) * shake * 0.45;
+        this.camera.position.y += (Math.random() - 0.5) * shake * 0.38;
+        this.camera.position.z += (Math.random() - 0.5) * shake * 0.45;
+      }
 
       // Compute exact nozzle world origin (deck gun in Engine 9 or firefighter's hand-held brass fog nozzle!)
       if (this.isDriving) {
