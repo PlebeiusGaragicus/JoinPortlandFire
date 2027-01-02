@@ -12,6 +12,11 @@ extends CharacterBody3D
 
 ## Emitted for every crash-level hit on another vehicle. See VehicleCrashPhysics.crash_occurred for the keys.
 signal vehicle_impact(info: Dictionary)
+## Fire damage. wheel_idx: 0 FL, 1 FR, 2 RL, 3 RR.
+signal tire_blown(wheel_idx: int, world_pos: Vector3)
+signal cab_overheat_triggered(temp_c: float)
+signal apparatus_ignited(world_pos: Vector3)
+signal apparatus_extinguished(world_pos: Vector3)
 
 const MASS_KG := 20000.0
 const HULL_HALF_LEN := 4.55
@@ -81,6 +86,31 @@ const WIPER_PARK_RAD := deg_to_rad(-86.0)
 const WIPER_LABELS: Array[String] = ["AUTO RAIN", "OFF", "LOW", "HIGH"]
 const DASH_EMERALD := Color(0.24, 0.96, 0.62)
 const DASH_AMBER := Color(1.0, 0.68, 0.12)
+const DASH_RED := Color(1.0, 0.16, 0.10)
+
+# Fire damage. Heat load = radiant flux plus FLAME_CONTACT_KW while flames touch the rig, kW/m^2.
+const FIRE_FLUX_MIN := 10.0
+const FLAME_CONTACT_KW := 20.0
+const FIRE_PCT_PER_KJ := 0.135       # damage %/s per kW/m^2: 25 kW/m^2 with flame contact burns the rig in about 15 s
+const FIRE_PCT_RATE_MAX := 9.0       # %/s, so even a flashover takes the rig apart stage by stage
+const HULL_AMBIENT_C := 25.0
+const HULL_TAU_S := 30.0             # heating lag of the cab shell
+const SCORCH_PCT := 10.0
+const TIRE_POP_PCT: Array[float] = [30.0, 42.0, 53.0, 65.0]
+const TIRE_DROP_M := 0.16
+const TIRE_SPEED_CAP: Array[float] = [1000.0, 7.0, 4.5, 3.2, 2.2]      # m/s with 0..4 tires gone
+const OVERHEAT_C := 160.0
+const OVERHEAT_CLEAR_C := 90.0
+const OVERHEAT_PCT := 50.0
+const STALL_PCT := 75.0
+const IGNITE_PCT := 92.0
+const IGNITE_C := 210.0
+const RIG_FIRE_FUEL_S := 420.0
+const RIG_HRR_KW := 4200.0           # fully involved apparatus
+const HOOD_POS := Vector3(0.0, 1.20, -4.66)
+const WHEEL_IDS: Array[String] = ["FL", "FR", "RL", "RR"]
+const FX_LAYER := 8                  # drawn by every main camera, skipped by the mirrors
+const SFX_RATE := 22050
 
 var world_data: WorldData
 var weather_ctrl: WeatherLightingController
@@ -228,6 +258,36 @@ var _impact_lateral: float = 0.0      # m/s, + = right
 var _impact_yaw_vel: float = 0.0      # rad/s
 var _jolt: Vector2 = Vector2.ZERO     # suspension pitch & roll, rad
 var _jolt_vel: Vector2 = Vector2.ZERO
+
+# Fire damage state. Read get_fire_damage_state(); change it only through apply_fire_damage(), apply_water_cooling()
+# and repair_fire_damage().
+var fire_damage_pct: float = 0.0
+var hull_temp_c: float = HULL_AMBIENT_C
+var tires_blown: Array[bool] = [false, false, false, false]      # FL, FR, RL, RR
+var cab_overheat_alarm: bool = false
+var drivetrain_disabled: bool = false
+var apparatus_on_fire: bool = false
+var _fire_intensity: float = 0.0
+var _fire_age: float = 0.0
+var _heat_from: Vector3 = Vector3.INF           # latest heat source, rig space. INF = unknown
+var _exposed_t: float = 0.0                     # > 0 while something is heating the rig
+var _wet_t: float = 0.0                         # > 0 while water is landing on it
+var _pop_cool: float = 0.0
+var _tire_drop: PackedFloat32Array = [0.0, 0.0, 0.0, 0.0]        # m each corner has come down
+var _tire_drop_vel: PackedFloat32Array = [0.0, 0.0, 0.0, 0.0]
+var _sag: Vector3 = Vector3.ZERO                # pitch, roll (rad) & heave (m) of the body on its flat tires
+var _sag_live: bool = false
+var _flap_phase: float = 0.0
+var _wheel_rest_y: Dictionary = {}              # Steer_* node of Engine9Compartments -> its height on a sound tire
+var _scorch_mat: StandardMaterial3D
+var _scorched: Array[GeometryInstance3D] = []
+var _fx: Dictionary = {}                        # emitters, light & sound players, all below _fx_root
+var _fx_root: Node3D
+var _buzz_t: float = 0.0
+var _hiss_cool: float = 0.0
+var _dash_forced: bool = false
+var _baked: Dictionary = {}                     # sounds & scorch images, made on a worker thread at the first real heat
+var _bake_task: int = -1
 
 
 func _ready() -> void:
@@ -709,16 +769,23 @@ func set_pump_engaged(engaged: bool) -> void:
 	if engaged == pump_engaged:
 		return
 	pump_engaged = engaged
-	if _dash_digital_lbl:
-		# Engine9CabUpgrade hides this label in favour of its gauges, which have no pump telltale.
-		if engaged:
-			_dash_lbl_prev_visible = _dash_digital_lbl.visible
-			_dash_digital_lbl.visible = true
-		else:
-			_dash_digital_lbl.visible = _dash_lbl_prev_visible
+	_update_dash_override()
 	if engaged and absf(speed_mps) < 0.05:
 		_set_parking_brake(true)
 	_refresh_dash_readout()
+
+
+func _update_dash_override() -> void:
+	## Engine9CabUpgrade hides the dash label in favour of its gauges, which have no pump or overheat telltale.
+	var want := pump_engaged or cab_overheat_alarm or drivetrain_disabled
+	if _dash_digital_lbl == null or want == _dash_forced:
+		return
+	_dash_forced = want
+	if want:
+		_dash_lbl_prev_visible = _dash_digital_lbl.visible
+		_dash_digital_lbl.visible = true
+	else:
+		_dash_digital_lbl.visible = _dash_lbl_prev_visible
 
 
 func _set_parking_brake(active: bool) -> void:
@@ -803,6 +870,7 @@ func reset_to_clear_road() -> void:
 	set_pump_engaged(false)
 	_snap_motion_state()
 	clear_impact_state()
+	repair_fire_damage()
 	var gx := world_data.chavez_x + 2.2 if world_data else -33.8
 	var gy := world_data.sample_height(gx, -4.55) if world_data else 48.68
 	global_position = Vector3(gx, gy + 0.04, -4.55)
@@ -954,7 +1022,7 @@ func _update_drivetrain(throttle: float, handbrake: bool, delta: float) -> void:
 				_gear_dir = dir
 				_gear_t = 0.0
 	else:
-		var top := max_speed_mps if dir > 0 else max_rev_mps
+		var top := minf(max_speed_mps if dir > 0 else max_rev_mps, TIRE_SPEED_CAP[get_blown_tire_count()])
 		var wanted := top * absf(throttle) if dir != 0 else 0.0
 		if dir != 0 and wanted >= speed:
 			_gear_dir = dir
@@ -1315,6 +1383,8 @@ func _process(delta: float) -> void:
 	if is_driven and is_first_person:
 		_refresh_dash_readout()
 	_update_cab_vibration(delta)
+	if fire_damage_pct > 0.0 or hull_temp_c > HULL_AMBIENT_C + 0.5 or _fx_root != null:
+		_update_fire_damage(delta)
 	# The driver's neck takes out half of the body's dive, squat and lean.
 	cab_cam_pivot.rotation = Vector3(
 		cab_look_pitch - (_susp.x + _jolt.x) * 0.5, cab_look_yaw, -(_susp.y + _jolt.y) * 0.5)
@@ -1409,6 +1479,7 @@ func _refresh_dash_readout() -> void:
 		return
 	var gear_s := "N"
 	if pump_engaged: gear_s = "PUMP"
+	elif drivetrain_disabled: gear_s = "STALL"
 	elif is_reversing or speed_mps < -0.2: gear_s = "R"
 	elif speed_mps > 0.2: gear_s = "D"
 	elif parking_brake: gear_s = "PARK"
@@ -1418,9 +1489,15 @@ func _refresh_dash_readout() -> void:
 		# OK TO PUMP only lights once the wheels have actually stopped and locked.
 		txt += "\nPUMP ENGAGED  |  OK TO PUMP" if parking_brake else "\nPUMP SHIFT  |  STOPPING"
 		tint = DASH_EMERALD if parking_brake else DASH_AMBER
+	if cab_overheat_alarm:
+		txt += "\nCAB OVERHEAT  |  %d C" % roundi(hull_temp_c)
+		tint = DASH_RED
+	elif drivetrain_disabled:
+		txt += "\nENGINE STALLED  |  NO DRIVE"
+		tint = DASH_RED
 	_dash_digital_lbl.text = txt
 	_dash_digital_lbl.modulate = tint
-	_dash_digital_lbl.offset.y = 28.0 if pump_engaged else 0.0    # second line clears the gauge bezel
+	_dash_digital_lbl.offset.y = 28.0 * txt.count("\n")           # extra lines clear the gauge bezel
 
 
 func _update_cab_vibration(delta: float) -> void:
@@ -1470,8 +1547,9 @@ func _physics_process(delta: float) -> void:
 
 	throttle = clampf(throttle, -1.0, 1.0)
 	steer_in = clampf(steer_in, -1.0, 1.0)
-	if pump_engaged:
-		throttle = 0.0    # the pedal no longer reaches the wheels in pump gear
+	if pump_engaged or drivetrain_disabled:
+		throttle = 0.0    # the pedal no longer reaches the wheels in pump gear, or with the engine burnt out
+	steer_in = _flat_tire_steer(steer_in, delta)
 	last_throttle = throttle
 
 	# A cruise speed handed to us (showcase clips) has to roll like a driven rig, not drag against the parking brake
@@ -1498,6 +1576,9 @@ func _physics_process(delta: float) -> void:
 		_snap_motion_state()
 	var prev_speed := speed_mps
 	_update_drivetrain(throttle, handbrake, delta)
+	var limp := TIRE_SPEED_CAP[get_blown_tire_count()]
+	if absf(speed_mps) > limp:       # bare rims dig in
+		speed_mps = signf(speed_mps) * move_toward(absf(speed_mps), limp, 4.0 * delta)
 	_update_steering(steer_in, delta)
 
 	var yaw_before := rotation.y
@@ -1536,8 +1617,648 @@ func _physics_process(delta: float) -> void:
 	_update_suspension(delta, (speed_mps - prev_speed) / maxf(delta, 0.001))
 	_body_pitch = _terrain_pitch + _susp.x
 	_body_roll = _terrain_roll + _susp.y
-	visual_pivot.rotation = Vector3(_body_pitch + _jolt.x, 0.0, _body_roll + _jolt.y)
+	if _sag_live:
+		_update_tire_sag(delta)
+	visual_pivot.rotation = Vector3(_body_pitch + _jolt.x + _sag.x, 0.0, _body_roll + _jolt.y + _sag.y)
 
 	if steering_wheel_node:
 		steering_wheel_node.rotation.z = steer_angle * 4.5
 	_update_chase_rig(delta, yaw_rate, angle_difference(yaw_before, rotation.y))
+
+
+# --- Fire damage ------------------------------------------------------------------------------------------------
+# Parked in fire the rig fails in the order real ones do: paint blisters, tires burst, the cab alarm sounds, the engine
+# stalls, and at last the rig itself burns. Water stops it at any stage; only repair_fire_damage() undoes it.
+
+func apply_fire_damage(flux_kwm2: float, flame_contact: bool, delta: float, source_pos: Vector3 = Vector3.ZERO) -> void:
+	## Call every tick for each fire heating the rig. flux_kwm2: radiant flux at the hull. Ignored below FIRE_FLUX_MIN
+	## unless flames touch the rig. source_pos (world) decides which tires go first; ZERO = unknown.
+	if delta <= 0.0 or not is_finite(flux_kwm2) or (flux_kwm2 < FIRE_FLUX_MIN and not flame_contact):
+		return
+	if source_pos != Vector3.ZERO and source_pos.is_finite():
+		_heat_from = _rig_xf().affine_inverse() * source_pos
+	_heat_rig(maxf(flux_kwm2, 0.0) + (FLAME_CONTACT_KW if flame_contact else 0.0), delta)
+
+
+func apply_water_cooling(delta: float) -> void:
+	## Call every tick a hose stream lands on the rig.
+	if delta <= 0.0:
+		return
+	_wet_t = 0.7
+	hull_temp_c = move_toward(lerpf(hull_temp_c, HULL_AMBIENT_C, 1.0 - exp(-delta / 2.2)), HULL_AMBIENT_C, 12.0 * delta)
+	if apparatus_on_fire:
+		_fire_intensity -= 0.28 * delta
+		if _fire_intensity <= 0.04:
+			_extinguish_rig()
+	_update_overheat_alarm()
+
+
+func repair_fire_damage() -> void:
+	## Factory fresh: paint, tires, engine, and every flame, smoke & sound node gone.
+	fire_damage_pct = 0.0
+	hull_temp_c = HULL_AMBIENT_C
+	tires_blown.fill(false)
+	cab_overheat_alarm = false
+	drivetrain_disabled = false
+	apparatus_on_fire = false
+	_fire_intensity = 0.0
+	_fire_age = 0.0
+	_heat_from = Vector3.INF
+	_exposed_t = 0.0
+	_wet_t = 0.0
+	_pop_cool = 0.0
+	_tire_drop.fill(0.0)
+	_tire_drop_vel.fill(0.0)
+	if _sag_live:
+		_sag_live = false
+		_sag = Vector3.ZERO
+		visual_pivot.position.y = 0.0
+		_pose_flat_wheels()
+	_wheel_rest_y.clear()
+	_strip_scorch()
+	_scorch_mat = null
+	_free_fire_fx()
+	_update_dash_override()
+	_refresh_dash_readout()
+
+
+func get_fire_damage_state() -> Dictionary:
+	var stage := "SOUND"
+	if apparatus_on_fire: stage = "ON FIRE"
+	elif drivetrain_disabled: stage = "DRIVETRAIN DISABLED"
+	elif cab_overheat_alarm: stage = "CAB OVERHEAT"
+	elif get_blown_tire_count() > 0: stage = "TIRES BLOWN"
+	elif fire_damage_pct >= SCORCH_PCT: stage = "PAINT BLISTERED"
+	elif hull_temp_c > 60.0: stage = "HEATING"
+	return {
+		"fire_damage_pct": fire_damage_pct, "hull_temp_c": hull_temp_c, "tires_blown": tires_blown.duplicate(),
+		"tires_blown_count": get_blown_tire_count(), "cab_overheat_alarm": cab_overheat_alarm,
+		"drivetrain_disabled": drivetrain_disabled, "apparatus_on_fire": apparatus_on_fire, "stage": stage,
+		"paint_scorch": _scorch_level(), "corner_drop_m": Array(_tire_drop), "speed_cap_mps": TIRE_SPEED_CAP[get_blown_tire_count()],
+		"fire_intensity": _fire_intensity, "hrr_kw": RIG_HRR_KW * _fire_intensity, "fire_pos": get_rig_fire_pos(), "being_cooled": _wet_t > 0.0,
+	}
+
+
+func get_blown_tire_count() -> int:
+	return tires_blown.count(true)
+
+
+func get_rig_fire_pos() -> Vector3:
+	return _rig_xf() * HOOD_POS
+
+
+func get_hull_distance(world_pos: Vector3) -> float:
+	## Metres from a point to the nearest part of the rig, 0 inside it. For the flux and flame contact of a fire.
+	var p := _rig_xf().affine_inverse() * world_pos
+	return p.distance_to(p.clamp(Vector3(-HULL_HALF_WID, 0.0, -HULL_HALF_LEN), Vector3(HULL_HALF_WID, 3.05, HULL_HALF_LEN)))
+
+
+static func fire_equilibrium_c(load_kwm2: float) -> float:
+	## Temperature sheet metal settles at under a heat load: radiative balance, less 15% carried off by the air.
+	var t4 := pow(298.0, 4.0) + 0.9 * maxf(load_kwm2, 0.0) * 1000.0 / (0.85 * 5.67e-8)
+	return HULL_AMBIENT_C + (pow(t4, 0.25) - 298.0) * 0.85
+
+
+static func corner_sag_plane(drop: PackedFloat32Array, axle_base: float, track: float) -> Vector3:
+	## Attitude of a body whose FL, FR, RL, RR corners came down by `drop` metres, as (pitch, roll, heave). A body is
+	## stiff, so one flat corner also lifts the opposite one a little.
+	var total := drop[0] + drop[1] + drop[2] + drop[3]
+	var most := maxf(maxf(drop[0], drop[1]), maxf(drop[2], drop[3]))
+	if most < 0.0001:
+		return Vector3.ZERO
+	var gain := lerpf(4.0 / 3.0, 1.0, clampf(total / most - 1.0, 0.0, 1.0))
+	var front := (drop[0] + drop[1] - drop[2] - drop[3]) * 0.5 * gain
+	var right := (drop[1] + drop[3] - drop[0] - drop[2]) * 0.5 * gain
+	return Vector3(atan(-front / axle_base), atan(-right / track), -total * 0.25 * gain)
+
+
+func _rig_xf() -> Transform3D:
+	return global_transform if is_inside_tree() else transform
+
+
+func _wheel_local(i: int) -> Vector3:
+	return Vector3(-HALF_TRACK_M if i % 2 == 0 else HALF_TRACK_M, 0.5, -AXLE_FRONT_M if i < 2 else AXLE_REAR_M)
+
+
+func _heat_rig(load_kwm2: float, delta: float) -> void:
+	_exposed_t = 0.35
+	if _baked.is_empty() and _bake_task < 0:
+		_bake_task = WorkerThreadPool.add_task(_bake_fire_assets)
+	var wet := _wet_t > 0.0
+	var goal := fire_equilibrium_c(load_kwm2 * (0.1 if wet else 1.0))
+	if goal > hull_temp_c:
+		hull_temp_c += (goal - hull_temp_c) * (1.0 - exp(-delta / HULL_TAU_S))
+	if not wet:
+		fire_damage_pct = minf(100.0, fire_damage_pct + minf(load_kwm2 * FIRE_PCT_PER_KJ, FIRE_PCT_RATE_MAX) * delta)
+		_pop_cool -= delta
+		_advance_fire_damage()
+	_update_overheat_alarm()
+
+
+func _advance_fire_damage() -> void:
+	if fire_damage_pct >= SCORCH_PCT and _scorch_mat == null:
+		_start_scorch()
+	var due := 0
+	for pct in TIRE_POP_PCT:
+		due += int(fire_damage_pct >= pct)
+	if due > get_blown_tire_count() and _pop_cool <= 0.0:
+		_pop_cool = 0.45
+		_blow_tire(_hottest_tire())
+	if fire_damage_pct >= STALL_PCT and not drivetrain_disabled:
+		drivetrain_disabled = true
+		_drive_accel = 0.0
+		if audio_mgr:                  # has to run after us for the dead engine to stay silent, see _update_fire_damage()
+			audio_mgr.process_priority = maxi(audio_mgr.process_priority, process_priority + 1)
+		_play_fire_sfx("stall", HOOD_POS, 2.0)
+		_update_dash_override()
+	if fire_damage_pct >= IGNITE_PCT and hull_temp_c >= IGNITE_C and not apparatus_on_fire and _fire_age < RIG_FIRE_FUEL_S:
+		apparatus_on_fire = true
+		_fire_intensity = 0.35
+		apparatus_ignited.emit(get_rig_fire_pos())
+
+
+func _hottest_tire() -> int:
+	var best := -1
+	var best_d := INF
+	for i in range(4):
+		if tires_blown[i]:
+			continue
+		var w := _wheel_local(i)
+		var d := float(i) if not _heat_from.is_finite() else Vector2(w.x - _heat_from.x, w.z - _heat_from.z).length()
+		if d < best_d:
+			best_d = d
+			best = i
+	return best
+
+
+func _blow_tire(i: int) -> void:
+	if i < 0 or tires_blown[i]:
+		return
+	tires_blown[i] = true
+	_sag_live = true
+	var at := _wheel_local(i)
+	_jolt_vel += Vector2(-0.16 if i < 2 else 0.16, 0.20 if i % 2 == 0 else -0.20)
+	_play_fire_sfx("pop", at, 12.0)
+	if _fx.has("puff"):
+		var puff := _fx["puff"] as CPUParticles3D
+		puff.position = at + Vector3(signf(at.x) * 0.35, -0.15, 0.0)
+		puff.direction = Vector3(signf(at.x), 0.5, 0.0)
+		puff.restart()
+	tire_blown.emit(i, _rig_xf() * at)
+
+
+func _extinguish_rig() -> void:
+	apparatus_on_fire = false
+	_fire_intensity = 0.0
+	apparatus_extinguished.emit(get_rig_fire_pos())
+
+
+func _update_overheat_alarm() -> void:
+	var hot := hull_temp_c >= OVERHEAT_C or (fire_damage_pct >= OVERHEAT_PCT and hull_temp_c >= OVERHEAT_CLEAR_C)
+	if hot and not cab_overheat_alarm:
+		cab_overheat_alarm = true
+		_buzz_t = 0.0
+		_update_dash_override()
+		_refresh_dash_readout()
+		cab_overheat_triggered.emit(hull_temp_c)
+	elif cab_overheat_alarm and hull_temp_c < OVERHEAT_CLEAR_C:
+		cab_overheat_alarm = false
+		_update_dash_override()
+		_refresh_dash_readout()
+
+
+func _update_fire_damage(delta: float) -> void:
+	## Per frame: the rig's own fire, cooling in still air, and everything seen & heard.
+	_wet_t = maxf(0.0, _wet_t - delta)
+	_exposed_t = maxf(0.0, _exposed_t - delta)
+	if apparatus_on_fire:
+		_fire_age += delta
+		if _fire_age > RIG_FIRE_FUEL_S:
+			_fire_intensity -= 0.03 * delta
+		elif _wet_t <= 0.0:
+			_fire_intensity = minf(1.0, _fire_intensity + 0.06 * delta)
+		if _fire_intensity <= 0.03:
+			_extinguish_rig()
+		else:
+			_heat_rig(FLAME_CONTACT_KW + 30.0 * _fire_intensity, delta)
+	elif _exposed_t <= 0.0 and hull_temp_c > HULL_AMBIENT_C:
+		hull_temp_c = lerpf(hull_temp_c, HULL_AMBIENT_C, 1.0 - exp(-delta / 55.0))
+		_update_overheat_alarm()
+	if drivetrain_disabled and audio_mgr:
+		audio_mgr.engine_audible_gain = 0.0       # main sets it each frame from the distance to an idling engine
+	if _scorch_mat != null:
+		_paint_scorch()
+	if _fx_root != null:
+		_update_fire_fx()
+		_feed_buzzer(delta)
+
+
+# Flat tires
+
+func _flat_tire_steer(steer_in: float, delta: float) -> float:
+	## A flat drags its corner back: the rig pulls toward it, hard from the steer axle, and answers the wheel less.
+	var n := get_blown_tire_count()
+	if n == 0:
+		return steer_in
+	var rolling := clampf(absf(speed_mps) / 3.0, 0.0, 1.0)
+	_flap_phase = fmod(_flap_phase + speed_mps * delta / 0.46, TAU)
+	var pull := 0.22 * (float(tires_blown[0]) - float(tires_blown[1])) + 0.10 * (float(tires_blown[2]) - float(tires_blown[3]))
+	pull += sin(_flap_phase) * 0.035 * n
+	return clampf(steer_in * (1.0 - 0.10 * n) + pull * rolling, -1.0, 1.0)
+
+
+func _update_tire_sag(delta: float) -> void:
+	for i in range(4):
+		var s := spring_step(_tire_drop[i], _tire_drop_vel[i], TIRE_DROP_M if tires_blown[i] else 0.0, 17.0, 0.42, delta)
+		_tire_drop[i] = s.x
+		_tire_drop_vel[i] = s.y
+	_sag = corner_sag_plane(_tire_drop, AXLE_FRONT_M + AXLE_REAR_M, HALF_TRACK_M * 2.0)
+	visual_pivot.position.y = _sag.z + absf(sin(_flap_phase * 0.5)) * 0.012 * clampf(absf(speed_mps) / 2.0, 0.0, 1.0)
+	_pose_flat_wheels()
+
+
+func _pose_flat_wheels() -> void:
+	## Engine9Compartments owns roll & steer of its wheels; height and squash are free for us. Sound tires stay on the
+	## road while the body tilts over them, a flat one squats and spreads.
+	var rig := visual_pivot.get_node_or_null(^"Engine9_Compartments")
+	if rig == null:
+		return                       # the shell's fused wheels go down with the body
+	for i in range(4):
+		var w := rig.get_node_or_null("Steer_" + WHEEL_IDS[i]) as Node3D
+		if w == null:
+			continue
+		if not _wheel_rest_y.has(w):
+			_wheel_rest_y[w] = w.position.y
+		var at := _wheel_local(i)
+		var body_dy := _sag.z + at.x * sin(_sag.y) - at.z * sin(_sag.x)
+		var flat := clampf(_tire_drop[i] / TIRE_DROP_M, 0.0, 1.2)
+		w.position.y = float(_wheel_rest_y[w]) - _tire_drop[i] - body_dy
+		w.scale = Vector3(1.0 + 0.13 * flat, 1.0 - 0.14 * flat, 1.0)
+
+
+# Paint
+
+func _scorch_level() -> float:
+	return clampf((fire_damage_pct - SCORCH_PCT + 4.0) / 60.0, 0.0, 1.0) if fire_damage_pct >= SCORCH_PCT else 0.0
+
+
+func _start_scorch() -> void:
+	## One matte, blistered soot coat over everything on the outside. An overlay, so the clearcoat shader, the livery and
+	## the bays cut by Engine9Compartments keep their own materials and come back untouched.
+	_join_bake()
+	_scorch_mat = _make_scorch_material()
+	for root: Node in [exterior_pierce, visual_pivot.get_node_or_null(^"PFR_Engine9_LiveryKit"), visual_pivot.get_node_or_null(^"Engine9_Compartments")]:
+		if root == null:
+			continue
+		var nodes := root.find_children("*", "GeometryInstance3D", true, false)
+		nodes.append(root)
+		for n in nodes:
+			var gi := n as GeometryInstance3D
+			if (gi is MeshInstance3D or gi is MultiMeshInstance3D) and gi.material_overlay == null and gi.get_aabb().get_longest_axis_size() > 0.35:
+				gi.material_overlay = _scorch_mat
+				_scorched.append(gi)
+	_paint_scorch()
+	_build_fire_fx()
+
+
+func _strip_scorch() -> void:
+	for gi: Variant in _scorched:
+		if is_instance_valid(gi) and (gi as GeometryInstance3D).material_overlay == _scorch_mat:
+			(gi as GeometryInstance3D).material_overlay = null
+	_scorched.clear()
+
+
+func _paint_scorch() -> void:
+	var k := _scorch_level()
+	var c := Color(0.34, 0.20, 0.13).lerp(Color(0.055, 0.050, 0.047), smoothstep(0.0, 0.6, k))
+	c.a = lerpf(0.10, 0.97, pow(k, 0.7))
+	if not c.is_equal_approx(_scorch_mat.albedo_color):
+		_scorch_mat.albedo_color = c
+
+
+func _bake_fire_assets() -> void:
+	## Worker thread.
+	var out := {"pop": _bake_sfx("pop"), "stall": _bake_sfx("stall"), "hiss": _bake_sfx("hiss")}
+	out.merge(_bake_scorch_images())
+	_baked = out
+
+
+func _join_bake() -> void:
+	if _bake_task >= 0:
+		WorkerThreadPool.wait_for_task_completion(_bake_task)
+		_bake_task = -1
+	elif _baked.is_empty():
+		_bake_fire_assets()
+
+
+static func _bake_scorch_images() -> Dictionary:
+	const SIZE := 128
+	var noise := FastNoiseLite.new()
+	noise.seed = 909
+	noise.noise_type = FastNoiseLite.TYPE_SIMPLEX_SMOOTH
+	noise.fractal_octaves = 4
+	noise.frequency = 0.035
+	var height := noise.get_seamless_image(SIZE, SIZE)
+	var soot := Image.create_empty(SIZE, SIZE, false, Image.FORMAT_RGBA8)
+	for y in range(SIZE):
+		for x in range(SIZE):
+			var h := height.get_pixel(x, y).r
+			var ash := lerpf(0.45, 1.0, h)
+			soot.set_pixel(x, y, Color(ash, ash, ash, lerpf(0.62, 1.0, smoothstep(0.25, 0.65, 1.0 - h))))
+	soot.generate_mipmaps()
+	height.convert(Image.FORMAT_RGBA8)
+	height.bump_map_to_normal_map(5.0)
+	height.generate_mipmaps()
+	return {"soot": soot, "bumps": height}
+
+
+func _make_scorch_material() -> StandardMaterial3D:
+	var m := StandardMaterial3D.new()
+	m.resource_name = "Engine9_ScorchedPaint"
+	m.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	m.albedo_texture = ImageTexture.create_from_image(_baked["soot"])
+	m.roughness = 0.95
+	m.metallic = 0.0
+	m.metallic_specular = 0.15
+	m.normal_enabled = true
+	m.normal_texture = ImageTexture.create_from_image(_baked["bumps"])
+	m.normal_scale = 1.4
+	m.uv1_triplanar = true
+	m.uv1_scale = Vector3.ONE * 0.9
+	return m
+
+
+# Smoke, flames & steam
+
+func _build_fire_fx() -> void:
+	if _fx_root != null:
+		return
+	_fx_root = Node3D.new()
+	_fx_root.name = "FireDamageFX"
+	visual_pivot.add_child(_fx_root)
+	var wheels := PackedVector3Array()
+	for i in range(4):
+		var w := _wheel_local(i)
+		wheels.append(Vector3(signf(w.x) * 1.16, 0.85, w.z))
+	var smoke := _fx_quad(false)
+	var flame := _fx_quad(true)
+	var grey := Color(0.20, 0.20, 0.21, 0.42)
+	var black := Color(0.045, 0.043, 0.045, 0.85)
+	_fx["hood_smoke"] = _emitter("HoodSmoke", smoke, 30, 3.6, grey, Vector2(0.6, 2.0), Vector2(0.7, 1.7), HOOD_POS, Vector3(0.85, 0.15, 0.08))
+	_fx["well_smoke"] = _emitter("WheelWellSmoke", smoke, 32, 3.0, grey.darkened(0.45), Vector2(0.4, 1.5), Vector2(0.5, 1.3), Vector3.ZERO, Vector3.ZERO, wheels)
+	_fx["bay_smoke"] = _emitter("EngineBaySmoke", smoke, 60, 5.0, black, Vector2(1.3, 4.2), Vector2(1.4, 2.9), HOOD_POS + Vector3(0.0, 0.5, 0.0), Vector3(0.95, 0.3, 0.15))
+	_fx["tire_smoke"] = _emitter("TireSmoke", smoke, 56, 4.6, black, Vector2(0.9, 3.2), Vector2(1.2, 2.4), Vector3(0.0, 0.6, 0.0), Vector3.ZERO, wheels)
+	_fx["hood_flames"] = _emitter("HoodFlames", flame, 64, 0.8, Color.WHITE, Vector2(0.8, 2.0), Vector2(0.9, 2.3), HOOD_POS, Vector3(0.95, 0.35, 0.10))
+	_fx["tire_flames"] = _emitter("TireFlames", flame, 64, 0.7, Color.WHITE, Vector2(0.5, 1.4), Vector2(0.7, 1.7), Vector3(0.0, -0.35, 0.0), Vector3.ZERO, wheels)
+	_fx["steam"] = _emitter("Steam", smoke, 48, 1.9, Color(0.93, 0.95, 0.97, 0.55), Vector2(0.8, 2.6), Vector2(1.0, 2.8), Vector3(0.0, 1.5, -0.6), Vector3(1.25, 0.8, 4.0))
+	var puff := _emitter("TireBurst", smoke, 26, 1.7, Color(0.05, 0.05, 0.052, 0.85), Vector2(0.5, 1.9), Vector2(2.0, 5.5), Vector3.ZERO, Vector3.ONE * 0.12)
+	puff.one_shot = true
+	puff.explosiveness = 0.96
+	puff.spread = 58.0
+	puff.damping_min = 2.5
+	puff.damping_max = 4.0
+	_fx["puff"] = puff
+	var light := OmniLight3D.new()
+	light.name = "RigFireLight"
+	light.position = HOOD_POS + Vector3(0.0, 0.9, -0.5)
+	light.light_color = Color(1.0, 0.55, 0.20)
+	light.omni_range = 17.0
+	light.light_cull_mask = 0xFFFFFFFB
+	light.shadow_enabled = false
+	light.visible = false
+	_fx_root.add_child(light)
+	_fx["light"] = light
+	var gen := AudioStreamGenerator.new()
+	gen.mix_rate = SFX_RATE
+	gen.buffer_length = 0.2
+	_fx["buzzer"] = _speaker("CabOverheatBuzzer", gen, Vector3(-0.62, 1.78, -3.93), 3.5, 35.0)
+	_fx["pop"] = _speaker("TirePop", _baked["pop"], Vector3.ZERO, 22.0, 320.0)
+	_fx["stall"] = _speaker("EngineStall", _baked["stall"], Vector3.ZERO, 9.0, 120.0)
+	_fx["hiss"] = _speaker("SteamHiss", _baked["hiss"], Vector3.ZERO, 8.0, 90.0)
+
+
+func _free_fire_fx() -> void:
+	if _fx_root != null:
+		for key: String in _fx:
+			if _fx[key] is AudioStreamPlayer3D:
+				(_fx[key] as AudioStreamPlayer3D).stop()
+		_fx_root.queue_free()
+	_fx_root = null
+	_fx.clear()
+
+
+func _notification(what: int) -> void:
+	if what == NOTIFICATION_PREDELETE:       # before the shells that wear it are freed
+		_strip_scorch()
+
+
+func _exit_tree() -> void:
+	if _bake_task >= 0:
+		WorkerThreadPool.wait_for_task_completion(_bake_task)
+		_bake_task = -1
+	for key: String in _fx:
+		if _fx[key] is AudioStreamPlayer3D:
+			(_fx[key] as AudioStreamPlayer3D).stop()
+
+
+func _fx_quad(is_flame: bool) -> QuadMesh:
+	if crash_physics != null and crash_physics._flame_mesh != null:     # same look as the burning wrecks
+		return crash_physics._flame_mesh if is_flame else crash_physics._smoke_mesh
+	var fade := Gradient.new()
+	fade.set_color(0, Color.WHITE)
+	fade.set_color(1, Color(1.0, 1.0, 1.0, 0.0))
+	fade.add_point(0.45, Color(1.0, 1.0, 1.0, 0.5))
+	var tex := GradientTexture2D.new()
+	tex.gradient = fade
+	tex.fill = GradientTexture2D.FILL_RADIAL
+	tex.fill_from = Vector2(0.5, 0.5)
+	tex.fill_to = Vector2(0.5, 0.0)
+	var m := StandardMaterial3D.new()
+	m.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	m.billboard_mode = BaseMaterial3D.BILLBOARD_PARTICLES
+	m.vertex_color_use_as_albedo = true
+	m.albedo_texture = tex
+	m.roughness = 1.0
+	if is_flame:
+		m.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+		m.blend_mode = BaseMaterial3D.BLEND_MODE_ADD
+		m.vertex_color_is_srgb = true
+	var q := QuadMesh.new()
+	q.size = Vector2(0.62, 1.0) if is_flame else Vector2.ONE
+	q.material = m
+	return q
+
+
+func _emitter(nm: String, mesh: Mesh, amount: int, life: float, tint: Color, size: Vector2, speed: Vector2, at: Vector3, box: Vector3,
+		points: PackedVector3Array = PackedVector3Array()) -> CPUParticles3D:
+	## tint WHITE = flames, which bring their own colours.
+	var flames := tint == Color.WHITE
+	var e := CPUParticles3D.new()
+	e.name = nm
+	e.emitting = false
+	e.mesh = mesh
+	e.amount = amount
+	e.lifetime = life
+	e.lifetime_randomness = 0.35
+	e.local_coords = false
+	if points.is_empty():
+		e.emission_shape = CPUParticles3D.EMISSION_SHAPE_BOX
+		e.emission_box_extents = box
+	else:
+		e.emission_shape = CPUParticles3D.EMISSION_SHAPE_POINTS
+		e.emission_points = points
+	e.direction = Vector3.UP
+	e.spread = 10.0 if flames else 17.0
+	e.gravity = Vector3(0.3, 2.3, 0.1) if flames else Vector3(0.40, 0.75, 0.14)
+	e.initial_velocity_min = speed.x
+	e.initial_velocity_max = speed.y
+	e.angle_min = -14.0 if flames else -180.0
+	e.angle_max = 14.0 if flames else 180.0
+	e.scale_amount_min = size.x
+	e.scale_amount_max = size.y
+	var grow := Curve.new()
+	grow.add_point(Vector2(0.0, 0.45 if flames else 0.25))
+	if flames:
+		grow.add_point(Vector2(0.3, 1.0))
+	grow.add_point(Vector2(1.0, 0.25 if flames else 1.0))
+	e.scale_amount_curve = grow
+	var ramp := Gradient.new()
+	if flames:
+		ramp.set_color(0, Color(1.0, 0.92, 0.55, 0.0))
+		ramp.set_color(1, Color(0.60, 0.10, 0.02, 0.0))
+		ramp.add_point(0.08, Color(1.0, 0.92, 0.55, 1.0))
+		ramp.add_point(0.40, Color(1.0, 0.66, 0.26, 0.88))
+		ramp.add_point(0.75, Color(0.95, 0.28, 0.06, 0.55))
+	else:
+		ramp.set_color(0, Color(tint, 0.0))
+		ramp.set_color(1, Color(tint.lightened(0.08), 0.0))
+		ramp.add_point(0.10, tint)
+		ramp.add_point(0.55, Color(tint, tint.a * 0.6))
+	e.color_ramp = ramp
+	e.position = at
+	e.layers = FX_LAYER
+	e.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	e.visibility_range_end = 300.0
+	_fx_root.add_child(e)
+	return e
+
+
+func _update_fire_fx() -> void:
+	var gassing := hull_temp_c > 105.0 or _exposed_t > 0.0
+	var k := _fire_intensity
+	_set_emitting("hood_smoke", gassing and not drivetrain_disabled)
+	_set_emitting("well_smoke", gassing and not apparatus_on_fire)
+	_set_emitting("bay_smoke", drivetrain_disabled and (gassing or apparatus_on_fire))
+	_set_emitting("tire_smoke", apparatus_on_fire)
+	_set_emitting("hood_flames", apparatus_on_fire)
+	_set_emitting("tire_flames", apparatus_on_fire)
+	_set_emitting("steam", _wet_t > 0.0 and hull_temp_c > 70.0)
+	var light := _fx["light"] as OmniLight3D
+	light.visible = apparatus_on_fire
+	if apparatus_on_fire:
+		for key: String in ["hood_flames", "tire_flames"]:
+			var f := _fx[key] as CPUParticles3D
+			var big := 1.0 if key == "hood_flames" else 0.7
+			f.scale_amount_min = lerpf(0.4, 1.0, k) * big
+			f.scale_amount_max = lerpf(0.9, 2.4, k) * big
+		light.light_energy = (3.2 + 0.4 * sin(_strobe_timer * 13.0) + 0.3 * sin(_strobe_timer * 29.0 + 1.7)) * lerpf(0.4, 1.0, k)
+
+
+func _set_emitting(key: String, on: bool) -> void:
+	var e := _fx[key] as CPUParticles3D
+	if e.emitting != on:
+		e.emitting = on
+
+
+# Sound
+
+func _speaker(nm: String, stream: AudioStream, at: Vector3, unit: float, reach: float) -> AudioStreamPlayer3D:
+	var p := AudioStreamPlayer3D.new()
+	p.name = nm
+	p.stream = stream
+	p.position = at
+	p.unit_size = unit
+	p.max_distance = reach
+	p.max_db = 6.0
+	p.max_polyphony = 3
+	_fx_root.add_child(p)
+	return p
+
+
+func _play_fire_sfx(key: String, at: Vector3, volume_db: float) -> void:
+	if not _fx.has(key) or not is_inside_tree():
+		return
+	var p := _fx[key] as AudioStreamPlayer3D
+	p.position = at
+	p.volume_db = volume_db
+	p.pitch_scale = randf_range(0.92, 1.08)
+	p.play()
+
+
+func _feed_buzzer(delta: float) -> void:
+	## Three sharp beeps and a pause, over and over, until the cab has cooled. Also keeps the steam hissing.
+	_hiss_cool -= delta
+	if _wet_t > 0.0 and hull_temp_c > 100.0 and _hiss_cool <= 0.0:
+		_hiss_cool = 0.6
+		_play_fire_sfx("hiss", Vector3(0.0, 1.5, -2.5), 0.0)
+	var p := _fx["buzzer"] as AudioStreamPlayer3D
+	if not cab_overheat_alarm or not is_inside_tree():
+		if p.playing:
+			p.stop()
+		return
+	if not p.playing:
+		p.play()
+	var pb := p.get_stream_playback() as AudioStreamGeneratorPlayback
+	if pb == null:
+		return
+	var n := pb.get_frames_available()
+	var buf := PackedVector2Array()
+	buf.resize(n)
+	for i in range(n):
+		_buzz_t += 1.0 / SFX_RATE
+		if _buzz_t >= 0.95:
+			_buzz_t -= 0.95
+		var in_beep := fmod(_buzz_t, 0.19)
+		var s := 0.0
+		if _buzz_t < 0.57 and in_beep < 0.12:
+			s = tanh(3.0 * sin(TAU * 2350.0 * _buzz_t)) * 0.45 * minf(1.0, minf(in_beep, 0.12 - in_beep) / 0.004)
+		buf[i] = Vector2(s, s)
+	pb.push_buffer(buf)
+
+
+static func _bake_sfx(kind: String) -> AudioStreamWAV:
+	var rng := RandomNumberGenerator.new()
+	rng.seed = 909
+	var n := int({"pop": 1.0, "stall": 2.1, "hiss": 0.9}[kind] * SFX_RATE)
+	var pcm := PackedByteArray()
+	pcm.resize(n * 2)
+	var low := 0.0
+	var beat := 0.0
+	var beat_age := 1.0
+	for i in range(n):
+		var t := float(i) / SFX_RATE
+		var w := rng.randf_range(-1.0, 1.0)
+		var s := 0.0
+		if kind == "pop":
+			# Shotgun crack, the thump of 100 psi letting go, then the last air rushing out
+			low += (w - low) * 0.10
+			s = tanh(w * exp(-t / 0.007) * 2.2 + low * exp(-t / 0.055) * 5.0 + sin(TAU * (48.0 * t + 1.1 * (1.0 - exp(-t / 0.03)))) * exp(-t / 0.085) * 1.5)
+			s += (w - low) * 0.16 * exp(-t / 0.28) * minf(1.0, t / 0.03)
+		elif kind == "stall":
+			# Cylinders dropping out one after another, over escaping steam
+			beat += 1.0 / SFX_RATE
+			if beat >= lerpf(0.055, 0.26, pow(t / 1.7, 1.6)) and t < 1.6:
+				beat = 0.0
+				beat_age = 0.0
+			beat_age += 1.0 / SFX_RATE
+			low += (w - low) * 0.06
+			s = (sin(TAU * 62.0 * beat_age) * 0.8 + low * 2.6) * exp(-beat_age / 0.035) + (w - low) * 0.10 * smoothstep(0.3, 1.2, t) * (1.0 - t / 2.1)
+		else:
+			low += (w - low) * 0.35
+			s = (w - low) * 0.45 * sin(PI * t / 0.9)
+		pcm.encode_s16(i * 2, int(clampf(s, -1.0, 1.0) * 31000.0))
+	var wav := AudioStreamWAV.new()
+	wav.format = AudioStreamWAV.FORMAT_16_BITS
+	wav.mix_rate = SFX_RATE
+	wav.data = pcm
+	return wav

@@ -17,6 +17,9 @@ extends RefCounted
 ##   var ev := z.step(delta)            # ev.auto_broken_vents, ev.flashover_started, ev.backdraft_detonated ...
 ##   var smoke := z.get_vvdc_state()
 ##
+## Burning happens in two stages. Heated surfaces first give off pyrolyzate (surface_temp_c, pyrolysis, Y_f); that smoke then
+## burns where it is hot, rich and has air (rollover in the layer, lintel_flame at the openings). See get_ignition_stage().
+##
 ## Heights are metres above the room floor. Vent areas are m2, pressures gauge Pa, temperatures C. Colours are linear RGB.
 
 enum Backdraft { NONE, INRUSH, DEFLAGRATION, POST_FLASHOVER }
@@ -56,6 +59,19 @@ const ROOM_CAP_KW: float = 7500.0
 const ATTIC_CAP_KW: float = 4500.0
 const FUEL_LOAD_KG_M2: float = 35.0
 
+# Solid fuel does not burn: heat drives pyrolyzate out of it, and that gas burns once it is hot and finds oxygen.
+const PYROLYSIS_ONSET_C: float = 280.0          # surface starts to char and give off visible smoke
+const PYROLYSIS_FULL_C: float = 350.0
+# CAL: wood (k rho c = 0.25) under 20 kW/m2 gains 300 K in about 44 s. GROWTH_TIME_SCALE makes that 6 s, so 20 * 6 / 300.
+const SURFACE_KJ_M2K: float = 0.4
+const GAS_IGNITION_C: float = 520.0             # a smoke layer this hot lights ...
+const GAS_FULL_C: float = 600.0
+const GAS_LFL_YF: float = 0.08                  # ... if it is this rich in fuel ...
+const GAS_MIN_O2: float = 0.11                  # ... and has this much oxygen to burn with
+const GAS_OUT_C: float = 480.0                  # once alight it holds on down to these
+const GAS_OUT_YF: float = 0.035
+const GAS_OUT_O2: float = 0.102
+
 const FLASHOVER_C: float = 600.0
 const GLASS_ONSET_C: float = 360.0
 const GLASS_BLAST_PA: float = 1800.0
@@ -79,6 +95,13 @@ var spread_rate: float = 1.0
 var temp_upper_c: float = AMBIENT_C
 var temp_lower_c: float = AMBIENT_C
 var wall_temp_c: float = AMBIENT_C              # heated skin of the walls and ceiling
+var surface_temp_c: float = AMBIENT_C           # exposed face of the contents and finishes, which is what pyrolyzes
+var surface_flux_kwm2: float = 0.0              # radiant and convective heat arriving at that face
+var pyrolysis: float = 0.0                      # 0..1, how hard the heated surfaces are off-gassing
+var pyrolysis_kgs: float = 0.0                  # fuel vapour released, kg/s
+var gas_ignited: bool = false                   # the smoke layer itself is burning
+var rollover: float = 0.0                       # 0..1, flame running through the ceiling smoke
+var lintel_flame: float = 0.0                   # 0..1, smoke that burns as it meets outside air at the top of an opening
 var o2_fraction: float = O2_AMBIENT
 var fuel_pyrolyzate_kg: float = 0.0
 var fuel_mass_fraction: float = 0.0             # Y_f
@@ -179,6 +202,13 @@ func reset() -> void:
 	temp_upper_c = AMBIENT_C
 	temp_lower_c = AMBIENT_C
 	wall_temp_c = AMBIENT_C
+	surface_temp_c = AMBIENT_C
+	surface_flux_kwm2 = 0.0
+	pyrolysis = 0.0
+	pyrolysis_kgs = 0.0
+	gas_ignited = false
+	rollover = 0.0
+	lintel_flame = 0.0
 	o2_fraction = O2_AMBIENT
 	fuel_pyrolyzate_kg = 0.0
 	fuel_mass_fraction = 0.0
@@ -633,13 +663,16 @@ func _substep(h: float, roof: float) -> void:
 	# --- species ---
 	o2_fraction = clampf((x + h / mz * (m_fresh * O2_AMBIENT - hrr_kw / O2_KJ)) / (1.0 + h / mz * m_fresh), O2_FLOOR, O2_AMBIENT)
 	var heat_f: float = pow(clampf((tu - 210.0) / 400.0, 0.0, 2.0), 1.35)
-	var gen: float = 0.011 * area * fuel * (1.0 - 0.9 * wet) * heat_f if burning else 0.0
+	# Stage 1: a hot surface gives off fuel vapour at the same rate law whether or not anything burns on it yet.
+	var heat_s: float = pyrolysis * pow(clampf((surface_temp_c - 210.0) / 400.0, 0.0, 2.0), 1.35)
+	var gen: float = 0.011 * area * fuel * (1.0 - 0.9 * wet) * maxf(heat_f if burning else 0.0, heat_s)
 	var burn: float = hrr_kw / HC_ROOM
 	fuel_remaining = maxf(fuel_remaining - h * maxf(gen, burn) / (FUEL_LOAD_KG_M2 * area), 0.0)
 	var use_stored: float = minf(_flow_path * chi / 5.5, burn / maxf(fuel_pyrolyzate_kg, 0.05))
 	if blast:
 		use_stored = 1.05 / BLAST_SEC            # exp(-1.05) leaves 35%
 		gen = 0.0
+	pyrolysis_kgs = gen
 	# CAL: unburned vapour collects at the ceiling, so a roof cut drains it twice as fast as the layer average.
 	var pyr_loss: float = use_stored + (0.0 if blast else out_rate + m_roof / mu)
 	fuel_pyrolyzate_kg = minf((fuel_pyrolyzate_kg + h * maxf(gen - burn, 0.0)) / (1.0 + h * pyr_loss), 45.0)
@@ -689,6 +722,7 @@ func _substep(h: float, roof: float) -> void:
 	temp_lower_c = clampf((temp_lower_c + h / cl * (0.08 * hrr_kw - 0.1 * q_gas + hm * tu + lo_in * AMBIENT_C)) / (1.0 + h / cl * (hm + lo_in)), AMBIENT_C, 520.0)
 	temp_lower_c = minf(temp_lower_c, temp_upper_c)
 	_q_loss = ha * (tu - wall_temp_c) + mix * (tu - temp_lower_c)
+	_step_surface(h, tuk, wet)
 
 	# --- smoke layer depth ---
 	var ra: float = rho_u * area / lerpf(FILL_SCALE, 1.0, smoothstep(100.0, 350.0, tu))
@@ -703,6 +737,7 @@ func _substep(h: float, roof: float) -> void:
 	fuel_mass_fraction = fuel_pyrolyzate_kg / maxf(upper_mass_kg, 8.0)
 	exhaust_velocity_mps = v_out
 	intake_velocity_mps = v_in
+	_step_gas_flame(h, blast)
 
 	# --- flashover: hot, flaming, and fed by an opening. A closed room burning off its last air does not count. ---
 	if not flashover_active:
@@ -711,6 +746,56 @@ func _substep(h: float, roof: float) -> void:
 			_ev_flashover = true
 	elif temp_upper_c < 480.0 or hrr_kw < 400.0:
 		flashover_active = false
+
+
+## Heat balance of the exposed fuel surfaces: radiation from the smoke layer and the flames plus convection, against
+## re-radiation and water. Radiation is linearised about the present state, which keeps the implicit step stable.
+func _step_surface(h: float, tuk: float, wet: float) -> void:
+	var tsk: float = surface_temp_c + KELVIN
+	var sooty: float = 1.0 - exp(-900.0 * soot_mass_kg / maxf(floor_area_m2 * (room_height_m - layer_interface_y), 4.0))
+	var eps: float = 0.25 + 0.65 * sooty         # clear hot gas radiates weakly, thick smoke almost like a black body
+	var h_rad: float = eps * SIGMA_KW * (tuk * tuk + tsk * tsk) * (tuk + tsk)
+	var h_conv: float = 0.015
+	# Radiant third of the fire, spread over floor, walls and ceiling
+	var q_flame: float = 0.35 * hrr_kw / (2.0 * floor_area_m2 + 4.0 * sqrt(floor_area_m2) * room_height_m)
+	surface_flux_kwm2 = eps * SIGMA_KW * tuk * tuk * tuk * tuk + h_conv * maxf(tuk - tsk, 0.0) + q_flame
+	var h_back: float = 0.006                    # into the solid behind the face
+	var h_wet: float = 0.30 * wet                # a wet face is held near the boiling point
+	var k: float = h / SURFACE_KJ_M2K
+	surface_temp_c = clampf((surface_temp_c + k * (q_flame + (h_rad + h_conv) * (tuk - KELVIN) + h_back * AMBIENT_C + h_wet * minf(surface_temp_c, 90.0)))
+		/ (1.0 + k * (h_rad + h_conv + h_back + h_wet)), AMBIENT_C, 1100.0)
+	pyrolysis = smoothstep(PYROLYSIS_ONSET_C, PYROLYSIS_FULL_C, surface_temp_c) * clampf(4.0 * minf(fuel_remaining, _grid_fuel), 0.0, 1.0) * (1.0 - wet)
+
+
+## Stage 2: the vapour burns. Inside, the layer needs heat, fuel and oxygen together. At an opening the last is outdoors,
+## so smoke too short of air to burn in the room can still light as it leaves. The heat of both is part of hrr_kw already.
+func _step_gas_flame(h: float, blast: bool) -> void:
+	var hot: bool = temp_upper_c >= GAS_IGNITION_C
+	if not gas_ignited:
+		gas_ignited = hot and fuel_mass_fraction >= GAS_LFL_YF and o2_fraction >= GAS_MIN_O2 and hrr_kw > 50.0
+	elif temp_upper_c < GAS_OUT_C or fuel_mass_fraction < GAS_OUT_YF or o2_fraction < GAS_OUT_O2 or steam_fraction > 0.45:
+		gas_ignited = false
+	var heat: float = smoothstep(GAS_OUT_C, GAS_FULL_C, temp_upper_c)
+	var dry: float = 1.0 - smoothstep(0.10, 0.45, steam_fraction)
+	var want: float = heat * smoothstep(O2_LOL, 0.135, o2_fraction) * dry if gas_ignited else 0.0
+	if flashover_active:
+		want = maxf(want, heat * dry)            # every surface feeds flame now
+	if blast:
+		want = 1.0
+	elif _bd == Backdraft.INRUSH:
+		want = 0.0
+	rollover = (rollover + h / 0.5 * want) / (1.0 + h / 0.5)
+	var vented: float = smoothstep(0.1, 0.6, _open_area) * clampf(exhaust_velocity_mps / 2.0, 0.0, 1.0)
+	var rich: float = smoothstep(GAS_OUT_YF, GAS_LFL_YF, fuel_mass_fraction)
+	var out: float = smoothstep(GAS_IGNITION_C, GAS_FULL_C, temp_upper_c) * maxf(rich, rollover) * vented * dry
+	lintel_flame = (lintel_flame + h / 0.4 * (0.0 if _bd == Backdraft.INRUSH else out)) / (1.0 + h / 0.4)
+
+
+## "NONE", "OFF_GASSING" (surfaces smoke, nothing overhead burns) or "GAS_IGNITION" (the smoke itself burns).
+func get_ignition_stage() -> String:
+	if rollover > 0.05 or lintel_flame > 0.05:
+		return "GAS_IGNITION"
+	return "OFF_GASSING" if pyrolysis > 0.02 else "NONE"
 
 
 func _step_attic(h: float, roof: float) -> void:
@@ -920,6 +1005,9 @@ func get_vvdc_state() -> Dictionary:
 	var color: Color = Color(0.82, 0.85, 0.88).lerp(Color(0.24, 0.24, 0.25), smoothstep(0.0, 0.55, dark))
 	color = color.lerp(Color(0.046, 0.042, 0.040), smoothstep(0.45, 0.95, dark))
 	color = color.lerp(Color(0.16, 0.10, 0.06), 0.25 * wood_smoke_ratio * dark)
+	# Pyrolyzate: whitish tan while it is thin, brown-black once the layer is rich in it
+	color = color.lerp(Color(0.60, 0.51, 0.39), 0.60 * pyrolysis * (1.0 - smoothstep(0.35, 0.85, dark)))
+	color = color.lerp(Color(0.062, 0.046, 0.034), 0.45 * pyrolysis * smoothstep(0.04, 0.16, fuel_mass_fraction))
 	var steam_color: Color = Color(0.84, 0.87, 0.90)
 	color = color.lerp(steam_color, steam_mix)
 
@@ -973,6 +1061,14 @@ func get_vvdc_state() -> Dictionary:
 		"hrr_vent_max_kw": hrr_vent_max_kw,
 		"water_cooling_kw": water_cooling_kw,
 		"fuel_mass_fraction": fuel_mass_fraction,
+		"surface_temp_c": surface_temp_c,
+		"surface_flux_kwm2": surface_flux_kwm2,
+		"pyrolysis": pyrolysis,
+		"pyrolysis_kgs": pyrolysis_kgs,
+		"ignition_stage": get_ignition_stage(),
+		"gas_ignited": gas_ignited,
+		"rollover_intensity": rollover,
+		"lintel_flame": lintel_flame,
 		"pressure_pa": pressure_pa,
 		"attic_temp_c": attic_temp_c,
 		"attic_wood_ratio": attic_wood_ratio,
@@ -1047,6 +1143,9 @@ func preset_scenario(scenario_name: String, auto_stimulus: bool = true) -> bool:
 			_stage_attic(200.0, 0.10, 0.0, 0.8)
 			_flow_path = 1.0
 			flashover_active = true
+			gas_ignited = true
+			rollover = 1.0
+			lintel_flame = 1.0
 			if auto_stimulus:
 				_auto_water_delay = 1.0
 				_auto_water_left = 6.0
@@ -1076,6 +1175,7 @@ func _first_vent(kind: String) -> String:
 func _stage_room(tu: float, tw: float, o2: float, yf: float, soot: float, zi: float, burn_s: float, hrr: float) -> void:
 	temp_upper_c = tu
 	wall_temp_c = tw
+	surface_temp_c = tw                          # a room staged this hot has had time to heat its contents too
 	temp_lower_c = minf(AMBIENT_C + 0.18 * (tu - AMBIENT_C), 200.0)
 	o2_fraction = o2
 	layer_interface_y = zi

@@ -12,6 +12,8 @@ extends Node3D
 ##   - V15S: FireZoneDynamics owns the gas (heat, oxygen, smoke, pressure, glass, flashover, backdraft) and
 ##     VolumetricSmokeRig draws it. The cells are the fuel: they feed the zone and burn only as hard as its air allows.
 ##     Openings are the building's real doors and windows. Nothing opens them but heat, blast, tools and vehicles.
+##   - V16: smoke leaves only through openings, at the height of the roof that is drawn (see _drawn_roof()). Cells off-gas
+##     and char before they light, and the smoke layer itself burns. People and vehicles take the heat they stand in.
 
 signal structure_ignited(address: String, pos: Vector3)
 signal attic_extension(pos: Vector3)
@@ -38,6 +40,9 @@ const MAX_COMPARTMENT := Vector2(15.0, 11.5)   # a school burns in one compartme
 
 const AMBIENT_C: float = 22.0
 const IGNITION_C: float = 310.0
+const PYROLYSIS_C: float = FireZoneDynamics.PYROLYSIS_ONSET_C
+const PYROLYSIS_FULL_C: float = FireZoneDynamics.PYROLYSIS_FULL_C
+const OFFGAS_TO_LIGHT: float = 0.35             # vapour a surface must have given off before it can carry a flame
 const SIM_STEP: float = 0.1
 const MAX_STEPS_PER_FRAME: int = 5
 
@@ -72,6 +77,27 @@ const SOFFIT_SLOT_M: float = 0.019              # net free height of a continuou
 const OPENING_SIZE: Dictionary = {"door": Vector2(0.91, 2.08), "window": Vector2(1.10, 1.30), "breach": Vector2(1.20, 1.90)}
 const OPENING_MATCH_M: Dictionary = {"door": 1.6, "window": 1.2, "breach": 1.2}
 const ROOF_CUT_M2: float = 1.5                  # 4 x 4 ft
+const BURN_HOLE_M: float = 1.5                  # side of a fully burned-through hole
+
+# The roof as build_v4_pbr_world.py draws it
+const EAVE_DROP_M: float = 0.14                 # shingle edge below the recorded eave
+const EAVE_OVERHANG_M: float = 0.42
+const DECK_RISE_M: float = 0.04                 # flat roof deck above the recorded eave
+const BOX_TOP_M: float = 0.60                   # building_obbs store the top of a collider, this far above a flat roof's eave
+const SOFFIT_DROP_M: float = 0.25               # middle of the soffit slot below the shingle edge, just under the fascia
+const PITCHED_RISE_M: float = 0.6
+
+# Radiant exposure (SFPE: point source for free flames, view factor times emissive power for openings and the hot layer)
+const SIGMA_KW: float = 5.67e-11
+const RADIANT_SHARE: float = 0.35
+const FLAME_KW_M2: float = 75.0                 # emissive power of a sooty flame about 1 m thick
+const MAX_FLUX_KW_M2: float = 170.0
+const PLAYER_FLUX_MIN: float = 3.5              # kW/m2, pain in about 20 s on bare skin
+const VEHICLE_FLUX_MIN: float = 10.0            # paint blisters, plastics start to go
+const VEHICLE_RANGE_M: float = 18.0
+const PLAYER_RANGE_M: float = 45.0
+const ENGINE_HALF := Vector2(1.25, 4.60)
+const COOL_RADIUS_M: float = 2.2
 
 # Linear radiance. The shader's black-body ramp runs 1.4 (tongue) .. 2.2 (orange) .. 2.9 - 3.65 (core)
 const FLAME_GAIN_DAY: float = 3.5               # cores 10 - 12.8, outer tongues 4.8 - 7.5
@@ -103,6 +129,8 @@ const SPARK_CAP: int = 72
 const SPARK_TRIGGER_C: float = 320.0
 const SPARK_RANGE: float = 70.0
 const FIXTURES: int = 6
+const OFFGAS_CAP: int = 48
+const OFFGAS_RANGE: float = 60.0
 const AUDIO_RATE: float = 22050.0
 
 var spread_rate: float = 1.0                    # scales heating and growth; flashover also needs an opening that feeds it
@@ -142,6 +170,9 @@ var _floor_y: float = 0.0
 var _ceiling_y: float = 2.65
 var _eave_y: float = 3.0
 var _peak_y: float = 5.0
+var _roof: Dictionary = {}                      # the drawn roof over the fire, from _drawn_roof()
+var _breach: Vector3 = Vector3.ZERO             # where fire breaks through: the highest roof over the compartment
+var _column_set: bool = false                   # the tall column stands over the first hole in the roof
 var _vents: Array[Dictionary] = []              # {"id", "kind", "pos", "out", "w", "h", "sill", "cell", "open", "frac", "broken"}
 var _eaves: Array[Dictionary] = []              # {"id", "kind": "eave" | "gable", "pos", "out", "w", "h", "cell"}
 var _roof_cuts: Array[Dictionary] = []          # {"id", "pos", "area"}
@@ -216,6 +247,21 @@ var _spark_next: int = 0
 var _spark_mesh: MultiMeshInstance3D
 var _spark_buf: PackedFloat32Array = PackedFloat32Array()
 var _arc_flash: float = 0.0
+
+# Pyrolyzate wisps over surfaces that have not caught fire yet
+var _offgas_mesh: MultiMeshInstance3D
+var _offgas_mat: ShaderMaterial
+var _offgas_buf: PackedFloat32Array = PackedFloat32Array()
+var _offgas_puffs: Array[Dictionary] = []
+var _offgas_next: int = 0
+var _offgas_debt: float = 0.0
+
+# Heat on people and vehicles
+var thermal_driver: Node = null                 # RadiantHeatExposureEngine, which also knows every other fire. Alone, we deliver
+var _targets: Dictionary = {}                   # "player", "engine9", "crash" -> Node
+var _target_wait: float = 0.0
+var _streamer: Node = null
+var _thermal: Dictionary = {}
 
 # Supply hose
 var _ldh: Node3D = null
@@ -309,6 +355,7 @@ func _index_buildings(data: Dictionary) -> void:
 		var top := float(s.get("ceiling_y", fy + 2.8))
 		var eave := top + maxf(float(s.get("stories", 1)) - 1.0, 0.0) * 3.0 + 0.3
 		var b := _building([s["gx"], s["gz"], s["lu"], s["lv"], s["yaw"], fy - 0.08, eave], eave + 1.6, true)
+		b["estimated"] = true
 		b["address"] = str(s.get("address", ""))
 		b["doors"] = s.get("doors", [])
 		b["room_top"] = top
@@ -325,6 +372,7 @@ func _building(a: Array, peak: float, walkin: bool) -> Dictionary:
 		"x": float(a[0]), "z": float(a[1]), "lu": lu, "lv": lv, "yaw": float(a[4]),
 		"floor_y": float(a[5]) + 0.08, "room_top": float(a[5]) + 2.73, "eave": float(a[6]), "peak": peak,
 		"rect": Rect2(-lu * 0.5, -lv * 0.5, lu, lv), "address": "", "walkin": walkin, "doors": [],
+		"estimated": false,                                   # true: eave and peak are guesses, not survey data
 	}
 
 
@@ -358,6 +406,118 @@ func _find_building(p: Vector3) -> Dictionary:
 
 
 # =============================================================================
+# THE ROOF THAT IS DRAWN
+# =============================================================================
+
+func _collision_streamer() -> Node:
+	if _streamer != null and is_instance_valid(_streamer):
+		return _streamer
+	_streamer = null
+	if destructible != null and is_instance_valid(destructible) and "streamer" in destructible:
+		_streamer = destructible.get("streamer") as Node
+	if _streamer == null and get_parent() != null:
+		for c in get_parent().get_children():
+			if c.has_method("find_roof"):
+				_streamer = c
+				break
+	return _streamer
+
+
+func _drawn_roof(b: Dictionary) -> Dictionary:
+	## {eave, peak, pitched, gabled, overhang, xf, hx, hz, ridge, tris} of the roof over a building. hx and ridge run along xf.x.
+	## The records alone cannot say: walkin_colliders hold the real eave and ridge, but building_obbs hold the top of a
+	## collision box 0.6 - 1.6 m above the eave, and neither tells a hip from a gable. So measure the roof mesh itself.
+	var streamer := _collision_streamer()
+	var mesh: Dictionary = {}
+	if streamer != null and streamer.has_method("find_roof"):
+		mesh = streamer.call("find_roof", float(b["x"]), float(b["z"]))
+		if mesh.is_empty() and bool(b["estimated"]):
+			for o in _buildings:                                  # the same house under its surveyed record
+				if not bool(o["estimated"]) and absf(float(o["x"]) - float(b["x"])) + absf(float(o["z"]) - float(b["z"])) < 3.0:
+					b = o
+					mesh = streamer.call("find_roof", float(o["x"]), float(o["z"]))
+					break
+	if not mesh.is_empty():
+		var m: Dictionary = mesh["meta"]
+		var fan := m.has("fan")
+		return {"eave": float(mesh["eave_y"]), "peak": float(mesh["peak_y"]), "pitched": true, "xf": mesh["xf"], "tris": mesh["tris"],
+			"hx": float(m.get("hx", 0.0)), "hz": float(m.get("hz", 0.0)), "ridge": float(m.get("ridge", 0.0)),
+			"gabled": not fan and float(m["hx"]) - float(m["ridge"]) < 0.6, "overhang": EAVE_OVERHANG_M}
+	var eave := float(b["eave"])
+	var rise := float(b["peak"]) - eave
+	var half := Vector2(float(b["lu"]), float(b["lv"])) * 0.5
+	var turn := 0.0 if half.x >= half.y else PI * 0.5
+	var xf := Transform3D(Basis(Vector3.UP, float(b["yaw"]) + turn), Vector3(float(b["x"]), 0.0, float(b["z"])))
+	if bool(b["walkin"]) and rise > PITCHED_RISE_M:
+		# No mesh to measure: assume the hip, the lower of the two shapes
+		var h := Vector2(maxf(half.x, half.y), minf(half.x, half.y)) + Vector2.ONE * EAVE_OVERHANG_M
+		return {"eave": eave - EAVE_DROP_M, "peak": eave + rise, "pitched": true, "gabled": false, "overhang": EAVE_OVERHANG_M, "xf": xf,
+			"hx": h.x, "hz": h.y, "ridge": maxf(0.25, h.x - minf(h.x * 0.45, h.y * 0.72)), "tris": PackedVector3Array()}
+	var deck := eave - (0.0 if bool(b["walkin"]) else BOX_TOP_M) + DECK_RISE_M
+	return {"eave": deck, "peak": deck, "pitched": false, "gabled": false, "overhang": 0.0, "xf": xf,
+		"hx": maxf(half.x, half.y), "hz": minf(half.x, half.y), "ridge": 0.0, "tris": PackedVector3Array()}
+
+
+func _roof_y_at(p: Vector3) -> float:
+	## Height of the drawn roof over a spot, or of its edge for a spot beside it.
+	if _roof.is_empty():
+		return _eave_y
+	var eave := float(_roof["eave"])
+	if not bool(_roof["pitched"]):
+		return eave
+	var l := (_roof["xf"] as Transform3D).affine_inverse() * p
+	var tris: PackedVector3Array = _roof["tris"]
+	if tris.is_empty():
+		var hx := float(_roof["hx"])
+		var ridge := float(_roof["ridge"])
+		var t := maxf(absf(l.z) / maxf(float(_roof["hz"]), 0.1), (absf(l.x) - ridge) / maxf(hx - ridge, 0.05))
+		return lerpf(float(_roof["peak"]), eave, clampf(t, 0.0, 1.0))
+	var base := (_roof["xf"] as Transform3D).origin.y
+	var y := eave
+	for i in range(0, tris.size() - 2, 3):
+		var a := tris[i]
+		var b := tris[i + 1]
+		var c := tris[i + 2]
+		var det := (b.z - c.z) * (a.x - c.x) + (c.x - b.x) * (a.z - c.z)
+		if absf(det) < 1e-5:
+			continue
+		var u := ((b.z - c.z) * (l.x - c.x) + (c.x - b.x) * (l.z - c.z)) / det
+		var v := ((c.z - a.z) * (l.x - c.x) + (a.x - c.x) * (l.z - c.z)) / det
+		if u >= -0.001 and v >= -0.001 and u + v <= 1.001:
+			y = maxf(y, base + u * a.y + v * b.y + (1.0 - u - v) * c.y)
+	return y
+
+
+func _find_breach() -> Vector3:
+	## Heat collects at the highest point of the attic over the room, so that is where the roof goes. Nearest the middle on ties.
+	var best := _frame.origin
+	var top := -INF
+	for iz in range(-4, 5):
+		for ix in range(-4, 5):
+			var q := Vector2(float(ix), float(iz)) * 0.2
+			var p := _frame * Vector3(q.x * _half.x, 0.0, q.y * _half.y)
+			var y := _roof_y_at(p)
+			if y - q.length() * 0.05 > top:
+				top = y - q.length() * 0.05
+				best = Vector3(p.x, y, p.z)
+	return best
+
+
+func _roof_hole_m2() -> float:
+	var area := BURN_HOLE_M * BURN_HOLE_M * _roof_open
+	for c in _roof_cuts:
+		area += float(c["area"])
+	return area
+
+
+## Eave height of the roof that is drawn over the building recorded at (gx, gz), or `fallback` when it has no pitched roof.
+func get_drawn_eave_y(gx: float, gz: float, fallback: float) -> float:
+	var streamer := _collision_streamer()
+	var roof: Dictionary = streamer.call("find_roof", gx, gz) if streamer != null and streamer.has_method("find_roof") else {}
+	return float(roof.get("eave_y", fallback))
+
+
+# =============================================================================
 # IGNITION & GRID
 # =============================================================================
 
@@ -369,7 +529,8 @@ func ignite_structure_at(world_pos: Vector3, label: String = "", seed_attic: boo
 	var b := _find_building(world_pos)
 	if b.is_empty():
 		var gy := world_data.sample_height(world_pos.x, world_pos.z)
-		b = _building([world_pos.x, world_pos.z, 11.0, 8.5, 0.0, gy, gy + 3.6], gy + 5.8, false)
+		b = _building([world_pos.x, world_pos.z, 11.0, 8.5, 0.0, gy, gy + 3.6], gy + 5.8, true)
+		b["estimated"] = true
 	b = _adopt_destructible_bounds(b, world_pos, label)
 
 	_address = label
@@ -418,6 +579,8 @@ func reset_fire() -> void:
 	_vents.clear()
 	_eaves.clear()
 	_roof_cuts.clear()
+	_column_set = false
+	_thermal = {}
 	_opened_parts.clear()
 	_last_opened = ""
 	_burn_through_sent = 0.0
@@ -437,11 +600,14 @@ func reset_fire() -> void:
 	for p in _sparks:
 		p["life"] = 0.0
 	_arc_flash = 0.0
+	_offgas_debt = 0.0
+	for p in _offgas_puffs:
+		p["life"] = 0.0
 	_steam_rate = 0.0
 	if _flames != null:
 		_update_fire_visuals()
 		_update_lights()
-		for gi: GeometryInstance3D in [_steam, _spark_mesh]:
+		for gi: GeometryInstance3D in [_steam, _spark_mesh, _offgas_mesh]:
 			gi.visible = false
 
 
@@ -478,6 +644,7 @@ func _adopt_destructible_bounds(b: Dictionary, world_pos: Vector3, label: String
 		if out.is_empty():
 			var e: Vector3 = bounds.get("extents", Vector3(5.5, 2.0, 4.2))
 			out = _building([c.x, c.z, e.x * 2.0, e.z * 2.0, float(bounds.get("yaw", 0.0)), c.y - 1.5, c.y + 2.5], c.y + 4.5, true)
+			out["estimated"] = true
 	out = out.duplicate()
 	var ext: Vector3 = bounds.get("extents", Vector3.ZERO)
 	if ext.x > 1.5 and ext.z > 1.5:
@@ -525,9 +692,11 @@ func _fit_compartment(b: Dictionary, world_pos: Vector3) -> Array[bool]:
 	_outer = Rect2(outer.position - centre, outer.size)
 	_floor_y = float(b["floor_y"])
 	_ceiling_y = clampf(float(b["room_top"]), _floor_y + 2.2, _floor_y + 4.6)
-	_eave_y = maxf(float(b["eave"]), _ceiling_y + 0.15)
-	_peak_y = maxf(float(b["peak"]), _eave_y)
 	_frame = Transform3D(full.basis, full * Vector3(centre.x, _floor_y, centre.y))
+	_roof = _drawn_roof(b)
+	_eave_y = float(_roof["eave"])
+	_peak_y = maxf(float(_roof["peak"]), _eave_y)
+	_breach = _find_breach()
 	return [corner.x - lo.x < 0.2, hi.x - corner.x < 0.2, corner.y - lo.y < 0.2, hi.y - corner.y < 0.2]
 
 
@@ -549,6 +718,8 @@ func _build_cells() -> void:
 				cells.append({
 					"pos": pos, "layer": layer, "fuel": 1.0, "temp_c": AMBIENT_C, "intensity": 0.0,
 					"wetness": 0.0, "burning": false, "open": false,
+					# The exposed face runs ahead of the bulk. From 280 C it off-gasses and chars; only then can it light
+					"surface_temp_c": AMBIENT_C, "pyrolysis": 0.0, "offgas": 0.0, "char": 0.0,
 					# How readily this spot lights: a sofa against a bare hallway
 					"ease": _rng.randf_range(0.68, 1.30),
 				})
@@ -658,32 +829,40 @@ func _append_vent(kind: String, pos: Vector3, out: Vector3, size: Vector2, frac:
 
 
 func _build_attic_vents() -> void:
-	## Attic smoke finds the soffits long before the roof opens. Pitched roofs: soffits under the long sides, louvres in the gables.
-	var size := _outer.size
-	var pitched := _peak_y - _eave_y > 0.6
-	var along_x := size.x >= size.y
+	## Attic smoke finds the soffits long before the roof opens. Gabled roofs: soffits under the long sides, louvres in the
+	## gable walls. A hip roof slopes down to soffits on all four sides and has no gable to put a louvre in.
+	var pitched := bool(_roof["pitched"])
+	var gabled := bool(_roof["gabled"])
+	var roof_xf: Transform3D = _roof["xf"]
+	var rise := float(_roof["peak"]) - float(_roof["eave"])
 	var nearest := INF
 	var spots: Array = []                                    # outward, gap to the room, is a gable
 	for out_l: Vector3 in [Vector3(0, 0, 1), Vector3(0, 0, -1), Vector3(1, 0, 0), Vector3(-1, 0, 0)]:
 		var edge := (_outer.end.x if out_l.x > 0.0 else -_outer.position.x) if out_l.x != 0.0 else (_outer.end.y if out_l.z > 0.0 else -_outer.position.y)
 		var gap := edge - (_half.x if out_l.x != 0.0 else _half.y)
 		nearest = minf(nearest, gap)
-		spots.append([out_l, gap, pitched and (out_l.x != 0.0) == along_x])
+		spots.append([out_l, gap, gabled and absf((_frame.basis * out_l).dot(roof_xf.basis.x)) > 0.9])
 	for s: Array in spots:
 		var out_l: Vector3 = s[0]
 		# In a long building the far side belongs to other rooms
 		if float(s[1]) > maxf(2.6, nearest + 0.1):
 			continue
+		var out := _frame.basis * out_l
 		var wall := _half.y * 2.0 if out_l.x != 0.0 else _half.x * 2.0
 		if bool(s[2]):
-			var g := _on_facade(out_l, 0.0, 0.0)
-			g.y = lerpf(_eave_y, _peak_y, 0.68)
-			_eaves.append({"kind": "gable", "pos": g, "out": _frame.basis * out_l, "w": 0.7, "h": minf(0.5, (_peak_y - _eave_y) * 0.4)})
+			# On the sloping face of the gable itself, halfway up
+			var hx := float(_roof["hx"])
+			var side := signf(out.dot(roof_xf.basis.x))
+			var g := roof_xf * Vector3(side * lerpf(hx, float(_roof["ridge"]), 0.5), 0.0, 0.0)
+			g.y = float(_roof["eave"]) + rise * 0.5
+			_eaves.append({"kind": "gable", "pos": g, "out": out, "w": minf(0.7, float(_roof["hz"]) * 0.5), "h": minf(0.5, rise * 0.3)})
 			continue
-		for along: float in ([-0.5, 0.5] if pitched else [0.0]):
+		for along: float in ([-0.5, 0.5] if gabled else [0.0]):
 			var p := _on_facade(out_l, along, 0.0)
-			p.y = _eave_y - 0.10
-			_eaves.append({"kind": "eave", "pos": p, "out": _frame.basis * out_l, "w": wall * (0.45 if pitched else 0.8), "h": 0.14})
+			# The slot runs along the outer edge of the soffit, so rising smoke clears the overhang instead of soaking through it
+			p += out * maxf(_overhang_at(p, out) - 0.06, 0.0)
+			p.y = minf(_eave_y, _roof_y_at(p)) - SOFFIT_DROP_M
+			_eaves.append({"kind": "eave", "pos": p, "out": out, "w": wall * (0.45 if gabled else 0.8), "h": 0.14})
 	for i in range(_eaves.size()):
 		var e := _eaves[i]
 		var l := _frame.affine_inverse() * (e["pos"] as Vector3)
@@ -691,8 +870,23 @@ func _build_attic_vents() -> void:
 		e["cell"] = _index(clampi(int((l.x / _half.x + 1.0) * 0.5 * NX), 0, NX - 1), ATTIC, clampi(int((l.z / _half.y + 1.0) * 0.5 * NZ), 0, NZ - 1))
 
 
+func _overhang_at(p: Vector3, out: Vector3) -> float:
+	## How far the roof reaches past a facade.
+	if not bool(_roof["pitched"]):
+		return 0.0
+	if float(_roof["hx"]) <= 0.0:
+		return float(_roof["overhang"]) * 0.5                  # irregular outline: the builder adds about 4 % all round
+	var xf: Transform3D = _roof["xf"]
+	var l := xf.affine_inverse() * p
+	var along_x := absf(out.dot(xf.basis.x)) > absf(out.dot(xf.basis.z))
+	var reach := float(_roof["hx"]) - absf(l.x) if along_x else float(_roof["hz"]) - absf(l.z)
+	return clampf(reach, 0.0, 1.2)
+
+
 func _light_cell(i: int, intensity: float) -> void:
 	var c := cells[i]
+	c["surface_temp_c"] = maxf(float(c["surface_temp_c"]), IGNITION_C + 20.0)
+	c["offgas"] = 1.0
 	c["burning"] = true
 	c["intensity"] = maxf(float(c["intensity"]), intensity)
 	c["temp_c"] = maxf(float(c["temp_c"]), IGNITION_C + 20.0)
@@ -718,7 +912,7 @@ func _start_zone(seed_attic: bool) -> void:
 		zone_dynamics.add_vent(e["id"], e["kind"], inv * (e["pos"] as Vector3), inv.basis * (e["out"] as Vector3), e["w"], h, 0.0, 1.0)
 	if gables == 0:
 		zone_dynamics.add_vent("no_gable", "gable", Vector3.ZERO, Vector3.BACK, 0.01, 0.01, 0.0, 0.0)
-	zone_dynamics.add_vent("burn_through", "roof_vent", Vector3(0.0, _peak_y - _floor_y, 0.0), Vector3.UP, 1.5, 1.5, 0.0, 0.0)
+	zone_dynamics.add_vent("burn_through", "roof_vent", _frame.affine_inverse() * _breach, Vector3.UP, BURN_HOLE_M, BURN_HOLE_M, 0.0, 0.0)
 	zone_dynamics.ignite(seed_attic)
 	_couple_cells()
 	_bind_rig()
@@ -741,7 +935,7 @@ func _bind_rig() -> void:
 		openings.append(_rig_opening(v))
 	for e in _eaves:
 		openings.append({"id": e["id"], "kind": e["kind"], "pos": e["pos"], "out": e["out"], "width_m": e["w"], "height_m": e["h"], "open": 1.0})
-	smoke_rig.bind_building(_frame, Vector3(_half.x, (_ceiling_y - _floor_y) * 0.5, _half.y), _eave_y, _peak_y, openings, _outer)
+	smoke_rig.bind_building(_frame, Vector3(_half.x, (_ceiling_y - _floor_y) * 0.5, _half.y), _eave_y, _peak_y, openings, _outer, _roof_y_at)
 	for c in _roof_cuts:
 		_send_roof_cut(c)
 
@@ -836,6 +1030,7 @@ func register_roof_ventilation(pos: Vector3, area_m2: float = ROOF_CUT_M2) -> vo
 	_roof_cuts.append(cut)
 	zone_dynamics.register_roof_ventilation(area_m2)
 	_send_roof_cut(cut)
+	_stand_column(pos)
 
 
 ## Positive-pressure fan at the doorway. Zero turns it off.
@@ -1017,6 +1212,7 @@ func preset_reading_smoke_scenario(scenario_name: String, auto_drive: bool = tru
 	_roof_char = 0.0
 	_burn_through_sent = 0.0
 	_roof_cuts.clear()
+	_column_set = false
 	_last_opened = ""
 	for v: Dictionary in zone_dynamics.vents:
 		for mine in _vents:
@@ -1062,6 +1258,10 @@ func _cells_from_zone() -> void:
 			c["fuel"] = 1.0
 			c["wetness"] = 0.0
 			c["temp_c"] = AMBIENT_C + 300.0 + 590.0 * e if e > 0.04 else minf(gas * 0.5, IGNITION_C - 40.0)
+			c["surface_temp_c"] = maxf(float(c["temp_c"]), minf(gas * 0.8, zone_dynamics.surface_temp_c if layer == ROOM else gas))
+			c["pyrolysis"] = smoothstep(PYROLYSIS_C, PYROLYSIS_FULL_C, float(c["surface_temp_c"]))
+			c["offgas"] = 1.0 if e > 0.04 else 0.0
+			c["char"] = float(c["pyrolysis"])
 			_peak_intensity += float(c["intensity"])
 
 
@@ -1135,6 +1335,7 @@ func _step_fire(dt: float) -> void:
 		var layer := int(c["layer"])
 		var air := air_in[layer]
 		t += gain[i] * k * float(c["ease"]) * (1.0 - wet * 0.92)
+		_pyrolyze(c, t, gain[i], gas if layer == ROOM else zone_dynamics.attic_temp_c, k)
 		if layer == ROOM and gas > t:
 			t += (gas - t) * 0.014 * k * (1.0 - wet)          # the hot gas layer radiates back down
 		if bool(c["burning"]):
@@ -1163,7 +1364,8 @@ func _step_fire(dt: float) -> void:
 				t = minf(t, IGNITION_C - 25.0)
 		else:
 			t += (AMBIENT_C - t) * 0.016 * dt
-			if t >= IGNITION_C and fuel > 0.06 and wet < 0.30 and (layer == ATTIC or (air > 0.6 and soaked < SOAKED)):
+			# Solids do not burn. It lights once its own vapour stands over it, which the hot face has been giving off for a while
+			if t >= IGNITION_C and float(c["offgas"]) >= OFFGAS_TO_LIGHT and fuel > 0.06 and wet < 0.30 and (layer == ATTIC or (air > 0.6 and soaked < SOAKED)):
 				_light_cell(i, 0.10)
 				inten = float(c["intensity"])
 		c["temp_c"] = t
@@ -1189,8 +1391,9 @@ func _step_fire(dt: float) -> void:
 	if _roof_open - _burn_through_sent > 0.1 or (_roof_open >= 1.0 and _burn_through_sent < 1.0):
 		_burn_through_sent = _roof_open
 		zone_dynamics.open_vent("burn_through", _roof_open)
-		smoke_rig.add_or_update_opening({"id": "burn_through", "kind": "roof_vent", "pos": Vector3(_frame.origin.x, _peak_y, _frame.origin.z),
-			"out": _frame.basis.z, "width_m": 1.5, "height_m": 1.5, "open": _roof_open})
+		smoke_rig.add_or_update_opening({"id": "burn_through", "kind": "roof_vent", "pos": _breach,
+			"out": _frame.basis.z, "width_m": BURN_HOLE_M, "height_m": BURN_HOLE_M, "open": _roof_open})
+		_stand_column(_breach)
 
 	# Heat the drywall from above so it chars, sags and finally fails
 	_heat_accum += dt
@@ -1199,6 +1402,8 @@ func _step_fire(dt: float) -> void:
 			for i in range(LAYER_CELLS, cells.size()):
 				if float(cells[i]["intensity"]) > 0.05:
 					destructible.call("apply_fire_heat", cells[i]["pos"], cells[i]["intensity"], _heat_accum)
+				elif float(cells[i]["pyrolysis"]) > 0.05:
+					destructible.call("apply_fire_heat", cells[i]["pos"], 0.25 * float(cells[i]["pyrolysis"]), _heat_accum)   # chars before it flames
 		_heat_accum = 0.0
 
 	if _active and total <= 0.0 and hottest < IGNITION_C:
@@ -1211,6 +1416,25 @@ func _step_fire(dt: float) -> void:
 		_active = true
 		_extinguished = false
 	_couple_cells()
+
+
+func _pyrolyze(c: Dictionary, bulk_c: float, flame_gain: float, gas_c: float, k: float) -> void:
+	## Stage 1. Radiation and convection heat the exposed face faster than the bulk behind it. Past 280 C it gives off vapour.
+	var face := float(c["surface_temp_c"])
+	var wet := float(c["wetness"])
+	var gk := maxf(gas_c, bulk_c) + 273.15
+	var fk := face + 273.15
+	var q := 0.7 * SIGMA_KW * (gk * gk * gk * gk - fk * fk * fk * fk) + 0.012 * (gk - fk)
+	face += (q / FireZoneDynamics.SURFACE_KJ_M2K + flame_gain * 1.6 * float(c["ease"])) * k * (1.0 - wet * 0.92)
+	face += (bulk_c - face) * minf(0.35 * k, 1.0)
+	if wet > 0.3:
+		face = minf(face, maxf(bulk_c, 100.0))
+	face = clampf(face, AMBIENT_C, 1050.0)
+	var rate := smoothstep(PYROLYSIS_C, PYROLYSIS_FULL_C, face) * (1.0 - wet) * smoothstep(0.02, 0.10, float(c["fuel"]))
+	c["surface_temp_c"] = face
+	c["pyrolysis"] = rate
+	c["offgas"] = clampf(float(c["offgas"]) + (0.5 * rate - 0.06 * (1.0 - rate)) * k, 0.0, 1.0)
+	c["char"] = minf(float(c["char"]) + rate * k / 12.0, 1.0)
 
 
 func _radiate(gain: PackedFloat32Array, to: int, hot: float, k: float) -> void:
@@ -1293,6 +1517,8 @@ func apply_water_stream(origin: Vector3, dir: Vector3, delta: float, nozzle_psi:
 	var water_path: PackedVector3Array = trace["path"]
 	if crew and hit_flag:
 		water_path = _through_facade(water_path, struck, reach)
+	if hit_flag:
+		_cool_targets(struck, trace.get("collider"), delta, crew)
 	_steam_rate = move_toward(_steam_rate, _soak_cells(water_path, origin, hit_flag, delta, psi_sqrt), delta * 6.0)
 	if _stream_inside and zone_dynamics != null:
 		zone_dynamics.apply_water(150.0 * sqrt(clamped_psi / 125.0), clamped_psi, delta)
@@ -1804,8 +2030,12 @@ func get_fire_status() -> Dictionary:
 	var attic_hidden := 0
 	var hottest := AMBIENT_C
 	var total := 0.0
+	var smoking := 0
+	var hottest_face := AMBIENT_C
 	for c in cells:
 		hottest = maxf(hottest, float(c["temp_c"]))
+		hottest_face = maxf(hottest_face, float(c["surface_temp_c"]))
+		smoking += int(float(c["pyrolysis"]) > 0.05 and not bool(c["burning"]))
 		total += float(c["intensity"])
 		if bool(c["burning"]):
 			burning += 1
@@ -1826,6 +2056,7 @@ func get_fire_status() -> Dictionary:
 		"stream_reach_m": _last_stream_reach if _water_hold > 0.0 else (HYDRANT_REACH_M if hydrant_connected else TANK_REACH_M),
 		"stage": str(_vvdc.get("stage", "INCIPIENT")), "hrr_kw": float(_vvdc.get("hrr_kw", 0.0)),
 		"o2_pct": float(_vvdc.get("o2_pct", 20.9)), "co_ppm": float(_vvdc.get("co_ppm", 0.0)),
+		"offgassing_cells": smoking, "max_surface_temp_c": hottest_face, "ignition_stage": str(_vvdc.get("ignition_stage", "NONE")),
 		"temp_upper_c": float(_vvdc.get("temp_upper_c", AMBIENT_C)), "backdraft_primed": bool(_vvdc.get("backdraft_primed", false)),
 	}
 
@@ -1911,6 +2142,9 @@ func _build_materials() -> void:
 	_vent_mat = _material(1, 2, 2)
 	_flame_mat = _material(0, 0, 3)
 	_steam_mat = _material(2, 1, 4)
+	_offgas_mat = _material(1, 1, 1)
+	_offgas_mat.set_shader_parameter("turbulence", 0.6)
+	_offgas_mat.set_shader_parameter("soft_m", 0.35)
 	_flame_mat.set_shader_parameter("energy", FLAME_GAIN_DAY)
 	_flame_mat.set_shader_parameter("soft_m", 0.35)
 	_column_mat.set_shader_parameter("slots", COLUMN_SLOTS)
@@ -1970,6 +2204,10 @@ func _build_visuals() -> void:
 	_column = _multimesh("Fire_SmokeColumn", COLUMN_SLOTS, _column_mat, puff)
 	_vent_smoke = _multimesh("Fire_VentSmoke", VENT_SLOTS * VENT_SOURCES, _vent_mat, puff)
 	_steam = _multimesh("Fire_Steam", STEAM_CAP, _steam_mat, puff)
+	_offgas_mesh = _multimesh("Fire_Pyrolyzate", OFFGAS_CAP, _offgas_mat, puff)
+	_offgas_buf.resize(OFFGAS_CAP * 16)
+	for i in range(OFFGAS_CAP):
+		_offgas_puffs.append({"life": 0.0})
 	_flame_buf.resize(FLAME_CAP * 16)
 	_steam_buf.resize(STEAM_CAP * 16)
 	for i in range(STEAM_CAP):
@@ -2457,6 +2695,7 @@ func _process(delta: float) -> void:
 		_visual_tick = 0.0
 		_update_fire_visuals()
 	_update_steam(delta)
+	_update_offgas(delta)
 	_update_sparks(delta)
 	_update_lights()
 	_push_clock()
@@ -2464,13 +2703,13 @@ func _process(delta: float) -> void:
 
 
 func _push_clock() -> void:
-	for m: ShaderMaterial in [_flame_mat, _column_mat, _vent_mat, _room_mat, _steam_mat, _water_mat]:
+	for m: ShaderMaterial in [_flame_mat, _column_mat, _vent_mat, _room_mat, _steam_mat, _offgas_mat, _water_mat]:
 		m.set_shader_parameter("clock", _clock)
 
 
 func _step_history(dt: float) -> void:
-	## The plume remembers how hard, and in what colour, the building was smoking when each puff left. It grows from the
-	## roof up, turns white from the roof up once water is on, and drifts away after knockdown.
+	## The tall column over a hole in the roof remembers how hard, and in what colour, it was smoking when each puff left.
+	## It grows from the hole up, turns white from the hole up once water is on, and drifts away after knockdown.
 	if cells.is_empty() or _vvdc.is_empty():
 		return
 	_sample_plume()
@@ -2485,14 +2724,15 @@ func _step_history(dt: float) -> void:
 
 
 func _sample_plume() -> void:
-	## Smoke that reaches the air above the roof: the attic's through soffits and louvres, the room's through its openings.
+	## Only what leaves through a hole in the roof. Its puffs fade in over 1.7 s, by when they are 6 - 12 m up: over an intact
+	## roof that was a cloud hanging in clear air. Soffits, windows and doors are the smoke rig's.
 	var attic := float(_vvdc["attic_smoke_density"]) * smoothstep(0.2, 2.5, float(_vvdc["eave_velocity_mps"]))
 	var room := float(_vvdc["density"]) * float(_vvdc["volume"]) * smoothstep(0.1, 3.5, float(_vvdc["velocity_mps"]))
 	var stage_s := str(_vvdc.get("stage", ""))
 	var now := clampf(0.75 * attic + 0.85 * room, 0.0, 1.0)
 	if stage_s in ["VENT_LIMITED_PUMPING", "FLASHOVER", "BACKDRAFT_BLAST", "RAPID_GROWTH"]:
 		now = maxf(now, 0.85)
-	_history[0] = pow(now, 0.55) if now > 0.004 else 0.0
+	_history[0] = pow(now, 0.55) * smoothstep(0.05, 0.8, _roof_hole_m2()) if now > 0.004 else 0.0
 	var a: Color = _vvdc["attic_color_rgb"]
 	var r: Color = _vvdc["color_rgb"]
 	var c := a.lerp(r, room / maxf(room + attic, 0.001))
@@ -2528,10 +2768,7 @@ func _place_room_volume() -> void:
 	for m: ShaderMaterial in [_room_mat, _flame_mat]:
 		m.set_shader_parameter("room_from_world", inv)
 		m.set_shader_parameter("room_half", half)
-	var ridge := _frame.origin
-	ridge.y = _peak_y - 0.4
-	# Keep the plume's anchor still; the vertex shader moves the puffs
-	_column.global_transform = Transform3D(Basis.IDENTITY, ridge)
+	_column.global_transform = Transform3D(Basis.IDENTITY, _breach)
 	_column.custom_aabb = AABB(Vector3(-650, -30, -650), Vector3(1300, 300, 1300))
 	for i in range(COLUMN_SLOTS):
 		_column.multimesh.set_instance_transform(i, Transform3D.IDENTITY)
@@ -2540,7 +2777,16 @@ func _place_room_volume() -> void:
 	_flames.custom_aabb = AABB(Vector3(-20, -3, -20), Vector3(40, 24, 40))
 	_vent_smoke.global_transform = Transform3D(Basis.IDENTITY, _frame.origin)
 	_vent_smoke.custom_aabb = AABB(Vector3(-60, -5, -60), Vector3(120, 50, 120))
-	_embers.global_position = Vector3(_frame.origin.x, _peak_y - 0.3, _frame.origin.z)
+	_embers.global_position = _breach + Vector3.DOWN * 0.3
+
+
+func _stand_column(at: Vector3) -> void:
+	## Puts the column into the first hole and leaves it there: moving the anchor would move the smoke already in the air.
+	if _column_set or _column == null:
+		return
+	_column_set = true
+	_column.global_position = Vector3(at.x, minf(at.y, _roof_y_at(at)) - 0.05, at.z)
+	_embers.global_position = _column.global_position + Vector3.DOWN * 0.25
 
 
 func _update_environment() -> void:
@@ -2571,7 +2817,7 @@ func _update_environment() -> void:
 			var f := weather_ctrl.env.fog_light_color.srgb_to_linear()
 			haze = Vector3(f.r, f.g, f.b)
 			haze_d = weather_ctrl.env.fog_density
-	for m: ShaderMaterial in [_flame_mat, _column_mat, _vent_mat, _room_mat, _steam_mat, _water_mat]:
+	for m: ShaderMaterial in [_flame_mat, _column_mat, _vent_mat, _room_mat, _steam_mat, _offgas_mat, _water_mat]:
 		m.set_shader_parameter("wind", _wind)
 		m.set_shader_parameter("sun_dir", sun_dir)
 		m.set_shader_parameter("sun_rgb", sun)
@@ -2619,12 +2865,20 @@ func _update_fire_visuals() -> void:
 	var cd := _half.y * 2.0 / NZ
 	var room_h := _ceiling_y - _floor_y
 	var n := 0
-	# Past about 520 C the gas itself burns along the ceiling
-	var rollover := smoothstep(480.0, 620.0, zone_dynamics.temp_upper_c) * smoothstep(300.0, 1500.0, zone_dynamics.hrr_kw)
+	# Stage 2: hot, rich smoke with air in it burns along the ceiling by itself, over cells that are not alight as well
+	var rollover := zone_dynamics.rollover
+	var seat := _cell_local(_seat % NX, _seat / NX)
 
 	for i in range(cells.size()):
 		var c := cells[i]
 		var inten := float(c["intensity"])
+		if rollover > 0.05 and int(c["layer"]) == ROOM and inten <= 0.15:
+			# Tongues roll outwards from the seat of the fire through the smoke
+			var run := _cell_local(i % NX, i / NX).distance_to(seat)
+			var tongue := rollover * smoothstep(-0.35, 0.75, sin(run * 1.5 - _clock * 3.4 + float(i) * 0.9) + 1.1 * (rollover - 0.5))
+			var up: Vector3 = c["pos"]
+			up.y = _ceiling_y - 0.75
+			n = _flame(n, _indoors(up, cw * 1.4), cw * 1.4, 0.95, float(i) * 2.9 + 3.0, FLOATING + tongue if tongue > 0.05 else 0.0, Vector3.ZERO)
 		if inten < 0.02:
 			continue
 		var base: Vector3 = c["pos"]
@@ -2646,7 +2900,11 @@ func _update_fire_visuals() -> void:
 			for j in range(2):
 				var s := float(i) * 2.17 + float(j) * 5.3
 				var off := _frame.basis * Vector3(sin(s * 3.7) * cw * 0.3, 0.0, cos(s * 1.9) * cd * 0.3)
-				n = _flame(n, _indoors(base + off, cw), lerpf(0.75, cw * 1.15, inten), minf(0.65 + 1.05 * inten, 1.45), s, inten, Vector3.ZERO)
+				# Flames stay under the shingles until the roof is open
+				var at := _indoors(base + off, cw)
+				var room_up := _roof_y_at(at) - base.y - 0.10 if _roof_hole_m2() < 0.05 else 1.45
+				if room_up > 0.25:
+					n = _flame(n, at, lerpf(0.75, cw * 1.15, inten), minf(0.65 + 1.05 * inten, minf(room_up, 1.45)), s, inten, Vector3.ZERO)
 			# When ceiling drywall is pulled below a burning attic bay, lick blazing flames right through the exposed joists!
 			if bool(c["open"]) and inten > 0.12:
 				var lick_p := base
@@ -2673,8 +2931,8 @@ func _update_fire_visuals() -> void:
 		var attic := _average_intensity(ATTIC)
 		for j in range(6):
 			var f := (float(j) - 2.5) / 2.5
-			var p := _frame.origin + along * f * minf(maxf(_half.x, _half.y) * 0.45, 2.6)
-			p.y = _peak_y - 0.35
+			var p := _breach + along * f * (0.35 + 0.9 * _roof_open)
+			p.y = _roof_y_at(p) - 0.35
 			n = _flame(n, p, 1.5, 2.9 * (1.0 - 0.35 * absf(f)), float(j) * 3.3, _roof_open * attic, Vector3.ZERO)
 
 	_flames.multimesh.visible_instance_count = n
@@ -2704,7 +2962,7 @@ func _update_fire_visuals() -> void:
 	var any := 0.0
 	for h in _history:
 		any = maxf(any, h)
-	_column.visible = any > 0.003
+	_column.visible = any > 0.003 and _column_set
 	_column_mat.set_shader_parameter("history", _history)
 	_column_mat.set_shader_parameter("history_rgba", _plume_rgba)
 	_column_mat.set_shader_parameter("history_params", _plume_params)
@@ -2722,6 +2980,9 @@ func _update_vent_smoke(dist: float) -> void:
 		_vent_smoke.visible = false
 		return
 	var src: Array = []
+	if _column_set:
+		# The tall column only shows some metres up, so these tie it to the hole
+		src.append([_column.global_position, Vector3.UP, _history[0], 1.2])
 	for v in _vents:
 		var e := float(cells[v["cell"]]["intensity"])
 		var s := 0.0
@@ -2729,7 +2990,7 @@ func _update_vent_smoke(dist: float) -> void:
 			s = clampf(float(_vvdc["density"]) * (0.35 + 0.25 * float(_vvdc["velocity_mps"])) + 0.35 * e, 0.0, 1.0)
 		elif float(_vvdc["pulse_amp"]) > 0.05:
 			s = 0.35 * float(_vvdc["density"])                   # puffing through the cracks
-		src.append([(v["pos"] as Vector3) + Vector3.UP * 0.55, v["out"], s, 1.0 if bool(v["open"]) else 0.5])
+		src.append([(v["pos"] as Vector3) + Vector3.UP * minf(0.55, float(v["h"]) * 0.5 - 0.15), v["out"], s, 1.0 if bool(v["open"]) else 0.5])
 	for ev in _eaves:
 		var s := clampf(float(_vvdc["attic_smoke_density"]) * (0.3 + 0.3 * float(_vvdc["eave_velocity_mps"])), 0.0, 0.95)
 		src.append([ev["pos"], ev["out"], s, 0.95])
@@ -2739,7 +3000,8 @@ func _update_vent_smoke(dist: float) -> void:
 		if float(src[si][2]) < 0.02:
 			continue
 		var out: Vector3 = src[si][1]
-		var xf := Transform3D(Basis(out, Vector3.UP, out.cross(Vector3.UP)), (src[si][0] as Vector3) - _vent_smoke.position)
+		var side := Vector3.UP if absf(out.y) < 0.9 else Vector3.BACK
+		var xf := Transform3D(Basis(out, side, out.cross(side)), (src[si][0] as Vector3) - _vent_smoke.position)
 		for k in range(VENT_SLOTS):
 			mm.set_instance_transform(shown, xf)
 			mm.set_instance_custom_data(shown, Color(k, float(si) * 0.137, src[si][2], src[si][3]))
@@ -2786,6 +3048,53 @@ func _update_steam(delta: float) -> void:
 		_steam.multimesh.visible_instance_count = n
 		_steam.multimesh.buffer = _steam_buf
 		_steam.custom_aabb = AABB(_impact - Vector3.ONE * 30.0, Vector3.ONE * 60.0)
+
+
+func _update_offgas(delta: float) -> void:
+	## Stage 1 as you see it: tan smoke curling off surfaces with no flame on them, browner as the room grows rich in it.
+	if not cells.is_empty() and _camera_position().distance_to(_frame.origin) < OFFGAS_RANGE:
+		var sum := 0.0
+		for c in cells:
+			sum += float(c["pyrolysis"]) * (1.0 - smoothstep(0.05, 0.25, float(c["intensity"])))
+		_offgas_debt = minf(_offgas_debt + delta * minf(sum * 1.1, 16.0), 4.0)
+		while _offgas_debt >= 1.0:
+			_offgas_debt -= 1.0
+			var pick := _rng.randf() * sum
+			for c in cells:
+				pick -= float(c["pyrolysis"]) * (1.0 - smoothstep(0.05, 0.25, float(c["intensity"])))
+				if pick <= 0.0 and float(c["pyrolysis"]) > 0.02:
+					var at := c["pos"] as Vector3
+					at += _frame.basis * Vector3(_rng.randf_range(-0.4, 0.4) * _half.x * 2.0 / NX, 0.0, _rng.randf_range(-0.4, 0.4) * _half.y * 2.0 / NZ)
+					at.y = _floor_y + _rng.randf_range(0.25, 1.1) if int(c["layer"]) == ROOM else _ceiling_y + 0.12
+					_offgas_puffs[_offgas_next] = {"pos": at, "age": 0.0, "life": _rng.randf_range(2.0, 3.4), "seed": _rng.randf() * 40.0,
+						"top": _ceiling_y - 0.25 if int(c["layer"]) == ROOM else _roof_y_at(at) - 0.30,
+						"density": 0.20 + 0.45 * float(c["pyrolysis"])}
+					_offgas_next = (_offgas_next + 1) % OFFGAS_CAP
+					break
+		var rich := smoothstep(0.02, 0.12, zone_dynamics.fuel_mass_fraction)
+		_offgas_mat.set_shader_parameter("smoke_rgb", Vector3(0.62, 0.53, 0.41).lerp(Vector3(0.075, 0.052, 0.036), rich))
+	var n := 0
+	for i in range(OFFGAS_CAP):
+		var p := _offgas_puffs[(_offgas_next + i) % OFFGAS_CAP]
+		if float(p["life"]) <= 0.0:
+			continue
+		p["age"] = float(p["age"]) + delta
+		var a := float(p["age"]) / float(p["life"])
+		if a >= 1.0:
+			p["life"] = 0.0
+			continue
+		var pos: Vector3 = p["pos"]
+		pos.y = maxf(minf(pos.y + (0.35 + 0.5 * a) * delta, float(p["top"])), minf(pos.y, float(p["top"])))
+		p["pos"] = pos
+		var size := lerpf(0.10, 0.55, sqrt(a))
+		_write_instance(_offgas_buf, n, Basis.from_scale(Vector3.ONE * size), pos,
+			Color(float(p["seed"]), a, smoothstep(0.0, 0.15, a) * (1.0 - smoothstep(0.4, 1.0, a)) * float(p["density"]), 1.0))
+		n += 1
+	_offgas_mesh.visible = n > 0
+	if n > 0:
+		_offgas_mesh.multimesh.visible_instance_count = n
+		_offgas_mesh.multimesh.buffer = _offgas_buf
+		_offgas_mesh.custom_aabb = AABB(_frame.origin - Vector3(12.0, 2.0, 12.0), Vector3(24.0, 12.0, 24.0))
 
 
 func _fire_light(hrr_kw: float, flick: float, presence: float) -> float:
@@ -2864,7 +3173,7 @@ func _update_lights() -> void:
 				pos = (v["pos"] as Vector3) + (v["out"] as Vector3) * 1.5 + Vector3.UP * 1.1
 		if strength <= 0.0 and _roof_open * attic > 0.05:
 			strength = _roof_open * attic
-			pos = Vector3(_frame.origin.x, _peak_y + 1.4, _frame.origin.z)
+			pos = _breach + Vector3.UP * 1.4
 		_lights[1].visible = strength > 0.0
 		if strength > 0.0:
 			if _lights[1].global_position.distance_to(pos) > 40.0:
@@ -2874,15 +3183,302 @@ func _update_lights() -> void:
 			_lights[1].omni_range = 26.0
 			_lights[1].light_energy = _fire_light(hrr, 1.56 - flick, smoothstep(0.05, 0.45, strength))
 			gb = Vector4(pos.x, pos.y, pos.z, 0.0)
-		gb = Vector4(_frame.origin.x, lerpf(_ceiling_y, _peak_y, _roof_open), _frame.origin.z,
+		gb = Vector4(_breach.x, lerpf(_ceiling_y, _breach.y, _roof_open), _breach.z,
 			(strength * 1.6 + _roof_open * attic * 2.6) * flick)
-	for m: ShaderMaterial in [_column_mat, _vent_mat, _room_mat, _steam_mat]:
+	for m: ShaderMaterial in [_column_mat, _vent_mat, _room_mat, _steam_mat, _offgas_mat]:
 		m.set_shader_parameter("glow_a", ga)
 		m.set_shader_parameter("glow_b", gb)
 	_water_mat.set_shader_parameter("glow_a", ga)
 	# Firelight on the outside smoke is drowned by daylight
 	for m: ShaderMaterial in [_column_mat, _vent_mat]:
 		m.set_shader_parameter("glow_gain", lerpf(0.28, 0.65, _night))
+
+
+# =============================================================================
+# HEAT ON PEOPLE AND VEHICLES
+# =============================================================================
+
+func _physics_process(delta: float) -> void:
+	if thermal_driver == null or not is_instance_valid(thermal_driver):
+		deliver_thermal_exposure(delta)
+
+
+## Optional: names the targets outright. Otherwise the siblings of this node are searched for them.
+func set_thermal_targets(player: Node, engine9: Node = null, crash: Node = null) -> void:
+	_targets = {"player": player, "engine9": engine9, "crash": crash}
+
+
+func _find_targets(delta: float) -> void:
+	_target_wait -= delta
+	if _target_wait > 0.0 or get_parent() == null:
+		return
+	_target_wait = 1.0
+	for link: Array in [["player", &"PlayerController"], ["engine9", &"Engine9Controller"], ["crash", &"VehicleCrashPhysics"]]:
+		if _target(link[0]) != null:
+			continue
+		for c in get_parent().get_children():
+			var sc := c.get_script() as Script
+			if sc != null and sc.get_global_name() == link[1]:
+				_targets[link[0]] = c
+				break
+
+
+func _target(key: String) -> Node:
+	var n: Variant = _targets.get(key)
+	return n as Node if n != null and is_instance_valid(n) else null
+
+
+## Heat the structure fire puts on a spot: {flux_kwm2, flame_contact, source, source_d}. Walls shade it: indoors you get the
+## flames and the hot layer, outdoors only what the openings, the flames in them and holes in the roof let out.
+func get_thermal_exposure_at(p: Vector3) -> Dictionary:
+	var out := {"flux_kwm2": 0.0, "flame_contact": false, "source": _frame.origin, "source_d": INF}
+	if cells.is_empty() or _vvdc.is_empty():
+		return out
+	var l := _frame.affine_inverse() * p
+	var h := _ceiling_y - _floor_y
+	var layer_kw := _layer_flux()
+	var best := 0.0
+	if absf(l.x) < _half.x + 0.05 and absf(l.z) < _half.y + 0.05 and l.y > -0.5 and p.y < _ceiling_y + 0.05:
+		# The layer overhead is a hot disc; inside it you are surrounded, and the gas heats you directly too
+		var below := maxf(float(_vvdc["layer_interface_y"]) - l.y, 0.0)
+		var r2 := _half.x * _half.y * 4.0 / PI
+		var q := maxf(layer_kw, 0.0) * r2 / (r2 + below * below)
+		if below <= 0.0:
+			q += 0.02 * maxf(zone_dynamics.temp_upper_c - 45.0, 0.0)
+			out["flame_contact"] = zone_dynamics.rollover > 0.35 and p.y > _ceiling_y - 1.0
+		var burning := maxf(_average_intensity(ROOM) * LAYER_CELLS, 0.01)
+		for i in range(LAYER_CELLS):
+			var e := float(cells[i]["intensity"])
+			if e < 0.03:
+				continue
+			var c: Vector3 = cells[i]["pos"]
+			var tall := minf(0.75 + 2.0 * e, h)
+			var flat := Vector2(c.x - p.x, c.z - p.z).length()
+			var d := maxf(Vector2(flat, l.y - clampf(l.y, 0.0, tall)).length(), 0.5)
+			var qc := minf(RADIANT_SHARE * zone_dynamics.hrr_kw * e / burning / (4.0 * PI * d * d), FLAME_KW_M2)
+			q += qc
+			if qc > best:
+				best = qc
+				out["source"] = c
+			if e > 0.15 and l.y < tall and flat < 0.20 + 0.40 * lerpf(0.8, _half.x * 2.0 / NX, e):
+				out["flame_contact"] = true
+		out["flux_kwm2"] = q
+	else:
+		var q := 0.0
+		for v in _vents:
+			if float(v["frac"]) < 0.05:
+				continue
+			var at: Vector3 = v["pos"]
+			var heat := _vent_heat(v, p, layer_kw)
+			var part: float = heat[0]
+			out["flame_contact"] = bool(out["flame_contact"]) or bool(heat[1])
+			q += part
+			if part > best:
+				best = part
+				out["source"] = at
+		# Attic fire through holes in the roof
+		var attic_lit := smoothstep(450.0, 650.0, zone_dynamics.attic_temp_c)
+		if _roof_hole_m2() > 0.05 and p.y > _eave_y - 1.0 and attic_lit > 0.0:
+			var holes: Array = _roof_cuts.map(func(c: Dictionary) -> Vector3: return c["pos"])
+			if _roof_open > 0.02:
+				holes.append(_breach)
+			for hole: Vector3 in holes:
+				var d := maxf(hole.distance_to(p), 0.6)
+				var part := minf(RADIANT_SHARE * zone_dynamics.attic_hrr_kw / holes.size() / (4.0 * PI * d * d), FLAME_KW_M2) * attic_lit
+				q += part
+				if part > best:
+					best = part
+					out["source"] = hole
+				if Vector2(hole.x - p.x, hole.z - p.z).length() < 0.8 and p.y < hole.y + 2.2:
+					out["flame_contact"] = true
+		out["flux_kwm2"] = q
+	out["flux_kwm2"] = minf(float(out["flux_kwm2"]), MAX_FLUX_KW_M2)
+	out["source_d"] = (out["source"] as Vector3).distance_to(p)
+	return out
+
+
+func _vent_flame(v: Dictionary) -> float:
+	## Flame standing in an opening, 0..1, as _update_fire_visuals() draws it.
+	if not bool(v["open"]):
+		return 0.0
+	return clampf(maxf(float(cells[v["cell"]]["intensity"]), zone_dynamics.lintel_flame * float(v["frac"])), 0.0, 1.0)
+
+
+func _vent_heat(v: Dictionary, p: Vector3, layer_kw: float) -> Array:
+	## What one opening sends to a spot outside: [flux kW/m2, flame contact].
+	var at: Vector3 = v["pos"]
+	var n: Vector3 = v["out"]
+	var w := float(v["w"])
+	var away := p - at
+	var dn := away.dot(n)
+	if dn < -0.3:
+		return [0.0, false]                                       # round the corner or behind the wall
+	var contact := false
+	var dist := maxf(away.length(), 0.2)
+	var area := w * float(v["h"]) * float(v["frac"])
+	var part := maxf(layer_kw, 0.0) * area * maxf(dn / dist, 0.0) / (PI * dist * dist + area)
+	var flame := _vent_flame(v)
+	if flame > 0.05:
+		var reach := 0.65 + 0.55 * flame
+		var root := at.y + float(v["h"]) * 0.5 - 1.0
+		var tall := 1.7 + 1.5 * flame
+		var fd := maxf((p - Vector3(at.x, clampf(p.y, root, root + tall), at.z) - n * reach * 0.5).length(), 0.3)
+		var sheet := w * tall * flame
+		part += FLAME_KW_M2 * sheet / (PI * fd * fd + sheet)
+		contact = flame > 0.15 and dn < reach + 0.35 and absf(away.dot(n.cross(Vector3.UP))) < w * 0.5 + 0.30 and p.y > root - 0.1 and p.y < root + tall
+	if zone_dynamics.backdraft_stage == "DEFLAGRATION" and v["id"] == _last_opened:
+		var ball := float(_vvdc["fireball_radius_m"])
+		if dn > 0.0 and dist < ball:
+			return [MAX_FLUX_KW_M2, true]
+		part += 180.0 * ball * ball / (ball * ball + dist * dist) * 0.5
+	return [part, contact]
+
+
+func _layer_flux() -> float:
+	## What the hot layer gives off, kW/m2, less what skin at 293 K sends back.
+	var tk := zone_dynamics.temp_upper_c + 273.15
+	var depth := maxf(_ceiling_y - _floor_y - float(_vvdc["layer_interface_y"]), 0.05)
+	return (1.0 - exp(-float(_vvdc["extinction_m"]) * depth - 0.15)) * SIGMA_KW * (tk * tk * tk * tk - 7.4e9)
+
+
+func _exposure_with(p: Vector3, others: Array) -> Dictionary:
+	## The structure fire plus every other fire: others = [{pos, hrr_kw, radius_m}], as free-burning point sources.
+	var ex := get_thermal_exposure_at(p)
+	var q := float(ex["flux_kwm2"])
+	var best := q
+	for o: Dictionary in others:
+		var at: Vector3 = o["pos"]
+		var rad := float(o.get("radius_m", 0.9))
+		var gap := p.distance_to(at)
+		var d := maxf(gap, maxf(rad, 0.6))
+		var part := minf(RADIANT_SHARE * float(o["hrr_kw"]) / (4.0 * PI * d * d), FLAME_KW_M2)
+		q += part
+		if part > best:
+			best = part
+			ex["source"] = at
+			ex["source_d"] = gap
+		if Vector2(p.x - at.x, p.z - at.z).length() < rad * 0.75 and p.y > at.y - 1.0 and p.y < at.y + rad * 1.4:
+			ex["flame_contact"] = true
+	ex["flux_kwm2"] = minf(q, MAX_FLUX_KW_M2)
+	return ex
+
+
+func _worst_exposure(points: PackedVector3Array, others: Array) -> Dictionary:
+	var worst: Dictionary = {}
+	var contact := false
+	for p in points:
+		var ex := _exposure_with(p, others)
+		contact = contact or bool(ex["flame_contact"])
+		if worst.is_empty() or float(ex["flux_kwm2"]) > float(worst["flux_kwm2"]):
+			worst = ex
+	worst["flame_contact"] = contact                                       # receivers add what touching flame brings
+	return worst
+
+
+func _hull_points(xf: Transform3D, half: Vector2) -> PackedVector3Array:
+	## Spots round a vehicle's sides at door and roof height.
+	var out := PackedVector3Array()
+	for y: float in [0.9, 2.2]:
+		for z: float in [-1.0, 0.0, 1.0]:
+			for x: float in [-1.0, 1.0]:
+				out.append(xf * Vector3(x * half.x, y, z * half.y))
+	return out
+
+
+func _near_fire(p: Vector3, reach: float, others: Array) -> bool:
+	if not cells.is_empty() and Vector2(p.x - _frame.origin.x, p.z - _frame.origin.z).length() < reach + _outer.size.length() * 0.5:
+		return true
+	for o: Dictionary in others:
+		if (o["pos"] as Vector3).distance_to(p) < reach:
+			return true
+	return false
+
+
+## Works out the heat on the player, Engine 9 and the cars and hands it to them. Runs every physics tick, from
+## RadiantHeatExposureEngine when there is one. others: fires besides this structure, [{pos, hrr_kw, radius_m, player_only}];
+## player_only marks burning vehicles, which VehicleCrashPhysics already lets heat each other and Engine 9.
+func deliver_thermal_exposure(delta: float, others: Array = []) -> void:
+	_thermal = {}
+	if delta <= 0.0 or ((cells.is_empty() or not _active) and others.is_empty()):
+		return
+	_find_targets(delta)
+	var player := _target("player") as Node3D
+	# At the wheel the controller is switched off, and the cab takes the heat
+	if player != null and bool(player.get("is_active") if "is_active" in player else true) and _near_fire(player.global_position, PLAYER_RANGE_M, others):
+		var feet := player.global_position
+		var low := "is_crouching" in player and bool(player.get("is_crouching"))
+		var body := PackedVector3Array()
+		for y: float in ([0.3, 0.7, 1.0] if low else [0.4, 1.1, 1.65]):
+			body.append(feet + Vector3.UP * y)
+		var ex := _worst_exposure(body, others)
+		_thermal["player"] = ex
+		if (float(ex["flux_kwm2"]) >= PLAYER_FLUX_MIN or bool(ex["flame_contact"])) and player.has_method("apply_thermal_exposure"):
+			player.call("apply_thermal_exposure", float(ex["flux_kwm2"]), bool(ex["flame_contact"]), delta)
+	var rig := _target("engine9") as Node3D
+	var open_fires := others.filter(func(o: Dictionary) -> bool: return not bool(o.get("player_only", false)))
+	if rig != null and _near_fire(rig.global_position, VEHICLE_RANGE_M, open_fires):
+		var ex := _worst_exposure(_hull_points(rig.global_transform.orthonormalized(), ENGINE_HALF), open_fires)
+		_thermal["engine9"] = ex
+		if (float(ex["flux_kwm2"]) >= VEHICLE_FLUX_MIN or bool(ex["flame_contact"])) and rig.has_method("apply_fire_damage"):
+			var args: Array = [float(ex["flux_kwm2"]), bool(ex["flame_contact"]), delta]
+			if rig.get_method_argument_count(&"apply_fire_damage") > 3:
+				args.append(ex["source"])                                      # which tires go first
+			rig.callv("apply_fire_damage", args)
+	_heat_cars(delta, open_fires)
+
+
+func _heat_cars(delta: float, open_fires: Array) -> void:
+	## VehicleCrashPhysics finds the cars itself, parked ones too, and ignores less than 10 kW/m2. It works from a position and a
+	## heat release, so each burning opening goes out as the free-burning fire that gives the same flux 3 m in front of it.
+	var crash := _target("crash")
+	if crash == null or not crash.has_method("apply_fire_damage_near"):
+		return
+	var sent := 0
+	if not cells.is_empty() and not _vvdc.is_empty():
+		var layer_kw := _layer_flux()
+		for v in _vents:
+			if float(v["frac"]) < 0.05:
+				continue
+			var at: Vector3 = v["pos"]
+			var q: float = _vent_heat(v, at + (v["out"] as Vector3) * 3.0, layer_kw)[0]
+			if _vent_flame(v) > 0.15 or q >= VEHICLE_FLUX_MIN:               # it scorches anything near the spot, so flames only
+				crash.call("apply_fire_damage_near", at, q * 4.0 * PI * 9.0 / RADIANT_SHARE, delta)
+				sent += 1
+	for o: Dictionary in open_fires:
+		crash.call("apply_fire_damage_near", o["pos"], float(o["hrr_kw"]), delta)
+		sent += 1
+	_thermal["car_fires"] = sent
+
+
+## Heat worked out in the last physics tick: "player" and "engine9" -> {flux_kwm2, flame_contact, source}, absent when far off.
+func get_thermal_telemetry() -> Dictionary:
+	return _thermal
+
+
+func _cool_targets(at: Vector3, collider: Variant, delta: float, crew: bool) -> void:
+	## Water that lands on or beside the player or a vehicle takes heat out of it.
+	_find_targets(delta)
+	var player := _target("player") as Node3D
+	if player != null and player.has_method("apply_water_cooling"):
+		var feet := player.global_position
+		if at.distance_to(Vector3(feet.x, clampf(at.y, feet.y, feet.y + 1.8), feet.z)) < COOL_RADIUS_M:
+			player.call("apply_water_cooling", delta)
+	# The player's own stream reaches vehicles through VehicleCrashPhysics.cool_vehicle_fires(), which main.gd calls next to us
+	var crash := _target("crash")
+	if crash != null and crash.has_method("cool_vehicle_fires") and not crew:
+		return
+	var rig := _target("engine9") as Node3D
+	if rig != null and rig.has_method("apply_water_cooling") and _on_vehicle(rig, ENGINE_HALF, at, collider):
+		rig.call("apply_water_cooling", delta)
+	if crash != null and crash.has_method("apply_water_cooling_near"):
+		crash.call("apply_water_cooling_near", at, COOL_RADIUS_M * 0.5, delta)
+
+
+func _on_vehicle(body: Node3D, half: Vector2, at: Vector3, collider: Variant) -> bool:
+	if collider is Node and (collider == body or body.is_ancestor_of(collider as Node)):
+		return true
+	var l := body.global_transform.affine_inverse() * at
+	return absf(l.x) < half.x + 0.5 and absf(l.z) < half.y + 0.5 and l.y > -0.5 and l.y < 4.0
 
 
 # =============================================================================

@@ -70,6 +70,13 @@ const HEAT_RADIUS: float = 2.6
 const CHAR_RATE: float = 0.05            # per second at intensity 1 right at the flame
 const BURN_RATE: float = 0.05
 const SAG_TIME: float = 1.5
+const FRAMING_HEAT_RADIUS: float = 4.5   # compartment fire thermal reach onto 16"-OC Douglas fir studs & joists
+const FRAMING_PYROLYSIS_TEMP_C: float = 180.0
+const FRAMING_CHAR_TEMP_C: float = 260.0
+const FRAMING_CHAR_RATE: float = 0.095
+const FRAMING_WEAKEN_RATE: float = 0.072
+const FRAMING_EMBER_RATE: float = 0.28
+const FRAMING_EMBER_FADE: float = 0.035
 
 const CHAR_SHADER := "res://shaders/charred_surface_v12.gdshader"
 const EMBER_RATE: float = 0.22           # per second at intensity 1 right at the flame
@@ -145,6 +152,9 @@ class Part:
 	var size: Vector3 = Vector3.ONE
 	var integrity: float = 1.0
 	var char_level: float = 0.0
+	var ember_level: float = 0.0             # V16-1B: per-member glowing ember edge/fissure intensity (0..1)
+	var surface_temp_c: float = 20.0         # V16-1B: framing member surface temperature in Celsius
+	var burned_through: bool = false         # V16-1B: snapped/collapsed from structural fire burn-through
 	var opened: bool = false
 	var collapsed: bool = false
 	var frame_integrity: float = 1.0         # ceiling only: joists once they are exposed
@@ -3544,17 +3554,44 @@ func _open_wall(p: Part, dir: Vector3, by_tool: bool, quiet: bool = false) -> vo
 
 
 ## Swaps a stud for its two fractured ends. `may_pass`: see whether that leaves a way through.
-func _break_stud(p: Part, dir: Vector3, may_pass: bool = true) -> void:
+## `by_fire`: true when burned through structurally by compartment fire heat (spawns charred falling timbers + ember sparks).
+func _break_stud(p: Part, dir: Vector3, may_pass: bool = true, by_fire: bool = false) -> void:
 	if p.opened:
 		return
+	var at := p.world_pos()
+	var n := dir.normalized() if dir.length_squared() > 1e-4 else p.world_normal()
+	if by_fire:
+		p.collapsed = true
+		p.burned_through = true
+		p.char_level = maxf(p.char_level, 0.92)
+		p.ember_level = maxf(p.ember_level, 0.85)
+		p.exposed = true
 	_open_part(p)
 	for e: Array in p.stubs:
 		_reveal(e)
-	_splinters(p.world_pos(), dir, 5 if may_pass else 2)
-	_spawn_debris("joist" if p.char_level > 0.3 else "timber", p.world_pos() + dir * 0.1, dir * 0.8, 0.9)
-	_play("snap", p.world_pos(), -2.0, 1.1)
+		if by_fire:
+			(e[0] as Batch).set_burn(int(e[1]), p.char_level, p.ember_level)
+	_splinters(at, n, 6 if (may_pass or by_fire) else 2)
+	if by_fire:
+		# Snap & collapse into multiple charred falling timbers with glowing ember sparks!
+		var xf := p.asm.global_transform
+		for k_y: float in [-0.28, 0.16, 0.34]:
+			var drop_at := xf * (p.pos + Vector3(0.0, k_y * p.size.y, 0.0)) + n * _rng.randf_range(0.06, 0.22)
+			var vel := n * _rng.randf_range(0.6, 1.8) + Vector3(_rng.randf_range(-0.5, 0.5), _rng.randf_range(-1.4, 0.35), _rng.randf_range(-0.5, 0.5))
+			var timber := _spawn_debris("joist", drop_at, vel, _rng.randf_range(0.75, 1.05))
+			if timber != null:
+				timber.angular_velocity = Vector3(_rng.randf_range(-4.5, 4.5), _rng.randf_range(-3.0, 3.0), _rng.randf_range(-4.5, 4.5))
+		_sparks(at, 48)
+		_puff(at, Vector3(0.28, 0.65, 0.28), Color(0.14, 0.12, 0.11, 0.68), 28, 1.4)
+		_play("snap", at, 2.5, _rng.randf_range(0.76, 0.92))
+		_play("groan", at, 0.0, _rng.randf_range(0.95, 1.10))
+	else:
+		_spawn_debris("joist" if p.char_level > 0.3 else "timber", at + n * 0.1, n * 0.8, 0.9)
+		_play("snap", at, -2.0, 1.1)
 	if may_pass and p.wall != null:
-		_check_passage(p.asm, p.wall, p, dir)
+		_check_passage(p.asm, p.wall, p, n)
+	if by_fire:
+		structure_collapsed.emit(at, p.asm.building_id)
 
 
 func _force_door(p: Part, dir: Vector3) -> void:
@@ -3626,19 +3663,23 @@ func _show_burn(p: Part) -> void:
 		p.mat.set_shader_parameter("char_amount", p.char_level)
 		return
 	if not p.main.is_empty():
-		(p.main[0] as Batch).set_burn(int(p.main[1]), p.char_level, cracks if p.kind != Kind.STUD else 0.0)
+		(p.main[0] as Batch).set_burn(int(p.main[1]), p.char_level, p.ember_level if p.kind == Kind.STUD else cracks)
 	for e: Array in p.more:
 		(e[0] as Batch).set_burn(int(e[1]), p.char_level, cracks)
 	for e: Array in p.stubs:
-		(e[0] as Batch).set_burn(int(e[1]), p.char_level, 0.0)
+		(e[0] as Batch).set_burn(int(e[1]), p.char_level, p.ember_level)
 	if not p.rim.is_empty():
-		(p.rim[0] as Batch).set_burn(int(p.rim[1]), p.char_level, 0.0)
+		(p.rim[0] as Batch).set_burn(int(e_idx_or_rim(p.rim)), p.char_level, 0.0)
 	# A closed ceiling shields its joists; once it is down they char with it
 	var behind := maxf(p.char_level * (1.0 if p.opened else 0.55), p.joist_char)
 	for e: Array in p.joists:
-		(e[0] as Batch).set_burn(int(e[1]), behind, 0.0)
+		(e[0] as Batch).set_burn(int(e[1]), behind, p.ember_level)
 	for e: Array in p.fill:
 		(e[0] as Batch).set_burn(int(e[1]), behind * 0.8, 0.0)
+
+
+static func e_idx_or_rim(rim: Array) -> int:
+	return int(rim[1])
 
 
 # ============================================================================== fire
@@ -3652,6 +3693,153 @@ func apply_fire_heat(world_pos: Vector3, intensity: float, dt: float) -> void:
 		_heat[key][1] += intensity * dt
 	else:
 		_heat[key] = [world_pos, intensity * dt]
+
+
+## V16-1B: Real thermal charring & structural weakening of 16"-OC Douglas fir wall studs, plates/headers, sheathing,
+## and ceiling joists exposed to compartment fire heat (`temp_c` in Celsius at `fire_pos`).
+## Progressively chars lumber -> dark scorched brown -> matte charcoal black with glowing ember edge, degrades
+## structural integrity (1.0 -> 0.0), and snaps/collapses burned-through studs into charred falling timbers + ember sparks.
+func apply_fire_heat_to_framing(fire_pos: Vector3, temp_c: float, delta: float) -> Dictionary:
+	var summary := {
+		"affected_studs": 0, "affected_joists": 0, "snapped_studs": 0, "collapsed_joists": 0,
+		"max_char": 0.0, "min_integrity": 1.0,
+	}
+	if delta <= 0.0 or assemblies.is_empty() or temp_c < FRAMING_PYROLYSIS_TEMP_C:
+		return summary
+	var heat_norm := clampf((temp_c - FRAMING_PYROLYSIS_TEMP_C) / 520.0, 0.0, 1.85)
+	for a in assemblies:
+		var axf := a.global_transform if a.is_inside_tree() else a.transform
+		var lp := axf.affine_inverse() * fire_pos
+		if absf(lp.x) > a.half.x + FRAMING_HEAT_RADIUS or absf(lp.z) > a.half.y + FRAMING_HEAT_RADIUS:
+			continue
+		if lp.y < -1.5 or lp.y > a.bounds.end.y + FRAMING_HEAT_RADIUS:
+			continue
+		a.used_at = Time.get_ticks_usec()
+		_paint_scorch(a, lp, heat_norm * delta * 0.85)
+		a.attic_dirty = true
+		a.surface_live = true
+		var dirty := false
+
+		for wall in a.plans:
+			# Quick reject against the wall's segment & vertical span
+			if lp.y < wall.y0 - FRAMING_HEAT_RADIUS or lp.y > wall.y1 + FRAMING_HEAT_RADIUS:
+				continue
+			var w_a := wall.at(0.0, clampf(lp.y, wall.y0, wall.y1))
+			var w_b := wall.at(wall.length, clampf(lp.y, wall.y0, wall.y1))
+			var w_near := Geometry3D.get_closest_point_to_segment(lp, w_a, w_b)
+			if w_near.distance_to(lp) > FRAMING_HEAT_RADIUS + 0.5:
+				continue
+
+			# Compartment fire also chars & burns through adjacent sheathing/drywall so studs become exposed
+			if temp_c >= 340.0:
+				for sheet_p: Part in wall.sheets.values():
+					if sheet_p.opened or sheet_p.collapsed:
+						continue
+					var sd := sheet_p.distance(lp)
+					if sd >= FRAMING_HEAT_RADIUS * 0.85:
+						continue
+					var sf := pow(1.0 - sd / (FRAMING_HEAT_RADIUS * 0.85), 1.35)
+					var sdamp := a.wet[sheet_p.cell] if sheet_p.cell >= 0 else 0.0
+					var sdose := heat_norm * delta * sf * (1.0 - sdamp * WET_SHIELD) * 0.75
+					if sdose > 0.0:
+						_heat_part(sheet_p, sdose)
+						dirty = true
+
+			# 16"-OC Douglas fir studs (full height + cripple studs over headers)
+			for p in wall.studs + wall.upper:
+				if p.opened or p.collapsed:
+					continue
+				var d := p.distance(lp)
+				if d >= FRAMING_HEAT_RADIUS:
+					continue
+				var falloff := pow(1.0 - d / FRAMING_HEAT_RADIUS, 1.35)
+				var height_boost := 1.28 if p.pos.y > lp.y + 0.2 else 0.92
+				var damp := a.wet[p.cell] if p.cell >= 0 else 0.0
+				var shield := 1.0 if p.exposed else 0.42          # intact drywall slows heat until calcination/breach
+				var local_temp := lerpf(20.0, temp_c, clampf(falloff * height_boost, 0.0, 1.0))
+				var wet_mult := 1.0 - damp * WET_SHIELD
+				p.surface_temp_c = lerpf(p.surface_temp_c, local_temp, clampf(delta * 0.55 * shield * wet_mult, 0.0, 1.0))
+				if local_temp < FRAMING_PYROLYSIS_TEMP_C:
+					continue
+				var t_factor := clampf((local_temp - FRAMING_PYROLYSIS_TEMP_C) / 480.0, 0.0, 1.85) * wet_mult
+				if t_factor <= 0.001:
+					continue
+				p.char_level = minf(1.0, p.char_level + delta * t_factor * FRAMING_CHAR_RATE * shield)
+				if p.char_level > 0.16 and local_temp >= FRAMING_CHAR_TEMP_C:
+					p.ember_level = minf(1.0, p.ember_level + delta * t_factor * FRAMING_EMBER_RATE * shield) * (1.0 - damp * 0.85)
+				if p.char_level > 0.20 and local_temp >= FRAMING_CHAR_TEMP_C:
+					var weaken := delta * t_factor * FRAMING_WEAKEN_RATE * shield * (0.55 + 0.90 * p.char_level)
+					p.integrity = maxf(0.0, p.integrity - weaken)
+				_show_burn(p)
+				dirty = true
+				summary["affected_studs"] = int(summary["affected_studs"]) + 1
+				summary["max_char"] = maxf(float(summary["max_char"]), p.char_level)
+				summary["min_integrity"] = minf(float(summary["min_integrity"]), p.integrity)
+				if p.integrity <= 0.0:
+					var away := (p.world_pos() - fire_pos)
+					away.y = 0.0
+					var dir := away.normalized() if away.length_squared() > 1e-4 else p.world_normal()
+					_break_stud(p, dir, true, true)
+					summary["snapped_studs"] = int(summary["snapped_studs"]) + 1
+
+			# Top plates, sole plates, headers & sills char and glow cohesively with the studs
+			for m: Array in wall.members:
+				var bt: Batch = m[0]
+				var idx := int(m[1])
+				if bt.slot[idx] < 0:
+					continue
+				var mpos := bt.xfs[idx].origin
+				var md := mpos.distance_to(lp)
+				if md >= FRAMING_HEAT_RADIUS:
+					continue
+				var mf := pow(1.0 - md / FRAMING_HEAT_RADIUS, 1.35)
+				var m_temp := lerpf(20.0, temp_c, mf)
+				if m_temp < FRAMING_PYROLYSIS_TEMP_C:
+					continue
+				var mt := clampf((m_temp - FRAMING_PYROLYSIS_TEMP_C) / 480.0, 0.0, 1.85)
+				var prev := bt.custom[idx]
+				var next_char := minf(1.0, prev.r + delta * mt * FRAMING_CHAR_RATE * 0.85)
+				var next_ember := minf(1.0, prev.g + delta * mt * FRAMING_EMBER_RATE * 0.85) if next_char > 0.18 else prev.g
+				bt.set_burn(idx, next_char, next_ember)
+
+		# Ceiling joists (2x8 Douglas fir) exposed to upper-layer compartment fire heat
+		for p in a.tiles:
+			if p.collapsed or p.sag >= 0.0:
+				continue
+			var d := p.distance(lp)
+			if d >= FRAMING_HEAT_RADIUS:
+				continue
+			var falloff := pow(1.0 - d / FRAMING_HEAT_RADIUS, 1.35)
+			var boost := 1.35 if p.pos.y >= lp.y else 0.75
+			var local_temp := lerpf(20.0, temp_c, clampf(falloff * boost, 0.0, 1.0))
+			if local_temp < FRAMING_PYROLYSIS_TEMP_C:
+				continue
+			var damp := a.wet[p.cell] if p.cell >= 0 else 0.0
+			var wet_mult := 1.0 - damp * WET_SHIELD
+			var t_factor := clampf((local_temp - FRAMING_PYROLYSIS_TEMP_C) / 480.0, 0.0, 1.85) * wet_mult
+			var joist_shield := 1.0 if p.opened else 0.50
+			p.surface_temp_c = lerpf(p.surface_temp_c, local_temp, clampf(delta * 0.5 * joist_shield, 0.0, 1.0))
+			p.char_level = minf(1.0, p.char_level + delta * t_factor * FRAMING_CHAR_RATE * 0.85)
+			p.joist_char = minf(1.0, p.joist_char + delta * t_factor * FRAMING_CHAR_RATE * joist_shield)
+			if p.joist_char > 0.18 and local_temp >= FRAMING_CHAR_TEMP_C:
+				p.ember_level = minf(1.0, p.ember_level + delta * t_factor * FRAMING_EMBER_RATE * joist_shield) * (1.0 - damp * 0.85)
+			if p.joist_char > 0.22 and local_temp >= FRAMING_CHAR_TEMP_C:
+				var weaken := delta * t_factor * FRAMING_WEAKEN_RATE * joist_shield * (0.55 + 0.85 * p.joist_char)
+				p.frame_integrity = maxf(0.0, p.frame_integrity - weaken)
+				if not p.opened:
+					p.integrity = maxf(0.0, p.integrity - weaken * 0.9)
+			_show_burn(p)
+			dirty = true
+			summary["affected_joists"] = int(summary["affected_joists"]) + 1
+			summary["max_char"] = maxf(float(summary["max_char"]), p.joist_char)
+			summary["min_integrity"] = minf(float(summary["min_integrity"]), p.frame_integrity)
+			if p.frame_integrity <= 0.0 or (p.integrity <= 0.0 and not p.opened):
+				_start_sag(p)
+				summary["collapsed_joists"] = int(summary["collapsed_joists"]) + 1
+
+		if dirty and (_clock - a.aged_at >= SURFACE_TICK or delta >= SURFACE_TICK):
+			_upload_scorch(a)
+	return summary
 
 
 ## The boards take their colour from this map, so scorching spreads smoothly across panel joints.
@@ -3777,7 +3965,44 @@ func cool_surface_at(world_pos: Vector3, water_power: float) -> float:
 				a.ember[i] = maxf(0.0, a.ember[i] - soak * EMBER_QUENCH)
 				a.wet[i] = minf(1.0, a.wet[i] + soak * WET_GAIN)
 				a.surface_live = true
+		# Also quench glowing charred Douglas fir studs & joists within hose impact radius
+		for wall in a.plans:
+			for p in wall.studs + wall.upper:
+				if p.ember_level > 0.0 and p.distance(lp) <= WET_RADIUS:
+					was_hot = maxf(was_hot, p.ember_level)
+					p.ember_level = maxf(0.0, p.ember_level - water_power * EMBER_QUENCH)
+					p.surface_temp_c = maxf(70.0, p.surface_temp_c - water_power * 240.0)
+					_show_burn(p)
+		for p in a.tiles:
+			if p.ember_level > 0.0 and p.distance(lp) <= WET_RADIUS:
+				was_hot = maxf(was_hot, p.ember_level)
+				p.ember_level = maxf(0.0, p.ember_level - water_power * EMBER_QUENCH)
+				p.surface_temp_c = maxf(70.0, p.surface_temp_c - water_power * 240.0)
+				_show_burn(p)
 	return was_hot
+
+
+## Gradually fades glowing ember edges on Douglas fir studs, stubs & joists once active fire moves on.
+func _cool_framing_embers(a: Assembly, dt: float) -> void:
+	var any_hot := false
+	var decay := FRAMING_EMBER_FADE * dt
+	for wall in a.plans:
+		for p in wall.studs + wall.upper:
+			if p.ember_level > 0.0:
+				p.ember_level = maxf(0.0, p.ember_level - decay)
+				p.surface_temp_c = maxf(20.0, lerpf(p.surface_temp_c, 20.0, clampf(dt * 0.04, 0.0, 1.0)))
+				_show_burn(p)
+				if p.ember_level > 0.0:
+					any_hot = true
+	for p in a.tiles:
+		if p.ember_level > 0.0:
+			p.ember_level = maxf(0.0, p.ember_level - decay)
+			p.surface_temp_c = maxf(20.0, lerpf(p.surface_temp_c, 20.0, clampf(dt * 0.04, 0.0, 1.0)))
+			_show_burn(p)
+			if p.ember_level > 0.0:
+				any_hot = true
+	if any_hot:
+		a.surface_live = true
 
 
 ## Char, ember and wet levels (0..1) of the surfaces at a point, as Vector3(char, ember, wet).
@@ -3836,12 +4061,15 @@ func _work_heat(count: int) -> void:
 
 func _heat_part(p: Part, dose: float) -> void:
 	p.char_level = minf(1.0, p.char_level + dose * CHAR_RATE)
+	if p.kind in [Kind.STUD, Kind.CEILING] and p.char_level > 0.16:
+		p.ember_level = minf(1.0, p.ember_level + dose * EMBER_RATE * 1.15)
+		p.surface_temp_c = minf(900.0, p.surface_temp_c + dose * 140.0)
 	if p.char_level > 0.4:
 		var burn := dose * BURN_RATE
 		if p.kind == Kind.CEILING and p.opened:
 			p.frame_integrity -= burn                   # joists burn faster without the board below them
 		elif p.kind == Kind.STUD:
-			p.integrity = maxf(0.0, p.integrity - burn * (0.5 if p.exposed else 0.15))     # board shields the studs
+			p.integrity = maxf(0.0, p.integrity - burn * (0.65 if p.exposed else 0.20))     # board shields the studs
 		else:
 			p.integrity = maxf(0.0, p.integrity - burn)
 	_show_burn(p)
@@ -3854,7 +4082,7 @@ func _heat_part(p: Part, dose: float) -> void:
 				_open_wall(p, -p.world_normal(), false)
 		Kind.STUD:
 			if p.integrity <= 0.0:
-				_break_stud(p, p.world_normal())
+				_break_stud(p, p.world_normal(), true, true)
 		Kind.DOOR:
 			if p.integrity <= 0.0 and not p.opened:
 				_force_door(p, -p.world_normal())
@@ -4024,9 +4252,11 @@ func trigger_window_blowout(world_pos: Vector3) -> void:
 ## walls show, "severed_studs" what has been cut, broken or burned through.
 func get_skeleton_stats() -> Dictionary:
 	var out := {"active_blueprints": 0, "wall_blueprints": 0, "predetermined_studs": 0, "exposed_studs": 0, "severed_studs": 0,
+		"charred_studs": 0, "burned_through_studs": 0, "avg_stud_integrity": 1.0,
 		"predetermined_pipes": 0, "exposed_pipes": 0, "leaking_pipes": 0, "predetermined_wires": 0, "exposed_wires": 0, "arced_wires": 0,
 		"predetermined_batts": 0, "exposed_batts": 0, "stud_bays": 0, "predetermined_joists": 0, "exposed_joists": 0,
 		"open_sheets": 0, "passages": 0, "stub_instances": 0, "framing_draw_calls": 0, "max_framing_draw_calls": 0}
+	var stud_integrity_sum := 0.0
 	for a in assemblies:
 		out["active_blueprints"] += 1
 		for wall in a.plans:
@@ -4036,6 +4266,9 @@ func get_skeleton_stats() -> Dictionary:
 				out["predetermined_studs"] += 1
 				out["exposed_studs"] += 1 if p.exposed else 0
 				out["severed_studs"] += 1 if p.opened else 0
+				out["charred_studs"] += 1 if p.char_level >= 0.25 else 0
+				out["burned_through_studs"] += 1 if p.burned_through else 0
+				stud_integrity_sum += p.integrity
 			for bay in wall.bays:
 				out["stud_bays"] += 1
 				for e: Array in [["pipes", bay.pipe], ["wires", bay.wire], ["batts", bay.batt]]:
@@ -4056,6 +4289,27 @@ func get_skeleton_stats() -> Dictionary:
 			draws += 1 if (a.batches[key] as Batch).node.visible else 0
 		out["framing_draw_calls"] += draws
 		out["max_framing_draw_calls"] = maxi(out["max_framing_draw_calls"], draws)
+	if int(out["predetermined_studs"]) > 0:
+		out["avg_stud_integrity"] = stud_integrity_sum / float(out["predetermined_studs"])
+	return out
+
+
+## V16-1B: Inspectable charring & integrity state for heated/damaged framing members.
+func get_framing_states(building_id: String = "") -> Array[Dictionary]:
+	var out: Array[Dictionary] = []
+	for a in assemblies:
+		if not building_id.is_empty() and a.building_id != building_id:
+			continue
+		for wall in a.plans:
+			for p in wall.studs + wall.upper:
+				if p.char_level <= 0.001 and p.integrity >= 0.999 and not p.burned_through:
+					continue
+				out.append({
+					"building_id": a.building_id, "part_id": p.id, "kind": "stud",
+					"pos": p.world_pos(), "char_level": p.char_level, "ember_level": p.ember_level,
+					"integrity": p.integrity, "surface_temp_c": p.surface_temp_c,
+					"exposed": p.exposed, "opened": p.opened, "burned_through": p.burned_through,
+				})
 	return out
 
 
@@ -4109,6 +4363,7 @@ func _process(delta: float) -> void:
 	for a in assemblies:
 		if a.surface_live and _clock - a.aged_at >= SURFACE_TICK:
 			_upload_scorch(a)
+			_cool_framing_embers(a, SURFACE_TICK)
 			break                                # one building per frame
 	if not _sagging.is_empty():
 		_update_sag(delta)
@@ -4919,21 +5174,25 @@ void fragment() {
 	}
 	vec3 state = surface_state(v_world);
 	float level = clamp(max(v_state.x, state.x * 0.6), 0.0, 1.0);                    // the board in front took the worst of it
-	float ember = state.y;
+	float ember = clamp(max(v_state.y, state.y), 0.0, 1.0);                          // V16-1B: per-stud + map ember glow
 	float wet = clamp(state.z, 0.0, 1.0);
 	float charred = 0.0;
 	vec3 emit = vec3(0.0);
 	if (level > 0.004) {
 		vec2 p = UV * vec2(5.0, 1.0);
 		float n = fbm(p * vec2(34.0, 22.0));
-		float heat = clamp(level * 1.6 + (n - 0.5) * 0.8 * smoothstep(0.0, 0.2, level), 0.0, 1.4);
-		charred = smoothstep(0.35, 0.8, heat) * (1.0 - 0.45 * orm.b);                // metal only soots over
-		float crack = 1.0 - smoothstep(0.0, 0.07, abs(fbm(p * vec2(60.0, 46.0) + 3.0) - 0.5));
-		col = mix(col, col * vec3(0.42, 0.30, 0.22), smoothstep(0.05, 0.4, heat));
-		col = mix(col, vec3(0.030, 0.028, 0.026) * (0.4 + n) * (1.0 - 0.7 * crack), charred);
-		float hot = ember * smoothstep(0.2, 0.75, level) * charred * (1.0 - orm.b);
-		float pulse = 0.65 + 0.35 * sin(TIME * 2.3 + 9.0 * n);
-		emit = mix(vec3(0.85, 0.06, 0.012), vec3(0.95, 0.14, 0.015), hot) * hot * pulse * (crack * 2.2 + 0.15);
+		float heat = clamp(level * 1.6 + (n - 0.5) * 0.75 * smoothstep(0.0, 0.2, level), 0.0, 1.45);
+		charred = smoothstep(0.36, 0.82, heat) * (1.0 - 0.45 * orm.b);               // metal only soots over
+		float crack = 1.0 - smoothstep(0.0, 0.08, abs(fbm(p * vec2(60.0, 46.0) + 3.0) - 0.5));
+		// Warm Douglas fir lumber -> dark scorched brown -> matte charcoal black with glowing ember edge & fissures
+		col = mix(col, col * vec3(0.36, 0.22, 0.13), smoothstep(0.04, 0.42, heat));
+		col = mix(col, vec3(0.038, 0.034, 0.032) * (0.45 + 0.85 * n) * (1.0 - 0.65 * crack), charred);
+		float ember_edge = smoothstep(0.24, 0.52, heat) * (1.0 - smoothstep(0.58, 0.96, heat));
+		float hot = ember * smoothstep(0.16, 0.70, level) * (1.0 - orm.b);
+		float pulse = 0.65 + 0.35 * sin(TIME * 2.6 + 9.0 * n);
+		vec3 edge_col = vec3(2.15, 0.55, 0.05) * ember_edge * 1.35;
+		vec3 fissure_col = mix(vec3(0.95, 0.12, 0.015), vec3(1.85, 0.42, 0.04), hot) * charred * (crack * 2.2 + 0.18);
+		emit = (edge_col + fissure_col) * hot * pulse;
 	}
 	float rough = mix(orm.g, 0.95, charred);
 	SPECULAR = 0.3;

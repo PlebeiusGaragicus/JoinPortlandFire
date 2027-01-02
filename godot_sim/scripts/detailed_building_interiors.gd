@@ -13,6 +13,7 @@ extends Node3D
 
 const PLAN_RES_PATH := "res://data/interior_floorplans.json"
 const PLAN_REPO_PATH := "../data/interior_floorplans.json"   # relative to the project folder
+const FURNITURE_KIT_PATH := "res://assets_v4/v16_photoreal_furniture_kit.glb"
 
 const CLAMP_FRACTION: float = 0.40
 const CULL_DISTANCE: float = 52.0
@@ -172,6 +173,9 @@ var _active: Dictionary = {}               # index -> true (buildings within CUL
 var _decor_active: Dictionary = {}         # index -> true (buildings within DECOR_CULL_DISTANCE = 38 m)
 var _shade_mat: StandardMaterial3D = null
 var _tv_mat: ShaderMaterial = null
+var _glb_kit: Dictionary = {}              # archetype String -> Mesh (sculpted V16 PBR kit)
+var _glb_mat_main: StandardMaterial3D = null
+var _glb_mat_decor: StandardMaterial3D = null
 var _lamp_lights: Array[OmniLight3D] = []
 var _stairwell_cuts: Array[Dictionary] = [] # {"frame": Transform3D, "well": Rect2, "floor_y": float}
 var _tick: float = 0.0
@@ -200,6 +204,7 @@ func setup(wd: WorldData, wx: WeatherLightingController, instances_dict: Diction
 	var host := get_parent()
 	if host != null:
 		_hang_curtains(host.get_node_or_null("Portland_FMA9_V5_World"))
+	_load_furniture_kit()
 	_build_multimeshes()
 	_build_lamp_lights()
 
@@ -214,11 +219,12 @@ func setup(wd: WorldData, wx: WeatherLightingController, instances_dict: Diction
 	_collect_stats()
 	stats["stairwells_cut"] = cut_res["stairwells_cut"]
 	stats["stairwell_triangles_cut"] = cut_res["triangles_cut"]
+	stats["glb_archetypes"] = _glb_kit.size()
 	var origin := Vector3(0.0, wd.st9_z0 if wd != null else 48.6, 0.0)
 	_refresh(_camera_position(origin))
 	_update_night(true)
-	print("  DetailedBuildingInteriors: %d buildings, %d rooms, %d stairs (%d mesh stairwells cut), %d furniture pieces, %d wall panels in %d MultiMeshes" % [
-		stats["buildings"], stats["rooms"], stats["stairs"], stats["stairwells_cut"], stats["furniture"], stats["wall_panels"], _mmis.size()
+	print("  DetailedBuildingInteriors: %d buildings, %d rooms, %d stairs (%d mesh stairwells cut), %d furniture pieces, %d wall panels in %d MultiMeshes (%d V16 GLB archetypes)" % [
+		stats["buildings"], stats["rooms"], stats["stairs"], stats["stairwells_cut"], stats["furniture"], stats["wall_panels"], _mmis.size(), _glb_kit.size()
 	])
 
 
@@ -1689,24 +1695,95 @@ func _collect_stats() -> void:
 
 # ------------------------------------------------------------------------------ meshes & materials
 
+func _load_furniture_kit() -> void:
+	## Loads sculpted V16 PBR furniture archetypes from v16_photoreal_furniture_kit.glb by exact
+	## node name, preserving MultiMesh instance_color tinting and distance fade. Falls back to
+	## procedural meshes for any archetype missing from the GLB (e.g. walls, curtains, wall art).
+	_glb_kit.clear()
+	_glb_mat_main = null
+	_glb_mat_decor = null
+	var root: Node = null
+	if ResourceLoader.exists(FURNITURE_KIT_PATH):
+		var sc := load(FURNITURE_KIT_PATH) as PackedScene
+		if sc != null:
+			root = sc.instantiate()
+	elif FileAccess.file_exists(FURNITURE_KIT_PATH):
+		var doc := GLTFDocument.new()
+		var state := GLTFState.new()
+		var abs_path := ProjectSettings.globalize_path(FURNITURE_KIT_PATH)
+		if doc.append_from_file(abs_path, state) == OK:
+			root = doc.generate_scene(state)
+	if root == null:
+		return
+	var base_mat: StandardMaterial3D = null
+	for n in root.find_children("*", "MeshInstance3D", true, false):
+		var mi := n as MeshInstance3D
+		if mi == null or mi.mesh == null:
+			continue
+		var nm := String(mi.name)
+		_glb_kit[nm] = mi.mesh
+		if base_mat == null and mi.mesh.get_surface_count() > 0:
+			var sm := mi.mesh.surface_get_material(0) as StandardMaterial3D
+			if sm != null:
+				base_mat = sm
+	# Always free() immediately (never queue_free()) so zero orphan nodes linger in the scene tree.
+	root.free()
+	if base_mat != null:
+		_glb_mat_main = _configure_glb_material(base_mat, false, false)
+		_glb_mat_decor = _configure_glb_material(base_mat, true, false)
+
+
+func _configure_glb_material(src: StandardMaterial3D, is_decor: bool, is_shade: bool) -> StandardMaterial3D:
+	var m := src.duplicate() as StandardMaterial3D
+	m.resource_name = "Int_V16_GLB_" + ("Shade" if is_shade else ("Decor" if is_decor else "Main"))
+	# MultiMesh instance_color multiplies the neutral-light GLB PBR albedo cleanly per home.
+	m.vertex_color_use_as_albedo = true
+	m.vertex_color_is_srgb = true
+	m.distance_fade_mode = BaseMaterial3D.DISTANCE_FADE_PIXEL_DITHER
+	m.distance_fade_min_distance = DECOR_CULL_DISTANCE if is_decor else CULL_DISTANCE
+	m.distance_fade_max_distance = DECOR_FADE_START if is_decor else FADE_START
+	if is_shade:
+		m.emission_enabled = true
+		m.emission = Color(1.0, 0.74, 0.44)
+		m.emission_energy_multiplier = 0.0
+	return m
+
+
 func _build_multimeshes() -> void:
 	var used: Dictionary = {}
 	for it in interiors:
 		for part in it.buffers:
 			used[part] = true
 	for part in used:
-		var mesh := _make_mesh(part)
+		var part_name := str(part)
+		var mesh: Mesh = null
+		var mat_override: Material = null
+		if _glb_kit.has(part_name):
+			mesh = _glb_kit[part_name] as Mesh
+			if part_name == "TVScreens":
+				mat_override = _decor_material("TVScreens")
+			elif part_name == "LampShades" and _glb_mat_decor != null:
+				var shade_m := _configure_glb_material(_glb_mat_decor, true, true)
+				_shade_mat = shade_m
+				mat_override = shade_m
+			elif _is_decor_part(part_name) and _glb_mat_decor != null:
+				mat_override = _glb_mat_decor
+			elif _glb_mat_main != null:
+				mat_override = _glb_mat_main
 		if mesh == null:
-			push_warning("DetailedBuildingInteriors: no mesh for " + str(part))
+			mesh = _make_mesh(part_name)
+		if mesh == null:
+			push_warning("DetailedBuildingInteriors: no mesh for " + part_name)
 			continue
 		var mm := MultiMesh.new()
 		mm.transform_format = MultiMesh.TRANSFORM_3D
 		mm.use_colors = true
 		mm.mesh = mesh
 		var mmi := MultiMeshInstance3D.new()
-		var part_name := str(part)
 		mmi.name = "MM_Int_" + part_name
 		mmi.multimesh = mm
+		if mat_override != null:
+			mmi.material_override = mat_override
 		mmi.layers = RENDER_LAYER
 		mmi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 		mmi.gi_mode = GeometryInstance3D.GI_MODE_DISABLED

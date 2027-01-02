@@ -32,6 +32,11 @@ extends CharacterBody3D
 ##   set_touch_move(vec, sprint) / apply_touch_look(delta_rad) / set_touch_primary(held) : analog touch controls. +x = right,
 ##                        +y = down (so y < 0 walks forward). MobileTouchControls finds this node through group "touch_player".
 ##   tool_dropped       : take `last_dropped_visual` in the handler to reuse the mesh; it is freed if nobody adopts it.
+##   apply_thermal_exposure(flux_kwm2, flame_contact, delta) : call every tick the firefighter stands in heat. Burns follow what
+##                        TurnoutDonningController says is worn. apply_water_cooling(delta) while water lands on them.
+##   apply_vehicle_impact(car_vel, car_mass_kg, hit_point) : once per collision. Below 2.5 m/s nothing happens.
+##   get_thermal_state() : health, skin temperature, gear soak, burn degree and knockdown for the HUD and playtests.
+##   revive_or_reset_health() : full recovery. [R] (gamepad A, or a tap in touch mode) calls it while the firefighter is down.
 
 signal interact_requested(world_pos: Vector3, aim_origin: Vector3, aim_dir: Vector3)
 signal tool_impact(hit_pos: Vector3, hit_dir: Vector3, tool_id: String)
@@ -40,6 +45,8 @@ signal tool_dropped(tool_id: String, world_pos: Vector3)
 signal object_picked_up(body: RigidBody3D)
 signal object_released(body: RigidBody3D, thrown: bool)
 signal sounding_stride_step(foot_pos: Vector3, fwd: Vector3)
+signal player_burned(flux: float, health: float, degree: int)
+signal player_incapacitated(cause: String)
 
 # Preloaded by path so the game still parses before Godot has rescanned global class names
 const CharacterRig := preload("res://scripts/firefighter_character_aaa.gd")
@@ -137,6 +144,34 @@ const COLLAPSE_MAX_DURATION_SEC := 0.85
 const COLLAPSE_STUMBLE_SEC := 0.55
 const PASS_SPEED_THRESHOLD_MPS := 0.14
 const PASS_LOOK_THRESHOLD_RAD := 0.035
+# Drawn ground. Streets, sidewalks and lawns are meshes without collision; the capsule stands on the coarser terrain collider.
+const WORLD_ROOT_NAME := ^"Portland_FMA9_V5_World"
+const GROUND_MESHES := {"Sidewalks_V7_Chunk": 0.40, "Roads_V7_Chunk": 0.40, "Terrain_Core": 0.40, "Terrain_FMA9": 0.40,
+	"Station9_Site": 0.15, "Station9_Neighbors": 0.05}      ## name prefix -> how far above the collider it may still be ground
+const GROUND_SINK_MAX := 0.40           ## ... and how far below
+const GROUND_NEAR := 6.0                ## Chunks this close to the firefighter are searched
+const LIFT_RATE := 15.0                 ## 1/s, body height follows the drawn ground. The boots follow it exactly
+# Burns. Skin is one thin layer that perfusion cools; turnouts are a heat store that starts to leak once it fills up.
+const SKIN_REST_C := 34.0
+const SKIN_PAIN_C := 44.0
+const SKIN_BURN_1_C := 48.0
+const SKIN_BURN_2_C := 55.0
+const SKIN_BURN_3_C := 72.0
+const SKIN_MAX_C := 95.0
+const SKIN_HEAT_CAP := 1.45             ## kJ/(m2 K)
+const SKIN_PERFUSION := 0.12            ## 1/s under load: 1.7 kW/m2 settles just under the pain threshold, as measured on people
+const SKIN_RECOVERY := 0.35             ## 1/s once out of the heat
+const CLOTH_LAG := 0.25                 ## s, station uniform warming through
+const FLAME_FLUX := 42.0                ## kW/m2, the least that touching flame delivers
+const TURNOUT_STORE := 130.0            ## kJ/m2 that full turnouts off air soak up
+const TURNOUT_SHED := 0.022             ## 1/s of the stored heat is lost again to the air
+const BURN_HP_MIN := 25.0               ## HP/s at the second-degree threshold ...
+const BURN_HP_MAX := 40.0               ## ... and at third degree
+const VEHICLE_IMPACT_MIN := 2.5         ## m/s
+const PLAYER_MASS_KG := 116.0           ## Firefighter in turnouts with SCBA
+const DOWN_FRICTION := 7.0              ## m/s2, turnout coat sliding over pavement
+const RISE_TIME := 0.75
+enum Fall { NONE, FALLING, DOWN, RISING }
 
 var world_data: WorldData
 var audio_mgr: SimAudioManager
@@ -301,6 +336,53 @@ var _pass_motion_grace: float = 0.0
 var _exertion_prev_pos: Vector3 = Vector3.ZERO
 var _exertion_pos_valid: bool = false
 var _frame_speed_mps: float = 0.0
+# --- Injury: thermal burns & blunt trauma (read-only for other systems) ---
+var health_pct: float = 100.0
+var skin_temp_c: float = SKIN_REST_C    ## Hottest patch of skin
+var turnout_soak_pct: float = 0.0       ## Heat stored in the gear. It starts to come through at about half
+var thermal_flux_kwm2: float = 0.0      ## On the outside of whatever is worn
+var is_incapacitated: bool = false
+var burn_degree: int = 0                ## 0 none, 1 first, 2 second, 3 third. Burns stay until revive_or_reset_health()
+var turnout_ctrl: Node = null           ## Set by TurnoutDonningController.setup(). Without one, full turnouts are assumed
+var incapacitation_cause: String = ""
+var last_impact_speed_mps: float = 0.0
+var _skin_flux: float = 0.0             # What reaches the skin, kW/m2
+var _soak_kj: float = 0.0
+var _heat_age: float = INF              # Since the last exposure call
+var _burn_emit_t: float = 0.0
+var _sizzle_t: float = 0.0
+var _groan_t: float = 0.0
+var _flinch_t: float = 0.0
+var _revive_grace: float = 0.0          # Dragged clear: no new injuries for a moment after [R]
+var _knockdown_timer: float = 0.0
+var _impact_cd: float = 0.0
+var _fall_state: int = Fall.NONE
+var _fall_t: float = 0.0
+var _fall_dur: float = 1.0
+var _fall_turns: float = 0.0            # Whole somersaults before coming to rest
+var _fall_dir: Vector3 = Vector3.FORWARD   # Where the head ends up
+var _fall_roll: float = 0.0             # About the long axis, so that they come to rest on chest or back and not on edge
+var _fall_normal: Vector3 = Vector3.UP
+var _fall_landed: bool = false
+var _view_roll: float = 0.0
+var _pain: float = 0.0                  # Vignette strength, eased
+var _impact_flash: float = 0.0
+var _pain_clock: float = 0.0
+var _hurt_rect: ColorRect
+var _hurt_mat: ShaderMaterial
+var _down_banner: Label
+var _hurt_players: Array[AudioStreamPlayer] = []
+var _hurt_idx: int = 0
+var _hurt_wavs: Dictionary = {}
+# --- Drawn ground under the boots ---
+var _ground_all: Array[Dictionary] = []     # {mesh, xf, inv, box, up, terrain, tris}
+var _ground_near: Array[Dictionary] = []
+var _ground_near_at: Vector3 = Vector3.INF
+var _ground_retry: float = 0.0
+var _ground_kind: Dictionary = {}           # collider instance id -> 0 exact, 1 terrain, 2 Station 9 pad
+var _lift: float = 0.0                      # Drawn ground minus the height of the body, eased
+var _lift_prev: float = 0.0
+var _lift_snap: bool = true
 
 
 func _ready() -> void:
@@ -324,6 +406,7 @@ func _ready() -> void:
 	# ARTICULATED PF&R HERO FIREFIGHTER
 	character = CharacterRig.new()
 	character.foot_ground_exclude = [get_rid()]
+	character.ground_refiner = _drawn_ground
 	character.tool_hit_apex.connect(_on_tool_hit_apex)
 	character.footstep.connect(_on_footstep)
 	body_mesh = character
@@ -366,6 +449,7 @@ func _ready() -> void:
 	cam_3p.far = 6500.0
 	spring_3p.add_child(cam_3p)
 
+	_build_hurt_feedback()
 	_body_yaw = look_yaw
 	_reset_interpolation()
 	update_camera_and_mesh()
@@ -390,6 +474,10 @@ func set_active(active: bool) -> void:
 		update_camera_and_mesh()
 	else:
 		_cancel_collapse_drop()
+		if not is_incapacitated:
+			_end_fall()
+		_hurt_rect.visible = false
+		_down_banner.visible = false
 		cam_1p.current = false
 		cam_3p.current = false
 		context_prompt = ""
@@ -627,7 +715,10 @@ func swap_camera_shoulder() -> float:
 
 
 func set_god_mode(enabled: bool) -> void:
+	if enabled and is_incapacitated:
+		return
 	if enabled:
+		_end_fall()
 		_cancel_collapse_drop()
 	is_god_mode = enabled
 	collider.disabled = (not is_active) or is_god_mode
@@ -831,6 +922,8 @@ func near_brass_fire_pole() -> bool:
 
 
 func start_pole_slide() -> void:
+	if is_down():
+		return
 	_pole_sliding = true
 	velocity = Vector3.ZERO
 	global_position.x = 1.5
@@ -1250,7 +1343,7 @@ var forced_hose_spray: bool = false
 var forced_tool_use: bool = false        ## Scripted hold of the primary action for the Holmatro spreader
 
 func _read_actions(delta: float) -> void:
-	if input_blocked:
+	if input_blocked or is_down():
 		_sync_input_edges()
 		return
 	var captured := (not require_mouse_capture) or Input.mouse_mode == Input.MOUSE_MODE_CAPTURED
@@ -1307,6 +1400,8 @@ func _read_actions(delta: float) -> void:
 
 ## The E key. World systems get first refusal through interact_requested, then loose props.
 func request_interact() -> void:
+	if is_down():
+		return
 	if near_brass_fire_pole():
 		start_pole_slide()
 		return
@@ -1398,11 +1493,13 @@ func _process(delta: float) -> void:
 	var frac := Engine.get_physics_interpolation_fraction()
 	var offset := _pos_prev.lerp(_pos_cur, frac) - global_position + _drive_lag
 	var step_off := _step_nudge_prev.lerp(_step_nudge, frac)
-	step_off.y = lerpf(_step_smooth_prev, _step_smooth_y, frac)
+	step_off.y = lerpf(_step_smooth_prev, _step_smooth_y, frac) + lerpf(_lift_prev, _lift, frac)
 	var local_off := (offset + step_off).rotated(Vector3.UP, -look_yaw)
 
 	_sync_tool_visual()
-	_update_facing(delta)
+	_step_fall(delta)
+	if _fall_state == Fall.NONE:
+		_update_facing(delta)
 	body_mesh.position = local_off
 	body_mesh.rotation = Vector3(0.0, wrapf(_body_yaw - look_yaw, -PI, PI), 0.0)
 	var moving := get_shown_velocity()
@@ -1414,9 +1511,12 @@ func _process(delta: float) -> void:
 	character.head_yaw = wrapf(look_yaw - _body_yaw, -PI, PI)
 	character.is_spraying = is_spraying_hose
 	character.sliding = is_sliding
-	character.update_animation(delta, moving.rotated(Vector3.UP, -_body_yaw), (_has_footing() or _driven_on_ground()) and not _pole_sliding, is_crouching,
+	character.update_animation(delta, moving.rotated(Vector3.UP, -_body_yaw), (_has_footing() or _driven_on_ground()) and not _pole_sliding, is_crouching and _fall_state == Fall.NONE,
 		is_god_mode, _superman_frac, look_pitch, CARRY_PROP if carried_object else _anim_tool_id(equipped_tool_id), is_aiming)
+	if _fall_state != Fall.NONE:
+		_pose_fallen_body(local_off)
 	_update_carried(delta)
+	_update_hurt_feedback(delta)
 	_update_camera(delta, offset, step_off, hspd)
 	_update_shake(delta)
 	_update_body_visibility()
@@ -1483,6 +1583,7 @@ func _reset_interpolation() -> void:
 	_drive_v = Vector3.ZERO
 	_drive_lag = Vector3.ZERO
 	_drive_t = INF
+	_lift_snap = true
 
 
 func _clear_ground_state() -> void:
@@ -1557,7 +1658,10 @@ func _update_camera(delta: float, offset: Vector3, step_off: Vector3, hspd: floa
 		cam_3p.current = true
 
 	# Eye height, head bob (1P) and step smoothing
-	_eye_y = lerpf(_eye_y, EYE_CROUCH if is_crouching else EYE_STAND, 1.0 - exp(-11.0 * delta))
+	var eye_goal := EYE_CROUCH if is_crouching else EYE_STAND
+	if _fall_state == Fall.FALLING or _fall_state == Fall.DOWN:   # Face on the pavement; third person keeps the body in view
+		eye_goal = 0.30 if is_first_person else 0.72
+	_eye_y = lerpf(_eye_y, eye_goal, 1.0 - exp(-(11.0 if _fall_state == Fall.NONE else 6.0) * delta))
 	_eye_y = minf(_eye_y, maxf(EYE_CROUCH, _capsule.height - 0.12))  # Rising: the lens never leads the capsule
 	var bob := 0.0
 	if is_first_person and _has_footing() and not is_sliding and hspd > 0.5 and not is_god_mode:
@@ -1601,8 +1705,8 @@ func _update_shake(delta: float) -> void:
 		var rattle := _cam_shake_t * _cam_shake_t * 0.0055
 		shake = _kick + Vector3(sin(c * 71.0), sin(c * 59.0 + 1.3), sin(c * 47.0 + 2.1) * 0.7) * rattle
 		shake += Vector3(sin(c * 63.0) * 0.0011 + sin(c * 7.3) * 0.0010, sin(c * 51.0 + 0.7) * 0.0009 + sin(c * 5.1) * 0.0008, sin(c * 43.0) * 0.0006) * _hose_shake_w
-	cam_3p.rotation = shake
-	cam_1p.rotation = shake
+	cam_3p.rotation = shake + Vector3(0.0, 0.0, _view_roll * 0.12)
+	cam_1p.rotation = shake + Vector3(0.0, 0.0, _view_roll)
 
 
 ## Boom length, left-of-center over-the-shoulder offset and lens for the current state. `snap` skips all easing.
@@ -1867,6 +1971,9 @@ func _update_prompt() -> void:
 	if is_god_mode:
 		context_prompt = ""
 		return
+	if is_down():
+		context_prompt = ""                                       # The banner says what to do
+		return
 	if near_brass_fire_pole():
 		context_prompt = "[E] SLIDE DOWN BRASS FIRE POLE"
 		return
@@ -1926,9 +2033,11 @@ func _physics_process(delta: float) -> void:
 	if absf(_step_smooth_y) < 0.0005:
 		_step_smooth_y = 0.0
 	_victim_w = move_toward(_victim_w, 1.0 if is_carrying_victim else 0.0, delta / 0.35)
+	_step_injury(delta)
 	_move(delta)
 	_update_roof_sounding_stride()
 	_pos_cur = global_position
+	_step_ground_lift(delta)
 	if is_spraying_hose and not input_blocked:
 		var tip := character.get_tool_tip()
 		var point: Vector3 = get_aim_ray()["point"]
@@ -2127,6 +2236,10 @@ func _move(delta: float) -> void:
 		_coyote_t = maxf(0.0, _coyote_t - delta)
 		_air_t += delta
 
+	if is_down():
+		_move_down(delta)
+		return
+
 	if _pole_sliding and world_data:
 		global_position.y = move_toward(global_position.y, world_data.st9_z0 + 0.25, 7.5 * delta)
 		if global_position.y <= world_data.st9_z0 + 0.30:
@@ -2294,3 +2407,633 @@ func _step_collapse_landing(delta: float) -> void:
 	if is_on_floor() or global_position.y <= _collapse_target_y + 0.08 or _collapse_land_grace <= 0.0:
 		_collapse_awaiting_landing = false
 		_apply_collapse_landing_impact()
+
+
+# =============================================================================
+# DRAWN GROUND: what the boots are seen standing on
+# =============================================================================
+
+## ground_refiner of the character. Takes a ray hit on solid ground and returns [height, normal] of the street, sidewalk or
+## lawn that is drawn there, or [] where the collider itself is what you see (floors, stairs, roofs, vehicles).
+func _drawn_ground(hit: Dictionary) -> Array:
+	var body := hit.get("collider") as Node
+	if body == null:
+		return []
+	var id := body.get_instance_id()
+	if not _ground_kind.has(id):
+		var nm := String(body.name)
+		_ground_kind[id] = 1 if nm.begins_with("Jolt_DEM") else (2 if nm.begins_with("Station9_SolidFloors") else 0)
+	var kind: int = _ground_kind[id]
+	if kind == 0:
+		return []
+	var at: Vector3 = hit["position"]
+	if kind == 2 and world_data and at.y > world_data.st9_z0 + 0.12:    # Apparatus bay, living wing and stairs: exact as built
+		return []
+	_refresh_near_ground()
+	var best := -INF
+	var n := Vector3.UP
+	for g: Dictionary in _ground_near:
+		var box: AABB = g["box"]
+		if at.x < box.position.x or at.x > box.end.x or at.z < box.position.z or at.z > box.end.z:
+			continue
+		var inv: Transform3D = g["inv"]
+		var got: Dictionary = (g["tris"] as TriangleMesh).intersect_ray(inv * (at + Vector3.UP * float(g["up"])), inv.basis * Vector3.DOWN)
+		if got.is_empty():
+			continue
+		var xf: Transform3D = g["xf"]
+		var y := (xf * (got["position"] as Vector3)).y
+		if y > best and y >= at.y - GROUND_SINK_MAX:
+			best = y
+			n = (xf.basis * (got["normal"] as Vector3)).normalized()
+	if best == -INF:
+		return []
+	n = n if n.y >= 0.0 else -n
+	return [best, n if n.y > 0.6 else hit["normal"]]
+
+
+func _refresh_near_ground() -> void:
+	var here := global_position
+	if _ground_all.is_empty():
+		var now := Time.get_ticks_msec() * 0.001
+		if now < _ground_retry:
+			return
+		_ground_retry = now + 1.0
+		_collect_ground_meshes()
+		if _ground_all.is_empty():
+			return
+	elif Vector2(here.x - _ground_near_at.x, here.z - _ground_near_at.z).length() < GROUND_NEAR * 0.5:
+		return
+	_ground_near_at = here
+	_ground_near.clear()
+	for g in _ground_all:
+		var box := (g["box"] as AABB).grow(GROUND_NEAR)
+		if here.x < box.position.x or here.x > box.end.x or here.z < box.position.z or here.z > box.end.z or not is_instance_valid(g["mesh"]):
+			continue
+		if g["tris"] == null:
+			g["tris"] = (g["mesh"] as Mesh).generate_triangle_mesh()
+		if g["tris"] != null:
+			_ground_near.append(g)
+
+
+func _collect_ground_meshes() -> void:
+	var host := get_parent()
+	var world := host.get_node_or_null(WORLD_ROOT_NAME) if host else null
+	if world == null:
+		return
+	for n in world.find_children("*", "MeshInstance3D", true, false):
+		var mi := n as MeshInstance3D
+		for prefix: String in GROUND_MESHES:
+			if mi.mesh and String(mi.name).begins_with(prefix):
+				var xf := mi.global_transform
+				_ground_all.append({"mesh": mi.mesh, "xf": xf, "inv": xf.affine_inverse(), "box": xf * mi.mesh.get_aabb(), "up": GROUND_MESHES[prefix], "tris": null})
+
+
+## Raises (or lowers) the visible firefighter and the camera from the collider onto the drawn ground.
+func _step_ground_lift(delta: float) -> void:
+	_lift_prev = _lift
+	var goal := _lift
+	if is_god_mode or _pole_sliding:
+		goal = 0.0
+	else:
+		var hit := _ray(global_position + Vector3.UP * 0.5, global_position + Vector3.DOWN * 0.9, collision_mask)
+		if hit.is_empty():
+			goal = 0.0 if _air_t > 0.5 else _lift                 # In a jump, keep it: the landing is on the same ground
+		else:
+			# Standing on a tailboard, a dock plate or a crate: the boots must feel for that surface too
+			character.foot_ground_mask = 1 | 2 | (int((hit["collider"] as CollisionObject3D).collision_layer) & (4 | 16) if hit["collider"] is CollisionObject3D else 0)
+			var drawn := _drawn_ground(hit)
+			goal = 0.0 if drawn.is_empty() else float(drawn[0]) - (hit["position"] as Vector3).y
+	if _lift_snap:
+		_lift_snap = false
+		_lift = goal
+		_lift_prev = goal
+	else:
+		_lift = lerpf(_lift, goal, 1.0 - exp(-LIFT_RATE * delta))
+		if absf(_lift - goal) < 0.0005:
+			_lift = goal
+
+
+# =============================================================================
+# INJURY: BURNS
+# =============================================================================
+
+## Heat on the firefighter this tick. `flux_kwm2` is what arrives at the outside of the clothing; `flame_contact` means the flames
+## reach the body, which never delivers less than FLAME_FLUX.
+func apply_thermal_exposure(flux_kwm2: float, flame_contact: bool, delta: float) -> void:
+	if delta <= 0.0 or not is_finite(flux_kwm2) or is_god_mode or not is_active or is_incapacitated or _revive_grace > 0.0:
+		return
+	var q := maxf(flux_kwm2, FLAME_FLUX if flame_contact else 0.0)
+	if q <= 0.0:
+		return
+	thermal_flux_kwm2 = q
+	_heat_age = 0.0
+	# Char and smoke off the outer shell (or the skin itself) shield what is below from the worst of a flashover
+	var felt := q if q <= 20.0 else 20.0 + 30.0 * (1.0 - exp(-(q - 20.0) / 20.0))
+	var cover := _gear_coverage()
+	var left := minf(delta, 1.0)
+	while left > 0.0 and not is_incapacitated:
+		var h := minf(left, 1.0 / 60.0)
+		left -= h
+		_integrate_burn(felt, cover, h)
+	_emit_burn(delta)
+
+
+func _gear_coverage() -> float:
+	if is_instance_valid(turnout_ctrl) and turnout_ctrl.has_method("get_thermal_protection"):
+		return float((turnout_ctrl.call("get_thermal_protection") as Dictionary)["coverage"])
+	return 0.90
+
+
+func _integrate_burn(felt: float, cover: float, h: float) -> void:
+	var store := TURNOUT_STORE * cover / 0.90
+	if store > 1.0:
+		_soak_kj = minf(store, _soak_kj + (felt - _soak_kj * TURNOUT_SHED) * h)
+		turnout_soak_pct = 100.0 * _soak_kj / store
+	else:
+		_soak_kj = 0.0
+		turnout_soak_pct = 0.0
+	# Off air the collar, hood and ear flaps still shade the face. Every garment beyond that which is missing is bare skin.
+	var bare := clampf((0.88 - cover) / 0.40, 0.0, 1.0)
+	var through := smoothstep(0.50, 1.0, turnout_soak_pct * 0.01) * 0.85
+	var target := felt * maxf(bare, through)
+	_skin_flux += (target - _skin_flux) * (1.0 - exp(-h / CLOTH_LAG))
+	skin_temp_c = minf(SKIN_MAX_C, skin_temp_c + (_skin_flux / SKIN_HEAT_CAP - (skin_temp_c - SKIN_REST_C) * SKIN_PERFUSION) * h)
+	_hurt_by_skin(h)
+
+
+## Damage needs hot skin and heat still going in: stepping out of the fire stops most of it at once.
+func _hurt_by_skin(h: float) -> void:
+	var t := skin_temp_c
+	var degree := 3 if t >= SKIN_BURN_3_C else (2 if t >= SKIN_BURN_2_C else (1 if t >= SKIN_BURN_1_C else 0))
+	burn_degree = maxi(burn_degree, degree)
+	if t < SKIN_PAIN_C:
+		return
+	var rate := 6.0 * inverse_lerp(SKIN_PAIN_C, SKIN_BURN_2_C, t)
+	if t >= SKIN_BURN_2_C:
+		rate = lerpf(BURN_HP_MIN, BURN_HP_MAX, clampf(inverse_lerp(SKIN_BURN_2_C, SKIN_BURN_3_C, t), 0.0, 1.0))
+	rate *= clampf(_skin_flux / 12.0, 0.04, 1.0)
+	health_pct = maxf(0.0, health_pct - rate * h)
+	if health_pct <= 0.0:
+		_incapacitate("thermal_burns")
+
+
+func _emit_burn(delta: float) -> void:
+	if skin_temp_c < SKIN_PAIN_C:
+		return
+	_burn_emit_t -= delta
+	_sizzle_t -= delta
+	_groan_t -= delta
+	_flinch_t -= delta
+	if _burn_emit_t <= 0.0:
+		_burn_emit_t = 0.20
+		player_burned.emit(thermal_flux_kwm2, health_pct, burn_degree)
+	if is_incapacitated:
+		return
+	var sev := clampf(inverse_lerp(SKIN_PAIN_C, SKIN_BURN_3_C, skin_temp_c), 0.0, 1.0)
+	if _sizzle_t <= 0.0:
+		_sizzle_t = 0.42
+		_play_hurt("sizzle", lerpf(-20.0, -8.0, sev), randf_range(0.92, 1.1))
+	if _groan_t <= 0.0:
+		_groan_t = randf_range(1.1, 1.7)
+		_play_hurt("groan", lerpf(-14.0, -6.0, sev), randf_range(0.94, 1.08))
+	if _flinch_t <= 0.0:                                          # Pulls away from the pain
+		_flinch_t = randf_range(0.28, 0.5)
+		_kick_v += Vector3(randf_range(-0.30, 0.10), randf_range(-0.32, 0.32), randf_range(-0.26, 0.26)) * (0.4 + 0.9 * sev)
+		_cam_shake_t = minf(1.0, _cam_shake_t + 0.18 + 0.25 * sev)
+
+
+## Water on the firefighter: the skin cools at once, the soaked gear within a few seconds. Burns already suffered remain.
+func apply_water_cooling(delta: float) -> void:
+	if delta <= 0.0:
+		return
+	skin_temp_c = 30.0 + (skin_temp_c - 30.0) * exp(-2.5 * delta) if skin_temp_c > 30.0 else skin_temp_c
+	_skin_flux *= exp(-6.0 * delta)
+	_shed_soak(exp(-0.45 * delta))
+
+
+func _shed_soak(keep: float) -> void:
+	_soak_kj *= keep
+	turnout_soak_pct *= keep
+	if turnout_soak_pct < 0.05:
+		_soak_kj = 0.0
+		turnout_soak_pct = 0.0
+
+
+## Back to full health: after a training reset, a rescue, or the [R] key.
+func revive_or_reset_health() -> void:
+	var was_down := is_incapacitated
+	health_pct = 100.0
+	skin_temp_c = SKIN_REST_C
+	turnout_soak_pct = 0.0
+	thermal_flux_kwm2 = 0.0
+	burn_degree = 0
+	is_incapacitated = false
+	incapacitation_cause = ""
+	last_impact_speed_mps = 0.0
+	_skin_flux = 0.0
+	_soak_kj = 0.0
+	_heat_age = INF
+	_burn_emit_t = 0.0
+	_sizzle_t = 0.0
+	_groan_t = 0.0
+	_impact_cd = 0.0
+	_impact_flash = 0.0
+	_knockdown_timer = 0.0
+	if _fall_state == Fall.FALLING or _fall_state == Fall.DOWN:
+		_begin_rise()
+	if was_down and is_instance_valid(turnout_ctrl) and turnout_ctrl.has_method("on_player_revived"):
+		turnout_ctrl.call("on_player_revived")
+
+
+func get_thermal_state() -> Dictionary:
+	var gear: Dictionary = turnout_ctrl.call("get_thermal_protection") if is_instance_valid(turnout_ctrl) and turnout_ctrl.has_method("get_thermal_protection") else {}
+	return {
+		"health_pct": health_pct,
+		"skin_temp_c": skin_temp_c,
+		"turnout_soak_pct": turnout_soak_pct,
+		"thermal_flux_kwm2": thermal_flux_kwm2,
+		"skin_flux_kwm2": _skin_flux,
+		"burn_degree": burn_degree,
+		"is_incapacitated": is_incapacitated,
+		"incapacitation_cause": incapacitation_cause,
+		"is_burning": _heat_age < 0.15 and skin_temp_c >= SKIN_PAIN_C,
+		"gear_coverage": _gear_coverage(),
+		"gear_label": gear.get("label", "FULL TURNOUTS"),
+		"is_knocked_down": is_down(),
+		"knockdown_remaining_s": _knockdown_timer,
+		"last_impact_speed_mps": last_impact_speed_mps,
+	}
+
+
+func _step_injury(delta: float) -> void:
+	_heat_age += delta
+	_impact_cd = maxf(0.0, _impact_cd - delta)
+	_revive_grace = maxf(0.0, _revive_grace - delta)
+	if _heat_age < 0.12:
+		return
+	# Out of the heat. Gear that is soaked through keeps cooking whoever is inside it for a while.
+	thermal_flux_kwm2 = 0.0
+	var stored := 5.0 * smoothstep(0.55, 1.0, turnout_soak_pct * 0.01)
+	_skin_flux += (stored - _skin_flux) * (1.0 - exp(-delta / CLOTH_LAG))
+	skin_temp_c += (_skin_flux / SKIN_HEAT_CAP - (skin_temp_c - SKIN_REST_C) * SKIN_RECOVERY) * delta
+	_shed_soak(exp(-TURNOUT_SHED * delta))
+	if not is_incapacitated and not is_god_mode and _revive_grace <= 0.0:
+		_hurt_by_skin(delta)
+
+
+# =============================================================================
+# INJURY: VEHICLE IMPACT, KNOCKDOWN & COLLAPSE
+# =============================================================================
+
+## On the ground, in the air on the way there, or getting back up.
+func is_down() -> bool:
+	return _fall_state != Fall.NONE
+
+
+## Struck by a vehicle moving at `car_vel`. Anything from a light car up throws the firefighter at the full speed; a bicycle does not.
+func apply_vehicle_impact(car_vel: Vector3, car_mass_kg: float, hit_point: Vector3) -> void:
+	var speed := car_vel.length()
+	if speed < VEHICLE_IMPACT_MIN or not car_vel.is_finite() or is_god_mode or not is_active or _revive_grace > 0.0:
+		return
+	if _impact_cd > 0.0 and speed < last_impact_speed_mps + 1.0:  # The same bumper, a tick later
+		return
+	_impact_cd = 0.6
+	last_impact_speed_mps = speed
+	var m := car_mass_kg if car_mass_kg > 0.0 else 1500.0
+	var given := speed * minf(1.0, (m / (m + PLAYER_MASS_KG)) / (800.0 / (800.0 + PLAYER_MASS_KG)))
+	var flat := Vector3(car_vel.x, 0.0, car_vel.z)
+	if flat.length() < 0.1:
+		flat = global_position - hit_point
+		flat.y = 0.0
+	var dir := flat.normalized() if flat.length() > 0.01 else -_body_forward()
+	if is_instance_valid(carried_object):
+		drop_carried_object()
+	velocity = dir * clampf(given * 0.85, 3.0, 14.0) + Vector3.UP * clampf(given * 0.35, 1.8, 5.5)
+	_pole_sliding = false
+	_collapse_awaiting_landing = false
+	_knockdown_timer = clampf(1.5 + (given - VEHICLE_IMPACT_MIN) * 0.14, 1.5, 3.2)
+	_start_fall(dir, 2.0 * velocity.y / gravity_acc + 0.22, 1.0 if given > 9.0 else 0.0)
+	# Hit off-centre, the body also spins about its long axis
+	_fall_roll += signf(dir.cross(hit_point - global_position).y) * (TAU if given > 6.0 and Vector2(hit_point.x - global_position.x, hit_point.z - global_position.z).slide(Vector2(dir.x, dir.z)).length() > 0.18 else 0.0)
+	var local := dir.rotated(Vector3.UP, -look_yaw)
+	_kick_v += Vector3(-1.2 * local.z, -0.9 * local.x, -1.1 * local.x + randf_range(-0.3, 0.3)) * clampf(given / 9.0, 0.5, 1.5)
+	_cam_shake_t = 1.0
+	_impact_flash = clampf(0.45 + given * 0.05, 0.5, 1.0)
+	_play_hurt("thud", clampf(-9.0 + given * 0.6, -8.0, 0.0), clampf(1.12 - given * 0.015, 0.85, 1.1))
+	register_tool_exertion(0.6)
+	if is_incapacitated:
+		return
+	health_pct = maxf(0.0, health_pct - clampf((given - 2.0) * 6.5, 8.0, 85.0))
+	if health_pct <= 0.0:
+		_incapacitate("vehicle_impact")
+	else:
+		_play_hurt("groan", -7.0, randf_range(0.9, 1.0))
+
+
+func _incapacitate(cause: String) -> void:
+	if is_incapacitated:
+		return
+	is_incapacitated = true
+	health_pct = 0.0
+	incapacitation_cause = cause
+	if is_instance_valid(carried_object):
+		drop_carried_object()
+	if _fall_state == Fall.NONE or _fall_state == Fall.RISING:    # Legs give way: down onto the face
+		_start_fall(_body_forward(), 0.95, 0.0)
+	_play_hurt("alarm", -7.0, 1.0)
+	if is_instance_valid(turnout_ctrl) and turnout_ctrl.has_method("on_player_incapacitated"):
+		turnout_ctrl.call("on_player_incapacitated")
+	player_incapacitated.emit(cause)
+
+
+func _start_fall(dir: Vector3, dur: float, turns: float) -> void:
+	_fall_state = Fall.FALLING
+	_fall_t = 0.0
+	_fall_dur = maxf(dur, 0.3)
+	_fall_turns = turns
+	_fall_dir = dir
+	_fall_normal = Vector3.UP
+	_fall_landed = false
+	# Falling the way they face ends on the chest, falling back ends on the pack. From the side, roll onto the nearer of the two.
+	var side := dir.signed_angle_to(_body_forward(), Vector3.UP)
+	character.limp_supine = absf(side) > PI * 0.5
+	_fall_roll = -side if absf(side) <= PI * 0.5 else wrapf(PI - side, -PI, PI)
+	character.cancel_tool_action()
+	_clear_ground_state()
+	_sprinting = false
+	_sprint_latch = false
+	is_aiming = false
+	is_spraying_hose = false
+	_crouch_toggle = false
+	is_crouching = true                                           # The low capsule is the closest to a body on the ground
+
+
+func _begin_rise() -> void:
+	_fall_state = Fall.RISING
+	_fall_t = 0.0
+
+
+func _end_fall() -> void:
+	if _fall_state == Fall.NONE:
+		return
+	_fall_state = Fall.NONE
+	_knockdown_timer = 0.0
+	character.limp = 0.0
+	character.limp_flail = 0.0
+	_set_crouched(false)
+
+
+## Out of control: gravity, friction and walls only.
+func _move_down(delta: float) -> void:
+	_wants_move = false
+	_sprinting = false
+	_resting = false
+	_jump_buf_t = 0.0
+	_jump_was_pressed = Input.is_key_pressed(KEY_SPACE) or Input.is_joy_button_pressed(0, JOY_BUTTON_A)
+	var drop := velocity.y
+	if is_on_floor() and velocity.y <= 0.0:
+		var flat := Vector2(velocity.x, velocity.z).move_toward(Vector2.ZERO, DOWN_FRICTION * delta)
+		velocity = Vector3(flat.x, -0.25, flat.y)
+	else:
+		velocity.y -= gravity_acc * delta
+	move_and_slide()
+	if is_on_floor():
+		_fall_normal = _fall_normal.lerp(get_floor_normal(), 1.0 - exp(-10.0 * delta)).normalized()
+		if not _fall_landed and drop < -1.0:
+			_fall_landed = true
+			_play_hurt("thud", clampf(-16.0 - drop, -14.0, -4.0), 0.9)
+			_cam_shake_t = minf(1.0, _cam_shake_t + 0.5)
+			_kick_v += Vector3(-0.8, randf_range(-0.3, 0.3), randf_range(-0.5, 0.5))
+	_rescue_from_void()
+	_step_collapse_landing(delta)
+	_knockdown_timer = maxf(0.0, _knockdown_timer - delta)
+	if not is_incapacitated and _knockdown_timer <= RISE_TIME and _fall_state == Fall.DOWN and is_on_floor():
+		_begin_rise()
+
+
+func _step_fall(delta: float) -> void:
+	var roll_goal := 0.0
+	if _fall_state != Fall.NONE:
+		_fall_t += delta
+		match _fall_state:
+			Fall.FALLING:
+				if _fall_t >= _fall_dur:
+					_fall_state = Fall.DOWN
+			Fall.RISING:
+				if _fall_t >= RISE_TIME:
+					_end_fall()
+		var limp_goal := 1.0 if _fall_state == Fall.FALLING or _fall_state == Fall.DOWN else 0.0
+		character.limp = move_toward(character.limp, limp_goal, delta * (7.0 if limp_goal > 0.0 else 1.0 / RISE_TIME))
+		character.limp_flail = move_toward(character.limp_flail, 1.0 if _fall_state == Fall.FALLING and _knockdown_timer > 0.0 else 0.0, delta * 5.0)
+		if limp_goal > 0.0:
+			roll_goal = 1.15 if _fall_dir.dot(Basis(Vector3.UP, look_yaw).x) < 0.0 else -1.15
+	_view_roll = lerpf(_view_roll, roll_goal, 1.0 - exp(-5.0 * delta))
+	if absf(_view_roll) < 0.001:
+		_view_roll = 0.0
+
+
+## Tips the animated body over about its middle, then sets it down so that its lowest part touches the ground.
+func _pose_fallen_body(local_off: Vector3) -> void:
+	var u := clampf(_fall_t / _fall_dur, 0.0, 1.0)
+	var tip := 1.0
+	match _fall_state:
+		Fall.FALLING:
+			tip = u * u * (3.0 - 2.0 * u) if _fall_turns == 0.0 else 1.0 - pow(1.0 - u, 1.35)
+		Fall.RISING:
+			tip = 1.0 - smoothstep(0.0, 1.0, _fall_t / RISE_TIME)
+	var angle := tip * (PI * 0.5 + (TAU * _fall_turns if _fall_state == Fall.FALLING else 0.0))
+	var roll := tip * (_fall_roll if _fall_state == Fall.FALLING else wrapf(_fall_roll, -PI, PI))
+	var lie := Basis(Quaternion(Vector3.UP, Vector3.UP.slerp(_fall_normal, tip).normalized()))
+	var world_b := lie * Basis(Vector3.UP.cross(_fall_dir).normalized(), angle) * Basis(Vector3.UP, _body_yaw + roll)
+	var b := Basis(Vector3.UP, -look_yaw) * world_b
+	var n := Basis(Vector3.UP, -look_yaw) * lie.y
+	var at := local_off - b * Vector3(0.0, 0.92, 0.0)               # Middle of the body over the capsule
+	var low := INF
+	for p in character.get_body_hull():
+		low = minf(low, (at + b * p - local_off).dot(n))
+	body_mesh.transform = Transform3D(b, at - n * (low - 0.004))
+
+
+## [R], gamepad A or a tap gets an incapacitated firefighter back on their feet. Taken before the scene sees the key, which would
+## otherwise wipe the whole incident.
+func _input(event: InputEvent) -> void:
+	if not is_active or health_pct >= 100.0 and not is_incapacitated:
+		return
+	var key: bool = event is InputEventKey and event.pressed and not event.echo and (event as InputEventKey).keycode == KEY_R
+	if key:
+		var typing := get_viewport().gui_get_focus_owner()
+		if typing is LineEdit or typing is TextEdit:
+			return
+	if not is_incapacitated:
+		if key and not input_blocked:
+			revive_or_reset_health()                              # The scene's own [R] goes back to quarters: start fresh there
+		return
+	var ready_up := _fall_state == Fall.DOWN
+	if key or ready_up and (event is InputEventJoypadButton and event.pressed and (event as InputEventJoypadButton).button_index == JOY_BUTTON_A
+			or touch_mode and event is InputEventScreenTouch and event.pressed):
+		revive_or_reset_health()
+		_revive_grace = 3.0
+		get_viewport().set_input_as_handled()
+
+
+# =============================================================================
+# INJURY: WHAT IT LOOKS AND SOUNDS LIKE
+# =============================================================================
+
+const HURT_SHADER := "shader_type canvas_item;
+render_mode unshaded;
+uniform float pain = 0.0;
+uniform float pulse = 0.0;
+uniform float flash = 0.0;
+uniform float dark = 0.0;
+void fragment() {
+	vec2 p = (UV - 0.5) * 2.0;
+	float r = length(p * vec2(0.86, 1.0));
+	float ragged = 0.05 * sin(atan(p.y, p.x) * 9.0 + TIME * 2.3) + 0.03 * sin(atan(p.y, p.x) * 17.0 - TIME * 3.1);
+	float reach = mix(1.15, 0.42, pain) - 0.10 * pulse * pain;
+	float burn = smoothstep(reach, reach + 0.62, r + ragged * pain) * pain * (0.72 + 0.28 * pulse);
+	float hit = smoothstep(0.15, 1.25, r) * flash;
+	vec3 heat = mix(vec3(0.62, 0.03, 0.01), vec3(1.0, 0.34, 0.05), pulse * smoothstep(0.7, 1.3, r));
+	float shade = dark * smoothstep(0.2, 1.3, r);
+	vec3 col = heat * burn * (1.0 - hit) + vec3(0.42, 0.0, 0.0) * hit;
+	float a = max(max(burn, hit), shade);
+	COLOR = vec4(col / max(max(burn, hit), 0.001) * step(0.001, max(burn, hit)) * (1.0 - shade * 0.5), a * 0.92);
+}"
+
+func _build_hurt_feedback() -> void:
+	var veil := CanvasLayer.new()
+	veil.name = "Injury_Vignette"
+	veil.layer = 16                                               # Over the SCBA mask and thermal camera, under the menus
+	add_child(veil)
+	_hurt_rect = ColorRect.new()
+	_hurt_rect.set_anchors_preset(Control.PRESET_FULL_RECT)
+	_hurt_rect.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_hurt_mat = ShaderMaterial.new()
+	_hurt_mat.shader = Shader.new()
+	_hurt_mat.shader.code = HURT_SHADER
+	_hurt_rect.material = _hurt_mat
+	_hurt_rect.visible = false
+	veil.add_child(_hurt_rect)
+	_down_banner = Label.new()
+	_down_banner.name = "Mayday_Banner"
+	_down_banner.set_anchors_preset(Control.PRESET_CENTER_TOP)
+	_down_banner.grow_horizontal = Control.GROW_DIRECTION_BOTH
+	_down_banner.offset_top = 190.0
+	_down_banner.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_down_banner.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_down_banner.add_theme_font_size_override("font_size", 30)
+	_down_banner.add_theme_color_override("font_color", Color(1.0, 0.93, 0.86))
+	var box := StyleBoxFlat.new()
+	box.bg_color = Color(0.45, 0.02, 0.01, 0.88)
+	box.border_color = Color(1.0, 0.36, 0.08)
+	box.set_border_width_all(3)
+	box.set_corner_radius_all(6)
+	box.set_content_margin_all(18.0)
+	_down_banner.add_theme_stylebox_override("normal", box)
+	_down_banner.visible = false
+	veil.add_child(_down_banner)
+	for i in 4:
+		var sp := AudioStreamPlayer.new()
+		sp.name = "Injury_SFX_%d" % i
+		add_child(sp)
+		_hurt_players.append(sp)
+	_bake_hurt_audio()
+
+
+func _update_hurt_feedback(delta: float) -> void:
+	var goal := 0.0
+	if is_incapacitated:
+		goal = 0.85 if incapacitation_cause == "thermal_burns" else 0.35
+	elif skin_temp_c > 41.0:
+		goal = clampf(0.20 + 0.80 * inverse_lerp(41.0, SKIN_BURN_3_C, skin_temp_c), 0.0, 1.0)
+	_pain = lerpf(_pain, goal, 1.0 - exp(-(9.0 if goal > _pain else 2.2) * delta))
+	_impact_flash = move_toward(_impact_flash, 0.0, delta * 0.9)
+	_pain_clock = fposmod(_pain_clock + delta * lerpf(1.3, 2.6, _pain), 1000.0)
+	var dark := 0.55 if is_incapacitated else 0.0
+	_hurt_rect.visible = not external_camera and (_pain > 0.01 or _impact_flash > 0.0 or dark > 0.0)
+	if _hurt_rect.visible:
+		_hurt_mat.set_shader_parameter("pain", _pain)
+		_hurt_mat.set_shader_parameter("pulse", pow(0.5 + 0.5 * sin(_pain_clock * TAU), 2.0))
+		_hurt_mat.set_shader_parameter("flash", _impact_flash)
+		_hurt_mat.set_shader_parameter("dark", dark)
+	_down_banner.visible = is_incapacitated and not external_camera
+	if _down_banner.visible:
+		var what: String = "STRUCK BY VEHICLE" if incapacitation_cause == "vehicle_impact" else ["BURNED", "FIRST-DEGREE BURNS", "SECOND-DEGREE BURNS", "THIRD-DEGREE BURNS"][burn_degree]
+		_down_banner.text = "MAYDAY  MAYDAY  MAYDAY\nFIREFIGHTER DOWN: %s\n%s" % [what, "TAP TO RECOVER" if touch_mode else "PRESS [R] TO RECOVER"]
+
+
+func _play_hurt(clip: String, vol_db: float, pitch: float) -> void:
+	if _hurt_players.is_empty() or not _hurt_wavs.has(clip) or not is_inside_tree():
+		return
+	var p := _hurt_players[_hurt_idx]
+	_hurt_idx = (_hurt_idx + 1) % _hurt_players.size()
+	p.stream = _hurt_wavs[clip]
+	p.volume_db = vol_db
+	p.pitch_scale = pitch
+	p.play()
+
+
+func _bake_hurt_audio() -> void:
+	const SR := 22050
+	var rng := RandomNumberGenerator.new()
+	rng.seed = 1971
+	# Sizzle: bright hiss with fat-in-the-pan crackle
+	var s := PackedFloat32Array()
+	s.resize(int(SR * 0.55))
+	var lp := 0.0
+	var pop := 0.0
+	for i in s.size():
+		var t := float(i) / SR
+		var n := rng.randf_range(-1.0, 1.0)
+		lp += (n - lp) * 0.30
+		if rng.randf() < 0.0035:
+			pop = rng.randf_range(0.5, 1.0)
+		pop *= 0.985
+		s[i] = ((n - lp) * 0.34 + n * pop * 0.5) * minf(1.0, t / 0.04) * minf(1.0, (0.55 - t) / 0.16)
+	_hurt_wavs["sizzle"] = _hurt_wav(s, SR)
+	# Groan: glottal buzz through two vowel formants, pitch sagging, teeth clenched
+	s.resize(int(SR * 0.62))
+	var ph := 0.0
+	var f1 := Vector2.ZERO
+	var f2 := Vector2.ZERO
+	for i in s.size():
+		var t := float(i) / SR
+		ph = fposmod(ph + (128.0 - 46.0 * t + 5.0 * sin(t * 38.0)) / SR, 1.0)
+		var src := (1.0 - 2.0 * ph) * 0.6 + rng.randf_range(-0.22, 0.22)
+		f1.y += (TAU * 520.0 / SR) * (src - f1.x - 0.22 * f1.y)
+		f1.x += (TAU * 520.0 / SR) * f1.y
+		f2.y += (TAU * 1080.0 / SR) * (src - f2.x - 0.20 * f2.y)
+		f2.x += (TAU * 1080.0 / SR) * f2.y
+		s[i] = tanh((f1.y * 0.5 + f2.y * 0.25) * 0.8) * 0.6 * minf(1.0, t / 0.05) * pow(maxf(0.0, 1.0 - t / 0.62), 0.8)
+	_hurt_wavs["groan"] = _hurt_wav(s, SR)
+	# Thud: body against sheet metal or pavement
+	s.resize(int(SR * 0.45))
+	lp = 0.0
+	ph = 0.0
+	for i in s.size():
+		var t := float(i) / SR
+		ph += TAU * (48.0 + 70.0 * exp(-t * 26.0)) / SR
+		lp += (rng.randf_range(-1.0, 1.0) - lp) * 0.16
+		s[i] = tanh(sin(ph) * exp(-t * 9.0) * 1.3 + lp * exp(-t * 30.0) * 2.2) * 0.85
+	_hurt_wavs["thud"] = _hurt_wav(s, SR)
+	# Alarm: three falling two-tone calls
+	s.resize(int(SR * 1.5))
+	ph = 0.0
+	for i in s.size():
+		var t := float(i) / SR
+		var u := fposmod(t, 0.5)
+		ph += TAU * (1480.0 if u < 0.2 else 1110.0) / SR
+		s[i] = (sin(ph) + 0.3 * sin(ph * 3.0)) * 0.42 * (minf(1.0, u / 0.008) * minf(1.0, maxf(0.0, 0.42 - u) / 0.02))
+	_hurt_wavs["alarm"] = _hurt_wav(s, SR)
+
+
+func _hurt_wav(samples: PackedFloat32Array, rate: int) -> AudioStreamWAV:
+	var bytes := PackedByteArray()
+	bytes.resize(samples.size() * 2)
+	for i in samples.size():
+		bytes.encode_s16(i * 2, int(clampf(samples[i], -1.0, 1.0) * 32000.0))
+	var wav := AudioStreamWAV.new()
+	wav.format = AudioStreamWAV.FORMAT_16_BITS
+	wav.mix_rate = rate
+	wav.data = bytes
+	return wav

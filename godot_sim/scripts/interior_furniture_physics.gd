@@ -92,6 +92,7 @@ const PAIRED_PARTS: Dictionary = {
 	"FloorLamps": ["LampShades"],
 	"TableLamps": ["LampShades"],
 	"Vanities": ["VanityTops"],
+	"KitchenCounters": ["CoffeeMakers", "Microwaves", "KettleToasters"],
 	"KitchenSinks": ["SinkFixtures"],
 	"Stoves": ["StoveKettles"],
 	"Nightstands": ["TableLamps", "LampShades"],
@@ -135,6 +136,7 @@ class FurnitureItem:
 	var mesh_aabb: AABB = AABB()
 	var world_center: Vector3 = Vector3.ZERO
 	var obb_size: Vector3 = Vector3.ONE
+	var tint_color: Color = Color.WHITE
 	var hits: int = 0
 	var broken: bool = false
 	var body: StaticBody3D = null
@@ -213,7 +215,9 @@ func setup(interiors_root: Node3D, audio_mgr: Node = null) -> void:
 			var mmi: MultiMeshInstance3D = _mm_nodes.get(part, null) as MultiMeshInstance3D
 			if mmi == null or mmi.multimesh == null or mmi.multimesh.mesh == null:
 				continue
-			var mesh_aabb: AABB = mmi.multimesh.mesh.get_aabb()
+			var mesh_aabb: AABB = _mesh_bounds(mmi.multimesh.mesh)
+			if mesh_aabb.size.length_squared() < 0.0001:
+				continue
 			var raw_buf: Variant = buffers[part]
 			if typeof(raw_buf) != TYPE_PACKED_FLOAT32_ARRAY:
 				continue
@@ -234,9 +238,29 @@ func setup(interiors_root: Node3D, audio_mgr: Node = null) -> void:
 	])
 
 
+func _mesh_bounds(mesh: Mesh) -> AABB:
+	## Exact local AABB extraction compatible with both procedural ArrayMeshes and imported/runtime GLB meshes.
+	var bb: AABB = mesh.get_aabb()
+	if bb.size.length_squared() >= 0.0001:
+		return bb
+	var have := false
+	for s in range(mesh.get_surface_count()):
+		var arr := mesh.surface_get_arrays(s)
+		if arr.size() <= Mesh.ARRAY_VERTEX or arr[Mesh.ARRAY_VERTEX] == null:
+			continue
+		var verts: PackedVector3Array = arr[Mesh.ARRAY_VERTEX]
+		for v in verts:
+			if not have:
+				bb = AABB(v, Vector3.ZERO)
+				have = true
+			else:
+				bb = bb.expand(v)
+	return bb
+
+
 func _ingest(it: Object, it_idx: int, part: String, inst: int, buf: PackedFloat32Array, mesh_aabb: AABB) -> void:
 	var base := inst * FLOATS_PER_INSTANCE
-	if base + 11 >= buf.size():
+	if base + 15 >= buf.size():
 		return
 	# Row-major 3x4 packed by DetailedBuildingInteriors._emit() at line 1340.
 	var b := Basis(
@@ -247,6 +271,7 @@ func _ingest(it: Object, it_idx: int, part: String, inst: int, buf: PackedFloat3
 	var origin := Vector3(buf[base + 3], buf[base + 7], buf[base + 11])
 	if b.x.length_squared() < 0.0001 and b.y.length_squared() < 0.0001:
 		return   # zeroed entry (already smashed in a prior session state)
+	var sc := b.get_scale().abs()
 	var xf := Transform3D(b, origin)
 	var local_center := mesh_aabb.position + mesh_aabb.size * 0.5
 	var world_center := xf * local_center
@@ -260,9 +285,14 @@ func _ingest(it: Object, it_idx: int, part: String, inst: int, buf: PackedFloat3
 	item.mesh_aabb = mesh_aabb
 	item.world_center = world_center
 	item.obb_size = Vector3(
-		maxf(mesh_aabb.size.x, 0.12),
-		maxf(mesh_aabb.size.y, 0.12),
-		maxf(mesh_aabb.size.z, 0.12),
+		maxf(mesh_aabb.size.x * sc.x, 0.12),
+		maxf(mesh_aabb.size.y * sc.y, 0.12),
+		maxf(mesh_aabb.size.z * sc.z, 0.12),
+	)
+	item.tint_color = Color(
+		clampf(buf[base + 12], 0.05, 1.0),
+		clampf(buf[base + 13], 0.05, 1.0),
+		clampf(buf[base + 14], 0.05, 1.0),
 	)
 	item.paired = PAIRED_PARTS.get(part, PackedStringArray()) as PackedStringArray
 	_items.append(item)
@@ -338,11 +368,10 @@ func _spawn_body(item) -> void:
 	var bx := BoxShape3D.new()
 	bx.size = item.obb_size
 	cs.shape = bx
-	var local_center: Vector3 = item.mesh_aabb.position + item.mesh_aabb.size * 0.5
-	cs.transform = Transform3D(Basis.IDENTITY, local_center)
 	sb.add_child(cs)
 	add_child(sb)
-	sb.global_transform = item.original_xf
+	# Orthonormalized orientation at exact world_center keeps Jolt BoxShape3D 1:1 with sculpted GLB bounds.
+	sb.global_transform = Transform3D(item.original_xf.basis.orthonormalized(), item.world_center)
 	item.body = sb
 	item.active = true
 
@@ -502,24 +531,26 @@ func _zero_buffer_entry(it: Object, part: String, inst_index: int) -> void:
 	it.set("buffers", buffers)
 
 
-func _zero_live_mm_matching(part: String, xf: Transform3D) -> void:
+func _zero_live_mm_matching(part: String, xf: Transform3D, eps: float = MATCH_EPS) -> void:
 	var mmi: MultiMeshInstance3D = _mm_nodes.get(part, null) as MultiMeshInstance3D
 	if mmi == null or mmi.multimesh == null:
 		return
 	var mm := mmi.multimesh
 	var count := mm.instance_count
 	var target := xf.origin
+	var eps_sq := eps * eps
 	for i in range(count):
 		var t := mm.get_instance_transform(i)
-		if t.origin.distance_squared_to(target) < MATCH_EPS * MATCH_EPS:
+		if t.origin.distance_squared_to(target) < eps_sq:
 			mm.set_instance_transform(i, Transform3D(Basis.IDENTITY.scaled(Vector3.ZERO), Vector3.ZERO))
 			return
 
 
 func _zero_paired(it: Object, part: String, xf: Transform3D) -> void:
 	# Paired props (TVScreens, Mattresses, Blankets, LampShades, VanityTops,
-	# SinkFixtures, StoveKettles, TableLamps) are emitted at the SAME origin
-	# as the parent piece, so we can match on origin.
+	# SinkFixtures, StoveKettles, TableLamps, counter appliances) share the parent's
+	# origin (or for bedside LampShades, sit within ~0.18 m of the nightstand origin).
+	var eps := 0.24 if part == "LampShades" else MATCH_EPS
 	if it == null:
 		return
 	var buffers_var: Variant = it.get("buffers")
@@ -527,11 +558,11 @@ func _zero_paired(it: Object, part: String, xf: Transform3D) -> void:
 		return
 	var buffers := buffers_var as Dictionary
 	if not buffers.has(part):
-		_zero_live_mm_matching(part, xf)
+		_zero_live_mm_matching(part, xf, eps)
 		return
 	var buf: PackedFloat32Array = buffers[part] as PackedFloat32Array
 	var target := xf.origin
-	var eps_sq := MATCH_EPS * MATCH_EPS
+	var eps_sq := eps * eps
 	var n := buf.size() / FLOATS_PER_INSTANCE
 	var changed := false
 	for inst in range(n):
@@ -544,7 +575,7 @@ func _zero_paired(it: Object, part: String, xf: Transform3D) -> void:
 	if changed:
 		buffers[part] = buf
 		it.set("buffers", buffers)
-	_zero_live_mm_matching(part, xf)
+	_zero_live_mm_matching(part, xf, eps)
 
 
 func _restore_visual(item) -> void:
@@ -625,7 +656,8 @@ func _build_debris_pool() -> void:
 
 func _spawn_debris(item, dir: Vector3) -> void:
 	var n := int(DEBRIS_COUNT.get(item.kind, 4))
-	var col: Color = DEBRIS_COLOR.get(item.kind, Color(0.5, 0.4, 0.3))
+	var base_col: Color = DEBRIS_COLOR.get(item.kind, Color(0.5, 0.4, 0.3))
+	var col: Color = base_col.lerp(item.tint_color, 0.65) if item.tint_color != Color.WHITE else base_col
 	var throw := dir
 	if throw.length() < 0.001:
 		throw = Vector3(_rng.randf_range(-1.0, 1.0), 0.6, _rng.randf_range(-1.0, 1.0))

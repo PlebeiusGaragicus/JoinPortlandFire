@@ -15,6 +15,9 @@ extends Node3D
 ##   opening        id, kind (door | window | breach | eave | gable | ridge | roof_vent), open (bool or 0..1) or open_fraction,
 ##                  pos + out (world) or pos_local + normal_local (frame), width_m + height_m or half (Vector2), sill_y.
 ##                  pos is the centre of the opening. Everything but the position has a default; updates may be partial.
+##   roof           every jet starts at a real opening and never above the roof over it. Pass bind_building() the height of
+##                  the drawn roof as roof_surface; without it a hip between eave_y and ridge_y is assumed. Nothing leaves
+##                  an uncut roof, and there are no gable jets unless the caller lists a gable: a hip roof has none.
 ##
 ## The uniform contract lives in the headers of volumetric_smoke_jet.gdshader and volumetric_smoke_interior.gdshader.
 
@@ -35,6 +38,10 @@ const GEOMETRY_DT: float = 0.05              # boxes and draw order; every frame
 
 const WALL_MARGIN: float = 0.14
 const EAVE_OVERHANG: float = 0.30            # used when the caller gives no outer footprint
+const EAVE_TUCK: float = 0.14                # soffit jets start at least this far under the roof edge
+const LINTEL_TUCK: float = 0.15              # doors and windows: this far under the head of the opening
+const ROOF_SINK: float = 0.05                # a roof cut smokes from just inside the hole
+const MIN_ROOF_CUT_M2: float = 0.05
 # V15S Hollywood-Tune pass #1: boost optical extinction ~2.9x so eave & window jets read boldly from 25–45 m out
 const SIGMA_ROOM: float = 22.0               # 1/m at density 1 (was 7.5); FSRI live-burn opacity through the plume core
 const SIGMA_ATTIC: float = 9.6               # was 3.4
@@ -57,6 +64,7 @@ const BOX_SAMPLES: int = 12
 # HDR flame_energy: flashover reaches 12-16x, backdraft fireball reaches 18-22x, per live Metal V15S_04/V15S_05 footage
 const FLASHOVER_ENERGY: float = 12.0         # was 6.0
 const FLASHOVER_GAIN: float = 4.0
+const ROLLOVER_ENERGY: float = 7.0
 const BLAST_ENERGY: float = 22.0             # was 16.0
 const HIDE_M: float = 250.0
 const PUFFS_PER_JET: int = 8                 # fallback billboards
@@ -133,6 +141,7 @@ var _half: Vector3 = Vector3(3.0, 1.3, 3.0)
 var _outer: Rect2 = Rect2()
 var _eave_y: float = 3.0
 var _ridge_y: float = 4.5
+var _roof_surface: Callable = Callable()     # func(world: Vector3) -> float, height of the drawn roof over a spot
 var _house_box: AABB = AABB()
 var _room_half: Vector3 = Vector3.ONE
 var _room_centre: Transform3D = Transform3D.IDENTITY
@@ -159,6 +168,9 @@ var _bd: int = Bd.NONE
 var _bd_slot: int = -1
 var _bd_progress: float = 0.0
 var _fireball_m: float = 0.0
+var _rollover: float = 0.0                   # flame inside the ceiling smoke, 0..1
+var _lintel_flame: float = 0.0               # smoke lighting as it leaves a door or window
+var _attic_flame: float = 0.0                # the same at a hole in the roof
 var _pulse_phase: float = 0.0
 var _pulse_rate: float = 0.0
 var _geo_accum: float = 0.0
@@ -392,14 +404,17 @@ static func _bake_noise() -> Array[Image]:
 # =============================================================================
 
 ## outer is the roof's footprint in frame coordinates (x, z), for a room that fills only part of the building.
-## Eaves and gables are placed from it unless the openings list brings its own.
-func bind_building(frame: Transform3D, half_extents: Vector3, eave_y: float, ridge_y: float, openings: Array[Dictionary], outer: Rect2 = Rect2()) -> void:
+## Eaves are placed from it unless the openings list brings its own.
+## roof_surface: func(world: Vector3) -> float, the height of the drawn roof above a spot. See the header.
+func bind_building(frame: Transform3D, half_extents: Vector3, eave_y: float, ridge_y: float, openings: Array[Dictionary],
+		outer: Rect2 = Rect2(), roof_surface: Callable = Callable()) -> void:
 	setup(_weather)
 	clear_fire()
 	_frame = Transform3D(frame.basis.orthonormalized(), frame.origin)
 	_half = half_extents
 	_eave_y = eave_y
 	_ridge_y = maxf(ridge_y, eave_y)
+	_roof_surface = roof_surface
 	_outer = outer
 	if not _outer.has_area():
 		_outer = Rect2(-_half.x, -_half.z, _half.x * 2.0, _half.z * 2.0).grow(EAVE_OVERHANG)
@@ -542,11 +557,8 @@ func _assign_slots() -> void:
 	else:
 		for i in range(mini(eaves.size(), 4)):
 			_fill(EAVE_SLOT + i, Kind.EAVE, eaves[i], _openings[eaves[i]])
-	if gables.is_empty():
-		_auto_gables()
-	else:
-		for i in range(mini(gables.size(), 2)):
-			_fill(GABLE_SLOT + i, Kind.GABLE, gables[i], _openings[gables[i]])
+	for i in range(mini(gables.size(), 2)):
+		_fill(GABLE_SLOT + i, Kind.GABLE, gables[i], _openings[gables[i]])
 
 	# Several roof cuts act as one column above the largest, sized by the total area
 	var best := ""
@@ -557,7 +569,7 @@ func _assign_slots() -> void:
 		area += cut
 		if best == "" or h.x * h.y > (_openings[best]["half"] as Vector2).x * (_openings[best]["half"] as Vector2).y:
 			best = id
-	if area > 0.05:
+	if area > MIN_ROOF_CUT_M2:
 		_fill(ROOF_SLOT, Kind.ROOF, best, _openings[best])
 		_jets[ROOF_SLOT].half = Vector2.ONE * sqrt(area) * 0.5
 	else:
@@ -596,9 +608,9 @@ func _fill(slot: int, kind: int, id: String, o: Dictionary) -> void:
 		j.kind = kind
 		j.id = id
 		j.seed01 = fposmod(float(slot) * 0.381966 + 0.11, 1.0)
-	j.pos = o["pos"]
 	j.out = o["out"]
 	j.half = o["half"]
+	j.pos = _under_roof(kind, o["pos"], j.out, j.half)
 	j.bottom = float(o.get("bottom", 0.0))
 	j.open = float(o["open"])
 	j.scale = NOISE_ATTIC if kind == Kind.EAVE or kind == Kind.GABLE else NOISE_WALL
@@ -629,25 +641,36 @@ func _auto_eaves() -> void:
 	for i in range(4):
 		var s := spots[i]
 		var p := _frame * Vector3(float(s[0]), 0.0, float(s[1]))
-		p.y = _eave_y - 0.10
+		p.y = _eave_y - EAVE_TUCK
 		_fill(EAVE_SLOT + i, Kind.EAVE, "auto_eave_%d" % i, {
 			"pos": p, "out": _frame.basis * (s[2] as Vector3), "half": Vector2(float(s[3]), 0.07), "open": 1.0})
 
 
-func _auto_gables() -> void:
+func _roof_y(p: Vector3) -> float:
+	## Height of the roof over a spot; its edge for a spot beside it.
+	if _roof_surface.is_valid():
+		return float(_roof_surface.call(p))
 	if not _roof_is_pitched():
-		return
-	var c := _outer.get_center()
+		return _eave_y
+	var l := _frame.affine_inverse() * p
 	var h := _outer.size * 0.5
-	for i in range(2):
-		var side := 1.0 if i == 0 else -1.0
-		var along_x := h.x >= h.y
-		var local := Vector3(c.x + h.x * side, 0.0, c.y) if along_x else Vector3(c.x, 0.0, c.y + h.y * side)
-		var p := _frame * local
-		p.y = lerpf(_eave_y, _ridge_y, 0.68)
-		_fill(GABLE_SLOT + i, Kind.GABLE, "auto_gable_%d" % i, {
-			"pos": p, "out": _frame.basis * (Vector3(side, 0, 0) if along_x else Vector3(0, 0, side)),
-			"half": Vector2(0.35, minf(0.25, (_ridge_y - _eave_y) * 0.2)), "open": 1.0})
+	var d := (Vector2(l.x, l.z) - _outer.get_center()).abs()
+	var near := minf(h.x - d.x, h.y - d.y)                          # a hip climbs equally from all four sides
+	return lerpf(_eave_y, _ridge_y, clampf(near / maxf(minf(h.x, h.y), 0.1), 0.0, 1.0))
+
+
+func _under_roof(kind: int, pos: Vector3, out: Vector3, half: Vector2) -> Vector3:
+	## Moves an opening down to where the building really has it. Never up: a low opening is a low opening.
+	match kind:
+		Kind.EAVE:
+			pos.y = minf(pos.y, minf(_eave_y, _roof_y(pos)) - EAVE_TUCK)
+		Kind.GABLE:
+			pos.y = minf(pos.y, _roof_y(pos - out * 0.30) - half.y - ROOF_SINK)    # the roof just behind the louvre
+		Kind.ROOF:
+			pos.y = minf(pos.y, _roof_y(pos)) - ROOF_SINK
+		Kind.WALL:
+			pos.y = minf(pos.y, _eave_y - half.y)
+	return pos
 
 
 # =============================================================================
@@ -663,6 +686,7 @@ func update_from_vvdc(vvdc: Dictionary, fire_center: Vector3, sun_dir: Vector3, 
 	_wind = wind_vec
 
 	_read_backdraft(vvdc)
+	_read_gas_flame(vvdc)
 	_push_history(vvdc, delta)
 	_read_pulse(vvdc, delta)
 
@@ -711,6 +735,13 @@ func _read_backdraft(v: Dictionary) -> void:
 	elif now == Bd.NONE:
 		_bd_slot = -1
 	_bd = now
+
+
+func _read_gas_flame(v: Dictionary) -> void:
+	## Smoke that is hot, rich and has air burns by itself. Sources that do not report it fall back to temperature alone.
+	_rollover = clampf(float(v.get("rollover_intensity", smoothstep(520.0, 620.0, float(v.get("temp_upper_c", 20.0))))), 0.0, 1.0)
+	_lintel_flame = clampf(float(v.get("lintel_flame", 0.0)), 0.0, 1.0)
+	_attic_flame = smoothstep(520.0, 680.0, float(v.get("attic_temp_c", 20.0)))
 
 
 func _pick_backdraft_slot(id: String) -> int:
@@ -901,7 +932,8 @@ func _step_jet(j: Jet, slot: int, delta: float) -> void:
 		j.flame = lerpf(1.0, 0.45, smoothstep(0.5, 1.0, _bd_progress))
 		j.bulge = lerpf(1.4, 0.7, _bd_progress)
 	else:
-		j.flame = move_toward(j.flame, 0.0, delta / 2.5)
+		var burn := _gas_flame(j)
+		j.flame = move_toward(j.flame, burn, delta / (0.5 if burn > j.flame else 2.5))
 		j.bulge = move_toward(j.bulge, 0.0, delta / 1.2)
 		if j.front < NO_FRONT:
 			j.front += delta
@@ -914,6 +946,19 @@ func _step_jet(j: Jet, slot: int, delta: float) -> void:
 	j.intake_phase = fposmod(j.intake_phase + draw * 0.35 * delta, 1.0)
 
 
+func _gas_flame(j: Jet) -> float:
+	## Share of a jet's smoke that burns as it leaves. Kept well under a fireball, so flame shows as tongues in the smoke.
+	if _bd != Bd.NONE and _bd != Bd.AFTER:
+		return 0.0
+	var lick := 0.80 + 0.20 * sin(_clock * 6.1 + j.seed01 * 40.0) * sin(_clock * 3.7 + j.seed01 * 17.0)
+	match j.kind:
+		Kind.WALL:
+			return 0.58 * _lintel_flame * j.open * lick if j.open >= 0.05 else 0.0
+		Kind.ROOF:
+			return 0.50 * _attic_flame * lick
+	return 0.0
+
+
 func _jet_half(j: Jet) -> Vector2:
 	## Half size of the part that exhausts.
 	if j.kind != Kind.WALL:
@@ -924,9 +969,11 @@ func _jet_half(j: Jet) -> Vector2:
 
 
 func _jet_origin(j: Jet) -> Vector3:
+	if j.kind == Kind.ROOF:
+		return j.pos
 	var p := j.pos + j.out * 0.02
 	if j.kind == Kind.WALL:
-		p.y += j.half.y - _jet_half(j).y                            # both the head seam and the exhaust sit at the top
+		p.y += j.half.y - maxf(_jet_half(j).y, LINTEL_TUCK)         # both the head seam and the exhaust sit at the top
 	return p
 
 
@@ -1102,6 +1149,9 @@ func _update_flame_energy(v: Dictionary, delta: float) -> void:
 		want = lerpf(BLAST_ENERGY, 9.0, smoothstep(0.4, 1.0, _bd_progress))
 	elif bool(v.get("flashover_active", false)) or _bd == Bd.AFTER:
 		want = lerpf(FLASHOVER_ENERGY + FLASHOVER_GAIN * fire, _base_energy, _history_turb[0].x)
+	else:
+		# Burning smoke ahead of flashover has to read as fire, not as embers
+		want = lerpf(_base_energy, ROLLOVER_ENERGY, maxf(_rollover, _lintel_flame) * (1.0 - _history_turb[0].x))
 	_flame_energy = lerpf(_flame_energy, want, 1.0 - exp(-delta / (0.06 if want > _flame_energy else 0.5)))
 	_jet_mat.set_shader_parameter("flame_energy", _flame_energy)
 	_room_mat.set_shader_parameter("flame_energy", _flame_energy)
@@ -1176,6 +1226,8 @@ func _upload(v: Dictionary, fire_center: Vector3, sun_dir: Vector3, delta: float
 	r.set_shader_parameter("steam_fraction", steam)
 	r.set_shader_parameter("turbulence", turb)
 	r.set_shader_parameter("temp_upper_c", float(v.get("temp_upper_c", 20.0)))
+	# The shader lights tongues by temperature. Hot smoke without fuel or air only glows faintly
+	r.set_shader_parameter("rollover_gain", lerpf(0.12, 1.25, _rollover))
 	r.set_shader_parameter("flow_phase", _drift)
 	r.set_shader_parameter("roll_phase", _roll)
 	r.set_shader_parameter("inlet", inlet)
@@ -1372,6 +1424,9 @@ func clear_fire() -> void:
 	_bd_slot = -1
 	_bd_progress = 0.0
 	_fireball_m = 0.0
+	_rollover = 0.0
+	_lintel_flame = 0.0
+	_attic_flame = 0.0
 	_pulse_phase = 0.0
 	_pulse_rate = 0.0
 	_geo_accum = GEOMETRY_DT
@@ -1391,6 +1446,17 @@ func clear_fire() -> void:
 	if _flash != null:
 		_flash.visible = false
 		_flash.light_energy = 0.0
+
+
+## Where every placed jet starts and the roof height over it, for tests and debugging.
+func get_jet_origins() -> Array[Dictionary]:
+	var out: Array[Dictionary] = []
+	for j in _jets:
+		if j.kind != Kind.NONE:
+			var p := _jet_origin(j)
+			out.append({"id": j.id, "kind": Kind.keys()[j.kind], "pos": p, "roof_y": _roof_y(p), "eave_y": _eave_y,
+				"open": j.open, "level": j.level, "flame": j.flame})
+	return out
 
 
 func get_rig_stats() -> Dictionary:
@@ -1431,6 +1497,8 @@ func get_rig_stats() -> Dictionary:
 		"flow_phase": fposmod(j.flow, 1.0) if j != null else 0.0,
 		"flow_phase_total": j.flow if j != null else 0.0,
 		"flow_speed_mps": j.u_now if j != null else 0.0,
+		"rollover": _rollover,
+		"jet_flame": j.flame if j != null else 0.0,
 		"jet_reach_m": minf(j.max_age, j.front) * j.u if j != null else 0.0,
 		"backdraft_opening": _jets[_bd_slot].id if _bd_slot >= 0 else "",
 		"flash_energy": _flash.light_energy if _flash != null and _flash.visible else 0.0,

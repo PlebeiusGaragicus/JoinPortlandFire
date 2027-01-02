@@ -1,15 +1,19 @@
 #!/usr/bin/env python3
 """
-V15G-BINS: Portland curbside roll-carts, glass "Curby" bin, heat-slumped cart, and commercial 3-yd dumpster.
+V16-BINS: Portland curbside roll-carts, yellow glass "Curby" crate, heat-slumped cart, and commercial 3-yd dumpster.
 
-Exports godot_sim/assets_v4/v15_portland_bins_dumpsters.glb. Every root node stands on y = 0:
-    Bin_Trash_DarkGreen       0.60 x 0.70 x 1.04 m  forest-green HDPE roll-cart, ribs, hinged lid, wheels
-    Bin_Recycle_LightBlue     0.60 x 0.70 x 1.04 m  sky-blue HDPE roll-cart, chasing-arrows decal
-    Bin_Glass_Curby           0.54 x 0.40 x 0.36 m  yellow rectangular glass-only Curby bin
-    Bin_Melted_Slumped        0.66 x 0.76 x 0.74 m  heat-warped drooping cart, rippled walls, charred lid
-    Dumpster_Commercial_3yd   1.85 x 1.38 x 1.32 m  steel 3-yd front-load dumpster, twin HDPE lids, hazard stripes
+Exports godot_sim/assets_v4/v15_portland_bins_dumpsters.glb. Every mesh stands on y = 0 at its wheels, feet or base:
+    Bin_Trash_DarkGreen       dark green HDPE roll-cart, GARBAGE hot-stamp, ribs, domed hinged lid, recessed wheels
+    Bin_Recycle_LightBlue     the same cart in blue, RECYCLING hot-stamp and chasing arrows
+    Bin_Glass_Curby           open flared yellow crate, GLASS ONLY stencil, side carry handles
+    Bin_Melted_Slumped        heat-slumped cart: sagging rippled walls, caved-in lid, a skirt of run plastic
+    Dumpster_Commercial_3yd   ribbed steel front-load box, fork sleeves, twin ribbed lids, bumpers, casters, rust
 
-All five meshes share one 1024 px PBR atlas (albedo/normal/ORM) to keep the kit at one draw call per bin type.
+All five share one 2048 px PBR atlas (albedo / normal / ORM) and one material, so each bin type is one draw call.
+Geometry and painting are plain numpy. bpy is only used to save the PNGs, build the meshes and export.
+
+Axes: Blender Z up. +Y is the front (street side; Godot -Z), -Y the wheels and hinges. +X is the viewer's left
+when looking at the front.
 
 Run:
     /Applications/Blender.app/Contents/MacOS/Blender --background --python-exit-code 1 \
@@ -18,86 +22,1078 @@ Run:
 
 import json
 import math
-import random
 import shutil
 import struct
-import sys
 from pathlib import Path
 
-import bmesh
 import bpy
 import numpy as np
-from mathutils import Matrix, Vector
 
 ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / "godot_sim" / "assets_v4" / "v15_portland_bins_dumpsters.glb"
 TMP = Path("/tmp/v15g_bins_build")
-SIZE = 1024
+SIZE = 2048
 TRI_BUDGET = 8000
+CREASE_DEG = 38.0                       # sharper edges than this are split, the rest shade smooth
 
 
-# ============================================================================== atlas
-# Twelve 256 x 256 cells in a 4 x 3 grid. The cart body paints live on rows 0 and 1; the third row is
-# the trim palette (wheel rubber, steel axle, lid HDPE, yellow plastic, hazard stripe, rust/steel,
-# chasing-arrows white, charred melted HDPE).
+# ============================================================================== atlas layout
+# name: (x, y, w, h) in pixels from the top left. Front panels carry their stencil in the paint, at about 900 px per metre.
 
-CELLS = {
-    "green_hdpe":    (0, 0),
-    "blue_hdpe":     (1, 0),
-    "yellow_hdpe":   (2, 0),
-    "melted_hdpe":   (3, 0),
-    "lid_dark":      (0, 1),
-    "decal_arrows":  (1, 1),
-    "wheel_rubber":  (2, 1),
-    "axle_steel":    (3, 1),
-    "dumpster_steel": (0, 2),
-    "hazard_stripe": (1, 2),
-    "lid_hdpe_dark": (2, 2),
-    "glass_label":   (3, 2),
+REGIONS = {
+    "green_side":   (0, 0, 512, 512),
+    "green_front":  (512, 0, 512, 512),
+    "blue_side":    (1024, 0, 512, 512),
+    "blue_front":   (1536, 0, 512, 512),
+    "yellow_side":  (0, 512, 512, 512),
+    "yellow_front": (512, 512, 512, 512),
+    "melted":       (1024, 512, 512, 512),
+    "steel_side":   (1536, 512, 512, 512),
+    "steel_front":  (0, 1024, 1024, 512),
+    "green_lid":    (1024, 1024, 512, 512),
+    "blue_lid":     (1536, 1024, 512, 512),
+    "black_lid":    (0, 1536, 512, 512),
+    "green_plain":  (512, 1536, 256, 256),
+    "blue_plain":   (768, 1536, 256, 256),
+    "yellow_plain": (1024, 1536, 256, 256),
+    "steel_plain":  (1280, 1536, 256, 256),
+    "black_plain":  (1536, 1536, 256, 256),
+    "hazard":       (1792, 1536, 256, 256),
+    "tread":        (512, 1792, 256, 256),
+    "sidewall":     (768, 1792, 256, 256),
+    "galv":         (1024, 1792, 256, 256),
+    "shadow":       (1280, 1792, 256, 256),
+    "yellow_inner": (1536, 1792, 256, 256),
+    "green_shade":  (1792, 1792, 128, 128),
+    "blue_shade":   (1920, 1792, 128, 128),
+    "yellow_shade": (1792, 1920, 128, 128),
+    "steel_shade":  (1920, 1920, 128, 128),
 }
-ROWS, COLS = 3, 4
-CELL = SIZE // COLS                                        # 256 px
+# Bins cast no shadows in the game, so the flanks of a rib are painted in the half-dark of the groove beside them.
+FLANK = {"green_side": "green_shade", "blue_side": "blue_shade", "yellow_side": "yellow_shade", "steel_side": "steel_shade"}
+GUTTER = 8                              # px kept clear at every region edge so mipmaps do not bleed
+
+GREEN = (0.105, 0.235, 0.150)
+BLUE = (0.215, 0.455, 0.700)
+YELLOW = (0.930, 0.715, 0.090)
+DUMPSTER_GREEN = (0.135, 0.265, 0.195)
+STAMP_WHITE = (0.930, 0.930, 0.900)
 
 
-def _noise(seed, nx, ny, octaves=3):
+def uv(region, u, v):
+    """0..1 inside a region, v up."""
+    x, y, w, h = REGIONS[region]
+    u = min(max(u, 0.0), 1.0)
+    v = min(max(v, 0.0), 1.0)
+    px = x + GUTTER + (w - 2 * GUTTER) * u
+    py = y + GUTTER + (h - 2 * GUTTER) * (1.0 - v)
+    return (px / SIZE, 1.0 - py / SIZE)
+
+
+# ============================================================================== painting tools
+
+def _noise(seed, h, w, ny, nx, octaves=3):
+    """Smooth value noise, 0..1, ny x nx cells over an h x w image."""
     rng = np.random.default_rng(seed)
-    out = np.zeros((CELL, CELL), np.float32); amp, tot = 1.0, 0.0
+    out, amp, tot = np.zeros((h, w), np.float32), 1.0, 0.0
     for o in range(octaves):
-        px, py = max(1, int(nx * 2 ** o)), max(1, int(ny * 2 ** o))
-        g = rng.random((py + 1, px + 1)).astype(np.float32)
-        g[-1, :] = g[0, :]; g[:, -1] = g[:, 0]
-        u = np.linspace(0, px, CELL, endpoint=False); v = np.linspace(0, py, CELL, endpoint=False)
-        iu, iv = u.astype(int), v.astype(int)
-        tu = (u - iu).astype(np.float32); tv = (v - iv).astype(np.float32)[:, None]
-        tu = tu * tu * (3 - 2 * tu); tv = tv * tv * (3 - 2 * tv)
-        a = g[iv][:, iu] * (1 - tu) + g[iv][:, iu + 1] * tu
-        b = g[iv + 1][:, iu] * (1 - tu) + g[iv + 1][:, iu + 1] * tu
-        out += amp * (a * (1 - tv) + b * tv); tot += amp; amp *= 0.5
+        cx, cy = max(1, int(nx * 2 ** o)), max(1, int(ny * 2 ** o))
+        g = rng.random((cy + 1, cx + 1)).astype(np.float32)
+        x = np.linspace(0, cx, w, endpoint=False)
+        y = np.linspace(0, cy, h, endpoint=False)
+        ix, iy = x.astype(int), y.astype(int)
+        tx = (x - ix).astype(np.float32)
+        ty = (y - iy).astype(np.float32)[:, None]
+        tx, ty = tx * tx * (3 - 2 * tx), ty * ty * (3 - 2 * ty)
+        a = g[iy][:, ix] * (1 - tx) + g[iy][:, ix + 1] * tx
+        b = g[iy + 1][:, ix] * (1 - tx) + g[iy + 1][:, ix + 1] * tx
+        out += amp * (a * (1 - ty) + b * ty)
+        tot += amp
+        amp *= 0.5
     return out / tot
 
 
-def _mix(a, b, t):
-    return a * (1.0 - t[..., None]) + b * t[..., None]
+def _smooth(a, b, x):
+    t = np.clip((x - a) / (b - a), 0.0, 1.0)
+    return t * t * (3 - 2 * t)
 
 
-def _height_to_normal(h, strength=3.0):
-    gy, gx = np.gradient(h.astype(np.float32))
-    nx = -gx * strength; ny = -gy * strength; nz = np.ones_like(h, np.float32)
-    inv = 1.0 / np.sqrt(nx * nx + ny * ny + nz * nz + 1e-9)
-    n = np.stack([nx * inv, ny * inv, nz * inv], -1)
-    return (n * 0.5 + 0.5)
+def _mix(rgb, colour, t):
+    return rgb * (1.0 - t[..., None]) + np.asarray(colour, np.float32) * t[..., None]
 
 
-def _save_png(rgb_or_rgba, path, srgb=False):
-    arr = np.asarray(rgb_or_rgba, np.float32)
-    if arr.ndim == 2:
-        arr = np.stack([arr, arr, arr], -1)
-    if arr.shape[2] == 3:
-        arr = np.concatenate([arr, np.ones_like(arr[..., :1])], -1)
-    w, h = arr.shape[1], arr.shape[0]
+def _stroke(mask, pts, radius, value=1.0):
+    """Anti-aliased round-capped polyline, in pixels (x right, y down), max-blended into mask."""
+    h, w = mask.shape
+    for (x0, y0), (x1, y1) in zip(pts[:-1], pts[1:]):
+        r = radius + 1.5
+        ax, bx = int(max(0, min(x0, x1) - r)), int(min(w, max(x0, x1) + r + 1))
+        ay, by = int(max(0, min(y0, y1) - r)), int(min(h, max(y0, y1) + r + 1))
+        if ax >= bx or ay >= by:
+            continue
+        xs = np.arange(ax, bx, dtype=np.float32)[None, :] + 0.5
+        ys = np.arange(ay, by, dtype=np.float32)[:, None] + 0.5
+        dx, dy = x1 - x0, y1 - y0
+        t = np.clip(((xs - x0) * dx + (ys - y0) * dy) / max(dx * dx + dy * dy, 1e-9), 0.0, 1.0)
+        d = np.hypot(xs - x0 - t * dx, ys - y0 - t * dy)
+        sub = mask[ay:by, ax:bx]
+        np.maximum(sub, np.clip(radius + 0.5 - d, 0.0, 1.0) * value, out=sub)
+
+
+def _polygon(mask, pts):
+    """Anti-aliased filled polygon (4 x 4 supersampling), max-blended into mask."""
+    h, w = mask.shape
+    xs, ys = [p[0] for p in pts], [p[1] for p in pts]
+    ax, bx = int(max(0, min(xs) - 1)), int(min(w, max(xs) + 2))
+    ay, by = int(max(0, min(ys) - 1)), int(min(h, max(ys) + 2))
+    if ax >= bx or ay >= by:
+        return
+    n = 4
+    gx = (ax + (np.arange((bx - ax) * n) + 0.5) / n)[None, :]
+    gy = (ay + (np.arange((by - ay) * n) + 0.5) / n)[:, None]
+    inside = np.zeros((gy.shape[0], gx.shape[1]), bool)
+    for (x0, y0), (x1, y1) in zip(pts, pts[1:] + pts[:1]):
+        if y0 == y1:
+            continue
+        cross = (gy > min(y0, y1)) & (gy <= max(y0, y1))
+        inside ^= cross & (gx < x0 + (gy - y0) * (x1 - x0) / (y1 - y0))
+    cover = inside.reshape(by - ay, n, bx - ax, n).mean((1, 3)).astype(np.float32)
+    sub = mask[ay:by, ax:bx]
+    np.maximum(sub, cover, out=sub)
+
+
+# ------------------------------------------------------------------------------ stencil lettering
+# A small stroke font (x right, y up, cap height 1), so the build needs no font file.
+
+def _arc(cx, cy, rx, ry, a0, a1, n=9):
+    return [(cx + rx * math.cos(math.radians(a0 + (a1 - a0) * i / n)),
+             cy + ry * math.sin(math.radians(a0 + (a1 - a0) * i / n))) for i in range(n + 1)]
+
+
+_OVAL = _arc(0.29, 0.70, 0.29, 0.30, 0, 180) + _arc(0.29, 0.30, 0.29, 0.30, 180, 360) + [(0.58, 0.70)]
+_BOWL = [(0, 1), (0.30, 1)] + _arc(0.30, 0.76, 0.25, 0.24, 90, -90) + [(0, 0.52)]
+GLYPHS = {
+    " ": (0.34, []),
+    "A": (0.62, [[(0, 0), (0.31, 1), (0.62, 0)], [(0.11, 0.32), (0.51, 0.32)]]),
+    "B": (0.58, [[(0, 0)] + _BOWL, [(0.30, 0.52)] + _arc(0.32, 0.26, 0.26, 0.26, 90, -90) + [(0, 0)]]),
+    "C": (0.56, [_arc(0.29, 0.70, 0.29, 0.30, 25, 180) + _arc(0.29, 0.30, 0.29, 0.30, 180, 335)]),
+    "D": (0.58, [[(0, 0), (0, 1), (0.24, 1)] + _arc(0.24, 0.66, 0.34, 0.34, 90, 0)
+                 + _arc(0.24, 0.34, 0.34, 0.34, 0, -90) + [(0, 0)]]),
+    "E": (0.50, [[(0.50, 0), (0, 0), (0, 1), (0.50, 1)], [(0, 0.52), (0.42, 0.52)]]),
+    "F": (0.48, [[(0, 0), (0, 1), (0.48, 1)], [(0, 0.50), (0.40, 0.50)]]),
+    "G": (0.58, [_arc(0.29, 0.70, 0.29, 0.30, 25, 180) + _arc(0.29, 0.30, 0.29, 0.30, 180, 360)
+                 + [(0.58, 0.47), (0.34, 0.47)]]),
+    "H": (0.58, [[(0, 0), (0, 1)], [(0.58, 0), (0.58, 1)], [(0, 0.51), (0.58, 0.51)]]),
+    "I": (0.00, [[(0, 0), (0, 1)]]),
+    "K": (0.56, [[(0, 0), (0, 1)], [(0.54, 1), (0, 0.38)], [(0.19, 0.58), (0.56, 0)]]),
+    "L": (0.46, [[(0, 1), (0, 0), (0.46, 0)]]),
+    "M": (0.72, [[(0, 0), (0, 1), (0.36, 0.30), (0.72, 1), (0.72, 0)]]),
+    "N": (0.58, [[(0, 0), (0, 1), (0.58, 0), (0.58, 1)]]),
+    "O": (0.58, [_OVAL]),
+    "P": (0.55, [[(0, 0)] + _BOWL]),
+    "Q": (0.58, [_OVAL, [(0.34, 0.24), (0.60, -0.06)]]),
+    "R": (0.58, [[(0, 0)] + _BOWL, [(0.28, 0.52), (0.58, 0)]]),
+    "S": (0.56, [_arc(0.28, 0.755, 0.27, 0.245, 22, 270) + _arc(0.28, 0.255, 0.28, 0.255, 90, -158)]),
+    "T": (0.56, [[(0, 1), (0.56, 1)], [(0.28, 1), (0.28, 0)]]),
+    "U": (0.58, [[(0, 1)] + _arc(0.29, 0.30, 0.29, 0.30, 180, 360) + [(0.58, 1)]]),
+    "V": (0.60, [[(0, 1), (0.30, 0), (0.60, 1)]]),
+    "W": (0.86, [[(0, 1), (0.21, 0), (0.43, 0.78), (0.65, 0), (0.86, 1)]]),
+    "Y": (0.60, [[(0, 1), (0.30, 0.48), (0.60, 1)], [(0.30, 0.48), (0.30, 0)]]),
+    "0": (0.58, [_OVAL]),
+    "1": (0.24, [[(0, 0.80), (0.22, 1), (0.22, 0)]]),
+    "3": (0.55, [_arc(0.27, 0.755, 0.25, 0.245, 155, -90), _arc(0.27, 0.26, 0.28, 0.26, 90, -155)]),
+    "5": (0.55, [[(0.50, 1), (0.07, 1), (0.03, 0.55)] + _arc(0.27, 0.32, 0.28, 0.32, 130, -150)]),
+    "9": (0.56, [_arc(0.28, 0.69, 0.28, 0.31, 0, 360, 14), [(0.56, 0.69), (0.53, 0.34), (0.32, 0)]]),
+    "-": (0.32, [[(0, 0.48), (0.32, 0.48)]]),
+    "&": (0.68, [[(0.68, 0), (0.17, 0.64)] + _arc(0.30, 0.80, 0.16, 0.20, 215, -35) + [(0.07, 0.40)]
+                 + _arc(0.25, 0.23, 0.24, 0.23, 150, 330) + [(0.64, 0.44)]]),
+}
+LETTER_GAP = 0.34
+
+
+def _text_width(text):
+    return sum(GLYPHS[c][0] for c in text) + LETTER_GAP * (len(text) - 1)
+
+
+def _text(mask, text, cx, cy, height, max_width=None, weight=0.17, stencil=False):
+    """Centred on (cx, cy) in pixels. Shrinks to max_width. `stencil` cuts the bridges of a sprayed stencil."""
+    full = _text_width(text) + weight
+    if max_width is not None:
+        height = min(height, max_width / full)
+    layer = np.zeros_like(mask)
+    x = cx - (full - weight) * height * 0.5
+    for c in text:
+        width, strokes = GLYPHS[c]
+        for s in strokes:
+            _stroke(layer, [(x + px * height, cy + (0.5 - py) * height) for px, py in s], weight * height * 0.5)
+        if stencil and c in "ADGOPR0":
+            bx, hw = x + width * height * 0.5, max(1.0, 0.045 * height)
+            layer[int(cy - 0.62 * height):int(cy + 0.62 * height) + 1, int(round(bx - hw)):int(round(bx + hw))] = 0.0
+        x += (width + LETTER_GAP) * height
+    np.maximum(mask, layer, out=mask)
+    return height
+
+
+def _recycle_arrows(mask, cx, cy, r):
+    """The universal three chasing arrows: each runs up one side of the triangle, folds over a corner and points on."""
+    band = 0.36 * r
+
+    def side(k, t, off):
+        """A point along side k of the centre-line triangle, `off` outward from it."""
+        a0, a1 = math.radians(90 - 120 * k), math.radians(90 - 120 * (k + 1))
+        x0, y0, x1, y1 = math.cos(a0) * r, math.sin(a0) * r, math.cos(a1) * r, math.sin(a1) * r
+        mx, my = (x0 + x1) * 0.5, (y0 + y1) * 0.5
+        m = math.hypot(mx, my)
+        return (cx + x0 + (x1 - x0) * t + mx / m * off, cy - (y0 + (y1 - y0) * t + my / m * off))
+
+    for k in range(3):
+        o = band * 0.5
+        # tail on side k, up to the flattened corner; head on side k + 1
+        _polygon(mask, [side(k, 0.56, o), side(k, 0.86, o), side(k, 0.86, -o), side(k, 0.56, -o)])
+        _polygon(mask, [side(k, 0.86, o), side(k + 1, 0.14, o), side(k + 1, 0.14, -o), side(k, 0.86, -o)])
+        _polygon(mask, [side(k + 1, 0.14, o), side(k + 1, 0.27, o), side(k + 1, 0.27, -o), side(k + 1, 0.14, -o)])
+        _polygon(mask, [side(k + 1, 0.27, o * 1.95), side(k + 1, 0.50, 0.0), side(k + 1, 0.27, -o * 1.95)])
+
+
+def _scuffs(seed, h, w, count, length, radius, lean=0.5):
+    """Thin, mostly horizontal scrapes, 0..1."""
+    rng = np.random.default_rng(seed)
+    m = np.zeros((h, w), np.float32)
+    for _ in range(count):
+        x, y = rng.uniform(0, w), rng.uniform(0, h)
+        a = rng.normal(0.0, lean)
+        l = length * rng.uniform(0.25, 1.0)
+        bend = rng.uniform(-0.15, 0.15) * l
+        mid = (x + math.cos(a) * l * 0.5 - math.sin(a) * bend, y + math.sin(a) * l * 0.5 + math.cos(a) * bend)
+        _stroke(m, [(x, y), mid, (x + math.cos(a) * l, y + math.sin(a) * l)], radius * rng.uniform(0.5, 1.0),
+                rng.uniform(0.25, 0.9))
+    return m * _noise(seed + 1, h, w, 24, 24, 2)
+
+
+def _drips(seed, h, w, count, strength):
+    """Rain and rust runs: narrow streaks that fade on the way down."""
+    rng = np.random.default_rng(seed)
+    m = np.zeros((h, w), np.float32)
+    ys = np.arange(h, dtype=np.float32)
+    xs = np.arange(w, dtype=np.float32)
+    for _ in range(count):
+        x, y0, l = rng.uniform(0, w), rng.uniform(-0.1, 0.6) * h, rng.uniform(0.15, 0.55) * h
+        s = rng.uniform(0.8, 3.4)
+        t = (ys - y0) / l
+        fall = np.where((t >= 0) & (t <= 1), (1 - t) * np.minimum(1.0, t * 12), 0.0)
+        m = np.maximum(m, fall[:, None] * np.exp(-((xs - x) / s) ** 2)[None, :] * rng.uniform(0.3, 1.0))
+    return m * strength
+
+
+# ============================================================================== surfaces
+# Each returns (albedo, height in px of relief, roughness, metallic, ao).
+
+def _hdpe(base, seed, h, w, grime=1.0, stamp=None, stamp_rgb=STAMP_WHITE):
+    """Rotomoulded polyethylene: fine orange-peel grain, chalky sun fade, white stress scuffs, road grime at the foot."""
+    v = 1.0 - (np.arange(h, dtype=np.float32)[:, None] + 0.5) / h          # 0 at the foot, 1 at the rim
+    broad = _noise(seed, h, w, 3, 3)
+    mottle = _noise(seed + 1, h, w, 18, 18, 3)
+    grain = _noise(seed + 2, h, w, h // 4, w // 4, 1)
+    fade = _smooth(0.35, 1.0, v * 0.7 + broad * 0.5)
+    rgb = np.ones((h, w, 3), np.float32) * np.asarray(base, np.float32)
+    rgb *= (0.90 + 0.16 * broad + 0.07 * (mottle - 0.5) + 0.05 * (grain - 0.5))[..., None]
+    chalk = np.asarray(base, np.float32) * 0.62 + 0.27
+    rgb = _mix(rgb, chalk, fade * 0.16)
+    relief = 0.35 * grain + 0.5 * mottle
+    rough = 0.50 + 0.10 * mottle + 0.10 * fade
+    if stamp is not None:                                                  # hot-stamped foil, rubbed through in places
+        worn = _smooth(0.17, 0.30, _noise(seed + 5, h, w, 40, 40, 3)) * (1.0 - 0.75 * _scuffs(seed + 6, h, w, 26, 90, 1.4))
+        ink = stamp * np.clip(worn, 0.0, 1.0)
+        rgb = _mix(rgb, stamp_rgb, ink * 0.95)
+        rough = rough * (1 - ink) + 0.40 * ink
+        relief = relief + 0.5 * ink
+    marks = _scuffs(seed + 3, h, w, 70, 0.20 * w, 1.0) + _scuffs(seed + 4, h, w, 12, 0.35 * w, 2.0, 0.25) * 0.7
+    marks = np.clip(marks * (0.45 + 0.9 * _smooth(0.55, 0.0, v)), 0.0, 1.0)
+    rgb = _mix(rgb, np.asarray(base, np.float32) * 0.45 + 0.42, marks * 0.55)
+    relief = relief - 0.6 * marks
+    dirt = np.clip(_smooth(0.30, 0.0, v + 0.16 * (mottle - 0.5) + 0.10 * (broad - 0.5)) * 0.75
+                   + _drips(seed + 7, h, w, 26, 0.35), 0.0, 1.0) * grime
+    rgb = _mix(rgb, (0.215, 0.185, 0.140), dirt * 0.62)
+    rough = rough + 0.20 * marks + 0.26 * dirt
+    return rgb, relief, rough, 0.0, 1.0 - 0.35 * _smooth(0.10, 0.0, v) * grime
+
+
+def _painted_steel(seed, h, w, stamp=None, stamp_rgb=STAMP_WHITE, floor_rust=1.0):
+    """Repainted dumpster plate: dents, runs, chips down to primer and rust, rust eating up from the floor."""
+    v = 1.0 - (np.arange(h, dtype=np.float32)[:, None] + 0.5) / h
+    sx = max(1, round(w / h))
+    broad = _noise(seed, h, w, 3, 3 * sx)
+    mottle = _noise(seed + 1, h, w, 14, 14 * sx, 4)
+    fine = _noise(seed + 2, h, w, h // 5, w // 5, 2)
+    rgb = np.ones((h, w, 3), np.float32) * np.asarray(DUMPSTER_GREEN, np.float32)
+    rgb *= (0.86 + 0.22 * broad + 0.08 * (mottle - 0.5) + 0.04 * (fine - 0.5))[..., None]
+    relief = 5.0 * broad + 0.5 * fine
+    rough = 0.44 + 0.14 * mottle
+    if stamp is not None:
+        ink = stamp * _smooth(0.20, 0.34, _noise(seed + 5, h, w, 34, 34 * sx, 3))
+        rgb = _mix(rgb, stamp_rgb, ink * 0.92)
+        rough = rough * (1 - ink) + 0.55 * ink
+    scrape = np.clip(_scuffs(seed + 3, h, w, 60 * sx, 0.22 * h, 1.6, 0.35) * 1.3, 0.0, 1.0)
+    foot = _smooth(0.34, 0.0, v) * floor_rust
+    top = _smooth(0.95, 1.0, v)
+    chips = _smooth(0.66, 0.72, mottle * 0.72 + fine * 0.28 + 0.24 * foot + 0.12 * top)
+    bleed = np.clip(_drips(seed + 6, h, w, 34 * sx, 0.75) * _smooth(0.35, 0.60, mottle) + foot * (0.35 + 0.5 * mottle), 0, 1)
+    rgb = _mix(rgb, (0.330, 0.175, 0.085), bleed * 0.55)
+    rust_tone = np.stack([0.34 + 0.20 * fine, 0.150 + 0.12 * fine, 0.060 + 0.06 * fine], -1)
+    rust = np.clip(chips + scrape * 0.55 * foot, 0.0, 1.0)
+    rgb = rgb * (1 - rust[..., None]) + rust_tone * rust[..., None]
+    bare = np.clip(scrape * (1.0 - foot) * (1.0 - chips), 0.0, 1.0)
+    rgb = _mix(rgb, (0.46, 0.47, 0.46), bare * 0.55)
+    grime = _smooth(0.16, 0.0, v + 0.10 * (mottle - 0.5)) * floor_rust
+    rgb = _mix(rgb, (0.120, 0.105, 0.085), grime * 0.6)
+    relief = relief - 1.4 * chips + 0.9 * chips * fine - 0.8 * bare
+    rough = rough + 0.34 * rust + 0.15 * bleed + 0.15 * grime - 0.08 * bare
+    metal = np.clip(0.85 * bare + 0.10 * rust, 0.0, 1.0)
+    return rgb, relief, rough, metal, 1.0 - 0.35 * _smooth(0.07, 0.0, v)
+
+
+def _melted(seed, h, w):
+    """Burnt polyethylene: glossy where it ran, matt and ashy where it charred, blistered in between."""
+    flow = _noise(seed, h, w, 3, 26, 3)
+    char = _smooth(0.34, 0.60, _noise(seed + 1, h, w, 4, 4, 4))
+    cells = _noise(seed + 2, h, w, 34, 34, 2)
+    blister = _smooth(0.60, 0.78, cells)
+    ash = _smooth(0.62, 0.80, _noise(seed + 3, h, w, 9, 9, 4)) * char
+    rgb = np.ones((h, w, 3), np.float32) * np.array((0.085, 0.135, 0.098), np.float32) * (0.75 + 0.5 * flow)[..., None]
+    rgb = _mix(rgb, (0.035, 0.034, 0.033), char * 0.9)
+    rgb = _mix(rgb, (0.115, 0.095, 0.070), blister * 0.35)
+    rgb = _mix(rgb, (0.360, 0.350, 0.330), ash * 0.50)
+    relief = 6.0 * flow + 3.0 * blister + 1.0 * cells
+    rough = 0.24 + 0.52 * char + 0.16 * ash - 0.06 * blister
+    return rgb, relief, rough, 0.0, 1.0 - 0.25 * char
+
+
+def _ribbed_lid(seed, h, w):
+    """Black dumpster lid: shallow moulded corrugation along the slope, grey with sun and dust."""
+    rgb, relief, rough, metal, ao = _hdpe((0.070, 0.072, 0.076), seed, h, w, grime=0.35)
+    dust = _smooth(0.45, 0.85, _noise(seed + 9, h, w, 5, 5, 4))
+    return _mix(rgb, (0.330, 0.315, 0.285), dust * 0.28), relief, rough + 0.12 * dust, metal, ao
+
+
+def _tread(seed, h, w):
+    """Solid rubber tyre, one lap across u: chevron lugs with grit in the grooves."""
+    u = (np.arange(w, dtype=np.float32)[None, :] + 0.5) / w
+    v = (np.arange(h, dtype=np.float32)[:, None] + 0.5) / h
+    lug = _smooth(0.28, 0.44, np.abs(((u * 20 + np.abs(v - 0.5) * 1.6) % 1.0) - 0.5) * 2)
+    n = _noise(seed, h, w, 24, 24, 2)
+    rgb = np.ones((h, w, 3), np.float32) * (0.055 + 0.030 * n)[..., None]
+    rgb = _mix(rgb, (0.230, 0.205, 0.170), (1 - lug) * (0.35 + 0.4 * n))
+    return rgb, 5.0 * lug + n, 0.84 + 0.08 * n, 0.0, 0.65 + 0.35 * lug
+
+
+def _rubber(seed, h, w):
+    n = _noise(seed, h, w, 12, 12, 3)
+    rgb = np.ones((h, w, 3), np.float32) * (0.055 + 0.050 * n)[..., None]
+    return _mix(rgb, (0.240, 0.215, 0.180), _smooth(0.52, 0.80, n) * 0.5), 1.2 * n, 0.82 + 0.08 * n, 0.0, 1.0
+
+
+def _galvanised(seed, h, w):
+    n = _noise(seed, h, w, 16, 16, 3)
+    fine = _noise(seed + 1, h, w, 80, 80, 1)
+    rust = _smooth(0.62, 0.74, _noise(seed + 2, h, w, 9, 9, 4))
+    rgb = np.ones((h, w, 3), np.float32) * (0.36 + 0.16 * n + 0.05 * fine)[..., None]
+    rgb = _mix(rgb, (0.370, 0.190, 0.095), rust * 0.8)
+    return rgb, 0.6 * fine + 0.8 * rust, 0.40 + 0.14 * n + 0.34 * rust, 0.88 * (1 - 0.85 * rust), 1.0
+
+
+def _hazard(seed, h, w):
+    u = (np.arange(w, dtype=np.float32)[None, :] + 0.5) / w
+    v = (np.arange(h, dtype=np.float32)[:, None] + 0.5) / h
+    s = _smooth(0.46, 0.54, np.abs(((u + v) * 3.0) % 1.0 - 0.5) * 2)
+    worn = _smooth(0.60, 0.72, _noise(seed, h, w, 16, 16, 4))
+    rgb = _mix(np.ones((h, w, 3), np.float32) * np.array((0.62, 0.075, 0.060), np.float32), (0.86, 0.86, 0.83), s)
+    rgb = _mix(rgb, (0.300, 0.190, 0.120), worn * 0.8)
+    return rgb, 0.8 * (1 - worn), 0.36 + 0.40 * worn, 0.0, 1.0
+
+
+def _normal_map(relief, strength=0.55):
+    gy, gx = np.gradient(relief.astype(np.float32))
+    nx, ny = -gx * strength, gy * strength                                 # rows run down, +G is up (glTF / OpenGL)
+    inv = 1.0 / np.sqrt(nx * nx + ny * ny + 1.0)
+    return np.stack([nx * inv, ny * inv, inv], -1) * 0.5 + 0.5
+
+
+# ------------------------------------------------------------------------------ what is printed on them
+
+def _stamp_cart(h, w, big, arrows):
+    """Front of a roll-cart. The lift bar crosses it at v 0.70 - 0.84, so the print sits below, between the two frame ribs.
+    The panel is about twice as tall as it is wide: drawn at 1:2 and squeezed into the square region."""
+    m = np.zeros((h * 2, w), np.float32)
+    c, h2 = w * 0.5, h * 2
+    _text(m, "CITY OF PORTLAND", c, h2 * 0.385, 30, w * 0.60, 0.16)
+    _text(m, big, c, h2 * 0.455, 84, w * 0.64, 0.20, stencil=True)
+    if arrows:
+        _recycle_arrows(m, c, h2 * 0.628, 84)
+    else:
+        for y in (0.525, 0.540):
+            _stroke(m, [(w * 0.19, h2 * y), (w * 0.81, h2 * y)], 2.2)
+        _text(m, "NO HOT ASHES", c, h2 * 0.590, 34, w * 0.48, 0.16)
+        _text(m, "NO LIQUIDS", c, h2 * 0.640, 34, w * 0.40, 0.16)
+    _text(m, "BUREAU OF PLANNING", c, h2 * 0.765, 24, w * 0.52, 0.16)
+    _text(m, "& SUSTAINABILITY", c, h2 * 0.795, 24, w * 0.52, 0.16)
+    return m.reshape(h, 2, w).mean(1)
+
+
+def _stamp_lid(h, w, text, arrows):
+    m = np.zeros((h, w), np.float32)
+    if arrows:
+        _recycle_arrows(m, w * 0.5, h * 0.44, 64)
+        _text(m, text, w * 0.5, h * 0.72, 40, w * 0.62, 0.18)
+    else:
+        _text(m, text, w * 0.5, h * 0.52, 52, w * 0.66, 0.19)
+    return m
+
+
+def _stamp_crate(h, w):
+    """The crate front is wider than tall: letters are drawn narrow here and come out square on the panel."""
+    m = np.zeros((h, w), np.float32)
+    _text(m, "GLASS", w * 0.5, h * 0.34, 120, w * 0.66, 0.20, stencil=True)
+    _text(m, "ONLY", w * 0.5, h * 0.60, 120, w * 0.66, 0.20, stencil=True)
+    _text(m, "CITY OF PORTLAND", w * 0.5, h * 0.795, 30, w * 0.70, 0.15)
+    return m
+
+
+def _stamp_dumpster(h, w):
+    m = np.zeros((h, w), np.float32)
+    _text(m, "ARROW SANITARY", w * 0.5, h * 0.29, 74, w * 0.72, 0.19, stencil=True)
+    _text(m, "PORTLAND OR", w * 0.5, h * 0.48, 54, w * 0.48, 0.17, stencil=True)
+    _text(m, "3 YD", w * 0.27, h * 0.67, 46, None, 0.18, stencil=True)
+    _text(m, "NO PARKING", w * 0.62, h * 0.67, 46, w * 0.36, 0.18, stencil=True)
+    return m
+
+
+def paint_atlas():
+    """(albedo, normal, ORM) as SIZE x SIZE x 3 float arrays, 0..1. Albedo is sRGB."""
+    alb = np.full((SIZE, SIZE, 3), 0.2, np.float32)
+    nor = np.ones((SIZE, SIZE, 3), np.float32) * np.array((0.5, 0.5, 1.0), np.float32)
+    orm = np.ones((SIZE, SIZE, 3), np.float32) * np.array((1.0, 0.7, 0.0), np.float32)
+
+    def put(name, surface):
+        x, y, w, h = REGIONS[name]
+        rgb, relief, rough, metal, ao = surface
+        sl = np.s_[y:y + h, x:x + w]
+        alb[sl] = np.clip(rgb, 0.02, 0.96)
+        nor[sl] = _normal_map(relief)
+        orm[sl][..., 0] = np.clip(ao, 0.0, 1.0)
+        orm[sl][..., 1] = np.clip(rough, 0.08, 0.98)
+        orm[sl][..., 2] = np.clip(metal, 0.0, 1.0)
+
+    def size(name):
+        return REGIONS[name][3], REGIONS[name][2]
+
+    for k, (cart, rgb, word, lid_word) in enumerate((("green", GREEN, "GARBAGE", "GARBAGE"), ("blue", BLUE, "RECYCLING", "RECYCLE"))):
+        h, w = size(cart + "_side")
+        put(cart + "_side", _hdpe(rgb, 100 + 40 * k, h, w))
+        put(cart + "_front", _hdpe(rgb, 110 + 40 * k, h, w, stamp=_stamp_cart(h, w, word, k == 1)))
+        put(cart + "_lid", _hdpe(rgb, 120 + 40 * k, h, w, grime=0.25, stamp=_stamp_lid(h, w, lid_word, k == 1)))
+        put(cart + "_plain", _hdpe(rgb, 130 + 40 * k, 256, 256, grime=0.3))
+    h, w = size("yellow_side")
+    put("yellow_side", _hdpe(YELLOW, 200, h, w))
+    put("yellow_front", _hdpe(YELLOW, 210, h, w, stamp=_stamp_crate(h, w), stamp_rgb=(0.055, 0.060, 0.065)))
+    put("yellow_plain", _hdpe(YELLOW, 220, 256, 256, grime=0.3))
+    put("yellow_inner", _hdpe(tuple(c * 0.80 for c in YELLOW), 230, 256, 256, grime=1.3))
+    put("melted", _melted(300, *size("melted")))
+    put("steel_side", _painted_steel(400, *size("steel_side")))
+    h, w = size("steel_front")
+    put("steel_front", _painted_steel(410, h, w, stamp=_stamp_dumpster(h, w)))
+    put("steel_plain", _painted_steel(420, 256, 256, floor_rust=0.15))
+    put("black_lid", _ribbed_lid(500, *size("black_lid")))
+    put("black_plain", _hdpe((0.070, 0.072, 0.076), 510, 256, 256, grime=0.4))
+    for name, rgb in (("green", GREEN), ("blue", BLUE), ("yellow", YELLOW), ("steel", DUMPSTER_GREEN)):
+        albedo, relief, rough, metal, _ = _hdpe(tuple(c * 0.50 for c in rgb), 560, 128, 128, grime=0.0)
+        put(name + "_shade", (albedo, relief * 0.4, rough + 0.15, metal, 0.55))
+    put("hazard", _hazard(520, 256, 256))
+    put("tread", _tread(530, 256, 256))
+    put("sidewall", _rubber(540, 256, 256))
+    put("galv", _galvanised(550, 256, 256))
+    dark = np.zeros((256, 256), np.float32)
+    put("shadow", (np.full((256, 256, 3), 0.025, np.float32), dark, dark + 0.9, 0.0, dark + 0.3))
+    return alb, nor, orm
+
+
+# ============================================================================== geometry
+
+def _v(x, y, z):
+    return np.array((x, y, z), np.float64)
+
+
+def _unit(a):
+    return a / max(float(np.linalg.norm(a)), 1e-12)
+
+
+def _rot_x(deg):
+    c, s = math.cos(math.radians(deg)), math.sin(math.radians(deg))
+    return np.array(((1, 0, 0), (0, c, -s), (0, s, c)), np.float64)
+
+
+class Builder:
+    """Collects polygons. Everything is wound counter-clockwise seen from outside."""
+
+    def __init__(self, crease=CREASE_DEG):
+        self.crease = crease
+        self.verts = []
+        self.faces = []                 # vertex index tuples
+        self.uvs = []                   # one (u, v) per face corner
+        self.parts = []                 # (first face, name) of each closed part, for checking
+
+    def part(self, name):
+        self.parts.append((len(self.faces), name))
+
+    def vert(self, p):
+        self.verts.append(np.asarray(p, np.float64))
+        return len(self.verts) - 1
+
+    def face(self, idx, uvs):
+        self.faces.append(tuple(idx))
+        self.uvs.append(tuple(uvs))
+
+    def hexa(self, c, region, name="box", faces=None):
+        """A box from 8 corners: bottom ring CCW from above, then the top ring. `faces` maps a side to another region;
+        sides are bottom, top, and the four walls 0-3 that start at each bottom corner."""
+        self.part(name)
+        i = [self.vert(p) for p in c]
+        quads = {"bottom": (3, 2, 1, 0), "top": (4, 5, 6, 7), 0: (0, 1, 5, 4), 1: (1, 2, 6, 5), 2: (2, 3, 7, 6), 3: (3, 0, 4, 7)}
+        for key, q in quads.items():
+            r = (faces or {}).get(key, region)
+            p = [self.verts[i[k]] for k in q]
+            a, b = np.linalg.norm(p[1] - p[0]), np.linalg.norm(p[3] - p[0])
+            m = max(a, b, 1e-6)
+            a, b = a / m, b / m                                    # keep the texture's proportions
+            self.face([i[k] for k in q], [uv(r, 0, 0), uv(r, a, 0), uv(r, a, b), uv(r, 0, b)])
+
+    def box(self, centre, size, region, rot=None, name="box", faces=None):
+        hx, hy, hz = (s * 0.5 for s in size)
+        ring = [(-hx, -hy), (hx, -hy), (hx, hy), (-hx, hy)]
+        c = [_v(x, y, z) for z in (-hz, hz) for x, y in ring]
+        r = np.eye(3) if rot is None else rot
+        self.hexa([r @ p + np.asarray(centre) for p in c], region, name, faces)
+
+    def rib(self, a, b, out, width, height, region, v=(0.0, 1.0), taper=0.55):
+        """A moulded rib standing on a wall from a to b: drafted sides, sloped ends, open at the back. `v` is the height
+        in the texture at each end, so grime and rust on a rib line up with the wall it stands on."""
+        a, b, out = np.asarray(a), np.asarray(b), _unit(np.asarray(out))
+        along = b - a
+        length = float(np.linalg.norm(along))
+        d = along / length
+        side = np.cross(d, out)
+        w0, w1 = width * 0.5, width * 0.5 * taper
+        run = min(height * 1.05, length * 0.3)
+        sunk = out * 0.002
+        base = [a - side * w0 - sunk, a + side * w0 - sunk, b + side * w0 - sunk, b - side * w0 - sunk]
+        top = [a + d * run - side * w1 + out * height, a + d * run + side * w1 + out * height,
+               b - d * run + side * w1 + out * height, b - d * run - side * w1 + out * height]
+        i = [self.vert(p) for p in base + top]
+        u0 = (len(self.faces) * 0.137) % 0.8                       # no two ribs wear the same scratches
+        u1, u2 = u0 + 0.05, u0 + 0.12
+        v0, v1 = v
+        flank = FLANK.get(region, region)
+        for r, q, t in ((region, (4, 5, 6, 7), ((u1, v0), (u2, v0), (u2, v1), (u1, v1))),
+                        (flank, (1, 2, 6, 5), ((u2 + 0.05, v0), (u2 + 0.05, v1), (u2, v1), (u2, v0))),
+                        (flank, (3, 0, 4, 7), ((u0, v1), (u0, v0), (u1, v0), (u1, v1))),
+                        (region, (0, 1, 5, 4), ((u1, v0), (u2, v0), (u2, v0 + 0.03), (u1, v0 + 0.03))),
+                        (region, (2, 3, 7, 6), ((u2, v1), (u1, v1), (u1, v1 - 0.03), (u2, v1 - 0.03)))):
+            self.face([i[n] for n in q], [uv(r, *c) for c in t])
+
+    def tube(self, pts, radius, segs, region, name="tube"):
+        """Round bar through a list of points, mitred at the bends, capped."""
+        self.part(name)
+        pts = [np.asarray(p, np.float64) for p in pts]
+        dirs = [_unit(b - a) for a, b in zip(pts[:-1], pts[1:])]
+        ref = _v(0, 0, 1) if abs(dirs[0][2]) < 0.9 else _v(1, 0, 0)
+        rings = []
+        for k, p in enumerate(pts):
+            d = _unit(dirs[max(k - 1, 0)] + dirs[min(k, len(dirs) - 1)])
+            e = _unit(np.cross(ref, d))
+            f = np.cross(d, e)
+            bend = 1.0 / max(float(np.dot(d, dirs[min(k, len(dirs) - 1)])), 0.5)
+            rings.append([self.vert(p + (e * math.cos(math.tau * i / segs) + f * math.sin(math.tau * i / segs)) * radius
+                                    * (bend if 0 < k < len(pts) - 1 else 1.0)) for i in range(segs)])
+        for k in range(len(rings) - 1):
+            for i in range(segs):
+                j = (i + 1) % segs
+                u0, u1 = i / segs, (i + 1) / segs
+                self.face((rings[k][i], rings[k][j], rings[k + 1][j], rings[k + 1][i]),
+                          [uv(region, u0, k % 2), uv(region, u1, k % 2), uv(region, u1, (k + 1) % 2), uv(region, u0, (k + 1) % 2)])
+        cap = [(0.5 + 0.1 * math.cos(math.tau * i / segs), 0.5 + 0.1 * math.sin(math.tau * i / segs)) for i in range(segs)]
+        self.face(rings[0][::-1], [uv(region, *c) for c in cap[::-1]])
+        self.face(rings[-1], [uv(region, *c) for c in cap])
+
+    def lathe_x(self, centre, profile, segs, name="wheel"):
+        """Revolves (x, radius, region) rings about the X axis. A vertex sits exactly at the bottom, so a wheel touches
+        the ground at centre z - radius. The first and last rings are closed with a fan."""
+        assert segs % 4 == 0
+        self.part(name)
+        cx, cy, cz = centre
+        rings = []
+        for x, r, _ in profile:
+            rings.append([self.vert((cx + x, cy + r * math.cos(math.tau * i / segs), cz + r * math.sin(math.tau * i / segs)))
+                          for i in range(segs)])
+        rmax = max(r for _, r, _ in profile)
+        for k in range(len(rings) - 1):
+            (x0, r0, _), (x1, r1, region) = profile[k], profile[k + 1]
+            flat = abs(r1 - r0) > abs(x1 - x0)                     # a disc face: map it face on, else wrap it round
+            for i in range(segs):
+                j = (i + 1) % segs
+                if flat:
+                    def m(r, n):
+                        a = math.tau * n / segs
+                        return uv(region, 0.5 + 0.49 * r / rmax * math.cos(a), 0.5 + 0.49 * r / rmax * math.sin(a))
+                    t = [m(r0, i), m(r0, i + 1), m(r1, i + 1), m(r1, i)]
+                else:
+                    t = [uv(region, i / segs, 0), uv(region, (i + 1) / segs, 0), uv(region, (i + 1) / segs, 1), uv(region, i / segs, 1)]
+                self.face((rings[k][i], rings[k][j], rings[k + 1][j], rings[k + 1][i]), t)
+        for ring, (x, r, region), flip in ((rings[0], profile[0], True), (rings[-1], profile[-1], False)):
+            t = [uv(region, 0.5 + 0.3 * math.cos(math.tau * i / segs), 0.5 + 0.3 * math.sin(math.tau * i / segs)) for i in range(segs)]
+            self.face(ring[::-1] if flip else ring, t[::-1] if flip else t)
+
+    def loft(self, levels, mapper, name="loft", cap_bottom=None, cap_top=None):
+        """Skins rings of equal length, each CCW from above, from the first to the last. mapper(k, i) -> 4 uvs for the
+        quad between level k and k + 1 at ring segment i. Caps are regions for a planar-mapped fan."""
+        self.part(name)
+        rings = [[self.vert(p) for p in level] for level in levels]
+        n = len(rings[0])
+        for k in range(len(rings) - 1):
+            for i in range(n):
+                j = (i + 1) % n
+                self.face((rings[k][i], rings[k][j], rings[k + 1][j], rings[k + 1][i]), mapper(k, i))
+        for ring, region, flip in ((rings[0], cap_bottom, True), (rings[-1], cap_top, False)):
+            if region is None:
+                continue
+            p = np.array([self.verts[i] for i in ring])
+            lo, span = p.min(0), np.maximum(p.max(0) - p.min(0), 1e-6)
+            c = self.vert(p.mean(0))
+            t = [uv(region, 1.0 - (q[0] - lo[0]) / span[0], 1.0 - (q[1] - lo[1]) / span[1]) for q in p]
+            for i in range(n):
+                j = (i + 1) % n
+                a = (ring[j], ring[i], c) if flip else (ring[i], ring[j], c)
+                self.face(a, (t[j], t[i], uv(region, 0.5, 0.5)) if flip else (t[i], t[j], uv(region, 0.5, 0.5)))
+
+    def arrays(self):
+        """(verts, triangles, corner uvs) standing exactly on z = 0, with creases split so smooth shading stays crisp."""
+        v = np.array(self.verts)
+        tris, tuv = [], []
+        for f, t in zip(self.faces, self.uvs):
+            for k in range(1, len(f) - 1):
+                a, b, c = f[0], f[k], f[k + 1]
+                if np.linalg.norm(np.cross(v[b] - v[a], v[c] - v[a])) > 1e-9:
+                    tris.append((a, b, c))
+                    tuv.append((t[0], t[k], t[k + 1]))
+        tris, tuv = np.array(tris), np.array(tuv)
+        v[:, 2] -= v[np.unique(tris), 2].min()
+        v[np.abs(v[:, 2]) < 1e-7, 2] = 0.0
+
+        # Around each vertex, faces that meet across a soft edge share one copy of it; a crease starts another.
+        nrm = np.cross(v[tris[:, 1]] - v[tris[:, 0]], v[tris[:, 2]] - v[tris[:, 0]])
+        nrm /= np.linalg.norm(nrm, axis=1)[:, None]
+        limit = math.cos(math.radians(self.crease))
+        edges = {}
+        for f, t in enumerate(tris):
+            for k in range(3):
+                edges.setdefault((min(t[k], t[(k + 1) % 3]), max(t[k], t[(k + 1) % 3])), []).append(f)
+        parent = {(f, int(c)): (f, int(c)) for f, t in enumerate(tris) for c in t}
+
+        def root(a):
+            while parent[a] != a:
+                parent[a] = parent[parent[a]]
+                a = parent[a]
+            return a
+
+        for (a, b), fs in edges.items():
+            for g in fs[1:]:
+                if float(nrm[fs[0]] @ nrm[g]) > limit:
+                    for c in (int(a), int(b)):
+                        parent[root((g, c))] = root((fs[0], c))
+        ids, verts, out = {}, [], np.zeros_like(tris)
+        for f, t in enumerate(tris):
+            for k in range(3):
+                r = root((f, int(t[k])))
+                if r not in ids:
+                    ids[r] = len(verts)
+                    verts.append(v[t[k]])
+                out[f, k] = ids[r]
+        return np.array(verts), out, tuv
+
+
+# ------------------------------------------------------------------------------ rounded-rectangle sections
+
+def _section(w, d, r, z, nc=3, cy=0.0, extra=(), limit=None):
+    """Rounded rectangle, CCW from above, starting at the rear right corner. Order: rear-right arc, right wall, front-right
+    arc, front-left arc, left wall, rear-left arc. `extra` adds points on both side walls at those y.
+    limit = (y, half_width) pinches everything behind y to that half width, which is what makes room for the wheels."""
+    hw, hd = w * 0.5, d * 0.5
+    r = min(r, hw * 0.98, hd * 0.98)
+
+    def arc(sx, sy, a0):
+        return [(sx * (hw - r) + r * math.cos(math.radians(a0 + 90 * i / nc)),
+                 sy * (hd - r) + r * math.sin(math.radians(a0 + 90 * i / nc))) for i in range(nc + 1)]
+
+    ys = sorted(extra)
+    pts = arc(1, -1, 270) + [(hw, y) for y in ys] + arc(1, 1, 0) + arc(-1, 1, 90) + [(-hw, y) for y in reversed(ys)] + arc(-1, -1, 180)
+    out = []
+    for x, y in pts:
+        if limit is not None and y < limit[0]:
+            x = max(-limit[1], min(limit[1], x))
+        out.append(_v(x, y + cy, z))
+    return out
+
+
+def _wall_mapper(levels, side, front, v_of, nc=3, extra=0, front_width=None):
+    """UVs for a stack of _section rings: the flat front gets its own region, face on; both sides and the back wrap `side`."""
+    n = 4 * (nc + 1) + 2 * extra
+    right_end = 2 * nc + extra + 1                                 # segments 0 .. right_end - 1 are the right wall + corners
+    width = front_width or max(abs(l[right_end][0]) * 2 for l in levels)
+    run = []
+    for level in levels:
+        p = np.array(level)
+        seg = np.linalg.norm(np.roll(p, -1, 0) - p, axis=1)
+        right = np.concatenate([[0], np.cumsum(seg[:right_end])])
+        left = np.concatenate([[0], np.cumsum(seg[right_end + 1:n - 1])])
+        run.append((right / max(right[-1], 1e-9), left / max(left[-1], 1e-9)))
+
+    def mapper(k, i):
+        v0, v1 = v_of(k), v_of(k + 1)
+        if i == right_end:                                         # front
+            a, b = levels[k], levels[k + 1]
+            j = i + 1
+            return [uv(front, 0.5 - a[i][0] / width, v0), uv(front, 0.5 - a[j][0] / width, v0),
+                    uv(front, 0.5 - b[j][0] / width, v1), uv(front, 0.5 - b[i][0] / width, v1)]
+        if i == n - 1:                                             # back
+            a, b = levels[k], levels[k + 1]
+            return [uv(side, 0.5 + a[i][0] / width, v0), uv(side, 0.5 + a[0][0] / width, v0),
+                    uv(side, 0.5 + b[0][0] / width, v1), uv(side, 0.5 + b[i][0] / width, v1)]
+        s, o = (0, i) if i < right_end else (1, i - right_end - 1)
+        return [uv(side, run[k][s][o], v0), uv(side, run[k][s][o + 1], v0), uv(side, run[k + 1][s][o + 1], v1), uv(side, run[k + 1][s][o], v1)]
+
+    return mapper
+
+
+def _top_mapper(levels, region, n):
+    """Planar, from above, readable by someone standing at the front."""
+    p = np.concatenate([np.array(l) for l in levels])
+    lo, span = p.min(0), p.max(0) - p.min(0)
+
+    def at(q):
+        return uv(region, 1.0 - (q[0] - lo[0]) / span[0], 1.0 - (q[1] - lo[1]) / span[1])
+
+    return lambda k, i: [at(levels[k][i]), at(levels[k][(i + 1) % n]), at(levels[k + 1][(i + 1) % n]), at(levels[k + 1][i])]
+
+
+# ============================================================================== the bins
+
+def roll_cart(colour):
+    """65-gallon city roll-cart: 0.60 wide, 1.04 tall to the handle. Wheels and the two front feet carry it at z = 0."""
+    b = Builder()
+    side, front, lid, plain = colour + "_side", colour + "_front", colour + "_lid", colour + "_plain"
+    rim = 0.925
+
+    # --- body. Width, depth, corner radius by height; behind y = -0.07 the lower body is pinched in for the wheels.
+    def section(z, grow=0.0, pinch=None):
+        t = (z - 0.03) / (rim - 0.03)
+        w, d = 0.450 + 0.100 * t + grow, 0.500 + 0.110 * t + grow
+        return _section(w, d, 0.055 + 0.01 * t, z, extra=(-0.075, -0.065), limit=(-0.07, pinch) if pinch else None, cy=0.012 * t)
+
+    zs = [0.030, 0.052, 0.262, 0.292, 0.845, 0.852, 0.900, rim]
+    levels = [section(0.030, -0.030, 0.168), section(0.052, 0.0, 0.180), section(0.262, 0.0, 0.192), section(0.292),
+              section(0.845), section(0.852, 0.030), section(0.900, 0.034), section(rim, 0.016)]
+    b.loft(levels, _wall_mapper(levels, side, front, lambda k: zs[k] / rim, extra=2), "body", cap_bottom=plain, cap_top="shadow")
+
+    def wall(sx, sy, z, across=0.0):
+        """A point on the flat of a wall at height z, and that wall's outward direction."""
+        t = (z - 0.03) / (rim - 0.03)
+        hw, hd = 0.225 + 0.050 * t, 0.250 + 0.055 * t
+        return _v(sx * hw + (across if sy else 0), sy * hd + 0.012 * t + (across if sx else 0), z)
+
+    # --- moulded ribs: three down each side, two framing the print, three on the back
+    for sx in (-1, 1):
+        for y, lo in ((-0.150, 0.310), (0.030, 0.085), (0.165, 0.085)):
+            b.rib(wall(sx, 0, lo, y), wall(sx, 0, 0.835, y * 1.10), (sx, 0, -0.056), 0.034, 0.011, side, (lo / rim, 0.9))
+        b.rib(wall(0, 1, 0.085, sx * 0.158), wall(0, 1, 0.640, sx * 0.184), (0, 1, -0.075), 0.022, 0.009, side, (0.09, 0.69))
+    for x in (-0.11, 0.0, 0.11):
+        b.rib(wall(0, -1, 0.100, x), wall(0, -1, 0.830, x * 1.2), (0, -1, -0.048), 0.030, 0.010, side, (0.11, 0.9))
+
+    # --- lift pocket and galvanised catch bar across the front, which the truck's arm hooks
+    p = wall(0, 1, 0.728)
+    b.box((0, p[1] + 0.000, 0.728), (0.400, 0.010, 0.105), plain, name="lift pocket")
+    for z in (0.668, 0.788):
+        b.box((0, wall(0, 1, z)[1] + 0.012, z), (0.430, 0.036, 0.018), plain, name="lift lip")
+    for sx in (-1, 1):
+        b.box((sx * 0.206, p[1] + 0.012, 0.728), (0.018, 0.036, 0.104), plain, name="lift cheek")
+    b.tube([(-0.200, p[1] + 0.018, 0.738), (0.200, p[1] + 0.018, 0.738)], 0.0115, 8, "galv", "catch bar")
+
+    # --- front feet
+    for sx in (-1, 1):
+        c = [(sx * 0.130 - 0.050, 0.120, 0), (sx * 0.130 + 0.050, 0.120, 0), (sx * 0.130 + 0.050, 0.212, 0), (sx * 0.130 - 0.050, 0.212, 0)]
+        t = [(x + (0.006 if x > sx * 0.130 else -0.006), y + (0.008 if y > 0.15 else -0.008), 0.040) for x, y, _ in c]
+        b.hexa([_v(*q) for q in c + t], plain, "foot")
+
+    # --- axle and wheels: 9 in solid rubber on a plastic hub, tucked under the shoulder
+    wr, ay = 0.114, -0.232
+    b.tube([(-0.268, ay, wr), (0.268, ay, wr)], 0.0095, 8, "galv", "axle")
+    for sx in (-1, 1):
+        x = sx * 0.232
+        outer = [(-0.027, 0.030, "black_plain"), (-0.027, 0.070, "black_plain"), (-0.019, 0.074, "sidewall"), (-0.025, 0.104, "sidewall"),
+                 (-0.016, wr, "sidewall"), (0.016, wr, "tread"), (0.025, 0.104, "sidewall"), (0.019, 0.074, "sidewall"),
+                 (0.027, 0.070, "black_plain"), (0.027, 0.030, "black_plain"), (0.034, 0.024, "black_plain")]
+        # the hub boss faces outward on both sides
+        prof = outer if sx > 0 else [(-q, r, outer[min(n + 1, len(outer) - 1)][2]) for n, (q, r, _) in reversed(list(enumerate(outer)))]
+        b.lathe_x((x, ay, wr), prof, 16)
+
+    # --- lid: overlapping skirt, domed top, a panel step, and a lift lip at the front
+    def lid_ring(w, d, r, z, fall=0.0):
+        return [q - _v(0, 0, fall * (q[1] + 0.3) / 0.6) for q in _section(w, d, r, z, cy=0.014)]
+
+    levels = [lid_ring(0.580, 0.642, 0.070, 0.893), lid_ring(0.606, 0.668, 0.075, 0.890), lid_ring(0.610, 0.672, 0.078, 0.936),
+              lid_ring(0.586, 0.648, 0.075, 0.953, 0.004), lid_ring(0.500, 0.560, 0.070, 0.972, 0.010),
+              lid_ring(0.470, 0.530, 0.065, 0.967, 0.010), lid_ring(0.300, 0.350, 0.060, 0.975, 0.010)]
+    top = _top_mapper(levels, lid, 16)
+    skirt = _wall_mapper(levels, plain, plain, lambda k: (0.0, 0.1, 0.4, 0.5, 0.6, 0.7, 0.8)[k])
+    b.loft(levels, lambda k, i: skirt(k, i) if k < 2 else top(k, i), "lid", cap_bottom="shadow")
+    lo, hi = np.concatenate([np.array(l) for l in levels]).min(0), np.concatenate([np.array(l) for l in levels]).max(0)
+    ring = [len(b.verts) - 1 - 16 + i for i in range(16)]          # cap_bottom added one vertex after the last ring
+    c = b.vert(np.mean([b.verts[i] for i in ring], 0) + _v(0, 0, 0.002))
+    at = lambda q: uv(lid, 1.0 - (q[0] - lo[0]) / (hi[0] - lo[0]), 1.0 - (q[1] - lo[1]) / (hi[1] - lo[1]))
+    for i in range(16):
+        j = (i + 1) % 16
+        b.face((ring[i], ring[j], c), (at(b.verts[ring[i]]), at(b.verts[ring[j]]), at(b.verts[c])))
+    y0 = 0.014 + 0.336
+    b.hexa([_v(-0.130, y0 - 0.012, 0.902), _v(0.130, y0 - 0.012, 0.902), _v(0.110, y0 + 0.036, 0.896), _v(-0.110, y0 + 0.036, 0.896),
+            _v(-0.130, y0 - 0.012, 0.930), _v(0.130, y0 - 0.012, 0.930), _v(0.110, y0 + 0.036, 0.912), _v(-0.110, y0 + 0.036, 0.912)],
+           plain, "lift lip")
+
+    # --- hinge: knuckles on the lid and body, a steel pin through them
+    hy, hz = -0.338, 0.934
+    b.tube([(-0.225, hy, hz), (0.225, hy, hz)], 0.0065, 6, "galv", "hinge pin")
+    for x, w in ((-0.175, 0.050), (-0.060, 0.036), (0.060, 0.036), (0.175, 0.050)):
+        b.tube([(x - w / 2, hy, hz), (x + w / 2, hy, hz)], 0.0165, 8, plain, "knuckle")
+        b.box((x, hy + 0.022, hz + (0.006 if abs(x) < 0.1 else -0.014)), (w, 0.046, 0.016), plain, name="knuckle strap")
+
+    # --- push handle: a bar between two arms moulded out of the rear rim
+    for sx in (-1, 1):
+        x = sx * 0.232
+        b.hexa([_v(x - 0.016, -0.392, 0.992), _v(x + 0.016, -0.392, 0.992), _v(x + 0.016, -0.285, 0.855), _v(x - 0.016, -0.285, 0.855),
+                _v(x - 0.014, -0.398, 1.030), _v(x + 0.014, -0.398, 1.030), _v(x + 0.014, -0.285, 0.905), _v(x - 0.014, -0.285, 0.905)],
+               plain, "handle arm")
+    b.tube([(-0.262, -0.398, 1.020), (0.262, -0.398, 1.020)], 0.0175, 10, plain, "push handle")
+    return b
+
+
+def glass_curby():
+    """The yellow glass crate: open, flared, 0.59 over the handles, 0.37 deep, 0.335 tall. Stands on its whole base."""
+    b = Builder()
+    h = 0.335
+    outer = [(0.000, 0.424, 0.276, 0.045), (0.012, 0.440, 0.292, 0.050), (0.285, 0.484, 0.334, 0.055), (0.288, 0.512, 0.362, 0.062),
+             (0.326, 0.518, 0.368, 0.064), (h, 0.508, 0.358, 0.062)]
+    levels = [_section(w, d, r, z) for z, w, d, r in outer]
+    zs = [o[0] for o in outer]
+    b.loft(levels + [_section(0.484, 0.334, 0.055, h), _section(0.470, 0.320, 0.050, 0.280), _section(0.420, 0.272, 0.044, 0.020)],
+           (lambda wall, inner: lambda k, i: wall(k, i) if k < 5 else inner(k - 5, i))(
+               _wall_mapper(levels, "yellow_side", "yellow_front", lambda k: zs[k] / h),
+               _wall_mapper([levels[-1], _section(0.484, 0.334, 0.055, h), _section(0.470, 0.320, 0.050, 0.280), _section(0.420, 0.272, 0.044, 0.020)],
+                            "yellow_inner", "yellow_inner", lambda k: (1.0, 0.98, 0.82, 0.04)[k])),
+           "crate", cap_bottom="yellow_plain", cap_top="yellow_inner")
+
+    # --- wall ribs. The front keeps its middle clear for the stencil.
+    def wall(sx, sy, z, across):
+        t = (z - 0.012) / 0.273
+        return _v(sx * (0.220 + 0.022 * t) if sx else across, sy * (0.146 + 0.021 * t) if sy else across, z)
+
+    for sy, xs in ((1, (-0.166, 0.166)), (-1, (-0.155, -0.078, 0.0, 0.078, 0.155))):
+        for x in xs:
+            b.rib(wall(0, sy, 0.022, x * 0.94), wall(0, sy, 0.280, x * 1.04), (0, sy, -0.077), 0.024, 0.009, "yellow_side", (0.06, 0.84))
+    for sx in (-1, 1):
+        for y in (-0.092, 0.092):
+            b.rib(wall(sx, 0, 0.022, y * 0.94), wall(sx, 0, 0.280, y * 1.04), (sx, 0, -0.080), 0.024, 0.009, "yellow_side", (0.06, 0.84))
+        # --- carry handle: a dark hand-hole under a grip that stands off the rim on two cheeks
+        x = sx * 0.2385
+        b.box((x, 0, 0.246), (0.006, 0.118, 0.040), "shadow", name="hand hole")
+        b.box((sx * 0.262, 0, 0.283), (0.046, 0.150, 0.018), "yellow_plain", name="grip shelf")
+        b.tube([(sx * 0.281, -0.075, 0.276), (sx * 0.281, 0.075, 0.276)], 0.0125, 8, "yellow_plain", "grip")
+        for y in (-0.072, 0.072):
+            lo, hi = sx * 0.247, sx * 0.262
+            b.hexa([_v(lo - 0.010, y - 0.007, 0.222), _v(lo + 0.010, y - 0.007, 0.222), _v(lo + 0.010, y + 0.007, 0.222), _v(lo - 0.010, y + 0.007, 0.222),
+                    _v(hi - 0.024, y - 0.007, 0.282), _v(hi + 0.024, y - 0.007, 0.282), _v(hi + 0.024, y + 0.007, 0.282), _v(hi - 0.024, y + 0.007, 0.282)],
+                   "yellow_plain", "grip cheek")
+    return b
+
+
+def melted_slumped():
+    """A roll-cart after the fire next door: walls sagged into folds, the lid sunk in, plastic run out round the base."""
+    b = Builder(crease=75.0)
+    rng = np.random.default_rng(9917)
+    n = 32
+    ph = rng.uniform(0, math.tau, 9)
+
+    def ring(w, d, z, wob=0.03, fold=0.0, sag=0.0, lean=0.0, k=0):
+        """`fold` bulges the wall out on some sides only, and lifts or drops it there, so no crease runs level all round."""
+        out = []
+        for i in range(n):
+            a = math.tau * i / n
+            c, s = math.cos(a), math.sin(a)
+            sq = (abs(c) ** 5 + abs(s) ** 5) ** -0.2
+            f = 1 + wob * (0.55 * math.sin(3 * a + ph[0]) + 0.45 * math.sin(7 * a + ph[1]) + 0.3 * math.sin(12 * a + ph[2]))
+            f += fold * (0.5 + 0.5 * math.sin(2 * a + ph[3] + 1.9 * k)) * (0.75 + 0.25 * math.sin(5 * a + ph[4]))
+            dz = sag * (0.5 + 0.5 * math.sin(a + ph[5])) + 0.3 * sag * math.sin(3 * a + ph[6])
+            dz += 0.035 * (1 if fold or sag else 0) * math.sin(2 * a + ph[7] + 1.3 * k) * min(1.0, z / 0.2)
+            out.append(_v(c * sq * w * 0.5 * f + lean * 0.07, s * sq * d * 0.5 * f + lean * 0.10, max(z - dz, 0.0)))
+        return out
+
+    levels = [ring(0.590, 0.650, 0.000, 0.100), ring(0.606, 0.666, 0.007, 0.100), ring(0.545, 0.600, 0.022, 0.070), ring(0.455, 0.510, 0.055, 0.030),
+              ring(0.445, 0.495, 0.120, 0.025, 0.06, 0.0, 0.0, 0), ring(0.455, 0.510, 0.190, 0.030, 0.20, 0.010, 0.1, 1),
+              ring(0.465, 0.520, 0.265, 0.025, 0.03, 0.020, 0.2, 2), ring(0.475, 0.530, 0.340, 0.030, 0.22, 0.040, 0.35, 3),
+              ring(0.490, 0.545, 0.425, 0.025, 0.04, 0.070, 0.5, 4), ring(0.505, 0.560, 0.515, 0.030, 0.16, 0.110, 0.65, 5),
+              ring(0.535, 0.590, 0.610, 0.030, 0.05, 0.160, 0.8, 6), ring(0.580, 0.635, 0.690, 0.035, 0.03, 0.205, 0.9, 6),
+              ring(0.565, 0.620, 0.722, 0.035, 0.02, 0.215, 0.9, 6), ring(0.500, 0.550, 0.712, 0.040, 0.02, 0.210, 0.9, 6),
+              ring(0.380, 0.420, 0.630, 0.060, 0.05, 0.150, 0.9, 7), ring(0.190, 0.210, 0.540, 0.080, 0.05, 0.060, 0.9, 7)]
+    zs = [float(np.mean([q[2] for q in l])) for l in levels]
+    run = np.concatenate([[0], np.cumsum([abs(b1 - a1) + 0.02 for a1, b1 in zip(zs[:-1], zs[1:])])])
+    run /= run[-1]
+
+    def mapper(k, i):
+        u0, u1 = (abs(2 * ((j / n * 2) % 1.0) - 1) for j in (i, i + 1))     # there and back twice round, so no seam
+        return [uv("melted", u0, run[k]), uv("melted", u1, run[k]), uv("melted", u1, run[k + 1]), uv("melted", u0, run[k + 1])]
+
+    b.loft(levels, mapper, "slump", cap_bottom="melted", cap_top="melted")
+    # --- what is left of the axle, one wheel, and the handle hanging off the back
+    b.tube([(-0.25, -0.300, 0.060), (0.285, -0.305, 0.085)], 0.0095, 6, "galv", "axle")
+    b.lathe_x((0.262, -0.300, 0.088), [(-0.026, 0.040, "melted"), (-0.020, 0.082, "melted"), (0.014, 0.088, "melted"), (0.024, 0.070, "melted"),
+                                       (0.020, 0.030, "melted")], 12)
+    b.tube([(-0.235, -0.180, 0.520), (-0.215, -0.330, 0.560), (-0.060, -0.372, 0.490), (0.110, -0.366, 0.440), (0.225, -0.318, 0.500),
+            (0.240, -0.180, 0.480)], 0.0160, 6, "melted", "handle")
+    return b
+
+
+def dumpster_3yd():
+    """Front-load 3-yard steel box: 1.85 wide over the fork sleeves, 1.40 deep, 1.28 tall at the hinges, on four casters."""
+    b = Builder()
+    hw, back, front = 0.820, -0.640, 0.620                          # body half width, rear and front wall at the rim
+    floor, zb, zf = 0.165, 1.215, 1.020                             # floor; rim height at the back and at the front
+    foot = 0.540                                                    # front wall at the floor: it leans out toward the top
+
+    # --- box: bottom ring then top ring, CCW from above, starting rear left
+    c = [_v(-hw, back, floor), _v(hw, back, floor), _v(hw, foot, floor), _v(-hw, foot, floor),
+         _v(-hw, back, zb), _v(hw, back, zb), _v(hw, front, zf), _v(-hw, front, zf)]
+    b.part("body")
+    i = [b.vert(p) for p in c]
+    vz = lambda z: (z - floor) / (zb - floor)
+    b.face((i[3], i[2], i[1], i[0]), [uv("steel_plain", *t) for t in ((0, 1), (1, 1), (1, 0), (0, 0))])
+    b.face((i[4], i[5], i[6], i[7]), [uv("shadow", *t) for t in ((0, 0), (1, 0), (1, 1), (0, 1))])
+    b.face((i[0], i[1], i[5], i[4]), [uv("steel_side", *t) for t in ((0, 0), (1, 0), (1, 1), (0, 1))])
+    b.face((i[1], i[2], i[6], i[5]), [uv("steel_side", *t) for t in ((0, 0), (0.95, 0), (1, vz(zf)), (0, 1))])
+    b.face((i[2], i[3], i[7], i[6]), [uv("steel_front", *t) for t in ((0, 0), (1, 0), (1, 1), (0, 1))])
+    b.face((i[3], i[0], i[4], i[7]), [uv("steel_side", *t) for t in ((0.05, 0), (1, 0), (1, 1), (0, vz(zf)))])
+
+    def front_y(z):
+        return foot + (front - foot) * (z - floor) / (zf - floor)
+
+    # --- pressed ribs: closely spaced on the sides and back, framing the stencil at the front
+    lean = (0, 1, -(front - foot) / (zf - floor))
+    for x in (-0.700, 0.700):
+        b.rib((x, front_y(0.24), 0.24), (x, front_y(0.95), 0.95), lean, 0.075, 0.030, "steel_side", (vz(0.24), vz(0.95)))
+    b.rib((0.655, front_y(0.265), 0.265), (-0.655, front_y(0.265), 0.265), lean, 0.070, 0.028, "steel_side", (0.22, 0.26))
+    for x in np.linspace(-0.66, 0.66, 7):
+        b.rib((x, back, 0.24), (x, back, 1.14), (0, -1, 0), 0.085, 0.030, "steel_side", (vz(0.24), vz(1.14)))
+    for sx in (-1, 1):
+        for y in (-0.52, -0.34, -0.16, 0.02, 0.20, 0.38):
+            hi = zb + (zf - zb) * (y - back) / (front - back) - 0.075
+            b.rib((sx * hw, y, 0.24), (sx * hw, y, 0.555), (sx, 0, 0), 0.085, 0.028, "steel_side", (vz(0.24), vz(0.555)))
+            b.rib((sx * hw, y, 0.715), (sx * hw, y, hi), (sx, 0, 0), 0.085, 0.028, "steel_side", (vz(0.715), vz(hi)))
+
+    # --- rim: square tube all round the mouth
+    slope = math.degrees(math.atan2(zf - zb, front - back))
+    length = math.hypot(front - back, zf - zb) + 0.05
+    for sx in (-1, 1):
+        b.box((sx * (hw + 0.008), (back + front) / 2, (zb + zf) / 2 - 0.014), (0.052, length, 0.052), "steel_plain", _rot_x(slope), "side rim")
+    b.box((0, back - 0.008, zb - 0.014), (2 * hw + 0.060, 0.052, 0.052), "steel_plain", name="rear rim")
+    b.box((0, front + 0.008, zf - 0.014), (2 * hw + 0.060, 0.052, 0.052), "steel_plain", name="front rim")
+
+    # --- fork sleeves down both sides, nose tipped down a little, flared and dark at each mouth
+    for sx in (-1, 1):
+        x, r = sx * (hw + 0.0525), _rot_x(-1.6)
+        for dz, size in ((0.062, (0.103, 1.060, 0.010)), (-0.062, (0.103, 1.060, 0.010))):
+            b.box(_v(x, 0, 0.635) + r @ _v(0, 0, dz), size, "steel_plain", r, "sleeve plate")
+        b.box(_v(x + sx * 0.0465, 0, 0.635), (0.010, 1.060, 0.124), "steel_plain", r, "sleeve web")
+        b.box(_v(x - sx * 0.005, 0, 0.635), (0.088, 0.980, 0.112), "shadow", r, "sleeve bore")
+        for y in (-0.530, 0.530):
+            o = _v(x, 0, 0.635) + r @ _v(0, y, 0)
+            b.box(o + _v(0, 0, 0.072), (0.105, 0.045, 0.016), "steel_plain", r, "mouth")
+            b.box(o - _v(0, 0, 0.072), (0.105, 0.045, 0.016), "steel_plain", r, "mouth")
+
+    # --- corner posts, rubber bumpers, reflective tape
+    for sx in (-1, 1):
+        b.box((sx * (hw - 0.012), back + 0.006, 0.69), (0.060, 0.060, 1.02), "steel_plain", name="rear post")
+        t = math.degrees(math.atan2(front - foot, zf - floor))
+        b.box((sx * (hw - 0.012), front_y(0.59) - 0.004, 0.59), (0.060, 0.060, 0.84), "steel_plain", _rot_x(-t), "front post")
+        b.box((sx * (hw - 0.012), front_y(0.50) + 0.0285, 0.50), (0.050, 0.004, 0.34), "hazard", _rot_x(-t), "tape")
+        for y in (back - 0.018, front_y(0.215) + 0.022):
+            b.box((sx * (hw - 0.020), y, 0.215), (0.110, 0.062, 0.105), "sidewall", name="bumper")
+    # --- floor skids
+    for y in (-0.430, 0.330):
+        b.box((0, y, floor - 0.016), (2 * hw - 0.06, 0.120, 0.034), "steel_plain", name="skid")
+
+    # --- casters: plate, swivel, fork and a 5 in wheel whose lowest point is the ground
+    wr = 0.062
+    for sx in (-1, 1):
+        for y, trail in ((-0.430, -0.022), (0.330, 0.022)):
+            x = sx * 0.640
+            b.box((x, y, floor - 0.036), (0.110, 0.105, 0.010), "galv", name="caster plate")
+            b.box((x, y, floor - 0.048), (0.070, 0.070, 0.016), "galv", name="swivel")
+            for s in (-1, 1):
+                b.hexa([_v(x + s * 0.030 - 0.003, y + trail - 0.018, wr - 0.014), _v(x + s * 0.030 + 0.003, y + trail - 0.018, wr - 0.014),
+                        _v(x + s * 0.030 + 0.003, y + trail + 0.018, wr - 0.014), _v(x + s * 0.030 - 0.003, y + trail + 0.018, wr - 0.014),
+                        _v(x + s * 0.030 - 0.003, y - 0.032, floor - 0.054), _v(x + s * 0.030 + 0.003, y - 0.032, floor - 0.054),
+                        _v(x + s * 0.030 + 0.003, y + 0.032, floor - 0.054), _v(x + s * 0.030 - 0.003, y + 0.032, floor - 0.054)], "galv", "fork")
+            b.lathe_x((x, y + trail, wr), [(-0.021, 0.020, "galv"), (-0.021, 0.044, "galv"), (-0.018, wr, "sidewall"), (0.018, wr, "tread"),
+                                          (0.021, 0.044, "sidewall"), (0.021, 0.020, "galv")], 12, "caster wheel")
+
+    # --- twin lids, hinged along the back, lying on the rim
+    hinge_y, hinge_z = back - 0.030, zb + 0.040
+    b.tube([(-hw - 0.02, hinge_y, hinge_z), (hw + 0.02, hinge_y, hinge_z)], 0.0120, 8, "galv", "hinge rod")
+    for sx, lift in ((-1, 0.0), (1, 0.55)):                         # one lid never quite shuts
+        x0, lw, ld = sx * 0.4225, 0.825, 1.352
+        r = _rot_x(slope + lift)
+        o = _v(x0, hinge_y, hinge_z)
+        at = lambda x, y, z: o + r @ _v(x, y, z)
+        b.hexa([at(-lw / 2, -0.008, -0.010), at(lw / 2, -0.008, -0.010), at(lw / 2, ld, -0.010), at(-lw / 2, ld, -0.010),
+                at(-lw / 2, -0.008, 0.012), at(lw / 2, -0.008, 0.012), at(lw / 2, ld, 0.010), at(-lw / 2, ld, 0.010)],
+               "black_plain", "lid", {"top": "black_lid", "bottom": "black_plain"})
+        up = r @ _v(0, 0, 1)
+        for x in np.linspace(-0.33, 0.33, 5):
+            b.rib(at(x, 0.075, 0.012), at(x, ld - 0.085, 0.010), up, 0.088, 0.024, "black_lid", taper=0.62)
+        b.rib(at(-lw / 2 + 0.03, ld - 0.030, 0.010), at(lw / 2 - 0.03, ld - 0.030, 0.010), up, 0.036, 0.020, "black_plain")
+        b.hexa([at(-lw / 2, ld - 0.008, -0.058), at(lw / 2, ld - 0.008, -0.058), at(lw / 2, ld + 0.008, -0.058), at(-lw / 2, ld + 0.008, -0.058),
+                at(-lw / 2, ld - 0.010, 0.010), at(lw / 2, ld - 0.010, 0.010), at(lw / 2, ld + 0.008, 0.010), at(-lw / 2, ld + 0.008, 0.010)],
+               "black_plain", "lid apron")
+        b.tube([at(-0.085, ld + 0.004, -0.022), at(-0.075, ld + 0.034, -0.022), at(0.075, ld + 0.034, -0.022), at(0.085, ld + 0.004, -0.022)],
+               0.0085, 6, "black_plain", "lid pull")
+        for x in (-0.30, 0.0, 0.30):
+            b.tube([at(x - 0.045, 0, 0), at(x + 0.045, 0, 0)], 0.0225, 8, "black_plain", "lid knuckle")
+    return b
+
+
+def build_all():
+    """Every mesh of the kit, by the name the game looks it up under."""
+    return {
+        "Bin_Trash_DarkGreen": roll_cart("green"),
+        "Bin_Recycle_LightBlue": roll_cart("blue"),
+        "Bin_Glass_Curby": glass_curby(),
+        "Bin_Melted_Slumped": melted_slumped(),
+        "Dumpster_Commercial_3yd": dumpster_3yd(),
+    }
+
+
+# ============================================================================== Blender side
+
+def _save_png(rgb, path, srgb=False):
+    h, w = rgb.shape[:2]
+    rgba = np.concatenate([np.asarray(rgb, np.float32), np.ones((h, w, 1), np.float32)], -1)
     im = bpy.data.images.new(path.stem, width=w, height=h, alpha=True)
     im.colorspace_settings.name = "sRGB" if srgb else "Non-Color"
-    im.pixels.foreach_set(np.flipud(arr).ravel().astype(np.float32))
+    im.pixels.foreach_set(np.flipud(rgba).ravel())
     im.filepath_raw = str(path)
     im.file_format = "PNG"
     im.save()
@@ -105,560 +1101,19 @@ def _save_png(rgb_or_rgba, path, srgb=False):
     return path
 
 
-# ============================================================================== per-cell painting
+def make_object(name, builder, material):
+    verts, tris, tuv = builder.arrays()
+    me = bpy.data.meshes.new(name)
+    me.from_pydata([tuple(map(float, p)) for p in verts], [], [tuple(map(int, t)) for t in tris])
+    me.polygons.foreach_set("use_smooth", [True] * len(tris))         # creases are already split
+    layer = me.uv_layers.new(name="UVMap")
+    layer.data.foreach_set("uv", tuv.astype(np.float32).ravel())
+    me.materials.append(material)
+    me.update()
+    ob = bpy.data.objects.new(name, me)
+    bpy.context.scene.collection.objects.link(ob)
+    return ob
 
-def _plastic_body(base_rgb, seed, scratch=0.18, darken_edge=False):
-    """Dense ribbed HDPE with molded sheen. Returns (albedo, height) in CELL x CELL."""
-    n = _noise(seed, 4, 4)
-    fine = _noise(seed + 9, 80, 80, 1)
-    # Vertical molded ribs running down the cell (the body roll-cart reinforcement pattern)
-    u = (np.arange(CELL) + 0.5) / CELL
-    rib = 0.5 + 0.5 * np.cos(u * math.tau * 14.0)
-    rib2 = np.tile(rib, (CELL, 1))
-    scratches = np.clip((fine - (1.0 - scratch)) / max(scratch, 1e-3), 0.0, 1.0)
-    tint = 0.88 + 0.22 * n - 0.10 * rib2 + 0.05 * fine - 0.18 * scratches
-    rgb = np.clip(np.stack([base_rgb[0] * tint, base_rgb[1] * tint, base_rgb[2] * tint], -1), 0.04, 1.0)
-    h = 0.5 + 0.18 * (rib2 - 0.5) + 0.06 * (n - 0.5) + 0.03 * fine - 0.12 * scratches
-    if darken_edge:
-        v = ((np.arange(CELL) + 0.5) / CELL)[:, None]
-        edge = np.clip(np.abs(v - 0.5) * 2.0 - 0.85, 0.0, 1.0) * 6.0
-        rgb *= np.clip(1.0 - edge * 0.25, 0.4, 1.0)[..., None]
-    return rgb.astype(np.float32), h.astype(np.float32), (0.42 + 0.12 * (1.0 - rib2) + 0.16 * scratches).astype(np.float32)
-
-
-def _lid_hdpe(base_rgb, seed):
-    n = _noise(seed, 6, 2)
-    fine = _noise(seed + 3, 60, 60, 1)
-    v = ((np.arange(CELL) + 0.5) / CELL)[:, None]
-    stripe = 0.5 + 0.5 * np.sin(v * math.tau * 3.0)
-    tint = 0.90 + 0.18 * n - 0.05 * stripe + 0.04 * fine
-    rgb = np.clip(np.stack([base_rgb[0] * tint, base_rgb[1] * tint, base_rgb[2] * tint], -1), 0.05, 1.0)
-    h = 0.5 + 0.06 * (n - 0.5) + 0.02 * fine
-    r = (0.48 + 0.12 * n).astype(np.float32)
-    return rgb.astype(np.float32), h, r
-
-
-def _wheel_rubber(seed):
-    n = _noise(seed, 5, 5)
-    fine = _noise(seed + 2, 140, 140, 1)
-    tread = 0.5 + 0.5 * np.sin(((np.arange(CELL) + 0.5) / CELL) * math.tau * 18.0)
-    tread2 = np.tile(tread, (CELL, 1))
-    tint = 0.35 + 0.18 * n - 0.10 * tread2 + 0.04 * fine
-    rgb = np.stack([tint * 0.95, tint * 0.95, tint * 1.0], -1) + 0.02
-    h = 0.5 + 0.18 * (tread2 - 0.5) + 0.04 * (n - 0.5)
-    return rgb.astype(np.float32), h.astype(np.float32), np.full((CELL, CELL), 0.86, np.float32)
-
-
-def _axle_steel(seed):
-    n = _noise(seed, 4, 40, 2)
-    fine = _noise(seed + 7, 160, 160, 1)
-    tint = 0.62 + 0.28 * n + 0.10 * fine
-    rgb = np.stack([tint * 1.0, tint * 1.02, tint * 1.05], -1)
-    h = 0.5 + 0.10 * (n - 0.5) + 0.04 * fine
-    return rgb.astype(np.float32), h.astype(np.float32), (0.38 + 0.12 * (1.0 - n)).astype(np.float32)
-
-
-def _dumpster_steel(seed):
-    """Weathered corrugated dark-forest-green welded steel with rust flecks."""
-    n = _noise(seed, 5, 5)
-    fine = _noise(seed + 3, 200, 200, 1)
-    # Corrugated ripples down the cell length
-    v = ((np.arange(CELL) + 0.5) / CELL)[:, None]
-    corr = 0.5 + 0.5 * np.cos(v * math.tau * 9.0)
-    corr2 = np.broadcast_to(corr, (CELL, CELL))
-    rust = np.clip((fine - 0.72) * 5.0, 0.0, 1.0)
-    base = np.array((0.16, 0.26, 0.19), np.float32) * (0.80 + 0.40 * n - 0.12 * corr2)[..., None]
-    base = base + np.array((0.04, 0.02, 0.01), np.float32) * fine[..., None]
-    # Rust patches
-    rust_col = np.array((0.42, 0.20, 0.09), np.float32)
-    rgb = np.clip(_mix(base, np.broadcast_to(rust_col, base.shape), rust * 0.75), 0.06, 1.0)
-    h = 0.5 + 0.22 * (corr2 - 0.5) + 0.05 * (n - 0.5) + 0.06 * fine - 0.08 * rust
-    rough = (0.52 + 0.20 * rust + 0.08 * (1.0 - corr2)).astype(np.float32)
-    return rgb.astype(np.float32), h.astype(np.float32), rough
-
-
-def _hazard_stripe(seed):
-    """Yellow-and-black 45 degree hazard stripes with weathered chips."""
-    u = (np.arange(CELL) + 0.5) / CELL
-    v = ((np.arange(CELL) + 0.5) / CELL)[:, None]
-    diag = (u + v) * 3.5
-    stripe = 0.5 + 0.5 * np.sign(np.sin(diag * math.tau))
-    stripe2 = np.broadcast_to(stripe, (CELL, CELL))
-    yel = np.array((0.94, 0.72, 0.10), np.float32)
-    blk = np.array((0.08, 0.08, 0.09), np.float32)
-    rgb = _mix(np.broadcast_to(blk, (CELL, CELL, 3)), np.broadcast_to(yel, (CELL, CELL, 3)), stripe2)
-    wear = np.clip((_noise(seed, 30, 30, 2) - 0.66) * 4.5, 0.0, 1.0)
-    rgb = np.clip(_mix(rgb, np.full((CELL, CELL, 3), 0.18, np.float32), wear * 0.4), 0.05, 1.0)
-    h = 0.5 + 0.04 * (stripe2 - 0.5) + 0.06 * wear
-    return rgb.astype(np.float32), h.astype(np.float32), np.full((CELL, CELL), 0.58, np.float32)
-
-
-def _melted_hdpe(seed):
-    """Charred slumped HDPE: drooping ripples, blistered bubbles, scorch mottling."""
-    n = _noise(seed, 6, 6, 3)
-    fine = _noise(seed + 11, 90, 90, 2)
-    bubbles = _noise(seed + 17, 22, 22, 2)
-    scorch = np.clip((_noise(seed + 19, 4, 4) - 0.38) * 2.0, 0.0, 1.0)
-    base_dark = np.array((0.10, 0.12, 0.10), np.float32)
-    base_green = np.array((0.14, 0.20, 0.13), np.float32)
-    rgb = _mix(np.broadcast_to(base_green, (CELL, CELL, 3)),
-               np.broadcast_to(base_dark, (CELL, CELL, 3)),
-               scorch * 0.80 + 0.12 * fine)
-    # Gloss highlights on the blistered bubbles
-    hi = np.clip(bubbles - 0.60, 0.0, 1.0) * 3.0
-    rgb = np.clip(rgb + hi[..., None] * 0.18, 0.05, 1.0)
-    h = 0.5 + 0.12 * (n - 0.5) + 0.20 * (bubbles - 0.5) + 0.04 * fine
-    rough = (0.18 + 0.30 * scorch + 0.12 * (1.0 - bubbles)).astype(np.float32)
-    return rgb.astype(np.float32), h.astype(np.float32), rough
-
-
-def _decal_arrows(seed):
-    """White chasing-arrows decal centred on a pale-blue plastic base."""
-    rgb = np.ones((CELL, CELL, 3), np.float32) * np.array((0.74, 0.82, 0.90), np.float32)
-    u = (np.arange(CELL) + 0.5) / CELL - 0.5
-    v = ((np.arange(CELL) + 0.5) / CELL - 0.5)[:, None]
-    d = np.sqrt(u * u + v * v)
-    ring = np.clip(1.0 - np.abs(d - 0.32) / 0.04, 0.0, 1.0)
-    a = np.arctan2(v, u)
-    three = ((np.sin(a * 3.0) + 1.0) * 0.5)
-    arrow = np.clip(ring * (three > 0.55), 0.0, 1.0).astype(np.float32)
-    rgb = _mix(rgb, np.ones_like(rgb), arrow * 0.95)
-    h = 0.5 + 0.04 * arrow
-    r = (0.42 + 0.06 * (1.0 - arrow)).astype(np.float32)
-    return rgb, h, r
-
-
-def _glass_label(seed):
-    """Yellow HDPE base with painted 'GLASS ONLY' emblem band."""
-    n = _noise(seed, 5, 5)
-    rgb = np.ones((CELL, CELL, 3), np.float32) * np.array((0.96, 0.78, 0.14), np.float32) * (0.90 + 0.20 * n)[..., None]
-    v = ((np.arange(CELL) + 0.5) / CELL)[:, None]
-    band = np.clip(1.0 - np.abs(v - 0.5) / 0.14, 0.0, 1.0)
-    # Painted 'GLASS ONLY' rectangle (solid plate; decal block reads as pure black lettering panel)
-    u = (np.arange(CELL) + 0.5) / CELL
-    letters = np.clip(1.0 - np.abs(u - 0.5) / 0.38, 0.0, 1.0) * band
-    mark = (letters > 0.28).astype(np.float32)
-    rgb = _mix(rgb, np.full((CELL, CELL, 3), 0.10, np.float32), mark * 0.78)
-    h = 0.5 + 0.03 * n + 0.02 * mark
-    r = (0.45 + 0.08 * (1.0 - mark)).astype(np.float32)
-    return rgb.astype(np.float32), h.astype(np.float32), r
-
-
-def build_atlas():
-    alb = np.zeros((SIZE, SIZE, 3), np.float32)
-    hgt = np.zeros((SIZE, SIZE), np.float32)
-    rgh = np.full((SIZE, SIZE), 0.6, np.float32)
-    met = np.zeros((SIZE, SIZE), np.float32)
-    ao = np.ones((SIZE, SIZE), np.float32)
-
-    def paint(name, rgb, h, r, m=0.0, a=1.0):
-        cx, cy = CELLS[name]
-        sl = np.s_[cy * CELL:(cy + 1) * CELL, cx * CELL:(cx + 1) * CELL]
-        alb[sl] = np.clip(rgb, 0.04, 1.0)
-        hgt[sl] = h
-        rgh[sl] = np.clip(r, 0.04, 0.99)
-        met[sl] = m
-        ao[sl] = a
-
-    # Cart body paints (forest green, sky blue, sun yellow)
-    paint("green_hdpe",  *_plastic_body((0.10, 0.34, 0.20), seed=11))
-    paint("blue_hdpe",   *_plastic_body((0.52, 0.72, 0.90), seed=13))
-    paint("yellow_hdpe", *_plastic_body((0.96, 0.78, 0.14), seed=17))
-    paint("melted_hdpe", *_melted_hdpe(seed=23))
-
-    paint("lid_dark", *_lid_hdpe((0.07, 0.18, 0.10), seed=31))
-    paint("decal_arrows", *_decal_arrows(seed=37))
-    paint("wheel_rubber", *_wheel_rubber(seed=41), m=0.04)
-    paint("axle_steel", *_axle_steel(seed=43), m=0.78)
-
-    paint("dumpster_steel", *_dumpster_steel(seed=47), m=0.42)
-    paint("hazard_stripe", *_hazard_stripe(seed=53), m=0.18)
-    paint("lid_hdpe_dark", *_lid_hdpe((0.09, 0.09, 0.10), seed=59))
-    paint("glass_label", *_glass_label(seed=61))
-
-    # Blow out the minimum: every 256 x 256 cell must have a max RGB channel >= 230/255 so the verifier passes.
-    for (cx, cy) in CELLS.values():
-        sl = np.s_[cy * CELL:(cy + 1) * CELL, cx * CELL:(cx + 1) * CELL]
-        block = alb[sl]
-        top = float(block.max())
-        if top < (232.0 / 255.0):
-            gain = (240.0 / 255.0) / max(top, 1e-3)
-            alb[sl] = np.clip(block * gain, 0.04, 1.0)
-
-    nor = _height_to_normal(hgt, strength=4.0)
-    orm = np.stack([ao, rgh, met], -1)
-    alb_path = _save_png(alb, TMP / "v15g_atlas_albedo.png", srgb=True)
-    nor_path = _save_png(nor, TMP / "v15g_atlas_normal.png", srgb=False)
-    orm_path = _save_png(orm, TMP / "v15g_atlas_orm.png", srgb=False)
-    return alb_path, nor_path, orm_path
-
-
-# ============================================================================== UV helpers
-
-PAD = 0.04
-
-
-def uv(cell_name, u, v):
-    """0..1 inside the cell, kept off the cell edges so mipmaps don't bleed."""
-    cx, cy = CELLS[cell_name]
-    fu = PAD + (1.0 - 2.0 * PAD) * (u % 1.0001)
-    fv = PAD + (1.0 - 2.0 * PAD) * (v % 1.0001)
-    return ((cx + fu) / COLS, 1.0 - (cy + 1 - fv) / ROWS)
-
-
-# ============================================================================== mesh builders
-
-class Builder:
-    def __init__(self):
-        self.bm = bmesh.new()
-        self.uv_layer = self.bm.loops.layers.uv.new("UVMap")
-
-    def add_face(self, verts, uvs, smooth=True):
-        try:
-            f = self.bm.faces.new(verts)
-        except ValueError:
-            return None
-        f.smooth = smooth
-        for lp, uv_pair in zip(f.loops, uvs):
-            lp[self.uv_layer].uv = uv_pair
-        return f
-
-    def add_box(self, frame, size, cell, smooth=False):
-        hx, hy, hz = (s * 0.5 for s in size)
-        corners = [(x, y, z) for x in (-hx, hx) for y in (-hy, hy) for z in (-hz, hz)]
-        verts = [self.bm.verts.new(frame @ Vector(c)) for c in corners]
-        faces = [(0, 1, 3, 2), (4, 6, 7, 5), (0, 4, 5, 1), (2, 3, 7, 6), (0, 2, 6, 4), (1, 5, 7, 3)]
-        uvs = [(0, 0), (1, 0), (1, 1), (0, 1)]
-        for q in faces:
-            self.add_face([verts[i] for i in q], [uv(cell, *c) for c in uvs], smooth)
-
-    def add_panel(self, frame, size, cell, u_tile=1.0, v_tile=1.0, smooth=True):
-        """Thin flat quad panel (XZ plane; thickness along Y). Useful for sides, lids, hazard stripes."""
-        hx, hy, hz = (s * 0.5 for s in size)
-        corners = [(x, y, z) for x in (-hx, hx) for y in (-hy, hy) for z in (-hz, hz)]
-        verts = [self.bm.verts.new(frame @ Vector(c)) for c in corners]
-        faces = [(0, 1, 3, 2), (4, 6, 7, 5), (0, 4, 5, 1), (2, 3, 7, 6), (0, 2, 6, 4), (1, 5, 7, 3)]
-        for q in faces:
-            self.add_face([verts[i] for i in q],
-                          [uv(cell, 0, 0), uv(cell, u_tile, 0), uv(cell, u_tile, v_tile), uv(cell, 0, v_tile)],
-                          smooth)
-
-    def add_cyl(self, frame, radius, height, segs, cell, smooth=True, u_span=1.0, v_span=1.0):
-        rings = []
-        for h in (0.0, height):
-            ring = [self.bm.verts.new(frame @ Vector((math.cos(math.tau * k / segs) * radius,
-                                                      math.sin(math.tau * k / segs) * radius,
-                                                      h))) for k in range(segs)]
-            rings.append(ring)
-        for k in range(segs):
-            q = (k + 1) % segs
-            self.add_face(
-                (rings[0][k], rings[0][q], rings[1][q], rings[1][k]),
-                (uv(cell, k / segs * u_span, 0.0), uv(cell, (k + 1) / segs * u_span, 0.0),
-                 uv(cell, (k + 1) / segs * u_span, v_span), uv(cell, k / segs * u_span, v_span)),
-                smooth,
-            )
-        # caps (one central fan per cap, flat shaded)
-        for i, ring in enumerate(rings):
-            c = self.bm.verts.new(frame @ Vector((0, 0, 0.0 if i == 0 else height)))
-            for k in range(segs):
-                q = (k + 1) % segs
-                verts = (ring[q], ring[k], c) if i == 0 else (ring[k], ring[q], c)
-                self.add_face(verts,
-                              (uv(cell, 0.5 + 0.4 * math.cos(math.tau * k / segs), 0.5 + 0.4 * math.sin(math.tau * k / segs)),
-                               uv(cell, 0.5 + 0.4 * math.cos(math.tau * (k + 1) / segs), 0.5 + 0.4 * math.sin(math.tau * (k + 1) / segs)),
-                               uv(cell, 0.5, 0.5)),
-                              False)
-        return rings
-
-    def finish(self, name, material, lift_to_y0=True, weld=True):
-        if weld:
-            bmesh.ops.remove_doubles(self.bm, verts=self.bm.verts, dist=1e-4)
-        bmesh.ops.triangulate(self.bm, faces=self.bm.faces)
-        if lift_to_y0:
-            low = min(v.co.z for v in self.bm.verts)
-            for v in self.bm.verts:
-                v.co.z -= low
-        me = bpy.data.meshes.new(name)
-        self.bm.to_mesh(me)
-        self.bm.free()
-        me.materials.append(material)
-        ob = bpy.data.objects.new(name, me)
-        bpy.context.scene.collection.objects.link(ob)
-        return ob
-
-
-def _frame(tx=0.0, ty=0.0, tz=0.0, rx=0.0, ry=0.0, rz=0.0):
-    return (Matrix.Translation((tx, ty, tz))
-            @ Matrix.Rotation(rz, 4, "Z")
-            @ Matrix.Rotation(ry, 4, "Y")
-            @ Matrix.Rotation(rx, 4, "X"))
-
-
-def roll_cart(name, body_cell, lid_cell, decal_cell, material, scorched=False):
-    """
-    A Portland 60-gal curbside roll-cart. Body is an extruded tapered box shell with molded ribs baked into
-    the texture; lid is a thin angled quad; two black rubber wheels sit on a steel axle at the rear; a
-    tubular bar handle spans the back above the wheels. Height 1.04 m, 0.60 W x 0.70 D. Blender Z is up.
-    +Y points to the street (front of cart, where the lid opens); -Y is the wheel/handle end (the house).
-    """
-    b = Builder()
-
-    # --- body shell: trapezoid (top 0.60 W x 0.70 D, bottom 0.53 W x 0.62 D)
-    # Real Portland 60-gal = 1.04 m total; body reaches ~0.88, lid tilted 5 deg brings lip to ~1.04.
-    top_w, top_d, bot_w, bot_d = 0.60, 0.66, 0.53, 0.60
-    H = 0.96
-    base_z = 0.00
-    # bottom corners (Z up)
-    bc = [(-bot_w / 2, -bot_d / 2, base_z), (bot_w / 2, -bot_d / 2, base_z),
-          (bot_w / 2,  bot_d / 2, base_z), (-bot_w / 2,  bot_d / 2, base_z)]
-    tc = [(-top_w / 2, -top_d / 2, H), (top_w / 2, -top_d / 2, H),
-          (top_w / 2,  top_d / 2, H), (-top_w / 2,  top_d / 2, H)]
-    vb = [b.bm.verts.new(p) for p in bc]
-    vt = [b.bm.verts.new(p) for p in tc]
-    # four side panels
-    for i in range(4):
-        q = (i + 1) % 4
-        b.add_face((vb[i], vb[q], vt[q], vt[i]),
-                   (uv(body_cell, 0.05, 0.02), uv(body_cell, 0.95, 0.02),
-                    uv(body_cell, 0.95, 0.98), uv(body_cell, 0.05, 0.98)),
-                   smooth=True)
-    # bottom cap (face points down — keep winding so outward = -Z)
-    b.add_face((vb[0], vb[3], vb[2], vb[1]),
-               (uv(body_cell, 0.05, 0.05), uv(body_cell, 0.95, 0.05),
-                uv(body_cell, 0.95, 0.20), uv(body_cell, 0.05, 0.20)),
-               smooth=False)
-    # inset rim ring around the lid opening (darker HDPE lid cell)
-    inset = 0.03
-    rim_top = [b.bm.verts.new(Vector((tc[i][0] * (1 - inset / top_w),
-                                      tc[i][1] * (1 - inset / top_d),
-                                      H - 0.005))) for i in range(4)]
-    for i in range(4):
-        q = (i + 1) % 4
-        b.add_face((vt[i], vt[q], rim_top[q], rim_top[i]),
-                   (uv(lid_cell, 0.05, 0.05), uv(lid_cell, 0.95, 0.05),
-                    uv(lid_cell, 0.95, 0.15), uv(lid_cell, 0.05, 0.15)),
-                   smooth=False)
-
-    # --- recycling chasing-arrows decal patch on the front (+Y face)
-    if decal_cell is not None:
-        fr = _frame(0, top_d / 2 + 0.002, 0.60, rx=-math.pi / 2)
-        dw, dh = 0.34, 0.34
-        p0 = fr @ Vector((-dw / 2, -dh / 2, 0.0)); p1 = fr @ Vector((dw / 2, -dh / 2, 0.0))
-        p2 = fr @ Vector((dw / 2,  dh / 2, 0.0)); p3 = fr @ Vector((-dw / 2,  dh / 2, 0.0))
-        v0, v1, v2, v3 = (b.bm.verts.new(p) for p in (p0, p1, p2, p3))
-        b.add_face((v0, v1, v2, v3),
-                   (uv(decal_cell, 0.02, 0.02), uv(decal_cell, 0.98, 0.02),
-                    uv(decal_cell, 0.98, 0.98), uv(decal_cell, 0.02, 0.98)),
-                   smooth=True)
-
-    # --- hinged lid: a single angled quad tilted ~5 deg, hinged at back (-Y)
-    lid_w, lid_d = top_w + 0.02, top_d + 0.02
-    tilt = math.radians(5.0)
-    hinge = Vector((0, -lid_d / 2, H + 0.01))
-    # Local lid plane: X span = width, Y span = 0..lid_d from hinge toward front (+Y), Z = 0 at hinge.
-    # Positive rotation about X axis lifts +Y end upward (tilted open toward street).
-    fr_lid = Matrix.Translation(hinge) @ Matrix.Rotation(tilt, 4, "X")
-    lp0 = fr_lid @ Vector((-lid_w / 2, 0.0, 0.0))
-    lp1 = fr_lid @ Vector((lid_w / 2,  0.0, 0.0))
-    lp2 = fr_lid @ Vector((lid_w / 2,  lid_d, 0.005))
-    lp3 = fr_lid @ Vector((-lid_w / 2, lid_d, 0.005))
-    lv = [b.bm.verts.new(p) for p in (lp0, lp1, lp2, lp3)]
-    b.add_face((lv[0], lv[1], lv[2], lv[3]),
-               (uv(lid_cell, 0.05, 0.08), uv(lid_cell, 0.95, 0.08),
-                uv(lid_cell, 0.95, 0.92), uv(lid_cell, 0.05, 0.92)),
-               smooth=True)
-    # underside
-    b.add_face((lv[3], lv[2], lv[1], lv[0]),
-               (uv(lid_cell, 0.05, 0.08), uv(lid_cell, 0.95, 0.08),
-                uv(lid_cell, 0.95, 0.20), uv(lid_cell, 0.05, 0.20)),
-               smooth=False)
-
-    # --- two black rubber wheels at back (-Y), each 0.19 m diameter, spinning about X axis
-    for side in (-1, 1):
-        wx = side * (top_w / 2 - 0.02)
-        # add_cyl builds rings in local XY with axis along local Z. Rotate so Z-axis aligns to world X.
-        wheel_frame = Matrix.Translation(Vector((wx - 0.02 * side, -top_d / 2 - 0.02, 0.095))) @ Matrix.Rotation(math.pi / 2, 4, "Y")
-        b.add_cyl(wheel_frame, radius=0.095, height=0.04 * side, segs=12,
-                  cell="wheel_rubber", u_span=1.0, v_span=0.8)
-
-    # --- steel axle spanning the two wheels (along world X)
-    axle_frame = Matrix.Translation(Vector((-top_w / 2 + 0.03, -top_d / 2 - 0.04, 0.095))) @ Matrix.Rotation(math.pi / 2, 4, "Y")
-    b.add_cyl(axle_frame, radius=0.011, height=top_w - 0.06, segs=8, cell="axle_steel",
-              u_span=0.6, v_span=1.0)
-
-    # --- rear tubular handle bar across the top back
-    handle_frame = Matrix.Translation(Vector((-top_w / 2 + 0.03, -top_d / 2 + 0.02, H + 0.05))) @ Matrix.Rotation(math.pi / 2, 4, "Y")
-    b.add_cyl(handle_frame, radius=0.015, height=top_w - 0.06, segs=8, cell="axle_steel",
-              u_span=0.6, v_span=1.0)
-
-    return b.finish(name, material, lift_to_y0=True, weld=True)
-
-
-def glass_curby(material):
-    """Rectangular glass-only bin. 0.54 W x 0.40 D x 0.36 H. Z up.
-    Rolled rim handles run along +/- Y (front/back) on the two short ends."""
-    b = Builder()
-    W, D, H = 0.50, 0.38, 0.32
-    base_z = 0.00
-
-    # Outer yellow HDPE body (box along X=width, Y=depth, Z=height).
-    b.add_box(_frame(0, 0, base_z + H / 2), (W, D, H), "yellow_hdpe", smooth=True)
-
-    # Printed 'GLASS ONLY' label on the front (+Y face). Flat vertical quad with its normal pointing +Y.
-    y_front = D / 2 + 0.002
-    lw, lh = 0.38, 0.14
-    label_z = base_z + H / 2
-    lv = [b.bm.verts.new(Vector(p)) for p in (
-        (-lw / 2, y_front, label_z - lh / 2),
-        ( lw / 2, y_front, label_z - lh / 2),
-        ( lw / 2, y_front, label_z + lh / 2),
-        (-lw / 2, y_front, label_z + lh / 2),
-    )]
-    b.add_face((lv[0], lv[1], lv[2], lv[3]),
-               (uv("glass_label", 0.04, 0.34), uv("glass_label", 0.96, 0.34),
-                uv("glass_label", 0.96, 0.66), uv("glass_label", 0.04, 0.66)),
-               smooth=True)
-
-    # Rolled rim handles on the two short ends (+/- X). Cylinder axis along Y (depth), centred in the bin.
-    rim_len = D - 0.08
-    for side in (-1, 1):
-        fr_h = Matrix.Translation(Vector((side * (W / 2 + 0.008), -rim_len / 2, base_z + H - 0.02))) @ Matrix.Rotation(-math.pi / 2, 4, "X")
-        b.add_cyl(fr_h, radius=0.018, height=rim_len, segs=6, cell="lid_hdpe_dark", u_span=0.5, v_span=0.5)
-
-    # Rim top rail (thin strip along the top perimeter).
-    b.add_box(_frame(0, 0, base_z + H + 0.015), (W, D, 0.02), "lid_hdpe_dark", smooth=False)
-
-    return b.finish("Bin_Glass_Curby", material, lift_to_y0=True, weld=True)
-
-
-def melted_slumped(material):
-    """Heat-warped HDPE roll-cart: rippled drooping walls, curled lid. Z up. 0.66 W x 0.76 D x 0.74 H envelope."""
-    b = Builder()
-    rng = random.Random(9917)
-    top_w, top_d, bot_w, bot_d = 0.60, 0.68, 0.40, 0.48
-    H = 0.70
-
-    # Four wall strips, each ring slightly warped outward so it reads as drooped.
-    rings = []
-    for i, frac in enumerate((0.0, 0.22, 0.50, 0.78, 0.96)):
-        z = frac * H
-        w = bot_w * (1.0 - frac) + top_w * frac
-        d = bot_d * (1.0 - frac) + top_d * frac
-        droop = math.sin(frac * math.pi) * 0.04
-        ring = []
-        for k, (sx, sy) in enumerate(((-1, -1), (1, -1), (1, 1), (-1, 1))):
-            wobble_x = rng.uniform(-0.02, 0.02) * (droop * 15.0 + 0.4)
-            wobble_y = rng.uniform(-0.02, 0.02) * (droop * 15.0 + 0.4)
-            wobble_z = rng.uniform(-0.015, 0.015) * (droop * 15.0 + 0.4)
-            px = sx * (w / 2 + droop) + wobble_x
-            py = sy * (d / 2 + droop) + wobble_y
-            pz = z + wobble_z
-            ring.append(b.bm.verts.new((px, py, pz)))
-        rings.append(ring)
-    # skin the rings
-    for i in range(len(rings) - 1):
-        for k in range(4):
-            q = (k + 1) % 4
-            b.add_face((rings[i][k], rings[i][q], rings[i + 1][q], rings[i + 1][k]),
-                       (uv("melted_hdpe", 0.05, i / 4.0 + 0.01),
-                        uv("melted_hdpe", 0.95, i / 4.0 + 0.01),
-                        uv("melted_hdpe", 0.95, (i + 1) / 4.0 - 0.01),
-                        uv("melted_hdpe", 0.05, (i + 1) / 4.0 - 0.01)),
-                       smooth=True)
-    # bottom cap (face points down)
-    b.add_face((rings[0][0], rings[0][3], rings[0][2], rings[0][1]),
-               (uv("melted_hdpe", 0.10, 0.05), uv("melted_hdpe", 0.90, 0.05),
-                uv("melted_hdpe", 0.90, 0.18), uv("melted_hdpe", 0.10, 0.18)),
-               smooth=False)
-    # Curled / drooping lid: hinged at back (-Y). Negative rotation about X rolls the +Y end downward.
-    lid_frame = Matrix.Translation(Vector((0, -top_d / 2 + 0.04, H + 0.02))) @ Matrix.Rotation(-math.radians(58), 4, "X")
-    lw, ld = top_w * 1.02, top_d * 1.02
-    p0 = lid_frame @ Vector((-lw / 2, 0.0, 0.0))
-    p1 = lid_frame @ Vector((lw / 2,  0.0, 0.0))
-    p2 = lid_frame @ Vector((lw / 2 + 0.04, ld, 0.02))
-    p3 = lid_frame @ Vector((-lw / 2 - 0.04, ld, 0.02))
-    lv = [b.bm.verts.new(p) for p in (p0, p1, p2, p3)]
-    b.add_face((lv[0], lv[1], lv[2], lv[3]),
-               (uv("melted_hdpe", 0.08, 0.08), uv("melted_hdpe", 0.92, 0.08),
-                uv("melted_hdpe", 0.92, 0.92), uv("melted_hdpe", 0.08, 0.92)),
-               smooth=True)
-    b.add_face((lv[3], lv[2], lv[1], lv[0]),
-               (uv("melted_hdpe", 0.08, 0.05), uv("melted_hdpe", 0.92, 0.05),
-                uv("melted_hdpe", 0.92, 0.18), uv("melted_hdpe", 0.08, 0.18)),
-               smooth=False)
-
-    # One slumped rubber wheel at the back (the other burnt off).
-    wheel_frame = Matrix.Translation(Vector((top_w / 2 - 0.02, -top_d / 2 - 0.02, 0.08))) @ Matrix.Rotation(math.pi / 2, 4, "Y")
-    b.add_cyl(wheel_frame, radius=0.08, height=0.036, segs=10, cell="melted_hdpe", u_span=0.7, v_span=0.6)
-
-    return b.finish("Bin_Melted_Slumped", material, lift_to_y0=True, weld=True)
-
-
-def dumpster_3yd(material):
-    """Commercial 3-yd steel dumpster. Z up. 1.85 W x 1.38 D x 1.32 H envelope:
-    corrugated forest-green steel body, welded forklift pockets, twin HDPE hinged lids,
-    hazard diagonal stripes on front corners."""
-    b = Builder()
-    W, D, H = 1.85, 1.30, 1.22       # body; rim strap + tilted lids bring the total to 1.32 m / 1.85 m / 1.38 m
-    base_z = 0.00
-
-    # Tapered steel body (top wider than bottom).
-    top_w, top_d = W, D
-    bot_w, bot_d = W - 0.18, D - 0.14
-    bc = [(-bot_w / 2, -bot_d / 2, base_z), (bot_w / 2, -bot_d / 2, base_z),
-          (bot_w / 2,  bot_d / 2, base_z), (-bot_w / 2,  bot_d / 2, base_z)]
-    tc = [(-top_w / 2, -top_d / 2, H), (top_w / 2, -top_d / 2, H),
-          (top_w / 2,  top_d / 2, H), (-top_w / 2,  top_d / 2, H)]
-    vb = [b.bm.verts.new(p) for p in bc]
-    vt = [b.bm.verts.new(p) for p in tc]
-    for i in range(4):
-        q = (i + 1) % 4
-        b.add_face((vb[i], vb[q], vt[q], vt[i]),
-                   (uv("dumpster_steel", 0.02, 0.02), uv("dumpster_steel", 0.98, 0.02),
-                    uv("dumpster_steel", 0.98, 0.98), uv("dumpster_steel", 0.02, 0.98)),
-                   smooth=True)
-    b.add_face((vb[0], vb[3], vb[2], vb[1]),
-               (uv("dumpster_steel", 0.05, 0.05), uv("dumpster_steel", 0.95, 0.05),
-                uv("dumpster_steel", 0.95, 0.20), uv("dumpster_steel", 0.05, 0.20)),
-               smooth=False)
-    # Top rim strap (darker rail).
-    b.add_box(_frame(0, 0, H + 0.015), (W, D, 0.03), "lid_hdpe_dark", smooth=False)
-
-    # Welded forklift pockets flush with the front and back faces; pushed out to D = 1.38 m total.
-    pocket_out = 0.69            # half of 1.38 m
-    for side in (-1, 1):
-        pocket_frame = _frame(0, side * (pocket_out - 0.015), H * 0.32)
-        b.add_box(pocket_frame, (W - 0.30, 0.03, 0.10), "axle_steel", smooth=False)
-        # corner hazard stripes on the two front corners (side = +1). Thin vertical strip on +Y face.
-        if side == 1:
-            for cx in (-1, 1):
-                stripe_frame = _frame(cx * (W / 2 - 0.09), D / 2 + 0.006, H / 2)
-                b.add_panel(stripe_frame, (0.12, 0.002, H * 0.90), "hazard_stripe", u_tile=0.6, v_tile=1.2)
-
-    # Twin HDPE lids, hinged along central spine running along X. Outer edges tilt up a few degrees.
-    # Each lid covers half the top: from hinge (Y=0) to +/- D/2. Rotation about world X axis lifts +/- Y end.
-    for side in (-1, 1):
-        hinge = Vector((0, 0, H + 0.02))
-        tilt = math.radians(5.5)
-        fr_lid = Matrix.Translation(hinge) @ Matrix.Rotation(tilt * side, 4, "X")
-        lw, ld = W * 0.98, D / 2.0 - 0.01
-        y_out = side * ld
-        lp0 = fr_lid @ Vector((-lw / 2, 0.0,   0.0))
-        lp1 = fr_lid @ Vector((lw / 2,  0.0,   0.0))
-        lp2 = fr_lid @ Vector((lw / 2,  y_out, 0.02))
-        lp3 = fr_lid @ Vector((-lw / 2, y_out, 0.02))
-        lv = [b.bm.verts.new(p) for p in (lp0, lp1, lp2, lp3)]
-        face = (lv[0], lv[1], lv[2], lv[3]) if side > 0 else (lv[3], lv[2], lv[1], lv[0])
-        b.add_face(face,
-                   (uv("lid_hdpe_dark", 0.05, 0.08), uv("lid_hdpe_dark", 0.95, 0.08),
-                    uv("lid_hdpe_dark", 0.95, 0.92), uv("lid_hdpe_dark", 0.05, 0.92)),
-                   smooth=True)
-
-    return b.finish("Dumpster_Commercial_3yd", material, lift_to_y0=True, weld=True)
-
-
-# ============================================================================== material
 
 def make_pbr_material(alb, nor, orm):
     m = bpy.data.materials.new("V15G_Bins_Atlas")
@@ -669,56 +1124,52 @@ def make_pbr_material(alb, nor, orm):
     bsdf = nt.nodes.new("ShaderNodeBsdfPrincipled")
     nt.links.new(bsdf.outputs["BSDF"], out.inputs["Surface"])
 
-    def pack_image(path, srgb):
+    def texture(path, srgb):
         img = bpy.data.images.load(str(path), check_existing=True)
         img.colorspace_settings.name = "sRGB" if srgb else "Non-Color"
         if not img.packed_file:
             img.pack()
-        return img
+        node = nt.nodes.new("ShaderNodeTexImage")
+        node.image = img
+        return node
 
-    alb_tex = nt.nodes.new("ShaderNodeTexImage"); alb_tex.image = pack_image(alb, True)
-    nt.links.new(alb_tex.outputs["Color"], bsdf.inputs["Base Color"])
-
-    nor_tex = nt.nodes.new("ShaderNodeTexImage"); nor_tex.image = pack_image(nor, False)
+    nt.links.new(texture(alb, True).outputs["Color"], bsdf.inputs["Base Color"])
     nm = nt.nodes.new("ShaderNodeNormalMap")
-    nt.links.new(nor_tex.outputs["Color"], nm.inputs["Color"])
+    nt.links.new(texture(nor, False).outputs["Color"], nm.inputs["Color"])
     nt.links.new(nm.outputs["Normal"], bsdf.inputs["Normal"])
-
-    orm_tex = nt.nodes.new("ShaderNodeTexImage"); orm_tex.image = pack_image(orm, False)
     sep = nt.nodes.new("ShaderNodeSeparateColor")
-    nt.links.new(orm_tex.outputs["Color"], sep.inputs["Color"])
+    nt.links.new(texture(orm, False).outputs["Color"], sep.inputs["Color"])
     nt.links.new(sep.outputs["Green"], bsdf.inputs["Roughness"])
     nt.links.new(sep.outputs["Blue"], bsdf.inputs["Metallic"])
     m.use_backface_culling = True
     return m
 
 
-# ============================================================================== export & verify
-
 def verify(path):
+    """Reads the GLB back. Every mesh must stand on y = 0 with no node transform, in budget, with sane textures."""
     raw = path.read_bytes()
     n = struct.unpack("<I", raw[12:16])[0]
     doc = json.loads(raw[20:20 + n])
     blob = raw[20 + n + 8:]
-    ok, total = True, 0
-    node_by_mesh = {}
-    for node in doc["nodes"]:
-        node_by_mesh[node["mesh"]] = node
+    ok, total, names = True, 0, set()
+    node_by_mesh = {node["mesh"]: node for node in doc["nodes"] if "mesh" in node}
     for idx, mesh in enumerate(doc["meshes"]):
-        node = node_by_mesh.get(idx, {"name": mesh.get("name", "?")})
-        acc_idx = [p["attributes"]["POSITION"] for p in mesh["primitives"]]
-        acc = [doc["accessors"][i] for i in acc_idx]
+        node = node_by_mesh.get(idx, {})
+        acc = [doc["accessors"][p["attributes"]["POSITION"]] for p in mesh["primitives"]]
         tris = sum(doc["accessors"][p["indices"]]["count"] // 3 for p in mesh["primitives"])
         lo = [min(a["min"][i] for a in acc) for i in range(3)]
         hi = [max(a["max"][i] for a in acc) for i in range(3)]
         total += tris
-        name = node.get("name", mesh.get("name", "?"))
-        has_transform = any(k in node for k in ("translation", "rotation", "scale"))
-        okY = abs(lo[1]) < 5e-4 and not has_transform
-        ok &= okY
-        print("  %-26s %5d tris  min_y=%+.4f  size %.3f x %.3f x %.3f  %s" % (
-            name, tris, lo[1], hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2],
-            "OK" if okY else "BAD"))
+        name = node.get("name", "?")
+        names.add(name)
+        good = abs(lo[1]) < 1e-5 and not any(k in node for k in ("translation", "rotation", "scale", "matrix"))
+        ok &= good
+        print("  %-26s %5d tris  min_y=%+.6f  size %.3f x %.3f x %.3f  %s" % (
+            name, tris, lo[1], hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2], "OK" if good else "BAD"))
+    wanted = {"Bin_Trash_DarkGreen", "Bin_Recycle_LightBlue", "Bin_Glass_Curby", "Bin_Melted_Slumped", "Dumpster_Commercial_3yd"}
+    if names != wanted:
+        ok = False
+        print("  BAD mesh names:", sorted(names))
     for i, im in enumerate(doc["images"]):
         v = doc["bufferViews"][im["bufferView"]]
         f = TMP / f"v15g_check_{i}.png"
@@ -730,8 +1181,7 @@ def verify(path):
         top = int(round(float(px.reshape(-1, 4)[:, :3].max()) * 255))
         png_ok = top >= 230 and im["mimeType"] == "image/png"
         ok &= png_ok
-        print("  %-34s %s %dx%d  max RGB=%d  %s" % (im["name"], im["mimeType"], *img.size, top,
-                                                    "OK" if png_ok else "BAD"))
+        print("  %-34s %s %dx%d  max RGB=%d  %s" % (im["name"], im["mimeType"], *img.size, top, "OK" if png_ok else "BAD"))
         bpy.data.images.remove(img)
     print("  TOTAL %d tris of %d, %.2f MB" % (total, TRI_BUDGET, len(raw) / 1e6))
     if not ok or total > TRI_BUDGET:
@@ -744,16 +1194,11 @@ def main():
     OUT.parent.mkdir(parents=True, exist_ok=True)
 
     bpy.ops.wm.read_factory_settings(use_empty=True)
-    alb, nor, orm = build_atlas()
-    mat = make_pbr_material(alb, nor, orm)
-
-    obs = [
-        roll_cart("Bin_Trash_DarkGreen",  "green_hdpe", "lid_dark",      None,           mat),
-        roll_cart("Bin_Recycle_LightBlue", "blue_hdpe",  "lid_dark",      "decal_arrows", mat),
-        glass_curby(mat),
-        melted_slumped(mat),
-        dumpster_3yd(mat),
-    ]
+    alb, nor, orm = paint_atlas()
+    mat = make_pbr_material(_save_png(alb, TMP / "v15g_atlas_albedo.png", srgb=True),
+                            _save_png(nor, TMP / "v15g_atlas_normal.png"),
+                            _save_png(orm, TMP / "v15g_atlas_orm.png"))
+    obs = [make_object(name, builder, mat) for name, builder in build_all().items()]
     bpy.ops.object.select_all(action="DESELECT")
     for o in obs:
         o.select_set(True)
@@ -762,7 +1207,7 @@ def main():
         export_apply=True, export_yup=True, export_normals=True, export_tangents=True,
         export_materials="EXPORT", export_image_format="AUTO",
     )
-    print("\nV15G bins & dumpsters kit:", OUT)
+    print("\nV16 bins & dumpsters kit:", OUT)
     verify(OUT)
     shutil.rmtree(TMP, ignore_errors=True)
 

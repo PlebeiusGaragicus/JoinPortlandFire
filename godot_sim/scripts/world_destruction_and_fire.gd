@@ -191,22 +191,41 @@ const NOT_FURNITURE: Array[String] = ["rug", "rug_small", "runner"]
 
 ## Fire behaviour: growth per second, seconds of fuel, flame height, soot (0 grey, 1 black), heat given off, water needed
 const FIRE: Dictionary = {
-	"car":       [0.055, 420.0, 2.3, 1.0, 1.5, 3.0],
-	"fence":     [0.085, 110.0, 1.7, 0.2, 1.0, 1.0],
-	"bush":      [0.140, 60.0, 1.6, 0.1, 0.9, 0.8],
-	"tree":      [0.050, 150.0, 4.6, 0.25, 1.4, 1.9],
-	"trash":     [0.120, 130.0, 1.5, 0.85, 0.9, 1.0],
-	"camp":      [0.140, 150.0, 1.9, 0.9, 1.1, 1.2],
-	"furniture": [0.100, 120.0, 1.5, 0.6, 1.0, 1.0],
-	"debris":    [0.080, 120.0, 1.3, 0.4, 0.9, 1.0],
+	"car":       [0.055, 240.0, 2.3, 1.0, 1.5, 3.0],
+	"fence":     [0.085, 62.0, 1.7, 0.25, 1.0, 1.0],
+	"bush":      [0.140, 44.0, 1.6, 0.15, 0.9, 0.8],
+	"tree":      [0.065, 55.0, 4.6, 0.30, 1.4, 1.9],
+	"trash":     [0.120, 58.0, 1.5, 0.85, 0.9, 1.0],
+	"camp":      [0.140, 64.0, 1.9, 0.9, 1.1, 1.2],
+	"furniture": [0.100, 60.0, 1.5, 0.6, 1.0, 1.0],
+	"debris":    [0.080, 50.0, 1.3, 0.4, 0.9, 1.0],
 }
 ## Which fire profile a prop burns with, and the words callers may use for `kind`.
 const FIRE_KIND: Dictionary = {
 	"car": "car", "vehicle": "car", "parked_car": "car", "fence": "fence", "fences": "fence", "bush": "bush", "bushes": "bush", "shrub": "bush",
-	"hedge": "bush", "flower": "bush", "tree": "tree", "trees": "tree", "pole": "tree", "trash": "trash", "trash_bin": "trash", "trash_bins": "trash",
+	"hedge": "bush", "flower": "bush", "tree": "tree", "trees": "tree", "fallen_tree": "tree", "pole": "tree", "trash": "trash", "trash_bin": "trash", "trash_bins": "trash",
 	"bin": "trash", "dumpster": "trash", "cart": "trash", "cone": "trash", "camp": "camp", "tent": "camp", "encampment": "camp", "furniture": "furniture",
 	"bench": "furniture", "benches": "furniture", "mailbox": "furniture", "sign": "furniture", "bicycle": "trash", "debris": "debris",
 	"building": "building", "structure": "building", "house": "building",
+}
+
+## V16-1B: Real progressive pyrolysis -> combustion -> char -> ash lifecycle constants
+const PYRO_STAGE_OFFGAS: int = 0             # 0.00-0.15: yellowing/shriveling + thick white-tan pyrolysis smoke
+const PYRO_STAGE_FOLIAGE: int = 1            # 0.15-0.55: crown/branch flaming, foliage chars & burns away, rising embers
+const PYRO_STAGE_TRUNK_CHAR: int = 2         # 0.55-0.90: foliage gone, trunk chars black with glowing ember fissures
+const PYRO_STAGE_ASH_BED: int = 3            # 0.90-1.00: open flames die out (fuel <= 0.05), charred trunk + ash/coal bed
+const PYRO_STAGE_NAMES: Array[String] = ["pyrolysis_offgas", "foliage_flaming", "limb_char_burn", "ember_trunk_ash"]
+const PYRO_OFFGAS_END: float = 0.15
+const PYRO_FOLIAGE_END: float = 0.55
+const PYRO_CHAR_END: float = 0.90
+const PYRO_FLAME_OUT_FUEL: float = 0.05
+const TREE_BURN_MIN_S: float = 46.0
+const TREE_BURN_MAX_S: float = 64.0
+const MAX_TREE_REMNANTS: int = 16
+const THERMAL_RADIANT_FRACTION: float = 0.35
+const FIRE_PEAK_HRR_KW: Dictionary = {
+	"tree": 1850.0, "car": 2400.0, "camp": 950.0, "fence": 820.0,
+	"furniture": 760.0, "trash": 680.0, "bush": 540.0, "debris": 460.0,
 }
 
 
@@ -240,6 +259,7 @@ class Target:
 	var saved: Array = []                    # [[archetype, float offset, 16 floats]]
 	var decals: Array[Decal] = []
 	var shelter: int = -1                    # index in traffic_signals_and_stops.gd
+	var hidden_draws: bool = false           # true when a standing tree's MultiMesh was swapped for a burning tree mesh
 
 	func centre() -> Vector3:
 		return xf.origin + Vector3.UP * half.y * 0.5
@@ -255,10 +275,30 @@ class Fire:
 	var half: Vector3 = Vector3(0.6, 0.6, 0.6)
 	var intensity: float = 0.1
 	var fuel: float = 60.0
+	var fuel_remaining: float = 1.0          # 1.0 -> 0.0 physical fuel fraction
+	var surface_temp_c: float = 120.0        # surface wood/fuel temperature in Celsius
+	var pyrolysis_stage: int = 0             # 0=offgas, 1=foliage_flaming, 2=limb_char_burn, 3=ember_trunk_ash
+	var burn_elapsed_s: float = 0.0
+	var burn_duration_s: float = 55.0
+	var char_ratio: float = 0.0              # 0.0 -> 1.0 monotonic charcoal progression
+	var foliage_remaining: float = 1.0       # 1.0 -> 0.0 needles/leaves left on crown
+	var ember_glow: float = 0.0              # 0.0 -> 1.0 glowing orange fissure intensity
+	var ash_bed_factor: float = 0.0          # 0.0 -> 1.0 ground ash/coal bed growth
+	var extinguished_by_water: bool = false
+	var burnt_out: bool = false
 	var age: float = 0.0
 	var wet: float = 0.0                     # seconds since water stopped hitting it, counting down
 	var prof: Array = []
 	var target: Target = null
+	var fallen_tree: FallenTree = null
+	var burn_mesh: MeshInstance3D = null
+	var own_burn_mesh: bool = false
+	var base_mesh_scale: Vector3 = Vector3.ONE
+	var base_mesh_y: float = 0.0
+	var bark_mat: ShaderMaterial = null
+	var foliage_mat: ShaderMaterial = null
+	var ash_bed: MeshInstance3D = null
+	var ash_mat: ShaderMaterial = null
 	var seed_f: float = 0.0
 	var building_dist: float = INF
 	var building_heat: float = 0.0
@@ -266,6 +306,9 @@ class Fire:
 	var next_pop: float = INF
 	var pops: int = 0
 	var steam_debt: float = 0.0
+	var ember_debt: float = 0.0
+	var pyro_wisp_debt: float = 0.0
+	var last_radiant_flux_1m: float = 0.0
 
 	func reach() -> float:
 		return clampf(maxf(half.x, half.z), 0.5, 2.6)
@@ -275,6 +318,8 @@ class Fire:
 class FallenTree:
 	extends RefCounted
 	var body: RigidBody3D = null
+	var visual: MeshInstance3D = null
+	var base_scale: Vector3 = Vector3.ONE
 	var hinge: PinJoint3D = null
 	var trunk: CollisionShape3D = null
 	var length: float = 8.0
@@ -288,6 +333,10 @@ class FallenTree:
 	var landed: bool = false
 	var since: float = 0.0                   # seconds since it landed
 	var solid: bool = false
+	var fire: Fire = null
+	var heat: float = 0.0
+	var heat_at: float = 0.0
+	var charred: bool = false
 
 
 class Geyser:
@@ -333,10 +382,14 @@ var _solid_bodies: Array[StaticBody3D] = []
 var _streamer: CollisionStreamer = null
 var _interiors: DetailedBuildingInteriors = null
 var _player: Node3D = null
+var _engine9: Node3D = null
+var _vehicle_crash: Node = null
+var _method_sig_cache: Dictionary = {}       # "id:method" -> Array[Dictionary]
 
 # Fires
 var _fires: Array[Fire] = []
 var _burning: Dictionary = {}                # target key -> Fire
+var _tree_remnants: Array[Dictionary] = []   # burnt-out/quenched trees + ash beds cooling down
 var _next_fire: int = 1
 var _spread_t: float = 0.0
 var _visual_t: float = 0.0
@@ -349,9 +402,11 @@ var _staged: Array[Target] = []              # cars placed by spawn_car_fire()
 # Rendering
 var _flame_mat: ShaderMaterial = null
 var _smoke_mats: Array[ShaderMaterial] = []  # black, grey
+var _pyro_smoke_mat: ShaderMaterial = null   # thick white-tan pyrolysis off-gassing & dying heat wisps
 var _steam_mat: ShaderMaterial = null
 var _flames: MultiMeshInstance3D = null
 var _smoke: Array[MultiMeshInstance3D] = []
+var _pyro_smoke: MultiMeshInstance3D = null
 var _steam: MultiMeshInstance3D = null
 var _flame_buf := PackedFloat32Array()
 var _steam_buf := PackedFloat32Array()
@@ -361,7 +416,12 @@ var _puffs_live: int = 0
 var _lights: Array[OmniLight3D] = []
 var _light_fires: Array = []
 var _char_shader: Shader = null
+var _tree_bark_shader: Shader = null
+var _tree_foliage_shader: Shader = null
+var _ash_bed_shader: Shader = null
 var _clear_glass: StandardMaterial3D = null
+var _ember_emitters: Array[GPUParticles3D] = []
+var _ember_i: int = 0
 
 # Impact effects
 var _bodies: Array[RigidBody3D] = []
@@ -503,6 +563,10 @@ func _find_links() -> void:
 			_interiors = n
 		elif n is PlayerController:
 			_player = n
+		elif n is Engine9Controller:
+			_engine9 = n
+		elif n.has_method("apply_fire_damage_near") or (n.get_script() != null and str(n.get_script().resource_path).ends_with("vehicle_crash_physics.gd")):
+			_vehicle_crash = n
 
 
 # ============================================================================== finding things
@@ -899,6 +963,10 @@ func _hit_target(t: Target, at: Vector3, dir: Vector3, tool_id: String) -> Dicti
 func _smash(t: Target, dir: Vector3, by_hand: bool, speed: float = 0.0) -> int:
 	if t.smashed:
 		return 0
+	var carried_tree_fire: Fire = _burning.get(t.key) if t.kind == "tree" else null
+	if carried_tree_fire != null:
+		_burning.erase(t.key)
+		carried_tree_fire.target = null
 	t.smashed = true
 	t.hp = 0.0
 	_draws_of(t)                                           # the meshes are needed after the prop is gone
@@ -908,7 +976,7 @@ func _smash(t: Target, dir: Vector3, by_hand: bool, speed: float = 0.0) -> int:
 		street_prop_destroyed.emit(t.label.to_lower().replace(" ", "_"), at, int(COST_USD.get(t.kind, 200)))
 	var whole := 0
 	if t.kind == "tree":
-		_fell_tree(t, dir, speed)
+		_fell_tree(t, dir, speed, carried_tree_fire)
 		whole = 2
 	elif t.kind == "hydrant":
 		_shear_hydrant(t, dir, speed)
@@ -1202,6 +1270,25 @@ func ignite_world_object(world_pos: Vector3, kind: String = "auto") -> Dictionar
 	if want == "building" or (want == "auto" and building <= 0.05):
 		return _ignite_building(world_pos, building)
 
+	var best_fallen: FallenTree = null
+	if want in ["auto", "tree"]:
+		var best_fd := 4.5
+		for ft in _trees:
+			if ft.body == null or not is_instance_valid(ft.body) or ft.charred:
+				continue
+			var d := _fallen_tree_dist(ft, world_pos)
+			if d < best_fd:
+				best_fd = d
+				best_fallen = ft
+	if best_fallen != null:
+		if best_fallen.fire != null and best_fallen.fire in _fires:
+			best_fallen.fire.surface_temp_c = maxf(best_fallen.fire.surface_temp_c, 340.0)
+			best_fallen.fire.intensity = minf(1.0, best_fallen.fire.intensity + 0.15)
+			return _ignited(best_fallen.fire, true)
+		var ft_fire := _start_fire(null, "tree", world_pos, true, best_fallen)
+		world_fire_started.emit(ft_fire.pos, ft_fire.kind)
+		return _ignited(ft_fire, false)
+
 	var best: Target = null
 	var best_d := 2.6 if want == "auto" else 4.0
 	for t in _things_near(world_pos, best_d + 2.6):
@@ -1220,7 +1307,7 @@ func ignite_world_object(world_pos: Vector3, kind: String = "auto") -> Dictionar
 		return _ignited(old, true)
 	if best == null:
 		for f in _fires:
-			if f.target == null and f.pos.distance_to(world_pos) < 1.2:
+			if f.target == null and f.fallen_tree == null and f.pos.distance_to(world_pos) < 1.2:
 				f.intensity = minf(1.0, f.intensity + 0.15)
 				return _ignited(f, true)
 	var fire := _start_fire(best, str(FIRE_KIND.get(best.kind, "debris")) if best != null else ("debris" if want == "auto" else want), world_pos, true)
@@ -1257,7 +1344,7 @@ func _gap(t: Target, p: Vector3) -> float:
 	return Vector2(maxf(absf(l.x) - t.half.x, 0.0), maxf(absf(l.z) - t.half.z, 0.0)).length()
 
 
-func _start_fire(t: Target, kind: String, at: Vector3, forced: bool) -> Fire:
+func _start_fire(t: Target, kind: String, at: Vector3, forced: bool, ft: FallenTree = null) -> Fire:
 	if _fires.size() >= MAX_FIRES:
 		if not forced:
 			return null
@@ -1271,24 +1358,54 @@ func _start_fire(t: Target, kind: String, at: Vector3, forced: bool) -> Fire:
 	_next_fire += 1
 	f.kind = kind
 	f.prof = FIRE[kind]
-	f.fuel = f.prof[1]
-	f.intensity = 0.16
 	f.seed_f = _rng.randf() * 40.0
+	if kind == "tree":
+		f.burn_duration_s = lerpf(TREE_BURN_MIN_S, TREE_BURN_MAX_S, fposmod(f.seed_f * 0.37, 1.0))
+	else:
+		f.burn_duration_s = float(f.prof[1])
+	f.fuel_remaining = 1.0
+	f.fuel = f.burn_duration_s
+	f.burn_elapsed_s = 0.0
+	f.pyrolysis_stage = PYRO_STAGE_OFFGAS
+	f.surface_temp_c = 145.0
+	f.char_ratio = 0.0
+	f.foliage_remaining = 1.0
+	f.ember_glow = 0.0
+	f.ash_bed_factor = 0.0
+	f.intensity = 0.0 if kind != "car" else 0.16
 	f.target = t
-	if t != null:
+	f.fallen_tree = ft
+	if ft != null and is_instance_valid(ft.body):
+		f.label = "BURNING FALLEN TREE"
+		f.xf = ft.body.global_transform
+		f.pos = ft.body.global_transform * (Vector3.UP * ft.length * 0.45)
+		f.half = Vector3(ft.radius * 2.2, ft.length, ft.radius * 2.2)
+		ft.fire = f
+		_setup_tree_burn_visual(f)
+		_attach_ash_bed(f)
+	elif t != null:
 		f.label = "BURNING %s" % t.label
 		f.pos = t.xf.origin
 		f.xf = t.xf
 		f.half = t.half
 		_burning[t.key] = f
+		if kind == "tree":
+			_setup_tree_burn_visual(f)
+		if kind != "car":
+			_attach_ash_bed(f)
 	else:
-		f.label = "%s FIRE" % kind.to_upper()
+		f.label = "BURNING TREE" if kind == "tree" else "%s FIRE" % kind.to_upper()
 		f.pos = at
 		if world_data != null and absf(world_data.sample_height(at.x, at.z) - at.y) < 1.5:
 			f.pos.y = world_data.sample_height(at.x, at.z)
 		f.xf = Transform3D(Basis.IDENTITY, f.pos)
 		if kind == "car":
 			f.half = Vector3(0.9, 1.4, 2.2)
+		elif kind == "tree":
+			f.half = Vector3(0.32, 4.5, 0.32)
+			_setup_tree_burn_visual(f)
+		if kind != "car":
+			_attach_ash_bed(f)
 	if kind == "car":
 		f.next_pop = _rng.randf_range(14.0, 22.0)
 	if is_instance_valid(destructible_mgr):
@@ -1303,12 +1420,26 @@ func _start_fire(t: Target, kind: String, at: Vector3, forced: bool) -> Fire:
 ## `report`: it went out, as against being cleared away.
 func _end_fire(f: Fire, report: bool) -> void:
 	_fires.erase(f)
+	if f.fallen_tree != null and f.fallen_tree.fire == f:
+		f.fallen_tree.fire = null
+		if f.char_ratio >= 0.85 or f.burnt_out:
+			f.fallen_tree.charred = true
 	if f.target != null:
 		_burning.erase(f.target.key)
 		f.target.heat = -2.0                              # soaked or burnt: slow to light again
 		f.target.heat_at = _clock
 		f.intensity = 0.0
 		_update_char(f)
+	else:
+		f.intensity = 0.0
+	if not report:
+		# Hard reset / eviction: immediately free owned burn visuals & ash bed
+		if f.own_burn_mesh and is_instance_valid(f.burn_mesh):
+			f.burn_mesh.queue_free()
+			f.burn_mesh = null
+		if is_instance_valid(f.ash_bed):
+			f.ash_bed.queue_free()
+			f.ash_bed = null
 	_visual_t = 1.0
 	_light_t = 9.0
 	if report:
@@ -1319,46 +1450,241 @@ func get_active_world_fire_count() -> int:
 	return _fires.size()
 
 
-## For HUD and dispatch: [{"id", "kind", "label", "pos", "intensity"}].
+## For HUD and dispatch: [{"id", "kind", "label", "pos", "intensity", ...}].
 func get_world_fires() -> Array[Dictionary]:
 	var out: Array[Dictionary] = []
 	for f in _fires:
-		out.append({"id": f.id, "kind": f.kind, "label": f.label, "pos": f.pos, "intensity": f.intensity})
+		out.append({
+			"id": f.id, "kind": f.kind, "label": f.label, "pos": f.pos, "intensity": f.intensity,
+			"fuel_remaining": f.fuel_remaining, "surface_temp_c": f.surface_temp_c,
+			"pyrolysis_stage": f.pyrolysis_stage, "char_ratio": f.char_ratio,
+			"burn_elapsed_s": f.burn_elapsed_s, "foliage_remaining": f.foliage_remaining,
+		})
 	return out
+
+
+## V16-1B: Inspectable physical pyrolysis / charring states of all burning & burnt-out trees.
+func get_burning_tree_states() -> Array[Dictionary]:
+	var out: Array[Dictionary] = []
+	for f in _fires:
+		if f.kind != "tree":
+			continue
+		out.append(_tree_state_dict(f))
+	for rem: Dictionary in _tree_remnants:
+		out.append({
+			"fire_id": int(rem["fire_id"]),
+			"kind": "tree",
+			"is_fallen_tree": bool(rem["is_fallen_tree"]),
+			"label": str(rem["label"]),
+			"pos": rem["pos"],
+			"fuel_remaining": float(rem["fuel_remaining"]),
+			"surface_temp_c": float(rem["surface_temp_c"]),
+			"pyrolysis_stage": int(rem["pyrolysis_stage"]),
+			"pyrolysis_stage_name": PYRO_STAGE_NAMES[clampi(int(rem["pyrolysis_stage"]), 0, 3)],
+			"burn_elapsed_s": float(rem["burn_elapsed_s"]),
+			"burn_duration_s": float(rem["burn_duration_s"]),
+			"char_ratio": float(rem["char_ratio"]),
+			"foliage_remaining": float(rem["foliage_remaining"]),
+			"ember_glow": float(rem["ember_glow"]),
+			"ash_bed_factor": float(rem["ash_bed_factor"]),
+			"intensity": 0.0,
+			"flaming": false,
+			"burnt_out": bool(rem["burnt_out"]),
+			"extinguished_by_water": bool(rem["extinguished_by_water"]),
+			"radiant_flux_1m_kw": 0.0,
+		})
+	return out
+
+
+func _tree_state_dict(f: Fire) -> Dictionary:
+	return {
+		"fire_id": f.id,
+		"kind": f.kind,
+		"is_fallen_tree": f.fallen_tree != null,
+		"label": f.label,
+		"pos": f.pos,
+		"fuel_remaining": f.fuel_remaining,
+		"surface_temp_c": f.surface_temp_c,
+		"pyrolysis_stage": f.pyrolysis_stage,
+		"pyrolysis_stage_name": PYRO_STAGE_NAMES[clampi(f.pyrolysis_stage, 0, 3)],
+		"burn_elapsed_s": f.burn_elapsed_s,
+		"burn_duration_s": f.burn_duration_s,
+		"char_ratio": f.char_ratio,
+		"foliage_remaining": f.foliage_remaining,
+		"ember_glow": f.ember_glow,
+		"ash_bed_factor": f.ash_bed_factor,
+		"intensity": f.intensity,
+		"flaming": f.intensity > 0.03,
+		"burnt_out": f.burnt_out,
+		"extinguished_by_water": f.extinguished_by_water,
+		"radiant_flux_1m_kw": f.last_radiant_flux_1m,
+	}
 
 
 # ============================================================================== fire behaviour
 
 ## Runs by itself every frame; also callable to fast-forward a scenario.
 func step_fires(delta: float) -> void:
+	if delta <= 0.0:
+		return
+	var wind_mult := clampf(1.0 + _wind.length() * 0.055, 1.0, 1.75)
+	var rain_mult := 1.0 - 0.35 * _rain
 	for f: Fire in _fires.duplicate():
 		f.age += delta
 		f.wet = maxf(0.0, f.wet - delta)
-		f.fuel -= delta * (0.35 + 0.65 * f.intensity)
-		if f.fuel <= 0.0:
-			f.intensity -= delta * 0.12
-			if f.intensity <= 0.03:
-				_burn_out(f)
-				continue
-		elif f.wet <= 0.0:
-			f.intensity = minf(1.0, f.intensity + delta * float(f.prof[0]) * (1.0 - 0.55 * _rain))
+		if f.fallen_tree != null and is_instance_valid(f.fallen_tree.body):
+			f.xf = f.fallen_tree.body.global_transform
+			f.pos = f.fallen_tree.body.global_transform * (Vector3.UP * f.fallen_tree.length * 0.45)
+			_align_ash_bed_to_fire(f)
+
 		if f.kind == "car":
+			f.burn_elapsed_s += delta
+			f.fuel -= delta * (0.35 + 0.65 * f.intensity)
+			f.fuel_remaining = clampf(f.fuel / maxf(f.burn_duration_s, 1.0), 0.0, 1.0)
+			f.char_ratio = maxf(f.char_ratio, clampf(1.0 - f.fuel_remaining, 0.0, 1.0))
+			f.pyrolysis_stage = _stage_for_progress(1.0 - f.fuel_remaining)
+			f.surface_temp_c = lerpf(160.0, 820.0, f.intensity)
+			if f.fuel <= 0.0:
+				f.intensity -= delta * 0.12
+				if f.intensity <= 0.03:
+					_burn_out(f)
+					continue
+			elif f.wet <= 0.0:
+				f.intensity = minf(1.0, f.intensity + delta * float(f.prof[0]) * (1.0 - 0.55 * _rain))
 			if f.target != null and f.intensity > 0.45 and f.target.char_mats.is_empty():
 				if not f.target.glass_gone:
 					_break_car_glass(f.target, f.target.centre(), Vector3.UP)
 				_char_car(f.target)
 			if f.age >= f.next_pop and f.pops < 4:
 				_pop_tire(f)
+			continue
+
+		# Real physical pyrolysis -> combustion -> char -> ash lifecycle for trees, bushes, fences & props
+		var rate := (1.0 / maxf(f.burn_duration_s, 10.0)) * wind_mult * rain_mult
+		if f.wet <= 0.0:
+			f.burn_elapsed_s += delta
+			f.fuel_remaining = maxf(0.0, f.fuel_remaining - delta * rate)
+		else:
+			# Water pauses fuel consumption and cools surface rapidly
+			f.surface_temp_c = maxf(75.0, f.surface_temp_c - delta * 260.0)
+			f.ember_glow = maxf(0.0, f.ember_glow - delta * 1.4)
+		f.fuel = f.fuel_remaining * f.burn_duration_s
+		var progress := clampf(1.0 - f.fuel_remaining, 0.0, 1.0)
+		var stage := _stage_for_progress(progress)
+		f.pyrolysis_stage = stage
+
+		var target_temp := 20.0
+		var target_intensity := 0.0
+		match stage:
+			PYRO_STAGE_OFFGAS:
+				# 0.00-0.15: wood/foliage heats, needles yellow & shrivel, thick white-tan pyrolysis smoke pours off
+				var s0 := clampf(progress / PYRO_OFFGAS_END, 0.0, 1.0)
+				target_temp = lerpf(150.0, 345.0, s0)
+				f.foliage_remaining = minf(f.foliage_remaining, lerpf(1.0, 0.92, s0))
+				f.char_ratio = maxf(f.char_ratio, lerpf(0.0, 0.12, s0))
+				f.ember_glow = lerpf(0.0, 0.12, s0)
+				f.ash_bed_factor = maxf(f.ash_bed_factor, 0.05 * s0)
+				# Thick white-tan pyrolysis smoke pours off BEFORE open flame erupts near Stage 1
+				target_intensity = 0.0 if s0 < 0.85 else 0.14 * smoothstep(0.85, 1.0, s0)
+			PYRO_STAGE_FOLIAGE:
+				# 0.15-0.55: flames roar through crown, foliage chars black, shrinks/curls and burns away
+				var s1 := clampf((progress - PYRO_OFFGAS_END) / (PYRO_FOLIAGE_END - PYRO_OFFGAS_END), 0.0, 1.0)
+				target_temp = lerpf(640.0, 880.0, sin(s1 * PI * 0.85))
+				f.foliage_remaining = minf(f.foliage_remaining, lerpf(0.92, 0.0, s1))
+				f.char_ratio = maxf(f.char_ratio, lerpf(0.12, 0.62, s1))
+				f.ember_glow = maxf(f.ember_glow, lerpf(0.25, 0.88, s1))
+				f.ash_bed_factor = maxf(f.ash_bed_factor, lerpf(0.05, 0.35, s1))
+				target_intensity = lerpf(0.48, 1.0, smoothstep(0.0, 0.35, s1)) * lerpf(1.0, 0.86, smoothstep(0.65, 1.0, s1))
+			PYRO_STAGE_TRUNK_CHAR:
+				# 0.55-0.90: foliage completely consumed; trunk & limbs matte charcoal black with pulsing glowing fissures
+				var s2 := clampf((progress - PYRO_FOLIAGE_END) / (PYRO_CHAR_END - PYRO_FOLIAGE_END), 0.0, 1.0)
+				target_temp = lerpf(760.0, 440.0, s2)
+				f.foliage_remaining = 0.0
+				f.char_ratio = maxf(f.char_ratio, lerpf(0.62, 0.96, s2))
+				f.ember_glow = lerpf(0.96, 0.72, s2)
+				f.ash_bed_factor = maxf(f.ash_bed_factor, lerpf(0.35, 0.90, s2))
+				target_intensity = lerpf(0.84, 0.16, s2)
+			_:
+				# 0.90-1.00: open flames die out naturally (fuel_remaining <= 0.05), charred trunk + glowing ash/coal bed
+				var s3 := clampf((progress - PYRO_CHAR_END) / (1.0 - PYRO_CHAR_END), 0.0, 1.0)
+				target_temp = lerpf(420.0, 210.0, s3)
+				f.foliage_remaining = 0.0
+				f.char_ratio = maxf(f.char_ratio, lerpf(0.96, 1.0, s3))
+				f.ember_glow = lerpf(0.72, 0.42, s3)
+				f.ash_bed_factor = maxf(f.ash_bed_factor, lerpf(0.90, 1.0, s3))
+				if f.fuel_remaining <= PYRO_FLAME_OUT_FUEL:
+					target_intensity = 0.0
+				else:
+					target_intensity = 0.16 * clampf((f.fuel_remaining - PYRO_FLAME_OUT_FUEL) / (0.10 - PYRO_FLAME_OUT_FUEL), 0.0, 1.0)
+
+		if f.wet <= 0.0:
+			f.surface_temp_c = lerpf(f.surface_temp_c, target_temp, clampf(delta * 2.2, 0.0, 1.0))
+			if f.fuel_remaining <= PYRO_FLAME_OUT_FUEL:
+				f.intensity = 0.0
+			else:
+				f.intensity = lerpf(f.intensity, target_intensity * (1.0 - 0.35 * _rain), clampf(delta * 2.8, 0.0, 1.0))
+		else:
+			f.ember_glow = minf(f.ember_glow, 0.15)
+
+		# Emit rising glowing orange embers during active Stage 1-2 combustion
+		if stage in [PYRO_STAGE_FOLIAGE, PYRO_STAGE_TRUNK_CHAR] and f.intensity > 0.18 and f.wet <= 0.0:
+			f.ember_debt += delta * (2.6 if stage == PYRO_STAGE_FOLIAGE else 1.5) * f.intensity
+			if f.ember_debt >= 1.0:
+				f.ember_debt -= 1.0
+				_emit_rising_embers(f)
+		# Emit faint dying heat wisps in Stage 3 once open flames have died out
+		elif stage == PYRO_STAGE_ASH_BED and f.wet <= 0.0:
+			f.pyro_wisp_debt += delta * 1.4
+			if f.pyro_wisp_debt >= 1.0:
+				f.pyro_wisp_debt -= 1.0
+				_emit_dying_wisp(f.pos, f.half, f.fallen_tree)
+
+		_update_tree_burn_visual(f)
+		_update_prop_burn_scale(f)
+		_update_ash_bed_visual(f)
+
+		if f.fuel_remaining <= 0.0:
+			f.intensity = 0.0
+			f.burnt_out = true
+			_burn_out(f)
+			continue
+
+	_step_tree_remnants(delta)
+	_step_thermal_hazards(delta)
 	_spread_t += delta
 	while _spread_t >= SPREAD_TICK:
 		_spread_t -= SPREAD_TICK
 		_spread()
 
 
+func _stage_for_progress(progress: float) -> int:
+	if progress < PYRO_OFFGAS_END:
+		return PYRO_STAGE_OFFGAS
+	if progress < PYRO_FOLIAGE_END:
+		return PYRO_STAGE_FOLIAGE
+	if progress < PYRO_CHAR_END:
+		return PYRO_STAGE_TRUNK_CHAR
+	return PYRO_STAGE_ASH_BED
+
+
 func _burn_out(f: Fire) -> void:
 	var t := f.target
+	f.intensity = 0.0
+	f.pyrolysis_stage = PYRO_STAGE_ASH_BED if f.burnt_out else f.pyrolysis_stage
+	if f.burnt_out:
+		f.fuel_remaining = 0.0
+		f.foliage_remaining = 0.0
+		f.char_ratio = 1.0
+		f.ash_bed_factor = 1.0
+		_update_tree_burn_visual(f)
+		_update_ash_bed_visual(f)
+	if f.kind == "tree":
+		_archive_tree_remnant(f)
+	elif is_instance_valid(f.ash_bed):
+		# Keep the dark grey ash/coal bed on the ground for burnt-out bushes/fences too
+		_archive_ash_remnant(f)
 	_end_fire(f, true)
-	# Cars stay as burnt shells and tree trunks stand; anything lighter is ash
+	# Cars stay as burnt shells and trees stay as blackened charred trunks + ash beds; lighter props collapse to ash
 	if t != null and not t.kind in ["car", "tree", "pole"]:
 		_smash(t, Vector3.UP * 0.2, false)
 	elif t != null:
@@ -1404,6 +1730,20 @@ func _spread() -> void:
 					t.heat = 0.9                          # every slot is burning: it is next
 				else:
 					world_fire_started.emit(nf.pos, nf.kind)
+		for ft in _trees:
+			if ft.fire != null or ft.charred or ft.body == null or not is_instance_valid(ft.body):
+				continue
+			var fgap := _fallen_tree_dist(ft, f.pos)
+			if fgap >= SPREAD_RADIUS:
+				continue
+			if _clock - ft.heat_at > 12.0:
+				ft.heat = minf(ft.heat, 0.0)
+			ft.heat += power * 0.55 * pow(1.0 - fgap / SPREAD_RADIUS, 1.5)
+			ft.heat_at = _clock
+			if ft.heat >= 1.0:
+				var ftf := _start_fire(null, "tree", ft.body.global_position, false, ft)
+				if ftf != null:
+					world_fire_started.emit(ftf.pos, ftf.kind)
 		if f.building_dist < SPREAD_RADIUS and not f.building_done and is_instance_valid(fire_engine):
 			f.building_heat += power * 0.42 * pow(1.0 - f.building_dist / SPREAD_RADIUS, 1.5)
 			if f.building_heat >= 1.0:
@@ -1438,20 +1778,35 @@ func cool_world_fires(origin: Vector3, dir: Vector3, dt: float, nozzle_psi: floa
 		return out
 	var path := _stream_path(origin, dir.normalized() * launch_spd, reach)
 	for f: Fire in _fires.duplicate():
-		var centre := f.pos + Vector3.UP * minf(f.half.y * 0.45, 2.2)
 		var gap := INF
-		var at := centre
-		for i in range(path.size() - 1):
-			var q := Geometry3D.get_closest_point_to_segment(centre, path[i], path[i + 1])
-			var d := q.distance_to(centre)
-			if d < gap:
-				gap = d
-				at = q
+		var at := f.pos
+		if f.fallen_tree != null and is_instance_valid(f.fallen_tree.body):
+			var seg_a := f.fallen_tree.body.global_position
+			var seg_b := f.fallen_tree.body.global_transform * (Vector3.UP * f.fallen_tree.length * 0.92)
+			for i in range(path.size() - 1):
+				var near := Geometry3D.get_closest_points_between_segments(seg_a, seg_b, path[i], path[i + 1])
+				var d := near[0].distance_to(near[1])
+				if d < gap:
+					gap = d
+					at = near[1]
+		else:
+			var centre := f.pos + Vector3.UP * minf(f.half.y * 0.45, 2.2)
+			at = centre
+			for i in range(path.size() - 1):
+				var q := Geometry3D.get_closest_point_to_segment(centre, path[i], path[i + 1])
+				var d := q.distance_to(centre)
+				if d < gap:
+					gap = d
+					at = q
 		var cover := clampf(1.0 - (gap - f.reach() * 0.75) / 1.1, 0.0, 1.0)
 		if cover <= 0.0:
 			continue
-		f.wet = 0.6
-		f.intensity -= dt * 0.62 * power * cover / float(f.prof[5])
+		f.wet = maxf(f.wet, 1.2)
+		f.intensity = maxf(0.0, f.intensity - dt * 0.62 * power * cover / float(f.prof[5]))
+		f.surface_temp_c = maxf(75.0, f.surface_temp_c - dt * 320.0 * power * cover)
+		f.ember_glow = maxf(0.0, f.ember_glow - dt * 2.4 * power * cover)
+		_update_tree_burn_visual(f)
+		_update_ash_bed_visual(f)
 		out["hit"] = true
 		out["cooled"] += 1
 		out["steam_pos"] = at
@@ -1460,8 +1815,14 @@ func cool_world_fires(origin: Vector3, dir: Vector3, dt: float, nozzle_psi: floa
 			f.steam_debt -= 1.0
 			_steam_puff(at + Vector3(_rng.randf_range(-0.5, 0.5), _rng.randf_range(0.0, 0.5), _rng.randf_range(-0.5, 0.5)),
 				Vector3(_rng.randf_range(-0.5, 0.5), _rng.randf_range(1.2, 2.4), _rng.randf_range(-0.5, 0.5)), _rng.randf_range(1.4, 2.4), 0.3, 1.5)
-		if f.intensity <= 0.03:
+		if f.intensity <= 0.03 and (f.pyrolysis_stage != PYRO_STAGE_OFFGAS or f.surface_temp_c <= 115.0):
 			out["extinguished"] += 1
+			f.extinguished_by_water = true
+			f.ember_glow = 0.0
+			_update_tree_burn_visual(f)
+			_update_ash_bed_visual(f)
+			if f.kind == "tree":
+				_archive_tree_remnant(f)
 			_play("hiss", f.pos + Vector3.UP * 0.5, 3.0, 1.0)
 			for i in range(8):
 				_steam_puff(f.xf * Vector3(_rng.randf_range(-1, 1) * f.half.x, minf(f.half.y, 1.6) * 0.6, _rng.randf_range(-1, 1) * f.half.z),
@@ -1496,6 +1857,7 @@ func _stream_path(origin: Vector3, vel: Vector3, reach: float) -> PackedVector3A
 func reset_all() -> void:
 	for f: Fire in _fires.duplicate():
 		_end_fire(f, false)
+	_clear_tree_remnants()
 	while not _staged.is_empty():
 		_drop_staged(_staged[0])
 	for b in _bodies:
@@ -1509,10 +1871,11 @@ func reset_all() -> void:
 	var cells: Dictionary = {}
 	for key: String in _targets:
 		var t: Target = _targets[key]
-		if t.smashed or t.shake > 0.0:
+		if t.smashed or t.shake > 0.0 or t.hidden_draws:
 			for e: Array in t.draws:
 				if is_instance_valid(e[0]):
 					(e[0] as MultiMesh).set_instance_transform(int(e[1]), e[2])
+			t.hidden_draws = false
 		if is_instance_valid(t.node):
 			t.node.transform = t.rest
 			t.node.visible = true
@@ -1572,9 +1935,9 @@ func _process(delta: float) -> void:
 			_decals[i].albedo_mix = clampf((DECAL_LIFE - _decal_age[i]) / 4.0, 0.0, 1.0)
 			if _decal_age[i] > DECAL_LIFE:
 				_decals[i].visible = false
-	if not _fires.is_empty():
+	if not _fires.is_empty() or not _tree_remnants.is_empty():
 		step_fires(delta)
-	if _fires.is_empty() and _puffs_live == 0 and not _flames.visible:
+	if _fires.is_empty() and _tree_remnants.is_empty() and _puffs_live == 0 and not _flames.visible and (_pyro_smoke == null or not _pyro_smoke.visible):
 		return
 	_env_t += delta
 	if _env_t >= 0.5:
@@ -1590,6 +1953,8 @@ func _process(delta: float) -> void:
 	_update_lights(delta)
 	for m: ShaderMaterial in [_flame_mat, _smoke_mats[0], _smoke_mats[1], _steam_mat]:
 		m.set_shader_parameter("clock", _clock)
+	if _pyro_smoke_mat != null:
+		_pyro_smoke_mat.set_shader_parameter("clock", _clock)
 
 
 func _update_shakes(delta: float) -> void:
@@ -1730,7 +2095,7 @@ func _dress(mi: MeshInstance3D, prefix: String, mat: Material) -> void:
 
 # ============================================================================== falling trees
 
-func _fell_tree(t: Target, dir: Vector3, speed: float) -> void:
+func _fell_tree(t: Target, dir: Vector3, speed: float, carried_fire: Fire = null) -> void:
 	while _trees.size() >= MAX_TREES:
 		_drop_tree(_trees[0])
 	var spec: Array = SPECS[_p_spec[t.prop_id]]
@@ -1800,6 +2165,8 @@ func _fell_tree(t: Target, dir: Vector3, speed: float) -> void:
 	_dress(vis, "V15_Bark", f.bark)
 	_dress(vis, "V15_Needles" if fir else "V15_Leaves", leaf)
 	body.add_child(vis)
+	f.visual = vis
+	f.base_scale = Vector3.ONE * k
 	f.trunk = CollisionShape3D.new()
 	var cap := CapsuleShape3D.new()
 	cap.radius = f.radius
@@ -1831,6 +2198,19 @@ func _fell_tree(t: Target, dir: Vector3, speed: float) -> void:
 	body.angular_velocity = Vector3.UP.cross(push) * tip
 	body.linear_velocity = body.angular_velocity.cross(Vector3.UP * body.center_of_mass.y)
 	_trees.append(f)
+
+	if carried_fire != null and carried_fire in _fires:
+		if carried_fire.own_burn_mesh and is_instance_valid(carried_fire.burn_mesh):
+			carried_fire.burn_mesh.queue_free()
+			carried_fire.burn_mesh = null
+			carried_fire.own_burn_mesh = false
+		carried_fire.fallen_tree = f
+		carried_fire.label = "BURNING FALLEN TREE"
+		carried_fire.half = Vector3(f.radius * 2.2, f.length, f.radius * 2.2)
+		f.fire = carried_fire
+		_setup_tree_burn_visual(carried_fire)
+		_update_tree_burn_visual(carried_fire)
+		_align_ash_bed_to_fire(carried_fire)
 
 	var hit := t.xf.origin + Vector3.UP * (CUT_H * s + 0.1)
 	_burst("chips", hit, push + Vector3.UP * 0.4, Color(0.90, 0.74, 0.50), 24, 5.0)
@@ -1989,6 +2369,11 @@ func _buck(f: FallenTree) -> int:
 
 func _drop_tree(f: FallenTree) -> void:
 	_trees.erase(f)
+	if f.fire != null:
+		f.fire.fallen_tree = null
+		f.fire.burn_mesh = null
+		f.fire.fuel_remaining = minf(f.fire.fuel_remaining, 0.12)
+		f.fire = null
 	if f.hinge != null:
 		f.hinge.queue_free()
 	f.body.collision_layer = 0
@@ -2827,6 +3212,600 @@ void fragment() {
 }
 "
 
+## V16-1B: Progressive tree trunk & limb charring from bark -> scorched brown -> matte charcoal black with pulsing orange ember fissures.
+const TREE_BARK_CHAR_SHADER: String = "
+shader_type spatial;
+render_mode blend_mix, cull_back;
+uniform sampler2D albedo_tex : source_color, hint_default_white;
+uniform vec4 base_color : source_color = vec4(0.36, 0.26, 0.18, 1.0);
+uniform float char_ratio : hint_range(0.0, 1.0) = 0.0;
+uniform float ember_glow : hint_range(0.0, 1.0) = 0.0;
+uniform float wetness : hint_range(0.0, 1.0) = 0.0;
+uniform sampler3D noise_vol : filter_linear, repeat_enable, hint_default_white;
+varying vec3 lp;
+void vertex() {
+	lp = VERTEX;
+}
+void fragment() {
+	vec3 tex = texture(albedo_tex, UV).rgb * base_color.rgb;
+	float n = texture(noise_vol, lp * 0.75).r;
+	float fine = texture(noise_vol, lp * 3.1 + vec3(0.4, 0.2, 0.7)).r;
+	float crack_n = abs(texture(noise_vol, lp * 5.2 + vec3(1.3, 0.8, 2.1)).r - 0.5);
+	float fissure = 1.0 - smoothstep(0.0, 0.085, crack_n);
+	float heat = clamp(char_ratio * 1.45 + (n - 0.5) * 0.45 * smoothstep(0.0, 0.2, char_ratio), 0.0, 1.4);
+	float scorch = smoothstep(0.05, 0.45, heat);
+	float black = smoothstep(0.38, 0.92, heat);
+	vec3 col = mix(tex, tex * vec3(0.38, 0.25, 0.16), scorch);
+	vec3 charcoal = vec3(0.05, 0.045, 0.04) * (0.68 + 0.55 * fine) * (1.0 - 0.55 * fissure);
+	col = mix(col, charcoal, black);
+	float pulse = 0.65 + 0.35 * sin(TIME * 3.2 + n * 11.0 + lp.y * 2.5);
+	float hot = ember_glow * smoothstep(0.25, 0.85, char_ratio) * (1.0 - 0.90 * wetness);
+	float coal_pocket = smoothstep(0.45, 0.78, fine) * black;
+	vec3 glow_col = mix(vec3(1.10, 0.22, 0.02), vec3(2.45, 0.72, 0.08), clamp(hot * pulse, 0.0, 1.0));
+	vec3 emit = glow_col * hot * pulse * (fissure * 2.1 + coal_pocket * 0.45);
+	float rough = mix(0.86, 0.97, black);
+	if (wetness > 0.01) {
+		col *= mix(1.0, 0.62, wetness);
+		rough = mix(rough, 0.28, wetness);
+	}
+	ALBEDO = col;
+	ROUGHNESS = rough;
+	METALLIC = 0.0;
+	EMISSION = emit;
+}
+"
+
+## V16-1B: Progressive foliage yellowing -> shriveling -> charring black -> glowing burn edge -> burning away to invisible.
+const TREE_FOLIAGE_CHAR_SHADER: String = "
+shader_type spatial;
+render_mode blend_mix, cull_disabled;
+uniform sampler2D albedo_tex : source_color, hint_default_white;
+uniform vec4 base_color : source_color = vec4(0.60, 0.62, 0.58, 1.0);
+uniform float yellowing : hint_range(0.0, 1.0) = 0.0;
+uniform float consume : hint_range(0.0, 1.0) = 0.0;
+uniform float ember_glow : hint_range(0.0, 1.0) = 0.0;
+uniform sampler3D noise_vol : filter_linear, repeat_enable, hint_default_white;
+varying vec3 lp;
+void vertex() {
+	lp = VERTEX;
+	float shrink = clamp(yellowing * 0.08 + consume * 0.48, 0.0, 0.55);
+	VERTEX.xz *= (1.0 - shrink);
+	VERTEX.y -= (yellowing * 0.06 + consume * 0.35) * smoothstep(0.5, 4.0, VERTEX.y);
+}
+void fragment() {
+	if (consume >= 0.995) {
+		discard;
+	}
+	vec4 tex = texture(albedo_tex, UV);
+	float n = texture(noise_vol, lp * 0.65 + vec3(0.2, 0.5, 0.1)).r;
+	float burn_front = n - consume * 1.18 + 0.09;
+	if (tex.a < 0.45 || burn_front < 0.0) {
+		discard;
+	}
+	vec3 green = tex.rgb * base_color.rgb;
+	vec3 yellow_dry = mix(green, vec3(0.52, 0.40, 0.13) * (0.75 + 0.5 * n), yellowing);
+	float char_edge = 1.0 - smoothstep(0.0, 0.24, burn_front);
+	float scorch_edge = 1.0 - smoothstep(0.0, 0.46, burn_front);
+	vec3 col = mix(yellow_dry, vec3(0.22, 0.14, 0.07), scorch_edge * smoothstep(0.0, 0.15, consume));
+	col = mix(col, vec3(0.04, 0.036, 0.032), char_edge * smoothstep(0.0, 0.10, consume));
+	float rim = (1.0 - smoothstep(0.0, 0.085, burn_front)) * smoothstep(0.02, 0.15, consume) * ember_glow;
+	float pulse = 0.72 + 0.28 * sin(TIME * 5.0 + n * 14.0);
+	ALBEDO = col;
+	ROUGHNESS = mix(0.75, 0.96, char_edge);
+	EMISSION = vec3(2.5, 0.68, 0.08) * rim * pulse;
+	ALPHA = tex.a;
+	ALPHA_SCISSOR_THRESHOLD = 0.45;
+}
+"
+
+## V16-1B: Dark grey ash & glowing orange coal bed left beneath burnt-out trees and props.
+const ASH_BED_SHADER: String = "
+shader_type spatial;
+render_mode blend_mix, cull_disabled, depth_draw_never, shadows_disabled;
+uniform float ash_factor : hint_range(0.0, 1.0) = 0.0;
+uniform float ember_glow : hint_range(0.0, 1.0) = 0.0;
+uniform float wetness : hint_range(0.0, 1.0) = 0.0;
+uniform sampler3D noise_vol : filter_linear, repeat_enable, hint_default_white;
+void fragment() {
+	vec2 q = UV * 2.0 - 1.0;
+	float n = texture(noise_vol, vec3(q * 1.6, 0.35)).r;
+	float fine = texture(noise_vol, vec3(q * 5.4, 0.72)).r;
+	float r = length(q) + (n - 0.5) * 0.38;
+	float mask = (1.0 - smoothstep(0.55, 0.96, r)) * ash_factor;
+	if (mask < 0.01) {
+		discard;
+	}
+	vec3 ash_col = mix(vec3(0.04, 0.038, 0.036), vec3(0.14, 0.135, 0.13), smoothstep(0.25, 0.75, fine));
+	float core = 1.0 - smoothstep(0.12, 0.78, r);
+	float pulse = 0.62 + 0.38 * sin(TIME * 2.4 + n * 9.0 + fine * 5.0);
+	float coals = smoothstep(0.46, 0.76, fine) * core * ember_glow * (1.0 - 0.92 * wetness);
+	ALBEDO = ash_col * mix(1.0, 0.55, wetness);
+	ROUGHNESS = mix(0.95, 0.35, wetness);
+	EMISSION = mix(vec3(1.15, 0.20, 0.02), vec3(2.35, 0.62, 0.06), coals) * coals * pulse;
+	ALPHA = clamp(mask * 0.92, 0.0, 0.95);
+}
+"
+
+
+func _ensure_tree_burn_shaders() -> void:
+	if _tree_bark_shader == null:
+		_tree_bark_shader = Shader.new()
+		_tree_bark_shader.code = TREE_BARK_CHAR_SHADER
+	if _tree_foliage_shader == null:
+		_tree_foliage_shader = Shader.new()
+		_tree_foliage_shader.code = TREE_FOLIAGE_CHAR_SHADER
+	if _ash_bed_shader == null:
+		_ash_bed_shader = Shader.new()
+		_ash_bed_shader.code = ASH_BED_SHADER
+
+
+func _noise_volume() -> Texture3D:
+	if _flame_mat != null:
+		var v: Variant = _flame_mat.get_shader_parameter("noise_vol")
+		if v is Texture3D:
+			return v
+	if is_instance_valid(fire_engine):
+		var v2: Variant = fire_engine.get("_noise")
+		if v2 is Texture3D:
+			return v2
+	return null
+
+
+func _fallen_tree_dist(ft: FallenTree, p: Vector3) -> float:
+	var a := ft.body.global_position
+	var b := ft.body.global_transform * (Vector3.UP * ft.length * 0.95)
+	var q := Geometry3D.get_closest_point_to_segment(p, a, b)
+	return maxf(0.0, q.distance_to(p) - ft.radius)
+
+
+func _setup_tree_burn_visual(f: Fire) -> void:
+	_ensure_tree_burn_shaders()
+	var noise := _noise_volume()
+	var mi: MeshInstance3D = null
+	var fir := true
+	if f.fallen_tree != null and is_instance_valid(f.fallen_tree.visual):
+		mi = f.fallen_tree.visual
+		f.own_burn_mesh = false
+		f.base_mesh_scale = f.fallen_tree.base_scale
+		f.base_mesh_y = mi.position.y
+		fir = f.fallen_tree.fir
+	elif f.target != null and f.target.kind == "tree" and f.target.prop_id >= 0:
+		var spec: Array = SPECS[_p_spec[f.target.prop_id]]
+		var rec := _p_rec[f.target.prop_id]
+		fir = spec[1] == "conifers"
+		var s := _scale_of(spec[8], _items[_p_spec[f.target.prop_id]][rec])
+		var stood := 14.0 if fir else (10.5 if _in_split("maple", rec) else (10.0 if _in_split("oak", rec) else 8.8))
+		var k := s * (stood - 0.40) / (8.5 if fir else 7.2)
+		# Hide the green static MultiMesh instance while we draw the progressively charring tree
+		for e: Array in _draws_of(f.target):
+			if is_instance_valid(e[0]):
+				(e[0] as MultiMesh).set_instance_transform(int(e[1]), Transform3D(Basis.from_scale(Vector3.ZERO), (e[2] as Transform3D).origin))
+		f.target.hidden_draws = true
+		mi = _kit_visual("Falling_Conifer_Whole" if fir else "Falling_Deciduous_Whole", Vector3.ONE * k)
+		if mi.mesh != null:
+			mi.name = "BurningTree_%d" % f.id
+			mi.transform = Transform3D(f.target.xf.basis * Basis.from_scale(Vector3.ONE * k), f.target.xf.origin)
+			mi.layers = RENDER_LAYER
+			add_child(mi)
+			f.own_burn_mesh = true
+			f.base_mesh_scale = Vector3.ONE * k
+			f.base_mesh_y = mi.position.y
+	else:
+		# Synthetic/standalone tree fire (also used in headless verification)
+		mi = _kit_visual("Falling_Conifer_Whole", Vector3.ONE)
+		if mi.mesh != null:
+			mi.name = "BurningTree_%d" % f.id
+			mi.transform = f.xf
+			mi.layers = RENDER_LAYER
+			add_child(mi)
+			f.own_burn_mesh = true
+			f.base_mesh_scale = Vector3.ONE
+			f.base_mesh_y = mi.position.y
+
+	f.burn_mesh = mi
+	if mi == null or mi.mesh == null:
+		return
+	var bark_m := ShaderMaterial.new()
+	bark_m.shader = _tree_bark_shader
+	if noise != null:
+		bark_m.set_shader_parameter("noise_vol", noise)
+	var foliage_m := ShaderMaterial.new()
+	foliage_m.shader = _tree_foliage_shader
+	if noise != null:
+		foliage_m.set_shader_parameter("noise_vol", noise)
+
+	for s in range(mi.mesh.get_surface_count()):
+		var orig := mi.mesh.surface_get_material(s)
+		var nm := "" if orig == null else orig.resource_name
+		var bm := orig as BaseMaterial3D
+		if nm.begins_with("V15_Needles") or nm.begins_with("V15_Leaves"):
+			if bm != null:
+				if bm.albedo_texture != null:
+					foliage_m.set_shader_parameter("albedo_tex", bm.albedo_texture)
+				foliage_m.set_shader_parameter("base_color", bm.albedo_color)
+			mi.set_surface_override_material(s, foliage_m)
+		else:
+			if bm != null and nm.begins_with("V15_Bark"):
+				if bm.albedo_texture != null:
+					bark_m.set_shader_parameter("albedo_tex", bm.albedo_texture)
+				bark_m.set_shader_parameter("base_color", bm.albedo_color)
+			mi.set_surface_override_material(s, bark_m)
+	f.bark_mat = bark_m
+	f.foliage_mat = foliage_m
+
+
+func _attach_ash_bed(f: Fire) -> void:
+	_ensure_tree_burn_shaders()
+	var q := PlaneMesh.new()
+	q.size = Vector2(1.0, 1.0)
+	var m := ShaderMaterial.new()
+	m.shader = _ash_bed_shader
+	var noise := _noise_volume()
+	if noise != null:
+		m.set_shader_parameter("noise_vol", noise)
+	m.set_shader_parameter("ash_factor", 0.0)
+	m.set_shader_parameter("ember_glow", 0.0)
+	var mi := MeshInstance3D.new()
+	mi.name = "AshBed_%d" % f.id
+	mi.mesh = q
+	mi.material_override = m
+	mi.layers = RENDER_LAYER
+	mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	mi.visible = false
+	add_child(mi)
+	f.ash_bed = mi
+	f.ash_mat = m
+	_align_ash_bed_to_fire(f)
+
+
+func _align_ash_bed_to_fire(f: Fire) -> void:
+	if not is_instance_valid(f.ash_bed):
+		return
+	var at := f.pos
+	var yaw := 0.0
+	var sx := clampf(maxf(f.half.x, f.half.z) * 3.4, 1.8, 4.6)
+	var sz := sx
+	if f.fallen_tree != null and is_instance_valid(f.fallen_tree.body):
+		var a := f.fallen_tree.body.global_position
+		var b := f.fallen_tree.body.global_transform * (Vector3.UP * f.fallen_tree.length * 0.85)
+		at = (a + b) * 0.5
+		var flat := Vector2(b.x - a.x, b.z - a.z)
+		if flat.length_squared() > 0.04:
+			yaw = atan2(flat.x, flat.y)
+		sx = clampf(f.fallen_tree.radius * 7.5, 2.2, 4.5)
+		sz = clampf(f.fallen_tree.length * 0.95, 3.6, 12.0)
+	if world_data != null:
+		var gy := world_data.sample_height(at.x, at.z)
+		if absf(gy - at.y) < 3.5:
+			at.y = gy
+	f.ash_bed.transform = Transform3D(Basis(Vector3.UP, yaw) * Basis.from_scale(Vector3(sx, 1.0, sz)), at + Vector3.UP * 0.045)
+
+
+func _update_tree_burn_visual(f: Fire) -> void:
+	if f.kind != "tree":
+		return
+	var progress := clampf(1.0 - f.fuel_remaining, 0.0, 1.0)
+	var yellowing := clampf(progress / PYRO_OFFGAS_END, 0.0, 1.0)
+	var consume := clampf(1.0 - f.foliage_remaining, 0.0, 1.0)
+	if f.pyrolysis_stage >= PYRO_STAGE_TRUNK_CHAR:
+		consume = 1.0
+	var wet01 := clampf(f.wet / 1.2, 0.0, 1.0)
+	if f.bark_mat != null:
+		f.bark_mat.set_shader_parameter("char_ratio", f.char_ratio)
+		f.bark_mat.set_shader_parameter("ember_glow", f.ember_glow)
+		f.bark_mat.set_shader_parameter("wetness", wet01)
+	if f.foliage_mat != null:
+		f.foliage_mat.set_shader_parameter("yellowing", yellowing)
+		f.foliage_mat.set_shader_parameter("consume", consume)
+		f.foliage_mat.set_shader_parameter("ember_glow", f.ember_glow)
+	if is_instance_valid(f.burn_mesh):
+		# Stage 2-3: charred trunk visibly slims/reduces into a blackened snag/log as outer wood consumes
+		var char_shrink := smoothstep(0.55, 1.0, f.char_ratio)
+		var radial := lerpf(1.0, 0.78, char_shrink)
+		var axial := lerpf(1.0, 0.88, char_shrink)
+		f.burn_mesh.scale = Vector3(f.base_mesh_scale.x * radial, f.base_mesh_scale.y * axial, f.base_mesh_scale.z * radial)
+
+
+func _update_prop_burn_scale(f: Fire) -> void:
+	if f.kind in ["tree", "car"] or f.target == null or f.target.prop_id < 0 or f.target.smashed:
+		return
+	# Batched bushes, fences, camp tents & props visibly shrink/slump as fuel consumes
+	var shrink := lerpf(1.0, 0.42, clampf(1.0 - f.fuel_remaining, 0.0, 1.0))
+	var sc_vec := Vector3(lerpf(1.0, 0.72, 1.0 - f.fuel_remaining), shrink, lerpf(1.0, 0.72, 1.0 - f.fuel_remaining))
+	for e: Array in _draws_of(f.target):
+		if is_instance_valid(e[0]):
+			var base_xf: Transform3D = e[2]
+			(e[0] as MultiMesh).set_instance_transform(int(e[1]), Transform3D(base_xf.basis.scaled(sc_vec), base_xf.origin))
+	f.target.hidden_draws = true
+
+
+func _update_ash_bed_visual(f: Fire) -> void:
+	if not is_instance_valid(f.ash_bed) or f.ash_mat == null:
+		return
+	f.ash_bed.visible = f.ash_bed_factor > 0.02
+	f.ash_mat.set_shader_parameter("ash_factor", f.ash_bed_factor)
+	f.ash_mat.set_shader_parameter("ember_glow", f.ember_glow)
+	f.ash_mat.set_shader_parameter("wetness", clampf(f.wet / 1.2, 0.0, 1.0))
+
+
+func _archive_tree_remnant(f: Fire) -> void:
+	while _tree_remnants.size() >= MAX_TREE_REMNANTS:
+		var old: Dictionary = _tree_remnants.pop_front()
+		if bool(old.get("own_mesh", false)) and is_instance_valid(old.get("mesh")):
+			(old["mesh"] as Node).queue_free()
+		if is_instance_valid(old.get("ash_bed")):
+			(old["ash_bed"] as Node).queue_free()
+	_tree_remnants.append({
+		"fire_id": f.id,
+		"is_fallen_tree": f.fallen_tree != null,
+		"label": f.label,
+		"pos": f.pos,
+		"half": f.half,
+		"fallen_tree": f.fallen_tree,
+		"fuel_remaining": f.fuel_remaining,
+		"surface_temp_c": f.surface_temp_c,
+		"pyrolysis_stage": f.pyrolysis_stage,
+		"burn_elapsed_s": f.burn_elapsed_s,
+		"burn_duration_s": f.burn_duration_s,
+		"char_ratio": f.char_ratio,
+		"foliage_remaining": f.foliage_remaining,
+		"ember_glow": f.ember_glow,
+		"ash_bed_factor": f.ash_bed_factor,
+		"burnt_out": f.burnt_out,
+		"extinguished_by_water": f.extinguished_by_water,
+		"mesh": f.burn_mesh,
+		"own_mesh": f.own_burn_mesh,
+		"bark_mat": f.bark_mat,
+		"ash_bed": f.ash_bed,
+		"ash_mat": f.ash_mat,
+		"wisp_debt": 0.0,
+	})
+	# Hand ownership of meshes to remnant record so _end_fire() does not free them
+	f.own_burn_mesh = false
+	f.burn_mesh = null
+	f.ash_bed = null
+
+
+func _archive_ash_remnant(f: Fire) -> void:
+	while _tree_remnants.size() >= MAX_TREE_REMNANTS:
+		var old: Dictionary = _tree_remnants.pop_front()
+		if bool(old.get("own_mesh", false)) and is_instance_valid(old.get("mesh")):
+			(old["mesh"] as Node).queue_free()
+		if is_instance_valid(old.get("ash_bed")):
+			(old["ash_bed"] as Node).queue_free()
+	_tree_remnants.append({
+		"fire_id": f.id,
+		"is_fallen_tree": false,
+		"label": f.label,
+		"pos": f.pos,
+		"half": f.half,
+		"fallen_tree": null,
+		"fuel_remaining": 0.0,
+		"surface_temp_c": f.surface_temp_c,
+		"pyrolysis_stage": PYRO_STAGE_ASH_BED,
+		"burn_elapsed_s": f.burn_elapsed_s,
+		"burn_duration_s": f.burn_duration_s,
+		"char_ratio": 1.0,
+		"foliage_remaining": 0.0,
+		"ember_glow": f.ember_glow,
+		"ash_bed_factor": f.ash_bed_factor,
+		"burnt_out": true,
+		"extinguished_by_water": f.extinguished_by_water,
+		"mesh": null,
+		"own_mesh": false,
+		"bark_mat": null,
+		"ash_bed": f.ash_bed,
+		"ash_mat": f.ash_mat,
+		"wisp_debt": 0.0,
+	})
+	f.ash_bed = null
+
+
+func _step_tree_remnants(delta: float) -> void:
+	for rem: Dictionary in _tree_remnants:
+		var glow := float(rem["ember_glow"])
+		var temp := float(rem["surface_temp_c"])
+		if glow > 0.001:
+			glow = maxf(0.0, glow - delta * 0.028)
+			rem["ember_glow"] = glow
+			if rem["bark_mat"] is ShaderMaterial:
+				(rem["bark_mat"] as ShaderMaterial).set_shader_parameter("ember_glow", glow)
+			if rem["ash_mat"] is ShaderMaterial:
+				(rem["ash_mat"] as ShaderMaterial).set_shader_parameter("ember_glow", glow)
+		if temp > 24.0:
+			temp = maxf(20.0, lerpf(temp, 20.0, clampf(delta * 0.06, 0.0, 1.0)))
+			rem["surface_temp_c"] = temp
+		if glow > 0.05 and not bool(rem["extinguished_by_water"]):
+			rem["wisp_debt"] = float(rem["wisp_debt"]) + delta * glow * 1.1
+			if float(rem["wisp_debt"]) >= 1.0:
+				rem["wisp_debt"] = float(rem["wisp_debt"]) - 1.0
+				_emit_dying_wisp(rem["pos"] as Vector3, rem["half"] as Vector3, rem.get("fallen_tree") as FallenTree)
+
+
+func _clear_tree_remnants() -> void:
+	for rem: Dictionary in _tree_remnants:
+		if bool(rem.get("own_mesh", false)) and is_instance_valid(rem.get("mesh")):
+			(rem["mesh"] as Node).queue_free()
+		if is_instance_valid(rem.get("ash_bed")):
+			(rem["ash_bed"] as Node).queue_free()
+	_tree_remnants.clear()
+
+
+func _emit_rising_embers(f: Fire) -> void:
+	if _ember_emitters.is_empty():
+		return
+	var e := _ember_emitters[_ember_i]
+	_ember_i = (_ember_i + 1) % _ember_emitters.size()
+	var at := f.pos + Vector3.UP * minf(f.half.y * 0.45, 2.2)
+	if f.fallen_tree != null and is_instance_valid(f.fallen_tree.body):
+		at = f.fallen_tree.body.global_transform * (Vector3.UP * f.fallen_tree.length * _rng.randf_range(0.2, 0.85))
+	var pm := e.process_material as ParticleProcessMaterial
+	var drift := (_wind * 0.35 + Vector3.UP * 2.8)
+	pm.direction = drift.normalized()
+	pm.initial_velocity_min = 1.6
+	pm.initial_velocity_max = 3.8 + _wind.length() * 0.35
+	e.amount_ratio = clampf(0.35 + 0.65 * f.intensity, 0.25, 1.0)
+	e.global_position = at
+	e.restart()
+
+
+func _emit_dying_wisp(pos: Vector3, half: Vector3, ft: FallenTree) -> void:
+	var at := pos + Vector3(_rng.randf_range(-0.6, 0.6), 0.25, _rng.randf_range(-0.6, 0.6))
+	if ft != null and is_instance_valid(ft.body):
+		at = ft.body.global_transform * (Vector3.UP * ft.length * _rng.randf_range(0.15, 0.80)) + Vector3.UP * 0.25
+	elif half.y > 0.5:
+		at.y += _rng.randf_range(0.1, minf(half.y * 0.5, 1.8))
+	_steam_puff(at, Vector3(_rng.randf_range(-0.2, 0.2), _rng.randf_range(0.55, 1.15), _rng.randf_range(-0.2, 0.2)),
+		_rng.randf_range(2.0, 3.2), 0.22, 0.95)
+
+
+# ============================================================================== real thermal hazard wiring
+
+func _closest_fire_point(f: Fire, target_pos: Vector3) -> Vector3:
+	if f.fallen_tree != null and is_instance_valid(f.fallen_tree.body):
+		var a := f.fallen_tree.body.global_position
+		var b := f.fallen_tree.body.global_transform * (Vector3.UP * f.fallen_tree.length * 0.95)
+		return Geometry3D.get_closest_point_to_segment(target_pos, a, b)
+	var base := f.pos
+	var top := f.pos + Vector3.UP * clampf(f.half.y * 0.85, 0.6, 4.5)
+	return Geometry3D.get_closest_point_to_segment(target_pos, base, top)
+
+
+func _step_thermal_hazards(delta: float) -> void:
+	if _fires.is_empty() or delta <= 0.0:
+		return
+	var has_player := is_instance_valid(_player)
+	var player_pos := ((_player.global_position if _player.is_inside_tree() else _player.position) + Vector3.UP * 1.0) if has_player else Vector3.ZERO
+	var has_engine9 := is_instance_valid(_engine9)
+	var has_vcrash := is_instance_valid(_vehicle_crash) and _vehicle_crash.has_method("apply_fire_damage_near")
+	var player_flux_total := 0.0
+	var player_direct := false
+	var player_max_temp := 20.0
+	var player_src := Vector3.ZERO
+	var e9_flux_total := 0.0
+	var e9_direct := false
+	var e9_max_temp := 20.0
+	var e9_src := Vector3.ZERO
+	var e9_points: Array[Vector3] = []
+	if has_engine9:
+		var exf := _engine9.global_transform if _engine9.is_inside_tree() else _engine9.transform
+		var ep := exf.origin + Vector3.UP * 1.1
+		var efwd := -exf.basis.z
+		e9_points = [ep, ep + efwd * 3.6, ep - efwd * 3.6]
+
+	for f in _fires:
+		# Active flaming stages (Stage 1-2) emit intense radiant heat flux & direct flame contact
+		var active_stage := f.pyrolysis_stage in [PYRO_STAGE_FOLIAGE, PYRO_STAGE_TRUNK_CHAR] or f.kind == "car"
+		if not active_stage or f.intensity <= 0.05:
+			f.last_radiant_flux_1m = 0.0
+			continue
+		var peak_hrr: float = float(FIRE_PEAK_HRR_KW.get(f.kind, 600.0))
+		var stage_scale := 1.0 if f.pyrolysis_stage == PYRO_STAGE_FOLIAGE else 0.78
+		var hrr_kw := peak_hrr * f.intensity * stage_scale
+		f.last_radiant_flux_1m = (THERMAL_RADIANT_FRACTION * hrr_kw) / (4.0 * PI)
+		var contact_r := (f.fallen_tree.radius + 1.45 if f.fallen_tree != null else clampf(maxf(f.half.x, f.half.z) + 1.15, 1.3, 2.5)) * clampf(0.55 + 0.45 * f.intensity, 0.55, 1.0)
+
+		if has_player:
+			var cp := _closest_fire_point(f, player_pos)
+			var dist := cp.distance_to(player_pos)
+			if dist < 14.0:
+				var r_eff := maxf(dist, 0.75)
+				var q := (THERMAL_RADIANT_FRACTION * hrr_kw) / (4.0 * PI * r_eff * r_eff)
+				var direct := dist <= contact_r
+				if direct:
+					q += 18.0 * f.intensity
+					player_direct = true
+				if q > player_flux_total:
+					player_src = cp
+				player_flux_total += q
+				player_max_temp = maxf(player_max_temp, lerpf(20.0, f.surface_temp_c, clampf(1.0 - dist / 10.0, 0.0, 1.0)))
+
+		if has_engine9:
+			var best_d := INF
+			var best_cp := f.pos
+			for pt in e9_points:
+				var cp := _closest_fire_point(f, pt)
+				var d := maxf(0.0, cp.distance_to(pt) - 1.25)  # account for Engine 9 hull half-width
+				if d < best_d:
+					best_d = d
+					best_cp = cp
+			if best_d < 14.0:
+				var r_eff := maxf(best_d, 0.75)
+				var q := (THERMAL_RADIANT_FRACTION * hrr_kw) / (4.0 * PI * r_eff * r_eff)
+				var direct := best_d <= contact_r
+				if direct:
+					q += 20.0 * f.intensity
+					e9_direct = true
+				if q > e9_flux_total:
+					e9_src = best_cp
+				e9_flux_total += q
+				e9_max_temp = maxf(e9_max_temp, lerpf(20.0, f.surface_temp_c, clampf(1.0 - best_d / 10.0, 0.0, 1.0)))
+
+		if has_vcrash:
+			var rad := 7.0 if f.fallen_tree == null else clampf(f.fallen_tree.length * 0.6 + 4.0, 7.0, 13.0)
+			_call_thermal_method(_vehicle_crash, "apply_fire_damage_near", {
+				"pos": f.pos, "flux": f.last_radiant_flux_1m, "temp": f.surface_temp_c,
+				"hrr": hrr_kw, "radius": rad, "direct": true, "intensity": f.intensity,
+				"delta": delta, "source": f.kind,
+			})
+
+	if has_player and (player_flux_total >= 1.5 or player_direct):
+		if _player.has_method("apply_thermal_exposure"):
+			_call_thermal_method(_player, "apply_thermal_exposure", {
+				"pos": player_src, "flux": player_flux_total, "temp": player_max_temp,
+				"direct": player_direct, "intensity": clampf(player_flux_total / 25.0, 0.0, 1.0),
+				"delta": delta, "source": "world_fire",
+			})
+		elif "smoke_state" in _player:
+			var ss: Dictionary = _player.get("smoke_state")
+			if typeof(ss) == TYPE_DICTIONARY:
+				var stress_gain := clampf(player_flux_total * 0.018 + (0.28 if player_direct else 0.0), 0.0, 1.0) * delta
+				ss["thermal_stress"] = clampf(float(ss.get("thermal_stress", 0.0)) + stress_gain, 0.0, 1.0)
+
+	if has_engine9 and (e9_flux_total >= 2.5 or e9_direct) and _engine9.has_method("apply_fire_damage"):
+		_call_thermal_method(_engine9, "apply_fire_damage", {
+			"pos": e9_src, "flux": e9_flux_total, "temp": e9_max_temp,
+			"direct": e9_direct, "intensity": clampf(e9_flux_total / 25.0, 0.0, 1.0),
+			"delta": delta, "source": "world_fire",
+		})
+
+
+## Signature-safe dynamic dispatcher so thermal hazard wiring stays compatible across sibling systems.
+func _call_thermal_method(obj: Object, method_name: String, ctx: Dictionary) -> void:
+	if obj == null or not is_instance_valid(obj) or not obj.has_method(method_name):
+		return
+	var cache_key := "%d:%s" % [obj.get_instance_id(), method_name]
+	var sig: Array = _method_sig_cache.get(cache_key, [])
+	if sig.is_empty():
+		for m: Dictionary in obj.get_method_list():
+			if str(m.get("name", "")) == method_name:
+				sig = m.get("args", [])
+				break
+		_method_sig_cache[cache_key] = sig
+	var argv: Array = []
+	for a: Dictionary in sig:
+		var aname := str(a.get("name", "")).to_lower()
+		var atype := int(a.get("type", TYPE_NIL))
+		if atype == TYPE_VECTOR3 or "pos" in aname or "origin" in aname:
+			argv.append(ctx["pos"])
+		elif atype == TYPE_BOOL or "direct" in aname or "flame" in aname or "contact" in aname:
+			argv.append(bool(ctx["direct"]))
+		elif atype == TYPE_STRING or "source" in aname or "kind" in aname or "cause" in aname:
+			argv.append(str(ctx.get("source", "world_fire")))
+		elif aname == "dt" or "delta" in aname:
+			argv.append(float(ctx["delta"]))
+		elif "temp" in aname:
+			argv.append(float(ctx["temp"]))
+		elif "rad" in aname or "range" in aname or "dist" in aname:
+			argv.append(float(ctx.get("radius", 6.5)))
+		elif "hrr" in aname:
+			argv.append(float(ctx.get("hrr", 900.0)))
+		elif "intens" in aname:
+			argv.append(float(ctx["intensity"]))
+		else:
+			argv.append(float(ctx["flux"]))
+	obj.callv(method_name, argv)
+
 
 func _build_fire_visuals() -> void:
 	var shader := load("res://shaders/volumetric_fire_smoke.gdshader") as Shader
@@ -2863,6 +3842,15 @@ func _build_fire_visuals() -> void:
 		m.set_shader_parameter("smoke_rgb", Vector3(0.022, 0.021, 0.021) if black == 0 else Vector3(0.20, 0.20, 0.20))
 		m.set_shader_parameter("soft_m", 0.5)
 		_smoke_mats.append(m)
+	_pyro_smoke_mat = make.call(1, 2, 1)
+	_pyro_smoke_mat.set_shader_parameter("slots", SMOKE_SLOTS)
+	_pyro_smoke_mat.set_shader_parameter("life", 7.5)
+	_pyro_smoke_mat.set_shader_parameter("rise", Vector3(1.05, 4.6, 2.8))
+	_pyro_smoke_mat.set_shader_parameter("puff_size", Vector3(0.45, 2.9, 0.78))
+	_pyro_smoke_mat.set_shader_parameter("opacity", 0.80)
+	_pyro_smoke_mat.set_shader_parameter("smoke_rgb", Vector3(0.68, 0.62, 0.49))
+	_pyro_smoke_mat.set_shader_parameter("wood_smoke_ratio", 0.35)
+	_pyro_smoke_mat.set_shader_parameter("soft_m", 0.5)
 
 	var card := QuadMesh.new()
 	card.size = Vector2.ONE
@@ -2872,6 +3860,7 @@ func _build_fire_visuals() -> void:
 	_flames = _fire_mesh("WorldFire_Flames", MAX_FIRES * FLAMES_PER_FIRE, _flame_mat, card)
 	_smoke = [_fire_mesh("WorldFire_BlackSmoke", MAX_FIRES * SMOKE_SLOTS, _smoke_mats[0], puff),
 		_fire_mesh("WorldFire_GreySmoke", MAX_FIRES * SMOKE_SLOTS, _smoke_mats[1], puff)]
+	_pyro_smoke = _fire_mesh("WorldFire_PyrolysisSmoke", MAX_FIRES * SMOKE_SLOTS, _pyro_smoke_mat, puff)
 	_steam = _fire_mesh("WorldFire_Steam", STEAM_CAP, _steam_mat, puff)
 	_flame_buf.resize(MAX_FIRES * FLAMES_PER_FIRE * 16)
 	_steam_buf.resize(STEAM_CAP * 16)
@@ -2893,10 +3882,47 @@ func _build_fire_visuals() -> void:
 
 	_char_shader = Shader.new()
 	_char_shader.code = CHAR_SHADER
+	_ensure_tree_burn_shaders()
 	_clear_glass = StandardMaterial3D.new()
 	_clear_glass.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA_SCISSOR
 	_clear_glass.alpha_scissor_threshold = 0.5
 	_clear_glass.albedo_color = Color(0.0, 0.0, 0.0, 0.0)
+
+	# Pooled rising glowing orange embers shed by burning trees and wood props
+	var eg := Gradient.new()
+	eg.offsets = PackedFloat32Array([0.0, 0.5, 1.0])
+	eg.colors = PackedColorArray([Color(1.0, 0.92, 0.55, 1.0), Color(1.0, 0.42, 0.08, 0.85), Color(0.6, 0.12, 0.02, 0.0)])
+	var edot := GradientTexture2D.new()
+	edot.gradient = eg
+	edot.fill = GradientTexture2D.FILL_RADIAL
+	edot.fill_from = Vector2(0.5, 0.5)
+	edot.fill_to = Vector2(0.5, 0.0)
+	edot.width = 24
+	edot.height = 24
+	var emat := StandardMaterial3D.new()
+	emat.billboard_mode = BaseMaterial3D.BILLBOARD_PARTICLES
+	emat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	emat.blend_mode = BaseMaterial3D.BLEND_MODE_ADD
+	emat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	emat.vertex_color_use_as_albedo = true
+	emat.albedo_texture = edot
+	emat.albedo_color = Color(3.6, 1.45, 0.25)
+	var equad := QuadMesh.new()
+	equad.size = Vector2(0.055, 0.055)
+	equad.material = emat
+	for i in range(2):
+		var pm := _burst_material(1.35, 48.0)
+		pm.emission_shape = ParticleProcessMaterial.EMISSION_SHAPE_BOX
+		pm.emission_box_extents = Vector3(1.1, 0.7, 1.1)
+		pm.turbulence_enabled = true
+		pm.turbulence_noise_strength = 1.4
+		pm.damping_min = 0.2
+		pm.damping_max = 0.7
+		var em := _emitter("WorldFire_Embers_%d" % i, pm, equad, 2.6)
+		em.amount = 36
+		em.explosiveness = 0.45
+		em.visibility_aabb = AABB(Vector3(-8, -2, -8), Vector3(16, 16, 16))
+		_ember_emitters.append(em)
 
 
 func _fire_mesh(nm: String, count: int, mat: Material, mesh: Mesh) -> MultiMeshInstance3D:
@@ -2923,7 +3949,10 @@ func _fire_mesh(nm: String, count: int, mat: Material, mesh: Mesh) -> MultiMeshI
 func _update_environment() -> void:
 	_read_weather()
 	var from: ShaderMaterial = fire_engine.get("_vent_mat") if is_instance_valid(fire_engine) else null
-	for m: ShaderMaterial in [_flame_mat, _smoke_mats[0], _smoke_mats[1], _steam_mat]:
+	var mats: Array[ShaderMaterial] = [_flame_mat, _smoke_mats[0], _smoke_mats[1], _steam_mat]
+	if _pyro_smoke_mat != null:
+		mats.append(_pyro_smoke_mat)
+	for m: ShaderMaterial in mats:
 		m.set_shader_parameter("wind", _wind)
 		if from != null:
 			for p: String in ["sun_dir", "sun_rgb", "ambient_rgb", "haze_rgb", "haze_density"]:
@@ -2937,56 +3966,108 @@ func _update_environment() -> void:
 func _update_flames() -> void:
 	var n := 0
 	var counts := [0, 0]
+	var pyro_count := 0
 	var bounds := AABB()
+	var has_bounds := false
 	for fi in range(_fires.size()):
 		var f := _fires[fi]
 		var box := AABB(f.pos, Vector3.ZERO)
-		bounds = box if fi == 0 else bounds.merge(box)
+		bounds = box if not has_bounds else bounds.merge(box)
+		has_bounds = true
 		var size := pow(clampf(f.intensity, 0.0, 1.0), 0.6)
 		var tall: float = f.prof[2]
-		for k in range(FLAMES_PER_FIRE):
-			var h1 := fposmod(sin(f.seed_f * 7.1 + float(k) * 12.9898) * 43758.5453, 1.0)
-			var h2 := fposmod(sin(f.seed_f * 3.3 + float(k) * 78.233) * 24634.6345, 1.0)
-			var local := Vector3((h1 * 2.0 - 1.0) * f.half.x * 0.8, 0.0, (h2 * 2.0 - 1.0) * f.half.z * 0.8)
-			var w := clampf(tall * 0.62, 0.7, 2.4)
-			var strength := size * (0.72 + 0.28 * h2)
-			var floating := 0.0
-			match f.kind:
-				"car":
-					if k < 4:                             # engine bay
-						local = Vector3((h1 * 2.0 - 1.0) * 0.6, f.half.y * 0.48, -f.half.z * (0.45 + 0.4 * h2))
-						floating = 2.0
-					elif k < 6:                           # cabin, out of the broken windows
-						local = Vector3((-1.0 if k == 4 else 1.0) * f.half.x * 0.7, f.half.y * 0.55, (h2 - 0.5) * 1.2)
-						floating = 2.0
-						strength *= clampf(f.age / 20.0, 0.0, 1.0)
-				"tree":
-					# Climbs the trunk, then into the lower crown
-					local = Vector3((h1 - 0.5) * 2.4, f.half.y * (0.15 + 1.1 * float(k) / FLAMES_PER_FIRE), (h2 - 0.5) * 2.4) if k > 1 else Vector3.ZERO
-					floating = 2.0 if k > 1 else 0.0
-					strength *= clampf(f.age / 8.0 - float(k) * 0.35, 0.0, 1.0)
-				"fence", "bush":
-					local.y = f.half.y * 0.45 * h2
-			if strength < 0.03:
-				continue
-			var p := f.xf * local
-			var o := n * 16
-			var h := tall * size * (0.65 + 0.5 * h1)
-			_flame_buf[o] = w; _flame_buf[o + 1] = 0.0; _flame_buf[o + 2] = 0.0; _flame_buf[o + 3] = p.x
-			_flame_buf[o + 4] = 0.0; _flame_buf[o + 5] = h; _flame_buf[o + 6] = 0.0; _flame_buf[o + 7] = p.y
-			_flame_buf[o + 8] = 0.0; _flame_buf[o + 9] = 0.0; _flame_buf[o + 10] = w; _flame_buf[o + 11] = p.z
-			_flame_buf[o + 12] = h1 * 20.0 + float(k); _flame_buf[o + 13] = strength + floating; _flame_buf[o + 14] = 0.0; _flame_buf[o + 15] = 0.0
-			n += 1
-		# Petroleum and plastic smoke black, wood and leaves grey
-		var si := 0 if float(f.prof[3]) > 0.5 else 1
-		var mm := _smoke[si].multimesh
-		var src := Transform3D(Basis.IDENTITY, f.pos + Vector3.UP * (minf(f.half.y, 3.0) * 0.5 + tall * size * 0.45))
-		if f.kind == "car":
-			src.origin = f.xf * Vector3(0.0, f.half.y * 0.6, -f.half.z * 0.4) + Vector3.UP * tall * size * 0.4
-		for k in range(SMOKE_SLOTS):
-			mm.set_instance_transform(counts[si], src)
-			mm.set_instance_custom_data(counts[si], Color(float(k), float(f.id % 64) * 0.137, size, 0.75 + 0.3 * f.reach()))
-			counts[si] += 1
+		# Stage 2 progressive flame height drop as fuel depletes; Stage 3 open flames die out cleanly
+		var stage_h_scale := 1.0
+		if f.kind != "car":
+			match f.pyrolysis_stage:
+				PYRO_STAGE_OFFGAS:
+					stage_h_scale = 0.25
+				PYRO_STAGE_FOLIAGE:
+					stage_h_scale = 1.05
+				PYRO_STAGE_TRUNK_CHAR:
+					var s2 := clampf((1.0 - f.fuel_remaining - PYRO_FOLIAGE_END) / (PYRO_CHAR_END - PYRO_FOLIAGE_END), 0.0, 1.0)
+					stage_h_scale = lerpf(0.85, 0.28, s2)
+				_:
+					stage_h_scale = 0.0 if f.fuel_remaining <= PYRO_FLAME_OUT_FUEL else 0.18
+
+		if f.intensity > 0.03 and stage_h_scale > 0.01:
+			for k in range(FLAMES_PER_FIRE):
+				var h1 := fposmod(sin(f.seed_f * 7.1 + float(k) * 12.9898) * 43758.5453, 1.0)
+				var h2 := fposmod(sin(f.seed_f * 3.3 + float(k) * 78.233) * 24634.6345, 1.0)
+				var local := Vector3((h1 * 2.0 - 1.0) * f.half.x * 0.8, 0.0, (h2 * 2.0 - 1.0) * f.half.z * 0.8)
+				var w := clampf(tall * 0.62 * lerpf(0.55, 1.0, stage_h_scale), 0.55, 2.4)
+				var strength := size * (0.72 + 0.28 * h2)
+				var floating := 0.0
+				var p := f.xf * local
+				match f.kind:
+					"car":
+						if k < 4:                             # engine bay
+							local = Vector3((h1 * 2.0 - 1.0) * 0.6, f.half.y * 0.48, -f.half.z * (0.45 + 0.4 * h2))
+							floating = 2.0
+						elif k < 6:                           # cabin, out of the broken windows
+							local = Vector3((-1.0 if k == 4 else 1.0) * f.half.x * 0.7, f.half.y * 0.55, (h2 - 0.5) * 1.2)
+							floating = 2.0
+							strength *= clampf(f.age / 20.0, 0.0, 1.0)
+						p = f.xf * local
+					"tree":
+						if f.fallen_tree != null and is_instance_valid(f.fallen_tree.body):
+							# Flames lick along the fallen trunk and into the burning crown
+							var u := (float(k) + 0.5) / float(FLAMES_PER_FIRE)
+							var along := f.fallen_tree.length * lerpf(0.12, 0.86 if f.pyrolysis_stage == PYRO_STAGE_FOLIAGE else 0.72, u)
+							var side_r := f.fallen_tree.radius * (2.6 if f.pyrolysis_stage == PYRO_STAGE_FOLIAGE else 1.2)
+							var trunk_pt := f.fallen_tree.body.global_transform * Vector3((h1 - 0.5) * side_r, along, (h2 - 0.5) * side_r)
+							p = trunk_pt + Vector3.UP * 0.12
+							floating = 0.0
+						else:
+							# Standing tree: Stage 1 roars through crown; Stage 2 drops to trunk & limbs
+							var spread_r := 2.4 if f.pyrolysis_stage == PYRO_STAGE_FOLIAGE else 0.95
+							local = Vector3((h1 - 0.5) * spread_r, f.half.y * (0.12 + 0.95 * float(k) / FLAMES_PER_FIRE), (h2 - 0.5) * spread_r) if k > 1 else Vector3.ZERO
+							floating = 2.0 if k > 1 else 0.0
+							p = f.xf * local
+					"fence", "bush":
+						local.y = f.half.y * 0.45 * h2 * clampf(f.fuel_remaining + 0.2, 0.2, 1.0)
+						p = f.xf * local
+				if strength < 0.03:
+					continue
+				var o := n * 16
+				var h := tall * stage_h_scale * size * (0.65 + 0.5 * h1)
+				_flame_buf[o] = w; _flame_buf[o + 1] = 0.0; _flame_buf[o + 2] = 0.0; _flame_buf[o + 3] = p.x
+				_flame_buf[o + 4] = 0.0; _flame_buf[o + 5] = h; _flame_buf[o + 6] = 0.0; _flame_buf[o + 7] = p.y
+				_flame_buf[o + 8] = 0.0; _flame_buf[o + 9] = 0.0; _flame_buf[o + 10] = w; _flame_buf[o + 11] = p.z
+				_flame_buf[o + 12] = h1 * 20.0 + float(k); _flame_buf[o + 13] = strength + floating; _flame_buf[o + 14] = 0.0; _flame_buf[o + 15] = 0.0
+				n += 1
+
+		# Stage 0: thick white-tan pyrolysis off-gassing BEFORE flames erupt! Stage 3: faint dying wisps.
+		if f.kind != "car" and f.pyrolysis_stage == PYRO_STAGE_OFFGAS and _pyro_smoke != null:
+			var pmm := _pyro_smoke.multimesh
+			var p_str := lerpf(0.45, 0.95, clampf((1.0 - f.fuel_remaining) / PYRO_OFFGAS_END, 0.0, 1.0))
+			var psrc := Transform3D(Basis.IDENTITY, f.pos + Vector3.UP * (0.5 if f.fallen_tree != null else minf(f.half.y, 3.0) * 0.45))
+			for k in range(SMOKE_SLOTS):
+				pmm.set_instance_transform(pyro_count, psrc)
+				pmm.set_instance_custom_data(pyro_count, Color(float(k), float(f.id % 64) * 0.137, p_str, 0.72 + 0.25 * f.reach()))
+				pyro_count += 1
+		elif f.kind != "car" and f.pyrolysis_stage == PYRO_STAGE_ASH_BED and _pyro_smoke != null:
+			var pmm := _pyro_smoke.multimesh
+			var p_str := clampf(f.ember_glow * 0.35, 0.05, 0.30)
+			var psrc := Transform3D(Basis.IDENTITY, f.pos + Vector3.UP * 0.35)
+			for k in range(SMOKE_SLOTS):
+				pmm.set_instance_transform(pyro_count, psrc)
+				pmm.set_instance_custom_data(pyro_count, Color(float(k), float(f.id % 64) * 0.137, p_str, 0.45))
+				pyro_count += 1
+		else:
+			# Active flaming smoke: black soot for cars/plastics/Stage 1 crown fire, dark grey for Stage 2 char
+			var si := 0 if (float(f.prof[3]) > 0.5 or (f.kind == "tree" and f.pyrolysis_stage == PYRO_STAGE_FOLIAGE)) else 1
+			var mm := _smoke[si].multimesh
+			var src := Transform3D(Basis.IDENTITY, f.pos + Vector3.UP * (minf(f.half.y, 3.0) * 0.5 + tall * stage_h_scale * size * 0.45))
+			if f.fallen_tree != null and is_instance_valid(f.fallen_tree.body):
+				src.origin = f.pos + Vector3.UP * (0.8 + tall * stage_h_scale * size * 0.35)
+			elif f.kind == "car":
+				src.origin = f.xf * Vector3(0.0, f.half.y * 0.6, -f.half.z * 0.4) + Vector3.UP * tall * size * 0.4
+			for k in range(SMOKE_SLOTS):
+				mm.set_instance_transform(counts[si], src)
+				mm.set_instance_custom_data(counts[si], Color(float(k), float(f.id % 64) * 0.137, maxf(size, 0.25), 0.75 + 0.3 * f.reach()))
+				counts[si] += 1
+
 	_flames.visible = n > 0
 	_flames.multimesh.visible_instance_count = n
 	bounds = bounds.grow(45.0)
@@ -2998,6 +4079,11 @@ func _update_flames() -> void:
 		_smoke[si].multimesh.visible_instance_count = counts[si]
 		if counts[si] > 0:
 			_smoke[si].custom_aabb = bounds
+	if _pyro_smoke != null:
+		_pyro_smoke.visible = pyro_count > 0
+		_pyro_smoke.multimesh.visible_instance_count = pyro_count
+		if pyro_count > 0:
+			_pyro_smoke.custom_aabb = bounds
 
 
 func _steam_puff(at: Vector3, vel: Vector3, life: float, r0: float, r1: float) -> void:
@@ -3067,7 +4153,10 @@ func _update_lights(delta: float) -> void:
 			if i < _light_fires.size():
 				var f: Fire = _light_fires[i]
 				g = Vector4(f.pos.x, f.pos.y + 1.2, f.pos.z, f.intensity * 3.0)
-			for m: ShaderMaterial in [_smoke_mats[0], _smoke_mats[1], _steam_mat]:
+			var glow_mats: Array[ShaderMaterial] = [_smoke_mats[0], _smoke_mats[1], _steam_mat]
+			if _pyro_smoke_mat != null:
+				glow_mats.append(_pyro_smoke_mat)
+			for m: ShaderMaterial in glow_mats:
 				m.set_shader_parameter("glow_a" if i == 0 else "glow_b", g)
 		_assign_loops()
 	for i in range(LIGHTS):
@@ -3078,7 +4167,8 @@ func _update_lights(delta: float) -> void:
 			var t := _clock * 9.0 + f.seed_f
 			l.global_position = f.pos + Vector3(0.15 * sin(t * 0.7), minf(f.half.y, 2.5) + 0.7, 0.15 * cos(t * 0.9))
 			l.omni_range = 7.0 + 2.2 * float(f.prof[2])
-			l.light_energy = 3.6 * f.intensity * (0.82 + 0.12 * sin(t) + 0.10 * sin(t * 2.7 + 1.0))
+			var base_e := maxf(3.6 * f.intensity, 0.45 * f.ember_glow)
+			l.light_energy = base_e * (0.82 + 0.12 * sin(t) + 0.10 * sin(t * 2.7 + 1.0))
 
 
 # ============================================================================== sound

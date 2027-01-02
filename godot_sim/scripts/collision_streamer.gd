@@ -43,6 +43,23 @@ const ROOF_HEADROOM: float = 2.40
 ## or {"fan": true} for a roof rising to one point over an irregular outline.
 const ROOF_META := &"pitched_roof"
 
+# Exact rendered building wall meshes (eliminates L/T/U-shape OBB invisible walls -> <= 0.08m wall precision!)
+const WALL_INNER_GLB := "res://assets_v4/buildings_inner_v4.glb"
+const WALL_OUTER_GLB := "res://assets_v4/buildings_outer_chunks_v4.glb"
+const WALL_SKIP_MATS: Array[String] = ["WindowTrim", "Int_Drywall", "Awning", "FoundationConc"]
+const WALL_FLOOR_MAT := "Int_Oak"
+const WALL_HASH_CELL: float = 36.0
+const WALKIN_FLOOR_UNINSET: float = 1.0 / 0.92  # Inverts build_v4_pbr_world.py 0.92 interior floor inset -> exact footprint!
+
+# Exact Layer-1 walkable sidewalks, curbs, ADA ramps & crowned asphalt surfaces (zero boot/bin sinking!)
+const GROUND_SURFACE_GLBS: Array[String] = [
+	"res://assets_v4/pbot_sidewalks_v4.glb",
+	"res://assets_v4/roads_v7_seamless.glb",
+]
+const SURFACE_SUBCELL_SIZE: float = 18.0   # Exact 4x4 subgrid inside each 72m collision cell!
+const SURFACE_SUBCELLS_PER_CELL: int = 4
+const SURFACE_MIN_NY_SQ: float = 0.4225    # normal.y > 0.65 (walkable upward-facing triangles only)
+
 # Main's flat Station 9 slab, and the finer terrain around it (edges on the coarse grid, so both surfaces meet)
 const ST9_SLAB := Rect2(-70.0, -54.0, 112.0, 108.0)
 const ST9_SLAB_RISE: float = 0.08
@@ -113,15 +130,36 @@ var _nested_children: Dictionary = {}          # parent_key -> Array of overlapp
 var _roof_sources: Array = []                  # [vertices, indices] of every roof surface, until the worker has read them
 var _roof_faces: Dictionary = {}               # Vector2i(centre in 0.1 m) -> Array of PackedVector3Array (3 per triangle)
 var _roof_specs: Dictionary = {}               # the same key -> Array of finished roofs, made when first needed
+var _flat_roof_tris: Dictionary = {}           # bldg_key -> PackedVector3Array of exact flat roof deck triangles
 var _roof_task: int = -1
 var _st9_z0: float = 48.60
 var _shell_host: Node = null                   # DestructibleStructureManager, which swaps buildings for hollow shells
+
+# Exact per-building wall mesh colliders (background WorkerThreadPool, zero boot stall, thread-isolated dicts)
+var _worker_bldg_recs: Array = []              # Immutable snapshot for worker threads: [key, gx, gz, lu, lv, ca, sa, y0, y1, area, is_walkin]
+var _worker_bldg_grid: Dictionary = {}         # Vector2i(WALL_HASH_CELL) -> Array[int] indices into _worker_bldg_recs
+var _inner_wall_sources: Array = []            # [vertices, indices, is_oak_floor]
+var _outer_wall_sources: Array = []            # [vertices, indices]
+var _inner_wall_tris: Dictionary = {}          # bldg_key -> PackedVector3Array (exact exterior walls + glass)
+var _inner_floor_tris: Dictionary = {}         # bldg_key -> PackedVector3Array (exact ground-floor Int_Oak polygon)
+var _outer_wall_tris: Dictionary = {}          # bldg_key -> PackedVector3Array (exact outer building walls)
+var _wall_inner_task: int = -1
+var _wall_outer_task: int = -1
+var _wall_inner_ready: bool = false
+var _wall_outer_ready: bool = false
+var _cells_need_wall_upgrade: Dictionary = {}  # Vector2i -> true (cells built with fallback OBB before worker finished)
+
+# Exact Layer-1 sidewalk & crowned road mesh colliders (background WorkerThreadPool, zero boot stall)
+var _surface_sources: Array = []               # [vertices, indices, is_road]
+var _surface_subcells: Dictionary = {}         # Vector2i(18m subcell) -> PackedVector3Array (upward tris, stored once)
+var _surface_task: int = -1
+var _surface_ready: bool = false
+var _cells_need_surface_attach: Dictionary = {} # Vector2i -> true (cells built before ground surface worker finished)
 
 
 func setup_from_instances(data: Dictionary, st9_z0: float) -> void:
 	_ensure_shared_prop_shapes()
 	_st9_z0 = st9_z0
-	_read_roof_meshes()
 	_build_dem_heightmap_collider(data.get("dem_heightmap", {}), st9_z0)
 	_load_floorplan_doors()
 
@@ -216,6 +254,12 @@ func setup_from_instances(data: Dictionary, st9_z0: float) -> void:
 					_nested_children[a_key] = []
 				(_nested_children[a_key] as Array).append(b)
 
+	# Build immutable spatial snapshot of all building records, then launch parallel background mesh workers
+	# (roofs + flat decks, inner exact walls + floors, outer exact walls, and Layer-1 sidewalks/roads)!
+	_prepare_worker_bldg_index(data.get("building_obbs", []), all_w)
+	_read_roof_meshes()
+	_read_wall_and_surface_meshes()
+
 	print("  CollisionStreamer indexed %d OBB cells, %d walk-in cells (%d exact doors, %d doorway props cleared), %d tree cells, %d streetlight cells, %d power-pole cells, %d sign-post cells, %d transit/gantry cells!" % [
 		_cell_obbs.size(), _cell_walkins.size(), _walkin_door_cache.size(), cleared_props, _cell_trunks.size(),
 		_cell_poles.size(), _cell_powerpoles.size(), _cell_signposts.size(), _cell_trafpoles.size()
@@ -257,6 +301,63 @@ func sample_dem(wx: float, wz: float, fallback_y: float = 48.6) -> float:
 		return fallback_y
 	var h := _sample_terrain(wx, wz)
 	return maxf(h, _st9_z0 + ST9_SLAB_RISE) if ST9_SLAB.has_point(Vector2(wx, wz)) else h
+
+
+## Exact walkable Layer-1 surface height at (wx, wz): highest rendered concrete sidewalk, ADA ramp,
+## verge, or crowned asphalt triangle above the DEM (matches the streamed Layer-1 Jolt mesh to < 1mm).
+func sample_walkable_surface(wx: float, wz: float, fallback_y: float = 48.6) -> float:
+	var base_y := sample_dem(wx, wz, fallback_y)
+	if WorldData._on_pad(wx, wz) or WorldData._street_weight(wx, wz) >= 0.95:
+		return base_y
+	_poll_background_workers()
+	if not _surface_ready or _surface_subcells.is_empty():
+		return base_y
+	var fx := wx / SURFACE_SUBCELL_SIZE
+	var fz := wz / SURFACE_SUBCELL_SIZE
+	var sx := floori(fx)
+	var sz := floori(fz)
+	var best_y := base_y
+	var min_valid := base_y - 0.85
+	var max_valid := base_y + 1.35
+	# Check home 18m subcell + any neighboring subcell within 6m (road/sidewalk quads are <= 5.5m)
+	var dx0 := -1 if (wx - float(sx) * SURFACE_SUBCELL_SIZE) < 6.0 else 0
+	var dx1 := 1 if (float(sx + 1) * SURFACE_SUBCELL_SIZE - wx) < 6.0 else 0
+	var dz0 := -1 if (wz - float(sz) * SURFACE_SUBCELL_SIZE) < 6.0 else 0
+	var dz1 := 1 if (float(sz + 1) * SURFACE_SUBCELL_SIZE - wz) < 6.0 else 0
+	for ix in range(dx0, dx1 + 1):
+		for iz in range(dz0, dz1 + 1):
+			var tris: PackedVector3Array = _surface_subcells.get(Vector2i(sx + ix, sz + iz), PackedVector3Array())
+			var n := tris.size()
+			var k := 0
+			while k + 2 < n:
+				var a := tris[k]
+				var b := tris[k + 1]
+				var c := tris[k + 2]
+				k += 3
+				if (a.x < wx and b.x < wx and c.x < wx) or (a.x > wx and b.x > wx and c.x > wx):
+					continue
+				if (a.z < wz and b.z < wz and c.z < wz) or (a.z > wz and b.z > wz and c.z > wz):
+					continue
+				var v0x := b.x - a.x
+				var v0z := b.z - a.z
+				var v1x := c.x - a.x
+				var v1z := c.z - a.z
+				var det := v0x * v1z - v0z * v1x
+				if absf(det) < 1e-7:
+					continue
+				var inv_d := 1.0 / det
+				var px := wx - a.x
+				var pz := wz - a.z
+				var u := (px * v1z - pz * v1x) * inv_d
+				if u < -0.0005 or u > 1.0005:
+					continue
+				var v := (v0x * pz - v0z * px) * inv_d
+				if v < -0.0005 or u + v > 1.0005:
+					continue
+				var hy := a.y + u * (b.y - a.y) + v * (c.y - a.y)
+				if hy >= min_valid and hy <= max_valid and hy > best_y:
+					best_y = hy
+	return best_y
 
 
 func _sample_terrain(wx: float, wz: float) -> float:
@@ -736,6 +837,7 @@ func _compact_roof_shapes() -> void:
 
 ## Synchronous full-bubble update (used on boot / teleports / Jolt startup tests so all cells load instantaneously).
 func update_around_immediate(world_pos: Vector3) -> void:
+	wait_for_mesh_colliders()
 	if _mobile_budget:
 		_update_around_mobile(world_pos, true)
 		return
@@ -755,6 +857,8 @@ func update_around_immediate(world_pos: Vector3) -> void:
 	_pending_build_set.clear()
 	_pending_free_queue.clear()
 	_pending_free_set.clear()
+	_cells_need_wall_upgrade.clear()
+	_cells_need_surface_attach.clear()
 
 	for dx in range(-OUTER_RADIUS, OUTER_RADIUS + 1):
 		for dz in range(-OUTER_RADIUS, OUTER_RADIUS + 1):
@@ -801,8 +905,10 @@ func get_streaming_stats() -> Dictionary:
 
 
 func update_around(world_pos: Vector3) -> void:
+	_poll_background_workers()
 	if _mobile_budget:
 		_update_around_mobile(world_pos, false)
+		_process_deferred_mesh_upgrades(Time.get_ticks_usec())
 		return
 	var t0 := Time.get_ticks_usec()
 	last_frame_immediate_builds = 0
@@ -824,6 +930,7 @@ func update_around(world_pos: Vector3) -> void:
 
 	var c := Vector2i(int(floor(world_pos.x / CELL_SIZE)), int(floor(world_pos.z / CELL_SIZE)))
 	if c == _last_cell and _pending_build_queue.is_empty() and _pending_free_queue.is_empty():
+		_process_deferred_mesh_upgrades(t0)
 		if _roof_shapes_dirty:
 			_compact_roof_shapes()
 		last_frame_usec = Time.get_ticks_usec() - t0
@@ -912,53 +1019,105 @@ func update_around(world_pos: Vector3) -> void:
 	if _roof_shapes_dirty and _pending_free_queue.is_empty() and (Time.get_ticks_usec() - t0) < FRAME_BUILD_BUDGET_USEC:
 		_compact_roof_shapes()
 
+	_process_deferred_mesh_upgrades(t0)
 	last_frame_usec = Time.get_ticks_usec() - t0
 
 
 func _build_cell(key: Vector2i) -> Node3D:
 	_ensure_shared_prop_shapes()
+	_poll_background_workers()
 	if _mobile_budget:
 		_mobile_refresh_pos = Vector3(INF, 0.0, INF)     # A cell rebuilt from outside may have lost a pole
 	var root := Node3D.new()
 	root.name = "ColCell_%d_%d" % [key.x, key.y]
 
-	# 1. Layer 2: Solid Rotated OBB Buildings (exact 1.00 V11-A1 scale!) + Exact-Doorway Hollow Walk-In Core Buildings!
+	# 1. Layer 2: Exact Mesh Wall Colliders (<= 0.08m precision, ZERO invisible L-shape OBB walls!)
+	#    + Exact-Doorway Hollow Walk-In Core Buildings (falls back cleanly to OBB if mesh worker not ready yet)
 	var obbs: Array = _cell_obbs.get(key, [])
 	var walkins: Array = _cell_walkins.get(key, [])
+	var cell_used_fallback := false
 	if not obbs.is_empty() or not walkins.is_empty():
 		var b_walls := StaticBody3D.new()
 		b_walls.collision_layer = 2
 		b_walls.collision_mask = 0
+		var cell_wall_tris := PackedVector3Array()
+		var cell_flat_roof_tris := PackedVector3Array()
 
 		for b in obbs:
 			var gx := float(b[0]); var gz := float(b[1])
 			var lu := maxf(1.5, float(b[2])); var lv := maxf(1.5, float(b[3]))
 			var yaw := float(b[4])
 			var y0 := float(b[5]); var y1 := float(b[6])
-			var h := maxf(3.0, y1 - y0)
-			var mid_y := 0.5 * (y0 + y1)
 			var roof := find_roof(gx, gz)
-			if not roof.is_empty():
-				h = maxf(0.5, _wall_top_under(roof, lu, lv) - y0)
-				mid_y = y0 + h * 0.5
-				_add_roof_colliders(b_walls, roof, false)
-			var cs := CollisionShape3D.new()
-			var bx := BoxShape3D.new()
-			bx.size = Vector3(lu, h, lv)
-			cs.shape = bx
-			cs.position = Vector3(gx, mid_y, gz)
-			cs.rotation = Vector3(0.0, yaw, 0.0)
-			b_walls.add_child(cs)
+			var bk := _walkin_key(b)
+			var exact_tris := _get_building_wall_tris(bk)
+			if not exact_tris.is_empty():
+				cell_wall_tris.append_array(exact_tris)
+				if not roof.is_empty():
+					_add_roof_colliders(b_walls, roof, false)
+				else:
+					var flat_tris: PackedVector3Array = _flat_roof_tris.get(bk, PackedVector3Array())
+					if not flat_tris.is_empty():
+						cell_flat_roof_tris.append_array(flat_tris)
+			else:
+				if not _wall_inner_ready or not _wall_outer_ready:
+					cell_used_fallback = true
+				var h := maxf(3.0, y1 - y0)
+				var mid_y := 0.5 * (y0 + y1)
+				if not roof.is_empty():
+					h = maxf(0.5, _wall_top_under(roof, lu, lv) - y0)
+					mid_y = y0 + h * 0.5
+					_add_roof_colliders(b_walls, roof, false)
+				var cs := CollisionShape3D.new()
+				var bx := BoxShape3D.new()
+				bx.size = Vector3(lu, h, lv)
+				cs.shape = bx
+				cs.position = Vector3(gx, mid_y, gz)
+				cs.rotation = Vector3(0.0, yaw, 0.0)
+				b_walls.add_child(cs)
 
 		if not walkins.is_empty():
 			var b_floors := StaticBody3D.new()
 			b_floors.collision_layer = 1
 			b_floors.collision_mask = 0
 			for w in walkins:
-				_build_walkin_collider(w, b_walls, b_floors)
+				if not _build_walkin_collider(w, b_walls, b_floors, cell_wall_tris, cell_flat_roof_tris):
+					cell_used_fallback = true
 			root.add_child(b_floors)
 
+		if not cell_wall_tris.is_empty():
+			var wall_shape := ConcavePolygonShape3D.new()
+			wall_shape.backface_collision = true
+			wall_shape.set_faces(cell_wall_tris)
+			var wall_cs := CollisionShape3D.new()
+			wall_cs.name = "ExactWalls_Mesh"
+			wall_cs.shape = wall_shape
+			b_walls.add_child(wall_cs)
+
+		if not cell_flat_roof_tris.is_empty():
+			var froof_shape := ConcavePolygonShape3D.new()
+			froof_shape.backface_collision = true
+			froof_shape.set_faces(cell_flat_roof_tris)
+			var froof_cs := CollisionShape3D.new()
+			froof_cs.name = "ExactFlatRoofs_Mesh"
+			froof_cs.shape = froof_shape
+			froof_cs.disabled = not _roofs_solid
+			b_walls.add_child(froof_cs)
+			_roof_shapes.append(froof_cs)
+
 		root.add_child(b_walls)
+
+	if cell_used_fallback and (not _wall_inner_ready or not _wall_outer_ready):
+		_cells_need_wall_upgrade[key] = true
+	else:
+		_cells_need_wall_upgrade.erase(key)
+
+	# 1B. Layer 1: Exact Raised Sidewalk, Curb, ADA Ramp & Crowned Road Walkable Surface Mesh!
+	if _surface_ready:
+		_attach_cell_ground_surface(root, key)
+		_cells_need_surface_attach.erase(key)
+	elif _surface_task != -1:
+		_cells_need_surface_attach[key] = true
 
 	# 2. Layer 5 (bit 16): Solid Tree Trunks, PBOT Streetlight Poles, 3D Fire Hydrants,
 	#    PGE Power Poles, PBOT Sign Posts, TriMet Transit Poles & Signal Gantries (shared CylinderShape3Ds!)
@@ -1017,7 +1176,7 @@ func _build_cell(key: Vector2i) -> Node3D:
 	return root
 
 
-func _build_walkin_collider(w: Array, b_walls: StaticBody3D, b_floors: StaticBody3D) -> void:
+func _build_walkin_collider(w: Array, b_walls: StaticBody3D, b_floors: StaticBody3D, cell_wall_tris: PackedVector3Array, cell_flat_roof_tris: PackedVector3Array) -> bool:
 	var gx := float(w[0])
 	var gz := float(w[1])
 	var lu := float(w[2])
@@ -1035,6 +1194,7 @@ func _build_walkin_collider(w: Array, b_walls: StaticBody3D, b_floors: StaticBod
 	var door_clear_h: float = info["door_clear_h"]
 	var floor_y: float = info["floor_y"]
 	var top_floor_y: float = info["top_floor_y"]
+	var inset_m: float = float(info.get("inset_m", 0.0))
 
 	var wall_bot := minf(y0, floor_y) - 0.35
 	var wall_top := maxf(maxf(ye, floor_y + 2.85), top_floor_y + 2.45)
@@ -1049,114 +1209,172 @@ func _build_walkin_collider(w: Array, b_walls: StaticBody3D, b_floors: StaticBod
 	var inv_basis_r := basis_r.inverse()
 	var origin_xz := Vector3(gx, 0.0, gz)
 	var my_key := _walkin_key(w)
-
-	# Build all 4 exterior walls, splitting around our exact visible front door AND any overlapping neighbor doorway!
-	var faces_spec: Array = [
-		["+Z", lu, lv * 0.5 - wt * 0.5, true],
-		["-Z", lu, -lv * 0.5 + wt * 0.5, true],
-		["+X", lv, lu * 0.5 - wt * 0.5, false],
-		["-X", lv, -lu * 0.5 + wt * 0.5, false],
-	]
 	var nearby_doors: Array = _walkin_nearby_doors.get(my_key, [])
 	var nested_list: Array = _nested_children.get(my_key, [])
-	for fs in faces_spec:
-		var fname: String = fs[0]
-		var span: float = fs[1]
-		var plane_pos: float = fs[2]
-		var along_x: bool = fs[3]
-		var half_s := span * 0.5
-		var cuts: Array[Vector2] = []
-		if fname == face:
-			cuts.append(Vector2(door_along - door_w * 0.5, door_along + door_w * 0.5))
-		# Also cut a clear opening if an attached/overlapping neighbor walk-in door sits right on this wall!
-		for od in nearby_doors:
-			var rel_w: Vector3 = (od["pos"] as Vector3) - origin_xz
-			var loc_d := inv_basis_r * rel_w
-			var perp := absf((loc_d.z if along_x else loc_d.x) - plane_pos)
-			var along := loc_d.x if along_x else loc_d.z
-			var ow_h := float(od["w"]) * 0.5 + 0.15
-			if perp < 0.85 and along + ow_h > -half_s and along - ow_h < half_s:
-				cuts.append(Vector2(clampf(along - ow_h, -half_s, half_s), clampf(along + ow_h, -half_s, half_s)))
-		# Also skip any exterior wall of a base podium that slices right through the interior of a nested child walk-in!
-		var skip_nested := false
-		for child_w in nested_list:
-			var wall_mid_w := origin_xz + basis_r * (Vector3(0.0, 0.0, plane_pos) if along_x else Vector3(plane_pos, 0.0, 0.0))
-			var cd := Vector2(wall_mid_w.x - float(child_w[0]), wall_mid_w.z - float(child_w[1]))
-			var cyaw := float(child_w[4])
-			var clx := cd.x * cos(cyaw) - cd.y * sin(cyaw)
-			var clz := cd.x * sin(cyaw) + cd.y * cos(cyaw)
-			if absf(clx) < float(child_w[2]) * 0.48 and absf(clz) < float(child_w[3]) * 0.48:
-				skip_nested = true
-				break
-		if skip_nested:
-			continue
+	var door_wpos: Vector3 = info["real_door_world"] if inset_m > 0.35 else info["door_world"]
+	var out_dir: Vector3 = info["outward_world"]
 
-		if cuts.is_empty():
-			var sz := Vector3(span, wall_h, wt) if along_x else Vector3(wt, wall_h, span)
-			var loc := Vector3(0.0, wall_cy, plane_pos) if along_x else Vector3(plane_pos, wall_cy, 0.0)
-			_add_box_collider(b_walls, Transform3D(basis_r, origin_xz + basis_r * loc), sz)
-		else:
-			cuts.sort_custom(func(a: Vector2, b: Vector2) -> bool: return a.x < b.x)
-			var merged: Array[Vector2] = []
-			for c in cuts:
-				if merged.is_empty() or c.x > merged[-1].y + 0.14:
-					merged.append(c)
-				else:
-					merged[-1].y = maxf(merged[-1].y, c.y)
-			var cursor := -half_s
-			for g in merged:
-				var seg_w := g.x - cursor
-				if seg_w > 0.14:
-					var sc := cursor + seg_w * 0.5
-					var ssz := Vector3(seg_w, wall_h, wt) if along_x else Vector3(wt, wall_h, seg_w)
-					var sloc := Vector3(sc, wall_cy, plane_pos) if along_x else Vector3(plane_pos, wall_cy, sc)
-					_add_box_collider(b_walls, Transform3D(basis_r, origin_xz + basis_r * sloc), ssz)
-				# Upper wall header above clear doorway height (keeps Floor 2/3 enclosed without low lintel snag!)
-				var head_y0 := floor_y + door_clear_h
-				var head_h := wall_top - head_y0
-				if head_h > 0.16:
-					var hcy := head_y0 + head_h * 0.5
-					var gw := g.y - g.x
-					var gm := 0.5 * (g.x + g.y)
-					var hsz := Vector3(gw + 0.08, head_h, wt) if along_x else Vector3(wt, head_h, gw + 0.08)
-					var hloc := Vector3(gm, hcy, plane_pos) if along_x else Vector3(plane_pos, hcy, gm)
-					_add_box_collider(b_walls, Transform3D(basis_r, origin_xz + basis_r * hloc), hsz)
-				cursor = g.y
-			var tail_w := half_s - cursor
-			if tail_w > 0.14:
-				var tc := cursor + tail_w * 0.5
-				var tsz := Vector3(tail_w, wall_h, wt) if along_x else Vector3(wt, wall_h, tail_w)
-				var tloc := Vector3(tc, wall_cy, plane_pos) if along_x else Vector3(plane_pos, wall_cy, tc)
-				_add_box_collider(b_walls, Transform3D(basis_r, origin_xz + basis_r * tloc), tsz)
+	var exact_tris := _get_building_wall_tris(my_key)
+	var used_exact := not exact_tris.is_empty()
+	if used_exact:
+		# Exact rendered wall triangles from buildings_inner_v4.glb (<= 0.01m error, ZERO invisible L-shape walls!).
+		# Keep our own doorway, any overlapping neighbor doorway, and any nested child interior 100% unobstructed.
+		var door_r2 := (door_w * 0.45) * (door_w * 0.45)
+		var door_top_y := floor_y + door_clear_h
+		var n_t := exact_tris.size()
+		var k := 0
+		while k + 2 < n_t:
+			var a := exact_tris[k]
+			var b := exact_tris[k + 1]
+			var c := exact_tris[k + 2]
+			k += 3
+			var tri_c := (a + b + c) * (1.0 / 3.0)
+			var skip := false
+			if tri_c.y < door_top_y:
+				var ddx := tri_c.x - door_wpos.x
+				var ddz := tri_c.z - door_wpos.z
+				if ddx * ddx + ddz * ddz < door_r2:
+					skip = true
+			if not skip and not nearby_doors.is_empty():
+				for od in nearby_doors:
+					var odp: Vector3 = od["pos"]
+					if tri_c.y < float(od["floor_y"]) + WALKIN_DOOR_CLEAR_H:
+						var od_r := float(od["w"]) * 0.5 + 0.12
+						var ddx2 := tri_c.x - odp.x
+						var ddz2 := tri_c.z - odp.z
+						if ddx2 * ddx2 + ddz2 * ddz2 < od_r * od_r:
+							skip = true
+							break
+			if not skip and not nested_list.is_empty():
+				for child_w in nested_list:
+					var cd := Vector2(tri_c.x - float(child_w[0]), tri_c.z - float(child_w[1]))
+					var cyaw := float(child_w[4])
+					var clx := cd.x * cos(cyaw) - cd.y * sin(cyaw)
+					var clz := cd.x * sin(cyaw) + cd.y * cos(cyaw)
+					if absf(clx) < float(child_w[2]) * 0.46 and absf(clz) < float(child_w[3]) * 0.46:
+						skip = true
+						break
+			if not skip:
+				cell_wall_tris.append(a)
+				cell_wall_tris.append(b)
+				cell_wall_tris.append(c)
+	else:
+		# Fallback 4-wall OBB builder (used only before background mesh worker finishes or if GLB is unavailable)
+		var faces_spec: Array = [
+			["+Z", lu, lv * 0.5 - wt * 0.5, true],
+			["-Z", lu, -lv * 0.5 + wt * 0.5, true],
+			["+X", lv, lu * 0.5 - wt * 0.5, false],
+			["-X", lv, -lu * 0.5 + wt * 0.5, false],
+		]
+		for fs in faces_spec:
+			var fname: String = fs[0]
+			var span: float = fs[1]
+			var plane_pos: float = fs[2]
+			var along_x: bool = fs[3]
+			var half_s := span * 0.5
+			var cuts: Array[Vector2] = []
+			if fname == face:
+				cuts.append(Vector2(door_along - door_w * 0.5, door_along + door_w * 0.5))
+			# Also cut a clear opening if an attached/overlapping neighbor walk-in door sits right on this wall!
+			for od in nearby_doors:
+				var rel_w: Vector3 = (od["pos"] as Vector3) - origin_xz
+				var loc_d := inv_basis_r * rel_w
+				var perp := absf((loc_d.z if along_x else loc_d.x) - plane_pos)
+				var along := loc_d.x if along_x else loc_d.z
+				var ow_h := float(od["w"]) * 0.5 + 0.15
+				if perp < 0.85 and along + ow_h > -half_s and along - ow_h < half_s:
+					cuts.append(Vector2(clampf(along - ow_h, -half_s, half_s), clampf(along + ow_h, -half_s, half_s)))
+			# Also skip any exterior wall of a base podium that slices right through the interior of a nested child walk-in!
+			var skip_nested := false
+			for child_w in nested_list:
+				var wall_mid_w := origin_xz + basis_r * (Vector3(0.0, 0.0, plane_pos) if along_x else Vector3(plane_pos, 0.0, 0.0))
+				var cd := Vector2(wall_mid_w.x - float(child_w[0]), wall_mid_w.z - float(child_w[1]))
+				var cyaw := float(child_w[4])
+				var clx := cd.x * cos(cyaw) - cd.y * sin(cyaw)
+				var clz := cd.x * sin(cyaw) + cd.y * cos(cyaw)
+				if absf(clx) < float(child_w[2]) * 0.48 and absf(clz) < float(child_w[3]) * 0.48:
+					skip_nested = true
+					break
+			if skip_nested:
+				continue
+
+			if cuts.is_empty():
+				var sz := Vector3(span, wall_h, wt) if along_x else Vector3(wt, wall_h, span)
+				var loc := Vector3(0.0, wall_cy, plane_pos) if along_x else Vector3(plane_pos, wall_cy, 0.0)
+				_add_box_collider(b_walls, Transform3D(basis_r, origin_xz + basis_r * loc), sz)
+			else:
+				cuts.sort_custom(func(a: Vector2, b: Vector2) -> bool: return a.x < b.x)
+				var merged: Array[Vector2] = []
+				for c in cuts:
+					if merged.is_empty() or c.x > merged[-1].y + 0.14:
+						merged.append(c)
+					else:
+						merged[-1].y = maxf(merged[-1].y, c.y)
+				var cursor := -half_s
+				for g in merged:
+					var seg_w := g.x - cursor
+					if seg_w > 0.14:
+						var sc := cursor + seg_w * 0.5
+						var ssz := Vector3(seg_w, wall_h, wt) if along_x else Vector3(wt, wall_h, seg_w)
+						var sloc := Vector3(sc, wall_cy, plane_pos) if along_x else Vector3(plane_pos, wall_cy, sc)
+						_add_box_collider(b_walls, Transform3D(basis_r, origin_xz + basis_r * sloc), ssz)
+					# Upper wall header above clear doorway height (keeps Floor 2/3 enclosed without low lintel snag!)
+					var head_y0 := floor_y + door_clear_h
+					var head_h := wall_top - head_y0
+					if head_h > 0.16:
+						var hcy := head_y0 + head_h * 0.5
+						var gw := g.y - g.x
+						var gm := 0.5 * (g.x + g.y)
+						var hsz := Vector3(gw + 0.08, head_h, wt) if along_x else Vector3(wt, head_h, gw + 0.08)
+						var hloc := Vector3(gm, hcy, plane_pos) if along_x else Vector3(plane_pos, hcy, gm)
+						_add_box_collider(b_walls, Transform3D(basis_r, origin_xz + basis_r * hloc), hsz)
+					cursor = g.y
+				var tail_w := half_s - cursor
+				if tail_w > 0.14:
+					var tc := cursor + tail_w * 0.5
+					var tsz := Vector3(tail_w, wall_h, wt) if along_x else Vector3(wt, wall_h, tail_w)
+					var tloc := Vector3(tc, wall_cy, plane_pos) if along_x else Vector3(plane_pos, wall_cy, tc)
+					_add_box_collider(b_walls, Transform3D(basis_r, origin_xz + basis_r * tloc), tsz)
 
 	if not roof.is_empty():
 		_add_roof_colliders(b_walls, roof, top_floor_y + ROOF_HEADROOM > float(roof["eave_y"]))
 	else:
-		# Solid Roof Slab positioned strictly ABOVE top interior floor + 2.40m standing headroom!
-		var r_thick := maxf(0.45, (yp - ye) * 0.55)
-		var roof_bot := maxf(ye, top_floor_y + ROOF_HEADROOM)
-		var r_cs := _add_box_collider(
-			b_walls,
-			Transform3D(basis_r, Vector3(gx, roof_bot + r_thick * 0.5, gz)),
-			Vector3(lu + 0.6, r_thick, lv + 0.6)
-		)
-		r_cs.disabled = not _roofs_solid
-		_roof_shapes.append(r_cs)
+		var flat_tris: PackedVector3Array = _flat_roof_tris.get(my_key, PackedVector3Array())
+		if used_exact and not flat_tris.is_empty():
+			cell_flat_roof_tris.append_array(flat_tris)
+		else:
+			# Solid Roof Slab positioned strictly ABOVE top interior floor + 2.40m standing headroom!
+			var r_thick := maxf(0.45, (yp - ye) * 0.55)
+			var roof_bot := maxf(ye, top_floor_y + ROOF_HEADROOM)
+			var r_cs := _add_box_collider(
+				b_walls,
+				Transform3D(basis_r, Vector3(gx, roof_bot + r_thick * 0.5, gz)),
+				Vector3(lu + 0.6, r_thick, lv + 0.6)
+			)
+			r_cs.disabled = not _roofs_solid
+			_roof_shapes.append(r_cs)
 
-	# Solid interior floor slab flush at exact floor_y (Layer 1, thick 0.36m -> top face == floor_y!)
-	_add_box_collider(
-		b_floors,
-		Transform3D(basis_r, Vector3(gx, floor_y - WALKIN_FLOOR_T * 0.5, gz)),
-		Vector3(lu + 0.10, WALKIN_FLOOR_T, lv + 0.10)
-	)
+	# Solid interior floor flush at exact floor_y (Layer 1): exact footprint polygon when available (zero L-shape overhang!)
+	var exact_floor: PackedVector3Array = _inner_floor_tris.get(my_key, PackedVector3Array()) if _wall_inner_ready else PackedVector3Array()
+	if not exact_floor.is_empty():
+		var fl_shape := ConcavePolygonShape3D.new()
+		fl_shape.backface_collision = false
+		fl_shape.set_faces(exact_floor)
+		var fl_cs := CollisionShape3D.new()
+		fl_cs.shape = fl_shape
+		b_floors.add_child(fl_cs)
+	else:
+		_add_box_collider(
+			b_floors,
+			Transform3D(basis_r, Vector3(gx, floor_y - WALKIN_FLOOR_T * 0.5, gz)),
+			Vector3(lu + 0.10, WALKIN_FLOOR_T, lv + 0.10)
+		)
 
 	# Smooth angled Layer-1 entry threshold ramp + proud crest landing pad so capsule NEVER snags
 	# on the vertical front edge of the horizontal floor slab!
-	var door_wpos: Vector3 = info["door_world"]
-	var out_dir: Vector3 = info["outward_world"]
 	var sample_out := door_wpos + out_dir * 1.9
-	var dem_out := sample_dem(sample_out.x, sample_out.z, floor_y - 0.12)
-	var dem_mid := sample_dem(door_wpos.x + out_dir.x * 0.8, door_wpos.z + out_dir.z * 0.8, dem_out)
+	var dem_out := sample_walkable_surface(sample_out.x, sample_out.z, floor_y - 0.12)
+	var dem_mid := sample_walkable_surface(door_wpos.x + out_dir.x * 0.8, door_wpos.z + out_dir.z * 0.8, dem_out)
 	var y_crest := floor_y + 0.02
 	var y_out := minf(dem_out, dem_mid) - 0.10 if dem_out <= floor_y + 0.04 else maxf(dem_out, dem_mid) + 0.02
 	var drop := y_crest - y_out
@@ -1187,6 +1405,7 @@ func _build_walkin_collider(w: Array, b_walls: StaticBody3D, b_floors: StaticBod
 		Transform3D(face_basis, bridge_mid),
 		Vector3(ramp_w, 0.20, bridge_len)
 	)
+	return used_exact
 
 
 func _add_box_collider(body: StaticBody3D, xf: Transform3D, size: Vector3) -> CollisionShape3D:
@@ -1209,6 +1428,7 @@ func _read_roof_meshes() -> void:
 	_roof_sources.clear()
 	_roof_faces.clear()
 	_roof_specs.clear()
+	_flat_roof_tris.clear()
 	for path in ROOF_GLBS:
 		if not ResourceLoader.exists(path):
 			continue
@@ -1238,12 +1458,30 @@ func _finish_reading_roofs() -> void:
 		_roof_task = -1
 
 
-func _exit_tree() -> void:
+## Blocks until all background wall, roof, and sidewalk/road mesh workers have completed.
+func wait_for_mesh_colliders() -> void:
 	_finish_reading_roofs()
+	if _wall_inner_task != -1:
+		WorkerThreadPool.wait_for_task_completion(_wall_inner_task)
+		_wall_inner_task = -1
+		_wall_inner_ready = true
+	if _wall_outer_task != -1:
+		WorkerThreadPool.wait_for_task_completion(_wall_outer_task)
+		_wall_outer_task = -1
+		_wall_outer_ready = true
+	if _surface_task != -1:
+		WorkerThreadPool.wait_for_task_completion(_surface_task)
+		_surface_task = -1
+		_surface_ready = true
+
+
+func _exit_tree() -> void:
+	wait_for_mesh_colliders()
 
 
 ## Worker thread. Every sloped face of a roof touches its ridge, so faces sharing a ridge point are one roof.
 func _sort_roof_faces() -> void:
+	var flat_acc: Dictionary = {}
 	for src: Array in _roof_sources:
 		var verts: PackedVector3Array = src[0]
 		var idx: PackedInt32Array = src[1]
@@ -1251,10 +1489,32 @@ func _sort_roof_faces() -> void:
 		var joined := PackedInt32Array()         # roof number -> the roof it turned out to belong to
 		var faces: Array = []
 		for k in range(0, idx.size(), 3):
-			var tri: Array[Vector3] = [verts[idx[k]], verts[idx[k + 1]], verts[idx[k + 2]]]
-			var hi := maxf(tri[0].y, maxf(tri[1].y, tri[2].y))
-			if hi - minf(tri[0].y, minf(tri[1].y, tri[2].y)) < ROOF_MIN_RISE:
+			var v0 := verts[idx[k]]
+			var v1 := verts[idx[k + 1]]
+			var v2 := verts[idx[k + 2]]
+			var hi := maxf(v0.y, maxf(v1.y, v2.y))
+			if hi - minf(v0.y, minf(v1.y, v2.y)) < ROOF_MIN_RISE:
+				# Capture exact flat roof decks per building so flat-roofed L-shapes have exact roof lids!
+				var fnrm := (v2 - v0).cross(v1 - v0)
+				var flen2 := fnrm.length_squared()
+				if flen2 > 1e-5 and fnrm.y > 0.0 and fnrm.y * fnrm.y > SURFACE_MIN_NY_SQ * flen2:
+					var fcx := (v0.x + v1.x + v2.x) * (1.0 / 3.0)
+					var fcy := (v0.y + v1.y + v2.y) * (1.0 / 3.0)
+					var fcz := (v0.z + v1.z + v2.z) * (1.0 / 3.0)
+					var ri := _find_best_bldg_for_tri(fcx, fcy, fcz, 0.55, true)
+					if ri >= 0:
+						var bk: String = _worker_bldg_recs[ri][0]
+						var farr: Array
+						if flat_acc.has(bk):
+							farr = flat_acc[bk]
+						else:
+							farr = []
+							flat_acc[bk] = farr
+						farr.append(v0)
+						farr.append(v1)
+						farr.append(v2)
 				continue
+			var tri: Array[Vector3] = [v0, v1, v2]
 			var mine := -1
 			for v in tri:
 				if hi - v.y > 0.05:
@@ -1294,6 +1554,8 @@ func _sort_roof_faces() -> void:
 			if not _roof_faces.has(key):
 				_roof_faces[key] = []
 			(_roof_faces[key] as Array).append([c, PackedVector3Array(f)])
+	for bk: String in flat_acc:
+		_flat_roof_tris[bk] = PackedVector3Array(flat_acc[bk])
 	_roof_sources.clear()
 
 
@@ -1465,3 +1727,416 @@ func _roof_over_shells() -> void:
 				cs.global_position.y = bottom + cut.size.y * 0.5
 		var tight := rec.size() >= 8 and float(get_walkin_door_info(rec)["top_floor_y"]) + ROOF_HEADROOM > float(roof["eave_y"])
 		_add_roof_colliders(body, roof, tight, true)
+
+
+# =============================================================================
+# V16 EXACT PER-BUILDING MESH WALL COLLIDERS & LAYER-1 RAISED SIDEWALK / ROAD SURFACES
+# =============================================================================
+
+## Builds an immutable spatial hash of all building records before spawning worker threads.
+## Each record entry: [key, gx, gz, half_lu, half_lv, cos_yaw, sin_yaw, y0, y1, area, is_walkin]
+func _prepare_worker_bldg_index(obbs: Array, walkins: Array) -> void:
+	_worker_bldg_recs.clear()
+	_worker_bldg_grid.clear()
+	var tmp_grid: Dictionary = {}
+	for rec in walkins:
+		if typeof(rec) == TYPE_ARRAY and (rec as Array).size() >= 7:
+			_index_worker_bldg(rec, true, tmp_grid)
+	for rec in obbs:
+		if typeof(rec) == TYPE_ARRAY and (rec as Array).size() >= 7:
+			_index_worker_bldg(rec, false, tmp_grid)
+	for k: Vector2i in tmp_grid:
+		_worker_bldg_grid[k] = PackedInt32Array(tmp_grid[k])
+
+
+func _index_worker_bldg(rec: Array, is_walkin: bool, tmp_grid: Dictionary) -> void:
+	var gx := float(rec[0])
+	var gz := float(rec[1])
+	var lu := maxf(1.5, float(rec[2]))
+	var lv := maxf(1.5, float(rec[3]))
+	var yaw := float(rec[4])
+	var y0 := float(rec[5])
+	var y1 := float(rec[6])
+	var idx := _worker_bldg_recs.size()
+	_worker_bldg_recs.append([
+		_walkin_key(rec), gx, gz, lu * 0.5, lv * 0.5, cos(yaw), sin(yaw), y0, y1, lu * lv, is_walkin
+	])
+	var rad := 0.5 * sqrt(lu * lu + lv * lv) + 1.0
+	var c0x := floori((gx - rad) / WALL_HASH_CELL)
+	var c1x := floori((gx + rad) / WALL_HASH_CELL)
+	var c0z := floori((gz - rad) / WALL_HASH_CELL)
+	var c1z := floori((gz + rad) / WALL_HASH_CELL)
+	for cx in range(c0x, c1x + 1):
+		for cz in range(c0z, c1z + 1):
+			var k := Vector2i(cx, cz)
+			var arr: Array
+			if tmp_grid.has(k):
+				arr = tmp_grid[k]
+			else:
+				arr = []
+				tmp_grid[k] = arr
+			arr.append(idx)
+
+
+## Thread-safe read-only lookup of the tightest building OBB containing triangle centroid (cx, cy, cz).
+func _find_best_bldg_for_tri(cx: float, cy: float, cz: float, pad: float, is_roof_deck: bool) -> int:
+	var cands: PackedInt32Array = _worker_bldg_grid.get(Vector2i(floori(cx / WALL_HASH_CELL), floori(cz / WALL_HASH_CELL)), PackedInt32Array())
+	if cands.is_empty():
+		return -1
+	var best_ri := -1
+	var best_score := 1e12
+	for ri in cands:
+		var r: Array = _worker_bldg_recs[ri]
+		var y0: float = r[7]
+		var y1: float = r[8]
+		if is_roof_deck:
+			if cy < y1 - 1.2 or cy > y1 + 2.2:
+				continue
+		else:
+			if cy < y0 - 2.8 or cy > y1 + 1.6:
+				continue
+		var dx: float = cx - float(r[1])
+		var dz: float = cz - float(r[2])
+		var ca: float = r[5]
+		var sa: float = r[6]
+		var lx := dx * ca - dz * sa
+		var lz := dx * sa + dz * ca
+		var hu: float = r[3]
+		var hv: float = r[4]
+		if absf(lx) <= hu + pad and absf(lz) <= hv + pad:
+			var ox := maxf(0.0, absf(lx) - hu)
+			var oz := maxf(0.0, absf(lz) - hv)
+			var score := (ox * ox + oz * oz) * 1000.0 + float(r[9]) * 0.0001
+			if score < best_score:
+				best_score = score
+				best_ri = ri
+	return best_ri
+
+
+## Copies wall and walkable road/sidewalk mesh buffers on the main thread (always .free()ing instantiated scenes!),
+## then dispatches parallel WorkerThreadPool jobs so boot never stalls.
+func _read_wall_and_surface_meshes() -> void:
+	wait_for_mesh_colliders()
+	_inner_wall_sources.clear()
+	_outer_wall_sources.clear()
+	_inner_wall_tris.clear()
+	_inner_floor_tris.clear()
+	_outer_wall_tris.clear()
+	_surface_sources.clear()
+	_surface_subcells.clear()
+	_wall_inner_ready = false
+	_wall_outer_ready = false
+	_surface_ready = false
+
+	if OS.has_feature("web"):
+		_wall_inner_ready = true
+		_wall_outer_ready = true
+		_surface_ready = true
+		return
+
+	# 1. Inner buildings (all 241 walk-ins + all inner OBBs within 390m of Station 9)
+	if not _worker_bldg_recs.is_empty() and ResourceLoader.exists(WALL_INNER_GLB):
+		var sc_in := load(WALL_INNER_GLB) as PackedScene
+		if sc_in != null:
+			var root_in := sc_in.instantiate()
+			for n in root_in.find_children("*", "MeshInstance3D", true, false):
+				var mesh := (n as MeshInstance3D).mesh
+				if mesh == null:
+					continue
+				for i in range(mesh.get_surface_count()):
+					var mat := mesh.surface_get_material(i)
+					var label := mat.resource_name if mat != null else ""
+					var is_floor := label.contains(WALL_FLOOR_MAT)
+					if not is_floor and WALL_SKIP_MATS.any(func(t: String) -> bool: return label.contains(t)):
+						continue
+					var arrays := mesh.surface_get_arrays(i)
+					if arrays.size() > Mesh.ARRAY_INDEX and arrays[Mesh.ARRAY_INDEX] != null:
+						_inner_wall_sources.append([arrays[Mesh.ARRAY_VERTEX], arrays[Mesh.ARRAY_INDEX], is_floor])
+			root_in.free()
+		if not _inner_wall_sources.is_empty():
+			_wall_inner_task = WorkerThreadPool.add_task(_sort_inner_wall_faces, false, "Inner building walls")
+		else:
+			_wall_inner_ready = true
+	else:
+		_wall_inner_ready = true
+
+	# 2. Outer FMA 09 buildings (390m .. 2.1km)
+	if not _worker_bldg_recs.is_empty() and ResourceLoader.exists(WALL_OUTER_GLB):
+		var sc_out := load(WALL_OUTER_GLB) as PackedScene
+		if sc_out != null:
+			var root_out := sc_out.instantiate()
+			for n in root_out.find_children("*", "MeshInstance3D", true, false):
+				var mesh := (n as MeshInstance3D).mesh
+				if mesh == null:
+					continue
+				for i in range(mesh.get_surface_count()):
+					var arrays := mesh.surface_get_arrays(i)
+					if arrays.size() > Mesh.ARRAY_INDEX and arrays[Mesh.ARRAY_INDEX] != null:
+						_outer_wall_sources.append([arrays[Mesh.ARRAY_VERTEX], arrays[Mesh.ARRAY_INDEX]])
+			root_out.free()
+		if not _outer_wall_sources.is_empty():
+			_wall_outer_task = WorkerThreadPool.add_task(_sort_outer_wall_faces, false, "Outer building walls")
+		else:
+			_wall_outer_ready = true
+	else:
+		_wall_outer_ready = true
+
+	# 3. Raised PBOT concrete sidewalks, ADA curb ramps, grass verges & crowned asphalt roads (Layer 1)
+	for path in GROUND_SURFACE_GLBS:
+		if not ResourceLoader.exists(path):
+			continue
+		var sc_s := load(path) as PackedScene
+		if sc_s == null:
+			continue
+		var is_road := path.contains("roads")
+		var root_s := sc_s.instantiate()
+		for n in root_s.find_children("*", "MeshInstance3D", true, false):
+			var mesh := (n as MeshInstance3D).mesh
+			if mesh == null:
+				continue
+			for i in range(mesh.get_surface_count()):
+				var arrays := mesh.surface_get_arrays(i)
+				if arrays.size() > Mesh.ARRAY_INDEX and arrays[Mesh.ARRAY_INDEX] != null:
+					_surface_sources.append([arrays[Mesh.ARRAY_VERTEX], arrays[Mesh.ARRAY_INDEX], is_road])
+		root_s.free()
+	if not _surface_sources.is_empty():
+		_surface_task = WorkerThreadPool.add_task(_sort_walkable_surfaces, false, "Walkable sidewalk/road surfaces")
+	else:
+		_surface_ready = true
+
+
+## Worker thread: buckets buildings_inner_v4.glb exterior walls + window glass + walk-in ground floors per building.
+func _sort_inner_wall_faces() -> void:
+	var wall_acc: Dictionary = {}
+	var floor_acc: Dictionary = {}
+	for src: Array in _inner_wall_sources:
+		var verts: PackedVector3Array = src[0]
+		var idx: PackedInt32Array = src[1]
+		var is_floor: bool = src[2]
+		var n := idx.size()
+		var k := 0
+		while k + 2 < n:
+			var a := verts[idx[k]]
+			var b := verts[idx[k + 1]]
+			var c := verts[idx[k + 2]]
+			k += 3
+			var nrm := (c - a).cross(b - a)
+			var len2 := nrm.length_squared()
+			if len2 < 1e-4:
+				continue
+			var cx := (a.x + b.x + c.x) * (1.0 / 3.0)
+			var cy := (a.y + b.y + c.y) * (1.0 / 3.0)
+			var cz := (a.z + b.z + c.z) * (1.0 / 3.0)
+			if is_floor:
+				if nrm.y <= 0.0 or nrm.y * nrm.y < 0.64 * len2:
+					continue
+				var ri := _find_best_bldg_for_tri(cx, cy, cz, 0.45, false)
+				if ri < 0:
+					continue
+				var r: Array = _worker_bldg_recs[ri]
+				if not bool(r[10]):
+					continue
+				# Ground floor only (invert 0.92 inset around building OBB center -> exact footprint floor polygon!)
+				if absf(cy - (float(r[7]) + 0.08)) > 0.55:
+					continue
+				var bk: String = r[0]
+				var gx: float = r[1]
+				var gz: float = r[2]
+				var fa: Array
+				if floor_acc.has(bk):
+					fa = floor_acc[bk]
+				else:
+					fa = []
+					floor_acc[bk] = fa
+				fa.append(Vector3(gx + (a.x - gx) * WALKIN_FLOOR_UNINSET, a.y, gz + (a.z - gz) * WALKIN_FLOOR_UNINSET))
+				fa.append(Vector3(gx + (b.x - gx) * WALKIN_FLOOR_UNINSET, b.y, gz + (b.z - gz) * WALKIN_FLOOR_UNINSET))
+				fa.append(Vector3(gx + (c.x - gx) * WALKIN_FLOOR_UNINSET, c.y, gz + (c.z - gz) * WALKIN_FLOOR_UNINSET))
+			else:
+				# Vertical structural walls & glass panes only (|ny| < 0.35)
+				if nrm.y * nrm.y > 0.1225 * len2:
+					continue
+				var ri := _find_best_bldg_for_tri(cx, cy, cz, 0.55, false)
+				if ri < 0:
+					continue
+				var r: Array = _worker_bldg_recs[ri]
+				var bk: String = r[0]
+				var y0: float = r[7]
+				# Extend bottom grade vertices below grade so sloped lots have zero under-wall crawl gap!
+				var grade_cut := y0 + 0.18
+				if a.y <= grade_cut:
+					a.y -= 0.75
+				if b.y <= grade_cut:
+					b.y -= 0.75
+				if c.y <= grade_cut:
+					c.y -= 0.75
+				var wa: Array
+				if wall_acc.has(bk):
+					wa = wall_acc[bk]
+				else:
+					wa = []
+					wall_acc[bk] = wa
+				wa.append(a)
+				wa.append(b)
+				wa.append(c)
+	for bk: String in wall_acc:
+		_inner_wall_tris[bk] = PackedVector3Array(wall_acc[bk])
+	for bk: String in floor_acc:
+		_inner_floor_tris[bk] = PackedVector3Array(floor_acc[bk])
+	_inner_wall_sources.clear()
+
+
+## Worker thread: buckets buildings_outer_chunks_v4.glb exact polygon walls per outer building record.
+func _sort_outer_wall_faces() -> void:
+	var wall_acc: Dictionary = {}
+	for src: Array in _outer_wall_sources:
+		var verts: PackedVector3Array = src[0]
+		var idx: PackedInt32Array = src[1]
+		var n := idx.size()
+		var k := 0
+		while k + 2 < n:
+			var a := verts[idx[k]]
+			var b := verts[idx[k + 1]]
+			var c := verts[idx[k + 2]]
+			k += 3
+			var nrm := (c - a).cross(b - a)
+			var len2 := nrm.length_squared()
+			if len2 < 1e-4 or nrm.y * nrm.y > 0.1225 * len2:
+				continue
+			var cx := (a.x + b.x + c.x) * (1.0 / 3.0)
+			var cy := (a.y + b.y + c.y) * (1.0 / 3.0)
+			var cz := (a.z + b.z + c.z) * (1.0 / 3.0)
+			var ri := _find_best_bldg_for_tri(cx, cy, cz, 0.55, false)
+			if ri < 0:
+				continue
+			var bk: String = _worker_bldg_recs[ri][0]
+			var wa: Array
+			if wall_acc.has(bk):
+				wa = wall_acc[bk]
+			else:
+				wa = []
+				wall_acc[bk] = wa
+			wa.append(a)
+			wa.append(b)
+			wa.append(c)
+	for bk: String in wall_acc:
+		_outer_wall_tris[bk] = PackedVector3Array(wall_acc[bk])
+	_outer_wall_sources.clear()
+
+
+## Worker thread: extracts upward-facing walkable sidewalk, curb, ADA ramp, verge & crowned road triangles
+## into an 18m subcell spatial hash (exact 4x4 subdivision of each 72m collision cell, zero duplication!).
+func _sort_walkable_surfaces() -> void:
+	var sub_acc: Dictionary = {}
+	for src: Array in _surface_sources:
+		var verts: PackedVector3Array = src[0]
+		var idx: PackedInt32Array = src[1]
+		var is_road: bool = src[2]
+		var n := idx.size()
+		var k := 0
+		while k + 2 < n:
+			var a := verts[idx[k]]
+			var b := verts[idx[k + 1]]
+			var c := verts[idx[k + 2]]
+			k += 3
+			# Godot ArrayMesh CW front-face convention: outward normal = (c - a).cross(b - a)
+			var nrm := (c - a).cross(b - a)
+			var len2 := nrm.length_squared()
+			if len2 < 1e-6 or nrm.y <= 0.0 or nrm.y * nrm.y <= SURFACE_MIN_NY_SQ * len2:
+				continue
+			var cx := (a.x + b.x + c.x) * (1.0 / 3.0)
+			var cz := (a.z + b.z + c.z) * (1.0 / 3.0)
+			# Keep Station 9's flat hero concrete apron & flat Bay 1 street 100% smooth and conflict-free
+			if WorldData._on_pad(cx, cz):
+				continue
+			if is_road and WorldData._street_weight(cx, cz) >= 0.95:
+				continue
+			var sk := Vector2i(floori(cx / SURFACE_SUBCELL_SIZE), floori(cz / SURFACE_SUBCELL_SIZE))
+			var sa: Array
+			if sub_acc.has(sk):
+				sa = sub_acc[sk]
+			else:
+				sa = []
+				sub_acc[sk] = sa
+			sa.append(a)
+			sa.append(b)
+			sa.append(c)
+	for sk: Vector2i in sub_acc:
+		_surface_subcells[sk] = PackedVector3Array(sub_acc[sk])
+	_surface_sources.clear()
+
+
+func _get_building_wall_tris(bk: String) -> PackedVector3Array:
+	if _wall_inner_ready and _inner_wall_tris.has(bk):
+		return _inner_wall_tris[bk]
+	if _wall_outer_ready and _outer_wall_tris.has(bk):
+		return _outer_wall_tris[bk]
+	return PackedVector3Array()
+
+
+func _attach_cell_ground_surface(root: Node3D, key: Vector2i) -> void:
+	var cell_tris := PackedVector3Array()
+	var sx0 := key.x * SURFACE_SUBCELLS_PER_CELL
+	var sz0 := key.y * SURFACE_SUBCELLS_PER_CELL
+	for dx in range(SURFACE_SUBCELLS_PER_CELL):
+		for dz in range(SURFACE_SUBCELLS_PER_CELL):
+			var sub: PackedVector3Array = _surface_subcells.get(Vector2i(sx0 + dx, sz0 + dz), PackedVector3Array())
+			if not sub.is_empty():
+				cell_tris.append_array(sub)
+	if cell_tris.is_empty():
+		return
+	var ground_body := StaticBody3D.new()
+	ground_body.name = "WalkableSurfaces_Layer1"
+	ground_body.collision_layer = 1
+	ground_body.collision_mask = 0
+	var shape := ConcavePolygonShape3D.new()
+	shape.backface_collision = false
+	shape.set_faces(cell_tris)
+	var cs := CollisionShape3D.new()
+	cs.shape = shape
+	ground_body.add_child(cs)
+	root.add_child(ground_body)
+
+
+func _poll_background_workers() -> void:
+	if _wall_inner_task != -1 and WorkerThreadPool.is_task_completed(_wall_inner_task):
+		WorkerThreadPool.wait_for_task_completion(_wall_inner_task)
+		_wall_inner_task = -1
+		_wall_inner_ready = true
+	if _wall_outer_task != -1 and WorkerThreadPool.is_task_completed(_wall_outer_task):
+		WorkerThreadPool.wait_for_task_completion(_wall_outer_task)
+		_wall_outer_task = -1
+		_wall_outer_ready = true
+	if _surface_task != -1 and WorkerThreadPool.is_task_completed(_surface_task):
+		WorkerThreadPool.wait_for_task_completion(_surface_task)
+		_surface_task = -1
+		_surface_ready = true
+
+
+## Amortized post-boot upgrade for cells that were streamed in before background mesh workers completed.
+func _process_deferred_mesh_upgrades(t0: int) -> void:
+	if _surface_ready and not _cells_need_surface_attach.is_empty():
+		var attached := 0
+		for key: Vector2i in _cells_need_surface_attach.keys():
+			_cells_need_surface_attach.erase(key)
+			if not _loaded_cells.has(key):
+				continue
+			var node: Node3D = _loaded_cells[key]
+			if is_instance_valid(node) and node.get_node_or_null("WalkableSurfaces_Layer1") == null:
+				_attach_cell_ground_surface(node, key)
+				attached += 1
+				if attached >= 2 and (Time.get_ticks_usec() - t0) >= FRAME_BUILD_BUDGET_USEC:
+					break
+	if _wall_inner_ready and _wall_outer_ready and not _cells_need_wall_upgrade.is_empty():
+		var upgraded := 0
+		for key: Vector2i in _cells_need_wall_upgrade.keys():
+			if upgraded > 0 and (Time.get_ticks_usec() - t0) >= FRAME_BUILD_BUDGET_USEC:
+				break
+			_cells_need_wall_upgrade.erase(key)
+			if not _loaded_cells.has(key):
+				continue
+			var old_node: Node3D = _loaded_cells[key]
+			if is_instance_valid(old_node):
+				old_node.queue_free()
+			_loaded_cells[key] = _build_cell(key)
+			_roof_shapes_dirty = true
+			upgraded += 1

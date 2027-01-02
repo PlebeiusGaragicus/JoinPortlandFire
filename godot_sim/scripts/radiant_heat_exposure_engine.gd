@@ -14,6 +14,9 @@ extends Node3D
 ##   3. Optional linked bins_ctrl (`apply_radiant_heat`, `cool_bins_at`) & utility_ctrl (`apply_radiant_heat_to_lines`) via safe duck-typing.
 ##   4. Firefighter exposure protection (`apply_water_cooling`): cools hot siding/flames, bursts steam (> 110 C),
 ##      extinguishes exposure/vegetation fires (< 150 C), and emits `exposure_saved`.
+##   5. Heat on the player, Engine 9 and cars, every physics tick: this engine knows every fire there is (vehicles,
+##      vegetation, ignited exposures), FirePropagationEngine.deliver_thermal_exposure() adds the structure fire and calls
+##      `apply_thermal_exposure`, `apply_fire_damage` and `apply_fire_damage_near` on whichever targets have them.
 ##
 ## Performance Guard: <= 5 draw calls (cap 8), ZERO shadow casters, max 3 pooled OmniLight3Ds, <= 0.15 ms/frame CPU.
 
@@ -258,6 +261,7 @@ var _clock: float = 0.0
 var _sim_accum: float = 0.0
 var _visual_accum: float = 0.0
 var _peak_flux_kw_m2: float = 0.0
+var _other_fires: Array[Dictionary] = []      # every fire but the structure fire: {pos, hrr_kw, radius_m}
 var _method_schema_cache: Dictionary = {}     # "instance_id:method_name" -> Array[String]
 var _rng: RandomNumberGenerator = RandomNumberGenerator.new()
 
@@ -297,7 +301,45 @@ var _visuals_ready: bool = false
 
 func _ready() -> void:
 	set_process(false)
-	set_physics_process(false)
+	set_physics_process(world_data != null)
+
+
+func _physics_process(delta: float) -> void:
+	if fire_engine != null and is_instance_valid(fire_engine) and fire_engine.has_method("deliver_thermal_exposure"):
+		fire_engine.call("deliver_thermal_exposure", delta, _other_fires)
+
+
+func _exit_tree() -> void:
+	if fire_engine != null and is_instance_valid(fire_engine) and fire_engine.get("thermal_driver") == self:
+		fire_engine.set("thermal_driver", null)   # the fire engine goes back to delivering its own heat
+
+
+func _refresh_other_fires(sources: Array[Dictionary]) -> void:
+	## Every fire needs exactly one sender. WorldDestructionAndFire sends its own; VehicleCrashPhysics heats vehicles from its
+	## wrecks, but not people.
+	_other_fires.clear()
+	var outdoor: Array[Vector3] = []
+	var world_sends := world_fx != null and is_instance_valid(world_fx) and world_fx.has_method("_step_thermal_hazards")
+	for src: Dictionary in sources:
+		var from: String = str(src.get("from", ""))
+		if from == "world":
+			outdoor.append(src["pos"])
+		if from == "engine" or (from == "world" and world_sends):
+			continue
+		_other_fires.append({
+			"pos": src["pos"], "hrr_kw": float(src["hrr_kw"]) * float(src["flashover_boost"]),
+			"radius_m": maxf(float(src["radius_m"]), 0.9), "player_only": from == "wreck",
+		})
+	for v: Dictionary in _veg_targets:
+		if not bool(v["ignited"]) or float(v["intensity"]) <= 0.05:
+			continue
+		var vp: Vector3 = v["pos"]
+		if outdoor.any(func(o: Vector3) -> bool: return Vector2(o.x - vp.x, o.z - vp.z).length() < 1.5):
+			continue                                  # the same tree, already burning as a world fire
+		_other_fires.append({"pos": vp, "hrr_kw": float(v["hrr_cap_kw"]) * float(v["intensity"]), "radius_m": 0.9})
+	for ex: Dictionary in _exposures:
+		if bool(ex["ignited"]) and float(ex["intensity"]) > 0.05:
+			_other_fires.append({"pos": ex["wall_pos"], "hrr_kw": 1150.0 * float(ex["intensity"]), "radius_m": 0.9})
 
 
 # =============================================================================
@@ -322,6 +364,9 @@ func setup(
 	utility_ctrl = utility_ref
 	world_fx = world_fx_ref
 	crash_physics = crash_physics_ref
+	if fire_engine != null and "thermal_driver" in fire_engine:
+		fire_engine.set("thermal_driver", self)   # one of the two delivers, never both
+	set_physics_process(true)
 	_rng.seed = 90915
 	_method_schema_cache.clear()
 
@@ -430,6 +475,7 @@ func tick(delta: float, rain_wetness: float = 0.0) -> void:
 		_sim_accum = fmod(_sim_accum, SIM_CADENCE_S)
 
 	if steps > 0 or first_scan:
+		_refresh_other_fires(sources)
 		_rebuild_light_spots()
 
 	# Visual puff advection & GPU buffer uploads (only when active items exist)
@@ -555,7 +601,7 @@ func _step_thermal_physics(dt: float, primary_sources: Array[Dictionary], rain_w
 				ex["smoke_accum"] = float(ex["smoke_accum"]) + dt * (2.5 if not ignited else 4.2)
 				while float(ex["smoke_accum"]) >= 1.0:
 					ex["smoke_accum"] = float(ex["smoke_accum"]) - 1.0
-					var eave_p: Vector3 = Vector3(wpos.x, float(ex["eave_y"]) - 0.15, wpos.z) + (ex["wall_normal"] as Vector3) * 0.22 + (ex["wall_tangent"] as Vector3) * _rng.randf_range(-1.4, 1.4)
+					var eave_p: Vector3 = Vector3(wpos.x, float(ex["eave_y"]) - 0.25, wpos.z) + (ex["wall_normal"] as Vector3) * 0.44 + (ex["wall_tangent"] as Vector3) * _rng.randf_range(-1.4, 1.4)
 					_spawn_smoke_puff(eave_p, 0.55 if not ignited else 0.75, 2.8 if not ignited else 4.2, 5.2, 0.45 if not ignited else 0.82)
 
 		# Stage 3: EXPOSURE BUILDING IGNITES (>= 340 C) -> exposure_ignited
@@ -1009,6 +1055,7 @@ func reset_all() -> void:
 	_fire_building_obb.clear()
 	_manual_fire.clear()
 	_vehicle_fires.clear()
+	_other_fires.clear()
 	_last_scan_pos = Vector3(1e9, 0.0, 1e9)
 	_scan_valid = false
 	_sim_accum = 0.0
@@ -1212,6 +1259,7 @@ func _collect_primary_fire_sources() -> Array[Dictionary]:
 					"half_extents": half_ext,
 					"radius_m": 0.0,
 					"label": str(vvdc.get("address", status.get("address", ""))),
+					"from": "engine",
 				})
 
 	# 3. Registered manual vehicle fires
@@ -1247,6 +1295,7 @@ func _collect_primary_fire_sources() -> Array[Dictionary]:
 					"half_extents": Vector2.ZERO,
 					"radius_m": 1.8 if kind == "car" else 0.9,
 					"label": str(wf.get("label", kind.to_upper())),
+					"from": "world",
 				})
 
 	# 5. Linked VehicleCrashPhysics engine-bay fires
@@ -1267,6 +1316,7 @@ func _collect_primary_fire_sources() -> Array[Dictionary]:
 					"half_extents": Vector2.ZERO,
 					"radius_m": 1.8,
 					"label": str(cf.get("desc", "VEHICLE FIRE")),
+					"from": "wreck",
 				})
 
 	return sources
@@ -1384,7 +1434,7 @@ func _refresh_exposure_scan(primary_source: Dictionary, rain_wetness: float = 0.
 			"wall_len": float(geom["wall_len"]),
 			"dist_m": wall_dist,
 			"y0": float(b[5]),
-			"eave_y": maxf(float(b[6]), float(b[5]) + 3.0),
+			"eave_y": _drawn_eave_y(b),
 		})
 
 	candidates.sort_custom(func(a: Dictionary, b: Dictionary) -> bool:
@@ -1803,6 +1853,15 @@ func _compute_facing_wall_geometry(fire_b: Array, fire_pos: Vector3, neighbor_b:
 		"wall_len": float(r2["wall_len"]),
 		"dist_m": dist_m,
 	}
+
+
+func _drawn_eave_y(b: Array) -> float:
+	## Eave of the roof on screen. The stored height is that of a collision box, up to 0.9 m above it, and smoke started there
+	## hung in the air over the roof edge.
+	var y: float = float(b[6])
+	if fire_engine != null and is_instance_valid(fire_engine) and fire_engine.has_method("get_drawn_eave_y"):
+		y = float(fire_engine.call("get_drawn_eave_y", float(b[0]), float(b[1]), y))
+	return maxf(y, float(b[5]) + 2.4)
 
 
 func _dist_to_fire_envelope(fire_b: Array, fire_pos: Vector3, target_pos: Vector3) -> float:

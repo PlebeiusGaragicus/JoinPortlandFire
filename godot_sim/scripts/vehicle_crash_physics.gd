@@ -30,6 +30,8 @@ signal door_extricated(world_pos: Vector3, address: String)
 ## A wreck's engine bay caught fire. This node draws, grows and (cool_vehicle_fires) extinguishes the fire itself.
 signal vehicle_fire_ignited(pos: Vector3, desc: String)
 signal vehicle_fire_extinguished(pos: Vector3)
+## Fire heated a tire until it burst. wheel_idx: 0 FL, 1 FR, 2 RL, 3 RR.
+signal vehicle_tire_blown(wheel_idx: int, pos: Vector3)
 ## A car or Engine 9 broke into a building wall. Also sent, with is_engine9 = false, when such a scene is staged.
 signal building_impact_severe(pos: Vector3, speed_mps: float, is_engine9: bool)
 ## One hard hit on a vehicle. stage: 0..3 after this hit. When two cars collide, each of them reports.
@@ -81,6 +83,21 @@ const STAGE_2 := 1.10
 const STAGE_3 := 2.10
 const FIRE_DAMAGE := 2.5
 const MAX_DAMAGE := 4.0
+# Fire damage. Heat loads, temperatures and the tire model are Engine9Controller's; a car is lighter, so it goes faster.
+const BURN_RATE := 1.35
+const BURN_TAU_S := 20.0
+const BURN_SCORCH_PCT := 10.0
+const BURN_TIRE_PCT: Array[float] = [30.0, 42.0, 54.0, 66.0]
+const BURN_TIRE_DROP := 0.14
+const BURN_GLASS_C := 360.0              # tempered glass lets go
+const BURN_GLASS_PCT := 84.0             # or has soaked at a lower heat for long enough
+const BURN_IGNITE_PCT := 90.0
+const BURN_IGNITE_C := 220.0
+const BURN_REACH := 4.5                  # m from an active flame
+const BURN_TICK := 0.1
+const BURN_CAR_HRR := 2200.0             # kW, fully involved car; same figure as RadiantHeatExposureEngine
+const MAX_BURNS := 24
+const PARKED_PREFIXES := ["v10_veh_", "v15_car_", "car_"]
 const REPEAT_FACTOR := 1.35            # an already crashed car has less left to absorb the next hit
 const MAX_LOOSE_PARTS := 28
 const SETTLE_TIME := 6.0               # seconds at rest before a loose part leaves the physics world
@@ -316,6 +333,46 @@ class CrashDamageState:
 	var airbag_nodes: Array[Node3D] = []               # the three SRS bags on this instance
 	var airbags_deployed: bool = false
 	var airbag_age: float = 0.0                        # seconds since the initiator fired
+
+
+## What heat has done to one vehicle: on its lane, wrecked, or parked at the curb. See "Fire damage".
+class BurnState:
+	var body: Node3D
+	var v: TrafficManager.AIVehicle   # the real one, or a stand-in carrying the size of a parked car
+	var parked: bool = false
+	var wheel: Vector3                # front axle z, rear axle z, radius
+	var heat_c: float = Engine9Controller.HULL_AMBIENT_C
+	var damage: float = 0.0           # 0..100
+	var tires := PackedByteArray([0, 0, 0, 0])
+	var glass_out: bool = false
+	var exposed: float = 0.0          # > 0 while something heats it
+	var wet: float = 0.0
+	var pop_cool: float = 0.0
+	var shade: float = -1.0           # char level the paint currently shows
+	var swaps: Array[Array] = []      # [MeshInstance3D, surface, override before, our copy]
+	var looks: Dictionary = {}        # source material -> BurnLook
+	var kit_paint := Color.TRANSPARENT
+	var sag := Vector3.ZERO           # pitch, roll, heave the flat tires ask for
+	var sag_now := Vector3.ZERO       # parked cars only; a wreck settles through CrashDamageState.sag
+	var rest: Transform3D
+	var squat: Dictionary = {}        # wheel node -> scale on a sound tire
+	var fx: Node3D
+	var hood: CPUParticles3D
+	var rubber: CPUParticles3D
+	var fire: EngineFire              # parked cars only
+	var burnt: bool = false
+
+
+class BurnLook:
+	var mat: BaseMaterial3D
+	var albedo: Color
+	var rough: float
+	var metal: float
+	var spec: float
+	var coat: float
+	var glow: float
+	var see_through: BaseMaterial3D.Transparency
+	var glass: bool
 
 
 class CrashRecord:
@@ -1400,6 +1457,11 @@ var _loose_phys: PhysicsMaterial
 var _loose: Array[LoosePart] = []
 var _parked_damage: Dictionary = {}          # place -> damage of a parked car
 var _parked_cool: float = 0.0
+var _burns: Dictionary = {}                  # instance id of the vehicle body -> BurnState
+var _burn_clock: float = 0.0
+var _heat_calls: Dictionary = {}             # place of a fire -> {acc, count}: one evaluation per BURN_TICK
+var _parked_hosts: Dictionary = {}           # node with static vehicle bodies below it -> Array of parked car nodes
+var _parked_scans: Dictionary = {}           # place -> time of the last search for such nodes
 
 var _destructible_mgr: Node
 var _scars: Array[WallScar] = []
@@ -1423,6 +1485,9 @@ func setup(wd: WorldData, traffic_ref: TrafficManager, engine9_ref: Engine9Contr
 		traffic.crash_physics = self
 	if engine9 != null:
 		engine9.crash_physics = self
+		if not engine9.apparatus_ignited.is_connected(_on_engine9_ignited):
+			engine9.apparatus_ignited.connect(_on_engine9_ignited)
+			engine9.apparatus_extinguished.connect(func(p: Vector3) -> void: vehicle_fire_extinguished.emit(p))
 	_rng.seed = 90909
 	_build_shared_resources()
 	_load_kit()
@@ -1576,8 +1641,15 @@ func reset_all_crashes() -> void:
 		_scrape.clear()
 	_e9_wall_cool = 0.0
 	_e9_last_vel = Vector3.ZERO
+	for bs: BurnState in _burns.values():
+		_end_burn(bs)
+	_burns.clear()
+	_heat_calls.clear()
+	_parked_scans.clear()
+	_parked_hosts.clear()
 	if engine9 != null:
 		engine9.clear_impact_state()
+		engine9.repair_fire_damage()
 
 
 func get_active_crash_count() -> int:
@@ -1830,6 +1902,8 @@ func _end_crash(rec: CrashRecord) -> void:
 		WorkerThreadPool.wait_for_task_completion(rec.task)
 		rec.task = -1
 	_join_door_task(rec)
+	if is_instance_valid(rec.v.body) and _burns.has(rec.v.body.get_instance_id()):
+		_end_burn(_burns[rec.v.body.get_instance_id()], rec)
 	if rec.door != null and rec.door.node != null:
 		if rec.dmg.v15k and rec.door.task == -2:
 			# Real sculpted Door_FL/FR: reset its hinge rotation; don't queue_free it out from under a recovering vehicle.
@@ -2419,6 +2493,7 @@ func _physics_process(delta: float) -> void:
 			_step_fire(rec, delta)
 		if _expired(rec, viewer, delta):
 			_end_crash(rec)
+	_step_burns(delta)
 
 
 # --- V15K Multi-Part Real Portland Fleet Crash Physics --------------------------------------------------------------
@@ -4564,20 +4639,34 @@ func _pour(rec: CrashRecord, full_grown: bool, z_shift: float = 0.0) -> void:
 
 # --- Engine fire ------------------------------------------------------------------------------------------------
 
-func _ignite(rec: CrashRecord) -> void:
-	var d := rec.dmg
-	var at := Vector3(0.0, rec.v.height * 0.46, -rec.v.half_len * 0.66 + d.crush.x * 0.4)
+func _ignite(rec: CrashRecord, by_heat: bool = false) -> void:
+	var f := _build_fire(rec.v.body, rec.v, rec.dmg.crush.x)
+	if rec.steam != null:
+		rec.steam.emitting = false
+		rec.smoke.emitting = false
+	rec.dmg.fire = f
+	var pos := f.root.global_position
+	f.desc = ("%s caught fire on %s" if by_heat else "Engine-bay fire, crashed %s on %s") % [_model_label(rec.v), world_data.find_nearest_street(pos.x, pos.z)]
+	_step_fire(rec, 0.0)
+	vehicle_fire_ignited.emit(pos, f.desc)
+
+
+func _model_label(v: TrafficManager.AIVehicle) -> String:
+	return v.model_path.get_file().get_basename().trim_prefix("v10_veh_").trim_prefix("v15_car_").replace("_", " ")
+
+
+func _build_fire(body: Node3D, v: TrafficManager.AIVehicle, crush: float) -> EngineFire:
 	var f := EngineFire.new()
 	f.root = Node3D.new()
 	f.root.name = "EngineBayFire"
-	f.root.position = at
-	rec.v.body.add_child(f.root)
+	f.root.position = Vector3(0.0, v.height * 0.46, -v.half_len * 0.66 + crush * 0.4)
+	body.add_child(f.root)
 	f.flames = _flame_cards(54, Vector3(0.42, 0.06, 0.26))
 	f.flames.name = "FlameCards"
 	f.root.add_child(f.flames)
 	f.cabin = _flame_cards(40, Vector3(0.45, 0.10, 0.5))
 	f.cabin.name = "CabinFlames"
-	f.cabin.position = Vector3(0.0, 0.10, rec.v.half_len * 0.55)
+	f.cabin.position = Vector3(0.0, 0.10, v.half_len * 0.55)
 	f.cabin.emitting = false
 	f.root.add_child(f.cabin)
 	# Burning petrol, oil & rubber: black and thick. Steam is for radiators that leak without a fire.
@@ -4589,9 +4678,6 @@ func _ignite(rec: CrashRecord) -> void:
 	ramp.add_point(0.08, FIRE_SMOKE)
 	ramp.add_point(0.55, Color(FIRE_SMOKE, 0.66))
 	f.smoke.color_ramp = ramp
-	if rec.steam != null:
-		rec.steam.emitting = false
-		rec.smoke.emitting = false
 	f.smoke.name = "FirePlume"
 	f.smoke.position.y = 0.7
 	f.smoke.gravity = Vector3(0.45, 0.9, 0.15)
@@ -4606,11 +4692,7 @@ func _ignite(rec: CrashRecord) -> void:
 	f.light.distance_fade_begin = 90.0
 	f.light.distance_fade_length = 30.0
 	f.root.add_child(f.light)
-	d.fire = f
-	var pos := f.root.global_position
-	f.desc = "Engine-bay fire, crashed %s on %s" % [rec.v.model_path.get_file().get_basename().trim_prefix("v10_veh_").replace("_", " "), world_data.find_nearest_street(pos.x, pos.z)]
-	_step_fire(rec, 0.0)
-	vehicle_fire_ignited.emit(pos, f.desc)
+	return f
 
 
 func _flame_cards(amount: int, extents: Vector3) -> CPUParticles3D:
@@ -4648,7 +4730,12 @@ func _flame_cards(amount: int, extents: Vector3) -> CPUParticles3D:
 
 
 func _step_fire(rec: CrashRecord, delta: float) -> void:
-	var f := rec.dmg.fire
+	if not _step_flames(rec.dmg.fire, delta):
+		_put_out(rec)
+
+
+func _step_flames(f: EngineFire, delta: float) -> bool:
+	## False once it has gone out.
 	f.age += delta
 	f.wet = maxf(0.0, f.wet - delta)
 	if f.age > FIRE_FUEL:
@@ -4656,8 +4743,7 @@ func _step_fire(rec: CrashRecord, delta: float) -> void:
 	elif f.wet <= 0.0:
 		f.intensity = minf(1.0, f.intensity + delta * 0.03)
 	if f.intensity <= 0.03:
-		_put_out(rec)
-		return
+		return false
 	var k := f.intensity
 	f.flames.scale_amount_min = lerpf(0.35, 0.9, k)
 	f.flames.scale_amount_max = lerpf(0.7, 1.9, k)
@@ -4667,6 +4753,7 @@ func _step_fire(rec: CrashRecord, delta: float) -> void:
 	f.smoke.scale_amount_max = lerpf(2.0, 4.8, k)
 	# 2.2 .. 3.4 while it burns; only the last embers go dimmer
 	f.light.light_energy = (2.8 + 0.35 * sin(_clock * 13.0) + 0.25 * sin(_clock * 29.0 + 1.7)) * smoothstep(0.0, 0.25, k)
+	return true
 
 
 func _put_out(rec: CrashRecord) -> void:
@@ -4678,6 +4765,11 @@ func _put_out(rec: CrashRecord) -> void:
 	rec.dmg.burnt = true
 	if rec.smoke != null:
 		rec.smoke.emitting = true
+	_fire_out_puff(pos)
+	vehicle_fire_extinguished.emit(pos)
+
+
+func _fire_out_puff(pos: Vector3) -> void:
 	var puff := _plume(40, 3.0, Color(0.93, 0.95, 0.97, 0.6), Vector2(1.0, 3.2), Vector2(0.8, 2.6))
 	puff.one_shot = true
 	puff.explosiveness = 0.6
@@ -4686,45 +4778,93 @@ func _put_out(rec: CrashRecord) -> void:
 	puff.global_position = pos
 	puff.finished.connect(puff.queue_free)
 	puff.restart()
-	vehicle_fire_extinguished.emit(pos)
 
 
 func cool_vehicle_fires(origin: Vector3, dir: Vector3, dt: float, nozzle_psi: float = 125.0) -> Dictionary:
 	## Hose stream on burning wrecks; same arguments as WorldDestructionAndFire.cool_world_fires(). Returns {hit,
 	## extinguished, remaining, steam_pos}.
+	## Also cools vehicles that are hot but not burning yet, parked cars, and Engine 9.
 	var out := {"hit": false, "extinguished": 0, "remaining": 0, "steam_pos": origin}
 	var usable := dt > 0.0 and nozzle_psi >= 8.0 and dir.length_squared() > 1e-6
 	var ballistics := FirePropagationEngine.stream_ballistics(nozzle_psi) if usable else Vector2.ZERO
+	var knock := dt * 0.30 * sqrt(minf(nozzle_psi, 250.0) / 100.0)
 	for rec in records.duplicate():
 		var f: EngineFire = rec.dmg.fire
 		if f == null:
 			continue
 		out["remaining"] += 1
 		var mid := f.root.global_position + Vector3.UP * 0.3
-		if not usable or mid.distance_to(origin) > ballistics.y + 3.0:
-			continue
-		var p := origin
-		var vel := dir.normalized() * ballistics.x
-		var gap := INF
-		for _i in range(70):
-			var q := p + vel * 0.04
-			vel.y -= GRAVITY * 0.04
-			gap = minf(gap, Geometry3D.get_closest_point_to_segment(mid, p, q).distance_to(mid))
-			p = q
-			if p.y < mid.y - 4.0:
-				break
-		var cover := clampf(1.0 - (gap - 1.0) / 1.1, 0.0, 1.0)
+		var cover := _stream_cover(origin, dir, ballistics, mid) if usable else 0.0
 		if cover <= 0.0:
 			continue
 		f.wet = 0.6
-		f.intensity -= dt * 0.30 * sqrt(minf(nozzle_psi, 250.0) / 100.0) * cover
+		f.intensity -= knock * cover
+		_cool_burn(_burns.get(rec.v.body.get_instance_id()), dt * cover)
 		out["hit"] = true
 		out["steam_pos"] = mid
 		if f.intensity <= 0.03:
 			_put_out(rec)
 			out["extinguished"] += 1
 			out["remaining"] -= 1
+	for bs: BurnState in _burns.values():
+		if not is_instance_valid(bs.body) or (bs.fire == null and (bs.heat_c < 45.0 or _vehicle_fire(bs) != null)):
+			continue
+		out["remaining"] += int(bs.fire != null)
+		var mid := bs.fire.root.global_position + Vector3.UP * 0.3 if bs.fire != null else bs.body.global_transform * Vector3(0.0, bs.v.height * 0.5, 0.0)
+		var cover := _stream_cover(origin, dir, ballistics, mid, 1.0 if bs.fire != null else bs.v.half_len * 0.8) if usable else 0.0
+		if cover <= 0.0:
+			continue
+		_cool_burn(bs, dt * cover)
+		out["hit"] = true
+		out["steam_pos"] = mid
+		if bs.fire != null and _knock_parked_fire(bs, knock * cover):
+			out["extinguished"] += 1
+			out["remaining"] -= 1
+	if engine9 != null and engine9.hull_temp_c > 45.0:
+		out["remaining"] += int(engine9.apparatus_on_fire)
+		if usable and _stream_hits_engine9(origin, dir, ballistics):
+			var burning := engine9.apparatus_on_fire
+			engine9.apply_water_cooling(dt * sqrt(minf(nozzle_psi, 250.0) / 100.0))
+			out["hit"] = true
+			out["steam_pos"] = engine9.global_position + Vector3.UP * 1.6
+			if burning and not engine9.apparatus_on_fire:
+				out["extinguished"] += 1
+				out["remaining"] -= 1
 	return out
+
+
+static func _stream_cover(origin: Vector3, dir: Vector3, ballistics: Vector2, mid: Vector3, core: float = 1.0) -> float:
+	## How squarely the arc of a hose stream lands on something around `mid`, 0..1. ballistics: launch speed & reach.
+	if mid.distance_to(origin) > ballistics.y + 3.0:
+		return 0.0
+	var p := origin
+	var vel := dir.normalized() * ballistics.x
+	var gap := INF
+	for _i in range(70):
+		var q := p + vel * 0.04
+		vel.y -= GRAVITY * 0.04
+		gap = minf(gap, Geometry3D.get_closest_point_to_segment(mid, p, q).distance_to(mid))
+		p = q
+		if p.y < mid.y - 4.0:
+			break
+	return clampf(1.0 - (gap - core) / 1.1, 0.0, 1.0)
+
+
+func _stream_hits_engine9(origin: Vector3, dir: Vector3, ballistics: Vector2) -> bool:
+	var inv := engine9.global_transform.affine_inverse()
+	var hull := AABB(Vector3(-Engine9Controller.HULL_HALF_WID, 0.1, -Engine9Controller.HULL_HALF_LEN - 0.15),
+		Vector3(Engine9Controller.HULL_HALF_WID * 2.0, 3.0, Engine9Controller.HULL_HALF_LEN * 2.0 + 0.3))
+	var p := origin
+	var vel := dir.normalized() * ballistics.x
+	for _i in range(70):
+		var q := p + vel * 0.04
+		vel.y -= GRAVITY * 0.04
+		if hull.intersects_segment(inv * p, inv * q):
+			return true
+		p = q
+		if p.distance_to(origin) > ballistics.y + 3.0 or p.y < engine9.global_position.y - 2.0:
+			break
+	return false
 
 
 func get_vehicle_fires() -> Array[Dictionary]:
@@ -4732,7 +4872,540 @@ func get_vehicle_fires() -> Array[Dictionary]:
 	for rec in records:
 		if rec.dmg.fire != null:
 			out.append({"pos": rec.dmg.fire.root.global_position, "intensity": rec.dmg.fire.intensity, "desc": rec.dmg.fire.desc})
+	for bs: BurnState in _burns.values():
+		if bs.fire != null and is_instance_valid(bs.fire.root):
+			out.append({"pos": bs.fire.root.global_position, "intensity": bs.fire.intensity, "desc": bs.fire.desc})
+	if engine9 != null and engine9.apparatus_on_fire:
+		out.append({"pos": engine9.get_rig_fire_pos(), "intensity": engine9.get_fire_damage_state()["fire_intensity"],
+			"desc": "ENGINE 9 APPARATUS FIRE", "engine9": true})
 	return out
+
+
+# --- Fire damage ------------------------------------------------------------------------------------------------
+# Heat works on any vehicle, in this order: paint blisters & chars, rubber smokes, tires burst one by one (the nearest to
+# the fire first), the glass shatters, and the car catches fire, which heats whatever stands beside it. The driver of a
+# moving car bails out at the first burst tire: from then on it is a wreck with a CrashRecord like any other.
+# Parked cars that are nodes of their own take damage too. Those drawn by a MultiMesh (big parking lots) cannot.
+
+func apply_fire_damage_near(fire_pos: Vector3, hrr_kw: float, delta: float) -> int:
+	## Call every tick for each burning thing near traffic, except the fires get_vehicle_fires() lists: those already heat
+	## their surroundings. Returns how many vehicles are taking damage from it. Engine 9 has its own apply_fire_damage().
+	return _heat_around(fire_pos, hrr_kw, delta, BURN_REACH, null)
+
+
+func apply_water_cooling_near(water_pos: Vector3, radius_m: float, delta: float) -> int:
+	## Water landing at a point: cools every hot vehicle within radius_m and knocks its fire down. Returns how many.
+	if delta <= 0.0:
+		return 0
+	var n := 0
+	var done := {}
+	for bs: BurnState in _burns.values():
+		if not is_instance_valid(bs.body) or _box_distance(bs.body, bs.v, water_pos) > radius_m:
+			continue
+		done[bs.body] = true
+		n += int(bs.heat_c > 45.0 or _vehicle_fire(bs) != null)
+		_cool_burn(bs, delta)
+		if bs.fire != null:
+			_knock_parked_fire(bs, delta * 0.34)
+	for rec in records.duplicate():
+		var f: EngineFire = rec.dmg.fire
+		if f == null or _box_distance(rec.v.body, rec.v, water_pos) > radius_m:
+			continue
+		n += int(not done.has(rec.v.body))
+		f.wet = 0.6
+		f.intensity -= delta * 0.34
+		if f.intensity <= 0.03:
+			_put_out(rec)
+	return n
+
+
+func get_vehicle_fire_damage() -> Array[Dictionary]:
+	## Every vehicle heat has touched since the last reset.
+	var out: Array[Dictionary] = []
+	for bs: BurnState in _burns.values():
+		if not is_instance_valid(bs.body):
+			continue
+		var f := _vehicle_fire(bs)
+		out.append({"vehicle": bs.v.model_path.get_file().get_basename(), "body": bs.body, "pos": bs.body.global_position, "parked": bs.parked,
+			"damage_pct": bs.damage, "temp_c": bs.heat_c, "char": maxf(bs.shade, 0.0), "tires_blown": bs.tires.count(1), "glass_out": bs.glass_out,
+			"on_fire": f != null, "intensity": f.intensity if f != null else 0.0, "tilt": bs.sag})
+	return out
+
+
+static func _radiant_flux(hrr_kw: float, dist: float) -> float:
+	## Point source, 35% of the heat radiated: RadiantHeatExposureEngine.compute_radiant_flux_kw_m2().
+	return 0.35 * maxf(hrr_kw, 0.0) / (4.0 * PI * pow(maxf(dist, 1.5), 2.0))
+
+
+static func _box_distance(body: Node3D, v: TrafficManager.AIVehicle, at: Vector3) -> float:
+	var p := body.global_transform.affine_inverse() * at
+	return p.distance_to(p.clamp(Vector3(-v.half_wid, 0.0, -v.half_len), Vector3(v.half_wid, v.height, v.half_len)))
+
+
+func _vehicle_fire(bs: BurnState) -> EngineFire:
+	if bs.parked:
+		return bs.fire
+	var rec := _record_of(bs.v)
+	return rec.dmg.fire if rec != null else null
+
+
+func _heat_around(at: Vector3, hrr_kw: float, delta: float, reach: float, source: Node3D) -> int:
+	if traffic == null or world_data == null or delta <= 0.0 or hrr_kw <= 0.0 or not at.is_finite() or not is_inside_tree():
+		return 0
+	# Called every frame by every fire: add the time up and look at the vehicles ten times a second.
+	if _heat_calls.size() > 96:
+		_heat_calls.clear()
+	var key := [Vector3i((at * 2.0).round()), source]
+	var call: Dictionary = _heat_calls.get_or_add(key, {"acc": 0.0, "count": 0})
+	call["acc"] += delta
+	if call["acc"] < BURN_TICK - 0.001:
+		return call["count"]
+	var dt: float = call["acc"]
+	call["acc"] = 0.0
+	var far := minf(maxf(reach, sqrt(0.35 * hrr_kw / (4.0 * PI * Engine9Controller.FIRE_FLUX_MIN))), 40.0)
+	var found: Array[BurnState] = []
+	var loads := PackedFloat32Array()
+	var targets: Array[Array] = []           # [body, AIVehicle or null for a parked car]
+	for list: Array[TrafficManager.AIVehicle] in [traffic.vehicles, traffic.wrecks]:
+		for v in list:
+			if not v.is_cyclist and is_instance_valid(v.body) and not (v.crashed and list == traffic.vehicles):
+				targets.append([v.body, v])
+	for car: Node3D in _parked_near(at, far):
+		targets.append([car, null])
+	for t in targets:
+		var body := t[0] as Node3D
+		if body == source or body.global_position.distance_squared_to(at) > (far + 7.5) * (far + 7.5):
+			continue
+		if t[1] == null and body.global_position.distance_to(at) < 0.35:
+			continue                         # WorldDestructionAndFire is burning this very car
+		var bs := _burn_for(body, t[1])
+		if bs == null:
+			continue
+		var d := _box_distance(body, bs.v, at)
+		var flux := _radiant_flux(hrr_kw, d)
+		if d < reach:
+			flux = maxf(flux, Engine9Controller.FIRE_FLUX_MIN)
+		if flux < Engine9Controller.FIRE_FLUX_MIN and d > 1.0:
+			continue
+		found.append(bs)
+		loads.append(flux + (Engine9Controller.FLAME_CONTACT_KW if d <= 1.0 else 0.0))
+	# Second pass: a car that stops being traffic changes the lists walked above.
+	for i in range(found.size()):
+		_burns[found[i].body.get_instance_id()] = found[i]
+		_heat_vehicle(found[i], loads[i], dt, at)
+	call["count"] = found.size()
+	return found.size()
+
+
+func _burn_for(body: Node3D, v: TrafficManager.AIVehicle) -> BurnState:
+	## The state of this vehicle, or a fresh one that is not registered yet. null when too many are burning already.
+	var id := body.get_instance_id()
+	if _burns.has(id):
+		return _burns[id]
+	if _burns.size() >= MAX_BURNS:
+		return null
+	var bs := BurnState.new()
+	bs.body = body
+	bs.parked = v == null
+	bs.v = v if v != null else _parked_size(body)
+	bs.wheel = _panel_spec(bs.v)["wheel"]
+	bs.rest = body.transform
+	if bs.v.v15k and bs.v.wheel_nodes.size() == 4 and is_instance_valid(bs.v.wheel_nodes[0]) and is_instance_valid(bs.v.wheel_nodes[2]):
+		bs.wheel = Vector3(bs.v.wheel_nodes[0].position.z, bs.v.wheel_nodes[2].position.z, bs.v.wheel_radius)
+	return bs
+
+
+func _parked_size(car: Node3D) -> TrafficManager.AIVehicle:
+	var v := TrafficManager.AIVehicle.new()
+	v.model_path = car.scene_file_path
+	var box := AABB()
+	var inv := car.global_transform.affine_inverse()
+	for n in car.find_children("*", "MeshInstance3D", true, false):
+		var mi := n as MeshInstance3D
+		if mi.mesh != null:
+			var b := inv * mi.global_transform * mi.mesh.get_aabb()
+			box = b if box.size == Vector3.ZERO else box.merge(b)
+	if box.size != Vector3.ZERO:
+		v.half_wid = box.size.x * 0.5
+		v.half_len = box.size.z * 0.5
+		v.height = box.end.y
+	return v
+
+
+func _parked_near(at: Vector3, radius: float) -> Array[Node3D]:
+	## Parked cars keep their colliders in one StaticBody3D beside the car nodes: find the bodies, then look at their siblings.
+	var key := Vector3i((at / 4.0).round())
+	if _clock - float(_parked_scans.get(key, -INF)) > 2.0:
+		if _parked_scans.size() > 64:
+			_parked_scans.clear()
+		_parked_scans[key] = _clock
+		var ball := SphereShape3D.new()
+		ball.radius = radius + 3.0
+		var q := PhysicsShapeQueryParameters3D.new()
+		q.shape = ball
+		q.transform.origin = at
+		q.collision_mask = TrafficManager.VEHICLE_LAYER
+		for hit in get_world_3d().direct_space_state.intersect_shape(q, 32):
+			var solid := hit["collider"] as StaticBody3D
+			if solid == null or solid.get_parent() == null or _parked_hosts.has(solid.get_parent()):
+				continue
+			var cars: Array[Node3D] = []
+			for c in solid.get_parent().get_children():
+				var nm := c.scene_file_path.get_file()
+				for prefix: String in PARKED_PREFIXES:
+					if c is Node3D and nm.begins_with(prefix):
+						cars.append(c)
+						break
+			_parked_hosts[solid.get_parent()] = cars
+	var out: Array[Node3D] = []
+	for host: Variant in _parked_hosts:
+		for c: Variant in _parked_hosts[host]:
+			if is_instance_valid(c) and (c as Node3D).is_visible_in_tree() and (c as Node3D).global_position.distance_squared_to(at) < (radius + 4.0) * (radius + 4.0):
+				out.append(c)
+	return out
+
+
+func _heat_vehicle(bs: BurnState, load_kw: float, dt: float, from: Vector3) -> void:
+	bs.exposed = 0.5
+	if bs.wet > 0.0:
+		return
+	var goal := Engine9Controller.fire_equilibrium_c(load_kw)
+	if goal > bs.heat_c:
+		bs.heat_c += (goal - bs.heat_c) * (1.0 - exp(-dt / BURN_TAU_S))
+	bs.damage = minf(100.0, bs.damage + minf(load_kw * Engine9Controller.FIRE_PCT_PER_KJ, Engine9Controller.FIRE_PCT_RATE_MAX) * BURN_RATE * dt)
+	bs.pop_cool -= dt
+	if bs.damage >= BURN_SCORCH_PCT:
+		if bs.shade < 0.0:
+			_start_char(bs)
+		_char_paint(bs)
+	var due := 0
+	for pct in BURN_TIRE_PCT:
+		due += int(bs.damage >= pct)
+	if due > 4 - bs.tires.count(0) and bs.pop_cool <= 0.0:
+		bs.pop_cool = 0.5
+		_burst_tire(bs, from)
+	if not bs.glass_out and bs.damage > BURN_TIRE_PCT[1] and (bs.heat_c >= BURN_GLASS_C or bs.damage >= BURN_GLASS_PCT):
+		_shatter_glass(bs)
+	if bs.damage >= BURN_IGNITE_PCT and bs.heat_c >= BURN_IGNITE_C and _vehicle_fire(bs) == null:
+		_ignite_vehicle(bs)
+
+
+func _ignite_vehicle(bs: BurnState) -> void:
+	if bs.parked:
+		if bs.burnt:
+			return
+		bs.fire = _build_fire(bs.body, bs.v, 0.0)
+		var pos := bs.fire.root.global_position
+		bs.fire.desc = "Parked %s on %s" % [_model_label(bs.v), world_data.find_nearest_street(pos.x, pos.z)]
+		_step_flames(bs.fire, 0.0)
+		vehicle_fire_ignited.emit(pos, bs.fire.desc)
+		return
+	var rec := _wreck_of(bs)
+	if rec.dmg.fire == null and not rec.dmg.burnt:
+		_ignite(rec, true)
+
+
+func _wreck_of(bs: BurnState) -> CrashRecord:
+	var rec := _record_of(bs.v)
+	return rec if rec != null else _begin_crash(bs.v)
+
+
+func _knock_parked_fire(bs: BurnState, amount: float) -> bool:
+	bs.fire.wet = 0.6
+	bs.fire.intensity -= amount
+	if bs.fire.intensity > 0.03:
+		return false
+	_end_parked_fire(bs)
+	return true
+
+
+func _end_parked_fire(bs: BurnState) -> void:
+	var pos := bs.fire.root.global_position
+	bs.fire.root.queue_free()
+	bs.fire = null
+	bs.burnt = true
+	_fire_out_puff(pos)
+	vehicle_fire_extinguished.emit(pos)
+
+
+func _cool_burn(bs: BurnState, dt: float) -> void:
+	if bs == null:
+		return
+	bs.wet = 0.7
+	bs.heat_c = move_toward(lerpf(bs.heat_c, Engine9Controller.HULL_AMBIENT_C, 1.0 - exp(-dt / 2.2)), Engine9Controller.HULL_AMBIENT_C, 12.0 * dt)
+
+
+func _on_engine9_ignited(pos: Vector3) -> void:
+	vehicle_fire_ignited.emit(pos, "ENGINE 9 APPARATUS on %s" % (world_data.find_nearest_street(pos.x, pos.z) if world_data != null else "scene"))
+
+
+func _step_burns(delta: float) -> void:
+	_burn_clock += delta
+	var tick := _burn_clock >= BURN_TICK
+	var dt := _burn_clock
+	if tick:
+		_burn_clock = 0.0
+		_radiate_vehicle_fires(dt)
+	var viewer := _viewer_position()
+	for id: int in _burns.keys():
+		var bs: BurnState = _burns[id]
+		if not is_instance_valid(bs.body):
+			_burns.erase(id)
+			continue
+		bs.exposed = maxf(0.0, bs.exposed - delta)
+		bs.wet = maxf(0.0, bs.wet - delta)
+		if bs.fire != null and not _step_flames(bs.fire, delta):
+			_end_parked_fire(bs)
+		if bs.parked and bs.sag_now != bs.sag:
+			bs.sag_now = bs.sag_now.move_toward(bs.sag, 0.5 * delta)
+			bs.body.transform = bs.rest * Transform3D(Basis.from_euler(Vector3(bs.sag_now.x, 0.0, bs.sag_now.y)), Vector3(0.0, bs.sag_now.z, 0.0))
+		if not tick:
+			continue
+		var burning := _vehicle_fire(bs) != null
+		if bs.exposed <= 0.0 and not burning:
+			bs.heat_c = lerpf(bs.heat_c, Engine9Controller.HULL_AMBIENT_C, 1.0 - exp(-dt / 45.0))
+		if bs.fx != null:
+			var gassing := not burning and bs.wet <= 0.0 and bs.heat_c > 105.0
+			if bs.hood.emitting != gassing:
+				bs.hood.emitting = gassing
+			var rubber := (burning or gassing) and bs.damage > 18.0
+			if bs.rubber.emitting != rubber:
+				bs.rubber.emitting = rubber
+		# Forget traffic that only got warm, and singed cars once they are cold and out of sight.
+		if not bs.parked and not bs.v.crashed and bs.exposed <= 0.0 and bs.heat_c < 40.0 \
+				and (bs.shade < 0.0 or viewer.distance_to(bs.body.global_position) > CLEANUP_DIST):
+			_end_burn(bs)
+
+
+func _radiate_vehicle_fires(dt: float) -> void:
+	## Burning vehicles cook themselves, each other and Engine 9. A parked neighbour needs real radiant flux here: the
+	## generous BURN_REACH is for open fires, or one wreck would light up a whole queue of traffic.
+	var fires: Array[Array] = []             # [body, fire position, intensity, vehicle]
+	for rec in records:
+		if rec.dmg.fire != null:
+			fires.append([rec.v.body, rec.dmg.fire.root.global_position, rec.dmg.fire.intensity, rec.v])
+	for bs: BurnState in _burns.values():
+		if bs.fire != null and is_instance_valid(bs.body):
+			fires.append([bs.body, bs.fire.root.global_position, bs.fire.intensity, null])
+	for f in fires:
+		var own := _burn_for(f[0], f[3])
+		if own != null:
+			_burns[own.body.get_instance_id()] = own
+			_heat_vehicle(own, 12.0 + 18.0 * float(f[2]), dt, f[1])
+		var hrr := BURN_CAR_HRR * float(f[2])
+		_heat_around(f[1], hrr, dt, 0.0, f[0])
+		if engine9 != null and engine9.is_inside_tree():
+			var d := engine9.get_hull_distance(f[1])
+			engine9.apply_fire_damage(_radiant_flux(hrr, d), d < 1.2, dt, f[1])
+	if engine9 != null and engine9.apparatus_on_fire:
+		_heat_around(engine9.get_rig_fire_pos(), engine9.get_fire_damage_state()["hrr_kw"], dt, 0.0, engine9)
+
+
+func _burst_tire(bs: BurnState, from: Vector3) -> void:
+	var local := bs.body.global_transform.affine_inverse() * from
+	var rec := _record_of(bs.v) if not bs.parked else null
+	var best := -1
+	var best_d := INF
+	for i in range(4):
+		if bs.tires[i] == 0 and rec != null and rec.dmg.wheels_off.has(i):
+			bs.tires[i] = 2                  # torn off in the crash, nothing left to burst
+		if bs.tires[i] != 0:
+			continue
+		var d := Vector2(_tire_at(bs, i).x - local.x, _tire_at(bs, i).z - local.z).length()
+		if d < best_d:
+			best_d = d
+			best = i
+	if best < 0:
+		return
+	bs.tires[best] = 1
+	var at := bs.body.global_transform * _tire_at(bs, best)
+	_play("tire_pop", at, 11.0, _rng.randf_range(0.9, 1.12))
+	var side := bs.body.global_transform.basis.x * (-1.0 if best % 2 == 0 else 1.0)
+	var puff := _plume(22, 1.6, Color(0.05, 0.05, 0.052, 0.85), Vector2(0.4, 1.6), Vector2(1.8, 4.6))
+	puff.mesh = _smoke_mesh
+	puff.direction = (side + Vector3.UP * 0.5).normalized()
+	puff.spread = 55.0
+	puff.damping_min = 2.5
+	puff.damping_max = 4.0
+	puff.one_shot = true
+	puff.explosiveness = 0.96
+	puff.emitting = false
+	add_child(puff)
+	puff.global_position = at + side * 0.2
+	puff.finished.connect(puff.queue_free)
+	puff.restart()
+	var drop := PackedFloat32Array([0.0, 0.0, 0.0, 0.0])
+	for i in range(4):
+		drop[i] = BURN_TIRE_DROP if bs.tires[i] == 1 else 0.0
+	var sag := Engine9Controller.corner_sag_plane(drop, maxf(bs.wheel.y - bs.wheel.x, 1.0), bs.v.half_wid * 1.7)
+	if not bs.parked:
+		rec = _wreck_of(bs)
+		rec.dmg.sag_goal += Vector3(sag.x - bs.sag.x, sag.y - bs.sag.y, bs.sag.z - sag.z)      # its z counts downward
+		rec.asleep = false
+		if bs.v.v15k and best < bs.v.wheel_nodes.size() and is_instance_valid(bs.v.wheel_nodes[best]):
+			var w := bs.v.wheel_nodes[best]
+			bs.squat[w] = w.scale
+			w.scale = w.scale * Vector3(1.12, 0.88, 0.88)    # round at any roll angle, just with a flat's radius
+	bs.sag = sag
+	vehicle_tire_blown.emit(best, at)
+
+
+func _tire_at(bs: BurnState, i: int) -> Vector3:
+	return Vector3(bs.v.half_wid * (-0.85 if i % 2 == 0 else 0.85), bs.wheel.z, bs.wheel.x if i < 2 else bs.wheel.y)
+
+
+func _shatter_glass(bs: BurnState) -> void:
+	bs.glass_out = true
+	var xf := bs.body.global_transform
+	for at: Vector3 in [Vector3(0.0, bs.v.height * 0.78, -bs.v.half_len * 0.35), Vector3(0.0, bs.v.height * 0.78, bs.v.half_len * 0.3)]:
+		_burst(xf * at, xf.basis.y * 2.0, 0.7)
+	_play("glass", xf * Vector3(0.0, bs.v.height * 0.8, 0.0), 2.0, _rng.randf_range(0.85, 1.0))
+	var rec := _record_of(bs.v) if not bs.parked else null
+	if rec != null:
+		var mid := xf.origin
+		_spawn_debris(rec, mid + Vector3.UP * 0.7, Vector3.ZERO, 0.5, _ground_y(rec, mid.x, mid.z), false)
+		if rec.dmg.shown.has("Windshield_Spiderweb"):
+			(rec.dmg.shown["Windshield_Spiderweb"] as Node3D).visible = false
+		rec.dmg.state["Windshield"] = "out"
+	_char_paint(bs, true)
+
+
+func _start_char(bs: BurnState) -> void:
+	## Gives this vehicle its own copy of every material it wears, and the smoke that comes off hot paint & rubber.
+	bs.shade = 0.0
+	var rec := _record_of(bs.v) if not bs.parked else null
+	for n in bs.body.find_children("*", "MeshInstance3D", true, false):
+		var mi := n as MeshInstance3D
+		if mi.mesh == null or mi.material_override != null or rec != null and rec.dmg.root != null and rec.dmg.root.is_ancestor_of(mi):
+			continue
+		for s in range(mi.mesh.get_surface_count()):
+			var src := mi.get_active_material(s) as BaseMaterial3D
+			if src == null:
+				continue
+			if not bs.looks.has(src):
+				bs.looks[src] = _make_look(src)
+			bs.swaps.append([mi, s, mi.get_surface_override_material(s), (bs.looks[src] as BurnLook).mat])
+			mi.set_surface_override_material(s, (bs.looks[src] as BurnLook).mat)
+	if rec != null:
+		for part in rec.parts:               # the next crumple rebuilds the mesh from these
+			for i in range(part.mats.size()):
+				if bs.looks.has(part.mats[i]):
+					part.mats[i] = (bs.looks[part.mats[i]] as BurnLook).mat
+	bs.fx = Node3D.new()
+	bs.fx.name = "FireDamageFX"
+	bs.body.add_child(bs.fx)
+	bs.hood = _plume(26, 3.4, Color(0.17, 0.17, 0.18, 0.46), Vector2(0.7, 2.3), Vector2(0.6, 1.6))
+	bs.hood.name = "HoodPyrolysis"
+	bs.hood.position = Vector3(0.0, bs.v.height * 0.58, -bs.v.half_len * 0.62)
+	bs.rubber = _plume(28, 3.2, Color(0.05, 0.05, 0.053, 0.72), Vector2(0.4, 1.7), Vector2(0.5, 1.4))
+	bs.rubber.name = "TireSmoke"
+	bs.rubber.emission_shape = CPUParticles3D.EMISSION_SHAPE_POINTS
+	var spots := PackedVector3Array()
+	for i in range(4):
+		spots.append(_tire_at(bs, i) + Vector3(0.12 if i % 2 == 1 else -0.12, 0.15, 0.0))
+	bs.rubber.emission_points = spots
+	for e: CPUParticles3D in [bs.hood, bs.rubber]:
+		e.mesh = _smoke_mesh
+		e.emitting = false
+		bs.fx.add_child(e)
+
+
+func _make_look(src: BaseMaterial3D) -> BurnLook:
+	var k := BurnLook.new()
+	k.mat = src.duplicate() as BaseMaterial3D
+	k.albedo = src.albedo_color
+	k.rough = src.roughness
+	k.metal = src.metallic
+	k.spec = src.metallic_specular
+	k.coat = src.clearcoat
+	k.glow = src.emission_energy_multiplier
+	k.see_through = src.transparency
+	var nm := src.resource_name.to_lower()
+	k.glass = ("glass" in nm or "window" in nm) and not "light" in nm
+	return k
+
+
+func _char_paint(bs: BurnState, force: bool = false) -> void:
+	## Gloss goes first and the colour browns, then everything ends up matte black-grey.
+	var c := clampf((bs.damage - BURN_SCORCH_PCT + 3.0) / 75.0, 0.0, 1.0)
+	if not force and c - bs.shade < 0.01:
+		return
+	bs.shade = c
+	var dull := smoothstep(0.0, 0.45, c)
+	var burnt := smoothstep(0.15, 0.95, c)
+	for look: BurnLook in bs.looks.values():
+		var m := look.mat
+		if look.glass and bs.glass_out:
+			m.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+			m.albedo_color = Color(0.02, 0.02, 0.02, 0.10)     # crumbs & soot round the edge of an empty frame
+			m.clearcoat = 0.0
+			m.metallic_specular = 0.0
+			m.roughness = 0.95
+			continue
+		m.albedo_color = _burnt_colour(look.albedo, dull, burnt)
+		m.roughness = lerpf(look.rough, 0.95, dull)
+		m.metallic = lerpf(look.metal, 0.05, dull)
+		m.metallic_specular = lerpf(look.spec, 0.15, dull)
+		m.clearcoat = look.coat * (1.0 - dull)
+		m.emission_energy_multiplier = look.glow * (1.0 - burnt)
+	var rec := _record_of(bs.v) if not bs.parked else null
+	if rec != null and rec.dmg.paint != null:      # panels added by the crash
+		if bs.kit_paint == Color.TRANSPARENT:
+			bs.kit_paint = rec.dmg.paint.albedo_color
+		rec.dmg.paint.albedo_color = _burnt_colour(bs.kit_paint, dull, burnt)
+		rec.dmg.paint.roughness = maxf(rec.dmg.paint.roughness, 0.95 * dull)
+		rec.dmg.paint.clearcoat = minf(rec.dmg.paint.clearcoat, 1.0 - dull)
+
+
+static func _burnt_colour(base: Color, dull: float, burnt: float) -> Color:
+	var brown := Color(base.r * 0.46 + 0.035, base.g * 0.38 + 0.020, base.b * 0.33 + 0.012)
+	return Color(base.lerp(brown, dull).lerp(Color(0.028, 0.025, 0.024), burnt), base.a)
+
+
+func _end_burn(bs: BurnState, rec: CrashRecord = null) -> void:
+	## As if it never happened. rec: its wreck, when that is being cleared away right after.
+	_burns.erase(bs.body.get_instance_id() if is_instance_valid(bs.body) else 0)
+	if rec == null and is_instance_valid(bs.body) and not bs.parked:
+		rec = _record_of(bs.v)
+	for look: BurnLook in bs.looks.values():     # whoever still holds our copy sees sound paint again
+		var m := look.mat
+		m.transparency = look.see_through
+		m.albedo_color = look.albedo
+		m.roughness = look.rough
+		m.metallic = look.metal
+		m.metallic_specular = look.spec
+		m.clearcoat = look.coat
+		m.emission_energy_multiplier = look.glow
+	for sw in bs.swaps:
+		if not is_instance_valid(sw[0]):
+			continue
+		var mi := sw[0] as MeshInstance3D
+		var s: int = sw[1]
+		if s < mi.get_surface_override_material_count() and mi.get_surface_override_material(s) == sw[3]:
+			mi.set_surface_override_material(s, sw[2])
+	if rec != null and not bs.looks.is_empty():
+		var back := {}
+		for src: Material in bs.looks:
+			back[(bs.looks[src] as BurnLook).mat] = src
+		for part in rec.parts:
+			for i in range(part.mats.size()):
+				part.mats[i] = back.get(part.mats[i], part.mats[i])
+			for i in range(part.overrides.size()):
+				if back.has(part.overrides[i]):
+					var src: Material = back[part.overrides[i]]
+					part.overrides[i] = null if part.original.surface_get_material(i) == src else src
+	for w: Variant in bs.squat:
+		if is_instance_valid(w):
+			(w as Node3D).scale = bs.squat[w]
+	for n: Node3D in [bs.fx, bs.fire.root if bs.fire != null else null]:
+		if is_instance_valid(n):
+			n.get_parent().remove_child(n)
+			n.queue_free()
+	bs.fire = null
+	if bs.parked and is_instance_valid(bs.body) and bs.sag_now != Vector3.ZERO:
+		bs.body.transform = bs.rest
+	bs.looks.clear()
+	bs.swaps.clear()
 
 
 # --- Damage API -------------------------------------------------------------------------------------------------
@@ -4801,6 +5474,8 @@ func get_crash_damage_summary() -> Dictionary:
 		top = maxi(top, rec.dmg.stage)
 		puddles += rec.dmg.puddles.size()
 		fires += int(rec.dmg.fire != null)
+	for bs: BurnState in _burns.values():
+		fires += int(bs.fire != null)
 	var active := 0
 	for lp in _loose:
 		active += int(not lp.frozen)
@@ -5417,6 +6092,8 @@ func _bake_sounds() -> void:
 			s = raw[i] * sqrt(k) + raw[n + i] * sqrt(1.0 - k)
 		hiss.append(Vector2(s, s))
 	out["hiss"] = hiss
+	# A hot tire letting go: shotgun crack, pressure thump, the last air rushing out
+	out["tire_pop"] = _render(rng, 0.9, [[0.0, 0.006, 2.4, 0.9], [0.0, 0.05, 3.2, 0.10], [0.02, 0.17, 0.28, 0.75]], [[47.0, 13.0, 1.5, 0.0], [92.0, 24.0, 0.7, 0.0]])
 	_sounds = out
 
 

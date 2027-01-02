@@ -1,5 +1,6 @@
 class_name TrafficManager
 extends Node3D
+signal player_struck_by_traffic(vehicle_name: String, speed_mps: float)
 ## V8 PORTLAND MULTI-CORRIDOR AI TRAFFIC
 ##   - Closed right-hand lane loops baked along the real OSM centerlines of the FMA 09 arterials. Chavez is NOT
 ##     straight (x drifts from -55 at Laurelhurst Park to -26 at z=+460), so lanes follow the centerline, not chavez_x.
@@ -54,6 +55,24 @@ const STREAM_SPAWN_MIN_DIST := 120.0    # preferred arc-length placement band (m
 const STREAM_SPAWN_MAX_DIST := 235.0    # preferred arc-length placement band (max)
 const STREAM_CORRIDOR_LOW_COUNT := 4    # prefer nearby lanes with < 4 nearby vehicles
 const STREAM_BUBBLE_TARGET := 16        # desired lively traffic density within 250 m of camera
+
+# V16 Phase 1D: Forward lane-swept player sensor, ABS emergency braking, horns, tire screech & pedestrian impacts
+const PLAYER_SENSOR_MAX_AHEAD := 24.0
+const PLAYER_STAGE1_MIN_AHEAD := 4.0
+const PLAYER_STAGE1_MAX_AHEAD := 22.0
+const PLAYER_LATERAL_PAD := 0.85
+const PLAYER_STOP_BUFFER := 2.2
+const PLAYER_WAIT_PATIENCE_S := 0.8
+const PLAYER_APPROACH_MIN_SPEED := 2.0
+const PLAYER_SCREECH_MIN_SPEED := 6.0
+const PLAYER_IMPACT_MIN_SPEED := 2.2
+const PLAYER_IMPACT_COOLDOWN_S := 1.5
+const PLAYER_HAZARD_STOP_S := 4.5
+const PLAYER_CAPSULE_RADIUS := 0.35
+const WHEEL_STEER_MAX := 0.48
+const FIRE_ZONE_REFRESH_S := 0.35
+const FIRE_DAMAGE_SMOKE := 15.0
+const FIRE_DAMAGE_STALL := 45.0
 
 const LANE_OFFSET := {"primary": 3.4, "secondary": 2.9, "tertiary": 2.5, "residential": 2.0}
 ## Curb-to-curb half widths used by build_v6_pbot_roads_and_streetscape.py
@@ -126,6 +145,13 @@ const V15K_FALLBACK := {
 	"res://assets_v4/v15_car_ford_f150.glb": "res://assets_v4/v10_veh_pfr_battalion.glb",
 	"res://assets_v4/v15_car_sprinter_van.glb": "res://assets_v4/v10_veh_delivery_van.glb",
 }
+## Which legacy v10 civilian bodies are retired once their V15K multi-part GLB loads (keeps liveried PPB & Battalion 4).
+const V15K_REPLACED_LEGACY := {
+	"res://assets_v4/v15_car_subaru_outback.glb": "res://assets_v4/v10_veh_subaru_outback.glb",
+	"res://assets_v4/v15_car_toyota_prius.glb": "res://assets_v4/v10_veh_toyota_prius.glb",
+	"res://assets_v4/v15_car_rivian_r1s.glb": "res://assets_v4/v10_veh_rivian_suv.glb",
+	"res://assets_v4/v15_car_sprinter_van.glb": "res://assets_v4/v10_veh_delivery_van.glb",
+}
 ## Authentic per-model Portland paint palettes tinted onto the Car_Paint material per instance.
 const V15K_PAINTS := {
 	"res://assets_v4/v15_car_subaru_outback.glb": [Color(0.22, 0.40, 0.54), Color(0.18, 0.28, 0.16), Color(0.93, 0.93, 0.93)],
@@ -135,21 +161,26 @@ const V15K_PAINTS := {
 	"res://assets_v4/v15_car_ford_f150.glb": [Color(0.07, 0.12, 0.26), Color(0.95, 0.95, 0.95), Color(0.52, 0.08, 0.05), Color(0.04, 0.04, 0.05)],
 	"res://assets_v4/v15_car_sprinter_van.glb": [Color(0.95, 0.95, 0.95), Color(0.74, 0.74, 0.76), Color(0.22, 0.22, 0.24)],
 }
-const V15K_STEER_MAX := 0.45
+const V15K_STEER_MAX := 0.48
 const V15K_STEER_GAIN := 0.45
 const BUS_MODEL := ["res://assets_v4/v15_trimet_walkin_bus.glb", 2.59, 3.15, 1.295, 9.2, 1.10, 0.83]
 const BUS_MODEL_V10 := ["res://assets_v4/v10_veh_trimet_bus.glb", 2.52, 3.05, 1.24, 9.2, 0.88, 0.78]
 const BUS_MODEL_FALLBACK := ["res://assets_v4/portland_trimet_bus.glb", 3.08, 3.20, 1.30, 9.2]
 ## Liveried one-off units: at most this many on the road at once (there is only one Battalion 4).
 const FLEET_CAP := {"res://assets_v4/v10_veh_pfr_battalion.glb": 1, "res://assets_v4/v10_veh_ppb_interceptor.glb": 3}
-## Kerb mass in kg. Anything not listed is a 1,600 kg passenger car.
+## Kerb mass in kg. Realistic per-model weights used by crash & pedestrian impact physics.
 const VEHICLE_MASS := {
-	"res://assets_v4/v15_trimet_walkin_bus.glb": 15000.0,
-	"res://assets_v4/v10_veh_trimet_bus.glb": 15000.0, "res://assets_v4/portland_trimet_bus.glb": 15000.0,
-	"res://assets_v4/v10_veh_delivery_van.glb": 3400.0, "res://assets_v4/car_delivery_van.glb": 3100.0,
-	"res://assets_v4/v10_veh_rivian_suv.glb": 3100.0, "res://assets_v4/v10_veh_pfr_battalion.glb": 2700.0,
-	"res://assets_v4/v10_veh_ppb_interceptor.glb": 2150.0, "res://assets_v4/car_white_suv.glb": 1950.0,
-	"res://assets_v4/car_tesla_y.glb": 1950.0, "res://assets_v4/cyclist_portland.glb": 95.0,
+	"res://assets_v4/v15_trimet_walkin_bus.glb": 12500.0,
+	"res://assets_v4/v10_veh_trimet_bus.glb": 12500.0, "res://assets_v4/portland_trimet_bus.glb": 12500.0,
+	"res://assets_v4/v15_car_toyota_prius.glb": 1550.0, "res://assets_v4/v10_veh_toyota_prius.glb": 1550.0,
+	"res://assets_v4/v15_car_subaru_outback.glb": 1850.0, "res://assets_v4/v10_veh_subaru_outback.glb": 1850.0,
+	"res://assets_v4/v15_car_honda_crv.glb": 1850.0,
+	"res://assets_v4/v15_car_ford_f150.glb": 2400.0,
+	"res://assets_v4/v15_car_rivian_r1s.glb": 2400.0, "res://assets_v4/v10_veh_rivian_suv.glb": 2400.0,
+	"res://assets_v4/v15_car_sprinter_van.glb": 2400.0, "res://assets_v4/v10_veh_delivery_van.glb": 2400.0,
+	"res://assets_v4/car_delivery_van.glb": 2400.0, "res://assets_v4/v10_veh_pfr_battalion.glb": 2400.0,
+	"res://assets_v4/v10_veh_ppb_interceptor.glb": 2150.0, "res://assets_v4/car_white_suv.glb": 1850.0,
+	"res://assets_v4/car_tesla_y.glb": 1850.0, "res://assets_v4/cyclist_portland.glb": 95.0,
 }
 const CYCLIST_MODEL := ["res://assets_v4/cyclist_portland.glb", 0.65, 1.78, 0.33, 4.7]
 
@@ -452,6 +483,23 @@ class AIVehicle:
 	var prev_yaw: float = 0.0                          # to derive yaw rate for steering
 	var airbag_nodes: Array[Node3D] = []               # stowed on intact cars (hidden), unhidden on crash
 	var car_paint_mat: StandardMaterial3D              # per-instance duplicate tinted with V15K_PAINTS
+	var base_paint_color: Color = Color.WHITE
+	# V16 Phase 1D: Player reactivity, ABS emergency braking, horns, pedestrian impact & fire damage
+	var emergency_decel: float = 11.0                  # ABS decel (9.5..11.5 m/s^2)
+	var emergency_brake: bool = false
+	var player_speed_limit: float = INF
+	var player_hold_stop: bool = false
+	var player_wait_timer: float = 0.0                 # +0.8 s patience buffer after player clears lane
+	var hazard_stop_timer: float = 0.0                 # 4.5 s full hazard stop after pedestrian impact
+	var horn_cooldown: float = 0.0
+	var horn_pitch: float = 1.0
+	var horn_count: int = 0
+	var screech_cooldown: float = 0.0
+	var screech_count: int = 0
+	var impact_cooldown: float = 0.0
+	var fire_damage: float = 0.0
+	var fire_stalled: bool = false
+	var fire_smoke: CPUParticles3D
 
 	func clear_maneuver() -> void:
 		lat = 0.0
@@ -462,6 +510,11 @@ class AIVehicle:
 		yield_near = false
 		merging = false
 		soft_brake = false
+		emergency_brake = false
+		player_speed_limit = INF
+		player_hold_stop = false
+		player_wait_timer = 0.0
+		hazard_stop_timer = 0.0
 
 
 var world_data: WorldData
@@ -523,6 +576,90 @@ var _e9_travel: Vector2 = Vector2.UP
 var _curb_box: BoxShape3D
 var _curb_query: PhysicsShapeQueryParameters3D
 
+# V16 Phase 1D: Procedural 3D horn / tire-screech / impact audio pool + fire-zone integration
+var _sfx_pool: Array[AudioStreamPlayer3D] = []
+var _sfx_pool_i: int = 0
+var _car_horn_wav: AudioStreamWAV
+var _bus_horn_wav: AudioStreamWAV
+var _screech_wav: AudioStreamWAV
+var _impact_thud_wav: AudioStreamWAV
+var _global_horn_cooldown: float = 0.0
+var _player_impact_cooldown: float = 0.0
+var _last_horn_vehicle: String = ""
+var _last_screech_vehicle: String = ""
+var _world_fx_ref: Node
+var _fire_engine_ref: Node
+var _fire_refs_scanned: bool = false
+var _fire_zone_accum: float = 0.0
+var _fire_zones: Array[Dictionary] = []
+var _manual_fire_zones: Dictionary = {}
+var _smoke_mesh: SphereMesh
+var _smoke_mat: StandardMaterial3D
+
+
+static func get_vehicle_mass_kg(path: String, is_bus_flag: bool = false, is_cyclist_flag: bool = false) -> float:
+	if VEHICLE_MASS.has(path):
+		return float(VEHICLE_MASS[path])
+	if is_bus_flag:
+		return 12500.0
+	if is_cyclist_flag:
+		return 95.0
+	var low := path.to_lower()
+	if "prius" in low:
+		return 1550.0
+	if "outback" in low or "crv" in low or "cr_v" in low:
+		return 1850.0
+	if "f150" in low or "rivian" in low or "sprinter" in low or "delivery" in low or "battalion" in low:
+		return 2400.0
+	if "bus" in low:
+		return 12500.0
+	return 1600.0
+
+
+static func _vehicle_emergency_decel(path: String, is_bus_flag: bool, is_cyclist_flag: bool) -> float:
+	if is_cyclist_flag:
+		return 7.5
+	if is_bus_flag:
+		return 9.5
+	var low := path.to_lower()
+	if "prius" in low:
+		return 11.5
+	if "outback" in low or "crv" in low or "interceptor" in low:
+		return 11.0
+	if "f150" in low or "rivian" in low or "sprinter" in low or "delivery" in low or "battalion" in low:
+		return 10.2
+	return 10.8
+
+
+func _exit_tree() -> void:
+	## Cleanly release all audio playbacks, pooled emitters & shared resources with zero exit RID leaks.
+	for ap in _sfx_pool:
+		if is_instance_valid(ap):
+			ap.stop()
+			ap.stream = null
+	_sfx_pool.clear()
+	_car_horn_wav = null
+	_bus_horn_wav = null
+	_screech_wav = null
+	_impact_thud_wav = null
+	for v in vehicles:
+		if v.fire_smoke != null and is_instance_valid(v.fire_smoke):
+			v.fire_smoke.emitting = false
+		v.fire_smoke = null
+	_smoke_mesh = null
+	_smoke_mat = null
+	_curb_query = null
+	_curb_box = null
+	_probe = null
+	_bus_boxes.clear()
+	_tail_mats.clear()
+	_head_mats.clear()
+	_amber_mats.clear()
+	_led_mats.clear()
+	_models.clear()
+	_fire_zones.clear()
+	_manual_fire_zones.clear()
+
 
 static func corridor_centerline(corridor: String, step: float = 2.5) -> PackedVector2Array:
 	return LanePath.smooth_centerline(CORRIDORS[corridor]["pts"] as Array, step)
@@ -540,14 +677,18 @@ func spawn_traffic(wd: WorldData, e9: Engine9Controller, wx: WeatherLightingCont
 	_build_light_materials()
 	var cars: Array = []
 	var v15k_paths: Dictionary = {}
+	var replaced_legacy: Dictionary = {}
 	# V15K Museum-Grade Multi-Part Real Portland Fleet: preferred primary civilian road fleet. Each missing GLB
 	# gracefully degrades to its V15K_FALLBACK v10 stand-in so headless tests never break before --import.
 	for spec: Array in V15K_CAR_MODELS:
+		var sp_path := str(spec[0])
 		if _prepare_model(spec):
 			cars.append(spec)
-			v15k_paths[str(spec[0])] = true
+			v15k_paths[sp_path] = true
+			if V15K_REPLACED_LEGACY.has(sp_path):
+				replaced_legacy[str(V15K_REPLACED_LEGACY[sp_path])] = true
 		else:
-			var fb_path: String = V15K_FALLBACK.get(str(spec[0]), "")
+			var fb_path: String = V15K_FALLBACK.get(sp_path, "")
 			if fb_path != "":
 				var fb_spec: Array = spec.duplicate()
 				fb_spec[0] = fb_path
@@ -560,12 +701,13 @@ func spawn_traffic(wd: WorldData, e9: Engine9Controller, wx: WeatherLightingCont
 					if not already:
 						cars.append(fb_spec)
 	for spec: Array in CAR_MODELS:
-		if v15k_paths.has(str(spec[0])):
+		var sp_path := str(spec[0])
+		if v15k_paths.has(sp_path) or replaced_legacy.has(sp_path):
 			continue
 		if _prepare_model(spec):
 			var already := false
 			for c: Array in cars:
-				if str(c[0]) == str(spec[0]):
+				if str(c[0]) == sp_path:
 					already = true
 					break
 			if not already:
@@ -603,6 +745,7 @@ func spawn_traffic(wd: WorldData, e9: Engine9Controller, wx: WeatherLightingCont
 	_fwd.resize(vehicles.size())
 	for v in vehicles:
 		_place_vehicle(v, 0.0)
+		v.prev_yaw = v.body.transform.basis.get_euler().y
 	_refresh_kinematics()
 	_track_engine9(0.0)
 	_apply_lights()
@@ -919,10 +1062,20 @@ func _build_body(v: AIVehicle, spec: Array, headsign: String, tag: String) -> vo
 	v.half_wid = spec[3]
 	v.height = spec[2]
 	v.model_path = str(spec[0])
-	v.mass = float(VEHICLE_MASS.get(v.model_path, 1600.0))
 	v.is_bus = spec == _bus_spec
 	v.is_cyclist = spec == CYCLIST_MODEL
+	v.mass = get_vehicle_mass_kg(v.model_path, v.is_bus, v.is_cyclist)
+	v.emergency_decel = _vehicle_emergency_decel(v.model_path, v.is_bus, v.is_cyclist)
 	v.accel = 1.5 if v.is_bus else (1.1 if v.is_cyclist else 2.8)
+	var pitch_seed := posmod(hash(tag) + hash(v.model_path), 100) / 100.0
+	if v.is_bus:
+		v.horn_pitch = lerpf(0.94, 1.04, pitch_seed)
+	elif "prius" in v.model_path:
+		v.horn_pitch = lerpf(1.06, 1.16, pitch_seed)
+	elif "f150" in v.model_path or "sprinter" in v.model_path or "rivian" in v.model_path or "delivery" in v.model_path or "battalion" in v.model_path:
+		v.horn_pitch = lerpf(0.84, 0.94, pitch_seed)
+	else:
+		v.horn_pitch = lerpf(0.96, 1.06, pitch_seed)
 
 	var body := AnimatableBody3D.new()
 	body.name = "AI_%s_%s" % ["Bus" if v.is_bus else ("Cyclist" if v.is_cyclist else "Car"), tag]
@@ -936,6 +1089,8 @@ func _build_body(v: AIVehicle, spec: Array, headsign: String, tag: String) -> vo
 		_build_walk_in(v, body, inst, headsign)
 	if bool(model.get("v15k", false)):
 		_build_v15k(v, inst, str(spec[0]))
+	elif not model["walk_in"] and not v.is_cyclist and model.has("legacy_wheels"):
+		_attach_legacy_wheels(v, inst, model["legacy_wheels"] as Dictionary)
 	var box := BoxShape3D.new()
 	box.size = size
 	var cs := CollisionShape3D.new()
@@ -1026,6 +1181,10 @@ func _prepare_model(spec: Array) -> bool:
 		# Multi-part V15K cars are built to size in Blender; trust their native dimensions.
 		scl = Vector3.ONE
 	var entry := {"scene": sc, "scale": scl, "half_len": ab.size.z * 0.5, "tail": null, "head": null, "walk_in": walk_in, "v15k": v15k}
+	if spec != CYCLIST_MODEL and not walk_in and not v15k:
+		var lw := _extract_legacy_wheels(hull)
+		if not lw.is_empty():
+			entry["legacy_wheels"] = lw
 	if spec != CYCLIST_MODEL:
 		var is_bus := spec == _bus_spec
 		var h: float = spec[2]
@@ -1234,15 +1393,33 @@ func _physics_process(delta: float) -> void:
 		return
 	_tick += 1
 	_blink_t += delta
+	_global_horn_cooldown = maxf(0.0, _global_horn_cooldown - delta)
+	_player_impact_cooldown = maxf(0.0, _player_impact_cooldown - delta)
 	_track_engine9(delta)
+	_refresh_fire_zones(delta)
 	var tick_delta := delta
+	# Step walk-in buses first so _player_bus is up-to-date before evaluating on-foot player reactivity.
+	for i in range(vehicles.size()):
+		var vb := vehicles[i]
+		if vb.rig != null:
+			_step_bus(vb, tick_delta)
+	var on_foot_player := _get_on_foot_player()
+	var player_xz := Vector2(on_foot_player.global_position.x, on_foot_player.global_position.z) if on_foot_player != null else Vector2.INF
 	for i in range(vehicles.size()):
 		var v := vehicles[i]
-		if v.rig != null:
-			_step_bus(v, tick_delta)
+		if v.horn_cooldown > 0.0:
+			v.horn_cooldown = maxf(0.0, v.horn_cooldown - tick_delta)
+		if v.screech_cooldown > 0.0:
+			v.screech_cooldown = maxf(0.0, v.screech_cooldown - tick_delta)
+		if v.impact_cooldown > 0.0:
+			v.impact_cooldown = maxf(0.0, v.impact_cooldown - tick_delta)
+		if v.hazard_stop_timer > 0.0:
+			v.hazard_stop_timer = maxf(0.0, v.hazard_stop_timer - tick_delta)
 		if v.crashed:
 			_refresh_vehicle(i)
 			continue
+		if on_foot_player != null and v.far and _pos[i].distance_squared_to(player_xz) < 64.0 * 64.0:
+			v.far = false
 		delta = tick_delta
 		if (i + _tick) % PERCEPTION_STRIDE == 0:
 			_perceive(i, tick_delta * float(PERCEPTION_STRIDE))
@@ -1250,32 +1427,35 @@ func _physics_process(delta: float) -> void:
 				delta = tick_delta * float(PERCEPTION_STRIDE)
 		elif v.far:
 			continue
+		if not v.far:
+			_step_player_reactivity(v, i, on_foot_player, tick_delta)
 		var prev := v.cur_speed
-		var tgt := minf(v.target_spd, v.path.vmax_at(v.s))
-		if v.rig != null and v.rig.open > 0.0:
-			tgt = 0.0                         # never pull away with a door open
-		v.cur_speed = move_toward(v.cur_speed, tgt, (v.accel if tgt > v.cur_speed else (YIELD_DECEL if v.soft_brake else 9.0)) * delta)
+		var tgt := minf(minf(v.target_spd, v.path.vmax_at(v.s)), v.player_speed_limit)
+		if v.hazard_stop_timer > 0.0 or v.fire_stalled or v.player_hold_stop or (v.rig != null and v.rig.open > 0.0):
+			tgt = 0.0                         # never pull away with open doors, stalled, hazard-stopped, or player in lane
+		var decel_rate := v.emergency_decel if v.emergency_brake else (YIELD_DECEL if v.soft_brake else 9.0)
+		v.cur_speed = move_toward(v.cur_speed, tgt, (v.accel if tgt > v.cur_speed else decel_rate) * delta)
 		var decel := (prev - v.cur_speed) / maxf(delta, 0.0001)
-		if v.blocked or prev > tgt + 1.2 or decel > 1.0:
-			v.brake_hold = 0.25
+		if v.blocked or v.emergency_brake or v.player_hold_stop or v.hazard_stop_timer > 0.0 or v.fire_stalled or prev > tgt + 1.2 or decel > 1.0:
+			v.brake_hold = maxf(v.brake_hold, 0.35 if v.emergency_brake else 0.25)
 		else:
 			v.brake_hold = maxf(0.0, v.brake_hold - delta)
 		v.braking = v.brake_hold > 0.0
+		if v.hazard_stop_timer > 0.0 or v.fire_stalled:
+			v.signal_mode = 3
 		var prev_lat := v.lat
 		# A vehicle only moves sideways by steering while it rolls, easing into and out of the lane change.
 		var lat_cap := minf(1.05, v.cur_speed * 0.26)
 		v.lat_vel = clampf(move_toward(v.lat_vel, (v.lat_target - v.lat) * 1.8, 1.6 * delta), -lat_cap, lat_cap)
 		v.lat += v.lat_vel * delta
 		if v.cur_speed > 0.02 or v.lat != prev_lat:
-			v.s = v.path.wrap_s(v.s + v.cur_speed * delta)
-			_place_vehicle(v, (v.lat - prev_lat) / maxf(v.cur_speed * delta, 0.02))
+			var dist := v.cur_speed * delta
+			v.s = v.path.wrap_s(v.s + dist)
+			_place_vehicle(v, (v.lat - prev_lat) / maxf(dist, 0.02))
 			_refresh_vehicle(i)
-			if v.rig != null:
-				_roll_wheels(v, v.cur_speed * delta)
-			if v.v15k:
-				_spin_v15k_wheels(v, v.cur_speed * delta, delta)
-		elif v.v15k:
-			_spin_v15k_wheels(v, 0.0, delta)
+			_update_vehicle_wheels(v, dist, delta)
+		elif not v.wheel_nodes.is_empty():
+			_update_vehicle_wheels(v, 0.0, delta)
 	_turn_rider()
 	if _tick % 6 == 0:
 		_refresh_bus_prompt()
@@ -1361,11 +1541,11 @@ func _stream_bubble_around_camera(dt: float, focus_override: Vector3 = Vector3.I
 	_stream_accum = 0.0
 	var checks_left := (1 << 30) if focus_override.is_finite() else STREAM_SLOT_CHECKS
 
-	# Gather eligible distant vehicles (non-crashed, non-bus-dwelling; skip buses/cyclists unless > 750 m away).
+	# Gather eligible distant vehicles (non-crashed, non-bus-dwelling, non-stalled; skip buses/cyclists unless > 750 m away).
 	var eligible: Array = []
 	for i in range(vehicles.size()):
 		var v := vehicles[i]
-		if v.crashed or v.bus_dwell > 0.0 or v.body == null or not is_instance_valid(v.body):
+		if v.crashed or v.bus_dwell > 0.0 or v.hazard_stop_timer > 0.0 or v.fire_stalled or v.body == null or not is_instance_valid(v.body):
 			continue
 		var dist := _pos[i].distance_to(focus2)
 		var min_far := STREAM_SPECIAL_DIST if (v.is_bus or v.is_cyclist) else STREAM_RECYCLE_DIST
@@ -1426,8 +1606,14 @@ func _stream_bubble_around_camera(dt: float, focus_override: Vector3 = Vector3.I
 				v.bus_dwell = 0.0
 				v.bus_cooldown = 2.0 if v.is_bus else 0.0
 				v.signal_mode = 0
+				v.horn_cooldown = 0.0
+				v.screech_cooldown = 0.0
+				v.impact_cooldown = 0.0
+				v.steer_cur = 0.0
+				_clear_vehicle_fire_state(v)
 				_shut_bus_now(v)
 				_place_vehicle(v, 0.0)
+				v.prev_yaw = v.body.transform.basis.get_euler().y
 				var t := v.body.transform
 				_pos[vi] = Vector2(t.origin.x, t.origin.z)
 				_fwd[vi] = Vector2(-t.basis.z.x, -t.basis.z.z).normalized()
@@ -1654,6 +1840,16 @@ func _perceive(i: int, dt: float) -> void:
 			limit = obs_lim
 		obstacle_blocked = obs_lim <= 0.5
 
+	var fire_blocked := false
+	if not _fire_zones.is_empty():
+		var f_res := _react_to_fire_zones(v, p, f, r, limit, shift, dt)
+		limit = f_res.x
+		shift = f_res.y
+		fire_blocked = f_res.z > 0.5
+		if v.fire_stalled:
+			limit = 0.0
+			fire_blocked = true
+
 	if engine9_ref != null:
 		var e9_res := _react_to_engine9(v, p, f, r, limit, shift)
 		limit = e9_res.x
@@ -1664,33 +1860,37 @@ func _perceive(i: int, dt: float) -> void:
 			room_l = maxf(room_l, v.lat + e9_side + v.half_wid + 1.29 + 0.3)    # never merge into the rig
 
 	# Official PBOT Live Traffic Signals, STOP Signs & Real TriMet Bus Stop Pull-Ins!
+	# V16: cyclists obey signals cleanly behind the stop bar AND follow through once inside an intersection box!
 	var sig_mode := 0
-	if signal_ctrl != null and not v.is_cyclist:
+	if signal_ctrl != null:
 		var vp3 := v.body.global_position
-		# 1. Obey Red & Yellow Traffic Signals (stop cleanly behind stop bar!)
+		# 1. Obey Red & Yellow Traffic Signals (stop cleanly behind stop bar; never freeze inside intersection box!)
 		var sq := signal_ctrl.query_signal_ahead(vp3, f)
 		if bool(sq.get("should_stop", false)):
 			var s_dist := float(sq.get("dist_m", 10.0))
 			var box := _junction_near(p + f * s_dist, 15.0)
 			var bar_gap := s_dist - v.half_len - (box.z if box.is_finite() else 6.0) - 1.5
-			if _can_stop_in(v, bar_gap):
+			if bar_gap >= -0.25 and _can_stop_in(v, maxf(bar_gap, 0.0)):
 				limit = minf(limit, sqrt(2.0 * COMFORT_BRAKE * maxf(bar_gap, 0.0)))
-			elif int(sq.get("state", 2)) != 1:      # already over the bar on yellow: clear the junction
-				limit = minf(limit, _speed_for_gap(maxf(s_dist - v.half_len - 2.4, 0.0), 0.0))
-		# 2. Obey Official PBOT STOP Signs (full 1.6s stop then proceed!)
-		if v.stop_sign_dwell > 0.0:
-			v.stop_sign_dwell = maxf(0.0, v.stop_sign_dwell - dt)
-			limit = 0.0
-		else:
-			var stq := signal_ctrl.query_stop_sign_ahead(vp3, f)
-			if bool(stq.get("found", false)):
-				var sid := int(stq.get("id", -1))
-				if sid != v.stop_sign_id:
-					var sg_gap := maxf(float(stq.get("dist_m", 8.0)) - v.half_len - 1.5, 0.0)
-					limit = minf(limit, _speed_for_gap(sg_gap, 0.0))
-					if sg_gap < STANDSTILL_GAP + 0.6 and v.cur_speed < 0.8:    # _speed_for_gap() stops that far short
-						v.stop_sign_id = sid
-						v.stop_sign_dwell = 1.6
+			elif bar_gap >= 0.0 and int(sq.get("state", 2)) != 1 and not v.is_cyclist:
+				# Approaching red before entering the box: stop before entering cross-traffic
+				limit = minf(limit, _speed_for_gap(maxf(bar_gap, 0.0), 0.0))
+			# Else: already past stop bar inside the intersection box -> maintain speed & clear the intersection!
+		# 2. Obey Official PBOT STOP Signs (full 1.6s stop behind stop line, then proceed!)
+		if not v.is_cyclist:
+			if v.stop_sign_dwell > 0.0:
+				v.stop_sign_dwell = maxf(0.0, v.stop_sign_dwell - dt)
+				limit = 0.0
+			else:
+				var stq := signal_ctrl.query_stop_sign_ahead(vp3, f)
+				if bool(stq.get("found", false)):
+					var sid := int(stq.get("id", -1))
+					if sid != v.stop_sign_id:
+						var sg_gap := maxf(float(stq.get("dist_m", 8.0)) - v.half_len - 1.5, 0.0)
+						limit = minf(limit, _speed_for_gap(sg_gap, 0.0))
+						if sg_gap < STANDSTILL_GAP + 0.6 and v.cur_speed < 0.8:    # _speed_for_gap() stops that far short
+							v.stop_sign_id = sid
+							v.stop_sign_dwell = 1.6
 		# 3. Authentic TriMet Bus Behavior: signal right -> pull to curb -> 4-way amber hazards for 5s -> signal left & merge!
 		if v.is_bus:
 			v.bus_cooldown = maxf(0.0, v.bus_cooldown - dt)
@@ -1759,8 +1959,10 @@ func _perceive(i: int, dt: float) -> void:
 			sig_mode = 2
 		elif shift < -0.18 and v.lat > shift + 0.05:
 			sig_mode = 1
-	# Flash 4-way amber hazards when halted short of a fallen tree or other dynamic road obstacle.
-	if obstacle_blocked and v.cur_speed < 0.8:
+	# Flash 4-way amber hazards when halted short of a fallen tree, fire, pedestrian impact, or stalled.
+	if (obstacle_blocked or fire_blocked) and v.cur_speed < 0.8:
+		sig_mode = 3
+	if v.hazard_stop_timer > 0.0 or v.fire_stalled:
 		sig_mode = 3
 	v.signal_mode = sig_mode
 
@@ -2008,8 +2210,14 @@ func _build_walk_in(v: AIVehicle, body: AnimatableBody3D, inst: Node3D, headsign
 
 	for nm: String in BUS_LEAVES:
 		rig.leaves.append(inst.find_child(nm, true, false) as Node3D)
+	v.wheel_nodes.clear()
 	for nm: String in BUS_WHEELS:
-		rig.wheels.append(inst.find_child(nm, true, false) as Node3D)
+		var w := inst.find_child(nm, true, false) as Node3D
+		rig.wheels.append(w)
+		if w != null:
+			w.rotation_order = EULER_ORDER_YXZ
+			v.wheel_nodes.append(w)
+	v.wheel_radius = BUS_WHEEL_R
 	rig.stop_sign = inst.find_child("StopRequested_LED", true, false) as Node3D
 	var other := inst.find_child("FleetNo_3214" if vehicles.size() % 2 == 0 else "FleetNo_3909", true, false) as Node3D
 	if other != null:
@@ -2141,11 +2349,10 @@ func _open_bus(v: AIVehicle, hold: float) -> void:
 
 
 func _roll_wheels(v: AIVehicle, dist: float) -> void:
-	for w in v.rig.wheels:
-		w.rotation.x = wrapf(w.rotation.x - dist / BUS_WHEEL_R, -PI, PI)
+	_update_vehicle_wheels(v, dist, 1.0 / 60.0)
 
 
-# --- V15K Multi-Part Real Portland Fleet ----------------------------------------------------------------------------
+# --- V15K Multi-Part Real Portland Fleet & Unified 4-Wheel Spin/Steer -----------------------------------------------
 
 func _build_v15k(v: AIVehicle, inst: Node3D, path: String) -> void:
 	## Cache the 19 museum-grade sculpted parts, stow the SRS airbags, clone Car_Paint per instance and tint it with an
@@ -2156,9 +2363,11 @@ func _build_v15k(v: AIVehicle, inst: Node3D, path: String) -> void:
 		var node := inst.find_child(nm, true, false) as Node3D
 		if node != null:
 			v.v15k_parts[nm] = node
+	v.wheel_nodes.clear()
 	for nm: String in V15K_WHEELS:
 		var w := v.v15k_parts.get(nm) as Node3D
 		if w != null:
+			w.rotation_order = EULER_ORDER_YXZ
 			v.wheel_nodes.append(w)
 	if not v.wheel_nodes.is_empty():
 		v.wheel_radius = maxf(_v15k_wheel_radius(v.wheel_nodes[0]), 0.18)
@@ -2171,8 +2380,12 @@ func _build_v15k(v: AIVehicle, inst: Node3D, path: String) -> void:
 
 
 static func _v15k_wheel_radius(wheel: Node3D) -> float:
-	## Largest half-height across the wheel node's visible meshes; used for roll speed on that wheel.
+	## Largest half-height/half-depth across the wheel node itself and its child meshes; used for exact roll angular velocity.
 	var r := 0.0
+	if wheel is MeshInstance3D and (wheel as MeshInstance3D).mesh != null:
+		var ab := (wheel as MeshInstance3D).mesh.get_aabb()
+		r = maxf(r, ab.size.y * 0.5)
+		r = maxf(r, ab.size.z * 0.5)
 	for c in wheel.get_children():
 		if c is MeshInstance3D and (c as MeshInstance3D).mesh != null:
 			var ab := (c as MeshInstance3D).mesh.get_aabb()
@@ -2187,6 +2400,7 @@ func _apply_v15k_paint(v: AIVehicle, inst: Node3D, path: String) -> void:
 	if palette.is_empty():
 		return
 	var col: Color = palette[(vehicles.size() + hash(path)) % palette.size()]
+	v.base_paint_color = col
 	v.car_paint_mat = null
 	var meshes: Array[MeshInstance3D] = []
 	_collect_meshes(inst, meshes)
@@ -2207,21 +2421,221 @@ func _apply_v15k_paint(v: AIVehicle, inst: Node3D, path: String) -> void:
 
 
 func _spin_v15k_wheels(v: AIVehicle, dist: float, delta: float) -> void:
-	## Real spinning & steering animation for every V15K car: all four wheels roll at road speed, FL/FR steer into turns.
+	_update_vehicle_wheels(v, dist, delta)
+
+
+func _update_vehicle_wheels(v: AIVehicle, dist: float, delta: float) -> void:
+	## Unified 4-wheel spin + Ackermann front-wheel steering for ALL moving vehicles (V15K cars, Sprinter, F-150,
+	## TriMet walk-in buses & legacy v10 fallback models). Uses EULER_ORDER_YXZ so Y-steer + X-roll never gimbal-locks.
 	if v.wheel_nodes.size() < 4:
 		return
-	v.wheel_spin = wrapf(v.wheel_spin - dist / v.wheel_radius, -TAU, TAU)
-	# Yaw rate from two transform snapshots, lightly smoothed. Chord over delta so sharper turns steer further.
-	var cur_yaw := v.body.transform.basis.get_euler().y
-	var dy := wrapf(cur_yaw - v.prev_yaw, -PI, PI)
-	var yaw_rate := dy / maxf(delta, 0.0001)
-	v.prev_yaw = cur_yaw
-	var target := clampf(yaw_rate * V15K_STEER_GAIN, -V15K_STEER_MAX, V15K_STEER_MAX)
-	v.steer_cur = lerpf(v.steer_cur, target, clampf(delta * 6.0, 0.0, 1.0))
-	v.wheel_nodes[0].rotation = Vector3(v.wheel_spin, v.steer_cur, 0.0)
-	v.wheel_nodes[1].rotation = Vector3(v.wheel_spin, v.steer_cur, 0.0)
-	v.wheel_nodes[2].rotation = Vector3(v.wheel_spin, 0.0, 0.0)
-	v.wheel_nodes[3].rotation = Vector3(v.wheel_spin, 0.0, 0.0)
+	var radius := maxf(v.wheel_radius, 0.15)
+	# Forward is -Z in vehicle local space: top of tire (+Y) moves toward -Z -> negative rotation around +X.
+	if absf(dist) > 0.00001:
+		v.wheel_spin = wrapf(v.wheel_spin - dist / radius, -TAU, TAU)
+	var target_steer := 0.0
+	if v.path != null and v.path.length > 0.1:
+		var look_ds := clampf(v.half_len * 1.4, 2.5, 6.0)
+		var d_now := v.path.dir_at(v.s)
+		var d_ahead := v.path.dir_at(v.s + look_ds)
+		# In XZ (x, z), turning left (-Z -> -X) gives negative angle_to, which maps to +Y steer rotation.
+		var curve_yaw := -d_now.angle_to(d_ahead)
+		var wb := maxf(v.half_len * 1.24, 2.2)
+		var curve_steer := atan(wb * (curve_yaw / look_ds))
+		# +lat_vel shifts right (+X), requiring negative Y steer rotation.
+		var lat_steer := -atan2(v.lat_vel, maxf(v.cur_speed, 2.2)) * 0.85 if absf(v.lat_vel) > 0.01 else 0.0
+		target_steer = clampf(curve_steer + lat_steer, -WHEEL_STEER_MAX, WHEEL_STEER_MAX)
+		if v.cur_speed < 0.08:
+			target_steer *= 0.35
+	else:
+		var cur_yaw := v.body.transform.basis.get_euler().y
+		var dy := wrapf(cur_yaw - v.prev_yaw, -PI, PI)
+		var yaw_rate := dy / maxf(delta, 0.0001)
+		target_steer = clampf(yaw_rate * V15K_STEER_GAIN, -WHEEL_STEER_MAX, WHEEL_STEER_MAX)
+	v.prev_yaw = v.body.transform.basis.get_euler().y
+	v.steer_cur = lerpf(v.steer_cur, target_steer, clampf(delta * 8.0, 0.0, 1.0))
+	for k in range(4):
+		var w := v.wheel_nodes[k]
+		if w == null or not is_instance_valid(w) or not w.visible:
+			continue
+		w.rotation_order = EULER_ORDER_YXZ
+		w.rotation = Vector3(v.wheel_spin, v.steer_cur if k < 2 else 0.0, 0.0)
+
+
+static func _extract_legacy_wheels(hull: MeshInstance3D) -> Dictionary:
+	## Split baked TireRubber & WheelAlloy surfaces from a single-mesh legacy v10 GLB into 4 real rotatable wheel meshes
+	## (Wheel_FL, Wheel_FR, Wheel_RL, Wheel_RR) centered on their axle hubs, leaving body & pushbar rubber intact.
+	if hull == null or hull.mesh == null:
+		return {}
+	var src := hull.mesh
+	var n_surf := src.get_surface_count()
+	var alloy_surfs: Array[int] = []
+	var tire_surfs: Array[int] = []
+	for s in range(n_surf):
+		var mat := src.surface_get_material(s)
+		if mat == null:
+			continue
+		var nm := mat.resource_name.to_lower()
+		if "wheel" in nm and "alloy" in nm:
+			alloy_surfs.append(s)
+		elif "tire" in nm:
+			tire_surfs.append(s)
+	if alloy_surfs.is_empty():
+		return {}
+	# Pass 1: find 4 rim hub centers from WheelAlloy quadrants (0=FL, 1=FR, 2=RL, 3=RR).
+	var q_min: Array[Vector3] = [Vector3(INF, INF, INF), Vector3(INF, INF, INF), Vector3(INF, INF, INF), Vector3(INF, INF, INF)]
+	var q_max: Array[Vector3] = [Vector3(-INF, -INF, -INF), Vector3(-INF, -INF, -INF), Vector3(-INF, -INF, -INF), Vector3(-INF, -INF, -INF)]
+	var q_cnt: Array[int] = [0, 0, 0, 0]
+	for s in alloy_surfs:
+		var arr := src.surface_get_arrays(s)
+		if arr.is_empty() or arr[Mesh.ARRAY_VERTEX] == null:
+			continue
+		var verts: PackedVector3Array = arr[Mesh.ARRAY_VERTEX]
+		for p in verts:
+			var q := (0 if p.z < 0.0 else 2) + (0 if p.x < 0.0 else 1)
+			q_min[q] = q_min[q].min(p)
+			q_max[q] = q_max[q].max(p)
+			q_cnt[q] += 1
+	for q in range(4):
+		if q_cnt[q] == 0:
+			return {}
+	var rim_hubs: Array[Vector3] = []
+	for q in range(4):
+		rim_hubs.append((q_min[q] + q_max[q]) * 0.5)
+	# Pass 2: partition triangles into body vs 4 wheel quadrants.
+	var body_mesh := ArrayMesh.new()
+	var w_min: Array[Vector3] = [Vector3(INF, INF, INF), Vector3(INF, INF, INF), Vector3(INF, INF, INF), Vector3(INF, INF, INF)]
+	var w_max: Array[Vector3] = [Vector3(-INF, -INF, -INF), Vector3(-INF, -INF, -INF), Vector3(-INF, -INF, -INF), Vector3(-INF, -INF, -INF)]
+	# wheel_buckets[q] -> Array of {mat, verts, norms, uvs}
+	var wheel_buckets: Array = [[], [], [], []]
+	for s in range(n_surf):
+		var arr := src.surface_get_arrays(s)
+		if arr.is_empty() or arr[Mesh.ARRAY_VERTEX] == null:
+			continue
+		var mat := src.surface_get_material(s)
+		var is_alloy := alloy_surfs.has(s)
+		var is_tire := tire_surfs.has(s)
+		if not is_alloy and not is_tire:
+			body_mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arr)
+			body_mesh.surface_set_material(body_mesh.get_surface_count() - 1, mat)
+			continue
+		var verts: PackedVector3Array = arr[Mesh.ARRAY_VERTEX]
+		var norms: PackedVector3Array = arr[Mesh.ARRAY_NORMAL] if arr[Mesh.ARRAY_NORMAL] != null else PackedVector3Array()
+		var uvs: PackedVector2Array = arr[Mesh.ARRAY_TEX_UV] if arr[Mesh.ARRAY_TEX_UV] != null else PackedVector2Array()
+		var idx_arr: PackedInt32Array = arr[Mesh.ARRAY_INDEX] if arr[Mesh.ARRAY_INDEX] != null else PackedInt32Array()
+		var n_idx := idx_arr.size() if not idx_arr.is_empty() else verts.size()
+		var q_verts: Array[PackedVector3Array] = [PackedVector3Array(), PackedVector3Array(), PackedVector3Array(), PackedVector3Array()]
+		var q_norms: Array[PackedVector3Array] = [PackedVector3Array(), PackedVector3Array(), PackedVector3Array(), PackedVector3Array()]
+		var q_uvs: Array[PackedVector2Array] = [PackedVector2Array(), PackedVector2Array(), PackedVector2Array(), PackedVector2Array()]
+		var rem_v := PackedVector3Array()
+		var rem_n := PackedVector3Array()
+		var rem_uv := PackedVector2Array()
+		var has_n := norms.size() == verts.size()
+		var has_uv := uvs.size() == verts.size()
+		var k := 0
+		while k + 2 < n_idx:
+			var i0 := idx_arr[k] if not idx_arr.is_empty() else k
+			var i1 := idx_arr[k + 1] if not idx_arr.is_empty() else k + 1
+			var i2 := idx_arr[k + 2] if not idx_arr.is_empty() else k + 2
+			k += 3
+			var p0 := verts[i0]
+			var p1 := verts[i1]
+			var p2 := verts[i2]
+			var cent := (p0 + p1 + p2) * (1.0 / 3.0)
+			var best_q := 0
+			var best_d := INF
+			for q in range(4):
+				var d := Vector2(cent.y - rim_hubs[q].y, cent.z - rim_hubs[q].z).length()
+				if (cent.x < 0.0) == (q % 2 == 0) and d < best_d:
+					best_d = d
+					best_q = q
+			var belongs := is_alloy or (best_d <= rim_hubs[best_q].y + 0.14 and absf(cent.x - rim_hubs[best_q].x) <= 0.44)
+			if belongs:
+				for vi: int in [i0, i1, i2]:
+					var vp := verts[vi]
+					q_verts[best_q].append(vp)
+					w_min[best_q] = w_min[best_q].min(vp)
+					w_max[best_q] = w_max[best_q].max(vp)
+					if has_n:
+						q_norms[best_q].append(norms[vi])
+					if has_uv:
+						q_uvs[best_q].append(uvs[vi])
+			else:
+				for vi: int in [i0, i1, i2]:
+					rem_v.append(verts[vi])
+					if has_n:
+						rem_n.append(norms[vi])
+					if has_uv:
+						rem_uv.append(uvs[vi])
+		for q in range(4):
+			if not q_verts[q].is_empty():
+				(wheel_buckets[q] as Array).append({"mat": mat, "verts": q_verts[q], "norms": q_norms[q], "uvs": q_uvs[q]})
+		if not rem_v.is_empty():
+			var r_arr := []
+			r_arr.resize(Mesh.ARRAY_MAX)
+			r_arr[Mesh.ARRAY_VERTEX] = rem_v
+			if not rem_n.is_empty():
+				r_arr[Mesh.ARRAY_NORMAL] = rem_n
+			if not rem_uv.is_empty():
+				r_arr[Mesh.ARRAY_TEX_UV] = rem_uv
+			body_mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, r_arr)
+			body_mesh.surface_set_material(body_mesh.get_surface_count() - 1, mat)
+	var hubs: Array[Vector3] = []
+	var wheel_meshes: Array[ArrayMesh] = []
+	var radius := 0.34
+	for q in range(4):
+		if (wheel_buckets[q] as Array).is_empty():
+			return {}
+		var hub := (w_min[q] + w_max[q]) * 0.5
+		hubs.append(hub)
+		if q == 0:
+			radius = maxf((w_max[q].y - w_min[q].y) * 0.5, (w_max[q].z - w_min[q].z) * 0.5)
+		var wm := ArrayMesh.new()
+		for b: Dictionary in wheel_buckets[q]:
+			var sv: PackedVector3Array = b["verts"]
+			var shifted := PackedVector3Array()
+			shifted.resize(sv.size())
+			for vi in range(sv.size()):
+				shifted[vi] = sv[vi] - hub
+			var s_arr := []
+			s_arr.resize(Mesh.ARRAY_MAX)
+			s_arr[Mesh.ARRAY_VERTEX] = shifted
+			var sn: PackedVector3Array = b["norms"]
+			if not sn.is_empty():
+				s_arr[Mesh.ARRAY_NORMAL] = sn
+			var suv: PackedVector2Array = b["uvs"]
+			if not suv.is_empty():
+				s_arr[Mesh.ARRAY_TEX_UV] = suv
+			wm.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, s_arr)
+			wm.surface_set_material(wm.get_surface_count() - 1, b["mat"] as Material)
+		wheel_meshes.append(wm)
+	return {"body_mesh": body_mesh, "wheel_meshes": wheel_meshes, "hubs": hubs, "radius": maxf(radius, 0.18), "hull_name": hull.name}
+
+
+func _attach_legacy_wheels(v: AIVehicle, inst: Node3D, lw: Dictionary) -> void:
+	var hull := inst.find_child(str(lw["hull_name"]), true, false) as MeshInstance3D
+	if hull == null:
+		var meshes: Array[MeshInstance3D] = []
+		_collect_meshes(inst, meshes)
+		if not meshes.is_empty():
+			hull = meshes[0]
+	if hull == null:
+		return
+	hull.mesh = lw["body_mesh"] as ArrayMesh
+	var wheel_meshes: Array = lw["wheel_meshes"]
+	var hubs: Array = lw["hubs"]
+	var wheel_parent := hull.get_parent() if hull.get_parent() != null else inst
+	v.wheel_nodes.clear()
+	for q in range(4):
+		var wm := MeshInstance3D.new()
+		wm.name = V15K_WHEELS[q]
+		wm.mesh = wheel_meshes[q] as ArrayMesh
+		wm.position = hull.position + (hubs[q] as Vector3)
+		wm.rotation_order = EULER_ORDER_YXZ
+		wheel_parent.add_child(wm)
+		v.wheel_nodes.append(wm)
+	var sc_y := maxf(absf(inst.scale.y), 0.1)
+	v.wheel_radius = maxf(float(lw["radius"]) * sc_y, 0.18)
 
 
 func _turn_rider() -> void:
@@ -2532,8 +2946,14 @@ func recover_vehicle(v: AIVehicle, avoid: Vector3 = Vector3.INF) -> void:
 	v.stop_sign_dwell = 0.0
 	v.tail_state = -1
 	v.head_state = -1
+	v.horn_cooldown = 0.0
+	v.screech_cooldown = 0.0
+	v.impact_cooldown = 0.0
+	v.steer_cur = 0.0
+	_clear_vehicle_fire_state(v)
 	_shut_bus_now(v)
 	_place_vehicle(v, 0.0)
+	v.prev_yaw = v.body.transform.basis.get_euler().y
 	_refresh_kinematics()
 
 
@@ -2541,11 +2961,11 @@ func create_wreck(model_paths: Array) -> AIVehicle:
 	## A vehicle with no route, for scripted MVC scenes, using the first loaded model in model_paths.
 	var spec: Array = []
 	for path: String in model_paths:
-		for s: Array in CAR_MODELS + [_bus_spec]:
+		for s: Array in V15K_CAR_MODELS + CAR_MODELS + [_bus_spec]:
 			if spec.is_empty() and s[0] == path and _models.has(path):
 				spec = s
 	if spec.is_empty():
-		for s: Array in CAR_MODELS:
+		for s: Array in V15K_CAR_MODELS + CAR_MODELS:
 			if spec.is_empty() and _models.has(s[0]):
 				spec = s
 	if spec.is_empty():
@@ -2579,3 +2999,509 @@ func road_points_near(center: Vector3, radius: float) -> PackedVector3Array:
 				if Vector2(pts[k].x - center.x, pts[k].z - center.z).length() <= radius:
 					out.append(pts[k])
 	return out
+
+
+# --- V16 Phase 1D: Player Reactivity, Emergency ABS Braking, Horns, Tire Screech & Pedestrian Impacts ----------
+
+func _get_on_foot_player() -> Node3D:
+	## Active firefighter on foot: excludes Engine 9 driving, god-mode flight & riding inside a TriMet bus.
+	if engine9_ref != null and is_instance_valid(engine9_ref) and engine9_ref.is_driven:
+		return null
+	if _player_bus != null:
+		return null
+	return _find_player()
+
+
+func _step_player_reactivity(v: AIVehicle, _i: int, who: Node3D, delta: float) -> void:
+	## Forward lane-swept player sensor (Stage 1: horn, ABS braking, tire screech, +0.8 s patience wait)
+	## and real physical pedestrian impact detector (Stage 2: OBB vs capsule at >= 2.2 m/s, 4.5 s hazard stop).
+	v.player_speed_limit = INF
+	v.player_hold_stop = false
+	v.emergency_brake = v.hazard_stop_timer > 0.0
+	if v.hazard_stop_timer > 0.0:
+		v.player_hold_stop = true
+		v.signal_mode = 3
+		if who != null and is_instance_valid(who):
+			var lp_hz := v.body.transform.affine_inverse() * who.global_position
+			var ah_hz := -lp_hz.z - v.half_len
+			if ah_hz >= -0.35 and ah_hz <= 10.0 and absf(lp_hz.x) <= v.half_wid + PLAYER_LATERAL_PAD:
+				v.player_wait_timer = PLAYER_WAIT_PATIENCE_S
+		return
+	if who == null or not is_instance_valid(who):
+		if v.player_wait_timer > 0.0:
+			v.player_wait_timer = maxf(0.0, v.player_wait_timer - delta)
+			if v.player_wait_timer > 0.0:
+				v.player_hold_stop = true
+		return
+	var p_pos := who.global_position
+	var body_pos := v.body.transform.origin
+	var dx_w := p_pos.x - body_pos.x
+	var dz_w := p_pos.z - body_pos.z
+	var max_r := v.half_len + PLAYER_SENSOR_MAX_AHEAD + 2.0
+	if dx_w * dx_w + dz_w * dz_w > max_r * max_r:
+		if v.player_wait_timer > 0.0:
+			v.player_wait_timer = maxf(0.0, v.player_wait_timer - delta)
+			if v.player_wait_timer > 0.0:
+				v.player_hold_stop = true
+		return
+	var local_p := v.body.transform.affine_inverse() * p_pos
+	if v.rig != null and _inside_bus_local(local_p):
+		return
+	if local_p.y < -1.1 or local_p.y > v.height + 1.0:
+		if v.player_wait_timer > 0.0:
+			v.player_wait_timer = maxf(0.0, v.player_wait_timer - delta)
+			if v.player_wait_timer > 0.0:
+				v.player_hold_stop = true
+		return
+
+	# Reaction Stage 2: real physical OBB vs player capsule contact when vehicle cannot stop in time.
+	var boarding_bus := v.is_bus and v.bus_dwell > 0.0 and local_p.x > v.half_wid * 0.5
+	if not v.is_cyclist and not boarding_bus and v.cur_speed >= PLAYER_IMPACT_MIN_SPEED and v.impact_cooldown <= 0.0 and _player_impact_cooldown <= 0.0:
+		var sweep := v.cur_speed * delta
+		var cx := clampf(local_p.x, -v.half_wid, v.half_wid)
+		var cz := clampf(local_p.z, -v.half_len - sweep, v.half_len)
+		var cy := clampf(local_p.y + 0.85, 0.15, v.height)
+		var ox := local_p.x - cx
+		var oz := local_p.z - cz
+		var hit_h := (ox * ox + oz * oz) <= PLAYER_CAPSULE_RADIUS * PLAYER_CAPSULE_RADIUS
+		var hit_v := local_p.y <= v.height + 0.15 and (local_p.y + 1.70) >= -0.15
+		if hit_h and hit_v:
+			_trigger_pedestrian_impact(v, who, Vector3(cx, cy, clampf(cz, -v.half_len, v.half_len)))
+			return
+
+	# Reaction Stage 1: forward lane-swept player sensor (ahead in 0..24 m, lateral within half_wid + 0.85 m).
+	var ahead := -local_p.z - v.half_len
+	var lateral := absf(local_p.x)
+	var in_corridor := not boarding_bus and ahead >= -0.35 and ahead <= PLAYER_SENSOR_MAX_AHEAD and lateral <= (v.half_wid + PLAYER_LATERAL_PAD)
+	if in_corridor:
+		var stop_gap := maxf(ahead - PLAYER_STOP_BUFFER, 0.0)
+		var stopping_dist_abs := (v.cur_speed * v.cur_speed) / maxf(2.0 * v.emergency_decel, 0.1)
+		var req_decel := (v.cur_speed * v.cur_speed) / maxf(2.0 * maxf(stop_gap, 0.05), 0.1)
+		if stop_gap <= 0.15 or (ahead <= 6.0 and v.cur_speed <= 3.5):
+			v.player_speed_limit = 0.0
+			v.player_hold_stop = true
+			v.emergency_brake = true
+		else:
+			var hard := ahead <= PLAYER_STAGE1_MAX_AHEAD and (req_decel >= 3.8 or ahead <= 12.0)
+			if hard:
+				v.emergency_brake = true
+			var decel_use := v.emergency_decel if hard else COMFORT_BRAKE
+			v.player_speed_limit = sqrt(2.0 * decel_use * stop_gap)
+			if hard and ahead <= PLAYER_STOP_BUFFER + 1.0:
+				v.player_speed_limit = 0.0
+		if ahead <= 14.0 or v.cur_speed < 3.5 or v.emergency_brake:
+			v.player_wait_timer = PLAYER_WAIT_PATIENCE_S
+		if not v.is_cyclist and ahead >= 0.1 and ahead <= PLAYER_STAGE1_MAX_AHEAD and v.cur_speed > PLAYER_APPROACH_MIN_SPEED:
+			if v.horn_cooldown <= 0.0 and _global_horn_cooldown <= 0.0:
+				_play_vehicle_horn(v)
+				v.horn_cooldown = lerpf(3.2, 4.8, float(posmod(hash(v.body.name) + _tick, 100)) / 100.0)
+				_global_horn_cooldown = 0.18
+			var tight_stop := stopping_dist_abs >= maxf(ahead - PLAYER_STOP_BUFFER, 0.1) * 0.45 or req_decel >= 6.0 or ahead <= stopping_dist_abs + 4.0
+			if v.emergency_brake and v.cur_speed > PLAYER_SCREECH_MIN_SPEED and v.screech_cooldown <= 0.0 and tight_stop:
+				_play_tire_screech(v)
+				v.screech_cooldown = 2.6
+	elif v.player_wait_timer > 0.0:
+		v.player_wait_timer = maxf(0.0, v.player_wait_timer - delta)
+		if v.player_wait_timer > 0.0:
+			v.player_hold_stop = true
+
+
+func _trigger_pedestrian_impact(v: AIVehicle, who: Node3D, local_contact: Vector3) -> void:
+	var impact_speed := v.cur_speed
+	var xf := v.body.transform
+	var car_fwd := (-xf.basis.z).normalized()
+	var car_right := xf.basis.x.normalized()
+	var car_vel := car_fwd * impact_speed + car_right * v.lat_vel
+	var car_mass_kg := v.mass
+	var contact_pt := xf * local_contact
+
+	v.impact_cooldown = PLAYER_IMPACT_COOLDOWN_S
+	_player_impact_cooldown = PLAYER_IMPACT_COOLDOWN_S
+	v.hazard_stop_timer = PLAYER_HAZARD_STOP_S
+	v.player_wait_timer = PLAYER_WAIT_PATIENCE_S
+	v.emergency_brake = true
+	v.player_hold_stop = true
+	v.target_spd = 0.0
+	v.braking = true
+	v.brake_hold = PLAYER_HAZARD_STOP_S
+	v.signal_mode = 3
+
+	_play_impact_thud(contact_pt)
+	if v.screech_cooldown <= 0.0 and impact_speed >= 4.0:
+		_play_tire_screech(v)
+		v.screech_cooldown = 2.6
+	if v.horn_cooldown <= 0.0:
+		_play_vehicle_horn(v)
+		v.horn_cooldown = 3.5
+
+	if who.has_method("apply_vehicle_impact"):
+		who.call("apply_vehicle_impact", car_vel, car_mass_kg, contact_pt)
+	player_struck_by_traffic.emit(v.body.name, impact_speed)
+
+
+# --- Procedural 3D Horn, Tire Screech & Impact Audio Pool -------------------------------------------------------
+
+func _ensure_sfx_pool() -> void:
+	if not _sfx_pool.is_empty():
+		return
+	if _car_horn_wav == null:
+		_car_horn_wav = _make_horn_wav(false)
+		_bus_horn_wav = _make_horn_wav(true)
+		_screech_wav = _make_screech_wav()
+		_impact_thud_wav = _make_impact_thud_wav()
+	if not is_inside_tree():
+		return
+	for i in range(6):
+		var ap := AudioStreamPlayer3D.new()
+		ap.name = "TrafficSFX_%d" % i
+		ap.unit_size = 10.0
+		ap.max_distance = 75.0
+		ap.volume_db = -2.0
+		add_child(ap)
+		_sfx_pool.append(ap)
+
+
+static func _make_horn_wav(is_bus: bool) -> AudioStreamWAV:
+	## Authentic dual-tone procedural horn (car: 400+500 Hz F/A brassy dual horn; TriMet bus: 220+277 Hz deep air horn).
+	const RATE := 22050
+	var dur_s := 0.62 if is_bus else 0.42
+	var n := int(dur_s * float(RATE))
+	var pcm := PackedByteArray()
+	pcm.resize(n * 2)
+	var f1 := 220.0 if is_bus else 400.0
+	var f2 := 277.18 if is_bus else 500.0
+	for i in range(n):
+		var t := float(i) / float(RATE)
+		var env := smoothstep(0.0, 0.022, t) * (1.0 - smoothstep(dur_s - 0.055, dur_s, t))
+		var s1 := sin(TAU * f1 * t) * 0.46 + sin(TAU * f1 * 2.0 * t) * 0.18 + sin(TAU * f1 * 3.0 * t) * 0.09
+		var s2 := sin(TAU * f2 * t) * 0.44 + sin(TAU * f2 * 2.0 * t) * 0.16 + sin(TAU * f2 * 3.0 * t) * 0.07
+		var s := tanh((s1 + s2) * (1.45 if is_bus else 1.25)) * env * 0.72
+		var v16 := clampi(int(round(s * 28000.0)), -32767, 32767)
+		pcm[i * 2] = v16 & 0xff
+		pcm[i * 2 + 1] = (v16 >> 8) & 0xff
+	var wav := AudioStreamWAV.new()
+	wav.format = AudioStreamWAV.FORMAT_16_BITS
+	wav.mix_rate = RATE
+	wav.stereo = false
+	wav.data = pcm
+	return wav
+
+
+static func _make_screech_wav() -> AudioStreamWAV:
+	## Stick-slip ABS emergency tire screech: modulated 740..960 Hz squeal with harmonics + rubber scrub noise.
+	const RATE := 22050
+	const DUR := 0.85
+	var n := int(DUR * float(RATE))
+	var pcm := PackedByteArray()
+	pcm.resize(n * 2)
+	var seed_v := 90917
+	var phase := 0.0
+	var wander := 0.0
+	var low := 0.0
+	for i in range(n):
+		var t := float(i) / float(RATE)
+		seed_v = (seed_v * 1103515245 + 12345) & 0x7fffffff
+		var white := (float(seed_v & 0xffff) / 32768.0) - 1.0
+		wander += (white - wander) * 0.004
+		var abs_pulse := 0.76 + 0.24 * sin(TAU * 11.0 * t)
+		var freq := 910.0 - 150.0 * (t / DUR) + wander * 720.0
+		phase += TAU * freq / float(RATE)
+		low += (white - low) * 0.28
+		var env := smoothstep(0.0, 0.03, t) * (1.0 - smoothstep(DUR - 0.14, DUR, t))
+		var s := (sin(phase) * 0.42 + sin(phase * 2.02) * 0.20 + sin(phase * 3.01) * 0.10 + low * 0.45) * abs_pulse * env * 0.78
+		var v16 := clampi(int(round(s * 28000.0)), -32767, 32767)
+		pcm[i * 2] = v16 & 0xff
+		pcm[i * 2 + 1] = (v16 >> 8) & 0xff
+	var wav := AudioStreamWAV.new()
+	wav.format = AudioStreamWAV.FORMAT_16_BITS
+	wav.mix_rate = RATE
+	wav.stereo = false
+	wav.data = pcm
+	return wav
+
+
+static func _make_impact_thud_wav() -> AudioStreamWAV:
+	const RATE := 22050
+	const DUR := 0.30
+	var n := int(DUR * float(RATE))
+	var pcm := PackedByteArray()
+	pcm.resize(n * 2)
+	var seed_v := 44119
+	for i in range(n):
+		var t := float(i) / float(RATE)
+		var u := t / DUR
+		seed_v = (seed_v * 1103515245 + 12345) & 0x7fffffff
+		var white := (float(seed_v & 0xffff) / 32768.0) - 1.0
+		var env := exp(-t * 13.0) * smoothstep(0.0, 0.005, t)
+		var f := lerpf(135.0, 46.0, minf(u * 1.8, 1.0))
+		var s := (sin(TAU * f * t) * 0.72 + sin(TAU * f * 1.9 * t) * 0.18 + white * 0.24 * exp(-t * 22.0)) * env
+		var v16 := clampi(int(round(s * 28000.0)), -32767, 32767)
+		pcm[i * 2] = v16 & 0xff
+		pcm[i * 2 + 1] = (v16 >> 8) & 0xff
+	var wav := AudioStreamWAV.new()
+	wav.format = AudioStreamWAV.FORMAT_16_BITS
+	wav.mix_rate = RATE
+	wav.stereo = false
+	wav.data = pcm
+	return wav
+
+
+func _play_sfx(pos: Vector3, wav: AudioStreamWAV, db: float, pitch: float = 1.0) -> void:
+	if wav == null or not is_inside_tree() or DisplayServer.get_name() == "headless":
+		return
+	_ensure_sfx_pool()
+	if _sfx_pool.is_empty():
+		return
+	var ap := _sfx_pool[_sfx_pool_i % _sfx_pool.size()]
+	_sfx_pool_i += 1
+	if not is_instance_valid(ap):
+		return
+	ap.global_position = pos
+	ap.stream = wav
+	ap.volume_db = db
+	ap.pitch_scale = clampf(pitch, 0.65, 1.45)
+	ap.play()
+
+
+func _play_vehicle_horn(v: AIVehicle) -> void:
+	v.horn_count += 1
+	_last_horn_vehicle = v.body.name if v.body != null else ""
+	if DisplayServer.get_name() == "headless":
+		return
+	_ensure_sfx_pool()
+	var pos := v.body.global_position + (-v.body.transform.basis.z * v.half_len) + Vector3.UP * 1.1
+	_play_sfx(pos, _bus_horn_wav if v.is_bus else _car_horn_wav, 0.0 if v.is_bus else -2.5, v.horn_pitch)
+
+
+func _play_tire_screech(v: AIVehicle) -> void:
+	v.screech_count += 1
+	_last_screech_vehicle = v.body.name if v.body != null else ""
+	if DisplayServer.get_name() == "headless":
+		return
+	_ensure_sfx_pool()
+	var pos := v.body.global_position + Vector3.UP * 0.35
+	_play_sfx(pos, _screech_wav, -1.5 if v.is_bus else -3.5, 0.88 if v.is_bus else 1.0)
+
+
+func _play_impact_thud(pos: Vector3) -> void:
+	if DisplayServer.get_name() == "headless":
+		return
+	_ensure_sfx_pool()
+	_play_sfx(pos, _impact_thud_wav, 0.5, 1.0)
+
+
+# --- Vehicle Fire Zone Avoidance & Fire Damage Integration ------------------------------------------------------
+
+func register_fire_zone(id: String, pos: Vector3, radius: float = 6.0, intensity: float = 1.0) -> void:
+	_manual_fire_zones[id] = {"pos": pos, "radius": maxf(radius, 1.0), "intensity": clampf(intensity, 0.1, 2.0)}
+	_rebuild_fire_zones()
+
+
+func clear_fire_zone(id: String) -> void:
+	if _manual_fire_zones.erase(id):
+		_rebuild_fire_zones()
+
+
+func _refresh_fire_zones(delta: float) -> void:
+	_fire_zone_accum += delta
+	if _fire_zone_accum < FIRE_ZONE_REFRESH_S:
+		return
+	_fire_zone_accum = 0.0
+	if not _fire_refs_scanned and is_inside_tree() and get_parent() != null:
+		_fire_refs_scanned = true
+		for sib in get_parent().get_children():
+			if sib == self:
+				continue
+			if _world_fx_ref == null and sib.has_method("get_world_fires"):
+				_world_fx_ref = sib
+			if _fire_engine_ref == null and sib.has_method("get_fire_status") and sib.has_method("get_fire_center"):
+				_fire_engine_ref = sib
+	_rebuild_fire_zones()
+
+
+func _rebuild_fire_zones() -> void:
+	_fire_zones.clear()
+	for entry in _manual_fire_zones.values():
+		_fire_zones.append(entry as Dictionary)
+	if _world_fx_ref != null and is_instance_valid(_world_fx_ref):
+		var wf: Array = _world_fx_ref.call("get_world_fires")
+		for f: Dictionary in wf:
+			var inten := float(f.get("intensity", 0.0))
+			if inten > 0.08:
+				var fp: Vector3 = f.get("pos", Vector3.ZERO)
+				_fire_zones.append({"pos": fp, "radius": clampf(4.2 + inten * 3.2, 4.2, 8.8), "intensity": inten})
+	if _fire_engine_ref != null and is_instance_valid(_fire_engine_ref):
+		var st: Dictionary = _fire_engine_ref.call("get_fire_status")
+		if bool(st.get("active", false)):
+			var fc: Vector3 = _fire_engine_ref.call("get_fire_center")
+			_fire_zones.append({"pos": fc, "radius": 9.5, "intensity": 1.2})
+
+
+func _react_to_fire_zones(v: AIVehicle, p: Vector2, f: Vector2, r: Vector2, limit_in: float, shift_in: float, dt: float) -> Vector3:
+	## Brake or swerve away from road-blocking flames; apply fire damage if the vehicle enters active flames.
+	var limit := limit_in
+	var shift := shift_in
+	var blocked := false
+	var car_y := v.body.transform.origin.y
+	for fz: Dictionary in _fire_zones:
+		var fp: Vector3 = fz["pos"]
+		var rad := float(fz["radius"])
+		var inten := float(fz.get("intensity", 1.0))
+		if absf(fp.y - car_y) > 5.0:
+			continue
+		var rel := Vector2(fp.x - p.x, fp.z - p.y)
+		var max_d := 42.0 + rad + v.half_len
+		var d2 := rel.length_squared()
+		if d2 > max_d * max_d:
+			continue
+		# Direct exposure inside active fire zone -> accumulate fire damage (smoke & stall!).
+		var hit_r := rad + v.half_len * 0.8
+		if d2 < hit_r * hit_r:
+			apply_fire_damage(v, inten * 28.0 * dt, fp)
+		var along := rel.dot(f)
+		if along <= -v.half_len:
+			continue
+		var side := rel.dot(r)
+		var gap := along - v.half_len - rad
+		var clear := absf(side) - v.half_wid - rad
+		if clear < 0.8:
+			# Road-blocking flames: swerve away if off-center with room, else brake to a safe standoff stop!
+			var can_swerve_left := side > 0.35 and (v.half_wid + rad - side) < 0.65
+			var can_swerve_right := side < -0.35 and (v.half_wid + rad + side) < v.max_right
+			if can_swerve_left:
+				shift = minf(shift, -0.65)
+				limit = minf(limit, 4.2)
+			elif can_swerve_right:
+				shift = maxf(shift, v.max_right)
+				limit = minf(limit, 4.2)
+			else:
+				limit = minf(limit, _speed_for_gap(gap - 3.6, 0.0))
+				if gap < 10.0:
+					blocked = true
+					v.emergency_brake = true
+		elif clear < 4.0 and gap < 22.0:
+			# Adjacent fire edge: steer away slightly and crawl past cautiously.
+			if side > 0.0:
+				shift = minf(shift, -0.45)
+			else:
+				shift = maxf(shift, minf(v.max_right, 0.55))
+			limit = minf(limit, 5.5)
+	return Vector3(limit, shift, 1.0 if blocked else 0.0)
+
+
+func apply_fire_damage(target: Variant, amount: float, _source_pos: Vector3 = Vector3.INF) -> bool:
+	## Apply heat/fire damage to an AI vehicle (by AIVehicle, AnimatableBody3D, body name, or Vector3 radius query).
+	if amount <= 0.0:
+		return false
+	if target is Vector3:
+		return apply_fire_damage_at(target as Vector3, 6.0, amount) > 0
+	var v: AIVehicle = null
+	if target is AIVehicle:
+		v = target as AIVehicle
+	elif target is Object:
+		v = find_vehicle(target as Object)
+	elif target is String:
+		var nm := String(target)
+		for cand in vehicles:
+			if cand.body != null and cand.body.name == nm:
+				v = cand
+				break
+	if v == null or v.body == null or not is_instance_valid(v.body):
+		return false
+	v.fire_damage = clampf(v.fire_damage + amount, 0.0, 100.0)
+	if v.fire_damage >= FIRE_DAMAGE_SMOKE:
+		_ensure_vehicle_smoke(v)
+		v.emergency_brake = true
+		v.target_spd = minf(v.target_spd, 2.5)
+	if v.fire_damage >= FIRE_DAMAGE_STALL:
+		v.fire_stalled = true
+		v.emergency_brake = true
+		v.target_spd = 0.0
+		v.braking = true
+		v.brake_hold = 4.0
+		v.signal_mode = 3
+		if v.fire_smoke != null and is_instance_valid(v.fire_smoke):
+			v.fire_smoke.amount = 18
+			v.fire_smoke.initial_velocity_min = 1.6
+			v.fire_smoke.initial_velocity_max = 3.2
+	if v.car_paint_mat != null:
+		var scorch := clampf(v.fire_damage / 100.0, 0.0, 0.82)
+		v.car_paint_mat.albedo_color = v.base_paint_color.lerp(Color(0.06, 0.055, 0.05), scorch)
+	return true
+
+
+func apply_fire_damage_at(world_pos: Vector3, radius: float, amount: float) -> int:
+	var hits := 0
+	var r2 := maxf(radius, 0.5) * maxf(radius, 0.5)
+	for v in vehicles:
+		if v.body == null or not is_instance_valid(v.body):
+			continue
+		var p := v.body.global_position if v.body.is_inside_tree() else v.body.position
+		if p.distance_squared_to(world_pos) <= r2:
+			if apply_fire_damage(v, amount, world_pos):
+				hits += 1
+	return hits
+
+
+func cool_vehicle_fire(world_pos: Vector3, radius: float, amount: float) -> int:
+	var cooled := 0
+	var r2 := maxf(radius, 0.5) * maxf(radius, 0.5)
+	for v in vehicles:
+		if v.fire_damage <= 0.0 or v.body == null or not is_instance_valid(v.body):
+			continue
+		var p := v.body.global_position if v.body.is_inside_tree() else v.body.position
+		if p.distance_squared_to(world_pos) <= r2:
+			v.fire_damage = maxf(0.0, v.fire_damage - maxf(amount, 0.0))
+			if v.fire_damage < FIRE_DAMAGE_SMOKE:
+				_clear_vehicle_fire_state(v)
+			cooled += 1
+	return cooled
+
+
+func _ensure_vehicle_smoke(v: AIVehicle) -> void:
+	if v.fire_smoke != null and is_instance_valid(v.fire_smoke):
+		v.fire_smoke.emitting = true
+		return
+	if v.body == null or not is_instance_valid(v.body):
+		return
+	if _smoke_mesh == null:
+		_smoke_mesh = SphereMesh.new()
+		_smoke_mesh.radius = 0.24
+		_smoke_mesh.height = 0.48
+		_smoke_mesh.radial_segments = 6
+		_smoke_mesh.rings = 4
+		_smoke_mat = StandardMaterial3D.new()
+		_smoke_mat.albedo_color = Color(0.14, 0.14, 0.15, 0.68)
+		_smoke_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+		_smoke_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+		_smoke_mesh.material = _smoke_mat
+	var p := CPUParticles3D.new()
+	p.name = "FireDamageSmoke"
+	p.mesh = _smoke_mesh
+	p.amount = 10
+	p.lifetime = 1.6
+	p.direction = Vector3.UP
+	p.spread = 28.0
+	p.gravity = Vector3(0.0, 0.8, 0.0)
+	p.initial_velocity_min = 1.0
+	p.initial_velocity_max = 2.0
+	p.scale_amount_min = 0.6
+	p.scale_amount_max = 1.9
+	p.position = Vector3(0.0, v.height * 0.55, -v.half_len * 0.55)
+	p.emitting = true
+	v.body.add_child(p)
+	v.fire_smoke = p
+
+
+func _clear_vehicle_fire_state(v: AIVehicle) -> void:
+	v.fire_damage = 0.0
+	v.fire_stalled = false
+	if v.fire_smoke != null and is_instance_valid(v.fire_smoke):
+		v.fire_smoke.emitting = false
+		if v.fire_smoke.is_inside_tree():
+			v.fire_smoke.queue_free()
+		else:
+			v.fire_smoke.free()
+	v.fire_smoke = null
+	if v.car_paint_mat != null and v.base_paint_color != Color.WHITE:
+		v.car_paint_mat.albedo_color = v.base_paint_color

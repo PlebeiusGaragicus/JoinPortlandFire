@@ -29,8 +29,14 @@ const HOSELINE := "hoseline"
 
 ## Foot probes, in the foot's own frame: ball of the boot and heel. Anything further than this from the body's floor height
 ## is not footing (a table edge, a loading dock drop). A stride may span two or three treads; someone standing still may not.
-const PROBE_TOE := Vector3(0, 0, -0.135)
-const PROBE_HEEL := Vector3(0, 0, 0.075)
+const PROBE_TOE := Vector3(0, 0, -0.206)
+const PROBE_HEEL := Vector3(0, 0, 0.104)
+const PROBE_EDGES: Array[Vector3] = [Vector3(-0.052, 0, -0.15), Vector3(0.052, 0, -0.15), Vector3(-0.040, 0, 0.075), Vector3(0.040, 0, 0.075)]
+const NUDGE_BACK := 0.075                             ## a resting boot that only just overlaps a curb butts up against it instead
+## Measured off the boot meshes (turnout and station boot alike): the sole is flat at y = 0.000 and these are its two ends.
+const SOLE_TOE := Vector3(0, 0, -0.197)
+const SOLE_HEEL := Vector3(0, 0, 0.097)
+const SURFACE_SLACK := 0.42                           ## the drawn ground may lie this far from the collider under it
 const STAND_REACH := 0.36
 const STRIDE_REACH := 0.54
 const MAX_SOLE_TILT := 0.56
@@ -140,6 +146,12 @@ var head_yaw: float = 0.0            ## camera yaw relative to the body, for hea
 var is_spraying: bool = false        ## adds nozzle reaction to the hoseline stance
 var foot_ground_mask: int = 1 | 2    ## physics layers probed for slope / stair footing (0 disables)
 var foot_ground_exclude: Array[RID] = []
+## Optional: (ray hit: Dictionary) -> [height, normal] of the ground that is drawn there, or [] to take the collider as it is.
+## Sidewalks and streets are meshes without collision, up to 0.36 m above the terrain collider the capsule stands on.
+var ground_refiner: Callable = Callable()
+var limp: float = 0.0                ## 0 = in control, 1 = knocked down or unconscious. The owner tips the whole node over.
+var limp_supine: bool = false        ## lying on the SCBA pack (true) or face down (false)
+var limp_flail: float = 0.0          ## limbs thrown about while still in the air
 var attached_tool_id: String = ""
 var carrying_victim: bool = false    ## read-only, use set_carrying_victim()
 var sliding: bool = false            ## sprint-to-crouch slide: low, leading leg out, torso back
@@ -634,6 +646,8 @@ func update_animation(delta: float, vel_local: Vector3, is_grounded: bool, is_cr
 	if _prev_yaw == INF:
 		_prev_yaw = yaw_now
 	_yaw_rate = lerpf(_yaw_rate, clampf(wrapf(yaw_now - _prev_yaw, -PI, PI) / delta, -9.0, 9.0), 1.0 - exp(-8.0 * delta))
+	if limp > 0.0:                                                # Tipped over: its heading means nothing
+		_yaw_rate = 0.0
 	_prev_yaw = yaw_now
 
 	if not grounded:
@@ -885,33 +899,73 @@ func _absorb_step(delta: float, grounded: bool, speed: float) -> void:
 
 ## Height (world) and normal (world) of the ground at a world position, or an empty array.
 func _probe(at: Vector3, floor_y: float, reach: float) -> Array:
-	_ray.from = Vector3(at.x, floor_y + reach, at.z)
-	_ray.to = Vector3(at.x, floor_y - reach, at.z)
+	var got := _probe_span(at, floor_y, reach, reach)
+	if got.is_empty() and ground_refiner.is_valid():               # Collider out of reach, but what is drawn there may not be
+		got = _probe_span(at, floor_y, reach + SURFACE_SLACK, reach)
+	return got
+
+
+func _probe_span(at: Vector3, floor_y: float, span: float, reach: float) -> Array:
+	_ray.from = Vector3(at.x, floor_y + span, at.z)
+	_ray.to = Vector3(at.x, floor_y - span, at.z)
 	var hit := get_world_3d().direct_space_state.intersect_ray(_ray)
 	if hit.is_empty():
 		return []
-	var n: Vector3 = hit["normal"]
-	return [(hit["position"] as Vector3).y, n] if n.y > 0.6 else []
+	var out: Array = [(hit["position"] as Vector3).y, hit["normal"]]
+	if ground_refiner.is_valid():
+		var drawn: Array = ground_refiner.call(hit)
+		if not drawn.is_empty():
+			out = drawn
+	return out if (out[1] as Vector3).y > 0.6 and absf(float(out[0]) - floor_y) <= reach + 0.001 else []
 
 
 ## What a rigid sole rests on at `foot` (character space): [world height at the foot origin, world normal], or `miss`.
-func _footing(foot: Vector3, foot_yaw: Basis, reach: float, miss: Array) -> Array:
+## No probed point ever ends up above the sole. `wide` also looks under its four corners (a boot set half on a curb).
+func _footing(foot: Vector3, foot_yaw: Basis, reach: float, miss: Array, wide: bool = false) -> Array:
 	var floor_y := global_position.y
 	var toe := _probe(global_transform * (foot + foot_yaw * PROBE_TOE), floor_y, reach)
 	var heel := _probe(global_transform * (foot + foot_yaw * PROBE_HEEL), floor_y, reach)
-	if toe.is_empty() and heel.is_empty():
-		return miss
-	if toe.is_empty() or heel.is_empty():                          # Half the boot hangs over an edge
-		var one: Array = heel if toe.is_empty() else toe
-		return [one[0], Vector3.UP]
-	var span := global_basis * (foot_yaw * (PROBE_TOE - PROBE_HEEL))
-	var n: Vector3 = ((toe[1] as Vector3) + (heel[1] as Vector3)).normalized()
-	var rise: float = toe[0] - heel[0]
-	var expected := -(n.x * span.x + n.z * span.z) / n.y
-	if absf(rise - expected) < 0.03:                               # One continuous surface: lie flat on it
-		var along := PROBE_HEEL.z / (PROBE_HEEL.z - PROBE_TOE.z)
-		return [lerpf(heel[0], toe[0], along), n]
-	return [maxf(toe[0], heel[0]), Vector3.UP]                     # Curb or tread edge: the sole bridges on the high side
+	var out := miss
+	var flat := false
+	if toe.is_empty() != heel.is_empty():                          # Half the boot hangs over an edge
+		out = [(heel if toe.is_empty() else toe)[0], Vector3.UP]
+	elif not toe.is_empty():
+		var span := global_basis * (foot_yaw * (PROBE_TOE - PROBE_HEEL))
+		var n: Vector3 = ((toe[1] as Vector3) + (heel[1] as Vector3)).normalized()
+		var rise: float = toe[0] - heel[0]
+		var off := rise + (n.x * span.x + n.z * span.z) / n.y       # from one continuous surface
+		if absf(off) < 0.03:                                       # lie flat on it, on the higher end if it is not quite even
+			flat = true
+			var along := PROBE_HEEL.z / (PROBE_HEEL.z - PROBE_TOE.z)
+			out = [lerpf(heel[0], toe[0], along) + maxf(off * (1.0 - along), -off * along), n]
+		else:
+			out = [maxf(toe[0], heel[0]), Vector3.UP]              # Curb or tread edge: the sole bridges on the high side
+	if not wide:
+		return out
+	for edge in PROBE_EDGES:
+		var d := global_basis * (foot_yaw * edge)
+		var side := _probe(global_transform * foot + d, floor_y, reach)
+		if side.is_empty():
+			continue
+		var n: Vector3 = out[1]
+		var over := float(side[0]) - (float(out[0]) - (n.x * d.x + n.z * d.z) / n.y)
+		if over > 0.03 or (over > 0.0 and not flat):
+			out = [maxf(float(side[0]), float(out[0])), Vector3.UP]
+			flat = false
+		elif over > 0.0:
+			out = [float(out[0]) + over, n]
+	return out
+
+
+## Is it only the very tip (back > 0) or the very heel (back < 0) of the sole that touches the height `under` was raised to?
+func _blocked_end(foot: Vector3, foot_yaw: Basis, back: float, under: Array) -> bool:
+	var inner := (PROBE_TOE if back > 0.0 else PROBE_HEEL) + Vector3(0.0, 0.0, back)
+	var far := PROBE_HEEL if back > 0.0 else PROBE_TOE
+	for at: Vector3 in [far, inner]:                                # On even ground the first ray already says no
+		var got := _probe(global_transform * (foot + foot_yaw * at), global_position.y, STAND_REACH)
+		if got.is_empty() or float(under[0]) - float(got[0]) < 0.05 + 0.3 * (1.0 - (got[1] as Vector3).y):
+			return false
+	return (under[1] as Vector3).y > 0.999
 
 
 ## Gait phase -> sole position, pitch and footing for one foot. Runs before the pelvis is placed.
@@ -960,13 +1014,23 @@ func _plan_foot(i: int, ph: float, duty: float, half: float, cycle: float, headi
 	var body_y := global_position.y if is_inside_tree() else position.y
 	var want_y := body_y
 	var want_n := Vector3.UP
-	if grounded and foot_ground_mask != 0 and is_inside_tree():
+	var solid_y := -INF                                            # ground directly under this boot right now
+	if grounded and foot_ground_mask != 0 and limp <= 0.0 and is_inside_tree():
 		if _ray == null:
 			_ray = PhysicsRayQueryParameters3D.new()
 		_ray.collision_mask = foot_ground_mask
 		_ray.exclude = foot_ground_exclude
-		var under := _footing(foot, yaw_b, STRIDE_REACH if move > 0.2 else STAND_REACH, [body_y, Vector3.UP])
+		var under := _footing(foot, yaw_b, STRIDE_REACH if move > 0.2 else STAND_REACH, [body_y, Vector3.UP], true)
+		if move <= 0.2 and float(under[0]) - body_y > -STAND_REACH:
+			for back: float in [NUDGE_BACK, -NUDGE_BACK]:
+				var moved := foot + yaw_b * Vector3(0.0, 0.0, back)
+				var lower := _footing(moved, yaw_b, STAND_REACH, under, true) if _blocked_end(foot, yaw_b, back, under) else under
+				if float(under[0]) - float(lower[0]) > 0.05:
+					foot = moved
+					under = lower
+					break
 		want_y = under[0]
+		solid_y = want_y
 		want_n = under[1]
 		if not in_stance and move > 0.2:
 			var remain := (1.0 - swing_u) * (1.0 - duty) * cycle
@@ -974,7 +1038,7 @@ func _plan_foot(i: int, ph: float, duty: float, half: float, cycle: float, headi
 			# Climb early to clear the nosing, drop late for the same reason
 			want_y = lerpf(want_y, ahead[0], smoothstep(0.0, 0.6, swing_u) if float(ahead[0]) > want_y else smoothstep(0.65, 0.97, swing_u))
 			want_n = want_n.lerp(ahead[1], swing_u).normalized()
-		if absf(want_y - body_y) < 0.006:
+		if want_y < body_y and body_y - want_y < 0.006:           # Hides solver noise, and only ever upward
 			want_y = body_y
 	# Continuous ground is followed exactly, in world space, so a planted boot ignores whatever the body does.
 	# Only a jump in footing (curb, tread, edge) is smoothed, and it is gone by the time the boot is loaded.
@@ -988,12 +1052,17 @@ func _plan_foot(i: int, ph: float, duty: float, half: float, cycle: float, headi
 	_foot_want[i] = want_y
 	_foot_lag[i] *= exp(-(34.0 if in_stance else lerpf(20.0, 34.0, swing_u)) * delta)
 	_foot_off[i] = clampf(want_y + _foot_lag[i] - body_y, -STRIDE_REACH, STRIDE_REACH)
+	if solid_y > -INF:                                            # Whatever is being smoothed, never through the ground
+		_foot_off[i] = maxf(_foot_off[i], solid_y - body_y - lift)
 	var local_n := (global_basis.inverse() * want_n).normalized() if is_inside_tree() else Vector3.UP
 	_foot_n[i] = _foot_n[i].lerp(local_n, 1.0 - exp(-20.0 * delta)).normalized()
 
 	# Roll about the ball (heel-off) or the heel (toe-up)
 	var pivot := Vector3(0, 0, -0.135) if foot_pitch < 0.0 else Vector3(0, 0, 0.085)
-	var ankle_rel := pivot + Basis(Vector3.RIGHT, foot_pitch) * (Vector3(0, 0.11, 0.004) - pivot)
+	var roll_b := Basis(Vector3.RIGHT, foot_pitch)
+	var ankle_rel := pivot + roll_b * (Vector3(0, 0.11, 0.004) - pivot)
+	# The boot is rigid and reaches past both pivots, so rolling about them alone digs the toe cap 4 cm into the ground
+	ankle_rel.y += maxf(0.0, -minf((roll_b * (SOLE_TOE - pivot)).y, (roll_b * (SOLE_HEEL - pivot)).y))
 	var tilt := Quaternion.IDENTITY
 	var angle := Vector3.UP.angle_to(_foot_n[i])
 	if angle > 0.002:
@@ -1041,6 +1110,12 @@ func _solve_leg(i: int, crouch: float, stance: float, move: float, air: float, f
 		q_hip = q_hip.slerp(Quaternion(Vector3.BACK, sx * 0.05) * Quaternion(Vector3.RIGHT, g.x), free)
 		q_knee = q_knee.slerp(Quaternion(Vector3.RIGHT, g.y), free)
 		q_ankle = q_ankle.slerp(Quaternion(Vector3.RIGHT, toe), free)
+	if limp > 0.0:                                                # No muscle tone: whatever the ground leaves room for
+		var kick := sin(_t * 9.0 + i * 2.6) * limp_flail
+		var g := (Vector2(0.34, -0.50) if i == 0 else Vector2(0.14, -0.20)) if limp_supine else (Vector2(0.0, -0.10) if i == 0 else Vector2(0.03, -0.34))
+		q_hip = q_hip.slerp(Quaternion(Vector3.BACK, sx * 0.16) * Quaternion(Vector3.RIGHT, g.x + 0.45 * kick), limp)
+		q_knee = q_knee.slerp(Quaternion(Vector3.RIGHT, minf(g.y - 0.5 * absf(kick), 0.0)), limp)
+		q_ankle = q_ankle.slerp(Quaternion(Vector3.UP, -sx * 0.5) * Quaternion(Vector3.RIGHT, -0.35 if limp_supine else -0.95), limp)
 	(joints["Hip" + s] as Node3D).quaternion = q_hip
 	(joints["Knee" + s] as Node3D).quaternion = q_knee
 	(joints["Ankle" + s] as Node3D).quaternion = q_ankle
@@ -1113,6 +1188,12 @@ func _solve_arms(delta: float, ph_l: float, move: float, run: float, sprint: flo
 		sh_pitch = _sh_lag[i].to(sh_pitch, 22.0, 0.62, delta)
 		elbow = maxf(_el_lag[i].to(elbow - 0.018 * _sh_lag[i].v, 17.0, 0.55, delta), 0.04)
 		abduct = clampf(_ab_lag[i].to(abduct + clampf(absf(_yaw_rate) * 0.028, 0.0, 0.16) * (1.0 - fly), 13.0, 0.48, delta), 0.06, 1.2)
+		if limp > 0.0:
+			var thrown := sin(_t * 8.0 + i * 1.9) * limp_flail
+			sh_pitch = lerpf(sh_pitch, 0.9 * thrown + (0.10 if limp_supine else 0.0), limp)
+			elbow = lerpf(elbow, (0.45 if limp_supine else 0.06) + 0.5 * absf(thrown), limp)
+			abduct = lerpf(abduct, 1.15 if i == 0 else 0.62, limp)
+			inward = lerpf(inward, 0.0, limp)
 		var q_sh := Quaternion(Vector3.BACK, sx * abduct) * Quaternion(Vector3.RIGHT, sh_pitch) * Quaternion(Vector3.UP, sx * inward)
 		var q_el := Quaternion(Vector3.RIGHT, elbow)
 		var q_ha := Quaternion(Vector3.RIGHT, 0.10) * Quaternion(Vector3.BACK, -sx * 0.06)
@@ -1187,6 +1268,29 @@ func _solve_arms(delta: float, ph_l: float, move: float, run: float, sprint: flo
 			if _tool_flip:
 				want = want * Transform3D(Basis(Vector3.BACK, PI), Vector3(0, _tool_len, 0))
 			_tool_mount.transform = sock.affine_inverse() * want
+
+
+## Corners of every drawn body part in this node's space, pulled in a little because limbs are round. Lets the owner lay a
+## knocked-down firefighter on the ground instead of in it.
+func get_body_hull() -> PackedVector3Array:
+	var out := PackedVector3Array()
+	_add_hull(_model, Transform3D.IDENTITY, out)
+	return out
+
+
+func _add_hull(n: Node3D, parent_xf: Transform3D, out: PackedVector3Array) -> void:
+	if n == null or n == _tool_mount:
+		return
+	var xf := parent_xf * n.transform
+	var mi := n as MeshInstance3D
+	if mi and mi.mesh:
+		var box := mi.mesh.get_aabb()
+		var mid := box.get_center()
+		for k in 8:
+			out.append(xf * (mid + (box.get_endpoint(k) - mid) * 0.90))
+	for c in n.get_children():
+		if c is Node3D and ((c as Node3D).visible or c == Neck or c == SCBA_Pack):
+			_add_hull(c as Node3D, xf, out)
 
 
 # =============================================================================

@@ -239,6 +239,8 @@ func setup(player_ref: PlayerController, wd: WorldData, audio_ref: SimAudioManag
 	if wd:
 		_z0 = wd.st9_z0
 	process_priority = 50
+	if _player:
+		_player.turnout_ctrl = self      # The burn model reads get_thermal_protection() from here
 
 	if not _is_setup:
 		_is_setup = true
@@ -466,6 +468,39 @@ func get_status_dict() -> Dictionary:
 		"smoke_warning": smoke_warning,
 		"stage_text": current_stage_text,
 	}
+
+
+## What is worn right now, garment by garment, so a half-finished donning protects exactly as far as it got.
+## `coverage` is the share of the body behind NFPA 1971 gear (0.90 = everything but the facepiece, 1.0 = sealed on air).
+## `tpp_cal_cm2` is the thermal protective performance of the composite over the covered part (NFPA 1971 minimum: 35).
+func get_thermal_protection() -> Dictionary:
+	var cov := 0.0
+	if _show_bunker_legs: cov += 0.35                            # Bunker pants and boots
+	if _show_bunker_coat: cov += 0.41                            # Coat and gloves
+	if _show_nomex_down or _show_nomex_up: cov += 0.08
+	if _show_helmet: cov += 0.06
+	if _show_mask: cov += 0.10
+	var label := "STATION UNIFORM"
+	if cov >= 0.99:
+		label = "FULL TURNOUTS - ON AIR"
+	elif cov >= 0.89:
+		label = "FULL TURNOUTS"
+	elif cov > 0.01:
+		label = "PARTIAL TURNOUTS"
+	return {"coverage": cov, "tpp_cal_cm2": 35.0 if _show_bunker_coat or _show_bunker_legs else 0.0, "label": label,
+		"pants": _show_bunker_legs, "coat": _show_bunker_coat, "gloves": _show_bunker_coat, "hood": _show_nomex_down or _show_nomex_up,
+		"helmet": _show_helmet, "scba": _show_scba, "facepiece": _show_mask}
+
+
+## Firefighter down: emergency tone at once, and the PASS goes to full alarm when the pack is in use.
+func on_player_incapacitated() -> void:
+	if pass_audio:
+		pass_audio.play_mayday_emergency_tone()
+	trigger_manual_pass_panic()
+
+
+func on_player_revived() -> void:
+	reset_pass_alarm()
 
 
 # =============================================================================

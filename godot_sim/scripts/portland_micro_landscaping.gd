@@ -41,6 +41,8 @@ const CURB_MARGIN_M: float = 0.35
 const ROAD_CELL_M: float = 64.0
 const POLE_CELL_M: float = 48.0
 const BARK_SKIP_CELL_M: float = 16.0
+const BLDG_CELL_M: float = 48.0
+const BLDG_OBB_MARGIN_M: float = 0.35      ## V16 Phase 1C: +0.35 m strict rotated-OBB clearance!
 const QUAD_SPLIT_X: float = -36.0
 const QUAD_SPLIT_Z: float = 0.0
 const RAMP_INTERVAL_S: float = 0.6
@@ -223,6 +225,7 @@ var _rng := RandomNumberGenerator.new()
 var _road_grid: Dictionary = {}
 var _pole_grid: Dictionary = {}
 var _existing_bark_grid: Dictionary = {}
+var _bldg_grid: Dictionary = {}            # Vector2i -> Array of [cx, cz, hu, hv, cos_y, sin_y]
 var _poles: Array = []
 
 var _unit_box: BoxMesh
@@ -366,6 +369,8 @@ func setup(wd: WorldData, wx: WeatherLightingController, instances_dict: Diction
 		"lots_dressed", "bark_beds", "tree_wells", "front_walks", "driveway_aprons",
 		"porch_railings", "mailboxes", "planters", "house_plaques", "service_drops",
 		"draw_calls", "prop_instances", "asphalt_overlaps", "setup_ms",
+		"obb_rejected", "obb_rejected_bark", "obb_rejected_walks", "obb_rejected_railings",
+		"obb_rejected_planters", "obb_rejected_mailboxes",
 	]:
 		stats[key] = 0
 
@@ -374,6 +379,7 @@ func setup(wd: WorldData, wx: WeatherLightingController, instances_dict: Diction
 		inst = _load_json_dict(INSTANCES_PATH)
 
 	_build_road_grid()
+	_build_bldg_grid(inst)
 	_index_poles_and_existing_bark(inst)
 	_build_resources()
 	_init_chunks()
@@ -385,13 +391,16 @@ func setup(wd: WorldData, wx: WeatherLightingController, instances_dict: Diction
 	_build_tree_root_wells(inst)
 	_commit_all()
 	_digit_cache.clear()
+	_bldg_grid.clear()
 	_apply_wetness(true)
 	stats["setup_ms"] = Time.get_ticks_msec() - t0
 
-	print("  PortlandMicroLandscaping: %d lots dressed | %d bark-dust beds (%d foundation + %d tree wells) | %d walks, %d aprons | %d railings, %d mailboxes, %d planters, %d plaques | %d PGE pole-to-eave drops | %d draw calls in %d ms" % [
+	print("  PortlandMicroLandscaping: %d lots dressed | %d bark-dust beds (%d foundation + %d tree wells) | %d walks, %d aprons | %d railings, %d mailboxes, %d planters, %d plaques | %d OBB-rejected (bark=%d, walks=%d, rail=%d, plan=%d, mail=%d) | %d PGE pole-to-eave drops | %d draw calls in %d ms" % [
 		stats["lots_dressed"], stats["bark_beds"] + stats["tree_wells"], stats["bark_beds"], stats["tree_wells"],
 		stats["front_walks"], stats["driveway_aprons"], stats["porch_railings"], stats["mailboxes"],
-		stats["planters"], stats["house_plaques"], stats["service_drops"], stats["draw_calls"], stats["setup_ms"],
+		stats["planters"], stats["house_plaques"], stats["obb_rejected"], stats["obb_rejected_bark"],
+		stats["obb_rejected_walks"], stats["obb_rejected_railings"], stats["obb_rejected_planters"],
+		stats["obb_rejected_mailboxes"], stats["service_drops"], stats["draw_calls"], stats["setup_ms"],
 	])
 
 
@@ -478,6 +487,88 @@ func _nearest_road_info(p: Vector2) -> Dictionary:
 
 func road_clearance(p: Vector2) -> float:
 	return float(_nearest_road_info(p)["clr"])
+
+
+## V16 Phase 1C: Exact rotated-OBB spatial hash of ALL building_obbs + walkin_colliders (matches CollisionStreamer 1:1).
+func _build_bldg_grid(inst: Dictionary) -> void:
+	_bldg_grid.clear()
+	for src_key: String in ["building_obbs", "walkin_colliders"]:
+		for b: Variant in inst.get(src_key, []):
+			if not (b is Array) or (b as Array).size() < 7:
+				continue
+			var cx: float = float(b[0])
+			var cz: float = float(b[1])
+			var hu: float = float(b[2]) * 0.5
+			var hv: float = float(b[3]) * 0.5
+			var yaw: float = float(b[4])
+			var rec: Array = [cx, cz, hu, hv, cos(yaw), sin(yaw)]
+			var reach: float = sqrt(hu * hu + hv * hv) + 2.5
+			var x0: int = int(floor((cx - reach) / BLDG_CELL_M))
+			var x1: int = int(floor((cx + reach) / BLDG_CELL_M))
+			var z0: int = int(floor((cz - reach) / BLDG_CELL_M))
+			var z1: int = int(floor((cz + reach) / BLDG_CELL_M))
+			for gx in range(x0, x1 + 1):
+				for gz in range(z0, z1 + 1):
+					var k := Vector2i(gx, gz)
+					if not _bldg_grid.has(k):
+						_bldg_grid[k] = []
+					(_bldg_grid[k] as Array).append(rec)
+
+
+## Exact signed distance from 2D world point p (x, z) to nearest rotated building OBB wall (negative = inside).
+func _min_building_dist(p: Vector2) -> float:
+	var cell := Vector2i(int(floor(p.x / BLDG_CELL_M)), int(floor(p.y / BLDG_CELL_M)))
+	var list: Variant = _bldg_grid.get(cell)
+	if list == null:
+		return 1e6
+	var best_d: float = 1e6
+	for rec: Array in list:
+		var dx: float = p.x - float(rec[0])
+		var dz: float = p.y - float(rec[1])
+		var c: float = float(rec[4])
+		var s: float = float(rec[5])
+		var lx: float = dx * c - dz * s
+		var lz: float = dx * s + dz * c
+		var ex: float = absf(lx) - float(rec[2])
+		var ez: float = absf(lz) - float(rec[3])
+		var d: float = maxf(ex, ez) if (ex <= 0.0 and ez <= 0.0) else sqrt(maxf(ex, 0.0) * maxf(ex, 0.0) + maxf(ez, 0.0) * maxf(ez, 0.0))
+		if d < best_d:
+			best_d = d
+	return best_d
+
+
+func _is_clear_of_buildings(p: Vector2, margin: float = BLDG_OBB_MARGIN_M) -> bool:
+	return _min_building_dist(p) >= margin
+
+
+func _is_strip_clear_of_buildings(center: Vector2, u_dir: Vector2, v_dir: Vector2, width_u: float, depth_v: float, margin: float = BLDG_OBB_MARGIN_M) -> bool:
+	if not _is_clear_of_buildings(center, margin):
+		return false
+	var hu: float = width_u * 0.5
+	var hv: float = depth_v * 0.5
+	for su: float in [-1.0, 0.0, 1.0]:
+		for sv: float in [-1.0, 1.0]:
+			if not _is_clear_of_buildings(center + u_dir * (su * hu) + v_dir * (sv * hv), margin):
+				return false
+	return true
+
+
+func _is_segment_clear_of_buildings(a: Vector2, b: Vector2, tan_2d: Vector2, half_w: float, margin: float = BLDG_OBB_MARGIN_M) -> bool:
+	var segs: int = maxi(2, int(ceil(a.distance_to(b) / 1.5)))
+	for i in range(segs + 1):
+		var c: Vector2 = a.lerp(b, float(i) / float(segs))
+		if not _is_clear_of_buildings(c, margin):
+			return false
+		if not _is_clear_of_buildings(c - tan_2d * half_w, margin):
+			return false
+		if not _is_clear_of_buildings(c + tan_2d * half_w, margin):
+			return false
+	return true
+
+
+func _note_obb_reject(bucket_key: String) -> void:
+	stats["obb_rejected"] = int(stats["obb_rejected"]) + 1
+	stats[bucket_key] = int(stats[bucket_key]) + 1
 
 
 func _index_poles_and_existing_bark(inst: Dictionary) -> void:
@@ -741,56 +832,71 @@ func _dress_lot(lot: Dictionary) -> void:
 		Vector3(wall_center.x, ground_y, wall_center.y)
 	)
 
-	# 1. DARK OREGON CEDAR BARK-DUST FOUNDATION PLANTING BEDS (draped +0.035m over DEM!)
-	if wall_clr >= 1.85 and not _near_existing_bark(wall_center + out_n * 0.8, 1.4):
-		var bed_d: float = clampf(minf(1.35, wall_clr - 1.25), 0.65, 1.35)
+	# 1. DARK OREGON CEDAR BARK-DUST FOUNDATION PLANTING BEDS (draped +0.035m over DEM, strict +0.35m OBB margin!)
+	if wall_clr >= 2.05 and not _near_existing_bark(wall_center + out_n * 0.9, 1.4):
+		var bed_d: float = clampf(minf(1.25, wall_clr - 1.50), 0.55, 1.25)
 		if is_residential and front_w >= 6.5:
 			# Split left & right of front porch walk so bark-dust frames the walkway cleanly!
-			var side_w: float = maxf(1.6, (front_w - 2.30) * 0.5)
+			var side_w: float = maxf(1.5, (front_w - 2.40) * 0.5)
 			for sgn: float in [-1.0, 1.0]:
-				var strip_c: Vector2 = wall_center + tan_2d * (sgn * (1.15 + side_w * 0.5)) + out_n * (bed_d * 0.5 + 0.08)
+				var strip_c: Vector2 = wall_center + tan_2d * (sgn * (1.20 + side_w * 0.5)) + out_n * (bed_d * 0.5 + BLDG_OBB_MARGIN_M + 0.02)
 				if road_clearance(strip_c) >= CURB_MARGIN_M + bed_d * 0.5:
-					_add_draped_strip(q.bark, q.origin, strip_c, tan_2d, out_n, side_w, bed_d, BARK_LIFT_M, 2)
-					stats["bark_beds"] += 1
+					if _is_strip_clear_of_buildings(strip_c, tan_2d, out_n, side_w, bed_d, BLDG_OBB_MARGIN_M):
+						_add_draped_strip(q.bark, q.origin, strip_c, tan_2d, out_n, side_w, bed_d, BARK_LIFT_M, 2)
+						stats["bark_beds"] += 1
+					else:
+						_note_obb_reject("obb_rejected_bark")
 		else:
 			var strip_w: float = clampf(front_w - 1.2, 2.2, 10.0)
-			var strip_c: Vector2 = wall_center + out_n * (bed_d * 0.5 + 0.12)
+			var strip_c: Vector2 = wall_center + out_n * (bed_d * 0.5 + BLDG_OBB_MARGIN_M + 0.02)
 			if road_clearance(strip_c) >= CURB_MARGIN_M + bed_d * 0.5:
-				_add_draped_strip(q.bark, q.origin, strip_c, tan_2d, out_n, strip_w, bed_d, BARK_LIFT_M, 3)
-				stats["bark_beds"] += 1
+				if _is_strip_clear_of_buildings(strip_c, tan_2d, out_n, strip_w, bed_d, BLDG_OBB_MARGIN_M):
+					_add_draped_strip(q.bark, q.origin, strip_c, tan_2d, out_n, strip_w, bed_d, BARK_LIFT_M, 3)
+					stats["bark_beds"] += 1
+				else:
+					_note_obb_reject("obb_rejected_bark")
 
 	# 2. RESIDENTIAL CONCRETE FRONT WALK, STEPPED LANDING, FLARED DRIVEWAY APRON & CRAFTSMAN PORCH DETAILS
 	if is_residential:
-		var walk_len: float = clampf(wall_clr - 1.65, 0.0, 11.5)
+		var walk_len: float = clampf(wall_clr - 1.85, 0.0, 11.5)
 		if walk_len >= 1.4:
-			var walk_start: Vector2 = wall_center + out_n * 0.72
+			var walk_start: Vector2 = wall_center + out_n * 0.96
 			var walk_end: Vector2 = walk_start + out_n * walk_len
 			if road_clearance(walk_end) >= CURB_MARGIN_M:
-				_add_draped_walkway(q.walk, q.origin, walk_start, walk_end, tan_2d, 1.15)
-				stats["front_walks"] += 1
+				if _is_segment_clear_of_buildings(walk_start, walk_end, tan_2d, 0.575, BLDG_OBB_MARGIN_M):
+					_add_draped_walkway(q.walk, q.origin, walk_start, walk_end, tan_2d, 1.15)
+					stats["front_walks"] += 1
+				else:
+					_note_obb_reject("obb_rejected_walks")
 
 				# Curbside residential mailbox on cedar post tucked neatly beside front walk!
 				var mb_p2: Vector2 = walk_end - out_n * 0.45 + tan_2d * 0.92
 				if road_clearance(mb_p2) >= CURB_MARGIN_M + 0.25:
-					_add_mailbox(q, mb_p2, out_n)
-					stats["mailboxes"] += 1
+					if _is_clear_of_buildings(mb_p2, BLDG_OBB_MARGIN_M + 0.15):
+						_add_mailbox(q, mb_p2, out_n)
+						stats["mailboxes"] += 1
+					else:
+						_note_obb_reject("obb_rejected_mailboxes")
 
 		# Flared concrete driveway apron & curb cut on ~68% of residential lots with clear side yard
 		var lot_hash: int = abs(int(cx * 13.0 + cz * 7.0))
 		if wall_clr >= 4.2 and (lot_hash % 10) < 7:
 			var drv_side: float = 1.0 if (lot_hash % 2 == 0) else -1.0
 			var drv_off: float = drv_side * (front_w * 0.5 + 1.85)
-			var drv_in: Vector2 = wall_center + tan_2d * drv_off
+			var drv_in: Vector2 = wall_center + tan_2d * drv_off + out_n * (BLDG_OBB_MARGIN_M + 0.05)
 			var drv_clr: float = road_clearance(drv_in)
 			if drv_clr >= 3.2 and drv_clr <= 15.0:
 				var drv_len: float = drv_clr - 0.12
 				var drv_curb: Vector2 = drv_in + out_n * drv_len
 				if road_clearance(drv_curb) >= 0.05 and not STATION9_LOT.has_point(drv_curb):
-					_add_flared_driveway_apron(q.walk, q.origin, drv_in, drv_curb, tan_2d, out_n, 2.85)
-					stats["driveway_aprons"] += 1
+					if _is_segment_clear_of_buildings(drv_in, drv_curb, tan_2d, 1.425, BLDG_OBB_MARGIN_M):
+						_add_flared_driveway_apron(q.walk, q.origin, drv_in, drv_curb, tan_2d, out_n, 2.85)
+						stats["driveway_aprons"] += 1
+					else:
+						_note_obb_reject("obb_rejected_walks")
 
 		# Craftsman porch steps, railings (wood or wrought iron), planters & brass house-number plaque!
-		if wall_clr >= 1.75:
+		if wall_clr >= 1.95:
 			_add_craftsman_porch(q, facade_frame, front_w, lot_hash, cx, cz)
 
 	# 3. OVERHEAD PGE UTILITY SERVICE DROP (REAL POLE -> WEATHERHEAD EAVE!)
@@ -824,12 +930,13 @@ func _dress_lot(lot: Dictionary) -> void:
 					var tel_p0 := Vector3(pole.x, pole.y + TELECOM_ATTACH_H_M, pole.z)
 					var tel_p1 := Vector3(eave_2d.x, maxf(eave_g + 3.1, eave_y - 0.28), eave_2d.y)
 					q.wire.add_catenary(tel_p0 - q.origin, tel_p1 - q.origin, sag * 1.15, 0.017, 5)
-				# Galvanized weatherhead conduit riser mast on the eave
-				_push_cyl(
-					q,
-					Transform3D(Basis.from_scale(Vector3(0.055, 0.56, 0.055)), eave_pt + Vector3(0.0, 0.08, 0.0)),
-					COL_GALV_PIPE, 0.38, 0.78
-				)
+				# Galvanized weatherhead conduit riser mast on the eave (only if clear of overlapping neighbor OBBs!)
+				if _min_building_dist(eave_2d) >= 0.0:
+					_push_cyl(
+						q,
+						Transform3D(Basis.from_scale(Vector3(0.055, 0.56, 0.055)), eave_pt + Vector3(0.0, 0.08, 0.0)),
+						COL_GALV_PIPE, 0.38, 0.78
+					)
 				stats["service_drops"] += 1
 
 	stats["lots_dressed"] += 1
@@ -921,31 +1028,53 @@ func _add_craftsman_porch(q: QuadChunk, f: Transform3D, front_w: float, lot_hash
 	var rail_pat: float = 0.0 if iron_style else 1.0
 
 	# Two stepped concrete porch entry steps bridging the front walk up to the porch stoop
-	_push_box(q, f * Transform3D(Basis.from_scale(Vector3(1.42, 0.16, 0.42)), Vector3(0.0, 0.08, 0.56)), COL_CONC_STEP, 0.88)
-	_push_box(q, f * Transform3D(Basis.from_scale(Vector3(1.56, 0.32, 0.42)), Vector3(0.0, 0.16, 0.22)), COL_CONC_STEP, 0.88)
+	# Positioned strictly >= +0.35 m outside EVERY building OBB (including attached wings / neighbors!)
+	var step1_w := f * Vector3(0.0, 0.08, 0.78)
+	var step2_w := f * Vector3(0.0, 0.16, 0.58)
+	var steps_ok: bool = _is_clear_of_buildings(Vector2(step1_w.x, step1_w.z), BLDG_OBB_MARGIN_M) \
+		and _is_clear_of_buildings(Vector2(step2_w.x, step2_w.z), BLDG_OBB_MARGIN_M)
+	if steps_ok:
+		_push_box(q, f * Transform3D(Basis.from_scale(Vector3(1.42, 0.16, 0.40)), Vector3(0.0, 0.08, 0.78)), COL_CONC_STEP, 0.88)
+		_push_box(q, f * Transform3D(Basis.from_scale(Vector3(1.56, 0.32, 0.40)), Vector3(0.0, 0.16, 0.58)), COL_CONC_STEP, 0.88)
 
 	# Flanking porch newel posts & top/bottom handrails (extending cleanly on both sides of steps!)
 	var wing_w: float = clampf(front_w * 0.24, 0.85, 1.85)
+	var any_rail: bool = false
 	for sgn: float in [-1.0, 1.0]:
 		var step_x: float = sgn * 0.74
+		var p_front := f * Vector3(step_x, 0.48, 0.90)
+		var p_back := f * Vector3(step_x, 0.66, 0.42)
+		var p_wing_outer := f * Vector3(sgn * (0.76 + wing_w), 0.80, 0.42)
+		var p_wing_mid := f * Vector3(sgn * (0.76 + wing_w * 0.5), 0.80, 0.42)
+		if not (_is_clear_of_buildings(Vector2(p_front.x, p_front.z), BLDG_OBB_MARGIN_M)
+				and _is_clear_of_buildings(Vector2(p_back.x, p_back.z), BLDG_OBB_MARGIN_M)
+				and _is_clear_of_buildings(Vector2(p_wing_mid.x, p_wing_mid.z), BLDG_OBB_MARGIN_M)
+				and _is_clear_of_buildings(Vector2(p_wing_outer.x, p_wing_outer.z), BLDG_OBB_MARGIN_M)):
+			_note_obb_reject("obb_rejected_railings")
+			continue
+		any_rail = true
 		# Step-flank handrail post + angled handrail
-		_push_box(q, f * Transform3D(Basis.from_scale(Vector3(0.08, 0.96, 0.08)), Vector3(step_x, 0.48, 0.68)), rail_col, rail_rough, rail_metal, rail_pat)
-		_push_box(q, f * Transform3D(Basis.from_scale(Vector3(0.08, 1.04, 0.08)), Vector3(step_x, 0.66, 0.18)), rail_col, rail_rough, rail_metal, rail_pat)
+		_push_box(q, f * Transform3D(Basis.from_scale(Vector3(0.08, 0.96, 0.08)), Vector3(step_x, 0.48, 0.90)), rail_col, rail_rough, rail_metal, rail_pat)
+		_push_box(q, f * Transform3D(Basis.from_scale(Vector3(0.08, 1.04, 0.08)), Vector3(step_x, 0.66, 0.42)), rail_col, rail_rough, rail_metal, rail_pat)
 		var hand_rot := Basis(Vector3.RIGHT, 0.26)
-		_push_box(q, f * Transform3D(hand_rot * Basis.from_scale(Vector3(0.06, 0.055, 0.56)), Vector3(step_x, 1.03, 0.43)), rail_col, rail_rough, rail_metal, rail_pat)
+		_push_box(q, f * Transform3D(hand_rot * Basis.from_scale(Vector3(0.06, 0.055, 0.54)), Vector3(step_x, 1.03, 0.66)), rail_col, rail_rough, rail_metal, rail_pat)
 
 		# Horizontal porch wing balustrade + balusters
 		var wing_cx: float = sgn * (0.76 + wing_w * 0.5)
-		_push_box(q, f * Transform3D(Basis.from_scale(Vector3(wing_w, 0.06, 0.07)), Vector3(wing_cx, 1.12, 0.18)), rail_col, rail_rough, rail_metal, rail_pat)
-		_push_box(q, f * Transform3D(Basis.from_scale(Vector3(wing_w, 0.05, 0.06)), Vector3(wing_cx, 0.46, 0.18)), rail_col, rail_rough, rail_metal, rail_pat)
+		_push_box(q, f * Transform3D(Basis.from_scale(Vector3(wing_w, 0.06, 0.07)), Vector3(wing_cx, 1.12, 0.42)), rail_col, rail_rough, rail_metal, rail_pat)
+		_push_box(q, f * Transform3D(Basis.from_scale(Vector3(wing_w, 0.05, 0.06)), Vector3(wing_cx, 0.46, 0.42)), rail_col, rail_rough, rail_metal, rail_pat)
 		var n_bal: int = maxi(2, int(wing_w / 0.34))
 		for bi in range(n_bal):
 			var bx: float = sgn * (0.94 + float(bi) * (wing_w - 0.32) / maxf(1.0, float(n_bal - 1)))
+			var bw := f * Vector3(bx, 0.79, 0.42)
+			if not _is_clear_of_buildings(Vector2(bw.x, bw.z), BLDG_OBB_MARGIN_M):
+				continue
 			if iron_style:
-				_push_cyl(q, f * Transform3D(Basis.from_scale(Vector3(0.022, 0.64, 0.022)), Vector3(bx, 0.79, 0.18)), rail_col, rail_rough, rail_metal)
+				_push_cyl(q, f * Transform3D(Basis.from_scale(Vector3(0.022, 0.64, 0.022)), Vector3(bx, 0.79, 0.42)), rail_col, rail_rough, rail_metal)
 			else:
-				_push_box(q, f * Transform3D(Basis.from_scale(Vector3(0.036, 0.64, 0.036)), Vector3(bx, 0.79, 0.18)), rail_col, rail_rough, 0.0, 1.0)
-	stats["porch_railings"] += 1
+				_push_box(q, f * Transform3D(Basis.from_scale(Vector3(0.036, 0.64, 0.036)), Vector3(bx, 0.79, 0.42)), rail_col, rail_rough, 0.0, 1.0)
+	if any_rail:
+		stats["porch_railings"] += 1
 
 	# Flanking terracotta or cedar porch planters with lush PNW fern/boxwood foliage & floral pops!
 	var use_cedar_box: bool = (lot_hash % 2 == 1)
@@ -953,7 +1082,11 @@ func _add_craftsman_porch(q: QuadChunk, f: Transform3D, front_w: float, lot_hash
 	var blm_col: Color = BLOOM_COLS[(lot_hash / 2) % BLOOM_COLS.size()]
 	for sgn: float in [-1.0, 1.0]:
 		var px: float = sgn * 1.04
-		var pz: float = 0.54
+		var pz: float = 0.74
+		var pl_w := f * Vector3(px, 0.25, pz)
+		if not _is_clear_of_buildings(Vector2(pl_w.x, pl_w.z), BLDG_OBB_MARGIN_M + 0.20):
+			_note_obb_reject("obb_rejected_planters")
+			continue
 		if use_cedar_box:
 			_push_box(q, f * Transform3D(Basis.from_scale(Vector3(0.36, 0.38, 0.36)), Vector3(px, 0.19, pz)), COL_CEDAR, 0.78, 0.0, 1.0)
 		else:
@@ -1065,6 +1198,9 @@ func _build_tree_root_wells(inst: Dictionary) -> void:
 				continue
 			var q: QuadChunk = _quad_for(tx, tz)
 			var well_s: float = clampf(clr * 0.95, 1.15, 1.75)
+			if not _is_strip_clear_of_buildings(pt, Vector2(1.0, 0.0), Vector2(0.0, 1.0), well_s, well_s, BLDG_OBB_MARGIN_M):
+				_note_obb_reject("obb_rejected_bark")
+				continue
 			_add_draped_strip(q.bark, q.origin, pt, Vector2(1.0, 0.0), Vector2(0.0, 1.0), well_s, well_s, BARK_LIFT_M, 1)
 			count += 1
 			stats["tree_wells"] += 1
@@ -1142,6 +1278,12 @@ func _add_mm_node(parent: Node3D, node_name: String, mesh: Mesh, items: Array, c
 	var mmi := MultiMeshInstance3D.new()
 	mmi.name = node_name
 	mmi.multimesh = mm
+	if DisplayServer.get_name() == "headless":
+		var tfs: Array = []
+		tfs.resize(items.size())
+		for i in range(items.size()):
+			tfs[i] = items[i][0]
+		mmi.set_meta(&"instance_transforms", tfs)
 	mmi.material_override = _prop_mat
 	mmi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	mmi.visibility_range_end = cull

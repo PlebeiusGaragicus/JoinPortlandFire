@@ -1327,6 +1327,8 @@ func _emit_tactical_report(key: String, role_name: String, message: String, spea
 
 # --- Grounding, Spatial Building/Road Clearance & Scene Sibling Queries -----------------------------------------
 
+var _cached_collision_streamer: Node = null
+
 func _ground_y(x: float, z: float) -> float:
 	var z0 := world_data.st9_z0 if world_data != null else 48.60
 	# Station 9 Bay 1/2 interior floor slab
@@ -1335,11 +1337,22 @@ func _ground_y(x: float, z: float) -> float:
 	# Station 9 South Living Wing interior floor slab
 	if x >= -25.1 and x <= 2.9 and z >= -0.9 and z <= 8.1:
 		return z0 + 0.16
+	var fallback_y := z0 + 0.08
 	if world_data != null:
 		if world_data.has_method("terrain_height_at"):
-			return float(world_data.call("terrain_height_at", x, z))
-		return world_data.sample_walk_height(x, z)      # boots on the asphalt, not on the DEM below it
-	return z0 + 0.08
+			fallback_y = float(world_data.call("terrain_height_at", x, z))
+		else:
+			fallback_y = world_data.sample_walk_height(x, z)
+	# V16 Phase 1: align crewmate boots to raised PBOT sidewalks & crowned arterial roads!
+	if _cached_collision_streamer == null or not is_instance_valid(_cached_collision_streamer):
+		var p := get_parent()
+		if p != null:
+			var cs: Variant = p.get("collision_streamer")
+			if cs is Node and is_instance_valid(cs):
+				_cached_collision_streamer = cs as Node
+	if _cached_collision_streamer != null and _cached_collision_streamer.has_method("sample_walkable_surface"):
+		return float(_cached_collision_streamer.call("sample_walkable_surface", x, z, fallback_y))
+	return fallback_y
 
 
 func _ensure_building_index() -> void:

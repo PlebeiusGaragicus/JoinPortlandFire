@@ -8,6 +8,8 @@ extends Node3D
 ##     sit_bench, film_emergency, cover_ears_siren, flee_sprint, and proactive dive_dodge.
 ##   - Real Jolt Physics ragdolls launch on vehicle, tool, or falling-tree impacts (no driving through NPCs!),
 ##     capped at 6 simultaneous active ragdolls with automatic settling freeze and [E] ALS first-aid stabilization.
+##   - V16: every path, spawn and step is kept 0.55 m clear of every building footprint (see `stats`), cyclists stop only
+##     behind the stop bar, and dogs & cats are skinned 18-bone animals with their own moods.
 ##   - People & cyclists are AnimatableBody3D on Layer 5 (collision_layer = 16). Cats & crows have no collision.
 
 signal civilian_struck(npc_name: String, pos: Vector3, cause: String, speed_mps: float, is_player_fault: bool)
@@ -51,6 +53,31 @@ const INSTANCES_JSON := "res://data/sim_v4_instances.json"
 const BUILDING_MARGIN := 0.55         # shoulder room kept between a patrol line and any wall
 const MAX_CURB_SHIFT := 1.2           # how far a patrol may squeeze toward the curb to pass a building
 const MIN_PATROL_LEN := 36.0
+const WALL_CELL := 32.0
+const WALL_REACH := 3.2               # sideways distance from a path at which walls are still looked at
+const WALL_OPEN := 50.0               # "no wall on this side"
+const WALL_GUARD_DIST := 95.0         # per-tick wall check within this distance of the camera
+## Cyclists & signals, metres from the junction centre
+const CYC_STOP_MIN := 7.5             # closer than this a rider is in the junction and keeps going
+const CYC_STOP_MAX := 16.5
+const CYC_STOP_AT := 12.4             # where the rider's centre waits: front wheel behind the crosswalk
+const CYC_CLEAR_PAST := 10.0          # the junction is behind us
+## Pets
+const PET_FEAR_DIST := 30.0           # sirens & fire
+const PET_NOTICE_DIST := 6.0          # the player
+const PET_CALM_SEC := 2.5
+const PET_MARGIN := 0.55
+const PET_CURB := 1.55                # dogs on a leash stay this close to the sidewalk line, off the asphalt
+const LEASH_LEN := 1.9
+enum PetAct { MOVE, LOOK, SNIFF, SIT, GROOM, ALERT, FLEE, COWER }
+enum { PB_HIPS = 0, PB_CHEST = 1, PB_NECK = 2, PB_HEAD = 3, PB_EAR_L = 4, PB_EAR_R = 5, PB_TAIL = 6, PB_LEGS = 10 }
+const PET_BONES: Array[String] = ["Hips", "Chest", "Neck", "Head", "Ear_L", "Ear_R", "Tail_0", "Tail_1", "Tail_2", "Tail_3",
+	"Leg_FL", "Paw_FL", "Leg_FR", "Paw_FR", "Leg_BL", "Paw_BL", "Leg_BR", "Paw_BR"]
+const PET_PARENTS: Array[int] = [-1, 0, 1, 2, 3, 3, 0, 6, 7, 8, 1, 10, 1, 12, 0, 14, 0, 16]
+## Phase offsets for FL, FR, BL, BR
+const DOG_TROT: Array[float] = [0.0, 0.5, 0.5, 0.0]
+const CAT_WALK: Array[float] = [0.25, 0.75, 0.0, 0.5]
+const GALLOP: Array[float] = [0.0, 0.10, 0.52, 0.62]
 
 # V11 City-Wide Pedestrian Bubble Streaming + GTA Interactive NPCs
 const PED_STREAM_INTERVAL := 1.4      # seconds between amortized sidewalk streaming passes
@@ -165,13 +192,9 @@ const FOREARM := 0.29
 const HIP_SWING := 0.52
 const ARM_SWING := 0.40
 const JOG_SWING := 0.72
-const DOG_LEG := 0.345
-const DOG_STEP := 0.42
 const DOG_COLLAR := Vector3(0.0, 0.50, -0.285)
 const DOG_AHEAD := 0.95
 const DOG_RIGHT := 0.55
-const CAT_LEG := 0.172
-const CAT_HIP := Vector3(0.0, 0.180, 0.130)
 const BIKE_WHEEL_R := 0.34
 const BIKE_CRANK := 0.17
 const BIKE_BB := Vector2(0.29, 0.06)      # bottom bracket (y, z)
@@ -309,7 +332,8 @@ const CYCLIST_ROUTES := [
 	["taylor_e", 0, -32.0, 470.0, 1.7, 2, 4.4, false],
 	["hawthorne", 0, -610.0, 450.0, 5.15, 4, 5.4, true],
 	["belmont", 0, -600.0, 430.0, 4.90, 4, 5.3, true],
-	["chavez", 1, -900.0, 430.0, 6.75, 4, 5.6, true],
+	# Chavez turns around mid-block at both ends, and stays south of Belmont: from there to SE Alder the buildings stand in the bike line.
+	["chavez", 1, -600.0, 394.0, 6.75, 4, 5.6, true],
 	["laurelhurst_promenade", 0, -612.0, -286.0, 0.75, 2, 3.4, false],
 ]
 
@@ -319,6 +343,12 @@ const CAT_SPOTS := [
 	["se_40th_n", 1, -240.0, 7.35], ["se_40th_n", 1, -350.0, -7.35], ["se_40th_s", 1, -60.0, 7.35], ["se_40th_s", 1, 90.0, -7.35],
 	["hawthorne", 0, -182.0, 9.05], ["hawthorne", 0, 118.0, -9.05],
 	["belmont", 0, -300.0, 9.05], ["belmont", 0, 130.0, -8.25],
+]
+## Neighbourhood dogs off the leash, in the same form as CAT_SPOTS.
+const DOG_SPOTS := [
+	["chavez", 1, 96.0, 10.15], ["chavez", 1, -58.0, -10.15], ["chavez", 1, 250.0, -10.15],
+	["se_40th_n", 1, -290.0, 7.35], ["se_40th_s", 1, 30.0, 7.35], ["se_40th_s", 1, 150.0, -7.35],
+	["hawthorne", 0, 210.0, 9.05], ["belmont", 0, 210.0, -8.25],
 ]
 ## Stone retaining walls on the west side of SE 39th, opposite Station 9: [from z, to z].
 const CAT_WALLS := [[1.3, 11.1], [-8.3, -3.3], [-14.9, -9.7]]
@@ -348,15 +378,12 @@ class Rig:
 	var leg_r: Node3D
 	var shin_l: Node3D
 	var shin_r: Node3D
-	var quad: Array[Node3D] = []              # FL, FR, BL, BR
-	var quad_rest: Array[Vector3] = []
+	var leg_l_rest: Vector3 = Vector3.ZERO
 	var wheel_f: Node3D
 	var wheel_r: Node3D
 	var crank: Node3D
 	var wing_l: Node3D
 	var wing_r: Node3D
-	var head_rest: Vector3 = Vector3.ZERO
-	var tail_rest: Vector3 = Vector3.ZERO
 	var meshes: Array[MeshInstance3D] = []
 	var tier: int = -1                        # 0 = animated + shadow, 1 = animated, 2 = drawn only, 3 = hidden
 
@@ -388,6 +415,11 @@ class CityNPC:
 	var dog: Node3D
 	var dog_rig: Rig
 	var dog_size: float = 1.0
+	var pet: Pet
+	var still_t: float = 0.0                # how long the owner of a dog has been standing
+	var curb_wait: float = 0.0              # a dog-walker's halt at the corner before turning back
+	var wall_slide: bool = false            # currently held off a wall by _guard_npc()
+	var wall_lean: bool = false             # currently held off a wall by the path's own limits
 	var leash: MeshInstance3D
 	# TriMet riders only
 	var ride: Ride = Ride.NONE
@@ -507,25 +539,79 @@ class CityCyclist:
 	var gates: PackedFloat32Array = PackedFloat32Array()   # arc lengths where an arterial U-turn begins
 	var gate_wait: float = 0.0
 	var gate_open: int = -1
+	var clearing_intersection: bool = false # past the stop bar: no signal stops us until we are out the far side
+	var clear_s: float = 0.0                # arc length of the junction being cleared
+	var at_red: bool = false
+	var foot_down: float = 0.0              # 0 = riding, 1 = standing with the left foot on the road
+	var wall_slide: bool = false
 	var npc_name: String = ""
 	var injured: bool = false
 	var ragdoll: RagdollInstance = null
 
 
-class StreetCat:
+## One species: skinned mesh, bind pose and proportions, shared by all its animals.
+class PetModel:
+	var is_cat: bool = false
+	var mesh: ArrayMesh
+	var skin: Skin
+	var rest: PackedVector3Array = PackedVector3Array()    # bone origins in model space
+	var front_len: float = 0.0
+	var hind_len: float = 0.0
+	var reach: float = 0.0                  # shoulder to hip
+	var tail_dir: Vector3 = Vector3.BACK
+	var tail_len: float = 0.2
+
+
+class Pet:
 	var root: Node3D
 	var rig: Rig
+	var skel: Skeleton3D
+	var model: PetModel
+	var size: float = 1.0
+	var pos: Vector3 = Vector3.ZERO         # world position
+	var yaw: float = 0.0
+	var speed: float = 0.0                  # actual ground speed, drives the gait
+	var mood: float = 0.0
+	var act: PetAct = PetAct.MOVE
+	var act_t: float = 0.0
+	var threat: Vector3 = Vector3.INF
+	var calm_t: float = 0.0
+	var scares: int = 0
+	# Posture, each 0..1
+	var sit: float = 0.0
+	var sniff: float = 0.0
+	var groom: float = 0.0
+	var alert: float = 0.0
+	var crouch: float = 0.0
+	var gallop: float = 0.0
+	var paw: float = 0.0
+	var tilt: float = 0.0
+	var paw_up: bool = false
+	var stalk: bool = false
+	# Gait, tail, head & voice
+	var phase: float = 0.0
+	var duty: float = 0.6                   # share of the cycle a paw spends on the ground
+	var sweep: float = 0.1                  # half the distance it travels there
+	var tail_t: float = 0.0
+	var look_yaw: float = 0.0
+	var look_pitch: float = 0.0
+	var head_yaw: float = 0.0
+	var head_pitch: float = 0.0
+	var bark: float = 0.0
+	var next_bark: float = 0.0
+	var barks: int = 0
+	var wall_slide: bool = false
+	# On a leash
+	var placed: bool = false
+	var vel: Vector2 = Vector2.ZERO
+	var collar: Vector3 = Vector3.ZERO      # model space
+	# Roaming
 	var path: TrafficManager.LanePath
 	var dodge: PackedFloat32Array
 	var s: float = 0.0
 	var heading: int = 1
-	var speed: float = 0.4
-	var cur_speed: float = 0.0
-	var yaw: float = 0.0
-	var phase: float = 0.0
-	var sit: float = 0.0                    # 0 = prowling, 1 = seated
-	var seated: bool = false
-	var timer: float = 0.0
+	var pace: float = 0.4
+	var go: float = 0.0
 
 
 class GroundCrow:
@@ -548,18 +634,31 @@ var engine9_ref: Engine9Controller
 var traffic_ref: TrafficManager
 var npcs: Array[CityNPC] = []
 var cyclists: Array[CityCyclist] = []
-var cats: Array[StreetCat] = []
+var cats: Array[Pet] = []
+var dogs: Array[Pet] = []             # neighbourhood dogs; those on a leash are CityNPC.pet
 var crows: Array[GroundCrow] = []
 var bus_stops: Array[BusStop] = []
 ## Running totals, handy for the HUD and for tests.
 var boarded_total: int = 0
 var alighted_total: int = 0
+## Live wall telemetry. wall_clips_prevented counts each time somebody headed for a wall and was kept out of it.
+var stats: Dictionary = {"wall_clips_prevented": 0, "runtime_pushouts": 0, "waypoints_corrected": 0, "spawns_corrected": 0}
 
 var _probe: TrafficManager.SurfaceProbe       # sidewalks & roads
 var _ground: TrafficManager.SurfaceProbe      # lawns & trails
 var _hero: TrafficManager.SurfaceProbe        # Station 9 site
 var _obstacles: PackedVector2Array = PackedVector2Array()
-var _buildings: Array = []            # [centre: Vector2, half extents: Vector2, yaw, bounding radius]
+var _wall_boxes: PackedFloat32Array = PackedFloat32Array()    # per building: centre x, z, half u, half v, cos & sin of its yaw
+var _wall_cells: Dictionary = {}      # Vector2i -> Array of building indices
+var _path_room: Dictionary = {}       # LanePath -> [lowest, highest] sideways offset per point
+var _path_signals: Dictionary = {}    # LanePath -> Array of [arc length, signal index]
+var _pet_models: Dictionary = {}      # model path -> PetModel
+var _fire_points: PackedVector3Array = PackedVector3Array()
+var _runners: PackedVector3Array = PackedVector3Array()
+var _player_ref: Node3D = null
+var _player_pos: Vector3 = Vector3.INF
+var _player_speed: float = 0.0
+var _last_bark_time: float = -10.0
 var _walls: PackedVector3Array = PackedVector3Array()
 var _scenes: Dictionary = {}          # model path -> PackedScene
 var _mats: Dictionary = {}            # "slot|colour" -> shared tinted material, so characters keep batching
@@ -602,6 +701,7 @@ var _ragdoll_phys_mat: PhysicsMaterial = null
 var _thud_wav: AudioStreamWAV = null
 var _gasp_wav: AudioStreamWAV = null
 var _horn_wav: AudioStreamWAV = null
+var _bark_wav: AudioStreamWAV = null
 var _impact_audio_pool: Array[AudioStreamPlayer3D] = []
 var _audio_pool_i: int = 0
 var _is_raining: bool = false
@@ -628,6 +728,8 @@ func spawn_living_npcs(wd: WorldData, e9: Engine9Controller = null, traffic_mgr_
 	if world_data == null:
 		return
 	_stream_patrols.clear()
+	_path_room.clear()
+	_path_signals.clear()
 	_load_obstacles()
 	_probe = TrafficManager.SurfaceProbe.new()
 	_probe.add_glb("res://assets_v4/pbot_sidewalks_v4.glb")
@@ -655,6 +757,8 @@ func spawn_living_npcs(wd: WorldData, e9: Engine9Controller = null, traffic_mgr_
 			_spawn_cyclists(row)
 	if _scenes.has(CAT_MODEL):
 		_spawn_cats()
+	if _scenes.has(DOG_MODEL):
+		_spawn_yard_dogs()
 	if _scenes.has(CROW_MODEL):
 		for row: Array in CROW_FLOCKS:
 			_spawn_crows(row)
@@ -663,23 +767,28 @@ func spawn_living_npcs(wd: WorldData, e9: Engine9Controller = null, traffic_mgr_
 	_ground = null
 	_hero = null
 	_obstacles.clear()
-	_buildings.clear()
 	_walls.clear()
 	for n in npcs:
 		_place(n)
+		_guard_npc(n)
 		if n.skeleton != null:
 			_update_skeleton_animation(n, 0.016)
 		else:
 			_pose_person(n)
+		if n.pet != null:
+			_step_leash_dog(n, 0.0)
+	stats["spawns_corrected"] = stats["wall_clips_prevented"]
+	stats["wall_clips_prevented"] = 0
+	stats["runtime_pushouts"] = 0
 	var c := population()
-	print("  LivingCityNPCManager V15: %d Skeleton3D citizens (%d motion clips), %d dog-walkers, %d riders at %d TriMet stops (+%d on buses), %d cyclists, %d cats, %d crows" % [
-		c["walkers"] + c["joggers"], _loaded_clip_names.size(), c["dog_walkers"], c["waiting"], bus_stops.size(), c["aboard"], c["cyclists"], c["cats"], c["crows"]])
+	print("  LivingCityNPCManager V15: %d Skeleton3D citizens (%d motion clips), %d dog-walkers, %d riders at %d TriMet stops (+%d on buses), %d cyclists, %d cats, %d yard dogs, %d crows (%d building footprints solid)" % [
+		c["walkers"] + c["joggers"], _loaded_clip_names.size(), c["dog_walkers"], c["waiting"], bus_stops.size(), c["aboard"], c["cyclists"], c["cats"], dogs.size(), c["crows"], _wall_boxes.size() / 6])
 
 
 ## Head count by role, e.g. {"walkers": 118, "dog_walkers": 28, ...}.
 func population() -> Dictionary:
 	var c := {"walkers": 0, "joggers": 0, "dog_walkers": 0, "dogs": 0, "waiting": 0, "aboard": 0, "riders_moving": 0,
-		"cyclists": cyclists.size(), "cats": cats.size(), "crows": crows.size()}
+		"cyclists": cyclists.size(), "cats": cats.size(), "yard_dogs": dogs.size(), "crows": crows.size()}
 	for n in npcs:
 		if n.dog != null:
 			c["dogs"] += 1
@@ -883,6 +992,8 @@ func _init_ragdoll_resources() -> void:
 		_thud_wav = _make_procedural_wav(0.28, 0)
 		_gasp_wav = _make_procedural_wav(0.26, 1)
 		_horn_wav = _make_procedural_wav(0.32, 2)
+	if _bark_wav == null:
+		_bark_wav = _make_procedural_wav(0.20, 3)
 	if _impact_audio_pool.is_empty():
 		for i in range(3):
 			var ap := AudioStreamPlayer3D.new()
@@ -895,7 +1006,7 @@ func _init_ragdoll_resources() -> void:
 
 
 func _make_procedural_wav(dur_s: float, kind: int) -> AudioStreamWAV:
-	## Zero-dependency procedural PCM WAV (kind 0 = body/hood impact thud, 1 = startled vocal gasp, 2 = car horn).
+	## Zero-dependency procedural PCM WAV (kind 0 = body/hood impact thud, 1 = startled vocal gasp, 2 = car horn, 3 = dog bark).
 	const RATE := 22050
 	var n_samples := int(dur_s * float(RATE))
 	var pcm := PackedByteArray()
@@ -917,6 +1028,11 @@ func _make_procedural_wav(dur_s: float, kind: int) -> AudioStreamWAV:
 			var env := sin(minf(u, 1.0) * PI) * exp(-t * 6.5)
 			var f0 := lerpf(320.0, 490.0, u)
 			s = (sin(TAU * f0 * t) * 0.45 + sin(TAU * f0 * 2.15 * t) * 0.25 + white * 0.28) * env * 0.75
+		elif kind == 3:
+			# Single gruff bark: a sharp falling growl
+			var env := smoothstep(0.0, 0.012, t) * exp(-t * 17.0)
+			var f0 := lerpf(430.0, 210.0, minf(u * 1.5, 1.0))
+			s = (sin(TAU * f0 * t) * 0.55 + sin(TAU * f0 * 2.02 * t) * 0.35 + sin(TAU * f0 * 3.1 * t) * 0.18 + white * 0.20) * env
 		else:
 			# Dual-tone Portland commuter car horn (400 Hz + 500 Hz)
 			var env := smoothstep(0.0, 0.02, t) * (1.0 - smoothstep(dur_s - 0.04, dur_s, t))
@@ -1072,15 +1188,8 @@ func _make_rig(model: String, tints: Dictionary, drop: Array = []) -> Rig:
 	r.crank = _limb(r, "Crank_Pedals")
 	r.wing_l = _limb(r, "Wing_L")
 	r.wing_r = _limb(r, "Wing_R")
-	for nm: String in ["Leg_FL", "Leg_FR", "Leg_BL", "Leg_BR"]:
-		var q := _limb(r, nm)
-		if q != null:
-			r.quad.append(q)
-			r.quad_rest.append(q.position)
-	if r.head != null:
-		r.head_rest = r.head.position
-	if r.tail != null:
-		r.tail_rest = r.tail.position
+	if r.leg_l != null:
+		r.leg_l_rest = r.leg_l.position
 	_collect_meshes(r.vis, r.meshes)
 	for mi in r.meshes:
 		mi.visibility_range_end = CULL_DIST
@@ -1147,8 +1256,14 @@ func _apply_skel_lod_visibility(n: CityNPC, d2_eye: float) -> void:
 			if n.anim_player != null and n.anim_player.is_playing():
 				n.anim_player.stop()
 				n.current_clip = ""
+		if n.dog != null and n.dog.visible:
+			n.dog.visible = false      # its mind is asleep too: never leave a motionless dog standing there
+			n.leash.visible = false
 	elif n.skel_far_hidden:
 		n.skel_far_hidden = false
+		if n.dog != null:
+			n.dog.visible = true
+			n.pet.placed = false
 		if n.pivot != null and n.body != null and n.body.visible:
 			n.pivot.visible = true
 
@@ -1166,13 +1281,11 @@ func _load_obstacles() -> void:
 		for e: Variant in (data.get(key, []) as Array):
 			if e is Array and (e as Array).size() >= 3:
 				_obstacles.append(Vector2(float(e[0]), float(e[2])))
-	# Building footprints [gx, gz, len_u, len_v, yaw, ...] around the patrolled streets.
-	var zone := Rect2(-680.0, -1260.0, 1180.0, 2620.0)
+	# Every building in the city, in the same numbers the collision streamer uses.
+	_wall_boxes.clear()
+	_wall_cells.clear()
 	for key: String in ["building_obbs", "walkin_colliders"]:
-		for e: Variant in (data.get(key, []) as Array):
-			if e is Array and (e as Array).size() >= 5 and zone.has_point(Vector2(float(e[0]), float(e[1]))):
-				var half := Vector2(float(e[2]), float(e[3])) * 0.5
-				_buildings.append([Vector2(float(e[0]), float(e[1])), half, float(e[4]), half.length()])
+		_index_walls(data.get(key, []) as Array)
 	for e: Variant in (data.get("retaining_walls", []) as Array):
 		if e is Array and (e as Array).size() >= 3 and absf(float(e[0]) - CAT_WALL_X) < 0.5:
 			_walls.append(Vector3(float(e[0]), float(e[1]), float(e[2])))
@@ -1193,6 +1306,216 @@ func _load_obstacles() -> void:
 	var cx := world_data.chavez_x
 	for q: Vector2 in [Vector2(cx - 9.0, -7.1), Vector2(cx - 9.0, -5.9), Vector2(cx - 8.6, -9.2), Vector2(cx - 8.4, 1.8), Vector2(cx - 8.6, 14.5), Vector2(cx + 8.8, -21.0)]:
 		_obstacles.append(q)
+
+
+# --- V16 building walls: 32 m spatial hash of every rotated footprint ---------------------------------------------
+
+func _index_walls(rows: Array) -> void:
+	## Same numbers as CollisionStreamer: [x, z, size u, size v, rotation.y], sizes never below 1.5 m.
+	for e: Variant in rows:
+		if not (e is Array) or (e as Array).size() < 5:
+			continue
+		var cx := float(e[0])
+		var cz := float(e[1])
+		var hx := maxf(1.5, float(e[2])) * 0.5
+		var hz := maxf(1.5, float(e[3])) * 0.5
+		var cs := cos(float(e[4]))
+		var sn := sin(float(e[4]))
+		var id := _wall_boxes.size() / 6
+		_wall_boxes.append_array(PackedFloat32Array([cx, cz, hx, hz, cs, sn]))
+		# Listed in every cell it can matter to, so that a query never looks further than its own cell.
+		var ex := absf(hx * cs) + absf(hz * sn) + WALL_REACH
+		var ez := absf(hx * sn) + absf(hz * cs) + WALL_REACH
+		for ix in range(floori((cx - ex) / WALL_CELL), floori((cx + ex) / WALL_CELL) + 1):
+			for iz in range(floori((cz - ez) / WALL_CELL), floori((cz + ez) / WALL_CELL) + 1):
+				var key := Vector2i(ix, iz)
+				if not _wall_cells.has(key):
+					_wall_cells[key] = []
+				(_wall_cells[key] as Array).append(id)
+
+
+func _wall_hit(p: Vector2, pad: float) -> int:
+	## Index of a building whose footprint, grown by `pad`, contains p. -1 in the open.
+	var ids: Variant = _wall_cells.get(Vector2i(floori(p.x / WALL_CELL), floori(p.y / WALL_CELL)))
+	if ids == null:
+		return -1
+	for id: int in (ids as Array):
+		var k := id * 6
+		var rx := p.x - _wall_boxes[k]
+		var rz := p.y - _wall_boxes[k + 1]
+		var cs := _wall_boxes[k + 4]
+		var sn := _wall_boxes[k + 5]
+		if absf(rx * cs - rz * sn) < _wall_boxes[k + 2] + pad and absf(rx * sn + rz * cs) < _wall_boxes[k + 3] + pad:
+			return id
+	return -1
+
+
+func _push_out(p: Vector2, pad: float) -> Vector2:
+	## Slide p out through the nearest wall face. Where buildings touch, take the nearest open ground instead.
+	var q := p
+	for _pass in range(4):
+		var id := _wall_hit(q, pad - 0.002)
+		if id < 0:
+			return q
+		var k := id * 6
+		var rx := q.x - _wall_boxes[k]
+		var rz := q.y - _wall_boxes[k + 1]
+		var cs := _wall_boxes[k + 4]
+		var sn := _wall_boxes[k + 5]
+		var lx := rx * cs - rz * sn
+		var lz := rx * sn + rz * cs
+		var ox := _wall_boxes[k + 2] + pad
+		var oz := _wall_boxes[k + 3] + pad
+		if ox - absf(lx) < oz - absf(lz):
+			lx = ox if lx >= 0.0 else -ox
+		else:
+			lz = oz if lz >= 0.0 else -oz
+		q = Vector2(_wall_boxes[k] + lx * cs + lz * sn, _wall_boxes[k + 1] - lx * sn + lz * cs)
+	if _wall_hit(q, pad - 0.002) < 0:
+		return q
+	var r := 0.5
+	while r < 90.0:
+		for a in range(24):
+			var c := p + Vector2.from_angle(TAU * float(a) / 24.0) * r
+			if _wall_hit(c, pad) < 0:
+				return c
+		r += 0.5
+	return p
+
+
+func _lane_room(p: Vector2, rt: Vector2, want: float) -> Vector2:
+	## Free sideways interval around p + rt * want, +/- WALL_OPEN where nothing is near. NAN when walls close it off.
+	var ids: Variant = _wall_cells.get(Vector2i(floori(p.x / WALL_CELL), floori(p.y / WALL_CELL)))
+	var out := Vector2(-WALL_OPEN, WALL_OPEN)
+	if ids == null:
+		return out
+	var cuts: Array[Vector2] = []
+	for id: int in (ids as Array):
+		var k := id * 6
+		var rx := p.x - _wall_boxes[k]
+		var rz := p.y - _wall_boxes[k + 1]
+		var cs := _wall_boxes[k + 4]
+		var sn := _wall_boxes[k + 5]
+		var o := Vector2(rx * cs - rz * sn, rx * sn + rz * cs)
+		var d := Vector2(rt.x * cs - rt.y * sn, rt.x * sn + rt.y * cs)
+		var t0 := -WALL_OPEN
+		var t1 := WALL_OPEN
+		for ax in range(2):
+			var h := _wall_boxes[k + 2 + ax] + BUILDING_MARGIN
+			if absf(d[ax]) < 1e-5:
+				if absf(o[ax]) >= h:
+					t1 = -INF
+				continue
+			var a := (-h - o[ax]) / d[ax]
+			var b := (h - o[ax]) / d[ax]
+			t0 = maxf(t0, minf(a, b))
+			t1 = minf(t1, maxf(a, b))
+		if t1 > t0 and t0 < WALL_REACH and t1 > -WALL_REACH:
+			cuts.append(Vector2(t0, t1))
+	if cuts.is_empty():
+		return out
+	var at := NAN
+	var tries := PackedFloat32Array([want])
+	for c in cuts:
+		tries.append(c.x - 0.001)
+		tries.append(c.y + 0.001)
+	for t in tries:
+		if absf(t - want) > WALL_REACH - 0.6 or (not is_nan(at) and absf(t - want) >= absf(at - want)):
+			continue
+		var open := true
+		for c in cuts:
+			if t > c.x and t < c.y:
+				open = false
+				break
+		if open:
+			at = t
+	if is_nan(at):
+		return Vector2(NAN, NAN)
+	for c in cuts:
+		if c.y <= at:
+			out.x = maxf(out.x, c.y)
+		else:
+			out.y = minf(out.y, c.x)
+	return out
+
+
+func _bake_room(path: TrafficManager.LanePath, dodge: PackedFloat32Array) -> void:
+	## How far anybody on this path may drift sideways before reaching a wall. Kept per path, read on every step.
+	var n := path.pts.size()
+	var lo := PackedFloat32Array()
+	var hi := PackedFloat32Array()
+	lo.resize(n)
+	hi.resize(n)
+	for i in range(n):
+		var want := dodge[i]
+		var room := _lane_room(Vector2(path.pts[i].x, path.pts[i].z), Vector2(-path.dirs[i].y, path.dirs[i].x), want)
+		if is_nan(room.x):
+			room = Vector2(want, want)
+		if want < room.x or want > room.y:
+			stats["waypoints_corrected"] += 1
+		lo[i] = room.x
+		hi[i] = room.y
+	var lo2 := lo.duplicate()
+	var hi2 := hi.duplicate()
+	for i in range(n):
+		for k in range(maxi(0, i - 2), mini(n, i + 3)):
+			lo2[i] = maxf(lo2[i], lo[k])
+			hi2[i] = minf(hi2[i], hi[k])
+		if lo2[i] > hi2[i]:
+			lo2[i] = lo[i]
+			hi2[i] = hi[i]
+	_path_room[path] = [lo2, hi2]
+
+
+func _room_at(path: TrafficManager.LanePath, s: float) -> Vector2:
+	var room: Variant = _path_room.get(path)
+	if room == null:
+		return Vector2(-WALL_OPEN, WALL_OPEN)
+	var lo: PackedFloat32Array = room[0]
+	var hi: PackedFloat32Array = room[1]
+	var i := path.seg_at(s)
+	var j := mini(i + 1, lo.size() - 1)
+	var t := path._seg_t(i, s)
+	return Vector2(lerpf(lo[i], lo[j], t), lerpf(hi[i], hi[j], t))
+
+
+func _guard_npc(n: CityNPC) -> void:
+	## Last line of defence for everything that leaves the baked corridor: dives, bus boarding, turns and staged positions.
+	var p := Vector2(n.body.position.x, n.body.position.z)
+	if _wall_hit(p, BUILDING_MARGIN - 0.03) < 0:
+		n.wall_slide = false
+		return
+	var q := _push_out(p, BUILDING_MARGIN)
+	n.body.position.x = q.x
+	n.body.position.z = q.y
+	if n.path != null and (n.ride == Ride.NONE or n.ride == Ride.STROLL) and n.dive_timer <= 0.0:
+		var d := n.path.dir_at(n.s)
+		n.lat = clampf(n.lat + (q - p).dot(Vector2(-d.y, d.x)), -2.2, 2.2)
+	if not n.wall_slide:
+		n.wall_slide = true
+		stats["wall_clips_prevented"] += 1
+		stats["runtime_pushouts"] += 1
+
+
+func _clear_runs(center: PackedVector2Array, shift: PackedFloat32Array) -> Array:
+	## Unblocked stretches of a sidewalk: [length, first index, last index, head count].
+	var runs: Array = []
+	var start := -1
+	for i in range(center.size() + 1):
+		var clear := i < center.size() and not is_nan(shift[i])
+		if clear and start < 0:
+			start = i
+		elif not clear and start >= 0:
+			var run_len := 0.0
+			for k in range(start, i - 1):
+				run_len += center[k].distance_to(center[k + 1])
+			runs.append([run_len, start, i - 1, 0])
+			start = -1
+	return runs
+
+
+func get_wall_stats() -> Dictionary:
+	return stats.duplicate()
 
 
 # --- Paths ------------------------------------------------------------------------------------------------------
@@ -1281,23 +1604,13 @@ func _curb_shift(path: TrafficManager.LanePath, curb_side: float) -> PackedFloat
 	var n := path.pts.size()
 	var raw := PackedFloat32Array()
 	raw.resize(n)
-	var lo := Vector2(INF, INF)
-	var hi := Vector2(-INF, -INF)
-	for p in path.pts:
-		lo = lo.min(Vector2(p.x, p.z))
-		hi = hi.max(Vector2(p.x, p.z))
-	var box := Rect2(lo, hi - lo)
-	var near: Array = []
-	for b: Array in _buildings:
-		if box.grow(float(b[3]) + 2.0).has_point(b[0]):
-			near.append(b)
 	for i in range(n):
 		var p := Vector2(path.pts[i].x, path.pts[i].z)
 		var rt := Vector2(-path.dirs[i].y, path.dirs[i].x) * curb_side
 		raw[i] = NAN
 		var sh := 0.0
 		while sh <= MAX_CURB_SHIFT + 0.01:
-			if not _in_building(p + rt * sh, near):
+			if _wall_hit(p + rt * sh, BUILDING_MARGIN) < 0:
 				raw[i] = sh * curb_side
 				break
 			sh += 0.3
@@ -1317,27 +1630,6 @@ func _curb_shift(path: TrafficManager.LanePath, curb_side: float) -> PackedFloat
 	return out
 
 
-func _in_building(p: Vector2, near: Array) -> bool:
-	for b: Array in near:
-		var rel: Vector2 = p - (b[0] as Vector2)
-		var reach: float = float(b[3]) + BUILDING_MARGIN
-		if rel.length_squared() > reach * reach:
-			continue
-		var q := rel.rotated(float(b[2]))
-		var half: Vector2 = b[1]
-		if absf(q.x) < half.x + BUILDING_MARGIN and absf(q.y) < half.y + BUILDING_MARGIN:
-			return true
-	return false
-
-
-func _near_buildings(lo: Vector2, hi: Vector2) -> Array:
-	var near: Array = []
-	for b: Array in _buildings:
-		if Rect2(lo, hi - lo).grow(float(b[3]) + 2.0).has_point(b[0]):
-			near.append(b)
-	return near
-
-
 func _clear_dodge(path: TrafficManager.LanePath, shift: PackedFloat32Array) -> PackedFloat32Array:
 	## Furniture sidestep, except that a pole never pushes anyone back into a wall they are already squeezing past.
 	var dodge := _bake_dodge(path)
@@ -1346,6 +1638,7 @@ func _clear_dodge(path: TrafficManager.LanePath, shift: PackedFloat32Array) -> P
 			dodge[i] = 0.0
 		elif absf(shift[i]) > 0.05:
 			dodge[i] = shift[i]
+	_bake_room(path, dodge)
 	return dodge
 
 
@@ -1358,18 +1651,7 @@ func _spawn_patrol(center: PackedVector2Array, off: float, walkers: int, dog_wal
 	# Split the block wherever a building closes the sidewalk completely.
 	var curb_side := -signf(off) if off != 0.0 else 1.0
 	var shift := _curb_shift(TrafficManager.LanePath.make_open(center, off), curb_side)
-	var runs: Array = []    # [length, first index, last index, head count]
-	var start := -1
-	for i in range(center.size() + 1):
-		var clear := i < center.size() and not is_nan(shift[i])
-		if clear and start < 0:
-			start = i
-		elif not clear and start >= 0:
-			var run_len := 0.0
-			for k in range(start, i - 1):
-				run_len += center[k].distance_to(center[k + 1])
-			runs.append([run_len, start, i - 1, 0])
-			start = -1
+	var runs := _clear_runs(center, shift)
 	if runs.is_empty():
 		push_warning("LivingCityNPCManager: a sidewalk patrol is fully blocked by buildings")
 		return
@@ -1456,6 +1738,16 @@ func _register_stream_patrol(path: TrafficManager.LanePath, dodge: PackedFloat32
 	})
 
 
+func _register_clear_stretches(center: PackedVector2Array, off: float) -> void:
+	## A streamed sidewalk, split wherever a building stands on it.
+	var shift := _curb_shift(TrafficManager.LanePath.make_open(center, off), -signf(off))
+	for r: Array in _clear_runs(center, shift):
+		if float(r[0]) < MIN_PATROL_LEN:
+			continue
+		var path := _bake_path(center.slice(r[1], int(r[2]) + 1), off)
+		_register_stream_patrol(path, _clear_dodge(path, shift.slice(r[1], int(r[2]) + 1)), [], false)
+
+
 func _build_outer_streaming_patrols() -> void:
 	## Pre-bakes outer FMA 09 corridor & neighborhood side-street sidewalk patrols (Stark, SE 50th, SE 30th,
 	## Glisan, outer Division/Hawthorne/Belmont, plus Richmond/Sunnyside/Buckman/Mt. Tabor collectors)
@@ -1464,9 +1756,7 @@ func _build_outer_streaming_patrols() -> void:
 		var center := _slice(_centerline(row[0], 2.5), row[1], row[2], row[3])
 		if center.size() < 4:
 			continue
-		var path := _bake_path(center, float(row[4]))
-		var dodge := _bake_dodge(path)
-		_register_stream_patrol(path, dodge, [], false)
+		_register_clear_stretches(center, float(row[4]))
 
 	if world_data == null:
 		return
@@ -1506,9 +1796,7 @@ func _build_outer_streaming_patrols() -> void:
 		if center.size() < 4:
 			continue
 		for sgn: float in [1.0, -1.0]:
-			var path := _bake_path(center, side_off * sgn)
-			var dodge := _bake_dodge(path)
-			_register_stream_patrol(path, dodge, [], false)
+			_register_clear_stretches(center, side_off * sgn)
 		added_streets += 1
 
 
@@ -1712,6 +2000,7 @@ func spawn_skeleton_citizen_at(world_pos: Vector3, yaw_rad: float = 0.0, role_na
 		n.social_role = SocialRole.BENCH_SIT
 		n.ride = Ride.WAIT
 	n.body.transform = Transform3D(Basis(Vector3.UP, yaw_rad), world_pos)
+	_guard_npc(n)
 	if n.skeleton != null:
 		_update_skeleton_animation(n, 0.016)
 	return n
@@ -1737,11 +2026,11 @@ func _attach_dog(n: CityNPC) -> void:
 	var coat: Array = DOG_COATS[_dog_i % DOG_COATS.size()]
 	_dog_i += 1
 	n.dog_size = float(coat[4]) * _rng.randf_range(0.96, 1.04)
-	n.dog = Node3D.new()
+	n.pet = _make_pet(DOG_MODEL, {"FurMain": coat[0], "FurLight": coat[1], "FurDark": coat[2], "Collar": coat[3]}, n.dog_size)
+	n.pet.act_t = _rng.randf_range(3.0, 14.0)
+	n.dog = n.pet.root
 	n.dog.name = "Dog"
-	n.dog_rig = _make_rig(DOG_MODEL, {"FurMain": coat[0], "FurLight": coat[1], "FurDark": coat[2], "Collar": coat[3]})
-	n.dog_rig.vis.scale = Vector3.ONE * n.dog_size
-	n.dog.add_child(n.dog_rig.vis)
+	n.dog_rig = n.pet.rig
 	n.body.add_child(n.dog)
 	n.leash = MeshInstance3D.new()
 	n.leash.name = "Leash"
@@ -1757,7 +2046,7 @@ func _spawn_cyclists(row: Array) -> void:
 	var center := _slice(_centerline(row[0], 2.0), row[1], row[2], row[3])
 	if center.size() < 8:
 		return
-	var path := TrafficManager.LanePath.make_loop(center, row[4])
+	var path := _bend_around_walls(TrafficManager.LanePath.make_loop(center, row[4]))
 	path.drape(world_data, _probe, 0.01, 0.06)
 	var count: int = row[5]
 	var group: Array = []
@@ -1793,6 +2082,39 @@ func _spawn_cyclists(row: Array) -> void:
 		_pose_cyclist(c)
 
 
+func _bend_around_walls(path: TrafficManager.LanePath) -> TrafficManager.LanePath:
+	## The same closed route, eased sideways wherever a footprint reaches into it. Point indices are unchanged.
+	var n := path.pts.size()
+	var shift := PackedFloat32Array()
+	shift.resize(n)
+	var hits := 0
+	for i in range(n):
+		var p := Vector2(path.pts[i].x, path.pts[i].z)
+		if _wall_hit(p, BUILDING_MARGIN) < 0:
+			continue
+		var room := _lane_room(p, Vector2(-path.dirs[i].y, path.dirs[i].x), 0.0)
+		if is_nan(room.x):
+			push_warning("LivingCityNPCManager: a building closes a cycle route at %s" % p)
+			continue
+		shift[i] = clampf(0.0, room.x + 0.05, room.y - 0.05)
+		hits += 1
+	if hits == 0:
+		return path
+	stats["waypoints_corrected"] += hits
+	var flat := PackedVector2Array()
+	for i in range(n):
+		var best := 0.0
+		for k in range(-8, 9):
+			var w := shift[posmod(i + k, n)] * (1.0 - smoothstep(1.5, 8.0, absf(float(k))))
+			if absf(w) > absf(best):
+				best = w
+		flat.append(Vector2(path.pts[i].x - path.dirs[i].y * best, path.pts[i].z + path.dirs[i].x * best))
+	var out := TrafficManager.LanePath.new()
+	out.closed = true
+	out._finish(flat)
+	return out
+
+
 func _loop_return_end(center: PackedVector2Array, off: float) -> int:
 	## Index of the last straight point before the second U-turn of LanePath.make_loop (out, arc, back, arc).
 	var arc := maxi(5, int(ceil(PI * off / 1.2))) - 1
@@ -1824,25 +2146,9 @@ func _spawn_cats() -> void:
 			lp.pts[i].y = tops[i]
 		_add_cat(lp, _zeros(lp.pts.size()))
 	for row: Array in CAT_SPOTS:
-		var center := _slice(_centerline(row[0], 1.0), row[1], float(row[2]) - 12.0, float(row[2]) + 12.0)
-		if center.size() < 8:
-			continue
-		var off: float = row[3]
-		var shift := _curb_shift(TrafficManager.LanePath.make_open(center, off), -signf(off))
-		# Keep the longest stretch that no building blocks.
-		var best_a := 0
-		var best_n := 0
-		var run := 0
-		for i in range(shift.size()):
-			run = 0 if is_nan(shift[i]) else run + 1
-			if run > best_n:
-				best_n = run
-				best_a = i - run + 1
-		if best_n < 6:
-			push_warning("LivingCityNPCManager: no room for a cat on %s at %.0f" % [row[0], row[2]])
-			continue
-		var path := _bake_path(center.slice(best_a, best_a + best_n), off)
-		_add_cat(path, _clear_dodge(path, shift.slice(best_a, best_a + best_n)))
+		var line := _roaming_line(row, 12.0)
+		if not line.is_empty():
+			_add_cat(line[0], line[1])
 
 
 func _zeros(n: int) -> PackedFloat32Array:
@@ -1851,36 +2157,73 @@ func _zeros(n: int) -> PackedFloat32Array:
 	return out
 
 
+func _spawn_yard_dogs() -> void:
+	for row: Array in DOG_SPOTS:
+		var line := _roaming_line(row, 14.0)
+		if line.is_empty():
+			continue
+		var coat: Array = DOG_COATS[(dogs.size() * 3 + 1) % DOG_COATS.size()]
+		var p := _make_pet(DOG_MODEL, {"FurMain": coat[0], "FurLight": coat[1], "FurDark": coat[2], "Collar": coat[3]}, float(coat[4]) * _rng.randf_range(0.94, 1.04))
+		p.root.name = "YardDog_%d" % dogs.size()
+		p.pace = _rng.randf_range(0.9, 1.5)
+		dogs.append(p)
+		_start_roaming(p, line[0], line[1])
+
+
+func _roaming_line(row: Array, reach: float) -> Array:
+	## [path, dodge] along the yard edge, on the longest stretch that no building blocks. Empty when there is no room.
+	var center := _slice(_centerline(row[0], 1.0), row[1], float(row[2]) - reach, float(row[2]) + reach)
+	if center.size() < 8:
+		return []
+	var off: float = row[3]
+	var shift := _curb_shift(TrafficManager.LanePath.make_open(center, off), -signf(off))
+	var best_a := 0
+	var best_n := 0
+	var run := 0
+	for i in range(shift.size()):
+		run = 0 if is_nan(shift[i]) else run + 1
+		if run > best_n:
+			best_n = run
+			best_a = i - run + 1
+	if best_n < 6:
+		push_warning("LivingCityNPCManager: no room for a pet on %s at %.0f" % [row[0], row[2]])
+		return []
+	var path := _bake_path(center.slice(best_a, best_a + best_n), off)
+	return [path, _clear_dodge(path, shift.slice(best_a, best_a + best_n))]
+
+
 func _add_cat(path: TrafficManager.LanePath, dodge: PackedFloat32Array) -> void:
 	var coat: Array = CAT_COATS[cats.size() % CAT_COATS.size()]
-	var c := StreetCat.new()
-	c.root = Node3D.new()
+	var c := _make_pet(CAT_MODEL, {"FurMain": coat[0], "FurLight": coat[1], "FurDark": coat[2], "Collar": coat[3], "LampWhite": Color("b9c26a")},
+		_rng.randf_range(0.92, 1.08))
 	c.root.name = "StreetCat_%d" % cats.size()
-	c.rig = _make_rig(CAT_MODEL, {"FurMain": coat[0], "FurLight": coat[1], "FurDark": coat[2], "Collar": coat[3], "LampWhite": Color("b9c26a")})
-	c.rig.vis.scale = Vector3.ONE * _rng.randf_range(0.92, 1.08)
-	c.root.add_child(c.rig.vis)
-	c.path = path
-	c.dodge = dodge
-	c.s = path.length * _rng.randf_range(0.2, 0.8)
-	c.heading = 1 if _rng.randf() < 0.5 else -1
-	c.speed = _rng.randf_range(0.34, 0.52)
-	c.seated = cats.size() % 2 == 1
-	c.sit = 1.0 if c.seated else 0.0
-	c.timer = _rng.randf_range(2.0, 9.0)
-	c.phase = _rng.randf() * TAU
-	var d := path.dir_at(c.s) * float(c.heading)
-	c.yaw = atan2(-d.x, -d.y)
-	add_child(c.root)
+	c.pace = _rng.randf_range(0.38, 0.58)
+	if cats.size() % 2 == 1:
+		c.act = PetAct.SIT if cats.size() % 4 == 1 else PetAct.GROOM
+		c.sit = 1.0
 	cats.append(c)
-	_step_cat(c, 0.0)
-	_pose_cat(c)
+	_start_roaming(c, path, dodge)
+
+
+func _start_roaming(p: Pet, path: TrafficManager.LanePath, dodge: PackedFloat32Array) -> void:
+	p.path = path
+	p.dodge = dodge
+	p.s = path.length * _rng.randf_range(0.2, 0.8)
+	p.heading = 1 if _rng.randf() < 0.5 else -1
+	p.act_t = _rng.randf_range(2.0, 9.0)
+	p.phase = _rng.randf()
+	var d := path.dir_at(p.s) * float(p.heading)
+	p.yaw = atan2(-d.x, -d.y)
+	p.pos = path.pos_at(p.s)
+	add_child(p.root)
+	_step_roamer(p, 0.0)
+	_pose_pet(p)
 
 
 func _spawn_crows(row: Array) -> void:
 	var mid := Vector2(row[0], row[1])
 	var ax := Vector2(row[2], row[3])
 	var half := Vector2(row[4], row[5])
-	var near := _near_buildings(mid - Vector2.ONE * half.length(), mid + Vector2.ONE * half.length())
 	for k in range(int(row[6])):
 		var c := GroundCrow.new()
 		# Each bird keeps to its own patch of the flock's area, so neighbours never land on each other.
@@ -1890,7 +2233,7 @@ func _spawn_crows(row: Array) -> void:
 				break
 			var u := clampf(cell + _rng.randf_range(-0.9, 0.9) / float(int(row[6])), -1.0, 1.0) * half.x
 			var p := mid + ax * u + Vector2(-ax.y, ax.x) * (_rng.randf_range(-1.0, 1.0) * half.y)
-			if _in_building(p, near):
+			if _wall_hit(p, BUILDING_MARGIN) >= 0:
 				continue
 			var clear := true
 			for o in _obstacles:
@@ -1975,6 +2318,7 @@ func _physics_process(delta: float) -> void:
 		_watch_buses(eye)
 	_stream_pedestrian_bubble(delta, eye)
 	_update_speech_bubbles(delta)
+	_refresh_pet_senses(eye, cam != null)
 	const SENSE_R2 := CODE3_SENSE_RADIUS * CODE3_SENSE_RADIUS
 	var has_cam := cam != null
 	for i in range(npcs.size()):
@@ -1985,6 +2329,8 @@ func _physics_process(delta: float) -> void:
 			n.dive_cooldown = maxf(0.0, n.dive_cooldown - delta)
 		if n.injured:
 			n.injured_timer += delta
+			if n.pet != null and n.dog.visible:
+				_step_leash_dog(n, delta)      # the dog stays by its owner
 			continue
 		var is_skel := n.skeleton != null
 		# V15-NPC-NIGHT-PERF-FIX pull per-frame squared distance once for skel distance-tiered LOD cadence
@@ -2071,6 +2417,10 @@ func _physics_process(delta: float) -> void:
 				_update_skeleton_animation(n, dt)
 		elif tier == 0 or (tier == 1 and (near_e9 or ((i + _tick) & 1) == 0)):
 			_pose_person(n)
+		if d2_eye < WALL_GUARD_DIST * WALL_GUARD_DIST:
+			_guard_npc(n)
+		if n.pet != null:
+			_step_leash_dog(n, dt)
 	for i in range(cyclists.size()):
 		var c := cyclists[i]
 		if c.injured:
@@ -2089,21 +2439,12 @@ func _physics_process(delta: float) -> void:
 		if every > 2 or (i + _tick) % 4 == 0:
 			_scan_road(c, delta * (float(every) if every > 2 else 4.0))
 		_place_cyclist(c, delta * float(every))
+		if not has_cam or c.body.position.distance_squared_to(eye) < WALL_GUARD_DIST * WALL_GUARD_DIST:
+			_guard_cyclist(c)
 		if tier == 0 or (tier == 1 and ((i + _tick) & 1) == 0):
 			_pose_cyclist(c)
-	for i in range(cats.size()):
-		var c := cats[i]
-		var tier := 1
-		if has_cam:
-			if c.rig.tier < 0 or ((i + _tick) & 3) == 0:
-				tier = _set_tier(c.rig, c.root, c.root.position.distance_squared_to(eye))
-			else:
-				tier = c.rig.tier
-		if tier == 3 or (tier == 2 and (i + _tick) % MID_STRIDE != 0):
-			continue    # a cat nobody can see may simply pause
-		_step_cat(c, delta * (float(MID_STRIDE) if tier == 2 else 1.0))
-		if tier == 0 or (tier == 1 and ((i + _tick) & 1) == 0):
-			_pose_cat(c)
+	_step_roamers(cats, delta, eye, has_cam)
+	_step_roamers(dogs, delta, eye, has_cam)
 	for i in range(crows.size()):
 		var c := crows[i]
 		var tier := 1
@@ -2114,6 +2455,21 @@ func _physics_process(delta: float) -> void:
 				tier = c.rig.tier
 		if tier < 2:
 			_step_crow(c, delta, eye if has_cam else Vector3.INF)
+
+
+func _step_roamers(list: Array[Pet], delta: float, eye: Vector3, has_cam: bool) -> void:
+	for i in range(list.size()):
+		var p := list[i]
+		var tier := 1
+		if has_cam:
+			if p.rig.tier < 0 or ((i + _tick) & 3) == 0:
+				tier = _set_tier(p.rig, p.root, p.pos.distance_squared_to(eye))
+			else:
+				tier = p.rig.tier
+		if tier == 3 or (tier == 2 and (i + _tick) % MID_STRIDE != 0):
+			continue    # an animal nobody can see may simply pause
+		_step_roamer(p, delta * (float(MID_STRIDE) if tier == 2 else 1.0))
+		_pose_pet(p)
 
 
 # --- Walking ----------------------------------------------------------------------------------------------------
@@ -2157,8 +2513,12 @@ func _look_around(n: CityNPC) -> void:
 	n.lat_target = _keep_right(n, passing)
 	if overtaking and not oncoming:
 		n.lat_target = -0.40 * float(n.heading)
+	if n.pet != null and n.pet.act == PetAct.FLEE:
+		# The dog drags its owner over to the far side of the sidewalk.
+		var d := n.path.dir_at(n.s)
+		n.lat_target = 0.75 * signf((n.pet.pos - n.pet.threat).dot(Vector3(-d.y, 0.0, d.x)))
 	n.paused = n.code3_yield or _engine9_in_the_way(n)
-	n.cur_speed = move_toward(n.cur_speed, 0.0, 1.4) if n.paused else move_toward(n.cur_speed, limit, 0.35)
+	n.cur_speed = move_toward(n.cur_speed, 0.0, 1.4) if n.paused or n.curb_wait > 0.0 else move_toward(n.cur_speed, limit, 0.35)
 
 
 func _update_code3_pedestrian(n: CityNPC, dx: float, dz: float, d2_e9: float, dt: float) -> void:
@@ -2238,6 +2598,13 @@ func _engine9_in_the_way(n: CityNPC) -> bool:
 
 
 func _walk(n: CityNPC, dt: float) -> void:
+	if n.curb_wait > 0.0:
+		n.curb_wait -= dt
+		n.cur_speed = move_toward(n.cur_speed, 0.0, 5.0 * dt)
+		if n.curb_wait <= 0.0:
+			n.heading = -n.heading
+			n.lat_target = _keep_right(n, false)
+		return
 	var want := _travel_yaw(n)
 	var err := wrapf(want - n.yaw, -PI, PI)
 	n.yaw = wrapf(n.yaw + clampf(err, -2.6 * dt, 2.6 * dt), -PI, PI)
@@ -2247,6 +2614,10 @@ func _walk(n: CityNPC, dt: float) -> void:
 	n.phase = fposmod(n.phase + stride * dt * PI / (n.step_len * n.size), TAU * 64.0)
 	n.lat = move_toward(n.lat, n.lat_target, 0.55 * dt * clampf(stride, 0.0, 1.0))
 	if (n.s >= n.s_hi and n.heading > 0) or (n.s <= n.s_lo and n.heading < 0):
+		if n.pet != null and n.ride == Ride.NONE:
+			n.curb_wait = _rng.randf_range(4.0, 8.0)      # wait at the corner while the dog sits
+			n.s = clampf(n.s, n.s_lo, n.s_hi)
+			return
 		n.heading = -n.heading
 		n.lat_target = _keep_right(n, false)
 		if n.ride == Ride.STROLL:
@@ -2277,6 +2648,17 @@ func _place(n: CityNPC) -> void:
 	elif n.stop != null:
 		# Down the curb to road level on the way to the bus, then up its step.
 		y += n.step_up - 0.15 * smoothstep(CURB_EDGE - 0.2, CURB_EDGE + 0.15, n.lat * n.stop.curb)
+	var room: Variant = _path_room.get(lp)
+	if room != null:
+		# Walls: glide along the baked limit instead of walking into the building.
+		var lo: PackedFloat32Array = room[0]
+		var hi: PackedFloat32Array = room[1]
+		var free := clampf(side, lerpf(lo[seg], lo[seg1], t), lerpf(hi[seg], hi[seg1], t))
+		var lean := absf(free - side) > 0.01
+		if lean and not n.wall_lean:
+			stats["wall_clips_prevented"] += 1
+		n.wall_lean = lean
+		side = free
 	n.body.transform = Transform3D(Basis(Vector3.UP, n.yaw), Vector3(p.x - d.y * side, y, p.z + d.x * side))
 
 
@@ -2443,51 +2825,6 @@ func _pose_person(n: CityNPC) -> void:
 	r.forearm_l.rotation.x = elbow_l
 	r.forearm_r.rotation.x = elbow_r
 	r.head.rotation = Vector3(n.head_pitch_cur, n.head_yaw_cur, 0.0)
-	if n.dog != null:
-		_pose_dog(n, gait, arm_r, elbow_r)
-
-
-func _quad_leg(r: Rig, i: int, angle: float, lift: float) -> void:
-	## Swing a paw about its shoulder or hip. `lift` shortens the leg so the paw clears the ground on the way forward.
-	r.quad[i].transform = Transform3D(Basis(Vector3.RIGHT, angle) * Basis.from_scale(Vector3(1.0, 1.0 - lift, 1.0)), r.quad_rest[i])
-
-
-func _pose_dog(n: CityNPC, gait: float, arm: float, elbow: float) -> void:
-	var r := n.dog_rig
-	var t := _time + n.mood
-	# Diagonal trot: front-left with back-right, front-right with back-left.
-	var ph := n.phase * (n.step_len / (DOG_STEP * n.dog_size))
-	var sw := sin(ph) * 0.50 * gait
-	var up_a := maxf(cos(ph), 0.0) * 0.16 * gait
-	var up_b := maxf(-cos(ph), 0.0) * 0.16 * gait
-	_quad_leg(r, 0, sw, up_a)
-	_quad_leg(r, 3, sw, up_a)
-	_quad_leg(r, 1, -sw, up_b)
-	_quad_leg(r, 2, -sw, up_b)
-	r.tail.rotation = Vector3(0.0, sin(t * 11.0) * 0.45, 0.0)
-	r.head.rotation = Vector3(sin(ph * 2.0) * 0.06 * gait + sin(t * 0.7) * 0.10, sin(t * 0.53) * 0.38, sin(t * 0.9) * 0.05)
-	# Follow the slope of the pavement under the dog instead of the walker's height.
-	var facing := Vector2(-sin(n.yaw), -cos(n.yaw)).dot(n.path.dir_at(n.s))
-	var ahead := DOG_AHEAD + sin(t * 0.6) * 0.06
-	var here := n.path.pos_at(n.s).y
-	var ground := n.path.pos_at(n.s + ahead * facing).y - here
-	var nose := n.path.pos_at(n.s + (ahead + 0.3) * facing).y - here
-	n.dog.position = Vector3(DOG_RIGHT, ground - DOG_LEG * n.dog_size * (1.0 - cos(sw)) * 0.6, -ahead)
-	n.dog.rotation = Vector3(atan2(nose - ground, 0.3) + sin(ph * 2.0) * 0.012 * gait, sin(t * 0.8) * 0.05, 0.0)
-	# Taut leash from the walker's hand to the collar.
-	var a: Vector3
-	if n.skeleton != null and n.bone_idx.has("Hand_R"):
-		var hand_p := n.skeleton.get_bone_global_pose(int(n.bone_idx["Hand_R"])).origin
-		a = n.pivot.transform * (hand_p * n.size)
-	else:
-		var hand := SHOULDER + Vector3(0.0, -UPPER_ARM * cos(arm) - FOREARM * cos(arm + elbow), -UPPER_ARM * sin(arm) - FOREARM * sin(arm + elbow))
-		a = n.pivot.transform * (hand * n.size)
-	var c := n.dog.transform * (DOG_COLLAR * n.dog_size)
-	var span := c - a
-	var len_m := maxf(span.length(), 0.05)
-	var up := span / len_m
-	var x := up.cross(Vector3.FORWARD if absf(up.z) < 0.9 else Vector3.RIGHT).normalized()
-	n.leash.transform = Transform3D(Basis(x, up * len_m, x.cross(up)), (a + c) * 0.5)
 
 
 # --- TriMet riders ----------------------------------------------------------------------------------------------
@@ -2740,6 +3077,90 @@ func _stroll(n: CityNPC) -> void:
 
 # --- Cyclists ---------------------------------------------------------------------------------------------------
 
+func _signals_on(path: TrafficManager.LanePath, ctrl: TrafficSignalController) -> Array:
+	## Where this route crosses signalised junctions: [arc length at the junction centre, signal index], once per direction.
+	if _path_signals.has(path):
+		return _path_signals[path]
+	var out: Array = []
+	var n := path.pts.size()
+	for k in range(ctrl.intersections.size()):
+		var c := Vector2(ctrl.intersections[k].pos.x, ctrl.intersections[k].pos.z)
+		for i in range(n):
+			var j := (i + 1) % n
+			var a := Vector2(path.pts[i].x, path.pts[i].z)
+			if a.distance_squared_to(c) > 16.0 * 16.0:
+				continue
+			var along := (c - a).dot(path.dirs[i])
+			var beyond := (c - Vector2(path.pts[j].x, path.pts[j].z)).dot(path.dirs[j])
+			if along >= 0.0 and beyond < 0.0 and absf((c - a).dot(Vector2(-path.dirs[i].y, path.dirs[i].x))) < 11.0:
+				out.append([path.cum[i] + along, k])
+	_path_signals[path] = out
+	return out
+
+
+func _signal_limit(c: CityCyclist, limit: float) -> float:
+	## Riders stop only behind the bar, 7.5-16.5 m before the junction centre. Anyone past it rides on until 10 m beyond.
+	c.at_red = false
+	if traffic_ref == null or traffic_ref.signal_ctrl == null:
+		return limit
+	var ctrl := traffic_ref.signal_ctrl
+	if c.clearing_intersection:
+		var past := c.path.wrap_s(c.s - c.clear_s)
+		if past >= CYC_CLEAR_PAST and past < c.path.length * 0.5:
+			c.clearing_intersection = false
+	for row: Array in _signals_on(c.path, ctrl):
+		var centre: float = row[0]
+		if c.clearing_intersection and centre == c.clear_s:
+			continue
+		var d := c.path.wrap_s(centre - c.s)
+		if d > CYC_STOP_MAX:
+			continue
+		if d < CYC_STOP_MIN:
+			c.clearing_intersection = true
+			c.clear_s = centre
+			continue
+		var f := c.path.dir_at(centre)
+		var axis := TrafficSignalController.Axis.NS if absf(f.y) >= absf(f.x) else TrafficSignalController.Axis.EW
+		var light: int = ctrl.intersections[int(row[1])].state_for(axis)
+		var room := d - CYC_STOP_AT
+		if light == TrafficSignalController.LightState.GREEN:
+			if not _exit_blocked(c, centre, f):
+				if room < -0.3 and c.cur_speed > 1.0:
+					c.clearing_intersection = true
+					c.clear_s = centre
+				continue
+		elif light == TrafficSignalController.LightState.YELLOW and c.cur_speed * c.cur_speed > 2.0 * 2.5 * maxf(room, 0.0) and c.cur_speed > 2.0:
+			# Too close to stop comfortably: carry on through, as a driver would.
+			c.clearing_intersection = true
+			c.clear_s = centre
+			continue
+		if c.cur_speed * c.cur_speed > 2.0 * 4.5 * (d - CYC_STOP_MIN):
+			c.clearing_intersection = true
+			c.clear_s = centre
+			continue
+		c.at_red = true
+		limit = minf(limit, sqrt(2.0 * 3.9 * maxf(room, 0.0)) if room > 0.06 else 0.0)
+	return limit
+
+
+func _exit_blocked(c: CityCyclist, centre: float, f: Vector2) -> bool:
+	## Nobody enters a junction they could not leave: somebody is standing in it or just past it, in our line.
+	for o: CityCyclist in c.others:
+		if o != c and not o.injured and o.cur_speed < 0.5:
+			var past := o.path.wrap_s(o.s - centre + 7.0)
+			if past < 7.0 + CYC_CLEAR_PAST + 2.0:
+				return true
+	var at := c.path.pos_at(centre)
+	var rt := Vector2(-f.y, f.x)
+	for v in traffic_ref.vehicles:
+		if v.cur_speed > 0.5:
+			continue
+		var rel := Vector2(v.body.position.x - at.x, v.body.position.z - at.z)
+		if absf(rel.dot(rt)) < v.half_wid + 0.36 and rel.dot(f) > -7.0 and rel.dot(f) < CYC_CLEAR_PAST + v.half_len + 2.0:
+			return true
+	return false
+
+
 func _scan_road(c: CityCyclist, dt: float) -> void:
 	## Target speed from riders and vehicles ahead, signals, Engine 9 and the U-turn gates.
 	var p := c.body.position
@@ -2756,10 +3177,6 @@ func _scan_road(c: CityCyclist, dt: float) -> void:
 	if traffic_ref != null and c.busy:
 		for v in traffic_ref.vehicles:
 			limit = minf(limit, _room_behind(p, f, rt, v.body.position, v.half_len, v.half_wid, v.cur_speed))
-		if traffic_ref.signal_ctrl != null:
-			var q := traffic_ref.signal_ctrl.query_signal_ahead(p, f)
-			if bool(q.get("should_stop", false)):
-				limit = minf(limit, TrafficManager._speed_for_gap(maxf(float(q["dist_m"]) - 7.6, 0.0), 0.0))
 		for g in range(c.gates.size()):
 			var ds := c.path.wrap_s(c.gates[g] - c.s)
 			if ds > 14.0 or c.gate_open == g:
@@ -2772,7 +3189,7 @@ func _scan_road(c: CityCyclist, dt: float) -> void:
 				if _road_clear(p, 60.0 if c.gate_wait < 30.0 else 32.0):
 					c.gate_open = g
 					c.gate_wait = 0.0
-	c.target = limit
+	c.target = _signal_limit(c, limit)
 
 
 func _room_behind(p: Vector3, f: Vector2, rt: Vector2, other: Vector3, half_len: float, half_wid: float, other_speed: float) -> float:
@@ -2801,9 +3218,8 @@ func _place_cyclist(c: CityCyclist, dt: float) -> void:
 	var step := c.cur_speed * dt
 	c.s = c.path.wrap_s(c.s + step)
 	c.wheel_a = fposmod(c.wheel_a + step / BIKE_WHEEL_R, TAU)
-	# Coast while braking, pedal otherwise.
-	if c.target >= c.cur_speed - 0.25:
-		c.crank_a = fposmod(c.crank_a + step / (BIKE_WHEEL_R * BIKE_GEAR), TAU)
+	c.crank_a = fposmod(c.crank_a + step / (BIKE_WHEEL_R * BIKE_GEAR), TAU)
+	c.foot_down = move_toward(c.foot_down, 1.0 if c.cur_speed < 0.25 and c.target < 0.25 else 0.0, dt * 3.5)
 	var p := c.path.pos_at(c.s)
 	var d := c.path.dir_at(c.s)
 	var front := c.path.pos_at(c.s + 0.51)
@@ -2811,6 +3227,20 @@ func _place_cyclist(c: CityCyclist, dt: float) -> void:
 	var turn := c.path.dir_at(c.s - 0.8).angle_to(c.path.dir_at(c.s + 0.8)) / 1.6
 	c.lean = lerpf(c.lean, clampf(turn * c.cur_speed * c.cur_speed / 9.8, -0.35, 0.35), minf(dt * 5.0, 1.0))
 	c.body.transform = Transform3D(Basis.from_euler(Vector3(atan2(front.y - back.y, 1.02), atan2(-d.x, -d.y), 0.0)), Vector3(p.x, (front.y + back.y) * 0.5, p.z))
+
+
+func _guard_cyclist(c: CityCyclist) -> void:
+	var p := Vector2(c.body.position.x, c.body.position.z)
+	if _wall_hit(p, BUILDING_MARGIN - 0.03) < 0:
+		c.wall_slide = false
+		return
+	var q := _push_out(p, BUILDING_MARGIN)
+	c.body.position.x = q.x
+	c.body.position.z = q.y
+	if not c.wall_slide:
+		c.wall_slide = true
+		stats["wall_clips_prevented"] += 1
+		stats["runtime_pushouts"] += 1
 
 
 func _pose_cyclist(c: CityCyclist) -> void:
@@ -2823,8 +3253,13 @@ func _pose_cyclist(c: CityCyclist) -> void:
 	_pedal_leg(r.leg_r, r.shin_r, c.crank_a)
 	_pedal_leg(r.leg_l, r.shin_l, c.crank_a + PI)
 	var t := _time + c.mood
-	c.pivot.rotation.z = -c.lean + sin(c.crank_a) * 0.012
-	r.head.rotation = Vector3(0.16, sin(t * 0.45) * 0.30, 0.0)
+	var fd := smoothstep(0.0, 1.0, c.foot_down)
+	c.pivot.rotation.z = -c.lean + sin(c.crank_a) * 0.012 * (1.0 - fd) + 0.17 * fd
+	# Waiting: the bike leans left onto a straight leg, and the rider looks up the street.
+	r.leg_l.rotation = Vector3(lerp_angle(r.leg_l.rotation.x, 0.14, fd), 0.0, -0.29 * fd)
+	r.leg_l.position = r.leg_l_rest + Vector3(0.0, -0.07 * fd, 0.0)
+	r.shin_l.rotation.x = lerp_angle(r.shin_l.rotation.x, -0.10, fd)
+	r.head.rotation = Vector3(0.16 + 0.05 * sin(t * 0.8) * fd, sin(t * 0.45) * lerpf(0.30, 0.62, fd), 0.0)
 
 
 func _pedal_leg(thigh: Node3D, shin: Node3D, crank: float) -> void:
@@ -2838,58 +3273,643 @@ func _pedal_leg(thigh: Node3D, shin: Node3D, crank: float) -> void:
 	shin.rotation.x = knee - PI
 
 
-# --- Stray cats -------------------------------------------------------------------------------------------------
+# --- V16 living pets: one 18-bone skeleton for dogs and cats, posed procedurally ----------------------------------
+#   The source models are rigid parts without bones. Their triangles are merged per material and skinned at load, so
+#   legs bend at the joint, spines flex, tails curl and ears move. Each species is built once and shared by every pet.
 
-func _step_cat(c: StreetCat, dt: float) -> void:
-	c.timer -= dt
-	if c.timer <= 0.0:
-		c.seated = not c.seated
-		c.timer = _rng.randf_range(5.0, 12.0) if c.seated else _rng.randf_range(9.0, 20.0)
-		if not c.seated and _rng.randf() < 0.3:
-			c.heading = -c.heading
-	c.sit = move_toward(c.sit, 1.0 if c.seated and c.cur_speed < 0.03 else 0.0, dt * 1.6)
-	var d := c.path.dir_at(c.s) * float(c.heading)
-	var err := wrapf(atan2(-d.x, -d.y) - c.yaw, -PI, PI)
-	if c.sit < 0.05:
-		c.yaw = wrapf(c.yaw + clampf(err, -2.2 * dt, 2.2 * dt), -PI, PI)
-	# Turning on the spot still takes small steps.
-	var go := 0.0 if c.seated or c.sit > 0.05 else c.speed
-	c.cur_speed = move_toward(c.cur_speed, go, 0.8 * dt)
-	var stride := c.cur_speed * clampf(cos(err), 0.0, 1.0)
-	c.s += stride * dt * float(c.heading)
-	c.phase = fposmod(c.phase + maxf(stride, c.cur_speed * 0.35) * dt * PI / 0.14, TAU)
-	if (c.s > c.path.length - 0.4 and c.heading > 0) or (c.s < 0.4 and c.heading < 0):
-		c.heading = -c.heading
-	c.s = clampf(c.s, 0.0, c.path.length)
-	var p := c.path.pos_at(c.s)
-	var pd := c.path.dir_at(c.s)
-	var side := _dodge_at(c.path, c.dodge, c.s)
-	c.root.transform = Transform3D(Basis(Vector3.UP, c.yaw), Vector3(p.x - pd.y * side, p.y, p.z + pd.x * side))
+func _pet_model(path: String) -> PetModel:
+	if _pet_models.has(path):
+		return _pet_models[path]
+	var m := PetModel.new()
+	m.is_cat = path == CAT_MODEL
+	var src := (_scenes[path] as PackedScene).instantiate() as Node3D
+	var limb := {}
+	for nm: String in ["Head", "Tail", "Leg_FL", "Leg_FR", "Leg_BL", "Leg_BR"]:
+		limb[nm] = (src.find_child(nm, true, false) as Node3D).position
+	var hind: Vector3 = (limb["Leg_BL"] + limb["Leg_BR"]) * 0.5
+	var head: Vector3 = limb["Head"]
+	var tail: Vector3 = limb["Tail"]
+	m.front_len = (limb["Leg_FL"] as Vector3).y
+	m.hind_len = (limb["Leg_BL"] as Vector3).y
+	m.reach = hind.z - (limb["Leg_FL"] as Vector3).z
+	m.tail_dir = Vector3(0.0, 1.0, 1.0).normalized()
+	m.tail_len = 0.215 if m.is_cat else 0.285
+	m.rest.resize(PET_BONES.size())
+	m.rest[PB_HIPS] = Vector3(0.0, hind.y, hind.z)
+	m.rest[PB_CHEST] = Vector3(0.0, hind.y + 0.012, hind.z - m.reach * 0.5)
+	m.rest[PB_NECK] = Vector3(0.0, 0.205, -0.115) if m.is_cat else Vector3(0.0, 0.44, -0.25)
+	m.rest[PB_HEAD] = head
+	var ear := Vector3(0.025, 0.036, -0.015) if m.is_cat else Vector3(0.058, 0.085, -0.035)
+	m.rest[PB_EAR_L] = head + Vector3(-ear.x, ear.y, ear.z)
+	m.rest[PB_EAR_R] = head + ear
+	for k in range(4):
+		m.rest[PB_TAIL + k] = tail + m.tail_dir * (m.tail_len * 0.25 * float(k))
+	for k in range(4):
+		var hip: Vector3 = limb[["Leg_FL", "Leg_FR", "Leg_BL", "Leg_BR"][k]]
+		m.rest[PB_LEGS + k * 2] = hip
+		m.rest[PB_LEGS + k * 2 + 1] = Vector3(hip.x, hip.y * 0.48, hip.z)
+
+	# Merge the parts into one surface per material, with up to two bones per vertex.
+	var parts: Array[MeshInstance3D] = []
+	_collect_meshes(src, parts)
+	var bins := {}
+	for mi in parts:
+		var off := mi.position
+		for si in range(mi.mesh.get_surface_count()):
+			var mat := mi.mesh.surface_get_material(si)
+			var arr := mi.mesh.surface_get_arrays(si)
+			var verts: PackedVector3Array = arr[Mesh.ARRAY_VERTEX]
+			var nm := mat.resource_name
+			if not bins.has(nm):
+				bins[nm] = {"mat": mat, "v": PackedVector3Array(), "n": PackedVector3Array(), "i": PackedInt32Array(),
+					"b": PackedInt32Array(), "w": PackedFloat32Array()}
+			var bin: Dictionary = bins[nm]
+			var base: int = (bin["v"] as PackedVector3Array).size()
+			var moved := PackedVector3Array()
+			var bones := PackedInt32Array()
+			var weights := PackedFloat32Array()
+			for v in verts:
+				var w := _pet_weight(m, String(mi.name), nm, v, v + off)
+				moved.append(v + off)
+				bones.append_array(PackedInt32Array([int(w.x), int(w.y), 0, 0]))
+				weights.append_array(PackedFloat32Array([1.0 - w.z, w.z, 0.0, 0.0]))
+			var idx := PackedInt32Array()
+			for i in (arr[Mesh.ARRAY_INDEX] as PackedInt32Array):
+				idx.append(base + i)
+			bin["v"] = (bin["v"] as PackedVector3Array) + moved
+			bin["n"] = (bin["n"] as PackedVector3Array) + (arr[Mesh.ARRAY_NORMAL] as PackedVector3Array)
+			bin["i"] = (bin["i"] as PackedInt32Array) + idx
+			bin["b"] = (bin["b"] as PackedInt32Array) + bones
+			bin["w"] = (bin["w"] as PackedFloat32Array) + weights
+	m.mesh = ArrayMesh.new()
+	for nm: String in bins:
+		var bin: Dictionary = bins[nm]
+		var arr := []
+		arr.resize(Mesh.ARRAY_MAX)
+		arr[Mesh.ARRAY_VERTEX] = bin["v"]
+		arr[Mesh.ARRAY_NORMAL] = bin["n"]
+		arr[Mesh.ARRAY_INDEX] = bin["i"]
+		arr[Mesh.ARRAY_BONES] = bin["b"]
+		arr[Mesh.ARRAY_WEIGHTS] = bin["w"]
+		m.mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arr)
+		m.mesh.surface_set_material(m.mesh.get_surface_count() - 1, bin["mat"])
+	m.skin = Skin.new()
+	for b in range(PET_BONES.size()):
+		m.skin.add_bind(b, Transform3D(Basis.IDENTITY, -m.rest[b]))
+	src.free()    # never entered the tree
+	_pet_models[path] = m
+	return m
 
 
-func _pose_cat(c: StreetCat) -> void:
-	var r := c.rig
-	if r.quad.size() < 4:
+func _pet_weight(m: PetModel, part: String, mat: String, local: Vector3, v: Vector3) -> Vector3:
+	## (bone A, bone B, share of B) for one vertex.
+	match part:
+		"Head":
+			var ear := false
+			if m.is_cat:
+				ear = (mat == "FurMain" or mat == "Collar") and local.y > 0.034 and local.z > -0.029 and local.z < -0.005 and absf(local.x) > 0.007
+			else:
+				ear = mat == "FurDark"
+			if ear:
+				var share := smoothstep(0.036, 0.058, local.y) if m.is_cat else 1.0 - smoothstep(0.06, 0.095, local.y)
+				return Vector3(PB_HEAD, PB_EAR_L if local.x < 0.0 else PB_EAR_R, share)
+			return Vector3(PB_HEAD, PB_HEAD, 0.0)
+		"Tail":
+			var x := clampf(local.dot(m.tail_dir) / m.tail_len * 4.0, 0.0, 3.999)
+			var k := int(x + 0.5)
+			if k <= 0:
+				return Vector3(PB_HIPS, PB_TAIL, clampf(x + 0.5, 0.0, 1.0))
+			if k > 3:
+				return Vector3(PB_TAIL + 3, PB_TAIL + 3, 0.0)
+			return Vector3(PB_TAIL + k - 1, PB_TAIL + k, x + 0.5 - float(k))
+		"Leg_FL", "Leg_FR", "Leg_BL", "Leg_BR":
+			var leg := PB_LEGS + ["Leg_FL", "Leg_FR", "Leg_BL", "Leg_BR"].find(part) * 2
+			var length := m.front_len if part.begins_with("Leg_F") else m.hind_len
+			var joint := -length * 0.52
+			return Vector3(leg, leg + 1, 1.0 - smoothstep(joint - length * 0.13, joint + length * 0.13, local.y))
+	if mat == "Collar" or mat == "Chrome":
+		return Vector3(PB_NECK, PB_NECK, 0.0)
+	var neck := 0.0
+	if m.is_cat:
+		neck = (1.0 - smoothstep(-0.150, -0.095, v.z)) * smoothstep(0.180, 0.212, v.y)
+	else:
+		neck = (1.0 - smoothstep(-0.320, -0.205, v.z)) * smoothstep(0.390, 0.470, v.y)
+	if neck > 0.001:
+		return Vector3(PB_CHEST, PB_NECK, neck)
+	var mid := m.rest[PB_CHEST].z
+	return Vector3(PB_HIPS, PB_CHEST, 1.0 - smoothstep(mid - m.reach * 0.24, mid + m.reach * 0.24, v.z))
+
+
+func _make_pet(path: String, tints: Dictionary, size: float) -> Pet:
+	var m := _pet_model(path)
+	var p := Pet.new()
+	p.model = m
+	p.size = size
+	p.mood = _rng.randf() * 100.0
+	p.tail_t = p.mood
+	p.root = Node3D.new()
+	p.rig = Rig.new()
+	p.rig.vis = Node3D.new()
+	p.rig.vis.name = "Model"
+	p.rig.vis.scale = Vector3.ONE * size
+	p.root.add_child(p.rig.vis)
+	p.skel = Skeleton3D.new()
+	p.skel.name = "Skeleton3D"
+	for b in range(PET_BONES.size()):
+		p.skel.add_bone(PET_BONES[b])
+		var up := PET_PARENTS[b]
+		if up >= 0:
+			p.skel.set_bone_parent(b, up)
+		p.skel.set_bone_rest(b, Transform3D(Basis.IDENTITY, m.rest[b] - (m.rest[up] if up >= 0 else Vector3.ZERO)))
+	p.skel.reset_bone_poses()
+	p.rig.vis.add_child(p.skel)
+	var mi := MeshInstance3D.new()
+	mi.name = "Fur"
+	mi.mesh = m.mesh
+	mi.skin = m.skin
+	mi.extra_cull_margin = 0.4
+	mi.visibility_range_end = CULL_DIST
+	mi.visibility_range_end_margin = 14.0
+	mi.visibility_range_fade_mode = GeometryInstance3D.VISIBILITY_RANGE_FADE_SELF
+	mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	for i in range(m.mesh.get_surface_count()):
+		var base := m.mesh.surface_get_material(i) as StandardMaterial3D
+		if base != null and tints.has(base.resource_name):
+			mi.set_surface_override_material(i, _tinted(base, tints[base.resource_name]))
+	p.skel.add_child(mi)
+	mi.skeleton = NodePath("..")
+	p.rig.meshes.append(mi)
+	return p
+
+
+func _leg_ik(p: Pet, k: int, pivot: Vector3, foot: Vector3, lean: float, splay: float) -> void:
+	## Two-bone leg in the (y, z) plane. Front legs fold at the wrist (forward), hind legs at the hock (backward).
+	var length := p.model.front_len if k < 2 else p.model.hind_len
+	var upper := length * 0.52
+	var lower := length * 0.48
+	var dy := foot.y - pivot.y
+	var dz := foot.z - pivot.z
+	var d := clampf(sqrt(dy * dy + dz * dz), length * 0.22, length * 0.999)
+	var base := atan2(-dz, -dy)
+	var at_hip := acos(clampf((upper * upper + d * d - lower * lower) / (2.0 * upper * d), -1.0, 1.0))
+	var at_knee := PI - acos(clampf((upper * upper + lower * lower - d * d) / (2.0 * upper * lower), -1.0, 1.0))
+	var side := 1.0 if k < 2 else -1.0
+	p.skel.set_bone_pose_rotation(PB_LEGS + k * 2, Quaternion.from_euler(Vector3(base + at_hip * side - lean, 0.0, splay)))
+	p.skel.set_bone_pose_rotation(PB_LEGS + k * 2 + 1, Quaternion(Vector3.RIGHT, -at_knee * side))
+
+
+func _pose_pet(p: Pet) -> void:
+	var m := p.model
+	var sk := p.skel
+	var t := _time + p.mood
+	var cat := m.is_cat
+	var sit := smoothstep(0.0, 1.0, p.sit)
+	var sniff := smoothstep(0.0, 1.0, p.sniff)
+	var groom := smoothstep(0.0, 1.0, p.groom)
+	var gait := clampf(p.speed / 0.15, 0.0, 1.0) * (1.0 - sit)
+	var run := p.gallop
+	var cycle := p.phase * TAU
+
+	# Spine: shoulders and hips each keep the height their legs allow, which sets the pitch of the back.
+	var breath := sin(t * (5.5 if p.alert > 0.3 or run > 0.3 else 2.1)) * 0.004
+	var bob := cos(cycle * 2.0) * (0.016 if not cat else 0.010) * gait * (1.0 - run)
+	var hips_y := m.hind_len * lerpf(0.955 - 0.30 * p.crouch + bob, 0.64, sit)
+	var chest_y := m.front_len * (lerpf(0.955 - 0.30 * p.crouch + bob - 0.16 * sniff, 0.985, sit) + breath)
+	var drop := m.front_len - m.hind_len
+	var reach := sqrt(m.reach * m.reach + drop * drop)
+	var pitch := asin(clampf((chest_y - hips_y) / reach, -0.9, 0.9)) - atan2(drop, m.reach)
+	var flex := sin(cycle) * 0.30 * run * gait
+	var hips_rot := Basis.from_euler(Vector3(pitch + flex * 0.5, sin(cycle) * 0.07 * gait * (1.0 - run), sin(t * 0.8) * 0.012))
+	var hips_at := Vector3(0.0, hips_y + absf(sin(cycle)) * 0.10 * run * gait * m.hind_len, m.rest[PB_HIPS].z - 0.06 * sit * m.hind_len)
+	var chest_rot := Basis.from_euler(Vector3(-flex, -sin(cycle) * 0.12 * gait * (1.0 - run), 0.0))
+	sk.set_bone_pose_position(PB_HIPS, hips_at)
+	sk.set_bone_pose_rotation(PB_HIPS, hips_rot.get_rotation_quaternion())
+	sk.set_bone_pose_rotation(PB_CHEST, chest_rot.get_rotation_quaternion())
+	var hips_xf := Transform3D(hips_rot, hips_at)
+	var chest_xf := hips_xf * Transform3D(chest_rot, m.rest[PB_CHEST] - m.rest[PB_HIPS])
+
+	# Legs: planted paws travel back exactly as fast as the animal moves forward, then swing through the air.
+	var order: Array = CAT_WALK if cat else DOG_TROT
+	for k in range(4):
+		var front := k < 2
+		var hip := (chest_xf * (m.rest[PB_LEGS + k * 2] - m.rest[PB_CHEST])) if front else (hips_xf * (m.rest[PB_LEGS + k * 2] - m.rest[PB_HIPS]))
+		var length := m.front_len if front else m.hind_len
+		var foot := Vector3(hip.x, 0.0, lerpf(m.rest[PB_LEGS + k * 2].z, hip.z - (0.0 if front else length * 0.50), sit))
+		if not front:
+			foot.y = length * 0.10 * sit      # the hock rests on the ground, not in it
+		if gait > 0.0:
+			var u := fposmod(p.phase + lerpf(order[k], GALLOP[k], run), 1.0)
+			if u < p.duty:
+				foot.z += lerpf(-p.sweep, p.sweep, u / p.duty) * gait
+			else:
+				var w := (u - p.duty) / (1.0 - p.duty)
+				foot.z += lerpf(p.sweep, -p.sweep, smoothstep(0.0, 1.0, w)) * gait
+				foot.y += sin(w * PI) * length * lerpf(0.20, 0.34, run) * gait
+		if k == 0 and groom > 0.0:
+			# A washed paw: lifted to the mouth and licked.
+			foot = foot.lerp(hip + Vector3(0.0, length * (0.06 + 0.07 * sin(t * 7.5)), -length * 0.50), groom)
+		elif k == 1 and p.paw > 0.0:
+			foot = foot.lerp(hip + Vector3(0.0, -length * 0.55, -length * 0.30), p.paw)
+		var lean := pitch + flex * 0.5 - (flex if front else 0.0)
+		_leg_ik(p, k, hip, foot, lean, (0.0 if front else 0.20 * sit) * (-1.0 if k % 2 == 0 else 1.0))
+
+	# Neck & head: level in spite of the back, then whatever the animal is looking at, sniffing or washing.
+	var level := -(pitch - flex * 0.5)
+	var nose := sin(t * 9.0) * 0.05 * sniff
+	var bark := maxf(sin(p.bark * PI * 3.0), 0.0) * 0.34 if p.bark > 0.0 else 0.0
+	var neck_pitch := level * 0.6 + p.head_pitch * 0.4 + p.alert * 0.16 + bark * 0.5 - sniff * (1.05 if not cat else 0.95) - groom * 0.45
+	neck_pitch += sin(cycle * 2.0) * 0.04 * gait
+	var head_pitch := level * 0.4 + p.head_pitch * 0.6 + bark - sniff * 0.35 + nose - groom * (0.55 + 0.16 * sin(t * 7.5))
+	sk.set_bone_pose_rotation(PB_NECK, Quaternion.from_euler(Vector3(neck_pitch, p.head_yaw * 0.4 + sin(t * 1.7) * 0.22 * sniff, 0.0)))
+	sk.set_bone_pose_rotation(PB_HEAD, Quaternion.from_euler(Vector3(head_pitch, p.head_yaw * 0.6, sin(t * 0.47) * 0.10 + p.tilt * 0.34)))
+	var neck_xf := chest_xf * Transform3D(Basis.from_euler(Vector3(neck_pitch, p.head_yaw * 0.4, 0.0)), m.rest[PB_NECK] - m.rest[PB_CHEST])
+	p.collar = neck_xf * (DOG_COLLAR - m.rest[PB_NECK])
+
+	# Ears: pricked when alert, flat when afraid, with the odd twitch.
+	var twitch := pow(maxf(sin(t * 0.9 + p.mood), 0.0), 24.0) * sin(t * 30.0) * 0.30
+	var flat := run if p.act == PetAct.FLEE else maxf(p.crouch - 0.5, 0.0) * 1.6
+	for side: float in [-1.0, 1.0]:
+		var ear := Vector3(0.9 * flat + twitch * side, sin(t * 0.6 + side) * 0.25, side * 0.25 * flat - side * 0.10 * p.alert) if cat \
+			else Vector3(0.55 * p.alert - 0.60 * flat + twitch * 0.5, 0.0, side * (0.70 * p.alert + absf(sin(cycle)) * 0.22 * gait + 0.06))
+		sk.set_bone_pose_rotation(PB_EAR_L if side < 0.0 else PB_EAR_R, Quaternion.from_euler(ear))
+
+	# Tail: a fast happy wag for dogs; a slow travelling S-curve for cats.
+	for k in range(4):
+		var fk := float(k)
+		var up := 0.0
+		var yaw := 0.0
+		if cat:
+			yaw = sin(p.tail_t - fk * 0.85) * lerpf(0.20, 0.34, sit) * (1.0 - 0.7 * run) + 0.32 * sit
+			up = (0.95 if k == 0 else 0.0) * sit + (-0.42 if k == 0 else 0.16 * fk) * (1.0 - sit) * (1.0 - run) + (0.62 if k == 0 else 0.03) * run
+			up += sin(p.tail_t * 0.63 - fk * 0.9) * 0.09
+			up += (0.75 if k == 0 else 0.05) * maxf(p.crouch - 0.5, 0.0) * 2.0 * (1.0 - run)
+		else:
+			yaw = sin(p.tail_t - fk * 0.55) * lerpf(0.34, 0.06, maxf(p.alert, run)) * (1.25 if k == 0 else 0.7)
+			up = (0.45 if k == 0 else 0.04) * sit - (0.35 if k == 0 else 0.06) * p.alert * (1.0 - run) + (1.15 if k == 0 else 0.14) * run
+		sk.set_bone_pose_rotation(PB_TAIL + k, Quaternion.from_euler(Vector3(up, yaw, 0.0)))
+
+
+func _advance_pet(p: Pet, dt: float) -> void:
+	## Blend every posture toward the current activity and roll the gait and tail clocks on.
+	var cat := p.model.is_cat
+	var still := p.speed < 0.08
+	p.sit = move_toward(p.sit, 1.0 if still and (p.act == PetAct.SIT or p.act == PetAct.GROOM) else 0.0, dt * (1.7 if p.act != PetAct.FLEE else 6.0))
+	p.sniff = move_toward(p.sniff, 1.0 if p.act == PetAct.SNIFF else 0.0, dt * (2.4 if p.act != PetAct.FLEE else 7.0))
+	p.groom = move_toward(p.groom, 1.0 if p.act == PetAct.GROOM and p.sit > 0.7 else 0.0, dt * (2.0 if p.act != PetAct.FLEE else 7.0))
+	p.alert = move_toward(p.alert, 1.0 if p.act == PetAct.ALERT else (0.7 if p.act == PetAct.FLEE else 0.0), dt * 5.0)
+	var low := 0.0
+	if p.act == PetAct.COWER:
+		low = 1.0 if cat else 0.45
+	elif cat and p.act == PetAct.MOVE:
+		low = 0.28 if p.stalk else 0.10
+	p.crouch = move_toward(p.crouch, low, dt * 3.0)
+	p.paw = move_toward(p.paw, 1.0 if p.paw_up and still and p.act == PetAct.LOOK else 0.0, dt * 3.0)
+	var unit := p.speed / p.size
+	p.gallop = move_toward(p.gallop, smoothstep(1.6, 2.6, p.speed) if cat else smoothstep(2.5, 3.6, p.speed), dt * 5.0)
+	var fast := clampf((unit - 0.4) / (2.8 if not cat else 3.0), 0.0, 1.0)
+	p.duty = lerpf(0.62, 0.26, fast)
+	p.sweep = p.model.front_len * lerpf(0.34, 0.52, fast)
+	p.phase = fposmod(p.phase + unit * dt * p.duty / (2.0 * p.sweep), 1.0)
+	var wag := 0.0
+	if cat:
+		wag = 1.5 + 1.0 * p.sit + 5.0 * p.alert
+	else:
+		wag = 15.0 if p.speed > 0.2 else (10.0 if p.act == PetAct.LOOK or p.tilt > 0.1 else 7.5)
+	p.tail_t = fposmod(p.tail_t + wag * dt, TAU * 100.0)
+	p.head_yaw = rotate_toward(p.head_yaw, p.look_yaw, dt * 4.5)
+	p.head_pitch = move_toward(p.head_pitch, p.look_pitch, dt * 3.0)
+	p.bark = maxf(0.0, p.bark - dt * 1.6)
+
+
+func _pet_look(p: Pet, at: Vector3) -> void:
+	var dx := at.x - p.pos.x
+	var dz := at.z - p.pos.z
+	p.look_yaw = clampf(wrapf(atan2(-dx, -dz) - p.yaw, -PI, PI), -1.30, 1.30)
+	p.look_pitch = clampf(atan2(at.y - p.pos.y - p.model.front_len * p.size * 1.4, maxf(Vector2(dx, dz).length(), 0.2)), -0.5, 0.75)
+
+
+func _pet_idle_gaze(p: Pet) -> void:
+	var t := _time + p.mood
+	p.look_yaw = sin(t * 0.53) * 0.55 + sin(t * 0.21) * 0.45
+	p.look_pitch = sin(t * 0.37) * 0.14
+
+
+func _pet_bark(p: Pet, gap: float) -> void:
+	if p.model.is_cat or p.bark > 0.0 or _time < p.next_bark:
 		return
-	var t := _time + c.phase * 0.02 + c.path.length
-	var gait := clampf(c.cur_speed / c.speed, 0.0, 1.0)
-	var k := smoothstep(0.0, 1.0, c.sit)
-	# Sitting lowers the haunches and tips the spine up about the hips, until the front legs stand straight.
-	var hip := CAT_HIP + Vector3(0.0, -0.095 * k, 0.0)
-	var tip := Transform3D(Basis(Vector3.RIGHT, 0.43 * k), hip) * Transform3D(Basis.IDENTITY, -CAT_HIP)
-	tip.origin.y += sin(c.phase * 2.0) * 0.003 * gait - 0.012 * gait
-	r.torso.transform = tip
-	# Four-beat prowl: back-left, front-left, back-right, front-right.
-	var beat := [PI * 0.5, PI * 1.5, 0.0, PI]
-	for i in range(4):
-		var ph := c.phase - float(beat[i])
-		var ang := sin(ph) * 0.42 * gait
-		if i >= 2:
-			ang = lerpf(ang, 1.08, k)
-		r.quad[i].transform = Transform3D(Basis(Vector3.RIGHT, ang) * Basis.from_scale(Vector3(1.0, 1.0 - 0.15 * maxf(cos(ph), 0.0) * gait, 1.0)), tip * r.quad_rest[i])
-	r.head.transform = Transform3D(Basis.from_euler(Vector3(-0.10 * gait + 0.06 * k + sin(t * 0.5) * 0.08, sin(t * 0.43) * (0.20 + 0.45 * k), 0.0)), tip * r.head_rest)
-	var swish := sin(t * (1.5 + 0.9 * k)) * (0.22 + 0.38 * k)
-	r.tail.transform = Transform3D(Basis.from_euler(Vector3(0.85 * k + sin(t * 0.9) * 0.08, swish, 0.0)), tip * r.tail_rest)
+	p.bark = 1.0
+	p.barks += 1
+	p.next_bark = _time + gap * _rng.randf_range(0.8, 1.3)
+	if _time - _last_bark_time > 0.7:
+		_last_bark_time = _time
+		_play_impact_sound(p.pos + Vector3.UP * 0.5, _bark_wav, -7.0)
+
+
+func _pet_threat(p: Pet) -> Vector3:
+	## Whatever frightens this animal right now: a siren or fire within 30 m, or for a cat somebody running up to it.
+	const R2 := PET_FEAR_DIST * PET_FEAR_DIST
+	var at := Vector2(p.pos.x, p.pos.z)
+	if _e9_valid and _e9_siren_active and at.distance_squared_to(Vector2(_e9_pos.x, _e9_pos.z)) < R2:
+		return _e9_pos
+	for f in _fire_points:
+		if at.distance_squared_to(Vector2(f.x, f.z)) < R2:
+			return f
+	if p.model.is_cat:
+		if _player_speed > 4.2 and p.pos.distance_squared_to(_player_pos) < 6.0 * 6.0:
+			return _player_pos
+		for r in _runners:
+			if p.pos.distance_squared_to(r) < 3.5 * 3.5:
+				return r
+	return Vector3.INF
+
+
+func _refresh_pet_senses(eye: Vector3, has_cam: bool) -> void:
+	## Shared by every pet: where the player is, who is running, and what is burning.
+	if _tick % 30 == 1 and is_inside_tree():
+		_player_ref = get_tree().get_first_node_in_group(&"touch_player") as Node3D
+		_fire_points.clear()
+		if get_parent() != null:
+			for c in get_parent().get_children():
+				if c.has_method("get_world_fires"):
+					for f: Dictionary in c.call("get_world_fires"):
+						_fire_points.append(f["pos"])
+				elif c.has_method("get_fire_center") and c.has_method("get_fire_status"):
+					var st: Dictionary = c.call("get_fire_status")
+					if bool(st.get("active", false)) and not bool(st.get("extinguished", false)):
+						_fire_points.append(c.call("get_fire_center"))
+	_player_pos = eye if has_cam else Vector3.INF
+	_player_speed = 0.0
+	if _player_ref != null and is_instance_valid(_player_ref) and _player_ref.is_inside_tree():
+		var vel: Variant = _player_ref.get("velocity")
+		var driving := _e9_valid and bool(engine9_ref.get("is_driven"))
+		if not driving:
+			_player_pos = _player_ref.global_position + Vector3.UP * 1.6
+			if vel is Vector3:
+				_player_speed = Vector2((vel as Vector3).x, (vel as Vector3).z).length()
+	if _tick % 6 == 0:
+		_runners.clear()
+		for n in npcs:
+			if n.cur_speed > 2.4 and n.ride == Ride.NONE and not n.skel_far_hidden and not n.injured:
+				_runners.append(n.body.position)
+
+
+func _pet_fear(p: Pet, dt: float) -> bool:
+	## Shared alarm: freeze and look, then run. True while the animal is frightened.
+	var threat := _pet_threat(p)
+	if threat.is_finite():
+		p.threat = threat
+		p.calm_t = PET_CALM_SEC
+		if p.act != PetAct.ALERT and p.act != PetAct.FLEE and p.act != PetAct.COWER:
+			p.act = PetAct.ALERT
+			p.act_t = 0.22 if p.model.is_cat else 0.65
+			p.scares += 1
+	elif p.act == PetAct.ALERT or p.act == PetAct.FLEE or p.act == PetAct.COWER:
+		p.calm_t -= dt
+		if p.calm_t <= 0.0:
+			p.act = PetAct.LOOK
+			p.act_t = _rng.randf_range(1.5, 3.0)
+			return false
+	else:
+		return false
+	_pet_look(p, p.threat + Vector3.UP)
+	_pet_bark(p, 1.1)
+	if p.act == PetAct.ALERT:
+		p.act_t -= dt
+		if p.act_t <= 0.0:
+			p.act = PetAct.FLEE
+	return true
+
+
+func _step_roamer(p: Pet, dt: float) -> void:
+	## Cats and neighbourhood dogs on their own stretch of sidewalk edge, yard line or garden wall.
+	var cat := p.model.is_cat
+	var want := 0.0
+	var turn := 2.4
+	if _pet_fear(p, dt):
+		if p.act == PetAct.FLEE or p.act == PetAct.COWER:
+			turn = 11.0
+			var away := 1 if _spot_gap(p, 3.0) >= _spot_gap(p, -3.0) else -1
+			var at_end := p.s > p.path.length - 0.6 if away > 0 else p.s < 0.6
+			if at_end:
+				p.act = PetAct.COWER      # nowhere left to go: face it, low to the ground
+			else:
+				p.act = PetAct.FLEE
+				p.heading = away
+				want = 3.6 if cat else 4.0
+	else:
+		p.act_t -= dt
+		if p.act_t <= 0.0:
+			_next_pet_act(p)
+		if p.act == PetAct.MOVE:
+			want = p.pace * (0.62 if p.stalk else 1.0)
+		var near_player := _player_pos.is_finite() and p.pos.distance_squared_to(_player_pos) < PET_NOTICE_DIST * PET_NOTICE_DIST
+		p.tilt = move_toward(p.tilt, (sin(_time * 0.7 + p.mood) if near_player and not cat and p.speed < 0.1 else 0.0), dt * 2.0)
+		if near_player and p.act != PetAct.GROOM and p.act != PetAct.SNIFF:
+			_pet_look(p, _player_pos)
+		else:
+			_pet_idle_gaze(p)
+	var d := p.path.dir_at(p.s) * float(p.heading)
+	var face := atan2(-d.x, -d.y)
+	if p.act == PetAct.COWER:
+		face = atan2(-(p.threat.x - p.pos.x), -(p.threat.z - p.pos.z))
+	var err := wrapf(face - p.yaw, -PI, PI)
+	var turning := want > 0.0 or p.act == PetAct.COWER
+	if turning and p.sit < 0.15:
+		p.yaw = wrapf(p.yaw + clampf(err, -turn * dt, turn * dt), -PI, PI)
+	if p.sit > 0.15 or p.groom > 0.2:
+		want = 0.0      # stand up first
+	p.go = move_toward(p.go, want, (1.1 if want < 1.5 and p.go < 1.5 else 9.0) * dt)
+	var stride := p.go * clampf(cos(err), 0.0, 1.0)
+	p.s += stride * dt * float(p.heading)
+	# Turning on the spot still takes small steps.
+	p.speed = maxf(stride, 0.16 if turning and absf(err) > 0.2 and p.sit < 0.15 else 0.0)
+	if p.act == PetAct.MOVE and ((p.s > p.path.length - 0.4 and p.heading > 0) or (p.s < 0.4 and p.heading < 0)):
+		p.heading = -p.heading
+	p.s = clampf(p.s, 0.0, p.path.length)
+	var c := p.path.pos_at(p.s)
+	var side := _dodge_at(p.path, p.dodge, p.s)
+	var room := _room_at(p.path, p.s)
+	side = clampf(side, room.x, room.y)
+	var pd := p.path.dir_at(p.s)
+	var at := _guard_pet(p, Vector2(c.x - pd.y * side, c.z + pd.x * side))
+	p.pos = Vector3(at.x, c.y, at.y)
+	p.root.transform = Transform3D(Basis(Vector3.UP, p.yaw), p.pos)
+	_advance_pet(p, dt)
+
+
+func _spot_gap(p: Pet, ds: float) -> float:
+	var c := p.path.pos_at(clampf(p.s + ds, 0.0, p.path.length))
+	return Vector2(c.x - p.threat.x, c.z - p.threat.z).length_squared()
+
+
+func _guard_pet(p: Pet, at: Vector2) -> Vector2:
+	if _wall_hit(at, PET_MARGIN - 0.03) < 0:
+		p.wall_slide = false
+		return at
+	if not p.wall_slide:
+		p.wall_slide = true
+		stats["wall_clips_prevented"] += 1
+		stats["runtime_pushouts"] += 1
+	return _push_out(at, PET_MARGIN)
+
+
+func _next_pet_act(p: Pet) -> void:
+	var roll := _rng.randf()
+	p.paw_up = _rng.randf() < 0.4
+	if p.act != PetAct.MOVE and roll < 0.62:
+		p.act = PetAct.MOVE
+		p.act_t = _rng.randf_range(5.0, 12.0)
+		p.stalk = p.model.is_cat and _rng.randf() < 0.45
+		if _rng.randf() < 0.3:
+			p.heading = -p.heading
+	elif p.model.is_cat:
+		p.act = PetAct.SIT if roll < 0.35 else (PetAct.GROOM if roll < 0.75 else PetAct.LOOK)
+		p.act_t = _rng.randf_range(4.0, 9.0) if p.act != PetAct.LOOK else _rng.randf_range(1.5, 3.5)
+	else:
+		p.act = PetAct.SNIFF if roll < 0.45 else (PetAct.SIT if roll < 0.75 else PetAct.LOOK)
+		p.act_t = _rng.randf_range(2.0, 4.5) if p.act != PetAct.SIT else _rng.randf_range(4.0, 9.0)
+
+
+func _leash_hand(n: CityNPC) -> Vector3:
+	## The walker's right hand, in the frame of the walker's body.
+	if n.skeleton != null and n.bone_idx.has("Hand_R"):
+		return n.pivot.transform * (n.skeleton.get_bone_global_pose(int(n.bone_idx["Hand_R"])).origin * n.size)
+	return n.pivot.transform * ((SHOULDER + Vector3(0.0, -UPPER_ARM * cos(0.34) - FOREARM * cos(0.84), -UPPER_ARM * sin(0.34) - FOREARM * sin(0.84))) * n.size)
+
+
+func _step_leash_dog(n: CityNPC, dt: float) -> void:
+	## A dog with its own position and mind, tied to its owner by 1.9 m of leash.
+	var p := n.pet
+	var owner_at := Vector2(n.body.position.x, n.body.position.z)
+	var d := Vector2(-sin(n.yaw), -cos(n.yaw))
+	var lane := Vector2.ZERO          # owner's sidewalk line abreast of the owner
+	var room := Vector2(-WALL_OPEN, WALL_OPEN)
+	if n.path != null:
+		d = n.path.dir_at(n.s)
+		var c := n.path.pos_at(n.s)
+		lane = Vector2(c.x, c.z)
+	else:
+		lane = owner_at
+	var rt := Vector2(-d.y, d.x)
+	var facing := float(n.heading) if n.path != null else 1.0
+	var at := Vector2(p.pos.x, p.pos.z)
+	var snap := not p.placed or at.distance_squared_to(owner_at) > 4.5 * 4.5
+	n.still_t = n.still_t + dt if n.cur_speed < 0.08 else 0.0
+
+	# What the dog wants: forward (along d) and sideways (along rt) from its owner.
+	var ahead := (DOG_AHEAD + sin((_time + p.mood) * 0.6) * 0.08) * facing
+	var side := DOG_RIGHT * facing
+	var top := 2.9
+	var stay := false
+	if _pet_fear(p, dt):
+		var flee := at - Vector2(p.threat.x, p.threat.z)
+		flee = flee.normalized() if flee.length_squared() > 0.01 else rt
+		if p.act == PetAct.ALERT:
+			stay = n.cur_speed < 0.5
+		else:
+			ahead = flee.dot(d) * (LEASH_LEN - 0.25)
+			side = flee.dot(rt) * (LEASH_LEN - 0.25)
+			top = 4.4
+	else:
+		p.act_t -= dt
+		if n.still_t > 0.7:
+			# The owner has stopped: sit and wait, with a sniff or a look around now and then.
+			if p.act == PetAct.MOVE or p.act_t <= 0.0:
+				var roll := _rng.randf()
+				p.act = PetAct.SIT if p.act == PetAct.MOVE or roll < 0.6 else (PetAct.SNIFF if roll < 0.85 else PetAct.LOOK)
+				p.act_t = _rng.randf_range(3.5, 8.0) if p.act == PetAct.SIT else _rng.randf_range(1.5, 3.0)
+			stay = true
+		elif p.act == PetAct.SNIFF:
+			stay = true
+			if p.act_t <= 0.0 or (at - owner_at).length() > LEASH_LEN - 0.12:
+				p.act = PetAct.MOVE
+				p.act_t = _rng.randf_range(6.0, 15.0)
+		elif p.act != PetAct.MOVE or p.act_t <= 0.0:
+			p.act = PetAct.SNIFF if p.act == PetAct.MOVE and n.cur_speed < 2.0 else PetAct.MOVE
+			p.act_t = _rng.randf_range(0.9, 1.9) if p.act == PetAct.SNIFF else _rng.randf_range(6.0, 15.0)
+		var owner_face := n.body.position + Vector3.UP * 1.5
+		if p.act == PetAct.SIT and sin((_time + p.mood) * 0.45) > 0.1:
+			_pet_look(p, owner_face)
+		elif _player_pos.is_finite() and p.pos.distance_squared_to(_player_pos) < 4.0 * 4.0 and p.act != PetAct.SNIFF:
+			_pet_look(p, _player_pos)
+		else:
+			_pet_idle_gaze(p)
+		p.tilt = move_toward(p.tilt, sin(_time * 0.6 + p.mood) if p.act == PetAct.SIT else 0.0, dt * 1.5)
+
+	var goal := owner_at + d * ahead + rt * side
+	if n.path != null:
+		# Stay on the pavement: clear of the walls on one side and of the curb on the other.
+		var s_goal := clampf(n.s + ahead, 0.0, n.path.length)
+		room = _room_at(n.path, s_goal)
+		var c := n.path.pos_at(s_goal)
+		var cd := n.path.dir_at(s_goal)
+		var crt := Vector2(-cd.y, cd.x)
+		var lat := (owner_at - lane).dot(rt) + side
+		lat = clampf(clampf(lat, -PET_CURB, PET_CURB), room.x, room.y)
+		goal = Vector2(c.x, c.z) + crt * lat
+		if absf(ahead - (s_goal - n.s)) > 0.01:
+			goal += cd * (ahead - (s_goal - n.s)) * 0.5
+	if stay and (at - owner_at).length() < LEASH_LEN:
+		goal = at
+	var vel := Vector2.ZERO
+	if snap:
+		at = goal
+		p.yaw = atan2(-d.x * facing, -d.y * facing)
+		p.placed = true
+		p.vel = Vector2.ZERO
+	else:
+		var gap := goal - at
+		# Keep pace with the owner, plus whatever closes the gap.
+		vel = gap * 3.2
+		if not stay and n.cur_speed > 0.05 and p.act == PetAct.MOVE:
+			vel += d * facing * n.cur_speed
+		vel = vel.limit_length(top)
+		if gap.length() < 0.10 and n.cur_speed < 0.08:
+			vel = Vector2.ZERO
+		if p.sit > 0.2:
+			vel = Vector2.ZERO      # on its haunches: get up first
+		p.vel = p.vel.move_toward(vel, (14.0 if p.act == PetAct.FLEE else 6.5) * dt)
+		at += p.vel * dt
+		# Around the owner's legs, not through them.
+		var off := at - owner_at
+		if off.length() < 0.42:
+			at = owner_at + (off.normalized() if off.length() > 0.01 else rt * facing) * 0.42
+		off = at - owner_at
+		if off.length() > LEASH_LEN:
+			at = owner_at + off.normalized() * LEASH_LEN
+	at = _guard_pet(p, at)
+	var moved := 0.0 if snap or dt <= 0.0 else Vector2(p.pos.x, p.pos.z).distance_to(at) / dt
+	p.speed = lerpf(p.speed, minf(moved, 5.0), minf(dt * 12.0, 1.0))
+	if p.speed < 0.05:
+		p.speed = 0.0
+	var step := p.vel if p.vel.length_squared() > 0.09 else d * facing
+	if p.speed > 0.15 or p.sit < 0.1 and n.still_t <= 0.0:
+		var spin := 9.0 if p.act == PetAct.FLEE else 5.5
+		p.yaw = rotate_toward(p.yaw, atan2(-step.x, -step.y), spin * dt)
+
+	# Follow the slope of the pavement under the dog instead of the walker's height.
+	var y := n.body.position.y
+	var slope := 0.0
+	if n.path != null:
+		var s_dog := n.s + (at - owner_at).dot(d)
+		var nose_dir := Vector2(-sin(p.yaw), -cos(p.yaw)).dot(d)
+		y = n.path.pos_at(clampf(s_dog, 0.0, n.path.length)).y
+		slope = atan2(n.path.pos_at(clampf(s_dog + 0.3 * nose_dir, 0.0, n.path.length)).y - y, 0.3)
+	p.pos = Vector3(at.x, y, at.y)
+	_advance_pet(p, dt)
+	_pose_pet(p)
+	p.root.transform = n.body.transform.affine_inverse() * Transform3D(Basis.from_euler(Vector3(slope, p.yaw, 0.0)), p.pos)
+
+	# The leash runs taut from the hand to the collar.
+	n.leash.visible = not n.injured
+	if n.leash.visible:
+		var a := _leash_hand(n)
+		var c := p.root.transform * (p.collar * p.size)
+		var span := c - a
+		var len_m := maxf(span.length(), 0.05)
+		var up := span / len_m
+		var x := up.cross(Vector3.FORWARD if absf(up.z) < 0.9 else Vector3.RIGHT).normalized()
+		n.leash.transform = Transform3D(Basis(x, up * len_m, x.cross(up)), (a + c) * 0.5)
 
 
 # --- Ground crows -----------------------------------------------------------------------------------------------
@@ -3016,6 +4036,11 @@ func _exit_tree() -> void:
 	_thud_wav = null
 	_gasp_wav = null
 	_horn_wav = null
+	_bark_wav = null
+	_pet_models.clear()
+	_path_room.clear()
+	_path_signals.clear()
+	_player_ref = null
 	_motion_lib = null
 	_ragdoll_phys_mat = null
 
@@ -3684,7 +4709,7 @@ func clear_emergency_alert() -> int:
 
 
 func get_emergency_bystander_stats() -> Dictionary:
-	var stats := {
+	var counts := {
 		"active": _emergency_active,
 		"age_sec": _emergency_alert_age,
 		"total_bystanders": 0,
@@ -3698,18 +4723,18 @@ func get_emergency_bystander_stats() -> Dictionary:
 	for n in npcs:
 		if n.react_mode < 2 or n.bystander_act == BystanderAct.NONE:
 			continue
-		stats["total_bystanders"] = int(stats["total_bystanders"]) + 1
+		counts["total_bystanders"] = int(counts["total_bystanders"]) + 1
 		if n.react_mode == 2:
-			stats["retreating"] = int(stats["retreating"]) + 1
+			counts["retreating"] = int(counts["retreating"]) + 1
 		elif n.react_mode == 3:
-			stats["watching"] = int(stats["watching"]) + 1
+			counts["watching"] = int(counts["watching"]) + 1
 		match n.bystander_act:
-			BystanderAct.FILM_PHONE: stats["filming"] = int(stats["filming"]) + 1
-			BystanderAct.POINT_TALK: stats["pointing"] = int(stats["pointing"]) + 1
-			BystanderAct.COUGH_RETREAT: stats["coughing"] = int(stats["coughing"]) + 1
+			BystanderAct.FILM_PHONE: counts["filming"] = int(counts["filming"]) + 1
+			BystanderAct.POINT_TALK: counts["pointing"] = int(counts["pointing"]) + 1
+			BystanderAct.COUGH_RETREAT: counts["coughing"] = int(counts["coughing"]) + 1
 		if n.bystander_phone != null and is_instance_valid(n.bystander_phone) and n.bystander_phone.visible:
-			stats["phones_visible"] = int(stats["phones_visible"]) + 1
-	return stats
+			counts["phones_visible"] = int(counts["phones_visible"]) + 1
+	return counts
 
 
 func _scan_new_emergency_bystanders() -> void:
@@ -4091,10 +5116,6 @@ func _update_skeleton_animation(n: CityNPC, dt: float) -> void:
 	elif absf(n.head_yaw_cur) > 0.005:
 		n.head_yaw_cur = move_toward(n.head_yaw_cur, 0.0, 4.5 * dt)
 		_apply_skeletal_head_look(n, n.head_yaw_cur)
-
-	if n.dog != null and n.path != null:
-		var gait := clampf(n.cur_speed / maxf(n.speed, 0.1), 0.0, 1.0)
-		_pose_dog(n, gait, 0.34, 0.50)
 
 
 func _apply_umbrella_pose(n: CityNPC) -> void:

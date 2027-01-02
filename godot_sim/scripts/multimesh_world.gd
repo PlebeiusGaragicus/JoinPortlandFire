@@ -63,6 +63,7 @@ const CHUNK_RANGE_PAD_RATIO: float = 0.56
 
 const BLDG_HASH_CELL_M: float = 48.0
 const BLDG_EAVE_PAD_M: float = 0.55       ## Protects overhanging shingled eaves & gutters around every OBB
+const FOLIAGE_OBB_MARGIN_M: float = 0.35  ## V16 Phase 1C: +0.35 m outward padding on building_obbs + walkin_colliders
 const MIN_TRUNK_WALL_CLEAR_M: float = 1.85 ## Strict >= 1.8 m minimum trunk clearance from every building wall
 const CROWN_EAVE_MARGIN_M: float = 0.30   ## Outermost foliage tip stops >= 0.30 m outside the roof eave!
 
@@ -101,6 +102,7 @@ var grass_nodes: Array[Node3D] = []        ## Includes all Far-Cry understory la
 var understory_nodes: Array[Node3D] = []   ## Dedicated subset of V15 Far-Cry understory MultiMesh chunks
 var understory_counts: Dictionary = {}     ## Exact spawned instance counts for telemetry & verification
 var pruned_tree_stats: Dictionary = {}     ## Exact anti-roof-clipping shift/drop/clamp stats
+var foliage_obb_rejected_stats: Dictionary = {} ## V16 Phase 1C: exact shrubs/bushes/foliage rejected from building interiors
 var cleaned_fences: Dictionary = {}        ## V16 Phase 0B: exact filtered continuous fence arrays (key -> Array)
 var fence_clean_stats: Dictionary = {}     ## V16 Phase 0B: before/after continuous perimeter fence statistics
 var foliage_shaders: Array[ShaderMaterial] = []
@@ -430,7 +432,7 @@ func _build_spatial_guards(data: Dictionary) -> void:
 			var yaw := float(b[4])
 			var y_top := float(b[7]) if (b as Array).size() >= 8 else float(b[6])
 			var rec: Array = [cx, cz, hu, hv, cos(yaw), sin(yaw), y_top]
-			var reach := sqrt(hu * hu + hv * hv) + BLDG_EAVE_PAD_M + 2.0
+			var reach := sqrt(hu * hu + hv * hv) + BLDG_EAVE_PAD_M + 5.0
 			var x0 := int(floor((cx - reach) / BLDG_HASH_CELL_M))
 			var x1 := int(floor((cx + reach) / BLDG_HASH_CELL_M))
 			var z0 := int(floor((cz - reach) / BLDG_HASH_CELL_M))
@@ -583,16 +585,59 @@ func _is_fence_point_clear(px: float, pz: float) -> bool:
 	return _nearest_building_query(px, pz).x >= 0.0
 
 
+var _walkin_door_pts: PackedVector2Array = PackedVector2Array()
+
+
+func _load_walkin_door_clearances(data: Dictionary) -> void:
+	_walkin_door_pts.clear()
+	if FileAccess.file_exists("res://data/interior_floorplans.json"):
+		var parsed: Variant = JSON.parse_string(FileAccess.get_file_as_string("res://data/interior_floorplans.json"))
+		if parsed is Dictionary:
+			for rec_v in (parsed as Dictionary).get("buildings", []):
+				if not (rec_v is Dictionary):
+					continue
+				var rec: Dictionary = rec_v as Dictionary
+				var gx: float = float(rec.get("gx", 0.0))
+				var gz: float = float(rec.get("gz", 0.0))
+				var b := Basis(Vector3.UP, float(rec.get("yaw", 0.0)))
+				for d_v in rec.get("doors", []):
+					if d_v is Array and (d_v as Array).size() >= 2:
+						var w: Vector3 = b * Vector3(float(d_v[0]), 0.0, float(d_v[1]))
+						_walkin_door_pts.append(Vector2(gx + w.x, gz + w.z))
+	for w_v in data.get("walkin_colliders", []):
+		if w_v is Array and (w_v as Array).size() >= 5:
+			var w: Array = w_v as Array
+			var gx: float = float(w[0])
+			var gz: float = float(w[1])
+			var lu: float = float(w[2])
+			var lv: float = float(w[3])
+			var b := Basis(Vector3.UP, float(w[4]))
+			var n_w: int = clampi(int(lu / 4.2), 1, 4)
+			var tc: float = 0.5 / float(n_w)
+			var loc := Vector3(-lu * 0.5 + lu * tc, 0.0, lv * 0.5)
+			var wp: Vector3 = b * loc
+			_walkin_door_pts.append(Vector2(gx + wp.x, gz + wp.z))
+
+
 func _is_fence_panel_clear(px: float, pz: float, yaw: float, sc: float, base_len: float) -> bool:
 	if not _is_fence_point_clear(px, pz):
 		return false
 	var hl: float = base_len * 0.5 * sc
 	var ux: float = cos(yaw)
 	var uz: float = -sin(yaw)
-	if not _is_fence_point_clear(px - ux * hl, pz - uz * hl):
+	var ax: float = px - ux * hl
+	var az: float = pz - uz * hl
+	var bx: float = px + ux * hl
+	var bz: float = pz + uz * hl
+	if not _is_fence_point_clear(ax, az):
 		return false
-	if not _is_fence_point_clear(px + ux * hl, pz + uz * hl):
+	if not _is_fence_point_clear(bx, bz):
 		return false
+	# V16 Phase 1: never let a yard fence panel block a walk-in building doorway!
+	for dp: Vector2 in _walkin_door_pts:
+		if absf(dp.x - px) < 4.5 and absf(dp.y - pz) < 4.5:
+			if _seg_point_dist_2d(dp.x, dp.y, ax, az, bx, bz) < 2.65:
+				return false
 	return true
 
 
@@ -841,6 +886,7 @@ func _snap_fence_run_micro_gaps(panels: Array, comp: Array, kinds: Dictionary, b
 
 func _clean_fence_perimeters(data: Dictionary) -> void:
 	cleaned_fences.clear()
+	_load_walkin_door_clearances(data)
 	var per_type: Dictionary = {}
 	var total_raw: int = 0
 	var total_kept: int = 0
@@ -1194,6 +1240,8 @@ func _emit_bucketed_multimesh(
 		mmi.multimesh = mm
 		if prefix.begins_with("MM_Fence_"):
 			mmi.set_meta(&"cleaned_fence_transforms", tfs)
+		if DisplayServer.get_name() == "headless":
+			mmi.set_meta(&"instance_transforms", tfs)
 		mmi.layers = layer_mask
 		if vis_begin > 0.0:
 			mmi.visibility_range_begin = (vis_begin + half_diag) if pad_begin else vis_begin
@@ -1223,15 +1271,73 @@ func _drop_station9_trees(rows: Array) -> int:
 	return dropped
 
 
-func _is_valid_understory_spot(px: float, pz: float, wall_pad: float) -> bool:
+func _is_valid_understory_spot(px: float, pz: float, wall_pad: float, reject_key: String = "") -> bool:
 	if ST9_APRON_EXCLUSION.has_point(Vector2(px, pz)):
 		return false
 	if _is_on_asphalt(px, pz, 0.35):
 		return false
 	if _is_in_water(px, pz):
 		return false
+	var eff_pad := maxf(wall_pad, FOLIAGE_OBB_MARGIN_M)
 	var q := _nearest_building_query(px, pz)
-	return q.x >= wall_pad
+	if q.x < eff_pad:
+		if reject_key != "":
+			foliage_obb_rejected_stats[reject_key] = int(foliage_obb_rejected_stats.get(reject_key, 0)) + 1
+		return false
+	return true
+
+
+## V16 Phase 1C: Strict rotated-OBB interior rejection (+0.35 m outward margin on ALL building_obbs + walkin_colliders)
+## for every static JSON foliage/shrub/hedge/bush/flower/grass/bark emitter, editing `data` in place so downstream
+## systems (YardAndPropPhysicsStreamer, WorldDestructionAndFire, Far-Cry understory) stay 100% synchronized.
+func _prune_foliage_inside_buildings(data: Dictionary) -> void:
+	foliage_obb_rejected_stats.clear()
+	var specs: Array = [
+		["bushes",            0.0],
+		["hedges_boxwood",    1.10],
+		["hedges_arborvitae", 0.35],
+		["flowers_white",     0.0],
+		["flowers_color",     0.0],
+		["grass_tufts",       0.0],
+		["bark_beds",         0.0],
+	]
+	var total_rejected: int = 0
+	var total_kept: int = 0
+	for sp in specs:
+		var key: String = String(sp[0])
+		var half_len: float = float(sp[1])
+		var raw: Array = data.get(key, [])
+		var kept: Array = []
+		var rejected: int = 0
+		for row_v in raw:
+			if typeof(row_v) != TYPE_ARRAY or (row_v as Array).size() < 3:
+				rejected += 1
+				continue
+			var r: Array = row_v as Array
+			var px := float(r[0])
+			var pz := float(r[2])
+			var ok := _nearest_building_query(px, pz).x >= FOLIAGE_OBB_MARGIN_M
+			if ok and ST9_APRON_EXCLUSION.has_point(Vector2(px, pz)):
+				ok = false
+			if ok and half_len > 0.0 and r.size() >= 4:
+				var yaw := float(r[3])
+				var sc := float(r[4]) if r.size() >= 5 else 1.0
+				var hl := half_len * sc
+				var ux := cos(yaw)
+				var uz := -sin(yaw)
+				if _nearest_building_query(px - ux * hl, pz - uz * hl).x < FOLIAGE_OBB_MARGIN_M \
+						or _nearest_building_query(px + ux * hl, pz + uz * hl).x < FOLIAGE_OBB_MARGIN_M:
+					ok = false
+			if ok:
+				kept.append(r)
+			else:
+				rejected += 1
+		data[key] = kept
+		foliage_obb_rejected_stats[key] = rejected
+		total_rejected += rejected
+		total_kept += kept.size()
+	foliage_obb_rejected_stats["json_total_rejected"] = total_rejected
+	foliage_obb_rejected_stats["json_total_kept"] = total_kept
 
 
 func _load_park_zones() -> Dictionary:
@@ -1322,7 +1428,7 @@ func _build_farcry_pnw_understory(
 			var rad := rng.randf_range(0.85, 1.95)
 			var px := tx + cos(ang) * rad
 			var pz := tz + sin(ang) * rad
-			if _is_valid_understory_spot(px, pz, 0.72):
+			if _is_valid_understory_spot(px, pz, 0.72, "sword_ferns"):
 				ferns_rows.append([px, _sample_dem(px, pz, ty), pz, rng.randf_range(0.72, 1.18), rng.randf() * TAU])
 
 	# Shaded sword fern drifts around selected broadleaf trees (~1,050)
@@ -1333,7 +1439,7 @@ func _build_farcry_pnw_understory(
 		var rad := rng.randf_range(0.78, 1.65)
 		var px := tx + cos(ang) * rad
 		var pz := tz + sin(ang) * rad
-		if _is_valid_understory_spot(px, pz, 0.72):
+		if _is_valid_understory_spot(px, pz, 0.72, "sword_ferns"):
 			ferns_rows.append([px, _sample_dem(px, pz, ty), pz, rng.randf_range(0.68, 1.08), rng.randf() * TAU])
 
 	# Ferns tucked along cedar fences & stone retaining walls (~650)
@@ -1343,13 +1449,13 @@ func _build_farcry_pnw_understory(
 		var side := 0.55 if (fi % 2 == 0) else -0.55
 		var px := float(f[0]) + cos(yaw + PI * 0.5) * side + rng.randf_range(-0.35, 0.35)
 		var pz := float(f[2]) + sin(yaw + PI * 0.5) * side + rng.randf_range(-0.35, 0.35)
-		if _is_valid_understory_spot(px, pz, 0.72):
+		if _is_valid_understory_spot(px, pz, 0.72, "sword_ferns"):
 			ferns_rows.append([px, _sample_dem(px, pz, float(f[1])), pz, rng.randf_range(0.68, 1.05), rng.randf() * TAU])
 	for ri in range(0, retaining.size(), 3):
 		var r: Array = retaining[ri]
 		var px := float(r[0]) + rng.randf_range(-0.85, 0.85)
 		var pz := float(r[2]) + rng.randf_range(-0.85, 0.85)
-		if _is_valid_understory_spot(px, pz, 0.72):
+		if _is_valid_understory_spot(px, pz, 0.72, "sword_ferns"):
 			ferns_rows.append([px, _sample_dem(px, pz, float(r[1])), pz, rng.randf_range(0.66, 1.02), rng.randf() * TAU])
 
 	# --- 2. BLOOMING SALAL & RHODODENDRON SHRUBS (~2,100+ extra lush shrubs!) ---
@@ -1360,21 +1466,21 @@ func _build_farcry_pnw_understory(
 		var rad := rng.randf_range(1.45, 2.85)
 		var px := float(t[0]) + cos(ang) * rad
 		var pz := float(t[2]) + sin(ang) * rad
-		if _is_valid_understory_spot(px, pz, 1.05):
+		if _is_valid_understory_spot(px, pz, 1.05, "salal_rhododendrons"):
 			rhodie_rows.append([px, _sample_dem(px, pz, float(t[1])), pz, rng.randf_range(0.76, 1.24), rng.randf() * TAU])
 	for fi in range(0, fences_cedar.size(), 3):
 		var f: Array = fences_cedar[fi]
 		var yaw := float(f[3])
 		var px := float(f[0]) + cos(yaw + PI * 0.5) * 0.75 + rng.randf_range(-0.4, 0.4)
 		var pz := float(f[2]) + sin(yaw + PI * 0.5) * 0.75 + rng.randf_range(-0.4, 0.4)
-		if _is_valid_understory_spot(px, pz, 1.05):
+		if _is_valid_understory_spot(px, pz, 1.05, "salal_rhododendrons"):
 			rhodie_rows.append([px, _sample_dem(px, pz, float(f[1])), pz, rng.randf_range(0.72, 1.14), rng.randf() * TAU])
 	for bi in range(0, bushes.size(), 6):
 		var b: Array = bushes[bi]
 		var ang := rng.randf() * TAU
 		var px := float(b[0]) + cos(ang) * rng.randf_range(0.95, 1.70)
 		var pz := float(b[2]) + sin(ang) * rng.randf_range(0.95, 1.70)
-		if _is_valid_understory_spot(px, pz, 1.05):
+		if _is_valid_understory_spot(px, pz, 1.05, "salal_rhododendrons"):
 			rhodie_rows.append([px, _sample_dem(px, pz, float(b[1])), pz, rng.randf_range(0.74, 1.12), rng.randf() * TAU])
 
 	# --- 3. PORTLAND FRONT-YARD HYDRANGEA HEDGES (~1,150+ extra lush lavender hedges!) ---
@@ -1382,21 +1488,21 @@ func _build_farcry_pnw_understory(
 		var m: Array = bark_beds[mi]
 		var px := float(m[0]) + rng.randf_range(-0.75, 0.75)
 		var pz := float(m[2]) + rng.randf_range(-0.75, 0.75)
-		if _is_valid_understory_spot(px, pz, 0.95):
+		if _is_valid_understory_spot(px, pz, 0.95, "hydrangea_hedges"):
 			hydrangea_rows.append([px, _sample_dem(px, pz, float(m[1])), pz, rng.randf_range(0.72, 1.12), float(m[3]) + rng.randf_range(-0.35, 0.35)])
 	for pi in range(0, fences_picket.size(), 3):
 		var p: Array = fences_picket[pi]
 		var yaw := float(p[3])
 		var px := float(p[0]) + cos(yaw + PI * 0.5) * 0.65
 		var pz := float(p[2]) + sin(yaw + PI * 0.5) * 0.65
-		if _is_valid_understory_spot(px, pz, 0.95):
+		if _is_valid_understory_spot(px, pz, 0.95, "hydrangea_hedges"):
 			hydrangea_rows.append([px, _sample_dem(px, pz, float(p[1])), pz, rng.randf_range(0.70, 1.08), yaw])
 	for wi in range(0, fences_wire.size(), 5):
 		var w: Array = fences_wire[wi]
 		var yaw := float(w[3])
 		var px := float(w[0]) + cos(yaw + PI * 0.5) * 0.65
 		var pz := float(w[2]) + sin(yaw + PI * 0.5) * 0.65
-		if _is_valid_understory_spot(px, pz, 0.95):
+		if _is_valid_understory_spot(px, pz, 0.95, "hydrangea_hedges"):
 			hydrangea_rows.append([px, _sample_dem(px, pz, float(w[1])), pz, rng.randf_range(0.70, 1.06), yaw])
 
 	# --- 4. SWAYING WILD GRASS & CLOVER CARPET (~7,800+ lush meadow clumps!) ---
@@ -1410,7 +1516,7 @@ func _build_farcry_pnw_understory(
 			var rad := rng.randf_range(0.65, 1.85)
 			var px := tx + cos(ang) * rad
 			var pz := tz + sin(ang) * rad
-			if _is_valid_understory_spot(px, pz, 0.55):
+			if _is_valid_understory_spot(px, pz, 0.55, "wild_grass_clumps"):
 				grass_rows.append([px, _sample_dem(px, pz, ty), pz, rng.randf_range(0.75, 1.30), rng.randf() * TAU])
 	for ti in range(conifers.size()):
 		var t: Array = conifers[ti]
@@ -1420,13 +1526,13 @@ func _build_farcry_pnw_understory(
 			var rad := rng.randf_range(0.75, 2.30)
 			var px := tx + cos(ang) * rad
 			var pz := tz + sin(ang) * rad
-			if _is_valid_understory_spot(px, pz, 0.55):
+			if _is_valid_understory_spot(px, pz, 0.55, "wild_grass_clumps"):
 				grass_rows.append([px, _sample_dem(px, pz, ty), pz, rng.randf_range(0.75, 1.35), rng.randf() * TAU])
 	for mi in range(bark_beds.size()):
 		var m: Array = bark_beds[mi]
 		var px := float(m[0]) + rng.randf_range(-1.15, 1.15)
 		var pz := float(m[2]) + rng.randf_range(-1.15, 1.15)
-		if _is_valid_understory_spot(px, pz, 0.55):
+		if _is_valid_understory_spot(px, pz, 0.55, "wild_grass_clumps"):
 			grass_rows.append([px, _sample_dem(px, pz, float(m[1])), pz, rng.randf_range(0.72, 1.20), rng.randf() * TAU])
 
 	# --- 5. EXTRA LAURELHURST PARK & MT. TABOR FAR-CRY BIOME BOOST + WESTERN RED CEDARS! ---
@@ -1440,27 +1546,27 @@ func _build_farcry_pnw_understory(
 		for _i in range(int(p_spec[1])):
 			var px := rng.randf_range(rect.position.x, rect.end.x)
 			var pz := rng.randf_range(rect.position.y, rect.end.y)
-			if _is_valid_understory_spot(px, pz, 1.1):
+			if _is_valid_understory_spot(px, pz, 1.1, "sword_ferns"):
 				ferns_rows.append([px, _sample_dem(px, pz), pz, rng.randf_range(0.82, 1.36), rng.randf() * TAU])
 		for _i in range(int(p_spec[2])):
 			var px := rng.randf_range(rect.position.x, rect.end.x)
 			var pz := rng.randf_range(rect.position.y, rect.end.y)
-			if _is_valid_understory_spot(px, pz, 1.3):
+			if _is_valid_understory_spot(px, pz, 1.3, "salal_rhododendrons"):
 				rhodie_rows.append([px, _sample_dem(px, pz), pz, rng.randf_range(0.84, 1.38), rng.randf() * TAU])
 		for _i in range(int(p_spec[3])):
 			var px := rng.randf_range(rect.position.x, rect.end.x)
 			var pz := rng.randf_range(rect.position.y, rect.end.y)
-			if _is_valid_understory_spot(px, pz, 1.2):
+			if _is_valid_understory_spot(px, pz, 1.2, "hydrangea_hedges"):
 				hydrangea_rows.append([px, _sample_dem(px, pz), pz, rng.randf_range(0.78, 1.20), rng.randf() * TAU])
 		for _i in range(int(p_spec[4])):
 			var px := rng.randf_range(rect.position.x, rect.end.x)
 			var pz := rng.randf_range(rect.position.y, rect.end.y)
-			if _is_valid_understory_spot(px, pz, 0.8):
+			if _is_valid_understory_spot(px, pz, 0.8, "wild_grass_clumps"):
 				grass_rows.append([px, _sample_dem(px, pz), pz, rng.randf_range(0.82, 1.40), rng.randf() * TAU])
 		for _i in range(int(p_spec[5])):
 			var px := rng.randf_range(rect.position.x, rect.end.x)
 			var pz := rng.randf_range(rect.position.y, rect.end.y)
-			if _is_valid_understory_spot(px, pz, 4.8):
+			if _is_valid_understory_spot(px, pz, 4.8, "western_red_cedars"):
 				cedar_rows.append([px, _sample_dem(px, pz), pz, rng.randf_range(13.5, 22.0), rng.randf() * TAU])
 
 	# Sprinkle graceful Western Red Cedars in deep open yards/greenbelts around the neighborhood (>= 4.8 m clear of ALL buildings & roads!)
@@ -1469,7 +1575,7 @@ func _build_farcry_pnw_understory(
 		var ang := rng.randf() * TAU
 		var px := float(t[0]) + cos(ang) * rng.randf_range(3.6, 6.2)
 		var pz := float(t[2]) + sin(ang) * rng.randf_range(3.6, 6.2)
-		if _is_valid_understory_spot(px, pz, 4.8):
+		if _is_valid_understory_spot(px, pz, 4.8, "western_red_cedars"):
 			cedar_rows.append([px, _sample_dem(px, pz, float(t[1])), pz, rng.randf_range(12.5, 19.5), rng.randf() * TAU])
 
 	# --- SPAWN ALL FAR-CRY UNDERSTORY MULTIMESH CHUNKS (SHADOWS OFF, LAYER 8, STRICT VISIBILITY CULL!) ---
@@ -1551,6 +1657,7 @@ func build_from_json(json_path: String = "res://data/sim_v4_instances.json") -> 
 	_build_spatial_guards(data)
 	_load_park_zones()
 	_clean_fence_perimeters(data)
+	_prune_foliage_inside_buildings(data)
 
 	var conifers: Array = data.get("conifers", [])
 	var broadleaves: Array = data.get("broadleaves", [])
@@ -1803,6 +1910,17 @@ func build_from_json(json_path: String = "res://data/sim_v4_instances.json") -> 
 	_water_excl_rects.clear()
 	_hm_heights = PackedFloat32Array()
 
+	var fc_obb_rej: int = int(foliage_obb_rejected_stats.get("sword_ferns", 0)) \
+		+ int(foliage_obb_rejected_stats.get("salal_rhododendrons", 0)) \
+		+ int(foliage_obb_rejected_stats.get("hydrangea_hedges", 0)) \
+		+ int(foliage_obb_rejected_stats.get("wild_grass_clumps", 0)) \
+		+ int(foliage_obb_rejected_stats.get("western_red_cedars", 0))
+	foliage_obb_rejected_stats["understory_total_rejected"] = fc_obb_rej
+	foliage_obb_rejected_stats["total_rejected"] = int(foliage_obb_rejected_stats.get("json_total_rejected", 0)) + fc_obb_rej
+	print("  MultiMeshWorldBuilder V16-1C OBB foliage rejection (+%.2fm margin): %d total rejected (%d JSON shrubs/hedges/flowers/grass/bark + %d Far-Cry understory) %s" % [
+		FOLIAGE_OBB_MARGIN_M, int(foliage_obb_rejected_stats["total_rejected"]),
+		int(foliage_obb_rejected_stats.get("json_total_rejected", 0)), fc_obb_rej, str(foliage_obb_rejected_stats)
+	])
 	print("  MultiMeshWorldBuilder V15-C4: %d tree (%d shadow proxies), %d grass+understory (%d FC chunks: %s), %d light, %d hydrant, %d street+yard chunks | %d foliage shaders, %d wet bark mats" % [
 		trees_nodes.size(), tree_shadow_nodes.size(), grass_nodes.size(), understory_nodes.size(),
 		str(understory_counts), streetlights_nodes.size(), hydrants_nodes.size(), furniture_nodes.size(),

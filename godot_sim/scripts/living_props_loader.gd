@@ -23,8 +23,7 @@ const PROP_SPECS: Array[Array] = [
 	["mailbox_usps_blue",       105.0, false, 8],
 	["mailbox_porch_post",       95.0, false, 8],
 	["little_free_library",     105.0, false, 8],
-	["dog_golden_retriever",     95.0, false, 8],
-	["dog_labrador_black",       95.0, false, 8],
+	# V16: static statue dogs retired — LivingNPCs spawns 18-bone animated living dogs & cats!
 	["porch_chair_adirondack",   95.0, false, 8],
 	["potted_plant_terracotta",  95.0, false, 8],
 	["ac_condenser_unit",        95.0, false, 8],

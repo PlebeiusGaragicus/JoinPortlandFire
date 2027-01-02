@@ -23,6 +23,27 @@ const CULL_M: float = 220.0
 const CULL_MARGIN: float = 15.0
 const CHUNK_M: float = 160.0
 
+## V16 Phase 1C: Solid Layer-5 camp prop colliders & interactive pushable shopping carts!
+const COLLIDER_STREAM_IN_M: float = 35.0
+const COLLIDER_STREAM_OUT_M: float = 44.0
+const COLLIDER_LAYER_5: int = 16
+const CART_COLLISION_MASK: int = 1 | 2 | 4 | 8 | 16
+const CART_MASS_KG: float = 22.0
+const CART_FRICTION: float = 0.22
+const CART_LINEAR_DAMP: float = 0.9
+const CART_ANGULAR_DAMP: float = 2.0
+
+## Exact GLB AABB fallback dimensions (metres) for headless / unimported mesh safety
+const PROP_FALLBACK_AABB: Dictionary = {
+	"camp_dome_tent_blue":  AABB(Vector3(-1.10, 0.0, -1.00), Vector3(2.20, 1.25, 2.00)),
+	"camp_dome_tent_green": AABB(Vector3(-1.05, 0.0, -0.90), Vector3(2.10, 1.20, 1.80)),
+	"camp_tarp_shelter":    AABB(Vector3(-1.40, 0.0, -1.10), Vector3(2.80, 1.45, 2.20)),
+	"camp_shopping_cart":   AABB(Vector3(-0.29, 0.0, -0.475), Vector3(0.58, 0.98, 0.95)),
+	"camp_trash_pile":      AABB(Vector3(-0.80, 0.0, -0.65), Vector3(1.60, 0.58, 1.30)),
+	"camp_fire_ring":       AABB(Vector3(-0.375, 0.0, -0.375), Vector3(0.75, 0.33, 0.75)),
+	"camp_seated_person":   AABB(Vector3(-0.324, 0.0, -0.418), Vector3(0.648, 1.08, 0.837)),
+}
+
 const FLAME_RANGE_M: float = 170.0
 const EMBER_RANGE_M: float = 90.0
 const SMOKE_RANGE_M: float = 340.0
@@ -158,7 +179,28 @@ var _smoke_pm: ParticleProcessMaterial
 var _ember_pm: ParticleProcessMaterial
 var _time: float = 0.0
 var _tick: float = 0.0
+var _collider_tick: float = 0.0
 var _is_setup: bool = false
+
+## V16 Phase 1C: Streamed Layer-5 camp prop records & physics roots
+class CampColliderRecord:
+	var prop: String
+	var world_pos: Vector3
+	var yaw: float
+	var scale_f: float
+	var mesh_aabb: AABB
+	var mesh: Mesh
+	var mmi: MultiMeshInstance3D
+	var inst_idx: int = -1
+	var is_cart: bool = false
+	var static_body: StaticBody3D
+	var cart_body: RigidBody3D
+
+var _collider_records: Array[CampColliderRecord] = []
+var _active_static_count: int = 0
+var _active_cart_count: int = 0
+var _collider_root: Node3D
+var _cart_phys_mat: PhysicsMaterial
 
 
 func setup(wd: WorldData, wx: WeatherLightingController) -> void:
@@ -168,6 +210,12 @@ func setup(wd: WorldData, wx: WeatherLightingController) -> void:
 	name = "Portland_Street_Camps"
 	world_data = wd
 	weather_ctrl = wx
+	_collider_root = Node3D.new()
+	_collider_root.name = "CampColliders_Layer5"
+	add_child(_collider_root)
+	_cart_phys_mat = PhysicsMaterial.new()
+	_cart_phys_mat.friction = CART_FRICTION
+	_cart_phys_mat.bounce = 0.04
 	var camps := _load_camps()
 	if camps.is_empty():
 		return
@@ -175,11 +223,19 @@ func setup(wd: WorldData, wx: WeatherLightingController) -> void:
 	_build_fires(camps)
 	_build_light_pool()
 	_slow_update()
-	print("  PortlandStreetCamps V9: %d camps, %d warming fires, %d chunks %s" % [
-		camps.size(), active_fires.size(), chunk_nodes.size(), instance_counts])
+	update_colliders_around(_actor_or_camera_position())
+	print("  PortlandStreetCamps V9+1C: %d camps, %d warming fires, %d chunks, %d solid camp collider records (%d pushable carts) %s" % [
+		camps.size(), active_fires.size(), chunk_nodes.size(), _collider_records.size(),
+		int(instance_counts.get("camp_shopping_cart", 0)), instance_counts])
 
 
 func _process(delta: float) -> void:
+	if not _is_setup:
+		return
+	_collider_tick += delta
+	if _collider_tick >= 0.15:
+		_collider_tick = 0.0
+		update_colliders_around(_actor_or_camera_position())
 	if active_fires.is_empty():
 		return
 	_time += delta
@@ -188,6 +244,20 @@ func _process(delta: float) -> void:
 		_tick = 0.0
 		_slow_update()
 	_update_lights(delta)
+
+
+func _physics_process(_delta: float) -> void:
+	if _active_cart_count <= 0 or world_data == null:
+		return
+	# Safety floor guard: prevent a pushed shopping cart from ever tunneling below Layer-1 DEM terrain
+	for rec: CampColliderRecord in _collider_records:
+		if rec.cart_body == null or not is_instance_valid(rec.cart_body):
+			continue
+		var p: Vector3 = rec.cart_body.global_position
+		var gy: float = world_data.sample_height(p.x, p.z)
+		if p.y < gy - 0.35:
+			rec.cart_body.global_position = Vector3(p.x, gy + 0.04, p.z)
+			rec.cart_body.linear_velocity.y = maxf(rec.cart_body.linear_velocity.y, 0.0)
 
 
 # ---------------------------------------------------------------------------------------
@@ -245,35 +315,69 @@ func _camera_position() -> Vector3:
 	return cam.global_position if cam else Vector3.ZERO
 
 
+func _actor_or_camera_position() -> Vector3:
+	var p := get_parent()
+	if p != null:
+		var eng: Variant = p.get("engine9")
+		if eng is Node3D and eng.get("is_driven") == true:
+			return (eng as Node3D).global_position
+		var pl: Variant = p.get("player")
+		if pl is Node3D and is_instance_valid(pl):
+			return (pl as Node3D).global_position
+	return _camera_position()
+
+
 # ---------------------------------------------------------------------------------------
-# 1. CAMP PROPS
+# 1. CAMP PROPS + V16 PHASE 1C SOLID LAYER-5 STREAMED COLLIDERS & PUSHABLE CARTS
 # ---------------------------------------------------------------------------------------
 func _build_props(camps: Array) -> void:
 	for spec: Array in PROP_SPECS:
 		var prop: String = spec[0]
-		var buckets: Dictionary = {}
+		var buckets: Dictionary = {}       # Vector2i -> Array of [Transform3D, yaw, sc]
 		var count := 0
 		for camp: Dictionary in camps:
 			for row: Array in (camp["props"] as Dictionary).get(prop, []):
+				var yaw := float(row[3])
 				var sc := float(row[4])
-				var xf := Transform3D(Basis(Vector3.UP, float(row[3])).scaled(Vector3(sc, sc, sc)),
-						Vector3(float(row[0]), float(row[1]), float(row[2])))
-				var key := Vector2i(floori(xf.origin.x / CHUNK_M), floori(xf.origin.z / CHUNK_M))
+				var pos := Vector3(float(row[0]), float(row[1]), float(row[2]))
+				var xf := Transform3D(Basis(Vector3.UP, yaw).scaled(Vector3(sc, sc, sc)), pos)
+				var key := Vector2i(floori(pos.x / CHUNK_M), floori(pos.z / CHUNK_M))
 				if not buckets.has(key):
 					buckets[key] = []
-				(buckets[key] as Array).append(xf)
+				(buckets[key] as Array).append([xf, yaw, sc])
 				count += 1
 		if count == 0:
 			continue
 		var mesh := _load_mesh(prop)
-		if mesh == null:
-			continue
+		var fallback_ab: AABB = PROP_FALLBACK_AABB.get(prop, AABB(Vector3(-0.5, 0.0, -0.5), Vector3(1.0, 1.0, 1.0)))
+		var mesh_ab: AABB = mesh.get_aabb() if mesh != null else fallback_ab
+		var is_cart := (prop == "camp_shopping_cart")
 		for key: Vector2i in buckets:
-			_spawn_chunk("Camp_%s_%d_%d" % [prop, key.x, key.y], mesh, buckets[key], bool(spec[1]))
+			var entries: Array = buckets[key]
+			var xforms: Array = []
+			for e: Array in entries:
+				xforms.append(e[0])
+			var mmi: MultiMeshInstance3D = null
+			if mesh != null:
+				mmi = _spawn_chunk("Camp_%s_%d_%d" % [prop, key.x, key.y], mesh, xforms, bool(spec[1]))
+			for i: int in entries.size():
+				var e: Array = entries[i]
+				var xf: Transform3D = e[0]
+				var rec := CampColliderRecord.new()
+				rec.prop = prop
+				rec.world_pos = xf.origin
+				rec.yaw = float(e[1])
+				rec.scale_f = float(e[2])
+				rec.mesh_aabb = mesh_ab
+				rec.mesh = mesh
+				rec.mmi = mmi
+				rec.inst_idx = i
+				rec.is_cart = is_cart
+				_collider_records.append(rec)
 		instance_counts[prop] = count
 
 
-func _spawn_chunk(chunk_name: String, mesh: Mesh, xforms: Array, cast_shadows: bool) -> void:
+func _spawn_chunk(chunk_name: String, mesh: Mesh, xforms: Array, cast_shadows: bool) -> MultiMeshInstance3D:
 	var bounds := AABB((xforms[0] as Transform3D).origin, Vector3.ZERO)
 	for xf: Transform3D in xforms:
 		bounds = bounds.expand(xf.origin)
@@ -296,6 +400,148 @@ func _spawn_chunk(chunk_name: String, mesh: Mesh, xforms: Array, cast_shadows: b
 	mmi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON if cast_shadows else GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	add_child(mmi)
 	chunk_nodes.append(mmi)
+	return mmi
+
+
+## Streams solid Layer-5 StaticBody3Ds for all camp tents/tarps/trash/fire-rings/residents and
+## interactive pushable/rollable RigidBody3Ds for camp shopping carts within 35 m (free beyond 44 m).
+func update_colliders_around(actor_pos: Vector3) -> void:
+	if _collider_root == null or _collider_records.is_empty():
+		return
+	var r_in2: float = COLLIDER_STREAM_IN_M * COLLIDER_STREAM_IN_M
+	var r_out2: float = COLLIDER_STREAM_OUT_M * COLLIDER_STREAM_OUT_M
+	for rec: CampColliderRecord in _collider_records:
+		var pos: Vector3 = rec.cart_body.global_position if (rec.cart_body != null and is_instance_valid(rec.cart_body)) else rec.world_pos
+		var dx: float = pos.x - actor_pos.x
+		var dz: float = pos.z - actor_pos.z
+		var d2: float = dx * dx + dz * dz
+		if rec.is_cart:
+			if rec.cart_body == null and d2 <= r_in2:
+				_spawn_cart_body(rec)
+			elif rec.cart_body != null and d2 > r_out2:
+				_despawn_cart_body(rec)
+		else:
+			if rec.static_body == null and d2 <= r_in2:
+				_spawn_static_camp_body(rec)
+			elif rec.static_body != null and d2 > r_out2:
+				_despawn_static_camp_body(rec)
+
+
+func _spawn_static_camp_body(rec: CampColliderRecord) -> void:
+	var sb := StaticBody3D.new()
+	sb.name = "Solid_%s_%d" % [rec.prop, _active_static_count]
+	sb.collision_layer = COLLIDER_LAYER_5
+	sb.collision_mask = 0xFFFFF
+	sb.transform = Transform3D(Basis(Vector3.UP, rec.yaw), rec.world_pos)
+	var cs := CollisionShape3D.new()
+	var box := BoxShape3D.new()
+	box.size = Vector3(
+		maxf(rec.mesh_aabb.size.x * rec.scale_f, 0.28),
+		maxf(rec.mesh_aabb.size.y * rec.scale_f, 0.28),
+		maxf(rec.mesh_aabb.size.z * rec.scale_f, 0.28),
+	)
+	cs.shape = box
+	cs.position = Vector3(
+		rec.mesh_aabb.get_center().x * rec.scale_f,
+		rec.mesh_aabb.get_center().y * rec.scale_f,
+		rec.mesh_aabb.get_center().z * rec.scale_f,
+	)
+	sb.add_child(cs)
+	_collider_root.add_child(sb)
+	rec.static_body = sb
+	_active_static_count += 1
+
+
+func _despawn_static_camp_body(rec: CampColliderRecord) -> void:
+	if rec.static_body != null and is_instance_valid(rec.static_body):
+		rec.static_body.queue_free()
+	rec.static_body = null
+	_active_static_count = maxi(0, _active_static_count - 1)
+
+
+func _spawn_cart_body(rec: CampColliderRecord) -> void:
+	var rb := RigidBody3D.new()
+	rb.name = "Pushable_CampShoppingCart_%d" % _active_cart_count
+	rb.mass = CART_MASS_KG
+	rb.continuous_cd = true
+	rb.physics_material_override = _cart_phys_mat
+	rb.linear_damp = CART_LINEAR_DAMP
+	rb.angular_damp = CART_ANGULAR_DAMP
+	rb.lock_rotation = false
+	rb.center_of_mass_mode = RigidBody3D.CENTER_OF_MASS_MODE_CUSTOM
+	rb.center_of_mass = Vector3(0.0, 0.14 * rec.scale_f, 0.0)
+	rb.collision_layer = COLLIDER_LAYER_5
+	rb.collision_mask = CART_COLLISION_MASK
+	rb.set_meta("no_pickup", true)
+	rb.set_meta("camp_prop", "camp_shopping_cart")
+
+	var spawn_pos := rec.world_pos
+	if world_data != null:
+		spawn_pos.y = maxf(spawn_pos.y, world_data.sample_height(spawn_pos.x, spawn_pos.z)) + 0.02
+	else:
+		spawn_pos.y += 0.02
+	rb.transform = Transform3D(Basis(Vector3.UP, rec.yaw), spawn_pos)
+
+	var cs := CollisionShape3D.new()
+	var box := BoxShape3D.new()
+	box.size = Vector3(
+		maxf(rec.mesh_aabb.size.x * rec.scale_f, 0.45),
+		maxf(rec.mesh_aabb.size.y * rec.scale_f, 0.75),
+		maxf(rec.mesh_aabb.size.z * rec.scale_f, 0.70),
+	)
+	cs.shape = box
+	cs.position = Vector3(
+		rec.mesh_aabb.get_center().x * rec.scale_f,
+		rec.mesh_aabb.get_center().y * rec.scale_f,
+		rec.mesh_aabb.get_center().z * rec.scale_f,
+	)
+	rb.add_child(cs)
+
+	if rec.mesh != null:
+		var mi := MeshInstance3D.new()
+		mi.name = "CartMesh"
+		mi.mesh = rec.mesh
+		mi.scale = Vector3.ONE * rec.scale_f
+		mi.layers = PROP_LAYER | CASTER_LAYER
+		mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON
+		rb.add_child(mi)
+
+	# Hide static MultiMesh copy while dynamic RigidBody3D owns the visual + physics
+	if rec.mmi != null and rec.mmi.multimesh != null and rec.inst_idx >= 0 and rec.inst_idx < rec.mmi.multimesh.instance_count:
+		rec.mmi.multimesh.set_instance_transform(
+			rec.inst_idx,
+			Transform3D(Basis().scaled(Vector3.ZERO), rec.world_pos - rec.mmi.position)
+		)
+
+	_collider_root.add_child(rb)
+	rec.cart_body = rb
+	_active_cart_count += 1
+
+
+func _despawn_cart_body(rec: CampColliderRecord) -> void:
+	if rec.cart_body != null and is_instance_valid(rec.cart_body):
+		var settled_tf: Transform3D = rec.cart_body.global_transform
+		rec.world_pos = settled_tf.origin
+		rec.yaw = settled_tf.basis.get_euler().y
+		if rec.mmi != null and rec.mmi.multimesh != null and rec.inst_idx >= 0 and rec.inst_idx < rec.mmi.multimesh.instance_count:
+			var restored_basis := settled_tf.basis.orthonormalized().scaled(Vector3.ONE * rec.scale_f)
+			rec.mmi.multimesh.set_instance_transform(
+				rec.inst_idx,
+				Transform3D(restored_basis, rec.world_pos - rec.mmi.position)
+			)
+		rec.cart_body.queue_free()
+	rec.cart_body = null
+	_active_cart_count = maxi(0, _active_cart_count - 1)
+
+
+func get_collider_stats() -> Dictionary:
+	return {
+		"total_records": _collider_records.size(),
+		"active_static_bodies": _active_static_count,
+		"active_cart_bodies": _active_cart_count,
+		"stream_in_m": COLLIDER_STREAM_IN_M,
+		"stream_out_m": COLLIDER_STREAM_OUT_M,
+	}
 
 
 # ---------------------------------------------------------------------------------------

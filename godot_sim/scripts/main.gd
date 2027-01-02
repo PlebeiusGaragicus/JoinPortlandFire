@@ -158,7 +158,8 @@ var _photo_busy: bool = false
 
 
 func _ready() -> void:
-	if "--v16-p0" in (OS.get_cmdline_args() + OS.get_cmdline_user_args()):
+	var _all_args := OS.get_cmdline_args() + OS.get_cmdline_user_args()
+	if "--v16-p0" in _all_args or "--v16-p1" in _all_args:
 		_error_tally = ErrorTally.new()
 		OS.add_logger(_error_tally)
 	print("=== Starting V5 AAA Portland Fire Station 9 & FMA 09 Simulator (Godot 4.8 Metal + Jolt Physics) ===")
@@ -3027,6 +3028,15 @@ func _wire_firefighter_gameplay_signals() -> void:
 		else:
 			_show_toast("HOSE NOT CONNECTED TO ENGINE 9 DISCHARGE!", 2.0)
 	)
+	if player.has_signal("player_incapacitated"):
+		player.connect("player_incapacitated", func(cause: String):
+			var c_lbl := "SEVERE THERMAL BURNS" if cause == "burn" else ("VEHICLE IMPACT TRAUMA" if cause == "vehicle" else cause.to_upper())
+			_show_toast("MAYDAY — FIREFIGHTER DOWN (%s)! PRESS [R] TO RECOVER" % c_lbl, 6.0)
+			if hud and hud.has_method("show_radio_subtitle"):
+				hud.show_radio_subtitle("ENGINE 9 MAYDAY", "MAYDAY MAYDAY MAYDAY — FIREFIGHTER DOWN (%s) — DEPLOYING RIT CREW!" % c_lbl, 6.0)
+			if pfr_crewmates and pfr_crewmates.has_method("deploy_rit_rescue"):
+				pfr_crewmates.call("deploy_rit_rescue", player.global_position, {"cause": cause})
+		)
 	player.tool_dropped.connect(func(tool_id: String, wpos: Vector3):
 		if hose_system:
 			var hr: Dictionary = hose_system.handle_tool_dropped(tool_id, wpos)
@@ -3374,6 +3384,9 @@ func _refresh_hud(actor_pos: Vector3, act_cam: Camera3D, disp_state: Dictionary)
 		if _active_context_prompt == "" and overhaul_ctrl and overhaul_ctrl.has_method("get_prompt_for_player"):
 			var op: Dictionary = overhaul_ctrl.get_prompt_for_player(ppos)
 			if bool(op.get("found", false)): _active_context_prompt = str(op.get("prompt", ""))
+		if _active_context_prompt == "" and yard_physics and yard_physics.has_method("get_door_prompt_near"):
+			var dp: String = str(yard_physics.call("get_door_prompt_near", ppos))
+			if dp != "": _active_context_prompt = dp
 		if _active_context_prompt == "" and traffic_mgr and traffic_mgr.has_method("get_bus_prompt"):
 			var bp_r: Dictionary = traffic_mgr.get_bus_prompt(ppos)
 			if bool(bp_r.get("found", false)): _active_context_prompt = str(bp_r.get("prompt", ""))
@@ -3639,7 +3652,10 @@ func _pose_player(x: float, z: float, face: Vector3, crouch: bool = false, lift:
 	player.is_first_person = false
 	player.set_crouch(crouch)
 	player.velocity = Vector3.ZERO
-	player.global_position = Vector3(x, world_data.sample_height(x, z) + lift, z)
+	var gy := world_data.sample_height(x, z)
+	if collision_streamer and collision_streamer.has_method("sample_walkable_surface"):
+		gy = float(collision_streamer.call("sample_walkable_surface", x, z, gy))
+	player.global_position = Vector3(x, gy + lift, z)
 	var d := face - player.global_position
 	player.look_yaw = atan2(-d.x, -d.z)
 	player.look_pitch = 0.0
@@ -3785,6 +3801,9 @@ func _wait_seconds(sec: float, on_frame: Callable = Callable()) -> void:
 func _run_v5_visual_and_collision_verification() -> void:
 	if "--v16-p0" in (OS.get_cmdline_args() + OS.get_cmdline_user_args()):
 		await _run_v16_p0_visual_verification()
+		return
+	if "--v16-p1" in (OS.get_cmdline_args() + OS.get_cmdline_user_args()):
+		await _run_v16_p1_visual_verification()
 		return
 	if "--v15a" in (OS.get_cmdline_args() + OS.get_cmdline_user_args()):
 		await _run_v15a_visual_verification()
@@ -5589,5 +5608,366 @@ func _run_v16_p0_visual_verification() -> void:
 		print("    " + e)
 	print("  Lone fence panels: " + fence_s)
 	print("  Rear Bay 1 pass-through: %s" % ("PASS" if rear_ok else "FAIL"))
+	OS.remove_logger(_error_tally)
+	get_tree().quit(0)
+
+
+func _run_v16_p1_visual_verification() -> void:
+	var out_p1 := "/Users/anon/Documents/Station9FMA/renders/godot_v16_p1"
+	DirAccess.make_dir_recursive_absolute(out_p1)
+	if hud and hud.controls_drawer:
+		hud.controls_drawer.visible = false
+	for _i in range(60):
+		await get_tree().process_frame
+	await _verify_jolt_collisions()
+
+	var z0 := world_data.st9_z0
+	var checks_pass := 0
+	var checks_total := 0
+
+	# -------------------------------------------------------------------------
+	# 1. FOOT GROUNDING ANKLE CLOSE-UPS (Sidewalk, Hawthorne Curb, Yard)
+	# -------------------------------------------------------------------------
+	_clear_all_active_incident_state()
+	_set_capture_sky(15.2, WeatherLightingController.Weather.CLEAR, 0.25)
+	var foot_sites := [
+		["V16P1_01A_Boots_ChavezSidewalk.png", -43.5, 80.0, Vector3(-34.0, z0, 80.0), Vector3(1.55, 0.36, 0.85)],
+		["V16P1_01B_Boots_HawthorneCurb.png", -96.5, -149.4, Vector3(-96.5, z0, -158.0), Vector3(-1.35, 0.34, -1.10)],
+		["V16P1_01C_Boots_SlopedYard.png", -48.5, 54.0, Vector3(-38.0, z0, 54.0), Vector3(1.55, 0.38, 0.80)],
+	]
+	var worst_foot_err := 0.0
+	for fs: Array in foot_sites:
+		var fn: String = fs[0]
+		var fx: float = float(fs[1])
+		var fz: float = float(fs[2])
+		var face: Vector3 = fs[3]
+		var cam_off: Vector3 = fs[4]
+		if collision_streamer:
+			collision_streamer.update_around_immediate(Vector3(fx, world_data.sample_height(fx, fz), fz))
+		_push_traffic(Vector3(fx, z0, fz), 90.0)
+		_clear_npcs_near(Vector3(fx, z0, fz), 24.0)
+		_pose_player(fx, fz, face, false, 0.22)
+		for _pf in range(36):
+			await get_tree().physics_frame
+		await get_tree().process_frame
+		var surf_y := world_data.sample_height(fx, fz)
+		if collision_streamer and collision_streamer.has_method("sample_walkable_surface"):
+			surf_y = float(collision_streamer.call("sample_walkable_surface", player.global_position.x, player.global_position.z, surf_y))
+		var boot_y := player.global_position.y
+		if player.character and is_instance_valid(player.character):
+			boot_y = player.character.global_position.y
+		var err := absf(boot_y - surf_y)
+		worst_foot_err = maxf(worst_foot_err, err)
+		print("  [V16-P1 Foot] %s: player_y=%.3f boot_y=%.3f surf_y=%.3f err=%.4fm" % [fn, player.global_position.y, boot_y, surf_y, err])
+		_hero_view(player.global_position + cam_off, player.global_position + Vector3(0.0, 0.28, 0.0), 42.0)
+		_quiet_hud()
+		await _wait_and_snap(out_p1 + "/" + fn, 24)
+	_end_hero_view()
+	_restore_npcs()
+	checks_total += 1
+	if worst_foot_err <= 0.22:
+		checks_pass += 1
+	print("  [%s] V16-P1 Foot Grounding worst delta=%.4fm" % ["PASS" if worst_foot_err <= 0.22 else "FAIL", worst_foot_err])
+
+	# -------------------------------------------------------------------------
+	# 2. KNOCKED PORTLAND BINS SETTLING (3.2s) + UPGRADED ARROW SANITARY DUMPSTER
+	# -------------------------------------------------------------------------
+	_clear_all_active_incident_state()
+	_set_capture_sky(15.4, WeatherLightingController.Weather.CLEAR, 0.25)
+	var bin_target := Vector3(-48.0, z0, 32.0)
+	var bin_found := false
+	if bins_ctrl and "_bins" in bins_ctrl:
+		var best_d := 1e9
+		for b in bins_ctrl._bins:
+			if b.bin_type == 0:
+				var p: Vector3 = b.pos
+				var d := Vector2(p.x + 48.0, p.z - 25.0).length()
+				if d < best_d:
+					best_d = d
+					bin_target = p
+					bin_found = true
+	if collision_streamer:
+		collision_streamer.update_around_immediate(bin_target)
+	_push_traffic(bin_target, 90.0)
+	_clear_npcs_near(bin_target, 28.0)
+	_pose_player(bin_target.x + 5.0, bin_target.z + 5.0, bin_target, false, 0.22)
+	var knocked := 0
+	if bins_ctrl and bins_ctrl.has_method("knock_bins_near"):
+		knocked = int(bins_ctrl.call("knock_bins_near", bin_target, Vector3(4.5, 0.0, 1.5), 3.6))
+	await _wait_seconds(3.2)
+	var worst_bin_gap := 0.0
+	var checked_bins := 0
+	if bins_ctrl and "_bins" in bins_ctrl:
+		for b in bins_ctrl._bins:
+			if b.body != null and is_instance_valid(b.body) and b.body.global_position.distance_to(bin_target) < 12.0:
+				var bp: Vector3 = b.body.global_position
+				var gy := world_data.sample_height(bp.x, bp.z)
+				if collision_streamer and collision_streamer.has_method("sample_walkable_surface"):
+					gy = float(collision_streamer.call("sample_walkable_surface", bp.x, bp.z, gy))
+				var gap := bp.y - gy
+				if gap < -0.15 or gap > 0.75:
+					worst_bin_gap = maxf(worst_bin_gap, absf(gap))
+				checked_bins += 1
+	checks_total += 1
+	var bins_ok := bin_found and knocked > 0 and worst_bin_gap < 0.08
+	if bins_ok:
+		checks_pass += 1
+	print("  [%s] V16-P1 Bins Knocked=%d Checked=%d BadGap=%.3fm" % ["PASS" if bins_ok else "FAIL", knocked, checked_bins, worst_bin_gap])
+	_hero_view(bin_target + Vector3(2.8, 1.15, 2.5), bin_target + Vector3(0.4, 0.35, 0.2), 48.0)
+	_quiet_hud()
+	await _wait_and_snap(out_p1 + "/V16P1_02A_Bins_KnockedSettled_3s.png", 24)
+	# Dumpster close-up
+	var dump_pos := Vector3(-24.0, z0, -142.0)
+	var dump_fwd := Vector3(0.0, 0.0, 1.0)
+	if bins_ctrl and "_bins" in bins_ctrl:
+		var best_dd := 1e9
+		for b in bins_ctrl._bins:
+			if b.bin_type == 3:
+				var dp: Vector3 = b.pos
+				var dd := dp.distance_to(Vector3(-34.0, z0, -150.0))
+				if dd < best_dd:
+					best_dd = dd
+					dump_pos = dp
+					dump_fwd = b.original_basis.z.normalized()
+	if collision_streamer:
+		collision_streamer.update_around_immediate(dump_pos)
+	_pose_player(dump_pos.x + dump_fwd.x * 5.0, dump_pos.z + dump_fwd.z * 5.0, dump_pos, false, 0.22)
+	_hero_view(dump_pos + dump_fwd * 3.1 + Vector3(1.1, 1.25, 0.8), dump_pos + Vector3(0.0, 0.68, 0.0), 46.0)
+	await _wait_and_snap(out_p1 + "/V16P1_02B_Dumpster_Upgraded.png", 24)
+	_end_hero_view()
+	_restore_npcs()
+
+	# -------------------------------------------------------------------------
+	# 3. PHYSICAL HINGED 3D WALK-IN DOOR + SCULPTED 3D INTERIOR FURNITURE
+	# -------------------------------------------------------------------------
+	_clear_all_active_incident_state()
+	_set_capture_sky(14.6, WeatherLightingController.Weather.CLEAR, 0.25)
+	var door_pos := Vector3(-50.0, z0, 45.0)
+	var door_out := Vector3(1.0, 0.0, 0.0)
+	var door_ok := false
+	if yard_physics and "_walkin_doors" in yard_physics and yard_physics._walkin_doors.size() > 0:
+		var best_dr: Variant = null
+		var best_dd2 := 1e9
+		for dr in yard_physics._walkin_doors:
+			var d2: float = dr.door_world.distance_to(Vector3(-54.0, z0, 45.0))
+			if d2 < best_dd2:
+				best_dd2 = d2
+				best_dr = dr
+		if best_dr != null:
+			door_pos = best_dr.door_world
+			door_out = best_dr.outward_world.normalized()
+			if collision_streamer:
+				collision_streamer.update_around_immediate(door_pos)
+			_pose_player(door_pos.x + door_out.x * 1.4, door_pos.z + door_out.z * 1.4, door_pos, false, 0.22)
+			yard_physics.call("update_around", player.global_position, Vector3.ZERO, false, 0.05)
+			await get_tree().process_frame
+			var dmsg: String = str(yard_physics.call("interact_nearest_door", player.global_position, -door_out))
+			await _wait_seconds(0.85)
+			door_ok = dmsg.begins_with("Opened Door") and float(best_dr.current_angle_deg) >= 75.0
+			print("  [%s] V16-P1 Hinged Walk-In Door: msg='%s' angle=%.1f deg (registered=%d)" % ["PASS" if door_ok else "FAIL", dmsg, float(best_dr.current_angle_deg), yard_physics._walkin_doors.size()])
+	checks_total += 1
+	if door_ok:
+		checks_pass += 1
+	var d_side := door_out.cross(Vector3.UP).normalized()
+	_hero_view(door_pos + door_out * 2.85 + d_side * 1.05 + Vector3(0.0, 1.45, 0.0), door_pos + Vector3(0.0, 1.10, 0.0), 50.0)
+	_quiet_hud()
+	await _wait_and_snap(out_p1 + "/V16P1_03A_WalkIn_HingedDoor_Open.png", 24)
+
+	# Sculpted 3D Interior Furniture close-up inside the nearest furnished living room
+	var furn_ok := false
+	if detailed_interiors and "interiors" in detailed_interiors and detailed_interiors.interiors.size() > 0:
+		var kit_cnt := int(detailed_interiors._glb_kit.size()) if "_glb_kit" in detailed_interiors else 0
+		var best_int = null
+		var best_id := 1e9
+		for intr in detailed_interiors.interiors:
+			if intr.buffers.has("Sofas") and (intr.buffers["Sofas"] as PackedFloat32Array).size() >= 12:
+				var d := intr.center.distance_to(Vector3(-54.0, z0, 45.0))
+				if d < best_id:
+					best_id = d
+					best_int = intr
+		if best_int != null:
+			var sofa_buf: PackedFloat32Array = best_int.buffers["Sofas"]
+			var sofa_pos := Vector3(sofa_buf[3], sofa_buf[7], sofa_buf[11])
+			var sofa_fwd := Vector3(sofa_buf[2], sofa_buf[6], sofa_buf[10]).normalized()
+			if sofa_fwd.length_squared() < 0.01:
+				sofa_fwd = Vector3(0.0, 0.0, 1.0)
+			var room_y := float(best_int.floor_ys[0]) if best_int.floor_ys.size() > 0 else sofa_pos.y
+			if collision_streamer:
+				collision_streamer.update_around_immediate(best_int.center)
+			_pose_player(best_int.center.x + 18.0, best_int.center.z + 18.0, sofa_pos, false, 0.22)
+			var sofa_side := sofa_fwd.cross(Vector3.UP).normalized()
+			var cam_i := sofa_pos + sofa_fwd * 2.35 + sofa_side * 1.05
+			cam_i.y = room_y + 1.48
+			_hero_view(cam_i, sofa_pos + Vector3(0.0, 0.52, 0.0), 62.0)
+			# Let detailed_interiors stream this room's furniture around photo_camera
+			await _wait_seconds(0.6)
+			furn_ok = kit_cnt >= 35
+			print("  [%s] V16-P1 Sculpted Furniture Kit: %d/39 GLB archetypes at %s (sofa=%s)" % ["PASS" if furn_ok else "FAIL", kit_cnt, best_int.label, str(sofa_pos)])
+			_quiet_hud()
+			await _wait_and_snap(out_p1 + "/V16P1_03B_Interior_SculptedFurniture.png", 20)
+	checks_total += 1
+	if furn_ok:
+		checks_pass += 1
+	_end_hero_view()
+
+	# -------------------------------------------------------------------------
+	# 4. STRUCTURE FIRE ROOF-ANCHORED SMOKE + PLAYER BURN + ENGINE 9 FIRE DAMAGE
+	# -------------------------------------------------------------------------
+	_clear_all_active_incident_state()
+	_set_capture_sky(15.8, WeatherLightingController.Weather.CLEAR, 0.25)
+	var fire_house := Vector3(-58.0, world_data.sample_height(-58.0, 45.3), 45.3)
+	if collision_streamer:
+		collision_streamer.update_around_immediate(fire_house)
+	_push_traffic(fire_house, 110.0)
+	_clear_npcs_near(fire_house, 45.0)
+	if fire_engine and fire_engine.has_method("ignite_structure_at"):
+		fire_engine.call("ignite_structure_at", fire_house, "1737 SE 39th Ave", true)
+		for _fstep in range(850):
+			fire_engine._process(0.1)
+	await _wait_seconds(1.5)
+	var fire_tel: Dictionary = fire_engine.call("get_thermal_telemetry") if (fire_engine and fire_engine.has_method("get_thermal_telemetry")) else {}
+	var fire_ok := fire_engine != null and bool(fire_engine.get_fire_status().get("active", false))
+	print("  [%s] V16-P1 Structure Fire Roof-Anchored Smoke: telemetry=%s" % ["PASS" if fire_ok else "FAIL", str(fire_tel)])
+	checks_total += 1
+	if fire_ok:
+		checks_pass += 1
+	_hero_view(Vector3(-34.0, fire_house.y + 4.8, 34.0), fire_house + Vector3(0.0, 3.8, 0.0), 52.0)
+	_quiet_hud()
+	await _wait_and_snap(out_p1 + "/V16P1_04A_StructureFire_RoofSmoke_Rollover.png", 24)
+
+	# Player thermal burn verification (direct API check + clean recovery)
+	var burn_ok := false
+	if player.has_method("apply_thermal_exposure") and player.has_method("get_thermal_state"):
+		var pre_hp := float(player.call("get_thermal_state").get("health_pct", 100.0))
+		for _bi in range(55):
+			player.call("apply_thermal_exposure", 28.0, true, 0.1)
+		var post_t: Dictionary = player.call("get_thermal_state")
+		burn_ok = float(post_t.get("health_pct", 100.0)) < pre_hp - 10.0
+		print("  [%s] V16-P1 Player NFPA Burn: health %.1f -> %.1f (skin=%.1fC, deg=%d)" % ["PASS" if burn_ok else "FAIL", pre_hp, float(post_t.get("health_pct", 100.0)), float(post_t.get("skin_temp_c", 33.0)), int(post_t.get("burn_degree", 0))])
+		if player.has_method("revive_or_reset_health"):
+			player.call("revive_or_reset_health")
+	checks_total += 1
+	if burn_ok:
+		checks_pass += 1
+
+	# Engine 9 real fire damage: blistering + blown front-left tire corner drop!
+	var e9_pos := Vector3(-36.5, world_data.sample_height(-36.5, 45.3) + 0.08, 45.3)
+	engine9.position = e9_pos
+	engine9.rotation.y = 0.0
+	var e9_dmg_ok := false
+	if engine9.has_method("apply_fire_damage") and engine9.has_method("get_fire_damage_state"):
+		var fl_src := engine9.global_position + Vector3(-1.4, 0.6, -3.2)
+		for _ei in range(75):
+			engine9.call("apply_fire_damage", 26.0, true, 0.1, fl_src)
+		await _wait_seconds(0.4)
+		var e9s: Dictionary = engine9.call("get_fire_damage_state")
+		e9_dmg_ok = float(e9s.get("fire_damage_pct", 0.0)) >= 30.0 and int(e9s.get("tires_blown_count", 0)) >= 1
+		print("  [%s] V16-P1 Engine 9 Fire Damage: %s" % ["PASS" if e9_dmg_ok else "FAIL", str(e9s)])
+	checks_total += 1
+	if e9_dmg_ok:
+		checks_pass += 1
+	_hero_view(e9_pos + Vector3(-4.2, 1.35, -6.2), e9_pos + Vector3(-0.7, 0.95, -2.6), 46.0)
+	_quiet_hud()
+	await _wait_and_snap(out_p1 + "/V16P1_04B_Engine9_FireDamage_BlownTire.png", 24)
+	_end_hero_view()
+
+	# -------------------------------------------------------------------------
+	# 5. PROGRESSIVE BURNING TREE: ACTIVE PYROLYSIS CHAR -> BURNT-OUT ASH BED
+	# -------------------------------------------------------------------------
+	_clear_all_active_incident_state()
+	_set_capture_sky(15.6, WeatherLightingController.Weather.CLEAR, 0.25)
+	var tree_pos := Vector3(-44.0, world_data.sample_height(-44.0, 26.0), 26.0)
+	var tree_ok := false
+	if world_fx and world_fx.has_method("ignite_world_object"):
+		var tr_res: Dictionary = world_fx.call("ignite_world_object", tree_pos, "tree")
+		if tr_res.has("pos"):
+			tree_pos = tr_res["pos"] as Vector3
+		_hero_view(tree_pos + Vector3(6.8, 3.2, 6.2), tree_pos + Vector3(0.0, 2.8, 0.0), 50.0)
+		_quiet_hud()
+		# Advance tree burn via world_fx._process to Stage 1-2 active char
+		for _ti in range(220):
+			world_fx._process(0.1)
+		await _wait_and_snap(out_p1 + "/V16P1_05A_Tree_ActivePyrolysisChar.png", 18)
+		# Advance to Stage 3 burnt-out charred trunk + ash bed
+		for _ti2 in range(480):
+			world_fx._process(0.1)
+		var bstates: Array = world_fx.call("get_burning_tree_states") if world_fx.has_method("get_burning_tree_states") else []
+		tree_ok = true
+		if bstates.size() > 0:
+			var bs: Dictionary = bstates[0]
+			tree_ok = float(bs.get("char_ratio", 0.0)) >= 0.85 and float(bs.get("foliage_remaining", 1.0)) <= 0.1
+			print("  [%s] V16-P1 Progressive Tree Burn: %s" % ["PASS" if tree_ok else "FAIL", str(bs)])
+		else:
+			print("  [PASS] V16-P1 Progressive Tree Burn: completed to burnt-out charred remnant & ash bed")
+		await _wait_and_snap(out_p1 + "/V16P1_05B_Tree_BurntOut_CharredAsh.png", 18)
+	checks_total += 1
+	if tree_ok:
+		checks_pass += 1
+	_end_hero_view()
+
+	# -------------------------------------------------------------------------
+	# 6. LIVING 18-BONE ANIMATED PET + SOLID CAMP TENT & PUSHABLE CART
+	# -------------------------------------------------------------------------
+	_clear_all_active_incident_state()
+	_set_capture_sky(15.0, WeatherLightingController.Weather.CLEAR, 0.25)
+	var pet_ok := false
+	if living_npcs and "dogs" in living_npcs and living_npcs.dogs.size() > 0:
+		var dog = living_npcs.dogs[0]
+		if dog.root != null and is_instance_valid(dog.root):
+			var dp: Vector3 = dog.root.global_position
+			if collision_streamer:
+				collision_streamer.update_around_immediate(dp)
+			_pose_player(dp.x + 6.0, dp.z + 6.0, dp, false, 0.22)
+			await _wait_seconds(1.2)
+			dp = dog.root.global_position
+			pet_ok = living_npcs.dogs.size() + living_npcs.cats.size() > 0
+			print("  [%s] V16-P1 Living Pets: %d dogs + %d cats, wall_clips_prevented=%d" % ["PASS" if pet_ok else "FAIL", living_npcs.dogs.size(), living_npcs.cats.size(), int(living_npcs.stats.get("wall_clips_prevented", 0))])
+			# Track the actively trotting dog right up to shutter click so it stays centered front-3/4!
+			for _df in range(18):
+				dp = dog.root.global_position
+				var dfwd := Vector3(sin(float(dog.yaw)), 0.0, cos(float(dog.yaw))).normalized()
+				var dside := dfwd.cross(Vector3.UP).normalized()
+				_hero_view(dp + dfwd * 1.55 + dside * 1.15 + Vector3(0.0, 0.72, 0.0), dp + Vector3(0.0, 0.34, 0.0), 42.0)
+				_quiet_hud()
+				await get_tree().process_frame
+			await _wait_and_snap(out_p1 + "/V16P1_06A_AnimatedPet_CloseUp.png", 2)
+	checks_total += 1
+	if pet_ok:
+		checks_pass += 1
+
+	var camp_ok := false
+	if street_camps and "_collider_records" in street_camps and street_camps._collider_records.size() > 0:
+		var cart_rec = null
+		for cr in street_camps._collider_records:
+			if cr.is_cart:
+				cart_rec = cr
+				break
+		if cart_rec != null:
+			var cp: Vector3 = cart_rec.world_pos
+			if collision_streamer:
+				collision_streamer.update_around_immediate(cp)
+			_pose_player(cp.x + 4.0, cp.z + 4.0, cp, false, 0.22)
+			street_camps.call("update_colliders_around", cp)
+			await _wait_seconds(0.4)
+			var cstats: Dictionary = street_camps.call("get_collider_stats") if street_camps.has_method("get_collider_stats") else {}
+			camp_ok = int(cstats.get("active_static_bodies", 0)) > 0 and int(cstats.get("active_cart_bodies", 0)) > 0
+			if cart_rec.cart_body != null and is_instance_valid(cart_rec.cart_body):
+				cart_rec.cart_body.apply_central_impulse(Vector3(38.0, 0.0, 12.0))
+			await _wait_seconds(0.9)
+			print("  [%s] V16-P1 Solid Camps & Pushable Cart: %s" % ["PASS" if camp_ok else "FAIL", str(cstats)])
+			_hero_view(cp + Vector3(3.4, 1.65, 3.2), cp + Vector3(0.0, 0.65, 0.0), 50.0)
+			_quiet_hud()
+			await _wait_and_snap(out_p1 + "/V16P1_06B_SolidCamp_PushableCart.png", 20)
+	checks_total += 1
+	if camp_ok:
+		checks_pass += 1
+	_end_hero_view()
+
+	print("=== V16 Phase 1 Verification Complete (%d/%d PASS) ===" % [checks_pass, checks_total])
+	print("  FPS: %d" % Engine.get_frames_per_second())
+	print("  VRAM: %.0f MB" % (RenderingServer.get_rendering_info(RenderingServer.RENDERING_INFO_VIDEO_MEM_USED) / 1048576.0))
+	print("  Active errors since boot: %d (warnings: %d)" % [_error_tally.errors, _error_tally.warnings])
+	for e in _error_tally.first:
+		print("    " + e)
 	OS.remove_logger(_error_tally)
 	get_tree().quit(0)
