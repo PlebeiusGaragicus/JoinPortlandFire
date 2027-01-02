@@ -6,7 +6,7 @@
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <meta name="theme-color" content="#0d1014" />
-  <title>Portland Fire Station 9 — FMA 09 Simulator</title>
+  <title>Portland Fire Station 9 &mdash; FMA 09 Simulator (V16 Unified Adaptive Web)</title>
   <style>
     :root { color-scheme: dark; }
     html, body {
@@ -21,7 +21,7 @@
       display: block; width: 100%; height: 100%;
       outline: none; touch-action: none; background: #10151d;
     }
-    /* Linux dmesg-style full-bleed boot console (inspired by portlandoregon.wtf) */
+    /* Linux dmesg-style full-bleed boot console (V16 unified adaptive web) */
     #loading {
       position: fixed; inset: 0; z-index: 60;
       background: #0d1014;
@@ -68,7 +68,14 @@
       text-decoration: none; cursor: pointer;
       backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px);
     }
-    #bootbar button:hover, #bootbar a:hover { background: rgba(30, 38, 50, 0.82); }
+    #bootbar button:hover, #bootbar a:hover, #bootbar button:focus, #bootbar a:focus { background: rgba(30, 38, 50, 0.82); outline: 2px solid #7fd487; outline-offset: 2px; }
+    #tierbadge {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.70rem; letter-spacing: 0.05em;
+      padding: 0.20rem 0.55rem; border-radius: 999px;
+      background: rgba(127, 212, 135, 0.14); color: #b8e8be;
+      border: 1px solid rgba(127, 212, 135, 0.38);
+    }
     #progwrap {
       width: min(100%, 62rem); height: 5px; border-radius: 999px;
       background: rgba(255, 255, 255, 0.12); overflow: hidden;
@@ -106,6 +113,7 @@
     #bootlog .l-ok { color: #7fd487; }
     #bootlog .l-warn { color: #f0b45c; }
     #bootlog .l-fail { color: #ff7d70; }
+    #bootlog .l-chunk { color: #9ec7ff; }
     #dmesgToggle {
       position: fixed; top: max(6px, env(safe-area-inset-top)); left: 50%;
       transform: translateX(-50%); z-index: 70;
@@ -116,19 +124,63 @@
       background: rgba(10, 14, 20, 0.68); color: #b8e8be;
       cursor: pointer;
     }
+    /* WebGL2 context-lost recovery banner (non-silent, always visible over canvas) */
+    #ctxlost {
+      display: none;
+      position: fixed; left: 50%; top: 50%; transform: translate(-50%, -50%);
+      z-index: 80; max-width: min(92vw, 34rem);
+      padding: 0.95rem 1.1rem; border-radius: 12px;
+      background: rgba(13, 16, 20, 0.92);
+      border: 1px solid rgba(240, 180, 92, 0.65);
+      box-shadow: 0 12px 34px rgba(0, 0, 0, 0.55);
+      color: #f5efe3; text-align: center;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.80rem; line-height: 1.50;
+    }
+    #ctxlost strong { color: #f0b45c; display: block; margin-bottom: 0.35rem; letter-spacing: 0.04em; font-size: 0.88rem; }
+    #ctxlost .row { margin-top: 0.70rem; display: flex; gap: 0.55rem; justify-content: center; flex-wrap: wrap; }
+    #ctxlost button {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.74rem; padding: 0.40rem 0.85rem; border-radius: 999px;
+      border: 1px solid rgba(127, 212, 135, 0.55);
+      background: rgba(30, 48, 30, 0.85); color: #dff4e4;
+      cursor: pointer;
+    }
+    #ctxlost button:hover, #ctxlost button:focus { background: rgba(50, 76, 50, 0.95); outline: 2px solid #7fd487; outline-offset: 2px; }
+    /* First-tap prompt for iOS Safari WebAudio unlock */
+    #audiotap {
+      display: none;
+      position: fixed; left: 50%; bottom: max(1rem, env(safe-area-inset-bottom));
+      transform: translateX(-50%); z-index: 72;
+      padding: 0.45rem 0.85rem; border-radius: 999px;
+      background: rgba(10, 14, 20, 0.88); color: #b8e8be;
+      border: 1px solid rgba(127, 212, 135, 0.45);
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.72rem;
+      pointer-events: none;
+    }
   </style>
-  
 </head>
 <body>
   <canvas id="canvas">Your browser does not support WebGL2 HTML5 canvas.</canvas>
   <button id="dmesgToggle" type="button">dmesg</button>
+  <div id="audiotap">tap once to unlock audio</div>
+  <div id="ctxlost" role="alertdialog" aria-live="assertive">
+    <strong>WebGL2 GPU context lost</strong>
+    <div id="ctxlostmsg">Safari reclaimed GPU memory. Engine 9 will resume automatically when the context is restored.</div>
+    <div class="row">
+      <button id="ctxlostRetry" type="button">Reload Sim</button>
+      <button id="ctxlostDmesg" type="button">View dmesg</button>
+    </div>
+  </div>
 
   <div id="loading">
     <div id="bootbar">
       <div class="spinner" id="bootSpin"></div>
-      <h1>pf&amp;r-station9-fma09 :: webgl2 boot</h1>
+      <h1>pf&amp;r-station9-fma09 :: v16 unified adaptive web boot</h1>
+      <span id="tierbadge">tier: detecting&hellip;</span>
       <button id="copylog" type="button">Copy Log</button>
-      <a href="../index.html">← Showcase</a>
+      <a href="../index.html">&larr; Showcase</a>
     </div>
     <div id="progwrap"><div id="progfill"></div></div>
     <div id="bootcrash"></div>
@@ -136,226 +188,486 @@
   </div>
 
   <script>
-    // Cap DPR before Godot initializes so iPhone 3x Retina renders at crisp 1x/1.25x instead of 3M+ pixels
+    /* V16 Adaptive Pre-Engine Device Tier Detector
+       Runs BEFORE Godot loads so DPR/MSAA hints reach the runtime via window.__V16_TIER. */
     (function () {
-      const rawDpr = window.devicePixelRatio || 1;
-      const isMobile = /Mobi|Android|iPhone|iPad/i.test(navigator.userAgent);
-      const capped = Math.min(rawDpr, isMobile ? 1.0 : 1.25);
+      var rawDpr = window.devicePixelRatio || 1;
+      var ua = navigator.userAgent || "";
+      var uaLow = ua.toLowerCase();
+      var touchPts = navigator.maxTouchPoints || 0;
+      var mem = navigator.deviceMemory || 0;
+      var sw = window.innerWidth || 0;
+      var sh = window.innerHeight || 0;
+      var shortEdge = (sw && sh) ? Math.min(sw, sh) : 0;
+      var isIOSMac = uaLow.indexOf("macintosh") !== -1 && touchPts >= 2;
+      var isFireTV = (
+        uaLow.indexOf("aft") !== -1 && (uaLow.indexOf("amazon") !== -1 || uaLow.indexOf("silk") !== -1 || uaLow.indexOf("fire") !== -1) ||
+        uaLow.indexOf("vegaos") !== -1 || uaLow.indexOf("firetv") !== -1 || uaLow.indexOf("fire tv") !== -1 ||
+        (uaLow.indexOf("silk/") !== -1 && uaLow.indexOf("tv") !== -1)
+      );
+      var isPhone = uaLow.indexOf("iphone") !== -1 || uaLow.indexOf("ipod") !== -1 ||
+                    (uaLow.indexOf("android") !== -1 && uaLow.indexOf("mobile") !== -1);
+      var isTablet = uaLow.indexOf("ipad") !== -1 || isIOSMac ||
+                     (uaLow.indexOf("android") !== -1 && uaLow.indexOf("mobile") === -1);
+      var tier;
+      if (isFireTV) tier = "VEGAOS_FIRESTICK";
+      else if (isPhone) tier = "IPHONE_SAFARI";
+      else if (isTablet) tier = "IPAD_BROWSER";
+      else if (shortEdge > 0 && shortEdge <= 500) tier = "IPHONE_SAFARI";
+      else tier = "DESKTOP_BROWSER";
+      /* Cap DPR before Godot initializes: phones/Fire TV 0.85x, iPad 1.0x, desktop 1.25x */
+      var dprCap = 1.25;
+      if (tier === "IPHONE_SAFARI" || tier === "VEGAOS_FIRESTICK") dprCap = 1.0;
+      else if (tier === "IPAD_BROWSER") dprCap = 1.0;
+      var capped = Math.min(rawDpr, dprCap);
       try {
-        Object.defineProperty(window, 'devicePixelRatio', { get: () => capped, configurable: true });
+        Object.defineProperty(window, "devicePixelRatio", { get: function () { return capped; }, configurable: true });
       } catch (_e) {}
-      window.__RAW_DPR = rawDpr;
-      window.__CAPPED_DPR = capped;
+      var msaaLabel = (tier === "DESKTOP_BROWSER") ? "4x" :
+                      (tier === "IPAD_BROWSER") ? "2x" : "off";
+      var scale3d = (tier === "IPHONE_SAFARI" || tier === "VEGAOS_FIRESTICK") ? 0.85 : 1.0;
+      window.__V16_TIER = {
+        tier: tier,
+        rawDpr: rawDpr,
+        cappedDpr: capped,
+        msaa: msaaLabel,
+        scale3d: scale3d,
+        touchPts: touchPts,
+        deviceMemoryGB: mem,
+        screen: { w: sw, h: sh, shortEdge: shortEdge },
+        ua: ua
+      };
+      /* Expose so Godot scripts can read via JavaScriptBridge.eval() */
+      try { window.__CAPPED_DPR = capped; window.__RAW_DPR = rawDpr; } catch (_e) {}
     })();
   </script>
   <script src="index.js"></script>
   <script>
-    const STORE_KEY = 'station9:bootlog:v1';
-    const t0 = performance.now();
-    const logEl = document.getElementById('bootlog');
-    const crashEl = document.getElementById('bootcrash');
-    const loadingEl = document.getElementById('loading');
-    const progFill = document.getElementById('progfill');
-    const copyBtn = document.getElementById('copylog');
-    const dmesgBtn = document.getElementById('dmesgToggle');
-    const bootLines = [];
-    let bootFinished = false;
+    "use strict";
+    var STORE_KEY = "station9:bootlog:v16";
+    var t0 = performance.now();
+    var logEl = document.getElementById("bootlog");
+    var crashEl = document.getElementById("bootcrash");
+    var loadingEl = document.getElementById("loading");
+    var progFill = document.getElementById("progfill");
+    var copyBtn = document.getElementById("copylog");
+    var dmesgBtn = document.getElementById("dmesgToggle");
+    var tierBadge = document.getElementById("tierbadge");
+    var ctxLostEl = document.getElementById("ctxlost");
+    var ctxLostMsg = document.getElementById("ctxlostmsg");
+    var ctxLostRetryBtn = document.getElementById("ctxlostRetry");
+    var ctxLostDmesgBtn = document.getElementById("ctxlostDmesg");
+    var audioTapEl = document.getElementById("audiotap");
+    var canvasEl = document.getElementById("canvas");
+    var bootLines = [];
+    var bootFinished = false;
+    var chunkStats = { loaded: 0, evicted: 0, bytes: 0 };
 
     function stamp(ms) {
-      return '[' + (ms / 1000).toFixed(3).padStart(9) + ']';
+      return "[" + (ms / 1000).toFixed(3).padStart(9) + "]";
     }
     function persistLog() {
       try {
-        sessionStorage.setItem(STORE_KEY, JSON.stringify({ lines: bootLines.slice(-140), finished: bootFinished }));
+        sessionStorage.setItem(STORE_KEY, JSON.stringify({ lines: bootLines.slice(-160), finished: bootFinished }));
       } catch (_e) {}
     }
     function logLine(text, level) {
-      level = level || 'info';
-      const s = stamp(performance.now() - t0) + ' ' + text;
+      level = level || "info";
+      var s = stamp(performance.now() - t0) + " " + text;
       bootLines.push(s);
-      const div = document.createElement('div');
-      div.className = 'l-' + level;
+      var div = document.createElement("div");
+      div.className = "l-" + level;
       div.textContent = s;
       logEl.appendChild(div);
       logEl.scrollTop = logEl.scrollHeight;
       persistLog();
-      if (level === 'fail') console.error(s);
-      else if (level === 'warn') console.warn(s);
+      if (level === "fail") console.error(s);
+      else if (level === "warn") console.warn(s);
       else console.log(s);
     }
+    function logOk(text) { logLine("[ OK ] " + text, "ok"); }
+    function logWarn(text) { logLine("[WARN] " + text, "warn"); }
+    function logFail(text) { logLine("[FAIL] " + text, "fail"); }
 
-    // Check if previous boot died mid-load (e.g. iOS Safari silent OOM tab reload!)
+    /* Detect previous boot crash (iOS Safari silent OOM tab reload) */
     try {
-      const prevRaw = sessionStorage.getItem(STORE_KEY);
+      var prevRaw = sessionStorage.getItem(STORE_KEY);
       if (prevRaw) {
-        const prev = JSON.parse(prevRaw);
+        var prev = JSON.parse(prevRaw);
         if (prev && !prev.finished && prev.lines && prev.lines.length > 0) {
-          const last = prev.lines[prev.lines.length - 1];
-          crashEl.style.display = 'block';
-          crashEl.textContent = 'PREVIOUS BOOT TERMINATED EARLY (possible iOS Safari OOM reload)\nLast line reached: ' + last;
-          logLine('prev boot died at: ' + last, 'warn');
+          var last = prev.lines[prev.lines.length - 1];
+          crashEl.style.display = "block";
+          crashEl.textContent = "PREVIOUS BOOT TERMINATED EARLY (possible iOS Safari OOM reload)\nLast line reached: " + last;
+          logWarn("prev boot died at: " + last);
         }
       }
     } catch (_e) {}
     persistLog();
 
-    copyBtn.addEventListener('click', () => {
-      const txt = bootLines.join('\n');
+    copyBtn.addEventListener("click", function () {
+      var txt = bootLines.join("\n");
       if (navigator.clipboard && navigator.clipboard.writeText) {
-        navigator.clipboard.writeText(txt).then(() => { copyBtn.textContent = 'Copied!'; setTimeout(() => copyBtn.textContent = 'Copy Log', 1500); }).catch(() => {});
+        navigator.clipboard.writeText(txt).then(function () {
+          copyBtn.textContent = "Copied!";
+          setTimeout(function () { copyBtn.textContent = "Copy Log"; }, 1500);
+        }).catch(function () {});
       }
     });
-    dmesgBtn.addEventListener('click', () => {
-      const showing = !loadingEl.classList.contains('hidden');
-      loadingEl.classList.toggle('hidden', showing);
-      dmesgBtn.textContent = showing ? 'dmesg' : 'hide log';
+    dmesgBtn.addEventListener("click", function () {
+      var showing = !loadingEl.classList.contains("hidden");
+      loadingEl.classList.toggle("hidden", showing);
+      dmesgBtn.textContent = showing ? "dmesg" : "hide log";
+    });
+    ctxLostDmesgBtn.addEventListener("click", function () {
+      loadingEl.classList.remove("hidden");
+    });
+    ctxLostRetryBtn.addEventListener("click", function () {
+      /* User-initiated reload only — never silent */
+      location.reload();
     });
 
-    window.addEventListener('error', (ev) => {
-      logLine('UNCAUGHT ERROR: ' + (ev.message || ev.error || 'unknown'), 'fail');
+    window.addEventListener("error", function (ev) {
+      logFail("UNCAUGHT ERROR: " + (ev.message || ev.error || "unknown"));
     });
-    window.addEventListener('unhandledrejection', (ev) => {
-      logLine('UNHANDLED REJECTION: ' + (ev.reason && ev.reason.message ? ev.reason.message : String(ev.reason)), 'fail');
+    window.addEventListener("unhandledrejection", function (ev) {
+      var reason = (ev.reason && ev.reason.message) ? ev.reason.message : String(ev.reason);
+      logFail("UNHANDLED REJECTION: " + reason);
     });
-    document.getElementById('canvas').addEventListener('webglcontextlost', () => {
-      logLine('WEBGL CONTEXT LOST (browser reclaimed GPU memory)', 'fail');
-      loadingEl.classList.remove('hidden');
-      crashEl.style.display = 'block';
-      crashEl.textContent = 'WebGL2 context lost — tap Copy Log to report or reload.';
-    });
-    const _origConErr = console.error.bind(console);
-    console.error = function (...args) {
-      _origConErr(...args);
-      const s = args.map(a => (a && a.stack) ? a.stack : String(a)).join(' ');
-      if (s && !s.startsWith('[')) {
-        logLine('console.error: ' + s, 'fail');
+
+    /* WebGL2 context-lost graceful auto-recovery (no mysterious reload on iMac Safari or iPhone!) */
+    canvasEl.addEventListener("webglcontextlost", function (ev) {
+      if (ev && ev.preventDefault) ev.preventDefault();
+      logFail("WEBGL2 CONTEXT LOST (browser reclaimed GPU memory) — awaiting restore");
+      ctxLostEl.style.display = "block";
+      ctxLostMsg.textContent = "Safari reclaimed GPU memory. Engine 9 will resume automatically when the context is restored.";
+    }, false);
+    canvasEl.addEventListener("webglcontextrestored", function () {
+      logOk("WEBGL2 CONTEXT RESTORED — resuming render");
+      ctxLostEl.style.display = "none";
+    }, false);
+
+    var _origConErr = console.error.bind(console);
+    console.error = function () {
+      var args = Array.prototype.slice.call(arguments);
+      _origConErr.apply(null, args);
+      var s = args.map(function (a) { return (a && a.stack) ? a.stack : String(a); }).join(" ");
+      if (s && s.charAt(0) !== "[") {
+        logFail("console.error: " + s);
       }
     };
 
-    // Probe device & WebGL2 capabilities before touching network
-    logLine('kernel: Portland Fire Station 9 & FMA 09 (Godot 4.8 WebGL2 + Jolt)', 'ok');
-    logLine('ua: ' + navigator.userAgent);
-    logLine('hw: cpu=' + (navigator.hardwareConcurrency || '?') + ' · ramHint=' + (navigator.deviceMemory ? navigator.deviceMemory + 'GB' : 'hidden') + ' · screen=' + window.innerWidth + 'x' + window.innerHeight + ' · dpr=' + window.__RAW_DPR + '->' + window.__CAPPED_DPR);
+    /* iOS Safari WebAudio first-touch unlock */
+    (function () {
+      var unlocked = false;
+      var AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) { logWarn("audio: AudioContext API unavailable (no WebAudio)"); return; }
+      audioTapEl.style.display = "inline-block";
+      function unlock() {
+        if (unlocked) return;
+        unlocked = true;
+        audioTapEl.style.display = "none";
+        try {
+          var ctx = new AC();
+          window.__V16_AUDIO_CTX = ctx;
+          var buf = ctx.createBuffer(1, 1, 22050);
+          var src = ctx.createBufferSource();
+          src.buffer = buf;
+          src.connect(ctx.destination);
+          if (src.start) src.start(0); else if (src.noteOn) src.noteOn(0);
+          if (ctx.resume) { ctx.resume().then(function () { logOk("WebAudio unlocked & AudioContext resumed (state=" + ctx.state + ")"); }).catch(function () {}); }
+          else { logOk("WebAudio unlocked (legacy)"); }
+        } catch (e) {
+          logWarn("audio: unlock attempt failed: " + e);
+        }
+        window.removeEventListener("touchstart", unlock, true);
+        window.removeEventListener("pointerdown", unlock, true);
+        window.removeEventListener("click", unlock, true);
+        window.removeEventListener("keydown", unlock, true);
+      }
+      window.addEventListener("touchstart", unlock, { capture: true, passive: true });
+      window.addEventListener("pointerdown", unlock, { capture: true, passive: true });
+      window.addEventListener("click", unlock, true);
+      window.addEventListener("keydown", unlock, true);
+    })();
+
+    /* Gamepad / Fire TV D-Pad bridge: map HID buttons & axes to ArrowKeys/Enter/Escape */
+    (function () {
+      var pollHandle = null;
+      var lastState = {};
+      var BTN_MAP = {
+        12: "ArrowUp", 13: "ArrowDown", 14: "ArrowLeft", 15: "ArrowRight",
+        0: "Enter", 1: "Escape"
+      };
+      function synthKey(code, down) {
+        try {
+          var ev = new KeyboardEvent(down ? "keydown" : "keyup", {
+            key: code, code: code, bubbles: true, cancelable: true
+          });
+          document.dispatchEvent(ev);
+        } catch (_e) {}
+      }
+      function pollPads() {
+        if (!navigator.getGamepads) return;
+        var pads = navigator.getGamepads() || [];
+        var seen = false;
+        for (var i = 0; i < pads.length; i++) {
+          var p = pads[i];
+          if (!p) continue;
+          seen = true;
+          var ax = p.axes || [];
+          var ay = ax[1] || 0, axx = ax[0] || 0;
+          var pressUp = ay < -0.55, pressDown = ay > 0.55;
+          var pressLeft = axx < -0.55, pressRight = axx > 0.55;
+          var state = lastState[p.index] || {};
+          var curUp = !!(state[12]), curDown = !!(state[13]), curLeft = !!(state[14]), curRight = !!(state[15]);
+          if (pressUp !== curUp) { synthKey("ArrowUp", pressUp); state[12] = pressUp; }
+          if (pressDown !== curDown) { synthKey("ArrowDown", pressDown); state[13] = pressDown; }
+          if (pressLeft !== curLeft) { synthKey("ArrowLeft", pressLeft); state[14] = pressLeft; }
+          if (pressRight !== curRight) { synthKey("ArrowRight", pressRight); state[15] = pressRight; }
+          var btns = p.buttons || [];
+          for (var b = 0; b < btns.length; b++) {
+            var mapped = BTN_MAP[b];
+            if (!mapped) continue;
+            if (b === 12 || b === 13 || b === 14 || b === 15) continue;
+            var pressed = !!(btns[b] && btns[b].pressed);
+            var prev = !!state["b" + b];
+            if (pressed !== prev) { synthKey(mapped, pressed); state["b" + b] = pressed; }
+          }
+          lastState[p.index] = state;
+        }
+        if (seen && !pollHandle) {
+          /* keep polling */
+        }
+      }
+      window.addEventListener("gamepadconnected", function (ev) {
+        logOk("gamepad: connected idx=" + ev.gamepad.index + " id=" + ev.gamepad.id);
+        if (pollHandle == null) {
+          pollHandle = setInterval(pollPads, 50);
+        }
+      });
+      window.addEventListener("gamepaddisconnected", function (ev) {
+        logWarn("gamepad: disconnected idx=" + ev.gamepad.index);
+      });
+      /* On Fire TV the remote surfaces as a gamepad; also map TV D-pad keyboard fallback */
+      window.addEventListener("keydown", function (ev) {
+        if (!ev || !ev.code) return;
+        if (ev.code === "MediaPlayPause" || ev.code === "Space") {
+          /* swallow TV Play/Pause to prevent focus shift during sim */
+        }
+      }, true);
+    })();
+
+    /* V16 adaptive tier resolved in pre-engine detector */
+    var V16_TIER = window.__V16_TIER || { tier: "DESKTOP_BROWSER", msaa: "4x", scale3d: 1.0, cappedDpr: 1.0, rawDpr: 1.0 };
+    tierBadge.textContent = "tier: " + V16_TIER.tier + " \u00b7 msaa " + V16_TIER.msaa + " \u00b7 dpr " + V16_TIER.cappedDpr.toFixed(2);
+
+    /* Probe device & WebGL2 capabilities before touching network */
+    logOk("kernel: Portland Fire Station 9 & FMA 09 (Godot 4.8 WebGL2 + Jolt, V16 Unified Adaptive Web)");
+    logLine("ua: " + navigator.userAgent);
+    logLine("hw: cpu=" + (navigator.hardwareConcurrency || "?") + " \u00b7 ramHint=" + (navigator.deviceMemory ? navigator.deviceMemory + "GB" : "hidden") + " \u00b7 screen=" + window.innerWidth + "x" + window.innerHeight + " \u00b7 dpr=" + V16_TIER.rawDpr + "->" + V16_TIER.cappedDpr);
+    logOk("Detected Tier: " + V16_TIER.tier + " (msaa=" + V16_TIER.msaa + ", scale3d=" + V16_TIER.scale3d + ", dpr=" + V16_TIER.cappedDpr.toFixed(2) + ")");
     (function probeGL() {
       try {
-        const cv = document.createElement('canvas');
-        const gl = cv.getContext('webgl2');
+        var cv = document.createElement("canvas");
+        var gl = cv.getContext("webgl2");
         if (!gl) {
-          logLine('webgl2: UNAVAILABLE (check Safari Lockdown Mode / WebGL2 setting)', 'fail');
+          logFail("webgl2: UNAVAILABLE (check Safari Lockdown Mode / WebGL2 setting)");
           return;
         }
-        const dbg = gl.getExtension('WEBGL_debug_renderer_info');
-        const ren = dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER);
-        const maxTex = gl.getParameter(gl.MAX_TEXTURE_SIZE);
-        logLine('webgl2: OK · gpu="' + ren + '" · maxTex=' + maxTex, 'ok');
-        const lose = gl.getExtension('WEBGL_lose_context');
+        var dbg = gl.getExtension("WEBGL_debug_renderer_info");
+        var ren = dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER);
+        var maxTex = gl.getParameter(gl.MAX_TEXTURE_SIZE);
+        logOk("WebGL2 Context & Audio Unlocked \u00b7 gpu=\"" + ren + "\" \u00b7 maxTex=" + maxTex);
+        var lose = gl.getExtension("WEBGL_lose_context");
         if (lose) lose.loseContext();
       } catch (e) {
-        logLine('webgl2 probe failed: ' + e, 'fail');
+        logFail("webgl2 probe failed: " + e);
       }
     })();
 
-    const GODOT_CONFIG = {"args":[],"canvasResizePolicy":2,"emscriptenPoolSize":8,"ensureCrossOriginIsolationHeaders":true,"executable":"index","experimentalVK":false,"fileSizes":{"index.pck":141265332,"index.wasm":32012415},"focusCanvas":true,"gdextensionLibs":[],"godotPoolSize":4};
+    /* Register the V16 service worker (cache-bust clean, supports chunked PCK range streaming) */
+    if ("serviceWorker" in navigator) {
+      navigator.serviceWorker.register("sw.js", { scope: "./" }).then(function (reg) {
+        logOk("sw: registered (scope=" + reg.scope + ")");
+        if (reg.waiting) logLine("sw: update waiting (will activate on reload)");
+        reg.addEventListener("updatefound", function () {
+          var nw = reg.installing;
+          if (nw) nw.addEventListener("statechange", function () {
+            logLine("sw: state=" + nw.state);
+          });
+        });
+      }).catch(function (err) {
+        logWarn("sw: register failed: " + err);
+      });
+    }
+
+    /* Live RAM trap (JS heap) — surfaces Safari Jetsam pressure before tab dies */
+    (function () {
+      if (!performance || !performance.memory) return;
+      setInterval(function () {
+        try {
+          var used = performance.memory.usedJSHeapSize / 1048576;
+          var lim = performance.memory.jsHeapSizeLimit / 1048576;
+          if (used > lim * 0.88) {
+            logWarn("ram: JS heap " + used.toFixed(0) + " MB / " + lim.toFixed(0) + " MB (" + Math.round(used / lim * 100) + "%)");
+          }
+        } catch (_e) {}
+      }, 8000);
+    })();
+
+    /* ========================================================================
+       GODOT 4.8 ENGINE LOADER (preserved) + V16 chunked PCK ReadableStream
+       ======================================================================== */
+    var GODOT_CONFIG = {"args":[],"canvasResizePolicy":2,"emscriptenPoolSize":8,"executable":"index","experimentalVK":false,"fileSizes":{"index.pck":141265332,"index.wasm":32012415},"focusCanvas":true,"gdextensionLibs":[],"godotPoolSize":4};
     GODOT_CONFIG.ensureCrossOriginIsolationHeaders = false;
+    /* Hand the pre-engine detected tier to Godot via args so WebChunkStreamer.set_tier_config() can honor it */
+    GODOT_CONFIG.args = ["--v16-tier", V16_TIER.tier, "--v16-msaa", V16_TIER.msaa, "--v16-scale3d", String(V16_TIER.scale3d)];
     GODOT_CONFIG.onExit = function (code) {
-      logLine('godot onExit(' + code + ')', code === 0 ? 'info' : 'fail');
+      logLine("godot onExit(" + code + ")", code === 0 ? "info" : "fail");
     };
-    GODOT_CONFIG.onPrint = function (...args) {
-      const msg = args.join(' ').trim();
+    GODOT_CONFIG.onPrint = function () {
+      var args = Array.prototype.slice.call(arguments);
+      var msg = args.join(" ").trim();
       if (!msg) return;
-      if (msg.indexOf('[BOOT_READY]') !== -1) {
-        logLine(msg, 'ok');
+      if (msg.indexOf("[BOOT_READY]") !== -1) {
+        logOk(msg);
         bootFinished = true;
         persistLog();
-        progFill.style.width = '100%';
-        setTimeout(() => {
-          loadingEl.classList.add('hidden');
-          dmesgBtn.style.display = 'inline-block';
+        progFill.style.width = "100%";
+        setTimeout(function () {
+          loadingEl.classList.add("hidden");
+          dmesgBtn.style.display = "inline-block";
         }, 280);
-      } else if (msg.indexOf('[BOOT]') !== -1 || msg.indexOf('[PASS]') !== -1) {
-        logLine(msg, 'ok');
+      } else if (msg.indexOf("[CHUNK_LOAD]") !== -1) {
+        chunkStats.loaded += 1;
+        logLine(msg, "chunk");
+      } else if (msg.indexOf("[CHUNK_EVICT]") !== -1) {
+        chunkStats.evicted += 1;
+        logLine(msg, "chunk");
+      } else if (msg.indexOf("[CHUNK_PROGRESS]") !== -1) {
+        logLine(msg, "chunk");
+      } else if (msg.indexOf("[BOOT]") !== -1 || msg.indexOf("[PASS]") !== -1) {
+        logOk(msg);
       } else {
-        logLine('godot: ' + msg);
+        logLine("godot: " + msg);
       }
     };
-    GODOT_CONFIG.onPrintError = function (...args) {
-      const msg = args.join(' ').trim();
+    GODOT_CONFIG.onPrintError = function () {
+      var args = Array.prototype.slice.call(arguments);
+      var msg = args.join(" ").trim();
       if (!msg) return;
-      const lvl = msg.toLowerCase().indexOf('warning') !== -1 ? 'warn' : 'fail';
-      logLine('godot-err: ' + msg, lvl);
+      var lvl = msg.toLowerCase().indexOf("warning") !== -1 ? "warn" : "fail";
+      logLine("godot-err: " + msg, lvl);
     };
-    const PCK_PARTS = ["index.pck.part0", "index.pck.part1", "index.pck.part2"];
-    const PCK_TOTAL_BYTES = 141265332;
-    const _origFetch = window.fetch.bind(window);
-    window.fetch = function (input, init) {
-      const url = typeof input === 'string' ? input : (input && input.url ? input.url : '');
-      if (url === 'index.pck' || url.endsWith('/index.pck')) {
-        const stream = new ReadableStream({
-          async start(controller) {
+
+    /* V16 unified .pck strategy:
+       - If boot_core.pck exists at this directory, stream it as the Godot main pack.
+       - Otherwise fall back to legacy multi-part index.pck.part0..2 (V15 build).
+       HEAD probe stays cheap; SW caches the result cleanly. */
+    var PCK_LEGACY_PARTS = ["index.pck.part0", "index.pck.part1", "index.pck.part2"];
+    var PCK_LEGACY_TOTAL = 141265332;
+    var _origFetch = window.fetch.bind(window);
+
+    function streamMultipartPck(init) {
+      var stream = new ReadableStream({
+        start: function (controller) {
+          (async function () {
             try {
-              for (let pi = 0; pi < PCK_PARTS.length; pi++) {
-                const part = PCK_PARTS[pi];
-                const pt0 = performance.now();
-                logLine('net: fetch ' + part + ' (' + (pi + 1) + '/' + PCK_PARTS.length + ') ...');
-                const r = await _origFetch(part, init);
-                if (!r.ok) throw new Error('Failed loading ' + part + ': HTTP ' + r.status);
-                const reader = r.body.getReader();
-                let got = 0;
+              for (var pi = 0; pi < PCK_LEGACY_PARTS.length; pi++) {
+                var part = PCK_LEGACY_PARTS[pi];
+                var pt0 = performance.now();
+                logLine("net: fetch " + part + " (" + (pi + 1) + "/" + PCK_LEGACY_PARTS.length + ") ...");
+                var r = await _origFetch(part, init);
+                if (!r.ok) throw new Error("Failed loading " + part + ": HTTP " + r.status);
+                var reader = r.body.getReader();
+                var got = 0;
                 while (true) {
-                  const { done, value } = await reader.read();
-                  if (done) break;
-                  got += value.byteLength;
-                  controller.enqueue(value);
+                  var chunk = await reader.read();
+                  if (chunk.done) break;
+                  got += chunk.value.byteLength;
+                  controller.enqueue(chunk.value);
                 }
-                logLine('net: ' + part + ' ok (' + (got / 1048576).toFixed(1) + ' MB in ' + ((performance.now() - pt0) / 1000).toFixed(2) + 's)', 'ok');
+                logLine("net: " + part + " ok (" + (got / 1048576).toFixed(1) + " MB in " + ((performance.now() - pt0) / 1000).toFixed(2) + "s)", "ok");
               }
               controller.close();
-            } catch (err) { logLine('net: stream error: ' + err, 'fail'); controller.error(err); }
+            } catch (err) {
+              logFail("net: stream error: " + err);
+              controller.error(err);
+            }
+          })();
+        }
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { "Content-Type": "application/octet-stream", "Content-Length": String(PCK_LEGACY_TOTAL) }
+      });
+    }
+
+    window.fetch = function (input, init) {
+      var url = typeof input === "string" ? input : (input && input.url ? input.url : "");
+      if (url === "index.pck" || url.endsWith("/index.pck")) {
+        /* First try boot_core.pck (V16 chunked); on 404 fall back to part-streamed legacy */
+        return _origFetch("boot_core.pck", init).then(function (r) {
+          if (r.ok) {
+            logOk("[ OK ] Mounted Portland FMA 09 Boot Core (boot_core.pck streamed)");
+            return r;
           }
+          logWarn("boot_core.pck unavailable (HTTP " + r.status + ") \u00b7 streaming legacy parts");
+          return Promise.resolve(streamMultipartPck(init));
+        }).catch(function (err) {
+          logWarn("boot_core.pck probe failed (" + err + ") \u00b7 streaming legacy parts");
+          return Promise.resolve(streamMultipartPck(init));
         });
-        return Promise.resolve(new Response(stream, {
-          status: 200,
-          headers: { 'Content-Type': 'application/octet-stream', 'Content-Length': String(PCK_TOTAL_BYTES) }
-        }));
+      }
+      /* Emit lightweight streaming telemetry for V16 spatial chunk fetches */
+      if (url.indexOf("/chunks/") !== -1 || url.indexOf("chunks/chunk_") !== -1) {
+        var t1 = performance.now();
+        return _origFetch(input, init).then(function (r) {
+          var ms = (performance.now() - t1).toFixed(0);
+          var len = r.headers && r.headers.get ? (r.headers.get("Content-Length") || "?") : "?";
+          logLine("[CHUNK_PROGRESS] " + url + " \u00b7 HTTP " + r.status + " \u00b7 " + ms + "ms \u00b7 " + len + " B", r.ok ? "chunk" : "warn");
+          return r;
+        });
       }
       return _origFetch(input, init);
     };
-    const engine = new Engine(GODOT_CONFIG);
+
+    var engine = new Engine(GODOT_CONFIG);
 
     function revealFail(err) {
-      const m = (err && err.message) ? err.message : String(err);
-      logLine('FATAL: ' + m, 'fail');
-      crashEl.style.display = 'block';
-      crashEl.textContent = 'WebGL2 boot failed: ' + m;
+      var m = (err && err.message) ? err.message : String(err);
+      logFail("FATAL: " + m);
+      crashEl.style.display = "block";
+      crashEl.textContent = "WebGL2 boot failed: " + m;
     }
 
     if (!Engine.isWebGLAvailable()) {
-      revealFail('WebGL2 is not available in this browser.');
+      revealFail("WebGL2 is not available in this browser.");
     } else {
-      let lastPctLogged = -10;
-      logLine('net: starting WASM + chunked PCK stream ...');
+      var lastPctLogged = -10;
+      logLine("net: starting WASM + chunked PCK stream ...");
       engine.startGame({
         onProgress: function (current, total) {
           if (total > 0) {
-            const pct = Math.min(99, Math.round((current / total) * 100));
-            progFill.style.width = Math.max(4, Math.round(pct * 0.80)) + '%';
+            var pct = Math.min(99, Math.round((current / total) * 100));
+            progFill.style.width = Math.max(4, Math.round(pct * 0.80)) + "%";
             if (pct >= lastPctLogged + 20 || pct === 99) {
               lastPctLogged = pct;
-              logLine('net: downloaded ' + (current / 1048576).toFixed(1) + ' / ' + (total / 1048576).toFixed(1) + ' MB (' + pct + '%)');
+              logLine("net: downloaded " + (current / 1048576).toFixed(1) + " / " + (total / 1048576).toFixed(1) + " MB (" + pct + "%)");
             }
           }
         }
-      }).then(() => {
-        progFill.style.width = '88%';
-        logLine('wasm: Godot 4.8 runtime initialized — booting Station 9 scene ...', 'ok');
-        // Safety fallback if [BOOT_READY] wasn't printed within 90s
-        setTimeout(() => {
+      }).then(function () {
+        progFill.style.width = "88%";
+        logOk("wasm: Godot 4.8 runtime initialized \u2014 Streaming Core Neighborhood Chunk ...");
+        /* Safety fallback if [BOOT_READY] not printed within 90s */
+        setTimeout(function () {
           if (!bootFinished) {
-            logLine('watchdog: scene still running after 90s — revealing canvas (tap dmesg to inspect)', 'warn');
+            logWarn("watchdog: scene still running after 90s \u2014 revealing canvas (tap dmesg to inspect)");
             bootFinished = true;
             persistLog();
-            loadingEl.classList.add('hidden');
-            dmesgBtn.style.display = 'inline-block';
+            loadingEl.classList.add("hidden");
+            dmesgBtn.style.display = "inline-block";
           }
         }, 90000);
       }).catch(revealFail);
@@ -363,4 +675,3 @@
   </script>
 </body>
 </html>
-

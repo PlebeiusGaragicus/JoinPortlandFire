@@ -1,0 +1,731 @@
+{
+  "schema_version": 1,
+  "generated_at_utc": "2027-01-02T00:01:10Z",
+  "pipeline": "scripts/pack_v15_showcase_media.py",
+  "backends": {
+    "image": "macos_imageio",
+    "gif": "macos_imageio",
+    "mp4": "skipped_no_ffmpeg"
+  },
+  "settings": {
+    "still_height": 480,
+    "still_max_width": 960,
+    "jpeg_quality": 86,
+    "gif_height": 360,
+    "gif_fps": 16.0,
+    "max_gif_mb": 2.5,
+    "mp4_height": 480,
+    "mp4_fps": 16.0,
+    "mp4_crf": 23,
+    "max_mp4_mb": 1.5,
+    "budget_mb": 18.0
+  },
+  "sources": [
+    "renders/godot_v15_truelife"
+  ],
+  "output_dir": "docs/media/v15_truelife",
+  "summary": {
+    "still_count": 24,
+    "animation_count": 4,
+    "gif_count": 5,
+    "mp4_count": 0,
+    "mp4_skipped_count": 4,
+    "total_bytes": 11527962,
+    "total_kb": 11257.8,
+    "total_mb": 10.994,
+    "budget_mb": 18.0,
+    "budget_utilization_pct": 61.1,
+    "within_budget": true,
+    "elapsed_sec": 9.904
+  },
+  "tour_gif": {
+    "file": "v15_highlights_tour.gif",
+    "repo_rel_path": "docs/media/v15_truelife/v15_highlights_tour.gif",
+    "dimensions": [
+      600,
+      360
+    ],
+    "width": 600,
+    "height": 360,
+    "frames": 12,
+    "fps": 0.8,
+    "colors": 256,
+    "stride": 1,
+    "loops_forever": true,
+    "bytes": 1129461,
+    "kb": 1103.0,
+    "mb": 1.08,
+    "within_limit": true,
+    "backend": "macos_imageio"
+  },
+  "stills": [
+    {
+      "id": "v15_00_bootsplash",
+      "title": "V15 00 \u2014 Boot Splash",
+      "source": "renders/godot_v15_truelife/V15_00_BootSplash.png",
+      "file": "v15_00_bootsplash.jpg",
+      "repo_rel_path": "docs/media/v15_truelife/v15_00_bootsplash.jpg",
+      "source_dimensions": [
+        1600,
+        960
+      ],
+      "dimensions": [
+        800,
+        480
+      ],
+      "width": 800,
+      "height": 480,
+      "bytes": 44575,
+      "kb": 43.5,
+      "progressive": false,
+      "backend": "macos_imageio",
+      "markdown": "![V15 00 \u2014 Boot Splash](docs/media/v15_truelife/v15_00_bootsplash.jpg)"
+    },
+    {
+      "id": "v15d_01_hero_engine9_blowhardppv_studiohud",
+      "title": "V15D 01 \u2014 Hero Engine 9 Blow Hard PPV Studio HUD",
+      "source": "renders/godot_v15_truelife/V15D_01_Hero_Engine9_BlowHardPPV_StudioHUD.png",
+      "file": "v15d_01_hero_engine9_blowhardppv_studiohud.jpg",
+      "repo_rel_path": "docs/media/v15_truelife/v15d_01_hero_engine9_blowhardppv_studiohud.jpg",
+      "source_dimensions": [
+        1600,
+        960
+      ],
+      "dimensions": [
+        800,
+        480
+      ],
+      "width": 800,
+      "height": 480,
+      "bytes": 66849,
+      "kb": 65.3,
+      "progressive": false,
+      "backend": "macos_imageio",
+      "markdown": "![V15D 01 \u2014 Hero Engine 9 Blow Hard PPV Studio HUD](docs/media/v15_truelife/v15d_01_hero_engine9_blowhardppv_studiohud.jpg)"
+    },
+    {
+      "id": "v15d_02_readingsmoke_atticeave_brownwood",
+      "title": "V15D 02 \u2014 Reading Smoke Attic Eave Brown Wood",
+      "source": "renders/godot_v15_truelife/V15D_02_ReadingSmoke_AtticEave_BrownWood.png",
+      "file": "v15d_02_readingsmoke_atticeave_brownwood.jpg",
+      "repo_rel_path": "docs/media/v15_truelife/v15d_02_readingsmoke_atticeave_brownwood.jpg",
+      "source_dimensions": [
+        2880,
+        1806
+      ],
+      "dimensions": [
+        766,
+        480
+      ],
+      "width": 766,
+      "height": 480,
+      "bytes": 48136,
+      "kb": 47.0,
+      "progressive": false,
+      "backend": "macos_imageio",
+      "markdown": "![V15D 02 \u2014 Reading Smoke Attic Eave Brown Wood](docs/media/v15_truelife/v15d_02_readingsmoke_atticeave_brownwood.jpg)"
+    },
+    {
+      "id": "v15d_03_readingsmoke_hdr_flashover_vvdc",
+      "title": "V15D 03 \u2014 Reading Smoke HDR Flashover VVDC",
+      "source": "renders/godot_v15_truelife/V15D_03_ReadingSmoke_HDR_Flashover_VVDC.png",
+      "file": "v15d_03_readingsmoke_hdr_flashover_vvdc.jpg",
+      "repo_rel_path": "docs/media/v15_truelife/v15d_03_readingsmoke_hdr_flashover_vvdc.jpg",
+      "source_dimensions": [
+        2880,
+        1806
+      ],
+      "dimensions": [
+        766,
+        480
+      ],
+      "width": 766,
+      "height": 480,
+      "bytes": 49915,
+      "kb": 48.7,
+      "progressive": false,
+      "backend": "macos_imageio",
+      "markdown": "![V15D 03 \u2014 Reading Smoke HDR Flashover VVDC](docs/media/v15_truelife/v15d_03_readingsmoke_hdr_flashover_vvdc.jpg)"
+    },
+    {
+      "id": "v15d_04_readingsmoke_chiefwaterread_steam",
+      "title": "V15D 04 \u2014 Reading Smoke Chief Water Read Steam",
+      "source": "renders/godot_v15_truelife/V15D_04_ReadingSmoke_ChiefWaterRead_Steam.png",
+      "file": "v15d_04_readingsmoke_chiefwaterread_steam.jpg",
+      "repo_rel_path": "docs/media/v15_truelife/v15d_04_readingsmoke_chiefwaterread_steam.jpg",
+      "source_dimensions": [
+        2880,
+        1806
+      ],
+      "dimensions": [
+        766,
+        480
+      ],
+      "width": 766,
+      "height": 480,
+      "bytes": 47488,
+      "kb": 46.4,
+      "progressive": false,
+      "backend": "macos_imageio",
+      "markdown": "![V15D 04 \u2014 Reading Smoke Chief Water Read Steam](docs/media/v15_truelife/v15d_04_readingsmoke_chiefwaterread_steam.jpg)"
+    },
+    {
+      "id": "v15d_05_1p_scba_visor_droplets_wallhug",
+      "title": "V15D 05 \u2014 1P SCBA Visor Droplets Wall Hug",
+      "source": "renders/godot_v15_truelife/V15D_05_1P_SCBA_Visor_Droplets_WallHug.png",
+      "file": "v15d_05_1p_scba_visor_droplets_wallhug.jpg",
+      "repo_rel_path": "docs/media/v15_truelife/v15d_05_1p_scba_visor_droplets_wallhug.jpg",
+      "source_dimensions": [
+        1600,
+        960
+      ],
+      "dimensions": [
+        800,
+        480
+      ],
+      "width": 800,
+      "height": 480,
+      "bytes": 26371,
+      "kb": 25.8,
+      "progressive": false,
+      "backend": "macos_imageio",
+      "markdown": "![V15D 05 \u2014 1P SCBA Visor Droplets Wall Hug](docs/media/v15_truelife/v15d_05_1p_scba_visor_droplets_wallhug.jpg)"
+    },
+    {
+      "id": "v15d_06_mayday_lunar_pass_strobe_rit",
+      "title": "V15D 06 \u2014 Mayday LUNAR PASS Strobe RIT",
+      "source": "renders/godot_v15_truelife/V15D_06_Mayday_LUNAR_PASS_Strobe_RIT.png",
+      "file": "v15d_06_mayday_lunar_pass_strobe_rit.jpg",
+      "repo_rel_path": "docs/media/v15_truelife/v15d_06_mayday_lunar_pass_strobe_rit.jpg",
+      "source_dimensions": [
+        1600,
+        960
+      ],
+      "dimensions": [
+        800,
+        480
+      ],
+      "width": 800,
+      "height": 480,
+      "bytes": 54314,
+      "kb": 53.0,
+      "progressive": false,
+      "backend": "macos_imageio",
+      "markdown": "![V15D 06 \u2014 Mayday LUNAR PASS Strobe RIT](docs/media/v15_truelife/v15d_06_mayday_lunar_pass_strobe_rit.jpg)"
+    },
+    {
+      "id": "v15d_07_beamng_realportlandcars_airbags_lifepak35",
+      "title": "V15D 07 \u2014 BeamNG Real Portland Cars Airbags LIFEPAK 35",
+      "source": "renders/godot_v15_truelife/V15D_07_BeamNG_RealPortlandCars_Airbags_LIFEPAK35.png",
+      "file": "v15d_07_beamng_realportlandcars_airbags_lifepak35.jpg",
+      "repo_rel_path": "docs/media/v15_truelife/v15d_07_beamng_realportlandcars_airbags_lifepak35.jpg",
+      "source_dimensions": [
+        1600,
+        960
+      ],
+      "dimensions": [
+        800,
+        480
+      ],
+      "width": 800,
+      "height": 480,
+      "bytes": 61807,
+      "kb": 60.4,
+      "progressive": false,
+      "backend": "macos_imageio",
+      "markdown": "![V15D 07 \u2014 BeamNG Real Portland Cars Airbags LIFEPAK 35](docs/media/v15_truelife/v15d_07_beamng_realportlandcars_airbags_lifepak35.jpg)"
+    },
+    {
+      "id": "v15d_08_portland_officialfleet_ppb_sert_pge_truck25",
+      "title": "V15D 08 \u2014 Portland Official Fleet PPB SERT PGE Truck25",
+      "source": "renders/godot_v15_truelife/V15D_08_Portland_OfficialFleet_PPB_SERT_PGE_Truck25.png",
+      "file": "v15d_08_portland_officialfleet_ppb_sert_pge_truck25.jpg",
+      "repo_rel_path": "docs/media/v15_truelife/v15d_08_portland_officialfleet_ppb_sert_pge_truck25.jpg",
+      "source_dimensions": [
+        1600,
+        960
+      ],
+      "dimensions": [
+        800,
+        480
+      ],
+      "width": 800,
+      "height": 480,
+      "bytes": 65027,
+      "kb": 63.5,
+      "progressive": false,
+      "backend": "macos_imageio",
+      "markdown": "![V15D 08 \u2014 Portland Official Fleet PPB SERT PGE Truck25](docs/media/v15_truelife/v15d_08_portland_officialfleet_ppb_sert_pge_truck25.jpg)"
+    },
+    {
+      "id": "v15d_09_walkin_trimet_gillig_bus_interior",
+      "title": "V15D 09 \u2014 Walk-In TriMet Gillig Bus Interior",
+      "source": "renders/godot_v15_truelife/V15D_09_WalkIn_TriMet_Gillig_Bus_Interior.png",
+      "file": "v15d_09_walkin_trimet_gillig_bus_interior.jpg",
+      "repo_rel_path": "docs/media/v15_truelife/v15d_09_walkin_trimet_gillig_bus_interior.jpg",
+      "source_dimensions": [
+        1600,
+        960
+      ],
+      "dimensions": [
+        800,
+        480
+      ],
+      "width": 800,
+      "height": 480,
+      "bytes": 60647,
+      "kb": 59.2,
+      "progressive": false,
+      "backend": "macos_imageio",
+      "markdown": "![V15D 09 \u2014 Walk-In TriMet Gillig Bus Interior](docs/media/v15_truelife/v15d_09_walkin_trimet_gillig_bus_interior.jpg)"
+    },
+    {
+      "id": "v15d_10_wholefallingtree_and_12m_hydrantgeyser",
+      "title": "V15D 10 \u2014 Whole Falling Tree & 12m Hydrant Geyser",
+      "source": "renders/godot_v15_truelife/V15D_10_WholeFallingTree_And_12m_HydrantGeyser.png",
+      "file": "v15d_10_wholefallingtree_and_12m_hydrantgeyser.jpg",
+      "repo_rel_path": "docs/media/v15_truelife/v15d_10_wholefallingtree_and_12m_hydrantgeyser.jpg",
+      "source_dimensions": [
+        1600,
+        960
+      ],
+      "dimensions": [
+        800,
+        480
+      ],
+      "width": 800,
+      "height": 480,
+      "bytes": 62548,
+      "kb": 61.1,
+      "progressive": false,
+      "backend": "macos_imageio",
+      "markdown": "![V15D 10 \u2014 Whole Falling Tree & 12m Hydrant Geyser](docs/media/v15_truelife/v15d_10_wholefallingtree_and_12m_hydrantgeyser.jpg)"
+    },
+    {
+      "id": "v15d_11_nw_natural_gasmeter_pge_electric_glassdomes",
+      "title": "V15D 11 \u2014 NW Natural Gas Meter PGE Electric Glass Domes",
+      "source": "renders/godot_v15_truelife/V15D_11_NW_Natural_GasMeter_PGE_Electric_GlassDomes.png",
+      "file": "v15d_11_nw_natural_gasmeter_pge_electric_glassdomes.jpg",
+      "repo_rel_path": "docs/media/v15_truelife/v15d_11_nw_natural_gasmeter_pge_electric_glassdomes.jpg",
+      "source_dimensions": [
+        1600,
+        960
+      ],
+      "dimensions": [
+        800,
+        480
+      ],
+      "width": 800,
+      "height": 480,
+      "bytes": 42359,
+      "kb": 41.4,
+      "progressive": false,
+      "backend": "macos_imageio",
+      "markdown": "![V15D 11 \u2014 NW Natural Gas Meter PGE Electric Glass Domes](docs/media/v15_truelife/v15d_11_nw_natural_gasmeter_pge_electric_glassdomes.jpg)"
+    },
+    {
+      "id": "v15d_12_hawthorne_fredmeyer_hero_parkinglot",
+      "title": "V15D 12 \u2014 Hawthorne Fred Meyer Hero Parking Lot",
+      "source": "renders/godot_v15_truelife/V15D_12_Hawthorne_FredMeyer_Hero_ParkingLot.png",
+      "file": "v15d_12_hawthorne_fredmeyer_hero_parkinglot.jpg",
+      "repo_rel_path": "docs/media/v15_truelife/v15d_12_hawthorne_fredmeyer_hero_parkinglot.jpg",
+      "source_dimensions": [
+        1600,
+        960
+      ],
+      "dimensions": [
+        800,
+        480
+      ],
+      "width": 800,
+      "height": 480,
+      "bytes": 53132,
+      "kb": 51.9,
+      "progressive": false,
+      "backend": "macos_imageio",
+      "markdown": "![V15D 12 \u2014 Hawthorne Fred Meyer Hero Parking Lot](docs/media/v15_truelife/v15d_12_hawthorne_fredmeyer_hero_parkinglot.jpg)"
+    },
+    {
+      "id": "v15d_13_coecircle_joanofarc_monument",
+      "title": "V15D 13 \u2014 Coe Circle Joan Of Arc Monument",
+      "source": "renders/godot_v15_truelife/V15D_13_CoeCircle_JoanOfArc_Monument.png",
+      "file": "v15d_13_coecircle_joanofarc_monument.jpg",
+      "repo_rel_path": "docs/media/v15_truelife/v15d_13_coecircle_joanofarc_monument.jpg",
+      "source_dimensions": [
+        1600,
+        960
+      ],
+      "dimensions": [
+        800,
+        480
+      ],
+      "width": 800,
+      "height": 480,
+      "bytes": 51921,
+      "kb": 50.7,
+      "progressive": false,
+      "backend": "macos_imageio",
+      "markdown": "![V15D 13 \u2014 Coe Circle Joan Of Arc Monument](docs/media/v15_truelife/v15d_13_coecircle_joanofarc_monument.jpg)"
+    },
+    {
+      "id": "v15d_14_nightrain_pge_downedarc_buckettruck",
+      "title": "V15D 14 \u2014 Night Rain PGE Downed Arc Bucket Truck",
+      "source": "renders/godot_v15_truelife/V15D_14_NightRain_PGE_DownedArc_BucketTruck.png",
+      "file": "v15d_14_nightrain_pge_downedarc_buckettruck.jpg",
+      "repo_rel_path": "docs/media/v15_truelife/v15d_14_nightrain_pge_downedarc_buckettruck.jpg",
+      "source_dimensions": [
+        1600,
+        960
+      ],
+      "dimensions": [
+        800,
+        480
+      ],
+      "width": 800,
+      "height": 480,
+      "bytes": 39939,
+      "kb": 39.0,
+      "progressive": false,
+      "backend": "macos_imageio",
+      "markdown": "![V15D 14 \u2014 Night Rain PGE Downed Arc Bucket Truck](docs/media/v15_truelife/v15d_14_nightrain_pge_downedarc_buckettruck.jpg)"
+    },
+    {
+      "id": "v15d_15_laurelhurst_1910_sandstonegates",
+      "title": "V15D 15 \u2014 Laurelhurst 1910 Sandstone Gates",
+      "source": "renders/godot_v15_truelife/V15D_15_Laurelhurst_1910_SandstoneGates.png",
+      "file": "v15d_15_laurelhurst_1910_sandstonegates.jpg",
+      "repo_rel_path": "docs/media/v15_truelife/v15d_15_laurelhurst_1910_sandstonegates.jpg",
+      "source_dimensions": [
+        1600,
+        960
+      ],
+      "dimensions": [
+        800,
+        480
+      ],
+      "width": 800,
+      "height": 480,
+      "bytes": 61117,
+      "kb": 59.7,
+      "progressive": false,
+      "backend": "macos_imageio",
+      "markdown": "![V15D 15 \u2014 Laurelhurst 1910 Sandstone Gates](docs/media/v15_truelife/v15d_15_laurelhurst_1910_sandstonegates.jpg)"
+    },
+    {
+      "id": "v15d_16_wallskeleton_studs_batt_pipes_romex",
+      "title": "V15D 16 \u2014 Wall Skeleton Studs Batt Pipes Romex",
+      "source": "renders/godot_v15_truelife/V15D_16_WallSkeleton_Studs_Batt_Pipes_Romex.png",
+      "file": "v15d_16_wallskeleton_studs_batt_pipes_romex.jpg",
+      "repo_rel_path": "docs/media/v15_truelife/v15d_16_wallskeleton_studs_batt_pipes_romex.jpg",
+      "source_dimensions": [
+        1600,
+        960
+      ],
+      "dimensions": [
+        800,
+        480
+      ],
+      "width": 800,
+      "height": 480,
+      "bytes": 35035,
+      "kb": 34.2,
+      "progressive": false,
+      "backend": "macos_imageio",
+      "markdown": "![V15D 16 \u2014 Wall Skeleton Studs Batt Pipes Romex](docs/media/v15_truelife/v15d_16_wallskeleton_studs_batt_pipes_romex.jpg)"
+    },
+    {
+      "id": "v15d_17_engine9_articulatingslats_alcoawheels",
+      "title": "V15D 17 \u2014 Engine 9 Articulating Slats Alcoa Wheels",
+      "source": "renders/godot_v15_truelife/V15D_17_Engine9_ArticulatingSlats_AlcoaWheels.png",
+      "file": "v15d_17_engine9_articulatingslats_alcoawheels.jpg",
+      "repo_rel_path": "docs/media/v15_truelife/v15d_17_engine9_articulatingslats_alcoawheels.jpg",
+      "source_dimensions": [
+        1600,
+        960
+      ],
+      "dimensions": [
+        800,
+        480
+      ],
+      "width": 800,
+      "height": 480,
+      "bytes": 88049,
+      "kb": 86.0,
+      "progressive": false,
+      "backend": "macos_imageio",
+      "markdown": "![V15D 17 \u2014 Engine 9 Articulating Slats Alcoa Wheels](docs/media/v15_truelife/v15d_17_engine9_articulatingslats_alcoawheels.jpg)"
+    },
+    {
+      "id": "v15d_18_trimet_walkin_bus_exterior_boarding",
+      "title": "V15D 18 \u2014 TriMet Walk-In Bus Exterior Boarding",
+      "source": "renders/godot_v15_truelife/V15D_18_TriMet_WalkIn_Bus_Exterior_Boarding.png",
+      "file": "v15d_18_trimet_walkin_bus_exterior_boarding.jpg",
+      "repo_rel_path": "docs/media/v15_truelife/v15d_18_trimet_walkin_bus_exterior_boarding.jpg",
+      "source_dimensions": [
+        1600,
+        960
+      ],
+      "dimensions": [
+        800,
+        480
+      ],
+      "width": 800,
+      "height": 480,
+      "bytes": 74017,
+      "kb": 72.3,
+      "progressive": false,
+      "backend": "macos_imageio",
+      "markdown": "![V15D 18 \u2014 TriMet Walk-In Bus Exterior Boarding](docs/media/v15_truelife/v15d_18_trimet_walkin_bus_exterior_boarding.jpg)"
+    },
+    {
+      "id": "v15d_19_skeleton3d_citizens_and_joltragdoll",
+      "title": "V15D 19 \u2014 Skeleton3D Citizens & Jolt Ragdoll",
+      "source": "renders/godot_v15_truelife/V15D_19_Skeleton3D_Citizens_And_JoltRagdoll.png",
+      "file": "v15d_19_skeleton3d_citizens_and_joltragdoll.jpg",
+      "repo_rel_path": "docs/media/v15_truelife/v15d_19_skeleton3d_citizens_and_joltragdoll.jpg",
+      "source_dimensions": [
+        1600,
+        960
+      ],
+      "dimensions": [
+        800,
+        480
+      ],
+      "width": 800,
+      "height": 480,
+      "bytes": 60461,
+      "kb": 59.0,
+      "progressive": false,
+      "backend": "macos_imageio",
+      "markdown": "![V15D 19 \u2014 Skeleton3D Citizens & Jolt Ragdoll](docs/media/v15_truelife/v15d_19_skeleton3d_citizens_and_joltragdoll.jpg)"
+    },
+    {
+      "id": "v15d_20_pfr_safetyaccountability_investigationdebrief",
+      "title": "V15D 20 \u2014 PF&R Safety Accountability Investigation Debrief",
+      "source": "renders/godot_v15_truelife/V15D_20_PFR_SafetyAccountability_InvestigationDebrief.png",
+      "file": "v15d_20_pfr_safetyaccountability_investigationdebrief.jpg",
+      "repo_rel_path": "docs/media/v15_truelife/v15d_20_pfr_safetyaccountability_investigationdebrief.jpg",
+      "source_dimensions": [
+        1600,
+        960
+      ],
+      "dimensions": [
+        800,
+        480
+      ],
+      "width": 800,
+      "height": 480,
+      "bytes": 57758,
+      "kb": 56.4,
+      "progressive": false,
+      "backend": "macos_imageio",
+      "markdown": "![V15D 20 \u2014 PF&R Safety Accountability Investigation Debrief](docs/media/v15_truelife/v15d_20_pfr_safetyaccountability_investigationdebrief.jpg)"
+    },
+    {
+      "id": "v15d_21_farcry_pnw_foliage_microlandscaping",
+      "title": "V15D 21 \u2014 Far Cry PNW Foliage Micro Landscaping",
+      "source": "renders/godot_v15_truelife/V15D_21_FarCry_PNW_Foliage_MicroLandscaping.png",
+      "file": "v15d_21_farcry_pnw_foliage_microlandscaping.jpg",
+      "repo_rel_path": "docs/media/v15_truelife/v15d_21_farcry_pnw_foliage_microlandscaping.jpg",
+      "source_dimensions": [
+        1600,
+        960
+      ],
+      "dimensions": [
+        800,
+        480
+      ],
+      "width": 800,
+      "height": 480,
+      "bytes": 63465,
+      "kb": 62.0,
+      "progressive": false,
+      "backend": "macos_imageio",
+      "markdown": "![V15D 21 \u2014 Far Cry PNW Foliage Micro Landscaping](docs/media/v15_truelife/v15d_21_farcry_pnw_foliage_microlandscaping.jpg)"
+    },
+    {
+      "id": "v15d_22_chavez_realstorefronts_utilitygrid_cars",
+      "title": "V15D 22 \u2014 Chavez Real Storefronts Utility Grid Cars",
+      "source": "renders/godot_v15_truelife/V15D_22_Chavez_RealStorefronts_UtilityGrid_Cars.png",
+      "file": "v15d_22_chavez_realstorefronts_utilitygrid_cars.jpg",
+      "repo_rel_path": "docs/media/v15_truelife/v15d_22_chavez_realstorefronts_utilitygrid_cars.jpg",
+      "source_dimensions": [
+        1600,
+        960
+      ],
+      "dimensions": [
+        800,
+        480
+      ],
+      "width": 800,
+      "height": 480,
+      "bytes": 46230,
+      "kb": 45.1,
+      "progressive": false,
+      "backend": "macos_imageio",
+      "markdown": "![V15D 22 \u2014 Chavez Real Storefronts Utility Grid Cars](docs/media/v15_truelife/v15d_22_chavez_realstorefronts_utilitygrid_cars.jpg)"
+    },
+    {
+      "id": "v15d_23_backdraft_hdr_fireballexplosion",
+      "title": "V15D 23 \u2014 Backdraft HDR Fireball Explosion",
+      "source": "renders/godot_v15_truelife/V15D_23_Backdraft_HDR_FireballExplosion.png",
+      "file": "v15d_23_backdraft_hdr_fireballexplosion.jpg",
+      "repo_rel_path": "docs/media/v15_truelife/v15d_23_backdraft_hdr_fireballexplosion.jpg",
+      "source_dimensions": [
+        1600,
+        960
+      ],
+      "dimensions": [
+        800,
+        480
+      ],
+      "width": 800,
+      "height": 480,
+      "bytes": 49829,
+      "kb": 48.7,
+      "progressive": false,
+      "backend": "macos_imageio",
+      "markdown": "![V15D 23 \u2014 Backdraft HDR Fireball Explosion](docs/media/v15_truelife/v15d_23_backdraft_hdr_fireballexplosion.jpg)"
+    }
+  ],
+  "animations": [
+    {
+      "id": "anim_01_reading_smoke_progression",
+      "title": "01 Reading Smoke Progression",
+      "source_dir": "renders/godot_v15_truelife/anim_01_reading_smoke_progression",
+      "source_frame_count": 36,
+      "source_dimensions": [
+        2880,
+        1806
+      ],
+      "gif": {
+        "file": "anim_01_reading_smoke_progression.gif",
+        "repo_rel_path": "docs/media/v15_truelife/anim_01_reading_smoke_progression.gif",
+        "dimensions": [
+          516,
+          324
+        ],
+        "width": 516,
+        "height": 324,
+        "frames": 36,
+        "fps": 16.0,
+        "colors": 256,
+        "stride": 1,
+        "loops_forever": true,
+        "bytes": 2425158,
+        "kb": 2368.3,
+        "mb": 2.31,
+        "within_limit": true,
+        "backend": "macos_imageio"
+      },
+      "mp4": null,
+      "mp4_skipped_reason": "no_ffmpeg",
+      "markdown": "![01 Reading Smoke Progression](docs/media/v15_truelife/anim_01_reading_smoke_progression.gif)"
+    },
+    {
+      "id": "anim_02_scba_visor_and_wipe",
+      "title": "02 SCBA Visor & Wipe",
+      "source_dir": "renders/godot_v15_truelife/anim_02_scba_visor_and_wipe",
+      "source_frame_count": 36,
+      "source_dimensions": [
+        1600,
+        960
+      ],
+      "gif": {
+        "file": "anim_02_scba_visor_and_wipe.gif",
+        "repo_rel_path": "docs/media/v15_truelife/anim_02_scba_visor_and_wipe.gif",
+        "dimensions": [
+          600,
+          360
+        ],
+        "width": 600,
+        "height": 360,
+        "frames": 36,
+        "fps": 16.0,
+        "colors": 256,
+        "stride": 1,
+        "loops_forever": true,
+        "bytes": 1926920,
+        "kb": 1881.8,
+        "mb": 1.84,
+        "within_limit": true,
+        "backend": "macos_imageio"
+      },
+      "mp4": null,
+      "mp4_skipped_reason": "no_ffmpeg",
+      "markdown": "![02 SCBA Visor & Wipe](docs/media/v15_truelife/anim_02_scba_visor_and_wipe.gif)"
+    },
+    {
+      "id": "anim_03_beamng_crash_and_airbags",
+      "title": "03 BeamNG Crash & Airbags",
+      "source_dir": "renders/godot_v15_truelife/anim_03_beamng_crash_and_airbags",
+      "source_frame_count": 36,
+      "source_dimensions": [
+        1600,
+        960
+      ],
+      "gif": {
+        "file": "anim_03_beamng_crash_and_airbags.gif",
+        "repo_rel_path": "docs/media/v15_truelife/anim_03_beamng_crash_and_airbags.gif",
+        "dimensions": [
+          426,
+          256
+        ],
+        "width": 426,
+        "height": 256,
+        "frames": 36,
+        "fps": 16.0,
+        "colors": 256,
+        "stride": 1,
+        "loops_forever": true,
+        "bytes": 2310503,
+        "kb": 2256.4,
+        "mb": 2.2,
+        "within_limit": true,
+        "backend": "macos_imageio"
+      },
+      "mp4": null,
+      "mp4_skipped_reason": "no_ffmpeg",
+      "markdown": "![03 BeamNG Crash & Airbags](docs/media/v15_truelife/anim_03_beamng_crash_and_airbags.gif)"
+    },
+    {
+      "id": "anim_04_portland_code3_night_rain",
+      "title": "04 Portland Code-3 Night Rain",
+      "source_dir": "renders/godot_v15_truelife/anim_04_portland_code3_night_rain",
+      "source_frame_count": 36,
+      "source_dimensions": [
+        1600,
+        960
+      ],
+      "gif": {
+        "file": "anim_04_portland_code3_night_rain.gif",
+        "repo_rel_path": "docs/media/v15_truelife/anim_04_portland_code3_night_rain.gif",
+        "dimensions": [
+          540,
+          324
+        ],
+        "width": 540,
+        "height": 324,
+        "frames": 36,
+        "fps": 16.0,
+        "colors": 256,
+        "stride": 1,
+        "loops_forever": true,
+        "bytes": 2424931,
+        "kb": 2368.1,
+        "mb": 2.31,
+        "within_limit": true,
+        "backend": "macos_imageio"
+      },
+      "mp4": null,
+      "mp4_skipped_reason": "no_ffmpeg",
+      "markdown": "![04 Portland Code-3 Night Rain](docs/media/v15_truelife/anim_04_portland_code3_night_rain.gif)"
+    }
+  ],
+  "readme_snippets": {
+    "hero_banner_md": "<p align=\"center\">\n  <img src=\"docs/media/v15_truelife/v15_highlights_tour.gif\" alt=\"Station 9 & FMA 09 V15 TrueLife Showcase Tour\" width=\"760\"/>\n</p>",
+    "animations_table_md": "| 01 Reading Smoke Progression | 02 SCBA Visor & Wipe |\n| :---: | :---: |\n| ![01 Reading Smoke Progression](docs/media/v15_truelife/anim_01_reading_smoke_progression.gif) | ![02 SCBA Visor & Wipe](docs/media/v15_truelife/anim_02_scba_visor_and_wipe.gif) |\n\n| 03 BeamNG Crash & Airbags | 04 Portland Code-3 Night Rain |\n| :---: | :---: |\n| ![03 BeamNG Crash & Airbags](docs/media/v15_truelife/anim_03_beamng_crash_and_airbags.gif) | ![04 Portland Code-3 Night Rain](docs/media/v15_truelife/anim_04_portland_code3_night_rain.gif) |",
+    "stills_grid_md": "| V15 00 \u2014 Boot Splash | V15D 01 \u2014 Hero Engine 9 Blow Hard PPV Studio HUD |\n| :---: | :---: |\n| ![V15 00 \u2014 Boot Splash](docs/media/v15_truelife/v15_00_bootsplash.jpg) | ![V15D 01 \u2014 Hero Engine 9 Blow Hard PPV Studio HUD](docs/media/v15_truelife/v15d_01_hero_engine9_blowhardppv_studiohud.jpg) |\n\n| V15D 02 \u2014 Reading Smoke Attic Eave Brown Wood | V15D 03 \u2014 Reading Smoke HDR Flashover VVDC |\n| :---: | :---: |\n| ![V15D 02 \u2014 Reading Smoke Attic Eave Brown Wood](docs/media/v15_truelife/v15d_02_readingsmoke_atticeave_brownwood.jpg) | ![V15D 03 \u2014 Reading Smoke HDR Flashover VVDC](docs/media/v15_truelife/v15d_03_readingsmoke_hdr_flashover_vvdc.jpg) |\n\n| V15D 04 \u2014 Reading Smoke Chief Water Read Steam | V15D 05 \u2014 1P SCBA Visor Droplets Wall Hug |\n| :---: | :---: |\n| ![V15D 04 \u2014 Reading Smoke Chief Water Read Steam](docs/media/v15_truelife/v15d_04_readingsmoke_chiefwaterread_steam.jpg) | ![V15D 05 \u2014 1P SCBA Visor Droplets Wall Hug](docs/media/v15_truelife/v15d_05_1p_scba_visor_droplets_wallhug.jpg) |\n\n| V15D 06 \u2014 Mayday LUNAR PASS Strobe RIT | V15D 07 \u2014 BeamNG Real Portland Cars Airbags LIFEPAK 35 |\n| :---: | :---: |\n| ![V15D 06 \u2014 Mayday LUNAR PASS Strobe RIT](docs/media/v15_truelife/v15d_06_mayday_lunar_pass_strobe_rit.jpg) | ![V15D 07 \u2014 BeamNG Real Portland Cars Airbags LIFEPAK 35](docs/media/v15_truelife/v15d_07_beamng_realportlandcars_airbags_lifepak35.jpg) |\n\n| V15D 08 \u2014 Portland Official Fleet PPB SERT PGE Truck25 | V15D 09 \u2014 Walk-In TriMet Gillig Bus Interior |\n| :---: | :---: |\n| ![V15D 08 \u2014 Portland Official Fleet PPB SERT PGE Truck25](docs/media/v15_truelife/v15d_08_portland_officialfleet_ppb_sert_pge_truck25.jpg) | ![V15D 09 \u2014 Walk-In TriMet Gillig Bus Interior](docs/media/v15_truelife/v15d_09_walkin_trimet_gillig_bus_interior.jpg) |\n\n| V15D 10 \u2014 Whole Falling Tree & 12m Hydrant Geyser | V15D 11 \u2014 NW Natural Gas Meter PGE Electric Glass Domes |\n| :---: | :---: |\n| ![V15D 10 \u2014 Whole Falling Tree & 12m Hydrant Geyser](docs/media/v15_truelife/v15d_10_wholefallingtree_and_12m_hydrantgeyser.jpg) | ![V15D 11 \u2014 NW Natural Gas Meter PGE Electric Glass Domes](docs/media/v15_truelife/v15d_11_nw_natural_gasmeter_pge_electric_glassdomes.jpg) |\n\n| V15D 12 \u2014 Hawthorne Fred Meyer Hero Parking Lot | V15D 13 \u2014 Coe Circle Joan Of Arc Monument |\n| :---: | :---: |\n| ![V15D 12 \u2014 Hawthorne Fred Meyer Hero Parking Lot](docs/media/v15_truelife/v15d_12_hawthorne_fredmeyer_hero_parkinglot.jpg) | ![V15D 13 \u2014 Coe Circle Joan Of Arc Monument](docs/media/v15_truelife/v15d_13_coecircle_joanofarc_monument.jpg) |\n\n| V15D 14 \u2014 Night Rain PGE Downed Arc Bucket Truck | V15D 15 \u2014 Laurelhurst 1910 Sandstone Gates |\n| :---: | :---: |\n| ![V15D 14 \u2014 Night Rain PGE Downed Arc Bucket Truck](docs/media/v15_truelife/v15d_14_nightrain_pge_downedarc_buckettruck.jpg) | ![V15D 15 \u2014 Laurelhurst 1910 Sandstone Gates](docs/media/v15_truelife/v15d_15_laurelhurst_1910_sandstonegates.jpg) |\n\n| V15D 16 \u2014 Wall Skeleton Studs Batt Pipes Romex | V15D 17 \u2014 Engine 9 Articulating Slats Alcoa Wheels |\n| :---: | :---: |\n| ![V15D 16 \u2014 Wall Skeleton Studs Batt Pipes Romex](docs/media/v15_truelife/v15d_16_wallskeleton_studs_batt_pipes_romex.jpg) | ![V15D 17 \u2014 Engine 9 Articulating Slats Alcoa Wheels](docs/media/v15_truelife/v15d_17_engine9_articulatingslats_alcoawheels.jpg) |\n\n| V15D 18 \u2014 TriMet Walk-In Bus Exterior Boarding | V15D 19 \u2014 Skeleton3D Citizens & Jolt Ragdoll |\n| :---: | :---: |\n| ![V15D 18 \u2014 TriMet Walk-In Bus Exterior Boarding](docs/media/v15_truelife/v15d_18_trimet_walkin_bus_exterior_boarding.jpg) | ![V15D 19 \u2014 Skeleton3D Citizens & Jolt Ragdoll](docs/media/v15_truelife/v15d_19_skeleton3d_citizens_and_joltragdoll.jpg) |\n\n| V15D 20 \u2014 PF&R Safety Accountability Investigation Debrief | V15D 21 \u2014 Far Cry PNW Foliage Micro Landscaping |\n| :---: | :---: |\n| ![V15D 20 \u2014 PF&R Safety Accountability Investigation Debrief](docs/media/v15_truelife/v15d_20_pfr_safetyaccountability_investigationdebrief.jpg) | ![V15D 21 \u2014 Far Cry PNW Foliage Micro Landscaping](docs/media/v15_truelife/v15d_21_farcry_pnw_foliage_microlandscaping.jpg) |\n\n| V15D 22 \u2014 Chavez Real Storefronts Utility Grid Cars | V15D 23 \u2014 Backdraft HDR Fireball Explosion |\n| :---: | :---: |\n| ![V15D 22 \u2014 Chavez Real Storefronts Utility Grid Cars](docs/media/v15_truelife/v15d_22_chavez_realstorefronts_utilitygrid_cars.jpg) | ![V15D 23 \u2014 Backdraft HDR Fireball Explosion](docs/media/v15_truelife/v15d_23_backdraft_hdr_fireballexplosion.jpg) |",
+    "full_section_md": "<p align=\"center\">\n  <img src=\"docs/media/v15_truelife/v15_highlights_tour.gif\" alt=\"Station 9 & FMA 09 V15 TrueLife Showcase Tour\" width=\"760\"/>\n</p>\n\n## V15 Live Motion Captures & 480p Videos\n\n| 01 Reading Smoke Progression | 02 SCBA Visor & Wipe |\n| :---: | :---: |\n| ![01 Reading Smoke Progression](docs/media/v15_truelife/anim_01_reading_smoke_progression.gif) | ![02 SCBA Visor & Wipe](docs/media/v15_truelife/anim_02_scba_visor_and_wipe.gif) |\n\n| 03 BeamNG Crash & Airbags | 04 Portland Code-3 Night Rain |\n| :---: | :---: |\n| ![03 BeamNG Crash & Airbags](docs/media/v15_truelife/anim_03_beamng_crash_and_airbags.gif) | ![04 Portland Code-3 Night Rain](docs/media/v15_truelife/anim_04_portland_code3_night_rain.gif) |\n\n## V15 TrueLife Visual Showcase (480p Captures)\n\n| V15 00 \u2014 Boot Splash | V15D 01 \u2014 Hero Engine 9 Blow Hard PPV Studio HUD |\n| :---: | :---: |\n| ![V15 00 \u2014 Boot Splash](docs/media/v15_truelife/v15_00_bootsplash.jpg) | ![V15D 01 \u2014 Hero Engine 9 Blow Hard PPV Studio HUD](docs/media/v15_truelife/v15d_01_hero_engine9_blowhardppv_studiohud.jpg) |\n\n| V15D 02 \u2014 Reading Smoke Attic Eave Brown Wood | V15D 03 \u2014 Reading Smoke HDR Flashover VVDC |\n| :---: | :---: |\n| ![V15D 02 \u2014 Reading Smoke Attic Eave Brown Wood](docs/media/v15_truelife/v15d_02_readingsmoke_atticeave_brownwood.jpg) | ![V15D 03 \u2014 Reading Smoke HDR Flashover VVDC](docs/media/v15_truelife/v15d_03_readingsmoke_hdr_flashover_vvdc.jpg) |\n\n| V15D 04 \u2014 Reading Smoke Chief Water Read Steam | V15D 05 \u2014 1P SCBA Visor Droplets Wall Hug |\n| :---: | :---: |\n| ![V15D 04 \u2014 Reading Smoke Chief Water Read Steam](docs/media/v15_truelife/v15d_04_readingsmoke_chiefwaterread_steam.jpg) | ![V15D 05 \u2014 1P SCBA Visor Droplets Wall Hug](docs/media/v15_truelife/v15d_05_1p_scba_visor_droplets_wallhug.jpg) |\n\n| V15D 06 \u2014 Mayday LUNAR PASS Strobe RIT | V15D 07 \u2014 BeamNG Real Portland Cars Airbags LIFEPAK 35 |\n| :---: | :---: |\n| ![V15D 06 \u2014 Mayday LUNAR PASS Strobe RIT](docs/media/v15_truelife/v15d_06_mayday_lunar_pass_strobe_rit.jpg) | ![V15D 07 \u2014 BeamNG Real Portland Cars Airbags LIFEPAK 35](docs/media/v15_truelife/v15d_07_beamng_realportlandcars_airbags_lifepak35.jpg) |\n\n| V15D 08 \u2014 Portland Official Fleet PPB SERT PGE Truck25 | V15D 09 \u2014 Walk-In TriMet Gillig Bus Interior |\n| :---: | :---: |\n| ![V15D 08 \u2014 Portland Official Fleet PPB SERT PGE Truck25](docs/media/v15_truelife/v15d_08_portland_officialfleet_ppb_sert_pge_truck25.jpg) | ![V15D 09 \u2014 Walk-In TriMet Gillig Bus Interior](docs/media/v15_truelife/v15d_09_walkin_trimet_gillig_bus_interior.jpg) |\n\n| V15D 10 \u2014 Whole Falling Tree & 12m Hydrant Geyser | V15D 11 \u2014 NW Natural Gas Meter PGE Electric Glass Domes |\n| :---: | :---: |\n| ![V15D 10 \u2014 Whole Falling Tree & 12m Hydrant Geyser](docs/media/v15_truelife/v15d_10_wholefallingtree_and_12m_hydrantgeyser.jpg) | ![V15D 11 \u2014 NW Natural Gas Meter PGE Electric Glass Domes](docs/media/v15_truelife/v15d_11_nw_natural_gasmeter_pge_electric_glassdomes.jpg) |\n\n| V15D 12 \u2014 Hawthorne Fred Meyer Hero Parking Lot | V15D 13 \u2014 Coe Circle Joan Of Arc Monument |\n| :---: | :---: |\n| ![V15D 12 \u2014 Hawthorne Fred Meyer Hero Parking Lot](docs/media/v15_truelife/v15d_12_hawthorne_fredmeyer_hero_parkinglot.jpg) | ![V15D 13 \u2014 Coe Circle Joan Of Arc Monument](docs/media/v15_truelife/v15d_13_coecircle_joanofarc_monument.jpg) |\n\n| V15D 14 \u2014 Night Rain PGE Downed Arc Bucket Truck | V15D 15 \u2014 Laurelhurst 1910 Sandstone Gates |\n| :---: | :---: |\n| ![V15D 14 \u2014 Night Rain PGE Downed Arc Bucket Truck](docs/media/v15_truelife/v15d_14_nightrain_pge_downedarc_buckettruck.jpg) | ![V15D 15 \u2014 Laurelhurst 1910 Sandstone Gates](docs/media/v15_truelife/v15d_15_laurelhurst_1910_sandstonegates.jpg) |\n\n| V15D 16 \u2014 Wall Skeleton Studs Batt Pipes Romex | V15D 17 \u2014 Engine 9 Articulating Slats Alcoa Wheels |\n| :---: | :---: |\n| ![V15D 16 \u2014 Wall Skeleton Studs Batt Pipes Romex](docs/media/v15_truelife/v15d_16_wallskeleton_studs_batt_pipes_romex.jpg) | ![V15D 17 \u2014 Engine 9 Articulating Slats Alcoa Wheels](docs/media/v15_truelife/v15d_17_engine9_articulatingslats_alcoawheels.jpg) |\n\n| V15D 18 \u2014 TriMet Walk-In Bus Exterior Boarding | V15D 19 \u2014 Skeleton3D Citizens & Jolt Ragdoll |\n| :---: | :---: |\n| ![V15D 18 \u2014 TriMet Walk-In Bus Exterior Boarding](docs/media/v15_truelife/v15d_18_trimet_walkin_bus_exterior_boarding.jpg) | ![V15D 19 \u2014 Skeleton3D Citizens & Jolt Ragdoll](docs/media/v15_truelife/v15d_19_skeleton3d_citizens_and_joltragdoll.jpg) |\n\n| V15D 20 \u2014 PF&R Safety Accountability Investigation Debrief | V15D 21 \u2014 Far Cry PNW Foliage Micro Landscaping |\n| :---: | :---: |\n| ![V15D 20 \u2014 PF&R Safety Accountability Investigation Debrief](docs/media/v15_truelife/v15d_20_pfr_safetyaccountability_investigationdebrief.jpg) | ![V15D 21 \u2014 Far Cry PNW Foliage Micro Landscaping](docs/media/v15_truelife/v15d_21_farcry_pnw_foliage_microlandscaping.jpg) |\n\n| V15D 22 \u2014 Chavez Real Storefronts Utility Grid Cars | V15D 23 \u2014 Backdraft HDR Fireball Explosion |\n| :---: | :---: |\n| ![V15D 22 \u2014 Chavez Real Storefronts Utility Grid Cars](docs/media/v15_truelife/v15d_22_chavez_realstorefronts_utilitygrid_cars.jpg) | ![V15D 23 \u2014 Backdraft HDR Fireball Explosion](docs/media/v15_truelife/v15d_23_backdraft_hdr_fireballexplosion.jpg) |"
+  }
+}

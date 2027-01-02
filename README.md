@@ -1,111 +1,274 @@
-# Portland Fire Station 9 & FMA 09 — 3D Digital Twin & AAA Firefighting Simulator
+# Portland Fire Station 9 — Open-World Firefighting Simulator
 
-Real-world 1:1 3D architectural digital twin & native **Godot 4.8 (Apple Silicon Metal 4.0 Forward+ + Jolt Physics)** third-person firefighting, heavy apparatus driving, zero-visibility rescue, direct 3D pump operations, and multi-company incident command simulator for **Portland Fire & Rescue Station 9** (`1706 SE Cesar E Chavez Blvd, Portland, OR 97214`) and **Fire Management Area 09 (FMA 09)** — spanning **4 km × 4 km** of Southeast Portland from Buckman and Hawthorne to Belmont, Division, Laurelhurst Park, and Mt. Tabor.
+Step onto the apparatus floor at **Portland Fire & Rescue Station 9** (`1706 SE Cesar E Chavez Blvd`) and respond across **4 km × 4 km of real Southeast Portland** — from Hawthorne and Belmont to Division, Laurelhurst Park, and Mt. Tabor. Read living smoke, go on-air in first-person SCBA, drive Engine 9 through rain-slicked streets, work the 3D pump panel, and command multi-company rescues across 49 authentic 911 calls.
 
-**[Live Showcase Portal (GitHub Pages) ↗](https://plebeiusgaragicus.github.io/JoinPortlandFire/)** · **[Station 9 iPhone Video -> 3D Gaussian Splatting Guide](docs/STATION9_GAUSSIAN_SPLAT_CAPTURE_GUIDE.md)**
-
-Built from official City of Portland GIS (`PortlandMaps` & `PBOT_Assets`), USGS 3DEP Bare-Earth LiDAR DEM, OpenStreetMap (`51.8 km` routed street network), live Portland weather & solar/lunar telemetry, **680+ AI-rectified real Portland street-level building facades** packed into 22 BC7/ASTC GPU atlases, bespoke Blender 5.3 sculpted PBR apparatus & firefighting gear, and a **V14 Native iOS Metal + Rebuilt iPhone Safari WebGL2 PWA (`4.74 MB` `.pck`, `75–83 MB` VRAM)** edition!
+**[▶ Play in Your Browser ↗](https://plebeiusgaragicus.github.io/JoinPortlandFire/play/)** · **[Showcase Portal ↗](https://plebeiusgaragicus.github.io/JoinPortlandFire/)** · **[Visual Changelog (Screenshots)](CHANGELOG.md)**
 
 <p align="center">
-  <img src="docs/media/v13_gameplay/v13_highlights_tour.gif" alt="Portland Fire Station 9 & FMA 09 V13 Gameplay & Rescue Showcase Tour" width="760"/>
+  <img src="docs/media/v15_truelife/v15d_03_readingsmoke_hdr_flashover_vvdc.jpg" alt="Door-Open Flow Path — HDR Flashover Ignition" width="840" />
 </p>
+<p align="center"><strong>Door-Open Flow Path — HDR Flashover Ignition</strong> — <sub>Fresh intake air feeds superheated upper gases, igniting rollover jets and full-room flashover.</sub></p>
 
-## V13 Live Motion Captures & 480p Videos (36-Frame Cinema Loops · Metal 4.0 Forward+ — Apple M2)
+<p align="center">
+  <img src="docs/media/v15_truelife/v15_highlights_tour.gif" alt="Portland Fire Station 9 — Gameplay Highlights Tour" width="840" />
+</p>
+<p align="center"><strong>Animated Gameplay Tour</strong> — <sub>Live tour across volumetric reading smoke, first-person SCBA survival, real Southeast Portland landmarks, and Engine 9 apparatus operations.</sub></p>
 
-| Cyberpunk Night Rain — Code-3 Engine 9 GTA 3P Chase Driving (`56 FPS`) | Victim Fireman's Carry-Out Past Spinning PPV Fan -> Emerald EMS Triage |
-| :---: | :---: |
-| ![Cyberpunk Night Rain Code-3 Chase Driving](docs/media/v13_gameplay/anim_01_code3_chase_driving.gif)<br/><sub>[480p H.264 MP4 Video (1.0 MB)](docs/media/v13_gameplay/video_01_code3_chase_driving.mp4)</sub> | ![Victim Carry-Out & Spinning PPV Fan Ops](docs/media/v13_gameplay/anim_02_rescue_ppv_ops.gif)<br/><sub>[480p H.264 MP4 Video (625 KB)](docs/media/v13_gameplay/video_02_rescue_ppv_ops.mp4)</sub> |
+## Play Now
 
-## V14 iPhone & Mobile Optimization (Native iOS Metal + Rebuilt `4.74 MB` WebGL2 Safari PWA)
+| 1. Play in Your Browser | 2. Native macOS Desktop App |
+| :--- | :--- |
+| **Instant play — no download required:**<br/>Open **[`https://plebeiusgaragicus.github.io/JoinPortlandFire/play/`](https://plebeiusgaragicus.github.io/JoinPortlandFire/play/)**<br/><br/>Automatically adapts visual quality and touch or controller layouts for **Desktop browsers, iPad, iPhone, and Fire TV / VegaOS**. | **Full native desktop experience:**<br/>Double-click **`Station 9 Simulator.app`** (or [`Launch_Station9_Simulator.command`](Launch_Station9_Simulator.command))<br/><br/>Delivers full native **Apple HDR/EDR** fire lighting, **60 FPS** desktop fidelity, and live microphone MAYDAY radio support. |
 
-| iPhone Night-Rain Code-3 Chase — Smoked-Glass Pedals & Crimson/Blue Wet Sheen | iPhone Direct-Touch 3D Physical Pierce Pump Panel (Drag T-Handles & Spin Dial) |
-| :---: | :---: |
-| ![iPhone Night Rain Code-3 Driving](docs/media/v14_mobile/anim_iphone_night_rain_code3.gif)<br/><sub>[iPhone 480p H.264 MP4 Video (338 KB)](docs/media/v14_mobile/video_iphone_night_rain_code3.mp4) · **[Play Live on iPhone Safari ↗](https://plebeiusgaragicus.github.io/JoinPortlandFire/play/lite/)**</sub> | ![iPhone Direct Touch 3D Pump Panel](docs/media/v14_mobile/02_iphone_direct_touch_3d_pump.jpg)<br/><sub>Zero 2D menu • Point-scaled Dynamic Island safe insets • `119 FPS` Forward Mobile / `300 FPS` (`82 MB` VRAM) WebGL2</sub> |
+## In-Game Motion Showcase
 
-| iPhone 16 Pro Landscape — Station 9, Engine 9, Chief C4 & 317 Solid Buildings | iPhone Active Structure Fire — 125 PSI Foaming Hose Arc & Victim Rescue |
-| :---: | :---: |
-| ![iPhone Station 9 & CoD-Style Touch HUD](docs/media/v14_mobile/01_iphone_station9_touch_hud.jpg) | ![iPhone House Fire Hose Attack](docs/media/v14_mobile/04_iphone_house_fire_attack.jpg) |
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/media/v15_truelife/anim_01_reading_smoke_progression.gif" alt="Volumetric Reading Smoke &amp; HDR Fire in Motion" width="420" /><br/>
+      <strong>Volumetric Reading Smoke &amp; HDR Fire in Motion</strong><br/>
+      <sub>Watch smoke build from light incipient plumes and brown attic eaves to pumping black fire, HDR flashover, and white steam.</sub>
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/media/v15_truelife/anim_02_scba_visor_and_wipe.gif" alt="1P SCBA Visor Wipe, PASS Strobe &amp; MAYDAY Survival" width="420" /><br/>
+      <strong>1P SCBA Visor Wipe, PASS Strobe &amp; MAYDAY Survival</strong><br/>
+      <sub>First-person facepiece condensation, gloved visor wipe, internal air LEDs, and emergency PASS strobe.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/media/v15_truelife/anim_04_portland_code3_night_rain.gif" alt="Southeast Portland Corridor &amp; Neighborhood Landmarks" width="420" /><br/>
+      <strong>Southeast Portland Corridor &amp; Neighborhood Landmarks</strong><br/>
+      <sub>Sweep past real SE Portland storefronts, Hawthorne Fred Meyer, Coe Circle, Laurelhurst gates, and PNW greenery.</sub>
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/media/v15_truelife/anim_03_beamng_crash_and_airbags.gif" alt="Solid-Mass Engine 9, Multi-Part Crashes &amp; Destruction" width="420" /><br/>
+      <strong>Solid-Mass Engine 9, Multi-Part Crashes &amp; Destruction</strong><br/>
+      <sub>Articulating aluminum roll-up doors, rotating wheels, multi-hit car crashes, falling trees, and 12 m hydrant geysers.</sub>
+    </td>
+  </tr>
+</table>
 
-- **Zero Wall / Vehicle Clipping (`0.000 m` Penetration):** Water-tight swept colliders for Station 9 walls/piers/bay doors, Engine 9, Chief C4 + slide-out tray, AMR Medic 309, TriMet bus, and 317 real 800 m × 800 m Portland buildings (`19,612 → 8` surface audit reduction; `0 / 3,240` camera wall-clips!).
-- **Call-of-Duty / GTA-Mobile Touch Feel & Bluetooth Controller Auto-Hide:** Real iOS point-sized floating left virtual thumbstick, DPI-normalized drag-to-look with `0.11 s` velocity inertia, smoked-glass treaded driving pedals + iPhone tilt-steering option, Dynamic Island & Home Bar safe insets, and auto-hiding touch overlays when a Backbone / Xbox / PlayStation controller connects.
-- **Direct Finger Touch on the 3D Pump Panel:** Slide physical 3D T-handles (`0..100%`), spin the 3D FRC PumpBoss Governor dial (`~1.6 PSI/pt`), and tap intake/quick-charge switches right on Engine 9's stainless panel (`STEP BACK` safe-area pill top-right).
-- **Turnkey Native iOS Metal Xcode Pipeline (`~76 MB` Compact `.ipa`) & Bulletproof Safari PWA (`4.74 MB` `.pck`):**
-  - Export an Xcode project ready for iPhone/TestFlight: `python3 scripts/build_ios_xcode_project.py --check` / `--download-ios-template` / `--export --mode compact` (`MobilePerfTier` dynamic thermal resolution scaling + `< 900 MB` Jetsam guard + `Forward Mobile` Metal renderer!).
-  - Bulletproof Safari WebGL2 shell with authentic Linux `systemd` boot console, Retina DPR cap (`<= 1.5×`) eliminating post-load black screens, fixed `touchend` WebKit audio unlock, bottom-center live `DBG` toggle & 1-tap safe-mode retry, and network-first `sw.js`.
+## Gameplay Highlights
 
-## V13 Desktop Visual Showcase (480p Live Metal 4.0 Forward+ — `31–56 FPS` · `1.63 GB VRAM` · `680+` Facades · `9/9` Jolt)
+### 1. Fire & Reading Smoke
 
-| Direct 3D Physical 1500 GPM Pierce Pump Panel — Drag Levers, Spin Governor & Live 3D Needles (`53 FPS`) | Cyberpunk Rain-Night Code-3 Chase Driving — Wet Strobes, Rain & Live GPS (`56 FPS`) |
-| :---: | :---: |
-| ![Direct 3D Physical Pierce Pump Panel](docs/media/v13_gameplay/06_direct_3d_pump_panel.jpg) | ![Cyberpunk Night Rain Code-3 Chase](docs/media/v13_gameplay/02_cyberpunk_night_rain_code3.jpg) |
+*Every plume tells a story — read the smoke before you force the door.*
 
-| Zero-Visibility Primary Search — FLIR K65 TIC `VICTIM ~99°F` & Concealed Hot-Spot (`51 FPS`) | Fireman's-Carry Victim Rescue Past Spinning Honda PPV Fan -> Emerald EMS Triage |
-| :---: | :---: |
-| ![Zero-Vis Primary Search FLIR K65 TIC](docs/media/v13_gameplay/03_primary_search_flir_tic.jpg) | ![Victim Carry-Out & PPV Fan Triage](docs/media/v13_gameplay/04_victim_carryout_ppv_triage.jpg) |
+- **Live Six-Stage Smoke Behavior:** Watch fires evolve from thin, light-grey incipient smoke and pressurized brown attic eaves to turbulent black fire, sudden door-open flashover, backdraft fireballs, and clean white steam when your water hits the seat.
+- **Radiant Heat & Overhead Hazards:** Intense heat blisters neighboring siding, warps curbside Portland bins, ignites nearby shrubs, and severs overhead PGE powerlines that stay live or arc violently across rain-slicked streets.
+- **Chief 360° Smoke Size-Up (`[F4]`):** Toggle the Battalion Chief size-up view to read Volume, Velocity, Density, and Color in real time alongside live radio cues.
 
-| Incident Command Radio Orders Wheel (`[`]`) — 2nd-Alarm Box, Chief C4, Engine 2 & Waving PPB Officer | MVC Extrication — Holmatro Jaws, Articulated AMR Medics, Stryker Patient & PPB Traffic Officer (`51 FPS`) |
-| :---: | :---: |
-| ![Incident Command Radio Orders Wheel & 2nd Alarm](docs/media/v13_gameplay/05_incident_command_orders_2nd_alarm.jpg) | ![MVC Holmatro Jaws, Articulated AMR & PPB Officer](docs/media/v13_gameplay/07_mvc_holmatro_ppb_stryker.jpg) |
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/media/v15_truelife/v15d_02_readingsmoke_atticeave_brownwood.jpg" alt="Attic Eave Push — Pressurized Brown Wood Smoke" width="420" /><br/>
+      <strong>Attic Eave Push — Pressurized Brown Wood Smoke</strong><br/>
+      <sub>Dense brown-tan structural wood smoke pushing out along roof soffits and gable eaves.</sub>
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/media/v15_truelife/v15d_03_readingsmoke_hdr_flashover_vvdc.jpg" alt="Door-Open Flow Path — HDR Flashover Ignition" width="420" /><br/>
+      <strong>Door-Open Flow Path — HDR Flashover Ignition</strong><br/>
+      <sub>Fresh intake air feeds superheated upper gases, igniting rollover jets and full-room flashover.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/media/v15_truelife/v15d_23_backdraft_hdr_fireballexplosion.jpg" alt="Backdraft Detonation — Exterior Fireball" width="420" /><br/>
+      <strong>Backdraft Detonation — Exterior Fireball</strong><br/>
+      <sub>Inrushing oxygen sweeps under trapped gases and erupts into an explosive exterior fireball.</sub>
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/media/v15_truelife/v15d_04_readingsmoke_chiefwaterread_steam.jpg" alt="Chief 360° &quot;Reading Water&quot; — White Steam Conversion" width="420" /><br/>
+      <strong>Chief 360° &quot;Reading Water&quot; — White Steam Conversion</strong><br/>
+      <sub>Interior hoseline knockdown shifts doorway exhaust to soft white steam while remaining brown eaves flag attic extension.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/media/v15_truelife/v15d_08_portland_officialfleet_ppb_sert_pge_truck25.jpg" alt="Overhead PGE Transformers &amp; Live Arcing Powerlines" width="420" /><br/>
+      <strong>Overhead PGE Transformers &amp; Live Arcing Powerlines</strong><br/>
+      <sub>Storm- and fire-severed utility lines remain silently energized or erupt in violent arcs across wet streets.</sub>
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/media/v15_truelife/v15d_11_nw_natural_gasmeter_pge_electric_glassdomes.jpg" alt="Overhead PGE Transformers &amp; Live Arcing Powerlines" width="420" /><br/>
+      <strong>Overhead PGE Transformers &amp; Live Arcing Powerlines</strong><br/>
+      <sub>Storm- and fire-severed utility lines remain silently energized or erupt in violent arcs across wet streets.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/media/v15_truelife/v15d_14_nightrain_pge_downedarc_buckettruck.jpg" alt="Overhead PGE Transformers &amp; Live Arcing Powerlines" width="420" /><br/>
+      <strong>Overhead PGE Transformers &amp; Live Arcing Powerlines</strong><br/>
+      <sub>Storm- and fire-severed utility lines remain silently energized or erupt in violent arcs across wet streets.</sub>
+    </td>
+    <td width="50%" valign="top"></td>
+  </tr>
+</table>
 
-| Hero Fleet & 680+ M1 Ultra Facades — 4-Wheel Grounded AMR Medic 309, Firefighter, Chief C4 & Engine 9 | 24-Hr Shift Loop & Persistent Career Progression (`user://career_save.json`) (`45 FPS`) |
-| :---: | :---: |
-| ![V13 Hero Fleet & 680+ Portland Facades](docs/media/v13_gameplay/01_hero_fleet_560_facades.jpg) | ![24-Hr Shift & Career Menu](docs/media/v13_gameplay/08_shift_career_station9.jpg) |
+### 2. Firefighter Survival & SCBA
 
-| 4 km × 4 km SE Portland & Mt. Tabor Golden-Sunset Aerial — 680+ Real Facades (`56 FPS`) | Earlier V12 Live Motion & Landmarks Archive |
-| :---: | :---: |
-| ![4 km SE Portland Sunset Aerial](docs/media/v13_gameplay/09_se_portland_sunset_aerial.jpg) | ![SE Hawthorne 3D Parallax Windows](docs/media/v12_aaa/03_hawthorne_parallax_windows.jpg) |
+*Step into blackout smoke where every breath, sound, and radio call counts.*
 
-<details>
-<summary><strong>More Captures — BOEC 911 CAD Dispatch, Laurelhurst Park Arch Bridge, Engine 9 Cab & V12 Highlights</strong></summary>
+- **First-Person SCBA Facepiece (`[Hold O]`):** Go On-Air with realistic breathing, steam fog, beaded water droplets you wipe clear with a gloved hand (`[V]`), and internal lower-visor air-pressure and PASS status LEDs.
+- **Zero-Visibility Search & Roof Safety:** Orient yourself along walls and hoselines in pitch-black rooms, cut through smoke with the FLIR K65 thermal camera (`[T]`) and ALTAIR 4XR 4-gas detector (`[Z]`), and sound spongy pitched roofs before stepping onto weakened decking.
+- **Live Mic MAYDAY (`[M]`) & RIT Rescue:** Call an actual voice MAYDAY over your microphone with an on-screen LUNAR guide, trigger your 95 dB PASS strobe (`[Shift+M]`), and watch a Rapid Intervention Team deploy to pull you out.
 
-| Portland BOEC 911 CAD Dispatch (49 Calls) & OSM GPS | Laurelhurst Park Curved Arch Footbridge & Pond Reflections |
-| :---: | :---: |
-| ![BOEC 911 CAD Dispatch](docs/media/v11_ops/07_boec_cad_dispatch_gps.jpg) | ![Laurelhurst Arch Footbridge](docs/media/v11_ops/08_laurelhurst_arch_footbridge.jpg) |
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/media/v15_truelife/v15d_05_1p_scba_visor_droplets_wallhug.jpg" alt="First-Person SCBA Visor, Steam Droplets &amp; Wall-Hug Search" width="420" /><br/>
+      <strong>First-Person SCBA Visor, Steam Droplets &amp; Wall-Hug Search</strong><br/>
+      <sub>External facepiece fog and droplets you wipe clear with [V], internal MSA G1 air LEDs, and blackout wall orientation.</sub>
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/media/v15_truelife/v15d_06_mayday_lunar_pass_strobe_rit.jpg" alt="Live Mic MAYDAY, LUNAR Card &amp; PASS Rescue Strobe" width="420" /><br/>
+      <strong>Live Mic MAYDAY, LUNAR Card &amp; PASS Rescue Strobe</strong><br/>
+      <sub>Call a real voice MAYDAY with [M], follow the LUNAR prompt card, activate your 95 dB PASS strobe, and summon RIT.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/media/v15_truelife/v15d_01_hero_engine9_blowhardppv_studiohud.jpg" alt="BlowHard BH-20 PPV Fan &amp; Smoke Clearing" width="420" /><br/>
+      <strong>BlowHard BH-20 PPV Fan &amp; Smoke Clearing</strong><br/>
+      <sub>Stage the battery-powered positive-pressure fan at the front doorway to clear interior smoke.</sub>
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/media/v15_truelife/v15d_07_beamng_realportlandcars_airbags_lifepak35.jpg" alt="Stryker LIFEPAK 35 Cardiac Monitor &amp; EMS Care" width="420" /><br/>
+      <strong>Stryker LIFEPAK 35 Cardiac Monitor &amp; EMS Care</strong><br/>
+      <sub>Hands-on emergency medical gear and patient transport alongside AMR crews.</sub>
+    </td>
+  </tr>
+</table>
 
-| Engine 9 Cab — Live Mirrors, Rotating Needles & Live MDC | F9 Cinematic Photo Mode — PNW Ground Micro-Detail |
-| :---: | :---: |
-| ![Engine 9 Cab & Live MDC](docs/media/showcase/04_engine9_cab_live_mdc.jpg) | ![F9 Photo Mode PNW Micro-Detail](docs/media/v12_aaa/08_photo_mode_pnw_ground_detail.jpg) |
+### 3. Real SE Portland & Official Fleet
 
-</details>
+*Four square kilometers of Southeast Portland — real blocks, real landmarks, living traffic.*
 
-## What's New in V13 ("Butter-Smooth 60 FPS AAA Firefighting Gameplay & Rescue Mechanics")
-- **Direct Physical 3D Pierce Enforcer 1500 GPM Pump Panel (Zero 2D Menu!):**
-  - Walk up to Engine 9's brushed stainless-steel driver-side pump panel (or press `[E]`/`[P]` to glide straight into the close-up 3D Pump Operator Station) and **directly manipulate every physical 3D knob, lever, valve, and switch** right on the truck:
-  - Drag/toggle **4 sliding color-coded 3D T-handle discharge pull-levers** (`Preconnect 1 Red 1.75"`, `Preconnect 2 Blue 1.75"`, `Discharge 3 Gold 2.5"`, `Discharge 4 White 2.5"`), pull physical **Tank-to-Pump** & **Hydrant Steamer** intake knobs, flip the physical **`QUICK 125` chrome toggle switch** and backlit **`IDLE` / `MAX`** push-buttons, and spin/scroll the **knurled 3D FRC PumpBoss Governor rotary dial** (`0–250 PSI`) while watching **6 spring-damped 3D red needles** and the **live 3D OLED PSI/GPM display** respond in real time (full mouse, crosshair walk-up, keyboard, and gamepad control!).
-- **Zero-Visibility Primary Search & Fireman's-Carry Victim Rescue:**
-  - Active structure fires spawn 1–2 unconscious trapped civilians on verified interior floor plans with muffled cough audio and **FLIR K65 thermal signatures (`VICTIM ~99°F`)** visible right through dense smoke and drywall.
-  - Low-crawl beneath the thermal smoke layer (`C`), press `[E]` to hoist victims cleanly onto your right shoulder (anatomical fireman's carry with weighted stride gait), and carry them out the front doorway to the **pulsing emerald EMS Triage Zone** for handoff to articulated **AMR paramedics & Stryker stretcher**!
-- **Spinning Honda/SuperVac PPV Blower Fan & Post-Knockdown Overhaul:**
-  - Deploy the sculpted 9,412-tri yellow/red **PPV Blower Fan** (`v13_ppv_fan.glb`) outside any smoking doorway to visibly purge interior smoke and cool rooms over 15 seconds, then complete post-knockdown **Overhaul** using FLIR K65 TIC + NY Roof Hook / Pike Pole + hoseline to extinguish hidden wall/attic hot spots before they rekindle!
-- **Interactive Incident Command Radio Orders Wheel (`\`` / `,` / Gamepad D-Pad Left) & Multi-Company 2nd Alarms:**
-  - Sleek translucent frosted-glass 6-sector command wheel to dispatch live tactical orders (**Brooks: Hit Hydrant**, **Reyes: Advance 1.75" Line**, **Lindholm: 360° / Search**, **Request 2nd Alarm Box**, **AMR: Stage Triage**, **All Companies Standby**) with obstacle-avoiding crew AI, Motorola APX radio acknowledgments, real street-arriving mutual-aid **Engine 2 + Chief C4 + AMR + PPB Cruisers**, and **sculpted hi-vis PPB Traffic-Control Officers** waving glowing traffic wands around emergency scenes!
-- **Butter-Smooth Third-Person Locomotion, Heavy Apparatus Driving & 24-Hr Shift Career:**
-  - **0.34 m smooth curb/stair step-up interpolation**, 0.12 s coyote jump, 0.10 s jump buffer, 0.43 s sprint-to-crouch slide, 4-wheel road-mesh slope grounding across the flat Station 9 corridor & 4 km DEM, speed-sensitive Pierce steering (`33° -> 2.3°`), critically damped chassis suspension, auto-centering GTA 3P Chase Camera (`64°–74°` speed FOV), smart Code-3 traffic pull-over & intersection yielding, and **persistent 24-hour PF&R Shift Career (`user://career_save.json`)** with 7 ranks, 4 medals, 60 s NFPA 1710 scramble timer, Stumptown coffee sprint buff, daily rig check, and animated **Tactical Objective Checklist**.
-- **Metal 4.0 Forward+ Frame-Pacing & VRAM Optimization (`560+` Real Portland Facades):**
-  - Cut peak VRAM by **`385 MB`** (`2,047 -> 1,662 MB`) while scaling to **560+ AI-rectified real Portland facades** across 18 BC7/ASTC GPU atlases, amortized collision streaming (`0` boundary hitches), mid-LOD tree shadow proxies (`-970K` shadow tris), per-archetype interior frustum culling, and **`41–56 FPS`** across live driving, FLIR search, direct 3D pump ops, MVC extrication, and golden-sunset aerial flight on Apple M2!
-  - **Drop-In 3D Gaussian Splatting (`.ply`/`.splat`):** Built-in Metal 4.0 GPU splat slot loader ready for real iPhone walkthrough video scans of Station 9 ([Capture Guide](docs/STATION9_GAUSSIAN_SPLAT_CAPTURE_GUIDE.md)).
+- **Over 1,000 Real Local Facades & Landmarks:** Respond out of Station 9 (`1706 SE Cesar E Chavez Blvd`) past Hawthorne Fred Meyer and its roof parking deck, Coe Circle's gilded Joan of Arc statue, Laurelhurst's 1910 sandstone gates, 42 named Chavez storefronts, neighborhood parking lots, and lush Pacific Northwest foliage.
+- **Portland's Full Emergency & Civic Fleet:** Share the road with PF&R Truck 25's 100-ft aerial ladder, walk-in TriMet Gillig buses, PPB Interceptors, SERT BearCat, MCSO Sheriff, Federal SUVs, PGE bucket trucks, PBOT crews, garbage trucks, AMR medics, and multi-part Portland commuter traffic.
+- **49 Authentic BOEC 911 Calls (`[N]`):** Dispatch to house fires, attic extensions, multi-car wrecks, ruptured gas lines, downed wires, and medical calls with street-by-street navigation and a clean top-right tactical radar (`[F3]`).
 
-## Quick Launch (macOS Apple Silicon)
-Double-click `Launch_Station9_Simulator.command` or run:
-```bash
-/Applications/Godot.app/Contents/MacOS/Godot --path ./godot_sim
-```
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/media/v15_truelife/v15d_12_hawthorne_fredmeyer_hero_parkinglot.jpg" alt="Hawthorne Fred Meyer — Surface Lot &amp; West Roof Deck" width="420" /><br/>
+      <strong>Hawthorne Fred Meyer — Surface Lot &amp; West Roof Deck</strong><br/>
+      <sub>3805 SE Hawthorne flagship with its full north parking lot, covered west roof deck, and neighborhood traffic.</sub>
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/media/v15_truelife/v15d_13_coecircle_joanofarc_monument.jpg" alt="Coe Circle — Joan of Arc Equestrian Monument" width="420" /><br/>
+      <strong>Coe Circle — Joan of Arc Equestrian Monument</strong><br/>
+      <sub>Portland&#x27;s gilded bronze Joan of Arc statue centering the historic NE Chavez &amp; Glisan roundabout.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/media/v15_truelife/v15d_15_laurelhurst_1910_sandstonegates.jpg" alt="Laurelhurst 1910 Sandstone Gates &amp; Neighborhood Parking" width="420" /><br/>
+      <strong>Laurelhurst 1910 Sandstone Gates &amp; Neighborhood Parking</strong><br/>
+      <sub>Historic sandstone entry arches at NE Chavez &amp; Stark beside hundreds of real Portland parking lots.</sub>
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/media/v15_truelife/v15d_21_farcry_pnw_foliage_microlandscaping.jpg" alt="Lush Pacific Northwest Greenery &amp; Micro-Landscaped Yards" width="420" /><br/>
+      <strong>Lush Pacific Northwest Greenery &amp; Micro-Landscaped Yards</strong><br/>
+      <sub>Over 23,000 sword ferns, salal, hydrangeas, and rhododendrons lining 478 residential SE Portland yards.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/media/v15_truelife/v15d_22_chavez_realstorefronts_utilitygrid_cars.jpg" alt="SE Cesar Chavez Blvd Storefronts &amp; Depth-Lit Windows" width="420" /><br/>
+      <strong>SE Cesar Chavez Blvd Storefronts &amp; Depth-Lit Windows</strong><br/>
+      <sub>Real named neighborhood businesses with furnished parallax interiors, utility lines, and curbside bins.</sub>
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/media/v15_truelife/v15d_18_trimet_walkin_bus_exterior_boarding.jpg" alt="Walk-In TriMet Gillig Low-Floor Bus" width="420" /><br/>
+      <strong>Walk-In TriMet Gillig Low-Floor Bus</strong><br/>
+      <sub>Portland TriMet bus with glowing LED route sign and open front and rear boarding doors.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/media/v15_truelife/v15d_09_walkin_trimet_gillig_bus_interior.jpg" alt="Walk-In TriMet Bus Cabin — Full Walkable Aisle" width="420" /><br/>
+      <strong>Walk-In TriMet Bus Cabin — Full Walkable Aisle</strong><br/>
+      <sub>Step aboard to check riders along the walkable aisle, priority seating, yellow grab rails, and driver seat.</sub>
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/media/v15_truelife/v15_00_bootsplash.jpg" alt="Station 9 Pre-Flight Launch &amp; Clean Studio HUD" width="420" /><br/>
+      <strong>Station 9 Pre-Flight Launch &amp; Clean Studio HUD</strong><br/>
+      <sub>Fast startup directly into Station 9 with a crisp top-right radar minimap and uncluttered screen.</sub>
+    </td>
+  </tr>
+</table>
 
-## Unified Controls (Gamepad · Keyboard & Mouse)
-| Action | Bluetooth Gamepad (Xbox / PS) | Keyboard & Mouse |
-|---|---|---|
-| Move / Crouch / Slide / Look / Drive | Left Stick / `R3` / Right Stick / `RT`·`LT` | `WASD` + `Shift` Sprint + `C` Crouch/Slide + Mouse |
-| **8-Slice Gear Wheel / Command Orders Wheel** | Hold `LB` / `L1` (Gear) · `D-Pad Left` (Orders) | Hold `Tab` (Gear) · `` ` `` or `,` (Command Orders) |
-| **Direct 3D Pump Panel** (Drag Levers / Spin Dial) | `X` near panel -> `D-Pad` focus · `A` toggle · `RT/LT` dial · `B` exit | `E` / `P` near panel (or crosshair click empty-handed) · Drag T-handles · Scroll Governor · `Q` Quick 125 |
-| Context Interact (Tools, Doors, Victims, PPV Fan, Hydrants, EMS) | `X` / `Square` | `E` (Bay / Roll-up doors: `G` · Holmatro Jaws: Bay `R3` or `Shift+H`) |
-| Use Tool / Spread Door / Spray Hoseline / Aim | `RT` / `R2` (Aim: `LT` / `L2`) | `Left Click` (Aim: `Right Click`, Drop: `Q`) |
-| Enter / Exit Engine 9 | `Y` / `Triangle` | `F` |
-| Jump / Superman Flight | `A` / `Cross` (2× Fly) | `Space` (2× Fly, Scroll speed `8–300 m/s`) |
-| 1st / 3rd Person · Gear · CAD · TIC · Photo Mode | `D-Pad` (`Siren`/`Strobes`/`Wipers`) | `V` View · `T` Turnouts · Hold `O` On Air · `I` Shift/Career · `N` BOEC CAD · `Y` TIC · `F9` Photo Mode (`P` Snap) · `U` Dev HUD |
+### 4. Realistic Destruction & Apparatus
 
-## Reproducible Pipeline
-1. **GIS, LiDAR DEM & PBOT Streetscape:** `scripts/fetch_gis_data.py`, `scripts/build_v6_pbot_roads_and_streetscape.py`
-2. **Blender 5.3 Master World & V10–V13 Sculpted PBR Assets:** `scripts/build_fma9_scene.py`, `scripts/build_v10_cab_details.py`, `scripts/build_v13_ppv_fan_and_tools.py`, `scripts/v10_facade_atlas_packer.py`
-3. **VRAM Texture Compression & Headless Import:** `python3 scripts/optimize_v10_texture_imports.py && Godot --headless --path godot_sim --import --quit`
-4. **V14 Mobile Asset Pack, iPhone Safari WebGL2 PWA & Native iOS Xcode Pipeline:** `scripts/build_mobile_asset_pack.py`, `python3 scripts/build_mobile_web_export.py --export-lite`, `python3 scripts/build_ios_xcode_project.py --check`
-5. **Compact 480p Showcase Media Packer:** `python3 scripts/pack_github_media.py img|gif|mp4 ...`
+*Real rigs, real tools, and structures that break apart the way real buildings do.*
+
+- **Solid-Mass Engine 9 & Hands-On Equipment:** Roll up articulating aluminum compartment doors, pull attack lines from the live hose bed, work the interactive 3D 1,500 GPM pump panel (`[P]`), throw 24-ft ladders onto any facade, stage the BlowHard BH-20 PPV fan, spread jammed car doors with Holmatro Jaws of Life, and run Stryker LIFEPAK 35 EMS care.
+- **True Interior Framing & Crash Destruction:** Open walls down to 16"-on-center timber studs, pink insulation, copper pipes, and wiring; vent pitched roofs with a Stihl chainsaw; and respond to multi-hit car crashes with peeling panels, deployed airbags, and engine fires.
+- **Dynamic Street Consequences & Safety Review:** Struck hydrants erupt into 12-meter water geysers, compromised trees crash across lanes, sheared NW Natural gas meters vent explosive plumes, and preventable accidents trigger an official PF&R Safety Officer debrief.
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/media/v15_truelife/v15d_17_engine9_articulatingslats_alcoawheels.jpg" alt="Solid-Mass Engine 9 — Articulating Roll-Up Doors" width="420" /><br/>
+      <strong>Solid-Mass Engine 9 — Articulating Roll-Up Doors</strong><br/>
+      <sub>Sixteen-slat aluminum compartment doors sliding cleanly into overhead tracks with rotating forged Alcoa wheels.</sub>
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/media/v15_truelife/v15d_16_wallskeleton_studs_batt_pipes_romex.jpg" alt="16&quot;-OC Structural Wall Skeletons" width="420" /><br/>
+      <strong>16&quot;-OC Structural Wall Skeletons</strong><br/>
+      <sub>Breaching walls reveals Douglas fir studs, pink fiberglass insulation, copper water pipes, and yellow wiring.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/media/v15_truelife/v15d_10_wholefallingtree_and_12m_hydrantgeyser.jpg" alt="Falling Roadside Trees &amp; 12 m Sheared Hydrant Geyser" width="420" /><br/>
+      <strong>Falling Roadside Trees &amp; 12 m Sheared Hydrant Geyser</strong><br/>
+      <sub>Sheared hydrants erupt 12 meters skyward while struck roadside trees topple dynamically across lanes.</sub>
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/media/v15_truelife/v15d_19_skeleton3d_citizens_and_joltragdoll.jpg" alt="Articulated Portland Citizens &amp; Realistic Ragdolls" width="420" /><br/>
+      <strong>Articulated Portland Citizens &amp; Realistic Ragdolls</strong><br/>
+      <sub>Animated neighborhood pedestrians with realistic full-body physics for emergency rescue and MVC scenes.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/media/v15_truelife/v15d_20_pfr_safetyaccountability_investigationdebrief.jpg" alt="PF&amp;R Safety Officer Accountability Debrief" width="420" /><br/>
+      <strong>PF&amp;R Safety Officer Accountability Debrief</strong><br/>
+      <sub>Apparatus crashes, building strikes, or civilian hazards trigger a formal Safety Officer review and shift debrief.</sub>
+    </td>
+    <td width="50%" valign="top"></td>
+  </tr>
+</table>
+
+## Visual Changelog
+
+Browse every new firefighter prop, emergency vehicle, Portland building facade, fire upgrade, and physics addition visually — organized as scannable screenshots instead of walls of text:
+
+👉 **[Open the Visual Changelog (`CHANGELOG.md`)](CHANGELOG.md)** · **[Interactive Web Gallery ↗](https://plebeiusgaragicus.github.io/JoinPortlandFire/changelog.html)**
+
+## Controls
+
+> **Press `[?]` anytime in-game** to open the interactive **Keyboard & Controller Controls Overlay**.
+
+| Action | Keyboard & Mouse | Bluetooth Controller (Xbox / PlayStation) |
+| :--- | :--- | :--- |
+| **In-Game Controls Overlay** | **`?`** (Toggle full key & controller reference) | Pause / On-screen help |
+| Move · Sprint · Smoke-Layer Crouch · Jump | `WASD` · `Shift` · `C` Crouch · `Space` (`2×` Aerial) | `LS` · `L3` · `B`/`○` · `A`/`✕` |
+| **SCBA Mask (Go On-Air)** | **Hold `O`** (1P facepiece + air supply) | `RB` / `R1` |
+| **Wipe SCBA Visor / 1P–3P Camera** | **`V`** (Wipe visor On-Air; else 1P/3P · `Shift+V` Shoulder) | `R3` |
+| **Live Mic MAYDAY & PASS Panic Strobe** | **`M`** Mayday Mic (LUNAR) · **`Shift+M`** PASS Panic | Radial Wheel (`Hold LB`/`L1`) |
+| **Chief 360° Smoke Read & Minimap Radar** | **`F4`** Reading Smoke · **`F3`** Tactical Minimap | `Back` / `Create` (Minimap) |
+| Thermal Camera · 4-Gas Detector · Turnouts | `T` FLIR K65 · `Z` ALTAIR 4XR · `B` Turnouts (`Shift+B` Rank) | `D-Up` Thermal · `Start`/`Opt` Gear |
+| Interact · Use Tool / Spray · Drop Tool | `E` Interact · `LMB` Use / Spray · `Q` Drop · `Shift+H` Jaws | `X`/`□` · `RT`/`R2` · Hold `B`/`○` |
+| Drive Engine 9 · 3D Pump Panel · Bay Door | `F` Drive · `P` 3D Pump Panel · `G` Bay Door | `Y`/`△` · `D-Right` Pump · `X`/`□` Bay |
+| Code-3 Strobes · Siren · Air Horn · Headlights | `L` Strobes · `H` Siren · `Space` Horn · `K` Headlights | `D-Up` Strobes · `RB`/`R1` Siren · `L3` Horn |
+| 911 Dispatch · Command Orders · Gear Menu | `N` BOEC 911 CAD · `` ` `` Command Wheel · `I` Shift Menu | `D-Down` 911 · `D-Left` Orders |
+| Photo Mode · Clean HUD · Reset | `F9` Photo Mode · `F1` Hide HUD · `R` Reset | Keyboard shortcuts |
+
+---
+
+- **Scanning real Station 9 bays or rooms:** [iPhone Gaussian Splatting Guide](docs/IPHONE_GAUSSIAN_SPLAT_HOWTO.md)
+- **Contributors & AI coding agents:** [Developer & Agent Architecture Reference](docs/AGENT_ARCHITECTURE.md)
