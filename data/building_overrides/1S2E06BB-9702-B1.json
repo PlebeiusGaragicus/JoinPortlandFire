@@ -1,0 +1,16 @@
+{
+  "source": "M1_Ultra_Qwen25VL_Overnight",
+  "siding_slot": 3,
+  "roof_slot": 0,
+  "notes": "The main building has a brick facade with a white door and a small porch area.",
+  "v15_street_details": {
+    "sign_text": "Allstate",
+    "business_category": "office",
+    "awning_color": "",
+    "yard_groundcover": "paved_lot",
+    "shrub_density": 0.3,
+    "has_porch": true,
+    "has_parking_lot": true,
+    "storefront_glass": false
+  }
+}

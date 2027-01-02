@@ -1,0 +1,16 @@
+{
+  "source": "M1_Ultra_Qwen25VL_Overnight",
+  "siding_slot": 3,
+  "roof_slot": 0,
+  "notes": "The building has a brick facade with white window frames.",
+  "v15_street_details": {
+    "sign_text": "Multnomah County Southeast Multicultural Center",
+    "business_category": "office",
+    "awning_color": "",
+    "yard_groundcover": "paved_lot",
+    "shrub_density": 0.3,
+    "has_porch": false,
+    "has_parking_lot": false,
+    "storefront_glass": false
+  }
+}

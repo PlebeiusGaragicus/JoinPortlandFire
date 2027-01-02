@@ -290,6 +290,8 @@ var _arch_meters: Array[Vector2] = []
 var _arch_chimney_xforms: Array[Transform3D] = []
 var _arch_gutter_xforms: Array[Transform3D] = []
 var _arch_porch_xforms: Array[Transform3D] = []
+var _ai_facade_cells: Dictionary = {}          # 32 m cell -> Array of [gx, gz, lu, lv, yaw, fdir]
+var _ai_facade_count: int = 0
 
 var _glow_ramp: float = -1.0
 var _window_night: float = -1.0
@@ -309,6 +311,7 @@ func setup(wd: WorldData, wx: WeatherLightingController, instances_dict: Diction
 	_wx = wx
 	_rng.seed = 9092025
 	_arch_rng.seed = 12092026
+	_index_ai_facades(instances_dict)
 	_build_parked_cars(instances_dict)
 	_build_windows_and_porches(instances_dict)
 	_build_glow_multimeshes()
@@ -848,6 +851,74 @@ var _arch_footprints_cache: Dictionary = {}
 var _arch_inner_targets: Array = []
 
 
+func _index_ai_facades(instances_dict: Dictionary) -> void:
+	_ai_facade_cells.clear()
+	_ai_facade_count = 0
+	for rec in instances_dict.get("ai_facade_footprints", []):
+		if not (rec is Array) or (rec as Array).size() < 6:
+			continue
+		var a := rec as Array
+		_cell_put(_ai_facade_cells, Vector2(float(a[0]), float(a[1])), 32.0, a)
+		_ai_facade_count += 1
+
+
+func _ai_face_matches_godot(n: Vector3, mode: String, thresh: float = 0.45) -> bool:
+	if mode == "":
+		return false
+	if mode == "ALL":
+		return true
+	var h := Vector2(n.x, n.z)
+	if h.length_squared() < 0.01:
+		return false
+	h = h.normalized()
+	# Blender (+X=E, +Y=N) -> Godot (+X=E, -Z=N), so ny_blender = -n.z
+	var nx_b := h.x
+	var ny_b := -h.y
+	if mode == "E":  return nx_b > thresh
+	if mode == "W":  return nx_b < -thresh
+	if mode == "S":  return ny_b < -thresh
+	if mode == "N":  return ny_b > thresh
+	var diag_t := maxf(0.35, thresh - 0.10)
+	if mode == "SE": return (ny_b < -diag_t) or (nx_b > diag_t)
+	if mode == "SW": return (ny_b < -diag_t) or (nx_b < -diag_t)
+	if mode == "NE": return (ny_b > diag_t) or (nx_b > diag_t)
+	if mode == "NW": return (ny_b > diag_t) or (nx_b < -diag_t)
+	return false
+
+
+func _is_ai_covered_wall(p: Vector3, n: Vector3) -> bool:
+	if _ai_facade_count > 0:
+		var cell := Vector2i(floori(p.x / 32.0), floori(p.z / 32.0))
+		for cx in range(cell.x - 1, cell.x + 2):
+			for cz in range(cell.y - 1, cell.y + 2):
+				for a: Array in _ai_facade_cells.get(Vector2i(cx, cz), []):
+					var l := _footprint_local(a, p)
+					if absf(l.x) <= float(a[2]) * 0.5 + 0.65 and absf(l.z) <= float(a[3]) * 0.5 + 0.65:
+						if _ai_face_matches_godot(n, String(a[5]), 0.45):
+							return true
+		return false
+	# Fallback before sim_v4_instances.json rebuild: protect Chavez Blvd AI photographic corridor
+	if absf(p.x - _wd.chavez_x) < 28.0 and p.z > -135.0 and p.z < 105.0:
+		var facing_chavez := (p.x < _wd.chavez_x and n.x > 0.45) or (p.x > _wd.chavez_x and n.x < -0.45)
+		if facing_chavez:
+			return true
+	return false
+
+
+func _is_ai_facade_house(cx: float, cz: float) -> bool:
+	if _ai_facade_count <= 0:
+		return false
+	var p := Vector3(cx, 0.0, cz)
+	var cell := Vector2i(floori(cx / 32.0), floori(cz / 32.0))
+	for ix in range(cell.x - 1, cell.x + 2):
+		for iz in range(cell.y - 1, cell.y + 2):
+			for a: Array in _ai_facade_cells.get(Vector2i(ix, iz), []):
+				var l := _footprint_local(a, p)
+				if absf(l.x) <= float(a[2]) * 0.5 + 0.4 and absf(l.z) <= float(a[3]) * 0.5 + 0.4:
+					return true
+	return false
+
+
 func _build_windows_and_porches(instances_dict: Dictionary) -> void:
 	stats["homes"] = 0
 	stats["lit_windows"] = 0
@@ -899,11 +970,13 @@ func _light_core_homes(walkins: Array, panes: Dictionary) -> void:
 			if float(g[4]) < ground_y0:
 				ground_y0 = g[4]
 				ground_y1 = g[5]
-		var casing_y := ground_y1 + 0.11   # Front-door top casing height used by the building generator
-		var cm := int(round(casing_y * 100.0))
-		for k in range(cm - 1, cm + 2):
-			wanted_y[k] = true
-		homes.append({"w": w, "panes": mine, "g0": ground_y0, "g1": ground_y1, "casing": casing_y})
+		var casing_y := ground_y1 + 0.075   # Refined V16 door top casing height (+ legacy 0.11 fallback)
+		var legacy_casing_y := ground_y1 + 0.11
+		for cy_val: float in [casing_y, legacy_casing_y]:
+			var cm := int(round(cy_val * 100.0))
+			for k in range(cm - 1, cm + 2):
+				wanted_y[k] = true
+		homes.append({"w": w, "panes": mine, "g0": ground_y0, "g1": ground_y1, "casing": casing_y, "casing_legacy": legacy_casing_y})
 
 	var extra_arch_homes: Array = []
 	for ab: Array in _arch_inner_targets:
@@ -916,11 +989,13 @@ func _light_core_homes(walkins: Array, panes: Dictionary) -> void:
 			if float(g[4]) < ag0:
 				ag0 = g[4]
 				ag1 = g[5]
-		var acasing := ag1 + 0.11
-		var acm := int(round(acasing * 100.0))
-		for k in range(acm - 1, acm + 2):
-			wanted_y[k] = true
-		extra_arch_homes.append({"w": ab, "casing": acasing})
+		var acasing := ag1 + 0.075
+		var acasing_legacy := ag1 + 0.11
+		for cy_val: float in [acasing, acasing_legacy]:
+			var acm := int(round(cy_val * 100.0))
+			for k in range(acm - 1, acm + 2):
+				wanted_y[k] = true
+		extra_arch_homes.append({"w": ab, "casing": acasing, "casing_legacy": acasing_legacy})
 
 	var casing_pts := _collect_casing_points(trim_meshes, wanted_y)
 	root.free()
@@ -970,10 +1045,16 @@ func _extract_panes(arrays: Array, xf: Transform3D, panes: Dictionary) -> void:
 		if absf(c.x) > PANE_REACH or absf(c.z) > PANE_REACH:
 			continue
 		var n := (xf.basis * norms[idx[i]]).normalized()
+		if absf(n.y) > 0.25:
+			continue
+		var pw := Vector2(hi.x - lo.x, hi.z - lo.z).length()
+		var ph := hi.y - lo.y
+		if pw < 0.25 or ph < 0.25 or pw > 4.0 or ph > 3.5:
+			continue
 		var key := Vector2i(int(floor(c.x / 32.0)), int(floor(c.z / 32.0)))
 		if not panes.has(key):
 			panes[key] = []
-		panes[key].append([c, n, Vector2(hi.x - lo.x, hi.z - lo.z).length(), hi.y - lo.y, lo.y, hi.y])
+		panes[key].append([c, n, pw, ph, lo.y, hi.y])
 
 
 func _footprint_local(w: Array, p: Vector3) -> Vector3:
@@ -1023,18 +1104,26 @@ func _collect_casing_points(trim_meshes: Array, wanted_y: Dictionary) -> Diction
 func _find_front_door(home: Dictionary, casing_pts: Dictionary) -> Array:
 	var w: Array = home["w"]
 	var casing_y: float = home["casing"]
+	var legacy_y: float = home.get("casing_legacy", casing_y)
 	var hx := float(w[2]) * 0.5
 	var hz := float(w[3]) * 0.5
 	var reach := Vector2(hx, hz).length() + 1.0
 	var pts: Array[Vector3] = []
-	for cx in range(int(floor((float(w[0]) - reach) / 32.0)), int(floor((float(w[0]) + reach) / 32.0)) + 1):
-		for cz in range(int(floor((float(w[1]) - reach) / 32.0)), int(floor((float(w[1]) + reach) / 32.0)) + 1):
-			for p: Vector3 in casing_pts.get(Vector2i(cx, cz), []):
-				if absf(p.y - casing_y) > 0.006:
-					continue
-				var l := _footprint_local(w, p)
-				if absf(l.x) <= hx + 0.35 and absf(l.z) <= hz + 0.35:
-					pts.append(p)
+	var matched_protrusion := 0.028
+	for candidate: Array in [[casing_y, 0.028], [legacy_y, 0.07]]:
+		var target_y: float = candidate[0]
+		pts.clear()
+		for cx in range(int(floor((float(w[0]) - reach) / 32.0)), int(floor((float(w[0]) + reach) / 32.0)) + 1):
+			for cz in range(int(floor((float(w[1]) - reach) / 32.0)), int(floor((float(w[1]) + reach) / 32.0)) + 1):
+				for p: Vector3 in casing_pts.get(Vector2i(cx, cz), []):
+					if absf(p.y - target_y) > 0.006:
+						continue
+					var l := _footprint_local(w, p)
+					if absf(l.x) <= hx + 0.35 and absf(l.z) <= hz + 0.35:
+						pts.append(p)
+		if pts.size() >= 4:
+			matched_protrusion = float(candidate[1])
+			break
 	if pts.size() < 4:
 		return []
 	# One casing only (guards against an overlapping neighbour at the same height)
@@ -1058,7 +1147,7 @@ func _find_front_door(home: Dictionary, casing_pts: Dictionary) -> Array:
 		t_min = minf(t_min, rel.dot(tangent))
 		t_max = maxf(t_max, rel.dot(tangent))
 		d_max = maxf(d_max, rel.dot(n))
-	var face := mid + tangent * ((t_min + t_max) * 0.5) + n * (d_max - 0.07)
+	var face := mid + tangent * ((t_min + t_max) * 0.5) + n * (d_max - matched_protrusion)
 	return [face, n, clampf((t_max - t_min) * 0.5, 0.4, 1.0)]
 
 
@@ -1075,6 +1164,8 @@ func _light_home(home: Dictionary, casing_pts: Dictionary) -> void:
 	for g in mine:
 		if lit >= cap:
 			break
+		if _is_ai_covered_wall(g[0], g[1]):
+			continue
 		var ground: bool = float(g[4]) < g0 + 1.0
 		var chance := (0.85 if ground else 0.35) if storefront else (0.62 if ground else 0.38)
 		if lit >= 2 and _rng.randf() > chance:
@@ -1089,6 +1180,8 @@ func _light_home(home: Dictionary, casing_pts: Dictionary) -> void:
 	var face: Vector3 = door[0]
 	_arch_door_positions.append(face)
 	var n: Vector3 = door[1]
+	if _is_ai_covered_wall(face, n):
+		return
 	var half_door: float = door[2]
 	var tangent := Vector3.UP.cross(n)
 	var lamp := face + tangent * (half_door + 0.22) + n * 0.09
@@ -1166,6 +1259,8 @@ func _light_modelled_home(b: Array, mine: Array, footprints: Dictionary) -> void
 	for g: Array in mine:
 		if lit >= 10:
 			break
+		if _is_ai_covered_wall(g[0], g[1]):
+			continue
 		if lit >= 2 and _rng.randf() > (0.62 if float(g[4]) < g0 + 1.0 else 0.38):
 			continue
 		if _is_walled_in(g[0], g[1], b, footprints):
@@ -1234,10 +1329,18 @@ func _light_shell_home(b: Array, walls: Array, footprints: Dictionary) -> void:
 		var height := float(wall[3]) - ground
 		if run < 3.0 or height < 2.4:
 			continue
+		var wall_mid := left.lerp(right, 0.5)
+		wall_mid.y = ground + height * 0.5
+		if _is_ai_covered_wall(wall_mid, n):
+			continue
 		var floors := clampi(roundi(height / 3.1), 1, 5)
 		var storey := height / float(floors)
 		var columns := clampi(int(run / 4.2), 1, 10)
-		var width := minf(0.594 / float(columns) * run, 1.36)
+		# Keep >= 0.35 m inset from wall corners so lit quads never overhang or clip building edges
+		var max_safe_w := maxf(0.0, (run / float(columns)) - 0.70)
+		var width := minf(minf(0.594 / float(columns) * run, 1.36), max_safe_w)
+		if width < 0.45:
+			continue
 		for fl in range(floors):
 			if fl == 0 and _has_nightlife_shopfront(left):
 				continue
@@ -1257,7 +1360,7 @@ func _light_shell_home(b: Array, walls: Array, footprints: Dictionary) -> void:
 		var n: Vector3 = w[1]
 		if _is_walled_in(c, n, b, footprints) or _is_buried(c - Vector3.UP * (float(w[3]) * 0.5), n):
 			continue
-		_add_quad(c + n * 0.04, n, w[2], w[3])
+		_add_quad(c + n * 0.022, n, w[2], w[3])
 		lit += 1
 	if lit == 0:
 		return
@@ -1296,9 +1399,11 @@ func _add_shell_sconce(b: Array, walls: Array, ground: float, footprints: Dictio
 	var n_best: Vector3 = best[2]
 	var lamp := (best[0] as Vector3).lerp(best[1], along)
 	lamp.y = ground + 2.05
+	if _is_ai_covered_wall(lamp, n_best):
+		return
 	if _is_walled_in(lamp, n_best, b, footprints) or _is_buried(lamp - Vector3.UP * 0.5, n_best):
 		return
-	_add_sconce(lamp + n_best * 0.12, n_best)
+	_add_sconce(lamp + n_best * 0.08, n_best)
 	var porch := lamp + n_best * 0.9
 	_cell_put(_porch_points, Vector2(porch.x, porch.z), PORCH_CELL, porch)
 	stats["sconces"] = int(stats["sconces"]) + 1
@@ -1337,20 +1442,26 @@ func _shuffle(arr: Array) -> void:
 
 
 func _add_quad(center: Vector3, normal: Vector3, width: float, height: float) -> void:
-	var n := Vector3(normal.x, 0.0, normal.z).normalized()
+	var nh := Vector3(normal.x, 0.0, normal.z)
+	if nh.length_squared() < 0.01 or width <= 0.05 or height <= 0.05:
+		return
+	var n := nh.normalized()
 	var tangent := Vector3.UP.cross(n)
 	(_glow_outer if _glow_to_outer else _glow_xforms).append(Transform3D(Basis(tangent * width, Vector3.UP * height, n), center))
 
 
 func _add_sconce_quad(center: Vector3, normal: Vector3, width: float, height: float) -> void:
-	var n := Vector3(normal.x, 0.0, normal.z).normalized()
+	var nh := Vector3(normal.x, 0.0, normal.z)
+	if nh.length_squared() < 0.01 or width <= 0.02 or height <= 0.02:
+		return
+	var n := nh.normalized()
 	var tangent := Vector3.UP.cross(n)
 	(_sconce_outer if _glow_to_outer else _sconce_xforms).append(Transform3D(Basis(tangent * width, Vector3.UP * height, n), center))
 
 
 func _add_window(c: Vector3, n: Vector3, width: float, height: float) -> void:
-	# Just proud of the recessed glass, still behind the white sash rail & casing
-	_add_quad(c + n * 0.012, n, width * 0.97, height * 0.97)
+	# Recessed cleanly inside the window jambs (still behind sash rail & refined casing, never protruding off wall)
+	_add_quad(c + n * 0.010, n, width * 0.94, height * 0.94)
 
 
 func _add_sconce(pos: Vector3, n: Vector3) -> void:
@@ -1570,8 +1681,8 @@ func _is_excluded_arch_house(cx: float, cz: float) -> bool:
 	for nb: Rect2 in NEIGHBOR_BLOCKS:
 		if nb.grow(3.5).has_point(p):
 			return true
-	# Skip Chavez AI photographic hero buildings across from Station 9
-	if absf(cx - _wd.chavez_x) < 28.0 and cz > -85.0 and cz < 105.0:
+	# Skip Chavez AI photographic hero buildings across from Station 9 (1523-1800 SE 39th)
+	if absf(cx - _wd.chavez_x) < 28.0 and cz > -135.0 and cz < 105.0:
 		return true
 	# Skip Hawthorne & Belmont nightlife commercial shopfront strips
 	if _has_nightlife_shopfront(Vector3(cx, 0.0, cz)):
@@ -1715,15 +1826,16 @@ func _nearest_street_dir(centre: Vector2) -> Vector2:
 
 
 func _reconstruct_inner_walls(b: Array, mine: Array) -> Array:
-	# Derive verified exterior wall segments [left, right, normal, y_eave] directly from modelled window panes
+	# Derive verified coplanar exterior wall segments [left, right, normal, y_eave] directly from modelled window panes.
+	# Require exact walkin_colliders eave height (b.size() >= 8) so gutters NEVER float mid-wall from an estimated eave!
 	var walls: Array = []
-	if mine.is_empty():
+	if mine.is_empty() or b.size() < 8:
 		return walls
 	var origin := Vector3(float(b[0]), 0.0, float(b[1]))
 	var basis_b := Basis(Vector3.UP, float(b[4]))
 	var hu := float(b[2]) * 0.5
 	var hv := float(b[3]) * 0.5
-	var y_eave: float = float(b[6]) if b.size() >= 8 else (float(b[5]) + 0.5 + clampf((float(b[6]) - float(b[5]) - 0.5) * 0.78, 3.3, 7.2))
+	var y_eave: float = float(b[6])
 	var faces: Array = [
 		[basis_b * Vector3(1.0, 0.0, 0.0), hv],
 		[basis_b * Vector3(-1.0, 0.0, 0.0), hv],
@@ -1734,28 +1846,41 @@ func _reconstruct_inner_walls(b: Array, mine: Array) -> Array:
 		var fn: Vector3 = (fc[0] as Vector3).normalized()
 		var half_span: float = fc[1]
 		var ft := Vector3.UP.cross(fn).normalized()
-		var t_min := 1e9
-		var t_max := -1e9
-		var d_sum := 0.0
-		var cnt := 0
+		var face_panes: Array = []
+		var d_max := -1e9
 		for g: Array in mine:
 			var gn: Vector3 = g[1]
 			if gn.dot(fn) < 0.90:
 				continue
 			var rel: Vector3 = (g[0] as Vector3) - origin
-			var pt := rel.dot(ft)
-			var hw := float(g[2]) * 0.5
+			# Glass sits recessed 0.12 m inside the 0.24 m outer wall face
+			var d_val := rel.dot(fn) + 0.12
+			d_max = maxf(d_max, d_val)
+			face_panes.append([rel.dot(ft), float(g[2]) * 0.5, d_val])
+		if face_panes.is_empty():
+			continue
+		# Use ONLY coplanar panes on the outermost plane (within 0.12 m of d_max) so stepped footprints
+		# NEVER average two offset wall planes into a floating mid-air facade!
+		var t_min := 1e9
+		var t_max := -1e9
+		var d_sum := 0.0
+		var cnt := 0
+		for fp: Array in face_panes:
+			var d_val: float = fp[2]
+			if d_max - d_val > 0.12:
+				continue
+			var pt: float = fp[0]
+			var hw: float = fp[1]
 			t_min = minf(t_min, pt - hw)
 			t_max = maxf(t_max, pt + hw)
-			# Glass sits recessed 0.12 m inside the 0.24 m outer wall face
-			d_sum += rel.dot(fn) + 0.12
+			d_sum += d_val
 			cnt += 1
 		if cnt == 0:
 			continue
 		var d_face := d_sum / float(cnt)
 		var lo_t := maxf(-half_span + 0.05, t_min - 0.58)
 		var hi_t := minf(half_span - 0.05, t_max + 0.58)
-		if hi_t - lo_t < 3.6:
+		if hi_t - lo_t < 4.2:
 			continue
 		var left := origin + fn * d_face + ft * lo_t
 		var right := origin + fn * d_face + ft * hi_t
@@ -1763,7 +1888,7 @@ func _reconstruct_inner_walls(b: Array, mine: Array) -> Array:
 	return walls
 
 
-func _place_arch_for_house(b: Array, walls: Array, _is_inner: bool, pane_centroid: Vector2, has_panes: bool) -> bool:
+func _place_arch_for_house(b: Array, walls: Array, is_inner: bool, pane_centroid: Vector2, has_panes: bool) -> bool:
 	var cx := float(b[0])
 	var cz := float(b[1])
 	var lu := float(b[2])
@@ -1772,7 +1897,9 @@ func _place_arch_for_house(b: Array, walls: Array, _is_inner: bool, pane_centroi
 	var basis_b := Basis(Vector3.UP, yaw)
 	var axis_u := basis_b * Vector3(1.0, 0.0, 0.0)
 	var axis_v := basis_b * Vector3(0.0, 0.0, 1.0)
+	var axis_v_xz := Vector2(axis_v.x, axis_v.z).normalized()
 	var placed_any := false
+	var is_ai_house := _is_ai_facade_house(cx, cz)
 
 	# 1. ROOFTOP CHIMNEY (placed strictly inside OBB roof mass on opposite slope from any V4 box chimney)
 	var side_u := 0.20 if (_arch_rng.randf() < 0.5) else -0.20
@@ -1801,20 +1928,26 @@ func _place_arch_for_house(b: Array, walls: Array, _is_inner: bool, pane_centroi
 	var toward_street := _nearest_street_dir(Vector2(cx, cz))
 	var porch_pos := Vector2(1e9, 1e9)
 
-	# 2. CRAFTSMAN PORCH CANOPY (flush on verified street-facing wall, strictly clear of streets/sidewalks/doors/obstacles)
+	# 2. CRAFTSMAN PORCH CANOPY (outer non-AI houses only: inner houses already have 3D windows & entry porches
+	#    in buildings_inner_v4.glb, and AI-facade houses already have photographic elevations!)
 	var best_porch_wall: Array = []
-	var best_porch_score := 0.42
-	for wall: Array in walls:
-		var left: Vector3 = wall[0]
-		var right: Vector3 = wall[1]
-		var n: Vector3 = wall[2]
-		var run := Vector2(right.x - left.x, right.z - left.z).length()
-		if run < 4.5:
-			continue
-		var score := Vector2(n.x, n.z).dot(toward_street) if toward_street != Vector2.ZERO else 0.55
-		if score > best_porch_score:
-			best_porch_score = score
-			best_porch_wall = wall
+	var best_porch_score := 0.45
+	if not is_inner and not is_ai_house:
+		for wall: Array in walls:
+			var left: Vector3 = wall[0]
+			var right: Vector3 = wall[1]
+			var n: Vector3 = wall[2]
+			var run := Vector2(right.x - left.x, right.z - left.z).length()
+			# Canopy is 3.04 m wide (+/-1.52 m): require >= 5.2 m wall so it NEVER overhangs corners!
+			if run < 5.2:
+				continue
+			var w_mid := left.lerp(right, 0.5)
+			if _is_ai_covered_wall(w_mid, n):
+				continue
+			var score := Vector2(n.x, n.z).dot(toward_street) if toward_street != Vector2.ZERO else 0.55
+			if score > best_porch_score:
+				best_porch_score = score
+				best_porch_wall = wall
 
 	if not best_porch_wall.is_empty():
 		var w_l: Vector3 = best_porch_wall[0]
@@ -1853,22 +1986,37 @@ func _place_arch_for_house(b: Array, walls: Array, _is_inner: bool, pane_centroi
 				var hy := _wd.sample_height(tp.x, tp.y)
 				min_h = minf(min_h, hy)
 				max_h = maxf(max_h, hy)
-			if porch_ok and (max_h - min_h) < 0.42 and (w_top - min_h) >= 3.45:
+			# Require >= 3.65 m eave clearance so the 3.34 m canopy ridge sits cleanly below the house eave!
+			if porch_ok and (max_h - min_h) < 0.42 and (w_top - min_h) >= 3.65:
 				var py := min_h - 0.06
 				_arch_porch_xforms.append(Transform3D(Basis(wt, Vector3.UP, wn), Vector3(mid.x, py, mid.z)))
 				porch_pos = mid_xz
 				placed_any = true
 
-	# 3. FASCIA GUTTER + CORRUGATED DOWNSPOUT (flush on verified building corner wall, clear of doors/porches/streets)
+	# 3. FASCIA GUTTER + CORRUGATED DOWNSPOUT (strictly on non-AI horizontal eave walls parallel to roof ridge,
+	#    never across gable ends, flat roofs, or AI photographic facades!)
+	var has_pitched_eave := (b.size() >= 8 and (float(b[7]) - float(b[6])) >= 0.85) or (not is_inner and (float(b[6]) - (float(b[5]) + 0.5)) <= 8.5)
+	if not has_pitched_eave:
+		return placed_any
+
 	var wall_order: Array = []
 	for wall: Array in walls:
 		var left: Vector3 = wall[0]
 		var right: Vector3 = wall[1]
 		var n: Vector3 = wall[2]
 		var run := Vector2(right.x - left.x, right.z - left.z).length()
-		if run < 3.6:
+		# Gutter runs -3.05 m + 0.22 m corner inset = 3.27 m: require >= 4.2 m wall so it NEVER overhangs corners!
+		if run < 4.2:
 			continue
-		var vis_score := (Vector2(n.x, n.z).dot(toward_street) if toward_street != Vector2.ZERO else 0.0) + minf(run, 10.0) * 0.02
+		# Only mount horizontal fascia gutter along long eave walls (normal aligned with OBB short axis v,
+		# perpendicular to the ridge along u) so it tucks cleanly under the overhanging roof fascia!
+		var n_xz_w := Vector2(n.x, n.z).normalized()
+		if absf(n_xz_w.dot(axis_v_xz)) < 0.85:
+			continue
+		var w_mid := left.lerp(right, 0.5)
+		if _is_ai_covered_wall(w_mid, n):
+			continue
+		var vis_score := (n_xz_w.dot(toward_street) if toward_street != Vector2.ZERO else 0.0) + minf(run, 10.0) * 0.02
 		wall_order.append([vis_score, wall])
 	wall_order.sort_custom(func(a: Array, b_it: Array) -> bool: return float(a[0]) > float(b_it[0]))
 
@@ -1882,10 +2030,12 @@ func _place_arch_for_house(b: Array, walls: Array, _is_inner: bool, pane_centroi
 		var wn: Vector3 = wall[2]
 		var w_top: float = wall[3]
 		var wt := Vector3.UP.cross(wn).normalized()
-		var anchor := right - wt * 0.22
+		var anchor := right - wt * 0.26 - wn * 0.02
 		var a_xz := Vector2(anchor.x, anchor.z)
 		var n_xz := Vector2(wn.x, wn.z).normalized()
 		var splash_xz := a_xz + n_xz * 0.78
+		if _is_ai_covered_wall(anchor, wn):
+			continue
 		if a_xz.distance_to(porch_pos) < 2.2:
 			continue
 		var clear_door := true
@@ -1905,9 +2055,9 @@ func _place_arch_for_house(b: Array, walls: Array, _is_inner: bool, pane_centroi
 			continue
 		var gy := minf(h_wall, h_splash) - 0.03
 		var wall_h := (w_top - 0.14) - gy
-		if wall_h < 2.8 or wall_h > 8.2:
+		if wall_h < 3.0 or wall_h > 6.7:
 			continue
-		var sy := clampf(wall_h / ARCH_GUTTER_BASE_H, 0.62, 1.75)
+		var sy := clampf(wall_h / ARCH_GUTTER_BASE_H, 0.65, 1.45)
 		_arch_gutter_xforms.append(Transform3D(Basis(wt, Vector3.UP * sy, wn), Vector3(anchor.x, gy, anchor.z)))
 		gutters_here += 1
 		placed_any = true

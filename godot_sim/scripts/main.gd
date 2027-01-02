@@ -121,6 +121,7 @@ var nodes_trees: Array[Node3D] = []
 var mouse_captured: bool = true
 var _hud_tick: float = 0.0
 var _capture_mode: bool = false
+var _error_tally: ErrorTally               # only with --v16-p0
 var _boot_done: bool = false
 var _outer_done: bool = false
 var safety: Node
@@ -157,6 +158,9 @@ var _photo_busy: bool = false
 
 
 func _ready() -> void:
+	if "--v16-p0" in (OS.get_cmdline_args() + OS.get_cmdline_user_args()):
+		_error_tally = ErrorTally.new()
+		OS.add_logger(_error_tally)
 	print("=== Starting V5 AAA Portland Fire Station 9 & FMA 09 Simulator (Godot 4.8 Metal + Jolt Physics) ===")
 	_capture_mode = "--capture-test" in OS.get_cmdline_user_args() or "--capture-test" in OS.get_cmdline_args()
 
@@ -1506,6 +1510,17 @@ func _build_station9_solid_physics_and_occluders() -> void:
 	_add_box_col(floors, Vector3(-14.0, z0 - 0.42, 0.0), Vector3(112.0, 1.0, 108.0))
 	# Station 9 Floor 1 interior bay + living wing slab (top = z0 + 0.16)
 	_add_box_col(floors, Vector3(-11.0, z0 - 0.34, -2.5), Vector3(30.0, 1.0, 24.0))
+	# Rear Bay 1 threshold: the slab ends at X = 4.0, so this eases its 8 cm edge down onto the rear lot pad (top = z0 + 0.08)
+	var sill := CollisionShape3D.new()
+	var sill_shape := ConvexPolygonShape3D.new()
+	sill_shape.points = PackedVector3Array([
+		Vector3(3.9, 0.16, -6.9), Vector3(3.9, 0.16, -2.2), Vector3(4.0, 0.16, -6.9), Vector3(4.0, 0.16, -2.2),
+		Vector3(4.8, 0.08, -6.9), Vector3(4.8, 0.08, -2.2), Vector3(3.9, -0.3, -6.9), Vector3(3.9, -0.3, -2.2),
+		Vector3(4.8, -0.3, -6.9), Vector3(4.8, -0.3, -2.2),
+	])
+	sill.shape = sill_shape
+	sill.position = Vector3(0.0, z0, 0.0)
+	floors.add_child(sill)
 	# Station 9 Floor 2 crew quarters deck (top = z0 + 4.18, open at east stairwell!)
 	_add_box_col(floors, Vector3(-12.2, z0 + 4.08, 3.75), Vector3(26.2, 0.22, 8.9))
 	_add_box_col(floors, Vector3(1.9, z0 + 4.08, 5.2), Vector3(2.5, 0.22, 6.0))
@@ -1524,7 +1539,6 @@ func _build_station9_solid_physics_and_occluders() -> void:
 	_add_box_col(walls, Vector3(-11.1, z0 + 4.0, 8.3),  Vector3(28.8, 8.0, 0.55))   # South living wing wall
 	_add_box_col(walls, Vector3(-25.3, z0 + 4.0, 3.75), Vector3(0.55, 8.0, 9.3))    # West living wing front wall
 	_add_box_col(walls, Vector3(3.1, z0 + 4.0, 3.75),   Vector3(0.55, 8.0, 9.3))    # East living wing rear wall
-	_add_box_col(walls, Vector3(3.1, z0 + 3.6, -7.4),   Vector3(0.55, 7.2, 13.0))   # East apparatus bay rear wall
 	# Bay Hall <-> South Living Wing dividing wall (leaving generous 1.9m doorway at X=-16.1!)
 	_add_box_col(walls, Vector3(-6.0, z0 + 3.6, -1.0),  Vector3(18.4, 7.2, 0.45))
 
@@ -1537,6 +1551,14 @@ func _build_station9_solid_physics_and_occluders() -> void:
 	# Closed Solid Bay 2 Glass Overhead Door (prevents walking through Bay 2 glass!)
 	_add_box_col(walls, Vector3(-17.47, z0 + 2.25, -10.30), Vector3(0.32, 4.4, 4.55))
 
+	# Rear (East) Apparatus Bay Facade: wall centre X = 3.14, matching build_station9_hero.py (nx1 = 3.36, wall 0.44 thick).
+	# Bay 1 is a drive-through: Z = -6.78 .. -2.32 stays open from the floor to z0 + 4.40. Only Bay 2 has a door here.
+	_add_box_col(walls, Vector3(3.14, z0 + 3.6, -1.55),   Vector3(0.50, 7.2, 1.54))   # South Bay 1 brick pier
+	_add_box_col(walls, Vector3(3.14, z0 + 3.6, -7.42),   Vector3(0.50, 7.2, 1.28))   # Center Bay 1/2 brick pier
+	_add_box_col(walls, Vector3(3.14, z0 + 3.6, -13.15),  Vector3(0.50, 7.2, 1.30))   # North Bay 2 brick pier
+	_add_box_col(walls, Vector3(3.14, z0 + 5.75, -7.4),   Vector3(0.50, 2.7, 13.0))   # Upper transom header above both bays
+	_add_box_col(walls, Vector3(3.14, z0 + 2.25, -10.30), Vector3(0.32, 4.4, 4.55))   # Closed Bay 2 rear door
+
 	# Solid Station 9 Roof Deck (land cleanly on Station 9 roof in Superman mode!)
 	st9_roof_collider = _add_box_col(walls, Vector3(-11.0, z0 + 7.65, -2.6), Vector3(29.2, 0.65, 22.8))
 
@@ -1547,7 +1569,7 @@ func _build_station9_solid_physics_and_occluders() -> void:
 	# Hardware Occlusion Culling Boxes (ONLY solid opaque exterior walls — NEVER span walk-in living wing interior!)
 	_add_box_occluder(Vector3(-11.1, z0 + 3.8, 8.35), Vector3(27.0, 6.8, 0.45))  # Station 9 South Opaque Exterior Wall
 	_add_box_occluder(Vector3(-7.2, z0 + 3.4, -13.8), Vector3(20.0, 6.4, 0.4))  # Station 9 North Bay Wall
-	_add_box_occluder(Vector3(3.1, z0 + 3.4, -7.4), Vector3(0.4, 6.4, 12.2))    # Station 9 East Bay Wall
+	_add_box_occluder(Vector3(3.14, z0 + 3.4, -10.5), Vector3(0.4, 6.4, 6.6))   # Station 9 East Bay 2 only (Z = -13.8 .. -7.2): Bay 1 is open
 	_add_box_occluder(Vector3(-3.0, z0 + 5.0, -40.0), Vector3(24.0, 9.2, 20.0)) # Cesar Apartments north block
 
 
@@ -3514,7 +3536,73 @@ func _verify_jolt_collisions() -> void:
 		bus_ok = not sp.intersect_ray(q_bus).is_empty()
 	if bus_ok: passed += 1
 	print("  [%s] %-34s -> %s" % ["PASS" if bus_ok else "FAIL", "Moving AI TriMet Bus (L3)", "SOLID" if bus_ok else "MISS"])
-	print("  Jolt Collision Self-Test Score: %d / %d PASSED" % [passed, checks.size() + 1])
+	var rear_ok := _verify_rear_bay_passthrough()
+	if rear_ok: passed += 1
+	print("  Jolt Collision Self-Test Score: %d / %d PASSED" % [passed, checks.size() + 2])
+
+
+## Station 9's rear Bay 1 portal has to be open from X = -5 (in the bay) to X = +8 (rear lot), and the walls around it solid.
+## Every blocker is named, so a parked unit or a crewmate in the way is not mistaken for the wall.
+func _verify_rear_bay_passthrough() -> bool:
+	var sp := get_world_3d().direct_space_state
+	var z0 := world_data.st9_z0
+	var skip: Array[RID] = [player.get_rid(), engine9.get_rid()]
+	var faults: PackedStringArray = []
+
+	# 1. Rays at knee, chest and cab-roof height: the whole way down the middle, and through the wall line at both sides
+	for h: float in [0.6, 1.4, 3.2]:
+		for z: float in [-6.4, -4.55, -2.7]:
+			var x0 := -5.0 if z == -4.55 else 2.0
+			var x1 := 8.0 if z == -4.55 else 5.0
+			var q := PhysicsRayQueryParameters3D.create(Vector3(x0, z0 + h, z), Vector3(x1, z0 + h, z), 1 | 2 | 4 | 16, skip)
+			var hit := sp.intersect_ray(q)
+			if not hit.is_empty():
+				faults.append("ray z=%.2f h=%.1f hits %s at x=%.2f" % [z, h, hit["collider"].name, hit["position"].x])
+
+	# 2. The firefighter's standing capsule, carried along the floor in 10 cm steps. The floor may not jump more than 3 cm.
+	var cap := CapsuleShape3D.new()
+	cap.radius = 0.28
+	cap.height = PlayerController.CAPSULE_STAND
+	var qs := PhysicsShapeQueryParameters3D.new()
+	qs.shape = cap
+	qs.collision_mask = 1 | 2 | 4 | 16
+	qs.exclude = skip
+	var last_y := NAN
+	for i in range(131):
+		var x := -5.0 + 0.1 * float(i)
+		var fl := sp.intersect_ray(PhysicsRayQueryParameters3D.create(Vector3(x, z0 + 1.0, -4.55), Vector3(x, z0 - 1.5, -4.55), 1))
+		if fl.is_empty():
+			faults.append("no floor at x=%.1f" % x)
+			break
+		var y: float = fl["position"].y
+		if not is_nan(last_y) and absf(y - last_y) > 0.03:
+			faults.append("floor jumps %.2f m at x=%.1f" % [y - last_y, x])
+		last_y = y
+		qs.transform = Transform3D(Basis.IDENTITY, Vector3(x, y + 0.04 + cap.height * 0.5, -4.55))
+		var hits := sp.intersect_shape(qs, 1)
+		if not hits.is_empty():
+			faults.append("capsule hits %s at x=%.1f" % [hits[0]["collider"].name, x])
+			break
+
+	# 3. Engine 9's own hull, nose east, until its tail has left the building
+	qs.shape = engine9._make_hull_shape()
+	qs.collision_mask = 2 | 4 | 16
+	for i in range(54):
+		var x := -5.0 + 0.25 * float(i)
+		qs.transform = Transform3D(Basis(Vector3.UP, -PI * 0.5), Vector3(x, z0 + 0.08, -4.55))
+		var hits := sp.intersect_shape(qs, 1)
+		if not hits.is_empty():
+			faults.append("Engine 9 hull hits %s with its centre at x=%.2f" % [hits[0]["collider"].name, x])
+			break
+
+	# 4. Piers, header and the shut Bay 2 door still stop a body
+	for w: Array in [["south pier", -1.55, 2.0], ["center pier", -7.42, 2.0], ["north pier", -13.15, 2.0], ["Bay 2 door", -10.30, 2.0], ["header", -4.55, 5.5]]:
+		var at := Vector3(5.0, z0 + float(w[2]), float(w[1]))
+		if sp.intersect_ray(PhysicsRayQueryParameters3D.create(at, at - Vector3(3.5, 0.0, 0.0), 2)).is_empty():
+			faults.append("%s is not solid" % w[0])
+
+	print("  [%s] %-34s -> %s" % ["PASS" if faults.is_empty() else "FAIL", "Rear Bay 1 Pass-Through (X -5..+8)", "CLEAR" if faults.is_empty() else "; ".join(faults)])
+	return faults.is_empty()
 
 
 func _aim_player_at(from_pos: Vector3, target_pos: Vector3, god_mode: bool = true, first_person: bool = true) -> void:
@@ -3695,6 +3783,9 @@ func _wait_seconds(sec: float, on_frame: Callable = Callable()) -> void:
 
 
 func _run_v5_visual_and_collision_verification() -> void:
+	if "--v16-p0" in (OS.get_cmdline_args() + OS.get_cmdline_user_args()):
+		await _run_v16_p0_visual_verification()
+		return
 	if "--v15a" in (OS.get_cmdline_args() + OS.get_cmdline_user_args()):
 		await _run_v15a_visual_verification()
 		return
@@ -5346,4 +5437,157 @@ func _run_v15d_fix5_capture() -> void:
 	_end_hero_view()
 
 	print("=== V15D Fix-5 Reshoot Complete! Final FPS: %d ===" % Engine.get_frames_per_second())
+	get_tree().quit(0)
+
+
+## Counts what the engine reports as errors and warnings from boot on. Godot may call it from any thread.
+class ErrorTally extends Logger:
+	var errors := 0
+	var warnings := 0
+	var first: PackedStringArray = []
+	var _lock := Mutex.new()
+
+	func _log_error(_function: String, file: String, line: int, code: String, rationale: String, _editor_notify: bool, error_type: int, _backtraces: Array[ScriptBacktrace]) -> void:
+		_lock.lock()
+		if error_type == ERROR_TYPE_WARNING:
+			warnings += 1
+		else:
+			errors += 1
+			if first.size() < 5:
+				first.append("%s (%s:%d)" % [rationale if rationale != "" else code, file.get_file(), line])
+		_lock.unlock()
+
+
+## Fence panels as they are really drawn within `radius` of `center`, and how many of them stand alone: no other panel's
+## centre within 3.2 m (panels are 2.4 m long).
+func _count_lone_fences(center: Vector3, radius: float) -> Vector2i:
+	var at := PackedVector2Array()
+	for n in multimesh_world.furniture_nodes:
+		var mmi := n as MultiMeshInstance3D
+		if mmi == null or not mmi.visible or not String(mmi.name).begins_with("MM_Fence_"):
+			continue
+		for i in range(mmi.multimesh.instance_count):
+			var t := mmi.global_transform * mmi.multimesh.get_instance_transform(i)
+			if t.basis.get_scale().y > 0.05:
+				at.append(Vector2(t.origin.x, t.origin.z))
+	var c := Vector2(center.x, center.z)
+	var total := 0
+	var lone := 0
+	for i in range(at.size()):
+		if at[i].distance_to(c) > radius:
+			continue
+		total += 1
+		var joined := false
+		for j in range(at.size()):
+			if j != i and at[i].distance_squared_to(at[j]) < 10.24:
+				joined = true
+				break
+		if not joined:
+			lone += 1
+	return Vector2i(total, lone)
+
+
+func _run_v16_p0_visual_verification() -> void:
+	var out_p0 := "/Users/anon/Documents/Station9FMA/renders/godot_v16_p0"
+	DirAccess.make_dir_recursive_absolute(out_p0)
+	if hud and hud.controls_drawer:
+		hud.controls_drawer.visible = false
+	for _i in range(60):
+		await get_tree().process_frame
+	await _verify_jolt_collisions()
+
+	var z0 := world_data.st9_z0
+
+	# 1. V16P0_01: the open rear (east) Bay 1 portal, from the rear lot and from inside the bay
+	_clear_all_active_incident_state()
+	_set_capture_sky(15.2, WeatherLightingController.Weather.CLEAR, 0.25)
+	var portal := Vector3(3.14, z0 + 0.16, -4.55)
+	if collision_streamer: collision_streamer.update_around(portal)
+	_clear_npcs_near(portal, 24.0)
+	_pose_player(3.0, -4.55, Vector3(12.0, z0, -4.55))
+	for _i in range(12):
+		await get_tree().physics_frame
+	var rear_ok := _verify_rear_bay_passthrough()
+	var ray := get_world_3d().direct_space_state.intersect_ray(PhysicsRayQueryParameters3D.create(
+		Vector3(-4.0, z0 + 1.2, -4.55), Vector3(7.0, z0 + 1.2, -4.55), 1 | 2 | 4 | 16, [player.get_rid()]))
+	print("  [%s] V16-P0 rear Bay 1 ray X=-4 -> X=+7 at Z=-4.55: %s" % ["PASS" if ray.is_empty() else "FAIL",
+		"no collision" if ray.is_empty() else "%s at x=%.2f" % [ray["collider"].name, ray["position"].x]])
+	rear_ok = rear_ok and ray.is_empty()
+	_hero_view(Vector3(9.5, z0 + 2.1, -10.4), Vector3(2.6, z0 + 1.75, -5.2), 56.0)
+	_quiet_hud()
+	await _wait_and_snap(out_p0 + "/V16P0_01_Station9_RearBay_Walkthrough.png", 44)
+	_hero_view(Vector3(-3.0, z0 + 2.0, -5.6), Vector3(3.6, z0 + 1.55, -4.5), 60.0)
+	await _wait_and_snap(out_p0 + "/V16P0_01B_Station9_RearBay_FromInside.png", 36)
+	_end_hero_view()
+	_restore_npcs()
+
+	# 2. V16P0_02: SE Hawthorne & SE Cesar E Chavez, south-east corner (bank at 3902) under the mast-arm street names
+	var corner := Vector3(-34.6, world_data.sample_height(-34.6, -158.0), -158.0)
+	if collision_streamer: collision_streamer.update_around(corner)
+	_set_capture_sky(15.6, WeatherLightingController.Weather.CLEAR, 0.25)
+	_push_traffic(corner, 110.0)
+	_clear_npcs_near(corner, 40.0)
+	var bank := "no storefront record"
+	var has_chase := false
+	var has_auto := false
+	if chavez_shops:
+		for r: Dictionary in chavez_shops.storefront_records:
+			var shop_name := String(r["name"]).to_upper()
+			has_auto = has_auto or "AUTO & TIRE" in shop_name
+			if Vector2(float(r["x"]) + 24.8, float(r["z"]) + 137.0).length() < 24.0:
+				bank = shop_name
+				has_chase = has_chase or "CHASE" in shop_name
+	print("  [%s] V16-P0 Hawthorne & Chavez SE corner sign: %s (Auto & Tire anywhere: %s)" % ["PASS" if has_chase and not has_auto else "FAIL", bank, "yes" if has_auto else "no"])
+	_pose_player(-45.0, -174.0, corner)
+	_hero_view(Vector3(-44.0, world_data.sample_height(-44.0, -172.0) + 2.4, -172.0), Vector3(-29.5, corner.y + 4.9, -153.5), 46.0)
+	_quiet_hud()
+	await _wait_and_snap(out_p0 + "/V16P0_02_Hawthorne_39th_ChaseBank_StreetSign.png", 44)
+	_hero_view(Vector3(-39.0, world_data.sample_height(-39.0, -138.0) + 2.0, -138.0), Vector3(-25.0, corner.y + 2.9, -141.0), 50.0)
+	await _wait_and_snap(out_p0 + "/V16P0_02B_ChaseBank_Frontage.png", 36)
+	_end_hero_view()
+	_restore_npcs()
+
+	# 3. V16P0_03: night rain on the west-side houses of SE Chavez, south of the station
+	var houses := Vector3(-57.5, world_data.sample_height(-57.5, 54.0), 54.0)
+	if collision_streamer: collision_streamer.update_around(houses)
+	_set_capture_sky(21.2, WeatherLightingController.Weather.RAIN, 0.9)
+	_push_traffic(houses, 110.0)
+	_clear_npcs_near(houses, 45.0)
+	_pose_player(-33.0, 82.0, houses)
+	_hero_view(Vector3(-34.0, world_data.sample_height(-34.0, 78.0) + 2.3, 78.0), houses + Vector3(0.0, 3.2, 0.0), 54.0)
+	_quiet_hud()
+	await _wait_seconds(2.5)                  # wet surfaces and falling rain build up first
+	await _wait_and_snap(out_p0 + "/V16P0_03_Chavez_Facades_NightRain_Clean.png", 44)
+
+	# 4. V16P0_04: the same block by day, then the yards along SE 40th
+	_set_capture_sky(14.5, WeatherLightingController.Weather.CLEAR, 0.25)
+	_clear_npcs_near(houses, 45.0)
+	_hero_view(Vector3(-38.0, world_data.sample_height(-38.0, 84.0) + 3.4, 84.0), Vector3(-55.0, houses.y + 1.5, 42.0), 56.0)
+	_quiet_hud()
+	await _wait_seconds(2.5)
+	await _wait_and_snap(out_p0 + "/V16P0_04_Neighborhood_Yards_CleanFences.png", 44)
+	var se40 := Vector3(70.0, world_data.sample_height(70.0, 6.0), 6.0)
+	if collision_streamer: collision_streamer.update_around(se40)
+	_push_traffic(se40, 90.0)
+	_clear_npcs_near(se40, 45.0)
+	_pose_player(86.0, 38.0, se40)
+	_hero_view(Vector3(85.5, world_data.sample_height(85.5, 34.0) + 3.0, 34.0), se40 + Vector3(0.0, 1.2, 0.0), 56.0)
+	await _wait_and_snap(out_p0 + "/V16P0_04B_SE40th_Yards_CleanFences.png", 44)
+	_end_hero_view()
+	_restore_npcs()
+	var fence_s := "SKIP (needs a renderer to read the drawn panels back)"
+	if DisplayServer.get_name() != "headless":
+		var near := _count_lone_fences(Vector3(0.0, 0.0, 40.0), 200.0)
+		var city := _count_lone_fences(Vector3.ZERO, 4000.0)
+		fence_s = "%s: %d of %d panels stand alone within 200 m, %d of %d in the whole district" % ["PASS" if city.y == 0 else "FAIL", near.y, near.x, city.y, city.x]
+
+	print("=== V16 Phase 0B Verification Complete ===")
+	print("  FPS: %d" % Engine.get_frames_per_second())
+	print("  VRAM: %.0f MB" % (RenderingServer.get_rendering_info(RenderingServer.RENDERING_INFO_VIDEO_MEM_USED) / 1048576.0))
+	print("  Active errors since boot: %d (warnings: %d)" % [_error_tally.errors, _error_tally.warnings])
+	for e in _error_tally.first:
+		print("    " + e)
+	print("  Lone fence panels: " + fence_s)
+	print("  Rear Bay 1 pass-through: %s" % ("PASS" if rear_ok else "FAIL"))
+	OS.remove_logger(_error_tally)
 	get_tree().quit(0)

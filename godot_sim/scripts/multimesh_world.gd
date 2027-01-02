@@ -22,10 +22,35 @@ const TREE_SHADOW_END_M: float = 95.0
 const TREE_SHADOW_HARD_END_M: float = 110.0
 ## Station 9 lot (world X/Z). Trees rooted in here put their canopy through the brick walls into the bays.
 const ST9_TREE_EXCLUSION := Rect2(-27.0, -18.5, 32.5, 29.0)       # x -27.0..+5.5, z -18.5..+10.5
-## Station 9 concrete pad & apron (kept 100% clear of understory ferns/grass/shrubs)
+## Station 9 concrete pad & apron (kept 100% clear of understory ferns/grass/shrubs & residential fences)
 const ST9_APRON_EXCLUSION := Rect2(-27.2, -18.8, 43.2, 34.0)      # x -27.2..+16.0, z -18.8..+15.2
+## Hawthorne Fred Meyer lot (3805 SE Hawthorne Blvd — kept 100% clear of residential yard fences)
+const FRED_MEYER_EXCLUSION := Rect2(-165.0, -256.0, 115.0, 92.0)  # x -165.0..-50.0, z -256.0..-164.0
 ## Chavez Blvd curb-to-curb asphalt right outside Station 9 (x -46.1..-25.9, z -60..+55)
 const CHAVEZ_ASPHALT_RECT := Rect2(-46.1, -60.0, 20.2, 115.0)
+
+## V16 Phase 0B: Deterministic Property-Line Fence Perimeter Filter constants (shared 1:1 with YardAndPropPhysicsStreamer)
+const FENCE_NEIGHBOR_RADIUS_M: float = 3.2
+const FENCE_MIN_CLUSTER_PANELS: int = 3
+const FENCE_DUP_CENTER_DIST_M: float = 1.15
+const FENCE_DUP_LAT_MAX_M: float = 0.35
+const FENCE_COLLINEAR_DOT_MIN: float = 0.92      # <= ~23 deg angle diff
+const FENCE_CORNER90_DOT_MAX: float = 0.38       # ~68..112 deg corner join
+const FENCE_COLLINEAR_LAT_MAX_M: float = 0.45
+const FENCE_COLLINEAR_LON_MIN_M: float = 0.95
+const FENCE_COLLINEAR_END_MAX_M: float = 1.05    # keeps arbor/walkway gate runs grouped
+const FENCE_CORNER_END_MAX_M: float = 1.35
+const FENCE_CORNER_SEG_MAX_M: float = 0.85
+const FENCE_ANGLED_END_MAX_M: float = 0.70
+const FENCE_SNAP_GAP_MIN_M: float = 0.015
+const FENCE_SNAP_GAP_MAX_M: float = 0.48         # closes micro-gaps while preserving >0.5m arbor/walkway gates
+const FENCE_CORNER_SNAP_MAX_M: float = 0.55
+const FENCE_PANEL_WIDTHS: Dictionary = {
+	"fences_picket_red": 2.45,
+	"fences_cedar_wire": 2.455,
+	"fences_cedar": 2.46,
+	"fences_chainlink": 2.416,
+}
 
 const PROP_CHUNK_SIZE: float = 160.0
 const YARD_CHUNK_SIZE: float = 110.0
@@ -76,6 +101,8 @@ var grass_nodes: Array[Node3D] = []        ## Includes all Far-Cry understory la
 var understory_nodes: Array[Node3D] = []   ## Dedicated subset of V15 Far-Cry understory MultiMesh chunks
 var understory_counts: Dictionary = {}     ## Exact spawned instance counts for telemetry & verification
 var pruned_tree_stats: Dictionary = {}     ## Exact anti-roof-clipping shift/drop/clamp stats
+var cleaned_fences: Dictionary = {}        ## V16 Phase 0B: exact filtered continuous fence arrays (key -> Array)
+var fence_clean_stats: Dictionary = {}     ## V16 Phase 0B: before/after continuous perimeter fence statistics
 var foliage_shaders: Array[ShaderMaterial] = []
 var bark_materials: Array[StandardMaterial3D] = []
 var wet_foliage_materials: Array[StandardMaterial3D] = []
@@ -531,6 +558,485 @@ func _is_in_water(px: float, pz: float) -> bool:
 	return false
 
 
+# =============================================================================
+# V16 PHASE 0B: DETERMINISTIC PROPERTY-LINE FENCE PERIMETER FILTER
+# =============================================================================
+
+func get_cleaned_fences() -> Dictionary:
+	return cleaned_fences
+
+
+func get_fence_clean_stats() -> Dictionary:
+	return fence_clean_stats
+
+
+func _is_fence_point_clear(px: float, pz: float) -> bool:
+	var p := Vector2(px, pz)
+	if ST9_APRON_EXCLUSION.has_point(p):
+		return false
+	if FRED_MEYER_EXCLUSION.has_point(p):
+		return false
+	if _is_on_asphalt(px, pz, 0.0):
+		return false
+	if _is_in_water(px, pz):
+		return false
+	return _nearest_building_query(px, pz).x >= 0.0
+
+
+func _is_fence_panel_clear(px: float, pz: float, yaw: float, sc: float, base_len: float) -> bool:
+	if not _is_fence_point_clear(px, pz):
+		return false
+	var hl: float = base_len * 0.5 * sc
+	var ux: float = cos(yaw)
+	var uz: float = -sin(yaw)
+	if not _is_fence_point_clear(px - ux * hl, pz - uz * hl):
+		return false
+	if not _is_fence_point_clear(px + ux * hl, pz + uz * hl):
+		return false
+	return true
+
+
+static func _seg_point_dist_2d(px: float, pz: float, ax: float, az: float, bx: float, bz: float) -> float:
+	var abx: float = bx - ax
+	var abz: float = bz - az
+	var l2: float = abx * abx + abz * abz
+	var t: float = clampf(((px - ax) * abx + (pz - az) * abz) / maxf(l2, 1e-6), 0.0, 1.0)
+	var dx: float = px - (ax + abx * t)
+	var dz: float = pz - (az + abz * t)
+	return sqrt(dx * dx + dz * dz)
+
+
+## Shared deterministic continuous-run adjacency predicate (also mirrored in YardAndPropPhysicsStreamer).
+## Returns: 0 = not connected, 1 = collinear run, 2 = ~90-degree corner join, 3 = angled polyline bend.
+static func classify_fence_panel_link(
+	x1: float, z1: float, u1x: float, u1z: float, hl1: float,
+	x2: float, z2: float, u2x: float, u2z: float, hl2: float
+) -> int:
+	var dx: float = x2 - x1
+	var dz: float = z2 - z1
+	var cd2: float = dx * dx + dz * dz
+	if cd2 > FENCE_NEIGHBOR_RADIUS_M * FENCE_NEIGHBOR_RADIUS_M or cd2 < 0.75 * 0.75:
+		return 0
+
+	var dot: float = absf(u1x * u2x + u1z * u2z)
+	var a0x: float = x1 - u1x * hl1
+	var a0z: float = z1 - u1z * hl1
+	var a1x: float = x1 + u1x * hl1
+	var a1z: float = z1 + u1z * hl1
+	var b0x: float = x2 - u2x * hl2
+	var b0z: float = z2 - u2z * hl2
+	var b1x: float = x2 + u2x * hl2
+	var b1z: float = z2 + u2z * hl2
+
+	var ed: float = minf(
+		minf(Vector2(a0x - b0x, a0z - b0z).length(), Vector2(a0x - b1x, a0z - b1z).length()),
+		minf(Vector2(a1x - b0x, a1z - b0z).length(), Vector2(a1x - b1x, a1z - b1z).length())
+	)
+
+	if dot >= FENCE_COLLINEAR_DOT_MIN:
+		var lat1: float = absf(-u1z * dx + u1x * dz)
+		var lat2: float = absf(-u2z * dx + u2x * dz)
+		var lon1: float = absf(u1x * dx + u1z * dz)
+		if maxf(lat1, lat2) <= FENCE_COLLINEAR_LAT_MAX_M and lon1 >= FENCE_COLLINEAR_LON_MIN_M and ed <= FENCE_COLLINEAR_END_MAX_M:
+			return 1
+		return 0
+
+	if dot <= FENCE_CORNER90_DOT_MAX:
+		if ed <= FENCE_CORNER_END_MAX_M:
+			return 2
+		var sd: float = minf(
+			minf(_seg_point_dist_2d(a0x, a0z, b0x, b0z, b1x, b1z), _seg_point_dist_2d(a1x, a1z, b0x, b0z, b1x, b1z)),
+			minf(_seg_point_dist_2d(b0x, b0z, a0x, a0z, a1x, a1z), _seg_point_dist_2d(b1x, b1z, a0x, a0z, a1x, a1z))
+		)
+		if sd <= FENCE_CORNER_SEG_MAX_M:
+			return 2
+		return 0
+
+	if ed <= FENCE_ANGLED_END_MAX_M:
+		return 3
+	return 0
+
+
+func _build_fence_adjacency(panels: Array, base_len: float) -> Dictionary:
+	var n: int = panels.size()
+	var grid: Dictionary = {}
+	var uxs := PackedFloat32Array()
+	var uzs := PackedFloat32Array()
+	var hls := PackedFloat32Array()
+	uxs.resize(n)
+	uzs.resize(n)
+	hls.resize(n)
+
+	for i in range(n):
+		var r: Array = panels[i]
+		var px: float = float(r[0])
+		var pz: float = float(r[2])
+		var yaw: float = float(r[3])
+		var sc: float = float(r[4]) if r.size() > 4 else 1.0
+		uxs[i] = cos(yaw)
+		uzs[i] = -sin(yaw)
+		hls[i] = base_len * 0.5 * sc
+		var cell := Vector2i(int(floor(px / FENCE_NEIGHBOR_RADIUS_M)), int(floor(pz / FENCE_NEIGHBOR_RADIUS_M)))
+		if not grid.has(cell):
+			grid[cell] = []
+		(grid[cell] as Array).append(i)
+
+	var adj: Array = []
+	adj.resize(n)
+	for i in range(n):
+		adj[i] = []
+	var link_kinds: Dictionary = {}
+
+	for i in range(n):
+		var ri: Array = panels[i]
+		var x1: float = float(ri[0])
+		var z1: float = float(ri[2])
+		var gx: int = int(floor(x1 / FENCE_NEIGHBOR_RADIUS_M))
+		var gz: int = int(floor(z1 / FENCE_NEIGHBOR_RADIUS_M))
+		for ox in range(-1, 2):
+			for oz in range(-1, 2):
+				var bucket: Variant = grid.get(Vector2i(gx + ox, gz + oz))
+				if bucket == null:
+					continue
+				for j_var in (bucket as Array):
+					var j: int = int(j_var)
+					if j <= i:
+						continue
+					var rj: Array = panels[j]
+					var kind: int = classify_fence_panel_link(
+						x1, z1, uxs[i], uzs[i], hls[i],
+						float(rj[0]), float(rj[2]), uxs[j], uzs[j], hls[j]
+					)
+					if kind > 0:
+						(adj[i] as Array).append(j)
+						(adj[j] as Array).append(i)
+						link_kinds[Vector2i(i, j)] = kind
+						link_kinds[Vector2i(j, i)] = kind
+
+	return {"adj": adj, "kinds": link_kinds, "uxs": uxs, "uzs": uzs, "hls": hls}
+
+
+func _snap_fence_run_micro_gaps(panels: Array, comp: Array, kinds: Dictionary, base_len: float) -> int:
+	var snapped: int = 0
+	var pinned: Dictionary = {}
+
+	# Pass 1: Snap ~90-degree corner endpoints that stop slightly short of the perpendicular line
+	for ai in range(comp.size()):
+		var a: int = int(comp[ai])
+		for bi in range(ai + 1, comp.size()):
+			var b: int = int(comp[bi])
+			if int(kinds.get(Vector2i(a, b), 0)) != 2:
+				continue
+			var ra: Array = panels[a]
+			var rb: Array = panels[b]
+			var ax: float = float(ra[0]); var az: float = float(ra[2]); var ayaw: float = float(ra[3])
+			var asc: float = float(ra[4]) if ra.size() > 4 else 1.0
+			var bx: float = float(rb[0]); var bz: float = float(rb[2]); var byaw: float = float(rb[3])
+			var bsc: float = float(rb[4]) if rb.size() > 4 else 1.0
+			var uax: float = cos(ayaw); var uaz: float = -sin(ayaw)
+			var ubx: float = cos(byaw); var ubz: float = -sin(byaw)
+			var det: float = uax * ubz - uaz * ubx
+			if absf(det) < 0.25:
+				continue
+			var ddx: float = bx - ax
+			var ddz: float = bz - az
+			var ta: float = (ddx * ubz - ddz * ubx) / det
+			var tb: float = (ddx * uaz - ddz * uax) / det
+			var hla: float = base_len * 0.5 * asc
+			var hlb: float = base_len * 0.5 * bsc
+
+			# If panel a stops short of corner intersection along its axis by a micro-gap, slide it flush
+			var gap_a: float = absf(ta) - hla
+			if gap_a > FENCE_SNAP_GAP_MIN_M and gap_a <= FENCE_CORNER_SNAP_MAX_M:
+				var sign_a: float = 1.0 if ta >= 0.0 else -1.0
+				var shift_a: float = gap_a + 0.01
+				var nx: float = ax + uax * sign_a * shift_a
+				var nz: float = az + uaz * sign_a * shift_a
+				if _is_fence_panel_clear(nx, nz, ayaw, asc, base_len):
+					ra[0] = nx
+					ra[1] = _sample_dem(nx, nz, float(ra[1]))
+					ra[2] = nz
+					pinned[a] = true
+					snapped += 1
+
+			var gap_b: float = absf(tb) - hlb
+			if gap_b > FENCE_SNAP_GAP_MIN_M and gap_b <= FENCE_CORNER_SNAP_MAX_M:
+				var sign_b: float = 1.0 if tb >= 0.0 else -1.0
+				var shift_b: float = gap_b + 0.01
+				var nx2: float = bx + ubx * sign_b * shift_b
+				var nz2: float = bz + ubz * sign_b * shift_b
+				if _is_fence_panel_clear(nx2, nz2, byaw, bsc, base_len):
+					rb[0] = nx2
+					rb[1] = _sample_dem(nx2, nz2, float(rb[1]))
+					rb[2] = nz2
+					pinned[b] = true
+					snapped += 1
+
+	# Pass 2: Iteratively close collinear micro-gaps (preserving >0.5 m arbor/walkway gates!)
+	for _iter in range(3):
+		var iter_snapped: int = 0
+		for ai in range(comp.size()):
+			var a: int = int(comp[ai])
+			for bi in range(ai + 1, comp.size()):
+				var b: int = int(comp[bi])
+				if int(kinds.get(Vector2i(a, b), 0)) != 1:
+					continue
+				var ra: Array = panels[a]
+				var rb: Array = panels[b]
+				var ax: float = float(ra[0]); var az: float = float(ra[2]); var ayaw: float = float(ra[3])
+				var asc: float = float(ra[4]) if ra.size() > 4 else 1.0
+				var bx: float = float(rb[0]); var bz: float = float(rb[2]); var byaw: float = float(rb[3])
+				var bsc: float = float(rb[4]) if rb.size() > 4 else 1.0
+				var uax: float = cos(ayaw); var uaz: float = -sin(ayaw)
+				var hla: float = base_len * 0.5 * asc
+				var hlb: float = base_len * 0.5 * bsc
+				var dx: float = bx - ax
+				var dz: float = bz - az
+				var proj: float = dx * uax + dz * uaz
+				var gap: float = absf(proj) - (hla + hlb)
+				if gap <= FENCE_SNAP_GAP_MIN_M or gap > FENCE_SNAP_GAP_MAX_M:
+					continue
+				# Only snap immediate neighbors (skip pairs straddling another panel in the run)
+				var dir_s: float = 1.0 if proj >= 0.0 else -1.0
+				var has_between: bool = false
+				for ci in range(comp.size()):
+					var c: int = int(comp[ci])
+					if c == a or c == b:
+						continue
+					var rc: Array = panels[c]
+					var t_c: float = ((float(rc[0]) - ax) * uax + (float(rc[2]) - az) * uaz) * dir_s
+					if t_c > 0.25 and t_c < absf(proj) - 0.25:
+						var lat_c: float = absf(-(float(rc[0]) - ax) * uaz + (float(rc[2]) - az) * uax)
+						if lat_c <= FENCE_COLLINEAR_LAT_MAX_M:
+							has_between = true
+							break
+				if has_between:
+					continue
+
+				var close_d: float = gap + 0.015
+				var a_pin: bool = pinned.has(a)
+				var b_pin: bool = pinned.has(b)
+				var shift_a: float = 0.0 if a_pin else (close_d if b_pin else close_d * 0.5)
+				var shift_b: float = 0.0 if b_pin else (close_d if a_pin else close_d * 0.5)
+				var nax: float = ax + uax * dir_s * shift_a
+				var naz: float = az + uaz * dir_s * shift_a
+				var nbx: float = bx - uax * dir_s * shift_b
+				var nbz: float = bz - uaz * dir_s * shift_b
+				if shift_a > 0.0 and _is_fence_panel_clear(nax, naz, ayaw, asc, base_len):
+					ra[0] = nax
+					ra[1] = _sample_dem(nax, naz, float(ra[1]))
+					ra[2] = naz
+					iter_snapped += 1
+				if shift_b > 0.0 and _is_fence_panel_clear(nbx, nbz, byaw, bsc, base_len):
+					rb[0] = nbx
+					rb[1] = _sample_dem(nbx, nbz, float(rb[1]))
+					rb[2] = nbz
+					iter_snapped += 1
+		snapped += iter_snapped
+		if iter_snapped == 0:
+			break
+
+	return snapped
+
+
+func _clean_fence_perimeters(data: Dictionary) -> void:
+	cleaned_fences.clear()
+	var per_type: Dictionary = {}
+	var total_raw: int = 0
+	var total_kept: int = 0
+	var total_orphans: int = 0
+	var total_excluded: int = 0
+	var total_dups: int = 0
+	var total_runs: int = 0
+	var total_snapped: int = 0
+	var total_nudged: int = 0
+
+	for fence_key: String in ["fences_picket_red", "fences_cedar_wire", "fences_cedar", "fences_chainlink"]:
+		var raw: Array = data.get(fence_key, [])
+		var base_len: float = float(FENCE_PANEL_WIDTHS.get(fence_key, 2.45))
+		var raw_count: int = raw.size()
+		total_raw += raw_count
+
+		# Stage 1: Spatial exclusion check (building_obbs, walkin_colliders, asphalt roads, water, Station 9, Fred Meyer)
+		var valid: Array = []
+		var excluded: int = 0
+		var nudged: int = 0
+		for row_v in raw:
+			if typeof(row_v) != TYPE_ARRAY or (row_v as Array).size() < 4:
+				excluded += 1
+				continue
+			var r: Array = row_v as Array
+			var px: float = float(r[0])
+			var py: float = float(r[1])
+			var pz: float = float(r[2])
+			var yaw: float = float(r[3])
+			var sc: float = float(r[4]) if r.size() > 4 else 1.0
+			if not _is_fence_point_clear(px, pz):
+				excluded += 1
+				continue
+
+			var ok: bool = _is_fence_panel_clear(px, pz, yaw, sc, base_len)
+			if not ok:
+				# If exactly one endpoint abuts/pokes slightly into a house wall while the panel center is clear,
+				# nudge cleanly along the fence axis away from the wall so the fence terminates flush outside it.
+				var hl: float = base_len * 0.5 * sc
+				var ux: float = cos(yaw)
+				var uz: float = -sin(yaw)
+				var d0: float = _nearest_building_query(px - ux * hl, pz - uz * hl).x
+				var d1: float = _nearest_building_query(px + ux * hl, pz + uz * hl).x
+				if (d0 < 0.0) != (d1 < 0.0):
+					var shift_sign: float = 1.0 if d0 < 0.0 else -1.0
+					var d_clip: float = d0 if d0 < 0.0 else d1
+					var need: float = clampf(-d_clip + 0.05, 0.05, hl * 0.65)
+					var nx: float = px + ux * shift_sign * need
+					var nz: float = pz + uz * shift_sign * need
+					if _is_fence_panel_clear(nx, nz, yaw, sc, base_len):
+						px = nx
+						pz = nz
+						py = _sample_dem(px, pz, py)
+						ok = true
+						nudged += 1
+			if not ok:
+				excluded += 1
+				continue
+			valid.append([px, py, pz, yaw, sc])
+
+		# Stage 2: Remove collinear z-fighting duplicate panels (< 1.15 m center distance on same line)
+		var dedup: Array = []
+		var dedup_grid: Dictionary = {}
+		var dups: int = 0
+		for r_v in valid:
+			var r: Array = r_v as Array
+			var px: float = float(r[0])
+			var pz: float = float(r[2])
+			var ux1: float = cos(float(r[3]))
+			var uz1: float = -sin(float(r[3]))
+			var gx: int = int(floor(px / FENCE_NEIGHBOR_RADIUS_M))
+			var gz: int = int(floor(pz / FENCE_NEIGHBOR_RADIUS_M))
+			var is_dup: bool = false
+			for ox in range(-1, 2):
+				for oz in range(-1, 2):
+					var bucket: Variant = dedup_grid.get(Vector2i(gx + ox, gz + oz))
+					if bucket == null:
+						continue
+					for j_var in (bucket as Array):
+						var o: Array = dedup[int(j_var)]
+						var dx: float = px - float(o[0])
+						var dz: float = pz - float(o[2])
+						if dx * dx + dz * dz < FENCE_DUP_CENTER_DIST_M * FENCE_DUP_CENTER_DIST_M:
+							var ux2: float = cos(float(o[3]))
+							var uz2: float = -sin(float(o[3]))
+							if absf(ux1 * ux2 + uz1 * uz2) >= FENCE_COLLINEAR_DOT_MIN:
+								var lat: float = maxf(absf(-uz1 * dx + ux1 * dz), absf(-uz2 * dx + ux2 * dz))
+								if lat <= FENCE_DUP_LAT_MAX_M:
+									is_dup = true
+									break
+					if is_dup:
+						break
+				if is_dup:
+					break
+			if is_dup:
+				dups += 1
+				continue
+			var new_idx: int = dedup.size()
+			dedup.append(r)
+			var cell := Vector2i(gx, gz)
+			if not dedup_grid.has(cell):
+				dedup_grid[cell] = []
+			(dedup_grid[cell] as Array).append(new_idx)
+
+		# Stage 3: Spatial-hash continuous run clustering (3.2 m radius, collinear or ~90-deg corner joins)
+		var graph: Dictionary = _build_fence_adjacency(dedup, base_len)
+		var adj: Array = graph["adj"]
+		var kinds: Dictionary = graph["kinds"]
+		var n: int = dedup.size()
+		var visited := PackedByteArray()
+		visited.resize(n)
+		visited.fill(0)
+
+		var kept_indices: Array[int] = []
+		var orphans: int = 0
+		var runs: int = 0
+		var snapped: int = 0
+
+		for i in range(n):
+			if visited[i] != 0:
+				continue
+			var stack: Array[int] = [i]
+			visited[i] = 1
+			var comp: Array[int] = []
+			while not stack.is_empty():
+				var u: int = stack.pop_back()
+				comp.append(u)
+				for v_var in (adj[u] as Array):
+					var v: int = int(v_var)
+					if visited[v] == 0:
+						visited[v] = 1
+						stack.append(v)
+			if comp.size() >= FENCE_MIN_CLUSTER_PANELS:
+				comp.sort()
+				# Stage 4: Snap slight micro-gaps along this valid continuous run
+				snapped += _snap_fence_run_micro_gaps(dedup, comp, kinds, base_len)
+				runs += 1
+				for idx: int in comp:
+					kept_indices.append(idx)
+			else:
+				orphans += comp.size()
+
+		kept_indices.sort()
+		var final_rows: Array = []
+		for idx: int in kept_indices:
+			var r: Array = dedup[idx]
+			var sc: float = float(r[4]) if r.size() > 4 else 1.0
+			# Final safety verification: zero panels inside buildings, roads, water, Station 9, or Fred Meyer
+			if _is_fence_panel_clear(float(r[0]), float(r[2]), float(r[3]), sc, base_len):
+				final_rows.append(r)
+			else:
+				excluded += 1
+
+		# Store filtered continuous perimeter array back into shared `data` in place so MultiMesh,
+		# understory, WorldDestructionAndFire, BelmontDivisionLife & YardAndPropPhysicsStreamer match 100% 1:1!
+		data[fence_key] = final_rows
+		cleaned_fences[fence_key] = final_rows
+
+		var kept_count: int = final_rows.size()
+		total_kept += kept_count
+		total_orphans += orphans
+		total_excluded += excluded
+		total_dups += dups
+		total_runs += runs
+		total_snapped += snapped
+		total_nudged += nudged
+
+		per_type[fence_key] = {
+			"raw": raw_count,
+			"kept": kept_count,
+			"runs": runs,
+			"removed_total": raw_count - kept_count,
+			"orphans_removed": orphans,
+			"excluded_removed": excluded,
+			"duplicates_removed": dups,
+			"nudged_wall_clear": nudged,
+			"micro_gaps_snapped": snapped,
+		}
+
+	fence_clean_stats = {
+		"raw_total": total_raw,
+		"kept_total": total_kept,
+		"removed_total": total_raw - total_kept,
+		"orphans_removed": total_orphans,
+		"excluded_removed": total_excluded,
+		"duplicates_removed": total_dups,
+		"runs_total": total_runs,
+		"nudged_wall_clear": total_nudged,
+		"micro_gaps_snapped": total_snapped,
+		"per_type": per_type,
+	}
+	print("  Fences cleaned: kept %d continuous perimeter panels (%d runs), removed %d isolated standalone fragments (+%d excluded, +%d duplicates, %d snapped)" % [
+		total_kept, total_runs, total_orphans, total_excluded, total_dups, total_snapped,
+	])
+
+
 ## STRICT ANTI-ROOF-CLIPPING SOLVER:
 ## Edits `rows` IN PLACE (preserving 100% sync with CollisionStreamer & WorldDestructionAndFire!)
 ## and returns parallel `PackedFloat32Array` of exact safe max crown radii for each surviving tree.
@@ -686,6 +1192,8 @@ func _emit_bucketed_multimesh(
 		var mmi := MultiMeshInstance3D.new()
 		mmi.name = "%s_%d_%d" % [prefix, key.x, key.y]
 		mmi.multimesh = mm
+		if prefix.begins_with("MM_Fence_"):
+			mmi.set_meta(&"cleaned_fence_transforms", tfs)
 		mmi.layers = layer_mask
 		if vis_begin > 0.0:
 			mmi.visibility_range_begin = (vis_begin + half_diag) if pad_begin else vis_begin
@@ -727,6 +1235,7 @@ func _is_valid_understory_spot(px: float, pz: float, wall_pad: float) -> bool:
 
 
 func _load_park_zones() -> Dictionary:
+	_water_excl_rects.clear()
 	var zones := {"laurelhurst": Rect2(), "tabor": Rect2()}
 	for spec in [
 		["laurelhurst", "res://data/laurelhurst_park_hero.json"],
@@ -1040,6 +1549,8 @@ func build_from_json(json_path: String = "res://data/sim_v4_instances.json") -> 
 
 	_load_dem_heightmap(data.get("dem_heightmap"))
 	_build_spatial_guards(data)
+	_load_park_zones()
+	_clean_fence_perimeters(data)
 
 	var conifers: Array = data.get("conifers", [])
 	var broadleaves: Array = data.get("broadleaves", [])

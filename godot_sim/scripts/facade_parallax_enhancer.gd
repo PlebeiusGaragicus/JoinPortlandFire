@@ -5,8 +5,8 @@ extends Node
 ## ----------------------------------------------------------------------------
 ## Upgrades the 927-1,000+ photographic Portland AI facades in
 ## ai_city_facades_v10.glb (AIChunk_* MeshInstance3D surfaces) with the
-## parallax_city_facade_v15.gdshader 3D interior parallax + rain-streaked wet
-## glass Fresnel shader.
+## parallax_city_facade_v15.gdshader 3D interior parallax + wet glass
+## Fresnel shader.
 ##
 ## Smart, 1:1 material replacement:
 ##   * Walks any AIChunk_* subtree the caller hands in.
@@ -20,7 +20,7 @@ extends Node
 ##     untouched (graceful fallback).
 ##
 ## Continuous weather sync: apply_to_world() takes a WeatherLightingController
-## and updates night_factor / wetness / rain_intensity / fog_density on every
+## and updates night_factor / wetness / fog_density on every
 ## upgraded material every 0.25 s.
 
 const PARALLAX_SHADER_PATH: String = "res://shaders/parallax_city_facade_v15.gdshader"
@@ -49,7 +49,7 @@ static func upgrade_facade_tree(root: Node, weather_ctrl: Node = null) -> int:
 
 
 ## Instance-mode upgrade: caches every material it creates and updates
-## night_factor / wetness / rain_intensity / fog_density from wx every 0.25 s.
+## night_factor / wetness / fog_density from wx every 0.25 s.
 ## Returns the number of surfaces upgraded.
 func apply_to_world(world_root: Node3D, wx: Node) -> int:
 	_weather_ctrl = wx
@@ -134,7 +134,6 @@ static func _upgrade_mesh_instance(mi: MeshInstance3D, shader: Shader, out: Arra
 			sm.set_shader_parameter("normal_tex", normal_tex)
 		sm.set_shader_parameter("night_factor", 0.0)
 		sm.set_shader_parameter("wetness", 0.0)
-		sm.set_shader_parameter("rain_intensity", 0.0)
 		sm.set_shader_parameter("fog_density", 0.0)
 		mi.set_surface_override_material(i, sm)
 		out.append(sm)
@@ -147,7 +146,6 @@ static func _push_weather(materials: Array[ShaderMaterial], wx: Node) -> void:
 		return
 	var night: float = _wx_float(wx, "night_factor", 0.0)
 	var wet: float = _wx_float(wx, "road_wetness", 0.0)
-	var rain: float = _wx_float(wx, "rain_intensity", 0.0)
 	var cloud: float = _wx_float(wx, "cloud_cover", 0.0)
 	var fog: float = clamp(cloud * 0.45, 0.0, 1.0)
 	for m in materials:
@@ -155,7 +153,6 @@ static func _push_weather(materials: Array[ShaderMaterial], wx: Node) -> void:
 			continue
 		m.set_shader_parameter("night_factor", clamp(night, 0.0, 1.0))
 		m.set_shader_parameter("wetness", clamp(wet, 0.0, 1.0))
-		m.set_shader_parameter("rain_intensity", clamp(rain, 0.0, 1.0))
 		m.set_shader_parameter("fog_density", fog)
 
 

@@ -234,7 +234,7 @@ func _load_kit_meshes() -> void:
 			_meshes[i] = _fallback_box_for_type(i)
 		else:
 			_meshes[i] = m
-	root.queue_free()
+	root.free()
 
 
 func _collect_mesh_nodes(node: Node, out: Dictionary) -> void:

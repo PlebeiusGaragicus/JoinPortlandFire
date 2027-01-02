@@ -918,6 +918,55 @@ def build_pbot_road_markings_glb(data_dir: Path, tex_dir: Path, out_glb: Path, t
     bpy.ops.export_scene.gltf(filepath=str(out_glb), export_format="GLB", use_selection=True, export_apply=True, export_yup=True, export_materials="EXPORT")
     print(f"  Exported {out_glb.name} ({out_glb.stat().st_size/1e6:.2f} MB) in {time.time()-t0:.2f}s -> "
           f"{len(objs)} chunks, {line_cnt} PBOT lines, {area_cnt} green/red areas, {sym_cnt} arrows/bike stencils!", flush=True)
+    build_pbot_streetname_post_glb(out_glb.parent / "pbot_sign_streetname.glb")
+
+
+def build_pbot_streetname_post_glb(out_glb: Path):
+    """
+    Build clean galvanized PBOT street-name sign pole + 90-degree cross-blade mounting bracket (`pbot_sign_streetname.glb`)
+    with ZERO baked placeholder text blades! Real per-intersection Portland PBOT green blades & FHWA typography are mounted
+    at runtime by `godot_sim/scripts/traffic_signals_and_stops.gd` at Y=3.06m (E-W) and Y=3.28m (N-S).
+    """
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    bm = bmesh.new()
+
+    def _add_box(cx, cy, cz, sx, sy, sz):
+        ret = bmesh.ops.create_cube(
+            bm, size=1.0,
+            matrix=Matrix.Translation((cx, cy, cz)) @ Matrix.Diagonal((sx, sy, sz, 1.0))
+        )
+        for f in {f for v in ret["verts"] for f in v.link_faces}:
+            f.material_index = 0
+
+    # Galvanized steel U-channel/square post (Z=0.00 -> 3.22m, matches Godot Y=0..3.22m)
+    _add_box(0.0, 0.0, 1.61, 0.055, 0.055, 3.22)
+    # Cross-blade riser collar (bridges lower E-W blade at Z=3.06m and upper N-S blade at Z=3.28m)
+    _add_box(0.0, 0.0, 3.165, 0.068, 0.068, 0.45)
+    # Lower E-W blade saddle clamp (Z=3.06m, along X) & upper N-S blade saddle clamp (Z=3.28m, along Y)
+    _add_box(0.0, 0.0, 3.06, 0.14, 0.042, 0.036)
+    _add_box(0.0, 0.0, 3.28, 0.042, 0.14, 0.036)
+    # Galvanized top post finial cap (Z=3.40m)
+    _add_box(0.0, 0.0, 3.40, 0.080, 0.080, 0.025)
+
+    me = bpy.data.meshes.new("pbot_sign_streetname.glb_Mesh")
+    bm.to_mesh(me)
+    bm.free()
+    m_steel = bpy.data.materials.new("PBOT_SignPost_Steel")
+    m_steel.use_nodes = True
+    bsdf = m_steel.node_tree.nodes["Principled BSDF"]
+    bsdf.inputs["Base Color"].default_value = (0.58, 0.60, 0.62, 1.0)
+    bsdf.inputs["Metallic"].default_value = 0.78
+    bsdf.inputs["Roughness"].default_value = 0.36
+    me.materials.append(m_steel)
+    ob = bpy.data.objects.new("pbot_sign_streetname.glb", me)
+    bpy.context.scene.collection.objects.link(ob)
+    bpy.ops.object.select_all(action="DESELECT")
+    ob.select_set(True)
+    bpy.ops.export_scene.gltf(
+        filepath=str(out_glb), export_format="GLB", use_selection=True,
+        export_apply=True, export_yup=True, export_materials="EXPORT"
+    )
+    print(f"  Exported clean galvanized post+bracket {out_glb.name} ({out_glb.stat().st_size/1e3:.1f} KB, zero fake blade!)", flush=True)
 
 
 def extract_pbot_street_furniture_tables(data_dir: Path, tsamp: TerrainMeshSampler, proj):

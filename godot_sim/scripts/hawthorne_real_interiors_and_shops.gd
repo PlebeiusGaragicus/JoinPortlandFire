@@ -1,6 +1,6 @@
 class_name HawthorneRealBusinesses
 extends Node3D
-## SE Hawthorne Blvd: real storefront signage plus eight furnished walk-in interiors.
+## SE Hawthorne Blvd: real storefront signage plus seven furnished walk-in interiors.
 ##
 ## Usage (main.gd, any time after the building GLBs and the CollisionStreamer exist):
 ##     var shops := HawthorneRealBusinesses.new(); add_child(shops)
@@ -9,7 +9,7 @@ extends Node3D
 ##
 ## setup() only adds children of this node. The stock building shells are closed: their street walls
 ## carry a few 1.4 m windows and CollisionStreamer fills each footprint with one solid box. So
-## open_shells() clips the eight rooms and storefront openings out of the loaded wall and roof meshes
+## open_shells() clips the seven rooms and storefront openings out of the loaded wall and roof meshes
 ## and swaps those solid boxes for hollow ones, in memory only. Without that call the interiors exist but are mostly
 ## hidden and cannot be entered.
 ##
@@ -38,39 +38,38 @@ const CURB_S: Array[Vector2] = [
 
 const NORTH := Vector3(0, 0, 1)    # Building on the north side, facade looks south (+Z)
 const SOUTH := Vector3(0, 0, -1)
-const WEST_FACE := Vector3(-1, 0, 0)
 
-## Real businesses. y = sign centre above grade, w/h = sign board, goods = window display contents.
+## Real businesses, each checked against data/osm_parking_and_pois.json and the web (audited 2027-01-01). Drop an
+## entry when the business closes; never invent a replacement. `bid` is only needed for hero_replaced_bids.
+## y = sign centre above grade, w/h = sign board, goods = window display contents.
 const SHOPS: Array[Dictionary] = [
 	{"name": "BAGDAD THEATER & PUB", "addr": "3702 SE Hawthorne", "x": -252.9, "z": -147.1, "n": SOUTH, "y": 2.72, "w": 4.6, "h": 0.5, "board": Color(0.30, 0.04, 0.06), "ink": Color(1.0, 0.76, 0.34), "neon": "PUB", "goods": "", "suite": "bagdad", "suite_x": -244.7},
-	{"name": "BACKSTAGE BAR", "addr": "3702 SE Hawthorne", "x": -234.6, "z": -147.02, "n": SOUTH, "y": 3.4, "w": 4.2, "h": 0.66, "board": Color(0.06, 0.05, 0.09), "ink": Color(0.25, 0.85, 1.0), "neon": "POOL", "goods": "bottles", "display_z": -1.4, "heater": true},
+	{"name": "BACK STAGE BAR", "addr": "3702 SE Hawthorne", "x": -234.6, "z": -147.02, "n": SOUTH, "y": 3.4, "w": 4.2, "h": 0.66, "board": Color(0.06, 0.05, 0.09), "ink": Color(0.25, 0.85, 1.0), "neon": "POOL", "goods": "bottles", "display_z": -1.4, "heater": true},
 	{"name": "POWELL'S BOOKS ON HAWTHORNE", "addr": "3723 SE Hawthorne", "x": -234.88, "z": -168.63, "n": NORTH, "y": 3.42, "w": 8.4, "h": 0.62, "board": Color(0.72, 0.06, 0.07), "ink": Color(1.0, 0.96, 0.88), "neon": "BOOKS", "goods": "", "suite": "powells"},
 	{"name": "THE FRESH POT", "addr": "3729 SE Hawthorne", "x": -224.13, "z": -168.58, "n": NORTH, "y": 3.42, "w": 6.4, "h": 0.62, "board": Color(0.13, 0.20, 0.17), "ink": Color(1.0, 0.86, 0.58), "neon": "ESPRESSO", "goods": "", "suite": "freshpot", "deck": -2.55, "heater": true},
 	{"name": "MEMENTO", "addr": "3707 SE Hawthorne", "x": -257.7, "z": -168.73, "n": NORTH, "y": 3.5, "w": 5.0, "h": 0.74, "board": Color(0.47, 0.12, 0.11), "ink": Color(0.98, 0.92, 0.80), "neon": "GIFTS", "goods": "gifts"},
 	{"name": "NICK'S FAMOUS CONEY ISLAND", "addr": "3746 SE Hawthorne", "x": -187.6, "z": -147.34, "n": SOUTH, "y": 3.52, "w": 8.6, "h": 0.74, "board": Color(0.93, 0.88, 0.74), "ink": Color(0.85, 0.07, 0.06), "neon": "CONEYS", "goods": "", "suite": "nicks", "heater": true},
-	{"name": "HAWTHORNE HOPHOUSE", "addr": "4111 SE Hawthorne", "x": 210.9, "z": -167.3, "n": NORTH, "y": 3.56, "w": 7.2, "h": 0.74, "board": Color(0.12, 0.17, 0.09), "ink": Color(0.72, 0.92, 0.28), "neon": "26 TAPS", "goods": "", "suite": "hophouse", "deck": -2.35, "heater": true},
 	{"name": "BREAD AND INK CAFE", "addr": "3610 SE Hawthorne", "x": -317.3, "z": -147.72, "n": SOUTH, "y": 3.5, "w": 6.6, "h": 0.72, "board": Color(0.35, 0.11, 0.08), "ink": Color(1.0, 0.90, 0.68), "neon": "WAFFLES", "goods": "", "suite": "breadink"},
 	{"name": "RED LIGHT CLOTHING EXCHANGE", "addr": "3590 SE Hawthorne", "x": -355.7, "z": -147.94, "n": SOUTH, "y": 3.5, "w": 10.0, "h": 0.74, "board": Color(0.58, 0.04, 0.07), "ink": Color(1.0, 0.94, 0.86), "neon": "VINTAGE", "goods": "", "suite": "redlight"},
 	{"name": "JACKPOT RECORDS", "addr": "3574 SE Hawthorne", "x": -371.61, "z": -147.65, "n": SOUTH, "y": 3.5, "w": 6.4, "h": 0.74, "board": Color(0.05, 0.05, 0.07), "ink": Color(1.0, 0.80, 0.12), "neon": "VINYL", "goods": "", "suite": "jackpot"},
 	{"name": "TENDER LOVING EMPIRE", "addr": "3541 SE Hawthorne", "x": -427.2, "z": -168.58, "n": NORTH, "y": 3.5, "w": 6.0, "h": 0.74, "board": Color(0.90, 0.87, 0.78), "ink": Color(0.90, 0.24, 0.18), "neon": "HANDMADE", "goods": "gifts"},
-	{"name": "BLUE STAR DONUTS", "addr": "3549 SE Hawthorne (moved to Division in 2018)", "x": -412.1, "z": -168.51, "n": NORTH, "y": 3.5, "w": 5.4, "h": 0.74, "board": Color(0.93, 0.94, 0.95), "ink": Color(0.05, 0.28, 0.78), "neon": "DONUTS", "goods": "donuts"},
+	{"name": "FRIED EGG I'M IN LOVE", "addr": "3549 SE Hawthorne", "x": -412.1, "z": -168.51, "n": NORTH, "y": 3.5, "w": 5.4, "h": 0.74, "board": Color(0.96, 0.78, 0.16), "ink": Color(0.10, 0.08, 0.07), "neon": "", "goods": ""},
 	{"name": "HAWTHORNE\nGAME EXCHANGE", "addr": "1428 SE 36th", "x": -335.8, "z": -168.94, "n": NORTH, "y": 3.75, "w": 4.6, "h": 1.3, "board": Color(0.95, 0.38, 0.12), "ink": Color(0.55, 0.95, 0.98), "neon": "OPEN", "goods": "games", "oval": true},
 	{"name": "PRESENTS OF MIND", "addr": "3633 SE Hawthorne", "x": -295.5, "z": -167.46, "n": NORTH, "y": 3.5, "w": 5.8, "h": 0.74, "board": Color(0.20, 0.12, 0.34), "ink": Color(1.0, 0.82, 0.30), "neon": "CARDS", "goods": "gifts"},
 	{"name": "Fred Meyer", "addr": "3805 SE Hawthorne", "x": -62.0, "z": -167.74, "n": NORTH, "y": 3.75, "w": 8.0, "h": 1.2, "board": Color(0.86, 0.83, 0.75), "ink": Color(0.92, 0.07, 0.06), "neon": "", "goods": ""},
 	{"name": "NEW SEASONS MARKET", "addr": "4034 SE Hawthorne", "x": 124.3, "z": -149.0, "n": SOUTH, "y": 4.5, "w": 9.6, "h": 1.0, "board": Color(0.18, 0.28, 0.14), "ink": Color(1.0, 0.95, 0.82), "neon": "", "goods": ""},
 	{"name": "PEPINO'S MEXICAN GRILL", "addr": "3832 SE Hawthorne", "x": -106.7, "z": -147.55, "n": SOUTH, "y": 3.5, "w": 6.0, "h": 0.74, "board": Color(0.10, 0.42, 0.20), "ink": Color(1.0, 0.85, 0.22), "neon": "BURRITOS", "goods": "bottles"},
-	{"name": "jiffy lube", "addr": "3902 SE Hawthorne", "x": -17.4, "z": -147.14, "n": SOUTH, "y": 3.5, "w": 6.4, "h": 0.84, "board": Color(0.52, 0.05, 0.08), "ink": Color(1.0, 0.98, 0.96), "neon": "", "goods": ""},
+	{"name": "CHASE", "addr": "3902 SE Hawthorne", "bid": "1S1E01DA-8500-B1", "x": -17.4, "z": -147.14, "n": SOUTH, "y": 3.5, "w": 6.4, "h": 0.84, "board": Color(0.0, 0.369, 0.722), "ink": Color(1.0, 1.0, 1.0), "neon": "", "goods": ""},
 	{"name": "RINGCRAFT", "addr": "4220 SE Hawthorne", "x": 259.1, "z": -146.08, "n": SOUTH, "y": 3.5, "w": 7.6, "h": 0.78, "board": Color(0.07, 0.07, 0.08), "ink": Color(0.97, 0.96, 0.92), "neon": "MUAY THAI", "goods": "", "accent": Color(0.96, 0.70, 0.16)},
 	{"name": "THE PERFUME HOUSE", "addr": "3328 SE Hawthorne", "x": -628.4, "z": -141.13, "n": SOUTH, "y": 3.0, "w": 5.4, "h": 0.8, "board": Color(0.05, 0.05, 0.06), "ink": Color(0.94, 0.74, 0.34), "neon": "", "goods": "bottles"},
-	{"name": "HAWTHORNE FISH HOUSE", "addr": "4343 SE Hawthorne", "x": 380.4, "z": -167.36, "n": NORTH, "y": 3.5, "w": 6.6, "h": 0.74, "board": Color(0.07, 0.24, 0.38), "ink": Color(0.94, 0.97, 1.0), "neon": "FISH & CHIPS", "goods": "bottles"},
+	{"name": "STEELY'S", "addr": "4343 SE Hawthorne", "x": 380.4, "z": -167.36, "n": NORTH, "y": 3.5, "w": 6.6, "h": 0.74, "board": Color(0.12, 0.13, 0.15), "ink": Color(1.0, 0.84, 0.44), "neon": "PUB", "goods": "bottles"},
 	{"name": "FARMHOUSE KITCHEN THAI", "addr": "3354 SE Hawthorne", "x": -584.1, "z": -143.36, "n": SOUTH, "y": 3.5, "w": 6.4, "h": 0.74, "board": Color(0.16, 0.34, 0.48), "ink": Color(1.0, 0.62, 0.76), "neon": "THAI", "goods": "bottles"},
 	{"name": "GOLD DUST MERIDIAN", "addr": "3267 SE Hawthorne", "x": -696.96, "z": -169.37, "n": NORTH, "y": 3.5, "w": 6.2, "h": 0.74, "board": Color(0.10, 0.08, 0.05), "ink": Color(1.0, 0.72, 0.18), "neon": "COCKTAILS", "goods": "bottles", "heater": true},
 	{"name": "HOUSE OF VINTAGE", "addr": "3315 SE Hawthorne", "x": -651.6, "z": -173.95, "n": NORTH, "y": 3.5, "w": 7.0, "h": 0.84, "board": Color(0.10, 0.36, 0.40), "ink": Color(1.0, 0.72, 0.32), "neon": "VINTAGE", "goods": "gifts"},
-	{"name": "FOOTWISE", "addr": "3400 block south (Street View 2025-04)", "x": -528.0, "z": -146.76, "n": SOUTH, "y": 3.5, "w": 5.0, "h": 0.74, "board": Color(0.10, 0.11, 0.12), "ink": Color(0.96, 0.97, 0.97), "neon": "", "goods": "shoes"},
+	{"name": "FOOTWISE", "addr": "3426 SE Hawthorne", "x": -528.0, "z": -146.76, "n": SOUTH, "y": 3.5, "w": 5.0, "h": 0.74, "board": Color(0.10, 0.11, 0.12), "ink": Color(0.96, 0.97, 0.97), "neon": "", "goods": "shoes"},
 	{"name": "¿POR QUÉ NO?", "addr": "4635 SE Hawthorne", "x": 623.2, "z": -166.18, "n": NORTH, "y": 3.5, "w": 5.6, "h": 0.84, "board": Color(0.05, 0.50, 0.56), "ink": Color(1.0, 0.80, 0.16), "neon": "TACOS", "goods": "bottles", "deck": -2.0, "heater": true},
 	{"name": "THE SAPPHIRE HOTEL", "addr": "5008 SE Hawthorne", "x": 865.3, "z": -143.72, "n": SOUTH, "y": 3.5, "w": 6.2, "h": 0.78, "board": Color(0.04, 0.06, 0.16), "ink": Color(0.24, 0.48, 1.0), "neon": "COCKTAILS", "goods": "bottles"},
 	{"name": "BARLEY MILL PUB", "addr": "1629 SE Hawthorne", "x": -2078.1, "z": -185.6, "n": NORTH, "y": 3.5, "w": 6.0, "h": 0.78, "board": Color(0.28, 0.16, 0.07), "ink": Color(1.0, 0.82, 0.42), "neon": "McMENAMINS", "goods": "bottles"},
-	{"name": "BAZI BIERBRASSERIE", "addr": "1522 SE 32nd (listed closed)", "x": -805.2, "z": -126.0, "n": WEST_FACE, "y": 3.5, "w": 6.0, "h": 0.74, "board": Color(0.10, 0.06, 0.05), "ink": Color(1.0, 0.66, 0.20), "neon": "BELGIAN ALES", "goods": "bottles"},
 ]
 
 ## Interior rooms. w/d = room size, ceil = world y of the shell's first slab above the floor,
@@ -79,7 +78,6 @@ const SUITES: Dictionary = {
 	"bagdad":   {"kind": "theater", "w": 20.0, "d": 32.0, "ceil": 54.98, "door": 0.0,  "wall": Color(0.46, 0.17, 0.20), "floor": Color(0.40, 0.09, 0.12), "floor_pat": 5.0},
 	"powells":  {"kind": "books",   "w": 8.9,  "d": 17.0, "ceil": 52.17, "door": 0.0,  "wall": Color(0.78, 0.72, 0.58), "floor": Color(0.47, 0.30, 0.16), "floor_pat": 4.0},
 	"nicks":    {"kind": "pub",     "w": 11.6, "d": 15.0, "ceil": 53.12, "door": 0.0,  "wall": Color(0.72, 0.60, 0.38), "floor": Color(0.80, 0.76, 0.66), "floor_pat": 2.0, "neon": "CONEY ISLAND", "accent": Color(1.0, 0.14, 0.08)},
-	"hophouse": {"kind": "pub",     "w": 11.2, "d": 15.0, "ceil": 55.18, "door": 1.8,  "wall": Color(0.20, 0.26, 0.18), "floor": Color(0.36, 0.23, 0.13), "floor_pat": 4.0, "neon": "FRESH HOPS", "accent": Color(0.35, 1.0, 0.18)},
 	"freshpot": {"kind": "cafe",    "w": 9.9,  "d": 13.0, "ceil": 52.15, "door": 2.2,  "wall": Color(0.60, 0.68, 0.58), "floor": Color(0.50, 0.33, 0.19), "floor_pat": 4.0, "neon": "FRESH POT", "menu": "THE FRESH POT\nESPRESSO\nCAPPUCCINO\nOAT LATTE\nCOLD BREW\nDRIP COFFEE"},
 	"breadink": {"kind": "cafe",    "w": 14.0, "d": 13.0, "ceil": 51.82, "door": 2.0,  "wall": Color(0.86, 0.76, 0.54), "floor": Color(0.42, 0.25, 0.14), "floor_pat": 4.0, "neon": "WAFFLES", "menu": "BREAD AND INK\nYEAST WAFFLES\nEGGS BENEDICT\nBLINTZES\nHOUSE BURGER\nCOFFEE"},
 	"redlight": {"kind": "vintage", "w": 14.0, "d": 15.0, "ceil": 51.67, "door": 0.0,  "wall": Color(0.70, 0.22, 0.24), "floor": Color(0.34, 0.24, 0.17), "floor_pat": 4.0, "neon": "RED LIGHT"},
@@ -235,6 +233,7 @@ void fragment() {
 
 var stats: Dictionary = {}
 var street_points: Array = []      # [name, Vector3 centre, radius] of everything standing on a sidewalk
+var hero_replaced_bids: Array[String] = []   # BLDG_IDs that have their own hero model; set before setup()
 var suite_info: Dictionary = {}    # suite key -> {frame, w, d, h, ow, oh, door, obb, solids}
 
 var _wd: WorldData
@@ -306,7 +305,8 @@ func setup(wd: WorldData, wx: WeatherLightingController, instances_dict: Diction
 	_collect(instances_dict)
 	_build_resources()
 	for shop: Dictionary in SHOPS:
-		_build_shop(shop)
+		if not hero_replaced_bids.has(String(shop.get("bid", ""))):
+			_build_shop(shop)
 	_build_murals()
 	_build_fred_meyer_panels()
 	for b: Batch in _batches:
@@ -729,12 +729,6 @@ func _display_item(goods: String, p: Vector3) -> float:
 			_gcyl(p + Vector3(0, h * 0.5, 0), 0.035, h, c.lightened(0.25), 0.30)
 			_cyl(p + Vector3(0, h + 0.04, 0), 0.013, 0.08, BLACK)
 			return 0.13
-		"donuts":
-			_cyl(p + Vector3(0, 0.03, 0), 0.10, 0.02, Color(0.92, 0.92, 0.90))
-			_cyl(p + Vector3(0, 0.065, 0), 0.07, 0.05, Color(0.78, 0.50, 0.24))
-			_cyl(p + Vector3(0, 0.095, 0), 0.066, 0.015, c.lightened(0.3), 0.25)
-			_cyl(p + Vector3(0, 0.104, 0), 0.022, 0.006, Color(0.35, 0.20, 0.09))
-			return 0.26
 		"shoes":
 			for s: float in [-0.05, 0.05]:
 				_box(p + Vector3(s, 0.02, 0), Vector3(0.08, 0.04, 0.17), Color(0.92, 0.91, 0.88))
@@ -1263,7 +1257,7 @@ func _fill_theater(w: float, d: float, h: float) -> void:
 		_bistro_set(Vector3(7.4, 0, -3.2 - i * 2.5), OAK)
 	for i in range(5):
 		_poster(Vector3(hw - 0.11, 2.1, -1.8 - i * 1.9), -PI * 0.5, 0.75, 1.1)
-	_neon_wall("BACKSTAGE PUB", Vector3(-hw + 0.12, 2.95, -6.2), PI * 0.5, 0.42, 5.0, Color(1.0, 0.55, 0.14))
+	_neon_wall("BAGDAD PUB", Vector3(-hw + 0.12, 2.95, -6.2), PI * 0.5, 0.42, 5.0, Color(1.0, 0.55, 0.14))
 	# Proscenium partition with a 3.4 m opening, so the screen shows from the street
 	for s: float in [-1.0, 1.0]:
 		_box(Vector3(s * (1.7 + (hw - 1.78) * 0.5), h * 0.5, -split), Vector3(hw - 1.8, h - 0.02, 0.22), Color(0.52, 0.16, 0.15))

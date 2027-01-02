@@ -1,0 +1,16 @@
+{
+  "source": "M1_Ultra_Qwen25VL_Overnight",
+  "siding_slot": 14,
+  "roof_slot": 0,
+  "notes": "The main building has a stucco exterior painted in a terracotta color with a green metal roof.",
+  "v15_street_details": {
+    "sign_text": "ben pro",
+    "business_category": "office",
+    "awning_color": "",
+    "yard_groundcover": "grass",
+    "shrub_density": 0.3,
+    "has_porch": true,
+    "has_parking_lot": false,
+    "storefront_glass": false
+  }
+}

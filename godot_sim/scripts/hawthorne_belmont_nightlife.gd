@@ -60,28 +60,19 @@ const NEON: Dictionary = {
 	"warm":    Color(1.0, 0.80, 0.45),
 }
 
-# [fascia sign, window sign, neon color, window color, awning color]
-const SHOPS: Array = [
-	["CAFÉ LUMEN",     "OPEN",       "amber",   "teal",    Color(0.62, 0.10, 0.12)],
-	["MOSS BOOKS",     "USED & NEW", "emerald", "warm",    Color(0.10, 0.34, 0.24)],
-	["ROSE BAKERY",    "FRESH BREAD","rose",    "amber",   Color(0.72, 0.28, 0.40)],
-	["SLOW POUR",      "ESPRESSO",   "teal",    "warm",    Color(0.07, 0.30, 0.38)],
-	["NIGHT OWL RECORDS","VINYL",    "ruby",    "teal",    Color(0.14, 0.14, 0.30)],
-	["NOODLE HOUSE",   "RAMEN",      "ruby",    "amber",   Color(0.56, 0.08, 0.06)],
-	["FERN & FROND",   "PLANTS",     "emerald", "rose",    Color(0.22, 0.38, 0.16)],
-	["PIE SPOT",       "PIZZA",      "amber",   "ruby",    Color(0.75, 0.36, 0.06)],
-	["THRIFT PALACE",  "VINTAGE",    "rose",    "teal",    Color(0.40, 0.16, 0.46)],
-	["BRIDGE BREWPUB", "ON TAP",     "warm",    "emerald", Color(0.36, 0.20, 0.08)],
-	["STEEP TEA",      "BOBA",       "teal",    "rose",    Color(0.08, 0.40, 0.40)],
-	["PETAL CART",     "FLOWERS",    "rose",    "emerald", Color(0.66, 0.18, 0.30)],
-	["GLAZE DONUTS",   "HOT NOW",    "rose",    "amber",   Color(0.80, 0.30, 0.45)],
-	["EL FARO",        "TACOS",      "amber",   "emerald", Color(0.08, 0.36, 0.30)],
+# Verified SE Belmont St businesses: name and address are in data/osm_parking_and_pois.json and in at least one
+# independent web source (audited 2027-01-01). Facades without a match get no storefront, so never add a
+# placeholder name. Hawthorne names come from HawthorneRealBusinesses.SHOPS (see _hawthorne_rows).
+# [fascia sign, window sign ("" = none), neon color, window color, awning color, world x, side (-1 north, +1 south)]
+const BELMONT_SHOPS: Array = [
+	["WOLFSBANE TATTOO COLLECTIVE", "TATTOO", "ruby", "teal", Color(0.14, 0.14, 0.18), -308.0, 1.0],      # 3640
+	["TRIPLE NICKEL PUB", "PUB", "amber", "ruby", Color(0.36, 0.20, 0.08), -290.0, 1.0],                  # 3646
+	["NORTHWEST BATTERY SUPPLY", "BATTERIES", "amber", "warm", Color(0.10, 0.20, 0.40), -184.0, 1.0],     # 3750
+	["NORAH", "VEGAN", "emerald", "warm", Color(0.10, 0.34, 0.24), -151.0, -1.0],                         # 3801
+	["SILK & STONE", "SPA", "rose", "warm", Color(0.40, 0.16, 0.30), -142.0, -1.0],                       # 3807
 ]
-
-const CHALK_TEXTS: Array[String] = [
-	"COFFEE\nTODAY", "FRESH\nBREAD", "SOUP\nOF THE DAY", "HAPPY\nHOUR 4-6",
-	"DOGS\nWELCOME", "OAT MILK\nLATTE", "BOOK\nSALE", "PIE BY\nTHE SLICE",
-]
+const SHOP_X_SLACK: float = 2.5          # OSM points may sit this far outside their building's frontage
+const MIN_BAY: float = 3.6
 
 var stats: Dictionary = {}
 var prop_points: PackedVector3Array = PackedVector3Array()   # cabinet, A-frame & patio-post bases
@@ -92,7 +83,8 @@ var _wx: WeatherLightingController
 
 var _lane_pts: Dictionary = {}            # street match -> Array[Vector2] sorted by x
 var _rects: Array = []                    # building footprints: {c, u, v, hu, hv, top}
-var _facades: Array = []                  # accepted storefront facades
+var _facades: Array = []                  # street-facing building fronts
+var _bays: Array = []                     # one per verified shop: a copy of its facade with own pos/width + "shop"
 
 # Batching: chunk key -> {"origin": Vector3, "surf": {Material: SurfaceTool}, "bulbs": [], "chase": []}
 var _chunks: Dictionary = {}
@@ -131,6 +123,9 @@ func setup(wd: WorldData, wx: WeatherLightingController, instances_dict: Diction
 		stats[key] = 0
 
 	_pick_facades()
+	_assign_shops("Belmont", BELMONT_SHOPS)
+	if include_hawthorne_storefronts:
+		_assign_shops("Hawthorne", _hawthorne_rows())
 	_build_storefronts()
 	_build_bagdad()
 	_build_patios()
@@ -610,30 +605,84 @@ func _facade_frame(f: Dictionary) -> Transform3D:
 	return Transform3D(Basis(Vector3.UP.cross(n), Vector3.UP, n), Vector3(p.x, float(f["ground"]), p.y))
 
 
+## SHOPS-style rows for Hawthorne, taken from the verified list so the names live in one place.
+func _hawthorne_rows() -> Array:
+	var rows: Array = []
+	var neons: Array = NEON.keys()
+	for shop: Dictionary in HawthorneRealBusinesses.SHOPS:
+		var n: Vector3 = shop["n"]
+		var i := rows.size()
+		rows.append([String(shop["name"]).replace("\n", " "), shop["neon"], neons[i % neons.size()],
+				neons[(i + 2) % neons.size()], shop["board"], float(shop["x"]), -n.z])
+	return rows
+
+
+## Adds one bay per shop on the front it stands at. Fronts without a shop stay plain.
+func _assign_shops(street: String, rows: Array) -> void:
+	var by_front: Dictionary = {}            # _facades index -> Array of rows
+	for shop: Array in rows:
+		var best := -1
+		var best_d := SHOP_X_SLACK
+		for i in range(_facades.size()):
+			var f: Dictionary = _facades[i]
+			if f["street"] != street or float(f["side"]) != float(shop[6]):
+				continue
+			var d := maxf(0.0, absf((f["pos"] as Vector2).x - float(shop[5])) - float(f["width"]) * 0.5)
+			if d < best_d:
+				best_d = d
+				best = i
+		if best >= 0:
+			if not by_front.has(best):
+				by_front[best] = []
+			by_front[best].append(shop)
+	for i: int in by_front:
+		var f: Dictionary = _facades[i]
+		var fp: Vector2 = f["pos"]
+		var n: Vector2 = f["n"]
+		var t := Vector2(absf(n.y), -n.x * signf(n.y))      # along the wall, pointing east
+		var half := float(f["width"]) * 0.5
+		var shops: Array = by_front[i]
+		shops.sort_custom(func(a: Array, b: Array) -> bool: return float(a[5]) < float(b[5]))
+		var at: Array[float] = []
+		for shop: Array in shops:
+			at.append(clampf((float(shop[5]) - fp.x) / maxf(t.x, 0.1), -half, half))
+		for k in range(shops.size()):
+			var lo := -half if k == 0 else (at[k - 1] + at[k]) * 0.5
+			var hi := half if k == shops.size() - 1 else (at[k] + at[k + 1]) * 0.5
+			var w := minf(hi - lo, 9.0)
+			if w < MIN_BAY:
+				continue
+			var bay := f.duplicate()
+			bay["pos"] = fp + t * clampf(at[k], lo + w * 0.5, hi - w * 0.5)
+			bay["width"] = w
+			bay["shop"] = shops[k]
+			bay["facade"] = i
+			_bays.append(bay)
+
+
 func _build_storefronts() -> void:
 	var bagdad := _bagdad_facade()
 	var shop_i := 0
-	for f: Dictionary in _facades:
+	for f: Dictionary in _bays:
+		if not bagdad.is_empty() and _facades[f["facade"]] == bagdad:
+			continue      # the marquee is its sign
 		stats["facades"] += 1
 		if f["street"] == "Hawthorne":
 			stats["hawthorne_facades"] += 1
 		else:
 			stats["belmont_facades"] += 1
-		if not bagdad.is_empty() and f == bagdad:
-			continue
-		if f["street"] == "Hawthorne" and not include_hawthorne_storefronts:
-			continue
-		var shop: Array = SHOPS[(shop_i * 5) % SHOPS.size()]
+		var shop: Array = f["shop"]
 		shop_i += 1
 		var frame := _facade_frame(f)
-		var w := clampf(float(f["width"]) - 0.6, 3.6, 8.5)
+		var w := clampf(float(f["width"]) - 0.6, 3.0, 8.5)
 		var headroom: float = float(f["top"]) - float(f["ground"])
 
 		_build_awning(frame, minf(w, 6.2), shop[4])
-		_build_window_sign(frame * Transform3D(Basis(), Vector3(-w * 0.22, 1.78, 0.07)), shop[1], shop[3])
+		if shop[1] != "":
+			_build_window_sign(frame * Transform3D(Basis(), Vector3(-w * 0.22, 1.78, 0.07)), shop[1], shop[3])
 		if headroom >= 3.75:
 			_build_fascia_sign(frame * Transform3D(Basis(), Vector3(0.0, minf(3.48, headroom - 0.3), 0.08)), shop[0], shop[2], minf(w - 0.4, 4.6))
-		if shop_i % 2 == 0 and w >= 4.5:
+		if shop[1] != "" and shop_i % 2 == 0 and w >= 4.5:
 			_build_blade_sign(frame * Transform3D(Basis(), Vector3(w * 0.5 - 0.15, 3.55, 0.0)), shop[1], shop[2])
 
 
@@ -917,29 +966,16 @@ func _build_cabinet(p: Vector2, n: Vector3, variant: int) -> void:
 	stats["cabinets"] += 1
 
 
+## One sidewalk board per shop, carrying that shop's own name.
 func _build_aframes() -> void:
-	var spots: Array = []   # xz
-	# 6 near the Chavez corners
-	for cross: float in [_center_z("Hawthorne", -39.0), _center_z("Belmont", -49.0), -960.5]:
-		for sx: float in [-1.0, 1.0]:
-			var z := cross + sx * 14.5
-			spots.append(Vector2(_chavez_x_at(z) + sx * 9.3, z))
-	# 9 each outside storefronts on Hawthorne and Belmont, spread across the whole run
-	for spec: Array in CORRIDORS:
-		var street: String = spec[0]
-		var pool: Array = _facades.filter(func(f: Dictionary) -> bool: return f["street"] == street)
-		var want := mini(9, pool.size())
-		for i in range(want):
-			var f: Dictionary = pool[int((i + 0.5) * pool.size() / float(want))]
-			var p: Vector2 = f["pos"]
-			var x := p.x + (1.7 if i % 2 == 0 else -1.7)
-			spots.append(Vector2(x, _center_z(street, x) + float(f["side"]) * (CURB_HALF + 1.75)))
-
-	for i in range(spots.size()):
-		_build_aframe(spots[i], i)
+	for i in range(_bays.size()):
+		var f: Dictionary = _bays[i]
+		var x := (f["pos"] as Vector2).x + (1.7 if i % 2 == 0 else -1.7)
+		var z := _center_z(f["street"], x) + float(f["side"]) * (CURB_HALF + 1.75)
+		_build_aframe(Vector2(x, z), i, String(f["shop"][0]).replace(" ", "\n"))
 
 
-func _build_aframe(p: Vector2, variant: int) -> void:
+func _build_aframe(p: Vector2, variant: int, label: String) -> void:
 	var g := _wd.sample_height(p.x, p.y) + SIDEWALK_LIFT
 	var wood := Color(0.55, 0.36, 0.19)
 	var slate := Color(0.09, 0.12, 0.11)
@@ -952,7 +988,7 @@ func _build_aframe(p: Vector2, variant: int) -> void:
 				* Transform3D(Basis(Vector3.RIGHT, -lean), Vector3(0.0, 0.47, 0.125))
 		_box(board, Vector3(0.62, 0.95, 0.035), wood)
 		_box(board * Transform3D(Basis(), Vector3(0.0, 0.03, 0.022)), Vector3(0.50, 0.72, 0.008), slate)
-		_text(CHALK_TEXTS[variant % CHALK_TEXTS.size()], 0.10, 0.46,
+		_text(label, 0.10, 0.46,
 				board * Transform3D(Basis(), Vector3(0.0, 0.06, 0.042)), _chalk_mat)
 	prop_points.append(base.origin)
 	stats["aframes"] += 1

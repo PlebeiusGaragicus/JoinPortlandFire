@@ -3,8 +3,8 @@ render_mode cull_back, diffuse_burley, specular_schlick_ggx;
 
 // V15H PARALLAX CITY FACADE SHADER
 // ---------------------------------------------------------------------------
-// Spider-Man / Ubisoft-grade 3D interior parallax mapping + rain-streaked wet
-// glass Fresnel specular for the 927-1,000+ photographic Portland AI facades
+// Spider-Man / Ubisoft-grade 3D interior parallax mapping + wet glass
+// Fresnel specular for the 927-1,000+ photographic Portland AI facades
 // in ai_city_facades_v10.glb (29 GPU atlases).
 //
 // Smart per-pixel window detection keeps brick / stucco / wood siding 100%
@@ -13,9 +13,8 @@ render_mode cull_back, diffuse_burley, specular_schlick_ggx;
 //     unique 3D interior per room-grid cell: back wall, ceiling w/ warm lamp
 //     disc, floor, side walls, furniture + bookshelf silhouettes, half-drawn
 //     Venetian blinds or Craftsman side curtains).
-//   * Physically accurate Fresnel glass reflection + animated downward rain
-//     rivulets & streaks driven by wetness / rain_intensity (and Portland
-//     night-sky / neon city bounce when wet).
+//   * Fresnel glass reflection that sharpens with wetness (and Portland night-sky /
+//     neon city bounce when wet). V16: no animated streaks; rain is drawn in 3D.
 //   * Warm night window illumination: ~45% of rooms selectively lit with
 //     2700-3400 K tungsten, cool TV flicker, or office fluorescent tints --
 //     HDR-safe (emission clamped <= emission_max, default 2.6).
@@ -30,7 +29,6 @@ uniform float window_mask_strength : hint_range(0.0, 1.0) = 0.0;
 
 uniform float night_factor : hint_range(0.0, 1.0) = 0.0;
 uniform float wetness : hint_range(0.0, 1.0) = 0.0;
-uniform float rain_intensity : hint_range(0.0, 1.0) = 0.0;
 uniform float fog_density : hint_range(0.0, 1.0) = 0.0;
 
 uniform float room_depth : hint_range(0.5, 4.0) = 2.2;
@@ -354,26 +352,30 @@ void fragment() {
 	vec3 nmap_ts = nmap_s * 2.0 - 1.0;
 
 	// --- Smart per-pixel window detection ---
-	// Windows in the photographic atlas tend to be either dark / low-saturation
-	// glass or bright cool sky reflections, with very flat normal maps.
-	// Brick, stucco, and wood siding have high saturation, moderate luminance,
-	// and richer normal-map detail, so they fall below the detection threshold.
-	float lum = dot(base, vec3(0.299, 0.587, 0.114));
-	float maxc = max(max(base.r, base.g), base.b);
-	float minc = min(min(base.r, base.g), base.b);
+	// Only near-black, neutral, flat-normal pixels count as glass. Colour alone cannot
+	// tell a mid-grey window from charcoal siding, so anything brighter keeps its photo.
+	// albedo_tex is linear here; the thresholds are display-space (sRGB) values, because
+	// 0.16 linear is ~0.44 on screen and would still match whole charcoal / navy walls.
+	vec3 base_srgb = mix(
+		base * 12.92,
+		1.055 * pow(max(base, vec3(0.0031308)), vec3(1.0 / 2.4)) - 0.055,
+		step(vec3(0.0031308), base)
+	);
+	float lum = dot(base_srgb, vec3(0.299, 0.587, 0.114));
+	float maxc = max(max(base_srgb.r, base_srgb.g), base_srgb.b);
+	float minc = min(min(base_srgb.r, base_srgb.g), base_srgb.b);
 	float sat = maxc - minc;
 	float nflat = 1.0 - clamp(length(nmap_ts.xy), 0.0, 1.0);
 
-	float dark_win = smoothstep(0.38, 0.08, lum) * smoothstep(0.26, 0.04, sat);
-	float cool_win = smoothstep(0.45, 0.78, lum) * clamp((base.b - base.r) * 3.5, 0.0, 1.0);
-	float auto_mask = clamp(max(dark_win, cool_win * 0.60), 0.0, 1.0) * mix(0.55, 1.0, nflat) * detection_boost;
+	float dark_glass = (1.0 - smoothstep(0.08, 0.16, lum)) * (1.0 - smoothstep(0.04, 0.08, sat));
+	float auto_mask = clamp(dark_glass * smoothstep(0.85, 0.95, nflat) * detection_boost, 0.0, 1.0);
 
 	float user_mask = texture(window_mask_tex, UV).r * window_mask_strength;
 	float win_mask = clamp(max(max(auto_mask, user_mask), detection_floor), 0.0, 1.0);
 
 	// --- Siding defaults (brick/stucco/wood preserved) ---
 	vec3 side_albedo = base * (1.0 - 0.18 * wetness);
-	float side_rough = clamp(0.88 - 0.40 * wetness, 0.10, 1.0);
+	float side_rough = 0.88 - 0.22 * wetness;  // Damp, still matte
 	float side_spec = 0.50;
 	vec3 side_nmap_ts = nmap_ts;
 
@@ -394,32 +396,15 @@ void fragment() {
 	vec2 cell_uv = fract(gridded_uv);
 	float seed = hash21(cell_id + vec2(floor(v_world_origin.x * 0.10), floor(v_world_origin.z * 0.10)) * 17.19);
 
-	vec4 rp = interior_parallax(cell_uv, V_ts, seed, night_factor, TIME);
+	// Siding skips the room trace entirely.
+	vec4 rp = vec4(0.0);
+	if (win_mask > 0.002) {
+		rp = interior_parallax(cell_uv, V_ts, seed, night_factor, TIME);
+	}
 	vec3 room_rgb = rp.rgb;
 	float lit_weight = rp.a;
 
-	// --- Rain streaks / rivulets running down the glass ---
 	float wet = clamp(wetness, 0.0, 1.0);
-	float rain = clamp(rain_intensity, 0.0, 1.0);
-	float wet_or_rain = max(wet, rain);
-	float col_id = floor(cell_uv.x * 16.0);
-	float col_h = hash11(col_id * 19.7 + seed * 51.0);
-	float drop_y = fract(cell_uv.y * 1.3 - TIME * (0.26 + 0.20 * col_h) + col_h * 7.0);
-	float col_x = abs(fract(cell_uv.x * 16.0) - 0.5);
-	float streak_w = mix(0.08, 0.22, drop_y);
-	float streak_mask = (1.0 - smoothstep(streak_w * 0.4, streak_w, col_x))
-		* smoothstep(0.0, 0.25, drop_y) * step(0.45, col_h);
-	float bead_head = 1.0 - smoothstep(0.05, 0.14,
-		length(vec2(col_x * 1.2, (drop_y - 0.92) * 3.5)));
-	float rain_signal = clamp(streak_mask * 0.55 + bead_head * 0.95, 0.0, 1.0)
-		* smoothstep(0.08, 0.40, wet_or_rain);
-
-	// Glass normal perturbation from rain rivulets (tangent space).
-	vec3 glass_nmap_ts = normalize(vec3(
-		(fract(cell_uv.x * 16.0) - 0.5) * rain_signal * 0.22,
-		-bead_head * smoothstep(0.08, 0.40, wet_or_rain) * 0.16,
-		1.0
-	));
 
 	// --- Fresnel glass reflection + sky / neon tint ---
 	float ndv = clamp(V_ts.z, 0.0, 1.0);
@@ -435,11 +420,11 @@ void fragment() {
 		vec3(0.28, 0.38, 0.50),
 		day_blend
 	);
-	float glass_glint = fresnel * (0.60 + 0.55 * wet + 0.45 * rain_signal);
+	float glass_glint = fresnel * (0.60 + 0.55 * wet);
 
 	vec3 glass_base = mix(vec3(0.020, 0.026, 0.036), vec3(0.055, 0.068, 0.084), day_blend);
 	vec3 win_albedo = glass_base + room_rgb * 0.06 * day_blend + sky_refl * glass_glint * 0.38;
-	float win_rough = clamp(mix(0.10, 0.028, wet) * (1.0 - 0.35 * rain_signal), 0.02, 1.0);
+	float win_rough = mix(0.10, 0.05, wet);
 	float win_spec = 0.90;
 
 	// Night window emission (only selected rooms are lit).
@@ -451,7 +436,7 @@ void fragment() {
 	vec3 final_albedo = mix(side_albedo, win_albedo, win_mask);
 	float final_rough = mix(side_rough, win_rough, win_mask);
 	float final_spec = clamp(mix(side_spec, win_spec, win_mask) * specular_boost, 0.0, 2.0);
-	vec3 final_nmap_ts = mix(side_nmap_ts, glass_nmap_ts, win_mask);
+	vec3 final_nmap_ts = mix(side_nmap_ts, vec3(0.0, 0.0, 1.0), win_mask);
 	vec3 final_emit = win_emit * win_mask;
 
 	// Cheap fog darkening (no depth sampling required).

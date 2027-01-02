@@ -1,0 +1,16 @@
+{
+  "source": "M1_Ultra_Qwen25VL_Overnight",
+  "siding_slot": 14,
+  "roof_slot": 0,
+  "notes": "The building has a brick facade with a terracotta-colored exterior.",
+  "v15_street_details": {
+    "sign_text": "2076 General",
+    "business_category": "cafe",
+    "awning_color": "",
+    "yard_groundcover": "concrete",
+    "shrub_density": 0.3,
+    "has_porch": false,
+    "has_parking_lot": false,
+    "storefront_glass": true
+  }
+}

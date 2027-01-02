@@ -1,0 +1,16 @@
+{
+  "source": "M1_Ultra_Qwen25VL_Overnight",
+  "siding_slot": 0,
+  "roof_slot": 0,
+  "notes": "The building has a green facade with a large circular sign that reads 'Crisp Salads' and a fork and leaf graphic.",
+  "v15_street_details": {
+    "sign_text": "Crisp Salads",
+    "business_category": "restaurant",
+    "awning_color": "green",
+    "yard_groundcover": "concrete",
+    "shrub_density": 0.3,
+    "has_porch": false,
+    "has_parking_lot": false,
+    "storefront_glass": true
+  }
+}

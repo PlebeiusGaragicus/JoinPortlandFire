@@ -30,8 +30,12 @@ spatially chunked pipeline built for Godot 4.8 (Metal 4.0 / Apple Silicon):
   3. Aspect-Preserving Stepped-Front UVs & Zero-Bleed Tiled Subdivision:
      - Single-house facades (`tile_w is None`): preserves V9's continuous stepped-front
        multi-segment UV projection (correct un-mirrored orientation for all 4 cardinal
-       directions E/W/S/N + SE, +0.055m outward offset, ZERO Z-fighting), remapped cleanly
-       into each texture's inner atlas slot using the pre-pack cropped aspect ratio.
+       directions E/W/S/N + SE, +0.065m outward offset), remapped cleanly into each
+       texture's inner atlas slot using the pre-pack cropped aspect ratio.
+     - V16 storey fit: window rows are detected in the image itself. When a texture shows
+       more storeys than its wall can hold, U and V are cropped by the same factor so
+       windows come out human-sized, never pancaked. Walls wider than their texture repeat
+       it instead of stretching it. See `plan_facade_uv`.
      - Wide commercial/apartment facades (`tile_w is not None`, e.g. 3805 Fred Meyer):
        subdivides each wall horizontally into exact architectural tile quads, each
        mapping strictly within `[u_slot_lo, u_slot_hi]` inside its atlas slot -> ZERO
@@ -43,6 +47,11 @@ spatially chunked pipeline built for Godot 4.8 (Metal 4.0 / Apple Silicon):
        (minimizing Godot 4.8 draw calls and enabling effortless frustum & distance culling).
      - Exports `godot_sim/assets_v4/ai_city_facades_v10.glb`.
 
+  5. V16 3D Hero Exclusions:
+     - Buildings in `V16_HERO_EXCLUSIONS`, in the optional `data/v16_hero_exclusions.json`
+       (a list of BLDG_IDs or a {BLDG_ID: label} object) or passed with `--exclude-ids`
+       get no flat panel.
+
 USAGE:
   /Applications/Blender.app/Contents/MacOS/blender --background --python-exit-code 1 \\
       --python scripts/v10_facade_atlas_packer.py -- \\
@@ -52,6 +61,7 @@ USAGE:
 import argparse
 import json
 import math
+import re
 import sys
 import time
 from collections import defaultdict
@@ -92,7 +102,30 @@ HERO_FACADE_MAP = {
     "1S1E01AC-2800-B1":  ("haw_3600_north",  "S",   9.5),   # 3615 SE Hawthorne Blvd (retail storefront)
 }
 
-OUTWARD_OFFSET_M = 0.055  # +5.5cm proud of PortlandMaps wall -> ZERO Z-fighting!
+# Clears the shell wall plane (0.00 m) and the foundation plinth (0.04 m). The procedural door casings (0.070 m) and
+# window sills (0.075 m) that build_v4_pbr_world.py puts on walk-in buildings still stand proud of it.
+OUTWARD_OFFSET_M = 0.065
+
+# Buildings modelled in real 3D for V16: a flat AI panel must never cover them.
+V16_HERO_EXCLUSIONS = {
+    "1S1E01AD-22600-B1": "Fred Meyer main store, 3805 SE Hawthorne",
+    "1S1E01AD-22600-B2": "Fred Meyer annex, 3805 SE Hawthorne",
+    "1S1E01DA-8500-B1": "Chase Bank, 3902 SE Hawthorne",
+    "1S1E01AD-23900-B5": "Powell's Books, 3723 SE Hawthorne (GIS address 3729)",
+    "1S1E01DA-12300-B1": "Bagdad Theater, 3702 SE Hawthorne (GIS address 3708-3726)",
+    # OSM and hawthorne_real_interiors_and_shops.gd place the Game Exchange at 1428 SE 36th, on this footprint.
+    "1S1E01AC-2800-B1": "Hawthorne Game Exchange, 1428 SE 36th (GIS address 3615 SE Hawthorne)",
+    # Footprint that holds 3728 SE Hawthorne, the address in the V16 brief.
+    "1S1E01DA-12200-B1": "3728 SE Hawthorne storefront row (GIS address 3730-3746)",
+}
+HERO_EXCLUSIONS_JSON = DATA_DIR / "v16_hero_exclusions.json"
+OVERRIDES_DIR = DATA_DIR / "building_overrides"
+
+STOREY_M = 3.25            # floor-to-floor height a detected window row stands for
+MAX_STOREYS = 4            # cap for --lift-eaves and for storey counts read from notes
+MAX_STRETCH = 1.30         # widest horizontal stretch before the texture repeats instead
+HUMAN_OPENING_M = 1.20     # ground-row openings at least this tall are already life-size: no storey crop
+MIN_KEEP_V = 0.40          # never magnify more than 2.5x
 
 
 # =============================================================================
@@ -120,6 +153,10 @@ def parse_args():
     p.add_argument("--atlas-dir", default=str(DEFAULT_ATLAS_DIR), help="Output directory for packed atlas PNGs")
     p.add_argument("--out-glb", default=str(DEFAULT_OUT_GLB), help="Output GLB path")
     p.add_argument("--image-format", choices=("AUTO", "WEBP", "JPEG"), default="AUTO", help="glTF embedded image format (default: AUTO lossless PNG)")
+    p.add_argument("--exclude-ids", default="", help="Extra comma-separated BLDG_IDs that get no flat panel")
+    p.add_argument("--lift-eaves", action="store_true",
+                   help="Raise panels of multi-storey buildings to storeys x 3.25 m, capped at the lidar MAX_HEIGHT. "
+                        "Only use with a building shell raised by the same rule: otherwise panels cut through the roof")
     p.add_argument("--verbose", action="store_true", help="Print per-building UV mapping lines even at large scale")
     return p.parse_args(argv)
 
@@ -288,6 +325,146 @@ def _auto_crop_white_border_arrays(alb_path: Path, nor_path: Path | None):
 
 
 # =============================================================================
+# V16 STOREY DETECTION & ASPECT-LOCKED UV FIT
+# =============================================================================
+
+_STOREY_WORDS = {"one": 1, "single": 1, "two": 2, "three": 3, "four": 4, "five": 5}
+_STOREY_RE = re.compile(r"\b(one|single|two|three|four|five|[1-5])[\s-]*(?:stor(?:e?y|e?ys|ies|eyed|ied))\b", re.I)
+
+
+def storeys_from_notes(notes: str) -> int:
+    """Storey count stated in an override's `notes` ("two-story", "3-story", ...), or 0 when it states none."""
+    hits = [_STOREY_WORDS.get(m.lower()) or int(m) for m in _STOREY_RE.findall(notes or "")]
+    return min(MAX_STOREYS, max(hits)) if hits else 0
+
+
+def detect_building_storeys(props: dict, notes: str) -> tuple[int, str]:
+    """Storeys of the real building: GIS NUM_STORY, then notes, then lidar AVG_HEIGHT. Says nothing about the texture."""
+    n = props.get("NUM_STORY")
+    if n and n > 0:
+        return int(n), "NUM_STORY"
+    n = storeys_from_notes(notes)
+    if n:
+        return n, "notes"
+    avg_ft = props.get("AVG_HEIGHT")
+    if avg_ft and avg_ft > 3.0:
+        return max(1, int(round(float(avg_ft) * FT_TO_M / STOREY_M))), "AVG_HEIGHT"
+    return 1, "default"
+
+
+def _load_override_notes(bid: str) -> str:
+    try:
+        data = json.loads((OVERRIDES_DIR / f"{bid}.json").read_text())
+    except (OSError, ValueError):
+        return ""
+    return str(data.get("notes") or "") if isinstance(data, dict) else ""
+
+
+def detect_openings(rgb: np.ndarray, max_w: int = 224) -> list[tuple[float, float, float, float]]:
+    """
+    Find windows, doors and storefronts as blobs that differ from the median wall colour of their pixel row.
+    `rgb` is bottom-to-top. Returns normalized (v0, v1, u0, u1) boxes.
+    """
+    h, w, _ = rgb.shape
+    q = max(1, w // max_w)
+    hh, ww = h // q, w // q
+    a = rgb[: hh * q, : ww * q].reshape(hh, q, ww, q, 3).mean(axis=(1, 3))
+    mask = np.abs(a - np.median(a, axis=1, keepdims=True)).max(axis=2) > 0.13
+    mask[: int(hh * 0.07)] = False               # foundation strip
+    mask[int(math.ceil(hh * 0.97)):] = False     # eave trim
+
+    openings = []
+    for sy, sx in zip(*np.nonzero(mask)):
+        if not mask[sy, sx]:
+            continue
+        mask[sy, sx] = False
+        stack, n = [(int(sy), int(sx))], 0
+        y0 = y1 = int(sy)
+        x0 = x1 = int(sx)
+        while stack:
+            y, x = stack.pop()
+            n += 1
+            y0, y1, x0, x1 = min(y0, y), max(y1, y), min(x0, x), max(x1, x)
+            for ny in range(max(0, y - 1), min(hh, y + 2)):
+                for nx in range(max(0, x - 1), min(ww, x + 2)):
+                    if mask[ny, nx]:
+                        mask[ny, nx] = False
+                        stack.append((ny, nx))
+        bw, bh = x1 - x0 + 1, y1 - y0 + 1
+        if (0.045 <= bh / hh <= 0.55 and 0.012 <= bw / ww <= 0.45
+                and 0.25 <= bw / bh <= 4.5 and n >= 0.45 * bw * bh):
+            openings.append((y0 / hh, (y1 + 1) / hh, x0 / ww, (x1 + 1) / ww))
+    return openings
+
+
+def opening_rows(openings) -> list[list[tuple[float, float, float, float]]]:
+    """Group openings bottom-to-top into the longest chain of vertically disjoint rows: one row per visible storey."""
+    rows, top = [], -1.0
+    for o in sorted(openings, key=lambda o: o[1]):
+        if o[0] >= top + 0.03:
+            rows.append([o])
+            top = o[1]
+        else:
+            rows[-1].append(o)
+    return rows
+
+
+def _storey_cut_v(openings, rows, keep_rows: int, tex_storeys: int) -> float:
+    """V above which the surplus storeys are cut off, placed where it slices the fewest openings."""
+    if len(rows) <= keep_rows:
+        return max(MIN_KEEP_V, keep_rows / float(tex_storeys))    # storey count known from notes only
+    lo = rows[keep_rows - 1][0][1] + 0.01
+    hi = max(lo, rows[keep_rows][0][0] - 0.01)
+    mid = 0.5 * (lo + hi)
+    cands = [lo + (hi - lo) * i / 12.0 for i in range(13)]
+    best = min(cands, key=lambda v: (sum(o[0] < v < o[1] for o in openings), abs(v - mid)))
+    return min(1.0, max(MIN_KEEP_V, best))
+
+
+def _pick_u_window(openings, keep_u: float, v_hi: float) -> float:
+    """Left edge of a `keep_u` wide crop that slices the fewest openings, then shows the most, then is most central."""
+    vis = [o for o in openings if o[0] < v_hi]
+    slack = 1.0 - keep_u
+
+    def cost(u):
+        sliced = sum((o[2] < u < o[3]) or (o[2] < u + keep_u < o[3]) for o in vis)
+        inside = sum(o[2] >= u and o[3] <= u + keep_u for o in vis)
+        return (sliced, -inside, abs(u - 0.5 * slack))
+
+    return min((slack * i / 40.0 for i in range(41)), key=cost)
+
+
+def plan_facade_uv(tex_ar: float, openings, note_storeys: int, wall_w: float, wall_h: float) -> dict:
+    """
+    Fit one texture to a wall_w x wall_h wall.
+      - Too many storeys for the wall: keep the ground-up rows that fit and magnify U and V alike.
+      - Wall narrower than the texture: crop U. Wall wider: repeat the texture.
+    Returned `stretch` is the remaining horizontal/vertical scale ratio, 1.0 = undistorted.
+    """
+    rows = opening_rows(openings)
+    tex_storeys = max(1, len(rows), note_storeys)
+    fit_storeys = max(1, int(round(wall_h / STOREY_M)))
+    v_hi = 1.0
+    if tex_storeys > fit_storeys:
+        ground = sorted(o[1] - o[0] for o in rows[0]) if rows else []
+        if not ground or ground[len(ground) // 2] * wall_h < HUMAN_OPENING_M:
+            v_hi = _storey_cut_v(openings, rows, fit_storeys, tex_storeys)
+
+    ratio = (wall_w / wall_h) / (max(tex_ar, 0.1) / v_hi)
+    n_tiles = max(1, int(math.ceil(ratio / MAX_STRETCH - 1e-6)))
+    ratio /= n_tiles
+    u_lo, u_hi = 0.0, 1.0
+    if ratio < 0.88:
+        u_lo = _pick_u_window(openings, ratio, v_hi)
+        u_hi = u_lo + ratio
+        ratio = 1.0
+    return {
+        "u_lo": u_lo, "u_hi": u_hi, "v_hi": v_hi, "n_tiles": n_tiles, "stretch": ratio,
+        "tex_storeys": tex_storeys, "fit_storeys": fit_storeys, "storey_cropped": v_hi < 1.0,
+    }
+
+
+# =============================================================================
 # GEOMETRY & UV PROJECTION HELPERS
 # =============================================================================
 
@@ -361,15 +538,29 @@ def _extract_outer_ring(geom):
 # STEP 1: COLLECT VERIFIED FACADES (HERO_FACADE_MAP + OVERNIGHT QUEUE)
 # =============================================================================
 
-def collect_verified_facades(qc_min: float):
+def load_hero_exclusions(extra_ids: str = "") -> dict[str, str]:
+    """BLDG_ID -> label for every building that has, or will get, a real 3D model."""
+    excl = dict(V16_HERO_EXCLUSIONS)
+    if HERO_EXCLUSIONS_JSON.exists():
+        data = json.loads(HERO_EXCLUSIONS_JSON.read_text())
+        excl.update(data if isinstance(data, dict) else {str(b): "v16_hero_exclusions.json" for b in data})
+    excl.update({b.strip(): "--exclude-ids" for b in extra_ids.split(",") if b.strip()})
+    return excl
+
+
+def collect_verified_facades(qc_min: float, exclusions: dict | None = None):
     """
     Collect all verified buildings from HERO_FACADE_MAP + `"status": "done"` entries
-    in `data/overnight_facade_queue.json`, skipping missing albedos or `qc_score < qc_min`.
+    in `data/overnight_facade_queue.json`, skipping 3D hero buildings, missing albedos or `qc_score < qc_min`.
     """
+    exclusions = exclusions or {}
     facade_map = {}
-    stats = {"hero": 0, "queue_added": 0, "skipped_qc": 0, "skipped_missing": 0}
+    stats = {"hero": 0, "queue_added": 0, "skipped_qc": 0, "skipped_missing": 0, "skipped_3d_hero": 0}
 
     for bid, (tex_id, fdir, tile_w) in HERO_FACADE_MAP.items():
+        if bid in exclusions:
+            stats["skipped_3d_hero"] += 1
+            continue
         if (AI_DIR / f"{tex_id}_albedo.png").exists():
             facade_map[bid] = (tex_id, fdir, tile_w, "hero", None)
             stats["hero"] += 1
@@ -385,6 +576,10 @@ def collect_verified_facades(qc_min: float):
                 continue
             bid = str(it.get("id") or "")
             if not bid or bid in facade_map:
+                continue
+            if bid in exclusions:
+                # Hero-map buildings were already counted above
+                stats["skipped_3d_hero"] += bid not in HERO_FACADE_MAP
                 continue
             qc = it.get("qc_score")
             if qc is not None and float(qc) < qc_min:
@@ -500,6 +695,7 @@ def pack_gpu_atlases(
                 "crop_h": ch,
                 "tex_ar": tex_ar,
                 "has_normal": nor_p.exists(),
+                "openings": [[round(c, 4) for c in o] for o in detect_openings(alb_crop)],
             }
 
         alb_out = atlas_dir / f"atlas_{a_idx:02d}_albedo.png"
@@ -587,11 +783,13 @@ def main():
     )
 
     # 1. Collect all verified facades (HERO_FACADE_MAP + queue done with qc >= qc_min)
-    facade_map, col_stats = collect_verified_facades(args.qc_min)
+    exclusions = load_hero_exclusions(args.exclude_ids)
+    facade_map, col_stats = collect_verified_facades(args.qc_min, exclusions)
     print(
         f"  Collected {len(facade_map)} verified buildings "
         f"(hero={col_stats['hero']}, queue={col_stats['queue_added']}, "
-        f"skipped_qc={col_stats['skipped_qc']}, skipped_missing={col_stats['skipped_missing']})",
+        f"skipped_qc={col_stats['skipped_qc']}, skipped_missing={col_stats['skipped_missing']}, "
+        f"skipped_3d_hero={col_stats['skipped_3d_hero']})",
         flush=True,
     )
     if not facade_map:
@@ -681,6 +879,7 @@ def main():
 
     total_quads = 0
     total_tiled_subdivs = 0
+    n_storey_cropped = n_repeated = n_lifted = 0
     mapped_count = 0
     building_manifest = []
     verbose = args.verbose or (len(matched_buildings) <= 40)
@@ -695,6 +894,9 @@ def main():
         tile_w = b["tile_w"]
 
         slot = slot_lookup[tex_id]
+        openings = slot["openings"]
+        notes = _load_override_notes(bid)
+        note_storeys = storeys_from_notes(notes)
         su0, sv0, su1, sv1 = slot["u0"], slot["v0"], slot["u1"], slot["v1"]
         su_span = su1 - su0
         sv_span = sv1 - sv0
@@ -713,6 +915,15 @@ def main():
         is_sf = ("single family" in use) or ("residential" in use and "multi" not in use)
         is_pitched = ("pitch" in roof_type or "shingle" in roof_type or (is_sf and max_h <= 11.5)) and max_h >= 3.2
         z_eave_h = max(2.8, avg_h * 0.88) if is_pitched else max(3.0, avg_h)
+
+        bldg_storeys, storey_src = detect_building_storeys(p, notes)
+        lifted = False
+        if args.lift_eaves and bldg_storeys > 1:
+            want = min(bldg_storeys, MAX_STOREYS) * STOREY_M
+            if max_h_ft and max_h_ft > 3.0:
+                want = min(want, float(max_h_ft) * FT_TO_M)
+            lifted = want > z_eave_h
+            z_eave_h = max(z_eave_h, want)
 
         corner_zs = [dem.sample(x, y) for x, y in ring]
         z_ground = sum(corner_zs) / len(corner_zs)
@@ -747,6 +958,17 @@ def main():
         local_mi = _get_chunk_local_mat(gr, gc, slot["atlas_idx"])
         bldg_quads = 0
 
+        def _add_quad(px0, py0, px1, py1, nx, ny, au0, au1, av1):
+            ox, oy = nx * OUTWARD_OFFSET_M, ny * OUTWARD_OFFSET_M
+            face = bm.faces.new((
+                bm.verts.new((px0 + ox, py0 + oy, z_bot)), bm.verts.new((px1 + ox, py1 + oy, z_bot)),
+                bm.verts.new((px1 + ox, py1 + oy, z_top)), bm.verts.new((px0 + ox, py0 + oy, z_top)),
+            ))
+            face.material_index = local_mi
+            for loop, uv in zip(face.loops, ((au0, sv0), (au1, sv0), (au1, av1), (au0, av1))):
+                loop[uv_lay].uv = uv
+
+        plans = []
         if tile_w is None:
             # Continuous stepped-front multi-segment UV mapping across ALL 4 cardinal directions!
             if fdir == "E":
@@ -786,125 +1008,59 @@ def main():
                 span_m = max(1.0, s_max - s_min)
                 s_fn = lambda px, py: (px - s_min) / span_m
 
-            # Exact V9 aspect-ratio preservation using pre-pack cropped aspect ratio `tex_ar`
-            wall_ar = span_m / H_wall
-            ratio = wall_ar / max(tex_ar, 0.1)
-            if ratio < 0.88:
-                keep_u = max(0.72, (wall_ar / tex_ar) * 1.12)
-                u_pad = 0.5 * (1.0 - keep_u)
-                u_lo, u_hi = u_pad, 1.0 - u_pad
-                v_lo, v_hi = 0.0, 1.0
-                uv_mode = f"SPAN_CROP_U ({keep_u*100:.0f}%)"
-            elif ratio > 1.18:
-                u_lo, u_hi = 0.0, 1.0
-                keep_v = max(0.80, (tex_ar / wall_ar) * 1.14)
-                v_pad = 1.0 - keep_v
-                v_lo, v_hi = v_pad * 0.15, 1.0 - v_pad * 0.85
-                uv_mode = f"SPAN_FIT_W (ratio={ratio:.2f})"
-            else:
-                u_lo, u_hi, v_lo, v_hi = 0.0, 1.0, 0.0, 1.0
-                uv_mode = f"EXACT 1:1 ({ratio:.2f})"
-
-            # Remap local V into atlas slot [sv0, sv1]
-            av0 = sv0 + sv_span * v_lo
-            av1 = sv0 + sv_span * v_hi
+            plan = plan_facade_uv(tex_ar, openings, note_storeys, span_m, H_wall)
+            plans.append(plan)
+            n_tiles = plan["n_tiles"]
+            av1 = sv0 + sv_span * plan["v_hi"]
 
             for L, x0, y0, x1, y1, nx, ny in front_edges:
                 s0 = max(0.0, min(1.0, s_fn(x0, y0)))
                 s1 = max(0.0, min(1.0, s_fn(x1, y1)))
-                au0 = su0 + su_span * (u_lo + (u_hi - u_lo) * s0)
-                au1 = su0 + su_span * (u_lo + (u_hi - u_lo) * s1)
-
-                ox, oy = nx * OUTWARD_OFFSET_M, ny * OUTWARD_OFFSET_M
-                v_bl = bm.verts.new((x0 + ox, y0 + oy, z_bot))
-                v_br = bm.verts.new((x1 + ox, y1 + oy, z_bot))
-                v_tr = bm.verts.new((x1 + ox, y1 + oy, z_top))
-                v_tl = bm.verts.new((x0 + ox, y0 + oy, z_top))
-                try:
-                    face = bm.faces.new((v_bl, v_br, v_tr, v_tl))
-                    face.material_index = local_mi
-                    face.loops[0][uv_lay].uv = (au0, av0)
-                    face.loops[1][uv_lay].uv = (au1, av0)
-                    face.loops[2][uv_lay].uv = (au1, av1)
-                    face.loops[3][uv_lay].uv = (au0, av1)
+                # Split the edge wherever a repeat starts so every quad stays inside its atlas slot
+                ts = [0.0, 1.0]
+                if abs(s1 - s0) > 1e-6:
+                    ts += [t for t in ((k / n_tiles - s0) / (s1 - s0) for k in range(1, n_tiles)) if 1e-4 < t < 1.0 - 1e-4]
+                ts.sort()
+                for ta, tb in zip(ts, ts[1:]):
+                    sa_, sb_ = s0 + (s1 - s0) * ta, s0 + (s1 - s0) * tb
+                    k = min(n_tiles - 1, int(0.5 * (sa_ + sb_) * n_tiles))
+                    au0, au1 = (
+                        su0 + su_span * (plan["u_lo"] + (plan["u_hi"] - plan["u_lo"]) * max(0.0, min(1.0, sv * n_tiles - k)))
+                        for sv in (sa_, sb_)
+                    )
+                    _add_quad(x0 + (x1 - x0) * ta, y0 + (y1 - y0) * ta, x0 + (x1 - x0) * tb, y0 + (y1 - y0) * tb,
+                              nx, ny, au0, au1, av1)
                     bldg_quads += 1
                     total_quads += 1
-                except ValueError:
-                    pass
-
-            if verbose:
-                print(
-                    f"  [Chunk_{gr}_{gc} A{slot['atlas_idx']:02d} s{slot['slot_idx']:02d}] "
-                    f"{bid:18s} ({b['addr'][:22]:22s}) span={span_m:5.1f}x{H_wall:4.1f}m "
-                    f"({len(front_edges)} segs, fdir={fdir:2s}) -> {uv_mode}",
-                    flush=True,
-                )
         else:
-            # Wide horizontally-tiled commercial/apartment wall -> subdivide into EXACT tile quads!
-            # Every sub-quad stays 100% inside [su0, su1] x [sv0, sv1] -> ZERO repeat-wrapping bleed!
-            step_w = max(tile_w, 4.0)
-            edge_tile_summary = []
+            # Wide commercial/apartment walls: every edge is fitted alone and repeats the texture at its own aspect ratio
             for L, x0, y0, x1, y1, nx, ny in matched_edges:
-                ox, oy = nx * OUTWARD_OFFSET_M, ny * OUTWARD_OFFSET_M
-                if L < step_w * 0.72:
-                    # Narrow alcove / side-return segment: 1 quad with center-cropped U span (no horizontal squash)
-                    keep_u = max(0.35, min(1.0, L / step_w))
-                    u_pad = 0.5 * (1.0 - keep_u)
-                    au0 = su0 + su_span * u_pad
-                    au1 = su0 + su_span * (1.0 - u_pad)
-                    v_bl = bm.verts.new((x0 + ox, y0 + oy, z_bot))
-                    v_br = bm.verts.new((x1 + ox, y1 + oy, z_bot))
-                    v_tr = bm.verts.new((x1 + ox, y1 + oy, z_top))
-                    v_tl = bm.verts.new((x0 + ox, y0 + oy, z_top))
-                    try:
-                        face = bm.faces.new((v_bl, v_br, v_tr, v_tl))
-                        face.material_index = local_mi
-                        face.loops[0][uv_lay].uv = (au0, sv0)
-                        face.loops[1][uv_lay].uv = (au1, sv0)
-                        face.loops[2][uv_lay].uv = (au1, sv1)
-                        face.loops[3][uv_lay].uv = (au0, sv1)
-                        bldg_quads += 1
-                        total_quads += 1
-                    except ValueError:
-                        pass
-                    edge_tile_summary.append(f"{L:.1f}m(1c)")
-                else:
-                    n_tiles = max(1, int(round(L / step_w)))
-                    for k in range(n_tiles):
-                        t0_f = k / float(n_tiles)
-                        t1_f = (k + 1) / float(n_tiles)
-                        px0 = x0 + (x1 - x0) * t0_f + ox
-                        py0 = y0 + (y1 - y0) * t0_f + oy
-                        px1 = x0 + (x1 - x0) * t1_f + ox
-                        py1 = y0 + (y1 - y0) * t1_f + oy
-                        v_bl = bm.verts.new((px0, py0, z_bot))
-                        v_br = bm.verts.new((px1, py1, z_bot))
-                        v_tr = bm.verts.new((px1, py1, z_top))
-                        v_tl = bm.verts.new((px0, py0, z_top))
-                        try:
-                            face = bm.faces.new((v_bl, v_br, v_tr, v_tl))
-                            face.material_index = local_mi
-                            face.loops[0][uv_lay].uv = (su0, sv0)
-                            face.loops[1][uv_lay].uv = (su1, sv0)
-                            face.loops[2][uv_lay].uv = (su1, sv1)
-                            face.loops[3][uv_lay].uv = (su0, sv1)
-                            bldg_quads += 1
-                            total_quads += 1
-                            total_tiled_subdivs += 1
-                        except ValueError:
-                            pass
-                    edge_tile_summary.append(f"{L:.1f}m(x{n_tiles})")
+                plan = plan_facade_uv(tex_ar, openings, note_storeys, L, H_wall)
+                plans.append(plan)
+                n_tiles = plan["n_tiles"]
+                for k in range(n_tiles):
+                    ta, tb = k / float(n_tiles), (k + 1) / float(n_tiles)
+                    _add_quad(x0 + (x1 - x0) * ta, y0 + (y1 - y0) * ta, x0 + (x1 - x0) * tb, y0 + (y1 - y0) * tb, nx, ny,
+                              su0 + su_span * plan["u_lo"], su0 + su_span * plan["u_hi"], sv0 + sv_span * plan["v_hi"])
+                    bldg_quads += 1
+                    total_quads += 1
+                    total_tiled_subdivs += n_tiles > 1
 
-            if verbose:
-                print(
-                    f"  [Chunk_{gr}_{gc} A{slot['atlas_idx']:02d} s{slot['slot_idx']:02d}] "
-                    f"{bid:18s} ({b['addr'][:22]:22s}) TILED(tile_w={tile_w:.1f}m, fdir={fdir:2s}) -> "
-                    f"{bldg_quads} quads [{', '.join(edge_tile_summary)}]",
-                    flush=True,
-                )
+        main_plan = max(plans, key=lambda pl: pl["n_tiles"])
+        if verbose:
+            print(
+                f"  [Chunk_{gr}_{gc} A{slot['atlas_idx']:02d} s{slot['slot_idx']:02d}] "
+                f"{bid:18s} ({b['addr'][:22]:22s}) H={H_wall:4.1f}m fdir={fdir:2s} -> {bldg_quads} quads, "
+                f"storeys tex={main_plan['tex_storeys']} fit={main_plan['fit_storeys']} bldg={bldg_storeys} ({storey_src}), "
+                f"keep_v={main_plan['v_hi']:.2f}, repeats={main_plan['n_tiles']}, stretch={main_plan['stretch']:.2f}",
+                flush=True,
+            )
 
         if bldg_quads > 0:
             mapped_count += 1
+            n_storey_cropped += main_plan["storey_cropped"]
+            n_repeated += main_plan["n_tiles"] > 1
+            n_lifted += lifted
             chunk_bldg_counts[gr][gc] += 1
             building_manifest.append({
                 "id": bid,
@@ -918,7 +1074,20 @@ def main():
                 "quads": bldg_quads,
                 "source": b["source"],
                 "qc_score": b["qc_score"],
+                "bldg_storeys": bldg_storeys,
+                "storey_source": storey_src,
+                "tex_storeys": main_plan["tex_storeys"],
+                "fit_storeys": main_plan["fit_storeys"],
+                "keep_v": round(main_plan["v_hi"], 3),
+                "repeats": main_plan["n_tiles"],
+                "stretch": round(main_plan["stretch"], 3),
             })
+
+    print(
+        f"  V16 fit: {n_storey_cropped} storey-cropped, {n_repeated} repeated across wide walls, {n_lifted} eaves lifted, "
+        f"{col_stats['skipped_3d_hero']} left to 3D heroes",
+        flush=True,
+    )
 
     # 5. Materialize non-empty AIChunk_r_c objects in the Blender scene
     chunk_objs = []
@@ -990,6 +1159,8 @@ def main():
             "qc_min": args.qc_min,
             "image_format": args.image_format,
             "outward_offset_m": OUTWARD_OFFSET_M,
+            "lift_eaves": args.lift_eaves,
+            "hero_exclusions": exclusions,
         },
         "bounds_xy": {"xmin": xmin, "ymin": ymin, "xmax": xmax, "ymax": ymax},
         "totals": {
@@ -1000,6 +1171,9 @@ def main():
             "total_quads": total_quads,
             "total_triangles": total_quads * 2,
             "tiled_subdiv_quads": total_tiled_subdivs,
+            "storey_cropped": n_storey_cropped,
+            "repeated_walls": n_repeated,
+            "eaves_lifted": n_lifted,
             "glb_bytes": glb_bytes,
             "v9_glb_bytes": v9_bytes,
         },

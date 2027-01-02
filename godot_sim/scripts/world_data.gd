@@ -23,6 +23,66 @@ const ROAD_CLEARANCE_M := 0.11       # asphalt above the bare DEM where the road
 const ROAD_SEARCH_M := 0.9
 const ROAD_CORE_M := 300.0           # road chunks this close to Station 9 are made ready at boot
 
+## OSM-verified Portland FMA 09 local E-W street grid: [gz_center, gx_min, gx_max, pbot_name]
+const _FMA9_EW_GRID: Array[Array] = [
+	[-963.5, -1050.0, 1050.0, "SE STARK ST"],
+	[-883.3, -1050.0, 1050.0, "SE WASHINGTON ST"],
+	[-804.3, -1050.0, 1050.0, "SE ALDER ST"],
+	[-725.7, -1050.0, 1050.0, "SE MORRISON ST"],
+	[-654.0, -1050.0, 1050.0, "SE BELMONT ST"],
+	[-566.3, -1050.0, 1050.0, "SE YAMHILL ST"],
+	[-486.7, -1050.0, 1050.0, "SE TAYLOR ST"],
+	[-407.9, -1050.0, 1050.0, "SE SALMON ST"],
+	[-326.9, -1050.0, 1050.0, "SE MAIN ST"],
+	[-247.4, -1050.0, 1050.0, "SE MADISON ST"],
+	[-156.2, -1050.0, 1050.0, "SE HAWTHORNE BLVD"],
+	[ -76.3,  -300.0, 1050.0, "SE CLAY ST"],
+	[ -17.1, -1050.0, 1050.0, "SE MARKET ST"],
+	[  64.0,  -300.0, 1050.0, "SE MILL ST"],
+	[ 127.5, -1050.0, 1050.0, "SE STEPHENS ST"],
+	[ 205.0, -1050.0, 1050.0, "SE HARRISON ST"],
+	[ 288.0, -1050.0, 1050.0, "SE LINCOLN ST"],
+	[ 364.0, -1050.0, 1050.0, "SE GRANT ST"],
+	[ 423.0,  -600.0,  180.0, "SE GRANT CT"],
+	[ 480.0, -1050.0, 1050.0, "SE SHERMAN ST"],
+	[ 570.0, -1050.0, 1050.0, "SE CARUTHERS ST"],
+	[ 649.6, -1050.0, 1050.0, "SE DIVISION ST"],
+	[ 732.0,  -200.0, 1050.0, "SE IVON ST"],
+	[ 806.0, -1050.0, 1050.0, "SE CLINTON ST"],
+	[ 890.0, -1050.0, 1050.0, "SE TAGGART ST"],
+	[ 972.0, -1050.0, 1050.0, "SE WOODWARD ST"],
+]
+
+## OSM-verified Portland FMA 09 local N-S avenue grid: [gx_center, gz_min, gz_max, pbot_name]
+const _FMA9_NS_GRID: Array[Array] = [
+	[-963.6, -1050.0, 1050.0, "SE 30TH AVE"],
+	[-884.0, -1050.0, 1050.0, "SE 31ST AVE"],
+	[-798.0, -1050.0, 1050.0, "SE 32ND AVE"],
+	[-726.0,  -430.0,  510.0, "SE 32ND PL"],
+	[-673.0, -1050.0, 1050.0, "SE 33RD AVE"],
+	[-638.0,   630.0,  820.0, "SE 33RD PL"],
+	[-562.0, -1050.0, 1050.0, "SE 34TH AVE"],
+	[-462.0, -1050.0, 1050.0, "SE 35TH AVE"],
+	[-408.0,  -175.0,  830.0, "SE 35TH PL"],
+	[-348.0,  -585.0,  830.0, "SE 36TH AVE"],
+	[-270.0, -1050.0, 1050.0, "SE 37TH AVE"],
+	[-153.0, -1050.0, 1050.0, "SE 38TH AVE"],
+	[  45.5,  -910.0, -645.0, "SE PEACOCK LN"],
+	[  82.0,  -675.0,  670.0, "SE 40TH AVE"],
+	[ 156.0, -1050.0, 1050.0, "SE 41ST AVE"],
+	[ 231.0, -1050.0, 1050.0, "SE 42ND AVE"],
+	[ 338.0, -1050.0, 1050.0, "SE 43RD AVE"],
+	[ 407.0, -1050.0, 1050.0, "SE 44TH AVE"],
+	[ 481.0, -1050.0, 1050.0, "SE 45TH AVE"],
+	[ 562.5, -1050.0, 1050.0, "SE 46TH AVE"],
+	[ 638.0, -1050.0, 1050.0, "SE 47TH AVE"],
+	[ 711.5, -1050.0, 1050.0, "SE 48TH AVE"],
+	[ 771.0, -1050.0, 1050.0, "SE 49TH AVE"],
+	[ 865.0, -1050.0, 1050.0, "SE 50TH AVE"],
+	[ 945.0, -1050.0, 1050.0, "SE 51ST AVE"],
+	[ 985.0, -1050.0, 1050.0, "SE 52ND AVE"],
+]
+
 var st9_z0: float = 48.60
 var chavez_x: float = -36.03
 
@@ -289,6 +349,146 @@ func find_nearest_street(gx: float, gz: float) -> String:
 			best_d2 = d2
 			best_name = str(s[2])
 	return best_name
+
+
+## Format any OSM street name into authentic uppercase Portland PBOT D3-1 street-blade format
+## (e.g. "Southeast César E. Chávez Boulevard" -> "SE CESAR E CHAVEZ BLVD").
+static func format_pbot_street_name(raw: String) -> String:
+	var s := raw.strip_edges()
+	if s.is_empty():
+		return ""
+	# Strip common diacritics so FHWA uppercase lettering renders cleanly everywhere
+	for pair: Array in [
+		["é", "e"], ["É", "E"], ["á", "a"], ["Á", "A"], ["í", "i"], ["Í", "I"],
+		["ó", "o"], ["Ó", "O"], ["ú", "u"], ["Ú", "U"], ["ñ", "n"], ["Ñ", "N"],
+	]:
+		s = s.replace(String(pair[0]), String(pair[1]))
+	s = s.replace(".", "").to_upper()
+	while "  " in s:
+		s = s.replace("  ", " ")
+	for pref: Array in [
+		["SOUTHEAST ", "SE "], ["NORTHEAST ", "NE "], ["SOUTHWEST ", "SW "], ["NORTHWEST ", "NW "],
+		["EAST ", "E "], ["WEST ", "W "], ["NORTH ", "N "], ["SOUTH ", "S "],
+	]:
+		var p_from := String(pref[0])
+		if s.begins_with(p_from):
+			s = String(pref[1]) + s.substr(p_from.length())
+			break
+	for suf: Array in [
+		[" BOULEVARD FRONTAGE ROAD", " BLVD"],
+		[" BOULEVARD", " BLVD"], [" AVENUE", " AVE"], [" STREET", " ST"],
+		[" ROAD", " RD"], [" DRIVE", " DR"], [" PLACE", " PL"],
+		[" COURT", " CT"], [" LANE", " LN"], [" CIRCLE", " CIR"], [" TERRACE", " TER"],
+	]:
+		var s_from := String(suf[0])
+		if s.ends_with(s_from):
+			s = s.substr(0, s.length() - s_from.length()) + String(suf[1])
+			break
+	return s
+
+
+static func _is_ns_street_name(pbot_name: String) -> bool:
+	if "CHAVEZ" in pbot_name or "PEACOCK" in pbot_name or "LAURELHURST" in pbot_name:
+		return true
+	var parts := pbot_name.split(" ", false)
+	if parts.size() >= 2:
+		var tok := parts[1]
+		if tok.length() > 0:
+			var c := tok.unicode_at(0)
+			if c >= 48 and c <= 57:
+				return true
+	return false
+
+
+## Resolve authentic Portland PBOT [ew_street, ns_street] uppercase blade pair for any world (x, z).
+## Combines OSM arterial polylines (`traffic_lanes`), `street_names`, and the verified FMA 09 residential grid.
+func get_intersection_street_pair(x: float, z: float) -> Array[String]:
+	var best_ew_d := 1e18
+	var best_ew := ""
+	var best_ns_d := 1e18
+	var best_ns := ""
+
+	# 1. Exact OSM arterial/collector polylines from sim_runtime.json (covers full 4 km x 4 km FMA 09)
+	for lane in traffic_lanes:
+		if not (lane is Dictionary):
+			continue
+		var raw_nm := str(lane.get("name", ""))
+		if raw_nm.is_empty():
+			continue
+		var nm := format_pbot_street_name(raw_nm)
+		if nm.is_empty():
+			continue
+		var pts: Array = lane.get("pts", [])
+		if pts.size() < 2:
+			continue
+		var ns := _is_ns_street_name(nm)
+		for i in range(pts.size() - 1):
+			var p0: Array = pts[i]
+			var p1: Array = pts[i + 1]
+			var ax := float(p0[0])
+			var az := float(p0[1])
+			var dx := float(p1[0]) - ax
+			var dz := float(p1[1]) - az
+			var l2 := dx * dx + dz * dz
+			var t := 0.0 if l2 < 1e-9 else clampf(((x - ax) * dx + (z - az) * dz) / l2, 0.0, 1.0)
+			var px := ax + dx * t
+			var pz := az + dz * t
+			var d := sqrt((x - px) * (x - px) + (z - pz) * (z - pz))
+			if ns:
+				if d < best_ns_d:
+					best_ns_d = d
+					best_ns = nm
+			else:
+				if d < best_ew_d:
+					best_ew_d = d
+					best_ew = nm
+
+	# 2. Verified Portland FMA 09 residential + arterial local street grid (within +/-1050 m core)
+	if absf(x) <= 1050.0 and absf(z) <= 1050.0:
+		# Curved SE Cesar E Chavez Blvd centerline (bridges gap near Station 9 hero pad)
+		var chavez_x_at_z := chavez_x + 0.019 * z
+		var d_ch := absf(x - chavez_x_at_z)
+		if d_ch < best_ns_d:
+			best_ns_d = d_ch
+			best_ns = "SE CESAR E CHAVEZ BLVD"
+		for row: Array in _FMA9_EW_GRID:
+			if x < float(row[1]) - 20.0 or x > float(row[2]) + 20.0:
+				continue
+			var d := absf(z - float(row[0]))
+			if d < best_ew_d:
+				best_ew_d = d
+				best_ew = String(row[3])
+		for row: Array in _FMA9_NS_GRID:
+			if z < float(row[1]) - 20.0 or z > float(row[2]) + 20.0:
+				continue
+			var d := absf(x - float(row[0]))
+			if d < best_ns_d:
+				best_ns_d = d
+				best_ns = String(row[3])
+
+	# 3. Fallback / reinforcement from sim_runtime.json `street_names` for outer corridors
+	if best_ew_d > 80.0 or best_ns_d > 80.0 or best_ew.is_empty() or best_ns.is_empty():
+		for s in street_names:
+			var nm := format_pbot_street_name(str(s[2]))
+			if nm.is_empty():
+				continue
+			var dx := float(s[0]) - x
+			var dz := float(s[1]) - z
+			var d := sqrt(dx * dx + dz * dz)
+			if _is_ns_street_name(nm):
+				if d < best_ns_d:
+					best_ns_d = d
+					best_ns = nm
+			else:
+				if d < best_ew_d:
+					best_ew_d = d
+					best_ew = nm
+
+	if best_ew.is_empty():
+		best_ew = "SE HAWTHORNE BLVD"
+	if best_ns.is_empty() or best_ns == best_ew:
+		best_ns = "SE CESAR E CHAVEZ BLVD" if best_ew != "SE CESAR E CHAVEZ BLVD" else "SE HAWTHORNE BLVD"
+	return [best_ew, best_ns]
 
 
 func find_fire_block(gx: float, gz: float) -> String:

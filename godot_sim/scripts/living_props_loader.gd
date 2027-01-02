@@ -55,6 +55,16 @@ func build_from_json(json_path: String = "res://data/living_city_props.json") ->
 	for spec: Array in PROP_SPECS:
 		var prop: String = spec[0]
 		var items: Array = table.get(prop, [])
+		if prop == "traffic_cone_orange" and not items.is_empty():
+			# V16: keep Station 9's open rear drive-through Bay 1 rollout lane clear of stray cones!
+			var filtered: Array = []
+			for it in items:
+				if typeof(it) == TYPE_ARRAY and (it as Array).size() >= 3:
+					var ix := float(it[0]); var iz := float(it[2])
+					if ix >= 2.5 and ix <= 16.5 and iz >= -7.8 and iz <= -1.4:
+						continue
+				filtered.append(it)
+			items = filtered
 		if items.is_empty():
 			continue
 		var mesh: Mesh = _load_mesh(ASSET_DIR + prop + ".glb")

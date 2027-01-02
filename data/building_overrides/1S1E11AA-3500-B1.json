@@ -1,0 +1,16 @@
+{
+  "source": "M1_Ultra_Qwen25VL_Overnight",
+  "siding_slot": 3,
+  "roof_slot": 0,
+  "notes": "The main building has a red brick facade with cream-colored window frames and a black awning.",
+  "v15_street_details": {
+    "sign_text": "OPEN",
+    "business_category": "restaurant",
+    "awning_color": "black",
+    "yard_groundcover": "concrete",
+    "shrub_density": 0.3,
+    "has_porch": false,
+    "has_parking_lot": false,
+    "storefront_glass": false
+  }
+}

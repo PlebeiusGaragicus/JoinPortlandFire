@@ -6,26 +6,26 @@ extends Node3D
 ## SE Hawthorne Blvd -> Station 9 (1706 SE 39th, strictly preserved) -> SE Division St -> SE Powell Blvd.
 ##
 ## Features:
-##   - 43 distinct named storefronts anchored flush to real PortlandMaps footprints (building_obbs / walkin_colliders)
-##   - Reads data/building_overrides/*.json (v15_street_details: sign_text, business_category, awning_color,
-##     storefront_glass) and optional data/osm_parking_and_pois.json, with curated real SE 39th/Chavez catalog
+##   - Only verified real businesses (see CHAVEZ_SHOPS), anchored flush to real PortlandMaps footprints
+##     (building_obbs / walkin_colliders). Every other building on Chavez keeps its plain facade.
+##   - Reads awning_color from data/building_overrides/*.json. Names never come from there: the sign_text values
+##     are machine-read from Street View and often wrong.
 ##   - Crisp 3D fascia signboards with gooseneck lamps & LED halos + double-sided projecting neon blade signs
 ##   - Striped/solid sloped fabric awnings & sidewalk A-frame chalkboard menus (strictly validated off asphalt)
 ##   - Dark-tinted mullioned storefront glazing revealing richly furnished 3D commercial interiors per category
 ##     (cafe, bakery, pub, ramen, taqueria, deli, market, books, bikes, hardware, florist, pharmacy, vet,
-##      dental, barber, cleaners, auto, retail) — zero hollow grey boxes!
+##      dental, barber, cleaners, auto, bank, library, clinic, retail) — zero hollow grey boxes!
 ##   - Ultra-low draw calls (<= 27 batched MultiMesh/ArrayMesh draws across 3 spatial zones), shadows OFF,
 ##     visibility cull 140 m for interior furniture & 280 m for exterior signs/awnings, night-reactive glow.
 ##
 ## Usage (main.gd):
 ##     var chavez_shops := ChavezRealBusinessesAndInteriors.new()
 ##     add_child(chavez_shops)
+##     chavez_shops.hero_replaced_bids = [ChavezRealBusinessesAndInteriors.CHASE_BID]   # only once a hero model stands there
 ##     chavez_shops.setup(world_data, weather_ctrl, v5_inst)
 
 const INSTANCES_PATH: String = "res://data/sim_v4_instances.json"
 const OVERRIDES_REL_DIR: String = "../data/building_overrides"
-const POIS_REL_PATH: String = "../data/osm_parking_and_pois.json"
-const POIS_RES_PATH: String = "res://data/osm_parking_and_pois.json"
 
 const EXTERIOR_CULL_M: float = 195.0
 const INTERIOR_CULL_M: float = 82.0
@@ -42,6 +42,10 @@ const FACE_WEST := Vector2(-1.0, 0.0)    # East-side Chavez building -> wall fac
 # Strict exclusion rectangles (world X/Z) so we NEVER overlap Station 9 or Hawthorne Fred Meyer!
 const STATION9_EXCLUSION := Rect2(-46.5, -36.0, 73.0, 58.0)     # 1706 SE 39th Ave & apparatus apron
 const FRED_MEYER_EXCLUSION := Rect2(-165.0, -256.0, 115.0, 92.0) # 3805 SE Hawthorne Blvd
+
+# Chase, SE corner of Hawthorne & Chavez (3902 SE Hawthorne Blvd).
+const CHASE_BID: String = "1S1E01DA-8500-B1"
+const CHASE_BLUE := Color(0.0, 0.369, 0.722)    # #005EB8
 
 # Palette constants
 const COL_WOOD := Color(0.44, 0.27, 0.14)
@@ -122,281 +126,112 @@ const ROAD_SEGS: Array[float] = [
 	-151.3, 967.4, 148.7, 967.5, 4.55,    -118.7, 1045.7, 152.1, 1048.2, 4.55,
 ]
 
-## 43 Curated Real-Footprint SE Cesar E. Chavez Blvd Storefronts (SE Oak/Stark -> Belmont -> Hawthorne -> Division -> Powell).
-## Each entry snaps analytically to the actual rotated OBB street-facing wall of its PortlandMaps building!
+## Verified SE Cesar E. Chavez Blvd businesses, north to south.
+## Rule for this list: the name AND address must appear in data/osm_parking_and_pois.json and in at least one
+## independent web source (audited 2027-01-01). Houses, apartments and buildings with no confirmed tenant get
+## no storefront at all. Never add a placeholder name here.
 ## Keys: name, addr, bid, bx, bz (OBB lookup center), dir (outward facing normal toward Chavez),
 ##       offset (meters along wall from center), w (bay width), cat (interior furnishing theme),
-##       blade (projecting neon text), board, ink, awn, stripe (bool), chalk (A-frame menu text)
+##       blade (projecting neon text, "" = none), chalk (A-frame text, "" = none), board, ink, awn, stripe,
+##       awning (optional, false = no fabric canopy),
+##       wall (optional [x, z, length] of the real street wall, where the rotated OBB overshoots it into the road)
 const CHAVEZ_SHOPS: Array[Dictionary] = [
-	# --- BLOCK 1: SE OAK & SE STARK ST (z = -1039 .. -830) ---
+	# --- SE STARK -> SE BELMONT ---
 	{
-		"name": "LAURELHURST BAKERY", "addr": "3908 SE Oak St", "bid": "1N1E36DD-9200-B1",
-		"bx": -33.7, "bz": -1038.7, "dir": FACE_WEST, "offset": 0.0, "w": 8.4,
-		"cat": "bakery", "blade": "BAKERY", "chalk": "SOURDOUGH\nPASTRIES",
-		"board": Color(0.56, 0.24, 0.14), "ink": Color(1.0, 0.94, 0.80), "awn": Color(0.66, 0.26, 0.14), "stripe": true,
+		"name": "JACKSONS", "addr": "3840 SE Stark St", "bid": "1S1E01AA-12900-B1",
+		"bx": -105.2, "bz": -935.2, "dir": FACE_EAST, "offset": 0.0, "w": 8.6,
+		"cat": "market", "blade": "", "chalk": "", "awning": false,
+		"board": Color(0.72, 0.08, 0.10), "ink": Color(1.0, 1.0, 1.0), "awn": Color(0.72, 0.08, 0.10), "stripe": false,
 	},
 	{
-		"name": "LAURELHURST CLEANERS", "addr": "442 SE 39th Ave", "bid": "1N1E36DD-11700-B1",
-		"bx": -31.9, "bz": -999.4, "dir": FACE_WEST, "offset": 0.0, "w": 7.4,
-		"cat": "cleaners", "blade": "CLEANERS", "chalk": "SAME DAY\nTAILORING",
-		"board": Color(0.14, 0.28, 0.44), "ink": Color(0.96, 0.96, 0.98), "awn": Color(0.18, 0.34, 0.52), "stripe": false,
-	},
-	{
-		"name": "STARK & 39TH ESPRESSO", "addr": "3910 SE Stark St", "bid": "1S1E01AA-4700-B1",
-		"bx": -30.5, "bz": -936.6, "dir": FACE_WEST, "offset": -5.8, "w": 7.8,
-		"cat": "cafe", "blade": "ESPRESSO", "chalk": "OAT LATTE\nCOLD BREW",
-		"board": Color(0.18, 0.11, 0.08), "ink": Color(1.0, 0.84, 0.48), "awn": Color(0.32, 0.18, 0.10), "stripe": true,
-	},
-	{
-		"name": "ROSE CITY FLORIST", "addr": "3910 SE Stark St", "bid": "1S1E01AA-4700-B1",
-		"bx": -30.5, "bz": -936.6, "dir": FACE_WEST, "offset": 5.8, "w": 7.6,
-		"cat": "florist", "blade": "FLOWERS", "chalk": "FRESH CUT\nBOUQUETS",
-		"board": Color(0.12, 0.32, 0.20), "ink": Color(1.0, 0.88, 0.82), "awn": Color(0.16, 0.42, 0.24), "stripe": true,
-	},
-	{
-		"name": "PORTLAND BICYCLE WORKS", "addr": "539 SE 39th Ave", "bid": "1S1E01AA-12800-B1",
-		"bx": -74.4, "bz": -907.2, "dir": FACE_EAST, "offset": -6.6, "w": 8.4,
-		"cat": "bikes", "blade": "BIKES", "chalk": "TUNE-UPS\nCOMMUTERS",
-		"board": Color(0.12, 0.13, 0.16), "ink": Color(1.0, 0.56, 0.14), "awn": Color(0.80, 0.32, 0.10), "stripe": false,
-	},
-	{
-		"name": "CHAVEZ HARDWARE & SUPPLY", "addr": "539 SE 39th Ave", "bid": "1S1E01AA-12800-B1",
-		"bx": -74.4, "bz": -907.2, "dir": FACE_EAST, "offset": 6.6, "w": 8.6,
-		"cat": "hardware", "blade": "HARDWARE", "chalk": "KEYS CUT\nPAINT MIX",
-		"board": Color(0.58, 0.10, 0.10), "ink": Color(0.98, 0.94, 0.84), "awn": Color(0.64, 0.12, 0.12), "stripe": true,
-	},
-	{
-		"name": "TABOR DENTAL CARE", "addr": "605 SE 39th Ave", "bid": "1S1E01AA-11800-B1",
-		"bx": -87.4, "bz": -857.6, "dir": FACE_EAST, "offset": -5.6, "w": 8.0,
-		"cat": "dental", "blade": "DENTAL", "chalk": "NEW PATIENTS\nWELCOME",
-		"board": Color(0.10, 0.36, 0.40), "ink": Color(0.94, 0.98, 0.98), "awn": Color(0.14, 0.44, 0.46), "stripe": false,
-	},
-	{
-		"name": "LAURELHURST OPTOMETRY", "addr": "605 SE 39th Ave", "bid": "1S1E01AA-11800-B1",
-		"bx": -87.4, "bz": -857.6, "dir": FACE_EAST, "offset": 5.6, "w": 7.6,
-		"cat": "retail", "blade": "EYEWEAR", "chalk": "EYE EXAMS\nFRAMES",
-		"board": Color(0.12, 0.16, 0.30), "ink": Color(0.98, 0.88, 0.54), "awn": Color(0.14, 0.22, 0.40), "stripe": true,
-	},
-
-	# --- BLOCK 2: SE MORRISON & SE BELMONT ST (z = -790 .. -540) ---
-	{
-		"name": "39TH AVE BARBERSHOP", "addr": "715 SE 39th Ave", "bid": "1S1E01AA-10100-B1",
-		"bx": -69.3, "bz": -769.4, "dir": FACE_EAST, "offset": 0.0, "w": 7.0,
-		"cat": "barber", "blade": "BARBER", "chalk": "WALK-INS\nHOT SHAVE",
-		"board": Color(0.10, 0.12, 0.18), "ink": Color(1.0, 0.84, 0.40), "awn": Color(0.72, 0.12, 0.14), "stripe": true,
-	},
-	{
-		"name": "MORRISON STREET DELI", "addr": "730 SE 39th Ave", "bid": "1S1E01AA-5700-B1",
-		"bx": -25.9, "bz": -747.7, "dir": FACE_WEST, "offset": 0.0, "w": 7.2,
-		"cat": "deli", "blade": "DELI", "chalk": "REUBEN\nSOUP CUP",
-		"board": Color(0.12, 0.30, 0.18), "ink": Color(1.0, 0.90, 0.60), "awn": Color(0.14, 0.38, 0.22), "stripe": true,
-	},
-	{
-		"name": "TWO BROTHERS BALKAN GRILL", "addr": "829 SE 39th Ave", "bid": "1S1E01AA-8600-B1",
-		"bx": -66.3, "bz": -664.9, "dir": FACE_EAST, "offset": 0.0, "w": 7.6,
-		"cat": "pub", "blade": "BALKAN BAR", "chalk": "CEVAPI\nFULL BAR",
+		"name": "TWO BROTHERS", "addr": "829 SE Cesar E Chavez Blvd", "bid": "1S1E01AA-8600-B1",
+		"bx": -66.3, "bz": -664.9, "dir": FACE_EAST, "offset": 0.0, "w": 7.6, "wall": [-57.8, -665.2, 8.6],
+		"cat": "pub", "blade": "BALKAN", "chalk": "CEVAPI",
 		"board": Color(0.34, 0.08, 0.10), "ink": Color(1.0, 0.84, 0.38), "awn": Color(0.46, 0.10, 0.12), "stripe": false,
 	},
+	# --- SE BELMONT -> SE HAWTHORNE ---
 	{
-		"name": "BELMONT CORNER MARKET", "addr": "3840 SE Belmont St", "bid": "1S1E01AA-6700-B1",
-		"bx": -69.1, "bz": -622.9, "dir": FACE_EAST, "offset": -5.8, "w": 8.2,
-		"cat": "market", "blade": "MARKET", "chalk": "LOCAL BEER\nGROCERIES",
-		"board": Color(0.10, 0.24, 0.54), "ink": Color(1.0, 0.94, 0.72), "awn": Color(0.12, 0.30, 0.62), "stripe": false,
+		"name": "ARCO", "addr": "3840 SE Belmont St", "bid": "1S1E01AA-6700-B1",
+		"bx": -69.1, "bz": -622.9, "dir": FACE_EAST, "offset": 0.0, "w": 8.6,
+		"cat": "market", "blade": "", "chalk": "", "awning": false,
+		"board": Color(0.05, 0.22, 0.56), "ink": Color(1.0, 1.0, 1.0), "awn": Color(0.05, 0.22, 0.56), "stripe": false,
 	},
 	{
-		"name": "CHAVEZ ESPRESSO BAR", "addr": "3840 SE Belmont St", "bid": "1S1E01AA-6700-B1",
-		"bx": -69.1, "bz": -622.9, "dir": FACE_EAST, "offset": 5.8, "w": 8.0,
-		"cat": "cafe", "blade": "COFFEE", "chalk": "POUR OVER\nCORTADO",
-		"board": Color(0.22, 0.12, 0.08), "ink": Color(1.0, 0.78, 0.36), "awn": Color(0.48, 0.26, 0.12), "stripe": true,
+		"name": "WALGREENS", "addr": "940 SE Cesar E Chavez Blvd", "bid": "1S1E01AA-2500-B1",
+		"bx": 59.1, "bz": -621.7, "dir": FACE_WEST, "offset": 0.0, "w": 9.0,
+		"cat": "pharmacy", "blade": "PHARMACY", "chalk": "", "awning": false,
+		"board": Color(0.96, 0.95, 0.93), "ink": Color(0.89, 0.09, 0.14), "awn": Color(0.89, 0.09, 0.14), "stripe": false,
 	},
 	{
-		"name": "SUNNYSIDE BOOKS & VINYL", "addr": "3862 SE Yamhill St", "bid": "1S1E01AD-1300-B1",
-		"bx": -61.3, "bz": -544.7, "dir": FACE_EAST, "offset": 0.0, "w": 8.2,
-		"cat": "books", "blade": "BOOKS", "chalk": "USED BOOKS\nNEW VINYL",
-		"board": Color(0.10, 0.28, 0.22), "ink": Color(1.0, 0.88, 0.50), "awn": Color(0.12, 0.36, 0.28), "stripe": true,
-	},
-
-	# --- BLOCK 3: SE YAMHILL -> TAYLOR -> SALMON -> MAIN -> MADISON (z = -520 .. -225) ---
-	{
-		"name": "CHAVEZ TAPROOM", "addr": "1038 SE 39th Ave", "bid": "1S1E01AD-4500-B1",
-		"bx": -26.3, "bz": -516.1, "dir": FACE_WEST, "offset": -6.8, "w": 8.8,
-		"cat": "pub", "blade": "TAPROOM", "chalk": "24 PNW\nCRAFT TAPS",
-		"board": Color(0.18, 0.12, 0.09), "ink": Color(1.0, 0.76, 0.24), "awn": Color(0.28, 0.16, 0.10), "stripe": false,
+		"name": "39TH MINI MART", "addr": "935 SE Cesar E Chavez Blvd", "bid": "1S1E01AA-6800-B1",
+		"bx": -83.3, "bz": -586.4, "dir": FACE_EAST, "offset": 0.0, "w": 8.2,
+		"cat": "market", "blade": "BEER", "chalk": "",
+		"board": Color(0.12, 0.30, 0.18), "ink": Color(1.0, 0.92, 0.60), "awn": Color(0.14, 0.38, 0.22), "stripe": false,
 	},
 	{
-		"name": "TABOR RAMEN HOUSE", "addr": "1038 SE 39th Ave", "bid": "1S1E01AD-4500-B1",
-		"bx": -26.3, "bz": -516.1, "dir": FACE_WEST, "offset": 6.8, "w": 8.4,
-		"cat": "ramen", "blade": "RAMEN", "chalk": "TONKOTSU\nGYOZA",
-		"board": Color(0.62, 0.10, 0.08), "ink": Color(1.0, 0.92, 0.72), "awn": Color(0.68, 0.12, 0.10), "stripe": false,
+		"name": "BELMONT LIBRARY", "addr": "1038 SE Cesar E Chavez Blvd", "bid": "1S1E01AD-4500-B1",
+		"bx": -26.3, "bz": -516.1, "dir": FACE_WEST, "offset": 0.0, "w": 9.0,
+		"cat": "library", "blade": "", "chalk": "", "awning": false,
+		"board": Color(0.16, 0.20, 0.24), "ink": Color(1.0, 1.0, 1.0), "awn": Color(0.24, 0.40, 0.46), "stripe": false,
 	},
 	{
-		"name": "SUNNYSIDE PET GROOMING", "addr": "1041 SE 39th Ave", "bid": "1S1E01AD-4400-B1",
-		"bx": -66.4, "bz": -504.7, "dir": FACE_EAST, "offset": 0.0, "w": 7.8,
-		"cat": "vet", "blade": "PET SPA", "chalk": "DOG WASH\nTREATS",
-		"board": Color(0.10, 0.42, 0.44), "ink": Color(1.0, 0.94, 0.78), "awn": Color(0.12, 0.48, 0.50), "stripe": true,
+		"name": "U.S. BANK", "addr": "1225 SE Cesar E Chavez Blvd", "bid": "1S1E01AD-13300-B1",
+		"bx": -70.6, "bz": -376.3, "dir": FACE_EAST, "offset": 0.0, "w": 9.0,
+		"cat": "bank", "blade": "", "chalk": "", "awning": false,
+		"board": Color(0.05, 0.13, 0.46), "ink": Color(1.0, 1.0, 1.0), "awn": Color(0.80, 0.10, 0.16), "stripe": false,
+	},
+	# --- SE HAWTHORNE CORNERS ---
+	# (Fred Meyer @ 3805 SE Hawthorne & Station 9 @ 1706 SE Cesar E Chavez are strictly untouched!)
+	{
+		"name": "JIFFY LUBE", "addr": "1440 SE Cesar E Chavez Blvd", "bid": "1S1E01AD-22500-B1",
+		"bx": -15.5, "bz": -180.0, "dir": FACE_WEST, "offset": 0.0, "w": 8.6,
+		"cat": "auto", "blade": "", "chalk": "", "awning": false,
+		"board": Color(0.60, 0.06, 0.12), "ink": Color(1.0, 1.0, 1.0), "awn": Color(0.60, 0.06, 0.12), "stripe": false,
 	},
 	{
-		"name": "SALMON ST APOTHECARY", "addr": "3906 SE Taylor St", "bid": "1S1E01AD-7500-B1",
-		"bx": -31.1, "bz": -467.4, "dir": FACE_WEST, "offset": 0.0, "w": 7.8,
-		"cat": "pharmacy", "blade": "WELLNESS", "chalk": "HERBAL TEA\nREMEDIES",
-		"board": Color(0.20, 0.34, 0.24), "ink": Color(0.98, 0.94, 0.82), "awn": Color(0.26, 0.42, 0.30), "stripe": false,
-	},
-	{
-		"name": "39TH AVE COFFEE ROASTERS", "addr": "1135 SE 39th Ave", "bid": "1S1E01AD-10400-B1",
-		"bx": -60.5, "bz": -426.7, "dir": FACE_EAST, "offset": 0.0, "w": 8.4,
-		"cat": "cafe", "blade": "ROASTERS", "chalk": "FRESH ROAST\nSINGLE ORIG",
-		"board": Color(0.26, 0.13, 0.08), "ink": Color(1.0, 0.82, 0.44), "awn": Color(0.58, 0.26, 0.12), "stripe": true,
-	},
-	{
-		"name": "SUNNYSIDE TAQUERIA", "addr": "1225 SE 39th Ave", "bid": "1S1E01AD-13300-B1",
-		"bx": -70.6, "bz": -376.3, "dir": FACE_EAST, "offset": -7.2, "w": 8.8,
-		"cat": "taqueria", "blade": "TACOS", "chalk": "AL PASTOR\nAGUAS FRESC",
-		"board": Color(0.08, 0.46, 0.48), "ink": Color(1.0, 0.84, 0.20), "awn": Color(0.10, 0.52, 0.52), "stripe": true,
-	},
-	{
-		"name": "CHAVEZ PHARMACY", "addr": "1225 SE 39th Ave", "bid": "1S1E01AD-13300-B1",
-		"bx": -70.6, "bz": -376.3, "dir": FACE_EAST, "offset": 7.2, "w": 8.6,
-		"cat": "pharmacy", "blade": "PHARMACY", "chalk": "RX REFILLS\nVACCINES",
-		"board": Color(0.10, 0.26, 0.56), "ink": Color(0.98, 0.98, 1.0), "awn": Color(0.12, 0.30, 0.64), "stripe": false,
-	},
-	{
-		"name": "MAIN ST ART & FRAME", "addr": "1330 SE 39th Ave", "bid": "1S1E01AD-19900-B1",
-		"bx": -9.5, "bz": -274.2, "dir": FACE_WEST, "offset": -5.6, "w": 7.8,
-		"cat": "retail", "blade": "GALLERY", "chalk": "CUSTOM\nFRAMING",
-		"board": Color(0.24, 0.20, 0.16), "ink": Color(1.0, 0.84, 0.42), "awn": Color(0.68, 0.48, 0.14), "stripe": false,
-	},
-	{
-		"name": "SE 39TH VETERINARY CLINIC", "addr": "1330 SE 39th Ave", "bid": "1S1E01AD-19900-B1",
-		"bx": -9.5, "bz": -274.2, "dir": FACE_WEST, "offset": 5.8, "w": 8.2,
-		"cat": "vet", "blade": "VET CLINIC", "chalk": "WELLNESS\nEXAMS",
-		"board": Color(0.12, 0.34, 0.24), "ink": Color(0.98, 0.96, 0.88), "awn": Color(0.14, 0.40, 0.28), "stripe": true,
-	},
-	{
-		"name": "MADISON STREET CAFE", "addr": "3912 SE Madison St", "bid": "1S1E01AD-22400-B1",
-		"bx": -18.9, "bz": -228.4, "dir": FACE_WEST, "offset": 0.0, "w": 8.2,
-		"cat": "cafe", "blade": "CAFE", "chalk": "ALL DAY\nBREAKFAST",
-		"board": Color(0.48, 0.18, 0.12), "ink": Color(1.0, 0.90, 0.72), "awn": Color(0.60, 0.24, 0.14), "stripe": true,
-	},
-
-	# --- BLOCK 4: SE HAWTHORNE CORNERS -> STATION 9 NORTH APPROACH (z = -140 .. -45) ---
-	# (Fred Meyer @ 3805 SE Hawthorne & Station 9 @ 1706 SE 39th are strictly untouched!)
-	{
-		"name": "HAWTHORNE CORNER DELI", "addr": "3862 SE Hawthorne Blvd", "bid": "1S1E01DA-8600-B1",
-		"bx": -63.7, "bz": -130.1, "dir": FACE_EAST, "offset": -6.4, "w": 8.6,
-		"cat": "deli", "blade": "DELI", "chalk": "HOT PANINI\nCHOWDER",
-		"board": Color(0.20, 0.32, 0.16), "ink": Color(1.0, 0.92, 0.66), "awn": Color(0.26, 0.40, 0.20), "stripe": true,
-	},
-	{
-		"name": "HAWTHORNE THEATRE", "addr": "1507 SE Cesar Chavez Blvd", "bid": "1S1E01DA-8600-B1",
-		"bx": -63.7, "bz": -130.1, "dir": FACE_EAST, "offset": 6.4, "w": 8.8,
-		"cat": "pub", "blade": "LIVE MUSIC", "chalk": "TONIGHT\nDOORS 7PM",
+		"name": "HAWTHORNE THEATRE", "addr": "1507 SE Cesar E Chavez Blvd", "bid": "1S1E01DA-8600-B1",
+		"bx": -63.7, "bz": -130.1, "dir": FACE_EAST, "offset": 0.0, "w": 8.8,
+		"cat": "pub", "blade": "LIVE MUSIC", "chalk": "",
 		"board": Color(0.14, 0.06, 0.16), "ink": Color(1.0, 0.78, 0.22), "awn": Color(0.44, 0.08, 0.14), "stripe": false,
 	},
 	{
-		"name": "CHAVEZ AUTO & TIRE", "addr": "3902 SE Hawthorne Blvd", "bid": "1S1E01DA-8500-B1",
+		# Phase 3 hero building: list CHASE_BID in `hero_replaced_bids` before setup() and this bay is skipped.
+		"name": "CHASE", "addr": "3902 SE Hawthorne Blvd", "bid": CHASE_BID,
 		"bx": -14.9, "bz": -137.0, "dir": FACE_WEST, "offset": 0.0, "w": 8.8,
-		"cat": "auto", "blade": "AUTO & TIRE", "chalk": "BRAKES\nALIGNMENT",
-		"board": Color(0.56, 0.08, 0.10), "ink": Color(1.0, 0.96, 0.90), "awn": Color(0.62, 0.10, 0.12), "stripe": true,
+		"cat": "bank", "blade": "", "chalk": "", "awning": false,
+		"board": CHASE_BLUE, "ink": Color(1.0, 1.0, 1.0), "awn": CHASE_BLUE, "stripe": false,
+	},
+	# --- SOUTH OF STATION 9 ---
+	{
+		"name": "MY VICE", "addr": "2035 SE Cesar E Chavez Blvd", "bid": "1S1E01DD-26900-B1",
+		"bx": -50.1, "bz": 270.1, "dir": FACE_EAST, "offset": 3.5, "w": 6.6,
+		"cat": "cafe", "blade": "BRUNCH", "chalk": "BRUNCH",
+		"board": Color(0.14, 0.12, 0.14), "ink": Color(1.0, 0.72, 0.42), "awn": Color(0.24, 0.20, 0.22), "stripe": false,
 	},
 	{
-		"name": "STATION 9 ROASTERS & BAGELS", "addr": "1621 SE 39th Ave", "bid": "1S1E01DA-9200-B1",
-		"bx": -59.3, "bz": -48.0, "dir": FACE_EAST, "offset": 0.0, "w": 8.6,
-		"cat": "bakery", "blade": "BAGELS", "chalk": "LOX BAGELS\nDRIP COFFEE",
-		"board": Color(0.52, 0.14, 0.10), "ink": Color(1.0, 0.92, 0.74), "awn": Color(0.64, 0.18, 0.12), "stripe": true,
-	},
-
-	# --- BLOCK 5: SOUTH OF STATION 9: SE STEPHENS -> HARRISON -> LINCOLN -> GRANT (z = +85 .. +525) ---
-	{
-		"name": "RICHMOND HARDWARE & GARDEN", "addr": "1821 SE 39th Ave", "bid": "1S1E01DA-10100-B1",
-		"bx": -63.9, "bz": 95.5, "dir": FACE_EAST, "offset": -9.5, "w": 9.0,
-		"cat": "hardware", "blade": "GARDEN", "chalk": "CEDAR MULCH\nSEEDS & TOOLS",
-		"board": Color(0.14, 0.30, 0.16), "ink": Color(1.0, 0.88, 0.44), "awn": Color(0.18, 0.38, 0.20), "stripe": false,
-	},
-	{
-		"name": "SE 39TH PIZZA & PINTS", "addr": "1821 SE 39th Ave", "bid": "1S1E01DA-10100-B1",
-		"bx": -63.9, "bz": 95.5, "dir": FACE_EAST, "offset": 0.5, "w": 8.8,
-		"cat": "pub", "blade": "PIZZA", "chalk": "SLICE & PINT\nWOOD-FIRED",
-		"board": Color(0.64, 0.12, 0.10), "ink": Color(1.0, 0.94, 0.76), "awn": Color(0.72, 0.16, 0.12), "stripe": true,
-	},
-	{
-		"name": "CHAVEZ WELLNESS & YOGA", "addr": "1821 SE 39th Ave", "bid": "1S1E01DA-10100-B1",
-		"bx": -63.9, "bz": 95.5, "dir": FACE_EAST, "offset": 10.5, "w": 8.4,
-		"cat": "retail", "blade": "YOGA", "chalk": "DROP-IN\nVINYASA",
-		"board": Color(0.18, 0.38, 0.38), "ink": Color(0.96, 0.96, 0.90), "awn": Color(0.22, 0.46, 0.46), "stripe": false,
-	},
-	{
-		"name": "STEPHENS CORNER CAFE", "addr": "1905 SE 39th Ave", "bid": "1S1E01DA-19500-B1",
-		"bx": -55.0, "bz": 144.0, "dir": FACE_EAST, "offset": 0.0, "w": 8.0,
-		"cat": "cafe", "blade": "CAFE", "chalk": "CHAI LATTE\nSCONES",
-		"board": Color(0.46, 0.22, 0.12), "ink": Color(1.0, 0.92, 0.74), "awn": Color(0.58, 0.28, 0.14), "stripe": true,
-	},
-	{
-		"name": "HARRISON ST NOODLE BAR", "addr": "2024 SE 39th Ave", "bid": "1S1E01DD-1300-B1",
-		"bx": -13.0, "bz": 261.6, "dir": FACE_WEST, "offset": -6.2, "w": 8.2,
-		"cat": "ramen", "blade": "NOODLES", "chalk": "SPICY MISO\nBAO BUNS",
-		"board": Color(0.14, 0.16, 0.34), "ink": Color(1.0, 0.80, 0.26), "awn": Color(0.18, 0.22, 0.42), "stripe": false,
-	},
-	{
-		"name": "LINCOLN LAUNDRY & CLEANERS", "addr": "2024 SE 39th Ave", "bid": "1S1E01DD-1300-B1",
-		"bx": -13.0, "bz": 261.6, "dir": FACE_WEST, "offset": 6.2, "w": 8.2,
-		"cat": "cleaners", "blade": "LAUNDRY", "chalk": "WASH & FOLD\nALTERATIONS",
-		"board": Color(0.14, 0.38, 0.56), "ink": Color(0.98, 0.98, 1.0), "awn": Color(0.18, 0.46, 0.66), "stripe": true,
-	},
-	{
-		"name": "JOE BIKE — CHAVEZ", "addr": "2039 SE Cesar Chavez Blvd", "bid": "1S1E01DD-26900-B1",
-		"bx": -50.1, "bz": 270.1, "dir": FACE_EAST, "offset": 0.0, "w": 8.2,
-		"cat": "bikes", "blade": "BIKE SHOP", "chalk": "COMMUTERS\nE-BIKES",
+		"name": "JOE BIKE", "addr": "2039 SE Cesar E Chavez Blvd", "bid": "1S1E01DD-26900-B1",
+		"bx": -50.1, "bz": 270.1, "dir": FACE_EAST, "offset": -3.5, "w": 6.6,
+		"cat": "bikes", "blade": "BIKE SHOP", "chalk": "SALES &\nREPAIR",
 		"board": Color(0.16, 0.16, 0.18), "ink": Color(1.0, 0.62, 0.16), "awn": Color(0.76, 0.36, 0.10), "stripe": false,
 	},
+	# --- SE DIVISION CORNERS ---
 	{
-		"name": "GRANT ST BARBER & SHAVE", "addr": "2306 SE 39th Ave", "bid": "1S1E01DD-9000-B1",
-		"bx": -7.9, "bz": 517.3, "dir": FACE_WEST, "offset": 0.0, "w": 8.4,
-		"cat": "barber", "blade": "BARBERSHOP", "chalk": "FADES\nBEARD TRIM",
-		"board": Color(0.12, 0.16, 0.28), "ink": Color(1.0, 0.90, 0.64), "awn": Color(0.16, 0.22, 0.40), "stripe": true,
-	},
-
-	# --- BLOCK 6: SE DIVISION ST -> SE CLINTON -> SE WOODWARD -> SE POWELL BLVD (z = +620 .. +1025) ---
-	{
-		"name": "DIVISION CORNER MARKET", "addr": "2419 SE 39th Ave", "bid": "1S1E01DD-13000-B1",
-		"bx": -45.3, "bz": 623.0, "dir": FACE_EAST, "offset": -7.5, "w": 8.8,
-		"cat": "market", "blade": "MARKET", "chalk": "FRESH PRODUCE\nLOCAL DELI",
-		"board": Color(0.12, 0.32, 0.18), "ink": Color(1.0, 0.94, 0.72), "awn": Color(0.16, 0.40, 0.22), "stripe": true,
-	},
-	{
-		"name": "TOM'S RESTAURANT & BAR", "addr": "2431 SE Cesar Chavez Blvd", "bid": "1S1E01DD-13000-B1",
-		"bx": -45.3, "bz": 623.0, "dir": FACE_EAST, "offset": 7.5, "w": 8.6,
-		"cat": "pub", "blade": "DINER+BAR", "chalk": "BREAKFAST\nCLASSIC BAR",
-		"board": Color(0.56, 0.14, 0.10), "ink": Color(1.0, 0.90, 0.56), "awn": Color(0.68, 0.18, 0.12), "stripe": true,
-	},
-	{
-		"name": "39TH & DIVISION TAPHOUSE", "addr": "3930 SE Division St", "bid": "1S1E12AA-800-B1",
-		"bx": 1.4, "bz": 672.1, "dir": FACE_WEST, "offset": -6.2, "w": 8.6,
-		"cat": "pub", "blade": "TAPHOUSE", "chalk": "HAPPY HOUR\n3PM - 6PM",
+		"name": "TOM'S BAR", "addr": "3871 SE Division St", "bid": "1S1E01DD-13000-B1",
+		"bx": -45.3, "bz": 623.0, "dir": FACE_EAST, "offset": 7.5, "w": 7.6,
+		"cat": "pub", "blade": "BAR", "chalk": "",
 		"board": Color(0.26, 0.10, 0.08), "ink": Color(1.0, 0.82, 0.30), "awn": Color(0.38, 0.14, 0.10), "stripe": false,
 	},
 	{
-		"name": "RICHMOND SUSHI & RAMEN", "addr": "3930 SE Division St", "bid": "1S1E12AA-800-B1",
-		"bx": 1.4, "bz": 672.1, "dir": FACE_WEST, "offset": 6.2, "w": 8.4,
-		"cat": "ramen", "blade": "SUSHI", "chalk": "ROLL SPECIAL\nHOT SAKE",
-		"board": Color(0.46, 0.08, 0.10), "ink": Color(1.0, 0.92, 0.78), "awn": Color(0.56, 0.10, 0.12), "stripe": false,
+		"name": "TOM'S RESTAURANT", "addr": "3871 SE Division St", "bid": "1S1E01DD-13000-B1",
+		"bx": -45.3, "bz": 623.0, "dir": FACE_EAST, "offset": -7.5, "w": 8.6,
+		"cat": "pub", "blade": "DINER", "chalk": "",
+		"board": Color(0.56, 0.14, 0.10), "ink": Color(1.0, 0.90, 0.56), "awn": Color(0.68, 0.18, 0.12), "stripe": true,
 	},
 	{
-		"name": "CLINTON ST FLORAL & GIFTS", "addr": "3903 SE Ivon St", "bid": "1S1E12AA-900-B1",
-		"bx": -6.0, "bz": 707.5, "dir": FACE_WEST, "offset": 0.0, "w": 8.2,
-		"cat": "florist", "blade": "FLORAL", "chalk": "HOUSEPLANTS\nGIFT CARDS",
-		"board": Color(0.48, 0.22, 0.28), "ink": Color(1.0, 0.94, 0.86), "awn": Color(0.62, 0.30, 0.36), "stripe": true,
-	},
-	{
-		"name": "POWELL & 39TH AUTO REPAIR", "addr": "3859 SE Brooklyn St", "bid": "1S1E12AA-9400-B1",
-		"bx": -39.4, "bz": 1022.8, "dir": FACE_EAST, "offset": 0.0, "w": 8.6,
-		"cat": "auto", "blade": "AUTO CARE", "chalk": "OIL CHANGE\nTUNE-UPS",
-		"board": Color(0.14, 0.15, 0.18), "ink": Color(1.0, 0.80, 0.16), "awn": Color(0.24, 0.26, 0.30), "stripe": false,
-	},
-	{
-		"name": "BROOKLYN ESPRESSO & BOOKS", "addr": "2926 SE 39th Ave", "bid": "1S1E12AA-8500-B1",
-		"bx": -7.1, "bz": 1023.2, "dir": FACE_WEST, "offset": 0.0, "w": 8.2,
-		"cat": "books", "blade": "COFFEE+BKS", "chalk": "USED BOOKS\nESPRESSO",
-		"board": Color(0.28, 0.14, 0.32), "ink": Color(1.0, 0.90, 0.66), "awn": Color(0.38, 0.20, 0.44), "stripe": true,
+		"name": "OHSU RICHMOND", "addr": "3930 SE Division St", "bid": "1S1E12AA-800-B1",
+		"bx": 1.4, "bz": 672.1, "dir": FACE_WEST, "offset": 0.0, "w": 9.0,
+		"cat": "clinic", "blade": "", "chalk": "", "awning": false,
+		"board": Color(0.93, 0.94, 0.95), "ink": Color(0.05, 0.27, 0.52), "awn": Color(0.05, 0.27, 0.52), "stripe": false,
 	},
 ]
 
@@ -466,6 +301,7 @@ void fragment() {
 var stats: Dictionary = {}
 var street_points: Array = []
 var storefront_records: Array[Dictionary] = []
+var hero_replaced_bids: Array[String] = []   # BLDG_IDs that have their own hero model; set before setup()
 
 var _wd: WorldData
 var _wx: WeatherLightingController
@@ -473,7 +309,6 @@ var _obbs: Array = []
 var _obstacles: PackedVector2Array = PackedVector2Array()
 var _road_grid: Dictionary = {}
 var _overrides_by_bid: Dictionary = {}
-var _poi_entries: Array[Dictionary] = []
 var _rng := RandomNumberGenerator.new()
 
 var _unit_box: BoxMesh
@@ -532,7 +367,7 @@ func setup(wd: WorldData, wx: WeatherLightingController, instances_dict: Diction
 	for key: String in [
 		"businesses", "signs", "blade_signs", "awnings", "aframes",
 		"glazed_bays", "furnished_interiors", "interior_pieces", "exterior_pieces",
-		"overrides_applied", "pois_applied", "draw_calls", "asphalt_overlaps",
+		"overrides_applied", "draw_calls", "asphalt_overlaps",
 		"station9_overlaps", "fred_meyer_overlaps", "setup_ms",
 	]:
 		stats[key] = 0
@@ -544,12 +379,12 @@ func setup(wd: WorldData, wx: WeatherLightingController, instances_dict: Diction
 	_build_road_grid()
 	_collect_obbs_and_obstacles(inst)
 	_load_building_overrides()
-	_load_optional_pois()
 	_build_shared_resources()
 	_init_zones()
 
 	for shop_cfg: Dictionary in CHAVEZ_SHOPS:
-		_build_storefront(shop_cfg)
+		if not hero_replaced_bids.has(String(shop_cfg["bid"])):
+			_build_storefront(shop_cfg)
 
 	_commit_zones()
 	_text_cache.clear()
@@ -588,7 +423,7 @@ func _apply_ramp(force: bool) -> void:
 
 
 # =============================================================================
-# DATA LOADING (INSTANCES, V15 BUILDING OVERRIDES & OPTIONAL OSM POIS)
+# DATA LOADING (INSTANCES & V15 BUILDING OVERRIDES)
 # =============================================================================
 
 func _load_json_dict(path: String) -> Dictionary:
@@ -628,38 +463,6 @@ func _load_building_overrides() -> void:
 			break
 
 
-func _load_optional_pois() -> void:
-	var paths: PackedStringArray = PackedStringArray([
-		POIS_RES_PATH,
-		ProjectSettings.globalize_path("res://").path_join(POIS_REL_PATH),
-	])
-	for p: String in paths:
-		if not FileAccess.file_exists(p):
-			continue
-		var d: Dictionary = _load_json_dict(p)
-		var raw_list: Variant = d.get("pois", d.get("businesses", d.get("elements", [])))
-		if raw_list is Array:
-			for item: Variant in raw_list:
-				if item is Dictionary:
-					var d_item: Dictionary = item
-					var px: float = float(d_item.get("x", 99999.0))
-					var pz: float = float(d_item.get("z", 99999.0))
-					if px < -120.0 or px > 40.0 or pz < -1080.0 or pz > 1080.0:
-						continue
-					var cat_s: String = String(d_item.get("category", "")).to_lower()
-					if cat_s.begins_with("office:") or cat_s.ends_with(":fuel") or cat_s.ends_with(":bank"):
-						continue
-					var nm: String = String(d_item.get("name", "")).strip_edges()
-					var low: String = nm.to_lower()
-					if nm.length() < 4 or low in ["76", "shell", "arco", "chase", "u.s. bank", "fred meyer", "jiffy lube"]:
-						continue
-					if "volunteers of" in low or "accountant" in low or "company" in low:
-						continue
-					_poi_entries.append(d_item)
-		if not _poi_entries.is_empty():
-			break
-
-
 func _collect_obbs_and_obstacles(inst: Dictionary) -> void:
 	for key: String in ["building_obbs", "walkin_colliders"]:
 		for r: Variant in inst.get(key, []):
@@ -667,7 +470,7 @@ func _collect_obbs_and_obstacles(inst: Dictionary) -> void:
 				continue
 			var gx: float = float(r[0])
 			var gz: float = float(r[1])
-			if gx >= -135.0 and gx <= 50.0 and gz >= -1120.0 and gz <= 1090.0:
+			if gx >= -135.0 and gx <= 65.0 and gz >= -1120.0 and gz <= 1090.0:
 				_obbs.append(r)
 
 	for key: String in [
@@ -925,47 +728,16 @@ func _snap_obb_facade(r: Array, desired_dir: Vector2) -> Dictionary:
 	}
 
 
-func _sanitize_override_sign(raw: String) -> String:
-	var s: String = raw.strip_edges()
-	if s.length() < 4:
-		return ""
-	var low: String = s.to_lower()
-	if "google" in low or "no visible" in low or low == "open" or low == "exit":
-		return ""
-	if s.is_valid_int():
-		return ""
-	if s.length() > 30:
-		s = s.substr(0, 28).strip_edges()
-	return s.to_upper()
-
-
-func _merge_shop_overrides(shop_cfg: Dictionary, wall_pt: Vector2) -> Dictionary:
+func _merge_shop_overrides(shop_cfg: Dictionary) -> Dictionary:
 	var shop: Dictionary = shop_cfg.duplicate()
 	var bid: String = String(shop.get("bid", ""))
-	if bid != "" and _overrides_by_bid.has(bid):
+	if _overrides_by_bid.has(bid):
 		var sd: Dictionary = _overrides_by_bid[bid]
-		var o_sign: String = _sanitize_override_sign(String(sd.get("sign_text", "")))
-		# Only apply override sign on primary bay (offset <= 0) so twin-bay strips keep distinct names!
-		if o_sign != "" and float(shop.get("offset", 0.0)) <= 0.0 and not ("ARCO" in o_sign):
-			shop["name"] = o_sign
-		var o_awn: String = String(sd.get("awning_color", "")).strip_edges().to_lower()
-		if o_awn != "" and AWNING_NAME_MAP.has(o_awn):
+		var raw_awn: Variant = sd.get("awning_color")
+		var o_awn: String = String(raw_awn).strip_edges().to_lower() if raw_awn is String else ""
+		if bool(shop.get("awning", true)) and AWNING_NAME_MAP.has(o_awn):
 			shop["awn"] = AWNING_NAME_MAP[o_awn]
-		if bool(sd.get("storefront_glass", false)):
-			shop["extra_glass"] = true
-		stats["overrides_applied"] += 1
-
-	# Optional runtime enrichment from data/osm_parking_and_pois.json if present
-	if not _poi_entries.is_empty():
-		for poi: Dictionary in _poi_entries:
-			var px: float = float(poi.get("x", 99999.0))
-			var pz: float = float(poi.get("z", 99999.0))
-			if wall_pt.distance_squared_to(Vector2(px, pz)) < 144.0 and float(shop.get("offset", 0.0)) == 0.0:
-				var p_name: String = _sanitize_override_sign(String(poi.get("name", "")))
-				if p_name != "":
-					shop["name"] = p_name
-					stats["pois_applied"] += 1
-					break
+			stats["overrides_applied"] += 1
 	return shop
 
 
@@ -978,6 +750,11 @@ func _build_storefront(shop_cfg: Dictionary) -> void:
 	if obb.is_empty():
 		return
 	var snap: Dictionary = _snap_obb_facade(obb, shop_cfg["dir"])
+	if shop_cfg.has("wall"):
+		var dir: Vector2 = shop_cfg["dir"]
+		snap["pt"] = Vector2(shop_cfg["wall"][0], shop_cfg["wall"][1])
+		snap["normal"] = Vector3(dir.x, 0.0, dir.y)
+		snap["wall_len"] = shop_cfg["wall"][2]
 	var wall_pt: Vector2 = snap["pt"]
 	var normal: Vector3 = snap["normal"]
 	var tangent: Vector3 = Vector3.UP.cross(normal).normalized()
@@ -1001,7 +778,7 @@ func _build_storefront(shop_cfg: Dictionary) -> void:
 	if clr < 0.72:
 		return
 
-	var shop: Dictionary = _merge_shop_overrides(shop_cfg, bay_pos_2d)
+	var shop: Dictionary = _merge_shop_overrides(shop_cfg)
 	var ground_y: float = _wd.sample_height(bay_pos_2d.x, bay_pos_2d.y)
 	var bldg_h: float = maxf(3.8, float(snap["y1"]) - ground_y)
 
@@ -1024,7 +801,8 @@ func _build_storefront(shop_cfg: Dictionary) -> void:
 	_set_context(zone, frame, 0)
 	_build_glazed_shell(shop, bay_w, bay_h, bay_d)
 	_build_fascia_and_blade_sign(shop, bay_w, bay_h, bay_d, bldg_h)
-	_build_awning(shop, bay_w, bay_h, bay_d, clr)
+	if bool(shop.get("awning", true)):
+		_build_awning(shop, bay_w, bay_h, bay_d, clr)
 	_build_aframe_chalkboard(shop, frame, bay_w, bay_d)
 
 	# 2. VISIBLE FURNISHED COMMERCIAL INTERIOR BEHIND THE GLAZING (140m cull)
@@ -1226,13 +1004,15 @@ func _build_furnished_interior(shop: Dictionary, bay_w: float, bay_h: float, bay
 			_furnish_cafe_bakery(win_left, win_right, floor_y, inner_h, back_z, mid_z, bay_d, cat == "bakery")
 		"pub", "ramen", "taqueria", "deli":
 			_furnish_dining_pub(win_left, win_right, floor_y, inner_h, back_z, mid_z, bay_d, cat)
-		"books":
-			_furnish_books_vinyl(win_left, win_right, floor_y, inner_h, back_z, mid_z, bay_d)
+		"books", "library":
+			_furnish_books_vinyl(win_left, win_right, floor_y, inner_h, back_z, mid_z, bay_d, cat == "books")
 		"bikes", "auto":
 			_furnish_bikes_auto(win_left, win_right, floor_y, inner_h, back_z, mid_z, bay_d, cat == "bikes")
 		"florist":
 			_furnish_florist(win_left, win_right, floor_y, inner_h, back_z, mid_z, bay_d)
-		"barber", "dental", "vet":
+		"bank":
+			_furnish_bank(win_left, win_right, floor_y, inner_h, back_z, mid_z, bay_d, shop["board"])
+		"barber", "dental", "vet", "clinic":
 			_furnish_service_clinic(win_left, win_right, floor_y, inner_h, back_z, mid_z, bay_d, cat)
 		_:
 			_furnish_retail_market(win_left, win_right, floor_y, inner_h, back_z, mid_z, bay_d, cat)
@@ -1249,10 +1029,11 @@ func _category_wall_color(cat: String) -> Color:
 		"ramen": return Color(0.28, 0.16, 0.14)
 		"taqueria": return Color(0.88, 0.68, 0.36)
 		"deli", "market": return Color(0.88, 0.86, 0.78)
-		"books": return Color(0.62, 0.46, 0.30)
+		"books", "library": return Color(0.62, 0.46, 0.30)
 		"florist": return Color(0.82, 0.86, 0.78)
-		"dental", "vet", "pharmacy": return Color(0.86, 0.90, 0.90)
+		"dental", "vet", "clinic", "pharmacy": return Color(0.86, 0.90, 0.90)
 		"barber": return Color(0.76, 0.72, 0.66)
+		"bank": return Color(0.90, 0.91, 0.92)
 		"bikes", "hardware", "auto": return Color(0.56, 0.54, 0.50)
 		_: return Color(0.82, 0.78, 0.70)
 
@@ -1340,7 +1121,7 @@ func _furnish_dining_pub(x0: float, x1: float, fy: float, ih: float, bz: float, 
 		_glow(Vector3(dtx, fy + 0.82, mz), Vector3(0.08, 0.14, 0.08), COL_WARM, 1.25)
 
 
-func _furnish_books_vinyl(x0: float, x1: float, fy: float, ih: float, bz: float, mz: float, bd: float) -> void:
+func _furnish_books_vinyl(x0: float, x1: float, fy: float, ih: float, bz: float, mz: float, bd: float, has_vinyl: bool) -> void:
 	var w: float = x1 - x0
 	var cx: float = (x0 + x1) * 0.5
 	# Wall-to-wall warm wooden bookshelves filled with colorful book blocks
@@ -1357,7 +1138,7 @@ func _furnish_books_vinyl(x0: float, x1: float, fy: float, ih: float, bz: float,
 			var bh: float = 0.22 + 0.08 * float((g + row) % 3)
 			_box(Vector3(gx, sy + bh * 0.5 + 0.015, bz + 0.14), Vector3(0.24, bh, 0.13), MERCH_COLORS[(g * 2 + row) % MERCH_COLORS.size()], 0.0, 0.62)
 	# Vinyl record flip bins & checkout counter in front
-	if bd >= 0.48:
+	if has_vinyl and bd >= 0.48:
 		var n_bins: int = maxi(2, int(w / 1.5))
 		for i in range(n_bins):
 			var vx: float = x0 + 0.85 + float(i) * 1.15
@@ -1452,6 +1233,31 @@ func _furnish_service_clinic(x0: float, x1: float, fy: float, ih: float, bz: flo
 			if wx < x1 - 0.45:
 				_box(Vector3(wx, fy + 0.34, mz), Vector3(0.56, 0.42, 0.28), chair_col, 0.0, 0.65)
 				_box(Vector3(wx, fy + 0.68, mz - 0.09), Vector3(0.56, 0.40, 0.10), chair_col.darkened(0.08), 0.0, 0.65)
+
+
+## Bank lobby: teller line with glass dividers and screens, brand-coloured back wall, and an ATM by the door.
+func _furnish_bank(x0: float, x1: float, fy: float, ih: float, bz: float, mz: float, bd: float, brand: Color) -> void:
+	var w: float = x1 - x0
+	var cx: float = (x0 + x1) * 0.5
+	var c_depth: float = minf(0.32, bd * 0.5)
+	var line_w: float = w * 0.60
+	var lx: float = cx - w * 0.12
+	_box(Vector3(lx, fy + ih * 0.76, bz + 0.05), Vector3(line_w, 0.46, 0.04), brand, 0.0, 0.40)
+	_glow(Vector3(lx, fy + ih * 0.76 - 0.26, bz + 0.07), Vector3(line_w, 0.03, 0.02), COL_CREAM, 0.9)
+	_box(Vector3(lx, fy + 0.50, mz), Vector3(line_w, 1.00, c_depth), COL_CREAM, 0.0, 0.42)
+	_box(Vector3(lx, fy + 1.02, mz), Vector3(line_w + 0.06, 0.05, c_depth + 0.05), brand.darkened(0.25), 0.0, 0.25)
+	var n_tellers: int = maxi(2, int(line_w / 1.3))
+	var step: float = line_w / float(n_tellers)
+	for i in range(n_tellers + 1):
+		_box(Vector3(lx - line_w * 0.5 + step * float(i), fy + 1.27, mz), Vector3(0.03, 0.46, c_depth), COL_STEEL, 0.0, 0.18, 0.6)
+	for i in range(n_tellers):
+		var tx: float = lx - line_w * 0.5 + step * (float(i) + 0.5)
+		_box(Vector3(tx, fy + 1.20, mz), Vector3(0.36, 0.26, 0.04), COL_FRAME, 0.0, 0.3)
+		_glow(Vector3(tx, fy + 1.20, mz + 0.025), Vector3(0.32, 0.22, 0.01), Color(0.70, 0.88, 1.0), 0.7)
+	var ax: float = x1 - 0.50
+	_box(Vector3(ax, fy + 0.78, mz), Vector3(0.66, 1.56, c_depth), brand, 0.0, 0.35, 0.2)
+	_box(Vector3(ax, fy + 0.92, mz + c_depth * 0.5), Vector3(0.48, 0.10, 0.06), COL_STEEL, 0.0, 0.25, 0.8)
+	_glow(Vector3(ax, fy + 1.20, mz + c_depth * 0.5 + 0.01), Vector3(0.40, 0.28, 0.02), Color(0.70, 0.88, 1.0), 0.9)
 
 
 func _furnish_retail_market(x0: float, x1: float, fy: float, ih: float, bz: float, mz: float, bd: float, cat: String) -> void:

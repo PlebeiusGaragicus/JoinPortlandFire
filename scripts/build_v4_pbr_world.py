@@ -579,7 +579,7 @@ def build_pbr_chunked_buildings(dem: DEMSampler, proj: LocalProjection, fma9_pol
     m_cm_brick  = _make_pbr_tex_mat("V4_Bldg_Comm_Brick",     "brick_red",    (0.84, 0.64, 0.54), 0.92, 0.0, 0.85)
     m_int_wall  = _make_pbr_tex_mat("V4_Bldg_Int_Drywall",    "plaster_wall", (0.91, 0.89, 0.84), 0.95, 0.0, 0.28)
     m_int_floor = _make_pbr_tex_mat("V4_Bldg_Int_Oak",        "oak_floor",    (0.88, 0.82, 0.73), 0.78, 0.0, 0.60)
-    m_trim_wh   = make_material(bpy, "V5_Bldg_WindowTrim",    (0.94, 0.93, 0.90), roughness=0.45)
+    m_trim_wh   = make_material(bpy, "V5_Bldg_WindowTrim",    (0.76, 0.74, 0.69), roughness=0.68)
     m_found_c   = _make_pbr_tex_mat("V6_Bldg_FoundationConc", "concrete_walk", (0.66, 0.65, 0.62), 0.94, 0.0, 0.75)
     m_door_wood = make_material(bpy, "V6_Bldg_FrontDoorWood", (0.36, 0.16, 0.09), roughness=0.42)
     m_awning    = make_material(bpy, "V6_Bldg_AwningForest",  (0.11, 0.26, 0.18), roughness=0.78)
@@ -598,6 +598,72 @@ def build_pbr_chunked_buildings(dem: DEMSampler, proj: LocalProjection, fma9_pol
                 pass
     if bldg_overrides:
         print(f"  Loaded {len(bldg_overrides)} per-building 1:1 street-level override JSON(s)!", flush=True)
+
+    # Dynamically discover ALL buildings covered by AI photographic facade panels (curated heroes +
+    # atlas_manifest.json + godot_sim/textures/ai_facades/*_albedo.png + overnight AI overrides)
+    # so zero procedural white window sills/headers or porch boxes poke through ai_city_facades_v10.glb!
+    ai_facade_dirs = {
+        "1S1E01DA-9300-B2": "E",
+        "1S1E01DA-9400-B1": "E",
+        "1S1E01DA-9500-B2": "E",
+        "1S1E01DA-9700-B1": "E",
+        "1S1E01DA-9200-B1": "E",
+        "1S1E01DA-7500-B1": "W",
+        "1S1E01DA-7400-B1": "W",
+        "1S1E01AD-22600-B1": "SE",
+        "1S1E01AD-22600-B2": "SE",
+        "1S1E01AC-12300-B1": "S",
+        "1S1E01AC-2800-B1": "S",
+    }
+    queue_fdir = {}
+    q_path = DATA_DIR / "overnight_facade_queue.json"
+    if q_path.exists():
+        try:
+            for it in json.loads(q_path.read_text()).get("items", []):
+                qid = str(it.get("id") or "")
+                qf = str(it.get("fdir") or "").upper()
+                if qid and qf:
+                    queue_fdir[qid] = qf
+        except Exception:
+            pass
+    atlas_manifest_path = SIM_DIR / "textures" / "ai_atlases" / "atlas_manifest.json"
+    if atlas_manifest_path.exists():
+        try:
+            for mb in json.loads(atlas_manifest_path.read_text()).get("buildings", []):
+                mbid = str(mb.get("id") or "")
+                mf = str(mb.get("fdir") or "").upper()
+                if mbid and mbid not in ai_facade_dirs:
+                    ai_facade_dirs[mbid] = mf or queue_fdir.get(mbid, "ALL")
+        except Exception:
+            pass
+    ai_tex_dir = SIM_DIR / "textures" / "ai_facades"
+    if ai_tex_dir.exists():
+        for ap in ai_tex_dir.glob("*_albedo.png"):
+            stem = ap.name[:-len("_albedo.png")]
+            if stem and not stem.startswith("haw_") and stem not in ai_facade_dirs:
+                ai_facade_dirs[stem] = queue_fdir.get(stem, "ALL")
+    for obid, od in bldg_overrides.items():
+        src_l = str(od.get("source") or "").lower()
+        if any(tok in src_l for tok in ("overnight", "qwen", "ai_facade", "facade")):
+            if obid not in ai_facade_dirs:
+                ai_facade_dirs[obid] = str(od.get("fdir") or queue_fdir.get(obid, "ALL")).upper()
+    print(f"  Discovered {len(ai_facade_dirs)} AI-facade-covered buildings (flush outer walls, zero trim bleed)!", flush=True)
+
+    def _ai_face_matches(nx: float, ny: float, mode: str, thresh: float = 0.45) -> bool:
+        if not mode:
+            return False
+        if mode == "ALL":
+            return True
+        if mode == "E":  return nx > thresh
+        if mode == "W":  return nx < -thresh
+        if mode == "S":  return ny < -thresh
+        if mode == "N":  return ny > thresh
+        diag_t = max(0.35, thresh - 0.10)
+        if mode == "SE": return (ny < -diag_t) or (nx > diag_t)
+        if mode == "SW": return (ny < -diag_t) or (nx < -diag_t)
+        if mode == "NE": return (ny > diag_t) or (nx > diag_t)
+        if mode == "NW": return (ny > diag_t) or (nx < -diag_t)
+        return False
 
     # REALISTIC PNW ROOF MATERIALS (Architectural Dimensional Asphalt Shingles + Flat EPDM/Gravel + Fascia + Chimney + HVAC!)
     def _make_shingle_mat(nm, tint):
@@ -687,6 +753,7 @@ def build_pbr_chunked_buildings(dem: DEMSampler, proj: LocalProjection, fma9_pol
     furniture_list = []
     building_obbs = []      # ALL FMA 09 buildings: [gx, gz, lu, lv, yaw_godot, y_bot, y_top]
     walkin_colliders = []   # Nearest walk-in buildings with 4 solid wall slabs + open front doorway!
+    ai_facade_footprints = []  # All AI-facade-covered buildings: [gx, gz, lu, lv, yaw_godot, fdir]
     gas_meters = []         # NW Natural Gas Meter & Yellow Shutoff Valve GPS coords on core building sides!
     electric_meters = []    # PGE Electric Meter Socket & Mast Conduit coords on core building sides!
     core_house_yards = []   # (obx, oby, lu, lv, ux, uy, vx, vy, z_ground, is_sf) for procedural yard enrichment!
@@ -843,6 +910,13 @@ def build_pbr_chunked_buildings(dem: DEMSampler, proj: LocalProjection, fma9_pol
         dist_st9 = math.hypot(obx, oby)
         n = len(ring_xy)
 
+        ai_fdir = ai_facade_dirs.get(bldg_id_str, "")
+        if ai_fdir:
+            ai_facade_footprints.append([
+                round(obx, 1), round(-oby, 1), round(lu, 1), round(lv, 1),
+                round(yaw_godot, 3), ai_fdir
+            ])
+
         # Record exact rotated OBB for EVERY building in FMA 09 (streamed efficiently by CollisionStreamer!)
         # Note: skip buildings closer than 9.0m to Chavez Blvd centerline so roadway stays 100% clear!
         if not (abs(obx - (-36.03)) < 8.5 and abs(oby) < 400.0):
@@ -866,8 +940,12 @@ def build_pbr_chunked_buildings(dem: DEMSampler, proj: LocalProjection, fma9_pol
             bmg = in_g[icy][icx]
             bmr = in_r[icy][icx]
 
-            st_n = max(1, min(5, int(stories) if (stories and stories > 0) else int(round((z_eave - z_ground) / 3.1))))
-            sh = max(2.6, (z_eave - z_ground) / st_n)
+            # Match v10_facade_atlas_packer.py exact z_eave height: never let st_n * sh overflow z_eave!
+            wall_h = max(2.6, z_eave - z_ground)
+            max_fit_stories = max(1, int(wall_h / 2.35))
+            raw_stories = int(ovr.get("num_stories") or (stories if (stories and stories > 0) else round(wall_h / 3.1)))
+            st_n = max(1, min(5, raw_stories, max_fit_stories))
+            sh = wall_h / float(st_n)
             w_thick = 0.24
 
             # Concrete Foundation Plinth (below ground up to +0.52m above grade — authentic Portland house stem wall!)
@@ -881,9 +959,19 @@ def build_pbr_chunked_buildings(dem: DEMSampler, proj: LocalProjection, fma9_pol
                     bmw.faces.new((bmw.verts.new((x0+ox_f,y0+oy_f,z_base)), bmw.verts.new((x1+ox_f,y1+oy_f,z_base)),
                                    bmw.verts.new((x1+ox_f,y1+oy_f,z_ground + 0.50)), bmw.verts.new((x0+ox_f,y0+oy_f,z_ground + 0.50)))).material_index = 9
                 except ValueError: pass
-            # Mount NW Natural Gas Meter & PGE Electric Meter cleanly on side foundation wall for buildings within 240m!
+            # Mount NW Natural Gas Meter & PGE Electric Meter cleanly on non-AI side foundation wall within 240m!
             if dist_st9 < 240.0 and n >= 3:
                 gm_edge = (best_edge + 1) % n
+                if ai_fdir:
+                    for off_e in range(1, n + 1):
+                        cand_e = (best_edge + off_e) % n
+                        cx0, cy0 = ring_xy[cand_e]; cx1, cy1 = ring_xy[(cand_e + 1) % n]
+                        cl = math.hypot(cx1 - cx0, cy1 - cy0)
+                        if cl < 2.2:
+                            continue
+                        if not _ai_face_matches((cy1 - cy0) / cl, -(cx1 - cx0) / cl, ai_fdir, thresh=0.45):
+                            gm_edge = cand_e
+                            break
                 gx0, gy0 = ring_xy[gm_edge]; gx1, gy1 = ring_xy[(gm_edge + 1) % n]
                 gmx, gmy = 0.5 * (gx0 + gx1), 0.5 * (gy0 + gy1)
                 gdx, gdy = gx1 - gx0, gy1 - gy0
@@ -915,16 +1003,7 @@ def build_pbr_chunked_buildings(dem: DEMSampler, proj: LocalProjection, fma9_pol
                 except ValueError: pass
 
             # REAL 0.24m SOLID DOUBLE-SIDED WALLS WITH RECESSED WINDOW JAMBS & OPEN FRONT DOORWAY!
-            ai_hero_chavez = {
-                "1S1E01DA-9300-B2": 1.0,  # east-facing toward Chavez
-                "1S1E01DA-9400-B1": 1.0,
-                "1S1E01DA-9500-B2": 1.0,
-                "1S1E01DA-9700-B1": 1.0,
-                "1S1E01DA-9200-B1": 1.0,
-                "1S1E01DA-7500-B1": -1.0, # west-facing toward Chavez
-                "1S1E01DA-7400-B1": -1.0,
-            }
-            ai_face_dir = ai_hero_chavez.get(bldg_id_str, 0.0)
+            has_ai_facade = bool(ai_fdir)
             for i in range(n):
                 ni = (i + 1) % n
                 x0, y0 = ring_xy[i]; x1, y1 = ring_xy[ni]
@@ -933,17 +1012,44 @@ def build_pbr_chunked_buildings(dem: DEMSampler, proj: LocalProjection, fma9_pol
                 if elen < 0.2: continue
                 # CCW polygon -> inward normal is (-dy/elen, +dx/elen), outward is (+dy/elen, -dx/elen)!
                 inx, iny = -dy / elen, dx / elen
-                out_nx = dy / elen
-                # On the street-facing wall of our 7 Chavez AI photographic hero buildings, keep the outer wall flush
-                # (no protruding procedural porch boxes/sills fighting the photographic AI elevation panel!)
-                if ai_face_dir != 0.0 and (out_nx * ai_face_dir) > 0.65 and elen >= 3.2:
-                    _add_solid_wall_panel(bmw, x0, y0, x1, y1, z_ground, z_eave, inx, iny, w_thick, ext_mi, 4, 6)
+                out_nx, out_ny = dy / elen, -dx / elen
+                is_ai_wall = has_ai_facade and _ai_face_matches(out_nx, out_ny, ai_fdir, thresh=0.45)
+
+                # On ANY AI-facade-covered wall, keep the outer wall 100% flush (zero protruding procedural
+                # sills/headers/glass/porch boxes fighting ai_city_facades_v10.glb at +0.055m!).
+                # Preserve the flush open walkable doorway cutout on walk-in buildings if best_edge lies here.
+                if is_ai_wall:
+                    if i == best_edge and elen >= 3.0 and dist_st9 < 220.0:
+                        door_top = min(z_eave - 0.30, z_ground + min(sh * 0.78, 2.30))
+                        corner_pad_t = min(0.20, 0.42 / max(elen, 0.1))
+                        n_w_d = max(1, min(4, int(elen / 4.2)))
+                        tc_d = 0.5 / n_w_d
+                        hw_d = min(0.22 / n_w_d * 1.35, 0.62 / max(elen, 0.1))
+                        ta_d = max(corner_pad_t, tc_d - hw_d)
+                        tb_d = min(1.0 - corner_pad_t, tc_d + hw_d)
+                        if tb_d > ta_d + 0.04 and door_top > z_ground + 1.85:
+                            _add_solid_wall_panel(bmw, x0, y0, x1, y1, door_top, z_eave, inx, iny, w_thick, ext_mi, 4, 6, cap_bot=True)
+                            _add_solid_wall_panel(bmw, x0, y0, x0 + dx * ta_d, y0 + dy * ta_d, z_ground, door_top, inx, iny, w_thick, ext_mi, 4, 6, cap_right=True)
+                            _add_solid_wall_panel(bmw, x0 + dx * tb_d, y0 + dy * tb_d, x1, y1, z_ground, door_top, inx, iny, w_thick, ext_mi, 4, 6, cap_left=True)
+                        else:
+                            _add_solid_wall_panel(bmw, x0, y0, x1, y1, z_ground, z_eave, inx, iny, w_thick, ext_mi, 4, 6)
+                    else:
+                        _add_solid_wall_panel(bmw, x0, y0, x1, y1, z_ground, z_eave, inx, iny, w_thick, ext_mi, 4, 6)
                     continue
+
                 if elen >= 3.0:
                     n_w = max(1, min(4, int(elen / 4.2)))
+                    # Guarantee >= 0.42m solid corner pier so window sills/headers NEVER clip or extend past wall corners!
+                    corner_pad_t = min(0.20, 0.42 / max(elen, 0.1))
                     for fl in range(st_n):
-                        zb = z_ground + fl * sh; zt = z_ground + (fl + 1) * sh
-                        ws0, ws1 = zb + sh * 0.28, zb + sh * 0.78
+                        zb = z_ground + fl * sh
+                        zt = z_eave if (fl == st_n - 1) else (z_ground + (fl + 1) * sh)
+                        fl_h = max(0.5, zt - zb)
+                        ws0 = zb + min(fl_h * 0.28, 1.05)
+                        ws1 = min(zt - 0.35, zb + min(fl_h * 0.78, 2.45))
+                        if ws1 <= ws0 + 0.45:
+                            _add_solid_wall_panel(bmw, x0, y0, x1, y1, zb, zt, inx, iny, w_thick, ext_mi, 4, 6)
+                            continue
                         door_wall = (fl == 0 and i == best_edge)
                         # Top lintel band above windows/door
                         _add_solid_wall_panel(bmw, x0, y0, x1, y1, ws1, zt, inx, iny, w_thick, ext_mi, 4, 6, cap_bot=True)
@@ -951,20 +1057,24 @@ def build_pbr_chunked_buildings(dem: DEMSampler, proj: LocalProjection, fma9_pol
                         for wi in range(n_w):
                             tc = (wi + 0.5) / n_w
                             hw = min(0.22 / n_w * 1.35, 0.68 / max(elen, 0.1))
-                            ta, tb = max(ct + 0.05, tc - hw), min(0.95, tc + hw)
+                            min_ta = corner_pad_t if wi == 0 else (ct + 0.06)
+                            ta = max(min_ta, tc - hw)
+                            tb = min(1.0 - corner_pad_t, tc + hw)
+                            if tb <= ta + 0.04:
+                                continue
                             if ta > ct + 0.008:
                                 pa = (x0 + dx * ct, y0 + dy * ct); pb = (x0 + dx * ta, y0 + dy * ta)
                                 _add_solid_wall_panel(bmw, pa[0], pa[1], pb[0], pb[1], zb, ws1, inx, iny, w_thick, ext_mi, 4, 6, cap_right=True)
                             ga = (x0 + dx * ta, y0 + dy * ta); gb = (x0 + dx * tb, y0 + dy * tb)
                             if not (door_wall and wi == 0):
-                                # Solid spandrel below window + recessed 3D sill + crisp WHITE Craftsman window frame/mullions + glass!
+                                # Solid spandrel below window + refined architectural sill/header (0.028m proud, 0.055m deep) + recessed meeting rail + glass!
                                 _add_solid_wall_panel(bmw, ga[0], ga[1], gb[0], gb[1], zb, ws0, inx, iny, w_thick, ext_mi, 4, 6, cap_top=True)
-                                # Projecting crisp white exterior window sill + top casing + center horizontal sash rail!
-                                wx_o, wy_o = -inx * 0.075, -iny * 0.075
-                                _add_solid_wall_panel(bmw, ga[0]+wx_o, ga[1]+wy_o, gb[0]+wx_o, gb[1]+wy_o, ws0-0.08, ws0+0.02, inx, iny, 0.11, 6, 6, 6, True, True, True, True)
-                                _add_solid_wall_panel(bmw, ga[0]+wx_o, ga[1]+wy_o, gb[0]+wx_o, gb[1]+wy_o, ws1-0.02, ws1+0.09, inx, iny, 0.10, 6, 6, 6, True, True, True, True)
+                                wx_o, wy_o = -inx * 0.028, -iny * 0.028
+                                _add_solid_wall_panel(bmw, ga[0]+wx_o, ga[1]+wy_o, gb[0]+wx_o, gb[1]+wy_o, ws0-0.045, ws0+0.015, inx, iny, 0.055, 6, 6, 6, True, True, True, True)
+                                _add_solid_wall_panel(bmw, ga[0]+wx_o, ga[1]+wy_o, gb[0]+wx_o, gb[1]+wy_o, ws1-0.012, ws1+0.048, inx, iny, 0.055, 6, 6, 6, True, True, True, True)
                                 w_mid = 0.5 * (ws0 + ws1)
-                                _add_solid_wall_panel(bmw, ga[0]-inx*0.03, ga[1]-iny*0.03, gb[0]-inx*0.03, gb[1]-iny*0.03, w_mid-0.03, w_mid+0.03, inx, iny, 0.08, 6, 6, 6)
+                                rail_in = w_thick * 0.36
+                                _add_solid_wall_panel(bmw, ga[0]+inx*rail_in, ga[1]+iny*rail_in, gb[0]+inx*rail_in, gb[1]+iny*rail_in, w_mid-0.018, w_mid+0.018, inx, iny, 0.045, 6, 6, 6)
                                 gx0, gy0 = ga[0] + inx * (w_thick * 0.5), ga[1] + iny * (w_thick * 0.5)
                                 gx1, gy1 = gb[0] + inx * (w_thick * 0.5), gb[1] + iny * (w_thick * 0.5)
                                 try:
@@ -974,32 +1084,37 @@ def build_pbr_chunked_buildings(dem: DEMSampler, proj: LocalProjection, fma9_pol
                                                    bmg.verts.new((gx0,gy0,ws1)), bmg.verts.new((gx1,gy1,ws1)))).material_index = 0
                                 except ValueError: pass
                             else:
-                                # AUTHENTIC PORTLAND FRONT ENTRY PORCH: Concrete steps + Porch awning/canopy + Twin Craftsman Columns!
                                 ox_p, oy_p = -inx, -iny
                                 pmx, pmy = 0.5 * (ga[0] + gb[0]), 0.5 * (ga[1] + gb[1])
                                 tx_p, ty_p = dx / elen, dy / elen
-                                pw_h = max(0.85, math.hypot(gb[0]-ga[0], gb[1]-ga[1]) * 0.72)
-                                pd_p = 1.15
-                                # Concrete entry stoop + steps (mi=9)
-                                _add_box_r(bmw, pmx + ox_p*(pd_p*0.5), pmy + oy_p*(pd_p*0.5), zb + 0.14, pw_h*2.0, pd_p, 0.28, tx_p, ty_p, ox_p, oy_p, 9)
-                                # Overhanging Porch Canopy (Craftsman roof/awning mi=11 or trim mi=6)
-                                can_mi = 11 if not is_sf else 6
-                                _add_box_r(bmw, pmx + ox_p*(pd_p*0.55), pmy + oy_p*(pd_p*0.55), ws1 + 0.14, pw_h*2.15, pd_p + 0.22, 0.18, tx_p, ty_p, ox_p, oy_p, can_mi)
-                                # Twin Square White Porch Columns + Craftsman Balustrade Railing (matches 1722 SE 39th!)
-                                if is_sf:
-                                    for side_c in (-0.82, 0.82):
-                                        cx_c = pmx + tx_p * (pw_h * side_c) + ox_p * (pd_p - 0.14)
-                                        cy_c = pmy + ty_p * (pw_h * side_c) + oy_p * (pd_p - 0.14)
-                                        _add_box_r(bmw, cx_c, cy_c, zb + 0.28 + (ws1 - zb - 0.20)*0.5, 0.16, 0.16, max(1.2, ws1 - zb - 0.20), tx_p, ty_p, ox_p, oy_p, 6)
-                                    if ovr.get("porch_railing", (h_hash % 2 == 0)):
-                                        # Side porch white handrails + balusters flanking front stoop
-                                        for side_r in (-0.84, 0.84):
-                                            rx_c = pmx + tx_p * (pw_h * side_r) + ox_p * (pd_p * 0.5)
-                                            ry_c = pmy + ty_p * (pw_h * side_r) + oy_p * (pd_p * 0.5)
-                                            _add_box_r(bmw, rx_c, ry_c, zb + 0.92, 0.08, pd_p, 0.07, tx_p, ty_p, ox_p, oy_p, 6)
-                                            _add_box_r(bmw, rx_c, ry_c, zb + 0.60, 0.05, pd_p * 0.92, 0.56, tx_p, ty_p, ox_p, oy_p, 6)
-                                # White door trim casing around open walkable doorway
-                                _add_solid_wall_panel(bmw, ga[0]+ox_p*0.07, ga[1]+oy_p*0.07, gb[0]+ox_p*0.07, gb[1]+oy_p*0.07, ws1-0.03, ws1+0.11, inx, iny, 0.11, 6, 6, 6, True, True, True, True)
+                                # Keep porch strictly inside wall corners so canopies/railings never jut past building sides!
+                                max_corner_h = max(0.55, min(0.5 * (ta + tb), 1.0 - 0.5 * (ta + tb)) * elen - 0.25)
+                                pw_h = min(max_corner_h, max(0.85, math.hypot(gb[0]-ga[0], gb[1]-ga[1]) * 0.72))
+                                if not has_ai_facade:
+                                    # AUTHENTIC PORTLAND FRONT ENTRY PORCH on non-AI procedural houses
+                                    pd_p = 1.15
+                                    # Concrete entry stoop + steps (mi=9)
+                                    _add_box_r(bmw, pmx + ox_p*(pd_p*0.5), pmy + oy_p*(pd_p*0.5), zb + 0.14, pw_h*2.0, pd_p, 0.28, tx_p, ty_p, ox_p, oy_p, 9)
+                                    # Overhanging Porch Canopy (Craftsman roof/awning mi=11 or trim mi=6)
+                                    can_mi = 11 if not is_sf else 6
+                                    _add_box_r(bmw, pmx + ox_p*(pd_p*0.55), pmy + oy_p*(pd_p*0.55), min(zt - 0.16, ws1 + 0.12), pw_h*2.10, pd_p + 0.20, 0.16, tx_p, ty_p, ox_p, oy_p, can_mi)
+                                    # Twin Square Porch Columns + Craftsman Balustrade Railing (matches 1722 SE 39th!)
+                                    if is_sf:
+                                        for side_c in (-0.82, 0.82):
+                                            cx_c = pmx + tx_p * (pw_h * side_c) + ox_p * (pd_p - 0.14)
+                                            cy_c = pmy + ty_p * (pw_h * side_c) + oy_p * (pd_p - 0.14)
+                                            _add_box_r(bmw, cx_c, cy_c, zb + 0.28 + (ws1 - zb - 0.20)*0.5, 0.16, 0.16, max(1.2, ws1 - zb - 0.20), tx_p, ty_p, ox_p, oy_p, 6)
+                                        if ovr.get("porch_railing", (h_hash % 2 == 0)):
+                                            for side_r in (-0.84, 0.84):
+                                                rx_c = pmx + tx_p * (pw_h * side_r) + ox_p * (pd_p * 0.5)
+                                                ry_c = pmy + ty_p * (pw_h * side_r) + oy_p * (pd_p * 0.5)
+                                                _add_box_r(bmw, rx_c, ry_c, zb + 0.92, 0.08, pd_p, 0.07, tx_p, ty_p, ox_p, oy_p, 6)
+                                                _add_box_r(bmw, rx_c, ry_c, zb + 0.60, 0.05, pd_p * 0.92, 0.56, tx_p, ty_p, ox_p, oy_p, 6)
+                                else:
+                                    # AI-facade building side/rear walk-in door: compact concrete step only (no overhanging side-yard canopy!)
+                                    _add_box_r(bmw, pmx + ox_p*0.32, pmy + oy_p*0.32, zb + 0.12, pw_h*1.4, 0.64, 0.24, tx_p, ty_p, ox_p, oy_p, 9)
+                                # Refined door trim header around open walkable doorway (0.028m proud, 0.055m deep, top = ws1 + 0.075)
+                                _add_solid_wall_panel(bmw, ga[0]+ox_p*0.028, ga[1]+oy_p*0.028, gb[0]+ox_p*0.028, gb[1]+oy_p*0.028, ws1-0.015, ws1+0.075, inx, iny, 0.055, 6, 6, 6, True, True, True, True)
                             ct = tb
                         if ct < 0.992:
                             pa = (x0 + dx * ct, y0 + dy * ct)
@@ -1102,9 +1217,9 @@ def build_pbr_chunked_buildings(dem: DEMSampler, proj: LocalProjection, fma9_pol
                 chunk_roof_objs.append(fin(chunk_r[r][c], f"ChunkRoof_{r}_{c}", roof_mats, 0.36, planar_roof_uv=True))
     _export_glb(chunk_wall_objs, OUT_ASSETS / "buildings_outer_chunks_v4.glb")
     _export_glb(chunk_roof_objs, OUT_ASSETS / "buildings_outer_roofs_v4.glb")
-    print(f"  Built {inner_cnt} V8 ARCHITECTURAL walk-in buildings (9 paint colors, porch railings, {len(gas_meters)} gas + {len(electric_meters)} electric meters) "
+    print(f"  Built {inner_cnt} V8 ARCHITECTURAL walk-in buildings (9 paint colors, porch railings, {len(gas_meters)} gas + {len(electric_meters)} electric meters, {len(ai_facade_footprints)} AI-facade-flush footprints) "
           f"+ {outer_cnt} outer buildings in {time.time()-t0:.2f}s!", flush=True)
-    return building_obbs, walkin_colliders, gas_meters, electric_meters, core_house_yards
+    return building_obbs, walkin_colliders, gas_meters, electric_meters, core_house_yards, ai_facade_footprints
 
 
 # =============================================================================
@@ -1114,7 +1229,8 @@ def build_pbr_chunked_buildings(dem: DEMSampler, proj: LocalProjection, fma9_pol
 def export_v4_multimesh_instances(
     dem: DEMSampler, proj: LocalProjection, fma9_poly: list, study_xy_bounds: tuple,
     bldg_obbs: list, walkin_cols: list, gas_meters: list, electric_meters: list,
-    core_house_yards: list, grass_tufts: list, pbot_furniture: dict, power_poles: list
+    core_house_yards: list, grass_tufts: list, pbot_furniture: dict, power_poles: list,
+    ai_facade_footprints: list | None = None
 ):
     print("\n=== 4. Exporting V8 GPU MultiMesh Tables (Massive Trees, Road-Snapped Streetlights, Power Poles, Street-View Yard Microdetails & HeightMap!) ===", flush=True)
     from collections import defaultdict
@@ -1455,6 +1571,7 @@ def export_v4_multimesh_instances(
         "hydrants_3d": hydrants_inst,
         "building_obbs": bldg_obbs,
         "walkin_colliders": walkin_cols,
+        "ai_facade_footprints": ai_facade_footprints or [],
         "gas_meters": gas_meters,
         "electric_meters": electric_meters,
         "water_meters": water_meters,
@@ -1515,10 +1632,11 @@ def main():
     build_pbot_road_markings_glb(DATA_DIR, SIM_DIR / "textures", OUT_ASSETS / "pbot_road_markings_v6.glb", tsamp, proj)
     pbot_furniture = extract_pbot_street_furniture_tables(DATA_DIR, tsamp, proj)
     power_poles = build_pge_powerlines_and_poles(DATA_DIR, OUT_ASSETS / "powerlines_fma9_v8.glb", tsamp, proj)
-    bldg_obbs, walkin_cols, gas_meters, electric_meters, core_house_yards = build_pbr_chunked_buildings(dem, proj, fma9_poly, study_xy_bounds)
+    bldg_obbs, walkin_cols, gas_meters, electric_meters, core_house_yards, ai_facade_footprints = build_pbr_chunked_buildings(dem, proj, fma9_poly, study_xy_bounds)
     export_v4_multimesh_instances(
         dem, proj, fma9_poly, study_xy_bounds, bldg_obbs, walkin_cols,
-        gas_meters, electric_meters, core_house_yards, grass_tufts, pbot_furniture, power_poles
+        gas_meters, electric_meters, core_house_yards, grass_tufts, pbot_furniture, power_poles,
+        ai_facade_footprints
     )
     print(f"\n=== V8 GTA-GRADE STREETSCAPE, POWERLINES, 1:1 YARDS & MASSIVE FOREST COMPLETE IN {time.time()-t_all:.1f}s ===", flush=True)
 

@@ -795,7 +795,7 @@ func _extract_ground_mesh(glb_path: String) -> Mesh:
 		return null
 	var inst := sc.instantiate()
 	var found := _find_first_mesh_rec(inst)
-	inst.queue_free()
+	inst.free()
 	if found == null:
 		push_warning("PortlandLandmarksV11: no MeshInstance3D inside " + glb_path)
 		return null

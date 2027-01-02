@@ -27,6 +27,24 @@ const KNOCK_REACH_M: float = 1.35
 const SOLID_LAYER_BIT: int = 16     ## collision_layer = 16 (layer 5) = solid obstacle
 const SOLID_MASK: int = 0xFFFFF     ## Solid bodies collide with everything by default
 
+## V16 Phase 0B: Shared-rule Property-Line Fence Perimeter Filter constants (1:1 parity with MultiMeshWorldBuilder)
+const FENCE_NEIGHBOR_RADIUS_M: float = 3.2
+const FENCE_MIN_CLUSTER_PANELS: int = 3
+const FENCE_COLLINEAR_DOT_MIN: float = 0.92
+const FENCE_CORNER90_DOT_MAX: float = 0.38
+const FENCE_COLLINEAR_LAT_MAX_M: float = 0.45
+const FENCE_COLLINEAR_LON_MIN_M: float = 0.95
+const FENCE_COLLINEAR_END_MAX_M: float = 1.05
+const FENCE_CORNER_END_MAX_M: float = 1.35
+const FENCE_CORNER_SEG_MAX_M: float = 0.85
+const FENCE_ANGLED_END_MAX_M: float = 0.70
+const FENCE_TIER1_SPECIES: Array[String] = [
+	"fence_picket",
+	"fence_cedar_wire",
+	"fence_cedar",
+	"fence_chainlink",
+]
+
 # Exact verified MultiMesh / mesh node name prefixes from living_props_loader.gd,
 # portland_micro_landscaping.gd and multimesh_world.gd (verified against class_name ... extends Node3D).
 
@@ -124,6 +142,9 @@ class KnockedBody:
 var stats: Dictionary = {
 	"tier1": 0, "tier2": 0, "tier3": 0,
 	"tier1_skipped_duplicate_collider": 0,
+	"fence_colliders": 0,
+	"fence_orphans_filtered": 0,
+	"fence_parity_matched": true,
 	"active_bodies": 0, "knocked_bodies": 0,
 	"chopped_brush": 0, "tipped_props": 0,
 	"last_update_ms": 0.0,
@@ -182,11 +203,176 @@ func setup(wd: WorldData, prop_roots: Array, foliage_root: Node = null, audio_mg
 	for r: Node in roots:
 		_walk_and_classify(r, visited_nodes)
 
+	_enforce_fence_perimeter_parity(foliage_root)
 	_index_tiers()
+	stats["tier1"] = _tier1.size()
+	stats["tier2"] = _tier2.size()
+	stats["tier3"] = _tier3.size()
 
-	print("  YardAndPropPhysicsStreamer V15I: %d Tier-1 solids | %d Tier-2 knockables | %d Tier-3 brush | %d duplicate-collider skips" % [
-		_tier1.size(), _tier2.size(), _tier3.size(), int(stats["tier1_skipped_duplicate_collider"]),
+	print("  YardAndPropPhysicsStreamer V15I: %d Tier-1 solids (%d fence colliders, %d orphan fences filtered, parity=%s) | %d Tier-2 knockables | %d Tier-3 brush | %d duplicate-collider skips" % [
+		_tier1.size(), int(stats["fence_colliders"]), int(stats["fence_orphans_filtered"]),
+		str(stats["fence_parity_matched"]), _tier2.size(), _tier3.size(), int(stats["tier1_skipped_duplicate_collider"]),
 	])
+
+
+## V16 Phase 0B: Applies the identical deterministic 3.2 m / cluster_size >= 3 perimeter rule to Tier-1 fence
+## PropInstances and verifies 1:1 parity with MultiMeshWorldBuilder.get_cleaned_fences().
+func _enforce_fence_perimeter_parity(foliage_root: Node) -> void:
+	var non_fence_t1: Array[PropInstance] = []
+	var by_species: Dictionary = {}
+	for sp: String in FENCE_TIER1_SPECIES:
+		by_species[sp] = []
+
+	for rec: PropInstance in _tier1:
+		if by_species.has(rec.species):
+			(by_species[rec.species] as Array).append(rec)
+		else:
+			non_fence_t1.append(rec)
+
+	var kept_fences: Array[PropInstance] = []
+	var filtered_orphans: int = 0
+
+	for sp: String in FENCE_TIER1_SPECIES:
+		var group: Array = by_species[sp]
+		var n: int = group.size()
+		if n == 0:
+			continue
+		var xs := PackedFloat32Array()
+		var zs := PackedFloat32Array()
+		var uxs := PackedFloat32Array()
+		var uzs := PackedFloat32Array()
+		var hls := PackedFloat32Array()
+		xs.resize(n); zs.resize(n); uxs.resize(n); uzs.resize(n); hls.resize(n)
+
+		var grid: Dictionary = {}
+		for i in range(n):
+			var rec: PropInstance = group[i] as PropInstance
+			var px: float = rec.world_tf.origin.x
+			var pz: float = rec.world_tf.origin.z
+			var bx_v := Vector2(rec.world_tf.basis.x.x, rec.world_tf.basis.x.z)
+			var bx_len: float = bx_v.length()
+			var ux: float = bx_v.x / bx_len if bx_len > 1e-5 else 1.0
+			var uz: float = bx_v.y / bx_len if bx_len > 1e-5 else 0.0
+			var hl: float = maxf(rec.mesh_aabb.size.x * 0.5 * bx_len, 0.25)
+			xs[i] = px; zs[i] = pz; uxs[i] = ux; uzs[i] = uz; hls[i] = hl
+			var cell := Vector2i(int(floor(px / FENCE_NEIGHBOR_RADIUS_M)), int(floor(pz / FENCE_NEIGHBOR_RADIUS_M)))
+			if not grid.has(cell):
+				grid[cell] = []
+			(grid[cell] as Array).append(i)
+
+		var adj: Array = []
+		adj.resize(n)
+		for i in range(n):
+			adj[i] = []
+
+		for i in range(n):
+			var gx: int = int(floor(xs[i] / FENCE_NEIGHBOR_RADIUS_M))
+			var gz: int = int(floor(zs[i] / FENCE_NEIGHBOR_RADIUS_M))
+			for ox in range(-1, 2):
+				for oz in range(-1, 2):
+					var bucket: Variant = grid.get(Vector2i(gx + ox, gz + oz))
+					if bucket == null:
+						continue
+					for j_var in (bucket as Array):
+						var j: int = int(j_var)
+						if j <= i:
+							continue
+						if _fence_panels_connected(
+							xs[i], zs[i], uxs[i], uzs[i], hls[i],
+							xs[j], zs[j], uxs[j], uzs[j], hls[j]
+						):
+							(adj[i] as Array).append(j)
+							(adj[j] as Array).append(i)
+
+		var visited := PackedByteArray()
+		visited.resize(n)
+		visited.fill(0)
+		var kept_idx: Array[int] = []
+		for i in range(n):
+			if visited[i] != 0:
+				continue
+			var stack: Array[int] = [i]
+			visited[i] = 1
+			var comp: Array[int] = []
+			while not stack.is_empty():
+				var u: int = stack.pop_back()
+				comp.append(u)
+				for v_var in (adj[u] as Array):
+					var v: int = int(v_var)
+					if visited[v] == 0:
+						visited[v] = 1
+						stack.append(v)
+			if comp.size() >= FENCE_MIN_CLUSTER_PANELS:
+				for idx: int in comp:
+					kept_idx.append(idx)
+			else:
+				filtered_orphans += comp.size()
+
+		kept_idx.sort()
+		for idx: int in kept_idx:
+			kept_fences.append(group[idx] as PropInstance)
+
+	_tier1 = non_fence_t1
+	_tier1.append_array(kept_fences)
+	stats["fence_colliders"] = kept_fences.size()
+	stats["fence_orphans_filtered"] = filtered_orphans
+
+	var parity_ok: bool = true
+	if foliage_root != null and foliage_root.has_method("get_cleaned_fences"):
+		var cleaned_dict: Dictionary = foliage_root.call("get_cleaned_fences")
+		var expected_total: int = 0
+		for k in cleaned_dict.keys():
+			expected_total += (cleaned_dict[k] as Array).size()
+		parity_ok = (expected_total == kept_fences.size())
+		if not parity_ok:
+			push_warning("YardAndPropPhysicsStreamer: fence collider count (%d) != MultiMeshWorldBuilder cleaned fences (%d)" % [
+				kept_fences.size(), expected_total
+			])
+	stats["fence_parity_matched"] = parity_ok
+
+
+static func _fence_seg_pt_dist_2d(px: float, pz: float, ax: float, az: float, bx: float, bz: float) -> float:
+	var abx: float = bx - ax
+	var abz: float = bz - az
+	var l2: float = abx * abx + abz * abz
+	var t: float = clampf(((px - ax) * abx + (pz - az) * abz) / maxf(l2, 1e-6), 0.0, 1.0)
+	var dx: float = px - (ax + abx * t)
+	var dz: float = pz - (az + abz * t)
+	return sqrt(dx * dx + dz * dz)
+
+
+static func _fence_panels_connected(
+	x1: float, z1: float, u1x: float, u1z: float, hl1: float,
+	x2: float, z2: float, u2x: float, u2z: float, hl2: float
+) -> bool:
+	var dx: float = x2 - x1
+	var dz: float = z2 - z1
+	var cd2: float = dx * dx + dz * dz
+	if cd2 > FENCE_NEIGHBOR_RADIUS_M * FENCE_NEIGHBOR_RADIUS_M or cd2 < 0.75 * 0.75:
+		return false
+	var dot: float = absf(u1x * u2x + u1z * u2z)
+	var a0x: float = x1 - u1x * hl1; var a0z: float = z1 - u1z * hl1
+	var a1x: float = x1 + u1x * hl1; var a1z: float = z1 + u1z * hl1
+	var b0x: float = x2 - u2x * hl2; var b0z: float = z2 - u2z * hl2
+	var b1x: float = x2 + u2x * hl2; var b1z: float = z2 + u2z * hl2
+	var ed: float = minf(
+		minf(Vector2(a0x - b0x, a0z - b0z).length(), Vector2(a0x - b1x, a0z - b1z).length()),
+		minf(Vector2(a1x - b0x, a1z - b0z).length(), Vector2(a1x - b1x, a1z - b1z).length())
+	)
+	if dot >= FENCE_COLLINEAR_DOT_MIN:
+		var lat1: float = absf(-u1z * dx + u1x * dz)
+		var lat2: float = absf(-u2z * dx + u2x * dz)
+		var lon1: float = absf(u1x * dx + u1z * dz)
+		return maxf(lat1, lat2) <= FENCE_COLLINEAR_LAT_MAX_M and lon1 >= FENCE_COLLINEAR_LON_MIN_M and ed <= FENCE_COLLINEAR_END_MAX_M
+	if dot <= FENCE_CORNER90_DOT_MAX:
+		if ed <= FENCE_CORNER_END_MAX_M:
+			return true
+		var sd: float = minf(
+			minf(_fence_seg_pt_dist_2d(a0x, a0z, b0x, b0z, b1x, b1z), _fence_seg_pt_dist_2d(a1x, a1z, b0x, b0z, b1x, b1z)),
+			minf(_fence_seg_pt_dist_2d(b0x, b0z, a0x, a0z, a1x, a1z), _fence_seg_pt_dist_2d(b1x, b1z, a0x, a0z, a1x, a1z))
+		)
+		return sd <= FENCE_CORNER_SEG_MAX_M
+	return ed <= FENCE_ANGLED_END_MAX_M
 
 
 func _walk_and_classify(n: Node, visited: Dictionary) -> void:
@@ -244,9 +430,11 @@ func _classify_multimesh(mmi: MultiMeshInstance3D) -> void:
 
 	var mesh_ab: AABB = mm.mesh.get_aabb()
 	var mmi_global: Transform3D = mmi.global_transform
+	var meta_tfs: Variant = mmi.get_meta(&"cleaned_fence_transforms") if mmi.has_meta(&"cleaned_fence_transforms") else null
+	var use_meta_tfs: bool = (typeof(meta_tfs) == TYPE_ARRAY and (meta_tfs as Array).size() == mm.instance_count)
 	var count: int = mm.instance_count
 	for i in range(count):
-		var local_tf: Transform3D = mm.get_instance_transform(i)
+		var local_tf: Transform3D = (meta_tfs as Array)[i] if use_meta_tfs else mm.get_instance_transform(i)
 		# Zero-scale instances have already been culled by the builder -> skip cheaply
 		if local_tf.basis.x.length_squared() < 1e-6 and local_tf.basis.z.length_squared() < 1e-6:
 			continue
@@ -771,6 +959,9 @@ func get_stats() -> Dictionary:
 		"tier1_total": _tier1.size(),
 		"tier2_total": _tier2.size(),
 		"tier3_total": _tier3.size(),
+		"fence_colliders": int(stats["fence_colliders"]),
+		"fence_orphans_filtered": int(stats["fence_orphans_filtered"]),
+		"fence_parity_matched": bool(stats["fence_parity_matched"]),
 		"active_bodies": _active_bodies.size(),
 		"knocked_bodies": _knocked_pool.size(),
 		"tipped_props": int(stats["tipped_props"]),

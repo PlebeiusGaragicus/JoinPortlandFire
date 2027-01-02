@@ -1,0 +1,16 @@
+{
+  "source": "M1_Ultra_Qwen25VL_Overnight",
+  "siding_slot": 3,
+  "roof_slot": 0,
+  "notes": "The building has a modern design with large glass windows and a brick facade.",
+  "v15_street_details": {
+    "sign_text": "4220",
+    "business_category": "apartment",
+    "awning_color": "",
+    "yard_groundcover": "concrete",
+    "shrub_density": 0.3,
+    "has_porch": false,
+    "has_parking_lot": false,
+    "storefront_glass": false
+  }
+}

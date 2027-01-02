@@ -9,9 +9,8 @@ extends Node3D
 ##   3. 14 Authentic Portland Street Manhole Steam Vents along SE Cesar E. Chavez Blvd, Station 9 corner,
 ##      SE Hawthorne Blvd, SE Belmont St (incl. Horse Brass & Movie Madness), and SE Division Restaurant Row —
 ##      wispy rising translucent steam with warm amber/neon-tinted cyberpunk night glow, Layer 4, culled at 160m!
-##   4. V12 rain-only street detail, hidden whenever rain_intensity <= 0.15: drip curtains under the Station 9
-##      bay headers, entry canopy, Bagdad marquee and Hawthorne sign boards (one MultiMesh per cluster, hard
-##      cull 75 m), and runoff swirls at the curb low spots.
+##   4. V12 rain-only street detail, hidden whenever rain_intensity <= 0.15: runoff swirls at the curb low spots.
+##      (V16: the eave drip curtains were removed; they read as bright streaks on the building facades.)
 ##   5. V12 raindrop lens overlay (CanvasLayer 3) at the screen edges, only on foot, outdoors, in steady rain.
 ##   6. V15 anti-aliasing and film grade: apply_photoreal_aa_and_grading(), run by setup() on the main viewport.
 ##   7. V15S HDR: enable_native_hdr_output() turns on EDR on Apple displays, and the AgX grade uses the extra range.
@@ -40,8 +39,6 @@ const LAURELHURST_RECT := Rect2(-664.0, -1346.0, 600.0, 377.0)
 const MT_TABOR_RECT := Rect2(1604.0, -649.0, 522.0, 1224.0)
 
 const RAIN_FX_ON: float = 0.15
-const DRIP_CULL_M: float = 55.0        # V13-A5 hard visibility_range_end <= 55 m for every eave drip cluster
-const DRIP_STRIP_M: float = 1.2        # Longest curtain quad; wide edges are split into several
 const DRAIN_FADE_M: float = 50.0       # V13-A5 hard visibility_range_end <= 50 m for every storm drain cluster
 const LENS_RAIN_ON: float = 0.25
 const LENS_LAYER: int = 3
@@ -93,43 +90,11 @@ const _P_SKY_REFLECT_COLOR: StringName = &"sky_reflect_color"
 const _P_RAY_COLOR: StringName = &"ray_color"
 const _P_SUN_DIR: StringName = &"sun_dir"
 const _P_RAY_INTENSITY: StringName = &"ray_intensity"
-const _P_WATER_COLOR: StringName = &"water_color"
-const _P_GLOW_AMOUNT: StringName = &"glow_amount"
 const _P_SKY_COLOR: StringName = &"sky_color"
 const _P_STRENGTH: StringName = &"strength"
 const _P_ASPECT: StringName = &"aspect"
 const _P_FADE_START_M: StringName = &"fade_start_m"
 const _P_FADE_END_M: StringName = &"fade_end_m"
-
-# Drip edges, grouped into clusters small enough that the shader fades them out before the 75 m cull.
-# [x, z, yaw (0 = edge runs east-west, PI/2 = north-south), width, lip height above sample_height()]
-# Station 9 lips come from station9_v4_pbr.glb; its sample_height() is st9_z0 + 0.08.
-const DRIP_CLUSTERS := {
-	"Station9": [
-		[-17.98, -4.55, PI * 0.5, 4.5, 4.46],      # Bay 1 red header band
-		[-17.98, -10.30, PI * 0.5, 4.5, 4.46],     # Bay 2
-		[-21.50, -3.30, 0.0, 6.4, 3.37],           # Entry canopy, apron side
-		[-24.74, -2.09, PI * 0.5, 2.3, 3.37],      # Entry canopy, street end
-	],
-	# Hawthorne lips are the lower front edges of the sign boards built by HawthorneRealBusinesses
-	"Bagdad_Powells": [
-		[-244.69, -149.12, 0.0, 9.0, 3.15],        # Bagdad marquee
-		[-252.90, -147.45, 0.0, 4.6, 2.42],
-		[-234.60, -147.37, 0.0, 4.2, 3.02],        # Backstage
-		[-234.88, -168.28, 0.0, 8.4, 3.06],        # Powell's
-		[-224.13, -168.23, 0.0, 6.4, 3.06],        # Fresh Pot
-		[-257.70, -168.38, 0.0, 5.0, 3.08],        # Memento
-	],
-	"Nicks": [[-187.60, -147.69, 0.0, 8.6, 3.10]],
-	"BreadInk_GameExchange": [
-		[-317.30, -148.07, 0.0, 6.6, 3.09],
-		[-335.80, -168.59, 0.0, 4.0, 3.15],
-	],
-	"RedLight_Jackpot": [
-		[-355.70, -148.29, 0.0, 10.0, 3.08],
-		[-371.61, -148.00, 0.0, 6.4, 3.08],
-	],
-}
 
 # Curb inlets: [street, nominal position along it, side]. Tight sub-clusters keep every swirl well within 50m cull!
 const DRAIN_SPOTS := {
@@ -149,70 +114,6 @@ const PUDDLE_CLEARANCE_M: float = 4.0
 
 # Station 9 interior, in metres above sample_height(): used to keep the lens effect outdoors
 const STATION9_ROOMS: Array[Rect2] = [Rect2(-25.5, -0.95, 28.9, 9.5), Rect2(-17.7, -14.0, 21.1, 13.2)]
-
-const DRIP_SHADER_CODE := """shader_type spatial;
-render_mode blend_mix, depth_draw_never, cull_disabled, unshaded, shadows_disabled;
-
-// Falling eave water. Instance basis: X = strip width, Y = drop height. COLOR of the instance is unused.
-// INSTANCE_CUSTOM: r = seed, g = width m, b = height m
-uniform float rain_intensity : hint_range(0.0, 1.0) = 0.0;
-uniform vec3 water_color : source_color = vec3(0.70, 0.78, 0.86);
-uniform vec3 glow_color : source_color = vec3(1.0, 0.72, 0.42);
-uniform float glow_amount : hint_range(0.0, 1.0) = 0.0;
-uniform float fade_end_m = 50.0;
-
-varying flat vec3 v_custom;
-
-float h11(float p) {
-	p = fract(p * 0.1031);
-	p *= p + 33.33;
-	return fract(p * (p + p));
-}
-
-// One layer of thin threads, `density` columns per metre
-float threads(vec2 m, float density, float speed, float salt) {
-	float gx = m.x * density;
-	float id = floor(gx);
-	float h = h11(id + salt + v_custom.x * 211.0);
-	float h2 = h11(id * 1.7 + salt * 3.1 + 5.0);
-	float on = step(h, 0.22 + 0.62 * rain_intensity);
-	// Every column has its own phase; drops accelerate as they fall
-	float fall = sqrt(max(m.y, 0.0) * 0.204);                      // seconds since the lip, 2 / g
-	float clock = (TIME * speed - fall) * mix(1.1, 2.6, h2) + h * 9.0;
-	float drop = fract(clock);
-	float bead = smoothstep(0.62, 0.97, drop) * (1.0 - smoothstep(0.97, 1.0, drop));
-	float wander = (h2 - 0.5) * 0.5;
-	float px = max(fwidth(gx), 0.001);
-	float w = max(0.055, px * 0.55);
-	float line = (1.0 - smoothstep(w * 0.5, w, abs(fract(gx) - 0.5 - wander))) * min(0.055 / w, 1.0);
-	// The thread is nearly solid at the lip and breaks into drops lower down
-	float body = mix(0.55, 0.06, smoothstep(0.0, 0.9, m.y));
-	return line * on * (body + bead);
-}
-
-void vertex() {
-	v_custom = INSTANCE_CUSTOM.rgb;
-	if (rain_intensity < 0.02 || distance(MODEL_MATRIX[3].xyz, CAMERA_POSITION_WORLD) > fade_end_m + 2.0) {
-		VERTEX = vec3(0.0);
-	}
-}
-
-void fragment() {
-	float dist = length(VERTEX);
-	float fade = (1.0 - smoothstep(fade_end_m * 0.6, fade_end_m, dist)) * smoothstep(0.35, 1.3, dist);
-	vec2 m = vec2(UV.x * v_custom.y, UV.y * v_custom.z);           // metres from the lip
-	float water = threads(m, 11.0, 1.0, 3.0) + 0.6 * threads(m + vec2(0.37, 0.0), 19.0, 1.15, 71.0);
-	// Hanging bead row along the lip, splash mist at the ground
-	float lip = exp(-m.y * 42.0) * (0.35 + 0.35 * sin(m.x * 47.0 + v_custom.x * 20.0));
-	float up = max(v_custom.z - m.y, 0.0);
-	float splash = exp(-up * 15.0) * (0.35 + 0.65 * h11(floor(m.x * 16.0) + floor(TIME * 13.0) * 3.7));
-	float side = smoothstep(0.0, 0.03, UV.x) * smoothstep(1.0, 0.97, UV.x);
-	float shimmer = 0.80 + 0.20 * sin(m.y * 21.0 - TIME * 17.0 + m.x * 5.0);
-	float a = (water * shimmer + max(lip, 0.0) + splash * 0.35) * side * fade * smoothstep(0.12, 0.45, rain_intensity);
-	ALBEDO = mix(water_color, glow_color, glow_amount * (0.35 + 0.35 * shimmer));
-	ALPHA = clamp(a * 0.46, 0.0, 0.55);
-}
-"""
 
 const DRAIN_SHADER_CODE := """shader_type spatial;
 render_mode blend_mix, depth_draw_never, cull_back, diffuse_burley, specular_schlick_ggx, shadows_disabled;
@@ -398,7 +299,7 @@ var puddle_count: int = 0
 var sun_shaft_count: int = 0
 var steam_vent_count: int = 0
 var maple_leaf_emitter_count: int = 0
-var drip_strip_count: int = 0
+var drip_strip_count: int = 0          # V16: always 0, kept for telemetry
 var drain_swirl_count: int = 0
 
 # Optional test/debug overrides (< 0.0 means automatic live weather control)
@@ -433,8 +334,7 @@ var _steam_mat: StandardMaterial3D
 var _steam_mats: Dictionary = {}   # palette_key -> StandardMaterial3D
 var _steam_puff_tex: GradientTexture2D
 
-var _drip_mat: ShaderMaterial
-var _drip_nodes: Array[MultiMeshInstance3D] = []
+var _drip_nodes: Array[MultiMeshInstance3D] = []   # V16: always empty, kept for telemetry
 var _drain_mat: ShaderMaterial
 var _drain_nodes: Array[MultiMeshInstance3D] = []
 var _puddle_spots: PackedVector2Array = PackedVector2Array()
@@ -470,8 +370,8 @@ var _last_puddle_wet: float = -1.0
 var _last_puddle_rain: float = -1.0
 var _last_puddle_night: float = -1.0
 var _last_rain_fx_vis: int = -1
-var _last_drip_rain: float = -1.0
-var _last_drip_night: float = -1.0
+var _last_drain_rain: float = -1.0
+var _last_drain_night: float = -1.0
 var _last_steam_f: float = -1.0
 var _last_steam_night: float = -1.0
 var _last_steam_rain: float = -1.0
@@ -497,7 +397,6 @@ func setup(wd: WorldData, wx: WeatherLightingController, instances_dict: Diction
 	_build_forest_sun_shafts(instances_dict)
 	_build_sun_shaft_maple_leaves()
 	_build_manhole_steam_vents()
-	_build_drip_curtains()
 	_build_drain_swirls()
 	_build_lens_overlay()
 	_setup_aa_and_grading()
@@ -1822,44 +1721,8 @@ func _update_steam_state(cam_pos: Vector3) -> void:
 
 
 # =============================================================================
-# 4. EAVE DRIP CURTAINS & STORM-DRAIN RUNOFF (RAIN ONLY)
+# 4. STORM-DRAIN RUNOFF (RAIN ONLY)
 # =============================================================================
-
-func _build_drip_curtains() -> void:
-	var sh := Shader.new()
-	sh.code = DRIP_SHADER_CODE
-	_drip_mat = ShaderMaterial.new()
-	_drip_mat.shader = sh
-
-	# Unit quad hanging from the lip: x -0.5..0.5, y 0..-1, UV.y = 0 at the lip
-	var quad := _quad_mesh(
-		[Vector3(-0.5, 0, 0), Vector3(0.5, 0, 0), Vector3(0.5, -1, 0), Vector3(-0.5, -1, 0)], Vector3.BACK)
-	var max_radius := 0.0
-	for key: String in DRIP_CLUSTERS:
-		var items: Array = []
-		for e: Array in DRIP_CLUSTERS[key]:
-			var basis_ := Basis(Vector3.UP, float(e[2]))
-			var width: float = e[3]
-			var strips := maxi(1, ceili(width / DRIP_STRIP_M))
-			var w := width / float(strips)
-			var centre := Vector3(float(e[0]), 0.0, float(e[1]))
-			var grade := world_data.sample_height(centre.x, centre.z) if world_data else 48.68
-			# The drop ends on the visible surface: flat at the station, a raised sidewalk on Hawthorne
-			var foot := 0.02 if key == "Station9" else 0.22
-			for i in range(strips):
-				var p := centre + basis_.x * ((float(i) + 0.5) * w - width * 0.5)
-				p.y = grade + float(e[4])
-				var h := float(e[4]) - foot
-				items.append([Transform3D(basis_ * Basis.from_scale(Vector3(w, h, 1.0)), p),
-					Color(fmod(float(drip_strip_count) * 0.6180339, 1.0), w, h, 0.0)])
-				drip_strip_count += 1
-		var mmi := _spawn_rain_multimesh("DripCurtain_" + key, quad, _drip_mat, items)
-		max_radius = maxf(max_radius, _cluster_radius(items))
-		mmi.visibility_range_end = DRIP_CULL_M
-		mmi.visibility_range_end_margin = 6.0
-		_drip_nodes.append(mmi)
-	_drip_mat.set_shader_parameter(_P_FADE_END_M, clampf(DRIP_CULL_M - max_radius, 28.0, DRIP_CULL_M))
-
 
 func _build_drain_swirls() -> void:
 	var sh := Shader.new()
@@ -1941,11 +1804,6 @@ func _cluster_bounds(items: Array) -> AABB:
 	return box
 
 
-func _cluster_radius(items: Array) -> float:
-	# Plus half a strip and the drop below the lip
-	return _cluster_bounds(items).size.length() * 0.5 + 2.5
-
-
 ## `items` holds [Transform3D, Color custom] pairs in world space.
 func _spawn_rain_multimesh(node_name: String, mesh: Mesh, mat: Material, items: Array) -> MultiMeshInstance3D:
 	var centre := _cluster_bounds(items).get_center()
@@ -1974,16 +1832,11 @@ func _spawn_rain_multimesh(node_name: String, mesh: Mesh, mat: Material, items: 
 func _update_rain_street_fx() -> void:
 	var rain := clampf(weather_ctrl.rain_intensity, 0.0, 1.0) if weather_ctrl else 0.0
 	var eff_wet := _compute_effective_puddle_wetness()
-	# Hide rain drips & storm-drain swirls completely in dry weather (wetness < 0.15) or light mist!
+	# Hide storm-drain swirls completely in dry weather (wetness < 0.15) or light mist!
 	var raining := (rain > RAIN_FX_ON) and (eff_wet >= RAIN_FX_ON)
 	var vis_int := 1 if raining else 0
 	if _last_rain_fx_vis != vis_int:
 		_last_rain_fx_vis = vis_int
-		var dn := _drip_nodes.size()
-		var di := 0
-		while di < dn:
-			_drip_nodes[di].visible = raining
-			di += 1
 		var sn := _drain_nodes.size()
 		var si := 0
 		while si < sn:
@@ -1992,13 +1845,10 @@ func _update_rain_street_fx() -> void:
 	if not raining:
 		return
 	var night := clampf(weather_ctrl.night_factor, 0.0, 1.0)
-	if absf(rain - _last_drip_rain) <= 0.002 and absf(night - _last_drip_night) <= 0.002:
+	if absf(rain - _last_drain_rain) <= 0.002 and absf(night - _last_drain_night) <= 0.002:
 		return
-	_last_drip_rain = rain
-	_last_drip_night = night
-	_drip_mat.set_shader_parameter(_P_RAIN_INTENSITY, rain)
-	_drip_mat.set_shader_parameter(_P_WATER_COLOR, Color(0.70, 0.78, 0.86).lerp(Color(0.20, 0.24, 0.30), night))
-	_drip_mat.set_shader_parameter(_P_GLOW_AMOUNT, night * 0.75)
+	_last_drain_rain = rain
+	_last_drain_night = night
 	_drain_mat.set_shader_parameter(_P_RAIN_INTENSITY, rain)
 	_drain_mat.set_shader_parameter(_P_NIGHT_FACTOR, night)
 	_drain_mat.set_shader_parameter(_P_SKY_COLOR, Color(0.42, 0.48, 0.55).lerp(Color(0.10, 0.15, 0.24), night))

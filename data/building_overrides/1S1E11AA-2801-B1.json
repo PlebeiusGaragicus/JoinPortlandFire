@@ -1,0 +1,16 @@
+{
+  "source": "M1_Ultra_Qwen25VL_Overnight",
+  "siding_slot": 14,
+  "roof_slot": 0,
+  "notes": "The main building has a modern design with dark wood siding and a red accent wall.",
+  "v15_street_details": {
+    "sign_text": "21st Century",
+    "business_category": "office",
+    "awning_color": "",
+    "yard_groundcover": "concrete",
+    "shrub_density": 0.3,
+    "has_porch": false,
+    "has_parking_lot": false,
+    "storefront_glass": false
+  }
+}

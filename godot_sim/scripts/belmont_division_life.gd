@@ -42,21 +42,46 @@ const GLOW: Dictionary = {
 	"heater": [0.25, 3.0, 0.4],
 }
 
-# [fascia name, sub sign, icon, neon color, awning stripe color]
+# Verified SE Division St businesses: name and address are in data/osm_parking_and_pois.json and in at least one
+# independent web source (audited 2027-01-01). Facades without a match here get no storefront, so never add
+# a placeholder name. belmont_division_interiors.gd already hangs signs at x = -351.5 (covers 3572-3574) and
+# x = -244 (covers 3636-3652), so those are left out.
+# [fascia name, sub sign, icon ("" = none), neon color, awning stripe color, world x, side (-1 north, +1 south)]
 const SHOPS: Array = [
-	["SCOOP & SPRUCE", "ICE CREAM", "cone", Color(1.0, 0.45, 0.65), Color(0.86, 0.32, 0.46)],
-	["KUMO RAMEN", "NOODLE BAR", "bowl", Color(1.0, 0.22, 0.14), Color(0.62, 0.08, 0.07)],
-	["DOUGH PARLOR", "WOOD-FIRED PIZZA", "pizza", Color(1.0, 0.66, 0.12), Color(0.10, 0.40, 0.22)],
-	["MARIGOLD CANTINA", "TACOS", "ring", Color(1.0, 0.56, 0.08), Color(0.82, 0.42, 0.04)],
-	["SALTED PEAR", "CREAMERY", "cone", Color(0.45, 1.0, 0.75), Color(0.12, 0.52, 0.48)],
-	["THE CEDAR TABLE", "SUPPER", "ring", Color(1.0, 0.82, 0.50), Color(0.30, 0.18, 0.09)],
-	["PAPER LANTERN", "DUMPLINGS", "bowl", Color(1.0, 0.30, 0.20), Color(0.55, 0.10, 0.20)],
-	["SLICE OF SUNDAY", "PIZZERIA", "pizza", Color(1.0, 0.20, 0.16), Color(0.70, 0.10, 0.08)],
-	["HONEY HOLLOW", "GELATO", "cone", Color(1.0, 0.76, 0.18), Color(0.80, 0.55, 0.10)],
-	["FORK & FIDDLE", "BRUNCH", "ring", Color(0.20, 0.90, 1.0), Color(0.07, 0.30, 0.45)],
-	["GOLDEN BROTH", "PHO", "bowl", Color(0.35, 1.0, 0.45), Color(0.14, 0.36, 0.14)],
-	["PLUM STREET TEA", "BOBA", "ring", Color(0.75, 0.40, 1.0), Color(0.34, 0.14, 0.44)],
+	["ALL AROUND AUTOMOTIVE", "AUTO REPAIR", "", Color(0.45, 0.85, 1.0), Color(0.07, 0.30, 0.45), -518.0, 1.0],   # 3434 SE Division St
+	["CIBO", "WOOD-FIRED PIZZA", "pizza", Color(1.0, 0.66, 0.12), Color(0.10, 0.40, 0.22), -430.0, -1.0],   # 3539 SE Division St
+	["TOMORROW THEATER", "PAM CUT", "", Color(0.75, 0.50, 1.0), Color(0.34, 0.18, 0.44), -414.0, 1.0],   # 3530 SE Division St
+	["BETTER DAYS CAFE", "COFFEE", "ring", Color(1.0, 0.82, 0.50), Color(0.62, 0.10, 0.08), -394.0, -1.0],   # 3551 SE Division St
+	["CAT'S PAW SALOON", "BAR", "ring", Color(1.0, 0.56, 0.20), Color(0.30, 0.18, 0.09), -369.0, -1.0],   # 3565 SE Division St
+	["ATLAS PIZZA", "PIZZA", "pizza", Color(1.0, 0.66, 0.12), Color(0.10, 0.40, 0.22), -361.0, 1.0],   # 3570 SE Division St
+	["ST. SALVAGE", "VINTAGE", "", Color(0.45, 1.0, 0.75), Color(0.12, 0.42, 0.40), -341.0, 1.0],   # 3576 SE Division St
+	["ROGUE BARBER COLLECTIVE", "BARBERS", "", Color(0.45, 0.85, 1.0), Color(0.07, 0.30, 0.45), -335.0, 1.0],   # 3580 SE Division St
+	["FUMERIE", "PARFUMERIE", "", Color(0.75, 0.50, 1.0), Color(0.34, 0.18, 0.44), -326.0, 1.0],   # 3584 SE Division St
+	["1919", "BAR", "ring", Color(1.0, 0.56, 0.20), Color(0.30, 0.18, 0.09), -319.0, 1.0],   # 3588 SE Division St
+	["CARTER & ROSE", "CERAMICS", "", Color(0.45, 1.0, 0.75), Color(0.12, 0.42, 0.40), -315.0, -1.0],   # 3601 SE Division St
+	["CHAYO", "TACOS", "ring", Color(1.0, 0.82, 0.50), Color(0.62, 0.10, 0.08), -308.0, -1.0],   # 3605 SE Division St
+	["BROTHERS CANNABIS", "DISPENSARY", "", Color(0.45, 1.0, 0.75), Color(0.12, 0.42, 0.40), -300.0, -1.0],   # 3609 SE Division St
+	["MARY JANE'S HOUSE OF GLASS", "GLASS", "", Color(0.75, 0.50, 1.0), Color(0.34, 0.18, 0.44), -291.0, -1.0],   # 3619 SE Division St
+	["REALLY GOOD STUFF", "VINTAGE", "", Color(0.45, 1.0, 0.75), Color(0.12, 0.42, 0.40), -278.0, -1.0],   # 3629 SE Division St
+	["ARTIFACT", "CREATIVE RECYCLE", "", Color(0.45, 1.0, 0.75), Color(0.12, 0.42, 0.40), -274.0, 1.0],   # 3630 SE Division St
+	["SOMEDAY", "BAR", "ring", Color(1.0, 0.56, 0.20), Color(0.30, 0.18, 0.09), -262.0, 1.0],   # 3634 SE Division St
+	["COLLAGE", "CRAFT SUPPLIES", "", Color(0.75, 0.50, 1.0), Color(0.34, 0.18, 0.44), -249.0, -1.0],   # 3701 SE Division St
+	["PINOLO GELATO", "GELATO", "cone", Color(1.0, 0.45, 0.65), Color(0.86, 0.32, 0.46), -237.0, -1.0],   # 3707 SE Division St
+	["HARLOW", "CAFE & JUICE BAR", "ring", Color(1.0, 0.82, 0.50), Color(0.62, 0.10, 0.08), -225.0, -1.0],   # 3715 SE Division St
+	["DIVISION DO IT BEST HARDWARE", "HARDWARE", "", Color(0.45, 0.85, 1.0), Color(0.07, 0.30, 0.45), -202.0, 1.0],   # 3734 SE Division St
+	["LITTLE BIG BURGER", "BURGERS", "ring", Color(1.0, 0.82, 0.50), Color(0.62, 0.10, 0.08), -115.0, 1.0],   # 3810 SE Division St
+	["TRAVEL FELIZ", "TRAVEL", "", Color(0.45, 0.85, 1.0), Color(0.07, 0.30, 0.45), -86.0, 1.0],   # 3836 SE Division St
+	["TIBET A GIFT", "GIFTS", "", Color(0.45, 1.0, 0.75), Color(0.12, 0.42, 0.40), -70.0, 1.0],   # 3848 SE Division St
+	["VILLAGE MERCHANTS", "CONSIGNMENT", "", Color(0.45, 1.0, 0.75), Color(0.12, 0.42, 0.40), 124.0, -1.0],   # 4035 SE Division St
+	["SCKAVONE'S", "RESTAURANT", "ring", Color(1.0, 0.82, 0.50), Color(0.62, 0.10, 0.08), 159.0, 1.0],   # 4100 SE Division St
+	["THE TROPICAL HUT", "FISH & REPTILES", "", Color(0.45, 1.0, 0.75), Color(0.12, 0.42, 0.40), 166.0, 1.0],   # 4106 SE Division St
+	["CERTI-CLEAN", "DRY CLEANERS", "", Color(0.45, 0.85, 1.0), Color(0.07, 0.30, 0.45), 179.0, 1.0],   # 4118 SE Division St
+	["MARINO ADRIATIC CAFE", "COFFEE", "ring", Color(1.0, 0.82, 0.50), Color(0.62, 0.10, 0.08), 196.0, -1.0],   # 4129 SE Division St
+	["PORTLAND EYE CARE", "OPTOMETRY", "", Color(0.45, 0.85, 1.0), Color(0.07, 0.30, 0.45), 212.0, -1.0],   # 4133 SE Division St
+	["DAVID SCHLICKER STAINED GLASS", "STUDIO", "", Color(0.75, 0.50, 1.0), Color(0.34, 0.18, 0.44), 354.0, 1.0],   # 4310 SE Division St
 ]
+const SHOP_X_SLACK: float = 2.5            # OSM points may sit this far outside their building's frontage
+const MIN_BAY: float = 3.6
 
 const LINE_LABELS: Array[String] = ["75 CHÁVEZ", "14 HAWTHORNE", "15 BELMONT", "2 DIVISION", "15 STARK"]
 
@@ -368,6 +393,7 @@ func _gy(i: int) -> float:
 
 func _plan_facades() -> Array:
 	var out: Array = []
+	var fronts: Array = []
 	for side: float in [-1.0, 1.0]:        # -1 = north side of Division, +1 = south side
 		var cands: Array = []
 		for r: Dictionary in _rects:
@@ -415,9 +441,54 @@ func _plan_facades() -> Array:
 			if clash:
 				continue
 			taken.append(Vector2(fp.x - hw, fp.x + hw))
-			f["gq"] = _ask(fp + (f["n"] as Vector2) * 0.8)
-			out.append(f)
+			fronts.append(f)
+	out = _assign_shops(fronts)
 	out.sort_custom(func(a: Dictionary, b: Dictionary) -> bool: return (a["pos"] as Vector2).x < (b["pos"] as Vector2).x)
+	return out
+
+
+## Splits building fronts into one bay per verified shop that stands there; fronts without a shop are dropped.
+func _assign_shops(fronts: Array) -> Array:
+	var by_front: Dictionary = {}              # front index -> Array of SHOPS rows, west to east
+	for shop: Array in SHOPS:
+		var best: int = -1
+		var best_d: float = SHOP_X_SLACK
+		for i in range(fronts.size()):
+			var f: Dictionary = fronts[i]
+			if float(f["side"]) != float(shop[6]):
+				continue
+			var d: float = maxf(0.0, absf((f["pos"] as Vector2).x - float(shop[5])) - float(f["width"]) * 0.5)
+			if d < best_d:
+				best_d = d
+				best = i
+		if best >= 0:
+			if not by_front.has(best):
+				by_front[best] = []
+			by_front[best].append(shop)
+	var out: Array = []
+	for i: int in by_front:
+		var f: Dictionary = fronts[i]
+		var fp: Vector2 = f["pos"]
+		var n: Vector2 = f["n"]
+		var t := Vector2(absf(n.y), -n.x * signf(n.y))      # along the wall, pointing east
+		var half: float = float(f["width"]) * 0.5
+		var shops: Array = by_front[i]
+		shops.sort_custom(func(a: Array, b: Array) -> bool: return float(a[5]) < float(b[5]))
+		var at: Array[float] = []
+		for shop: Array in shops:
+			at.append(clampf((float(shop[5]) - fp.x) / maxf(t.x, 0.1), -half, half))
+		for k in range(shops.size()):
+			var lo: float = -half if k == 0 else (at[k - 1] + at[k]) * 0.5
+			var hi: float = half if k == shops.size() - 1 else (at[k] + at[k + 1]) * 0.5
+			var w: float = minf(hi - lo, 9.0)
+			if w < MIN_BAY:
+				continue
+			var bay: Dictionary = f.duplicate()
+			bay["pos"] = fp + t * clampf(at[k], lo + w * 0.5, hi - w * 0.5)
+			bay["width"] = w
+			bay["shop"] = shops[k]
+			bay["gq"] = _ask((bay["pos"] as Vector2) + n * 0.8)
+			out.append(bay)
 	return out
 
 
@@ -1051,7 +1122,7 @@ func _build_storefronts(facades: Array) -> void:
 	var warm := Color(1.0, 0.74, 0.40)
 	var i: int = 0
 	for fc: Dictionary in facades:
-		var shop: Array = SHOPS[i % SHOPS.size()]
+		var shop: Array = fc["shop"]
 		var neon: Color = shop[3]
 		var stripe: Color = shop[4]
 		var n: Vector2 = fc["n"]
@@ -1119,7 +1190,7 @@ func _build_storefronts(facades: Array) -> void:
 		_part(f, sub, Vector3(panes[0].x, sub_y, 0.125), Vector3(sub_fit, sub_fit, 1.0), neon.lightened(0.25), "sign")
 		stats["signs"] += 1
 
-		if reach >= 0.85 and rise >= 3.4:
+		if shop[2] != "" and reach >= 0.85 and rise >= 3.4:
 			_build_icon(f, shop[2], Vector3(w * 0.5 - 0.15, 3.05, 0.45), neon)
 			stats["signs"] += 1
 

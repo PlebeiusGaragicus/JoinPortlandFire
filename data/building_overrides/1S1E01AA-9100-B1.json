@@ -1,0 +1,16 @@
+{
+  "source": "M1_Ultra_Qwen25VL_Overnight",
+  "siding_slot": 0,
+  "roof_slot": 0,
+  "notes": "The main building has a red siding with white trim and a dark gray roof.",
+  "v15_street_details": {
+    "sign_text": "",
+    "business_category": "house",
+    "awning_color": "",
+    "yard_groundcover": "grass",
+    "shrub_density": 0.3,
+    "has_porch": true,
+    "has_parking_lot": false,
+    "storefront_glass": false
+  }
+}
