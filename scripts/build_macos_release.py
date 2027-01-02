@@ -66,7 +66,7 @@ GITHUB_LIMIT = 2_147_483_648        # GitHub: each asset must be under 2 GiB
 DMG_LIMIT = 2_000_000_000           # what we accept, a margin below that
 PART_LIMIT = 1_500_000_000          # of each data part. Godot's HTTPRequest counts bytes in 32 bits, so never above 2^31
 GZIP_BLOCK = 4 << 20
-SLIM_PCK_LIMIT = 1_000_000
+SLIM_PCK_LIMIT = 4_000_000
 SLIM_FORMAT = "ULMO"                # LZMA, a quarter smaller than LZFSE (ULFO) but slower to open, so not for a 1 GB image
 COMPACT_STEPS = (1024, 512)         # largest texture side, tried in this order when the .dmg is too big
 
