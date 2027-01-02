@@ -4,7 +4,188 @@ A visual gallery of every new prop, emergency vehicle, Portland landmark, fire r
 
 **[← Back to Game Overview](README.md)** · **[Interactive Visual Gallery ↗](https://plebeiusgaragicus.github.io/JoinPortlandFire/changelog.html)** · **[Play in Browser ↗](https://plebeiusgaragicus.github.io/JoinPortlandFire/play/)**
 
-**Jump to:** [Fire & Smoke](#fire--smoke-realism) · [Props & Gear](#firefighter-survival--equipment) · [Vehicles & Fleet](#vehicles--portland-civic-fleet) · [Buildings & Portland](#portland-landmarks-facades--infrastructure) · [Physics & HUD](#destruction-physics--studio-hud)
+**Jump to:** [V16 Digital Twin](#v16-digital-twin--se-portland-landmarks-aaa-fleet--physics) · [Fire & Smoke](#fire--smoke-realism) · [Props & Gear](#firefighter-survival--equipment) · [Vehicles & Fleet](#vehicles--portland-civic-fleet) · [Buildings & Portland](#portland-landmarks-facades--infrastructure) · [Physics & HUD](#destruction-physics--studio-hud)
+
+<p align="center">
+  <img src="docs/media/v16_digital_twin/v16_01_laurelhurst_theater_dusk.jpg" alt="Laurelhurst Theater &amp; Pub at Dusk — 2735 E Burnside St" width="840" />
+</p>
+<p align="center"><strong>V16 Digital Twin — Laurelhurst Theater &amp; Pub (2735 E Burnside St)</strong> — <sub>20 new bespoke 1:1 SE Portland hero landmarks across Hawthorne, Chavez, Division, Belmont, Stark, and Burnside — plus 17 rebuilt AAA fleet vehicles, 8-fold Minute-Man shoulder hose deployment, and full desktop-parity Web &amp; iPad play.</sub></p>
+
+## V16 Digital Twin — SE Portland Landmarks, AAA Fleet & Physics
+
+### Bespoke 1:1 SE Portland Hero Landmarks (Belmont, Stark, Burnside, Hawthorne, Chavez & Division)
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/media/v16_digital_twin/v16_01_laurelhurst_theater_dusk.jpg" alt="Laurelhurst Theater &amp; Pub — 2735 E Burnside St" width="420" /><br/>
+      <strong>Laurelhurst Theater &amp; Pub (2735 E Burnside St)</strong><br/>
+      <sub>1923 Art Deco pleated gold tower with green/gold neon sunburst, pink L pylons, and glowing showtime marquee.</sub>
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/media/v16_digital_twin/v16_02_avalon_theatre_dusk.jpg" alt="Avalon Theatre &amp; Wunderland Nickel Arcade — 3451 SE Belmont St" width="420" /><br/>
+      <strong>Avalon Theatre &amp; Wunderland Arcade (3451 SE Belmont St)</strong><br/>
+      <sub>Stepped blue Art Deco neon blade, Electric Castle 5¢ arcade frontage, and vintage mosaic ticket booth.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/media/v16_digital_twin/v16_03_bagdad_theater_night.jpg" alt="McMenamins Bagdad Theater &amp; Pub — 3702 SE Hawthorne Blvd" width="420" /><br/>
+      <strong>McMenamins Bagdad Theater &amp; Pub (3702 SE Hawthorne)</strong><br/>
+      <sub>1927 Moorish Revival stucco facade, vertical neon tower, illuminated marquee, and Backstage Bar frontage.</sub>
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/media/v16_digital_twin/v16_04_toms_bar_division.jpg" alt="Tom's Restaurant &amp; Bar — 3871 SE Division St" width="420" /><br/>
+      <strong>Tom's Restaurant &amp; Bar (3871 SE Division St)</strong><br/>
+      <sub>SE Portland corner landmark rebuilt 1:1 with neon signage, brick storefront, and Division/Chavez corner glazing.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/media/v16_digital_twin/v16_05_powells_books_hawthorne.jpg" alt="Powell's Books &amp; 3709-3747 SE Hawthorne North Block" width="420" /><br/>
+      <strong>Powell's Books &amp; SE Hawthorne North Block (3709–3747)</strong><br/>
+      <sub>Full five-parcel Hawthorne commercial block including Powell's Books, 2nd STREET, and neighborhood shops.</sub>
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/media/v16_digital_twin/v16_06_hawthorne_theatre_chavez.jpg" alt="Hawthorne Theatre — 3862 SE Hawthorne &amp; 39th Ave" width="420" /><br/>
+      <strong>Hawthorne Theatre (3862 SE Hawthorne &amp; 39th Ave)</strong><br/>
+      <sub>Historic clinker-brick facade, four black-and-white gables, and authentic SE 39th Ave portico entrance.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/media/v16_digital_twin/v16_07_belmont_library_2026.jpg" alt="Belmont Library — 1038 SE Cesar E Chavez Blvd" width="420" /><br/>
+      <strong>Belmont Library (1038 SE Cesar E Chavez Blvd)</strong><br/>
+      <sub>1924 red-brick Carnegie core seamlessly paired with the 2026 Bora mass-timber &amp; glass community expansion.</sub>
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/media/v16_digital_twin/v16_08_hmart_belmont_dairy.jpg" alt="H Mart Belmont — 1929 Belmont Dairy (3301 SE Belmont St)" width="420" /><br/>
+      <strong>H Mart Belmont / 1929 Belmont Dairy (3301 SE Belmont)</strong><br/>
+      <sub>Historic brick dairy loft with Juliet balconies, Belmont Dairy cow blade sign, and glowing market interior.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/media/v16_digital_twin/v16_09_horse_brass_pub.jpg" alt="The Horse Brass Pub &amp; Old Belmont Square — 4520-4534 SE Belmont St" width="420" /><br/>
+      <strong>The Horse Brass Pub &amp; Old Belmont Square (4534 SE Belmont)</strong><br/>
+      <sub>English Tudor half-timber brick, wrought-iron hanging tavern sign, pub bar interior, and central courtyard gate.</sub>
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/media/v16_digital_twin/v16_10_movie_madness_belmont.jpg" alt="Movie Madness Video &amp; More — 4320 SE Belmont St" width="420" /><br/>
+      <strong>Movie Madness Video &amp; More (4320 SE Belmont St)</strong><br/>
+      <sub>Film-strip marquee, 90,000+ rental shelf windows, Hollywood memorabilia cases, and corner bike staples.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/media/v16_digital_twin/v16_11_belmont_station_stark.jpg" alt="Belmont Station Biercafe &amp; Bottle Shop — 4500 SE Stark St" width="420" /><br/>
+      <strong>Belmont Station Biercafe &amp; Bottle Shop (4500 SE Stark)</strong><br/>
+      <sub>Dark brick corner biercafe with striped awnings, 1,400+ bottle shop interior, and cedar pergola beer garden.</sub>
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/media/v16_digital_twin/v16_12_goodfoot_babydoll_stark.jpg" alt="The Goodfoot Pub, Baby Doll Pizza &amp; Bonfire Lounge — 2821-2845 SE Stark St" width="420" /><br/>
+      <strong>Goodfoot Pub, Baby Doll Pizza &amp; Bonfire (2821–2845 SE Stark)</strong><br/>
+      <sub>Iconic SE 28th &amp; Stark nightlife trio with neon marquee, red-and-white pizzeria awnings, and street patios.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/media/v16_digital_twin/v16_13_music_millennium_burnside.jpg" alt="Music Millennium — 3158 E Burnside St" width="420" /><br/>
+      <strong>Music Millennium (3158 E Burnside St)</strong><br/>
+      <sub>Portland's oldest record store since 1969 — bold blue-and-yellow facade, crescent-moon blade, and vinyl bins.</sub>
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/media/v16_digital_twin/v16_14_jiffy_lube_chavez.jpg" alt="Jiffy Lube — 1440 SE Cesar E Chavez Blvd" width="420" /><br/>
+      <strong>Jiffy Lube (1440 SE Cesar E Chavez Blvd)</strong><br/>
+      <sub>Glazed red Spanish barrel-tile mansard roof, open twin service bays, oil-pit interiors, and Chavez frontage.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/media/v16_digital_twin/v16_15_chase_bank_hawthorne.jpg" alt="Chase Bank — 3902 SE Hawthorne Blvd" width="420" /><br/>
+      <strong>Chase Bank (3902 SE Hawthorne Blvd)</strong><br/>
+      <sub>SE 39th &amp; Hawthorne corner branch with covered drive-thru canopy, brushed signage, and cleared bus lane.</sub>
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/media/v16_digital_twin/v16_16_gas_arco_belmont.jpg" alt="ARCO &amp; Food Mart — 3840 SE Belmont St" width="420" /><br/>
+      <strong>ARCO &amp; Food Mart (3840 SE Belmont St)</strong><br/>
+      <sub>Twin blue ARCO canopies, glowing fuel dispensers, Food Mart &amp; Discount Tobacco store, and corner price pylon.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/media/v16_digital_twin/v16_17_gas_shell_stark.jpg" alt="Shell &amp; Jacksons Food Store — 3840 SE Stark St" width="420" /><br/>
+      <strong>Shell &amp; Jacksons Food Store (3840 SE Stark St)</strong><br/>
+      <sub>3D ribbed Shell scallop pylon, yellow-and-red canopy, V-Power pumps, and Jacksons convenience store.</sub>
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/media/v16_digital_twin/v16_18_gas_76_division.jpg" alt="76 Gas &amp; Division St Food Mart — 2505 SE Cesar E Chavez Blvd" width="420" /><br/>
+      <strong>76 Gas &amp; Food Mart (2505 SE Chavez &amp; Division)</strong><br/>
+      <sub>Giant orange 3D 76 sphere pylon across from Tom's Bar with six dispensers and corner Food Mart.</sub>
+    </td>
+  </tr>
+</table>
+
+### Rebuilt AAA Fleet, Tesla 5-Star Crash Physics, Minute-Man Shoulder Hose & Ground-Truth Systems
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/media/v16_digital_twin/v16_19_tesla_fleet_cybertruck_modely_cybercab.jpg" alt="Tesla Cybertruck, Model Y Performance &amp; Cybercab Fleet" width="420" /><br/>
+      <strong>Tesla Cybertruck, Model Y Performance &amp; Cybercab</strong><br/>
+      <sub>17 rebuilt 10k–16.5k tri vehicles featuring 30X stainless exoskeleton, fastback Model Y, and autonomous Cybercab.</sub>
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/media/v16_digital_twin/v16_20_civic_agency_fleet_ppb_sert_pge.jpg" alt="PPB Interceptor, SERT BearCat G3, MCSO &amp; Federal Suburban" width="420" /><br/>
+      <strong>PPB Interceptor, SERT BearCat G3, MCSO &amp; Federal SUV</strong><br/>
+      <sub>Every agency and municipal truck rebuilt from scratch with multi-part PBR liveries and transparent interiors.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/media/v16_digital_twin/v16_21_bus_crash_npc_trauma.jpg" alt="5-Star Heavy Impact Momentum &amp; TriMet Bus Mass-Casualty Trauma" width="420" /><br/>
+      <strong>Heavy-Impact Physics &amp; Bus Mass-Casualty Trauma</strong><br/>
+      <sub>High-mass vehicle collisions trigger fractures, arterial bleeding, altered mentation, frantic crowds, and EMS triage.</sub>
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/media/v16_digital_twin/v16_22_shoulder_hose_8fold_bundle.jpg" alt="PF&amp;R 100-ft 8-Fold Minute-Man Shoulder Hose Bundle" width="420" /><br/>
+      <strong>PF&amp;R 100-ft 8-Fold Minute-Man Shoulder Load</strong><br/>
+      <sub>Pulling a crosslay mounts an 8-fold double-jacket accordion pack on your right shoulder with tucked fog nozzle.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/media/v16_digital_twin/v16_23_shoulder_hose_payout_station9.jpg" alt="Live Accordion Hose Payout Across Station 9 Apron" width="420" /><br/>
+      <strong>Live Fold-by-Fold Hose Payout &amp; Instant Charge</strong><br/>
+      <sub>Advancing pays out folds onto the pavement behind you; opening the nozzle drops the last fold and charges to 125 PSI.</sub>
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/media/v16_digital_twin/v16_24_oregon_nw_natural_pge_meters.jpg" alt="Photo-Accurate Oregon NW Natural AC-250 &amp; PGE Glass-Dome Meters" width="420" /><br/>
+      <strong>Oregon NW Natural AC-250 &amp; PGE Smart Meters</strong><br/>
+      <sub>7,487-tri utility meters with readable 4-dial gas index, 048291 kWh smart LCD behind clear glass dome, and shutoff valve.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/media/v16_digital_twin/v16_25_sculpted_furniture_interior.jpg" alt="39-Archetype Sculpted 3D Interior Furniture Kit" width="420" /><br/>
+      <strong>39-Archetype Sculpted 3D Interior Furniture</strong><br/>
+      <sub>Zero blocky placeholders — plush tufted couches, kitchen appliances, lamps, beds, and framed wall art inside walk-in homes.</sub>
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/media/v16_digital_twin/v16_26_fire_pyrolysis_roof_smoke.jpg" alt="Roof-Anchored Pyrolysis Smoke &amp; Gas-Phase Ignition" width="420" /><br/>
+      <strong>Roof-Anchored Pyrolysis Smoke &amp; Flame Rollover</strong><br/>
+      <sub>Smoke vents flush from true eaves, windows, and roof cuts, progressing from pyrolysis off-gassing to gas-phase ignition.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/media/v16_digital_twin/v16_27_engine9_fire_damage_blown_tire.jpg" alt="Real Apparatus Thermal Damage — Blistered Paint &amp; Blown Tires" width="420" /><br/>
+      <strong>Real Engine 9 Thermal Damage &amp; Blown Tires</strong><br/>
+      <sub>Parking too close to radiant heat blisters apparatus paint, blows individual tires with chassis tilt, and stalls the diesel.</sub>
+    </td>
+    <td width="50%" valign="top"></td>
+  </tr>
+</table>
 
 <p align="center">
   <img src="docs/media/v15_truelife/v15_highlights_tour.gif" alt="Highlights Tour — SE Portland &amp; Station 9" width="840" />

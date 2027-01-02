@@ -1,24 +1,19 @@
 # Portland Fire Station 9 — Open-World Firefighting Simulator
 
-Step onto the apparatus floor at **Portland Fire & Rescue Station 9** (`1706 SE Cesar E Chavez Blvd`) and respond across **4 km × 4 km of real Southeast Portland** — from Hawthorne and Belmont to Division, Laurelhurst Park, and Mt. Tabor. Read living smoke, go on-air in first-person SCBA, drive Engine 9 through rain-slicked streets, work the 3D pump panel, and command multi-company rescues across 49 authentic 911 calls.
+Step onto the apparatus floor at **Portland Fire & Rescue Station 9** (`1706 SE Cesar E Chavez Blvd`) and respond across **4 km × 4 km of real Southeast Portland** — from Hawthorne, Belmont, and Stark to Division, Burnside, Laurelhurst Park, and Mt. Tabor. Explore **21 hand-crafted 1:1 SE Portland landmarks**, deploy an 8-fold 100-ft Minute-Man shoulder hose load, drive Engine 9 with its authentic Federal Q2B mechanical Growler and air horn pull cord, read roof-anchored pyrolysis smoke, go on-air in first-person SCBA, and command multi-company rescues across 49 authentic 911 calls.
 
 **[▶ Play in Your Browser ↗](https://plebeiusgaragicus.github.io/JoinPortlandFire/play/)** · **[Showcase Portal ↗](https://plebeiusgaragicus.github.io/JoinPortlandFire/)** · **[Visual Changelog (Screenshots)](CHANGELOG.md)**
 
 <p align="center">
-  <img src="docs/media/v15_truelife/v15d_03_readingsmoke_hdr_flashover_vvdc.jpg" alt="Door-Open Flow Path — HDR Flashover Ignition" width="840" />
+  <img src="docs/media/v16_digital_twin/v16_01_laurelhurst_theater_dusk.jpg" alt="Laurelhurst Theater &amp; Pub at Dusk — 2735 E Burnside St" width="840" />
 </p>
-<p align="center"><strong>Door-Open Flow Path — HDR Flashover Ignition</strong> — <sub>Fresh intake air feeds superheated upper gases, igniting rollover jets and full-room flashover.</sub></p>
-
-<p align="center">
-  <img src="docs/media/v15_truelife/v15_highlights_tour.gif" alt="Portland Fire Station 9 — Gameplay Highlights Tour" width="840" />
-</p>
-<p align="center"><strong>Animated Gameplay Tour</strong> — <sub>Live tour across volumetric reading smoke, first-person SCBA survival, real Southeast Portland landmarks, and Engine 9 apparatus operations.</sub></p>
+<p align="center"><strong>SE Portland Digital Twin — Laurelhurst Theater &amp; Pub (2735 E Burnside St)</strong> — <sub>21 bespoke 1:1 Portland landmarks across Hawthorne, Belmont, Stark, Division, Chavez, and Burnside — playable at full quality on Desktop and iPad.</sub></p>
 
 ## Play Now
 
-| 1. Play in Your Browser | 2. Native macOS Desktop App |
+| 1. Play in Your Browser (Desktop, iPad & Mobile PWA) | 2. Native macOS Desktop App |
 | :--- | :--- |
-| **Instant play — no download required:**<br/>Open **[`https://plebeiusgaragicus.github.io/JoinPortlandFire/play/`](https://plebeiusgaragicus.github.io/JoinPortlandFire/play/)**<br/><br/>Automatically adapts visual quality and touch or controller layouts for **Desktop browsers, iPad, iPhone, and Fire TV / VegaOS**. | **Full native desktop experience:**<br/>Double-click **`Station 9 Simulator.app`** (or [`Launch_Station9_Simulator.command`](Launch_Station9_Simulator.command))<br/><br/>Delivers full native **Apple HDR/EDR** fire lighting, **60 FPS** desktop fidelity, and live microphone MAYDAY radio support. |
+| **Instant 60 FPS WebGL play — full desktop quality:**<br/>Open **[`https://plebeiusgaragicus.github.io/JoinPortlandFire/play/`](https://plebeiusgaragicus.github.io/JoinPortlandFire/play/)**<br/><br/>**Landscape-only** across all devices. Play directly in browser on **Desktop & M1+ iPad** at full desktop visual fidelity, or **Add to Home Screen** on iPhone/Android to play full-screen as a PWA with linear steering, dual gas/brake pedals, Master Code 3 switch, overhead Air Horn pull cord, and momentary Q2B Growler. | **Full native desktop experience:**<br/>Double-click **`Station 9 Simulator.app`** (or [`Launch_Station9_Simulator.command`](Launch_Station9_Simulator.command))<br/><br/>Delivers full native **Apple HDR/EDR** fire lighting, **60 FPS** desktop fidelity, and live microphone MAYDAY radio support. |
 
 ## In-Game Motion Showcase
 
@@ -145,11 +140,59 @@ Step onto the apparatus floor at **Portland Fire & Rescue Station 9** (`1706 SE 
 
 *Four square kilometers of Southeast Portland — real blocks, real landmarks, living traffic.*
 
-- **Over 1,000 Real Local Facades & Landmarks:** Respond out of Station 9 (`1706 SE Cesar E Chavez Blvd`) past Hawthorne Fred Meyer and its roof parking deck, Coe Circle's gilded Joan of Arc statue, Laurelhurst's 1910 sandstone gates, 42 named Chavez storefronts, neighborhood parking lots, and lush Pacific Northwest foliage.
-- **Portland's Full Emergency & Civic Fleet:** Share the road with PF&R Truck 25's 100-ft aerial ladder, walk-in TriMet Gillig buses, PPB Interceptors, SERT BearCat, MCSO Sheriff, Federal SUVs, PGE bucket trucks, PBOT crews, garbage trucks, AMR medics, and multi-part Portland commuter traffic.
-- **49 Authentic BOEC 911 Calls (`[N]`):** Dispatch to house fires, attic extensions, multi-car wrecks, ruptured gas lines, downed wires, and medical calls with street-by-street navigation and a clean top-right tactical radar (`[F3]`).
+- **21 Bespoke 1:1 SE Portland Landmarks + Over 1,000 Real Local Facades:** Respond out of Station 9 (`1706 SE Cesar E Chavez Blvd`) past **Laurelhurst Theater**, **Avalon Theatre & Wunderland Arcade**, **McMenamins Bagdad Theater**, **Powell's Books on Hawthorne**, **Hawthorne Theatre**, **Nick's Coney Island & Rudy's**, **Hawthorne Game Exchange**, **Tom's Restaurant & Bar**, **Belmont Library**, **H Mart (1929 Belmont Dairy)**, **The Horse Brass Pub**, **Movie Madness Video**, **Belmont Station**, **The Goodfoot & Baby Doll Pizza**, **Music Millennium**, **Chase Bank**, **Jiffy Lube**, **Hawthorne Fred Meyer**, and three real corner gas stations (**ARCO Belmont**, **Shell & Jacksons Stark**, **76 Division**).
+- **17 Rebuilt Emergency, Civic & Portland Commuter Vehicles:** Share the road with PPB Interceptors, SERT BearCat G3, MCSO Sheriff, Federal Suburban, PGE Altec Bucket Truck, PBOT Maintenance Truck, TriMet Supervisor & walk-in Gillig Bus, Automated Garbage Truck, Tesla **Cybertruck**, **Model Y Performance**, and **Cybercab**, plus Rivian R1S, Subaru Outback, Prius, CR-V, F-150, and Sprinter — with realistic heavy-impact collision momentum and bus mass-casualty trauma.
+- **49 Authentic BOEC 911 Calls (`[N]`):** Dispatch to house fires, attic extensions, multi-car wrecks, ruptured NW Natural gas meters, downed arcing PGE wires, and medical calls with street-by-street navigation and a clean top-right tactical radar (`[F3]`).
 
 <table>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/media/v16_digital_twin/v16_02_avalon_theatre_dusk.jpg" alt="Avalon Theatre &amp; Wunderland Nickel Arcade — 3451 SE Belmont St" width="420" /><br/>
+      <strong>Avalon Theatre &amp; Wunderland Arcade (3451 SE Belmont)</strong><br/>
+      <sub>Glowing stepped blue Art Deco neon blade, Electric Castle arcade frontage, and vintage ticket booth.</sub>
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/media/v16_digital_twin/v16_09_horse_brass_pub.jpg" alt="The Horse Brass Pub &amp; Old Belmont Square — 4534 SE Belmont St" width="420" /><br/>
+      <strong>The Horse Brass Pub &amp; Old Belmont Square</strong><br/>
+      <sub>English Tudor half-timber brick, wrought-iron tavern sign, furnished pub interior, and central courtyard gate.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/media/v16_digital_twin/v16_10_movie_madness_belmont.jpg" alt="Movie Madness Video &amp; More — 4320 SE Belmont St" width="420" /><br/>
+      <strong>Movie Madness Video &amp; Film Museum (4320 SE Belmont)</strong><br/>
+      <sub>Illuminated film-strip marquee, 90,000+ rental shelf windows, and corner Belmont streetscape.</sub>
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/media/v16_digital_twin/v16_12_goodfoot_babydoll_stark.jpg" alt="The Goodfoot Pub, Baby Doll Pizza &amp; Bonfire Lounge — SE Stark St" width="420" /><br/>
+      <strong>The Goodfoot Pub &amp; Baby Doll Pizza (SE 28th &amp; Stark)</strong><br/>
+      <sub>Iconic SE Stark nightlife trio with neon marquee, red-and-white awnings, and street patios.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/media/v16_digital_twin/v16_13_music_millennium_burnside.jpg" alt="Music Millennium — 3158 E Burnside St" width="420" /><br/>
+      <strong>Music Millennium (3158 E Burnside St)</strong><br/>
+      <sub>Portland's oldest record store since 1969 — bold blue-and-yellow facade, crescent blade, and vinyl bins.</sub>
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/media/v16_digital_twin/v16_19_tesla_fleet_cybertruck_modely_cybercab.jpg" alt="Tesla Cybertruck, Model Y Performance &amp; Cybercab Fleet" width="420" /><br/>
+      <strong>Tesla Cybertruck, Model Y Performance &amp; Cybercab</strong><br/>
+      <sub>Sculpted 5-star crash-rated EV fleet alongside 14 rebuilt agency, utility, and Portland commuter vehicles.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/media/v16_digital_twin/v16_16_gas_arco_belmont.jpg" alt="ARCO &amp; Food Mart — 3840 SE Belmont St" width="420" /><br/>
+      <strong>Real SE Portland Gas Stations (ARCO, Shell &amp; 76)</strong><br/>
+      <sub>Full-scale corner forecourts, fuel dispensers, illuminated canopies, and price pylons on Belmont, Stark &amp; Division.</sub>
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/media/v16_digital_twin/v16_22_shoulder_hose_8fold_bundle.jpg" alt="PF&amp;R 100-ft 8-Fold Minute-Man Shoulder Hose Load" width="420" /><br/>
+      <strong>PF&amp;R 100-ft 8-Fold Minute-Man Shoulder Load</strong><br/>
+      <sub>Pulling a crosslay mounts an 8-fold double-jacket accordion hose bundle on your shoulder that pays out as you advance.</sub>
+    </td>
+  </tr>
   <tr>
     <td width="50%" valign="top">
       <img src="docs/media/v15_truelife/v15d_12_hawthorne_fredmeyer_hero_parkinglot.jpg" alt="Hawthorne Fred Meyer — Surface Lot &amp; West Roof Deck" width="420" /><br/>
@@ -157,45 +200,9 @@ Step onto the apparatus floor at **Portland Fire & Rescue Station 9** (`1706 SE 
       <sub>3805 SE Hawthorne flagship with its full north parking lot, covered west roof deck, and neighborhood traffic.</sub>
     </td>
     <td width="50%" valign="top">
-      <img src="docs/media/v15_truelife/v15d_13_coecircle_joanofarc_monument.jpg" alt="Coe Circle — Joan of Arc Equestrian Monument" width="420" /><br/>
-      <strong>Coe Circle — Joan of Arc Equestrian Monument</strong><br/>
-      <sub>Portland&#x27;s gilded bronze Joan of Arc statue centering the historic NE Chavez &amp; Glisan roundabout.</sub>
-    </td>
-  </tr>
-  <tr>
-    <td width="50%" valign="top">
-      <img src="docs/media/v15_truelife/v15d_15_laurelhurst_1910_sandstonegates.jpg" alt="Laurelhurst 1910 Sandstone Gates &amp; Neighborhood Parking" width="420" /><br/>
-      <strong>Laurelhurst 1910 Sandstone Gates &amp; Neighborhood Parking</strong><br/>
-      <sub>Historic sandstone entry arches at NE Chavez &amp; Stark beside hundreds of real Portland parking lots.</sub>
-    </td>
-    <td width="50%" valign="top">
-      <img src="docs/media/v15_truelife/v15d_21_farcry_pnw_foliage_microlandscaping.jpg" alt="Lush Pacific Northwest Greenery &amp; Micro-Landscaped Yards" width="420" /><br/>
-      <strong>Lush Pacific Northwest Greenery &amp; Micro-Landscaped Yards</strong><br/>
-      <sub>Over 23,000 sword ferns, salal, hydrangeas, and rhododendrons lining 478 residential SE Portland yards.</sub>
-    </td>
-  </tr>
-  <tr>
-    <td width="50%" valign="top">
-      <img src="docs/media/v15_truelife/v15d_22_chavez_realstorefronts_utilitygrid_cars.jpg" alt="SE Cesar Chavez Blvd Storefronts &amp; Depth-Lit Windows" width="420" /><br/>
-      <strong>SE Cesar Chavez Blvd Storefronts &amp; Depth-Lit Windows</strong><br/>
-      <sub>Real named neighborhood businesses with furnished parallax interiors, utility lines, and curbside bins.</sub>
-    </td>
-    <td width="50%" valign="top">
-      <img src="docs/media/v15_truelife/v15d_18_trimet_walkin_bus_exterior_boarding.jpg" alt="Walk-In TriMet Gillig Low-Floor Bus" width="420" /><br/>
-      <strong>Walk-In TriMet Gillig Low-Floor Bus</strong><br/>
-      <sub>Portland TriMet bus with glowing LED route sign and open front and rear boarding doors.</sub>
-    </td>
-  </tr>
-  <tr>
-    <td width="50%" valign="top">
-      <img src="docs/media/v15_truelife/v15d_09_walkin_trimet_gillig_bus_interior.jpg" alt="Walk-In TriMet Bus Cabin — Full Walkable Aisle" width="420" /><br/>
-      <strong>Walk-In TriMet Bus Cabin — Full Walkable Aisle</strong><br/>
-      <sub>Step aboard to check riders along the walkable aisle, priority seating, yellow grab rails, and driver seat.</sub>
-    </td>
-    <td width="50%" valign="top">
-      <img src="docs/media/v15_truelife/v15_00_bootsplash.jpg" alt="Station 9 Pre-Flight Launch &amp; Clean Studio HUD" width="420" /><br/>
-      <strong>Station 9 Pre-Flight Launch &amp; Clean Studio HUD</strong><br/>
-      <sub>Fast startup directly into Station 9 with a crisp top-right radar minimap and uncluttered screen.</sub>
+      <img src="docs/media/v16_digital_twin/v16_23_shoulder_hose_payout_station9.jpg" alt="Live Accordion Hose Payout Across Station 9 Apron" width="420" /><br/>
+      <strong>Live Hose Payout &amp; Station 9 Apron Response</strong><br/>
+      <sub>Continuous 1.75&quot; attack line pays out behind you across SE Cesar Chavez Blvd and charges instantly on nozzle open.</sub>
     </td>
   </tr>
 </table>

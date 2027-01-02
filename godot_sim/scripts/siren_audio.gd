@@ -72,6 +72,7 @@ func _ready() -> void:
 func shutdown() -> void:
 	set_process(false)
 	siren_mode = 0
+	growler_pressed = false
 	air_horn_active = false
 	_horn_env = 0.0
 	_electronic_env = 0.0
@@ -80,6 +81,10 @@ func shutdown() -> void:
 	if is_instance_valid(_player):
 		_player.stop()
 		_player.stream = null
+
+
+func _exit_tree() -> void:
+	shutdown()
 
 
 func set_growler(pressed: bool) -> void:

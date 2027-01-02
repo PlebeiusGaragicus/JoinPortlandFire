@@ -13,10 +13,11 @@
    - Rendering: Native Apple Silicon EDR/HDR (`DisplayServer.window_request_hdr_output(true)`, `viewport/hdr_2d=true`), `Environment.TONE_MAPPER_AGX`, 4× MSAA + FXAA, 16× AF, High PSSM shadows, SSAO.
    - Performance targets on Apple M2 16 GB: **`38–60 FPS`**, **`< 1.85 GB` VRAM**, **`9/9` Jolt collision self-test**, **0 errors / 0 leaked RIDs at exit**.
 
-2. **GitHub Pages Unified Adaptive WebGL2 Portal (`docs/index.html` + `docs/play/`):**
-   - Single unified adaptive build at `docs/play/` (old `station9_simulator.html` and split `docs/play/lite/` are permanently removed).
-   - Pre-engine tier detector (`docs/play/index.html` + `godot_sim/scripts/mobile_perf_tier.gd`) automatically selects `WEB_DESKTOP` (`1.0×` scale, 4× MSAA), `WEB_TABLET`, `WEB_PHONE` (iPhone Safari), or `VEGAOS_FIRESTICK`.
-   - Architecture & chunk-streaming builder: `docs/V16_WEB_VEGAOS_ARCHITECTURE.md`, `scripts/build_v16_chunked_web_architecture.py`, `scripts/build_and_verify_v16_web.py`, `godot_sim/scripts/web_chunk_streamer.gd`.
+2. **GitHub Pages Native Three.js Full Desktop-Parity Web & iPad Simulator (`docs/index.html` + `docs/play/`):**
+   - Native zero-build **Three.js r170 PBR + 4-worker WASM Draco + WebP** engine in `docs/play/` (`index.html`, `sw.js`, `src/{main,world,vehicles,fire_and_hose,ui_and_audio}.js`).
+   - Streams all **57 desktop GLBs** (`5` core, `11` real world/trees/cockpit/skeletal citizen, `18` rebuilt AAA fleet vehicles, `23` bespoke hero landmarks & props) compressed via **`python3 scripts/sync_web_and_desktop.py`** (which also rebuilds `Station 9 Simulator.app` on every release commit!).
+   - **Full Desktop Visual & Animation Parity on M1+ iPad & Desktop** (Retina DPR `1.5–2.0`, 3D Pierce Engine 9 cockpit w/ live BOEC MDT, 19-bone skeletal firefighter & citizens, full landmarks).
+   - **Platform & Control Rules:** Strictly **landscape-only** across all devices; **mobile phones require Home Screen PWA (`Add to Home Screen`)**; iPad & Desktop play directly in landscape browser; authentic Engine 9 driving uses **linear left/right steering**, simultaneous **Brake/Rev & Gas pedals**, **Master Code 3 switch**, **overhead Air Horn pull cord**, and momentary **Federal Signal Q2B Mechanical Growler** (spins up while held, coasts down on release).
 
 ---
 
@@ -24,7 +25,8 @@
 
 | Domain | Key Scripts & Shaders |
 | --- | --- |
-| **Orchestrator & Boot** | `main.gd`, `boot_splash.gd`, `world_data.gd` (`data/sim_runtime.json`, `data/sim_v4_instances.json`) |
+| **Orchestrator & Boot** | `main.gd` (incl. `--v16-p0..p4` verification + `_clean_quit()` audio teardown), `boot_splash.gd`, `world_data.gd` (`data/sim_runtime.json`, `data/sim_v4_instances.json`) |
+| **V16 Bespoke Digital-Twin Landmarks (20 + Fred Meyer)** | `portland_v16_hero_landmarks.gd` (mounts 20 `v16_hero_*.glb` 1:1 in world meters, builds exact Jolt `*_Markers` colliders, cuts generic shells & AI panels), `scripts/build_v16_hero_*.py`, repeatable playbook in [`docs/V16_DIGITAL_TWIN_BUILDING_METHOD.md`](V16_DIGITAL_TWIN_BUILDING_METHOD.md) |
 | **Rendering, HDR & Atmosphere** | `weather_lighting.gd`, `live_portland_weather.gd`, `cinematic_post_fx.gd`, `night_city_atmosphere.gd`, `facade_parallax_enhancer.gd` + `shaders/parallax_city_facade_v15.gdshader`, `pnw_street_microdetail.gd` + `shaders/pnw_asphalt_decal_v15.gdshader` |
 | **NIST / UL FSRI Reading Smoke** | `fire_zone_dynamics.gd` (2-zone compartment + attic ODE), `volumetric_smoke_rig.gd`, `shaders/volumetric_smoke_jet.gdshader`, `shaders/volumetric_smoke_interior.gdshader`, `shaders/volumetric_fire_smoke.gdshader`, `fire_propagation_engine.gd`, `reading_smoke_sizeup_hud.gd`, `sim_audio_manager.gd` (`docs/V15S_NIST_READING_SMOKE_SPEC.md`, `docs/V15S_VOLUMETRIC_SHADER_ARCH.md`) |
 | **SCBA, PASS, Zero-Vis & Mayday** | `turnout_donning_controller.gd`, `pass_and_scba_audio.gd`, `scba_mask_overlay.gd` + `shaders/scba_mask_visor.gdshader`, `tactile_wall_contact.gd`, `roof_sounding_and_collapse.gd`, `mayday_voice_system.gd`, `ai_command_radio_client.gd` + `scripts/ai_incident_commander_bridge.py` |

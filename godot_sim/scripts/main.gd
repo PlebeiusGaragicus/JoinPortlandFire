@@ -5989,7 +5989,7 @@ func _run_v16_p1_visual_verification() -> void:
 		print("    " + e)
 	OS.remove_logger(_error_tally)
 	_error_tally = null
-	get_tree().quit(0)
+	await _clean_quit(0)
 
 
 func _run_v16_p2_visual_verification() -> void:
@@ -6223,7 +6223,7 @@ func _run_v16_p2_visual_verification() -> void:
 		print("    " + e)
 	OS.remove_logger(_error_tally)
 	_error_tally = null
-	get_tree().quit(0)
+	await _clean_quit(0)
 
 
 func _run_v16_p3_visual_verification() -> void:
@@ -6327,7 +6327,7 @@ func _run_v16_p3_visual_verification() -> void:
 		print("    " + e)
 	OS.remove_logger(_error_tally)
 	_error_tally = null
-	get_tree().quit(0)
+	await _clean_quit(0)
 
 
 func _run_v16_p4_visual_verification() -> void:
@@ -6531,4 +6531,25 @@ func _run_v16_p4_visual_verification() -> void:
 		print("    " + e)
 	OS.remove_logger(_error_tally)
 	_error_tally = null
-	get_tree().quit(0)
+	await _clean_quit(0)
+
+
+func _clean_quit(code: int = 0) -> void:
+	if engine9 and engine9.siren_audio and engine9.siren_audio.has_method("shutdown"):
+		engine9.siren_audio.shutdown()
+	if audio_mgr:
+		audio_mgr.set_process(false)
+	for child in find_children("*", "AudioStreamPlayer", true, false):
+		var p := child as AudioStreamPlayer
+		if p and p.stream is AudioStreamGenerator:
+			p.stop()
+			p.stream = null
+	for child3 in find_children("*", "AudioStreamPlayer3D", true, false):
+		var p3 := child3 as AudioStreamPlayer3D
+		if p3 and p3.stream is AudioStreamGenerator:
+			p3.stop()
+			p3.stream = null
+	VolumetricSmokeRig._noise_tex = null
+	for _i in range(12):
+		await get_tree().process_frame
+	get_tree().quit(code)
