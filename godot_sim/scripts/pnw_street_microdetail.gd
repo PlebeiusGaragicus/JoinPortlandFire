@@ -45,6 +45,16 @@ const FMA_ZMAX: float = 1950.0
 const BLDG_CELL_M: float = 28.0
 const DEDUPE_CELL_M: float = 16.0
 const BLDG_MARGIN_M: float = 0.55
+const HERO_ROAD_MARGIN_M: float = 0.65
+const HERO_GUTTER_MARGIN_M: float = 0.90
+const HERO_PLAZA_MARGIN_M: float = 2.45        # Keeps sidewalk moss & leaf drifts strictly off hero plazas, stairs & doorways!
+const HERO_SIGN_MARGIN_M: float = 0.85
+
+# Curated Eastside Portland food cart pod pads (keep tree-well leaves & sidewalk moss off pod courtyards!)
+const FOOD_CART_POD_RECTS: Array[Rect2] = [
+	Rect2(-757.8, -149.2, 11.6, 21.4),         # Hawthorne Cart Pod (SE 32nd & Hawthorne)
+	Rect2(-189.2,  625.0, 17.4, 18.2),         # Division Night Market Pod (SE 37th & Division)
+]
 
 # Surface lift constants (strictly flat & cleanly above visible asphalt / gutter / sidewalk!)
 const LIFT_SCHOOL_CROSSWALK_M: float = 0.018   # Wave 8B: exact +0.018 m above probed real asphalt!
@@ -741,7 +751,8 @@ var _chunks: Array[MultiMeshInstance3D] = []
 
 # Spatial indices (cleared after setup to minimize steady-state RAM!)
 var _bldg_grid: Dictionary = {}        # Vector2i -> Array[Array] of [cx, cz, hx, hz, cos_y, sin_y]
-var _hero_rects: Array[Rect2] = []     # Wave 3A-6 hero shell_cut(s) grown by 0.6 m
+var _hero_rects: Array[Rect2] = []     # Wave 3A-6 hero shell_cut(s)
+var _hero_grid: Dictionary = {}        # Vector2i -> Array[Rect2] spatial lookup for O(1) hero overlap rejection
 var _dedupe_grids: Dictionary = {}     # tag String -> Dictionary(Vector2i -> PackedVector2Array)
 var _road_segs: Array[Dictionary] = [] # {"a": Vector2, "b": Vector2, "dir": Vector2, "len": float, "hw": String, "hrw": float, "z_tier": float, "prio": int, "name": String}
 var _intersections: Array[Vector2] = []
@@ -832,6 +843,7 @@ func setup(wd: WorldData, wx: WeatherLightingController = null, instances_dict: 
 	# Release temporary build-time indices so steady-state memory stays tiny!
 	_bldg_grid.clear()
 	_hero_rects.clear()
+	_hero_grid.clear()
 	_dedupe_grids.clear()
 	_road_segs.clear()
 	_intersections.clear()
@@ -1349,26 +1361,93 @@ func _load_instances_json(path: String) -> Dictionary:
 
 func _index_hero_rects() -> void:
 	_hero_rects.clear()
+	_hero_grid.clear()
+	var seen: Dictionary = {}
 	for spec: Dictionary in PortlandV16HeroLandmarks.HERO_SPECS:
+		var raw_rects: Array[Rect2] = []
 		if spec.has("shell_cuts"):
 			var cuts: Variant = spec["shell_cuts"]
 			if cuts is Array:
 				for r_v: Variant in (cuts as Array):
 					if r_v is Rect2:
-						var r: Rect2 = r_v as Rect2
-						if r.size.x > 0.0 and r.size.y > 0.0:
-							_hero_rects.append(r)
-		elif spec.has("shell_cut") and spec["shell_cut"] is Rect2:
-			var r0: Rect2 = spec["shell_cut"] as Rect2
-			if r0.size.x > 0.0 and r0.size.y > 0.0:
-				_hero_rects.append(r0)
+						raw_rects.append(r_v as Rect2)
+		if spec.has("shell_cut") and spec["shell_cut"] is Rect2:
+			raw_rects.append(spec["shell_cut"] as Rect2)
+		for r: Rect2 in raw_rects:
+			if r.size.x <= 0.0 or r.size.y <= 0.0:
+				continue
+			var key := "%.2f,%.2f,%.2f,%.2f" % [r.position.x, r.position.y, r.size.x, r.size.y]
+			if seen.has(key):
+				continue
+			seen[key] = true
+			_hero_rects.append(r)
+			_insert_hero_grid_rect(r)
+	for pr: Rect2 in FOOD_CART_POD_RECTS:
+		_hero_rects.append(pr)
+		_insert_hero_grid_rect(pr)
+
+
+func _insert_hero_grid_rect(r: Rect2) -> void:
+	var pad: float = HERO_PLAZA_MARGIN_M + 3.5
+	var ix0: int = int(floor((r.position.x - pad) / BLDG_CELL_M))
+	var ix1: int = int(floor((r.end.x + pad) / BLDG_CELL_M))
+	var iz0: int = int(floor((r.position.y - pad) / BLDG_CELL_M))
+	var iz1: int = int(floor((r.end.y + pad) / BLDG_CELL_M))
+	for ix in range(ix0, ix1 + 1):
+		for iz in range(iz0, iz1 + 1):
+			var cell := Vector2i(ix, iz)
+			if not _hero_grid.has(cell):
+				_hero_grid[cell] = []
+			(_hero_grid[cell] as Array).append(r)
 
 
 func _is_inside_hero(gx: float, gz: float, margin: float = 0.5) -> bool:
 	var pt := Vector2(gx, gz)
-	for r: Rect2 in _hero_rects:
+	var cell := Vector2i(int(floor(gx / BLDG_CELL_M)), int(floor(gz / BLDG_CELL_M)))
+	if not _hero_grid.has(cell):
+		return false
+	var list: Array = _hero_grid[cell]
+	for r: Rect2 in list:
 		if r.grow(margin).has_point(pt):
 			return true
+	return false
+
+
+func _is_box_overlapping_hero(
+	cx: float, cz: float, right: Vector2, fwd: Vector2,
+	half_w: float, half_l: float, margin: float
+) -> bool:
+	var ex: float = absf(right.x) * half_w + absf(fwd.x) * half_l
+	var ez: float = absf(right.y) * half_w + absf(fwd.y) * half_l
+	var box := Rect2(cx - ex, cz - ez, ex * 2.0, ez * 2.0)
+	var ix0: int = int(floor((box.position.x - margin) / BLDG_CELL_M))
+	var ix1: int = int(floor((box.end.x + margin) / BLDG_CELL_M))
+	var iz0: int = int(floor((box.position.y - margin) / BLDG_CELL_M))
+	var iz1: int = int(floor((box.end.y + margin) / BLDG_CELL_M))
+	for ix in range(ix0, ix1 + 1):
+		for iz in range(iz0, iz1 + 1):
+			var cell := Vector2i(ix, iz)
+			if not _hero_grid.has(cell):
+				continue
+			var list: Array = _hero_grid[cell]
+			for r: Rect2 in list:
+				if box.intersects(r.grow(margin), true):
+					return true
+	return false
+
+
+func _is_box_overlapping_building(
+	cx: float, cz: float, right: Vector2, fwd: Vector2,
+	half_w: float, half_l: float, margin: float = BLDG_MARGIN_M
+) -> bool:
+	if _is_inside_building(cx, cz, margin):
+		return true
+	for sx: float in [-1.0, 1.0]:
+		for sz: float in [-1.0, 1.0]:
+			var px: float = cx + right.x * (sx * half_w) + fwd.x * (sz * half_l)
+			var pz: float = cz + right.y * (sx * half_w) + fwd.y * (sz * half_l)
+			if _is_inside_building(px, pz, margin):
+				return true
 	return false
 
 
@@ -1690,17 +1769,21 @@ func _push_decal(
 	tint_srgb: Color,
 	alpha_mult: float = 1.0
 ) -> bool:
-	# Strictly validate off building footprints!
-	if _is_inside_building(cx, cz, BLDG_MARGIN_M):
-		_stats["rejected_building_overlaps"] = int(_stats["rejected_building_overlaps"]) + 1
-		return false
-
 	var fwd: Vector2 = dir_2d.normalized()
 	if fwd.length_squared() < 0.01:
 		fwd = Vector2(0.0, 1.0)
 	# Guaranteed right-handed upward (+Y) basis: b_x = (fwd.y, slope_x, -fwd.x), b_z = (fwd.x, slope_z, fwd.y)
 	# => det(Basis(b_x, up, b_z)) > 0 ALWAYS, so CW quad passes cull_back from every orientation!
 	var right := Vector2(fwd.y, -fwd.x)
+
+	# Strictly validate full decal footprint off hero landmark shell_cuts (plazas, stairs, doorways) & buildings!
+	var hero_margin: float = HERO_ROAD_MARGIN_M if surface_kind == "road" else (HERO_GUTTER_MARGIN_M if surface_kind == "gutter" else HERO_PLAZA_MARGIN_M)
+	if _is_box_overlapping_hero(cx, cz, right, fwd, half_w, half_l, hero_margin):
+		_stats["rejected_hero_overlaps"] = int(_stats["rejected_hero_overlaps"]) + 1
+		return false
+	if _is_box_overlapping_building(cx, cz, right, fwd, half_w, half_l, BLDG_MARGIN_M):
+		_stats["rejected_building_overlaps"] = int(_stats["rejected_building_overlaps"]) + 1
+		return false
 
 	var y_c: float = _sample_surface_y(cx, cz, surface_kind, z_tier, lat_frac)
 	var sx_probe: float = maxf(half_w, 0.55)
@@ -1756,17 +1839,17 @@ func _build_real_asphalt_decal_xf(
 	z_tier: float, lat_frac: float, lift_m: float, strict_all_corners: bool = true
 ) -> Dictionary:
 	## Computes a flush right-handed Transform3D strictly verified on real asphalt triangles at +lift_m!
-	if _is_inside_building(cx, cz, BLDG_MARGIN_M):
-		_stats["rejected_building_overlaps"] = int(_stats["rejected_building_overlaps"]) + 1
-		return {}
-	if _is_inside_hero(cx, cz, 0.35):
-		_stats["rejected_hero_overlaps"] = int(_stats["rejected_hero_overlaps"]) + 1
-		return {}
-
 	var fwd: Vector2 = dir_2d.normalized()
 	if fwd.length_squared() < 0.01:
 		fwd = Vector2(0.0, 1.0)
 	var right := Vector2(fwd.y, -fwd.x)
+
+	if _is_box_overlapping_hero(cx, cz, right, fwd, half_w, half_l, HERO_ROAD_MARGIN_M):
+		_stats["rejected_hero_overlaps"] = int(_stats["rejected_hero_overlaps"]) + 1
+		return {}
+	if _is_box_overlapping_building(cx, cz, right, fwd, half_w, half_l, BLDG_MARGIN_M):
+		_stats["rejected_building_overlaps"] = int(_stats["rejected_building_overlaps"]) + 1
+		return {}
 
 	var hc: Dictionary = _probe_real_asphalt(cx, cz, z_tier, lat_frac)
 	if not bool(hc["on_road"]):
@@ -1921,14 +2004,18 @@ func _place_school_zone_crosswalks() -> void:
 					_record_point("school_legend", school_p)
 					_stats["school_legends"] = int(_stats["school_legends"]) + 1
 
-		# 3. Official MUTCD S1-1 Yellow School-Zone Curb Signs flanking the crosswalk (strictly off asphalt & buildings!)
+		# 3. Official MUTCD S1-1 Yellow School-Zone Curb Signs flanking the crosswalk (strictly off asphalt, buildings & hero plazas!)
 		for s_dir: Vector2 in [-dir, dir]:
 			var driver_right := Vector2(-s_dir.y, s_dir.x)
-			for curb_extra: float in [0.98, 0.72]:
+			for curb_extra: float in [0.98, 0.72, 0.48]:
 				var sp: Vector2 = center - s_dir * 2.8 + driver_right * (hrw + curb_extra)
 				if _too_close("school_sign", sp, 13.0):
 					break
-				if _is_inside_building(sp.x, sp.y, 0.55) or _is_inside_hero(sp.x, sp.y, 0.45):
+				if _is_inside_hero(sp.x, sp.y, HERO_SIGN_MARGIN_M):
+					_stats["rejected_hero_overlaps"] = int(_stats["rejected_hero_overlaps"]) + 1
+					continue
+				if _is_inside_building(sp.x, sp.y, 0.55):
+					_stats["rejected_building_overlaps"] = int(_stats["rejected_building_overlaps"]) + 1
 					continue
 				# On desktop, ensure sign pole sits strictly OFF asphalt!
 				if not OS.has_feature("web"):

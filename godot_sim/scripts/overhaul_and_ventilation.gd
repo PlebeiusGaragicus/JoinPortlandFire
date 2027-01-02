@@ -18,6 +18,11 @@ signal smoke_cleared_by_ppv(address: String)
 signal overhaul_started(address: String, hotspot_count: int)
 signal hotspot_extinguished(remaining: int)
 signal overhaul_complete(address: String)
+signal overhaul_progress_changed(completion_pct: float, remaining: int, total: int)
+signal vertical_vent_linked(world_pos: Vector3, area_m2: float, total_roof_area_m2: float)
+signal hotspot_exposed(pos: Vector3, void_type: String, pocket_name: String, temp_c: float)
+signal rekindle_warning(pos: Vector3, pocket_name: String, temp_c: float, risk_01: float)
+signal hotspot_rekindled(pos: Vector3, pocket_name: String, temp_c: float)
 
 const FAN_GLB := "res://assets_v4/v13_ppv_fan.glb"
 const VFX_LAYER: int = 8                         # drawn by the player, cab and chase cameras; skipped by mirrors
@@ -42,18 +47,34 @@ const STREAKS: int = 44
 const KNOCKDOWN_PCT: float = 82.0
 const AMBIENT_C: float = 22.0
 const HOTSPOT_C: float = 390.0
-const MAX_SPOTS: int = 3
+const REKINDLE_TEMP_C: float = 180.0             # NFPA 921 / PF&R overhaul rule: pockets > 180 C un-cooled pose rekindle risk
+const COLD_SAFE_TEMP_C: float = 90.0             # Verified cold pocket threshold (zero rekindle risk)
+const REKINDLE_GRACE_SEC: float = 10.0           # Grace window after cooling/raking before >180 C pocket self-heats
+const REKINDLE_IGNITE_TEMP_C: float = 365.0      # Un-cooled smoldering pocket flare-up threshold
+const VOID_TYPES: Array[String] = ["attic_pocket", "pipe_chase", "void_space"]
+const VOID_LABELS: Dictionary = {
+	"attic_pocket": "Attic Pocket",
+	"pipe_chase": "Pipe Chase",
+	"void_space": "Void Space",
+}
+const MAX_SPOTS: int = 4
 const WISPS: int = 3
 const SPOT_GAP_M: float = 2.2
-const TOOL_RANGE_M: float = 1.8
+const TOOL_RANGE_M: float = 1.95
+const PULL_EXPOSE_RANGE_M: float = 2.25          # NY Hook / Pike Pole reach to strip drywall & uncover concealed fire pockets
 const WATER_RANGE_M: float = 1.7
-const EXPOSED_RANGE_M: float = 0.9
-const STEAM_SEC: float = 2.6
+const EXPOSED_RANGE_M: float = 0.95
+const STEAM_SEC: float = 2.8
 const OVERHAUL_BONUS: int = 250
-## Share of a hot spot that one blow rakes out while it is still behind the board; twice that once it is open.
-const TOOL_BITE: Dictionary = {"ny_hook": 0.60, "pike_pole": 0.60, "fire_axe": 0.55, "flathead_axe": 0.55, "halligan": 0.50}
+const ROOF_VENT_AREA_M2: float = 1.48644864      # Exact 4x4 ft (1.2192m x 1.2192m) PF&R vertical roof ventilation cut
+const DEBRIS_POOL: int = 96                      # Falling plaster/drywall dust drop + charred lath chunks + glowing ember puffs (1 draw)
+const DEBRIS_GRAVITY: float = 9.8
+const DUST_GRAVITY: float = 1.15                 # Slow billowing plaster/gypsum dust settle speed
+## Share of a hot spot that one blow rakes out while concealed; NY Hook / Pike Pole first pull exposes + rakes cleanly.
+const TOOL_BITE: Dictionary = {"ny_hook": 0.48, "pike_pole": 0.48, "fire_axe": 0.55, "flathead_axe": 0.55, "halligan": 0.50}
+const PULL_TOOLS: Array[String] = ["ny_hook", "pike_pole"]
 
-const AIR_SHADER := "
+const AIR_SHADER := """
 shader_type spatial;
 render_mode blend_mix, unshaded, cull_disabled, depth_draw_never, shadows_disabled, fog_disabled, skip_vertex_transform;
 // Mist streaks blown along local -Z. INSTANCE_CUSTOM = phase, angle, radius, speed (all 0..1)
@@ -73,17 +94,17 @@ void vertex() {
 	v_alpha = strength * smoothstep(0.0, 0.08, t) * (1.0 - smoothstep(0.55, 1.0, t)) * mix(0.20, 0.09, t);
 }
 void fragment() {
-	vec2 q = UV * 2.0 - 1.0;
+	vec2 q = UV * 2.0 - vec2(1.0);
 	float body = (1.0 - q.x * q.x) * (1.0 - q.y * q.y);
 	ALBEDO = vec3(0.86, 0.92, 0.96) * daylight;
 	ALPHA = clamp(body * v_alpha, 0.0, 1.0);
 }
-"
+"""
 
-const SPOT_SHADER := "
+const SPOT_SHADER := """
 shader_type spatial;
 render_mode blend_mix, unshaded, cull_disabled, depth_draw_never, shadows_disabled, fog_disabled, skip_vertex_transform;
-// INSTANCE_CUSTOM = kind (0 ember patch on the surface, 1 wisp), seed, heat 0..1, steam 0..1
+// INSTANCE_CUSTOM = kind (0.0 concealed stain, 0.25 exposed alligator ember pocket, 1.0 smoke/steam wisp), seed, heat 0..1, steam 0..1
 // Wisps are upright cards. Instance scale: x = size in metres, y = how far they rise
 uniform float daylight = 1.0;
 varying flat vec4 v_data;
@@ -102,7 +123,7 @@ void vertex() {
 	v_age = fract(TIME * 0.30 + v_data.y);
 	vec3 p = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
 	if (v_data.x > 0.5) {
-		float size = length(MODEL_MATRIX[0].xyz) * mix(0.35, 1.25, v_age);
+		float size = length(MODEL_MATRIX[0].xyz) * mix(0.35, 1.30, v_age);
 		float sway = sin(TIME * 0.9 + v_data.y * 40.0) * 0.10 * v_age;
 		vec3 centre = MODEL_MATRIX[3].xyz + vec3(sway, length(MODEL_MATRIX[1].xyz) * v_age, sway * 0.6);
 		vec3 right = normalize(cross(vec3(0.0, 1.0, 0.0), CAMERA_POSITION_WORLD - centre) + vec3(1e-5));
@@ -111,31 +132,68 @@ void vertex() {
 	VERTEX = (VIEW_MATRIX * vec4(p, 1.0)).xyz;
 }
 void fragment() {
-	vec2 q = UV * 2.0 - 1.0;
+	vec2 q = UV * 2.0 - vec2(1.0);
 	float seed = v_data.y * 37.0;
 	float r = length(q);
 	if (v_data.x < 0.5) {
-		float n = noise(q * 3.2 + seed) * 0.65 + noise(q * 8.0 - seed) * 0.35;
-		float body = 1.0 - smoothstep(0.15, 0.95, r + (n - 0.5) * 0.75);
-		float breath = 0.78 + 0.22 * sin(TIME * 2.3 + seed) * (0.6 + 0.4 * sin(TIME * 5.1 + seed * 2.0));
-		float core = smoothstep(0.45, 1.0, body * (0.6 + 0.7 * n) * breath);
-		ALBEDO = mix(vec3(1.05, 0.085, 0.012), vec3(2.60, 0.90, 0.16), core);
-		ALPHA = clamp(body * breath * v_data.z * 0.80 * smoothstep(1.0, 0.8, r), 0.0, 1.0);
+		float exposed = smoothstep(0.10, 0.22, v_data.x);
+		float n = noise(q * 3.4 + vec2(seed)) * 0.60 + noise(q * 9.5 - vec2(seed)) * 0.40;
+		float crack = smoothstep(0.56, 0.88, noise(q * 14.0 + vec2(seed * 1.7, -seed * 0.9)));
+		float body = 1.0 - smoothstep(0.14, 0.95, r + (n - 0.5) * 0.72);
+		float breath = 0.74 + 0.26 * sin(TIME * 2.1 + seed) * (0.60 + 0.40 * sin(TIME * 4.8 + seed * 2.0));
+		float quench = 1.0 - 0.82 * clamp(v_data.w, 0.0, 1.0);
+		float core = smoothstep(0.36, 0.96, body * (0.52 + 0.65 * n + 0.48 * crack * exposed) * breath);
+		vec3 char_col = vec3(0.035, 0.032, 0.030) * daylight;
+		vec3 ember_col = mix(vec3(1.15, 0.10, 0.014), vec3(2.75, 0.92, 0.16), core);
+		vec3 surface_col = mix(char_col, ember_col, clamp(mix(0.32, 1.0, exposed) * quench * (0.35 + 0.65 * crack), 0.0, 1.0));
+		ALBEDO = surface_col;
+		ALPHA = clamp(body * breath * v_data.z * mix(0.46, 0.88, exposed) * smoothstep(1.0, 0.78, r), 0.0, 1.0);
 	} else {
 		float n = noise(q * 2.0 + vec2(seed, seed + TIME * -0.35)) * 0.6 + noise(q * 4.5 + vec2(seed, TIME * -0.6)) * 0.4;
 		float body = (1.0 - smoothstep(0.25, 1.0, r)) * smoothstep(0.25, 0.75, n);
 		float life = smoothstep(0.0, 0.15, v_age) * (1.0 - smoothstep(0.45, 1.0, v_age));
-		ALBEDO = mix(vec3(0.34, 0.32, 0.31), vec3(0.90, 0.92, 0.94), v_data.w) * daylight;
-		ALPHA = clamp(body * life * (0.38 * v_data.z + 0.70 * v_data.w), 0.0, 1.0);
+		ALBEDO = mix(vec3(0.32, 0.30, 0.29), vec3(0.92, 0.94, 0.96), v_data.w) * daylight;
+		ALPHA = clamp(body * life * (0.40 * v_data.z + 0.78 * v_data.w), 0.0, 1.0);
 	}
 }
-"
+"""
+
+const DEBRIS_SHADER := """
+shader_type spatial;
+render_mode blend_mix, unshaded, cull_disabled, shadows_disabled, fog_disabled;
+// INSTANCE_CUSTOM = kind (0.0 charred drywall/wood chunk, 0.5 plaster/drywall dust drop, 1.0 glowing ember puff), seed, heat 0..1, alpha 0..1
+uniform float daylight = 1.0;
+varying flat vec4 v_data;
+void vertex() {
+	v_data = INSTANCE_CUSTOM;
+}
+void fragment() {
+	if (v_data.x > 0.75) {
+		float flicker = 0.72 + 0.28 * sin(TIME * 14.0 + v_data.y * 51.0);
+		vec3 ecol = mix(vec3(1.15, 0.14, 0.02), vec3(2.85, 0.96, 0.22), clamp(v_data.z * flicker, 0.0, 1.0));
+		ALBEDO = ecol;
+		ALPHA = clamp(v_data.w * flicker, 0.0, 1.0);
+	} else if (v_data.x > 0.35) {
+		float tint = mix(0.76, 0.90, v_data.y);
+		vec3 plaster_dust = vec3(tint, tint * 0.97, tint * 0.92) * daylight;
+		ALBEDO = plaster_dust;
+		ALPHA = clamp(v_data.w * 0.58, 0.0, 0.72);
+	} else {
+		float soot = mix(0.04, 0.14, v_data.y);
+		vec3 charred_chunk = vec3(soot, soot * 0.94, soot * 0.88) * daylight;
+		vec3 warm_edge = vec3(1.25, 0.22, 0.03) * clamp(v_data.z, 0.0, 1.0) * 0.35;
+		ALBEDO = charred_chunk + warm_edge;
+		ALPHA = clamp(v_data.w, 0.0, 1.0);
+	}
+}
+"""
 
 var world_data: WorldData = null
 var fire_engine: Node = null
 var destructible: Node = null
 var audio_manager: Node = null
 var tic_controller: Node = null
+var ladders_controller: Node = null
 
 var _clock: float = 0.0
 var _poll: float = 0.0
@@ -158,10 +216,17 @@ var _smoke_cleared: bool = false
 var _spots: Array[Dictionary] = []               # {"name", "pos", "normal", "kind", "heat", "steam", "exposed", "seed"}
 var _spot_mesh: MultiMeshInstance3D = null
 var _spot_mat: ShaderMaterial = null
+var _debris_mesh: MultiMeshInstance3D = null
+var _debris_mat: ShaderMaterial = null
+var _debris: Array[Dictionary] = []              # {"pos", "vel", "rot", "spin", "scale", "floor_y", "life", "max_life", "ember", "heat", "seed"}
+var _debris_cursor: int = 0
+var _vertical_vents: Array[Dictionary] = []      # {"pos", "area_m2", "trenched"}
+var _ladders_scanned: bool = false
 var _overhauling: bool = false
 var _overhaul_address: String = ""
 var _handled_address: String = ""                # this fire has had its overhaul, or was cleared away
 var _overhaul_sec: float = 0.0
+var _last_completion_pct: float = 0.0
 var _last_report: Dictionary = {}
 
 
@@ -178,16 +243,35 @@ func setup(wd: WorldData, fire_engine_ref: Node, destructible_mgr: Node, audio_m
 	if fire_engine != null and fire_engine.has_signal("structure_ignited") \
 			and not fire_engine.is_connected("structure_ignited", _on_structure_ignited):
 		fire_engine.connect("structure_ignited", _on_structure_ignited)
+	if destructible != null and is_instance_valid(destructible):
+		if destructible.has_signal("ceiling_pulled") and not destructible.is_connected("ceiling_pulled", _on_ceiling_pulled):
+			destructible.connect("ceiling_pulled", _on_ceiling_pulled)
+		if destructible.has_signal("wall_breached") and not destructible.is_connected("wall_breached", _on_wall_breached):
+			destructible.connect("wall_breached", _on_wall_breached)
 	if _fan == null:
 		_build_fan()
 		_build_airflow()
 		_build_spot_mesh()
+		_build_debris_mesh()
 
 
 ## TacticalToolsController: hot spots then show in the FLIR K65 without further wiring. Pass null to disconnect.
 func set_tic_controller(tic: Node) -> void:
 	_forget_tic_sources()
 	tic_controller = tic
+
+
+## LaddersAndVentilationController: vertical roof cuts link straight into FirePropagationEngine's NIST roof-vent model.
+func set_ladders_controller(ladders: Node) -> void:
+	if ladders_controller != null and is_instance_valid(ladders_controller) \
+			and ladders_controller.has_signal("roof_vent_cut") \
+			and ladders_controller.is_connected("roof_vent_cut", _on_roof_vent_cut):
+		ladders_controller.disconnect("roof_vent_cut", _on_roof_vent_cut)
+	ladders_controller = ladders
+	if ladders_controller != null and is_instance_valid(ladders_controller) \
+			and ladders_controller.has_signal("roof_vent_cut") \
+			and not ladders_controller.is_connected("roof_vent_cut", _on_roof_vent_cut):
+		ladders_controller.connect("roof_vent_cut", _on_roof_vent_cut)
 
 
 func _build_fan() -> void:
@@ -302,8 +386,39 @@ func _build_spot_mesh() -> void:
 	_spot_mat = _spot_mesh.material_override as ShaderMaterial
 
 
+func _build_debris_mesh() -> void:
+	var sh := Shader.new()
+	sh.code = DEBRIS_SHADER
+	_debris_mat = ShaderMaterial.new()
+	_debris_mat.shader = sh
+	var mm := MultiMesh.new()
+	mm.transform_format = MultiMesh.TRANSFORM_3D
+	mm.use_custom_data = true
+	var bm := BoxMesh.new()
+	bm.size = Vector3(1.0, 1.0, 1.0)
+	mm.mesh = bm
+	mm.instance_count = DEBRIS_POOL
+	mm.visible_instance_count = 0
+	_debris_mesh = MultiMeshInstance3D.new()
+	_debris_mesh.name = "Overhaul_CharDebrisAndEmbers"
+	_debris_mesh.multimesh = mm
+	_debris_mesh.material_override = _debris_mat
+	_debris_mesh.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	_debris_mesh.gi_mode = GeometryInstance3D.GI_MODE_DISABLED
+	_debris_mesh.layers = VFX_LAYER
+	_debris_mesh.custom_aabb = AABB(Vector3(-18, -6, -18), Vector3(36, 16, 36))
+	_debris_mesh.visibility_range_end = 90.0
+	_debris_mesh.visible = false
+	add_child(_debris_mesh)
+	_debris.clear()
+	for _i in range(DEBRIS_POOL):
+		_debris.append({"life": 0.0, "max_life": 1.0, "pos": Vector3.ZERO, "vel": Vector3.ZERO, "rot": Vector3.ZERO,
+			"spin": Vector3.ZERO, "scale": Vector3.ONE * 0.04, "floor_y": 0.0, "ember": false, "dust": false, "heat": 0.0, "seed": 0.0})
+
+
 func _on_structure_ignited(_address: String, _pos: Vector3) -> void:
 	_drop_overhaul()
+	_vertical_vents.clear()
 	_handled_address = ""
 	_purge_address = ""
 
@@ -312,6 +427,7 @@ func _on_structure_ignited(_address: String, _pos: Vector3) -> void:
 func clear_all() -> void:
 	_handled_address = str(_status().get("address", ""))
 	_drop_overhaul()
+	_vertical_vents.clear()
 	_stow_fan()
 	_last_report = {}
 
@@ -322,8 +438,14 @@ func _drop_overhaul() -> void:
 	_overhauling = false
 	_overhaul_address = ""
 	_overhaul_sec = 0.0
+	_last_completion_pct = 0.0
 	if _spot_mesh != null:
 		_spot_mesh.visible = false
+	if _debris_mesh != null:
+		for d: Dictionary in _debris:
+			d["life"] = 0.0
+		_debris_mesh.multimesh.visible_instance_count = 0
+		_debris_mesh.visible = false
 
 
 func _stow_fan() -> void:
@@ -504,10 +626,101 @@ func get_prompt_for_player(player_pos: Vector3) -> Dictionary:
 
 
 func get_ppv_status() -> Dictionary:
+	var roof_area := _total_roof_vent_area()
 	return {
 		"deployed": _fan_out, "working": _fan_working, "pos": _fan.global_position if _fan_out else Vector3.ZERO, "dir": _fan_dir,
 		"rpm": _rpm, "purge_pct": _purge * 100.0, "smoke_cleared": _smoke_cleared,
+		"vertical_vents": _vertical_vents.size(), "roof_vent_area_m2": roof_area,
+		"coordinated_vent": _fan_out and _fan_working and roof_area > 0.1,
 	}
+
+
+## Links a vertical roof ventilation cut directly into FirePropagationEngine's NIST roof-vent opening.
+## Idempotent within 0.6 m so it safely cooperates with ladders_and_ventilation.gd without double-counting area.
+func register_vertical_vent_cut(world_pos: Vector3, area_m2: float = ROOF_VENT_AREA_M2) -> Dictionary:
+	var out := {"ok": false, "linked": false, "area_m2": 0.0, "total_roof_area_m2": _total_roof_vent_area(), "msg": ""}
+	if area_m2 <= 0.0:
+		return out
+	for v: Dictionary in _vertical_vents:
+		if (v["pos"] as Vector3).distance_to(world_pos) < 0.6:
+			out["ok"] = true
+			out["linked"] = true
+			out["area_m2"] = float(v["area_m2"])
+			out["msg"] = "Roof vent already linked to NIST zone model"
+			return out
+	var info := _compartment()
+	var near_fire := not info.is_empty() and _is_incident(_status()) and _building_distance(info, world_pos) <= 3.5
+	var rec := {"pos": world_pos, "area_m2": area_m2, "trenched": false}
+	_vertical_vents.append(rec)
+	if near_fire and fire_engine != null and is_instance_valid(fire_engine):
+		if fire_engine.has_method("register_roof_ventilation"):
+			fire_engine.call("register_roof_ventilation", world_pos, area_m2)
+			out["linked"] = true
+		elif "_smoke_fill" in fire_engine:
+			fire_engine.set("_smoke_fill", float(fire_engine.get("_smoke_fill")) * 0.55)
+			out["linked"] = true
+	var total := _total_roof_vent_area()
+	out["ok"] = true
+	out["area_m2"] = area_m2
+	out["total_roof_area_m2"] = total
+	out["msg"] = "VERTICAL ROOF VENT LINKED (%.1f m² NIST EXHAUST)" % total if bool(out["linked"]) else "Roof vent recorded (no active compartment below)"
+	if bool(out["linked"]):
+		vertical_vent_linked.emit(world_pos, area_m2, total)
+	return out
+
+
+func get_ventilation_status() -> Dictionary:
+	var ppv := get_ppv_status()
+	ppv["smoke_level"] = _smoke_level() if _has_gas_model() else (1.0 - _purge)
+	return ppv
+
+
+func _total_roof_vent_area() -> float:
+	var total := 0.0
+	for v: Dictionary in _vertical_vents:
+		total += float(v["area_m2"])
+	return total
+
+
+func _on_roof_vent_cut(world_pos: Vector3, _building_id: String) -> void:
+	var cut_area := ROOF_VENT_AREA_M2
+	if ladders_controller != null and is_instance_valid(ladders_controller) and ladders_controller.has_method("get_last_vent_area_m2"):
+		var reported := float(ladders_controller.call("get_last_vent_area_m2"))
+		if reported > 0.1:
+			cut_area = reported
+	register_vertical_vent_cut(world_pos, cut_area)
+
+
+func _on_ceiling_pulled(world_pos: Vector3, _building_id: String) -> void:
+	_spawn_plaster_dust_drop(world_pos, Vector3.DOWN, 14)
+	_expose_pockets_near(world_pos, PULL_EXPOSE_RANGE_M, "ceiling")
+	# Coordinated vertical + interior ventilation: pulling ceiling directly under a roof vent opens attic exhaust!
+	for v: Dictionary in _vertical_vents:
+		var vp: Vector3 = v["pos"]
+		if Vector2(vp.x - world_pos.x, vp.z - world_pos.z).length() <= 3.5 and not bool(v["trenched"]):
+			v["trenched"] = true
+			if fire_engine != null and is_instance_valid(fire_engine) and "cells" in fire_engine:
+				for c: Dictionary in fire_engine.get("cells"):
+					if int(c.get("layer", 0)) == 1 and Vector2((c["pos"] as Vector3).x - world_pos.x, (c["pos"] as Vector3).z - world_pos.z).length() <= 3.2:
+						c["open"] = true
+
+
+func _on_wall_breached(world_pos: Vector3, _building_id: String) -> void:
+	_spawn_plaster_dust_drop(world_pos, Vector3.UP * 0.15, 10)
+	_expose_pockets_near(world_pos, PULL_EXPOSE_RANGE_M, "wall")
+
+
+func _discover_ladders_controller() -> void:
+	if _ladders_scanned or ladders_controller != null or not is_inside_tree():
+		return
+	_ladders_scanned = true
+	var p := get_parent()
+	if p == null:
+		return
+	for ch: Node in p.get_children():
+		if ch != self and ch.has_signal("roof_vent_cut"):
+			set_ladders_controller(ch)
+			return
 
 
 func _near_fan(p: Vector3) -> bool:
@@ -595,7 +808,8 @@ func _step_fan(dt: float) -> void:
 		if _purge_from > CLEAR_SMOKE and not _still_burning():
 			_purge = clampf((_purge_from - left) / (_purge_from - CLEAR_SMOKE), 0.0, 1.0)
 	else:
-		_purge = minf(_purge + dt / PURGE_SEC, 1.0)
+		var vent_boost := 1.45 if not _vertical_vents.is_empty() else 1.0
+		_purge = minf(_purge + dt * vent_boost / PURGE_SEC, 1.0)
 		_ventilate(_purge_from * (1.0 - _purge), dt)
 	if _purge >= 1.0 and not _smoke_cleared:
 		_smoke_cleared = true
@@ -639,6 +853,8 @@ func start_overhaul_for_active_fire() -> Dictionary:
 		_place_fallback_spot(info)
 	_spot_mesh.global_position = (info["frame"] as Transform3D).origin
 	_spot_mesh.visible = true
+	if _debris_mesh != null:
+		_debris_mesh.global_position = _spot_mesh.global_position
 	_refresh_exposure()
 	_draw_spots()
 	_sync_tic()
@@ -657,12 +873,148 @@ func get_remaining_hotspots() -> int:
 	return n
 
 
+func get_overhaul_completion_pct() -> float:
+	if _spots.is_empty():
+		return 100.0 if (not _overhauling and not _last_report.is_empty()) else 0.0
+	var rem_heat := 0.0
+	var rem_count := 0
+	for s: Dictionary in _spots:
+		var h := clampf(float(s["heat"]), 0.0, 1.0)
+		rem_heat += h
+		if h > 0.0:
+			rem_count += 1
+	if rem_count == 0:
+		return 100.0
+	var pct := clampf((1.0 - rem_heat / float(_spots.size())) * 100.0, 0.0, 99.5)
+	return pct
+
+
 func get_overhaul_status() -> Dictionary:
-	return {"active": _overhauling, "address": _overhaul_address, "total": _spots.size(), "remaining": get_remaining_hotspots(),
-		"elapsed_sec": _overhaul_sec}
+	var rem := get_remaining_hotspots()
+	var exposed_cnt := 0
+	var rekindle_hazard_cnt := 0
+	var max_rk_risk := 0.0
+	var pockets: Array[Dictionary] = []
+	for s: Dictionary in _spots:
+		if bool(s["exposed"]):
+			exposed_cnt += 1
+		var h := float(s["heat"])
+		var tc := float(s.get("temp_c", lerpf(AMBIENT_C, HOTSPOT_C, h) if h > 0.0 else AMBIENT_C))
+		var rk := float(s.get("rekindle_risk", 0.0))
+		if tc > REKINDLE_TEMP_C and h > 0.0:
+			rekindle_hazard_cnt += 1
+		max_rk_risk = maxf(max_rk_risk, rk)
+		var tic_sig := compute_tic_signature(tc, bool(s["exposed"]), str(s.get("void_type", "attic_pocket")))
+		pockets.append({
+			"name": s["name"], "surface": s["kind"], "void_type": str(s.get("void_type", "attic_pocket")),
+			"exposed": bool(s["exposed"]), "heat": h, "temp_c": tc,
+			"tic_temp_c": float(tic_sig["tic_temp_c"]), "tic_signature": str(tic_sig["tic_signature"]),
+			"wetness": float(s.get("wetness", 0.0)), "rekindle_risk": rk,
+			"above_rekindle_threshold": tc > REKINDLE_TEMP_C and h > 0.0,
+		})
+	return {
+		"active": _overhauling, "address": _overhaul_address, "total": _spots.size(), "remaining": rem,
+		"extinguished": _spots.size() - rem, "exposed_count": exposed_cnt,
+		"rekindle_hazard_count": rekindle_hazard_cnt, "max_rekindle_risk": max_rk_risk,
+		"rekindle_threshold_c": REKINDLE_TEMP_C,
+		"completion_pct": get_overhaul_completion_pct(), "elapsed_sec": _overhaul_sec, "pockets": pockets,
+	}
 
 
-## Filled in by the last overhaul_complete: {"address", "hotspots", "seconds", "bonus_points"}.
+## Summary of live rekindle risk across all overhaul voids (pockets left above 180 C un-cooled).
+func get_rekindle_risk_summary() -> Dictionary:
+	var count_hot := 0
+	var max_temp := AMBIENT_C
+	var max_risk := 0.0
+	var worst_name := ""
+	for s: Dictionary in _spots:
+		var tc := float(s.get("temp_c", AMBIENT_C))
+		var rk := float(s.get("rekindle_risk", 0.0))
+		if float(s["heat"]) > 0.0 and tc > REKINDLE_TEMP_C:
+			count_hot += 1
+		if tc > max_temp:
+			max_temp = tc
+			worst_name = str(s["name"])
+		max_risk = maxf(max_risk, rk)
+	return {
+		"hazard_count": count_hot,
+		"max_temp_c": max_temp,
+		"max_rekindle_risk": max_risk,
+		"worst_pocket": worst_name,
+		"rekindle_threshold_c": REKINDLE_TEMP_C,
+		"safe": count_hot == 0,
+	}
+
+
+## Pure FLIR K65 TIC signature model for concealed vs exposed smoldering attic pockets, pipe chases & void spaces.
+static func compute_tic_signature(temp_c: float, exposed: bool, void_type: String = "attic_pocket") -> Dictionary:
+	if temp_c <= AMBIENT_C + 8.0:
+		return {"hot": false, "tic_temp_c": AMBIENT_C, "radius_m": 0.4, "tic_signature": "AMBIENT_COLD", "rekindle_hazard": false}
+	var tic_tc: float = temp_c
+	var rad: float = 0.68
+	var sig: String = "EXPOSED_SMOLDER_CORE"
+	if not exposed:
+		# Gypsum/lath-and-plaster conducts a softer, wider thermal bleed halo to the TIC before the void is pulled open
+		tic_tc = clampf(AMBIENT_C + (temp_c - AMBIENT_C) * 0.58, AMBIENT_C + 15.0, 265.0)
+		rad = 0.78 if void_type == "pipe_chase" else 0.95
+		sig = "CONCEALED_PIPE_CHASE_BLEED" if void_type == "pipe_chase" else "CONCEALED_THERMAL_BLEED"
+	else:
+		# Opening a hot pocket exposes direct glowing embers (+oxygen flare) to the TIC lens
+		tic_tc = temp_c + (45.0 if temp_c > REKINDLE_TEMP_C else 10.0)
+		rad = 0.64 if void_type == "pipe_chase" else 0.70
+		sig = "EXPOSED_SMOLDER_CORE"
+	return {
+		"hot": true,
+		"tic_temp_c": tic_tc,
+		"core_temp_c": temp_c,
+		"radius_m": rad,
+		"tic_signature": sig,
+		"rekindle_hazard": temp_c > REKINDLE_TEMP_C,
+	}
+
+
+## Pure systematic overhaul rekindle physics: pockets left un-cooled above 180 C self-heat and risk flare-up!
+## Pockets cooled below 180 C stabilize and cool down safely with zero rekindle risk.
+static func step_hotspot_rekindle(temp_c: float, exposed: bool, wetness: float, idle_sec: float, dt: float) -> Dictionary:
+	var dt_c: float = maxf(dt, 0.0)
+	var wet: float = clampf(wetness, 0.0, 1.0)
+	if temp_c <= REKINDLE_TEMP_C:
+		var cooled_t: float = maxf(AMBIENT_C, temp_c - (1.8 + 4.5 * wet) * dt_c)
+		return {
+			"temp_c": cooled_t,
+			"wetness": wet,
+			"rekindle_risk": 0.0,
+			"above_rekindle_threshold": false,
+			"rekindled": false,
+		}
+	# Above 180 C: residual smoldering wood/insulation evaporates surface moisture and self-heats if left un-cooled
+	var evap: float = 0.035 * clampf((temp_c - 100.0) / 200.0, 0.1, 2.0) * dt_c
+	var new_wet: float = maxf(0.0, wet - evap)
+	var new_temp: float = temp_c
+	var risk: float = 0.0
+	var rekindled: bool = false
+	if new_wet >= 0.65:
+		# Heavily soaked pockets cool down instead of rekindling
+		new_temp = maxf(COLD_SAFE_TEMP_C, temp_c - 9.0 * new_wet * dt_c)
+		risk = clampf((new_temp - REKINDLE_TEMP_C) / 300.0 * (1.0 - new_wet), 0.0, 0.15)
+	else:
+		var margin: float = clampf((temp_c - REKINDLE_TEMP_C) / (REKINDLE_IGNITE_TEMP_C - REKINDLE_TEMP_C), 0.06, 1.4)
+		var oxy_mult: float = 1.65 if exposed else 1.0
+		var heat_rate: float = (8.2 if exposed else 4.2) * (1.0 - new_wet * 0.85)
+		if idle_sec >= REKINDLE_GRACE_SEC:
+			new_temp = minf(HOTSPOT_C + 35.0, temp_c + heat_rate * dt_c)
+		risk = clampf(margin * 0.42 + clampf(idle_sec / 35.0, 0.0, 0.65) * oxy_mult * (1.0 - new_wet * 0.7), 0.06, 1.0)
+		rekindled = idle_sec >= REKINDLE_GRACE_SEC and new_temp >= REKINDLE_IGNITE_TEMP_C and risk >= 0.85
+	return {
+		"temp_c": new_temp,
+		"wetness": new_wet,
+		"rekindle_risk": risk,
+		"above_rekindle_threshold": new_temp > REKINDLE_TEMP_C,
+		"rekindled": rekindled,
+	}
+
+
+## Filled in by the last overhaul_complete: {"address", "hotspots", "seconds", "bonus_points", "completion_pct"}.
 func get_last_overhaul_report() -> Dictionary:
 	return _last_report
 
@@ -673,20 +1025,39 @@ func get_overhaul_heat_signatures() -> Array[Dictionary]:
 	for s in _spots:
 		var heat := float(s["heat"])
 		if heat > 0.0:
+			var exposed := bool(s["exposed"])
+			var vtype := str(s.get("void_type", "attic_pocket"))
+			var core_tc := float(s.get("temp_c", lerpf(AMBIENT_C, HOTSPOT_C, heat)))
+			var sig := compute_tic_signature(core_tc, exposed, vtype)
+			var flicker := 6.0 * sin(_clock * 2.3 + float(s["seed"]) * 9.0)
 			out.append({
-				"pos": s["pos"], "temp_c": lerpf(120.0, HOTSPOT_C, heat) + 6.0 * sin(_clock * 2.3 + float(s["seed"]) * 9.0), "name": s["name"],
-				"kind": "overhaul_hotspot", "surface": s["kind"], "concealed": not bool(s["exposed"]),
+				"pos": s["pos"],
+				"temp_c": float(sig["tic_temp_c"]) + flicker,
+				"core_temp_c": core_tc,
+				"radius_m": float(sig["radius_m"]),
+				"name": s["name"],
+				"kind": "overhaul_hotspot",
+				"surface": s["kind"],
+				"void_type": vtype,
+				"tic_signature": str(sig["tic_signature"]),
+				"rekindle_risk": float(s.get("rekindle_risk", 0.0)),
+				"rekindle_hazard": bool(sig["rekindle_hazard"]),
+				"concealed": not exposed,
 			})
 	return out
 
 
-## Axe, halligan, pike pole or New York hook landing at pos. Returns {"hit", "extinguished", "remaining", "label"}.
+## Axe, halligan, pike pole or New York hook landing at pos. Returns {"hit", "extinguished", "exposed", "remaining", "completion_pct", "label", ...}.
 func on_tool_hit(pos: Vector3, tool_id: String) -> Dictionary:
-	var out := {"hit": false, "extinguished": false, "remaining": get_remaining_hotspots(), "label": ""}
+	var out := {"hit": false, "extinguished": false, "exposed": false, "dust_dropped": false,
+		"void_type": "", "temp_c": AMBIENT_C, "rekindle_risk": 0.0,
+		"remaining": get_remaining_hotspots(), "completion_pct": get_overhaul_completion_pct(), "label": ""}
 	if not _overhauling or not TOOL_BITE.has(tool_id):
 		return out
+	var is_pull_tool := tool_id in PULL_TOOLS
+	var reach := PULL_EXPOSE_RANGE_M if is_pull_tool else TOOL_RANGE_M
 	var best := -1
-	var best_d := TOOL_RANGE_M
+	var best_d := reach
 	for i in range(_spots.size()):
 		var d := (_spots[i]["pos"] as Vector3).distance_to(pos)
 		if float(_spots[i]["heat"]) > 0.0 and d <= best_d:
@@ -694,17 +1065,52 @@ func on_tool_hit(pos: Vector3, tool_id: String) -> Dictionary:
 			best = i
 	if best < 0:
 		return out
-	_refresh_exposure()                                  # this very blow may have opened the wall
+	_refresh_exposure()                                  # this very blow may have opened the wall/ceiling
+	var spot := _spots[best]
+	var was_exposed := bool(spot["exposed"])
+	var vtype := str(spot.get("void_type", "attic_pocket"))
+	var vlabel := str(VOID_LABELS.get(vtype, "Void Space")).to_upper()
+	# Pulling plaster/drywall with New York Hook or Pike Pole cleanly strips & exposes hidden attic / pipe chase / void pockets!
+	if not was_exposed and is_pull_tool:
+		spot["exposed"] = true
+		out["exposed"] = true
+		out["dust_dropped"] = true
+		_spawn_plaster_dust_drop(spot["pos"], spot["normal"], 18)
+		_spawn_overhaul_debris(spot["pos"], spot["normal"], float(spot["heat"]), true)
+		hotspot_exposed.emit(spot["pos"], vtype, str(spot["name"]), float(spot.get("temp_c", HOTSPOT_C)))
+	else:
+		if is_pull_tool:
+			out["dust_dropped"] = true
+			_spawn_plaster_dust_drop(spot["pos"], spot["normal"], 8)
+		_spawn_overhaul_debris(spot["pos"], spot["normal"], float(spot["heat"]), false)
 	out["hit"] = true
-	out["extinguished"] = _cool(best, float(TOOL_BITE[tool_id]) * (2.0 if bool(_spots[best]["exposed"]) else 1.0))
-	out["remaining"] = get_remaining_hotspots()
-	out["label"] = "HOT SPOT OVERHAULED — %d LEFT" % int(out["remaining"]) if out["extinguished"] else "HOT SPOT OPENED — HIT IT AGAIN"
+	spot["idle_sec"] = 0.0
+	var bite := float(TOOL_BITE[tool_id])
+	if bool(spot["exposed"]):
+		bite = 0.85 if (was_exposed and is_pull_tool) else (bite * 2.0 if was_exposed else bite)
+	out["extinguished"] = _cool(best, bite, 0.0)
+	var rem := get_remaining_hotspots()
+	var pct := get_overhaul_completion_pct()
+	var cur_tc := float(spot.get("temp_c", AMBIENT_C))
+	out["remaining"] = rem
+	out["completion_pct"] = pct
+	out["void_type"] = vtype
+	out["temp_c"] = cur_tc
+	out["rekindle_risk"] = float(spot.get("rekindle_risk", 0.0))
+	if bool(out["extinguished"]):
+		out["label"] = "OVERHAUL 100%% — ALL VOIDS COLD (<%.0f C)" % REKINDLE_TEMP_C if rem == 0 \
+			else "%s OVERHAULED (%d%%) — %d LEFT" % [vlabel, roundi(pct), rem]
+	elif bool(out["exposed"]):
+		out["label"] = "PLASTER PULLED — SMOLDERING %s EXPOSED (%.0f C > 180 C REKINDLE RISK)! COOL OR RAKE" % [vlabel, cur_tc]
+	else:
+		out["label"] = "%s OPENED (%.0f C, %d%%) — COOL BELOW 180 C TO PREVENT REKINDLE" % [vlabel, cur_tc, roundi(pct)]
+	_sync_tic()
 	return out
 
 
 ## Water landing at pos. Call it every frame the stream lands.
 func on_water_hit(pos: Vector3, psi: float, dt: float) -> Dictionary:
-	var out := {"hit": false, "extinguished": false, "remaining": get_remaining_hotspots()}
+	var out := {"hit": false, "extinguished": false, "remaining": get_remaining_hotspots(), "completion_pct": get_overhaul_completion_pct()}
 	if not _overhauling or psi < 8.0 or dt <= 0.0:
 		return out
 	for i in range(_spots.size()):
@@ -714,44 +1120,210 @@ func on_water_hit(pos: Vector3, psi: float, dt: float) -> Dictionary:
 		if float(_spots[i]["heat"]) <= 0.0 or d > WATER_RANGE_M:
 			continue
 		out["hit"] = true
-		var rate := clampf(psi / 100.0, 0.2, 1.6) * (1.6 if bool(_spots[i]["exposed"]) else 0.55) * (1.0 - 0.5 * d / WATER_RANGE_M)
-		_spots[i]["steam"] = maxf(float(_spots[i]["steam"]), 0.6)
-		if _cool(i, rate * dt):
+		var exposed := bool(_spots[i]["exposed"])
+		# Exposed ember pockets quench rapidly to steaming wet black charcoal; intact drywall blocks most water penetration
+		var rate := clampf(psi / 100.0, 0.2, 1.6) * (1.85 if exposed else 0.45) * (1.0 - 0.5 * d / WATER_RANGE_M)
+		var wet_add := clampf(psi / 100.0, 0.3, 1.5) * (1.35 if exposed else 0.28) * dt
+		_spots[i]["idle_sec"] = 0.0
+		_spots[i]["steam"] = maxf(float(_spots[i]["steam"]), 0.85 if exposed else 0.55)
+		if _cool(i, rate * dt, wet_add):
 			out["extinguished"] = true
+			_spawn_overhaul_debris(_spots[i]["pos"], _spots[i]["normal"], 0.15, false)
 	out["remaining"] = get_remaining_hotspots()
+	out["completion_pct"] = get_overhaul_completion_pct()
 	return out
 
 
-## Returns true when this put the spot out.
-func _cool(i: int, amount: float) -> bool:
+## Returns true when this put the spot out (cooled safely below 180 C rekindle threshold).
+func _cool(i: int, amount: float, wet_gain: float = 0.0) -> bool:
 	var s := _spots[i]
-	s["heat"] = float(s["heat"]) - amount
-	if float(s["heat"]) > 0.02:
+	var new_heat := maxf(float(s["heat"]) - amount, 0.0)
+	s["heat"] = new_heat
+	s["wetness"] = clampf(float(s.get("wetness", 0.0)) + wet_gain, 0.0, 1.0)
+	s["idle_sec"] = 0.0
+	var new_tc := lerpf(AMBIENT_C, HOTSPOT_C, new_heat)
+	s["temp_c"] = new_tc
+	if new_tc <= REKINDLE_TEMP_C:
+		s["rekindle_risk"] = 0.0
+		s["rekindle_warned"] = false
+	var pct := get_overhaul_completion_pct()
+	if new_heat > 0.02:
+		if absf(pct - _last_completion_pct) >= 1.0:
+			_last_completion_pct = pct
+			overhaul_progress_changed.emit(pct, get_remaining_hotspots(), _spots.size())
 		return false
 	s["heat"] = 0.0
+	s["temp_c"] = minf(new_tc, 72.0)
+	s["wetness"] = maxf(float(s["wetness"]), 0.85)
+	s["rekindle_risk"] = 0.0
+	s["rekindle_warned"] = false
 	s["steam"] = 1.0
 	_soak(s["pos"], 2.4)
 	_sync_tic()
 	var left := get_remaining_hotspots()
+	_last_completion_pct = get_overhaul_completion_pct()
+	overhaul_progress_changed.emit(_last_completion_pct, left, _spots.size())
 	if left == 0:
 		_overhauling = false
 		_soak(s["pos"], INF)
-		_last_report = {"address": _overhaul_address, "hotspots": _spots.size(), "seconds": _overhaul_sec, "bonus_points": OVERHAUL_BONUS}
+		_last_report = {
+			"address": _overhaul_address, "hotspots": _spots.size(), "seconds": _overhaul_sec,
+			"bonus_points": OVERHAUL_BONUS, "completion_pct": 100.0, "rekindle_safe": true,
+		}
 	hotspot_extinguished.emit(left)
 	if left == 0:
 		overhaul_complete.emit(str(_last_report.get("address", _overhaul_address)))
 	return true
 
 
+func _expose_pockets_near(world_pos: Vector3, radius_m: float, surface_hint: String) -> void:
+	if not _overhauling:
+		return
+	var changed := false
+	for s: Dictionary in _spots:
+		if bool(s["exposed"]) or float(s["heat"]) <= 0.0:
+			continue
+		if (s["pos"] as Vector3).distance_to(world_pos) <= radius_m:
+			if surface_hint == "" or str(s["kind"]) == surface_hint or (s["pos"] as Vector3).distance_to(world_pos) <= 1.2:
+				s["exposed"] = true
+				changed = true
+				_spawn_plaster_dust_drop(s["pos"], s["normal"], 16)
+				_spawn_overhaul_debris(s["pos"], s["normal"], float(s["heat"]), true)
+				hotspot_exposed.emit(s["pos"], str(s.get("void_type", "attic_pocket")), str(s["name"]), float(s.get("temp_c", HOTSPOT_C)))
+	if changed:
+		_sync_tic()
+
+
+## Realistic falling plaster / gypsum drywall dust drop cloud when pulling ceilings, pipe chases or void spaces.
+func _spawn_plaster_dust_drop(world_pos: Vector3, normal: Vector3, count: int = 16) -> void:
+	if _debris_mesh == null:
+		return
+	var info := _compartment()
+	var floor_y := float(info.get("floor_y", world_pos.y - 2.4))
+	for _k in range(count):
+		var d: Dictionary = _debris[_debris_cursor]
+		_debris_cursor = (_debris_cursor + 1) % DEBRIS_POOL
+		var spread := Vector3(_rng.randf_range(-0.48, 0.48), _rng.randf_range(-0.10, 0.08), _rng.randf_range(-0.48, 0.48))
+		d["pos"] = world_pos + normal * 0.06 + spread
+		d["vel"] = normal * _rng.randf_range(0.18, 0.65) + Vector3(_rng.randf_range(-0.52, 0.52), _rng.randf_range(-0.65, -0.10), _rng.randf_range(-0.52, 0.52))
+		var sc := _rng.randf_range(0.08, 0.22)
+		d["scale"] = Vector3(sc, sc * 0.75, sc)
+		d["max_life"] = _rng.randf_range(1.9, 3.2)
+		d["life"] = float(d["max_life"])
+		d["rot"] = Vector3(_rng.randf_range(0.0, TAU), _rng.randf_range(0.0, TAU), _rng.randf_range(0.0, TAU))
+		d["spin"] = Vector3(_rng.randf_range(-1.4, 1.4), _rng.randf_range(-1.4, 1.4), _rng.randf_range(-1.4, 1.4))
+		d["floor_y"] = floor_y + 0.03
+		d["ember"] = false
+		d["dust"] = true
+		d["heat"] = 0.0
+		d["seed"] = _rng.randf()
+
+
+func _spawn_overhaul_debris(world_pos: Vector3, normal: Vector3, heat: float, exposed_burst: bool) -> void:
+	if _debris_mesh == null:
+		return
+	var info := _compartment()
+	var floor_y := float(info.get("floor_y", world_pos.y - 2.4))
+	var chunks := 9 if exposed_burst else 5
+	var embers := 12 if (exposed_burst and heat > 0.1) else (6 if heat > 0.1 else 0)
+	for k in range(chunks + embers):
+		var d: Dictionary = _debris[_debris_cursor]
+		_debris_cursor = (_debris_cursor + 1) % DEBRIS_POOL
+		var is_ember := k >= chunks
+		var spread := Vector3(_rng.randf_range(-0.32, 0.32), _rng.randf_range(-0.12, 0.12), _rng.randf_range(-0.32, 0.32))
+		d["pos"] = world_pos + normal * 0.08 + spread
+		if is_ember:
+			d["vel"] = normal * _rng.randf_range(0.55, 1.55) + Vector3(_rng.randf_range(-0.75, 0.75), _rng.randf_range(0.15, 1.10), _rng.randf_range(-0.75, 0.75))
+			d["scale"] = Vector3.ONE * _rng.randf_range(0.014, 0.032)
+			d["max_life"] = _rng.randf_range(0.85, 1.75)
+			d["heat"] = clampf(heat * _rng.randf_range(0.75, 1.15), 0.2, 1.0)
+		else:
+			d["vel"] = normal * _rng.randf_range(0.45, 1.35) + Vector3(_rng.randf_range(-0.85, 0.85), _rng.randf_range(-0.4, 0.45), _rng.randf_range(-0.85, 0.85))
+			d["scale"] = Vector3(_rng.randf_range(0.045, 0.14), _rng.randf_range(0.012, 0.030), _rng.randf_range(0.045, 0.13))
+			d["max_life"] = _rng.randf_range(2.2, 3.4)
+			d["heat"] = clampf(heat * 0.65, 0.0, 0.85)
+		d["life"] = float(d["max_life"])
+		d["rot"] = Vector3(_rng.randf_range(0.0, TAU), _rng.randf_range(0.0, TAU), _rng.randf_range(0.0, TAU))
+		d["spin"] = Vector3(_rng.randf_range(-6.5, 6.5), _rng.randf_range(-6.5, 6.5), _rng.randf_range(-6.5, 6.5))
+		d["floor_y"] = floor_y + 0.018
+		d["ember"] = is_ember
+		d["dust"] = false
+		d["seed"] = _rng.randf()
+
+
+func _step_debris(dt: float) -> void:
+	if _debris_mesh == null:
+		return
+	var mm := _debris_mesh.multimesh
+	var origin := _debris_mesh.global_position
+	var vis := 0
+	for d: Dictionary in _debris:
+		var life := float(d["life"])
+		if life <= 0.0:
+			continue
+		life -= dt
+		d["life"] = life
+		if life <= 0.0:
+			continue
+		var p: Vector3 = d["pos"]
+		var v: Vector3 = d["vel"]
+		var is_ember := bool(d["ember"])
+		var is_dust := bool(d.get("dust", false))
+		var frac := clampf(life / maxf(float(d["max_life"]), 0.05), 0.0, 1.0)
+		var sc: Vector3 = d["scale"] as Vector3
+		if is_ember:
+			v.y += 0.45 * dt
+			v *= clampf(1.0 - dt * 1.4, 0.0, 1.0)
+			p += v * dt + Vector3(sin(_clock * 5.2 + float(d["seed"]) * 30.0) * 0.16 * dt, 0.0, cos(_clock * 4.7 + float(d["seed"]) * 23.0) * 0.16 * dt)
+		elif is_dust:
+			# Gypsum / plaster dust settles gently and bills outward as it drops
+			v.y -= DUST_GRAVITY * dt
+			v.x *= clampf(1.0 - dt * 1.2, 0.0, 1.0)
+			v.z *= clampf(1.0 - dt * 1.2, 0.0, 1.0)
+			p += v * dt + Vector3(sin(_clock * 2.1 + float(d["seed"]) * 19.0) * 0.12 * dt, 0.0, cos(_clock * 1.8 + float(d["seed"]) * 27.0) * 0.12 * dt)
+			var fy_d := float(d["floor_y"])
+			if p.y <= fy_d:
+				p.y = fy_d
+				v.y = 0.0
+			sc = sc * (1.0 + (1.0 - frac) * 1.85)
+		else:
+			v.y -= DEBRIS_GRAVITY * dt
+			p += v * dt
+			var fy := float(d["floor_y"])
+			if p.y <= fy:
+				p.y = fy
+				v.x *= 0.45
+				v.z *= 0.45
+				v.y = -v.y * 0.18 if absf(v.y) > 0.6 else 0.0
+				d["spin"] = (d["spin"] as Vector3) * 0.5
+		d["pos"] = p
+		d["vel"] = v
+		var r: Vector3 = (d["rot"] as Vector3) + (d["spin"] as Vector3) * dt
+		d["rot"] = r
+		var alpha := smoothstep(0.0, 0.30, frac)
+		var xf := Transform3D(Basis.from_euler(r) * Basis.from_scale(sc), p - origin)
+		var kind_f := 1.0 if is_ember else (0.5 if is_dust else 0.0)
+		mm.set_instance_transform(vis, xf)
+		mm.set_instance_custom_data(vis, Color(kind_f, float(d["seed"]), float(d["heat"]) * frac, alpha))
+		vis += 1
+	mm.visible_instance_count = vis
+	_debris_mesh.visible = vis > 0
+
+
 # ----------------------------------------------------------------------------- placing them
 
 func _place_spots(info: Dictionary) -> void:
 	var half: Vector2 = info["half"]
-	var count := 2 if half.x * half.y * 4.0 < 28.0 else 3
+	var area_m2: float = half.x * half.y * 4.0
+	var count := 3 if area_m2 < 36.0 else 4
 	var overhead := _candidates(info, true)
 	var walls := _candidates(info, false)
+	# Systematic PF&R void coverage: Attic Pocket (ceiling) -> Pipe Chase (vertical wall chase) -> Void Space (soffit/wall)
+	var plan_voids: Array[String] = ["attic_pocket", "pipe_chase", "void_space", "attic_pocket"]
 	for k in range(count):
-		var lists: Array = [overhead, walls] if k % 2 == 0 else [walls, overhead]
+		var vtype: String = plan_voids[k % plan_voids.size()]
+		var prefer_overhead: bool = vtype == "attic_pocket"
+		var lists: Array = [overhead, walls] if prefer_overhead else [walls, overhead]
 		var pick: Dictionary = {}
 		for gap: float in [SPOT_GAP_M, 1.2, 0.5]:
 			for list: Array in lists:
@@ -762,17 +1334,35 @@ func _place_spots(info: Dictionary) -> void:
 				break
 		if pick.is_empty():
 			break
-		pick.merge({"name": "Hot Spot %s (%s)" % ["ABC"[k], "Ceiling" if pick["kind"] == "ceiling" else "Wall"],
-			"heat": 1.0, "steam": 0.0, "exposed": false, "seed": _rng.randf()})
+		var vlabel: String = str(VOID_LABELS.get(vtype, "Void Space"))
+		var start_tc: float = HOTSPOT_C + _rng.randf_range(-18.0, 22.0)
+		pick.merge({
+			"name": "Hot Spot %s (%s)" % ["ABCDEFGH"[k % 8], vlabel],
+			"void_type": vtype,
+			"heat": 1.0,
+			"temp_c": start_tc,
+			"wetness": 0.0,
+			"steam": 0.0,
+			"exposed": false,
+			"idle_sec": 0.0,
+			"rekindle_risk": 0.35,
+			"rekindle_warned": false,
+			"rekindled_count": 0,
+			"seed": _rng.randf(),
+		})
 		_spots.append(pick)
 
 
-## No usable cell or wall came back: one spot on the ceiling over the middle of the room, or the overhaul could never end.
+## No usable cell or wall came back: one attic pocket on the ceiling over the middle of the room, or the overhaul could never end.
 func _place_fallback_spot(info: Dictionary) -> void:
 	var at: Vector3 = (info["frame"] as Transform3D).origin
 	at.y = float(info["ceiling_y"]) - 0.015
-	_spots.append({"name": "Hot Spot A (Ceiling)", "pos": at, "normal": Vector3.DOWN, "kind": "ceiling", "score": 0.0,
-		"heat": 1.0, "steam": 0.0, "exposed": false, "seed": _rng.randf()})
+	_spots.append({
+		"name": "Hot Spot A (Attic Pocket)", "pos": at, "normal": Vector3.DOWN, "kind": "ceiling",
+		"void_type": "attic_pocket", "score": 0.0, "heat": 1.0, "temp_c": HOTSPOT_C, "wetness": 0.0,
+		"steam": 0.0, "exposed": false, "idle_sec": 0.0, "rekindle_risk": 0.35, "rekindle_warned": false,
+		"rekindled_count": 0, "seed": _rng.randf(),
+	})
 
 
 func _first_clear(list: Array, gap: float) -> Dictionary:
@@ -854,15 +1444,15 @@ func _draw_spots() -> void:
 		# Once the board is off, the glow sits on the framing behind it
 		var at := (s["pos"] as Vector3) - normal * (0.07 if open else 0.0) - _spot_mesh.global_position
 		var b := Basis.looking_at(-normal, Vector3.FORWARD if absf(normal.y) > 0.9 else Vector3.UP)
-		mm.set_instance_transform(n, Transform3D(b * Basis.from_scale(Vector3.ONE * (1.15 if open else 0.85)), at))
-		mm.set_instance_custom_data(n, Color(0.0, s["seed"], clampf(heat * (1.0 if open else 0.72), 0.0, 1.0), steam))
+		mm.set_instance_transform(n, Transform3D(b * Basis.from_scale(Vector3.ONE * (1.22 if open else 0.85)), at))
+		mm.set_instance_custom_data(n, Color(0.25 if open else 0.0, s["seed"], clampf(heat * (1.0 if open else 0.68), 0.0, 1.0), steam))
 		n += 1
 		var overhead: bool = s["kind"] == "ceiling"
 		for k in range(WISPS):
 			# Under a ceiling the smoke hangs below the boards instead of climbing through them
 			var from := at + normal * 0.16 + (Vector3.DOWN * 0.40 if overhead else Vector3.ZERO)
 			mm.set_instance_transform(n, Transform3D(Basis.from_scale(Vector3(0.42, 0.28 if overhead else 1.05, 0.42)), from))
-			mm.set_instance_custom_data(n, Color(1.0, fmod(float(s["seed"]) + float(k) / WISPS, 1.0), heat, steam))
+			mm.set_instance_custom_data(n, Color(1.0, fmod(float(s["seed"]) + float(k) / float(WISPS), 1.0), heat, steam))
 			n += 1
 	mm.visible_instance_count = n
 	_spot_mesh.visible = n > 0
@@ -880,7 +1470,8 @@ func _sync_tic() -> void:
 	_forget_tic_sources()
 	var i := 0
 	for s in get_overhaul_heat_signatures():
-		tic_controller.call("register_heat_source", "overhaul_%d" % i, s["pos"], s["temp_c"], 0.6, "room_fire", s["concealed"])
+		var rad := float(s.get("radius_m", 0.88 if bool(s["concealed"]) else 0.68))
+		tic_controller.call("register_heat_source", "overhaul_%d" % i, s["pos"], s["temp_c"], rad, "overhaul_hotspot", s["concealed"])
 		i += 1
 
 
@@ -903,16 +1494,66 @@ func step(delta: float) -> void:
 		_poll = 0.0
 		_slow_tick()
 	_step_fan(dt)
+	_step_debris(dt)
 	if _spots.is_empty():
 		return
 	if _overhauling:
 		_overhaul_sec += dt
+		_step_rekindle(dt)
 	for s in _spots:
 		s["steam"] = maxf(float(s["steam"]) - dt / STEAM_SEC, 0.0)
 	_draw_spots()
 
 
+func _step_rekindle(dt: float) -> void:
+	for s: Dictionary in _spots:
+		var h := float(s["heat"])
+		if h <= 0.0:
+			s["rekindle_risk"] = 0.0
+			continue
+		var idle := float(s.get("idle_sec", 0.0)) + dt
+		s["idle_sec"] = idle
+		var cur_tc := float(s.get("temp_c", lerpf(AMBIENT_C, HOTSPOT_C, h)))
+		var rk := step_hotspot_rekindle(cur_tc, bool(s["exposed"]), float(s.get("wetness", 0.0)), idle, dt)
+		var next_tc := float(rk["temp_c"])
+		s["temp_c"] = next_tc
+		s["wetness"] = float(rk["wetness"])
+		var risk := float(rk["rekindle_risk"])
+		s["rekindle_risk"] = risk
+		if bool(rk["above_rekindle_threshold"]):
+			s["heat"] = clampf((next_tc - AMBIENT_C) / (HOTSPOT_C - AMBIENT_C), 0.05, 1.0)
+		if risk >= 0.65 and not bool(s.get("rekindle_warned", false)):
+			s["rekindle_warned"] = true
+			rekindle_warning.emit(s["pos"], str(s["name"]), next_tc, risk)
+		if bool(rk["rekindled"]):
+			s["idle_sec"] = REKINDLE_GRACE_SEC * 0.45
+			s["rekindled_count"] = int(s.get("rekindled_count", 0)) + 1
+			s["rekindle_warned"] = false
+			_spawn_overhaul_debris(s["pos"], s["normal"], 1.0, true)
+			_reheat_nearest_fire_cell(s["pos"], next_tc)
+			hotspot_rekindled.emit(s["pos"], str(s["name"]), next_tc)
+
+
+func _reheat_nearest_fire_cell(world_pos: Vector3, temp_c: float) -> void:
+	if fire_engine == null or not is_instance_valid(fire_engine) or not ("cells" in fire_engine):
+		return
+	var best_c: Dictionary = {}
+	var best_d := 3.5
+	for c: Variant in fire_engine.get("cells"):
+		if not (c is Dictionary):
+			continue
+		var cd := c as Dictionary
+		var d := (cd["pos"] as Vector3).distance_to(world_pos)
+		if d < best_d:
+			best_d = d
+			best_c = cd
+	if not best_c.is_empty():
+		best_c["temp_c"] = maxf(float(best_c.get("temp_c", AMBIENT_C)), temp_c)
+		best_c["wetness"] = minf(float(best_c.get("wetness", 0.0)), 0.15)
+
+
 func _slow_tick() -> void:
+	_discover_ladders_controller()
 	var st := _status()
 	var address := str(st.get("address", ""))
 	if address == "":
@@ -925,8 +1566,10 @@ func _slow_tick() -> void:
 	if _overhauling:
 		_refresh_exposure()
 		_sync_tic()
-	if _fan_out or not _spots.is_empty():
+	if _fan_out or not _spots.is_empty() or (_debris_mesh != null and _debris_mesh.visible):
 		var night: Variant = fire_engine.get("_night") if fire_engine != null and is_instance_valid(fire_engine) else null
 		var daylight := lerpf(1.0, 0.30, clampf(float(night), 0.0, 1.0)) if night != null else 1.0
 		_air_mat.set_shader_parameter("daylight", daylight)
 		_spot_mat.set_shader_parameter("daylight", daylight)
+		if _debris_mat != null:
+			_debris_mat.set_shader_parameter("daylight", daylight)

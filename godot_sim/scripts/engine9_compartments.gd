@@ -31,6 +31,7 @@ extends Node3D
 
 signal hoseline_taken(line_id: String, side: int)      # side: -1 driver, +1 officer
 signal hoseline_returned(line_id: String)
+signal compartment_door_changed(bay_id: String, is_open: bool)
 
 const DIR := "res://assets_v4/"
 const BAY_GLB := "e9_compartment_bay.glb"
@@ -49,6 +50,9 @@ const LAYER_WORLD := 1         # Tools leave the rig once they are in a firefigh
 const REACH_M := 2.85          # Generous zero-friction reach with smart camera-facing tool priority
 const DOOR_TIME := 0.70        # Long enough to see the slats run up and over the drum
 const LIGHT_POOL := 3          # One light per open bay, for the bays nearest the camera
+const INTERIOR_SHOW_T := 0.02  # Door fraction from which a bay's contents are drawn: the bar has lifted 2 mm by then
+const STOCK_VIS_END := 28.0    # Racked tools, shelves and brackets. The cavity walls stay, or an open bay would show through
+const STOCK_VIS_MARGIN := 2.0
 
 const BAY_GLB_D := 0.52
 
@@ -360,6 +364,9 @@ func setup(engine9_ref: Engine9Controller, audio_mgr_ref: SimAudioManager = null
 	body.visibility_range_end = 0.0
 	for b in bays:
 		b.curtain.visibility_range_end = 0.0
+		for n in b.interior.get_children():
+			if n.name != &"Walls" and n.name != &"FloorCeiling":
+				_limit_stock_range(n)
 	for w in wheels:
 		w.spin.visibility_range_end = 0.0
 		w.spin.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON
@@ -616,8 +623,8 @@ func _stock_bays() -> void:
 
 	var l2 := _bay("L2")
 	_shelf(l2, 0.30)
-	_scenery(l2, "pfr_helmet_traditional.glb", Vector3(-0.24, 0.306, 0.25))
-	_scenery(l2, "pfr_helmet_captain.glb", Vector3(0.24, 0.306, 0.25))
+	_scenery(l2, "pfr_helmet_traditional.glb", Vector3(-0.24, 0.306, 0.280))
+	_scenery(l2, "pfr_helmet_captain.glb", Vector3(0.24, 0.306, 0.280))
 	_hose_bundle(l2, Vector3(0.0, 0.0, 0.26), 0.54, "Hose_Yellow")
 	_mount(l2, "fire_axe", Vector3(-0.20, 0.40, 0.055), Vector3.ZERO, [0.30, 0.68], "Bracket_Red")
 	_mount(l2, "halligan", Vector3(0.20, 0.44, 0.055), Vector3.ZERO, [0.24, 0.58], "Bracket_Yellow")
@@ -625,7 +632,7 @@ func _stock_bays() -> void:
 	# The pole slides into a tube that angles back through the truck body; the D-handle faces out
 	var l3 := _bay("L3")
 	var pole_yaw := -50.0
-	var pole_at := Vector3(-0.12, 0.34, l3.size.z - 0.080)
+	var pole_at := Vector3(-0.12, 0.34, l3.size.z - 0.088)
 	var pole_dir := Basis(Vector3.UP, deg_to_rad(pole_yaw)) * Vector3.FORWARD
 	_mount(l3, "pike_pole", pole_at, Vector3(-90.0, pole_yaw, 0.0), [], "", 0.18)
 	_pole_tube(l3, pole_at, pole_yaw, 0.038)
@@ -633,16 +640,17 @@ func _stock_bays() -> void:
 	_box(l3.interior, Vector3(rest.x, 0.155, rest.z), Vector3(0.030, 0.310, 0.030), _mat_frame)
 	_box(l3.interior, Vector3(rest.x, 0.316, rest.z), Vector3(0.060, 0.014, 0.060), _mat_bottle)
 
-	# New York hook: its own, steeper tube above and behind the pole, adze butt facing out
+	# New York hook: its own, steeper tube above and behind the pole, adze butt facing out (tucked clear of drum & curtain)
 	var hook_yaw := -28.0
-	var hook_at := Vector3(0.14, 0.470, l3.size.z - 0.055)
+	var hook_at := Vector3(0.14, 0.435, l3.size.z - 0.085)
 	_mount(l3, "ny_hook", hook_at, Vector3(-90.0, hook_yaw, 0.0), [], "", 0.44)
 	_pole_tube(l3, hook_at, hook_yaw, 0.040)
 	var hang := hook_at + Basis(Vector3.UP, deg_to_rad(hook_yaw)) * Vector3.FORWARD * 0.24
-	_box(l3.interior, Vector3(hang.x, 0.451, hang.z), Vector3(0.056, 0.012, 0.050), _mat_bottle)
-	_box(l3.interior, Vector3(hang.x + 0.034, (0.445 + l3.size.y) * 0.5, hang.z), Vector3(0.012, l3.size.y - 0.445, 0.040), _mat_frame)
-	_mount(l3, "extinguisher", Vector3(-0.42, 0.0, 0.19), Vector3.ZERO, [], "")
-	_box(l3.interior, Vector3(-0.42, 0.25, 0.035), Vector3(0.20, 0.070, 0.070), _mat_bottle)
+	_box(l3.interior, Vector3(hang.x, 0.416, hang.z), Vector3(0.056, 0.012, 0.050), _mat_bottle)
+	_box(l3.interior, Vector3(hang.x + 0.034, (0.410 + l3.size.y) * 0.5, hang.z), Vector3(0.012, l3.size.y - 0.410, 0.040), _mat_frame)
+	# Rotated 90 deg so hose horn runs along X, keeping full 55 mm clearance below L3's roll-up drum housing
+	_mount(l3, "extinguisher", Vector3(-0.415, 0.0, 0.155), Vector3(0.0, 90.0, 0.0), [], "")
+	_box(l3.interior, Vector3(-0.415, 0.25, 0.030), Vector3(0.20, 0.070, 0.060), _mat_bottle)
 
 	var r1 := _bay("R1")
 	_mount(r1, "hydrant_wrench", Vector3(-0.30, 0.02, 0.0), Vector3.ZERO, [], "")
@@ -652,7 +660,7 @@ func _stock_bays() -> void:
 	# Nested cones lying on their bases, tips forward
 	var r2 := _bay("R2")
 	_shelf(r2, 0.42)
-	_air_bottle(r2.interior, Vector3(0.0, 0.513, 0.24))
+	_air_bottle(r2.interior, Vector3(0.0, 0.513, 0.215))
 	var cones := _slot(r2, "traffic_cone", 0.0)
 	for i in range(3):
 		var cone := _tool_model("traffic_cone", false)
@@ -663,18 +671,18 @@ func _stock_bays() -> void:
 
 	var r3 := _bay("R3")
 	_mount(r3, "flathead_axe", Vector3(-0.45, 0.520, 0.055), along, [0.24, 0.66], "Bracket_Red", -0.28)
-	_hose_bundle(r3, Vector3(0.0, 0.0, 0.33), 0.60, "Hose_Red")
+	_hose_bundle(r3, Vector3(0.0, 0.0, 0.275), 0.60, "Hose_Red")
 	for x: float in [-0.26, 0.26]:
-		_box(r3.interior, Vector3(x, 0.117, 0.33), Vector3(0.040, 0.232, 0.318), _mat_strap)
-	# Holmatro spreader on a tray over the hose, jaws toward the cab. Its rack unit is handed out like every other tool
-	_box(r3.interior, Vector3(0.0, 0.239, 0.33), Vector3(1.06, 0.012, 0.31), _mat_frame)
-	_mount(r3, "holmatro", Vector3(0.089, 0.246, 0.33), Vector3(0.0, 90.0, 0.0), [], "", 0.30)
+		_box(r3.interior, Vector3(x, 0.117, 0.275), Vector3(0.040, 0.232, 0.318), _mat_strap)
+	# Holmatro spreader on a tray over the hose, jaws toward the cab (47 mm clear behind R3 roll-up curtain)
+	_box(r3.interior, Vector3(0.0, 0.239, 0.275), Vector3(1.06, 0.012, 0.31), _mat_frame)
+	_mount(r3, "holmatro", Vector3(0.089, 0.246, 0.275), Vector3(0.0, 90.0, 0.0), [], "", 0.30)
 
 	var rear := _bay("REAR")
 	_shelf(rear, 0.68)
 	_hose_bundle(rear, Vector3(0.0, 0.686, 0.24), 0.58, "Hose_Yellow")
-	_scenery(rear, "pfr_scba_airpack.glb", Vector3(-0.25, 0.0, 0.19))
-	_scenery(rear, "pfr_scba_airpack.glb", Vector3(0.25, 0.0, 0.19))
+	_scenery(rear, "pfr_scba_airpack.glb", Vector3(-0.25, 0.0, 0.172))
+	_scenery(rear, "pfr_scba_airpack.glb", Vector3(0.25, 0.0, 0.172))
 
 
 func _build_crosslay() -> void:
@@ -994,6 +1002,15 @@ func _set_layers(node: Node, mask: int) -> void:
 			gi.visibility_range_end_margin = 10.0
 	for c in node.get_children():
 		_set_layers(c, mask)
+
+
+func _limit_stock_range(node: Node) -> void:
+	if node is GeometryInstance3D:
+		var gi := node as GeometryInstance3D
+		gi.visibility_range_end = STOCK_VIS_END
+		gi.visibility_range_end_margin = STOCK_VIS_MARGIN
+	for c in node.get_children():
+		_limit_stock_range(c)
 
 
 # --- CUTTING THE SHELL ----------------------------------------------------------------------------
@@ -1382,10 +1399,37 @@ func open_all_bays_for_showcase(open: bool = true, instant: bool = false) -> voi
 			_apply_door(b)
 
 
+func has_any_bay_open() -> bool:
+	## Zero-allocation check for cab Compartment-Ajar warning lamp & Command Zone LCD.
+	for b in bays:
+		if b.is_open or b.t > INTERIOR_SHOW_T:
+			return true
+	return false
+
+
+func get_open_bay_mask() -> int:
+	## Bitmask in BAYS order (0=L1, 1=L2, 2=L3, 3=R1, 4=R2, 5=R3, 6=REAR) for zero-allocation cab telemetry.
+	var mask := 0
+	for i in range(bays.size()):
+		var b := bays[i]
+		if b.is_open or b.t > INTERIOR_SHOW_T:
+			mask |= (1 << i)
+	return mask
+
+
+func get_open_bay_ids() -> PackedStringArray:
+	var out := PackedStringArray()
+	for b in bays:
+		if b.is_open or b.t > INTERIOR_SHOW_T:
+			out.append(b.id)
+	return out
+
+
 func _set_door(b: Bay, open: bool) -> void:
 	if b.is_open == open:
 		return
 	b.is_open = open
+	compartment_door_changed.emit(b.id, open)
 	_play(b, _snd_open if open else _snd_close)
 	set_process(true)
 
@@ -1424,7 +1468,7 @@ func _apply_door(b: Bay) -> void:
 			var o := k * 16
 			b.livery_bones.set_bone_pose_position(i, Vector3(0.0, buf[o + 7], buf[o + 11]))
 			b.livery_bones.set_bone_pose_rotation(i, Quaternion(Vector3.RIGHT, atan2(buf[o + 9], buf[o + 5])))
-	b.interior.visible = b.t > 0.001
+	b.interior.visible = b.t >= INTERIOR_SHOW_T      # Slots keep working while hidden: they use counts and transforms
 	b.led.visible = b.interior.visible
 	var lit := _mat_led_on if b.is_open else _mat_led_off
 	for s in range(b.led.mesh.get_surface_count()):

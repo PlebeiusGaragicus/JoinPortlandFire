@@ -7,10 +7,11 @@ HY-Motion-1.0-Lite + VAST-AI UniRig readiness) on the M1 Ultra Mac Studio
 (`bot@cyberstudio.tailacb9e2.ts.net`, respecting Cyberstudio's GPU broker lease)
 AND provides a built-in biomechanical motion baker (planted-foot IK gait engine + layered postural
 harmonics) that immediately produces 60 FPS Godot 4.8 `Skeleton3D` humanoid keyframe tracks for
-18 Portland citizen animation clips. Feet are pinned to the pavement at exactly `move_speed_mps`:
+22 Portland citizen animation clips. Feet are pinned to the pavement at exactly `move_speed_mps`:
 
   Locomotion : walk_casual, walk_phone, walk_coffee, walk_groceries, walk_umbrella_rain, walk_brisk,
-               jog, flee_sprint
+               jog, flee_sprint, walk_stroller, walk_elderly_cane
+  Seated roll: wheelchair_push, electric_chair_drive
   Standing   : idle_chat_a, idle_chat_b, window_shop, film_emergency, cover_ears_siren,
                idle_phone_check, idle_smoke_cough
   Grounded   : sit_bench, injured_triage
@@ -24,6 +25,7 @@ Target Godot 4.8 `Skeleton3D` 19-bone humanoid hierarchy (Y-up, -Z forward, +X r
          -> Thigh_R -> Shin_R -> Foot_R
 
 USAGE:
+  python3 scripts/m1_hymotion_rig_pipeline.py                         (same as --bake-biomech-library)
   python3 scripts/m1_hymotion_rig_pipeline.py --probe
   python3 scripts/m1_hymotion_rig_pipeline.py --bake-biomech-library --out godot_sim/assets_v4/npc_motion_clips.json
   python3 scripts/m1_hymotion_rig_pipeline.py --generate-clips --out godot_sim/assets_v4/npc_motion_clips.json
@@ -126,7 +128,7 @@ SMPL22_TO_GODOT19: Dict[str, List[int]] = {
     "Foot_R":     [8, 11],
 }
 
-# 18 Portland citizen animation clips (shared between HY-Motion 1.0 prompts & biomech baker).
+# 22 Portland citizen animation clips (shared between HY-Motion 1.0 prompts & biomech baker).
 # `strides` is the number of full gait cycles in the loop: several per loop leave room for breathing (0.25-0.32 Hz),
 # glances and sips that do not repeat on every step. Speeds match the playback divisors in living_npcs.gd.
 CLIP_SPECIFICATIONS: List[Dict[str, Any]] = [
@@ -264,6 +266,36 @@ CLIP_SPECIFICATIONS: List[Dict[str, Any]] = [
         "move_speed_mps": 0.0,
         "prompt": "An injured person sits reclined on the ground cradling a hurt arm against their ribs, chest heaving slightly, weakly turning their head toward an approaching medic.",
     },
+    {
+        "name": "walk_stroller",
+        "loop": True,
+        "duration_s": 3.20,
+        "strides": 3,
+        "move_speed_mps": 1.15,
+        "prompt": "A parent walks unhurriedly along a sidewalk pushing a baby stroller, both hands resting on the handlebar at waist height with soft elbows, now and then glancing down affectionately at the baby.",
+    },
+    {
+        "name": "walk_elderly_cane",
+        "loop": True,
+        "duration_s": 3.60,
+        "strides": 3,
+        "move_speed_mps": 0.85,
+        "prompt": "An elderly person walks with short careful steps and a slight forward stoop, planting a walking cane held in the right hand together with the left foot while the left arm swings gently.",
+    },
+    {
+        "name": "wheelchair_push",
+        "loop": True,
+        "duration_s": 2.80,
+        "move_speed_mps": 1.25,
+        "prompt": "A manual wheelchair user rolls along a sidewalk, leaning slightly forward and driving both push-rims from behind the top of the wheel forward and down, then letting the hands swing back in a relaxed arc.",
+    },
+    {
+        "name": "electric_chair_drive",
+        "loop": True,
+        "duration_s": 4.00,
+        "move_speed_mps": 1.65,
+        "prompt": "A person sits relaxed against the backrest of a motorized power wheelchair, steering with small right-hand joystick corrections, left hand on the armrest, scanning the street left and right.",
+    },
 ]
 
 
@@ -385,7 +417,7 @@ def convert_smpl22_to_godot19(
 
 
 # =============================================================================
-# BIOMECHANICAL MOTION BAKER v2 (18 PORTLAND CITIZEN CLIPS @ 60 FPS)
+# BIOMECHANICAL MOTION BAKER v2 (22 PORTLAND CITIZEN CLIPS @ 60 FPS)
 # =============================================================================
 # Feet are solved, not guessed. During stance the sole is pinned to the pavement while the body travels over it at
 # exactly `move_speed_mps`; hip, knee and ankle fall out of analytic two-bone IK against the moving pelvis. Swing is a
@@ -782,6 +814,15 @@ GAITS: Dict[str, Dict[str, float]] = {
         chest_lean=-5.0, chest_yaw=8.0, chest_lag=0.03, arm=50.0, arm_off=0.0, arm_lag=0.03, arm_abd=12.0,
         elbow=92.0, elbow_amp=18.0, elbow_lag_s=0.08, wrist=6.0, pron=30.0, clav=8.0, roll_exp=1.6,
         ankle_push=-2.179, hip_mid=0.2, slap=0),
+    "walk_stroller": dict(
+        bob=0.011, yaw=5.0, list=3.0, lean=-3.0, spine_lean=-3.5, chest_lean=-4.0, chest_yaw=3.5, sway=0.016, clav=1.0,
+        under=0.240, bob_low=0.02, heel_end=0.115, heel_rise=0.30, roll_exp=3.1, knee_strike=3.5, ankle_push=-9.0,
+        knee_swing_at=0.283, hip_over=5.0, hip_mid=0.78, ankle_clear=6.0, slap=0.05),
+    "walk_elderly_cane": dict(
+        stance=0.655, bob=0.007, yaw=4.0, list=2.4, lean=-2.5, spine_lean=-5.5, chest_lean=-6.0, chest_yaw=3.5, sway=0.024,
+        width=0.082, toe_out=9.0, arm=11.0, arm_off=1.0, arm_abd=9.0, elbow=24.0, elbow_amp=6.0, clav=1.5, pitch2=0.6,
+        under=0.262, bob_low=0.02, heel_end=0.130, heel_rise=0.37, roll_exp=2.8, knee_strike=9.0, ankle_strike=5.0,
+        ankle_push=-4.0, knee_swing=51.0, knee_swing_at=0.33, hip_over=4.5, hip_mid=0.66, ankle_clear=10.0, slap=0.2),
 }
 
 
@@ -896,7 +937,7 @@ class _Gait:
         return P
 
 
-# --- The 18 clips -----------------------------------------------------------------------------------------------
+# --- The 22 clips -----------------------------------------------------------------------------------------------
 # u is phase across the whole loop, cyc the number of strides in it, breath a slow sinusoid (0.25-0.32 Hz).
 
 def _clip_walk_casual(u: float, g: _Gait, cyc: int, breath: float) -> _Pose:
@@ -1194,6 +1235,146 @@ def _clip_injured_triage(u: float, _g: Any, _c: int, breath: float) -> _Pose:
     return P
 
 
+# --- Strollers, canes & wheelchairs -----------------------------------------------------------------------------
+# What these people hold or sit in does not belong to their skeleton: it rolls or stands on the pavement. So the hands are
+# solved against points fixed in the character root, which the citizen GLBs put their hardware at.
+
+STROLLER_BAR: Vec3 = (0.185, 1.000, -0.520)        # where the right palm lies on the push handlebar (left is mirrored)
+CANE_REACH = 0.850                                 # wrist to rubber tip, along Hand_R -Y
+CANE_STANCE = 0.47                                 # share of the stride the cane stays planted, from the left heel-strike on
+CANE_X = 0.262
+CHAIR_AXLE: Vec3 = (0.343, 0.305, 0.060)           # outboard push-rim plane, axle height & depth
+CHAIR_WHEEL_R, CHAIR_RIM_R = 0.305, 0.270
+CHAIR_STROKES = 2
+CHAIR_CATCH, CHAIR_RELEASE = -20.0, 32.0           # degrees from the top of the rim, + toward the front
+CHAIR_CONTACT_AT = 0.40                            # stroke phase of the catch; the loop seam lies in the recovery
+JOYSTICK: Vec3 = (0.280, 0.800, -0.220)            # centre of the knob (matches build_v17_portland_diverse_part2.py)
+ARMREST_WRIST: Vec3 = (-0.293, 0.802, -0.097)
+FIST: Vec3 = (0.044, -0.084, 0.0)                  # centre of the closed fist from the wrist, x toward the palm
+# Pelvis joint & right ankle joint (the left one is mirrored), matched to build_v17_portland_diverse_part2.py cushions/footplates.
+SEATS: Dict[str, Tuple[Vec3, Vec3]] = {
+    "wheelchair_push": ((0.0, 0.641, 0.020), (0.098, 0.2055, -0.275)),
+    "electric_chair_drive": ((0.0, 0.676, 0.040), (0.098, 0.2105, -0.305)),
+}
+
+
+def _clip_walk_stroller(u: float, g: _Gait, cyc: int, breath: float) -> _Pose:
+    P = g.pose(LOOP_START + u * cyc, breath, arms=())
+    P.root = (P.root[0], P.root[1], P.root[2] - 0.040)   # walks close up to the bar, which keeps the elbows soft
+    baby = _hold(u, 0.14, 0.52, 0.13)                 # a fond look under the canopy
+    side = _hold(u, 0.66, 0.90, 0.10)
+    P.look(-2.0 * baby + 9.0 * side + 1.0 * _drift(u, 16.0), -6.0 - 25.0 * baby + 3.0 * side + 0.7 * _drift(u, 17.0),
+           5.0 * baby)
+    # The bar hardly moves: paving joints come up through the frame as a couple of millimetres
+    buzz = 0.0016 * math.sin(TAU * 7.0 * u) + 0.0010 * math.sin(TAU * 11.0 * u + 0.9)
+    for s in (-1, 1):
+        q = _hand(s, (-s * 0.20, -0.16, -0.97), (-s * 0.10, -0.98, 0.16))
+        P.touch(s, (s * STROLLER_BAR[0], STROLLER_BAR[1] + buzz, STROLLER_BAR[2]), q, (0.016, -0.070, 0.0),
+                (s * 0.55, -1.0, 0.25))
+    return P
+
+
+def _cane_path(speed: float, period: float):
+    """(tilt of the cane in degrees, + = tip ahead of the hand; wrist height; wrist z) over one stride, C1 all round."""
+    stride, e = speed * period, 1e-4
+    hand_z = lambda p: -0.110 - 0.075 * math.cos(TAU * (p - 0.03))  # noqa: E731
+
+    def planted(p: float) -> Tuple[float, float]:
+        tip_z = -0.325 + p * stride                   # recedes at exactly the walking speed
+        tilt = math.asin(_clamp((hand_z(p) - tip_z) / CANE_REACH, -0.9, 0.9))
+        return math.degrees(tilt), CANE_REACH * math.cos(tilt)
+
+    a, b, a1, b1 = planted(CANE_STANCE), planted(0.0), planted(CANE_STANCE - e), planted(e)
+    mid = CANE_STANCE + 0.5 * (1.0 - CANE_STANCE)
+    tilt_sw = _clamped_spline([CANE_STANCE, mid, 1.0], [a[0], _lerp(a[0], b[0], 0.55), b[0]], (a[0] - a1[0]) / e, (b1[0] - b[0]) / e)
+    y_sw = _clamped_spline([CANE_STANCE, mid, 1.0], [a[1], max(a[1], b[1]) + 0.050, b[1]], (a[1] - a1[1]) / e, (b1[1] - b[1]) / e)
+
+    def at(p: float) -> Tuple[float, float, float]:
+        p %= 1.0
+        tilt, y = planted(p) if p <= CANE_STANCE else (tilt_sw(p), y_sw(p))
+        return tilt, y, hand_z(p)
+    return at
+
+
+def _clip_walk_elderly_cane(u: float, g: _Gait, cyc: int, breath: float) -> _Pose:
+    P = g.pose(LOOP_START + u * cyc, breath, arms=(-1,))
+    watch = _hold(u, 0.10, 0.40, 0.11)                # eyes on the pavement, then up & along the street
+    P.look(7.0 * _hold(u, 0.52, 0.84, 0.11) + 1.2 * _drift(u, 18.0), -7.0 - 9.0 * watch + 0.9 * _drift(u, 19.0), 1.0)
+    if not hasattr(g, "cane"):
+        g.cane = _cane_path(g.v, g.T)
+    P.set("Shoulder_R", 0.0, 1.5, -3.0)               # leaning on it a little
+    tilt, y, z = g.cane(LOOP_START + u * cyc)
+    r = math.radians(tilt)
+    # Fingers run down the shaft, palm toward the thigh
+    q = _hand(1, (0.0, -math.cos(r), -math.sin(r)), (-1.0, 0.0, 0.0))
+    P.reach(1, (CANE_X, y, z), q, (0.45, -0.25, 1.0))
+    return P
+
+
+def _sit(P: _Pose, clip: str, pelvis: Vec3, spine: Vec3, chest: Vec3, breath: float, knee_out: float, foot_pitch: float = 0.0) -> None:
+    """Seated on a chair that rolls: hips stay on the cushion, both soles on the footplates."""
+    at, ankle = SEATS[clip]
+    P.root = _sub(at, _REST["Pelvis"])
+    _torso(P, pelvis, spine, chest, breath)
+    for s in (-1, 1):
+        P.plant(s, (s * ankle[0], ankle[1], ankle[2]), 3.5, foot_pitch, knee_out=knee_out)
+
+
+def _push_stroke(period: float):
+    """Angle on the rim (deg), lift off it & outward swing (m) and effort over one stroke. While they touch, hand and rim turn together."""
+    rate = math.degrees(1.25 / CHAIR_WHEEL_R) * period                    # wheel degrees per stroke
+    span = (CHAIR_RELEASE - CHAIR_CATCH) / rate
+    back = _clamped_spline([span, span + 0.06, span + 0.48 * (1.0 - span) + 0.06, 0.90, 1.0],
+                           [CHAIR_RELEASE, CHAIR_RELEASE + 6.0, 12.0, CHAIR_CATCH - 7.0, CHAIR_CATCH], rate, rate)
+
+    def at(p: float) -> Tuple[float, float, float]:
+        p = (p - CHAIR_CONTACT_AT) % 1.0
+        if p <= span:
+            return CHAIR_CATCH + rate * p, 0.0, _smoother(p / span * 1.6)
+        t = (p - span) / (1.0 - span)
+        return back(p), math.sin(math.pi * t) ** 2, 1.0 - _smoother(t * 1.5)
+    return at
+
+
+def _clip_wheelchair_push(u: float, _g: Any, _c: int, breath: float) -> _Pose:
+    P = _Pose()
+    stroke = _push_stroke(2.80 / CHAIR_STROKES)
+    p = u * CHAIR_STROKES
+    w = TAU * (p - CHAIR_CONTACT_AT)
+    drive = 0.5 - 0.5 * math.cos(w + 0.60)            # trunk follows the arms: forward through the push, back in the recovery
+    _sit(P, "wheelchair_push", (6.5 - 2.0 * drive, 0.0, 0.0), (-7.0 - 4.0 * drive, 0.6 * _drift(u, 20.0), 0.0),
+         (-4.5 - 5.5 * drive, 0.8 * _drift(u, 21.0), 0.0), breath, 2.0)
+    _clavicles(P, breath, (0, 1.0 + 6.0 * drive, 1.0), (0, 1.0 + 6.0 * drive, 1.0))
+    P.look(8.0 * _hold(u, 0.12, 0.44, 0.12) - 7.0 * _hold(u, 0.58, 0.90, 0.12), -4.0 + 0.8 * _drift(u, 22.0))
+    ang, off, _effort = stroke(p)
+    a = math.radians(ang)
+    rad = CHAIR_RIM_R + 0.045 * off
+    for s in (-1, 1):
+        at = (s * (CHAIR_AXLE[0] + 0.030 * off), CHAIR_AXLE[1] + rad * math.cos(a), CHAIR_AXLE[2] - rad * math.sin(a))
+        # The fist closes round the tube and turns with it as far as the wrist allows
+        k = -0.30 * a
+        q = _hand(s, (0.0, -math.cos(k), -math.sin(k)), (-s, 0.0, 0.0))
+        P.touch(s, at, q, FIST, (s * 0.75, 0.0, 1.0))
+    return P
+
+
+def _clip_electric_chair_drive(u: float, _g: Any, _c: int, breath: float) -> _Pose:
+    P = _Pose()
+    gl, gr = _hold(u, 0.06, 0.42, 0.13), _hold(u, 0.52, 0.90, 0.13)
+    lean = _drift(u, 23.0)
+    _sit(P, "electric_chair_drive", (10.0, 0.0, 0.5 * lean), (-4.0, 1.5 * gl - 1.5 * gr, -0.4 * lean),
+         (-3.0, 2.5 * gl - 2.5 * gr, -0.3 * lean), breath, 3.0)
+    _clavicles(P, breath, (0, 1.0, 0.0), (0, 4.0, 0.5))
+    P.look(30.0 * gl - 27.0 * gr + 1.5 * _drift(u, 24.0), -4.0 + 2.0 * (gl + gr) + 0.8 * _drift(u, 25.0), 1.5 * gl - 1.5 * gr)
+    # Joystick: the knob sits in the fist, thumb on top, and gets small corrections from the wrist
+    sx, sz = _drift(2.0 * u, 26.0), _drift(2.0 * u, 27.0)
+    q = quat_mul(_hand(1, (0.0, 0.0, -1.0), (-1.0, 0.0, 0.0)), euler_deg_to_quat(1.5 * sz, 0.0, 2.5 * sx))
+    P.touch(1, (JOYSTICK[0] + 0.004 * sx, JOYSTICK[1], JOYSTICK[2] - 0.004 * sz), q, FIST, (0.50, -0.60, 1.0))
+    P.reach(-1, (ARMREST_WRIST[0], ARMREST_WRIST[1] + 0.001 * breath, ARMREST_WRIST[2]), _hand(-1, (0.0, 0.0, -1.0), (0.0, -1.0, 0.0)),
+            (-0.50, -0.60, 1.0))
+    return P
+
+
 # Contact spheres (bone, local centre, radius) fitted to v15_skeleton_citizen.glb, used to keep bodies on the ground
 BODY_SPHERES: List[Tuple[str, Vec3, float]] = [
     ("Pelvis", (-0.085, -0.030, 0.020), 0.100), ("Pelvis", (0.085, -0.030, 0.020), 0.100),
@@ -1319,6 +1500,8 @@ _CLIP_BUILDERS = {
     "walk_umbrella_rain": _clip_walk_umbrella_rain, "walk_brisk": _clip_walk_brisk,
     "idle_phone_check": _clip_idle_phone_check, "idle_smoke_cough": _clip_idle_smoke_cough,
     "injured_triage": _clip_injured_triage,
+    "walk_stroller": _clip_walk_stroller, "walk_elderly_cane": _clip_walk_elderly_cane,
+    "wheelchair_push": _clip_wheelchair_push, "electric_chair_drive": _clip_electric_chair_drive,
 }
 
 
@@ -1444,6 +1627,83 @@ def measure_loop(clip: Dict[str, Any]) -> Dict[str, float]:
     return {"max_step_deg": max_step, "wrap_step_deg": wrap_step, "wrap_c1_error_deg": wrap_err, "inner_c1_error_deg": inner_err}
 
 
+# Joint ranges in degrees for hinge-like channels, generous enough for cloth & style: nothing may fold the wrong way
+STRICT_CLIPS = ("walk_stroller", "walk_elderly_cane", "wheelchair_push", "electric_chair_drive")
+
+
+def check_joint_limits(clip: Dict[str, Any]) -> List[str]:
+    """Knees & elbows bend one way only, wrists, necks & spines stay within human range (looping clips)."""
+    bad: List[str] = []
+    for bone, qs in clip["bones"].items():
+        kind = bone.split("_")[0]
+        swing = [quat_from_identity_deg(tuple(q)) for q in qs]
+        rx = [quat_log_deg(tuple(q))[0] for q in qs]
+        if kind == "Shin" and (max(rx) > 1.0 or min(rx) < -150.0):
+            bad.append(f"{bone} bends {min(rx):.0f}..{max(rx):.0f} deg")
+        if kind == "Forearm":
+            # Elbow flexion alone: how far the forearm axis leaves the upper arm's
+            flex = [math.degrees(math.acos(_clamp(quat_rotate(tuple(q), (0.0, -1.0, 0.0))[1] * -1.0, -1.0, 1.0))) for q in qs]
+            ahead = [quat_rotate(tuple(q), (0.0, -1.0, 0.0))[2] for q in qs]
+            if max(flex) > 152.0 or max(ahead) > 0.02:
+                bad.append(f"{bone} bends to {max(flex):.0f} deg, {max(ahead):.2f} backward")
+        limit = {"Spine": 35.0, "Chest": 35.0, "Neck": 50.0, "Head": 60.0, "Hand": 88.0, "Foot": 62.0, "Shoulder": 30.0}.get(kind)
+        if limit is not None and max(swing) > limit:
+            bad.append(f"{bone} turned {max(swing):.0f} deg")
+    return bad
+
+
+def check_hardware(clip: Dict[str, Any]) -> Dict[str, float]:
+    """How well hands & feet stay on what they hold: everything in millimetres, measured on the baked keys by FK."""
+    name, n, out = clip["name"], clip["num_frames"], {}
+    frames = [_fk_positions(clip["root_pos"][i], {b: clip["bones"][b][i] for b in BONE_NAMES}) for i in range(n)]
+
+    def grip(i: int, side: int, local: Vec3) -> Vec3:
+        p, q = frames[i]["Hand" + _side_suffix(side)]
+        return _add(p, quat_rotate(q, (-side * local[0], local[1], local[2])))
+
+    def length(v: Vec3) -> float:
+        return math.sqrt(_dot(v, v))
+    if name == "walk_stroller":
+        out["hand_off_bar_mm"] = 1000.0 * max(length(_sub(grip(i, s, (0.016, -0.070, 0.0)), (s * STROLLER_BAR[0], STROLLER_BAR[1], STROLLER_BAR[2])))
+                                              for i in range(n) for s in (-1, 1))
+    elif name == "walk_elderly_cane":
+        tips = [_add(f["Hand_R"][0], quat_rotate(f["Hand_R"][1], (0.0, -CANE_REACH, 0.0))) for f in frames]
+        strides = next(s["strides"] for s in CLIP_SPECIFICATIONS if s["name"] == name)
+        step = clip["move_speed_mps"] / clip["fps"]
+        # Leaving & reaching the ground tangentially, the tip skims it for a frame or two outside the planted phase
+        down = [abs(t[1]) < 0.0006 and (LOOP_START + strides * i / float(n)) % 1.0 <= CANE_STANCE for i, t in enumerate(tips)]
+        out["cane_planted"] = sum(down) / float(n)
+        out["cane_slip_mm_per_frame"] = 1000.0 * max([math.hypot(tips[(i + 1) % n][0] - tips[i][0], tips[(i + 1) % n][2] - tips[i][2] - step)
+                                                      for i in range(n) if down[i] and down[(i + 1) % n]] or [99.0])
+        out["cane_below_ground_mm"] = 1000.0 * max(0.0, -min(t[1] for t in tips))
+        out["cane_clearance_mm"] = 1000.0 * max(t[1] for t in tips)
+    elif name in SEATS:
+        seat, ankle = SEATS[name]
+        out["hip_off_seat_mm"] = 1000.0 * max(length(_sub(f["Pelvis"][0], seat)) for f in frames)
+        out["foot_off_plate_mm"] = 1000.0 * max(length(_sub(f["Foot" + _side_suffix(s)][0], (s * ankle[0], ankle[1], ankle[2])))
+                                                for f in frames for s in (-1, 1))
+    if name == "wheelchair_push":
+        stroke = _push_stroke(clip["duration_s"] / CHAIR_STROKES)
+        err, touching = 0.0, 0
+        for i in range(n):
+            ang, off, _e = stroke(i / float(n) * CHAIR_STROKES)
+            if off > 0.0:
+                continue
+            touching += 1
+            a = math.radians(ang)
+            for s in (-1, 1):
+                rim = (s * CHAIR_AXLE[0], CHAIR_AXLE[1] + CHAIR_RIM_R * math.cos(a), CHAIR_AXLE[2] - CHAIR_RIM_R * math.sin(a))
+                err = max(err, length(_sub(grip(i, s, FIST), rim)))
+        out["hand_off_rim_mm"], out["rim_contact"] = 1000.0 * err, touching / float(n)
+    elif name == "electric_chair_drive":
+        out["hand_off_joystick_mm"] = 1000.0 * max(length(_sub(grip(i, 1, FIST), JOYSTICK)) for i in range(n))
+    return out
+
+
+HARDWARE_LIMITS = {"hand_off_bar_mm": 4.0, "cane_slip_mm_per_frame": 0.5, "cane_below_ground_mm": 1.0, "hip_off_seat_mm": 1.0,
+                   "foot_off_plate_mm": 2.0, "hand_off_rim_mm": 3.0, "hand_off_joystick_mm": 9.0}
+
+
 def validate_library(payload: Dict[str, Any]) -> List[str]:
     """Contract checks for living_npcs.gd / build_v15_skeleton_npcs.py. Returns a list of problems (empty = pass)."""
     bad: List[str] = []
@@ -1469,6 +1729,14 @@ def validate_library(payload: Dict[str, Any]) -> List[str]:
             bad.append(f"{name}: {m['max_step_deg']:.1f} deg frame step")
         if c["loop"] and m["wrap_c1_error_deg"] > max(0.25, 1.05 * m["inner_c1_error_deg"]):
             bad.append(f"{name}: loop seam kink {m['wrap_c1_error_deg']:.3f} deg")
+        if c["loop"]:
+            bad += [f"{name}: {b}" for b in check_joint_limits(c)]
+        if name in STRICT_CLIPS:
+            if m["max_step_deg"] >= 10.0 or m["wrap_c1_error_deg"] >= 0.5:
+                bad.append(f"{name}: step {m['max_step_deg']:.1f} deg, seam {m['wrap_c1_error_deg']:.2f} deg")
+            bad += [f"{name}: {k} = {v:.2f}" for k, v in check_hardware(c).items() if v > HARDWARE_LIMITS.get(k, math.inf)]
+            if name == "walk_elderly_cane" and check_hardware(c)["cane_planted"] < CANE_STANCE - 0.02:
+                bad.append(f"{name}: the arm does not reach, the cane hovers")
         if c["loop"] and c["move_speed_mps"] > 0.0:
             slip, deep, contact = measure_foot_slip(c)
             want = min(1.0, 2.0 * GAITS[name]["stance"] if "stance" in GAITS[name] else 1.0) if name in GAITS else 0.0
@@ -1482,7 +1750,7 @@ def validate_library(payload: Dict[str, Any]) -> List[str]:
 
 
 def bake_biomech_library(out_path: Path, fps: int = FPS) -> Dict[str, Any]:
-    """Bake all 18 Portland citizen Skeleton3D clips, validate them, then write the JSON library."""
+    """Bake all 22 Portland citizen Skeleton3D clips, validate them, then write the JSON library."""
     t0 = time.time()
     clips_out: Dict[str, Any] = {}
 
@@ -1524,6 +1792,8 @@ def bake_biomech_library(out_path: Path, fps: int = FPS) -> Dict[str, Any]:
             clip["stats"]["strides_per_loop"] = int(spec["strides"])
             clip["stats"]["stride_length_m"] = round(gait.stride, 3)
             clip["stats"]["foot_slip_mm_per_frame"] = round(measure_foot_slip(clip)[0], 3)
+        if name in STRICT_CLIPS:
+            clip["stats"].update({k: round(v, 3) for k, v in check_hardware(clip).items()})
         clips_out[name] = clip
 
     payload = {
@@ -1962,8 +2232,8 @@ def main() -> None:
     )
     ap.add_argument("--probe", action="store_true", help="Read-only readiness probe of M1 Ultra Mac Studio")
     ap.add_argument("--json", action="store_true", help="Output --probe result as JSON")
-    ap.add_argument("--bake-biomech-library", action="store_true", help="Bake all 18 biomechanical 60 FPS clips immediately")
-    ap.add_argument("--generate-clips", action="store_true", help="Generate all 18 clips (HY-Motion 1.0 on M1 Ultra if ready, else biomech baker)")
+    ap.add_argument("--bake-biomech-library", action="store_true", help="Bake all 22 biomechanical 60 FPS clips immediately")
+    ap.add_argument("--generate-clips", action="store_true", help="Generate all 22 clips (HY-Motion 1.0 on M1 Ultra if ready, else biomech baker)")
     ap.add_argument("--run-hymotion", action="store_true", help="Prefer HY-Motion 1.0 inference on M1 Ultra")
     ap.add_argument("--strict-hymotion", action="store_true", help="Fail instead of falling back if HY-Motion weights/GPU unavailable")
     ap.add_argument("--model-id", default="tencent/HY-Motion-1.0-Lite", help="HY-Motion HF repo id")
@@ -1972,8 +2242,7 @@ def main() -> None:
     args = ap.parse_args()
 
     if not (args.probe or args.bake_biomech_library or args.generate_clips or args.run_hymotion):
-        ap.print_help()
-        return
+        args.bake_biomech_library = True              # a bare run rebuilds the library locally
 
     out_path = Path(args.out)
     if args.probe:

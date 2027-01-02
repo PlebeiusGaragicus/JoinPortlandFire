@@ -163,7 +163,7 @@ func _ready() -> void:
 	var _has_v16_shots := false
 	for _a in _all_args:
 		var _as := String(_a)
-		if _as.begins_with("--v16-shots=") or _as == "--v17-stair-audit" or _as.begins_with("--v17-reel="):
+		if _as.begins_with("--v16-shots=") or _as in ["--v17-stair-audit", "--v17-human-qa", "--v17-capture-reels"] or _as.begins_with("--v17-reel="):
 			_has_v16_shots = true
 			break
 	if "--v16-p0" in _all_args or "--v16-p1" in _all_args or "--v16-p2" in _all_args or "--v16-p3" in _all_args or "--v16-p4" in _all_args or _has_v16_shots:
@@ -294,6 +294,14 @@ func _ready() -> void:
 	rig_compartments = Engine9Compartments.new()
 	add_child(rig_compartments)
 	rig_compartments.setup(engine9, audio_mgr)
+
+	# 10B4A. V17 Authentic PF&R Engine 9 (Unit A171) Real Equipment, 4 Rear Hose Beds, Officer Booster Reel,
+	# Articulated Right-Side Hydraulic Drop-Down Ladder Rack (24'/14'/Pike Poles/NY Hook) & Seasonal Holiday Wreath!
+	var e9_real_eq := Engine9RealEquipment.new()
+	e9_real_eq.name = "Engine9RealEquipment"
+	add_child(e9_real_eq)
+	e9_real_eq.setup(engine9, engine9.visual_pivot)
+	set_meta("e9_real_equipment", e9_real_eq)
 
 	# 10B4B. V11-B2 Simple Authentic Engine 9 Interactive Exterior Pump Panel (2 Intakes, 4 Discharges, 0-250 PSI!)
 	pump_panel = preload("res://scripts/pump_panel_controller.gd").new()
@@ -1198,9 +1206,9 @@ func _stream_outer_districts() -> void:
 
 func _mount_city_facades() -> void:
 	if ResourceLoader.exists(FACADES_GLB):
-		_load_glb_clean(FACADES_GLB, world_root, 1200.0, 1, false)
+		_load_glb_clean(FACADES_GLB, world_root, 460.0, 1, false)
 	else:
-		_load_glb_clean("res://assets_v4/ai_hero_facades_v9.glb", world_root, 900.0, 1, false)
+		_load_glb_clean("res://assets_v4/ai_hero_facades_v9.glb", world_root, 460.0, 1, false)
 	if not OS.has_feature("web") and facade_parallax == null:
 		facade_parallax = preload("res://scripts/facade_parallax_enhancer.gd").new()
 		add_child(facade_parallax)
@@ -1290,6 +1298,59 @@ func _collect_named_nodes(node: Node) -> void:
 		_collect_named_nodes(c)
 
 
+var _world_shadow_casters: Array = []   # [{gi: GeometryInstance3D, center: Vector3, r: float, on: bool}]
+var _world_shadow_accum: float = 0.0
+var _st9_back_occluder: OccluderInstance3D = null
+
+
+func _register_world_shadow_lod(root: Node) -> void:
+	if root == null:
+		return
+	var stack: Array[Node] = [root]
+	while not stack.is_empty():
+		var n: Node = stack.pop_back()
+		if n is GeometryInstance3D:
+			var gi := n as GeometryInstance3D
+			if gi.cast_shadow != GeometryInstance3D.SHADOW_CASTING_SETTING_OFF:
+				var ab := gi.global_transform * gi.get_aabb()
+				_world_shadow_casters.append({
+					"gi": gi,
+					"center": ab.get_center(),
+					"r": ab.size.length() * 0.5,
+					"on": true,
+				})
+		for c in n.get_children():
+			stack.append(c)
+
+
+func _update_world_shadow_lod(delta: float) -> void:
+	if _world_shadow_casters.is_empty():
+		return
+	_world_shadow_accum += delta
+	if _world_shadow_accum < 0.25:
+		return
+	_world_shadow_accum = 0.0
+	var cam := get_viewport().get_camera_3d()
+	if cam == null:
+		return
+	var cpos := cam.global_position
+	if is_instance_valid(_st9_back_occluder):
+		_st9_back_occluder.visible = cpos.x < -25.8
+	for rec: Dictionary in _world_shadow_casters:
+		var raw_gi: Variant = rec["gi"]
+		if not is_instance_valid(raw_gi):
+			continue
+		var gi := raw_gi as GeometryInstance3D
+		if gi == null:
+			continue
+		var d: float = (rec["center"] as Vector3).distance_to(cpos) - float(rec["r"])
+		var was_on: bool = bool(rec["on"])
+		var want_on := d <= (125.0 if was_on else 112.0)
+		if want_on != was_on:
+			rec["on"] = want_on
+			gi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON if want_on else GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+
+
 func _load_v5_pbr_world() -> void:
 	# 1. Poly Haven PBR-Textured Station 9 & Immediate Neighbors (+ non-repeating asphalt shader on hero Chavez apron!)
 	var hero := _load_glb_clean("res://assets_v4/station9_v4_pbr.glb", world_root, 0.0, 1)
@@ -1297,6 +1358,17 @@ func _load_v5_pbr_world() -> void:
 		_collect_named_nodes(hero)
 		_strip_legacy_red_flagpole(hero)
 		_upgrade_road_asphalt_shader(hero)
+		_register_world_shadow_lod(hero)
+		if not OS.has_feature("web"):
+			var occ := OccluderInstance3D.new()
+			occ.name = "Station9_RearWallOccluder"
+			var box := BoxOccluder3D.new()
+			box.size = Vector3(0.6, 7.2, 18.0)
+			occ.occluder = box
+			var z0 := world_data.st9_z0 if world_data else 48.60
+			occ.position = Vector3(-1.5, z0 + 3.8, -3.5)
+			world_root.add_child(occ)
+			_st9_back_occluder = occ
 
 	# 2. 4km x 4km Zero-Overlap Clean Terrain (NO Laurelhurst Parks polygon clipping!) + PBR Grass/Dirt/Driveway Detail Shader
 	var terr_inst := _load_glb_clean("res://assets_v4/terrain_roads_v4.glb", world_root, 0.0, 1, false)
@@ -1304,27 +1376,31 @@ func _load_v5_pbr_world() -> void:
 		_upgrade_terrain_pbr_detail_shader(terr_inst)
 
 	# 2A. V7 Full-Width Crowned Terrain-Matched Portland Streets + Zero-Repetition Weathered Asphalt Shader!
-	var roads_v7 := _load_glb_clean("res://assets_v4/roads_v7_seamless.glb", world_root, 2600.0, 1, false)
+	var roads_v7 := _load_glb_clean("res://assets_v4/roads_v7_seamless.glb", world_root, 2000.0, 1, false)
 	if roads_v7:
 		_upgrade_road_asphalt_shader(roads_v7)
 
 	# 2B. Surface-Locked 1:1 Official PortlandMaps PBOT Road Markings (Double Yellows, Dashed Whites, Green Bike Lanes, Red Bus Lanes, Zebra Crosswalks & Arrows!)
-	var road_m := _load_glb_clean("res://assets_v4/pbot_road_markings_v6.glb", world_root, 1200.0, 1, false)
+	var road_m := _load_glb_clean("res://assets_v4/pbot_road_markings_v6.glb", world_root, 380.0, 1, false)
 	if road_m:
 		_polish_road_stencil_materials(road_m)
 
 	# 3. Seamless 16-Chunk Integrated Concrete Curbs, Gutters, Grass Planting Strips & Continuous Sidewalks across 1.92km!
-	_load_glb_clean("res://assets_v4/pbot_sidewalks_v4.glb", world_root, 1850.0, 1, false)
+	_load_glb_clean("res://assets_v4/pbot_sidewalks_v4.glb", world_root, 750.0, 1, false)
 
 	# 3B. V9 16-Chunk PGE Overhead Sagging Catenary Power & Telecom Lines (skipped on WebGL2 to stay under 100 MB Pages limit)
 	if not OS.has_feature("web"):
-		_load_glb_clean("res://assets_v4/powerlines_fma9_v8.glb", world_root, 1200.0, 1, false)
+		_load_glb_clean("res://assets_v4/powerlines_fma9_v8.glb", world_root, 260.0, 1, false)
 
-	# 4. 936 SOLID-WALL 4x4 Chunked Walk-In Core Buildings + REALISTIC Shingled/Parapet Roofs (WITH SHADOWS!)
-	var b_in := _load_glb_clean("res://assets_v4/buildings_inner_v4.glb", world_root, 900.0, 1, true)
-	if b_in: _collect_named_nodes(b_in)
-	var b_in_r := _load_glb_clean("res://assets_v4/buildings_inner_roofs_v4.glb", world_root, 1200.0, 1, true)
-	if b_in_r: nodes_bldg_roofs.append(b_in_r)
+	# 4. 936 SOLID-WALL 4x4 Chunked Walk-In Core Buildings + REALISTIC Shingled/Parapet Roofs (distance shadow LOD!)
+	var b_in := _load_glb_clean("res://assets_v4/buildings_inner_v4.glb", world_root, 760.0, 1, true)
+	if b_in:
+		_collect_named_nodes(b_in)
+		_register_world_shadow_lod(b_in)
+	var b_in_r := _load_glb_clean("res://assets_v4/buildings_inner_roofs_v4.glb", world_root, 900.0, 1, true)
+	if b_in_r:
+		nodes_bldg_roofs.append(b_in_r)
+		_register_world_shadow_lod(b_in_r)
 
 	# 4B. V10 AI photographic city facades. Nothing else is cut from or placed against them, so they may arrive late.
 	# The outer buildings below may not: BelmontDivisionInteriors.open_shells() cuts its storefronts out of them.
@@ -1332,13 +1408,15 @@ func _load_v5_pbr_world() -> void:
 		_mount_city_facades()
 
 	# 5. 16 Spatially Chunked Outer FMA 09 Buildings + Realistic Roofs (Layer 8 = excluded from mirrors + NO shadows -> 60 FPS!)
-	_load_glb_clean("res://assets_v4/buildings_outer_chunks_v4.glb", world_root, 2400.0, 8, false)
-	var b_out_r := _load_glb_clean("res://assets_v4/buildings_outer_roofs_v4.glb", world_root, 2400.0, 8, false)
+	_load_glb_clean("res://assets_v4/buildings_outer_chunks_v4.glb", world_root, 1800.0, 8, false)
+	var b_out_r := _load_glb_clean("res://assets_v4/buildings_outer_roofs_v4.glb", world_root, 1800.0, 8, false)
 	if b_out_r: nodes_bldg_roofs.append(b_out_r)
 
 	# 6. PBR Landmarks (1912 Belmont Firehouse, Mt. Tabor Gatehouses, Coe Circle)
-	var land := _load_glb_clean("res://assets_v4/landmarks_v4.glb", world_root, 0.0, 1, true)
-	if land: _collect_named_nodes(land)
+	var land := _load_glb_clean("res://assets_v4/landmarks_v4.glb", world_root, 900.0, 1, true)
+	if land:
+		_collect_named_nodes(land)
+		_register_world_shadow_lod(land)
 
 	# 7. Tactical Overlays (Layer 8 = excluded from mirrors + NO shadows; skipped on WebGL2)
 	if not OS.has_feature("web"):
@@ -2695,7 +2773,16 @@ func _input(event: InputEvent) -> void:
 					_on_mode_action("perspective")
 			KEY_TAB: _on_mode_action("god_mode")
 			KEY_G: _on_mode_action("bay_door")
-			KEY_L: _on_mode_action("strobes")
+			KEY_L:
+				if event.shift_pressed and has_meta("e9_real_equipment"):
+					var eq := get_meta("e9_real_equipment") as Node
+					if eq and eq.has_method("toggle_ladder_rack"):
+						var lowering := bool(eq.call("toggle_ladder_rack"))
+						if audio_mgr and audio_mgr.has_method("play_hydraulic_rack_whine"):
+							audio_mgr.call("play_hydraulic_rack_whine", true)
+						_show_toast("Engine 9 Hydraulic Ladder Rack: %s (24' Ext, 14' Roof, Pike Poles & NY Hook)" % ("LOWERING" if lowering else "RAISING"), 2.6)
+				else:
+					_on_mode_action("strobes")
 			KEY_H:
 				if event.shift_pressed and player.is_active and not engine9.is_driven:
 					if player.equipped_tool_id == "holmatro" or _near_holmatro_source(): _on_mode_action("holmatro")
@@ -3069,6 +3156,7 @@ func _process(delta: float) -> void:
 		return
 	if not _boot_done:
 		return
+	_update_world_shadow_lod(delta)
 	if bay1_door_body:
 		var target_y := bay1_base_y + (4.05 if bay1_open else 0.0)
 		bay1_door_body.position.y = move_toward(bay1_door_body.position.y, target_y, 2.8 * delta)
@@ -3136,12 +3224,12 @@ func _process(delta: float) -> void:
 				stress_now)
 		if scba_mask_overlay and scba_mask_overlay.has_method("update_mask_state") and on_air_now:
 			var scba_tel: Dictionary = turnout_ctrl.call("get_scba_pass_telemetry") if turnout_ctrl.has_method("get_scba_pass_telemetry") else {}
-			var smk_dens := maxf(obscure, clampf(float(vvdc_live.get("density_sigma", 0.0)) / 4.2, 0.0, 1.0) if _last_in_smoke else 0.0)
+			var smk_dens := maxf(obscure, clampf(float(vvdc_live.get("smoke_optical_density", vvdc_live.get("density", 0.0))) / 3.8, 0.0, 1.0) if _last_in_smoke else 0.0)
 			var smk_col := Color(0.10, 0.09, 0.09)
 			if vvdc_live.has("color_rgb") and vvdc_live["color_rgb"] is Color:
 				smk_col = vvdc_live["color_rgb"]
 			var stm_frac := float(vvdc_live.get("steam_fraction", 0.0)) if _last_in_smoke else 0.0
-			var fire_gl := clampf(float(vvdc_live.get("flame_intensity", 0.0)), 0.0, 1.0) if _last_in_smoke else 0.0
+			var fire_gl := clampf(maxf(float(vvdc_live.get("rollover_intensity", 0.0)), float(vvdc_live.get("hrr_kw", 0.0)) / 3800.0), 0.0, 1.0) if _last_in_smoke else 0.0
 			var tic_fs: bool = tactical_tools != null and tactical_tools.has_method("is_tic_fullscreen") and bool(tactical_tools.call("is_tic_fullscreen"))
 			scba_mask_overlay.call("update_mask_state", {
 				"air_frac": float(scba_tel.get("air_frac", 1.0)),
@@ -3833,6 +3921,12 @@ func _run_v5_visual_and_collision_verification() -> void:
 		var _s := String(_arg)
 		if _s == "--v17-stair-audit":
 			await _run_v17_stair_and_human_audit()
+			return
+		if _s == "--v17-human-qa":
+			await _run_v17_human_and_perf_qa()
+			return
+		if _s == "--v17-capture-reels":
+			await _run_v17_gameplay_reels()
 			return
 		if _s.begins_with("--v16-shots="):
 			await _run_v16_json_shots(_s.substr(12))
@@ -4775,15 +4869,15 @@ func _run_v15s_visual_verification() -> void:
 				var door_id: String = fire_engine.zone_dynamics._first_vent("door")
 				if door_id != "":
 					fire_engine.zone_dynamics.open_vent(door_id)
-				# Step right to exact peak backdraft detonation fireball (stage 2)!
+				# Step right to exact peak backdraft detonation fireball!
 				for _bd in range(40):
-					fire_engine._step_fire(0.10)
-					if int(fire_engine.zone_dynamics.get_vvdc_state().get("backdraft_stage", 0)) == 2:
+					fire_engine.step_simulation(0.10)
+					if str(fire_engine.zone_dynamics.get_vvdc_state().get("backdraft_stage", "")) == "DEFLAGRATION":
 						break
 			elif sc_name == "water_steam_shift" and fire_engine.zone_dynamics != null:
 				fire_engine.zone_dynamics.apply_water(180.0, 125.0, 2.2)
 				for _ws in range(12):
-					fire_engine._step_fire(0.12)
+					fire_engine.step_simulation(0.12)
 				fire_engine.apply_water_stream(Vector3(-47.5, house_pos.y + 1.35, 45.8), (house_pos + Vector3(2.2, 1.5, 0.0) - Vector3(-47.5, house_pos.y + 1.35, 45.8)).normalized(), 0.25, 125.0)
 			var vv_now: Dictionary = fire_engine.get_vvdc_state() if fire_engine.has_method("get_vvdc_state") else res
 			print("  [V15S Scenario %s] regime=%s T=%.0fC O2=%.1f%% HRR=%.0fkW" % [
@@ -5052,12 +5146,12 @@ func _run_v15d_showcase_capture() -> void:
 				var did: String = fire_engine.zone_dynamics._first_vent("door")
 				if did != "": fire_engine.zone_dynamics.open_vent(did)
 				for _a2 in range(40):
-					fire_engine._step_fire(0.10)
-					if int(fire_engine.zone_dynamics.get_vvdc_state().get("backdraft_stage", 0)) == 2: break
+					fire_engine.step_simulation(0.10)
+					if str(fire_engine.zone_dynamics.get_vvdc_state().get("backdraft_stage", "")) == "DEFLAGRATION": break
 			elif sn == "water_steam_shift" and fire_engine.zone_dynamics:
 				fire_engine.zone_dynamics.apply_water(180.0, 125.0, 2.2)
-				for _a3 in range(12): fire_engine._step_fire(0.12)
-		if fire_engine: fire_engine._step_fire(0.10)
+				for _a3 in range(12): fire_engine.step_simulation(0.12)
+		if fire_engine: fire_engine.step_simulation(0.10)
 		if reading_smoke_hud: reading_smoke_hud.call("update_from_fire_source", fire_engine, 24.0)
 		var arc_z := lerpf(32.5, 48.0, t)
 		_hero_view(Vector3(-36.5, house_pos.y + 3.0, arc_z), s_cam_look, 52.0)
@@ -6750,6 +6844,1089 @@ func _run_v17_stair_and_human_audit() -> void:
 		OS.remove_logger(_error_tally)
 		_error_tally = null
 	await _clean_quit(0)
+
+
+# =====================================================================================================================
+# V17 WAVE P4-REEL: HUMAN QA STILLS (--v17-human-qa) AND GAMEPLAY FOOTAGE (--v17-capture-reels)
+# =====================================================================================================================
+
+const V17_REEL_ROOT := "/tmp/v17_reels"
+const V17_REEL_SIZE := Vector2i(1280, 720)
+const V17_REEL_FPS := 24.0
+const V17_HOUSE := Vector3(-58.0, 0.0, 45.3)              # 1737 SE 39th Ave: real front door on the open north yard
+const V17_HOUSE_LABEL := "1737 SE 39th Ave"
+const V17_E9_CURB := Vector3(-40.4, 0.0, 40.0)            # southbound curb in front of it, nose to the south
+
+var _cap_layers: Array[Array] = []                        # [CanvasLayer, was visible]: overlays kept off the picture
+var _cap_crew_homes: Dictionary = {}                      # role -> [home_pos, home_yaw] before the first staging
+var _reel_dir: String = ""
+var _reel_n: int = 0
+var _reel_acc: float = 0.0
+var _reel_failed: int = 0
+var _reel_img: Image = null                               # the frame saved last
+var _reel_path: String = ""
+var _reel_seen: Dictionary = {}                           # what the fire engine's own signals reported
+
+
+func _v17_dem(x: float, z: float, up: float = 0.0) -> Vector3:
+	return Vector3(x, world_data.sample_height(x, z) + up, z)
+
+
+func _v17_walk_y(x: float, z: float) -> float:
+	var gy := world_data.sample_height(x, z)
+	if collision_streamer:
+		gy = float(collision_streamer.sample_walkable_surface(x, z, gy))
+	return gy
+
+
+## Yaw that turns a body's -Z towards `d`.
+func _v17_yaw(d: Vector3) -> float:
+	return atan2(-d.x, -d.z)
+
+
+## Takes every HUD layer off the picture and keeps the lens droplets and the SCBA visor, which belong to the scene.
+func _v17_hide_overlays() -> void:
+	if _cap_layers.is_empty():
+		for c in find_children("*", "CanvasLayer", true, false):
+			var cl := c as CanvasLayer
+			if cl == scba_mask_overlay or (post_fx and post_fx.is_ancestor_of(cl)):
+				continue
+			_cap_layers.append([cl, cl.visible])
+		if highlighter:
+			highlighter.visible = false
+	_v17_keep_clean()
+
+
+## Some overlays switch themselves back on, and people keep talking, so this runs again for every frame.
+func _v17_keep_clean() -> void:
+	for e in _cap_layers:
+		if is_instance_valid(e[0]):
+			(e[0] as CanvasLayer).visible = false
+	if pfr_crewmates:
+		for m in pfr_crewmates.members:
+			if is_instance_valid(m.bubble_label):
+				m.bubble_label.visible = false
+	if living_npcs:
+		for n in living_npcs.npcs:
+			if is_instance_valid(n.bubble_label):
+				n.bubble_label.visible = false
+
+
+func _v17_show_overlays() -> void:
+	for e in _cap_layers:
+		if is_instance_valid(e[0]):
+			(e[0] as CanvasLayer).visible = bool(e[1])
+	_cap_layers.clear()
+	if highlighter:
+		highlighter.visible = true
+
+
+## All four of Engine 9 and the chief, including the twin that is normally hidden because the player is that person.
+func _v17_show_full_crew() -> void:
+	if pfr_crewmates == null:
+		return
+	pfr_crewmates.set_player_role("hydrant")
+	var twin = pfr_crewmates.get_member("hydrant")
+	if twin != null:
+		twin.is_player_role = false
+		twin.body.visible = true
+
+
+## Gives a crewmate a new idle spot and puts them on it. They stay alive there: breathing, glancing, shifting weight.
+func _v17_stage_crew(role: String, x: float, z: float, face: Vector3) -> Vector3:
+	var at := _v17_dem(x, z)
+	var m = pfr_crewmates.get_member(role) if pfr_crewmates else null
+	if m == null:
+		return at
+	if not _cap_crew_homes.has(role):
+		_cap_crew_homes[role] = [m.home_pos, m.home_yaw]
+	var yaw := _v17_yaw(face - at)
+	m.home_pos = at
+	m.home_yaw = yaw
+	m.target_pos = at
+	m.work_yaw = yaw
+	m.cur_yaw = yaw
+	m.cur_speed = 0.0
+	m.route.clear()
+	pfr_crewmates._set_member_pose_transform(m, at, yaw)
+	return at
+
+
+func _v17_restore_crew() -> void:
+	for role: String in _cap_crew_homes:
+		var m = pfr_crewmates.get_member(role)
+		if m != null:
+			m.home_pos = _cap_crew_homes[role][0]
+			m.home_yaw = _cap_crew_homes[role][1]
+			pfr_crewmates._set_member_pose_transform(m, m.home_pos, m.home_yaw)
+	_cap_crew_homes.clear()
+
+
+## Engine 9, C4 and the whole crew on Station 9's apron, facing `eye`. The gap in the line leaves the grille in view.
+func _v17_stage_apron(eye: Vector3) -> void:
+	engine9.position = Vector3(-26.2, world_data.st9_z0 + 0.08, -4.55)
+	engine9.rotation.y = PI * 0.5
+	engine9.speed_mps = 0.0
+	engine9.strobes_on = true
+	for spot: Array in [["chief_c4", -9.3], ["officer", -7.9], ["driver", -3.4], ["nozzle", -2.1], ["hydrant", -0.8]]:
+		_v17_stage_crew(str(spot[0]), -33.0, float(spot[1]), eye)
+	_push_traffic(Vector3(-34.0, world_data.st9_z0, -6.0), 90.0)
+	_clear_npcs_near(Vector3(-34.0, world_data.st9_z0, -6.0), 34.0)
+
+
+## Spawns one citizen per spec {model, role, x, z, yaw}. `model` is part of the archetype's file name.
+func _v17_spawn_citizens(specs: Array, umbrellas: bool) -> Array:
+	var out: Array = []
+	if living_npcs == null:
+		return out
+	var all_models: Array[String] = living_npcs._citizen_models.duplicate()
+	for s: Dictionary in specs:
+		var one: Array[String] = []
+		for path in all_models:
+			if path.contains(str(s["model"])):
+				one.append(path)
+		if one.is_empty():
+			push_warning("V17 capture: citizen archetype '%s' is not loaded" % str(s["model"]))
+		else:
+			living_npcs._citizen_models = one          # _make_npc() draws from this list
+		var x := float(s["x"])
+		var z := float(s["z"])
+		var n := living_npcs.spawn_skeleton_citizen_at(Vector3(x, _v17_walk_y(x, z), z), float(s["yaw"]), str(s["role"]))
+		living_npcs._citizen_models = all_models
+		if n == null:
+			continue
+		n.has_umbrella = umbrellas
+		out.append(n)
+	return out
+
+
+## Six people in two loose files around (x, z), walking along `yaw`. All five archetypes are among them.
+func _v17_crowd(x: float, z: float, yaw: float, umbrellas: bool) -> Array:
+	var fwd := Vector3(-sin(yaw), 0.0, -cos(yaw))
+	var side := Vector3(-fwd.z, 0.0, fwd.x)
+	var specs: Array = []
+	for r: Array in [
+		["v17_citizen_female_coat", "walk_coffee", 2.9, -0.95],
+		["v17_citizen_puffer_casual", "walk_groceries", 2.5, 0.95],
+		["v17_citizen_pnw_hiker", "walk_casual", 0.9, 0.05],
+		["v17_citizen_runner_senior", "walk_brisk" if umbrellas else "jogger", -0.6, -1.05],
+		["v15_skeleton_citizen", "walk_casual", -0.9, 1.10],
+		["v17_citizen_female_coat", "walk_brisk", -2.4, 0.10],
+	]:
+		var p := Vector3(x, 0.0, z) + fwd * float(r[2]) + side * float(r[3])
+		specs.append({"model": r[0], "role": "walk_umbrella_rain" if umbrellas else r[1], "x": p.x, "z": p.z, "yaw": yaw})
+	return _v17_spawn_citizens(specs, umbrellas)
+
+
+## Spawned citizens have no route, so their legs walk on the spot. This carries them along at the speed of their gait.
+func _v17_walk_citizens(list: Array, dt: float) -> void:
+	for n in list:
+		if not is_instance_valid(n.body):
+			continue
+		var p: Vector3 = n.body.global_position + Vector3(-sin(n.yaw), 0.0, -cos(n.yaw)) * float(n.cur_speed) * dt
+		p.y = _v17_walk_y(p.x, p.z)
+		n.body.global_position = p
+
+
+func _v17_free_citizens(list: Array) -> void:
+	for n in list:
+		living_npcs.npcs.erase(n)
+		if is_instance_valid(n.body):
+			n.body.queue_free()
+	list.clear()
+
+
+func _v17_archetype_names(list: Array) -> String:
+	var names: Array[String] = []
+	for n in list:
+		var a := str(n.archetype).get_file().get_basename()
+		if not a in names:
+			names.append(a)
+	return ", ".join(names)
+
+
+## Stands the firefighter on a real tread. `at` is where the tread should be. The ray starts only 1.2 m above it, so that
+## it does not land on a canopy. Returns where the player came to rest.
+func _v17_stand_on_step(label: String, at: Vector3, face: Vector3) -> Vector3:
+	if collision_streamer:
+		collision_streamer.update_around_immediate(at)
+	_push_traffic(at, 48.0)
+	_clear_npcs_near(at, 26.0)
+	player.set_god_mode(false)
+	player.is_first_person = false
+	player.set_crouch(false)
+	for _i in range(2):
+		await get_tree().physics_frame
+	var q := PhysicsRayQueryParameters3D.create(at + Vector3.UP * 1.2, at + Vector3.DOWN * 2.5, 1, [player.get_rid()])
+	var hit := get_world_3d().direct_space_state.intersect_ray(q)
+	var foot: Vector3 = hit.get("position", at)
+	player.global_position = foot + Vector3.UP * 0.05
+	player.velocity = Vector3.ZERO
+	var yaw := _v17_yaw(face - foot)
+	player.look_yaw = yaw
+	player._body_yaw = yaw
+	player.look_pitch = 0.0
+	player.update_camera_and_mesh()
+	for _i in range(24):
+		await get_tree().physics_frame
+	var rest := player.global_position
+	var ok := not hit.is_empty() and player.is_on_floor() and absf(rest.y - foot.y) < 0.25
+	print("  [%s] STEP %-26s expected y=%.2f tread y=%.2f player y=%.2f on_floor=%s at (%.2f, %.2f)" % [
+		"PASS" if ok else "FAIL", label, at.y, foot.y, rest.y, str(player.is_on_floor()), rest.x, rest.z])
+	return rest
+
+
+## Frame time over 120 frames without the VSync limit. The HUD stays on, as in play.
+func _v17_measure(label: String) -> void:
+	var vsync := DisplayServer.window_get_vsync_mode()
+	var cap := Engine.max_fps
+	DisplayServer.window_set_vsync_mode(DisplayServer.VSYNC_DISABLED)
+	Engine.max_fps = 0
+	for _i in range(45):
+		await get_tree().process_frame
+	var ms: Array[float] = []
+	var last := Time.get_ticks_usec()
+	for _i in range(120):
+		await get_tree().process_frame
+		var now := Time.get_ticks_usec()
+		ms.append(float(now - last) / 1000.0)
+		last = now
+	DisplayServer.window_set_vsync_mode(vsync)
+	Engine.max_fps = cap
+	var sum := 0.0
+	for v in ms:
+		sum += v
+	ms.sort()
+	print("  PERF %s: %.1f FPS avg | %.2f ms avg | %.2f ms p95 | %d draws | %d tris | %.0f MB VRAM (VSync off, HUD on)" % [
+		label, 1000.0 * ms.size() / maxf(sum, 0.001), sum / ms.size(), ms[int(ms.size() * 0.95)],
+		RenderingServer.get_rendering_info(RenderingServer.RENDERING_INFO_TOTAL_DRAW_CALLS_IN_FRAME),
+		RenderingServer.get_rendering_info(RenderingServer.RENDERING_INFO_TOTAL_PRIMITIVES_IN_FRAME),
+		RenderingServer.get_rendering_info(RenderingServer.RENDERING_INFO_VIDEO_MEM_USED) / 1048576.0])
+
+
+func _v17_finish(title: String) -> void:
+	_end_hero_view()
+	_restore_npcs()
+	_v17_restore_crew()
+	if pfr_crewmates:
+		pfr_crewmates.set_player_role(_active_crew_role)
+	_v17_show_overlays()
+	print("=== %s | FPS %d | VRAM %.0f MB | Errors %d (warnings %d) ===" % [
+		title, Engine.get_frames_per_second(),
+		RenderingServer.get_rendering_info(RenderingServer.RENDERING_INFO_VIDEO_MEM_USED) / 1048576.0,
+		_error_tally.errors if _error_tally else 0,
+		_error_tally.warnings if _error_tally else 0,
+	])
+	if _error_tally:
+		for e in _error_tally.first:
+			print("    " + e)
+		OS.remove_logger(_error_tally)
+		_error_tally = null
+
+
+## --v17-human-qa: twelve stills of the V17 people, in close-up, in the street and on real stairs.
+func _run_v17_human_and_perf_qa() -> void:
+	print("=== V17 Human & Performance QA | engine start to capture: %.1f s ===" % (Time.get_ticks_msec() / 1000.0))
+	var out := "/tmp/v16_renders/v17_humans_live"
+	DirAccess.make_dir_recursive_absolute(out)
+	await get_tree().create_timer(1.2).timeout
+	_clear_all_active_incident_state()
+	_v17_show_full_crew()
+	var z0 := world_data.st9_z0
+	var clear := WeatherLightingController.Weather.CLEAR
+
+	# 1. Player portrait. The afternoon sun stands in the south-west, so the face looks that way.
+	_set_capture_sky(15.0, clear, 0.18)
+	var line_eye := Vector3(-41.0, z0 + 1.7, -4.6)
+	_v17_stage_apron(line_eye)
+	turnout_ctrl.set_turnouts_immediate(true)
+	turnout_ctrl.set_helmet_rank("firefighter")
+	var look := Vector3(-1.0, 0.0, 0.42).normalized()
+	_pose_player(-34.6, 1.6, Vector3(-34.6, z0, 1.6) + look * 8.0)
+	_v17_hide_overlays()
+	await _wait_seconds(0.6)
+	var eyes := player.head_pivot.global_position
+	_hero_view(eyes + look * 1.25 + Vector3(0.0, 0.03, -0.30), eyes + Vector3(0.0, -0.03, 0.0), 30.0)
+	await _wait_and_snap(out + "/01_player_ff_portrait_day.png", 40, _v17_keep_clean)
+
+	# 2. The whole apron. The player waits behind the lens, which also gives the crew somebody to look at.
+	_pose_player(-43.4, -4.6, Vector3(-33.0, z0, -4.6))
+	_hero_view(line_eye + Vector3(0.0, 0.25, 0.9), Vector3(-30.0, z0 + 1.45, -5.2), 50.0)
+	_v17_show_overlays()
+	_quiet_hud()
+	await _v17_measure("Station 9 apron (after OPT-1/OPT-2 + VRAM compress)")
+	_v17_dump_apron_draw_breakdown()
+	_v17_hide_overlays()
+	await _wait_and_snap(out + "/02_station9_apron_crew_lineup.png", 36, _v17_keep_clean)
+
+	# 3 + 4. Close-ups of the same line
+	_pose_player(-37.2, -8.5, Vector3(-33.0, z0, -8.6))
+	_hero_view(Vector3(-35.7, z0 + 1.66, -8.3), Vector3(-33.0, z0 + 1.56, -8.6), 34.0)
+	await _wait_and_snap(out + "/03_crew_officer_and_chief_closeup.png", 40, _v17_keep_clean)
+	_pose_player(-38.0, -2.0, Vector3(-33.0, z0, -2.1))
+	_hero_view(Vector3(-36.5, z0 + 1.66, -2.4), Vector3(-33.0, z0 + 1.50, -2.1), 34.0)
+	await _wait_and_snap(out + "/04_crew_driver_and_nozzle_closeup.png", 40, _v17_keep_clean)
+	_restore_npcs()
+
+	# 5 - 7. Citizens on the sidewalks of SE Hawthorne. They walk east, towards the lens.
+	var east := -PI * 0.5
+	for c: Dictionary in [
+		{"file": "05_citizens_hawthorne_day.png", "tod": 15.4, "rain": false, "at": Vector2(-244.0, -148.3),
+			"cam": Vector3(-236.6, 1.62, -149.3), "look": Vector3(-246.0, 1.10, -148.2), "fov": 40.0},
+		{"file": "06_citizens_rain_umbrellas.png", "tod": 15.8, "rain": true, "at": Vector2(-228.0, -165.3),
+			"cam": Vector3(-219.8, 1.62, -164.2), "look": Vector3(-230.0, 1.20, -165.3), "fov": 42.0},
+		{"file": "07_citizens_dusk_neon.png", "tod": 19.2, "rain": false, "at": Vector2(-243.0, -148.3),
+			"cam": Vector3(-235.0, 1.50, -150.2), "look": Vector3(-246.5, 2.50, -147.6), "fov": 54.0},
+	]:
+		var at: Vector2 = c["at"]
+		var mid := _v17_dem(at.x, at.y)
+		_pose_player(at.x + 14.0, at.y, mid)
+		if collision_streamer:
+			collision_streamer.update_around_immediate(mid)
+		_push_traffic(mid, 60.0)
+		_clear_npcs_near(mid, 30.0)
+		_set_capture_sky(float(c["tod"]), WeatherLightingController.Weather.RAIN if c["rain"] else clear)
+		var people := _v17_crowd(at.x, at.y, east, bool(c["rain"]))
+		var cam: Vector3 = c["cam"]
+		var aim: Vector3 = c["look"]
+		_hero_view(_v17_dem(cam.x, cam.z, cam.y), _v17_dem(aim.x, aim.z, aim.y), float(c["fov"]))
+		await _wait_seconds(3.8 if c["rain"] else 1.0, _v17_keep_clean)     # umbrellas go up within about three seconds
+		await _wait_and_snap(out + "/" + str(c["file"]), 36, _v17_keep_clean)
+		print("    citizens: %d (%s)" % [people.size(), _v17_archetype_names(people)])
+		_v17_free_citizens(people)
+		_restore_npcs()
+
+	# 8 - 12. On the stairs. Heights and positions are those of the treads in the landmark GLBs.
+	_set_capture_sky(14.5, clear, 0.22)
+	var theatre_y := world_data.sample_height(-47.10, -136.20)
+	for s: Dictionary in [
+		{"file": "08_hawthorne_39th_stairs_v17_ff.png", "at": Vector3(-48.30, theatre_y + 0.40, -136.20),
+			"face": Vector3(1.0, 0.0, 0.45), "cam": Vector3(-45.2, 1.35, -133.6), "fov": 42.0},
+		{"file": "09_belmont_library_1924_steps.png", "at": Vector3(-36.51, 52.10, -509.90),
+			"face": Vector3(-1.0, 0.0, 0.35), "cam": Vector3(-42.6, 1.60, -506.2), "fov": 46.0},
+		{"file": "10_sunnyside_school_stairs.png", "at": Vector3(-507.05, 47.94, -422.70),
+			"face": Vector3(0.35, 0.0, 1.0), "cam": Vector3(-502.6, 1.50, -416.8), "fov": 46.0},
+		{"file": "11_taborspace_steps.png", "at": Vector3(1174.45, 84.72, -673.95),
+			"face": Vector3(-0.35, 0.0, 1.0), "cam": Vector3(1170.2, 0.60, -666.4), "fov": 48.0},
+		{"file": "12_laurelhurst_park_pavilion.png", "at": Vector3(-289.0, 49.10, -1269.5),
+			"face": Vector3(-0.6, 0.0, 0.8), "cam": Vector3(-296.5, 2.35, -1262.5), "look": Vector3(-288.5, 1.15, -1270.0), "fov": 52.0},
+	]:
+		var step_at: Vector3 = s["at"]
+		var rest: Vector3 = await _v17_stand_on_step(str(s["file"]).get_basename(), step_at, step_at + (s["face"] as Vector3) * 6.0)
+		var off: Vector3 = s["cam"]                # x and z are world coordinates, y counts from the player's boots
+		var target := rest + Vector3(0.0, 0.95, 0.0)
+		if s.has("look"):
+			var l: Vector3 = s["look"]
+			target = Vector3(l.x, rest.y + l.y, l.z)
+		_hero_view(Vector3(off.x, rest.y + off.y, off.z), target, float(s["fov"]))
+		await _wait_and_snap(out + "/" + str(s["file"]), 36, _v17_keep_clean)
+		_restore_npcs()
+
+	print("  Boot to end of run: %.1f s" % (Time.get_ticks_msec() / 1000.0))
+	_v17_finish("V17 Human & Performance QA complete: 12 shots in " + out)
+	await _clean_quit(0)
+
+
+func _v17_dump_apron_draw_breakdown() -> void:
+	var cam := get_viewport().get_camera_3d()
+	if cam == null:
+		return
+	var cam_pos := cam.global_position
+	var frustum := cam.get_frustum()
+	var buckets: Dictionary = {}
+	for child in get_children():
+		var cname := String(child.name)
+		if child.get_script():
+			var sp := String((child.get_script() as Script).resource_path).get_file().get_basename()
+			if sp != "":
+				cname = sp
+		var vis_nodes := 0
+		var shadow_nodes := 0
+		var surfs := 0
+		var stack: Array = [child]
+		while not stack.is_empty():
+			var n: Node = stack.pop_back()
+			if n is Node3D and not (n as Node3D).visible:
+				continue
+			if n is GeometryInstance3D:
+				var gi := n as GeometryInstance3D
+				var aabb := gi.global_transform * gi.get_aabb()
+				var d := aabb.get_center().distance_to(cam_pos)
+				var vr := gi.visibility_range_end
+				if vr <= 0.0 or d <= vr + aabb.size.length() * 0.5:
+					var in_fr := true
+					for pl in frustum:
+						if pl.is_point_over(aabb.get_support(-pl.normal)):
+							in_fr = false
+							break
+					if in_fr or (gi.cast_shadow != GeometryInstance3D.SHADOW_CASTING_SETTING_OFF and d < 110.0):
+						var sc := 1
+						if gi is MeshInstance3D and (gi as MeshInstance3D).mesh:
+							sc = (gi as MeshInstance3D).mesh.get_surface_count()
+						elif gi is MultiMeshInstance3D and (gi as MultiMeshInstance3D).multimesh and (gi as MultiMeshInstance3D).multimesh.mesh:
+							if (gi as MultiMeshInstance3D).multimesh.visible_instance_count == 0 or (gi as MultiMeshInstance3D).multimesh.instance_count == 0:
+								continue
+							sc = (gi as MultiMeshInstance3D).multimesh.mesh.get_surface_count()
+						if in_fr:
+							vis_nodes += 1
+							surfs += sc
+						if gi.cast_shadow != GeometryInstance3D.SHADOW_CASTING_SETTING_OFF and d < 110.0:
+							shadow_nodes += sc
+			for c in n.get_children():
+				stack.append(c)
+		if surfs + shadow_nodes > 0:
+			buckets[cname] = [surfs, shadow_nodes, vis_nodes]
+	var keys := buckets.keys()
+	keys.sort_custom(func(a, b): return int(buckets[a][0]) + int(buckets[a][1]) > int(buckets[b][0]) + int(buckets[b][1]))
+	print("  === STATION 9 APRON TOP DRAW/SHADOW SUBSYSTEMS ===")
+	for k in keys.slice(0, 16):
+		var v: Array = buckets[k]
+		print("    %-38s | frustum_surfs=%4d | shadow_surfs=%4d | nodes=%4d" % [str(k), int(v[0]), int(v[1]), int(v[2])])
+
+
+# --- Reel recorder -----------------------------------------------------------------------------------------------------
+
+func _reel_begin(reel: String) -> void:
+	_reel_dir = V17_REEL_ROOT + "/" + reel
+	_reel_n = 0
+	_reel_acc = 0.0
+	DirAccess.make_dir_recursive_absolute(_reel_dir)
+	for f in DirAccess.get_files_at(_reel_dir):        # frames of a longer earlier take would end up in the film
+		if f.begins_with("frame_") and f.ends_with(".jpg"):
+			DirAccess.remove_absolute(_reel_dir + "/" + f)
+
+
+## Lets the game run for one film frame. With --fixed-fps 24 that is exactly one engine frame.
+func _reel_tick() -> void:
+	while true:
+		await get_tree().process_frame
+		_reel_acc += get_process_delta_time()
+		if _reel_acc >= 1.0 / V17_REEL_FPS - 0.0005:
+			break
+	_reel_acc = clampf(_reel_acc - 1.0 / V17_REEL_FPS, 0.0, 0.5 / V17_REEL_FPS)
+
+
+func _save_frame_jpg(path: String, quality: float = 0.90) -> bool:
+	_reel_img = null
+	if DisplayServer.get_name() == "headless":
+		return false
+	await RenderingServer.frame_post_draw
+	var img := get_viewport().get_texture().get_image()
+	if img == null or img.is_empty():
+		_reel_failed += 1
+		push_warning("Capture not saved: " + path)
+		return false
+	if get_viewport().use_hdr_2d:
+		img.convert(Image.FORMAT_RGBA8)
+		img.linear_to_srgb()
+	if img.get_size() != V17_REEL_SIZE:                # Retina window, or one the desktop did not let grow to size
+		var s := img.get_size()
+		var want := float(V17_REEL_SIZE.x) / float(V17_REEL_SIZE.y)
+		var crop := Vector2i(mini(s.x, roundi(s.y * want)), mini(s.y, roundi(s.x / want)))
+		img = img.get_region(Rect2i((s - crop) / 2, crop))
+		img.resize(V17_REEL_SIZE.x, V17_REEL_SIZE.y, Image.INTERPOLATE_LANCZOS)
+	img.convert(Image.FORMAT_RGB8)
+	if img.save_jpg(path, quality) != OK:
+		_reel_failed += 1
+		push_warning("Capture not saved: " + path)
+		return false
+	_reel_img = img
+	_reel_path = path
+	return true
+
+
+## Films up to `count` frames. on_frame(i, t) moves camera and actors before each one; returning false ends the shot early.
+func _reel_shot(count: int, on_frame: Callable, after_frame: Callable = Callable()) -> int:
+	for i in range(count):
+		await _reel_tick()
+		var go: Variant = on_frame.call(i, float(i) / float(maxi(count - 1, 1)))
+		if go is bool and not go:
+			return i
+		_v17_keep_clean()
+		await _save_frame_jpg("%s/frame_%04d.jpg" % [_reel_dir, _reel_n])
+		_reel_n += 1
+		if after_frame.is_valid():
+			after_frame.call()
+	return count
+
+
+func _reel_still(path: String, settle: int = 44) -> void:
+	for _i in range(settle):
+		await get_tree().process_frame
+		_v17_keep_clean()
+	var ok: bool = await _save_frame_jpg(path, 0.92)
+	print("  [%s] STILL %s" % ["PASS" if ok else "FAIL", path])
+
+
+# --- Fire scene at 1737 SE 39th Ave ------------------------------------------------------------------------------------
+
+## Lights the house and returns its front door {found, pos, out}. With `by_door` the fire starts just inside that door, so the
+## burning room is the one it opens into.
+func _v17_light_house(scenario: String, by_door: bool = true) -> Dictionary:
+	var house := _v17_dem(V17_HOUSE.x, V17_HOUSE.z)
+	destructible_mgr.activate_building_near(house, V17_HOUSE_LABEL)
+	var door: Dictionary = destructible_mgr.get_entry_door_near(house, 22.0)
+	if not bool(door.get("found", false)):
+		push_warning("V17 capture: no real door at %s, using the surveyed position" % V17_HOUSE_LABEL)
+		door = {"found": false, "pos": Vector3(-51.6, house.y + 1.3, 39.6), "out": Vector3(0.0, 0.0, -1.0)}
+	var seat := house
+	if by_door:
+		seat = (door["pos"] as Vector3) - (door["out"] as Vector3) * 2.5
+	fire_engine.ignite_structure_at(seat, V17_HOUSE_LABEL)
+	_set_subfloor(true)
+	_v17_scenario(scenario)
+	return door
+
+
+func _v17_scenario(scenario: String) -> void:
+	var r: Dictionary = fire_engine.preset_reading_smoke_scenario(scenario, true)
+	if not bool(r.get("ok", false)):
+		push_warning("V17 capture: smoke scenario '%s' did not load: %s" % [scenario, str(r.get("reason", ""))])
+
+
+## Forces the front door with the halligan, as the player does. The door swings, and its door_forced signal tells the fire
+## engine, which opens the matching vent. True once the door is open.
+func _v17_force_door(door: Dictionary) -> bool:
+	if not bool(door["found"]):
+		return false
+	var out: Vector3 = door["out"]
+	for _i in range(24):
+		var r := destructible_mgr.apply_tool_hit((door["pos"] as Vector3) + out * 0.9, -out, "halligan", 3.2)
+		if bool(r.get("opened", false)):
+			return true
+	return false
+
+
+## Opens the door of the primed room: that, and nothing else, sets the backdraft off. Returns the call that did it. The ones
+## after the first only run if the door itself could not be forced.
+func _v17_open_primed_door(door: Dictionary) -> String:
+	if not fire_engine.zone_dynamics.is_backdraft_primed():
+		_v17_scenario("pre_backdraft")
+	if _v17_force_door(door) and _v17_inrush():
+		return "apply_tool_hit(halligan) -> door_forced -> on_opening_changed(door, pos, 1.0)"
+	fire_engine.on_opening_changed("door", door["pos"], 1.0)
+	if _v17_inrush():
+		return "on_opening_changed(door, pos, 1.0)"
+	if fire_engine.has_method("trigger_showcase_backdraft_vent_open"):
+		fire_engine.call("trigger_showcase_backdraft_vent_open")
+		if _v17_inrush():
+			return "trigger_showcase_backdraft_vent_open()"
+	return ""
+
+
+func _v17_inrush() -> bool:
+	return str(fire_engine.zone_dynamics.backdraft_stage) == "INRUSH"
+
+
+func _v17_on_inrush(pos: Vector3, seconds: float) -> void:
+	_reel_seen["inrush"] = _reel_n
+	print("    SIGNAL backdraft_inrush_started  frame %d  at %s  lasts %.2f s" % [_reel_n, str(pos), seconds])
+
+
+func _v17_on_detonation(pos: Vector3, peak_pa: float) -> void:
+	_reel_seen["blast"] = _reel_n
+	print("    SIGNAL backdraft_detonated       frame %d  at %s  peak %.0f Pa" % [_reel_n, str(pos), peak_pa])
+
+
+func _v17_print_fire(act: String) -> void:
+	var v: Dictionary = fire_engine.get_vvdc_state()
+	print("    %-34s frame %4d | %s | %.0f C | O2 %.1f %% | %.0f kW | backdraft %s primed=%s" % [
+		act, _reel_n, str(v.get("stage", "?")), float(v.get("temp_upper_c", 0.0)), float(v.get("o2_pct", 0.0)),
+		float(v.get("hrr_kw", 0.0)), str(v.get("backdraft_stage", "?")), str(v.get("backdraft_primed", false))])
+
+
+## Share of the picture that glows like flame.
+func _v17_flame_share(img: Image) -> float:
+	if img == null:
+		return 0.0
+	var small := img.duplicate() as Image
+	small.resize(48, 27, Image.INTERPOLATE_BILINEAR)
+	var sum := 0.0
+	for y in range(27):
+		for x in range(48):
+			var c := small.get_pixel(x, y)
+			sum += maxf(c.r - c.b, 0.0) * c.r
+	return sum / (48.0 * 27.0)
+
+
+## Pulls the 1.75" crosslay off the curb side, charges it from the tank and leads it out to `to`. Returns false if the line
+## could not be had; _v17_flow() then feeds the same stream directly.
+func _v17_take_attack_line(to: Vector3, face: Vector3) -> bool:
+	_v17_drop_tool()
+	var side := engine9.visual_pivot.global_transform * Vector3(2.3, 0.0, 0.52)
+	_pose_player(side.x, side.z, face)
+	await _wait_seconds(0.25, _v17_keep_clean)
+	var line := _grab_preconnect()
+	if player.equipped_tool_id != "hoseline":
+		player.equip_tool("hoseline")
+	pump_panel.quick_charge_attack(true)
+	if line != "":
+		pump_panel.set_discharge(line, 1.0)
+	var from := player.global_position
+	for i in range(1, 25):
+		_pose_player(lerpf(from.x, to.x, i / 24.0), lerpf(from.z, to.z, i / 24.0), face)
+		await get_tree().process_frame
+	print("    ATTACK LINE discharge='%s' psi=%.0f" % [line, pump_panel.get_discharge_psi(line) if line != "" else 0.0])
+	return line != ""
+
+
+func _v17_drop_tool() -> void:
+	player.forced_hose_spray = false
+	var held := player.unequip_tool()
+	if held:
+		held.queue_free()
+
+
+## Aims at `target` and flows. The aim ray starts at the over-the-shoulder camera, so its error is fed back every frame.
+func _v17_flow(target: Vector3, has_line: bool) -> void:
+	var ray := player.get_aim_ray()
+	var now: Vector3 = ray["dir"]
+	var want := (target - (ray["origin"] as Vector3)).normalized()
+	player.look_yaw += clampf(wrapf(atan2(-want.x, -want.z) - atan2(-now.x, -now.z), -PI, PI), -0.12, 0.12)
+	player.look_pitch = clampf(player.look_pitch + clampf(asin(want.y) - asin(now.y), -0.08, 0.08), -0.6, 0.6)
+	player.forced_hose_spray = true
+	if not has_line:
+		var tip: Vector3 = player.character.get_tool_tip()
+		fire_engine.apply_water_stream(tip, (target - tip).normalized(), get_process_delta_time(), 125.0)
+
+
+## A firefighter who faints in the middle of a take is no use to it.
+func _v17_keep_player_up() -> void:
+	if player.is_incapacitated or player.health_pct < 75.0:
+		player.revive_or_reset_health()
+
+
+func _reel_house_fire() -> void:
+	_reel_begin("house_fire_smoke_explosion")
+	_clear_all_active_incident_state()
+	_set_capture_sky(17.8, WeatherLightingController.Weather.CLEAR, 0.30)
+	var house := _v17_dem(V17_HOUSE.x, V17_HOUSE.z)
+	_pose_player(-43.6, 36.2, house)
+	if collision_streamer:
+		collision_streamer.update_around_immediate(house)
+	_push_traffic(house, 110.0)
+	_clear_npcs_near(house, 46.0)
+	turnout_ctrl.set_turnouts_immediate(true)
+	_v17_drop_tool()
+	player.equip_tool("halligan")
+	_v17_stage_crew("chief_c4", -38.6, 33.6, house)
+	engine9.strobes_on = true
+	_v17_hide_overlays()
+	var door := _v17_light_house("incipient")
+	var door_pos: Vector3 = door["pos"]
+	var door_out: Vector3 = door["out"]
+	print("    HOUSE %s centre (%.1f, %.1f) | door %s facing %s real=%s" % [
+		V17_HOUSE_LABEL, V17_HOUSE.x, V17_HOUSE.z, str(door_pos), str(door_out), str(door["found"])])
+	var drive := func(s: float) -> void:               # 0 = 16 m up the street, 1 = at the curb
+		var e := 1.0 - (1.0 - s) * (1.0 - s)           # constant braking
+		var z := lerpf(24.0, V17_E9_CURB.z, e)
+		var x := lerpf(-38.0, V17_E9_CURB.x, smoothstep(0.0, 1.0, e))
+		engine9.global_position = _v17_dem(x, z, 0.08)
+		engine9.rotation.y = PI - atan2(2.4 * 6.0 * e * (1.0 - e), 16.0)
+	drive.call(0.0)
+	_hero_view(_v17_dem(-33.5, 13.5, 3.4), Vector3(-49.0, house.y + 2.8, 41.0), 50.0)
+	await _wait_seconds(2.5, func() -> void:           # first smoke gathers under the eaves
+		drive.call(0.0)
+		engine9.speed_mps = 6.0                        # rolling, so the crew already sits in the cab in the first frame
+		_v17_keep_clean()
+	)
+	_reel_seen.clear()
+	fire_engine.backdraft_inrush_started.connect(_v17_on_inrush)
+	fire_engine.backdraft_detonated.connect(_v17_on_detonation)
+
+	# Acts 1 and 2: arrival, then the smoke tells the story while the camera closes in
+	var view := func(k: float, shake: Vector3) -> void:
+		var e := smoothstep(0.0, 1.0, k)
+		var from := _v17_dem(lerpf(-33.5, -34.5, e), lerpf(13.5, 22.5, e), lerpf(3.4, 2.8, e))
+		var to := Vector3(lerpf(-49.0, -51.0, e), house.y + lerpf(2.8, 3.1, e), lerpf(41.0, 38.5, e))
+		_hero_view(from + shake, to + shake * 2.0, 50.0)
+	_v17_print_fire("ACT 1 arrival, light smoke")
+	await _reel_shot(144, func(i: int, t: float) -> void:
+		var s := minf(float(i) / 56.0, 1.0)
+		if i <= 56:
+			drive.call(s)
+			engine9.speed_mps = 2.0 * 16.0 / (56.0 / V17_REEL_FPS) * (1.0 - s)
+		match i:
+			30:
+				_v17_scenario("attic_eave_push")
+				_v17_print_fire("ACT 1 pressurised brown smoke")
+			58:
+				_v17_scenario("vent_limited_pumping")
+				_v17_print_fire("ACT 2 black pumping smoke")
+			88:
+				_v17_scenario("pre_backdraft")
+				_v17_print_fire("ACT 2 pre-backdraft")
+		if i % 12 == 0:
+			_push_traffic(house, 90.0)
+		view.call(t, Vector3.ZERO)
+	)
+
+	# Act 3: the door goes in — film full inrush, mushrooming deflagration fireball, glass blowout & rollover!
+	var how := _v17_open_primed_door(door)
+	_v17_print_fire("ACT 3 door open")
+	print("    TRIGGER %s" % (how if how != "" else "FAILED, the room was not primed"))
+	var best := {"score": -1.0, "path": "", "frame": -1}
+	var act := {"kick": 0.0, "after": 0}
+	await _reel_shot(220, func(i: int, _t: float) -> Variant:
+		var v: Dictionary = fire_engine.get_vvdc_state()
+		if _reel_seen.has("blast"):
+			if float(act["kick"]) == 0.0:
+				act["kick"] = 1.0
+				player.set_crouch(true)
+			act["kick"] = maxf(float(act["kick"]) * 0.94, 0.001)
+			if str(v.get("backdraft_stage", "")) != "DEFLAGRATION":
+				act["after"] = int(act["after"]) + 1
+		if int(act["after"]) > 72:
+			return false
+		_v17_keep_player_up()
+		var k := float(act["kick"])
+		view.call(1.0, Vector3(sin(i * 2.9) * 0.05, sin(i * 3.7 + 1.0) * 0.06, sin(i * 2.3 + 2.0) * 0.04) * k)
+		return true
+	, func() -> void:
+		if str(fire_engine.get_vvdc_state().get("backdraft_stage", "")) != "DEFLAGRATION":
+			return
+		var score := _v17_flame_share(_reel_img)
+		if score > float(best["score"]):
+			best["score"] = score
+			best["path"] = _reel_path
+			best["frame"] = _reel_n - 1
+	)
+	if best["path"] != "":
+		var poster := V17_REEL_ROOT + "/house_fire_smoke_explosion_poster.jpg"
+		var err := DirAccess.copy_absolute(str(best["path"]), poster)
+		print("  [%s] POSTER frame %d, flame share %.3f -> %s" % ["PASS" if err == OK else "FAIL", int(best["frame"]), float(best["score"]), poster])
+	print("  [%s] REAL BACKDRAFT inrush frame %s, detonation frame %s" % [
+		"PASS" if _reel_seen.has("inrush") and _reel_seen.has("blast") else "FAIL",
+		str(_reel_seen.get("inrush", "none")), str(_reel_seen.get("blast", "none"))])
+	_v17_print_fire("ACT 3 after the blast")
+
+	# Act 4, after a cut: on air with a charged line, knocking down the real post-backdraft fire into billowing white steam!
+	player.set_crouch(false)
+	player.revive_or_reset_health()
+	turnout_ctrl.set_on_air_immediate(true)
+	player.force_first_person_mask(false)              # going on air also puts the visor over the lens
+	scba_mask_overlay.set_mask_active(false)
+	var post := _v17_dem(-44.2, 34.0)
+	var line: bool = await _v17_take_attack_line(post, door_pos)
+	_v17_print_fire("ACT 4 attack")
+	var seat := door_pos - door_out * 2.2 + Vector3(0.0, 0.5, 0.0)
+	await _reel_shot(132, func(i: int, t: float) -> void:
+		var walk := smoothstep(0.05, 0.65, t)
+		var p := _v17_dem(lerpf(post.x, -45.4, walk), lerpf(post.z, 34.9, walk))
+		player.global_position = Vector3(p.x, maxf(player.global_position.y, p.y), p.z)
+		if i >= 4:
+			_v17_flow(seat, line)
+		_v17_keep_player_up()
+		var from := _v17_dem(lerpf(-38.9, -39.9, t), lerpf(24.9, 26.1, t), 2.5)
+		_hero_view(from, Vector3(-49.5, house.y + lerpf(2.0, 3.0, t), 38.0), 48.0)
+	)
+	_v17_print_fire("ACT 4 knockdown")
+	_v17_drop_tool()
+	turnout_ctrl.set_on_air_immediate(false)
+	fire_engine.backdraft_inrush_started.disconnect(_v17_on_inrush)
+	fire_engine.backdraft_detonated.disconnect(_v17_on_detonation)
+	hose_system.reset_all()
+	_restore_npcs()
+	print("  REEL house_fire_smoke_explosion: %d frames = %.1f s" % [_reel_n, _reel_n / V17_REEL_FPS])
+
+
+## Puts the player, the collision bubble and the traffic where the next street shot needs them.
+func _v17_go_to(x: float, z: float, focus: Vector3) -> void:
+	_pose_player(x, z, focus)
+	if collision_streamer:
+		collision_streamer.update_around_immediate(focus)
+	_push_traffic(focus, 90.0)
+
+
+func _reel_station9() -> void:
+	_reel_begin("station9_fma9_showcase")
+	_clear_all_active_incident_state()
+	_v17_hide_overlays()
+	var clear := WeatherLightingController.Weather.CLEAR
+	var z0 := world_data.st9_z0
+
+	# 1. Quarters
+	_set_capture_sky(18.7, clear, 0.28)
+	_v17_stage_apron(Vector3(-41.0, z0 + 1.7, -4.6))
+	turnout_ctrl.set_turnouts_immediate(true)
+	_pose_player(-45.0, -5.0, Vector3(-33.0, z0, -5.0))
+	_hero_view(Vector3(-41.5, z0 + 1.3, -10.6), Vector3(-29.0, z0 + 1.6, -5.2), 50.0)
+	await _wait_seconds(1.5, _v17_keep_clean)
+	await _reel_shot(60, func(_i: int, t: float) -> void:
+		var e := smoothstep(0.0, 1.0, t)
+		_hero_view(Vector3(lerpf(-41.5, -39.4, e), z0 + lerpf(1.3, 2.1, e), lerpf(-10.6, -1.2, e)), Vector3(-29.0, z0 + 1.6, -5.2), 50.0)
+	)
+	_restore_npcs()
+
+	# 2. SE Hawthorne at dusk: the theatre on 39th, then west past Powell's to the Bagdad
+	_set_capture_sky(19.3, clear, 0.35)
+	var theatre := _v17_dem(-63.5, -137.0, 4.5)
+	_v17_go_to(-30.0, -146.0, theatre)
+	_hero_view(_v17_dem(-38.0, -163.0, 3.4), theatre, 54.0)
+	await _wait_seconds(1.5, _v17_keep_clean)
+	await _reel_shot(40, func(_i: int, t: float) -> void:
+		_hero_view(_v17_dem(lerpf(-38.0, -52.0, t), lerpf(-163.0, -158.5, t), lerpf(3.4, 2.6, t)), theatre, 54.0)
+	)
+	var bagdad := _v17_dem(-244.5, -143.0, 5.2)
+	_v17_go_to(-205.0, -147.9, bagdad)
+	_hero_view(_v17_dem(-172.0, -157.2, 2.4), _v17_dem(-236.0, -157.5, 4.2), 58.0)
+	await _wait_seconds(1.5, _v17_keep_clean)
+	await _reel_shot(60, func(_i: int, t: float) -> void:
+		var x := lerpf(-172.0, -230.0, t)
+		var e := smoothstep(0.45, 1.0, t)
+		var ahead := _v17_dem(x - 62.0, -158.5, 4.2)
+		_hero_view(_v17_dem(x, lerpf(-157.2, -160.0, e), lerpf(2.4, 3.4, e)), ahead.lerp(bagdad, e), 58.0)
+	)
+
+	# 3. Restaurant rows in the rain, everybody under an umbrella
+	_set_capture_sky(19.6, WeatherLightingController.Weather.RAIN)
+	for row: Dictionary in [
+		{"at": Vector2(-627.0, -637.4), "yaw": -PI * 0.5, "from": Vector3(-615.5, 1.75, -644.6), "to": Vector3(-618.5, 1.65, -643.6), "look": Vector3(-628.0, 2.1, -635.5)},
+		{"at": Vector2(-595.5, 641.5), "yaw": PI * 0.5, "from": Vector3(-607.0, 1.75, 650.6), "to": Vector3(-604.0, 1.65, 649.4), "look": Vector3(-594.0, 2.2, 639.0)},
+	]:
+		var at: Vector2 = row["at"]
+		var mid := _v17_dem(at.x, at.y)
+		var from: Vector3 = row["from"]
+		var to: Vector3 = row["to"]
+		var aim: Vector3 = row["look"]
+		var focus := _v17_dem(aim.x, aim.z, aim.y)
+		_v17_go_to(from.x + signf(from.x - at.x) * 6.0, from.z, mid)
+		_clear_npcs_near(mid, 26.0)
+		var people := _v17_crowd(at.x, at.y, float(row["yaw"]), true)
+		_hero_view(_v17_dem(from.x, from.z, from.y), focus, 50.0)
+		await _wait_seconds(3.6, _v17_keep_clean)
+		await _reel_shot(40, func(_i: int, t: float) -> void:
+			_v17_walk_citizens(people, 1.0 / V17_REEL_FPS)
+			var c := from.lerp(to, smoothstep(0.0, 1.0, t))
+			_hero_view(_v17_dem(c.x, c.z, c.y), focus, 50.0)
+		)
+		_v17_free_citizens(people)
+		_restore_npcs()
+	_set_capture_sky(17.0, clear, 0.28)
+	print("  REEL station9_fma9_showcase: %d frames = %.1f s" % [_reel_n, _reel_n / V17_REEL_FPS])
+
+
+func _reel_scba_and_crew() -> void:
+	_reel_begin("scba_and_crew_showcase")
+	_clear_all_active_incident_state()
+	_set_capture_sky(19.1, WeatherLightingController.Weather.OVERCAST, 0.45)
+	var house := _v17_dem(V17_HOUSE.x, V17_HOUSE.z)
+	engine9.global_position = _v17_dem(V17_E9_CURB.x, V17_E9_CURB.z, 0.08)
+	engine9.rotation.y = PI
+	engine9.speed_mps = 0.0
+	engine9.strobes_on = true
+	_v17_go_to(-43.6, 36.2, house)
+	_clear_npcs_near(house, 46.0)
+	_v17_hide_overlays()
+	turnout_ctrl.set_turnouts_immediate(true)
+	var door := _v17_light_house("door_open_flashover")
+	var door_pos: Vector3 = door["pos"]
+	var door_out: Vector3 = door["out"]
+	_v17_force_door(door)
+
+	# 1. Pump panel. A working fire call sends the driver to the panel and the others to hydrant and hose.
+	pfr_crewmates.set_active_call({"x": V17_HOUSE.x, "z": V17_HOUSE.z, "call_type": "structure_fire", "address": V17_HOUSE_LABEL})
+	var panel: Vector3 = engine9.visual_pivot.global_transform * Vector3(-1.55, 0.0, -0.50)
+	var driver = pfr_crewmates.get_member("driver")
+	if driver != null:
+		pfr_crewmates._set_member_pose_transform(driver, _v17_dem(panel.x, panel.z), PI * 0.5)
+	pump_panel.quick_charge_attack(true)
+	var panel_look := _v17_dem(panel.x - 0.3, panel.z, 1.35)
+	_hero_view(_v17_dem(-35.0, 36.6, 1.8), panel_look, 46.0)
+	await _wait_seconds(3.0, _v17_keep_clean)
+	await _reel_shot(54, func(_i: int, t: float) -> void:
+		var e := smoothstep(0.0, 1.0, t)
+		_hero_view(_v17_dem(lerpf(-35.0, -35.9, e), lerpf(36.6, 38.7, e), 1.75), panel_look, 46.0)
+	)
+
+	# 2. Attack line at the door
+	turnout_ctrl.set_on_air_immediate(true)
+	player.force_first_person_mask(false)
+	scba_mask_overlay.set_mask_active(false)
+	var line: bool = await _v17_take_attack_line(_v17_dem(-45.4, 34.9), door_pos)
+	_v17_scenario("door_open_flashover")
+	var seat := door_pos - door_out * 2.2 + Vector3(0.0, 0.5, 0.0)
+	await _reel_shot(54, func(_i: int, t: float) -> void:
+		_v17_flow(seat, line)
+		_v17_keep_player_up()
+		var e := smoothstep(0.0, 1.0, t)
+		_hero_view(_v17_dem(lerpf(-42.6, -43.2, e), lerpf(30.8, 30.0, e), 1.65), player.global_position + Vector3(-1.9, 1.35, 1.5), 50.0)
+	)
+	_v17_drop_tool()
+	hose_system.reset_all()
+	pfr_crewmates.clear_active_call()
+	turnout_ctrl.set_on_air_immediate(false)
+
+	# 3. Through the visor, low in the burning room
+	_v17_light_house("door_open_flashover", false)
+	var room_fire := house + Vector3(-2.5, 1.8, -1.2)
+	_pose_player(-55.2, 46.8, room_fire, true)
+	_end_hero_view()
+	player.force_first_person_mask(true)
+	scba_mask_overlay.set_mask_active(true)
+	var visor := func(t: float) -> void:
+		scba_mask_overlay.update_mask_state({
+			"air_frac": lerpf(0.46, 0.43, t), "air_psi": lerpf(2070.0, 1935.0, t), "pass_state": "ARMED",
+			"smoke_density": 0.42 + 0.06 * sin(t * 9.0), "smoke_color": Color(0.08, 0.07, 0.07),
+			"steam_fraction": 0.42, "temp_c": 310.0, "wetness": 0.62,
+			"exhale_pulse": maxf(0.0, sin(t * TAU * 1.5)) * 0.5, "fire_glow": 0.66 + 0.12 * sin(t * 31.0), "tic_fullscreen": false,
+		})
+	await _wait_seconds(0.8, func() -> void:
+		visor.call(0.0)
+		_v17_keep_player_up()
+		_v17_keep_clean()
+	)
+	var yaw0 := player.look_yaw
+	await _reel_shot(72, func(i: int, t: float) -> void:
+		visor.call(t)
+		if i == 30:
+			scba_mask_overlay.trigger_visor_wipe()
+		player.look_yaw = yaw0 + 0.22 * sin(t * TAU * 0.75)
+		player.look_pitch = 0.10 + 0.06 * sin(t * TAU)
+		_v17_keep_player_up()
+	)
+	scba_mask_overlay.set_mask_active(false)
+	player.force_first_person_mask(false)
+	player.set_crouch(false)
+	_restore_npcs()
+	_clear_all_active_incident_state()
+	print("  REEL scba_and_crew_showcase: %d frames = %.1f s" % [_reel_n, _reel_n / V17_REEL_FPS])
+
+
+## The six stills that docs/index.html shows.
+func _v17_showcase_stills() -> void:
+	var out := ProjectSettings.globalize_path("res://").path_join("../docs/media/v17_showcase").simplify_path()
+	DirAccess.make_dir_recursive_absolute(out)
+	_clear_all_active_incident_state()
+	_v17_hide_overlays()
+	var clear := WeatherLightingController.Weather.CLEAR
+	var z0 := world_data.st9_z0
+
+	# A firefighter walks the crosslay out of Station 9, off the rig parked in its bay. The real hose pays out behind.
+	_set_capture_sky(16.8, clear, 0.26)
+	_v17_restore_crew()
+	engine9.global_position = Vector3(-22.2, z0 + 0.08, -4.55)
+	engine9.rotation.y = PI * 0.5
+	engine9.speed_mps = 0.0
+	turnout_ctrl.set_turnouts_immediate(true)
+	_push_traffic(Vector3(-34.0, z0, -4.0), 90.0)
+	_clear_npcs_near(Vector3(-34.0, z0, -4.0), 30.0)
+	_v17_drop_tool()
+	await _wait_seconds(0.3, _v17_keep_clean)
+	var bed: Vector3 = engine9.visual_pivot.global_transform * Vector3(-1.74, 0.0, 0.50)
+	var west := Vector3(-1.0, 0.0, 0.25).normalized()
+	_pose_player(bed.x, bed.z, bed + west * 6.0, false, 0.22)
+	await _wait_seconds(0.35, _v17_keep_clean)
+	for _i in range(3):                                # the first press may only open a door
+		var g: Dictionary = rig_compartments.interact(player.global_position, "")
+		if str(g.get("did", "")) == "grabbed":
+			player.equip_tool(str(g["tool_id"]), str(g["tool_name"]), g["tool_node"] as Node3D)
+			break
+	print("    HOSE PULL tool='%s' line='%s'" % [player.equipped_tool_id, hose_system.get_held_line_discharge_id()])
+	for i in range(1, 61):
+		var p := bed + west * (0.22 * i)
+		player.global_position = _v17_dem(p.x, p.z)
+		await get_tree().process_frame
+		_v17_keep_clean()
+	var puller := player.global_position
+	_hero_view(puller + Vector3(-4.5, 2.2, -5.0), (bed + puller) * 0.5 + Vector3(0.0, 1.1, 0.0), 52.0)
+	await _reel_still(out + "/still_station9_apron.jpg", 30)
+	_v17_drop_tool()
+	hose_system.reset_all()
+	_restore_npcs()
+
+	for s: Dictionary in [
+		{"file": "still_bagdad_theater_night.jpg", "tod": 21.3, "cam": Vector3(-244.0, 4.8, -162.5), "look": Vector3(-244.5, 5.2, -143.0), "fov": 58.0},
+		{"file": "still_belmont_firehouse_dusk.jpg", "tod": 19.3, "cam": Vector3(-462.0, 4.5, -650.0), "look": Vector3(-436.0, 4.5, -632.0), "fov": 52.0},
+		{"file": "still_laurelhurst_park.jpg", "tod": 14.4, "cam": Vector3(-292.0, 4.0, -1258.0), "look": Vector3(-292.0, 3.8, -1280.0), "fov": 56.0},
+	]:
+		var cam: Vector3 = s["cam"]
+		var look: Vector3 = s["look"]
+		var focus := _v17_dem(look.x, look.z, look.y)
+		var back := (cam - look).normalized() * 6.0
+		_set_capture_sky(float(s["tod"]), clear)
+		_v17_go_to(cam.x + back.x, cam.z + back.z, focus)
+		_clear_npcs_near(focus, 18.0)
+		_hero_view(_v17_dem(cam.x, cam.z, cam.y), focus, float(s["fov"]))
+		await _reel_still(out + "/" + str(s["file"]), 60)
+		_restore_npcs()
+
+	# Engine 9 after standing too close to a real heat source
+	_set_capture_sky(16.6, clear, 0.26)
+	var rig := _v17_dem(-36.5, 45.3, 0.08)
+	_v17_go_to(-44.5, 52.0, rig)
+	_clear_npcs_near(rig, 30.0)
+	engine9.global_position = rig
+	engine9.rotation.y = 0.0
+	engine9.speed_mps = 0.0
+	for _i in range(75):
+		engine9.apply_fire_damage(26.0, true, 0.1, rig + Vector3(-1.4, 0.6, -3.2))
+	_hero_view(rig + Vector3(-4.2, 1.35, -6.2), rig + Vector3(-0.7, 0.95, -2.6), 46.0)
+	await _reel_still(out + "/still_engine9_fire_damage.jpg", 60)
+	engine9.repair_fire_damage()
+	engine9.repair_apparatus()
+	_restore_npcs()
+
+	# A pickup into the side of a TriMet bus. The crash is solved live.
+	_set_capture_sky(17.2, clear, 0.26)
+	engine9.global_position = Vector3(-22.2, z0 + 0.08, -4.55)
+	engine9.rotation.y = PI * 0.5
+	var crash_pt := _v17_dem(-34.5, -90.0)
+	_v17_go_to(-50.0, -76.0, crash_pt)
+	_push_traffic(crash_pt, 120.0)
+	var crash: Dictionary = crash_physics.stage_bus_crash_scenario(crash_pt, "res://assets_v4/v15_car_ford_f150.glb")
+	print("    BUS CRASH striker=%s stand_in=%s" % [str(crash.get("striker", "none")), str(crash.get("striker_stand_in", true))])
+	_hero_view(crash_pt + Vector3(-8.5, 3.2, 9.5), crash_pt + Vector3(0.0, 1.1, 0.0), 50.0)
+	await _wait_seconds(1.5, _v17_keep_clean)
+	await _reel_still(out + "/still_bus_collision.jpg", 30)
+	living_npcs.reset_all_trauma()
+	crash_physics.reset_all_crashes()
+
+
+## --v17-capture-reels: three clips as numbered JPEGs in /tmp/v17_reels and six stills in docs/media/v17_showcase. Add
+## --v17-reel=<name> (or stills) to take only one of them again. Run it with --resolution 1280x720 --fixed-fps 24.
+func _run_v17_gameplay_reels() -> void:
+	var t0 := Time.get_ticks_msec()
+	var only := ""
+	for a in OS.get_cmdline_args() + OS.get_cmdline_user_args():
+		if String(a).begins_with("--v17-reel="):
+			only = String(a).substr(11)
+	print("=== V17 Gameplay Reels | engine start to capture: %.1f s | %s ===" % [t0 / 1000.0, only if only != "" else "all"])
+	if DisplayServer.get_name() == "headless":
+		push_error("--v17-capture-reels needs a renderer; run it without --headless")
+	get_window().mode = Window.MODE_WINDOWED
+	get_window().size = V17_REEL_SIZE
+	await get_tree().create_timer(1.2).timeout
+
+	# Film time has to be game time. Without --fixed-fps the game is slowed down until every film frame gets its own.
+	var stepped := true
+	for _i in range(6):
+		await get_tree().process_frame
+		stepped = stepped and absf(get_process_delta_time() - 1.0 / V17_REEL_FPS) < 0.0005
+	var scale0 := Engine.time_scale
+	var ticks0 := Engine.max_physics_steps_per_frame
+	if not stepped:
+		Engine.time_scale = 0.25
+	Engine.max_physics_steps_per_frame = maxi(ticks0, 8)
+	print("    frame stepping: %s | viewport %s" % ["--fixed-fps 24" if stepped else "time_scale 0.25", str(get_viewport().get_texture().get_size())])
+
+	_v17_show_full_crew()
+	var total := 0
+	if only in ["", "house_fire_smoke_explosion"]:
+		await _reel_house_fire()
+		total += _reel_n
+	if only in ["", "station9_fma9_showcase"]:
+		await _reel_station9()
+		total += _reel_n
+	if only in ["", "scba_and_crew_showcase"]:
+		await _reel_scba_and_crew()
+		total += _reel_n
+	if only in ["", "stills"]:
+		await _v17_showcase_stills()
+	Engine.time_scale = scale0
+	Engine.max_physics_steps_per_frame = ticks0
+	_v17_finish("V17 Gameplay Reels complete: %d frames in %.0f s, %d not saved" % [total, (Time.get_ticks_msec() - t0) / 1000.0, _reel_failed])
+	await _clean_quit(0 if _reel_failed == 0 else 1)
 
 
 func _clean_quit(code: int = 0) -> void:

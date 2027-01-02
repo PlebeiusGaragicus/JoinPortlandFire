@@ -31,6 +31,8 @@ const COL_CYAN := Color(0.24, 0.92, 1.0)
 const PHOTO_MODE_BAR_TEXT := "PHOTO MODE [F9 Exit]  |  WASD + Space/Ctrl: Dolly  |  Mouse: Look (RMB: Orbit)  |  Q/E: Tilt  |  Scroll: FOV (28°–85°)  |  [P] Snap Shutter  |  [H] Hide Bar"
 const SCBA_FULL_PSI := 4500.0
 const SCBA_LOW_PCT := 33.0        ## Low-air alarm point
+const ENGINE9_TANK_CAP_GAL := 500.0
+const ENGINE9_NEAR_M := 12.0      ## Proximity radius for subtle Engine 9 tank/pump/suspension chip
 const TELEMETRY_MAX_WIDTH := 328.0
 const TOOL_CARD_WIDTH := 314.0
 const STREET_ABBREVIATIONS := [
@@ -96,7 +98,7 @@ var _photo_toast: Label
 var _photo_toast_t: float = 0.0
 
 # V12 smoke & heat edge vignette: one full-screen quad, hidden while the air is clear
-const SMOKE_VIGNETTE_SHADER := "shader_type canvas_item;
+const SMOKE_VIGNETTE_SHADER := """shader_type canvas_item;
 uniform float obscure = 0.0;
 uniform float thermal = 0.0;
 void fragment() {
@@ -106,7 +108,7 @@ void fragment() {
 	float smoke = edge * obscure * 0.46;
 	float heat = smoothstep(0.75, 1.40, length(q)) * thermal * 0.34 * shimmer;
 	COLOR = vec4(mix(vec3(0.07, 0.065, 0.06), vec3(0.95, 0.30, 0.06), heat / max(smoke + heat, 0.001)), min(smoke + heat, 0.58));
-}"
+}"""
 var _smoke_rect: ColorRect
 var _smoke_mat: ShaderMaterial
 
@@ -141,21 +143,72 @@ var _pill_scramble_bar: ProgressBar
 var _pill_scramble_bar_fill: StyleBoxFlat
 
 # V15F Apple HDR/EDR 2D Glass Readability + Live SCBA/Breath-Rate/PASS & Roof-Sounding Status Pill
+# V17 Battalion Chief Command-Board Polish: Stacked Zero-Overlap Roof Sounding / Structural Reserve Strip
+# + Subtle Non-Intrusive Live ICS Strategy Chip (OFFENSIVE / TRANSITIONAL / DEFENSIVE) & Nozzle/Pump Flow Readout
+var _scba_pass_stack: VBoxContainer
 var _scba_pass_anchor: HBoxContainer
 var _scba_pass_panel: PanelContainer
 var _scba_pass_style: StyleBoxFlat
 var _scba_pass_label: Label
+var _roof_row: HBoxContainer
 var _roof_panel: PanelContainer
 var _roof_style: StyleBoxFlat
 var _roof_label: Label
+var _roof_reserve_bar: ProgressBar
+var _roof_reserve_fill: StyleBoxFlat
+var _tactical_ops_row: HBoxContainer
+var _ics_panel: PanelContainer
+var _ics_style: StyleBoxFlat
+var _ics_label: Label
+var _flow_panel: PanelContainer
+var _flow_style: StyleBoxFlat
+var _flow_label: Label
+var _rig_panel: PanelContainer
+var _rig_style: StyleBoxFlat
+var _rig_label: Label
+var _rig_tank_bar: ProgressBar
+var _rig_tank_fill: StyleBoxFlat
 var _scba_pass_state: Dictionary = {
 	"on_air": false, "air_psi": SCBA_FULL_PSI, "breath_rate_bpm": 0.0, "exertion_01": 0.0,
 	"pass_state": "OFF", "vibralert": false, "roof_sounding_text": "", "roof_sounding_severity": "",
+	"structural_reserve_pct": -1.0,
 }
 var _scba_pass_flash_t: float = 0.0
+var _roof_flash_t: float = 0.0
+var _ics_strategy: String = ""
+var _ics_override_active: bool = false
+var _flow_gpm: float = 0.0
+var _flow_psi: float = 0.0
+var _flow_source: String = ""
+var _flow_override_active: bool = false
+var _rig_override_active: bool = false
+var _rig_visible_state: bool = false
+var _rig_tank_gal: float = ENGINE9_TANK_CAP_GAL
+var _rig_tank_cap_gal: float = ENGINE9_TANK_CAP_GAL
+var _rig_pump_engaged: bool = false
+var _rig_pump_psi: float = 0.0
+var _rig_hydrant_supply: bool = false
+var _rig_driving: bool = false
+var _rig_roll_deg: float = 0.0
+var _rig_pitch_deg: float = 0.0
+var _rig_slosh_pct: float = 0.0
+var _rig_ride_lift_cm: float = 0.0
+var _capture_mode: bool = false
+var _quiet_ops_suppressed: bool = false
+var _ops_poll_accum: float = 0.0
+var _ops_siblings_checked: bool = false
+var _sib_fire_engine: Node = null
+var _sib_pump_panel: Node = null
+var _sib_modular_hose: Node = null
+var _sib_ic_orders: Node = null
+var _sib_roof_sounding: Node = null
+var _sib_engine9: Node = null
+var _sib_player: Node = null
 
 
 func _ready() -> void:
+	var args: PackedStringArray = OS.get_cmdline_args() + OS.get_cmdline_user_args()
+	_capture_mode = args.has("--capture-test")
 	_build_smoke_vignette()      # first child, so it stays behind every card
 	hud_root = Control.new()
 	hud_root.set_anchors_preset(Control.PRESET_FULL_RECT)
@@ -201,6 +254,7 @@ func _process(delta: float) -> void:
 	_tick_objective_checklist(dt)
 	_tick_scramble_timer(dt)
 	_tick_scba_pass_pill(dt)
+	_tick_tactical_ops_poll(dt)
 
 
 func _unhandled_input(event: InputEvent) -> void:
@@ -976,6 +1030,7 @@ func _apply_hud_mode() -> void:
 	_sync_radio_subtitle_visibility()
 	_sync_objective_checklist_visibility()
 	_refresh_scba_pass_pill()
+	_refresh_tactical_ops_chips()
 
 
 func _apply_photo_mode_visibility() -> void:
@@ -1006,6 +1061,12 @@ func _apply_photo_mode_visibility() -> void:
 		_scba_pass_panel.visible = false
 	if _roof_panel:
 		_roof_panel.visible = false
+	if _ics_panel:
+		_ics_panel.visible = false
+	if _flow_panel:
+		_flow_panel.visible = false
+	if _rig_panel:
+		_rig_panel.visible = false
 	if _photo_bar_panel:
 		_photo_bar_panel.visible = _photo_mode and not _photo_bar_hidden
 	_photo_transitioning = false
@@ -1118,6 +1179,9 @@ func clear_radio_subtitle() -> void:
 	_radio_sub_timer = 0.0
 	if _radio_sub_panel != null:
 		_radio_sub_panel.visible = false
+	if _capture_mode:
+		_quiet_ops_suppressed = true
+		_refresh_tactical_ops_chips()
 
 
 func is_radio_subtitle_visible() -> bool:
@@ -1256,6 +1320,7 @@ func set_hud_visible(v: bool) -> void:
 	_sync_radio_subtitle_visibility()
 	_sync_objective_checklist_visibility()
 	_refresh_scba_pass_pill()
+	_refresh_tactical_ops_chips()
 
 
 # =============================================================================
@@ -1571,38 +1636,210 @@ func _tick_scramble_timer(dt: float) -> void:
 
 
 # =============================================================================
-# V15F LIVE SCBA / BREATH-RATE / PASS / ROOF-SOUNDING STATUS PILL
-# Bottom-center micro-strip strictly above the keybar (y ~ 866..896 on 1600×960),
-# with ZERO overlap against the minimap (x<=490), the TIC PIP (x>=1238, y>=598),
-# or the ReadingSmokeSizeUpHUD corridor (x=[1250..1586], y=[248..586]).
+# V15F / V17 LIVE SCBA / BREATH-RATE / PASS / ROOF-SOUNDING & ICS OPS STRIP
+# Bottom-center vertical stack cleanly clear of the bottom-right [F8] Service
+# Record badge (offset_right = -340), the bottom transient [E] prompt (y=-48..-16),
+# the top-right radar / Reading Smoke / FLIR TIC column, and left cards!
+#   Row 1 (top):    Roof Sounding & Structural Reserve Strip (SOLID / SPONGY / CRITICAL)
+#   Row 2 (middle): Live ICS Strategy Chip (OFFENSIVE / TRANSITIONAL / DEFENSIVE) + Nozzle/Pump Flow
+#   Row 3 (bottom): SCBA PSI / Breath-Rate / PASS Status Strip
 # =============================================================================
 
 func _build_scba_pass_pill() -> void:
-	# V15 AAA HUD redesign: the minimap moved to TOP-RIGHT, so the bottom-left
-	# corridor is now 100% clean. The SCBA / Roof-Sounding micro-strip now sits
-	# cleanly centered at y=[-88..-58] just above the transient interaction prompt pill.
+	_scba_pass_stack = VBoxContainer.new()
+	_scba_pass_stack.name = "BottomCenterTacticalStack"
+	_scba_pass_stack.anchor_left = 0.0
+	_scba_pass_stack.anchor_right = 1.0
+	_scba_pass_stack.anchor_top = 1.0
+	_scba_pass_stack.anchor_bottom = 1.0
+	_scba_pass_stack.grow_vertical = Control.GROW_DIRECTION_BEGIN
+	_scba_pass_stack.offset_left = 340.0
+	_scba_pass_stack.offset_right = -340.0
+	_scba_pass_stack.offset_top = -148.0
+	_scba_pass_stack.offset_bottom = -54.0
+	_scba_pass_stack.alignment = BoxContainer.ALIGNMENT_END
+	_scba_pass_stack.add_theme_constant_override("separation", 5)
+	_scba_pass_stack.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	hud_root.add_child(_scba_pass_stack)
+
+	# Row 1: Dedicated Roof Sounding & Structural Reserve Strip (zero horizontal overlap w/ SCBA or [F8] badge!)
+	_roof_row = HBoxContainer.new()
+	_roof_row.name = "RoofSoundingRow"
+	_roof_row.alignment = BoxContainer.ALIGNMENT_CENTER
+	_roof_row.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_scba_pass_stack.add_child(_roof_row)
+
+	_roof_style = _panel_style(Color(0.05, 0.16, 0.10, 0.86), Color(0.30, 0.95, 0.61, 0.72))
+	_roof_style.border_width_left = 4
+	_roof_style.set_corner_radius_all(8)
+	_roof_style.content_margin_left = 12
+	_roof_style.content_margin_right = 12
+	_roof_style.content_margin_top = 4
+	_roof_style.content_margin_bottom = 4
+
+	_roof_panel = PanelContainer.new()
+	_roof_panel.name = "RoofSoundingStrip"
+	_roof_panel.add_theme_stylebox_override("panel", _roof_style)
+	_roof_panel.visible = false
+	_roof_panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_roof_row.add_child(_roof_panel)
+
+	var roof_hb := HBoxContainer.new()
+	roof_hb.add_theme_constant_override("separation", 10)
+	roof_hb.alignment = BoxContainer.ALIGNMENT_CENTER
+	roof_hb.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_roof_panel.add_child(roof_hb)
+
+	_roof_label = Label.new()
+	_roof_label.text = ""
+	_roof_label.add_theme_font_size_override("font_size", 12)
+	_roof_label.add_theme_color_override("font_color", Color(0.90, 0.99, 0.94))
+	_roof_label.add_theme_color_override("font_outline_color", Color(0.0, 0.0, 0.0, 0.75))
+	_roof_label.add_theme_constant_override("outline_size", 3)
+	_roof_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	roof_hb.add_child(_roof_label)
+
+	_roof_reserve_bar = ProgressBar.new()
+	_roof_reserve_bar.name = "StructuralReserveBar"
+	_roof_reserve_bar.max_value = 100.0
+	_roof_reserve_bar.value = 100.0
+	_roof_reserve_bar.step = 0.0
+	_roof_reserve_bar.show_percentage = false
+	_roof_reserve_bar.custom_minimum_size = Vector2(64.0, 5.0)
+	_roof_reserve_bar.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	_roof_reserve_bar.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_roof_reserve_bar.visible = false
+	var rbar_bg := StyleBoxFlat.new()
+	rbar_bg.bg_color = Color(1.0, 1.0, 1.0, 0.14)
+	rbar_bg.set_corner_radius_all(2)
+	_roof_reserve_fill = rbar_bg.duplicate()
+	_roof_reserve_fill.bg_color = COL_EMERALD
+	_roof_reserve_bar.add_theme_stylebox_override("background", rbar_bg)
+	_roof_reserve_bar.add_theme_stylebox_override("fill", _roof_reserve_fill)
+	_roof_reserve_bar.add_theme_font_size_override("font_size", 1)
+	roof_hb.add_child(_roof_reserve_bar)
+
+	# Row 2: Subtle Live ICS Strategy Chip & Nozzle/Pump Flow Readout (hidden when idle / Photo Mode / quiet HUD)
+	_tactical_ops_row = HBoxContainer.new()
+	_tactical_ops_row.name = "LiveIcsFlowRow"
+	_tactical_ops_row.alignment = BoxContainer.ALIGNMENT_CENTER
+	_tactical_ops_row.add_theme_constant_override("separation", 7)
+	_tactical_ops_row.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_scba_pass_stack.add_child(_tactical_ops_row)
+
+	_ics_style = _panel_style(Color(0.045, 0.055, 0.072, 0.80), Color(0.30, 0.95, 0.61, 0.68))
+	_ics_style.border_width_left = 3
+	_ics_style.set_corner_radius_all(7)
+	_ics_style.content_margin_left = 10
+	_ics_style.content_margin_right = 10
+	_ics_style.content_margin_top = 3
+	_ics_style.content_margin_bottom = 3
+
+	_ics_panel = PanelContainer.new()
+	_ics_panel.name = "LiveIcsStrategyChip"
+	_ics_panel.add_theme_stylebox_override("panel", _ics_style)
+	_ics_panel.visible = false
+	_ics_panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_tactical_ops_row.add_child(_ics_panel)
+
+	_ics_label = Label.new()
+	_ics_label.text = "ICS · OFFENSIVE"
+	_ics_label.add_theme_font_size_override("font_size", 11)
+	_ics_label.add_theme_color_override("font_color", COL_EMERALD)
+	_ics_label.add_theme_color_override("font_outline_color", Color(0.0, 0.0, 0.0, 0.65))
+	_ics_label.add_theme_constant_override("outline_size", 2)
+	_ics_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_ics_panel.add_child(_ics_label)
+
+	_flow_style = _panel_style(Color(0.045, 0.055, 0.072, 0.80), Color(0.24, 0.92, 1.0, 0.62))
+	_flow_style.border_width_left = 3
+	_flow_style.set_corner_radius_all(7)
+	_flow_style.content_margin_left = 10
+	_flow_style.content_margin_right = 10
+	_flow_style.content_margin_top = 3
+	_flow_style.content_margin_bottom = 3
+
+	_flow_panel = PanelContainer.new()
+	_flow_panel.name = "LiveNozzlePumpFlowChip"
+	_flow_panel.add_theme_stylebox_override("panel", _flow_style)
+	_flow_panel.visible = false
+	_flow_panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_tactical_ops_row.add_child(_flow_panel)
+
+	_flow_label = Label.new()
+	_flow_label.text = "FLOW 0 GPM"
+	_flow_label.add_theme_font_size_override("font_size", 11)
+	_flow_label.add_theme_color_override("font_color", COL_CYAN)
+	_flow_label.add_theme_color_override("font_outline_color", Color(0.0, 0.0, 0.0, 0.65))
+	_flow_label.add_theme_constant_override("outline_size", 2)
+	_flow_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_flow_panel.add_child(_flow_label)
+
+	# Subtle optional Engine 9 Tank-Water (500 GAL) & Suspension/Pump Status chip (only when inside/near E9!)
+	_rig_style = _panel_style(Color(0.045, 0.055, 0.072, 0.78), Color(0.24, 0.92, 1.0, 0.58))
+	_rig_style.border_width_left = 3
+	_rig_style.set_corner_radius_all(7)
+	_rig_style.content_margin_left = 10
+	_rig_style.content_margin_right = 10
+	_rig_style.content_margin_top = 3
+	_rig_style.content_margin_bottom = 3
+
+	_rig_panel = PanelContainer.new()
+	_rig_panel.name = "Engine9RigStatusChip"
+	_rig_panel.add_theme_stylebox_override("panel", _rig_style)
+	_rig_panel.visible = false
+	_rig_panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_tactical_ops_row.add_child(_rig_panel)
+
+	var rig_hb := HBoxContainer.new()
+	rig_hb.add_theme_constant_override("separation", 8)
+	rig_hb.alignment = BoxContainer.ALIGNMENT_CENTER
+	rig_hb.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_rig_panel.add_child(rig_hb)
+
+	_rig_label = Label.new()
+	_rig_label.text = "E9 TANK 100% (500 GAL)"
+	_rig_label.add_theme_font_size_override("font_size", 11)
+	_rig_label.add_theme_color_override("font_color", Color(0.88, 0.96, 1.0))
+	_rig_label.add_theme_color_override("font_outline_color", Color(0.0, 0.0, 0.0, 0.65))
+	_rig_label.add_theme_constant_override("outline_size", 2)
+	_rig_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	rig_hb.add_child(_rig_label)
+
+	_rig_tank_bar = ProgressBar.new()
+	_rig_tank_bar.name = "Engine9TankBar"
+	_rig_tank_bar.max_value = 100.0
+	_rig_tank_bar.value = 100.0
+	_rig_tank_bar.step = 0.0
+	_rig_tank_bar.show_percentage = false
+	_rig_tank_bar.custom_minimum_size = Vector2(44.0, 4.0)
+	_rig_tank_bar.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	_rig_tank_bar.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	var tbar_bg := StyleBoxFlat.new()
+	tbar_bg.bg_color = Color(1.0, 1.0, 1.0, 0.14)
+	tbar_bg.set_corner_radius_all(2)
+	_rig_tank_fill = tbar_bg.duplicate()
+	_rig_tank_fill.bg_color = COL_CYAN
+	_rig_tank_bar.add_theme_stylebox_override("background", tbar_bg)
+	_rig_tank_bar.add_theme_stylebox_override("fill", _rig_tank_fill)
+	_rig_tank_bar.add_theme_font_size_override("font_size", 1)
+	rig_hb.add_child(_rig_tank_bar)
+
+	# Row 3: SCBA PSI / Breath-Rate / PASS Status Strip (kept under _scba_pass_anchor for compatibility)
 	_scba_pass_anchor = HBoxContainer.new()
 	_scba_pass_anchor.name = "ScbaPassRoofSoundingStrip"
-	_scba_pass_anchor.anchor_left = 0.0
-	_scba_pass_anchor.anchor_right = 1.0
-	_scba_pass_anchor.anchor_top = 1.0
-	_scba_pass_anchor.anchor_bottom = 1.0
-	_scba_pass_anchor.offset_left = 380.0
-	_scba_pass_anchor.offset_right = -380.0
-	_scba_pass_anchor.offset_top = -88.0
-	_scba_pass_anchor.offset_bottom = -58.0
 	_scba_pass_anchor.alignment = BoxContainer.ALIGNMENT_CENTER
 	_scba_pass_anchor.add_theme_constant_override("separation", 8)
 	_scba_pass_anchor.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	hud_root.add_child(_scba_pass_anchor)
+	_scba_pass_stack.add_child(_scba_pass_anchor)
 
 	_scba_pass_style = _panel_style(Color(0.05, 0.08, 0.12, 0.82), Color(0.30, 0.95, 0.61, 0.62))
 	_scba_pass_style.border_width_left = 4
-	_scba_pass_style.set_corner_radius_all(9)
+	_scba_pass_style.set_corner_radius_all(8)
 	_scba_pass_style.content_margin_left = 12
 	_scba_pass_style.content_margin_right = 12
-	_scba_pass_style.content_margin_top = 5
-	_scba_pass_style.content_margin_bottom = 5
+	_scba_pass_style.content_margin_top = 4
+	_scba_pass_style.content_margin_bottom = 4
 
 	_scba_pass_panel = PanelContainer.new()
 	_scba_pass_panel.name = "ScbaPassStatusPill"
@@ -1620,41 +1857,155 @@ func _build_scba_pass_pill() -> void:
 	_scba_pass_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	_scba_pass_panel.add_child(_scba_pass_label)
 
-	_roof_style = _panel_style(Color(0.05, 0.16, 0.10, 0.82), Color(0.30, 0.95, 0.61, 0.62))
-	_roof_style.border_width_left = 4
-	_roof_style.set_corner_radius_all(9)
-	_roof_style.content_margin_left = 12
-	_roof_style.content_margin_right = 12
-	_roof_style.content_margin_top = 5
-	_roof_style.content_margin_bottom = 5
 
-	_roof_panel = PanelContainer.new()
-	_roof_panel.name = "RoofSoundingStrip"
-	_roof_panel.add_theme_stylebox_override("panel", _roof_style)
-	_roof_panel.visible = false
-	_roof_panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	_scba_pass_anchor.add_child(_roof_panel)
-
-	_roof_label = Label.new()
-	_roof_label.text = ""
-	_roof_label.add_theme_font_size_override("font_size", 12)
-	_roof_label.add_theme_color_override("font_color", Color(0.90, 0.99, 0.94))
-	_roof_label.add_theme_color_override("font_outline_color", Color(0.0, 0.0, 0.0, 0.70))
-	_roof_label.add_theme_constant_override("outline_size", 3)
-	_roof_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	_roof_panel.add_child(_roof_label)
-
-
-## V15F — Feeds the bottom-center SCBA / Breath-Rate / PASS / Roof-Sounding status pill.
+## V15F — Feeds the bottom-center SCBA / Breath-Rate / PASS / Roof-Sounding status strip.
 ## All keys optional; omitted keys keep their last value.
 ##   on_air (bool), air_psi (float 0..4500), breath_rate_bpm (float), exertion_01 (float 0..1),
 ##   pass_state (String: "OFF" | "ARMED" | "PRE_ALARM" | "FULL_ALARM"), vibralert (bool),
-##   roof_sounding_text (String; "" hides the strip), roof_sounding_severity (String: "" | "solid" | "spongy" | "critical").
+##   roof_sounding_text (String; "" hides the strip), roof_sounding_severity (String: "" | "solid" | "spongy" | "critical"),
+##   structural_reserve_pct (float 0..100; <0 hides bar).
 func update_scba_pass_status(info: Dictionary) -> void:
-	for key in ["on_air", "air_psi", "breath_rate_bpm", "exertion_01", "pass_state", "vibralert", "roof_sounding_text", "roof_sounding_severity"]:
+	for key in ["on_air", "air_psi", "breath_rate_bpm", "exertion_01", "pass_state", "vibralert", "roof_sounding_text", "roof_sounding_severity", "structural_reserve_pct"]:
 		if info.has(key):
 			_scba_pass_state[key] = info[key]
+	if info.has("ics_strategy"):
+		set_ics_strategy(str(info["ics_strategy"]))
+	if info.has("flow_gpm"):
+		set_nozzle_pump_flow(float(info["flow_gpm"]), float(info.get("pump_psi", 0.0)), str(info.get("flow_source", "")))
 	_refresh_scba_pass_pill()
+
+
+## Compatibility alias preserved for external callers invoking set_scba_pass_state().
+func set_scba_pass_state(info: Dictionary) -> void:
+	update_scba_pass_status(info)
+
+
+## Sets the Roof Sounding & Structural Reserve Strip cleanly ("solid" | "spongy" | "critical" | "" to hide).
+func set_roof_sounding_status(verdict: String, reserve_pct: float = -1.0, custom_text: String = "") -> void:
+	var sev := verdict.strip_edges().to_lower()
+	var txt := custom_text.strip_edges()
+	if txt.is_empty() and not sev.is_empty():
+		match sev:
+			"critical", "evacuate", "collapse":
+				sev = "critical"
+				txt = "CRITICAL — EVACUATE COLLAPSE ZONE"
+			"spongy", "warning", "weak":
+				sev = "spongy"
+				txt = "ROOF DECK: SPONGY"
+			_:
+				sev = "solid"
+				txt = "ROOF DECK: SOLID"
+	_scba_pass_state["roof_sounding_text"] = txt
+	_scba_pass_state["roof_sounding_severity"] = sev
+	_scba_pass_state["structural_reserve_pct"] = reserve_pct
+	_refresh_scba_pass_pill()
+
+
+## Sets the subtle Live ICS Strategy chip ("OFFENSIVE" | "TRANSITIONAL" | "DEFENSIVE" | "" to hide).
+func set_ics_strategy(strategy: String) -> void:
+	var norm := strategy.strip_edges().to_upper()
+	if norm.is_empty():
+		_ics_strategy = ""
+		_ics_override_active = false
+	elif norm in ["OFFENSIVE", "TRANSITIONAL", "DEFENSIVE"]:
+		_ics_strategy = norm
+		_ics_override_active = true
+		_quiet_ops_suppressed = false
+	else:
+		_ics_strategy = norm
+		_ics_override_active = true
+		_quiet_ops_suppressed = false
+	_refresh_tactical_ops_chips()
+
+
+## Sets the subtle Live Nozzle / Pump Flow chip (flow_gpm <= 0.5 hides it cleanly).
+func set_nozzle_pump_flow(flow_gpm: float, pump_psi: float = 0.0, source: String = "") -> void:
+	if flow_gpm <= 0.5:
+		_flow_gpm = 0.0
+		_flow_psi = 0.0
+		_flow_source = ""
+		_flow_override_active = false
+	else:
+		_flow_gpm = flow_gpm
+		_flow_psi = maxf(0.0, pump_psi)
+		_flow_source = source.strip_edges().to_upper()
+		_flow_override_active = true
+		_quiet_ops_suppressed = false
+	_refresh_tactical_ops_chips()
+
+
+## Sets the subtle optional Engine 9 Tank-Water % (500 GAL) & Suspension/Pump status chip.
+## Pass {"visible": false} or call clear_engine9_status() to hide and resume auto-proximity sensing.
+func set_engine9_status(info: Dictionary) -> void:
+	if info.is_empty() or (info.has("visible") and not bool(info["visible"])):
+		clear_engine9_status()
+		return
+	_rig_override_active = true
+	_rig_visible_state = true
+	_quiet_ops_suppressed = false
+	if info.has("tank_cap_gal"):
+		_rig_tank_cap_gal = maxf(1.0, float(info["tank_cap_gal"]))
+	if info.has("tank_gal"):
+		_rig_tank_gal = clampf(float(info["tank_gal"]), 0.0, _rig_tank_cap_gal)
+	if info.has("pump_engaged"):
+		_rig_pump_engaged = bool(info["pump_engaged"])
+	if info.has("pump_psi"):
+		_rig_pump_psi = maxf(0.0, float(info["pump_psi"]))
+	if info.has("hydrant_supply"):
+		_rig_hydrant_supply = bool(info["hydrant_supply"])
+	if info.has("driving"):
+		_rig_driving = bool(info["driving"])
+	if info.has("roll_deg"):
+		_rig_roll_deg = float(info["roll_deg"])
+	if info.has("pitch_deg"):
+		_rig_pitch_deg = float(info["pitch_deg"])
+	if info.has("slosh_pct"):
+		_rig_slosh_pct = clampf(float(info["slosh_pct"]), 0.0, 100.0)
+	if info.has("static_ride_lift_m"):
+		_rig_ride_lift_cm = float(info["static_ride_lift_m"]) * 100.0
+	_refresh_tactical_ops_chips()
+
+
+func clear_engine9_status() -> void:
+	_rig_override_active = false
+	_rig_visible_state = false
+	_refresh_tactical_ops_chips()
+
+
+func is_engine9_status_visible() -> bool:
+	return _rig_panel != null and _rig_panel.visible and (hud_root == null or hud_root.visible)
+
+
+## Combined updater for Live ICS Strategy, Nozzle/Pump Flow, Roof Sounding & optional Engine 9 Rig Status.
+func update_tactical_ops(info: Dictionary) -> void:
+	if info.has("ics_strategy"):
+		set_ics_strategy(str(info["ics_strategy"]))
+	if info.has("flow_gpm"):
+		set_nozzle_pump_flow(float(info["flow_gpm"]), float(info.get("pump_psi", 0.0)), str(info.get("flow_source", "")))
+	if info.has("engine9_status") and info["engine9_status"] is Dictionary:
+		set_engine9_status(info["engine9_status"] as Dictionary)
+	if info.has("roof_sounding_text") or info.has("roof_sounding_severity") or info.has("structural_reserve_pct"):
+		update_scba_pass_status(info)
+
+
+func clear_tactical_ops() -> void:
+	_ics_strategy = ""
+	_ics_override_active = false
+	_flow_gpm = 0.0
+	_flow_psi = 0.0
+	_flow_source = ""
+	_flow_override_active = false
+	_rig_override_active = false
+	_rig_visible_state = false
+	_refresh_tactical_ops_chips()
+
+
+func is_ics_strategy_visible() -> bool:
+	return _ics_panel != null and _ics_panel.visible and (hud_root == null or hud_root.visible)
+
+
+func is_flow_readout_visible() -> bool:
+	return _flow_panel != null and _flow_panel.visible and (hud_root == null or hud_root.visible)
 
 
 func _refresh_scba_pass_pill() -> void:
@@ -1696,43 +2047,350 @@ func _refresh_scba_pass_pill() -> void:
 
 	var roof_text := str(_scba_pass_state.get("roof_sounding_text", "")).strip_edges()
 	var roof_sev := str(_scba_pass_state.get("roof_sounding_severity", "")).strip_edges().to_lower()
-	var show_roof := roof_text != "" and not _photo_mode and hud_on
+	var reserve_pct := float(_scba_pass_state.get("structural_reserve_pct", -1.0))
+	var show_roof := (roof_text != "" or reserve_pct >= 0.0) and not _photo_mode and hud_on
 	_roof_panel.visible = show_roof
 	if show_roof:
+		if roof_sev == "" and reserve_pct >= 0.0:
+			roof_sev = "critical" if reserve_pct <= 28.0 else ("spongy" if reserve_pct <= 62.0 else "solid")
 		var sev_accent := COL_EMERALD
-		var sev_bg := Color(0.05, 0.16, 0.10, 0.84)
-		var sev_txt := Color(0.90, 1.0, 0.94)
+		var sev_bg := Color(0.04, 0.14, 0.09, 0.86)
+		var sev_txt := Color(0.88, 1.0, 0.94)
+		var display_txt := roof_text
 		match roof_sev:
-			"spongy":
+			"spongy", "warning", "weak":
+				roof_sev = "spongy"
 				sev_accent = COL_AMBER
-				sev_bg = Color(0.20, 0.14, 0.03, 0.86)
+				sev_bg = Color(0.20, 0.13, 0.03, 0.88)
 				sev_txt = Color(1.0, 0.94, 0.72)
-			"critical":
+				if display_txt.is_empty():
+					display_txt = "ROOF DECK: SPONGY"
+			"critical", "evacuate", "collapse":
+				roof_sev = "critical"
 				sev_accent = COL_CRIMSON
-				sev_bg = Color(0.28, 0.04, 0.04, 0.88)
-				sev_txt = Color(1.0, 0.86, 0.80)
+				sev_bg = Color(0.30, 0.04, 0.04, 0.92)
+				sev_txt = Color(1.0, 0.90, 0.84)
+				if display_txt.is_empty():
+					display_txt = "CRITICAL — EVACUATE COLLAPSE ZONE"
+				elif not ("EVACUATE" in display_txt.to_upper()) and not ("BACK OFF" in display_txt.to_upper()):
+					display_txt = "CRITICAL — EVACUATE COLLAPSE ZONE · " + display_txt
 			_:
+				roof_sev = "solid"
 				sev_accent = COL_EMERALD
-				sev_bg = Color(0.05, 0.16, 0.10, 0.84)
+				sev_bg = Color(0.04, 0.14, 0.09, 0.86)
 				sev_txt = Color(0.88, 1.0, 0.94)
+				if display_txt.is_empty():
+					display_txt = "ROOF DECK: SOLID"
+		if reserve_pct >= 0.0:
+			var r_clamped := clampf(reserve_pct, 0.0, 100.0)
+			if not ("%" in display_txt):
+				display_txt += "  ·  RESERVE %d%%" % roundi(r_clamped)
+			if _roof_reserve_bar != null:
+				_roof_reserve_bar.visible = true
+				_roof_reserve_bar.value = r_clamped
+				_roof_reserve_fill.bg_color = sev_accent
+		elif _roof_reserve_bar != null:
+			_roof_reserve_bar.visible = false
+
 		_roof_style.bg_color = Color(sev_bg.r, sev_bg.g, sev_bg.b, _glass_alpha(sev_bg.a))
-		_roof_style.border_color = Color(sev_accent.r, sev_accent.g, sev_accent.b, 0.78)
+		_roof_style.border_color = Color(sev_accent.r, sev_accent.g, sev_accent.b, 0.88)
 		_roof_label.add_theme_color_override("font_color", sev_txt)
-		_roof_label.text = roof_text
+		_roof_label.text = display_txt
+		if roof_sev != "critical":
+			_roof_flash_t = 0.0
+			_roof_panel.modulate = Color.WHITE
+
+
+func _refresh_tactical_ops_chips() -> void:
+	if _ics_panel == null or _flow_panel == null:
+		return
+	var hud_on := (hud_root == null or hud_root.visible) and (not _photo_mode) and (not _quiet_ops_suppressed)
+	var show_ics := hud_on and (not _ics_strategy.is_empty())
+	_ics_panel.visible = show_ics
+	if show_ics:
+		var col := COL_EMERALD
+		var bg := Color(0.045, 0.068, 0.062, 0.82)
+		match _ics_strategy:
+			"TRANSITIONAL":
+				col = COL_AMBER
+				bg = Color(0.14, 0.10, 0.035, 0.84)
+			"DEFENSIVE":
+				col = COL_CRIMSON
+				bg = Color(0.22, 0.045, 0.045, 0.86)
+			_:
+				col = COL_EMERALD
+				bg = Color(0.04, 0.11, 0.075, 0.82)
+		_ics_style.bg_color = Color(bg.r, bg.g, bg.b, _glass_alpha(bg.a))
+		_ics_style.border_color = Color(col.r, col.g, col.b, 0.78)
+		_ics_label.add_theme_color_override("font_color", col)
+		_ics_label.text = "ICS · %s" % _ics_strategy
+
+	var show_flow := hud_on and (_flow_gpm > 0.5)
+	_flow_panel.visible = show_flow
+	if show_flow:
+		var prefix := _flow_source if not _flow_source.is_empty() else "FLOW"
+		var psi_txt := (" · %d PSI" % roundi(_flow_psi)) if _flow_psi > 1.0 else ""
+		_flow_label.text = "%s %d GPM%s" % [prefix, roundi(_flow_gpm), psi_txt]
+		var fcol := COL_CYAN if _flow_gpm < 300.0 else COL_EMERALD
+		_flow_style.bg_color = Color(0.045, 0.060, 0.082, _glass_alpha(0.82))
+		_flow_style.border_color = Color(fcol.r, fcol.g, fcol.b, 0.74)
+		_flow_label.add_theme_color_override("font_color", fcol)
+
+	if _rig_panel != null:
+		var show_rig := hud_on and _rig_visible_state
+		_rig_panel.visible = show_rig
+		if show_rig:
+			var tank_pct := clampf((_rig_tank_gal / maxf(_rig_tank_cap_gal, 1.0)) * 100.0, 0.0, 100.0)
+			var tank_col := COL_CYAN if tank_pct >= 50.0 else (COL_AMBER if tank_pct >= 20.0 else COL_CRIMSON)
+			var pump_txt := ""
+			if _rig_pump_engaged:
+				pump_txt = ("PUMP %d PSI" % roundi(_rig_pump_psi)) if _rig_pump_psi > 5.0 else "PUMP ENGAGED"
+			elif _rig_hydrant_supply:
+				pump_txt = "HYD SUPPLY"
+			elif _rig_driving:
+				pump_txt = "ROAD"
+			else:
+				pump_txt = "PUMP IDLE"
+
+			var susp_txt := ""
+			var high_roll := absf(_rig_roll_deg) >= 3.0 or _rig_slosh_pct >= 62.0
+			if _rig_driving or absf(_rig_roll_deg) >= 0.8 or absf(_rig_pitch_deg) >= 0.8 or _rig_slosh_pct >= 18.0:
+				if _rig_slosh_pct >= 22.0:
+					susp_txt = "ROLL %.1f° · SLOSH %d%%" % [absf(_rig_roll_deg), roundi(_rig_slosh_pct)]
+				elif absf(_rig_roll_deg) >= 0.8 or absf(_rig_pitch_deg) >= 0.8:
+					susp_txt = "SUSP R%.1f° P%.1f°" % [absf(_rig_roll_deg), absf(_rig_pitch_deg)]
+				else:
+					susp_txt = "SUSP LEVEL"
+			elif _rig_ride_lift_cm >= 0.6:
+				susp_txt = "RIDE +%.1fcm" % _rig_ride_lift_cm
+
+			var txt := "TANK %d%% (%d/%d GAL)  ·  %s" % [
+				roundi(tank_pct), roundi(_rig_tank_gal), roundi(_rig_tank_cap_gal), pump_txt
+			]
+			if not susp_txt.is_empty():
+				txt += "  ·  " + susp_txt
+			_rig_label.text = txt
+			var accent := COL_CRIMSON if tank_pct < 20.0 else (COL_AMBER if (tank_pct < 50.0 or high_roll) else (COL_EMERALD if _rig_pump_engaged else COL_CYAN))
+			_rig_style.bg_color = Color(0.045, 0.055, 0.072, _glass_alpha(0.78))
+			_rig_style.border_color = Color(accent.r, accent.g, accent.b, 0.72)
+			_rig_label.add_theme_color_override("font_color", Color(1.0, 0.86, 0.62) if (tank_pct < 20.0 or high_roll) else Color(0.88, 0.96, 1.0))
+			if _rig_tank_bar != null:
+				_rig_tank_bar.value = tank_pct
+				_rig_tank_fill.bg_color = tank_col
+
+
+func _resolve_ops_siblings() -> void:
+	if _ops_siblings_checked:
+		return
+	var par := get_parent()
+	if par == null:
+		return
+	_ops_siblings_checked = true
+	var fe: Variant = par.get("fire_engine")
+	if fe is Node and is_instance_valid(fe):
+		_sib_fire_engine = fe as Node
+	var pp: Variant = par.get("pump_panel")
+	if pp is Node and is_instance_valid(pp):
+		_sib_pump_panel = pp as Node
+	var mh: Variant = par.get("hose_system")
+	if not (mh is Node and is_instance_valid(mh)):
+		mh = par.get("modular_hose")
+	if mh is Node and is_instance_valid(mh):
+		_sib_modular_hose = mh as Node
+	var ico: Variant = par.get("cmd_orders")
+	if not (ico is Node and is_instance_valid(ico)):
+		ico = par.get("ic_orders")
+	if ico is Node and is_instance_valid(ico):
+		_sib_ic_orders = ico as Node
+	var rs: Variant = par.get("roof_sounding")
+	if rs is Node and is_instance_valid(rs):
+		_sib_roof_sounding = rs as Node
+	var e9: Variant = par.get("engine9")
+	if e9 is Node and is_instance_valid(e9):
+		_sib_engine9 = e9 as Node
+	var pl: Variant = par.get("player")
+	if pl is Node and is_instance_valid(pl):
+		_sib_player = pl as Node
+	if _sib_ic_orders == null or _sib_roof_sounding == null or _sib_modular_hose == null or _sib_engine9 == null:
+		for ch in par.get_children():
+			if _sib_ic_orders == null and ch.has_method("get_ics_summary"):
+				_sib_ic_orders = ch
+			elif _sib_roof_sounding == null and ch.has_method("get_structural_integrity_state"):
+				_sib_roof_sounding = ch
+			elif _sib_modular_hose == null and ch.has_method("get_nozzle_telemetry_data"):
+				_sib_modular_hose = ch
+			elif _sib_engine9 == null and ch.has_method("get_suspension_state"):
+				_sib_engine9 = ch
+
+
+func _tick_tactical_ops_poll(dt: float) -> void:
+	# Quiet in capture runs & Photo Mode unless explicitly driven via public setters
+	if _capture_mode or _photo_mode or _quiet_ops_suppressed:
+		return
+	if hud_root != null and not hud_root.visible:
+		return
+	_ops_poll_accum += dt
+	if _ops_poll_accum < 0.25:
+		return
+	_ops_poll_accum = 0.0
+	_resolve_ops_siblings()
+
+	var dirty := false
+	if not _ics_override_active:
+		var next_ics := ""
+		# 1. Authoritative ICS Strategy from IncidentCommandOrders when active
+		if is_instance_valid(_sib_ic_orders) and _sib_ic_orders.has_method("get_ics_summary"):
+			var ics_sum: Dictionary = _sib_ic_orders.call("get_ics_summary")
+			if bool(ics_sum.get("active", false)):
+				var s_raw := str(ics_sum.get("strategy", "")).strip_edges().to_upper()
+				if "DEFENSIVE" in s_raw:
+					next_ics = "DEFENSIVE"
+				elif "TRANSITIONAL" in s_raw:
+					next_ics = "TRANSITIONAL"
+				elif "OFFENSIVE" in s_raw:
+					next_ics = "OFFENSIVE"
+		# 2. Fallback to live fire + structural integrity recommendation when fire is active
+		if next_ics.is_empty() and is_instance_valid(_sib_fire_engine) and _sib_fire_engine.has_method("get_fire_status"):
+			var fs: Dictionary = _sib_fire_engine.call("get_fire_status")
+			if bool(fs.get("active", false)) and not bool(fs.get("extinguished", false)):
+				var roof_sev := str(_scba_pass_state.get("roof_sounding_severity", "")).to_lower()
+				if roof_sev == "critical" or bool(fs.get("flashover", false)) or bool(fs.get("backdraft_primed", false)):
+					next_ics = "DEFENSIVE"
+				elif float(fs.get("temp_upper_c", 20.0)) >= 480.0 or int(fs.get("attic_cells", 0)) > 0:
+					next_ics = "TRANSITIONAL"
+				else:
+					next_ics = "OFFENSIVE"
+		if next_ics != _ics_strategy:
+			_ics_strategy = next_ics
+			dirty = true
+
+	# Auto-enrich Structural Reserve % on the Roof Sounding strip when RoofSoundingAndCollapse is active
+	if is_instance_valid(_sib_roof_sounding) and _sib_roof_sounding.has_method("get_structural_integrity_state"):
+		var rst: Dictionary = _sib_roof_sounding.call("get_structural_integrity_state")
+		if bool(rst.get("active", false)):
+			var res_pct := clampf(float(rst.get("min_reserve_ratio", 1.0)) * 100.0, 0.0, 100.0)
+			var ev_ord := bool(rst.get("evacuate_ordered", false))
+			var roof_showing := not str(_scba_pass_state.get("roof_sounding_text", "")).strip_edges().is_empty()
+			if roof_showing or ev_ord:
+				var prev_res := float(_scba_pass_state.get("structural_reserve_pct", -1.0))
+				if absf(res_pct - prev_res) >= 1.0 or (ev_ord and not roof_showing):
+					_scba_pass_state["structural_reserve_pct"] = res_pct
+					if ev_ord and not roof_showing:
+						_scba_pass_state["roof_sounding_severity"] = "critical"
+						_scba_pass_state["roof_sounding_text"] = "CRITICAL — EVACUATE COLLAPSE ZONE"
+					_refresh_scba_pass_pill()
+
+	if not _flow_override_active:
+		var gpm := 0.0
+		var psi := 0.0
+		var src := ""
+		if is_instance_valid(_sib_modular_hose) and _sib_modular_hose.has_method("get_nozzle_telemetry_data"):
+			var nt: Dictionary = _sib_modular_hose.call("get_nozzle_telemetry_data")
+			if bool(nt.get("flowing", false)) and float(nt.get("gpm", 0.0)) > 1.0:
+				gpm = float(nt.get("gpm", 0.0))
+				psi = float(nt.get("psi", 0.0))
+				src = "NOZZLE"
+		if gpm <= 1.0 and is_instance_valid(_sib_pump_panel):
+			var pgpm_v: Variant = _sib_pump_panel.get("total_gpm")
+			var pgpm := float(pgpm_v) if pgpm_v != null else 0.0
+			if pgpm > 1.0:
+				gpm = pgpm
+				var mpsi_v: Variant = _sib_pump_panel.get("master_discharge_psi")
+				psi = float(mpsi_v) if mpsi_v != null else 0.0
+				src = "PUMP"
+		if absf(gpm - _flow_gpm) >= 1.0 or absf(psi - _flow_psi) >= 1.0 or src != _flow_source:
+			_flow_gpm = gpm
+			_flow_psi = psi
+			_flow_source = src
+			dirty = true
+
+	# Auto-sense subtle Engine 9 Tank-Water (500 GAL) & Suspension/Pump status ONLY when inside or near Engine 9
+	if not _rig_override_active and is_instance_valid(_sib_engine9):
+		var e9_driven := bool(_sib_engine9.get("is_driven"))
+		var e9_pump := bool(_sib_engine9.get("pump_engaged"))
+		var near_e9 := e9_driven
+		if not near_e9 and is_instance_valid(_sib_player) and (_sib_engine9 is Node3D) and (_sib_player is Node3D):
+			var dist_e9 := (_sib_player as Node3D).global_position.distance_to((_sib_engine9 as Node3D).global_position)
+			near_e9 = dist_e9 <= (24.0 if e9_pump else ENGINE9_NEAR_M)
+		if near_e9:
+			var t_gal := ENGINE9_TANK_CAP_GAL
+			if _sib_engine9.has_method("get_tank_water_gallons"):
+				t_gal = float(_sib_engine9.call("get_tank_water_gallons"))
+			elif is_instance_valid(_sib_pump_panel):
+				var tg_v: Variant = _sib_pump_panel.get("tank_gal")
+				if tg_v != null:
+					t_gal = float(tg_v)
+			var p_psi := 0.0
+			if is_instance_valid(_sib_pump_panel):
+				var mp_v: Variant = _sib_pump_panel.get("master_discharge_psi")
+				if mp_v != null:
+					p_psi = float(mp_v)
+			var hyd_sup := is_instance_valid(_sib_fire_engine) and bool(_sib_fire_engine.get("hydrant_connected"))
+			var r_deg := 0.0
+			var p_deg := 0.0
+			var s_pct := 0.0
+			var lift_cm := 0.0
+			if _sib_engine9.has_method("get_suspension_state"):
+				var ss: Dictionary = _sib_engine9.call("get_suspension_state")
+				r_deg = float(ss.get("roll_deg", 0.0))
+				p_deg = float(ss.get("pitch_deg", 0.0))
+				var sl_long := absf(float(ss.get("slosh_long", 0.0)))
+				var sl_lat := absf(float(ss.get("slosh_lat", 0.0)))
+				s_pct = clampf(maxf(sl_long, sl_lat) * 100.0, 0.0, 100.0)
+				lift_cm = float(ss.get("static_ride_lift_m", 0.0)) * 100.0
+			if (not _rig_visible_state
+					or absf(t_gal - _rig_tank_gal) >= 1.0
+					or e9_pump != _rig_pump_engaged
+					or absf(p_psi - _rig_pump_psi) >= 2.0
+					or hyd_sup != _rig_hydrant_supply
+					or e9_driven != _rig_driving
+					or absf(r_deg - _rig_roll_deg) >= 0.15
+					or absf(p_deg - _rig_pitch_deg) >= 0.15
+					or absf(s_pct - _rig_slosh_pct) >= 3.0
+					or absf(lift_cm - _rig_ride_lift_cm) >= 0.2):
+				_rig_visible_state = true
+				_rig_tank_gal = clampf(t_gal, 0.0, _rig_tank_cap_gal)
+				_rig_pump_engaged = e9_pump
+				_rig_pump_psi = p_psi
+				_rig_hydrant_supply = hyd_sup
+				_rig_driving = e9_driven
+				_rig_roll_deg = r_deg
+				_rig_pitch_deg = p_deg
+				_rig_slosh_pct = s_pct
+				_rig_ride_lift_cm = lift_cm
+				dirty = true
+		elif _rig_visible_state:
+			_rig_visible_state = false
+			dirty = true
+
+	if dirty:
+		_refresh_tactical_ops_chips()
 
 
 func _tick_scba_pass_pill(dt: float) -> void:
-	if _scba_pass_panel == null or not _scba_pass_panel.visible:
+	if _scba_pass_panel != null and _scba_pass_panel.visible:
+		var pass_s := str(_scba_pass_state.get("pass_state", "OFF")).to_upper()
+		if pass_s == "FULL_ALARM":
+			_scba_pass_flash_t += dt
+			var pulse := 0.66 + 0.34 * sin(_scba_pass_flash_t * 11.0)
+			_scba_pass_label.modulate = Color(1.0, pulse, pulse, 1.0)
+		elif _scba_pass_label.modulate != Color.WHITE:
+			_scba_pass_flash_t = 0.0
+			_scba_pass_label.modulate = Color.WHITE
+	else:
 		_scba_pass_flash_t = 0.0
-		return
-	var pass_s := str(_scba_pass_state.get("pass_state", "OFF")).to_upper()
-	if pass_s == "FULL_ALARM":
-		_scba_pass_flash_t += dt
-		var pulse := 0.66 + 0.34 * sin(_scba_pass_flash_t * 11.0)
-		_scba_pass_label.modulate = Color(1.0, pulse, pulse, 1.0)
-	elif _scba_pass_label.modulate != Color.WHITE:
-		_scba_pass_flash_t = 0.0
-		_scba_pass_label.modulate = Color.WHITE
+
+	if _roof_panel != null and _roof_panel.visible:
+		var roof_sev := str(_scba_pass_state.get("roof_sounding_severity", "")).strip_edges().to_lower()
+		if roof_sev in ["critical", "evacuate", "collapse"]:
+			_roof_flash_t += dt
+			var r_pulse := 0.68 + 0.32 * sin(_roof_flash_t * 9.5)
+			_roof_panel.modulate = Color(1.0, lerpf(0.76, 1.0, r_pulse), lerpf(0.76, 1.0, r_pulse), lerpf(0.84, 1.0, r_pulse))
+		elif _roof_panel.modulate != Color.WHITE:
+			_roof_flash_t = 0.0
+			_roof_panel.modulate = Color.WHITE
+	else:
+		_roof_flash_t = 0.0
 
 
 func is_scba_pass_pill_visible() -> bool:

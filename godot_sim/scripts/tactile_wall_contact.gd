@@ -46,10 +46,13 @@ const FLOOR_START_Y: float = 0.45
 const FLOOR_CAST_DEPTH_M: float = 1.60
 const FLOOR_DROP_THRESH_M: float = 0.45
 
-# Doorway / opening gap detection
+# Doorway / opening gap & door-jamb detection
 const DOORWAY_MIN_WALL_S: float = 0.40        # Wall contact duration required before a gap counts as doorway
 const DOORWAY_CLEAR_DELTA_M: float = 0.35     # Sudden clearance > 0.35 m beyond tracked wall distance
 const DOORWAY_HOLD_S: float = 1.80            # Keep doorway cue active for 1.8 s after passing edge
+const JAMB_HOLD_S: float = 1.10               # Brief tactile memory after brushing a door-jamb edge
+const JAMB_STEP_MIN_M: float = 0.08           # Lead-hand vs side-hand depth step revealing doorframe casing
+const LEAD_SWEEP_ANGLE_RAD: float = 0.44      # ~25 deg forward sweep of gloved back-of-hand along wall
 
 # Wall-hug orientation memory
 const WALL_HUG_GRACE_S: float = 2.40          # Grace period to round corners / cross doorways without losing search side
@@ -62,23 +65,29 @@ const HOSE_CHARGED_PSI: float = 20.0
 const VICTIM_REACH_M: float = 1.45
 const VICTIM_LEVEL_TOL_M: float = 1.60
 
-# Smart daylight vs smoke/On-Air opacity scaling
+# Smart daylight vs dense smoke (< 2.5 m visibility) / On-Air opacity scaling
+const DENSE_SMOKE_VIS_M: float = 2.5          # Real PF&R blackout search threshold: visibility < 2.5 m
 const DAYLIGHT_OBSCURE_THRESH: float = 0.25
 const DAYLIGHT_ALPHA: float = 0.28
 const DAYLIGHT_WALL_DIST_M: float = 0.65      # Clear daylight only shows faint wall cue when pressed < 0.65 m
-const SMOKE_ALPHA_MIN: float = 0.70
+const SMOKE_ALPHA_MIN: float = 0.72
 const SMOKE_ALPHA_MAX: float = 0.96
-const ON_AIR_ALPHA_MIN: float = 0.74
+const ON_AIR_ALPHA_MIN: float = 0.76
 
 # Tactile audio & haptics (strictly rate-limited >= 0.45 s)
 const AUDIO_COOLDOWN_S: float = 0.48
+const SCRAPE_COOLDOWN_MIN_S: float = 0.56
+const SCRAPE_COOLDOWN_MAX_S: float = 0.88
+const SCRAPE_SPEED_MIN_MPS: float = 0.35
 const AUDIO_RATE: int = 22050
 const AUDIO_VOLUME_DB: float = -13.5
+const SCRAPE_VOLUME_DB: float = -16.8
 
 # Canonical surface labels
 const SURF_WALL: String = "WALL"
 const SURF_SILL: String = "WINDOW SILL / COUNTER"
 const SURF_DOORWAY: String = "DOORWAY / OPENING GAP!"
+const SURF_DOOR_JAMB: String = "DOOR JAMB / FRAME"
 const SURF_VEHICLE: String = "VEHICLE"
 const SURF_OVERHEAD: String = "OVERHEAD / LINTEL"
 
@@ -86,6 +95,7 @@ const SURF_OVERHEAD: String = "OVERHEAD / LINTEL"
 const COL_AMBER := Color(0.96, 0.72, 0.26, 1.0)
 const COL_CYAN := Color(0.30, 0.86, 0.96, 1.0)
 const COL_DOORWAY := Color(0.24, 0.94, 0.76, 1.0)
+const COL_JAMB := Color(0.98, 0.84, 0.34, 1.0)
 const COL_SILL := Color(0.42, 0.82, 0.98, 1.0)
 const COL_DROP := Color(0.98, 0.44, 0.14, 1.0)
 const COL_HOSE := Color(0.96, 0.76, 0.24, 1.0)
@@ -115,6 +125,9 @@ class _SideProbeState extends RefCounted:
 	var last_wall_dist_m: float = 0.55
 	var doorway_gap: bool = false
 	var doorway_timer: float = 0.0
+	var jamb_edge: bool = false
+	var jamb_timer: float = 0.0
+	var lead_clear: bool = false
 	var was_contact: bool = false
 
 	func clear_all() -> void:
@@ -132,6 +145,9 @@ class _SideProbeState extends RefCounted:
 		last_wall_dist_m = 0.55
 		doorway_gap = false
 		doorway_timer = 0.0
+		jamb_edge = false
+		jamb_timer = 0.0
+		lead_clear = false
 		was_contact = false
 
 	func to_dict(include_doorway: bool) -> Dictionary:
@@ -147,6 +163,8 @@ class _SideProbeState extends RefCounted:
 		if include_doorway:
 			out["doorway_gap"] = doorway_gap
 			out["doorway_timer"] = doorway_timer
+			out["jamb_edge"] = jamb_edge
+			out["lead_clear"] = lead_clear
 			out["wall_continuous_s"] = wall_continuous_s
 		return out
 
@@ -174,11 +192,14 @@ var _victim: Node = null
 
 var _hud_visible: bool = true
 var _obscure_01: float = 0.0
+var _visibility_m: float = 30.0
 var _on_air: bool = false
 
 var _probe_accum: float = 0.0
 var _sim_clock: float = 0.0
 var _prev_player_pos: Vector3 = Vector3.INF
+var _player_speed_mps: float = 0.0
+var _sweep_scroll: float = 0.0
 var _probing_active: bool = false
 
 # Live tactile probe states
@@ -208,11 +229,13 @@ var _victim_rel_dir: String = ""
 var _victim_cue: String = ""
 var _was_victim_detected: bool = false
 
-# Wall-hug orientation memory
+# Wall-hug orientation memory & inside-corner guidance
 var _wall_hug_side: String = ""
 var _wall_hug_seconds: float = 0.0
 var _wall_hug_grace_s: float = 0.0
 var _search_mode: String = ""
+var _corner_ahead: bool = false
+var _corner_turn_hint: String = ""
 
 # Visual smoothing state (0..1 per indicator channel)
 var _vis_left: float = 0.0
@@ -226,11 +249,15 @@ var _vis_any_last: bool = false
 # Canvas & synthesized PCM audio
 var _canvas: _TactileCanvas = null
 var _sfx_player: AudioStreamPlayer = null
+var _scrape_player: AudioStreamPlayer = null
 var _wav_wall_tap: AudioStreamWAV = null
 var _wav_doorway_brush: AudioStreamWAV = null
 var _wav_hose_clink: AudioStreamWAV = null
 var _wav_drop_warn: AudioStreamWAV = null
+var _wav_glove_scrape: AudioStreamWAV = null
+var _wav_jamb_knock: AudioStreamWAV = null
 var _last_audio_time: float = -10.0
+var _scrape_timer: float = 0.0
 
 
 # =============================================================================
@@ -263,10 +290,35 @@ func setup(player_ref: Node3D, wd: WorldData, hose_ref: Node = null, victim_ref:
 		_prev_player_pos = _player.global_position
 
 
-## Sets live smoke obscurity [0..1] and SCBA On-Air state to dynamically scale tactile cue intensity.
-func set_visibility_obscure(obscure_01: float, on_air: bool) -> void:
+## Sets live smoke obscurity [0..1], SCBA On-Air state, and optional physical visibility distance (m)
+## to dynamically scale zero-visibility tactile wall-contact guidance (crisp blackout mode when visibility < 2.5 m).
+func set_visibility_obscure(obscure_01: float, on_air: bool, visibility_m: float = -1.0) -> void:
 	_obscure_01 = clampf(obscure_01, 0.0, 1.0) if is_finite(obscure_01) else 0.0
 	_on_air = on_air
+	if visibility_m >= 0.0 and is_finite(visibility_m):
+		_visibility_m = maxf(visibility_m, 0.05)
+	else:
+		_visibility_m = _estimate_visibility_m(_obscure_01)
+
+
+## Sets physical smoke visibility distance directly in meters (dense blackout search engages below 2.5 m).
+func set_smoke_visibility_m(visibility_m: float) -> void:
+	_visibility_m = maxf(visibility_m, 0.05) if is_finite(visibility_m) else 30.0
+	if _visibility_m < DENSE_SMOKE_VIS_M:
+		var implied := clampf(1.0 - (_visibility_m / DENSE_SMOKE_VIS_M) * 0.52, 0.48, 0.98)
+		_obscure_01 = maxf(_obscure_01, implied)
+
+
+func get_smoke_visibility_m() -> float:
+	return _visibility_m
+
+
+static func _estimate_visibility_m(obscure_01: float) -> float:
+	## SFPE Jin optical-density visibility mapping: obscure 0.0 -> 30 m, 0.45 -> ~2.4 m, 0.75 -> ~0.85 m, 0.95 -> ~0.30 m.
+	if obscure_01 <= 0.01:
+		return 30.0
+	var k_ext := 0.10 + pow(clampf(obscure_01, 0.0, 1.0), 1.85) * 10.5
+	return clampf(3.0 / k_ext, 0.25, 30.0)
 
 
 ## Shows or hides the tactile overlay (e.g., Photo Mode or clean HUD toggle).
@@ -305,6 +357,10 @@ func reset_memory() -> void:
 	_wall_hug_seconds = 0.0
 	_wall_hug_grace_s = 0.0
 	_search_mode = ""
+	_corner_ahead = false
+	_corner_turn_hint = ""
+	_player_speed_mps = 0.0
+	_scrape_timer = 0.0
 	_prev_player_pos = Vector3.INF
 
 
@@ -357,13 +413,19 @@ func get_contact_snapshot() -> Dictionary:
 		"search_mode": _search_mode,
 		"wall_hug_side": _wall_hug_side,
 		"wall_hug_seconds": _wall_hug_seconds,
+		"corner_ahead": _corner_ahead,
+		"corner_turn_hint": _corner_turn_hint,
 		"left_surface": _left.surface,
 		"right_surface": _right.surface,
 		"front_surface": _front.surface,
+		"left_jamb": _left.jamb_edge,
+		"right_jamb": _right.jamb_edge,
 		"floor_drop_detected": _floor_drop_detected,
 		"hose_cue": _hose_cue,
 		"victim_cue": _victim_cue,
 		"obscure_01": _obscure_01,
+		"visibility_m": _visibility_m,
+		"dense_smoke": _is_dense_smoke(),
 		"on_air": _on_air,
 		"visual_alpha": _compute_master_alpha(),
 	}
@@ -488,22 +550,32 @@ func _run_tactile_probe(dt: float) -> void:
 
 	_probing_active = true
 	var origin: Vector3 = _player.global_position
-	if _prev_player_pos.is_finite() and origin.distance_to(_prev_player_pos) > TELEPORT_RESET_M:
-		reset_memory()
+	var step_dist := 0.0
+	if _prev_player_pos.is_finite():
+		step_dist = origin.distance_to(_prev_player_pos)
+		if step_dist > TELEPORT_RESET_M:
+			reset_memory()
+			step_dist = 0.0
 	_prev_player_pos = origin
+	_player_speed_mps = step_dist / maxf(dt, 0.001)
+	if _player is CharacterBody3D:
+		var pv := (_player as CharacterBody3D).velocity
+		_player_speed_mps = maxf(_player_speed_mps, Vector2(pv.x, pv.z).length())
+	_sweep_scroll = fposmod(_sweep_scroll + _player_speed_mps * dt * 1.8, TAU)
 
 	var axes := _get_player_axes()
 	var fwd: Vector3 = axes[0]
 	var right: Vector3 = axes[1]
 	var exclude := _player_exclude_rids()
 
-	# 1. Left Hand, Right Hand & Front Reach probes (dual-height chest + waist)
-	_probe_direction(space, origin, -right, SIDE_REACH_M, exclude, _left, true, "left", dt)
-	_probe_direction(space, origin, right, SIDE_REACH_M, exclude, _right, true, "right", dt)
-	_probe_direction(space, origin, fwd, FRONT_REACH_M, exclude, _front, false, "front", dt)
+	# 1. Left Hand, Right Hand (with forward-angled lead-hand jamb sweep!) & Front Reach probes (dual-height chest + waist)
+	_probe_direction(space, origin, -right, fwd, SIDE_REACH_M, exclude, _left, true, "left", dt)
+	_probe_direction(space, origin, right, fwd, SIDE_REACH_M, exclude, _right, true, "right", dt)
+	_probe_direction(space, origin, fwd, fwd, FRONT_REACH_M, exclude, _front, false, "front", dt)
 
-	# 2. Wall-Hug Orientation Memory ("LEFT-HAND SEARCH" / "RIGHT-HAND SEARCH")
+	# 2. Wall-Hug Orientation Memory, Inside-Corner Guidance & Gloved-Hand Wall Scrape Audio
 	_update_wall_hug_memory(dt)
+	_update_glove_scrape_audio(dt)
 
 	# 3. Floor Edge / Stair Drop Probe (0.72 m ahead @ y+0.45, casting down 1.60 m)
 	_probe_floor_drop(space, origin, fwd, exclude)
@@ -526,6 +598,7 @@ func _probe_direction(
 	space: PhysicsDirectSpaceState3D,
 	origin: Vector3,
 	dir: Vector3,
+	fwd: Vector3,
 	reach: float,
 	exclude: Array[RID],
 	st: _SideProbeState,
@@ -550,6 +623,7 @@ func _probe_direction(
 
 	var prev_wall_dist := st.last_wall_dist_m
 	var was_qualified := st.had_qualified_wall
+	var was_doorway := st.doorway_gap
 
 	var new_hit := has_c or has_w
 	var new_surface := ""
@@ -569,14 +643,19 @@ func _probe_direction(
 		elif new_surface == SURF_OVERHEAD:
 			new_dist = dist_c
 
-	# Doorway / Opening Gap state machine (left & right hands)
+	# Doorway / Opening Gap & Door-Jamb Tactile Recognition (left & right hands)
 	if track_doorway:
 		if st.doorway_timer > 0.0:
 			st.doorway_timer = maxf(0.0, st.doorway_timer - dt)
 			if st.doorway_timer <= 0.0:
 				st.doorway_gap = false
+		if st.jamb_timer > 0.0:
+			st.jamb_timer = maxf(0.0, st.jamb_timer - dt)
+			if st.jamb_timer <= 0.0:
+				st.jamb_edge = false
+		st.lead_clear = false
 
-		var is_solid_wall := new_hit and new_surface == SURF_WALL
+		var is_solid_wall := new_hit and (new_surface == SURF_WALL or new_surface == SURF_DOOR_JAMB)
 		var sudden_recede := (
 			was_qualified
 			and new_surface != SURF_SILL
@@ -602,14 +681,50 @@ func _probe_direction(
 				)
 				confirmed_doorway = (deep_dist - prev_wall_dist) > DOORWAY_CLEAR_DELTA_M
 
+		# Angled forward lead-hand sweep (25 deg ahead along wall) to recognize upcoming door-jamb / frame edge!
+		var caught_jamb := (new_surface == SURF_DOOR_JAMB)
+		if is_solid_wall and not confirmed_doorway:
+			var lead_dir := (dir * cos(LEAD_SWEEP_ANGLE_RAD) + fwd * sin(LEAD_SWEEP_ANGLE_RAD)).normalized()
+			var lead_reach := reach * 1.12
+			var lead_c := _ray(space, chest_from, chest_from + lead_dir * lead_reach, PROBE_MASK, exclude)
+			var lead_w := _ray(space, waist_from, waist_from + lead_dir * lead_reach, PROBE_MASK, exclude)
+			var lead_d := minf(
+				chest_from.distance_to(lead_c["position"] as Vector3) if not lead_c.is_empty() else INF,
+				waist_from.distance_to(lead_w["position"] as Vector3) if not lead_w.is_empty() else INF
+			)
+			var expected_d := new_dist / maxf(cos(LEAD_SWEEP_ANGLE_RAD), 0.5)
+			if lead_d > expected_d + DOORWAY_CLEAR_DELTA_M * 0.85:
+				st.lead_clear = true
+				caught_jamb = true
+			elif is_finite(lead_d) and absf(lead_d - expected_d) > JAMB_STEP_MIN_M and absf(lead_d - expected_d) < DOORWAY_CLEAR_DELTA_M:
+				if new_material == "DOOR / JAMB" or new_material == "DOOR FRAME":
+					caught_jamb = true
+			# Sweeping off a doorway void back onto solid wall catches the trailing door jamb!
+			if was_doorway and not st.was_contact:
+				caught_jamb = true
+
 		if confirmed_doorway:
 			st.doorway_gap = true
 			st.doorway_timer = DOORWAY_HOLD_S
+			st.jamb_edge = false
+			st.jamb_timer = 0.0
 			st.wall_continuous_s = 0.0
 			st.had_qualified_wall = false
 			_play_tactile_feedback("doorway")
 			tactile_event.emit("doorway_" + side_tag, "%s: %s" % [side_tag.to_upper(), SURF_DOORWAY])
 		elif is_solid_wall:
+			if caught_jamb:
+				var newly_jamb := not st.jamb_edge
+				st.jamb_edge = true
+				st.jamb_timer = JAMB_HOLD_S
+				new_surface = SURF_DOOR_JAMB
+				if st.lead_clear:
+					new_material = "JAMB — OPENING AHEAD"
+				elif new_material == "SOLID WALL" or new_material == "INTERIOR DRYWALL":
+					new_material = "DOOR JAMB / TRIM"
+				if newly_jamb and _is_high_tactile_mode():
+					_play_tactile_feedback("jamb")
+					tactile_event.emit("jamb_" + side_tag, "%s: %s" % [side_tag.to_upper(), SURF_DOOR_JAMB])
 			st.wall_continuous_s += dt
 			st.last_wall_dist_m = new_dist
 			if st.wall_continuous_s >= DOORWAY_MIN_WALL_S:
@@ -618,12 +733,13 @@ func _probe_direction(
 			st.wall_continuous_s = 0.0
 			st.had_qualified_wall = false
 
-	# Fresh solid contact tactile tap (wall / sill / vehicle)
+	# Fresh solid contact tactile tap (wall / sill / door-jamb / vehicle)
 	var fresh_solid := new_hit and not st.was_contact
 	if fresh_solid:
 		var high_vis := _is_high_tactile_mode()
 		if high_vis or new_dist < DAYLIGHT_WALL_DIST_M:
-			_play_tactile_feedback("wall")
+			var tap_kind := "jamb" if (new_surface == SURF_DOOR_JAMB or new_surface == SURF_SILL) else "wall"
+			_play_tactile_feedback(tap_kind)
 			tactile_event.emit("contact_" + side_tag, "%s: %s" % [side_tag.to_upper(), new_surface])
 
 	st.hit = new_hit
@@ -670,14 +786,19 @@ func _classify_hit(col: Object, has_c: bool, has_w: bool, dist_c: float, dist_w:
 
 	# 2. Waist hits ONLY (chest clear!) OR chest passes > 0.35 m behind waist -> WINDOW SILL / COUNTER
 	if has_w and (not has_c or (dist_c - dist_w) > SILL_DEPTH_DIFF_M):
-		var sill_mat := "COUNTER / LEDGE" if _has_any(chain, ["counter", "desk", "table", "cabinet", "bench", "vanity", "island"]) else "WINDOW SILL"
+		var is_counter := _has_any(chain, ["counter", "desk", "table", "cabinet", "bench", "vanity", "island"])
+		var sill_mat := "COUNTER / LEDGE" if is_counter else ("WINDOW SILL — CHECK EGRESS" if _has_any(chain, ["window", "sill", "exterior", "facade", "b_walls", "siding"]) else "WINDOW SILL")
 		return {"surface": SURF_SILL, "material": sill_mat, "collider_name": col_name}
 
 	# 3. Chest hits ONLY (waist clear) -> overhead beam / door header / lintel
 	if has_c and not has_w:
 		return {"surface": SURF_OVERHEAD, "material": "LINTEL / BEAM", "collider_name": col_name}
 
-	# 4. Both chest & waist hit -> WALL (with smart drywall / brick / exterior / interior partition detail)
+	# 4. Explicit door frame / jamb casing detection
+	if _has_any(dest_kind, ["door"]) or _has_any(chain, ["jamb", "doorframe", "door_frame", "casing", "door_trim"]):
+		return {"surface": SURF_DOOR_JAMB, "material": "DOOR JAMB / TRIM", "collider_name": col_name}
+
+	# 5. Both chest & waist hit -> WALL (with smart drywall / brick / exterior / interior partition detail)
 	var wall_mat := "SOLID WALL"
 	if dest_kind != "":
 		if _has_any(dest_kind, ["partition", "interior", "drywall", "stud"]):
@@ -686,8 +807,6 @@ func _classify_hit(col: Object, has_c: bool, has_w: bool, dist_c: float, dist_w:
 			wall_mat = "BRICK / EXTERIOR"
 		elif _has_any(dest_kind, ["exterior", "shell", "facade", "wall"]):
 			wall_mat = "EXTERIOR WALL"
-		elif _has_any(dest_kind, ["door"]):
-			wall_mat = "DOOR / JAMB"
 	elif _has_any(chain, ["drywall", "partition", "interiorsolids", "interior", "gypsum", "sheetrock", "stud"]):
 		wall_mat = "INTERIOR DRYWALL"
 	elif _has_any(chain, ["brick", "masonry", "cmu", "concrete", "stone", "station9"]):
@@ -696,8 +815,8 @@ func _classify_hit(col: Object, has_c: bool, has_w: bool, dist_c: float, dist_w:
 		wall_mat = "EXTERIOR WALL"
 	elif _has_any(chain, ["stair", "banister", "rail"]):
 		wall_mat = "STAIRWELL WALL"
-	elif _has_any(chain, ["door", "jamb", "frame"]):
-		wall_mat = "DOOR FRAME"
+	elif _has_any(chain, ["door", "frame"]):
+		return {"surface": SURF_DOOR_JAMB, "material": "DOOR FRAME", "collider_name": col_name}
 	elif (col_layer & PROP_LAYER_BIT) != 0 and (col_layer & WALL_MASK) == 0:
 		wall_mat = "FIXTURE / PROP"
 
@@ -705,8 +824,8 @@ func _classify_hit(col: Object, has_c: bool, has_w: bool, dist_c: float, dist_w:
 
 
 func _update_wall_hug_memory(dt: float) -> void:
-	var left_wall := _left.hit and (_left.surface == SURF_WALL or _left.surface == SURF_SILL)
-	var right_wall := _right.hit and (_right.surface == SURF_WALL or _right.surface == SURF_SILL)
+	var left_wall := _left.hit and (_left.surface == SURF_WALL or _left.surface == SURF_SILL or _left.surface == SURF_DOOR_JAMB)
+	var right_wall := _right.hit and (_right.surface == SURF_WALL or _right.surface == SURF_SILL or _right.surface == SURF_DOOR_JAMB)
 
 	if left_wall and (not right_wall or _wall_hug_side == "left" or (_wall_hug_side == "" and _left.dist_m <= _right.dist_m)):
 		if _wall_hug_side != "left":
@@ -730,6 +849,46 @@ func _update_wall_hug_memory(dt: float) -> void:
 			_wall_hug_side = ""
 			_wall_hug_seconds = 0.0
 			_search_mode = ""
+
+	# Inside-corner detection while following a wall in zero-visibility blackout search
+	var front_solid := _front.hit and (_front.surface == SURF_WALL or _front.surface == SURF_DOOR_JAMB or _front.surface == SURF_SILL) and _front.dist_m <= 0.95
+	if front_solid and _wall_hug_side == "left":
+		_corner_ahead = true
+		_corner_turn_hint = "CORNER — TURN RIGHT ▶"
+	elif front_solid and _wall_hug_side == "right":
+		_corner_ahead = true
+		_corner_turn_hint = "◀ CORNER — TURN LEFT"
+	else:
+		_corner_ahead = false
+		_corner_turn_hint = ""
+
+
+func _update_glove_scrape_audio(dt: float) -> void:
+	## Continuous, velocity-gated gloved-hand wall-following friction audio in dense smoke (< 2.5 m vis) or On Air.
+	if _scrape_timer > 0.0:
+		_scrape_timer = maxf(0.0, _scrape_timer - dt)
+	if not _is_high_tactile_mode() or _player_speed_mps < SCRAPE_SPEED_MIN_MPS:
+		return
+	var active_st: _SideProbeState = null
+	if _wall_hug_side == "left" and _left.hit:
+		active_st = _left
+	elif _wall_hug_side == "right" and _right.hit:
+		active_st = _right
+	elif _left.hit and _left.surface in [SURF_WALL, SURF_SILL, SURF_DOOR_JAMB]:
+		active_st = _left
+	elif _right.hit and _right.surface in [SURF_WALL, SURF_SILL, SURF_DOOR_JAMB]:
+		active_st = _right
+	if active_st == null or _scrape_timer > 0.0:
+		return
+	var spd_frac := clampf((_player_speed_mps - SCRAPE_SPEED_MIN_MPS) / 2.8, 0.0, 1.0)
+	_scrape_timer = lerpf(SCRAPE_COOLDOWN_MAX_S, SCRAPE_COOLDOWN_MIN_S, spd_frac)
+	if _scrape_player != null and is_instance_valid(_scrape_player) and _wav_glove_scrape != null and is_inside_tree():
+		var is_masonry := _has_any(active_st.material.to_lower(), ["brick", "exterior", "masonry"])
+		var base_pitch := 0.86 if is_masonry else 1.02
+		_scrape_player.stream = _wav_glove_scrape
+		_scrape_player.pitch_scale = clampf(base_pitch + spd_frac * 0.16 + sin(_sim_clock * 3.7) * 0.04, 0.78, 1.24)
+		_scrape_player.volume_db = SCRAPE_VOLUME_DB + lerpf(-2.8, 1.8, spd_frac) + (1.2 if _is_dense_smoke() else 0.0)
+		_scrape_player.play()
 
 
 func _probe_floor_drop(space: PhysicsDirectSpaceState3D, origin: Vector3, fwd: Vector3, exclude: Array[RID]) -> void:
@@ -1077,11 +1236,19 @@ func _ensure_ui() -> void:
 	add_child(_canvas)
 
 
+func _is_dense_smoke() -> bool:
+	return _visibility_m < DENSE_SMOKE_VIS_M or _obscure_01 >= 0.42
+
+
 func _is_high_tactile_mode() -> bool:
-	return _on_air or _obscure_01 > DAYLIGHT_OBSCURE_THRESH
+	return _on_air or _is_dense_smoke() or _obscure_01 > DAYLIGHT_OBSCURE_THRESH
 
 
 func _compute_master_alpha() -> float:
+	if _is_dense_smoke():
+		var vis_t := clampf(1.0 - (_visibility_m / DENSE_SMOKE_VIS_M), 0.0, 1.0)
+		var dense_a := lerpf(SMOKE_ALPHA_MIN + 0.06, SMOKE_ALPHA_MAX, maxf(vis_t, _obscure_01))
+		return maxf(dense_a, ON_AIR_ALPHA_MIN) if _on_air else dense_a
 	if _on_air:
 		return lerpf(ON_AIR_ALPHA_MIN, SMOKE_ALPHA_MAX, _obscure_01)
 	if _obscure_01 > DAYLIGHT_OBSCURE_THRESH:
@@ -1151,6 +1318,8 @@ func _draw_tactile_hud(cv: Control) -> void:
 func _side_accent_color(st: _SideProbeState, is_hugging: bool) -> Color:
 	if st.doorway_gap and not st.hit:
 		return COL_DOORWAY
+	if st.surface == SURF_DOOR_JAMB or st.jamb_edge:
+		return COL_JAMB
 	if st.surface == SURF_SILL:
 		return COL_SILL
 	if st.surface == SURF_VEHICLE:
@@ -1168,6 +1337,9 @@ func _side_label_text(st: _SideProbeState, is_left: bool, is_hugging: bool) -> A
 	if st.doorway_gap and not st.hit:
 		main_txt = ("◀ %s: DOORWAY GAP!" % side_word) if is_left else ("%s: DOORWAY GAP! ▶" % side_word)
 		sub_txt = "OPENING DETECTED"
+	elif st.hit and (st.surface == SURF_DOOR_JAMB or st.jamb_edge):
+		main_txt = ("◀ %s: DOOR JAMB" % side_word) if is_left else ("%s: DOOR JAMB ▶" % side_word)
+		sub_txt = "%s • %.2fm" % [st.material, st.dist_m]
 	elif st.surface == SURF_SILL:
 		main_txt = ("◀ %s: WINDOW SILL" % side_word) if is_left else ("%s: WINDOW SILL ▶" % side_word)
 		sub_txt = "%s • %.2fm" % [st.material, st.dist_m]
@@ -1197,7 +1369,7 @@ func _draw_side_edge_indicator(
 	alpha: float,
 	pulse: float
 ) -> void:
-	var is_hugging := (_wall_hug_side == ("left" if is_left else "right")) and st.hit and st.surface == SURF_WALL
+	var is_hugging := (_wall_hug_side == ("left" if is_left else "right")) and st.hit and (st.surface == SURF_WALL or st.surface == SURF_DOOR_JAMB)
 	var accent := _side_accent_color(st, is_hugging)
 	var cy := vp.y * 0.50
 	var half_span := clampf(vp.y * 0.135, 86.0, 148.0)
@@ -1205,7 +1377,7 @@ func _draw_side_edge_indicator(
 	# Proximity tightness (0 at max reach -> 1 pressed close)
 	var prox := 0.72 if st.doorway_gap else clampf(1.0 - (st.dist_m / SIDE_REACH_M), 0.15, 1.0)
 	var bow_px := lerpf(16.0, 26.0, prox)
-	var pulse_boost := 0.86 + 0.14 * pulse if (st.doorway_gap or is_hugging) else 1.0
+	var pulse_boost := 0.86 + 0.14 * pulse if (st.doorway_gap or st.jamb_edge or is_hugging) else 1.0
 	var eff_a := clampf(alpha * pulse_boost, 0.0, 1.0)
 
 	# Build curved rim-hugging tactile arc along left or right viewport edge
@@ -1228,8 +1400,38 @@ func _draw_side_edge_indicator(
 	cv.draw_polyline(pts, _hdr_col(accent, eff_a * 0.42, true), 6.5, true)
 	cv.draw_polyline(pts, _hdr_col(accent, eff_a * 0.94, false), 2.6, true)
 
-	# Gloved-hand tactile contact bar ticks (4 subtle knuckles along the inner edge)
-	if not st.doorway_gap or st.hit:
+	# Gloved-hand sweeping contact highlight along the rim while moving in dense smoke
+	if st.hit and _player_speed_mps > SCRAPE_SPEED_MIN_MPS and _is_high_tactile_mode():
+		var sweep_u := sin(_sweep_scroll) * 0.52
+		var sweep_bulge := cos(sweep_u * PI * 0.5)
+		var sy := cy + sweep_u * half_span
+		var sx := (6.0 + sweep_bulge * bow_px) if is_left else (vp.x - 6.0 - sweep_bulge * bow_px)
+		cv.draw_circle(Vector2(sx, sy), 5.5, _hdr_col(COL_TEXT_MAIN.lerp(accent, 0.35), eff_a * 0.42, true))
+		cv.draw_circle(Vector2(sx, sy), 2.6, _hdr_col(COL_TEXT_MAIN, eff_a * 0.88, false))
+
+	# Distinct tactile surface micro-ticks (knuckles for wall, vertical casing notch for door jamb, sill ledge bars, dashed gap)
+	if st.doorway_gap and not st.hit:
+		# Dashed opening-gap edge cue when hand feels doorway void
+		for t_i in range(5):
+			var u := lerpf(-0.62, 0.62, float(t_i) / 4.0)
+			var y := cy + u * half_span
+			var x_dot := 14.0 if is_left else (vp.x - 14.0)
+			cv.draw_circle(Vector2(x_dot, y), 2.6, _hdr_col(accent, eff_a * 0.90, false))
+	elif st.hit and (st.surface == SURF_DOOR_JAMB or st.jamb_edge):
+		# Crisp vertical doorframe notch bracket on the edge
+		var x_bar := 12.0 if is_left else (vp.x - 12.0)
+		var x_in := 22.0 if is_left else (vp.x - 22.0)
+		cv.draw_line(Vector2(x_bar, cy - 38.0), Vector2(x_bar, cy + 38.0), _hdr_col(accent, eff_a * 0.92, false), 3.2, true)
+		cv.draw_line(Vector2(x_bar, cy - 38.0), Vector2(x_in, cy - 38.0), _hdr_col(accent, eff_a * 0.85, false), 2.4, true)
+		cv.draw_line(Vector2(x_bar, cy + 38.0), Vector2(x_in, cy + 38.0), _hdr_col(accent, eff_a * 0.85, false), 2.4, true)
+	elif st.surface == SURF_SILL:
+		# Horizontal waist-level window-sill shelf cue (solid below, open above)
+		var x0 := 5.0 if is_left else (vp.x - 5.0)
+		var x1 := (5.0 + bow_px + 2.0) if is_left else (vp.x - 5.0 - bow_px - 2.0)
+		cv.draw_line(Vector2(x0, cy + 12.0), Vector2(x1, cy + 12.0), _hdr_col(accent, eff_a * 0.95, false), 3.6, true)
+		cv.draw_line(Vector2(x0, cy + 24.0), Vector2(x1, cy + 24.0), _hdr_col(accent, eff_a * 0.65, false), 2.2, true)
+	else:
+		# Gloved-hand tactile contact bar ticks (4 subtle knuckles along the inner edge)
 		for t_i in range(4):
 			var u := lerpf(-0.46, 0.46, float(t_i) / 3.0)
 			var bulge := cos(u * PI * 0.5)
@@ -1237,13 +1439,6 @@ func _draw_side_edge_indicator(
 			var x0 := 4.0 if is_left else (vp.x - 4.0)
 			var x1 := (4.0 + bulge * (bow_px - 4.0)) if is_left else (vp.x - 4.0 - bulge * (bow_px - 4.0))
 			cv.draw_line(Vector2(x0, y), Vector2(x1, y), _hdr_col(accent, eff_a * 0.72, false), 3.0, true)
-	else:
-		# Dashed opening-gap edge cue when hand feels doorway void
-		for t_i in range(5):
-			var u := lerpf(-0.62, 0.62, float(t_i) / 4.0)
-			var y := cy + u * half_span
-			var x_dot := 14.0 if is_left else (vp.x - 14.0)
-			cv.draw_circle(Vector2(x_dot, y), 2.6, _hdr_col(accent, eff_a * 0.90, false))
 
 	# Compact diegetic pill label beside the arc
 	if font == null:
@@ -1296,8 +1491,12 @@ func _draw_top_front_indicator(
 	var txt := ""
 	if is_drop:
 		txt = "⚠ %s (%.1fm)" % [_floor_drop_label, _floor_drop_m]
+	elif _corner_ahead and not _corner_turn_hint.is_empty():
+		txt = "%s (%.2fm)" % [_corner_turn_hint, _front.dist_m]
+	elif _front.surface == SURF_DOOR_JAMB:
+		txt = "▲ AHEAD: DOOR JAMB / FRAME (%.2fm)" % _front.dist_m
 	elif _front.surface == SURF_SILL:
-		txt = "▲ AHEAD: WINDOW SILL / COUNTER (%.2fm)" % _front.dist_m
+		txt = "▲ AHEAD: %s (%.2fm)" % [_front.material, _front.dist_m]
 	elif _front.surface == SURF_VEHICLE:
 		txt = "▲ AHEAD: VEHICLE (%.2fm)" % _front.dist_m
 	elif _front.surface == SURF_WALL:
@@ -1379,10 +1578,16 @@ func _ensure_audio() -> void:
 	_sfx_player.name = "TactileContactSFX"
 	_sfx_player.volume_db = AUDIO_VOLUME_DB
 	add_child(_sfx_player)
+	_scrape_player = AudioStreamPlayer.new()
+	_scrape_player.name = "TactileGloveScrapeSFX"
+	_scrape_player.volume_db = SCRAPE_VOLUME_DB
+	add_child(_scrape_player)
 	_wav_wall_tap = _bake_glove_wall_tap()
 	_wav_doorway_brush = _bake_doorway_brush()
 	_wav_hose_clink = _bake_hose_coupling_tap()
 	_wav_drop_warn = _bake_drop_warning_tap()
+	_wav_glove_scrape = _bake_glove_wall_scrape()
+	_wav_jamb_knock = _bake_door_jamb_knock()
 
 
 func _play_tactile_feedback(kind: String) -> void:
@@ -1390,7 +1595,7 @@ func _play_tactile_feedback(kind: String) -> void:
 		return
 	_last_audio_time = _sim_clock
 
-	# 1. Soft synthesized gloved-fabric PCM tap
+	# 1. Soft synthesized gloved-fabric PCM tap / jamb knock
 	if _sfx_player != null and is_instance_valid(_sfx_player) and is_inside_tree():
 		var clip: AudioStreamWAV = _wav_wall_tap
 		var pitch := 1.0
@@ -1398,6 +1603,9 @@ func _play_tactile_feedback(kind: String) -> void:
 			"doorway":
 				clip = _wav_doorway_brush
 				pitch = 1.04
+			"jamb":
+				clip = _wav_jamb_knock
+				pitch = 1.0
 			"hose":
 				clip = _wav_hose_clink
 				pitch = 0.98
@@ -1419,6 +1627,8 @@ func _play_tactile_feedback(kind: String) -> void:
 		match kind:
 			"doorway":
 				Input.start_joy_vibration(pad_id, 0.22, 0.08, 0.085)
+			"jamb":
+				Input.start_joy_vibration(pad_id, 0.18, 0.12, 0.07)
 			"hose", "victim":
 				Input.start_joy_vibration(pad_id, 0.26, 0.10, 0.10)
 			"drop":
@@ -1494,6 +1704,48 @@ static func _bake_drop_warning_tap() -> AudioStreamWAV:
 		var t2 := maxf(0.0, t - 0.062)
 		var e2 := (minf(t2 / 0.004, 1.0) * exp(-t2 * 52.0)) if t >= 0.062 else 0.0
 		samples[i] = sin(TAU * 145.0 * t) * e1 * 0.65 + sin(TAU * 112.0 * t2) * e2 * 0.72
+	return _pcm16_wav(samples)
+
+
+static func _bake_glove_wall_scrape() -> AudioStreamWAV:
+	## Textured Kevlar/leather gauntlet sliding softly along drywall or masonry (band-passed friction sweep).
+	var dur := 0.22
+	var n := int(AUDIO_RATE * dur)
+	var samples := PackedFloat32Array()
+	samples.resize(n)
+	var rng := RandomNumberGenerator.new()
+	rng.seed = 9094
+	var lp := 0.0
+	var hp := 0.0
+	var prev_in := 0.0
+	var grit_lp := 0.0
+	for i in range(n):
+		var t := float(i) / float(AUDIO_RATE)
+		var env := smoothstep(0.0, 0.045, t) * (1.0 - smoothstep(dur - 0.065, dur, t))
+		var raw := rng.randf_range(-1.0, 1.0)
+		hp = 0.86 * (hp + raw - prev_in)
+		prev_in = raw
+		lp += (hp - lp) * 0.22
+		grit_lp += (raw - grit_lp) * 0.08
+		var mod := 0.78 + 0.22 * sin(TAU * 14.5 * t)
+		samples[i] = (lp * 0.72 + grit_lp * 0.28) * env * mod
+	return _pcm16_wav(samples)
+
+
+static func _bake_door_jamb_knock() -> AudioStreamWAV:
+	## Hollow wooden door-jamb / window-sill gloved knuckle contact resonance.
+	var n := int(AUDIO_RATE * 0.11)
+	var samples := PackedFloat32Array()
+	samples.resize(n)
+	var rng := RandomNumberGenerator.new()
+	rng.seed = 9095
+	var lp := 0.0
+	for i in range(n):
+		var t := float(i) / float(AUDIO_RATE)
+		var env := minf(t / 0.003, 1.0) * exp(-t * 36.0)
+		var wood := sin(TAU * 215.0 * t) * 0.56 + sin(TAU * 385.0 * t) * 0.30 + sin(TAU * 620.0 * t) * 0.14
+		lp += (rng.randf_range(-1.0, 1.0) - lp) * 0.20
+		samples[i] = (wood + lp * 0.28) * env
 	return _pcm16_wav(samples)
 
 

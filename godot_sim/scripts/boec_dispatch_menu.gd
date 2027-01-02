@@ -46,9 +46,12 @@ var _filter_buttons: Dictionary = {}
 var _list: VBoxContainer
 var _scroll: ScrollContainer
 var _count_label: Label
+var _channel_badge: PanelContainer
+var _channel_label: Label
 var _summary_label: RichTextLabel
 var _clear_button: Button
 var _rows: Array[Dictionary] = []         # {call, panel, distance_label, button}
+var _hovered_call: Dictionary = {}
 var _actor_pos := DispatchManager.STATION_EXIT
 var _measured_from := Vector3(INF, INF, INF)
 var _live_accum := 0.0
@@ -143,8 +146,40 @@ func clear_active_call() -> void:
 	call_cleared.emit()
 
 
+func get_cross_streets(call: Dictionary) -> String:
+	var existing := str(call.get("cross_streets", "")).strip_edges()
+	if not existing.is_empty():
+		return existing
+	var pos := Vector3(float(call.get("x", 0.0)), 0.0, float(call.get("z", 0.0))) if call.has("x") else Vector3.INF
+	return BOECRadioAudio.resolve_cross_streets(str(call.get("address", call.get("name", ""))), pos)
+
+
+func get_tactical_channel(call: Dictionary) -> String:
+	var existing := str(call.get("tac_channel", "")).strip_edges()
+	if not existing.is_empty():
+		return existing
+	return BOECRadioAudio.resolve_tactical_channel(str(call.get("call_type", "structure_fire")))
+
+
+func format_boec_cad_script(call: Dictionary) -> String:
+	var pos := Vector3(float(call.get("x", 0.0)), 0.0, float(call.get("z", 0.0))) if call.has("x") else Vector3.INF
+	return BOECRadioAudio.format_boec_dispatch_phrase(
+		str(call.get("call_type", "structure_fire")),
+		str(call.get("address", call.get("name", "FMA 09"))),
+		get_cross_streets(call),
+		"",
+		pos
+	)
+
+
 func _finish_dispatch(call: Dictionary) -> Dictionary:
 	if not call.is_empty():
+		if not call.has("cross_streets"):
+			call["cross_streets"] = get_cross_streets(call)
+		if not call.has("tac_channel"):
+			call["tac_channel"] = get_tactical_channel(call)
+		if not call.has("boec_script"):
+			call["boec_script"] = format_boec_cad_script(call)
 		close_menu()
 		call_dispatched.emit(call)
 	return call
@@ -190,15 +225,49 @@ func _refresh_live() -> void:
 		var b: Button = row["button"]
 		b.disabled = is_active
 		b.text = "ACTIVE" if is_active else "DISPATCH"
+
+	var radio_locked := false
+	var radio_ch := "TAC-2"
+	if get_parent() != null:
+		var br: Variant = get_parent().get("boec_radio")
+		if is_instance_valid(br):
+			if br.has_method("is_mayday_priority_locked"):
+				radio_locked = bool(br.call("is_mayday_priority_locked"))
+			if br.has_method("get_active_tactical_channel"):
+				radio_ch = str(br.call("get_active_tactical_channel"))
+
+	if _channel_label != null:
+		if radio_locked:
+			_channel_label.text = "MAYDAY HOLD — %s" % radio_ch
+			_channel_label.add_theme_color_override("font_color", Color.WHITE)
+			_channel_badge.add_theme_stylebox_override("panel", _box(Color(0.68, 0.08, 0.08, 0.96), CRIMSON, 5, 8, 3))
+		elif not c.is_empty():
+			var call_ch := get_tactical_channel(c)
+			_channel_label.text = "CH: %s  ·  QC-II" % call_ch
+			_channel_label.add_theme_color_override("font_color", GOLD)
+			_channel_badge.add_theme_stylebox_override("panel", _box(Color(0.18, 0.12, 0.04, 0.92), Color(GOLD, 0.72), 5, 8, 3))
+		else:
+			_channel_label.text = "STANDBY · TAC-2 / QC-II"
+			_channel_label.add_theme_color_override("font_color", CYAN)
+			_channel_badge.add_theme_stylebox_override("panel", _box(Color(0.05, 0.14, 0.20, 0.90), Color(CYAN, 0.50), 5, 8, 3))
+
 	if c.is_empty():
-		_summary_label.text = "[color=#a3b7d1]NO ACTIVE CALL — Engine 9 available in quarters[/color]"
+		if not _hovered_call.is_empty():
+			var preview_ch := get_tactical_channel(_hovered_call)
+			var script_txt := format_boec_cad_script(_hovered_call).replace("[", "[lb]")
+			_summary_label.text = "[color=#a3b7d1]NO ACTIVE CALL — Engine 9 available in quarters[/color]\n[color=#ffd04d][b]BOEC %s PREVIEW:[/b][/color] \"%s\"" % [preview_ch, script_txt]
+		else:
+			_summary_label.text = "[color=#a3b7d1]NO ACTIVE CALL — Engine 9 available in quarters  |  Monitoring BOEC FMA 09 (TAC-2 / OPS-1) — hover any call for BOEC tone-out script[/color]"
 		return
 	var t := int(dispatch_mgr.elapsed_sec)
 	var d := Vector2(_actor_pos.x - float(c["x"]), _actor_pos.z - float(c["z"])).length()
 	var status := "[color=#4df29c][b]ON SCENE[/b][/color]" if dispatch_mgr.arrived else "[color=#ffd04d][b]EN ROUTE — %d m out[/b][/color]" % roundi(d)
-	_summary_label.text = "[color=#ff5242][b]ACTIVE:[/b][/color] [b]%s[/b]  |  BLOCK %s  |  %s  |  %s  |  [b]%02d:%02d[/b]\n[color=#a3b7d1]%s[/color]" % [
-		str(c["name"]).replace("[", "[lb]"), c["box"], " • ".join(c["agencies"] as PackedStringArray), status, t / 60, t % 60,
-		str(c["notes"]).replace("[", "[lb]")]
+	var tac := get_tactical_channel(c)
+	var boec_line := format_boec_cad_script(c).replace("[", "[lb]")
+	var lock_prefix := "[color=#ff5242][b]ALL COMPANIES ON %s, HOLD TRAFFIC FOR MAYDAY[/b][/color]  |  " % radio_ch if radio_locked else ""
+	_summary_label.text = "%s[color=#ff5242][b]ACTIVE:[/b][/color] [b]%s[/b]  |  BLOCK %s  |  [color=#4deaff][b]%s[/b][/color]  |  %s  |  %s  |  [b]%02d:%02d[/b]\n[color=#ffd04d][b]BOEC %s:[/b][/color] \"%s\"" % [
+		lock_prefix, str(c["name"]).replace("[", "[lb]"), c["box"], tac, " • ".join(c["agencies"] as PackedStringArray), status, t / 60, t % 60,
+		tac, boec_line]
 
 
 # =============================================================================
@@ -294,11 +363,19 @@ func _ensure_ui() -> void:
 	panel.add_child(vb)
 
 	var header := HBoxContainer.new()
+	header.add_theme_constant_override("separation", 10)
 	vb.add_child(header)
 	var title := _label("PORTLAND BOEC 911 — FMA 09 CAD DISPATCH", 19, CRIMSON)
 	title.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	title.clip_text = true
 	header.add_child(title)
+	_channel_badge = PanelContainer.new()
+	_channel_badge.add_theme_stylebox_override("panel", _box(Color(0.05, 0.14, 0.20, 0.90), Color(CYAN, 0.50), 5, 8, 3))
+	_channel_badge.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	_channel_badge.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_channel_label = _label("STANDBY · TAC-2 / QC-II", 11, CYAN)
+	_channel_badge.add_child(_channel_label)
+	header.add_child(_channel_badge)
 	var close := _button("[ESC / N] CLOSE", MUTED)
 	close.pressed.connect(close_menu)
 	header.add_child(close)
@@ -368,8 +445,15 @@ func _build_rows() -> void:
 func _add_row(c: Dictionary) -> void:
 	var panel := PanelContainer.new()
 	panel.add_theme_stylebox_override("panel", _box(Color(0.075, 0.11, 0.16, 0.92), Color(1, 1, 1, 0.08), 7, 10, 7))
-	panel.tooltip_text = str(c["notes"])
+	var x_st := get_cross_streets(c)
+	var tac := get_tactical_channel(c)
+	panel.tooltip_text = "%s\nBOEC %s: %s" % [str(c["notes"]), tac, format_boec_cad_script(c)]
 	panel.mouse_filter = Control.MOUSE_FILTER_PASS
+	panel.mouse_entered.connect(func() -> void:
+		_hovered_call = c
+		if dispatch_mgr != null and dispatch_mgr.active_call.is_empty():
+			_refresh_live()
+	)
 	_list.add_child(panel)
 	var row := HBoxContainer.new()
 	row.add_theme_constant_override("separation", 12)
@@ -384,7 +468,10 @@ func _add_row(c: Dictionary) -> void:
 	info.add_theme_constant_override("separation", 0)
 	info.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	row.add_child(info)
-	for l: Label in [_label(str(c["address"]), 14, TEXT), _label("%s  |  BLOCK %s" % [c["title"], c["box"]], 11, MUTED)]:
+	for l: Label in [
+		_label(str(c["address"]), 14, TEXT),
+		_label("%s  ·  X-ST: %s  ·  BLK %s  ·  %s" % [c["title"], x_st, c["box"], tac], 11, MUTED),
+	]:
 		l.clip_text = true
 		l.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 		info.add_child(l)

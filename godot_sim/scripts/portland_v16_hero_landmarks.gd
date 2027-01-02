@@ -364,7 +364,14 @@ const HERO_SPECS: Array[Dictionary] = [
 		"bldg_id": "1S1E01AD-23600-B2",
 		"glb": "res://assets_v4/v16_hero_powells_block.glb",
 		"markers": "PowellsBlock_Markers",
-		"shell_cut": Rect2(-272.0, -211.5, 81.6, 44.6),
+		# MAP-AUDIT-4: follows the five storefronts. 3729-3731 stands behind the corner store, SE Madison neighbours to the north, 3757 to the east
+		"shell_cut": Rect2(-241.15, -209.85, 35.55, 42.95),
+		"shell_cuts": [
+			Rect2(-272.0, -193.0, 30.9, 26.1),
+			Rect2(-241.15, -209.85, 35.55, 42.95),
+			Rect2(-205.6, -205.0, 12.85, 38.1),
+			Rect2(-193.5, -188.1, 1.3, 19.68),
+		],
 		"old_obbs": [
 			Vector2(-256.1, -180.9),
 			Vector2(-235.9, -189.2),
@@ -381,7 +388,13 @@ const HERO_SPECS: Array[Dictionary] = [
 		"bldg_id": "1S1E01DA-12200-B1",
 		"glb": "res://assets_v4/v16_hero_nicks_rudys.glb",
 		"markers": "NicksRudys_Markers",
-		"shell_cut": Rect2(-231.5, -149.0, 54.8, 36.5),
+		# MAP-AUDIT-4: storefronts, rear annex and east nub; clear of 3723 / 3735 SE Clay and 3764-3768 SE Hawthorne
+		"shell_cut": Rect2(-230.45, -149.0, 50.3, 24.5),
+		"shell_cuts": [
+			Rect2(-230.45, -149.0, 50.3, 24.5),
+			Rect2(-198.7, -124.6, 15.5, 12.1),
+			Rect2(-183.2, -130.7, 4.8, 6.6),
+		],
 		"old_obbs": [Vector2(-204.4, -130.8)],
 	},
 	{
@@ -392,7 +405,12 @@ const HERO_SPECS: Array[Dictionary] = [
 		"bldg_id": "1S1E01AC-2800-B1",
 		"glb": "res://assets_v4/v16_hero_game_exchange.glb",
 		"markers": "GameExchange_Markers",
-		"shell_cut": Rect2(-347.8, -197.8, 43.2, 32.0),
+		# MAP-AUDIT-4: stops at the party wall of 3633 SE Hawthorne
+		"shell_cut": Rect2(-347.8, -197.8, 40.7, 32.0),
+		"shell_cuts": [
+			Rect2(-347.8, -197.8, 40.7, 32.0),
+			Rect2(-308.0, -187.35, 1.55, 19.8),
+		],
 		"old_obbs": [Vector2(-326.2, -181.8)],
 	},
 	{
@@ -437,7 +455,7 @@ const HERO_SPECS: Array[Dictionary] = [
 		"bldg_id": "1S1E01AA-12900-B2",
 		"glb": "res://assets_v4/v16_hero_gas_shell_stark.glb",
 		"markers": "ShellStark_Markers",
-		"shell_cut": Rect2(-110.2, -952.4, 34.0, 27.2),
+		"shell_cut": Rect2(-109.95, -952.4, 33.75, 28.1),
 		"old_obbs": [Vector2(-84.6, -942.4), Vector2(-105.0, -936.8)],
 	},
 	{
@@ -459,7 +477,12 @@ const HERO_SPECS: Array[Dictionary] = [
 		"bldg_id": "1S2E06BB-9702-B3",
 		"glb": "res://assets_v4/v16_hero_horse_brass.glb",
 		"markers": "HorseBrass_Markers",
-		"shell_cut": Rect2(512.0, -651.5, 36.5, 25.0),
+		# MAP-AUDIT-4: stops at the party walls of 4506 and 4610 SE Belmont
+		"shell_cut": Rect2(514.12, -651.5, 33.53, 24.38),
+		"shell_cuts": [
+			Rect2(514.12, -651.5, 33.53, 24.38),
+			Rect2(513.1, -634.2, 1.1, 7.08),
+		],
 		"old_obbs": [Vector2(530.4, -638.5)],
 	},
 	{
@@ -470,7 +493,7 @@ const HERO_SPECS: Array[Dictionary] = [
 		"bldg_id": "1S1E01AB-20000-B2",
 		"glb": "res://assets_v4/v16_hero_avalon_theatre.glb",
 		"markers": "AvalonTheatre_Markers",
-		"shell_cut": Rect2(-509.5, -690.0, 46.0, 36.0),
+		"shell_cut": Rect2(-507.8, -686.5, 44.3, 32.5),
 		"old_obbs": [Vector2(-486.4, -672.5)],
 	},
 	{
@@ -581,7 +604,7 @@ const HERO_SPECS: Array[Dictionary] = [
 		"bldg_id": "1S2E06CC-19500-B3",
 		"glb": "res://assets_v4/v16_hero_richmond_school.glb",
 		"markers": "RichmondSchool_Markers",
-		"shell_cut": Rect2(161.0, 403.0, 58.5, 95.0),
+		"shell_cut": Rect2(161.0, 403.0, 56.9, 95.0),
 		"old_obbs": [Vector2(212.0, 423.0), Vector2(204.5, 416.3), Vector2(179.5, 422.5), Vector2(189.9, 465.5)],
 	},
 	{
@@ -604,15 +627,17 @@ const HERO_SPECS: Array[Dictionary] = [
 		"glb": "res://assets_v4/v16_hero_franklin_high.glb",
 		"markers": "FranklinHigh_Markers",
 		"shell_cut": Rect2(1133.5, 872.0, 145.0, 137.0),
-		"shell_cuts": [Rect2(1133.5, 872.0, 145.0, 137.0), Rect2(1064.0, 972.0, 70.0, 37.0), Rect2(1261.0, 719.0, 31.0, 78.0)],
-		"old_obbs": [Vector2(1276.7, 758.6), Vector2(1265.3, 933.6), Vector2(1207.9, 945.0)],
+		"shell_cuts": [Rect2(1133.5, 872.0, 145.0, 137.0), Rect2(1064.0, 972.0, 70.0, 37.0), Rect2(1261.0, 719.0, 31.0, 78.0),
+			# Covered walkway 1S2E07AB-200-B3, retired from the survey in 2019: gone as a whole, not cut in half
+			Rect2(1268.3, 796.4, 4.8, 42.2), Rect2(1264.2, 838.0, 8.6, 20.0), Rect2(1247.0, 855.0, 20.5, 17.0)],
+		"old_obbs": [Vector2(1276.7, 758.6), Vector2(1265.3, 933.6), Vector2(1207.9, 945.0), Vector2(1258.7, 859.4)],
 	},
 	{
 		"id": "mt_tabor_middle",
 		"name": "Mt. Tabor Middle School",
 		"node_name": "Hero_MtTaborMiddle",
 		"address": "5800 SE Ash St",
-		"bldg_id": "1S2E06AA-100-B1",
+		"bldg_id": "1N2E31DD-9500-B1",
 		"glb": "res://assets_v4/v16_hero_mt_tabor_middle.glb",
 		"markers": "MtTaborMiddle_Markers",
 		"shell_cut": Rect2(1372.5, -1204.0, 121.0, 108.5),
@@ -645,7 +670,7 @@ const HERO_SPECS: Array[Dictionary] = [
 		"name": "Atkinson Elementary School",
 		"node_name": "Hero_AtkinsonSchool",
 		"address": "5800 SE Division St",
-		"bldg_id": "1S2E06DD-5800-B1",
+		"bldg_id": "1S2E06DD-19200-B1",
 		"glb": "res://assets_v4/v16_hero_atkinson_school.glb",
 		"markers": "AtkinsonSchool_Markers",
 		"shell_cut": Rect2(1324.5, 596.0, 139.0, 87.5),
@@ -656,7 +681,7 @@ const HERO_SPECS: Array[Dictionary] = [
 		"name": "Creston Elementary School",
 		"node_name": "Hero_CrestonSchool",
 		"address": "4701 SE Bush St",
-		"bldg_id": "1S2E07BC-11800-B1",
+		"bldg_id": "1S2E07CA-9600-B1",
 		"glb": "res://assets_v4/v16_hero_creston_school.glb",
 		"markers": "CrestonSchool_Markers",
 		"shell_cut": Rect2(569.5, 1603.0, 147.0, 114.5),
@@ -678,7 +703,7 @@ const HERO_SPECS: Array[Dictionary] = [
 		"name": "New Seasons Market Hawthorne",
 		"node_name": "Hero_NewSeasonsHawthorne",
 		"address": "4034 SE Hawthorne Blvd",
-		"bldg_id": "1S2E06CB-1000-B1",
+		"bldg_id": "1S1E01DA-100-B1",
 		"glb": "res://assets_v4/v16_hero_new_seasons_hawthorne.glb",
 		"markers": "NewSeasonsHawthorne_Markers",
 		"shell_cut": Rect2(90.0, -152.5, 67.5, 35.5),
@@ -689,7 +714,7 @@ const HERO_SPECS: Array[Dictionary] = [
 		"name": "Whole Foods Market Burnside",
 		"node_name": "Hero_WholeFoodsBurnside",
 		"address": "2825 E Burnside St",
-		"bldg_id": "1N1E36CB-3400-B1",
+		"bldg_id": "1N1E36CB-4500-B2",
 		"glb": "res://assets_v4/v16_hero_whole_foods_burnside.glb",
 		"markers": "WholeFoodsBurnside_Markers",
 		"shell_cut": Rect2(-1161.5, -1436.5, 51.0, 66.5),
@@ -700,7 +725,7 @@ const HERO_SPECS: Array[Dictionary] = [
 		"name": "Safeway on Powell",
 		"node_name": "Hero_SafewayPowell",
 		"address": "3940 SE Powell Blvd",
-		"bldg_id": "1S2E07BC-100-B1",
+		"bldg_id": "1S1E12DA-3500-B1",
 		"glb": "res://assets_v4/v16_hero_safeway_powell.glb",
 		"markers": "SafewayPowell_Markers",
 		"shell_cut": Rect2(-8.5, 1488.5, 78.0, 64.0),
@@ -1101,8 +1126,8 @@ const HERO_SPECS: Array[Dictionary] = [
 		"bldg_id": "1N2E31DB-16100-B1",
 		"glb": "res://assets_v4/v16_hero_east_burnside_tabor.glb",
 		"markers": "EastBurnsideTabor_Markers",
-		"shell_cut": Rect2(1221.6, -1351.2, 51.6, 65.5),
-		"shell_cuts": [Rect2(1084.6, -1386.0, 19.6, 15.0), Rect2(1221.6, -1351.2, 51.6, 65.5)],
+		"shell_cut": Rect2(1221.6, -1351.2, 51.6, 61.35),
+		"shell_cuts": [Rect2(1084.6, -1386.0, 19.6, 15.0), Rect2(1221.6, -1351.2, 51.6, 61.35), Rect2(1228.75, -1289.85, 44.45, 4.15)],
 		"old_obbs": [Vector2(1094.2, -1378.5)],
 	},
 	{
@@ -1117,8 +1142,8 @@ const HERO_SPECS: Array[Dictionary] = [
 		"shell_cuts": [
 			Rect2(-1643.8, -1399.7, 53.2, 27.8),
 			Rect2(-1518.9, -1396.6, 13.3, 24.6),
-			Rect2(-1485.6, -1347.9, 45.3, 28.15),
-			Rect2(-1425.95, -1347.9, 31.5, 27.91),
+			Rect2(-1485.6, -1347.9, 45.3, 28.0),
+			Rect2(-1425.95, -1347.9, 31.5, 27.75),
 			Rect2(-1431.5, -1347.3, 5.65, 9.8),
 		],
 		"old_obbs": [
@@ -1150,6 +1175,7 @@ const HERO_SPECS: Array[Dictionary] = [
 		"bldg_id": "1S2E05-100-B18",
 		"glb": "res://assets_v4/v16_hero_mt_tabor_architecture.glb",
 		"markers": "MtTaborArch_Markers",
+		# The last three rects erase the superseded gatehouses and dam wall of landmarks_v4.glb, not surveyed buildings
 		"shell_cut": Rect2(1934.6, -120.3, 13.3, 17.3),
 		"shell_cuts": [
 			Rect2(1934.6, -120.3, 13.3, 17.3),

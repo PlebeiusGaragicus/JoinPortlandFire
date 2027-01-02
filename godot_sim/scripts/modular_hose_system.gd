@@ -21,20 +21,32 @@ extends Node3D
 signal hose_event(msg: String)                 ## Something happened without a key press, e.g. driving off broke a coupling
 signal held_end_lost(tool_id: String)          ## The held end was left behind (fast travel). Unequip the tool.
 signal supply_changed(flowing: bool, psi: float)
+signal water_hammer_occurred(line_id: String, surge_psi: float, governor_softened: bool)
+signal hose_kink_changed(line_id: String, kinked: bool, max_bend_deg: float, flow_mult: float)
 
 const DIR := "res://assets_v4/"
 const WRENCH := "hydrant_wrench"
 const SUPPLY := "supply_hose"
-const SUPPLY_NAME := "3\"/5\" Supply Hose"
-const HOSELINES := ["hoseline", "hoseline_1", "hoseline_2"]
-const LINE_NAMES := {"preconnect_1": "200ft 1.75\" Preconnect #1 (Red)", "preconnect_2": "200ft 1.75\" Preconnect #2 (Blue)"}
+const SUPPLY_NAME := "3\" Hydrant Supply Hose"
+const HOSELINES := ["hoseline", "hoseline_1", "hoseline_2", "hoseline_3", "booster_reel"]
+const LINE_NAMES := {
+	"preconnect_1": "200ft 1.75\" Driver Preconnect #1 (Teal/Green)",
+	"preconnect_2": "200ft 1.75\" Officer Preconnect #2 (Yellow)",
+	"preconnect_3": "200ft 1.75\"/2.5\" Officer Preconnect #3 (Red/Pink)",
+	"booster_reel": "150ft 1\" Officer Booster Reel (Red Rubber)",
+	"rear_attack_175": "600ft 1.75\" Rear Attack Bed #1",
+	"rear_attack_250": "600ft 2.5\" Rear Heavy Attack Bed #2",
+}
 
 const HYDRANT_REACH_M := 4.5                   # Widened ~40% with magnetic distance + camera-facing priority
 const HYDRANT_PSI := 65.0
 const CHARGED_PSI := 20.0
 const SECTION_M := 15.24                       # 50 ft
 const PRECONNECT_M := 61.0                     # 200 ft
-const SUPPLY_BED_M := 182.88                   # 600 ft
+const BOOSTER_REEL_M := 45.72                  # 150 ft 1" red rubber officer booster reel
+const SUPPLY_BED_M := 182.88                   # 600 ft per rear bed (4 beds on real Engine 9 A171)
+const SIDE_PRECONNECT_REACH_M := 2.95          # Magnetic reach beside driver/officer pump panels & booster reel
+const DRIVER_PUMP_PANEL_POS := Vector3(-1.10, 1.35, -1.15)
 # V16 Phase 4C: Authentic PF&R 100-ft shoulder-loaded Minute-Man / flat attack hose pack (8 folds x 3.81 m)
 const SHOULDER_LOAD_M := 30.48
 const SHOULDER_FOLDS := 8
@@ -54,6 +66,11 @@ const GROUND_MATE_REACH_M := 1.68              # Widened ~40% (was 1.2 m)
 const JOINT_BREAK_REACH_M := 1.55              # Widened ~41% (was 1.1 m)
 const SNAP_PULSE_TIME := 0.28                  # Crisp spring-in glow/rotation confirmation pulse
 const RECOIL_MAX_PSI := 250.0
+const KINK_ANGLE_DEG := 115.0                  # Sharp >115 deg bend around a doorframe/corner pinches hose
+const KINK_COS_THRESHOLD := -0.422618          # cos(115 deg) = -0.422618
+const SUPPLY_KINK_COS_THRESHOLD := -0.422618   # Matches exact >115 deg hairpin bend kink threshold
+const GROUND_CURB_STEP_M := 0.06               # Insert midpoint waypoint when climbing/dropping a curb step
+const GROUND_LIFT_MIN_M := 0.024               # Keeps flat uncharged hose above pavement/sidewalk bevels
 
 # Hydrant model (fire_hydrant_real.glb, drawn 0.14 m above the GIS point). The steamer port faces -Z.
 const HYD_BASE_Y := 0.14
@@ -64,16 +81,101 @@ const CAP_TIME := 1.55
 const VALVE_TIME := 1.5
 
 # Pump connections in Engine 9 visual_pivot space (driver side = -X). Positions match e9_pump_panel_aaa.glb.
+# Supports BOTH driver-side Steamer Intake and officer-side Auxiliary Intake for siamesed dual 3" supply (C = 0.2)!
 const PORTS := {
 	"steamer_intake": {"label": "Engine 9 Steamer Intake", "pos": Vector3(-1.205, 0.998, -1.010), "dir": Vector3(-1, 0, 0), "intake": true},
+	"officer_intake": {"label": "Engine 9 Officer Aux Intake", "pos": Vector3(1.185, 0.998, -1.010), "dir": Vector3(1, 0, 0), "intake": true},
 	"discharge_3": {"label": "Engine 9 Discharge #3", "pos": Vector3(-1.180, 0.998, -0.795), "dir": Vector3(-1, 0, 0), "intake": false},
 	"discharge_4": {"label": "Engine 9 Discharge #4", "pos": Vector3(1.150, 1.000, -0.800), "dir": Vector3(1, 0, 0), "intake": false},
 }
-const CROSSLAY_Z := {"preconnect_1": 0.188, "preconnect_2": 0.532}
-const BED_X := -0.62
+const CROSSLAY_Z := {"preconnect_1": -1.215, "preconnect_2": -1.155, "preconnect_3": -1.265}
+const BED_X := 0.128                           # Primary 3" supply bed #3 X (mirrors Engine9RealEquipment.INLETS)
 const TAIL_Z := 4.715
-const RIG_HALF := Vector2(1.34, 4.92)
+const RIG_HALF := Vector2(1.38, 4.94)          # Keeps ground hose clear of L1/R1 shutters & stainless running boards
 const ENGINE_SLACK_M := 2.5                    # Engine 9 may creep this far before a connected line lets go
+
+# Real Engine 9 (Unit A171) side straight-out preconnects & officer upper booster reel
+# Coordinates match Engine9RealEquipment.INLETS (IMG_3122 / IMG_3129 / IMG_3130 / IMG_3131) verbatim!
+const SIDE_HOSE_STATIONS: Dictionary = {
+	"preconnect_1": {
+		"side": -1, "end_state": "speedlay", "kind": "attack", "diameter_in": 1.75,
+		"max_len": PRECONNECT_M, "radius": 0.0215,
+		"inlet": Vector3(-1.190, 1.900, -1.215), "equip_side": "driver", "equip_idx": 0,
+		"tint": Color(0.06, 0.62, 0.48), "shoulder": true, "has_couplings": true,
+		"prompt": "[E] Pull Driver 1¾\" Preconnect (Teal/Green 200 ft)",
+		"repack_prompt": "[E] Repack Driver 1¾\" Preconnect (Teal/Green)",
+		"label": "Driver 1¾\" Straight-Out Speedlay (Teal/Green)",
+	},
+	"preconnect_2": {
+		"side": 1, "end_state": "speedlay", "kind": "attack", "diameter_in": 1.75,
+		"max_len": PRECONNECT_M, "radius": 0.0215,
+		"inlet": Vector3(1.190, 1.690, -1.155), "equip_side": "officer", "equip_idx": 1,
+		"tint": Color(0.95, 0.78, 0.08), "shoulder": true, "has_couplings": true,
+		"prompt": "[E] Pull Officer 1¾\" Preconnect #2 (Yellow 200 ft)",
+		"repack_prompt": "[E] Repack Officer 1¾\" Preconnect #2 (Yellow)",
+		"label": "Officer 1¾\" Straight-Out Preconnect #2 (Yellow)",
+	},
+	"preconnect_3": {
+		"side": 1, "end_state": "speedlay", "kind": "attack", "diameter_in": 1.75,
+		"max_len": PRECONNECT_M, "radius": 0.0215,
+		"inlet": Vector3(1.190, 1.690, -1.265), "equip_side": "officer", "equip_idx": 0,
+		"tint": Color(0.92, 0.16, 0.34), "shoulder": true, "has_couplings": true,
+		"prompt": "[E] Pull Officer 1¾\"/2½\" Preconnect #3 (Red/Pink 200 ft)",
+		"repack_prompt": "[E] Repack Officer Preconnect #3 (Red/Pink)",
+		"label": "Officer 1¾\"/2½\" Straight-Out Preconnect #3 (Red/Pink)",
+	},
+	"booster_reel": {
+		"side": 1, "end_state": "reel", "kind": "attack", "diameter_in": 1.0,
+		"max_len": BOOSTER_REEL_M, "radius": 0.0145,
+		"inlet": Vector3(1.140, 2.160, -0.930), "equip_side": "booster", "equip_idx": 0,
+		"tint": Color(0.76, 0.06, 0.06), "shoulder": false, "has_couplings": false,
+		"prompt": "[E] Pull Officer Booster Reel (1\" Red Rubber 150 ft)",
+		"repack_prompt": "[E] Rewind Officer 1\" Booster Reel",
+		"label": "Officer Upper 1\" Red Rubber Booster Hose Reel",
+	},
+}
+
+# Real Engine 9 (Unit A171) 4 Rear Hose Beds (far-left -> far-right, matching Engine9RealEquipment.INLETS):
+#   Bed 1 (-X outer):    600 ft 1¾" attack hose
+#   Bed 2 (center-left): 600 ft 2½" heavy attack hose
+#   Bed 3 (center-right): 600 ft 3" hydrant supply w/ Hydrant Gate #1
+#   Bed 4 (+X outer):    600 ft 3" hydrant supply w/ Hydrant Gate #2
+const REAR_HOSE_BEDS: Array[Dictionary] = [
+	{
+		"id": "rear_attack_175", "kind": "attack", "diameter_in": 1.75, "max_len": SUPPLY_BED_M,
+		"bed_x": -0.683, "inlet": Vector3(-0.683, 2.160, 4.800), "equip_side": "rear_175",
+		"radius": 0.0215, "tint": Color(0.36, 0.44, 0.24), "hydrant_gate": "",
+		"label": "Rear Bed #1 — 600ft 1¾\" Attack Hose",
+		"prompt": "[E] Pull Rear 1¾\" Attack Hose (Bed #1 — 600 ft)",
+		"repack_prompt": "[E] Repack Rear 1¾\" Attack Hose (Bed #1)",
+	},
+	{
+		"id": "rear_attack_250", "kind": "attack", "diameter_in": 2.5, "max_len": SUPPLY_BED_M,
+		"bed_x": -0.288, "inlet": Vector3(-0.288, 3.000, 4.650), "equip_side": "rear_250",
+		"radius": 0.032, "tint": Color(0.14, 0.28, 0.68), "hydrant_gate": "",
+		"label": "Rear Bed #2 — 600ft 2½\" Heavy Attack Hose",
+		"prompt": "[E] Pull Rear 2½\" Heavy Attack Hose (Bed #2 — 600 ft)",
+		"repack_prompt": "[E] Repack Rear 2½\" Heavy Attack Hose (Bed #2)",
+	},
+	{
+		"id": "rear_supply_3in_1", "kind": "supply", "diameter_in": 3.0, "max_len": SUPPLY_BED_M,
+		"bed_x": 0.128, "inlet": Vector3(0.128, 2.921, 4.850), "equip_side": "rear_hydrant_1",
+		"radius": 0.040, "tint": Color(0.96, 0.78, 0.08), "hydrant_gate": "Hydrant Gate #1",
+		"label": "Rear Bed #3 — 600ft 3\" Hydrant Supply (Hydrant Gate #1)",
+		"prompt": "[E] Pull Rear 3\" Hydrant Supply (w/ Hydrant Gate #1)",
+		"break_prompt": "[E] Break Rear 3\" Supply at Hydrant Gate #1 & Take Engine End",
+		"repack_prompt": "[E] Repack Rear 3\" Supply (Hydrant Gate #1)",
+	},
+	{
+		"id": "rear_supply_3in_2", "kind": "supply", "diameter_in": 3.0, "max_len": SUPPLY_BED_M,
+		"bed_x": 0.571, "inlet": Vector3(0.571, 2.921, 4.850), "equip_side": "rear_hydrant_2",
+		"radius": 0.040, "tint": Color(0.96, 0.78, 0.08), "hydrant_gate": "Hydrant Gate #2",
+		"label": "Rear Bed #4 — 600ft 3\" Hydrant Supply (Hydrant Gate #2)",
+		"prompt": "[E] Pull Rear 3\" Hydrant Supply (w/ Hydrant Gate #2)",
+		"break_prompt": "[E] Break Rear 3\" Supply at Hydrant Gate #2 & Take Engine End",
+		"repack_prompt": "[E] Repack Rear 3\" Supply (Hydrant Gate #2)",
+	},
+]
 
 # Path and mesh
 const STEP_M := 0.75
@@ -84,12 +186,14 @@ const SIDES := 8
 const SNAKE_AMP := 0.13
 const SNAKE_K := 1.55
 
-const HOSE_SHADER := "
+const HOSE_SHADER := """
 shader_type spatial;
 uniform sampler2D weave : source_color, filter_linear_mipmap_anisotropic, repeat_enable;
 uniform vec3 tint : source_color = vec3(0.7, 0.05, 0.05);
 uniform float radius = 0.022;
 uniform float press : hint_range(0.0, 1.0) = 0.0;
+uniform float hammer : hint_range(0.0, 1.0) = 0.0;
+uniform float kink_stiff : hint_range(0.0, 1.0) = 0.0;
 uniform float swell = 1.32;
 uniform float snake = 0.13;
 uniform float snake_k = 1.55;
@@ -100,18 +204,21 @@ void vertex() {
 	float s = UV.y;
 	float full = max(press, COLOR.g);
 	float r = radius * mix(1.0, swell, press);
-	r *= 1.0 + press * 0.016 * sin(s * 7.0 - TIME * 19.0);
+	r *= 1.0 + press * 0.016 * sin(s * 7.0 - TIME * 19.0) + hammer * 0.085 * sin(s * 4.5 - TIME * 42.0);
 	float rx = r * mix(1.30, 1.0, full);
 	float ry = r * mix(0.50, 1.0, full);
 	vec3 side = vec3(UV2.x, 0.0, UV2.y);
 	vec3 c = VERTEX;
-	c += side * (COLOR.b * snake * mix(1.0, 0.16, press) * sin(s * snake_k));
-	c += side * (press * COLOR.r * 0.0020 * sin(s * 23.0 - TIME * 61.0));
-	c.y += (ry - lay_height) * COLOR.r;
+	float snake_atten = mix(1.0, 0.14, press) * mix(1.0, 0.25, kink_stiff);
+	c += side * (COLOR.b * snake * snake_atten * sin(s * snake_k));
+	c += side * ((press * 0.0020 + hammer * 0.012) * COLOR.r * sin(s * 23.0 - TIME * 61.0));
+	// Keep both flat uncharged hose and swollen charged hose cleanly above pavement/sidewalk bevels
+	float target_h = max(ry + 0.006, 0.024);
+	c.y += (target_h - lay_height) * COLOR.r;
 	float lat = dot(NORMAL, side);
 	vec3 rest = NORMAL - side * lat;
 	VERTEX = c + side * (lat * rx) + rest * ry;
-	NORMAL = normalize(side * (lat / rx) + rest / ry);
+	NORMAL = normalize(side * (lat / max(rx, 0.002)) + rest / max(ry, 0.002));
 	UV = vec2(UV.x * 2.0, s * 9.0);
 }
 void fragment() {
@@ -120,14 +227,14 @@ void fragment() {
 	ROUGHNESS = mix(0.90, 0.72, press);
 	SPECULAR = 0.35;
 }
-"
+"""
 
 
 class HoseEnd:
-	var state: String = "ground"     # ground, held, bed, crosslay, port, hydrant
-	var port: String = ""            # PORTS key, or the preconnect id for a crosslay end
+	var state: String = "ground"     # ground, held, bed, crosslay, speedlay, reel, port, hydrant
+	var port: String = ""            # PORTS key, preconnect/booster id, or rear bed id
 	var hydrant: int = -1
-	var side: int = -1               # crosslay: side of the rig the line came off
+	var side: int = -1               # crosslay/speedlay/reel: side of the rig the line came off
 
 	static func make(st: String, port_id := "", hyd := -1, side_i := -1) -> HoseEnd:
 		var e := HoseEnd.new()
@@ -135,13 +242,17 @@ class HoseEnd:
 		return e
 
 	func on_rig() -> bool:
-		return state == "bed" or state == "crosslay" or state == "port"
+		return state == "bed" or state == "crosslay" or state == "speedlay" or state == "reel" or state == "port"
 
 
 class HoseLine:
 	var id: int
 	var kind: String                 # "attack" or "supply"
-	var line_id: String = ""         # preconnect_1 / preconnect_2 for attack lines
+	var line_id: String = ""         # preconnect_1..3, booster_reel, rear_attack_175/250, rear_supply_3in_1/2
+	var bed_id: String = ""          # rear bed id when pulled from one of the 4 rear beds
+	var hydrant_gate: String = ""    # "Hydrant Gate #1" or "Hydrant Gate #2" for 3" supply beds
+	var diameter_in: float = 1.75
+	var has_couplings: bool = true   # false on continuous 1" red rubber booster hose reel
 	var max_len: float
 	var a: HoseEnd
 	var b: HoseEnd
@@ -150,6 +261,13 @@ class HoseLine:
 	var joints := PackedFloat32Array()
 	var psi: float = 0.0
 	var press: float = 0.0
+	var hammer_pulse: float = 0.0
+	var kink_count: int = 0
+	var max_bend_deg: float = 0.0
+	var kink_severity: float = 0.0
+	var kink_flow_mult: float = 1.0
+	var kink_pos: Vector3 = Vector3.ZERO
+	var kink_notified: bool = false
 	var radius: float
 	var rig_at: Transform3D          # Engine 9 when this line was connected to it
 	# Control points = lead from end a + pts + lead to end b
@@ -214,7 +332,12 @@ var _next_id: int = 1
 var _wrench_pocketed: bool = false       # Wrench rides in the coat while both hands carry hose
 var _at_limit: bool = false
 var _was_flowing: bool = false
+var _was_supply_count: int = 0
 var _is_spraying_held: bool = false
+var _was_spraying_held: bool = false
+var _last_flowing_gpm: float = 0.0
+var _last_water_hammer_psi: float = 0.0
+var _bail_open_time_s: float = 0.0
 var _hud_visible: bool = true
 var _sim_hud_ref: Node = null
 var _sim_hud_checked: bool = false
@@ -344,23 +467,26 @@ func _cylinder(parent: Node3D, radius: float, height: float, pos: Vector3, mat: 
 
 
 func _build_discharge_4() -> void:
-	## The panel model only has driver-side ports, so give #4 a real fitting on the officer side.
+	## The panel model only has driver-side ports, so give #4 and officer aux intake real fittings on the officer side.
 	if engine9 == null or engine9.visual_pivot == null:
 		return
-	var n := Node3D.new()
-	n.name = "Discharge_4_Port"
-	n.position = PORTS.discharge_4.pos
-	n.rotation.z = -PI * 0.5                    # +Y points out of the body
-	engine9.visual_pivot.add_child(n)
-	for q: Array in [[0.072, 0.014, -0.082, _brass], [0.046, 0.080, -0.042, _brass], [0.036, 0.004, 0.000, _dark]]:
-		_cylinder(n, q[0], q[1], Vector3(0.0, q[2], 0.0), q[3]).layers = 2
+	for pair: Array in [["Discharge_4_Port", PORTS.discharge_4.pos], ["Officer_AuxIntake_Port", PORTS.officer_intake.pos]]:
+		var n := Node3D.new()
+		n.name = String(pair[0])
+		n.position = pair[1] as Vector3
+		n.rotation.z = -PI * 0.5                    # +Y points out of the body
+		engine9.visual_pivot.add_child(n)
+		for q: Array in [[0.072, 0.014, -0.082, _brass], [0.046, 0.080, -0.042, _brass], [0.036, 0.004, 0.000, _dark]]:
+			_cylinder(n, q[0], q[1], Vector3(0.0, q[2], 0.0), q[3]).layers = 2
 
 
 # =============================================================================
 # PUBLIC STATE
 # =============================================================================
 
-func is_hydrant_supply_flowing() -> bool:
+func get_connected_supply_line_count() -> int:
+	## Counts open, flowing 3" hydrant supply lines connected to Engine 9 intakes (1 = single C=0.8, 2 = siamesed dual C=0.2).
+	var count := 0
 	for l in lines:
 		if l.kind != "supply":
 			continue
@@ -369,8 +495,12 @@ func is_hydrant_supply_flowing() -> bool:
 		if hyd and port and PORTS[port.port].intake:
 			var h: Hydrant = hydrant_states[hyd.hydrant]
 			if h.uncapped and h.valve_open:
-				return true
-	return false
+				count += 1
+	return count
+
+
+func is_hydrant_supply_flowing() -> bool:
+	return get_connected_supply_line_count() > 0
 
 
 func get_hydrant_supply_psi() -> float:
@@ -390,14 +520,173 @@ func is_hose_at_limit() -> bool:
 	return held_line != null and _at_limit
 
 
+func get_nozzle_reaction_lbf() -> float:
+	## Exact NFPA nozzle reaction force (lbf) on the held attack line (with live kink restriction):
+	##   - Fog (1.75" & 1" booster): NR = 0.0505 * Q * sqrt(NP) (~62-78 lbf for 150-185 GPM 1.75")
+	##   - Smooth-bore (2.5" heavy / 15/16" 1.75"): NR = 1.57 * d^2 * NP (~110-145 lbf for 2.5")
+	if held_line == null or held_line.kind != "attack" or held_line.psi < 1.0:
+		return 0.0
+	var lid := _discharge_of(held_line)
+	var spec_v: Variant = HydraulicsAndFoamEngine.LINE_SPECS.get(lid, null)
+	if spec_v == null:
+		spec_v = HydraulicsAndFoamEngine.LINE_SPECS.get("preconnect_1")
+	var spec: Dictionary = spec_v
+	var len_ft := maxf(25.0, held_line.length() * HydraulicsAndFoamEngine.FT_PER_M)
+	var elev_ft := get_held_nozzle_elevation_delta_m() * HydraulicsAndFoamEngine.FT_PER_M
+	var rated_gpm := float(spec["rated_gpm"])
+	var np_target := float(spec["nozzle_psi"])
+	var rated_fl := HydraulicsAndFoamEngine.calc_friction_loss_psi(float(spec["c"]), rated_gpm, len_ft)
+	var ep := HydraulicsAndFoamEngine.PSI_PER_FT_ELEV * elev_ft
+	var kink_sev := clampf(held_line.kink_severity, 0.0, 1.0)
+	var kink_mult := clampf(held_line.kink_flow_mult, 0.18, 1.0)
+	var kink_imp := 1.0 / maxf(kink_mult * kink_mult, 0.032) if kink_sev > 0.001 else 1.0
+	var kink_fl := lerpf(12.0, 75.0, kink_sev) if kink_sev > 0.001 else 0.0
+	var np_deliv := maxf(0.0, held_line.psi - ep) / (1.0 + (rated_fl * kink_imp + kink_fl) / maxf(np_target, 1.0))
+	var gpm := clampf(rated_gpm * sqrt(np_deliv / maxf(np_target, 1.0)), 0.0, float(spec["gpm_max"]) * 1.25)
+	return HydraulicsAndFoamEngine.calc_nozzle_reaction_lbf(
+		String(spec["nozzle_type"]), np_deliv, gpm, float(spec["tip_diameter_in"])
+	)
+
+
 func get_nozzle_recoil_strength() -> float:
-	## Returns 0.0..1.0 recoil strength scaled linearly by live nozzle PSI while spraying
-	## (physically matching nozzle reaction force R ~ NP). Ready for player_controller.apply_tool_impact_feedback().
+	## Returns 0.0..1.0 recoil strength driven by true NFPA nozzle reaction force (lbf) while spraying!
 	if held_line == null or held_line.kind != "attack" or not _is_spraying_held:
 		return 0.0
 	if held_line.psi < 1.0:
 		return 0.0
-	return clampf(held_line.psi / RECOIL_MAX_PSI, 0.0, 1.0)
+	return clampf(get_nozzle_reaction_lbf() / 135.0, 0.0, 1.0)
+
+
+func get_last_water_hammer_psi() -> float:
+	return _last_water_hammer_psi
+
+
+func get_line_kink_info(line_id: String = "") -> Dictionary:
+	var target: HoseLine = held_line if line_id == "" else null
+	if target == null and line_id != "":
+		for l in lines:
+			if l.line_id == line_id or _discharge_of(l) == line_id:
+				target = l
+				break
+	if target == null:
+		return {"kinked": false, "kink_count": 0, "max_bend_deg": 0.0, "severity": 0.0, "flow_mult": 1.0, "pos": Vector3.ZERO}
+	return {
+		"kinked": target.kink_count > 0,
+		"kink_count": target.kink_count,
+		"max_bend_deg": target.max_bend_deg,
+		"severity": target.kink_severity,
+		"flow_mult": target.kink_flow_mult,
+		"pos": target.kink_pos,
+	}
+
+
+func get_held_line_kink_info() -> Dictionary:
+	return get_line_kink_info("")
+
+
+func is_line_kinked(line_id: String = "") -> bool:
+	return bool(get_line_kink_info(line_id).get("kinked", false))
+
+
+func stow_line(line_id: String = "") -> bool:
+	## Cleanly stows and immediately hides/clears the catenary mesh of `line_id` (or the held line).
+	var target: HoseLine = held_line if line_id == "" else _find_line_by_id(line_id)
+	if target == null:
+		return false
+	var lid := target.line_id
+	_remove_line(target)
+	if compartments and lid in ["preconnect_1", "preconnect_2"]:
+		compartments.restock_line(lid)
+	_update_pressures()
+	_update_bed_load()
+	_update_nozzle_telemetry()
+	return true
+
+
+func get_line_length_m(line_id: String) -> float:
+	for l in lines:
+		if l.line_id == line_id or _discharge_of(l) == line_id:
+			return l.length()
+	return 0.0
+
+
+func get_held_line_length_m() -> float:
+	return held_line.length() if held_line != null else 0.0
+
+
+func get_held_nozzle_elevation_delta_m() -> float:
+	if held_line == null or _hand == Vector3.INF:
+		return 0.0
+	return _hand.y - (_rig().origin.y + 1.35)
+
+
+func is_supply_line_kinked() -> bool:
+	## Detects sharp hairpin kinks (> 115 deg bend) on any deployed supply line connected to Engine 9.
+	for l in lines:
+		if l.kind != "supply" or l.pts.size() < 4:
+			continue
+		if l.end_of("hydrant") == null and l.end_of("port") == null:
+			continue
+		for i in range(1, l.pts.size() - 1):
+			var v0 := (l.pts[i] - l.pts[i - 1]).slide(Vector3.UP)
+			var v1 := (l.pts[i + 1] - l.pts[i]).slide(Vector3.UP)
+			if v0.length() > 0.30 and v1.length() > 0.30:
+				if v0.normalized().dot(v1.normalized()) < KINK_COS_THRESHOLD:
+					return true
+	return false
+
+
+func get_supply_hydrant_gate_info() -> Dictionary:
+	## Reports live 3" supply line + Rear Hydrant Gate Valve status:
+	## Single 3" -> C = 0.8; Dual Siamesed 3" -> C = 0.2 (AP = 10 PSI > 350 GPM).
+	var sup_count := get_connected_supply_line_count()
+	var eff_c := HydraulicsAndFoamEngine.calc_siamesed_c_coeff(0.8, maxi(1, sup_count))
+	for l in lines:
+		if l.kind != "supply":
+			continue
+		var hyd := l.end_of("hydrant")
+		var port := l.end_of("port")
+		if hyd and port and PORTS[port.port].intake:
+			var h: Hydrant = hydrant_states[hyd.hydrant]
+			return {
+				"connected": true, "flowing": h.uncapped and h.valve_open,
+				"psi": HYDRANT_PSI if (h.uncapped and h.valve_open) else 0.0,
+				"bed_id": l.bed_id if l.bed_id != "" else "rear_supply_3in_1",
+				"hydrant_gate": l.hydrant_gate if l.hydrant_gate != "" else "Hydrant Gate #1",
+				"diameter_in": l.diameter_in, "length_m": l.length(),
+				"supply_line_count": sup_count,
+				"siamesed_dual": sup_count >= 2,
+				"coefficient_c": eff_c, "appliance_loss_above_350_gpm_psi": 10.0,
+				"kinked": is_supply_line_kinked(),
+			}
+	return {
+		"connected": false, "flowing": false, "psi": 0.0, "bed_id": "", "hydrant_gate": "",
+		"diameter_in": 3.0, "length_m": 0.0, "supply_line_count": 0, "siamesed_dual": false,
+		"coefficient_c": 0.8, "appliance_loss_above_350_gpm_psi": 10.0, "kinked": false,
+	}
+
+
+func get_hose_bed_inventory() -> Dictionary:
+	## Full Engine 9 (Unit A171) 4-side-station + 4-rear-bed inventory snapshot for HUD & QA.
+	var side_inv := {}
+	for sid: String in SIDE_HOSE_STATIONS:
+		var st: Dictionary = SIDE_HOSE_STATIONS[sid]
+		side_inv[sid] = {
+			"label": st["label"], "side": st["side"], "diameter_in": st["diameter_in"],
+			"max_ft": roundi(float(st["max_len"]) / 0.3048), "deployed": _find_line_by_id(sid) != null,
+		}
+	var rear_inv := {}
+	for bed: Dictionary in REAR_HOSE_BEDS:
+		var bid := String(bed["id"])
+		var used_m := _bed_used_m(bid)
+		rear_inv[bid] = {
+			"label": bed["label"], "kind": bed["kind"], "diameter_in": bed["diameter_in"],
+			"hydrant_gate": bed["hydrant_gate"],
+			"remaining_ft": roundi(maxf(0.0, float(bed["max_len"]) - used_m) / 0.3048),
+			"max_ft": roundi(float(bed["max_len"]) / 0.3048),
+			"deployed": _find_line_by_bed(bid) != null,
+		}
+	return {"side_stations": side_inv, "rear_beds": rear_inv}
 
 
 func set_hud_visible(vis: bool) -> void:
@@ -523,7 +812,8 @@ func get_status_summary() -> Dictionary:
 	var ls: Array[Dictionary] = []
 	for l in lines:
 		ls.append({
-			"id": l.id, "kind": l.kind, "line_id": l.line_id, "length_m": l.length(), "length_ft": l.length() / 0.3048,
+			"id": l.id, "kind": l.kind, "line_id": l.line_id, "bed_id": l.bed_id, "hydrant_gate": l.hydrant_gate,
+			"diameter_in": l.diameter_in, "length_m": l.length(), "length_ft": l.length() / 0.3048,
 			"max_m": l.max_len, "psi": l.psi, "pressurized": l.charged(), "radius_m": l.radius * (PRESSURE_SWELL if l.charged() else 1.0),
 			"waypoints": l.pts.size(), "joints": l.joints.size(), "end_a": _end_text(l.a), "end_b": _end_text(l.b), "held": l == held_line})
 	var open := 0
@@ -531,17 +821,29 @@ func get_status_summary() -> Dictionary:
 	for h: Hydrant in hydrant_states.values():
 		uncapped += int(h.uncapped)
 		open += int(h.valve_open)
+	var sup_cnt := get_connected_supply_line_count()
+	var held_ki := get_held_line_kink_info()
 	return {
-		"supply_flowing": is_hydrant_supply_flowing(), "supply_psi": get_hydrant_supply_psi(), "held_discharge_id": get_held_line_discharge_id(),
-		"at_limit": is_hose_at_limit(), "held_length_m": held_line.length() if held_line else 0.0, "lines": ls,
-		"hydrants_uncapped": uncapped, "hydrants_open": open, "supply_bed_m": SUPPLY_BED_M - _supply_used(), "wrench_pocketed": _wrench_pocketed,
-		"last_msg": last_msg}
+		"supply_flowing": is_hydrant_supply_flowing(), "supply_psi": get_hydrant_supply_psi(),
+		"supply_line_count": sup_cnt, "siamesed_dual_supply": sup_cnt >= 2,
+		"held_discharge_id": get_held_line_discharge_id(),
+		"at_limit": is_hose_at_limit(), "held_length_m": held_line.length() if held_line else 0.0,
+		"nozzle_reaction_lbf": get_nozzle_reaction_lbf(), "supply_kinked": is_supply_line_kinked(),
+		"held_kinked": bool(held_ki["kinked"]), "held_max_bend_deg": float(held_ki["max_bend_deg"]),
+		"held_kink_flow_mult": float(held_ki["flow_mult"]), "last_water_hammer_psi": _last_water_hammer_psi,
+		"hydrant_gate_info": get_supply_hydrant_gate_info(), "lines": ls,
+		"hydrants_uncapped": uncapped, "hydrants_open": open,
+		"supply_bed_m": maxf(0.0, SUPPLY_BED_M - _bed_used_m("rear_supply_3in_1")),
+		"supply_total_m": maxf(0.0, SUPPLY_BED_M * 2.0 - _supply_used()),
+		"wrench_pocketed": _wrench_pocketed, "last_msg": last_msg}
 
 
 func _end_text(e: HoseEnd) -> String:
 	match e.state:
-		"port", "crosslay":
+		"port", "crosslay", "speedlay", "reel":
 			return e.port
+		"bed":
+			return e.port if e.port != "" else "bed"
 		"hydrant":
 			return "hydrant_%d" % e.hydrant
 	return e.state
@@ -549,9 +851,13 @@ func _end_text(e: HoseEnd) -> String:
 
 func _discharge_of(l: HoseLine) -> String:
 	for e: HoseEnd in [l.a, l.b]:
-		if e.state == "crosslay" or (e.state == "port" and not PORTS[e.port].intake):
+		if e.state == "crosslay" or e.state == "speedlay" or e.state == "reel":
 			return e.port
-	return ""
+		if e.state == "bed" and l.kind == "attack" and e.port != "":
+			return e.port
+		if e.state == "port" and PORTS.has(e.port) and not PORTS[e.port].intake:
+			return e.port
+	return l.line_id if (l.kind == "attack" and l.line_id != "") else ""
 
 
 func _update_pressures() -> void:
@@ -565,13 +871,50 @@ func _update_pressures() -> void:
 			l.psi = 0.0
 		else:
 			l.psi = psi
+		if l.pts.size() >= 3:
+			_evaluate_line_kinks(l)
 		if l.press != (1.0 if l.charged() else 0.0):
 			set_process(true)
-	var flowing := is_hydrant_supply_flowing()
-	if flowing != _was_flowing:
+	var sup_cnt := get_connected_supply_line_count()
+	var flowing := sup_cnt > 0
+	if flowing != _was_flowing or sup_cnt != _was_supply_count:
 		_was_flowing = flowing
+		_was_supply_count = sup_cnt
+		var pp := _get_pump_panel()
+		if pp != null and pp.has_method("set_supply_line_count"):
+			pp.call("set_supply_line_count", maxi(1, sup_cnt))
 		supply_changed.emit(flowing, get_hydrant_supply_psi())
 	_update_nozzle_telemetry()
+
+
+func _rear_bed_spec(bed_id: String) -> Dictionary:
+	for bed: Dictionary in REAR_HOSE_BEDS:
+		if String(bed["id"]) == bed_id:
+			return bed
+	return REAR_HOSE_BEDS[2]  # Default: Rear Bed #3 (3" Hydrant Supply w/ Hydrant Gate #1)
+
+
+func _find_line_by_id(line_id: String) -> HoseLine:
+	for l in lines:
+		if l.line_id == line_id:
+			return l
+	return null
+
+
+func _find_line_by_bed(bed_id: String) -> HoseLine:
+	for l in lines:
+		if l.bed_id == bed_id:
+			return l
+	return null
+
+
+func _bed_used_m(bed_id: String) -> float:
+	var used := 0.0
+	for l in lines:
+		var bid := l.bed_id if l.bed_id != "" else ("rear_supply_3in_1" if l.kind == "supply" else "")
+		if bid == bed_id:
+			used += l.length() if l.end_of("bed") else l.max_len
+	return minf(used, SUPPLY_BED_M)
 
 
 func _supply_used() -> float:
@@ -579,12 +922,12 @@ func _supply_used() -> float:
 	for l in lines:
 		if l.kind == "supply":
 			used += l.length() if l.end_of("bed") else l.max_len
-	return minf(used, SUPPLY_BED_M)
+	return minf(used, SUPPLY_BED_M * 2.0)
 
 
 func _update_bed_load() -> void:
 	if compartments:
-		compartments.set_rear_bed_load(1.0 - _supply_used() / SUPPLY_BED_M)
+		compartments.set_rear_bed_load(clampf(1.0 - _supply_used() / (SUPPLY_BED_M * 2.0), 0.0, 1.0))
 
 
 # =============================================================================
@@ -663,28 +1006,85 @@ func interact(player_pos: Vector3, equipped_tool_id: String, aim_dir: Vector3 = 
 			_empty_hands(out)
 			out.msg = "Hose end set down"
 		"repack_supply":
+			var rep_gate := held_line.hydrant_gate if held_line != null and held_line.hydrant_gate != "" else "Rear Bed"
 			_remove_line(held_line)
 			_play("drop", player_pos)
 			_empty_hands(out)
-			out.msg = "Supply hose repacked in the rear bed"
+			out.msg = "3\" Hydrant supply hose repacked in Engine 9 Rear Bed (%s)" % rep_gate
+		"repack_attack":
+			var lid := held_line.line_id if held_line != null else ""
+			var was_reel := lid == "booster_reel"
+			_remove_line(held_line)
+			if compartments and lid in ["preconnect_1", "preconnect_2"]:
+				compartments.restock_line(lid)
+			_play("drop", player_pos)
+			_empty_hands(out)
+			out.msg = "Officer 1\" Booster Reel rewound cleanly!" if was_reel else ("Repacked %s on Engine 9" % LINE_NAMES.get(lid, lid))
+		"pull_side_line":
+			var sid := String(r.get("line_id", "preconnect_1"))
+			var st: Dictionary = SIDE_HOSE_STATIONS[sid]
+			var end_st := String(st["end_state"])
+			var side_i := int(st["side"])
+			var l := _new_line("attack", HoseEnd.make(end_st, sid, -1, side_i), float(st["max_len"]), sid)
+			if bool(st.get("shoulder", false)):
+				l.shoulder_carrying = true
+				l.shoulder_paid_out_m = 0.0
+				l.shoulder_last_folds = SHOULDER_FOLDS
+				l.shoulder_color = st["tint"] as Color
+				l.shoulder_anchor_pos = player_pos
+				l.shoulder_anchor_valid = true
+			_hold(l, _hand_guess(player_pos))
+			_sync_shoulder_visual()
+			_play("drag", player_pos)
+			out.equip_tool_id = "hoseline"
+			out.equip_tool_name = LINE_NAMES.get(sid, String(st["label"]))
+			out.equip_node = _make_attack_nozzle(sid)
+			if compartments and sid in ["preconnect_1", "preconnect_2"]:
+				compartments.active_line_id = sid
+			out.msg = "Pulled %s (%d ft)" % [String(st["label"]), roundi(float(st["max_len"]) / 0.3048)]
+		"pull_rear_attack":
+			var bid := String(r.get("bed_id", "rear_attack_175"))
+			var bed := _rear_bed_spec(bid)
+			var l := _new_line("attack", HoseEnd.make("bed", bid), float(bed["max_len"]), bid)
+			l.bed_id = bid
+			l.shoulder_carrying = true
+			l.shoulder_paid_out_m = 0.0
+			l.shoulder_last_folds = SHOULDER_FOLDS
+			l.shoulder_color = bed["tint"] as Color
+			l.shoulder_anchor_pos = player_pos
+			l.shoulder_anchor_valid = true
+			_hold(l, _hand_guess(player_pos))
+			_sync_shoulder_visual()
+			_play("drag", player_pos)
+			out.equip_tool_id = "hoseline"
+			out.equip_tool_name = LINE_NAMES.get(bid, String(bed["label"]))
+			out.equip_node = _make_attack_nozzle(bid)
+			out.msg = "Pulled %s (600 ft available)" % String(bed["label"])
 		"pull_supply":
-			var l := _new_line("supply", HoseEnd.make("bed"), SUPPLY_BED_M - _supply_used())
+			var sbid := String(r.get("bed_id", "rear_supply_3in_1"))
+			var sbed := _rear_bed_spec(sbid)
+			var rem_m := maxf(SECTION_M, float(sbed["max_len"]) - _bed_used_m(sbid))
+			var l := _new_line("supply", HoseEnd.make("bed", sbid), rem_m, sbid)
+			l.bed_id = sbid
+			l.hydrant_gate = String(sbed["hydrant_gate"])
 			_hold(l, _hand_guess(player_pos))
 			_play("drag", player_pos)
 			_take_supply(out, equipped_tool_id)
-			out.msg = "Pulled 3\"/5\" supply hose from Engine 9 Rear Bed (600 ft available)"
+			out.msg = "Pulled 3\" Hydrant Supply from %s (%d ft available)" % [String(sbed["label"]), roundi(rem_m / 0.3048)]
 		"take_bed_end":
 			var l: HoseLine = r.line
 			if l.a.state == "bed":
 				_flip(l)
+			var tb_bed := _rear_bed_spec(l.bed_id if l.bed_id != "" else "rear_supply_3in_1")
 			# The next coupling up the load comes off with it, which leaves enough to reach the pump panel
 			l.max_len = minf(ceilf((l.length() + 9.0) / SECTION_M) * SECTION_M, SUPPLY_BED_M)
 			l.b = HoseEnd.make("ground")
 			_hold(l, _hand_guess(player_pos))
-			_spawn_snap_pulse(_rig() * Vector3(BED_X, 2.65, TAIL_Z), Vector3.BACK, Color(1.0, 0.82, 0.28), 0.095)
+			_spawn_snap_pulse(_rig() * (tb_bed["inlet"] as Vector3), Vector3.BACK, Color(1.0, 0.82, 0.28), 0.095)
 			_play("couple", player_pos)
 			_take_supply(out, equipped_tool_id)
-			out.msg = "BROKEN AT BED (%d ft) — Couple this end to Engine 9 Steamer Intake" % roundi(l.max_len / 0.3048)
+			var gate_lbl := l.hydrant_gate if l.hydrant_gate != "" else "Hydrant Gate #1"
+			out.msg = "BROKEN AT %s (%d ft) — Couple this end to Engine 9 Steamer Intake" % [gate_lbl.to_upper(), roundi(l.max_len / 0.3048)]
 		"uncouple_hydrant", "uncouple_port":
 			var snap_at := h.pos + HYD_PORT if h != null else player_pos + Vector3(0.0, 0.9, 0.0)
 			if r.action == "uncouple_port" and r.has("port") and PORTS.has(r.port):
@@ -707,13 +1107,13 @@ func interact(player_pos: Vector3, equipped_tool_id: String, aim_dir: Vector3 = 
 				l.nozzle.queue_free()
 				l.nozzle = null
 				out.equip_tool_id = "hoseline"
-				out.equip_tool_name = LINE_NAMES[l.line_id]
-				if compartments:
+				out.equip_tool_name = LINE_NAMES.get(l.line_id, "Attack Hoseline")
+				out.equip_node = _make_attack_nozzle(l.line_id)
+				if compartments and l.line_id in ["preconnect_1", "preconnect_2"]:
 					compartments.active_line_id = l.line_id
-					out.equip_node = compartments.make_hand_nozzle(l.line_id)
 			else:
 				_take_supply(out, equipped_tool_id)
-			out.msg = "Picked up " + (LINE_NAMES[l.line_id] if l.kind == "attack" else SUPPLY_NAME)
+			out.msg = "Picked up " + (LINE_NAMES.get(l.line_id, "Attack Hoseline") if l.kind == "attack" else SUPPLY_NAME)
 		"couple_sections":
 			var couple_pt: Vector3 = (r.line as HoseLine).pts[0] if r.at_a else (r.line as HoseLine).pts[(r.line as HoseLine).pts.size() - 1]
 			_join_ground(r.line, r.at_a, r.line2, r.at_a2)
@@ -751,20 +1151,40 @@ func handle_tool_dropped(tool_id: String, _world_pos: Vector3) -> Dictionary:
 
 
 func reset_all() -> void:
-	## Everything back on the rig, every hydrant capped.
+	## Everything back on the rig, every hydrant capped, every catenary mesh hidden & cleared immediately!
 	for l: HoseLine in lines.duplicate():
 		_remove_line(l)
+	lines.clear()
+	held_line = null
+	_hand = Vector3.INF
+	_at_limit = false
+	_is_spraying_held = false
+	_was_spraying_held = false
+	_last_flowing_gpm = 0.0
+	_last_water_hammer_psi = 0.0
+	_bail_open_time_s = 0.0
+	# Sweep any residual Hose_* children so no stray catenary mesh can remain visible across the apron
+	for child in get_children():
+		if child is Node3D and String(child.name).begins_with("Hose_"):
+			(child as Node3D).visible = false
+			remove_child(child)
+			child.queue_free()
 	for h: Hydrant in hydrant_states.values():
-		h.root.queue_free()
+		if is_instance_valid(h.root):
+			h.root.visible = false
+			remove_child(h.root)
+			h.root.queue_free()
 	hydrant_states.clear()
 	for sp: Dictionary in _snap_pulses:
 		if is_instance_valid(sp.get("root")):
+			(sp["root"] as Node3D).visible = false
 			(sp["root"] as Node3D).queue_free()
 	_snap_pulses.clear()
+	if is_instance_valid(_wrench_fx):
+		_wrench_fx.visible = false
 	_wrench_fx = null
-	_is_spraying_held = false
 	if compartments:
-		for id: String in LINE_NAMES:
+		for id: String in ["preconnect_1", "preconnect_2"]:
 			compartments.restock_line(id)
 		if _wrench_pocketed:
 			compartments.restock(WRENCH)
@@ -773,6 +1193,7 @@ func reset_all() -> void:
 	_update_pressures()
 	_update_bed_load()
 	_update_nozzle_telemetry()
+	set_process(false)
 
 
 func _result() -> Dictionary:
@@ -854,23 +1275,40 @@ func _magnetic_score(player_pos: Vector3, target_pos: Vector3, max_reach: float,
 
 func _resolve(pos: Vector3, tool: String, aim_dir: Vector3 = Vector3.ZERO) -> Dictionary:
 	var none := {"action": "", "prompt": ""}
-	if world_data == null or tool in HOSELINES:
+	if world_data == null and engine9 == null:
 		return none
-	var carrying := tool == SUPPLY and held_line != null
-	var wrench := tool == WRENCH or (carrying and _wrench_pocketed)
-	var free := tool == "" or tool == WRENCH
 	var aim_f := _get_aim_frame(pos, aim_dir)
 	var aim_o: Vector3 = aim_f[0]
 	var aim_d: Vector3 = aim_f[1]
 	var has_aim: bool = aim_f[2]
 	var rig := _rig()
 	var p := rig.affine_inverse() * pos
+
+	# Holding an attack line near its home side speedlay, booster reel, or rear bed -> offer repack / rewind!
+	if tool in HOSELINES:
+		if held_line != null and held_line.kind == "attack":
+			var lid := held_line.line_id
+			if SIDE_HOSE_STATIONS.has(lid):
+				var st: Dictionary = SIDE_HOSE_STATIONS[lid]
+				var st_inlet := _side_inlet_local(lid)
+				var st_w := rig * st_inlet
+				if _in_side_station_zone(p, int(st["side"])) and Vector2(st_w.x - pos.x, st_w.z - pos.z).length() <= SIDE_PRECONNECT_REACH_M:
+					if lid != "preconnect_1" or _prefer_driver_speedlay_over_panel(p, pos, rig, aim_o, aim_d, has_aim):
+						return {"action": "repack_attack", "prompt": String(st["repack_prompt"])}
+			elif held_line.bed_id != "" and _behind_rig(p) and not _rear_bay_zone(p, aim_d, has_aim):
+				var rbed := _rear_bed_spec(held_line.bed_id)
+				return {"action": "repack_attack", "prompt": String(rbed["repack_prompt"])}
+		return none
+
+	var carrying := tool == SUPPLY and held_line != null
+	var wrench := tool == WRENCH or (carrying and _wrench_pocketed)
+	var free := tool == "" or tool == WRENCH
 	var hint := none
 	var best := none
 	var best_score := INF
 
 	# 1. Hydrant candidate (widened 4.5 m magnetic radius + facing priority)
-	var hi := _nearest_hydrant(pos, aim_o, aim_d, has_aim)
+	var hi := _nearest_hydrant(pos, aim_o, aim_d, has_aim) if world_data != null else -1
 	if hi >= 0:
 		var hg: Array = world_data.hydrants[hi]
 		var h_pos := Vector3(float(hg[0]), float(hg[2]) + HYD_BASE_Y + 0.55, float(hg[1]))
@@ -888,10 +1326,10 @@ func _resolve(pos: Vector3, tool: String, aim_dir: Vector3 = Vector3.ZERO) -> Di
 			if carrying:
 				if h_score < best_score:
 					best_score = h_score
-					best = {"action": "couple_hydrant", "hydrant": hi, "prompt": "[E] Couple 3\"/5\" Supply Hose to Hydrant"}
+					best = {"action": "couple_hydrant", "hydrant": hi, "prompt": "[E] Couple 3\" Hydrant Supply Hose to Hydrant"}
 			elif free:
-				hint = {"action": "need_hose", "prompt": "Hydrant Open: Pull 3\"/5\" Supply Hose from Engine 9 Rear Bed",
-					"msg": "Pull supply hose from the rear bed of Engine 9 and bring it here"}
+				hint = {"action": "need_hose", "prompt": "Hydrant Open: Pull 3\" Hydrant Supply Hose from Engine 9 Rear Beds #3/#4",
+					"msg": "Pull 3\" supply hose from Engine 9 Rear Beds #3 or #4 (w/ Hydrant Gate) and bring it here"}
 		elif free:
 			var far := h.line.b if h.line.a.hydrant == hi else h.line.a
 			if tool == WRENCH and h.valve_open:
@@ -921,7 +1359,7 @@ func _resolve(pos: Vector3, tool: String, aim_dir: Vector3 = Vector3.ZERO) -> Di
 			var p_score := _magnetic_score(pos, p_w, PORT_REACH_OUT_CARRY, aim_o, aim_d, has_aim, -0.18)
 			if p_score < best_score:
 				best_score = p_score
-				best = {"action": "couple_port", "port": port, "prompt": "[E] Couple Supply Hose to %s" % PORTS[port].label}
+				best = {"action": "couple_port", "port": port, "prompt": "[E] Couple 3\" Supply Hose to %s" % PORTS[port].label}
 		var near := _ground_end_near(pos, GROUND_JOIN_REACH_M, "supply", held_line, aim_o, aim_d, has_aim)
 		if not near.is_empty():
 			var n_score := _magnetic_score(pos, near.pos as Vector3, GROUND_JOIN_REACH_M, aim_o, aim_d, has_aim, -0.05)
@@ -929,11 +1367,12 @@ func _resolve(pos: Vector3, tool: String, aim_dir: Vector3 = Vector3.ZERO) -> Di
 				best_score = n_score
 				best = {"action": "join_sections", "line": near.line, "at_a": near.at_a, "prompt": "[E] Couple Hose Sections Together"}
 		if _behind_rig(p) and not held_line.a.state in ["hydrant", "port"]:
-			var bed_w := rig * Vector3(BED_X, 2.2, TAIL_Z)
+			var r_spec := _rear_bed_spec(held_line.bed_id if held_line.bed_id != "" else "rear_supply_3in_1")
+			var bed_w := rig * (r_spec["inlet"] as Vector3)
 			var b_score := _magnetic_score(pos, bed_w, TAIL_REACH_M, aim_o, aim_d, has_aim, 0.02)
 			if b_score < best_score:
 				best_score = b_score
-				best = {"action": "repack_supply", "prompt": "[E] Repack Supply Hose in Rear Bed"}
+				best = {"action": "repack_supply", "prompt": String(r_spec["repack_prompt"])}
 		if best.action != "":
 			return best
 		if hint.action != "":
@@ -954,7 +1393,7 @@ func _resolve(pos: Vector3, tool: String, aim_dir: Vector3 = Vector3.ZERO) -> Di
 				else:
 					best_score = n_score
 					best = {"action": "pick_up_end", "line": near.line, "at_a": near.at_a,
-						"prompt": "[E] Pick Up %s" % (LINE_NAMES[near.line.line_id] if near.nozzle else "Supply Hose End")}
+						"prompt": "[E] Pick Up %s" % (LINE_NAMES.get(near.line.line_id, "Attack Hoseline") if near.nozzle else "3\" Supply Hose End")}
 		if tool == WRENCH:                          # empty hands at the panel belong to the pump operator
 			var port := _port_near(p, PORT_REACH_OUT_WRENCH, PORT_REACH_ALONG_WRENCH, false, pos, aim_o, aim_d, has_aim)
 			var on := _line_on_port(port) if port != "" else null
@@ -964,20 +1403,21 @@ func _resolve(pos: Vector3, tool: String, aim_dir: Vector3 = Vector3.ZERO) -> Di
 				if p_score < best_score:
 					best_score = p_score
 					best = {"action": "uncouple_port", "line": on, "end_state": "port", "port": port, "prompt": "[E] Break Connection at %s" % PORTS[port].label}
+
+		# 2. Side Straight-Out Preconnects beside Pump Panel & Officer Upper 1" Booster Reel (empty hands only!)
+		if tool == "" and engine9 != null:
+			var side_pick := _side_station_near(p, pos, rig, aim_o, aim_d, has_aim)
+			if not side_pick.is_empty() and float(side_pick["score"]) < best_score:
+				best_score = float(side_pick["score"])
+				best = {"action": "pull_side_line", "line_id": side_pick["line_id"], "prompt": side_pick["prompt"]}
+
+		# 3. 4 Real Rear Hose Beds: Far-Left 1¾" (600ft), Center-Left 2½" (600ft), & Two 3" Hydrant Supply Beds w/ Hydrant Gates!
 		if _behind_rig(p) and not _rear_bay_zone(p, aim_d, has_aim):
-			var bed_w := rig * Vector3(BED_X, 2.3, TAIL_Z)
-			var b_score := _magnetic_score(pos, bed_w, TAIL_REACH_M, aim_o, aim_d, has_aim, -0.08)
-			if b_score < best_score:
-				var bedded: HoseLine = null
-				for l in lines:
-					if l.end_of("bed"):
-						bedded = l
-				if bedded:
-					best_score = b_score
-					best = {"action": "take_bed_end", "line": bedded, "prompt": "[E] Break Supply Hose at Rear Bed & Take Engine End"}
-				elif SUPPLY_BED_M - _supply_used() >= SECTION_M:
-					best_score = b_score
-					best = {"action": "pull_supply", "prompt": "[E] Pull 3\"/5\" Supply Hose from Rear Bed"}
+			var rear_pick := _rear_bed_near(p, pos, rig, tool, aim_o, aim_d, has_aim)
+			if not rear_pick.is_empty() and float(rear_pick["score"]) < best_score:
+				best_score = float(rear_pick["score"])
+				best = rear_pick["candidate"]
+
 		var j := _joint_near(pos, JOINT_BREAK_REACH_M, aim_o, aim_d, has_aim)
 		if not j.is_empty():
 			var j_score := _magnetic_score(pos, j.pos as Vector3, JOINT_BREAK_REACH_M, aim_o, aim_d, has_aim, 0.14)
@@ -985,6 +1425,132 @@ func _resolve(pos: Vector3, tool: String, aim_dir: Vector3 = Vector3.ZERO) -> Di
 				best_score = j_score
 				best = {"action": "break_joint", "line": j.line, "s": j.s, "prompt": "[E] Break Hose Coupling"}
 	return best if best.action != "" else hint
+
+
+func _side_inlet_local(line_id: String, side_override: int = 0) -> Vector3:
+	## Exact A171 pump-panel / speedlay inlet in Engine 9 visual_pivot space (always forward of L1/R1 shutters!).
+	## Respects `side_override` (-1 driver, +1 officer) so preconnects pulled from either side attach cleanly
+	## at that side's straight-out speedlay tray instead of clipping diagonally through L1 or R1!
+	var st: Dictionary = SIDE_HOSE_STATIONS.get(line_id, {})
+	var eff_side := side_override if side_override != 0 else int(st.get("side", -1))
+	var fallback: Vector3 = st.get("inlet", Vector3(-1.190, 1.900, -1.215))
+	var equip_side := String(st.get("equip_side", "driver"))
+	var equip_idx := int(st.get("equip_idx", 0))
+	if line_id != "booster_reel":
+		if eff_side < 0:
+			fallback = Vector3(-1.190, 1.900, -1.215)
+			equip_side = "driver"
+			equip_idx = 0
+		else:
+			fallback = Vector3(1.190, 1.690, -1.265 if line_id == "preconnect_3" else -1.155)
+			equip_side = "officer"
+			equip_idx = 0 if line_id == "preconnect_3" else 1
+	if engine9 != null and engine9.visual_pivot != null:
+		var eq := engine9.visual_pivot.get_node_or_null(^"Engine9_RealEquipment")
+		if eq != null and eq.has_method("get_preconnect_inlet"):
+			var w: Vector3 = eq.call("get_preconnect_inlet", equip_side, equip_idx)
+			return _rig().affine_inverse() * w
+	return fallback
+
+
+func _rear_inlet_local(bed_id: String) -> Vector3:
+	var bed := _rear_bed_spec(bed_id)
+	var fallback: Vector3 = bed.get("inlet", Vector3(BED_X, 2.921, 4.850))
+	if engine9 != null and engine9.visual_pivot != null:
+		var eq := engine9.visual_pivot.get_node_or_null(^"Engine9_RealEquipment")
+		if eq != null and eq.has_method("get_preconnect_inlet") and bed.has("equip_side"):
+			var w: Vector3 = eq.call("get_preconnect_inlet", String(bed["equip_side"]), 0)
+			return _rig().affine_inverse() * w
+	return fallback
+
+
+func _in_side_station_zone(p: Vector3, side: int) -> bool:
+	var out_x := p.x * float(side)
+	return out_x >= 0.85 and out_x <= 3.45 and p.z >= -2.45 and p.z <= -0.15 and absf(p.y) < 2.2
+
+
+func _prefer_driver_speedlay_over_panel(p: Vector3, pos: Vector3, rig: Transform3D, aim_o: Vector3, aim_d: Vector3, has_aim: bool) -> bool:
+	## Keeps driver-side PumpPanelController [E] completely unblocked when standing straight at the gauges,
+	## while making the Teal/Green straight-out 1¾" speedlay immediately grab-able when looking up/forward at it!
+	var panel_w := rig * DRIVER_PUMP_PANEL_POS
+	if pos.distance_to(panel_w) > 1.85:
+		return true
+	if has_aim:
+		var inlet_w := rig * _side_inlet_local("preconnect_1")
+		var to_inlet := (inlet_w - aim_o).normalized()
+		var to_panel := (panel_w - aim_o).normalized()
+		if aim_d.y > 0.12 and aim_d.dot(to_inlet) > 0.72:
+			return true
+		if aim_d.dot(to_inlet) > aim_d.dot(to_panel) + 0.06 and aim_d.dot(to_inlet) > 0.80:
+			return true
+		return false
+	# No aim vector (e.g. direct spatial query): forward of panel midline belongs to teal speedlay chute
+	return p.z <= -1.16
+
+
+func _side_station_near(p: Vector3, pos: Vector3, rig: Transform3D, aim_o: Vector3, aim_d: Vector3, has_aim: bool) -> Dictionary:
+	var out := {}
+	var best_s := INF
+	for sid: String in SIDE_HOSE_STATIONS:
+		if _find_line_by_id(sid) != null:
+			continue
+		var st: Dictionary = SIDE_HOSE_STATIONS[sid]
+		if not _in_side_station_zone(p, int(st["side"])):
+			continue
+		if sid == "preconnect_1" and not _prefer_driver_speedlay_over_panel(p, pos, rig, aim_o, aim_d, has_aim):
+			continue
+		var inlet_w := rig * _side_inlet_local(sid)
+		var d2 := Vector2(inlet_w.x - pos.x, inlet_w.z - pos.z).length()
+		if d2 > SIDE_PRECONNECT_REACH_M:
+			continue
+		# Include 3D aim alignment so looking up at Officer Booster Reel (Y=2.16) cleanly beats the lower Officer Preconnects (Y=1.69)!
+		var sc := _magnetic_score(pos, inlet_w, SIDE_PRECONNECT_REACH_M, aim_o, aim_d, has_aim, -0.10)
+		if has_aim:
+			var to_3d := (inlet_w - aim_o).normalized()
+			sc += (1.0 - clampf(aim_d.dot(to_3d), -1.0, 1.0)) * 0.55
+		if sc < best_s:
+			best_s = sc
+			out = {"line_id": sid, "prompt": String(st["prompt"]), "score": sc}
+	return out
+
+
+func _rear_bed_near(p: Vector3, pos: Vector3, rig: Transform3D, tool: String, aim_o: Vector3, aim_d: Vector3, has_aim: bool) -> Dictionary:
+	var out := {}
+	var best_s := INF
+	for bed: Dictionary in REAR_HOSE_BEDS:
+		var bid := String(bed["id"])
+		var bkind := String(bed["kind"])
+		# Hydrant wrench in hand -> prioritize the two 3" supply beds (hydrant operations!)
+		if tool == WRENCH and bkind != "supply":
+			continue
+		var inlet_l := _rear_inlet_local(bid)
+		var inlet_w := rig * inlet_l
+		var bx := float(bed["bed_x"])
+		var sc := _magnetic_score(pos, inlet_w, TAIL_REACH_M, aim_o, aim_d, has_aim, -0.08) + absf(p.x - bx) * 0.42
+		if has_aim:
+			var to_b := (inlet_w - aim_o).normalized()
+			sc += (1.0 - clampf(aim_d.dot(to_b), -1.0, 1.0)) * 0.45
+		if bkind == "supply":
+			var bedded: HoseLine = null
+			for l in lines:
+				if l.end_of("bed") and (l.bed_id == bid or (l.bed_id == "" and bid == "rear_supply_3in_1")):
+					bedded = l
+					break
+			if bedded != null:
+				if sc - 0.12 < best_s:
+					best_s = sc - 0.12
+					out = {"score": best_s, "candidate": {"action": "take_bed_end", "line": bedded, "bed_id": bid, "prompt": String(bed["break_prompt"])}}
+			elif float(bed["max_len"]) - _bed_used_m(bid) >= SECTION_M:
+				if sc < best_s:
+					best_s = sc
+					out = {"score": best_s, "candidate": {"action": "pull_supply", "bed_id": bid, "prompt": String(bed["prompt"])}}
+		else:
+			if _find_line_by_id(bid) != null:
+				continue
+			if sc < best_s:
+				best_s = sc
+				out = {"score": best_s, "candidate": {"action": "pull_rear_attack", "bed_id": bid, "prompt": String(bed["prompt"])}}
+	return out
 
 
 func _nearest_hydrant(pos: Vector3, aim_origin: Vector3 = Vector3.ZERO, aim_dir: Vector3 = Vector3.ZERO, has_aim: bool = false) -> int:
@@ -1050,9 +1616,9 @@ func _rear_bay_zone(p: Vector3, aim_dir: Vector3 = Vector3.ZERO, has_aim: bool =
 		if b and b.is_open:
 			reach = Engine9Compartments.REACH_M
 			bay_open = true
-	if not bay_open and has_aim and aim_dir.y > 0.22:
+	if not bay_open and has_aim and aim_dir.y > 0.14:
 		return false
-	return absf(p.x) < 0.55 and p.z < TAIL_Z + reach
+	return absf(p.x) < 0.48 and p.z < TAIL_Z + reach
 
 
 func _ground_end_near(pos: Vector3, reach: float, kind: String, skip: HoseLine, aim_origin: Vector3 = Vector3.ZERO, aim_dir: Vector3 = Vector3.ZERO, has_aim: bool = false) -> Dictionary:
@@ -1097,13 +1663,21 @@ func _joint_near(pos: Vector3, reach: float, aim_origin: Vector3 = Vector3.ZERO,
 
 func _on_preconnect_taken(line_id: String, side: int) -> void:
 	_on_preconnect_returned(line_id)
-	var l := _new_line("attack", HoseEnd.make("crosslay", line_id, -1, side), PRECONNECT_M, line_id)
-	# Always mount the 100-ft (30.48 m) 8-fold PF&R flat / Minute-Man shoulder load when pulling off the crosslay;
+	# Always route attack preconnects cleanly from Engine 9 A171's straight-out side speedlays (at the pump panel,
+	# forward of L1/R1 roll-up shutters) so no hose line ever clips diagonally through the L1 compartment door!
+	var end_st := "reel" if line_id == "booster_reel" else "speedlay"
+	var eff_side := -1 if side < 0 else (1 if side > 0 else int(SIDE_HOSE_STATIONS.get(line_id, {}).get("side", -1)))
+	var end_a := HoseEnd.make(end_st, line_id, -1, eff_side)
+	var l := _new_line("attack", end_a, PRECONNECT_M, line_id)
+	# Always mount the 100-ft (30.48 m) 8-fold PF&R flat / Minute-Man shoulder load when pulling off the speedlay;
 	# line stays dry on shoulder while folds pay out, and instantly charges when depleted or when the nozzle opens.
 	l.shoulder_carrying = true
 	l.shoulder_paid_out_m = 0.0
 	l.shoulder_last_folds = SHOULDER_FOLDS
-	l.shoulder_color = Color(0.88, 0.72, 0.14) if line_id != "preconnect_2" else Color(0.14, 0.36, 0.78)
+	if SIDE_HOSE_STATIONS.has(line_id):
+		l.shoulder_color = SIDE_HOSE_STATIONS[line_id]["tint"] as Color
+	else:
+		l.shoulder_color = Color(0.06, 0.62, 0.48) if line_id != "preconnect_2" else Color(0.95, 0.78, 0.08)
 	var ff := _get_firefighter()
 	if is_instance_valid(ff) and ff.is_inside_tree() and _flat(ff.global_position, l.pts[0]) <= 4.5:
 		l.shoulder_anchor_pos = ff.global_position
@@ -1119,6 +1693,26 @@ func _on_preconnect_returned(line_id: String) -> void:
 	for l: HoseLine in lines.duplicate():
 		if l.line_id == line_id:
 			_remove_line(l)
+	_update_pressures()
+	_update_nozzle_telemetry()
+
+
+func _make_attack_nozzle(line_id: String) -> Node3D:
+	if compartments:
+		var noz := compartments.make_hand_nozzle(line_id)
+		if noz != null:
+			if line_id == "booster_reel":
+				noz.scale = Vector3.ONE * 0.80
+			return noz
+	var n := Node3D.new()
+	n.name = "AttackNozzle_%s" % line_id
+	n.set_meta("tool_id", "hoseline")
+	var inlet := Node3D.new()
+	inlet.name = "HoseInlet"
+	inlet.position = Vector3(0.0, 0.0, 0.14)
+	n.add_child(inlet)
+	_cylinder(n, 0.024 if line_id == "booster_reel" else 0.032, 0.22, Vector3(0.0, 0.0, 0.0), _brass, 14).rotation.x = PI * 0.5
+	return n
 
 
 func _new_line(kind: String, a: HoseEnd, max_len: float, line_id := "") -> HoseLine:
@@ -1130,17 +1724,32 @@ func _new_line(kind: String, a: HoseEnd, max_len: float, line_id := "") -> HoseL
 	l.max_len = max_len
 	l.a = a
 	l.b = HoseEnd.make("ground")
-	l.radius = 0.0215 if kind == "attack" else 0.050
+	var tint := Color(0.96, 0.78, 0.08)
+	l.radius = 0.0215 if kind == "attack" else 0.040
+	l.diameter_in = 1.75 if kind == "attack" else 3.0
+	l.has_couplings = true
+	if SIDE_HOSE_STATIONS.has(line_id):
+		var st: Dictionary = SIDE_HOSE_STATIONS[line_id]
+		l.radius = float(st["radius"])
+		l.diameter_in = float(st["diameter_in"])
+		l.has_couplings = bool(st.get("has_couplings", true))
+		tint = st["tint"] as Color
+	else:
+		for bed: Dictionary in REAR_HOSE_BEDS:
+			if String(bed["id"]) == line_id or (a.state == "bed" and a.port == String(bed["id"])):
+				l.bed_id = String(bed["id"])
+				l.hydrant_gate = String(bed["hydrant_gate"])
+				l.radius = float(bed["radius"])
+				l.diameter_in = float(bed["diameter_in"])
+				tint = bed["tint"] as Color
+				break
 	l.rig_at = _rig()
 	l.root = Node3D.new()
 	l.root.name = "Hose_%s_%d" % [line_id if line_id != "" else kind, l.id]
 	add_child(l.root)
 	l.mat = ShaderMaterial.new()
 	l.mat.shader = _shader
-	var tint := Color(0.96, 0.70, 0.06)
-	if line_id != "":
-		tint = Color(0.74, 0.055, 0.050) if line_id == "preconnect_1" else Color(0.05, 0.19, 0.66)
-	for q: Array in [["weave", _weave], ["tint", tint], ["radius", l.radius], ["press", 0.0], ["swell", PRESSURE_SWELL], ["snake", SNAKE_AMP],
+	for q: Array in [["weave", _weave], ["tint", tint], ["radius", l.radius], ["press", 0.0], ["hammer", 0.0], ["kink_stiff", 0.0], ["swell", PRESSURE_SWELL], ["snake", SNAKE_AMP],
 			["snake_k", SNAKE_K], ["lay_height", LAY_HEIGHT]]:
 		l.mat.set_shader_parameter(q[0], q[1])
 	var parts := _glb("hose_coupling_brass.glb")
@@ -1166,7 +1775,7 @@ func _coupling_multimesh(l: HoseLine, mesh: Mesh) -> MultiMeshInstance3D:
 
 func _remove_line(l: HoseLine) -> void:
 	for e: HoseEnd in [l.a, l.b]:
-		if e.state == "hydrant":
+		if e.state == "hydrant" and hydrant_states.has(e.hydrant):
 			var h: Hydrant = hydrant_states[e.hydrant]
 			h.line = null
 			h.valve_open = false
@@ -1175,9 +1784,37 @@ func _remove_line(l: HoseLine) -> void:
 		held_line = null
 		_at_limit = false
 		_is_spraying_held = false
+		_was_spraying_held = false
+		_last_flowing_gpm = 0.0
 		_sync_shoulder_visual()
+	# Immediately clear and hide all catenary geometry BEFORE queue_free so no stray hose renders for even 1 frame!
+	for mi: MeshInstance3D in l.chunks:
+		if is_instance_valid(mi):
+			mi.visible = false
+			if mi.mesh is ArrayMesh:
+				(mi.mesh as ArrayMesh).clear_surfaces()
+	l.chunks.clear()
+	if is_instance_valid(l.mm_f) and l.mm_f.multimesh != null:
+		l.mm_f.multimesh.instance_count = 0
+		l.mm_f.visible = false
+	if is_instance_valid(l.mm_m) and l.mm_m.multimesh != null:
+		l.mm_m.multimesh.instance_count = 0
+		l.mm_m.visible = false
+	if is_instance_valid(l.nozzle):
+		l.nozzle.visible = false
+		l.nozzle.queue_free()
+		l.nozzle = null
+	l.pts.clear()
+	l.ss.clear()
+	l.cp.clear()
+	l.cs.clear()
+	l.joints.clear()
 	lines.erase(l)
-	l.root.queue_free()
+	if is_instance_valid(l.root):
+		l.root.visible = false
+		if l.root.get_parent() == self:
+			remove_child(l.root)
+		l.root.queue_free()
 	_update_nozzle_telemetry()
 
 
@@ -1209,15 +1846,18 @@ func _ground_held_end() -> void:
 		_append(l, _grounded(last + run.limit_length(maxf(l.max_len - (l.ss[l.ss.size() - 1] - l.cs[0]), 0.3)), _hand.y))
 	if l.pts.size() < 2:                            # dropped at the spot where it came off
 		_append(l, _grounded(last + _rig().basis.z * 0.4, last.y))
-	if l.kind == "attack" and compartments:
+	if l.kind == "attack":
 		var tip := l.pts[l.pts.size() - 1]
 		var back := (l.pts[l.pts.size() - 2] - tip).slide(Vector3.UP).normalized()
-		l.nozzle = compartments.make_hand_nozzle(l.line_id)
+		l.nozzle = _make_attack_nozzle(l.line_id)
 		l.root.add_child(l.nozzle)
 		# Lying on its side: the inlet (+Z) meets the hose
 		var bas := Basis(Vector3.UP.cross(back), Vector3.UP, back) * Basis(Vector3.BACK, PI * 0.5)
-		l.nozzle.transform = Transform3D(bas, tip - bas * (l.nozzle.get_node("HoseInlet") as Node3D).position)
-		compartments.active_line_id = ""
+		var inlet_node := l.nozzle.get_node_or_null("HoseInlet") as Node3D
+		var inlet_off := inlet_node.position if inlet_node != null else Vector3(0.0, 0.0, 0.14)
+		l.nozzle.transform = Transform3D(bas, tip - bas * inlet_off)
+		if compartments:
+			compartments.active_line_id = ""
 	_rebuild(l, 0)
 	_update_nozzle_telemetry()
 
@@ -1260,6 +1900,7 @@ func _connect_b(l: HoseLine, e: HoseEnd) -> void:
 	if l.a.state == "bed":
 		_flip(l)                                    # the bed end is the one that moves from now on
 		l.joints.clear()                            # 50 ft sections count from the coupled end
+	_evaluate_line_kinks(l)
 	_rebuild(l, 0)
 
 
@@ -1373,16 +2014,38 @@ func _split(l: HoseLine, s: float) -> void:
 
 func update_held_hose(nozzle_world_pos: Vector3, is_spraying: bool, delta: float) -> void:
 	## Call every frame while a hose end is in hand.
+	## Tracks nozzle-bail slam water-hammer transients and live >115 deg hose-kink resistance.
 	if held_line == null:
 		_is_spraying_held = false
+		_was_spraying_held = false
+		_last_flowing_gpm = 0.0
 		_update_nozzle_telemetry()
 		return
 	var l := held_line
-	_is_spraying_held = is_spraying and l.kind == "attack"
+	var spraying_now := is_spraying and l.kind == "attack"
+	_is_spraying_held = spraying_now
 	if l.kind == "attack" and compartments:
-		compartments.animate_nozzle(delta, is_spraying and l.charged())
+		compartments.animate_nozzle(delta, spraying_now and l.charged())
 	if l.shoulder_carrying and is_spraying:
 		_drop_shoulder_load(l, "nozzle_open")
+	# Nozzle-bail slam water-hammer detection: shutting a high-GPM charged bail abruptly sends a
+	# damped +35..+90 PSI shockwave back down the line (softened when Waterous PumpBoss governor is on!)
+	if l.kind == "attack" and l.charged():
+		if spraying_now:
+			_bail_open_time_s += maxf(delta, 0.0)
+			_last_flowing_gpm = _estimate_line_live_gpm(l)
+		elif _was_spraying_held and _last_flowing_gpm >= 50.0 and _bail_open_time_s >= 0.12:
+			_trigger_bail_slam_water_hammer(l, _last_flowing_gpm, clampf(delta * 2.5, 0.06, 0.14))
+			_bail_open_time_s = 0.0
+			_last_flowing_gpm = 0.0
+		elif not spraying_now:
+			_bail_open_time_s = 0.0
+			_last_flowing_gpm = 0.0
+	else:
+		_bail_open_time_s = 0.0
+		_last_flowing_gpm = 0.0
+	_was_spraying_held = spraying_now
+
 	if nozzle_world_pos.distance_squared_to(_hand) < 0.000016:
 		_update_nozzle_telemetry()
 		return
@@ -1404,10 +2067,98 @@ func update_held_hose(nozzle_world_pos: Vector3, is_spraying: bool, delta: float
 		dirty = 0
 		over = l.length() - l.max_len
 	_at_limit = over >= -0.05
+	_evaluate_line_kinks(l)
 	_rebuild(l, dirty)
 	if l.kind == "supply" and l.a.state == "bed":
 		_update_bed_load()
 	_update_nozzle_telemetry()
+
+
+func _get_pump_panel() -> Node:
+	var p := get_parent()
+	if p != null:
+		var pp: Variant = p.get("pump_panel")
+		if is_instance_valid(pp) and pp is Node:
+			return pp as Node
+	return null
+
+
+func _estimate_line_live_gpm(l: HoseLine) -> float:
+	if l == null or not l.charged():
+		return 0.0
+	var lid := _discharge_of(l)
+	var pp := _get_pump_panel()
+	if pp != null and pp.has_method("get_line_gpm"):
+		var live_q := float(pp.call("get_line_gpm", lid))
+		if live_q > 1.0:
+			return live_q
+	var spec_v: Variant = HydraulicsAndFoamEngine.LINE_SPECS.get(lid, HydraulicsAndFoamEngine.LINE_SPECS.get("preconnect_1"))
+	var spec: Dictionary = spec_v
+	var rated_gpm := float(spec["rated_gpm"])
+	var np_ref := maxf(float(spec["nozzle_psi"]), 1.0)
+	return clampf(rated_gpm * sqrt(l.psi / np_ref) * l.kink_flow_mult, 0.0, float(spec["gpm_max"]) * 1.25)
+
+
+func _trigger_bail_slam_water_hammer(l: HoseLine, prev_gpm: float, close_time_s: float) -> void:
+	var lid := _discharge_of(l)
+	var len_ft := maxf(25.0, l.length() * HydraulicsAndFoamEngine.FT_PER_M)
+	var surge := 0.0
+	var gov_on := true
+	var pp := _get_pump_panel()
+	if pp != null and pp.has_method("notify_nozzle_bail_closed"):
+		gov_on = bool(pp.call("is_pressure_governor_enabled")) if pp.has_method("is_pressure_governor_enabled") else true
+		surge = float(pp.call("notify_nozzle_bail_closed", lid, prev_gpm, close_time_s, len_ft))
+	else:
+		surge = HydraulicsAndFoamEngine.calc_water_hammer_surge_psi(prev_gpm, close_time_s, gov_on, len_ft)
+	if surge <= 0.5:
+		return
+	_last_water_hammer_psi = surge
+	l.hammer_pulse = clampf(surge / 75.0, 0.25, 1.0)
+	if l.mat != null:
+		l.mat.set_shader_parameter("hammer", l.hammer_pulse)
+	_play("hammer", _hand if _hand != Vector3.INF else l.pts[l.pts.size() - 1])
+	water_hammer_occurred.emit(lid, surge, gov_on)
+	set_process(true)
+
+
+func _evaluate_line_kinks(l: HoseLine) -> void:
+	## Detects sharp bends (> 115 deg deflection around doorframes or tight corners) along `l.pts`,
+	## dynamically reducing flow & stiffening charged lines until pulled straight.
+	var prev_kinked := l.kink_count > 0
+	var k_count := 0
+	var max_deg := 0.0
+	var worst_pos := Vector3.ZERO
+	if l.pts.size() >= 3:
+		for i in range(1, l.pts.size() - 1):
+			var v0 := (l.pts[i] - l.pts[i - 1]).slide(Vector3.UP)
+			var v1 := (l.pts[i + 1] - l.pts[i]).slide(Vector3.UP)
+			if v0.length() < 0.28 or v1.length() < 0.28:
+				continue
+			var d := clampf(v0.normalized().dot(v1.normalized()), -1.0, 1.0)
+			var bend_deg := rad_to_deg(acos(d))
+			if bend_deg > max_deg:
+				max_deg = bend_deg
+				worst_pos = l.pts[i]
+			if d < KINK_COS_THRESHOLD:
+				k_count += 1
+	var res := HydraulicsAndFoamEngine.calc_kink_flow_multiplier(max_deg, k_count)
+	l.kink_count = k_count
+	l.max_bend_deg = max_deg
+	l.kink_severity = float(res["severity"])
+	l.kink_flow_mult = float(res["flow_mult"])
+	l.kink_pos = worst_pos
+	if l.mat != null:
+		l.mat.set_shader_parameter("kink_stiff", l.kink_severity if l.charged() else 0.0)
+	var now_kinked := k_count > 0
+	if now_kinked != prev_kinked:
+		hose_kink_changed.emit(_discharge_of(l), now_kinked, max_deg, l.kink_flow_mult)
+		if l.charged():
+			if now_kinked and not l.kink_notified:
+				l.kink_notified = true
+				_notify("HOSE KINKED (%.0f° BEND) — FLOW AT %d%%! PULL LINE STRAIGHT!" % [max_deg, roundi(l.kink_flow_mult * 100.0)])
+			elif not now_kinked and l.kink_notified:
+				l.kink_notified = false
+				_notify("Hose kink straightened — full flow restored!")
 
 
 func _advance_shoulder_payout(l: HoseLine, pos: Vector3) -> void:
@@ -1488,7 +2239,14 @@ func _walk_to(l: HoseLine, goal: Vector3, keep: float, cap := INF, step_m: float
 		var p := _clear_of_rig(last + dir * step_m)
 		if _flat(p, last) < 0.05:                   # pressed against the body: slide past the corner
 			p = last + dir * step_m
-		_append(l, _grounded(p, lerpf(last.y, goal.y, step_m / d)))
+		var g_pt := _grounded(p, lerpf(last.y, goal.y, step_m / d))
+		# Drape cleanly OVER sidewalk curbs & apron transitions instead of tunneling diagonally through steps!
+		if absf(g_pt.y - last.y) > GROUND_CURB_STEP_M:
+			var mid_p := _clear_of_rig(last.lerp(p, 0.5))
+			var mid_g := _grounded(mid_p, maxf(last.y, g_pt.y))
+			mid_g.y = maxf(mid_g.y, maxf(last.y, g_pt.y) - 0.02)
+			_append(l, mid_g)
+		_append(l, g_pt)
 
 
 func _pull_taut(l: HoseLine) -> bool:
@@ -1532,26 +2290,33 @@ func _clear_of_rig(p: Vector3) -> Vector3:
 	return rig * q
 
 
+func _sample_dem_height(x: float, z: float) -> float:
+	if world_data == null:
+		return 0.0
+	if world_data.has_method("sample_walkable_surface"):
+		var s = world_data.call("sample_walkable_surface", x, z)
+		if s is Dictionary:
+			return float(s.get("y", s.get("height", 0.0)))
+		if s is float or s is int:
+			return float(s)
+	if world_data.has_method("sample_walk_height"):
+		return world_data.sample_walk_height(x, z)
+	return world_data.sample_height(x, z)
+
+
 func _grounded(p: Vector3, near_y: float) -> Vector3:
-	## Floors and pavement have colliders on layer 1 when streamed in; elsewhere use walkable surface / DEM.
-	var y := 0.0
-	if world_data != null:
-		if world_data.has_method("sample_walkable_surface"):
-			var s = world_data.call("sample_walkable_surface", p.x, p.z)
-			if s is Dictionary:
-				y = float(s.get("y", s.get("height", 0.0)))
-			elif s is float or s is int:
-				y = float(s)
-		elif world_data.has_method("sample_walk_height"):
-			y = world_data.sample_walk_height(p.x, p.z)
-		else:
-			y = world_data.sample_height(p.x, p.z)
+	## Floors, sidewalks, curbs, and pavement sit on layer 1 (and porches/steps on layer 2); never sink underground.
+	var dem_y := _sample_dem_height(p.x, p.z)
+	var y := dem_y
 	if is_inside_tree():
-		var from := maxf(near_y, y) + 0.7
-		var q := PhysicsRayQueryParameters3D.create(Vector3(p.x, from, p.z), Vector3(p.x, minf(near_y, y) - 1.5, p.z), 1)
+		var from := maxf(near_y, dem_y) + 0.75
+		var q := PhysicsRayQueryParameters3D.create(Vector3(p.x, from, p.z), Vector3(p.x, minf(near_y, dem_y) - 1.5, p.z), 1 | 2)
 		var hit := get_world_3d().direct_space_state.intersect_ray(q)
 		if not hit.is_empty():
-			y = (hit["position"] as Vector3).y
+			var hit_p := hit["position"] as Vector3
+			var hit_n := hit["normal"] as Vector3
+			if hit_n.y >= 0.65 and hit_p.y <= maxf(near_y, dem_y) + 0.55:
+				y = maxf(dem_y, hit_p.y)
 	return Vector3(p.x, y + LAY_HEIGHT, p.z)
 
 
@@ -1564,35 +2329,73 @@ func _terminal(e: HoseEnd) -> Array:
 
 
 func _contact(e: HoseEnd) -> Vector3:
-	## Where hose from this end first touches the ground.
+	## Where hose from this end first touches the ground (clear of Engine 9 body & running boards).
 	var rig := _rig()
 	match e.state:
 		"bed":
-			return _grounded(rig * Vector3(BED_X, 0.1, TAIL_Z + 0.75), rig.origin.y)
-		"crosslay":
-			return _grounded(rig * Vector3(e.side * 1.74, 0.1, CROSSLAY_Z[e.port]), rig.origin.y)
+			var bed := _rear_bed_spec(e.port if e.port != "" else "rear_supply_3in_1")
+			var bx := float(bed["bed_x"])
+			return _grounded(rig * Vector3(bx, 0.1, TAIL_Z + 0.78), rig.origin.y)
+		"crosslay", "speedlay":
+			var inlet := _side_inlet_local(e.port, e.side)
+			var s_dir := -1.0 if inlet.x < 0.0 else 1.0
+			return _grounded(rig * Vector3(s_dir * 1.90, 0.1, inlet.z), rig.origin.y)
+		"reel":
+			var r_inlet := _side_inlet_local("booster_reel", 1)
+			return _grounded(rig * Vector3(1.88, 0.1, r_inlet.z), rig.origin.y)
 	var t := _terminal(e)
 	return _grounded((t[0] as Vector3) + (t[1] as Vector3) * 0.95, rig.origin.y if e.state == "port" else (t[0] as Vector3).y - 0.5)
 
 
 func _lead(l: HoseLine, e: HoseEnd, ground: Vector3) -> PackedVector3Array:
 	## Airborne control points from the end itself down to, but not including, `ground`.
+	## Every trajectory clears Engine 9's hull (X = ±1.07, Z = 4.715) cleanly without clipping.
 	var out := PackedVector3Array()
 	match e.state:
 		"bed":
-			for q: Vector3 in [Vector3(BED_X, 2.93, 4.05), Vector3(BED_X, 2.90, 4.52), Vector3(BED_X, 2.62, 4.81), Vector3(BED_X, 1.60, 4.90), Vector3(BED_X, 0.62, 5.02)]:
+			var bed := _rear_bed_spec(e.port if e.port != "" else "rear_supply_3in_1")
+			var bx := float(bed["bed_x"])
+			var by := float((bed["inlet"] as Vector3).y)
+			var top_y := 2.96 if by > 2.5 else 2.92
+			for q: Vector3 in [
+				Vector3(bx, top_y, 4.30),
+				Vector3(bx, top_y - 0.03, 4.68),
+				Vector3(bx, maxf(by - 0.10, 2.38), 4.90),
+				Vector3(bx, 1.56, 5.00),
+				Vector3(bx, 0.62, 5.14),
+			]:
 				out.append(_rig() * q)
-		"crosslay":
-			var z: float = CROSSLAY_Z[e.port]
-			for q: Vector2 in [Vector2(0.80, 3.06), Vector2(1.08, 3.02), Vector2(1.27, 2.66), Vector2(1.30, 1.50), Vector2(1.36, 0.55)]:
-				out.append(_rig() * Vector3(q.x * e.side, q.y, z))
+		"crosslay", "speedlay":
+			# Always exits cleanly straight outward from Engine 9 A171's pump-panel speedlay tray
+			# (Z = -1.215 driver / -1.155 officer, strictly forward of L1/R1 shutters & clearing the running board!)
+			var inlet := _side_inlet_local(e.port, e.side)
+			var s_dir := -1.0 if inlet.x < 0.0 else 1.0
+			var y0 := inlet.y
+			for q: Vector2 in [
+				Vector2(1.14, y0),
+				Vector2(1.34, y0 - 0.06),
+				Vector2(1.52, maxf(1.05, y0 - 0.42)),
+				Vector2(1.68, maxf(0.54, y0 * 0.36)),
+				Vector2(1.80, 0.24),
+			]:
+				out.append(_rig() * Vector3(q.x * s_dir, q.y, inlet.z))
+		"reel":
+			var r_inlet := _side_inlet_local("booster_reel", 1)
+			for q: Vector3 in [
+				Vector3(1.12, 2.24, r_inlet.z),
+				Vector3(1.32, r_inlet.y - 0.06, r_inlet.z),
+				Vector3(1.50, 1.38, r_inlet.z),
+				Vector3(1.68, 0.56, r_inlet.z),
+				Vector3(1.80, 0.22, r_inlet.z),
+			]:
+				out.append(_rig() * q)
 		"hydrant", "port":
 			var t := _terminal(e)
 			var p: Vector3 = t[0]
 			var d: Vector3 = t[1]
-			var h := p.y - ground.y
+			var h := maxf(p.y - ground.y, 0.08)
 			for q: Vector2 in [Vector2(0.0, 1.0), Vector2(0.20, 0.97), Vector2(0.42, 0.66), Vector2(0.62, 0.24)]:
-				out.append(Vector3(p.x + d.x * q.x, ground.y + h * q.y, p.z + d.z * q.x))
+				out.append(Vector3(p.x + d.x * q.x, maxf(ground.y + 0.03, ground.y + h * q.y), p.z + d.z * q.x))
 		"held":
 			if l.shoulder_carrying:
 				var exit_pos := _shoulder_exit_pos(l, ground)
@@ -1606,17 +2409,24 @@ func _lead(l: HoseLine, e: HoseEnd, ground: Vector3) -> PackedVector3Array:
 					Vector2(0.84, 0.78),
 					Vector2(0.62, 0.44),
 					Vector2(0.38, 0.16),
-					Vector2(0.16, 0.03),
+					Vector2(0.16, 0.05),
 				]:
-					out.append(ground + run * q.x + Vector3(0.0, h * q.y, 0.0))
+					out.append(ground + run * q.x + Vector3(0.0, maxf(0.03, h * q.y), 0.0))
 			else:
 				var run := Vector3(_hand.x - ground.x, 0.0, _hand.z - ground.z)
 				if run.length() < 0.15:
 					run = (_rig().basis.x * 0.15)
-				var h := _hand.y - ground.y
-				var sag := lerpf(1.0, 1.5, l.press)     # a charged line stands up stiffer behind the nozzle
-				for q: Vector2 in [Vector2(1.0, 1.0), Vector2(0.80, 0.86), Vector2(0.55, minf(0.40 * sag, 0.62)), Vector2(0.28, 0.09 * sag)]:
-					out.append(ground + run * q.x + Vector3(0.0, h * q.y, 0.0))
+				var h := maxf(_hand.y - ground.y, 0.12)
+				# Pressurized taut catenary curve: stiffer & straighter under pressure, always clamped above pavement!
+				var taut := clampf(l.press + l.hammer_pulse * 0.25, 0.0, 1.0)
+				for q: Vector3 in [
+					Vector3(1.00, 1.00, 1.00),
+					Vector3(0.78, 0.80, 0.86),
+					Vector3(0.54, 0.38, 0.56),
+					Vector3(0.28, 0.10, 0.22),
+				]:
+					var y_frac := lerpf(q.y, q.z, taut)
+					out.append(ground + run * q.x + Vector3(0.0, maxf(0.035, h * y_frac), 0.0))
 	return out
 
 
@@ -1692,14 +2502,35 @@ func _mesh_chunk(l: HoseLine, k: int) -> void:
 		var i := mini(i0 + r / SUBDIV, n - 2)
 		var t := float(r - (i - i0) * SUBDIV) / SUBDIV
 		var e := _eval(l, i, t)
-		var c := e[0] - origin
-		var tan := e[1]
+		var w_pos: Vector3 = e[0]
+		var g := _ground_weight(l, i, t)
+		# Clamp grounded rings above both chord height & DEM height so curb transitions never bury the hose!
+		if g > 0.5:
+			var chord_y := lerpf(l.cp[i].y, l.cp[i + 1].y, t)
+			var floor_y := chord_y
+			if world_data != null:
+				floor_y = maxf(floor_y, world_data.sample_height(w_pos.x, w_pos.z) + LAY_HEIGHT)
+			if w_pos.y < floor_y:
+				w_pos.y = floor_y
+		var c := w_pos - origin
+		var tan: Vector3 = e[1]
 		var flat := Vector3(-tan.z, 0.0, tan.x)
 		if flat.length_squared() > 0.0004:
-			across = flat.normalized()
+			var cand := flat.normalized()
+			# Parallel-transport sign continuity prevents bowtie twists on sharp >115 deg turns!
+			if r > 0 and cand.dot(across) < -0.65:
+				cand = (across - tan * across.dot(tan))
+				if cand.length_squared() > 0.0004:
+					cand = cand.normalized()
+				else:
+					cand = across
+			across = cand
 		var up := across.cross(tan)
+		if up.length_squared() < 1e-6:
+			up = Vector3.UP
+		else:
+			up = up.normalized()
 		var s := lerpf(l.cs[i], l.cs[i + 1], t)
-		var g := _ground_weight(l, i, t)
 		var tip := clampf(1.0 - minf(s - s_a, s_b - s) / 0.25, 0.0, 1.0)
 		var shade := Color(g, tip, _slack(l, s) * g)
 		var side := Vector2(across.x, across.z)
@@ -1730,18 +2561,21 @@ func _mesh_chunk(l: HoseLine, k: int) -> void:
 
 
 func _eval(l: HoseLine, i: int, t: float) -> PackedVector3Array:
-	## Hermite through the control points with arc-length tangents: no overshoot where spacing changes. Returns [position, tangent].
+	## Hermite through the control points with monotonic-clamped arc-length tangents:
+	## zero overshoot or numerical explosion even on sharp >115 deg turns! Returns [position, tangent].
 	var p0 := l.cp[i]
 	var p1 := l.cp[i + 1]
-	var ds := l.cs[i + 1] - l.cs[i]
-	var m0 := _tangent(l, i) * ds
-	var m1 := _tangent(l, i + 1) * ds
+	var chord := p1 - p0
+	var chord_len := chord.length()
+	var ds := minf(l.cs[i + 1] - l.cs[i], maxf(chord_len * 1.15, 0.02))
+	var m0 := (_tangent(l, i) * ds).limit_length(maxf(chord_len * 1.25, 0.02))
+	var m1 := (_tangent(l, i + 1) * ds).limit_length(maxf(chord_len * 1.25, 0.02))
 	var t2 := t * t
 	var t3 := t2 * t
 	var pos := p0 * (2.0 * t3 - 3.0 * t2 + 1.0) + m0 * (t3 - 2.0 * t2 + t) + p1 * (3.0 * t2 - 2.0 * t3) + m1 * (t3 - t2)
 	var d := p0 * (6.0 * t2 - 6.0 * t) + m0 * (3.0 * t2 - 4.0 * t + 1.0) + p1 * (6.0 * t - 6.0 * t2) + m1 * (3.0 * t2 - 2.0 * t)
 	if d.length_squared() < 1e-8:
-		d = p1 - p0
+		d = chord if chord_len > 1e-6 else Vector3.FORWARD
 	return PackedVector3Array([pos, d.normalized()])
 
 
@@ -1753,7 +2587,16 @@ func _tangent(l: HoseLine, i: int) -> Vector3:
 		lo = i
 	elif i == l.cp.size() - l.n_b - 1 and l.n_b > 0 and lo >= l.n_a:
 		hi = i
-	return (l.cp[hi] - l.cp[lo]) / maxf(l.cs[hi] - l.cs[lo], 0.001)
+	# Tight corner (>115 deg bend): damp tangent magnitude so cubic curve stays physically crisp without looping
+	var raw := (l.cp[hi] - l.cp[lo]) / maxf(l.cs[hi] - l.cs[lo], 0.01)
+	if i > lo and i < hi:
+		var a := (l.cp[i] - l.cp[lo])
+		var b := (l.cp[hi] - l.cp[i])
+		if a.length_squared() > 0.001 and b.length_squared() > 0.001:
+			var align := clampf(a.normalized().dot(b.normalized()), -1.0, 1.0)
+			if align < 0.0:
+				raw *= lerpf(0.35, 1.0, clampf(1.0 + align, 0.0, 1.0))
+	return raw.limit_length(1.0)
 
 
 func _ground_weight(l: HoseLine, i: int, t: float) -> float:
@@ -1771,17 +2614,22 @@ func _slack(l: HoseLine, s: float) -> float:
 func _point_at(l: HoseLine, s: float) -> Array:
 	## Rendered centre and tangent at arc position s. Mirrors the vertex shader.
 	var i := clampi(l.cs.bsearch(s) - 1, 0, l.cs.size() - 2)
-	var t := clampf((s - l.cs[i]) / (l.cs[i + 1] - l.cs[i]), 0.0, 1.0)
+	var t := clampf((s - l.cs[i]) / maxf(l.cs[i + 1] - l.cs[i], 0.0001), 0.0, 1.0)
 	var e := _eval(l, i, t)
 	var g := _ground_weight(l, i, t)
 	var across := Vector3(-e[1].z, 0.0, e[1].x).normalized()
 	var ry := l.radius * lerpf(1.0, PRESSURE_SWELL, l.press) * lerpf(0.50, 1.0, l.press)
-	var k := _slack(l, s) * g * SNAKE_AMP * lerpf(1.0, 0.16, l.press)
-	var pos := e[0] + across * (k * sin(s * SNAKE_K)) + Vector3(0.0, (ry - LAY_HEIGHT) * g, 0.0)
+	var target_h := maxf(ry + 0.006, GROUND_LIFT_MIN_M)
+	var snake_atten := lerpf(1.0, 0.14, l.press) * lerpf(1.0, 0.25, l.kink_severity if l.charged() else 0.0)
+	var k := _slack(l, s) * g * SNAKE_AMP * snake_atten
+	var pos := e[0] + across * (k * sin(s * SNAKE_K)) + Vector3(0.0, (target_h - LAY_HEIGHT) * g, 0.0)
 	return [pos, (e[1] + across * (k * SNAKE_K * cos(s * SNAKE_K))).normalized(), g]
 
 
 func _update_joints(l: HoseLine) -> void:
+	if not l.has_couplings:
+		l.joints.clear()
+		return
 	var s_end := l.cs[l.cs.size() - 1]
 	while not l.joints.is_empty() and l.joints[l.joints.size() - 1] > s_end - 0.3:
 		l.joints.resize(l.joints.size() - 1)
@@ -1804,7 +2652,9 @@ func _place_couplings(l: HoseLine) -> void:
 
 func _coupling_transforms(l: HoseLine) -> Array:
 	## [female halves, male halves]. Joints get both, open and connected ends get one.
-	var size := 0.76 if l.kind == "attack" else 1.72
+	if not l.has_couplings:
+		return [[], []]
+	var size := 0.76 if l.diameter_in < 2.0 else (1.12 if l.diameter_in < 2.8 else 1.48)
 	var rise := 0.0495 * size                      # lugs rest on the pavement
 	var f: Array[Transform3D] = []
 	var m: Array[Transform3D] = []
@@ -1812,9 +2662,9 @@ func _coupling_transforms(l: HoseLine) -> Array:
 		var xf := _coupling_xf(l, s, size, rise)
 		f.append(xf)
 		m.append(xf)
-	if l.a.state != "bed" and l.a.state != "crosslay":
+	if not l.a.state in ["bed", "crosslay", "speedlay", "reel"]:
 		m.append(_coupling_xf(l, l.cs[0] + 0.02, size, rise))
-	if l.b.state != "bed" and l.nozzle == null and l.b.state != "held":
+	if not l.b.state in ["bed", "held"] and l.nozzle == null:
 		f.append(_coupling_xf(l, l.cs[l.cs.size() - 1] - 0.02, size, rise))
 	return [f, m]
 
@@ -1843,10 +2693,17 @@ func _process(delta: float) -> void:
 		if l.press != goal:
 			l.press = move_toward(l.press, goal, delta * (0.9 if goal > 0.0 else 0.6))
 			l.mat.set_shader_parameter("press", l.press)
+			l.mat.set_shader_parameter("kink_stiff", l.kink_severity if l.charged() else 0.0)
 			if l == held_line:
 				_rebuild(l, maxi(l.cp.size() - l.n_b - 2, 0))
 			else:
 				_place_couplings(l)
+			busy = true
+		if l.hammer_pulse > 0.0:
+			l.hammer_pulse = maxf(0.0, l.hammer_pulse - delta * 1.45)
+			l.mat.set_shader_parameter("hammer", l.hammer_pulse)
+			if l == held_line:
+				_rebuild(l, maxi(l.cp.size() - l.n_b - 2, 0))
 			busy = true
 		if l.a.on_rig() or l.b.on_rig():
 			busy = true                             # keep watching Engine 9
@@ -1878,19 +2735,21 @@ func _follow_rig(l: HoseLine, rig: Transform3D) -> void:
 		_update_bed_load()
 		return
 	if rig.origin.distance_to(l.rig_at.origin) > ENGINE_SLACK_M:
-		if l.a.state == "crosslay" and l != held_line:
-			if compartments:
+		if l.a.state in ["crosslay", "speedlay", "reel"] and l != held_line:
+			if compartments and l.line_id in ["preconnect_1", "preconnect_2"]:
 				compartments.restock_line(l.line_id)    # comes back through _on_preconnect_returned
-			_notify("Engine 9 moved: preconnect repacked")
+			else:
+				_remove_line(l)
+			_notify("Engine 9 moved: preconnect/reel repacked")
 			return
 		for at_a: bool in [true, false]:
 			var e := l.a if at_a else l.b
-			if e.state == "port" or e.state == "crosslay":
+			if e.state in ["port", "crosslay", "speedlay", "reel"]:
 				if at_a:
 					l.a = HoseEnd.make("ground")
 				else:
 					l.b = HoseEnd.make("ground")
-				_notify("Engine 9 moved: hose pulled off %s" % (PORTS[e.port].label if e.state == "port" else "the crosslay"))
+				_notify("Engine 9 moved: hose pulled off %s" % (PORTS[e.port].label if e.state == "port" else "Engine 9"))
 		var hyd := l.end_of("hydrant")
 		if hyd and (hydrant_states[hyd.hydrant] as Hydrant).valve_open:
 			(hydrant_states[hyd.hydrant] as Hydrant).valve_open = false
@@ -2273,7 +3132,7 @@ func _update_nozzle_telemetry() -> void:
 	var show := _hud_visible and held_line != null and held_line.kind == "attack" and held_line.charged() and not _is_photo_mode_or_hud_hidden()
 	if not show:
 		_nozzle_telemetry_cache = {
-			"visible": false, "line_id": "", "psi": 0.0, "gpm": 0.0, "slack_ft": 0.0, "max_ft": 0.0, "flowing": false, "band": "off"
+			"visible": false, "line_id": "", "psi": 0.0, "gpm": 0.0, "nozzle_reaction_lbf": 0.0, "slack_ft": 0.0, "max_ft": 0.0, "flowing": false, "band": "off"
 		}
 		if _nozzle_pill != null:
 			_nozzle_pill.visible = false
@@ -2281,7 +3140,12 @@ func _update_nozzle_telemetry() -> void:
 
 	var l := held_line
 	var psi := l.psi
-	var gpm := (150.0 * sqrt(psi / 100.0)) if _is_spraying_held else 0.0
+	var lid := _discharge_of(l)
+	var spec_v: Variant = HydraulicsAndFoamEngine.LINE_SPECS.get(lid, null)
+	var rated_gpm := float((spec_v as Dictionary).get("rated_gpm", 150.0)) if spec_v != null else 150.0
+	var np_ref := float((spec_v as Dictionary).get("nozzle_psi", 100.0)) if spec_v != null else 100.0
+	var gpm := (rated_gpm * sqrt(psi / maxf(np_ref, 1.0))) if _is_spraying_held else 0.0
+	var nr_lbf := get_nozzle_reaction_lbf() if _is_spraying_held else 0.0
 	var slack_ft := maxf(0.0, (l.max_len - l.length()) / 0.3048)
 	var max_ft := l.max_len / 0.3048
 	var band := "green"
@@ -2297,7 +3161,12 @@ func _update_nozzle_telemetry() -> void:
 		"visible": true,
 		"line_id": l.line_id,
 		"psi": psi,
-		"gpm": gpm,
+		"gpm": gpm * l.kink_flow_mult,
+		"nozzle_reaction_lbf": nr_lbf,
+		"two_ff_brace_required": nr_lbf >= HydraulicsAndFoamEngine.TWO_FF_BRACE_REACTION_LBF,
+		"kinked": l.kink_count > 0,
+		"kink_flow_mult": l.kink_flow_mult,
+		"water_hammer_psi": _last_water_hammer_psi if l.hammer_pulse > 0.05 else 0.0,
 		"slack_ft": slack_ft,
 		"max_ft": max_ft,
 		"flowing": _is_spraying_held,
@@ -2307,15 +3176,44 @@ func _update_nozzle_telemetry() -> void:
 		return
 
 	_nozzle_pill.visible = true
-	var is_blue := l.line_id == "preconnect_2"
-	_nozzle_dot.color = Color(0.24, 0.62, 1.0) if is_blue else Color(0.96, 0.24, 0.20)
-	_nozzle_line_lbl.text = "1.75\" PRECONN #2 (BLUE)" if is_blue else "1.75\" PRECONN #1 (RED)"
-	_nozzle_state_lbl.text = "FLOWING" if _is_spraying_held else "CHARGED"
-	_nozzle_state_lbl.add_theme_color_override("font_color", Color(0.32, 0.92, 1.0) if _is_spraying_held else bar_col)
+	match l.line_id:
+		"preconnect_1":
+			_nozzle_dot.color = Color(0.08, 0.78, 0.60)
+			_nozzle_line_lbl.text = "1.75\" DRIVER PRECONN #1"
+		"preconnect_2":
+			_nozzle_dot.color = Color(0.96, 0.80, 0.10)
+			_nozzle_line_lbl.text = "1.75\" OFFICER PRECONN #2"
+		"preconnect_3":
+			_nozzle_dot.color = Color(0.96, 0.22, 0.42)
+			_nozzle_line_lbl.text = "1.75\"/2.5\" OFFICER PRECONN #3"
+		"booster_reel":
+			_nozzle_dot.color = Color(0.88, 0.10, 0.10)
+			_nozzle_line_lbl.text = "1.0\" OFFICER BOOSTER REEL"
+		"rear_attack_175":
+			_nozzle_dot.color = Color(0.46, 0.62, 0.30)
+			_nozzle_line_lbl.text = "1.75\" REAR BED #1 (600FT)"
+		"rear_attack_250":
+			_nozzle_dot.color = Color(0.24, 0.54, 1.0)
+			_nozzle_line_lbl.text = "2.5\" REAR BED #2 (600FT)"
+		_:
+			_nozzle_dot.color = Color(0.96, 0.24, 0.20)
+			_nozzle_line_lbl.text = "ENGINE 9 ATTACK LINE"
+	if l.hammer_pulse > 0.15:
+		_nozzle_state_lbl.text = "HAMMER +%d" % roundi(_last_water_hammer_psi)
+		_nozzle_state_lbl.add_theme_color_override("font_color", Color(1.0, 0.38, 0.22))
+	elif l.kink_count > 0:
+		_nozzle_state_lbl.text = "KINK %d%%" % roundi(l.kink_flow_mult * 100.0)
+		_nozzle_state_lbl.add_theme_color_override("font_color", Color(1.0, 0.72, 0.20))
+	elif _is_spraying_held:
+		_nozzle_state_lbl.text = ("2-FF %dlbf" if nr_lbf >= HydraulicsAndFoamEngine.TWO_FF_BRACE_REACTION_LBF else "FLOW %dlbf") % roundi(nr_lbf)
+		_nozzle_state_lbl.add_theme_color_override("font_color", Color(0.32, 0.92, 1.0))
+	else:
+		_nozzle_state_lbl.text = "CHARGED"
+		_nozzle_state_lbl.add_theme_color_override("font_color", bar_col)
 
 	_nozzle_psi_lbl.text = "%d" % roundi(psi)
 	_nozzle_psi_lbl.add_theme_color_override("font_color", bar_col)
-	_nozzle_gpm_lbl.text = "%d" % roundi(gpm)
+	_nozzle_gpm_lbl.text = "%d" % roundi(gpm * l.kink_flow_mult)
 	_nozzle_gpm_lbl.add_theme_color_override("font_color", Color(0.36, 0.92, 1.0) if _is_spraying_held else Color(0.72, 0.80, 0.88))
 	_nozzle_slack_lbl.text = "TAUT" if slack_ft < 2.0 else "%d ft" % roundi(slack_ft)
 	var slack_col := Color(1.0, 0.28, 0.24) if slack_ft < 8.0 else (Color(1.0, 0.76, 0.24) if slack_ft < 28.0 else Color(0.92, 0.96, 1.0))
@@ -2359,6 +3257,7 @@ func _bake_audio() -> void:
 	_snd.drag = _bake(rng, [], 0.6, 0.30, 4.0, 0.12)
 	_snd.fold_drop = _bake(rng, [[0.04, 0.24, 1560.0, 28.0], [0.11, 0.16, 1180.0, 32.0]], 0.34, 0.26, 5.5, 0.16)
 	_snd.shoulder_drop = _bake(rng, [[0.02, 0.42, 320.0, 26.0], [0.09, 0.32, 1340.0, 24.0]], 0.42, 0.30, 4.2, 0.14)
+	_snd.hammer = _bake(rng, [[0.0, 0.92, 68.0, 14.0], [0.02, 0.55, 240.0, 20.0], [0.12, 0.35, 76.0, 18.0]], 0.36, 0.08, 9.0, 0.18)
 
 
 func _bake(rng: RandomNumberGenerator, hits: Array, seconds: float, hiss: float, hiss_decay: float, low_pass: float) -> AudioStreamWAV:

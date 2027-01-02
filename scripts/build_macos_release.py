@@ -4,13 +4,22 @@
     python3 scripts/build_macos_release.py --dry-run                 size and readiness report; starts no Godot
     python3 scripts/build_macos_release.py --version v17.0           build, verify and package the .dmg
     python3 scripts/build_macos_release.py --version v17.0 --publish ...and create the GitHub Release
+    python3 scripts/build_macos_release.py --monolithic              one large .dmg that needs no download afterwards
 
-The build never runs in godot_sim/. It works on a copy in /tmp/station9_macos_stage made of APFS clones, which take no
+By default (--slim) the release has two sides, both in /tmp/Station9Release:
+  Station-9-Simulator-<v>-macOS-arm64.dmg   the engine and scenes/asset_bootstrap.tscn, nothing else
+  Station9-Data-<v>-partNN.pck.gz           the complete game, never trimmed, and Station9-Data-<v>-manifest.json
+On its first start the app downloads the parts from the same GitHub Release, checks them against the hashes it was built
+with, and keeps the unpacked .pck. Each part is a complete .gz of the next stretch of the .pck, so
+`cat Station9-Data-<v>-part*.pck.gz | gunzip > game.pck` gives the same file.
+
+The build never runs in godot_sim/. It works on copies in /tmp/station9_macos_stage* made of APFS clones, which take no
 disk space and share nothing writable with the originals. The copy leaves out orphaned import cache files and everything
 the export preset excludes, so an open editor, and the full-resolution textures, are left alone.
 
-A GitHub Release asset has to stay under 2 GiB. When the .dmg would not, or with --compact-pck, the top mip levels of
-large textures are cut off in the copy. A .ctex already holds every smaller mip, so this needs no re-encoding.
+A GitHub Release asset has to stay under 2 GiB. With --monolithic, when the .dmg would not, or with --compact-pck, the
+top mip levels of large textures are cut off in the copy. A .ctex already holds every smaller mip, so this needs no
+re-encoding.
 Python 3.9+ and macOS only; `zstd` (Homebrew) is used for the texture reference audit when it is installed.
 """
 from __future__ import annotations
@@ -18,7 +27,9 @@ from __future__ import annotations
 import argparse
 import ctypes
 import errno
+import gzip
 import hashlib
+import json
 import os
 import plistlib
 import re
@@ -27,9 +38,12 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import zipfile
-from collections import Counter, defaultdict
+import zlib
+from collections import Counter, defaultdict, deque
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -45,10 +59,15 @@ OVERRIDES = ROOT / "data/building_overrides"
 
 OUT = Path("/tmp/Station9Release")
 STAGE = Path("/tmp/station9_macos_stage")
+SLIM_STAGE = Path("/tmp/station9_macos_stage_slim")
 STAGE_MARKER = ".station9_macos_stage"
 
 GITHUB_LIMIT = 2_147_483_648        # GitHub: each asset must be under 2 GiB
 DMG_LIMIT = 2_000_000_000           # what we accept, a margin below that
+PART_LIMIT = 1_500_000_000          # of each data part. Godot's HTTPRequest counts bytes in 32 bits, so never above 2^31
+GZIP_BLOCK = 4 << 20
+SLIM_PCK_LIMIT = 1_000_000
+SLIM_FORMAT = "ULMO"                # LZMA, a quarter smaller than LZFSE (ULFO) but slower to open, so not for a 1 GB image
 COMPACT_STEPS = (1024, 512)         # largest texture side, tried in this order when the .dmg is too big
 
 ARM64_FEATURES = {"etc2", "astc"}   # the texture variants Godot packs for macOS arm64; s3tc/bptc is for x86_64
@@ -57,8 +76,18 @@ REQUIRED = ("scenes/boot_splash.tscn", "scenes/main.tscn", "scripts/main.gd", "a
             "data/sim_runtime.json", "data/sim_v4_instances.json", "data/interior_floorplans.json")
 
 
+DEFAULT_REPO = "PlebeiusGaragicus/JoinPortlandFire"      # used when git has no GitHub remote
+BOOTSTRAP_SCENE = "scenes/asset_bootstrap.tscn"
+BOOTSTRAP_FILES = (BOOTSTRAP_SCENE, "scripts/asset_bootstrap.gd")
+CONFIG_NAME = "release_pack_config.json"
+
+
 class BuildError(Exception):
     pass
+
+
+def mb(n):
+    return f"{n / 1e6:.1f} MB"
 
 
 def gb(n):
@@ -107,13 +136,13 @@ def find_preset(text, name=PRESET_NAME):
     raise BuildError(f"export_presets.cfg has no preset named {name!r}")
 
 
-def set_option(text, index, key, value):
-    start = text.index(f"[preset.{index}.options]")
+def set_option(text, index, key, value, section=".options"):
+    start = text.index(f"[preset.{index}{section}]")
     end = text.find("\n[preset.", start)
     end = len(text) if end < 0 else end
     body, n = re.subn(rf"(?m)^{re.escape(key)}=.*$", lambda _: f'{key}="{value}"', text[start:end])
     if n != 1:
-        raise BuildError(f"{key} is not in [preset.{index}.options]")
+        raise BuildError(f"{key} is not in [preset.{index}{section}]")
     return text[:start] + body + text[end:]
 
 
@@ -399,7 +428,44 @@ def report(inv, engine):
     return pck
 
 
-def dry_run(args, inv, engine):
+def trial_dmg(config):
+    """Size of a disk image with what the small app is made of: the engine, the icon and the bootstrap files."""
+    with tempfile.TemporaryDirectory(prefix="station9_trial_") as tmp:
+        contents = Path(tmp) / "dmg" / f"{APP_NAME}.app/Contents"
+        (contents / "MacOS").mkdir(parents=True)
+        (contents / "Resources").mkdir()
+        with zipfile.ZipFile(TEMPLATE) as z, z.open(TEMPLATE_BINARY) as src, open(contents / "MacOS/engine", "wb") as dst:
+            shutil.copyfileobj(src, dst, 1 << 20)
+        shutil.copy(DOCK_ICON if DOCK_ICON.exists() else ROOT / "docs/icon-512.png", contents / "Resources")
+        pck = (json.dumps(config) + slim_project_godot()).encode() + b"".join((PROJECT / f).read_bytes() for f in BOOTSTRAP_FILES)
+        (contents / "Resources/bootstrap.pck").write_bytes(pck)
+        dmg = Path(tmp) / "trial.dmg"
+        must(["/usr/bin/hdiutil", "create", "-volname", APP_NAME, "-srcfolder", Path(tmp) / "dmg", "-fs", "HFS+",
+              "-format", SLIM_FORMAT, dmg], "hdiutil create")
+        return dmg.stat().st_size, len(pck)
+
+
+def dry_run_slim(args, inv, engine):
+    pck = report(inv, engine)
+    tag = "v" + args.version.lstrip("v")
+    dmg = OUT / f"Station-9-Simulator-{tag}-macOS-arm64.dmg"
+    head(f"Full-quality data ({OUT}/Station9-Data-{tag}-*), measured by compressing the real payload")
+    parts = gzip_parts(file_blocks(inv.project / p for p in sorted(inv.payload)), lambda _: open(os.devnull, "wb"),
+                       f"Station9-Data-{tag}")
+    for p in parts:
+        print(f"  {gb(p['bytes'])}  {p['file']}  ({p['bytes']:,} bytes, limit {PART_LIMIT:,})")
+    total = sum(p["bytes"] for p in parts)
+    print(f"  {gb(total)}  to download once, in {len(parts)} part(s); {gb(pck).strip()} on disk afterwards")
+    head("App download (.dmg), measured with a trial image")
+    size, boot = trial_dmg(make_config(make_manifest(tag, pck, "0" * 64, parts), github_repo() or DEFAULT_REPO))
+    print(f"  {mb(size)}  {dmg.name}  ({size:,} bytes: engine {mb(engine)}, bootstrap files {boot / 1e3:.0f} kB)")
+    ok("project.godot has no autoloads and no GDExtension, so nothing of the game is needed before the data is mounted")
+    head("Verdict")
+    print(f"  READY: the website would show \"{tag} · macOS Apple Silicon · {max(1, round(size / 1e6))} MB\". No texture is trimmed.")
+    print("  These are estimates. The build checks the finished files.")
+
+
+def dry_run_monolithic(args, inv, engine):
     pck = report(inv, engine)
     head("Download size (.dmg, ULFO / LZFSE)")
     dmg = measure_lzfse(inv)
@@ -436,17 +502,32 @@ def clone(src, dst):
     shutil.copy2(src, dst)
 
 
-def remove_stage():
-    if STAGE.is_symlink() or STAGE.exists():
-        if STAGE.is_symlink() or not (STAGE / STAGE_MARKER).exists():
-            raise BuildError(f"{STAGE} was not made by this script; move it away first")
-        shutil.rmtree(STAGE)
+def remove_stage(stage=STAGE):
+    if stage.is_symlink() or stage.exists():
+        if stage.is_symlink() or not (stage / STAGE_MARKER).exists():
+            raise BuildError(f"{stage} was not made by this script; move it away first")
+        shutil.rmtree(stage)
+
+
+def new_stage(stage):
+    remove_stage(stage)
+    stage.mkdir()
+    (stage / STAGE_MARKER).touch()
+
+
+def brand(stage, text, index, short):
+    """Adds the app icon to a stage and returns the preset with the icon and version filled in."""
+    text = set_option(text, index, "application/short_version", short)
+    text = set_option(text, index, "application/version", short.split(".")[0])
+    if DOCK_ICON.exists():
+        clone(DOCK_ICON, stage / "godot_sim/release_icon.icns")
+        return set_option(text, index, "application/icon", "res://release_icon.icns")
+    clone(ROOT / "docs/icon-512.png", stage / "docs/icon-512.png")          # the preset's ../docs/icon-512.png
+    return text
 
 
 def make_stage(inv, preset_text, index, short):
-    remove_stage()
-    STAGE.mkdir()
-    (STAGE / STAGE_MARKER).touch()
+    new_stage(STAGE)
     dst = STAGE / "godot_sim"
     for folder, dirs, files in os.walk(PROJECT):
         dirs[:] = [d for d in dirs if d != ".godot"]
@@ -470,18 +551,137 @@ def make_stage(inv, preset_text, index, short):
     for n in overrides:
         clone(OVERRIDES / f"{n}.json", dst / f"data/building_overrides/{n}.json")
 
-    text = set_option(preset_text, index, "application/short_version", short)
-    text = set_option(text, index, "application/version", short.split(".")[0])
-    if DOCK_ICON.exists():
-        clone(DOCK_ICON, dst / "release_icon.icns")
-        text = set_option(text, index, "application/icon", "res://release_icon.icns")
-    else:
-        clone(ROOT / "docs/icon-512.png", STAGE / "docs/icon-512.png")      # the preset's ../docs/icon-512.png
     presets = dst / "export_presets.cfg"
     presets.unlink()
-    presets.write_text(text)
+    presets.write_text(brand(STAGE, preset_text, index, short))
     ok(f"staged project in {dst} ({len(overrides)} building overrides added)")
     return dst
+
+
+def slim_project_godot():
+    """project.godot for the small app. Everything but the main scene stays: a pack that is mounted later brings files,
+    not project settings, so the renderer, physics and window setup have to be in the app itself."""
+    text = (PROJECT / "project.godot").read_text()
+    autoload = re.search(r"(?ms)^\[autoload\]\s*$(.*?)(?=^\[|\Z)", text)
+    if autoload and re.search(r"(?m)^[^;\s].*=", autoload[1]):
+        raise BuildError("project.godot has an [autoload] section. Autoloads start before the game data is mounted, so the "
+                         "small app would start without them: load them from boot_splash.gd, or build with --monolithic")
+    if list(PROJECT.rglob("*.gdextension")):
+        raise BuildError("the project has a GDExtension, which cannot be loaded from downloaded data: build with --monolithic")
+    text, n = re.subn(r"(?m)^run/main_scene=.*$", f'run/main_scene="res://{BOOTSTRAP_SCENE}"', text)
+    if n != 1:
+        raise BuildError("project.godot has no run/main_scene")
+    return text
+
+
+def make_slim_stage(config, preset_text, index, short):
+    new_stage(SLIM_STAGE)
+    dst = SLIM_STAGE / "godot_sim"
+    for rel in BOOTSTRAP_FILES:
+        clone(PROJECT / rel, dst / rel)
+        if (PROJECT / f"{rel}.uid").exists():
+            clone(PROJECT / f"{rel}.uid", dst / f"{rel}.uid")
+    (dst / "project.godot").write_text(slim_project_godot())
+    (dst / CONFIG_NAME).write_text(json.dumps(config, indent=2) + "\n")
+    text = set_option(preset_text, index, "include_filter", CONFIG_NAME, section="")
+    (dst / "export_presets.cfg").write_text(brand(SLIM_STAGE, text, index, short))
+    ok(f"staged the bootstrap project in {dst}")
+    return dst
+
+
+# ------------------------------------------------------------------------------------------ data parts
+
+def deflate(block):
+    c = zlib.compressobj(6, zlib.DEFLATED, -15)
+    return c.compress(block) + c.flush(zlib.Z_SYNC_FLUSH)
+
+
+def deflate_all(blocks):
+    """(block, compressed block) in order, compressed on all cores."""
+    with ThreadPoolExecutor(os.cpu_count()) as pool:
+        waiting = deque()
+        for block in blocks:
+            waiting.append((block, pool.submit(deflate, block)))
+            if len(waiting) >= 2 * os.cpu_count():
+                raw, job = waiting.popleft()
+                yield raw, job.result()
+        for raw, job in waiting:
+            yield raw, job.result()
+
+
+def gzip_parts(blocks, open_part, name, limit=PART_LIMIT):
+    """Writes the blocks as .gz files of at most `limit` bytes, one gzip member each. Returns the manifest's list."""
+    parts, out = [], None
+
+    def write(data):
+        out.write(data)
+        digest.update(data)
+        parts[-1]["bytes"] += len(data)
+
+    def finish():
+        write(b"\x03\x00" + struct.pack("<II", crc, parts[-1]["pck_bytes"] & 0xFFFFFFFF))      # empty last block, trailer
+        out.close()
+        parts[-1]["sha256"] = digest.hexdigest()
+
+    for raw, packed in deflate_all(blocks):
+        if out is None or parts[-1]["bytes"] + len(packed) + 10 > limit:
+            if out is not None:
+                finish()
+            file = f"{name}-part{len(parts) + 1:02}.pck.gz"
+            parts.append({"file": file, "bytes": 0, "sha256": "", "pck_bytes": 0})
+            out, digest, crc = open_part(file), hashlib.sha256(), 0
+            write(b"\x1f\x8b\x08\0\0\0\0\0\0\xff")                 # deflate, no name or time, so builds are reproducible
+        write(packed)
+        crc = zlib.crc32(raw, crc)
+        parts[-1]["pck_bytes"] += len(raw)
+    finish()
+    return parts
+
+
+def file_blocks(paths):
+    """The contents of all files as one stream of GZIP_BLOCK sized pieces."""
+    buf = bytearray()
+    for path in paths:
+        with open(path, "rb") as fh:
+            while True:
+                data = fh.read(GZIP_BLOCK - len(buf))
+                if not data:
+                    break
+                buf += data
+                if len(buf) == GZIP_BLOCK:
+                    yield bytes(buf)
+                    buf.clear()
+    if buf:
+        yield bytes(buf)
+
+
+def make_manifest(version, pck_bytes, pck_sha, parts):
+    return {"format": 1, "version": version, "total_bytes": sum(p["bytes"] for p in parts), "pck_bytes": pck_bytes,
+            "pck_sha256": pck_sha, "parts": parts}
+
+
+def make_config(manifest, repo):
+    """What the app is built with: where the parts are, and the hashes it insists on."""
+    tag = manifest["version"]
+    return {"version": tag, "repo": repo, "expected_pck_sha256": manifest["pck_sha256"], "pck_bytes": manifest["pck_bytes"],
+            "manifest_url": f"https://github.com/{repo}/releases/download/{tag}/Station9-Data-{tag}-manifest.json",
+            "parts": manifest["parts"]}
+
+
+def verify_parts(manifest, folder):
+    """Reads the finished files back the way the app does: hash every part, unpack them all, hash the .pck."""
+    digest, size = hashlib.sha256(), 0
+    for part in manifest["parts"]:
+        path = folder / part["file"]
+        if path.stat().st_size != part["bytes"] or sha256(path) != part["sha256"]:
+            raise BuildError(f"{path} does not match the manifest")
+        with gzip.open(path, "rb") as fh:
+            for data in iter(lambda: fh.read(1 << 20), b""):
+                digest.update(data)
+                size += len(data)
+    if size != manifest["pck_bytes"] or digest.hexdigest() != manifest["pck_sha256"]:
+        raise BuildError("the data parts do not unpack to the exported .pck")
+    ok(f"{len(manifest['parts'])} data part(s) unpack to the exported .pck, byte for byte")
 
 
 # ------------------------------------------------------------------------------------------ Godot
@@ -500,14 +700,20 @@ def godot(project, log_name, *args):
         note(f"Godot reported {len(errors)} errors in {log}; the first: {errors[0][:200]}")
 
 
-def export_app(project):
+def export_app(project, log_name="godot_export.log"):
     app = OUT / f"{APP_NAME}.app"
     if app.exists():
         shutil.rmtree(app)
-    godot(project, "godot_export.log", "--export-release", PRESET_NAME, app)
+    godot(project, log_name, "--export-release", PRESET_NAME, app)
     if not app.is_dir():
-        raise BuildError(f"Godot made no {app}; see {OUT / 'godot_export.log'}")
+        raise BuildError(f"Godot made no {app}; see {OUT / log_name}")
     return app
+
+
+def export_pack(project, pck):
+    godot(project, "godot_export_pack.log", "--export-pack", PRESET_NAME, pck)
+    if not pck.is_file():
+        raise BuildError(f"Godot made no {pck}; see {OUT / 'godot_export_pack.log'}")
 
 
 # ------------------------------------------------------------------------------------------ verification
@@ -518,9 +724,9 @@ def read_pck(path):
         magic, version, _, _, _, flags, _ = struct.unpack("<4s5IQ", fh.read(32))
         if magic != b"GDPC":
             raise BuildError(f"{path.name} is not a Godot .pck")
-        if version not in (2, 3) or flags & 1:
+        if version not in (2, 3, 4) or flags & 1:
             return None
-        if version == 3:
+        if version >= 3:
             fh.seek(struct.unpack("<Q", fh.read(8))[0])
         else:
             fh.seek(32 + 64)
@@ -547,7 +753,17 @@ def verify_pck(pck, inv):
     ok(f".pck holds all {len(inv.source_of)} imported scenes, textures and sounds, and nothing excluded ({len(files)} files)")
 
 
-def verify_app(app, inv, short, bundle_id):
+def verify_slim_pck(pck):
+    files = read_pck(pck)
+    if files is None:
+        raise BuildError(f"{pck.name} uses a pack format this script cannot read")
+    lost = [r for r in (*BOOTSTRAP_FILES, CONFIG_NAME) if not any(n in files for n in (r, r + ".remap", r + "c"))]
+    if lost or pck.stat().st_size > SLIM_PCK_LIMIT:
+        raise BuildError(f"the bootstrap .pck is wrong: {pck.stat().st_size:,} bytes, {len(files)} files, missing {lost}")
+    ok(f"bootstrap .pck: {pck.stat().st_size:,} bytes, {len(files)} files")
+
+
+def verify_app(app, short, bundle_id, check_pck):
     plist = plistlib.loads((app / "Contents/Info.plist").read_bytes())
     for key, want in {"CFBundleIdentifier": bundle_id, "CFBundleShortVersionString": short}.items():
         if plist.get(key) != want:
@@ -570,7 +786,7 @@ def verify_app(app, inv, short, bundle_id):
         if not icon.is_file() or icon.read_bytes() == z.read(TEMPLATE_ICON):
             raise BuildError("the app has no icon of its own")
     ok("app icon")
-    verify_pck(pck, inv)
+    check_pck(pck)
     r = run(["/usr/bin/codesign", "--verify", "--deep", "--strict", app])
     if r.returncode:
         note(f"Godot's own signature does not verify ({r.stdout.strip()[:200]}); signing again with codesign")
@@ -579,14 +795,14 @@ def verify_app(app, inv, short, bundle_id):
     ok("ad-hoc code signature is valid")
 
 
-def make_dmg(app, dmg):
-    root = STAGE / "dmg"
+def make_dmg(app, dmg, stage, image_format):
+    root = stage / "dmg"
     if root.exists():
         shutil.rmtree(root)
     root.mkdir()
     must(["/bin/cp", "-cR", app, root / app.name], "copying the app")
     (root / "Applications").symlink_to("/Applications")
-    must(["/usr/bin/hdiutil", "create", "-volname", APP_NAME, "-srcfolder", root, "-fs", "HFS+", "-ov", "-format", "ULFO", dmg],
+    must(["/usr/bin/hdiutil", "create", "-volname", APP_NAME, "-srcfolder", root, "-fs", "HFS+", "-ov", "-format", image_format, dmg],
          "hdiutil create")
     shutil.rmtree(root)
     return dmg.stat().st_size
@@ -625,24 +841,53 @@ def github_repo():
     return m[1] if m else None
 
 
-def release(dmg, tag, min_macos, publish):
-    size, digest = dmg.stat().st_size, sha256(dmg)
-    notes = OUT / f"release-notes-{tag}.md"
-    notes.write_text(f"""Standalone macOS app for Apple Silicon (M1 or later, macOS {min_macos} or later). Nothing else to install.
+def release_notes(dmg, tag, min_macos, repo, manifest=None):
+    size = dmg.stat().st_size
+    if manifest:
+        data = f"""
+**The first start downloads the game data once:** {gb(manifest['total_bytes']).strip()}, from this same release. The app checks it, unpacks it to {gb(manifest['pck_bytes']).strip()} on your disk, and keeps it. After that the game starts at once, also offline. It is the full-quality data: no texture is reduced. An interrupted download continues where it stopped. You need about {gb(manifest['total_bytes'] + manifest['pck_bytes']).strip()} of free space for the first start.
 
-1. Download `{dmg.name}` ({size / 1e9:.2f} GB), open it, and drag **{APP_NAME}** to **Applications**.
+The `Station9-Data-*` files below are that data. You do not need to download them yourself.
+"""
+    else:
+        data = "\nEverything is inside. The game needs no further download.\n"
+    return f"""macOS app for Apple Silicon (M1 or later, macOS {min_macos} or later).
+
+1. Download `{dmg.name}` ({mb(size) if size < 1e9 else gb(size).strip()}), open it, and drag **{APP_NAME}** to **Applications**.
 2. Open it once. macOS blocks it, because the app is not notarized by Apple.
 3. Go to **System Settings > Privacy & Security**, scroll down, and click **Open Anyway**. This is needed only once.
+{data}
+### Build from source
 
-SHA-256: `{digest}`
-""")
-    repo = github_repo()
-    cmd = ["gh", "release", "create", tag, str(dmg), *(["--repo", repo] if repo else []),
+```
+git clone https://github.com/{repo}.git
+cd {repo.split('/')[1]}
+/Applications/Godot.app/Contents/MacOS/Godot --path godot_sim      # Godot 4.8
+```
+
+The repository holds the code, scenes and shaders. The 3D models and textures are too large for git: the scripts in `scripts/` generate them, and the project needs them to run.
+
+SHA-256 of the .dmg: `{sha256(dmg)}`
+"""
+
+
+def release(dmg, tag, min_macos, publish, manifest=None):
+    repo = github_repo() or DEFAULT_REPO
+    assets = [dmg]
+    if manifest:
+        assets += [OUT / f"Station9-Data-{tag}-manifest.json", *(OUT / p["file"] for p in manifest["parts"])]
+    notes = OUT / f"release-notes-{tag}.md"
+    notes.write_text(release_notes(dmg, tag, min_macos, repo, manifest))
+    # With files given, gh keeps the release a draft until all are uploaded, so no app is public before its data
+    cmd = ["gh", "release", "create", tag, *map(str, assets), "--repo", repo,
            "--title", f"{APP_NAME} {tag} (macOS, Apple Silicon)", "--notes-file", str(notes)]
     head("Ready to publish")
-    print(f"  file     {dmg}\n  size     {size:,} bytes ({size / 1e9:.3f} GB, {size / GITHUB_LIMIT:.0%} of GitHub's limit)\n  sha256   {digest}")
-    if repo:
-        print(f"  download https://github.com/{repo}/releases/download/{tag}/{dmg.name}")
+    for f in assets:
+        size = f.stat().st_size
+        if size >= GITHUB_LIMIT:
+            raise BuildError(f"{f.name} is {size:,} bytes, too big for a GitHub Release")
+        print(f"  {size:>13,} bytes  {f}")
+    print(f"  download https://github.com/{repo}/releases/download/{tag}/{dmg.name}")
     print(f"\n  {' '.join(shlex.quote(c) for c in cmd)}\n")
     note(f"if the tag {tag} does not exist yet, GitHub puts it on the last pushed commit: push this version's source first")
     if publish:
@@ -653,9 +898,8 @@ SHA-256: `{digest}`
         note("not published; run the command above, or add --publish")
 
 
-def build(args, inv, preset_text, index, preset):
-    short = args.version.lstrip("v")
-    dmg = OUT / f"Station-9-Simulator-v{short}-macOS-arm64.dmg"
+def prepare(inv, preset_text, index, preset, short):
+    """Checks the tools and stages and imports the full game. Returns the staged project and its inventory."""
     if not GODOT.exists():
         raise BuildError(f"Godot is not installed at {GODOT}")
     engine = must([GODOT, "--version"], "godot --version").strip().splitlines()[-1]
@@ -665,7 +909,10 @@ def build(args, inv, preset_text, index, preset):
     free = shutil.disk_usage(OUT).free
     if free < 4 * inv.total():
         raise BuildError(f"only {gb(free).strip()} free in {OUT}, about {gb(4 * inv.total()).strip()} needed")
-    dmg.unlink(missing_ok=True)             # so that a failed build leaves no old image to publish by mistake
+    # so that a failed build leaves nothing old to publish by mistake
+    for old in (OUT / f"Station-9-Simulator-v{short}-macOS-arm64.dmg", OUT / f"Station9_Full_v{short}.pck",
+                *OUT.glob(f"Station9-Data-v{short}-*")):
+        old.unlink(missing_ok=True)
 
     head("Stage")
     project = make_stage(inv, preset_text, index, short)
@@ -674,6 +921,46 @@ def build(args, inv, preset_text, index, preset):
     if staged.missing:
         raise BuildError(f"Godot did not import {len(staged.missing)} files, e.g. {staged.missing[0]}; see {OUT / 'godot_import.log'}")
     audit_references(staged)
+    return project, staged
+
+
+def build_slim(args, inv, preset_text, index, preset):
+    short = args.version.lstrip("v")
+    tag = f"v{short}"
+    slim_project_godot()                        # fails now rather than after the long export
+    project, staged = prepare(inv, preset_text, index, preset, short)
+
+    head("Full-quality game data")
+    pck = OUT / f"Station9_Full_{tag}.pck"
+    export_pack(project, pck)
+    verify_pck(pck, staged)
+    name = f"Station9-Data-{tag}"
+    parts = gzip_parts(file_blocks([pck]), lambda file: open(OUT / file, "wb"), name)
+    manifest = make_manifest(tag, pck.stat().st_size, sha256(pck), parts)
+    verify_parts(manifest, OUT)
+    (OUT / f"{name}-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    ok(f"{gb(manifest['pck_bytes']).strip()} .pck, {gb(manifest['total_bytes']).strip()} to download")
+
+    head("Small app")
+    slim = make_slim_stage(make_config(manifest, github_repo() or DEFAULT_REPO), preset_text, index, short)
+    godot(slim, "godot_import_slim.log", "--import")
+    app = export_app(slim, "godot_export_slim.log")
+    verify_app(app, short, preset["application/bundle_identifier"], verify_slim_pck)
+    head("Disk image")
+    dmg = OUT / f"Station-9-Simulator-{tag}-macOS-arm64.dmg"
+    size = make_dmg(app, dmg, SLIM_STAGE, SLIM_FORMAT)
+    verify_dmg(dmg, app.name)
+    ok(f"{dmg.name}: {size:,} bytes")
+    if not args.keep_stage:
+        remove_stage()
+        remove_stage(SLIM_STAGE)
+    release(dmg, tag, preset.get("application/min_macos_version_arm64", "13.0"), args.publish, manifest)
+
+
+def build_monolithic(args, inv, preset_text, index, preset):
+    short = args.version.lstrip("v")
+    dmg = OUT / f"Station-9-Simulator-v{short}-macOS-arm64.dmg"
+    project, staged = prepare(inv, preset_text, index, preset, short)
 
     steps = [args.max_texture] if args.compact_pck else [None]
     steps += [s for s in COMPACT_STEPS if steps[0] is None or s < steps[0]]
@@ -683,9 +970,9 @@ def build(args, inv, preset_text, index, preset):
             compact_stage(project, staged, side)
             staged = Inventory(project, preset)
         app = export_app(project)
-        verify_app(app, staged, short, preset["application/bundle_identifier"])
+        verify_app(app, short, preset["application/bundle_identifier"], lambda pck: verify_pck(pck, staged))
         head("Disk image")
-        size = make_dmg(app, dmg)
+        size = make_dmg(app, dmg, STAGE, "ULFO")
         if size < DMG_LIMIT:
             break
         note(f"{dmg.name} is {size:,} bytes, over the limit of {DMG_LIMIT:,}")
@@ -703,15 +990,20 @@ def main():
     ap = argparse.ArgumentParser(description="Build the standalone macOS (Apple Silicon) release.")
     ap.add_argument("--version", default="v17.0", help="release tag, such as v17.0")
     ap.add_argument("--dry-run", action="store_true", help="report sizes and readiness only; does not start Godot")
-    ap.add_argument("--compact-pck", action="store_true", help="trim large textures in the staged copy even if the .dmg would fit")
+    kind = ap.add_mutually_exclusive_group()
+    kind.add_argument("--slim", action="store_true", help="a small .dmg that downloads the full-quality data on first start (default)")
+    kind.add_argument("--monolithic", action="store_true", help="one large .dmg with everything inside")
+    ap.add_argument("--compact-pck", action="store_true", help="with --monolithic: trim large textures in the staged copy even if the .dmg would fit")
     ap.add_argument("--max-texture", type=int, default=1024, choices=(2048, 1024, 512, 256), help="largest side with --compact-pck")
-    ap.add_argument("--keep-stage", action="store_true", help=f"keep {STAGE} after a successful build")
+    ap.add_argument("--keep-stage", action="store_true", help=f"keep {STAGE}* after a successful build")
     ap.add_argument("--publish", action="store_true", help="create the GitHub Release once everything is verified")
     args = ap.parse_args()
     if not re.fullmatch(r"v?\d+\.\d+(\.\d+)?", args.version):
         ap.error("--version must look like v17.0")
     if args.dry_run and args.publish:
         ap.error("--dry-run and --publish exclude each other")
+    if args.compact_pck and not args.monolithic:
+        ap.error("--compact-pck needs --monolithic: the downloaded data is never trimmed")
     try:
         head("Preset and template")
         preset_text = (PROJECT / "export_presets.cfg").read_text()
@@ -722,9 +1014,9 @@ def main():
         inv = Inventory(PROJECT, preset)
         audit_references(inv)
         if args.dry_run:
-            dry_run(args, inv, engine)
+            (dry_run_monolithic if args.monolithic else dry_run_slim)(args, inv, engine)
         else:
-            build(args, inv, preset_text, index, preset)
+            (build_monolithic if args.monolithic else build_slim)(args, inv, preset_text, index, preset)
     except BuildError as e:
         print(f"\nFAILED: {e}", file=sys.stderr)
         return 1

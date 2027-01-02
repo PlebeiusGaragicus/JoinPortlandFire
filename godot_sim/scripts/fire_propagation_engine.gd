@@ -14,6 +14,8 @@ extends Node3D
 ##     Openings are the building's real doors and windows. Nothing opens them but heat, blast, tools and vehicles.
 ##   - V16: smoke leaves only through openings, at the height of the roof that is drawn (see _drawn_roof()). Cells off-gas
 ##     and char before they light, and the smoke layer itself burns. People and vehicles take the heat they stand in.
+##   - V17: VolumetricSmokePlume draws what a backdraft throws out and the steam tower over a knockdown. To stage one:
+##     ignite_structure_at(), preset_reading_smoke_scenario("pre_backdraft"), trigger_showcase_backdraft_vent_open().
 
 signal structure_ignited(address: String, pos: Vector3)
 signal attic_extension(pos: Vector3)
@@ -26,6 +28,7 @@ signal backdraft_detonated(pos: Vector3, peak_pa: float)
 
 # Preloaded by path so the game still parses before Godot has rescanned global class names
 const SmokeRig := preload("res://scripts/volumetric_smoke_rig.gd")
+const SmokePlume := preload("res://scripts/volumetric_smoke_plume.gd")
 
 const INSTANCES_PATH := "res://data/sim_v4_instances.json"
 const FLOORPLANS_PATH := "res://data/interior_floorplans.json"
@@ -115,7 +118,8 @@ const LDH_RADIUS: float = 0.072
 const WALL_SIZE := Vector3(2.42, 0.565, 0.40)   # retaining_wall_stone.glb
 const ENGINE_MOVE_LIMIT_M: float = 2.5
 
-const FLAME_CAP: int = LAYER_CELLS * 3 + LAYER_CELLS * 2 + 16 * 3 + 6
+const EAVE_CARDS: int = 3
+const FLAME_CAP: int = LAYER_CELLS * 3 + LAYER_CELLS * 2 + 16 * 3 + 6 + 8 * EAVE_CARDS
 const FLOATING: float = 2.0                     # added to a card's strength: no fuel below it, so fade its base
 const COLUMN_SLOTS: int = 92
 const COLUMN_LIFE: float = 50.0
@@ -132,6 +136,12 @@ const FIXTURES: int = 6
 const OFFGAS_CAP: int = 48
 const OFFGAS_RANGE: float = 60.0
 const AUDIO_RATE: float = 22050.0
+const ROAR_KW: float = 3000.0                   # unburned gas burning outside the openings that counts as a full roar
+const BLOWOUT_GAP_S: float = 0.035              # at least this between two panes, to spread the cost of their shards
+const ROLL_RATE: float = 8.0                    # puffs of burning smoke per second at a full roar
+const STEAM_TOWER_RATE: float = 6.0
+const STEAM_FULL_M3S: float = 3.5               # steam made by a good line on a fully involved room
+const FLAME_KW_PER_M2: float = 500.0            # heat release per area of burning floor, for the size of the fire's base
 
 var spread_rate: float = 1.0                    # scales heating and growth; flashover also needs an opening that feeds it
 var hydrant_connected: bool = false
@@ -142,6 +152,7 @@ var weather_ctrl: WeatherLightingController
 var destructible: Node = null
 var zone_dynamics: FireZoneDynamics = null
 var smoke_rig: SmokeRig = null
+var blast_plume: SmokePlume = null
 
 # Incident state
 var _buildings: Array[Dictionary] = []
@@ -184,6 +195,16 @@ var _last_opened: String = ""
 var _opened_parts: Dictionary = {}              # instance ids of destructible parts and keys of wall breaches already counted
 var _self_blowout: bool = false                 # we are breaking the glass ourselves, so ignore its signal
 var _bd_surge: float = 0.0
+var _roar: float = 0.0                          # 0..1, unburned gas burning outside the openings
+var _flick: float = 0.78                        # 0.46 - 1.10, brightness of the fire as its flames shed their puffs
+var _flick_phase: float = 0.0
+var _draught_phase: float = 0.0                 # carries tongues of flame along at the speed of the gas
+var _blowouts: Array[Dictionary] = []           # windows the blast has reached but whose glass has yet to fly
+var _blowout_wait: float = 0.0
+var _roll_debt: float = 0.0
+var _tower_debt: float = 0.0
+var _puff_vent: int = 0
+var _embers_outside: bool = false               # embers come from an opening instead of the hole in the roof
 var _burn_through_sent: float = 0.0
 var _stream_inside: bool = false
 var _sun_dir: Vector3 = Vector3(0.35, 0.8, 0.45)
@@ -256,6 +277,13 @@ var _offgas_puffs: Array[Dictionary] = []
 var _offgas_next: int = 0
 var _offgas_debt: float = 0.0
 
+# Filled once and kept, so the frame loop allocates no lists of its own
+var _clocked: Array[ShaderMaterial] = []
+var _glowing: Array[ShaderMaterial] = []
+var _outdoor: Array[ShaderMaterial] = []
+var _layered: Array[ShaderMaterial] = []
+var _gain: PackedFloat32Array = PackedFloat32Array()
+
 # Heat on people and vehicles
 var thermal_driver: Node = null                 # RadiantHeatExposureEngine, which also knows every other fire. Alone, we deliver
 var _targets: Dictionary = {}                   # "player", "engine9", "crash" -> Node
@@ -312,6 +340,13 @@ func _build_zone() -> void:
 		smoke_rig.name = "VolumetricSmokeRig"
 		add_child(smoke_rig)
 	smoke_rig.setup(weather_ctrl)
+	if blast_plume == null:
+		blast_plume = SmokePlume.new()
+		blast_plume.name = "VolumetricSmokePlume"
+		add_child(blast_plume)
+		blast_plume.setup(_noise)
+		_clocked.append(_water_mat)
+		_clocked.append(blast_plume.puff_mat)
 	var method := RenderingServer.get_current_rendering_method()
 	_legacy_vents = method == "gl_compatibility"
 	_legacy_room = _legacy_vents or method == "mobile"
@@ -556,6 +591,9 @@ func ignite_structure_at(world_pos: Vector3, label: String = "", seed_attic: boo
 	_place_room_volume()
 	_update_environment()
 	_start_zone(seed_attic)
+	var door := _showcase_vent("")
+	var near: Vector3 = door["pos"] if not door.is_empty() else get_fire_center()
+	blast_plume.bind(near, _ground(near.x, near.z))
 	structure_ignited.emit(_address, _frame.origin)
 
 
@@ -567,6 +605,7 @@ func reset_fire() -> void:
 	_flash_surge = 0.0
 	_bank_down = 0.0
 	_bd_surge = 0.0
+	_calm_blast()
 	_attic_reported = false
 	_roof_open = 0.0
 	_roof_char = 0.0
@@ -609,6 +648,16 @@ func reset_fire() -> void:
 		_update_lights()
 		for gi: GeometryInstance3D in [_steam, _spark_mesh, _offgas_mesh]:
 			gi.visible = false
+
+
+func _calm_blast() -> void:
+	_roar = 0.0
+	_blowouts.clear()
+	_blowout_wait = 0.0
+	_roll_debt = 0.0
+	_tower_debt = 0.0
+	if blast_plume != null:
+		blast_plume.clear()
 
 
 func _clear_zone(area: float, room_h: float, attic_h: float) -> void:
@@ -913,6 +962,7 @@ func _start_zone(seed_attic: bool) -> void:
 	if gables == 0:
 		zone_dynamics.add_vent("no_gable", "gable", Vector3.ZERO, Vector3.BACK, 0.01, 0.01, 0.0, 0.0)
 	zone_dynamics.add_vent("burn_through", "roof_vent", _frame.affine_inverse() * _breach, Vector3.UP, BURN_HOLE_M, BURN_HOLE_M, 0.0, 0.0)
+	zone_dynamics.seat_local = inv * (cells[_seat]["pos"] as Vector3)
 	zone_dynamics.ignite(seed_attic)
 	_couple_cells()
 	_bind_rig()
@@ -1114,7 +1164,7 @@ func _couple_cells() -> void:
 func _step_zone(dt: float) -> void:
 	if cells.is_empty() or zone_dynamics == null:
 		return
-	_bd_surge = maxf(_bd_surge - dt / 1.8, 0.0)
+	_step_blowouts(dt)
 	zone_dynamics.spread_rate = spread_rate
 	var attic_was := zone_dynamics.attic_burning
 	var ev: Dictionary = zone_dynamics.step(dt)
@@ -1122,18 +1172,24 @@ func _step_zone(dt: float) -> void:
 	if zone_dynamics.attic_burning and not attic_was:
 		_light_attic_from_below()
 	if bool(ev["backdraft_started"]):
-		backdraft_inrush_started.emit(_opening_pos(_last_opened), zone_dynamics.backdraft_inrush_sec)
+		_start_inrush()
 	if bool(ev["backdraft_detonated"]):
 		_detonate(float(ev["backdraft_peak_pa"]))
+	_follow_fire(dt)
 	var blast := zone_dynamics.backdraft_stage == "DEFLAGRATION"
+	var set_off_by := _last_opened
 	for id: String in ev["auto_broken_vents"]:
 		for v in _vents:
 			if v["id"] != id or bool(v["broken"]):
 				continue
 			_set_vent(v, 1.0)
-			_blow_out(v)
-			if not blast:
+			if blast:
+				_blowouts.append(v)
+			else:
+				_blow_out(v)
 				thermal_window_failed.emit(v["pos"])
+	if blast:
+		_last_opened = set_off_by                             # the windows went because of it, not the other way round
 	if bool(ev["flashover_started"]):
 		_trigger_flashover()
 	if cells.is_empty():
@@ -1142,11 +1198,29 @@ func _step_zone(dt: float) -> void:
 	smoke_rig.update_from_vvdc(_vvdc, get_fire_center(), _sun_dir, _wind, dt)
 
 
-func _opening_pos(id: String) -> Vector3:
-	for v in _vents:
-		if v["id"] == id:
-			return v["pos"]
-	return get_fire_center()
+func _follow_fire(dt: float) -> void:
+	## Turns the state of the gas into what drives lights, flames and embers.
+	_bd_surge = zone_dynamics.blast_intensity
+	# The jump in heat release as a room flashes over. It lingers for about as long as the eye takes to get used to it
+	var jump := smoothstep(100.0, 1000.0, zone_dynamics.hrr_rate_kws) if _flashed and _bd_surge < 0.05 else 0.0
+	_flash_surge = maxf(jump, _flash_surge * exp(-dt / 1.2))
+	var outside := clampf(zone_dynamics.external_flame_kw / ROAR_KW, 0.0, 1.0)
+	_roar += (outside - _roar) * (1.0 - exp(-dt / (0.15 if outside > _roar else 0.8)))
+
+
+func _advance_flicker(delta: float) -> void:
+	## A pool of flame sheds a puff about 1.5 / sqrt(D) times a second (Cetegen and Ahmed): a chair fire flutters, a room
+	## heaves. A starved fire also dims and flares with the room's breathing.
+	if cells.is_empty():
+		return
+	var hrr := zone_dynamics.hrr_kw
+	var base_m := clampf(sqrt(4.0 * maxf(hrr, 10.0) / (PI * FLAME_KW_PER_M2)), 0.25, 5.0)
+	_flick_phase = fposmod(_flick_phase + delta * TAU * 1.5 / sqrt(base_m), TAU * 1000.0)
+	_draught_phase = fposmod(_draught_phase + delta * clampf(zone_dynamics.exhaust_velocity_mps / 4.0, 0.5, 2.5), TAU * 1000.0)
+	var p := _flick_phase
+	var rough := float(_vvdc.get("turbulence", 0.5))
+	var breath := float(_vvdc.get("pulse_wave", 0.0))
+	_flick = clampf(0.78 + 0.13 * sin(p) + 0.09 * sin(2.3 * p + 1.7) + (0.04 + 0.08 * rough) * sin(4.7 * p + 2.0 * sin(0.7 * p)) + 0.10 * breath, 0.46, 1.10)
 
 
 func _light_attic_from_below() -> void:
@@ -1158,28 +1232,186 @@ func _light_attic_from_below() -> void:
 		zone_dynamics.attic_burning = false
 
 
-func _detonate(peak_pa: float) -> void:
-	_bd_surge = 1.0
-	_ignite_room(0.55)
+func _vent(id: String) -> Dictionary:
 	for v in _vents:
-		if v["kind"] == "window" and not bool(v["broken"]):
-			_set_vent(v, 1.0)
-			_blow_out(v)
-	backdraft_detonated.emit(_opening_pos(_last_opened), peak_pa)
+		if v["id"] == id:
+			return v
+	return {}
+
+
+func _blast_opening() -> Dictionary:
+	## The opening the backdraft comes out of: the one the zone names, else the last one opened.
+	var v := _vent(zone_dynamics.backdraft_opening_id)
+	return v if not v.is_empty() else _vent(_last_opened)
+
+
+func _start_inrush() -> void:
+	var v := _blast_opening()
+	if v.is_empty():
+		backdraft_inrush_started.emit(get_fire_center(), zone_dynamics.backdraft_inrush_sec)
+		return
+	if float(v["frac"]) < 0.3:
+		_set_vent(v, 1.0)                                     # opened on the zone itself: show it open here as well
+	_last_opened = v["id"]
+	blast_plume.begin_inrush(v["pos"], v["out"], v["w"], v["h"], zone_dynamics.backdraft_inrush_sec)
+	backdraft_inrush_started.emit(v["pos"], zone_dynamics.backdraft_inrush_sec)
+
+
+func _detonate(peak_pa: float) -> void:
+	## Panes are not broken here: each goes when the zone's pressure wave gets to it, nearest first, in the next few steps.
+	_ignite_room(0.55)
+	var from := _blast_opening()
+	var at := get_fire_center()
+	if not from.is_empty():
+		at = from["pos"]
+		var reach := lerpf(FireZoneDynamics.BD_REACH_MIN_M, FireZoneDynamics.BD_REACH_MAX_M, zone_dynamics.get_backdraft_strength())
+		blast_plume.detonate(at, from["out"], from["w"], from["h"], reach, zone_dynamics.get_backdraft_strength())
+	for v in _vents:
+		if bool(v["open"]) and v["id"] != from.get("id", ""):
+			blast_plume.side_burst(v["pos"], v["out"], v["w"], v["h"])
+	if not from.is_empty():
+		_last_opened = from["id"]
+	backdraft_detonated.emit(at, peak_pa)
+
+
+func _step_blowouts(dt: float) -> void:
+	## Shows the panes the blast has taken, in the order in which the zone broke them.
+	_blowout_wait -= dt
+	if _blowouts.is_empty() or _blowout_wait > 0.0:
+		return
+	_blowout_wait = BLOWOUT_GAP_S
+	var v: Dictionary = _blowouts.pop_front()
+	_blow_out(v)
+	blast_plume.side_burst(v["pos"], v["out"], v["w"], v["h"])
+
+
+## Sets off a backdraft on cue. vent_id names one of the openings; left empty it takes the front door, or else the largest
+## opening. A room that is not primed is first put into the "pre_backdraft" scenario, so this always works on a burning
+## structure. From there on it is the ordinary physics: backdraft_inrush_started at once, backdraft_detonated inrush_s later.
+## Returns {ok, vent_id, kind, pos, out, inrush_s, staged}; ok is false only when nothing is burning.
+func trigger_showcase_backdraft_vent_open(vent_id: String = "") -> Dictionary:
+	if cells.is_empty() or zone_dynamics == null:
+		push_warning("FirePropagationEngine: ignite a structure before staging a backdraft")
+		return {"ok": false, "reason": "no structure is burning"}
+	var stage := zone_dynamics.backdraft_stage
+	if stage == "INRUSH" or stage == "DEFLAGRATION":
+		return _showcase_result(_blast_opening(), false)      # already on its way
+	var v := _showcase_vent(vent_id)
+	if v.is_empty():
+		# Nothing on this room opens to the outside. Give the smoke a way out through the nearest wall
+		var out_l := Vector3.BACK
+		v = _append_vent("breach", _on_facade(out_l, 0.0, 1.0), _frame.basis * out_l, OPENING_SIZE["breach"], 0.0)
+		_send_vent_to_zone(v)
+	var staged := false
+	if bool(v["open"]) or stage != "NONE" or not zone_dynamics.is_backdraft_primed():
+		preset_reading_smoke_scenario("pre_backdraft", true)
+		staged = true
+	if not zone_dynamics.open_vent_for_backdraft(v["id"]):
+		return {"ok": false, "reason": "the room would not prime", "staged": staged}
+	_set_vent(v, 1.0)
+	_swing_open(v)
+	return _showcase_result(v, staged)
+
+
+## The opening trigger_showcase_backdraft_vent_open() would use, to place a camera before anything happens. Same keys.
+func get_showcase_vent_info(vent_id: String = "") -> Dictionary:
+	return _showcase_result(_showcase_vent(vent_id), false)
+
+
+func _showcase_result(v: Dictionary, staged: bool) -> Dictionary:
+	if v.is_empty():
+		return {"ok": true, "vent_id": "", "kind": "", "pos": get_fire_center(), "out": _frame.basis.z,
+			"inrush_s": zone_dynamics.backdraft_inrush_sec, "staged": staged}
+	return {"ok": true, "vent_id": v["id"], "kind": v["kind"], "pos": v["pos"], "out": v["out"],
+		"inrush_s": zone_dynamics.backdraft_inrush_sec, "staged": staged}
+
+
+func _showcase_vent(id: String) -> Dictionary:
+	var best: Dictionary = {}
+	var best_rank := -1.0
+	for v in _vents:
+		if id != "" and v["id"] == id:
+			return v
+		var rank := float(v["w"]) * float(v["h"]) + (10.0 if v["kind"] == "door" else 0.0)
+		if rank > best_rank:
+			best_rank = rank
+			best = v
+	return best
+
+
+func _swing_open(v: Dictionary) -> void:
+	## Opens the real door or window behind an opening, if the building has one there.
+	if v["kind"] == "window":
+		_blow_out(v)
+		return
+	var asm := _assembly()
+	if v["kind"] != "door" or asm == null or not _has_destructible("_force_door"):
+		return
+	for p: Object in asm.get("doors"):
+		if not bool(p.get("opened")) and (p.call("world_pos") as Vector3).distance_to(v["pos"]) < 1.0:
+			_opened_parts[p.get_instance_id()] = true
+			destructible.call("_force_door", p, -(v["out"] as Vector3))
+			return
+
+
+func _next_open_vent() -> Dictionary:
+	## Takes the open doors and windows in turn.
+	for _i in range(_vents.size()):
+		_puff_vent = (_puff_vent + 1) % _vents.size()
+		if bool(_vents[_puff_vent]["open"]):
+			return _vents[_puff_vent]
+	return {}
+
+
+func _feed_plume(delta: float) -> void:
+	## Burning smoke rolling out for as long as the room drives unburned gas out of its openings; a tower of steam, as strong
+	## as the water is boiling off, once a line gets to work.
+	var white := 0.0
+	if not cells.is_empty():
+		white = smoothstep(0.15, 0.55, zone_dynamics.steam_fraction)
+		if zone_dynamics.backdraft_stage == "POST_FLASHOVER" and zone_dynamics.flashover_active:
+			_roll_debt = minf(_roll_debt + delta * lerpf(2.5, ROLL_RATE, _roar) * zone_dynamics.rollover * (1.0 - white), 3.0)
+			while _roll_debt >= 1.0:
+				_roll_debt -= 1.0
+				var v := _next_open_vent()
+				if not v.is_empty():
+					blast_plume.roll(v["pos"], v["out"], v["w"], v["h"])
+		var tower := white * clampf(0.10 + zone_dynamics.steam_m3s / STEAM_FULL_M3S, 0.0, 1.0)
+		if tower > 0.05:
+			_tower_debt = minf(_tower_debt + delta * STEAM_TOWER_RATE * tower, 3.0)
+			while _tower_debt >= 1.0:
+				_tower_debt -= 1.0
+				var v := _next_open_vent()
+				if not v.is_empty():
+					blast_plume.steam(v["pos"], v["out"], v["w"], v["h"], tower)
+	blast_plume.update(delta, zone_dynamics.inrush_surge, white, float(_vvdc.get("fire_glow_intensity", 0.0)) * (1.0 - white),
+		_wind, _camera_position())
+
+
+func _eave_flame() -> float:
+	## Fire at the soffits: burning room gas that a backdraft has driven up through the ceiling, or a flashed-over attic.
+	## Water on the fire below takes the first away at once.
+	var driven := zone_dynamics.rollover * lerpf(0.55, 1.0, _roar) if zone_dynamics.backdraft_stage == "POST_FLASHOVER" else 0.0
+	if zone_dynamics.backdraft_stage == "DEFLAGRATION":
+		# The blast forces burning gas up through the ceiling; what is alight up there stays alight as the pressure drops
+		driven = maxf(smoothstep(300.0, 1800.0, zone_dynamics.overpressure_pa), zone_dynamics.rollover)
+	driven *= 1.0 - smoothstep(0.10, 0.40, maxf(zone_dynamics.wetness, zone_dynamics.steam_fraction))
+	return maxf(driven, smoothstep(540.0, 720.0, zone_dynamics.attic_temp_c) * clampf(3.0 * _average_intensity(ATTIC), 0.0, 1.0))
 
 
 func _refresh_vvdc() -> void:
-	var v := zone_dynamics.get_vvdc_state()
-	# The solver keeps its layer at least 5 % of the room height off the floor for stability. That last strip is smoke
-	# too: run it down to zero, and take the neutral plane along, since a room full to the floor has no clear air below it.
+	var v := zone_dynamics.fill_vvdc_state(_vvdc)
+	# The solver keeps its layer at least 5 % of the room height off the floor for stability. That last strip is smoke too:
+	# run it down to zero. The plane below which the room is clear goes with it as far as 0.35 m, where air drawn in along
+	# the floor keeps a strip. neutral_plane_m is left alone: it is where flow turns round in the openings.
 	var h := _ceiling_y - _floor_y
 	var zi := float(v["layer_interface_y"])
 	var clear := smoothstep(0.05 * h, 0.12 * h, zi)
 	v["layer_interface_y"] = zi * clear
-	v["neutral_plane_y"] = lerpf(zi * clear, float(v["neutral_plane_y"]), clear)
-	v["backdraft_opening_id"] = _last_opened
+	var np := float(v["neutral_plane_y"])
+	v["neutral_plane_y"] = lerpf(minf(np, 0.35), np, clear)
+	v["backdraft_opening_id"] = zone_dynamics.backdraft_opening_id if zone_dynamics.backdraft_opening_id != "" else _last_opened
 	v["backdraft_inrush_sec"] = zone_dynamics.backdraft_inrush_sec
-	_vvdc = v
 	var depth := clampf((h - float(v["layer_interface_y"])) / maxf(h - 0.45, 0.5), 0.0, 1.0)
 	_smoke_fill = depth * smoothstep(0.0, 0.12, float(v["density"])) * smoothstep(0.0, 0.10, float(v["volume"]))
 	_bank_down = maxf(h - minf(1.2, h * 0.5) - _smoke_bottom(), 0.0)
@@ -1208,6 +1440,7 @@ func preset_reading_smoke_scenario(scenario_name: String, auto_drive: bool = tru
 	_flashed = zone_dynamics.flashover_active
 	_flash_surge = 0.0
 	_bd_surge = 0.0
+	_calm_blast()
 	_roof_open = 0.0
 	_roof_char = 0.0
 	_burn_through_sent = 0.0
@@ -1278,6 +1511,7 @@ func step_simulation(seconds: float) -> void:
 		_step_fire(SIM_STEP)
 		_step_zone(SIM_STEP)
 		_step_history(SIM_STEP)
+		_feed_plume(SIM_STEP)
 
 
 func _step_fire(dt: float) -> void:
@@ -1299,12 +1533,12 @@ func _step_fire(dt: float) -> void:
 	var wanted_kw := 55.0 + CELL_KW * room_before
 	# The solver wets both zones together, but water in the room does nothing for the fire above the drywall
 	var attic_kw := zone_dynamics.attic_hrr_kw / maxf(1.0 - 0.85 * soaked, 0.15)
-	var air_in: Array[float] = [clampf((zone_dynamics.hrr_kw + 60.0) / wanted_kw, 0.0, 1.0),
-		clampf((attic_kw + 60.0) / (55.0 + ATTIC_CELL_KW * attic_before), 0.0, 1.0)]
+	var room_air := clampf((zone_dynamics.hrr_kw + 60.0) / wanted_kw, 0.0, 1.0)
+	var attic_air := clampf((attic_kw + 60.0) / (55.0 + ATTIC_CELL_KW * attic_before), 0.0, 1.0)
 	var surplus := clampf((zone_dynamics.hrr_kw - wanted_kw - 200.0) / 2000.0, 0.0, 1.0)
 	var starved := 0.0
-	var gain := PackedFloat32Array()
-	gain.resize(cells.size())
+	_gain.resize(cells.size())
+	_gain.fill(0.0)
 	for i in range(cells.size()):
 		if not bool(cells[i]["burning"]):
 			continue
@@ -1314,14 +1548,14 @@ func _step_fire(dt: float) -> void:
 		var ix := flat % NX
 		var iz := flat / NX
 		var side := 0.062 if layer == ATTIC else 0.046        # nothing stops fire running an open attic
-		if ix > 0: _radiate(gain, i - 1, hot, side)
-		if ix < NX - 1: _radiate(gain, i + 1, hot, side)
-		if iz > 0: _radiate(gain, i - NX, hot, side)
-		if iz < NZ - 1: _radiate(gain, i + NX, hot, side)
+		if ix > 0: _radiate(i - 1, hot, side)
+		if ix < NX - 1: _radiate(i + 1, hot, side)
+		if iz > 0: _radiate(i - NX, hot, side)
+		if iz < NZ - 1: _radiate(i + NX, hot, side)
 		if layer == ROOM:
-			_radiate(gain, i + LAYER_CELLS, hot, 0.085 if bool(cells[i + LAYER_CELLS]["open"]) else 0.024)
+			_radiate(i + LAYER_CELLS, hot, 0.085 if bool(cells[i + LAYER_CELLS]["open"]) else 0.024)
 		else:
-			_radiate(gain, i - LAYER_CELLS, hot, 0.012 if bool(cells[i]["open"]) else 0.003)
+			_radiate(i - LAYER_CELLS, hot, 0.012 if bool(cells[i]["open"]) else 0.003)
 
 	var total := 0.0
 	var room_total := 0.0
@@ -1333,9 +1567,9 @@ func _step_fire(dt: float) -> void:
 		var wet := float(c["wetness"])
 		var fuel := float(c["fuel"])
 		var layer := int(c["layer"])
-		var air := air_in[layer]
-		t += gain[i] * k * float(c["ease"]) * (1.0 - wet * 0.92)
-		_pyrolyze(c, t, gain[i], gas if layer == ROOM else zone_dynamics.attic_temp_c, k)
+		var air := attic_air if layer == ATTIC else room_air
+		t += _gain[i] * k * float(c["ease"]) * (1.0 - wet * 0.92)
+		_pyrolyze(c, t, _gain[i], gas if layer == ROOM else zone_dynamics.attic_temp_c, k)
 		if layer == ROOM and gas > t:
 			t += (gas - t) * 0.014 * k * (1.0 - wet)          # the hot gas layer radiates back down
 		if bool(c["burning"]):
@@ -1381,7 +1615,6 @@ func _step_fire(dt: float) -> void:
 	if before > 0.0:
 		_peak_intensity *= 1.0 - minf(starved / before, 1.0)
 	_peak_intensity = maxf(_peak_intensity, total)
-	_flash_surge = maxf(_flash_surge - dt / 7.0, 0.0)
 
 	if attic_kw > 60.0 and _average_intensity(ATTIC) > 0.0:
 		_roof_char = minf(_roof_char + dt * spread_rate / ROOF_BURN_SEC * clampf(attic_kw / 400.0, 0.0, 1.0), 1.0)
@@ -1437,8 +1670,8 @@ func _pyrolyze(c: Dictionary, bulk_c: float, flame_gain: float, gas_c: float, k:
 	c["char"] = minf(float(c["char"]) + rate * k / 12.0, 1.0)
 
 
-func _radiate(gain: PackedFloat32Array, to: int, hot: float, k: float) -> void:
-	gain[to] += maxf(hot - float(cells[to]["temp_c"]), 0.0) * k
+func _radiate(to: int, hot: float, k: float) -> void:
+	_gain[to] += maxf(hot - float(cells[to]["temp_c"]), 0.0) * k
 
 
 func _average_temp(layer: int) -> float:
@@ -1463,7 +1696,6 @@ func _ignite_room(intensity: float) -> void:
 
 func _trigger_flashover() -> void:
 	## Raised by the zone: hot, flaming and fed by an opening. It breaks no glass itself; the heat does that pane by pane.
-	_flash_surge = 1.0
 	_ignite_room(0.55)
 	flashover_started.emit(_frame.origin + Vector3.UP * 1.4)
 
@@ -1521,7 +1753,7 @@ func apply_water_stream(origin: Vector3, dir: Vector3, delta: float, nozzle_psi:
 		_cool_targets(struck, trace.get("collider"), delta, crew)
 	_steam_rate = move_toward(_steam_rate, _soak_cells(water_path, origin, hit_flag, delta, psi_sqrt), delta * 6.0)
 	if _stream_inside and zone_dynamics != null:
-		zone_dynamics.apply_water(150.0 * sqrt(clamped_psi / 125.0), clamped_psi, delta)
+		zone_dynamics.apply_water(150.0 * sqrt(clamped_psi / 125.0), clamped_psi, delta, _overhead_share(struck, hit_flag))
 	var steaming := 0.0
 	if hit_flag:
 		steaming = _strike(trace, struck_c, delta, psi_sqrt)
@@ -1576,6 +1808,15 @@ func apply_water_stream(origin: Vector3, dir: Vector3, delta: float, nozzle_psi:
 		"surface_temp_c": struck_c,
 		"steam": steaming,
 	}
+
+
+func _overhead_share(struck: Vector3, hit: bool) -> float:
+	## How much of the stream works on the gas under the ceiling rather than on the seat of the fire. One broken up on the
+	## ceiling or high on a wall rains through the hot layer; one driven in low soaks what burns and cools little on the way.
+	if not hit:
+		return 0.5
+	var up := (struck.y - _floor_y) / maxf(_ceiling_y - _floor_y, 1.0)
+	return lerpf(0.30, 0.95, smoothstep(0.30, 0.85, up))
 
 
 static func stream_ballistics(psi: float) -> Vector2:
@@ -2057,6 +2298,9 @@ func get_fire_status() -> Dictionary:
 		"stage": str(_vvdc.get("stage", "INCIPIENT")), "hrr_kw": float(_vvdc.get("hrr_kw", 0.0)),
 		"o2_pct": float(_vvdc.get("o2_pct", 20.9)), "co_ppm": float(_vvdc.get("co_ppm", 0.0)),
 		"offgassing_cells": smoking, "max_surface_temp_c": hottest_face, "ignition_stage": str(_vvdc.get("ignition_stage", "NONE")),
+		"neutral_plane_m": float(_vvdc.get("neutral_plane_m", _ceiling_y - _floor_y)),
+		"floor_flux_kw_m2": float(_vvdc.get("floor_flux_kw_m2", 0.0)), "vent_velocity_mps": float(_vvdc.get("vent_velocity_mps", 0.0)),
+		"overpressure_pa": float(_vvdc.get("overpressure_pa", 0.0)), "vent_limited": bool(_vvdc.get("vent_limited", false)),
 		"temp_upper_c": float(_vvdc.get("temp_upper_c", AMBIENT_C)), "backdraft_primed": bool(_vvdc.get("backdraft_primed", false)),
 	}
 
@@ -2164,6 +2408,10 @@ func _build_materials() -> void:
 	_vent_mat.set_shader_parameter("eject_m", 1.15)
 	_vent_mat.set_shader_parameter("opacity", 0.95)
 	_vent_mat.set_shader_parameter("soft_m", 0.5)
+	_clocked = [_flame_mat, _column_mat, _vent_mat, _room_mat, _steam_mat, _offgas_mat]
+	_glowing = [_column_mat, _vent_mat, _room_mat, _steam_mat, _offgas_mat]
+	_outdoor = [_column_mat, _vent_mat]
+	_layered = [_room_mat, _flame_mat]
 	_history.resize(HISTORY)
 	_plume_rgba.resize(HISTORY)
 	_plume_params.resize(HISTORY)
@@ -2309,7 +2557,7 @@ func _build_embers() -> void:
 
 # ---------------------------------------------------------------------------- water visuals
 
-const WATER_SHADER := "
+const WATER_SHADER := """
 shader_type spatial;
 render_mode blend_mix, unshaded, cull_disabled, depth_draw_never, shadows_disabled, fog_disabled;
 // Nozzle stream: the vertex shader lays three camera-facing ribbons along the ballistic path
@@ -2359,7 +2607,7 @@ void fragment() {
 	ALBEDO = col;
 	ALPHA = clamp(a * smoothstep(0.0, 0.25, metres) * smoothstep(1.0, 0.94, UV.x + 0.02), 0.0, 1.0);
 }
-"
+"""
 
 
 func _build_water() -> void:
@@ -2432,7 +2680,7 @@ func _build_water() -> void:
 
 # ---------------------------------------------------------------------------- wet patches and arcing wires
 
-const PUDDLE_SHADER := "
+const PUDDLE_SHADER := """
 shader_type spatial;
 render_mode blend_mix, cull_disabled, depth_draw_never;
 // Wet patch: dark, near-mirror film that ripples under the stream. On walls it sends runs downward
@@ -2470,9 +2718,9 @@ void fragment() {
 	SPECULAR = 0.65;
 	ALPHA = clamp(film * 0.58, 0.0, 1.0);
 }
-"
+"""
 
-const SPARK_SHADER := "
+const SPARK_SHADER := """
 shader_type spatial;
 render_mode blend_add, unshaded, cull_disabled, depth_draw_never, shadows_disabled, fog_disabled;
 // One card per spark, stretched along its path on screen. INSTANCE_CUSTOM.xyz = velocity
@@ -2493,7 +2741,7 @@ void fragment() {
 	ALBEDO = mix(vec3(1.0, 0.50, 0.12), vec3(0.62, 0.90, 1.0), clamp(v_look.y, 0.0, 1.0)) * v_look.x;
 	ALPHA = f * f;
 }
-"
+"""
 
 
 func _code_material(code: String, priority: int) -> ShaderMaterial:
@@ -2695,15 +2943,17 @@ func _process(delta: float) -> void:
 		_visual_tick = 0.0
 		_update_fire_visuals()
 	_update_steam(delta)
+	_feed_plume(delta)
 	_update_offgas(delta)
 	_update_sparks(delta)
+	_advance_flicker(delta)
 	_update_lights()
 	_push_clock()
 	_update_audio(delta)
 
 
 func _push_clock() -> void:
-	for m: ShaderMaterial in [_flame_mat, _column_mat, _vent_mat, _room_mat, _steam_mat, _offgas_mat, _water_mat]:
+	for m in _clocked:
 		m.set_shader_parameter("clock", _clock)
 
 
@@ -2817,7 +3067,9 @@ func _update_environment() -> void:
 			var f := weather_ctrl.env.fog_light_color.srgb_to_linear()
 			haze = Vector3(f.r, f.g, f.b)
 			haze_d = weather_ctrl.env.fog_density
-	for m: ShaderMaterial in [_flame_mat, _column_mat, _vent_mat, _room_mat, _steam_mat, _offgas_mat, _water_mat]:
+	if blast_plume != null and blast_plume.ember_mat != null:
+		blast_plume.ember_mat.set_shader_parameter("wind", _wind)
+	for m in _clocked:
 		m.set_shader_parameter("wind", _wind)
 		m.set_shader_parameter("sun_dir", sun_dir)
 		m.set_shader_parameter("sun_rgb", sun)
@@ -2875,7 +3127,7 @@ func _update_fire_visuals() -> void:
 		if rollover > 0.05 and int(c["layer"]) == ROOM and inten <= 0.15:
 			# Tongues roll outwards from the seat of the fire through the smoke
 			var run := _cell_local(i % NX, i / NX).distance_to(seat)
-			var tongue := rollover * smoothstep(-0.35, 0.75, sin(run * 1.5 - _clock * 3.4 + float(i) * 0.9) + 1.1 * (rollover - 0.5))
+			var tongue := rollover * smoothstep(-0.35, 0.75, sin(run * 1.5 - _draught_phase * 3.4 + float(i) * 0.9) + 1.1 * (rollover - 0.5))
 			var up: Vector3 = c["pos"]
 			up.y = _ceiling_y - 0.75
 			n = _flame(n, _indoors(up, cw * 1.4), cw * 1.4, 0.95, float(i) * 2.9 + 3.0, FLOATING + tongue if tongue > 0.05 else 0.0, Vector3.ZERO)
@@ -2911,10 +3163,11 @@ func _update_fire_visuals() -> void:
 				lick_p.y = _ceiling_y - 0.42
 				n = _flame(n, _indoors(lick_p, cw * 1.25), cw * 1.25, 1.05, float(i) * 4.7 + 1.1, FLOATING + minf(inten * 1.15, 1.0), Vector3.ZERO)
 
+	var roar := _roar * rollover * (1.0 - smoothstep(0.10, 0.40, zone_dynamics.steam_fraction))
 	for vi in range(_vents.size()):
 		var v := _vents[vi]
-		var e := float(cells[v["cell"]]["intensity"])
-		if not bool(v["open"]) or e < 0.05:
+		var e := _vent_flame(v)
+		if e < 0.05:
 			continue
 		e = minf(e + maxf(_flash_surge * 0.35, _bd_surge * 0.6), 1.25)
 		var out: Vector3 = v["out"]
@@ -2924,7 +3177,21 @@ func _update_fire_visuals() -> void:
 			var s := float(vi) * 4.1 + float(j) * 2.7
 			var across := out.cross(Vector3.UP) * (float(j) - 1.0) * 0.34
 			n = _flame(n, root + across, 1.15 + 0.35 * e,
-				(1.7 + 1.5 * e) * (1.0 - 0.13 * absf(j - 1.0)), s, minf(e, 1.0), out * (0.65 + 0.55 * e))
+				(1.7 + 1.5 * e) * (1.0 - 0.13 * absf(j - 1.0)) * (1.0 + 0.40 * roar), s, minf(e, 1.0), out * (0.65 + 0.55 * e + 0.5 * roar))
+
+	var eave_fire := _eave_flame()
+	if eave_fire > 0.05:
+		for ei in range(mini(_eaves.size(), 8)):
+			var ev := _eaves[ei]
+			var out: Vector3 = ev["out"]
+			var across := out.cross(Vector3.UP)
+			var wide := minf(float(ev["w"]), 6.5)
+			for j in range(EAVE_CARDS):
+				var s := float(ei) * 5.3 + float(j) * 3.1
+				# Tongues run along the soffit and never stand still
+				var lick := eave_fire * (0.62 + 0.38 * sin(_draught_phase * 2.3 + s * 1.7) * sin(_draught_phase * 1.1 + s))
+				var p := (ev["pos"] as Vector3) + out * 0.16 + across * ((float(j) + 0.5) / EAVE_CARDS - 0.5 + 0.06 * sin(_draught_phase * 0.9 + s)) * wide
+				n = _flame(n, p, clampf(wide / EAVE_CARDS * 1.1, 0.7, 2.2), 0.8 + 1.3 * lick, s, FLOATING + lick, out * (0.35 + 0.3 * lick))
 
 	if _roof_open > 0.02:
 		var along := _frame.basis.x if _half.x >= _half.y else _frame.basis.z
@@ -2943,7 +3210,7 @@ func _update_fire_visuals() -> void:
 	# Interior smoke. The ray-marched layer belongs to the rig; this dims flames behind it and feeds the old volume
 	var bottom := _smoke_bottom() - room_h * 0.5
 	var density := minf(float(_vvdc.get("extinction_m", 0.0)) * 0.37, 2.8) * smoothstep(0.0, 0.15, float(_vvdc.get("volume", 0.0)))
-	for m: ShaderMaterial in [_room_mat, _flame_mat]:
+	for m in _layered:
 		m.set_shader_parameter("layer_bottom", bottom)
 		m.set_shader_parameter("layer_density", density)
 	_room_mat.set_shader_parameter("haze_below", 0.11 * _smoke_fill)
@@ -2968,10 +3235,34 @@ func _update_fire_visuals() -> void:
 	_column_mat.set_shader_parameter("history_params", _plume_params)
 	_update_vent_smoke(dist)
 
-	var embers := _flashed or _roof_open > 0.05 or _bd_surge > 0.0
-	var ember_level := maxf(_average_intensity(ROOM) if _flashed else _bd_surge, _roof_open * _average_intensity(ATTIC))
-	_embers.emitting = embers and ember_level > 0.08 and dist < 220.0
+	# Brands are made by the fire and carried by the draught: both have to be there
+	var gusts := smoothstep(1.5, 7.0, zone_dynamics.exhaust_velocity_mps)
+	var alight := clampf(zone_dynamics.rollover + zone_dynamics.lintel_flame, 0.0, 1.0)
+	var carried := alight * clampf(zone_dynamics.hrr_kw / 4500.0, 0.0, 1.0) * (0.35 + 0.65 * gusts)
+	carried *= 1.0 - smoothstep(0.10, 0.45, zone_dynamics.steam_fraction)
+	var ember_level := maxf(maxf(carried, _bd_surge), _roof_open * _average_intensity(ATTIC))
+	_aim_embers()
+	_embers.emitting = ember_level > 0.08 and dist < 220.0
 	_embers.amount_ratio = clampf(ember_level, 0.1, 1.0)
+
+
+func _aim_embers() -> void:
+	## Out of the hole in the roof if there is one. Under a sound roof they can only leave with the fire, through an opening.
+	var outside := _roof_hole_m2() < 0.1 and _last_opened != ""
+	if not outside and not _embers_outside:
+		return
+	var pm := _embers.process_material as ParticleProcessMaterial
+	if not outside:
+		_embers_outside = false
+		pm.emission_box_extents = Vector3(3.0, 0.4, 2.0)
+		_embers.global_position = (_column.global_position if _column_set else _breach) + Vector3.DOWN * 0.3
+		return
+	if not _embers_outside:
+		_embers_outside = true
+		pm.emission_box_extents = Vector3(0.45, 0.4, 0.45)
+	var v := _vent(_last_opened)
+	if not v.is_empty():
+		_embers.global_position = (v["pos"] as Vector3) + (v["out"] as Vector3) * 0.7 + Vector3.UP * float(v["h"]) * 0.3
 
 
 func _update_vent_smoke(dist: float) -> void:
@@ -3106,7 +3397,9 @@ func _fire_light(hrr_kw: float, flick: float, presence: float) -> float:
 
 func _update_lights() -> void:
 	# A flashover or backdraft takes the cores to 16 for a moment
-	_flame_mat.set_shader_parameter("energy", minf(lerpf(FLAME_GAIN_DAY, FLAME_GAIN_NIGHT, _night) * (1.0 + 0.33 * maxf(_flash_surge, _bd_surge)), FLAME_GAIN_MAX))
+	var gain := minf(lerpf(FLAME_GAIN_DAY, FLAME_GAIN_NIGHT, _night) * (1.0 + 0.33 * maxf(_flash_surge, _bd_surge)), FLAME_GAIN_MAX)
+	_flame_mat.set_shader_parameter("energy", gain)
+	blast_plume.puff_mat.set_shader_parameter("energy", gain)
 	var ga := Vector4.ZERO
 	var gb := Vector4.ZERO
 	var room := 0.0
@@ -3118,7 +3411,7 @@ func _update_lights() -> void:
 		for l in _lights:
 			l.visible = false
 	else:
-		var flick := 0.78 + 0.13 * sin(_clock * 11.3) + 0.10 * sin(_clock * 17.9 + 1.7) + 0.09 * sin(_clock * 31.7 + sin(_clock * 5.1) * 2.0)
+		var flick := _flick
 		var hrr := zone_dynamics.hrr_kw
 		var arc := _arc_flash * (0.5 + 0.5 * sin(_clock * 83.0))      # a short circuit stutters the room's fire light
 		# Light 0 follows the heart of the fire indoors
@@ -3185,12 +3478,12 @@ func _update_lights() -> void:
 			gb = Vector4(pos.x, pos.y, pos.z, 0.0)
 		gb = Vector4(_breach.x, lerpf(_ceiling_y, _breach.y, _roof_open), _breach.z,
 			(strength * 1.6 + _roof_open * attic * 2.6) * flick)
-	for m: ShaderMaterial in [_column_mat, _vent_mat, _room_mat, _steam_mat, _offgas_mat]:
+	for m in _glowing:
 		m.set_shader_parameter("glow_a", ga)
 		m.set_shader_parameter("glow_b", gb)
 	_water_mat.set_shader_parameter("glow_a", ga)
 	# Firelight on the outside smoke is drowned by daylight
-	for m: ShaderMaterial in [_column_mat, _vent_mat]:
+	for m in _outdoor:
 		m.set_shader_parameter("glow_gain", lerpf(0.28, 0.65, _night))
 
 

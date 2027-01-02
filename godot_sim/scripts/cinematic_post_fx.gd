@@ -72,6 +72,11 @@ const FIRE_GLOW_GAIN: float = 0.35
 const FIRE_THRESHOLD_DROP: float = 0.15
 const FIRE_CAP_GAIN: float = 0.5
 const FIRE_CONTRAST_ADD: float = 0.05
+# Subtle dynamic fire-glow atmospheric warmth bounce & wet-pavement orange reflection tints (zero extra lights!)
+const FIRE_AMBIENT_WARM_COLOR := Color(0.96, 0.44, 0.14)
+const FIRE_FOG_WARM_COLOR := Color(0.98, 0.42, 0.12)
+const FIRE_VF_WARM_COLOR := Color(1.0, 0.54, 0.22)
+const FIRE_PUDDLE_ORANGE := Color(1.0, 0.44, 0.12)
 ## Above this many output pixels (2560 x 1440) the desktop 3D resolution scales down, never below the project setting
 const NATIVE_PIXEL_BUDGET: float = 3686400.0
 
@@ -95,6 +100,8 @@ const _P_STRENGTH: StringName = &"strength"
 const _P_ASPECT: StringName = &"aspect"
 const _P_FADE_START_M: StringName = &"fade_start_m"
 const _P_FADE_END_M: StringName = &"fade_end_m"
+const _P_NEON_REFLECT_COLOR: StringName = &"neon_reflect_color"
+const _P_GLOW_COLOR: StringName = &"glow_color"
 
 # Curb inlets: [street, nominal position along it, side]. Tight sub-clusters keep every swirl well within 50m cull!
 const DRAIN_SPOTS := {
@@ -308,6 +315,7 @@ var steam_override: float = -1.0
 
 var _puddle_mat: ShaderMaterial
 var _puddle_mats: Array[ShaderMaterial] = []
+var _puddle_base_neons: Array[Color] = []
 var _strobe_puddle_mats: Array[ShaderMaterial] = []
 var _puddle_chunks: Array[MeshInstance3D] = []
 var _puddles_visible: bool = false
@@ -354,8 +362,18 @@ var _weather_contrast: float = 1.0
 var _graded_contrast: float = -1.0
 var _weather_ambient: float = 1.0
 var _graded_ambient: float = -1.0
+var _weather_ambient_color: Color = Color(0.50, 0.71, 0.90)
+var _graded_ambient_color: Color = Color(-1.0, -1.0, -1.0)
+var _weather_fog_color: Color = Color(0.64, 0.79, 0.93)
+var _graded_fog_color: Color = Color(-1.0, -1.0, -1.0)
+var _weather_vf_albedo: Color = Color(0.80, 0.85, 0.90)
+var _graded_vf_albedo: Color = Color(-1.0, -1.0, -1.0)
 var _fire_boost: float = 0.0
 var _fire_boost_target: float = 0.0
+var _backdraft_bounce: float = 0.0
+var _backdraft_bounce_target: float = 0.0
+var _fire_flicker_t: float = 0.0
+var _fire_engine_ref: Node = null
 var _hdr_logged: String = ""
 
 var _is_setup: bool = false
@@ -369,19 +387,20 @@ var _scratch_shelter_ray: PhysicsRayQueryParameters3D = null
 var _last_puddle_wet: float = -1.0
 var _last_puddle_rain: float = -1.0
 var _last_puddle_night: float = -1.0
+var _last_puddle_fire: float = -1.0
 var _last_rain_fx_vis: int = -1
 var _last_drain_rain: float = -1.0
 var _last_drain_night: float = -1.0
+var _last_drain_fire: float = -1.0
 var _last_steam_f: float = -1.0
 var _last_steam_night: float = -1.0
 var _last_steam_rain: float = -1.0
-var _last_steam_wind_spd: float = -1.0
-var _last_steam_wind_dir: float = -999.0
+var _last_steam_fire: float = -1.0
+var _last_steam_wind_vec: Vector2 = Vector2(1e9, 1e9)
 var _last_sun_to: Vector3 = Vector3.ZERO
 var _last_sun_strength: float = -1.0
 var _has_sun_cache: bool = false
-var _last_maple_wind_spd: float = -1.0
-var _last_maple_wind_dir: float = -999.0
+var _last_maple_wind_vec: Vector2 = Vector2(1e9, 1e9)
 
 
 func setup(wd: WorldData, wx: WeatherLightingController, instances_dict: Dictionary = {}) -> void:
@@ -592,11 +611,57 @@ func set_active_fire_hdr_boost(fire_intensity: float) -> void:
 	_fire_boost_target = smoothstep(0.2, 1.0, fire_intensity)
 
 
+## Explicit hook for fire-scene atmospheric bounce & backdraft surge (zero extra lights or shadow casters!).
+func set_fire_scene_bounce(fire_intensity: float, backdraft_surge: float = 0.0) -> void:
+	_fire_boost_target = smoothstep(0.15, 1.0, fire_intensity)
+	_backdraft_bounce_target = clampf(backdraft_surge, 0.0, 1.0)
+
+
+func get_fire_atmosphere_state() -> Dictionary:
+	var n := weather_ctrl.night_factor if is_instance_valid(weather_ctrl) else 0.0
+	return {
+		"fire_boost": _fire_boost,
+		"backdraft_bounce": _backdraft_bounce,
+		"fire_warmth": _compute_fire_warmth(n),
+	}
+
+
+func _compute_fire_warmth(night: float) -> float:
+	return clampf(_fire_boost * (0.85 + 0.35 * night) + _backdraft_bounce * 0.55, 0.0, 1.0)
+
+
+func _poll_fire_backdraft_surge() -> void:
+	if _fire_boost_target <= 0.005 and _fire_boost <= 0.005:
+		_backdraft_bounce_target = 0.0
+		return
+	if not is_instance_valid(_fire_engine_ref):
+		var parent_node := get_parent()
+		if parent_node != null and is_instance_valid(parent_node):
+			_fire_engine_ref = parent_node.get_node_or_null("FirePropagationEngine")
+	if not is_instance_valid(_fire_engine_ref) or not _fire_engine_ref.has_method(&"get_vvdc_state"):
+		return
+	var vv_v: Variant = _fire_engine_ref.call(&"get_vvdc_state")
+	if not (vv_v is Dictionary):
+		return
+	var vv := vv_v as Dictionary
+	if not bool(vv.get("active", false)):
+		_backdraft_bounce_target = 0.0
+		return
+	var bds := String(vv.get("backdraft_stage", "NONE")).to_upper()
+	var surge := 0.0
+	if bds.contains("DEFLAG") or bds.contains("BLAST"):
+		surge = 1.0
+	elif bds.contains("POST") or bool(vv.get("flashover_active", false)):
+		surge = 0.62
+	_backdraft_bounce_target = surge * clampf(_fire_boost_target * 1.25, 0.0, 1.0)
+
+
 ## Weather rewrites these whenever the clock or sky changes. Keep the day grade, and blend to its own values at night.
 func _maintain_grade() -> void:
 	var env := _grade_env
 	var n := weather_ctrl.night_factor
 	var b := _fire_boost
+	var fire_warm := _compute_fire_warmth(n)
 
 	var agx := env.tonemap_mode == _agx_tonemapper()
 	if agx:
@@ -630,11 +695,59 @@ func _maintain_grade() -> void:
 	_graded_ambient = _weather_ambient * (1.0 - FIRE_AMBIENT_CUT * b)
 	_hold(env, &"ambient_light_energy", _graded_ambient)
 
+	# Dynamic Fire-Glow Atmospheric Bounce: subtly warm ambient/fog/volumetric bounce when an active
+	# structure fire or backdraft burns nearby (zero extra lights, zero shadow casters, zero FPS cost!)
+	if not _color_approx(env.ambient_light_color, _graded_ambient_color, 0.002):
+		_weather_ambient_color = env.ambient_light_color
+	if not _color_approx(env.fog_light_color, _graded_fog_color, 0.002):
+		_weather_fog_color = env.fog_light_color
+	if not _color_approx(env.volumetric_fog_albedo, _graded_vf_albedo, 0.002):
+		_weather_vf_albedo = env.volumetric_fog_albedo
+
+	var target_amb := _weather_ambient_color
+	var target_fog := _weather_fog_color
+	var target_vf := _weather_vf_albedo
+	if fire_warm > 0.002:
+		var breath := 0.90 + 0.10 * sin(_fire_flicker_t * 6.8 + sin(_fire_flicker_t * 2.9))
+		var fw := clampf(fire_warm * breath, 0.0, 1.0)
+		target_amb = _weather_ambient_color.lerp(FIRE_AMBIENT_WARM_COLOR, fw * lerpf(0.14, 0.32, n))
+		target_fog = _weather_fog_color.lerp(FIRE_FOG_WARM_COLOR, fw * lerpf(0.20, 0.42, n))
+		if env.volumetric_fog_enabled:
+			target_vf = _weather_vf_albedo.lerp(FIRE_VF_WARM_COLOR, fw * 0.36)
+
+	if _hold_color(env, &"ambient_light_color", target_amb):
+		_graded_ambient_color = target_amb
+	elif _graded_ambient_color.r < 0.0:
+		_graded_ambient_color = env.ambient_light_color
+	if _hold_color(env, &"fog_light_color", target_fog):
+		_graded_fog_color = target_fog
+	elif _graded_fog_color.r < 0.0:
+		_graded_fog_color = env.fog_light_color
+	if env.volumetric_fog_enabled:
+		if _hold_color(env, &"volumetric_fog_albedo", target_vf):
+			_graded_vf_albedo = target_vf
+		elif _graded_vf_albedo.r < 0.0:
+			_graded_vf_albedo = env.volumetric_fog_albedo
+	else:
+		_graded_vf_albedo = _weather_vf_albedo
+
 
 ## Writes only on a change: every write goes to the rendering server.
 static func _hold(env: Environment, property: StringName, value: float) -> void:
 	if not is_equal_approx(float(env.get(property)), value):
 		env.set(property, value)
+
+
+static func _color_approx(a: Color, b: Color, eps: float = 0.002) -> bool:
+	return absf(a.r - b.r) <= eps and absf(a.g - b.g) <= eps and absf(a.b - b.b) <= eps
+
+
+static func _hold_color(env: Environment, property: StringName, value: Color) -> bool:
+	var cur: Variant = env.get(property)
+	if not (cur is Color) or not _color_approx(cur as Color, value, 0.0015):
+		env.set(property, value)
+		return true
+	return false
 
 
 func set_puddle_wetness_override(wet_val: float) -> void:
@@ -663,6 +776,9 @@ func _process(delta: float) -> void:
 		return
 	if _grade_env != null and is_instance_valid(weather_ctrl):
 		_fire_boost = move_toward(_fire_boost, _fire_boost_target, delta * 0.9)
+		_backdraft_bounce = move_toward(_backdraft_bounce, _backdraft_bounce_target, delta * (3.2 if _backdraft_bounce_target > _backdraft_bounce else 1.0))
+		if _fire_boost > 0.001 or _backdraft_bounce > 0.001:
+			_fire_flicker_t = fmod(_fire_flicker_t + delta, 1000.0)
 		_maintain_grade()
 	if _lens_strength != _lens_target:
 		_apply_lens_strength(move_toward(_lens_strength, _lens_target, delta * 0.6))
@@ -688,6 +804,7 @@ func _process(delta: float) -> void:
 
 func _update_all_fx(_delta: float) -> void:
 	_scratch_cam_pos = _camera_position()
+	_poll_fire_backdraft_surge()
 	_update_puddle_state()
 	_update_sun_shafts_state(_scratch_cam_pos)
 	_update_maple_leaves_state(_scratch_cam_pos)
@@ -853,6 +970,7 @@ func _build_wet_puddles() -> void:
 	}
 
 	_puddle_mats.clear()
+	_puddle_base_neons.clear()
 	_strobe_puddle_mats.clear()
 	puddle_count = 0
 	var seed_idx := 0
@@ -866,10 +984,11 @@ func _build_wet_puddles() -> void:
 		rmat.set_shader_parameter(_P_WETNESS, 0.0)
 		rmat.set_shader_parameter(_P_RAIN_INTENSITY, 0.0)
 		rmat.set_shader_parameter("puddle_roughness", float(reg["rough"]))
-		rmat.set_shader_parameter("neon_reflect_color", reg["neon"])
+		rmat.set_shader_parameter(_P_NEON_REFLECT_COLOR, reg["neon"])
 		rmat.set_shader_parameter(_P_FADE_START_M, PUDDLE_CULL_M - 30.0)
 		rmat.set_shader_parameter(_P_FADE_END_M, PUDDLE_CULL_M)
 		_puddle_mats.append(rmat)
+		_puddle_base_neons.append(reg["neon"] as Color)
 		if bool(reg.get("has_strobe", false)):
 			_strobe_puddle_mats.append(rmat)
 		if _puddle_mat == null:
@@ -1083,18 +1202,23 @@ func _update_puddle_state() -> void:
 	if weather_ctrl and not weather_ctrl.live_mode and weather_ctrl.weather == WeatherLightingController.Weather.RAIN:
 		rain_f = maxf(rain_f, 0.85)
 	var night_f := weather_ctrl.night_factor if weather_ctrl else 0.0
+	var fire_warm := _compute_fire_warmth(night_f)
 
 	if (
 		absf(eff_wet - _last_puddle_wet) > 0.002
 		or absf(rain_f - _last_puddle_rain) > 0.002
 		or absf(night_f - _last_puddle_night) > 0.002
+		or absf(fire_warm - _last_puddle_fire) > 0.015
 	):
 		_last_puddle_wet = eff_wet
 		_last_puddle_rain = rain_f
 		_last_puddle_night = night_f
-		var sky_col := Color(0.50, 0.64, 0.78).lerp(Color(0.32, 0.36, 0.42), rain_f * 0.65).lerp(Color(0.10, 0.15, 0.24), night_f)
+		_last_puddle_fire = fire_warm
+		var sky_col := Color(0.50, 0.64, 0.78).lerp(Color(0.32, 0.36, 0.42), rain_f * 0.65).lerp(Color(0.08, 0.13, 0.25), night_f)
 		if weather_ctrl and weather_ctrl.env:
 			sky_col = sky_col.lerp(weather_ctrl.env.fog_light_color, 0.45)
+		if fire_warm > 0.005:
+			sky_col = sky_col.lerp(FIRE_PUDDLE_ORANGE, fire_warm * lerpf(0.24, 0.48, night_f))
 
 		var mn := _puddle_mats.size()
 		var mi_idx := 0
@@ -1104,6 +1228,9 @@ func _update_puddle_state() -> void:
 			pm.set_shader_parameter(_P_RAIN_INTENSITY, rain_f)
 			pm.set_shader_parameter(_P_NIGHT_FACTOR, night_f)
 			pm.set_shader_parameter(_P_SKY_REFLECT_COLOR, sky_col)
+			if mi_idx < _puddle_base_neons.size():
+				var base_neon := _puddle_base_neons[mi_idx]
+				pm.set_shader_parameter(_P_NEON_REFLECT_COLOR, base_neon.lerp(FIRE_PUDDLE_ORANGE, fire_warm * 0.55))
 			mi_idx += 1
 	if _apron_probe and weather_ctrl:
 		var tod := weather_ctrl.time_of_day
@@ -1457,12 +1584,13 @@ func _update_maple_leaves_state(cam_pos: Vector3) -> void:
 	var rain_f := weather_ctrl.rain_intensity if weather_ctrl else 0.0
 	var allow_leaves := (night_f < 0.72) and (rain_f < 0.65)
 	if allow_leaves and _maple_pmat and weather_ctrl:
-		if absf(weather_ctrl.wind_speed_mph - _last_maple_wind_spd) > 0.1 or absf(weather_ctrl.wind_dir_deg - _last_maple_wind_dir) > 0.5:
-			_last_maple_wind_spd = weather_ctrl.wind_speed_mph
-			_last_maple_wind_dir = weather_ctrl.wind_dir_deg
-			var blow_rad := deg_to_rad(weather_ctrl.wind_dir_deg + 180.0)
-			var w_spd := clampf(weather_ctrl.wind_speed_mph * 0.075, 0.14, 1.35)
-			_maple_pmat.gravity = Vector3(sin(blow_rad) * w_spd, -0.34, -cos(blow_rad) * w_spd)
+		var wv := weather_ctrl.get_live_wind_vector()
+		var wh := Vector2(wv.x, wv.z)
+		if wh.distance_squared_to(_last_maple_wind_vec) > 0.015:
+			_last_maple_wind_vec = wh
+			var w_spd := clampf(wh.length() * 0.17, 0.14, 1.55)
+			var w_dir := wh.normalized() if wh.length_squared() > 0.0001 else Vector2(0.7, -0.7)
+			_maple_pmat.gravity = Vector3(w_dir.x * w_spd, -0.34 + clampf(wv.y * 0.35, -0.08, 0.10), w_dir.y * w_spd)
 
 	var cull_r2 := MAPLE_LEAF_CULL_M * MAPLE_LEAF_CULL_M
 	var n := _maple_emitters.size()
@@ -1677,14 +1805,17 @@ func _update_steam_state(cam_pos: Vector3) -> void:
 	if active_air and not _steam_mats.is_empty() and _steam_pmat:
 		var night_f := weather_ctrl.night_factor if weather_ctrl else 0.0
 		var rain_f := weather_ctrl.rain_intensity if weather_ctrl else 0.0
+		var fire_warm := _compute_fire_warmth(night_f)
 		if (
 			absf(steam_f - _last_steam_f) > 0.005
 			or absf(night_f - _last_steam_night) > 0.005
 			or absf(rain_f - _last_steam_rain) > 0.005
+			or absf(fire_warm - _last_steam_fire) > 0.015
 		):
 			_last_steam_f = steam_f
 			_last_steam_night = night_f
 			_last_steam_rain = rain_f
+			_last_steam_fire = fire_warm
 			var dusk_glow := smoothstep(0.08, 0.72, night_f)
 			var wet_glow_boost := 1.0 + rain_f * 0.26
 			var day_tint := Color(0.88, 0.92, 0.96)
@@ -1693,15 +1824,18 @@ func _update_steam_state(cam_pos: Vector3) -> void:
 				var sm: StandardMaterial3D = _steam_mats[key]
 				var glow_col: Color = (_STEAM_NIGHT_PALETTES.get(key, Color(1.0, 0.72, 0.38)) as Color) * wet_glow_boost
 				var c := day_tint.lerp(glow_col, dusk_glow * 0.85)
+				if fire_warm > 0.005:
+					c = c.lerp(FIRE_PUDDLE_ORANGE * 1.08, fire_warm * 0.42)
 				sm.albedo_color = Color(c.r, c.g, c.b, base_alpha)
 
 		if weather_ctrl:
-			if absf(weather_ctrl.wind_speed_mph - _last_steam_wind_spd) > 0.1 or absf(weather_ctrl.wind_dir_deg - _last_steam_wind_dir) > 0.5:
-				_last_steam_wind_spd = weather_ctrl.wind_speed_mph
-				_last_steam_wind_dir = weather_ctrl.wind_dir_deg
-				var blow_rad := deg_to_rad(weather_ctrl.wind_dir_deg + 180.0)
-				var w_spd := clampf(weather_ctrl.wind_speed_mph * 0.045, 0.08, 0.85)
-				_steam_pmat.gravity = Vector3(sin(blow_rad) * w_spd, 0.24, -cos(blow_rad) * w_spd)
+			var wv := weather_ctrl.get_live_wind_vector()
+			var wh := Vector2(wv.x, wv.z)
+			if wh.distance_squared_to(_last_steam_wind_vec) > 0.015:
+				_last_steam_wind_vec = wh
+				var w_spd := clampf(wh.length() * 0.105, 0.08, 1.05)
+				var w_dir := wh.normalized() if wh.length_squared() > 0.0001 else Vector2(0.7, -0.7)
+				_steam_pmat.gravity = Vector3(w_dir.x * w_spd, 0.24 + clampf(wv.y * 0.3, -0.06, 0.08), w_dir.y * w_spd)
 
 	var cull_r2 := STEAM_CULL_M * STEAM_CULL_M
 	var target_ratio := clampf(lerpf(0.38, 1.0, steam_f), 0.25, 1.0)
@@ -1846,13 +1980,20 @@ func _update_rain_street_fx() -> void:
 	if not raining:
 		return
 	var night := clampf(weather_ctrl.night_factor, 0.0, 1.0)
-	if absf(rain - _last_drain_rain) <= 0.002 and absf(night - _last_drain_night) <= 0.002:
+	var fire_warm := _compute_fire_warmth(night)
+	if absf(rain - _last_drain_rain) <= 0.002 and absf(night - _last_drain_night) <= 0.002 and absf(fire_warm - _last_drain_fire) <= 0.015:
 		return
 	_last_drain_rain = rain
 	_last_drain_night = night
+	_last_drain_fire = fire_warm
 	_drain_mat.set_shader_parameter(_P_RAIN_INTENSITY, rain)
 	_drain_mat.set_shader_parameter(_P_NIGHT_FACTOR, night)
-	_drain_mat.set_shader_parameter(_P_SKY_COLOR, Color(0.42, 0.48, 0.55).lerp(Color(0.10, 0.15, 0.24), night))
+	var drain_sky := Color(0.42, 0.48, 0.55).lerp(Color(0.08, 0.13, 0.24), night)
+	var drain_glow := Color(1.0, 0.58, 0.24).lerp(FIRE_PUDDLE_ORANGE, fire_warm * 0.65)
+	if fire_warm > 0.005:
+		drain_sky = drain_sky.lerp(FIRE_PUDDLE_ORANGE, fire_warm * 0.30)
+	_drain_mat.set_shader_parameter(_P_SKY_COLOR, drain_sky)
+	_drain_mat.set_shader_parameter(_P_GLOW_COLOR, drain_glow)
 
 
 # =============================================================================

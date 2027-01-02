@@ -61,11 +61,48 @@ const FENCE_PANEL_WIDTHS: Dictionary = {
 const PROP_CHUNK_SIZE: float = 160.0
 const YARD_CHUNK_SIZE: float = 110.0
 const SMALL_PROP_CHUNK_SIZE: float = 80.0
-const GRASS_CHUNK_SIZE: float = 65.0
-const UNDERSTORY_FERN_CHUNK_SIZE: float = 96.0
-const UNDERSTORY_SHRUB_CHUNK_SIZE: float = 110.0
-const UNDERSTORY_GRASS_CHUNK_SIZE: float = 90.0
+## Visibility ranges are measured to a chunk's centre, so a hard cut at N metres needs chunks well under N across: with the
+## old 90-110 m chunks a fern in the far corner vanished underfoot. WorldDestructionAndFire reads the same constants.
+const GROUNDCOVER_CHUNK_SIZE: float = 48.0      ## Flowers, bark beds and grass tufts
+const SHRUB_CHUNK_SIZE: float = 64.0            ## Bushes and hedges
+const GRASS_CHUNK_SIZE: float = GROUNDCOVER_CHUNK_SIZE
+const UNDERSTORY_FERN_CHUNK_SIZE: float = 64.0
+const UNDERSTORY_SHRUB_CHUNK_SIZE: float = SHRUB_CHUNK_SIZE
+const UNDERSTORY_GRASS_CHUNK_SIZE: float = 64.0
 const CHUNK_RANGE_PAD_RATIO: float = 0.56
+const GROUNDCOVER_CULL_M: float = 68.0          ## Hard end for ferns, wild grass, tufts and bark beds (no shadows)
+const FLOWER_CULL_M: float = 72.0
+const SHRUB_CULL_M: float = 96.0
+const TALL_HEDGE_CULL_M: float = 110.0
+
+## Streetlight and power-pole chunks stop casting shadows past this (the sun's own shadow distance), measured to the
+## chunk's nearest edge. They stay visible as far as before.
+const POLE_SHADOW_OFF_M: float = 95.0
+const POLE_SHADOW_ON_M: float = 90.0
+const POLE_SHADOW_CHECKS_PER_FRAME: int = 48
+
+## Street props and trees kept off the V16 hero landmarks (every shell_cut / shell_cuts), whatever the JSON says:
+## list -> [metres kept clear around the footprint, how far one may be moved (0 = only removed)].
+## Poles, hydrants and trunks may stand right up to a footprint, as in scripts/audit_and_sanitize_fma9_placements.py.
+## Bike racks use LivingPropsLoader's margin, because YardAndPropPhysicsStreamer hides the ones inside it anyway.
+## gas_meters must not be added: SafetyAccountabilitySystem counts on their row order.
+const HERO_GUARD: Dictionary = {
+	"hydrants_3d": [0.0, 16.0],
+	"streetlights": [0.0, 8.0],
+	"power_poles": [0.0, 8.0],
+	"trimet_poles": [0.0, 6.0],
+	"signs_stop": [0.0, 6.0],
+	"signs_speed20": [0.0, 6.0],
+	"signs_pedbike": [0.0, 6.0],
+	"signs_streetname": [0.0, 6.0],
+	"bike_racks": [1.2, 0.0],
+	"conifers": [0.0, 5.0],
+	"broadleaves": [0.0, 5.0],
+}
+const HERO_TREE_LISTS: Array[String] = ["conifers", "broadleaves"]   ## Handled in _prune_trees_near_buildings()
+const HERO_MOVED_CLEAR_M: float = 0.6           ## A moved prop or tree ends up at least this far outside every footprint
+const FIXTURE_GAP_M: float = 0.8                ## A moved prop keeps this far from every other one
+const FIXTURE_CELL_M: float = 4.0
 
 const BLDG_HASH_CELL_M: float = 48.0
 const BLDG_EAVE_PAD_M: float = 0.55       ## Protects overhanging shingled eaves & gutters around every OBB
@@ -111,6 +148,7 @@ var pruned_tree_stats: Dictionary = {}     ## Exact anti-roof-clipping shift/dro
 var foliage_obb_rejected_stats: Dictionary = {} ## V16 Phase 1C: exact shrubs/bushes/foliage rejected from building interiors
 var cleaned_fences: Dictionary = {}        ## V16 Phase 0B: exact filtered continuous fence arrays (key -> Array)
 var fence_clean_stats: Dictionary = {}     ## V16 Phase 0B: before/after continuous perimeter fence statistics
+var hero_guard_stats: Dictionary = {}      ## list -> [moved, removed] street props that stood on a hero landmark
 var foliage_shaders: Array[ShaderMaterial] = []
 var bark_materials: Array[StandardMaterial3D] = []
 var wet_foliage_materials: Array[StandardMaterial3D] = []
@@ -137,6 +175,12 @@ var _last_wake_proximity: float = 0.34
 var _bldg_grid: Dictionary = {}            # Vector2i -> Array of [cx, cz, hu, hv, cos_y, sin_y, y_top]
 var _road_grid: Dictionary = {}            # Vector2i -> Array of [ax, az, bx, bz, half_w]
 var _water_excl_rects: Array[Rect2] = []   # Laurelhurst pond & Mt. Tabor reservoirs
+var _hero_grids: Dictionary = {}           # margin in metres -> LivingPropsLoader.hero_clear_grid(margin)
+
+# Shadow LOD of the streetlight and power-pole chunks, same index in all arrays
+var _pole_nodes: Array[GeometryInstance3D] = []
+var _pole_boxes: Array[AABB] = []
+var _pole_next: int = 0
 var _hm_n: int = 0
 var _hm_min_x: float = -2100.0
 var _hm_max_x: float = 2100.0
@@ -568,6 +612,97 @@ func _is_in_water(px: float, pz: float) -> bool:
 		if r.has_point(p):
 			return true
 	return false
+
+
+# =============================================================================
+# HERO LANDMARK GUARD
+# =============================================================================
+
+## True inside any hero footprint (shell_cut / shell_cuts) grown by `margin`.
+func _on_hero(px: float, pz: float, margin: float) -> bool:
+	if not _hero_grids.has(margin):
+		_hero_grids[margin] = LivingPropsLoader.hero_clear_grid(margin)
+	return LivingPropsLoader.on_hero(px, pz, _hero_grids[margin])
+
+
+## Nearest spot within `max_d` that is off every hero, building and road and clear of `taken`; Vector2.INF when there is none.
+func _spot_off_heroes(px: float, pz: float, margin: float, max_d: float, wall_pad: float, road_pad: float, taken: Dictionary = {}) -> Vector2:
+	var dist := 0.5
+	while dist <= max_d:
+		for i in range(16):
+			var q := Vector2(px, pz) + Vector2.from_angle(TAU * i / 16.0) * dist
+			if _on_hero(q.x, q.y, margin) or ST9_APRON_EXCLUSION.has_point(q) or ST9_TREE_EXCLUSION.has_point(q):
+				continue
+			if _is_on_asphalt(q.x, q.y, road_pad) or _is_in_water(q.x, q.y):
+				continue
+			if _nearest_building_query(q.x, q.y).x >= wall_pad and not _is_taken(q, taken):
+				return q
+		dist += 0.5
+	return Vector2.INF
+
+
+func _is_taken(q: Vector2, taken: Dictionary) -> bool:
+	if taken.is_empty():
+		return false
+	var cell := Vector2i((q / FIXTURE_CELL_M).floor())
+	for cx in range(cell.x - 1, cell.x + 2):
+		for cz in range(cell.y - 1, cell.y + 2):
+			for p: Vector2 in taken.get(Vector2i(cx, cz), []):
+				if p.distance_squared_to(q) < FIXTURE_GAP_M * FIXTURE_GAP_M:
+					return true
+	return false
+
+
+func _take(q: Vector2, taken: Dictionary) -> void:
+	var cell := Vector2i((q / FIXTURE_CELL_M).floor())
+	if not taken.has(cell):
+		taken[cell] = []
+	(taken[cell] as Array).append(q)
+
+
+## Moves hydrants, lights, poles and signs off the hero landmarks, or removes them where there is no free spot. Edits `data`
+## in place like the tree solver, so the colliders, lamps, wires and breakable props built from it later all agree.
+func _guard_hero_fixtures(data: Dictionary) -> void:
+	hero_guard_stats.clear()
+	var hits: Array = []      # [list, row]
+	for list: String in HERO_GUARD:
+		if list in HERO_TREE_LISTS:
+			continue
+		for row: Array in data.get(list, []):
+			if _on_hero(float(row[0]), float(row[2]), HERO_GUARD[list][0]):
+				hits.append([list, row])
+	if hits.is_empty():
+		return
+	var taken: Dictionary = {}
+	for list: String in HERO_GUARD:
+		for row: Array in data.get(list, []):
+			_take(Vector2(float(row[0]), float(row[2])), taken)
+	var gone: Dictionary = {}   # list -> Array of rows to remove
+	for hit: Array in hits:
+		var list: String = hit[0]
+		var row: Array = hit[1]
+		if not hero_guard_stats.has(list):
+			hero_guard_stats[list] = [0, 0]
+			gone[list] = []
+		var x := float(row[0])
+		var y := float(row[1])
+		var z := float(row[2])
+		var q := _spot_off_heroes(x, z, float(HERO_GUARD[list][0]) + HERO_MOVED_CLEAR_M, HERO_GUARD[list][1], FOLIAGE_OBB_MARGIN_M, 0.0, taken)
+		if q.is_finite():
+			row[0] = q.x
+			row[1] = y + _sample_dem(q.x, q.y, y) - _sample_dem(x, z, y)      # keeps its height above the terrain
+			row[2] = q.y
+			_take(q, taken)
+			hero_guard_stats[list][0] += 1
+		else:
+			(gone[list] as Array).append(row)
+			hero_guard_stats[list][1] += 1
+	for list: String in gone:
+		var drop: Array = gone[list]
+		if not drop.is_empty():
+			data[list] = (data[list] as Array).filter(func(row: Array) -> bool:
+				return not drop.any(func(d: Array) -> bool: return is_same(d, row)))
+	print("  MultiMeshWorldBuilder: street props on hero landmarks [moved, removed] %s" % str(hero_guard_stats))
 
 
 # =============================================================================
@@ -1098,6 +1233,8 @@ func _clean_fence_perimeters(data: Dictionary) -> void:
 ## and returns parallel `PackedFloat32Array` of exact safe max crown radii for each surviving tree.
 func _prune_trees_near_buildings(rows: Array, desired_crown_r: float, stats: Dictionary) -> PackedFloat32Array:
 	var safe_radii := PackedFloat32Array()
+	var hero_pad: float = HERO_GUARD["broadleaves"][0]
+	var hero_move: float = HERO_GUARD["broadleaves"][1]
 	# Pass 1: Shift trees cleanly outward toward the planting strip / open yard OR drop unfixable footprint trees
 	var i := rows.size() - 1
 	while i >= 0:
@@ -1105,6 +1242,21 @@ func _prune_trees_near_buildings(rows: Array, desired_crown_r: float, stats: Dic
 		var tx := float(t[0])
 		var ty := float(t[1])
 		var tz := float(t[2])
+		# No trunk inside a hero landmark: its new building is not in building_obbs, so the wall checks below cannot see it
+		if _on_hero(tx, tz, hero_pad):
+			var spot := _spot_off_heroes(tx, tz, hero_pad + HERO_MOVED_CLEAR_M, hero_move, 2.4, 0.35)
+			if not spot.is_finite():
+				rows[i] = rows[-1]
+				rows.pop_back()
+				stats["hero_dropped"] = int(stats.get("hero_dropped", 0)) + 1
+				i -= 1
+				continue
+			tx = spot.x
+			tz = spot.y
+			t[0] = tx
+			t[1] = _sample_dem(tx, tz, ty)
+			t[2] = tz
+			stats["hero_shifted"] = int(stats.get("hero_shifted", 0)) + 1
 		# 0. Strict anti-road-tree guard: NEVER allow any tree trunk to stand on paved roads or pink transit/bike lanes!
 		if _is_on_asphalt(tx, tz, 0.35):
 			var moved_off_road := false
@@ -1115,7 +1267,7 @@ func _prune_trees_near_buildings(rows: Array, desired_crown_r: float, stats: Dic
 					var cz := tz + sin(ang) * dist
 					if ST9_TREE_EXCLUSION.has_point(Vector2(cx, cz)):
 						continue
-					if _is_on_asphalt(cx, cz, 0.65):
+					if _is_on_asphalt(cx, cz, 0.65) or _on_hero(cx, cz, hero_pad):
 						continue
 					if _nearest_building_query(cx, cz).x >= 2.4:
 						tx = cx
@@ -1156,7 +1308,7 @@ func _prune_trees_near_buildings(rows: Array, desired_crown_r: float, stats: Dic
 					var cz := tz + dz_dir * sd
 					if ST9_TREE_EXCLUSION.has_point(Vector2(cx, cz)):
 						continue
-					if _is_on_asphalt(cx, cz, 0.35):
+					if _is_on_asphalt(cx, cz, 0.35) or _on_hero(cx, cz, hero_pad):
 						continue
 					var nq := _nearest_building_query(cx, cz)
 					if nq.x > best_d + 0.12:
@@ -1298,6 +1450,41 @@ func _emit_bucketed_multimesh(
 		out_arr.append(mmi)
 
 
+## Hands the PROP_CHUNK_SIZE chunks in `nodes` from index `first` on, spawned from `rows`, to _update_pole_shadows().
+func _register_pole_shadows(nodes: Array[Node3D], first: int, rows: Array) -> void:
+	var boxes: Dictionary = {}     # chunk -> AABB of the feet
+	for row: Array in rows:
+		var p := Vector3(float(row[0]), float(row[1]), float(row[2]))
+		var key := "%d_%d" % [floori(float(row[0]) / PROP_CHUNK_SIZE), floori(float(row[2]) / PROP_CHUNK_SIZE)]
+		boxes[key] = (boxes[key] as AABB).expand(p) if boxes.has(key) else AABB(p, Vector3.ZERO)
+	for i in range(first, nodes.size()):
+		var parts := String(nodes[i].name).rsplit("_", true, 2)
+		_pole_nodes.append(nodes[i] as GeometryInstance3D)
+		_pole_boxes.append(boxes["%s_%s" % [parts[1], parts[2]]])
+
+
+## Turns shadows off on streetlight and power-pole chunks whose nearest pole is past POLE_SHADOW_OFF_M. A few per frame.
+func _update_pole_shadows() -> void:
+	if _pole_nodes.is_empty() or not is_inside_tree():
+		return
+	var cam := get_viewport().get_camera_3d()
+	if cam == null:
+		return
+	var eye := cam.global_position
+	for _i in range(mini(POLE_SHADOW_CHECKS_PER_FRAME, _pole_nodes.size())):
+		_pole_next = (_pole_next + 1) % _pole_nodes.size()
+		var node := _pole_nodes[_pole_next]
+		if not is_instance_valid(node):
+			continue
+		var box := _pole_boxes[_pole_next]
+		var d := eye.distance_to(eye.clamp(box.position, box.end))
+		var casting := node.cast_shadow != GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		if casting and d > POLE_SHADOW_OFF_M:
+			node.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		elif not casting and d < POLE_SHADOW_ON_M:
+			node.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON
+
+
 ## Edits the shared array in place, so trunk colliders and the destruction index lose the same trees.
 ## Species and MultiMesh slots go by row number: the last row fills each gap so every other tree keeps its own.
 func _drop_station9_trees(rows: Array) -> int:
@@ -1319,7 +1506,7 @@ func _is_valid_understory_spot(px: float, pz: float, wall_pad: float, reject_key
 		return false
 	var eff_pad := maxf(wall_pad, FOLIAGE_OBB_MARGIN_M)
 	var q := _nearest_building_query(px, pz)
-	if q.x < eff_pad:
+	if q.x < eff_pad or _on_hero(px, pz, eff_pad):
 		if reject_key != "":
 			foliage_obb_rejected_stats[reject_key] = int(foliage_obb_rejected_stats.get(reject_key, 0)) + 1
 		return false
@@ -1626,25 +1813,25 @@ func _build_farcry_pnw_understory(
 	if fern_mesh:
 		fern_mesh = fern_mesh.duplicate() as Mesh
 		_apply_pnw_foliage_shader(fern_mesh, fol_sh, 0, 1.10, Color(0.46, 0.84, 0.18), 1.55, false, false, 0.68, 0.34)
-		_spawn_chunked_multimesh("MM_FC_SwordFerns", fern_mesh, ferns_rows, UNDERSTORY_FERN_CHUNK_SIZE, 0.0, 68.0, 12.0, false, 8, scale_yaw_tf, understory_nodes, true, -1, 68.0)
+		_spawn_chunked_multimesh("MM_FC_SwordFerns", fern_mesh, ferns_rows, UNDERSTORY_FERN_CHUNK_SIZE, 0.0, GROUNDCOVER_CULL_M, 12.0, false, 8, scale_yaw_tf, understory_nodes, true, -1, GROUNDCOVER_CULL_M)
 
 	var rhodie_mesh: Mesh = kit.get("PNW_Salal_Rhododendron_Bush")
 	if rhodie_mesh:
 		rhodie_mesh = rhodie_mesh.duplicate() as Mesh
 		_apply_pnw_foliage_shader(rhodie_mesh, fol_sh, 0, 1.50, Color(0.42, 0.68, 0.22), 1.10, false, false, 0.68, 0.26)
-		_spawn_chunked_multimesh("MM_FC_SalalRhodie", rhodie_mesh, rhodie_rows, UNDERSTORY_SHRUB_CHUNK_SIZE, 0.0, 95.0, 15.0, false, 8, scale_yaw_tf, understory_nodes, true, -1, 95.0)
+		_spawn_chunked_multimesh("MM_FC_SalalRhodie", rhodie_mesh, rhodie_rows, UNDERSTORY_SHRUB_CHUNK_SIZE, 0.0, SHRUB_CULL_M, 15.0, false, 8, scale_yaw_tf, understory_nodes, true, -1, SHRUB_CULL_M)
 
 	var hyd_mesh: Mesh = kit.get("PNW_Hydrangea_Hedge")
 	if hyd_mesh:
 		hyd_mesh = hyd_mesh.duplicate() as Mesh
 		_apply_pnw_foliage_shader(hyd_mesh, fol_sh, 0, 1.25, Color(0.44, 0.56, 0.68), 0.72, false, false, 0.78, 0.20)
-		_spawn_chunked_multimesh("MM_FC_Hydrangea", hyd_mesh, hydrangea_rows, UNDERSTORY_SHRUB_CHUNK_SIZE, 0.0, 95.0, 15.0, false, 8, scale_yaw_tf, understory_nodes, true, -1, 95.0)
+		_spawn_chunked_multimesh("MM_FC_Hydrangea", hyd_mesh, hydrangea_rows, UNDERSTORY_SHRUB_CHUNK_SIZE, 0.0, SHRUB_CULL_M, 15.0, false, 8, scale_yaw_tf, understory_nodes, true, -1, SHRUB_CULL_M)
 
 	var wild_grass_mesh: Mesh = kit.get("PNW_WildGrass_Clump")
 	if wild_grass_mesh:
 		wild_grass_mesh = wild_grass_mesh.duplicate() as Mesh
 		_apply_pnw_foliage_shader(wild_grass_mesh, fol_sh, 0, 0.75, Color(0.56, 0.82, 0.22), 1.40, false, false, 0.74, 0.36)
-		_spawn_chunked_multimesh("MM_FC_WildGrass", wild_grass_mesh, grass_rows, UNDERSTORY_GRASS_CHUNK_SIZE, 0.0, 68.0, 12.0, false, 8, scale_yaw_tf, understory_nodes, true, -1, 68.0)
+		_spawn_chunked_multimesh("MM_FC_WildGrass", wild_grass_mesh, grass_rows, UNDERSTORY_GRASS_CHUNK_SIZE, 0.0, GROUNDCOVER_CULL_M, 12.0, false, 8, scale_yaw_tf, understory_nodes, true, -1, GROUNDCOVER_CULL_M)
 
 	# Register all understory chunks into grass_nodes so AerialLODOptimizer & MobilePerfTier auto-cull cleanly!
 	grass_nodes.append_array(understory_nodes)
@@ -1697,6 +1884,7 @@ func build_from_json(json_path: String = "res://data/sim_v4_instances.json") -> 
 	_load_park_zones()
 	_clean_fence_perimeters(data)
 	_prune_foliage_inside_buildings(data)
+	_guard_hero_fixtures(data)
 
 	var conifers: Array = data.get("conifers", [])
 	var broadleaves: Array = data.get("broadleaves", [])
@@ -1706,8 +1894,9 @@ func build_from_json(json_path: String = "res://data/sim_v4_instances.json") -> 
 	pruned_tree_stats = {"st9_dropped": st9_dropped, "shifted": 0, "dropped": 0, "crown_clamped": 0}
 	var conifer_safe_r := _prune_trees_near_buildings(conifers, 3.25, pruned_tree_stats)
 	var broad_safe_r := _prune_trees_near_buildings(broadleaves, 4.10, pruned_tree_stats)
-	print("  MultiMeshWorldBuilder V15-C4: %d St9 dropped | anti-roof-clip: %d shifted, %d dropped, %d crowns clamped" % [
-		st9_dropped, int(pruned_tree_stats["shifted"]), int(pruned_tree_stats["dropped"]), int(pruned_tree_stats["crown_clamped"])
+	print("  MultiMeshWorldBuilder V15-C4: %d St9 dropped | anti-roof-clip: %d shifted, %d dropped, %d crowns clamped | heroes: %d shifted, %d dropped" % [
+		st9_dropped, int(pruned_tree_stats["shifted"]), int(pruned_tree_stats["dropped"]), int(pruned_tree_stats["crown_clamped"]),
+		int(pruned_tree_stats.get("hero_shifted", 0)), int(pruned_tree_stats.get("hero_dropped", 0))
 	])
 
 	_foliage_density_grid.clear()
@@ -1857,16 +2046,19 @@ func build_from_json(json_path: String = "res://data/sim_v4_instances.json") -> 
 			grass_m = grass_m.duplicate() as Mesh
 			_polish_foliage_mesh(grass_m, true)
 	if grass_m:
-		_spawn_chunked_multimesh("MM_GrassTufts", grass_m, data.get("grass_tufts", []), GRASS_CHUNK_SIZE, 0.0, 42.0, 10.0, false, 8, grass_tf, grass_nodes)
+		_spawn_chunked_multimesh("MM_GrassTufts", grass_m, data.get("grass_tufts", []), GRASS_CHUNK_SIZE, 0.0, GROUNDCOVER_CULL_M, 10.0, false, 8, grass_tf, grass_nodes, true, -1, GROUNDCOVER_CULL_M)
 
 	# 3. OFFICIAL PBOT COBRA-HEAD LED STREETLIGHTS (WITH SHADOWS!), PGE POWER POLES (WITH SHADOWS!) & FIRE HYDRANTS!
 	var sl_mesh := _extract_first_mesh("res://assets_v4/pbot_streetlight_led.glb")
 	if sl_mesh:
 		_spawn_chunked_multimesh("MM_PBOT_Lights", sl_mesh, data.get("streetlights", []), PROP_CHUNK_SIZE, 0.0, 195.0, 20.0, true, 1, yaw_tf, streetlights_nodes)
+		_register_pole_shadows(streetlights_nodes, 0, data.get("streetlights", []))
 
 	var pole_mesh := _extract_first_mesh("res://assets_v4/power_pole_pge.glb")
 	if pole_mesh:
+		var first_pole := furniture_nodes.size()
 		_spawn_chunked_multimesh("MM_PGE_PowerPoles", pole_mesh, data.get("power_poles", []), PROP_CHUNK_SIZE, 0.0, 210.0, 20.0, true, 1, yaw_tf, furniture_nodes)
+		_register_pole_shadows(furniture_nodes, first_pole, data.get("power_poles", []))
 
 	var hyd_mesh := _extract_first_mesh("res://assets_v4/fire_hydrant_real.glb")
 	if hyd_mesh:
@@ -1902,13 +2094,14 @@ func build_from_json(json_path: String = "res://data/sim_v4_instances.json") -> 
 	# 5. V15-UPGRADED STREET-VIEW YARD MICRO-DETAILS (Existing bushes & hydrangeas upgraded from 10-tri cards to 3D V15 meshes!)
 	var v15_bush: Mesh = v15_kit.get("PNW_Salal_Rhododendron_Bush")
 	var v15_hyd: Mesh = v15_kit.get("PNW_Hydrangea_Hedge")
+	# A true last value makes the range a hard end, measured to the chunk's centre; otherwise the chunk's own radius is added
 	var yard_specs := [
-		["MM_PNW_Bushes",       "res://assets_v4/bush_pnw_shrub.glb",         "bushes",             52.0, true,  false, SMALL_PROP_CHUNK_SIZE, 8],
-		["MM_Flowers_White",    "res://assets_v4/flower_white_hydrangea.glb", "flowers_white",      46.0, true,  false, SMALL_PROP_CHUNK_SIZE, 8],
-		["MM_Flowers_Color",    "res://assets_v4/flower_pnw_blooms.glb",      "flowers_color",      46.0, true,  false, SMALL_PROP_CHUNK_SIZE, 8],
-		["MM_Hedge_Boxwood",    "res://assets_v4/hedge_boxwood_row.glb",      "hedges_boxwood",     46.0, false, false, SMALL_PROP_CHUNK_SIZE, 8],
-		["MM_Hedge_Arborvitae", "res://assets_v4/hedge_arborvitae.glb",       "hedges_arborvitae",  75.0, true,  false, YARD_CHUNK_SIZE,       1],
-		["MM_BarkDust_Beds",    "res://assets_v4/bark_mulch_bed.glb",         "bark_beds",          36.0, false, false, SMALL_PROP_CHUNK_SIZE, 8],
+		["MM_PNW_Bushes",       "res://assets_v4/bush_pnw_shrub.glb",         "bushes",             SHRUB_CULL_M, true,  false, SHRUB_CHUNK_SIZE, 8, true],
+		["MM_Flowers_White",    "res://assets_v4/flower_white_hydrangea.glb", "flowers_white",      FLOWER_CULL_M, true,  false, GROUNDCOVER_CHUNK_SIZE, 8, true],
+		["MM_Flowers_Color",    "res://assets_v4/flower_pnw_blooms.glb",      "flowers_color",      FLOWER_CULL_M, true,  false, GROUNDCOVER_CHUNK_SIZE, 8, true],
+		["MM_Hedge_Boxwood",    "res://assets_v4/hedge_boxwood_row.glb",      "hedges_boxwood",     SHRUB_CULL_M, false, false, SHRUB_CHUNK_SIZE, 8, true],
+		["MM_Hedge_Arborvitae", "res://assets_v4/hedge_arborvitae.glb",       "hedges_arborvitae",  TALL_HEDGE_CULL_M, true,  false, SHRUB_CHUNK_SIZE, 1, true],
+		["MM_BarkDust_Beds",    "res://assets_v4/bark_mulch_bed.glb",         "bark_beds",          GROUNDCOVER_CULL_M, false, false, GROUNDCOVER_CHUNK_SIZE, 8, true],
 		["MM_Fence_PicketRed",  "res://assets_v4/fence_picket_red.glb",       "fences_picket_red",  72.0, false, false, YARD_CHUNK_SIZE,       1],
 		["MM_Arbor_LatticeRed", "res://assets_v4/arbor_lattice_red.glb",      "arbors_red",         75.0, false, false, YARD_CHUNK_SIZE,       1],
 		["MM_Fence_CedarWire",  "res://assets_v4/fence_cedar_wire.glb",       "fences_cedar_wire",  65.0, false, false, YARD_CHUNK_SIZE,       1],
@@ -1941,12 +2134,13 @@ func build_from_json(json_path: String = "res://data/sim_v4_instances.json") -> 
 					_register_bark_surface(ym, 0)
 			var ycs: float = float(ys[6])
 			var yfm: float = 10.0 if ycs <= SMALL_PROP_CHUNK_SIZE else 14.0
-			_spawn_chunked_multimesh(yname, ym, data.get(ys[2], []), ycs, 0.0, float(ys[3]), yfm, bool(ys[5]), int(ys[7]), yaw_scale_tf, furniture_nodes)
+			_spawn_chunked_multimesh(yname, ym, data.get(ys[2], []), ycs, 0.0, float(ys[3]), yfm, bool(ys[5]), int(ys[7]), yaw_scale_tf, furniture_nodes, true, -1, float(ys[3]) if ys.size() > 8 else 0.0)
 
 	# Release temporary build-time spatial lookup grids to keep runtime memory lean!
 	_bldg_grid.clear()
 	_road_grid.clear()
 	_water_excl_rects.clear()
+	_hero_grids.clear()
 	_hm_heights = PackedFloat32Array()
 
 	var fc_obb_rej: int = int(foliage_obb_rejected_stats.get("sword_ferns", 0)) \
@@ -2023,6 +2217,7 @@ func apply_rain_wetness(wetness: float) -> void:
 
 
 func _process(delta: float) -> void:
+	_update_pole_shadows()
 	if _wake_gust_strength > 0.0001 or _wind_dirty:
 		_wake_turbulence_phase += delta * (6.2 + _wake_gust_strength * 5.8)
 		_wake_gust_strength *= exp(-WAKE_DECAY_RATE * delta)

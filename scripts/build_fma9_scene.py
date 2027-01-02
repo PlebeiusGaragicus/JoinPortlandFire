@@ -185,6 +185,7 @@ def build_terrain(col, dem: DEMSampler, proj: LocalProjection, fma_poly: list, s
         ob = json.loads(ortho_meta_p.read_text())["bbox"]
         ox0, oy0 = proj.ll_to_xy(ob[0], ob[1])
         ox1, oy1 = proj.ll_to_xy(ob[2], ob[3])
+        oy1 += 2.25  # overlap north seam with Terrain_FMA9 (z = -200.3..-201.5) so zero gap opens
         gn = 80
         oxs = np.linspace(ox0, ox1, gn)
         oys = np.linspace(oy0, oy1, gn)

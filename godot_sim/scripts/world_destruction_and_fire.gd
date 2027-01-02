@@ -25,6 +25,7 @@ signal tree_felled(pos: Vector3, road_blocked: bool)          ## when the crown 
 signal tree_impact_segment(base_pos: Vector3, tip_pos: Vector3, impact_vel: Vector3)
 signal hydrant_sheared(pos: Vector3, addr: String)
 signal street_prop_destroyed(kind: String, pos: Vector3, cost_usd: int)   ## kind e.g. "stop_sign", "bus_shelter"
+signal ember_spot_ignited(source_pos: Vector3, spot_pos: Vector3, kind: String, wind_vec: Vector3)
 
 const MAX_FIRES: int = 12
 const MAX_DEBRIS: int = 48
@@ -44,6 +45,15 @@ const SPREAD_TICK: float = 1.5
 const SPREAD_RADIUS: float = 6.5
 const SPREAD_MIN: float = 0.55
 const SPREAD_RATE: float = 0.17
+const WIND_SPREAD_REACH_MAX: float = 9.5          # Extra downwind radiant/convective spread reach in strong Gorge winds
+const WIND_EXPOSURE_PROBE_MAX: float = 16.0       # Downwind structure-exposure probe reach (e.g. Gorge East Wind -> west)
+const EMBER_WIND_MIN_MPS: float = 2.4             # Minimum live wind speed (m/s) to loft firebrands downwind
+const EMBER_SPOT_MIN_M: float = 5.5               # Minimum downwind ember spotting jump distance
+const EMBER_SPOT_MAX_M: float = 28.0              # Maximum downwind spotting jump distance under strong wind gusts
+const EMBER_SPOT_CONE_RAD: float = 0.44           # +/-25 deg downwind spotting plume half-angle
+const EMBER_SPOT_COOLDOWN_S: float = 4.5          # Per-fire cooldown between downwind ember spot ignitions
+const MAX_EMBER_SPOTS_PER_FIRE: int = 3           # Cap spots per source fire to respect MAX_FIRES 60-FPS budget
+const STRUCTURE_EMBER_COOLDOWN_S: float = 6.0     # Cooldown for outbound embers lofted from an active structure fire
 
 const FLAMES_PER_FIRE: int = 8
 const SMOKE_SLOTS: int = 16
@@ -114,6 +124,8 @@ const TREE_FAR: float = MultiMeshWorldBuilder.TREE_LOD_CHUNK_SIZE
 const PROP: float = MultiMeshWorldBuilder.PROP_CHUNK_SIZE
 const YARD: float = MultiMeshWorldBuilder.YARD_CHUNK_SIZE
 const SMALL: float = MultiMeshWorldBuilder.SMALL_PROP_CHUNK_SIZE
+const GROUND: float = MultiMeshWorldBuilder.GROUNDCOVER_CHUNK_SIZE
+const SHRUB: float = MultiMeshWorldBuilder.SHRUB_CHUNK_SIZE
 const SIGN: float = StreetRegistry.SIGN_CHUNK_M
 const LIVING: float = 100.0              # LivingPropsLoader.chunk_size
 
@@ -127,11 +139,11 @@ const SPECS: Array[Array] = [
 	["inst", "fences_chainlink", [["MM_Fence_Chainlink", YARD, ""]], "fence", "CHAIN-LINK FENCE", "metal", Vector3(1.21, 1.26, 0.05), 0.0, "scale", STEEL],
 	["inst", "arbors_red", [["MM_Arbor_LatticeRed", YARD, ""]], "fence", "GARDEN ARBOR", "wood", Vector3(0.91, 2.33, 0.46), 1.0, "scale", BARN_RED],
 	["inst", "retaining_walls", [["MM_RetainingWalls", YARD, ""]], "wall", "GARDEN WALL", "stone", Vector3(1.21, 0.56, 0.20), 0.0, "scale", Color(0.42, 0.42, 0.40)],
-	["inst", "bushes", [["MM_PNW_Bushes", SMALL, ""]], "bush", "BUSH", "foliage", Vector3(0.62, 1.10, 0.62), 0.7, "scale", LEAF],
-	["inst", "flowers_white", [["MM_Flowers_White", SMALL, ""]], "bush", "HYDRANGEA", "foliage", Vector3(0.55, 1.00, 0.55), 0.5, "scale", LEAF],
-	["inst", "flowers_color", [["MM_Flowers_Color", SMALL, ""]], "bush", "FLOWER BED", "foliage", Vector3(0.48, 0.74, 0.48), 0.5, "scale", LEAF],
-	["inst", "hedges_boxwood", [["MM_Hedge_Boxwood", SMALL, ""]], "bush", "BOXWOOD HEDGE", "foliage", Vector3(1.19, 0.88, 0.34), 0.7, "scale", LEAF],
-	["inst", "hedges_arborvitae", [["MM_Hedge_Arborvitae", YARD, ""]], "bush", "ARBORVITAE", "foliage", Vector3(0.42, 1.80, 0.42), 1.1, "scale", LEAF],
+	["inst", "bushes", [["MM_PNW_Bushes", SHRUB, ""]], "bush", "BUSH", "foliage", Vector3(0.62, 1.10, 0.62), 0.7, "scale", LEAF],
+	["inst", "flowers_white", [["MM_Flowers_White", GROUND, ""]], "bush", "HYDRANGEA", "foliage", Vector3(0.55, 1.00, 0.55), 0.5, "scale", LEAF],
+	["inst", "flowers_color", [["MM_Flowers_Color", GROUND, ""]], "bush", "FLOWER BED", "foliage", Vector3(0.48, 0.74, 0.48), 0.5, "scale", LEAF],
+	["inst", "hedges_boxwood", [["MM_Hedge_Boxwood", SHRUB, ""]], "bush", "BOXWOOD HEDGE", "foliage", Vector3(1.19, 0.88, 0.34), 0.7, "scale", LEAF],
+	["inst", "hedges_arborvitae", [["MM_Hedge_Arborvitae", SHRUB, ""]], "bush", "ARBORVITAE", "foliage", Vector3(0.42, 1.80, 0.42), 1.1, "scale", LEAF],
 	["inst", "conifers", [["MM_Fir_Hi", TREE, ""], ["MM_Fir_Mid", TREE, ""], ["MM_Fir_LOD", TREE_FAR, ""], ["MM_Fir_Shadow", TREE_SHADOW, ""]], "tree", "DOUGLAS FIR", "wood", Vector3(0.26, 4.0, 0.26), 0.4, "fir", Color(0.36, 0.25, 0.17)],
 	["inst", "broadleaves", [["MM_Maple_Hi", TREE, "maple"], ["MM_Oak_Hi", TREE, "oak"], ["MM_Cherry_Hi", TREE, "cherry"], ["MM_Broad_Mid", TREE, ""], ["MM_Maple_LOD", TREE_FAR, ""], ["MM_Broad_Shadow", TREE_SHADOW, ""]], "tree", "STREET TREE", "wood", Vector3(0.28, 3.0, 0.28), 0.3, "maple", Color(0.38, 0.29, 0.21)],
 	["inst", "streetlights", [["MM_PBOT_Lights", PROP, ""]], "streetlight", "STREETLIGHT", "metal", Vector3(0.16, 7.5, 0.16), 0.0, "yaw", STEEL],
@@ -338,6 +350,10 @@ class Fire:
 	var ember_debt: float = 0.0
 	var pyro_wisp_debt: float = 0.0
 	var last_radiant_flux_1m: float = 0.0
+	var ember_spots_spawned: int = 0
+	var next_ember_spot_at: float = 0.0
+	var downwind_building_pos: Vector3 = Vector3.ZERO
+	var downwind_building_dist: float = INF
 
 	func reach() -> float:
 		return clampf(maxf(half.x, half.z), 0.5, 2.6)
@@ -415,6 +431,8 @@ var _player: Node3D = null
 var _engine9: Node3D = null
 var _vehicle_crash: Node = null
 var _utility_grid: PortlandUtilityGridAndDownedLines = null
+var _bins_ctrl: Node = null
+var _exposure_engine: Node = null
 var _method_sig_cache: Dictionary = {}       # "id:method" -> Array[Dictionary]
 
 # Fires
@@ -427,7 +445,12 @@ var _visual_t: float = 0.0
 var _env_t: float = 9.0
 var _light_t: float = 9.0
 var _wind: Vector3 = Vector3.ZERO
+var _wind_xz: Vector3 = Vector3.ZERO
+var _wind_speed_mps: float = 0.0
 var _rain: float = 0.0
+var _ember_spots_total: int = 0
+var _last_ember_spot: Dictionary = {}
+var _structure_ember_cd: float = 0.0
 var _staged: Array[Target] = []              # cars placed by spawn_car_fire()
 
 # Rendering
@@ -552,13 +575,30 @@ func _build_index(inst: Dictionary) -> void:
 	_p_rec.clear()
 	_p_pos.clear()
 	_grid.clear()
+	var on_heroes := 0
 	for si in range(SPECS.size()):
-		var rows: Array = (sources[SPECS[si][0]] as Dictionary).get(SPECS[si][1], [])
+		var src_dict: Dictionary = sources.get(SPECS[si][0], {})
+		var raw_rows: Variant = src_dict.get(SPECS[si][1], [])
+		var rows: Array = raw_rows if typeof(raw_rows) == TYPE_ARRAY else []
 		var parks: bool = SPECS[si][0] in ["tabor", "park"]
 		_items.append(rows)
+		var hero_grid := _hero_grid_for(SPECS[si][0], SPECS[si][1])
 		for ri in range(rows.size()):
+			if typeof(rows[ri]) != TYPE_ARRAY:
+				continue
 			var r: Array = rows[ri]
-			var p := Vector3(float(r[0]), float(r[1]), float(r[2]))
+			if r.size() < 3:
+				continue
+			var rx := float(r[0])
+			var ry := float(r[1])
+			var rz := float(r[2])
+			if not (is_finite(rx) and is_finite(ry) and is_finite(rz)):
+				continue
+			# Not drawn there, so nothing to hit or burn. The row itself stays: _draws_of() finds MultiMesh slots by row number
+			if not hero_grid.is_empty() and LivingPropsLoader.on_hero(rx, rz, hero_grid):
+				on_heroes += 1
+				continue
+			var p := Vector3(rx, ry, rz)
 			if parks and r.size() > 5:
 				p.y += float(r[5])                      # seats the prop on the ground that is drawn there
 			var cell := Vector2i(floori(p.x / GRID), floori(p.z / GRID))
@@ -568,6 +608,19 @@ func _build_index(inst: Dictionary) -> void:
 			_p_spec.append(si)
 			_p_rec.append(ri)
 			_p_pos.append(p)
+	if on_heroes > 0:
+		print("  WorldDestructionAndFire: %d props cleared off hero landmarks left out of the index" % on_heroes)
+
+
+## Hero footprints (every shell_cut / shell_cuts) where the script that draws this list leaves its props out, grown by that
+## script's own margin. Empty for lists that are drawn on hero sites too (fences, hedges, meters, parks, camps): what can be
+## seen must stay breakable.
+func _hero_grid_for(source: String, list: String) -> Dictionary:
+	if source == "living":
+		return LivingPropsLoader.hero_clear_grid()          # + 1.2 m
+	if source == "inst" and MultiMeshWorldBuilder.HERO_GUARD.has(list):
+		return LivingPropsLoader.hero_clear_grid(float(MultiMeshWorldBuilder.HERO_GUARD[list][0]))
+	return {}
 
 
 ## Siblings come and go in any order, so this runs again before every blow. It is a short loop.
@@ -600,6 +653,12 @@ func _find_links() -> void:
 			_utility_grid = n
 		elif n is Engine9Controller:
 			_engine9 = n
+		elif weather_ctrl == null and n is WeatherLightingController:
+			weather_ctrl = n
+		elif n.has_method("apply_radiant_heat") and n.has_method("cool_bins_at"):
+			_bins_ctrl = n
+		elif n.has_method("ignite_vegetation_at") and n.has_method("apply_water_cooling"):
+			_exposure_engine = n
 		elif n.has_method("apply_fire_damage_near") or (n.get_script() != null and str(n.get_script().resource_path).ends_with("vehicle_crash_physics.gd")):
 			_vehicle_crash = n
 
@@ -631,18 +690,18 @@ func _yaw_of(placement: String, r: Array) -> float:
 		"none":
 			return 0.0
 		"fir", "maple":
-			return float(r[4])
+			return float(r[4]) if r.size() > 4 else (float(r[3]) if r.size() > 3 else 0.0)
 		"sign":
-			return float(r[3]) + PI * 0.5
+			return (float(r[3]) if r.size() > 3 else 0.0) + PI * 0.5
 	return float(r[3]) if r.size() > 3 else 0.0
 
 
 func _scale_of(placement: String, r: Array) -> float:
 	match placement:
 		"fir":
-			return clampf(float(r[3]) / 13.0, 0.72, 2.35)
+			return clampf((float(r[3]) if r.size() > 3 else 13.0) / 13.0, 0.72, 2.35)
 		"maple":
-			return clampf(float(r[3]) / 9.8, 0.70, 2.05)
+			return clampf((float(r[3]) if r.size() > 3 else 9.8) / 9.8, 0.70, 2.05)
 		"scale":
 			return float(r[4]) if r.size() > 4 else 1.0
 	return 1.0
@@ -686,6 +745,8 @@ func _draws_of(t: Target) -> Array:
 
 
 func _chunk(r: Array, size: float) -> Vector2i:
+	if r.size() < 3:
+		return Vector2i.ZERO
 	return Vector2i(floori(float(r[0]) / size), floori(float(r[2]) / size))
 
 
@@ -1577,7 +1638,9 @@ func _tree_state_dict(f: Fire) -> Dictionary:
 func step_fires(delta: float) -> void:
 	if delta <= 0.0:
 		return
-	var wind_mult := clampf(1.0 + _wind.length() * 0.055, 1.0, 1.75)
+	_read_weather()
+	_structure_ember_cd = maxf(0.0, _structure_ember_cd - delta)
+	var wind_mult := clampf(1.0 + _wind_speed_mps * 0.062, 1.0, 1.85)
 	var rain_mult := 1.0 - 0.35 * _rain
 	for f: Fire in _fires.duplicate():
 		f.age += delta
@@ -1608,6 +1671,11 @@ func step_fires(delta: float) -> void:
 				_char_car(f.target)
 			if f.age >= f.next_pop and f.pops < 4:
 				_pop_tire(f)
+			if f.intensity > 0.55 and f.wet <= 0.0:
+				f.ember_debt += delta * 1.4 * f.intensity
+				if f.ember_debt >= 1.0:
+					f.ember_debt -= 1.0
+					_emit_rising_embers(f)
 			continue
 
 		# Real physical pyrolysis -> combustion -> char -> ash lifecycle for trees, bushes, fences & props
@@ -1755,25 +1823,32 @@ func _pop_tire(f: Fire) -> void:
 
 func _spread() -> void:
 	_read_weather()
-	var wind_dir := _wind.normalized()
-	var gust := minf(_wind.length() / 6.0, 1.2)
+	var has_wind := _wind_speed_mps > 0.25
+	var wind_dir := (_wind_xz / _wind_speed_mps) if has_wind else Vector3.ZERO
+	var wind_factor := clampf(_wind_speed_mps / 7.5, 0.0, 1.85)
+	var downwind_extra := clampf(_wind_speed_mps * 0.72, 0.0, WIND_SPREAD_REACH_MAX)
 	var damp := 1.0 - 0.6 * _rain
 	for f: Fire in _fires.duplicate():
 		if f.intensity <= SPREAD_MIN:
 			continue
 		var power := SPREAD_TICK * SPREAD_RATE * f.intensity * float(f.prof[4]) * damp
-		for t in _things_near(f.pos, SPREAD_RADIUS + 1.0):
+		var search_origin := f.pos + wind_dir * (downwind_extra * 0.48)
+		var search_r := SPREAD_RADIUS + downwind_extra * 0.58 + 1.0
+		for t in _things_near(search_origin, search_r):
 			if t.flam <= 0.0 or t == f.target or _burning.has(t.key):
 				continue
 			var gap := _gap(t, f.pos)
-			if gap >= SPREAD_RADIUS:
+			var to := Vector3(t.xf.origin.x - f.pos.x, 0.0, t.xf.origin.z - f.pos.z)
+			var align := wind_dir.dot(to.normalized()) if (has_wind and to.length_squared() > 0.01) else 0.0
+			var kind_reach_mult := 1.15 if f.kind in ["tree", "car", "camp"] else 0.95
+			var eff_radius := SPREAD_RADIUS + clampf(align, 0.0, 1.0) * downwind_extra * kind_reach_mult
+			eff_radius = maxf(SPREAD_RADIUS * 0.55, eff_radius - clampf(-align, 0.0, 1.0) * wind_factor * 1.35)
+			if gap >= eff_radius:
 				continue
 			if _clock - t.heat_at > 12.0:
 				t.heat = minf(t.heat, 0.0)                # it has cooled off since
-			var to := t.xf.origin - f.pos
-			to.y = 0.0
-			var along := wind_dir.dot(to.normalized()) * gust
-			t.heat += power * t.flam * pow(1.0 - gap / SPREAD_RADIUS, 1.5) * clampf(1.0 + along * 0.85, 0.2, 2.2)
+			var dir_mult := clampf(1.0 + align * wind_factor * 1.45, 0.20, 3.25)
+			t.heat += power * t.flam * pow(1.0 - gap / eff_radius, 1.35) * dir_mult
 			t.heat_at = _clock
 			if t.heat >= 1.0:
 				var nf := _start_fire(t, str(FIRE_KIND.get(t.kind, "debris")), t.xf.origin, false)
@@ -1785,31 +1860,254 @@ func _spread() -> void:
 			if ft.fire != null or ft.charred or ft.body == null or not is_instance_valid(ft.body):
 				continue
 			var fgap := _fallen_tree_dist(ft, f.pos)
-			if fgap >= SPREAD_RADIUS:
+			var fto := Vector3(ft.body.global_position.x - f.pos.x, 0.0, ft.body.global_position.z - f.pos.z)
+			var falign := wind_dir.dot(fto.normalized()) if (has_wind and fto.length_squared() > 0.01) else 0.0
+			var feff_r := maxf(SPREAD_RADIUS * 0.6, SPREAD_RADIUS + clampf(falign, 0.0, 1.0) * downwind_extra)
+			if fgap >= feff_r:
 				continue
 			if _clock - ft.heat_at > 12.0:
 				ft.heat = minf(ft.heat, 0.0)
-			ft.heat += power * 0.55 * pow(1.0 - fgap / SPREAD_RADIUS, 1.5)
+			ft.heat += power * 0.55 * pow(1.0 - fgap / feff_r, 1.35) * clampf(1.0 + falign * wind_factor * 1.35, 0.25, 3.0)
 			ft.heat_at = _clock
 			if ft.heat >= 1.0:
 				var ftf := _start_fire(null, "tree", ft.body.global_position, false, ft)
 				if ftf != null:
 					world_fire_started.emit(ftf.pos, ftf.kind)
-		if f.building_dist < SPREAD_RADIUS and not f.building_done and is_instance_valid(fire_engine):
-			f.building_heat += power * 0.42 * pow(1.0 - f.building_dist / SPREAD_RADIUS, 1.5)
-			if f.building_heat >= 1.0:
+		if is_instance_valid(_bins_ctrl) and _bins_ctrl.has_method("apply_radiant_heat"):
+			var plume_pos := f.pos + wind_dir * clampf(_wind_speed_mps * 0.35, 0.0, 3.5)
+			var hrr_kw := float(FIRE_PEAK_HRR_KW.get(f.kind, 650.0)) * f.intensity * (1.0 + wind_factor * 0.35)
+			_bins_ctrl.call("apply_radiant_heat", plume_pos, hrr_kw, SPREAD_TICK)
+		_spread_to_downwind_building(f, wind_dir, wind_factor, downwind_extra, power)
+		if has_wind and _wind_speed_mps >= EMBER_WIND_MIN_MPS and _rain < 0.65:
+			_try_downwind_ember_spot(f, wind_dir, wind_factor, damp)
+	if has_wind and _wind_speed_mps >= EMBER_WIND_MIN_MPS and _rain < 0.65:
+		_spread_structure_fire_embers(wind_dir, wind_factor, damp)
+
+
+func _spread_to_downwind_building(f: Fire, wind_dir: Vector3, wind_factor: float, downwind_extra: float, power: float) -> void:
+	if f.building_done or not is_instance_valid(destructible_mgr):
+		return
+	var nb_near: Dictionary = destructible_mgr.nearest_building(f.pos)
+	var b_dist := float(nb_near.get("distance_m", f.building_dist))
+	var b_center: Vector3 = nb_near.get("center", f.pos) as Vector3
+	var b_target := f.pos
+	if _wind_speed_mps > 0.4:
+		var probe_max := clampf(4.0 + _wind_speed_mps * 0.95, 4.0, WIND_EXPOSURE_PROBE_MAX)
+		for step_frac: float in [0.35, 0.70, 1.0]:
+			var step_len := probe_max * step_frac
+			var probe_pos := f.pos + wind_dir * step_len
+			var nb_down: Dictionary = destructible_mgr.nearest_building(probe_pos)
+			if not bool(nb_down.get("found", false)):
+				continue
+			var dc: Vector3 = nb_down["center"] as Vector3
+			var d_probe := float(nb_down["distance_m"])
+			var to_dc := Vector3(dc.x - f.pos.x, 0.0, dc.z - f.pos.z)
+			var down_dot := wind_dir.dot(to_dc.normalized()) if to_dc.length_squared() > 0.04 else 0.0
+			if down_dot > 0.30 and d_probe <= 3.5:
+				# Building lies directly downwind along wind_dir (e.g. west of fire in Gorge East Wind)
+				var est_dist := b_dist if dc.distance_to(b_center) < 1.0 else maxf(1.5, step_len + d_probe - 2.0)
+				if est_dist < b_dist + downwind_extra * 0.95 or b_dist > SPREAD_RADIUS:
+					b_dist = minf(est_dist, b_dist) if dc.distance_to(b_center) < 1.0 else est_dist
+					b_center = dc
+					b_target = probe_pos
+				break
+	f.downwind_building_pos = b_center
+	f.downwind_building_dist = b_dist
+	var to_b := Vector3(b_center.x - f.pos.x, 0.0, b_center.z - f.pos.z)
+	var b_align := wind_dir.dot(to_b.normalized()) if (_wind_speed_mps > 0.25 and to_b.length_squared() > 0.04) else 0.0
+	var b_eff_r := SPREAD_RADIUS + clampf(b_align, 0.0, 1.0) * downwind_extra * 1.15
+	b_eff_r = maxf(SPREAD_RADIUS * 0.60, b_eff_r - clampf(-b_align, 0.0, 1.0) * wind_factor * 1.2)
+	if b_dist >= b_eff_r:
+		return
+	var b_mult := clampf(1.0 + b_align * wind_factor * 1.40, 0.22, 3.10)
+	f.building_heat += power * 0.42 * pow(1.0 - b_dist / b_eff_r, 1.35) * b_mult
+	if f.building_heat >= 1.0 and is_instance_valid(fire_engine):
+		f.building_done = true
+		# One structure fire at a time: never restart the one the crew is already working on
+		if not bool(fire_engine.get_fire_status()["active"]):
+			_ignite_building(b_target, b_dist)
+
+
+func _try_downwind_ember_spot(f: Fire, wind_dir: Vector3, wind_factor: float, damp: float) -> void:
+	if _fires.size() >= MAX_FIRES or f.ember_spots_spawned >= MAX_EMBER_SPOTS_PER_FIRE:
+		return
+	if f.intensity < 0.42 or _clock < f.next_ember_spot_at:
+		return
+	if f.kind != "car" and f.pyrolysis_stage in [PYRO_STAGE_OFFGAS, PYRO_STAGE_ASH_BED]:
+		return
+	# Lofting probability scales with wind speed, fire height/HRR, and dryness
+	var loft_prob := clampf(0.16 * wind_factor * f.intensity * damp * clampf(float(f.prof[2]) / 1.8, 0.65, 1.75), 0.0, 0.68)
+	if _rng.randf() > loft_prob:
+		return
+	var loft_scale := clampf((_wind_speed_mps - 1.5) / 10.0, 0.18, 1.35) * clampf(float(f.prof[2]) / 2.2, 0.65, 1.65)
+	var max_jump := clampf(EMBER_SPOT_MIN_M + 18.0 * loft_scale, EMBER_SPOT_MIN_M + 3.0, EMBER_SPOT_MAX_M)
+	var jump_dist := _rng.randf_range(EMBER_SPOT_MIN_M, max_jump)
+	var az_jitter := _rng.randf_range(-EMBER_SPOT_CONE_RAD, EMBER_SPOT_CONE_RAD)
+	var spot_dir := wind_dir.rotated(Vector3.UP, az_jitter).normalized()
+	var landing := f.pos + spot_dir * jump_dist
+	if world_data != null:
+		landing.y = world_data.sample_height(landing.x, landing.z)
+
+	var best_t: Target = null
+	var best_score := -1.0
+	for t in _things_near(landing, 4.5):
+		if t.flam <= 0.0 or t == f.target or _burning.has(t.key) or t.heat < -0.5:
+			continue
+		var d := Vector2(t.xf.origin.x - landing.x, t.xf.origin.z - landing.z).length()
+		var score := t.flam * (1.0 - clampf(d / 4.8, 0.0, 0.9))
+		if score > best_score:
+			best_score = score
+			best_t = t
+
+	if best_t != null:
+		if _clock - best_t.heat_at > 15.0:
+			best_t.heat = minf(best_t.heat, 0.0)
+		best_t.heat += (0.58 + 0.55 * wind_factor) * best_t.flam * damp
+		best_t.heat_at = _clock
+		if best_t.heat >= 1.0:
+			var spot_kind := str(FIRE_KIND.get(best_t.kind, "debris"))
+			var nf := _start_fire(best_t, spot_kind, best_t.xf.origin, false)
+			if nf != null:
+				f.ember_spots_spawned += 1
+				f.next_ember_spot_at = _clock + EMBER_SPOT_COOLDOWN_S
+				_ember_spots_total += 1
+				_last_ember_spot = {
+					"source_pos": f.pos, "spot_pos": nf.pos, "kind": nf.kind,
+					"distance_m": f.pos.distance_to(nf.pos), "wind_vec": _wind,
+				}
+				_burst("sparks", nf.pos + Vector3.UP * 0.4, spot_dir + Vector3.UP * 0.6, Color(1.0, 0.55, 0.12), 18, 3.6)
+				world_fire_started.emit(nf.pos, nf.kind)
+				ember_spot_ignited.emit(f.pos, nf.pos, nf.kind, _wind)
+		return
+
+	# Check fallen trees in downwind landing zone
+	for ft in _trees:
+		if ft.fire != null or ft.charred or ft.body == null or not is_instance_valid(ft.body):
+			continue
+		if _fallen_tree_dist(ft, landing) < 4.0:
+			ft.heat += (0.55 + 0.45 * wind_factor) * damp
+			ft.heat_at = _clock
+			if ft.heat >= 1.0:
+				var ftf := _start_fire(null, "tree", ft.body.global_position, false, ft)
+				if ftf != null:
+					f.ember_spots_spawned += 1
+					f.next_ember_spot_at = _clock + EMBER_SPOT_COOLDOWN_S
+					_ember_spots_total += 1
+					_last_ember_spot = {
+						"source_pos": f.pos, "spot_pos": ftf.pos, "kind": "tree",
+						"distance_m": f.pos.distance_to(ftf.pos), "wind_vec": _wind,
+					}
+					world_fire_started.emit(ftf.pos, ftf.kind)
+					ember_spot_ignited.emit(f.pos, ftf.pos, "tree", _wind)
+			return
+
+	# Downwind structure exposure ember accumulation
+	if not f.building_done and is_instance_valid(destructible_mgr) and is_instance_valid(fire_engine):
+		var nb: Dictionary = destructible_mgr.nearest_building(landing)
+		if bool(nb.get("found", false)) and float(nb["distance_m"]) < 3.5:
+			f.building_heat += 0.32 * wind_factor * damp
+			if f.building_heat >= 1.0 and not bool(fire_engine.get_fire_status()["active"]):
 				f.building_done = true
-				# One structure fire at a time: never restart the one the crew is already working on
-				if not bool(fire_engine.get_fire_status()["active"]):
-					_ignite_building(f.pos, f.building_dist)
+				f.ember_spots_spawned += 1
+				f.next_ember_spot_at = _clock + EMBER_SPOT_COOLDOWN_S
+				_ember_spots_total += 1
+				_last_ember_spot = {
+					"source_pos": f.pos, "spot_pos": landing, "kind": "building",
+					"distance_m": f.pos.distance_to(landing), "wind_vec": _wind,
+				}
+				_ignite_building(landing, float(nb["distance_m"]))
+				ember_spot_ignited.emit(f.pos, landing, "building", _wind)
+
+
+func _spread_structure_fire_embers(wind_dir: Vector3, wind_factor: float, damp: float) -> void:
+	if _structure_ember_cd > 0.0 or _fires.size() >= MAX_FIRES or not is_instance_valid(fire_engine):
+		return
+	var st: Dictionary = fire_engine.get_fire_status()
+	if not bool(st.get("active", false)):
+		return
+	var knockdown_pct := float(st.get("knockdown_pct", 0.0))
+	var fire_str := clampf(1.0 - knockdown_pct / 100.0, 0.0, 1.0)
+	if fire_str < 0.35:
+		return
+	var origin: Vector3 = fire_engine.get_fire_center()
+	var prob := clampf(0.18 * wind_factor * fire_str * damp, 0.0, 0.55)
+	if _rng.randf() > prob:
+		return
+	var jump_dist := _rng.randf_range(7.0, clampf(9.0 + _wind_speed_mps * 1.45, 11.0, EMBER_SPOT_MAX_M))
+	var az := _rng.randf_range(-EMBER_SPOT_CONE_RAD, EMBER_SPOT_CONE_RAD)
+	var spot_dir := wind_dir.rotated(Vector3.UP, az).normalized()
+	var landing := origin + spot_dir * jump_dist
+	if world_data != null:
+		landing.y = world_data.sample_height(landing.x, landing.z)
+	for t in _things_near(landing, 4.8):
+		if t.flam <= 0.0 or _burning.has(t.key) or t.heat < -0.5:
+			continue
+		t.heat += (0.65 + 0.50 * wind_factor) * t.flam * damp
+		t.heat_at = _clock
+		if t.heat >= 1.0:
+			var skind := str(FIRE_KIND.get(t.kind, "debris"))
+			var nf := _start_fire(t, skind, t.xf.origin, false)
+			if nf != null:
+				_structure_ember_cd = STRUCTURE_EMBER_COOLDOWN_S
+				_ember_spots_total += 1
+				_last_ember_spot = {
+					"source_pos": origin, "spot_pos": nf.pos, "kind": nf.kind,
+					"distance_m": origin.distance_to(nf.pos), "wind_vec": _wind,
+				}
+				_burst("sparks", nf.pos + Vector3.UP * 0.4, spot_dir + Vector3.UP * 0.6, Color(1.0, 0.55, 0.12), 18, 3.6)
+				world_fire_started.emit(nf.pos, nf.kind)
+				ember_spot_ignited.emit(origin, nf.pos, nf.kind, _wind)
+			return
 
 
 func _read_weather() -> void:
 	if not is_instance_valid(weather_ctrl):
+		_wind = Vector3.ZERO
+		_wind_xz = Vector3.ZERO
+		_wind_speed_mps = 0.0
+		_rain = 0.0
 		return
-	var b := weather_ctrl._get_wind_blow_xz()
-	_wind = Vector3(b.x, 0.0, b.y) * weather_ctrl.wind_speed_mph * 0.44704
-	_rain = clampf(weather_ctrl.rain_intensity, 0.0, 1.0)
+	var live_v := Vector3.ZERO
+	if weather_ctrl.has_method("get_live_wind_vector"):
+		var raw_v: Variant = weather_ctrl.call("get_live_wind_vector")
+		if raw_v is Vector3 and (raw_v as Vector3).is_finite():
+			live_v = raw_v as Vector3
+	elif weather_ctrl.has_method("get_wind_direction_xz"):
+		var d2: Variant = weather_ctrl.call("get_wind_direction_xz")
+		var mph_v: Variant = weather_ctrl.get("wind_speed_mph")
+		var mph := float(mph_v) if mph_v != null else 0.0
+		if d2 is Vector2:
+			live_v = Vector3((d2 as Vector2).x, 0.0, (d2 as Vector2).y) * mph * 0.44704
+	elif weather_ctrl.has_method("_get_wind_blow_xz"):
+		var b: Vector2 = weather_ctrl.call("_get_wind_blow_xz")
+		var mph_v: Variant = weather_ctrl.get("wind_speed_mph")
+		var mph := float(mph_v) if mph_v != null else 0.0
+		live_v = Vector3(b.x, 0.0, b.y) * mph * 0.44704
+	_wind = live_v
+	_wind_xz = Vector3(_wind.x, 0.0, _wind.z)
+	_wind_speed_mps = _wind_xz.length()
+	var r_val: Variant = weather_ctrl.get("rain_intensity")
+	_rain = clampf(float(r_val) if r_val != null else 0.0, 0.0, 1.0)
+
+
+func get_live_wind_vector() -> Vector3:
+	_read_weather()
+	return _wind
+
+
+func get_wind_spread_telemetry() -> Dictionary:
+	_read_weather()
+	var dir_xz := (_wind_xz / _wind_speed_mps) if _wind_speed_mps > 0.05 else Vector3.ZERO
+	return {
+		"wind_vector": _wind,
+		"wind_xz": _wind_xz,
+		"wind_speed_mps": _wind_speed_mps,
+		"downwind_dir": dir_xz,
+		"rain_intensity": _rain,
+		"active_fires": _fires.size(),
+		"ember_spots_total": _ember_spots_total,
+		"last_ember_spot": _last_ember_spot.duplicate(),
+	}
 
 
 # ============================================================================== water
@@ -1861,6 +2159,8 @@ func cool_world_fires(origin: Vector3, dir: Vector3, dt: float, nozzle_psi: floa
 		out["hit"] = true
 		out["cooled"] += 1
 		out["steam_pos"] = at
+		if is_instance_valid(_bins_ctrl) and _bins_ctrl.has_method("cool_bins_at"):
+			_bins_ctrl.call("cool_bins_at", at, 3.2, dt)
 		f.steam_debt += dt * 16.0 * cover
 		while f.steam_debt >= 1.0:
 			f.steam_debt -= 1.0
@@ -1967,6 +2267,9 @@ func reset_all() -> void:
 		weather_ctrl.pbot_light_positions = _lamps_before
 	_lamps_before = []
 	_spread_t = 0.0
+	_ember_spots_total = 0
+	_last_ember_spot = {}
+	_structure_ember_cd = 0.0
 	last_label = ""
 
 
@@ -1988,6 +2291,16 @@ func _process(delta: float) -> void:
 				_decals[i].visible = false
 	if not _fires.is_empty() or not _tree_remnants.is_empty():
 		step_fires(delta)
+	elif is_instance_valid(fire_engine):
+		_structure_ember_cd = maxf(0.0, _structure_ember_cd - delta)
+		_spread_t += delta
+		if _spread_t >= SPREAD_TICK:
+			_spread_t = 0.0
+			if bool(fire_engine.get_fire_status().get("active", false)):
+				_read_weather()
+				if _wind_speed_mps >= EMBER_WIND_MIN_MPS and _rain < 0.65:
+					var wdir := _wind_xz / _wind_speed_mps
+					_spread_structure_fire_embers(wdir, clampf(_wind_speed_mps / 7.5, 0.0, 1.85), 1.0 - 0.6 * _rain)
 	if _fires.is_empty() and _tree_remnants.is_empty() and _puffs_live == 0 and not _flames.visible and (_pyro_smoke == null or not _pyro_smoke.visible):
 		return
 	_env_t += delta
@@ -2673,7 +2986,7 @@ func _cut_pole(whole: Mesh) -> Mesh:
 
 
 ## Glass end blown out and the frame leaning over. The bend is in the shader because the model is a single mesh.
-const SHELTER_SHADER: String = "
+const SHELTER_SHADER: String = """
 shader_type spatial;
 render_mode cull_disabled;
 uniform sampler2D albedo_tex : source_color, hint_default_white;
@@ -2694,7 +3007,7 @@ void fragment() {
 	METALLIC = 0.55;
 	ROUGHNESS = 0.45;
 }
-"
+"""
 
 
 func _break_shelter(t: Target, dir: Vector3, speed: float) -> void:
@@ -2750,7 +3063,7 @@ func _step_loose(delta: float) -> void:
 
 # ============================================================================== hydrant geysers
 
-const COLUMN_SHADER: String = "
+const COLUMN_SHADER: String = """
 shader_type spatial;
 render_mode blend_mix, cull_disabled, depth_draw_never, shadows_disabled, specular_schlick_ggx;
 uniform float flow = 1.0;
@@ -2783,7 +3096,7 @@ void fragment() {
 	float ragged = 1.0 - smoothstep(0.70, 1.0, h + (streak - 0.5) * 0.45);
 	ALPHA = clamp(body * ragged * mix(0.75, 1.0, core) * smoothstep(0.0, 0.15, flow), 0.0, 1.0);
 }
-"
+"""
 
 
 func _shear_hydrant(t: Target, dir: Vector3, speed: float) -> void:
@@ -3406,7 +3719,7 @@ func _stamp(at: Vector3, normal: Vector3, size: float, owner: Target) -> void:
 
 # ============================================================================== fire visuals
 
-const CHAR_SHADER: String = "
+const CHAR_SHADER: String = """
 shader_type spatial;
 uniform vec4 paint : source_color = vec4(0.3, 0.3, 0.3, 1.0);
 uniform float metal = 0.3;
@@ -3428,10 +3741,10 @@ void fragment() {
 	ROUGHNESS = mix(0.35, 0.96, c);
 	EMISSION = vec3(1.0, 0.22, 0.02) * c * ember * smoothstep(0.55, 0.95, front) * smoothstep(0.52, 0.70, fine) * 1.6;
 }
-"
+"""
 
 ## V16-1B: Progressive tree trunk & limb charring from bark -> scorched brown -> matte charcoal black with pulsing orange ember fissures.
-const TREE_BARK_CHAR_SHADER: String = "
+const TREE_BARK_CHAR_SHADER: String = """
 shader_type spatial;
 render_mode blend_mix, cull_back;
 uniform sampler2D albedo_tex : source_color, hint_default_white;
@@ -3471,10 +3784,10 @@ void fragment() {
 	METALLIC = 0.0;
 	EMISSION = emit;
 }
-"
+"""
 
 ## V16-1B: Progressive foliage yellowing -> shriveling -> charring black -> glowing burn edge -> burning away to invisible.
-const TREE_FOLIAGE_CHAR_SHADER: String = "
+const TREE_FOLIAGE_CHAR_SHADER: String = """
 shader_type spatial;
 render_mode blend_mix, cull_disabled;
 uniform sampler2D albedo_tex : source_color, hint_default_white;
@@ -3514,10 +3827,10 @@ void fragment() {
 	ALPHA = tex.a;
 	ALPHA_SCISSOR_THRESHOLD = 0.45;
 }
-"
+"""
 
 ## V16-1B: Dark grey ash & glowing orange coal bed left beneath burnt-out trees and props.
-const ASH_BED_SHADER: String = "
+const ASH_BED_SHADER: String = """
 shader_type spatial;
 render_mode blend_mix, cull_disabled, depth_draw_never, shadows_disabled;
 uniform float ash_factor : hint_range(0.0, 1.0) = 0.0;
@@ -3542,7 +3855,7 @@ void fragment() {
 	EMISSION = mix(vec3(1.15, 0.20, 0.02), vec3(2.35, 0.62, 0.06), coals) * coals * pulse;
 	ALPHA = clamp(mask * 0.92, 0.0, 0.95);
 }
-"
+"""
 
 
 func _ensure_tree_burn_shaders() -> void:
@@ -3858,10 +4171,11 @@ func _emit_rising_embers(f: Fire) -> void:
 	if f.fallen_tree != null and is_instance_valid(f.fallen_tree.body):
 		at = f.fallen_tree.body.global_transform * (Vector3.UP * f.fallen_tree.length * _rng.randf_range(0.2, 0.85))
 	var pm := e.process_material as ParticleProcessMaterial
-	var drift := (_wind * 0.35 + Vector3.UP * 2.8)
+	var drift := _wind_xz * 0.68 + Vector3.UP * (2.5 + maxf(_wind.y, 0.0))
 	pm.direction = drift.normalized()
-	pm.initial_velocity_min = 1.6
-	pm.initial_velocity_max = 3.8 + _wind.length() * 0.35
+	pm.gravity = Vector3(_wind_xz.x * 0.42, 1.35 + clampf(_wind.y * 0.3, -0.3, 0.9), _wind_xz.z * 0.42)
+	pm.initial_velocity_min = 1.6 + _wind_speed_mps * 0.22
+	pm.initial_velocity_max = 3.8 + _wind_speed_mps * 0.62
 	e.amount_ratio = clampf(0.35 + 0.65 * f.intensity, 0.25, 1.0)
 	e.global_position = at
 	e.restart()
@@ -4171,7 +4485,7 @@ func _update_environment() -> void:
 	if _pyro_smoke_mat != null:
 		mats.append(_pyro_smoke_mat)
 	for m: ShaderMaterial in mats:
-		m.set_shader_parameter("wind", _wind)
+		m.set_shader_parameter("wind", _wind_xz)
 		if from != null:
 			for p: String in ["sun_dir", "sun_rgb", "ambient_rgb", "haze_rgb", "haze_density"]:
 				var v: Variant = from.get_shader_parameter(p)
@@ -4249,6 +4563,8 @@ func _update_flames() -> void:
 					continue
 				var o := n * 16
 				var h := tall * stage_h_scale * size * (0.65 + 0.5 * h1)
+				var wind_lean := _wind_xz * clampf(0.032 * h, 0.0, 0.42)
+				p += Vector3(wind_lean.x, 0.0, wind_lean.z)
 				_flame_buf[o] = w; _flame_buf[o + 1] = 0.0; _flame_buf[o + 2] = 0.0; _flame_buf[o + 3] = p.x
 				_flame_buf[o + 4] = 0.0; _flame_buf[o + 5] = h; _flame_buf[o + 6] = 0.0; _flame_buf[o + 7] = p.y
 				_flame_buf[o + 8] = 0.0; _flame_buf[o + 9] = 0.0; _flame_buf[o + 10] = w; _flame_buf[o + 11] = p.z

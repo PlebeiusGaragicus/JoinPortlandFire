@@ -1,14 +1,18 @@
 class_name ControlsHelpOverlay
 extends CanvasLayer
-## Studio-grade [?] Field Controls & Gamepad Shortcuts modal overlay for Portland Fire Station 9.
+## Studio-grade [?] V17 Battalion-Chief Field Controls & Gamepad Reference overlay for Portland Fire Station 9 (FMA 09).
 ##
 ## Architectural dark-glass presentation (Cyberpunk 2077 / Battlefield / Far Cry restraint):
 ##   - Full-viewport subtle dark backdrop dimmer (rgba(6, 9, 14, 0.56)) — click outside to close.
-##   - Centered 920 x 610 px matte-charcoal card (HDR-2D safe alpha 0.92), 1 px rgba(255,255,255,0.14)
+##   - Centered 960 x 640 px matte-charcoal card (HDR-2D safe alpha 0.93), 1 px rgba(255,255,255,0.14)
 ##     border, and a thin 2 px PF&R crimson top accent bar.
 ##   - Clean 2-tab pill switcher: KEYBOARD & MOUSE | GAMEPAD / CONTROLLER (Xbox & DualSense).
-##   - 2x2 categorized grid with sculpted miniature keycaps (subtle bottom bevel) and plain-English descriptions.
+##   - 2x2 categorized grid with sculpted miniature keycaps (subtle bottom bevel), live V17 bindings
+##     audited against main.gd / engine9_controller.gd / pump_panel_controller.gd / player_controller.gd,
+##     plus a compact tactical sub-mode footer strip (A171 Pump Panel & Roof Sounding/Vent Ops).
 ##   - Runs with PROCESS_MODE_ALWAYS so it stays responsive if main.gd pauses the SceneTree while open.
+##   - Opens/closes with [?] or [/] (plus [Esc] / click-outside / Gamepad [B]/[○]); intentionally does
+##     NOT hijack [H] (Cycle Q2B/Wail/Yelp/Phaser Siren) or [Shift+H] (Holmatro Jaws of Life).
 ##
 ## Public API:
 ##   signal overlay_toggled(open: bool)
@@ -21,45 +25,49 @@ signal overlay_toggled(open: bool)
 const TAB_KEYBOARD: int = 0
 const TAB_GAMEPAD: int = 1
 
-const CARD_WIDTH: float = 920.0
-const CARD_HEIGHT: float = 610.0
-const VIEWPORT_MARGIN: float = 24.0
-const KEY_COL_WIDTH_KB: float = 96.0
-const KEY_COL_WIDTH_PAD: float = 116.0
-const OPEN_ANIM_SEC: float = 0.13
-const CLOSE_ANIM_SEC: float = 0.09
+const CARD_WIDTH: float = 960.0
+const CARD_HEIGHT: float = 640.0
+const VIEWPORT_MARGIN: float = 20.0
+const KEY_COL_WIDTH_KB: float = 104.0
+const KEY_COL_WIDTH_PAD: float = 118.0
+const OPEN_ANIM_SEC: float = 0.12
+const CLOSE_ANIM_SEC: float = 0.085
 
 # HDR-2D safe palette (all RGB channels <= 0.98 so Metal Forward+ bloom never washes out text)
 const COL_BACKDROP := Color(6.0 / 255.0, 9.0 / 255.0, 14.0 / 255.0, 0.56)
-const COL_CARD_BG := Color(0.055, 0.064, 0.080, 0.92)
+const COL_CARD_BG := Color(0.052, 0.062, 0.078, 0.93)
 const COL_CARD_BORDER := Color(1.0, 1.0, 1.0, 0.14)
 const COL_PFR_CRIMSON := Color(0.84, 0.11, 0.14, 0.96)
-const COL_QUAD_BG := Color(0.036, 0.043, 0.056, 0.88)
-const COL_QUAD_BORDER := Color(1.0, 1.0, 1.0, 0.075)
+const COL_QUAD_BG := Color(0.034, 0.041, 0.054, 0.90)
+const COL_QUAD_BORDER := Color(1.0, 1.0, 1.0, 0.08)
+const COL_FOOTER_BG := Color(0.030, 0.038, 0.052, 0.92)
+const COL_FOOTER_BORDER := Color(1.0, 1.0, 1.0, 0.09)
 const COL_DIVIDER := Color(1.0, 1.0, 1.0, 0.085)
-const COL_SECTION_TICK := Color(0.70, 0.76, 0.85, 0.72)
+const COL_SECTION_TICK := Color(0.70, 0.76, 0.85, 0.76)
+const COL_ACCENT_AMBER := Color(0.95, 0.74, 0.24, 0.95)
+const COL_ACCENT_CYAN := Color(0.32, 0.84, 0.96, 0.95)
 
 const COL_TEXT_TITLE := Color(0.95, 0.96, 0.98, 0.98)
-const COL_TEXT_SECTION := Color(0.86, 0.90, 0.95, 0.96)
-const COL_TEXT_DESC := Color(0.83, 0.87, 0.92, 0.95)
+const COL_TEXT_SECTION := Color(0.88, 0.92, 0.96, 0.97)
+const COL_TEXT_DESC := Color(0.84, 0.88, 0.93, 0.96)
 const COL_TEXT_EMPHASIS := Color(0.97, 0.97, 0.98, 1.0)
-const COL_TEXT_MUTED := Color(0.56, 0.62, 0.71, 0.92)
-const COL_TEXT_SUBTLE := Color(0.66, 0.72, 0.80, 0.90)
+const COL_TEXT_MUTED := Color(0.58, 0.64, 0.73, 0.92)
+const COL_TEXT_SUBTLE := Color(0.68, 0.74, 0.82, 0.92)
 
-const COL_KEYCAP_BG := Color(0.115, 0.132, 0.162, 0.96)
-const COL_KEYCAP_BORDER := Color(0.30, 0.35, 0.43, 0.90)
-const COL_KEYCAP_TEXT := Color(0.94, 0.96, 0.98, 0.98)
+const COL_KEYCAP_BG := Color(0.118, 0.136, 0.168, 0.97)
+const COL_KEYCAP_BORDER := Color(0.32, 0.37, 0.46, 0.92)
+const COL_KEYCAP_TEXT := Color(0.95, 0.97, 0.98, 0.98)
 
-const COL_KEYCAP_ALT_BG := Color(0.076, 0.090, 0.114, 0.94)
-const COL_KEYCAP_ALT_BORDER := Color(0.24, 0.28, 0.35, 0.76)
-const COL_KEYCAP_ALT_TEXT := Color(0.74, 0.80, 0.88, 0.94)
+const COL_KEYCAP_ALT_BG := Color(0.076, 0.090, 0.116, 0.95)
+const COL_KEYCAP_ALT_BORDER := Color(0.24, 0.29, 0.36, 0.78)
+const COL_KEYCAP_ALT_TEXT := Color(0.75, 0.81, 0.89, 0.95)
 
-const COL_KEYCAP_EMG_BG := Color(0.34, 0.072, 0.084, 0.96)
-const COL_KEYCAP_EMG_BORDER := Color(0.84, 0.22, 0.24, 0.88)
+const COL_KEYCAP_EMG_BG := Color(0.36, 0.074, 0.086, 0.97)
+const COL_KEYCAP_EMG_BORDER := Color(0.86, 0.24, 0.26, 0.90)
 const COL_KEYCAP_EMG_TEXT := Color(0.98, 0.96, 0.96, 1.0)
 
-const COL_CTX_BG := Color(0.082, 0.096, 0.120, 0.86)
-const COL_CTX_BORDER := Color(1.0, 1.0, 1.0, 0.12)
+const COL_CTX_BG := Color(0.086, 0.102, 0.130, 0.88)
+const COL_CTX_BORDER := Color(1.0, 1.0, 1.0, 0.13)
 
 const COL_TAB_TRACK_BG := Color(0.028, 0.034, 0.045, 0.94)
 const COL_TAB_TRACK_BORDER := Color(1.0, 1.0, 1.0, 0.09)
@@ -72,20 +80,20 @@ const COL_CLOSE_HOVER_BG := Color(0.128, 0.146, 0.180, 0.96)
 const COL_CLOSE_BORDER := Color(1.0, 1.0, 1.0, 0.12)
 const COL_CLOSE_HOVER_BORDER := Color(1.0, 1.0, 1.0, 0.26)
 
-# Keyboard & Mouse 2x2 Quadrant Data: [top_left, top_right, bottom_left, bottom_right]
+# Keyboard & Mouse 2x2 Quadrant Data (100% audited against main.gd, engine9_controller.gd, player_controller.gd & V17 systems)
 const KB_SECTIONS: Array = [
 	{
-		"title": "MOVEMENT & SEARCH",
+		"title": "MOVEMENT, SEARCH & ROOF OPS",
 		"accent": false,
 		"row_gap": 3,
 		"items": [
-			{"tokens": [{"kind": "key", "text": "WASD"}], "desc": "Move"},
-			{"tokens": [{"kind": "key", "text": "Shift"}], "desc": "Sprint"},
-			{"tokens": [{"kind": "key", "text": "C"}], "desc": "Smoke-Layer Crouch"},
-			{"tokens": [{"kind": "key", "text": "Space"}], "desc": "Jump (2× Aerial)"},
-			{"tokens": [{"kind": "key", "text": "E"}], "desc": "Context Interact (Ladder, Doors, Hose, Victim, Curb Valve)"},
-			{"tokens": [{"kind": "key", "text": "V"}], "desc": "1P–3P Camera (or Wipe SCBA Visor On Air)"},
-			{"tokens": [{"kind": "key", "text": "Shift"}, {"kind": "sep", "text": "+"}, {"kind": "key", "text": "V"}], "desc": "Swap 3P Shoulder"},
+			{"tokens": [{"kind": "key", "text": "WASD"}], "desc": "Move Firefighter · Steer & Drive Apparatus"},
+			{"tokens": [{"kind": "key", "text": "Shift"}], "desc": "Sprint (Foot) · Mach Boost (Aerial)"},
+			{"tokens": [{"kind": "key", "text": "C"}, {"kind": "sep", "text": "/"}, {"kind": "key", "text": "Ctrl"}], "desc": "Smoke-Layer Crouch (Foot) · Center Cab View (Cab)"},
+			{"tokens": [{"kind": "key", "text": "Space"}], "desc": "Jump (2× Aerial Flight) · Air Brake / Handbrake (Cab)"},
+			{"tokens": [{"kind": "key", "text": "E"}], "desc": "Interact: Step-Chocks, 12V Cut, Victims, Ladders, Preconnects, Doors, Hydrant, Lockers", "emphasis": true},
+			{"tokens": [{"kind": "key", "text": "V"}], "desc": "Wipe SCBA Visor (On Air) · 1P / 3P View (Shift+V Shoulder)"},
+			{"tokens": [{"kind": "key", "text": "1–6"}], "desc": "Fast Travel (Stn 9, Cab, Hawthorne, Laurelhurst, Tabor, Park)"},
 		],
 	},
 	{
@@ -93,48 +101,45 @@ const KB_SECTIONS: Array = [
 		"accent": true,
 		"row_gap": 3,
 		"items": [
-			{"tokens": [{"kind": "tag", "text": "HOLD"}, {"kind": "key", "text": "O"}], "desc": "Don / Doff SCBA Mask (1P On Air)"},
-			{"tokens": [{"kind": "emg", "text": "M"}], "desc": "MAYDAY Live Mic Radio (LUNAR)", "emphasis": true},
-			{"tokens": [{"kind": "key", "text": "Shift"}, {"kind": "sep", "text": "+"}, {"kind": "key", "text": "M"}], "desc": "Manual PASS Panic Alarm"},
-			{"tokens": [{"kind": "key", "text": "T"}], "desc": "FLIR K65 Thermal Camera"},
-			{"tokens": [{"kind": "key", "text": "Z"}], "desc": "MSA ALTAIR 4XR 4-Gas Detector"},
-			{"tokens": [{"kind": "key", "text": "B"}], "desc": "Turnouts"},
-			{"tokens": [{"kind": "key", "text": "Shift"}, {"kind": "sep", "text": "+"}, {"kind": "key", "text": "B"}], "desc": "Helmet Rank"},
-			{"tokens": [{"kind": "key", "text": "I"}], "desc": "Firehouse Gear & Shift Menu"},
+			{"tokens": [{"kind": "tag", "text": "HOLD"}, {"kind": "key", "text": "O"}], "desc": "Don / Doff 3M Scott SCBA Mask (1P On Air · 4500 PSI)", "emphasis": true},
+			{"tokens": [{"kind": "emg", "text": "M"}], "desc": "MAYDAY Live Mic Radio (LUNAR + Auto RIT)", "emphasis": true},
+			{"tokens": [{"kind": "key", "text": "Shift"}, {"kind": "sep", "text": "+"}, {"kind": "key", "text": "M"}], "desc": "Manual PASS Panic Full Alarm"},
+			{"tokens": [{"kind": "key", "text": "T"}], "desc": "NFPA 1801 FLIR K65 Thermal Camera (PiP / Fullscreen)"},
+			{"tokens": [{"kind": "key", "text": "Z"}], "desc": "MSA ALTAIR 4XR 4-Gas Detector (Foot) · Wipers (Cab)"},
+			{"tokens": [{"kind": "key", "text": "B"}], "desc": "Turnout Gear (Shift+B: Cycle Helmet Rank)"},
+			{"tokens": [{"kind": "key", "text": "J"}], "desc": "Turnout Flashlight (Foot) · Hold Grover Air Horn (Cab)"},
+			{"tokens": [{"kind": "key", "text": "I"}], "desc": "Firehouse Gear, Crew Role & 24-Hr Shift Menu"},
 		],
 	},
 	{
-		"title": "ENGINE 9 & PUMP OPS",
-		"accent": false,
-		"row_gap": 3,
-		"items": [
-			{"tokens": [{"kind": "key", "text": "F"}], "desc": "Board / Drive Engine 9"},
-			{"tokens": [{"kind": "key", "text": "P"}], "desc": "Direct 3D Side Pump Panel (or Pump Gear in Cab)"},
-			{"tokens": [{"kind": "key", "text": "L"}], "desc": "Code-3 Emergency Strobes"},
-			{"tokens": [{"kind": "key", "text": "H"}], "desc": "Cycle Siren"},
-			{"tokens": [{"kind": "key", "text": "Space"}], "desc": "Air Horn"},
-			{"tokens": [{"kind": "key", "text": "K"}], "desc": "Headlights"},
-			{"tokens": [{"kind": "key", "text": "G"}], "desc": "Bay 1 Overhead Door"},
-			{"tokens": [{"kind": "key", "text": "Z"}, {"kind": "ctx", "text": "CAB"}], "desc": "Wipers"},
-		],
-	},
-	{
-		"title": "TACTICAL, TOOLS & HUD",
+		"title": "ENGINE 9 (A171) & WATEROUS PUMP OPS",
 		"accent": false,
 		"row_gap": 2,
 		"items": [
-			{"tokens": [{"kind": "key", "text": "LMB"}], "desc": "Use Tool / Spray Hose"},
-			{"tokens": [{"kind": "key", "text": "Q"}], "desc": "Stow / Drop Tool"},
-			{"tokens": [{"kind": "key", "text": "Shift"}, {"kind": "sep", "text": "+"}, {"kind": "key", "text": "H"}], "desc": "Holmatro Jaws of Life"},
-			{"tokens": [{"kind": "key", "text": "`"}, {"kind": "sep", "text": "/"}, {"kind": "key", "text": ","}], "desc": "Incident Command Orders Wheel"},
-			{"tokens": [{"kind": "key", "text": "N"}], "desc": "BOEC 911 Dispatch CAD"},
-			{"tokens": [{"kind": "key", "text": "F3"}], "desc": "Toggle Minimap Radar"},
-			{"tokens": [{"kind": "key", "text": "F4"}], "desc": "Chief 360° Reading Smoke VVDC"},
-			{"tokens": [{"kind": "key", "text": "F8"}], "desc": "PF&R Service Record"},
-			{"tokens": [{"kind": "key", "text": "F9"}], "desc": "Photo Mode"},
-			{"tokens": [{"kind": "key", "text": "F1"}], "desc": "Hide All HUD"},
-			{"tokens": [{"kind": "key", "text": "R"}], "desc": "Reset Scene"},
-			{"tokens": [{"kind": "key", "text": "?"}], "desc": "Controls Overlay"},
+			{"tokens": [{"kind": "key", "text": "F"}], "desc": "Board / Exit Engine 9 (Pierce Enforcer A171)", "emphasis": true},
+			{"tokens": [{"kind": "key", "text": "P"}], "desc": "500-Gal Waterous A171 3D Pump Panel (Foot) · Pump Gear (Cab)", "emphasis": true},
+			{"tokens": [{"kind": "key", "text": "Shift"}, {"kind": "sep", "text": "+"}, {"kind": "key", "text": "L"}], "desc": "Officer-Side Hydraulic Zico Ladder Rack (24' Ext, 14' Roof, Hooks)", "emphasis": true},
+			{"tokens": [{"kind": "key", "text": "L"}], "desc": "Code-3 Whelen Emergency Strobes & Opticom"},
+			{"tokens": [{"kind": "key", "text": "H"}], "desc": "Cycle Siren (Federal Q2B Growler / Wail / Yelp / Phaser)"},
+			{"tokens": [{"kind": "tag", "text": "HOLD"}, {"kind": "key", "text": "J"}, {"kind": "ctx", "text": "CAB"}], "desc": "Grover Stuttertone Dual-Trumpet Air Horn"},
+			{"tokens": [{"kind": "key", "text": "K"}, {"kind": "sep", "text": "/"}, {"kind": "key", "text": "G"}], "desc": "High-Beam Headlights (K) · Bay 1 Door / Close Bay (G)"},
+			{"tokens": [{"kind": "key", "text": "R"}], "desc": "Apparatus Recovery & Repair (Cab) · Revive / Quarters (Foot)"},
+		],
+	},
+	{
+		"title": "TOOLS, EXTRICATION, COMMAND & AAR",
+		"accent": false,
+		"row_gap": 2,
+		"items": [
+			{"tokens": [{"kind": "tag", "text": "HOLD"}, {"kind": "key", "text": "Tab"}], "desc": "Quick Tool & Ops Radial Wheel (Space / Scroll: Switch Page)", "emphasis": true},
+			{"tokens": [{"kind": "key", "text": "LMB"}], "desc": "Use Tool · Force Locked Door · Spray Hose · Holmatro Spread"},
+			{"tokens": [{"kind": "key", "text": "Q"}], "desc": "Stow / Drop Equipped Tool"},
+			{"tokens": [{"kind": "key", "text": "Shift"}, {"kind": "sep", "text": "+"}, {"kind": "key", "text": "H"}], "desc": "Holmatro Pentheon Jaws ([E] at Wreck: Step-Chocks & 12V Cut)"},
+			{"tokens": [{"kind": "key", "text": "Y"}], "desc": "Deploy Scene Safety Cones / Flares / Tape (Cab: Pump Gear)"},
+			{"tokens": [{"kind": "key", "text": "`"}, {"kind": "sep", "text": "/"}, {"kind": "key", "text": ","}], "desc": "Incident Command Radio Orders Wheel (Crew / 2nd Alarm)"},
+			{"tokens": [{"kind": "key", "text": "N"}], "desc": "BOEC 911 Dispatch CAD · X / Shift+X: Stage MVC Wreck"},
+			{"tokens": [{"kind": "key", "text": "F4"}, {"kind": "sep", "text": "/"}, {"kind": "key", "text": "F8"}], "desc": "Chief 360° Reading Smoke VVDC (F4) · NFPA 1410 Chief AAR (F8)", "emphasis": true},
+			{"tokens": [{"kind": "key", "text": "F3"}, {"kind": "sep", "text": "/"}, {"kind": "key", "text": "F9"}], "desc": "Minimap Radar (F3) · Photo Mode (F9) · F1 HUD · ? Controls"},
 		],
 	},
 ]
@@ -142,62 +147,67 @@ const KB_SECTIONS: Array = [
 # Gamepad / Controller 2x2 Quadrant Data (exact DualSense + Xbox bindings from RadialWheelAndGamepad / Player / Engine 9)
 const PAD_SECTIONS: Array = [
 	{
-		"title": "MOVEMENT & ON-FOOT",
+		"title": "MOVEMENT & ON-FOOT SEARCH",
 		"accent": false,
 		"row_gap": 4,
 		"items": [
-			{"tokens": [{"kind": "key", "text": "LS"}], "desc": "Move Firefighter"},
+			{"tokens": [{"kind": "key", "text": "LS"}], "desc": "Move Firefighter / Climb Ladder"},
 			{"tokens": [{"kind": "key", "text": "RS"}], "desc": "Look / Aim Camera"},
 			{"tokens": [{"kind": "key", "text": "L3"}], "desc": "Sprint Toggle"},
-			{"tokens": [{"kind": "key", "text": "A"}, {"kind": "alt", "text": "✕", "symbol": true}], "desc": "Jump (2× Aerial Flight)"},
+			{"tokens": [{"kind": "key", "text": "A"}, {"kind": "alt", "text": "✕", "symbol": true}], "desc": "Jump (2× Aerial Flight) · Revive When Downed"},
 			{"tokens": [{"kind": "key", "text": "B"}, {"kind": "alt", "text": "○", "symbol": true}], "desc": "Smoke-Layer Crouch (Hold: Stow / Drop Tool)"},
-			{"tokens": [{"kind": "key", "text": "X"}, {"kind": "alt", "text": "□", "symbol": true}], "desc": "Context Interact (Ladder, Doors, Hose, Victim)"},
+			{"tokens": [{"kind": "key", "text": "X"}, {"kind": "alt", "text": "□", "symbol": true}], "desc": "Interact (Step-Chocks, Victims, Ladders, Hose, Doors, Lockers)", "emphasis": true},
 			{"tokens": [{"kind": "key", "text": "R3"}], "desc": "1P–3P Camera View"},
 		],
 	},
 	{
-		"title": "RADIAL WHEEL, SCBA & TOOLS",
+		"title": "TOOL RADIAL, SCBA & TACTICAL",
 		"accent": true,
 		"row_gap": 4,
 		"items": [
-			{"tokens": [{"kind": "tag", "text": "HOLD"}, {"kind": "key", "text": "LB"}, {"kind": "alt", "text": "L1"}], "desc": "Radial Action Wheel (Aim RS, Release)", "emphasis": true},
-			{"tokens": [{"kind": "key", "text": "RB"}, {"kind": "alt", "text": "R1"}], "desc": "Toggle Scott SCBA Air (On Foot)"},
-			{"tokens": [{"kind": "key", "text": "RT"}, {"kind": "alt", "text": "R2"}], "desc": "Use Equipped Tool / Spray Hose"},
+			{"tokens": [{"kind": "tag", "text": "HOLD"}, {"kind": "key", "text": "LB"}, {"kind": "alt", "text": "L1"}], "desc": "Quick Tool & Ops Radial (Aim RS · RB/R1 Page · Release)", "emphasis": true},
+			{"tokens": [{"kind": "key", "text": "RB"}, {"kind": "alt", "text": "R1"}], "desc": "3M Scott SCBA On / Off Air (On Foot)"},
+			{"tokens": [{"kind": "key", "text": "RT"}, {"kind": "alt", "text": "R2"}], "desc": "Use Tool / Force Door / Spray Hose / Holmatro Spread"},
 			{"tokens": [{"kind": "key", "text": "LT"}, {"kind": "alt", "text": "L2"}], "desc": "Fine Aim / Nozzle Precision"},
-			{"tokens": [{"kind": "key", "text": "D-Up"}], "desc": "FLIR K65 Thermal Camera (On Foot)"},
-			{"tokens": [{"kind": "key", "text": "Start"}, {"kind": "alt", "text": "Opt"}], "desc": "Firehouse Gear & Crew Role Menu"},
+			{"tokens": [{"kind": "key", "text": "D-Up"}], "desc": "NFPA 1801 FLIR K65 Thermal Camera (On Foot)"},
+			{"tokens": [{"kind": "key", "text": "Start"}, {"kind": "alt", "text": "Opt"}], "desc": "Firehouse Gear, Crew Role & Shift Menu"},
 			{"tokens": [{"kind": "key", "text": "Back"}, {"kind": "alt", "text": "Create"}], "desc": "Toggle Tactical Minimap Radar"},
 		],
 	},
 	{
-		"title": "ENGINE 9 & APPARATUS OPS",
+		"title": "ENGINE 9 (A171) & APPARATUS OPS",
 		"accent": false,
 		"row_gap": 4,
 		"items": [
-			{"tokens": [{"kind": "key", "text": "Y"}, {"kind": "alt", "text": "△", "symbol": true}], "desc": "Board / Drive Engine 9", "emphasis": true},
+			{"tokens": [{"kind": "key", "text": "Y"}, {"kind": "alt", "text": "△", "symbol": true}], "desc": "Board / Exit Engine 9 (Pierce Enforcer A171)", "emphasis": true},
 			{"tokens": [{"kind": "key", "text": "RT"}, {"kind": "alt", "text": "R2"}], "desc": "Throttle (Accelerate)"},
 			{"tokens": [{"kind": "key", "text": "LT"}, {"kind": "alt", "text": "L2"}], "desc": "Service Brake / Reverse"},
 			{"tokens": [{"kind": "key", "text": "LS"}], "desc": "Steer Apparatus"},
-			{"tokens": [{"kind": "key", "text": "A"}, {"kind": "alt", "text": "✕", "symbol": true}], "desc": "Air Brake / Handbrake"},
-			{"tokens": [{"kind": "key", "text": "L3"}], "desc": "Grover Air Horn Blast"},
-			{"tokens": [{"kind": "key", "text": "RB"}, {"kind": "alt", "text": "R1"}], "desc": "Cycle Siren (Wail / Yelp / Phaser)"},
+			{"tokens": [{"kind": "key", "text": "A"}, {"kind": "alt", "text": "✕", "symbol": true}], "desc": "Air Brake / Parking Handbrake"},
+			{"tokens": [{"kind": "key", "text": "L3"}], "desc": "Grover Stuttertone Air Horn Blast"},
+			{"tokens": [{"kind": "key", "text": "RB"}, {"kind": "alt", "text": "R1"}], "desc": "Cycle Siren (Q2B Growler / Wail / Yelp / Phaser)"},
 		],
 	},
 	{
-		"title": "D-PAD COMMAND & DISPATCH",
+		"title": "D-PAD COMMAND, PUMP & DISPATCH",
 		"accent": false,
 		"row_gap": 4,
 		"items": [
 			{"tokens": [{"kind": "key", "text": "D-Down"}], "desc": "BOEC 911 Dispatch CAD Console"},
-			{"tokens": [{"kind": "key", "text": "D-Up"}], "desc": "Code-3 Strobes / Siren (Cab) · TIC (Foot)"},
-			{"tokens": [{"kind": "key", "text": "D-Left"}], "desc": "Incident Command Orders Wheel"},
-			{"tokens": [{"kind": "key", "text": "D-Right"}], "desc": "3D Side Pump Panel (Rig) / Bay 1 Door"},
-			{"tokens": [{"kind": "tag", "text": "TAP"}, {"kind": "key", "text": "X"}, {"kind": "alt", "text": "□", "symbol": true}], "desc": "Bay 1 Overhead Door (In Cab at Station)"},
-			{"tokens": [{"kind": "tag", "text": "HOLD"}, {"kind": "key", "text": "LB"}, {"kind": "alt", "text": "L1"}], "desc": "Cab Wheel (Siren, Strobes, Wipers, Beams)"},
+			{"tokens": [{"kind": "key", "text": "D-Up"}], "desc": "Code-3 Strobes (Cab) · FLIR K65 TIC (Foot)"},
+			{"tokens": [{"kind": "key", "text": "D-Left"}], "desc": "Incident Command Radio Orders Wheel"},
+			{"tokens": [{"kind": "key", "text": "D-Right"}], "desc": "Waterous A171 3D Pump Panel (Rig) / Bay 1 Door"},
+			{"tokens": [{"kind": "tag", "text": "TAP"}, {"kind": "key", "text": "X"}, {"kind": "alt", "text": "□", "symbol": true}], "desc": "Bay 1 Overhead Door (In Cab at Station 9)"},
+			{"tokens": [{"kind": "tag", "text": "HOLD"}, {"kind": "key", "text": "LB"}, {"kind": "alt", "text": "L1"}], "desc": "Cab Wheel (Q2B, Strobes, Air Horn, Pump, Wipers, Beams)"},
 			{"tokens": [{"kind": "key", "text": "Back"}, {"kind": "alt", "text": "Create"}], "desc": "Toggle Minimap Radar"},
 		],
 	},
 ]
+
+const FOOTER_KB_LEFT: String = "WATEROUS A171 PUMP [P]:  [Q] Quick-Charge · [1–8] Tank / Hydrant / Lines · [↑/↓] PSI · [F] Foam · [G] Governor"
+const FOOTER_KB_RIGHT: String = "ROOF OPS: Walk w/ Axe / Halligan / NY Hook = Auto Sound · [LMB]/[E] Vertical Vent & 14' Roof Ladder"
+const FOOTER_PAD_LEFT: String = "A171 PUMP PANEL:  [X/□] Quick-Charge · [A/✕] Activate Valve · [LS/D-Pad] Select · [B/○] Step Back"
+const FOOTER_PAD_RIGHT: String = "QUICK TOOL RADIAL:  Hold [LB/L1] + Aim [RS] · [RB/R1] Flip Tools / Ops Page · [B/○] Cancel"
 
 var external_modal_open: bool = false
 var hotkey_enabled: bool = true
@@ -217,6 +227,7 @@ var _font_keycap: Font = null
 var _style_card: StyleBoxFlat = null
 var _style_accent_bar: StyleBoxFlat = null
 var _style_quad: StyleBoxFlat = null
+var _style_footer: StyleBoxFlat = null
 var _style_keycap: StyleBoxFlat = null
 var _style_keycap_alt: StyleBoxFlat = null
 var _style_keycap_emg: StyleBoxFlat = null
@@ -242,6 +253,8 @@ var _tab_hint_label: Label = null
 var _kb_grid: VBoxContainer = null
 var _pad_grid: VBoxContainer = null
 var _grid_scroll: ScrollContainer = null
+var _footer_left_lbl: Label = null
+var _footer_right_lbl: Label = null
 
 
 func _init() -> void:
@@ -465,10 +478,20 @@ func _init_styles() -> void:
 	_style_quad.border_color = COL_QUAD_BORDER
 	_style_quad.set_border_width_all(1)
 	_style_quad.set_corner_radius_all(4)
-	_style_quad.content_margin_left = 13
-	_style_quad.content_margin_right = 13
-	_style_quad.content_margin_top = 8
-	_style_quad.content_margin_bottom = 8
+	_style_quad.content_margin_left = 12
+	_style_quad.content_margin_right = 12
+	_style_quad.content_margin_top = 7
+	_style_quad.content_margin_bottom = 7
+
+	_style_footer = StyleBoxFlat.new()
+	_style_footer.bg_color = COL_FOOTER_BG
+	_style_footer.border_color = COL_FOOTER_BORDER
+	_style_footer.set_border_width_all(1)
+	_style_footer.set_corner_radius_all(4)
+	_style_footer.content_margin_left = 12
+	_style_footer.content_margin_right = 12
+	_style_footer.content_margin_top = 5
+	_style_footer.content_margin_bottom = 5
 
 	_style_keycap = _make_keycap_style(COL_KEYCAP_BG, COL_KEYCAP_BORDER, 6, 0)
 	_style_keycap_alt = _make_keycap_style(COL_KEYCAP_ALT_BG, COL_KEYCAP_ALT_BORDER, 5, 0)
@@ -625,16 +648,16 @@ func _ensure_ui() -> void:
 	margin.name = "CardMargin"
 	margin.set_anchors_preset(Control.PRESET_FULL_RECT)
 	margin.offset_top = 3.0
-	margin.add_theme_constant_override("margin_left", 22)
-	margin.add_theme_constant_override("margin_right", 22)
-	margin.add_theme_constant_override("margin_top", 12)
-	margin.add_theme_constant_override("margin_bottom", 12)
+	margin.add_theme_constant_override("margin_left", 20)
+	margin.add_theme_constant_override("margin_right", 20)
+	margin.add_theme_constant_override("margin_top", 10)
+	margin.add_theme_constant_override("margin_bottom", 10)
 	margin.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	_card_frame.add_child(margin)
 
 	var main_vbox := VBoxContainer.new()
 	main_vbox.name = "MainColumn"
-	main_vbox.add_theme_constant_override("separation", 7)
+	main_vbox.add_theme_constant_override("separation", 6)
 	main_vbox.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	margin.add_child(main_vbox)
 
@@ -664,13 +687,15 @@ func _ensure_ui() -> void:
 	tab_stack.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	_grid_scroll.add_child(tab_stack)
 
-	_kb_grid = _build_quadrant_grid(KB_SECTIONS, KEY_COL_WIDTH_KB, 0.84, 1.16)
+	_kb_grid = _build_quadrant_grid(KB_SECTIONS, KEY_COL_WIDTH_KB, 0.90, 1.10)
 	_kb_grid.name = "KeyboardMouseGrid"
 	tab_stack.add_child(_kb_grid)
 
 	_pad_grid = _build_quadrant_grid(PAD_SECTIONS, KEY_COL_WIDTH_PAD, 1.0, 1.0)
 	_pad_grid.name = "GamepadControllerGrid"
 	tab_stack.add_child(_pad_grid)
+
+	main_vbox.add_child(_build_footer_strip())
 
 	_apply_tab_state()
 
@@ -683,7 +708,7 @@ func _build_header_row() -> HBoxContainer:
 
 	var title := Label.new()
 	title.name = "TitleLabel"
-	title.text = "PORTLAND FIRE STATION 9 — FIELD CONTROLS"
+	title.text = "PORTLAND FIRE STATION 9 (FMA 09) — V17 FIELD CONTROLS"
 	title.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	title.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
 	title.clip_text = true
@@ -763,6 +788,42 @@ func _build_tab_bar() -> HBoxContainer:
 	return bar
 
 
+func _build_footer_strip() -> PanelContainer:
+	var panel := PanelContainer.new()
+	panel.name = "TacticalSubModeFooter"
+	panel.add_theme_stylebox_override("panel", _style_footer)
+	panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
+
+	var vbox := VBoxContainer.new()
+	vbox.add_theme_constant_override("separation", 2)
+	vbox.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	panel.add_child(vbox)
+
+	_footer_left_lbl = Label.new()
+	_footer_left_lbl.name = "FooterLine1"
+	_footer_left_lbl.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_footer_left_lbl.clip_text = true
+	_footer_left_lbl.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	_footer_left_lbl.add_theme_font_override("font", _font_body)
+	_footer_left_lbl.add_theme_font_size_override("font_size", 11)
+	_footer_left_lbl.add_theme_color_override("font_color", COL_ACCENT_CYAN)
+	_footer_left_lbl.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	vbox.add_child(_footer_left_lbl)
+
+	_footer_right_lbl = Label.new()
+	_footer_right_lbl.name = "FooterLine2"
+	_footer_right_lbl.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_footer_right_lbl.clip_text = true
+	_footer_right_lbl.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	_footer_right_lbl.add_theme_font_override("font", _font_body)
+	_footer_right_lbl.add_theme_font_size_override("font_size", 11)
+	_footer_right_lbl.add_theme_color_override("font_color", COL_ACCENT_AMBER)
+	_footer_right_lbl.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	vbox.add_child(_footer_right_lbl)
+
+	return panel
+
+
 func _make_tab_button(label_text: String, tab_index: int) -> Button:
 	var btn := Button.new()
 	btn.text = label_text
@@ -805,7 +866,11 @@ func _apply_tab_state() -> void:
 	if _pad_tab_accent != null:
 		_pad_tab_accent.visible = not kb_active
 	if _tab_hint_label != null:
-		_tab_hint_label.text = "TAB TO SWITCH  ·  DUALSENSE & XBOX SUPPORTED" if kb_active else "XBOX / DUALSENSE BINDINGS  ·  LB / RB TO SWITCH"
+		_tab_hint_label.text = "TAB / ARROWS TO SWITCH  ·  DUALSENSE & XBOX SUPPORTED" if kb_active else "XBOX / DUALSENSE BINDINGS  ·  LB / RB TO SWITCH  ·  B / ○ CLOSE"
+	if _footer_left_lbl != null:
+		_footer_left_lbl.text = FOOTER_KB_LEFT if kb_active else FOOTER_PAD_LEFT
+	if _footer_right_lbl != null:
+		_footer_right_lbl.text = FOOTER_KB_RIGHT if kb_active else FOOTER_PAD_RIGHT
 	if _grid_scroll != null:
 		_grid_scroll.scroll_vertical = 0
 
@@ -827,14 +892,14 @@ func _build_quadrant_grid(sections: Array, key_col_width: float, top_ratio: floa
 	var root_box := VBoxContainer.new()
 	root_box.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	root_box.size_flags_vertical = Control.SIZE_EXPAND_FILL
-	root_box.add_theme_constant_override("separation", 10)
+	root_box.add_theme_constant_override("separation", 8)
 	root_box.mouse_filter = Control.MOUSE_FILTER_IGNORE
 
 	var top_row := HBoxContainer.new()
 	top_row.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	top_row.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	top_row.size_flags_stretch_ratio = top_ratio
-	top_row.add_theme_constant_override("separation", 12)
+	top_row.add_theme_constant_override("separation", 10)
 	top_row.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	top_row.add_child(_build_category_card(sections[0] as Dictionary, key_col_width))
 	top_row.add_child(_build_category_card(sections[1] as Dictionary, key_col_width))
@@ -844,7 +909,7 @@ func _build_quadrant_grid(sections: Array, key_col_width: float, top_ratio: floa
 	bottom_row.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	bottom_row.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	bottom_row.size_flags_stretch_ratio = bottom_ratio
-	bottom_row.add_theme_constant_override("separation", 12)
+	bottom_row.add_theme_constant_override("separation", 10)
 	bottom_row.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	bottom_row.add_child(_build_category_card(sections[2] as Dictionary, key_col_width))
 	bottom_row.add_child(_build_category_card(sections[3] as Dictionary, key_col_width))
@@ -911,13 +976,13 @@ func _build_category_card(section: Dictionary, key_col_width: float) -> PanelCon
 func _build_binding_row(entry: Dictionary, key_col_width: float) -> HBoxContainer:
 	var row := HBoxContainer.new()
 	row.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	row.add_theme_constant_override("separation", 10)
+	row.add_theme_constant_override("separation", 9)
 	row.mouse_filter = Control.MOUSE_FILTER_IGNORE
 
 	var keys_box := HBoxContainer.new()
 	keys_box.custom_minimum_size = Vector2(key_col_width, 0.0)
 	keys_box.size_flags_vertical = Control.SIZE_SHRINK_CENTER
-	keys_box.add_theme_constant_override("separation", 4)
+	keys_box.add_theme_constant_override("separation", 3)
 	keys_box.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	row.add_child(keys_box)
 
@@ -950,7 +1015,7 @@ func _build_binding_row(entry: Dictionary, key_col_width: float) -> HBoxContaine
 	desc.size_flags_vertical = Control.SIZE_SHRINK_CENTER
 	desc.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	desc.add_theme_font_override("font", _font_body_bold if is_emph else _font_body)
-	desc.add_theme_font_size_override("font_size", 12)
+	desc.add_theme_font_size_override("font_size", 11)
 	desc.add_theme_color_override("font_color", COL_TEXT_EMPHASIS if is_emph else COL_TEXT_DESC)
 	desc.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	row.add_child(desc)

@@ -82,6 +82,7 @@ var _cell_signposts: Dictionary = {}   # Vector2i -> Array of [gx, gy, gz]      
 var _cell_trafpoles: Dictionary = {}   # Vector2i -> Array of [gx, gy, gz]              (TriMet stops, gantries)
 var _cell_porch_steps: Dictionary = {} # Vector2i -> Array of [Transform3D, Vector3]    (Layer-1 residential porch stair colliders)
 var _porch_step_collider_count: int = 0
+var _exclusion_rects: Array[Rect2] = [] # Hero footprints (world XZ): no trunk, pole, hydrant or sign collider inside. See add_exclusion_rect()
 
 var _loaded_cells: Dictionary = {}    # Vector2i -> Node3D
 var _last_cell: Vector2i = Vector2i(999999, 999999)
@@ -177,35 +178,35 @@ func setup_from_instances(data: Dictionary, st9_z0: float) -> void:
 	for w in data.get("walkin_colliders", []):
 		_put(_cell_walkins, float(w[0]), float(w[1]), w)
 	for t in data.get("conifers", []):
-		_put(_cell_trunks, float(t[0]), float(t[2]), [float(t[0]), float(t[1]), float(t[2])])
+		_put_prop(_cell_trunks, float(t[0]), float(t[2]), [float(t[0]), float(t[1]), float(t[2])])
 	for t in data.get("broadleaves", []):
-		_put(_cell_trunks, float(t[0]), float(t[2]), [float(t[0]), float(t[1]), float(t[2])])
+		_put_prop(_cell_trunks, float(t[0]), float(t[2]), [float(t[0]), float(t[1]), float(t[2])])
 	for p in data.get("streetlights", []):
-		_put(_cell_poles, float(p[0]), float(p[2]), [float(p[0]), float(p[1]), float(p[2])])
+		_put_prop(_cell_poles, float(p[0]), float(p[2]), [float(p[0]), float(p[1]), float(p[2])])
 	for h in data.get("hydrants_3d", []):
-		_put(_cell_hydrants, float(h[0]), float(h[2]), [float(h[0]), float(h[1]), float(h[2])])
+		_put_prop(_cell_hydrants, float(h[0]), float(h[2]), [float(h[0]), float(h[1]), float(h[2])])
 	# V15 SOLID POLES & SIGNS: every PGE power pole, PBOT sign, TriMet stop & signal gantry gets a Layer-5 cylinder.
 	for p in data.get("power_poles", []):
 		if typeof(p) == TYPE_ARRAY and (p as Array).size() >= 3:
-			_put(_cell_powerpoles, float(p[0]), float(p[2]), [float(p[0]), float(p[1]), float(p[2])])
+			_put_prop(_cell_powerpoles, float(p[0]), float(p[2]), [float(p[0]), float(p[1]), float(p[2])])
 	for s in data.get("signs_stop", []):
 		if typeof(s) == TYPE_ARRAY and (s as Array).size() >= 3:
-			_put(_cell_signposts, float(s[0]), float(s[2]), [float(s[0]), float(s[1]), float(s[2])])
+			_put_prop(_cell_signposts, float(s[0]), float(s[2]), [float(s[0]), float(s[1]), float(s[2])])
 	for s in data.get("signs_speed20", []):
 		if typeof(s) == TYPE_ARRAY and (s as Array).size() >= 3:
-			_put(_cell_signposts, float(s[0]), float(s[2]), [float(s[0]), float(s[1]), float(s[2])])
+			_put_prop(_cell_signposts, float(s[0]), float(s[2]), [float(s[0]), float(s[1]), float(s[2])])
 	for s in data.get("signs_pedbike", []):
 		if typeof(s) == TYPE_ARRAY and (s as Array).size() >= 3:
-			_put(_cell_signposts, float(s[0]), float(s[2]), [float(s[0]), float(s[1]), float(s[2])])
+			_put_prop(_cell_signposts, float(s[0]), float(s[2]), [float(s[0]), float(s[1]), float(s[2])])
 	for s in data.get("signs_streetname", []):
 		if typeof(s) == TYPE_ARRAY and (s as Array).size() >= 3:
-			_put(_cell_signposts, float(s[0]), float(s[2]), [float(s[0]), float(s[1]), float(s[2])])
+			_put_prop(_cell_signposts, float(s[0]), float(s[2]), [float(s[0]), float(s[1]), float(s[2])])
 	for p in data.get("trimet_poles", []):
 		if typeof(p) == TYPE_ARRAY and (p as Array).size() >= 3:
-			_put(_cell_trafpoles, float(p[0]), float(p[2]), [float(p[0]), float(p[1]), float(p[2])])
+			_put_prop(_cell_trafpoles, float(p[0]), float(p[2]), [float(p[0]), float(p[1]), float(p[2])])
 	for p in data.get("signal_gantries", []):
 		if typeof(p) == TYPE_ARRAY and (p as Array).size() >= 3:
-			_put(_cell_trafpoles, float(p[0]), float(p[2]), [float(p[0]), float(p[1]), float(p[2])])
+			_put_prop(_cell_trafpoles, float(p[0]), float(p[2]), [float(p[0]), float(p[1]), float(p[2])])
 
 	# Precompute exact door placements, harmonize nested overlapping OBB roofs, and keep doorways clear!
 	var cleared_props := 0
@@ -279,6 +280,59 @@ func _put(dict: Dictionary, x: float, z: float, rec) -> void:
 	if not dict.has(key):
 		dict[key] = []
 	dict[key].append(rec)
+
+
+## _put() for everything that gets a Layer-5 collider: skips records inside an exclusion rect.
+func _put_prop(dict: Dictionary, x: float, z: float, rec: Array) -> void:
+	if not _is_excluded(x, z):
+		_put(dict, x, z, rec)
+
+
+func _is_excluded(x: float, z: float) -> bool:
+	var p := Vector2(x, z)
+	for r in _exclusion_rects:
+		if r.has_point(p):
+			return true
+	return false
+
+
+## Keeps tree, streetlight, hydrant, power-pole, sign-post and transit-pole colliders out of `rect` (world XZ), now and for
+## records indexed later. Called by PortlandV16HeroLandmarks for every mounted hero footprint. Buildings, walk-in doors
+## and porch steps are not touched.
+func add_exclusion_rect(rect: Rect2) -> void:
+	if rect.size.x <= 0.0 or rect.size.y <= 0.0 or _exclusion_rects.has(rect):
+		return
+	_exclusion_rects.append(rect)
+	for cx in range(floori(rect.position.x / CELL_SIZE), floori(rect.end.x / CELL_SIZE) + 1):
+		for cz in range(floori(rect.position.y / CELL_SIZE), floori(rect.end.y / CELL_SIZE) + 1):
+			var key := Vector2i(cx, cz)
+			var changed := false
+			for dict: Dictionary in [_cell_trunks, _cell_poles, _cell_hydrants,
+					_cell_powerpoles, _cell_signposts, _cell_trafpoles]:
+				if not dict.has(key):
+					continue
+				var src: Array = dict[key]
+				var kept: Array = src.filter(func(rec: Array) -> bool:
+					return not rect.has_point(Vector2(float(rec[0]), float(rec[2]))))
+				if kept.size() < src.size():
+					dict[key] = kept
+					changed = true
+			if changed and _loaded_cells.has(key):      # one still waiting to be built reads the new lists anyway
+				_drop_loaded_cell(key)
+
+
+## Frees a streamed-in cell whose records changed; the next update builds it again.
+func _drop_loaded_cell(key: Vector2i) -> void:
+	_pending_free_set.erase(key)
+	_pending_build_set.erase(key)
+	if not _loaded_cells.has(key):
+		return
+	var node: Node3D = _loaded_cells[key]
+	_loaded_cells.erase(key)
+	if is_instance_valid(node):
+		node.queue_free()
+	_roof_shapes_dirty = true
+	_last_cell = Vector2i(999999, 999999)
 
 
 ## Registers a lean Layer-1 (collision_layer = 1, collision_mask = 0) BoxShape3D porch stair/landing collider
@@ -443,15 +497,7 @@ func clear_props_near(world_pos: Vector3, radius: float, rebuild_loaded: bool = 
 					touched[key] = true
 	if rebuild_loaded and not touched.is_empty():
 		for key: Vector2i in touched:
-			_pending_free_set.erase(key)
-			_pending_build_set.erase(key)
-			if _loaded_cells.has(key):
-				var node: Node3D = _loaded_cells[key]
-				_loaded_cells.erase(key)
-				if is_instance_valid(node):
-					node.queue_free()
-				_roof_shapes_dirty = true
-				_last_cell = Vector2i(999999, 999999)
+			_drop_loaded_cell(key)
 	return removed
 
 

@@ -28,6 +28,7 @@ extends Node3D
 signal crew_action_report(role_name: String, message: String)
 signal rit_contact_made(pos: Vector3, rescuers: int)
 signal crew_radio_callout(speaker: String, message: String)
+signal victim_handoff_received(victim_name: String, vitals: Dictionary)
 
 const CREW_LAYER := 16                   # Physics Layer 5 (solid on foot, 0 while seated/hidden)
 const VISUAL_LAYER := 1                  # Layer 1: visible on foot, 3P chase & inside 1P cab
@@ -95,8 +96,17 @@ const DISMOUNT_LOCAL := {
 
 ## Driver-side exterior stainless pump panel work spot in Engine 9 local space
 const PUMP_PANEL_LOCAL := Vector3(-1.55, 0.0, -0.50)
+const CHOCK_SPOT_LOCAL := Vector3(-1.62, 0.0, 2.35)      # Beside A171 left-rear dual tire for setting wheel chocks
+const CHOCK_KNEEL_DURATION := 2.2                        # Seconds Eng. Cole kneels to set fore & aft yellow wheel chocks
+const PUMP_MONITOR_INTERVAL := 2.0                       # Seconds between live A171 pump/hydrant pressure checks
+const BACKUP_DIST_MIN := 1.5                             # Back-Up FF standoff window behind nozzleman (1.5 - 2.5 m)
+const BACKUP_DIST_TARGET := 2.0
+const BACKUP_DIST_MAX := 2.5
+const BACKUP_MAX_RANGE_M := 62.0
+const COLLAPSE_ZONE_FACTOR := 1.5                        # NFPA 1500 / PF&R 1.5x building wall-height standoff
+const CHIEF_MIN_STANDOFF_M := 16.0                       # Minimum upwind Battalion Chief C4 Command Post standoff
 const STEAMER_INTAKE_LOCAL := Vector3(-1.24, 0.96, -1.00)
-const CROSSLAY_PORT_LOCAL := Vector3(-1.24, 1.06, 0.20)
+const CROSSLAY_PORT_LOCAL := Vector3(-1.190, 1.900, -1.215)
 
 ## Station 9 idle positions (X, Z, yaw_deg) — all clear of Engine 9 Bay 1 path & solid walls
 const STATION_IDLE_SPOTS := {
@@ -278,8 +288,9 @@ class CrewMember:
 	var bubble_label: Label3D
 	var contact_ao: MeshInstance3D
 	var rig: FirefighterCharacterAAA
-	var wrench: MeshInstance3D            # Hydrant wrench / bag-valve mask, drawn only while in use
+	var wrench: MeshInstance3D            # Hydrant wrench / bag-valve mask / wheel chock, drawn only while in use
 	var bvm: MeshInstance3D
+	var chock_prop: MeshInstance3D
 
 	# Joints of the rig
 	var pelvis: Node3D
@@ -352,6 +363,12 @@ class CrewMember:
 	var smoke_retreat_target: Vector3 = Vector3.ZERO
 	var smoke_crouching: bool = false
 
+	# Back-Up Firefighter & Company Role tactical state
+	var backup_active: bool = false
+	var backup_target_role: String = ""   # "player" or "nozzle"
+	var backup_corner_pos: Vector3 = Vector3.INF
+	var backup_braced: bool = false
+
 
 var world_data: WorldData
 var engine9_ref: Node3D
@@ -368,6 +385,14 @@ var attack_water_flowing: bool = false
 var sizeup_360_complete: bool = false
 var chief_at_command_post: bool = false
 var amr_on_patient: bool = false
+var wheel_chocks_set: bool = false
+var backup_ff_active: bool = false
+var backup_ff_role: String = ""
+var backup_nozzle_relief_mult: float = 1.0
+var sizeup_360_report: Dictionary = {}
+var chief_command_post_standoff_m: float = 0.0
+var amr_rehab_active: bool = false
+var amr_last_handoff_vitals: Dictionary = {}
 
 # V15F RIT Rescue & Reading Smoke live state
 var rit_active: bool = false
@@ -433,6 +458,22 @@ var _amr_lying_known: bool = false
 var _amr_head_right: bool = false      # Which hand of the working medics the patient's head is at
 var _amr_check_t: float = 0.0
 var _ems_ctrl: Node = null
+
+# Cached optional sibling nodes for PF&R company tactics (discovered lazily, zero coupling to main.gd)
+var _pump_panel_ref: Node = null
+var _scene_safety_ref: Node = null
+var _weather_ctrl_ref: Node = null
+var _ics_orders_ref: Node = null
+var _roof_sounding_ref: Node = null
+var _hose_sys_ref: Node = null
+var _victim_rescue_ref: Node = null
+var _pump_monitor_t: float = 0.0
+var _pump_hydrant_logged: bool = false
+var _pump_low_tank_warned: bool = false
+var _pump_cavitation_warned: bool = false
+var _amr_handoff_pos: Vector3 = Vector3.INF
+var _amr_handoff_vitals: Dictionary = {}
+var _amr_handoff_name: String = ""
 
 # V13-B1 Incident Command orders
 var _orders: Dictionary = {}             # role (or "amr") -> {"id", "target", "started"}
@@ -600,7 +641,54 @@ func get_tactical_status() -> Dictionary:
 		"rit_target": rit_target,
 		"rit_rescuers": rit_rescuer_roles.duplicate(),
 		"smoke_posture": _smoke_posture,
+		"wheel_chocks_set": wheel_chocks_set,
+		"backup_ff_active": backup_ff_active,
+		"backup_ff_role": backup_ff_role,
+		"backup_nozzle_relief_mult": backup_nozzle_relief_mult,
+		"sizeup_360_report": sizeup_360_report.duplicate(true),
+		"chief_command_post_standoff_m": chief_command_post_standoff_m,
+		"amr_rehab_active": amr_rehab_active,
+		"amr_last_handoff_vitals": amr_last_handoff_vitals.duplicate(true),
 	}
+
+
+func get_backup_firefighter_status() -> Dictionary:
+	var bm := get_member(backup_ff_role) if backup_ff_role != "" else null
+	return {
+		"active": backup_ff_active,
+		"role": backup_ff_role,
+		"name": bm.crew_name if bm != null else "",
+		"target": bm.backup_target_role if bm != null else "",
+		"braced": bm.backup_braced if bm != null else false,
+		"corner_pos": bm.backup_corner_pos if bm != null else Vector3.INF,
+		"nozzle_relief_mult": backup_nozzle_relief_mult,
+	}
+
+
+func receive_rescued_victim_handoff(victim_name: String, handoff_pos: Vector3, vitals: Dictionary) -> void:
+	## Called by VictimSearchAndRescue upon triage handoff so AMR Medic 309 immediately attends
+	## the rescued civilian and logs clinical vitals (SpO2, COHb, CO exposure & smoke inhalation).
+	if not _is_setup or amr_medics.is_empty():
+		return
+	_amr_handoff_name = victim_name
+	_amr_handoff_pos = handoff_pos
+	_amr_handoff_vitals = vitals.duplicate(true)
+	amr_last_handoff_vitals = _amr_handoff_vitals.duplicate(true)
+	amr_rehab_active = true
+	_amr_curbside = false
+	_add_clearance_zone(Rect2(_xz(handoff_pos), Vector2.ZERO).grow(ROUTE_MARGIN))
+	_deploy_amr_medics(handoff_pos)
+	var spo2 := int(round(float(vitals.get("spo2_pct", 94.0))))
+	var cohb := float(vitals.get("cohb_pct", 8.0))
+	var smoke_st := str(vitals.get("smoke_inhalation_status", "SMOKE INHALATION"))
+	var co_st := str(vitals.get("co_exposure_status", "CO EXPOSURE"))
+	var airway := str(vitals.get("airway_status", "PATENT"))
+	var msg := "AMR Medic 309: Received %s at triage — SpO2 %d%%, COHb %.1f%% (%s), %s, airway %s. High-flow 100%% O2 & transport prep!" % [
+		victim_name, spo2, cohb, co_st, smoke_st, airway
+	]
+	_show_crew_bubble(amr_medics[0], msg, 6.0)
+	crew_action_report.emit("AMR Medic 309", msg)
+	victim_handoff_received.emit(victim_name, _amr_handoff_vitals.duplicate(true))
 
 
 func _count_visible_amr() -> int:
@@ -619,6 +707,21 @@ func _reset_tactical_state() -> void:
 	sizeup_360_complete = false
 	chief_at_command_post = false
 	amr_on_patient = false
+	wheel_chocks_set = false
+	backup_ff_active = false
+	backup_ff_role = ""
+	backup_nozzle_relief_mult = 1.0
+	sizeup_360_report.clear()
+	chief_command_post_standoff_m = 0.0
+	amr_rehab_active = false
+	amr_last_handoff_vitals.clear()
+	_amr_handoff_pos = Vector3.INF
+	_amr_handoff_vitals.clear()
+	_amr_handoff_name = ""
+	_pump_monitor_t = 0.0
+	_pump_hydrant_logged = false
+	_pump_low_tank_warned = false
+	_pump_cavitation_warned = false
 	_amr_deployed = false
 	_reported_events.clear()
 	_orders.clear()
@@ -638,6 +741,12 @@ func _reset_tactical_state() -> void:
 		m.waypoint_idx = 0
 		m.route.clear()
 		m.reported_action = false
+		m.backup_active = false
+		m.backup_target_role = ""
+		m.backup_corner_pos = Vector3.INF
+		m.backup_braced = false
+		if m.chock_prop != null:
+			m.chock_prop.visible = false
 
 
 # --- Visual Construction ----------------------------------------------------------------------------------------
@@ -973,6 +1082,9 @@ func _build_crewmate_node(m: CrewMember) -> void:
 	if m.role == "hydrant":
 		m.wrench = _build_hydrant_wrench()
 		m.rig.add_child(m.wrench)
+	elif m.role == "driver":
+		m.chock_prop = _build_wheel_chock_prop()
+		m.rig.add_child(m.chock_prop)
 	_configure_visual_layers(vis_root)
 	_build_crew_speech_bubble(m)
 	_add_contact_ao(m)
@@ -1323,6 +1435,35 @@ func _build_hydrant_wrench() -> MeshInstance3D:
 	st.set_material(steel)
 	var mi := MeshInstance3D.new()
 	mi.name = "HydrantWrench"
+	mi.mesh = st.commit()
+	mi.visible = false
+	return mi
+
+
+func _build_wheel_chock_prop() -> MeshInstance3D:
+	## Cast-aluminum safety-yellow serrated wheel chock held by Eng. Cole while kneeling at A171 rear duals.
+	var mat := StandardMaterial3D.new()
+	mat.albedo_color = Color(0.95, 0.76, 0.08)
+	mat.metallic = 0.35
+	mat.roughness = 0.42
+	var base := BoxMesh.new()
+	base.size = Vector3(0.20, 0.055, 0.26)
+	var wedge := PrismMesh.new()
+	wedge.left_to_right = 0.85
+	wedge.size = Vector3(0.20, 0.145, 0.24)
+	var handle := CylinderMesh.new()
+	handle.top_radius = 0.012
+	handle.bottom_radius = 0.012
+	handle.height = 0.16
+	handle.radial_segments = 8
+	var st := SurfaceTool.new()
+	st.begin(Mesh.PRIMITIVE_TRIANGLES)
+	st.append_from(base, 0, Transform3D(Basis.IDENTITY, Vector3(0.0, 0.028, 0.0)))
+	st.append_from(wedge, 0, Transform3D(Basis.IDENTITY, Vector3(0.0, 0.105, -0.01)))
+	st.append_from(handle, 0, Transform3D(Basis(Vector3.BACK, PI * 0.5), Vector3(0.0, 0.11, 0.13)))
+	st.set_material(mat)
+	var mi := MeshInstance3D.new()
+	mi.name = "WheelChockProp"
 	mi.mesh = st.commit()
 	mi.visible = false
 	return mi
@@ -1825,6 +1966,10 @@ func step_crew(delta: float) -> void:
 				hydrant_supply_active = false
 			if not _orders.has("nozzle"):
 				_hide_attack_hose_and_water()
+			wheel_chocks_set = false
+			_pump_hydrant_logged = false
+			_pump_low_tank_warned = false
+			_pump_cavitation_warned = false
 		_on_scene_deployed = false
 	elif on_scene_ready:
 		_on_scene_deployed = true
@@ -1832,6 +1977,7 @@ func step_crew(delta: float) -> void:
 	var cam := get_viewport().get_camera_3d() if is_inside_tree() and get_viewport() != null else null
 	var cam_pos := cam.global_position if cam != null else Vector3.INF
 	_cam_pos = cam_pos
+	_update_backup_firefighter_assignment(on_scene_ready, should_board)
 
 	for m in members:
 		_update_bubble_timer(m, dt)
@@ -1893,6 +2039,10 @@ func _step_engine9_crewmate(m: CrewMember, dt: float, should_board: bool, on_sce
 		_step_order(m, dt)
 		return
 
+	if m.backup_active and not should_board:
+		_step_backup_firefighter(m, dt)
+		return
+
 	if on_scene_ready:
 		var was_seated := (m.state == CrewState.SEATED or m.state == CrewState.STATION_IDLE)
 		if was_seated or m.scene_task == "":
@@ -1905,11 +2055,7 @@ func _step_engine9_crewmate(m: CrewMember, dt: float, should_board: bool, on_sce
 			"officer":
 				_step_officer_360_tactics(m, dt)
 			"driver":
-				var pump_w := _e9_world_xf() * PUMP_PANEL_LOCAL
-				m.target_pos = Vector3(pump_w.x, _ground_y(pump_w.x, pump_w.z), pump_w.z)
-				var panel_inward := (_e9_world_xf().basis.x).normalized()
-				m.work_yaw = atan2(-panel_inward.x, -panel_inward.z)
-				_move_toward_target(m, dt, CrewState.ON_SCENE_WORK)
+				_step_driver_engineer_tactics(m, dt)
 			_:
 				_move_toward_target(m, dt, CrewState.ON_SCENE_WORK)
 		return
@@ -2013,9 +2159,402 @@ func _step_nozzle_tactics(m: CrewMember, dt: float) -> void:
 					_update_attack_hose(m)
 
 
+func _step_driver_engineer_tactics(m: CrewMember, dt: float) -> void:
+	## Eng. Marcus Cole (Apparatus Operator / Engineer):
+	##   Stage 0: Walks to A171 left-rear dual tire to set wheel chocks
+	##   Stage 1: Visually kneels beside rear duals for 2.2 s placing fore & aft yellow wheel chocks
+	##   Stage 2: Moves to driver stainless pump panel, monitors discharge PSI, booster tank & hydrant supply!
+	var e9_xf := _e9_world_xf()
+	var panel_inward := e9_xf.basis.x.normalized()
+	var inward_yaw := atan2(-panel_inward.x, -panel_inward.z)
+	if wheel_chocks_set and m.tactical_stage < 2:
+		m.tactical_stage = 2
+	match m.tactical_stage:
+		0:
+			var chock_w := e9_xf * CHOCK_SPOT_LOCAL
+			m.target_pos = Vector3(chock_w.x, _ground_y(chock_w.x, chock_w.z), chock_w.z)
+			m.action_target = e9_xf * Vector3(-0.92, 0.14, 2.35)
+			m.work_yaw = inward_yaw
+			_move_toward_target(m, dt, CrewState.ON_SCENE_WORK)
+			if m.state == CrewState.ON_SCENE_WORK:
+				m.tactical_stage = 1
+				m.tactical_timer = 0.0
+		1:
+			m.state = CrewState.ON_SCENE_WORK
+			m.cur_speed = 0.0
+			m.action_target = e9_xf * Vector3(-0.92, 0.14, 2.35)
+			m.cur_yaw = rotate_toward(m.cur_yaw, inward_yaw, 6.0 * dt)
+			_set_member_pose_transform(m, m.body.position, m.cur_yaw)
+			m.tactical_timer += dt
+			if m.tactical_timer >= CHOCK_KNEEL_DURATION:
+				wheel_chocks_set = true
+				m.tactical_stage = 2
+				m.tactical_timer = 0.0
+				_sync_scene_safety_chocks()
+				_emit_tactical_report(
+					"wheel_chocks_set",
+					"Eng. Cole",
+					"Eng. Cole: Wheel chocks set on A171 left-rear duals — moving to pump panel to monitor discharge pressure!",
+					m
+				)
+		2:
+			var pump_w := e9_xf * PUMP_PANEL_LOCAL
+			m.target_pos = Vector3(pump_w.x, _ground_y(pump_w.x, pump_w.z), pump_w.z)
+			m.work_yaw = inward_yaw
+			_move_toward_target(m, dt, CrewState.ON_SCENE_WORK)
+			if m.state == CrewState.ON_SCENE_WORK:
+				_monitor_pump_panel_telemetry(m, dt)
+
+
+func _sync_scene_safety_chocks() -> void:
+	_scene_safety_ref = _find_sibling_node(_scene_safety_ref, "update_engine9_wheel_chocks")
+	if is_instance_valid(_scene_safety_ref) and engine9_ref != null and is_instance_valid(engine9_ref):
+		_scene_safety_ref.call("update_engine9_wheel_chocks", engine9_ref)
+
+
+func _monitor_pump_panel_telemetry(m: CrewMember, dt: float) -> void:
+	_pump_monitor_t += dt
+	if _pump_monitor_t < PUMP_MONITOR_INTERVAL:
+		return
+	_pump_monitor_t = 0.0
+	_pump_panel_ref = _find_sibling_node(_pump_panel_ref, "get_all_discharge_pressures")
+	var psi := 125.0
+	var tank := 500.0
+	var intake := 65.0 if hydrant_supply_active else 0.0
+	var hyd_flowing := hydrant_supply_active
+	var cavitating := false
+	if is_instance_valid(_pump_panel_ref):
+		psi = float(_pump_panel_ref.get("master_discharge_psi"))
+		tank = float(_pump_panel_ref.get("tank_gal"))
+		intake = float(_pump_panel_ref.get("intake_psi"))
+		hyd_flowing = hyd_flowing or bool(_pump_panel_ref.get("hydrant_supply_flowing"))
+		cavitating = bool(_pump_panel_ref.get("is_cavitating"))
+	if hyd_flowing and not _pump_hydrant_logged:
+		_pump_hydrant_logged = true
+		var in_psi := intake if intake > 10.0 else 65.0
+		_emit_tactical_report(
+			"pump_hydrant_transfer",
+			"Eng. Cole",
+			"Eng. Cole (A171 Pump Panel): Positive hydrant supply online (%.0f PSI intake) — transferred off booster tank, holding %.0f PSI discharge!" % [in_psi, psi],
+			m
+		)
+	elif not hyd_flowing and tank <= 125.0 and not _pump_low_tank_warned:
+		_pump_low_tank_warned = true
+		_emit_tactical_report(
+			"pump_low_tank",
+			"Eng. Cole",
+			"Eng. Cole (A171 Pump Panel): Booster tank down to %.0f gal — need 5-inch hydrant supply charged!" % tank,
+			m
+		)
+	elif cavitating and not _pump_cavitation_warned:
+		_pump_cavitation_warned = true
+		_emit_tactical_report(
+			"pump_cavitation",
+			"Eng. Cole",
+			"Eng. Cole (A171 Pump Panel): Intake cavitation warning — throttling back discharge pressure to protect pump!",
+			m
+		)
+
+
+func _find_sibling_node(cached: Node, method_name: String) -> Node:
+	if is_instance_valid(cached):
+		return cached
+	var host := get_parent()
+	if host != null:
+		for ch in host.get_children():
+			if ch != self and ch.has_method(method_name):
+				return ch
+	return null
+
+
+func _is_player_on_hoseline() -> bool:
+	if not is_instance_valid(player_ref) or not player_ref.is_inside_tree():
+		return false
+	if _is_e9_driven():
+		return false
+	var tool_id := str(player_ref.get("equipped_tool_id"))
+	return tool_id == "hoseline"
+
+
+func _update_backup_firefighter_assignment(on_scene_ready: bool, should_board: bool) -> void:
+	## Assigns an available PF&R firefighter to act as Back-Up Firefighter (1.5 - 2.5 m behind the
+	## nozzleman, feeding 1.75" hose slack around door corners and absorbing nozzle reaction).
+	var want_role := ""
+	var want_target := ""
+	if not should_board and not rit_active and _smoke_posture != "BACKDRAFT_RETREAT":
+		var e9_pos := _e9_world_pos()
+		var player_hose := _is_player_on_hoseline()
+		if player_hose and player_ref.global_position.distance_to(e9_pos) <= BACKUP_MAX_RANGE_M:
+			# Player is on the 1.75" nozzle: assign available firefighter to back them up!
+			for cand_role: String in ["nozzle", "hydrant"]:
+				var cm := get_member(cand_role)
+				if cm == null or cm.is_player_role or cm.state == CrewState.RIT_RESCUE:
+					continue
+				if _orders.has(cand_role):
+					continue
+				# Let Brooks finish wrenching the hydrant before stepping up as backup (unless hydrant is already active or not a fire call)
+				if cand_role == "hydrant" and on_scene_ready and _is_fire_call(active_call) and not hydrant_supply_active and cm.tactical_stage < 2:
+					continue
+				want_role = cand_role
+				want_target = "player"
+				break
+		elif on_scene_ready and _is_fire_call(active_call) and hydrant_supply_active:
+			# AI FF Reyes is on the attack line; once Brooks secures the hydrant, Brooks moves up to back up Reyes!
+			var noz := get_member("nozzle")
+			var hyd := get_member("hydrant")
+			if noz != null and not noz.is_player_role and noz.state in [CrewState.ON_SCENE_MOVE, CrewState.ON_SCENE_WORK]:
+				if hyd != null and not hyd.is_player_role and hyd.tactical_stage >= 2 and not _orders.has("hydrant"):
+					if hyd.state != CrewState.RIT_RESCUE and noz.body.position.distance_to(e9_pos) <= BACKUP_MAX_RANGE_M:
+						want_role = "hydrant"
+						want_target = "nozzle"
+
+	backup_ff_active = false
+	backup_ff_role = ""
+	backup_nozzle_relief_mult = 1.0
+	for m in members:
+		if not m.is_engine9_crew:
+			continue
+		var is_chosen := (m.role == want_role and want_role != "")
+		if is_chosen:
+			if not m.backup_active:
+				if m.state == CrewState.SEATED:
+					var dm := _e9_world_xf() * m.dismount_local
+					var dm2 := _push_outside_buildings(Vector2(dm.x, dm.z), 0.9)
+					_set_member_pose_transform(m, Vector3(dm2.x, _ground_y(dm2.x, dm2.y), dm2.y), m.cur_yaw)
+				if m.role == "nozzle" and want_target == "player":
+					_hide_attack_hose_and_water()
+				m.route.clear()
+				m.stall_timer = 0.0
+				m.best_wp_dist = INF
+			m.backup_active = true
+			m.backup_target_role = want_target
+			backup_ff_active = true
+			backup_ff_role = m.role
+		else:
+			m.backup_active = false
+			m.backup_target_role = ""
+			m.backup_corner_pos = Vector3.INF
+			m.backup_braced = false
+
+
+func _step_backup_firefighter(m: CrewMember, dt: float) -> void:
+	## Back-Up Firefighter stays 1.5 - 2.5 m behind the nozzleman (player or FF Reyes), anchoring the
+	## 1.75" hoseline bend around door corners, feeding slack, and bracing against nozzle reaction!
+	var noz_pos := Vector3.ZERO
+	var noz_fwd := Vector3.FORWARD
+	var noz_spraying := false
+	if m.backup_target_role == "player" and is_instance_valid(player_ref):
+		noz_pos = player_ref.global_position
+		var p_yaw := float(player_ref.get("look_yaw"))
+		noz_fwd = Vector3(-sin(p_yaw), 0.0, -cos(p_yaw)).normalized()
+		noz_spraying = bool(player_ref.get("is_spraying_hose"))
+	else:
+		var noz := get_member("nozzle")
+		if noz == null:
+			m.backup_active = false
+			return
+		noz_pos = noz.body.position
+		noz_fwd = Vector3(-sin(noz.cur_yaw), 0.0, -cos(noz.cur_yaw)).normalized()
+		noz_spraying = attack_water_flowing
+
+	# Anchor back-direction along real hose bend / doorway corner back toward Engine 9
+	var corner := _find_hose_corner_for_backup(noz_pos, noz_fwd)
+	m.backup_corner_pos = corner
+	var back_2d := Vector2(-noz_fwd.x, -noz_fwd.z)
+	if corner.is_finite():
+		var to_corner := Vector2(corner.x - noz_pos.x, corner.z - noz_pos.z)
+		if to_corner.length_squared() > 0.04:
+			back_2d = (back_2d * 0.45 + to_corner.normalized() * 0.55).normalized()
+	else:
+		var to_rig := Vector2(_e9_world_pos().x - noz_pos.x, _e9_world_pos().z - noz_pos.z)
+		if to_rig.length_squared() > 1.0:
+			back_2d = (back_2d * 0.65 + to_rig.normalized() * 0.35).normalized()
+
+	var cur := m.body.position
+	var cur_d := Vector2(cur.x - noz_pos.x, cur.z - noz_pos.z).length()
+	var ideal_xz := Vector2(noz_pos.x, noz_pos.z) + back_2d * BACKUP_DIST_TARGET
+	var in_interior := m.backup_target_role == "player" and _building_clearance(Vector2(noz_pos.x, noz_pos.z)) < 0.4
+	if not in_interior and not _call_obbs.is_empty():
+		ideal_xz = _push_outside_buildings(ideal_xz, 0.72)
+
+	var target_y := noz_pos.y if in_interior else _ground_y(ideal_xz.x, ideal_xz.y)
+	var look_to_noz := Vector2(noz_pos.x - cur.x, noz_pos.z - cur.z)
+	m.work_yaw = atan2(-look_to_noz.x, -look_to_noz.y) if look_to_noz.length_squared() > 0.04 else atan2(-noz_fwd.x, -noz_fwd.z)
+	m.action_target = noz_pos + Vector3(0.0, 0.95, 0.0)
+	m.scene_task = "hose_backup"
+
+	# Keep deadband strictly inside [BACKUP_DIST_MIN, BACKUP_DIST_MAX] (1.5 - 2.5 m) so backup stays planted when feeding
+	var in_window := cur_d >= BACKUP_DIST_MIN and cur_d <= BACKUP_DIST_MAX
+	if in_window and (noz_spraying or cur.distance_to(Vector3(ideal_xz.x, target_y, ideal_xz.y)) < 1.15):
+		m.state = CrewState.ON_SCENE_WORK
+		m.cur_speed = move_toward(m.cur_speed, 0.0, 9.0 * dt)
+		m.cur_yaw = rotate_toward(m.cur_yaw, m.work_yaw, 6.5 * dt)
+		var ny := move_toward(cur.y, target_y, 2.8 * dt)
+		_set_member_pose_transform(m, Vector3(cur.x, ny, cur.z), m.cur_yaw)
+		m.backup_braced = noz_spraying
+		backup_nozzle_relief_mult = 0.65 if noz_spraying else 0.85
+		if not _reported_events.has("backup_ff_on_line"):
+			var corner_note := "around the door corner" if corner.is_finite() else "behind your nozzle"
+			_emit_tactical_report(
+				"backup_ff_on_line",
+				m.crew_name,
+				"%s: Back-up on your 1.75-inch line (2 m back) — feeding hose slack %s and taking nozzle reaction!" % [m.crew_name, corner_note],
+				m
+			)
+	else:
+		m.backup_braced = false
+		backup_nozzle_relief_mult = 0.85 if cur_d <= 3.0 else 1.0
+		m.target_pos = Vector3(ideal_xz.x, target_y, ideal_xz.y)
+		if in_interior:
+			# Direct interior follow through doorways & stairs without exterior OBB pushout fighting interior entry
+			var delta_xz := Vector2(m.target_pos.x - cur.x, m.target_pos.z - cur.z)
+			var dist := delta_xz.length()
+			if dist > 0.15:
+				var dir := delta_xz / dist
+				var want_yaw := atan2(-dir.x, -dir.y)
+				m.cur_yaw = rotate_toward(m.cur_yaw, want_yaw, 8.0 * dt)
+				var spd := clampf(m.move_speed * 1.15 * clampf(dist / 0.9, 0.35, 1.0), 0.7, 3.6)
+				m.cur_speed = move_toward(m.cur_speed, spd, 8.5 * dt)
+				var step_len := minf(m.cur_speed * dt, dist)
+				var next2 := Vector2(cur.x, cur.z) + dir * step_len
+				var ny := move_toward(cur.y, target_y, maxf(m.cur_speed, 2.2) * dt)
+				m.phase = fposmod(m.phase + step_len * PI / 0.88, TAU * 64.0)
+				m.state = CrewState.ON_SCENE_MOVE
+				_set_member_pose_transform(m, Vector3(next2.x, ny, next2.y), m.cur_yaw)
+			else:
+				m.state = CrewState.ON_SCENE_WORK
+				m.cur_speed = 0.0
+		else:
+			_move_toward_target(m, dt, CrewState.ON_SCENE_WORK)
+
+
+func _find_hose_corner_for_backup(noz_pos: Vector3, noz_fwd: Vector3) -> Vector3:
+	## Locates a hose corner / door jamb 1.2 - 4.2 m behind the nozzleman using ModularHoseSystem
+	## held_line / attack line waypoints or a doorway jamb probe so the Back-Up FF feeds 1.75" slack around corners.
+	_hose_sys_ref = _find_sibling_node(_hose_sys_ref, "get_hose_path")
+	if is_instance_valid(_hose_sys_ref):
+		var candidate_pts: Array = []
+		var held: Variant = _hose_sys_ref.get("held_line")
+		if held != null and held.get("pts") is PackedVector3Array:
+			candidate_pts.append(held.get("pts"))
+		else:
+			var all_lines: Variant = _hose_sys_ref.get("lines")
+			if all_lines is Array:
+				for ln: Variant in (all_lines as Array):
+					if ln != null and str(ln.get("kind")) == "attack" and ln.get("pts") is PackedVector3Array:
+						candidate_pts.append(ln.get("pts"))
+		var best := Vector3.INF
+		var best_d := 4.2
+		for pts_v: Variant in candidate_pts:
+			var pts: PackedVector3Array = pts_v
+			var arr_len := pts.size()
+			for i in range(1, arr_len - 1):
+				var p0: Vector3 = pts[i - 1]
+				var p1: Vector3 = pts[i]
+				var p2: Vector3 = pts[i + 1]
+				var d := Vector2(p1.x - noz_pos.x, p1.z - noz_pos.z).length()
+				if d < 1.1 or d > best_d:
+					continue
+				var v1 := Vector2(p1.x - p0.x, p1.z - p0.z).normalized()
+				var v2 := Vector2(p2.x - p1.x, p2.z - p1.z).normalized()
+				# A corner bend (> ~25 deg deflection) along the hoseline
+				if v1.dot(v2) < 0.90:
+					best_d = d
+					best = p1
+		if best.is_finite():
+			return best
+	# Fallback: check if a wall jamb sits within 1.5 - 3.0 m behind the nozzleman
+	if is_inside_tree() and get_world_3d() != null:
+		var space := get_world_3d().direct_space_state
+		var probe_back := noz_pos - noz_fwd * 2.0 + Vector3.UP * 0.95
+		var side_v := Vector3(-noz_fwd.z, 0.0, noz_fwd.x).normalized()
+		for s: float in [-1.0, 1.0]:
+			var hit := space.intersect_ray(PhysicsRayQueryParameters3D.create(probe_back, probe_back + side_v * (s * 1.1), 2))
+			if not hit.is_empty():
+				return probe_back - Vector3.UP * 0.95
+	return Vector3.INF
+
+
+func _sample_vvdc_sizeup() -> Dictionary:
+	var out := {
+		"smoke_summary": "light haze",
+		"smoke_velocity_mps": 0.0,
+		"smoke_color_label": "gray",
+		"turbulent": false,
+		"vent_limited": false,
+		"attic_extension": false,
+		"neutral_plane_m": 2.0,
+	}
+	if not _structure_fire_burning():
+		return out
+	var vv: Dictionary = _fire_engine.call("get_vvdc_state") if _fire_engine.has_method("get_vvdc_state") else {}
+	if vv.is_empty():
+		return out
+	var vel := float(vv.get("velocity_mps", 0.0))
+	var turb := float(vv.get("turbulence", 0.0))
+	var dens := float(vv.get("density", 0.0))
+	var col: Color = vv.get("color_rgb", Color(0.5, 0.5, 0.5)) as Color
+	var luma := col.r * 0.299 + col.g * 0.587 + col.b * 0.114
+	var wood := float(vv.get("wood_ratio", 0.0))
+	var steam := float(vv.get("steam_fraction", 0.0))
+	var eave_v := float(vv.get("eave_velocity_mps", 0.0))
+	var attic_c := float(vv.get("attic_temp_c", 20.0))
+	var col_lbl := "white steam" if steam > 0.45 else ("black" if luma < 0.16 else ("brown-black structural" if wood > 0.35 and luma < 0.35 else ("dark gray" if luma < 0.42 else "gray-white")))
+	var vel_lbl := "turbulent pressurized" if (vel >= 4.0 or turb >= 0.65) else ("fast-pushing" if vel >= 2.0 else "lazy laminar")
+	var dens_lbl := "thick opaque" if dens >= 0.65 else ("moderate" if dens >= 0.30 else "light")
+	var summary := "%s %s %s smoke (%.1f m/s)" % [vel_lbl, dens_lbl, col_lbl, vel]
+	if eave_v > 0.8 or attic_c > 140.0:
+		summary += " pushing from eaves"
+	out["smoke_summary"] = summary
+	out["smoke_velocity_mps"] = snappedf(vel, 0.1)
+	out["smoke_color_label"] = col_lbl
+	out["turbulent"] = vel >= 4.0 or turb >= 0.65
+	out["vent_limited"] = bool(vv.get("vent_limited", false))
+	out["attic_extension"] = eave_v > 0.8 or attic_c > 140.0
+	out["neutral_plane_m"] = snappedf(float(vv.get("neutral_plane_m", 1.5)), 0.2)
+	return out
+
+
+func _assess_basement_and_egress(alpha_pos: Vector3, charlie_pos: Vector3) -> Dictionary:
+	## Detects basement walkout slope (Charlie grade lower than Alpha grade) and rear egress clearance.
+	var grade_drop := alpha_pos.y - charlie_pos.y
+	var has_walkout_basement := grade_drop >= 0.75
+	var charlie_clear := not _point_in_any_building(Vector2(charlie_pos.x, charlie_pos.z), 0.7)
+	var basement_note := "walkout basement exposure on Charlie (%.1f m grade drop)" % grade_drop if has_walkout_basement else "grade-level foundation, check interior basement stairs"
+	var egress_note := "rear Charlie egress clear" if charlie_clear else "tight Charlie rear yard clearance"
+	return {
+		"has_walkout_basement": has_walkout_basement,
+		"grade_drop_m": snappedf(grade_drop, 0.2),
+		"rear_egress_clear": charlie_clear,
+		"basement_note": basement_note,
+		"egress_note": egress_note,
+	}
+
+
+func _assess_exposure_hazards() -> Dictionary:
+	## Measures nearest neighboring Bravo/Delta exposure building separation from the fire building OBB.
+	var nearest_m := 999.0
+	var count_close := 0
+	if not _target_building_obb.is_empty():
+		var tc: Vector2 = _target_building_obb["center"] as Vector2
+		var tr: float = float(_target_building_obb["radius"])
+		for b: Array in _call_obbs:
+			var bc: Vector2 = b[0] as Vector2
+			if bc.distance_squared_to(tc) < 1.0:
+				continue
+			var gap := maxf(0.0, bc.distance_to(tc) - tr - float(b[3]))
+			if gap < nearest_m:
+				nearest_m = gap
+			if gap <= 9.0:
+				count_close += 1
+	var summary := "close Bravo/Delta exposure %.0f m away — protect siding!" % nearest_m if nearest_m <= 9.0 else ("exposures clear (>%.0f m separation)" % minf(nearest_m, 15.0))
+	return {"nearest_m": snappedf(nearest_m, 0.5), "close_count": count_close, "summary": summary}
+
+
 func _step_officer_360_tactics(m: CrewMember, dt: float) -> void:
 	## Capt. Sarah Lindholm (Company Officer): active 360° exterior building perimeter size-up
-	## (outside building footprints & off asphalt), pausing at corners with radio lapel posture!
+	## (outside building footprints & off asphalt), reading smoke velocity/color, rear egress,
+	## basement & exposure hazards, and directing the nozzle crew!
 	if m.waypoints.is_empty():
 		_move_toward_target(m, dt, CrewState.ON_SCENE_WORK)
 		return
@@ -2036,6 +2575,15 @@ func _step_officer_360_tactics(m: CrewMember, dt: float) -> void:
 				var look_b := Vector2(m.action_target.x - cur_p.x, m.action_target.z - cur_p.z)
 				if look_b.length_squared() > 0.01:
 					m.work_yaw = atan2(-look_b.x, -look_b.y)
+				# Rear Charlie-side corner report: basement grade, rear egress & exposure check!
+				if m.waypoint_idx == 2 and (_is_fire_call(active_call) or _structure_fire_burning()) and not _reported_events.has("sizeup_charlie"):
+					var vv_c := _sample_vvdc_sizeup()
+					var be_c := _assess_basement_and_egress(m.waypoints[0], cur_p)
+					var ex_c := _assess_exposure_hazards()
+					var charlie_msg := "Capt. Lindholm (Charlie Side): %s; %s; %s — %s!" % [
+						str(vv_c["smoke_summary"]).capitalize(), str(be_c["basement_note"]), str(be_c["egress_note"]), str(ex_c["summary"])
+					]
+					_emit_tactical_report("sizeup_charlie", "Capt. Lindholm", charlie_msg, m)
 		1:  # Corner pause with shoulder-radio lapel mic posture scanning building
 			m.state = CrewState.ON_SCENE_WORK
 			m.cur_speed = 0.0
@@ -2049,8 +2597,30 @@ func _step_officer_360_tactics(m: CrewMember, dt: float) -> void:
 				if m.waypoint_idx >= m.waypoints.size():
 					m.tactical_stage = 2
 					sizeup_360_complete = true
-					var msg := "Capt. Lindholm: 360 complete — heavy smoke showing Alpha/Bravo side, establishing Engine 9 Command!"
-					if not _is_fire_call(active_call):
+					var vv := _sample_vvdc_sizeup()
+					var charlie_pt := m.waypoints[mini(2, m.waypoints.size() - 1)]
+					var be := _assess_basement_and_egress(m.waypoints[0], charlie_pt)
+					var ex := _assess_exposure_hazards()
+					var attack_dir := "Transitional exterior reset first, then advance 1.75-inch Alpha entry!" if bool(vv["vent_limited"]) else ("Pull ceilings for attic extension after knockdown!" if bool(vv["attic_extension"]) else "Advance 1.75-inch attack line through Alpha entry, stay low below neutral plane!")
+					var noz_who := "Nozzle crew" if (player_role == "nozzle" or _is_player_on_hoseline()) else "Reyes"
+					sizeup_360_report = {
+						"smoke_summary": str(vv["smoke_summary"]),
+						"smoke_velocity_mps": float(vv["smoke_velocity_mps"]),
+						"smoke_color_label": str(vv["smoke_color_label"]),
+						"vent_limited": bool(vv["vent_limited"]),
+						"attic_extension": bool(vv["attic_extension"]),
+						"neutral_plane_m": float(vv["neutral_plane_m"]),
+						"has_walkout_basement": bool(be["has_walkout_basement"]),
+						"basement_note": str(be["basement_note"]),
+						"rear_egress_clear": bool(be["rear_egress_clear"]),
+						"nearest_exposure_m": float(ex["nearest_m"]),
+						"exposure_summary": str(ex["summary"]),
+						"nozzle_direction": attack_dir,
+					}
+					var msg := "Capt. Lindholm: 360 complete — %s; %s; %s. %s: %s" % [
+						str(vv["smoke_summary"]), str(be["basement_note"]), str(ex["summary"]), noz_who, attack_dir
+					]
+					if not _is_fire_call(active_call) and not _structure_fire_burning():
 						var ct := _call_type()
 						if ct == "gas_leak":
 							msg = "Capt. Lindholm: 360 complete — perimeter checked upwind, establishing Engine 9 Command!"
@@ -2066,7 +2636,7 @@ func _step_officer_360_tactics(m: CrewMember, dt: float) -> void:
 					if _orders.has("officer"):
 						var next_wp := m.waypoints[m.waypoint_idx]
 						m.route = _plan_route(_xz(m.body.position), _xz(next_wp))["pts"]
-		2:  # 360 complete — holding Alpha-side Command vantage with radio ready
+		2:  # 360 complete — holding Alpha-side Command vantage with radio ready & directing nozzle crew
 			m.state = CrewState.ON_SCENE_WORK
 			m.cur_speed = 0.0
 			m.cur_yaw = rotate_toward(m.cur_yaw, m.work_yaw, 4.0 * dt)
@@ -2097,6 +2667,12 @@ func _step_chief_c4(m: CrewMember, dt: float, on_scene_ready: bool) -> void:
 	if on_scene_ready and _call_needs_chief_c4(active_call):
 		if m.scene_task != "command_post":
 			_assign_chief_command_post(m)
+		else:
+			# If collapse zone expanded (e.g. URM weakening or evacuation), relocate upwind outside 1.5x collapse zone!
+			var cz_needed := _get_safe_collapse_standoff_m()
+			var bldg_p := _call_building_pos()
+			if _xz(m.target_pos).distance_to(_xz(bldg_p)) < cz_needed - 0.8:
+				_assign_chief_command_post(m)
 		_move_toward_target(m, dt, CrewState.ON_SCENE_WORK)
 		if m.state == CrewState.ON_SCENE_WORK and m.tactical_stage == 0:
 			m.tactical_stage = 1
@@ -2104,7 +2680,7 @@ func _step_chief_c4(m: CrewMember, dt: float, on_scene_ready: bool) -> void:
 			_emit_tactical_report(
 				"chief_command_post",
 				"Chief Vance",
-				"Chief Vance: Battalion 4 established at C4 Command Board — tracking Engine 9 & responding units!",
+				"Chief Vance: Battalion 4 Command Post established upwind (%.0f m standoff, outside 1.5x collapse zone) — tracking Engine 9 & responding units!" % chief_command_post_standoff_m,
 				m
 			)
 	else:
@@ -2124,14 +2700,20 @@ func _step_chief_c4(m: CrewMember, dt: float, on_scene_ready: bool) -> void:
 func _step_amr_medics(dt: float, on_scene_ready: bool) -> void:
 	if _orders.has("amr") and _amr_deployed and _e9_world_pos().distance_to(_amr_patient_pos) > AMR_RELEASE_DIST:
 		_orders.erase("amr")                      # Engine 9 is long gone: nobody is left to see them pack up
-	var want_amr := (on_scene_ready and _is_amr_call(active_call)) or _orders.has("amr")
+	var fire_rehab_ready := on_scene_ready and _is_fire_call(active_call) and (_find_fleet_unit("amr") != null or _amr_handoff_pos.is_finite())
+	var want_amr := (on_scene_ready and _is_amr_call(active_call)) or fire_rehab_ready or _orders.has("amr")
 	if not want_amr:
 		if _amr_deployed:
 			_stow_amr_medics()
 		return
 
 	if not _amr_deployed:
-		_deploy_amr_medics()
+		if fire_rehab_ready and not _amr_handoff_pos.is_finite():
+			amr_rehab_active = true
+			_amr_curbside = true
+			_deploy_amr_medics(_compute_amr_rehab_spot())
+		else:
+			_deploy_amr_medics(_amr_handoff_pos if _amr_handoff_pos.is_finite() else Vector3.INF)
 
 	_amr_check_t -= dt
 	if _amr_check_t <= 0.0:
@@ -2170,7 +2752,9 @@ func _step_amr_medics(dt: float, on_scene_ready: bool) -> void:
 				else "AMR Medic 309: Stryker cot is set beside the vehicle — ready for your patient!"
 		elif ct == "medical":
 			msg = "AMR Medic 309: Patient side — chest assessment & 12-lead ECG underway!"
-		if _amr_curbside:
+		if amr_rehab_active and not _amr_handoff_pos.is_finite():
+			msg = "AMR Medic 309: Triage & Firefighter Rehab established upwind beside Medic 309 (outside collapse zone) — ready for victims & crew rehab!"
+		elif _amr_curbside:
 			msg = "AMR Medic 309: Curbside triage is set up — bring us your patients!"
 		_emit_tactical_report("amr_patient_care", "AMR Medic 309", msg, amr_medics[0])
 
@@ -2458,11 +3042,15 @@ func _assign_scene_task_for_member(m: CrewMember, dismount_from_cab: bool) -> vo
 			m.scene_task = "hydrant_supply"
 			m.state = CrewState.ON_SCENE_MOVE
 		"driver":
-			# Eng. Cole walks to Engine 9's driver-side exterior pump panel!
+			# Eng. Cole dismounts to set wheel chocks on A171 left-rear duals, then mans the pump panel!
+			var chock_w := e9_xf * CHOCK_SPOT_LOCAL
 			var pump_w := e9_xf * PUMP_PANEL_LOCAL
-			m.target_pos = Vector3(pump_w.x, _ground_y(pump_w.x, pump_w.z), pump_w.z)
+			var dest := pump_w if wheel_chocks_set else chock_w
+			m.target_pos = Vector3(dest.x, _ground_y(dest.x, dest.z), dest.z)
+			m.action_target = e9_xf * Vector3(-0.92, 0.14, 2.35)
 			var panel_inward := e9_xf.basis.x.normalized()
 			m.work_yaw = atan2(-panel_inward.x, -panel_inward.z)
+			m.tactical_stage = 2 if wheel_chocks_set else 0
 			m.scene_task = "pump_panel"
 			m.state = CrewState.ON_SCENE_MOVE
 
@@ -2582,27 +3170,89 @@ func _find_clear_perimeter_point(raw: Vector2, bldg_center: Vector2) -> Vector2:
 	return cand
 
 
+func _get_upwind_dir_2d() -> Vector2:
+	## Unit 2D vector pointing UPWIND (into the wind, away from downwind smoke drift).
+	_weather_ctrl_ref = _find_sibling_node(_weather_ctrl_ref, "get_time_string")
+	if is_instance_valid(_weather_ctrl_ref):
+		var wv: Variant = _weather_ctrl_ref.get("wind_dir")
+		if wv is Vector3 and (wv as Vector3).length_squared() > 0.01:
+			var w2 := Vector2((wv as Vector3).x, (wv as Vector3).z)
+			if w2.length_squared() > 0.001:
+				return -w2.normalized()
+		elif wv is Vector2 and (wv as Vector2).length_squared() > 0.01:
+			return -(wv as Vector2).normalized()
+	if is_instance_valid(_fire_engine):
+		var fw: Variant = _fire_engine.get("_wind")
+		if fw is Vector3 and (fw as Vector3).length_squared() > 0.01:
+			var f2 := Vector2((fw as Vector3).x, (fw as Vector3).z)
+			if f2.length_squared() > 0.001:
+				return -f2.normalized()
+	# Prevailing SE Portland NW breeze fallback
+	return Vector2(-0.74, -0.67).normalized()
+
+
+func _get_safe_collapse_standoff_m() -> float:
+	## Computes safe >= 1.5x building height collapse-zone standoff for Battalion Chief C4 & AMR Rehab.
+	var cz_m := 0.0
+	_ics_orders_ref = _find_sibling_node(_ics_orders_ref, "get_collapse_zone_info")
+	if is_instance_valid(_ics_orders_ref):
+		var czi: Dictionary = _ics_orders_ref.call("get_collapse_zone_info")
+		cz_m = maxf(cz_m, float(czi.get("collapse_zone_m", 0.0)))
+	_roof_sounding_ref = _find_sibling_node(_roof_sounding_ref, "get_structural_integrity_state")
+	if is_instance_valid(_roof_sounding_ref):
+		var rst: Dictionary = _roof_sounding_ref.call("get_structural_integrity_state")
+		if bool(rst.get("active", false)):
+			cz_m = maxf(cz_m, float(rst.get("collapse_zone_m", 0.0)))
+	var bldg_r := float(_target_building_obb.get("radius", 6.0)) if not _target_building_obb.is_empty() else 6.0
+	var est_h := 10.0 if _call_type() == "commercial_fire" else 8.0
+	cz_m = maxf(cz_m, est_h * COLLAPSE_ZONE_FACTOR)
+	return maxf(bldg_r + cz_m + 2.5, CHIEF_MIN_STANDOFF_M)
+
+
+func _compute_amr_rehab_spot() -> Vector3:
+	## Stages AMR triage & firefighter rehab beside Medic 309 or upwind outside the 1.5x collapse zone.
+	var bldg_p := _call_building_pos()
+	var standoff := _get_safe_collapse_standoff_m()
+	var amr_rig := _find_fleet_unit("amr")
+	if amr_rig != null:
+		var xf := amr_rig.global_transform if amr_rig.is_inside_tree() else amr_rig.transform
+		var rear_side := xf * Vector3(2.1, 0.0, 2.2)
+		if _xz(rear_side).distance_to(_xz(bldg_p)) >= standoff - 1.5:
+			var p2 := _push_outside_buildings(_xz(rear_side), 1.1)
+			return Vector3(p2.x, _ground_y(p2.x, p2.y), p2.y)
+	var upwind := _get_upwind_dir_2d()
+	var side := Vector2(-upwind.y, upwind.x)
+	var cand := _keep_off_asphalt(_push_outside_buildings(_xz(bldg_p) + upwind * (standoff + 1.5) + side * 5.0, 1.3), _xz(bldg_p))
+	return Vector3(cand.x, _ground_y(cand.x, cand.y), cand.y)
+
+
 func _assign_chief_command_post(m: CrewMember) -> void:
-	## Positions Battalion Chief Vance right beside Chief C4's open slide-out command board
-	## (when staged by Station9C4AndFleet), or at a clean upwind Command Post fallback!
+	## Positions Battalion Chief Vance upwind at safe collapse-zone standoff (>= 1.5x building height),
+	## beside Chief C4's slide-out command board when clear of the collapse zone, else upwind ICP!
 	var cpos := _call_pos()
+	var bldg_p := _call_building_pos()
+	var min_standoff := _get_safe_collapse_standoff_m()
+	var upwind := _get_upwind_dir_2d()
 	var c4_rig := _find_fleet_unit("c4")
 	var cp: Vector3
 	var board_target: Vector3
 
+	var use_c4_board := false
 	if c4_rig != null:
 		var xf := c4_rig.global_transform if c4_rig.is_inside_tree() else c4_rig.transform
-		# Open tray collider spans X [-0.78..0.78], Z [2.20..4.28]; stand at (1.18, 0, 3.85) cleanly beside the whiteboard!
 		var stand_w := xf * Vector3(1.18, 0.0, 3.85)
-		var stand2 := _push_outside_buildings(Vector2(stand_w.x, stand_w.z), 0.95)
-		cp = Vector3(stand2.x, _ground_y(stand2.x, stand2.y), stand2.y)
-		board_target = xf * Vector3(0.0, 1.35, 3.30)
-	else:
-		var upwind := Vector2(-0.74, -0.67).normalized()
-		var cp2 := _keep_off_asphalt(_push_outside_buildings(Vector2(cpos.x, cpos.z) + upwind * 19.0, 1.3), Vector2(cpos.x, cpos.z))
+		if _xz(stand_w).distance_to(_xz(bldg_p)) >= min_standoff - 1.0:
+			use_c4_board = true
+			var stand2 := _push_outside_buildings(Vector2(stand_w.x, stand_w.z), 0.95)
+			cp = Vector3(stand2.x, _ground_y(stand2.x, stand2.y), stand2.y)
+			board_target = xf * Vector3(0.0, 1.35, 3.30)
+
+	if not use_c4_board:
+		var cp2 := _keep_off_asphalt(_push_outside_buildings(Vector2(bldg_p.x, bldg_p.z) + upwind * (min_standoff + 2.0), 1.3), Vector2(bldg_p.x, bldg_p.z))
 		cp = Vector3(cp2.x, _ground_y(cp2.x, cp2.y), cp2.y)
 		board_target = cpos
 
+	chief_command_post_standoff_m = snappedf(_xz(cp).distance_to(_xz(bldg_p)), 0.5)
 	m.target_pos = cp
 	m.action_target = board_target
 	var look := Vector2(board_target.x - cp.x, board_target.z - cp.z)
@@ -2613,7 +3263,7 @@ func _assign_chief_command_post(m: CrewMember) -> void:
 
 	# Arrive cleanly from ~8 m behind the command post if Chief C4 was stationed back at Station 9 across town
 	if Vector2(m.body.position.x - cp.x, m.body.position.z - cp.z).length() > 65.0:
-		var arrive2 := _push_outside_buildings(Vector2(cp.x, cp.z) + Vector2(-0.74, -0.67).normalized() * 7.5, 1.1)
+		var arrive2 := _push_outside_buildings(Vector2(cp.x, cp.z) + upwind * 7.5, 1.1)
 		_set_member_pose_transform(m, Vector3(arrive2.x, _ground_y(arrive2.x, arrive2.y), arrive2.y), m.work_yaw)
 	m.state = CrewState.ON_SCENE_MOVE
 
@@ -3245,6 +3895,9 @@ func _commit_order(m: CrewMember, order: Dictionary, start: Vector2, route: Arra
 	m.waypoints.clear()
 	m.waypoint_idx = 0
 	m.reported_action = false
+	m.backup_active = false
+	m.backup_target_role = ""
+	m.backup_braced = false
 	m.scene_task = str(order["id"])
 
 
@@ -3759,8 +4412,8 @@ func _move_toward_target(m: CrewMember, dt: float, arrived_state: CrewState) -> 
 	else:
 		m.stall_timer += dt
 	var ny := _ground_y(next2.x, next2.y)
-	if absf(ny - cur.y) < 0.6:                # Step onto a road edge or a slab over a few frames
-		ny = move_toward(cur.y, ny, maxf(m.cur_speed, 1.0) * 0.45 * dt)
+	if absf(ny - cur.y) < 0.72:                # Step smoothly onto curbs, porches & stair treads
+		ny = move_toward(cur.y, ny, maxf(m.cur_speed, 1.2) * 0.55 * dt)
 	m.phase = fposmod(m.phase + (next2 - cur2).length() * PI / 0.88, TAU * 64.0)
 	_set_member_pose_transform(m, Vector3(next2.x, ny, next2.y), m.cur_yaw)
 
@@ -4058,6 +4711,8 @@ func _animate_member(m: CrewMember, dt: float) -> void:
 		_hold_tool(m, "")
 		if m.wrench != null:
 			m.wrench.visible = false
+		if m.chock_prop != null:
+			m.chock_prop.visible = false
 		m.kneel_w = 0.0
 		m.still_w = 0.0
 		m.palm_w.fill(0.0)
@@ -4079,10 +4734,13 @@ func _animate_member(m: CrewMember, dt: float) -> void:
 	var look := _glance(m, t) * (1.0 if standing else 0.35)     # (yaw, pitch)
 	var reach := [NO_REACH, NO_REACH]                           # left & right glove
 	var elbows := Vector3(0.55, -1.0, 0.25)                     # which way the elbows point; mirrored for the left
-	var on_line := (not rit_mode) and m.role == "nozzle" and _attack_line_working() and m.state in [CrewState.ON_SCENE_MOVE, CrewState.ON_SCENE_WORK]
+	var backup_mode := (not rit_mode) and m.backup_active and m.state in [CrewState.ON_SCENE_MOVE, CrewState.ON_SCENE_WORK]
+	var backup_bracing := backup_mode and working and m.backup_braced and not m.smoke_crouching
+	var on_line := (not rit_mode) and (not backup_mode) and m.role == "nozzle" and _attack_line_working() and m.state in [CrewState.ON_SCENE_MOVE, CrewState.ON_SCENE_WORK]
 	var braced := on_line and working and not m.smoke_crouching
-	var hydrant_kneeling := (not rit_mode) and m.role == "hydrant" and working and m.tactical_stage == 1
-	var kneeling := hydrant_kneeling or rit_assisting
+	var hydrant_kneeling := (not rit_mode) and (not backup_mode) and m.role == "hydrant" and working and m.tactical_stage == 1
+	var driver_chocking := (not rit_mode) and m.role == "driver" and working and m.tactical_stage == 1
+	var kneeling := hydrant_kneeling or driver_chocking or rit_assisting
 	var smoke_crouch := (not rit_mode) and m.smoke_crouching
 
 	if rit_mode:
@@ -4117,10 +4775,24 @@ func _animate_member(m: CrewMember, dt: float) -> void:
 	elif braced:
 		var aim := _fire_aim_pos - m.body.position
 		look = Vector2(0.0, clampf(atan2(aim.y - 1.1, maxf(Vector2(aim.x, aim.z).length(), 1.0)) + 0.06, -0.25, 0.50))
+	elif backup_mode and working:
+		# Back-Up Firefighter: braced against 1.75" nozzle reaction OR hand-over-hand feeding hose slack around door corner
+		if backup_bracing:
+			var jitter := sin(t * 14.0) * 0.012
+			reach = [Vector3(-0.14, 0.72 + jitter, -0.44), Vector3(0.14, 0.78 - jitter, -0.36)]
+			elbows = Vector3(0.75, -0.65, 0.35)
+			look = Vector2(0.0, 0.04)
+		else:
+			var feed := sin(t * 3.8)
+			reach = [Vector3(-0.16, 0.86 + 0.03 * feed, -0.38 - 0.09 * feed), Vector3(0.16, 0.86 - 0.03 * feed, -0.38 + 0.09 * feed)]
+			elbows = Vector3(0.70, -0.75, 0.28)
+			look = Vector2(sin(t * 1.1) * 0.14, -0.06)
 	elif working:
 		match m.role:
-			"officer":                                          # Lapel mic up, reading eaves and smoke
+			"officer":                                          # Lapel mic up, reading eaves/smoke & directing nozzle crew
 				reach[1] = PALM_MIC
+				if sizeup_360_complete and fposmod(t * 0.24, 1.0) < 0.38:
+					reach[0] = Vector3(-0.18, 1.24 + 0.03 * sin(t * 2.4), -0.54)
 				look = Vector2(sin(t * 0.85) * 0.55, 0.12 + sin(t * 1.1) * 0.10)
 			"chief_c4":                                         # Marker on the C4 board, glancing up at the scene
 				var up := smoothstep(0.45, 0.85, sin(t * 0.65))
@@ -4160,7 +4832,7 @@ func _animate_member(m: CrewMember, dt: float) -> void:
 	_hold_tool(m, active_tool)
 	m.rig.is_spraying = braced and attack_water_flowing
 	var rig_aiming := braced or rit_swinging
-	var rig_crouching := (braced and attack_water_flowing) or smoke_crouch
+	var rig_crouching := (braced and attack_water_flowing) or backup_bracing or smoke_crouch
 	if _face_due(m, d):
 		m.watch_at = _attention(m, t, m.face_dt, braced, standing)
 		m.face_dt = 0.0
@@ -4168,7 +4840,7 @@ func _animate_member(m: CrewMember, dt: float) -> void:
 	_step_rig(m, d, look, active_tool, rig_aiming, rig_crouching)
 
 	m.kneel_w = move_toward(m.kneel_w, 1.0 if kneeling else 0.0, d / 0.45)
-	m.still_w = move_toward(m.still_w, 1.0 if standing and not braced and not kneeling and not smoke_crouch else 0.0, d / 0.6)
+	m.still_w = move_toward(m.still_w, 1.0 if standing and not braced and not backup_bracing and not kneeling and not smoke_crouch else 0.0, d / 0.6)
 	if m.still_w > 0.0:
 		_shift_weight(m, t, smoothstep(0.0, 1.0, m.still_w))
 	if m.kneel_w > 0.0:
@@ -4181,6 +4853,17 @@ func _animate_member(m: CrewMember, dt: float) -> void:
 			_pose_body(m, w, Vector3(0.0, 0.50, -0.02), Vector3(-0.34, 0.0, 0.0), Vector3(-0.44, 0.0, 0.0), [_sole(-0.16, -0.38), _knee_down(0.14, 0.02)], watch_pt)
 			reach = [assist_l, assist_r]
 			elbows = Vector3(0.85, -0.55, 0.32)
+		elif driver_chocking:
+			# Eng. Cole kneeling beside A171 left-rear duals placing fore & aft yellow wheel chocks!
+			var chock_phase := clampf(m.tactical_timer / CHOCK_KNEEL_DURATION, 0.0, 1.0)
+			var lateral := lerpf(-0.22, 0.22, smoothstep(0.35, 0.65, chock_phase))
+			var press := 0.04 * sin(t * 5.2)
+			var chock_local := Vector3(lateral, 0.14 + press * 0.4, -0.56 - absf(press))
+			if m.chock_prop != null:
+				m.chock_prop.transform = Transform3D(Basis(Vector3.UP, -PI * 0.5), chock_local)
+			_pose_body(m, w, Vector3(0.0, 0.48, -0.02), Vector3(-0.38, 0.0, 0.0), Vector3(-0.48, lateral * 0.35, 0.0), [_sole(-0.16, -0.38), _knee_down(0.13, 0.02)], chock_local)
+			reach = [chock_local + Vector3(-0.11, 0.05, 0.04), chock_local + Vector3(0.11, 0.05, 0.04)]
+			elbows = Vector3(0.85, -0.55, 0.30)
 		elif hydrant_kneeling and m.wrench != null:
 			# Hydrant wrench: the handle sweeps over the nut, both gloves ride on it
 			var plug := m.body.transform.affine_inverse() * m.action_target
@@ -4193,7 +4876,9 @@ func _animate_member(m: CrewMember, dt: float) -> void:
 			elbows = Vector3(0.9, -0.7, 0.3)
 	if m.wrench != null:
 		m.wrench.visible = hydrant_kneeling and m.kneel_w > 0.6
-	_reach(m, d, reach, elbows, 90.0 if hydrant_kneeling else 11.0)
+	if m.chock_prop != null:
+		m.chock_prop.visible = driver_chocking and m.kneel_w > 0.45
+	_reach(m, d, reach, elbows, 90.0 if (hydrant_kneeling or driver_chocking) else 11.0)
 
 
 func _animate_amr_medic(m: CrewMember, dt: float) -> void:
@@ -4322,11 +5007,23 @@ func _attention(m: CrewMember, t: float, d: float, braced: bool, standing: bool)
 	match m.state:
 		CrewState.ON_SCENE_MOVE, CrewState.ON_SCENE_WORK:
 			var working := m.state == CrewState.ON_SCENE_WORK
+			if m.backup_active:                             # Back-Up FF watches nozzleman & fire/corner
+				if m.backup_target_role == "player" and player.is_finite():
+					return fire if (m.backup_braced and beat < 0.55 and fire.is_finite()) else player
+				var noz_m := get_member("nozzle")
+				if noz_m != null and not noz_m.is_player_role:
+					return fire if (m.backup_braced and beat < 0.55 and fire.is_finite()) else _eyes_of(noz_m)
 			match m.role:
-				"officer":                                  # Reads the building while walking round it
+				"officer":                                  # Reads smoke/eaves on 360° and tracks nozzle crew once complete
 					if not m.waypoints.is_empty() and beat < 0.45:
 						var eaves := 6.0 if _call_type() in ["structure_fire", "commercial_fire"] or _structure_fire_burning() else 1.5
 						return Vector3(m.action_target.x, m.body.position.y + eaves, m.action_target.z)
+					if working and sizeup_360_complete and beat >= 0.70 and beat < 0.90:
+						var noz_m2 := get_member("nozzle")
+						if _is_player_on_hoseline() and player.is_finite():
+							return player
+						if noz_m2 != null and not noz_m2.is_player_role:
+							return _eyes_of(noz_m2)
 					if working and beat < 0.70:
 						return fire
 				"nozzle":
@@ -4718,41 +5415,76 @@ func _pick_crew_dialogue(m: CrewMember) -> String:
 	var call_nm := str(active_call.get("name", active_call.get("address", "the incident")))
 	var lines: Array[String] = []
 	if m.is_amr_medic:
-		lines = [
-			"AMR Medic 309: Thanks for the quick scene security, Engine 9 — airway's patent and vitals are up!",
-			"AMR Medic 309: Packaging patient for transport to Providence Portland Medical Center!",
-		]
+		if not amr_last_handoff_vitals.is_empty():
+			var hv := amr_last_handoff_vitals
+			lines = [
+				"AMR Medic 309: Monitoring %s — SpO2 %d%%, COHb %.1f%%, %s. High-flow O2 on!" % [
+					_amr_handoff_name if _amr_handoff_name != "" else "rescued patient",
+					int(round(float(hv.get("spo2_pct", 94.0)))), float(hv.get("cohb_pct", 12.0)),
+					str(hv.get("smoke_inhalation_status", "smoke inhalation")).to_lower()
+				],
+				"AMR Medic 309: Rehab station's open here at Medic 309 — grab water & swap SCBA bottles when you rotate out!",
+			]
+		elif amr_rehab_active:
+			lines = [
+				"AMR Medic 309: Rehab & triage staged upwind outside the collapse zone — step up for vitals & hydration anytime!",
+				"AMR Medic 309: Ready for any primary-search rescues — bring victims straight to the green triage zone!",
+			]
+		else:
+			lines = [
+				"AMR Medic 309: Thanks for the quick scene security, Engine 9 — airway's patent and vitals are up!",
+				"AMR Medic 309: Packaging patient for transport to Providence Portland Medical Center!",
+			]
 	elif on_scene:
+		if m.backup_active:
+			lines = [
+				"%s (Back-Up): I've got the 1.75-inch slack around the corner — push in and I'll absorb the nozzle reaction!" % m.crew_name,
+				"%s (Back-Up): Staying right on your tail at 2 m — holler if you need more line fed in!" % m.crew_name,
+			]
 		match m.role:
 			"officer":
-				if sizeup_360_complete:
+				if sizeup_360_complete and not sizeup_360_report.is_empty():
+					lines = [
+						"Capt. Lindholm: 360 complete — %s; %s; %s!" % [
+							str(sizeup_360_report.get("smoke_summary", "smoke showing")),
+							str(sizeup_360_report.get("basement_note", "check basement")),
+							str(sizeup_360_report.get("exposure_summary", "exposures noted"))
+						],
+						"Capt. Lindholm: %s" % str(sizeup_360_report.get("nozzle_direction", "Advance 1.75-inch attack line Alpha side!")),
+					]
+				elif sizeup_360_complete:
 					lines = [
 						"Capt. Lindholm: 360 complete — heavy smoke Alpha/Bravo side, Engine 9 Command established!",
 						"Capt. Lindholm: Primary search & fire attack on %s — watch overhead power lines!" % call_nm,
 					]
 				else:
 					lines = [
-						"Capt. Lindholm: Finishing my 360 perimeter walk — standby for Bravo/Charlie report!",
+						"Capt. Lindholm: Finishing my 360 perimeter walk — checking rear egress, basement & exposures!",
 						"Capt. Lindholm: Pull the 200ft red crosslay and standby on Alpha side!",
 					]
 			"hydrant":
-				var h_dist := int(round(_e9_world_pos().distance_to(_hydrant_cache_pos))) if _hydrant_cache_valid else 35
-				if hydrant_supply_active:
-					lines = [
-						"FF Brooks (Hydrant): 5-inch supply line's charged from the plug — Engine 9 has positive water!",
-						"FF Brooks (Hydrant): Hydrant valve's wide open at 65 PSI static — standing by on the plug!",
-					]
+				if not lines.is_empty():
+					pass
 				else:
-					lines = [
-						"FF Brooks (Hydrant): Plug's %d m out — wrenching the stem open now for 5-inch supply!" % h_dist,
-					]
+					var h_dist := int(round(_e9_world_pos().distance_to(_hydrant_cache_pos))) if _hydrant_cache_valid else 35
+					if hydrant_supply_active:
+						lines = [
+							"FF Brooks (Hydrant): 5-inch supply line's charged from the plug — Engine 9 has positive water!",
+							"FF Brooks (Hydrant): Hydrant valve's wide open at 65 PSI static — ready to back up your attack line!",
+						]
+					else:
+						lines = [
+							"FF Brooks (Hydrant): Plug's %d m out — wrenching the stem open now for 5-inch supply!" % h_dist,
+						]
 			"driver":
 				lines = [
-					"Eng. Cole (Driver): Pump engaged at 125 PSI, preconnect #1 is charged!",
-					"Eng. Cole (Driver): Tank-to-pump open at 500 gal — switching smoothly onto Brooks's hydrant supply!",
+					"Eng. Cole (Driver): Wheel chocks are set on A171 — pump engaged at 125 PSI, preconnect #1 charged!",
+					"Eng. Cole (Driver): Watching intake & discharge gauges — tank-to-pump open, ready for hydrant transfer!",
 				]
 			"nozzle":
-				if attack_water_flowing:
+				if not lines.is_empty():
+					pass
+				elif attack_water_flowing:
 					lines = [
 						"FF Reyes (Nozzle): Water's on the fire! Knocking down the Alpha side flames — back me up!",
 						"FF Reyes (Nozzle): Holding 150 GPM on the 1-3/4\" red preconnect — steam's lifting!",
@@ -4763,8 +5495,8 @@ func _pick_crew_dialogue(m: CrewMember) -> String:
 					]
 			"chief_c4":
 				lines = [
-					"Chief Vance (C4): Battalion 4 has Command at the C4 board — keep crews on air!",
-					"Chief Vance (C4): Command established on %s — give me a CAN report when you make entry!" % call_nm,
+					"Chief Vance (C4): Battalion 4 Command Post upwind at %.0f m standoff — outside 1.5x collapse zone!" % maxf(chief_command_post_standoff_m, CHIEF_MIN_STANDOFF_M),
+					"Chief Vance (C4): Command established on %s — give me a CAN report and PAR when you make entry!" % call_nm,
 				]
 	else:
 		match m.role:

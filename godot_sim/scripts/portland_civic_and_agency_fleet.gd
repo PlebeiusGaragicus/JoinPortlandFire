@@ -47,6 +47,11 @@ const LANE_PT_STEP_M := 4.5
 const MIN_PATROL_GAP_M := 24.0
 const STEER_MAX_RAD := 0.42
 const STEER_GAIN := 0.45
+const WHELEN_BLOCKING_HZ := 1.25      # 75 FPM synced NFPA 1901 SignalAlert 75 blocking cadence (matches Station9C4AndFleet!)
+const HYDRANT_KEEP_CLEAR_M := 4.6     # Never block active fire hydrants
+const E9_TAILBOARD_CLEAR_M := 11.2    # Leave Engine 9's tailboard (>= 6.6 m behind) & pump/hydrant corridor clear
+const E9_FRONT_CLEAR_M := 9.5
+const PFR_UNIT_CLEAR_M := 6.8         # Minimum separation from PF&R C4, Truck 19, Engine 19 & AMR Medic staging
 
 # PGE Downed-Line Standoff & Aerial_Boom Hydraulics
 const PGE_STANDOFF_M := 14.0          # Safe ~14 m setback (> 10 m live-line exclusion zone)
@@ -213,7 +218,7 @@ const FALLBACK_CORRIDORS := {
 }
 
 ## Staging offsets per agency kind along road_dir: [along_m, side_m, yaw_offset_deg]
-## Chosen to stay completely clear of Station9C4AndFleet's C4/AMR/PPB/E2 staging envelopes!
+## Chosen to stay completely clear of Station9C4AndFleet's C4/Truck 19/Engine 19/AMR staging envelopes!
 const STAGING_SLOTS := {
 	"ppb_interceptor": [22.0, -3.2, -154.0],        # Blocking oncoming lane angled across traffic
 	"pbot_maintenance_truck": [-33.0, 4.2, 10.0],   # Upstream lane closure w/ flashing amber arrow-board
@@ -221,6 +226,16 @@ const STAGING_SLOTS := {
 	"ppb_sert_bearcat": [-41.5, -4.6, 18.0],        # 2nd-alarm / tactical armored perimeter
 	"mcso_sheriff_suv": [34.0, 4.0, -162.0],        # County outer perimeter traffic block
 	"federal_tactical_suv": [-49.5, 4.4, 14.0],     # Stealth outer tactical staging
+}
+## Box-alarm structure/commercial fire outer traffic-blocking slots so the inner fireground belongs exclusively
+## to Engine 9 (with clear front/side hydrant corridor & tailboard), Battalion Chief 4, Truck 19, Engine 19 & AMR!
+const FIRE_SCENE_STAGING_SLOTS := {
+	"ppb_interceptor": [42.0, -3.4, -152.0],        # Downstream outer lane block well clear of Truck 19 & AMR
+	"pbot_maintenance_truck": [-50.0, 3.8, 12.0],   # Upstream outer lane closure w/ flashing amber arrow-board
+	"trimet_supervisor_suv": [50.0, 4.0, -172.0],   # Outer transit detour supervisor
+	"ppb_sert_bearcat": [-56.0, -4.4, 18.0],        # Outer tactical command perimeter
+	"mcso_sheriff_suv": [56.0, -3.8, -162.0],       # Outer county traffic block
+	"federal_tactical_suv": [-64.0, 4.2, 14.0],     # Outer perimeter staging
 }
 
 
@@ -397,6 +412,7 @@ class FleetUnit:
 	var strobe_mode: String = "amber"    # "rb" | "amber"
 	var strobes_active: bool = false
 	var strobe_phase_off: float = 0.0
+	var sync_group: int = 0              # 0 or 1 for synced Whelen Code-3 blocking alternating phases
 	var strobe_red_meshes: Array[MeshInstance3D] = []
 	var strobe_blue_meshes: Array[MeshInstance3D] = []
 	var strobe_amber_meshes: Array[MeshInstance3D] = []
@@ -448,6 +464,9 @@ var _unit_serial: int = 0
 var _strobe_t: float = 0.0
 var _cull_tick: int = 0
 var _manual_cam_pos: Vector3 = Vector3.INF
+var _engine9_ref: Node3D
+var _c4_fleet_ref: Node
+var _siblings_scanned: bool = false
 
 # Shared dynamic resources (explicitly cleared in _exit_tree for zero RID leaks)
 var _scene_cache: Dictionary = {}              # glb_path -> PackedScene (or null if unavailable)
@@ -874,17 +893,19 @@ func dispatch_scene_support(
 	var right2 := Vector2(-fwd2.y, fwd2.x)
 	var base_yaw := atan2(-fwd2.x, -fwd2.y)
 	var scene_xz := Vector2(scene_pos.x, scene_pos.z)
+	var is_box_fire := ct == "structure_fire" or ct == "commercial_fire" or is_tactical
+	var slot_table: Dictionary = FIRE_SCENE_STAGING_SLOTS if is_box_fire else STAGING_SLOTS
 
 	var spawned: Array[Node3D] = []
 	for idx in range(kinds.size()):
 		var kind := kinds[idx]
-		var slot: Array = STAGING_SLOTS.get(kind, [24.0 + float(idx) * 10.0, 3.5, 16.0])
+		var slot: Array = slot_table.get(kind, STAGING_SLOTS.get(kind, [24.0 + float(idx) * 10.0, 3.5, 16.0]))
 		var along_m: float = float(slot[0])
 		var side_m: float = float(slot[1])
 		var yaw_off: float = deg_to_rad(float(slot[2]))
 
 		var raw_xz := scene_xz + fwd2 * along_m + right2 * side_m
-		var clear_xz := _resolve_clear_stage_xz(raw_xz, fwd2, 3.8)
+		var clear_xz := _resolve_clear_stage_xz(raw_xz, fwd2, 3.8, scene_pos)
 		var gy := _sample_road_y(clear_xz.x, clear_xz.y)
 		var stage_pos := Vector3(clear_xz.x, gy, clear_xz.y)
 		var stage_yaw := base_yaw + yaw_off
@@ -896,7 +917,8 @@ func dispatch_scene_support(
 		unit.is_parked = true
 		unit.cur_speed = 0.0
 		unit.strobes_active = true
-		unit.strobe_phase_off = float(_staged.size()) * 0.27
+		unit.sync_group = (_staged.size() + idx) % 2
+		unit.strobe_phase_off = 0.5 if unit.sync_group == 1 else 0.0
 		unit.arrow_board_active = (kind == "pbot_maintenance_truck")
 		_place_unit_on_terrain(unit, stage_pos, stage_yaw)
 		_attach_staged_strobe_lights(unit)
@@ -905,6 +927,7 @@ func dispatch_scene_support(
 		unit.body.set_meta("role", role)
 		unit.body.set_meta("call_type", ct)
 		unit.body.set_meta("instant_staged", instant)
+		unit.body.set_meta("whelen_sync_group", unit.sync_group)
 
 		_staged.append(unit)
 		staged_units.append(unit.body)
@@ -1192,15 +1215,25 @@ func _refresh_unit_strobes(u: FleetUnit) -> void:
 	var want_blue := false
 	var want_amber := false
 	if u.strobes_active:
-		if u.strobe_mode == "rb":
-			# Alternating Whelen double-flash Red / Blue police strobe cadence
+		if u.role != "patrol":
+			# Synchronized Whelen SignalAlert 75 (1.25 Hz / 75 FPM) NFPA 1901 Code-3 blocking cadence —
+			# phase-locked in lockstep harmony with Station9C4AndFleet (C4, Truck 19, Engine 19, AMR)!
+			var bcyc := fposmod(_strobe_t * WHELEN_BLOCKING_HZ + (0.5 if u.sync_group == 1 else 0.0), 1.0)
+			var grp_a := (bcyc < 0.10) or (bcyc > 0.15 and bcyc < 0.25) or (bcyc > 0.30 and bcyc < 0.44)
+			var grp_b := (bcyc > 0.50 and bcyc < 0.60) or (bcyc > 0.65 and bcyc < 0.75) or (bcyc > 0.80 and bcyc < 0.94)
+			if u.strobe_mode == "rb":
+				want_red = grp_a
+				want_blue = grp_b
+			else:
+				want_amber = grp_a or grp_b
+		elif u.strobe_mode == "rb":
+			# Alternating Whelen double-flash Red / Blue patrol strobe cadence
 			var cyc := fposmod(_strobe_t * 2.8 + u.strobe_phase_off, 1.0)
 			want_red = (cyc < 0.14) or (cyc > 0.20 and cyc < 0.34)
 			want_blue = (cyc > 0.50 and cyc < 0.64) or (cyc > 0.70 and cyc < 0.84)
 		else:
-			# High-visibility double-flash amber utility / PBOT / TriMet warning strobe
-			var freq := 2.2 if u.role != "patrol" else 1.25
-			var acyc := fposmod(_strobe_t * freq + u.strobe_phase_off, 1.0)
+			# Subtle ambient utility / refuse safety amber beacon
+			var acyc := fposmod(_strobe_t * 1.25 + u.strobe_phase_off, 1.0)
 			want_amber = (acyc < 0.18) or (acyc > 0.28 and acyc < 0.46)
 
 	if want_red != u.strobe_red_on:
@@ -1844,18 +1877,81 @@ func _is_on_trimet_arterial(pos: Vector3) -> bool:
 	return false
 
 
-func _resolve_clear_stage_xz(desired_xz: Vector2, fwd2: Vector2, radius: float) -> Vector2:
+func _scan_fleet_siblings() -> void:
+	if _siblings_scanned:
+		return
+	_siblings_scanned = true
+	var host := get_parent()
+	if host == null:
+		return
+	for sib in host.get_children():
+		if sib == self:
+			continue
+		if _engine9_ref == null and sib is Node3D and ("strobes_on" in sib) and ("speed_mps" in sib) and ("is_driven" in sib):
+			_engine9_ref = sib as Node3D
+		if _c4_fleet_ref == null and sib.has_method("spawn_responding_units") and "active_responding_units" in sib:
+			_c4_fleet_ref = sib
+
+
+func _conflicts_with_fireground_corridors(xz: Vector2, radius: float, scene_pos: Vector3) -> bool:
+	_scan_fleet_siblings()
+	# 1. Keep active fire hydrant completely clear
+	if scene_pos.is_finite() and world_data != null and world_data.has_method("find_nearest_hydrant"):
+		var sh: Dictionary = world_data.find_nearest_hydrant(scene_pos.x, scene_pos.z)
+		if float(sh.get("dist_m", INF)) <= 85.0:
+			var hp3: Vector3 = sh.get("pos", Vector3.ZERO) as Vector3
+			if xz.distance_to(Vector2(hp3.x, hp3.z)) < HYDRANT_KEEP_CLEAR_M + radius * 0.45:
+				return true
+	# 2. Keep Engine 9's hull, pump panel, front bumper, 6.6 m tailboard & hydrant supply corridor clear!
+	if _engine9_ref != null and is_instance_valid(_engine9_ref):
+		var e9_p := _engine9_ref.global_position if _engine9_ref.is_inside_tree() else _engine9_ref.position
+		var e9_xz := Vector2(e9_p.x, e9_p.z)
+		if not scene_pos.is_finite() or e9_xz.distance_to(Vector2(scene_pos.x, scene_pos.z)) <= 95.0:
+			var eb := _engine9_ref.global_transform.basis if _engine9_ref.is_inside_tree() else _engine9_ref.transform.basis
+			var ef := Vector2(-eb.z.x, -eb.z.z)
+			ef = ef.normalized() if ef.length_squared() > 1e-4 else Vector2(0.0, -1.0)
+			var er := Vector2(-ef.y, ef.x)
+			var rel := xz - e9_xz
+			var lx := rel.dot(er)
+			var lz := rel.dot(ef)
+			if lx >= -(5.4 + radius * 0.4) and lx <= (4.4 + radius * 0.4) and lz >= -(E9_TAILBOARD_CLEAR_M + radius * 0.4) and lz <= (E9_FRONT_CLEAR_M + radius * 0.4):
+				return true
+			if world_data != null and world_data.has_method("find_nearest_hydrant"):
+				var eh: Dictionary = world_data.find_nearest_hydrant(e9_xz.x, e9_xz.y)
+				if float(eh.get("dist_m", INF)) <= 75.0:
+					var ehp3: Vector3 = eh.get("pos", Vector3.ZERO) as Vector3
+					var h2 := Vector2(ehp3.x, ehp3.z)
+					if Geometry2D.get_closest_point_to_segment(xz, e9_xz, h2).distance_to(xz) < radius + 2.4:
+						return true
+	# 3. Never overlap Battalion Chief 4, Truck 19, Engine 19, AMR Medic, or PPB staged by Station9C4AndFleet!
+	if _c4_fleet_ref != null and is_instance_valid(_c4_fleet_ref):
+		var units_v: Variant = _c4_fleet_ref.get("active_responding_units")
+		if units_v is Array:
+			for ru_v: Variant in (units_v as Array):
+				if ru_v is Node3D and is_instance_valid(ru_v as Node3D):
+					var ru := ru_v as Node3D
+					var rp: Vector3 = ru.get_meta("target_pos", ru.position) as Vector3
+					if xz.distance_to(Vector2(rp.x, rp.z)) < PFR_UNIT_CLEAR_M + radius * 0.5:
+						return true
+	return false
+
+
+func _resolve_clear_stage_xz(desired_xz: Vector2, fwd2: Vector2, radius: float, scene_pos: Vector3 = Vector3.INF) -> Vector2:
 	var xz := desired_xz
-	for _attempt in range(8):
+	var step_dir := fwd2 if (scene_pos.is_finite() and (desired_xz - Vector2(scene_pos.x, scene_pos.z)).dot(fwd2) >= 0.0) else -fwd2
+	for _attempt in range(12):
 		var clash := false
 		for u in _staged:
 			if u.body == null or not is_instance_valid(u.body):
 				continue
 			var up := Vector2(u.body.position.x, u.body.position.z)
 			if xz.distance_to(up) < radius + u.half_len + 1.5:
-				xz -= fwd2 * 5.0
+				xz += step_dir * 5.5
 				clash = true
 				break
+		if not clash and _conflicts_with_fireground_corridors(xz, radius, scene_pos):
+			xz += step_dir * 6.0
+			clash = true
 		if not clash:
 			break
 	return xz
@@ -2094,3 +2190,6 @@ func _exit_tree() -> void:
 	world_data = null
 	weather_ctrl = null
 	utility_grid = null
+	_engine9_ref = null
+	_c4_fleet_ref = null
+	_siblings_scanned = false

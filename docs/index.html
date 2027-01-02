@@ -93,6 +93,10 @@
 
     /* Controls */
     .controls { display: grid; grid-template-columns: 1fr 1fr; gap: 48px 64px; align-items: start; }
+    .source { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr); gap: 28px 56px; align-items: start; }
+    .source p { font-size: 15px; color: var(--muted); text-wrap: pretty; }
+    .source pre { padding: 18px 20px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); font: 13px/1.7 var(--mono); color: var(--ink); overflow-x: auto; }
+    .source .note { margin-top: 12px; font-size: 13px; color: var(--muted); }
     table { width: 100%; border-collapse: collapse; font-size: 14px; line-height: 1.5; }
     table + table { margin-top: 40px; }
     th, td { padding: 9px 12px 9px 0; border-bottom: 1px solid var(--line); text-align: left; vertical-align: baseline; }
@@ -126,7 +130,7 @@
       .stills { grid-template-columns: 1fr 1fr; }
     }
     @media (max-width: 760px) {
-      .controls { grid-template-columns: 1fr; }
+      .controls, .source { grid-template-columns: 1fr; }
       .reel figcaption { flex-direction: column; }
     }
     @media (max-width: 600px) {
@@ -166,7 +170,7 @@
             <a class="btn btn-play" href="play/">Play in Browser</a>
             <a class="btn btn-mac" id="macDownloadBtn" href="https://github.com/PlebeiusGaragicus/JoinPortlandFire/releases/latest">Download for macOS</a>
           </div>
-          <p class="meta"><span id="macMeta">Apple Silicon · macOS</span> · <a class="quiet" href="https://github.com/PlebeiusGaragicus/JoinPortlandFire/releases">All releases</a></p>
+          <p class="meta"><span id="macMeta">Apple Silicon · macOS</span> · <a class="quiet" href="#source">Run from source</a> · <a class="quiet" href="https://github.com/PlebeiusGaragicus/JoinPortlandFire/releases">Releases</a></p>
         </div>
       </div>
 
@@ -273,8 +277,9 @@
             <tr><th scope="row">911 dispatch</th><td><kbd>N</kbd></td><td><kbd>N</kbd></td></tr>
             <tr><th scope="row">Interact</th><td><kbd>E</kbd></td><td>–</td></tr>
             <tr><th scope="row">Crouch under smoke</th><td><kbd>C</kbd></td><td>–</td></tr>
-            <tr><th scope="row">SCBA mask</th><td>Hold <kbd>O</kbd></td><td>–</td></tr>
-            <tr><th scope="row">Thermal camera</th><td><kbd>T</kbd></td><td>–</td></tr>
+            <tr><th scope="row">SCBA mask</th><td>Hold <kbd>O</kbd></td><td><kbd>O</kbd></td></tr>
+            <tr><th scope="row">Thermal camera</th><td><kbd>T</kbd></td><td><kbd>T</kbd></td></tr>
+            <tr><th scope="row">Service record</th><td><kbd>F8</kbd></td><td>–</td></tr>
             <tr><th scope="row">MAYDAY</th><td><kbd>M</kbd></td><td>–</td></tr>
             <tr><th scope="row">Pump panel</th><td><kbd>P</kbd></td><td>–</td></tr>
             <tr><th scope="row">All controls</th><td><kbd>?</kbd></td><td>–</td></tr>
@@ -306,6 +311,22 @@
             </tbody>
           </table>
         </div>
+      </div>
+    </section>
+
+    <section id="source">
+      <h2>Run from source</h2>
+      <div class="source">
+        <div>
+          <p>Cloning the repository and running directly in Godot 4.8 (Metal 4.0 on Apple Silicon, Vulkan on Linux/Windows) is the full, uncompressed native experience — every 2K/4K PBR texture, all 69 Portland landmarks, live Blender asset builders, and zero hosting size constraints.</p>
+          <p class="note">Requires <a class="quiet" href="https://godotengine.org/download/">Godot 4.8</a>. The standalone macOS <code>.dmg</code> release also ships full native textures with zero compression downgrades.</p>
+        </div>
+        <pre><code>git clone https://github.com/PlebeiusGaragicus/JoinPortlandFire.git
+cd JoinPortlandFire
+/Applications/Godot.app/Contents/MacOS/Godot --path godot_sim
+
+# Optional: install "Station 9 Simulator.app" in /Applications
+python3 scripts/build_macos_dock_app.py --install-applications</code></pre>
       </div>
     </section>
   </main>

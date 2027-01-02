@@ -1,10 +1,13 @@
 class_name VictimSearchAndRescue
 extends Node3D
-## V13-A3 PRIMARY SEARCH & VICTIM CARRY-OUT
-##   - 1-2 unconscious civilians on the real interior floor of the burning compartment, clear of walls, stairs and furniture,
-##     in a spot that can be walked to from the front door.
-##   - Muffled coughs & weak calls lead the search; the FLIR K65 (TacticalToolsController) reads get_victim_heat_signatures().
-##   - [E] shoulder carry, [E] hand-over at the emerald EMS triage ring, which only shows while someone is being carried.
+## V13-A3 / VES & WALL-SEARCH VICTIM RESCUE
+##   - 1-2 civilians placed realistically inside interior rooms (near bedroom doors, beneath interior windows
+##     for VES, closet alcoves, or hallways), strictly inside interior walls and grounded on real floors.
+##   - Exposes accurate 36.8°C human body thermal signatures for FLIR K65 detection through zero-vis smoke.
+##   - Tracks physiological COHb (%) & smoke/thermal exposure decay driven by live compartment smoke layer,
+##     O2 depletion, and heat so rapid Primary Search, VES, and fire knockdown genuinely save lives.
+##   - Smooth shoulder / crouched low-profile carry through narrow interior doorways and down stairs straight
+##     to AMR Medic 309 triage transfer!
 ## Cost: 1 draw call per victim + 1 for the ring. No shadows, lights, particles or imported audio.
 ##
 ## WIRING (main.gd): setup() once; spawn_victims_for_fire() after ignite_structure_at(); every frame
@@ -14,19 +17,37 @@ signal victim_located(victim_name: String, pos: Vector3)
 signal victim_picked_up(victim_name: String)
 signal victim_rescued(victim_name: String, remaining: int)
 signal all_victims_rescued(address: String, count: int)
+signal victim_condition_changed(victim_name: String, clinical_status: String, cohb_pct: float)
+signal victim_handed_off_to_amr(victim_name: String, vitals: Dictionary)
+signal oriented_search_cue_changed(search_side: String, cue_text: String)
 
 const PED_GLB := "res://assets_v4/anim_pedestrian_casual.glb"
 const MAX_VICTIMS: int = 2
-const PICKUP_RANGE_M: float = 2.6
-const TRIAGE_RANGE_M: float = 3.6
-const LOCATE_RANGE_M: float = 4.5
-const HEARING_RANGE_M: float = 14.0
-const LEVEL_TOLERANCE_M: float = 2.2             # a player on the roof or upstairs is not beside the victim
+const PICKUP_RANGE_M: float = 2.85
+const TRIAGE_RANGE_M: float = 3.8
+const LOCATE_RANGE_M: float = 4.6
+const LOCATE_RANGE_UPRIGHT_SMOKE_M: float = 1.75 # Blind upper smoke layer: upright rescuer must almost touch victim
+const LOCATE_RANGE_CROUCH_BELOW_NP_M: float = 5.8 # Crouched below neutral plane: clear lower air opens search visibility
+const LOCATE_RANGE_TIC_M: float = 12.0           # FLIR K65 thermal camera spots 36.8°C victims through zero-vis smoke
+const LOCATE_TIC_CONE_DOT: float = 0.55          # ~56 deg half-angle FLIR viewfinder cone
+const NEUTRAL_PLANE_CLEARANCE_M: float = 0.08
+const HEARING_RANGE_M: float = 14.5
+const LEVEL_TOLERANCE_M: float = 2.3             # a player on the roof or upstairs is not beside the victim
 const WALL_MARGIN_M: float = 0.45
 const FURNITURE_MARGIN_M: float = 0.06
-const SURVIVAL_SEC: float = 210.0                # 100 -> 0 in flashover heat
-const BODY_TEMP_C: float = 37.5
-const LIFT_SEC: float = 0.65
+const SURVIVAL_SEC: float = 210.0                # fallback survival scale in flashover heat
+const BODY_TEMP_C: float = 36.8                  # Accurate live human thermal signature for FLIR K65
+const ARREST_MIN_TEMP_C: float = 34.4            # Warm body cools slowly after arrest; stays visible on FLIR
+const COHB_BASELINE_PCT: float = 2.5             # Mild smoke inhalation upon engine arrival
+const COHB_ARREST_PCT: float = 55.0              # Lethal carboxyhemoglobin threshold (~55% COHb)
+const UNCONSCIOUS_COHB_PCT: float = 35.0
+const UNCONSCIOUS_HEALTH_THRESH: float = 35.0
+const VICTIM_WEIGHT_MIN_KG: float = 64.0         # Realistic adult drag weight range (kg)
+const VICTIM_WEIGHT_MAX_KG: float = 88.0
+const DRAG_SPEED_MULT_CONSCIOUS: float = 0.86    # Additional speed factor over PlayerController.VICTIM_SPEED_SCALE
+const DRAG_SPEED_MULT_UNCONSCIOUS: float = 0.66  # Dead-weight unconscious drag slows rescuer realistically
+const DRAG_CROUCH_MULT_UNCONSCIOUS: float = 0.72
+const LIFT_SEC: float = 0.58
 const DRAW_DIST: float = 140.0
 const MAT_THICK: float = 0.03
 const GRID_M: float = 0.25
@@ -36,6 +57,7 @@ const WALL_MASK: int = 2
 const SOLID_MASK: int = 2 | 4 | 16
 const AUDIO_RATE: int = 16000
 const FLAT_PARTS: Array[String] = ["rug", "rug_small", "runner", "WoodTrim", "WallArt", "Curtains"]
+const BEDROOM_PARTS: Array[String] = ["Beds", "Nightstands", "Dressers"]
 
 const NAMES: Array[String] = ["Rosa Delgado", "Walter Nygaard", "June Whitaker", "Theo Lindqvist", "Priya Raman", "Hank Morrow", "Alma Reyes", "Silas Boone"]
 const OUTFITS: Array[Dictionary] = [
@@ -73,7 +95,7 @@ const JOINTS: Array = [["Head", Vector3(0.0, 0.12, 0.0)], ["", Vector3(0.0, 1.38
 	["Leg_L", Vector3.ZERO], ["Shin_L", Vector3.ZERO], ["Shin_L", Vector3(0.0, -0.42, 0.0)],
 	["Leg_R", Vector3.ZERO], ["Shin_R", Vector3.ZERO], ["Shin_R", Vector3(0.0, -0.42, 0.0)]]
 
-const RING_SHADER := "
+const RING_SHADER := """
 shader_type spatial;
 render_mode unshaded, cull_disabled, depth_draw_never, shadows_disabled, fog_disabled;
 void fragment() {
@@ -82,7 +104,7 @@ void fragment() {
 	ALBEDO = vec3(0.05, 0.95, 0.46) * (1.15 + 0.55 * breathe);
 	ALPHA = COLOR.a * breathe * rise;
 }
-"
+"""
 
 var world_data: WorldData = null
 var fire_engine: Node = null
@@ -103,12 +125,31 @@ var _spawn_serial: int = 0
 var _call_wait: float = 3.0
 var _heat_poll: float = 0.0
 var _heat_rate: float = 0.0                      # 1 = flashover heat, 0 = safe
+var _co_uptake_rate: float = 0.0                 # % COHb gained per second at floor level
 var _lift: float = 1.0
 var _lift_from: Transform3D = Transform3D.IDENTITY
 var _sway: float = 0.0                           # phase, runs with the ground covered
 var _sway_w: float = 0.0                         # 0 standing still .. 1 walking
 var _sway_speed: float = 0.0
 var _sway_at: Vector2 = Vector2.INF
+var _carry_y_smooth: float = INF                 # vertical stair-descent smoothing while carrying
+var _doorway_tuck: float = 0.0                   # 0 open room .. 1 tucked cleanly through narrow doorway/stairs
+var _carry_crouch_w: float = 0.0                 # 0 upright shoulder carry .. 1 low-profile crouch drag/carry
+
+# Low-profile smoke visibility, oriented right/left-hand search, drag weight & AMR handoff state
+var _smoke_fill: float = 0.0
+var _neutral_plane_world_y: float = INF
+var _compartment_o2: float = 0.209
+var _oriented_search_side: String = ""           # "left" | "right" | ""
+var _oriented_search_cue: String = ""
+var _last_emitted_search_cue: String = ""
+var _oriented_poll_t: float = 0.0
+var _saved_walk_speed: float = -1.0
+var _saved_crouch_speed: float = -1.0
+var _speed_override_active: bool = false
+var _tactile_ref: Node = null
+var _tic_ref: Node = null
+var _crewmates_ref: Node = null
 
 
 # =============================================================================
@@ -125,6 +166,10 @@ func setup(wd: WorldData, fire_eng: Node, audio_mgr: Node = null) -> void:
 		_build_bodies()
 		_build_ring()
 		_build_voice()
+
+
+func _exit_tree() -> void:
+	_restore_carrier_drag_speed()
 
 
 func _build_bodies() -> void:
@@ -159,6 +204,8 @@ func _build_bodies() -> void:
 		mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 		mi.visibility_range_end = DRAW_DIST
 		mi.visible = false
+		mi.set_meta("thermal_temp_c", BODY_TEMP_C)
+		mi.set_meta("thermal_kind", "victim")
 		add_child(mi)
 		_nodes.append(mi)
 	rig.free()
@@ -376,7 +423,7 @@ func _build_ring() -> void:
 
 
 # =============================================================================
-# SPAWNING
+# SPAWNING (REALISTIC INTERIOR ROOM ANCHORS, ZERO FLOATING, ZERO EXTERIOR CLIP)
 # =============================================================================
 
 func spawn_victims_for_fire(building_pos: Vector3, address: String, count: int = 2) -> Array[Dictionary]:
@@ -400,17 +447,33 @@ func spawn_victims_for_fire(building_pos: Vector3, address: String, count: int =
 	var first_name := _rng.randi() % NAMES.size()
 	for i in range(clampi(count, 1, MAX_VICTIMS)):
 		var found: Dictionary = _poses[i]["found"]
-		var spot: Variant = _find_floor_spot(info, rooms, (found["mesh"] as Mesh).get_aabb().size)
-		if spot == null:
+		var picked: Variant = _find_floor_spot(info, rooms, (found["mesh"] as Mesh).get_aabb().size)
+		if picked == null:
 			break                                    # a studio with no clean floor left for a second person
-		var xf: Transform3D = spot
+		var xf: Transform3D = picked["xf"]
+		var room_hint: String = str(picked["room_hint"])
 		var node := _nodes[i]
 		node.mesh = found["mesh"]
+		node.set_meta("thermal_temp_c", BODY_TEMP_C)
 		_place(node, xf)
 		node.visible = true
+		var init_cohb := COHB_BASELINE_PCT + _rng.randf_range(0.0, 2.2)
+		var weight_kg := snappedf(_rng.randf_range(VICTIM_WEIGHT_MIN_KG, VICTIM_WEIGHT_MAX_KG), 1.0)
+		var init_spo2 := _compute_spo2_pct(init_cohb, 0.209, 100.0)
+		var init_unconscious := _is_victim_unconscious(init_cohb, 100.0)
 		_victims.append({
 			"name": NAMES[(first_name + i * 3) % NAMES.size()], "slot": i, "pos": xf.origin, "xf": xf, "node": node,
 			"joints": xf * (found["joints"] as PackedVector3Array), "health": 100.0,
+			"cohb_pct": init_cohb, "spo2_pct": init_spo2, "thermal_dose": 0.0, "temp_c": BODY_TEMP_C,
+			"weight_kg": weight_kg, "unconscious": init_unconscious,
+			"co_exposure_status": _co_exposure_label(init_cohb),
+			"smoke_inhalation_status": _smoke_inhalation_label(init_cohb, 0.0, 100.0),
+			"airway_status": _airway_status_label(init_cohb, 0.0, 100.0),
+			"consciousness": _consciousness_label(init_cohb, 100.0),
+			"heart_rate_bpm": _heart_rate_for(init_cohb, 100.0),
+			"resp_rate_rpm": _resp_rate_for(init_cohb, 100.0),
+			"clinical_status": _clinical_status_for(init_cohb, 100.0, false),
+			"room_hint": room_hint, "spotted_via": "", "saved_alive": false,
 			"located": false, "carried": false, "rescued": false,
 		})
 	_triage = _find_triage_spot(info)
@@ -419,11 +482,22 @@ func spawn_victims_for_fire(building_pos: Vector3, address: String, count: int =
 
 
 func clear_victims() -> void:
+	_restore_carrier_drag_speed()
 	_victims.clear()
 	_carried = -1
 	_address = ""
 	_heat_rate = 0.0
+	_co_uptake_rate = 0.0
+	_smoke_fill = 0.0
+	_neutral_plane_world_y = INF
+	_compartment_o2 = 0.209
+	_oriented_search_side = ""
+	_oriented_search_cue = ""
+	_last_emitted_search_cue = ""
 	_lift = 1.0
+	_carry_y_smooth = INF
+	_doorway_tuck = 0.0
+	_carry_crouch_w = 0.0
 	for n in _nodes:
 		n.visible = false
 	if _ring != null:
@@ -445,10 +519,16 @@ static func _place(n: Node3D, xf: Transform3D) -> void:
 		n.transform = xf
 
 
-## Everything standing on the burning floor, as rectangles in the compartment frame, and the floor area reachable from the
-## front door. {"solid": Array[Rect2], "walls": Array[Rect2], "reach": {Vector2i: true}}; empty without furnished interiors.
+## Reads furnished interior obstacles, walkable interior bounds, flood-fill reachability from the entry door,
+## and realistic fire-victim room anchors (bedroom doors, windows/curtains, closets, and hallways).
 func _read_floorplan(info: Dictionary) -> Dictionary:
-	var out := {"solid": [] as Array[Rect2], "walls": [] as Array[Rect2], "reach": {}}
+	var out := {
+		"solid": [] as Array[Rect2],
+		"walls": [] as Array[Rect2],
+		"reach": {},
+		"walk_rect": Rect2(),
+		"anchors": [] as Array[Dictionary],
+	}
 	var host := get_parent().get_node_or_null("DetailedBuildingInteriors") as DetailedBuildingInteriors if get_parent() != null else null
 	if host == null:
 		return out
@@ -465,18 +545,54 @@ func _read_floorplan(info: Dictionary) -> Dictionary:
 		return out
 	var to_room := frame.affine_inverse() * it.frame
 	var room := Rect2(-half, half * 2.0)
+	var mapped_walk := _map_rect(to_room, it.walk).intersection(room)
+	if mapped_walk.has_area():
+		out["walk_rect"] = mapped_walk
+
+	var anchors: Array[Dictionary] = out["anchors"]
 	for f in it.footprints:
-		if str(f["part"]) in FLAT_PARTS or absf(float(f["y"]) - float(info["floor_y"])) > 0.6 or float(f.get("y0", 0.0)) > 1.0:
+		var part := str(f["part"])
+		if absf(float(f["y"]) - float(info["floor_y"])) > 0.6:
 			continue
 		var r := _map_rect(to_room, f["rect"])
 		if not r.intersects(room):
 			continue
+		# Interior window curtains -> realistic VES target right below the window sill
+		if part == "Curtains":
+			var c_pt := r.get_center()
+			var inward := (-c_pt).normalized() if c_pt.length() > 0.2 else Vector2.ZERO
+			anchors.append({"pos": c_pt + inward * 0.72, "zone": "Beneath Window (VES)", "bonus": 3.4})
+			continue
+		if part in FLAT_PARTS or float(f.get("y0", 0.0)) > 1.0:
+			continue
 		(out["solid"] as Array[Rect2]).append(r)
-		if str(f["part"]) == "DrywallWalls" or str(f["part"]) == "StairSteps":
+		if part == "DrywallWalls" or part == "StairSteps":
 			(out["walls"] as Array[Rect2]).append(r)
+			if part == "DrywallWalls":
+				# Endpoints of interior drywall partitions mark real bedroom doors & closet alcoves
+				var len_x := r.size.x
+				var len_y := r.size.y
+				if len_x >= len_y:
+					anchors.append({"pos": Vector2(r.position.x - 0.55, r.get_center().y), "zone": "Near Bedroom Door", "bonus": 3.8})
+					anchors.append({"pos": Vector2(r.end.x + 0.55, r.get_center().y), "zone": "Interior Hallway", "bonus": 3.2})
+				else:
+					anchors.append({"pos": Vector2(r.get_center().x, r.position.y - 0.55), "zone": "Near Bedroom Door", "bonus": 3.8})
+					anchors.append({"pos": Vector2(r.get_center().x, r.end.y + 0.55), "zone": "Interior Hallway", "bonus": 3.2})
+		elif part in BEDROOM_PARTS:
+			var center_p := r.get_center()
+			var inward_b := (-center_p).normalized() if center_p.length() > 0.25 else Vector2(1.0, 0.0)
+			var offset_m := maxf(r.size.x, r.size.y) * 0.5 + 0.55
+			var zone_s := "Bedroom Floor" if part == "Beds" else "Closet / Bedroom Alcove"
+			anchors.append({"pos": center_p + inward_b * offset_m, "zone": zone_s, "bonus": 4.2})
+			anchors.append({"pos": center_p + Vector2(-inward_b.y, inward_b.x) * offset_m, "zone": zone_s, "bonus": 3.6})
+
 	if not it.doors_local.is_empty():
 		var door := to_room * Vector3(it.doors_local[0].x, 0.0, it.doors_local[0].y)
-		out["reach"] = _flood(out["solid"], half, Vector2(door.x, door.z))
+		var door2 := Vector2(door.x, door.z)
+		out["reach"] = _flood(out["solid"], half, door2)
+		# Victims frequently collapse in the hallway ~2-4 m from the exit door while crawling out
+		var inward_d := (-door2).normalized() if door2.length() > 0.3 else Vector2(0.0, -1.0)
+		anchors.append({"pos": door2 + inward_d * 2.4, "zone": "Exit Hallway", "bonus": 3.1})
 	return out
 
 
@@ -534,54 +650,135 @@ static func _reachable(reach: Dictionary, half: Vector2, at: Vector2) -> bool:
 
 
 func _find_floor_spot(info: Dictionary, rooms: Dictionary, body: Vector3) -> Variant:
-	## Transform3D, or null when a second victim would have to lie in the furniture.
+	## Returns {"xf": Transform3D, "room_hint": String}, or null when a second victim cannot fit cleanly.
 	var frame: Transform3D = info["frame"]
 	var half: Vector2 = info["half"]
 	var floor_y: float = info["floor_y"]
 	var inv := frame.affine_inverse()
+	var walk_rect: Rect2 = rooms.get("walk_rect", Rect2())
+	var anchors: Array = rooms.get("anchors", [])
+
 	# [what to keep clear of, wall margin, distance between victims]. Studios are too cramped for the first; walls alone is last.
-	for tier: Array in [[rooms["solid"], WALL_MARGIN_M, 2.2], [rooms["solid"], 0.22, 1.2], [rooms["walls"], 0.22, 1.2]]:
+	for tier: Array in [[rooms["solid"], WALL_MARGIN_M, 2.2], [rooms["solid"], 0.24, 1.2], [rooms["walls"], 0.24, 1.2]]:
 		var obstacles: Array[Rect2] = tier[0]
 		if not _victims.is_empty() and not is_same(obstacles, rooms["solid"]):
 			return null
+		var margin := float(tier[1])
 		var options: Array[Dictionary] = []
-		for n in range(260):
+
+		# 1. Realistic tactical room anchors (bedroom doors, windows, closets, hallways) first!
+		for anc: Dictionary in anchors:
+			var base_at: Vector2 = anc["pos"]
+			for j in range(6):
+				var turned := j % 2 == 1
+				var e := Vector2(body.z, body.x) * 0.5 if turned else Vector2(body.x, body.z) * 0.5
+				var span := half - e - Vector2.ONE * margin
+				if span.x <= 0.0 or span.y <= 0.0:
+					continue
+				var jitter := Vector2.ZERO if j < 2 else Vector2(_rng.randf_range(-0.55, 0.55), _rng.randf_range(-0.55, 0.55))
+				var at := Vector2(clampf(base_at.x + jitter.x, -span.x, span.x), clampf(base_at.y + jitter.y, -span.y, span.y))
+				var cand := _evaluate_floor_candidate(at, e, turned, str(anc["zone"]), float(anc["bonus"]),
+					info, rooms, obstacles, walk_rect, inv, float(tier[2]))
+				if not cand.is_empty():
+					options.append(cand)
+
+		# 2. Random reachable interior sweeps (fallback & spread across rooms)
+		for n in range(240):
 			var turned := n % 2 == 1
 			var e := Vector2(body.z, body.x) * 0.5 if turned else Vector2(body.x, body.z) * 0.5
-			var span := half - e - Vector2.ONE * float(tier[1])
+			var span := half - e - Vector2.ONE * margin
 			if span.x <= 0.0 or span.y <= 0.0:
 				continue
 			var at := Vector2(_rng.randf_range(-span.x, span.x), _rng.randf_range(-span.y, span.y))
-			var box := Rect2(at - e, e * 2.0)
-			var test := box.grow(FURNITURE_MARGIN_M)
-			var free := _reachable(rooms["reach"], half, at)
-			for r in obstacles:
-				if not free or r.intersects(test):
-					free = false
-					break
-			for v in _victims:
-				var q := inv * (v["pos"] as Vector3)
-				if free and Vector2(q.x, q.z).distance_to(at) < float(tier[2]):
-					free = false
-			if not free:
-				continue
-			# Spread the victims over the house, away from the seat of the fire
-			var score := _rng.randf() * 2.0
-			for v in _victims:
-				var q := inv * (v["pos"] as Vector3)
-				score += minf(Vector2(q.x, q.z).distance_to(at), 7.0)
-			score += minf(_fire_distance(frame * Vector3(at.x, 0.0, at.y)), 4.0)
-			options.append({"at": at, "turned": turned, "score": score})
+			var zone := _infer_zone_from_coords(at, half)
+			var cand := _evaluate_floor_candidate(at, e, turned, zone, 0.0,
+				info, rooms, obstacles, walk_rect, inv, float(tier[2]))
+			if not cand.is_empty():
+				options.append(cand)
+
 		options.sort_custom(func(a: Dictionary, b: Dictionary) -> bool: return float(a["score"]) > float(b["score"]))
-		for o in options.slice(0, 24):
+		for o in options.slice(0, 28):
 			var at: Vector2 = o["at"]
 			var yaw := (PI * 0.5 if bool(o["turned"]) else 0.0) + (PI if _rng.randf() < 0.5 else 0.0)
-			var xf := Transform3D(frame.basis * Basis(Vector3.UP, yaw), frame * Vector3(at.x, 0.0, at.y))
-			xf.origin.y = floor_y
+			var world_p := frame * Vector3(at.x, 0.0, at.y)
+			world_p.y = _interior_floor_y(world_p, floor_y)
+			var xf := Transform3D(frame.basis * Basis(Vector3.UP, yaw), world_p)
 			if _is_clear(xf * Transform3D(Basis.IDENTITY, Vector3(0.0, 0.32, 0.0)), Vector3(body.x, 0.44, body.z)):
-				return xf
-	# Nothing fits a whole body: the middle of the compartment is at least inside and on the floor
-	return Transform3D(frame.basis, Vector3(frame.origin.x, floor_y, frame.origin.z)) if _victims.is_empty() else null
+				return {"xf": xf, "room_hint": str(o["zone"])}
+
+	# Nothing fits a whole body: center of the interior floor is strictly inside walls and grounded.
+	if _victims.is_empty():
+		var fallback_p := Vector3(frame.origin.x, _interior_floor_y(frame.origin, floor_y), frame.origin.z)
+		return {"xf": Transform3D(frame.basis, fallback_p), "room_hint": "Interior Room"}
+	return null
+
+
+func _evaluate_floor_candidate(
+	at: Vector2,
+	e: Vector2,
+	turned: bool,
+	zone: String,
+	anchor_bonus: float,
+	info: Dictionary,
+	rooms: Dictionary,
+	obstacles: Array[Rect2],
+	walk_rect: Rect2,
+	inv: Transform3D,
+	min_sep: float
+) -> Dictionary:
+	var frame: Transform3D = info["frame"]
+	var half: Vector2 = info["half"]
+	var box := Rect2(at - e, e * 2.0)
+	# Strictly inside interior walkable bounds (never outside exterior walls!)
+	if walk_rect.has_area():
+		var inner_walk := walk_rect.grow(-0.18)
+		if inner_walk.has_area() and not inner_walk.encloses(box):
+			return {}
+	if not _reachable(rooms["reach"], half, at):
+		return {}
+	var test := box.grow(FURNITURE_MARGIN_M)
+	for r in obstacles:
+		if r.intersects(test):
+			return {}
+	for v in _victims:
+		var q := inv * (v["pos"] as Vector3)
+		if Vector2(q.x, q.z).distance_to(at) < min_sep:
+			return {}
+
+	var score := anchor_bonus + _rng.randf() * 1.4
+	for v in _victims:
+		var q := inv * (v["pos"] as Vector3)
+		score += minf(Vector2(q.x, q.z).distance_to(at), 7.0)
+	score += minf(_fire_distance(frame * Vector3(at.x, 0.0, at.y)), 4.5)
+	return {"at": at, "turned": turned, "zone": zone, "score": score}
+
+
+static func _infer_zone_from_coords(at: Vector2, half: Vector2) -> String:
+	var edge_x := half.x - absf(at.x)
+	var edge_z := half.y - absf(at.y)
+	if minf(edge_x, edge_z) < 1.15:
+		return "Near Exterior Wall / Window"
+	if absf(at.x) < half.x * 0.35:
+		return "Interior Hallway"
+	return "Interior Bedroom"
+
+
+## Grounds victim directly on real interior floor surface (clamped near compartment floor_y so never floating).
+func _interior_floor_y(world_pos: Vector3, floor_y: float) -> float:
+	var space := _space()
+	if space == null:
+		return floor_y
+	var q := PhysicsRayQueryParameters3D.create(
+		Vector3(world_pos.x, floor_y + 0.85, world_pos.z),
+		Vector3(world_pos.x, floor_y - 0.50, world_pos.z),
+		GROUND_MASK | SOLID_MASK
+	)
+	var hit := space.intersect_ray(q)
+	if not hit.is_empty():
+		var hy := (hit["position"] as Vector3).y
+		if absf(hy - floor_y) <= 0.35:
+			return hy
+	return floor_y
 
 
 func _fire_distance(p: Vector3) -> float:
@@ -610,15 +807,61 @@ func _is_clear(xf: Transform3D, size: Vector3) -> bool:
 	return space.intersect_shape(q, 1).is_empty()
 
 
+func _find_amr_staging_pos(centre: Vector3) -> Vector3:
+	if get_parent() == null:
+		return Vector3.INF
+	for ch in get_parent().get_children():
+		if ch == self:
+			continue
+		# Check PFRCrewmatesController AMR medics / staging
+		if ch.has_method("execute_command_order"):
+			var amr_p: Variant = ch.get("_amr_patient_pos")
+			if amr_p is Vector3 and (amr_p as Vector3).is_finite() and (amr_p as Vector3) != Vector3.ZERO:
+				var d := Vector2((amr_p as Vector3).x - centre.x, (amr_p as Vector3).z - centre.z).length()
+				if d >= 7.0 and d <= 50.0:
+					return amr_p as Vector3
+		# Check Station9C4AndFleet responding AMR Medic 309 unit
+		var units: Variant = ch.get("active_responding_units")
+		if units is Array:
+			for u: Variant in (units as Array):
+				if is_instance_valid(u) and u is Node3D:
+					var kind := str((u as Node).get_meta("unit_kind", "")).to_lower()
+					var nm := String((u as Node).name).to_lower()
+					if "amr" in kind or "amr" in nm or "medic" in nm:
+						var upos := (u as Node3D).global_position
+						var d := Vector2(upos.x - centre.x, upos.z - centre.z).length()
+						if d >= 8.0 and d <= 55.0:
+							return upos
+	return Vector3.INF
+
+
 func _find_triage_spot(info: Dictionary) -> Transform3D:
-	## 10-13 m out from the facade that faces Engine 9 when it is on scene, otherwise the nearest street.
+	## Prefers staging beside AMR Medic 309 when on scene, else 10-13 m out from the facade facing Engine 9 / street.
 	var frame: Transform3D = info["frame"]
 	var outer: Rect2 = info["outer"]
 	var mid := outer.get_center()
 	var centre := frame * Vector3(mid.x, 0.0, mid.y)
-	var aim := _nearest_street(centre)
+	var near: Array = fire_engine.call("get_buildings_near", centre, outer.size.length() + 34.0) if fire_engine.has_method("get_buildings_near") else []
+
+	var amr_pos := _find_amr_staging_pos(centre)
+	if amr_pos.is_finite():
+		var dir_to_scene := Vector2(centre.x - amr_pos.x, centre.z - amr_pos.z)
+		var dir_n := dir_to_scene.normalized() if dir_to_scene.length() > 0.5 else Vector2(0.0, 1.0)
+		var side_n := Vector2(-dir_n.y, dir_n.x)
+		for cand_off: Vector2 in [dir_n * 4.0, side_n * 3.8, -side_n * 3.8, dir_n * 5.2]:
+			var at := Vector3(amr_pos.x + cand_off.x, amr_pos.y, amr_pos.z + cand_off.y)
+			var space_left := 1e9
+			for b: Dictionary in near:
+				space_left = minf(space_left, float(fire_engine.call("_box_distance", b, at)))
+			if space_left >= 2.0:
+				at.y = _ground(at)
+				var xf_amr := Transform3D(Basis(Vector3.UP, atan2(dir_n.x, dir_n.y)), at)
+				if _is_clear(xf_amr * Transform3D(Basis.IDENTITY, Vector3(0.0, 1.1, 0.0)), Vector3(2.8, 1.5, 2.4)):
+					return xf_amr
+
+	var aim := amr_pos if amr_pos.is_finite() else _nearest_street(centre)
 	var engine: Node3D = fire_engine.call("_find_engine9") if fire_engine.has_method("_find_engine9") else null
-	if engine != null and engine.is_inside_tree() and Vector2(engine.global_position.x - centre.x, engine.global_position.z - centre.z).length() < 45.0:
+	if not amr_pos.is_finite() and engine != null and engine.is_inside_tree() and Vector2(engine.global_position.x - centre.x, engine.global_position.z - centre.z).length() < 45.0:
 		aim = engine.global_position
 	var to := frame.basis.inverse() * (aim - centre)
 	var first := Vector2(signf(to.x), 0.0) if absf(to.x) - outer.size.x * 0.5 > absf(to.z) - outer.size.y * 0.5 else Vector2(0.0, signf(to.z))
@@ -628,7 +871,6 @@ func _find_triage_spot(info: Dictionary) -> Transform3D:
 	for f: Vector2 in [first, Vector2(0.0, 1.0), Vector2(1.0, 0.0), Vector2(-1.0, 0.0), Vector2(0.0, -1.0)]:
 		if f != Vector2.ZERO and not facades.has(f):
 			facades.append(f)
-	var near: Array = fire_engine.call("get_buildings_near", centre, outer.size.length() + 34.0) if fire_engine.has_method("get_buildings_near") else []
 	var fallback := Transform3D.IDENTITY
 	var fallback_room := -1e9
 	for out in facades:
@@ -688,35 +930,160 @@ func _ground(p: Vector3) -> float:
 
 
 # =============================================================================
-# QUERIES
+# QUERIES & THERMAL SIGNATURES (36.8°C FLIR K65)
 # =============================================================================
 
 func get_victims() -> Array[Dictionary]:
 	var out: Array[Dictionary] = []
 	for v in _victims:
-		out.append({"name": v["name"], "pos": v["pos"], "health": v["health"], "located": v["located"], "carried": v["carried"], "rescued": v["rescued"]})
-	return out
-
-
-## The documented keys plus "located", "carried" and "joints": world positions in JOINTS order, for drawing a body shape.
-## "alive" turns false when a victim has gone into arrest; they stay warm and can still be rescued.
-func get_victim_heat_signatures() -> Array[Dictionary]:
-	var out: Array[Dictionary] = []
-	for v in _victims:
 		out.append({
-			"pos": (v["pos"] as Vector3) + Vector3.UP * 0.16, "temp_c": BODY_TEMP_C, "alive": float(v["health"]) > 0.0,
-			"rescued": v["rescued"], "name": v["name"], "located": v["located"], "carried": v["carried"], "joints": v["joints"],
+			"name": v["name"], "pos": v["pos"], "health": v["health"],
+			"cohb_pct": snappedf(float(v.get("cohb_pct", COHB_BASELINE_PCT)), 0.1),
+			"spo2_pct": snappedf(float(v.get("spo2_pct", 97.0)), 1.0),
+			"temp_c": snappedf(float(v.get("temp_c", BODY_TEMP_C)), 0.1),
+			"weight_kg": snappedf(float(v.get("weight_kg", 75.0)), 1.0),
+			"unconscious": bool(v.get("unconscious", false)),
+			"co_exposure_status": str(v.get("co_exposure_status", "MILD CO EXPOSURE")),
+			"smoke_inhalation_status": str(v.get("smoke_inhalation_status", "MILD SMOKE INHALATION")),
+			"airway_status": str(v.get("airway_status", "PATENT")),
+			"consciousness": str(v.get("consciousness", "ALERT / COUGHING")),
+			"heart_rate_bpm": int(v.get("heart_rate_bpm", 96)),
+			"resp_rate_rpm": int(v.get("resp_rate_rpm", 20)),
+			"clinical_status": str(v.get("clinical_status", "CONSCIOUS — COUGHING")),
+			"room_hint": str(v.get("room_hint", "Interior Room")),
+			"spotted_via": str(v.get("spotted_via", "")),
+			"located": v["located"], "carried": v["carried"], "rescued": v["rescued"],
+			"saved_alive": bool(v.get("saved_alive", false)),
 		})
 	return out
 
 
+func build_victim_vitals_report(v: Dictionary) -> Dictionary:
+	var cohb := snappedf(float(v.get("cohb_pct", COHB_BASELINE_PCT)), 0.1)
+	var spo2 := snappedf(float(v.get("spo2_pct", _compute_spo2_pct(cohb, _compartment_o2, float(v.get("health", 100.0))))), 1.0)
+	var tdose := float(v.get("thermal_dose", 0.0))
+	var hp := float(v.get("health", 100.0))
+	var alive := hp > 0.0 and cohb < COHB_ARREST_PCT
+	return {
+		"name": str(v.get("name", "Civilian")),
+		"alive": alive,
+		"spo2_pct": spo2,
+		"cohb_pct": cohb,
+		"co_exposure_status": str(v.get("co_exposure_status", _co_exposure_label(cohb))),
+		"smoke_inhalation_status": str(v.get("smoke_inhalation_status", _smoke_inhalation_label(cohb, tdose, hp))),
+		"airway_status": str(v.get("airway_status", _airway_status_label(cohb, tdose, hp))),
+		"consciousness": str(v.get("consciousness", _consciousness_label(cohb, hp))),
+		"heart_rate_bpm": int(v.get("heart_rate_bpm", _heart_rate_for(cohb, hp))),
+		"resp_rate_rpm": int(v.get("resp_rate_rpm", _resp_rate_for(cohb, hp))),
+		"temp_c": snappedf(float(v.get("temp_c", BODY_TEMP_C)), 0.1),
+		"weight_kg": snappedf(float(v.get("weight_kg", 75.0)), 1.0),
+		"clinical_status": str(v.get("clinical_status", _clinical_status_for(cohb, hp, bool(v.get("rescued", false))))),
+		"room_hint": str(v.get("room_hint", "Interior Room")),
+		"spotted_via": str(v.get("spotted_via", "")),
+	}
+
+
+func get_oriented_search_cue(player_pos: Vector3 = Vector3.INF) -> Dictionary:
+	var vis := get_victim_visibility_profile(player_pos) if player_pos.is_finite() else {}
+	return {
+		"search_side": _oriented_search_side,
+		"search_label": ("RIGHT-HAND ORIENTED SEARCH" if _oriented_search_side == "right" else ("LEFT-HAND ORIENTED SEARCH" if _oriented_search_side == "left" else "PRIMARY SEARCH — ANCHOR TO A WALL")),
+		"cue": _oriented_search_cue,
+		"below_neutral_plane": bool(vis.get("below_neutral_plane", true)),
+		"tic_active": bool(vis.get("tic_active", false)),
+		"effective_spot_range_m": float(vis.get("effective_spot_range_m", LOCATE_RANGE_M)),
+	}
+
+
+func get_victim_visibility_profile(player_pos: Vector3) -> Dictionary:
+	var crouched := _is_carrier_crouching()
+	var eye_y := player_pos.y + (0.92 if crouched else 1.62)
+	var in_smoke := _smoke_fill > 0.30 and _is_pos_in_fire_smoke(player_pos)
+	var below_np := (not is_finite(_neutral_plane_world_y)) or (eye_y <= _neutral_plane_world_y - NEUTRAL_PLANE_CLEARANCE_M)
+	var tic_on := _is_tic_scanning()
+	var spot_m := LOCATE_RANGE_M
+	var method := "VISUAL"
+	if tic_on:
+		spot_m = LOCATE_RANGE_TIC_M
+		method = "FLIR K65 TIC"
+	elif in_smoke:
+		if below_np or crouched:
+			spot_m = lerpf(LOCATE_RANGE_CROUCH_BELOW_NP_M, 3.8, clampf((_smoke_fill - 0.30) / 0.70, 0.0, 1.0))
+			method = "LOW-PROFILE CROUCH"
+		else:
+			spot_m = LOCATE_RANGE_UPRIGHT_SMOKE_M
+			method = "TACTILE SWEEP"
+	elif crouched:
+		spot_m = 5.4
+		method = "LOW-PROFILE VISUAL"
+	return {
+		"in_smoke": in_smoke,
+		"smoke_fill": snappedf(_smoke_fill, 0.02),
+		"neutral_plane_world_y": _neutral_plane_world_y,
+		"player_eye_y": snappedf(eye_y, 0.02),
+		"crouched": crouched,
+		"below_neutral_plane": below_np,
+		"tic_active": tic_on,
+		"effective_spot_range_m": snappedf(spot_m, 0.1),
+		"detection_method": method,
+	}
+
+
+func get_active_carry_speed_multiplier() -> float:
+	if _carried < 0 or _carried >= _victims.size():
+		return 1.0
+	var v := _victims[_carried]
+	var w_kg := float(v.get("weight_kg", 75.0))
+	var mass_factor := clampf(1.0 - (w_kg - 65.0) * 0.0055, 0.84, 1.02)
+	var uncon := bool(v.get("unconscious", false))
+	var base := DRAG_SPEED_MULT_UNCONSCIOUS if uncon else DRAG_SPEED_MULT_CONSCIOUS
+	return clampf(base * mass_factor, 0.56, 0.90)
+
+
+## The documented keys plus "located", "carried", "joints", "cohb_pct", "room_hint" & "clinical_status".
+## Live humans radiate 36.8°C for unmistakable FLIR K65 detection through blinding black smoke!
+func get_victim_heat_signatures() -> Array[Dictionary]:
+	var out: Array[Dictionary] = []
+	for v in _victims:
+		out.append({
+			"pos": (v["pos"] as Vector3) + Vector3.UP * 0.16,
+			"temp_c": float(v.get("temp_c", BODY_TEMP_C)),
+			"alive": float(v["health"]) > 0.0,
+			"rescued": v["rescued"],
+			"name": v["name"],
+			"located": v["located"],
+			"carried": v["carried"],
+			"joints": v["joints"],
+			"cohb_pct": snappedf(float(v.get("cohb_pct", COHB_BASELINE_PCT)), 0.1),
+			"room_hint": str(v.get("room_hint", "Interior Room")),
+			"clinical_status": str(v.get("clinical_status", "")),
+		})
+	return out
+
+
+func get_victim_medical_telemetry() -> Array[Dictionary]:
+	return get_victims()
+
+
 func get_rescue_status() -> Dictionary:
 	var rescued := 0
+	var rescued_alive := 0
 	for v in _victims:
-		rescued += int(bool(v["rescued"]))
+		if bool(v["rescued"]):
+			rescued += 1
+			if bool(v.get("saved_alive", float(v["health"]) > 0.0)):
+				rescued_alive += 1
 	return {
-		"total": _victims.size(), "rescued": rescued, "carrying": _carried >= 0,
+		"total": _victims.size(), "rescued": rescued, "rescued_alive": rescued_alive,
+		"carrying": _carried >= 0,
 		"carrying_name": str(_victims[_carried]["name"]) if _carried >= 0 else "",
+		"carrying_cohb_pct": snappedf(float(_victims[_carried].get("cohb_pct", 0.0)), 0.1) if _carried >= 0 else 0.0,
+		"carrying_spo2_pct": snappedf(float(_victims[_carried].get("spo2_pct", 98.0)), 1.0) if _carried >= 0 else 0.0,
+		"carrying_unconscious": bool(_victims[_carried].get("unconscious", false)) if _carried >= 0 else false,
+		"carrying_weight_kg": snappedf(float(_victims[_carried].get("weight_kg", 0.0)), 1.0) if _carried >= 0 else 0.0,
+		"carry_speed_mult": snappedf(get_active_carry_speed_multiplier(), 0.02),
+		"oriented_search_side": _oriented_search_side,
+		"oriented_search_cue": _oriented_search_cue,
 		"triage_pos": _triage.origin if not _victims.is_empty() else Vector3.ZERO,
 	}
 
@@ -727,15 +1094,39 @@ func is_carrying() -> bool:
 
 func get_prompt_for_player(player_pos: Vector3) -> Dictionary:
 	if _carried >= 0:
-		var who := str(_victims[_carried]["name"])
+		var v := _victims[_carried]
+		var who := str(v["name"])
+		var cohb := float(v.get("cohb_pct", 0.0))
+		var spo2 := int(round(float(v.get("spo2_pct", 94.0))))
+		var w_kg := int(round(float(v.get("weight_kg", 75.0))))
+		var uncon := bool(v.get("unconscious", false))
+		var mode_s := "LOW-DRAGGING UNCONSCIOUS" if (uncon and _carry_crouch_w > 0.35) else ("DRAGGING UNCONSCIOUS" if uncon else "CARRYING")
 		var d := _triage_distance(player_pos)
 		if d <= TRIAGE_RANGE_M:
-			return {"found": true, "prompt": "[E] Transfer %s to AMR Triage / Stryker Stretcher!" % who, "kind": "triage_transfer"}
-		return {"found": true, "prompt": "CARRYING %s — Exit to Emerald EMS Triage Zone (%.0f m)" % [who, d], "kind": "carrying"}
+			return {"found": true, "prompt": "[E] Handoff %s to AMR Medic 309 (SpO2 %d%% · COHb %.0f%%)!" % [who, spo2, cohb], "kind": "triage_transfer"}
+		return {"found": true, "prompt": "%s %s (%d kg · SpO2 %d%% · COHb %.0f%%) — Exit to AMR Triage (%.0f m)" % [mode_s, who, w_kg, spo2, cohb, d], "kind": "carrying"}
 	var i := _victim_in_reach(player_pos)
 	if i >= 0:
-		return {"found": true, "prompt": "[E] Rescue Carry %s (Primary Search)" % str(_victims[i]["name"]), "kind": "victim_pickup"}
-	return {"found": false, "prompt": "", "kind": ""}
+		var v := _victims[i]
+		var verb := "Drag Unconscious" if bool(v.get("unconscious", false)) else "Rescue Carry"
+		return {
+			"found": true,
+			"prompt": "[E] %s %s (%d kg) — %s (SpO2 %d%% · COHb %.0f%%)" % [
+				verb, str(v["name"]), int(round(float(v.get("weight_kg", 75.0)))),
+				str(v.get("room_hint", "Primary Search")), int(round(float(v.get("spo2_pct", 95.0)))), float(v.get("cohb_pct", 0.0))
+			],
+			"kind": "victim_pickup",
+			"oriented_search_side": _oriented_search_side,
+			"oriented_search_cue": _oriented_search_cue,
+		}
+	# Keep found=false when no victim is in pickup reach so we never shadow doors/PPV/ladders/valves!
+	return {
+		"found": false,
+		"prompt": "",
+		"kind": "",
+		"oriented_search_side": _oriented_search_side,
+		"oriented_search_cue": _oriented_search_cue,
+	}
 
 
 func _triage_distance(p: Vector3) -> float:
@@ -756,19 +1147,20 @@ func _victim_in_reach(p: Vector3) -> int:
 	return best
 
 
-## No lifting people through drywall. Two heights, so that a sofa in between does not count as a wall.
+## No lifting people through drywall. Multi-height probe so bed frames, door jambs, or crouches don't falsely block pickup.
 func _walled_off(p: Vector3, victim: Vector3) -> bool:
 	var space := _space()
 	if space == null:
 		return false
-	for h: float in [0.45, 1.35]:
-		if space.intersect_ray(PhysicsRayQueryParameters3D.create(p + Vector3.UP * 1.35, victim + Vector3.UP * h, WALL_MASK)).is_empty():
-			return false
+	for src_h: float in [0.95, 1.45]:
+		for dst_h: float in [0.35, 1.15]:
+			if space.intersect_ray(PhysicsRayQueryParameters3D.create(p + Vector3.UP * src_h, victim + Vector3.UP * dst_h, WALL_MASK)).is_empty():
+				return false
 	return true
 
 
 # =============================================================================
-# CARRY & HAND-OVER
+# CARRY & HAND-OVER (SMOOTH DOORWAY & STAIR EXTRACTION)
 # =============================================================================
 
 func interact(player_pos: Vector3) -> Dictionary:
@@ -778,50 +1170,66 @@ func interact(player_pos: Vector3) -> Dictionary:
 			return _transfer()
 		# Both arms are busy: claim the key so that no prop or valve is grabbed on the way out
 		return {"consumed": true, "action": "carrying", "victim_name": who, "carrying": true,
-			"msg": "Carrying %s — get to the emerald EMS triage zone!" % who}
+			"msg": "Carrying %s — exit through doorway to AMR Medic 309 triage!" % who}
 	var i := _victim_in_reach(player_pos)
 	if i < 0:
 		return {"consumed": false, "action": "", "victim_name": "", "carrying": false, "msg": ""}
 	var v := _victims[i]
-	_locate(v)
+	_locate(v, "TACTILE / RESCUE CONTACT")
 	_carried = i
 	v["carried"] = true
 	_lift = 0.0
 	_lift_from = v["xf"]
+	_carry_y_smooth = (v["xf"] as Transform3D).origin.y
+	_doorway_tuck = 0.0
+	_apply_carrier_drag_speed()
 	_ring.visible = true
 	if _voice != null:
 		_voice.stop()
 	if audio_manager != null and is_instance_valid(audio_manager) and audio_manager.has_method("play_turnout_rustle"):
 		audio_manager.call("play_turnout_rustle")
 	victim_picked_up.emit(str(v["name"]))
+	var uncon := bool(v.get("unconscious", false))
+	var haul_s := "dragging unconscious" if uncon else "carrying"
 	return {"consumed": true, "action": "picked_up", "victim_name": v["name"], "carrying": true,
-		"msg": "VICTIM FOUND — carrying %s out to EMS triage!" % v["name"]}
+		"weight_kg": float(v.get("weight_kg", 75.0)), "unconscious": uncon,
+		"msg": "VICTIM FOUND (%s) — %s %s (%d kg) out to AMR Medic 309!" % [str(v.get("room_hint", "Interior")), haul_s, v["name"], int(round(float(v.get("weight_kg", 75.0))))]}
 
 
 func _transfer() -> Dictionary:
 	var v := _victims[_carried]
+	var alive := float(v["health"]) > 0.0 and float(v.get("cohb_pct", 0.0)) < COHB_ARREST_PCT
+	v["saved_alive"] = alive
+	v["clinical_status"] = "AMR O2 THERAPY (SAVED)" if alive else "AMR ALS RESUSCITATION"
 	var side := -0.62 if int(v["slot"]) == 0 else 0.62
 	_settle(v, "recovery", _triage * Transform3D(Basis.IDENTITY, Vector3(side if _victims.size() > 1 else 0.0, 0.0, 0.0)))
 	v["rescued"] = true
 	_ring.visible = false
+	var vitals := build_victim_vitals_report(v)
 	var remaining := 0
 	for other in _victims:
 		remaining += int(not bool(other["rescued"]))
 	var who := str(v["name"])
 	var total := _victims.size()
 	var addr := _address
+	_notify_amr_handoff(who, v["pos"] as Vector3, vitals)
+	victim_handed_off_to_amr.emit(who, vitals)
 	victim_rescued.emit(who, remaining)
 	if remaining == 0:
 		all_victims_rescued.emit(addr, total)
-	return {"consumed": true, "action": "transferred", "victim_name": who, "carrying": false,
-		"msg": "%s transferred to AMR — %s" % [who, "PRIMARY SEARCH ALL CLEAR!" if remaining == 0 else "%d victim still inside!" % remaining]}
+	var status_note := "SpO2 %d%% · COHb %.1f%% · %s" % [int(round(float(vitals["spo2_pct"]))), float(vitals["cohb_pct"]), str(vitals["smoke_inhalation_status"])] if alive else "CPR INITIATED (COHb %.1f%%)" % float(vitals["cohb_pct"])
+	return {"consumed": true, "action": "transferred", "victim_name": who, "carrying": false, "vitals": vitals,
+		"msg": "%s handed off to AMR Medic 309 — %s  |  %s" % [
+			who, status_note, "PRIMARY SEARCH ALL CLEAR!" if remaining == 0 else "%d victim still inside!" % remaining
+		]}
 
 
 ## Lays the carried victim down where the player stands (boarding the rig, teleporting). They can be picked up again.
 func set_down_victim(player_pos: Vector3) -> void:
 	if _carried < 0:
 		return
-	_settle(_victims[_carried], "found", Transform3D(_triage.basis, player_pos))
+	var grounded := Vector3(player_pos.x, _interior_floor_y(player_pos, player_pos.y), player_pos.z)
+	_settle(_victims[_carried], "found", Transform3D(_triage.basis, grounded))
 	_ring.visible = false
 
 
@@ -836,6 +1244,9 @@ func _settle(v: Dictionary, pose: String, xf: Transform3D) -> void:
 	v["joints"] = xf * (baked["joints"] as PackedVector3Array)
 	v["carried"] = false
 	_carried = -1
+	_carry_y_smooth = INF
+	_doorway_tuck = 0.0
+	_restore_carrier_drag_speed()
 
 
 ## Shoulder contact point for a PlayerController: -Z is where the body faces. Uses the shoulder away from the camera, so
@@ -859,9 +1270,36 @@ func _anchor_of(player: Node3D) -> Transform3D:
 	return player.call("get_victim_carry_anchor") if player.has_method("get_victim_carry_anchor") else get_shoulder_anchor(player)
 
 
-func _process(_delta: float) -> void:
+func _process(delta: float) -> void:
 	if _carried >= 0 and carrier != null and is_instance_valid(carrier) and carrier.is_inside_tree():
+		_update_carry_envelope(delta)
 		update_carry_transform(_anchor_of(carrier))
+
+
+func _update_carry_envelope(delta: float) -> void:
+	if carrier == null or not is_instance_valid(carrier):
+		return
+	var eye_v: Variant = carrier.get("_eye_y")
+	var is_crouch := eye_v != null and float(eye_v) < 1.28
+	_carry_crouch_w = move_toward(_carry_crouch_w, 1.0 if is_crouch else 0.0, delta * 5.0)
+	# Probe left/right door jambs so the carried victim tucks cleanly through doorways & narrow stairwells
+	var target_tuck := _probe_doorway_tuck(carrier.global_transform)
+	_doorway_tuck = move_toward(_doorway_tuck, target_tuck, delta * 6.5)
+
+
+func _probe_doorway_tuck(carrier_xf: Transform3D) -> float:
+	var space := _space()
+	if space == null:
+		return 0.0
+	var chest := carrier_xf.origin + Vector3.UP * 1.15
+	var right := carrier_xf.basis.x.normalized()
+	var tight := false
+	for s: float in [-1.0, 1.0]:
+		var hit := space.intersect_ray(PhysicsRayQueryParameters3D.create(chest, chest + right * (s * 0.62), WALL_MASK))
+		if not hit.is_empty():
+			tight = true
+			break
+	return 1.0 if tight else 0.0
 
 
 func update_carry_transform(anchor: Transform3D) -> void:
@@ -869,8 +1307,24 @@ func update_carry_transform(anchor: Transform3D) -> void:
 		return
 	var v := _victims[_carried]
 	var node: MeshInstance3D = v["node"]
-	# Limp weight rolls with each step. Somebody standing still holds it still.
-	var xf := anchor * Transform3D(Basis(Vector3.RIGHT, sin(_sway) * 0.025 * _sway_w) * Basis(Vector3.BACK, sin(_sway * 0.5) * 0.02 * _sway_w), Vector3.ZERO)
+	# Smooth stair-descent vertical spring so going down steps never jerks the carried victim
+	var smooth_anchor := anchor
+	if _carry_y_smooth == INF or absf(anchor.origin.y - _carry_y_smooth) > 1.8:
+		_carry_y_smooth = anchor.origin.y
+	else:
+		_carry_y_smooth = lerpf(_carry_y_smooth, anchor.origin.y, 0.32)
+	smooth_anchor.origin.y = _carry_y_smooth
+
+	# Doorway clearance tuck, low-profile crouch drag & unconscious dead-weight sag under heavy smoke
+	var uncon_sag := 0.055 if bool(v.get("unconscious", false)) else 0.0
+	var sway_damp := lerpf(1.0, 0.45, _doorway_tuck)
+	var tuck_offset := Vector3(-0.07 * _doorway_tuck, -0.06 * _carry_crouch_w - uncon_sag, 0.04 * _doorway_tuck)
+	var crouch_pitch := 0.14 * _carry_crouch_w + uncon_sag * 1.4
+	var xf := smooth_anchor * Transform3D(
+		Basis(Vector3.RIGHT, sin(_sway) * 0.025 * _sway_w * sway_damp + crouch_pitch)
+		* Basis(Vector3.BACK, sin(_sway * 0.5) * 0.02 * _sway_w * sway_damp),
+		tuck_offset
+	)
 	var pose := "drape"
 	if _lift < 1.0:
 		var k := smoothstep(0.0, 1.0, _lift)
@@ -887,7 +1341,7 @@ func update_carry_transform(anchor: Transform3D) -> void:
 
 
 # =============================================================================
-# FRAME UPDATE
+# FRAME UPDATE (COHb / SMOKE EXPOSURE DECAY & SEARCH CUES)
 # =============================================================================
 
 func update_rescue(player_pos: Vector3, carry_anchor: Transform3D, delta: float) -> void:
@@ -896,33 +1350,169 @@ func update_rescue(player_pos: Vector3, carry_anchor: Transform3D, delta: float)
 	_heat_poll -= delta
 	if _heat_poll <= 0.0:
 		_heat_poll = 0.5
-		_heat_rate = _read_heat()
+		_read_exposure_profile()
 	if _carried >= 0:
 		_lift = minf(_lift + delta / LIFT_SEC, 1.0)
 		_step_sway(player_pos, delta)
+		_update_carry_envelope(delta)
+		_apply_carrier_drag_speed()
 		update_carry_transform(carry_anchor)
 		_hide_from_close_camera(player_pos)
 
+	_update_oriented_search(player_pos, delta)
+	var vis_profile := get_victim_visibility_profile(player_pos)
 	var caller := -1
 	var caller_d := HEARING_RANGE_M
 	for i in range(_victims.size()):
 		var v := _victims[i]
-		if bool(v["rescued"]) or bool(v["carried"]):
+		if bool(v["rescued"]):
+			# On AMR 100% O2 therapy, COHb washes out and SpO2 climbs steadily toward 99%
+			v["cohb_pct"] = maxf(COHB_BASELINE_PCT, float(v.get("cohb_pct", COHB_BASELINE_PCT)) - 0.12 * delta)
+			v["spo2_pct"] = minf(99.0, float(v.get("spo2_pct", 94.0)) + 0.35 * delta)
 			continue
-		v["health"] = maxf(float(v["health"]) - 100.0 / SURVIVAL_SEC * _heat_rate * delta, 0.0)
+		if bool(v["carried"]):
+			# Outside smoke/compartment the victim stops accumulating CO; inside smoke uptake is halved by rapid extraction
+			var inside_smoke := _is_pos_in_fire_smoke(player_pos)
+			if inside_smoke:
+				_tick_victim_physiology(v, delta * 0.45)
+			continue
+
+		_tick_victim_physiology(v, delta)
 		if bool(v["located"]):
 			continue
-		var d := player_pos.distance_to(v["pos"])
-		if d <= LOCATE_RANGE_M and absf(player_pos.y - (v["pos"] as Vector3).y) <= LEVEL_TOLERANCE_M:
-			_locate(v)
-		elif d <= caller_d and float(v["health"]) > 0.0:
+		var vpos: Vector3 = v["pos"]
+		var d := player_pos.distance_to(vpos)
+		if absf(player_pos.y - vpos.y) <= LEVEL_TOLERANCE_M:
+			var spot_range := float(vis_profile["effective_spot_range_m"])
+			var spot_method := str(vis_profile["detection_method"])
+			var can_spot := false
+			if bool(vis_profile["tic_active"]) and d <= LOCATE_RANGE_TIC_M and _within_player_view_cone(player_pos, vpos, LOCATE_TIC_CONE_DOT) and not _walled_off(player_pos, vpos):
+				can_spot = true
+				spot_method = "FLIR K65 TIC"
+			elif d <= spot_range and (d <= LOCATE_RANGE_UPRIGHT_SMOKE_M or not _walled_off(player_pos, vpos)):
+				can_spot = true
+			if can_spot:
+				_locate(v, spot_method)
+				continue
+		if d <= caller_d and float(v["health"]) > 0.0 and not bool(v.get("unconscious", false)):
 			caller_d = d
 			caller = i
 	if caller >= 0:
 		_call_wait -= delta
 		if _call_wait <= 0.0:
-			_call_wait = _rng.randf_range(5.0, 8.0)
+			var cohb_c := float(_victims[caller].get("cohb_pct", COHB_BASELINE_PCT))
+			_call_wait = _rng.randf_range(4.5, 7.5) if cohb_c < 28.0 else _rng.randf_range(7.0, 11.0)
 			_call_out(_victims[caller])
+
+
+func _tick_victim_physiology(v: Dictionary, delta: float) -> void:
+	var cohb := clampf(float(v.get("cohb_pct", COHB_BASELINE_PCT)) + _co_uptake_rate * delta, COHB_BASELINE_PCT, 72.0)
+	v["cohb_pct"] = cohb
+	var tdose := clampf(float(v.get("thermal_dose", 0.0)) + (_heat_rate / SURVIVAL_SEC) * delta, 0.0, 1.0)
+	v["thermal_dose"] = tdose
+	var cohb_frac := clampf((cohb - COHB_BASELINE_PCT) / (COHB_ARREST_PCT - COHB_BASELINE_PCT), 0.0, 1.0)
+	var new_health := clampf(100.0 * (1.0 - maxf(cohb_frac, tdose * 0.95)), 0.0, 100.0)
+	v["health"] = minf(float(v["health"]), new_health) if (_co_uptake_rate > 0.0 or _heat_rate > 0.0) else float(v["health"])
+	var hp := float(v["health"])
+	v["spo2_pct"] = _compute_spo2_pct(cohb, _compartment_o2, hp)
+	v["unconscious"] = _is_victim_unconscious(cohb, hp)
+	v["co_exposure_status"] = _co_exposure_label(cohb)
+	v["smoke_inhalation_status"] = _smoke_inhalation_label(cohb, tdose, hp)
+	v["airway_status"] = _airway_status_label(cohb, tdose, hp)
+	v["consciousness"] = _consciousness_label(cohb, hp)
+	v["heart_rate_bpm"] = _heart_rate_for(cohb, hp)
+	v["resp_rate_rpm"] = _resp_rate_for(cohb, hp)
+
+	# Maintain accurate 36.8°C live human signature; cool gently only after prolonged arrest
+	if hp > 0.0:
+		v["temp_c"] = BODY_TEMP_C
+	else:
+		v["temp_c"] = maxf(ARREST_MIN_TEMP_C, float(v.get("temp_c", BODY_TEMP_C)) - 0.015 * delta)
+	var node: MeshInstance3D = v["node"]
+	if is_instance_valid(node):
+		node.set_meta("thermal_temp_c", float(v["temp_c"]))
+
+	var prev_status := str(v.get("clinical_status", ""))
+	var cur_status := _clinical_status_for(cohb, hp, false)
+	if cur_status != prev_status:
+		v["clinical_status"] = cur_status
+		victim_condition_changed.emit(str(v["name"]), cur_status, snappedf(cohb, 0.1))
+
+
+static func _is_victim_unconscious(cohb_pct: float, health: float) -> bool:
+	return cohb_pct >= UNCONSCIOUS_COHB_PCT or health <= UNCONSCIOUS_HEALTH_THRESH
+
+
+static func _compute_spo2_pct(cohb_pct: float, o2_frac: float, health: float) -> float:
+	if health <= 0.0:
+		return 64.0
+	var hypoxia_drop := clampf((0.209 - o2_frac) * 165.0, 0.0, 14.0)
+	var co_drop := clampf((cohb_pct - COHB_BASELINE_PCT) * 0.42, 0.0, 22.0)
+	return snappedf(clampf(99.0 - hypoxia_drop - co_drop, 68.0, 99.0), 1.0)
+
+
+static func _co_exposure_label(cohb_pct: float) -> String:
+	if cohb_pct >= 45.0:
+		return "CRITICAL CO TOXICITY"
+	if cohb_pct >= 30.0:
+		return "SEVERE CO POISONING"
+	if cohb_pct >= 15.0:
+		return "MODERATE CO EXPOSURE"
+	return "MILD CO EXPOSURE"
+
+
+static func _smoke_inhalation_label(cohb_pct: float, tdose: float, health: float) -> String:
+	if health <= 0.0 or cohb_pct >= COHB_ARREST_PCT:
+		return "RESPIRATORY ARREST"
+	if cohb_pct >= 32.0 or tdose >= 0.60:
+		return "SEVERE THERMAL / SMOKE INHALATION"
+	if cohb_pct >= 14.0 or tdose >= 0.25:
+		return "MODERATE — SOOTY AIRWAY"
+	return "MILD SMOKE INHALATION"
+
+
+static func _airway_status_label(cohb_pct: float, tdose: float, health: float) -> String:
+	if health <= 0.0 or cohb_pct >= COHB_ARREST_PCT:
+		return "APNEIC — BVM REQUIRED"
+	if tdose >= 0.45 or cohb_pct >= 30.0:
+		return "COMPROMISED — STRIDOR"
+	return "PATENT"
+
+
+static func _consciousness_label(cohb_pct: float, health: float) -> String:
+	if health <= 0.0 or cohb_pct >= COHB_ARREST_PCT:
+		return "UNRESPONSIVE / PULSELESS"
+	if _is_victim_unconscious(cohb_pct, health):
+		return "UNCONSCIOUS"
+	if cohb_pct >= 15.0:
+		return "CONFUSED / LETHARGIC"
+	return "ALERT / COUGHING"
+
+
+static func _heart_rate_for(cohb_pct: float, health: float) -> int:
+	if health <= 0.0 or cohb_pct >= COHB_ARREST_PCT:
+		return 0
+	return clampi(int(round(88.0 + cohb_pct * 1.35)), 72, 152)
+
+
+static func _resp_rate_for(cohb_pct: float, health: float) -> int:
+	if health <= 0.0 or cohb_pct >= COHB_ARREST_PCT:
+		return 0
+	if cohb_pct >= 38.0:
+		return 8
+	return clampi(int(round(18.0 + cohb_pct * 0.35)), 12, 32)
+
+
+static func _clinical_status_for(cohb_pct: float, health: float, rescued: bool) -> String:
+	if rescued:
+		return "AMR O2 THERAPY"
+	if health <= 0.0 or cohb_pct >= COHB_ARREST_PCT:
+		return "ARREST — CPR NEEDED"
+	if cohb_pct >= 35.0 or health <= 35.0:
+		return "CRITICAL — UNCONSCIOUS"
+	if cohb_pct >= 15.0 or health <= 70.0:
+		return "URGENT — CO HYPOXIA"
+	return "CONSCIOUS — COUGHING"
 
 
 ## Sway comes from the rescuer's horizontal speed and nothing else: not from breathing, turning or the anchor's own bob.
@@ -947,13 +1537,228 @@ func _step_sway(player_pos: Vector3, delta: float) -> void:
 		_sway = 0.0
 
 
-func _read_heat() -> float:
+## Reads real fire/smoke layer physics so fast knockdown, cooling, & VES visibly slow COHb toxicity!
+func _read_exposure_profile() -> void:
 	var info := _compartment()
 	if not bool(info.get("active", false)) or bool(info.get("extinguished", false)):
-		return 0.0
-	if bool(info["flashover"]):
-		return 1.0 if float(info["room_avg_temp_c"]) > 120.0 else 0.2      # knocked down, still smoky
-	return clampf((float(info["room_avg_temp_c"]) - 60.0) / 300.0, 0.0, 0.7)
+		_heat_rate = 0.0
+		_co_uptake_rate = 0.0
+		_smoke_fill = 0.0
+		_neutral_plane_world_y = INF
+		_compartment_o2 = 0.209
+		return
+	var avg_c := float(info.get("room_avg_temp_c", 22.0))
+	var floor_y := float(info.get("floor_y", 0.0))
+	var flashed := bool(info.get("flashover", false))
+	if flashed:
+		_heat_rate = 1.0 if avg_c > 120.0 else 0.22
+	else:
+		_heat_rate = clampf((avg_c - 60.0) / 300.0, 0.0, 0.72)
+
+	var smoke_fill := 0.35 if avg_c > 85.0 else 0.12
+	var layer_y := 1.1
+	var o2 := 0.209
+	var vent_limited := false
+	if fire_engine != null and is_instance_valid(fire_engine) and fire_engine.has_method("get_vvdc_state"):
+		var vv: Dictionary = fire_engine.call("get_vvdc_state")
+		smoke_fill = clampf(float(vv.get("smoke_fill", smoke_fill)), 0.0, 1.0)
+		layer_y = float(vv.get("layer_interface_y", vv.get("neutral_plane_y", 1.1)))
+		o2 = float(vv.get("o2_pct", 20.9)) / 100.0 if vv.has("o2_pct") else float(vv.get("o2_fraction", 0.209))
+		vent_limited = bool(vv.get("vent_limited", false))
+	_smoke_fill = smoke_fill
+	_compartment_o2 = clampf(o2, 0.075, 0.209)
+	if fire_engine != null and is_instance_valid(fire_engine) and fire_engine.has_method("get_smoke_neutral_plane_y"):
+		_neutral_plane_world_y = float(fire_engine.call("get_smoke_neutral_plane_y"))
+	else:
+		_neutral_plane_world_y = floor_y + layer_y
+
+	# Floor-level victim (~0.25 m height): high neutral plane protects them; banked-down black smoke spikes COHb!
+	var floor_submersion := clampf((1.05 - layer_y) / 0.85, 0.15, 1.0)
+	var vent_mult := 1.45 if vent_limited else 1.0
+	var hypoxia_mult := 1.0 + clampf((0.19 - o2) * 8.0, 0.0, 0.9)
+	if flashed:
+		_co_uptake_rate = 0.75 if avg_c > 120.0 else 0.16
+	else:
+		_co_uptake_rate = clampf(smoke_fill * floor_submersion * 0.42 * vent_mult * hypoxia_mult, 0.02, 0.95)
+
+
+func _find_sibling(cached: Node, method_name: String) -> Node:
+	if is_instance_valid(cached):
+		return cached
+	if get_parent() != null:
+		for ch in get_parent().get_children():
+			if ch != self and ch.has_method(method_name):
+				return ch
+	return null
+
+
+func _has_unrescued_victims() -> bool:
+	for v in _victims:
+		if not bool(v["rescued"]):
+			return true
+	return false
+
+
+func _is_pos_in_fire_smoke(p: Vector3) -> bool:
+	return fire_engine != null and is_instance_valid(fire_engine) and fire_engine.has_method("is_pos_in_smoke") and bool(fire_engine.call("is_pos_in_smoke", p))
+
+
+func _is_carrier_crouching() -> bool:
+	if not is_instance_valid(carrier):
+		return false
+	if bool(carrier.get("is_crouching")):
+		return true
+	var eye_v: Variant = carrier.get("_eye_y")
+	return eye_v != null and float(eye_v) < 1.28
+
+
+func _is_tic_scanning() -> bool:
+	_tic_ref = _find_sibling(_tic_ref, "is_hud_visible")
+	if is_instance_valid(_tic_ref):
+		if bool(_tic_ref.call("is_hud_visible")):
+			return true
+		if _tic_ref.has_method("is_tic_fullscreen") and bool(_tic_ref.call("is_tic_fullscreen")):
+			return true
+	return false
+
+
+func _within_player_view_cone(player_pos: Vector3, target_pos: Vector3, min_dot: float) -> bool:
+	var cam := get_viewport().get_camera_3d() if is_inside_tree() and get_viewport() != null else null
+	var fwd := Vector3.FORWARD
+	if cam != null:
+		fwd = -cam.global_transform.basis.z
+	elif is_instance_valid(carrier):
+		var yaw := float(carrier.get("look_yaw"))
+		fwd = Vector3(-sin(yaw), 0.0, -cos(yaw))
+	var to_v := (target_pos + Vector3.UP * 0.25) - (player_pos + Vector3.UP * 1.1)
+	if to_v.length_squared() < 0.01:
+		return true
+	return fwd.normalized().dot(to_v.normalized()) >= min_dot
+
+
+func _update_oriented_search(player_pos: Vector3, delta: float) -> void:
+	_oriented_poll_t -= delta
+	if _oriented_poll_t > 0.0:
+		return
+	_oriented_poll_t = 0.20
+
+	if _carried >= 0 or not _has_unrescued_victims():
+		_oriented_search_cue = ""
+		return
+
+	# 1. Read wall-hug search side from TactileWallContact, else quick left/right wall probe
+	var side := ""
+	_tactile_ref = _find_sibling(_tactile_ref, "get_contact_snapshot")
+	if is_instance_valid(_tactile_ref):
+		var snap: Dictionary = _tactile_ref.call("get_contact_snapshot")
+		side = str(snap.get("wall_hug_side", ""))
+		if side == "":
+			if bool((snap.get("right", {}) as Dictionary).get("hit", false)):
+				side = "right"
+			elif bool((snap.get("left", {}) as Dictionary).get("hit", false)):
+				side = "left"
+	elif is_instance_valid(carrier) and _space() != null:
+		var yaw := float(carrier.get("look_yaw"))
+		var right_v := Vector3(cos(yaw), 0.0, -sin(yaw))
+		var orig := player_pos + Vector3.UP * 0.85
+		var hit_r := _space().intersect_ray(PhysicsRayQueryParameters3D.create(orig, orig + right_v * 1.05, WALL_MASK))
+		var hit_l := _space().intersect_ray(PhysicsRayQueryParameters3D.create(orig, orig - right_v * 1.05, WALL_MASK))
+		if not hit_r.is_empty():
+			side = "right"
+		elif not hit_l.is_empty():
+			side = "left"
+	if side != "":
+		_oriented_search_side = side
+
+	# 2. Compose authentic right-hand / left-hand oriented search & low-profile smoke cue
+	var vis := get_victim_visibility_profile(player_pos)
+	var cue := ""
+	if bool(vis["in_smoke"]) and not bool(vis["below_neutral_plane"]) and not bool(vis["tic_active"]):
+		cue = "UPPER SMOKE LAYER BLIND — CROUCH [C] BELOW NEUTRAL PLANE OR SCAN WITH FLIR TIC [T]!"
+	elif _oriented_search_side != "":
+		var hand_lbl := "RIGHT-HAND SEARCH" if _oriented_search_side == "right" else "LEFT-HAND SEARCH"
+		var sweep_lbl := "sweep left into room & under windows" if _oriented_search_side == "right" else "sweep right into room & under windows"
+		var hint_near := _nearest_unlocated_hearing_hint(player_pos)
+		if hint_near != "":
+			cue = "%s — %s" % [hand_lbl, hint_near]
+		else:
+			cue = "%s — keep %s glove on wall, %s" % [hand_lbl, _oriented_search_side, sweep_lbl]
+	elif bool(vis["in_smoke"]):
+		cue = "PRIMARY SEARCH — Anchor LEFT or RIGHT hand to wall & stay low below neutral plane!"
+
+	_oriented_search_cue = cue
+	if cue != _last_emitted_search_cue and cue != "":
+		_last_emitted_search_cue = cue
+		oriented_search_cue_changed.emit(_oriented_search_side, cue)
+
+
+func _nearest_unlocated_hearing_hint(player_pos: Vector3) -> String:
+	var best_v: Dictionary = {}
+	var best_d := HEARING_RANGE_M
+	for v in _victims:
+		if bool(v["rescued"]) or bool(v["located"]):
+			continue
+		var d := player_pos.distance_to(v["pos"] as Vector3)
+		if d < best_d and absf(player_pos.y - (v["pos"] as Vector3).y) <= LEVEL_TOLERANCE_M:
+			best_d = d
+			best_v = v
+	if best_v.is_empty():
+		return ""
+	var yaw := float(carrier.get("look_yaw")) if is_instance_valid(carrier) else 0.0
+	var fwd := Vector2(-sin(yaw), -cos(yaw))
+	var right_v := Vector2(cos(yaw), -sin(yaw))
+	var to_v := Vector2((best_v["pos"] as Vector3).x - player_pos.x, (best_v["pos"] as Vector3).z - player_pos.z)
+	var dir_lbl := "NEARBY"
+	if to_v.length_squared() > 0.04:
+		var tn := to_v.normalized()
+		var f_dot := fwd.dot(tn)
+		var r_dot := right_v.dot(tn)
+		if f_dot >= 0.45:
+			dir_lbl = "AHEAD-RIGHT" if r_dot > 0.32 else ("AHEAD-LEFT" if r_dot < -0.32 else "STRAIGHT AHEAD")
+		elif f_dot <= -0.45:
+			dir_lbl = "BEHIND-RIGHT" if r_dot > 0.32 else ("BEHIND-LEFT" if r_dot < -0.32 else "BEHIND YOU")
+		else:
+			dir_lbl = "TO YOUR RIGHT" if r_dot >= 0.0 else "TO YOUR LEFT"
+	var cue_src := "THERMAL SIGNATURE" if _is_tic_scanning() else ("UNCONSCIOUS SILENT" if bool(best_v.get("unconscious", false)) else "COUGHING HEARD")
+	return "%s ~%.0fm %s — CROUCH LOW & SWEEP!" % [cue_src, best_d, dir_lbl]
+
+
+func _apply_carrier_drag_speed() -> void:
+	## Scales PlayerController walk & crouch speeds based on carried victim weight & consciousness
+	## (limp unconscious drag is realistically heavier and slower than assisting a conscious victim).
+	if _carried < 0 or not is_instance_valid(carrier):
+		return
+	if not _speed_override_active:
+		var ws: Variant = carrier.get("walk_speed")
+		var cs: Variant = carrier.get("crouch_speed")
+		if ws != null and cs != null:
+			_saved_walk_speed = float(ws)
+			_saved_crouch_speed = float(cs)
+			_speed_override_active = true
+	if not _speed_override_active:
+		return
+	var mult := get_active_carry_speed_multiplier()
+	var uncon := bool(_victims[_carried].get("unconscious", false))
+	var crouch_mult := clampf(mult * (DRAG_CROUCH_MULT_UNCONSCIOUS / DRAG_SPEED_MULT_UNCONSCIOUS if uncon else 1.0), 0.56, 0.92)
+	carrier.set("walk_speed", _saved_walk_speed * mult)
+	carrier.set("crouch_speed", _saved_crouch_speed * crouch_mult)
+
+
+func _restore_carrier_drag_speed() -> void:
+	if not _speed_override_active:
+		return
+	if is_instance_valid(carrier) and _saved_walk_speed > 0.0:
+		carrier.set("walk_speed", _saved_walk_speed)
+		carrier.set("crouch_speed", _saved_crouch_speed)
+	_speed_override_active = false
+	_saved_walk_speed = -1.0
+	_saved_crouch_speed = -1.0
+
+
+func _notify_amr_handoff(victim_name: String, pos: Vector3, vitals: Dictionary) -> void:
+	_crewmates_ref = _find_sibling(_crewmates_ref, "receive_rescued_victim_handoff")
+	if is_instance_valid(_crewmates_ref):
+		_crewmates_ref.call("receive_rescued_victim_handoff", victim_name, pos, vitals)
 
 
 ## A third-person camera squeezed up against the firefighter would end up inside the carried body.
@@ -967,13 +1772,15 @@ func _hide_from_close_camera(player_pos: Vector3) -> void:
 func notify_tic_spotted(victim_name: String) -> void:
 	for v in _victims:
 		if v["name"] == victim_name and not bool(v["rescued"]):
-			_locate(v)
+			_locate(v, "FLIR K65 TIC")
 
 
-func _locate(v: Dictionary) -> void:
+func _locate(v: Dictionary, via: String = "") -> void:
 	if bool(v["located"]):
 		return
 	v["located"] = true
+	if via != "":
+		v["spotted_via"] = via
 	victim_located.emit(str(v["name"]), v["pos"])
 
 
@@ -997,6 +1804,8 @@ func _call_out(v: Dictionary) -> void:
 		return
 	_voice.global_position = (v["pos"] as Vector3) + Vector3.UP * 0.3
 	_voice.stream = _sounds[0 if _rng.randf() < 0.65 else 1]
+	var cohb := float(v.get("cohb_pct", COHB_BASELINE_PCT))
+	_voice.volume_db = lerpf(-2.5, -10.0, clampf(cohb / 45.0, 0.0, 1.0))
 	_voice.pitch_scale = _rng.randf_range(0.94, 1.08) * (1.10 if int(v["slot"]) == 0 else 0.92)
 	_voice.play()
 

@@ -32,6 +32,47 @@ signal wall_breached(world_pos: Vector3, building_id: String)
 signal door_forced(world_pos: Vector3, building_id: String)
 signal window_shattered(world_pos: Vector3, building_id: String)
 signal structure_collapsed(world_pos: Vector3, building_id: String)
+signal roof_bay_collapsed(world_pos: Vector3, building_id: String, bay_index: int, vent_area_m2: float)
+signal building_collapse_started(world_pos: Vector3, building_id: String, collapse_mode: String, collapse_zone_m: float)
+
+## V17 Portland FMA 09 NIST / UL FSRI / NDS TR-10 / Eurocode 5 & 3 Construction Types
+enum ConstructionType {
+	LEGACY_TIMBER,      # Type V-B Heavy Solid-Sawn Timber (pre-1965 Portland Craftsman / Bungalow)
+	LIGHTWEIGHT_TRUSS,  # Type V-B Modern Engineered Wood Truss / TJI I-Joist (1975+ Infill / Apartment)
+	URM_BRICK,          # Type III Unreinforced Masonry (1905-1935 Hawthorne / Belmont / Division Commercial)
+	UNPROTECTED_STEEL,  # Type II Unprotected Steel Bar-Joist / Girder (Commercial / Grocery)
+}
+
+const CONSTRUCTION_NAMES: Array[String] = [
+	"LEGACY_TIMBER", "LIGHTWEIGHT_TRUSS", "URM_BRICK", "UNPROTECTED_STEEL",
+]
+const CONSTRUCTION_LABELS: Array[String] = [
+	"Type V-B Legacy Heavy Sawn Timber",
+	"Type V-B Modern Lightweight Engineered Truss",
+	"Type III Unreinforced Masonry (URM)",
+	"Type II Unprotected Steel Bar-Joist",
+]
+const COLLAPSE_STAGE_NAMES: Array[String] = [
+	"STAGE 1 — SOLID",
+	"STAGE 2 — SPONGY / SAG",
+	"STAGE 3 — LOCAL BURN-THROUGH",
+	"STAGE 4 — FULL COLLAPSE",
+]
+const STRUCT_WOOD_PYROLYSIS_C: float = 300.0
+const STRUCT_WATER_ARREST_C: float = 290.0
+const STRUCT_LEGACY_BETA0_MM_MIN: float = 0.65
+const STRUCT_LEGACY_B_MM: float = 38.0
+const STRUCT_LEGACY_D_MM: float = 235.0
+const STRUCT_ZERO_STRENGTH_MM: float = 7.0
+const STRUCT_ZERO_RAMP_MM: float = 5.5
+const STRUCT_TRUSS_WEB_MM: float = 9.5
+const STRUCT_TRUSS_DEPTH_MM: float = 241.0
+const STRUCT_TRUSS_OSB_BETA0: float = 0.72
+const STRUCT_TRUSS_GUSSET_C: float = 380.0
+const STRUCT_STEEL_ALPHA: float = 12.0e-6
+const STRUCT_COLLAPSE_ZONE_MULT: float = 1.5
+const STRUCT_TIME_SCALE: float = 7.5
+const STRUCT_Q_REF_KWM2: float = 36.798
 
 const MAX_DEBRIS: int = 64
 const DEBRIS_LIFE: float = 25.0
@@ -356,6 +397,52 @@ class Batch:
 			mm.set_instance_custom_data(slot[i], c)
 
 
+## One procedurally generated 3D structural member (rafter, W-truss chord/web, gusset, heavy joist,
+## URM brick parapet segment, steel bar-joist/girder, or roof deck sheathing panel) spawned on demand
+## ONLY for activated burning buildings (zero cost on the other 27,540 non-burning buildings).
+class StructMember:
+	extends RefCounted
+	var bay_index: int = -1
+	var kind: String = "rafter"
+	var batch_key: String = "joist"
+	var batch_idx: int = -1
+	var base_xf: Transform3D = Transform3D.IDENTITY
+	var local_pos: Vector3 = Vector3.ZERO
+	var span_frac: float = 0.5               # 0 at eave/bearing -> 0.5 at midspan/ridge -> 1 at opposite bearing
+	var side_sign: float = 1.0               # -1 or +1 roof slope / facade wall side
+	var out_dir: Vector3 = Vector3.BACK      # outward wall normal for URM parapet tipping
+	var hinge_local: Vector3 = Vector3.ZERO  # base/eave pivot for lean, V-collapse, or outward tip-over
+	var variant_f: float = 0.0               # shader variant (0 = structural steel, 1 = galvanized gusset/Q-deck)
+	var char_depth_mm: float = 0.0
+	var member_temp_c: float = 20.0
+	var peak_temp_c: float = 20.0
+	var reserve_ratio: float = 1.0
+	var sag_m: float = 0.0
+	var wetness: float = 0.0
+	var broken: bool = false
+
+
+## One roof/structural bay grouping multiple procedural 3D members with NIST/UL-FSRI thermal state.
+class StructBay:
+	extends RefCounted
+	var index: int = 0
+	var u: int = 0
+	var v: int = 0
+	var center_local: Vector3 = Vector3.ZERO
+	var size: Vector2 = Vector2(3.0, 3.0)
+	var roof_y: float = 3.2
+	var char_depth_mm: float = 0.0
+	var member_temp_c: float = 20.0
+	var peak_temp_c: float = 20.0
+	var gusset_reserve: float = 1.0
+	var section_ratio: float = 1.0
+	var reserve_ratio: float = 1.0
+	var sag_m: float = 0.0
+	var wetness: float = 0.0
+	var collapsed: bool = false
+	var member_indices: Array[int] = []
+
+
 ## One activated building. Local space: origin at grade in the footprint centre, +Z = front.
 class Assembly:
 	extends Node3D
@@ -363,6 +450,7 @@ class Assembly:
 	var label: String = ""
 	var source: String = ""                  # "walkin" or "obb"
 	var record: Array = []
+	var plan_meta: Dictionary = {}
 	var half: Vector2 = Vector2.ONE          # half footprint (walk-in) or half compartment (obb)
 	var walls: Array = []                    # [Vector2 a, Vector2 b] outline of the protected space
 	var levels: Array[Dictionary] = []       # {"base", "floor", "ceil", "top"}
@@ -402,6 +490,42 @@ class Assembly:
 	var mats: Dictionary = {}                # this building's own copies of the scorched board materials
 	var bounds: AABB = AABB()
 	var used_at: int = 0
+	# V17 On-Demand NIST / UL FSRI Structural Charring & Collapse State
+	var construction_type: int = ConstructionType.LEGACY_TIMBER
+	var wall_height_m: float = 3.8
+	var roof_span_m: float = 8.0
+	var roof_eave_y: float = 3.2
+	var roof_peak_y: float = 4.6
+	var roof_pitched: bool = true
+	var collapse_zone_m: float = 5.7
+	var collapse_mode: String = "V_SHAPE_ROOF"
+	var collapse_stage: int = 1
+	var full_collapsed: bool = false
+	var wall_lean_deg: float = 0.0
+	var parapet_tie_reserve: float = 1.0
+	var steel_expansion_m: float = 0.0
+	var steel_yield_ky: float = 1.0
+	var max_char_mm: float = 0.0
+	var avg_char_mm: float = 0.0
+	var max_member_temp_c: float = 20.0
+	var min_section_ratio: float = 1.0
+	var min_reserve_ratio: float = 1.0
+	var max_sag_m: float = 0.0
+	var reserve_decay_rate: float = 0.0
+	var est_collapse_sec: float = -1.0
+	var water_arrested: bool = false
+	var vent_open_m2: float = 0.0
+	var collapsed_bays: int = 0
+	var struct_bays: Array[StructBay] = []
+	var struct_members: Array[StructMember] = []
+	var struct_last_sync_clock: float = -999.0
+	var struct_creak_t: float = 0.0
+	var struct_collapse_anim_t: float = -1.0
+	var struct_visual_dirty: bool = false
+	var struct_framing_shown: bool = false
+	var struct_roof_shown: bool = false
+	var struct_vent_cut: bool = false
+	var struct_rubble_placed: bool = false
 
 
 ## Optional links. Left null, siblings of the right type are found automatically.
@@ -409,6 +533,9 @@ var world_root: Node = null
 var streamer: CollisionStreamer = null
 var detailed_interiors: DetailedBuildingInteriors = null
 var dispatch_mgr: DispatchManager = null
+var fire_engine: Node = null
+var roof_sounding: Node = null
+var structural_time_scale: float = STRUCT_TIME_SCALE
 var auto_activate_training_house: bool = true
 var auto_activate_on_hit: bool = true        # a tool striking any other building opens it up
 var sound_enabled: bool = true
@@ -493,6 +620,10 @@ func _find_links() -> void:
 			detailed_interiors = n
 		elif n is DispatchManager and dispatch_mgr == null:
 			dispatch_mgr = n
+		elif n != self and fire_engine == null and n.has_method("get_fire_status") and n.has_method("get_vvdc_state"):
+			fire_engine = n
+		elif n != self and roof_sounding == null and n.has_method("get_sounding_status") and n.has_method("sound_deck_now"):
+			roof_sounding = n
 	if world_root == null:
 		world_root = host.get_node_or_null("Portland_FMA9_V5_World")
 
@@ -533,6 +664,7 @@ func activate_building_near(world_pos: Vector3, label: String = "") -> Dictionar
 	asm.label = label
 	asm.source = "walkin" if is_walkin else "obb"
 	var plan := _plan_for(best) if is_walkin else {}
+	asm.plan_meta = plan
 	asm.building_id = str(plan.get("id", ""))
 	if asm.building_id.is_empty():
 		asm.building_id = "B_%d_%d" % [roundi(float(best[0])), roundi(float(best[1]))]
@@ -554,6 +686,7 @@ func activate_building_near(world_pos: Vector3, label: String = "") -> Dictionar
 	for w: Dictionary in partitions:
 		_build_wall(asm, w, partitions)
 	_plan_outside_walls(asm)
+	_build_procedural_structural_frame(asm)
 	_detach_streamed_collider(asm)
 	_finish(asm)
 	_arm_colliders(asm)
@@ -677,6 +810,10 @@ func _describe(asm: Assembly, dist: float, again: bool) -> Dictionary:
 		"ceiling_panels": asm.tiles.size(), "wall_panels": panels, "windows": asm.windows.size(),
 		"doors": asm.doors.size(), "levels": asm.levels.size(),
 		"entry_door": asm.doors[0].world_pos() if not asm.doors.is_empty() else asm.global_position,
+		"construction_type": CONSTRUCTION_NAMES[asm.construction_type],
+		"construction_label": CONSTRUCTION_LABELS[asm.construction_type],
+		"collapse_zone_m": asm.collapse_zone_m,
+		"structural_members_count": asm.struct_members.size(),
 	}
 
 
@@ -723,6 +860,8 @@ func _release(asm: Assembly) -> void:
 	_silence_colliders(asm)
 	asm.plans.clear()
 	asm.outside.clear()
+	asm.struct_bays.clear()
+	asm.struct_members.clear()
 	for p in asm.parts:
 		p.wall = null
 		p.asm = null
@@ -1278,18 +1417,34 @@ func _encloses(walls: Array) -> bool:
 	return true
 
 
+## Half-length along local X of the horizontal roof ridge (0 for pyramidal/non-rect, h.x - 0.08 for pure gable,
+## hip-inset ridge for rectangular hipped roofs matching add_realistic_roof in the world builder).
+static func _struct_ridge_half_x(roof: Dictionary, half: Vector2) -> float:
+	if not bool(roof.get("pitched", false)):
+		return half.x
+	var h := half + Vector2(0.42, 0.42)
+	if roof.has("ridge"):
+		return clampf(float(roof["ridge"]), 0.0, h.x)
+	if bool(roof.get("gabled", false)):
+		return maxf(0.25, h.x - 0.08)
+	if bool(roof.get("rect", true)):
+		return maxf(0.25, h.x - minf(h.x * 0.45, h.y * 0.72))
+	return 0.0
+
+
 ## Height of the underside of the rendered roof, matching add_realistic_roof in the world builder.
 func _roof_y(roof: Dictionary, half: Vector2, p: Vector2) -> float:
 	var ye := float(roof["eave"])
-	if not roof["pitched"]:
+	if not bool(roof.get("pitched", false)):
 		return ye
 	var h := half + Vector2(0.42, 0.42)
-	var t := absf(p.y) / h.y
-	if roof["rect"]:
-		var ridge := maxf(0.25, h.x - minf(h.x * 0.45, h.y * 0.72))
-		t = maxf(t, (absf(p.x) - ridge) / (h.x - ridge))
+	var t := absf(p.y) / maxf(h.y, 0.05)
+	if bool(roof.get("rect", true)):
+		var ridge := _struct_ridge_half_x(roof, half)
+		if h.x - ridge > 0.05:
+			t = maxf(t, maxf(0.0, absf(p.x) - ridge) / (h.x - ridge))
 	else:
-		t = maxf(t, absf(p.x) / h.x)
+		t = maxf(t, absf(p.x) / maxf(h.x, 0.05))
 	return lerpf(float(roof["peak"]), ye, clampf(t, 0.0, 1.0))
 
 
@@ -1636,6 +1791,7 @@ func _expose_ceiling(asm: Assembly, lp: Vector3, level: int) -> void:
 		asm.rafters_shown = true
 		for e: Array in asm.rafters:
 			_reveal([e[0], e[1]])
+		_reveal_structural_framing(asm)
 
 
 # ============================================================================== wall blueprints
@@ -2611,10 +2767,12 @@ func _finish(asm: Assembly) -> void:
 		"tile": ["tile", "board"], "tile_rim": ["tile_rim", "board_2s"], "panel": ["panel", "board"], "panel_base": ["panel_base", "board"],
 		"deck": ["box", "deck"], "cable": ["romex", "romex_yellow"], "trim": ["box", "trim"],
 		"lining": ["box", "lining"], "glass": ["box", "glass"], "glass_rim": ["glass_rim", "glass"], "concrete": ["box", "concrete"], "floor": ["box", "floor"],
+		"struct_steel": ["box", "steel_struct"], "struct_gusset": ["box", "gusset_plate"],
+		"struct_brick": ["box", "urm_brick"], "struct_deck": ["box", "struct_deck_mat"],
 	}
 	for key: String in KIT:
 		setup_for[key] = [key, "frame"]
-	for key: String in KIT.keys() + ["cable", "lining", "deck", "trim"]:
+	for key: String in KIT.keys() + ["cable", "lining", "deck", "trim", "struct_steel", "struct_gusset", "struct_brick", "struct_deck"]:
 		_batch(asm, key)                     # breaking in adds to these later
 	asm.scorch_size = Vector2i((asm.half * 2.0 / CHAR_CELL).ceil())
 	asm.scorch.resize(asm.scorch_size.x * asm.scorch_size.y * asm.levels.size())
@@ -3979,6 +4137,31 @@ func cool_surface_at(world_pos: Vector3, water_power: float) -> float:
 				p.ember_level = maxf(0.0, p.ember_level - water_power * EMBER_QUENCH)
 				p.surface_temp_c = maxf(70.0, p.surface_temp_c - water_power * 240.0)
 				_show_burn(p)
+		# V17: Water suppression cools structural roof bays & framing members below 290 C to arrest charring!
+		var bay_cool_r := WET_RADIUS + 2.6
+		for bay in a.struct_bays:
+			var flat_d := Vector2(bay.center_local.x - lp.x, bay.center_local.z - lp.z).length()
+			if flat_d <= bay_cool_r:
+				var bf := clampf(1.0 - flat_d / bay_cool_r, 0.2, 1.0)
+				if bay.member_temp_c > 240.0:
+					was_hot = maxf(was_hot, clampf((bay.member_temp_c - 240.0) / 400.0, 0.0, 1.0))
+				bay.wetness = minf(1.0, bay.wetness + water_power * 0.75 * bf)
+				bay.member_temp_c = maxf(85.0, bay.member_temp_c - water_power * 280.0 * bf)
+				# Unyielded steel partially recovers stiffness when cooled below critical temp
+				if a.construction_type == ConstructionType.UNPROTECTED_STEEL and bay.peak_temp_c < 628.0 and not bay.collapsed:
+					var ky := _struct_steel_ky(bay.member_temp_c)
+					var raw_res := clampf((ky - 0.32) / 0.68, 0.0, 1.0)
+					var perm_loss := clampf((bay.peak_temp_c - 500.0) / 160.0, 0.0, 0.32) if bay.peak_temp_c > 500.0 else 0.0
+					bay.reserve_ratio = clampf(minf(raw_res, 1.0 - perm_loss), 0.0, 1.0)
+				a.water_arrested = true
+				a.struct_visual_dirty = true
+		for m in a.struct_members:
+			if m.broken:
+				continue
+			if Vector2(m.local_pos.x - lp.x, m.local_pos.z - lp.z).length() <= bay_cool_r:
+				m.wetness = minf(1.0, m.wetness + water_power * 0.75)
+				m.member_temp_c = maxf(85.0, m.member_temp_c - water_power * 280.0)
+				a.struct_visual_dirty = true
 	return was_hot
 
 
@@ -4367,6 +4550,7 @@ func _process(delta: float) -> void:
 			break                                # one building per frame
 	if not _sagging.is_empty():
 		_update_sag(delta)
+	_update_structural_assemblies(delta)
 	_update_debris(delta)
 	for i in range(_leaks.size() - 1, -1, -1):
 		if _clock > float(_leaks[i]["until"]):
@@ -5114,7 +5298,7 @@ func _door_mesh(size: Vector3) -> ArrayMesh:
 
 ## Framing kit: its own textures, and char, embers and water from the building's scorch map like charred_surface_v12.
 ## INSTANCE_CUSTOM = char, unused, seed, occlusion. Members are stretched to length, so V is multiplied by the stretch.
-const FRAME_SHADER := "
+const FRAME_SHADER := """
 shader_type spatial;
 render_mode blend_mix, cull_back;
 
@@ -5166,36 +5350,35 @@ void vertex() {
 }
 
 void fragment() {
-	vec3 col = textured ? texture(kit_albedo, UV).rgb : vec3(0.74, 0.55, 0.34);
-	vec3 orm = textured ? texture(kit_orm, UV).rgb : vec3(1.0, 0.8, 0.0);
+	vec3 col = textured ? texture(kit_albedo, UV).rgb : vec3(0.32, 0.22, 0.14);
+	vec3 orm = textured ? texture(kit_orm, UV).rgb : vec3(1.0, 0.86, 0.0);
 	bool wood = UV.x < 0.375;
 	if (wood) {
-		col *= mix(vec3(1.05, 1.0, 0.93), vec3(0.90, 0.90, 0.92), v_state.z);        // no two boards from the same tree
+		col *= mix(vec3(0.86, 0.78, 0.70), vec3(0.74, 0.68, 0.62), v_state.z);        // weathered Douglas fir variation
 	}
 	vec3 state = surface_state(v_world);
 	float level = clamp(max(v_state.x, state.x * 0.6), 0.0, 1.0);                    // the board in front took the worst of it
-	float ember = clamp(max(v_state.y, state.y), 0.0, 1.0);                          // V16-1B: per-stud + map ember glow
+	float ember = clamp(max(v_state.y, state.y * 0.65), 0.0, 1.0);                   // localized deep char ember fissures
 	float wet = clamp(state.z, 0.0, 1.0);
 	float charred = 0.0;
 	vec3 emit = vec3(0.0);
 	if (level > 0.004) {
 		vec2 p = UV * vec2(5.0, 1.0);
 		float n = fbm(p * vec2(34.0, 22.0));
-		float heat = clamp(level * 1.6 + (n - 0.5) * 0.75 * smoothstep(0.0, 0.2, level), 0.0, 1.45);
-		charred = smoothstep(0.36, 0.82, heat) * (1.0 - 0.45 * orm.b);               // metal only soots over
-		float crack = 1.0 - smoothstep(0.0, 0.08, abs(fbm(p * vec2(60.0, 46.0) + 3.0) - 0.5));
-		// Warm Douglas fir lumber -> dark scorched brown -> matte charcoal black with glowing ember edge & fissures
-		col = mix(col, col * vec3(0.36, 0.22, 0.13), smoothstep(0.04, 0.42, heat));
-		col = mix(col, vec3(0.038, 0.034, 0.032) * (0.45 + 0.85 * n) * (1.0 - 0.65 * crack), charred);
-		float ember_edge = smoothstep(0.24, 0.52, heat) * (1.0 - smoothstep(0.58, 0.96, heat));
-		float hot = ember * smoothstep(0.16, 0.70, level) * (1.0 - orm.b);
-		float pulse = 0.65 + 0.35 * sin(TIME * 2.6 + 9.0 * n);
-		vec3 edge_col = vec3(2.15, 0.55, 0.05) * ember_edge * 1.35;
-		vec3 fissure_col = mix(vec3(0.95, 0.12, 0.015), vec3(1.85, 0.42, 0.04), hot) * charred * (crack * 2.2 + 0.18);
-		emit = (edge_col + fissure_col) * hot * pulse;
+		float heat = clamp(level * 1.45 + (n - 0.5) * 0.55 * smoothstep(0.0, 0.22, level), 0.0, 1.35);
+		charred = smoothstep(0.34, 0.82, heat) * (1.0 - 0.45 * orm.b);               // metal only soots over
+		float crack = 1.0 - smoothstep(0.0, 0.048, abs(fbm(p * vec2(60.0, 46.0) + 3.0) - 0.5));
+		// Dark weathered Douglas fir -> scorched umber -> deep charcoal-black alligatoring char
+		col = mix(col, col * vec3(0.38, 0.24, 0.14), smoothstep(0.05, 0.42, heat));
+		col = mix(col, vec3(0.06, 0.05, 0.045) * (0.72 + 0.48 * n) * (1.0 - 0.62 * crack), charred);
+		float deep_char = smoothstep(0.55, 0.92, level);
+		float hot = ember * deep_char * (1.0 - orm.b);
+		float pulse = 0.72 + 0.28 * sin(TIME * 2.4 + 9.0 * n);
+		vec3 fissure_col = mix(vec3(0.58, 0.055, 0.008), vec3(1.10, 0.22, 0.022), hot) * charred * crack * 1.05;
+		emit = fissure_col * hot * pulse;
 	}
-	float rough = mix(orm.g, 0.95, charred);
-	SPECULAR = 0.3;
+	float rough = mix(orm.g, 0.94, charred);
+	SPECULAR = 0.28;
 	if (wet > 0.004) {
 		float soaked = smoothstep(0.0, 0.55, wet);
 		col *= mix(1.0, 0.60, soaked);
@@ -5213,7 +5396,168 @@ void fragment() {
 	AO = orm.r * v_state.w;
 	AO_LIGHT_AFFECT = 0.5;
 }
-"
+"""
+
+## V17 Unprotected Steel Bar-Joist / Girder & Galvanized Gusset Plate thermal blackbody incandescence shader.
+## INSTANCE_CUSTOM: r = thermal glow (0..1 from 300 C to 850 C), g = wetness (0..1), b = variant (0 red-oxide, 1 galv), a = AO.
+const STEEL_SHADER := """
+shader_type spatial;
+render_mode blend_mix, cull_back;
+
+uniform vec4 base_color : source_color = vec4(0.32, 0.18, 0.15, 1.0);
+uniform float base_metallic : hint_range(0.0, 1.0) = 0.72;
+varying flat vec4 v_state;
+varying vec3 v_world;
+
+void vertex() {
+	v_state = INSTANCE_CUSTOM;
+	v_world = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
+}
+
+void fragment() {
+	float heat = clamp(v_state.x, 0.0, 1.0);
+	float wet = clamp(v_state.y, 0.0, 1.0);
+	vec3 col = mix(base_color.rgb, vec3(0.58, 0.61, 0.64), v_state.z);
+	// Heat-blued & blackened mill scale above 400 C
+	col = mix(col, vec3(0.09, 0.085, 0.095), smoothstep(0.15, 0.55, heat));
+	// Planck-like blackbody incandescence: dull cherry-red 520 C -> vivid cherry 650 C -> orange-red 800 C
+	float g_dull = smoothstep(0.36, 0.62, heat);
+	float g_bright = smoothstep(0.60, 0.96, heat);
+	float pulse = 0.90 + 0.10 * sin(TIME * 3.1 + v_world.x * 1.7 + v_world.z * 1.3);
+	vec3 emit = (vec3(0.95, 0.07, 0.01) * g_dull * 1.55 + vec3(2.4, 0.52, 0.06) * g_bright * 1.45) * pulse;
+	float rough = mix(0.42, 0.72, smoothstep(0.15, 0.6, heat));
+	if (wet > 0.01) {
+		col *= mix(1.0, 0.55, wet);
+		rough = mix(rough, 0.18, wet);
+		emit *= 1.0 - 0.88 * wet;
+	}
+	ALBEDO = col;
+	METALLIC = base_metallic * (1.0 - 0.45 * smoothstep(0.2, 0.7, heat));
+	ROUGHNESS = rough;
+	EMISSION = emit;
+	AO = v_state.w > 0.0 ? v_state.w : 1.0;
+}
+"""
+
+## V17 Portland Type III Unreinforced Masonry (URM) Brick Parapet shader with mortar joints, smoke staining & cracks.
+## INSTANCE_CUSTOM: r = soot/char (0..1), g = ember/mortar crack glow (0..1), b = wetness (0..1), a = AO.
+const URM_BRICK_SHADER := """
+shader_type spatial;
+render_mode blend_mix, cull_back;
+
+varying flat vec4 v_state;
+varying vec3 v_world;
+
+float hash21(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+
+void vertex() {
+	v_state = INSTANCE_CUSTOM;
+	v_world = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
+}
+
+void fragment() {
+	vec2 uv = vec2(v_world.x + v_world.z, v_world.y) * vec2(4.5, 13.0);
+	float row = floor(uv.y);
+	uv.x += mod(row, 2.0) * 0.5;
+	vec2 f = fract(uv);
+	float mortar = step(f.x, 0.07) + step(0.93, f.x) + step(f.y, 0.11) + step(0.89, f.y);
+	mortar = clamp(mortar, 0.0, 1.0);
+	float tone = hash21(floor(uv));
+	vec3 brick = mix(vec3(0.42, 0.17, 0.12), vec3(0.56, 0.24, 0.16), tone);
+	vec3 mort_col = vec3(0.62, 0.59, 0.54);
+	vec3 col = mix(brick, mort_col, mortar);
+	float soot = clamp(v_state.x, 0.0, 1.0);
+	float ember = clamp(v_state.y, 0.0, 1.0);
+	float wet = clamp(v_state.z, 0.0, 1.0);
+	col = mix(col, vec3(0.05, 0.045, 0.04), soot * 0.85);
+	float rough = mix(0.92, 0.28, wet);
+	col *= mix(1.0, 0.62, wet);
+	vec3 emit = vec3(1.1, 0.22, 0.03) * mortar * ember * (1.0 - 0.85 * wet);
+	ALBEDO = col;
+	ROUGHNESS = rough;
+	EMISSION = emit;
+	AO = v_state.w > 0.0 ? v_state.w : 1.0;
+}
+"""
+
+
+## V17 Photorealistic Structural Roof Decking / Douglas Fir Plank Sheathing Shader.
+## Dark weathered Douglas fir -> deep charcoal-black alligatoring char (roughness 0.94) with subtle
+## localized deep-red/amber ember fissures ONLY at high char depth (> 12 mm).
+## INSTANCE_CUSTOM: r = char_01 (0..1), g = deep-char fissure ember (0..1, 0 below 12 mm), b = wetness (0..1), a = AO.
+const STRUCT_DECK_SHADER := """
+shader_type spatial;
+render_mode blend_mix, cull_disabled;
+
+varying flat vec4 v_state;
+varying vec3 v_world;
+
+float hash21(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+vec2 hash22(vec2 p) { return fract(sin(vec2(dot(p, vec2(127.1, 311.7)), dot(p, vec2(269.5, 183.3)))) * 43758.5453); }
+float vnoise(vec2 p) {
+	vec2 i = floor(p); vec2 f = fract(p); f = f * f * (3.0 - 2.0 * f);
+	return mix(mix(hash21(i), hash21(i + vec2(1.0, 0.0)), f.x), mix(hash21(i + vec2(0.0, 1.0)), hash21(i + vec2(1.0, 1.0)), f.x), f.y);
+}
+float fbm(vec2 p) { return 0.5 * vnoise(p) + 0.3 * vnoise(p * 2.1 + 7.3) + 0.2 * vnoise(p * 4.3 + 1.7); }
+float voronoi_edge(vec2 p) {
+	vec2 i = floor(p); vec2 f = fract(p);
+	float a = 8.0; float b = 8.0;
+	for (int y = -1; y <= 1; y++) {
+		for (int x = -1; x <= 1; x++) {
+			vec2 g = vec2(float(x), float(y));
+			float d = length(g + hash22(i + g) - f);
+			if (d < a) { b = a; a = d; } else if (d < b) { b = d; }
+		}
+	}
+	return b - a;
+}
+
+void vertex() {
+	v_state = INSTANCE_CUSTOM;
+	v_world = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
+}
+
+void fragment() {
+	vec2 uv = v_world.xz;
+	float char_lvl = clamp(v_state.x, 0.0, 1.0);
+	float ember = clamp(v_state.y, 0.0, 1.0);
+	float wet = clamp(v_state.z, 0.0, 1.0);
+	// Weathered dark Douglas fir 1x6 roof sheathing planks
+	float plank_id = hash21(vec2(floor(uv.y * 6.5), 1.7));
+	float edge_d = min(fract(uv.y * 6.5), 1.0 - fract(uv.y * 6.5));
+	float seam_dark = 1.0 - smoothstep(0.0, 0.045, edge_d);
+	float grain = fbm(vec2(uv.x * 1.8, uv.y * 28.0) + plank_id * 5.0);
+	vec3 fir = vec3(0.32, 0.22, 0.14) * mix(0.76, 1.12, grain) * mix(0.88, 1.06, plank_id);
+	fir *= 1.0 - 0.35 * seam_dark;
+	// Progressive charring -> scorched umber -> deep charcoal-black alligatoring char
+	float n = fbm(uv * 3.8);
+	float heat = clamp(char_lvl * 1.35 + (n - 0.5) * 0.35 * smoothstep(0.0, 0.25, char_lvl), 0.0, 1.25);
+	float charred = smoothstep(0.28, 0.82, heat);
+	vec2 warp = (vec2(fbm(uv * 5.0), fbm(uv * 5.0 + vec2(4.7, 2.3))) - vec2(0.5)) * 1.1;
+	float cell_e = voronoi_edge(uv * vec2(18.0, 26.0) + warp);
+	float fissure = 1.0 - smoothstep(0.0, 0.062, cell_e);
+	vec3 col = mix(fir, fir * vec3(0.36, 0.22, 0.14), smoothstep(0.05, 0.40, heat));
+	vec3 charcoal = vec3(0.06, 0.05, 0.045) * (0.82 + 0.30 * smoothstep(0.04, 0.24, cell_e)) * (1.0 - 0.55 * fissure);
+	col = mix(col, charcoal, charred);
+	// Localized deep-red/amber ember glow strictly inside narrow alligatoring fissures at high char (> 12 mm)
+	float pocket = smoothstep(0.35, 0.72, fbm(uv * 2.1 + vec2(1.4, 3.8)));
+	float pulse = 0.72 + 0.28 * sin(TIME * 2.2 + 7.5 * n);
+	vec3 emit = mix(vec3(0.56, 0.052, 0.008), vec3(1.08, 0.21, 0.020), ember) * fissure * charred * ember * pocket * pulse * 0.72;
+	float rough = mix(0.86, 0.94, charred);
+	if (wet > 0.01) {
+		float soaked = smoothstep(0.0, 0.55, wet);
+		col *= mix(1.0, 0.52, soaked);
+		rough = mix(rough, 0.24, soaked);
+		emit *= 1.0 - 0.92 * soaked;
+	}
+	ALBEDO = col;
+	ROUGHNESS = rough;
+	SPECULAR = mix(0.24, 0.52, wet);
+	EMISSION = emit;
+	AO = v_state.w > 0.0 ? v_state.w : 1.0;
+	AO_LIGHT_AFFECT = 0.55;
+}
+"""
 
 
 func _char_mat(shader: Shader, color: Color, params: Dictionary = {}) -> ShaderMaterial:
@@ -5265,3 +5609,1385 @@ func _make_materials() -> void:
 	else:
 		oak.albedo_color = Color(0.50, 0.35, 0.22)
 	_mats["floor"] = oak
+	# V17 On-demand structural framing materials (pooled across all active fire buildings)
+	var steel_sh := Shader.new()
+	steel_sh.code = STEEL_SHADER
+	var steel_m := ShaderMaterial.new()
+	steel_m.shader = steel_sh
+	steel_m.set_shader_parameter("base_color", Color(0.34, 0.16, 0.13))
+	steel_m.set_shader_parameter("base_metallic", 0.72)
+	_mats["steel_struct"] = steel_m
+	var gusset_m := ShaderMaterial.new()
+	gusset_m.shader = steel_sh
+	gusset_m.set_shader_parameter("base_color", Color(0.62, 0.65, 0.68))
+	gusset_m.set_shader_parameter("base_metallic", 0.88)
+	_mats["gusset_plate"] = gusset_m
+	var brick_sh := Shader.new()
+	brick_sh.code = URM_BRICK_SHADER
+	var brick_m := ShaderMaterial.new()
+	brick_m.shader = brick_sh
+	_mats["urm_brick"] = brick_m
+	var sdeck_sh := Shader.new()
+	sdeck_sh.code = STRUCT_DECK_SHADER
+	var sdeck_m := ShaderMaterial.new()
+	sdeck_m.shader = sdeck_sh
+	_mats["struct_deck_mat"] = sdeck_m
+
+
+# ============================================================================== V17 on-demand procedural 3D structural framing & NIST collapse
+
+static func _struct_classify(meta: Dictionary) -> int:
+	if meta.has("construction_type"):
+		var raw: Variant = meta["construction_type"]
+		if typeof(raw) == TYPE_INT:
+			return clampi(int(raw), 0, CONSTRUCTION_NAMES.size() - 1)
+		var idx := CONSTRUCTION_NAMES.find(str(raw).to_upper())
+		if idx >= 0:
+			return idx
+	var year := int(meta.get("year", 0))
+	var use_s := str(meta.get("use", "")).to_lower()
+	var tmpl := str(meta.get("template", "")).to_lower()
+	var addr := str(meta.get("address", meta.get("label", ""))).to_lower()
+	var stories := maxi(1, int(meta.get("stories", 1)))
+	var area := float(meta.get("lu", 12.0)) * float(meta.get("lv", 10.0))
+	var pitched := bool(meta.get("pitched", true))
+	var is_multi := "multi" in use_s or "apartment" in tmpl or "adu" in tmpl
+	var is_res := "residential" in use_s or is_multi or "craftsman" in tmpl or "foursquare" in tmpl or "ranch" in tmpl or "bungalow" in tmpl
+	var is_comm := (
+		not is_res and (
+			"commercial" in use_s or "storefront" in tmpl or "firehouse" in tmpl
+			or "grocery" in addr or "market" in addr or "warehouse" in addr
+			or "fred meyer" in addr or "safeway" in addr or "new seasons" in addr
+			or "hawthorne" in addr or "belmont" in addr or "division" in addr or "stark" in addr
+			or (not pitched and area >= 220.0)
+		)
+	)
+	if is_comm:
+		if "grocery" in addr or "market" in addr or "warehouse" in addr or "fred meyer" in addr or "safeway" in addr or "new seasons" in addr or "auto" in addr or (year >= 1950) or (year == 0 and area >= 450.0):
+			return ConstructionType.UNPROTECTED_STEEL
+		return ConstructionType.URM_BRICK
+	if year >= 1975 or "multifamily" in tmpl or "cesar_apartments" in tmpl or (is_multi and (year == 0 or year >= 1970)):
+		return ConstructionType.LIGHTWEIGHT_TRUSS
+	if (year > 0 and year < 1965) or "craftsman" in tmpl or "foursquare" in tmpl or "ranch" in tmpl or "bungalow" in tmpl:
+		return ConstructionType.LEGACY_TIMBER
+	if not pitched and area >= 420.0:
+		return ConstructionType.UNPROTECTED_STEEL
+	if not pitched and area >= 150.0:
+		return ConstructionType.URM_BRICK
+	if stories >= 3 or area >= 260.0:
+		return ConstructionType.LIGHTWEIGHT_TRUSS
+	return ConstructionType.LEGACY_TIMBER
+
+
+static func _struct_collapse_mode(ctype: int, stories: int, pitched: bool) -> String:
+	match ctype:
+		ConstructionType.URM_BRICK:
+			return "OUTWARD_URM_WALL"
+		ConstructionType.UNPROTECTED_STEEL:
+			return "MIDSPAN_STEEL_ROOF"
+		ConstructionType.LIGHTWEIGHT_TRUSS:
+			return "LEAN_TO_PANCAKE" if stories >= 2 else "V_SHAPE_ROOF"
+		_:
+			return "V_SHAPE_ROOF" if pitched else "INVERTED_V_ROOF"
+
+
+static func _struct_q_flux(gas_temp_c: float, surf_temp_c: float = STRUCT_WOOD_PYROLYSIS_C) -> float:
+	if gas_temp_c <= surf_temp_c:
+		return 0.0
+	var gk := gas_temp_c + 273.15
+	var sk := surf_temp_c + 273.15
+	return 0.80 * 5.67e-11 * maxf(0.0, gk * gk * gk * gk - sk * sk * sk * sk) + 0.025 * (gas_temp_c - surf_temp_c)
+
+
+static func _struct_char_rate(gas_temp_c: float, beta_0: float, wetness: float) -> float:
+	if gas_temp_c < STRUCT_WATER_ARREST_C or gas_temp_c <= STRUCT_WOOD_PYROLYSIS_C:
+		return 0.0
+	var theta := clampf((gas_temp_c - STRUCT_WOOD_PYROLYSIS_C) / 350.0, 0.0, 2.5)
+	var q := _struct_q_flux(gas_temp_c, STRUCT_WOOD_PYROLYSIS_C)
+	var f_th := pow(theta, 0.55) * pow(maxf(q / STRUCT_Q_REF_KWM2, 0.0), 0.45)
+	return beta_0 * f_th * (1.0 - clampf(wetness, 0.0, 1.0) * 0.85)
+
+
+static func _struct_s_ratio(b_mm: float, d_mm: float, char_mm: float, d_zero_max: float = STRUCT_ZERO_STRENGTH_MM, ramp_mm: float = STRUCT_ZERO_RAMP_MM) -> float:
+	if char_mm <= 0.0 or b_mm <= 0.0 or d_mm <= 0.0:
+		return 1.0
+	var k_0 := minf(1.0, char_mm / maxf(ramp_mm, 0.1))
+	var loss := char_mm + d_zero_max * k_0
+	var b_eff := maxf(0.0, b_mm - 2.0 * loss)
+	var d_eff := maxf(0.0, d_mm - loss)
+	return clampf((b_eff * d_eff * d_eff) / (b_mm * d_mm * d_mm), 0.0, 1.0)
+
+
+static func _struct_steel_ky(t_c: float) -> float:
+	if t_c <= 400.0:
+		return 1.0
+	if t_c <= 500.0:
+		return lerpf(1.00, 0.78, (t_c - 400.0) / 100.0)
+	if t_c <= 600.0:
+		return lerpf(0.78, 0.47, (t_c - 500.0) / 100.0)
+	if t_c <= 700.0:
+		return lerpf(0.47, 0.23, (t_c - 600.0) / 100.0)
+	if t_c <= 800.0:
+		return lerpf(0.23, 0.11, (t_c - 700.0) / 100.0)
+	if t_c <= 900.0:
+		return lerpf(0.11, 0.06, (t_c - 800.0) / 100.0)
+	if t_c < 1200.0:
+		return lerpf(0.06, 0.00, (t_c - 900.0) / 300.0)
+	return 0.0
+
+
+static func _struct_sag_m(ctype: int, reserve: float, span_m: float) -> float:
+	var loss := clampf(1.0 - reserve, 0.0, 1.0)
+	if loss <= 0.10:
+		return 0.0
+	var sc := clampf(span_m / 8.0, 0.7, 1.8)
+	if ctype == ConstructionType.LIGHTWEIGHT_TRUSS:
+		var u := smoothstep(0.25, 0.90, loss)
+		return (0.015 + 0.085 * u * u) * sc
+	if ctype == ConstructionType.UNPROTECTED_STEEL:
+		var u := smoothstep(0.15, 0.92, loss)
+		return (0.04 + 0.34 * u * u) * sc
+	var u := smoothstep(0.20, 0.88, loss)
+	return (0.03 + 0.25 * u * u) * sc
+
+
+const STRUCT_DECK_INSET_M: float = 0.18
+const STRUCT_FRAME_INSET_M: float = 0.24
+const STRUCT_PANEL_THICK_M: float = 0.045
+const STRUCT_PANEL_MIN_CLEAR_M: float = 0.12
+const STRUCT_FRAME_MIN_CLEAR_M: float = 0.16
+
+
+## Exact right-handed orthonormal basis oriented along `a -> b`:
+##   +Z points along `b - a` (for roof panels/rafters: ridge -> eave, strictly downward when pitched),
+##   +X is horizontal perpendicular (`UP x Z`, along the ridge),
+##   +Y is the upward-facing surface normal (`Z x X`, strictly `y > 0` for non-vertical members).
+static func _struct_member_basis(a: Vector3, b: Vector3) -> Basis:
+	var delta := b - a
+	var length := maxf(delta.length(), 0.05)
+	var z := delta / length
+	var up := Vector3.UP if absf(z.y) < 0.96 else Vector3.RIGHT
+	var x := up.cross(z).normalized()
+	var y := z.cross(x).normalized()
+	if y.y < 0.0 and absf(z.y) < 0.96:
+		x = -x
+		y = -y
+	return Basis(x, y, z)
+
+
+## Returns the maximum protrusion (in metres) of ANY of the 8 corners of an oriented box
+## (centered at `at`, orthonormal basis `b`, full extents `size`) above `_roof_y(roof, half, corner_xz) - min_clear`.
+func _roof_box_excess(roof: Dictionary, half: Vector2, at: Vector3, b: Basis, size: Vector3, min_clear: float) -> float:
+	var excess := 0.0
+	for sx: float in [-0.5, 0.5]:
+		for sy: float in [-0.5, 0.5]:
+			for sz: float in [-0.5, 0.5]:
+				var c := at + b.x * (sx * size.x) + b.y * (sy * size.y) + b.z * (sz * size.z)
+				var lim := _roof_y(roof, half, Vector2(c.x, c.z)) - min_clear
+				excess = maxf(excess, c.y - lim)
+	return excess
+
+
+## Spawns on-demand procedural 3D structural members tailored to this building's exact footprint & Portland ConstructionType.
+## Only executed for activated burning/target buildings (ZERO cost on the other 27,540 buildings!).
+func _build_procedural_structural_frame(asm: Assembly) -> void:
+	if asm.levels.is_empty():
+		return
+	var top_lv: Dictionary = asm.levels[-1]
+	var raw_roof: Dictionary = top_lv.get("roof", {})
+	var eave_y: float = float(raw_roof.get("eave", float(top_lv["ceil"]) + 0.55))
+	var raw_peak_y: float = float(raw_roof.get("peak", eave_y))
+	var pitched: bool = bool(raw_roof.get("pitched", raw_peak_y - eave_y > 0.3)) and (raw_peak_y - eave_y > 0.15)
+	var is_rect: bool = bool(raw_roof.get("rect", true))
+	var peak_y: float = raw_peak_y if pitched else eave_y
+	var roof: Dictionary = {"eave": eave_y, "peak": peak_y, "pitched": pitched, "rect": is_rect}
+	if raw_roof.has("gabled"):
+		roof["gabled"] = bool(raw_roof["gabled"])
+	if raw_roof.has("ridge"):
+		roof["ridge"] = float(raw_roof["ridge"])
+
+	var stories: int = maxi(1, asm.levels.size())
+	var meta := asm.plan_meta.duplicate()
+	meta["label"] = asm.label
+	meta["address"] = meta.get("address", asm.label)
+	meta["stories"] = stories
+	meta["lu"] = asm.half.x * 2.0
+	meta["lv"] = asm.half.y * 2.0
+	meta["pitched"] = pitched
+	asm.construction_type = _struct_classify(meta)
+	asm.roof_pitched = pitched
+	asm.roof_eave_y = eave_y
+	asm.roof_peak_y = peak_y
+	asm.roof_span_m = maxf(minf(asm.half.x, asm.half.y) * 2.0, 4.0)
+	var parapet_h := 1.15 if (asm.construction_type == ConstructionType.URM_BRICK and not pitched) else 0.0
+	asm.wall_height_m = maxf(3.4, eave_y + parapet_h)
+	asm.collapse_zone_m = asm.wall_height_m * STRUCT_COLLAPSE_ZONE_MULT
+	asm.collapse_mode = _struct_collapse_mode(asm.construction_type, stories, pitched)
+
+	# Subdivide roof footprint into structural bays (ALWAYS even nv on pitched roofs so no bay straddles z=0 ridge!)
+	var hx := maxf(asm.half.x - 0.25, 1.5)
+	var hz := maxf(asm.half.y - 0.25, 1.5)
+	var nu := clampi(roundi((hx * 2.0) / 3.2), 2, 4)
+	var nv := (2 if (hz * 2.0) < 9.0 else 4) if pitched else clampi(roundi((hz * 2.0) / 3.2), 2, 4)
+	var bw := (hx * 2.0) / float(nu)
+	var bd := (hz * 2.0) / float(nv)
+	var ceil_top := float(top_lv["ceil"]) + TILE_T + JOIST_D
+	var panel_key := "struct_steel" if asm.construction_type == ConstructionType.UNPROTECTED_STEEL else "struct_deck"
+
+	for iv in range(nv):
+		var z0 := -hz + float(iv) * bd
+		var z1 := z0 + bd
+		for iu in range(nu):
+			var x0 := -hx + float(iu) * bw
+			var x1 := x0 + bw
+			var bay := StructBay.new()
+			bay.index = asm.struct_bays.size()
+			bay.u = iu
+			bay.v = iv
+			var bx := 0.5 * (x0 + x1)
+			var bz := 0.5 * (z0 + z1)
+			bay.roof_y = _roof_y(roof, asm.half, Vector2(bx, bz)) - STRUCT_DECK_INSET_M
+			bay.center_local = Vector3(bx, bay.roof_y, bz)
+			bay.size = Vector2(bw, bd)
+			asm.struct_bays.append(bay)
+			# Spawn roof deck sheathing panel strictly buried inside `_roof_y` (hidden until Stage 3+ burn-through/collapse/vent)
+			_add_roof_panel_for_bay(asm, roof, bay, x0, x1, z0, z1, hx, hz, panel_key)
+
+	# Construction-specific procedural 3D framing members, strictly conforming to `_roof_y`
+	match asm.construction_type:
+		ConstructionType.LEGACY_TIMBER:
+			_build_legacy_timber_frame(asm, roof, hx, hz, ceil_top)
+		ConstructionType.LIGHTWEIGHT_TRUSS:
+			_build_lightweight_truss_frame(asm, roof, hx, hz, ceil_top)
+		ConstructionType.URM_BRICK:
+			_build_urm_brick_frame(asm, roof, hx, hz, ceil_top)
+		ConstructionType.UNPROTECTED_STEEL:
+			_build_unprotected_steel_frame(asm, roof, hx, hz, ceil_top)
+
+
+## Computes an exact roof deck panel strictly inside `_roof_y(roof, half, p) - STRUCT_DECK_INSET_M`
+## oriented from exact 3D ridge-ward -> eave-ward endpoints (slopes DOWNWARD toward the eave on pitched/hipped roofs,
+## perfectly horizontal on flat roofs, and trimmed cleanly inside hipped roof diagonals so ZERO corners protrude).
+func _add_roof_panel_for_bay(asm: Assembly, roof: Dictionary, bay: StructBay,
+		x0: float, x1: float, z0: float, z1: float, hx: float, hz: float, panel_key: String) -> void:
+	var pitched := bool(roof.get("pitched", false))
+	var eave_y := float(roof["eave"])
+	var bx := 0.5 * (x0 + x1)
+	var bz := 0.5 * (z0 + z1)
+	var bw := x1 - x0
+	var bd := z1 - z0
+
+	if not pitched:
+		var panel_y := eave_y - STRUCT_DECK_INSET_M
+		var p_center := Vector3(bx, panel_y, bz)
+		var p_size := Vector3(maxf(bw * 0.94, 0.25), STRUCT_PANEL_THICK_M, maxf(bd * 0.94, 0.25))
+		var excess := _roof_box_excess(roof, asm.half, p_center, Basis.IDENTITY, p_size, STRUCT_PANEL_MIN_CLEAR_M)
+		if excess > 0.0:
+			p_center.y -= excess
+		bay.roof_y = p_center.y
+		bay.center_local = p_center
+		var side_s := -1.0 if bz < 0.0 else 1.0
+		var xf := Transform3D(Basis.from_scale(p_size), p_center)
+		var hinge := Vector3(bx, panel_y, side_s * hz)
+		_add_struct_member(asm, bay.index, "roof_panel", panel_key, xf, p_center,
+			1.0 - clampf(absf(bz) / maxf(hz, 0.5), 0.0, 1.0) * 0.5, side_s, Vector3(0.0, 0.0, side_s), hinge, false, 1.0)
+		return
+
+	var h := asm.half + Vector2(0.42, 0.42)
+	var ridge_x := _struct_ridge_half_x(roof, asm.half)
+	var hip_run := maxf(h.x - ridge_x, 0.05)
+	var tz_mid := absf(bz) / maxf(h.y, 0.05)
+	var tx_mid := maxf(0.0, absf(bx) - ridge_x) / hip_run
+	var side_z := -1.0 if bz < 0.0 else 1.0
+	var side_x := -1.0 if bx < 0.0 else 1.0
+	var z_ridge_edge := z0 if side_z > 0.0 else z1
+	var z_eave_edge := z1 if side_z > 0.0 else z0
+
+	var use_main_z := (tz_mid >= tx_mid) or (tx_mid <= 0.001)
+	var p_high := Vector3.ZERO
+	var p_low := Vector3.ZERO
+	var p_width := 0.0
+	var out_dir := Vector3(0.0, 0.0, side_z)
+	var hinge := Vector3(bx, eave_y - STRUCT_DECK_INSET_M, side_z * hz)
+	var span_frac := 0.5
+	var s_sign := side_z
+	var valid := false
+
+	if use_main_z:
+		var z_in := lerpf(z_ridge_edge, z_eave_edge, 0.03)
+		var z_out := lerpf(z_ridge_edge, z_eave_edge, 0.97)
+		var x_max_main := ridge_x + hip_run * (absf(z_in) / maxf(h.y, 0.05)) - 0.06
+		var px0 := clampf(x0 + 0.05, -x_max_main, x_max_main)
+		var px1 := clampf(x1 - 0.05, -x_max_main, x_max_main)
+		if px1 - px0 < 0.35:
+			z_in = lerpf(z_ridge_edge, z_eave_edge, 0.38)
+			x_max_main = ridge_x + hip_run * (absf(z_in) / maxf(h.y, 0.05)) - 0.06
+			px0 = clampf(x0 + 0.05, -x_max_main, x_max_main)
+			px1 = clampf(x1 - 0.05, -x_max_main, x_max_main)
+		if px1 - px0 >= 0.35 and absf(z_out - z_in) >= 0.25:
+			var cx := 0.5 * (px0 + px1)
+			p_width = px1 - px0
+			p_high = Vector3(cx, _roof_y(roof, asm.half, Vector2(cx, z_in)) - STRUCT_DECK_INSET_M, z_in)
+			p_low = Vector3(cx, _roof_y(roof, asm.half, Vector2(cx, z_out)) - STRUCT_DECK_INSET_M, z_out)
+			out_dir = Vector3(0.0, 0.0, side_z)
+			hinge = Vector3(cx, _roof_y(roof, asm.half, Vector2(cx, side_z * hz)) - STRUCT_DECK_INSET_M, side_z * hz)
+			span_frac = 1.0 - clampf(absf(0.5 * (z_in + z_out)) / maxf(hz, 0.5), 0.0, 1.0) * 0.5
+			s_sign = side_z
+			valid = true
+
+	if not valid:
+		# Hip end facet (+/-X slope): panel slopes strictly DOWNWARD along +/-X toward the hip eave
+		var x_abs_lo := minf(absf(x0), absf(x1))
+		var x_abs_hi := maxf(absf(x0), absf(x1))
+		var z_abs_lo := minf(absf(z0), absf(z1))
+		var z_abs_hi := maxf(absf(z0), absf(z1))
+		var z_want := minf(z_abs_hi - 0.05, z_abs_lo + maxf(0.45, (z_abs_hi - z_abs_lo) * 0.55))
+		var x_for_z := ridge_x + hip_run * ((z_want + 0.06) / maxf(h.y, 0.05))
+		var x_in_abs := clampf(maxf(x_abs_lo + 0.05, x_for_z), ridge_x + 0.08, maxf(ridge_x + 0.08, x_abs_hi - 0.35))
+		var x_out_abs := x_abs_hi - 0.05
+		var z_max_hip := maxf(0.0, h.y * ((x_in_abs - ridge_x) / hip_run) - 0.06)
+		var pz0 := clampf(z0 + 0.05, -z_max_hip, z_max_hip)
+		var pz1 := clampf(z1 - 0.05, -z_max_hip, z_max_hip)
+		if x_out_abs - x_in_abs >= 0.25 and pz1 - pz0 >= 0.25:
+			var cz := 0.5 * (pz0 + pz1)
+			p_width = pz1 - pz0
+			var x_in := side_x * x_in_abs
+			var x_out := side_x * x_out_abs
+			p_high = Vector3(x_in, _roof_y(roof, asm.half, Vector2(x_in, cz)) - STRUCT_DECK_INSET_M, cz)
+			p_low = Vector3(x_out, _roof_y(roof, asm.half, Vector2(x_out, cz)) - STRUCT_DECK_INSET_M, cz)
+			out_dir = Vector3(side_x, 0.0, 0.0)
+			hinge = Vector3(side_x * hx, _roof_y(roof, asm.half, Vector2(side_x * hx, cz)) - STRUCT_DECK_INSET_M, cz)
+			span_frac = 1.0 - clampf(absf(0.5 * (x_in + x_out)) / maxf(hx, 0.5), 0.0, 1.0) * 0.5
+			s_sign = side_x
+			valid = true
+
+	if not valid:
+		return
+
+	var p_len := maxf(p_high.distance_to(p_low), 0.15)
+	var p_basis := _struct_member_basis(p_high, p_low)
+	var p_center := (p_high + p_low) * 0.5
+	var p_size := Vector3(p_width, STRUCT_PANEL_THICK_M, p_len)
+	var excess := _roof_box_excess(roof, asm.half, p_center, p_basis, p_size, STRUCT_PANEL_MIN_CLEAR_M)
+	if excess > 0.0:
+		p_center.y -= excess
+	bay.roof_y = p_center.y
+	bay.center_local = p_center
+	var xf := Transform3D(p_basis * Basis.from_scale(p_size), p_center)
+	_add_struct_member(asm, bay.index, "roof_panel", panel_key, xf, p_center, span_frac, s_sign, out_dir, hinge, false, 1.0)
+
+
+func _nearest_struct_bay(asm: Assembly, lp: Vector3) -> int:
+	var best := 0
+	var best_d := INF
+	for bay in asm.struct_bays:
+		var d := Vector2(bay.center_local.x - lp.x, bay.center_local.z - lp.z).length_squared()
+		if d < best_d:
+			best_d = d
+			best = bay.index
+	return best
+
+
+func _add_struct_member(asm: Assembly, bay_idx: int, kind: String, batch_key: String, xf: Transform3D,
+		local_pos: Vector3, span_frac: float, side_sign: float, out_dir: Vector3, hinge_local: Vector3,
+		shown: bool = false, variant_f: float = 0.0) -> StructMember:
+	var bt := _batch(asm, batch_key)
+	var col_b := variant_f if batch_key in ["struct_steel", "struct_gusset"] else (0.0 if batch_key == "struct_deck" else _blue.randf())
+	var col := Color(0.0, 0.0, col_b, 0.85)
+	var b_idx := bt.add(xf, col, shown)
+	var m := StructMember.new()
+	m.bay_index = bay_idx if bay_idx >= 0 else _nearest_struct_bay(asm, local_pos)
+	m.kind = kind
+	m.batch_key = batch_key
+	m.batch_idx = b_idx
+	m.base_xf = xf
+	m.local_pos = local_pos
+	m.span_frac = span_frac
+	m.side_sign = side_sign
+	m.out_dir = out_dir.normalized() if out_dir.length_squared() > 1e-4 else Vector3.BACK
+	m.hinge_local = hinge_local
+	m.variant_f = variant_f
+	var m_idx := asm.struct_members.size()
+	asm.struct_members.append(m)
+	if m.bay_index >= 0 and m.bay_index < asm.struct_bays.size():
+		asm.struct_bays[m.bay_index].member_indices.append(m_idx)
+	return m
+
+
+func _beam_xf(a: Vector3, b: Vector3, section: Vector2, kit_key: String = "") -> Transform3D:
+	var length := maxf(a.distance_to(b), 0.05)
+	var bas := _struct_member_basis(a, b)
+	var mid := (a + b) * 0.5
+	if not kit_key.is_empty() and KIT.has(kit_key):
+		return _fit(kit_key, mid, bas, Vector3(section.x, section.y, length))
+	return Transform3D(bas * Basis.from_scale(Vector3(section.x, section.y, length)), mid)
+
+
+## Adds an oriented structural beam from `a` to `b` whose 8 corners are mathematically guaranteed to sit
+## strictly below `_roof_y(roof, asm.half, corner_xz) - min_clear`.
+func _add_buried_beam(asm: Assembly, roof: Dictionary, bay_idx: int, kind: String, batch_key: String,
+		a: Vector3, b: Vector3, section: Vector2, kit_key: String, min_clear: float,
+		span_frac: float, side_sign: float, out_dir: Vector3, hinge_local: Vector3,
+		shown: bool = false, variant_f: float = 0.0) -> StructMember:
+	var length := maxf(a.distance_to(b), 0.05)
+	var bas := _struct_member_basis(a, b)
+	var mid := (a + b) * 0.5
+	var size := Vector3(section.x, section.y, length)
+	var excess := _roof_box_excess(roof, asm.half, mid, bas, size, min_clear)
+	if excess > 0.0:
+		mid.y -= excess
+	var xf: Transform3D
+	if not kit_key.is_empty() and KIT.has(kit_key):
+		xf = _fit(kit_key, mid, bas, size)
+	else:
+		xf = Transform3D(bas * Basis.from_scale(size), mid)
+	return _add_struct_member(asm, bay_idx, kind, batch_key, xf, mid, span_frac, side_sign, out_dir, hinge_local, shown, variant_f)
+
+
+func _build_legacy_timber_frame(asm: Assembly, roof: Dictionary, hx: float, hz: float, _ceil_top: float) -> void:
+	var pitched := bool(roof.get("pitched", false))
+	var eave_y := float(roof["eave"])
+	var peak_y := float(roof["peak"])
+
+	if not pitched:
+		# Flat / parapet roof: strictly horizontal 2x10 Douglas fir roof joists buried below `eave_y - 0.24`
+		var joist_d := 0.210
+		var joist_y := eave_y - STRUCT_FRAME_INSET_M - joist_d * 0.5
+		var n_j := clampi(roundi((hx * 2.0) / 0.61), 4, 24)
+		for i in range(n_j + 1):
+			var x := lerpf(-hx + 0.14, hx - 0.14, float(i) / float(n_j))
+			var ja := Vector3(x, joist_y, -hz + 0.06)
+			var jb := Vector3(x, joist_y, hz - 0.06)
+			_add_buried_beam(asm, roof, -1, "rafter", "joist", ja, jb, Vector2(0.038, joist_d), "joist",
+				STRUCT_FRAME_MIN_CLEAR_M, 0.5, 0.0, Vector3.DOWN, ja, false)
+		var plate_y := joist_y - joist_d * 0.5 - 0.042
+		for side: float in [-1.0, 1.0]:
+			var pa := Vector3(-hx + 0.10, plate_y, side * (hz - 0.06))
+			var pb := Vector3(hx - 0.10, plate_y, side * (hz - 0.06))
+			_add_buried_beam(asm, roof, -1, "top_plate", "joist", pa, pb, Vector2(0.089, 0.076), "joist",
+				STRUCT_FRAME_MIN_CLEAR_M, 0.1, side, Vector3(0.0, 0.0, side), pa, false)
+		return
+
+	var h := asm.half + Vector2(0.42, 0.42)
+	var ridge_x := _struct_ridge_half_x(roof, asm.half)
+	var hip_run := maxf(h.x - ridge_x, 0.05)
+	var raf_d := 0.210
+	var main_cos := maxf(h.y / maxf(Vector2(h.y, peak_y - eave_y).length(), 0.05), 0.5)
+	var drop_main := STRUCT_FRAME_INSET_M + (raf_d * 0.5) / main_cos
+
+	# 1. Heavy Douglas fir ridge beam (runs ONLY along the real horizontal ridge [-r_end, +r_end]!)
+	var r_end := minf(hx - 0.14, maxf(0.0, ridge_x - 0.12))
+	if r_end >= 0.25:
+		var ridge_c_y := _roof_y(roof, asm.half, Vector2(0.0, 0.0)) - STRUCT_FRAME_INSET_M - raf_d * 0.5
+		var n_ridge := maxi(2, roundi((r_end * 2.0) / 2.4))
+		for i in range(n_ridge):
+			var x0 := lerpf(-r_end, r_end, float(i) / float(n_ridge))
+			var x1 := lerpf(-r_end, r_end, float(i + 1) / float(n_ridge))
+			var a := Vector3(x0, ridge_c_y, 0.0)
+			var b := Vector3(x1, ridge_c_y, 0.0)
+			_add_buried_beam(asm, roof, -1, "ridge", "joist", a, b, Vector2(0.045, raf_d), "joist",
+				STRUCT_FRAME_MIN_CLEAR_M, 0.5, 0.0, Vector3.DOWN, (a + b) * 0.5, false)
+
+	# 2. Paired 2x10 Douglas fir common & hip-jack rafters (24" / 0.61 m OC), oriented strictly ridge -> eave!
+	var n_raf := clampi(roundi((hx * 2.0) / 0.61), 4, 24)
+	var z_foot_abs := hz - 0.08
+	for i in range(n_raf + 1):
+		var x := lerpf(-hx + 0.16, hx - 0.16, float(i) / float(n_raf))
+		var z_top_abs := 0.04
+		if absf(x) > ridge_x - 0.06:
+			# Past ridge end on a hipped/pyramidal roof: jack rafter starts at the hip diagonal line!
+			z_top_abs = h.y * ((absf(x) - ridge_x) / hip_run) + 0.08
+		if z_top_abs < z_foot_abs - 0.35:
+			for side: float in [-1.0, 1.0]:
+				var top_pt := Vector3(x, _roof_y(roof, asm.half, Vector2(x, side * z_top_abs)) - drop_main, side * z_top_abs)
+				var foot_pt := Vector3(x, _roof_y(roof, asm.half, Vector2(x, side * z_foot_abs)) - drop_main, side * z_foot_abs)
+				_add_buried_beam(asm, roof, -1, "rafter", "joist", top_pt, foot_pt, Vector2(0.038, raf_d), "joist",
+					STRUCT_FRAME_MIN_CLEAR_M, 0.35, side, Vector3(0.0, 0.0, side), foot_pt, false)
+		# Collar ties ONLY inside the true ridge span, clamped safely below `_roof_y`
+		if i % 2 == 0 and absf(x) <= ridge_x - 0.25 and peak_y - eave_y > 0.65:
+			var col_y := lerpf(eave_y, peak_y, 0.46) - 0.30
+			var y_lim := col_y + 0.07 + 0.20
+			var z_roof := h.y * clampf((peak_y - y_lim) / maxf(peak_y - eave_y, 0.1), 0.0, 1.0)
+			var col_hz := minf(hz * 0.46, maxf(0.0, z_roof - 0.14))
+			if col_hz >= 0.40:
+				var ca := Vector3(x, col_y, -col_hz)
+				var cb := Vector3(x, col_y, col_hz)
+				_add_buried_beam(asm, roof, -1, "collar_tie", "joist", ca, cb, Vector2(0.038, 0.140), "joist",
+					STRUCT_FRAME_MIN_CLEAR_M, 0.5, 0.0, Vector3.DOWN, Vector3(x, col_y, 0.0), false)
+
+	# 3. Hipped roof diagonal hip rafters + +/-X hip-end jack rafters (when hx extends past ridge_x)
+	if hx > ridge_x + 0.35:
+		var hip_cos := maxf(hip_run / maxf(Vector2(hip_run, peak_y - eave_y).length(), 0.05), 0.5)
+		var drop_hip := STRUCT_FRAME_INSET_M + (raf_d * 0.5) / hip_cos
+		var t_hip := minf((hx - 0.12 - ridge_x) / hip_run, z_foot_abs / maxf(h.y, 0.05))
+		var x_hip_eave := ridge_x + hip_run * t_hip
+		var z_hip_eave := h.y * t_hip
+		for sx: float in [-1.0, 1.0]:
+			var x_eave := sx * (hx - 0.12)
+			if t_hip > 0.10:
+				for sz: float in [-1.0, 1.0]:
+					var h_top := Vector3(sx * ridge_x, _roof_y(roof, asm.half, Vector2(sx * ridge_x, 0.0)) - drop_hip, 0.0)
+					var h_foot := Vector3(sx * x_hip_eave, _roof_y(roof, asm.half, Vector2(sx * x_hip_eave, sz * z_hip_eave)) - drop_hip, sz * z_hip_eave)
+					_add_buried_beam(asm, roof, -1, "rafter", "joist", h_top, h_foot, Vector2(0.045, raf_d), "joist",
+						STRUCT_FRAME_MIN_CLEAR_M, 0.35, sx, Vector3(sx, 0.0, 0.0), h_foot, false)
+			# Hip-end jack rafters sloping cleanly down along +/-X
+			for z_frac: float in [-0.55, -0.22, 0.22, 0.55]:
+				var z_j := z_frac * z_foot_abs
+				var x_top_abs := ridge_x + hip_run * (absf(z_j) / maxf(h.y, 0.05)) + 0.10
+				if x_top_abs < hx - 0.45:
+					var jt := Vector3(sx * x_top_abs, _roof_y(roof, asm.half, Vector2(sx * x_top_abs, z_j)) - drop_hip, z_j)
+					var jf := Vector3(x_eave, _roof_y(roof, asm.half, Vector2(x_eave, z_j)) - drop_hip, z_j)
+					_add_buried_beam(asm, roof, -1, "rafter", "joist", jt, jf, Vector2(0.038, raf_d), "joist",
+						STRUCT_FRAME_MIN_CLEAR_M, 0.35, sx, Vector3(sx, 0.0, 0.0), jf, false)
+
+	# 4. Wall double top plates strictly under the lowest corner eave height
+	var corner_roof_y := minf(_roof_y(roof, asm.half, Vector2(hx - 0.10, z_foot_abs)), eave_y)
+	var plate_y := corner_roof_y - STRUCT_FRAME_INSET_M - 0.06
+	for side: float in [-1.0, 1.0]:
+		var pa := Vector3(-hx + 0.10, plate_y, side * z_foot_abs)
+		var pb := Vector3(hx - 0.10, plate_y, side * z_foot_abs)
+		_add_buried_beam(asm, roof, -1, "top_plate", "joist", pa, pb, Vector2(0.089, 0.076), "joist",
+			STRUCT_FRAME_MIN_CLEAR_M, 0.1, side, Vector3(0.0, 0.0, side), pa, false)
+
+
+func _build_lightweight_truss_frame(asm: Assembly, roof: Dictionary, hx: float, hz: float, ceil_top: float) -> void:
+	# Engineered lumber assemblies @ 24" (0.61 m) OC + metallic steel gusset connector plates!
+	var pitched := bool(roof.get("pitched", false))
+	var eave_y := float(roof["eave"])
+	var peak_y := float(roof["peak"])
+	var n_truss := clampi(roundi((hx * 2.0) / 0.61), 4, 20)
+	var chord_d := 0.089
+	var z_heel := hz - 0.08
+
+	if not pitched:
+		# Flat-roof parallel-chord wood trusses / engineered joists (NEVER invent a pitched gable on a flat roof!)
+		var top_y := eave_y - STRUCT_FRAME_INSET_M - chord_d * 0.5
+		var bot_y := minf(ceil_top + 0.06, top_y - 0.22)
+		var gus_h := minf(0.11, maxf(0.06, (top_y - bot_y) * 0.55))
+		for i in range(n_truss + 1):
+			var x := lerpf(-hx + 0.16, hx - 0.16, float(i) / float(n_truss))
+			var tl := Vector3(x, top_y, -z_heel)
+			var tr := Vector3(x, top_y, z_heel)
+			var bl := Vector3(x, bot_y, -z_heel)
+			var br := Vector3(x, bot_y, z_heel)
+			_add_buried_beam(asm, roof, -1, "truss_chord", "joist", tl, tr, Vector2(0.038, chord_d), "joist",
+				STRUCT_FRAME_MIN_CLEAR_M, 0.5, 0.0, Vector3.DOWN, tl, false)
+			_add_buried_beam(asm, roof, -1, "truss_chord", "joist", bl, br, Vector2(0.038, chord_d), "joist",
+				STRUCT_FRAME_MIN_CLEAR_M, 0.5, 0.0, Vector3.DOWN, bl, false)
+			var n_web := 6
+			for k in range(n_web):
+				var z0 := lerpf(-z_heel, z_heel, float(k) / float(n_web))
+				var z1 := lerpf(-z_heel, z_heel, float(k + 1) / float(n_web))
+				var wa := Vector3(x, bot_y if k % 2 == 0 else top_y, z0)
+				var wb := Vector3(x, top_y if k % 2 == 0 else bot_y, z1)
+				_add_buried_beam(asm, roof, -1, "truss_web", "joist", wa, wb, Vector2(0.028, 0.064), "joist",
+					STRUCT_FRAME_MIN_CLEAR_M, 0.45, 0.0, Vector3.DOWN, wa, false)
+			for gz_frac: float in [-0.66, 0.0, 0.66]:
+				var gp := Vector3(x, 0.5 * (bot_y + top_y), gz_frac * z_heel)
+				var g_sz := Vector3(0.048, gus_h, 0.18)
+				gp.y -= _roof_box_excess(roof, asm.half, gp, Basis.IDENTITY, g_sz, STRUCT_FRAME_MIN_CLEAR_M)
+				_add_struct_member(asm, -1, "gusset", "struct_gusset", Transform3D(Basis.from_scale(g_sz), gp), gp,
+					0.5 if absf(gz_frac) < 0.1 else 0.3, 0.0, Vector3.DOWN, gp, false, 1.0)
+		return
+
+	# Pitched Fink W-trusses inside the ridge span + Step-Down Hip Trusses in hipped ends!
+	var h := asm.half + Vector2(0.42, 0.42)
+	var ridge_x := _struct_ridge_half_x(roof, asm.half)
+	var hip_run := maxf(h.x - ridge_x, 0.05)
+	var main_cos := maxf(h.y / maxf(Vector2(h.y, peak_y - eave_y).length(), 0.05), 0.5)
+	var drop_c := STRUCT_FRAME_INSET_M + (chord_d * 0.5) / main_cos
+
+	for i in range(n_truss + 1):
+		var x := lerpf(-hx + 0.16, hx - 0.16, float(i) / float(n_truss))
+		var y_top_center := _roof_y(roof, asm.half, Vector2(x, 0.0)) - drop_c
+		var y_heel := _roof_y(roof, asm.half, Vector2(x, z_heel)) - drop_c
+		var bot_y := minf(ceil_top + 0.06, y_heel)
+		var left_heel := Vector3(x, y_heel, -z_heel)
+		var right_heel := Vector3(x, y_heel, z_heel)
+		var left_bot := Vector3(x, bot_y, -z_heel)
+		var right_bot := Vector3(x, bot_y, z_heel)
+
+		var is_hip_end := absf(x) > ridge_x + 0.01
+		var z_hip_abs := minf(z_heel - 0.05, h.y * ((absf(x) - ridge_x) / hip_run)) if is_hip_end else 0.0
+
+		if not is_hip_end:
+			# Full Fink W-truss with peak at z = 0
+			var peak := Vector3(x, y_top_center, 0.0)
+			var bot_l := Vector3(x, bot_y, -z_heel * 0.34)
+			var bot_r := Vector3(x, bot_y, z_heel * 0.34)
+			var top_l := peak.lerp(left_heel, 0.5)
+			var top_r := peak.lerp(right_heel, 0.5)
+			_add_buried_beam(asm, roof, -1, "truss_chord", "joist", peak, left_heel, Vector2(0.038, chord_d), "joist",
+				STRUCT_FRAME_MIN_CLEAR_M, 0.35, -1.0, Vector3.FORWARD, left_heel, false)
+			_add_buried_beam(asm, roof, -1, "truss_chord", "joist", peak, right_heel, Vector2(0.038, chord_d), "joist",
+				STRUCT_FRAME_MIN_CLEAR_M, 0.35, 1.0, Vector3.BACK, right_heel, false)
+			_add_buried_beam(asm, roof, -1, "truss_chord", "joist", left_bot, right_bot, Vector2(0.038, chord_d), "joist",
+				STRUCT_FRAME_MIN_CLEAR_M, 0.5, 0.0, Vector3.DOWN, left_bot, false)
+			for seg: Array in [[bot_l, top_l, -1.0], [bot_l, peak, -1.0], [bot_r, peak, 1.0], [bot_r, top_r, 1.0]]:
+				var sa: Vector3 = seg[0]
+				var sb: Vector3 = seg[1]
+				_add_buried_beam(asm, roof, -1, "truss_web", "joist", sa, sb, Vector2(0.028, 0.072), "joist",
+					STRUCT_FRAME_MIN_CLEAR_M, 0.45, float(seg[2]), Vector3.DOWN, sa, false)
+			for gp_raw: Vector3 in [peak, left_heel, right_heel, bot_l, bot_r]:
+				var g_sz := Vector3(0.048, 0.12, 0.18)
+				var gp := gp_raw
+				gp.y -= _roof_box_excess(roof, asm.half, gp, Basis.IDENTITY, g_sz, STRUCT_FRAME_MIN_CLEAR_M)
+				_add_struct_member(asm, -1, "gusset", "struct_gusset", Transform3D(Basis.from_scale(g_sz), gp), gp,
+					0.5 if gp_raw == peak else 0.3, 0.0, Vector3.DOWN, gp, false, 1.0)
+		else:
+			# Authentic Step-Down Hip Truss (flat truncated top chord + sloped side chords strictly under hip envelope!)
+			var y_hip_knee := _roof_y(roof, asm.half, Vector2(x, z_hip_abs)) - drop_c
+			var hip_l := Vector3(x, y_hip_knee, -z_hip_abs)
+			var hip_r := Vector3(x, y_hip_knee, z_hip_abs)
+			if z_hip_abs >= 0.05:
+				_add_buried_beam(asm, roof, -1, "truss_chord", "joist", hip_l, hip_r, Vector2(0.038, chord_d), "joist",
+					STRUCT_FRAME_MIN_CLEAR_M, 0.5, 0.0, Vector3.DOWN, hip_l, false)
+			if z_heel - z_hip_abs > 0.30 and y_hip_knee > y_heel + 0.02:
+				_add_buried_beam(asm, roof, -1, "truss_chord", "joist", hip_l, left_heel, Vector2(0.038, chord_d), "joist",
+					STRUCT_FRAME_MIN_CLEAR_M, 0.35, -1.0, Vector3.FORWARD, left_heel, false)
+				_add_buried_beam(asm, roof, -1, "truss_chord", "joist", hip_r, right_heel, Vector2(0.038, chord_d), "joist",
+					STRUCT_FRAME_MIN_CLEAR_M, 0.35, 1.0, Vector3.BACK, right_heel, false)
+			_add_buried_beam(asm, roof, -1, "truss_chord", "joist", left_bot, right_bot, Vector2(0.038, chord_d), "joist",
+				STRUCT_FRAME_MIN_CLEAR_M, 0.5, 0.0, Vector3.DOWN, left_bot, false)
+			var mid_bot := Vector3(x, bot_y, 0.0)
+			if y_hip_knee > bot_y + 0.10:
+				_add_buried_beam(asm, roof, -1, "truss_web", "joist", mid_bot, hip_l, Vector2(0.028, 0.068), "joist",
+					STRUCT_FRAME_MIN_CLEAR_M, 0.45, -1.0, Vector3.DOWN, mid_bot, false)
+				_add_buried_beam(asm, roof, -1, "truss_web", "joist", mid_bot, hip_r, Vector2(0.028, 0.068), "joist",
+					STRUCT_FRAME_MIN_CLEAR_M, 0.45, 1.0, Vector3.DOWN, mid_bot, false)
+			for gp_raw: Vector3 in [hip_l, hip_r, mid_bot]:
+				var g_sz := Vector3(0.048, 0.11, 0.16)
+				var gp := gp_raw
+				gp.y -= _roof_box_excess(roof, asm.half, gp, Basis.IDENTITY, g_sz, STRUCT_FRAME_MIN_CLEAR_M)
+				_add_struct_member(asm, -1, "gusset", "struct_gusset", Transform3D(Basis.from_scale(g_sz), gp), gp,
+					0.4, 0.0, Vector3.DOWN, gp, false, 1.0)
+
+
+func _build_urm_brick_frame(asm: Assembly, roof: Dictionary, hx: float, hz: float, _ceil_top: float) -> void:
+	var pitched := bool(roof.get("pitched", false))
+	var eave_y := float(roof["eave"])
+	# 1. Heavy timber / bowstring roof joists pocketed into perimeter brick bearing walls (strictly below eave_y - 0.24)
+	var n_j := clampi(roundi((hx * 2.0) / 0.80), 4, 18)
+	var joist_d := 0.240
+	var joist_y := eave_y - STRUCT_FRAME_INSET_M - joist_d * 0.5
+	for i in range(n_j + 1):
+		var x := lerpf(-hx + 0.2, hx - 0.2, float(i) / float(n_j))
+		var ja := Vector3(x, joist_y, -hz + 0.06)
+		var jb := Vector3(x, joist_y, hz - 0.06)
+		_add_buried_beam(asm, roof, -1, "heavy_joist", "joist", ja, jb, Vector2(0.048, joist_d), "joist",
+			STRUCT_FRAME_MIN_CLEAR_M, 0.5, 0.0, Vector3.DOWN, ja, false)
+		if i % 3 == 1:
+			# Iron tie-rod + star-washer anchor tie spanning across the brick bearing walls
+			var ta := Vector3(x, joist_y - joist_d * 0.5 - 0.05, -hz + 0.04)
+			var tb := Vector3(x, joist_y - joist_d * 0.5 - 0.05, hz - 0.04)
+			_add_buried_beam(asm, roof, -1, "tie_rod", "struct_steel", ta, tb, Vector2(0.024, 0.024), "",
+				STRUCT_FRAME_MIN_CLEAR_M, 0.5, 0.0, Vector3.DOWN, ta, false, 0.0)
+	# 2. Detachable URM brick parapet & upper facade wall segments — flat-roof commercial URM buildings ONLY!
+	if pitched:
+		return
+	var para_h := 1.15
+	var para_t := 0.30
+	var base_y := eave_y - 0.05
+	var n_front := clampi(roundi((hx * 2.0) / 2.8), 2, 6)
+	var seg_w := (hx * 2.0) / float(n_front)
+	for side_z: float in [1.0, -1.0]:
+		var out_v := Vector3(0.0, 0.0, side_z)
+		for i in range(n_front):
+			var cx := -hx + (float(i) + 0.5) * seg_w
+			var hinge := Vector3(cx, base_y, side_z * (hz + 0.05))
+			var center := hinge + Vector3(0.0, para_h * 0.5, 0.0)
+			var xf := Transform3D(Basis.from_scale(Vector3(seg_w * 0.98, para_h, para_t)), center)
+			_add_struct_member(asm, -1, "parapet", "struct_brick", xf, center, 0.0, side_z, out_v, hinge, true)
+	var n_side := clampi(roundi((hz * 2.0) / 2.8), 2, 5)
+	var seg_d := (hz * 2.0) / float(n_side)
+	for side_x: float in [1.0, -1.0]:
+		var out_v := Vector3(side_x, 0.0, 0.0)
+		for i in range(n_side):
+			var cz := -hz + (float(i) + 0.5) * seg_d
+			var hinge := Vector3(side_x * (hx + 0.05), base_y, cz)
+			var center := hinge + Vector3(0.0, para_h * 0.5, 0.0)
+			var xf := Transform3D(Basis.from_scale(Vector3(para_t, para_h, seg_d * 0.98)), center)
+			_add_struct_member(asm, -1, "parapet", "struct_brick", xf, center, 0.0, side_x, out_v, hinge, true)
+
+
+func _build_unprotected_steel_frame(asm: Assembly, roof: Dictionary, hx: float, hz: float, _ceil_top: float) -> void:
+	var eave_y := float(roof["eave"])
+	# Anchored downward from `eave_y - 0.24` so steel bar-joists & girders NEVER protrude through the roof deck!
+	var bj_top_y := eave_y - STRUCT_FRAME_INSET_M - 0.02
+	var bj_bot_y := bj_top_y - 0.22
+	var girder_y := bj_bot_y - 0.18
+	# 1. Main steel I-beam girders spanning X (top flange, web, bottom flange)
+	var n_gird := clampi(roundi((hz * 2.0) / 4.2), 2, 4)
+	for ig in range(n_gird):
+		var gz := lerpf(-hz * 0.72, hz * 0.72, float(ig) / float(maxi(n_gird - 1, 1)))
+		var ga := Vector3(-hx + 0.08, girder_y, gz)
+		var gb := Vector3(hx - 0.08, girder_y, gz)
+		_add_buried_beam(asm, roof, -1, "steel_girder", "struct_steel", ga, gb, Vector2(0.022, 0.30), "",
+			STRUCT_FRAME_MIN_CLEAR_M, 0.5, 0.0, Vector3.DOWN, ga, false, 0.0)
+		for fy: float in [-0.14, 0.14]:
+			_add_buried_beam(asm, roof, -1, "steel_girder", "struct_steel", ga + Vector3(0, fy, 0), gb + Vector3(0, fy, 0), Vector2(0.16, 0.024), "",
+				STRUCT_FRAME_MIN_CLEAR_M, 0.5, 0.0, Vector3.DOWN, ga, false, 0.0)
+	# 2. Open-web steel bar-joists @ 1.2 m OC spanning Z (top/bottom chords + Warren web diagonals)
+	var n_bj := clampi(roundi((hx * 2.0) / 1.2), 4, 16)
+	for i in range(n_bj + 1):
+		var x := lerpf(-hx + 0.2, hx - 0.2, float(i) / float(n_bj))
+		var ta := Vector3(x, bj_top_y, -hz + 0.08)
+		var tb := Vector3(x, bj_top_y, hz - 0.08)
+		var ba := Vector3(x, bj_bot_y, -hz + 0.08)
+		var bb := Vector3(x, bj_bot_y, hz - 0.08)
+		_add_buried_beam(asm, roof, -1, "steel_joist", "struct_steel", ta, tb, Vector2(0.042, 0.028), "",
+			STRUCT_FRAME_MIN_CLEAR_M, 0.5, 0.0, Vector3.DOWN, ta, false, 0.0)
+		_add_buried_beam(asm, roof, -1, "steel_joist", "struct_steel", ba, bb, Vector2(0.042, 0.028), "",
+			STRUCT_FRAME_MIN_CLEAR_M, 0.5, 0.0, Vector3.DOWN, ba, false, 0.0)
+		var n_diag := 6
+		for k in range(n_diag):
+			var z0 := lerpf(-hz + 0.08, hz - 0.08, float(k) / float(n_diag))
+			var z1 := lerpf(-hz + 0.08, hz - 0.08, float(k + 1) / float(n_diag))
+			var p0 := Vector3(x, bj_bot_y if k % 2 == 0 else bj_top_y, z0)
+			var p1 := Vector3(x, bj_top_y if k % 2 == 0 else bj_bot_y, z1)
+			var sf := sin(PI * (float(k) + 0.5) / float(n_diag))
+			_add_buried_beam(asm, roof, -1, "steel_joist", "struct_steel", p0, p1, Vector2(0.018, 0.018), "",
+				STRUCT_FRAME_MIN_CLEAR_M, sf * 0.5, 0.0, Vector3.DOWN, p0, false, 0.0)
+
+
+## Called when a chainsaw ventilation hole is cut in an active building's roof so interior framing & roof deck
+## become visible strictly around/under the opened roof.
+func notify_roof_vent_cut(world_pos: Vector3, area_m2: float = 1.5) -> void:
+	for a in assemblies:
+		var lp := a.global_transform.affine_inverse() * world_pos if a.is_inside_tree() else world_pos - a.position
+		if absf(lp.x) <= a.half.x + 1.5 and absf(lp.z) <= a.half.y + 1.5:
+			a.struct_vent_cut = true
+			a.vent_open_m2 += maxf(area_m2, 0.5)
+			a.struct_visual_dirty = true
+			return
+
+
+static func _should_reveal_structural_roof_panels(collapse_stage: int, collapsed_bays: int, full_collapsed: bool,
+		vent_open_m2: float, struct_vent_cut: bool) -> bool:
+	return collapse_stage >= 3 or collapsed_bays > 0 or full_collapsed or vent_open_m2 > 0.05 or struct_vent_cut
+
+
+func _reveal_structural_framing(asm: Assembly) -> void:
+	if asm.struct_framing_shown:
+		return
+	asm.struct_framing_shown = true
+	for m in asm.struct_members:
+		if m.broken or m.kind in ["roof_panel", "parapet"]:
+			continue
+		var bt := asm.batches.get(m.batch_key) as Batch
+		if bt != null:
+			bt.move(m.batch_idx, m.base_xf)
+
+
+func _reveal_structural_roof_panels(asm: Assembly) -> void:
+	if asm.struct_roof_shown:
+		return
+	if not _should_reveal_structural_roof_panels(asm.collapse_stage, asm.collapsed_bays, asm.full_collapsed, asm.vent_open_m2, asm.struct_vent_cut):
+		return
+	asm.struct_roof_shown = true
+	for m in asm.struct_members:
+		if m.broken or m.kind != "roof_panel":
+			continue
+		var bt := asm.batches.get(m.batch_key) as Batch
+		if bt != null:
+			bt.move(m.batch_idx, m.base_xf)
+
+
+func _find_assembly_by_id(building_id: String) -> Assembly:
+	if building_id.is_empty():
+		return active
+	for a in assemblies:
+		if a.building_id == building_id or a.label == building_id:
+			return a
+	return active
+
+
+## Exposes active building's real construction class & dimensions for RoofSoundingAndCollapse & size-up HUD.
+func get_active_construction_metadata(world_pos: Vector3 = Vector3.ZERO) -> Dictionary:
+	var asm: Assembly = active
+	if world_pos != Vector3.ZERO and not assemblies.is_empty():
+		var best_d := INF
+		for a in assemblies:
+			var d := Vector2(a.global_position.x - world_pos.x, a.global_position.z - world_pos.z).length()
+			if d < best_d and d < 35.0:
+				best_d = d
+				asm = a
+	if asm == null:
+		return {"found": false}
+	return {
+		"found": true,
+		"building_id": asm.building_id,
+		"address": asm.label,
+		"construction_type": asm.construction_type,
+		"construction_name": CONSTRUCTION_NAMES[asm.construction_type],
+		"construction_label": CONSTRUCTION_LABELS[asm.construction_type],
+		"stories": maxi(1, asm.levels.size()),
+		"pitched": asm.roof_pitched,
+		"wall_height_m": asm.wall_height_m,
+		"collapse_zone_m": asm.collapse_zone_m,
+		"span_m": asm.roof_span_m,
+		"roof_y": asm.global_position.y + asm.roof_eave_y,
+		"peak_y": asm.global_position.y + asm.roof_peak_y,
+		"half": asm.half,
+		"center": asm.global_position,
+		"yaw": asm.rotation.y,
+		"year": int(asm.plan_meta.get("year", 0)),
+		"use": str(asm.plan_meta.get("use", "")),
+		"template": str(asm.plan_meta.get("template", "")),
+	}
+
+
+## Live NIST / UL FSRI structural integrity telemetry (identical schema to RoofSoundingAndCollapse).
+func get_structural_integrity_state(building_id: String = "") -> Dictionary:
+	var asm := _find_assembly_by_id(building_id)
+	if asm == null:
+		return {
+			"active": false, "building_id": "", "address": "",
+			"construction_type": "LEGACY_TIMBER", "construction_type_id": 0,
+			"construction_label": CONSTRUCTION_LABELS[0],
+			"max_char_mm": 0.0, "avg_char_mm": 0.0, "max_member_temp_c": 20.0,
+			"min_section_modulus_ratio": 1.0, "steel_yield_ky": 1.0, "steel_expansion_mm": 0.0,
+			"min_reserve_ratio": 1.0, "roof_sag_m": 0.0, "roof_sag_cm": 0.0,
+			"wall_lean_deg": 0.0, "collapse_stage": 1, "collapse_stage_name": COLLAPSE_STAGE_NAMES[0],
+			"collapse_mode": "V_SHAPE_ROOF", "wall_height_m": 3.8, "collapse_zone_m": 5.7,
+			"collapsed_bays": 0, "total_bays": 0, "vent_open_m2": 0.0,
+			"est_collapse_sec": -1.0, "water_arrested": false, "evacuate_ordered": false,
+			"strategy_recommendation": "OFFENSIVE", "warning_cues": [] as Array[String],
+			"warning_text": "", "structural_members_count": 0,
+		}
+	var ev_ord := asm.min_reserve_ratio < 0.30 or asm.collapse_stage >= 3
+	var strat := "OFFENSIVE"
+	if ev_ord:
+		strat = "DEFENSIVE — EVACUATE COLLAPSE ZONE"
+	elif asm.min_reserve_ratio < 0.50 or asm.collapse_stage >= 2:
+		strat = "TRANSITIONAL"
+	var cues: Array[String] = []
+	if asm.water_arrested:
+		cues.append("Water cooling arrested charring (<290 C)")
+	if asm.max_sag_m >= 0.04:
+		cues.append("Roof ridge/deck catenary sag %.0f cm" % (asm.max_sag_m * 100.0))
+	if asm.construction_type == ConstructionType.URM_BRICK and asm.wall_lean_deg >= 0.8:
+		cues.append("URM brick parapet outward lean %.1f deg" % asm.wall_lean_deg)
+	if asm.construction_type == ConstructionType.UNPROTECTED_STEEL and asm.max_member_temp_c >= 480.0:
+		cues.append("Steel bar-joists %.0f C (k_y=%.2f, +%.0f mm thrust)" % [asm.max_member_temp_c, asm.steel_yield_ky, asm.steel_expansion_m * 1000.0])
+	if asm.max_char_mm >= 2.0 and asm.construction_type != ConstructionType.UNPROTECTED_STEEL:
+		cues.append("Structural rafter char depth %.1f mm" % asm.max_char_mm)
+	if ev_ord:
+		cues.append("Collapse Zone %.1f m (1.5x wall height) — EVACUATE" % asm.collapse_zone_m)
+	var warn := "%s — %s (%.0f%% RESERVE)" % [CONSTRUCTION_LABELS[asm.construction_type], COLLAPSE_STAGE_NAMES[clampi(asm.collapse_stage - 1, 0, 3)], asm.min_reserve_ratio * 100.0]
+	return {
+		"active": true, "building_id": asm.building_id, "address": asm.label,
+		"construction_type": CONSTRUCTION_NAMES[asm.construction_type],
+		"construction_type_id": asm.construction_type,
+		"construction_label": CONSTRUCTION_LABELS[asm.construction_type],
+		"max_char_mm": asm.max_char_mm, "avg_char_mm": asm.avg_char_mm,
+		"max_member_temp_c": asm.max_member_temp_c,
+		"min_section_modulus_ratio": asm.min_section_ratio,
+		"steel_yield_ky": asm.steel_yield_ky, "steel_expansion_mm": asm.steel_expansion_m * 1000.0,
+		"min_reserve_ratio": asm.min_reserve_ratio, "roof_sag_m": asm.max_sag_m, "roof_sag_cm": asm.max_sag_m * 100.0,
+		"wall_lean_deg": asm.wall_lean_deg, "collapse_stage": asm.collapse_stage,
+		"collapse_stage_name": COLLAPSE_STAGE_NAMES[clampi(asm.collapse_stage - 1, 0, 3)],
+		"collapse_mode": asm.collapse_mode, "wall_height_m": asm.wall_height_m,
+		"collapse_zone_m": asm.collapse_zone_m, "collapsed_bays": asm.collapsed_bays,
+		"total_bays": asm.struct_bays.size(), "vent_open_m2": asm.vent_open_m2,
+		"est_collapse_sec": asm.est_collapse_sec, "water_arrested": asm.water_arrested,
+		"evacuate_ordered": ev_ord, "strategy_recommendation": strat,
+		"warning_cues": cues, "warning_text": warn,
+		"structural_members_count": asm.struct_members.size(),
+	}
+
+
+## Syncs live per-bay NIST physics from RoofSoundingAndCollapse into the 3D procedural framing visuals.
+func sync_structural_state_from_roof_grid(building_id: String, state: Dictionary) -> void:
+	var asm := _find_assembly_by_id(building_id)
+	if asm == null:
+		return
+	asm.struct_last_sync_clock = _clock
+	asm.max_char_mm = float(state.get("max_char_mm", asm.max_char_mm))
+	asm.avg_char_mm = float(state.get("avg_char_mm", asm.avg_char_mm))
+	asm.max_member_temp_c = float(state.get("max_member_temp_c", asm.max_member_temp_c))
+	asm.min_section_ratio = float(state.get("min_section_modulus_ratio", asm.min_section_ratio))
+	asm.min_reserve_ratio = float(state.get("min_reserve_ratio", asm.min_reserve_ratio))
+	asm.max_sag_m = float(state.get("roof_sag_m", asm.max_sag_m))
+	asm.wall_lean_deg = float(state.get("wall_lean_deg", asm.wall_lean_deg))
+	asm.steel_yield_ky = float(state.get("steel_yield_ky", asm.steel_yield_ky))
+	asm.steel_expansion_m = float(state.get("steel_expansion_mm", asm.steel_expansion_m * 1000.0)) * 0.001
+	asm.collapse_stage = int(state.get("collapse_stage", asm.collapse_stage))
+	asm.vent_open_m2 = maxf(asm.vent_open_m2, float(state.get("vent_open_m2", 0.0)))
+	asm.est_collapse_sec = float(state.get("est_collapse_sec", asm.est_collapse_sec))
+	asm.water_arrested = bool(state.get("water_arrested", asm.water_arrested))
+
+	# Map 1.5 m roof grid cells onto each 3D StructBay
+	if state.has("grid_integrity") and state.has("grid_nu") and state.has("grid_nv"):
+		var nu: int = int(state["grid_nu"])
+		var nv: int = int(state["grid_nv"])
+		var g_int: PackedFloat32Array = state["grid_integrity"]
+		var g_char: PackedFloat32Array = state["grid_char_mm"]
+		var g_temp: PackedFloat32Array = state["grid_temp_c"]
+		var g_sag: PackedFloat32Array = state["grid_sag_m"]
+		var g_wet: PackedFloat32Array = state["grid_wetness"]
+		var lu: float = maxf(float(state.get("lu", asm.half.x * 2.0)), 1.0)
+		var lv: float = maxf(float(state.get("lv", asm.half.y * 2.0)), 1.0)
+		for bay in asm.struct_bays:
+			var gu := clampi(int(floor((bay.center_local.x + lu * 0.5) / (lu / float(maxi(nu, 1))))), 0, nu - 1)
+			var gv := clampi(int(floor((bay.center_local.z + lv * 0.5) / (lv / float(maxi(nv, 1))))), 0, nv - 1)
+			var idx := gv * nu + gu
+			if idx >= 0 and idx < g_int.size():
+				bay.reserve_ratio = float(g_int[idx])
+				bay.char_depth_mm = float(g_char[idx])
+				bay.member_temp_c = float(g_temp[idx])
+				bay.peak_temp_c = maxf(bay.peak_temp_c, bay.member_temp_c)
+				bay.sag_m = float(g_sag[idx])
+				bay.wetness = maxf(bay.wetness, float(g_wet[idx]))
+	asm.struct_visual_dirty = true
+
+
+## Standalone NIST structural thermal stepper (runs if RoofSoundingAndCollapse is not syncing this building).
+func apply_structural_thermal_step(building_id: String, upper_temp_c: float, attic_temp_c: float,
+		fire_center: Vector3, delta: float, water_active: bool = false) -> Dictionary:
+	var asm := _find_assembly_by_id(building_id)
+	if asm == null or delta <= 0.0:
+		return get_structural_integrity_state(building_id)
+	var peak_c := maxf(upper_temp_c, attic_temp_c)
+	var dt_eff := delta * maxf(structural_time_scale, 0.01)
+	var water_arrest := peak_c < STRUCT_WATER_ARREST_C
+	var lp_fire := asm.global_transform.affine_inverse() * fire_center if asm.is_inside_tree() else fire_center - asm.position
+	var prev_min := asm.min_reserve_ratio
+	var min_res := 1.0
+	var max_char := 0.0
+	var sum_char := 0.0
+	var max_temp := 20.0
+	var max_sag := 0.0
+
+	for bay in asm.struct_bays:
+		if bay.collapsed:
+			bay.reserve_ratio = 0.0
+			min_res = 0.0
+			max_char = maxf(max_char, bay.char_depth_mm)
+			sum_char += bay.char_depth_mm
+			continue
+		var d2 := Vector2(bay.center_local.x - lp_fire.x, bay.center_local.z - lp_fire.z).length_squared()
+		var falloff := exp(-d2 / 42.25)
+		var loc_gas := lerpf(20.0, peak_c, clampf(0.25 + 0.75 * falloff, 0.0, 1.0)) if peak_c > 20.0 else peak_c
+		if water_active:
+			bay.wetness = minf(1.0, bay.wetness + dt_eff * 0.04)
+		if asm.construction_type == ConstructionType.UNPROTECTED_STEEL:
+			var gk := loc_gas + 273.15
+			var sk := bay.member_temp_c + 273.15
+			var q_w := 25.0 * (loc_gas - bay.member_temp_c) + 0.70 * 5.67e-8 * (gk * gk * gk * gk - sk * sk * sk * sk)
+			if water_active and loc_gas < STRUCT_WATER_ARREST_C:
+				q_w = minf(q_w, -180.0 * maxf(0.0, bay.member_temp_c - 85.0))
+			var dT_s := (240.0 / (7850.0 * 600.0)) * q_w * dt_eff
+			if dT_s >= 0.0:
+				bay.member_temp_c = minf(bay.member_temp_c + dT_s, maxf(loc_gas, bay.member_temp_c))
+			else:
+				var floor_c := 20.0 if water_active else minf(loc_gas, bay.member_temp_c)
+				bay.member_temp_c = maxf(20.0, maxf(floor_c, bay.member_temp_c + dT_s))
+			bay.peak_temp_c = maxf(bay.peak_temp_c, bay.member_temp_c)
+			var ky := _struct_steel_ky(bay.member_temp_c)
+			var raw_r := clampf((ky - 0.32) / 0.68, 0.0, 1.0)
+			var perm := clampf((bay.peak_temp_c - 500.0) / 160.0, 0.0, 0.32) if bay.peak_temp_c > 500.0 else 0.0
+			bay.reserve_ratio = minf(bay.reserve_ratio, raw_r) if bay.peak_temp_c >= 628.0 else clampf(minf(raw_r, 1.0 - perm), 0.0, 1.0)
+			bay.section_ratio = ky
+		elif loc_gas < STRUCT_WATER_ARREST_C:
+			bay.member_temp_c = lerpf(bay.member_temp_c, minf(loc_gas, 95.0 if water_active else loc_gas), clampf(dt_eff * 0.03, 0.0, 1.0))
+		else:
+			bay.member_temp_c = lerpf(bay.member_temp_c, loc_gas * (1.0 - bay.wetness * 0.55), clampf(dt_eff * 0.025, 0.0, 1.0))
+			bay.peak_temp_c = maxf(bay.peak_temp_c, bay.member_temp_c)
+			match asm.construction_type:
+				ConstructionType.LEGACY_TIMBER:
+					bay.char_depth_mm += _struct_char_rate(loc_gas, STRUCT_LEGACY_BETA0_MM_MIN, bay.wetness) * (dt_eff / 60.0)
+					bay.section_ratio = _struct_s_ratio(STRUCT_LEGACY_B_MM, STRUCT_LEGACY_D_MM, bay.char_depth_mm)
+					bay.reserve_ratio = clampf((bay.section_ratio - 0.16) / 0.84, 0.0, 1.0)
+				ConstructionType.LIGHTWEIGHT_TRUSS:
+					bay.char_depth_mm += _struct_char_rate(loc_gas, STRUCT_TRUSS_OSB_BETA0, bay.wetness) * (dt_eff / 60.0)
+					var sw := _struct_s_ratio(STRUCT_TRUSS_WEB_MM, STRUCT_TRUSS_DEPTH_MM, bay.char_depth_mm, 0.70, 1.5)
+					var sc := _struct_s_ratio(38.0, 89.0, bay.char_depth_mm, 5.0, 5.0)
+					bay.section_ratio = 0.78 * sw + 0.22 * sc
+					var rw := clampf((bay.section_ratio - 0.22) / 0.78, 0.0, 1.0)
+					if loc_gas > STRUCT_TRUSS_GUSSET_C:
+						var gf := pow(clampf((loc_gas - STRUCT_TRUSS_GUSSET_C) / 270.0, 0.0, 2.5), 1.35)
+						bay.gusset_reserve = maxf(0.0, bay.gusset_reserve - 0.00335 * gf * (1.0 - bay.wetness * 0.85) * dt_eff)
+					bay.reserve_ratio = minf(rw, bay.gusset_reserve)
+				ConstructionType.URM_BRICK:
+					bay.char_depth_mm += _struct_char_rate(loc_gas, STRUCT_LEGACY_BETA0_MM_MIN, bay.wetness) * (dt_eff / 60.0)
+					bay.section_ratio = _struct_s_ratio(48.0, 285.0, bay.char_depth_mm)
+					bay.reserve_ratio = minf(clampf((bay.section_ratio - 0.18) / 0.82, 0.0, 1.0), asm.parapet_tie_reserve)
+		bay.sag_m = maxf(bay.sag_m, _struct_sag_m(asm.construction_type, bay.reserve_ratio, asm.roof_span_m))
+		min_res = minf(min_res, bay.reserve_ratio)
+		max_char = maxf(max_char, bay.char_depth_mm)
+		sum_char += bay.char_depth_mm
+		max_temp = maxf(max_temp, bay.member_temp_c)
+		max_sag = maxf(max_sag, bay.sag_m)
+
+	if asm.construction_type == ConstructionType.URM_BRICK and not water_arrest:
+		var sag_lev := clampf(max_sag / 0.22, 0.0, 1.5)
+		var tf := clampf((peak_c - 320.0) / 330.0, 0.0, 2.0)
+		asm.parapet_tie_reserve = maxf(0.0, asm.parapet_tie_reserve - (0.00085 * tf + 0.0014 * sag_lev) * dt_eff)
+		asm.wall_lean_deg = maxf(asm.wall_lean_deg, 6.5 * pow(1.0 - asm.parapet_tie_reserve, 1.55) * 1.15)
+		min_res = minf(min_res, asm.parapet_tie_reserve)
+	elif asm.construction_type == ConstructionType.UNPROTECTED_STEEL:
+		asm.steel_yield_ky = _struct_steel_ky(max_temp)
+		asm.steel_expansion_m = STRUCT_STEEL_ALPHA * maxf(0.0, max_temp - 20.0) * asm.roof_span_m
+		asm.wall_lean_deg = rad_to_deg(atan((0.5 * asm.steel_expansion_m) / maxf(asm.wall_height_m, 3.0)))
+
+	asm.max_char_mm = max_char
+	asm.avg_char_mm = sum_char / float(maxi(asm.struct_bays.size(), 1))
+	asm.max_member_temp_c = max_temp
+	asm.max_sag_m = max_sag
+	asm.min_reserve_ratio = min_res
+	asm.water_arrested = water_arrest and (max_char > 0.05 or max_temp > 80.0)
+	asm.collapse_stage = 4 if asm.full_collapsed else (1 if min_res > 0.65 else (2 if min_res > 0.30 else (3 if min_res > 0.12 else 4)))
+	var inst_r := maxf(0.0, (prev_min - min_res) / delta)
+	asm.reserve_decay_rate = 0.0 if water_arrest else (inst_r if asm.reserve_decay_rate <= 0.00001 else lerpf(asm.reserve_decay_rate, inst_r, clampf(delta * 1.5, 0.05, 0.5)))
+	asm.est_collapse_sec = 0.0 if asm.collapse_stage >= 4 else (-1.0 if (water_arrest or asm.reserve_decay_rate <= 0.00005) else maxf(0.0, (min_res - 0.12) / asm.reserve_decay_rate))
+	asm.struct_visual_dirty = true
+
+	# Auto-trigger Stage 3 bay burn-through and Stage 4 full collapse when running standalone
+	if asm.collapse_stage == 3 and not asm.full_collapsed:
+		for bay in asm.struct_bays:
+			if not bay.collapsed and bay.reserve_ratio <= 0.30:
+				trigger_structural_bay_collapse(asm.building_id, asm.global_transform * bay.center_local, bay.index)
+				break
+	elif asm.collapse_stage >= 4 and not asm.full_collapsed:
+		trigger_full_structural_collapse(asm.building_id, asm.collapse_mode)
+	return get_structural_integrity_state(asm.building_id)
+
+
+## Stage 3: Local Roof Burn-Through / Bay Cave-In — breaks bay's charred sheathing & rafters/trusses/bar-joists
+## into tumbling Jolt RigidBody3D debris + ember/ash cloud + ceiling drop + vertical vent hole!
+func trigger_structural_bay_collapse(building_id: String, bay_pos_world: Vector3, bay_index: int = -1) -> Dictionary:
+	var asm := _find_assembly_by_id(building_id)
+	if asm == null or asm.struct_bays.is_empty():
+		return {"ok": false}
+	var lp := asm.global_transform.affine_inverse() * bay_pos_world if asm.is_inside_tree() else bay_pos_world - asm.position
+	var b_idx := bay_index if (bay_index >= 0 and bay_index < asm.struct_bays.size()) else _nearest_struct_bay(asm, lp)
+	var bay := asm.struct_bays[b_idx]
+	if bay.collapsed:
+		return {"ok": true, "already_collapsed": true, "bay_index": b_idx}
+	bay.collapsed = true
+	bay.reserve_ratio = 0.0
+	asm.collapsed_bays += 1
+	var vent_area := clampf(bay.size.x * bay.size.y * 0.45, 1.5, 4.5)
+	asm.vent_open_m2 += vent_area
+	_reveal_structural_framing(asm)
+	_reveal_structural_roof_panels(asm)
+
+	var xf := asm.global_transform if asm.is_inside_tree() else asm.transform
+	var wp := xf * bay.center_local
+	var debris_spawned := 0
+	for m_idx in bay.member_indices:
+		var m := asm.struct_members[m_idx]
+		if m.broken or m.kind == "parapet":
+			continue
+		m.broken = true
+		var bt := asm.batches.get(m.batch_key) as Batch
+		if bt != null:
+			bt.hide(m.batch_idx)
+		if debris_spawned < 6:
+			var kind := "masonry" if m.kind == "parapet" else ("drywall_burnt" if m.kind == "roof_panel" else "joist")
+			var dp := xf * m.local_pos
+			var vel := Vector3(_rng.randf_range(-1.2, 1.2), _rng.randf_range(-2.8, -1.0), _rng.randf_range(-1.2, 1.2))
+			_spawn_debris(kind, dp, vel, _rng.randf_range(0.8, 1.25))
+			debris_spawned += 1
+
+	# Collapse top-storey ceiling tiles directly underneath the failed roof bay so interior crews see it cave in!
+	var top_lv := asm.levels.size() - 1
+	for p in asm.tiles:
+		if p.level == top_lv and not p.collapsed and Vector2(p.pos.x - bay.center_local.x, p.pos.z - bay.center_local.z).length() <= maxf(bay.size.x, bay.size.y) * 0.65:
+			_start_sag(p)
+
+	# Cut opening in base world roof mesh (if present) so sky/flames visibly break through!
+	var cut_box := AABB(bay.center_local - Vector3(bay.size.x * 0.42, 1.5, bay.size.y * 0.42), Vector3(bay.size.x * 0.84, 3.0, bay.size.y * 0.84))
+	_cut(asm, "InnerRoof", "drop", [cut_box])
+	_cut(asm, "ChunkRoof", "drop", [cut_box])
+
+	_puff(wp, Vector3(bay.size.x * 0.45, 0.35, bay.size.y * 0.45), Color(0.14, 0.12, 0.11, 0.78), 54, 1.8)
+	_sparks(wp, 64)
+	_play("snap", wp, 4.0, _rng.randf_range(0.75, 0.92))
+	_play("crash", wp, 6.0, _rng.randf_range(0.88, 1.04))
+	if fire_engine != null and is_instance_valid(fire_engine) and fire_engine.has_method("register_roof_ventilation"):
+		fire_engine.call("register_roof_ventilation", wp, vent_area)
+	roof_bay_collapsed.emit(wp, asm.building_id, b_idx, vent_area)
+	structure_collapsed.emit(wp, asm.building_id)
+	return {"ok": true, "bay_index": b_idx, "vent_area_m2": vent_area, "pos": wp}
+
+
+## Stage 4: Full Structural / Roof Collapse in the building's authentic PF&R collapse mode:
+##   - V_SHAPE_ROOF / INVERTED_V_ROOF (residential heavy timber / gable roofs folding inward)
+##   - LEAN_TO_PANCAKE (multi-story lightweight truss floors & roof dropping with tilted slabs)
+##   - OUTWARD_URM_WALL (Hawthorne/Belmont brick parapet & upper facade tipping OUTWARD into 1.5x Collapse Zone!)
+##   - MIDSPAN_STEEL_ROOF (cherry-red steel bar-joists & girders buckling deeply at mid-span)
+func trigger_full_structural_collapse(building_id: String, collapse_mode: String = "") -> Dictionary:
+	var asm := _find_assembly_by_id(building_id)
+	if asm == null:
+		return {"ok": false}
+	if asm.full_collapsed:
+		return {"ok": true, "already_collapsed": true, "collapse_mode": asm.collapse_mode, "collapse_zone_m": asm.collapse_zone_m}
+	asm.full_collapsed = true
+	asm.collapse_stage = 4
+	asm.est_collapse_sec = 0.0
+	if not collapse_mode.is_empty():
+		asm.collapse_mode = collapse_mode
+	asm.struct_collapse_anim_t = 0.0
+	_reveal_structural_framing(asm)
+	_reveal_structural_roof_panels(asm)
+
+	var xf := asm.global_transform if asm.is_inside_tree() else asm.transform
+	var center_w := xf * Vector3(0.0, asm.roof_eave_y, 0.0)
+	for bay in asm.struct_bays:
+		if not bay.collapsed:
+			bay.collapsed = true
+			bay.reserve_ratio = 0.0
+			asm.collapsed_bays += 1
+	asm.vent_open_m2 += 6.0
+
+	# Drop remaining top-storey ceiling tiles
+	var top_lv := asm.levels.size() - 1
+	var sag_budget := 6
+	for p in asm.tiles:
+		if p.level == top_lv and not p.collapsed and sag_budget > 0:
+			_start_sag(p)
+			sag_budget -= 1
+
+	# Cut roof center opening in static base world mesh so collapsed V-roof / steel truss interior is visible!
+	var big_cut := AABB(Vector3(-asm.half.x * 0.78, asm.roof_eave_y - 1.0, -asm.half.y * 0.78),
+		Vector3(asm.half.x * 1.56, asm.roof_peak_y - asm.roof_eave_y + 3.0, asm.half.y * 1.56))
+	_cut(asm, "InnerRoof", "drop", [big_cut])
+	_cut(asm, "ChunkRoof", "drop", [big_cut])
+
+	# Mode-specific initial debris burst, dust shockwave, and ember cloud (capped cleanly inside MAX_DEBRIS!)
+	if asm.collapse_mode == "OUTWARD_URM_WALL":
+		_spawn_urm_outward_collapse_wave(asm)
+	else:
+		var count := 14
+		for i in range(count):
+			var off := Vector3(_rng.randf_range(-asm.half.x * 0.7, asm.half.x * 0.7), _rng.randf_range(-0.3, 0.6), _rng.randf_range(-asm.half.y * 0.7, asm.half.y * 0.7))
+			var kind := "joist" if i % 2 == 0 else ("drywall_burnt" if i % 3 == 0 else "timber")
+			_spawn_debris(kind, xf * (Vector3(0.0, asm.roof_eave_y, 0.0) + off),
+				Vector3(_rng.randf_range(-1.8, 1.8), _rng.randf_range(-3.6, -1.2), _rng.randf_range(-1.8, 1.8)), _rng.randf_range(0.85, 1.35))
+		_puff(center_w, Vector3(asm.half.x * 0.85, 0.7, asm.half.y * 0.85), Color(0.16, 0.14, 0.13, 0.82), 95, 2.6)
+		_sparks(center_w, 110)
+
+	_play("groan", center_w, 6.0, 0.82)
+	_play("crash", center_w, 10.0, 0.78)
+	if fire_engine != null and is_instance_valid(fire_engine) and fire_engine.has_method("register_roof_ventilation"):
+		fire_engine.call("register_roof_ventilation", center_w, 6.0)
+	building_collapse_started.emit(center_w, asm.building_id, asm.collapse_mode, asm.collapse_zone_m)
+	structure_collapsed.emit(center_w, asm.building_id)
+	return {"ok": true, "collapse_mode": asm.collapse_mode, "collapse_zone_m": asm.collapse_zone_m, "pos": center_w}
+
+
+## Outward URM Brick Parapet / Wall Collapse into the 1.5x wall-height sidewalk Collapse Zone!
+func _spawn_urm_outward_collapse_wave(asm: Assembly) -> void:
+	var xf := asm.global_transform if asm.is_inside_tree() else asm.transform
+	var cz := asm.collapse_zone_m
+	# Launch tumbling masonry blocks outward into 0.25x..1.45x wall height sidewalk zone
+	var spawned := 0
+	for m in asm.struct_members:
+		if m.kind != "parapet" or spawned >= 18:
+			continue
+		var wp := xf * m.local_pos
+		var out_w := (xf.basis * m.out_dir).normalized()
+		for k in range(2):
+			if spawned >= 18:
+				break
+			var throw_speed := _rng.randf_range(2.2, clampf(cz * 0.75, 3.0, 8.5))
+			var vel := out_w * throw_speed + Vector3(_rng.randf_range(-1.2, 1.2), _rng.randf_range(-0.6, 1.6), _rng.randf_range(-1.2, 1.2))
+			_spawn_debris("masonry", wp + out_w * 0.35, vel, _rng.randf_range(0.95, 1.55))
+			spawned += 1
+		if spawned <= 6:
+			_puff(wp + out_w * (cz * 0.35), Vector3(1.6, 1.0, 1.6), Color(0.55, 0.36, 0.28, 0.80), 85, 2.8)
+	# Persistent static masonry rubble piles along the street Collapse Zone so the fallout remains visible!
+	if not asm.struct_rubble_placed:
+		asm.struct_rubble_placed = true
+		var bt := _batch(asm, "struct_brick")
+		var front_z := asm.half.y
+		for i in range(10):
+			var rx := _rng.randf_range(-asm.half.x * 0.9, asm.half.x * 0.9)
+			var rz := front_z + _rng.randf_range(0.6, cz * 0.92)
+			var sz := Vector3(_rng.randf_range(0.55, 1.25), _rng.randf_range(0.22, 0.58), _rng.randf_range(0.50, 1.15))
+			var r_xf := Transform3D(Basis(Vector3.UP, _rng.randf_range(-PI, PI)) * Basis.from_scale(sz), Vector3(rx, sz.y * 0.45, rz))
+			bt.put(r_xf, Color(0.35, 0.0, 0.0, 0.9))
+
+
+## Per-frame zero-allocation update for active structural assemblies (charring visuals, sag, lean, collapse animation).
+func _update_structural_assemblies(delta: float) -> void:
+	if assemblies.is_empty():
+		return
+	var fire_active := false
+	var fire_upper_c := 20.0
+	var fire_attic_c := 20.0
+	var fire_water := false
+	var fire_pos := Vector3.ZERO
+	if fire_engine != null and is_instance_valid(fire_engine) and fire_engine.has_method("get_fire_status"):
+		var fs: Dictionary = fire_engine.call("get_fire_status")
+		fire_active = bool(fs.get("active", false))
+		fire_water = bool(fs.get("water_on", false)) or bool(fs.get("extinguished", false))
+		if fire_active or fire_water:
+			fire_upper_c = float(fs.get("temp_upper_c", float(fs.get("room_avg_temp_c", 20.0))))
+			fire_attic_c = maxf(fire_upper_c, float(fs.get("max_temp_c", 20.0)))
+			if fire_engine.has_method("get_vvdc_state"):
+				var vv: Dictionary = fire_engine.call("get_vvdc_state")
+				fire_attic_c = maxf(fire_attic_c, float(vv.get("attic_temp_c", fire_attic_c)))
+				fire_upper_c = maxf(fire_upper_c, float(vv.get("temp_upper_c", fire_upper_c)))
+			if fire_engine.has_method("get_fire_center"):
+				fire_pos = fire_engine.call("get_fire_center")
+
+	for a in assemblies:
+		if a.struct_members.is_empty():
+			continue
+		# Standalone thermal step ONLY when RoofSoundingAndCollapse isn't already syncing this building
+		if (fire_active or fire_water) and (_clock - a.struct_last_sync_clock > 0.5):
+			var d_fire := Vector2(a.global_position.x - fire_pos.x, a.global_position.z - fire_pos.z).length()
+			if d_fire < maxf(a.half.x, a.half.y) + 12.0:
+				apply_structural_thermal_step(a.building_id, fire_upper_c, fire_attic_c, fire_pos, delta, fire_water)
+		if a.struct_collapse_anim_t >= 0.0:
+			_step_collapse_animation(a, delta)
+		if a.struct_visual_dirty:
+			a.struct_visual_dirty = false
+			_flush_structural_visuals(a)
+
+
+## Flushes live char_depth_mm, member_temp_c, glowing embers, steel incandescence, catenary sag & URM parapet lean to MultiMesh!
+func _flush_structural_visuals(asm: Assembly) -> void:
+	# Strictly gate visibility: intact roofs NEVER flash roof panels or protruding framing during Stage 1/2 or backdraft!
+	# Interior rafters show only after ceiling drywall is pulled/breached (`asm.rafters_shown`) OR after Stage 3+ roof breach.
+	# Exterior roof deck panels show ONLY after genuine Stage 3+ burn-through / bay collapse / full collapse / vent saw cut.
+	var roof_breached := _should_reveal_structural_roof_panels(
+		asm.collapse_stage, asm.collapsed_bays, asm.full_collapsed, asm.vent_open_m2, asm.struct_vent_cut)
+	if asm.rafters_shown or roof_breached:
+		_reveal_structural_framing(asm)
+	if roof_breached:
+		_reveal_structural_roof_panels(asm)
+	var is_steel := asm.construction_type == ConstructionType.UNPROTECTED_STEEL
+	var is_urm := asm.construction_type == ConstructionType.URM_BRICK
+	var lean_rad := deg_to_rad(asm.wall_lean_deg)
+	var exp_half := asm.steel_expansion_m * 0.5
+
+	for m in asm.struct_members:
+		if m.broken:
+			continue
+		var bt := asm.batches.get(m.batch_key) as Batch
+		if bt == null or bt.slot[m.batch_idx] < 0:
+			continue
+		var bay := asm.struct_bays[m.bay_index] if (m.bay_index >= 0 and m.bay_index < asm.struct_bays.size()) else null
+		if bay != null:
+			m.char_depth_mm = bay.char_depth_mm
+			m.member_temp_c = bay.member_temp_c
+			m.reserve_ratio = bay.reserve_ratio
+			m.sag_m = bay.sag_m
+			m.wetness = bay.wetness
+		# 1. Material char / deep-fissure ember / blackbody steel incandescence progression
+		if m.batch_key in ["struct_steel", "struct_gusset"]:
+			var heat_01 := clampf((m.member_temp_c - 300.0) / 550.0, 0.0, 1.0)
+			bt.custom[m.batch_idx] = Color(heat_01, m.wetness, m.variant_f, 0.9)
+		elif m.batch_key == "struct_brick":
+			var soot := clampf(asm.max_char_mm / 12.0, 0.0, 1.0)
+			var ember := smoothstep(12.0, 20.0, asm.max_char_mm) * clampf((asm.max_member_temp_c - 380.0) / 360.0, 0.0, 1.0) * (1.0 - m.wetness * 0.90)
+			bt.custom[m.batch_idx] = Color(soot, ember, m.wetness, 0.95)
+		elif m.batch_key == "struct_deck":
+			var char_01 := clampf(m.char_depth_mm / 12.0, 0.0, 1.0)
+			var ember_01 := smoothstep(12.0, 20.0, m.char_depth_mm) * clampf((m.member_temp_c - 360.0) / 360.0, 0.0, 1.0) * (1.0 - m.wetness * 0.90)
+			bt.custom[m.batch_idx] = Color(char_01, ember_01, m.wetness, 0.92)
+		else:
+			var char_01 := clampf(m.char_depth_mm / 12.0, 0.0, 1.0)
+			var ember_01 := smoothstep(12.0, 20.0, m.char_depth_mm) * clampf((m.member_temp_c - 360.0) / 360.0, 0.0, 1.0) * (1.0 - m.wetness * 0.90)
+			bt.custom[m.batch_idx] = Color(char_01, ember_01, bt.custom[m.batch_idx].b, bt.custom[m.batch_idx].a)
+		if bt.mm != null:
+			bt.mm.set_instance_custom_data(bt.slot[m.batch_idx], bt.custom[m.batch_idx])
+
+		# 2. Live geometric deformation: catenary mid-span sag, URM outward parapet lean, steel thermal expansion
+		if asm.struct_collapse_anim_t >= 0.0:
+			continue
+		var xf := m.base_xf
+		if m.kind == "parapet" and is_urm and lean_rad > 0.001:
+			# Right-hand rule: axis = UP x out_dir, +lean_rad rotates +Y strictly OUTWARD along out_dir!
+			var axis := Vector3.UP.cross(m.out_dir).normalized()
+			if axis.length_squared() > 0.01:
+				var rot := Basis(axis, lean_rad)
+				xf = Transform3D(rot, m.hinge_local) * Transform3D(Basis.IDENTITY, -m.hinge_local) * m.base_xf
+		elif m.sag_m > 0.002:
+			var drop := m.sag_m * sin(PI * clampf(m.span_frac, 0.08, 0.92))
+			xf.origin.y -= drop
+			if is_steel and exp_half > 0.001:
+				xf.origin.x += signf(xf.origin.x) * exp_half * 0.5
+		bt.move(m.batch_idx, xf)
+	# Sync roof-deck char & deep-char ember glow into the top storey's state_map
+	if not asm.scorch.is_empty() and not asm.levels.is_empty():
+		var top_y := float(asm.levels[-1]["ceil"]) + 0.05
+		var touched_map := false
+		for bay in asm.struct_bays:
+			if bay.char_depth_mm <= 0.1 and bay.member_temp_c < 360.0:
+				continue
+			var ci := _scorch_index(asm, Vector3(bay.center_local.x, top_y, bay.center_local.z))
+			if ci >= 0 and ci < asm.scorch.size():
+				var c01 := clampf(bay.char_depth_mm / 12.0, 0.0, 1.0)
+				var e01 := smoothstep(12.0, 20.0, bay.char_depth_mm) * clampf((bay.member_temp_c - 360.0) / 360.0, 0.0, 1.0) * (1.0 - bay.wetness * 0.90)
+				asm.scorch[ci] = maxf(asm.scorch[ci], c01)
+				asm.ember[ci] = maxf(asm.ember[ci], e01) if bay.member_temp_c >= STRUCT_WATER_ARREST_C else minf(asm.ember[ci], 0.05)
+				asm.wet[ci] = maxf(asm.wet[ci], bay.wetness)
+				touched_map = true
+		if touched_map:
+			asm.surface_live = true
+
+
+## Animates Stage 4 full structural collapse over 1.15 s (gravity acceleration u = t^2).
+func _step_collapse_animation(asm: Assembly, delta: float) -> void:
+	asm.struct_collapse_anim_t = minf(1.0, asm.struct_collapse_anim_t + delta / 1.15)
+	var u := asm.struct_collapse_anim_t * asm.struct_collapse_anim_t
+	var mode := asm.collapse_mode
+	for m in asm.struct_members:
+		if m.broken:
+			continue
+		var bt := asm.batches.get(m.batch_key) as Batch
+		if bt == null or bt.slot[m.batch_idx] < 0:
+			continue
+		var xf := m.base_xf
+		match mode:
+			"OUTWARD_URM_WALL":
+				if m.kind == "parapet":
+					# Tip brick parapet OUTWARD 84 deg (+angle around UP x out_dir) & crash into 1.5x Collapse Zone!
+					var axis := Vector3.UP.cross(m.out_dir).normalized()
+					var angle := lerpf(deg_to_rad(asm.wall_lean_deg), deg_to_rad(84.0), u)
+					var rot := Basis(axis, angle)
+					var fall_out := m.out_dir * (asm.collapse_zone_m * 0.55 * u) + Vector3.DOWN * (asm.roof_eave_y * 0.88 * u)
+					xf = Transform3D(rot, m.hinge_local + fall_out) * Transform3D(Basis.IDENTITY, -m.hinge_local) * m.base_xf
+				else:
+					# Interior roof joists drop cleanly inward into the brick shell
+					xf.origin.y -= 2.2 * u
+					xf.basis = Basis(Vector3.RIGHT, 0.35 * u) * xf.basis
+			"LEAN_TO_PANCAKE":
+				# Multi-story / truss lean-to pancake drop tilted 22 deg toward front bearing wall
+				var tilt := Basis(Vector3.RIGHT, deg_to_rad(22.0) * u)
+				var pivot := Vector3(0.0, asm.roof_eave_y, asm.half.y)
+				xf = Transform3D(tilt, pivot + Vector3.DOWN * (2.35 * u)) * Transform3D(Basis.IDENTITY, -pivot) * m.base_xf
+			"MIDSPAN_STEEL_ROOF":
+				# Glowing steel girders & bar-joists fold sharply inward at mid-span plastic hinge!
+				var center_w := 1.0 - clampf(absf(m.local_pos.z) / maxf(asm.half.y, 1.0), 0.0, 1.0)
+				var drop := (0.65 + 2.15 * center_w) * u
+				var fold := deg_to_rad(38.0) * u * (-signf(m.local_pos.z) if absf(m.local_pos.z) > 0.2 else 1.0)
+				xf.origin.y -= drop
+				xf.basis = Basis(Vector3.RIGHT, fold) * xf.basis
+			_:
+				# V_SHAPE_ROOF: ridge/hip apex drops inward into attic (-angle around UP x out_dir about eave hinge)
+				# INVERTED_V_ROOF: center bearing holds while outer eaves drop downward (+angle around UP x out_dir about ridge)
+				var horiz_out := Vector3(m.out_dir.x, 0.0, m.out_dir.z)
+				if horiz_out.length_squared() < 0.01:
+					var s_fb := m.side_sign if absf(m.side_sign) > 0.1 else (1.0 if m.local_pos.z >= 0.0 else -1.0)
+					horiz_out = Vector3(0.0, 0.0, s_fb)
+				horiz_out = horiz_out.normalized()
+				var rot_axis := Vector3.UP.cross(horiz_out).normalized()
+				if mode == "INVERTED_V_ROOF":
+					var ridge_piv := Vector3(m.local_pos.x, asm.roof_peak_y, 0.0)
+					var rot_inv := Basis(rot_axis, deg_to_rad(34.0) * u)
+					xf = Transform3D(rot_inv, ridge_piv + Vector3.DOWN * (0.45 * u)) * Transform3D(Basis.IDENTITY, -ridge_piv) * m.base_xf
+				else:
+					var rot_v := Basis(rot_axis, -deg_to_rad(42.0) * u)
+					var drop := (2.05 if m.kind in ["ridge", "collar_tie"] else 1.35) * u
+					xf = Transform3D(rot_v, m.hinge_local + Vector3.DOWN * (drop * 0.45)) * Transform3D(Basis.IDENTITY, -m.hinge_local) * m.base_xf
+					if m.kind in ["ridge", "collar_tie"]:
+						xf.origin.y = m.base_xf.origin.y - 2.15 * u
+		bt.move(m.batch_idx, xf)
+	if asm.struct_collapse_anim_t >= 1.0:
+		asm.struct_collapse_anim_t = -2.0    # finished; collapsed rubble stays visibly resting in place!

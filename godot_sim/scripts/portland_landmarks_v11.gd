@@ -76,12 +76,13 @@ void fragment() {
 
 # 8 Verified Sidewalk Locations for 1912 Portland "Benson Bubbler" 4-Bowl Cast-Bronze Fountains
 # (Every coordinate verified >= 1.13m off ALL road asphalt and >= 0.95m clear of ALL 27,708 buildings!)
+# Keep the whole fixture outside every hero shell_cut: PortlandV16HeroLandmarks deletes whatever this script draws in one.
 const BENSON_BUBBLERS: Array[Dictionary] = [
-	{"name": "Hawthorne_Bagdad",     "x": -250.0, "z": -149.0, "yaw": 0.0},
+	{"name": "Hawthorne_Bagdad",     "x": -261.7, "z": -149.0, "yaw": 0.0},
 	{"name": "Hawthorne_Powells",    "x": -232.5, "z": -164.5, "yaw": 0.35},
 	{"name": "Hawthorne_39th",       "x":  -48.5, "z": -165.0, "yaw": 0.78},
 	{"name": "Belmont_34th",         "x": -554.0, "z": -638.0, "yaw": 0.15},
-	{"name": "Belmont_HorseBrass",   "x":  536.0, "z": -651.0, "yaw": 0.45},
+	{"name": "Belmont_HorseBrass",   "x":  548.8, "z": -651.0, "yaw": 0.45},
 	{"name": "Division_37th",        "x": -221.0, "z":  642.5, "yaw": 0.0},
 	{"name": "Laurelhurst_Entrance", "x":  -63.5, "z": -1065.0, "yaw": 0.60},
 	{"name": "Station9_Corner",      "x":  -27.5, "z":  -16.8, "yaw": 0.25},
@@ -93,8 +94,8 @@ const TRIMET_SIGNS: Array[Dictionary] = [
 	{"name": "75_Chavez_St9_South",       "x":  -41.7, "z":  118.2, "yaw": 0.0,      "l1": "75 CHAVEZ",      "l2": "75 MILWAUKIE",   "m1": 4, "m2": 13, "fx2": false},
 	{"name": "75_Chavez_Hawthorne",       "x":  -27.8, "z": -125.4, "yaw": 0.0,      "l1": "75 CHAVEZ",      "l2": "75 ST JOHNS",    "m1": 2, "m2": 11, "fx2": false},
 	{"name": "75_Chavez_Taylor",          "x":  -37.2, "z": -317.3, "yaw": 0.0,      "l1": "75 MILWAUKIE",   "l2": "75 CHAVEZ",      "m1": 6, "m2": 15, "fx2": false},
-	{"name": "14_Hawthorne_39th_WB",      "x":   -9.7, "z": -148.6, "yaw": PI * 0.5, "l1": "14 HAWTHORNE",   "l2": "14 TO DOWNTOWN", "m1": 3, "m2": 11, "fx2": false},
-	{"name": "14_Hawthorne_Bagdad_EB",    "x": -244.8, "z": -149.3, "yaw": PI * 0.5, "l1": "14 HAWTHORNE",   "l2": "14 FOSTER-94TH", "m1": 1, "m2":  9, "fx2": false},
+	{"name": "14_Hawthorne_39th_WB",      "x":   -9.7, "z": -149.35, "yaw": PI * 0.5, "l1": "14 HAWTHORNE",   "l2": "14 TO DOWNTOWN", "m1": 3, "m2": 11, "fx2": false},
+	{"name": "14_Hawthorne_Bagdad_EB",    "x": -225.4, "z": -149.6, "yaw": PI * 0.5, "l1": "14 HAWTHORNE",   "l2": "14 FOSTER-94TH", "m1": 1, "m2":  9, "fx2": false},
 	{"name": "14_Hawthorne_Powells_WB",   "x": -258.0, "z": -165.4, "yaw": PI * 0.5, "l1": "14 TO DOWNTOWN", "l2": "14 HAWTHORNE",   "m1": 5, "m2": 14, "fx2": false},
 	{"name": "15_Belmont_34th_WB",        "x": -536.9, "z": -638.2, "yaw": PI * 0.5, "l1": "15 BELMONT",     "l2": "15 TO DOWNTOWN", "m1": 3, "m2": 12, "fx2": false},
 	{"name": "15_Belmont_37th_EB",        "x": -248.5, "z": -637.4, "yaw": PI * 0.5, "l1": "15 BELMONT",     "l2": "15 GATEWAY TC",  "m1": 0, "m2":  8, "fx2": false},

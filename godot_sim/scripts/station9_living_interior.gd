@@ -4,7 +4,10 @@ extends Node3D
 ## Populates Station 9's real Floor 1 & Floor 2 living wing rooms with bespoke Blender 5.3
 ## PBR furniture GLBs, procedural accent fixtures (rolling chairs, coffee table, kitchen island
 ## w/ coffee pot, nightstands, floor & bedside reading lamps), Layer-5 solid colliders,
-## 75 m distance culling (ZERO GPU cost outside Station 9), and 2 warm shadowless ceiling lights.
+## distance culling, and 2 warm shadowless ceiling lights.
+##
+## OPT-7: what the street sees through the glazed Watch Office and west Dayroom is always in the scene. The other rooms
+## are switched off for street-level cameras outside the station walls (see _update_rooms).
 ##
 ## V12 lived-in layer (6 draw calls in total, no shadow casters, no extra lights):
 ##   - Bay 1 & 2 fluorescent tube fixtures that dim and turn red while the BOEC alarm runs
@@ -25,6 +28,9 @@ const DIR := "res://assets_v4/"
 # staying 100% rich the moment a firefighter walks through the apparatus bay door.
 const VIS_END := 28.0
 const VIS_MARGIN := 4.0
+const ROOM_VIS_END := 24.0       # Rooms away from the street front
+const ROOM_VIS_MARGIN := 1.0
+const DETAIL_VIS_END := 16.0     # Parts a few centimetres across
 const STEAM_VIS_END := 20.0
 const STEAM_VIS_MARGIN := 2.5
 # V15B_06 / V15C_06 interior-light fade: begin at 18 m, 8 m length. Outside Chavez lanes the four
@@ -34,6 +40,21 @@ const INT_LIGHT_FADE_LENGTH := 8.0
 const LAYER_WORLD := 1
 const COLLISION_PROPS := 16  # Physics Layer 5 (bit 16), shared with lockers & bay gear
 const ALARM_AUTO_DIM_SEC := 18.0
+
+# Outer walls of station9_v4_pbr.glb. X and Z are world coordinates, Y is relative to st9_z0
+const WING_BOX := AABB(Vector3(-25.48, -1.0, -0.94), Vector3(28.84, 8.5, 9.38))    # Watch Office to gym, both floors
+const BAYS_BOX := AABB(Vector3(-17.69, -1.0, -13.97), Vector3(21.05, 8.5, 13.03))  # Apparatus Bays 1 & 2
+const STREET_EYE_MAX_Y := 4.0    # Higher cameras look down into Floor 2 or an opened roof: everything stays on
+const ROOM_PEEK_M := 12.0        # Closer than this a room shows through its own windows
+const PROBE_SETTLE_FRAMES := 45  # The interior probe captures once, over several frames, after it first comes into view
+# Same coordinates. Room -> [floor, box]
+const ROOMS := {
+	"F1_Hall": [1, AABB(Vector3(-17.5, 0.0, -0.9), Vector3(6.9, 4.0, 9.3))],
+	"F1_East": [1, AABB(Vector3(-10.6, 0.0, -0.9), Vector3(13.9, 4.0, 9.3))],
+	"F2_DayroomTable": [2, AABB(Vector3(-21.3, 4.1, 3.1), Vector3(0.9, 0.7, 1.5))],
+	"F2_Galley": [2, AABB(Vector3(-19.2, 4.1, -0.9), Vector3(10.0, 3.2, 9.3))],
+	"F2_Dorm": [2, AABB(Vector3(-9.2, 4.1, -0.9), Vector3(12.5, 3.2, 9.3))],
+}
 
 # Exact Station 9 slab elevations relative to world_data.st9_z0 (~48.60 m)
 const FLOOR1_Y := 0.16
@@ -51,9 +72,18 @@ const BAY_BOARD_SIZE := Vector2(1.92, 0.96)
 const BAY_BOARD_PX := Vector2i(480, 240)
 const COUNTER_TOP_Y := 1.10                          # Floor 1 stainless back counter
 const LONG_TABLE_TOP_Y := 0.98                       # Floor 1 oak table, X -22.4..-18.0, Z 5.475..6.725
-const TURNOUT_GOAL_SEC := 80                         # NFPA 1710 turnout goal for fire calls
+const TURNOUT_GOAL_SEC := 80                         # NFPA 1710 turnout goal for fire calls (legacy alias)
+const TURNOUT_GOAL_FIRE_SEC := 80                    # NFPA 1710 turnout benchmark: Fire / Rescue / HazMat
+const TURNOUT_GOAL_EMS_SEC := 60                     # NFPA 1710 turnout benchmark: EMS / Medical
 const TURNOUT_MAX_SEC := 600
 const SHIFTS: Array[String] = ["A", "B", "C"]
+
+# PF&R Night-Vision Station Alerting Ramp (classic red -> warm amber ~2200K at night so crew night-vision stays sharp)
+const ALARM_SOFT_START_SEC := 1.25
+const ALARM_RED_HOLD_SEC := 4.8
+const ALARM_AMBER_RAMP_END_SEC := 13.0
+const ALARM_COLOR_RED := Color(1.0, 0.08, 0.04)
+const ALARM_COLOR_AMBER := Color(1.0, 0.56, 0.16)
 
 # 4 Floor 2 East Dormitory Bunks (all cleanly inside DORM bounds, clear of stairwell X > +0.5 & brass pole (1.5, -2.03))
 const DORM_BUNK_SPECS: Array[Dictionary] = [
@@ -114,10 +144,35 @@ var _is_setup: bool = false
 var _body_f1: StaticBody3D
 var _body_f2: StaticBody3D
 var _scene_cache: Dictionary = {}
+var _rooms: Dictionary = {}            # ROOMS key -> Node3D under its floor root
+var _probe: ReflectionProbe
+var _probe_frames: int = 0
 
 # Live BOEC Station Alerting state
 var _alarm_active: bool = false
 var _alarm_elapsed: float = 0.0
+var _alarm_night_mode: bool = false
+var _alarm_amber_blend: float = 0.0
+var _alarm_ramp_phase: String = "idle"
+var _night_override: int = -1          # -1 = auto from weather_ctrl, 0 = force day, 1 = force night
+var _interior_light_bases: Array[Dictionary] = []
+var _weather_ctrl: Node = null
+var _dispatch_mgr: Node = null
+var _pfr_gear: Node = null
+
+
+## Runs every frame after the cameras have moved. Separate from this node's own _process, which sleeps between alarms.
+class RoomGate extends Node:
+	var update: Callable
+
+	func _init(on_frame: Callable) -> void:
+		name = "RoomGate"
+		process_priority = 100
+		update = on_frame
+
+	func _process(_delta: float) -> void:
+		update.call()
+
 
 # Anchors & live UI displays
 var _bunk_beds: Array[Dictionary] = []
@@ -137,6 +192,9 @@ var _board_tex: ImageTexture
 var _turnout_running: bool = false
 var _turnout_sec: float = 0.0
 var _turnout_shown: int = -1
+var _turnout_goal_sec: int = TURNOUT_GOAL_FIRE_SEC
+var _turnout_is_ems: bool = false
+var _turnout_completed_sec: float = -1.0
 var _status_m9: String = "IN QUARTERS"
 
 # Shared procedural accent PBR materials
@@ -180,6 +238,12 @@ func setup(wd: WorldData) -> void:
 	floor2_root.name = "Station9_Living_Floor2"
 	add_child(floor2_root)
 
+	for key: String in ROOMS:
+		var room := Node3D.new()
+		room.name = "Room_" + key
+		(floor1_root if ROOMS[key][0] == 1 else floor2_root).add_child(room)
+		_rooms[key] = room
+
 	_body_f1 = StaticBody3D.new()
 	_body_f1.name = "Station9_LivingF1_Solid_Layer5"
 	_body_f1.collision_layer = COLLISION_PROPS
@@ -215,20 +279,58 @@ func setup(wd: WorldData) -> void:
 	# --- 2 WARM SHADOWLESS INTERIOR CEILING LIGHTS (distance-faded cleanly at 75 m) ---
 	_add_warm_ceiling_lights()
 	_add_interior_reflection_probe_and_ceiling_seal()
+	for key: String in _rooms:
+		_tighten_room(_rooms[key])
+	add_child(RoomGate.new(_update_rooms))
 
 	print("[Station9 Living Interior] Placed %d hero GLBs | %d Layer-5 colliders | %d warm ceiling lights | %d BOEC alarm bars | %d bunks (culled @ %.0fm)" % [
 		placed_count, collider_count, interior_lights.size(), alarm_bars.size(), _bunk_beds.size(), VIS_END
 	])
 
 
+## Switches the rooms in ROOMS for the active camera: on inside the station, near their own windows and from above,
+## off for a camera at street level elsewhere. Only the room nodes are touched, so the HUD's Floor 2 layer toggle on
+## floor2_root keeps working.
+func _update_rooms() -> void:
+	if _probe == null:
+		return
+	var cam := get_viewport().get_camera_3d()
+	if _probe_frames < PROBE_SETTLE_FRAMES:      # The interior reflections must be captured with the furniture in place
+		if cam != null and _probe.is_visible_in_tree() and cam.is_position_in_frustum(_probe.global_position):
+			_probe_frames += 1
+		return
+	var eye := cam.global_position - Vector3(0.0, _z0, 0.0) if cam != null else Vector3.ZERO
+	var all_on := cam == null or eye.y > STREET_EYE_MAX_Y or WING_BOX.has_point(eye) or BAYS_BOX.has_point(eye)
+	for key: String in _rooms:
+		var box: AABB = ROOMS[key][1]
+		(_rooms[key] as Node3D).visible = all_on or eye.distance_to(eye.clamp(box.position, box.end)) < ROOM_PEEK_M
+
+
+func _tighten_room(node: Node) -> void:
+	if node is GeometryInstance3D:
+		var gi := node as GeometryInstance3D
+		if gi.visibility_range_end > ROOM_VIS_END:
+			gi.visibility_range_end = ROOM_VIS_END
+			gi.visibility_range_end_margin = ROOM_VIS_MARGIN
+	for c in node.get_children():
+		_tighten_room(c)
+
+
 func _process(delta: float) -> void:
 	if _turnout_running:
-		_turnout_sec += delta
+		if is_instance_valid(_dispatch_mgr) and _dispatch_mgr.has_method("is_turnout_running") and _dispatch_mgr.has_method("get_turnout_elapsed_s"):
+			if bool(_dispatch_mgr.call("is_turnout_running")):
+				_turnout_sec = maxf(_turnout_sec, float(_dispatch_mgr.call("get_turnout_elapsed_s")))
+			else:
+				_turnout_sec += delta
+		else:
+			_turnout_sec += delta
 		if _turnout_sec >= float(TURNOUT_MAX_SEC):
 			_turnout_running = false
 		if int(_turnout_sec) != _turnout_shown:
 			_draw_turnout_timer()
 			_push_board()
+			_refresh_watch_office_call_label()
 	if not _alarm_active:
 		set_process(_turnout_running)
 		return
@@ -237,60 +339,252 @@ func _process(delta: float) -> void:
 		_set_alarm(false)                                     # The lights rest; the turnout clock keeps counting
 		return
 
-	# Smooth authentic PF&R BOEC red station alerting pulse w/ graceful fade-out in final 2.5s
-	var env := 1.0
+	# Smooth PF&R BOEC station alerting envelope: gentle soft-start + graceful final 2.5s fade-out
+	var start_dur := ALARM_SOFT_START_SEC if _alarm_night_mode else 0.55
+	var rise := smoothstep(0.0, start_dur, _alarm_elapsed)
+	var tail := 1.0
 	if _alarm_elapsed > ALARM_AUTO_DIM_SEC - 2.5:
-		env = clampf((ALARM_AUTO_DIM_SEC - _alarm_elapsed) / 2.5, 0.0, 1.0)
-	var pulse := 0.55 + 0.45 * sin(_alarm_elapsed * 5.2)
+		tail = clampf((ALARM_AUTO_DIM_SEC - _alarm_elapsed) / 2.5, 0.0, 1.0)
+	var env := rise * tail
+
+	# Classic firehouse night-vision protection: hold deep crimson red on initial tone-out,
+	# then ramp smoothly from red -> warm amber (~2200K) so crew isn't blinded during turnout!
+	var amber := 0.0
+	if _alarm_night_mode:
+		amber = smoothstep(ALARM_RED_HOLD_SEC, ALARM_AMBER_RAMP_END_SEC, _alarm_elapsed)
+		if tail < 0.99:
+			_alarm_ramp_phase = "cooldown"
+		elif amber <= 0.01:
+			_alarm_ramp_phase = "red_alert"
+		elif amber < 0.98:
+			_alarm_ramp_phase = "red_to_amber_ramp"
+		else:
+			_alarm_ramp_phase = "amber_turnout"
+	else:
+		_alarm_ramp_phase = "cooldown" if tail < 0.99 else "red_alert"
+	_alarm_amber_blend = amber
+
+	var alert_col := ALARM_COLOR_RED.lerp(ALARM_COLOR_AMBER, amber)
+	var pulse_freq := lerpf(4.8, 2.2, amber) if _alarm_night_mode else 5.2
+	var pulse_amp := lerpf(0.42, 0.14, amber) if _alarm_night_mode else 0.45
+	var pulse := (1.0 - pulse_amp) + pulse_amp * sin(_alarm_elapsed * pulse_freq)
+	var peak_energy := lerpf(2.35, 2.85, amber) if _alarm_night_mode else 3.2
+
 	if _mat_alarm_led != null:
-		_mat_alarm_led.emission_energy_multiplier = lerpf(0.15, 5.4, pulse * env)
+		_mat_alarm_led.albedo_color = alert_col
+		_mat_alarm_led.emission = alert_col
+		_mat_alarm_led.emission_energy_multiplier = lerpf(0.15, lerpf(4.6, 3.8, amber), pulse * env)
 	if alarm_light != null and is_instance_valid(alarm_light):
-		alarm_light.light_energy = 3.2 * pulse * env
+		alarm_light.light_color = alert_col
+		alarm_light.light_energy = peak_energy * pulse * env
 	if bay_alarm_light != null and is_instance_valid(bay_alarm_light):
-		bay_alarm_light.light_energy = 3.2 * pulse * env
+		bay_alarm_light.light_color = alert_col
+		bay_alarm_light.light_energy = peak_energy * pulse * env
 	if _tube_mat != null:
 		_tube_mat.set_shader_parameter("alarm", env)
 		_tube_mat.set_shader_parameter("pulse", pulse)
+		_tube_mat.set_shader_parameter("amber_ramp", amber)
+	_apply_interior_lights_alert_ramp(env, amber)
+	if is_instance_valid(_pfr_gear) and _pfr_gear.has_method("set_locker_alert_mode"):
+		_pfr_gear.call("set_locker_alert_mode", true, amber, pulse * env)
 
 
-## Activates or clears the Portland Fire BOEC Red Station Alerting lights across Floor 1 & Floor 2.
-## Auto-dims after 18s; dedicated shadowless red OmniLight3D stays visible=false when idle (zero FPS cost).
-## Also starts the turnout clock on the bay board; clearing the alarm stops and resets it.
+## Optional wiring hooks (also auto-discovered from sibling nodes on get_parent()).
+func set_weather_controller(wx: Node) -> void:
+	_weather_ctrl = wx
+
+
+func set_dispatch_manager(dm: Node) -> void:
+	_dispatch_mgr = dm
+	_connect_dispatch_signals()
+
+
+func set_pfr_gear(gear: Node) -> void:
+	_pfr_gear = gear
+
+
+## Explicitly sets the NFPA 1710 turnout benchmark category: true = 60s EMS, false = 80s Fire.
+func set_turnout_call_category(is_ems: bool) -> void:
+	_turnout_is_ems = is_ems
+	_turnout_goal_sec = TURNOUT_GOAL_EMS_SEC if is_ems else TURNOUT_GOAL_FIRE_SEC
+	_draw_board()
+	_refresh_watch_office_call_label()
+
+
+## Optional night-vision alert override: -1 = auto from weather_ctrl, 0 = day alert, 1 = night red->amber ramp.
+func set_night_alert_override(mode: int) -> void:
+	_night_override = clampi(mode, -1, 1)
+
+
+func is_night_alert_mode() -> bool:
+	if _night_override == 1:
+		return true
+	if _night_override == 0:
+		return false
+	_resolve_station_siblings()
+	if is_instance_valid(_weather_ctrl):
+		var nf: Variant = _weather_ctrl.get("night_factor")
+		if nf != null and float(nf) >= 0.45:
+			return true
+		var tod: Variant = _weather_ctrl.get("time_of_day")
+		if tod != null:
+			var h := float(tod)
+			return h < 6.5 or h >= 20.0
+	return false
+
+
+func _resolve_station_siblings() -> void:
+	if is_instance_valid(_weather_ctrl) and is_instance_valid(_dispatch_mgr) and is_instance_valid(_pfr_gear):
+		return
+	var par := get_parent()
+	if par == null:
+		return
+	if not is_instance_valid(_weather_ctrl):
+		var wx: Variant = par.get("weather_ctrl")
+		if wx is Node and is_instance_valid(wx):
+			_weather_ctrl = wx as Node
+	if not is_instance_valid(_dispatch_mgr):
+		var dm: Variant = par.get("dispatch_mgr")
+		if dm is Node and is_instance_valid(dm):
+			_dispatch_mgr = dm as Node
+	if not is_instance_valid(_pfr_gear):
+		var pg: Variant = par.get("pfr_gear")
+		if pg is Node and is_instance_valid(pg):
+			_pfr_gear = pg as Node
+		else:
+			var pg_n := par.get_node_or_null("PFR_Station9_Gear")
+			if pg_n != null:
+				_pfr_gear = pg_n
+	_connect_dispatch_signals()
+
+
+func _connect_dispatch_signals() -> void:
+	if not is_instance_valid(_dispatch_mgr):
+		return
+	if _dispatch_mgr.has_signal("turnout_completed") and not _dispatch_mgr.is_connected("turnout_completed", _on_dispatch_turnout_completed):
+		_dispatch_mgr.connect("turnout_completed", _on_dispatch_turnout_completed)
+
+
+func _on_dispatch_turnout_completed(seconds: float) -> void:
+	_turnout_completed_sec = maxf(0.0, seconds)
+	_turnout_sec = _turnout_completed_sec
+	_turnout_running = false
+	_draw_board()
+	_refresh_watch_office_call_label()
+
+
+func _detect_active_call_is_ems() -> bool:
+	_resolve_station_siblings()
+	if is_instance_valid(_dispatch_mgr):
+		var c: Variant = _dispatch_mgr.get("active_call")
+		if c is Dictionary and not (c as Dictionary).is_empty():
+			var cd := c as Dictionary
+			var ct := str(cd.get("call_type", "")).to_lower()
+			var cat := str(cd.get("category", "")).to_lower()
+			var grp := str(cd.get("group", "")).to_lower()
+			if ct.begins_with("medical") or ct == "ems" or "medical" in cat or "overdose" in cat or grp == "medical":
+				return true
+			return false
+	var up := _status_call.to_upper()
+	return "MEDICAL" in up or "OVERDOSE" in up or "EMS" in up
+
+
+func _apply_interior_lights_alert_ramp(env: float, amber: float) -> void:
+	if _interior_light_bases.is_empty():
+		return
+	for rec: Dictionary in _interior_light_bases:
+		var l := rec.get("light") as OmniLight3D
+		if l == null or not is_instance_valid(l):
+			continue
+		var base_col := rec["color"] as Color
+		var base_e := float(rec["energy"])
+		if _alarm_night_mode:
+			# Night-vision protection: dip harsh overhead glare into deep crimson on initial tone-out,
+			# then smoothly ramp up to warm 2200K turnout amber so crew sees pole, boots & rig clearly!
+			var target_col := ALARM_COLOR_RED.lerp(ALARM_COLOR_AMBER, amber)
+			var energy_mult := lerpf(0.34, 0.90, amber)
+			l.light_color = base_col.lerp(target_col, clampf(env * lerpf(0.72, 0.62, amber), 0.0, 1.0))
+			l.light_energy = base_e * lerpf(1.0, energy_mult, env)
+		else:
+			# Daytime: keep Watch Office & Bay overhead illumination sharp with a subtle crimson alert cue
+			l.light_color = base_col.lerp(ALARM_COLOR_RED, clampf(env * 0.22, 0.0, 1.0))
+			l.light_energy = base_e
+
+
+func _restore_interior_lights() -> void:
+	for rec: Dictionary in _interior_light_bases:
+		var l := rec.get("light") as OmniLight3D
+		if l == null or not is_instance_valid(l):
+			continue
+		l.light_color = rec["color"] as Color
+		l.light_energy = float(rec["energy"])
+
+
+## Activates or clears the Portland Fire BOEC Station Alerting lights across Floor 1 & Floor 2.
+## At night, ramps cleanly from night-vision crimson red -> warm amber so crew night-vision isn't blinded!
+## Auto-dims after 18s; dedicated shadowless alarm OmniLight3Ds stay visible=false when idle (zero FPS cost).
+## Also starts the NFPA 1710 turnout clock (60s EMS / 80s Fire) on the bay board; clearing stops and resets it.
 func trigger_station_alarm(active: bool) -> void:
+	_resolve_station_siblings()
 	_turnout_running = active
 	_turnout_sec = 0.0
+	_turnout_completed_sec = -1.0
+	if active:
+		_turnout_is_ems = _detect_active_call_is_ems()
+		_turnout_goal_sec = TURNOUT_GOAL_EMS_SEC if _turnout_is_ems else TURNOUT_GOAL_FIRE_SEC
+	else:
+		_turnout_is_ems = false
+		_turnout_goal_sec = TURNOUT_GOAL_FIRE_SEC
 	_set_alarm(active)
 	_draw_board()
+	_refresh_watch_office_call_label()
 
 
 func _set_alarm(active: bool) -> void:
 	_alarm_active = active
 	_alarm_elapsed = 0.0
+	_alarm_amber_blend = 0.0
 	if active:
+		_alarm_night_mode = is_night_alert_mode()
+		_alarm_ramp_phase = "red_alert"
 		if _mat_alarm_led != null:
-			_mat_alarm_led.albedo_color = Color(0.95, 0.06, 0.04)
-			_mat_alarm_led.emission_energy_multiplier = 4.6
+			_mat_alarm_led.albedo_color = ALARM_COLOR_RED
+			_mat_alarm_led.emission = ALARM_COLOR_RED
+			_mat_alarm_led.emission_energy_multiplier = 1.4 if _alarm_night_mode else 4.6
 		if alarm_light != null and is_instance_valid(alarm_light):
-			alarm_light.light_energy = 3.0
+			alarm_light.light_color = ALARM_COLOR_RED
+			alarm_light.light_energy = 0.45 if _alarm_night_mode else 3.0
 			alarm_light.visible = true
 		if bay_alarm_light != null and is_instance_valid(bay_alarm_light):
-			bay_alarm_light.light_energy = 3.0
+			bay_alarm_light.light_color = ALARM_COLOR_RED
+			bay_alarm_light.light_energy = 0.45 if _alarm_night_mode else 3.0
 			bay_alarm_light.visible = true
 		if _tube_mat != null:
-			_tube_mat.set_shader_parameter("alarm", 1.0)
+			_tube_mat.set_shader_parameter("alarm", 0.25 if _alarm_night_mode else 1.0)
+			_tube_mat.set_shader_parameter("amber_ramp", 0.0)
+		if is_instance_valid(_pfr_gear) and _pfr_gear.has_method("set_locker_alert_mode"):
+			_pfr_gear.call("set_locker_alert_mode", true, 0.0, 0.55 if _alarm_night_mode else 1.0)
 		set_process(true)
 	else:
+		_alarm_ramp_phase = "idle"
 		if _mat_alarm_led != null:
 			_mat_alarm_led.albedo_color = Color(0.28, 0.02, 0.02)
+			_mat_alarm_led.emission = Color(1.0, 0.06, 0.03)
 			_mat_alarm_led.emission_energy_multiplier = 0.15
 		if alarm_light != null and is_instance_valid(alarm_light):
+			alarm_light.light_color = ALARM_COLOR_RED
 			alarm_light.light_energy = 0.0
 			alarm_light.visible = false
 		if bay_alarm_light != null and is_instance_valid(bay_alarm_light):
+			bay_alarm_light.light_color = ALARM_COLOR_RED
 			bay_alarm_light.light_energy = 0.0
 			bay_alarm_light.visible = false
 		if _tube_mat != null:
 			_tube_mat.set_shader_parameter("alarm", 0.0)
+			_tube_mat.set_shader_parameter("amber_ramp", 0.0)
+		_restore_interior_lights()
+		if is_instance_valid(_pfr_gear) and _pfr_gear.has_method("set_locker_alert_mode"):
+			_pfr_gear.call("set_locker_alert_mode", false, 0.0, 0.0)
 		set_process(_turnout_running)
 
 
@@ -301,6 +595,35 @@ func is_station_alarm_active() -> bool:
 ## Seconds since the last dispatch tone, or -1 when no turnout is being timed.
 func get_turnout_seconds() -> float:
 	return _turnout_sec if _turnout_running else -1.0
+
+
+## Active NFPA 1710 turnout benchmark in seconds (60 for EMS/Medical, 80 for Fire/Rescue).
+func get_turnout_goal_seconds() -> int:
+	return _turnout_goal_sec
+
+
+## Final recorded turnout time after Engine 9 departs quarters, or -1.0 if none recorded for current call.
+func get_last_turnout_seconds() -> float:
+	return _turnout_completed_sec
+
+
+## Live telemetry for Station 9 night-vision alert lighting ramp & NFPA 1710 turnout stopwatch.
+func get_alert_lighting_state() -> Dictionary:
+	var eval_sec := _turnout_completed_sec if _turnout_completed_sec >= 0.0 else (_turnout_sec if _turnout_running else -1.0)
+	return {
+		"alarm_active": _alarm_active,
+		"alarm_elapsed_s": _alarm_elapsed,
+		"night_mode": _alarm_night_mode if _alarm_active else is_night_alert_mode(),
+		"ramp_phase": _alarm_ramp_phase,
+		"amber_blend": _alarm_amber_blend,
+		"turnout_running": _turnout_running,
+		"turnout_sec": get_turnout_seconds(),
+		"last_turnout_sec": _turnout_completed_sec,
+		"turnout_goal_sec": _turnout_goal_sec,
+		"is_ems_call": _turnout_is_ems,
+		"benchmark_met": eval_sec >= 0.0 and eval_sec <= float(_turnout_goal_sec),
+		"shift_code": current_shift(),
+	}
 
 
 ## MEDIC 9 line of the bay board (update_status_board() covers ENGINE 9 and CHIEF 4).
@@ -352,11 +675,33 @@ func update_status_board(e9_status: String, c4_status: String, call_text: String
 	if _status_c4_lbl != null and is_instance_valid(_status_c4_lbl):
 		_status_c4_lbl.text = "C4  %s" % _status_c4
 		_status_c4_lbl.modulate = _unit_status_color(_status_c4)
-	if _status_call_lbl != null and is_instance_valid(_status_call_lbl):
-		_status_call_lbl.text = "ACTIVE CALL:\n%s" % _status_call
-		var is_standby := ("STANDBY" in _status_call or "NONE" in _status_call or "NO ACTIVE" in _status_call)
-		_status_call_lbl.modulate = Color(0.68, 0.86, 0.96) if is_standby else Color(1.0, 0.80, 0.24)
+	_refresh_watch_office_call_label()
 	_draw_board()
+
+
+func _refresh_watch_office_call_label() -> void:
+	if _status_call_lbl == null or not is_instance_valid(_status_call_lbl):
+		return
+	var is_standby := ("STANDBY" in _status_call or "NONE" in _status_call or "NO ACTIVE" in _status_call)
+	var bench_tag := "60s EMS" if _turnout_is_ems else "80s FIRE"
+	if _turnout_running:
+		@warning_ignore("integer_division")
+		var mm := int(_turnout_sec) / 60
+		@warning_ignore("integer_division")
+		var ss := int(_turnout_sec) % 60
+		_status_call_lbl.text = "%s-SHIFT · TURNOUT %02d:%02d (%s)\n%s" % [current_shift(), mm, ss, bench_tag, _status_call]
+		_status_call_lbl.modulate = Color(1.0, 0.34, 0.24) if int(_turnout_sec) > _turnout_goal_sec else Color(1.0, 0.80, 0.24)
+	elif _turnout_completed_sec >= 0.0 and not is_standby:
+		@warning_ignore("integer_division")
+		var mm2 := int(_turnout_completed_sec) / 60
+		@warning_ignore("integer_division")
+		var ss2 := int(_turnout_completed_sec) % 60
+		var verdict := "PASS" if _turnout_completed_sec <= float(_turnout_goal_sec) else "OVER"
+		_status_call_lbl.text = "%s-SHIFT · ROLLOUT %02d:%02d (%s %s)\n%s" % [current_shift(), mm2, ss2, bench_tag, verdict, _status_call]
+		_status_call_lbl.modulate = Color(0.28, 0.96, 0.58) if verdict == "PASS" else Color(1.0, 0.42, 0.28)
+	else:
+		_status_call_lbl.text = "%s-SHIFT · ACTIVE CALL:\n%s" % [current_shift(), _status_call]
+		_status_call_lbl.modulate = Color(0.68, 0.86, 0.96) if is_standby else Color(1.0, 0.80, 0.24)
 
 
 func get_status_board_state() -> Dictionary:
@@ -404,10 +749,10 @@ func _populate_floor1_gym() -> void:
 	## Heavy steel power squat rack + loaded Olympic barbell w/ bumper plates + 2-tier dumbbell rack!
 	## Keeps existing gym_bench_press at (0.4, 5.8), treadmills, stairs & partition wall 100% clear.
 	var rack_pos := Vector3(-1.72, FLOOR1_Y, 3.45)
-	var rack_anchor := _group(floor1_root, rack_pos, 0.0)
+	var rack_anchor := _group(_rooms["F1_East"], rack_pos, 0.0)
 	rack_anchor.name = "FirehouseGym_SquatRack"
 	rack_anchor.set_meta("display_name", "Firehouse Workout")
-	_place(floor1_root, "st9_int_gym_rack.glb", rack_pos, 90.0)
+	_place(_rooms["F1_East"], "st9_int_gym_rack.glb", rack_pos, 90.0)
 	# Solid Layer-5 squat rack upright frame & dumbbell rack colliders (rotated +90 deg)
 	_add_solid(_body_f1, Vector3(-1.76, FLOOR1_Y + 1.13, 3.69), Vector3(1.30, 2.26, 1.32))
 	_add_solid(_body_f1, Vector3(-1.72, FLOOR1_Y + 0.44, 2.61), Vector3(1.30, 0.88, 0.50))
@@ -423,13 +768,13 @@ func _populate_floor1_gym() -> void:
 func _populate_floor1_lounge_and_dining() -> void:
 	## Enriches Floor 1 open kitchen-hall & east dayroom lounge cleanly without touching Bay 1 doorway!
 	# Heavy oak 8-seat crew dining table in open center kitchen-hall (X in [-14.25..-11.75], Z in [+1.92..+3.18])
-	_place(floor1_root, "st9_int_dining_table.glb", Vector3(-13.00, FLOOR1_Y, 2.55), 0.0)
+	_place(_rooms["F1_Hall"], "st9_int_dining_table.glb", Vector3(-13.00, FLOOR1_Y, 2.55), 0.0)
 	_add_solid(_body_f1, Vector3(-13.00, FLOOR1_Y + 0.40, 2.55), Vector3(2.50, 0.80, 1.24))
 
 	# Pair of plush leather recliners in open East Dayroom wing facing Floor 1 Dayroom lounge/TV
-	_place(floor1_root, "st9_int_recliner_chair.glb", Vector3(-4.40, FLOOR1_Y, 4.25), -114.0)
+	_place(_rooms["F1_East"], "st9_int_recliner_chair.glb", Vector3(-4.40, FLOOR1_Y, 4.25), -114.0)
 	_add_solid(_body_f1, Vector3(-4.40, FLOOR1_Y + 0.52, 4.25), Vector3(0.96, 1.04, 0.96))
-	_place(floor1_root, "st9_int_recliner_chair.glb", Vector3(-4.40, FLOOR1_Y, 5.60), -102.0)
+	_place(_rooms["F1_East"], "st9_int_recliner_chair.glb", Vector3(-4.40, FLOOR1_Y, 5.60), -102.0)
 	_add_solid(_body_f1, Vector3(-4.40, FLOOR1_Y + 0.52, 5.60), Vector3(0.96, 1.04, 0.96))
 
 
@@ -458,7 +803,7 @@ func _populate_floor2_west_dayroom() -> void:
 
 	# Heavy oak & black steel Dayroom coffee table w/ coffee mugs & PF&R manual
 	var ct_pos := Vector3(-20.85, FLOOR2_Y, 3.85)
-	_build_coffee_table(floor2_root, ct_pos)
+	_build_coffee_table(_rooms["F2_DayroomTable"], ct_pos)
 	_add_solid(_body_f2, ct_pos + Vector3(0.0, 0.23, 0.0), Vector3(0.68, 0.46, 1.24))
 
 	# Warm brass & linen firehouse standing floor lamp beside TV wall
@@ -473,14 +818,14 @@ func _populate_floor2_center_kitchen_dining() -> void:
 	## Heavy oak 8-seat Portland firehouse crew dining table w/ plates, mugs & benches!
 	# 1. Commercial 6-burner stainless firehouse range + overhead hood + Bunn coffee maker (flush along N galley wall Z=+2.79)
 	var range_pos := Vector3(-15.10, FLOOR2_Y, 3.19)
-	_place(floor2_root, "st9_int_kitchen_range.glb", range_pos, 0.0)
+	_place(_rooms["F2_Galley"], "st9_int_kitchen_range.glb", range_pos, 0.0)
 	_add_solid(_body_f2, Vector3(-15.10, FLOOR2_Y + 0.55, 3.19), Vector3(1.84, 1.10, 0.80))
 
 	# Bunn coffee pot gentle rising steam wisps (CPUParticles3D, strictly culled at 20m!)
-	var coffee_anchor := _group(floor2_root, Vector3(-14.50, FLOOR2_Y + 1.15, 3.15), 0.0)
+	var coffee_anchor := _group(_rooms["F2_Galley"], Vector3(-14.50, FLOOR2_Y + 1.15, 3.15), 0.0)
 	coffee_anchor.name = "FirehouseCoffeeStation"
 	coffee_anchor.set_meta("display_name", "Pour Firehouse Coffee")
-	_add_coffee_steam_particles(floor2_root, Vector3(-14.50, FLOOR2_Y + 1.52, 3.15), "BunnCoffee_SteamWisps")
+	_add_coffee_steam_particles(_rooms["F2_Galley"], Vector3(-14.50, FLOOR2_Y + 1.52, 3.15), "BunnCoffee_SteamWisps")
 	_register_interactive_prop(
 		"coffee_maker", "coffee", "Pour Firehouse Coffee",
 		Vector3(-14.50, _z0 + FLOOR2_Y + 1.15, 3.15),
@@ -490,13 +835,13 @@ func _populate_floor2_center_kitchen_dining() -> void:
 
 	# 2. Kitchen counter island w/ commercial stainless coffee pot & ceramic mugs (adjacent along N galley wall)
 	var isl_pos := Vector3(-13.15, FLOOR2_Y, 3.12)
-	_build_kitchen_island(floor2_root, isl_pos)
+	_build_kitchen_island(_rooms["F2_Galley"], isl_pos)
 	_add_solid(_body_f2, isl_pos + Vector3(0.0, 0.46, 0.0), Vector3(1.74, 0.92, 0.66))
-	_add_coffee_steam_particles(floor2_root, isl_pos + Vector3(-0.38, 1.18, 0.04), "IslandPot_SteamWisps")
+	_add_coffee_steam_particles(_rooms["F2_Galley"], isl_pos + Vector3(-0.38, 1.18, 0.04), "IslandPot_SteamWisps")
 
 	# 3. Heavy oak 8-seat Portland firehouse crew dining table w/ plates, mugs & benches
 	var dt_pos := Vector3(-10.10, FLOOR2_Y, 3.60)
-	_place(floor2_root, "st9_int_dining_table.glb", dt_pos, 0.0)
+	_place(_rooms["F2_Galley"], "st9_int_dining_table.glb", dt_pos, 0.0)
 	# Collider fitted tightly to the oak tabletop so players navigate the gallery cleanly
 	_add_solid(_body_f2, dt_pos + Vector3(0.0, 0.40, 0.0), Vector3(2.50, 0.80, 0.88))
 
@@ -514,12 +859,12 @@ func _populate_floor2_east_dormitory() -> void:
 		var npos: Vector3 = spec["nightstand_pos"] as Vector3
 		var spos: Vector3 = spec["stand_pos"] as Vector3
 
-		var bunk_anchor := _group(floor2_root, bpos, byaw)
+		var bunk_anchor := _group(_rooms["F2_Dorm"], bpos, byaw)
 		bunk_anchor.name = "DormBunk_%d" % bid
 		bunk_anchor.set_meta("display_name", blabel)
 		bunk_anchor.set_meta("bunk_id", bid)
 
-		var bed_inst := _place(floor2_root, "st9_int_bunk_bed.glb", bpos, byaw)
+		var bed_inst := _place(_rooms["F2_Dorm"], "st9_int_bunk_bed.glb", bpos, byaw)
 		if bed_inst != null:
 			bed_inst.set_meta("display_name", blabel)
 		_add_solid(_body_f2, bpos + Vector3(0.0, 0.36, 0.0), Vector3(2.16, 0.72, 1.24))
@@ -527,7 +872,7 @@ func _populate_floor2_east_dormitory() -> void:
 		# Neatly folded PF&R heritage wool throw blanket across foot of bed + crisp crew name card on headboard
 		_decorate_dorm_bunk(bunk_anchor, bcrew, bid)
 
-		_build_nightstand_and_lamp(floor2_root, npos, bid)
+		_build_nightstand_and_lamp(_rooms["F2_Dorm"], npos, bid)
 		_add_solid(_body_f2, npos + Vector3(0.0, 0.28, 0.0), Vector3(0.54, 0.56, 0.54))
 
 		var world_bed_pos := bpos + Vector3(0.0, _z0, 0.0)
@@ -559,12 +904,12 @@ func _add_boec_station_alerting_system() -> void:
 	##   - Bay 2 north brick wall above the 5 personalized turnout lockers
 	var bay2_z := NORTH_WALL_Z + 0.037   # Housing is 0.072 deep: its back sits flush on the brick
 	var bar_specs := [
-		[floor2_root, "BOEC_AlertBar_F2_DormWest",  Vector3(-6.80, FLOOR2_Y + 2.62, 4.59),   0.0, 0.92],
-		[floor2_root, "BOEC_AlertBar_F2_DormEast",  Vector3(-1.95, FLOOR2_Y + 2.68, 4.50),   0.0, 0.96],
-		[floor2_root, "BOEC_AlertBar_F2_Kitchen",   Vector3(-13.15, FLOOR2_Y + 2.62, 2.79),  0.0, 0.92],
+		[_rooms["F2_Dorm"], "BOEC_AlertBar_F2_DormWest",  Vector3(-6.80, FLOOR2_Y + 2.62, 4.59),   0.0, 0.92],
+		[_rooms["F2_Dorm"], "BOEC_AlertBar_F2_DormEast",  Vector3(-1.95, FLOOR2_Y + 2.68, 4.50),   0.0, 0.96],
+		[_rooms["F2_Galley"], "BOEC_AlertBar_F2_Kitchen",   Vector3(-13.15, FLOOR2_Y + 2.62, 2.79),  0.0, 0.92],
 		[floor2_root, "BOEC_AlertBar_F2_Dayroom",   Vector3(-19.26, FLOOR2_Y + 2.52, 3.85), -90.0, 0.88],
 		[floor1_root, "BOEC_AlertBar_F1_Watch",     Vector3(-20.50, FLOOR1_Y + 2.78, 3.66), 180.0, 0.96],
-		[floor1_root, "BOEC_AlertBar_F1_BayDoorIn", Vector3(-16.10, FLOOR1_Y + 2.54, -0.85),  0.0, 0.92],
+		[_rooms["F1_Hall"], "BOEC_AlertBar_F1_BayDoorIn", Vector3(-16.10, FLOOR1_Y + 2.54, -0.85),  0.0, 0.92],
 		[floor1_root, "BOEC_AlertBar_F1_BayDoorOut",Vector3(-16.10, FLOOR1_Y + 2.54, -1.26),180.0, 0.92],
 		[floor1_root, "BOEC_AlertBar_F1_Bay2West", Vector3(-2.65, FLOOR1_Y + 2.42, bay2_z),   0.0, 0.96],
 		[floor1_root, "BOEC_AlertBar_F1_Bay2East", Vector3(-0.05, FLOOR1_Y + 2.42, bay2_z),   0.0, 0.96],
@@ -643,6 +988,7 @@ func _add_warm_ceiling_lights() -> void:
 		l.distance_fade_length = INT_LIGHT_FADE_LENGTH
 		parent.add_child(l)
 		interior_lights.append(l)
+		_interior_light_bases.append({"light": l, "color": l.light_color, "energy": l.light_energy})
 
 
 # =============================================================================
@@ -651,13 +997,19 @@ func _add_warm_ceiling_lights() -> void:
 
 func _build_rolling_chair(parent: Node3D, rel_pos: Vector3, yaw_deg: float) -> void:
 	var g := _group(parent, rel_pos, yaw_deg)
+	var base := Node3D.new()
+	base.name = "CasterBase"
+	g.add_child(base)
 	# 5-star rolling caster base & pneumatic cylinder
-	_cyl(g, Vector3(0.0, 0.24, 0.0), 0.026, 0.36, _mat_steel)
+	_cyl(base, Vector3(0.0, 0.24, 0.0), 0.026, 0.36, _mat_steel)
 	for i in range(5):
 		var a := float(i) * TAU / 5.0
 		var spoke_dir := Vector3(cos(a), 0.0, sin(a))
-		_box(g, spoke_dir * 0.14 + Vector3(0.0, 0.075, 0.0), Vector3(0.28, 0.026, 0.030), _mat_steel, Vector3(0.0, -rad_to_deg(a), 0.0))
-		_cyl(g, spoke_dir * 0.27 + Vector3(0.0, 0.030, 0.0), 0.028, 0.056, _mat_steel)
+		_box(base, spoke_dir * 0.14 + Vector3(0.0, 0.075, 0.0), Vector3(0.28, 0.026, 0.030), _mat_steel, Vector3(0.0, -rad_to_deg(a), 0.0))
+		_cyl(base, spoke_dir * 0.27 + Vector3(0.0, 0.030, 0.0), 0.028, 0.056, _mat_steel)
+	for part in base.get_children():
+		(part as GeometryInstance3D).visibility_range_end = DETAIL_VIS_END
+		(part as GeometryInstance3D).visibility_range_end_margin = ROOM_VIS_MARGIN
 	# Padded leather seat, curved armrests & ergonomic backrest
 	_box(g, Vector3(0.0, 0.46, 0.0), Vector3(0.48, 0.075, 0.46), _mat_leather)
 	_box(g, Vector3(0.0, 0.78, -0.22), Vector3(0.45, 0.48, 0.068), _mat_leather, Vector3(-8.0, 0.0, 0.0))
@@ -695,6 +1047,7 @@ func _add_interior_reflection_probe_and_ceiling_seal() -> void:
 	probe.intensity = 0.65
 	probe.update_mode = ReflectionProbe.UPDATE_ONCE
 	add_child(probe)
+	_probe = probe
 
 	## 2. Seal Floor 2 acoustic ceiling slab cleanly across the West Dayroom & Kitchen Galley
 	##    so there is ZERO studio-set gap above the interior partition walls!
@@ -974,6 +1327,7 @@ const TUBE_SHADER := """
 shader_type spatial;
 uniform float alarm = 0.0;
 uniform float pulse = 0.5;
+uniform float amber_ramp = 0.0;
 varying flat float lit;
 varying flat float seed;
 float hash(float n) { return fract(sin(n * 78.233) * 43758.5453); }
@@ -991,7 +1345,9 @@ void fragment() {
 	hum *= 1.0 - tired * 0.55 * step(0.5, hash(floor(TIME * 17.0)));
 	vec3 white = vec3(1.0, 0.90, 0.74) * 2.6 * hum * (0.94 + 0.12 * hash(seed + 4.0));
 	vec3 red = vec3(1.0, 0.10, 0.05) * (0.35 + 1.5 * pulse);
-	EMISSION = lit * mix(white, red, alarm * 0.88);
+	vec3 amber = vec3(1.0, 0.56, 0.16) * (1.20 + 0.55 * pulse);
+	vec3 alert_col = mix(red, amber, clamp(amber_ramp, 0.0, 1.0));
+	EMISSION = lit * mix(white, alert_col, alarm * 0.90);
 }
 """
 
@@ -1109,7 +1465,7 @@ func _add_floor1_lived_in_props() -> void:
 	g.box(-13.10, 1.82, HALL_NORTH_WALL_Z + 0.014, 1.26, 0.86, 0.028, Color(0.30, 0.18, 0.09))
 	_add_batch(floor1_root, "Floor1_LivedIn_Batch", g.commit(_vertex_color_material()))
 
-	_add_coffee_steam_particles(floor1_root, Vector3(c.x, c.y + 0.74, c.z + 0.04), "DripCoffee_SteamWisps")
+	_add_coffee_steam_particles(_rooms["F1_Hall"], Vector3(c.x, c.y + 0.74, c.z + 0.04), "DripCoffee_SteamWisps")
 
 
 func _mug(g: DetailedBuildingInteriors.Geo, at: Vector3, col: Color) -> void:
@@ -1148,7 +1504,7 @@ func _add_floor2_lived_in_props() -> void:
 		g.box(n.x - 0.13, n.y + 0.572, n.z + 0.16, 0.144, 0.018, 0.184, Color(0.93, 0.91, 0.84))
 		g.box(n.x - 0.135, n.y + 0.590, n.z + 0.15, 0.065, 0.008, 0.13, Color(0.05, 0.05, 0.06))
 		g.cylinder(n.x + 0.15, n.y + 0.558, n.z - 0.14, 0.028, 0.10, 12, Color(0.70, 0.80, 0.84), 0.032)
-	_add_batch(floor2_root, "Floor2_LivedIn_Batch", g.commit(_vertex_color_material()))
+	_add_batch(_rooms["F2_Dorm"], "Floor2_LivedIn_Batch", g.commit(_vertex_color_material()))
 
 
 ## Blueprint and newspaper share one texture and one two-quad mesh.
@@ -1275,7 +1631,9 @@ func _draw_board() -> void:
 		_text(_board_img, rows[i][0], Vector2i(18, y), 2, white)
 		_text(_board_img, String(rows[i][1]).left(24), Vector2i(150, y), 2, _unit_status_color(rows[i][1]))
 	_board_img.fill_rect(Rect2i(18, 120, 444, 1), Color(0.24, 0.30, 0.34))
+	var alert_tag := "NIGHT RED-AMB" if (_alarm_active and _alarm_night_mode) else ("NIGHT MODE" if is_night_alert_mode() else "DAY OPS")
 	_text(_board_img, "%s SHIFT ON DUTY" % current_shift(), Vector2i(18, 130), 2, Color(0.98, 0.80, 0.30))
+	_text(_board_img, alert_tag, Vector2i(296, 130), 2, Color(1.0, 0.58, 0.20) if ("NIGHT" in alert_tag) else Color(0.56, 0.74, 0.84))
 	_text(_board_img, _status_call.left(72), Vector2i(18, 152), 1, Color(0.64, 0.82, 0.92))
 	_draw_turnout_timer()
 	_push_board()
@@ -1284,21 +1642,26 @@ func _draw_board() -> void:
 func _draw_turnout_timer() -> void:
 	if _board_img == null:
 		return
-	_turnout_shown = int(_turnout_sec)
+	var has_recorded := (not _turnout_running) and (_turnout_completed_sec >= 0.0)
+	var disp_sec := int(_turnout_completed_sec) if has_recorded else int(_turnout_sec)
+	_turnout_shown = disp_sec
+	var goal_sec := _turnout_goal_sec
 	_board_img.fill_rect(Rect2i(0, 166, BAY_BOARD_PX.x, BAY_BOARD_PX.y - 166), Color(0.015, 0.020, 0.026))
 	var col := Color(0.26, 0.96, 0.56)
-	if _turnout_shown > TURNOUT_GOAL_SEC:
+	if disp_sec > goal_sec:
 		col = Color(1.0, 0.30, 0.20)
-	elif _turnout_shown > TURNOUT_GOAL_SEC - 20:
+	elif disp_sec > goal_sec - 15:
 		col = Color(1.0, 0.78, 0.22)
-	if not _turnout_running:
+	if not _turnout_running and not has_recorded:
 		col = Color(0.30, 0.42, 0.44)
 	_text(_board_img, "TURNOUT", Vector2i(18, 180), 3, Color(0.90, 0.93, 0.94))
+	var cat_tag := "EMS" if _turnout_is_ems else "FIRE"
 	@warning_ignore("integer_division")
-	_text(_board_img, "GOAL %d:%02d" % [TURNOUT_GOAL_SEC / 60, TURNOUT_GOAL_SEC % 60], Vector2i(18, 212), 2, Color(0.52, 0.62, 0.66))
+	_text(_board_img, "1710 %d:%02d %s" % [goal_sec / 60, goal_sec % 60, cat_tag], Vector2i(18, 212), 2, Color(0.52, 0.62, 0.66))
 	@warning_ignore("integer_division")
-	_text(_board_img, "%02d:%02d" % [_turnout_shown / 60, _turnout_shown % 60], Vector2i(190, 178), 7, col)
-	_text(_board_img, "LIVE" if _turnout_running else "STBY", Vector2i(414, 196), 2, col)
+	_text(_board_img, "%02d:%02d" % [disp_sec / 60, disp_sec % 60], Vector2i(190, 178), 7, col)
+	var badge := "LIVE" if _turnout_running else (("PASS" if disp_sec <= goal_sec else "OVER") if has_recorded else "STBY")
+	_text(_board_img, badge, Vector2i(414, 196), 2, col)
 
 
 func _push_board() -> void:
@@ -1518,6 +1881,12 @@ func _exit_tree() -> void:
 	# _instantiate_glb() (GLB scenes are consumed into floor roots or freed in place there).
 	# Drop our caches and shared refs so PackedScene, Image, ImageTexture and Material resources collect.
 	_scene_cache.clear()
+	_rooms.clear()
+	_interior_light_bases.clear()
+	_weather_ctrl = null
+	_dispatch_mgr = null
+	_pfr_gear = null
+	_probe = null
 	_bunk_beds.clear()
 	_interactive_props.clear()
 	_coffee_steam_emitters.clear()

@@ -16,11 +16,26 @@ extends CanvasLayer
 
 signal panel_toggled(is_open: bool)
 signal water_source_warning(msg: String)
+signal cavitation_warning(msg: String)
+signal low_tank_warning(tank_gal: float, fill_fraction: float, msg: String)
+signal water_hammer_triggered(surge_psi: float, governor_softened: bool)
+signal supply_changeover_changed(state: String, intake_psi: float)
+signal foam_state_changed(enabled: bool, pct: float, tank_gal: float)
 
 const TANK_CAPACITY_GAL: float = 500.0
+const TANK_CAPACITY_MIN_GAL: float = 500.0
+const TANK_CAPACITY_MAX_GAL: float = 750.0           # Pierce Enforcer 500-750 gal onboard booster tank
+const LOW_TANK_WARNING_GAL: float = 125.0            # 25% of 500-gal booster tank
+const LOW_TANK_WARNING_FRAC: float = 0.25
+const LOW_TANK_REARM_FRAC: float = 0.30
 const TANK_FILL_GPM: float = 250.0
+const TANK_ONLY_SAFE_GPM: float = 500.0              # Tank-to-pump safe ceiling before cavitation
+const MIN_INTAKE_PSI_CAVITATION: float = 20.0
 const MAX_PUMP_PSI: float = 250.0
-const MAX_PUMP_GPM: float = 1500.0
+const MAX_SURGE_TOTAL_PSI: float = 320.0             # Relief ceiling during un-governed water-hammer spike
+const WATER_HAMMER_MAX_PSI: float = 90.0
+const GOVERNOR_CHANGEOVER_TAU_S: float = 0.85        # PumpBoss tank->hydrant changeover stabilization tau
+const MAX_PUMP_GPM: float = 1500.0                   # Waterous 1,500 GPM centrifugal fire pump
 const QUICK_CHARGE_PSI: float = 125.0
 const RAMP_PSI_PER_SEC: float = 180.0
 const NEEDLE_SPRING_K: float = 118.0
@@ -29,13 +44,23 @@ const PANEL_INTERACT_RADIUS_M: float = 2.6
 const FALLBACK_PANEL_LOCAL_POS := Vector3(-1.10, 1.35, -1.15)
 const STANDALONE_OUTSET := Vector3(-0.02, 0.0, 0.0)  # The decimated phone rig bulges 12 mm past the faceplate at the header
 const WARNING_NO_SOURCE := "NO WATER SOURCE — OPEN TANK-TO-PUMP OR HYDRANT INTAKE!"
+const WARNING_CAVITATION := "CAVITATION — OPEN HYDRANT SUPPLY / TANK-TO-PUMP!"
+const WARNING_LOW_TANK := "LOW BOOSTER TANK (25% / 125 GAL) — ESTABLISH HYDRANT SUPPLY!"
+const WARNING_WATER_HAMMER := "WATER HAMMER SURGE! CLOSE NOZZLE BAIL SLOWLY!"
+const FOAM_TANK_CAPACITY_GAL: float = 30.0           # Engine 9 A171 30-gal Class-A Silv-Ex foam cell
+const FOAM_DEFAULT_PCT: float = 0.003                # 0.3% exact setting on real Engine 9 A171
+const FOAM_VALID_PCTS: Array[float] = [0.0, 0.003, 0.005, 0.01]
+const FOAM_KNOCKDOWN_MULT: float = 1.35              # 1.35x knockdown efficiency on Class A fires
 const SR_SFX: int = 22050
 
 const DISCHARGE_SPECS: Array[Dictionary] = [
-	{"id": "preconnect_1", "title": "PRECONNECT 1 (RED 1.75\")", "color": Color(0.74, 0.03, 0.03)},
-	{"id": "preconnect_2", "title": "PRECONNECT 2 (BLUE 1.75\")", "color": Color(0.04, 0.22, 0.78)},
+	{"id": "preconnect_1", "title": "PRECONNECT 1 (TEAL 1.75\")", "color": Color(0.06, 0.62, 0.48)},
+	{"id": "preconnect_2", "title": "PRECONNECT 2 (YELLOW 1.75\")", "color": Color(0.92, 0.76, 0.08)},
 	{"id": "discharge_3", "title": "DISCHARGE 3 (GOLD 2.5\")", "color": Color(0.90, 0.60, 0.04)},
 	{"id": "discharge_4", "title": "DISCHARGE 4 (WHITE 2.5\")", "color": Color(0.88, 0.90, 0.93)},
+]
+const AUX_DISCHARGE_IDS: Array[String] = [
+	"preconnect_3", "booster_reel", "rear_attack_175", "rear_attack_250",
 ]
 
 # Panel layout in the pump root's frame (metres)
@@ -132,20 +157,41 @@ const OLED_FONT := {
 	"0": [14, 17, 19, 21, 25, 17, 14], "1": [4, 12, 4, 4, 4, 4, 14], "2": [14, 17, 1, 2, 4, 8, 31],
 	"3": [30, 1, 1, 14, 1, 1, 30], "4": [2, 6, 10, 18, 31, 2, 2], "5": [31, 16, 30, 1, 1, 17, 14],
 	"6": [6, 8, 16, 30, 17, 17, 14], "7": [31, 1, 2, 4, 8, 8, 8], "8": [14, 17, 17, 14, 17, 17, 14],
-	"9": [14, 17, 17, 15, 1, 2, 12], "A": [14, 17, 17, 31, 17, 17, 17], "C": [14, 17, 16, 16, 16, 17, 14],
-	"E": [31, 16, 16, 30, 16, 16, 31], "G": [14, 17, 16, 23, 17, 17, 15], "I": [14, 4, 4, 4, 4, 4, 14],
-	"K": [17, 18, 20, 24, 20, 18, 17], "M": [17, 27, 21, 21, 17, 17, 17], "N": [17, 25, 21, 19, 17, 17, 17],
-	"O": [14, 17, 17, 17, 17, 17, 14], "P": [30, 17, 17, 30, 16, 16, 16], "R": [30, 17, 17, 30, 20, 18, 17],
-	"S": [15, 16, 16, 14, 1, 1, 30], "T": [31, 4, 4, 4, 4, 4, 4], "U": [17, 17, 17, 17, 17, 17, 14],
-	"W": [17, 17, 17, 21, 21, 27, 17],
+	"9": [14, 17, 17, 15, 1, 2, 12], "A": [14, 17, 17, 31, 17, 17, 17], "B": [30, 17, 17, 30, 17, 17, 30],
+	"C": [14, 17, 16, 16, 16, 17, 14], "D": [28, 18, 17, 17, 17, 18, 28], "E": [31, 16, 16, 30, 16, 16, 31],
+	"F": [31, 16, 16, 30, 16, 16, 16], "G": [14, 17, 16, 23, 17, 17, 15], "H": [17, 17, 17, 31, 17, 17, 17],
+	"I": [14, 4, 4, 4, 4, 4, 14], "K": [17, 18, 20, 24, 20, 18, 17], "L": [16, 16, 16, 16, 16, 16, 31],
+	"M": [17, 27, 21, 21, 17, 17, 17], "N": [17, 25, 21, 19, 17, 17, 17], "O": [14, 17, 17, 17, 17, 17, 14],
+	"P": [30, 17, 17, 30, 16, 16, 16], "R": [30, 17, 17, 30, 20, 18, 17], "S": [15, 16, 16, 14, 1, 1, 30],
+	"T": [31, 4, 4, 4, 4, 4, 4], "U": [17, 17, 17, 17, 17, 17, 14], "V": [17, 17, 17, 17, 17, 10, 4],
+	"W": [17, 17, 17, 21, 21, 27, 17], "Y": [17, 17, 10, 4, 4, 4, 4],
+	"-": [0, 0, 0, 31, 0, 0, 0], ".": [0, 0, 0, 0, 0, 12, 12],
+	"%": [25, 25, 2, 4, 8, 19, 19], "/": [1, 2, 4, 4, 8, 16, 0],
 }
 
 # Public Telemetry & State Contract
 var is_panel_open: bool = false
+var tank_capacity_gal: float = TANK_CAPACITY_GAL
 var tank_gal: float = TANK_CAPACITY_GAL
 var master_discharge_psi: float = 125.0
 var intake_psi: float = 0.0
 var total_gpm: float = 0.0
+
+# Authentic Waterous Cavitation, Vacuum & Class-A Foam State (Unit A171)
+var is_cavitating: bool = false
+var intake_vacuum_inhg: float = 0.0                  # 0.0 normally; -15 to -30" Hg under cavitation
+var cavitation_flow_mult: float = 1.0
+var cavitation_alert: String = ""
+var supply_kinked: bool = false
+var supply_line_count: int = 1                       # 1 = single 3" (C=0.8), 2 = siamesed dual 3" (C=0.2)
+var pressure_governor_enabled: bool = true           # Waterous FRC PumpBoss pressure governor / relief valve
+var changeover_state: String = "tank"                # "tank", "stabilizing", "hydrant", "none"
+var water_hammer_psi: float = 0.0                    # Live damped shockwave overpressure (PSI)
+var fog_low_pressure: bool = true                    # true = PF&R 75 PSI LP fog, false = 100 PSI standard fog
+var foam_enabled: bool = false
+var foam_ratio_preset: float = FOAM_DEFAULT_PCT      # 0.3% A171 setting
+var foam_pct: float = 0.0
+var foam_tank_gal: float = FOAM_TANK_CAPACITY_GAL
 
 # Pump Valve & Governor Controls
 var intake_tank_open: bool = true
@@ -160,11 +206,18 @@ var discharge_levers: Dictionary = {
 	"discharge_3": 0.0,
 	"discharge_4": 0.0,
 }
+var aux_discharge_levers: Dictionary = {
+	"preconnect_3": 1.0,
+	"booster_reel": 1.0,
+	"rear_attack_175": 1.0,
+	"rear_attack_250": 1.0,
+}
 
 # References
 var engine9: Engine9Controller = null
 var cab_upgrade: Engine9CabUpgrade = null
 var audio_mgr: SimAudioManager = null
+var hydraulics_engine: Node = null
 
 # Internal Hydraulic Simulation State
 var _discharge_psi: Dictionary = {
@@ -173,11 +226,23 @@ var _discharge_psi: Dictionary = {
 	"discharge_3": 0.0,
 	"discharge_4": 0.0,
 }
+var _aux_discharge_psi: Dictionary = {
+	"preconnect_3": 125.0,
+	"booster_reel": 125.0,
+	"rear_attack_175": 125.0,
+	"rear_attack_250": 125.0,
+}
 var _discharge_gpm: Dictionary = {
 	"preconnect_1": 0.0,
 	"preconnect_2": 0.0,
 	"discharge_3": 0.0,
 	"discharge_4": 0.0,
+}
+var _aux_discharge_gpm: Dictionary = {
+	"preconnect_3": 0.0,
+	"booster_reel": 0.0,
+	"rear_attack_175": 0.0,
+	"rear_attack_250": 0.0,
 }
 var _discharge_flow_hold: Dictionary = {
 	"preconnect_1": 0.0,
@@ -185,12 +250,30 @@ var _discharge_flow_hold: Dictionary = {
 	"discharge_3": 0.0,
 	"discharge_4": 0.0,
 }
+var _aux_flow_hold: Dictionary = {
+	"preconnect_3": 0.0,
+	"booster_reel": 0.0,
+	"rear_attack_175": 0.0,
+	"rear_attack_250": 0.0,
+}
+var _line_last_hydraulics: Dictionary = {}
 var _target_intake_psi: float = 0.0
 var _target_master_psi: float = 125.0
 var _is_refilling_tank: bool = false
 var _last_hydraulics_frame: int = -1
 var _had_source: bool = true
+var _was_cavitating: bool = false
+var _low_tank_warned: bool = false
+var _prev_hydrant_active: bool = false
+var _changeover_bump_psi: float = 0.0
+var _water_hammer_peak_psi: float = 0.0
+var _water_hammer_t: float = -1.0
+var _water_hammer_line_id: String = ""
+var _water_hammer_cd: float = 0.0
 var _warning_cooldown: float = 0.0
+var _cav_warning_cooldown: float = 0.0
+var _cav_phase: float = 0.0
+var _cav_pulse_psi: float = 0.0
 var _telemetry_accum: float = 0.0
 
 # Spring-damped gauge needles
@@ -201,10 +284,13 @@ var _vel_master_psi: float = 0.0
 var _disp_line_psi: Dictionary = {"preconnect_1": 0.0, "preconnect_2": 0.0, "discharge_3": 0.0, "discharge_4": 0.0}
 var _vel_line_psi: Dictionary = {"preconnect_1": 0.0, "preconnect_2": 0.0, "discharge_3": 0.0, "discharge_4": 0.0}
 
-# Mechanical Detent Click Audio
+# Mechanical Detent, Cavitation Rumble & Water-Hammer Audio
 var _click_player: AudioStreamPlayer = null
+var _cav_rumble_player: AudioStreamPlayer = null
 var _wav_detent_heavy: AudioStreamWAV = null
 var _wav_detent_light: AudioStreamWAV = null
+var _wav_cavitation_rumble: AudioStreamWAV = null
+var _wav_water_hammer: AudioStreamWAV = null
 
 # 3D hardware, all under `_hw_root`
 var _hw_root: Node3D = null
@@ -263,11 +349,13 @@ var _ui_scale: float = 0.0              # Canvas units per point, and safe margi
 var _ui_insets := Vector4.ZERO          # units. 0 = nobody has called set_ui_metrics() yet
 var _standalone: bool = false           # On its own faceplate: the phone edition
 
-# HUD: one hint line while stepped up, and a callout beside the hovered control
+# HUD: one hint line while stepped up, cavitation alert banner, and a callout beside the hovered control
 var _panel_root: Control = null
 var _strip: PanelContainer = null
 var _strip_lbl: Label = null
 var _btn_step_back: Button = null
+var _cav_banner: PanelContainer = null
+var _cav_banner_lbl: Label = null
 var _tip: PanelContainer = null
 var _tip_title: Label = null
 var _tip_hint: Label = null
@@ -291,6 +379,8 @@ func setup(engine9_ref: Engine9Controller, cab_ref: Engine9CabUpgrade = null, au
 
 
 func _exit_tree() -> void:
+	if _cav_rumble_player != null and is_instance_valid(_cav_rumble_player):
+		_cav_rumble_player.stop()
 	if is_panel_open:
 		_leave_operator_view()
 		is_panel_open = false
@@ -311,7 +401,23 @@ func _init_steady_state() -> void:
 		_discharge_psi[d_id] = master_discharge_psi * float(discharge_levers.get(d_id, 0.0))
 		_disp_line_psi[d_id] = float(_discharge_psi[d_id])
 		_vel_line_psi[d_id] = 0.0
+	for a_id: String in _aux_discharge_psi.keys():
+		_aux_discharge_psi[a_id] = master_discharge_psi * float(aux_discharge_levers.get(a_id, 0.0))
 	_had_source = _has_water_source()
+	_was_cavitating = false
+	_low_tank_warned = get_tank_fill_fraction() <= LOW_TANK_WARNING_FRAC
+	_prev_hydrant_active = intake_hydrant_open and hydrant_supply_flowing
+	_changeover_bump_psi = 0.0
+	changeover_state = "hydrant" if _prev_hydrant_active else ("tank" if (intake_tank_open and tank_gal > 0.1) else "none")
+	water_hammer_psi = 0.0
+	_water_hammer_peak_psi = 0.0
+	_water_hammer_t = -1.0
+	_water_hammer_line_id = ""
+	_water_hammer_cd = 0.0
+	is_cavitating = false
+	intake_vacuum_inhg = 0.0
+	cavitation_flow_mult = 1.0
+	cavitation_alert = ""
 
 
 # =============================================================================
@@ -346,10 +452,14 @@ func get_prompt_for_player(player_pos: Vector3) -> String:
 	if is_panel_open:
 		return "[E / P / ESC] Step Back From Engine 9 Pump Panel"
 	var status := "%d PSI | %d GAL" % [roundi(master_discharge_psi), roundi(tank_gal)]
-	if not _has_water_source():
+	if is_cavitating:
+		status += " | CAVITATION %.0f\" Hg" % intake_vacuum_inhg
+	elif not _has_water_source():
 		status += " | NO SOURCE"
 	elif intake_hydrant_open and hydrant_supply_flowing:
 		status += " | HYDRANT %d PSI" % roundi(intake_psi)
+	if foam_enabled and foam_tank_gal > 0.01:
+		status += " | FOAM %.1f%%" % (foam_pct * 100.0)
 	return "[E] Operate Engine 9 Pump Panel (%s)" % status
 
 
@@ -380,6 +490,8 @@ func toggle_panel(force_state: int = -1) -> bool:
 		_leave_operator_view()
 	if _panel_root != null:
 		_panel_root.visible = is_panel_open
+	if _cav_banner != null:
+		_cav_banner.visible = is_panel_open and is_cavitating
 	_play_detent(false)
 	panel_toggled.emit(is_panel_open)
 	return is_panel_open
@@ -460,6 +572,8 @@ func quick_charge_attack(close_panel: bool = true) -> Dictionary:
 		intake_psi = _target_intake_psi
 		master_discharge_psi = _target_master_psi
 		_discharge_psi["preconnect_1"] = master_discharge_psi * float(discharge_levers["preconnect_1"])
+		for a_id: String in _aux_discharge_psi.keys():
+			_aux_discharge_psi[a_id] = master_discharge_psi * float(aux_discharge_levers.get(a_id, 0.0))
 	_check_source_warning(true)
 	_push_3d_telemetry()
 	if close_panel and is_panel_open:
@@ -485,30 +599,48 @@ func get_displayed_intake_psi() -> float:
 
 func step_gauge_springs(dt: float) -> void:
 	## Advances the second-order spring-damped needles and turns them over the dial faces.
+	## Compound Master Intake dial tracks -30" Hg vacuum through +400 PSI!
+	## Master & active line needles visibly kick and ring down during water-hammer shockwaves.
 	var safe_dt := clampf(dt, 0.0, 0.05)
 	if safe_dt <= 0.0:
 		return
-	var s := _spring(_disp_intake_psi, _vel_intake_psi, intake_psi, safe_dt)
+	var intake_goal := intake_psi + (_cav_pulse_psi * 0.18 if is_cavitating else 0.0)
+	var hammer_master := water_hammer_psi * 0.85
+	var master_goal := clampf(master_discharge_psi + hammer_master + (_cav_pulse_psi * 0.65 if is_cavitating else 0.0), 0.0, MAX_SURGE_TOTAL_PSI)
+	var s := _spring(_disp_intake_psi, _vel_intake_psi, intake_goal, safe_dt, INTAKE_DIAL_MIN, DIAL_MAX_PSI)
 	_disp_intake_psi = s.x
 	_vel_intake_psi = s.y
-	s = _spring(_disp_master_psi, _vel_master_psi, master_discharge_psi, safe_dt)
+	s = _spring(_disp_master_psi, _vel_master_psi, master_goal, safe_dt, 0.0, DIAL_MAX_PSI)
 	_disp_master_psi = s.x
 	_vel_master_psi = s.y
 	for d_id: String in _disp_line_psi:
-		s = _spring(float(_disp_line_psi[d_id]), float(_vel_line_psi[d_id]), float(_discharge_psi[d_id]), safe_dt)
+		var hammer_line := water_hammer_psi if d_id == _water_hammer_line_id else (water_hammer_psi * 0.35 * float(discharge_levers[d_id]))
+		var l_goal := clampf(float(_discharge_psi[d_id]) + hammer_line + (_cav_pulse_psi * 0.55 * float(discharge_levers[d_id]) if is_cavitating else 0.0), 0.0, MAX_SURGE_TOTAL_PSI)
+		s = _spring(float(_disp_line_psi[d_id]), float(_vel_line_psi[d_id]), l_goal, safe_dt, 0.0, DIAL_MAX_PSI)
 		_disp_line_psi[d_id] = s.x
 		_vel_line_psi[d_id] = s.y
 	_pose_needles()
 
 
-func _spring(shown: float, vel: float, goal: float, dt: float) -> Vector2:
+func _spring(shown: float, vel: float, goal: float, dt: float, min_val: float = 0.0, max_val: float = MAX_PUMP_PSI) -> Vector2:
 	vel += ((goal - shown) * NEEDLE_SPRING_K - vel * NEEDLE_SPRING_DAMP) * dt
-	return Vector2(clampf(shown + vel * dt, 0.0, MAX_PUMP_PSI), vel)
+	return Vector2(clampf(shown + vel * dt, min_val, max_val), vel)
 
 
-func set_hydrant_supply(flowing: bool, incoming_psi: float = 65.0) -> void:
+func set_hydrant_supply(flowing: bool, incoming_psi: float = 65.0, line_count: int = -1) -> void:
 	hydrant_supply_flowing = flowing
 	hydrant_incoming_psi = clampf(incoming_psi, 0.0, 150.0) if flowing else 0.0
+	if line_count >= 0:
+		supply_line_count = clampi(line_count, 1, 2) if flowing else 1
+	elif flowing:
+		var hs := _get_hose_system()
+		if hs != null and hs.has_method("get_connected_supply_line_count"):
+			supply_line_count = clampi(int(hs.call("get_connected_supply_line_count")), 1, 2)
+		else:
+			supply_line_count = maxi(1, supply_line_count)
+	else:
+		supply_line_count = 1
+	_update_supply_changeover(0.0)
 	_compute_targets()
 	_check_source_warning(true)
 	_push_3d_telemetry()
@@ -528,18 +660,26 @@ func set_intake(intake_id: String, is_open: bool) -> void:
 		return
 	if changed:
 		_play_detent(true)
+	_update_supply_changeover(0.0)
 	_compute_targets()
 	_check_source_warning(true)
 	_push_3d_telemetry()
 
 
 func set_discharge(discharge_id: String, open_frac: float) -> void:
-	if not discharge_levers.has(discharge_id):
-		push_warning("PumpPanelController: unknown discharge_id '%s'" % discharge_id)
+	if discharge_levers.has(discharge_id):
+		if absf(float(discharge_levers[discharge_id]) - clampf(open_frac, 0.0, 1.0)) > 0.005:
+			_play_detent(true)
+		_move_discharge(discharge_id, open_frac)
 		return
-	if absf(float(discharge_levers[discharge_id]) - clampf(open_frac, 0.0, 1.0)) > 0.005:
-		_play_detent(true)
-	_move_discharge(discharge_id, open_frac)
+	if aux_discharge_levers.has(discharge_id):
+		if absf(float(aux_discharge_levers[discharge_id]) - clampf(open_frac, 0.0, 1.0)) > 0.005:
+			_play_detent(true)
+		aux_discharge_levers[discharge_id] = clampf(open_frac, 0.0, 1.0)
+		_compute_targets()
+		_push_3d_telemetry()
+		return
+	push_warning("PumpPanelController: unknown discharge_id '%s'" % discharge_id)
 
 
 func set_throttle_psi(target_psi: float) -> void:
@@ -550,7 +690,10 @@ func set_throttle_psi(target_psi: float) -> void:
 
 ## Silent setters behind set_discharge() and set_throttle_psi(). A drag calls them on every mouse event.
 func _move_discharge(discharge_id: String, open_frac: float) -> void:
-	discharge_levers[discharge_id] = clampf(open_frac, 0.0, 1.0)
+	if discharge_levers.has(discharge_id):
+		discharge_levers[discharge_id] = clampf(open_frac, 0.0, 1.0)
+	elif aux_discharge_levers.has(discharge_id):
+		aux_discharge_levers[discharge_id] = clampf(open_frac, 0.0, 1.0)
 	_compute_targets()
 	_push_3d_telemetry()
 
@@ -562,9 +705,11 @@ func _move_throttle(target_psi: float) -> void:
 
 
 func get_discharge_psi(discharge_id: String) -> float:
-	if not _discharge_psi.has(discharge_id):
-		return 0.0
-	return float(_discharge_psi[discharge_id])
+	if _discharge_psi.has(discharge_id):
+		return float(_discharge_psi[discharge_id])
+	if _aux_discharge_psi.has(discharge_id):
+		return float(_aux_discharge_psi[discharge_id])
+	return 0.0
 
 
 func get_all_discharge_pressures() -> Dictionary:
@@ -573,6 +718,10 @@ func get_all_discharge_pressures() -> Dictionary:
 		"preconnect_2": float(_discharge_psi["preconnect_2"]),
 		"discharge_3": float(_discharge_psi["discharge_3"]),
 		"discharge_4": float(_discharge_psi["discharge_4"]),
+		"preconnect_3": float(_aux_discharge_psi["preconnect_3"]),
+		"booster_reel": float(_aux_discharge_psi["booster_reel"]),
+		"rear_attack_175": float(_aux_discharge_psi["rear_attack_175"]),
+		"rear_attack_250": float(_aux_discharge_psi["rear_attack_250"]),
 	}
 
 
@@ -609,31 +758,63 @@ func get_line_psi(discharge_id: String) -> float:
 
 
 func get_line_gpm(discharge_id: String) -> float:
-	return float(_discharge_gpm.get(discharge_id, 0.0))
+	if _discharge_gpm.has(discharge_id):
+		return float(_discharge_gpm[discharge_id])
+	if _aux_discharge_gpm.has(discharge_id):
+		return float(_aux_discharge_gpm[discharge_id])
+	return 0.0
 
 
 ## Marks a line as flowing at its current pressure, for callers that do not drain water through consume_water().
 ## Lapses after 0.18 s like any other flow, so call it every frame while the nozzle is open.
 func set_line_flowing(discharge_id: String, flowing: bool) -> void:
-	if not _discharge_gpm.has(discharge_id):
+	var is_main := _discharge_gpm.has(discharge_id)
+	var is_aux := _aux_discharge_gpm.has(discharge_id)
+	if not is_main and not is_aux:
 		return
+	var prev_gpm := float(_discharge_gpm[discharge_id]) if is_main else float(_aux_discharge_gpm[discharge_id])
 	var psi := get_discharge_psi(discharge_id)
 	var on := flowing and psi >= 0.5
-	_discharge_gpm[discharge_id] = 150.0 * sqrt(psi / 100.0) if on else 0.0
-	_discharge_flow_hold[discharge_id] = 0.18 if on else 0.0
+	var gpm := 0.0
+	if on:
+		var hyd := compute_live_line_hydraulics(discharge_id)
+		gpm = float(hyd.get("flow_gpm", 150.0 * sqrt(psi / 100.0))) * cavitation_flow_mult
+	elif prev_gpm >= 75.0 and _water_hammer_cd <= 0.0:
+		notify_nozzle_bail_closed(discharge_id, prev_gpm, 0.12)
+	if is_main:
+		_discharge_gpm[discharge_id] = gpm
+		_discharge_flow_hold[discharge_id] = 0.18 if on else 0.0
+	else:
+		_aux_discharge_gpm[discharge_id] = gpm
+		_aux_flow_hold[discharge_id] = 0.18 if on else 0.0
 	_recompute_total_gpm()
 
 
-## Back to how the rig leaves the station: full tank, tank-to-pump open, preconnect 1 charged at 125 PSI.
+## Back to how the rig leaves the station: full tank, tank-to-pump open, preconnect 1 charged at 125 PSI,
+## 30-gal Class-A foam cell full and pre-dialed to 0.3% (A171 default, off until engaged).
 func reset_pump() -> void:
-	tank_gal = TANK_CAPACITY_GAL
+	tank_gal = tank_capacity_gal
 	intake_tank_open = true
 	intake_hydrant_open = false
+	supply_kinked = false
+	supply_line_count = 1
+	pressure_governor_enabled = true
+	fog_low_pressure = true
+	foam_enabled = false
+	foam_ratio_preset = FOAM_DEFAULT_PCT
+	foam_pct = 0.0
+	foam_tank_gal = FOAM_TANK_CAPACITY_GAL
 	throttle_psi = QUICK_CHARGE_PSI
 	for d_id: String in discharge_levers:
 		discharge_levers[d_id] = 1.0 if d_id == "preconnect_1" else 0.0
 		_discharge_gpm[d_id] = 0.0
 		_discharge_flow_hold[d_id] = 0.0
+	for a_id: String in aux_discharge_levers:
+		aux_discharge_levers[a_id] = 1.0
+		_aux_discharge_gpm[a_id] = 0.0
+		_aux_flow_hold[a_id] = 0.0
+	_line_last_hydraulics.clear()
+	_sync_hydraulics_foam()
 	_init_steady_state()
 	_recompute_total_gpm()
 	_push_3d_telemetry()
@@ -647,11 +828,380 @@ func get_active_discharge_count() -> int:
 	return n
 
 
+# =============================================================================
+# ENGINE 9 (A171) 500-GAL BOOSTER TANK, GOVERNOR, WATER HAMMER & FOAM API
+# =============================================================================
+
+func get_tank_water_gallons() -> float:
+	## Live onboard Pierce Enforcer booster tank water volume in gallons (default 500.0 gal).
+	## Queried by Engine 9's 19.5-ton suspension & water-slosh dynamics!
+	return clampf(tank_gal, 0.0, maxf(tank_capacity_gal, 1.0))
+
+
+func get_tank_fill_fraction() -> float:
+	## Live onboard booster tank fill fraction 0.0..1.0 for chassis slosh & CG physics.
+	return clampf(tank_gal / maxf(tank_capacity_gal, 1.0), 0.0, 1.0)
+
+
+func get_tank_water_kg() -> float:
+	return get_tank_water_gallons() * HydraulicsAndFoamEngine.WATER_KG_PER_GAL
+
+
+func is_low_tank_warning() -> bool:
+	return get_tank_fill_fraction() <= LOW_TANK_WARNING_FRAC
+
+
+func set_pressure_governor_enabled(enabled: bool) -> void:
+	## Engages or disengages Waterous FRC PumpBoss pressure governor / relief valve.
+	pressure_governor_enabled = enabled
+	var he := _get_hydraulics_engine()
+	if he != null and "pressure_governor_enabled" in he:
+		he.set("pressure_governor_enabled", enabled)
+	_play_detent(false)
+	_oled_shown = []
+	_fit_strip_text()
+	_compute_targets()
+
+
+func is_pressure_governor_enabled() -> bool:
+	return pressure_governor_enabled
+
+
+func set_supply_line_count(count: int) -> void:
+	## 1 = single 3" hydrant supply (C = 0.8), 2 = siamesed dual 3" hydrant supply (C = 0.2).
+	supply_line_count = clampi(count, 1, 2)
+	_compute_targets()
+
+
+func get_supply_line_count() -> int:
+	return _live_supply_line_count()
+
+
+func get_supply_changeover_state() -> String:
+	return changeover_state
+
+
+func get_water_hammer_psi() -> float:
+	return water_hammer_psi
+
+
+func notify_nozzle_bail_closed(discharge_id: String, prev_gpm: float, close_time_s: float = 0.08, line_length_ft: float = -1.0) -> float:
+	## Triggers a realistic damped Joukowsky water-hammer transient (+35 to +90 PSI when slamming a
+	## high-GPM nozzle bail shut rapidly; softened automatically when PumpBoss governor/relief is on).
+	if prev_gpm < 35.0:
+		return 0.0
+	var len_ft := line_length_ft
+	if len_ft <= 0.0:
+		var hs := _get_hose_system()
+		if hs != null and hs.has_method("get_line_length_m"):
+			len_ft = float(hs.call("get_line_length_m", discharge_id)) * HydraulicsAndFoamEngine.FT_PER_M
+		if len_ft <= 1.0:
+			var spec_v: Variant = HydraulicsAndFoamEngine.LINE_SPECS.get(discharge_id, null)
+			len_ft = float((spec_v as Dictionary).get("default_length_ft", 200.0)) if spec_v != null else 200.0
+	var surge := HydraulicsAndFoamEngine.calc_water_hammer_surge_psi(prev_gpm, close_time_s, pressure_governor_enabled, len_ft)
+	if surge <= 0.5:
+		return 0.0
+	var he := _get_hydraulics_engine()
+	if he != null and he.has_method("trigger_water_hammer"):
+		he.call("trigger_water_hammer", prev_gpm, close_time_s, pressure_governor_enabled, len_ft)
+	_water_hammer_peak_psi = clampf(maxf(_water_hammer_peak_psi * 0.35, surge), 0.0, WATER_HAMMER_MAX_PSI)
+	water_hammer_psi = _water_hammer_peak_psi
+	_water_hammer_t = 0.0
+	_water_hammer_line_id = discharge_id
+	_water_hammer_cd = 0.25
+	# Kick spring-damped gauge needles visibly!
+	_vel_master_psi += surge * 4.5
+	if _vel_line_psi.has(discharge_id):
+		_vel_line_psi[discharge_id] = float(_vel_line_psi[discharge_id]) + surge * 6.0
+	_play_water_hammer_sfx(clampf(surge / WATER_HAMMER_MAX_PSI, 0.2, 1.0))
+	water_hammer_triggered.emit(surge, pressure_governor_enabled)
+	if surge >= 35.0 and _warning_cooldown <= 0.0:
+		water_source_warning.emit("%s (+%d PSI)" % [WARNING_WATER_HAMMER, roundi(surge)])
+		_warning_cooldown = 2.0
+	return surge
+
+
+func set_hydraulics_engine(ref: Node) -> void:
+	hydraulics_engine = ref
+	if is_instance_valid(hydraulics_engine) and "pressure_governor_enabled" in hydraulics_engine:
+		hydraulics_engine.set("pressure_governor_enabled", pressure_governor_enabled)
+	_sync_hydraulics_foam()
+
+
+func set_tank_capacity(gal: float) -> void:
+	## Configures Engine 9's onboard Pierce Enforcer booster tank (500-750 gal).
+	tank_capacity_gal = clampf(gal, TANK_CAPACITY_MIN_GAL, TANK_CAPACITY_MAX_GAL)
+	tank_gal = minf(tank_gal, tank_capacity_gal)
+
+
+func set_supply_kinked(kinked: bool) -> void:
+	supply_kinked = kinked
+	_compute_targets()
+
+
+func set_fog_low_pressure(enabled: bool) -> void:
+	fog_low_pressure = enabled
+	var he := _get_hydraulics_engine()
+	if he != null and he.has_method("set_fog_low_pressure"):
+		he.call("set_fog_low_pressure", enabled)
+
+
+func set_foam_enabled(enabled: bool) -> void:
+	foam_enabled = enabled and foam_tank_gal > 0.001
+	foam_pct = foam_ratio_preset if foam_enabled else 0.0
+	_sync_hydraulics_foam()
+	_play_detent(false)
+	_oled_shown = []
+	_fit_strip_text()
+	foam_state_changed.emit(foam_enabled, foam_pct, foam_tank_gal)
+
+
+func set_foam_percentage(pct: float) -> void:
+	## Snaps Class-A Silv-Ex proportioner to 0.0% (off), 0.3% (A171 default), 0.5%, or 1.0%.
+	var clamped := clampf(pct, 0.0, 0.01)
+	var best := 0.0
+	var best_d := INF
+	for v: float in FOAM_VALID_PCTS:
+		var d := absf(clamped - v)
+		if d < best_d:
+			best_d = d
+			best = v
+	foam_pct = best if foam_tank_gal > 0.001 else 0.0
+	foam_enabled = foam_pct > 0.0
+	if foam_enabled:
+		foam_ratio_preset = foam_pct
+	_sync_hydraulics_foam()
+	_play_detent(false)
+	_oled_shown = []
+	_fit_strip_text()
+	foam_state_changed.emit(foam_enabled, foam_pct, foam_tank_gal)
+
+
+func cycle_foam_ratio() -> float:
+	## Cycles Class-A foam: OFF -> 0.3% (A171) -> 0.5% -> 1.0% -> OFF.
+	var idx := 0
+	for i in range(FOAM_VALID_PCTS.size()):
+		if absf(foam_pct - FOAM_VALID_PCTS[i]) < 0.0005:
+			idx = i
+			break
+	var next_pct := FOAM_VALID_PCTS[(idx + 1) % FOAM_VALID_PCTS.size()]
+	set_foam_percentage(next_pct)
+	return foam_pct
+
+
+func get_foam_effectiveness_mult() -> float:
+	## 1.35x Class-A knockdown efficiency while foam proportioning is engaged & concentrate > 0.
+	if foam_enabled and foam_pct > 0.0 and foam_tank_gal > 0.001:
+		return FOAM_KNOCKDOWN_MULT
+	return 1.0
+
+
+func get_nozzle_reaction_lbf(discharge_id: String = "") -> float:
+	## Returns real NFPA nozzle reaction force (lbf):
+	##   - Fog: 0.0505 * Q * sqrt(NP) (~60-75 lbf for 150 GPM 1.75")
+	##   - Smooth-bore: 1.57 * d^2 * NP (~100+ lbf for 2.5")
+	var target_id := discharge_id
+	if target_id == "":
+		var hs := _get_hose_system()
+		if hs != null and hs.has_method("get_held_line_discharge_id"):
+			target_id = String(hs.call("get_held_line_discharge_id"))
+	if target_id != "":
+		if _line_last_hydraulics.has(target_id):
+			return float((_line_last_hydraulics[target_id] as Dictionary).get("nozzle_reaction_lbf", 0.0))
+		var hyd := compute_live_line_hydraulics(target_id)
+		return float(hyd.get("nozzle_reaction_lbf", 0.0))
+	var max_nr := 0.0
+	for k: String in _line_last_hydraulics:
+		max_nr = maxf(max_nr, float((_line_last_hydraulics[k] as Dictionary).get("nozzle_reaction_lbf", 0.0)))
+	return max_nr
+
+
+func get_cavitation_state() -> Dictionary:
+	return {
+		"cavitating": is_cavitating,
+		"intake_psi": intake_psi,
+		"intake_vacuum_inhg": intake_vacuum_inhg,
+		"flow_multiplier": cavitation_flow_mult,
+		"pressure_pulse_psi": _cav_pulse_psi,
+		"supply_kinked": _is_supply_kinked_live(),
+		"alert": cavitation_alert,
+	}
+
+
+func get_hydraulics_summary() -> Dictionary:
+	return {
+		"master_discharge_psi": master_discharge_psi,
+		"intake_psi": intake_psi,
+		"intake_vacuum_inhg": intake_vacuum_inhg,
+		"total_gpm": total_gpm,
+		"tank_gal": tank_gal,
+		"tank_water_gallons": get_tank_water_gallons(),
+		"tank_fill_fraction": get_tank_fill_fraction(),
+		"tank_capacity_gal": tank_capacity_gal,
+		"low_tank_warning": is_low_tank_warning(),
+		"pressure_governor_enabled": pressure_governor_enabled,
+		"changeover_state": changeover_state,
+		"water_hammer_psi": water_hammer_psi,
+		"supply_line_count": _live_supply_line_count(),
+		"siamesed_dual_supply": _live_supply_line_count() >= 2,
+		"cavitating": is_cavitating,
+		"cavitation_alert": cavitation_alert,
+		"cavitation_flow_mult": cavitation_flow_mult,
+		"foam_enabled": foam_enabled,
+		"foam_pct": foam_pct,
+		"foam_tank_gal": foam_tank_gal,
+		"foam_effectiveness_mult": get_foam_effectiveness_mult(),
+		"fog_low_pressure": fog_low_pressure,
+		"active_nozzle_reaction_lbf": get_nozzle_reaction_lbf(),
+		"lines": _line_last_hydraulics.duplicate(true),
+	}
+
+
+func compute_live_line_hydraulics(discharge_id: String, length_m: float = -1.0, elev_delta_m: float = 0.0) -> Dictionary:
+	## Solves exact NFPA PDP = NP + FL + EP + AP for `discharge_id` at live discharge pressure,
+	## live hose length (queried from ModularHoseSystem when `length_m < 0`), live hose-kink
+	## restriction (> 115 deg bend), and live elevation delta.
+	var spec_v: Variant = HydraulicsAndFoamEngine.LINE_SPECS.get(discharge_id, null)
+	if spec_v == null:
+		return {}
+	var spec: Dictionary = spec_v
+	var line_len_m := length_m
+	var kink_sev := 0.0
+	var hs := _get_hose_system()
+	if hs != null:
+		if line_len_m < 0.0 and hs.has_method("get_line_length_m"):
+			line_len_m = float(hs.call("get_line_length_m", discharge_id))
+		if hs.has_method("get_line_kink_info"):
+			var ki: Dictionary = hs.call("get_line_kink_info", discharge_id)
+			kink_sev = clampf(float(ki.get("severity", 0.0)), 0.0, 1.0)
+	if line_len_m <= 0.1:
+		line_len_m = float(spec.get("default_length_ft", 200.0)) * HydraulicsAndFoamEngine.M_PER_FT
+	var d_psi := get_discharge_psi(discharge_id)
+	var hyd_psi := hydrant_incoming_psi if (intake_hydrant_open and hydrant_supply_flowing) else 0.0
+	var n_sup := _live_supply_line_count()
+	var he := _get_hydraulics_engine()
+	if he != null and he.has_method("compute_line_hydraulics"):
+		var np_ovr := -1.0
+		if String(spec["nozzle_type"]) == "fog":
+			np_ovr = float(spec.get("low_pressure_psi", HydraulicsAndFoamEngine.FOG_LOW_PRESSURE_NOZZLE_PSI)) if fog_low_pressure else float(spec.get("standard_fog_psi", HydraulicsAndFoamEngine.FOG_STANDARD_NOZZLE_PSI))
+		var res: Dictionary = he.call("compute_line_hydraulics", discharge_id, d_psi, line_len_m, elev_delta_m, hyd_psi, np_ovr, kink_sev, n_sup)
+		_line_last_hydraulics[discharge_id] = res
+		return res
+	# Standalone fallback (e.g. mobile_lite_main.gd or unit test without HydraulicsAndFoamEngine node)
+	var length_ft := maxf(0.0, line_len_m * HydraulicsAndFoamEngine.FT_PER_M)
+	var elev_ft := elev_delta_m * HydraulicsAndFoamEngine.FT_PER_M
+	var c_coeff := float(spec["c"])
+	var rated_gpm := float(spec["rated_gpm"])
+	var ntype := String(spec["nozzle_type"])
+	var np_target := float(spec["nozzle_psi"])
+	if ntype == "fog":
+		np_target = float(spec.get("low_pressure_psi", HydraulicsAndFoamEngine.FOG_LOW_PRESSURE_NOZZLE_PSI)) if fog_low_pressure else float(spec.get("standard_fog_psi", HydraulicsAndFoamEngine.FOG_STANDARD_NOZZLE_PSI))
+	var kink_flow_mult := lerpf(0.82, 0.18, kink_sev) if kink_sev > 0.001 else 1.0
+	var kink_extra_fl := lerpf(12.0, 75.0, kink_sev) if kink_sev > 0.001 else 0.0
+	var ep := HydraulicsAndFoamEngine.PSI_PER_FT_ELEV * elev_ft
+	var rated_fl := HydraulicsAndFoamEngine.calc_friction_loss_psi(c_coeff, rated_gpm, length_ft)
+	var rated_ap := HydraulicsAndFoamEngine.calc_appliance_loss_psi(float(spec["appliance_loss_psi"]), rated_gpm)
+	var rec_pdp := clampf(np_target + rated_fl + ep + rated_ap, 0.0, HydraulicsAndFoamEngine.MAX_PDP_PSI)
+	var np_deliv := 0.0
+	var q_live := 0.0
+	var fl_live := 0.0
+	if np_target > 0.5 and d_psi > 0.5:
+		var kink_imp := 1.0 / maxf(kink_flow_mult * kink_flow_mult, 0.032) if kink_sev > 0.001 else 1.0
+		var imp := 1.0 + (rated_fl * kink_imp + kink_extra_fl) / np_target
+		np_deliv = maxf(0.0, d_psi - ep) / imp
+		q_live = clampf(rated_gpm * sqrt(np_deliv / np_target), 0.0, float(spec["gpm_max"]) * 1.25)
+		fl_live = HydraulicsAndFoamEngine.calc_friction_loss_psi(c_coeff, q_live, length_ft) + (kink_extra_fl if kink_sev > 0.001 else 0.0)
+	var nr := HydraulicsAndFoamEngine.calc_nozzle_reaction_lbf(ntype, np_deliv, q_live, float(spec["tip_diameter_in"]))
+	var fallback := {
+		"line_id": discharge_id, "pump_psi": d_psi, "length_ft": length_ft,
+		"nozzle_psi_target": np_target, "nozzle_psi_delivered": np_deliv,
+		"flow_gpm": q_live, "friction_loss_psi": fl_live, "elevation_psi": ep,
+		"appliance_loss_psi": 0.0, "recommended_pdp_psi": rec_pdp,
+		"nozzle_reaction_lbf": nr, "two_ff_brace_required": nr >= HydraulicsAndFoamEngine.TWO_FF_BRACE_REACTION_LBF,
+		"kink_severity": kink_sev, "kink_flow_mult": kink_flow_mult,
+		"cavitating": is_cavitating,
+		"foam_effectiveness_mult": get_foam_effectiveness_mult(),
+	}
+	_line_last_hydraulics[discharge_id] = fallback
+	return fallback
+
+
+func _get_hydraulics_engine() -> Node:
+	if is_instance_valid(hydraulics_engine):
+		return hydraulics_engine
+	var p := get_parent()
+	if p != null:
+		var he: Variant = p.get("hydraulics_engine")
+		if is_instance_valid(he) and he is Node:
+			hydraulics_engine = he as Node
+			return hydraulics_engine
+	return null
+
+
+func _get_hose_system() -> Node:
+	var p := get_parent()
+	if p != null:
+		var hs: Variant = p.get("hose_system")
+		if is_instance_valid(hs) and hs is Node:
+			return hs as Node
+	return null
+
+
+func _is_supply_kinked_live() -> bool:
+	if supply_kinked:
+		return true
+	var hs := _get_hose_system()
+	if hs != null and hs.has_method("is_supply_line_kinked"):
+		return bool(hs.call("is_supply_line_kinked"))
+	return false
+
+
+func _live_supply_line_count() -> int:
+	var hs := _get_hose_system()
+	if hs != null and hs.has_method("get_connected_supply_line_count"):
+		var c := int(hs.call("get_connected_supply_line_count"))
+		if c >= 1:
+			supply_line_count = clampi(c, 1, 2)
+			return supply_line_count
+	return clampi(supply_line_count, 1, 2)
+
+
+func _live_elevation_delta_m() -> float:
+	## Real elevation head difference (nozzle/firefighter Y minus Engine 9 pump Y).
+	var p := _get_player()
+	if p != null and p is Node3D and engine9 != null and is_instance_valid(engine9) and engine9.is_inside_tree():
+		var noz_y := (p as Node3D).global_position.y + 1.15
+		var pump_y := get_pump_panel_world_pos().y
+		return noz_y - pump_y
+	return 0.0
+
+
+func _sync_hydraulics_foam() -> void:
+	var he := _get_hydraulics_engine()
+	if he != null:
+		if he.has_method("set_foam_percentage"):
+			he.call("set_foam_percentage", foam_pct)
+		if "foam_tank_gal" in he:
+			he.set("foam_tank_gal", foam_tank_gal)
+
+
 func step_hydraulics(dt: float) -> void:
-	## Advances realistic 180 PSI/s pump pressure sweeps and hydrant tank auto-refill.
+	## Advances realistic 180 PSI/s pump pressure sweeps, tank->hydrant changeover stabilization,
+	## damped water-hammer transients, Waterous cavitation/vacuum (-15 to -30" Hg) physics,
+	## erratic cavitation pulses, low-tank warning at 125 gal (25%), and hydrant tank auto-refill.
 	## Safe to call from headless verification tests as well as _process().
 	if dt <= 0.0:
 		return
+	_cav_phase += dt
+	if _cav_warning_cooldown > 0.0:
+		_cav_warning_cooldown = maxf(0.0, _cav_warning_cooldown - dt)
+	if _water_hammer_cd > 0.0:
+		_water_hammer_cd = maxf(0.0, _water_hammer_cd - dt)
+
+	_step_water_hammer(dt)
+	_update_supply_changeover(dt)
+	_recompute_total_gpm()
+	_evaluate_cavitation_state()
 	_compute_targets()
 	var ramp := RAMP_PSI_PER_SEC * dt
 	intake_psi = move_toward(intake_psi, _target_intake_psi, ramp)
@@ -668,20 +1218,36 @@ func step_hydraulics(dt: float) -> void:
 			if hold <= 0.0:
 				_discharge_gpm[d_id] = 0.0
 
-	# Automatic +250 GPM TANK FILL whenever Hydrant Steamer intake is open & flowing!
-	var hydrant_active := intake_hydrant_open and hydrant_supply_flowing
-	_is_refilling_tank = hydrant_active and tank_gal < (TANK_CAPACITY_GAL - 0.05)
-	if hydrant_active and tank_gal < TANK_CAPACITY_GAL:
-		tank_gal = minf(TANK_CAPACITY_GAL, tank_gal + (TANK_FILL_GPM / 60.0) * dt)
+	for a_id: String in _aux_discharge_psi.keys():
+		var a_lever := float(aux_discharge_levers.get(a_id, 0.0))
+		var a_target := master_discharge_psi * a_lever
+		_aux_discharge_psi[a_id] = move_toward(float(_aux_discharge_psi[a_id]), a_target, ramp)
+		var a_hold := float(_aux_flow_hold[a_id])
+		if a_hold > 0.0:
+			a_hold = maxf(0.0, a_hold - dt)
+			_aux_flow_hold[a_id] = a_hold
+			if a_hold <= 0.0:
+				_aux_discharge_gpm[a_id] = 0.0
+
+	# Automatic +250 GPM TANK FILL whenever Hydrant Steamer intake is open & flowing (and not kinked)!
+	var hydrant_active := intake_hydrant_open and hydrant_supply_flowing and not _is_supply_kinked_live()
+	_is_refilling_tank = hydrant_active and tank_gal < (tank_capacity_gal - 0.05)
+	if hydrant_active and tank_gal < tank_capacity_gal:
+		tank_gal = minf(tank_capacity_gal, tank_gal + (TANK_FILL_GPM / 60.0) * dt)
 
 	_recompute_total_gpm()
+	_check_low_tank_warning()
 	_check_source_warning(false)
+	_check_cavitation_warning()
+	_update_cavitation_rumble_audio(dt)
 
 
 func consume_water(discharge_id: String, dt: float) -> float:
-	## Computes delivered PSI on `discharge_id`, drains booster tank realistically when
-	## running without hydrant supply, refills tank when hydrant intake is open & flowing,
-	## and returns the delivered nozzle PSI!
+	## Computes exact NFPA delivered pressure & flow on `discharge_id` (including friction loss,
+	## elevation head EP, cavitation flow collapse & pulsing), drains booster tank realistically
+	## when running without hydrant supply (~3-4 min at 150-180 GPM on 500-750 gal tank), drains
+	## 30-gal Class-A foam cell when engaged, refills tank when hydrant intake is open & flowing,
+	## and returns the delivered effective PSI!
 	var safe_dt := maxf(dt, 0.0)
 	if not is_inside_tree() or Engine.get_process_frames() == 0:
 		step_hydraulics(safe_dt)
@@ -689,49 +1255,85 @@ func consume_water(discharge_id: String, dt: float) -> float:
 		_last_hydraulics_frame = Engine.get_process_frames()
 		step_hydraulics(safe_dt)
 
-	if not _discharge_psi.has(discharge_id):
+	var is_main := _discharge_psi.has(discharge_id)
+	var is_aux := _aux_discharge_psi.has(discharge_id)
+	if not is_main and not is_aux:
 		return 0.0
 
-	var delivered_psi := float(_discharge_psi[discharge_id])
+	var discharge_psi := float(_discharge_psi[discharge_id]) if is_main else float(_aux_discharge_psi[discharge_id])
 	var has_src := _has_water_source()
 	if not has_src:
 		if _warning_cooldown <= 0.0:
 			water_source_warning.emit(WARNING_NO_SOURCE)
 			_warning_cooldown = 2.5
-		if delivered_psi < 8.0:
-			_discharge_gpm[discharge_id] = 0.0
+		if discharge_psi < 8.0:
+			if is_main:
+				_discharge_gpm[discharge_id] = 0.0
+			else:
+				_aux_discharge_gpm[discharge_id] = 0.0
 			_recompute_total_gpm()
+			_evaluate_cavitation_state()
 			return 0.0
 
-	if delivered_psi < 0.5:
-		_discharge_gpm[discharge_id] = 0.0
+	if discharge_psi < 0.5:
+		if is_main:
+			_discharge_gpm[discharge_id] = 0.0
+		else:
+			_aux_discharge_gpm[discharge_id] = 0.0
 		_recompute_total_gpm()
 		return 0.0
 
-	# Realistic fireground nozzle flow: 150 GPM @ 100 PSI, scaling with sqrt(PSI / 100)
-	var gpm := 150.0 * sqrt(delivered_psi / 100.0)
-	_discharge_gpm[discharge_id] = gpm
-	_discharge_flow_hold[discharge_id] = 0.18
+	# True NFPA line hydraulics (FL = C*(Q/100)^2*(L/100), EP = 0.434*Δh_ft, NR)
+	var elev_m := _live_elevation_delta_m()
+	var hyd := compute_live_line_hydraulics(discharge_id, -1.0, elev_m)
+	var raw_gpm := float(hyd.get("flow_gpm", 150.0 * sqrt(discharge_psi / 100.0)))
+	var gpm := raw_gpm * cavitation_flow_mult
+	if is_main:
+		_discharge_gpm[discharge_id] = gpm
+		_discharge_flow_hold[discharge_id] = 0.18
+	else:
+		_aux_discharge_gpm[discharge_id] = gpm
+		_aux_flow_hold[discharge_id] = 0.18
 
 	var hydrant_active := intake_hydrant_open and hydrant_supply_flowing
 	if hydrant_active:
-		# Unlimited 1,500 GPM hydrant supply + auto tank refill already handled in step_hydraulics()
+		# Hydrant supply + auto tank refill handled in step_hydraulics()
 		pass
 	elif intake_tank_open and tank_gal > 0.1:
 		var gal_used := (gpm / 60.0) * safe_dt
 		tank_gal = maxf(0.0, tank_gal - gal_used)
+		_check_low_tank_warning()
 		if tank_gal <= 0.1:
+			_evaluate_cavitation_state()
 			_compute_targets()
 			if _warning_cooldown <= 0.0:
-				water_source_warning.emit(WARNING_NO_SOURCE)
+				water_source_warning.emit(WARNING_CAVITATION)
+				cavitation_warning.emit(WARNING_CAVITATION)
 				_warning_cooldown = 2.5
 	else:
-		_discharge_gpm[discharge_id] = 0.0
+		if is_main:
+			_discharge_gpm[discharge_id] = 0.0
+		else:
+			_aux_discharge_gpm[discharge_id] = 0.0
 		_recompute_total_gpm()
 		return 0.0
 
+	# Class-A Silv-Ex 30-gal foam cell consumption while foam proportioner is engaged
+	if foam_enabled and foam_pct > 0.0 and foam_tank_gal > 0.0 and gpm > 0.0:
+		var foam_used := (gpm * foam_pct / 60.0) * safe_dt
+		foam_tank_gal = maxf(0.0, foam_tank_gal - foam_used)
+		if foam_tank_gal <= 0.0001:
+			foam_tank_gal = 0.0
+			foam_enabled = false
+			foam_pct = 0.0
+			foam_state_changed.emit(false, 0.0, 0.0)
+		_sync_hydraulics_foam()
+
 	_recompute_total_gpm()
-	return delivered_psi
+	_evaluate_cavitation_state()
+	var kink_scale := clampf(float(hyd.get("kink_flow_mult", 1.0)), 0.18, 1.0)
+	var effective_psi := maxf(0.0, (discharge_psi * kink_scale + (_cav_pulse_psi if is_cavitating else 0.0)) * cavitation_flow_mult)
+	return effective_psi
 
 
 # =============================================================================
@@ -744,21 +1346,178 @@ func _has_water_source() -> bool:
 	return hydrant_active or tank_active
 
 
+func _evaluate_cavitation_state() -> void:
+	## Evaluates Waterous 1,500 GPM pump intake drawdown, vacuum (-15 to -30" Hg) and cavitation.
+	var demand_gpm := 0.0
+	for d_id: String in _discharge_gpm:
+		demand_gpm += float(_discharge_gpm[d_id])
+	for a_id: String in _aux_discharge_gpm:
+		demand_gpm += float(_aux_discharge_gpm[a_id])
+	# Also detect dry-pumping / closed-intake demand when governor & discharge valves are open
+	if demand_gpm <= 1.0 and throttle_psi > 15.0 and not _has_water_source() and get_active_discharge_count() > 0:
+		demand_gpm = 150.0
+	var hyd_psi := hydrant_incoming_psi if hydrant_supply_flowing else 0.0
+	var kinked := _is_supply_kinked_live()
+	var n_sup := _live_supply_line_count()
+	var he := _get_hydraulics_engine()
+	var info: Dictionary = {}
+	if he != null and he.has_method("evaluate_pump_cavitation"):
+		info = he.call("evaluate_pump_cavitation", demand_gpm, hyd_psi, intake_hydrant_open, intake_tank_open, tank_gal, kinked, _cav_phase, n_sup)
+	else:
+		# Exact mirror of HydraulicsAndFoamEngine.evaluate_pump_cavitation for standalone scenes
+		var hyd_active := intake_hydrant_open and hyd_psi > 0.5
+		var tank_active := intake_tank_open and tank_gal > 0.1
+		var cav := false
+		var vac := 0.0
+		var res_psi := hyd_psi if hyd_active else 0.0
+		var mult := 1.0
+		var sev := 0.0
+		if not hyd_active and not tank_active:
+			if demand_gpm > 1.0:
+				cav = true
+				sev = 1.0
+				vac = lerpf(-22.0, INTAKE_DIAL_MIN, clampf(demand_gpm / 300.0, 0.0, 1.0))
+				mult = 0.0
+		elif not hyd_active and tank_active:
+			if demand_gpm > TANK_ONLY_SAFE_GPM:
+				cav = true
+				sev = clampf((demand_gpm - TANK_ONLY_SAFE_GPM) / 400.0, 0.15, 1.0)
+				vac = lerpf(-15.0, INTAKE_DIAL_MIN, sev)
+				mult = clampf(TANK_ONLY_SAFE_GPM / maxf(demand_gpm, 1.0), 0.32, 0.92)
+		else:
+			var base_cap := MAX_PUMP_GPM if n_sup >= 2 else 1150.0
+			var eff_cap := base_cap * (0.28 if kinked else 1.0)
+			var eff_stat := hyd_psi * (0.45 if kinked else 1.0)
+			var drag_scale := 0.55 if n_sup >= 2 else 1.0
+			res_psi = eff_stat - pow(clampf(demand_gpm / maxf(eff_cap, 1.0), 0.0, 1.6), 1.85) * (eff_stat - 6.0) * drag_scale
+			if kinked and demand_gpm > 150.0:
+				cav = true
+				sev = clampf((demand_gpm - 150.0) / 350.0, 0.35, 1.0)
+				vac = lerpf(-15.0, -28.0, sev)
+				res_psi = minf(res_psi, 0.0)
+				mult = lerpf(0.65, 0.28, sev)
+			elif res_psi < MIN_INTAKE_PSI_CAVITATION:
+				cav = true
+				sev = clampf((MIN_INTAKE_PSI_CAVITATION - res_psi) / MIN_INTAKE_PSI_CAVITATION, 0.12, 1.0)
+				vac = lerpf(-15.0, INTAKE_DIAL_MIN, clampf(sev - 0.15, 0.0, 1.0)) if res_psi <= 2.0 else 0.0
+				mult = lerpf(0.88, 0.38, sev)
+		var pulse := ((0.55 * sin(_cav_phase * 23.0) + 0.30 * sin(_cav_phase * 41.0) + 0.15 * cos(_cav_phase * 67.0)) * 24.0 - 12.0) * sev if cav else 0.0
+		info = {
+			"cavitating": cav, "intake_vacuum_inhg": vac,
+			"intake_gauge_reading": vac if vac < -0.1 else maxf(0.0, res_psi),
+			"flow_multiplier": mult, "pressure_pulse_psi": pulse,
+			"alert": WARNING_CAVITATION if cav else "",
+		}
+	is_cavitating = bool(info.get("cavitating", false))
+	intake_vacuum_inhg = float(info.get("intake_vacuum_inhg", 0.0))
+	cavitation_flow_mult = float(info.get("flow_multiplier", 1.0))
+	_cav_pulse_psi = float(info.get("pressure_pulse_psi", 0.0))
+	cavitation_alert = String(info.get("alert", ""))
+	if _cav_banner != null:
+		_cav_banner.visible = is_panel_open and is_cavitating
+
+
+func _step_water_hammer(dt: float) -> void:
+	if _water_hammer_t < 0.0:
+		return
+	_water_hammer_t += dt
+	var env := _water_hammer_peak_psi * exp(-HydraulicsAndFoamEngine.WATER_HAMMER_DECAY_RATE * _water_hammer_t)
+	if env < 0.25:
+		_water_hammer_peak_psi = 0.0
+		water_hammer_psi = 0.0
+		_water_hammer_t = -1.0
+		_water_hammer_line_id = ""
+		return
+	var wave := 0.65 + 0.35 * cos(TAU * HydraulicsAndFoamEngine.WATER_HAMMER_FREQ_HZ * _water_hammer_t)
+	water_hammer_psi = clampf(env * wave, 0.0, WATER_HAMMER_MAX_PSI)
+
+
+func _update_supply_changeover(dt: float) -> void:
+	## Models authentic tank-to-pump -> hydrant-supply changeover pressure stabilization:
+	## positive hydrant intake hits the impeller; with PumpBoss governor engaged, discharge sees a
+	## brief damped stabilization bump (+6..+18 PSI decaying cleanly to governor setpoint).
+	var hydrant_active := intake_hydrant_open and hydrant_supply_flowing
+	var tank_active := intake_tank_open and tank_gal > 0.1
+	var prev_state := changeover_state
+	if hydrant_active and not _prev_hydrant_active:
+		if tank_active and throttle_psi > 10.0:
+			_changeover_bump_psi = clampf(hydrant_incoming_psi * (0.22 if pressure_governor_enabled else 0.65), 6.0, 42.0)
+			changeover_state = "stabilizing"
+		else:
+			changeover_state = "hydrant"
+	elif not hydrant_active and _prev_hydrant_active:
+		if tank_active and throttle_psi > 10.0:
+			_changeover_bump_psi = -12.0
+			changeover_state = "stabilizing"
+		else:
+			_changeover_bump_psi = 0.0
+			changeover_state = "tank" if tank_active else "none"
+	_prev_hydrant_active = hydrant_active
+
+	if dt > 0.0 and absf(_changeover_bump_psi) > 0.05:
+		var tau := GOVERNOR_CHANGEOVER_TAU_S if pressure_governor_enabled else 2.8
+		_changeover_bump_psi *= exp(-dt / tau)
+		if absf(_changeover_bump_psi) <= 0.35:
+			_changeover_bump_psi = 0.0
+
+	if absf(_changeover_bump_psi) <= 0.35:
+		changeover_state = "hydrant" if hydrant_active else ("tank" if tank_active else "none")
+	if changeover_state != prev_state:
+		supply_changeover_changed.emit(changeover_state, intake_psi)
+
+
 func _compute_targets() -> void:
 	var hydrant_active := intake_hydrant_open and hydrant_supply_flowing
 	var has_src := _has_water_source()
-	_target_intake_psi = hydrant_incoming_psi if hydrant_active else 0.0
+	var n_sup := _live_supply_line_count()
+	if is_cavitating and intake_vacuum_inhg < -0.1:
+		_target_intake_psi = clampf(intake_vacuum_inhg, INTAKE_DIAL_MIN, 0.0)
+	elif hydrant_active:
+		var kink_scale := 0.45 if _is_supply_kinked_live() else 1.0
+		var base_cap := MAX_PUMP_GPM if n_sup >= 2 else 1150.0
+		var ratio := clampf(total_gpm / base_cap, 0.0, 1.2)
+		var drag_scale := 0.55 if n_sup >= 2 else 1.0
+		var drawdown := pow(ratio, 1.85) * maxf(0.0, hydrant_incoming_psi * kink_scale - 6.0) * drag_scale
+		_target_intake_psi = clampf(hydrant_incoming_psi * kink_scale - drawdown, INTAKE_DIAL_MIN, 150.0)
+	else:
+		_target_intake_psi = 0.0
 	if not has_src:
 		_target_master_psi = 0.0
 	else:
-		var intake_boost := (_target_intake_psi * 0.25) if hydrant_active else 0.0
-		_target_master_psi = clampf(throttle_psi + intake_boost, 0.0, MAX_PUMP_PSI)
+		# With Waterous PumpBoss governor engaged, discharge stabilizes cleanly onto throttle_psi after changeover;
+		# in manual RPM mode, incoming positive hydrant pressure adds directly to centrifugal discharge!
+		var intake_boost := 0.0
+		if hydrant_active:
+			intake_boost = _changeover_bump_psi if pressure_governor_enabled else (maxf(0.0, _target_intake_psi) * 0.65)
+		elif absf(_changeover_bump_psi) > 0.1:
+			intake_boost = _changeover_bump_psi
+		var base_target := clampf(throttle_psi + intake_boost, 0.0, MAX_PUMP_PSI)
+		if is_cavitating:
+			_target_master_psi = clampf(base_target * lerpf(0.55, 1.0, cavitation_flow_mult) + _cav_pulse_psi * 0.5, 0.0, MAX_PUMP_PSI)
+		else:
+			_target_master_psi = base_target
+
+
+func _check_low_tank_warning() -> void:
+	var fill := get_tank_fill_fraction()
+	var hydrant_active := intake_hydrant_open and hydrant_supply_flowing
+	if fill > LOW_TANK_REARM_FRAC:
+		_low_tank_warned = false
+		return
+	if not hydrant_active and intake_tank_open and tank_gal > 0.1 and fill <= LOW_TANK_WARNING_FRAC and not _low_tank_warned:
+		_low_tank_warned = true
+		low_tank_warning.emit(tank_gal, fill, WARNING_LOW_TANK)
+		if _warning_cooldown <= 0.0:
+			water_source_warning.emit(WARNING_LOW_TANK)
+			_warning_cooldown = 3.0
 
 
 func _recompute_total_gpm() -> void:
 	var sum := 0.0
 	for d_id: String in _discharge_gpm.keys():
 		sum += float(_discharge_gpm[d_id])
+	for a_id: String in _aux_discharge_gpm.keys():
+		sum += float(_aux_discharge_gpm[a_id])
 	if _is_refilling_tank:
 		sum += TANK_FILL_GPM
 	total_gpm = clampf(sum, 0.0, MAX_PUMP_GPM)
@@ -771,6 +1530,16 @@ func _check_source_warning(force_emit: bool) -> void:
 			water_source_warning.emit(WARNING_NO_SOURCE)
 			_warning_cooldown = 2.5
 	_had_source = now_src
+
+
+func _check_cavitation_warning() -> void:
+	if is_cavitating and (not _was_cavitating or _cav_warning_cooldown <= 0.0):
+		cavitation_warning.emit(WARNING_CAVITATION)
+		if _warning_cooldown <= 0.0:
+			water_source_warning.emit(WARNING_CAVITATION)
+			_warning_cooldown = 3.0
+		_cav_warning_cooldown = 3.5
+	_was_cavitating = is_cavitating
 
 
 # =============================================================================
@@ -1116,6 +1885,20 @@ func _handle_key(ke: InputEventKey) -> bool:
 			_cycle_discharge("discharge_3")
 		KEY_6:
 			_cycle_discharge("discharge_4")
+		KEY_7:
+			var cur3 := float(aux_discharge_levers.get("preconnect_3", 0.0))
+			set_discharge("preconnect_3", 0.0 if cur3 > 0.5 else 1.0)
+		KEY_8:
+			var cur_b := float(aux_discharge_levers.get("booster_reel", 0.0))
+			set_discharge("booster_reel", 0.0 if cur_b > 0.5 else 1.0)
+		KEY_F:
+			cycle_foam_ratio()
+		KEY_N:
+			set_fog_low_pressure(not fog_low_pressure)
+			_play_detent(false)
+			_fit_strip_text()
+		KEY_G:
+			set_pressure_governor_enabled(not pressure_governor_enabled)
 		_:
 			return false
 	return true
@@ -1342,8 +2125,94 @@ func _bake_detent_audio() -> void:
 	_click_player = AudioStreamPlayer.new()
 	_click_player.name = "PumpValveDetentAudio"
 	add_child(_click_player)
+	_cav_rumble_player = AudioStreamPlayer.new()
+	_cav_rumble_player.name = "WaterousCavitationRumbleAudio"
+	_cav_rumble_player.volume_db = -42.0
+	add_child(_cav_rumble_player)
 	_wav_detent_heavy = _make_detent_wav(0.055, 175.0, 1480.0, 0.65)
 	_wav_detent_light = _make_detent_wav(0.032, 290.0, 2100.0, 0.45)
+	_wav_cavitation_rumble = _make_cavitation_rumble_wav(1.2)
+	_wav_water_hammer = _make_water_hammer_wav(0.24)
+
+
+func _make_cavitation_rumble_wav(dur: float) -> AudioStreamWAV:
+	## Authentic Waterous impeller cavitation rumble: low 52/84 Hz shudder + gravelly collapsing vapor pops.
+	var count := int(SR_SFX * dur)
+	var bytes := PackedByteArray()
+	bytes.resize(count * 2)
+	var rng := RandomNumberGenerator.new()
+	rng.seed = 9171
+	var lp := 0.0
+	for i in range(count):
+		var t := float(i) / float(SR_SFX)
+		var ph := TAU * t / dur
+		var sub := 0.42 * sin(ph * 62.0) + 0.28 * sin(ph * 101.0) + 0.16 * sin(ph * 17.0)
+		var grit := rng.randf_range(-1.0, 1.0)
+		lp += (grit - lp) * 0.14
+		var pop := grit * 0.85 if rng.randf() > 0.985 else 0.0
+		var s := clampf((sub * 0.55 + lp * 0.45 + pop) * 0.65, -1.0, 1.0)
+		var v := int(s * 32760.0)
+		bytes[i * 2] = v & 0xFF
+		bytes[i * 2 + 1] = (v >> 8) & 0xFF
+	var wav := AudioStreamWAV.new()
+	wav.format = AudioStreamWAV.FORMAT_16_BITS
+	wav.mix_rate = SR_SFX
+	wav.stereo = false
+	wav.loop_mode = AudioStreamWAV.LOOP_FORWARD
+	wav.loop_end = count
+	wav.data = bytes
+	return wav
+
+
+func _make_water_hammer_wav(dur: float) -> AudioStreamWAV:
+	## Deep hydraulic pipe-slam thump + brass manifold ring when a nozzle bail slams shut.
+	var count := int(SR_SFX * dur)
+	var bytes := PackedByteArray()
+	bytes.resize(count * 2)
+	for i in range(count):
+		var t := float(i) / float(SR_SFX)
+		var thud := sin(TAU * 62.0 * t) * exp(-t * 18.0) * 0.78
+		var ring := sin(TAU * 238.0 * t) * exp(-t * 28.0) * 0.34
+		var s := clampf((thud + ring) * 0.85, -1.0, 1.0)
+		var v := int(s * 32760.0)
+		bytes[i * 2] = v & 0xFF
+		bytes[i * 2 + 1] = (v >> 8) & 0xFF
+	var wav := AudioStreamWAV.new()
+	wav.format = AudioStreamWAV.FORMAT_16_BITS
+	wav.mix_rate = SR_SFX
+	wav.stereo = false
+	wav.data = bytes
+	return wav
+
+
+func _play_water_hammer_sfx(intensity: float) -> void:
+	if _click_player == null or _wav_water_hammer == null or not is_inside_tree():
+		return
+	if DisplayServer.get_name() == "headless":
+		return
+	_click_player.stream = _wav_water_hammer
+	_click_player.volume_db = lerpf(-14.0, -3.5, clampf(intensity, 0.0, 1.0))
+	_click_player.pitch_scale = lerpf(1.06, 0.88, clampf(intensity, 0.0, 1.0))
+	_click_player.play()
+
+
+func _update_cavitation_rumble_audio(dt: float) -> void:
+	if _cav_rumble_player == null or _wav_cavitation_rumble == null or not is_inside_tree():
+		return
+	if DisplayServer.get_name() == "headless":
+		return
+	var active := is_cavitating and (is_panel_open or _is_watched())
+	if active:
+		if not _cav_rumble_player.playing:
+			_cav_rumble_player.stream = _wav_cavitation_rumble
+			_cav_rumble_player.play()
+		var target_db := -10.5 if is_panel_open else -18.0
+		_cav_rumble_player.volume_db = move_toward(_cav_rumble_player.volume_db, target_db, dt * 36.0)
+		_cav_rumble_player.pitch_scale = clampf(0.92 + 0.14 * sin(_cav_phase * 7.0), 0.78, 1.15)
+	elif _cav_rumble_player.playing:
+		_cav_rumble_player.volume_db = move_toward(_cav_rumble_player.volume_db, -45.0, dt * 42.0)
+		if _cav_rumble_player.volume_db <= -42.0:
+			_cav_rumble_player.stop()
 
 
 func _make_detent_wav(dur: float, thump_hz: float, ping_hz: float, gain: float) -> AudioStreamWAV:
@@ -1918,7 +2787,10 @@ func _update_leds() -> void:
 			_light(_leds[d_id], Color(0.06, 0.95, 0.32), 2.6)           # Charged
 
 	if intake_tank_open and tank_gal > 0.1:
-		_light(_leds["tank"], Color(0.06, 0.95, 0.30), 2.6)
+		if is_low_tank_warning():
+			_light(_leds["tank"], Color(1.0, 0.42, 0.06), pulse)            # Low tank (<= 25% / 125 gal) warning flash
+		else:
+			_light(_leds["tank"], Color(0.06, 0.95, 0.30), 2.6)
 	else:
 		_light(_leds["tank"], Color(1.0, 0.08, 0.04), pulse if intake_tank_open else 1.8)
 	if hydrant_active:
@@ -1943,7 +2815,9 @@ func _update_leds() -> void:
 func _refresh_oled() -> void:
 	if _oled_img == null:
 		return
-	var now := [roundi(throttle_psi), roundi(master_discharge_psi), roundi(intake_psi), roundi(total_gpm), roundi(tank_gal), _has_water_source()]
+	var foam_tag := roundi(foam_pct * 1000.0) if foam_enabled else 0
+	var live_out_psi := roundi(clampf(master_discharge_psi + water_hammer_psi, 0.0, MAX_SURGE_TOTAL_PSI))
+	var now := [roundi(throttle_psi), live_out_psi, roundi(intake_psi), roundi(total_gpm), roundi(tank_gal), _has_water_source(), is_cavitating, foam_tag, roundi(foam_tank_gal)]
 	if now == _oled_shown:
 		return
 	_oled_shown = now
@@ -1955,18 +2829,24 @@ func _refresh_oled() -> void:
 		_draw_phone_oled(now, cyan, green, amber, red)
 		return
 	_oled_img.fill(Color(0.008, 0.016, 0.024))
-	_oled_text("SET %d PSI" % now[0], 10, 8, 3, cyan)
-	_oled_text("OUT %d PSI" % now[1], 10, 36, 3, red if now[1] < 8 else (amber if now[1] > 170 else green))
-	_oled_img.fill_rect(Rect2i(8, 63, OLED_W - 16, 1), Color(0.14, 0.24, 0.30))
-	if now[5]:
-		_oled_text("IN %d PSI" % now[2], 10, 70, 2, cyan)
-		_oled_text("%d GPM" % now[3], 146, 70, 2, green if now[3] > 0 else cyan)
+	_oled_text("SET %d PSI" % now[0], 10, 6, 3, cyan)
+	_oled_text("OUT %d PSI" % now[1], 10, 33, 3, red if (now[1] < 8 or now[6]) else (amber if now[1] > 170 else green))
+	_oled_img.fill_rect(Rect2i(8, 60, OLED_W - 16, 1), Color(0.14, 0.24, 0.30))
+	if now[6]:
+		var vac_str := "CAVITATION %dHG" % now[2] if now[2] < 0 else "CAVITATION LOW IN"
+		_oled_text(vac_str, 10, 66, 2, red)
+	elif now[5]:
+		_oled_text("IN %d PSI" % now[2], 10, 66, 2, cyan)
+		_oled_text("%d GPM" % now[3], 146, 66, 2, green if now[3] > 0 else cyan)
 	else:
-		_oled_text("NO WATER SOURCE", 10, 70, 2, red)
-	var tank_col := red if now[4] < 90 else green
-	_oled_text("TANK %dG" % now[4], 10, 91, 2, tank_col)
-	_oled_img.fill_rect(Rect2i(146, 92, 98, 12), Color(0.10, 0.16, 0.20))
-	_oled_img.fill_rect(Rect2i(147, 93, int(96.0 * clampf(tank_gal / TANK_CAPACITY_GAL, 0.0, 1.0)), 10), tank_col)
+		_oled_text("NO WATER SOURCE", 10, 66, 2, red)
+	var tank_col := red if get_tank_fill_fraction() <= LOW_TANK_WARNING_FRAC else (amber if get_tank_fill_fraction() <= 0.40 else green)
+	_oled_text("TANK %dG" % now[4], 10, 88, 2, tank_col)
+	if now[7] > 0:
+		_oled_text("F %.1f%% %dG" % [float(now[7]) * 0.1, now[8]], 124, 88, 2, amber)
+	else:
+		_oled_img.fill_rect(Rect2i(146, 89, 98, 12), Color(0.10, 0.16, 0.20))
+		_oled_img.fill_rect(Rect2i(147, 90, int(96.0 * clampf(tank_gal / maxf(tank_capacity_gal, 1.0), 0.0, 1.0)), 10), tank_col)
 	if _oled_img.has_mipmaps():
 		_oled_img.generate_mipmaps()
 	_oled_tex.update(_oled_img)
@@ -1977,18 +2857,20 @@ func _draw_phone_oled(now: Array, cyan: Color, green: Color, amber: Color, red: 
 	var line := Color(0.20, 0.34, 0.42)
 	_oled_img.fill(Color8(0x02, 0x06, 0x0A))
 	_oled_text("SET %d PSI" % now[0], 6, 5, 3, cyan)
-	_oled_text("OUT %d PSI" % now[1], 6, 32, 3, red if now[1] < 8 else (amber if now[1] > 170 else green))
-	if now[5]:
+	_oled_text("OUT %d PSI" % now[1], 6, 32, 3, red if (now[1] < 8 or now[6]) else (amber if now[1] > 170 else green))
+	if now[6]:
+		_oled_text("CAV %dHG" % now[2] if now[2] < 0 else "CAVITATION", 6, 59, 3, red)
+	elif now[5]:
 		_oled_text("IN %d" % now[2], 6, 59, 3, cyan)
 		_oled_img.fill_rect(Rect2i(117, 59, 2, 21), line)
 		_oled_text("%d GPM" % now[3] if now[3] < 1000 else "%dGPM" % now[3], 125, 59, 3, green if now[3] > 0 else cyan)
 	else:
 		_oled_text("NO SOURCE", 6, 59, 3, red)
-	var tank_col := red if now[4] < 90 else green
+	var tank_col := red if get_tank_fill_fraction() <= LOW_TANK_WARNING_FRAC else (amber if get_tank_fill_fraction() <= 0.40 else green)
 	_oled_text("TANK %dG" % now[4], 6, 86, 3, tank_col)
 	_oled_img.fill_rect(Rect2i(174, 86, 76, 21), line)
 	_oled_img.fill_rect(Rect2i(176, 88, 72, 17), Color8(0x02, 0x06, 0x0A))
-	_oled_img.fill_rect(Rect2i(176, 88, int(72.0 * clampf(tank_gal / TANK_CAPACITY_GAL, 0.0, 1.0)), 17), tank_col)
+	_oled_img.fill_rect(Rect2i(176, 88, int(72.0 * clampf(tank_gal / maxf(tank_capacity_gal, 1.0), 0.0, 1.0)), 17), tank_col)
 	if _oled_img.has_mipmaps():
 		_oled_img.generate_mipmaps()
 	_oled_tex.update(_oled_img)
@@ -2063,6 +2945,20 @@ func _build_hud() -> void:
 	_touch_pill.pressed.connect(func() -> void: toggle_panel(0))
 	_panel_root.add_child(_touch_pill)
 
+	# Crisp tactical Waterous cavitation alert banner (visible only during live cavitation)
+	_cav_banner = PanelContainer.new()
+	_cav_banner.name = "CavitationAlertBanner"
+	_cav_banner.grow_horizontal = Control.GROW_DIRECTION_BOTH
+	_cav_banner.set_anchors_and_offsets_preset(Control.PRESET_CENTER_TOP)
+	_cav_banner.offset_top = 18.0
+	_cav_banner.offset_bottom = 18.0
+	_cav_banner.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_cav_banner.visible = false
+	_cav_banner.add_theme_stylebox_override("panel", _make_style(Color(0.32, 0.03, 0.03, 0.92), Color(1.0, 0.28, 0.18, 0.95), 14, 6))
+	_panel_root.add_child(_cav_banner)
+	_cav_banner_lbl = _add_hud_label(_cav_banner, 13, Color(1.0, 0.92, 0.86))
+	_cav_banner_lbl.text = WARNING_CAVITATION
+
 	_tip = PanelContainer.new()
 	_tip.name = "ControlCallout"
 	_tip.mouse_filter = Control.MOUSE_FILTER_IGNORE
@@ -2090,8 +2986,11 @@ func _fit_strip_text() -> void:
 	if _strip_lbl == null:
 		return
 	var wide := not is_inside_tree() or _panel_root.get_viewport_rect().size.x >= 900.0
-	_strip_lbl.text = "DIRECT 3D PUMP PANEL — Drag 3D T-Handles  •  Spin Governor Knob  •  Click Valves  |  [Q] Quick 125  |" if wide \
-		else "Drag handles  •  Turn knob  •  Tap valves"
+	var foam_s := "FOAM %.1f%% (%dG)" % [foam_pct * 100.0, roundi(foam_tank_gal)] if foam_enabled else "FOAM OFF (0.3%)"
+	var fog_s := "75 PSI LP" if fog_low_pressure else "100 PSI"
+	var gov_s := "GOV ON" if pressure_governor_enabled else "RPM MAN"
+	_strip_lbl.text = "ENGINE 9 A171 WATEROUS 1500 GPM — Drag T-Handles  •  Governor  |  [Q] Quick 125  •  [G] %s  •  [F] %s  •  [N] Fog %s  |" % [gov_s, foam_s, fog_s] if wide \
+		else "Drag handles  •  Turn knob  •  [G] %s  •  [F] %s" % [gov_s, foam_s]
 	_btn_step_back.text = "[E / Esc / B] Step Back" if wide else "Step Back"
 	_touch_pill.visible = _touch_ui
 	_btn_step_back.visible = not _touch_ui
@@ -2195,18 +3094,33 @@ func _bounds_on_screen(b: Vector3) -> Rect2:
 func _control_status(id: String) -> String:
 	for spec in DISCHARGE_SPECS:
 		if spec["id"] == id:
-			return "%s — %d%% • %d PSI" % [spec["title"], roundi(float(discharge_levers[id]) * 100.0), roundi(float(_discharge_psi[id]))]
+			var gpm_i := roundi(float(_discharge_gpm.get(id, 0.0)))
+			var hyd: Dictionary = _line_last_hydraulics.get(id, {})
+			var rec := roundi(float(hyd.get("recommended_pdp_psi", 0.0)))
+			var base := "%s — %d%% • %d PSI" % [spec["title"], roundi(float(discharge_levers[id]) * 100.0), roundi(float(_discharge_psi[id]))]
+			if gpm_i > 0:
+				return "%s • %d GPM (PDP %d)" % [base, gpm_i, rec]
+			return base
 	match id:
 		"governor":
-			return "PUMPBOSS GOVERNOR — SET %d • OUT %d PSI" % [roundi(throttle_psi), roundi(master_discharge_psi)]
+			var gov_tag := "GOV" if pressure_governor_enabled else "RPM"
+			var cav_tag := " • CAVITATION!" if is_cavitating else (" • HAMMER +%d!" % roundi(water_hammer_psi) if water_hammer_psi > 3.0 else "")
+			return "PUMPBOSS (%s) — SET %d • OUT %d PSI%s" % [gov_tag, roundi(throttle_psi), roundi(master_discharge_psi + water_hammer_psi), cav_tag]
 		"idle":
 			return "GOVERNOR IDLE — 0 PSI"
 		"max":
 			return "GOVERNOR MAX — 250 PSI"
 		"tank":
-			return "TANK-TO-PUMP — %s • %d GAL" % ["OPEN" if intake_tank_open else "SHUT", roundi(tank_gal)]
+			var low_tag := " • LOW!" if is_low_tank_warning() else ""
+			return "TANK-TO-PUMP — %s • %d / %d GAL%s" % ["OPEN" if intake_tank_open else "SHUT", roundi(tank_gal), roundi(tank_capacity_gal), low_tag]
 		"hydrant":
-			var supply := "%d PSI SUPPLY" % roundi(hydrant_incoming_psi) if hydrant_supply_flowing else "NO SUPPLY LINE"
+			var n_sup := _live_supply_line_count()
+			var sup_tag := "DUAL 3\" C=0.2" if n_sup >= 2 else "3\" SUPPLY"
+			var supply := "%d PSI %s" % [roundi(hydrant_incoming_psi), sup_tag] if hydrant_supply_flowing else "NO SUPPLY LINE"
+			if changeover_state == "stabilizing":
+				supply += " (STABILIZING)"
+			if is_cavitating and intake_vacuum_inhg < -0.5:
+				supply = "%.0f\" Hg VAC — CAVITATION!" % intake_vacuum_inhg
 			return "HYDRANT STEAMER — %s • %s" % ["OPEN" if intake_hydrant_open else "SHUT", supply]
 	return "QUICK 125 — %s" % ("SET" if _is_quick_set() else "ATTACK LINE AT 125 PSI")
 

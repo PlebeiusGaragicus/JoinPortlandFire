@@ -16,7 +16,7 @@ const SR_STREAM: float = 22050.0
 const SR_AMB_STREAM: float = 14700.0
 const SR_SFX: int = 22050
 
-# Engine 9 drivetrain: 12.8 L inline-6 four-stroke diesel + Allison 6-speed automatic
+# Engine 9 drivetrain: Cummins L9 450 HP 8.9 L inline-6 turbo-diesel + Allison 3000 EVS 6-speed automatic
 const RPM_IDLE: float = 680.0
 const RPM_MAX: float = 2150.0
 const RPM_AFTER_SHIFT: float = 1300.0
@@ -91,6 +91,10 @@ var _wav_shutter_click: AudioStreamWAV
 var _wav_objective_chime: AudioStreamWAV
 var _wav_radio_order_ack: AudioStreamWAV
 var _wav_ppv_fan: AudioStreamWAV
+var _wav_hydraulic_rack_loop: AudioStreamWAV
+var _wav_hydraulic_rack_latch: AudioStreamWAV
+var _wav_brake_governor: AudioStreamWAV
+var _wav_tank_baffle: AudioStreamWAV
 
 # Live state fed every frame by main.gd
 var engine_rpm_norm: float = 0.0        # 0.0 idle .. 1.0 full throttle
@@ -119,15 +123,28 @@ var _load_blend: float = 0.0
 var _cab_mix: float = 0.0
 var _wander_t: float = 0.0
 var _boost: float = 0.0
+var _prev_boost: float = 0.0
+var _last_turbo_sigh_ms: int = -100000
 var _jake_armed: bool = false
 var _jake_gain: float = 0.0
 var _last_jake_ms: int = -100000
 var _dryer_t: float = 20.0
+var _prev_speed_mps: float = 0.0
+var _decel_mps2: float = 0.0
+var _stop_peak_decel: float = 0.0
+var _stop_peak_speed: float = 0.0
+var _hard_brake_held_s: float = 0.0
+var _baffle_pending_t: float = -1.0
+var _baffle_pending_intensity: float = 0.0
+var _last_baffle_ms: int = -100000
+var _last_gov_sneeze_ms: int = -100000
+var _air_brake_cycles: int = 0
 
 # V11 foley bank, filled by a worker thread; see _foley_ready()
 var _foley: Dictionary = {}
 var _foley_task: int = -1
 var _foley_loaded: bool = false
+var _diesel_sub_player: AudioStreamPlayer
 var _turbo_player: AudioStreamPlayer
 var _jake_player: AudioStreamPlayer
 var _horn_player: AudioStreamPlayer
@@ -136,6 +153,11 @@ var _breath_player: AudioStreamPlayer
 var _pump_player: AudioStreamPlayer
 var _water_player: AudioStreamPlayer
 var _ppv_player: AudioStreamPlayer
+var _rack_hydraulic_player: AudioStreamPlayer
+
+var _rack_hydraulic_active: bool = false
+var _rack_hydraulic_gain: float = 0.0
+var _rack_hydraulic_timer: float = 0.0
 
 var _ppv_active: bool = false
 var _ppv_dist_m: float = 999.0
@@ -171,6 +193,10 @@ var _wind_lp: float = 0.0
 var _thunder_timer: float = 14.0
 var _thunder_env: float = 0.0
 var _thunder_lp: float = 0.0
+var _urban_lp: float = 0.0
+var _urban_sway_ph: float = 0.0
+var _steam_hp_prev: float = 0.0
+var _steam_sizzle_env: float = 0.0
 var _was_moving_fast: bool = false
 var _last_brake_ms: int = 0
 
@@ -212,7 +238,30 @@ func _ready() -> void:
 
 
 func _exit_tree() -> void:
-	_foley_ready(true)   # the worker must not outlive this node
+	set_process(false)
+	# Wait for the foley worker to finish without spawning child nodes during teardown
+	if _foley_task >= 0:
+		WorkerThreadPool.wait_for_task_completion(_foley_task)
+		_foley_task = -1
+	_foley_loaded = false
+	_amb_pb = null
+	if is_instance_valid(_amb_player):
+		_amb_player.stop()
+		_amb_player.stream = null
+	var players: Array[AudioStreamPlayer] = [
+		_idle_player, _load_player, _beep_player, _siren_player,
+		_ppv_player, _rack_hydraulic_player, _diesel_sub_player, _turbo_player,
+		_jake_player, _horn_player, _vibralert_player, _breath_player,
+		_pump_player, _water_player,
+	]
+	for p in players:
+		if is_instance_valid(p):
+			p.stop()
+			p.stream = null
+	for sp in _sfx_players:
+		if is_instance_valid(sp):
+			sp.stop()
+			sp.stream = null
 
 
 func _randf_fast() -> float:
@@ -244,6 +293,9 @@ func _setup_players() -> void:
 
 	_ppv_player = _add_loop_player("PPV_Fan_Blower_Loop", _wav_ppv_fan, "Master")
 	_ppv_player.playback_type = AudioServer.PLAYBACK_TYPE_STREAM
+
+	_rack_hydraulic_player = _add_loop_player("Ziamatic_Hydraulic_Rack_Loop", _wav_hydraulic_rack_loop, "Master")
+	_rack_hydraulic_player.playback_type = AudioServer.PLAYBACK_TYPE_STREAM
 
 
 func _setup_engine_players() -> void:
@@ -393,12 +445,15 @@ func _make_wav(samples: PackedFloat32Array) -> AudioStreamWAV:
 	wav.format = AudioStreamWAV.FORMAT_16_BITS
 	wav.mix_rate = SR_SFX
 	wav.stereo = false
+	var n := samples.size()
 	var bytes := PackedByteArray()
-	bytes.resize(samples.size() * 2)
-	for i in range(samples.size()):
-		var v := int(clampf(samples[i], -1.0, 1.0) * 32760.0)
-		bytes[i * 2] = v & 0xFF
-		bytes[i * 2 + 1] = (v >> 8) & 0xFF
+	bytes.resize(n * 2)
+	for i in range(n):
+		var raw := samples[i]
+		var fin := raw if is_finite(raw) else 0.0
+		var safe := clampf(0.92 * tanh(fin / 0.92), -0.95, 0.95)
+		var v := clampi(roundi(safe * 32760.0), -31122, 31122)
+		bytes.encode_s16(i * 2, v)
 	wav.data = bytes
 	return wav
 
@@ -438,23 +493,26 @@ func _bake_all_sfx_wavs() -> void:
 		s_jp[i] = (sin(TAU * (115.0 - t * 480.0) * t) * 0.75 + rng.randf_range(-0.2, 0.2)) * exp(-t * 24.0) * 0.70
 	_wav_jump = _make_wav(s_jp)
 
-	# 4. Air-Brake Exhaust "PSSSHHH!" (450ms: valve pop -> full-pressure jet -> bleed-down)
-	var n_ab := int(SR_SFX * 0.45)
+	# 4. Pierce Enforcer Pneumatic Air-Brake Exhaust "PSSSHHH!" (580ms: brass quick-release snap -> 120 PSI jet -> bleed-down)
+	var n_ab := int(SR_SFX * 0.58)
 	var s_ab := PackedFloat32Array(); s_ab.resize(n_ab)
 	var hp_prev := 0.0
 	lp = 0.0
+	var ab_mid := 0.0
 	for i in range(n_ab):
 		var t := float(i) / float(SR_SFX)
-		var env := minf(1.0, t / 0.004) * (1.0 if t < 0.09 else exp(-(t - 0.09) * 9.0)) * minf(1.0, (0.45 - t) / 0.05)
+		var u := t / 0.58
+		var env := minf(1.0, t / 0.004) * (1.0 if t < 0.13 else exp(-(t - 0.13) * 7.2)) * minf(1.0, (0.58 - t) / 0.055)
 		var n := rng.randf_range(-1.0, 1.0)
-		var hp := n - hp_prev * 0.86
+		var hp := n - hp_prev * 0.88
 		hp_prev = n
-		# The jet dulls as reservoir pressure drops
-		var a := lerpf(0.85, 0.35, t / 0.45)
+		# High-pressure dry-air jet narrows and drops pitch smoothly as brake chamber pressure vents
+		var a := lerpf(0.88, 0.24, clampf(u * 1.12, 0.0, 1.0))
 		lp += (hp - lp) * a
-		var pop := sin(TAU * 105.0 * t) * exp(-t * 60.0) * 0.45
-		s_ab[i] = lp * env * 0.50 + pop
-	_wav_airbrake = _make_wav(s_ab)
+		ab_mid += (n - ab_mid) * lerpf(0.32, 0.10, u)
+		var pop := (sin(TAU * 118.0 * t) * 0.55 + sin(TAU * 1840.0 * t) * 0.28) * exp(-t * 72.0)
+		s_ab[i] = (lp * 0.78 + ab_mid * 0.24) * env + pop * 0.52
+	_wav_airbrake = _make_wav(_normalize_samples(s_ab, 0.84))
 
 	# 4b. Wiper Blade Rubber Swish (soft 380ms band-passed squeegee with slight rubber stutter)
 	var n_wp := int(SR_SFX * 0.38)
@@ -533,12 +591,23 @@ func _bake_all_sfx_wavs() -> void:
 	_wav_radio_order_ack = _bake_radio_order_ack_wav(rng)
 	# 15. V13-B5 Seamless Honda 4-Stroke PPV Blower Hum + Rushing Air Loop (1.60s, peak <= 0.80)
 	_wav_ppv_fan = _bake_ppv_fan_loop_wav(rng)
+	# 16. Ziamatic Quic-Lift Hydraulic Drop-Down Ladder Rack DC Pump Loop + Detent Latch Clunk
+	_wav_hydraulic_rack_loop = _bake_hydraulic_rack_loop_wav(rng)
+	_wav_hydraulic_rack_latch = _bake_hydraulic_rack_latch_wav(rng)
+	# 17. Bendix Air-Brake Governor Quick-Release Sneeze ("PSSSHH!") on hard brake release
+	_wav_brake_governor = _bake_brake_governor_sneeze_wav(rng)
+	# 18. 500-Gallon NFPA 1901 Baffled Booster Tank Water Surge Thump on hard emergency stops
+	_wav_tank_baffle = _bake_tank_baffle_thump_wav(rng)
 
 
 func _normalize_samples(samples: PackedFloat32Array, target_peak: float) -> PackedFloat32Array:
 	var top := 0.00001
-	for v in samples:
-		top = maxf(top, absf(v))
+	for i in range(samples.size()):
+		var raw := samples[i]
+		if not is_finite(raw):
+			samples[i] = 0.0
+		else:
+			top = maxf(top, absf(raw))
 	var scale := clampf(target_peak / top, 0.0, 8.0)
 	var edge := mini(64, samples.size() / 6)
 	for i in range(samples.size()):
@@ -547,7 +616,7 @@ func _normalize_samples(samples: PackedFloat32Array, target_peak: float) -> Pack
 			v *= float(i) / float(edge)
 		elif samples.size() - 1 - i < edge:
 			v *= float(samples.size() - 1 - i) / float(edge)
-		samples[i] = clampf(v, -AMB_PEAK_LIMIT, AMB_PEAK_LIMIT)
+		samples[i] = clampf(AMB_PEAK_LIMIT * tanh(v / AMB_PEAK_LIMIT), -AMB_PEAK_LIMIT, AMB_PEAK_LIMIT)
 	return samples
 
 
@@ -790,6 +859,148 @@ func _bake_ppv_fan_loop_wav(rng: RandomNumberGenerator) -> AudioStreamWAV:
 	return wav
 
 
+func _bake_hydraulic_rack_loop_wav(rng: RandomNumberGenerator) -> AudioStreamWAV:
+	## Seamless 1.20 s 12V DC Ziamatic Quic-Lift electric-over-hydraulic ladder rack pump whine + fluid bypass.
+	var dur := 1.20
+	var n := int(round(float(SR_SFX) * dur))
+	var xfade := int(round(float(SR_SFX) * 0.18))
+	var total_n := n + xfade
+	var fluid := PackedFloat32Array()
+	fluid.resize(total_n)
+	var hi := 0.0
+	var lo := 0.0
+	for i in range(total_n):
+		var wn := rng.randf_range(-1.0, 1.0)
+		hi += (wn - hi) * 0.52
+		lo += (hi - lo) * 0.14
+		fluid[i] = (hi - lo) * 1.15
+	for i in range(xfade):
+		var a := (float(i) + 0.5) / float(xfade) * PI * 0.5
+		fluid[i] = fluid[i] * sin(a) + fluid[n + i] * cos(a)
+
+	# Whole-cycle harmonics of f0 = 1 / 1.20 s = 0.833333 Hz for 100% seamless DC hydraulic gear-pump loop
+	var f0 := float(SR_SFX) / float(n)
+	var s := PackedFloat32Array()
+	s.resize(n)
+	for i in range(n):
+		var ph := TAU * f0 * float(i) / float(SR_SFX)
+		# DC motor armature (~285 Hz = 342*f0) + gear-pump tooth whine (~570 Hz, ~855 Hz, ~1140 Hz)
+		var motor := sin(ph * 342.0) * 0.42 + sin(ph * 684.0 + 0.4) * 0.28 + sin(ph * 1026.0 + 1.1) * 0.15 + sin(ph * 1368.0 + 0.7) * 0.08
+		# Low hydraulic cylinder pressure pulse (~47.5 Hz = 57*f0) + subtle actuator load ripple
+		var gear := sin(ph * 57.0) * 0.22 + sin(ph * 114.0 + 0.8) * 0.14
+		var ripple := 0.92 + 0.08 * sin(ph * 12.0)
+		s[i] = (motor * 0.58 + gear * 0.34 + fluid[i] * 0.38) * ripple
+
+	var mean := 0.0
+	for v in s:
+		mean += v
+	mean /= float(n)
+	var top := 0.00001
+	for i in range(n):
+		s[i] -= mean
+		top = maxf(top, absf(s[i]))
+	var scale := clampf(0.76 / top, 0.0, 8.0)
+	for i in range(n):
+		s[i] = clampf(s[i] * scale, -0.82, 0.82)
+	var wav := _make_wav(s)
+	_make_loop(wav, 0.0)
+	return wav
+
+
+func _bake_hydraulic_rack_latch_wav(rng: RandomNumberGenerator) -> AudioStreamWAV:
+	## 280 ms Ziamatic hydraulic valve pressure-relief chirp + heavy steel ladder-rack lock detent clunk.
+	var dur := 0.28
+	var n := int(SR_SFX * dur)
+	var s := PackedFloat32Array()
+	s.resize(n)
+	var bp_hi := 0.0
+	var bp_lo := 0.0
+	for i in range(n):
+		var t := float(i) / float(SR_SFX)
+		var wn := rng.randf_range(-1.0, 1.0)
+		bp_hi += (wn - bp_hi) * 0.58
+		bp_lo += (bp_hi - bp_lo) * 0.18
+		var clunk := (
+			sin(TAU * 135.0 * t) * 0.62
+			+ sin(TAU * 380.0 * t) * 0.44
+			+ sin(TAU * 1180.0 * t) * 0.28
+			+ sin(TAU * 2420.0 * t) * 0.16
+		) * exp(-t * 36.0)
+		var relief := (bp_hi - bp_lo) * minf(1.0, t / 0.006) * exp(-t * 16.0) * 0.55
+		s[i] = clunk + relief
+	return _make_wav(_normalize_samples(s, 0.80))
+
+
+func _bake_brake_governor_sneeze_wav(rng: RandomNumberGenerator) -> AudioStreamWAV:
+	## Authentic Bendix quick-release / air-brake governor sneeze ("POP-PSSSHH!", 440 ms):
+	## crisp brass relay unloader snap -> high-pressure dry-air burst -> tight sweeping bleed-down.
+	var dur := 0.44
+	var n := int(SR_SFX * dur)
+	var s := PackedFloat32Array()
+	s.resize(n)
+	var hp_prev := 0.0
+	var lp := 0.0
+	var mid := 0.0
+	for i in range(n):
+		var t := float(i) / float(SR_SFX)
+		var u := t / dur
+		var wn := rng.randf_range(-1.0, 1.0)
+		var hp := wn - hp_prev * 0.90
+		hp_prev = wn
+		# Brass relay valve quick pop at onset (t = 0..18 ms)
+		var pop := (
+			sin(TAU * 145.0 * t) * 0.62
+			+ sin(TAU * 780.0 * t) * 0.34
+			+ sin(TAU * 2150.0 * t) * 0.26
+		) * exp(-t * 88.0)
+		# High-velocity dry-air exhaust jet narrows rapidly as brake chamber vents
+		var jet_env := minf(1.0, t / 0.0035) * (1.0 if t < 0.075 else exp(-(t - 0.075) * 9.5)) * minf(1.0, (dur - t) / 0.045)
+		lp += (hp - lp) * lerpf(0.92, 0.26, clampf(u * 1.18, 0.0, 1.0))
+		mid += (wn - mid) * lerpf(0.36, 0.12, u)
+		# Subtle double-flutter sneeze tail on the Bendix diaphragm
+		var flutter := 0.90 + 0.10 * sin(TAU * 52.0 * t)
+		s[i] = (lp * 0.84 + mid * 0.20) * jet_env * flutter + pop * 0.58
+	return _make_wav(_normalize_samples(s, 0.84))
+
+
+func _bake_tank_baffle_thump_wav(rng: RandomNumberGenerator) -> AudioStreamWAV:
+	## Subtle 500-gallon (1,893 kg) NFPA 1901 baffled poly booster tank water-surge thump on hard emergency stops:
+	## muffled hydraulic low-frequency bulkhead slam (38-92 Hz) + muted liquid slosh + damped baffle rebound (~270 ms later).
+	var dur := 0.92
+	var n := int(SR_SFX * dur)
+	var s := PackedFloat32Array()
+	s.resize(n)
+	var lp1 := 0.0
+	var lp2 := 0.0
+	var slosh_lp := 0.0
+	var ph1 := 0.0
+	var ph2 := 0.0
+	for i in range(n):
+		var t := float(i) / float(SR_SFX)
+		var wn := rng.randf_range(-1.0, 1.0)
+		lp1 += (wn - lp1) * 0.045
+		lp2 += (lp1 - lp2) * 0.032
+		slosh_lp += (wn - slosh_lp) * 0.12
+		# Primary forward water surge slamming the front poly tank bulkhead (pitch drops 78 -> 38 Hz)
+		var f1 := lerpf(38.0, 78.0, exp(-t * 14.0))
+		ph1 = fmod(ph1 + TAU * f1 / float(SR_SFX), TAU)
+		var env1 := minf(1.0, t / 0.018) * exp(-t * 8.2)
+		var impact1 := (sin(ph1) * 0.88 + sin(ph1 * 2.0) * 0.28 + lp2 * 1.45) * env1
+		# Damped secondary baffle rebound ~275 ms later
+		var impact2 := 0.0
+		if t >= 0.275:
+			var t2 := t - 0.275
+			var f2 := lerpf(42.0, 66.0, exp(-t2 * 12.0))
+			ph2 = fmod(ph2 + TAU * f2 / float(SR_SFX), TAU)
+			var env2 := minf(1.0, t2 / 0.022) * exp(-t2 * 7.4)
+			impact2 = (sin(ph2) * 0.50 + sin(ph2 * 2.0) * 0.14 + lp2 * 0.72) * env2 * 0.52
+		# Muted turbulent water swirl rushing through the internal poly baffle ports
+		var slosh_env := sin(PI * clampf(t / 0.86, 0.0, 1.0)) * exp(-t * 2.2)
+		var swirl := (slosh_lp - lp1) * slosh_env * 0.22
+		s[i] = impact1 + impact2 + swirl
+	return _make_wav(_normalize_samples(s, 0.82))
+
+
 static func get_wav_peak(wav: AudioStreamWAV) -> float:
 	if wav == null or wav.data.is_empty():
 		return 0.0
@@ -829,10 +1040,38 @@ func play_air_brake_release() -> void:
 	if _last_brake_ms > 0 and now - _last_brake_ms < 1400:
 		return
 	_last_brake_ms = now
+	_air_brake_cycles += 1
+	if _air_brake_cycles >= 3:
+		_air_brake_cycles = 0
+		_dryer_t = minf(_dryer_t, randf_range(3.5, 8.0))
 	_play_sfx(_wav_airbrake, -10.0 if engine_inside_cab else -6.5, randf_range(0.95, 1.05))
 
 func play_airbrake() -> void:
 	play_air_brake_release()
+
+func play_brake_governor_sneeze() -> void:
+	## Crisp Bendix quick-release / governor exhaust ("pssshh") when releasing a hard service-brake application.
+	var now := Time.get_ticks_msec()
+	if now - _last_gov_sneeze_ms < 1200 or (now - _last_brake_ms < 950 and _last_brake_ms > 0):
+		return
+	_last_gov_sneeze_ms = now
+	_air_brake_cycles += 1
+	if _air_brake_cycles >= 3:
+		_air_brake_cycles = 0
+		_dryer_t = minf(_dryer_t, randf_range(3.0, 7.5))
+	_play_sfx(_wav_brake_governor, -11.5 if engine_inside_cab else -7.8, randf_range(0.94, 1.07))
+
+func play_tank_baffle_thump(intensity: float = 0.8) -> void:
+	## Subtle 500-gallon baffled poly booster tank water-surge thump behind the cab bulkhead on hard emergency stops.
+	var now := Time.get_ticks_msec()
+	if now - _last_baffle_ms < 3000:
+		return
+	_last_baffle_ms = now
+	var k := clampf(intensity if is_finite(intensity) else 0.8, 0.25, 1.0)
+	var base_db := lerpf(-13.5, -7.2, k) if engine_inside_cab else lerpf(-17.5, -11.0, k)
+	_play_sfx(_wav_tank_baffle, base_db, randf_range(0.93, 1.05))
+	if engine_inside_cab:
+		trigger_haptic(0.0, 0.34 * k, 0.14)
 
 func play_wiper_swish() -> void:
 	_play_sfx(_wav_wiper, -21.0, randf_range(0.92, 1.06))
@@ -852,6 +1091,21 @@ func play_collision_bump(intensity: float = 1.0) -> void:
 func play_hydraulic_spread() -> void:
 	## Holmatro Jaws of Life hydraulic pump whine + steel pop.
 	_play_sfx(_wav_hydraulic_spread, -6.5, randf_range(0.97, 1.03))
+
+func play_hydraulic_rack_whine(active: bool = true) -> void:
+	## Right-side Ziamatic Quic-Lift hydraulic drop-down ladder rack DC pump whine.
+	## Supports toggle (true/false), per-frame state calls, or one-shot pulse (auto-releases cleanly after 6.0 s).
+	if active:
+		var was_active := _rack_hydraulic_active
+		_rack_hydraulic_active = true
+		_rack_hydraulic_timer = 6.0
+		if not was_active:
+			_play_sfx(_wav_hydraulic_rack_latch, -13.0, randf_range(1.12, 1.20))
+	else:
+		if _rack_hydraulic_active:
+			_rack_hydraulic_active = false
+			_rack_hydraulic_timer = 0.0
+			_play_sfx(_wav_hydraulic_rack_latch, -8.5 if engine_inside_cab else -6.5, randf_range(0.94, 1.04))
 
 func play_ecg_beep(hr_bpm: float = 78.0) -> void:
 	## Crisp Lifepak 15 EMS cardiac monitor QRS beep; pitch reflects heart-rate urgency.
@@ -963,36 +1217,74 @@ func render_ambience_test_block(frames: int, delta: float = 0.016) -> PackedFloa
 
 func update_state(e9_speed_mps: float, e9_throttle: float, e9_driven: bool, e9_1p: bool,
 				  dist_to_e9: float, rain_f: float, fly_speed_mps: float, is_flying: bool) -> void:
-	var abs_spd := absf(e9_speed_mps)
-	engine_reverse = e9_driven and e9_speed_mps < -0.35
+	var safe_spd := e9_speed_mps if is_finite(e9_speed_mps) else 0.0
+	var safe_thr := e9_throttle if is_finite(e9_throttle) else 0.0
+	var abs_spd := absf(safe_spd)
+	engine_reverse = e9_driven and safe_spd < -0.35
 	engine_inside_cab = e9_driven and e9_1p
-	_update_drivetrain(e9_speed_mps, e9_throttle, e9_driven, minf(get_process_delta_time(), 0.1))
+	_update_drivetrain(safe_spd, safe_thr, e9_driven, minf(get_process_delta_time(), 0.1))
 
-	# Air-brake exhaust when Engine 9 comes to a stop
-	if abs_spd > 3.5:
+	# Air-brake exhaust when Engine 9 comes to a stop + subtle 500-gallon tank baffle surge on hard emergency stops
+	if abs_spd > 2.8:
 		_was_moving_fast = true
 	elif _was_moving_fast and abs_spd < 0.35:
 		_was_moving_fast = false
 		if e9_driven:
 			play_air_brake_release()
+			if _stop_peak_decel >= 4.8 and _stop_peak_speed >= 4.8:
+				_baffle_pending_t = 0.12
+				_baffle_pending_intensity = clampf((_stop_peak_decel - 4.2) / 6.0, 0.38, 1.0)
+		_stop_peak_decel = 0.0
+		_stop_peak_speed = 0.0
+		_hard_brake_held_s = 0.0
 
 	if e9_driven:
 		engine_audible_gain = 0.66 if e9_1p else 0.85
 	else:
 		# Spatial distance falloff from Engine 9 idle diesel!
-		engine_audible_gain = clampf(1.0 - dist_to_e9 / 34.0, 0.0, 1.0) * 0.55
+		var safe_dist := dist_to_e9 if is_finite(dist_to_e9) else 999.0
+		engine_audible_gain = clampf(1.0 - safe_dist / 34.0, 0.0, 1.0) * 0.55
 
-	weather_rain = clampf(rain_f, 0.0, 1.0)
-	superman_speed_norm = clampf(fly_speed_mps / 75.0, 0.0, 1.0) if is_flying else 0.0
+	weather_rain = clampf(rain_f if is_finite(rain_f) else 0.0, 0.0, 1.0)
+	var safe_fly := fly_speed_mps if is_finite(fly_speed_mps) else 0.0
+	superman_speed_norm = clampf(safe_fly / 75.0, 0.0, 1.0) if is_flying else 0.0
 
 
 func _update_drivetrain(speed: float, throttle: float, driven: bool, dt: float) -> void:
+	var safe_dt := maxf(dt, 0.001)
 	var spd := absf(speed)
+	var prev_spd := absf(_prev_speed_mps)
+	var inst_decel := maxf(0.0, (prev_spd - spd) / safe_dt)
+	_decel_mps2 = lerpf(_decel_mps2, inst_decel, 1.0 - exp(-safe_dt * 12.0))
+	_prev_speed_mps = speed
+
 	# Pedal against the direction of travel is the service brake, not engine load
 	var braking := (speed > 0.5 and throttle < 0.0) or (speed < -0.5 and throttle > 0.0)
+	var hard_braking := driven and spd > 0.8 and (braking or _decel_mps2 > 3.4)
 	engine_throttle = 0.0 if braking else clampf(absf(throttle), 0.0, 1.0)
 	_shift_t = maxf(0.0, _shift_t - dt)
 
+	# Track hard brake duration & peak emergency-stop deceleration for governor release sneeze + 500-gal tank baffle thump
+	if hard_braking:
+		_hard_brake_held_s += dt
+		_stop_peak_decel = maxf(_stop_peak_decel, _decel_mps2)
+		_stop_peak_speed = maxf(_stop_peak_speed, spd)
+	else:
+		if driven and _hard_brake_held_s >= 0.28 and spd >= 0.45 and _decel_mps2 < 1.8:
+			# Hard service-brake release while rolling: crisp Bendix air-brake governor sneeze ("pssshh!")
+			play_brake_governor_sneeze()
+			if _stop_peak_decel >= 6.8 and _stop_peak_speed >= 7.0:
+				_baffle_pending_t = 0.14
+				_baffle_pending_intensity = clampf((_stop_peak_decel - 5.5) / 5.5, 0.35, 0.90)
+			_stop_peak_decel = 0.0
+			_stop_peak_speed = 0.0
+		_hard_brake_held_s = 0.0
+		if spd > 1.0 and engine_throttle > 0.20:
+			_stop_peak_decel = 0.0
+			_stop_peak_speed = 0.0
+
+	var prev_gear := _gear
+	var downshifted := false
 	var target := RPM_IDLE
 	if speed < -0.35:
 		_gear = 0
@@ -1003,6 +1295,7 @@ func _update_drivetrain(speed: float, throttle: float, driven: bool, dt: float) 
 			_shift_t = SHIFT_TIME
 		while _gear > 0 and spd < GEAR_MPS[_gear] - 0.9:   # hysteresis: no gear hunting
 			_gear -= 1
+		downshifted = _gear < prev_gear
 		var lo := GEAR_MPS[_gear]
 		var hi := GEAR_MPS[_gear + 1] if _gear < GEAR_MPS.size() - 1 else TOP_GEAR_MPS
 		var frac := (spd - lo) / (hi - lo)
@@ -1012,13 +1305,20 @@ func _update_drivetrain(speed: float, throttle: float, driven: bool, dt: float) 
 			target += engine_throttle * 380.0 * clampf(1.0 - frac, 0.0, 1.0)
 	target = clampf(target, RPM_IDLE, RPM_MAX)
 
-	# Lifting off after a pull at road speed drops the compression brake in
-	if engine_throttle > 0.35:
+	# Allison 3000 EVS auto-downshift rev-match + Jacobs C-Brake engine-retarder chatter on downshift deceleration
+	if downshifted and driven and engine_throttle < 0.12 and spd > 4.6 and (braking or _decel_mps2 > 1.6):
+		_engine_rpm = maxf(_engine_rpm, minf(RPM_MAX, target + 160.0))
+		_trigger_jake_brake_burst(1550, 1.06)
+
+	# Lifting off after a pull at road speed (or braking down from response speed) drops the Jake brake in
+	if engine_throttle > 0.30 or (driven and spd > JAKE_MIN_MPS):
 		_jake_armed = true
 	elif engine_throttle < 0.05 and _jake_armed:
-		_jake_armed = false
-		if driven and speed > JAKE_MIN_MPS:
+		if driven and (speed > JAKE_MIN_MPS or (braking and spd > 8.5)):
+			_jake_armed = false
 			play_jake_brake()
+		elif spd < 5.0:
+			_jake_armed = false
 
 	var shifting := _shift_t > 0.0
 	_engine_rpm = lerpf(_engine_rpm, target, 1.0 - exp(-dt * (13.0 if shifting else 6.0)))
@@ -1034,8 +1334,26 @@ func _process(delta: float) -> void:
 	_update_engine_audio(delta)
 	_update_custom_siren(delta)
 	_update_ppv_audio(dt)
+	_update_rack_hydraulic_audio(dt)
 	_update_foley_loops(dt)
 	_fill_ambience_stream(delta)
+
+
+func _update_rack_hydraulic_audio(dt: float) -> void:
+	if _rack_hydraulic_player == null:
+		return
+	if _rack_hydraulic_active:
+		_rack_hydraulic_timer -= dt
+		if _rack_hydraulic_timer <= 0.0:
+			_rack_hydraulic_active = false
+	var target := (0.52 if engine_inside_cab else 0.92) if _rack_hydraulic_active else 0.0
+	var rate := 8.5 if target > _rack_hydraulic_gain else 6.0
+	_rack_hydraulic_gain = lerpf(_rack_hydraulic_gain, target, 1.0 - exp(-dt * rate))
+	if _rack_hydraulic_gain < 0.0005 and target <= 0.0:
+		_rack_hydraulic_gain = 0.0
+	# Realistic 12V hydraulic motor pitch rises under load and sags cleanly on spin-down
+	var pitch := lerpf(0.84, 1.04, clampf(_rack_hydraulic_gain / 0.92, 0.0, 1.0))
+	_drive_loop(_rack_hydraulic_player, _rack_hydraulic_gain, -9.5, pitch)
 
 
 func _update_ppv_audio(dt: float) -> void:
@@ -1077,6 +1395,11 @@ func _update_engine_audio(delta: float) -> void:
 	var level := _engine_gain * lerpf(0.75, 1.0, maxf(_engine_load, engine_rpm_norm * 0.5))
 	_drive_loop(_idle_player, level * cos(_load_blend * PI * 0.5), _idle_trim_db, idle_pitch)
 	_drive_loop(_load_player, level * sin(_load_blend * PI * 0.5) * lerpf(0.55, 1.0, _engine_load), _load_trim_db, load_pitch)
+	if _foley_loaded and _diesel_sub_player != null:
+		# Multi-harmonic Cummins X12/L9 inline-6 sub-firing rumble locked strictly to engine RPM
+		var sub_pitch := clampf(_engine_rpm / IDLE_LOOP_RPM + wander * 0.5, 0.70, 3.35)
+		var sub_gain := level * lerpf(0.55, 1.0, _engine_load)
+		_drive_loop(_diesel_sub_player, sub_gain, -10.5, sub_pitch)
 	_update_engine_extras(dt)
 
 	if engine_reverse != _beep_player.playing:
@@ -1098,26 +1421,45 @@ func _update_engine_audio(delta: float) -> void:
 
 
 func _update_engine_extras(dt: float) -> void:
+	# Pending 500-gallon tank baffle water surge delayed naturally by ~0.12 s behind brake arrest
+	if _baffle_pending_t >= 0.0:
+		_baffle_pending_t -= dt
+		if _baffle_pending_t <= 0.0:
+			_baffle_pending_t = -1.0
+			play_tank_baffle_thump(_baffle_pending_intensity)
+
 	if not _foley_loaded:
 		return
-	# Turbo: lags the throttle, needs both fuel and revs, and dumps quickly on lift-off
-	var boost_target := _engine_load * smoothstep(0.12, 0.70, engine_rpm_norm)
-	_boost = lerpf(_boost, boost_target, 1.0 - exp(-dt * (1.3 if boost_target > _boost else 3.5)))
-	_drive_loop(_turbo_player, _engine_gain * pow(_boost, 1.6), -17.0, 0.62 + 0.70 * _boost)
+	# Cummins L9 Holset VGT Turbocharger: spools smoothly under throttle/RPM and sighs on sharp boost lift-off
+	_prev_boost = _boost
+	var boost_target := _engine_load * smoothstep(0.08, 0.68, engine_rpm_norm)
+	_boost = lerpf(_boost, boost_target, 1.0 - exp(-dt * (1.7 if boost_target > _boost else 3.9)))
+	var turbo_trim := -15.2 if engine_inside_cab else -12.0
+	_drive_loop(_turbo_player, _engine_gain * pow(_boost, 1.42), turbo_trim, 0.60 + 0.82 * _boost)
 
-	# Back on the throttle cancels the Jake brake
-	if _jake_player.playing:
+	if _prev_boost > 0.46 and engine_throttle < 0.08 and _boost < _prev_boost and _engine_gain > 0.15:
+		var now_ts := Time.get_ticks_msec()
+		if now_ts - _last_turbo_sigh_ms > 2200:
+			_last_turbo_sigh_ms = now_ts
+			var sigh_db := linear_to_db(clampf(_engine_gain * _prev_boost, 0.08, 1.0)) - (13.0 if engine_inside_cab else 9.5)
+			_play_foley("turbo_sigh", sigh_db, clampf(0.88 + 0.24 * _prev_boost, 0.85, 1.18))
+
+	# Back on the throttle cancels the Jake brake; while active, pitch tracks live RPM smoothly
+	if is_instance_valid(_jake_player) and _jake_player.playing:
 		if engine_throttle > 0.10:
 			_jake_gain = move_toward(_jake_gain, 0.0, dt * 8.0)
 			if _jake_gain <= 0.0:
 				_jake_player.stop()
-		_jake_player.volume_db = linear_to_db(maxf(_jake_gain * _engine_gain, 0.0001)) - 3.0
+		else:
+			var target_jake_pitch := clampf(_engine_rpm / 1680.0, 0.68, 1.24)
+			_jake_player.pitch_scale = lerpf(_jake_player.pitch_scale, target_jake_pitch, 1.0 - exp(-dt * 7.0))
+		_jake_player.volume_db = linear_to_db(maxf(_jake_gain * _engine_gain, 0.0001)) - (4.5 if engine_inside_cab else 2.6)
 
-	# The air dryer purges now and then while the compressor tops up the tanks at idle
+	# The Bendix AD-9 air dryer purges now and then while the compressor tops up the tanks at idle
 	if engine_rpm_norm < 0.06 and _engine_gain > 0.05:
 		_dryer_t -= dt
 		if _dryer_t <= 0.0:
-			_dryer_t = randf_range(28.0, 60.0)
+			_dryer_t = randf_range(26.0, 56.0)
 			play_air_dryer_sneeze()
 
 
@@ -1203,6 +1545,8 @@ func _render_ambience_block(frames: int, delta: float) -> void:
 	var do_canopy := rain_f > 0.005 and _rain_canopy_w > 0.01
 	var do_fire := fire_audio_level > 0.004
 	var do_thunder := _thunder_env > 0.01
+	var do_urban := ambient_traffic_gain > 0.01
+	var do_simple_steam := do_fire and _water_gain > 0.05
 
 	var wind_g := 0.07 + superman_speed_norm * 0.56
 	var wind_cut := lerpf(0.035, 0.24, superman_speed_norm)
@@ -1212,12 +1556,15 @@ func _render_ambience_block(frames: int, delta: float) -> void:
 	var canopy_gain := _rain_canopy_w * rain_f
 	var fire_gain := fire_audio_level * 0.62
 	var thunder_gain := _thunder_env * 2.8
+	var urban_gain := clampf(ambient_traffic_gain, 0.0, 1.0) * (0.045 if engine_inside_cab else 0.11)
+	var steam_gain := fire_audio_level * _water_gain * 0.42
 
 	# Precompute thresholds & hoist DSP state into stack locals (ultra-low CPU <= 10 ms/sec!)
 	var cab_drop_thr := 1.0 - (0.0008 + 0.0055 * rain_f)
 	var conc_splat_thr := 1.0 - (0.0012 + 0.0070 * rain_f)
 	var canopy_drip_thr := 1.0 - (0.0005 + 0.0024 * rain_f)
 	var fire_pop_thr := 1.0 - (0.0006 + 0.0050 * fire_audio_level)
+	var steam_spit_thr := 1.0 - (0.0020 + 0.0080 * _water_gain)
 	var knee := 0.62
 	var headroom := AMB_PEAK_LIMIT - knee
 
@@ -1225,6 +1572,10 @@ func _render_ambience_block(frames: int, delta: float) -> void:
 	var pb0 := _pink_b0
 	var pb1 := _pink_b1
 	var wlp := _wind_lp
+	var ulp := _urban_lp
+	var usway := _urban_sway_ph
+	var shp := _steam_hp_prev
+	var ssiz := _steam_sizzle_env
 	var rhp := _rain_hp_prev
 	var rsplat := _rain_splat_env
 	var rlp_cab := _rain_lp_cab
@@ -1259,6 +1610,14 @@ func _render_ambience_block(frames: int, delta: float) -> void:
 
 		wlp = wlp * wind_keep + w * wind_cut
 		var s := pink * 0.10 + wlp * wind_g
+
+		if do_urban:
+			# Distant Portland SE Hawthorne / I-84 urban traffic wash
+			usway += 0.00009
+			if usway > TAU:
+				usway -= TAU
+			ulp += (pink - ulp) * 0.045
+			s += ulp * (0.78 + 0.22 * sin(usway)) * urban_gain
 
 		if do_conc:
 			# Crisp concrete/asphalt splatter: high-pass sheen + micro-splash impulses
@@ -1316,17 +1675,28 @@ func _render_ambience_block(frames: int, delta: float) -> void:
 			fp1 = pop
 			s += (fr2 * 2.3 * draft + fmid * 0.24 + pop * 0.48) * fire_gain
 
+		if do_simple_steam:
+			# Superheated 1700:1 knockdown steam sizzle & droplet spit when 150 GPM stream strikes active flames
+			var st_hp := w - shp * 0.91
+			shp = w
+			if w > steam_spit_thr:
+				ssiz = minf(1.0, ssiz + 0.62)
+			ssiz *= 0.925
+			s += (st_hp * (0.46 + ssiz * 0.64) + pink * 0.18) * steam_gain
+
 		if do_thunder:
 			tlp = tlp * 0.978 + w * 0.022
 			s += tlp * thunder_gain
 
-		# C1 soft-knee peak limiter strictly bounded < 0.84 (< 0.85 even in float32, zero hard clipping!)
-		if s > knee:
+		# Smooth tanh soft-clipping limiter strictly bounded < AMB_PEAK_LIMIT + NaN guard (zero harsh clipping!)
+		if not is_finite(s):
+			s = 0.0
+		elif s > knee:
 			var ex := s - knee
-			s = knee + headroom * (ex / (headroom + ex))
+			s = knee + headroom * tanh(ex / headroom)
 		elif s < -knee:
 			var ex := -s - knee
-			s = -knee - headroom * (ex / (headroom + ex))
+			s = -knee - headroom * tanh(ex / headroom)
 		buf[i] = s
 		var al := s if s >= 0.0 else -s
 		if al > peak:
@@ -1336,6 +1706,10 @@ func _render_ambience_block(frames: int, delta: float) -> void:
 	_pink_b0 = pb0
 	_pink_b1 = pb1
 	_wind_lp = wlp
+	_urban_lp = ulp
+	_urban_sway_ph = usway
+	_steam_hp_prev = shp
+	_steam_sizzle_env = ssiz
 	_rain_hp_prev = rhp
 	_rain_splat_env = rsplat
 	_rain_lp_cab = rlp_cab
@@ -1370,14 +1744,18 @@ func play_air_horn(active: bool) -> void:
 
 
 func play_jake_brake() -> void:
-	## Engine compression brake bark. Also fires by itself when the throttle is released above 12 m/s.
+	## Engine compression brake bark. Also fires by itself when the throttle is released above 12 m/s or on downshift decel.
+	_trigger_jake_brake_burst(3200, 1.0)
+
+
+func _trigger_jake_brake_burst(cooldown_ms: int, pitch_boost: float) -> void:
 	var now := Time.get_ticks_msec()
-	if now - _last_jake_ms < 3500 or not _foley_ready(true):
+	if now - _last_jake_ms < cooldown_ms or not _foley_ready(true) or not is_instance_valid(_jake_player):
 		return
 	_last_jake_ms = now
 	_jake_gain = 1.0
-	_jake_player.pitch_scale = clampf(_engine_rpm / 1700.0, 0.75, 1.2)
-	_jake_player.volume_db = linear_to_db(maxf(_engine_gain, 0.0001)) - 3.0
+	_jake_player.pitch_scale = clampf((_engine_rpm / 1680.0) * pitch_boost, 0.72, 1.24)
+	_jake_player.volume_db = linear_to_db(maxf(_engine_gain, 0.0001)) - (4.5 if engine_inside_cab else 2.6)
 	_jake_player.play()
 
 
@@ -1494,6 +1872,7 @@ func _foley_ready(wait: bool) -> bool:
 	WorkerThreadPool.wait_for_task_completion(_foley_task)
 	_foley_task = -1
 	_foley_loaded = true
+	_diesel_sub_player = _add_loop_player("Engine9_Cummins_Sub", _foley["diesel_sub"], ENGINE_BUS)
 	_turbo_player = _add_loop_player("Engine9_Turbo", _foley["turbo"], ENGINE_BUS)
 	_jake_player = _add_loop_player("Engine9_Jake_Brake", _foley["jake"], ENGINE_BUS)
 	_horn_player = _add_loop_player("Engine9_Air_Horn", _foley["horn"], "Master")
@@ -1538,12 +1917,13 @@ func _update_scba(dt: float) -> void:
 		if _breath_player.volume_db < -60.0:
 			_breath_player.stop()
 
-	# Low-air alarm: the regulator rattles hardest while air flows in
+	# NFPA 1981 EoSTI low-air Vibralert (<33% cylinder pressure): rattles hardest while air flows in
 	var alarm := 0.0
-	if breathing and _scba_air_pct < 25.0:
-		alarm = 1.0 if _breath_phase < 0.40 else 0.40
-	_vibralert_gain = move_toward(_vibralert_gain, alarm, dt * 7.0)
-	_drive_loop(_vibralert_player, _vibralert_gain, -12.0, 1.0)
+	if breathing and _scba_air_pct <= 33.0:
+		var sev := clampf(1.0 - _scba_air_pct / 33.0, 0.25, 1.0)
+		alarm = (1.0 if _breath_phase < 0.42 else 0.38) * sev
+	_vibralert_gain = move_toward(_vibralert_gain, alarm, dt * 8.0)
+	_drive_loop(_vibralert_player, _vibralert_gain, -11.0, lerpf(0.96, 1.08, _vibralert_gain))
 
 
 func _play_breath(clip: String, vol_db: float) -> void:
@@ -1559,8 +1939,9 @@ func _play_breath(clip: String, vol_db: float) -> void:
 
 func _bake_foley_bank() -> void:
 	_foley = {
-		"turbo": _bake_turbo(), "jake": _bake_jake(), "dryer": _bake_dryer(), "horn": _bake_horn(),
-		"scba_in": _bake_scba_in(), "scba_out": _bake_scba_out(), "vibralert": _bake_vibralert(),
+		"diesel_sub": _bake_diesel_sub(), "turbo": _bake_turbo(), "turbo_sigh": _bake_turbo_sigh(),
+		"jake": _bake_jake(), "dryer": _bake_dryer(),
+		"horn": _bake_horn(), "scba_in": _bake_scba_in(), "scba_out": _bake_scba_out(), "vibralert": _bake_vibralert(),
 		"scba_click": _bake_scba_click(), "turnout": _bake_turnout(), "cough": _bake_cough(),
 		"hit_drywall": _bake_hit_drywall(), "hit_wood": _bake_hit_wood(), "hit_glass": _bake_hit_glass(),
 		"hit_metal": _bake_hit_metal(), "hit_masonry": _bake_hit_masonry(), "collapse": _bake_collapse(),
@@ -1569,73 +1950,135 @@ func _bake_foley_bank() -> void:
 	}
 
 
+func _bake_diesel_sub() -> AudioStreamWAV:
+	## Cummins L9 450 HP 8.9 L inline-6 turbo-diesel firing layer at exact IDLE_LOOP_RPM (680 RPM = 34.0 Hz firing).
+	## Exact 3.0 s loop = 34 crank revolutions = 102 inline-6 firing pulses -> 100% seamless loop!
+	var f := Foley.new(3.3, 22)
+	# High-pressure common-rail piezo injector clatter & exhaust rustle gated strictly to 34 Hz firing rate
+	f.noise(0.0, 3.3, 0.0, 0.0, 1050.0, 3100.0, 0.19)
+	f.noise(0.0, 3.3, 0.0, 0.0, 220.0, 680.0, 0.18)
+	f.fold(3.0)
+	f.am(34.0, 0.62)
+	# Multi-harmonic Cummins L9 inline-6 block & exhaust stack rumble (whole cycles over 3.0 s)
+	var harmonics := [
+		[17.0, 0.15, 0.3],        # half-order diesel lope (51 cycles / 3 s)
+		[68.0 / 3.0, 0.19, 0.9],  # 2x crank sub-harmonic (68 cycles / 3 s)
+		[34.0, 1.00, 0.0],        # primary 6-cyl firing fundamental (34 Hz @ 680 RPM -> 107.5 Hz @ 2150 RPM)
+		[68.0, 0.76, 0.65],       # 2nd firing harmonic (deep iron cylinder block warmth)
+		[102.0, 0.52, 1.35],      # 3rd firing harmonic (4-inch exhaust stack resonance)
+		[136.0, 0.32, 2.05],      # 4th firing harmonic (punchy Cummins L9 midrange bark)
+		[170.0, 0.19, 0.50],      # 5th firing harmonic
+		[204.0, 0.10, 1.15],      # 6th firing harmonic
+	]
+	for h: Array in harmonics:
+		f.tone(h[0], h[1], h[2])
+	f.drive(1.42)
+	return f.to_wav(0.82, true)
+
+
 func _bake_turbo() -> AudioStreamWAV:
+	## Cummins L9 Holset VGT turbocharger spool whine: smooth compressor rush + crisp multi-blade impeller whistle.
 	var f := Foley.new(1.7, 1)
-	f.noise(0.0, 1.7, 0.0, 0.0, 2200.0, 7000.0, 1.0)
+	f.noise(0.0, 1.7, 0.0, 0.0, 1850.0, 7400.0, 0.90)
 	f.fold(1.5)
-	for d: float in [-4.0, 0.0, 4.0]:
-		f.tone(3000.0 + d, 0.05)
-	return f.to_wav(0.6, true)
+	# Organic impeller chorus (exact whole cycles over 1.5 s) + 2nd harmonic turbine whistle
+	for d: float in [-2.0, 0.0, 2.0]:
+		f.tone(2520.0 + d, 0.145, absf(d) * 0.6)
+	f.tone(5040.0, 0.052, 1.2)
+	return f.to_wav(0.72, true)
+
+
+func _bake_turbo_sigh() -> AudioStreamWAV:
+	## Holset VGT variable-vane bypass sigh / soft charge-air flutter when lifting off hard under boost.
+	var f := Foley.new(0.58, 23)
+	f.noise(0.0, 0.54, 0.014, 0.14, 1400.0, 5600.0, 1.15)
+	f.noise(0.0, 0.42, 0.020, 0.11, 520.0, 1650.0, 0.55)
+	f.am(19.0, 0.34)
+	f.drive(1.08)
+	return f.to_wav(0.72)
 
 
 func _bake_jake() -> AudioStreamWAV:
-	## One sharp exhaust crack per compression release, slowing as the truck does
-	var f := Foley.new(1.6, 2)
+	## Cummins L9 Jacobs C-Brake compression-release retarder chatter:
+	## staccato 6-cylinder (1-5-3-6-2-4) exhaust valve barks slowing organically under downshift deceleration!
+	var f := Foley.new(1.85, 2)
 	var t := 0.0
 	var k := 0
-	while t < 1.45:
-		var a := (1.0 - 0.45 * t / 1.45) * minf(1.0, 0.4 + t * 8.0) * ([1.0, 0.82, 0.93][k % 3] as float)
-		f.modes(t, [[140.0, 0.9, 0.007], [330.0, 0.7, 0.005], [720.0, 0.5, 0.0035], [1500.0, 0.35, 0.002]], a)
-		f.noise(t, 0.009, 0.0005, 0.002, 500.0, 4000.0, 0.6 * a)
-		t += f.rng.randf_range(0.98, 1.02) / lerpf(85.0, 60.0, t / 1.45)
+	while t < 1.66:
+		var u := t / 1.66
+		var bank_w := [1.0, 0.78, 0.95, 1.04, 0.82, 0.92][k % 6] as float
+		var a := (1.0 - 0.38 * u) * minf(1.0, 0.48 + t * 12.0) * bank_w
+		# Exhaust stack compression-release bark + crisp metallic valve-bridge transient
+		f.modes(t, [
+			[92.0, 1.10, 0.0095],
+			[184.0, 0.96, 0.0072],
+			[375.0, 0.78, 0.0048],
+			[790.0, 0.58, 0.0032],
+			[1580.0, 0.40, 0.0020],
+			[2640.0, 0.22, 0.0014],
+		], a)
+		f.noise(t, 0.012, 0.00035, 0.0024, 340.0, 4800.0, 0.82 * a)
+		t += f.rng.randf_range(0.96, 1.04) / lerpf(92.0, 50.0, u)
 		k += 1
-	f.drive(1.6)
-	return f.to_wav(0.8)
+	f.drive(1.95)
+	return f.to_wav(0.86)
 
 
 func _bake_dryer() -> AudioStreamWAV:
-	var f := Foley.new(0.75, 3)
-	f.modes(0.0, [[120.0, 0.8, 0.015], [900.0, 0.3, 0.004]])
-	f.noise(0.0, 0.5, 0.004, 0.10, 1200.0, 9000.0, 1.6)
-	f.noise(0.34, 0.35, 0.006, 0.05, 1800.0, 9000.0, 0.6)
-	return f.to_wav(0.8)
+	## Bendix AD-9 air-dryer governor cut-out purge sneeze ("POP-PSSSHHH!").
+	var f := Foley.new(0.78, 3)
+	f.modes(0.0, [[132.0, 0.92, 0.016], [880.0, 0.42, 0.005], [2240.0, 0.28, 0.0035]])
+	f.noise(0.0, 0.52, 0.003, 0.095, 1300.0, 9600.0, 1.85)
+	f.noise(0.32, 0.38, 0.006, 0.055, 1950.0, 9600.0, 0.65)
+	f.drive(1.12)
+	return f.to_wav(0.82)
 
 
 func _bake_horn() -> AudioStreamWAV:
-	## Two brass trumpets a major third apart: strong reed harmonics shaped by the bell, in whole cycles per second
+	## Dual Hadley / Grover Stuttertone cast-brass trumpets (major third): spun-brass bell formant + pneumatic reed flutter.
 	var f := Foley.new(1.0, 4)
 	for hz: float in [SirenAudioSynthesizer.HORN_LOW_HZ, SirenAudioSynthesizer.HORN_HIGH_HZ]:
-		for h in range(1, 15):
+		for h in range(1, 16):
 			var fh := hz * float(h)
-			var bell_gain := 1.0 / (1.0 + pow((fh - 750.0) / 650.0, 2.0))
-			f.tone(fh, (0.35 / float(h) + bell_gain) * (1.0 if h < 9 else 0.5), float(h * h) * 0.7)
-	return f.to_wav(0.8, true)
+			var bell_gain := 1.0 / (1.0 + pow((fh - 840.0) / 660.0, 2.0))
+			var fund_boost := 0.58 if h <= 2 else 0.36 / float(h)
+			f.tone(fh, (fund_boost + bell_gain) * (1.0 if h < 10 else 0.50), float(h * h) * 0.65)
+	f.am(21.0, 0.085)   # signature Grover Stuttertone cast-reed chatter shimmer
+	f.drive(1.24)
+	return f.to_wav(0.86, true)
 
 
 func _bake_scba_in() -> AudioStreamWAV:
-	var f := Foley.new(0.85, 5)
-	f.modes(0.0, [[2400.0, 0.5, 0.004], [1300.0, 0.4, 0.006]], 0.5)       # demand valve cracks open
-	f.noise(0.01, 0.80, 0.07, 0.0, 480.0, 2400.0, 1.0)                    # air rushing into the mask
-	f.noise(0.05, 0.72, 0.25, 0.0, 1500.0, 5500.0, 0.45)
-	f.modes(0.81, [[1700.0, 0.4, 0.004], [800.0, 0.3, 0.005]], 0.35)      # valve shuts
-	return f.to_wav(0.7)
+	## Scott EZ-Flo+ positive-pressure demand-valve inhale: crisp diaphragm click + AV-3000 mask resonance + orifice jet.
+	var f := Foley.new(0.86, 5)
+	f.modes(0.0, [[440.0, 0.55, 0.008], [1420.0, 0.52, 0.005], [2750.0, 0.42, 0.0035]], 0.62)
+	f.noise(0.01, 0.80, 0.05, 0.0, 380.0, 1750.0, 1.05)                   # hollow AV-3000 mask-cup resonance
+	f.noise(0.02, 0.78, 0.14, 0.0, 1950.0, 6200.0, 0.62)                  # pressurized demand-valve orifice hiss
+	f.modes(0.81, [[680.0, 0.36, 0.006], [1650.0, 0.38, 0.004]], 0.38)    # silicone diaphragm seat click
+	return f.to_wav(0.78)
 
 
 func _bake_scba_out() -> AudioStreamWAV:
-	var f := Foley.new(1.05, 6)
-	f.noise(0.0, 1.05, 0.05, 0.45, 180.0, 850.0, 1.4)
-	f.noise(0.0, 0.80, 0.03, 0.30, 700.0, 2600.0, 0.30)
-	f.am(27.0, 0.45)                                                       # rubber exhale valve flutters
-	f.modes(0.0, [[420.0, 0.4, 0.012], [230.0, 0.4, 0.015]], 0.5)
-	return f.to_wav(0.7)
+	## Warm muffled AV-3000 exhale with rubber mushroom-valve flutter.
+	var f := Foley.new(1.06, 6)
+	f.noise(0.0, 1.06, 0.04, 0.42, 160.0, 780.0, 1.48)
+	f.noise(0.0, 0.84, 0.03, 0.28, 720.0, 2400.0, 0.32)
+	f.am(28.0, 0.46)                                                       # silicone exhalation flapper flutter
+	f.modes(0.0, [[215.0, 0.48, 0.016], [430.0, 0.42, 0.012]], 0.54)
+	return f.to_wav(0.76)
 
 
 func _bake_vibralert() -> AudioStreamWAV:
-	var f := Foley.new(1.0, 7)
-	for k in range(25):
-		f.modes(float(k) / 25.0, [[310.0, 1.0, 0.009], [620.0, 0.6, 0.008], [1850.0, 0.45, 0.005], [2900.0, 0.3, 0.004]],
-			f.rng.randf_range(0.85, 1.0))
-	return f.to_wav(0.75, true)
+	## Scott Vibralert EoSTI (<33% PSI): facepiece-mounted pneumatic hammer piston rattle + metallic bell ring.
+	var f := Foley.new(1.12, 7)
+	for k in range(31):
+		var at := float(k) / 28.0
+		if at < 1.09:
+			f.modes(at, [[295.0, 1.05, 0.009], [590.0, 0.68, 0.008], [1680.0, 0.52, 0.005], [2520.0, 0.36, 0.004]],
+				f.rng.randf_range(0.85, 1.0))
+			f.noise(at, 0.014, 0.001, 0.005, 2200.0, 6800.0, 0.24)
+	f.fold(1.0)
+	return f.to_wav(0.82, true)
 
 
 func _bake_scba_click() -> AudioStreamWAV:
@@ -1763,13 +2206,18 @@ func _bake_pump() -> AudioStreamWAV:
 
 
 func _bake_water() -> AudioStreamWAV:
+	## High-pressure 150 GPM 1.75" attack hose nozzle stream:
+	## razor-crisp brass orifice atomization hiss + dense water column body + pressurized hoseline thrum.
 	var f := Foley.new(2.8, 20)
-	f.noise(0.0, 2.8, 0.0, 0.0, 300.0, 7500.0, 1.0)
-	f.noise(0.0, 2.8, 0.0, 0.0, 70.0, 450.0, 0.9)
+	f.noise(0.0, 2.8, 0.0, 0.0, 2400.0, 11800.0, 1.38)                    # crisp 150 GPM orifice jet hiss
+	f.noise(0.0, 2.8, 0.0, 0.0, 310.0, 2600.0, 1.18)                      # dense turbulent water column core
+	f.noise(0.0, 2.8, 0.0, 0.0, 68.0, 380.0, 1.08)                        # pressurized 1.75" hoseline hydraulic thrum
+	f.grains(0.0, 2.75, 210.0, 210.0, 1550.0, 7400.0, 0.0017, 0.38, 0.38) # atomized droplet spray sheen
 	f.fold(2.5)
-	f.am(2.0, 0.06)
-	f.am(6.8, 0.07)
-	return f.to_wav(0.7, true)
+	f.am(2.0, 0.055)
+	f.am(7.2, 0.065)
+	f.drive(1.08)
+	return f.to_wav(0.80, true)
 
 
 func _bake_chirp() -> AudioStreamWAV:
@@ -1866,25 +2314,36 @@ class Foley extends RefCounted:
 	func to_wav(peak: float, looped: bool = false) -> AudioStreamWAV:
 		var n := b.size()
 		var mean := 0.0
-		for v in b:
-			mean += v
-		mean /= n
+		for i in range(n):
+			var raw := b[i]
+			if not is_finite(raw):
+				b[i] = 0.0
+			else:
+				mean += raw
+		if n > 0:
+			mean /= float(n)
 		var top := 0.000001
 		for v in b:
 			top = maxf(top, absf(v - mean))
-		var g := peak / top * 32767.0
-		var edge := 0 if looped else 64
+		var safe_peak := clampf(peak if is_finite(peak) else 0.85, 0.0, 0.94)
+		var norm_g := safe_peak / top
+		var fade_in := 0 if looped else mini(16, n / 8)
+		var fade_out := 0 if looped else mini(64, n / 6)
 		var bytes := PackedByteArray()
 		bytes.resize(n * 2)
 		for i in range(n):
-			var v := (b[i] - mean) * g
-			if n - i < edge:
-				v *= float(n - i) / edge
-			bytes.encode_s16(i * 2, roundi(v))
+			var s := (b[i] - mean) * norm_g
+			if fade_in > 0 and i < fade_in:
+				s *= float(i) / float(fade_in)
+			if fade_out > 0 and n - 1 - i < fade_out:
+				s *= float(n - 1 - i) / float(fade_out)
+			# Smooth tanh safety ceiling guarantees zero harsh digital clipping & zero NaNs
+			var safe := 0.94 * tanh(s / 0.94) if is_finite(s) else 0.0
+			bytes.encode_s16(i * 2, clampi(roundi(safe * 32760.0), -31122, 31122))
 		var wav := AudioStreamWAV.new()
 		wav.format = AudioStreamWAV.FORMAT_16_BITS
 		wav.mix_rate = SR
-		if looped:
+		if looped and n > LOOP_GUARD:
 			bytes.append_array(bytes.slice(0, LOOP_GUARD * 2))
 		wav.data = bytes
 		if looped:

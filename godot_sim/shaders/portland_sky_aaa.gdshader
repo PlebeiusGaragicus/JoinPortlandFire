@@ -1,17 +1,17 @@
 shader_type sky;
 
-// V11-I3 AAA PHYSICALLY INSPIRED PACIFIC NORTHWEST SKY, VOLUMETRIC FBM CLOUDS & STORM LIGHTNING
-// Built for Portland Fire Station 9 & FMA 09 (Godot 4.8 Forward+ Metal, Apple M2 optimized)
+// NEON-ATMOSPHERE CINEMA PACIFIC NORTHWEST SKY, LAYERED MARINE CLOUDS & STORM LIGHTNING
+// Built for Portland Fire Station 9 & FMA 09 (Godot 4.8 Forward+ Metal 4.0, Apple M2 optimized)
 // Features:
-//   - Crisp Portland cerulean zenith & pale-blue horizon Rayleigh/Mie atmosphere
-//   - Rich Pacific NW golden-hour crimson/amber horizon scatter (~05:30-07:30 / 18:30-20:30)
-//   - Crisp Cyberpunk indigo-teal urban night skyglow reflecting downtown Portland along -X (West)
-//   - Subtle crisp starfield & realistic crescent/gibbous/full lunar disc with maria on clear nights
-//   - Physical HDR solar disk + Mie forward-scattering aureole around LIGHT0_DIRECTION
-//   - Continuous multi-octave domain-warped FBM cumulus/overcast/rainstorm clouds
-//     with directional self-shadowing, silver-lining edges, shaded undersides & seamless horizon fade
-//   - Electric blue-white Pacific NW thunderstorm sheet-lightning illuminating cloud underbellies
-//   - Damp Pacific NW forest/earth ground hemisphere bounce for photorealistic IBL
+//   - Physical Rayleigh + Henyey-Greenstein Mie atmospheric scattering with optical airmass curve
+//   - Dramatic Cascade golden-hour sunset glow (17:30-19:30 late afternoon amber -> molten copper-crimson
+//     horizon + rose-violet anti-solar Belt of Venus toward Mt. Tabor & the Cascades!)
+//   - Layered moody Pacific NW overcast marine cloud decks: high wispy cirrus + volumetric-look
+//     self-shadowed cumulus/stratus + low fast-drifting rain-scud + soft luminous silver cloud breaks!
+//   - Crisp starry eastern night sky (spectral stars + faint clear-night Milky Way + lunar disc w/ maria)
+//     contrasting with layered downtown Portland urban sodium + Cyberpunk teal-indigo glow to the west (-X)
+//   - Electric blue-white Pacific NW thunderstorm sheet-lightning illuminating cloud fissures & underbellies
+//   - Damp Pacific NW evergreen/earth ground hemisphere bounce for grounded photorealistic IBL
 
 uniform float cloud_cover : hint_range(0.0, 1.0) = 0.28;
 uniform float rain_intensity : hint_range(0.0, 1.0) = 0.0;
@@ -72,85 +72,100 @@ float fbm3(vec2 p) {
 	return v;
 }
 
-// Evaluates volumetric-look multi-octave cumulus & layered PNW stratus density
+// Physical Henyey-Greenstein Mie forward-scattering phase function (Metal-safe denominator guard)
+float hg_mie(float cos_theta, float g) {
+	float g2 = g * g;
+	float denom = max(1.0 + g2 - 2.0 * g * cos_theta, 0.0025);
+	return (1.0 - g2) / (4.0 * 3.14159265 * denom * sqrt(denom));
+}
+
+// Evaluates volumetric-look multi-octave cumulus & layered PNW marine stratus density
 float eval_cloud_density(vec2 uv, float cover, float rain, float t) {
 	if (cover <= 0.01) {
 		return 0.0;
 	}
-	// Gentle organic domain warp so clouds billow rather than tiling
 	vec2 warp = vec2(
 		fbm3(uv * 0.42 + vec2(t * 0.010, -t * 0.007)),
 		fbm3(uv * 0.42 + vec2(5.4 - t * 0.008, 2.8 + t * 0.009))
 	) - 0.5;
 
-	vec2 q = uv + warp * mix(0.62, 0.38, cover);
+	vec2 q = uv + warp * mix(0.62, 0.36, cover);
 	float base_shape = fbm5(q * 0.72);
 
-	// Billowy cumulus cauliflower ridges (stronger in fair-weather cumulus, softer in stratus)
+	// Billowy cumulus cauliflower ridges in fair weather, softer marine stratus sheets in overcast
 	float detail = fbm3(q * 2.15 + vec2(t * 0.014, -t * 0.011));
 	float billow = 1.0 - abs(detail * 2.0 - 1.0);
-	float puff = mix(base_shape, base_shape * 0.74 + billow * 0.26, 1.0 - cover * 0.48);
+	float puff = mix(base_shape, base_shape * 0.73 + billow * 0.27, 1.0 - cover * 0.50);
 
-	// Secondary high-deck layered stratus fill for authentic moody PNW overcast/rain
-	float stratus = fbm3(uv * 0.34 + warp * 0.25 + vec2(11.2, 4.7));
-	float combined = mix(puff, max(puff, stratus * 0.88 + 0.14), smoothstep(0.52, 0.96, cover));
+	// Secondary marine overcast stratus deck with organic thinner silver-break pockets
+	float stratus = fbm3(uv * 0.34 + warp * 0.26 + vec2(11.2, 4.7));
+	float combined = mix(puff, max(puff, stratus * 0.86 + 0.14), smoothstep(0.50, 0.95, cover));
 
-	// Coverage threshold maps 0.0 -> clear, 0.35 -> puffy fair-weather cumulus, 0.80 -> overcast, 1.0 -> thick storm
-	float thresh = mix(0.84, 0.18, pow(max(cover, 0.0001), 0.88));
-	float softness = mix(0.15, 0.28, cover * 0.75 + rain * 0.25);
+	float thresh = mix(0.84, 0.19, pow(max(cover, 0.0001), 0.88));
+	float softness = mix(0.15, 0.29, cover * 0.75 + rain * 0.25);
 	float dens = smoothstep(thresh, thresh + softness, combined);
 
-	// Thick storm stratus fills gaps evenly when rain_intensity is high
-	float storm_fill = smoothstep(0.75, 1.0, cover) * (0.28 + rain * 0.48);
-	dens = clamp(dens + storm_fill * (0.55 + 0.45 * stratus), 0.0, 1.0);
+	// Thick storm stratus fills gaps while leaving subtle optical-thickness variation for silver breaks!
+	float storm_fill = smoothstep(0.74, 1.0, cover) * (0.24 + rain * 0.44);
+	dens = clamp(dens + storm_fill * (0.48 + 0.52 * stratus), 0.0, 1.0);
 	return dens;
 }
 
 // High-altitude wispy Pacific NW cirrus streaks
 float eval_cirrus(vec2 uv, float cover, float t) {
-	float cirrus_vis = smoothstep(0.06, 0.32, cover) * (1.0 - smoothstep(0.68, 0.94, cover));
+	float cirrus_vis = smoothstep(0.05, 0.30, cover) * (1.0 - smoothstep(0.70, 0.95, cover));
 	if (cirrus_vis <= 0.001) {
 		return 0.0;
 	}
-	vec2 cuv = uv * vec2(0.32, 0.68) + vec2(t * 0.004, t * 0.002);
-	float w = fbm3(cuv + vec2(fbm3(cuv * 1.4), 0.0) * 0.55);
-	return smoothstep(0.54, 0.82, w) * cirrus_vis * 0.42;
+	vec2 cuv = uv * vec2(0.30, 0.66) + vec2(t * 0.004, t * 0.002);
+	float w = fbm3(cuv + vec2(fbm3(cuv * 1.4), 0.0) * 0.58);
+	return smoothstep(0.52, 0.81, w) * cirrus_vis * 0.46;
 }
 
-// Crisp procedural starry night sky (disabled in cubemap pass to prevent IBL specular noise)
+// Crisp procedural starry Oregon night sky + whisper-subtle clear-night Milky Way band
+// (Disabled in cubemap pass to prevent IBL specular noise)
 vec3 eval_stars(vec3 dir, float night_w, float city_suppress, float t) {
 	if (night_w <= 0.05 || dir.y <= 0.04) {
 		return vec3(0.0);
 	}
 	vec3 star_acc = vec3(0.0);
-	float low_scint = mix(0.22, 0.42, 1.0 - smoothstep(0.08, 0.48, dir.y));
+	float low_scint = mix(0.20, 0.40, 1.0 - smoothstep(0.08, 0.48, dir.y));
+
 	// Layer 1: brighter primary magnitude stars with realistic B/A/G/K spectral tints
 	vec3 cell1 = floor(dir * 205.0);
 	float h1 = hash31(cell1);
-	if (h1 > 0.9942) {
+	if (h1 > 0.9938) {
 		vec3 center1 = normalize(cell1 + 0.5);
 		float d1 = length(dir - center1) * 205.0;
-		float twinkle = (1.0 - low_scint) + low_scint * sin(t * (1.5 + fract(h1 * 97.3) * 3.0) + h1 * 62.8);
-		float mag1 = smoothstep(0.9942, 1.0, h1);
-		float b1 = (1.0 - smoothstep(0.03, 0.38, d1)) * twinkle * (0.45 + 1.55 * mag1);
+		float twinkle = (1.0 - low_scint) + low_scint * sin(t * (1.4 + fract(h1 * 97.3) * 3.1) + h1 * 62.8);
+		float mag1 = smoothstep(0.9938, 1.0, h1);
+		float b1 = (1.0 - smoothstep(0.03, 0.38, d1)) * twinkle * (0.48 + 1.65 * mag1);
 		float spec = fract(h1 * 43.1);
-		vec3 tint1 = mix(vec3(0.74, 0.87, 1.0), vec3(1.0, 0.90, 0.72), spec);
-		star_acc += tint1 * b1 * 1.85;
+		vec3 tint1 = mix(vec3(0.72, 0.86, 1.0), vec3(1.0, 0.88, 0.68), spec);
+		star_acc += tint1 * b1 * 2.05;
 	}
+
 	// Layer 2: crisp faint background pinpoints
-	vec3 cell2 = floor(dir * 390.0);
+	vec3 cell2 = floor(dir * 395.0);
 	float h2 = hash31(cell2 + 19.7);
-	if (h2 > 0.9958) {
+	if (h2 > 0.9954) {
 		vec3 center2 = normalize(cell2 + 0.5);
-		float d2 = length(dir - center2) * 390.0;
-		float b2 = (1.0 - smoothstep(0.06, 0.44, d2)) * smoothstep(0.9958, 1.0, h2);
-		star_acc += vec3(0.76, 0.86, 1.0) * b2 * 1.05;
+		float d2 = length(dir - center2) * 395.0;
+		float b2 = (1.0 - smoothstep(0.06, 0.44, d2)) * smoothstep(0.9954, 1.0, h2);
+		star_acc += vec3(0.76, 0.86, 1.0) * b2 * 1.15;
 	}
-	float horizon_att = smoothstep(0.05, 0.36, dir.y) * (1.0 - city_suppress * 0.65);
-	return star_acc * night_w * horizon_att;
+
+	// Subtle zenith Milky Way dust glow visible only on dark clear skies away from western downtown glow
+	float mw_axis = abs(dot(dir, normalize(vec3(0.54, 0.38, -0.75))));
+	float mw_band = exp(-(mw_axis * mw_axis) * 14.0) * smoothstep(0.24, 0.68, dir.y);
+	float mw_mottle = vnoise(dir.xz / max(dir.y + 0.25, 0.25) * 4.5 + vec2(3.1, 7.4));
+	vec3 mw_col = vec3(0.022, 0.032, 0.056) * mw_band * (0.45 + 0.75 * mw_mottle) * (1.0 - city_suppress);
+
+	float horizon_att = smoothstep(0.05, 0.34, dir.y) * (1.0 - city_suppress * 0.70);
+	return (star_acc + mw_col) * night_w * horizon_att;
 }
 
-// Realistic crescent / gibbous / full lunar disc with subtle maria & earthshine (zero cost outside lunar cone)
+// Realistic crescent / gibbous / full lunar disc with subtle maria & earthshine
 vec3 eval_moon_disc(vec3 dir, vec3 m_dir, float moon_dot, float phase) {
 	if (moon_dot < 0.9982) {
 		return vec3(0.0);
@@ -159,7 +174,6 @@ vec3 eval_moon_disc(vec3 dir, vec3 m_dir, float moon_dot, float phase) {
 	vec3 m_right = normalize(cross(m_up, m_dir));
 	vec3 m_ortho_up = cross(m_dir, m_right);
 
-	// Photographic lunar angular radius (~0.95 deg so crescent & maria read crisply in sky)
 	float m_rad = 0.0168;
 	vec2 m_uv = vec2(dot(dir, m_right), dot(dir, m_ortho_up)) / m_rad;
 	float m_r2 = dot(m_uv, m_uv);
@@ -170,16 +184,14 @@ vec3 eval_moon_disc(vec3 dir, vec3 m_dir, float moon_dot, float phase) {
 	float m_z = sqrt(max(1.0 - m_r2, 0.0));
 	vec3 m_n = vec3(m_uv.x, m_uv.y, m_z);
 
-	// Phase angle: 0.0 = new, 0.25 = crisp crescent, 0.5 = quarter, 1.0 = full moon
 	float p_clamped = clamp(phase, 0.04, 1.0);
 	float phase_ang = (1.0 - p_clamped) * 3.14159265;
 	vec3 phase_l = normalize(vec3(sin(phase_ang), 0.20 * sin(phase_ang), cos(phase_ang)));
 
 	float ndl = dot(m_n, phase_l);
 	float lit_side = smoothstep(-0.07, 0.20, ndl);
-	float earthshine = 0.065;
+	float earthshine = 0.068;
 
-	// Subtle lunar maria highlands/basins (2 cheap vnoise taps only inside tiny lunar disc)
 	float maria_a = vnoise(m_uv * 2.65 + vec2(1.7, -0.9));
 	float maria_b = vnoise(m_uv * 5.80 + vec2(-2.3, 3.1));
 	float maria = mix(0.68, 1.08, smoothstep(0.28, 0.76, maria_a * 0.68 + maria_b * 0.32));
@@ -187,7 +199,7 @@ vec3 eval_moon_disc(vec3 dir, vec3 m_dir, float moon_dot, float phase) {
 	float limb_aa = 1.0 - smoothstep(0.88, 1.0, m_r2);
 	float limb_dark = mix(0.80, 1.0, pow(max(m_z, 0.0001), 0.35));
 
-	vec3 moon_lit_col = vec3(0.94, 0.96, 1.00) * maria * limb_dark * 3.6;
+	vec3 moon_lit_col = vec3(0.95, 0.97, 1.00) * maria * limb_dark * 3.8;
 	vec3 moon_dark_col = vec3(0.26, 0.34, 0.48) * maria;
 	return mix(moon_dark_col * earthshine, moon_lit_col, lit_side) * limb_aa;
 }
@@ -204,28 +216,32 @@ void sky() {
 	float sun_dot = dot(dir, sun_dir);
 	float moon_dot = dot(dir, m_dir);
 
-	// Smooth solar elevation phase weights (no pow() on negative bases for Metal safety!)
-	float day_t = smoothstep(-0.04, 0.24, sun_y);
-	float sunset_d = (sun_y - 0.060) / 0.165;
+	// Smooth solar elevation phase weights (Metal-safe: zero negative pow bases!)
+	float day_t = smoothstep(-0.04, 0.26, sun_y);
+	// Peak Cascade sunset crimson/copper band (~0..12 deg)
+	float sunset_d = (sun_y - 0.058) / 0.165;
 	float sunset_t = exp(-(sunset_d * sunset_d));
-	// Broad Pacific NW golden-hour scatter window (~05:30-07:30 / 18:30-20:30, zero impact at midday!)
-	float golden_d = (sun_y - 0.165) / 0.155;
-	float golden_t = exp(-(golden_d * golden_d)) * smoothstep(-0.03, 0.06, sun_y);
+	// Broad Cascade golden-hour warm honey/amber scatter (17:30-19:30 / 06:00-08:00; zero at midday > 35 deg!)
+	float golden_d = (sun_y - 0.225) / 0.185;
+	float golden_t = exp(-(golden_d * golden_d)) * smoothstep(-0.02, 0.08, sun_y) * (1.0 - smoothstep(0.46, 0.62, sun_y));
 	float twilight_t = smoothstep(-0.22, -0.02, sun_y) * (1.0 - smoothstep(-0.02, 0.14, sun_y));
 	float night_t = 1.0 - smoothstep(-0.16, 0.04, sun_y);
 
-	// Azimuth alignment with sun for warm golden/crimson horizon glow
+	// Azimuth alignment with sun for warm western sunset vs eastern anti-solar Belt of Venus
 	vec2 dir_xz = normalize(dir.xz + vec2(1e-5, 0.0));
 	vec2 sun_xz = normalize(sun_dir.xz + vec2(1e-5, 0.0));
-	float sun_azim_align = clamp(dot(dir_xz, sun_xz) * 0.5 + 0.5, 0.0001, 1.0);
-	float sun_side = pow(sun_azim_align, 2.3);
-	float sun_tight = pow(sun_azim_align, 5.2);
+	float sun_azim_raw = dot(dir_xz, sun_xz);
+	float sun_azim_align = clamp(sun_azim_raw * 0.5 + 0.5, 0.0001, 1.0);
+	float anti_sun_align = clamp((-sun_azim_raw) * 0.5 + 0.5, 0.0001, 1.0);
+	float sun_side = pow(sun_azim_align, 2.2);
+	float sun_tight = pow(sun_azim_align, 5.0);
+	float anti_sun_side = pow(anti_sun_align, 2.4);
 
-	// Western horizon alignment (-X = Downtown Portland skyline & West Hills!)
+	// Western horizon alignment (-X = Downtown Portland skyline, Willamette River & West Hills!)
 	vec2 pdx_west_dir = normalize(vec2(-0.97, -0.24));
 	float west_raw = clamp(dot(dir_xz, pdx_west_dir), 0.0, 1.0);
-	float west_dome = pow(max(west_raw, 0.0001), 2.1);
-	float west_core = pow(max(west_raw, 0.0001), 4.6);
+	float west_dome = pow(max(west_raw, 0.0001), 1.95);
+	float west_core = pow(max(west_raw, 0.0001), 4.4);
 
 	// Sheet-lightning azimuth localization
 	vec2 l_dir = normalize(lightning_dir + vec2(1e-5, 0.0));
@@ -236,73 +252,86 @@ void sky() {
 	// --- 1. PHYSICALLY INSPIRED PACIFIC NW RAYLEIGH / MIE ATMOSPHERE ---
 	float up_y = clamp(view_y, 0.0, 1.0);
 	float inv_up = max(1.0 - up_y, 0.0001);
-	float h_grad = pow(inv_up, 2.8);
-	float h_band = pow(inv_up, 5.4);
-	float h_tight = pow(inv_up, 8.6);
+	// Smooth optical airmass curve (longer scattering path toward horizon!)
+	float airmass = clamp(0.115 / (up_y + 0.115), 0.0, 1.0);
+	float h_grad = mix(pow(inv_up, 2.6), airmass, 0.45);
+	float h_band = pow(inv_up, 5.2);
+	float h_tight = pow(inv_up, 8.8);
 
-	// Clear Portland cerulean-blue zenith -> sunlit pale-blue horizon
-	vec3 day_zenith = vec3(0.095, 0.315, 0.780);
-	vec3 day_mid    = vec3(0.235, 0.535, 0.905);
-	vec3 day_horiz  = vec3(0.660, 0.825, 0.965);
-	vec3 col_day = mix(day_zenith, day_mid, smoothstep(0.0, 0.58, h_grad));
-	col_day = mix(col_day, day_horiz, h_grad * 0.72 + h_tight * 0.28);
+	// Clear Pacific NW cerulean-cobalt zenith -> crisp sunlit pale-azure horizon
+	vec3 day_zenith = vec3(0.082, 0.295, 0.770);
+	vec3 day_mid    = vec3(0.220, 0.525, 0.905);
+	vec3 day_horiz  = vec3(0.655, 0.828, 0.968);
+	vec3 col_day = mix(day_zenith, day_mid, smoothstep(0.0, 0.56, h_grad));
+	col_day = mix(col_day, day_horiz, h_grad * 0.70 + h_tight * 0.30);
 
-	// Subtle warm golden-hour amber scatter infused into lower sky during ~18:30-19:30 / 06:30-07:30
-	vec3 gold_scatter = mix(vec3(0.88, 0.56, 0.42), vec3(1.26, 0.66, 0.26), sun_side);
-	col_day = mix(col_day, gold_scatter, golden_t * (h_band * 0.42 + h_tight * 0.30) * (0.35 + 0.65 * sun_side) * (1.0 - cloud_cover * 0.45));
+	// Dramatic Cascade golden-hour scatter (17:30-19:30): deepens zenith cobalt + pours warm honey-gold
+	// along the western horizon + subtle alpenglow rose opposite the sun!
+	vec3 gold_zenith = vec3(0.068, 0.205, 0.580);
+	vec3 gold_scatter = mix(vec3(0.86, 0.58, 0.48), vec3(1.34, 0.70, 0.28), sun_side);
+	vec3 gold_anti = vec3(0.76, 0.46, 0.54);
+	float gold_clear = golden_t * (1.0 - cloud_cover * 0.42) * (1.0 - rain_intensity * 0.65);
+	col_day = mix(col_day, gold_zenith, gold_clear * (1.0 - h_grad) * 0.45);
+	col_day = mix(col_day, gold_scatter, gold_clear * (h_band * 0.50 + h_tight * 0.36) * (0.30 + 0.70 * sun_side));
+	col_day = mix(col_day, gold_anti, gold_clear * h_band * 0.28 * anti_sun_side);
 
-	// Rich Pacific NW golden-hour crimson / molten-amber sunset & sunrise palette
-	vec3 set_zenith  = vec3(0.068, 0.125, 0.365);
-	vec3 set_alpen   = vec3(0.460, 0.185, 0.340);  // Anti-solar violet-rose Belt of Venus
-	vec3 set_crimson = vec3(1.180, 0.275, 0.205);  // Deep PNW crimson-coral horizon scatter
-	vec3 set_amber   = vec3(1.360, 0.575, 0.190);  // Molten golden-amber solar horizon band
-	vec3 set_mid_col = mix(set_alpen, set_crimson, 0.32 + 0.68 * sun_side);
-	vec3 set_horiz   = mix(set_crimson, set_amber, 0.30 + 0.70 * sun_side);
+	// Rich Cascade crimson / molten-amber sunset & sunrise palette + Belt of Venus anti-solar arch
+	vec3 set_zenith  = vec3(0.056, 0.112, 0.345);
+	vec3 set_alpen   = vec3(0.520, 0.205, 0.365);  // Anti-solar violet-rose Belt of Venus over Mt. Tabor/Hood
+	vec3 set_crimson = vec3(1.240, 0.290, 0.195);  // Deep Cascade crimson-coral horizon scatter
+	vec3 set_amber   = vec3(1.440, 0.610, 0.195);  // Molten golden-amber solar horizon band
+	vec3 set_mid_col = mix(set_alpen, set_crimson, 0.28 + 0.72 * sun_side);
+	vec3 set_horiz   = mix(set_alpen * 0.92, mix(set_crimson, set_amber, 0.34 + 0.66 * sun_side), 0.22 + 0.78 * sun_side);
 	vec3 col_sunset  = mix(set_zenith, set_mid_col, pow(inv_up, 2.0));
 	col_sunset = mix(col_sunset, set_horiz, h_band * 0.78 + h_tight * 0.22);
-	col_sunset += vec3(0.48, 0.16, 0.05) * sun_tight * h_tight;
+	col_sunset += vec3(0.54, 0.19, 0.05) * sun_tight * h_tight;
 
-	// Civil / nautical twilight with crimson-indigo transition
-	vec3 twi_zenith = vec3(0.016, 0.032, 0.102);
-	vec3 twi_horiz  = mix(vec3(0.072, 0.088, 0.175), vec3(0.560, 0.195, 0.175), sun_side);
-	vec3 col_twi = mix(twi_zenith, twi_horiz, pow(inv_up, 2.7));
+	// Civil / nautical twilight with warm ember-indigo transition
+	vec3 twi_zenith = vec3(0.014, 0.028, 0.096);
+	vec3 twi_horiz  = mix(vec3(0.064, 0.082, 0.168), vec3(0.600, 0.210, 0.175), sun_side);
+	vec3 col_twi = mix(twi_zenith, twi_horiz, pow(inv_up, 2.65));
 
-	// Crisp Cyberpunk indigo-teal Portland night sky + western downtown skyline glow (-X)
-	float urban_bounce = 1.0 + cloud_cover * 0.48 + rain_intensity * 0.36;
-	vec3 ngt_zenith     = vec3(0.011, 0.020, 0.056);
-	vec3 ngt_east_horiz = vec3(0.034, 0.050, 0.094);
-	vec3 pdx_teal_glow  = vec3(0.052, 0.185, 0.265) * urban_bounce;
-	vec3 pdx_neon_base  = vec3(0.145, 0.078, 0.185) * urban_bounce;
-	vec3 ngt_horiz      = mix(ngt_east_horiz, pdx_teal_glow, west_dome * 0.78) + pdx_neon_base * west_core * 0.42;
-	vec3 col_night      = mix(ngt_zenith, ngt_east_horiz, pow(inv_up, 2.6));
-	// Sculpted western skyline glow dome rising cleanly above the West Hills along -X
-	col_night += pdx_teal_glow * west_dome * pow(inv_up, 3.8) * 0.85;
-	col_night += pdx_neon_base * west_core * h_tight * 0.55;
+	// Crisp starry eastern night sky + layered downtown Portland western urban glow (-X)
+	float urban_bounce = 1.0 + cloud_cover * 0.56 + rain_intensity * 0.42;
+	vec3 ngt_zenith     = vec3(0.009, 0.017, 0.048);
+	vec3 ngt_east_horiz = vec3(0.028, 0.042, 0.084);
+	// Low-altitude warm sodium streetlight dome over Downtown Portland & Inner SE bridges
+	vec3 pdx_sodium_glow = vec3(0.240, 0.125, 0.052) * (0.85 + 0.55 * urban_bounce);
+	// Upper Cyberpunk marine-mist indigo-teal & neon-magenta glow bouncing off damp western air
+	vec3 pdx_teal_glow   = vec3(0.048, 0.188, 0.275) * urban_bounce;
+	vec3 pdx_neon_base   = vec3(0.155, 0.072, 0.195) * urban_bounce;
+	vec3 ngt_horiz = mix(ngt_east_horiz, pdx_teal_glow * 0.85 + pdx_sodium_glow * 0.72, west_dome * 0.82)
+		+ pdx_neon_base * west_core * 0.38;
+	vec3 col_night = mix(ngt_zenith, ngt_east_horiz, pow(inv_up, 2.6));
+	col_night += pdx_teal_glow * west_dome * pow(inv_up, 3.6) * 0.84;
+	col_night += pdx_sodium_glow * west_dome * h_tight * 0.82;
+	col_night += pdx_neon_base * west_core * h_band * 0.48;
 
-	// Blend base clear atmosphere smoothly across full 24h cycle
+	// Blend clear atmosphere smoothly across full 24h cycle
 	vec3 atmo = col_night;
 	atmo = mix(atmo, col_twi, twilight_t);
 	atmo = mix(atmo, col_day, day_t);
-	atmo = mix(atmo, col_sunset, sunset_t * (0.82 - cloud_cover * 0.26));
+	atmo = mix(atmo, col_sunset, sunset_t * (0.84 - cloud_cover * 0.24));
 
-	// Horizon color reference (used for seamless cloud horizon fade & ground horizon stitch)
-	vec3 day_horiz_warm = mix(day_horiz, gold_scatter, golden_t * 0.58 * (0.35 + 0.65 * sun_side) * (1.0 - cloud_cover * 0.45));
+	// Horizon color reference (seamless cloud horizon fade & ground horizon stitch)
+	vec3 day_horiz_warm = mix(day_horiz, gold_scatter, gold_clear * 0.66 * (0.30 + 0.70 * sun_side));
+	day_horiz_warm = mix(day_horiz_warm, gold_anti, gold_clear * 0.28 * anti_sun_side);
 	vec3 clear_horiz_ref = ngt_horiz;
 	clear_horiz_ref = mix(clear_horiz_ref, twi_horiz, twilight_t);
 	clear_horiz_ref = mix(clear_horiz_ref, day_horiz_warm, day_t);
-	clear_horiz_ref = mix(clear_horiz_ref, set_horiz, sunset_t * (0.82 - cloud_cover * 0.26));
+	clear_horiz_ref = mix(clear_horiz_ref, set_horiz, sunset_t * (0.84 - cloud_cover * 0.24));
 
-	// Overcast / storm / fog atmospheric desaturation (keeps crisp blue on clear days!)
-	float overcast_atmo = smoothstep(0.48, 0.96, cloud_cover);
-	vec3 pnw_gray_day = mix(vec3(0.46, 0.51, 0.57), vec3(0.24, 0.27, 0.31), rain_intensity);
-	vec3 pnw_gray_set = vec3(0.48, 0.28, 0.26) * (1.0 - rain_intensity * 0.42);
-	vec3 pnw_gray_ngt = mix(vec3(0.032, 0.044, 0.078), vec3(0.056, 0.138, 0.195), west_dome * 0.72);
+	// Moody Pacific NW marine overcast / storm / fog atmospheric blend (keeps crisp blue on clear days!)
+	float overcast_atmo = smoothstep(0.46, 0.96, cloud_cover);
+	vec3 pnw_gray_day = mix(vec3(0.44, 0.51, 0.59), vec3(0.22, 0.26, 0.32), rain_intensity);
+	vec3 pnw_gray_set = vec3(0.52, 0.30, 0.27) * (1.0 - rain_intensity * 0.40);
+	vec3 pnw_gray_ngt = mix(vec3(0.026, 0.038, 0.070), vec3(0.068, 0.145, 0.205) + pdx_sodium_glow * 0.22, west_dome * 0.76);
 	vec3 overcast_col = mix(pnw_gray_ngt, pnw_gray_day, day_t);
-	overcast_col = mix(overcast_col, pnw_gray_set, sunset_t * 0.58);
+	overcast_col = mix(overcast_col, pnw_gray_set, clamp(sunset_t * 0.62 + golden_t * 0.26, 0.0, 1.0));
 
 	float haze_mix = clamp(overcast_atmo * 0.62 + rain_intensity * 0.32 + fog_haze * 0.78, 0.0, 0.94);
-	atmo = mix(atmo, overcast_col * mix(0.84, 1.06, h_grad), haze_mix);
-	vec3 horiz_ref = mix(clear_horiz_ref, overcast_col * 1.06, haze_mix);
+	atmo = mix(atmo, overcast_col * mix(0.84, 1.08, h_grad), haze_mix);
+	vec3 horiz_ref = mix(clear_horiz_ref, overcast_col * 1.08, haze_mix);
 
 	// Atmospheric electric blue-white storm sheet-lightning pulse
 	if (lightning_flash > 0.001) {
@@ -313,24 +342,24 @@ void sky() {
 		horiz_ref += vec3(0.40, 0.62, 1.08) * lightning_flash * l_focus * (0.24 + 0.22 * rain_intensity);
 	}
 
-	// --- 2. PHYSICAL SOLAR DISK + MIE FORWARD-SCATTERING AUREOLE ---
-	vec3 sun_col = mix(vec3(1.0, 0.96, 0.88), vec3(1.0, 0.44, 0.16), clamp(sunset_t * 0.94 + golden_t * 0.35, 0.0, 1.0));
+	// --- 2. PHYSICAL SOLAR DISK + HENYEY-GREENSTEIN MIE FORWARD-SCATTERING AUREOLE ---
+	vec3 sun_col = mix(vec3(1.0, 0.96, 0.88), vec3(1.0, 0.45, 0.15), clamp(sunset_t * 0.92 + golden_t * 0.48, 0.0, 1.0));
 	if (LIGHT0_ENABLED && LIGHT0_ENERGY > 0.08) {
-		sun_col = mix(sun_col, LIGHT0_COLOR, 0.42);
+		sun_col = mix(sun_col, LIGHT0_COLOR, 0.40);
 	}
 	float sun_above = smoothstep(-0.03, 0.04, sun_y);
-	float sun_clear_vis = (1.0 - smoothstep(0.68, 0.96, cloud_cover)) * (1.0 - rain_intensity * 0.85) * (1.0 - fog_haze * 0.78);
+	float sun_clear_vis = (1.0 - smoothstep(0.66, 0.96, cloud_cover)) * (1.0 - rain_intensity * 0.85) * (1.0 - fog_haze * 0.78);
 	float sun_dot_pos = max(sun_dot, 0.0001);
 	float moon_dot_pos = max(moon_dot, 0.0001);
 
 	if (view_y > -0.02 && sun_above > 0.001) {
-		float mie_wide = pow(sun_dot_pos, 6.0) * (0.18 + sunset_t * 0.44 + golden_t * 0.20);
-		float mie_mid  = pow(sun_dot_pos, 48.0) * (0.55 + sunset_t * 0.50);
-		float mie_core = pow(sun_dot_pos, 650.0) * 2.8;
+		float mie_hg = hg_mie(sun_dot, 0.76) * (0.22 + sunset_t * 0.54 + golden_t * 0.34);
+		float mie_wide = pow(sun_dot_pos, 5.5) * (0.15 + sunset_t * 0.38 + golden_t * 0.26);
+		float mie_core = pow(sun_dot_pos, 620.0) * 2.9;
 		float disk_peak = AT_CUBEMAP_PASS ? 5.5 : 18.0;
 		float sun_disk = smoothstep(0.99982, 0.99996, sun_dot) * disk_peak;
 		float horizon_clip = smoothstep(-0.01, 0.025, view_y);
-		atmo += sun_col * (mie_wide * 0.74 + (mie_mid + mie_core) * sun_clear_vis) * sun_above * horizon_clip;
+		atmo += sun_col * (mie_wide * 0.72 + (mie_hg + mie_core) * sun_clear_vis) * sun_above * horizon_clip;
 		atmo += sun_col * sun_disk * sun_clear_vis * sun_above * horizon_clip;
 	}
 
@@ -339,7 +368,7 @@ void sky() {
 		float moon_vis = (1.0 - cloud_cover * 0.78) * (1.0 - fog_haze * 0.85) * night_t;
 		float phase_bright = 0.28 + 0.72 * clamp(moon_phase, 0.0, 1.0);
 		float moon_halo = (pow(moon_dot_pos, 18.0) * 0.14 + pow(moon_dot_pos, 180.0) * 0.36) * phase_bright;
-		atmo += vec3(0.62, 0.78, 1.0) * moon_halo * moon_vis;
+		atmo += vec3(0.64, 0.80, 1.0) * moon_halo * moon_vis;
 		if (AT_CUBEMAP_PASS) {
 			float moon_ib_disk = smoothstep(0.99975, 0.99993, moon_dot) * 1.2 * phase_bright;
 			atmo += vec3(0.70, 0.82, 1.0) * moon_ib_disk * moon_vis;
@@ -348,12 +377,12 @@ void sky() {
 			atmo += eval_moon_disc(dir, m_dir, moon_dot, moon_phase) * moon_disc_vis;
 			float star_clear = (1.0 - smoothstep(0.24, 0.78, cloud_cover)) * (1.0 - fog_haze * 0.90);
 			float moon_glare = smoothstep(0.992, 0.9992, moon_dot) * phase_bright;
-			float city_suppress = clamp(west_dome * pow(inv_up, 2.2) + moon_glare, 0.0, 1.0);
+			float city_suppress = clamp(west_dome * pow(inv_up, 2.0) * 0.92 + moon_glare, 0.0, 1.0);
 			atmo += eval_stars(dir, night_t * star_clear, city_suppress, TIME);
 		}
 	}
 
-	// --- 3. CONTINUOUS VOLUMETRIC-LOOK MULTI-OCTAVE FBM CLOUDS ---
+	// --- 3. LAYERED VOLUMETRIC-LOOK MARINE CLOUDS, SILVER BREAKS & LOW RAIN SCUD ---
 	vec3 sky_col = atmo;
 	if (view_y > 0.0 && cloud_cover > 0.01) {
 		// Curved spherical cloud shell projection (eliminates horizon stretching & seam artifacts!)
@@ -361,61 +390,76 @@ void sky() {
 		vec2 dome_uv = dir.xz / curved_y;
 		vec2 cloud_uv = dome_uv * 0.78 + wind_offset;
 
-		// High wispy cirrus layer (ignites crimson/amber at sunset/golden hour!)
+		// High wispy cirrus layer (ignites copper-rose at Cascade golden hour & sunset!)
 		float cirrus = eval_cirrus(dome_uv * 0.95 + wind_offset * 0.45, cloud_cover, TIME);
 		if (cirrus > 0.002) {
-			vec3 cirrus_col = mix(vec3(0.07, 0.11, 0.19), vec3(0.96, 0.98, 1.0), day_t);
-			cirrus_col = mix(cirrus_col, vec3(1.22, 0.50, 0.30), clamp(sunset_t * 0.90 + golden_t * 0.38, 0.0, 1.0));
+			vec3 cirrus_col = mix(vec3(0.06, 0.10, 0.18), vec3(0.96, 0.98, 1.0), day_t);
+			cirrus_col = mix(cirrus_col, vec3(1.28, 0.56, 0.28), clamp(sunset_t * 0.92 + golden_t * 0.56, 0.0, 1.0));
 			float cirrus_fade = smoothstep(0.02, 0.24, view_y);
 			sky_col = mix(sky_col, cirrus_col, cirrus * cirrus_fade * (1.0 - fog_haze * 0.7));
 		}
 
-		// Main volumetric cumulus / layered PNW overcast / rainstorm deck
+		// Main volumetric cumulus / layered PNW marine overcast deck
 		float dens = eval_cloud_density(cloud_uv, cloud_cover, rain_intensity, TIME);
 		if (dens > 0.002) {
-			// Two directional optical-depth samples toward sun for true volumetric top/underside contrast!
 			vec2 sun_proj = normalize(sun_dir.xz + vec2(1e-5, 0.0)) * mix(0.28, 0.12, clamp(sun_y, 0.0, 1.0));
 			float d1 = eval_cloud_density(cloud_uv + sun_proj * 0.18, cloud_cover, rain_intensity, TIME);
 			float d2 = eval_cloud_density(cloud_uv + sun_proj * 0.46, cloud_cover, rain_intensity, TIME);
 			float optical_depth = d1 * 0.62 + d2 * 0.38;
 
 			// Beer-Lambert sunlight transmittance + silver-lining powder scatter
-			float shadow_k = mix(2.15, 3.65, rain_intensity * 0.7 + smoothstep(0.65, 1.0, cloud_cover) * 0.3);
+			float shadow_k = mix(2.10, 3.55, rain_intensity * 0.7 + smoothstep(0.65, 1.0, cloud_cover) * 0.3);
 			float direct_lit = exp(-optical_depth * shadow_k);
 			float powder = 1.0 - exp(-dens * 2.5);
-			float silver_lining = (pow(sun_dot_pos, 7.0) * 0.45 + pow(sun_dot_pos, 32.0) * 0.68)
-				* (1.0 - dens * 0.55) * sun_above * (1.0 - rain_intensity * 0.72);
+			float silver_lining = (pow(sun_dot_pos, 7.0) * 0.46 + pow(sun_dot_pos, 32.0) * 0.72)
+				* (1.0 - dens * 0.52) * sun_above * (1.0 - rain_intensity * 0.65);
 
-			// Lit cloud tops & sunlit warm edges
-			vec3 c_top_day = mix(vec3(1.06, 1.05, 1.03), vec3(0.76, 0.79, 0.83), smoothstep(0.62, 0.98, cloud_cover));
-			c_top_day = mix(c_top_day, vec3(0.46, 0.49, 0.54), rain_intensity * 0.82);
-			c_top_day = mix(c_top_day, vec3(1.18, 0.82, 0.56), golden_t * 0.45 * (1.0 - rain_intensity * 0.70));
-			vec3 c_top_set = mix(vec3(1.36, 0.62, 0.30), vec3(0.64, 0.36, 0.32), rain_intensity * 0.72);
-			vec3 c_top_twi = vec3(0.36, 0.22, 0.34);
-			vec3 c_top_ngt = vec3(0.048, 0.070, 0.122) + vec3(0.07, 0.095, 0.15) * pow(moon_dot_pos, 8.0) * (0.35 + 0.65 * moon_phase);
+			// Soft silver breaks inside Portland overcast & rain decks (thinner pockets glowing softly!)
+			float marine_w = smoothstep(0.50, 0.92, cloud_cover);
+			float silver_break = smoothstep(0.84, 0.34, optical_depth) * smoothstep(0.16, 0.62, dens)
+				* marine_w * (0.45 + 0.55 * day_t) * (1.0 - fog_haze * 0.60);
+			vec3 silver_break_col = mix(vec3(0.64, 0.74, 0.86), vec3(0.96, 0.76, 0.56), clamp(golden_t * 0.75 + sunset_t * 0.65, 0.0, 1.0));
+
+			// Lit cloud tops & sunlit Cascade golden edges
+			vec3 c_top_day = mix(vec3(1.06, 1.05, 1.03), vec3(0.76, 0.81, 0.87), smoothstep(0.60, 0.98, cloud_cover));
+			c_top_day = mix(c_top_day, vec3(0.48, 0.53, 0.60), rain_intensity * 0.78);
+			c_top_day = mix(c_top_day, vec3(1.26, 0.84, 0.52), golden_t * 0.58 * (1.0 - rain_intensity * 0.68));
+			vec3 c_top_set = mix(vec3(1.42, 0.64, 0.28), vec3(0.66, 0.38, 0.34), rain_intensity * 0.70);
+			vec3 c_top_twi = vec3(0.38, 0.22, 0.34);
+			vec3 c_top_ngt = vec3(0.044, 0.066, 0.118) + vec3(0.075, 0.10, 0.16) * pow(moon_dot_pos, 8.0) * (0.35 + 0.65 * moon_phase);
 
 			vec3 cloud_lit_col = c_top_ngt;
 			cloud_lit_col = mix(cloud_lit_col, c_top_twi, twilight_t);
 			cloud_lit_col = mix(cloud_lit_col, c_top_day, day_t);
 			cloud_lit_col = mix(cloud_lit_col, c_top_set, sunset_t * 0.90);
 
-			// Realistic darker shaded cloud undersides (brooding storm slate + western Cyberpunk teal city bounce at night!)
-			vec3 c_base_day = mix(vec3(0.44, 0.52, 0.64), vec3(0.30, 0.34, 0.40), smoothstep(0.55, 0.95, cloud_cover));
-			c_base_day = mix(c_base_day, vec3(0.14, 0.16, 0.20), rain_intensity * 0.88);
-			vec3 c_base_set = mix(vec3(0.34, 0.18, 0.28), vec3(0.18, 0.12, 0.17), rain_intensity * 0.72);
-			vec3 pdx_cloud_bounce = mix(vec3(0.024, 0.038, 0.068), vec3(0.062, 0.158, 0.215), west_dome * (0.45 + 0.55 * h_grad));
-			pdx_cloud_bounce += vec3(0.078, 0.042, 0.095) * west_core * (0.35 + 0.65 * h_grad);
-			vec3 c_base_ngt = mix(vec3(0.022, 0.034, 0.062), pdx_cloud_bounce, cloud_cover * (0.50 + 0.50 * h_grad));
+			// Moody darker shaded marine undersides + western urban sodium/Cyberpunk teal city bounce at night
+			vec3 c_base_day = mix(vec3(0.42, 0.51, 0.64), vec3(0.27, 0.32, 0.39), smoothstep(0.54, 0.95, cloud_cover));
+			c_base_day = mix(c_base_day, vec3(0.13, 0.16, 0.21), rain_intensity * 0.86);
+			vec3 c_base_set = mix(vec3(0.34, 0.18, 0.29), vec3(0.17, 0.12, 0.18), rain_intensity * 0.72);
+			vec3 pdx_cloud_bounce = mix(vec3(0.020, 0.032, 0.060), vec3(0.068, 0.165, 0.225) + pdx_sodium_glow * 0.24, west_dome * (0.45 + 0.55 * h_grad));
+			pdx_cloud_bounce += vec3(0.082, 0.040, 0.098) * west_core * (0.35 + 0.65 * h_grad);
+			vec3 c_base_ngt = mix(vec3(0.018, 0.028, 0.054), pdx_cloud_bounce, cloud_cover * (0.52 + 0.48 * h_grad));
 
 			vec3 cloud_shade_col = c_base_ngt;
 			cloud_shade_col = mix(cloud_shade_col, c_base_set, max(twilight_t * 0.72, sunset_t * 0.88));
 			cloud_shade_col = mix(cloud_shade_col, c_base_day, day_t * (1.0 - sunset_t * 0.55));
 
-			// Combine underside ambient + self-shadowed top illumination + sunlit silver/crimson rim!
 			float lit_weight = clamp(direct_lit * mix(0.55, 1.15, powder) * (0.28 + 0.72 * clamp(sun_y * 2.4 + 0.35, 0.0, 1.0)), 0.0, 1.0);
-			float underside_ao = mix(1.0, 0.66, dens * (0.55 + 0.45 * rain_intensity));
+			float underside_ao = mix(1.0, 0.64, dens * (0.55 + 0.45 * rain_intensity));
 			vec3 cloud_col = mix(cloud_shade_col * underside_ao, cloud_lit_col, lit_weight);
-			cloud_col += sun_col * silver_lining * 0.88;
+			cloud_col += sun_col * silver_lining * 0.92;
+			cloud_col += silver_break_col * silver_break * 0.34;
+
+			// Low-altitude drifting rain-scud / marine deck during Portland overcast & rain (1 cheap fbm3!)
+			if (marine_w > 0.05) {
+				vec2 scud_uv = dome_uv * 1.38 + wind_offset * 1.85 + vec2(3.7, -8.2);
+				float scud_n = fbm3(scud_uv + vec2(TIME * 0.018, -TIME * 0.011));
+				float scud_mask = smoothstep(0.54 - rain_intensity * 0.16, 0.86 - rain_intensity * 0.10, scud_n)
+					* marine_w * (0.35 + 0.65 * rain_intensity);
+				vec3 scud_col = mix(cloud_shade_col * 0.62, cloud_shade_col * 0.78 + pdx_cloud_bounce * 0.35, night_t);
+				cloud_col = mix(cloud_col, scud_col, scud_mask * 0.58);
+			}
 
 			// Electric blue-white Pacific NW thunderstorm sheet-lightning underbelly glow!
 			if (lightning_flash > 0.001) {
@@ -436,11 +480,11 @@ void sky() {
 	// --- 4. LUSH DAMP PACIFIC NW GROUND HEMISPHERE BOUNCE (FOR PHOTOREALISTIC IBL) ---
 	if (view_y < 0.0) {
 		float down_t = clamp(-view_y, 0.0, 1.0);
-		vec3 gnd_day   = mix(vec3(0.135, 0.168, 0.118), vec3(0.085, 0.102, 0.095), rain_intensity * 0.65 + cloud_cover * 0.25);
-		vec3 gnd_set   = vec3(0.105, 0.072, 0.058);
-		vec3 gnd_night = vec3(0.010, 0.016, 0.026);
+		vec3 gnd_day   = mix(vec3(0.130, 0.168, 0.115), vec3(0.078, 0.098, 0.096), rain_intensity * 0.65 + cloud_cover * 0.25);
+		vec3 gnd_set   = vec3(0.112, 0.074, 0.056);
+		vec3 gnd_night = vec3(0.009, 0.015, 0.025);
 		vec3 gnd_col = mix(gnd_night, gnd_day, day_t);
-		gnd_col = mix(gnd_col, gnd_set, sunset_t * 0.68);
+		gnd_col = mix(gnd_col, gnd_set, clamp(sunset_t * 0.70 + golden_t * 0.28, 0.0, 1.0));
 		gnd_col = mix(gnd_col, horiz_ref * 0.72, fog_haze * 0.75);
 		if (lightning_flash > 0.001) {
 			gnd_col += vec3(0.09, 0.14, 0.24) * lightning_flash;

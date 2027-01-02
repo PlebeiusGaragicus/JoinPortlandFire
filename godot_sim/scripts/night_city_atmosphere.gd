@@ -75,6 +75,21 @@ const LAMP_CORRIDORS: Array = [
 	[-85.0, -8.0, -1000.0, 1000.0],         # Chavez
 ]
 
+## Major Eastside Portland intersections where cool 4400K LED crosswalk cones contrast against warm sodium poles
+const _LED_CROSSWALK_NODES: Array = [
+	Vector2(-38.0, -157.0),   # SE Chavez & Hawthorne
+	Vector2(-41.0, -650.0),   # SE Chavez & Belmont
+	Vector2(-28.0,  650.0),   # SE Chavez & Division
+	Vector2(-235.0, -157.5),  # SE 37th & Hawthorne (Bagdad / Powell's crosswalk)
+	Vector2(-300.0, -645.0),  # SE 34th & Belmont
+	Vector2(-240.0,  650.5),  # SE 34th & Division
+	Vector2(-36.5,   -5.0),   # Station 9 / SE Chavez apparatus crossing
+]
+
+const _BASE_POOL_NEON_AMBER := Color(1.0, 0.66, 0.16)
+const _BASE_POOL_NEON_SODIUM := Color(1.0, 0.45, 0.10)
+const _FIRE_POOL_ORANGE := Color(1.0, 0.36, 0.07)
+
 ## Street centerlines [x, z]; "hw" is the curb offset and "walk" the pool centre beyond the curb.
 const STREETS: Dictionary = {
 	"hawthorne": {"hw": 7.9, "walk": 1.5, "line": [[-700.0, -158.6], [-235.0, -157.7], [46.0, -156.9], [380.0, -155.7]]},
@@ -422,6 +437,10 @@ const _P_LENGTH_SCALE: StringName = &"length_scale"
 const _P_STEAM_STRENGTH: StringName = &"steam_strength"
 const _P_STEAM_COLOR: StringName = &"steam_color"
 const _P_DRIFT_VELOCITY: StringName = &"drift_velocity"
+const _P_NEON_AMBER: StringName = &"neon_amber"
+const _P_NEON_SODIUM: StringName = &"neon_sodium"
+const _P_WET_GAIN: StringName = &"wet_gain"
+const _P_STREAK_GAIN: StringName = &"streak_gain"
 
 # V11-G3 Wet-Asphalt Emergency Lightbar Strobe Reflections (30 Hz, zero per-frame allocations)
 var _asphalt_mats: Array[ShaderMaterial] = []
@@ -439,6 +458,18 @@ var _strobe_pos_b: Vector3 = STROBE_OFF_POS
 var _strobe_col_b: Vector3 = Vector3(0.10, 0.45, 1.0)
 var _strobe_energy_b: float = 0.0
 var _last_strobe_active: bool = false
+
+# Dynamic Fire-Glow Wet-Pavement Orange Reflection & Atmospheric Warmth (zero extra lights / zero shadow casters!)
+var _fire_engine_ref: Node = null
+var _fire_override_ttl: float = 0.0
+var _fire_world_pos: Vector3 = STROBE_OFF_POS
+var _fire_glow_target: float = 0.0
+var _fire_glow_level: float = 0.0
+var _fire_backdraft_target: float = 0.0
+var _fire_backdraft_level: float = 0.0
+var _fire_flicker_t: float = 0.0
+var _last_pool_fire_w: float = -1.0
+var _last_pool_rain_night_w: float = -1.0
 
 # V12-A4 Engine 9 beams and steam: children of the rig, so they follow its pitch, roll and steering
 var _engine_fx_rig: Node3D = null
@@ -484,6 +515,7 @@ func _exit_tree() -> void:
 	_engine_fx_rig = null
 	_strobe_primary = null
 	_strobe_secondary = null
+	_fire_engine_ref = null
 	stats.clear()
 
 
@@ -590,7 +622,76 @@ func get_strobe_state() -> Dictionary:
 		"energy_b": _strobe_energy_b,
 		"rain_ripple_time": _rain_ripple_t,
 		"asphalt_mat_count": _asphalt_mats.size(),
+		"fire_glow_level": _fire_glow_level,
+		"fire_backdraft_level": _fire_backdraft_level,
 	}
+
+
+func set_active_fire_glow(fire_pos: Vector3, intensity: float, backdraft_surge: float = 0.0) -> void:
+	## Drives zero-cost dynamic wet-pavement orange fire reflection streaks and pool warmth
+	## when a structure fire or backdraft burns nearby (zero extra lights or shadow casters!).
+	_fire_world_pos = fire_pos
+	_fire_glow_target = clampf(intensity, 0.0, 1.0)
+	_fire_backdraft_target = clampf(backdraft_surge, 0.0, 1.0)
+	_fire_override_ttl = 1.25
+
+
+func get_fire_glow_state() -> Dictionary:
+	return {
+		"fire_pos": _fire_world_pos,
+		"intensity": _fire_glow_level,
+		"backdraft_surge": _fire_backdraft_level,
+	}
+
+
+func _poll_fire_scene_state() -> void:
+	if _fire_override_ttl > 0.0:
+		return
+	if not is_instance_valid(_fire_engine_ref):
+		var parent_node := get_parent()
+		if parent_node != null and is_instance_valid(parent_node):
+			_fire_engine_ref = parent_node.get_node_or_null("FirePropagationEngine")
+	if not is_instance_valid(_fire_engine_ref) or not _fire_engine_ref.has_method(&"get_fire_status"):
+		_fire_glow_target = 0.0
+		_fire_backdraft_target = 0.0
+		return
+	var st_v: Variant = _fire_engine_ref.call(&"get_fire_status")
+	if not (st_v is Dictionary):
+		_fire_glow_target = 0.0
+		_fire_backdraft_target = 0.0
+		return
+	var st := st_v as Dictionary
+	if not bool(st.get("active", false)):
+		_fire_glow_target = 0.0
+		_fire_backdraft_target = 0.0
+		return
+	var f_pos := Vector3.ZERO
+	if _fire_engine_ref.has_method(&"get_fire_center"):
+		var c_v: Variant = _fire_engine_ref.call(&"get_fire_center")
+		if c_v is Vector3:
+			f_pos = c_v as Vector3
+	var knock := clampf(float(st.get("knockdown_pct", 0.0)) / 100.0, 0.0, 1.0)
+	var base_int := clampf(1.0 - knock, 0.0, 1.0)
+	var bd_surge := 0.55 if bool(st.get("flashover", false)) else 0.0
+	if _fire_engine_ref.has_method(&"get_vvdc_state"):
+		var vv_v: Variant = _fire_engine_ref.call(&"get_vvdc_state")
+		if vv_v is Dictionary:
+			var vv := vv_v as Dictionary
+			var fg := clampf(float(vv.get("fire_glow_intensity", base_int)), 0.0, 1.5)
+			base_int = clampf(maxf(base_int * 0.72, fg * 0.85), 0.0, 1.0)
+			var bds := String(vv.get("backdraft_stage", "NONE")).to_upper()
+			if bds.contains("DEFLAG") or bds.contains("BLAST"):
+				bd_surge = maxf(bd_surge, 1.0)
+			elif bds.contains("POST") or bool(vv.get("flashover_active", false)):
+				bd_surge = maxf(bd_surge, 0.68)
+	# Proximity fade around active camera so distant fires never warm unrelated neighborhoods
+	var prox := 1.0
+	if is_instance_valid(_wx) and is_instance_valid(_wx.follow_camera_node):
+		var cam_d := _wx.follow_camera_node.global_position.distance_to(f_pos)
+		prox = 1.0 - smoothstep(26.0, 155.0, cam_d)
+	_fire_world_pos = f_pos
+	_fire_glow_target = base_int * prox
+	_fire_backdraft_target = bd_surge * prox
 
 
 func _is_asphalt_strobe_material(mat: ShaderMaterial) -> bool:
@@ -669,29 +770,41 @@ func _update_emergency_strobes(dt: float, force: bool) -> void:
 	var rain := clampf(_wx.rain_intensity, 0.0, 1.0) if is_instance_valid(_wx) else 0.0
 
 	_strobe_phase_t = fmod(_strobe_phase_t + dt, 1000.0)
+	_fire_flicker_t = fmod(_fire_flicker_t + dt, 1000.0)
+	if _fire_override_ttl > 0.0:
+		_fire_override_ttl = maxf(0.0, _fire_override_ttl - dt)
+	_fire_glow_level = move_toward(_fire_glow_level, _fire_glow_target, dt * (2.2 if _fire_glow_target > _fire_glow_level else 0.85))
+	_fire_backdraft_level = move_toward(_fire_backdraft_level, _fire_backdraft_target, dt * (3.8 if _fire_backdraft_target > _fire_backdraft_level else 1.1))
 	if wetness > 0.45:
 		_rain_ripple_t = fmod(_rain_ripple_t + dt * lerpf(0.75, 1.35, rain), 1000.0)
 
-	var energy_scale := lerpf(0.72, 1.95, maxf(night, rain * 0.72))
+	var energy_scale := lerpf(0.74, 2.08, maxf(night, rain * 0.76))
 	var any_active := false
+	var primary_active := wetness > 0.15 and _is_node_strobe_enabled(_strobe_primary, night, rain)
+	var secondary_active := wetness > 0.15 and _is_node_strobe_enabled(_strobe_secondary, night, rain)
+	var fire_wet_active := wetness > 0.12 and (_fire_glow_level > 0.03 or _fire_backdraft_level > 0.03) and _fire_world_pos != STROBE_OFF_POS
 
-	# Primary A: Engine 9 / Chief C4 red-white Whelen LED lightbar
-	if wetness > 0.15 and _is_node_strobe_enabled(_strobe_primary, night, rain):
+	# Primary A: Engine 9 / Chief C4 Whelen LED lightbar (driver-side crimson/white bank)
+	if primary_active:
 		var cyc_a := fmod(_strobe_phase_t * 3.25, 1.0)
 		var is_red := cyc_a < 0.5
 		var sub_a := cyc_a if is_red else (cyc_a - 0.5)
 		var pulse_a := _double_flash_pulse(sub_a)
 		var p_a := _strobe_primary.global_position if _strobe_primary.is_inside_tree() else _strobe_primary.position
-		_strobe_pos_a = p_a + Vector3(0.0, 3.25, 0.0)
-		_strobe_col_a = Vector3(1.0, 0.09, 0.05) if is_red else Vector3(1.0, 0.93, 0.88)
-		_strobe_energy_a = (1.15 if is_red else 0.92) * pulse_a * energy_scale
+		var lat_a := (-_strobe_primary.global_basis.x * 0.82) if (_strobe_primary.is_inside_tree() and not secondary_active and not fire_wet_active) else Vector3.ZERO
+		_strobe_pos_a = p_a + lat_a + Vector3(0.0, 3.25, 0.0)
+		_strobe_col_a = Vector3(1.0, 0.08, 0.04) if is_red else Vector3(1.0, 0.94, 0.88)
+		_strobe_energy_a = (1.22 if is_red else 0.96) * pulse_a * energy_scale
 		any_active = true
 	else:
 		_strobe_pos_a = STROBE_OFF_POS
 		_strobe_energy_a = 0.0
 
-	# Secondary B: PPB / AMR alternating electric cobalt-blue & crimson-red lightbar
-	if wetness > 0.15 and _is_node_strobe_enabled(_strobe_secondary, night, rain):
+	# Secondary B:
+	#   1. Explicit PPB / AMR blue-red emergency unit when attached
+	#   2. Dynamic structure-fire / backdraft molten-orange wet-pavement reflection bounce when burning nearby
+	#   3. Engine 9 officer-side electric Code-3 cobalt-blue bank (creates crossing red/blue wet-street reflections!)
+	if secondary_active:
 		var cyc_b := fmod(_strobe_phase_t * 3.55 + 0.37, 1.0)
 		var is_blue := cyc_b < 0.5
 		var sub_b := cyc_b if is_blue else (cyc_b - 0.5)
@@ -699,7 +812,27 @@ func _update_emergency_strobes(dt: float, force: bool) -> void:
 		var p_b := _strobe_secondary.global_position if _strobe_secondary.is_inside_tree() else _strobe_secondary.position
 		_strobe_pos_b = p_b + Vector3(0.0, 2.05, 0.0)
 		_strobe_col_b = Vector3(0.06, 0.42, 1.0) if is_blue else Vector3(1.0, 0.08, 0.10)
-		_strobe_energy_b = (1.18 if is_blue else 1.05) * pulse_b * energy_scale
+		_strobe_energy_b = (1.22 if is_blue else 1.08) * pulse_b * energy_scale
+		any_active = true
+	elif fire_wet_active:
+		var f_flick := 0.80 + 0.12 * sin(_fire_flicker_t * 7.4) + 0.08 * sin(_fire_flicker_t * 13.7 + 1.3)
+		var f_eff := clampf(_fire_glow_level * (0.75 + 0.45 * night) + _fire_backdraft_level * 0.85, 0.0, 1.45)
+		_strobe_pos_b = _fire_world_pos + Vector3(0.0, 3.1, 0.0)
+		var bd_t := clampf(_fire_backdraft_level, 0.0, 1.0)
+		_strobe_col_b = Vector3(1.0, lerpf(0.36, 0.58, bd_t), lerpf(0.07, 0.18, bd_t))
+		_strobe_energy_b = f_eff * f_flick * lerpf(0.88, 1.55, maxf(night, rain * 0.55))
+		any_active = true
+	elif primary_active:
+		# Opposite-phase Code-3 electric cobalt-blue bank on officer side of apparatus roof
+		var cyc_blue := fmod(_strobe_phase_t * 3.25 + 0.5, 1.0)
+		var is_cobalt := cyc_blue < 0.5
+		var sub_blue := cyc_blue if is_cobalt else (cyc_blue - 0.5)
+		var pulse_blue := _double_flash_pulse(sub_blue)
+		var p_p := _strobe_primary.global_position if _strobe_primary.is_inside_tree() else _strobe_primary.position
+		var lat_b := (_strobe_primary.global_basis.x * 0.82) if _strobe_primary.is_inside_tree() else Vector3(0.82, 0.0, 0.0)
+		_strobe_pos_b = p_p + lat_b + Vector3(0.0, 3.25, 0.0)
+		_strobe_col_b = Vector3(0.06, 0.44, 1.0) if is_cobalt else Vector3(0.38, 0.72, 1.0)
+		_strobe_energy_b = (1.16 if is_cobalt else 0.72) * pulse_blue * energy_scale
 		any_active = true
 	else:
 		_strobe_pos_b = STROBE_OFF_POS
@@ -731,10 +864,13 @@ func _update_emergency_strobes(dt: float, force: bool) -> void:
 func _update_state(force: bool) -> void:
 	if not is_instance_valid(_wx) or _cones_root == null:
 		return
+	_poll_fire_scene_state()
 	_ensure_engine_fx()
 	_update_engine_fx_state()
 	var night := clampf(_wx.night_factor, 0.0, 1.0)
 	var rain := clampf(_wx.rain_intensity, 0.0, 1.0)
+	var fire_w := clampf(maxf(_fire_glow_level, _fire_backdraft_level), 0.0, 1.0)
+	var rain_night_w := clampf(night * smoothstep(0.18, 0.65, rain), 0.0, 1.0)
 	# Same haze curve as WeatherLightingController.apply_all()
 	var haze := pow(clampf(1.0 - inverse_lerp(350.0, 10000.0, _wx.visibility_m), 0.0, 1.0), 1.55)
 	if not _wx.live_mode and _wx.weather == WeatherLightingController.Weather.HEAVY_FOG:
@@ -753,6 +889,8 @@ func _update_state(force: bool) -> void:
 			and absf(boost - _last_s_boost) <= 0.002
 			and absf(density_scaled - _last_s_density) <= 0.002
 			and absf(cc - _last_s_cloud) <= 0.002
+			and absf(fire_w - _last_pool_fire_w) <= 0.015
+			and absf(rain_night_w - _last_pool_rain_night_w) <= 0.015
 		):
 			return
 	_has_last_state = true
@@ -762,6 +900,8 @@ func _update_state(force: bool) -> void:
 	_last_s_boost = boost
 	_last_s_density = density_scaled
 	_last_s_cloud = cc
+	_last_pool_fire_w = fire_w
+	_last_pool_rain_night_w = rain_night_w
 
 	var on := night >= NIGHT_ON
 	var wet := _effective_wetness()
@@ -775,6 +915,10 @@ func _update_state(force: bool) -> void:
 		_pool_mat.set_shader_parameter(_P_FOG_DENSITY, density)
 		_pool_mat.set_shader_parameter(_P_WETNESS, wet)
 		_pool_mat.set_shader_parameter(_P_RAIN_INTENSITY, rain)
+		_pool_mat.set_shader_parameter(_P_WET_GAIN, lerpf(1.88, 2.12, rain_night_w))
+		_pool_mat.set_shader_parameter(_P_STREAK_GAIN, lerpf(1.28, 1.46, rain_night_w))
+		_pool_mat.set_shader_parameter(_P_NEON_AMBER, _BASE_POOL_NEON_AMBER.lerp(_FIRE_POOL_ORANGE, fire_w * 0.42))
+		_pool_mat.set_shader_parameter(_P_NEON_SODIUM, _BASE_POOL_NEON_SODIUM.lerp(_FIRE_POOL_ORANGE, fire_w * 0.36))
 	if not on:
 		return
 	_cone_mat.set_shader_parameter(_P_NIGHT_FACTOR, night)
@@ -944,11 +1088,19 @@ func _build_lamp_cones(lights: Array) -> void:
 		if twin:
 			continue
 		heads.append(h2)
-		# The arterials were converted to LED first; side streets keep more sodium lamps
-		var led := _hash01(x, z, 1.0) < (0.72 if r[5] else 0.42)
+		# Major Portland crosswalks & intersections glow crisp cool LED; residential & mid-block poles keep warm sodium-amber!
+		var near_crosswalk := false
+		for cwi in range(_LED_CROSSWALK_NODES.size()):
+			var cw: Vector2 = _LED_CROSSWALK_NODES[cwi]
+			var cdx := x - cw.x
+			var cdz := z - cw.y
+			if cdx * cdx + cdz * cdz < 1024.0:
+				near_crosswalk = true
+				break
+		var led := near_crosswalk or (_hash01(x, z, 1.0) < (0.56 if r[5] else 0.28))
 		if led:
 			led_count += 1
-		var tone := (0.88 if led else 0.0) + 0.12 * _hash01(x, z, 2.0)
+		var tone := (0.90 if near_crosswalk else (0.86 if led else 0.0)) + 0.10 * _hash01(x, z, 2.0)
 		var custom := Color(tone, _hash01(x, z, 3.0), 0.85 + 0.30 * _hash01(x, z, 4.0), 0.0)
 		items.append([Transform3D(Basis(Vector3.UP, yaw), head), Color.WHITE, custom])
 
@@ -1502,8 +1654,10 @@ func _update_engine_fx_state() -> void:
 	_steam_node.visible = steam > 0.01
 	if _steam_node.visible:
 		_steam_mat.set_shader_parameter(_P_STEAM_STRENGTH, steam * (1.0 - smoothstep(4.0, 13.0, _rig_velocity.length())))
-		# Unshaded, so dim it by hand: grey daylight to streetlight-amber night
-		_steam_mat.set_shader_parameter(_P_STEAM_COLOR, Color(0.78, 0.83, 0.88).lerp(Color(0.40, 0.33, 0.28), dark))
+		# Unshaded, so dim it by hand: grey daylight -> streetlight-amber night -> fire-warm glow near active fire
+		var base_steam := Color(0.78, 0.83, 0.88).lerp(Color(0.40, 0.33, 0.28), dark)
+		var fire_warm := clampf(maxf(_fire_glow_level, _fire_backdraft_level), 0.0, 1.0)
+		_steam_mat.set_shader_parameter(_P_STEAM_COLOR, base_steam.lerp(Color(0.95, 0.52, 0.24), fire_warm * 0.42))
 
 
 ## Puffs hang in the air while the rig drives on: 30 Hz, only while the steam is visible and near camera.
@@ -1529,7 +1683,11 @@ func _update_steam_drift(dt: float) -> void:
 		_rig_velocity = Vector3.ZERO
 	_rig_last_pos = p
 	_rig_pos_valid = true
-	var blow := deg_to_rad(_wx.wind_dir_deg + 180.0) if is_instance_valid(_wx) else 0.0
-	var wind := clampf(_wx.wind_speed_mph * 0.04, 0.05, 0.7) if is_instance_valid(_wx) else 0.1
-	_steam_mat.set_shader_parameter(_P_DRIFT_VELOCITY,
-			Vector3(sin(blow) * wind, 0.0, -cos(blow) * wind) - _rig_velocity)
+	var wind_drift := Vector3(0.0, 0.0, 0.1)
+	if is_instance_valid(_wx):
+		var wv := _wx.get_live_wind_vector()
+		var wh := Vector2(wv.x, wv.z)
+		var wspd := clampf(wh.length() * 0.14, 0.05, 1.15)
+		var wdir := wh.normalized() if wh.length_squared() > 0.0001 else Vector2(0.0, 1.0)
+		wind_drift = Vector3(wdir.x * wspd, clampf(wv.y * 0.35, -0.08, 0.12), wdir.y * wspd)
+	_steam_mat.set_shader_parameter(_P_DRIFT_VELOCITY, wind_drift - _rig_velocity)

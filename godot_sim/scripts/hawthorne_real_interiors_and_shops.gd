@@ -18,7 +18,8 @@ extends Node3D
 ## the real street wall. Curb lines are data/pbot_curbs.geojson.
 
 const INTERIOR_CULL: float = 85.0
-const SIGN_CULL: float = 320.0
+const SIGN_CULL: float = 190.0       # signs, facades, murals and room shells
+const PATIO_CULL: float = 115.0      # decks and heaters
 const STREET_CELL: float = 80.0
 const DOOR_W: float = 1.80
 const CURB_MARGIN: float = 0.25
@@ -299,7 +300,7 @@ func setup(wd: WorldData, wx: WeatherLightingController, instances_dict: Diction
 	_wx = wx
 	_rng.seed = 97214
 	for key: String in ["businesses", "signs", "neon_signs", "window_displays", "heaters", "decks",
-			"murals", "interiors", "instances", "out_of_bounds_dropped", "street_props_skipped"]:
+			"murals", "interiors", "instances", "out_of_bounds_dropped", "street_props_skipped", "hero_skipped"]:
 		stats[key] = 0
 
 	_collect(instances_dict)
@@ -316,9 +317,9 @@ func setup(wd: WorldData, wx: WeatherLightingController, instances_dict: Diction
 	_text_cache.clear()
 	_apply_ramp(true)
 
-	print("  HawthorneRealBusinesses: %d businesses, %d signs, %d neons, %d window displays, %d heaters, %d decks, %d murals | %d interiors, %d batched pieces, %d dropped out of bounds" % [
+	print("  HawthorneRealBusinesses: %d businesses, %d signs, %d neons, %d window displays, %d heaters, %d decks, %d murals | %d interiors, %d batched pieces, %d dropped out of bounds, %d left to hero landmarks" % [
 		stats["businesses"], stats["signs"], stats["neon_signs"], stats["window_displays"], stats["heaters"],
-		stats["decks"], stats["murals"], stats["interiors"], stats["instances"], stats["out_of_bounds_dropped"]])
+		stats["decks"], stats["murals"], stats["interiors"], stats["instances"], stats["out_of_bounds_dropped"], stats["hero_skipped"]])
 
 
 func _process(delta: float) -> void:
@@ -438,6 +439,8 @@ func _curb_z(x: float, north: bool) -> float:
 ## every building, and clear of existing street furniture.
 func _sidewalk_ok(c: Vector3, half: Vector2, north: bool) -> bool:
 	var curb := _curb_z(c.x, north)
+	if HawthorneBelmontNightlife.hero_blocks(Rect2(c.x - half.x, c.z - half.y, half.x * 2.0, half.y * 2.0)):
+		return false      # would stand on a hero plaza or its stairs
 	if north and c.z + half.y > curb - CURB_MARGIN:
 		return false
 	if not north and c.z - half.y < curb + CURB_MARGIN:
@@ -446,6 +449,13 @@ func _sidewalk_ok(c: Vector3, half: Vector2, north: bool) -> bool:
 		if absf(o.x - c.x) < half.x + 0.3 and absf(o.y - c.z) < half.y + 0.3:
 			return false
 	return true
+
+
+## World XZ box around a local rectangle: x0..x1 along the facade, z0..z1 out from it (negative = into the building).
+func _area(f: Transform3D, x0: float, x1: float, z0: float, z1: float) -> Rect2:
+	var a := f * Vector3(x0, 0.0, z0)
+	var b := f * Vector3(x1, 0.0, z1)
+	return Rect2(a.x, a.z, b.x - a.x, b.z - a.z).abs()
 
 
 func _facade_frame(x: float, z: float, n: Vector3, y: float) -> Transform3D:
@@ -462,17 +472,19 @@ func _new_batch(label: String, frame: Transform3D, cull: float, paint: ShaderMat
 	return b
 
 
-func _street_cell(p: Vector3) -> Batch:
-	var key := Vector2i(int(floor(p.x / STREET_CELL)), int(floor(p.z / STREET_CELL)))
+func _street_cell(p: Vector3, patio: bool = false) -> Batch:
+	var cell := Vector2i(int(floor(p.x / STREET_CELL)), int(floor(p.z / STREET_CELL)))
+	var key := "%s_%d_%d" % ["Patio" if patio else "Street", cell.x, cell.y]
 	if not _cells.has(key):
-		var o := Vector3((key.x + 0.5) * STREET_CELL, p.y, (key.y + 0.5) * STREET_CELL)
-		_cells[key] = _new_batch("Street_%d_%d" % [key.x, key.y], Transform3D(Basis.IDENTITY, o), SIGN_CULL, _street_paint)
+		var o := Vector3((cell.x + 0.5) * STREET_CELL, p.y, (cell.y + 0.5) * STREET_CELL)
+		_cells[key] = _new_batch(key, Transform3D(Basis.IDENTITY, o), PATIO_CULL if patio else SIGN_CULL, _street_paint)
 	return _cells[key]
 
 
-## Draw into the street cell that owns this facade, with `frame` as the local frame.
-func _use_street(frame: Transform3D) -> void:
-	_b = _street_cell(frame.origin)
+## Draw into the street cell that owns this facade, with `frame` as the local frame. `patio`: small sidewalk pieces,
+## which share a batch with the shorter draw distance.
+func _use_street(frame: Transform3D, patio: bool = false) -> void:
+	_b = _street_cell(frame.origin, patio)
 	_t = _b.frame.affine_inverse() * frame
 	_bounded = false
 
@@ -631,20 +643,12 @@ func _build_shop(shop: Dictionary) -> void:
 	var n: Vector3 = shop["n"]
 	var x: float = shop["x"]
 	var z: float = shop["z"]
-	# Never double-place flat plaques or walk-in suites over dedicated 3D V16 hero landmarks!
-	var pt2 := Vector2(x, z)
-	for spec: Dictionary in PortlandV16HeroLandmarks.HERO_SPECS:
-		var glb_path := String(spec.get("glb", ""))
-		if glb_path == "" or not ResourceLoader.exists(glb_path):
-			continue
-		if spec.has("shell_cuts"):
-			for r in spec["shell_cuts"]:
-				if r is Rect2 and (r as Rect2).size.x > 0.0 and (r as Rect2).grow(2.0).has_point(pt2):
-					return
-		elif spec.has("shell_cut") and spec["shell_cut"] is Rect2:
-			var r0: Rect2 = spec["shell_cut"]
-			if r0.size.x > 0.0 and r0.grow(2.0).has_point(pt2):
-				return
+	# V16 hero landmarks (shell_cut / shell_cuts + 1.5 m) bring their own storefronts. The box covers the sign board, the
+	# neon blade beside it and the display case; decks and heaters are tested one by one in _sidewalk_ok()
+	var reach := maxf(float(shop["w"]) * 0.5 + 0.40, 3.25)
+	if HawthorneBelmontNightlife.hero_blocks(_area(_facade_frame(x, z, n, 0.0), -reach, reach, -0.3, 1.8)):
+		stats["hero_skipped"] += 1
+		return
 	var obb := _obb_at(Vector2(x - n.x * 1.5, z - n.z * 1.5), 0.3)
 	if obb.is_empty():
 		push_warning("HawthorneRealBusinesses: no building behind %s, skipped" % shop["name"])
@@ -660,7 +664,13 @@ func _build_shop(shop: Dictionary) -> void:
 	_build_sidewalk(shop, frame)
 	if shop.has("suite"):
 		var sx: float = shop.get("suite_x", x)
-		_build_suite(String(shop["suite"]), _facade_frame(sx, z, n, _wd.sample_height(sx, z)), obb)
+		var street := _facade_frame(sx, z, n, _wd.sample_height(sx, z))
+		var room: Dictionary = SUITES[String(shop["suite"])]
+		var half_w := float(room["w"]) * 0.5
+		if HawthorneBelmontNightlife.hero_blocks(_area(street, -half_w, half_w, -float(room["d"]), 0.0)):
+			stats["hero_skipped"] += 1
+		else:
+			_build_suite(String(shop["suite"]), street, obb)
 
 
 func _build_sign(shop: Dictionary, out: float) -> void:
@@ -763,6 +773,7 @@ func _display_item(goods: String, p: Vector3) -> float:
 
 
 func _build_sidewalk(shop: Dictionary, frame: Transform3D) -> void:
+	_use_street(frame, true)
 	var n: Vector3 = shop["n"]
 	var north := n.z > 0.5
 	var has_suite := shop.has("suite")
@@ -821,16 +832,22 @@ func _build_deck(cx: float, len: float, dep: float) -> void:
 
 func _build_murals() -> void:
 	# [wall x, z centre, normal x, width, height]: both walls are painted in the 2025 Street View set
+	var mural := -1       # the style goes with the wall, whichever walls are left out
 	for spec: Array in [[-340.2, -174.2, -1.0, 9.6, 2.4], [52.6, -180.4, 1.0, 12.0, 3.0]]:
+		mural += 1
 		var n := Vector3(spec[2], 0, 0)
 		if _obb_at(Vector2(float(spec[0]) - n.x * 1.5, float(spec[1])), 0.3).is_empty():
+			continue
+		var wall := _facade_frame(float(spec[0]), float(spec[1]), n, 0.0)
+		if HawthorneBelmontNightlife.hero_blocks(_area(wall, -float(spec[3]) * 0.5, float(spec[3]) * 0.5, 0.0, 0.3)):
+			stats["hero_skipped"] += 1
 			continue
 		var q := QuadMesh.new()
 		q.size = Vector2(spec[3], spec[4])
 		var mi := MeshInstance3D.new()
-		mi.name = "Mural_%d" % stats["murals"]
+		mi.name = "Mural_%d" % mural
 		mi.mesh = q
-		mi.material_override = _mural_mats[stats["murals"]]
+		mi.material_override = _mural_mats[mural]
 		mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 		mi.visibility_range_end = SIGN_CULL
 		mi.visibility_range_end_margin = 12.0
@@ -846,6 +863,10 @@ func _build_fred_meyer_panels() -> void:
 	var i := 0
 	while z > -236.0:
 		var f := _facade_frame(-53.4, z, Vector3(1, 0, 0), _wd.sample_height(-53.4, z))
+		if HawthorneBelmontNightlife.hero_blocks(_area(f, -3.5, 3.95, 0.0, 0.3)):
+			z -= 7.0
+			i += 1
+			continue
 		_use_street(f)
 		_box(Vector3(0, 0.45, 0.12), Vector3(7.0, 0.90, 0.24), Color(0.42, 0.20, 0.13), 3.0, 0.8)
 		_box(Vector3(0, 1.62, 0.11), Vector3(6.0, 1.36, 0.22), Color(0.66, 0.72, 0.42))

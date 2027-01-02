@@ -41,6 +41,10 @@ signal vehicle_collision_reported(pos: Vector3, speed_mps: float, stage: int, is
 ## Something drove into a TriMet bus. info: {pos, dir, delta_v_mps, closing_mps, striker, striker_mass_kg, engine9, bus_body,
 ## address, casualties}. casualties is what living_npcs.trigger_bus_crash_casualties() returned, {} without such a node.
 signal bus_crash_trauma(info: Dictionary)
+## Heavy-apparatus suspension shock impulse for Engine 9 heave/pitch/roll:
+## info: {delta_v: Vector3, yaw_impulse: float, suspension_jolt: Vector3(heave_mps, pitch_rad_s, roll_rad_s),
+## heave_mps: float, pitch_rad_s: float, roll_rad_s: float, severity: float, source: String, pos: Vector3, target_mass_kg: float}.
+signal engine9_suspension_impulse(info: Dictionary)
 
 const MIN_CRASH_SPEED := 2.6           # Engine 9 or a moving wreck against a vehicle, m/s closing
 const AI_AI_CRASH_SPEED := 4.5         # two drivers on their lanes; below this it is just a tight squeeze
@@ -61,15 +65,60 @@ const MAX_WALL_NORMAL_Y := 0.55        # flatter than this is ground or roof, no
 const WALL_BREACH_SPEED := 4.0         # m/s into the wall, for a sliding wreck
 const E9_PROBE_SPEED := 5.0
 const E9_BUILDING_KG := 100000.0       # what a wall weighs against Engine 9's front end
-const PARKED_KG := 1700.0
+const PARKED_KG := 1650.0
 const POLE_SPEED_KEPT := 0.68
-## Slowest speed (m/s) at which Engine 9 takes down what it runs into, and the share of it that it keeps. Trees, poles & hydrants
-## as in WorldDestructionAndFire, which does not count streetlights; those stand on a breakaway base.
-const STREET_BREAK_MPS := {"pole": 7.5, "tree": 6.5, "hydrant": 4.5, "streetlight": 7.5, "sign": 1.5}
-const STREET_KEPT := {"pole": 0.72, "tree": 0.62, "hydrant": 0.85, "streetlight": 0.86, "sign": 0.98}
-const HEAVY_KG := 7000.0               # lighter vehicles only break the two below, and what strike_power_pole_near() allows
-const LIGHT_KEPT := {"streetlight": 0.70, "sign": 0.93}
+## Slowest speed (m/s) at which Engine 9 takes down what it runs into, and nominal reference kept share at 12 m/s.
+## Live post-shear velocity uses energy + momentum deduction in solve_brittle_shear() so timber poles shave ~1.8-2.4 m/s
+## off a 19.5-ton (17,700 kg) engine without brick-walling it OR acting massless like paper.
+const STREET_BREAK_MPS := {"pole": 7.5, "tree": 6.5, "hydrant": 4.5, "streetlight": 7.5, "sign": 1.5, "fence": 3.0}
+const STREET_KEPT := {"pole": 0.823, "tree": 0.772, "hydrant": 0.945, "streetlight": 0.965, "sign": 0.995, "fence": 0.988}
+const HEAVY_KG := 7000.0               # lighter vehicles use min_light_mps thresholds in BRITTLE_SHEAR_SPECS
+const LIGHT_KEPT := {"streetlight": 0.64, "sign": 0.94, "fence": 0.87, "hydrant": 0.38}
 const STREETLIGHT_KG := 210.0
+## Brittle shear fracture parameters per roadside structure:
+##   min_heavy_mps / min_light_mps: fracture threshold speeds (m/s) for heavy (>= 7 t) vs passenger vehicles
+##   fracture_j: brittle shear + bending fracture work (J) required to snap the structural cross-section
+##   eff_mass_kg: effective detached structural + overhead/root-coupled mass accelerated at bumper contact (kg)
+##   min_kept_heavy / min_kept_light: physical post-fracture carry-through floor once sheared
+##   heave / pitch / roll: chassis suspension shock scaling fed into Engine 9 heave/pitch/roll impulse
+const BRITTLE_SHEAR_SPECS := {
+	"pole": {
+		"min_heavy_mps": 7.5, "min_light_mps": 11.5,
+		"fracture_j": 275000.0, "eff_mass_kg": 1350.0,
+		"min_kept_heavy": 0.42, "min_kept_light": 0.32,
+		"heave": 0.44, "pitch": 0.30, "roll": 0.20,
+	},
+	"tree": {
+		"min_heavy_mps": 6.5, "min_light_mps": INF,
+		"fracture_j": 320000.0, "eff_mass_kg": 2150.0,
+		"min_kept_heavy": 0.34, "min_kept_light": 0.25,
+		"heave": 0.52, "pitch": 0.36, "roll": 0.24,
+	},
+	"streetlight": {
+		"min_heavy_mps": 7.5, "min_light_mps": 7.5,
+		"fracture_j": 55000.0, "eff_mass_kg": 240.0,
+		"min_kept_heavy": 0.80, "min_kept_light": 0.52,
+		"heave": 0.20, "pitch": 0.14, "roll": 0.10,
+	},
+	"hydrant": {
+		"min_heavy_mps": 4.5, "min_light_mps": 8.5,
+		"fracture_j": 95000.0, "eff_mass_kg": 320.0,
+		"min_kept_heavy": 0.72, "min_kept_light": 0.35,
+		"heave": 0.30, "pitch": 0.20, "roll": 0.12,
+	},
+	"sign": {
+		"min_heavy_mps": 1.5, "min_light_mps": 1.5,
+		"fracture_j": 8500.0, "eff_mass_kg": 35.0,
+		"min_kept_heavy": 0.96, "min_kept_light": 0.85,
+		"heave": 0.06, "pitch": 0.04, "roll": 0.03,
+	},
+	"fence": {
+		"min_heavy_mps": 3.0, "min_light_mps": 3.0,
+		"fracture_j": 18000.0, "eff_mass_kg": 90.0,
+		"min_kept_heavy": 0.94, "min_kept_light": 0.78,
+		"heave": 0.10, "pitch": 0.06, "roll": 0.05,
+	},
+}
 const E9_BREACH_SPEED := 5.5
 const E9_BREACH_COOLDOWN := 1.5
 const WRECK_BREACH_COOLDOWN := 0.6
@@ -82,23 +131,39 @@ const BLDG_SITE := 100                 # CrashRecord.site of the first building 
 const BUS_SITE := 50                   # CrashRecord.site of the staged bus crash
 const BUS_TRAUMA_DELTA_V := 3.5        # a bus thrown this hard hurts its passengers, whoever was moving
 const ENGINE9_KEY := "engine9"
+const ENGINE9_LIVE_MASS_KG := 17700.0  # 19.5 US tons (39,000 lb) live wet Pierce Enforcer Type 1 pumper
+const DEFAULT_SEDAN_MASS_KG := 1650.0  # representative passenger sedan kerb + occupant weight
 const CYBERTRUCK_GLB := "res://assets_v4/v15_car_tesla_cybertruck.glb"
-## Kerb mass in kg by model file name. Models not listed keep the mass TrafficManager gives them.
+## Live operating mass in kg by model file name. Models not listed fall back to TrafficManager or DEFAULT_SEDAN_MASS_KG.
 const VEHICLE_MASS_KG := {
 	"v15_car_tesla_cybertruck": 3104.0, "v15_car_tesla_modely": 2003.0, "v15_car_tesla_cybercab": 1750.0,
-	"v15_trimet_walkin_bus": 12500.0, "v10_veh_trimet_bus": 12500.0, "portland_trimet_bus": 12500.0,
-	"engine9": 19500.0,
+	"v15_trimet_walkin_bus": 14500.0, "v10_veh_trimet_bus": 14500.0, "portland_trimet_bus": 14500.0, "trimet_bus": 14500.0,
+	"box_truck": 12800.0, "commercial_box_truck": 12800.0, "v15_box_truck": 12800.0,
+	"v15_pge_bucket_truck": 12500.0, "v15_pbot_maintenance_truck": 12000.0, "v15_portland_garbage_truck": 15800.0,
+	"v15_ppb_sert_bearcat": 9200.0,
+	"engine9": 17700.0,
 	"v15_car_ford_f150": 2400.0, "v15_car_rivian_r1s": 2950.0, "v10_veh_rivian_suv": 2950.0,
+	"v15_car_sprinter_van": 3400.0, "v10_veh_delivery_van": 3400.0, "car_delivery_van": 3400.0,
+	"v15_ppb_interceptor": 2150.0, "v10_veh_ppb_interceptor": 2150.0, "v10_veh_pfr_battalion": 2650.0,
+	"v15_mcso_sheriff_suv": 2400.0, "v15_federal_tactical_suv": 2850.0, "v15_trimet_supervisor_suv": 2250.0,
 	"v15_car_toyota_prius": 1550.0, "v10_veh_toyota_prius": 1550.0,
+	"sedan": 1650.0, "passenger_sedan": 1650.0, "car_sedan": 1650.0,
 	"v15_car_subaru_outback": 1850.0, "v10_veh_subaru_outback": 1850.0, "v15_car_honda_crv": 1850.0,
 }
 ## Structural stiffness relative to an ordinary unibody car (1.0, the default).
 const VEHICLE_RIGIDITY := {
 	"v15_car_tesla_cybertruck": 1.80, "v15_car_tesla_modely": 1.35, "v15_car_tesla_cybercab": 1.30,
-	"v15_trimet_walkin_bus": 1.45, "v10_veh_trimet_bus": 1.45, "portland_trimet_bus": 1.45,
+	"v15_trimet_walkin_bus": 1.45, "v10_veh_trimet_bus": 1.45, "portland_trimet_bus": 1.45, "trimet_bus": 1.45,
+	"box_truck": 1.40, "commercial_box_truck": 1.40, "v15_box_truck": 1.40,
+	"v15_pge_bucket_truck": 1.45, "v15_pbot_maintenance_truck": 1.40, "v15_portland_garbage_truck": 1.65,
+	"v15_ppb_sert_bearcat": 1.85,
 	"engine9": 1.90,
-	"v15_car_ford_f150": 1.0, "v15_car_rivian_r1s": 1.40, "v10_veh_rivian_suv": 1.40,
+	"v15_car_ford_f150": 1.15, "v15_car_rivian_r1s": 1.40, "v10_veh_rivian_suv": 1.40,
+	"v15_car_sprinter_van": 1.12, "v10_veh_delivery_van": 1.12, "car_delivery_van": 1.12,
+	"v15_ppb_interceptor": 1.20, "v10_veh_ppb_interceptor": 1.20, "v10_veh_pfr_battalion": 1.25,
+	"v15_mcso_sheriff_suv": 1.20, "v15_federal_tactical_suv": 1.30, "v15_trimet_supervisor_suv": 1.15,
 	"v15_car_toyota_prius": 1.0, "v10_veh_toyota_prius": 1.0,
+	"sedan": 1.0, "passenger_sedan": 1.0, "car_sedan": 1.0,
 	"v15_car_subaru_outback": 1.0, "v10_veh_subaru_outback": 1.0, "v15_car_honda_crv": 1.0,
 }
 ## Their passenger cell holds until STAGE_3 * rigidity; up to there only the crumple zones give.
@@ -517,6 +582,9 @@ class TrappedDoor:
 	var hull := PackedVector3Array()  # extreme points of the door mesh, for resting on the ground
 	var progress: float = 0.0
 	var opened: bool = false
+	var stabilized: bool = false      # 4-point step-chocks wedged under rocker panels
+	var battery_disconnected: bool = false  # 12V negative / HV loop isolated before cutting
+	var windshield_cut: bool = false  # laminated windshield cleared during glass-management phase
 	var job: DoorCutJob
 	var task: int = -1
 	var node: MeshInstance3D          # child of the wreck while hinged, of VehicleCrashPhysics once it is off
@@ -1508,6 +1576,10 @@ var traffic: TrafficManager
 var engine9: Engine9Controller
 
 var records: Array[CrashRecord] = []
+## Optional Callable(info: Dictionary) receiving Engine 9 collision shock impulses for heave/pitch/roll suspension.
+var engine9_impulse_callback: Callable = Callable()
+## Most recent heavy-apparatus collision shock impulse dictionary emitted for Engine 9.
+var last_engine9_impulse: Dictionary = {}
 
 var _clock: float = 0.0
 var _tick: int = 0
@@ -1599,6 +1671,100 @@ func set_destructible_manager(dm: Node) -> void:
 	_destructible_mgr = dm
 
 
+func set_engine9_impulse_callback(cb: Callable) -> void:
+	## Registers an optional callback(info: Dictionary) so Engine9Controller can feed collision shock vectors
+	## (heave_mps, pitch_rad_s, roll_rad_s, delta_v, yaw_impulse) directly into its suspension heave/pitch/roll.
+	engine9_impulse_callback = cb
+
+
+func get_last_engine9_impulse() -> Dictionary:
+	## Returns the latest heavy-apparatus collision shock payload computed for Engine 9.
+	return last_engine9_impulse.duplicate()
+
+
+static func compute_suspension_jolt(delta_v_world: Vector3, basis: Basis, contact_offset_world: Vector3, severity: float, prop_heave: float = 0.0) -> Vector3:
+	## Converts a world-space collision delta-v & contact offset into chassis-frame suspension shock:
+	## Vector3(heave_mps, pitch_rad_s, roll_rad_s). Positive pitch = nose up, negative = nose dive;
+	## positive roll = lean left/away from right-side impact.
+	var along := delta_v_world.dot(-basis.z)
+	var side := delta_v_world.dot(basis.x)
+	var local_off := basis.inverse() * contact_offset_world
+	var corner_bias := clampf(local_off.x / maxf(Engine9Controller.HULL_HALF_WID, 0.5), -1.0, 1.0)
+	var heave := clampf(absf(along) * 0.14 + absf(side) * 0.08 + severity * 0.42 + prop_heave, -2.2, 2.2)
+	var pitch := clampf(along * 0.18 + (signf(along) if absf(along) > 0.01 else -1.0) * severity * 0.14, -0.85, 0.85)
+	var roll := clampf(side * 0.22 - corner_bias * (absf(along) * 0.08 + severity * 0.12), -0.75, 0.75)
+	return Vector3(heave, pitch, roll)
+
+
+func _dispatch_engine9_impulse(delta_v: Vector3, yaw_impulse: float, contact_pos: Vector3, severity: float,
+		source: String, target_mass_kg: float, prop_heave: float = 0.0, extra_jolt: Vector3 = Vector3.ZERO) -> Dictionary:
+	var has_e9 := engine9 != null and is_instance_valid(engine9) and engine9.is_inside_tree()
+	var basis := engine9.global_transform.basis if has_e9 else Basis.IDENTITY
+	var offset := (contact_pos - engine9.global_position) if has_e9 else Vector3.ZERO
+	var jolt := compute_suspension_jolt(delta_v, basis, offset, severity, prop_heave) + extra_jolt
+	jolt = Vector3(clampf(jolt.x, -2.2, 2.2), clampf(jolt.y, -0.85, 0.85), clampf(jolt.z, -0.75, 0.75))
+	var payload := {
+		"delta_v": delta_v,
+		"yaw_impulse": yaw_impulse,
+		"suspension_jolt": jolt,
+		"heave_mps": jolt.x,
+		"pitch_rad_s": jolt.y,
+		"roll_rad_s": jolt.z,
+		"severity": clampf(severity, 0.0, 1.0),
+		"source": source,
+		"pos": contact_pos,
+		"target_mass_kg": target_mass_kg,
+	}
+	last_engine9_impulse = payload
+	engine9_suspension_impulse.emit(payload)
+	if engine9_impulse_callback.is_valid():
+		engine9_impulse_callback.call(payload)
+	return payload
+
+
+static func solve_brittle_shear(kind: String, speed_mps: float, vehicle_mass_kg: float) -> Dictionary:
+	## Energy + momentum conservation solver for brittle shear fracture of roadside structures
+	## (timber PGE power poles, breakaway steel streetlights, cast-iron hydrants, STOP signs, fences & trees).
+	## Returns {broken, kind, kept, post_speed_mps, delta_v_mps, fracture_energy_j, effective_mass_kg, suspension_jolt}.
+	var out := {
+		"broken": false, "kind": kind, "kept": 1.0,
+		"post_speed_mps": speed_mps, "delta_v_mps": 0.0,
+		"fracture_energy_j": 0.0, "effective_mass_kg": 0.0,
+		"suspension_jolt": Vector3.ZERO,
+	}
+	if speed_mps <= 0.05 or vehicle_mass_kg <= 10.0 or not BRITTLE_SHEAR_SPECS.has(kind):
+		return out
+	var spec: Dictionary = BRITTLE_SHEAR_SPECS[kind]
+	var heavy := vehicle_mass_kg >= HEAVY_KG
+	var min_mps := float(spec["min_heavy_mps"] if heavy else spec["min_light_mps"])
+	if speed_mps < min_mps:
+		return out
+	var e_frac := float(spec["fracture_j"])
+	var m_eff := float(spec["eff_mass_kg"])
+	var min_kept := float(spec["min_kept_heavy"] if heavy else spec["min_kept_light"])
+	# 1. Brittle shear work deducts kinetic energy: v_frac^2 = max(0, v0^2 - 2 * E_frac / m_v).
+	var v_sq_after := maxf(0.0, speed_mps * speed_mps - (2.0 * e_frac) / vehicle_mass_kg)
+	var v_frac := sqrt(v_sq_after)
+	# 2. Inelastic momentum transfer accelerates the severed mass m_eff: v1 = v_frac * m_v / (m_v + m_eff).
+	var v_post := v_frac * (vehicle_mass_kg / (vehicle_mass_kg + m_eff))
+	var kept := clampf(v_post / speed_mps, min_kept, 0.998)
+	v_post = speed_mps * kept
+	var dv := speed_mps - v_post
+	var shock := clampf(dv / 3.5, 0.08, 1.0)
+	out["broken"] = true
+	out["kept"] = kept
+	out["post_speed_mps"] = v_post
+	out["delta_v_mps"] = dv
+	out["fracture_energy_j"] = e_frac
+	out["effective_mass_kg"] = m_eff
+	out["suspension_jolt"] = Vector3(
+		float(spec["heave"]) * shock,
+		-float(spec["pitch"]) * shock,
+		float(spec["roll"]) * shock
+	)
+	return out
+
+
 func report_engine9_impact(body: Object, point: Vector3, normal: Vector3, e9_velocity: Vector3) -> bool:
 	## Called by Engine9Controller for each contact. normal points from Engine 9 into the vehicle. Returns true when
 	## the momentum exchange was applied, false when this is an ordinary bump or an immovable obstacle.
@@ -1609,18 +1775,22 @@ func report_engine9_impact(body: Object, point: Vector3, normal: Vector3, e9_vel
 
 
 func break_street_prop(foot: Vector3, vel: Vector3, mass_kg: float) -> Dictionary:
-	## For a hull that has run into the collider standing at `foot`: takes the tree, pole, streetlight, hydrant or sign there down
-	## if `vel` is enough. Returns {broken, kind, kept}. kind "" = nothing known stands there. An already fallen one whose collider
-	## is still about counts as broken with kept 1. The caller switches the collider off.
-	var out := {"broken": false, "kind": "", "kept": 1.0}
+	## For a hull that has run into the collider standing at `foot`: takes the tree, pole, streetlight, hydrant, fence or sign
+	## down if `vel` exceeds its brittle shear threshold. Uses solve_brittle_shear() for accurate post-shear momentum deduction
+	## and chassis suspension jolt. Returns {broken, kind, kept, delta_v_mps, post_speed_mps, impulse, suspension_jolt, yaw_impulse}.
+	var out := {
+		"broken": false, "kind": "", "kept": 1.0,
+		"delta_v_mps": 0.0, "post_speed_mps": _flat(vel).length(),
+		"impulse": Vector3.ZERO, "suspension_jolt": Vector3.ZERO, "yaw_impulse": 0.0,
+	}
 	var flat := _flat(vel)
 	var speed := flat.length()
 	var fx := _find_scenery()
 	if fx == null or speed < 0.1 or not fx.has_method("_props_near"):
 		return out
 	var found: Variant = null
-	var best := 0.45
-	for id: int in fx.call("_props_near", foot, 1.0):
+	var best := 0.55
+	for id: int in fx.call("_props_near", foot, 1.1):
 		var t: Variant = fx.call("_prop_target", id)
 		var at: Vector3 = t.xf.origin
 		var d := Vector2(at.x - foot.x, at.z - foot.z).length()
@@ -1634,20 +1804,50 @@ func break_street_prop(foot: Vector3, vel: Vector3, mass_kg: float) -> Dictionar
 	if found.smashed:
 		out["broken"] = true
 		return out
-	var heavy := mass_kg >= HEAVY_KG
+	# Calibrate Engine 9's live wet apparatus weight (19.5 US tons = 17,700 kg) when called from Engine9Controller.
+	var is_e9 := engine9 != null and is_instance_valid(engine9) and engine9.is_inside_tree() and mass_kg >= HEAVY_KG \
+		and _flat(engine9.global_position - foot).length() < Engine9Controller.HULL_HALF_LEN + 2.5
+	var eff_mass := ENGINE9_LIVE_MASS_KG if is_e9 else mass_kg
+	var shear := solve_brittle_shear(kind, speed, eff_mass)
+	if not bool(shear["broken"]):
+		return out
 	if kind == "pole":
-		out["broken"] = bool(fx.call("strike_power_pole_near", foot + Vector3.UP * 0.9, vel, mass_kg))
-		out["kept"] = STREET_KEPT[kind] if heavy else POLE_SPEED_KEPT
-		return out
-	if speed < float(STREET_BREAK_MPS[kind]) or not (heavy or LIGHT_KEPT.has(kind)):
-		return out
-	var dir := flat / speed
-	fx.call("_impact", found.mat, found.color, foot + Vector3.UP * 0.9, dir)
-	fx.call("_smash", found, dir, true, speed)
-	if kind == "streetlight":
-		_topple_streetlight(fx, found, dir, speed)
+		var pole_ok := bool(fx.call("strike_power_pole_near", foot + Vector3.UP * 0.9, vel, eff_mass))
+		if not pole_ok:
+			return out
+	else:
+		var dir := flat / speed
+		fx.call("_impact", found.mat, found.color, foot + Vector3.UP * 0.9, dir)
+		fx.call("_smash", found, dir, true, speed)
+		if kind == "streetlight":
+			_topple_streetlight(fx, found, dir, speed)
+	var kept := float(shear["kept"])
+	var dv_mag := float(shear["delta_v_mps"])
+	var travel_dir := flat / speed
+	var delta_v_vec := -travel_dir * dv_mag
+	var yaw_imp := 0.0
+	var jolt := shear["suspension_jolt"] as Vector3
+	if is_e9:
+		var b := engine9.global_transform.basis
+		var local_hit := engine9.global_transform.affine_inverse() * foot
+		var side_arm := clampf(local_hit.x / maxf(Engine9Controller.HULL_HALF_WID, 0.5), -1.0, 1.0)
+		var severity := clampf(dv_mag / 3.5, 0.12, 1.0)
+		# Off-center pole/hydrant shear kicks chassis roll & a brief steering yaw twitch without double-deducting forward speed
+		# (Engine9Controller applies speed_mps *= kept itself right after break_street_prop returns).
+		yaw_imp = clampf(-side_arm * dv_mag * 0.09, -0.35, 0.35)
+		var lateral_rock := b.x * (-side_arm * minf(dv_mag * 0.16, 0.65))
+		if absf(side_arm) > 0.08 or dv_mag >= 1.2:
+			engine9.apply_crash_impulse(lateral_rock, yaw_imp, severity * 0.65)
+		var payload := _dispatch_engine9_impulse(delta_v_vec, yaw_imp, foot + Vector3.UP * 0.9, severity,
+			"street_" + kind, float(shear["effective_mass_kg"]), jolt.x, Vector3(0.0, jolt.y * 0.35, -side_arm * jolt.z))
+		jolt = payload["suspension_jolt"]
 	out["broken"] = true
-	out["kept"] = STREET_KEPT[kind] if heavy else LIGHT_KEPT[kind]
+	out["kept"] = kept
+	out["delta_v_mps"] = dv_mag
+	out["post_speed_mps"] = float(shear["post_speed_mps"])
+	out["impulse"] = delta_v_vec
+	out["suspension_jolt"] = jolt
+	out["yaw_impulse"] = yaw_imp
 	return out
 
 
@@ -1867,28 +2067,66 @@ func get_nearest_trapped_door(world_pos: Vector3, max_dist: float = 4.2) -> Dict
 	return _door_info(rec)
 
 
+func set_trapped_vehicle_stabilized(vehicle_id: int, stabilized: bool = true) -> bool:
+	## Marks a staged wreck as stabilized (4-point step-chocks wedged under sills), damping suspension rock under the spreader.
+	for rec in records:
+		if rec.door != null and rec.v != null and is_instance_valid(rec.v.body) and rec.v.body.get_instance_id() == vehicle_id:
+			rec.door.stabilized = stabilized
+			if stabilized:
+				_set_rattle(rec, 0.0)
+			return true
+	return false
+
+
+func set_trapped_vehicle_battery_disconnected(vehicle_id: int, disconnected: bool = true) -> bool:
+	## Marks a staged wreck's 12V battery / HV service loop as isolated prior to pillar & dash extrication cuts.
+	for rec in records:
+		if rec.door != null and rec.v != null and is_instance_valid(rec.v.body) and rec.v.body.get_instance_id() == vehicle_id:
+			rec.door.battery_disconnected = disconnected
+			return true
+	return false
+
+
 func apply_hydraulic_spread(world_pos: Vector3, delta: float) -> Dictionary:
 	## Call every frame while the spreader is working within reach of a jammed door. Returns {active, progress, completed,
-	## door_pos, vehicle_id, address}. completed is true only on the call that takes the door off.
+	## door_pos, vehicle_id, address, stabilized, battery_disconnected}. completed is true only on the call that takes the door off.
 	var rec := _door_record(world_pos, 4.2)
 	if rec == null or rec.door.opened:
 		return {"active": false, "progress": 1.0 if rec != null else 0.0, "completed": false,
-			"door_pos": Vector3.ZERO, "vehicle_id": 0, "address": ""}
+			"door_pos": Vector3.ZERO, "vehicle_id": 0, "address": "",
+			"stabilized": false, "battery_disconnected": false}
 	var d := rec.door
-	d.progress = minf(d.progress + maxf(delta, 0.0) / EXTRICATION_TIME, 1.0)
+	var prev_prog := d.progress
+	# An unstabilized wreck rocks away from the Holmatro tips, costing ~18% hydraulic bite efficiency.
+	var stab_mult := 1.0 if d.stabilized else 0.82
+	d.progress = minf(d.progress + maxf(delta, 0.0) * stab_mult / EXTRICATION_TIME, 1.0)
 	d.idle = 0.0
 	if d.job == null:
 		_start_door_cut(rec)
 	var info := _door_info(rec)
 	var at := rec.v.body.global_transform * Vector3(d.mouth().x, d.mouth().y, d.hi.z)
-	_sparks.spray(at, info["normal"], delta * lerpf(70.0, 130.0, d.progress), info["ground_y"], _rng)
-	if _clock >= d.next_creak:
+	# Laminated windshield glass cutting during initial glass-management phase (0% -> 14%).
+	if prev_prog < 0.14 and d.progress >= 0.14 and not d.windshield_cut:
+		d.windshield_cut = true
+		if rec.dmg.kit:
+			_blow_windshield(rec, false)
+		_play("glass", at, -5.0, _rng.randf_range(0.95, 1.15), 0.7)
+	# Crisp boron-steel pop spark bursts at A/B-pillar relief (28%), door Nader-pin pop (50%), C-pillar/roof flap (72%) & dash roll (92%).
+	var milestone := (prev_prog < 0.28 and d.progress >= 0.28) or (prev_prog < 0.50 and d.progress >= 0.50) \
+		or (prev_prog < 0.72 and d.progress >= 0.72) or (prev_prog < 0.92 and d.progress >= 0.92)
+	var spark_amt := delta * lerpf(70.0, 145.0, d.progress) + (32.0 if milestone else 0.0)
+	if _sparks != null:
+		_sparks.spray(at, info["normal"], spark_amt, info["ground_y"], _rng)
+	if milestone:
+		_play("crunch", at, -5.5, _rng.randf_range(1.05, 1.28), 0.35)
+	elif _clock >= d.next_creak:
 		d.next_creak = _clock + _rng.randf_range(0.45, 0.75)
 		_play("crunch", at, lerpf(-15.0, -8.0, d.progress), _rng.randf_range(0.45, 0.62), 0.4)
 	if d.progress >= 1.0:
 		_pop_door(rec)
 	return {"active": true, "progress": d.progress, "completed": d.opened,
-		"door_pos": info["door_pos"], "vehicle_id": info["vehicle_id"], "address": d.address}
+		"door_pos": info["door_pos"], "vehicle_id": info["vehicle_id"], "address": d.address,
+		"stabilized": d.stabilized, "battery_disconnected": d.battery_disconnected}
 
 
 func clear_mvc_scenes() -> void:
@@ -1912,6 +2150,7 @@ func reset_all_crashes() -> void:
 		_scrape.clear()
 	_e9_wall_cool = 0.0
 	_e9_last_vel = Vector3.ZERO
+	last_engine9_impulse = {}
 	for bs: BurnState in _burns.values():
 		_end_burn(bs)
 	_burns.clear()
@@ -1970,21 +2209,59 @@ static func solve_impact(ma: float, ia: float, ra: Vector3, va: Vector3, wa: flo
 		imp += t * minf(mu * jn, slip.length() / (1.0 / ma + inv_mb + ta * ta / ia + tb * tb * inv_ib))
 	return {
 		"closing": closing,
+		"impulse": imp,
+		"normal_impulse": jn,
+		"e": e,
 		"dva": -imp / ma, "dwa": -ra.cross(imp).y / ia,
 		"dvb": imp * inv_mb, "dwb": rb.cross(imp).y * inv_ib,
 	}
+
+
+static func collision_restitution(closing: float, m_a: float, m_b: float, hard: bool = true) -> float:
+	## Plastic automotive crumple restitution (SAE J211): ~0.14 on low-speed bumper taps, dropping to ~0.05 at
+	## high-speed structural crush. Heavy-on-heavy frame rails keep slightly higher elastic rebound (+0.02).
+	if not hard:
+		return 0.0
+	var base_e := lerpf(0.14, 0.05, clampf((closing - MIN_CRASH_SPEED) / 14.0, 0.0, 1.0))
+	return base_e + (0.02 if minf(m_a, m_b) >= HEAVY_KG else 0.0)
 
 
 static func model_key(path: String) -> String:
 	return path.get_file().get_basename()
 
 
-static func mass_for_model(path: String, fallback: float = 1600.0) -> float:
-	return float(VEHICLE_MASS_KG.get(model_key(path), fallback))
+static func mass_for_model(path: String, fallback: float = DEFAULT_SEDAN_MASS_KG) -> float:
+	var key := model_key(path)
+	if VEHICLE_MASS_KG.has(key):
+		return float(VEHICLE_MASS_KG[key])
+	var low := key.to_lower()
+	if "garbage" in low:
+		return 15800.0
+	if "trimet" in low or "bus" in low:
+		return 14500.0
+	if "box_truck" in low or "boxtruck" in low:
+		return 12800.0
+	if "bucket" in low:
+		return 12500.0
+	if "pbot" in low or "maintenance" in low:
+		return 12000.0
+	if "sedan" in low:
+		return DEFAULT_SEDAN_MASS_KG
+	return fallback
 
 
 static func rigidity_for_model(path: String) -> float:
-	return float(VEHICLE_RIGIDITY.get(model_key(path), 1.0))
+	var key := model_key(path)
+	if VEHICLE_RIGIDITY.has(key):
+		return float(VEHICLE_RIGIDITY[key])
+	var low := key.to_lower()
+	if "garbage" in low:
+		return 1.65
+	if "trimet" in low or "bus" in low or "bucket" in low:
+		return 1.45
+	if "box_truck" in low or "boxtruck" in low or "pbot" in low:
+		return 1.40
+	return 1.0
 
 
 static func crush_exchange(m_a: float, rig_a: float, m_b: float, rig_b: float, closing: float) -> Dictionary:
@@ -2054,25 +2331,39 @@ func _engine9_contact(v: TrafficManager.AIVehicle, point: Vector3, normal: Vecto
 		patch = touch["half_width"]
 	var ra := _flat(point - engine9.global_position)
 	var rb := _flat(point - v.body.global_position)
-	var e := lerpf(0.22, 0.06, clampf(closing / 18.0, 0.0, 1.0)) if hard else 0.0
 	var e9_mass: float = VEHICLE_MASS_KG[ENGINE9_KEY]
+	var e := collision_restitution(closing, e9_mass, v.mass, hard)
 	var res := solve_impact(e9_mass,
 		_yaw_inertia(e9_mass, Engine9Controller.HULL_HALF_LEN, Engine9Controller.HULL_HALF_WID), ra, ve, 0.0,
 		1.0 / v.mass, 1.0 / _yaw_inertia(v.mass, v.half_len, v.half_wid), rb, rec.vel, rec.ang, n, e, 0.35 if hard else 0.15)
 	if res.is_empty():
 		return true
-	var severity := clampf(closing / 14.0, 0.0, 1.0) if hard else 0.0
+	var dva := res["dva"] as Vector3
+	var dwa := float(res["dwa"])
+	var heavy_target := v.mass >= HEAVY_KG
+	var severity := clampf(maxf(closing / 14.0, dva.length() / (6.5 if heavy_target else 12.0)), 0.0, 1.0) if hard else 0.0
 	var own := maxf(_ai_velocity(v).dot(-n), 0.0)
-	engine9.apply_crash_impulse(res["dva"], res["dwa"], severity)
+	engine9.apply_crash_impulse(dva, dwa, severity)
+	var susp_payload := _dispatch_engine9_impulse(dva, dwa, point, severity,
+		"vehicle_heavy" if heavy_target else "vehicle_light", v.mass, 0.35 * severity if heavy_target else 0.14 * severity)
 	_kick(rec, res["dvb"], res["dwb"])
 	if hard:
 		var ex := crush_exchange(e9_mass, VEHICLE_RIGIDITY[ENGINE9_KEY], v.mass, rec.rigidity, closing)
 		var info := _damage(rec, point, n, clampf(float(ex["crush_b"]) / 14.0, 0.0, 1.0), patch, closing, (res["dvb"] as Vector3).length(), true, ex["crush_b"], ex["delta_v_b"])
+		info["e9_delta_v"] = dva
+		info["e9_yaw_impulse"] = dwa
+		info["e9_suspension_jolt"] = susp_payload["suspension_jolt"]
+		info["e9_momentum_retained"] = clampf((ve + dva).length() / maxf(ve.length(), 0.001), 0.0, 1.0) if ve.length() > 0.5 else 0.0
 		_check_bus_crash(rec, null, point, n, closing, closing - own, ex["delta_v_b"])
 		if engine9.audio_mgr != null:
 			engine9.audio_mgr.play_collision_bump(0.4 + 0.6 * severity)
-		# What it does to the rig: a stiff Cybertruck or a bus far more than a Prius
-		engine9.apply_crash_damage(closing, point, -n, v.mass * rec.rigidity, "CYCLIST" if v.is_cyclist else _striker_label(v).to_upper())
+		# High-speed front impact on even a 1,650 kg sedan still crumples the Pierce bumper & vents radiator steam;
+		# heavy buses / box trucks impart dramatic multi-stage cab damage & deceleration jolt.
+		var front_hit := ef.dot(n) > 0.65
+		var eff_target_mass := v.mass * rec.rigidity
+		if front_hit and closing >= 11.0 and not v.is_cyclist:
+			eff_target_mass = maxf(eff_target_mass, DEFAULT_SEDAN_MASS_KG)
+		engine9.apply_crash_damage(closing, point, -n, eff_target_mass, "CYCLIST" if v.is_cyclist else _striker_label(v).to_upper())
 		engine9.vehicle_impact.emit(info)
 	return true
 
@@ -2105,7 +2396,7 @@ func _vehicle_contact(a: TrafficManager.AIVehicle, b: TrafficManager.AIVehicle, 
 		patch = touch["half_width"]
 	var res := solve_impact(a.mass, _yaw_inertia(a.mass, a.half_len, a.half_wid), _flat(point - a.body.global_position), ra_rec.vel, ra_rec.ang,
 		1.0 / b.mass, 1.0 / _yaw_inertia(b.mass, b.half_len, b.half_wid), _flat(point - b.body.global_position), rb_rec.vel, rb_rec.ang,
-		n, 0.12 if hard else 0.0, 0.35)
+		n, collision_restitution(closing, a.mass, b.mass, hard), 0.35)
 	if res.is_empty():
 		return true
 	var drive_a := ra_rec.vel.dot(n)      # how fast each was driving at the other
@@ -2586,9 +2877,15 @@ func _door_info(rec: CrashRecord) -> Dictionary:
 	var xf := d.rest if d.rattling else rec.v.body.global_transform
 	var at := xf * d.mouth()
 	var n := _flat(xf.basis.x * d.side).normalized()
+	var low_model := rec.model.to_lower()
 	return {
 		"found": true, "door_pos": at, "vehicle_id": rec.v.body.get_instance_id(), "address": d.address, "progress": d.progress,
 		"opened": d.opened, "normal": n, "aft": _flat(xf.basis.z).normalized(), "ground_y": _ground_y(rec, at.x + n.x, at.z + n.z),
+		"vehicle_pos": xf.origin, "half_len": rec.v.half_len, "half_wid": rec.v.half_wid, "side": d.side,
+		"stabilized": d.stabilized, "battery_disconnected": d.battery_disconnected,
+		"airbags_deployed": rec.dmg.airbags_deployed or rec.dmg.shown.has("Cabin_Interior_Reveal"),
+		"is_ev": "tesla" in low_model or "rivian" in low_model or "prius" in low_model,
+		"model": rec.model,
 	}
 
 
@@ -2733,9 +3030,11 @@ func _set_rattle(rec: CrashRecord, amount: float) -> void:
 	if not d.rattling:
 		d.rest = body.global_transform
 		d.rattling = true
-	var roll := (sin(_clock * 41.0) * 0.0035 + sin(_clock * 67.0) * 0.002 + 0.008 * d.progress * d.side) * amount
-	var pitch := sin(_clock * 53.0) * 0.0018 * amount
-	body.global_transform = d.rest * Transform3D(Basis.from_euler(Vector3(pitch, 0.0, roll)), Vector3(0.0, absf(sin(_clock * 47.0)) * 0.004 * amount, 0.0))
+	# Stabilized step-chocks damp 85% of chassis rock; an unstabilized vehicle shifts noticeably under hydraulic load!
+	var scale := 0.15 if d.stabilized else 1.45
+	var roll := (sin(_clock * 41.0) * 0.0035 + sin(_clock * 67.0) * 0.002 + 0.008 * d.progress * d.side) * amount * scale
+	var pitch := sin(_clock * 53.0) * 0.0018 * amount * scale
+	body.global_transform = d.rest * Transform3D(Basis.from_euler(Vector3(pitch, 0.0, roll)), Vector3(0.0, absf(sin(_clock * 47.0)) * 0.004 * amount * scale, 0.0))
 
 
 static func _support(b: Basis, hull: PackedVector3Array) -> float:
@@ -3138,15 +3437,19 @@ func _slide(rec: CrashRecord, delta: float) -> void:
 	var v := rec.v
 	var body := v.body
 	rec.wall_time = maxf(0.0, rec.wall_time - delta)
-	var decel := _grip() * GRAVITY
+	# Heavy commercial chassis (box trucks, 40-ft buses) have lower locked-tire scrub coefficient & heavier spring settling.
+	var heavy_frac := clampf((v.mass - 3000.0) / 11500.0, 0.0, 1.0)
+	var decel := _grip() * lerpf(1.0, 0.84, heavy_frac) * GRAVITY
 	var inertia_ratio := _yaw_inertia(1.0, v.half_len, v.half_wid)
 	rec.vel = rec.vel.move_toward(Vector3.ZERO, decel * delta)
 	rec.ang = move_toward(rec.ang, 0.0, decel * v.half_len * 0.62 / inertia_ratio * delta)
 	v.cur_speed = rec.vel.length()
 	rec.yaw += rec.ang * delta
 
-	# Suspension settles at ~1.6 Hz
-	rec.tilt_vel += (-rec.tilt * 100.0 - rec.tilt_vel * 6.5) * delta
+	# Suspension settles at ~1.6 Hz for sedans and ~1.3 Hz with heavier roll/pitch inertia for buses/trucks.
+	var susp_k := lerpf(100.0, 68.0, heavy_frac)
+	var susp_c := lerpf(6.5, 5.4, heavy_frac)
+	rec.tilt_vel += (-rec.tilt * susp_k - rec.tilt_vel * susp_c) * delta
 	rec.tilt += rec.tilt_vel * delta
 	if v.is_cyclist:
 		rec.tip = move_toward(rec.tip, 1.42, 3.4 * delta)
@@ -3200,7 +3503,9 @@ func _slide_hit(rec: CrashRecord, col: KinematicCollision3D) -> Vector3:
 		_engine9_contact(rec.v, col.get_position(), n, engine9.get_planar_velocity())
 		return Vector3.ZERO
 	var hit := traffic.find_vehicle(other)
-	if hit != null and _vehicle_contact(rec.v, hit, col.get_position(), -n, MIN_CRASH_SPEED):
+	# Heavy trucks/buses and multi-vehicle pileups transfer momentum even on lower-speed secondary shoves.
+	var secondary_min := 1.4 if (rec.v.mass >= HEAVY_KG or (hit != null and hit.crashed)) else MIN_CRASH_SPEED
+	if hit != null and _vehicle_contact(rec.v, hit, col.get_position(), -n, secondary_min):
 		return Vector3.ZERO
 	if hit == null and other is AnimatableBody3D:
 		rec.v.body.add_collision_exception_with(other as AnimatableBody3D)    # pedestrians & cyclists get out of the way
@@ -3233,14 +3538,18 @@ func _slide_hit(rec: CrashRecord, col: KinematicCollision3D) -> Vector3:
 	return rest.slide(n)
 
 
-## break_street_prop() knows how fast each weight has to go. False = the pole stands and stops the wreck.
+## break_street_prop() knows how fast each weight has to go. False = the pole/fixture stands and stops the wreck.
 func _shear_pole(rec: CrashRecord, col: KinematicCollision3D, n: Vector3) -> bool:
 	var node := col.get_collider_shape() as CollisionShape3D
-	var cyl := node.shape as CylinderShape3D if node != null else null
-	if cyl == null or not is_inside_tree():
+	if node == null or not is_inside_tree():
 		return false
+	var cyl := node.shape as CylinderShape3D
+	var box := node.shape as BoxShape3D
+	if cyl == null and box == null:
+		return false
+	var half_h := cyl.height * 0.5 if cyl != null else box.size.y * 0.5
 	var closing := maxf(rec.vel.dot(-n), 0.0)
-	var res := break_street_prop(node.global_position - node.global_transform.basis.y * cyl.height * 0.5, rec.vel, rec.v.mass)
+	var res := break_street_prop(node.global_position - node.global_transform.basis.y * half_h, rec.vel, rec.v.mass)
 	if not bool(res["broken"]):
 		return false
 	node.set_deferred("disabled", true)
@@ -3248,7 +3557,7 @@ func _shear_pole(rec: CrashRecord, col: KinematicCollision3D, n: Vector3) -> boo
 	if kept < 1.0:
 		var lost := rec.vel * (kept - 1.0)
 		_kick(rec, lost, 0.0)
-		if res["kind"] != "sign":
+		if res["kind"] != "sign" and res["kind"] != "fence":
 			_damage(rec, col.get_position(), n, clampf(closing / 15.0, 0.0, 1.0), 0.3, closing, lost.length(), false)
 	return true
 
@@ -3549,6 +3858,7 @@ func _probe_engine9_walls(delta: float) -> void:
 	var loss := minf(closing * (0.42 if info["breached"] else 0.12), maxf(0.0, -now.dot(n)))
 	engine9.apply_crash_impulse(n * loss, 0.0, severity)
 	var mid: Vector3 = info["pos"]
+	_dispatch_engine9_impulse(n * loss, 0.0, mid, severity, "building_wall", E9_BUILDING_KG, 0.55 * severity)
 	_burst(mid + n * 0.2, n * closing * 0.5, severity)
 	_play("crash" if severity > 0.3 else "crunch", mid, lerpf(-4.0, 6.0, severity), _rng.randf_range(0.82, 0.95))
 	_play("glass", mid, lerpf(-9.0, 1.0, severity), _rng.randf_range(0.92, 1.1))
@@ -5860,7 +6170,7 @@ func apply_repeated_impact_to_nearest(pos: Vector3, impact_dir: Vector3, speed_m
 	var tz := best.half_len / maxf(absf(local.z), 0.001)
 	var point := body.global_transform * (-local * minf(tx, tz))
 	rec.asleep = false
-	var share := Engine9Controller.MASS_KG / (Engine9Controller.MASS_KG + best.mass)
+	var share := ENGINE9_LIVE_MASS_KG / (ENGINE9_LIVE_MASS_KG + best.mass)
 	var dv := dir * speed_mps * share * 0.5
 	_kick(rec, dv, 0.0)
 	_damage(rec, point, dir, clampf(speed_mps / 14.0, 0.0, 1.0), 0.6, speed_mps, dv.length(), false)

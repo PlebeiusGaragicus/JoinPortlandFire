@@ -1,12 +1,14 @@
 shader_type spatial;
 render_mode blend_mix, unshaded, cull_front, depth_draw_never, depth_test_disabled, shadows_disabled, fog_disabled;
 
-// V15S INTERIOR SMOKE LAYER: one compartment (room or attic) as a ray-marched oriented box
+// V18 INTERIOR SMOKE LAYER: one compartment (room or attic) as a ray-marched oriented box
 //
 // Mesh: unit BoxMesh scaled to room_half * 2. room_from_world maps the world to the box centre (rotation + translation only).
 // Heights are metres ABOVE THE COMPARTMENT FLOOR, as in the physics telemetry: 1.65 m standing room, 1.08 m crawl
 // space, 0.35 m in a starved room about to backdraft. Thin haze starts at the lower of the two planes, thick smoke at
 // the higher one; send the same value twice for a single sharp edge.
+// Every step is spent inside the layer: the clear air under it only holds thin haze and is solved in one go. That is what
+// keeps the underside of the smoke crisp over a crouching firefighter.
 // The march is clipped to the box and to scene depth, so no smoke leaves the walls and furniture stands in it properly.
 // The CPU integrates the phases (wrapped 0..1 per axis). Output is straight alpha: never use blend_premul_alpha here.
 
@@ -25,7 +27,7 @@ uniform vec3 smoke_rgb = vec3(0.05);        // linear albedo
 uniform float wood_smoke_ratio : hint_range(0.0, 1.0) = 0.0;
 uniform float steam_fraction : hint_range(0.0, 1.0) = 0.0;
 uniform float turbulence : hint_range(0.0, 1.0) = 0.5;
-uniform float temp_upper_c = 20.0;          // ceiling glow from 450 C, flame tongues from 500 C, full rollover at 620 C
+uniform float temp_upper_c = 20.0;          // ceiling glow from 420 C, fingers of flame from 450 C, full rollover at 600 C
 uniform float rollover_gain = 1.0;
 uniform vec3 flow_phase = vec3(0.0);        // drift in noise tiles, each axis wrapped 0..1
 uniform float roll_phase = 0.0;             // rollover travel along +X, wrapped 0..1
@@ -79,11 +81,22 @@ float ign(vec2 px) {
 	return fract(52.9829189 * fract(dot(px, vec2(0.06711056, 0.00583715))));
 }
 
-vec3 black_body(float heat) {
-	vec3 c = mix(vec3(0.26, 0.012, 0.0), vec3(1.38, 0.16, 0.008), smoothstep(0.0, 0.28, heat));
-	c = mix(c, vec3(2.15, 0.60, 0.045), smoothstep(0.22, 0.56, heat));
-	c = mix(c, vec3(2.90, 1.38, 0.28), smoothstep(0.52, 0.84, heat));
-	return mix(c, vec3(3.65, 2.48, 1.12), smoothstep(0.82, 1.12, heat));
+// Folded noise: round lobes with sharp creases between them, the cauliflower head of a turbulent plume
+float billow(float n) {
+	return sqrt(abs(2.0 * n - 1.0));
+}
+
+// Glowing soot from 900 K (crimson tips) over 1400 K (amber) and 2000 K (gold) to 2800 K (ignition core).
+// Hue: Planck spectra through the CIE 1931 observer in linear sRGB, fitted as green/red = exp(0.616 - 3895 / T).
+// Level: real radiance spans seven decades over this range, so it is exposed like film, with a shoulder that holds every
+// core between 3.0 and 6.5 whatever energy the caller sends. There the film layers bleed into each other, towards white.
+vec3 black_body(float heat, float gain) {
+	float kelvin = mix(900.0, 2800.0, heat);
+	vec3 c = vec3(1.0, exp(0.616 - 3895.0 / kelvin), max(kelvin - 1950.0, 0.0) * 0.00014);
+	c = mix(c, vec3(1.0, 0.78, 0.46), 0.80 * smoothstep(0.66, 1.06, heat));
+	float level = (0.05 + 1.80 * heat) * gain;
+	float over = max(level - 3.0, 0.0);
+	return c * (min(level, 3.0) + 3.5 * (1.0 - exp(-over / 3.5)));
 }
 
 // Firelight scattered inside the smoke. The soot between p and the fire dims and reddens it
@@ -134,82 +147,101 @@ void fragment() {
 	float thin_y = min(neutral_plane_y, layer_interface_y) - room_half.y;
 	float thick_y = max(neutral_plane_y, layer_interface_y) - room_half.y;
 
-	// Only march the part of the ray that can hold smoke
-	float lowest = haze_below > 0.002 ? -room_half.y : max(thin_y - 0.45, -room_half.y);
-	vec2 span = box_hit(o, d, vec3(-room_half.x, lowest, -room_half.z), room_half);
-	span.x = max(span.x, 0.0);
-	span.y = min(span.y, scene_len);
-	if (span.y <= span.x) {
+	float wave = mix(0.16, 0.44, turbulence);
+	// The whole room holds haze; only what is above the lowest fold of the layer is marched
+	float lowest = max(thin_y - 0.10 - 0.5 * wave, -room_half.y);
+	vec2 room = box_hit(o, d, -room_half, room_half);
+	room.x = max(room.x, 0.0);
+	room.y = min(room.y, scene_len);
+	if (room.y <= room.x) {
 		discard;
 	}
+	vec2 span = box_hit(o, d, vec3(-room_half.x, lowest, -room_half.z), room_half);
+	span.x = clamp(span.x, room.x, room.y);
+	span.y = clamp(span.y, span.x, room.y);
 
-	int count = clamp(steps, 1, MAX_STEPS);
-	float len = span.y - span.x;
-	float jit = 0.25 + 0.5 * ign(FRAGCOORD.xy);
-	float glow_t = smoothstep(420.0, 600.0, temp_upper_c) * rollover_gain * (1.0 - steam_fraction);
-	float flame_t = smoothstep(480.0, 600.0, temp_upper_c) * rollover_gain * (1.0 - steam_fraction);
+	float dry = 1.0 - steam_fraction;
+	float glow_t = smoothstep(420.0, 600.0, temp_upper_c) * rollover_gain * dry;
+	float flame_t = clamp(smoothstep(440.0, 600.0, temp_upper_c) * rollover_gain, 0.0, 1.0) * dry;
 	// When the neutral plane sinks to the floor, smoke banks solidly down to 0.0 m
 	float floor_bank = 1.0 - smoothstep(0.02, 0.45, neutral_plane_y);
 	vec3 alb = mix(mix(smoke_rgb, WOOD_ALBEDO, wood_smoke_ratio), STEAM_ALBEDO, steam_fraction);
-	float wave = mix(0.30, 0.62, turbulence);
-	vec3 rgb = vec3(0.0);
-	float trans = 1.0;
+	float deep = max(room_half.y - thick_y, 0.35);              // depth of the thick layer
+
+	// Haze between the eye and the layer
+	vec3 haze_lit = alb * ambient_rgb * 0.16 + fire_glow(cam + rd * mix(room.x, span.x, 0.6), haze_below) * 0.05;
+	float trans = exp(-haze_below * (span.x - room.x));
+	vec3 rgb = haze_lit * (1.0 - trans);
+
+	int count = clamp(steps, 1, MAX_STEPS);
+	float len = span.y - span.x;
+	float jit = 0.38 + 0.24 * ign(FRAGCOORD.xy);
 
 	for (int i = 0; i < MAX_STEPS; i++) {
-		if (i >= count || trans < 0.015) {
+		if (i >= count || trans < 0.02 || len < 0.001) {
 			break;
 		}
 		// Short steps near the eye, where dense smoke decides the picture
 		float f0 = float(i) / float(count);
 		float f1 = float(i + 1) / float(count);
-		float t0 = len * f0 * mix(f0, 1.0, 0.35);
-		float t1 = len * f1 * mix(f1, 1.0, 0.35);
+		float t0 = len * f0 * mix(f0, 1.0, 0.25);
+		float t1 = len * f1 * mix(f1, 1.0, 0.25);
 		float seg = t1 - t0;
 		float tp = span.x + mix(t0, t1, jit);
 		vec3 p = o + d * tp;
 
 		vec3 uvw = p * vec3(0.31, 0.62, 0.31) + flow_phase;
 		vec4 n4 = noise4(uvw);
-		vec3 w = (n4.gba * 2.0 - 1.0) * turbulence * 0.10;
-		float n = noise4(uvw + w).r;
-		float n2 = noise4(uvw * 3.0 + w * 1.7).r;
-		float mixn = n * 0.68 + n2 * 0.32;
+		vec3 w = (n4.gba * 2.0 - 1.0) * (0.03 + 0.13 * turbulence);
+		float n = n4.r;
+		float n2 = noise4(uvw * 3.0 + w * 2.2).r;
+		n2 = mix(0.5, n2, clamp(1.55 - seg * 1.3, 0.25, 1.0));      // a long step cannot resolve the small folds
+		float folds = billow(n2);
+		float body = n * 0.55 + mix(n2, folds, 0.35 + 0.5 * turbulence) * 0.45;
 
-		float y = p.y + (n - 0.5) * wave - vent_lift(p.xz, inlet) - vent_lift(p.xz, roof_vent);
-		float thick = smoothstep(thick_y - 0.16, thick_y + 0.22, y);
-		float thin = smoothstep(thin_y - 0.16, thin_y + 0.22, y);
-		// Bank solidly down to the floor when the plane is at ground level (starved / vent-limited room)
-		thick = max(thick, floor_bank);
-		thin = max(thin, floor_bank);
+		// The underside hangs in rolls: sharp where it meets clear air, and never a flat sheet
+		float y = p.y + (body - 0.5) * wave - vent_lift(p.xz, inlet) - vent_lift(p.xz, roof_vent);
+		float thick = max(smoothstep(thick_y - 0.05, thick_y + 0.11, y), floor_bank);
+		float thin = max(smoothstep(thin_y - 0.06, thin_y + 0.12, y), floor_bank);
 		float layer = mix(thin * 0.15, 1.0, thick);
-		float sig = layer_density * layer * (0.35 + 1.3 * mixn) * mix(1.0, 0.55, steam_fraction) + haze_below;
-		sig *= clamp((scene_len - span.x - 0.5 * (t0 + t1)) / max(soft_m, 0.001), 0.0, 1.0);
+		float sig = layer_density * layer * (0.25 + 1.5 * body) * mix(1.0, 0.55, steam_fraction) + haze_below;
 
-		// Rollover: fire tongues running along the ceiling inside the smoke
+		// Rollover: fingers of flame run along the ceiling and dip through the layer to its underside, where the air is.
+		// What they burn is soot, so they clear their own way through the smoke
 		float below_ceiling = room_half.y - p.y;
 		float sig_f = 0.0;
 		float ember = 0.0;
 		vec3 hot = vec3(0.0);
-		if (flame_t > 0.001 && below_ceiling < 1.15) {
-			float r1 = noise4(vec3(p.x * 0.28 - roll_phase, p.y * 0.9, p.z * 0.28) + w).r;
-			float tongue = smoothstep(0.50, 0.72, r1 * 0.62 + n2 * 0.38 + 0.16 * flame_t);
-			tongue *= (1.0 - smoothstep(0.20, 1.10, below_ceiling)) * flame_t;
-			sig_f = tongue * 2.6;
-			ember = smoothstep(0.38, 0.68, r1) * flame_t;       // firelight that soaks down through the layer
-			hot = black_body(clamp(0.25 + 0.75 * tongue + (n2 - 0.5) * 0.6, 0.0, 1.1)) * flame_energy;
+		if (flame_t > 0.01 && thin > 0.01) {
+			float r1 = noise4(vec3(p.x * 0.24 - roll_phase, p.y * 0.45, p.z * 0.54) + w * 1.4).r;
+			float lick = r1 * 0.68 + n2 * 0.32 + (folds - 0.6) * 0.10;
+			float dip = below_ceiling / deep - (r1 - 0.45) * 1.1;
+			float tongue = smoothstep(0.70 - 0.15 * flame_t, 0.86 - 0.15 * flame_t, lick);
+			tongue *= (1.0 - smoothstep(0.75, 1.10, dip)) * smoothstep(0.0, 0.25, flame_t);
+			ember = smoothstep(0.42, 0.66, r1) * flame_t;           // firelight that soaks down through the layer
+			sig *= 1.0 - 0.90 * tongue;
+			sig_f = tongue * 7.0;
+			hot = black_body(clamp(0.08 + 0.36 * tongue + (lick - 0.60) * 1.6, 0.0, 1.0), flame_energy);
 		}
+		float soft = clamp((scene_len - span.x - 0.5 * (t0 + t1)) / max(soft_m, 0.001), 0.0, 1.0);
+		sig *= soft;
+		sig_f *= soft;
 
-		vec3 lit = alb * ambient_rgb * 0.16;
-		lit += fire_glow(cam + rd * tp, sig) * mix(0.055, 0.12, steam_fraction) * (0.35 + 1.25 * n * n);
-		// Warm HDR ceiling rollover glow kicks in hard at >= 600 C for that flashover belly-glow
-		lit += FIRE_TINT * layer * exp(-below_ceiling * 1.1) * (glow_t * 0.22 * (0.4 + n) + ember * 0.48);
-		lit += FIRE_TINT * glow_t * flame_energy * 0.045 * layer * exp(-below_ceiling * 1.6);
+		vec3 lit = alb * ambient_rgb * 0.16 * (0.55 + 0.75 * folds);
+		lit += fire_glow(cam + rd * tp, sig) * mix(0.036, 0.11, steam_fraction) * (0.20 + 1.35 * n * folds);
+		// Warm light from the burning ceiling fills the folds of the belly
+		lit += FIRE_TINT * layer * (0.30 + 0.90 * folds) * (glow_t * 0.045 * exp(-below_ceiling * 0.8)
+			+ ember * flame_energy * 0.055 * exp(-below_ceiling * 0.6));
 
 		float total = sig + sig_f;
 		float a = 1.0 - exp(-total * seg);
 		rgb += (lit * sig + hot * sig_f) / max(total, 1e-4) * a * trans;
 		trans *= 1.0 - a;
 	}
+	// And the haze behind it
+	float back = exp(-haze_below * (room.y - span.y));
+	rgb += haze_lit * trans * (1.0 - back);
+	trans *= back;
 
 	float alpha = 1.0 - trans;
 	if (alpha < 0.002) {

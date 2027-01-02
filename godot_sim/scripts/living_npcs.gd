@@ -1,6 +1,6 @@
 class_name LivingCityNPCManager
 extends Node3D
-## V17 SKELETON3D LIVING PORTLAND: 19-bone skinned citizens (up to 18 motion clips from npc_motion_clips.json),
+## V17 SKELETON3D LIVING PORTLAND: 19-bone skinned citizens (22 motion clips from npc_motion_clips.json),
 ## real Jolt Physics 6-segment articulated ragdolls, rich Portland social AI, dog-walkers, TriMet riders,
 ## cyclists, stray cats & ground crows.
 ##   - Citizens are drawn from SKELETON_ARCHETYPE_MODELS, all bound to the exact 19 bones in npc_motion_clips.json with fluid
@@ -8,6 +8,10 @@ extends Node3D
 ##     sit_bench, film_emergency, cover_ears_siren, flee_sprint, and proactive dive_dodge.
 ##   - V17: coffee, groceries, brisk commuting, rain umbrellas, phone checks, smoke coughing & triage have clips of their own.
 ##     Every archetype, accessory, material slot and V17 clip is optional: what is missing on disk is simply not used.
+##   - NPC-DIVERSE-2: twelve kinds of Portlander. Parents push strollers, children walk beside a grown-up or to school, seniors
+##     lean on a cane, wheelchair & power-chair users roll by, and hair comes in teal, magenta & violet. CAST_DECK deals them out
+##     so that every stretch of sidewalk gets the mix; Mobility says how somebody gets about, and follows from the body model.
+##     Children and strollers are never struck by anything: they are moved out of harm's way instead.
 ##   - Real Jolt Physics ragdolls launch on vehicle, tool, or falling-tree impacts (no driving through NPCs!),
 ##     capped at 6 simultaneous active ragdolls with automatic settling freeze and [E] ALS first-aid stabilization.
 ##   - V16: every path, spawn and step is kept 0.55 m clear of every building footprint (see `stats`), cyclists stop only
@@ -205,9 +209,18 @@ const CITIZEN_COAT_MODEL := "res://assets_v4/v17_citizen_female_coat.glb"
 const CITIZEN_HIKER_MODEL := "res://assets_v4/v17_citizen_pnw_hiker.glb"
 const CITIZEN_PUFFER_MODEL := "res://assets_v4/v17_citizen_puffer_casual.glb"
 const CITIZEN_RUNNER_MODEL := "res://assets_v4/v17_citizen_runner_senior.glb"
+const CITIZEN_CHILD_MODEL := "res://assets_v4/v17_citizen_child.glb"
+const CITIZEN_STROLLER_MODEL := "res://assets_v4/v17_citizen_parent_stroller.glb"
+const CITIZEN_ELDERLY_MODEL := "res://assets_v4/v17_citizen_elderly.glb"
+const CITIZEN_PLUS_MODEL := "res://assets_v4/v17_citizen_plus_size.glb"
+const CITIZEN_WHEELCHAIR_MODEL := "res://assets_v4/v17_citizen_wheelchair.glb"
+const CITIZEN_POWERCHAIR_MODEL := "res://assets_v4/v17_citizen_electric_chair.glb"
+const CITIZEN_ALT_MODEL := "res://assets_v4/v17_citizen_portland_alt.glb"
 ## Sculpted bodies on one skeleton. Those on disk are used, the rest are skipped.
 const SKELETON_ARCHETYPE_MODELS: Array[String] = [
 	SKELETON_PED_MODEL, CITIZEN_COAT_MODEL, CITIZEN_HIKER_MODEL, CITIZEN_PUFFER_MODEL, CITIZEN_RUNNER_MODEL,
+	CITIZEN_CHILD_MODEL, CITIZEN_STROLLER_MODEL, CITIZEN_ELDERLY_MODEL, CITIZEN_PLUS_MODEL,
+	CITIZEN_WHEELCHAIR_MODEL, CITIZEN_POWERCHAIR_MODEL, CITIZEN_ALT_MODEL,
 ]
 const CITIZEN_BONES: Array[String] = ["Pelvis", "Spine", "Chest", "Neck", "Head",
 	"Shoulder_L", "UpperArm_L", "Forearm_L", "Hand_L", "Shoulder_R", "UpperArm_R", "Forearm_R", "Hand_R",
@@ -216,21 +229,32 @@ const CITIZEN_BONES: Array[String] = ["Pelvis", "Spine", "Chest", "Neck", "Head"
 const HEAD_STYLES := [
 	["Hair_Short", 0.12, 0.40], ["Hair_Long", 0.30, 0.06], ["Hair_Bun", 0.20, 0.03], ["Hair_Curly", 0.18, 0.15],
 	["Beanie", 0.13, 0.21], ["Cap", 0.07, 0.15],
+	["Hair_Bob", 0.28, 0.06], ["Hair_Ponytail", 0.28, 0.06], ["Hair_TopBun", 0.16, 0.12],
+	["Hair_Undercut", 0.28, 0.44], ["Hair_PunkBob", 0.36, 0.24], ["Hair_SpaceBuns", 0.30, 0.12],
 ]
+const HATS: Array[String] = ["Beanie", "Cap"]
 const MOTION_CLIPS_JSON := "res://assets_v4/npc_motion_clips.json"
 ## The clips as baked by ensure_motion_library(), and what they were baked from. Safe to delete; made again when stale.
-const CLIP_CACHE_RES := "user://v17_npc_clips_v1.res"
-const CLIP_CACHE_META := "user://v17_npc_clips_v1.meta"
-const CLIP_CACHE_FORMAT := 1          # raise this when the baking code changes what it makes of the same JSON
+const CLIP_CACHE_RES := "user://v17_npc_clips_v2.res"
+const CLIP_CACHE_META := "user://v17_npc_clips_v2.meta"
+const CLIP_CACHE_FORMAT := 2          # raise this when the baking code changes what it makes of the same JSON
 ## Ground speed (m/s) at which a clip's feet do not slide. move_speed_mps in the JSON wins over these.
 const CLIP_SPEEDS := {
 	"walk_casual": 1.35, "walk_phone": 1.05, "jog": 3.05, "flee_sprint": 5.2,
 	"walk_coffee": 1.25, "walk_groceries": 1.15, "walk_umbrella_rain": 1.30, "walk_brisk": 1.70,
+	"walk_stroller": 1.15, "walk_elderly_cane": 0.85, "wheelchair_push": 1.25, "electric_chair_drive": 1.65,
 }
 ## Walk cycles, crossfaded in step with each other
-const GAIT_CLIPS: Array[String] = ["walk_casual", "walk_phone", "walk_coffee", "walk_groceries", "walk_umbrella_rain", "walk_brisk"]
+const GAIT_CLIPS: Array[String] = ["walk_casual", "walk_phone", "walk_coffee", "walk_groceries", "walk_umbrella_rain", "walk_brisk",
+	"walk_stroller", "walk_elderly_cane"]
 ## Clips that leave a cup or a shopping bag in the hand
-const CARRY_CLIPS: Array[String] = ["walk_casual", "walk_coffee", "walk_groceries", "idle_chat_a", "idle_chat_b", "window_shop"]
+const CARRY_CLIPS: Array[String] = ["walk_casual", "walk_coffee", "walk_groceries", "idle_chat_a", "idle_chat_b", "window_shop", "walk_elderly_cane"]
+## Clips in which a cane is in the right hand. In all but the walk itself that arm is laid over the clip, cane on the ground:
+## it stands there as it does this far into the loop of walk_elderly_cane (within 15 mm in each of them).
+const CANE_CLIPS: Array[String] = ["walk_elderly_cane", "walk_casual", "idle_chat_a", "idle_chat_b", "window_shop"]
+const CANE_REST_AT := 0.0556
+## Hands on top of the push-rims: where wheelchair_push comes to rest, as a share of the loop & of every half of it
+const CHAIR_REST_AT := 0.239
 ## Clips in which the umbrella is down, and those in which the head has something better to do than look around
 const NO_UMBRELLA_CLIPS: Array[String] = ["cover_ears_siren", "film_emergency", "flee_sprint", "dive_dodge", "idle_smoke_cough"]
 const GAZE_BUSY_CLIPS: Array[String] = ["cover_ears_siren", "film_emergency", "flee_sprint", "dive_dodge", "walk_phone", "idle_phone_check"]
@@ -303,6 +327,49 @@ enum CrowDo { IDLE, PECK, HOP, FLUTTER, FLY }
 enum BystanderAct { NONE, FILM_PHONE, POINT_TALK, COUGH_RETREAT }
 enum SocialRole { ROAM, WALK_PHONE, CHAT_DUO, WINDOW_SHOP, BENCH_SIT }
 enum StreetLife { CASUAL, COFFEE, GROCERIES, BRISK }
+enum Mobility { FOOT, STROLLER, CANE, MANUAL_CHAIR, POWER_CHAIR }
+enum Cast { ANY, STROLLER, ELDERLY, MANUAL_CHAIR, POWER_CHAIR, PLUS_SIZE, ALT, FAMILY, CHILD }
+
+const CAST_MODELS := {
+	Cast.STROLLER: CITIZEN_STROLLER_MODEL, Cast.ELDERLY: CITIZEN_ELDERLY_MODEL, Cast.MANUAL_CHAIR: CITIZEN_WHEELCHAIR_MODEL,
+	Cast.POWER_CHAIR: CITIZEN_POWERCHAIR_MODEL, Cast.PLUS_SIZE: CITIZEN_PLUS_MODEL, Cast.ALT: CITIZEN_ALT_MODEL, Cast.CHILD: CITIZEN_CHILD_MODEL,
+}
+const MODEL_MOBILITY := {
+	CITIZEN_STROLLER_MODEL: Mobility.STROLLER, CITIZEN_ELDERLY_MODEL: Mobility.CANE,
+	CITIZEN_WHEELCHAIR_MODEL: Mobility.MANUAL_CHAIR, CITIZEN_POWERCHAIR_MODEL: Mobility.POWER_CHAIR,
+}
+const MOBILITY_CLIPS := {
+	Mobility.FOOT: "walk_casual", Mobility.STROLLER: "walk_stroller", Mobility.CANE: "walk_elderly_cane",
+	Mobility.MANUAL_CHAIR: "wheelchair_push", Mobility.POWER_CHAIR: "electric_chair_drive",
+}
+## Usual speeds on the sidewalk [from, to] & the most they manage when told to clear out, m/s: within what each clip can keep up with
+const MOBILITY_PACE := {
+	Mobility.STROLLER: [1.05, 1.25, 1.65], Mobility.CANE: [0.78, 0.92, 1.20],
+	Mobility.MANUAL_CHAIR: [1.10, 1.40, 1.80], Mobility.POWER_CHAIR: [1.50, 1.80, 2.30],
+}
+## Who the next walkers are, dealt in this order & over again: 4 strollers, 5 seniors, 2 + 2 chairs, 6 plus-size, 6 alt, 2 parents with a
+## child & 13 of the others in 40, shuffled so that any dozen neighbours are a mix. Kinds without a model on disk become ANY.
+const CAST_DECK := [
+	Cast.PLUS_SIZE, Cast.ANY, Cast.FAMILY, Cast.STROLLER, Cast.ANY, Cast.ELDERLY, Cast.ALT, Cast.MANUAL_CHAIR, Cast.ANY, Cast.PLUS_SIZE,
+	Cast.ANY, Cast.ALT, Cast.ELDERLY, Cast.STROLLER, Cast.ANY, Cast.PLUS_SIZE, Cast.POWER_CHAIR, Cast.ANY, Cast.ALT, Cast.ANY,
+	Cast.ELDERLY, Cast.PLUS_SIZE, Cast.FAMILY, Cast.ANY, Cast.STROLLER, Cast.ALT, Cast.MANUAL_CHAIR, Cast.ANY, Cast.PLUS_SIZE, Cast.ELDERLY,
+	Cast.ANY, Cast.ANY, Cast.ALT, Cast.STROLLER, Cast.PLUS_SIZE, Cast.POWER_CHAIR, Cast.ANY, Cast.ELDERLY, Cast.ANY, Cast.ALT,
+]
+## Role names of spawn_skeleton_citizen_at() that ask for one kind of person
+const ROLE_CASTS := {
+	"walk_stroller": Cast.STROLLER, "walk_elderly_cane": Cast.ELDERLY, "wheelchair_push": Cast.MANUAL_CHAIR,
+	"electric_chair_drive": Cast.POWER_CHAIR, "child": Cast.CHILD, "plus_size": Cast.PLUS_SIZE, "portland_alt": Cast.ALT,
+	"elderly_bench": Cast.ELDERLY,
+}
+const SKELETON_HEAD_Y := 1.545         # head joint of the 19-bone skeleton
+const CHILD_SCALE := 0.68
+const SEATED_SHARE := 0.82             # head height in a chair, relative to standing
+const CHILD_ASIDE := 0.62              # a child walks this far beside & behind its grown-up: 0.75 m apart
+const CHILD_BEHIND := 0.42
+const SCHOOL_AGE_PERSONAS := ["Neighborhood Kid", "Grade Schooler", "Young Portlander"]
+const SENIOR_PERSONAS := ["Laurelhurst Senior", "Retired Teacher", "Hawthorne Old-Timer", "Mt. Tabor Gardener"]
+const ALT_PERSONAS := ["Hawthorne Artist", "Belmont Barista", "Vinyl Collector", "Eastside Drummer"]
+const PARENT_PERSONAS := ["Sunnyside Parent", "Laurelhurst Parent", "Richmond Parent"]
 
 ## 24 Pacific Northwest outfits: [jacket, trousers, beanie / cap / pack, shoes]
 const OUTFITS := [
@@ -342,9 +409,29 @@ const HAIR_TONES := [
 	Color("a5532a"), Color("c29a5b"), Color("a29e98"), Color("5f5851"),
 ]
 const HAIR_SILVER := 7                # first of the grey tones
+## Silver, white, salt & pepper, steel
+const SENIOR_HAIR_TONES := [Color("bdbab4"), Color("e9e6df"), Color("7d7973"), Color("9a9a9c")]
+## "This is Portland, after all."
+const VIVID_HAIR := {
+	"ELECTRIC_TEAL": Color("12b5b0"), "NEON_MAGENTA": Color("e0287d"), "LAVENDER_VIOLET": Color("9a6fd0"), "ROSE_PINK": Color("e88aa8"),
+	"EMERALD_GREEN": Color("1f9d5c"), "COBALT_BLUE": Color("2a55c8"), "COPPER_ORANGE": Color("d9642a"), "BLEACHED_PLATINUM": Color("ece2c4"),
+}
+const DYED_ALT := 0.75                 # share of portland_alt with vivid hair...
+const DYED_YOUNG := 0.22               # ...and of the other young adults
+const PIERCING_METALS := [Color(0.80, 0.81, 0.84), Color(0.80, 0.81, 0.84), Color(1.0, 0.78, 0.36)]      # titanium, titanium, gold
+## Powder coat of wheelchairs: blue, red, teal, violet, black, orange
+const CHAIR_COLORS := [Color("2f6fb5"), Color("b3202a"), Color("2a8f88"), Color("6a4a9a"), Color("2b2d31"), Color("d2691e")]
+## Running kit: [top, tights, cap, shoes]
+const JOG_KITS := [
+	[Color("ff5a4a"), Color("24262c"), Color("f2f2ee"), Color("f4f4f0")],   # neon coral, charcoal tights, white shoes
+	[Color("1f7bff"), Color("1b1d24"), Color("1f7bff"), Color("d8ff3a")],   # electric blue, volt shoes
+	[Color("c8f031"), Color("2b2e36"), Color("20242c"), Color("f4f4f0")],   # lime volt, white shoes
+	[Color("3a3d44"), Color("17181c"), Color("ff5a4a"), Color("ff6a3c")],   # charcoal, neon orange shoes
+	[Color("ff3d8a"), Color("272a3a"), Color("f2f2ee"), Color("c8f031")],   # hot pink, volt shoes
+]
 const LENS_TINTS := [Color(0.86, 0.91, 0.93, 0.20), Color(0.88, 0.90, 0.88, 0.16), Color(0.20, 0.22, 0.25, 0.62), Color(0.42, 0.28, 0.16, 0.52)]
 ## Slots that get a surface finish even where no tint applies
-const FINISHED_SLOTS: Array[String] = ["Skin", "Eye", "Eye_Cornea", "Hair", "GlassLens"]
+const FINISHED_SLOTS: Array[String] = ["Skin", "Eye", "Eye_Cornea", "Hair", "GlassLens", "EyeCornea", "PiercingMetal"]
 
 ## [main, light, dark ears, collar, size]: Golden Retriever, Black Lab, Husky, Brown Terrier
 const DOG_COATS := [
@@ -379,30 +466,34 @@ const LOCAL_CENTERLINES := {
 	"taylor_w": [[-980.0, -487.7], [-60.0, -486.6]],
 	"taylor_e": [[-32.0, -486.5], [470.0, -485.3]],
 	"laurelhurst_promenade": [[-613.0, -1113.6], [-587.8, -1104.8], [-561.2, -1093.2], [-528.3, -1086.5], [-499.2, -1085.0], [-479.6, -1081.7], [-427.2, -1081.6], [-388.3, -1085.9], [-368.2, -1089.9], [-344.7, -1089.9], [-320.6, -1093.2], [-285.0, -1094.6]],
+	# Streets by the grade schools
+	"se_41st_grant": [[154.2, 419.8], [154.3, 427.0], [155.5, 490.1], [155.6, 495.8], [155.7, 499.3], [158.5, 572.8], [159.4, 612.9], [159.5, 619.7], [159.8, 642.8], [159.8, 650.7]],
+	"morrison_e": [[934.0, -758.0], [938.2, -760.5], [952.4, -760.4], [964.7, -760.4], [1054.9, -760.1], [1131.0, -759.6], [1162.3, -759.4], [1202.7, -759.0]],
+	"royal_ct": [[-50.9, -1995.9], [-40.0, -1996.0], [-2.5, -1996.6], [18.5, -1997.5], [39.7, -1999.0], [68.1, -2001.8], [107.3, -2005.7], [144.9, -2011.1], [209.7, -2022.9], [222.8, -2024.0], [232.2, -2024.0], [240.4, -2023.4], [254.2, -2020.9], [261.9, -2018.7], [270.8, -2015.6], [277.8, -2012.6], [285.6, -2008.5], [293.0, -2003.8], [316.4, -1984.9]],
 }
 
-## Sidewalk patrols: [street, axis (0 = x, 1 = z), from, to, offset right of travel direction, walkers, dog-walkers].
+## Sidewalk patrols: [street, axis (0 = x, 1 = z), from, to, offset right of travel direction, walkers, dog-walkers, joggers if any].
 ## Chavez's centerline runs north->south, so +offset is the WEST sidewalk; the others run west->east, so +offset is
 ## the SOUTH sidewalk. Ranges break at every street that carries AI traffic.
 const SIDEWALK_PATROLS := [
 	["chavez", 1, -1118.0, -978.0, 9.45, 2, 1],
 	["chavez", 1, -940.0, -674.0, 9.45, 3, 1],
-	["chavez", 1, -626.0, -184.0, 9.45, 5, 1],
-	["chavez", 1, -136.0, 320.0, 9.45, 9, 3],
+	["chavez", 1, -626.0, -184.0, 9.45, 4, 1, 1],
+	["chavez", 1, -136.0, 320.0, 9.45, 8, 3, 1],
 	["chavez", 1, -1118.0, -978.0, -9.45, 1, 1],
 	["chavez", 1, -940.0, -674.0, -9.45, 3, 0],
 	["chavez", 1, -632.0, -184.0, -9.45, 4, 1],
 	["chavez", 1, -136.0, -20.0, -9.45, 3, 1],     # stops north of the Station 9 apron...
-	["chavez", 1, 19.0, 320.0, -9.45, 7, 2],       # ...and resumes south of it
+	["chavez", 1, 19.0, 320.0, -9.45, 6, 2, 1],     # ...and resumes south of it
 	["chavez_south", 1, 328.0, 628.0, 9.45, 3, 1],
 	["chavez_south", 1, 328.0, 628.0, -9.45, 3, 0],
 	["chavez_south", 1, 674.0, 1335.0, 9.45, 3, 1],
 	["chavez_south", 1, 674.0, 1335.0, -9.45, 3, 0],
-	["hawthorne", 0, -560.0, -62.0, 8.49, 14, 1],
-	["hawthorne", 0, -560.0, -62.0, -8.49, 13, 1],
-	["hawthorne", 0, -14.0, 400.0, 8.49, 10, 1],
-	["hawthorne", 0, -14.0, 400.0, -8.49, 10, 1],
-	["belmont", 0, -600.0, -102.0, 8.49, 6, 1],
+	["hawthorne", 0, -560.0, -62.0, 8.49, 12, 1, 2],
+	["hawthorne", 0, -560.0, -62.0, -8.49, 12, 1, 1],
+	["hawthorne", 0, -14.0, 400.0, 8.49, 9, 1, 1],
+	["hawthorne", 0, -14.0, 400.0, -8.49, 9, 1, 1],
+	["belmont", 0, -600.0, -102.0, 8.49, 5, 1, 1],
 	["belmont", 0, -600.0, -102.0, -8.49, 6, 1],
 	["belmont", 0, 14.0, 400.0, 7.69, 4, 1],
 	["belmont", 0, 14.0, 400.0, -7.69, 4, 0],
@@ -411,6 +502,17 @@ const SIDEWALK_PATROLS := [
 	["division", 0, 10.0, 188.0, 8.49, 1, 0],
 	["division", 0, 10.0, 188.0, -8.49, 2, 1],
 ]
+
+## Sidewalks by the grade schools: [street, axis, from, to, offset to the school's side, who walks there].
+const SCHOOL_PATROLS := [
+	["salmon_w", 0, -590.0, -420.0, 6.10, [Cast.CHILD, Cast.FAMILY, Cast.CHILD]],       # Sunnyside
+	["taylor_w", 0, -600.0, -420.0, -6.10, [Cast.CHILD, Cast.STROLLER]],
+	["se_41st_grant", 1, 425.0, 640.0, -6.10, [Cast.CHILD, Cast.FAMILY]],               # Richmond
+	["morrison_e", 0, 940.0, 1160.0, 6.10, [Cast.CHILD]],                               # Glencoe
+	["royal_ct", 0, 60.0, 290.0, -6.10, [Cast.CHILD, Cast.STROLLER]],                   # Laurelhurst
+]
+## Benches somebody is enjoying: [x, y, z, yaw of the sitter]. Station 9 and two on Mt. Tabor.
+const SENIOR_BENCHES := [[-45.03, 48.73, -6.5, PI * 0.5], [2093.268, 126.837, 2.442, 3.9647 + PI], [2070.265, 127.230, -145.653, 5.3657 + PI]]
 
 ## Real OSM footpaths: [points, walkers, dog-walkers, joggers].
 const PARK_PATROLS := [
@@ -576,7 +678,7 @@ class CityNPC:
 	var code3_look_yaw: float = 0.0
 	var head_yaw_cur: float = 0.0
 	var head_pitch_cur: float = 0.0
-	# V15-B5 Skeleton3D, 11-clip AnimationPlayer, Portland social AI, weather umbrellas & Jolt ragdoll state
+	# V15-B5 Skeleton3D, AnimationPlayer, Portland social AI, weather umbrellas & Jolt ragdoll state
 	var skeleton: Skeleton3D = null
 	var anim_player: AnimationPlayer = null
 	var current_clip: String = ""
@@ -627,6 +729,26 @@ class CityNPC:
 	# V16 kinetic trauma
 	var trauma: TraumaState = null          # set = hurt, and stepped by _step_trauma()
 	var trauma_extra: bool = false          # made for a bus crash, and removed with it
+	# NPC-DIVERSE-2
+	var mobility: Mobility = Mobility.FOOT
+	var is_child: bool = false
+	var sheltered: bool = false             # children & strollers: nothing ever strikes them
+	var guardian: CityNPC = null            # the grown-up a child walks with, and the other way round
+	var ward: CityNPC = null
+	var ward_side: float = 1.0              # sign of `lat` on which the child walks, away from the street
+	var rig_scale: float = 1.0              # of the skeleton inside the model: 1 for adults, 0.68 for children
+	var stature: float = 1.0                # size * rig_scale
+	var tall: float = 1.0                   # the same for the height of the head, which is lower in a chair
+	var dyed: String = ""                   # key of VIVID_HAIR
+	var mesh_cane: MeshInstance3D = null
+	var mesh_piercing: MeshInstance3D = null
+	var mesh_earring: MeshInstance3D = null
+	var wheels: Array[Node3D] = []          # they turn about their own X axis
+	var wheel_radii := PackedFloat32Array()
+	var chair_parts: Array[Node3D] = []     # a wheelchair stays behind when its rider is thrown out of it
+	var chair_rests: Array[Transform3D] = []
+	var chair_parked: bool = false
+	var cane_hold: float = 0.0
 
 
 ## One injured person. See "V16 Kinetic trauma".
@@ -933,6 +1055,8 @@ var _clip_speed: Dictionary = {}                 # clip -> move_speed_mps from t
 var _clip_strides: Dictionary = {}               # clip -> gait cycles in one loop
 var _held_arms: Dictionary = {}                  # clip -> how its left arm carries a cup or a bag
 var _umbrella_grips: Dictionary = {}             # archetype -> [side of the hand that holds it, direction of its pole in hand space]
+var _cast_i: int = 0                             # next card of CAST_DECK
+var _cast_queue: Array = []                      # dealt before it
 var _umbrella_clip_side: String = ""             # the hand walk_umbrella_rain raises, "" without that clip
 var _pelvis_rest: Vector3 = Vector3(0.0, 0.94, 0.0)
 var _active_ragdolls: Array[RagdollInstance] = []
@@ -1006,9 +1130,13 @@ func spawn_living_npcs(wd: WorldData, e9: Engine9Controller = null, traffic_mgr_
 	if not _citizen_models.is_empty() or _scenes.has(PED_MODEL):
 		for row: Array in SIDEWALK_PATROLS:
 			var center := _slice(_centerline(row[0], 1.5), row[1], row[2], row[3])
-			_spawn_patrol(center, float(row[4]), row[5], row[6], 0, row[0] == "chavez")
+			_spawn_patrol(center, float(row[4]), row[5], row[6], row[7] if row.size() > 7 else 0, row[0] == "chavez")
 		for row: Array in PARK_PATROLS:
 			_spawn_patrol(TrafficManager.LanePath.smooth_centerline(row[0] as Array, 1.5), 0.0, row[1], row[2], row[3], false)
+		for row: Array in SCHOOL_PATROLS:
+			_cast_queue = (row[5] as Array).filter(func(c: Cast) -> bool: return _has_cast(c))
+			_spawn_patrol(_slice(_centerline(row[0], 1.5), row[1], row[2], row[3]), float(row[4]), _cast_queue.size(), 0, 0, false)
+			_cast_queue = []
 		_build_outer_streaming_patrols()
 		for row: Array in BUS_STOPS:
 			_spawn_bus_stop(row)
@@ -1016,6 +1144,9 @@ func spawn_living_npcs(wd: WorldData, e9: Engine9Controller = null, traffic_mgr_
 			for i in range(RIDERS_ABOARD):
 				_send_aboard(_make_rider(bus_stops[i % bus_stops.size()]))
 		_assign_portland_social_roles()
+		if _has_cast(Cast.ELDERLY):
+			for row: Array in SENIOR_BENCHES:
+				spawn_skeleton_citizen_at(Vector3(row[0], row[1], row[2]), float(row[3]), "elderly_bench")
 	if _scenes.has(CYCLIST_MODEL):
 		for row: Array in CYCLIST_ROUTES:
 			_spawn_cyclists(row)
@@ -1046,6 +1177,7 @@ func spawn_living_npcs(wd: WorldData, e9: Engine9Controller = null, traffic_mgr_
 	stats["wall_clips_prevented"] = 0
 	stats["runtime_pushouts"] = 0
 	var c := population()
+	print("  Portland mix: %s" % citizen_mix())
 	print("  LivingCityNPCManager V17: %d Skeleton3D citizens (%d archetypes, %d motion clips), %d dog-walkers, %d riders at %d TriMet stops (+%d on buses), %d cyclists, %d cats, %d yard dogs, %d crows (%d building footprints solid)" % [
 		c["walkers"] + c["joggers"], _citizen_models.size(), _loaded_clip_names.size(), c["dog_walkers"], c["waiting"], bus_stops.size(), c["aboard"], c["cyclists"], c["cats"], dogs.size(), c["crows"], _wall_boxes.size() / 6])
 
@@ -1065,6 +1197,29 @@ func population() -> Dictionary:
 			c["aboard"] += 1
 		else:
 			c["riders_moving"] += 1
+	return c
+
+
+func citizen_mix() -> Dictionary:
+	## Who is out & about, by kind of person. Riders and dog-walkers included, so the numbers add up to npcs.size().
+	var c := {"children": 0, "with_child": 0, "strollers": 0, "seniors": 0, "manual_chairs": 0, "power_chairs": 0, "plus_size": 0,
+		"alt": 0, "joggers": 0, "others": 0, "vivid_hair": 0, "pierced": 0}
+	for n in npcs:
+		c["with_child"] += int(n.ward != null)
+		c["vivid_hair"] += int(n.dyed != "")
+		c["pierced"] += int(n.mesh_piercing != null and n.mesh_piercing.visible or n.mesh_earring != null and n.mesh_earring.visible)
+		if n.kind == Kind.JOGGER:
+			c["joggers"] += 1
+			continue
+		match n.archetype:
+			CITIZEN_CHILD_MODEL: c["children"] += 1
+			CITIZEN_STROLLER_MODEL: c["strollers"] += 1
+			CITIZEN_ELDERLY_MODEL: c["seniors"] += 1
+			CITIZEN_WHEELCHAIR_MODEL: c["manual_chairs"] += 1
+			CITIZEN_POWERCHAIR_MODEL: c["power_chairs"] += 1
+			CITIZEN_PLUS_MODEL: c["plus_size"] += 1
+			CITIZEN_ALT_MODEL: c["alt"] += 1
+			_: c["others"] += 1
 	return c
 
 
@@ -1259,6 +1414,13 @@ func ensure_motion_library() -> AnimationLibrary:
 			if not bone in ["Shoulder_L", "UpperArm_L", "Forearm_L", "Hand_L"]:
 				pose.erase(bone)
 		_held_arms[carry] = pose
+	var cane := {}
+	if _motion_lib.has_animation("walk_elderly_cane"):
+		var resting := _clip_pose("walk_elderly_cane", _motion_lib.get_animation("walk_elderly_cane").length * CANE_REST_AT)
+		for bone: String in ["Shoulder_R", "UpperArm_R", "Forearm_R", "Hand_R"]:
+			if resting.has(bone):
+				cane[bone] = resting[bone]
+	_held_arms["cane"] = cane
 	var rain := _clip_pose("walk_umbrella_rain", 0.0)
 	if rain.has("Forearm_L") and rain.has("Forearm_R"):
 		_umbrella_clip_side = "_L" if (rain["Forearm_L"] as Quaternion).get_angle() > (rain["Forearm_R"] as Quaternion).get_angle() else "_R"
@@ -1658,7 +1820,7 @@ func _citizen_material(base: StandardMaterial3D, slot: String, tint: Variant) ->
 			m.metallic = 0.0
 			if m.roughness_texture == null:
 				m.roughness = 0.48
-		"Eye", "Eye_Cornea":
+		"Eye", "Eye_Cornea", "EyeCornea":
 			m.clearcoat_enabled = true
 			m.clearcoat = 1.0
 			m.clearcoat_roughness = 0.04
@@ -1676,6 +1838,14 @@ func _citizen_material(base: StandardMaterial3D, slot: String, tint: Variant) ->
 			m.roughness = 0.04
 			m.metallic = 0.0
 			m.metallic_specular = 0.75
+		"PiercingMetal":
+			# Polished titanium or gold, whatever the GLB painted on it
+			m.albedo_texture = null
+			m.metallic_texture = null
+			m.roughness_texture = null
+			m.metallic = 0.96
+			m.metallic_specular = 0.9
+			m.roughness = 0.14
 	_mats[key] = m
 	return m
 
@@ -2157,23 +2327,90 @@ func _spawn_group(center: PackedVector2Array, shift: PackedFloat32Array, off: fl
 		else:
 			kinds.append(Kind.WALKER)
 	for i in range(total):
-		var n := _make_npc(kinds[i])
+		var cast: Cast = _deal_cast() if kinds[i] == Kind.WALKER else Cast.ANY
+		var n := _make_npc(kinds[i], cast)
 		n.path = path
 		n.dodge = dodge
 		n.others = group
-		n.s_hi = path.length - 0.6
+		n.s_lo = _end_gap(n)
+		n.s_hi = path.length - n.s_lo
 		n.s = path.length * (float(i) + _rng.randf_range(0.25, 0.75)) / float(total)
 		n.heading = 1 if (i + (1 if off > 0.0 else 0)) % 2 == 0 else -1
 		if n.kind == Kind.JOGGER:
-			n.speed = _rng.randf_range(2.7, 3.2)
+			n.speed = _rng.randf_range(2.9, 3.2)
 			n.step_len = 1.20
 		else:
-			n.speed = _rng.randf_range(1.25, 1.65 if not busy else 1.55)
+			n.speed = _pick_pace(n, _rng.randf_range(1.25, 1.65 if not busy else 1.55))
 		n.cur_speed = n.speed
 		n.lat_target = _keep_right(n, false)
 		n.lat = n.lat_target
 		n.yaw = _travel_yaw(n)
 		group.append(n)
+		if cast == Cast.FAMILY and _has_cast(Cast.CHILD):
+			_add_ward(n, -signf(off) if off != 0.0 else 1.0)
+
+
+func _has_cast(cast: Cast) -> bool:
+	return cast == Cast.ANY or cast == Cast.FAMILY or _citizen_models.has(CAST_MODELS[cast])
+
+
+func _deal_cast() -> Cast:
+	## Who the next walker is.
+	var cast: Cast = Cast.ANY
+	if not _cast_queue.is_empty():
+		cast = _cast_queue.pop_front()
+	else:
+		cast = CAST_DECK[_cast_i % CAST_DECK.size()]
+		_cast_i += 1
+	return cast if _has_cast(cast) else Cast.ANY
+
+
+func _end_gap(n: CityNPC) -> float:
+	## How far from the end of the sidewalk they turn round. The stroller rolls 1.5 m ahead of the one who pushes it.
+	return 1.9 if n.mobility == Mobility.STROLLER else 0.6
+
+
+func _pick_pace(n: CityNPC, usual: float) -> float:
+	## Cruising speed: `usual` for those on foot with nobody to wait for.
+	if MOBILITY_PACE.has(n.mobility):
+		var pace: Array = MOBILITY_PACE[n.mobility]
+		return _style_rng.randf_range(pace[0], pace[1])
+	if n.is_child:
+		return _style_rng.randf_range(1.0, 1.2)
+	return usual
+
+
+func _add_ward(g: CityNPC, curb_side: float) -> void:
+	## A child for this grown-up, who takes the side of the street & a child's pace.
+	var kid := _make_npc(Kind.WALKER, Cast.CHILD)
+	g.ward = kid
+	kid.guardian = g
+	kid.ward_side = -curb_side
+	kid.has_umbrella = false                # somebody else holds it
+	g.persona = PARENT_PERSONAS[g.npc_id % PARENT_PERSONAS.size()]
+	g.speed = _style_rng.randf_range(1.0, 1.15)
+	g.cur_speed = g.speed
+	_bring_ward(g)
+
+
+func _bring_ward(g: CityNPC) -> void:
+	## Puts the child at its place beside the grown-up.
+	var kid := g.ward
+	if kid == null or g.path == null:
+		return
+	kid.path = g.path
+	kid.dodge = g.dodge
+	kid.s_lo = g.s_lo
+	kid.s_hi = g.s_hi
+	kid.heading = g.heading
+	kid.s = clampf(g.s - CHILD_BEHIND * float(g.heading), 0.2, g.path.length - 0.2)
+	kid.lat = g.lat + CHILD_ASIDE * kid.ward_side
+	kid.lat_target = kid.lat
+	kid.yaw = _travel_yaw(kid)
+	kid.speed = g.speed
+	kid.cur_speed = g.cur_speed
+	kid.rig.tier = -1
+	_place(kid)
 
 
 func _register_stream_patrol(path: TrafficManager.LanePath, dodge: PackedFloat32Array, group: Array, busy: bool) -> void:
@@ -2305,14 +2542,15 @@ func _spawn_bus_stop(row: Array) -> void:
 	b.slots.resize(RIDERS_PER_STOP + 1)
 	bus_stops.append(b)
 	for k in range(RIDERS_PER_STOP):
-		var n := _make_rider(b)
+		# The bench at every other stop goes to a senior
+		var n := _make_rider(b, Cast.ELDERLY if k == 0 and bus_stops.size() % 2 == 1 and _has_cast(Cast.ELDERLY) else Cast.ANY)
 		_take_slot(n, k)
 		_settle(n)
 
 
-func _make_rider(b: BusStop) -> CityNPC:
-	var n := _make_npc(Kind.WAITING)
-	n.speed = _rng.randf_range(1.3, 1.5)
+func _make_rider(b: BusStop, cast: Cast = Cast.ANY) -> CityNPC:
+	var n := _make_npc(Kind.WAITING, cast)
+	n.speed = _pick_pace(n, _rng.randf_range(1.3, 1.5))
 	_join_stop(n, b)
 	return n
 
@@ -2326,7 +2564,7 @@ func _join_stop(n: CityNPC, b: BusStop) -> void:
 	n.s_hi = b.s_hi
 
 
-func _make_npc(kind: Kind) -> CityNPC:
+func _make_npc(kind: Kind, cast: Cast = Cast.ANY) -> CityNPC:
 	var n := CityNPC.new()
 	n.kind = kind
 	n.npc_id = npcs.size()
@@ -2340,28 +2578,36 @@ func _make_npc(kind: Kind) -> CityNPC:
 			n.persona = "TriMet Commuter"
 		_:
 			n.persona = WALKER_PERSONAS[n.npc_id % WALKER_PERSONAS.size()]
+	n.archetype = _pick_archetype(n, cast)
+	_identify(n)
 	n.phase = _rng.randf() * TAU
 	n.mood = _rng.randf() * 100.0
 	n.size = _rng.randf_range(0.94, 1.05)
-	n.phone = kind == Kind.WAITING and _rng.randf() < 0.45
-	n.body = _make_body("NPC_%s_%d" % [Kind.keys()[kind], npcs.size()], 0.30, 1.75)
+	if n.is_child:
+		n.size = _style_rng.randf_range(0.88, 1.08)       # first grade to fifth grade
+	n.stature = n.size
+	n.tall = n.size
+	n.phone = kind == Kind.WAITING and _rng.randf() < 0.45 and n.mobility == Mobility.FOOT and not n.is_child
+	n.body = _make_npc_body(n)
 	n.pivot = Node3D.new()
 	n.pivot.name = "Gait"
 	n.body.add_child(n.pivot)
 	var fit: Array = OUTFITS[_model_i % OUTFITS.size()]
+	if kind == Kind.JOGGER:
+		fit = JOG_KITS[_model_i % JOG_KITS.size()]
 	# Independent strides through the lists, so the same jacket rarely comes with the same head.
 	var hair: int = (_model_i * 7 + _model_i / 10) % 3
 	var skin := (_model_i * 3 + _model_i / 5) % SKIN_TONES.size()
 	var hair_tone := (_model_i * 7 + _model_i / 6) % (HAIR_TONES.size() if skin < 4 else 5 if skin < 7 else 3)
 	var umb_col: Color = UMBRELLA_COLORS[(_model_i * 3 + _model_i / 8) % UMBRELLA_COLORS.size()]
-	n.archetype = _pick_archetype(n)
-	if n.archetype == CITIZEN_RUNNER_MODEL and _style_rng.randf() < 0.45:
-		hair_tone = HAIR_SILVER + _model_i % 2
+	var hair_cols := _pick_hair_colors(n, hair_tone)
 	var tints := {
 		"Jacket": fit[0], "Pants": fit[1], "Beanie": fit[2], "Shoes": fit[3],
 		"Backpack": fit[2], "Umbrella": umb_col,
-		"Skin": SKIN_TONES[skin], "Hair": HAIR_TONES[hair_tone],
+		"Skin": SKIN_TONES[skin], "Hair": hair_cols[0], "HairSplit": hair_cols[1],
 		"GlassLens": LENS_TINTS[_model_i % LENS_TINTS.size()],
+		"ChairFrame": CHAIR_COLORS[(_model_i * 5 + 1) % CHAIR_COLORS.size()],
+		"PiercingMetal": PIERCING_METALS[(_model_i * 2 + _model_i / 3) % PIERCING_METALS.size()],
 	}
 	if n.archetype != "":
 		n.rig = _make_skeleton_rig(tints, n.archetype)
@@ -2391,10 +2637,81 @@ func _make_npc(kind: Kind) -> CityNPC:
 	return n
 
 
-func _pick_archetype(n: CityNPC) -> String:
-	## Body model that suits this person, out of those on disk. "" when there is none.
+func _identify(n: CityNPC) -> void:
+	## What follows from the body model: how they get about, who they are, and a name that suits.
+	n.mobility = MODEL_MOBILITY.get(n.archetype, Mobility.FOOT)
+	n.is_child = n.archetype == CITIZEN_CHILD_MODEL
+	n.sheltered = n.is_child or n.mobility == Mobility.STROLLER
+	if n.archetype == CITIZEN_STROLLER_MODEL and MASCULINE_NAMES.has(n.npc_name):
+		n.npc_name = FEMININE_NAMES[n.npc_id % FEMININE_NAMES.size()]
+	if n.kind != Kind.WALKER and n.kind != Kind.WAITING:
+		return
+	var personas: Array = []
+	match n.archetype:
+		CITIZEN_CHILD_MODEL: personas = SCHOOL_AGE_PERSONAS
+		CITIZEN_STROLLER_MODEL: personas = PARENT_PERSONAS
+		CITIZEN_ELDERLY_MODEL: personas = SENIOR_PERSONAS
+		CITIZEN_ALT_MODEL: personas = ALT_PERSONAS
+	if not personas.is_empty():
+		n.persona = personas[n.npc_id % personas.size()]
+
+
+func _make_npc_body(n: CityNPC) -> AnimatableBody3D:
+	## Solid to the player: a cylinder as tall & wide as the person, wider for a chair, and a box for the stroller.
+	var radius := 0.30
+	var height := 1.75
+	if n.is_child:
+		radius = 0.22
+		height = 1.25
+	elif n.mobility == Mobility.MANUAL_CHAIR or n.mobility == Mobility.POWER_CHAIR:
+		radius = 0.42
+		height = 1.45
+	var body := _make_body("NPC_%s_%d" % [Kind.keys()[n.kind], npcs.size()], radius, height)
+	if n.mobility == Mobility.STROLLER:
+		var box := BoxShape3D.new()
+		box.size = Vector3(0.58, 1.0, 0.90)
+		var cs := CollisionShape3D.new()
+		cs.shape = box
+		cs.position = Vector3(0.0, 0.5, -1.02)
+		body.add_child(cs)
+	return body
+
+
+func _pick_hair_colors(n: CityNPC, tone: int) -> Array[Color]:
+	## [hair, second colour of a split dye]. Seniors go silver, and a good part of the Eastside goes teal.
+	var col: Color = HAIR_TONES[tone]
+	match n.archetype:
+		CITIZEN_RUNNER_MODEL:
+			if _style_rng.randf() < (0.20 if n.kind == Kind.JOGGER else 0.45):
+				col = HAIR_TONES[HAIR_SILVER + _model_i % 2]
+		CITIZEN_ELDERLY_MODEL:
+			col = SENIOR_HAIR_TONES[(_model_i + _model_i / 4) % SENIOR_HAIR_TONES.size()]
+		CITIZEN_POWERCHAIR_MODEL:
+			if _style_rng.randf() < 0.65:
+				col = SENIOR_HAIR_TONES[(_model_i + _model_i / 4) % SENIOR_HAIR_TONES.size()]
+	var share := 0.0
+	if n.archetype == CITIZEN_ALT_MODEL:
+		share = DYED_ALT
+	elif n.archetype in [SKELETON_PED_MODEL, CITIZEN_COAT_MODEL, CITIZEN_PLUS_MODEL]:
+		share = DYED_YOUNG
+	var split := col
+	if _style_rng.randf() < share:
+		var names := VIVID_HAIR.keys()
+		var at := _style_rng.randi_range(0, names.size() - 1)
+		n.dyed = names[at]
+		col = VIVID_HAIR[n.dyed]
+		split = VIVID_HAIR[names[(at + _style_rng.randi_range(1, names.size() - 1)) % names.size()]]
+	var out: Array[Color] = [col, split]
+	return out
+
+
+func _pick_archetype(n: CityNPC, cast: Cast = Cast.ANY) -> String:
+	## Body model that suits this person, out of those on disk. "" when there is none. ANY never gives a child, a stroller, a cane
+	## or a chair: whoever asks for those names them.
 	if _citizen_models.is_empty():
 		return ""
+	if CAST_MODELS.has(cast) and _citizen_models.has(CAST_MODELS[cast]):
+		return CAST_MODELS[cast]
 	var feminine := FEMININE_NAMES.has(n.npc_name)
 	var masculine := MASCULINE_NAMES.has(n.npc_name)
 	var w := {SKELETON_PED_MODEL: 0.22, CITIZEN_COAT_MODEL: 0.20, CITIZEN_HIKER_MODEL: 0.20, CITIZEN_PUFFER_MODEL: 0.24, CITIZEN_RUNNER_MODEL: 0.14}
@@ -2410,6 +2727,10 @@ func _pick_archetype(n: CityNPC) -> String:
 		w.erase(CITIZEN_COAT_MODEL)
 	elif feminine:
 		w.erase(CITIZEN_HIKER_MODEL)
+	# Walkers of these two kinds come out of CAST_DECK; everybody else may be one of them just so.
+	if n.kind != Kind.WALKER:
+		w[CITIZEN_PLUS_MODEL] = 0.08 if n.kind == Kind.JOGGER else 0.17
+		w[CITIZEN_ALT_MODEL] = 0.08 if n.kind == Kind.JOGGER else 0.17
 	var total := 0.0
 	for model in _citizen_models:
 		total += float(w.get(model, 0.0))
@@ -2436,16 +2757,24 @@ func _accessory(n: CityNPC, nm: String) -> MeshInstance3D:
 
 
 func _pick_head_style(n: CityNPC, feminine: bool) -> void:
-	## Shows one hairstyle or hat and hides all others.
+	## Shows one hairstyle or hat and hides all others, those not in HEAD_STYLES too.
 	var on_hand: Array = []
 	var total := 0.0
-	for row: Array in HEAD_STYLES:
-		var mi := _accessory(n, row[0])
-		if mi == null:
+	for mi in n.rig.meshes:
+		var nm := String(mi.name)
+		var hat := HATS.has(nm)
+		if not hat and not nm.begins_with("Hair_"):
 			continue
-		var weight := float(row[1 if feminine else 2])
-		if n.kind == Kind.JOGGER and (row[0] == "Cap" or row[0] == "Hair_Bun"):
+		mi.visible = false
+		var weight := 0.10
+		for row: Array in HEAD_STYLES:
+			if row[0] == nm:
+				weight = float(row[1 if feminine else 2])
+				break
+		if n.kind == Kind.JOGGER and (nm == "Cap" or nm == "Hair_Bun" or nm == "Hair_Ponytail"):
 			weight *= 2.0
+		if hat and n.dyed != "":
+			weight *= 0.25                  # nobody pays for teal to put a beanie over it
 		on_hand.append([mi, weight])
 		total += weight
 	var at := _style_rng.randf() * total
@@ -2470,23 +2799,37 @@ func _bind_skeleton_citizen(n: CityNPC, kind: Kind) -> void:
 	n.mesh_beard = _accessory(n, "Beard")
 	n.mesh_coffee = _accessory(n, "CoffeeCup")
 	n.mesh_grocery = _accessory(n, "GroceryBag")
+	n.mesh_cane = _accessory(n, "Cane")
+	n.mesh_piercing = _accessory(n, "NosePiercing")
+	n.mesh_earring = _accessory(n, "EarJewelry")
 	var feminine := FEMININE_NAMES.has(n.npc_name)
-	_pick_head_style(n, feminine or n.archetype == CITIZEN_COAT_MODEL)
+	_pick_head_style(n, feminine or n.archetype == CITIZEN_COAT_MODEL or n.archetype == CITIZEN_STROLLER_MODEL)
 	if n.mesh_glasses != null:
-		n.mesh_glasses.visible = _style_rng.randf() < 0.27
+		n.mesh_glasses.visible = _style_rng.randf() < (0.65 if n.archetype == CITIZEN_ELDERLY_MODEL else 0.27)
 	if n.mesh_beard != null:
-		n.mesh_beard.visible = not feminine and n.archetype != CITIZEN_COAT_MODEL and _style_rng.randf() < 0.36
-	var pack := kind != Kind.JOGGER and _rng.randf() < 0.42
+		n.mesh_beard.visible = not feminine and n.archetype != CITIZEN_COAT_MODEL and not n.is_child and _style_rng.randf() < 0.36
+	var pierced := 0.8 if n.archetype == CITIZEN_ALT_MODEL else 0.0 if n.is_child else 0.25
+	if n.mesh_piercing != null:
+		n.mesh_piercing.visible = _style_rng.randf() < pierced
+	if n.mesh_earring != null:
+		n.mesh_earring.visible = _style_rng.randf() < pierced
+	_find_wheels(n)
+	var pack := kind != Kind.JOGGER and _rng.randf() < (0.65 if n.is_child or n.mobility == Mobility.STROLLER else 0.42)
 	if n.mesh_backpack != null:
 		n.mesh_backpack.visible = pack
 	if n.mesh_smartphone != null:
 		n.mesh_smartphone.visible = n.phone
-	n.has_umbrella = (kind != Kind.JOGGER and kind != Kind.DOG_WALKER and _rng.randf() < 0.65)
+	n.has_umbrella = (kind != Kind.JOGGER and kind != Kind.DOG_WALKER and _rng.randf() < 0.65) and n.mobility == Mobility.FOOT
+	if n.mobility == Mobility.CANE:
+		# The left hand is free for the shopping or a coffee.
+		var h := _style_rng.randf()
+		n.street = StreetLife.GROCERIES if h < 0.30 else StreetLife.COFFEE if h < 0.45 else StreetLife.CASUAL
 
 	if skel != null:
 		skel.motion_scale = 1.0
 		for bi in range(skel.get_bone_count()):
 			n.bone_idx[skel.get_bone_name(bi)] = bi
+		_measure_stature(n)
 		if n.mesh_umbrella != null:
 			_umbrella_grip(n)                # reads the mesh back now rather than when it starts to rain
 		var ap := AnimationPlayer.new()
@@ -2500,6 +2843,42 @@ func _bind_skeleton_citizen(n: CityNPC, kind: Kind) -> void:
 		n.anim_player = ap
 
 
+func _measure_stature(n: CityNPC) -> void:
+	## How tall the skeleton stands inside its model. Adults differ by a few percent, which the clips put up with; a child's
+	## skeleton is two thirds of theirs, and everything measured in metres has to know.
+	var skel := n.skeleton
+	if n.bone_idx.has("Head"):
+		var up := skel.get_bone_global_rest(int(n.bone_idx["Head"])).origin.y
+		var node: Node3D = skel
+		while node != null and node != n.rig.vis:
+			up *= node.scale.y
+			node = node.get_parent() as Node3D
+		var ratio := up / SKELETON_HEAD_Y
+		n.rig_scale = ratio if ratio > 0.3 and ratio < 0.85 else 1.0
+	if n.is_child and n.rig_scale == 1.0:
+		n.size *= CHILD_SCALE               # a model made at the size of the clips
+		n.rig_scale = CHILD_SCALE
+		n.stature = n.size
+	else:
+		n.stature = n.size * n.rig_scale
+	n.tall = n.stature * (SEATED_SHARE if n.mobility == Mobility.MANUAL_CHAIR or n.mobility == Mobility.POWER_CHAIR else 1.0)
+
+
+func _find_wheels(n: CityNPC) -> void:
+	## Stroller wheels & the big wheels of a chair, whose origin is the axle; the casters only swivel. Everything that is not part
+	## of the rider's body is the chair.
+	if n.mobility == Mobility.FOOT or n.mobility == Mobility.CANE:
+		return
+	for mi in n.rig.meshes:
+		var nm := String(mi.name)
+		if nm == "Wheel_L" or nm == "Wheel_R" or nm.begins_with("Stroller_Wheel_"):
+			n.wheels.append(mi)
+			n.wheel_radii.append(maxf(mi.mesh.get_aabb().size.y * 0.5, 0.05))
+		if n.mobility != Mobility.STROLLER and mi.skin == null:
+			n.chair_parts.append(mi)
+			n.chair_rests.append(mi.transform)
+
+
 func spawn_skeleton_citizen_at(world_pos: Vector3, yaw_rad: float = 0.0, role_name: String = "walker") -> CityNPC:
 	## Public utility spawning a single high-detail Skeleton3D citizen at `world_pos` (great for tests & hero scenes).
 	ensure_motion_library()
@@ -2510,13 +2889,16 @@ func spawn_skeleton_citizen_at(world_pos: Vector3, yaw_rad: float = 0.0, role_na
 	var k := Kind.WALKER
 	if role_name == "jogger":
 		k = Kind.JOGGER
-	elif role_name == "waiting" or role_name == "bench":
+	elif role_name in ["waiting", "bench", "elderly_bench"]:
 		k = Kind.WAITING
-	var n := _make_npc(k)
+	var n := _make_npc(k, ROLE_CASTS.get(role_name, Cast.ANY))
 	n.yaw = yaw_rad
 	n.home_yaw = yaw_rad
 	n.speed = 3.0 if k == Kind.JOGGER else 1.35
 	n.cur_speed = n.speed if role_name in ["walker", "walk_casual", "walk_phone", "walk_coffee", "walk_groceries", "walk_brisk", "walk_umbrella_rain", "jogger"] else 0.0
+	if ROLE_CASTS.has(role_name) and k == Kind.WALKER:
+		n.speed = _pick_pace(n, 1.3)
+		n.cur_speed = n.speed
 	if role_name == "walk_phone":
 		n.social_role = SocialRole.WALK_PHONE
 		n.speed = 1.05
@@ -2530,7 +2912,7 @@ func spawn_skeleton_citizen_at(world_pos: Vector3, yaw_rad: float = 0.0, role_na
 		n.social_paused = true
 		n.social_timer = 10.0
 		n.social_yaw = yaw_rad
-	elif role_name == "bench" or role_name == "sit_bench":
+	elif role_name in ["bench", "sit_bench", "elderly_bench"]:
 		n.social_role = SocialRole.BENCH_SIT
 		n.ride = Ride.WAIT
 	n.body.transform = Transform3D(Basis(Vector3.UP, yaw_rad), world_pos)
@@ -2934,6 +3316,8 @@ func _physics_process(delta: float) -> void:
 		elif n.react_mode != 0:
 			_step_npc_reaction(n, dt)
 			moved = n.path != null and not (n.react_mode == 3 and n.cur_speed < 0.01 and absf(wrapf(n.react_yaw - n.yaw, -PI, PI)) < 0.01)
+		elif n.guardian != null:
+			_follow_guardian(n, dt)
 		elif n.ride == Ride.NONE or n.ride == Ride.STROLL:
 			if n.path == null:
 				moved = false
@@ -3061,7 +3445,7 @@ func _look_around(n: CityNPC) -> void:
 			overtaking = true    # jogger coming up behind a walker
 		if ahead > 0.0 and ahead < 7.0 and absf(o.lat - n.lat) < 0.6:
 			# Fall in behind slower walkers, leaving room for our own dog in front.
-			var room := ahead - (2.0 if n.dog != null else 1.3)
+			var room := ahead - (2.0 if n.dog != null else 2.6 if n.mobility == Mobility.STROLLER else 1.3)
 			limit = minf(limit, maxf(o.cur_speed + room * 0.6, 0.0))
 	n.lat_target = _keep_right(n, passing)
 	if overtaking and not oncoming:
@@ -3093,7 +3477,7 @@ func _update_code3_pedestrian(n: CityNPC, dx: float, dz: float, d2_e9: float, dt
 
 	# Watch Engine 9 pass smoothly with head tracking — and cover ears when the Q2B siren wails <= 18 m!
 	n.code3_watch = true
-	n.siren_cover = _e9_siren_active and d2_e9 <= (SIREN_COVER_RADIUS * SIREN_COVER_RADIUS) and n.dog == null and ((n.npc_id % 11) < 6)
+	n.siren_cover = _e9_siren_active and d2_e9 <= (SIREN_COVER_RADIUS * SIREN_COVER_RADIUS) and n.dog == null and n.mobility == Mobility.FOOT and ((n.npc_id % 11) < 6)
 	var yaw_to_e9 := atan2(dx, dz)
 	n.code3_look_yaw = clampf(wrapf(yaw_to_e9 - n.yaw, -PI, PI), -1.18, 1.18)
 
@@ -3160,11 +3544,12 @@ func _walk(n: CityNPC, dt: float) -> void:
 		return
 	var want := _travel_yaw(n)
 	var err := wrapf(want - n.yaw, -PI, PI)
-	n.yaw = wrapf(n.yaw + clampf(err, -2.6 * dt, 2.6 * dt), -PI, PI)
+	var turn := _turn_rate(n, 2.6) * dt
+	n.yaw = wrapf(n.yaw + clampf(err, -turn, turn), -PI, PI)
 	# Slow to a pivot while turning around, then stride off again.
 	var stride := n.cur_speed * clampf(cos(err), 0.0, 1.0)
 	n.s += stride * dt * float(n.heading)
-	n.phase = fposmod(n.phase + stride * dt * PI / (n.step_len * n.size), TAU * 64.0)
+	n.phase = fposmod(n.phase + stride * dt * PI / (n.step_len * n.stature), TAU * 64.0)
 	n.lat = move_toward(n.lat, n.lat_target, 0.55 * dt * clampf(stride, 0.0, 1.0))
 	if (n.s >= n.s_hi and n.heading > 0) or (n.s <= n.s_lo and n.heading < 0):
 		if n.pet != null and n.ride == Ride.NONE:
@@ -3176,6 +3561,52 @@ func _walk(n: CityNPC, dt: float) -> void:
 		if n.ride == Ride.STROLL:
 			_consider_return(n)
 	n.s = clampf(n.s, 0.0, n.path.length)
+
+
+func _turn_rate(n: CityNPC, usual: float) -> float:
+	## rad/s. Nobody whips a stroller round, and nobody on a real bench turns at all.
+	if _on_bench(n):
+		return 0.0
+	match n.mobility:
+		Mobility.FOOT:
+			return usual
+		Mobility.CANE:
+			return minf(usual, 2.0)
+		_:
+			return minf(usual, 1.5)
+
+
+func _on_bench(n: CityNPC) -> bool:
+	## Placed on a bench rather than walking a sidewalk or waiting for a bus.
+	return n.social_role == SocialRole.BENCH_SIT and n.path == null
+
+
+func _follow_guardian(n: CityNPC, dt: float) -> void:
+	## A child keeps beside & a little behind its grown-up, trots to catch up, and waits where they wait.
+	var g := n.guardian
+	if g.path == null:
+		return
+	if n.path != g.path or absf(n.s - g.s) > 7.0:
+		_bring_ward(g)
+		return
+	n.heading = g.heading
+	var want_s := clampf(g.s - CHILD_BEHIND * float(g.heading), 0.2, n.path.length - 0.2)
+	var want_lat := g.lat + CHILD_ASIDE * n.ward_side
+	var gap := (want_s - n.s) * float(n.heading)
+	var spd := 0.0 if g.injured or n.code3_yield or g.cur_speed < 0.05 and gap < 0.15 else clampf(g.cur_speed + gap * 1.6, 0.0, 3.4)
+	n.cur_speed = move_toward(n.cur_speed, spd, 5.0 * dt)
+	var side := move_toward(n.lat, want_lat, 0.8 * dt) - n.lat
+	n.s = clampf(n.s + n.cur_speed * dt * float(n.heading), 0.0, n.path.length)
+	n.lat += side
+	if n.cur_speed < 0.05 and absf(side) > 0.2 * dt:
+		n.cur_speed = 0.5                   # a few small steps sideways
+	var want := _travel_yaw(n)
+	if g.injured:
+		var rel := g.body.position - n.body.position
+		want = atan2(-rel.x, -rel.z)
+	elif n.cur_speed < 0.05:
+		want = g.yaw
+	n.yaw = rotate_toward(n.yaw, want, 4.0 * dt)
 
 
 func _dodge_at(path: TrafficManager.LanePath, dodge: PackedFloat32Array, s: float) -> float:
@@ -3245,7 +3676,7 @@ func _pose_person(n: CityNPC) -> void:
 	var lift := maxf(_leg_reach(hip_l, knee_l), _leg_reach(hip_r, knee_r)) - HIP_Y
 	if jog:
 		lift += 0.05 * sl * sl * gait
-	n.pivot.position.y = lift * n.size
+	n.pivot.position.y = lift * n.stature
 	n.pivot.rotation = Vector3(-0.07 * gait if jog else 0.0, sl * 0.045 * gait, cl * 0.018 * gait)
 
 	var arm := (0.62 if jog else ARM_SWING) * gait
@@ -3542,7 +3973,7 @@ func _seek(n: CityNPC, to: Vector2, spd: float, dt: float) -> bool:
 	var go := minf(n.cur_speed * clampf(cos(err) + 0.25, 0.0, 1.0) * dt, dist)
 	n.s += rel.x / dist * go
 	n.lat += rel.y / dist * go
-	n.phase = fposmod(n.phase + go * PI / (n.step_len * n.size), TAU * 64.0)
+	n.phase = fposmod(n.phase + go * PI / (n.step_len * n.stature), TAU * 64.0)
 	return false
 
 
@@ -3588,7 +4019,7 @@ func _board(n: CityNPC, dt: float) -> void:
 		var queued := n.ahead != null and n.ahead.ride == Ride.BOARD and n.ahead.bus == n.bus and n.ahead.leg == 0
 		var goal := door + Vector2(n.stop.travel * 0.75, -n.stop.curb * 0.15) if queued else door
 		var left := maxf(n.bus.bus_dwell - (2.1 if n.ahead == null else 1.3), 0.3)
-		if _seek(n, goal, clampf(goal.distance_to(Vector2(n.s, n.lat)) / left, 1.4, 2.7), dt) and not queued:
+		if _seek(n, goal, clampf(goal.distance_to(Vector2(n.s, n.lat)) / left, 1.4, 2.7) if n.mobility == Mobility.FOOT else MOBILITY_PACE[n.mobility][2], dt) and not queued:
 			n.leg = 1
 			n.body.collision_layer = 0
 	else:
@@ -4574,6 +5005,8 @@ func _exit_tree() -> void:
 		inc.members.clear()
 	_incidents.clear()
 	for n in npcs:                     # these hold each other
+		n.guardian = null
+		n.ward = null
 		if n.trauma != null:
 			n.trauma.incident = null
 			n.trauma.aid = null
@@ -4684,14 +5117,14 @@ func _make_pill_texture() -> ImageTexture:
 func _bubble_anchor(n: CityNPC) -> Vector3:
 	## Over the head of someone standing, just above the torso of someone down.
 	if not n.injured:
-		return n.body.position + Vector3(0.0, 2.08 * n.size, 0.0)
+		return n.body.position + Vector3(0.0, 2.08 * n.tall, 0.0)
 	if n.trauma != null and n.ragdoll == null:
 		return _trauma_anchor(n) + Vector3(0.0, 0.98 if _trauma_anchor(n).y > n.body.position.y + 0.5 else 0.90, 0.0)
 	var rg := n.ragdoll
 	if rg != null and is_instance_valid(rg.torso):
 		return rg.torso.global_position + Vector3(0.0, BUBBLE_LIFT_INJURED, 0.0)
 	# The ragdoll is gone but the body still lies where it put it
-	return n.body.transform * Vector3(0.0, 1.16 * n.size, 0.0) + Vector3(0.0, BUBBLE_LIFT_INJURED, 0.0)
+	return n.body.transform * Vector3(0.0, 1.16 * n.stature, 0.0) + Vector3(0.0, BUBBLE_LIFT_INJURED, 0.0)
 
 
 func _layout_bubbles() -> void:
@@ -4794,7 +5227,8 @@ func _step_npc_reaction(n: CityNPC, dt: float) -> void:
 			n.talk_timer -= dt
 			n.wave_timer = maxf(0.0, n.wave_timer - dt)
 			n.cur_speed = move_toward(n.cur_speed, 0.0, 6.0 * dt)
-			n.yaw = rotate_toward(n.yaw, n.react_yaw, 5.5 * dt)
+			if n.mobility != Mobility.STROLLER:        # a look over the shoulder will do
+				n.yaw = rotate_toward(n.yaw, n.react_yaw, _turn_rate(n, 5.5) * dt)
 			if n.talk_timer <= 0.0:
 				n.react_mode = 0
 				n.paused = false
@@ -4809,16 +5243,19 @@ func _step_npc_reaction(n: CityNPC, dt: float) -> void:
 			var p := n.path.pos_at(n.s)
 			var d_away := Vector2(p.x - n.evac_from.x, p.z - n.evac_from.z).length()
 			var evac_spd := clampf(maxf(n.speed * 1.9, 2.95), 2.85, 3.4) if n.evac_is_manual else maxf(n.speed * 1.48, 2.15)
+			if n.mobility != Mobility.FOOT:
+				evac_spd = MOBILITY_PACE[n.mobility][2]
 			if n.code3_yield:
 				n.cur_speed = 0.0
 			else:
 				n.cur_speed = move_toward(n.cur_speed, evac_spd, 7.0 * dt)
 			var want := _travel_yaw(n)
 			var err := wrapf(want - n.yaw, -PI, PI)
-			n.yaw = wrapf(n.yaw + clampf(err, -6.5 * dt, 6.5 * dt), -PI, PI)
-			var stride := n.cur_speed * clampf(cos(err), 0.30, 1.0)
+			var turn := _turn_rate(n, 6.5) * dt
+			n.yaw = wrapf(n.yaw + clampf(err, -turn, turn), -PI, PI)
+			var stride := n.cur_speed * clampf(cos(err), 0.30 if n.mobility == Mobility.FOOT else 0.0, 1.0)
 			n.s += stride * dt * float(n.heading)
-			n.phase = fposmod(n.phase + stride * dt * PI / (1.15 * n.size), TAU * 64.0)
+			n.phase = fposmod(n.phase + stride * dt * PI / (1.15 * n.stature), TAU * 64.0)
 			n.lat = move_toward(n.lat, _keep_right(n, false), 0.8 * dt)
 			var at_end := (n.s >= n.s_hi - 0.3 and n.heading > 0) or (n.s <= n.s_lo + 0.3 and n.heading < 0)
 			n.s = clampf(n.s, n.s_lo, n.s_hi)
@@ -4838,7 +5275,7 @@ func _step_npc_reaction(n: CityNPC, dt: float) -> void:
 		3:  # Standing on the 14-26 m viewing ring facing the incident (film / point-talk / cover-mouth)
 			n.react_timer -= dt
 			n.cur_speed = move_toward(n.cur_speed, 0.0, 5.0 * dt)
-			n.yaw = rotate_toward(n.yaw, n.react_yaw, 4.5 * dt)
+			n.yaw = rotate_toward(n.yaw, n.react_yaw, _turn_rate(n, 4.5) * dt)
 			if n.react_timer <= 0.0:
 				_release_bystander(n)
 		4:  # Walking casually along safe sidewalk into the 14-26 m viewing ring (film / point-talk bystanders)
@@ -4866,10 +5303,11 @@ func _step_npc_reaction(n: CityNPC, dt: float) -> void:
 				n.cur_speed = move_toward(n.cur_speed, n.speed * 1.12, 4.5 * dt)
 				var want := _travel_yaw(n)
 				var err := wrapf(want - n.yaw, -PI, PI)
-				n.yaw = wrapf(n.yaw + clampf(err, -5.0 * dt, 5.0 * dt), -PI, PI)
-				var stride := n.cur_speed * clampf(cos(err), 0.25, 1.0)
+				var turn := _turn_rate(n, 5.0) * dt
+				n.yaw = wrapf(n.yaw + clampf(err, -turn, turn), -PI, PI)
+				var stride := n.cur_speed * clampf(cos(err), 0.25 if n.mobility == Mobility.FOOT else 0.0, 1.0)
 				n.s = clampf(n.s + stride * dt * float(n.heading), n.s_lo, n.s_hi)
-				n.phase = fposmod(n.phase + stride * dt * PI / (n.step_len * n.size), TAU * 64.0)
+				n.phase = fposmod(n.phase + stride * dt * PI / (n.step_len * n.stature), TAU * 64.0)
 				n.lat = move_toward(n.lat, _keep_right(n, false), 0.65 * dt)
 		_:
 			_release_bystander(n)
@@ -4967,8 +5405,8 @@ func _transfer_evac_patrol(n: CityNPC, hazard: Vector3, target_dist: float) -> b
 	n.path = new_path
 	n.dodge = best_sp["dodge"]
 	n.others = new_grp
-	n.s_lo = 0.6
-	n.s_hi = new_path.length - 0.6
+	n.s_lo = _end_gap(n)
+	n.s_hi = new_path.length - n.s_lo
 	n.s = best_s
 	n.heading = best_head
 	if not new_grp.has(n):
@@ -5001,8 +5439,8 @@ func _stream_pedestrian_bubble(dt: float, focus: Vector3, force: bool = false) -
 	for n in npcs:
 		if n.ride != Ride.NONE or n.react_mode != 0 or n.talk_timer > 0.0 or n.injured or n.dive_timer > 0.0 or n.social_role == SocialRole.CHAT_DUO:
 			continue
-		if n.kind != Kind.WALKER and n.kind != Kind.DOG_WALKER:
-			continue
+		if n.kind != Kind.WALKER and n.kind != Kind.DOG_WALKER or n.is_child:
+			continue                        # children stay near their school, or come with their grown-up
 		if n.body == null or not is_instance_valid(n.body):
 			continue
 		var p := n.body.global_position if n.body.is_inside_tree() else n.body.position
@@ -5071,9 +5509,9 @@ func _stream_pedestrian_bubble(dt: float, focus: Vector3, force: bool = false) -
 			n.path = path
 			n.dodge = sp["dodge"]
 			n.others = grp
-			n.s_lo = 0.6
-			n.s_hi = path.length - 0.6
-			n.s = s_pick
+			n.s_lo = _end_gap(n)
+			n.s_hi = path.length - n.s_lo
+			n.s = clampf(s_pick, n.s_lo, n.s_hi)
 			n.heading = 1 if _rng.randf() < 0.5 else -1
 			n.cur_speed = n.speed
 			n.paused = false
@@ -5086,6 +5524,7 @@ func _stream_pedestrian_bubble(dt: float, focus: Vector3, force: bool = false) -
 			if n.dog_rig != null:
 				n.dog_rig.tier = -1
 			_place(n)
+			_bring_ward(n)
 			relocated += 1
 			_stream_relocated_total += 1
 			near_cnt += 1
@@ -5135,7 +5574,7 @@ func get_nearest_interactable_npc(player_pos: Vector3, max_dist: float = 3.3) ->
 			if n.ragdoll != null and n.ragdoll.torso != null and is_instance_valid(n.ragdoll.torso):
 				p = n.ragdoll.torso.global_position
 			elif n.body.is_inside_tree():
-				p = n.body.global_transform * Vector3(0.0, 0.95 * n.size, 0.0)
+				p = n.body.global_transform * Vector3(0.0, 0.95 * n.stature, 0.0)
 		if absf(p.y - player_pos.y) > 2.6:
 			continue
 		var d2 := Vector2(p.x - player_pos.x, p.z - player_pos.z).distance_squared_to(Vector2.ZERO)
@@ -5213,6 +5652,8 @@ func interact_with_npc(player_pos: Vector3, context: Dictionary = {}) -> Diction
 	var should_evac := em_active and em_pos.is_finite() and cur_d <= 65.0
 
 	if should_evac:
+		if n.guardian != null and not n.guardian.injured:
+			n = n.guardian                  # the child goes where they go
 		_active_emergency_pos = em_pos
 		_emergency_alert_age = 0.0
 		_emergency_active = true
@@ -5246,6 +5687,11 @@ func interact_with_npc(player_pos: Vector3, context: Dictionary = {}) -> Diction
 	n.talk_timer = 3.8
 	n.wave_timer = 2.2
 	n.cur_speed = 0.0
+	if n.guardian != null and n.guardian.react_mode == 0 and not n.guardian.injured:
+		# So does whoever holds the other hand.
+		n.guardian.react_mode = 1
+		n.guardian.talk_timer = n.talk_timer
+		n.guardian.react_yaw = n.react_yaw
 	_set_bystander_phone_visible(n, false)
 	var line := _pick_chat_dialogue(n, npos, equipped_tool, context)
 	_show_speech_bubble(n, line, BUBBLE_DURATION)
@@ -5277,6 +5723,8 @@ func alert_npcs_near_emergency(center: Vector3, radius: float = 48.0, evacuate_r
 		if d > radius:
 			continue
 		alerted += 1
+		if n.guardian != null:
+			continue                        # stays with the grown-up
 		_enroll_emergency_bystander(n, p, center, d, evacuate_radius)
 		if bubbled < 2:
 			_show_speech_bubble(n, _pick_bystander_dialogue(n), 4.0)
@@ -5335,7 +5783,7 @@ func _scan_new_emergency_bystanders() -> void:
 	var r2 := r * r
 	var c2 := Vector2(_active_emergency_pos.x, _active_emergency_pos.z)
 	for n in npcs:
-		if n.react_mode != 0 or n.ride != Ride.NONE or n.body == null or not is_instance_valid(n.body):
+		if n.react_mode != 0 or n.ride != Ride.NONE or n.guardian != null or n.body == null or not is_instance_valid(n.body):
 			continue
 		var p := n.body.position
 		var d2 := Vector2(p.x - c2.x, p.z - c2.y).length_squared()
@@ -5353,6 +5801,8 @@ func _enroll_emergency_bystander(n: CityNPC, p: Vector3, center: Vector3, dist: 
 		n.bystander_act = BystanderAct.POINT_TALK
 	else:
 		n.bystander_act = BystanderAct.COUGH_RETREAT
+	if n.bystander_act == BystanderAct.FILM_PHONE and not _can_film(n):
+		n.bystander_act = BystanderAct.POINT_TALK
 
 	var rel_from := Vector2(p.x - center.x, p.z - center.z)
 	var downwind := rel_from.length_squared() > 0.25 and rel_from.normalized().dot(SMOKE_WIND_DIR) > 0.25
@@ -5392,6 +5842,11 @@ func _enroll_emergency_bystander(n: CityNPC, p: Vector3, center: Vector3, dist: 
 		n.react_timer = 5.5
 		n.heading = _pick_toward_heading(n, center)
 		_set_bystander_phone_visible(n, false)
+
+
+func _can_film(n: CityNPC) -> bool:
+	## Both hands free, and old enough to have a phone.
+	return n.mobility == Mobility.FOOT and not n.is_child
 
 
 func _pick_bystander_dialogue(n: CityNPC) -> String:
@@ -5448,6 +5903,18 @@ func _pick_evac_dialogue(n: CityNPC, call_type: String) -> String:
 			"Stepping way back right now! Be safe, Portland Fire!",
 			"Copy that — moving down the block out of your way!",
 		]
+	if n.is_child:
+		lines = [
+			"Okay firefighter! I'm going back to the corner right now!",
+			"Stop, look, and get far away! We learned that at school!",
+			"Is that a real emergency? I'm going, I'm going!",
+		]
+	elif n.ward != null or n.mobility == Mobility.STROLLER:
+		lines.append("Come on sweetie, we're giving the firefighters lots of room!")
+	elif n.mobility == Mobility.CANE:
+		lines.append("I'm moving, dear, just not very fast! Be careful in there!")
+	elif n.mobility == Mobility.MANUAL_CHAIR or n.mobility == Mobility.POWER_CHAIR:
+		lines.append("Rolling out of your way! Keep that curb ramp clear for me?")
 	if n.dog != null:
 		lines.append("Come on buddy, let's jog clear of the scene for the firefighters!")
 	return lines[(n.npc_id + _line_counter) % lines.size()]
@@ -5465,6 +5932,15 @@ func _pick_chat_dialogue(n: CityNPC, npos: Vector3, equipped_tool: String, conte
 	var e9_near := engine9_ref != null and is_instance_valid(engine9_ref) and (engine9_ref.global_position if engine9_ref.is_inside_tree() else engine9_ref.position).distance_to(npos) < 28.0
 
 	var pool: Array[String] = []
+	if n.is_child:
+		pool = [
+			"Whoa, a real firefighter! Can I see the fire truck?",
+			"I want to drive Engine 9 when I grow up!",
+			"Do you slide down the pole every time?",
+			"We practiced stop, drop and roll at school today!",
+		]
+		return pool[(n.npc_id + _line_counter) % pool.size()]
+	pool.append_array(_own_lines(n))
 	if equipped_tool != "":
 		if "pike" in equipped_tool:
 			pool.append("Whoa, six-foot pike pole! Hope you don't have to pull any ceilings today.")
@@ -5501,6 +5977,34 @@ func _pick_chat_dialogue(n: CityNPC, npos: Vector3, equipped_tool: String, conte
 	return pool[(n.npc_id + _line_counter) % pool.size()]
 
 
+func _own_lines(n: CityNPC) -> Array[String]:
+	## Small talk that only this kind of person makes.
+	var lines: Array[String] = []
+	if n.ward != null:
+		lines.append("We're off to the library. This one asks me about your truck every single day!")
+	if n.dyed != "" and n.archetype == CITIZEN_ALT_MODEL:
+		lines.append("Thanks! Did the %s myself, over the bathtub." % n.dyed.to_lower().replace("_", " "))
+	match n.archetype:
+		CITIZEN_STROLLER_MODEL:
+			lines.append("She finally fell asleep, and then you hit the siren. No, no, it's fine!")
+			lines.append("Laurelhurst Park loop, third lap. Whatever gets us to nap time!")
+		CITIZEN_ELDERLY_MODEL:
+			lines.append("I've lived off Hawthorne since 1968. Your station had the old rigs back then.")
+			lines.append("My doctor says walk every day, so here I am. Lovely to see you, dear.")
+		CITIZEN_WHEELCHAIR_MODEL:
+			lines.append("New curb ramps on 39th are great. Hawthorne hill is still a workout!")
+			lines.append("Racing the 14 to the next stop. I usually win.")
+		CITIZEN_POWERCHAIR_MODEL:
+			lines.append("Full battery and no rain. Perfect day to cruise down to Belmont.")
+			lines.append("Top speed six miles an hour. Don't write me a ticket!")
+		CITIZEN_PLUS_MODEL:
+			lines.append("There's a new cart pod on Division. You should bring the whole crew.")
+		CITIZEN_ALT_MODEL:
+			lines.append("Playing a basement show off Belmont tonight. Totally up to fire code. Mostly.")
+			lines.append("Station 9 should do a zine. I'd trade you for one.")
+	return lines
+
+
 # --- V15-B5 Portland Social AI, Skeleton3D Animation, Weather Umbrellas & Jolt Ragdolls -----------------
 
 func _assign_portland_social_roles() -> void:
@@ -5520,13 +6024,13 @@ func _assign_portland_social_roles() -> void:
 		if pair_count >= 12:
 			break
 		var a := npcs[i]
-		if a.kind != Kind.WALKER or a.ride != Ride.NONE or a.path == null or paired_ids.has(a.npc_id):
+		if not _sociable(a) or a.path == null or paired_ids.has(a.npc_id):
 			continue
 		if a.others.size() < 4 or (a.npc_id % 9) != 0:
 			continue
 		for o_v: Variant in a.others:
 			var b := o_v as CityNPC
-			if b == null or b == a or b.kind != Kind.WALKER or b.ride != Ride.NONE or paired_ids.has(b.npc_id):
+			if b == null or b == a or not _sociable(b) or paired_ids.has(b.npc_id):
 				continue
 			var s_mid := clampf(a.s, a.s_lo + 2.0, a.s_hi - 2.0)
 			a.s = s_mid
@@ -5563,7 +6067,7 @@ func _assign_portland_social_roles() -> void:
 
 	# Assign texting walkers (walk_phone) and storefront window shoppers (window_shop)
 	for n in npcs:
-		if n.kind != Kind.WALKER or n.ride != Ride.NONE or n.social_role != SocialRole.ROAM:
+		if not _sociable(n) or n.social_role != SocialRole.ROAM:
 			continue
 		var r := _rng.randf()
 		if r < 0.24:
@@ -5590,6 +6094,11 @@ func _assign_portland_social_roles() -> void:
 				_set_street_life(n, StreetLife.GROCERIES)
 			elif h < groceries + 0.39:
 				_set_street_life(n, StreetLife.COFFEE)
+
+
+func _sociable(n: CityNPC) -> bool:
+	## Free to stop for a chat, a phone or a shop window: on foot, grown up, and without a child in tow.
+	return n.kind == Kind.WALKER and n.ride == Ride.NONE and n.mobility == Mobility.FOOT and not n.is_child and n.ward == null
 
 
 func _near_market(n: CityNPC) -> bool:
@@ -5666,8 +6175,14 @@ func _checks_phone(n: CityNPC) -> bool:
 
 
 func _select_citizen_clip(n: CityNPC) -> String:
+	if n.mobility == Mobility.MANUAL_CHAIR or n.mobility == Mobility.POWER_CHAIR:
+		return _pick_clip(MOBILITY_CLIPS[n.mobility], "sit_bench")
 	if n.dive_timer > 0.0:
 		return "dive_dodge"
+	if _on_bench(n):
+		return "sit_bench"
+	if n.react_mode == 2 and n.mobility != Mobility.FOOT:
+		return _own_gait(n)
 	if n.react_mode == 2:
 		return "flee_sprint" if (n.evac_is_manual or n.cur_speed > 2.1) else "jog"
 	if n.siren_cover:
@@ -5697,6 +6212,10 @@ func _select_citizen_clip(n: CityNPC) -> String:
 		return "idle_chat_b"
 	if n.kind == Kind.JOGGER:
 		return "jog"
+	if n.mobility != Mobility.FOOT:
+		return _own_gait(n)
+	if n.is_child and n.cur_speed > 1.7:
+		return "jog"                       # catching up
 	if _umbrella_wanted(n):
 		# Should the model carry it in the other hand than the clip, a plain walk with the arm laid over it looks right.
 		return _pick_clip("walk_umbrella_rain", "walk_casual") if _umbrella_grip(n)[0] == _umbrella_clip_side else "walk_casual"
@@ -5712,6 +6231,10 @@ func _select_citizen_clip(n: CityNPC) -> String:
 		StreetLife.BRISK:
 			return _pick_clip("walk_brisk", "walk_casual")
 	return "walk_casual"
+
+
+func _own_gait(n: CityNPC) -> String:
+	return _pick_clip(MOBILITY_CLIPS[n.mobility], "walk_casual")
 
 
 func play_npc_clip(n: CityNPC, clip_name: String, blend_sec: float = ANIM_BLEND_SEC) -> bool:
@@ -5746,11 +6269,16 @@ func _update_skeleton_animation(n: CityNPC, dt: float, d2_eye: float = INF) -> v
 	# Speed-match locomotion playback so feet plant cleanly on Portland sidewalks
 	var spd_scale := 1.0
 	if CLIP_SPEEDS.has(target):
-		var ratio := n.cur_speed / float(_clip_speed.get(target, CLIP_SPEEDS[target]))
+		# A child's legs are shorter than the clip's: the same speed takes more steps.
+		var ratio := n.cur_speed / (float(_clip_speed.get(target, CLIP_SPEEDS[target])) * n.rig_scale)
 		if target == "jog":
 			spd_scale = clampf(ratio, 0.72, 1.35)
 		elif target == "flee_sprint":
 			spd_scale = clampf(ratio, 0.75, 1.35)
+		elif target == "electric_chair_drive":
+			spd_scale = 1.0                 # a hand on the stick & a look around, rolling or not
+		elif target == "wheelchair_push":
+			spd_scale = _push_rate(n, ratio, dt)
 		else:
 			spd_scale = clampf(ratio, 0.65, 1.45)
 	n.anim_player.speed_scale = spd_scale
@@ -5760,8 +6288,43 @@ func _update_skeleton_animation(n: CityNPC, dt: float, d2_eye: float = INF) -> v
 
 	var near := d2_eye <= SKEL_LOD0_DIST * SKEL_LOD0_DIST
 	_level_footing(n, target, dt, near)
+	_update_gear(n, target, dt)
 	_update_props(n, target, dt)
 	_update_head_look(n, target, dt, near)
+
+
+func _push_rate(n: CityNPC, ratio: float, dt: float) -> float:
+	## The arms push in time with the wheels. Once the chair stands still they finish the stroke and rest on the rims.
+	if n.cur_speed > 0.12 or n.anim_player.current_animation != "wheelchair_push":
+		return clampf(ratio, 0.65, 1.45)
+	var half := n.anim_player.current_animation_length * 0.5
+	var left := fposmod(half * 2.0 * CHAIR_REST_AT - n.anim_player.current_animation_position, half)
+	if left < 0.004 or left > half - 0.02:
+		return 0.0
+	return minf(0.8, left / maxf(dt, 0.001))
+
+
+func _update_gear(n: CityNPC, target: String, dt: float) -> void:
+	## Wheels that turn as far as they roll, and the cane.
+	if n.cur_speed > 0.0:
+		for i in range(n.wheels.size()):
+			n.wheels[i].rotation.x = wrapf(n.wheels[i].rotation.x - n.cur_speed * dt / (n.wheel_radii[i] * n.stature), -PI, PI)
+	if n.mesh_cane == null:
+		return
+	n.mesh_cane.visible = CANE_CLIPS.has(target)
+	var resting := n.mesh_cane.visible and target != "walk_elderly_cane"
+	n.cane_hold = move_toward(n.cane_hold, 1.0 if resting else 0.0, 4.5 * dt)
+	if n.cane_hold > 0.0:
+		_lay_arm(n, "cane", n.cane_hold)
+
+
+func _lay_arm(n: CityNPC, held: String, weight: float) -> void:
+	## One arm of _held_arms over the clip.
+	var arm: Dictionary = _held_arms.get(held, {})
+	for bone: String in arm:
+		if n.bone_idx.has(bone):
+			var i := int(n.bone_idx[bone])
+			n.skeleton.set_bone_pose_rotation(i, n.skeleton.get_bone_pose_rotation(i).slerp(arm[bone], weight))
 
 
 func _update_props(n: CityNPC, target: String, dt: float) -> void:
@@ -5788,11 +6351,7 @@ func _update_props(n: CityNPC, target: String, dt: float) -> void:
 	var carry := "walk_coffee" if n.street == StreetLife.COFFEE else "walk_groceries"
 	n.carry_hold = move_toward(n.carry_hold, 1.0 if (cup or bag) and target != carry else 0.0, 4.5 * dt)
 	if n.carry_hold > 0.0:
-		var arm: Dictionary = _held_arms.get(carry, {})
-		for bone: String in arm:
-			if n.bone_idx.has(bone):
-				var i := int(n.bone_idx[bone])
-				n.skeleton.set_bone_pose_rotation(i, n.skeleton.get_bone_pose_rotation(i).slerp(arm[bone], n.carry_hold))
+		_lay_arm(n, carry, n.carry_hold)
 
 
 func _update_head_look(n: CityNPC, target: String, dt: float, near: bool) -> void:
@@ -5808,7 +6367,7 @@ func _update_head_look(n: CityNPC, target: String, dt: float, near: bool) -> voi
 		yaw = n.code3_look_yaw
 		rate = 5.5
 	elif n.gaze_on and not GAZE_BUSY_CLIPS.has(target):
-		var rel := n.gaze_pos - (n.body.position + Vector3.UP * 1.6 * n.size)
+		var rel := n.gaze_pos - (n.body.position + Vector3.UP * 1.6 * n.tall)
 		yaw = clampf(wrapf(atan2(-rel.x, -rel.z) - n.yaw, -PI, PI), -GAZE_MAX_YAW, GAZE_MAX_YAW)
 		pitch = clampf(atan2(rel.y, maxf(Vector2(rel.x, rel.z).length(), 0.4)), -0.38, 0.42)
 		rate = minf(3.4, 0.25 + 6.0 * absf(yaw - n.head_yaw_cur))       # eases in
@@ -5845,7 +6404,7 @@ func _choose_gaze(n: CityNPC) -> void:
 		if found:
 			return
 	if n.social_role == SocialRole.CHAT_DUO and n.chat_partner != null and beat < 5.2:
-		n.gaze_pos = n.chat_partner.body.position + Vector3.UP * 1.6 * n.chat_partner.size
+		n.gaze_pos = n.chat_partner.body.position + Vector3.UP * 1.6 * n.chat_partner.tall
 		if _in_view(n, n.gaze_pos):
 			return
 	if _player_on_foot and beat < 2.6 and _player_pos.distance_squared_to(p + Vector3.UP * 1.6) < GAZE_PLAYER_DIST * GAZE_PLAYER_DIST and _in_view(n, _player_pos):
@@ -5862,7 +6421,8 @@ func _in_view(n: CityNPC, at: Vector3) -> bool:
 func _level_footing(n: CityNPC, target: String, dt: float, near: bool) -> void:
 	## On a slope the clip, made for flat ground, leaves the downhill foot in the air and the uphill one in the pavement. So the
 	## hips come down toward the lower foot, and both legs bend to fit. Nothing to do on the flat.
-	if not near or target == "sit_bench" or target == "dive_dodge" or not (n.ride == Ride.NONE or n.ride == Ride.STROLL or n.ride == Ride.WAIT):
+	var rolls := n.mobility != Mobility.FOOT and n.mobility != Mobility.CANE
+	if not (near or rolls) or target == "sit_bench" or target == "dive_dodge" or not (n.ride == Ride.NONE or n.ride == Ride.STROLL or n.ride == Ride.WAIT):
 		n.grade_goal = 0.0
 		n.crest_goal = 0.0
 	elif (_tick + n.npc_id) % 3 == 0:
@@ -5873,6 +6433,9 @@ func _level_footing(n: CityNPC, target: String, dt: float, near: bool) -> void:
 	if absf(n.grade) < 0.004 and absf(n.crest) < 0.003:
 		return
 	n.pivot.position.y = n.crest
+	if rolls:
+		n.pivot.rotation.x = atan(n.grade)      # all wheels on the ground
+		return
 	if absf(n.grade) < 0.004 or not near:
 		return
 	var skel := n.skeleton
@@ -5893,7 +6456,7 @@ func _level_footing(n: CityNPC, target: String, dt: float, near: bool) -> void:
 		farthest = maxf(farthest, absf(ahead))
 	n.foot_reach = maxf(farthest, n.foot_reach * exp(-1.2 * dt))
 	var drop := 0.6 * absf(n.grade) * n.foot_reach      # the trailing heel lifts anyway; all of it would look crouched
-	n.pivot.position.y -= drop * n.size
+	n.pivot.position.y -= drop * n.stature
 	for i in range(2):
 		var leg := legs[i]
 		var side := "_L" if i == 0 else "_R"
@@ -5911,7 +6474,7 @@ func _level_footing(n: CityNPC, target: String, dt: float, near: bool) -> void:
 
 func _probe_slope(n: CityNPC) -> void:
 	## Ground a short step ahead & behind, from the baked sidewalk line (the pavement people see), else from the terrain.
-	var reach := FOOT_PROBE * n.size
+	var reach := FOOT_PROBE * n.stature
 	var facing := Vector2(-sin(n.yaw), -cos(n.yaw))
 	var here := 0.0
 	var fore := 0.0
@@ -6006,6 +6569,12 @@ func _trigger_dive_dodge(n: CityNPC, veh_fwd: Vector2, veh_rt: Vector2, side_off
 		return
 	if n.pivot == null or not is_instance_valid(n.pivot) or not n.pivot.visible:
 		return
+	if n.sheltered:
+		_hurry_clear(n, veh_rt, side_off, 0.12)
+		return
+	if n.mobility != Mobility.FOOT:
+		n.cur_speed = 0.0                   # no leaping: they stop, and the driver has to
+		return
 	var lat_sign := 1.0 if side_off >= 0.0 else -1.0
 	var esc := (veh_rt * lat_sign + veh_fwd * 0.18).normalized()
 	n.dive_timer = 1.40
@@ -6022,6 +6591,18 @@ func _trigger_dive_dodge(n: CityNPC, veh_fwd: Vector2, veh_rt: Vector2, side_off
 		play_npc_clip(n, "dive_dodge", 0.06)
 	_play_impact_sound(n.dive_start_pos, _gasp_wav, -2.0)
 	_show_speech_bubble(n, "WHOA!! LOOK OUT!" if (n.npc_id % 2 == 0) else "HEY!! WATCH IT!", 2.8)
+
+
+func _hurry_clear(n: CityNPC, rt: Vector2, side: float, step: float) -> void:
+	## Children & strollers get out of the way of a vehicle `step` metres at a time, to the side they are already on.
+	var out := rt * (step if side >= 0.0 else -step)
+	if n.path == null:
+		n.body.position += Vector3(out.x, 0.0, out.y)
+		return
+	var d := n.path.dir_at(n.s)
+	n.s = clampf(n.s + out.dot(d), 0.0, n.path.length)
+	n.lat = clampf(n.lat + out.dot(Vector2(-d.y, d.x)), -3.0, 3.0)
+	_place(n)
 
 
 func _step_dive_dodge(n: CityNPC, dt: float) -> void:
@@ -6154,7 +6735,9 @@ func check_vehicle_impacts(veh_pos: Vector3, veh_vel: Vector3, veh_half_extents:
 		var side := rel.dot(rt)
 		const PED_R := 0.38
 		if absf(along) <= veh_half_extents.z + PED_R and absf(side) <= veh_half_extents.x + PED_R:
-			if speed >= 1.2:
+			if n.sheltered:
+				_hurry_clear(n, rt, side, veh_half_extents.x + PED_R + 0.25 - absf(side))
+			elif speed >= 1.2:
 				var lat_sign := 1.0 if side >= 0.0 else -1.0
 				var lateral_deflect := Vector3(rt.x * lat_sign, 0.0, rt.y * lat_sign) * clampf(speed * 0.28, 0.8, 4.2)
 				var launch_vel := veh_vel * 1.15 + Vector3.UP * clampf(speed * 0.42, 1.8, 5.8) + lateral_deflect
@@ -6195,15 +6778,15 @@ func check_tool_strike(hit_pos: Vector3, hit_dir: Vector3, tool_id: String) -> D
 	var from := chest + dir * 0.35
 	var to := chest + dir * maxf((hit_pos - chest).dot(dir), 0.6)
 	for n in npcs:
-		if n.ride == Ride.ABOARD or n.injured:
+		if n.ride == Ride.ABOARD or n.injured or n.sheltered:
 			continue
 		if n.pivot == null or not is_instance_valid(n.pivot) or not n.pivot.visible:
 			continue
 		if n.body == null or not is_instance_valid(n.body):
 			continue
 		var p := n.body.global_position if n.body.is_inside_tree() else n.body.position
-		var d := _tool_miss_distance(from, to, p, n.size)
-		if d <= best_d and _tool_path_clear(chest, p + Vector3.UP * 1.1 * n.size):
+		var d := _tool_miss_distance(from, to, p, n.tall)
+		if d <= best_d and _tool_path_clear(chest, p + Vector3.UP * 1.1 * n.tall):
 			best_d = d
 			best_npc = n
 	for c in cyclists:
@@ -6271,7 +6854,7 @@ func check_falling_tree_segment(base_pos: Vector3, tip_pos: Vector3, radius: flo
 	var hits: Array[Dictionary] = []
 	var spd := maxf(impact_vel.length(), 4.5)
 	for n in npcs:
-		if n.ride == Ride.ABOARD or n.injured:
+		if n.ride == Ride.ABOARD or n.injured or n.sheltered:
 			continue
 		if n.pivot == null or not is_instance_valid(n.pivot) or not n.pivot.visible:
 			continue
@@ -6332,8 +6915,9 @@ func _launch_npc_ragdoll(n: CityNPC, launch_vel: Vector3, cause: String, speed_m
 		n.anim_player.stop()
 	n.pivot.position = Vector3.ZERO
 	n.pivot.rotation = Vector3.ZERO
+	_park_chair(n)
 
-	var rg := _create_jolt_ragdoll("Ragdoll_NPC_%d" % n.npc_id, n.body.global_transform if n.body.is_inside_tree() else n.body.transform, n.size, launch_vel, hit_pos.y)
+	var rg := _create_jolt_ragdoll("Ragdoll_NPC_%d" % n.npc_id, n.body.global_transform if n.body.is_inside_tree() else n.body.transform, n.stature, launch_vel, hit_pos.y)
 	rg.npc = n
 	n.ragdoll = rg
 
@@ -6693,7 +7277,7 @@ func _stabilize_injured_npc(n: CityNPC) -> void:
 	n.cur_speed = 0.0
 	if n.skeleton != null:
 		n.skeleton.reset_bone_poses()
-		play_npc_clip(n, "idle_chat_b", 0.15)
+		play_npc_clip(n, _own_gait(n) if not n.chair_parts.is_empty() else "idle_chat_b", 0.15)
 
 
 func reset_all_ragdolls() -> int:
@@ -6728,7 +7312,7 @@ func reset_all_ragdolls() -> int:
 			if n.skeleton != null:
 				n.skeleton.reset_bone_poses()
 				n.current_clip = ""
-				play_npc_clip(n, "walk_casual", 0.0)
+				play_npc_clip(n, _own_gait(n), 0.0)
 	for c in cyclists:
 		if c.injured or c.ragdoll != null:
 			if c.ragdoll != null:
@@ -6757,7 +7341,7 @@ func _alert_witnesses_of_strike(hit_pos: Vector3, victim: CityNPC) -> void:
 	var bubbled := 0
 	var checkers := 0
 	for n in npcs:
-		if n == victim or n.injured or n.ride == Ride.ABOARD:
+		if n == victim or n.injured or n.ride == Ride.ABOARD or n.guardian != null:
 			continue
 		if n.pivot == null or not is_instance_valid(n.pivot) or not n.pivot.visible:
 			continue
@@ -6774,8 +7358,8 @@ func _alert_witnesses_of_strike(hit_pos: Vector3, victim: CityNPC) -> void:
 			n.react_yaw = atan2(-to_v.x, -to_v.y)
 		n.evac_from = hit_pos
 		n.evac_is_manual = false
-		n.bystander_act = BystanderAct.FILM_PHONE if ((n.npc_id % 3) != 0) else BystanderAct.POINT_TALK
-		if checkers < 2 and d2 > 3.5 * 3.5 and n.path != null:
+		n.bystander_act = BystanderAct.FILM_PHONE if (n.npc_id % 3) != 0 and _can_film(n) else BystanderAct.POINT_TALK
+		if checkers < 2 and not n.is_child and d2 > 3.5 * 3.5 and n.path != null:
 			# Closest 1-2 witnesses hurry closer along the sidewalk to check on the victim
 			n.react_mode = 4
 			n.evac_target_dist = 3.2
@@ -7213,6 +7797,8 @@ func _assign_trauma(n: CityNPC, triage: String, delta_v: float, mass: float, mec
 			t.goal = Posture.PACING
 			t.treatment = "Minor injuries only, checked over & moved to the walking-wounded area"
 			t.resp_rate = 26
+	if (n.mobility == Mobility.MANUAL_CHAIR or n.mobility == Mobility.POWER_CHAIR) and t.goal in [Posture.PACING, Posture.WALKING]:
+		t.goal = Posture.SEATED             # on the ground beside the chair
 	n.injured = true
 	n.injured_timer = 0.0
 	n.cur_speed = 0.0
@@ -7224,12 +7810,13 @@ func _assign_trauma(n: CityNPC, triage: String, delta_v: float, mass: float, mec
 	if n.anim_player != null:
 		n.anim_player.stop()
 		n.current_clip = ""
-	for extra: MeshInstance3D in [n.mesh_umbrella, n.mesh_smartphone, n.mesh_coffee, n.mesh_grocery, n.bystander_phone]:
+	for extra: MeshInstance3D in [n.mesh_umbrella, n.mesh_smartphone, n.mesh_coffee, n.mesh_grocery, n.mesh_cane, n.bystander_phone]:
 		if extra != null and is_instance_valid(extra):
 			extra.visible = false
 	n.umbrella_raise = 0.0
 	n.umbrella_hold = 0.0
 	n.carry_hold = 0.0
+	n.cane_hold = 0.0
 	n.gaze_on = false
 	n.head_yaw_cur = 0.0
 	n.head_pitch_cur = 0.0
@@ -7237,6 +7824,30 @@ func _assign_trauma(n: CityNPC, triage: String, delta_v: float, mass: float, mec
 	if t.wound != "" and n.skeleton != null:
 		_wrap(n, t.wound, _stain_mat, 1.0, 0.16, 0.0)
 	return t
+
+
+func _park_chair(n: CityNPC) -> void:
+	## The rider is thrown out: the chair stays where it was hit, on its side.
+	if n.chair_parts.is_empty() or n.chair_parked or not n.body.is_inside_tree():
+		return
+	n.chair_parked = true
+	var at := n.body.global_transform
+	var edge := at.origin + at.basis.x.normalized() * 0.36 * n.stature
+	var tip := Transform3D(Basis(at.basis.z.normalized(), -PI * 0.5), Vector3.ZERO)
+	for part in n.chair_parts:
+		var was := part.global_transform
+		part.top_level = true
+		part.global_transform = Transform3D(Basis.IDENTITY, edge) * tip * Transform3D(Basis.IDENTITY, -edge) * was
+
+
+func _fetch_chair(n: CityNPC) -> void:
+	## Back under its rider.
+	if not n.chair_parked:
+		return
+	n.chair_parked = false
+	for i in range(n.chair_parts.size()):
+		n.chair_parts[i].top_level = false
+		n.chair_parts[i].transform = n.chair_rests[i]
 
 
 # Stepping -------------------------------------------------------------------------------------------------------
@@ -7959,7 +8570,7 @@ func _trauma_anchor(n: CityNPC) -> Vector3:
 	if n.ragdoll != null:
 		if is_instance_valid(n.ragdoll.torso):
 			return n.ragdoll.torso.global_position
-		return n.body.transform * Vector3(0.0, 1.16 * n.size, 0.0)      # the ragdoll is gone, the pose stays
+		return n.body.transform * Vector3(0.0, 1.16 * n.stature, 0.0)      # the ragdoll is gone, the pose stays
 	return n.body.position + Vector3.UP * (1.1 if n.trauma.posture in [Posture.WALKING, Posture.WAVING, Posture.PACING, Posture.STANDING] else 0.3)
 
 
@@ -8123,6 +8734,7 @@ func _drop_trauma(n: CityNPC) -> void:
 	n.trauma = null
 	n.current_clip = ""
 	n.cur_speed = 0.0
+	_fetch_chair(n)
 
 
 func _clear_incident(inc: BusIncident) -> void:

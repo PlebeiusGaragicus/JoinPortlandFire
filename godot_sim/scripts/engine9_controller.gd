@@ -25,13 +25,56 @@ const MASS_KG := 20000.0
 const HULL_HALF_LEN := 4.55
 const HULL_HALF_WID := 1.22
 
-# Suspension attitude at full braking, full launch torque and hard cornering, plus its spring (rad/s, damping ratio)
-const SUSP_DIVE_RAD := deg_to_rad(2.2)
-const SUSP_SQUAT_RAD := deg_to_rad(1.1)
-const SUSP_ROLL_RAD := deg_to_rad(3.2)
-const SUSP_ROLL_REF_ACCEL := 5.5     # lateral m/s^2 that produces the full roll
-const SUSP_OMEGA := 6.5
-const SUSP_DAMPING := 1.0            # critical: settles without a second bounce
+# Pierce Enforcer (PF&R Unit A171 — EV2 19.5 US Tons Gross) + NFPA 1901 Baffled 500-Gallon Booster Tank
+const GRAVITY_MPS2 := 9.80665
+const M_DRY_KG := 15800.0                # Dry operating apparatus (chassis, Cummins L9, Waterous 1500 GPM pump, ladders, hose, tools, 4 crew)
+const M_UNSPRUNG_KG := 2100.0            # Axles, hubs, air brakes, dual rear tires, TAK-4 front arms
+const M_SPRUNG_DRY_KG := 13700.0         # M_DRY_KG - M_UNSPRUNG_KG
+const WATER_TANK_CAPACITY_GAL := 500.0
+const KG_PER_GALLON := 3.78541           # Fresh water mass per US gallon (500 gal = 1,892.7 kg / 4,173 lb)
+const M_WATER_MAX_KG := WATER_TANK_CAPACITY_GAL * KG_PER_GALLON
+const M_FULL_KG := M_DRY_KG + M_WATER_MAX_KG   # 17,692.7 kg = 19.50 US short tons gross loaded mass
+
+# CG & High-Mount Poly Booster Tank Geometry (heights measured above roll/pitch axis ~0.42 m above road)
+const H_CG_DRY_M := 0.86
+const H_TANK_BASE_M := 1.30
+const H_TANK_FILL_GAIN_M := 0.28         # Water CG rises to 1.58 m above roll/pitch axis when full
+const H_SLOSH_SURFACE_BONUS_M := 0.24    # Upper free-surface baffle impact zone (~1.72-1.82 m above axis)
+const Z_TANK_M := 1.25                   # Tank centered aft of pump house over the rear frame rails
+
+# NFPA 1901 Baffled Free-Surface Water-Slosh Pendulum Dynamics (2-axis coupled)
+const SLOSH_OMEGA_LONG := 3.3            # rad/s (~0.525 Hz longitudinal surge across baffled compartments)
+const SLOSH_ZETA_LONG := 0.34
+const SLOSH_OMEGA_LAT := 4.0             # rad/s (~0.637 Hz transverse surge across baffled compartments)
+const SLOSH_ZETA_LAT := 0.36
+const SLOSH_LEN_LONG_M := 0.78           # Physical half-excursion of wave longitudinally (m)
+const SLOSH_LEN_LAT_M := 0.48            # Physical half-excursion of wave laterally (m)
+const SLOSH_HYDROSTATIC_LONG := 2.15     # Rectangular tank hydrostatic free-surface moment factor (L^3/12)
+const SLOSH_HYDROSTATIC_LAT := 2.05      # Rectangular tank hydrostatic free-surface moment factor (W^3/12)
+
+# TAK-4 Front Independent Suspension + Heavy Rear Multi-Leaf Springs (progressive bump-stop envelope)
+const SUSP_DIVE_RAD := deg_to_rad(4.2)
+const SUSP_SQUAT_RAD := deg_to_rad(2.8)
+const SUSP_ROLL_RAD := deg_to_rad(4.8)
+const SUSP_ROLL_REF_ACCEL := 5.5
+const SUSP_OMEGA := 5.8
+const SUSP_DAMPING := 0.54
+const SUSP_HEAVE_MAX_M := 0.14
+const K_HEAVE_N_M := 742000.0            # 18,567 N water load / 742,000 N/m = +2.50 cm static ride lift (500 -> 0 gal)
+const ZETA_HEAVE := 0.52
+const K_PITCH_NM_RAD := 1950000.0        # Effective pitch stiffness (TAK-4 + rear leafs + tire compliance)
+const ZETA_PITCH := 0.54
+const I_PITCH_DRY := 58000.0             # Sprung pitch inertia, kg*m^2 (omega_pitch ~ 5.8 rad/s)
+const K_ROLL_NM_RAD := 1160000.0         # Effective roll stiffness before high-CG gravity softening
+const ZETA_ROLL := 0.52
+const I_ROLL_DRY := 19200.0              # Sprung roll inertia, kg*m^2 (omega_roll ~ 6.7 rad/s)
+const WHEEL_KINGPIN_M := 0.080           # Front axle kingpin offset matching Engine9Compartments
+
+# Bostrom Air-Ride 1P Driver Seat Vestibular Isolation (~26-28% heavily damped chassis feel, no motion sickness)
+const CAB_FEEL_PITCH_FRAC := 0.26
+const CAB_FEEL_ROLL_FRAC := 0.26
+const CAB_FEEL_HEAVE_FRAC := 0.28
+const CAB_FEEL_TAU_S := 0.14
 
 # Terrain following: critically damped springs over the plane through the four tyre contact patches
 # Where the tyres of engine9_exterior_pierce.glb touch the ground
@@ -186,6 +229,11 @@ var accel_rate: float = 5.4
 var brake_rate: float = 10.0
 var wheelbase: float = 5.25
 var max_steer_rad: float = deg_to_rad(33.0)
+## Live onboard booster tank water volume (0..500 US gallons). Auto-syncs with PumpPanelController when present,
+## or can be driven directly via set_tank_water_gallons(gal).
+var water_tank_gal: float = WATER_TANK_CAPACITY_GAL:
+	set(value):
+		water_tank_gal = clampf(value, 0.0, WATER_TANK_CAPACITY_GAL) if is_finite(value) else WATER_TANK_CAPACITY_GAL
 
 var strobes_on: bool = true
 var headlights_high: bool = false
@@ -258,8 +306,40 @@ var _chase_pitch_cap: float = 1.0        # keeps the lens above the terrain
 var _chase_snap: bool = true
 var _chase_ball: SphereShape3D
 var _chase_query: PhysicsShapeQueryParameters3D
-var _susp: Vector2 = Vector2.ZERO        # weight-transfer pitch & roll, rad
+var _susp: Vector2 = Vector2.ZERO        # sprung pitch (+ = nose up, - = nose dive) & roll (+ = left down, - = right down), rad
 var _susp_vel: Vector2 = Vector2.ZERO
+var _susp_heave_y: float = 0.0           # dynamic sprung vertical heave relative to road plane, m
+var _susp_heave_vy: float = 0.0
+var _susp_pitch_out: float = 0.0         # bump-stop soft-limited pitch output, rad
+var _susp_roll_out: float = 0.0          # bump-stop soft-limited roll output, rad
+var _susp_heave_out: float = 0.0         # bump-stop soft-limited heave output, m
+var _tank_ride_height_m: float = 0.0     # static ride-height rise as 500-gal tank drains (0 at 500 gal -> +0.025 m at 0 gal)
+var _slosh_z: float = 0.0                # longitudinal water surge in [-1, +1] (+ = forward toward pump house)
+var _slosh_vz: float = 0.0
+var _slosh_x: float = 0.0                # lateral water surge in [-1, +1] (+ = right toward officer side)
+var _slosh_vx: float = 0.0
+var _slosh_mass_kg: float = 0.0          # active free-surface sloshing water mass, kg
+var _a_long: float = 0.0                 # filtered local forward acceleration, m/s^2 (+ = accel fwd, - = brake fwd)
+var _a_lat: float = 0.0                  # filtered local +X (right) acceleration, m/s^2 (- = left turn centripetal)
+var _front_h_prev: float = NAN           # road-bump vertical curvature & axle-differential pitch/roll excitation
+var _rear_h_prev: float = NAN
+var _left_h_prev: float = NAN
+var _right_h_prev: float = NAN
+var _road_vy_filt: float = 0.0
+var _front_vy_filt: float = 0.0
+var _rear_vy_filt: float = 0.0
+var _left_vy_filt: float = 0.0
+var _right_vy_filt: float = 0.0
+var _road_accel_y: float = 0.0
+var _road_pitch_accel: float = 0.0
+var _road_roll_accel: float = 0.0
+var _cab_feel_pitch: float = 0.0         # heavily damped 1P Bostrom air-ride seat feel
+var _cab_feel_roll: float = 0.0
+var _cab_feel_heave: float = 0.0
+var _tank_gal_manual_override: bool = false
+var _pump_panel_ref: Node = null
+var _compartments_ref: Node = null
+var _wheel_nodes: Array[Node3D] = [null, null, null, null]
 var _brake_pressure: float = 0.0         # 0..1, lags the pedal like real brake chambers filling
 var _diesel_phase: float = 0.0
 var _synth_horn_held: bool = false
@@ -561,6 +641,8 @@ func _update_windshield_rain(delta: float, wiper_rate: float) -> void:
 func _set_visual_layers(node: Node, mask: int) -> void:
 	if node is VisualInstance3D:
 		(node as VisualInstance3D).layers = mask
+	if mask == 4 and node is GeometryInstance3D:
+		(node as GeometryInstance3D).cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	for c in node.get_children():
 		_set_visual_layers(c, mask)
 
@@ -930,9 +1012,36 @@ func reset_to_clear_road() -> void:
 
 
 func _snap_motion_state() -> void:
-	## After a teleport: drop all spring, steering and driveline momentum so nothing swings at the new spot.
+	## After a teleport: drop all spring, water-slosh, steering and driveline momentum so nothing swings at the new spot.
 	_susp = Vector2.ZERO
 	_susp_vel = Vector2.ZERO
+	_susp_heave_y = 0.0
+	_susp_heave_vy = 0.0
+	_susp_pitch_out = 0.0
+	_susp_roll_out = 0.0
+	_susp_heave_out = 0.0
+	_slosh_z = 0.0
+	_slosh_vz = 0.0
+	_slosh_x = 0.0
+	_slosh_vx = 0.0
+	_a_long = 0.0
+	_a_lat = 0.0
+	_front_h_prev = NAN
+	_rear_h_prev = NAN
+	_left_h_prev = NAN
+	_right_h_prev = NAN
+	_road_vy_filt = 0.0
+	_front_vy_filt = 0.0
+	_rear_vy_filt = 0.0
+	_left_vy_filt = 0.0
+	_right_vy_filt = 0.0
+	_road_accel_y = 0.0
+	_road_pitch_accel = 0.0
+	_road_roll_accel = 0.0
+	_cab_feel_pitch = 0.0
+	_cab_feel_roll = 0.0
+	_cab_feel_heave = 0.0
+	_tank_ride_height_m = _compute_static_ride_lift()
 	_brake_pressure = 0.0
 	_steer_vel = 0.0
 	_drive_accel = 0.0
@@ -964,9 +1073,13 @@ func apply_crash_impulse(delta_v: Vector3, delta_yaw_vel: float, severity: float
 	_last_tick_speed = speed_mps
 	_impact_lateral = clampf(_impact_lateral + side, -6.0, 6.0)
 	_impact_yaw_vel = clampf(_impact_yaw_vel + delta_yaw_vel, -0.9, 0.9)
-	# Nose dives when shoved back; body leans away from a side hit.
+	# Nose dives when shoved back; body leans away from a side hit; baffled tank water surges with the impact.
 	_jolt_vel.x = clampf(_jolt_vel.x + along * 0.16 + signf(along) * severity * 0.10, -0.55, 0.55)
 	_jolt_vel.y = clampf(_jolt_vel.y + side * 0.20, -0.55, 0.55)
+	if water_tank_gal > 0.5:
+		_slosh_vz = clampf(_slosh_vz - along * 0.42, -4.5, 4.5)
+		_slosh_vx = clampf(_slosh_vx - side * 0.52, -4.5, 4.5)
+	_susp_heave_vy = clampf(_susp_heave_vy - clampf(severity, 0.0, 1.0) * 0.45, -1.2, 1.2)
 
 
 func _resolve_contacts(pre_velocity: Vector3) -> bool:
@@ -1052,21 +1165,275 @@ static func spring_step(x: float, v: float, goal: float, omega: float, zeta: flo
 	return Vector2((f * x + dt * v + dt * hoo * goal) * inv, (v + hoo * (goal - x)) * inv)
 
 
+func set_tank_water_gallons(gal: float) -> void:
+	## Sets live onboard booster tank water volume (0..500 gal) and locks manual override until cleared.
+	_tank_gal_manual_override = true
+	water_tank_gal = clampf(gal, 0.0, WATER_TANK_CAPACITY_GAL) if is_finite(gal) else WATER_TANK_CAPACITY_GAL
+
+
+func clear_tank_water_override() -> void:
+	## Resumes automatic live tank syncing with PumpPanelController.
+	_tank_gal_manual_override = false
+
+
+func get_tank_water_gallons() -> float:
+	return water_tank_gal
+
+
+func get_total_mass_kg() -> float:
+	return M_DRY_KG + clampf(water_tank_gal, 0.0, WATER_TANK_CAPACITY_GAL) * KG_PER_GALLON
+
+
+func get_suspension_state() -> Dictionary:
+	## Read-only telemetry snapshot of the 19.5-ton Pierce Enforcer multi-body suspension & 500-gal baffled water slosh.
+	return {
+		"pitch_deg": rad_to_deg(_susp_pitch_out + _jolt.x),
+		"roll_deg": rad_to_deg(_susp_roll_out + _jolt.y),
+		"total_pitch_deg": rad_to_deg(_body_pitch + _jolt.x + _sag.x),
+		"total_roll_deg": rad_to_deg(_body_roll + _jolt.y + _sag.y),
+		"heave_m": _susp_heave_out,
+		"static_ride_lift_m": _tank_ride_height_m,
+		"slosh_long": _slosh_z,
+		"slosh_lat": _slosh_x,
+		"slosh_mass_kg": _slosh_mass_kg,
+		"tank_gal": water_tank_gal,
+		"total_mass_kg": get_total_mass_kg(),
+		"a_long": _a_long,
+		"a_lat": _a_lat,
+	}
+
+
+func _sync_live_tank_water() -> void:
+	if _tank_gal_manual_override:
+		return
+	if not is_instance_valid(_pump_panel_ref):
+		_pump_panel_ref = null
+		var host := get_parent()
+		if host != null:
+			var pp: Variant = host.get("pump_panel")
+			if pp is Node and is_instance_valid(pp):
+				_pump_panel_ref = pp as Node
+			else:
+				_pump_panel_ref = host.get_node_or_null(^"Engine9_PumpPanelController")
+	if _pump_panel_ref != null:
+		var g: Variant = _pump_panel_ref.get("tank_gal")
+		if g is float or g is int:
+			water_tank_gal = clampf(float(g), 0.0, WATER_TANK_CAPACITY_GAL)
+
+
+func _compute_static_ride_lift() -> float:
+	var m_water := clampf(water_tank_gal, 0.0, WATER_TANK_CAPACITY_GAL) * KG_PER_GALLON
+	return (M_WATER_MAX_KG - m_water) * GRAVITY_MPS2 / K_HEAVE_N_M
+
+
+func _compute_mass_and_slosh_params() -> PackedFloat64Array:
+	## Returns [m_sprung, m_slosh, h_cg, h_slosh, i_pitch, i_roll] for the current tank water level.
+	var fill := clampf(water_tank_gal / WATER_TANK_CAPACITY_GAL, 0.0, 1.0)
+	var m_water := fill * M_WATER_MAX_KG
+	var m_sprung := M_SPRUNG_DRY_KG + m_water
+	var h_tank := H_TANK_BASE_M + H_TANK_FILL_GAIN_M * fill
+	var h_slosh := h_tank + H_SLOSH_SURFACE_BONUS_M
+	# NFPA 1901 baffled tank active free-surface slosh mass: 0 at empty, peaks at partial fill (~55-75%), ~28% ullage surge at 100%
+	var m_slosh := 0.0 if fill <= 0.001 else m_water * (0.28 + 0.52 * sin(PI * fill))
+	var h_cg := (M_SPRUNG_DRY_KG * H_CG_DRY_M + m_water * h_tank) / m_sprung
+	var i_pitch := I_PITCH_DRY + m_water * (Z_TANK_M * Z_TANK_M + 0.56)
+	var i_roll := I_ROLL_DRY + m_water * (h_tank * h_tank + 0.16)
+	return PackedFloat64Array([m_sprung, m_slosh, h_cg, h_slosh, i_pitch, i_roll])
+
+
 func compute_suspension_target(accel: float, speed: float, steer: float) -> Vector2:
-	## Steady-state pitch (+ = nose up) and roll (+ = leans left) for a forward acceleration in m/s^2 and a turn.
-	var pitch := accel * (SUSP_SQUAT_RAD / accel_rate if accel > 0.0 else SUSP_DIVE_RAD / brake_rate)
-	var lateral := speed * speed * tan(steer) / wheelbase
-	return Vector2(
-		clampf(pitch, -SUSP_DIVE_RAD, SUSP_SQUAT_RAD),
-		clampf(-lateral * SUSP_ROLL_RAD / SUSP_ROLL_REF_ACCEL, -SUSP_ROLL_RAD, SUSP_ROLL_RAD))
+	## Steady-state pitch (+ = nose up / rear squat, - = nose dive) and roll (+ = leans left, - = leans right)
+	## for a longitudinal acceleration in m/s^2 and a turn at the current live booster tank fill level.
+	var mp := _compute_mass_and_slosh_params()
+	var m_sprung: float = mp[0]
+	var m_slosh: float = mp[1]
+	var h_cg: float = mp[2]
+	var yaw_r := (speed / wheelbase) * tan(steer)
+	var a_lat := -speed * yaw_r
+	var sz_eq := clampf(accel / (SLOSH_OMEGA_LONG * SLOSH_OMEGA_LONG), -SLOSH_LEN_LONG_M, SLOSH_LEN_LONG_M)
+	var sx_eq := clampf(a_lat / (SLOSH_OMEGA_LAT * SLOSH_OMEGA_LAT), -SLOSH_LEN_LAT_M, SLOSH_LEN_LAT_M)
+	var tau_p := m_sprung * h_cg * accel + m_slosh * GRAVITY_MPS2 * SLOSH_HYDROSTATIC_LONG * sz_eq
+	var k_p := K_PITCH_NM_RAD * (1.16 if tau_p > 0.0 else 1.0)
+	var p_lim := SUSP_SQUAT_RAD if tau_p > 0.0 else SUSP_DIVE_RAD
+	var pitch := p_lim * tanh((tau_p / k_p) / p_lim)
+	var tau_r := m_sprung * h_cg * a_lat + m_slosh * GRAVITY_MPS2 * SLOSH_HYDROSTATIC_LAT * sx_eq
+	var k_r := maxf(K_ROLL_NM_RAD - m_sprung * GRAVITY_MPS2 * h_cg, 400000.0)
+	var roll := SUSP_ROLL_RAD * tanh((tau_r / k_r) / SUSP_ROLL_RAD)
+	return Vector2(pitch, roll)
 
 
-func _update_suspension(delta: float, accel: float) -> void:
-	var target := compute_suspension_target(accel, speed_mps, steer_angle)
-	var p := spring_step(_susp.x, _susp_vel.x, target.x, SUSP_OMEGA, SUSP_DAMPING, delta)
-	var r := spring_step(_susp.y, _susp_vel.y, target.y, SUSP_OMEGA, SUSP_DAMPING, delta)
-	_susp = Vector2(p.x, r.x)
-	_susp_vel = Vector2(p.y, r.y)
+func _suspension_ode_derivs(
+	s: PackedFloat64Array,
+	mp: PackedFloat64Array,
+	a_long: float,
+	a_lat: float,
+	a_road_y: float,
+	road_pitch_acc: float,
+	road_roll_acc: float
+) -> PackedFloat64Array:
+	## Exact 2x2 coupled Lagrangian equations of motion for (pitch, slosh_z) and (roll, slosh_x) + vertical heave.
+	## Coordinate proof (Godot right-handed YXZ, forward = -Z, right/officer = +X, up = +Y):
+	##   pitch < 0 -> front bumper (z = -4.66) dips DOWN (nose-dive); pitch > 0 -> rear bumper (z = +4.66) dips DOWN (squat).
+	##   roll  < 0 -> officer side (x = +1.22) dips DOWN (outward roll on a left turn); roll > 0 -> driver side (x = -1.22) dips DOWN.
+	var pitch: float = s[0]
+	var pitch_v: float = s[1]
+	var roll: float = s[2]
+	var roll_v: float = s[3]
+	var heave: float = s[4]
+	var heave_v: float = s[5]
+	var qz: float = s[6]
+	var qvz: float = s[7]
+	var qx: float = s[8]
+	var qvx: float = s[9]
+
+	var m_sprung: float = mp[0]
+	var m_slosh: float = mp[1]
+	var h_cg: float = mp[2]
+	var h_slosh: float = mp[3]
+	var i_pitch: float = mp[4]
+	var i_roll: float = mp[5]
+
+	# --- 1. Longitudinal Pitch + Baffled Water Slosh ---
+	# Rear overload leafs are ~16% stiffer under squat compression than front TAK-4 IFS under brake nose-dive.
+	var k_p := K_PITCH_NM_RAD * (1.16 if pitch > 0.0 else 1.0)
+	var p_lim := SUSP_SQUAT_RAD if pitch > 0.0 else SUSP_DIVE_RAD
+	var p_bump := maxf(0.0, absf(pitch) / p_lim - 0.72) / 0.28
+	var k_p_eff := k_p * (1.0 + 2.4 * p_bump * p_bump)
+	var c_p := 2.0 * (ZETA_PITCH + 0.24 * p_bump) * sqrt(k_p_eff * i_pitch)
+
+	var dd_pitch := 0.0
+	var dd_qz := 0.0
+	if m_slosh > 0.001:
+		var sz := qz * SLOSH_LEN_LONG_M
+		var svz := qvz * SLOSH_LEN_LONG_M
+		var bz := maxf(0.0, absf(qz) - 0.88) / 0.12
+		var wz := SLOSH_OMEGA_LONG * (1.0 + 1.8 * bz * bz)
+		var zz := SLOSH_ZETA_LONG + 0.30 * bz
+		var r_tp := m_sprung * h_cg * a_long - i_pitch * road_pitch_acc - c_p * pitch_v - k_p_eff * pitch \
+				- m_slosh * GRAVITY_MPS2 * SLOSH_HYDROSTATIC_LONG * sz
+		var r_sz := -a_long - GRAVITY_MPS2 * sin(_terrain_pitch + pitch) - 2.0 * zz * wz * svz - wz * wz * sz
+		var d_p := maxf(i_pitch - m_slosh * h_slosh * h_slosh, i_pitch * 0.5)
+		dd_pitch = (r_tp + m_slosh * h_slosh * r_sz) / d_p
+		dd_qz = (r_sz + h_slosh * dd_pitch) / SLOSH_LEN_LONG_M
+	else:
+		dd_pitch = (m_sprung * h_cg * a_long - i_pitch * road_pitch_acc - c_p * pitch_v - k_p_eff * pitch) / i_pitch
+
+	# --- 2. Lateral Roll + Baffled Water Slosh ---
+	var k_r_base := maxf(K_ROLL_NM_RAD - m_sprung * GRAVITY_MPS2 * h_cg, 400000.0)
+	var r_bump := maxf(0.0, absf(roll) / SUSP_ROLL_RAD - 0.72) / 0.28
+	var k_r_eff := k_r_base * (1.0 + 2.6 * r_bump * r_bump)
+	var c_r := 2.0 * (ZETA_ROLL + 0.26 * r_bump) * sqrt(k_r_eff * i_roll)
+
+	var dd_roll := 0.0
+	var dd_qx := 0.0
+	if m_slosh > 0.001:
+		var sx := qx * SLOSH_LEN_LAT_M
+		var svx := qvx * SLOSH_LEN_LAT_M
+		var bx := maxf(0.0, absf(qx) - 0.88) / 0.12
+		var wx := SLOSH_OMEGA_LAT * (1.0 + 1.8 * bx * bx)
+		var zx := SLOSH_ZETA_LAT + 0.30 * bx
+		var r_tr := m_sprung * h_cg * a_lat - i_roll * road_roll_acc - c_r * roll_v - k_r_eff * roll \
+				- m_slosh * GRAVITY_MPS2 * SLOSH_HYDROSTATIC_LAT * sx
+		var r_sx := -a_lat - GRAVITY_MPS2 * sin(_terrain_roll + roll) - 2.0 * zx * wx * svx - wx * wx * sx
+		var d_r := maxf(i_roll - m_slosh * h_slosh * h_slosh, i_roll * 0.5)
+		dd_roll = (r_tr + m_slosh * h_slosh * r_sx) / d_r
+		dd_qx = (r_sx + h_slosh * dd_roll) / SLOSH_LEN_LAT_M
+	else:
+		dd_roll = (m_sprung * h_cg * a_lat - i_roll * road_roll_acc - c_r * roll_v - k_r_eff * roll) / i_roll
+
+	# --- 3. Vertical Sprung Heave (road curvature + subtle braking/launch jacking) ---
+	var h_bump := maxf(0.0, absf(heave) / SUSP_HEAVE_MAX_M - 0.70) / 0.30
+	var k_h_eff := K_HEAVE_N_M * (1.0 + 2.5 * h_bump * h_bump)
+	var c_h := 2.0 * (ZETA_HEAVE + 0.22 * h_bump) * sqrt(k_h_eff * m_sprung)
+	var f_heave := -m_sprung * clampf(a_road_y, -12.0, 12.0) - absf(a_long) * m_sprung * 0.035 - c_h * heave_v - k_h_eff * heave
+	var dd_heave := f_heave / m_sprung
+
+	return PackedFloat64Array([pitch_v, dd_pitch, roll_v, dd_roll, heave_v, dd_heave, qvz, dd_qz, qvx, dd_qx])
+
+
+func _update_suspension(delta: float, a_long_raw: float, a_lat_raw: float = 0.0) -> void:
+	var dt := clampf(delta, 0.0, 0.05)
+	if dt <= 0.0:
+		return
+
+	# Short tire/driveline compliance filter eliminates single-tick quantization spikes at v ~ 0
+	var al_clamped := clampf(a_long_raw, -12.0, 9.0) if is_finite(a_long_raw) else 0.0
+	var ay_clamped := clampf(a_lat_raw, -10.0, 10.0) if is_finite(a_lat_raw) else 0.0
+	_a_long = lerpf(_a_long, al_clamped, 1.0 - exp(-dt / 0.030))
+	_a_lat = lerpf(_a_lat, ay_clamped, 1.0 - exp(-dt / 0.035))
+	if absf(al_clamped) < 1e-5 and absf(_a_long) < 0.002:
+		_a_long = 0.0
+	if absf(ay_clamped) < 1e-5 and absf(_a_lat) < 0.002:
+		_a_lat = 0.0
+
+	# Static ride-height rise (~2.5 cm) as 500-gallon tank empties
+	var target_lift := _compute_static_ride_lift()
+	_tank_ride_height_m = lerpf(_tank_ride_height_m, target_lift, 1.0 - exp(-dt / 0.25))
+	if absf(_tank_ride_height_m - target_lift) < 0.00005:
+		_tank_ride_height_m = target_lift
+
+	var mp := _compute_mass_and_slosh_params()
+	var m_slosh: float = mp[1]
+	_slosh_mass_kg = m_slosh
+	if m_slosh <= 0.001:
+		_slosh_z = 0.0
+		_slosh_vz = 0.0
+		_slosh_x = 0.0
+		_slosh_vx = 0.0
+
+	# Sub-stepped RK2 midpoint integration: zero artificial numerical damping & unconditionally smooth up to 50 ms hitches
+	var n_sub := 2 if dt <= 0.025 else 4
+	var h := dt / float(n_sub)
+	var s := PackedFloat64Array([
+		_susp.x, _susp_vel.x, _susp.y, _susp_vel.y,
+		_susp_heave_y, _susp_heave_vy, _slosh_z, _slosh_vz, _slosh_x, _slosh_vx
+	])
+	var s_mid := PackedFloat64Array()
+	s_mid.resize(10)
+	for _sub in range(n_sub):
+		var k1 := _suspension_ode_derivs(s, mp, _a_long, _a_lat, _road_accel_y, _road_pitch_accel, _road_roll_accel)
+		for i in range(10):
+			s_mid[i] = s[i] + 0.5 * h * k1[i]
+		var k2 := _suspension_ode_derivs(s_mid, mp, _a_long, _a_lat, _road_accel_y, _road_pitch_accel, _road_roll_accel)
+		for i in range(10):
+			var next_val := s[i] + h * k2[i]
+			s[i] = next_val if is_finite(next_val) else 0.0
+		# Physical baffled tank end-wall limits with damped hydraulic rebound
+		if absf(s[6]) > 1.0:
+			s[6] = signf(s[6])
+			if s[7] * s[6] > 0.0:
+				s[7] *= -0.15
+		if absf(s[8]) > 1.0:
+			s[8] = signf(s[8])
+			if s[9] * s[8] > 0.0:
+				s[9] *= -0.15
+		if m_slosh <= 0.001:
+			s[6] = 0.0; s[7] = 0.0; s[8] = 0.0; s[9] = 0.0
+
+	_susp = Vector2(clampf(s[0], -0.25, 0.25), clampf(s[2], -0.25, 0.25))
+	_susp_vel = Vector2(clampf(s[1], -6.0, 6.0), clampf(s[3], -6.0, 6.0))
+	_susp_heave_y = clampf(s[4], -0.35, 0.35)
+	_susp_heave_vy = clampf(s[5], -4.0, 4.0)
+	_slosh_z = clampf(s[6], -1.0, 1.0)
+	_slosh_vz = clampf(s[7], -8.0, 8.0)
+	_slosh_x = clampf(s[8], -1.0, 1.0)
+	_slosh_vx = clampf(s[9], -8.0, 8.0)
+
+	# Rock-solid parked rest snap: eliminate sub-micron floating-point creep while stationary on flat ground
+	if absf(speed_mps) < 0.02 and absf(_a_long) < 0.002 and absf(_a_lat) < 0.002 \
+			and absf(_road_accel_y) < 0.005 and absf(_terrain_pitch) < 0.002 and absf(_terrain_roll) < 0.002:
+		if absf(_susp.x) < 1e-5 and absf(_susp_vel.x) < 1e-4 and absf(_slosh_z) < 1e-4 and absf(_slosh_vz) < 1e-3:
+			_susp.x = 0.0; _susp_vel.x = 0.0; _slosh_z = 0.0; _slosh_vz = 0.0
+		if absf(_susp.y) < 1e-5 and absf(_susp_vel.y) < 1e-4 and absf(_slosh_x) < 1e-4 and absf(_slosh_vx) < 1e-3:
+			_susp.y = 0.0; _susp_vel.y = 0.0; _slosh_x = 0.0; _slosh_vx = 0.0
+		if absf(_susp_heave_y) < 1e-5 and absf(_susp_heave_vy) < 1e-4:
+			_susp_heave_y = 0.0; _susp_heave_vy = 0.0
+
+	# Smooth tanh bump-stop envelope: planted 19.5-ton feel, never cartoonishly flipping
+	var p_lim := SUSP_SQUAT_RAD if _susp.x > 0.0 else SUSP_DIVE_RAD
+	_susp_pitch_out = p_lim * tanh(_susp.x / p_lim)
+	_susp_roll_out = SUSP_ROLL_RAD * tanh(_susp.y / SUSP_ROLL_RAD)
+	_susp_heave_out = SUSP_HEAVE_MAX_M * tanh(_susp_heave_y / SUSP_HEAVE_MAX_M)
 
 
 func get_max_steer_angle(speed: float) -> float:
@@ -1095,16 +1462,21 @@ static func _shape_stick(v: float, deadzone: float) -> float:
 
 func _update_drivetrain(throttle: float, handbrake: bool, delta: float) -> void:
 	var speed := absf(speed_mps)
+	# Dynamic 19.5-ton mass coupling: draining the 500-gallon tank drops ~10.7% gross mass,
+	# slightly improving braking distance and launch acceleration.
+	var mass_scale := M_FULL_KG / get_total_mass_kg()
+	var eff_accel := accel_rate * lerpf(1.0, mass_scale, 0.90)
+	var eff_brake := brake_rate * lerpf(1.0, mass_scale, 0.85)
 	# Chambers bleed off over the last couple of m/s, so the rig settles to a stop instead of snapping to one.
 	var soft_stop := lerpf(0.4, 1.0, clampf(speed / 2.2, 0.0, 1.0))
-	var brake_force := brake_rate * maxf(0.25, _brake_pressure) * soft_stop
+	var brake_force := eff_brake * maxf(0.25, _brake_pressure) * soft_stop
 	var dir := int(signf(throttle)) if absf(throttle) > 0.05 else 0
 	if speed > 0.05:
 		_gear_dir = int(signf(speed_mps))
 		_gear_t = 0.0
 
 	if pump_engaged:
-		speed_mps = move_toward(speed_mps, 0.0, brake_rate * 1.3 * soft_stop * delta)
+		speed_mps = move_toward(speed_mps, 0.0, eff_brake * 1.3 * soft_stop * delta)
 		_drive_accel = 0.0
 	elif parking_brake:
 		speed_mps = move_toward(speed_mps, 0.0, PARKED_SLIDE_DECEL * delta)
@@ -1127,13 +1499,13 @@ func _update_drivetrain(throttle: float, handbrake: bool, delta: float) -> void:
 		var wanted := top * absf(throttle) if dir != 0 else 0.0
 		if dir != 0 and wanted >= speed:
 			_gear_dir = dir
-			var target := accel_rate * lerpf(0.6, 1.0, clampf(speed / 3.0, 0.0, 1.0)) * lerpf(1.0, 0.5, clampf(speed / max_speed_mps, 0.0, 1.0))
+			var target := eff_accel * lerpf(0.6, 1.0, clampf(speed / 3.0, 0.0, 1.0)) * lerpf(1.0, 0.5, clampf(speed / max_speed_mps, 0.0, 1.0))
 			target *= clampf((wanted - speed) / 5.0, 0.0, 1.0) * (1.0 if dir > 0 else 0.75)
 			_drive_accel = move_toward(_drive_accel, target, LAUNCH_JERK * delta)
 			speed_mps = float(dir) * clampf(speed + _drive_accel * delta, 0.0, top)
 		else:
 			_drive_accel = move_toward(_drive_accel, -(0.9 + speed * 0.07), LIFT_JERK * delta)
-			var drag := _drive_accel - brake_rate * _brake_pressure * soft_stop
+			var drag := _drive_accel - eff_brake * _brake_pressure * soft_stop
 			speed_mps = signf(speed_mps) * maxf(0.0, speed + drag * delta)
 
 
@@ -1232,6 +1604,8 @@ func _update_ground_follow(delta: float, fwd: Vector3) -> void:
 	var rr := _tyre_height(3, rear + right, rolled)
 	var h_front := (fl + fr) * 0.5
 	var h_rear := (rl + rr) * 0.5
+	var h_left := (fl + rl) * 0.5
+	var h_right := (fr + rr) * 0.5
 	var axle_base := AXLE_FRONT_M + AXLE_REAR_M
 	var grade_y := lerpf(h_rear - (_tyre_lift[2] + _tyre_lift[3]) * 0.5, h_front - (_tyre_lift[0] + _tyre_lift[1]) * 0.5, AXLE_REAR_M / axle_base)
 	var ground_y := lerpf(h_rear, h_front, AXLE_REAR_M / axle_base) + TYRE_LIFT_M
@@ -1248,6 +1622,14 @@ func _update_ground_follow(delta: float, fwd: Vector3) -> void:
 		_terrain_roll = roll
 		_terrain_pitch_vel = 0.0
 		_terrain_roll_vel = 0.0
+		_road_vy_filt = 0.0
+		_front_vy_filt = 0.0
+		_rear_vy_filt = 0.0
+		_left_vy_filt = 0.0
+		_right_vy_filt = 0.0
+		_road_accel_y = 0.0
+		_road_pitch_accel = 0.0
+		_road_roll_accel = 0.0
 	else:
 		# Slack first: small reversals of the sampled ground are taken up here instead of rocking the chassis
 		var slack := REST_DEADBAND_M * (1.0 - smoothstep(REST_SPEED, TRACK_SPEED, speed))
@@ -1257,11 +1639,43 @@ func _update_ground_follow(delta: float, fwd: Vector3) -> void:
 		_rest_plane = Vector3(ground_y, pitch, roll)
 		# The spring works relative to the moving ground, so a steady climb has no lag to sink the tyres into the hill.
 		# A step (apron lip, pad edge) is faster than any road grade and is left for the spring to absorb.
+		var safe_dt := maxf(delta, 0.0001)
 		var climb := 0.0
 		if ground_y != _ground_y_prev:
-			climb = (grade_y - _grade_y_prev) / maxf(delta, 0.0001)
+			climb = (grade_y - _grade_y_prev) / safe_dt
 		if absf(climb) <= 0.25 * speed + 0.05:
 			_climb_rate = lerpf(_climb_rate, climb, 1.0 - exp(-delta / 0.08))
+		# Feed vertical terrain curvature (d^2y/dt^2) & front/rear axle-differential bumps into sprung heave, pitch & roll
+		if speed > REST_SPEED and not is_nan(_front_h_prev):
+			var v_alpha := 1.0 - exp(-delta / 0.045)
+			var vf := lerpf(_front_vy_filt, clampf((h_front - _front_h_prev) / safe_dt, -4.0, 4.0), v_alpha)
+			var vr := lerpf(_rear_vy_filt, clampf((h_rear - _rear_h_prev) / safe_dt, -4.0, 4.0), v_alpha)
+			var vl := lerpf(_left_vy_filt, clampf((h_left - _left_h_prev) / safe_dt, -4.0, 4.0), v_alpha)
+			var vri := lerpf(_right_vy_filt, clampf((h_right - _right_h_prev) / safe_dt, -4.0, 4.0), v_alpha)
+			var vroad := lerpf(vr, vf, AXLE_REAR_M / axle_base)
+			var bump_gain := smoothstep(REST_SPEED, TRACK_SPEED, speed)
+			_road_accel_y = clampf((vroad - _road_vy_filt) / safe_dt, -10.0, 10.0) * bump_gain
+			var a_f := clampf((vf - _front_vy_filt) / safe_dt, -12.0, 12.0)
+			var a_r := clampf((vr - _rear_vy_filt) / safe_dt, -12.0, 12.0)
+			var a_l := clampf((vl - _left_vy_filt) / safe_dt, -10.0, 10.0)
+			var a_ri := clampf((vri - _right_vy_filt) / safe_dt, -10.0, 10.0)
+			_road_pitch_accel = clampf((a_f - a_r) / axle_base, -3.5, 3.5) * bump_gain * 0.45
+			_road_roll_accel = clampf((a_ri - a_l) / (HALF_TRACK_M * 2.0), -3.5, 3.5) * bump_gain * 0.45
+			_road_vy_filt = vroad
+			_front_vy_filt = vf
+			_rear_vy_filt = vr
+			_left_vy_filt = vl
+			_right_vy_filt = vri
+		else:
+			var decay := 1.0 - exp(-delta / 0.05)
+			_road_vy_filt = lerpf(_road_vy_filt, 0.0, decay)
+			_front_vy_filt = lerpf(_front_vy_filt, 0.0, decay)
+			_rear_vy_filt = lerpf(_rear_vy_filt, 0.0, decay)
+			_left_vy_filt = lerpf(_left_vy_filt, 0.0, decay)
+			_right_vy_filt = lerpf(_right_vy_filt, 0.0, decay)
+			_road_accel_y = 0.0
+			_road_pitch_accel = 0.0
+			_road_roll_accel = 0.0
 		var h := spring_step(global_position.y - ground_y + _climb_rate * delta, _heave_vel - _climb_rate, 0.0, HEAVE_OMEGA, TERRAIN_DAMPING, delta)
 		global_position.y = ground_y + h.x
 		_heave_vel = h.y + _climb_rate
@@ -1276,6 +1690,10 @@ func _update_ground_follow(delta: float, fwd: Vector3) -> void:
 			_heave_vel = 0.0
 	_ground_y_prev = ground_y
 	_grade_y_prev = grade_y
+	_front_h_prev = h_front
+	_rear_h_prev = h_rear
+	_left_h_prev = h_left
+	_right_h_prev = h_right
 
 
 ## Ground under one tyre. Hills come straight through; only the height of the asphalt above them is smoothed.
@@ -1534,13 +1952,23 @@ func _process(delta: float) -> void:
 	_update_cab_vibration(delta)
 	if fire_damage_pct > 0.0 or hull_temp_c > HULL_AMBIENT_C + 0.5 or _fx_root != null:
 		_update_fire_damage(delta)
-	# The driver's neck takes out half of the body's dive, squat and lean.
-	cab_cam_pivot.rotation = Vector3(
-		cab_look_pitch - (_susp.x + _jolt.x) * 0.5, cab_look_yaw, -(_susp.y + _jolt.y) * 0.5)
+	# Bostrom air-ride seat + human vestibular isolation: cancels raw chassis motion and passes through
+	# a subtle, heavily damped ~26% fraction so the driver feels nose-dive, Cummins squat & water slosh naturally.
+	var cab_alpha := 1.0 - exp(-clampf(delta, 0.0, 0.05) / CAB_FEEL_TAU_S)
+	var susp_pitch_tot := _susp_pitch_out + _jolt.x
+	var susp_roll_tot := _susp_roll_out + _jolt.y
+	_cab_feel_pitch = lerpf(_cab_feel_pitch, susp_pitch_tot, cab_alpha)
+	_cab_feel_roll = lerpf(_cab_feel_roll, susp_roll_tot, cab_alpha)
+	_cab_feel_heave = lerpf(_cab_feel_heave, _susp_heave_out, cab_alpha)
+	var counter_pitch := -susp_pitch_tot + _cab_feel_pitch * CAB_FEEL_PITCH_FRAC
+	var counter_roll := -susp_roll_tot + _cab_feel_roll * CAB_FEEL_ROLL_FRAC
+	cab_cam_pivot.basis = Basis.from_euler(Vector3(counter_pitch, 0.0, counter_roll)) \
+			* Basis(Vector3.UP, cab_look_yaw) * Basis(Vector3.RIGHT, cab_look_pitch)
 	if _crash_shake > 0.0:
 		var t := _strobe_timer * 60.0
 		var amp := _crash_shake * _crash_shake
-		cab_cam_pivot.rotation += Vector3(sin(t * 0.91), sin(t * 0.67 + 1.3) * 0.6, sin(t * 0.79 + 2.1) * 0.8) * amp * 0.045
+		var shake := Vector3(sin(t * 0.91), sin(t * 0.67 + 1.3) * 0.6, sin(t * 0.79 + 2.1) * 0.8) * amp * 0.045
+		cab_cam_pivot.basis = cab_cam_pivot.basis * Basis.from_euler(shake)
 		for cam: Camera3D in [cab_camera, chase_camera]:
 			cam.h_offset = sin(t * 0.83 + 0.4) * amp * (0.03 if cam == cab_camera else 0.16)
 			cam.v_offset = sin(t * 1.07) * amp * (0.03 if cam == cab_camera else 0.16)
@@ -1668,7 +2096,8 @@ func _update_cab_vibration(delta: float) -> void:
 	var amp := CAB_IDLE_SHIMMER_M * lerpf(0.75, 1.25, effort)
 	_road_phase = fmod(_road_phase + delta * TAU * 5.5, TAU * 100.0)
 	var road := sin(_road_phase) * CAB_ROAD_BUZZ_M * clampf(absf(speed_mps) / 20.0, 0.0, 1.0)
-	cab_camera.position = Vector3(sin(_diesel_phase * 0.5) * amp * 0.35, sin(_diesel_phase) * amp + road, 0.0)
+	var seat_heave_y := clampf(-_susp_heave_out + _cab_feel_heave * CAB_FEEL_HEAVE_FRAC, -0.08, 0.08)
+	cab_camera.position = Vector3(sin(_diesel_phase * 0.5) * amp * 0.35, sin(_diesel_phase) * amp + road + seat_heave_y, 0.0)
 
 
 func _physics_process(delta: float) -> void:
@@ -1736,9 +2165,11 @@ func _physics_process(delta: float) -> void:
 		_mirror_accum = 1.0
 		_mirror_frame_parity = 0
 
+	_sync_live_tank_water()
 	if _last_tick_pos.is_finite() and global_position.distance_to(_last_tick_pos) > TELEPORT_M:
 		_snap_motion_state()
 	var prev_speed := speed_mps
+	var prev_lat := _impact_lateral
 	_update_drivetrain(throttle, handbrake, delta)
 	var limp := _tire_cap()
 	if absf(speed_mps) > limp:       # bare rims dig in
@@ -1752,6 +2183,7 @@ func _physics_process(delta: float) -> void:
 	if absf(speed_mps) > 0.05 and absf(steer_angle) > 0.001:
 		yaw_rate = (speed_mps / wheelbase) * tan(steer_angle)
 		rotation.y += yaw_rate * delta
+	var total_yaw_rate := yaw_rate + _impact_yaw_vel
 	rotation.y += _impact_yaw_vel * delta
 
 	var fwd := -global_transform.basis.z
@@ -1776,16 +2208,29 @@ func _physics_process(delta: float) -> void:
 
 	if world_data:
 		_update_ground_follow(delta, fwd)
+	else:
+		_road_accel_y = 0.0
+		_road_pitch_accel = 0.0
+		_road_roll_accel = 0.0
 	_last_tick_pos = global_position
 	_last_tick_speed = speed_mps
 
-	# Weight transfer on top of the road slope, then any crash jolt
-	_update_suspension(delta, (speed_mps - prev_speed) / maxf(delta, 0.001))
-	_body_pitch = _terrain_pitch + _susp.x
-	_body_roll = _terrain_roll + _susp.y
+	# Multi-body sprung chassis + 500-gal baffled water-slosh dynamics on top of road slope & crash jolt
+	var safe_dt := maxf(delta, 0.001)
+	var a_long_raw := (speed_mps - prev_speed) / safe_dt
+	var a_lat_raw := -speed_mps * total_yaw_rate + (_impact_lateral - prev_lat) / safe_dt
+	_update_suspension(delta, a_long_raw, a_lat_raw)
 	if _sag_live:
 		_update_tire_sag(delta)
-	visual_pivot.rotation = Vector3(_body_pitch + _jolt.x + _sag.x, 0.0, _body_roll + _jolt.y + _sag.y)
+	var body_pitch := _susp_pitch_out + _jolt.x + _sag.x
+	var body_roll := _susp_roll_out + _jolt.y + _sag.y
+	var flat_bounce := absf(sin(_flap_phase * 0.5)) * 0.012 * clampf(absf(speed_mps) / 2.0, 0.0, 1.0) if _sag_live else 0.0
+	var body_heave := _susp_heave_out + _tank_ride_height_m + _sag.z + flat_bounce
+	_body_pitch = _terrain_pitch + _susp_pitch_out
+	_body_roll = _terrain_roll + _susp_roll_out
+	visual_pivot.position.y = body_heave
+	visual_pivot.rotation = Vector3(_terrain_pitch + body_pitch, 0.0, _terrain_roll + body_roll)
+	_pose_suspension_wheels(body_pitch, body_roll, body_heave)
 
 	if steering_wheel_node:
 		steering_wheel_node.rotation.z = steer_angle * 4.5
@@ -1850,6 +2295,9 @@ func apply_crash_damage(impact_speed_mps: float, hit_point: Vector3, hit_normal:
 	var hard := clampf(pct / 55.0, 0.0, 1.0)
 	_crash_shake = clampf(maxf(_crash_shake, 0.35 + 0.75 * hard), 0.0, 1.1)
 	_jolt_vel.x = clampf(_jolt_vel.x - (0.10 + 0.30 * hard) * (1.0 if at.z < 0.0 else -1.0), -0.55, 0.55)
+	if water_tank_gal > 0.5:
+		_slosh_vz = clampf(_slosh_vz + (0.6 + 1.8 * hard) * (1.0 if at.z < 0.0 else -1.0), -4.5, 4.5)
+	_susp_heave_vy = clampf(_susp_heave_vy - (0.15 + 0.45 * hard), -1.2, 1.2)
 	if audio_mgr:
 		audio_mgr.play_collision_bump(0.45 + 0.55 * hard)
 		audio_mgr.trigger_haptic(0.5 + 0.5 * hard, 0.6 + 0.4 * hard, 0.18 + 0.35 * hard)
@@ -2395,9 +2843,11 @@ func repair_fire_damage() -> void:
 	if _sag_live:
 		_sag_live = false
 		_sag = Vector3.ZERO
-		visual_pivot.position.y = 0.0
-		_pose_flat_wheels()
-	_wheel_rest_y.clear()
+	var body_pitch := _susp_pitch_out + _jolt.x
+	var body_roll := _susp_roll_out + _jolt.y
+	var body_heave := _susp_heave_out + _tank_ride_height_m
+	visual_pivot.position.y = body_heave
+	_pose_suspension_wheels(body_pitch, body_roll, body_heave)
 	_strip_scorch()
 	_scorch_mat = null
 	_free_fire_fx()
@@ -2614,27 +3064,46 @@ func _update_tire_sag(delta: float) -> void:
 		_tire_drop[i] = s.x
 		_tire_drop_vel[i] = s.y
 	_sag = corner_sag_plane(_tire_drop, AXLE_FRONT_M + AXLE_REAR_M, HALF_TRACK_M * 2.0)
-	visual_pivot.position.y = _sag.z + absf(sin(_flap_phase * 0.5)) * 0.012 * clampf(absf(speed_mps) / 2.0, 0.0, 1.0)
-	_pose_flat_wheels()
+
+
+func _pose_suspension_wheels(body_pitch: float, body_roll: float, body_heave: float) -> void:
+	## Engine9Compartments owns wheel roll & Ackermann steer; we own vertical suspension travel & flat-tire squash.
+	## Compensating Steer_* height for visual_pivot's sprung pitch, roll and heave keeps every tire planted cleanly
+	## on the asphalt while the heavy 19.5-ton Pierce body dives, squats, leans and breathes over the wheel arches.
+	if visual_pivot == null:
+		return
+	if not is_instance_valid(_compartments_ref):
+		_compartments_ref = visual_pivot.get_node_or_null(^"Engine9_Compartments")
+		if _compartments_ref == null:
+			return
+		for i in range(4):
+			_wheel_nodes[i] = _compartments_ref.get_node_or_null("Steer_" + WHEEL_IDS[i]) as Node3D
+	var cos_p := cos(body_pitch)
+	var sin_p := sin(body_pitch)
+	var cos_r := cos(body_roll)
+	var sin_r := sin(body_roll)
+	var inv_cos := 1.0 / maxf(cos_p * cos_r, 0.85)
+	for i in range(4):
+		var w := _wheel_nodes[i]
+		if not is_instance_valid(w):
+			w = _compartments_ref.get_node_or_null("Steer_" + WHEEL_IDS[i]) as Node3D
+			_wheel_nodes[i] = w
+			if w == null:
+				continue
+		if not _wheel_rest_y.has(w):
+			_wheel_rest_y[w] = w.position.y
+		var y_rest: float = float(_wheel_rest_y[w])
+		var wx := w.position.x + (signf(w.position.x) * WHEEL_KINGPIN_M if i < 2 else 0.0)
+		var wz := w.position.z
+		# Exact inverse of visual_pivot YXZ sprung rotation (R_x(body_pitch) * R_z(body_roll)) + body_heave
+		var y_local := (y_rest - _tire_drop[i] - body_heave - wx * sin_r * cos_p + wz * sin_p) * inv_cos
+		w.position.y = clampf(y_local, maxf(0.25, y_rest - 0.22), y_rest + 0.20)
+		var flat := clampf(_tire_drop[i] / TIRE_DROP_M, 0.0, 1.2)
+		w.scale = Vector3(1.0 + 0.13 * flat, 1.0 - 0.14 * flat, 1.0)
 
 
 func _pose_flat_wheels() -> void:
-	## Engine9Compartments owns roll & steer of its wheels; height and squash are free for us. Sound tires stay on the
-	## road while the body tilts over them, a flat one squats and spreads.
-	var rig := visual_pivot.get_node_or_null(^"Engine9_Compartments")
-	if rig == null:
-		return                       # the shell's fused wheels go down with the body
-	for i in range(4):
-		var w := rig.get_node_or_null("Steer_" + WHEEL_IDS[i]) as Node3D
-		if w == null:
-			continue
-		if not _wheel_rest_y.has(w):
-			_wheel_rest_y[w] = w.position.y
-		var at := _wheel_local(i)
-		var body_dy := _sag.z + at.x * sin(_sag.y) - at.z * sin(_sag.x)
-		var flat := clampf(_tire_drop[i] / TIRE_DROP_M, 0.0, 1.2)
-		w.position.y = float(_wheel_rest_y[w]) - _tire_drop[i] - body_dy
-		w.scale = Vector3(1.0 + 0.13 * flat, 1.0 - 0.14 * flat, 1.0)
+	_pose_suspension_wheels(_susp_pitch_out + _jolt.x + _sag.x, _susp_roll_out + _jolt.y + _sag.y, _susp_heave_out + _tank_ride_height_m + _sag.z)
 
 
 # Paint

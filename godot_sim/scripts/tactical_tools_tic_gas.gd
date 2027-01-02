@@ -1,19 +1,20 @@
 class_name TacticalToolsController
 extends CanvasLayer
-## V11-G3 TACTICAL FIREFIGHTING INSTRUMENTATION:
-##   1. Handheld FLIR K65 / MSA Fire-Service Thermal Imaging Camera (TIC)
+## V11-G3 / V17 TACTICAL FIREFIGHTING INSTRUMENTATION:
+##   1. Handheld FLIR K65 / MSA Fire-Service Thermal Imaging Camera (TIC) — NFPA 1801 TI Basic Plus
 ##      - Mode 0: OFF (0.00 ms GPU/CPU cost)
 ##      - Mode 1: HANDHELD PIP CORNER SCREEN (ruggedized yellow/black FLIR K65 housing at bottom-right)
 ##      - Mode 2: FULLSCREEN THERMAL VISOR (full-screen NFPA 1801 TI Basic Plus thermal overlay)
-##      - Live NFPA telemetry: center spot reticle + spot temperature (68F..1,420F), vertical
-##        150F..1200F color bar with live marker, battery gauge, FLIR K65 • PF&R E9 header,
-##        pulsing "CONCEALED HOTSPOT DETECTED" warning for concealed attic fires behind drywall,
-##        and 8-slot dynamic 3D->UV world heat-source projection (attic/room fire cells, patients,
-##        burning vehicles) straight through walls and blinding black smoke!
-##   2. Portable MSA Altair 4XR 4-Gas Combustible Detector (LEL% / CO / O2 / H2S)
+##      - Authentic TI Basic Plus thresholds: grayscale 0–150 C, yellow 150–300 C, orange 300–450 C, bright red > 450 C
+##      - Live NFPA telemetry: center spot reticle + spot temperature (°F & °C) reading live CFAST gas layer /
+##        ceiling jet / fire seat / attic & wall-void overhaul hotspots / 33–37 C warm human signatures through
+##        zero-visibility black smoke, vertical 0–650 C color bar with live marker, battery gauge, auto-NUC badge,
+##        pulsing concealed/overhaul hotspot alerts, and 8-slot dynamic 3D->UV world heat-source projection!
+##   2. Portable MSA Altair 4XR 4-Gas Detector (O2% / CO ppm / LEL% / HCN ppm + H2S compat)
 ##      - Auto-surfaces whenever a BOEC Natural Gas Leak (`gas_leak`) call is active, or toggled manually
-##      - Live distance/smoke-based LEL% (0..85%, ALARM > 10% LEL!), CO (0..1,999 ppm), O2 (20.9..7.5%), H2S (0 ppm)
-##      - V15S: at a structure fire CO and O2 are the burning room's own gas (FireZoneDynamics), at the height of the meter
+##      - Live O2 (20.9..7.5%), CO (0..1,999 ppm), LEL (0..100% — natural-gas leaks & pre-backdraft pyrolysis
+##        fuel-rich gas surges!), and HCN (0..200 ppm from FireZoneDynamics)
+##      - Authentic OSHA / NIOSH / PF&R alarm thresholds: O2 < 19.5%, CO >= 35 / 200 ppm, LEL >= 10%, HCN >= 4.7 ppm
 ##      - Spawns physical NW Natural Gas Meter & Brass Quarter-Turn Curb Shutoff Valve at incident edge
 ##      - Interactive `[E] Shut Off NW Natural Gas Main Valve` rotates brass valve 90 deg closed,
 ##        stops LEL alarm (LEL -> 0%), and emits `gas_leak_mitigated(address)`.
@@ -36,19 +37,40 @@ const TIC_SHADER_PATH: String = "res://shaders/thermal_tic_overlay.gdshader"
 const MAX_HEAT_SPOTS: int = 8
 const AMBIENT_TEMP_F: float = 68.0
 const MAX_TEMP_F: float = 1420.0
+const TI_SCALE_MIN_C: float = 0.0                # NFPA 1801 TI Basic Plus scale floor (0 C / 32 F)
+const TI_GRAYSCALE_MAX_C: float = 150.0          # 0–150 C: crisp white-hot monochrome grayscale
+const TI_YELLOW_MAX_C: float = 300.0             # 150–300 C: bright NFPA yellow
+const TI_ORANGE_MAX_C: float = 450.0             # 300–450 C: vivid NFPA orange (> 450 C: bright red)
+const TI_SCALE_MAX_C: float = 650.0              # Vertical color bar upper anchor (650 C / 1202 F)
+const VICTIM_TEMP_MIN_C: float = 33.0            # Warm human thermal signature floor (33 C / 91.4 F)
+const VICTIM_TEMP_MAX_C: float = 37.5            # Warm human thermal signature ceiling (37.5 C / 99.5 F)
 const VICTIM_LABEL_RANGE_M: float = 24.0
 const VICTIM_SHAPE_RANGE_M: float = 45.0
 const PIP_SAMPLE_RECT := Vector4(0.24, 0.22, 0.52, 0.56)
 const GAS_VALVE_INTERACT_RANGE_M: float = 4.5
-const GAS_ALARM_LEL_THRESHOLD: float = 10.0
-const GAS_ALARM_CO_THRESHOLD: float = 35.0
-const GAS_ALARM_O2_THRESHOLD: float = 19.5
-const GAS_HIGH_ALARM_LEL: int = 50
+const GAS_ALARM_LEL_THRESHOLD: float = 10.0      # OSHA 10% LEL Low Combustible Alarm (>= 10% LEL)
+const GAS_STEL_LEL: float = 20.0                 # MSA High LEL Explosive Warning (>= 20% LEL)
+const GAS_HIGH_ALARM_LEL: int = 50               # Critical Explosive Atmosphere (>= 50% LEL)
+const GAS_ALARM_CO_THRESHOLD: float = 35.0       # NIOSH/OSHA TWA Low Alarm (>= 35 ppm)
+const GAS_ALARM_CO_STEL: float = 200.0           # NIOSH Ceiling / STEL High Alarm (>= 200 ppm)
+const GAS_ALARM_CO_IDLH: float = 1200.0          # NIOSH IDLH Critical (>= 1,200 ppm)
+const GAS_ALARM_O2_THRESHOLD: float = 19.5       # OSHA Oxygen-Deficient Low Alarm (< 19.5%)
+const GAS_ALARM_O2_IDLH: float = 16.0            # Severe Hypoxia IDLH (< 16.0%)
+const GAS_ALARM_O2_HIGH: float = 23.5            # OSHA Oxygen-Enriched High Alarm (> 23.5%)
+const GAS_ALARM_HCN_THRESHOLD: float = 4.7       # NIOSH STEL / PF&R Toxic-Twins HCN Alarm (>= 4.7 ppm)
+const GAS_ALARM_HCN_HIGH: float = 10.0           # OSHA PEL High HCN Alarm (>= 10.0 ppm)
+const GAS_ALARM_HCN_IDLH: float = 50.0           # NIOSH HCN IDLH Critical (>= 50.0 ppm)
+const GAS_HCN_SENSOR_MAX: float = 200.0          # Electrochemical HCN sensor ceiling (ppm)
+const GAS_ALARM_H2S_TWA: float = 10.0            # MSA Low Alarm (10 ppm)
+const GAS_ALARM_H2S_STEL: float = 15.0           # OSHA/NIOSH STEL (15 ppm)
+const GAS_ALARM_H2S_IDLH: float = 100.0          # NIOSH IDLH (100 ppm)
 const GAS_CO_SENSOR_MAX: float = 1999.0          # the ALTAIR 4XR reads CO to 1,999 ppm
 const GAS_FIRE_RANGE_M: float = 12.0
 const GAS_METER_HEIGHT_M: float = 1.15           # clipped to the chest strap
-const GAS_LOWER_LAYER_SHARE: float = 0.12        # smoke mixed into the air under the hot layer
-const GAS_OUTDOOR_SHARE: float = 0.03            # what is left of it a step outside the wall
+const GAS_LOWER_LAYER_SHARE: float = 0.14        # smoke mixed into the air under the hot layer
+const GAS_OUTDOOR_SHARE: float = 0.08            # smoke plume spilling right outside a burning doorway/window
+const NUC_INTERVAL_SEC: float = 28.0             # FLIR K65 periodic VOx microbolometer auto-NUC shutter interval
+const NUC_DURATION_SEC: float = 0.36             # Mechanical NUC shutter calibration pulse duration
 # Meter readout colours, all 6:1 or better on its slate screen
 const GAS_COL_CRITICAL := Color("ff6b6b")
 const GAS_COL_WARNING := Color("fbbf24")
@@ -72,10 +94,18 @@ var victim_rescue: Node = null                   # VictimSearchAndRescue
 # Live TIC state
 var tic_mode: int = TicMode.OFF
 var spot_temp_f: float = AMBIENT_TEMP_F
+var spot_temp_c: float = 20.0
+var spot_target_kind: String = "AMBIENT"
+var spot_color_band: String = "GRAYSCALE"
 var max_visible_temp_f: float = AMBIENT_TEMP_F
 var concealed_hotspot_detected: bool = false
+var _overhaul_hotspot_detected: bool = false
 var active_hotspot_count: int = 0
 var battery_pct: float = 94.0
+var _nuc_timer: float = 0.0
+var _nuc_elapsed: float = -1.0
+var _nuc_pulse: float = 0.0
+var _nuc_seed: float = 1.0
 
 # Live 4-Gas Detector & Gas Leak state
 var gas_meter_manual_visible: bool = false
@@ -87,7 +117,15 @@ var gas_leak_pos: Vector3 = Vector3.ZERO
 var lel_pct: float = 0.0
 var co_ppm: float = 0.0
 var o2_pct: float = 20.9
+var hcn_ppm: float = 0.0
 var h2s_ppm: float = 0.0
+var pyrolysis_lel_pct: float = 0.0
+var backdraft_lel_surge: bool = false
+var peak_lel_pct: float = 0.0
+var peak_co_ppm: float = 0.0
+var peak_hcn_ppm: float = 0.0
+var min_o2_pct: float = 20.9
+var gas_alarm_tier: String = "NORMAL"
 ## Ruptured building meters: id -> {"pos", "addr", "valve_pos", "closed", "burning", "node", "pivot", "ring", "ring_mat"}
 var _dynamic_leaks: Dictionary = {}
 var _dynamic_near: bool = false
@@ -106,6 +144,7 @@ var _heat_spots: PackedVector4Array = PackedVector4Array()
 var _custom_heat_sources: Dictionary = {}  # id -> {"pos", "temp_c", "radius_m", "kind", "concealed"}
 var _candidates: Array[Dictionary] = []
 var _victim_marks: Array[Dictionary] = []  # projected body shapes of this frame, drawn by _TicVictimOverlay
+var _concealed_marks: Array[Dictionary] = []  # hidden attic/wall-void/overhaul hotspots highlighted in viewfinder
 
 # Shaders & UI nodes
 var _tic_shader: Shader = null
@@ -141,9 +180,14 @@ var _pip_concealed_lbl: Label = null
 var _gas_root: PanelContainer = null
 var _gas_led_l: ColorRect = null
 var _gas_led_r: ColorRect = null
+var _gas_lel_hdr: Label = null
+var _gas_co_hdr: Label = null
+var _gas_o2_hdr: Label = null
+var _gas_hcn_hdr: Label = null
 var _gas_lel_val: Label = null
 var _gas_co_val: Label = null
 var _gas_o2_val: Label = null
+var _gas_hcn_val: Label = null
 var _gas_h2s_val: Label = null
 var _gas_alarm_strip: PanelContainer = null
 var _gas_alarm_lbl: Label = null
@@ -161,7 +205,28 @@ var _valve_current_angle: float = 0.0
 # Optional lightweight piezo chirp fallback player (used only if audio_mgr lacks play_gas_meter_chirp)
 var _fallback_chirp_player: AudioStreamPlayer = null
 var _fallback_chirp_wav: AudioStreamWAV = null
+var _fallback_high_alarm_wav: AudioStreamWAV = null
 var _fallback_clunk_wav: AudioStreamWAV = null
+
+
+static func ti_basic_plus_band(temp_c: float) -> String:
+	if temp_c >= TI_ORANGE_MAX_C:
+		return "RED"
+	if temp_c >= TI_YELLOW_MAX_C:
+		return "ORANGE"
+	if temp_c >= TI_GRAYSCALE_MAX_C:
+		return "YELLOW"
+	return "GRAYSCALE"
+
+
+static func ti_basic_plus_color(temp_c: float) -> Color:
+	if temp_c >= TI_ORANGE_MAX_C:
+		return Color(1.0, 0.18, 0.12, 0.98)
+	if temp_c >= TI_YELLOW_MAX_C:
+		return Color(1.0, 0.52, 0.08, 0.98)
+	if temp_c >= TI_GRAYSCALE_MAX_C:
+		return Color(1.0, 0.92, 0.16, 0.98)
+	return Color(0.96, 0.99, 1.0, 0.96)
 
 
 # =============================================================================
@@ -170,8 +235,12 @@ var _fallback_clunk_wav: AudioStreamWAV = null
 
 class _TicReticleOverlay extends Control:
 	var is_pip: bool = false
+	var sample_rect: Vector4 = Vector4(0.0, 0.0, 1.0, 1.0)
 	var spot_temp_f: float = 68.0
 	var concealed: bool = false
+	var nuc_active: bool = false
+	var clock_t: float = 0.0
+	var concealed_marks: Array[Dictionary] = []
 
 	func _draw() -> void:
 		var sz := size
@@ -180,13 +249,78 @@ class _TicReticleOverlay extends Control:
 		var ctr := sz * 0.5
 		var half := 16.0 if is_pip else 26.0
 		var corner := 6.0 if is_pip else 10.0
-		var gap := 4.0 if is_pip else 6.0
-		var arm := 9.0 if is_pip else 14.0
-		var col := Color(1.0, 0.28, 0.20, 0.95) if (spot_temp_f >= 500.0 or concealed) else Color(0.96, 0.99, 1.0, 0.92)
-		var shadow := Color(0.0, 0.0, 0.0, 0.72)
+		var gap := 4.5 if is_pip else 6.5
+		var arm := 10.0 if is_pip else 16.0
+		var temp_c := (spot_temp_f - 32.0) / 1.8
+		var col := Color(0.96, 0.99, 1.0, 0.94)
+		if temp_c >= 450.0:
+			col = Color(1.0, 0.18, 0.12, 0.98)
+		elif temp_c >= 300.0:
+			col = Color(1.0, 0.52, 0.08, 0.96)
+		elif temp_c >= 150.0 or concealed:
+			col = Color(1.0, 0.92, 0.16, 0.96)
+		var frame_col := Color(0.92, 0.96, 1.0, 0.72)
+		var shadow := Color(0.0, 0.0, 0.0, 0.76)
 		var lw := 1.8 if is_pip else 2.2
+		var font := ThemeDB.fallback_font
 
-		# Corner brackets (drawn with crisp dark drop-outline for readability over bright white-hot flames!)
+		# Hidden smoldering attic / wall-void / overhaul hotspot brackets (TI Basic Plus colorized!)
+		if not concealed_marks.is_empty():
+			var pulse := 0.65 + 0.35 * sin(clock_t * 7.5)
+			for hm: Dictionary in concealed_marks:
+				var uv: Vector2 = hm["uv"]
+				var pt := Vector2((uv.x - sample_rect.x) / sample_rect.z, (uv.y - sample_rect.y) / sample_rect.w) * sz
+				if pt.x < 8.0 or pt.x > sz.x - (54.0 if is_pip else 92.0) or pt.y < 8.0 or pt.y > sz.y - 8.0:
+					continue
+				var h_tc: float = float(hm.get("temp_c", 220.0))
+				var h_col := Color(1.0, 0.92, 0.16, 0.95)
+				if h_tc >= 450.0:
+					h_col = Color(1.0, 0.18, 0.12, 0.98)
+				elif h_tc >= 300.0:
+					h_col = Color(1.0, 0.52, 0.08, 0.96)
+				var r_px := clampf(float(hm.get("rad", 0.06)) / sample_rect.w * sz.y * 0.45, 9.0 if is_pip else 14.0, 22.0 if is_pip else 36.0)
+				# Subtle glowing heat pocket halo + pulsing diamond bracket
+				draw_circle(pt, r_px * 0.85, Color(h_col.r, h_col.g, h_col.b, 0.14 * pulse))
+				var d_pts := PackedVector2Array([
+					pt + Vector2(0.0, -r_px),
+					pt + Vector2(r_px, 0.0),
+					pt + Vector2(0.0, r_px),
+					pt + Vector2(-r_px, 0.0),
+					pt + Vector2(0.0, -r_px),
+				])
+				draw_polyline(d_pts, shadow, 3.2, true)
+				draw_polyline(d_pts, Color(h_col.r, h_col.g, h_col.b, lerpf(0.68, 1.0, pulse)), 1.6, true)
+				draw_circle(pt, 2.2 if is_pip else 3.0, h_col)
+				if font != null:
+					var tag_kind := str(hm.get("tag", "VOID"))
+					var h_lbl := ("%s %d°C" % [tag_kind, roundi(h_tc)]) if not is_pip else ("%d°C" % roundi(h_tc))
+					var fsz := 9 if is_pip else 11
+					var tw := font.get_string_size(h_lbl, HORIZONTAL_ALIGNMENT_LEFT, -1, fsz).x
+					var lpos := Vector2(clampf(pt.x - tw * 0.5, 6.0, maxf(sz.x - tw - (56.0 if is_pip else 96.0), 6.0)), clampf(pt.y - r_px - 4.0, fsz + 4.0, sz.y - 6.0))
+					draw_string_outline(font, lpos, h_lbl, HORIZONTAL_ALIGNMENT_LEFT, -1, fsz, 3, shadow)
+					draw_string(font, lpos, h_lbl, HORIZONTAL_ALIGNMENT_LEFT, -1, fsz, h_col)
+
+		# FLIR K65 outer viewfinder corner framing brackets (all 4 screen corners)
+		var inset_x := 10.0 if is_pip else 26.0
+		var inset_y := 10.0 if is_pip else 22.0
+		var right_pad := 54.0 if is_pip else 92.0
+		var f_arm := 11.0 if is_pip else 22.0
+		var corners: Array[Array] = [
+			[Vector2(inset_x, inset_y), Vector2(1.0, 1.0)],
+			[Vector2(sz.x - right_pad, inset_y), Vector2(-1.0, 1.0)],
+			[Vector2(inset_x, sz.y - inset_y), Vector2(1.0, -1.0)],
+			[Vector2(sz.x - right_pad, sz.y - inset_y), Vector2(-1.0, -1.0)],
+		]
+		for pass_idx in range(2):
+			var fc := shadow if pass_idx == 0 else frame_col
+			var fw := 3.0 if pass_idx == 0 else 1.4
+			for c_pair: Array in corners:
+				var pt: Vector2 = c_pair[0]
+				var dir: Vector2 = c_pair[1]
+				draw_line(pt, pt + Vector2(dir.x * f_arm, 0.0), fc, fw, true)
+				draw_line(pt, pt + Vector2(0.0, dir.y * f_arm), fc, fw, true)
+
+		# Center FLIR K65 spot-meter corner brackets + crosshairs with dark contrast outline
 		for pass_idx in range(2):
 			var c := shadow if pass_idx == 0 else col
 			var w := (lw + 2.0) if pass_idx == 0 else lw
@@ -195,26 +329,36 @@ class _TicReticleOverlay extends Control:
 					var p := ctr + Vector2(sx * half, sy * half)
 					draw_line(p, p + Vector2(-sx * corner, 0.0), c, w, true)
 					draw_line(p, p + Vector2(0.0, -sy * corner), c, w, true)
-			# Center target hairlines
+			# Center target hairlines + fine spot-meter circle
 			draw_line(ctr + Vector2(-arm, 0.0), ctr + Vector2(-gap, 0.0), c, w, true)
 			draw_line(ctr + Vector2(gap, 0.0), ctr + Vector2(arm, 0.0), c, w, true)
 			draw_line(ctr + Vector2(0.0, -arm), ctr + Vector2(0.0, -gap), c, w, true)
 			draw_line(ctr + Vector2(0.0, gap), ctr + Vector2(0.0, arm), c, w, true)
-		draw_circle(ctr, 2.0 if is_pip else 2.6, col)
+			draw_arc(ctr, 3.6 if is_pip else 5.2, 0.0, TAU, 18, c, 2.6 if pass_idx == 0 else 1.2, true)
+		draw_circle(ctr, 1.6 if is_pip else 2.2, col)
+
+		# Auto-NUC shutter calibration indicator badge (top-left inside corner bracket)
+		if nuc_active:
+			var npos := Vector2(inset_x + 8.0, inset_y + (16.0 if is_pip else 22.0))
+			draw_circle(npos + Vector2(4.0, -4.0), 3.5 if is_pip else 4.5, Color(0.28, 0.96, 0.45, 0.96))
+			if font != null:
+				var fsize := 10 if is_pip else 13
+				draw_string_outline(font, npos + Vector2(12.0, 0.0), "NUC", HORIZONTAL_ALIGNMENT_LEFT, -1, fsize, 3, Color(0.0, 0.0, 0.0, 0.85))
+				draw_string(font, npos + Vector2(12.0, 0.0), "NUC", HORIZONTAL_ALIGNMENT_LEFT, -1, fsize, Color(0.50, 1.0, 0.62))
 
 
-## Human shapes seen through smoke and drywall, with a small temperature marker when close enough to act on.
+## Human shapes seen through smoke and drywall (33-37 C pure white-hot silhouette), with temperature marker in range.
 class _TicVictimOverlay extends Control:
-	const GOLD := Color(1.0, 0.80, 0.34)
-	const BODY := Color(1.0, 0.92, 0.66, 0.94)
-	const CORE := Color(1.0, 0.985, 0.92, 0.96)
+	const HALO := Color(0.84, 0.92, 1.0)
+	const BODY := Color(0.95, 0.97, 0.99, 0.95)
+	const CORE := Color(1.0, 1.0, 1.0, 0.98)
 	## [joint a, joint b, thickness in metres], joints in VictimSearchAndRescue.JOINTS order
 	const BONES: Array = [[1, 2, 0.30], [3, 4, 0.11], [4, 5, 0.09], [6, 7, 0.11], [7, 8, 0.09], [9, 10, 0.15], [10, 11, 0.11], [12, 13, 0.15], [13, 14, 0.11]]
 	const HEAD_R: float = 0.125
 
 	var is_pip: bool = false
 	var sample_rect: Vector4 = Vector4(0.0, 0.0, 1.0, 1.0)
-	var marks: Array[Dictionary] = []          # {"uv": PackedVector2Array, "per_m": float, "label": String}
+	var marks: Array[Dictionary] = []          # {"uv": PackedVector2Array, "per_m": float, "label": String, "fallback": bool}
 
 	func show_marks(m: Array[Dictionary]) -> void:
 		marks = m
@@ -226,14 +370,33 @@ class _TicVictimOverlay extends Control:
 		if size.x < 10.0 or size.y < 10.0:
 			return
 		for m in marks:
+			var px: float = float(m["per_m"]) / sample_rect.w * size.y
+			if bool(m.get("fallback", false)):
+				var c_uv: Vector2 = m["center_uv"]
+				var c_pt := Vector2((c_uv.x - sample_rect.x) / sample_rect.z, (c_uv.y - sample_rect.y) / sample_rect.w) * size
+				var torso_r := clampf(0.24 * px, 5.0, size.y * 0.28)
+				draw_circle(c_pt, torso_r * 1.65, Color(HALO, 0.14))
+				draw_circle(c_pt, torso_r * 1.25, Color(HALO, 0.22))
+				draw_circle(c_pt, torso_r, BODY)
+				draw_circle(c_pt, torso_r * 0.58, CORE)
+				var fpts := PackedVector2Array([c_pt])
+				if bool(m.get("has_head", false)):
+					var h_uv: Vector2 = m["head_uv"]
+					var h_pt := Vector2((h_uv.x - sample_rect.x) / sample_rect.z, (h_uv.y - sample_rect.y) / sample_rect.w) * size
+					var hr := clampf(HEAD_R * px, 3.0, size.y * 0.16)
+					draw_circle(h_pt, hr * 1.45, Color(HALO, 0.20))
+					draw_circle(h_pt, hr, CORE)
+					fpts.append(h_pt)
+				if str(m["label"]) != "":
+					_marker(fpts, px, str(m["label"]))
+				continue
 			var pts := PackedVector2Array()
 			for uv: Vector2 in m["uv"]:
 				pts.append(Vector2((uv.x - sample_rect.x) / sample_rect.z, (uv.y - sample_rect.y) / sample_rect.w) * size)
-			var px: float = float(m["per_m"]) / sample_rect.w * size.y
-			_shape(pts, px * 1.75, Color(GOLD, 0.10))
-			_shape(pts, px * 1.30, Color(GOLD, 0.16))
+			_shape(pts, px * 1.75, Color(HALO, 0.12))
+			_shape(pts, px * 1.30, Color(HALO, 0.20))
 			_shape(pts, px, BODY)
-			_shape(pts, px * 0.55, CORE)
+			_shape(pts, px * 0.58, CORE)
 			if str(m["label"]) != "":
 				_marker(pts, px, str(m["label"]))
 
@@ -249,38 +412,45 @@ class _TicVictimOverlay extends Control:
 		var box := Rect2(pts[0], Vector2.ZERO)
 		for p in pts:
 			box = box.expand(p)
-		box = box.grow(HEAD_R * px + 5.0)
+		box = box.grow(clampf(HEAD_R * px + 5.0, 8.0, 48.0))
 		var arm := 6.0 if is_pip else 10.0
 		for c: Vector2 in [Vector2(0, 0), Vector2(1, 0), Vector2(0, 1), Vector2(1, 1)]:
 			var at := box.position + box.size * c
 			var into := Vector2.ONE - c * 2.0
 			for pass_i in range(2):
-				var col := Color(0.0, 0.0, 0.0, 0.6) if pass_i == 0 else Color(1.0, 0.90, 0.50, 0.9)
-				var w := 3.0 if pass_i == 0 else 1.4
+				var col := Color(0.0, 0.0, 0.0, 0.65) if pass_i == 0 else Color(0.92, 0.98, 1.0, 0.95)
+				var w := 3.0 if pass_i == 0 else 1.5
 				draw_line(at, at + Vector2(into.x * arm, 0.0), col, w)
 				draw_line(at, at + Vector2(0.0, into.y * arm), col, w)
 		var font := ThemeDB.fallback_font
 		if font == null:
 			return
-		var fsize := 10 if is_pip else 14
+		var fsize := 10 if is_pip else 13
 		var tw := font.get_string_size(text, HORIZONTAL_ALIGNMENT_LEFT, -1, fsize).x
 		var at := Vector2(clampf(box.get_center().x - tw * 0.5, 4.0, maxf(size.x - tw - 4.0, 4.0)), clampf(box.position.y - 5.0, fsize + 2.0, size.y - 4.0))
-		draw_string_outline(font, at, text, HORIZONTAL_ALIGNMENT_LEFT, -1, fsize, 4, Color(0.0, 0.0, 0.0, 0.8))
-		draw_string(font, at, text, HORIZONTAL_ALIGNMENT_LEFT, -1, fsize, Color(1.0, 0.95, 0.72))
+		draw_string_outline(font, at, text, HORIZONTAL_ALIGNMENT_LEFT, -1, fsize, 4, Color(0.0, 0.0, 0.0, 0.85))
+		draw_string(font, at, text, HORIZONTAL_ALIGNMENT_LEFT, -1, fsize, Color(0.96, 0.99, 1.0))
 
 
 class _NfpaTempBar extends Control:
 	var spot_temp_f: float = 68.0
 	var is_pip: bool = false
 
+	# Authentic NFPA 1801 TI Basic Plus vertical scale (0 C bottom -> 650 C top):
+	#   0.000 - 0.231 (0–150 C):   Crisp white-hot monochrome grayscale
+	#   0.231 - 0.462 (150–300 C): Bright NFPA yellow alert band
+	#   0.462 - 0.692 (300–450 C): Vivid glowing NFPA orange band
+	#   0.692 - 1.000 (> 450 C):   Intense bright NFPA red flame alert band
 	const BAR_STOPS := [
-		[0.00, Color(0.06, 0.10, 0.18)],
-		[0.24, Color(0.45, 0.49, 0.55)],
-		[0.42, Color(0.92, 0.94, 0.96)],
-		[0.54, Color(1.00, 0.92, 0.16)],  # 500 F+ Yellow
-		[0.74, Color(1.00, 0.42, 0.04)],  # 750 F+ Orange
-		[0.90, Color(0.94, 0.05, 0.04)],  # 1000 F+ Crimson Red
-		[1.00, Color(1.00, 0.14, 0.10)],  # 1200 F+
+		[0.000, Color(0.04, 0.045, 0.05)],  # 0 C (32 F) Cold black
+		[0.115, Color(0.46, 0.47, 0.49)],   # 75 C Mid white-hot gray
+		[0.230, Color(0.98, 0.99, 1.00)],   # 150 C (302 F) Peak white-hot grayscale
+		[0.232, Color(1.00, 0.95, 0.34)],   # 150 C TI Basic Plus Yellow onset
+		[0.460, Color(1.00, 0.88, 0.08)],   # 300 C (572 F) Bright Yellow top
+		[0.463, Color(1.00, 0.60, 0.05)],   # 300 C TI Basic Plus Orange onset
+		[0.690, Color(1.00, 0.34, 0.02)],   # 450 C (842 F) Deep Orange top
+		[0.693, Color(0.98, 0.14, 0.09)],   # 450 C TI Basic Plus Bright Red onset
+		[1.000, Color(1.00, 0.08, 0.06)],   # 650 C+ (1202 F+)
 	]
 
 	func _sample_bar(f: float) -> Color:
@@ -303,38 +473,46 @@ class _NfpaTempBar extends Control:
 		var bar_h := maxf(sz.y - pad_y * 2.0, 20.0)
 
 		# Dark recessed frame behind bar
-		draw_rect(Rect2(bar_x - 2.0, pad_y - 2.0, bar_w + 4.0, bar_h + 4.0), Color(0.03, 0.04, 0.06, 0.86), true)
+		draw_rect(Rect2(bar_x - 2.0, pad_y - 2.0, bar_w + 4.0, bar_h + 4.0), Color(0.03, 0.04, 0.06, 0.88), true)
 
-		# Smooth NFPA vertical gradient (bottom = 150F, top = 1200F)
-		var segs := 28
+		# Smooth NFPA 1801 TI Basic Plus vertical gradient (bottom = 0 C / 32 F, top = 650 C / 1202 F)
+		var segs := 40
 		var seg_h := bar_h / float(segs)
 		for i in range(segs):
 			var frac := float(i) / float(segs - 1)
 			var y := pad_y + bar_h - (float(i) + 1.0) * seg_h
 			draw_rect(Rect2(bar_x, y, bar_w, seg_h + 0.6), _sample_bar(frac), true)
 
-		draw_rect(Rect2(bar_x, pad_y, bar_w, bar_h), Color(0.85, 0.90, 0.95, 0.72), false, 1.0)
+		draw_rect(Rect2(bar_x, pad_y, bar_w, bar_h), Color(0.88, 0.92, 0.96, 0.78), false, 1.0)
 
-		# Scale labels (1200F top, 750F mid, 500F yellow threshold, 150F bottom)
+		# Scale ticks aligned strictly to NFPA 1801 TI Basic Plus thresholds (0 C, 150 C, 300 C, 450 C, 650 C)
 		var font := ThemeDB.fallback_font
 		var fsize := 9 if is_pip else 11
-		var ticks := [[1.0, "1200°"], [0.57, "750°"], [0.33, "500°"], [0.0, "150°"]]
+		var ticks: Array = [[1.0, "650°C"], [0.692, "450°C"], [0.462, "300°C"], [0.231, "150°C"], [0.0, "0°C"]] if not is_pip else [[1.0, "650°"], [0.692, "450°"], [0.462, "300°"], [0.231, "150°"], [0.0, "0°C"]]
 		for tk: Array in ticks:
 			var frac := float(tk[0])
 			var ty := pad_y + bar_h * (1.0 - frac)
-			draw_line(Vector2(bar_x - 4.0, ty), Vector2(bar_x, ty), Color(0.95, 0.97, 1.0, 0.85), 1.2)
+			draw_line(Vector2(bar_x - 4.0, ty), Vector2(bar_x, ty), Color(0.95, 0.97, 1.0, 0.88), 1.2)
 			if font != null:
-				draw_string(font, Vector2(0.0, ty + 3.5), str(tk[1]), HORIZONTAL_ALIGNMENT_RIGHT, bar_x - 6.0, fsize, Color(0.95, 0.97, 1.0, 0.92))
+				draw_string(font, Vector2(0.0, ty + 3.5), str(tk[1]), HORIZONTAL_ALIGNMENT_RIGHT, bar_x - 6.0, fsize, Color(0.95, 0.97, 1.0, 0.94))
 
 		# Live moving temperature caret arrow along left side of bar
-		var norm := clampf((spot_temp_f - 150.0) / (1200.0 - 150.0), 0.0, 1.0)
+		var spot_c := (spot_temp_f - 32.0) / 1.8
+		var norm := clampf((spot_c - 0.0) / (650.0 - 0.0), 0.0, 1.0)
 		var cy := pad_y + bar_h * (1.0 - norm)
 		var tri := PackedVector2Array([
 			Vector2(bar_x - 1.0, cy),
 			Vector2(bar_x - (7.0 if is_pip else 9.0), cy - (4.0 if is_pip else 5.5)),
 			Vector2(bar_x - (7.0 if is_pip else 9.0), cy + (4.0 if is_pip else 5.5)),
 		])
-		draw_colored_polygon(tri, Color(1.0, 0.96, 0.25) if spot_temp_f >= 500.0 else Color.WHITE)
+		var caret_col := Color.WHITE
+		if spot_c >= 450.0:
+			caret_col = Color(1.0, 0.18, 0.12)
+		elif spot_c >= 300.0:
+			caret_col = Color(1.0, 0.52, 0.08)
+		elif spot_c >= 150.0:
+			caret_col = Color(1.0, 0.92, 0.16)
+		draw_colored_polygon(tri, caret_col)
 
 
 class _BatteryIcon extends Control:
@@ -435,15 +613,34 @@ func set_tic_mode(mode: int) -> void:
 	tic_mode = clamped
 	if tic_mode == TicMode.OFF:
 		concealed_hotspot_detected = false
+		_overhaul_hotspot_detected = false
 		active_hotspot_count = 0
 		_victim_marks.clear()
+		_concealed_marks.clear()
 		spot_temp_f = AMBIENT_TEMP_F
+		spot_temp_c = (AMBIENT_TEMP_F - 32.0) / 1.8
+		spot_target_kind = "AMBIENT"
+		spot_color_band = "GRAYSCALE"
+		_nuc_elapsed = -1.0
+		_nuc_pulse = 0.0
+	else:
+		_nuc_timer = 0.0
 	_sync_tic_visibility()
 	tic_mode_changed.emit(tic_mode)
 
 
 func get_tic_mode() -> int:
 	return tic_mode
+
+
+func is_tic_fullscreen() -> bool:
+	return tic_mode == TicMode.FULLSCREEN
+
+
+func trigger_nuc_calibration() -> void:
+	_nuc_timer = 0.0
+	_nuc_elapsed = 0.0
+	_nuc_seed = fmod(_nuc_seed + 1.37, 97.0)
 
 
 func register_heat_source(id: String, world_pos: Vector3, temp_c: float, radius_m: float = 0.85,
@@ -470,12 +667,17 @@ func get_tic_telemetry() -> Dictionary:
 		"mode": tic_mode,
 		"spot_temp_f": spot_temp_f,
 		"spot_temp_c": (spot_temp_f - 32.0) / 1.8,
+		"spot_target_kind": spot_target_kind,
+		"spot_color_band": spot_color_band,
 		"max_temp_f": max_visible_temp_f,
 		"concealed_hotspot": concealed_hotspot_detected,
+		"overhaul_hotspot": _overhaul_hotspot_detected,
+		"concealed_marks_count": _concealed_marks.size(),
 		"hotspot_count": active_hotspot_count,
 		"heat_spots": _heat_spots.duplicate(),
 		"battery_pct": battery_pct,
 		"victims_in_view": _victim_marks.size(),
+		"nuc_active": _nuc_pulse > 0.01,
 	}
 
 
@@ -503,6 +705,7 @@ func is_gas_meter_visible() -> bool:
 func start_gas_leak_incident(world_pos: Vector3, address: String = "") -> Node3D:
 	gas_leak_active = true
 	gas_valve_closed = false
+	peak_lel_pct = 0.0
 	gas_leak_pos = world_pos
 	gas_leak_address = address if not address.is_empty() else (
 		world_data.find_nearest_street(world_pos.x, world_pos.z) if world_data != null else "SE Portland FMA 09"
@@ -595,8 +798,17 @@ func _settle_if_gas_stopped() -> void:
 	if _any_gas_flowing():
 		return
 	var prev_alarm := gas_alarm_active
-	lel_pct = 0.0
-	gas_alarm_active = co_ppm >= GAS_ALARM_CO_THRESHOLD or o2_pct < GAS_ALARM_O2_THRESHOLD
+	lel_pct = pyrolysis_lel_pct if pyrolysis_lel_pct >= 0.5 else 0.0
+	gas_alarm_active = (
+		lel_pct >= GAS_ALARM_LEL_THRESHOLD
+		or co_ppm >= GAS_ALARM_CO_THRESHOLD
+		or o2_pct < GAS_ALARM_O2_THRESHOLD
+		or o2_pct > GAS_ALARM_O2_HIGH
+		or hcn_ppm >= GAS_ALARM_HCN_THRESHOLD
+		or h2s_ppm >= GAS_ALARM_H2S_TWA
+	)
+	if not gas_alarm_active:
+		gas_alarm_tier = "NORMAL"
 	if prev_alarm != gas_alarm_active:
 		gas_alarm_state_changed.emit(gas_alarm_active, lel_pct)
 	_refresh_gas_meter_ui()
@@ -730,7 +942,15 @@ func get_gas_readings() -> Dictionary:
 		"lel_pct": lel_pct,
 		"co_ppm": co_ppm,
 		"o2_pct": o2_pct,
+		"hcn_ppm": hcn_ppm,
 		"h2s_ppm": h2s_ppm,
+		"pyrolysis_lel_pct": pyrolysis_lel_pct,
+		"backdraft_lel_surge": backdraft_lel_surge,
+		"peak_lel_pct": peak_lel_pct,
+		"peak_co_ppm": peak_co_ppm,
+		"peak_hcn_ppm": peak_hcn_ppm,
+		"min_o2_pct": min_o2_pct,
+		"alarm_tier": gas_alarm_tier,
 		"alarm_active": gas_alarm_active,
 		"gas_leak_active": gas_leak_active,
 		"valve_closed": gas_valve_closed,
@@ -803,8 +1023,20 @@ func update_tic_frame(delta: float, cam_arg: Camera3D = null) -> Dictionary:
 			vp_size = r
 	var aspect := vp_size.x / maxf(vp_size.y, 1.0)
 
-	# Slow realistic battery drain (~0.02%/s)
+	# Slow realistic battery drain (~0.015%/s) + periodic FLIR K65 auto-NUC shutter calibration pulse
 	battery_pct = maxf(18.0, battery_pct - delta * 0.015)
+	_nuc_timer += delta
+	if _nuc_elapsed < 0.0 and _nuc_timer >= NUC_INTERVAL_SEC:
+		trigger_nuc_calibration()
+	if _nuc_elapsed >= 0.0:
+		_nuc_elapsed += delta
+		if _nuc_elapsed >= NUC_DURATION_SEC:
+			_nuc_elapsed = -1.0
+			_nuc_pulse = 0.0
+		else:
+			_nuc_pulse = clampf(_nuc_elapsed / NUC_DURATION_SEC, 0.0, 1.0)
+	else:
+		_nuc_pulse = 0.0
 
 	# Collect all candidate 3D heat sources into _candidates
 	_candidates.clear()
@@ -814,19 +1046,33 @@ func update_tic_frame(delta: float, cam_arg: Camera3D = null) -> Dictionary:
 	_gather_custom_heat_sources()
 	_gather_victim_heat_sources()
 	_victim_marks.clear()
+	_concealed_marks.clear()
 
-	# Project candidates into screen UV space & prioritize concealed attic hotspots + hottest flames/patients
+	# Project candidates into screen UV space & prioritize concealed attic/wall-void overhaul hotspots + victims
 	var chosen_concealed: Array[Dictionary] = []
 	var chosen_general: Array[Dictionary] = []
 	var chosen_victims: Array[Dictionary] = []
 	var best_spot_temp_f := AMBIENT_TEMP_F + sin(_clock * 1.3) * 0.4
+	var best_spot_kind := "AMBIENT"
 	var peak_visible_f := best_spot_temp_f
 	var saw_concealed := false
+	var saw_overhaul := false
 
 	if cam != null and is_instance_valid(cam):
 		var cam_xf := cam.global_transform if cam.is_inside_tree() else cam.transform
 		var cam_pos := cam_xf.origin
 		var cam_fwd := -cam_xf.basis.z
+
+		# 1. Sample live CFAST two-zone gas layer / ceiling jet / attic thermal stratification along center ray!
+		var cfast_spot := _sample_cfast_spot_temp(cam_pos, cam_fwd)
+		if bool(cfast_spot.get("hit", false)):
+			var cfast_f := clampf(float(cfast_spot["temp_c"]) * 1.8 + 32.0, 32.0, MAX_TEMP_F)
+			if cfast_f > best_spot_temp_f:
+				best_spot_temp_f = cfast_f
+				best_spot_kind = str(cfast_spot["kind"])
+			peak_visible_f = maxf(peak_visible_f, cfast_f)
+
+		# 2. Evaluate all projected 3D heat sources (fire seat, concealed attic/wall-void overhaul pockets, victims, vehicles)
 		for src: Dictionary in _candidates:
 			var wpos: Vector3 = src["pos"]
 			var to_src := wpos - cam_pos
@@ -844,17 +1090,32 @@ func update_tic_frame(delta: float, cam_arg: Camera3D = null) -> Dictionary:
 				continue
 
 			var temp_c: float = float(src["temp_c"])
-			var temp_f := clampf(temp_c * 1.8 + 32.0, AMBIENT_TEMP_F, MAX_TEMP_F)
+			var temp_f := clampf(temp_c * 1.8 + 32.0, 32.0, MAX_TEMP_F)
 			var is_concealed: bool = bool(src["concealed"])
 			var kind: String = str(src["kind"])
+			var is_overhaul := (kind == "overhaul_hotspot" or kind == "wall_void" or kind == "attic_void" or kind == "smoldering_void")
+			var is_human := (kind == "victim" or kind == "victim_head" or kind == "patient" or kind == "person")
 			var intensity := _temp_to_thermal_intensity(temp_c, kind, is_concealed)
 			var radius_m: float = float(src["radius_m"])
 			var rad_uv := clampf((radius_m * 0.62) / maxf(dist, 1.4), 0.024, 0.24)
 
-			# Concealed attic fire visibility check (within active TIC viewfinder or facing toward it)
+			# Concealed attic / wall-void / overhaul hotspot visibility check (within active TIC viewfinder)
 			var in_view := _uv_in_active_tic_frame(uv)
-			if is_concealed and in_view and dist < 65.0 and intensity >= 0.48:
-				saw_concealed = true
+			if (is_concealed or is_overhaul) and in_view and dist < 65.0 and intensity >= 0.52:
+				if is_concealed:
+					saw_concealed = true
+				if is_overhaul:
+					saw_overhaul = true
+					saw_concealed = true
+				if _concealed_marks.size() < 6:
+					var htag := "OVERHAUL" if kind == "overhaul_hotspot" else ("WALL VOID" if kind == "wall_void" else ("ATTIC" if kind == "attic_fire" or kind == "attic_void" else "VOID"))
+					_concealed_marks.append({
+						"uv": uv,
+						"rad": rad_uv,
+						"temp_c": temp_c,
+						"tag": htag,
+						"is_overhaul": is_overhaul,
+					})
 
 			if in_view:
 				peak_visible_f = maxf(peak_visible_f, temp_f)
@@ -867,21 +1128,28 @@ func update_tic_frame(delta: float, cam_arg: Camera3D = null) -> Dictionary:
 			var ang_overlap := smoothstep(0.955, 0.996, align) * clampf(1.0 - dist / 55.0, 0.0, 1.0)
 			var spot_w := maxf(overlap, ang_overlap * 0.85)
 			if spot_w > 0.04:
-				# Distance slight atmospheric IR attenuation through dense smoke
-				var smoke_atten := clampf(1.0 - dist * 0.004, 0.72, 1.0)
-				var measured_f := lerpf(AMBIENT_TEMP_F, temp_f * smoke_atten, clampf(spot_w, 0.0, 1.0))
-				best_spot_temp_f = maxf(best_spot_temp_f, measured_f)
+				# Physically accurate atmospheric IR attenuation on delta above ambient (preserves 33-37 C human accuracy!)
+				var smoke_atten := clampf(1.0 - dist * 0.004, 0.78, 1.0)
+				var atten_f := AMBIENT_TEMP_F + (temp_f - AMBIENT_TEMP_F) * smoke_atten
+				var measured_f := lerpf(AMBIENT_TEMP_F, atten_f, clampf(spot_w, 0.0, 1.0))
+				if is_human and ret_d < 0.065 and best_spot_temp_f < 140.0:
+					# Direct reticle lock onto warm human body in cool/smoky room reads crisp 33-37 C cleanly
+					best_spot_temp_f = maxf(best_spot_temp_f, atten_f)
+					best_spot_kind = "VICTIM"
+				elif measured_f > best_spot_temp_f:
+					best_spot_temp_f = measured_f
+					best_spot_kind = _spot_label_for_kind(kind, is_concealed)
 
-			var score := intensity * (1.8 if is_concealed else 1.0) * (1.0 / (0.35 + ret_d * 2.2)) * (1.0 / (1.0 + dist * 0.06))
+			var score := intensity * (2.0 if (is_concealed or is_overhaul) else 1.0) * (1.0 / (0.35 + ret_d * 2.2)) * (1.0 / (1.0 + dist * 0.06))
 			var item := {
 				"uv": uv,
 				"rad": rad_uv,
 				"intensity": intensity,
 				"score": score,
 			}
-			if kind == "victim":
+			if kind == "victim" or kind == "victim_head":
 				chosen_victims.append(item)
-			elif is_concealed:
+			elif is_concealed or is_overhaul:
 				chosen_concealed.append(item)
 			else:
 				chosen_general.append(item)
@@ -891,7 +1159,7 @@ func update_tic_frame(delta: float, cam_arg: Camera3D = null) -> Dictionary:
 	chosen_concealed.sort_custom(func(a: Dictionary, b: Dictionary) -> bool: return float(a["score"]) > float(b["score"]))
 	chosen_general.sort_custom(func(a: Dictionary, b: Dictionary) -> bool: return float(a["score"]) > float(b["score"]))
 
-	# Reserve up to 4 slots for concealed attic fires so room flames never crowd out hidden attic extension!
+	# Reserve up to 4 slots for concealed attic/overhaul hotspots so room flames never crowd out hidden extension!
 	# A victim's torso always gets a slot: nobody is missed because the room around them is burning.
 	var filled := 0
 	for it: Dictionary in chosen_victims:
@@ -926,18 +1194,132 @@ func update_tic_frame(delta: float, cam_arg: Camera3D = null) -> Dictionary:
 
 	# Smooth spot temp response (~140ms thermal detector response time, immediate snap if delta >= 0.08)
 	var blend := clampf(1.0 - exp(-maxf(delta, 0.016) * 14.0), 0.25, 1.0)
-	spot_temp_f = clampf(lerpf(spot_temp_f, best_spot_temp_f, blend), 58.0, MAX_TEMP_F)
+	spot_temp_f = clampf(lerpf(spot_temp_f, best_spot_temp_f, blend), 32.0, MAX_TEMP_F)
+	spot_temp_c = (spot_temp_f - 32.0) / 1.8
+	spot_target_kind = best_spot_kind
+	spot_color_band = ti_basic_plus_band(spot_temp_c)
 	max_visible_temp_f = clampf(peak_visible_f, AMBIENT_TEMP_F, MAX_TEMP_F)
 	concealed_hotspot_detected = saw_concealed
+	_overhaul_hotspot_detected = saw_overhaul
 
 	# Push updated uniforms to active TIC ShaderMaterial
 	var active_mat := _tic_pip_mat if tic_mode == TicMode.PIP else _tic_full_mat
 	if active_mat != null:
 		active_mat.set_shader_parameter("heat_spots", _heat_spots)
 		active_mat.set_shader_parameter("aspect_ratio", aspect)
+		active_mat.set_shader_parameter("nuc_pulse", _nuc_pulse)
+		active_mat.set_shader_parameter("nuc_seed", _nuc_seed)
 
 	_refresh_tic_ui()
 	return get_tic_telemetry()
+
+
+static func _spot_label_for_kind(kind: String, concealed: bool) -> String:
+	match kind:
+		"victim", "victim_head", "patient", "person":
+			return "VICTIM"
+		"overhaul_hotspot":
+			return "OVERHAUL VOID"
+		"wall_void", "smoldering_void":
+			return "WALL VOID"
+		"attic_fire", "attic_void":
+			return "ATTIC VOID" if concealed else "ATTIC FIRE"
+		"room_fire", "dispatch_fire":
+			return "FIRE SEAT"
+		"vehicle_fire":
+			return "VEHICLE FIRE"
+		_:
+			return "HOTSPOT" if concealed else "SURFACE"
+
+
+## Samples the live CFAST two-zone gas layer / ceiling jet / attic temperature along the TIC center sightline.
+func _sample_cfast_spot_temp(cam_pos: Vector3, cam_fwd: Vector3) -> Dictionary:
+	var miss := {"hit": false, "temp_c": 20.0, "kind": "AMBIENT"}
+	if fire_engine == null or not is_instance_valid(fire_engine):
+		return miss
+	if not fire_engine.has_method("get_active_compartment_info") or not fire_engine.has_method("get_vvdc_state"):
+		return miss
+	var info: Dictionary = fire_engine.call("get_active_compartment_info")
+	if not (bool(info.get("active", false)) or bool(info.get("extinguished", false))):
+		return miss
+	var gas: Dictionary = fire_engine.call("get_vvdc_state")
+	if gas.is_empty():
+		var zd: Variant = fire_engine.get("zone_dynamics")
+		if zd is Object and (zd as Object).has_method("get_vvdc_state"):
+			gas = (zd as Object).call("get_vvdc_state")
+	if gas.is_empty():
+		return miss
+
+	var frame: Transform3D = info["frame"]
+	var half: Vector2 = info["half"]
+	var room_h := maxf(float(info.get("ceiling_y", 2.65)) - float(info.get("floor_y", 0.0)), 2.0)
+	var attic_h := 1.6
+	var inv := frame.affine_inverse()
+	var ro := inv * cam_pos
+	var rd := (inv.basis * cam_fwd).normalized()
+
+	# Pure scalar ray-AABB slab intersection against compartment + attic thermal box
+	var bmin := Vector3(-half.x, 0.0, -half.y)
+	var bmax := Vector3(half.x, room_h + attic_h, half.y)
+	var t_enter := -1e9
+	var t_exit := 1e9
+	for axis in range(3):
+		var o_a: float = ro[axis]
+		var d_a: float = rd[axis]
+		var lo: float = bmin[axis]
+		var hi: float = bmax[axis]
+		if absf(d_a) < 1e-6:
+			if o_a < lo or o_a > hi:
+				return miss
+		else:
+			var t0 := (lo - o_a) / d_a
+			var t1 := (hi - o_a) / d_a
+			if t0 > t1:
+				var tmp := t0
+				t0 = t1
+				t1 = tmp
+			t_enter = maxf(t_enter, t0)
+			t_exit = minf(t_exit, t1)
+			if t_enter > t_exit:
+				return miss
+	if t_exit < 0.05 or t_enter > 35.0:
+		return miss
+
+	var t_sample := minf(t_exit * 0.65, 3.8) if t_enter <= 0.0 else lerpf(t_enter, minf(t_exit, t_enter + 4.0), 0.35)
+	var hit_pt := ro + rd * t_sample
+	var y_rel := clampf(hit_pt.y, 0.0, room_h + attic_h)
+	var temp_upper := float(gas.get("temp_upper_c", 20.0))
+	var temp_lower := float(gas.get("temp_lower_c", 20.0))
+	var ceil_jet := float(gas.get("ceiling_jet_c", temp_upper))
+	var surf_c := float(gas.get("surface_temp_c", temp_lower))
+	var attic_c := float(gas.get("attic_temp_c", 20.0))
+	var layer_y := float(gas.get("layer_interface_y", room_h * 0.8))
+
+	var tc := 20.0
+	var kind := "LOWER LAYER"
+	if y_rel > room_h + 0.05 and attic_c > 45.0:
+		# Aiming up into attic void space above ceiling drywall
+		tc = maxf(temp_upper * 0.85, attic_c * 0.82)
+		kind = "ATTIC VOID"
+	elif y_rel >= room_h - 0.35 and maxf(ceil_jet, temp_upper) > 40.0:
+		tc = maxf(ceil_jet, temp_upper)
+		kind = "CEILING JET" if ceil_jet > temp_upper + 15.0 else "GAS LAYER"
+	else:
+		var upper_w := smoothstep(layer_y - 0.25, layer_y + 0.25, y_rel)
+		tc = lerpf(temp_lower, temp_upper, upper_w)
+		if upper_w >= 0.45:
+			kind = "GAS LAYER"
+		elif rd.y < -0.22 and surf_c > tc + 18.0:
+			tc = lerpf(tc, surf_c, 0.65)
+			kind = "FLOOR / FUEL"
+		else:
+			kind = "LOWER LAYER"
+
+	if tc <= 23.0:
+		return miss
+	var dist_atten := clampf(1.0 - maxf(t_enter, 0.0) * 0.005, 0.78, 1.0)
+	tc = 20.0 + (tc - 20.0) * dist_atten
+	return {"hit": true, "temp_c": tc, "kind": kind}
 
 
 func _project_world_to_uv(cam: Camera3D, world_pos: Vector3, vp_size: Vector2) -> Vector2:
@@ -970,23 +1352,33 @@ func _uv_in_active_tic_frame(uv: Vector2) -> bool:
 
 func _temp_to_thermal_intensity(temp_c: float, kind: String, concealed: bool) -> float:
 	if kind == "victim" or kind == "victim_head":
-		# The overlay adds the crisp body, so the halo stays in the palette's golden-white band (two overlapping spots add up)
-		return 0.48 if kind == "victim" else 0.42
+		# Warm 33–37 C human body: unmistakable peak white-hot monochrome (strictly below 0.52 / 150 C yellow threshold!)
+		var body_t := clampf((temp_c - VICTIM_TEMP_MIN_C) / maxf(VICTIM_TEMP_MAX_C - VICTIM_TEMP_MIN_C, 0.5), 0.0, 1.0)
+		return lerpf(0.478, 0.506, body_t) if kind == "victim" else lerpf(0.450, 0.482, body_t)
 	if kind == "patient" or kind == "person":
-		# Warm human body (~37C / 98.6F): unmistakable bright white-hot glow through blinding black smoke!
-		return clampf(0.49 + (temp_c - 34.0) * 0.012, 0.46, 0.56)
-	# Fire / concealed attic / burning vehicle thermal intensity curve matching NFPA 1801 thresholds:
-	#   150C (302F) -> ~0.55 white-hot
-	#   260C (500F) -> ~0.64 NFPA yellow
-	#   400C (752F) -> ~0.78 NFPA orange
-	#   540C (1004F) -> ~0.90 NFPA crimson-red
-	#   750C+ (1380F+) -> 1.00 saturated crimson peak
-	var t_norm := clampf((temp_c - 40.0) / 720.0, 0.0, 1.0)
-	var base := 0.48 + pow(t_norm, 0.78) * 0.52
+		# Warm human body (33–37 C / 91–99 F): crisp white-hot through blinding black smoke
+		return clampf(0.468 + (temp_c - VICTIM_TEMP_MIN_C) * 0.0085, 0.455, 0.508)
+	# Exact NFPA 1801 TI Basic Plus thresholds:
+	#     0 - 150 C (32 - 302 F)  -> 0.06 .. 0.515 (crisp white-hot monochrome grayscale)
+	#   150 - 300 C (302 - 572 F) -> 0.52 .. 0.680 (bright NFPA yellow)
+	#   300 - 450 C (572 - 842 F) -> 0.68 .. 0.840 (vivid NFPA orange)
+	#       > 450 C (> 842 F)     -> 0.84 .. 1.000 (intense bright red)
+	var base := 0.06
+	if temp_c < TI_GRAYSCALE_MAX_C:
+		base = lerpf(0.06, 0.515, clampf((temp_c - TI_SCALE_MIN_C) / (TI_GRAYSCALE_MAX_C - TI_SCALE_MIN_C), 0.0, 1.0))
+	elif temp_c < TI_YELLOW_MAX_C:
+		base = lerpf(0.52, 0.68, (temp_c - TI_GRAYSCALE_MAX_C) / (TI_YELLOW_MAX_C - TI_GRAYSCALE_MAX_C))
+	elif temp_c < TI_ORANGE_MAX_C:
+		base = lerpf(0.68, 0.84, (temp_c - TI_YELLOW_MAX_C) / (TI_ORANGE_MAX_C - TI_YELLOW_MAX_C))
+	else:
+		base = lerpf(0.84, 1.00, clampf((temp_c - TI_ORANGE_MAX_C) / 220.0, 0.0, 1.0))
+	if kind == "overhaul_hotspot" or kind == "wall_void" or kind == "attic_void" or kind == "smoldering_void":
+		# Hidden/exposed overhaul pockets (~180-420 C) show unmistakably in yellow-orange thermal alert!
+		return clampf(maxf(base, 0.60), 0.58, 0.96)
 	if concealed:
 		# Concealed attic fires bleed unmistakably through drywall in yellow/orange/crimson!
-		return clampf(maxf(base, 0.64), 0.62, 0.98)
-	return clampf(base, 0.35, 1.0)
+		return clampf(maxf(base, 0.62), 0.60, 0.96)
+	return clampf(base, 0.06, 1.0)
 
 
 func _gather_fire_engine_heat_sources() -> void:
@@ -1140,7 +1532,7 @@ func _victim_signatures() -> Array:
 
 func _gather_victim_heat_sources() -> void:
 	for s: Dictionary in _victim_signatures():
-		var temp_c := float(s.get("temp_c", 37.0))
+		var temp_c := clampf(float(s.get("temp_c", 36.8)), VICTIM_TEMP_MIN_C, VICTIM_TEMP_MAX_C)
 		_candidates.append({"pos": s["pos"], "temp_c": temp_c, "radius_m": 0.55, "kind": "victim", "concealed": false})
 		var joints: PackedVector3Array = s.get("joints", PackedVector3Array())
 		if not joints.is_empty():
@@ -1148,28 +1540,46 @@ func _gather_victim_heat_sources() -> void:
 
 
 func _project_victims(cam: Camera3D, cam_xf: Transform3D, vp_size: Vector2) -> void:
-	## Body outlines for the overlay. A victim seen in the viewfinder within label range counts as located.
+	## Body outlines for the overlay (33-37 C warm human thermal signatures through zero-visibility black smoke).
+	## A victim seen in the viewfinder within label range counts as located.
 	var inv := cam_xf.affine_inverse()
 	for s: Dictionary in _victim_signatures():
 		var pos: Vector3 = s["pos"]
 		var dist := cam_xf.origin.distance_to(pos)
 		var depth := -(inv * pos).z
-		if dist > VICTIM_SHAPE_RANGE_M or depth < 0.3 or not _uv_in_active_tic_frame(_project_world_to_uv(cam, pos, vp_size)):
+		if dist > VICTIM_SHAPE_RANGE_M or depth < 0.25:
+			continue
+		var center_uv := _project_world_to_uv(cam, pos, vp_size)
+		if not _uv_in_active_tic_frame(center_uv):
 			continue
 		var near := dist <= VICTIM_LABEL_RANGE_M
 		if near and _hud_visible and victim_rescue.has_method("notify_tic_spotted"):
 			victim_rescue.call("notify_tic_spotted", str(s["name"]))
+		var tc_v := clampf(float(s.get("temp_c", 36.8)), VICTIM_TEMP_MIN_C, VICTIM_TEMP_MAX_C)
+		var tf_v := roundi(tc_v * 1.8 + 32.0)
+		var lbl := ""
+		if near:
+			lbl = ("VICTIM %d°F/%d°C" % [tf_v, roundi(tc_v)]) if tic_mode == TicMode.PIP else ("VICTIM %d°F / %.1f°C" % [tf_v, tc_v])
+		var per_m := 0.5 / (tan(deg_to_rad(cam.fov * 0.5)) * maxf(depth, 0.35))
 		var uvs := PackedVector2Array()
-		for j: Vector3 in s.get("joints", PackedVector3Array()):
+		var joints: PackedVector3Array = s.get("joints", PackedVector3Array())
+		for j: Vector3 in joints:
 			if -(inv * j).z < 0.15:
 				break                                # a limb is beside or behind the lens
 			uvs.append(_project_world_to_uv(cam, j, vp_size))
-		if uvs.size() < 15:
-			continue
-		_victim_marks.append({
-			"uv": uvs, "per_m": 0.5 / (tan(deg_to_rad(cam.fov * 0.5)) * depth),
-			"label": "VICTIM ~%d°F" % floori(float(s["temp_c"]) * 1.8 + 32.0) if near else "",
-		})
+		if uvs.size() >= 15:
+			_victim_marks.append({
+				"uv": uvs, "per_m": per_m,
+				"label": lbl, "fallback": false,
+			})
+		else:
+			# Close-range fallback so crawling right next to a victim in zero-vis smoke NEVER hides their thermal body!
+			var has_head := not joints.is_empty() and -(inv * joints[0]).z >= 0.15
+			var head_uv := _project_world_to_uv(cam, joints[0], vp_size) if has_head else center_uv
+			_victim_marks.append({
+				"center_uv": center_uv, "head_uv": head_uv, "has_head": has_head,
+				"per_m": per_m, "label": lbl, "fallback": true,
+			})
 
 
 # =============================================================================
@@ -1210,15 +1620,23 @@ func update_gas_readings(player_pos: Vector3, delta: float) -> Dictionary:
 			leak_co = maxf(leak_co, 95.0 * clampf(1.0 - d_dyn / 14.0, 0.0, 1.0))
 		target_lel = maxf(target_lel, clampf(plume_dyn, 0.0, 100.0))
 
-	# 2. Carbon Monoxide (CO ppm) inside/near active structure fire smoke!
+	# 2. Carbon Monoxide (CO ppm), O2 %, Pyrolysis LEL %, Hydrogen Cyanide (HCN ppm), and trace H2S from active structure fire!
 	var target_co := 0.0
 	var fire_o2 := 20.9
-	var measured := false                            # from the gas model, which has its own oxygen
+	var fire_pyro_lel := 0.0
+	var target_hcn := 0.0
+	var target_h2s := 0.0
+	var fire_bd_surge := false
+	var measured := false                            # from the NIST CFAST gas model (get_vvdc_state / zone_dynamics)
 	if fire_engine != null and is_instance_valid(fire_engine) and fire_engine.has_method("get_vvdc_state") \
 			and fire_engine.has_method("get_active_compartment_info"):
 		var air := _sample_fire_gas(player_pos)
-		target_co = air.x
-		fire_o2 = air.y
+		target_co = float(air["co_ppm"])
+		fire_o2 = float(air["o2_pct"])
+		fire_pyro_lel = float(air["pyrolysis_lel"])
+		target_hcn = float(air["hcn_ppm"])
+		target_h2s = float(air["h2s_ppm"])
+		fire_bd_surge = bool(air["backdraft_surge"])
 		measured = true
 	elif fire_engine != null and is_instance_valid(fire_engine) and fire_engine.has_method("get_fire_status"):
 		var st: Dictionary = fire_engine.call("get_fire_status")
@@ -1228,10 +1646,14 @@ func update_gas_readings(player_pos: Vector3, delta: float) -> Dictionary:
 			var active_cells := float(st.get("active_cells", 0))
 			var fire_scale := clampf(0.35 + active_cells / 14.0, 0.35, 1.0)
 			if d_fire < 32.0:
-				# Inside active smoke (<12m): climbs into 120..450 ppm!
+				# Inside active smoke (<12m): climbs into 120..450 ppm CO and 4.7..18 ppm HCN!
 				var smoke_p := clampf(1.0 - (d_fire / 32.0), 0.0, 1.0)
 				var interior_boost := 1.0 + smoothstep(14.0, 5.5, d_fire) * 0.65
 				target_co = clampf(pow(smoke_p, 1.25) * 285.0 * fire_scale * interior_boost, 0.0, 450.0)
+				target_hcn = clampf(target_co * 0.032, 0.0, 35.0)
+				if bool(st.get("backdraft_primed", false)) and d_fire < 12.0:
+					fire_pyro_lel = clampf((1.0 - d_fire / 12.0) * 48.0, 12.0, 65.0)
+					fire_bd_surge = true
 	elif dispatch_manager != null and is_instance_valid(dispatch_manager):
 		var call_var: Variant = dispatch_manager.get("active_call")
 		if typeof(call_var) == TYPE_DICTIONARY:
@@ -1241,23 +1663,25 @@ func update_gas_readings(player_pos: Vector3, delta: float) -> Dictionary:
 				var df := player_pos.distance_to(fpos)
 				if df < 24.0:
 					target_co = clampf(pow(1.0 - df / 24.0, 1.3) * 260.0, 0.0, 320.0)
+					target_hcn = clampf(target_co * 0.028, 0.0, 22.0)
 
+	pyrolysis_lel_pct = fire_pyro_lel
+	backdraft_lel_surge = fire_bd_surge
+	var leak_only_lel := target_lel
+	target_lel = maxf(target_lel, fire_pyro_lel)
 	var displacing_co := leak_co if measured else maxf(target_co, leak_co)
 	target_co = maxf(target_co, leak_co)
 
 	# 3. Oxygen (O2%): displaced by a gas plume (20.9% down to 18.8%), or burned up in the fire room, whichever is lower
-	var displacement := clampf((displacing_co / 450.0) * 1.65 + (target_lel / 85.0) * 1.55, 0.0, 2.1)
+	var displacement := clampf((displacing_co / 450.0) * 1.65 + (leak_only_lel / 85.0) * 1.55, 0.0, 2.1)
 	var target_o2 := minf(clampf(20.9 - displacement, 18.8, 20.9), fire_o2)
 
-	# 4. H2S stays 0 ppm for standard Portland natural gas / structural smoke
-	var target_h2s := 0.0
-
-	# Smooth electrochemical/catalytic sensor lag (fast purge when shut off!)
+	# Smooth electrochemical/catalytic sensor lag (fast purge when gas shut off!)
 	var flowing := _any_gas_flowing()
-	var shut_off := not flowing and (gas_valve_closed or not _dynamic_leaks.is_empty())
-	var lel_rate := 5.5 if shut_off else 2.8
+	var shut_off := not flowing and (gas_valve_closed or not _dynamic_leaks.is_empty()) and fire_pyro_lel < 0.5
+	var lel_rate := 5.5 if shut_off else (4.2 if fire_bd_surge else 2.8)
 	var k_lel := clampf(1.0 - exp(-dt * lel_rate), 0.0, 1.0)
-	var k_gas := clampf(1.0 - exp(-dt * 2.4), 0.0, 1.0)
+	var k_gas := clampf(1.0 - exp(-dt * 2.6), 0.0, 1.0)
 	lel_pct = lerpf(lel_pct, target_lel, k_lel)
 	if shut_off and lel_pct < 0.25:
 		lel_pct = 0.0
@@ -1265,21 +1689,50 @@ func update_gas_readings(player_pos: Vector3, delta: float) -> Dictionary:
 	if co_ppm < 0.5 and target_co <= 0.0:
 		co_ppm = 0.0
 	o2_pct = lerpf(o2_pct, target_o2, k_gas)
+	hcn_ppm = lerpf(hcn_ppm, target_hcn, k_gas)
+	if hcn_ppm < 0.05 and target_hcn <= 0.0:
+		hcn_ppm = 0.0
 	h2s_ppm = lerpf(h2s_ppm, target_h2s, k_gas)
+	if h2s_ppm < 0.1 and target_h2s <= 0.0:
+		h2s_ppm = 0.0
 
+	peak_lel_pct = maxf(peak_lel_pct, lel_pct)
+	peak_co_ppm = maxf(peak_co_ppm, co_ppm)
+	peak_hcn_ppm = maxf(peak_hcn_ppm, hcn_ppm)
+	min_o2_pct = minf(min_o2_pct, o2_pct)
+
+	# Authentic OSHA / NIOSH / PF&R TWA, STEL, and IDLH alarm evaluation
+	# Thresholds: O2 < 19.5%, CO >= 35 / 200 ppm, LEL >= 10%, HCN >= 4.7 ppm (+ H2S >= 10 ppm)
+	var lel_alarm := (not shut_off and lel_pct >= GAS_ALARM_LEL_THRESHOLD)
+	var co_alarm := (co_ppm >= GAS_ALARM_CO_THRESHOLD)
+	var o2_alarm := (o2_pct < GAS_ALARM_O2_THRESHOLD or o2_pct > GAS_ALARM_O2_HIGH)
+	var hcn_alarm := (hcn_ppm >= GAS_ALARM_HCN_THRESHOLD)
+	var h2s_alarm := (h2s_ppm >= GAS_ALARM_H2S_TWA)
 	var prev_alarm := gas_alarm_active
-	gas_alarm_active = (
-		(not shut_off and lel_pct > GAS_ALARM_LEL_THRESHOLD)
-		or co_ppm >= GAS_ALARM_CO_THRESHOLD
-		or o2_pct < GAS_ALARM_O2_THRESHOLD
-	)
+	gas_alarm_active = lel_alarm or co_alarm or o2_alarm or hcn_alarm or h2s_alarm
+
+	if (not shut_off and lel_pct >= float(GAS_HIGH_ALARM_LEL)) or co_ppm >= GAS_ALARM_CO_IDLH or o2_pct < GAS_ALARM_O2_IDLH or hcn_ppm >= GAS_ALARM_HCN_IDLH or h2s_ppm >= GAS_ALARM_H2S_IDLH:
+		gas_alarm_tier = "IDLH / CRITICAL"
+	elif (not shut_off and lel_pct >= GAS_STEL_LEL) or co_ppm >= GAS_ALARM_CO_STEL or o2_pct < 18.0 or hcn_ppm >= GAS_ALARM_HCN_HIGH or h2s_ppm >= GAS_ALARM_H2S_STEL:
+		gas_alarm_tier = "STEL / HIGH"
+	elif gas_alarm_active:
+		gas_alarm_tier = "TWA / LOW"
+	else:
+		gas_alarm_tier = "NORMAL"
+
 	if gas_alarm_active != prev_alarm:
 		gas_alarm_state_changed.emit(gas_alarm_active, lel_pct)
 
-	# Audio alarm chirp when LEL > 10% (or CO/O2 alarm)
+	# Audio alarm chirp when any OSHA/PF&R threshold is exceeded (cadence scales from Low -> STEL -> IDLH!)
 	if gas_alarm_active:
-		var alarm_norm := clampf(maxf(lel_pct / 60.0, co_ppm / 300.0), 0.25, 1.0)
-		var period := lerpf(0.62, 0.26, alarm_norm)
+		var alarm_norm := clampf(
+			maxf(
+				maxf(lel_pct / 50.0, co_ppm / 250.0),
+				maxf(maxf((19.5 - o2_pct) / 3.5, hcn_ppm / 15.0), h2s_ppm / 20.0)
+			),
+			0.25, 1.0
+		)
+		var period := lerpf(0.62, 0.20, alarm_norm)
 		_chirp_timer += dt
 		if _chirp_timer >= period:
 			_chirp_timer = 0.0
@@ -1291,28 +1744,72 @@ func update_gas_readings(player_pos: Vector3, delta: float) -> Dictionary:
 	return get_gas_readings()
 
 
-## CO (ppm) and O2 (%) at the meter, from the gas in the burning room. The hot layer holds nearly all of it; below the layer
-## and outside the walls it is thinned with fresh air, down to nothing 12 m away. Stays live after knockdown, until it clears.
-func _sample_fire_gas(player_pos: Vector3) -> Vector2:
-	var clean := Vector2(0.0, 20.9)
+## O2 (%), CO (ppm), pyrolysis LEL (%), HCN (ppm), and trace synthetic H2S (ppm) at chest height, pulled directly
+## from FirePropagationEngine.get_vvdc_state() / FireZoneDynamics. Hot upper layer holds peak concentration; below the
+## neutral plane and outside walls it thins with fresh air out to 12 m, surging dynamically when a pre-backdraft
+## compartment puffs fuel-rich pyrolysis gases out of openings and cracks!
+func _sample_fire_gas(player_pos: Vector3) -> Dictionary:
+	var clean := {"co_ppm": 0.0, "o2_pct": 20.9, "pyrolysis_lel": 0.0, "hcn_ppm": 0.0, "h2s_ppm": 0.0, "backdraft_surge": false, "in_smoke": false}
 	var info: Dictionary = fire_engine.call("get_active_compartment_info")
 	if not (bool(info.get("active", false)) or bool(info.get("extinguished", false))):
 		return clean
 	var half: Vector2 = info["half"]
 	var local := (info["frame"] as Transform3D).affine_inverse() * player_pos
-	var room_h := float(info["ceiling_y"]) - float(info["floor_y"])
+	var room_h := maxf(float(info.get("ceiling_y", 2.65)) - float(info.get("floor_y", 0.0)), 2.0)
 	var gap := Vector3(maxf(absf(local.x) - half.x, 0.0), maxf(maxf(local.y - room_h, -1.0 - local.y), 0.0), maxf(absf(local.z) - half.y, 0.0)).length()
 	if gap >= GAS_FIRE_RANGE_M:
 		return clean
 	var gas: Dictionary = fire_engine.call("get_vvdc_state")
+	if gas.is_empty():
+		var zd: Variant = fire_engine.get("zone_dynamics")
+		if zd is Object and (zd as Object).has_method("get_vvdc_state"):
+			gas = (zd as Object).call("get_vvdc_state")
+	if gas.is_empty():
+		return clean
+
+	var vent_vel := float(gas.get("vent_velocity_mps", 0.0))
+	var pulse_wave := float(gas.get("pulse_wave", 0.0))
+	var bd_primed := bool(gas.get("backdraft_primed", false))
+	var bd_stage := str(gas.get("backdraft_stage", "NONE"))
+	var stage_s := str(gas.get("stage", ""))
+	var is_vent_starved := bd_primed or stage_s == "VENT_LIMITED_PUMPING" or bd_stage == "INRUSH"
+
 	var share := 0.0
 	if gap <= 0.0:
 		var layer := float(gas.get("layer_interface_y", room_h))
-		share = lerpf(GAS_LOWER_LAYER_SHARE, 1.0, smoothstep(layer - 0.20, layer + 0.20, local.y + GAS_METER_HEIGHT_M))
+		share = lerpf(GAS_LOWER_LAYER_SHARE, 1.0, smoothstep(layer - 0.22, layer + 0.22, local.y + GAS_METER_HEIGHT_M))
 	else:
-		share = GAS_OUTDOOR_SHARE * pow(1.0 - gap / GAS_FIRE_RANGE_M, 2.0)
+		# Doorway/window spill plume strengthens with vent push and pre-backdraft breathing puffs!
+		var puff_boost := maxf(0.0, pulse_wave) * (0.18 if is_vent_starved else 0.07)
+		var spill_base := clampf(GAS_OUTDOOR_SHARE + clampf(vent_vel * 0.025, 0.0, 0.14) + puff_boost, GAS_OUTDOOR_SHARE, 0.36)
+		share = spill_base * pow(1.0 - gap / GAS_FIRE_RANGE_M, 1.75)
+
 	var co := clampf(float(gas.get("co_ppm", 0.0)) * share, 0.0, GAS_CO_SENSOR_MAX)
-	return Vector2(co, clampf(lerpf(20.9, float(gas.get("o2_pct", 20.9)), share), 0.0, 20.9))
+	var o2 := clampf(lerpf(20.9, float(gas.get("o2_pct", 20.9)), share), 7.5, 20.9)
+
+	# Unburned fuel-rich pyrolysis gases (LFL = 0.055 mass fraction in FireZoneDynamics -> 100% LEL!)
+	var fuel_frac := float(gas.get("pyrolysis_fuel_frac", gas.get("fuel_mass_fraction", 0.0)))
+	var pyro := float(gas.get("pyrolysis", 0.0))
+	var raw_pyro_lel := (fuel_frac / 0.055) * 100.0 + pyro * 12.0
+	if is_vent_starved:
+		var surge_wave := 0.85 + 0.25 * maxf(0.0, pulse_wave)
+		raw_pyro_lel = maxf(raw_pyro_lel, 55.0) * surge_wave
+	var pyro_lel := clampf(raw_pyro_lel * share, 0.0, 100.0)
+	if is_vent_starved and gap <= 2.5:
+		pyro_lel = maxf(pyro_lel, clampf((38.0 + 18.0 * maxf(0.0, pulse_wave)) * (1.0 - gap / 4.0), 12.0, 100.0))
+
+	# Live Hydrogen Cyanide (HCN ppm) directly from FireZoneDynamics (PF&R "Toxic Twins": CO + HCN)
+	var hcn := clampf(float(gas.get("hcn_ppm", 0.0)) * share, 0.0, GAS_HCN_SENSOR_MAX)
+
+	# Trace H2S in heavy synthetic furnishings smoke (low wood_ratio, heavy CO)
+	var wood_ratio := float(gas.get("wood_ratio", 0.65))
+	var synth := clampf((0.50 - wood_ratio) / 0.40, 0.0, 1.0)
+	var h2s := clampf(synth * smoothstep(250.0, 1200.0, co) * 12.0, 0.0, 25.0)
+	var bd_surge := is_vent_starved and pyro_lel >= GAS_ALARM_LEL_THRESHOLD
+	return {
+		"co_ppm": co, "o2_pct": o2, "pyrolysis_lel": pyro_lel,
+		"hcn_ppm": hcn, "h2s_ppm": h2s, "backdraft_surge": bd_surge, "in_smoke": share > 0.05,
+	}
 
 
 func _poll_dispatch_for_gas_leak() -> void:
@@ -1369,10 +1866,12 @@ func _emit_gas_alarm_chirp(intensity: float) -> void:
 	if audio_manager != null and is_instance_valid(audio_manager) and audio_manager.has_method("play_gas_meter_chirp"):
 		audio_manager.call("play_gas_meter_chirp", intensity)
 		return
-	if _fallback_chirp_player != null and _fallback_chirp_wav != null and is_inside_tree():
-		_fallback_chirp_player.stream = _fallback_chirp_wav
-		_fallback_chirp_player.volume_db = lerpf(-14.0, -7.5, clampf(intensity, 0.0, 1.0))
-		_fallback_chirp_player.pitch_scale = lerpf(0.96, 1.14, clampf(intensity, 0.0, 1.0))
+	var is_high := (gas_alarm_tier == "IDLH / CRITICAL" or gas_alarm_tier == "STEL / HIGH")
+	var wav := _fallback_high_alarm_wav if (is_high and _fallback_high_alarm_wav != null) else _fallback_chirp_wav
+	if _fallback_chirp_player != null and wav != null and is_inside_tree():
+		_fallback_chirp_player.stream = wav
+		_fallback_chirp_player.volume_db = lerpf(-14.0, -7.0, clampf(intensity, 0.0, 1.0))
+		_fallback_chirp_player.pitch_scale = lerpf(0.96, 1.16, clampf(intensity, 0.0, 1.0))
 		_fallback_chirp_player.play()
 
 
@@ -1741,29 +2240,29 @@ func _build_fullscreen_tic_ui() -> void:
 	_full_reticle.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	_full_root.add_child(_full_reticle)
 
-	# Live digital center spot temperature readout directly below center reticle
+	# Live digital center spot temperature readout (dual °F / °C + live CFAST target tag) directly below center reticle
 	var temp_pill := PanelContainer.new()
-	temp_pill.add_theme_stylebox_override("panel", _style_box(Color(0.03, 0.04, 0.06, 0.80), Color(1.0, 1.0, 1.0, 0.38), 1, 5, 4))
+	temp_pill.add_theme_stylebox_override("panel", _style_box(Color(0.03, 0.04, 0.06, 0.84), Color(1.0, 1.0, 1.0, 0.42), 1, 5, 4))
 	temp_pill.set_anchors_preset(Control.PRESET_CENTER)
-	temp_pill.offset_left = -56
-	temp_pill.offset_right = 56
+	temp_pill.offset_left = -124
+	temp_pill.offset_right = 124
 	temp_pill.offset_top = 34
 	temp_pill.offset_bottom = 66
 	temp_pill.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	_full_root.add_child(temp_pill)
 
 	_full_temp_lbl = Label.new()
-	_full_temp_lbl.text = "68°F"
+	_full_temp_lbl.text = "68°F / 20°C"
 	_full_temp_lbl.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	_full_temp_lbl.add_theme_font_size_override("font_size", 18)
+	_full_temp_lbl.add_theme_font_size_override("font_size", 15)
 	_full_temp_lbl.add_theme_color_override("font_color", Color(0.96, 0.98, 1.0))
 	temp_pill.add_child(_full_temp_lbl)
 
-	# Right-side vertical NFPA 150F..1200F color temperature bar
+	# Right-side vertical NFPA 1801 TI Basic Plus color temperature bar (0 C .. 650 C)
 	_full_temp_bar = _NfpaTempBar.new()
 	_full_temp_bar.is_pip = false
 	_full_temp_bar.set_anchors_preset(Control.PRESET_CENTER_RIGHT)
-	_full_temp_bar.offset_left = -82
+	_full_temp_bar.offset_left = -90
 	_full_temp_bar.offset_right = -18
 	_full_temp_bar.offset_top = -170
 	_full_temp_bar.offset_bottom = 170
@@ -1846,6 +2345,7 @@ func _build_pip_tic_ui() -> void:
 
 	_pip_reticle = _TicReticleOverlay.new()
 	_pip_reticle.is_pip = true
+	_pip_reticle.sample_rect = PIP_SAMPLE_RECT
 	_pip_reticle.set_anchors_preset(Control.PRESET_FULL_RECT)
 	_pip_reticle.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	screen_wrap.add_child(_pip_reticle)
@@ -1853,28 +2353,28 @@ func _build_pip_tic_ui() -> void:
 	_pip_temp_bar = _NfpaTempBar.new()
 	_pip_temp_bar.is_pip = true
 	_pip_temp_bar.set_anchors_preset(Control.PRESET_RIGHT_WIDE)
-	_pip_temp_bar.offset_left = -50
+	_pip_temp_bar.offset_left = -54
 	_pip_temp_bar.offset_right = -2
 	_pip_temp_bar.offset_top = 4
 	_pip_temp_bar.offset_bottom = -4
 	_pip_temp_bar.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	screen_wrap.add_child(_pip_temp_bar)
 
-	# Live digital spot temp pill inside bottom-center of PIP screen
+	# Live digital dual spot temp pill (°F / °C) inside bottom-center of PIP screen
 	var pip_temp_bg := PanelContainer.new()
-	pip_temp_bg.add_theme_stylebox_override("panel", _style_box(Color(0.03, 0.04, 0.06, 0.82), Color(1.0, 1.0, 1.0, 0.35), 1, 4, 2))
+	pip_temp_bg.add_theme_stylebox_override("panel", _style_box(Color(0.03, 0.04, 0.06, 0.84), Color(1.0, 1.0, 1.0, 0.38), 1, 4, 2))
 	pip_temp_bg.set_anchors_preset(Control.PRESET_CENTER_BOTTOM)
-	pip_temp_bg.offset_left = -44
-	pip_temp_bg.offset_right = 44
+	pip_temp_bg.offset_left = -66
+	pip_temp_bg.offset_right = 50
 	pip_temp_bg.offset_top = -28
 	pip_temp_bg.offset_bottom = -4
 	pip_temp_bg.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	screen_wrap.add_child(pip_temp_bg)
 
 	_pip_temp_lbl = Label.new()
-	_pip_temp_lbl.text = "68°F"
+	_pip_temp_lbl.text = "68°F / 20°C"
 	_pip_temp_lbl.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	_pip_temp_lbl.add_theme_font_size_override("font_size", 14)
+	_pip_temp_lbl.add_theme_font_size_override("font_size", 12)
 	_pip_temp_lbl.add_theme_color_override("font_color", Color(0.96, 0.99, 1.0))
 	pip_temp_bg.add_child(_pip_temp_lbl)
 
@@ -1899,15 +2399,15 @@ func _build_pip_tic_ui() -> void:
 
 
 func _build_gas_meter_ui() -> void:
-	# Compact ruggedized yellow MSA Altair 4XR clipped neatly on left margin below SimHUD telemetry card
+	# Compact ruggedized yellow MSA Altair 4XR clipped neatly at bottom-left (zero overlap with top-left cards!)
 	_gas_root = PanelContainer.new()
 	_gas_root.name = "MSA_Altair_4XR_GasMeter"
 	_gas_root.add_theme_stylebox_override("panel", _style_box(Color(0.95, 0.77, 0.07, 0.97), Color(0.10, 0.11, 0.13, 1.0), 4, 14, 7))
-	_gas_root.set_anchors_preset(Control.PRESET_TOP_LEFT)
+	_gas_root.set_anchors_preset(Control.PRESET_BOTTOM_LEFT)
 	_gas_root.offset_left = 14
-	_gas_root.offset_top = 192
-	_gas_root.offset_right = 274
-	_gas_root.offset_bottom = 368
+	_gas_root.offset_right = 278
+	_gas_root.offset_top = -204
+	_gas_root.offset_bottom = -16
 	_gas_root.visible = false
 	_gas_root.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	_root.add_child(_gas_root)
@@ -1931,7 +2431,7 @@ func _build_gas_meter_ui() -> void:
 	_gas_led_l = _make_gas_led(top_h)
 
 	var brand := Label.new()
-	brand.text = "MSA ALTAIR 4XR"
+	brand.text = "MSA ALTAIR 4XR • PF&R"
 	brand.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	brand.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	brand.add_theme_font_size_override("font_size", 11)
@@ -1940,7 +2440,7 @@ func _build_gas_meter_ui() -> void:
 
 	_gas_led_r = _make_gas_led(top_h)
 
-	# Recessed Backlit 4-Gas LCD Readout Grid
+	# Recessed Backlit 4-Gas LCD Readout Grid (O2 / CO / LEL / HCN — PF&R Fireground Config!)
 	var lcd := PanelContainer.new()
 	lcd.add_theme_stylebox_override("panel", _style_box(Color(0.05, 0.10, 0.11, 1.0), Color(0.32, 0.45, 0.48, 0.75), 1, 5, 6))
 	lcd.mouse_filter = Control.MOUSE_FILTER_IGNORE
@@ -1953,12 +2453,21 @@ func _build_gas_meter_ui() -> void:
 	grid.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	lcd.add_child(grid)
 
-	_gas_lel_val = _make_gas_cell(grid, "LEL", "0%")
-	_gas_co_val = _make_gas_cell(grid, "CO", "0 ppm")
-	_gas_o2_val = _make_gas_cell(grid, "O2", "20.9%")
-	_gas_h2s_val = _make_gas_cell(grid, "H2S", "0 ppm")
+	var o2_pair := _make_gas_cell_pair(grid, "O2", "20.9%")
+	_gas_o2_hdr = o2_pair[0]
+	_gas_o2_val = o2_pair[1]
+	var co_pair := _make_gas_cell_pair(grid, "CO", "0 ppm")
+	_gas_co_hdr = co_pair[0]
+	_gas_co_val = co_pair[1]
+	var lel_pair := _make_gas_cell_pair(grid, "LEL", "0%")
+	_gas_lel_hdr = lel_pair[0]
+	_gas_lel_val = lel_pair[1]
+	var hcn_pair := _make_gas_cell_pair(grid, "HCN", "0.0 ppm")
+	_gas_hcn_hdr = hcn_pair[0]
+	_gas_hcn_val = hcn_pair[1]
+	_gas_h2s_val = _gas_hcn_val
 
-	# Flashing LEL / CO / O2 Alarm Banner
+	# Flashing LEL / CO / O2 / HCN Alarm Banner
 	_gas_alarm_strip = PanelContainer.new()
 	_gas_alarm_strip.add_theme_stylebox_override("panel", _style_box(Color(0.75, 0.06, 0.04, 0.96), Color(1.0, 0.40, 0.25, 1.0), 1, 4, 3))
 	_gas_alarm_strip.visible = false
@@ -1966,7 +2475,7 @@ func _build_gas_meter_ui() -> void:
 	vb.add_child(_gas_alarm_strip)
 
 	_gas_alarm_lbl = Label.new()
-	_gas_alarm_lbl.text = "ALARM > 10% LEL"
+	_gas_alarm_lbl.text = "ALARM >= 10% LEL"
 	_gas_alarm_lbl.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	_gas_alarm_lbl.add_theme_font_size_override("font_size", 11)
 	_gas_alarm_lbl.add_theme_color_override("font_color", Color.WHITE)
@@ -2008,6 +2517,10 @@ func _set_gas_led(led: ColorRect, alarm: bool, lit: bool) -> void:
 
 
 func _make_gas_cell(grid: GridContainer, gas_name: String, init_val: String) -> Label:
+	return _make_gas_cell_pair(grid, gas_name, init_val)[1]
+
+
+func _make_gas_cell_pair(grid: GridContainer, gas_name: String, init_val: String) -> Array[Label]:
 	var box := VBoxContainer.new()
 	box.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	box.add_theme_constant_override("separation", 0)
@@ -2025,7 +2538,7 @@ func _make_gas_cell(grid: GridContainer, gas_name: String, init_val: String) -> 
 	val.add_theme_font_size_override("font_size", 15)
 	val.add_theme_color_override("font_color", GAS_COL_SAFE)
 	box.add_child(val)
-	return val
+	return [hdr, val]
 
 
 func _build_fallback_audio() -> void:
@@ -2033,7 +2546,7 @@ func _build_fallback_audio() -> void:
 	_fallback_chirp_player.name = "GasMeterPiezoFallback"
 	add_child(_fallback_chirp_player)
 
-	# Pre-bake authentic 3.1 kHz MSA Altair dual-pulse piezo alarm chirp (110ms)
+	# Pre-bake authentic 3.1 kHz MSA Altair TWA/Low dual-pulse piezo alarm chirp (110ms)
 	var n := int(CHIRP_SAMPLE_RATE * 0.11)
 	var s := PackedFloat32Array()
 	s.resize(n)
@@ -2043,6 +2556,17 @@ func _build_fallback_audio() -> void:
 		var env := minf(1.0, t / 0.003) * minf(1.0, (0.11 - t) / 0.005)
 		s[i] = (sin(TAU * 3120.0 * t) * 0.65 + sin(TAU * 6240.0 * t) * 0.20) * pulse * env * 0.42
 	_fallback_chirp_wav = _make_wav_16bit(s)
+
+	# Pre-bake urgent MSA Altair STEL/IDLH High-Alarm rapid 3.4/2.75 kHz alternating warble (140ms)
+	var nh := int(CHIRP_SAMPLE_RATE * 0.14)
+	var sh := PackedFloat32Array()
+	sh.resize(nh)
+	for i in range(nh):
+		var t := float(i) / float(CHIRP_SAMPLE_RATE)
+		var freq := 3420.0 if (int(t * 28.0) % 2 == 0) else 2740.0
+		var env := minf(1.0, t / 0.003) * minf(1.0, (0.14 - t) / 0.006)
+		sh[i] = (sin(TAU * freq * t) * 0.72 + sin(TAU * freq * 2.0 * t) * 0.18) * env * 0.48
+	_fallback_high_alarm_wav = _make_wav_16bit(sh)
 
 	# Pre-bake brass quarter-turn wrench shutoff clunk (120ms)
 	var n2 := int(CHIRP_SAMPLE_RATE * 0.12)
@@ -2095,28 +2619,30 @@ func _sync_gas_meter_visibility() -> void:
 
 func _refresh_tic_ui() -> void:
 	var tf_int := roundi(spot_temp_f)
-	var temp_str := "%d°F" % tf_int
-	if tf_int >= 1000:
-		temp_str = "%d,%03d°F" % [tf_int / 1000, tf_int % 1000]
-	var temp_col := Color(0.96, 0.99, 1.0)
-	if spot_temp_f >= 1000.0:
-		temp_col = Color(1.0, 0.24, 0.18)
-	elif spot_temp_f >= 750.0:
-		temp_col = Color(1.0, 0.56, 0.12)
-	elif spot_temp_f >= 500.0:
-		temp_col = Color(1.0, 0.92, 0.20)
+	var tc_val := (spot_temp_f - 32.0) / 1.8
+	var tc_int := roundi(tc_val)
+	var tf_str := ("%d,%03d°F" % [tf_int / 1000, tf_int % 1000]) if tf_int >= 1000 else ("%d°F" % tf_int)
+	var temp_str := "%s / %d°C" % [tf_str, tc_int]
+	var full_temp_str := ("%s  •  %s" % [temp_str, spot_target_kind]) if (spot_target_kind != "AMBIENT" and not spot_target_kind.is_empty()) else temp_str
+	var temp_col := ti_basic_plus_color(tc_val)
 
 	var pulse_alpha := 0.58 + 0.42 * sin(_clock * 8.5)
+	var nuc_on := _nuc_pulse > 0.01
 
 	if tic_mode == TicMode.FULLSCREEN:
 		if _full_temp_lbl != null:
-			_full_temp_lbl.text = temp_str
+			_full_temp_lbl.text = full_temp_str
 			_full_temp_lbl.add_theme_color_override("font_color", temp_col)
+		if _full_hdr_lbl != null:
+			_full_hdr_lbl.text = "FLIR K65 • PF&R E9   |   NFPA 1801 TI BASIC+" + ("  [NUC]" if nuc_on else "")
 		if _full_victims != null:
 			_full_victims.show_marks(_victim_marks)
 		if _full_reticle != null:
 			_full_reticle.spot_temp_f = spot_temp_f
 			_full_reticle.concealed = concealed_hotspot_detected
+			_full_reticle.nuc_active = nuc_on
+			_full_reticle.clock_t = _clock
+			_full_reticle.concealed_marks = _concealed_marks
 			_full_reticle.queue_redraw()
 		if _full_temp_bar != null:
 			_full_temp_bar.spot_temp_f = spot_temp_f
@@ -2127,6 +2653,8 @@ func _refresh_tic_ui() -> void:
 		if _full_concealed_banner != null:
 			_full_concealed_banner.visible = concealed_hotspot_detected
 			_full_concealed_banner.modulate.a = pulse_alpha
+			if _full_concealed_lbl != null:
+				_full_concealed_lbl.text = "▲ OVERHAUL HOTSPOT DETECTED — PULL CEILING/WALL ▲" if _overhaul_hotspot_detected else "▲ CONCEALED HOTSPOT DETECTED — CHECK ATTIC ▲"
 	elif tic_mode == TicMode.PIP:
 		if _pip_temp_lbl != null:
 			_pip_temp_lbl.text = temp_str
@@ -2136,6 +2664,9 @@ func _refresh_tic_ui() -> void:
 		if _pip_reticle != null:
 			_pip_reticle.spot_temp_f = spot_temp_f
 			_pip_reticle.concealed = concealed_hotspot_detected
+			_pip_reticle.nuc_active = nuc_on
+			_pip_reticle.clock_t = _clock
+			_pip_reticle.concealed_marks = _concealed_marks
 			_pip_reticle.queue_redraw()
 		if _pip_temp_bar != null:
 			_pip_temp_bar.spot_temp_f = spot_temp_f
@@ -2146,6 +2677,8 @@ func _refresh_tic_ui() -> void:
 		if _pip_concealed_banner != null:
 			_pip_concealed_banner.visible = concealed_hotspot_detected
 			_pip_concealed_banner.modulate.a = pulse_alpha
+			if _pip_concealed_lbl != null:
+				_pip_concealed_lbl.text = "OVERHAUL HOTSPOT — PULL DRYWALL" if _overhaul_hotspot_detected else "CONCEALED HOTSPOT DETECTED"
 
 
 func _refresh_gas_meter_ui() -> void:
@@ -2155,14 +2688,37 @@ func _refresh_gas_meter_ui() -> void:
 	var co_i := roundi(co_ppm)
 	var h2s_i := roundi(h2s_ppm)
 
-	_gas_lel_val.text = "%d%%" % lel_i
-	_gas_co_val.text = "%d ppm" % co_i
 	_gas_o2_val.text = "%.1f%%" % o2_pct
-	_gas_h2s_val.text = "%d ppm" % h2s_i
+	_gas_co_val.text = "%d ppm" % co_i
+	_gas_lel_val.text = "%d%%" % lel_i
+	if _gas_hcn_val != null:
+		_gas_hcn_val.text = ("%.1f ppm" % hcn_ppm) if hcn_ppm < 100.0 else ("%d ppm" % roundi(hcn_ppm))
 
-	_gas_lel_val.add_theme_color_override("font_color", GAS_COL_CRITICAL if lel_pct > GAS_ALARM_LEL_THRESHOLD else (GAS_COL_WARNING if lel_pct > 2.0 else GAS_COL_SAFE))
-	_gas_co_val.add_theme_color_override("font_color", GAS_COL_CRITICAL if co_ppm >= 100.0 else (GAS_COL_WARNING if co_ppm >= GAS_ALARM_CO_THRESHOLD else GAS_COL_SAFE))
-	_gas_o2_val.add_theme_color_override("font_color", GAS_COL_CRITICAL if o2_pct < GAS_ALARM_O2_THRESHOLD else (GAS_COL_WARNING if o2_pct < 20.2 else GAS_COL_SAFE))
+	var o2_crit := (o2_pct < GAS_ALARM_O2_THRESHOLD or o2_pct > GAS_ALARM_O2_HIGH)
+	var co_high := (co_ppm >= GAS_ALARM_CO_STEL)
+	var co_low := (co_ppm >= GAS_ALARM_CO_THRESHOLD)
+	var lel_crit := (lel_pct >= GAS_ALARM_LEL_THRESHOLD)
+	var hcn_high := (hcn_ppm >= GAS_ALARM_HCN_HIGH)
+	var hcn_low := (hcn_ppm >= GAS_ALARM_HCN_THRESHOLD)
+
+	_gas_o2_val.add_theme_color_override("font_color", GAS_COL_CRITICAL if o2_crit else (GAS_COL_WARNING if o2_pct < 20.2 else GAS_COL_SAFE))
+	_gas_co_val.add_theme_color_override("font_color", GAS_COL_CRITICAL if co_high else (GAS_COL_WARNING if co_low else GAS_COL_SAFE))
+	_gas_lel_val.add_theme_color_override("font_color", GAS_COL_CRITICAL if lel_crit else (GAS_COL_WARNING if lel_pct > 2.0 else GAS_COL_SAFE))
+	if _gas_hcn_val != null:
+		_gas_hcn_val.add_theme_color_override("font_color", GAS_COL_CRITICAL if hcn_high else (GAS_COL_WARNING if hcn_low else GAS_COL_SAFE))
+
+	if _gas_o2_hdr != null:
+		_gas_o2_hdr.text = "O2  [LOW!]" if o2_pct < GAS_ALARM_O2_THRESHOLD else ("O2  [HIGH!]" if o2_pct > GAS_ALARM_O2_HIGH else "O2")
+		_gas_o2_hdr.add_theme_color_override("font_color", GAS_COL_CRITICAL if o2_crit else Color("cbd5e1"))
+	if _gas_co_hdr != null:
+		_gas_co_hdr.text = "CO  [STEL!]" if co_high else ("CO  [TWA!]" if co_low else "CO")
+		_gas_co_hdr.add_theme_color_override("font_color", GAS_COL_CRITICAL if co_high else (GAS_COL_WARNING if co_low else Color("cbd5e1")))
+	if _gas_lel_hdr != null:
+		_gas_lel_hdr.text = "LEL [PYRO!]" if backdraft_lel_surge else ("LEL [ALARM!]" if lel_crit else "LEL")
+		_gas_lel_hdr.add_theme_color_override("font_color", GAS_COL_CRITICAL if lel_crit else Color("cbd5e1"))
+	if _gas_hcn_hdr != null:
+		_gas_hcn_hdr.text = "HCN [IDLH!]" if hcn_ppm >= GAS_ALARM_HCN_IDLH else ("HCN [STEL!]" if hcn_low else "HCN")
+		_gas_hcn_hdr.add_theme_color_override("font_color", GAS_COL_CRITICAL if hcn_high else (GAS_COL_WARNING if hcn_low else Color("cbd5e1")))
 
 	var flash_on := fmod(_clock * GAS_STROBE_HZ, 1.0) < 0.55
 	if gas_alarm_active:
@@ -2170,15 +2726,38 @@ func _refresh_gas_meter_ui() -> void:
 		_set_gas_led(_gas_led_r, true, not flash_on)
 		_gas_alarm_strip.visible = true
 		_gas_alarm_strip.modulate.a = 1.0 if flash_on else 0.86      # the text has to stay readable
-		if lel_i >= GAS_HIGH_ALARM_LEL:
+		if backdraft_lel_surge and lel_pct >= GAS_ALARM_LEL_THRESHOLD:
+			_gas_alarm_lbl.text = "PYROLYSIS LEL SURGE (%d%%) — BACKDRAFT!" % lel_i
+		elif lel_i >= GAS_HIGH_ALARM_LEL:
 			_gas_alarm_lbl.text = "HIGH ALARM — EXPLOSIVE! (%d%% LEL)" % lel_i
-		elif lel_pct > GAS_ALARM_LEL_THRESHOLD:
-			_gas_alarm_lbl.text = "ALARM > 10%% LEL (%d%%)" % lel_i
+		elif lel_pct >= GAS_STEL_LEL:
+			_gas_alarm_lbl.text = "LEL HIGH ALARM! (%d%% LEL)" % lel_i
+		elif lel_pct >= GAS_ALARM_LEL_THRESHOLD:
+			_gas_alarm_lbl.text = "ALARM >= 10%% LEL (%d%%)" % lel_i
+		elif hcn_ppm >= GAS_ALARM_HCN_IDLH:
+			_gas_alarm_lbl.text = "HCN IDLH! (%.0f PPM) — SCBA!" % hcn_ppm
+		elif co_ppm >= GAS_ALARM_CO_IDLH:
+			_gas_alarm_lbl.text = "CO IDLH! (%d PPM) — SCBA!" % co_i
+		elif o2_pct < GAS_ALARM_O2_IDLH:
+			_gas_alarm_lbl.text = "O2 IDLH CRITICAL! (%.1f%%)" % o2_pct
+		elif hcn_ppm >= GAS_ALARM_HCN_THRESHOLD:
+			_gas_alarm_lbl.text = "HCN >= 4.7 PPM TOXIC! (%.1f PPM)" % hcn_ppm
+		elif co_ppm >= GAS_ALARM_CO_STEL:
+			_gas_alarm_lbl.text = "CO STEL HIGH ALARM! (%d PPM)" % co_i
+		elif o2_pct < GAS_ALARM_O2_THRESHOLD:
+			_gas_alarm_lbl.text = "O2 LOW <19.5%% (%.1f%%)" % o2_pct
 		elif co_ppm >= GAS_ALARM_CO_THRESHOLD:
-			_gas_alarm_lbl.text = "CO HIGH ALARM! (%d PPM)" % co_i
+			_gas_alarm_lbl.text = "CO TWA ALARM >=35 (%d PPM)" % co_i
+		elif h2s_ppm >= GAS_ALARM_H2S_STEL:
+			_gas_alarm_lbl.text = "H2S STEL ALARM! (%d PPM)" % h2s_i
 		else:
-			_gas_alarm_lbl.text = "O2 LOW ALARM! (%.1f%%)" % o2_pct
-		_gas_status_lbl.text = GAS_SHUTOFF_COPY if _any_gas_flowing() else "EVACUATE / SCBA REQUIRED"
+			_gas_alarm_lbl.text = "GAS ALARM (%d PPM H2S)" % h2s_i
+		if _any_gas_flowing():
+			_gas_status_lbl.text = GAS_SHUTOFF_COPY
+		elif co_low and hcn_low:
+			_gas_status_lbl.text = "TOXIC TWINS CO+HCN • SCBA REQ"
+		else:
+			_gas_status_lbl.text = "OSHA %s • SCBA REQ" % gas_alarm_tier
 		_gas_status_lbl.add_theme_color_override("font_color", GAS_COL_CRITICAL)
 	else:
 		_set_gas_led(_gas_led_l, false, false)

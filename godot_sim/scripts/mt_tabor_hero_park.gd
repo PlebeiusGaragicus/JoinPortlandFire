@@ -15,10 +15,12 @@ const DATA_PATH := "res://data/mt_tabor_park_hero.json"
 const WATER_SHADER := "res://shaders/laurelhurst_pond_water.gdshader"
 
 const PARK_LAYER: int = 1
+const VFX_LAYER: int = 8                    # Layer 4 (1 << 3): visible on main cams, skipped by Engine 9 mirrors (1 | 2)
 const CULL_M: float = 420.0                 # added to each chunk's own radius
 const CULL_MARGIN: float = 25.0
 const CHUNK_M: float = 180.0
 const WATER_CULL_M: float = 1200.0              # never drawn from Station 9 (~1780 m away)
+const PARK_ATMO_CULL_M: float = 140.0       # strict <= 140 m cull for reservoir mist, falling needles/leaves & park birds!
 const LAMP_POOL: int = 6
 const LAMP_RANGE_M: float = 110.0
 const ACTIVE_M: float = 650.0               # beyond this from the park, _process does nothing but one distance test
@@ -42,13 +44,31 @@ var derby_arch_built: bool = false
 var derby_pennant_count: int = 0
 var overlook_world_pos: Vector3 = Vector3.ZERO
 var derby_arch_world_pos: Vector3 = Vector3.ZERO
+var reservoir_mist_active: bool = false
+var fir_needles_active: bool = false
+var park_bird_count: int = 0
 
 var _park_rect: Rect2 = Rect2()
 var _reservoir_rects: Array[Rect2] = []
+var _reservoir_centers: Array[Vector3] = []
 var _lamp_positions: PackedVector3Array = PackedVector3Array()
 var _lamp_lights: Array[OmniLight3D] = []
 var _globe_mats: Array[StandardMaterial3D] = []
 var _lining_mat: StandardMaterial3D
+var _rng: RandomNumberGenerator = RandomNumberGenerator.new()
+var _puff_tex: GradientTexture2D
+var _reservoir_mists: Array[Dictionary] = []
+var _tabor_needles: GPUParticles3D
+var _tabor_leaves: GPUParticles3D
+var _drift_mats: Array[ShaderMaterial] = []
+var _drift_base_flutters: PackedFloat32Array = PackedFloat32Array()
+var _bird_flocks: Array[Dictionary] = []
+var _pennant_mm: MultiMesh
+var _pennant_base_pts: Array[Vector3] = []
+var _derby_frame: Basis = Basis.IDENTITY
+var _live_wind_vec: Vector3 = Vector3(1.2, 0.0, -1.6)
+var _atmo_clock: float = 0.0
+var _in_atmo_range: bool = false
 var _tick: float = 1.0
 var _is_setup: bool = false
 var _was_active: bool = true
@@ -61,6 +81,8 @@ func setup(wd: WorldData, wx: WeatherLightingController) -> void:
 	name = "Mt_Tabor_Hero_Park"
 	world_data = wd
 	weather_ctrl = wx
+	_rng.seed = 1911
+	_puff_tex = _make_puff_texture()
 
 	var data := _load_data()
 	if data.is_empty():
@@ -70,23 +92,40 @@ func setup(wd: WorldData, wx: WeatherLightingController) -> void:
 	_build_lamp_pool()
 	_build_west_overlook_terrace()
 	_build_soapbox_derby_start_arch()
+	_build_tabor_drift_layer()
+	_build_tabor_birds()
 	_remove_placeholder_water.call_deferred()
 	_slow_update(_camera_position())
 	print("  MtTaborHeroPark: ", layer_counts, " | reservoir levels ", reservoir_levels,
 		" | overlook=", overlook_built, " (", binocular_count, " binoculars) | derby_arch=", derby_arch_built,
-		" (", derby_pennant_count, " pennants)")
+		" (", derby_pennant_count, " pennants) | birds=", park_bird_count)
+
+
+func get_atmosphere_stats() -> Dictionary:
+	return {
+		"reservoir_mist_active": reservoir_mist_active,
+		"fir_needles_active": fir_needles_active,
+		"park_bird_count": park_bird_count,
+		"reservoir_mist_emitters": _reservoir_mists.size(),
+		"park_atmo_cull_m": PARK_ATMO_CULL_M,
+		"live_wind_mps": _live_wind_vec.length(),
+	}
 
 
 func _process(delta: float) -> void:
 	if not _is_setup:
 		return
+	if _in_atmo_range:
+		var live_cam := _camera_position()
+		_animate_tabor_birds(delta, live_cam)
+		_animate_derby_pennants(live_cam)
 	_tick += delta
 	if _tick < 0.25:
 		return
 	_tick = 0.0
 	var cam_pos := _camera_position()
 	var active := _distance_to_park(cam_pos) < ACTIVE_M
-	if active or _was_active:               # one last pass on the way out switches the lights off
+	if active or _was_active:               # one last pass on the way out switches lights & park VFX off
 		_slow_update(cam_pos)
 	_was_active = active
 
@@ -285,8 +324,12 @@ func _build_reservoirs(data: Dictionary) -> void:
 		mi.visibility_range_end_margin = CULL_MARGIN
 		add_child(mi)
 		reservoir_levels[num] = center.y
+		_reservoir_centers.append(center)
 		_build_lining(num, res.get("lining", {}), center)
 		var b: Dictionary = res["bounds"]
+		var rx := (float(b["xmax"]) - float(b["xmin"])) * 0.5
+		var rz := (float(b["zmax"]) - float(b["zmin"])) * 0.5
+		_build_reservoir_mist(num, res.get("mesh", {}), center, rx, rz)
 		_reservoir_rects.append(Rect2(float(b["xmin"]), float(b["zmin"]),
 			float(b["xmax"]) - float(b["xmin"]), float(b["zmax"]) - float(b["zmin"])).grow(2.0))
 
@@ -449,22 +492,110 @@ func _update_lamps(cam_pos: Vector3) -> void:
 			l.light_energy = 3.6 * night * (1.0 - smoothstep(LAMP_RANGE_M * 0.6, LAMP_RANGE_M, near[i].x))
 
 
+func _sample_live_wind() -> Vector3:
+	if weather_ctrl != null:
+		if weather_ctrl.has_method("get_live_wind_vector"):
+			var v: Variant = weather_ctrl.call("get_live_wind_vector")
+			if v is Vector3:
+				return v as Vector3
+		var a := deg_to_rad(weather_ctrl.wind_dir_deg + 180.0)
+		var mps := maxf(weather_ctrl.wind_speed_mph, 0.0) * 0.44704
+		return Vector3(sin(a) * mps, 0.0, -cos(a) * mps)
+	return Vector3(1.2, 0.0, -1.6)
+
+
+func _set_emitting(p: GPUParticles3D, on: bool) -> void:
+	if p != null and p.emitting != on:
+		p.emitting = on
+
+
 func _slow_update(cam_pos: Vector3) -> void:
 	if weather_ctrl == null:
 		return
+	var park_dist := _distance_to_park(cam_pos)
+	var in_park_140 := park_dist <= PARK_ATMO_CULL_M
+	_in_atmo_range = in_park_140
 	_update_lamps(cam_pos)
-	if water_material == null:
-		return
+
+	var night := weather_ctrl.night_factor
 	var raining := weather_ctrl.rain_intensity > 0.1 or weather_ctrl.weather == WeatherLightingController.Weather.RAIN
 	var rain := maxf(clampf(weather_ctrl.rain_intensity, 0.0, 1.0), 0.2) if raining else 0.0
-	# wind_dir_deg is where the wind blows FROM; +X = East, -Z = North
-	var a := deg_to_rad(weather_ctrl.wind_dir_deg + 180.0)
+	_live_wind_vec = _sample_live_wind()
+	var hz := Vector2(_live_wind_vec.x, _live_wind_vec.z)
+	var wind_mps := hz.length()
+	var wind_dir := hz / wind_mps if wind_mps > 0.001 else Vector2(sin(deg_to_rad(weather_ctrl.wind_dir_deg + 180.0)), -cos(deg_to_rad(weather_ctrl.wind_dir_deg + 180.0)))
+	var gust_norm := clampf(wind_mps / 10.5, 0.0, 1.0)
 	var fog := weather_ctrl.env.fog_light_color if weather_ctrl.env != null else Color(0.66, 0.79, 0.94)
-	water_material.set_shader_parameter("rain_intensity", rain)
-	water_material.set_shader_parameter("wind_dir", Vector2(sin(a), -cos(a)))
-	water_material.set_shader_parameter("wind_strength", clampf(weather_ctrl.wind_speed_mph * 0.44704 / 9.0, 0.0, 1.0))
-	water_material.set_shader_parameter("sky_reflection_tint",
-		fog.lerp(Color(0.42, 0.55, 0.66), 0.4 * (1.0 - weather_ctrl.night_factor)))
+	var amb := fog.lerp(Color(0.86, 0.89, 0.92), 0.45 * (1.0 - night))
+	var glow := lerpf(0.95, 0.75, night)
+
+	if water_material != null:
+		water_material.set_shader_parameter("rain_intensity", rain)
+		water_material.set_shader_parameter("wind_dir", wind_dir)
+		water_material.set_shader_parameter("wind_strength", clampf(wind_mps / 8.5, 0.0, 1.0))
+		water_material.set_shader_parameter("wave_height", clampf(lerpf(0.28, 0.62, gust_norm) + rain * 0.10, 0.22, 0.72))
+		water_material.set_shader_parameter("sky_reflection_tint",
+			fog.lerp(Color(0.42, 0.55, 0.66), 0.4 * (1.0 - night)))
+
+	# Wind-coupled open-air reservoir mist (strictly <= 140 m per reservoir!)
+	var tod := weather_ctrl.time_of_day
+	var morning_f := clampf(1.0 - absf(tod - 6.8) / 3.0, 0.0, 1.0)
+	var dusk_f := clampf(1.0 - absf(tod - 19.3) / 2.6, 0.0, 1.0)
+	var fog_f := 1.0 if weather_ctrl.weather == WeatherLightingController.Weather.HEAVY_FOG else clampf(weather_ctrl.cloud_cover * 0.42, 0.0, 0.42)
+	var mist_strength := clampf(maxf(maxf(morning_f, dusk_f), maxf(rain * 0.92, fog_f)), 0.0, 1.0)
+	var any_mist := false
+	for rec: Dictionary in _reservoir_mists:
+		var node: GPUParticles3D = rec["node"]
+		var center: Vector3 = rec["center"]
+		var in_res_140 := cam_pos.distance_to(center) <= PARK_ATMO_CULL_M
+		var active_m := in_res_140 and mist_strength > 0.10
+		_set_emitting(node, active_m)
+		if active_m:
+			any_mist = true
+			node.amount_ratio = lerpf(0.40, 1.0, mist_strength)
+			var pm: ParticleProcessMaterial = rec["pm"]
+			pm.direction = Vector3(wind_dir.x, 0.015, wind_dir.y).normalized()
+			pm.initial_velocity_min = clampf(0.05 + wind_mps * 0.018, 0.05, 0.22)
+			pm.initial_velocity_max = clampf(0.11 + wind_mps * 0.044, 0.11, 0.38)
+			pm.turbulence_noise_strength = lerpf(0.18, 0.46, gust_norm)
+			var mat: StandardMaterial3D = rec["mat"]
+			var warm_twilight := Color(0.95, 0.86, 0.78)
+			var mist_col := amb.lerp(warm_twilight, clampf(maxf(morning_f, dusk_f) * 0.40, 0.0, 0.44))
+			mat.albedo_color = Color(mist_col.r * glow, mist_col.g * glow, mist_col.b * glow, lerpf(0.030, 0.062, mist_strength))
+	reservoir_mist_active = any_mist
+
+	# Wind-coupled falling Douglas-fir needles & Bigleaf Maple leaves (strictly <= 140 m!)
+	var no_heavy_fog := weather_ctrl.weather != WeatherLightingController.Weather.HEAVY_FOG
+	fir_needles_active = in_park_140 and rain < 0.45 and night < 0.80 and no_heavy_fog
+	var leaves_active := in_park_140 and not raining and night < 0.75 and no_heavy_fog
+	var lead := wind_dir * minf(wind_mps, 6.0) * 1.45
+	if _tabor_needles != null:
+		_set_emitting(_tabor_needles, fir_needles_active)
+		if fir_needles_active:
+			_tabor_needles.position = cam_pos + Vector3(-lead.x, 3.2, -lead.y)
+			_tabor_needles.amount_ratio = clampf(0.40 + gust_norm * 0.60, 0.35, 1.0)
+	if _tabor_leaves != null:
+		_set_emitting(_tabor_leaves, leaves_active)
+		if leaves_active:
+			_tabor_leaves.position = cam_pos + Vector3(-lead.x, 2.4, -lead.y)
+			_tabor_leaves.amount_ratio = clampf(0.42 + gust_norm * 0.58, 0.35, 1.0)
+	if fir_needles_active or leaves_active:
+		var drift_xz := wind_dir * clampf(0.30 + wind_mps * 0.30, 0.30, 3.4)
+		var drift_y := clampf(_live_wind_vec.y * 0.28, -0.35, 0.60)
+		for i in range(_drift_mats.size()):
+			var dm := _drift_mats[i]
+			dm.set_shader_parameter("wind", Vector3(drift_xz.x, drift_y, drift_xz.y))
+			if i < _drift_base_flutters.size():
+				dm.set_shader_parameter("flutter", _drift_base_flutters[i] * lerpf(0.90, 1.68, gust_norm))
+
+	# Soaring volcanic-crest & reservoir park birds (strictly <= 140 m per flock!)
+	var birds_weather_ok := night < 0.62 and rain < 0.55 and no_heavy_fog
+	for flock: Dictionary in _bird_flocks:
+		var mmi: MultiMeshInstance3D = flock["mmi"]
+		var anchor: Vector3 = flock["anchor"]
+		var vis := birds_weather_ok and cam_pos.distance_to(anchor) <= PARK_ATMO_CULL_M
+		flock["active"] = vis
+		mmi.visible = vis
 
 
 # ---------------------------------------------------------------------------------------
@@ -772,6 +903,9 @@ func _build_soapbox_derby_start_arch() -> void:
 	pen_mmi.visibility_range_end = OVERLOOK_CULL_M
 	pen_mmi.visibility_range_end_margin = 15.0
 	root.add_child(pen_mmi)
+	_pennant_mm = pen_mm
+	_pennant_base_pts = rope_pts
+	_derby_frame = frame
 	derby_pennant_count = pennant_count
 
 	# Commit arch wood & double-sided banner text with strict 180 m culling
@@ -910,3 +1044,423 @@ func _tabor_append_text(st: SurfaceTool, text: String, height: float, max_w: flo
 	var w := tm.get_aabb().size.x
 	var s := minf(1.0, max_w / w) if w > 0.001 else 1.0
 	st.append_from(tm, 0, Transform3D(xf.basis * Basis.from_scale(Vector3(s, s, 1.0)), xf.origin))
+
+
+# ---------------------------------------------------------------------------------------
+# 6. WIND-COUPLED MT. TABOR ATMOSPHERE (Reservoir Mist, Fir Needles/Leaves, Soaring Birds)
+#    All effects strictly distance-culled <= 140 m, Layer 4 (mirror-excluded), 0 shadows!
+# ---------------------------------------------------------------------------------------
+const TABOR_DRIFT_SHADER := """
+shader_type particles;
+uniform vec3 box = vec3(18.0, 4.0, 18.0);
+uniform vec3 wind = vec3(0.4, 0.0, 0.2);
+uniform float fall_speed = 0.65;
+uniform float flutter = 0.55;
+uniform vec2 size_range = vec2(0.8, 1.3);
+uniform vec3 col_a : source_color = vec3(1.0);
+uniform vec3 col_b : source_color = vec3(1.0);
+
+float rnd(uint n) {
+	n = (n ^ 61u) ^ (n >> 16u);
+	n *= 9u;
+	n = n ^ (n >> 4u);
+	n *= 0x27d4eb2du;
+	n = n ^ (n >> 15u);
+	return float(n & 0xffffffu) / 16777215.0;
+}
+
+void start() {
+	uint s = NUMBER * 7u + RANDOM_SEED;
+	vec3 p = (vec3(rnd(s), rnd(s + 1u), rnd(s + 2u)) * 2.0 - 1.0) * box;
+	TRANSFORM = mat4(1.0);
+	TRANSFORM[3].xyz = (EMISSION_TRANSFORM * vec4(p, 1.0)).xyz;
+	CUSTOM = vec4(rnd(s + 3u) * 6.2831853, 0.0, mix(0.7, 2.2, rnd(s + 4u)), mix(size_range.x, size_range.y, rnd(s + 5u)));
+	COLOR = vec4(mix(col_a, col_b, rnd(s + 6u)), 1.0);
+	VELOCITY = wind;
+}
+
+void process() {
+	CUSTOM.x = mod(CUSTOM.x + CUSTOM.z * DELTA, 6.2831853);
+	CUSTOM.y = min(CUSTOM.y + DELTA / max(LIFETIME, 0.01), 1.0);
+	float a = CUSTOM.x;
+	VELOCITY = wind + vec3(cos(a) * flutter, -fall_speed * (1.0 + 0.35 * sin(a * 2.0)), sin(a) * flutter);
+	float env = smoothstep(0.0, 0.10, CUSTOM.y) * (1.0 - smoothstep(0.90, 1.0, CUSTOM.y));
+	float s = max(CUSTOM.w * env, 0.0001);
+	float ca = cos(a), sa = sin(a);
+	float cb = cos(a * 2.0), sb = sin(a * 2.0);
+	mat3 ry = mat3(vec3(ca, 0.0, -sa), vec3(0.0, 1.0, 0.0), vec3(sa, 0.0, ca));
+	mat3 rx = mat3(vec3(1.0, 0.0, 0.0), vec3(0.0, cb, sb), vec3(0.0, -sb, cb));
+	mat3 m = ry * rx * s;
+	TRANSFORM[0].xyz = m[0];
+	TRANSFORM[1].xyz = m[1];
+	TRANSFORM[2].xyz = m[2];
+}
+"""
+
+const TABOR_BIRD_SHADER := """
+shader_type spatial;
+render_mode cull_disabled, unshaded, shadows_disabled;
+
+varying flat float v_species;
+
+void vertex() {
+	v_species = INSTANCE_CUSTOM.y;
+	float side = sign(VERTEX.x);
+	float span = abs(VERTEX.x);
+	VERTEX.x = side * span * cos(INSTANCE_CUSTOM.x);
+	VERTEX.y += span * sin(INSTANCE_CUSTOM.x);
+}
+
+void fragment() {
+	vec3 raven = vec3(0.016, 0.018, 0.024);
+	vec3 hawk = vec3(0.125, 0.078, 0.046);
+	ALBEDO = mix(raven, hawk, clamp(v_species, 0.0, 1.0));
+}
+"""
+
+
+func _make_puff_texture() -> GradientTexture2D:
+	var g := Gradient.new()
+	g.offsets = PackedFloat32Array([0.0, 0.35, 0.72, 1.0])
+	g.colors = PackedColorArray([Color(1, 1, 1, 1), Color(1, 1, 1, 0.60), Color(1, 1, 1, 0.16), Color(1, 1, 1, 0)])
+	var t := GradientTexture2D.new()
+	t.gradient = g
+	t.width = 128
+	t.height = 128
+	t.fill = GradientTexture2D.FILL_RADIAL
+	t.fill_from = Vector2(0.5, 0.5)
+	t.fill_to = Vector2(1.0, 0.5)
+	return t
+
+
+func _fade_ramp(rise: float, fall: float) -> GradientTexture1D:
+	var g := Gradient.new()
+	g.offsets = PackedFloat32Array([0.0, rise, fall, 1.0])
+	g.colors = PackedColorArray([Color(1, 1, 1, 0), Color.WHITE, Color.WHITE, Color(1, 1, 1, 0)])
+	var t := GradientTexture1D.new()
+	t.gradient = g
+	return t
+
+
+func _points_image(pts: PackedVector3Array) -> Image:
+	var img := Image.create_empty(pts.size(), 1, false, Image.FORMAT_RGBF)
+	for i in range(pts.size()):
+		img.set_pixel(i, 0, Color(pts[i].x, pts[i].y, pts[i].z))
+	return img
+
+
+func _build_reservoir_mist(num: int, pm_data: Dictionary, center: Vector3, rx: float, rz: float) -> void:
+	var src: Array = pm_data.get("verts", [])
+	var pts := PackedVector3Array()
+	for v: Array in src:
+		if float(v[2]) > 2.2:
+			pts.append(Vector3(float(v[0]) - center.x, _rng.randf_range(0.18, 0.68), float(v[1]) - center.z))
+	if pts.is_empty():
+		return
+	var pm := ParticleProcessMaterial.new()
+	pm.emission_shape = ParticleProcessMaterial.EMISSION_SHAPE_POINTS
+	pm.emission_point_texture = ImageTexture.create_from_image(_points_image(pts))
+	pm.emission_point_count = pts.size()
+	pm.direction = Vector3(0.85, 0.015, 0.25).normalized()
+	pm.spread = 46.0
+	pm.flatness = 0.98
+	pm.initial_velocity_min = 0.05
+	pm.initial_velocity_max = 0.14
+	pm.gravity = Vector3.ZERO
+	pm.turbulence_enabled = true
+	pm.turbulence_noise_strength = 0.22
+	pm.turbulence_noise_scale = 5.0
+	pm.turbulence_influence_min = 0.015
+	pm.turbulence_influence_max = 0.048
+	pm.scale_min = 0.88
+	pm.scale_max = 1.55
+	pm.angle_min = -3.5
+	pm.angle_max = 3.5
+	pm.angular_velocity_min = -0.35
+	pm.angular_velocity_max = 0.35
+	pm.color_ramp = _fade_ramp(0.32, 0.68)
+
+	var mat := StandardMaterial3D.new()
+	mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	mat.albedo_color = Color(0.85, 0.90, 0.94, 0.052)
+	mat.albedo_texture = _puff_tex
+	mat.vertex_color_use_as_albedo = true
+	mat.billboard_mode = BaseMaterial3D.BILLBOARD_PARTICLES
+	mat.billboard_keep_scale = true
+	mat.particles_anim_h_frames = 1
+	mat.particles_anim_v_frames = 1
+	mat.particles_anim_loop = false
+	mat.proximity_fade_enabled = true
+	mat.proximity_fade_distance = 2.6
+	mat.distance_fade_mode = BaseMaterial3D.DISTANCE_FADE_PIXEL_ALPHA
+	mat.distance_fade_min_distance = 4.0
+	mat.distance_fade_max_distance = 12.0
+
+	var quad := QuadMesh.new()
+	quad.size = Vector2(20.0, 1.8)
+	quad.material = mat
+
+	var p := GPUParticles3D.new()
+	p.name = "Tabor_Reservoir_%d_Mist" % num
+	p.layers = VFX_LAYER
+	p.amount = 52
+	p.lifetime = 19.0
+	p.process_material = pm
+	p.draw_pass_1 = quad
+	p.visibility_aabb = AABB(Vector3(-rx - 10.0, -2.0, -rz - 10.0), Vector3(rx * 2.0 + 20.0, 6.0, rz * 2.0 + 20.0))
+	p.local_coords = false
+	p.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	p.visibility_range_end = PARK_ATMO_CULL_M
+	p.visibility_range_end_margin = 16.0
+	p.position = center
+	p.preprocess = 10.0
+	p.emitting = false
+	add_child(p)
+	_reservoir_mists.append({"node": p, "pm": pm, "mat": mat, "center": center, "rx": rx, "rz": rz})
+	layer_counts["reservoir_%d_mist" % num] = 52
+
+
+func _build_tabor_drift_layer() -> void:
+	var sh := Shader.new()
+	sh.code = TABOR_DRIFT_SHADER
+	var maple_half := PackedVector2Array([
+		Vector2(0.0, 0.078), Vector2(0.009, 0.056), Vector2(0.021, 0.054), Vector2(0.013, 0.021),
+		Vector2(0.040, 0.044), Vector2(0.062, 0.040), Vector2(0.050, 0.020), Vector2(0.030, 0.004),
+		Vector2(0.046, -0.020), Vector2(0.020, -0.024), Vector2(0.003, -0.030), Vector2(0.002, -0.075),
+	])
+	_tabor_needles = _make_tabor_drift_emitter(
+		"Tabor_DouglasFir_Needles", 96, 10.0, sh, _tabor_needle_mesh(),
+		Color(0.24, 0.38, 0.16), Color(0.47, 0.33, 0.15), 0.72, 0.60
+	)
+	_tabor_leaves = _make_tabor_drift_emitter(
+		"Tabor_Maple_Leaves", 68, 11.0, sh, _tabor_fan_mesh(maple_half, 0.010),
+		Color(0.92, 0.64, 0.14), Color(0.71, 0.28, 0.07), 0.48, 0.52
+	)
+	layer_counts["fir_needles"] = 96
+	layer_counts["maple_leaves"] = 68
+
+
+func _make_tabor_drift_emitter(
+	nm: String, amount: int, life: float, sh: Shader, mesh: ArrayMesh,
+	col_a: Color, col_b: Color, fall: float, flutter: float
+) -> GPUParticles3D:
+	var pm := ShaderMaterial.new()
+	pm.shader = sh
+	pm.set_shader_parameter("col_a", col_a)
+	pm.set_shader_parameter("col_b", col_b)
+	pm.set_shader_parameter("fall_speed", fall)
+	pm.set_shader_parameter("flutter", flutter)
+	_drift_mats.append(pm)
+	_drift_base_flutters.append(flutter)
+	var mat := StandardMaterial3D.new()
+	mat.vertex_color_use_as_albedo = true
+	mat.vertex_color_is_srgb = false
+	mat.cull_mode = BaseMaterial3D.CULL_DISABLED
+	mat.roughness = 0.75
+	mat.backlight_enabled = true
+	mat.backlight = Color(0.35, 0.28, 0.20)
+	mesh.surface_set_material(0, mat)
+	var p := GPUParticles3D.new()
+	p.name = nm
+	p.layers = VFX_LAYER
+	p.amount = amount
+	p.lifetime = life
+	p.process_material = pm
+	p.draw_pass_1 = mesh
+	p.visibility_aabb = AABB(Vector3(-36.0, -14.0, -36.0), Vector3(72.0, 28.0, 72.0))
+	p.local_coords = false
+	p.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	p.visibility_range_end = PARK_ATMO_CULL_M
+	p.visibility_range_end_margin = 14.0
+	p.preprocess = life * 0.5
+	p.emitting = false
+	add_child(p)
+	return p
+
+
+func _tabor_needle_mesh() -> ArrayMesh:
+	var st := SurfaceTool.new()
+	st.begin(Mesh.PRIMITIVE_TRIANGLES)
+	var blades := [
+		[Vector3(0.0, 0.0, -0.024), Vector3(0.0045, 0.002, 0.028), Vector3(-0.0045, 0.0, 0.026)],
+		[Vector3(-0.002, 0.0, -0.020), Vector3(-0.015, 0.004, 0.022), Vector3(-0.008, -0.001, 0.024)],
+		[Vector3(0.002, 0.0, -0.020), Vector3(0.015, 0.003, 0.022), Vector3(0.008, -0.001, 0.024)],
+	]
+	for tri: Array in blades:
+		for v: Vector3 in tri:
+			st.set_normal(Vector3.UP)
+			st.add_vertex(v)
+	return st.commit()
+
+
+func _tabor_fan_mesh(half: PackedVector2Array, lift: float) -> ArrayMesh:
+	var ring := PackedVector2Array(half)
+	for i in range(half.size() - 1, -1, -1):
+		if half[i].x > 0.0001:
+			ring.append(Vector2(-half[i].x, half[i].y))
+	var st := SurfaceTool.new()
+	st.begin(Mesh.PRIMITIVE_TRIANGLES)
+	for i in range(ring.size()):
+		var p := ring[i]
+		var q := ring[(i + 1) % ring.size()]
+		for v: Vector3 in [Vector3(0.0, lift, 0.0), Vector3(p.x, 0.0, p.y), Vector3(q.x, 0.0, q.y)]:
+			st.set_normal(Vector3.UP)
+			st.add_vertex(v)
+	return st.commit()
+
+
+func _make_tabor_bird_mesh() -> ArrayMesh:
+	var verts := PackedVector3Array()
+	var norms := PackedVector3Array()
+	for side: float in [-1.0, 1.0]:
+		var nose := Vector3(0.0, 0.0, -0.22)
+		var tail := Vector3(0.0, 0.0, 0.28)
+		var wrist := Vector3(side * 0.25, 0.0, -0.12)
+		var tip := Vector3(side * 0.54, 0.0, 0.11)
+		verts.append_array(PackedVector3Array([nose, wrist, tail, wrist, tip, tail.lerp(wrist, 0.45)]))
+	for _i in range(verts.size()):
+		norms.append(Vector3.UP)
+	var arr: Array = []
+	arr.resize(Mesh.ARRAY_MAX)
+	arr[Mesh.ARRAY_VERTEX] = verts
+	arr[Mesh.ARRAY_NORMAL] = norms
+	var sh := Shader.new()
+	sh.code = TABOR_BIRD_SHADER
+	var mat := ShaderMaterial.new()
+	mat.shader = sh
+	var m := ArrayMesh.new()
+	m.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arr)
+	m.surface_set_material(0, mat)
+	return m
+
+
+func _build_tabor_birds() -> void:
+	_bird_flocks.clear()
+	park_bird_count = 0
+	var bird_mesh := _make_tabor_bird_mesh()
+	var zones: Array[Dictionary] = []
+	if overlook_world_pos != Vector3.ZERO:
+		zones.append({"name": "Tabor_Birds_Overlook", "anchor": overlook_world_pos + Vector3(-14.0, 24.0, 0.0), "count": 4, "hawks": 2})
+	for idx in range(_reservoir_centers.size()):
+		var rc := _reservoir_centers[idx]
+		zones.append({"name": "Tabor_Birds_Res_%d" % idx, "anchor": rc + Vector3(0.0, 25.0, 0.0), "count": 4 if idx == 0 else 3, "hawks": 1})
+
+	for z: Dictionary in zones:
+		var anchor: Vector3 = z["anchor"]
+		var count: int = int(z["count"])
+		var hawks: int = int(z["hawks"])
+		var birds: Array[Dictionary] = []
+		for i in range(count):
+			var is_hawk := i < hawks
+			var rx := _rng.randf_range(30.0, 52.0) if is_hawk else _rng.randf_range(20.0, 38.0)
+			var rz := _rng.randf_range(20.0, 36.0) if is_hawk else _rng.randf_range(16.0, 30.0)
+			birds.append({
+				"offset": Vector3(_rng.randf_range(-14.0, 14.0), _rng.randf_range(-5.0, 12.0), _rng.randf_range(-14.0, 14.0)),
+				"rx": rx,
+				"rz": rz,
+				"figure8": (i % 2 == 0),
+				"heading": _rng.randf_range(0.0, TAU),
+				"t": _rng.randf_range(0.0, TAU),
+				"speed": _rng.randf_range(7.4, 9.6) if is_hawk else _rng.randf_range(8.2, 10.8),
+				"phase": _rng.randf_range(0.0, TAU),
+				"size": _rng.randf_range(1.25, 1.48) if is_hawk else _rng.randf_range(0.92, 1.12),
+				"species": 1.0 if is_hawk else 0.0,
+			})
+		var mm := MultiMesh.new()
+		mm.transform_format = MultiMesh.TRANSFORM_3D
+		mm.use_custom_data = true
+		mm.mesh = bird_mesh
+		mm.instance_count = count
+		var mmi := MultiMeshInstance3D.new()
+		mmi.name = String(z["name"])
+		mmi.multimesh = mm
+		mmi.position = anchor
+		mmi.custom_aabb = AABB(Vector3(-74.0, -24.0, -74.0), Vector3(148.0, 56.0, 148.0))
+		mmi.layers = VFX_LAYER
+		mmi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		mmi.visibility_range_end = PARK_ATMO_CULL_M
+		mmi.visibility_range_end_margin = 16.0
+		mmi.visible = false
+		add_child(mmi)
+		_bird_flocks.append({"anchor": anchor, "birds": birds, "mm": mm, "mmi": mmi, "active": false})
+		park_bird_count += count
+	layer_counts["park_birds"] = park_bird_count
+
+
+func _animate_tabor_birds(delta: float, cam_pos: Vector3) -> void:
+	_atmo_clock += delta
+	var w_xz := Vector2(_live_wind_vec.x, _live_wind_vec.z)
+	var w_mps := w_xz.length()
+	var w_dir := w_xz / w_mps if w_mps > 0.05 else Vector2(0.6, -0.8)
+	var thermal_lift := clampf(_live_wind_vec.y * 1.6 + w_mps * 0.30, -1.5, 5.2)
+	var gust_glide := clampf(w_mps / 9.0, 0.0, 1.0)
+	var cull_sq := PARK_ATMO_CULL_M * PARK_ATMO_CULL_M
+
+	for flock: Dictionary in _bird_flocks:
+		if not bool(flock["active"]):
+			continue
+		var anchor: Vector3 = flock["anchor"]
+		if cam_pos.distance_squared_to(anchor) > cull_sq:
+			continue
+		var mm: MultiMesh = flock["mm"]
+		var birds: Array = flock["birds"]
+		for i in range(birds.size()):
+			var b: Dictionary = birds[i]
+			var t: float = float(b["t"])
+			var rx: float = float(b["rx"])
+			var rz: float = float(b["rz"])
+			var ph: float = float(b["phase"])
+			var pos: Vector3
+			var vel: Vector3
+			var acc: Vector3
+			if bool(b["figure8"]):
+				pos = Vector3(rx * sin(t), 0.0, rz * 0.5 * sin(2.0 * t))
+				vel = Vector3(rx * cos(t), 0.0, rz * cos(2.0 * t))
+				acc = Vector3(-rx * sin(t), 0.0, -2.0 * rz * sin(2.0 * t))
+			else:
+				pos = Vector3(rx * cos(t), 0.0, rz * sin(t))
+				vel = Vector3(-rx * sin(t), 0.0, rz * cos(t))
+				acc = Vector3(-rx * cos(t), 0.0, -rz * sin(t))
+			var turn := Basis(Vector3.UP, float(b["heading"]))
+			var world_vel := turn * vel
+			var vel_len := maxf(world_vel.length(), 1.0)
+			var ground_dir := world_vel / vel_len
+			var wind_align := Vector2(ground_dir.x, ground_dir.z).dot(w_dir)
+			var eff_speed := clampf(float(b["speed"]) + wind_align * minf(w_mps * 0.45, 3.4), 4.4, 14.0)
+			b["t"] = fposmod(t + delta * eff_speed / vel_len, TAU)
+
+			var crab_dir := (ground_dir - Vector3(_live_wind_vec.x, 0.0, _live_wind_vec.z) * 0.068).normalized()
+			if crab_dir.length_squared() < 0.01:
+				crab_dir = ground_dir
+			var world_acc := turn * acc
+			var curvature := world_acc.dot(Vector3.UP.cross(ground_dir)) / (vel_len * vel_len)
+			var bank := clampf(atan(eff_speed * eff_speed * curvature / 9.81), -0.64, 0.64)
+			var size: float = float(b["size"])
+			var orient := Basis.looking_at(crab_dir, Vector3.UP) * Basis(Vector3.BACK, bank) * Basis.from_scale(Vector3.ONE * size)
+			var wind_sway := Vector3(w_dir.x, 0.0, w_dir.y) * sin(_atmo_clock * 0.34 + ph) * clampf(w_mps * 0.48, 0.6, 4.4)
+			var bob := (1.5 + thermal_lift * 0.38) * sin(_atmo_clock * 0.23 + ph) + thermal_lift * 0.48
+			mm.set_instance_transform(i, Transform3D(orient, (b["offset"] as Vector3) + turn * pos + wind_sway + Vector3.UP * bob))
+
+			var species: float = float(b["species"])
+			var flap_bias := clampf(0.40 - wind_align * 0.18 - gust_glide * 0.24 - species * 0.18, 0.06, 0.62)
+			var burst := smoothstep(1.0 - flap_bias, 0.96, sin(_atmo_clock * 0.40 + ph * 2.1))
+			var wing := lerpf(0.16, 0.28, gust_glide) + 0.04 * sin(_atmo_clock * 1.5 + ph) + burst * 0.44 * sin(_atmo_clock * (11.0 if species > 0.5 else 14.2) + ph)
+			mm.set_instance_custom_data(i, Color(wing, species, 0.0, 0.0))
+
+
+func _animate_derby_pennants(cam_pos: Vector3) -> void:
+	if _pennant_mm == null or _pennant_base_pts.is_empty():
+		return
+	if cam_pos.distance_squared_to(derby_arch_world_pos) > (PARK_ATMO_CULL_M * PARK_ATMO_CULL_M):
+		return
+	var w_xz := Vector3(_live_wind_vec.x, 0.0, _live_wind_vec.z)
+	var w_mps := w_xz.length()
+	var along_z := w_xz.dot(_derby_frame.z)
+	var base_lean := clampf(along_z * 0.085, -0.58, 0.58)
+	var amp := clampf(0.08 + w_mps * 0.032, 0.08, 0.34)
+	var freq := lerpf(3.2, 8.8, clampf(w_mps / 10.0, 0.0, 1.0))
+	for i in range(_pennant_base_pts.size()):
+		var phase := _atmo_clock * freq + float(i) * 0.55
+		var swing := base_lean + amp * sin(phase) + amp * 0.35 * sin(phase * 1.9 + float(i))
+		_pennant_mm.set_instance_transform(i, Transform3D(_derby_frame * Basis(Vector3.RIGHT, swing), _pennant_base_pts[i]))

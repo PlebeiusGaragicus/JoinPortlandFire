@@ -18,6 +18,10 @@ extends Node3D
 
 signal ladder_deployed(world_pos: Vector3, top_pos: Vector3)
 signal roof_vent_cut(world_pos: Vector3, building_id: String)
+signal roof_ladder_deployed(world_pos: Vector3, ridge_pos: Vector3, hooks_deployed: bool, roof_pitch_deg: float)
+signal ladder_angle_warning(angle_deg: float, status: String, warning_text: String)
+signal vertical_vent_effect(world_pos: Vector3, area_m2: float, cut_style: String, coordinated: bool, neutral_plane_lift_m: float, spread_mult: float)
+signal uncoordinated_vent_warning(world_pos: Vector3, area_m2: float, spread_mult: float, warning_text: String)
 
 const LADDER_GLB := "res://assets_v4/v11_ext_ladder_24ft.glb"
 const SAW_GLB := "res://assets_v4/v11_vent_chainsaw.glb"
@@ -29,7 +33,16 @@ const LADDER_MAX := 7.20
 const RUNG_FIRST := 0.25
 const RUNG_PITCH := 0.35
 const RUNG_Z_FLY := 0.064
-const CLIMB_ANGLE := deg_to_rad(75.0)        ## NFPA 1932 climbing angle
+const CLIMB_ANGLE := deg_to_rad(75.0)        ## NFPA 1932 climbing angle (75 deg optimal / 4:1 rule)
+const LADDER_ANGLE_OPT_DEG := 75.0
+const LADDER_ANGLE_GOOD_LO_DEG := 70.0
+const LADDER_ANGLE_GOOD_HI_DEG := 78.0
+const LADDER_ANGLE_MIN_DEG := 62.0           ## Below 62 deg: slip-out hazard warning
+const LADDER_ANGLE_MAX_DEG := 82.0           ## Above 82 deg: tip-back hazard warning
+const ROOF_LADDER_LENGTH := 4.27             ## Authentic PF&R 14-ft aluminum roof ladder with folding ridge hooks
+const ROOF_LADDER_WIDTH := 0.42
+const ROOF_LADDER_HOOK_DROP := 0.34
+const MAX_ROOF_LADDERS := 2
 const TIP_ABOVE_EAVE := 0.90
 const MAX_LADDERS := 3
 const TIP_ABOVE_EAVE_MIN := 0.05             ## A 24-ft ladder runs out of tip on the highest eaves it still serves
@@ -62,9 +75,13 @@ const VFX_LAYER := 8                         ## Visual layer 4: seen by the came
 const SMOKE_CULL_M := 240.0
 
 # --- Ventilation ---
-const VENT_TOOLS := ["vent_saw", "fire_axe", "ny_hook"]
+const VENT_TOOLS := ["vent_saw", "k12_saw", "chainsaw", "fire_axe", "ny_hook"]
 const VENT_MIN_HEIGHT := 2.8
 const VENT_HALF := 0.72
+const VENT_4X4_SIDE_M := 1.2192              ## Standard 4-ft side length (m)
+const VENT_4X4_AREA_M2 := 1.48644864         ## Exact 4'x4' inspection / louver vent opening (m^2)
+const VENT_COFFIN_LEN_M := 1.8288            ## Standard 6-ft coffin-cut length (m)
+const VENT_COFFIN_AREA_M2 := 2.22967296      ## Exact 4'x6' commercial K12 / chainsaw coffin cut (m^2)
 const VENT_SPACING := 1.9
 const MAX_VENTS := 6
 const FIRE_MIN_INTENSITY := 0.05             ## Hottest cell of a compartment that still counts as burning
@@ -85,8 +102,10 @@ var audio_mgr: Node
 var carrying_ladder: bool = false
 var climb_t: float = 0.0                     ## 0 = boots on the ground, 1 = boots level with the roof edge
 var ladders: Array[Dictionary] = []          ## {node, base, top, edge, out, up, length, run, roof_y, wall, anim}
-var vents: Array[Dictionary] = []            ## {node, smoke, embers, pos, fire}; no smoke until a fire feeds it
+var roof_ladders: Array[Dictionary] = []     ## {node, base, ridge, normal, along, hooks_deployed, pitch_deg, length}
+var vents: Array[Dictionary] = []            ## {node, smoke, embers, pos, fire, area_m2, cut_style, coordinated}; no smoke until a fire feeds it
 var placement: Dictionary = {}               ## Latest preview solution: {valid, reason, base, top, ...}
+var selected_vent_cut_style: String = "auto" ## "auto" | "louver" | "coffin" | "inspection"
 
 var _carried: Node3D
 var _ghost: Node3D
@@ -95,6 +114,13 @@ var _scenes: Dictionary = {}
 var _smoke_mat: StandardMaterial3D
 var _void_mat: StandardMaterial3D
 var _attic_mat: StandardMaterial3D
+var _last_vent_area_m2: float = VENT_4X4_AREA_M2
+var _last_vent_info: Dictionary = {}
+var _uncoordinated_spread_active: bool = false
+var _saved_base_spread_rate: float = 1.0
+var _pump_panel_ref: Node = null
+var _hose_system_ref: Node = null
+var _siblings_scanned: bool = false
 
 var _phase: int = Phase.NONE
 var _phase_t: float = 0.0
@@ -153,8 +179,15 @@ func get_prompt_for_player(player_pos: Vector3, equipped_tool_id: String) -> Dic
 			out.pos = _rack_world()
 		elif bool(placement.get("valid", false)):
 			out.action = "deploy_ladder"
-			out.prompt = "[E] THROW 24-FT LADDER — 2ND FLOOR WALL / WINDOW ACCESS" if bool(placement.wall) \
-				else "[E] Throw 24-ft Ladder (75°, %.1f m to roof)" % float(placement.height)
+			var ang_deg: float = float(placement.get("climb_angle_deg", LADDER_ANGLE_OPT_DEG))
+			var butt_4to1: float = float(placement.get("rule_4to1_butt_m", compute_optimal_butt_distance_4to1(float(placement.height))))
+			var ang_warn: String = str(placement.get("angle_warning", ""))
+			if not ang_warn.is_empty():
+				out.prompt = "[E] Throw 24-ft Ladder (%.0f°) — %s" % [ang_deg, ang_warn]
+			elif bool(placement.wall):
+				out.prompt = "[E] THROW 24-FT LADDER — 2ND FLOOR WALL / WINDOW ACCESS (%.0f°, 4:1 butt %.1f m)" % [ang_deg, butt_4to1]
+			else:
+				out.prompt = "[E] Throw 24-ft Ladder (%.0f° / 4:1 butt %.1f m, %.1f m to roof)" % [ang_deg, butt_4to1, float(placement.height)]
 			out.pos = placement.base
 		else:
 			out.action = "blocked"
@@ -170,14 +203,27 @@ func get_prompt_for_player(player_pos: Vector3, equipped_tool_id: String) -> Dic
 		out.action = "climb_down" if near.zone == "top" else "climb_up"
 		out.prompt = "[E] Climb Down Ladder" if near.zone == "top" else "[E] Climb 24-ft Extension Ladder"
 		return out
-	if equipped_tool_id == "vent_saw":
+	if equipped_tool_id in ["vent_saw", "k12_saw", "chainsaw"]:
 		var spot := _find_vent_spot(player_pos, _player_forward())
 		if bool(spot.ok):
+			var spec := compute_vent_cut_spec(selected_vent_cut_style, equipped_tool_id, bool(spot.get("is_flat", false)))
+			var fire_below := _fire_under(spot.pos)
+			var ready := is_hose_attack_ready()
 			out.found = true
 			out.action = "cut_vent"
-			out.prompt = "[E] Cut 4x4 ft Roof Vent"
+			if fire_below and not ready:
+				out.prompt = "[E] Cut %s (%.2f m²) — WARNING: NO WATER READY!" % [str(spec["label"]), float(spec["area_m2"])]
+			else:
+				out.prompt = "[E] Cut %s (%.2f m²)" % [str(spec["label"]), float(spec["area_m2"])]
 			out.pos = spot.pos
 			return out
+	var rl_spot := _find_roof_ladder_spot(player_pos, _player_forward())
+	if bool(rl_spot.get("ok", false)):
+		out.found = true
+		out.action = "deploy_roof_ladder"
+		out.prompt = "[E] Deploy 14-ft Roof Ladder w/ Ridge Hooks (%.0f° pitch)" % float(rl_spot.get("pitch_deg", 25.0))
+		out.pos = rl_spot["ridge"]
+		return out
 	if not near.is_empty():
 		out.found = true
 		out.node = near.ladder.node
@@ -221,7 +267,12 @@ func interact(player_pos: Vector3, player_forward: Vector3, equipped_tool_id: St
 			out.msg = String(placement.reason)
 			return out
 		var l := _deploy(placement)
-		out.merge({"did": "deployed", "ok": true, "msg": "24-ft ladder thrown to the 2nd floor wall" if l.wall else "24-ft ladder thrown and footed", "node": l.node, "base_pos": l.base, "top_pos": l.top}, true)
+		var deploy_msg := "24-ft ladder thrown to the 2nd floor wall (%.0f°)" % float(l.get("climb_angle_deg", LADDER_ANGLE_OPT_DEG)) if l.wall \
+			else "24-ft ladder thrown and footed (%.0f° / 4:1 rule)" % float(l.get("climb_angle_deg", LADDER_ANGLE_OPT_DEG))
+		if not str(l.get("angle_warning", "")).is_empty():
+			deploy_msg = str(l["angle_warning"])
+		out.merge({"did": "deployed", "ok": true, "msg": deploy_msg, "node": l.node, "base_pos": l.base, "top_pos": l.top,
+			"climb_angle_deg": float(l.get("climb_angle_deg", LADDER_ANGLE_OPT_DEG)), "angle_status": str(l.get("angle_status", "OPTIMAL"))}, true)
 		return out
 
 	var near := _nearest_ladder(player_pos)
@@ -230,10 +281,18 @@ func interact(player_pos: Vector3, player_forward: Vector3, equipped_tool_id: St
 		if who and _begin_climb(near.ladder, 1.0 if near.zone == "top" else 0.0, who):
 			out.merge({"did": "climbing", "ok": true, "consumed": true, "node": near.ladder.node, "base_pos": near.ladder.base, "top_pos": near.ladder.top}, true)
 		return out
-	if equipped_tool_id == "vent_saw":
+	if equipped_tool_id in ["vent_saw", "k12_saw", "chainsaw"]:
 		var cut := try_cut_roof_vent(player_pos, player_forward, equipped_tool_id)
 		if bool(cut.ok):
-			out.merge({"did": "vent_cut", "ok": true, "consumed": true, "msg": cut.msg, "node": cut.node, "base_pos": cut.pos}, true)
+			out.merge({"did": "vent_cut", "ok": true, "consumed": true, "msg": cut.msg, "node": cut.node, "base_pos": cut.pos,
+				"area_m2": float(cut.get("area_m2", VENT_4X4_AREA_M2)), "coordinated": bool(cut.get("coordinated", true))}, true)
+			return out
+	var rl_spot := _find_roof_ladder_spot(player_pos, player_forward)
+	if bool(rl_spot.get("ok", false)):
+		var rl := deploy_roof_ladder(player_pos, player_forward, true)
+		if bool(rl.get("ok", false)):
+			out.merge({"did": "roof_ladder_deployed", "ok": true, "consumed": true, "msg": str(rl["msg"]),
+				"node": rl["node"], "base_pos": rl["base"], "top_pos": rl["ridge"]}, true)
 			return out
 	if not near.is_empty():
 		out.ok = pick_up_ladder(near.ladder)
@@ -460,7 +519,7 @@ func _find_eave(wall: Vector3, n: Vector3) -> Dictionary:
 
 ## Ladder geometry against `edge`: the roof edge, or the spot on the wall its tip rests on.
 func _stand_against(edge: Vector3, n: Vector3, near_y: float, on_wall: bool) -> Dictionary:
-	# The foot sits on the ground at the distance that gives 75 degrees; a few passes settle it on a slope
+	# The foot sits on the ground at the distance that gives 75 degrees (NFPA 1932 / 4:1 rule); a few passes settle it on a slope
 	var ground := _ground_at(edge.x + n.x, edge.z + n.z, near_y)
 	var base := edge
 	for _i in 4:
@@ -468,15 +527,189 @@ func _stand_against(edge: Vector3, n: Vector3, near_y: float, on_wall: bool) -> 
 		ground = _ground_at(base.x, base.z, near_y)
 	base.y = ground
 	var height := edge.y - ground
-	var up := (-n * cos(CLIMB_ANGLE) + Vector3.UP * sin(CLIMB_ANGLE)).normalized()
-	var run := height / sin(CLIMB_ANGLE)
-	var length := clampf(run if on_wall else (height + TIP_ABOVE_EAVE) / sin(CLIMB_ANGLE), LADDER_NESTED, LADDER_MAX)
+	var horiz := _flat_dist(base, edge)
+	var ang_info := evaluate_ladder_climbing_angle(height, horiz)
+	var actual_angle_rad := deg_to_rad(clampf(float(ang_info["angle_deg"]), 35.0, 88.0))
+	var up := (-n * cos(actual_angle_rad) + Vector3.UP * sin(actual_angle_rad)).normalized()
+	var run := height / maxf(sin(actual_angle_rad), 0.25)
+	var length := clampf(run if on_wall else (height + TIP_ABOVE_EAVE) / maxf(sin(actual_angle_rad), 0.25), LADDER_NESTED, LADDER_MAX)
 	if not on_wall:
 		length = maxf(length, run + TIP_ABOVE_EAVE_MIN)
 	var climb := maxf(run - WALL_STAND, 1.0) if on_wall else run
 	return {"valid": false, "reason": "", "base": base, "up": up, "out": n, "edge": edge, "height": height, "length": length,
 		"top": base + up * length, "run": climb, "lean": run, "wall": on_wall,
-		"roof_y": base.y + climb * sin(CLIMB_ANGLE)}
+		"roof_y": base.y + climb * sin(actual_angle_rad),
+		"butt_distance_m": horiz,
+		"rule_4to1_butt_m": float(ang_info["rule_4to1_butt_m"]),
+		"climb_angle_deg": float(ang_info["angle_deg"]),
+		"angle_status": str(ang_info["status"]),
+		"angle_safe": bool(ang_info["safe"]),
+		"angle_warning": str(ang_info["warning"])}
+
+
+# =============================================================================
+# PURE PF&R LADDER ANGLE (4:1 RULE / 75 DEG), 14' ROOF LADDER & VENT COUPLING MATH
+# =============================================================================
+
+## NFPA 1932 / IFSTA 4:1 Rule: butt distance from building = working height / 4 (~75.96 deg; 75 deg optimal).
+static func compute_optimal_butt_distance_4to1(working_height_m: float) -> float:
+	return maxf(working_height_m, 0.0) * 0.25
+
+
+## Evaluates ground extension ladder pitch angle against PF&R safety bounds:
+##   - Optimal working angle: 75 deg (70..78 deg green band, 4:1 rule).
+##   - Too shallow (< 62 deg): slip-out hazard warning.
+##   - Too steep   (> 82 deg): tip-back hazard warning.
+static func evaluate_ladder_climbing_angle(working_height_m: float, butt_distance_m: float) -> Dictionary:
+	var h: float = maxf(working_height_m, 0.01)
+	var d: float = maxf(butt_distance_m, 0.01)
+	var angle_deg: float = rad_to_deg(atan2(h, d))
+	var butt_4to1: float = compute_optimal_butt_distance_4to1(h)
+	var butt_75: float = h / tan(deg_to_rad(LADDER_ANGLE_OPT_DEG))
+	var ratio: float = h / d
+	var status: String = "OPTIMAL"
+	var safe: bool = true
+	var warning: String = ""
+	if angle_deg < LADDER_ANGLE_MIN_DEG:
+		status = "TOO_SHALLOW"
+		safe = false
+		warning = "LADDER TOO SHALLOW (%.1f° < 62°) — SLIP-OUT HAZARD! MOVE BUTT IN TO %.2f m (4:1 RULE / 75°)" % [angle_deg, butt_4to1]
+	elif angle_deg > LADDER_ANGLE_MAX_DEG:
+		status = "TOO_STEEP"
+		safe = false
+		warning = "LADDER TOO STEEP (%.1f° > 82°) — TIP-BACK HAZARD! PULL BUTT OUT TO %.2f m (4:1 RULE / 75°)" % [angle_deg, butt_4to1]
+	elif angle_deg < LADDER_ANGLE_GOOD_LO_DEG or angle_deg > LADDER_ANGLE_GOOD_HI_DEG:
+		status = "ACCEPTABLE"
+		safe = true
+		warning = "LADDER PITCH %.1f° — TUNE TOWARD 75° OPTIMAL (4:1 RULE: %.2f m BUTT)" % [angle_deg, butt_4to1]
+	return {
+		"angle_deg": angle_deg,
+		"working_height_m": h,
+		"butt_distance_m": d,
+		"rule_4to1_butt_m": butt_4to1,
+		"exact_75_butt_m": butt_75,
+		"height_to_butt_ratio": ratio,
+		"status": status,
+		"safe": safe,
+		"optimal": status == "OPTIMAL",
+		"warning": warning,
+	}
+
+
+## Evaluates climbing angle for any deployed base->support-point pair in 3D world space.
+static func evaluate_ladder_placement_angle(base_pos: Vector3, support_pos: Vector3) -> Dictionary:
+	var h: float = maxf(support_pos.y - base_pos.y, 0.01)
+	var d: float = maxf(Vector2(support_pos.x - base_pos.x, support_pos.z - base_pos.z).length(), 0.01)
+	return evaluate_ladder_climbing_angle(h, d)
+
+
+## Evaluates whether a 14-ft roof ladder with folding forged-steel ridge hooks can engage a given roof spec.
+## Respects real flat vs pitched geometry cleanly (zero assumption that a flat roof has a gable ridge!).
+static func evaluate_roof_ladder_hooks(roof_spec: Dictionary, world_pos: Vector3) -> Dictionary:
+	if roof_spec.is_empty() or not roof_spec.has("peak") or not roof_spec.has("eave") or not roof_spec.has("hz"):
+		return {"ok": false, "hooks_deployed": false, "pitch_deg": 0.0,
+			"reason": "Flat roof — no ridge for 14-ft roof ladder hooks"}
+	var rise: float = float(roof_spec["peak"]) - float(roof_spec["eave"])
+	var hz: float = float(roof_spec["hz"])
+	if rise <= 0.15 or hz < 0.8:
+		return {"ok": false, "hooks_deployed": false, "pitch_deg": 0.0,
+			"reason": "Flat / low-slope roof — no ridge for 14-ft roof ladder hooks"}
+	var pitch_deg: float = rad_to_deg(atan2(rise, hz))
+	var slope_len: float = sqrt(rise * rise + hz * hz)
+	return {
+		"ok": true,
+		"hooks_deployed": true,
+		"pitch_deg": pitch_deg,
+		"slope_length_m": slope_len,
+		"ladder_length_m": minf(ROOF_LADDER_LENGTH, maxf(slope_len, 2.2)),
+		"world_pos": world_pos,
+		"reason": "",
+	}
+
+
+## Authentic PF&R vertical ventilation cut sizing (exact m^2) for K12 rotary saw / chainsaw louver & coffin cuts.
+static func compute_vent_cut_spec(cut_style: String, tool_id: String, is_flat_roof: bool) -> Dictionary:
+	var s := cut_style.strip_edges().to_lower()
+	if s.is_empty() or s == "auto":
+		if tool_id == "k12_saw" or is_flat_roof:
+			s = "coffin"
+		else:
+			s = "louver"
+	match s:
+		"coffin":
+			return {
+				"style": "coffin",
+				"width_m": VENT_4X4_SIDE_M,
+				"length_m": VENT_COFFIN_LEN_M,
+				"area_m2": VENT_4X4_SIDE_M * VENT_COFFIN_LEN_M,
+				"label": "4'x6' COFFIN CUT",
+				"technique": "K12 / chainsaw coffin cut (perimeter + diagonal relief kerfs)",
+			}
+		"inspection":
+			return {
+				"style": "inspection",
+				"width_m": VENT_4X4_SIDE_M,
+				"length_m": VENT_4X4_SIDE_M,
+				"area_m2": VENT_4X4_SIDE_M * VENT_4X4_SIDE_M,
+				"label": "4'x4' INSPECTION / VENT HOLE",
+				"technique": "4'x4' inspection and vertical exhaust cut",
+			}
+		_:
+			return {
+				"style": "louver",
+				"width_m": VENT_4X4_SIDE_M,
+				"length_m": VENT_4X4_SIDE_M,
+				"area_m2": VENT_4X4_SIDE_M * VENT_4X4_SIDE_M,
+				"label": "4'x4' LOUVER CUT",
+				"technique": "Pitched-roof louver cut (sheathing rolled between rafters)",
+			}
+
+
+## Pure NIST / UL FSRI vertical ventilation coupling model:
+##   - Coordinated with hose attack (water_ready = true): visibly lifts smoke neutral plane with no fire-spread penalty.
+##   - Uncoordinated BEFORE water is ready (water_ready = false): warns & accelerates fire spread via new flow path!
+static func compute_vent_fire_coupling(area_m2: float, water_ready: bool, neutral_plane_m: float,
+		room_height_m: float = 2.65, vent_limited: bool = false, temp_upper_c: float = 450.0) -> Dictionary:
+	var a: float = maxf(area_m2, 0.0)
+	var rh: float = maxf(room_height_m, 2.0)
+	var np0: float = clampf(neutral_plane_m, 0.15, rh * 0.95)
+	var headroom: float = maxf(0.0, rh * 0.92 - np0)
+	var area_factor: float = clampf(a / VENT_4X4_AREA_M2, 0.0, 4.0)
+	if a <= 0.01:
+		return {
+			"coordinated": water_ready,
+			"area_m2": 0.0,
+			"neutral_plane_before_m": np0,
+			"neutral_plane_after_m": np0,
+			"neutral_plane_lift_m": 0.0,
+			"spread_rate_mult": 1.0,
+			"warning": "",
+		}
+	if water_ready:
+		var lift: float = clampf(headroom * (1.0 - exp(-0.62 * area_factor)), 0.0, headroom)
+		return {
+			"coordinated": true,
+			"area_m2": a,
+			"neutral_plane_before_m": np0,
+			"neutral_plane_after_m": np0 + lift,
+			"neutral_plane_lift_m": lift,
+			"spread_rate_mult": 1.0,
+			"warning": "",
+		}
+	# Uncoordinated ventilation opened before water is ready -> flow-path intake accelerates fire spread!
+	var heat_f: float = clampf((temp_upper_c - 220.0) / 380.0, 0.25, 1.4)
+	var vl_boost: float = 0.30 if vent_limited else 0.0
+	var spread_mult: float = clampf(1.28 + 0.26 * sqrt(area_factor) * heat_f + vl_boost, 1.30, 2.25)
+	var partial_lift: float = clampf(headroom * 0.14 * minf(area_factor, 1.5), 0.0, 0.24)
+	return {
+		"coordinated": false,
+		"area_m2": a,
+		"neutral_plane_before_m": np0,
+		"neutral_plane_after_m": np0 + partial_lift,
+		"neutral_plane_lift_m": partial_lift,
+		"spread_rate_mult": spread_mult,
+		"warning": "WARNING: UNCOORDINATED VENTILATION (%.2f m²) BEFORE WATER READY — FLOW PATH ACCELERATING FIRE SPREAD (%.2fx)!" % [a, spread_mult],
+	}
 
 
 func _path_clear(p: Dictionary, from: Vector3) -> bool:
@@ -519,13 +752,164 @@ func _deploy(p: Dictionary) -> Dictionary:
 	var node := _make_ladder(0.0)
 	node.name = "Ladder_24ft"
 	add_child(node)
+	var ang_info := evaluate_ladder_placement_angle(p.base, p.edge)
 	var l := {"node": node, "base": p.base, "top": p.top, "edge": p.edge, "out": p.out, "up": p.up,
-		"length": p.length, "run": p.run, "roof_y": p.roof_y, "wall": p.wall, "anim": 0.0}
+		"length": p.length, "run": p.run, "roof_y": p.roof_y, "wall": p.wall, "anim": 0.0,
+		"climb_angle_deg": float(ang_info["angle_deg"]),
+		"butt_distance_m": float(ang_info["butt_distance_m"]),
+		"rule_4to1_butt_m": float(ang_info["rule_4to1_butt_m"]),
+		"angle_status": str(ang_info["status"]),
+		"angle_warning": str(ang_info["warning"])}
 	ladders.append(l)
 	_pose_raise(l)
 	_audio("play_collision_bump", 0.45)
+	if not bool(ang_info["safe"]):
+		ladder_angle_warning.emit(float(ang_info["angle_deg"]), str(ang_info["status"]), str(ang_info["warning"]))
 	ladder_deployed.emit(l.base, l.top)
 	return l
+
+
+## Deploys a PF&R 14-ft aluminum roof ladder with folding forged-steel ridge hooks over a pitched roof peak.
+## Refuses cleanly on flat roofs without assuming any gable ridge exists.
+func deploy_roof_ladder(player_pos: Vector3, player_forward: Vector3, deploy_hooks: bool = true) -> Dictionary:
+	var out := {"ok": false, "hooks_deployed": false, "pitch_deg": 0.0, "base": Vector3.ZERO, "ridge": Vector3.ZERO, "node": null, "msg": ""}
+	var spot := _find_roof_ladder_spot(player_pos, player_forward)
+	if not bool(spot.get("ok", false)):
+		out["msg"] = str(spot.get("reason", "Stand on a pitched roof to deploy the 14-ft roof ladder"))
+		return out
+	while roof_ladders.size() >= MAX_ROOF_LADDERS:
+		var old: Dictionary = roof_ladders.pop_front()
+		if is_instance_valid(old.get("node")):
+			(old["node"] as Node3D).queue_free()
+	var ridge: Vector3 = spot["ridge"]
+	var base: Vector3 = spot["base"]
+	var normal: Vector3 = spot["normal"]
+	var along: Vector3 = spot["along"]
+	var pitch_deg: float = float(spot["pitch_deg"])
+	var length_m: float = float(spot["length_m"])
+	var node := _make_roof_ladder_mesh(length_m, deploy_hooks)
+	node.name = "Roof_Ladder_14ft"
+	add_child(node)
+	var up_slope := (ridge - base).normalized()
+	var right_axis := up_slope.cross(normal).normalized()
+	var true_normal := right_axis.cross(up_slope).normalized()
+	node.global_transform = Transform3D(Basis(right_axis, up_slope, true_normal), base + true_normal * 0.04)
+	var rec := {
+		"node": node, "base": base, "ridge": ridge, "normal": true_normal, "along": along,
+		"hooks_deployed": deploy_hooks, "pitch_deg": pitch_deg, "length": length_m,
+	}
+	roof_ladders.append(rec)
+	_audio("play_collision_bump", 0.55)
+	roof_ladder_deployed.emit(base, ridge, deploy_hooks, pitch_deg)
+	out.merge({
+		"ok": true, "hooks_deployed": deploy_hooks, "pitch_deg": pitch_deg,
+		"base": base, "ridge": ridge, "node": node,
+		"msg": "14-FT ROOF LADDER DEPLOYED — RIDGE HOOKS LOCKED OVER PEAK (%.0f° PITCH)" % pitch_deg if deploy_hooks \
+			else "14-FT ROOF LADDER PLACED (HOOKS STOWED — DEPLOY RIDGE HOOKS BEFORE STEPPING ON!)",
+	}, true)
+	return out
+
+
+func _find_roof_ladder_spot(player_pos: Vector3, _forward: Vector3) -> Dictionary:
+	var bad := {"ok": false, "reason": "Stand on a pitched roof to deploy the 14-ft roof ladder"}
+	if not is_inside_tree():
+		return bad
+	if world_data and player_pos.y <= world_data.sample_height(player_pos.x, player_pos.z) + VENT_MIN_HEIGHT:
+		return bad
+	var mask := L_TERRAIN | L_BUILDING
+	var under := _ray(player_pos + Vector3.UP * 0.8, player_pos + Vector3.DOWN * 1.8, mask)
+	if under.is_empty():
+		return bad
+	if not _ray(player_pos + Vector3.UP * 1.9, player_pos + Vector3.UP * 16.0, mask).is_empty():
+		return bad
+	var roof := _roof_of(under)
+	var eval := evaluate_roof_ladder_hooks(roof, player_pos)
+	if not bool(eval["ok"]):
+		bad["reason"] = str(eval["reason"])
+		return bad
+	for rl in roof_ladders:
+		if (rl["base"] as Vector3).distance_to(player_pos) < 3.5 or (rl["ridge"] as Vector3).distance_to(player_pos) < 3.5:
+			bad["reason"] = "14-ft roof ladder already deployed on this slope"
+			return bad
+	var xf := (roof.node as Node3D).global_transform
+	var p := xf.affine_inverse() * player_pos
+	var side := 1.0 if p.z >= 0.0 else -1.0
+	var ridge_lim := maxf(float(roof.ridge) - 0.35, 0.0)
+	var x := clampf(p.x, -ridge_lim, ridge_lim)
+	var hz := float(roof.hz)
+	var peak := float(roof.peak)
+	var eave := float(roof.eave)
+	var length_m := float(eval["ladder_length_m"])
+	var slope_len := maxf(float(eval["slope_length_m"]), 0.5)
+	var frac := clampf(length_m / slope_len, 0.25, 1.0)
+	var ridge_local := Vector3(x, peak, 0.0)
+	var base_local := Vector3(x, lerpf(peak, eave, frac), hz * frac * side)
+	var rise := peak - eave
+	var normal := (xf.basis * Vector3(0.0, hz, rise * side)).normalized()
+	return {
+		"ok": true,
+		"ridge": xf * ridge_local,
+		"base": xf * base_local,
+		"normal": normal,
+		"along": xf.basis.x.normalized(),
+		"pitch_deg": float(eval["pitch_deg"]),
+		"length_m": length_m,
+		"reason": "",
+	}
+
+
+## Procedural PF&R 14-ft aluminum roof ladder with twin deployed forged-steel ridge hooks (low draw count, VFX_LAYER).
+func _make_roof_ladder_mesh(length_m: float, hooks_deployed: bool) -> Node3D:
+	var root := Node3D.new()
+	var alum := StandardMaterial3D.new()
+	alum.albedo_color = Color(0.76, 0.79, 0.82)
+	alum.metallic = 0.78
+	alum.roughness = 0.32
+	var steel := StandardMaterial3D.new()
+	steel.albedo_color = Color(0.18, 0.19, 0.21)
+	steel.metallic = 0.88
+	steel.roughness = 0.35
+	var st_a := SurfaceTool.new()
+	st_a.begin(Mesh.PRIMITIVE_TRIANGLES)
+	var box := BoxMesh.new()
+	box.size = Vector3.ONE
+	var hw := ROOF_LADDER_WIDTH * 0.5
+	# Twin aluminum I-beam side rails
+	for sx: float in [-hw, hw]:
+		st_a.append_from(box, 0, Transform3D(Basis.from_scale(Vector3(0.032, length_m, 0.075)), Vector3(sx, length_m * 0.5, 0.0)))
+	# Corrugated rungs at 0.35 m spacing
+	var n_rungs := maxi(2, int(floor((length_m - 0.35) / RUNG_PITCH)))
+	for r in range(n_rungs):
+		var ry := RUNG_FIRST + float(r) * RUNG_PITCH
+		st_a.append_from(box, 0, Transform3D(Basis.from_scale(Vector3(ROOF_LADDER_WIDTH - 0.02, 0.030, 0.030)), Vector3(0.0, ry, 0.0)))
+	var rail_mi := MeshInstance3D.new()
+	rail_mi.name = "RoofLadder_RailsAndRungs"
+	rail_mi.mesh = st_a.commit()
+	rail_mi.material_override = alum
+	rail_mi.layers = VFX_LAYER
+	rail_mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	root.add_child(rail_mi)
+
+	# Forged-steel folding ridge hooks (deployed over opposite ridge slope when hooks_deployed == true!)
+	var st_h := SurfaceTool.new()
+	st_h.begin(Mesh.PRIMITIVE_TRIANGLES)
+	for sx: float in [-hw, hw]:
+		if hooks_deployed:
+			# Extending out past tip (+Y) and curving down (-Z) to hook cleanly over the far side of the peak
+			st_h.append_from(box, 0, Transform3D(Basis.from_scale(Vector3(0.024, 0.24, 0.026)), Vector3(sx, length_m + 0.11, -0.02)))
+			st_h.append_from(box, 0, Transform3D(Basis.from_scale(Vector3(0.024, 0.032, ROOF_LADDER_HOOK_DROP)), Vector3(sx, length_m + 0.22, -ROOF_LADDER_HOOK_DROP * 0.5)))
+			st_h.append_from(box, 0, Transform3D(Basis.from_scale(Vector3(0.024, 0.16, 0.028)), Vector3(sx, length_m + 0.15, -ROOF_LADDER_HOOK_DROP)))
+		else:
+			# Folded flat inward along rails when stowed
+			st_h.append_from(box, 0, Transform3D(Basis.from_scale(Vector3(0.024, 0.28, 0.024)), Vector3(sx * 0.88, length_m - 0.14, 0.04)))
+	var hook_mi := MeshInstance3D.new()
+	hook_mi.name = "Ridge_Hooks"
+	hook_mi.mesh = st_h.commit()
+	hook_mi.material_override = steel
+	hook_mi.layers = VFX_LAYER
+	hook_mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	root.add_child(hook_mi)
+	return root
 
 
 static func _ladder_basis(up: Vector3, out: Vector3) -> Basis:
@@ -900,11 +1284,115 @@ func grab_vent_saw_mesh() -> Node3D:
 	return hold
 
 
-## Cuts a 4x4 ft hole in the roof in front of the player. {ok, did, msg, pos, node}
-func try_cut_roof_vent(player_pos: Vector3, player_forward: Vector3, equipped_tool_id: String) -> Dictionary:
-	var out := {"ok": false, "did": "", "msg": "", "pos": Vector3.ZERO, "node": null}
+func set_vent_cut_style(style: String) -> String:
+	var s := style.strip_edges().to_lower()
+	if s in ["auto", "louver", "coffin", "inspection"]:
+		selected_vent_cut_style = s
+	return selected_vent_cut_style
+
+
+func get_last_vent_area_m2() -> float:
+	return _last_vent_area_m2
+
+
+func get_total_open_vent_area_m2() -> float:
+	var total := 0.0
+	for v in vents:
+		total += float(v.get("area_m2", VENT_4X4_AREA_M2))
+	return total
+
+
+func get_ladder_and_vent_status() -> Dictionary:
+	var latest_angle := LADDER_ANGLE_OPT_DEG
+	var latest_status := "NONE"
+	var latest_warn := ""
+	if not ladders.is_empty():
+		var last_l: Dictionary = ladders[-1]
+		latest_angle = float(last_l.get("climb_angle_deg", LADDER_ANGLE_OPT_DEG))
+		latest_status = str(last_l.get("angle_status", "OPTIMAL"))
+		latest_warn = str(last_l.get("angle_warning", ""))
+	return {
+		"extension_ladders_deployed": ladders.size(),
+		"roof_ladders_deployed": roof_ladders.size(),
+		"latest_ladder_angle_deg": latest_angle,
+		"latest_ladder_angle_status": latest_status,
+		"latest_ladder_angle_warning": latest_warn,
+		"vents_cut": vents.size(),
+		"total_vent_area_m2": get_total_open_vent_area_m2(),
+		"selected_cut_style": selected_vent_cut_style,
+		"water_ready": is_hose_attack_ready(),
+		"uncoordinated_spread_active": _uncoordinated_spread_active,
+		"last_vent": _last_vent_info.duplicate(),
+	}
+
+
+func _resolve_attack_siblings() -> void:
+	if _siblings_scanned or not is_inside_tree():
+		return
+	_siblings_scanned = true
+	var p := get_parent()
+	if p == null:
+		return
+	for ch in p.get_children():
+		if _pump_panel_ref == null and "master_discharge_psi" in ch:
+			_pump_panel_ref = ch
+		if _hose_system_ref == null and ch.has_method("get_nozzle_telemetry_data"):
+			_hose_system_ref = ch
+
+
+## True when a charged hose attack line / suppression water is ready or flowing on the fire.
+func is_hose_attack_ready() -> bool:
+	_resolve_attack_siblings()
+	if is_instance_valid(fire_engine):
+		if fire_engine.has_method("get_fire_status"):
+			var fs: Dictionary = fire_engine.call("get_fire_status")
+			if bool(fs.get("water_on", false)) or float(fs.get("nozzle_psi", 0.0)) >= 40.0:
+				return true
+			if float(fs.get("knockdown_pct", 0.0)) >= 10.0:
+				return true
+		if "zone_dynamics" in fire_engine:
+			var zd: Variant = fire_engine.get("zone_dynamics")
+			if zd is FireZoneDynamics and float((zd as FireZoneDynamics).wetness) >= 0.05:
+				return true
+	if is_instance_valid(_hose_system_ref) and _hose_system_ref.has_method("get_nozzle_telemetry_data"):
+		var nt: Dictionary = _hose_system_ref.call("get_nozzle_telemetry_data")
+		if bool(nt.get("flowing", false)) or float(nt.get("psi", 0.0)) >= 50.0:
+			return true
+	if is_instance_valid(_pump_panel_ref) and "master_discharge_psi" in _pump_panel_ref:
+		var mpsi: float = float(_pump_panel_ref.get("master_discharge_psi"))
+		if mpsi >= 75.0:
+			var gpm_v: Variant = _pump_panel_ref.get("total_gpm")
+			if gpm_v != null and float(gpm_v) >= 40.0:
+				return true
+	return false
+
+
+## Direct FireZoneDynamics coupling helper (for standalone zone dynamics scenarios & Academy drills).
+func apply_vent_to_zone_dynamics(zd: FireZoneDynamics, area_m2: float, water_ready: bool) -> Dictionary:
+	if zd == null:
+		return compute_vent_fire_coupling(area_m2, water_ready, 1.15, 2.65, false, 420.0)
+	var coupling := compute_vent_fire_coupling(area_m2, water_ready, zd.neutral_plane_y, zd.room_height_m, zd.vent_limited, zd.temp_upper_c)
+	zd.register_roof_ventilation(area_m2)
+	if water_ready:
+		var cap_y: float = zd.room_height_m * 0.94
+		var lift_m: float = float(coupling["neutral_plane_lift_m"])
+		zd.neutral_plane_y = clampf(zd.neutral_plane_y + lift_m * 0.65, 0.15, cap_y)
+		zd.layer_interface_y = clampf(zd.layer_interface_y + lift_m * 0.55, 0.20, cap_y)
+		zd.attic_pressure_pa *= 0.52
+	else:
+		zd.spread_rate = clampf(zd.spread_rate * float(coupling["spread_rate_mult"]), 1.25, 2.5)
+	return coupling
+
+
+## Cuts a 4'x4' louver / inspection hole or 4'x6' coffin cut in the roof in front of the player.
+## Reports exact open vent area (m^2) to fire_zone_dynamics / fire_propagation_engine, lifts smoke neutral plane when
+## coordinated with hose attack, and realistically warns & accelerates fire spread if opened BEFORE water is ready!
+func try_cut_roof_vent(player_pos: Vector3, player_forward: Vector3, equipped_tool_id: String,
+		cut_style_override: String = "") -> Dictionary:
+	var out := {"ok": false, "did": "", "msg": "", "pos": Vector3.ZERO, "node": null,
+		"area_m2": 0.0, "cut_style": "", "coordinated": true, "neutral_plane_lift_m": 0.0, "spread_rate_mult": 1.0}
 	if not (equipped_tool_id in VENT_TOOLS):
-		out.msg = "Needs the vent saw, an axe or a New York hook"
+		out.msg = "Needs the vent saw, K12 rotary saw, an axe or a New York hook"
 		return out
 	if is_climbing():
 		out.msg = "Step onto the roof first"
@@ -921,27 +1409,70 @@ func try_cut_roof_vent(player_pos: Vector3, player_forward: Vector3, equipped_to
 	var pos: Vector3 = spot.pos
 	var normal: Vector3 = spot.normal
 	var along: Vector3 = spot.along
+	var is_flat: bool = bool(spot.get("is_flat", false))
 	along = (along - normal * along.dot(normal)).normalized()
+	var style_choice := cut_style_override if not cut_style_override.is_empty() else selected_vent_cut_style
+	var spec := compute_vent_cut_spec(style_choice, equipped_tool_id, is_flat)
+	var area_m2: float = float(spec["area_m2"])
+	var cut_style: String = str(spec["style"])
+	var cut_label: String = str(spec["label"])
+
 	var root := Node3D.new()
-	root.name = "Roof_Vent"
+	root.name = "Roof_Vent_%s" % cut_style
 	add_child(root)
 	root.global_position = pos
 	var hole := _instance(HOLE_GLB)
 	root.add_child(hole)
-	hole.basis = Basis(along, normal, along.cross(normal))
+	var sx: float = float(spec["width_m"]) / VENT_4X4_SIDE_M
+	var sz: float = float(spec["length_m"]) / VENT_4X4_SIDE_M
+	hole.basis = Basis(along, normal, along.cross(normal)) * Basis.from_scale(Vector3(sx, 1.0, sz))
 	hole.position = normal * 0.015
 
 	var fire := _fire_under(pos)
 	_dress_hole(hole, fire)
-	_burst(root, normal, equipped_tool_id == "vent_saw")
-	var vent := {"node": root, "smoke": null, "embers": null, "pos": pos, "normal": normal, "fire": fire}
+	_burst(root, normal, equipped_tool_id in ["vent_saw", "k12_saw", "chainsaw"])
+	var vent := {"node": root, "smoke": null, "embers": null, "pos": pos, "normal": normal, "fire": fire,
+		"area_m2": area_m2, "cut_style": cut_style, "is_flat": is_flat, "coordinated": true}
 	vents.append(vent)
+	_last_vent_area_m2 = area_m2
 	_audio("play_collision_bump", 0.8)
+
+	var coupling := {"coordinated": true, "neutral_plane_before_m": 0.0, "neutral_plane_after_m": 0.0,
+		"neutral_plane_lift_m": 0.0, "spread_rate_mult": 1.0, "warning": ""}
+	var msg := ""
 	if fire:
 		_start_smoke(vent)
-		_release_heat(pos)
-	out.merge({"ok": true, "did": "vent_cut", "fire": fire, "pos": pos, "node": root,
-		"msg": "ROOF VENTED: heat and smoke lifting out of the attic" if fire else "Roof opened: attic is clear, no fire below"}, true)
+		var water_ready := is_hose_attack_ready()
+		vent["coordinated"] = water_ready
+		coupling = _release_heat_with_area(pos, area_m2, water_ready, spec)
+		var lift_m: float = float(coupling["neutral_plane_lift_m"])
+		var sp_mult: float = float(coupling["spread_rate_mult"])
+		if water_ready:
+			msg = "COORDINATED %s (%.2f m²) — NEUTRAL PLANE LIFTING +%.2f m, HEAT & SMOKE VENTING!" % [cut_label, area_m2, lift_m]
+		else:
+			msg = "WARNING: UNCOORDINATED %s (%.2f m²) BEFORE WATER READY — FLOW PATH ACCELERATING FIRE SPREAD (%.2fx)!" % [cut_label, area_m2, sp_mult]
+			uncoordinated_vent_warning.emit(pos, area_m2, sp_mult, msg)
+		vertical_vent_effect.emit(pos, area_m2, cut_style, water_ready, lift_m, sp_mult)
+	else:
+		msg = "%s OPENED (%.2f m²): attic is clear, no fire below" % [cut_label, area_m2]
+	_last_vent_info = {
+		"pos": pos, "area_m2": area_m2, "cut_style": cut_style, "cut_label": cut_label,
+		"fire": fire, "is_flat": is_flat,
+		"coordinated": bool(coupling["coordinated"]),
+		"neutral_plane_before_m": float(coupling["neutral_plane_before_m"]),
+		"neutral_plane_after_m": float(coupling["neutral_plane_after_m"]),
+		"neutral_plane_lift_m": float(coupling["neutral_plane_lift_m"]),
+		"spread_rate_mult": float(coupling["spread_rate_mult"]),
+	}
+	out.merge({
+		"ok": true, "did": "vent_cut", "fire": fire, "pos": pos, "node": root, "msg": msg,
+		"area_m2": area_m2, "cut_style": cut_style, "cut_label": cut_label, "is_flat": is_flat,
+		"coordinated": bool(coupling["coordinated"]),
+		"neutral_plane_before_m": float(coupling["neutral_plane_before_m"]),
+		"neutral_plane_after_m": float(coupling["neutral_plane_after_m"]),
+		"neutral_plane_lift_m": float(coupling["neutral_plane_lift_m"]),
+		"spread_rate_mult": float(coupling["spread_rate_mult"]),
+	}, true)
 	roof_vent_cut.emit(pos, "")
 	return out
 
@@ -970,8 +1501,10 @@ func _find_vent_spot(player_pos: Vector3, forward: Vector3) -> Dictionary:
 		var roof := _roof_of(hit)
 		if roof.is_empty():
 			s = _flat_surface(hit, f)
+			s["is_flat"] = true
 		else:
 			s = _hip_surface(roof, hit.position)
+			s["is_flat"] = false
 		if not bool(s.ok):
 			continue
 		for v in vents:
@@ -1022,45 +1555,119 @@ func _fire_intensity() -> float:
 
 
 func _release_heat(pos: Vector3) -> void:
+	_release_heat_with_area(pos, VENT_4X4_AREA_M2, is_hose_attack_ready(), compute_vent_cut_spec("louver", "vent_saw", false))
+
+
+func _release_heat_with_area(pos: Vector3, area_m2: float, water_ready: bool, _spec: Dictionary) -> Dictionary:
+	var np_before: float = 1.15
+	var room_h: float = 2.65
+	var vent_limited: bool = false
+	var temp_upper: float = 420.0
+	var zd: FireZoneDynamics = null
+	if is_instance_valid(fire_engine):
+		if "zone_dynamics" in fire_engine:
+			var z_cand: Variant = fire_engine.get("zone_dynamics")
+			if z_cand is FireZoneDynamics:
+				zd = z_cand
+		if fire_engine.has_method("get_fire_status"):
+			var fs: Dictionary = fire_engine.call("get_fire_status")
+			np_before = float(fs.get("neutral_plane_m", np_before))
+			vent_limited = bool(fs.get("vent_limited", false))
+			temp_upper = float(fs.get("temp_upper_c", temp_upper))
+		if zd != null:
+			room_h = zd.room_height_m
+			np_before = zd.neutral_plane_y
+			vent_limited = zd.vent_limited
+			temp_upper = zd.temp_upper_c
+	var coupling := compute_vent_fire_coupling(area_m2, water_ready, np_before, room_h, vent_limited, temp_upper)
+	if not is_instance_valid(fire_engine):
+		return coupling
+	# Report exact open vent area (m^2) to fire_propagation_engine (which feeds FireZoneDynamics)
 	if fire_engine.has_method("register_roof_ventilation"):
-		fire_engine.call("register_roof_ventilation", pos)
+		fire_engine.call("register_roof_ventilation", pos, area_m2)
+	else:
+		# Fallback fire engine without register_roof_ventilation()
+		if "_smoke_fill" in fire_engine:
+			var sf_mult := 0.45 if water_ready else 0.78
+			fire_engine.set("_smoke_fill", float(fire_engine.get("_smoke_fill")) * sf_mult)
+		if "_bank_down" in fire_engine and water_ready:
+			fire_engine.set("_bank_down", 0.0)
+	if water_ready:
+		# Coordinated vertical ventilation: visibly lifts the interior smoke neutral plane & clears spread penalty
+		_clear_uncoordinated_spread_boost()
+		var lift_m: float = float(coupling["neutral_plane_lift_m"])
+		if zd != null:
+			var cap_y: float = room_h * 0.94
+			zd.neutral_plane_y = clampf(zd.neutral_plane_y + lift_m * 0.65, 0.15, cap_y)
+			zd.layer_interface_y = clampf(zd.layer_interface_y + lift_m * 0.55, 0.20, cap_y)
+			zd.attic_pressure_pa *= 0.52
+		var cells_c: Variant = fire_engine.get("cells") if "cells" in fire_engine else null
+		if cells_c is Array:
+			for c: Variant in cells_c:
+				if c is Dictionary and (c as Dictionary).has("temp_c"):
+					c["temp_c"] = lerpf(22.0, float(c["temp_c"]), 0.80)
+	else:
+		# Uncoordinated ventilation BEFORE water is ready: new flow path accelerates fire growth & draft!
+		var sp_mult: float = float(coupling["spread_rate_mult"])
+		if "spread_rate" in fire_engine:
+			if not _uncoordinated_spread_active:
+				_saved_base_spread_rate = float(fire_engine.get("spread_rate"))
+				_uncoordinated_spread_active = true
+			fire_engine.set("spread_rate", clampf(_saved_base_spread_rate * sp_mult, 1.25, 2.5))
+		elif zd != null:
+			if not _uncoordinated_spread_active:
+				_saved_base_spread_rate = zd.spread_rate
+				_uncoordinated_spread_active = true
+			zd.spread_rate = clampf(_saved_base_spread_rate * sp_mult, 1.25, 2.5)
+		var cells_u: Variant = fire_engine.get("cells") if "cells" in fire_engine else null
+		if cells_u is Array:
+			for c: Variant in cells_u:
+				if c is Dictionary and float((c as Dictionary).get("wetness", 0.0)) < 0.2:
+					var tc: float = float((c as Dictionary).get("temp_c", 22.0))
+					if tc > 120.0:
+						c["temp_c"] = minf(tc + 32.0 * (sp_mult - 1.0), 950.0)
+	return coupling
+
+
+func _clear_uncoordinated_spread_boost() -> void:
+	if not _uncoordinated_spread_active:
 		return
-	# No dedicated hook yet: lift the smoke layer and take the gas temperature below flashover. Burning fuel still needs water.
-	if "_smoke_fill" in fire_engine:
-		fire_engine.set("_smoke_fill", float(fire_engine.get("_smoke_fill")) * 0.45)
-	if "_bank_down" in fire_engine:
-		fire_engine.set("_bank_down", 0.0)
-	var cells: Variant = fire_engine.get("cells")
-	if cells is Array:
-		for c: Variant in cells:
-			if c is Dictionary and (c as Dictionary).has("temp_c"):
-				c["temp_c"] = lerpf(22.0, float(c["temp_c"]), 0.68)
+	_uncoordinated_spread_active = false
+	if is_instance_valid(fire_engine) and "spread_rate" in fire_engine:
+		fire_engine.set("spread_rate", _saved_base_spread_rate)
 
 
 ## While a vent is open over a fire, smoke leaves as fast as it is made. It stops with the fire, and starts if the building
-## catches fire after the cut.
+## catches fire after the cut. Once hose attack arrives, any prior uncoordinated spread boost settles back cleanly.
 func _update_vents(delta: float) -> void:
 	_fire_tick += delta
 	if _fire_tick < 0.5:
 		return
 	_fire_tick = 0.0
 	var venting := false
+	var water_ready := is_hose_attack_ready()
+	if _uncoordinated_spread_active and water_ready:
+		_clear_uncoordinated_spread_boost()
 	for v in vents:
 		if not is_instance_valid(v.node):
 			continue
 		var fire := _fire_under(v.pos)
 		venting = venting or fire
+		if fire and water_ready and not bool(v.get("coordinated", true)):
+			v["coordinated"] = true
 		if fire == bool(v.fire):
 			continue
 		v.fire = fire
 		if fire:
 			_start_smoke(v)
-			_release_heat(v.pos)
+			_release_heat_with_area(v.pos, float(v.get("area_m2", VENT_4X4_AREA_M2)), water_ready, {})
 		else:
 			for p: Variant in [v.smoke, v.embers]:
 				if is_instance_valid(p):
 					(p as GPUParticles3D).emitting = false
-	if venting and not fire_engine.has_method("register_roof_ventilation") and "_smoke_fill" in fire_engine:
+	if not venting and _uncoordinated_spread_active:
+		_clear_uncoordinated_spread_boost()
+	if venting and is_instance_valid(fire_engine) and not fire_engine.has_method("register_roof_ventilation") and "_smoke_fill" in fire_engine:
 		fire_engine.set("_smoke_fill", minf(float(fire_engine.get("_smoke_fill")), 0.45))
 
 
@@ -1307,19 +1914,25 @@ func _audio(method: String, arg: Variant) -> void:
 		audio_mgr.call(method, arg)
 
 
-## Clears ladders, vents and any climb in progress (shift reset).
+## Clears ladders, roof ladders, vents and any climb in progress (shift reset).
 func reset_all() -> void:
 	if is_climbing():
 		_end_climb()
 	cancel_carry()
+	_clear_uncoordinated_spread_boost()
 	for l in ladders:
 		if is_instance_valid(l.node):
 			(l.node as Node3D).queue_free()
+	for rl in roof_ladders:
+		if is_instance_valid(rl.get("node")):
+			(rl["node"] as Node3D).queue_free()
 	for v in vents:
 		if is_instance_valid(v.node):
 			(v.node as Node3D).queue_free()
 	ladders.clear()
+	roof_ladders.clear()
 	vents.clear()
+	_last_vent_info = {}
 
 
 # =============================================================================

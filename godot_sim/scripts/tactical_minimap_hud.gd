@@ -49,11 +49,38 @@ const PARK_ZONES := [
 ]
 
 const AGENCY_COLORS := {
-	"E9": Color(1.0, 0.36, 0.30),
-	"C4": Color(1.0, 0.86, 0.46),
-	"AMR": Color(0.46, 0.68, 1.0),
-	"PPB": Color(0.32, 0.92, 1.0),
+	"E9": Color(0.98, 0.24, 0.20),
+	"C4": Color(0.97, 0.98, 1.00),
+	"B4": Color(0.97, 0.98, 1.00),
+	"BC4": Color(0.97, 0.98, 1.00),
+	"BATTALION 4": Color(0.97, 0.98, 1.00),
+	"TRUCK": Color(1.00, 0.72, 0.18),
+	"TRUCK 19": Color(1.00, 0.72, 0.18),
+	"T19": Color(1.00, 0.72, 0.18),
+	"L19": Color(1.00, 0.72, 0.18),
+	"T1": Color(1.00, 0.72, 0.18),
+	"T9": Color(1.00, 0.72, 0.18),
+	"T25": Color(1.00, 0.72, 0.18),
+	"LADDER": Color(1.00, 0.72, 0.18),
+	"AMR": Color(0.32, 0.72, 1.00),
+	"M309": Color(0.32, 0.72, 1.00),
+	"MEDIC": Color(0.32, 0.72, 1.00),
+	"PPB": Color(0.32, 0.92, 1.00),
+	"E2": Color(1.00, 0.44, 0.24),
 }
+
+# NFPA 291 Portland Water Bureau hydrant flow-capacity bonnet colors
+const NFPA_HYD_BLUE := Color(0.20, 0.64, 1.00, 0.98)           # Class AA: >= 1500 GPM (arterials)
+const NFPA_HYD_GREEN := Color(0.22, 0.90, 0.46, 0.98)          # Class A:  1000–1499 GPM (collectors)
+const NFPA_HYD_ORANGE := Color(1.00, 0.58, 0.14, 0.98)         # Class B:  500–999 GPM (residential)
+const NFPA_HYD_RED := Color(0.96, 0.24, 0.22, 0.98)            # Class C:  < 500 GPM (dead-ends / hills)
+const NFPA_HYD_CONNECTED_CYAN := Color(0.16, 0.96, 1.00, 1.0)  # Active connected hydrant glow
+
+const COLLAPSE_AMBER := Color(1.00, 0.72, 0.16, 0.92)
+const COLLAPSE_CRIMSON := Color(1.00, 0.22, 0.20, 0.96)
+const HOSE_ATTACK_COL := Color(1.00, 0.36, 0.20, 0.94)
+const HOSE_SUPPLY_COL := Color(1.00, 0.82, 0.26, 0.94)
+const HOSE_SUPPLY_FLOW_COL := Color(0.18, 0.95, 1.00, 0.98)
 
 var world_data: WorldData
 var zoom_radius_m: float = DEFAULT_ZOOM_M
@@ -93,6 +120,53 @@ var _mobile_mode: bool = false
 var _streets: Array[Dictionary] = []
 var _fire_block_lines: Array[Dictionary] = []
 var _hydrants_xz: PackedVector2Array = PackedVector2Array()
+var _hydrants_gpm: PackedFloat32Array = PackedFloat32Array()
+var _hydrants_nfpa_tier: PackedInt32Array = PackedInt32Array()  # 3=Blue, 2=Green, 1=Orange, 0=Red
+
+# V17 Battalion Chief Command-Board live tactical overlays
+var _connected_hyd_override: int = -2   # -2 = auto-detect from ModularHoseSystem/fire_status, -1 = none, >=0 = explicit idx
+var _connected_hyd_idx: int = -1
+var _collapse_zone_active: bool = false
+var _collapse_zone_explicit: bool = false
+var _collapse_zone_center: Vector3 = Vector3.ZERO
+var _collapse_zone_radius_m: float = 0.0
+var _collapse_zone_severity: String = ""
+var _wind_override_active: bool = false
+var _wind_dir_deg: float = 215.0        # Meteorological FROM deg (0=N, 90=E, 180=S, 270=W)
+var _wind_speed_mph: float = 5.0
+var _hose_runs_override: bool = false
+var _explicit_hose_runs: Array[Dictionary] = []
+var _live_hose_runs: Array[Dictionary] = []
+var _siblings_checked: bool = false
+var _sib_weather_ctrl: Node = null
+var _sib_modular_hose: Node = null
+var _sib_roof_sounding: Node = null
+var _sib_ic_orders: Node = null
+var _sib_fire_engine: Node = null
+var _sib_c4_fleet: Node = null
+var _sibling_poll_accum: float = 0.0
+
+# Pre-allocated fire building footprint & zero-allocation radar draw buffers (60-FPS lightweight)
+var _fire_bldg_active: bool = false
+var _fire_bldg_flashover: bool = false
+var _fire_bldg_center: Vector3 = Vector3.ZERO
+var _fire_bldg_half_max: float = 5.5
+var _fire_bldg_height_m: float = 7.5
+var _fire_bldg_xz: PackedVector2Array = PackedVector2Array()
+var _unit_markers_explicit: bool = false
+var _auto_unit_markers: Array[Dictionary] = []
+var _disc_poly_1: PackedVector2Array = PackedVector2Array()
+var _disc_poly_2: PackedVector2Array = PackedVector2Array()
+var _fov_poly: PackedVector2Array = PackedVector2Array()
+var _chev_out_poly: PackedVector2Array = PackedVector2Array()
+var _chev_in_poly: PackedVector2Array = PackedVector2Array()
+var _star_pts: PackedVector2Array = PackedVector2Array()
+var _collapse_poly: PackedVector2Array = PackedVector2Array()
+var _bldg_radar_poly: PackedVector2Array = PackedVector2Array()
+var _cone_poly: PackedVector2Array = PackedVector2Array()
+var _tri_buf: PackedVector2Array = PackedVector2Array()
+var _quad_buf: PackedVector2Array = PackedVector2Array()
+var _poly5_buf: PackedVector2Array = PackedVector2Array()
 
 # Live radar state updated via update_radar()
 var _actor_pos: Vector3 = Vector3(-28.4, 48.7, -7.8)
@@ -154,15 +228,59 @@ class _GpsArrowCanvas extends Control:
 			owner_hud._draw_gps_arrow(self)
 
 
+func _init() -> void:
+	_init_radar_draw_buffers()
+
+
 func _ready() -> void:
 	name = "TacticalMinimapHUD"
 	layer = 2
+	if _tri_buf.size() != 3:
+		_init_radar_draw_buffers()
 	_build_ui()
 	_apply_mobile_layout()
 	_sync_visibility()
 	var vp := get_viewport()
 	if vp != null and not vp.size_changed.is_connected(_on_viewport_resized):
 		vp.size_changed.connect(_on_viewport_resized)
+
+
+func _init_radar_draw_buffers() -> void:
+	var center := Vector2(RADAR_HALF, RADAR_HALF)
+	_disc_poly_1.resize(24)
+	_disc_poly_2.resize(24)
+	for i in range(24):
+		var u := Vector2.from_angle(TAU * float(i) / 24.0)
+		_disc_poly_1[i] = u * (RADAR_DISC_R - 1.0)
+		_disc_poly_2[i] = u * (RADAR_DISC_R - 2.0)
+
+	_fov_poly.resize(10)
+	_fov_poly[0] = center
+	var half_fov := deg_to_rad(30.0)
+	for k in range(9):
+		var a := -PI * 0.5 - half_fov + (2.0 * half_fov) * (float(k) / 8.0)
+		_fov_poly[k + 1] = center + Vector2(cos(a), sin(a)) * 32.0
+
+	_chev_out_poly = PackedVector2Array([
+		center + Vector2(0.0, -9.0),
+		center + Vector2(7.0, 6.5),
+		center + Vector2(0.0, 3.2),
+		center + Vector2(-7.0, 6.5),
+	])
+	_chev_in_poly = PackedVector2Array([
+		center + Vector2(0.0, -7.2),
+		center + Vector2(5.2, 5.0),
+		center + Vector2(0.0, 2.2),
+		center + Vector2(-5.2, 5.0),
+	])
+	_star_pts.resize(16)
+	_collapse_poly.resize(28)
+	_bldg_radar_poly.resize(4)
+	_cone_poly.resize(8)
+	_tri_buf.resize(3)
+	_quad_buf.resize(4)
+	_poly5_buf.resize(5)
+	_fire_bldg_xz.resize(4)
 
 
 func _exit_tree() -> void:
@@ -417,6 +535,10 @@ func _process(delta: float) -> void:
 	if not hud_visible:
 		return
 	# Keep pulsing beacons, hydrant ring & attic fire warning smoothly animated (~30 Hz redraw)
+	_sibling_poll_accum += delta
+	if _sibling_poll_accum >= 0.20:
+		_sibling_poll_accum = 0.0
+		_sync_live_command_board_siblings()
 	_redraw_accum += delta
 	if _redraw_accum >= 0.033:
 		_redraw_accum = 0.0
@@ -487,10 +609,11 @@ func update_gps_guidance(gps: Dictionary) -> void:
 	_gps_arrow_canvas.queue_redraw()
 
 
-## Responding units to show on the radar: [{"id": "C4" | "AMR" | "PPB", "pos": Vector3}, ...]. An optional "label"
-## replaces the id text, and an optional "color" the agency colour. Pass [] to clear.
+## Responding units to show on the radar: [{"id": "C4" | "B4" | "T19" | "AMR" | "PPB", "pos": Vector3}, ...].
+## An optional "label" replaces the id text, and an optional "color" the agency colour. Pass [] to clear.
 func update_unit_markers(units: Array) -> void:
 	_unit_markers = units
+	_unit_markers_explicit = not units.is_empty()
 	if radar_enabled and _radar_canvas:
 		_radar_canvas.queue_redraw()
 
@@ -541,6 +664,375 @@ func clear_tactical_markers() -> void:
 
 func get_tactical_markers() -> Array[Dictionary]:
 	return _tactical_markers.duplicate()
+
+
+## V17 Battalion Chief Command-Board: Optional 1.5x Structural Collapse Zone Perimeter.
+## Pass radius_m <= 0.0 or severity == "" to clear and hide the safety circle cleanly.
+func set_collapse_zone(center: Vector3, radius_m: float, severity: String = "amber") -> void:
+	var sev := severity.strip_edges().to_lower()
+	_collapse_zone_explicit = true
+	if radius_m <= 0.0 or sev.is_empty():
+		_collapse_zone_active = false
+		_collapse_zone_radius_m = 0.0
+		_collapse_zone_severity = ""
+		if radar_enabled and _radar_canvas:
+			_radar_canvas.queue_redraw()
+		return
+	_collapse_zone_active = true
+	_collapse_zone_center = center
+	_collapse_zone_radius_m = maxf(2.0, radius_m)
+	_collapse_zone_severity = sev
+	if radar_enabled and _radar_canvas:
+		_radar_canvas.queue_redraw()
+
+
+func clear_collapse_zone() -> void:
+	_collapse_zone_explicit = false
+	if not _collapse_zone_active and _collapse_zone_radius_m == 0.0 and _collapse_zone_severity.is_empty():
+		return
+	_collapse_zone_active = false
+	_collapse_zone_radius_m = 0.0
+	_collapse_zone_severity = ""
+	if radar_enabled and _radar_canvas:
+		_radar_canvas.queue_redraw()
+
+
+func get_collapse_zone() -> Dictionary:
+	return {
+		"active": _collapse_zone_active,
+		"center": _collapse_zone_center,
+		"radius_m": _collapse_zone_radius_m,
+		"severity": _collapse_zone_severity,
+	}
+
+
+## Sets live wind direction (meteorological FROM degrees: 0=N, 90=E, 180=S, 270=W) and speed (mph)
+## for the radar corner wind arrow and downwind smoke-drift exposure cone.
+func set_wind_state(wind_dir_deg: float, wind_speed_mph: float) -> void:
+	_wind_override_active = true
+	_wind_dir_deg = fposmod(wind_dir_deg, 360.0)
+	_wind_speed_mph = maxf(0.0, wind_speed_mph)
+	if radar_enabled and _radar_canvas:
+		_radar_canvas.queue_redraw()
+
+
+func clear_wind_override() -> void:
+	_wind_override_active = false
+
+
+## Highlights an active connected hydrant in glowing cyan (-1 = none, -2 = auto-detect from hose system).
+func set_connected_hydrant(hydrant_idx: int) -> void:
+	_connected_hyd_override = hydrant_idx
+	if hydrant_idx >= -1:
+		_connected_hyd_idx = hydrant_idx
+	if radar_enabled and _radar_canvas:
+		_radar_canvas.queue_redraw()
+
+
+## Sets explicit active attack / supply hose runs to render on the tactical radar.
+## Each item: {"pts": PackedVector3Array | PackedVector2Array | Array, "kind": "attack" | "supply", "flowing": bool}.
+## Pass [] to clear explicit override and return to live auto-sensing from ModularHoseSystem.
+func set_hose_runs(runs: Array) -> void:
+	if runs.is_empty():
+		_hose_runs_override = false
+		_explicit_hose_runs.clear()
+		if radar_enabled and _radar_canvas:
+			_radar_canvas.queue_redraw()
+		return
+	var parsed: Array[Dictionary] = []
+	for item in runs:
+		if not (item is Dictionary):
+			continue
+		var d := item as Dictionary
+		var pts2 := _parse_pts_to_xz(d.get("pts", PackedVector2Array()))
+		if pts2.size() < 2:
+			continue
+		var k := str(d.get("kind", "attack")).strip_edges().to_lower()
+		parsed.append({
+			"pts": pts2,
+			"kind": "supply" if k == "supply" else "attack",
+			"flowing": bool(d.get("flowing", false)),
+		})
+	_hose_runs_override = true
+	_explicit_hose_runs = parsed
+	if radar_enabled and _radar_canvas:
+		_radar_canvas.queue_redraw()
+
+
+func get_hydrant_flow_gpm(hydrant_idx: int) -> float:
+	if hydrant_idx < 0 or hydrant_idx >= _hydrants_gpm.size():
+		return 0.0
+	return _hydrants_gpm[hydrant_idx]
+
+
+func get_hydrant_nfpa_class(hydrant_idx: int) -> String:
+	if hydrant_idx < 0 or hydrant_idx >= _hydrants_nfpa_tier.size():
+		return "UNKNOWN"
+	return _nfpa_name_for_tier(_hydrants_nfpa_tier[hydrant_idx])
+
+
+func _parse_pts_to_xz(raw: Variant) -> PackedVector2Array:
+	var out := PackedVector2Array()
+	if raw is PackedVector2Array:
+		return raw as PackedVector2Array
+	if raw is PackedVector3Array:
+		var p3 := raw as PackedVector3Array
+		out.resize(p3.size())
+		for i in range(p3.size()):
+			out[i] = Vector2(p3[i].x, p3[i].z)
+		return out
+	if raw is Array:
+		for item in (raw as Array):
+			if item is Vector2:
+				out.append(item as Vector2)
+			elif item is Vector3:
+				var v3 := item as Vector3
+				out.append(Vector2(v3.x, v3.z))
+			elif item is Array and (item as Array).size() >= 2:
+				var a := item as Array
+				out.append(Vector2(float(a[0]), float(a[1])))
+	return out
+
+
+func _resolve_command_board_siblings() -> void:
+	if _siblings_checked:
+		return
+	var par := get_parent()
+	if par == null:
+		return
+	_siblings_checked = true
+	var wx: Variant = par.get("weather_ctrl")
+	if wx is Node and is_instance_valid(wx):
+		_sib_weather_ctrl = wx as Node
+	var mh: Variant = par.get("hose_system")
+	if not (mh is Node and is_instance_valid(mh)):
+		mh = par.get("modular_hose")
+	if mh is Node and is_instance_valid(mh):
+		_sib_modular_hose = mh as Node
+	var rs: Variant = par.get("roof_sounding")
+	if rs is Node and is_instance_valid(rs):
+		_sib_roof_sounding = rs as Node
+	var ico: Variant = par.get("cmd_orders")
+	if not (ico is Node and is_instance_valid(ico)):
+		ico = par.get("ic_orders")
+	if ico is Node and is_instance_valid(ico):
+		_sib_ic_orders = ico as Node
+	var fe: Variant = par.get("fire_engine")
+	if fe is Node and is_instance_valid(fe):
+		_sib_fire_engine = fe as Node
+	var flt: Variant = par.get("c4_fleet")
+	if flt is Node and is_instance_valid(flt):
+		_sib_c4_fleet = flt as Node
+	if _sib_roof_sounding == null or _sib_ic_orders == null or _sib_modular_hose == null or _sib_fire_engine == null:
+		for ch in par.get_children():
+			if _sib_roof_sounding == null and ch.has_method("get_structural_integrity_state"):
+				_sib_roof_sounding = ch
+			elif _sib_ic_orders == null and ch.has_method("get_collapse_zone_info"):
+				_sib_ic_orders = ch
+			elif _sib_modular_hose == null and ch.has_method("get_nozzle_telemetry_data"):
+				_sib_modular_hose = ch
+			elif _sib_fire_engine == null and ch.has_method("get_active_compartment_info"):
+				_sib_fire_engine = ch
+
+
+func _sync_live_command_board_siblings() -> void:
+	_resolve_command_board_siblings()
+	if not _wind_override_active and is_instance_valid(_sib_weather_ctrl):
+		var wd: Variant = _sib_weather_ctrl.get("wind_dir_deg")
+		var ws: Variant = _sib_weather_ctrl.get("wind_speed_mph")
+		if wd != null:
+			_wind_dir_deg = fposmod(float(wd), 360.0)
+		if ws != null:
+			_wind_speed_mph = maxf(0.0, float(ws))
+
+	var detected_hyd := -1
+	var detected_runs: Array[Dictionary] = []
+	if is_instance_valid(_sib_modular_hose):
+		var hstates: Variant = _sib_modular_hose.get("hydrant_states")
+		if hstates is Dictionary:
+			for h_idx_v in (hstates as Dictionary).keys():
+				var h_obj: Variant = (hstates as Dictionary)[h_idx_v]
+				if h_obj is Object:
+					var h_line: Variant = (h_obj as Object).get("line")
+					var h_open := bool((h_obj as Object).get("valve_open"))
+					if h_line != null or h_open:
+						detected_hyd = int(h_idx_v)
+						if h_open:
+							break
+		if not _hose_runs_override:
+			var lines_v: Variant = _sib_modular_hose.get("lines")
+			if lines_v is Array:
+				for ln_v in (lines_v as Array):
+					if not (ln_v is Object):
+						continue
+					var ln := ln_v as Object
+					var raw_cp: Variant = ln.get("cp")
+					var pts2 := _parse_pts_to_xz(raw_cp)
+					if pts2.size() < 2:
+						pts2 = _parse_pts_to_xz(ln.get("pts"))
+					if pts2.size() < 2:
+						continue
+					var kind := str(ln.get("kind")).to_lower()
+					var psi_v: Variant = ln.get("psi")
+					var psi := float(psi_v) if psi_v != null else 0.0
+					if detected_hyd < 0:
+						var ea: Variant = ln.get("a")
+						var eb: Variant = ln.get("b")
+						if ea is Object and str((ea as Object).get("state")) == "hydrant":
+							var ha_v: Variant = (ea as Object).get("hydrant")
+							if ha_v != null:
+								detected_hyd = int(ha_v)
+						elif eb is Object and str((eb as Object).get("state")) == "hydrant":
+							var hb_v: Variant = (eb as Object).get("hydrant")
+							if hb_v != null:
+								detected_hyd = int(hb_v)
+					detected_runs.append({
+						"pts": pts2,
+						"kind": "supply" if kind == "supply" else "attack",
+						"flowing": psi >= 20.0,
+					})
+
+	if _connected_hyd_override == -2:
+		if detected_hyd >= 0:
+			_connected_hyd_idx = detected_hyd
+		elif bool(_fire_status.get("hydrant_connected", false)) and _nearest_hyd_idx >= 0:
+			_connected_hyd_idx = _nearest_hyd_idx
+		else:
+			_connected_hyd_idx = -1
+	else:
+		_connected_hyd_idx = _connected_hyd_override
+
+	if not _hose_runs_override:
+		_live_hose_runs = detected_runs
+
+	# Auto-sync active burning building footprint from FirePropagationEngine
+	_fire_bldg_active = false
+	if is_instance_valid(_sib_fire_engine) and _sib_fire_engine.has_method("get_active_compartment_info"):
+		var cinfo: Dictionary = _sib_fire_engine.call("get_active_compartment_info")
+		if bool(cinfo.get("active", false)) and cinfo.has("frame"):
+			var frm: Transform3D = cinfo["frame"]
+			var outer_v: Variant = cinfo.get("outer", Rect2())
+			var half_v: Vector2 = cinfo.get("half", Vector2(5.0, 4.0))
+			var bx0 := -half_v.x
+			var bx1 := half_v.x
+			var bz0 := -half_v.y
+			var bz1 := half_v.y
+			if outer_v is Rect2:
+				var r_out := outer_v as Rect2
+				if r_out.size.x > 2.5 and r_out.size.y > 2.5:
+					bx0 = r_out.position.x
+					bx1 = r_out.end.x
+					bz0 = r_out.position.y
+					bz1 = r_out.end.y
+			if _fire_bldg_xz.size() < 4:
+				_fire_bldg_xz.resize(4)
+			var c0 := frm * Vector3(bx0, 0.0, bz0)
+			var c1 := frm * Vector3(bx1, 0.0, bz0)
+			var c2 := frm * Vector3(bx1, 0.0, bz1)
+			var c3 := frm * Vector3(bx0, 0.0, bz1)
+			_fire_bldg_xz[0] = Vector2(c0.x, c0.z)
+			_fire_bldg_xz[1] = Vector2(c1.x, c1.z)
+			_fire_bldg_xz[2] = Vector2(c2.x, c2.z)
+			_fire_bldg_xz[3] = Vector2(c3.x, c3.z)
+			_fire_bldg_center = (c0 + c2) * 0.5
+			_fire_bldg_half_max = maxf((bx1 - bx0) * 0.5, (bz1 - bz0) * 0.5)
+			var floor_y := float(cinfo.get("floor_y", 0.0))
+			var ceil_y := float(cinfo.get("ceiling_y", floor_y + 2.8))
+			_fire_bldg_height_m = clampf((ceil_y - floor_y) + 4.2, 5.5, 14.0)
+			_fire_bldg_flashover = bool(cinfo.get("flashover", false))
+			_fire_bldg_active = true
+
+	# Auto-sync live mutual-aid units (Truck 19, Battalion 4 / C4, AMR, PPB, Engine 2) from Station9C4AndFleet
+	if not _unit_markers_explicit:
+		_auto_unit_markers.clear()
+		if is_instance_valid(_sib_c4_fleet):
+			_collect_fleet_unit_markers(_sib_c4_fleet)
+
+	# Auto-sync live 1.5x Structural Collapse Zone from RoofSoundingAndCollapse / IncidentCommandOrders /
+	# compromised FirePropagationEngine structure (unless explicitly controlled via set_collapse_zone()).
+	if not _collapse_zone_explicit:
+		var auto_active := false
+		var auto_center := Vector3.ZERO
+		var auto_radius := 0.0
+		var auto_sev := ""
+		if is_instance_valid(_sib_ic_orders) and _sib_ic_orders.has_method("get_collapse_zone_info"):
+			var czi: Dictionary = _sib_ic_orders.call("get_collapse_zone_info")
+			if bool(czi.get("evacuation_active", false)) and float(czi.get("collapse_zone_m", 0.0)) > 0.5:
+				var c_raw: Variant = czi.get("center", Vector3.ZERO)
+				auto_center = (c_raw as Vector3) if (c_raw is Vector3) else Vector3.ZERO
+				if auto_center == Vector3.ZERO:
+					var inc_fb := _get_incident_world_xz()
+					if inc_fb.x < 1e8:
+						auto_center = Vector3(inc_fb.x, _actor_pos.y, inc_fb.y)
+				if auto_center != Vector3.ZERO:
+					auto_active = true
+					auto_radius = float(czi.get("collapse_zone_m", 0.0))
+					auto_sev = "critical"
+		if not auto_active and is_instance_valid(_sib_roof_sounding) and _sib_roof_sounding.has_method("get_structural_integrity_state"):
+			var rst: Dictionary = _sib_roof_sounding.call("get_structural_integrity_state")
+			if bool(rst.get("active", false)):
+				var min_res := float(rst.get("min_reserve_ratio", 1.0))
+				var stage := int(rst.get("collapse_stage", 1))
+				var ev_ord := bool(rst.get("evacuate_ordered", false))
+				var cz_m := float(rst.get("collapse_zone_m", 0.0))
+				if (ev_ord or stage >= 2 or min_res < 0.50) and cz_m > 0.5:
+					var inc_xz := _get_incident_world_xz()
+					if inc_xz.x < 1e8:
+						auto_active = true
+						auto_center = Vector3(inc_xz.x, _actor_pos.y, inc_xz.y)
+						auto_radius = cz_m
+						auto_sev = "critical" if (ev_ord or stage >= 3 or min_res < 0.28) else "amber"
+		if not auto_active and _is_fire_active(_fire_status):
+			var is_flash := bool(_fire_status.get("flashover", false)) or _fire_bldg_flashover
+			var is_bd := bool(_fire_status.get("backdraft_primed", false))
+			var attic_c := int(_fire_status.get("attic_cells", 0))
+			var temp_u := float(_fire_status.get("temp_upper_c", 20.0))
+			if is_flash or is_bd or attic_c >= 3 or temp_u >= 580.0:
+				var inc_xz := _get_incident_world_xz()
+				if _fire_bldg_active:
+					auto_center = _fire_bldg_center
+				elif inc_xz.x < 1e8:
+					auto_center = Vector3(inc_xz.x, _actor_pos.y, inc_xz.y)
+				if auto_center != Vector3.ZERO:
+					auto_active = true
+					auto_radius = clampf(_fire_bldg_half_max + 1.5 * _fire_bldg_height_m, 12.0, 32.0)
+					auto_sev = "critical" if (is_flash or is_bd) else "amber"
+		_collapse_zone_active = auto_active
+		_collapse_zone_center = auto_center
+		_collapse_zone_radius_m = auto_radius
+		_collapse_zone_severity = auto_sev
+
+
+func _collect_fleet_unit_markers(fleet_node: Node) -> void:
+	for ch in fleet_node.get_children():
+		if not (ch is Node3D) or not (ch as Node3D).visible:
+			continue
+		var n3 := ch as Node3D
+		var meta_k := str(n3.get_meta("unit_kind", "")).strip_edges().to_lower()
+		var nm_lo := n3.name.to_lower()
+		var uid := ""
+		var lbl := ""
+		if meta_k == "c4" or meta_k == "b4" or meta_k == "bc4" or "chief" in nm_lo or "battalion" in nm_lo or nm_lo.begins_with("c4"):
+			uid = "B4"
+			lbl = "B4/C4"
+		elif meta_k in ["t19", "truck", "truck19", "ladder", "t1", "t9", "t25"] or "truck" in nm_lo or "ladder" in nm_lo or "t19" in nm_lo:
+			uid = "T19"
+			lbl = "T19" if ("19" in meta_k or "19" in nm_lo or meta_k == "truck") else meta_k.to_upper()
+		elif meta_k in ["amr", "medic", "m309"] or "amr" in nm_lo or "medic" in nm_lo or "ambulance" in nm_lo:
+			uid = "AMR"
+			lbl = "AMR"
+		elif meta_k == "ppb" or "ppb" in nm_lo or "cruiser" in nm_lo:
+			if "officer" in nm_lo:
+				continue
+			uid = "PPB"
+			lbl = "PPB"
+		elif meta_k == "e2" or "engine2" in nm_lo:
+			uid = "E2"
+			lbl = "E2"
+		if uid.is_empty():
+			continue
+		var pos := n3.global_position if n3.is_inside_tree() else n3.position
+		_auto_unit_markers.append({"id": uid, "label": lbl, "pos": pos})
 
 
 static func _bb(txt: String) -> String:
@@ -968,6 +1460,129 @@ func _bake_world_geometry() -> void:
 	# Sort by tier so tertiary draws first, secondary second, and Chavez Blvd crisp on top!
 	_streets.sort_custom(func(a: Dictionary, b: Dictionary) -> bool: return int(a["tier"]) < int(b["tier"]))
 
+	# 5. Pre-bake authentic NFPA 291 Portland Water Bureau hydrant flow capacities
+	_classify_hydrants_nfpa291()
+
+
+static func _point_to_seg_dist2(px: float, pz: float, ax: float, az: float, bx: float, bz: float) -> float:
+	var dx := bx - ax
+	var dz := bz - az
+	var l2 := dx * dx + dz * dz
+	if l2 < 1e-6:
+		var ox := px - ax
+		var oz := pz - az
+		return ox * ox + oz * oz
+	var t := clampf(((px - ax) * dx + (pz - az) * dz) / l2, 0.0, 1.0)
+	var qx := ax + t * dx
+	var qz := az + t * dz
+	var rx := px - qx
+	var rz := pz - qz
+	return rx * rx + rz * rz
+
+
+static func _nfpa_tier_from_gpm(gpm: float) -> int:
+	if gpm >= 1500.0:
+		return 3
+	if gpm >= 1000.0:
+		return 2
+	if gpm >= 500.0:
+		return 1
+	return 0
+
+
+static func _nfpa_color_for_tier(tier: int) -> Color:
+	match tier:
+		3:
+			return NFPA_HYD_BLUE
+		2:
+			return NFPA_HYD_GREEN
+		1:
+			return NFPA_HYD_ORANGE
+		_:
+			return NFPA_HYD_RED
+
+
+static func _nfpa_hex_for_tier(tier: int) -> String:
+	match tier:
+		3:
+			return "#4da6ff"
+		2:
+			return "#3de678"
+		1:
+			return "#ff9626"
+		_:
+			return "#f53d38"
+
+
+static func _nfpa_name_for_tier(tier: int) -> String:
+	match tier:
+		3:
+			return "BLUE"
+		2:
+			return "GREEN"
+		1:
+			return "ORANGE"
+		_:
+			return "RED"
+
+
+func _classify_hydrants_nfpa291() -> void:
+	var n := _hydrants_xz.size()
+	_hydrants_gpm.resize(n)
+	_hydrants_nfpa_tier.resize(n)
+	if n == 0:
+		return
+	var raw_hyds: Array = world_data.hydrants if world_data != null else []
+	for i in range(n):
+		var h_xz := _hydrants_xz[i]
+		var explicit_gpm := -1.0
+		var hyd_y := 48.6
+		if i < raw_hyds.size() and raw_hyds[i] is Array:
+			var rh: Array = raw_hyds[i]
+			if rh.size() >= 3:
+				hyd_y = float(rh[2])
+			if rh.size() >= 4 and float(rh[3]) > 0.0:
+				explicit_gpm = float(rh[3])
+		if explicit_gpm > 0.0:
+			_hydrants_gpm[i] = explicit_gpm
+			_hydrants_nfpa_tier[i] = _nfpa_tier_from_gpm(explicit_gpm)
+			continue
+
+		var d_chavez2 := 1e18
+		var d_art2 := 1e18
+		var d_col2 := 1e18
+		for st: Dictionary in _streets:
+			var r: Rect2 = st["rect"]
+			# Fast AABB rejection (> 240 m away cannot influence arterial/collector tier)
+			if h_xz.x < r.position.x - 240.0 or h_xz.x > r.end.x + 240.0 \
+					or h_xz.y < r.position.y - 240.0 or h_xz.y > r.end.y + 240.0:
+				continue
+			var pts: PackedVector2Array = st["pts"]
+			var tier := int(st["tier"])
+			for k in range(pts.size() - 1):
+				var d2 := _point_to_seg_dist2(h_xz.x, h_xz.y, pts[k].x, pts[k].y, pts[k + 1].x, pts[k + 1].y)
+				if tier >= 3:
+					d_chavez2 = minf(d_chavez2, d2)
+					d_art2 = minf(d_art2, d2)
+				elif tier == 2:
+					d_art2 = minf(d_art2, d2)
+				else:
+					d_col2 = minf(d_col2, d2)
+
+		var d_art := sqrt(d_art2)
+		var d_col := sqrt(d_col2)
+		var gpm := 425.0
+		if d_art <= 38.0:
+			gpm = 1950.0 if d_chavez2 <= 36.0 * 36.0 else 1650.0
+		elif d_art <= 125.0 or d_col <= 38.0:
+			gpm = 1200.0
+		elif d_art <= 235.0 and hyd_y < 95.0:
+			gpm = 750.0
+		else:
+			gpm = 425.0
+		_hydrants_gpm[i] = gpm
+		_hydrants_nfpa_tier[i] = _nfpa_tier_from_gpm(gpm)
+
 
 func _append_street_poly(raw_pts: Array, tier: int) -> void:
 	if raw_pts.size() < 2:
@@ -1038,12 +1653,20 @@ func _update_tool_and_fire_badge() -> void:
 			var dx := _nearest_hyd_xz.x - _actor_pos.x
 			var dz := _nearest_hyd_xz.y - _actor_pos.z
 			var card := _vec_to_cardinal(dx, dz)
-			var dist_col := "#4df29c" if _nearest_hyd_dist_m <= 60.0 else ("#ffd04d" if _nearest_hyd_dist_m <= 140.0 else "#82e8ff")
-			_hydrant_label.text = "[color=#38efff][b]NEAREST HYDRANT:[/b][/color] [color=%s][b]%.0f ft[/b][/color] (%.0fm %s)" % [
-				dist_col, hyd_ft, _nearest_hyd_dist_m, card
-			]
+			var h_tier := _hydrants_nfpa_tier[_nearest_hyd_idx] if _nearest_hyd_idx < _hydrants_nfpa_tier.size() else 2
+			var h_gpm := int(round(_hydrants_gpm[_nearest_hyd_idx])) if _nearest_hyd_idx < _hydrants_gpm.size() else 1200
+			var nfpa_hex := _nfpa_hex_for_tier(h_tier)
+			if _connected_hyd_idx >= 0 and _connected_hyd_idx == _nearest_hyd_idx:
+				_hydrant_label.text = "[color=#29f5ff][b]HYDRANT CONNECTED:[/b][/color] [color=#29f5ff][b]%d GPM[/b][/color] (%.0f ft %s)" % [
+					h_gpm, hyd_ft, card
+				]
+			else:
+				var dist_col := "#4df29c" if _nearest_hyd_dist_m <= 60.0 else ("#ffd04d" if _nearest_hyd_dist_m <= 140.0 else "#82e8ff")
+				_hydrant_label.text = "[color=#38efff][b]HYDRANT:[/b][/color] [color=%s][b]%.0f ft[/b][/color] (%s · [color=%s][b]%d GPM[/b][/color])" % [
+					dist_col, hyd_ft, card, nfpa_hex, h_gpm
+				]
 		else:
-			_hydrant_label.text = "[color=#38efff][b]NEAREST HYDRANT:[/b][/color] N/A"
+			_hydrant_label.text = "[color=#38efff][b]HYDRANT:[/b][/color] N/A"
 
 	if _fire_box == null:
 		return
@@ -1234,16 +1857,52 @@ func _clip_segment_to_circle(a: Vector2, b: Vector2, r: float) -> PackedVector2A
 
 
 ## The parts of a polygon inside a disc of radius r around the origin. Every piece is safe to draw: slivers that
-## canvas_item_add_polygon could not triangulate are dropped.
+## canvas_item_add_polygon could not triangulate are dropped. Uses pre-baked disc polygons to avoid per-frame allocs.
 func _clip_polygon_to_disc(poly: PackedVector2Array, r: float) -> Array[PackedVector2Array]:
-	var disc := PackedVector2Array()
-	for i in range(24):
-		disc.append(Vector2.from_angle(TAU * float(i) / 24.0) * r)
+	var disc := _disc_poly_2
+	if is_equal_approx(r, RADAR_DISC_R - 1.0) and _disc_poly_1.size() == 24:
+		disc = _disc_poly_1
+	elif not is_equal_approx(r, RADAR_DISC_R - 2.0) or _disc_poly_2.size() != 24:
+		disc = PackedVector2Array()
+		disc.resize(24)
+		for i in range(24):
+			disc[i] = Vector2.from_angle(TAU * float(i) / 24.0) * r
 	var out: Array[PackedVector2Array] = []
 	for p: PackedVector2Array in Geometry2D.intersect_polygons(poly, disc):
 		if p.size() >= 3 and Geometry2D.triangulate_polygon(p).size() >= 3:
 			out.append(p)
 	return out
+
+
+## Zero-allocation circle-clipped segment draw (replaces per-segment PackedVector2Array allocation in hot loop!).
+func _draw_clipped_segment(c: Control, center: Vector2, a: Vector2, b: Vector2, r: float, col: Color, width: float) -> void:
+	var r2 := r * r
+	var a_sq := a.length_squared()
+	var b_sq := b.length_squared()
+	if a_sq <= r2 and b_sq <= r2:
+		c.draw_line(center + a, center + b, col, width, true)
+		return
+	var dx := b.x - a.x
+	var dy := b.y - a.y
+	var aa := dx * dx + dy * dy
+	if aa < 1e-6:
+		return
+	var bb := 2.0 * (a.x * dx + a.y * dy)
+	var cc := a_sq - r2
+	var disc := bb * bb - 4.0 * aa * cc
+	if disc < 0.0:
+		return
+	var sq := sqrt(disc)
+	var inv_2a := 0.5 / aa
+	var lo := maxf(0.0, (-bb - sq) * inv_2a)
+	var hi := minf(1.0, (-bb + sq) * inv_2a)
+	if lo >= hi:
+		return
+	c.draw_line(
+		Vector2(center.x + a.x + dx * lo, center.y + a.y + dy * lo),
+		Vector2(center.x + a.x + dx * hi, center.y + a.y + dy * hi),
+		col, width, true
+	)
 
 
 func _draw_clipped_polyline(c: Control, center: Vector2, pts: PackedVector2Array, cos_h: float, sin_h: float, px_per_m: float, col: Color, width: float, clip_r: float) -> void:
@@ -1252,9 +1911,7 @@ func _draw_clipped_polyline(c: Control, center: Vector2, pts: PackedVector2Array
 	var prev := _world_to_radar(pts[0].x, pts[0].y, cos_h, sin_h, px_per_m)
 	for i in range(1, pts.size()):
 		var cur := _world_to_radar(pts[i].x, pts[i].y, cos_h, sin_h, px_per_m)
-		var seg := _clip_segment_to_circle(prev, cur, clip_r)
-		if seg.size() == 2:
-			c.draw_line(center + seg[0], center + seg[1], col, width, true)
+		_draw_clipped_segment(c, center, prev, cur, clip_r, col, width)
 		prev = cur
 
 
@@ -1280,10 +1937,11 @@ func _draw_radar_canvas(c: Control) -> void:
 	for pz: Rect2 in PARK_ZONES:
 		if not pz.intersects(query_rect):
 			continue
-		var park := PackedVector2Array()
-		for pt: Vector2 in [pz.position, Vector2(pz.end.x, pz.position.y), pz.end, Vector2(pz.position.x, pz.end.y)]:
-			park.append(_world_to_radar(pt.x, pt.y, cos_h, sin_h, px_per_m))
-		for piece: PackedVector2Array in _clip_polygon_to_disc(park, disc_r - 1.0):
+		_bldg_radar_poly[0] = _world_to_radar(pz.position.x, pz.position.y, cos_h, sin_h, px_per_m)
+		_bldg_radar_poly[1] = _world_to_radar(pz.end.x, pz.position.y, cos_h, sin_h, px_per_m)
+		_bldg_radar_poly[2] = _world_to_radar(pz.end.x, pz.end.y, cos_h, sin_h, px_per_m)
+		_bldg_radar_poly[3] = _world_to_radar(pz.position.x, pz.end.y, cos_h, sin_h, px_per_m)
+		for piece: PackedVector2Array in _clip_polygon_to_disc(_bldg_radar_poly, disc_r - 1.0):
 			c.draw_colored_polygon(Transform2D(0.0, center) * piece, Color(0.09, 0.25, 0.16, 0.42))
 
 	# Range rings (1/3 & 2/3 zoom) + subtle crosshairs
@@ -1328,7 +1986,25 @@ func _draw_radar_canvas(c: Control) -> void:
 			_draw_clipped_polyline(c, center, rpts, cos_h, sin_h, px_per_m, Color(0.24, 0.95, 1.0, 0.94), 2.8, disc_r - 2.0)
 			_draw_route_chevrons(c, center, rpts, cos_h, sin_h, px_per_m, disc_r - 6.0)
 
-	# 5. Portland Water Bureau Fire Hydrants (glowing cyan/yellow dots + pulsing ring on nearest!)
+	# 4A. Active Fire Building Footprint Polygon (crisp structural outline on radar!)
+	if _fire_bldg_active and _fire_bldg_xz.size() == 4:
+		_draw_fire_building_footprint(c, center, cos_h, sin_h, px_per_m, disc_r - 2.0)
+
+	# 4B. Live 1.5x Structural Collapse Zone Perimeter (when structure is compromised / evacuated)
+	if _collapse_zone_active and _collapse_zone_radius_m > 0.0:
+		_draw_collapse_zone_perimeter(c, center, cos_h, sin_h, px_per_m, disc_r, font)
+
+	# 4C. Downwind Smoke Drift & Exposure Cone around active structure fire
+	var inc_xz_drift := _get_incident_world_xz()
+	if inc_xz_drift.x < 1e8 and _is_fire_active(_fire_status) and _wind_speed_mph >= 1.5:
+		_draw_downwind_exposure_cone(c, center, inc_xz_drift, cos_h, sin_h, px_per_m, disc_r)
+
+	# 4D. Active Attack & Supply Hose Runs (explicit or live from ModularHoseSystem)
+	var hose_runs := _explicit_hose_runs if _hose_runs_override else _live_hose_runs
+	if not hose_runs.is_empty():
+		_draw_hose_runs(c, center, hose_runs, cos_h, sin_h, px_per_m, disc_r - 2.0)
+
+	# 5. NFPA 291 Color-Coded Portland Water Bureau Fire Hydrants + Glowing Cyan Connected Hydrant / Nearest Intake
 	var r2_max := (zoom_radius_m - 3.0) * (zoom_radius_m - 3.0)
 	for i in range(_hydrants_xz.size()):
 		var h := _hydrants_xz[i]
@@ -1337,20 +2013,34 @@ func _draw_radar_canvas(c: Control) -> void:
 		if dx * dx + dz * dz > r2_max:
 			continue
 		var sp := center + _world_to_radar(h.x, h.y, cos_h, sin_h, px_per_m)
-		if i == _nearest_hyd_idx:
-			# Subtle guide tether line if within 115m for hydrant drill orientation
+		var tier := _hydrants_nfpa_tier[i] if i < _hydrants_nfpa_tier.size() else 2
+		var nfpa_col := _nfpa_color_for_tier(tier)
+		var is_conn := (_connected_hyd_idx >= 0 and i == _connected_hyd_idx)
+		if is_conn:
+			var cp_phase := fmod(_pulse_t * 1.8, 1.0)
+			var cp_phase2 := fmod(_pulse_t * 1.8 + 0.5, 1.0)
+			c.draw_arc(sp, lerpf(5.0, 16.5, cp_phase), 0.0, TAU, 24, Color(NFPA_HYD_CONNECTED_CYAN.r, NFPA_HYD_CONNECTED_CYAN.g, NFPA_HYD_CONNECTED_CYAN.b, (1.0 - cp_phase) * 0.92), 2.0, true)
+			c.draw_arc(sp, lerpf(5.0, 16.5, cp_phase2), 0.0, TAU, 24, Color(NFPA_HYD_CONNECTED_CYAN.r, NFPA_HYD_CONNECTED_CYAN.g, NFPA_HYD_CONNECTED_CYAN.b, (1.0 - cp_phase2) * 0.55), 1.4, true)
+			c.draw_circle(sp, 5.4, Color(0.10, 0.96, 1.0, 0.42))
+			c.draw_circle(sp, 3.8, NFPA_HYD_CONNECTED_CYAN)
+			c.draw_circle(sp, 1.7, Color(0.95, 1.0, 1.0, 1.0))
+			if font:
+				c.draw_string(font, sp + Vector2(6.0, -5.0), "HYD", HORIZONTAL_ALIGNMENT_LEFT, -1, 8, NFPA_HYD_CONNECTED_CYAN)
+		elif i == _nearest_hyd_idx:
+			# Subtle guide tether line if within 115m for hydrant drill / nearest intake orientation
 			if _nearest_hyd_dist_m < 115.0:
-				c.draw_line(center, sp, Color(0.22, 0.95, 1.0, 0.26), 1.3, true)
+				c.draw_line(center, sp, Color(nfpa_col.r, nfpa_col.g, nfpa_col.b, 0.30), 1.2, true)
 			var p_phase := fmod(_pulse_t * 1.45, 1.0)
-			var ring_r := lerpf(4.5, 14.5, p_phase)
-			var ring_a := (1.0 - p_phase) * 0.85
-			c.draw_arc(sp, ring_r, 0.0, TAU, 24, Color(0.20, 0.96, 1.0, ring_a), 1.8, true)
-			c.draw_circle(sp, 4.6, Color(1.0, 0.92, 0.34, 0.38))
-			c.draw_circle(sp, 3.3, Color(0.18, 0.96, 1.0, 1.0))
-			c.draw_circle(sp, 1.5, Color(1.0, 0.97, 0.65, 1.0))
+			var ring_r := lerpf(4.2, 13.0, p_phase)
+			var ring_a := (1.0 - p_phase) * 0.80
+			c.draw_arc(sp, ring_r, 0.0, TAU, 22, Color(nfpa_col.r, nfpa_col.g, nfpa_col.b, ring_a), 1.6, true)
+			c.draw_circle(sp, 4.3, Color(0.03, 0.05, 0.08, 0.90))
+			c.draw_circle(sp, 3.2, nfpa_col)
+			c.draw_circle(sp, 1.2, Color(0.98, 0.99, 1.0, 0.95))
 		else:
-			c.draw_circle(sp, 3.4, Color(1.0, 0.90, 0.30, 0.26))
-			c.draw_circle(sp, 2.3, Color(0.18, 0.92, 1.0, 0.92))
+			c.draw_circle(sp, 3.4, Color(0.03, 0.05, 0.08, 0.82))
+			c.draw_circle(sp, 2.35, nfpa_col)
+			c.draw_circle(sp, 0.85, Color(1.0, 1.0, 1.0, 0.42))
 
 	# 6. Live AI Traffic Blips
 	for tp: Vector3 in _traffic_positions:
@@ -1375,39 +2065,29 @@ func _draw_radar_canvas(c: Control) -> void:
 		c.draw_circle(rim_p, 4.2, Color(0.92, 0.20, 0.16, 0.85))
 		c.draw_circle(rim_p, 2.0, Color(1.0, 0.86, 0.36, 0.95))
 
-	# 8. Engine 9 Red Apparatus Marker
+	# 8. Engine 9 Crimson Apparatus Marker (distinct engine hull + red/white strobe pips)
 	var e9_loc := _world_to_radar(_engine9_pos.x, _engine9_pos.z, cos_h, sin_h, px_per_m)
 	if e9_loc.length() <= disc_r - 5.0:
 		var e9_sp := center + e9_loc
-		c.draw_circle(e9_sp, 6.2, Color(0.05, 0.06, 0.08, 0.85))
-		c.draw_circle(e9_sp, 4.8, Color(0.96, 0.16, 0.14, 1.0))
-		# Alternating red/white strobe glint on Engine 9 blip!
+		var e9_box := Rect2(e9_sp.x - 5.6, e9_sp.y - 4.4, 11.2, 8.8)
+		c.draw_rect(e9_box.grow(1.2), Color(0.04, 0.05, 0.08, 0.92), true)
+		c.draw_rect(e9_box, Color(0.96, 0.16, 0.14, 1.0), true)
+		c.draw_rect(e9_box, Color(1.0, 0.82, 0.36, 0.85), false, 1.0)
+		# Alternating red/white strobe glint on Engine 9 lightbar
 		var strobe_side := 1.0 if sin(_pulse_t * 14.0) >= 0.0 else -1.0
-		c.draw_circle(e9_sp + Vector2(strobe_side * 2.2, -1.2), 1.6, Color(1.0, 0.98, 0.92, 0.95))
+		c.draw_circle(e9_sp + Vector2(strobe_side * 2.6, -1.6), 1.5, Color(1.0, 0.98, 0.94, 0.98))
 		if font:
-			c.draw_string(font, e9_sp + Vector2(-14.0, -7.0), "E9", HORIZONTAL_ALIGNMENT_LEFT, -1, 9, Color(1.0, 0.56, 0.50, 0.95))
+			c.draw_string(font, e9_sp + Vector2(-14.0, -7.0), "E9", HORIZONTAL_ALIGNMENT_LEFT, -1, 9, Color(1.0, 0.54, 0.48, 0.98))
 	else:
 		var e9_rim := center + e9_loc.normalized() * (disc_r - 5.0)
 		c.draw_circle(e9_rim, 4.2, Color(0.98, 0.18, 0.16, 0.92))
 
-	# 8B. Responding C4 / AMR / PPB units
-	for u: Dictionary in _unit_markers:
+	# 8B. Multi-Agency Mutual-Aid Icons: Truck 19 (amber), Battalion 4 / C4 (white), AMR Medic 309 (blue/white), PPB, E2
+	var active_units: Array = _unit_markers if _unit_markers_explicit else _auto_unit_markers
+	for u: Dictionary in active_units:
 		if not (u.get("pos") is Vector3):
 			continue
-		var upos: Vector3 = u["pos"]
-		var uid := str(u.get("id", ""))
-		var ucol: Color = u.get("color", AGENCY_COLORS.get(uid, Color.WHITE))
-		var uloc := _world_to_radar(upos.x, upos.z, cos_h, sin_h, px_per_m)
-		if uloc.length() > disc_r - 5.0:
-			c.draw_circle(center + uloc.normalized() * (disc_r - 5.0), 3.4, ucol)
-			continue
-		var usp := center + uloc
-		c.draw_circle(usp, 5.6, Color(0.04, 0.05, 0.08, 0.88))
-		c.draw_circle(usp, 4.2, ucol)
-		if sin(_pulse_t * 14.0 + usp.x) >= 0.0:
-			c.draw_circle(usp, 1.7, Color.WHITE)
-		if font:
-			c.draw_string(font, usp + Vector2(7.0, 3.5), str(u.get("label", uid)), HORIZONTAL_ALIGNMENT_LEFT, -1, 9, ucol.lightened(0.25))
+		_draw_agency_unit_marker(c, center, u, cos_h, sin_h, px_per_m, disc_r, font)
 
 	# 9. Active BOEC Fire / MVC Incident Pulsing Beacon (or Rim Arrow + Distance if > 220m!)
 	var inc_xz := _get_incident_world_xz()
@@ -1418,7 +2098,7 @@ func _draw_radar_canvas(c: Control) -> void:
 		var pulse_glow := 0.65 + 0.35 * sin(_pulse_t * 7.5)
 		if inc_loc.length() <= disc_r - 7.0:
 			var isp := center + inc_loc
-			c.draw_arc(isp, lerpf(6.0, 18.0, pulse_wave), 0.0, TAU, 28, Color(1.0, 0.34, 0.10, (1.0 - pulse_wave) * 0.92), 2.2, true)
+			c.draw_arc(isp, lerpf(6.0, 18.0, pulse_wave), 0.0, TAU, 26, Color(1.0, 0.34, 0.10, (1.0 - pulse_wave) * 0.92), 2.2, true)
 			c.draw_circle(isp, 7.2, Color(1.0, 0.24, 0.08, 0.42 * pulse_glow))
 			c.draw_circle(isp, 4.8, Color(1.0, 0.26, 0.06, 1.0))
 			c.draw_circle(isp, 2.2, Color(1.0, 0.88, 0.35, 1.0))
@@ -1428,11 +2108,15 @@ func _draw_radar_canvas(c: Control) -> void:
 			var perp := Vector2(-dir.y, dir.x)
 			var tip := center + dir * (disc_r - 1.5)
 			var base_c := center + dir * (disc_r - 13.5)
-			var tri := PackedVector2Array([tip, base_c + perp * 6.5, base_c - perp * 6.5])
-			var tri_out := PackedVector2Array([tip + dir * 1.4, base_c + perp * 7.8 - dir * 1.0, base_c - perp * 7.8 - dir * 1.0])
-			c.draw_colored_polygon(tri_out, Color(0.05, 0.02, 0.02, 0.90))
-			c.draw_colored_polygon(tri, Color(1.0, lerpf(0.24, 0.48, pulse_glow), 0.08, 1.0))
-			c.draw_arc(tip - dir * 5.0, lerpf(5.0, 13.0, pulse_wave), 0.0, TAU, 20, Color(1.0, 0.36, 0.10, (1.0 - pulse_wave) * 0.85), 1.6, true)
+			_tri_buf[0] = tip + dir * 1.4
+			_tri_buf[1] = base_c + perp * 7.8 - dir * 1.0
+			_tri_buf[2] = base_c - perp * 7.8 - dir * 1.0
+			c.draw_colored_polygon(_tri_buf, Color(0.05, 0.02, 0.02, 0.90))
+			_tri_buf[0] = tip
+			_tri_buf[1] = base_c + perp * 6.5
+			_tri_buf[2] = base_c - perp * 6.5
+			c.draw_colored_polygon(_tri_buf, Color(1.0, lerpf(0.24, 0.48, pulse_glow), 0.08, 1.0))
+			c.draw_arc(tip - dir * 5.0, lerpf(5.0, 13.0, pulse_wave), 0.0, TAU, 18, Color(1.0, 0.36, 0.10, (1.0 - pulse_wave) * 0.85), 1.6, true)
 
 			var dist_s := ("%.1fkm" % (inc_dist_m / 1000.0)) if inc_dist_m >= 1000.0 else ("%dm" % int(round(inc_dist_m)))
 			var lbl_p := center + dir * (disc_r - 27.0)
@@ -1447,28 +2131,10 @@ func _draw_radar_canvas(c: Control) -> void:
 	if not _tactical_markers.is_empty():
 		_draw_tactical_markers(c, center, cos_h, sin_h, px_per_m, disc_r, font)
 
-	# 10. Player Forward FOV Wedge + Center Arrow Chevron
-	var fov_pts := PackedVector2Array([center])
-	var half_fov := deg_to_rad(30.0)
-	for k in range(9):
-		var a := -PI * 0.5 - half_fov + (2.0 * half_fov) * (float(k) / 8.0)
-		fov_pts.append(center + Vector2(cos(a), sin(a)) * 32.0)
-	c.draw_colored_polygon(fov_pts, Color(0.75, 0.92, 1.0, 0.11))
-
-	var chev_out := PackedVector2Array([
-		center + Vector2(0.0, -9.0),
-		center + Vector2(7.0, 6.5),
-		center + Vector2(0.0, 3.2),
-		center + Vector2(-7.0, 6.5),
-	])
-	var chev_in := PackedVector2Array([
-		center + Vector2(0.0, -7.2),
-		center + Vector2(5.2, 5.0),
-		center + Vector2(0.0, 2.2),
-		center + Vector2(-5.2, 5.0),
-	])
-	c.draw_colored_polygon(chev_out, Color(0.03, 0.05, 0.08, 0.95))
-	c.draw_colored_polygon(chev_in, Color(0.96, 0.99, 1.0, 1.0))
+	# 10. Player Forward FOV Wedge + Center Arrow Chevron (pre-allocated zero-alloc polygons!)
+	c.draw_colored_polygon(_fov_poly, Color(0.75, 0.92, 1.0, 0.11))
+	c.draw_colored_polygon(_chev_out_poly, Color(0.03, 0.05, 0.08, 0.95))
+	c.draw_colored_polygon(_chev_in_poly, Color(0.96, 0.99, 1.0, 1.0))
 
 	# 11. Outer Tactical Bezel Rings + Rotating North Badge
 	c.draw_arc(center, disc_r + 1.0, 0.0, TAU, 96, Color(0.16, 0.22, 0.30, 0.95), 3.0, true)
@@ -1476,33 +2142,251 @@ func _draw_radar_canvas(c: Control) -> void:
 	# Top heading notch
 	c.draw_line(center + Vector2(0.0, -disc_r - 4.0), center + Vector2(0.0, -disc_r + 3.0), Color(1.0, 0.84, 0.34, 0.95), 2.2, true)
 
-	# Rotating N/E/S/W compass pips (North = world (0, -1) -> radar (sin_h, -cos_h))
+	# Rotating N/E/S/W compass pips (North = world (0, -1) -> radar (sin_h, -cos_h), zero alloc)
 	var north_dir := Vector2(sin_h, -cos_h)
-	var compass_dirs := [
-		["N", north_dir, true],
-		["E", Vector2(-north_dir.y, north_dir.x), false],
-		["S", -north_dir, false],
-		["W", Vector2(north_dir.y, -north_dir.x), false],
-	]
-	for cd in compass_dirs:
-		var lbl: String = cd[0]
-		var dv: Vector2 = cd[1]
-		var is_n: bool = cd[2]
-		var pos_r := center + dv * (disc_r + 1.0)
-		if is_n:
-			c.draw_circle(pos_r, 8.2, Color(0.86, 0.16, 0.14, 0.98))
-			c.draw_arc(pos_r, 8.2, 0.0, TAU, 20, Color(1.0, 0.86, 0.38, 0.92), 1.2, true)
-			if font:
-				c.draw_string(font, pos_r + Vector2(-3.8, 3.8), "N", HORIZONTAL_ALIGNMENT_LEFT, -1, 10, Color(1.0, 1.0, 1.0, 1.0))
-		else:
-			c.draw_circle(pos_r, 5.5, Color(0.06, 0.10, 0.15, 0.92))
-			if font:
-				c.draw_string(font, pos_r + Vector2(-3.2, 3.2), lbl, HORIZONTAL_ALIGNMENT_LEFT, -1, 8, Color(0.75, 0.84, 0.94, 0.88))
+	var pos_n := center + north_dir * (disc_r + 1.0)
+	c.draw_circle(pos_n, 8.2, Color(0.86, 0.16, 0.14, 0.98))
+	c.draw_arc(pos_n, 8.2, 0.0, TAU, 20, Color(1.0, 0.86, 0.38, 0.92), 1.2, true)
+	if font:
+		c.draw_string(font, pos_n + Vector2(-3.8, 3.8), "N", HORIZONTAL_ALIGNMENT_LEFT, -1, 10, Color(1.0, 1.0, 1.0, 1.0))
+	var pos_e := center + Vector2(-north_dir.y, north_dir.x) * (disc_r + 1.0)
+	var pos_s := center - north_dir * (disc_r + 1.0)
+	var pos_w := center + Vector2(north_dir.y, -north_dir.x) * (disc_r + 1.0)
+	c.draw_circle(pos_e, 5.5, Color(0.06, 0.10, 0.15, 0.92))
+	c.draw_circle(pos_s, 5.5, Color(0.06, 0.10, 0.15, 0.92))
+	c.draw_circle(pos_w, 5.5, Color(0.06, 0.10, 0.15, 0.92))
+	if font:
+		var ccol := Color(0.75, 0.84, 0.94, 0.88)
+		c.draw_string(font, pos_e + Vector2(-3.2, 3.2), "E", HORIZONTAL_ALIGNMENT_LEFT, -1, 8, ccol)
+		c.draw_string(font, pos_s + Vector2(-3.2, 3.2), "S", HORIZONTAL_ALIGNMENT_LEFT, -1, 8, ccol)
+		c.draw_string(font, pos_w + Vector2(-3.2, 3.2), "W", HORIZONTAL_ALIGNMENT_LEFT, -1, 8, ccol)
 
-	# Corner micro-tags: "FMA 09" & zoom scale "220m"
+	# Corner micro-tags: "FMA 09", zoom scale "220m" & Live Wind Direction Arrow (smoke drift)
 	if font:
 		c.draw_string(font, Vector2(4.0, 12.0), "FMA 09", HORIZONTAL_ALIGNMENT_LEFT, -1, 9, Color(1.0, 0.45, 0.36, 0.92))
 		c.draw_string(font, Vector2(RADAR_SIZE - 33.0, RADAR_SIZE - 3.0), "%dm" % int(round(zoom_radius_m)), HORIZONTAL_ALIGNMENT_LEFT, -1, 9, Color(0.68, 0.80, 0.92, 0.85))
+	_draw_wind_corner_indicator(c, cos_h, sin_h, font)
+
+
+func _draw_fire_building_footprint(c: Control, center: Vector2, cos_h: float, sin_h: float, px_per_m: float, clip_r: float) -> void:
+	for i in range(4):
+		_bldg_radar_poly[i] = _world_to_radar(_fire_bldg_xz[i].x, _fire_bldg_xz[i].y, cos_h, sin_h, px_per_m)
+	var pulse := 0.72 + 0.28 * sin(_pulse_t * 6.5)
+	var fill_col := Color(1.0, 0.22, 0.08, 0.36 * pulse) if _fire_bldg_flashover else Color(1.0, 0.40, 0.12, 0.28 * pulse)
+	var edge_col := Color(1.0, 0.30, 0.14, 0.96) if _fire_bldg_flashover else Color(1.0, 0.72, 0.22, 0.92)
+	for piece: PackedVector2Array in _clip_polygon_to_disc(_bldg_radar_poly, clip_r):
+		c.draw_colored_polygon(Transform2D(0.0, center) * piece, fill_col)
+	for i in range(4):
+		_draw_clipped_segment(c, center, _bldg_radar_poly[i], _bldg_radar_poly[(i + 1) % 4], clip_r, edge_col, 1.8)
+
+
+func _wind_drift_radar_dir(cos_h: float, sin_h: float) -> Vector2:
+	# Meteorological wind_dir_deg = direction wind blows FROM (0=N, 90=E, 180=S, 270=W).
+	# Smoke drifts downwind toward wind_dir_deg + 180° in Godot XZ (+X=East, -Z=North).
+	var blow_rad := deg_to_rad(_wind_dir_deg + 180.0)
+	var wx := sin(blow_rad)
+	var wz := -cos(blow_rad)
+	var rv := Vector2(wx * cos_h - wz * sin_h, wx * sin_h + wz * cos_h)
+	return rv.normalized() if rv.length_squared() > 1e-6 else Vector2.UP
+
+
+func _draw_wind_corner_indicator(c: Control, cos_h: float, sin_h: float, font: Font) -> void:
+	var w_center := Vector2(16.0, RADAR_SIZE - 16.0)
+	var r := 12.0
+	var drift_dir := _wind_drift_radar_dir(cos_h, sin_h)
+	c.draw_circle(w_center, r + 1.0, Color(0.03, 0.05, 0.08, 0.92))
+	c.draw_arc(w_center, r, 0.0, TAU, 24, Color(0.32, 0.88, 1.0, 0.45), 1.1, true)
+	var tail := w_center - drift_dir * 7.0
+	var tip := w_center + drift_dir * 7.5
+	var neck := tip - drift_dir * 4.4
+	var side := drift_dir.orthogonal() * 3.4
+	var arrow_col := Color(0.42, 0.94, 1.0, 0.96) if _wind_speed_mph < 12.0 else Color(1.0, 0.76, 0.30, 0.98)
+	c.draw_line(tail, neck, arrow_col, 1.9, true)
+	# Crisp wind tail barb
+	c.draw_line(tail, tail + side * 0.75 + drift_dir * 2.0, arrow_col, 1.2, true)
+	_tri_buf[0] = tip
+	_tri_buf[1] = neck + side
+	_tri_buf[2] = neck - side
+	c.draw_colored_polygon(_tri_buf, arrow_col)
+	if font:
+		var spd_i := int(round(_wind_speed_mph))
+		c.draw_string(font, Vector2(31.0, RADAR_SIZE - 3.0), "W %dmph" % spd_i, HORIZONTAL_ALIGNMENT_LEFT, -1, 8, Color(0.68, 0.88, 0.96, 0.88))
+
+
+func _draw_downwind_exposure_cone(c: Control, center: Vector2, fire_xz: Vector2, cos_h: float, sin_h: float, px_per_m: float, disc_r: float) -> void:
+	var floc := _world_to_radar(fire_xz.x, fire_xz.y, cos_h, sin_h, px_per_m)
+	if floc.length() > disc_r + 24.0:
+		return
+	var drift_dir := _wind_drift_radar_dir(cos_h, sin_h)
+	var cone_len_m := clampf(22.0 + _wind_speed_mph * 2.8, 22.0, 72.0)
+	var cone_len_px := cone_len_m * px_per_m
+	var half_spread := deg_to_rad(22.0)
+	var base_ang := drift_dir.angle()
+	_cone_poly[0] = floc
+	for k in range(7):
+		var a := base_ang - half_spread + (2.0 * half_spread) * (float(k) / 6.0)
+		_cone_poly[k + 1] = floc + Vector2(cos(a), sin(a)) * cone_len_px
+	for piece: PackedVector2Array in _clip_polygon_to_disc(_cone_poly, disc_r - 2.0):
+		c.draw_colored_polygon(Transform2D(0.0, center) * piece, Color(0.86, 0.60, 0.28, 0.14))
+	# Two subtle downwind exposure warning arcs showing smoke drift path
+	for frac: float in [0.55, 0.92]:
+		var arc_r := cone_len_px * frac
+		var segs := 6
+		var prev := floc + Vector2(cos(base_ang - half_spread), sin(base_ang - half_spread)) * arc_r
+		for k in range(1, segs + 1):
+			var a := base_ang - half_spread + (2.0 * half_spread) * (float(k) / float(segs))
+			var cur := floc + Vector2(cos(a), sin(a)) * arc_r
+			_draw_clipped_segment(c, center, prev, cur, disc_r - 2.0, Color(1.0, 0.72, 0.28, 0.34), 1.1)
+			prev = cur
+
+
+func _draw_collapse_zone_perimeter(c: Control, center: Vector2, cos_h: float, sin_h: float, px_per_m: float, disc_r: float, font: Font) -> void:
+	var cloc := _world_to_radar(_collapse_zone_center.x, _collapse_zone_center.z, cos_h, sin_h, px_per_m)
+	var rad_px := _collapse_zone_radius_m * px_per_m
+	if cloc.length() - rad_px > disc_r:
+		return
+	var is_crit := (_collapse_zone_severity in ["critical", "crimson", "evacuate", "collapse", "imminent", "high"])
+	var pulse := 0.68 + 0.32 * sin(_pulse_t * (8.5 if is_crit else 4.0))
+	var base_col := COLLAPSE_CRIMSON if is_crit else COLLAPSE_AMBER
+
+	# Subtle hazard wash clipped cleanly inside the radar disc (reuses pre-allocated _collapse_poly!)
+	var n_poly := 28
+	for i in range(n_poly):
+		var a := TAU * float(i) / float(n_poly)
+		_collapse_poly[i] = cloc + Vector2(cos(a), sin(a)) * rad_px
+	var fill_a := (0.16 * pulse) if is_crit else 0.11
+	for piece: PackedVector2Array in _clip_polygon_to_disc(_collapse_poly, disc_r - 2.0):
+		c.draw_colored_polygon(Transform2D(0.0, center) * piece, Color(base_col.r, base_col.g, base_col.b, fill_a))
+
+	# Crisp dashed perimeter ring clipped cleanly to the radar disc (zero allocation!)
+	var dash_count := clampi(int(round(rad_px * 0.65)), 12, 32)
+	var spin_off := _pulse_t * (0.45 if is_crit else 0.20)
+	var ring_col := Color(base_col.r, base_col.g, base_col.b, lerpf(0.72, 1.0, pulse))
+	var dash_w := 2.2 if is_crit else 1.8
+	for i in range(dash_count):
+		var a0 := spin_off + TAU * float(i) / float(dash_count)
+		var a1 := a0 + (TAU / float(dash_count)) * 0.56
+		var p0 := cloc + Vector2(cos(a0), sin(a0)) * rad_px
+		var p1 := cloc + Vector2(cos(a1), sin(a1)) * rad_px
+		_draw_clipped_segment(c, center, p0, p1, disc_r - 2.0, ring_col, dash_w)
+
+	# Compact "1.5× COLLAPSE ZONE" safety badge clamped cleanly inside the disc
+	if font:
+		var tag := "1.5× COLLAPSE ZONE"
+		var tw := font.get_string_size(tag, HORIZONTAL_ALIGNMENT_LEFT, -1, 8).x
+		var badge_loc := cloc + Vector2(0.0, -rad_px - 7.0)
+		var max_r := maxf(10.0, disc_r - tw * 0.5 - 8.0)
+		if badge_loc.length() > max_r:
+			badge_loc = badge_loc.normalized() * max_r
+		var bp := center + badge_loc
+		var pill := Rect2(bp.x - tw * 0.5 - 4.0, bp.y - 6.0, tw + 8.0, 12.0)
+		c.draw_rect(pill, Color(0.14, 0.03, 0.03, 0.90) if is_crit else Color(0.14, 0.09, 0.02, 0.88), true)
+		c.draw_rect(pill, ring_col, false, 1.0)
+		c.draw_string(font, Vector2(bp.x - tw * 0.5, bp.y + 3.0), tag, HORIZONTAL_ALIGNMENT_LEFT, -1, 8, Color(1.0, 0.92, 0.72, 1.0))
+
+
+func _draw_hose_runs(c: Control, center: Vector2, runs: Array[Dictionary], cos_h: float, sin_h: float, px_per_m: float, clip_r: float) -> void:
+	for run in runs:
+		var pts: PackedVector2Array = run["pts"]
+		if pts.size() < 2:
+			continue
+		var is_supply := str(run.get("kind", "attack")) == "supply"
+		var flowing := bool(run.get("flowing", false))
+		var col := (HOSE_SUPPLY_FLOW_COL if flowing else HOSE_SUPPLY_COL) if is_supply else HOSE_ATTACK_COL
+		var width := 2.6 if is_supply else 2.0
+		_draw_clipped_polyline(c, center, pts, cos_h, sin_h, px_per_m, Color(0.02, 0.03, 0.05, 0.82), width + 1.8, clip_r)
+		_draw_clipped_polyline(c, center, pts, cos_h, sin_h, px_per_m, col, width, clip_r)
+		if flowing:
+			var pulse_a := 0.45 + 0.45 * sin(_pulse_t * 10.0)
+			_draw_clipped_polyline(c, center, pts, cos_h, sin_h, px_per_m, Color(0.85, 1.0, 1.0, pulse_a), 1.0, clip_r)
+
+
+func _draw_agency_unit_marker(c: Control, center: Vector2, u: Dictionary, cos_h: float, sin_h: float, px_per_m: float, disc_r: float, font: Font) -> void:
+	var upos: Vector3 = u["pos"]
+	var uid := str(u.get("id", "")).strip_edges().to_upper()
+	var lbl := str(u.get("label", uid))
+	var kind := _classify_agency_unit(uid, lbl)
+	var default_col: Color = AGENCY_COLORS.get(uid, AGENCY_COLORS.get(kind, Color.WHITE))
+	var ucol: Color = u.get("color", default_col)
+	var uloc := _world_to_radar(upos.x, upos.z, cos_h, sin_h, px_per_m)
+	if uloc.length() > disc_r - 5.0:
+		var rim_p := center + uloc.normalized() * (disc_r - 5.0)
+		c.draw_circle(rim_p, 4.4, Color(0.04, 0.05, 0.08, 0.90))
+		c.draw_circle(rim_p, 3.2, ucol)
+		return
+	var usp := center + uloc
+	var strobe_on := sin(_pulse_t * 14.0 + usp.x * 0.25) >= 0.0
+
+	match kind:
+		"C4":
+			# Battalion Chief 4 / C4: crisp white command diamond/star with gold command rim
+			var r_out := 6.6
+			var r_in := 5.0
+			_quad_buf[0] = usp + Vector2(0.0, -r_out)
+			_quad_buf[1] = usp + Vector2(r_out, 0.0)
+			_quad_buf[2] = usp + Vector2(0.0, r_out)
+			_quad_buf[3] = usp + Vector2(-r_out, 0.0)
+			c.draw_colored_polygon(_quad_buf, Color(0.04, 0.05, 0.08, 0.94))
+			_quad_buf[0] = usp + Vector2(0.0, -r_in)
+			_quad_buf[1] = usp + Vector2(r_in, 0.0)
+			_quad_buf[2] = usp + Vector2(0.0, r_in)
+			_quad_buf[3] = usp + Vector2(-r_in, 0.0)
+			c.draw_colored_polygon(_quad_buf, Color(0.97, 0.98, 1.00, 1.0))
+			_poly5_buf[0] = _quad_buf[0]
+			_poly5_buf[1] = _quad_buf[1]
+			_poly5_buf[2] = _quad_buf[2]
+			_poly5_buf[3] = _quad_buf[3]
+			_poly5_buf[4] = _quad_buf[0]
+			c.draw_polyline(_poly5_buf, Color(1.0, 0.82, 0.32, 0.95), 1.1, true)
+			if strobe_on:
+				c.draw_circle(usp, 1.5, Color(1.0, 0.26, 0.22, 0.95))
+			if font:
+				c.draw_string(font, usp + Vector2(7.5, 3.5), lbl if not lbl.is_empty() else "B4", HORIZONTAL_ALIGNMENT_LEFT, -1, 9, Color(0.98, 0.99, 1.0, 0.98))
+
+		"TRUCK":
+			# Aerial Ladder Truck (Truck 19 / T19): crisp amber elongated apparatus hull with white ladder rungs
+			var tbox := Rect2(usp.x - 6.0, usp.y - 3.8, 12.0, 7.6)
+			c.draw_rect(tbox.grow(1.1), Color(0.04, 0.05, 0.08, 0.92), true)
+			c.draw_rect(tbox, Color(1.0, 0.72, 0.18, 1.0), true)
+			c.draw_line(usp + Vector2(-3.8, -1.3), usp + Vector2(3.8, -1.3), Color(1.0, 0.97, 0.88, 0.90), 1.0)
+			c.draw_line(usp + Vector2(-3.8, 1.3), usp + Vector2(3.8, 1.3), Color(1.0, 0.97, 0.88, 0.90), 1.0)
+			for rx: float in [-2.0, 0.0, 2.0]:
+				c.draw_line(usp + Vector2(rx, -1.3), usp + Vector2(rx, 1.3), Color(1.0, 0.97, 0.88, 0.90), 1.0)
+			if font:
+				c.draw_string(font, usp + Vector2(7.5, 3.5), lbl if not lbl.is_empty() else "T19", HORIZONTAL_ALIGNMENT_LEFT, -1, 9, Color(1.0, 0.82, 0.36, 0.98))
+
+		"AMR":
+			# AMR Medic 309: crisp blue & white ambulance box with medical cross
+			var abox := Rect2(usp.x - 5.2, usp.y - 4.4, 10.4, 8.8)
+			c.draw_rect(abox.grow(1.1), Color(0.04, 0.05, 0.08, 0.92), true)
+			c.draw_rect(abox, Color(0.95, 0.97, 1.0, 1.0), true)
+			c.draw_rect(abox, Color(0.22, 0.58, 1.0, 0.98), false, 1.4)
+			c.draw_rect(Rect2(usp.x - 1.0, usp.y - 2.8, 2.0, 5.6), Color(0.18, 0.52, 0.98, 1.0), true)
+			c.draw_rect(Rect2(usp.x - 2.8, usp.y - 1.0, 5.6, 2.0), Color(0.18, 0.52, 0.98, 1.0), true)
+			if font:
+				c.draw_string(font, usp + Vector2(7.2, 3.5), lbl if not lbl.is_empty() else "AMR", HORIZONTAL_ALIGNMENT_LEFT, -1, 9, Color(0.72, 0.88, 1.0, 0.98))
+
+		_:
+			# PPB / Backup Engines / Generic Units
+			c.draw_circle(usp, 5.6, Color(0.04, 0.05, 0.08, 0.90))
+			c.draw_circle(usp, 4.2, ucol)
+			if strobe_on:
+				c.draw_circle(usp, 1.7, Color.WHITE)
+			if font:
+				c.draw_string(font, usp + Vector2(7.0, 3.5), lbl, HORIZONTAL_ALIGNMENT_LEFT, -1, 9, ucol.lightened(0.25))
+
+
+static func _classify_agency_unit(uid: String, lbl: String) -> String:
+	var s := (uid + " " + lbl).to_upper()
+	if uid in ["C4", "B4", "BC4"] or "CHIEF" in s or "BATT" in s or "BC4" in s or "B4" in s:
+		return "C4"
+	if "TRUCK" in s or "LADDER" in s or "TRK" in s or uid in ["T19", "L19", "T1", "T9", "T25", "L1", "L9"]:
+		return "TRUCK"
+	if "AMR" in s or "MEDIC" in s or "M309" in s or "AMB" in s:
+		return "AMR"
+	if "PPB" in s or "POLICE" in s:
+		return "PPB"
+	return uid
 
 
 ## Small direction ticks that travel along the route toward the incident.
@@ -1521,21 +2405,25 @@ func _draw_route_chevrons(c: Control, center: Vector2, pts: PackedVector2Array, 
 				if at.length() < clip_r:
 					var tail := -dir * 3.6
 					var side := dir.orthogonal() * 3.4
-					c.draw_polyline(PackedVector2Array([center + at + tail + side, center + at, center + at + tail - side]), Color(0.94, 1.0, 1.0, 0.95), 1.7, true)
+					_tri_buf[0] = center + at + tail + side
+					_tri_buf[1] = center + at
+					_tri_buf[2] = center + at + tail - side
+					c.draw_polyline(_tri_buf, Color(0.94, 1.0, 1.0, 0.95), 1.7, true)
 				next_at += SPACING
 			travelled += seg
 		prev = cur
 
 
 func _draw_station9_maltese_star(c: Control, pos: Vector2, rad: float) -> void:
-	# Crisp dark backing + 8-point Portland Fire red/gold Maltese Cross star
+	# Crisp dark backing + 8-point Portland Fire red/gold Maltese Cross star (reuses pre-allocated _star_pts!)
 	c.draw_circle(pos, rad + 1.8, Color(0.04, 0.05, 0.08, 0.92))
-	var pts := PackedVector2Array()
+	if _star_pts.size() != 16:
+		_star_pts.resize(16)
 	for i in range(16):
 		var a := float(i) * TAU / 16.0 - PI * 0.5
 		var rr := rad if (i % 2 == 0) else (rad * 0.46)
-		pts.append(pos + Vector2(cos(a), sin(a)) * rr)
-	c.draw_colored_polygon(pts, Color(0.95, 0.20, 0.16, 1.0))
+		_star_pts[i] = pos + Vector2(cos(a), sin(a)) * rr
+	c.draw_colored_polygon(_star_pts, Color(0.95, 0.20, 0.16, 1.0))
 	c.draw_circle(pos, rad * 0.34, Color(1.0, 0.84, 0.30, 1.0))
 
 
@@ -1557,10 +2445,16 @@ func _draw_tactical_markers(c: Control, center: Vector2, cos_h: float, sin_h: fl
 					c.draw_arc(sp, lerpf(5.0, 13.5, p_wave), 0.0, TAU, 22, Color(1.0, 0.76, 0.20, (1.0 - p_wave) * 0.88), 1.7, true)
 				var r_out := 6.6 if in_disc else 4.8
 				var r_in := 5.0 if in_disc else 3.5
-				var d_out := PackedVector2Array([sp + Vector2(0.0, -r_out), sp + Vector2(r_out, 0.0), sp + Vector2(0.0, r_out), sp + Vector2(-r_out, 0.0)])
-				var d_in := PackedVector2Array([sp + Vector2(0.0, -r_in), sp + Vector2(r_in, 0.0), sp + Vector2(0.0, r_in), sp + Vector2(-r_in, 0.0)])
-				c.draw_colored_polygon(d_out, Color(0.04, 0.04, 0.06, 0.92))
-				c.draw_colored_polygon(d_in, Color(1.0, lerpf(0.68, 0.86, glow), 0.16, 1.0))
+				_quad_buf[0] = sp + Vector2(0.0, -r_out)
+				_quad_buf[1] = sp + Vector2(r_out, 0.0)
+				_quad_buf[2] = sp + Vector2(0.0, r_out)
+				_quad_buf[3] = sp + Vector2(-r_out, 0.0)
+				c.draw_colored_polygon(_quad_buf, Color(0.04, 0.04, 0.06, 0.92))
+				_quad_buf[0] = sp + Vector2(0.0, -r_in)
+				_quad_buf[1] = sp + Vector2(r_in, 0.0)
+				_quad_buf[2] = sp + Vector2(0.0, r_in)
+				_quad_buf[3] = sp + Vector2(-r_in, 0.0)
+				c.draw_colored_polygon(_quad_buf, Color(1.0, lerpf(0.68, 0.86, glow), 0.16, 1.0))
 				c.draw_circle(sp, 1.6 if in_disc else 1.1, Color(1.0, 0.97, 0.78, 1.0))
 				if in_disc and font != null:
 					var tag := lbl if not lbl.is_empty() else "VIC"
@@ -1602,18 +2496,14 @@ func _draw_tactical_markers(c: Control, center: Vector2, cos_h: float, sin_h: fl
 				var main_col := Color(0.98, 0.22, 0.20, 1.0) if red_phase else Color(0.22, 0.58, 1.0, 1.0)
 				var pip_col := Color(0.26, 0.68, 1.0, 1.0) if red_phase else Color(1.0, 0.30, 0.24, 1.0)
 				var sz := 6.6 if in_disc else 4.8
-				var tri_out := PackedVector2Array([
-					sp + Vector2(0.0, -sz - 1.4),
-					sp + Vector2(sz + 1.1, sz * 0.85 + 1.0),
-					sp + Vector2(-sz - 1.1, sz * 0.85 + 1.0),
-				])
-				var tri_in := PackedVector2Array([
-					sp + Vector2(0.0, -sz),
-					sp + Vector2(sz * 0.88, sz * 0.78),
-					sp + Vector2(-sz * 0.88, sz * 0.78),
-				])
-				c.draw_colored_polygon(tri_out, Color(0.04, 0.05, 0.08, 0.94))
-				c.draw_colored_polygon(tri_in, main_col)
+				_tri_buf[0] = sp + Vector2(0.0, -sz - 1.4)
+				_tri_buf[1] = sp + Vector2(sz + 1.1, sz * 0.85 + 1.0)
+				_tri_buf[2] = sp + Vector2(-sz - 1.1, sz * 0.85 + 1.0)
+				c.draw_colored_polygon(_tri_buf, Color(0.04, 0.05, 0.08, 0.94))
+				_tri_buf[0] = sp + Vector2(0.0, -sz)
+				_tri_buf[1] = sp + Vector2(sz * 0.88, sz * 0.78)
+				_tri_buf[2] = sp + Vector2(-sz * 0.88, sz * 0.78)
+				c.draw_colored_polygon(_tri_buf, main_col)
 				c.draw_circle(sp + Vector2(0.0, -sz * 0.35), 1.7 if in_disc else 1.2, pip_col)
 				if in_disc and font != null:
 					var tag := lbl if not lbl.is_empty() else "2ND"

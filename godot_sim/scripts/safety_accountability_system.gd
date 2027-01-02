@@ -22,6 +22,9 @@ signal safety_alert(title: String, detail: String, severity: String)
 signal safety_standdown_triggered(summary: Dictionary)
 signal investigation_toggled(open: bool)
 signal shift_record_reset()
+signal two_in_two_out_changed(status: Dictionary)
+signal par_accountability_logged(event: Dictionary)
+signal collapse_zone_breach_detected(dist_m: float, collapse_zone_m: float, construction_type: String)
 
 enum MeterState { INTACT, LEAKING, BURNING, SECURED }
 
@@ -70,6 +73,15 @@ const CODE_CIVILIAN := "PF&R SOP 3.12 — Civilian Scene Protection"
 const CODE_ORS_CARE := "ORS 820.300 — Emergency Vehicle Duty of Due Regard"
 const CODE_OSHA := "OAR 437-002-0182 — Oregon OSHA Fire Fighter Safety"
 const CODE_SCENE := "NFPA 1500 Ch. 8 — Emergency Operations"
+const CODE_2IN_2OUT := "NFPA 1500 §8.5 / OAR 437-002-0182 — Two-In / Two-Out IDLH Standby"
+const CODE_COLLAPSE_ZONE := "NFPA 1500 §8.1.9 — Structural Collapse Zone (1.5x Wall Height)"
+const CODE_PAR := "NFPA 1561 / PF&R Blue Card — Personnel Accountability Report (PAR)"
+
+const COLLAPSE_ZONE_FACTOR := 1.5
+const URM_PARAPET_ALLOWANCE_M := 1.2
+const URM_MIN_COLLAPSE_ZONE_M := 12.0
+const TWO_IN_TWO_OUT_COOLDOWN_SEC := 45.0
+const COLLAPSE_BREACH_COOLDOWN_SEC := 30.0
 
 const DUPLICATE_SEC := 2.5             # one collision is often reported on several frames
 const BANNER_SEC := 4.5
@@ -109,7 +121,7 @@ const STREET_WORDS := {
 const UPPER_WORDS: Array[String] = ["SE", "NE", "SW", "NW", "N", "S", "E", "W", "FMA"]
 
 ## The gas bends what is behind it: a thin cone that redraws the scene with a small moving offset, strongest down its middle.
-const SHIMMER_SHADER := "
+const SHIMMER_SHADER := """
 shader_type spatial;
 render_mode unshaded, cull_back, depth_draw_never, shadows_disabled;
 uniform sampler2D screen_tex : hint_screen_texture, repeat_disable, filter_linear;
@@ -123,7 +135,7 @@ void fragment() {
 	ALBEDO = textureLod(screen_tex, SCREEN_UV + wob * strength * body * ends, 0.0).rgb;
 	ALPHA = body * ends * 0.7;
 }
-"
+"""
 
 ## [x, z, yaw (+Z faces away from the wall), curb valve x, curb valve z, address]. Wall points come from the City building
 ## footprints in data/buildings.geojson: side walls by a street, clear of doors, neighbours and roads. Height is sampled.
@@ -647,6 +659,29 @@ var _boom_wav: AudioStreamWAV = null
 var _puff_tex: GradientTexture2D = null
 var _shimmer_mat: ShaderMaterial = null
 
+# Blue Card / NFPA 1500 Tactical Accountability: 2-In/2-Out, Collapse Zone & PAR Log (lazy siblings, NEVER auto-pops modals)
+var _crewmates_ref: Node = null
+var _victim_rescue_ref: Node = null
+var _cmd_orders_ref: Node = null
+var _roof_sounding_ref: Node = null
+var _player_ref: Node3D = null
+var _two_in_two_out: Dictionary = {
+	"interior_active": false,
+	"interior_count": 0,
+	"standby_rit_count": 0,
+	"standby_rit_ready": false,
+	"known_rescue_exception": false,
+	"compliant": true,
+	"status_label": "EXTERIOR STANDBY",
+	"reason": "",
+}
+var _last_2in2out_alert_sec: float = -999.0
+var _last_2in2out_rescue_sec: float = -999.0
+var _last_2in2out_state_key: String = ""
+var _last_collapse_warn_sec: float = -999.0
+var _par_log: Array[Dictionary] = []
+var _par_emergency_count: int = 0
+
 
 # =============================================================================
 # SETUP
@@ -859,6 +894,7 @@ func _process(delta: float) -> void:
 	if _poll >= POLL_SEC:
 		_poll = 0.0
 		_poll_ignition()
+		_poll_tactical_safety()
 		_refresh_badge()
 	var cam := get_viewport().get_camera_3d() if is_inside_tree() else null
 	if cam != null:
@@ -1307,6 +1343,285 @@ func is_stood_down() -> bool:
 	return false
 
 
+# =============================================================================
+# NFPA 1500 / BLUE CARD TACTICAL SAFETY: 2-IN / 2-OUT, 1.5x COLLAPSE ZONE & PAR
+# (Strictly non-blocking: toasts, radio callouts & passive [F8] log — NEVER auto-pops modals!)
+# =============================================================================
+
+func _resolve_tactical_siblings() -> void:
+	var host := get_parent()
+	if host == null:
+		return
+	if not is_instance_valid(_crewmates_ref) or not is_instance_valid(_victim_rescue_ref) \
+			or not is_instance_valid(_cmd_orders_ref) or not is_instance_valid(_roof_sounding_ref) or not is_instance_valid(_player_ref):
+		for ch in host.get_children():
+			if ch == self:
+				continue
+			if not is_instance_valid(_crewmates_ref) and ch.has_method("get_active_engine9_crew"):
+				_crewmates_ref = ch
+			elif not is_instance_valid(_victim_rescue_ref) and ch.has_method("get_rescue_status"):
+				_victim_rescue_ref = ch
+			elif not is_instance_valid(_cmd_orders_ref) and ch.has_method("get_collapse_zone_info"):
+				_cmd_orders_ref = ch
+			elif not is_instance_valid(_roof_sounding_ref) and ch.has_method("get_structural_integrity_state"):
+				_roof_sounding_ref = ch
+			elif not is_instance_valid(_player_ref) and ch is Node3D and ch.has_method("get_victim_carry_anchor"):
+				_player_ref = ch as Node3D
+
+
+func _poll_tactical_safety() -> void:
+	_resolve_tactical_siblings()
+	evaluate_two_in_two_out()
+	_poll_collapse_zone_perimeter()
+
+
+## Pure NFPA 1500 §8.1.9 collapse-zone perimeter calculation (1.5 x effective wall height).
+## Adds URM masonry parapet allowance for pre-1935 Portland brick storefronts & weakened wall lean margin.
+static func calculate_collapse_zone_m(wall_height_m: float, construction_type: String = "", min_reserve_ratio: float = 1.0) -> float:
+	var norm := construction_type.strip_edges().to_upper()
+	var is_urm := norm == "URM_BRICK" or "URM" in norm or "MASONRY" in norm
+	var eff_h := maxf(wall_height_m, 4.0)
+	if is_urm and eff_h < 10.5:
+		eff_h += URM_PARAPET_ALLOWANCE_M
+	if is_urm and min_reserve_ratio < 0.65:
+		eff_h += 0.8
+	var cz := snappedf(eff_h * COLLAPSE_ZONE_FACTOR, 0.5)
+	return maxf(cz, URM_MIN_COLLAPSE_ZONE_M) if is_urm else cz
+
+
+func get_two_in_two_out_status() -> Dictionary:
+	return _two_in_two_out.duplicate(true)
+
+
+func get_par_accountability_log() -> Array[Dictionary]:
+	return _par_log.duplicate(true)
+
+
+func record_par_event(reason: String, emergency: bool, completed: bool, companies_accounted: int = 4) -> Dictionary:
+	var ev := {
+		"at_sec": _clock,
+		"reason": reason,
+		"emergency": emergency,
+		"completed": completed,
+		"companies_accounted": companies_accounted,
+	}
+	_par_log.append(ev)
+	if emergency and not completed:
+		_par_emergency_count += 1
+		_show_banner("EMERGENCY PAR INITIATED", "%s — All companies report accountability!" % reason, "critical")
+	par_accountability_logged.emit(ev)
+	if _record_open:
+		_rebuild_record()
+	_push_summary()
+	return ev
+
+
+func get_collapse_zone_status() -> Dictionary:
+	_resolve_tactical_siblings()
+	var active := false
+	var center := Vector3.ZERO
+	var wall_h := 8.0
+	var ctype := "LEGACY_TIMBER"
+	var is_urm := false
+	var is_weakened := false
+	var stage := 1
+	var reserve := 1.0
+	var cz_m := calculate_collapse_zone_m(wall_h, ctype, reserve)
+
+	if is_instance_valid(_cmd_orders_ref) and _cmd_orders_ref.has_method("get_collapse_zone_info"):
+		var czi: Dictionary = _cmd_orders_ref.call("get_collapse_zone_info")
+		center = czi.get("center", Vector3.ZERO) as Vector3
+		wall_h = float(czi.get("wall_height_m", czi.get("building_height_m", wall_h)))
+		ctype = str(czi.get("construction_type", ctype))
+		is_urm = bool(czi.get("is_urm", false))
+		is_weakened = bool(czi.get("is_weakened", false))
+		stage = int(czi.get("collapse_stage", 1))
+		reserve = float(czi.get("min_reserve_ratio", 1.0))
+		cz_m = maxf(float(czi.get("collapse_zone_m", 0.0)), calculate_collapse_zone_m(wall_h, ctype, reserve))
+		active = bool(czi.get("evacuation_active", false)) or is_weakened or stage >= 2
+
+	if is_instance_valid(_roof_sounding_ref) and _roof_sounding_ref.has_method("get_structural_integrity_state"):
+		var rst: Dictionary = _roof_sounding_ref.call("get_structural_integrity_state")
+		if bool(rst.get("active", false)):
+			ctype = str(rst.get("construction_type", ctype))
+			is_urm = ctype == "URM_BRICK"
+			wall_h = maxf(float(rst.get("wall_height_m", wall_h)), 4.0)
+			stage = maxi(stage, int(rst.get("collapse_stage", 1)))
+			reserve = minf(reserve, float(rst.get("min_reserve_ratio", 1.0)))
+			is_weakened = is_weakened or stage >= 2 or reserve < 0.65 or bool(rst.get("evacuate_ordered", false))
+			cz_m = maxf(cz_m, maxf(float(rst.get("collapse_zone_m", 0.0)), calculate_collapse_zone_m(wall_h, ctype, reserve)))
+			active = active or is_weakened
+
+	var p_dist := INF
+	var inside := false
+	if active and center != Vector3.ZERO and is_instance_valid(_player_ref) and _player_ref.is_inside_tree():
+		var pp := _player_ref.global_position
+		p_dist = Vector2(pp.x - center.x, pp.z - center.z).length()
+		inside = p_dist <= cz_m
+	return {
+		"active": active,
+		"center": center,
+		"wall_height_m": snappedf(wall_h, 0.1),
+		"collapse_zone_m": snappedf(cz_m, 0.5),
+		"construction_type": ctype,
+		"is_urm": is_urm,
+		"is_weakened": is_weakened,
+		"collapse_stage": stage,
+		"min_reserve_ratio": snappedf(reserve, 0.02),
+		"player_dist_m": snappedf(p_dist, 0.1) if is_finite(p_dist) else -1.0,
+		"player_inside_zone": inside,
+	}
+
+
+func _poll_collapse_zone_perimeter() -> void:
+	var cz := get_collapse_zone_status()
+	if not bool(cz["active"]) or not bool(cz["player_inside_zone"]):
+		return
+	var stage := int(cz["collapse_stage"])
+	var evac_on := is_instance_valid(_cmd_orders_ref) and bool(_cmd_orders_ref.get("_evacuation_active"))
+	if not evac_on and stage < 3:
+		return
+	if _clock - _last_collapse_warn_sec < COLLAPSE_BREACH_COOLDOWN_SEC:
+		return
+	_last_collapse_warn_sec = _clock
+	var cz_m := float(cz["collapse_zone_m"])
+	var dist_m := float(cz["player_dist_m"])
+	var ctype := str(cz["construction_type"])
+	var pos := _player_ref.global_position if is_instance_valid(_player_ref) else Vector3.ZERO
+	_file({
+		"kind": "collapse_zone",
+		"title": "Inside 1.5x Collapse Zone (%s)" % ("URM Masonry" if bool(cz["is_urm"]) else ctype.replace("_", " ").capitalize()),
+		"codes": [CODE_COLLAPSE_ZONE, CODE_OSHA],
+		"pos": pos,
+		"addr": _address(pos),
+		"tier": TIER_NONE,
+		"severity": "serious",
+		"cost_usd": 0,
+		"detail": "Personnel %.0f m from weakened structure (1.5x collapse zone = %.0f m). Withdraw outside perimeter!" % [dist_m, cz_m],
+		"record_only": true,
+	}, false)
+	_radio("SAFETY OFFICER — Personnel inside the %.0f m (1.5x wall-height) collapse zone! Withdraw immediately!" % cz_m)
+	collapse_zone_breach_detected.emit(dist_m, cz_m, ctype)
+
+
+## Evaluates live NFPA 1500 / OAR 437-002-0182 2-In / 2-Out IDLH safety awareness, honoring the
+## OSHA 29 CFR 1910.134(g)(4) Known-Rescue Exception when trapped victims are confirmed inside!
+func evaluate_two_in_two_out() -> Dictionary:
+	_resolve_tactical_siblings()
+	var interior_active := false
+	var interior_count := 0
+	var standby_count := 0
+	var known_rescue := false
+	var player_pos := Vector3.ZERO
+
+	if is_instance_valid(fire_engine) and fire_engine.has_method("get_active_compartment_info"):
+		var room: Dictionary = fire_engine.call("get_active_compartment_info")
+		if bool(room.get("active", false)) and not bool(room.get("extinguished", false)):
+			if is_instance_valid(_player_ref) and _player_ref.is_inside_tree() and not _rig_is_driven():
+				player_pos = _player_ref.global_position
+				var in_smoke := fire_engine.has_method("is_pos_in_smoke") and bool(fire_engine.call("is_pos_in_smoke", player_pos))
+				var in_box := false
+				if room.has("frame") and room.has("half"):
+					var local_p: Vector3 = (room["frame"] as Transform3D).affine_inverse() * player_pos
+					var half: Vector2 = room["half"]
+					in_box = absf(local_p.x) <= half.x + 0.35 and absf(local_p.z) <= half.y + 0.35 and absf(local_p.y) <= 4.0
+				if in_smoke or in_box:
+					interior_active = true
+					interior_count = 1
+			if interior_active:
+				if is_instance_valid(_crewmates_ref):
+					if bool(_crewmates_ref.get("backup_ff_active")):
+						interior_count += 1
+					if _crewmates_ref.has_method("get_active_engine9_crew"):
+						for cm: Variant in _crewmates_ref.call("get_active_engine9_crew"):
+							if cm == null:
+								continue
+							if bool(cm.get("backup_active")):
+								continue
+							var st_i: int = int(cm.get("state"))
+							if st_i != 1: # Not SEATED in cab
+								var role_s := str(cm.get("role"))
+								# Exterior officer, hydrant, nozzle outside IDLH count as 2-Out standby; driver counts if not solo-pumping
+								if role_s != "driver":
+									standby_count += 1
+				if is_instance_valid(_cmd_orders_ref) and bool(_cmd_orders_ref.get("_ric_deployed")):
+					standby_count += 2
+				if is_instance_valid(_victim_rescue_ref) and _victim_rescue_ref.has_method("get_rescue_status"):
+					var rs: Dictionary = _victim_rescue_ref.call("get_rescue_status")
+					known_rescue = int(rs.get("total", 0)) > int(rs.get("rescued", 0))
+
+	var compliant := true
+	var label := "EXTERIOR STANDBY"
+	var reason := ""
+	if interior_active:
+		if standby_count >= 2:
+			label = "2-IN/2-OUT OK" if interior_count >= 2 else "SOLO ENTRY (2-OUT OK)"
+			reason = "IDLH entry with %d-Out standby RIT on scene." % standby_count
+		elif known_rescue:
+			label = "KNOWN RESCUE EX."
+			reason = "2-IN / 2-OUT KNOWN-RESCUE EXCEPTION: Interior entry authorized for trapped civilian(s) — notifying Command to stage standby RIT!"
+			if _clock - _last_2in2out_rescue_sec >= TWO_IN_TWO_OUT_COOLDOWN_SEC:
+				_last_2in2out_rescue_sec = _clock
+				report_two_in_two_out_violation(player_pos, interior_count, standby_count, true)
+		else:
+			compliant = false
+			label = "NO 2-OUT RIT!"
+			reason = "2-IN / 2-OUT VIOLATION: Interior IDLH entry without standby 2-Out RIT (no active known rescue) — stage RIT [R] or request 2nd Alarm!"
+			if _clock - _last_2in2out_alert_sec >= TWO_IN_TWO_OUT_COOLDOWN_SEC:
+				_last_2in2out_alert_sec = _clock
+				report_two_in_two_out_violation(player_pos, interior_count, standby_count, false)
+
+	_two_in_two_out = {
+		"interior_active": interior_active,
+		"interior_count": interior_count,
+		"standby_rit_count": standby_count,
+		"standby_rit_ready": standby_count >= 2,
+		"known_rescue_exception": known_rescue,
+		"compliant": compliant,
+		"status_label": label,
+		"reason": reason,
+	}
+	var state_key := "%s|%s|%d|%d" % [label, str(compliant), interior_count, standby_count]
+	if state_key != _last_2in2out_state_key:
+		_last_2in2out_state_key = state_key
+		two_in_two_out_changed.emit(_two_in_two_out.duplicate(true))
+	return _two_in_two_out
+
+
+## Logs either a non-fault OSHA 1910.134(g)(4) Known-Rescue Exception advisory OR a serious 2-In / 2-Out
+## safety citation (strictly non-blocking: toast + radio + Service Record — NEVER opens a modal).
+func report_two_in_two_out_violation(pos: Vector3, interior_count: int, standby_count: int, known_rescue: bool = false) -> Dictionary:
+	var addr := _address(pos)
+	if known_rescue:
+		var obs := _file({
+			"kind": "two_in_two_out_rescue_exception",
+			"title": "2-In / 2-Out Exception — Known Life-Safety Rescue",
+			"codes": [CODE_2IN_2OUT],
+			"pos": pos,
+			"addr": addr,
+			"tier": TIER_NONE,
+			"severity": "citation",
+			"cost_usd": 0,
+			"detail": "Interior entry (%d-In / %d-Out) authorized under OSHA known-rescue exception. Establish standby RIT immediately." % [interior_count, standby_count],
+			"record_only": true,
+		}, false)
+		_radio("Engine 9, Battalion 4 copies KNOWN-RESCUE EXCEPTION for 2-In / 2-Out at %s — interior entry authorized, staging standby RIT now!" % addr)
+		return obs
+	var entry := _file({
+		"kind": "two_in_two_out",
+		"title": "NFPA 1500 Two-In / Two-Out Violation — No Standby RIT",
+		"codes": [CODE_2IN_2OUT, CODE_OSHA],
+		"pos": pos,
+		"addr": addr,
+		"tier": TIER_REPRIMAND,
+		"severity": "serious",
+		"cost_usd": 0,
+		"detail": "Interior IDLH entry (%d-In / %d-Out) without 2-Out standby RIT and no known rescue exception. Stage RIT [R] or request 2nd Alarm." % [interior_count, standby_count],
+	}, true)
+	_radio("SAFETY ALERT — Engine 9 entered IDLH at %s WITHOUT 2-Out standby RIT (no known rescue)! Stage RIT or withdraw until standby is established!" % addr)
+	return entry
+
+
 func get_safety_summary() -> Dictionary:
 	var mine: Array[Dictionary] = []
 	for v: Dictionary in _cleared_mine + violations.slice(_incident_from):
@@ -1322,6 +1637,10 @@ func get_safety_summary() -> Dictionary:
 		"violations": violations.duplicate(true), "total_liability_usd": total_liability_usd, "civilians_injured": civilians_injured,
 		"incident_status": STATUSES[tier], "incident_violations": mine.duplicate(true), "incident_liability_usd": cost,
 		"open_gas_leaks": get_open_leak_ids().size(),
+		"two_in_two_out": _two_in_two_out.duplicate(true),
+		"collapse_zone": get_collapse_zone_status(),
+		"par_events_count": _par_log.size(),
+		"emergency_par_count": _par_emergency_count,
 	}
 
 
@@ -1329,6 +1648,10 @@ func get_safety_summary() -> Dictionary:
 func begin_incident() -> void:
 	_incident_from = violations.size()
 	_cleared_mine.clear()
+	_last_2in2out_alert_sec = -999.0
+	_last_2in2out_rescue_sec = -999.0
+	_last_2in2out_state_key = ""
+	_last_collapse_warn_sec = -999.0
 	_push_summary()
 
 
@@ -1353,6 +1676,12 @@ func reset_shift_record() -> void:
 	safety_status = "CLEAR"
 	_incident_from = 0
 	_cleared_mine.clear()
+	_par_log.clear()
+	_par_emergency_count = 0
+	_last_2in2out_alert_sec = -999.0
+	_last_2in2out_rescue_sec = -999.0
+	_last_2in2out_state_key = ""
+	_last_collapse_warn_sec = -999.0
 	clear_scene()
 	_hide_banner()
 	_close_report()
@@ -1664,6 +1993,17 @@ func _build_record() -> PanelContainer:
 	_stat(cards, "CURRENT STANDING", str(s["determination"]), standing_col, 2.4)
 	_stat(cards, "TOTAL LIABILITY", usd(total_liability_usd), COL_HEADER if total_liability_usd > 0 else COL_EMERALD, 1.0)
 	_stat(cards, "CIVILIANS INJURED", str(civilians_injured), COL_CRIMSON if civilians_injured > 0 else COL_EMERALD, 0.9)
+
+	var t2_st: Dictionary = s.get("two_in_two_out", {})
+	var cz_st: Dictionary = s.get("collapse_zone", {})
+	var ics_line := "NFPA 1500 ACCOUNTABILITY  ·  2-IN/2-OUT: %s  ·  1.5x COLLAPSE ZONE: %.0f m (%s)  ·  PAR CHECKS: %d (%d EMERG)" % [
+		str(t2_st.get("status_label", "EXTERIOR STANDBY")),
+		float(cz_st.get("collapse_zone_m", 12.0)),
+		"URM" if bool(cz_st.get("is_urm", false)) else str(cz_st.get("construction_type", "TIMBER")).replace("_", " "),
+		int(s.get("par_events_count", 0)),
+		int(s.get("emergency_par_count", 0)),
+	]
+	_label(vb, ics_line, 12, COL_EMERALD if bool(t2_st.get("compliant", true)) else COL_AMBER)
 
 	var rows: Array[Dictionary] = []
 	rows.append_array(violations)

@@ -15,8 +15,11 @@ extends CanvasLayer
 ##       2. VELOCITY (LAZY LAMINAR / TURBULENT PUSH / PULSING / PUMPING! / VIOLENT JET / INRUSH SUCTION)
 ##       3. DENSITY  (WISPY TRANSLUCENT / THICK OPAQUE / BLACK FUEL-RICH)
 ##       4. COLOR    (Live painted pill: WHITE STEAM / LIGHT GREY / BROWN WOOD / ATTIC / TURBULENT BLACK / ORANGE ROLLOVER)
-##   - Plain firefighter English Chief Tactical Interpretation & Compartment Telemetry Footer:
-##     `Upper: 612°C | O2: 12.4% | Neutral Plane: 0.85 m | HRR: 2.4 MW`
+##   - Chief Tactical Interpretation that quotes the live numbers behind it (backdraft primed, flashover, steam knockdown),
+##     and a Compartment Telemetry Footer:
+##     `Upper: 612°C / 1134°F | O2: 12.4% | Fuel: 8.1%`
+##     `Neutral Plane: 0.85 m / 2.8 ft | HRR: 2.4 MW`
+##     `Floor Flux: 17.2 kW/m²` with a gauge marked at 20, where a room flashes over
 ##   - Automatic Battalion Chief C4 radio transition callouts via `chief_smoke_callout(headline, radio_line, severity)`
 ##     fired ONCE per major smoke regime transition with anti-spam hysteresis and cooldown.
 
@@ -49,10 +52,14 @@ enum SmokeRegime {
 const CARD_WIDTH: float = 336.0
 const CARD_RIGHT_MARGIN: float = 14.0
 const CARD_TOP_Y: float = 292.0
-const CARD_MAX_HEIGHT: float = 296.0
+const CARD_MAX_HEIGHT: float = 304.0
 const CARD_MIN_TOP_Y: float = 84.0
 const CARD_BOTTOM_CLEARANCE: float = 68.0
 const AUTO_SHOW_RANGE_M: float = 65.0
+
+const FLASHOVER_FLUX_KW_M2: float = FireZoneDynamics.FLASHOVER_KW_M2
+const FLUX_GAUGE_MAX: float = 40.0
+const FUEL_LEAN_PCT: float = FireZoneDynamics.LFL_YF * 100.0
 
 const DEFAULT_CALLOUT_COOLDOWN_SEC: float = 6.5
 const DEFAULT_REANNOUNCE_COOLDOWN_SEC: float = 18.0
@@ -70,6 +77,7 @@ const COL_ORANGE := Color(1.0, 0.45, 0.14)
 const COL_CRIMSON := Color(1.0, 0.27, 0.23)
 const COL_CYAN := Color(0.32, 0.88, 1.0)
 const COL_WOOD_BROWN := Color(0.45, 0.31, 0.20)
+const COL_PYROLYSIS_TAN := Color(0.76, 0.64, 0.34)
 const COL_STEAM_WHITE := Color(0.90, 0.93, 0.96)
 const COL_LIGHT_GREY := Color(0.77, 0.80, 0.84)
 const COL_SOOT_BLACK := Color(0.08, 0.075, 0.075)
@@ -133,12 +141,25 @@ var _color_swatch: Color = COL_LIGHT_GREY
 var _color_rollover_glow: float = 0.0
 var _steam_fraction: float = 0.0
 var _wood_smoke_ratio: float = 0.0
+var _pyrolysis: float = 0.0
 var _temp_upper_c: float = 22.0
 var _o2_pct: float = 20.9
 var _neutral_plane_m: float = 2.40
 var _hrr_mw: float = 0.0
+var _floor_flux: float = -1.0                   # kW/m², negative when the source does not report it. Fuel likewise
+var _fuel_pct: float = -1.0
+var _blast_pa: float = 0.0                      # highest pressure of the backdraft under way
+var _velocity_peak: float = 0.0                 # crest of a pulsing push, held so that the number can be read
+var _bd_stage: String = ""
+var _bd_primed: bool = false
+var _flashed: bool = true                       # a source that only names the regime means the real thing
+var _knocked_down: bool = false
+var _red_flag_callout: String = "THIN LAMINAR GREY SMOKE — EARLY CONTENTS FIRE — HIGH NEUTRAL PLANE"
 var _interpretation_text: String = "Thin wispy light-grey laminar smoke — early contents fire, high neutral plane."
-var _telemetry_plain_text: String = "Upper: 22°C | O2: 20.9% | Neutral Plane: 2.40 m | HRR: 0.00 MW"
+var _telemetry_plain_text: String = "Upper: 22°C / 72°F | HRR: 0.00 MW"
+var _sizeup_viewed_sec: float = 0.0
+var _regimes_observed: Array[String] = []
+var _red_flags_observed: int = 0
 
 # Radio callout anti-spam state
 var _sim_clock: float = 0.0
@@ -173,13 +194,17 @@ var _velocity_value_label: Label = null
 var _density_bar: _VvdcMeterBar = null
 var _density_value_label: Label = null
 var _color_pill: _SmokeColorPill = null
+var _neutral_plane_bar: _NeutralPlaneBar = null
+var _neutral_plane_value_label: Label = null
 
 var _interp_panel: PanelContainer = null
 var _interp_style: StyleBoxFlat = null
 var _interp_tx_badge: Label = null
+var _red_flag_label: Label = null
 var _interp_label: Label = null
 
 var _telemetry_footer: RichTextLabel = null
+var _flux_gauge: _FluxGauge = null
 
 
 # =============================================================================
@@ -227,6 +252,57 @@ class _VvdcMeterBar extends Control:
 		for i in range(1, 4):
 			var tx := r.size.x * (float(i) * 0.25)
 			draw_line(Vector2(tx, 2.0), Vector2(tx, r.size.y - 2.0), Color(1.0, 1.0, 1.0, 0.14), 1.0)
+
+
+class _FluxGauge extends Control:
+	## Heat on the floor, with a mark where a room flashes over.
+	var flux: float = 0.0
+	var mark: float = 20.0
+	var full: float = 40.0
+
+	func _draw() -> void:
+		if size.x < 8.0 or size.y < 4.0:
+			return
+		draw_rect(Rect2(Vector2.ZERO, size), Color(0.08, 0.11, 0.16, 0.92), true)
+		var near := clampf(flux / mark, 0.0, 1.0)
+		var col := Color(0.30, 0.95, 0.61).lerp(Color(1.0, 0.76, 0.28), smoothstep(0.25, 0.60, near)).lerp(Color(1.0, 0.27, 0.23), smoothstep(0.70, 1.0, near))
+		draw_rect(Rect2(0.0, 0.0, size.x * clampf(flux / full, 0.0, 1.0), size.y), col, true)
+		var x := size.x * mark / full
+		draw_line(Vector2(x, 0.0), Vector2(x, size.y), Color(1.0, 1.0, 1.0, 0.95), 2.0)
+
+
+class _NeutralPlaneBar extends Control:
+	## Live compartment neutral-plane indicator: left = floor (0 m), right = ceiling (2.65 m).
+	## Smoke layer fills from the ceiling downward; white tick marks 0.90 m (3 ft crouched helmet line).
+	var neutral_plane_m: float = 2.40
+	var ceiling_m: float = 2.65
+	var accent_color: Color = Color(0.32, 0.88, 1.0)
+
+	func _draw() -> void:
+		var r := Rect2(Vector2.ZERO, size)
+		if r.size.x < 8.0 or r.size.y < 5.0:
+			return
+		var bg := StyleBoxFlat.new()
+		bg.bg_color = Color(0.08, 0.12, 0.18, 0.92)
+		bg.border_color = Color(1.0, 1.0, 1.0, 0.20)
+		bg.set_border_width_all(1)
+		bg.set_corner_radius_all(3)
+		draw_style_box(bg, r)
+
+		var inner_w := r.size.x - 2.0
+		var inner_h := r.size.y - 2.0
+		var np_frac := clampf(neutral_plane_m / maxf(ceiling_m, 1.0), 0.0, 1.0)
+		# Clean air below neutral plane (left side) vs hot smoke bank above neutral plane (right side)
+		var split_x := 1.0 + inner_w * np_frac
+		var smoke_w := maxf(0.0, (1.0 + inner_w) - split_x)
+		if smoke_w >= 1.5:
+			var smoke_col := Color(accent_color.r, accent_color.g, accent_color.b, 0.62)
+			draw_rect(Rect2(split_x, 1.0, smoke_w, inner_h), smoke_col, true)
+		# Crisp glowing neutral-plane interface line
+		draw_line(Vector2(split_x, 1.0), Vector2(split_x, r.size.y - 1.0), Color(1.0, 0.96, 0.85, 0.95), 2.0)
+		# 0.90 m (3 ft) firefighter crouch threshold tick
+		var crouch_x := 1.0 + inner_w * clampf(0.90 / maxf(ceiling_m, 1.0), 0.0, 1.0)
+		draw_line(Vector2(crouch_x, 1.0), Vector2(crouch_x, r.size.y - 1.0), Color(1.0, 0.36, 0.28, 0.70), 1.0)
 
 
 class _VelocityWaveBar extends Control:
@@ -483,6 +559,32 @@ func get_current_regime_name() -> String:
 	return str(REGIME_NAMES.get(_current_regime, "NONE"))
 
 
+func get_red_flag_callout() -> String:
+	return _red_flag_callout
+
+
+func get_dodson_sizeup_summary() -> Dictionary:
+	var np_status := "HIGH"
+	if _neutral_plane_m < 1.0:
+		np_status = "CRITICAL LOW"
+	elif _neutral_plane_m < 1.65:
+		np_status = "BANKING MID"
+	return {
+		"regime": get_current_regime_name(),
+		"volume": _volume_label,
+		"velocity": _velocity_label,
+		"density": _density_label,
+		"color": _color_label,
+		"neutral_plane_m": _neutral_plane_m,
+		"neutral_plane_status": np_status,
+		"red_flag_callout": _red_flag_callout,
+		"sizeup_viewed_sec": _sizeup_viewed_sec,
+		"regimes_observed": _regimes_observed.duplicate(),
+		"red_flags_observed": _red_flags_observed,
+		"card_visible": _card_shown,
+	}
+
+
 func reset_for_new_incident() -> void:
 	_manual_override_state = 0
 	_active_fire = false
@@ -494,7 +596,12 @@ func reset_for_new_incident() -> void:
 	_last_callout_headline = ""
 	_last_callout_radio_line = ""
 	_last_callout_severity = ""
+	_red_flag_callout = "THIN LAMINAR GREY SMOKE — EARLY CONTENTS FIRE — HIGH NEUTRAL PLANE"
+	_sizeup_viewed_sec = 0.0
+	_regimes_observed.clear()
+	_red_flags_observed = 0
 	_tx_flash_timer = 0.0
+	_velocity_peak = 0.0
 	_refresh_visibility()
 
 
@@ -504,6 +611,8 @@ func advance_clock(dt: float) -> void:
 		return
 	_sim_clock += dt
 	_pulse_clock += dt
+	if _card_shown and _active_fire:
+		_sizeup_viewed_sec += dt
 	if _puff_hz > 0.05:
 		_puff_phase = fmod(_puff_phase + TAU * _puff_hz * dt, TAU)
 	else:
@@ -608,7 +717,7 @@ func update_vvdc_state(state: Dictionary, distance_m: float = -1.0) -> void:
 		var o2_frac := _pick_float(merged, ["o2_fraction", "o2"], 0.209)
 		raw_o2 = o2_frac * 100.0 if o2_frac <= 1.0 else o2_frac
 	_o2_pct = clampf(raw_o2, 0.0, 21.0)
-	_neutral_plane_m = maxf(0.0, _pick_float(merged, ["neutral_plane_y", "neutral_plane_m", "layer_interface_y", "smoke_layer_m"], 2.20))
+	_neutral_plane_m = maxf(0.0, _pick_float(merged, ["neutral_plane_m", "neutral_plane_y", "layer_interface_y", "smoke_layer_m"], 2.20))
 
 	if merged.has("hrr_mw"):
 		_hrr_mw = maxf(0.0, float(merged.get("hrr_mw", 0.0)))
@@ -616,9 +725,20 @@ func update_vvdc_state(state: Dictionary, distance_m: float = -1.0) -> void:
 		var hrr_kw := _pick_float(merged, ["hrr_kw", "hrr", "heat_release_kw"], 0.0)
 		_hrr_mw = maxf(0.0, hrr_kw / 1000.0)
 
+	_floor_flux = _pick_float(merged, ["floor_flux_kw_m2", "floor_flux_kwm2"], -1.0)
+	var fuel := _pick_float(merged, ["pyrolysis_fuel_frac", "fuel_mass_fraction"], -1.0)
+	_fuel_pct = fuel * 100.0 if fuel >= 0.0 else -1.0
+	_pyrolysis = clampf(_pick_float(merged, ["pyrolysis", "pyrolysis_frac"], 0.0), 0.0, 1.0)
+	_bd_stage = str(merged.get("backdraft_stage", "")).to_upper()
+	_blast_pa = maxf(_blast_pa, _pick_float(merged, ["overpressure_pa", "pressure_pa"], 0.0)) if _bd_stage == "DEFLAGRATION" else 0.0
+	_bd_primed = bool(merged.get("backdraft_primed", false))
+	_flashed = bool(merged.get("flashover_active", true))
+	_knocked_down = str(merged.get("stage", "")) == "KNOCKDOWN"
+
 	# 2. Extract VVDC physical descriptors
 	_volume_frac = clampf(_pick_float(merged, ["vvdc_volume", "volume", "volume_frac", "smoke_volume"], 0.25), 0.0, 1.0)
-	_velocity_mps = maxf(0.0, _pick_float(merged, ["vvdc_velocity_mps", "velocity_mps", "exit_velocity_mps", "v_out_mps", "velocity"], 1.0))
+	_velocity_mps = maxf(0.0, _pick_float(merged, ["vvdc_velocity_mps", "vent_velocity_mps", "velocity_mps", "exit_velocity_mps", "v_out_mps", "velocity"], 1.0))
+	_velocity_peak = maxf(_velocity_mps, _velocity_peak * 0.94)
 	_turbulence = clampf(_pick_float(merged, ["vvdc_turbulence", "turbulence"], 0.15), 0.0, 1.0)
 	_puff_hz = maxf(0.0, _pick_float(merged, ["puff_hz", "breathing_hz", "pulse_hz"], 0.0))
 	if bool(merged.get("is_pulsing", false)) or bool(merged.get("is_pumping", false)):
@@ -627,7 +747,11 @@ func update_vvdc_state(state: Dictionary, distance_m: float = -1.0) -> void:
 	if bool(merged.get("inrush_active", false)) or bool(merged.get("backdraft_inrush_active", false)):
 		_inrush_pull = maxf(_inrush_pull, 1.0)
 	_steam_fraction = clampf(_pick_float(merged, ["steam_fraction", "vvdc_steam_mix", "steam_mix"], 0.0), 0.0, 1.0)
-	_wood_smoke_ratio = clampf(_pick_float(merged, ["wood_smoke_ratio", "attic_wood_ratio"], 0.0), 0.0, 1.0)
+	# Wood smoke shows from outside as far as the attic has smoke in it and pushes it out
+	var attic_wood := _pick_float(merged, ["attic_wood_ratio"], 0.0)
+	if merged.has("attic_smoke_density") and merged.has("eave_velocity_mps"):
+		attic_wood *= clampf(1.6 * float(merged["attic_smoke_density"]), 0.0, 1.0) * smoothstep(0.4, 1.4, float(merged["eave_velocity_mps"]))
+	_wood_smoke_ratio = clampf(maxf(_pick_float(merged, ["wood_smoke_ratio", "wood_ratio"], 0.0), attic_wood), 0.0, 1.0)
 
 	if merged.has("vvdc_density_sigma") or merged.has("density_sigma") or merged.has("sigma_t") or merged.has("extinction_sigma"):
 		_density_sigma = maxf(0.0, _pick_float(merged, ["vvdc_density_sigma", "density_sigma", "sigma_t", "extinction_sigma"], 0.4))
@@ -639,6 +763,11 @@ func update_vvdc_state(state: Dictionary, distance_m: float = -1.0) -> void:
 	# 3. Classify canonical SmokeRegime (exact string/enum match + physics fallback)
 	var regime := _classify_regime(merged)
 	_current_regime = regime
+	var rname := get_current_regime_name()
+	if not _regimes_observed.has(rname) and rname != "NONE":
+		_regimes_observed.append(rname)
+		if regime in [SmokeRegime.ATTIC_PUSH, SmokeRegime.VENT_LIMITED_PUMPING, SmokeRegime.FLASHOVER, SmokeRegime.BACKDRAFT_INRUSH]:
+			_red_flags_observed += 1
 
 	# 4. Derive Dodson VVDC labels & live painted color swatch
 	_compute_vvdc_labels(merged, regime)
@@ -666,7 +795,14 @@ func get_vvdc_display_snapshot() -> Dictionary:
 		"density_frac": _density_frac,
 		"color_label": _color_label,
 		"color_swatch": _color_swatch,
+		"red_flag_callout": _red_flag_callout,
 		"interpretation": _interpretation_text,
+		"temp_upper_c": _temp_upper_c,
+		"neutral_plane_m": _neutral_plane_m,
+		"floor_flux_kw_m2": _floor_flux,
+		"fuel_pct": _fuel_pct,
+		"o2_pct": _o2_pct,
+		"hrr_mw": _hrr_mw,
 		"telemetry_footer": _telemetry_plain_text,
 		"last_callout_headline": _last_callout_headline,
 		"last_callout_radio_line": _last_callout_radio_line,
@@ -701,7 +837,7 @@ func _classify_regime(state: Dictionary) -> int:
 				return SmokeRegime.FLASHOVER
 			"BACKDRAFT", "BACKDRAFT_INRUSH", "BACKDRAFT_BLAST", "BACKDRAFT_DETONATED", "SMOKE_EXPLOSION":
 				return SmokeRegime.BACKDRAFT_INRUSH
-			"SUPPRESSION_STEAM", "WATER_STEAM_SHIFT", "WATER_ON_FIRE", "READING_WATER", "STEAM_SHIFT", "SUPPRESSION":
+			"SUPPRESSION_STEAM", "WATER_STEAM_SHIFT", "WATER_ON_FIRE", "READING_WATER", "STEAM_SHIFT", "SUPPRESSION", "KNOCKDOWN":
 				return SmokeRegime.WATER_STEAM_SHIFT
 	elif raw_regime is int:
 		# Matches spec §2.3 FireRegime enum (0..6)
@@ -748,24 +884,27 @@ func _compute_vvdc_labels(state: Dictionary, regime: int) -> void:
 
 	# 2. VELOCITY
 	var bd_phase := int(state.get("backdraft_phase", 0))
-	if regime == SmokeRegime.BACKDRAFT_INRUSH and (bd_phase == 1 or _inrush_pull >= 0.35 or _velocity_mps < 6.5):
+	var sucking := _bd_stage == "INRUSH"
+	if _bd_stage == "" or _bd_stage == "NONE":
+		sucking = bd_phase == 1 or _inrush_pull >= 0.35 or _velocity_mps < 6.5
+	if regime == SmokeRegime.BACKDRAFT_INRUSH and sucking:
 		_velocity_mode = 4
-		var inrush_spd := _velocity_mps if _velocity_mps > 0.2 else 3.2
+		var inrush_spd := _pick_float(state, ["inrush_velocity_mps", "intake_velocity_mps"], _velocity_mps)
 		_velocity_label = "INRUSH SUCTION!! (-%.1f m/s)" % inrush_spd
 	elif regime == SmokeRegime.BACKDRAFT_INRUSH:
 		_velocity_mode = 3
-		_velocity_label = "VIOLENT JET (%.1f m/s)" % maxf(_velocity_mps, 8.2)
+		_velocity_label = "VIOLENT JET (%.1f m/s)" % _velocity_mps
 	elif regime == SmokeRegime.VENT_LIMITED_PUMPING or _puff_hz >= 0.25:
 		_velocity_mode = 2
 		var hz := _puff_hz if _puff_hz >= 0.15 else 0.6
 		_puff_hz = hz
-		_velocity_label = "PULSING / PUMPING! (%.1f Hz)" % hz
+		_velocity_label = "PUMPING! %.1f Hz, %.1f m/s" % [hz, _velocity_peak]
 	elif _velocity_mps >= 6.0 or (regime == SmokeRegime.FLASHOVER and _velocity_mps >= 5.2):
 		_velocity_mode = 3
 		_velocity_label = "VIOLENT JET (%.1f m/s)" % _velocity_mps
 	elif _turbulence >= 0.42 or _velocity_mps >= 2.5 or regime == SmokeRegime.ATTIC_PUSH or regime == SmokeRegime.FLASHOVER:
 		_velocity_mode = 1
-		_velocity_label = "TURBULENT PUSH (%.1f m/s)" % maxf(_velocity_mps, 2.5)
+		_velocity_label = "TURBULENT PUSH (%.1f m/s)" % _velocity_mps
 	else:
 		_velocity_mode = 0
 		_velocity_label = "LAZY LAMINAR (%.1f m/s)" % _velocity_mps
@@ -790,13 +929,21 @@ func _compute_vvdc_labels(state: Dictionary, regime: int) -> void:
 	if regime == SmokeRegime.WATER_STEAM_SHIFT or _steam_fraction >= 0.45:
 		_color_label = "WHITE STEAM"
 		_color_swatch = parsed_col.lerp(COL_STEAM_WHITE, 0.55) if parsed_col.a > 0.5 else COL_STEAM_WHITE
-	elif regime == SmokeRegime.BACKDRAFT_INRUSH or regime == SmokeRegime.FLASHOVER or fire_glow >= 0.45:
+	elif regime == SmokeRegime.BACKDRAFT_INRUSH or (regime == SmokeRegime.FLASHOVER and (_flashed or fire_glow >= 0.45)):
 		_color_label = "ORANGE ROLLOVER"
 		_color_swatch = Color(0.11, 0.08, 0.07)
 		_color_rollover_glow = maxf(0.85, fire_glow)
-	elif regime == SmokeRegime.VENT_LIMITED_PUMPING:
+	elif regime == SmokeRegime.FLASHOVER:
 		_color_label = "TURBULENT BLACK"
-		_color_swatch = parsed_col.lerp(COL_SOOT_BLACK, 0.65) if parsed_col.a > 0.5 else COL_SOOT_BLACK
+		_color_swatch = COL_SOOT_BLACK
+		_color_rollover_glow = maxf(0.35, fire_glow)
+	elif regime == SmokeRegime.VENT_LIMITED_PUMPING:
+		if _bd_primed or _pyrolysis >= 0.25 or (_fuel_pct >= FUEL_LEAN_PCT and _o2_pct < 14.0):
+			_color_label = "PULSING TAN/YELLOW"
+			_color_swatch = parsed_col.lerp(COL_PYROLYSIS_TAN, 0.65) if parsed_col.a > 0.5 else COL_PYROLYSIS_TAN
+		else:
+			_color_label = "TURBULENT BLACK"
+			_color_swatch = parsed_col.lerp(COL_SOOT_BLACK, 0.65) if parsed_col.a > 0.5 else COL_SOOT_BLACK
 	elif regime == SmokeRegime.ATTIC_PUSH or _wood_smoke_ratio >= 0.50:
 		_color_label = "BROWN WOOD / ATTIC"
 		_color_swatch = parsed_col.lerp(COL_WOOD_BROWN, 0.45) if parsed_col.a > 0.5 else COL_WOOD_BROWN
@@ -805,40 +952,96 @@ func _compute_vvdc_labels(state: Dictionary, regime: int) -> void:
 		_color_swatch = parsed_col.lerp(COL_LIGHT_GREY, 0.45) if parsed_col.a > 0.5 else COL_LIGHT_GREY
 
 	var override_lbl := _pick_string(state, ["vvdc_color_label", "color_label", "color_name"]).to_upper()
-	if override_lbl in ["WHITE STEAM", "LIGHT GREY", "BROWN WOOD / ATTIC", "TURBULENT BLACK", "ORANGE ROLLOVER"]:
+	if override_lbl in ["WHITE STEAM", "LIGHT GREY", "BROWN WOOD / ATTIC", "PULSING TAN/YELLOW", "TURBULENT BLACK", "ORANGE ROLLOVER"]:
 		_color_label = override_lbl
 
-	# 5. Live Chief Tactical Interpretation Line
+	# 5. Live Dave Dodson Tactical Red-Flag Callout & Interpretation Line
+	_red_flag_callout = _get_red_flag_for_regime(regime)
 	_interpretation_text = _get_interpretation_for_regime(regime)
 
 	# 6. Compact Compartment Telemetry Footer
-	var hrr_str := ("%.1f MW" % _hrr_mw) if _hrr_mw >= 1.0 else ("%.2f MW" % _hrr_mw)
-	_telemetry_plain_text = "Upper: %d°C | O2: %.1f%% | Neutral Plane: %.2f m | HRR: %s" % [
-		int(roundf(_temp_upper_c)),
-		_o2_pct,
-		_neutral_plane_m,
-		hrr_str,
-	]
+	_telemetry_plain_text = _telemetry_text(false)
+
+
+func _get_red_flag_for_regime(regime: int) -> String:
+	match regime:
+		SmokeRegime.FLASHOVER:
+			return "TURBULENT BLACK FAST-PUSHING SMOKE — FLASHOVER IMMINENT"
+		SmokeRegime.VENT_LIMITED_PUMPING:
+			return "PULSING TAN/YELLOW SMOKE AT CLOSED DOOR — BACKDRAFT RISK — COOL & VENT BEFORE ENTRY"
+		SmokeRegime.WATER_STEAM_SHIFT:
+			return "WHITE STEAM KNOCKDOWN — FIRE DARKENING DOWN"
+		SmokeRegime.BACKDRAFT_INRUSH:
+			return "SMOKE SUCKING INWARD AT DOOR — BACKDRAFT INRUSH — GET DOWN!"
+		SmokeRegime.ATTIC_PUSH:
+			return "PRESSURIZED BROWN EAVE SMOKE — ATTIC / STRUCTURAL WOOD — PULL CEILING"
+		SmokeRegime.FUEL_LIMITED:
+			return "DARKENING FASTER SMOKE — GROWING FIRE — DEPLOY ATTACK LINE"
+		SmokeRegime.INCIPIENT:
+			return "THIN LAMINAR GREY SMOKE — EARLY CONTENTS FIRE — HIGH NEUTRAL PLANE"
+		_:
+			return "MONITORING EXTERIOR SMOKE CONDITIONS (VVDC)"
+
+
+func _telemetry_text(colored: bool) -> String:
+	## The footer's readings, for the card with BBCode or for snapshots without.
+	var hot := "#ff6b6b"
+	var warn := "#fbbf24"
+	var calm := "#e2e8f0"
+	var paint := func(hex: String, text: String) -> String:
+		return "[color=%s]%s[/color]" % [hex, text] if colored else text
+	var temp: String = paint.call(hot if _temp_upper_c >= 550.0 else (warn if _temp_upper_c >= 300.0 else calm),
+		"%d°C / %d°F" % [roundi(_temp_upper_c), roundi(_temp_upper_c * 1.8 + 32.0)])
+	var hrr: String = paint.call("#ff7b3b" if _hrr_mw >= 2.0 else (warn if _hrr_mw >= 0.8 else calm),
+		("%.1f MW" if _hrr_mw >= 1.0 else "%.2f MW") % _hrr_mw)
+	var plane: String = paint.call(warn if _neutral_plane_m < 1.10 else calm, "%.2f m / %.1f ft" % [_neutral_plane_m, _neutral_plane_m * 3.2808])
+	var o2: String = paint.call(hot if _o2_pct <= 13.5 else (warn if _o2_pct <= 16.0 else "#4ade80"), "%.1f%%" % _o2_pct)
+	var out := "Upper: %s | O2: %s" % [temp, o2]
+	if _fuel_pct >= 0.0:
+		out += " | Fuel: " + str(paint.call(hot if _fuel_pct >= FUEL_LEAN_PCT else calm, "%.1f%%" % _fuel_pct))
+	out += "\nNeutral Plane: %s | HRR: %s" % [plane, hrr]
+	if _floor_flux >= 0.0:
+		out += "\nFloor Flux: %s (flashover at %d)" % [
+			paint.call(hot if _floor_flux >= 0.7 * FLASHOVER_FLUX_KW_M2 else (warn if _floor_flux >= 5.0 else calm), "%.1f kW/m²" % _floor_flux),
+			roundi(FLASHOVER_FLUX_KW_M2)]
+	return out
 
 
 func _get_interpretation_for_regime(regime: int) -> String:
+	## What the smoke says and what to do about it, with the readings that say so. Three lines of the card at most.
+	var upper := roundi(_temp_upper_c)
 	match regime:
 		SmokeRegime.INCIPIENT:
-			return "Thin wispy light-grey laminar smoke — early contents fire, high neutral plane."
+			return "Thin light-grey laminar smoke, high neutral plane: early contents fire. Good time for an interior attack."
 		SmokeRegime.FUEL_LIMITED:
-			return "Thin wispy light-grey laminar smoke darkening as fire grows — watch neutral plane drop."
+			return "Smoke darkening and banking down: growing fire that still has air. Get water on it before it runs short."
 		SmokeRegime.ATTIC_PUSH:
-			return "PRESSURIZED BROWN SMOKE PUSHING FROM EAVES — attic / structural wood involvement! Watch for truss compromise."
+			return "PRESSURIZED BROWN SMOKE FROM EAVES: attic and structural wood involved! Pull ceiling, watch for truss failure."
 		SmokeRegime.VENT_LIMITED_PUMPING:
-			return "WARNING: THICK TURBULENT BLACK SMOKE PULSING/PUMPING! Oxygen-starved fuel-rich compartment — BACKDRAFT / SMOKE EXPLOSION RISK! Vent roof BEFORE forcing entry!"
+			if _bd_primed and _fuel_pct >= 0.0:
+				return "BACKDRAFT PRIMED: %d°C, %.1f%% O2, %.0f%% fuel. NO ENTRY! Vent the roof BEFORE opening any door." % [upper, _o2_pct, _fuel_pct]
+			return "BLACK SMOKE PULSING: starved of air and filling with fuel. BACKDRAFT RISK! Vent roof BEFORE forcing entry!"
 		SmokeRegime.FLASHOVER:
-			return "FLOW PATH ESTABLISHED — cool air drawing low, turbulent black roaring high! Rapid fire growth / FLASHOVER IMMINENT!"
+			if not _flashed:
+				if _floor_flux >= 0.0:
+					return "FLASHOVER RISK: %.0f of %d kW/m² on the floor and the fire has air. Cool the overhead NOW or get out!" % [
+						_floor_flux, roundi(FLASHOVER_FLUX_KW_M2)]
+				return "FLOW PATH OPEN: air drawing low, black smoke roaring high. FLASHOVER RISK! Cool the overhead NOW!"
+			if _floor_flux >= 0.0:
+				return "FLASHOVER: %.0f kW/m² on the floor, %d°C overhead. Room untenable, even in gear. Hit it hard from the opening!" % [_floor_flux, upper]
+			return "FLASHOVER: the whole room is burning. Untenable, even in gear. Hit it hard from the opening!"
 		SmokeRegime.BACKDRAFT_INRUSH:
-			return "BACKDRAFT INRUSH — GET DOWN!! SMOKE EXPLOSION!!"
+			if _bd_stage == "DEFLAGRATION":
+				var blast := "%.1f kPa blast, f" % (_blast_pa / 1000.0) if _blast_pa >= 300.0 else "F"
+				return "BACKDRAFT! " + blast + "ireball out of the opening and glass going. STAY DOWN!"
+			return "BACKDRAFT INRUSH: smoke sucked back inside. GET DOWN and clear of the opening!!"
 		SmokeRegime.WATER_STEAM_SHIFT:
-			return "GOOD WATER ON SEAT OF FIRE — black turbulent push shifting to white steam & dropping velocity!"
+			if _knocked_down:
+				return "KNOCKDOWN: upper layer at %d°C, lazy steam, no push. Overhaul and check for extension." % upper
+			return "STEAM KNOCKDOWN: %d°C and falling, %d%% steam overhead. Good water! Keep flowing, then ventilate." % [
+				upper, roundi(_steam_fraction * 100.0)]
 		_:
-			return "Standing by — monitoring exterior smoke conditions."
+			return "Standing by, monitoring exterior smoke conditions."
 
 
 # =============================================================================
@@ -898,44 +1101,44 @@ func _callout_payload_for_regime(regime: int) -> Dictionary:
 	match regime:
 		SmokeRegime.INCIPIENT, SmokeRegime.FUEL_LIMITED:
 			return {
-				"headline": "C4 360° SIZE-UP: LIGHT LAMINAR SMOKE",
-				"radio_line": "Engine 9 from Battalion 4 — light wispy grey smoke showing, lazy laminar lift. Early contents fire, high neutral plane — good visibility for interior attack.",
+				"headline": "C4 360° SIZE-UP: THIN LAMINAR GREY SMOKE",
+				"radio_line": "Engine 9 from Battalion 4 on TAC-2 — light wispy grey laminar smoke, high neutral plane. Early contents fire — good visibility for interior attack.",
 				"severity": "INFO",
 			}
 		SmokeRegime.ATTIC_PUSH:
 			return {
-				"headline": "C4 360° WARNING: BROWN EAVE SMOKE — ATTIC INVOLVEMENT",
-				"radio_line": "Engine 9, Battalion 4 on 360! Pressurized brown smoke pushing from the eaves and soffits — attic and structural wood involvement! Watch for truss compromise and pull ceiling!",
+				"headline": "C4 360° WARNING: PRESSURIZED BROWN EAVE SMOKE",
+				"radio_line": "Engine 9, Battalion 4 on 360! Pressurized brown wood smoke pushing from the eaves — attic and structural wood involvement! Pull ceiling and watch roof trusses!",
 				"severity": "WARNING",
 			}
 		SmokeRegime.VENT_LIMITED_PUMPING:
 			return {
-				"headline": "C4 URGENT: PULSING BLACK SMOKE — BACKDRAFT RISK!",
-				"radio_line": "HOLD ENTRY, Engine 9! Battalion 4 from Side Alpha — thick turbulent black smoke pulsing and pumping under pressure! Oxygen-starved fuel-rich compartment — BACKDRAFT RISK! Vent roof BEFORE forcing entry!",
+				"headline": "C4 RED FLAG: PULSING TAN/YELLOW SMOKE — BACKDRAFT RISK!",
+				"radio_line": "HOLD ENTRY, Engine 9! Battalion 4 on TAC-2 — pulsing tan/yellow smoke at the closed door, fuel-rich and oxygen-starved — BACKDRAFT RISK! Cool and vent BEFORE entry!",
 				"severity": "CRITICAL",
 			}
 		SmokeRegime.FLASHOVER:
 			return {
-				"headline": "C4 URGENT: FLOW PATH ROARING — FLASHOVER IMMINENT!",
-				"radio_line": "Engine 9 from Battalion 4 — flow path established! Cool air drawing low, turbulent black and orange rollover roaring high — FLASHOVER IMMINENT! Cool the overhead immediately!",
+				"headline": "C4 RED FLAG: TURBULENT BLACK FAST-PUSHING SMOKE — FLASHOVER IMMINENT!",
+				"radio_line": "Engine 9 from Battalion 4 on TAC-2 — turbulent black fast-pushing smoke with ceiling rollover — FLASHOVER IMMINENT! Cool the overhead immediately or withdraw!",
 				"severity": "CRITICAL",
 			}
 		SmokeRegime.BACKDRAFT_INRUSH:
 			return {
-				"headline": "C4 MAYDAY ALERT: BACKDRAFT INRUSH — GET DOWN!!",
-				"radio_line": "ALL COMPANIES, GET DOWN!! Smoke just sucked back into the doorway — BACKDRAFT INRUSH! BRACE FOR SMOKE EXPLOSION!!",
+				"headline": "C4 EMERGENCY: BACKDRAFT INRUSH — GET DOWN!!",
+				"radio_line": "ALL COMPANIES ON TAC-2, GET DOWN!! Smoke sucking back inward at the doorway — BACKDRAFT INRUSH! Clear the opening!",
 				"severity": "CRITICAL",
 			}
 		SmokeRegime.WATER_STEAM_SHIFT:
 			return {
-				"headline": "C4 READS WATER: BLACK PUSH SHIFTING TO WHITE STEAM",
-				"radio_line": "Good water on the seat, Engine 9! Battalion 4 reading the smoke from Side Alpha — black turbulent push just shifted to soft white steam and velocity is dropping!",
+				"headline": "C4 READS WATER: WHITE STEAM KNOCKDOWN — FIRE DARKENING DOWN",
+				"radio_line": "Good water on the seat, Engine 9! Battalion 4 reading white steam knockdown from Side Alpha — fire darkening down and smoke velocity dropping!",
 				"severity": "POSITIVE",
 			}
 		_:
 			return {
 				"headline": "C4 360° SMOKE UPDATE",
-				"radio_line": "Battalion 4 monitoring exterior smoke conditions.",
+				"radio_line": "Battalion 4 monitoring exterior smoke conditions on TAC-2.",
 				"severity": "INFO",
 			}
 
@@ -986,7 +1189,7 @@ func _build_ui() -> void:
 	_root.add_child(_card)
 
 	var vb := VBoxContainer.new()
-	vb.add_theme_constant_override("separation", 5)
+	vb.add_theme_constant_override("separation", 4)
 	vb.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	_card.add_child(vb)
 
@@ -1030,16 +1233,16 @@ func _build_ui() -> void:
 	div1.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	vb.add_child(div1)
 
-	# 2. Four Live VVDC Gauge Rows (Volume, Velocity, Density, Color)
+	# 2. Four Live VVDC Gauge Rows (Volume, Velocity, Density, Color) + Neutral Plane Micro-Gauge
 	var vvdc_box := VBoxContainer.new()
-	vvdc_box.add_theme_constant_override("separation", 4)
+	vvdc_box.add_theme_constant_override("separation", 3)
 	vvdc_box.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	vb.add_child(vvdc_box)
 
 	# Row 1: VOLUME
 	var vol_row := _make_vvdc_row(vvdc_box, "VOLUME")
 	_volume_bar = _VvdcMeterBar.new()
-	_volume_bar.custom_minimum_size = Vector2(96.0, 13.0)
+	_volume_bar.custom_minimum_size = Vector2(96.0, 12.0)
 	_volume_bar.size_flags_vertical = Control.SIZE_SHRINK_CENTER
 	_volume_bar.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	vol_row.add_child(_volume_bar)
@@ -1048,7 +1251,7 @@ func _build_ui() -> void:
 	# Row 2: VELOCITY
 	var vel_row := _make_vvdc_row(vvdc_box, "VELOCITY")
 	_velocity_bar = _VelocityWaveBar.new()
-	_velocity_bar.custom_minimum_size = Vector2(96.0, 15.0)
+	_velocity_bar.custom_minimum_size = Vector2(96.0, 14.0)
 	_velocity_bar.size_flags_vertical = Control.SIZE_SHRINK_CENTER
 	_velocity_bar.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	vel_row.add_child(_velocity_bar)
@@ -1057,7 +1260,7 @@ func _build_ui() -> void:
 	# Row 3: DENSITY
 	var den_row := _make_vvdc_row(vvdc_box, "DENSITY")
 	_density_bar = _VvdcMeterBar.new()
-	_density_bar.custom_minimum_size = Vector2(96.0, 13.0)
+	_density_bar.custom_minimum_size = Vector2(96.0, 12.0)
 	_density_bar.size_flags_vertical = Control.SIZE_SHRINK_CENTER
 	_density_bar.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	den_row.add_child(_density_bar)
@@ -1066,21 +1269,30 @@ func _build_ui() -> void:
 	# Row 4: COLOR (Live Painted Swatch Pill)
 	var col_row := _make_vvdc_row(vvdc_box, "COLOR")
 	_color_pill = _SmokeColorPill.new()
-	_color_pill.custom_minimum_size = Vector2(180.0, 20.0)
+	_color_pill.custom_minimum_size = Vector2(180.0, 18.0)
 	_color_pill.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_color_pill.size_flags_vertical = Control.SIZE_SHRINK_CENTER
 	_color_pill.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	col_row.add_child(_color_pill)
 
-	# 3. Live Chief Tactical Interpretation Card
+	# Row 5: NEUTRAL PLANE HEIGHT (Live Compartment Smoke-Layer Gauge)
+	var np_row := _make_vvdc_row(vvdc_box, "NEUT. PL")
+	_neutral_plane_bar = _NeutralPlaneBar.new()
+	_neutral_plane_bar.custom_minimum_size = Vector2(96.0, 12.0)
+	_neutral_plane_bar.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	_neutral_plane_bar.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	np_row.add_child(_neutral_plane_bar)
+	_neutral_plane_value_label = _make_value_label(np_row, "2.40 m / 7.9 ft (HIGH)")
+
+	# 3. Live Chief Tactical Red-Flag & Interpretation Card
 	_interp_panel = PanelContainer.new()
-	_interp_style = _panel_style(COL_INNER_BG, Color(COL_CYAN.r, COL_CYAN.g, COL_CYAN.b, 0.55), 3, 6, 8, 6)
+	_interp_style = _panel_style(COL_INNER_BG, Color(COL_CYAN.r, COL_CYAN.g, COL_CYAN.b, 0.55), 3, 6, 8, 5)
 	_interp_panel.add_theme_stylebox_override("panel", _interp_style)
 	_interp_panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	vb.add_child(_interp_panel)
 
 	var interp_vb := VBoxContainer.new()
-	interp_vb.add_theme_constant_override("separation", 3)
+	interp_vb.add_theme_constant_override("separation", 2)
 	interp_vb.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	_interp_panel.add_child(interp_vb)
 
@@ -1090,7 +1302,7 @@ func _build_ui() -> void:
 	interp_vb.add_child(interp_hdr)
 
 	var interp_title := Label.new()
-	interp_title.text = "C4 TACTICAL INTERPRETATION"
+	interp_title.text = "DODSON READING SMOKE RED-FLAG"
 	interp_title.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	interp_title.add_theme_font_size_override("font_size", 9)
 	interp_title.add_theme_color_override("font_color", COL_TEXT_MUTED)
@@ -1105,10 +1317,18 @@ func _build_ui() -> void:
 	_interp_tx_badge.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	interp_hdr.add_child(_interp_tx_badge)
 
+	_red_flag_label = Label.new()
+	_red_flag_label.text = _red_flag_callout
+	_red_flag_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_red_flag_label.add_theme_font_size_override("font_size", 10)
+	_red_flag_label.add_theme_color_override("font_color", COL_AMBER)
+	_red_flag_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	interp_vb.add_child(_red_flag_label)
+
 	_interp_label = Label.new()
 	_interp_label.text = _interpretation_text
 	_interp_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	_interp_label.add_theme_font_size_override("font_size", 11)
+	_interp_label.add_theme_font_size_override("font_size", 10)
 	_interp_label.add_theme_color_override("font_color", COL_TEXT_PRIMARY)
 	_interp_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	interp_vb.add_child(_interp_label)
@@ -1128,7 +1348,19 @@ func _build_ui() -> void:
 	_telemetry_footer.add_theme_color_override("default_color", Color(0.84, 0.90, 0.96))
 	_telemetry_footer.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	_telemetry_footer.text = _telemetry_plain_text
-	footer_panel.add_child(_telemetry_footer)
+	_telemetry_footer.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	var footer_vb := VBoxContainer.new()
+	footer_vb.add_theme_constant_override("separation", 3)
+	footer_vb.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	footer_panel.add_child(footer_vb)
+	footer_vb.add_child(_telemetry_footer)
+	_flux_gauge = _FluxGauge.new()
+	_flux_gauge.mark = FLASHOVER_FLUX_KW_M2
+	_flux_gauge.full = FLUX_GAUGE_MAX
+	_flux_gauge.custom_minimum_size = Vector2(0.0, 5.0)
+	_flux_gauge.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_flux_gauge.visible = false
+	footer_vb.add_child(_flux_gauge)
 
 
 func _make_vvdc_row(parent: Node, title: String) -> HBoxContainer:
@@ -1196,7 +1428,7 @@ func _apply_state_to_ui(regime: int) -> void:
 			den_col = COL_WOOD_BROWN.lightened(0.12)
 		SmokeRegime.VENT_LIMITED_PUMPING:
 			accent = COL_CRIMSON
-			pill_text = "PUMPING!"
+			pill_text = "BACKDRAFT RISK" if _bd_primed else "PUMPING!"
 			pill_bg = Color(0.42, 0.06, 0.05, 0.96)
 			interp_bg = Color(0.20, 0.04, 0.04, 0.92)
 			vol_col = COL_CRIMSON
@@ -1205,7 +1437,7 @@ func _apply_state_to_ui(regime: int) -> void:
 			soot_mode = true
 		SmokeRegime.FLASHOVER:
 			accent = COL_ORANGE
-			pill_text = "FLASHOVER!"
+			pill_text = "FLASHOVER!" if _flashed else "PRE-FLASHOVER"
 			pill_bg = Color(0.45, 0.11, 0.03, 0.96)
 			interp_bg = Color(0.22, 0.06, 0.02, 0.92)
 			vol_col = COL_ORANGE
@@ -1223,7 +1455,7 @@ func _apply_state_to_ui(regime: int) -> void:
 			soot_mode = true
 		SmokeRegime.WATER_STEAM_SHIFT:
 			accent = COL_EMERALD
-			pill_text = "STEAM SHIFT"
+			pill_text = "KNOCKDOWN" if _knocked_down else "STEAM SHIFT"
 			pill_bg = Color(0.06, 0.28, 0.18, 0.96)
 			interp_bg = Color(0.03, 0.13, 0.09, 0.90)
 			vol_col = COL_EMERALD
@@ -1268,24 +1500,29 @@ func _apply_state_to_ui(regime: int) -> void:
 	_color_pill.rollover_glow = _color_rollover_glow
 	_color_pill.queue_redraw()
 
-	# Interpretation box
+	# Neutral plane visual bar & height readout
+	if _neutral_plane_bar != null:
+		var np_col := COL_CRIMSON if _neutral_plane_m < 1.0 else (COL_AMBER if _neutral_plane_m < 1.65 else COL_EMERALD)
+		var np_tag := "LOW!" if _neutral_plane_m < 1.0 else ("MID" if _neutral_plane_m < 1.65 else "HIGH")
+		_neutral_plane_bar.neutral_plane_m = _neutral_plane_m
+		_neutral_plane_bar.accent_color = np_col
+		_neutral_plane_bar.queue_redraw()
+		_neutral_plane_value_label.text = "%.2f m / %.1f ft (%s)" % [_neutral_plane_m, _neutral_plane_m * 3.2808, np_tag]
+		_neutral_plane_value_label.add_theme_color_override("font_color", np_col)
+
+	# Tactical red-flag & interpretation box
 	_interp_style.bg_color = interp_bg
 	_interp_style.border_color = Color(accent.r, accent.g, accent.b, 0.82 if is_critical else 0.55)
+	if _red_flag_label != null:
+		_red_flag_label.text = _red_flag_callout
+		_red_flag_label.add_theme_color_override("font_color", accent if (is_critical or regime == SmokeRegime.WATER_STEAM_SHIFT or regime == SmokeRegime.ATTIC_PUSH) else COL_AMBER)
 	_interp_label.text = _interpretation_text
 	_interp_label.add_theme_color_override("font_color", Color(1.0, 0.94, 0.90) if is_critical else COL_TEXT_PRIMARY)
 
-	# Telemetry footer with subtle color coding while preserving exact plain readout string
-	var t_hex := "#ff6b6b" if _temp_upper_c >= 550.0 else ("#fbbf24" if _temp_upper_c >= 300.0 else "#e2e8f0")
-	var o2_hex := "#ff6b6b" if _o2_pct <= 13.5 else ("#fbbf24" if _o2_pct <= 16.0 else "#4ade80")
-	var np_hex := "#fbbf24" if _neutral_plane_m < 1.10 else "#e2e8f0"
-	var hrr_hex := "#ff7b3b" if _hrr_mw >= 2.0 else ("#fbbf24" if _hrr_mw >= 0.8 else "#e2e8f0")
-	var hrr_str := ("%.1f MW" % _hrr_mw) if _hrr_mw >= 1.0 else ("%.2f MW" % _hrr_mw)
-	_telemetry_footer.text = "Upper: [color=%s]%d°C[/color] | O2: [color=%s]%.1f%%[/color] | Neutral Plane: [color=%s]%.2f m[/color] | HRR: [color=%s]%s[/color]" % [
-		t_hex, int(roundf(_temp_upper_c)),
-		o2_hex, _o2_pct,
-		np_hex, _neutral_plane_m,
-		hrr_hex, hrr_str,
-	]
+	_telemetry_footer.text = _telemetry_text(true)
+	_flux_gauge.visible = _floor_flux >= 0.0
+	_flux_gauge.flux = maxf(_floor_flux, 0.0)
+	_flux_gauge.queue_redraw()
 
 	_sync_card_layout()
 	call_deferred("_sync_card_layout")

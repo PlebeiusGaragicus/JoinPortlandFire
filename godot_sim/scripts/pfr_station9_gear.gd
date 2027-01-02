@@ -12,8 +12,15 @@ extends Node3D
 ## GLBs come from scripts/build_v8_pfr_gear.py. Wall-mounted models have their back on local Z = 0 and face +Z.
 
 const DIR := "res://assets_v4/"
-const VIS_END := 120.0
-const LOCKER_VIS_END := 45.0   # Turnout locker bank only (cages, gear, nameplates, strip light)
+# Draw distances inside the bays. Anything in the bays is within 23.3 m of someone in the open Bay 1 door, and the narrow
+# margin keeps the switch-on distance close to the switch-off one, so the bays are complete from the door inwards.
+const VIS_END := 24.0          # Hand tools, helmets, clips, SCBA bench
+const LARGE_VIS_END := 38.0    # Ladders, tool board, hose rack & exhaust drops: readable through the open door from the street
+const LOCKER_VIS_END := 24.0   # Turnout gear, nameplates & trays
+const LOCKER_FRAME_VIS_END := 45.0   # Locker cages and their strip light, 7 surfaces in all
+const VIS_MARGIN := 0.5
+const BAY_FRONT_X := -17.47    # Plane of the overhead doors
+const SHUT_DOOR_PEEK_M := 8.0  # Closer than this the bay still shows through the glazed doors
 const LAYER_WORLD := 1
 const LAYER_EXTERIOR := 2      # Same layer as the Pierce shell: excluded from the driver's cab camera
 const COLLISION_PROPS := 16    # Physics layer 5, shared with the other station props
@@ -107,15 +114,26 @@ void fragment() {
 }
 """
 
+signal locker_gear_state_changed(role: String, gear_in_locker: bool)
+
+const LOCKER_STRIP_STANDBY_COLOR := Color(1.0, 0.90, 0.72)
+const LOCKER_STRIP_ALERT_RED := Color(1.0, 0.10, 0.05)
+const LOCKER_STRIP_ALERT_AMBER := Color(1.0, 0.56, 0.16)
+
 var livery: Node3D
 var turnout_lockers_root: Node3D
 var placed_count: int = 0
 
 var _z0: float = 48.60
+var _vis_end: float = VIS_END      # Draw distance given to props as they are placed
+var _bay1_door: Node3D
 var _is_setup: bool = false
 var _body: StaticBody3D
 var _turnout_lockers: Array[Dictionary] = []
 var _locker_by_role: Dictionary = {}
+var _active_deployed_role: String = ""
+var _locker_alert_active: bool = false
+var _locker_alert_amber: float = 0.0
 
 var _mat_steel: StandardMaterial3D
 var _mat_chrome: StandardMaterial3D
@@ -157,9 +175,20 @@ func setup(wd: WorldData, e9: Engine9Controller) -> void:
 	_populate_scba_bench()
 	_populate_hose_rack()
 	_populate_exhaust_drops()
+	process_priority = 100         # After the cameras have moved
+	_bay1_door = get_tree().root.find_child("SolidBay1_OverheadDoor", true, false) as Node3D if is_inside_tree() else null
+	set_process(_bay1_door != null)
 	print("[PFR Gear] Livery attached: %s | Station 9 props placed: %d | Personalized turnout lockers: %d" % [
 		livery != null, placed_count, _turnout_lockers.size()
 	])
+
+
+## With Bay 1 shut, nothing in here is worth drawing for a camera out on the apron or the street. Only station props are
+## children of this node: the livery hangs on Engine 9, and colliders do not care about visibility.
+func _process(_delta: float) -> void:
+	var shut := is_instance_valid(_bay1_door) and _bay1_door.global_position.y - _z0 < 0.05
+	var cam := get_viewport().get_camera_3d()
+	visible = not (shut and cam != null and cam.global_position.x < BAY_FRONT_X - SHUT_DOOR_PEEK_M)
 
 
 ## Returns world-space anchors for all 5 personalized PF&R turnout gear lockers so
@@ -171,6 +200,7 @@ func get_turnout_locker_positions() -> Array[Dictionary]:
 			"name": String(entry["name"]),
 			"role": String(entry["role"]),
 			"helmet_rank": String(entry["helmet_rank"]),
+			"occupied": bool(entry.get("occupied", true)),
 			"pos": entry["pos"] as Vector3,
 			"stand_pos": entry["stand_pos"] as Vector3,
 			"node": entry["node"] as Node3D,
@@ -185,10 +215,32 @@ func set_locker_gear_occupied(role: String, gear_in_locker: bool) -> void:
 	if key.is_empty() or not _locker_by_role.has(key):
 		return
 	var entry: Dictionary = _locker_by_role[key]
+	var prev_occupied := bool(entry.get("occupied", true))
 	entry["occupied"] = gear_in_locker
+	if not gear_in_locker:
+		_active_deployed_role = key
+	elif _active_deployed_role == key:
+		_active_deployed_role = ""
 	var gear_node := entry.get("gear_node") as Node3D
 	if gear_node != null and is_instance_valid(gear_node):
 		gear_node.visible = gear_in_locker
+	var locker_node := entry.get("node") as Node3D
+	if locker_node != null and is_instance_valid(locker_node):
+		locker_node.set_meta("gear_in_locker", gear_in_locker)
+		locker_node.set_meta("ready_status", "STOWED READY" if gear_in_locker else "WORN BY CREW")
+	if prev_occupied != gear_in_locker:
+		locker_gear_state_changed.emit(key, gear_in_locker)
+
+
+## Keeps locker visual readiness cleanly synchronized when crew switches active roles while wearing turnouts:
+## restores any previously deployed role's locker and updates the active role's locker in one pass.
+func sync_active_role_gear(role: String, wearing_turnouts: bool) -> void:
+	var key := _normalize_locker_role(role)
+	if key.is_empty() or not _locker_by_role.has(key):
+		return
+	if not _active_deployed_role.is_empty() and _active_deployed_role != key:
+		set_locker_gear_occupied(_active_deployed_role, true)
+	set_locker_gear_occupied(key, not wearing_turnouts)
 
 
 ## Returns whether the specified role's turnout ensemble is currently stowed inside its locker.
@@ -197,6 +249,71 @@ func is_locker_gear_occupied(role: String) -> bool:
 	if key.is_empty() or not _locker_by_role.has(key):
 		return true
 	return bool((_locker_by_role[key] as Dictionary).get("occupied", true))
+
+
+## Returns the nearest personalized turnout locker within `max_dist` metres (horizontal XZ on Floor 1), or {}.
+func get_nearest_turnout_locker(world_pos: Vector3, max_dist: float = 3.2) -> Dictionary:
+	if world_pos.y >= _z0 + 3.0 or _turnout_lockers.is_empty():
+		return {}
+	var best_entry: Dictionary = {}
+	var best_d := max_dist
+	for entry in _turnout_lockers:
+		var stand_p := entry["stand_pos"] as Vector3
+		var d := Vector2(world_pos.x - stand_p.x, world_pos.z - stand_p.z).length()
+		if d <= best_d:
+			best_d = d
+			best_entry = entry
+	if best_entry.is_empty():
+		return {}
+	return {
+		"name": String(best_entry["name"]),
+		"role": String(best_entry["role"]),
+		"helmet_rank": String(best_entry["helmet_rank"]),
+		"occupied": bool(best_entry.get("occupied", true)),
+		"dist_m": best_d,
+		"pos": best_entry["pos"] as Vector3,
+		"stand_pos": best_entry["stand_pos"] as Vector3,
+		"node": best_entry["node"] as Node3D,
+	}
+
+
+## Snapshot of Bay 2 North Wall personalized turnout locker readiness for shift UI & diagnostics.
+func get_locker_readiness_summary() -> Dictionary:
+	var occupied_count := 0
+	var deployed_roles: Array[String] = []
+	for entry in _turnout_lockers:
+		if bool(entry.get("occupied", true)):
+			occupied_count += 1
+		else:
+			deployed_roles.append(String(entry["role"]))
+	return {
+		"total_lockers": _turnout_lockers.size(),
+		"occupied_count": occupied_count,
+		"deployed_count": deployed_roles.size(),
+		"deployed_roles": deployed_roles,
+		"active_deployed_role": _active_deployed_role,
+		"alert_active": _locker_alert_active,
+		"alert_amber_blend": _locker_alert_amber,
+	}
+
+
+## Smoothly modulates the existing overhead locker LED strip material (ZERO extra draw calls or lights!)
+## from standby warm white -> night-vision crimson red -> warm turnout amber during BOEC dispatch alerting.
+func set_locker_alert_mode(active: bool, amber_blend: float = 0.0, pulse: float = 1.0) -> void:
+	_locker_alert_active = active
+	_locker_alert_amber = clampf(amber_blend, 0.0, 1.0) if active else 0.0
+	if _mat_strip_glow == null:
+		return
+	if active:
+		var col := LOCKER_STRIP_ALERT_RED.lerp(LOCKER_STRIP_ALERT_AMBER, _locker_alert_amber)
+		var p := clampf(pulse, 0.25, 1.0)
+		_mat_strip_glow.albedo_color = col.lightened(0.18)
+		_mat_strip_glow.emission = col
+		_mat_strip_glow.emission_energy_multiplier = lerpf(1.4, 3.4, p)
+	else:
+		_mat_strip_glow.albedo_color = Color(1.0, 0.94, 0.82)
+		_mat_strip_glow.emission = LOCKER_STRIP_STANDBY_COLOR
+		_mat_strip_glow.emission_energy_multiplier = 2.4
 
 
 # --- ENGINE 9 -------------------------------------------------------------------------------------
@@ -254,7 +371,9 @@ func upgrade_engine9_cab_materials(e9: Engine9Controller) -> int:
 
 func _populate_north_wall() -> void:
 	# Tool board above the Bay 2 workbench
+	_vis_end = LARGE_VIS_END
 	_place("pfr_tool_rack_board.glb", Vector3(-9.50, WORKBENCH_TOP_Y + 0.14, NORTH_WALL_Z))
+	_vis_end = VIS_END
 
 	# Pickhead axes and married irons beside the Bay 2 front pier
 	_wall_tool("pfr_fire_axe.glb", -16.10, 1.10)
@@ -270,8 +389,10 @@ func _populate_north_wall() -> void:
 			_clip(self, Vector3(x, cy, NORTH_WALL_Z))
 
 	# Two extension ladders racked high on the open wall above the personalized turnout locker bank
+	_vis_end = LARGE_VIS_END
 	_place("pfr_ground_ladder.glb", Vector3(-0.60, 2.75, NORTH_WALL_Z))
 	_place("pfr_ground_ladder.glb", Vector3(-0.60, 3.45, NORTH_WALL_Z))
+	_vis_end = VIS_END
 
 
 func _populate_turnout_lockers() -> void:
@@ -293,13 +414,15 @@ func _populate_turnout_lockers() -> void:
 	_optimize_locker_visuals(turnout_lockers_root)
 
 
-## Every locker mesh & label: no shadow pass, culled at LOCKER_VIS_END. Runs last so it overrides _configure().
+## Every locker mesh & label: no shadow pass, culled at LOCKER_VIS_END. The cages and strip light carry further, so the
+## bank still stands against the wall when seen from the street. Runs last so it overrides _configure().
 func _optimize_locker_visuals(node: Node) -> void:
 	if node is GeometryInstance3D:
 		var gi := node as GeometryInstance3D
 		gi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-		gi.visibility_range_end = LOCKER_VIS_END
-		gi.visibility_range_end_margin = LOCKER_VIS_END * 0.10
+		var is_frame := gi.name in [&"WireMeshFrame", &"TurnoutLockerBay_LightHousing", &"TurnoutLockerBay_WarmStripLED"]
+		gi.visibility_range_end = LOCKER_FRAME_VIS_END if is_frame else LOCKER_VIS_END
+		gi.visibility_range_end_margin = VIS_MARGIN
 	for c in node.get_children():
 		_optimize_locker_visuals(c)
 
@@ -357,7 +480,7 @@ func _build_single_turnout_locker(spec: Dictionary, lx: float, lz: float, cage_m
 	lbl.layers = LAYER_WORLD
 	lbl.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	lbl.visibility_range_end = VIS_END
-	lbl.visibility_range_end_margin = VIS_END * 0.10
+	lbl.visibility_range_end_margin = VIS_MARGIN
 	locker.add_child(lbl)
 
 	# 4. Toggleable gear ensemble (hanging turnout coat, folded pants, bunker boots, spare Nomex hood & helmet)
@@ -574,7 +697,9 @@ func _populate_east_pier() -> void:
 
 func _populate_south_wall() -> void:
 	# Ladder on brackets above the Bay 1 turnout lockers
+	_vis_end = LARGE_VIS_END
 	_place("pfr_ground_ladder.glb", Vector3(-9.55, 2.95, SOUTH_WALL_Z), 180.0)
+	_vis_end = VIS_END
 
 	# Helmets on the locker tops, shields toward the apparatus. Locker centres match main.gd.
 	var captains := [0, 5]
@@ -606,22 +731,26 @@ func _populate_hose_rack() -> void:
 	var w := 1.42
 	var d := 0.66
 	var h := 1.66
+	_vis_end = LARGE_VIS_END
 	_legs(c, w, d, h)
 	for sy: float in [0.22, 0.78, 1.34]:
 		_box(self, c + Vector3(0.0, sy - 0.015, 0.0), Vector3(w - 0.04, 0.03, d - 0.02), _mat_steel)
 		for s: float in [-1.0, 1.0]:
 			_box(self, c + Vector3(0.0, sy - 0.02, s * (d * 0.5 - 0.015)), Vector3(w, 0.06, 0.03), _mat_red)
 		_place("pfr_hose_stack.glb", c + Vector3(-0.02, sy, 0.0))
+	_vis_end = VIS_END
 	_solid(c + Vector3(0.0, h * 0.5, 0.0), Vector3(w, h, d))
 
 
 func _populate_exhaust_drops() -> void:
 	## Trolley tops meet the ceiling rails; nozzles turn west (-X) toward the tailpipes.
 	## Bay 1's rail runs just north of the driving lane, so Engine 9 backs in alongside the hose, not through it.
+	_vis_end = LARGE_VIS_END
 	for p: Vector2 in [Vector2(-5.60, BAY1_RAIL_Z), Vector2(-5.40, BAY2_RAIL_Z)]:
 		var drop := _place("pfr_plymovent_drop.glb", Vector3(p.x, 0.0, p.y))
 		if drop:
 			drop.position.y = _z0 + EXHAUST_RAIL_Y - _top_of(drop)
+	_vis_end = VIS_END
 
 
 # --- TOOL MOUNTS ----------------------------------------------------------------------------------
@@ -737,7 +866,7 @@ func _place_local(parent: Node3D, file: String, pos: Vector3, yaw_deg: float = 0
 		return null
 	inst.position = pos
 	inst.rotation_degrees = Vector3(0.0, yaw_deg, 0.0)
-	_configure(inst, LAYER_WORLD, VIS_END)
+	_configure(inst, LAYER_WORLD, _vis_end)
 	parent.add_child(inst)
 	placed_count += 1
 	return inst
@@ -758,7 +887,7 @@ func _configure(node: Node, layer_mask: int, vis_end: float, cast_sh: bool = fal
 		gi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON if cast_sh else GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 		if vis_end > 0.0:
 			gi.visibility_range_end = vis_end
-			gi.visibility_range_end_margin = vis_end * 0.10
+			gi.visibility_range_end_margin = VIS_MARGIN
 	for c in node.get_children():
 		_configure(c, layer_mask, vis_end, cast_sh)
 
@@ -771,7 +900,7 @@ func _box(parent: Node3D, pos: Vector3, size: Vector3, mat: Material) -> void:
 	var mi := MeshInstance3D.new()
 	mi.mesh = bm
 	mi.position = pos + (Vector3(0.0, _z0, 0.0) if parent == self else Vector3.ZERO)
-	_configure(mi, LAYER_WORLD, VIS_END)
+	_configure(mi, LAYER_WORLD, _vis_end)
 	parent.add_child(mi)
 
 

@@ -30,6 +30,9 @@ const ROADS_GLB: String = "res://assets_v4/roads_v7_seamless.glb"
 const TERRAIN_GLB: String = "res://assets_v4/terrain_roads_v4.glb"
 const GROUND_CELL: float = 8.0
 const KEEPOUT_CELL: float = 16.0
+const WALL_CELL: float = 32.0
+const CAR_WALL_GAP: float = 0.30           # A parked car keeps this far from every building
+const CAR_HYDRANT_GAP: float = 3.5         # Bodywork to hydrant, not car centre to hydrant
 const PANE_REACH: float = 400.0            # buildings_inner_v4.glb (real modelled panes) ends at ~390 m
 const CITY_HOME_RADIUS: float = 1450.0
 const CITY_HOME_SHARE: int = 4             # Light one house in four per CITY_HOME_CELL
@@ -315,6 +318,7 @@ var _street_points: Dictionary = {}       # 48 m cell -> Array[Vector2] sampled 
 var _hydrant_xz: Array[Vector2] = []
 var _obstacles: Dictionary = {}           # KEEPOUT_CELL cell -> Array[Vector2]: tree trunks, light & power poles, sign posts
 var _service_mouths: Dictionary = {}      # KEEPOUT_CELL cell -> Array[Vector2]
+var _wall_boxes: Dictionary = {}          # WALL_CELL cell -> Array of [centre, axis u, axis v, half u, half v], every building a kerb car could reach
 
 var _glow_xforms: Array[Transform3D] = []      # Near lit windows (layer 1, 3D parallax shader)
 var _glow_outer: Array[Transform3D] = []       # Outer lit windows (layer 8, 3D parallax shader)
@@ -422,6 +426,8 @@ func _build_parked_cars(instances_dict: Dictionary) -> void:
 	for list_name: String in ["conifers", "broadleaves", "streetlights", "signs_stop", "signs_speed20", "signs_pedbike", "signs_streetname", "trimet_poles", "bike_racks"]:
 		_add_obstacles(instances_dict.get(list_name, []))
 
+	_index_wall_boxes(instances_dict)
+
 	var streets := _collect_streets()
 	_build_keepout(streets)
 
@@ -476,7 +482,60 @@ func _build_parked_cars(instances_dict: Dictionary) -> void:
 	_add_street_keepouts(city_streets)
 	_place_city_cars(city_streets, streets)
 	_rng.state = hero_state
+	_wall_boxes.clear()                       # Only the placement above needs it
 	_ground_and_spawn_cars()
+
+
+## Hashes the footprint box of every building. Heroes have no record in building_obbs any more, so their shell cuts stand in.
+func _index_wall_boxes(instances_dict: Dictionary) -> void:
+	_wall_boxes.clear()
+	for list_name: String in ["building_obbs", "walkin_colliders"]:
+		for b: Array in instances_dict.get(list_name, []):
+			var yaw := float(b[4])
+			# Basis(UP, yaw): local x -> (cos, -sin), local z -> (sin, cos)
+			_add_wall_box(Vector2(float(b[0]), float(b[1])), Vector2(cos(yaw), -sin(yaw)), float(b[2]) * 0.5, float(b[3]) * 0.5)
+	for spec: Dictionary in PortlandV16HeroLandmarks.HERO_SPECS:
+		if not ResourceLoader.exists(spec["glb"]):
+			continue
+		var cuts: Array = spec["shell_cuts"] if spec.has("shell_cuts") else [spec["shell_cut"]]
+		for cut: Rect2 in cuts:
+			if cut.has_area():
+				_add_wall_box(cut.get_center(), Vector2.RIGHT, cut.size.x * 0.5, cut.size.y * 0.5)
+
+
+func _add_wall_box(centre: Vector2, u: Vector2, half_u: float, half_v: float) -> void:
+	var v := Vector2(-u.y, u.x)
+	var reach := Vector2(absf(u.x) * half_u + absf(v.x) * half_v, absf(u.y) * half_u + absf(v.y) * half_v) + Vector2.ONE * 4.0   # Plus the longest car
+	if centre.length() - reach.length() > CITY_CAR_MAX_R:
+		return
+	var box := [centre, u, v, half_u, half_v]
+	for cx in range(floori((centre.x - reach.x) / WALL_CELL), floori((centre.x + reach.x) / WALL_CELL) + 1):
+		for cz in range(floori((centre.y - reach.y) / WALL_CELL), floori((centre.y + reach.y) / WALL_CELL) + 1):
+			var key := Vector2i(cx, cz)
+			if not _wall_boxes.has(key):
+				_wall_boxes[key] = []
+			(_wall_boxes[key] as Array).append(box)
+
+
+## Separating-axis test of the car's box, grown by `gap`, against the buildings around it.
+func _car_hits_wall(pos: Vector2, dir: Vector2, half_w: float, half_l: float, gap: float) -> bool:
+	var right := Vector2(-dir.y, dir.x)
+	var hl := half_l + gap
+	var hw := half_w + gap
+	for b: Array in _wall_boxes.get(Vector2i(floori(pos.x / WALL_CELL), floori(pos.y / WALL_CELL)), []):
+		var rel: Vector2 = pos - (b[0] as Vector2)
+		var u: Vector2 = b[1]
+		var v: Vector2 = b[2]
+		var hu: float = b[3]
+		var hv: float = b[4]
+		var du := absf(dir.dot(u))
+		var dv := absf(dir.dot(v))             # Both pairs of axes are orthonormal, so these two cover all four dot products
+		if absf(rel.dot(u)) < hu + hl * du + hw * dv \
+				and absf(rel.dot(v)) < hv + hl * dv + hw * du \
+				and absf(rel.dot(dir)) < hl + hu * du + hv * dv \
+				and absf(rel.dot(right)) < hw + hu * dv + hv * du:
+			return true
+	return false
 
 
 func _add_obstacles(records: Array) -> void:
@@ -682,9 +741,14 @@ func _try_place_curb_car(street: String, line: PackedVector2Array, s: float, sid
 	for other in _car_positions:
 		if other.distance_to(pos) < MIN_CAR_SPACING:
 			return false
-	for hyd in _hydrant_xz:
-		if hyd.distance_to(pos) < 5.0:
-			return false   # No parking beside a hydrant
+	var sway := half_l * 0.0175                     # The 1 degree of parking slop added below moves a corner this far
+	for hyd: Vector2 in _hydrant_xz:
+		var to_hyd := hyd - pos
+		if to_hyd.length() > CAR_HYDRANT_GAP + half_l + half_w:
+			continue
+		var clear := Vector2(maxf(absf(to_hyd.dot(dir)) - half_l, 0.0), maxf(absf(to_hyd.dot(right)) - half_w, 0.0)).length()
+		if to_hyd.length() < CAR_HYDRANT_GAP + half_l or clear < CAR_HYDRANT_GAP + sway:
+			return false   # No part of the car within 3.5 m of a hydrant
 	var cell := Vector2i(floori(pos.x / KEEPOUT_CELL), floori(pos.y / KEEPOUT_CELL))
 	for seg: Array in _keepout.get(cell, []):
 		if seg[2] == street:
@@ -701,6 +765,8 @@ func _try_place_curb_car(street: String, line: PackedVector2Array, s: float, sid
 			for mouth: Vector2 in _service_mouths.get(key, []):
 				if mouth.distance_to(pos) < half_l + 4.2:
 					return false   # Keep driveways and alleys open
+	if _car_hits_wall(pos, dir, half_w, half_l, CAR_WALL_GAP + sway):
+		return false   # Some streets are narrower than their kerb lines, e.g. SE Oak Ct
 
 	var yawed := dir.rotated(deg_to_rad(_rng.randf_range(-1.0, 1.0)))
 	_queue_car(model, pos, yawed, true, _pick_paint(model))

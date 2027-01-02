@@ -25,6 +25,9 @@ signal exposure_ignited(exposure_label: String, addr: String, wall_pos: Vector3)
 signal exposure_saved(label: String, pos: Vector3)
 signal siding_blistered(exposure_label: String, addr: String, wall_pos: Vector3, temp_c: float)
 signal vegetation_ignited(label: String, kind: String, pos: Vector3, cause: String)
+signal firefighter_thermal_warning(zone: String, stored_pct: float, skin_temp_c: float, steam_scald: bool)
+signal firefighter_toxic_warning(cohb_pct: float, co_ppm: float, hcn_ppm: float)
+signal firefighter_rehab_state_changed(in_rehab: bool, core_temp_c: float, heart_rate_bpm: float)
 
 const INSTANCES_PATH: String = "res://data/sim_v4_instances.json"
 const FLOORPLANS_PATH: String = "res://data/interior_floorplans.json"
@@ -74,6 +77,46 @@ const TEMP_TREE_IGNITE_C: float = 295.0
 const GPM_TO_KGS: float = 0.06309
 const WATER_HVAP_KJ_KG: float = 2613.0
 const RAIN_LATENT_KJ_M2: float = 240.0        # extra drying energy at 100% rain wetness
+
+# --- NIST / NFPA 1971 Turnout Thermal Protection, Smoke Toxicity & Scott SCBA Physiology ---
+const FF_FLUX_SAFE_KW_M2: float = 2.5         # < 2.5 kW/m2 (< 120 C): safe indefinitely in full turnouts
+const FF_FLUX_OSHA_LIMIT_KW_M2: float = 4.5   # > 4.5 kW/m2: OSHA / NFPA 1971 protective limit -> visor heat-flux vignette + shimmer
+const FF_FLUX_ROUTINE_MAX_KW_M2: float = 12.0 # 2.5..12 kW/m2 (120..260 C): routine structural interior; > 12 kW/m2 flashover pre-warning
+const FF_FLUX_FLASHOVER_WARN_KW_M2: float = 12.0
+const FF_FLUX_FLASHOVER_KW_M2: float = 20.0   # > 20 kW/m2 (> 500 C): flashover / backdraft rapid breakthrough
+const FF_TEMP_SAFE_C: float = 120.0
+const FF_TEMP_ROUTINE_MAX_C: float = 260.0
+const FF_TEMP_FLASHOVER_C: float = 500.0
+const FF_CROUCH_HEAT_MULT: float = 0.18       # Crouching [C] below NIST z_np cuts radiant/convective flux >5x vs standing in upper layer
+const FF_TURNOUT_CAPACITY_KJ_M2: float = 900.0 # Layered PBI shell + moisture barrier + aramid liner thermal capacity
+const FF_TURNOUT_SHED_RATE: float = 0.014     # 1/s passive heat rejection while wearing gear
+const FF_REHAB_SHED_RATE: float = 0.085       # 1/s rapid cooling when doffed in clean Portland air
+const FF_FLAME_CONTACT_FLUX: float = 42.0     # kW/m2 minimum direct flame impingement flux
+const FF_SKIN_REST_C: float = 34.0
+const FF_SKIN_PAIN_C: float = 44.0
+const FF_SKIN_BURN_1_C: float = 48.0
+const FF_SKIN_BURN_2_C: float = 55.0
+const FF_SKIN_BURN_3_C: float = 72.0
+const FF_SKIN_MAX_C: float = 95.0
+const FF_SKIN_HEAT_CAP: float = 1.45          # kJ / (m^2 K)
+const FF_SKIN_PERFUSION: float = 0.12         # 1/s dermal blood perfusion cooling under heat load
+const FF_SKIN_RECOVERY: float = 0.35          # 1/s dermal recovery out of heat
+const FF_CORE_REST_C: float = 37.0
+const FF_CORE_MAX_C: float = 40.5
+const FF_COHB_BASELINE_PCT: float = 0.8       # Clean ambient Portland air baseline COHb %
+const FF_COHB_SYMPTOM_PCT: float = 8.0        # Coughing & mild vision blur onset
+const FF_COHB_DIZZY_PCT: float = 18.0         # Progressive dizziness & hypoxic tunnel vision
+const FF_COHB_INCAP_PCT: float = 50.0         # Toxic CO incapacitation threshold
+const FF_HCN_FED_INCAP: float = 1.0           # SFPE Purser HCN fractional effective dose incapacitation
+const FF_HR_REST_BPM: float = 68.0
+const FF_HR_MAX_BPM: float = 188.0
+const FF_SCBA_MAX_PSI: float = 4500.0
+const FF_SCBA_VIBRALERT_FRAC: float = 0.33    # NFPA 1981 33% EoSTI / 3M Scott Vibralert threshold (1485..1500 PSI)
+const FF_SCBA_CAPACITY_L: float = 1800.0      # 3M Scott 45-min cylinder (45 min @ 40 L/min)
+const FF_SCBA_PSI_PER_L: float = 2.5          # 4500 PSI / 1800 L
+const FF_SCBA_RMV_IDLE_LPM: float = 40.0      # Idle / resting RMV (45.0 min)
+const FF_SCBA_RMV_WORK_LPM: float = 75.0      # Interior search / hose advance RMV (~24 min)
+const FF_SCBA_RMV_PEAK_LPM: float = 115.0     # Heavy sprint / victim drag / high thermal stress RMV (~15.7 min)
 
 # --- Scan Ranges & Caps ---
 const CELL_SIZE: float = 32.0
@@ -237,6 +280,16 @@ var bins_ctrl: Node = null
 var utility_ctrl: Node = null
 var world_fx: Node = null
 var crash_physics: Node = null
+var player_ctrl: Node = null
+var turnout_ctrl: Node = null
+var scba_overlay: Node = null
+
+# --- NIST / NFPA 1971 Firefighter Thermal Protection, Smoke Toxicity & SCBA Physiology ---
+var _ff: Dictionary = {}
+var _ff_node_scan_cd: float = 0.0
+var _ff_thermal_warn_cd: float = 0.0
+var _ff_toxic_warn_cd: float = 0.0
+var _ff_prev_rehab: bool = false
 
 # --- Indexed World Geometry (compact spatial hashes: Vector2i -> Array) ---
 var _bldg_grid: Dictionary = {}               # Vector2i -> Array of raw building arrays [gx, gz, lu, lv, yaw, y0, eave, ...]
@@ -302,6 +355,8 @@ var _visuals_ready: bool = false
 func _ready() -> void:
 	set_process(false)
 	set_physics_process(world_data != null)
+	if _ff.is_empty():
+		_init_firefighter_physiology()
 
 
 func _physics_process(delta: float) -> void:
@@ -380,6 +435,13 @@ func set_auxiliary_fire_sources(world_fx_ref: Node = null, crash_physics_ref: No
 	## Optionally links WorldDestructionAndFire and VehicleCrashPhysics for automatic vehicle-fire radiation.
 	world_fx = world_fx_ref
 	crash_physics = crash_physics_ref
+
+
+func set_firefighter_targets(player_ref: Node, turnout_ref: Node = null) -> void:
+	## Optionally binds PlayerController and TurnoutDonningController directly (otherwise auto-discovered from parent).
+	player_ctrl = player_ref
+	if turnout_ref != null:
+		turnout_ctrl = turnout_ref
 
 
 func set_manual_fire_source(
@@ -477,6 +539,9 @@ func tick(delta: float, rain_wetness: float = 0.0) -> void:
 	if steps > 0 or first_scan:
 		_refresh_other_fires(sources)
 		_rebuild_light_spots()
+
+	# NIST / NFPA 1971 firefighter turnout thermal protection, COHb/HCN toxicity, SCBA RMV & rehab cooling
+	_tick_firefighter_physiology(delta, clamped_rain)
 
 	# Visual puff advection & GPU buffer uploads (only when active items exist)
 	if _visuals_ready:
@@ -1029,6 +1094,7 @@ func get_exposure_summary() -> Dictionary:
 		"draw_calls_active": get_draw_call_count(),
 		"exposures": exp_list,
 		"vegetation": veg_list,
+		"firefighter_physiology": get_firefighter_physiology(),
 	}
 
 
@@ -1050,6 +1116,7 @@ func get_draw_call_count() -> int:
 
 func reset_all() -> void:
 	## Cleanly clears all active exposures, vegetation fires, scorch decals, flames, smoke, steam, and lights.
+	_init_firefighter_physiology()
 	_exposures.clear()
 	_veg_targets.clear()
 	_fire_building_obb.clear()
@@ -2477,3 +2544,623 @@ func _write_instance(buf: PackedFloat32Array, n: int, b: Basis, p: Vector3, cust
 		buf[o + row * 4 + 3] = p[row]
 	for k in range(4):
 		buf[o + 12 + k] = custom[k]
+
+
+# =============================================================================
+# NIST / NFPA 1971 TURNOUT THERMAL PROTECTION, CO/HCN TOXICITY, SCBA & REHAB
+# =============================================================================
+
+static func compute_turnout_thermal_zone(flux_kw_m2: float, gas_temp_c: float = AMBIENT_C) -> String:
+	## Classifies NIST / NFPA 1971 structural fireground thermal exposure tiers:
+	##   SAFE (< 2.5 kW/m2, < 120 C)
+	##   ROUTINE (2.5..12 kW/m2, 120..260 C)
+	##   ELEVATED (12..20 kW/m2, 260..500 C)
+	##   CRITICAL_FLASHOVER (> 20 kW/m2 or > 500 C)
+	if flux_kw_m2 > FF_FLUX_FLASHOVER_KW_M2 or gas_temp_c > FF_TEMP_FLASHOVER_C:
+		return "CRITICAL_FLASHOVER"
+	if flux_kw_m2 > FF_FLUX_ROUTINE_MAX_KW_M2 or gas_temp_c > FF_TEMP_ROUTINE_MAX_C:
+		return "ELEVATED"
+	if flux_kw_m2 >= FF_FLUX_SAFE_KW_M2 or gas_temp_c >= FF_TEMP_SAFE_C:
+		return "ROUTINE"
+	return "SAFE"
+
+
+static func compute_posture_radiant_flux_kw_m2(
+	flux_raw: float,
+	temp_upper_c: float,
+	temp_lower_c: float,
+	head_world_y: float,
+	neutral_plane_world_y: float,
+	in_smoke: bool,
+	is_crouching: bool,
+	flame_contact: bool = false
+) -> Dictionary:
+	## NIST two-zone compartment radiant + convective flux at firefighter head/torso height:
+	##   - Standing ABOVE z_np in hot smoke layer: full optically-thick gas radiation + hot convective immersion (> 14 kW/m2 @ 450 C)
+	##   - Crouching BELOW z_np in lower inflow layer: cool lower convection + overhead view-factor radiation (< 3.5 kW/m2 @ 450 C!)
+	var above_np_frac: float = 0.0
+	if in_smoke:
+		above_np_frac = smoothstep(neutral_plane_world_y - 0.12, neutral_plane_world_y + 0.12, head_world_y)
+		if is_crouching and head_world_y < neutral_plane_world_y:
+			above_np_frac = 0.0
+	var above_np: bool = in_smoke and head_world_y >= neutral_plane_world_y
+	var below_np: bool = in_smoke and head_world_y < neutral_plane_world_y
+	var local_gas_temp_c: float = lerpf(temp_lower_c, temp_upper_c, above_np_frac) if in_smoke else AMBIENT_C
+
+	var q_rad_upper: float = 0.0
+	var q_conv_upper: float = 0.0
+	var q_upper_total: float = 0.0
+	var q_below_total: float = 0.0
+	if in_smoke and temp_upper_c > 60.0:
+		var tu_k: float = temp_upper_c + KELVIN_OFFSET
+		var ta_k: float = AMBIENT_C + KELVIN_OFFSET
+		var tu2: float = tu_k * tu_k
+		var ta2: float = ta_k * ta_k
+		q_rad_upper = 0.72 * SIGMA_KW * maxf(0.0, tu2 * tu2 - ta2 * ta2)
+		q_conv_upper = 0.015 * maxf(temp_upper_c - AMBIENT_C, 0.0)
+		q_upper_total = q_rad_upper + q_conv_upper
+
+		# Below neutral plane: firefighter breathes & crawls in cool inflow air under overhead smoke plane
+		var clearance_m: float = maxf(0.0, neutral_plane_world_y - head_world_y)
+		var overhead_vf: float = clampf(0.24 * exp(-0.55 * clearance_m), 0.14, 0.24)
+		var q_conv_lower: float = 0.008 * maxf(temp_lower_c - 35.0, 0.0)
+		q_below_total = overhead_vf * q_rad_upper + q_conv_lower
+
+	var base_raw: float = maxf(flux_raw, FF_FLAME_CONTACT_FLUX if flame_contact else 0.0)
+	var q_inc: float = maxf(base_raw, q_upper_total) if in_smoke else base_raw
+
+	var q_eff: float = q_inc
+	var posture_mult: float = 1.0
+	if in_smoke:
+		if flame_contact:
+			posture_mult = lerpf(0.65, 1.0, above_np_frac)
+			q_eff = q_inc * posture_mult
+		else:
+			var q_raw_posture: float = base_raw * lerpf(FF_CROUCH_HEAT_MULT, 1.0, above_np_frac)
+			var q_zone_posture: float = lerpf(q_below_total, q_upper_total, above_np_frac)
+			q_eff = maxf(q_raw_posture, q_zone_posture)
+			posture_mult = clampf(q_eff / maxf(q_inc, 0.001), FF_CROUCH_HEAT_MULT * 0.65, 1.0) if q_inc > 0.01 else 1.0
+	elif is_crouching and q_inc > FF_FLUX_SAFE_KW_M2 and not flame_contact:
+		posture_mult = 0.72  # Outdoors: kneeling lowers view factor modestly without a compartment neutral plane
+		q_eff = q_inc * posture_mult
+
+	return {
+		"incident_flux_kw_m2": q_inc,
+		"effective_flux_kw_m2": q_eff,
+		"upper_layer_flux_kw_m2": q_upper_total,
+		"below_layer_flux_kw_m2": q_below_total,
+		"posture_mult": posture_mult,
+		"above_neutral_plane": above_np,
+		"below_neutral_plane": below_np,
+		"above_np_frac": above_np_frac,
+		"local_gas_temp_c": local_gas_temp_c,
+	}
+
+
+static func compute_scba_rmv_lpm(
+	exertion_01: float,
+	core_temp_c: float = FF_CORE_REST_C,
+	stored_energy_pct: float = 0.0,
+	heat_flux_kw_m2: float = 0.0
+) -> float:
+	## Authentic 3M Scott 45-min SCBA respiratory minute volume (L/min):
+	##   - Idle: ~40.0 L/min (45.0 min bottle)
+	##   - Walking in gear (exertion ~0.16): ~47.4 L/min (~38.0 min bottle)
+	##   - Heavy interior firefighting (exertion ~0.62..0.78 + heat stress): ~82..100 L/min (~18..22 min bottle)
+	##   - Peak sprint / victim drag / flashover heat stress: ~115.0 L/min (~15.7 min bottle)
+	var work: float = clampf(exertion_01, 0.0, 1.0)
+	var flux_drive: float = clampf((heat_flux_kw_m2 - 3.5) / 14.0, 0.0, 1.0) * 0.22
+	var thermal_drive: float = clampf(
+		maxf(0.0, core_temp_c - 37.20) * 0.24
+		+ clampf(stored_energy_pct * 0.01, 0.0, 1.0) * 0.22
+		+ flux_drive,
+		0.0,
+		0.40
+	)
+	var load: float = clampf(work * 0.88 + thermal_drive * 0.42, 0.0, 1.0)
+	return lerpf(FF_SCBA_RMV_IDLE_LPM, FF_SCBA_RMV_PEAK_LPM, pow(load, 1.18))
+
+
+func _init_firefighter_physiology() -> void:
+	_ff = {
+		"thermal_zone": "SAFE",
+		"incident_flux_kw_m2": 0.0,
+		"effective_flux_kw_m2": 0.0,
+		"local_gas_temp_c": AMBIENT_C,
+		"above_neutral_plane": false,
+		"below_neutral_plane": false,
+		"above_np_frac": 0.0,
+		"crouch_protection_factor": 1.0,
+		"heat_flux_warning_tier": 0,
+		"shell_temp_c": AMBIENT_C,
+		"moisture_barrier_temp_c": 26.0,
+		"liner_temp_c": 31.0,
+		"turnout_wetness": 0.08,
+		"stored_energy_kj_m2": 0.0,
+		"stored_energy_pct": 0.0,
+		"steam_scald_kw_m2": 0.0,
+		"steam_scald_active": false,
+		"skin_flux_kw_m2": 0.0,
+		"skin_temp_c": FF_SKIN_REST_C,
+		"core_temp_c": FF_CORE_REST_C,
+		"burn_degree": 0,
+		"burn_damage_delta": 0.0,
+		"gear_coverage": 0.90,
+		"in_turnouts": true,
+		"on_air": false,
+		"in_smoke": false,
+		"co_ppm": 0.0,
+		"hcn_ppm": 0.0,
+		"cohb_pct": FF_COHB_BASELINE_PCT,
+		"hcn_fed": 0.0,
+		"toxicity_01": 0.0,
+		"vision_blur_01": 0.0,
+		"dizziness_01": 0.0,
+		"coughing": false,
+		"toxic_incapacitated": false,
+		"exertion_01": 0.0,
+		"heart_rate_bpm": FF_HR_REST_BPM,
+		"breath_rate_bpm": 14.0,
+		"scba_rmv_lpm": FF_SCBA_RMV_IDLE_LPM,
+		"scba_psi": FF_SCBA_MAX_PSI,
+		"scba_psi_per_min": FF_SCBA_RMV_IDLE_LPM * FF_SCBA_PSI_PER_L,
+		"scba_minutes_remaining": FF_SCBA_CAPACITY_L / FF_SCBA_RMV_IDLE_LPM,
+		"vibralert_active": false,
+		"rehab_active": false,
+		"rehab_cooling_rate": 0.0,
+	}
+	_ff_thermal_warn_cd = 0.0
+	_ff_toxic_warn_cd = 0.0
+	_ff_prev_rehab = false
+
+
+func reset_firefighter_physiology() -> void:
+	_init_firefighter_physiology()
+
+
+func get_firefighter_physiology() -> Dictionary:
+	if _ff.is_empty():
+		_init_firefighter_physiology()
+	return _ff.duplicate()
+
+
+func apply_firefighter_water_cooling(delta: float) -> void:
+	## Water mist/spray directly cools the outer shell, relieves stored turnout heat, and cools skin immediately.
+	if delta <= 0.0:
+		return
+	if _ff.is_empty():
+		_init_firefighter_physiology()
+	var dt: float = clampf(delta, 0.0, 1.0)
+	_ff["shell_temp_c"] = lerpf(float(_ff["shell_temp_c"]), AMBIENT_C, 1.0 - exp(-2.8 * dt))
+	_ff["moisture_barrier_temp_c"] = lerpf(float(_ff["moisture_barrier_temp_c"]), 28.0, 1.0 - exp(-1.8 * dt))
+	_ff["liner_temp_c"] = lerpf(float(_ff["liner_temp_c"]), 32.0, 1.0 - exp(-1.2 * dt))
+	_ff["stored_energy_kj_m2"] = float(_ff["stored_energy_kj_m2"]) * exp(-0.55 * dt)
+	_ff["stored_energy_pct"] = clampf(100.0 * float(_ff["stored_energy_kj_m2"]) / FF_TURNOUT_CAPACITY_KJ_M2, 0.0, 100.0)
+	_ff["steam_scald_kw_m2"] = float(_ff["steam_scald_kw_m2"]) * exp(-4.0 * dt)
+	_ff["skin_flux_kw_m2"] = float(_ff["skin_flux_kw_m2"]) * exp(-6.0 * dt)
+	var st: float = float(_ff["skin_temp_c"])
+	if st > 30.0:
+		_ff["skin_temp_c"] = 30.0 + (st - 30.0) * exp(-2.5 * dt)
+	_ff["turnout_wetness"] = clampf(float(_ff["turnout_wetness"]) + 0.35 * dt, 0.0, 1.0)
+
+
+func step_firefighter_physiology(delta: float, inputs: Dictionary) -> Dictionary:
+	## Deterministic NIST / NFPA 1971 layered turnout thermal protection, CO/HCN toxicity,
+	## exertion-driven heart rate (68..188 BPM), Scott 45-min SCBA RMV (40..115 L/min) & rehab cooling step.
+	if _ff.is_empty():
+		_init_firefighter_physiology()
+	if delta <= 0.0 or not is_finite(delta):
+		return _ff.duplicate()
+
+	var dt: float = clampf(delta, 0.0001, 1.0)
+	var flux_raw: float = maxf(float(inputs.get("flux_kw_m2", 0.0)), 0.0)
+	var flame_contact: bool = bool(inputs.get("flame_contact", false))
+	var in_smoke: bool = bool(inputs.get("in_smoke", false))
+	var head_y: float = float(inputs.get("head_world_y", 1.62))
+	var z_np: float = float(inputs.get("neutral_plane_world_y", 1.25))
+	var is_crouching: bool = bool(inputs.get("is_crouching", false))
+	var temp_upper_c: float = float(inputs.get("temp_upper_c", AMBIENT_C))
+	var temp_lower_c: float = float(inputs.get("temp_lower_c", AMBIENT_C))
+	var steam_fraction: float = clampf(float(inputs.get("steam_fraction", 0.0)), 0.0, 1.0)
+	var co_ppm: float = maxf(float(inputs.get("co_ppm", 0.0)), 0.0)
+	var hcn_ppm: float = maxf(float(inputs.get("hcn_ppm", 0.0)), 0.0)
+	var on_air: bool = bool(inputs.get("on_air", false))
+	var in_turnouts: bool = bool(inputs.get("in_turnouts", true))
+	var gear_coverage: float = clampf(float(inputs.get("gear_coverage", 0.90 if in_turnouts else 0.0)), 0.0, 1.0)
+	var exertion_in: float = clampf(float(inputs.get("exertion_01", 0.0)), 0.0, 1.0)
+	var rain_wetness: float = clampf(float(inputs.get("rain_wetness", 0.0)), 0.0, 1.0)
+	var external_scba_psi: float = float(inputs.get("scba_psi", -1.0))
+
+	if external_scba_psi >= 0.0:
+		_ff["scba_psi"] = clampf(external_scba_psi, 0.0, FF_SCBA_MAX_PSI)
+	var effective_on_air: bool = on_air and float(_ff["scba_psi"]) > 0.5
+
+	# --- 1. NIST Two-Zone Neutral Plane Immersion & Posture Radiant Heat Flux ---
+	var flux_eval: Dictionary = compute_posture_radiant_flux_kw_m2(
+		flux_raw, temp_upper_c, temp_lower_c, head_y, z_np, in_smoke, is_crouching, flame_contact
+	)
+	var above_np_frac: float = float(flux_eval["above_np_frac"])
+	var above_np: bool = bool(flux_eval["above_neutral_plane"])
+	var below_np: bool = bool(flux_eval["below_neutral_plane"])
+	var local_gas_temp_c: float = float(flux_eval["local_gas_temp_c"])
+	var q_inc: float = float(flux_eval["incident_flux_kw_m2"])
+	var q_eff: float = float(flux_eval["effective_flux_kw_m2"])
+	var posture_mult: float = float(flux_eval["posture_mult"])
+	var zone: String = compute_turnout_thermal_zone(q_eff, local_gas_temp_c)
+	var warn_tier: int = 2 if q_eff > FF_FLUX_FLASHOVER_WARN_KW_M2 else (1 if q_eff > FF_FLUX_OSHA_LIMIT_KW_M2 else 0)
+
+	# --- 2. Layered NFPA 1971 Turnout Ensemble (PBI Outer Shell -> Moisture Barrier -> Thermal Liner) ---
+	var shell_t: float = float(_ff["shell_temp_c"])
+	var mb_t: float = float(_ff["moisture_barrier_temp_c"])
+	var liner_t: float = float(_ff["liner_temp_c"])
+	var stored_kj: float = float(_ff["stored_energy_kj_m2"])
+	var wetness: float = float(_ff["turnout_wetness"])
+	var skin_t: float = float(_ff["skin_temp_c"])
+	var skin_flux: float = float(_ff["skin_flux_kw_m2"])
+	var core_t: float = float(_ff["core_temp_c"])
+
+	var has_turnout_layers: bool = in_turnouts and gear_coverage >= 0.35
+	var capacity_kj: float = FF_TURNOUT_CAPACITY_KJ_M2 * clampf(gear_coverage / 0.90, 0.25, 1.12) if has_turnout_layers else 0.0
+
+	# Perspiration & ambient rain slowly hydrate the turnout moisture barrier
+	if has_turnout_layers:
+		var sweat_add: float = (0.004 * exertion_in + 0.006 * maxf(0.0, core_t - 37.2) + 0.03 * rain_wetness + 0.06 * steam_fraction) * dt
+		wetness = clampf(wetness + sweat_add, 0.05, 1.0)
+	else:
+		wetness = maxf(0.0, wetness - 0.15 * dt)
+
+	# Clean outdoor rehab detection: cool air (< 0.5 kW/m2), out of smoke
+	var in_clean_air: bool = (not in_smoke) and (q_inc < 0.5) and (not flame_contact)
+	var rehab_cooling_rate: float = 0.0
+	if in_clean_air:
+		if not in_turnouts and not effective_on_air:
+			rehab_cooling_rate = 1.0          # Full rehab: turnouts & mask doffed in clean Portland air
+		elif not effective_on_air:
+			rehab_cooling_rate = 0.55         # Partial rehab: mask off, coat still on
+		else:
+			rehab_cooling_rate = 0.28         # Outside on air in full turnouts
+
+	var rehab_active: bool = in_clean_air and (
+		core_t > FF_CORE_REST_C + 0.15
+		or stored_kj > 15.0
+		or float(_ff["heart_rate_bpm"]) > FF_HR_REST_BPM + 8.0
+		or float(_ff["cohb_pct"]) > FF_COHB_BASELINE_PCT + 1.0
+	)
+
+	var steam_scald_kw: float = float(_ff["steam_scald_kw_m2"])
+	var burn_damage_delta: float = 0.0
+
+	# Substep thermal integration for numerical stability across large dt
+	var n_sub: int = maxi(1, ceili(dt / 0.05))
+	var h: float = dt / float(n_sub)
+	for _s in range(n_sub):
+		if has_turnout_layers:
+			# Outer PBI/Nomex shell temperature response
+			var shell_eq: float = clampf(AMBIENT_C + q_eff * 19.5 + maxf(0.0, local_gas_temp_c - AMBIENT_C) * 0.45, AMBIENT_C, 680.0)
+			var shell_k: float = (0.34 if shell_eq > shell_t else lerpf(0.10, 0.35, rehab_cooling_rate)) * (1.0 + 0.45 * rain_wetness)
+			shell_t = lerpf(shell_t, shell_eq, 1.0 - exp(-shell_k * h))
+
+			# Stored energy accumulation across the 3-layer composite:
+			#   < 2.5 kW/m2: safe indefinitely (excess_flux = 0)
+			#   2.5..12 kW/m2: slow buildup over minutes; standing in upper layer builds >5x faster than crouching below z_np
+			#   > 20 kW/m2: nonlinear thermal compression + flashover breakthrough in seconds!
+			var q_excess: float = maxf(0.0, q_eff - FF_FLUX_SAFE_KW_M2)
+			if q_eff > FF_FLUX_FLASHOVER_KW_M2 or flame_contact or (above_np and temp_upper_c > FF_TEMP_FLASHOVER_C):
+				var flash_sev: float = clampf((maxf(q_eff, FF_FLUX_FLASHOVER_KW_M2) - FF_FLUX_FLASHOVER_KW_M2) / 25.0, 0.0, 1.6)
+				# Rapid high-flux thermal compression & breakdown even in full turnouts
+				q_excess *= (2.2 + 3.2 * flash_sev)
+			var shed_rate: float = lerpf(FF_TURNOUT_SHED_RATE, FF_REHAB_SHED_RATE, rehab_cooling_rate) * (1.0 + 0.8 * rain_wetness)
+			if q_eff < FF_FLUX_SAFE_KW_M2 and not flame_contact:
+				stored_kj = maxf(0.0, stored_kj - stored_kj * maxf(shed_rate, 0.025) * h)
+			else:
+				stored_kj = clampf(stored_kj + (q_excess - stored_kj * shed_rate * 0.45) * h, 0.0, capacity_kj)
+
+			var stored_frac: float = clampf(stored_kj / maxf(capacity_kj, 1.0), 0.0, 1.0)
+
+			# Middle Crosstech moisture barrier temperature
+			var mb_eq: float = clampf(lerpf(28.0, shell_t * 0.56, 0.25 + 0.75 * stored_frac), AMBIENT_C, 340.0)
+			var mb_k: float = 0.22 if mb_eq > mb_t else lerpf(0.06, 0.26, rehab_cooling_rate)
+			mb_t = lerpf(mb_t, mb_eq, 1.0 - exp(-mb_k * h))
+
+			# Steam-scald breakthrough: flashing trapped moisture/hose-steam when effective flux > 20 kW/m2 or moisture barrier > 100 C
+			var high_flux_scald: float = smoothstep(FF_FLUX_FLASHOVER_KW_M2, 42.0, q_eff)
+			var mb_boil: float = smoothstep(95.0, 150.0, mb_t)
+			var steam_env: float = clampf(steam_fraction * smoothstep(100.0, 260.0, local_gas_temp_c), 0.0, 1.0)
+			if high_flux_scald > 0.01 or (mb_boil > 0.05 and (wetness > 0.12 or steam_env > 0.1)):
+				var scald_drive: float = maxf(high_flux_scald * (0.65 + 0.55 * wetness), mb_boil * (wetness * 0.55 + steam_env * 0.75))
+				steam_scald_kw = clampf(scald_drive * 22.0 * posture_mult, 0.0, 28.0)
+				wetness = maxf(0.04, wetness - 0.04 * scald_drive * h)
+			else:
+				steam_scald_kw = maxf(0.0, steam_scald_kw - 8.0 * h)
+
+			# Inner thermal liner temperature facing skin
+			var liner_eq: float = clampf(
+				31.0 + 18.0 * stored_frac + 44.0 * smoothstep(0.55, 1.0, stored_frac) + steam_scald_kw * 2.1,
+				AMBIENT_C,
+				185.0
+			)
+			var liner_k: float = 0.28 if liner_eq > liner_t else lerpf(0.05, 0.24, rehab_cooling_rate)
+			liner_t = lerpf(liner_t, liner_eq, 1.0 - exp(-liner_k * h))
+
+			# Heat flux reaching skin:
+			#   - Bare exposed patches (partial gear / missing hood/mask)
+			#   - Conductive breakthrough once stored heat passes ~52% capacity
+			#   - Residual stored-energy discharge even after stepping out if heavily soaked (> 60%)
+			#   - Steam-scald latent condensation during flashover / superheated steam
+			var bare_frac: float = clampf((0.88 - gear_coverage) / 0.42, 0.0, 1.0)
+			var breakthrough_frac: float = smoothstep(0.52, 1.0, stored_frac)
+			var conducted_kw: float = (maxf(q_eff, 6.0) * 0.55 + 9.5 * stored_frac) * breakthrough_frac
+			var residual_discharge_kw: float = 5.5 * smoothstep(0.62, 1.0, stored_frac) if in_clean_air else 0.0
+			var target_skin_flux: float = maxf(q_eff * bare_frac, conducted_kw + residual_discharge_kw) + steam_scald_kw
+			skin_flux += (target_skin_flux - skin_flux) * (1.0 - exp(-h / 0.28))
+		else:
+			# Station uniform / doffed turnouts: minimal thermal barrier; rehab cools stored heat rapidly!
+			shell_t = lerpf(shell_t, AMBIENT_C + q_eff * 6.0, 1.0 - exp(-0.45 * h))
+			mb_t = lerpf(mb_t, AMBIENT_C, 1.0 - exp(-0.45 * h))
+			liner_t = lerpf(liner_t, 31.0, 1.0 - exp(-0.45 * h))
+			stored_kj = maxf(0.0, stored_kj * exp(-FF_REHAB_SHED_RATE * 2.4 * h))
+			steam_scald_kw = 0.0
+			var target_bare_flux: float = maxf(0.0, q_eff - 0.35)
+			skin_flux += (target_bare_flux - skin_flux) * (1.0 - exp(-h / 0.22))
+
+		# Epidermal temperature & burn integration
+		var perf: float = FF_SKIN_PERFUSION if skin_flux > 0.4 else FF_SKIN_RECOVERY
+		skin_t = clampf(skin_t + (skin_flux / FF_SKIN_HEAT_CAP - (skin_t - FF_SKIN_REST_C) * perf) * h, 28.0, FF_SKIN_MAX_C)
+
+		if skin_t >= FF_SKIN_PAIN_C:
+			var hp_rate: float = 6.0 * clampf(inverse_lerp(FF_SKIN_PAIN_C, FF_SKIN_BURN_2_C, skin_t), 0.0, 1.0)
+			if skin_t >= FF_SKIN_BURN_2_C:
+				hp_rate = lerpf(25.0, 40.0, clampf(inverse_lerp(FF_SKIN_BURN_2_C, FF_SKIN_BURN_3_C, skin_t), 0.0, 1.0))
+			hp_rate *= clampf(skin_flux / 11.0, 0.05, 1.0)
+			burn_damage_delta += hp_rate * h
+
+	var stored_pct: float = clampf(100.0 * stored_kj / maxf(capacity_kj, FF_TURNOUT_CAPACITY_KJ_M2), 0.0, 100.0) if has_turnout_layers else 0.0
+	var cur_deg: int = 3 if skin_t >= FF_SKIN_BURN_3_C else (2 if skin_t >= FF_SKIN_BURN_2_C else (1 if skin_t >= FF_SKIN_BURN_1_C else 0))
+	var burn_deg: int = maxi(int(_ff["burn_degree"]), cur_deg)
+
+	# --- 3. Core Temperature & Rehab Cooling ---
+	var metabolic_heat: float = (0.0055 * exertion_in + 0.011 * (stored_pct * 0.01) + 0.014 * clampf(q_eff / 20.0, 0.0, 1.5))
+	if in_turnouts:
+		metabolic_heat *= 1.35  # Encapsulated turnout gear traps metabolic body heat
+	if in_clean_air and exertion_in < 0.20:
+		var cool_k: float = lerpf(0.018, 0.095, rehab_cooling_rate) * (1.0 + 0.35 * rain_wetness)
+		var core_floor: float = FF_CORE_REST_C + (0.20 if in_turnouts else 0.0)
+		core_t = lerpf(core_t, core_floor, 1.0 - exp(-cool_k * dt))
+	else:
+		var cool_passive: float = 0.008 if in_turnouts else 0.025
+		core_t = clampf(core_t + (metabolic_heat - maxf(0.0, core_t - FF_CORE_REST_C) * cool_passive) * dt, FF_CORE_REST_C, FF_CORE_MAX_C)
+
+	# --- 4. Exertion-Driven Heart Rate (68..188 BPM) & Scott 45-Min SCBA RMV (40..115 L/min) ---
+	var cohb_pct: float = float(_ff["cohb_pct"])
+	var hcn_fed: float = float(_ff["hcn_fed"])
+	var hr_bpm: float = float(_ff["heart_rate_bpm"])
+
+	var hr_work: float = 92.0 * exertion_in
+	var hr_thermal: float = 15.0 * maxf(0.0, core_t - 37.15) + 12.0 * (stored_pct * 0.01) + (10.0 if zone == "CRITICAL_FLASHOVER" else 0.0)
+	var hr_hypoxia: float = 18.0 * clampf((cohb_pct - 5.0) / 35.0, 0.0, 1.0)
+	var hr_target: float = clampf(FF_HR_REST_BPM + hr_work + hr_thermal + hr_hypoxia, FF_HR_REST_BPM, FF_HR_MAX_BPM)
+	var hr_rate: float = 0.16 if hr_target > hr_bpm else lerpf(0.038, 0.135, rehab_cooling_rate)
+	hr_bpm = clampf(lerpf(hr_bpm, hr_target, 1.0 - exp(-hr_rate * dt)), FF_HR_REST_BPM, FF_HR_MAX_BPM)
+
+	var rmv_lpm: float = compute_scba_rmv_lpm(exertion_in, core_t, stored_pct, q_eff)
+	var breath_bpm: float = lerpf(13.5, 36.0, clampf((rmv_lpm - FF_SCBA_RMV_IDLE_LPM) / (FF_SCBA_RMV_PEAK_LPM - FF_SCBA_RMV_IDLE_LPM), 0.0, 1.0))
+
+	# Integrate SCBA cylinder PSI when running standalone (when external_scba_psi < 0)
+	var psi_per_min: float = rmv_lpm * FF_SCBA_PSI_PER_L
+	if effective_on_air and external_scba_psi < 0.0:
+		_ff["scba_psi"] = maxf(0.0, float(_ff["scba_psi"]) - (psi_per_min / 60.0) * dt)
+	var cur_psi: float = float(_ff["scba_psi"])
+	var air_l_rem: float = cur_psi / FF_SCBA_PSI_PER_L
+	var mins_rem: float = air_l_rem / maxf(rmv_lpm, 1.0)
+	var vibralert_now: bool = effective_on_air and cur_psi <= (FF_SCBA_MAX_PSI * FF_SCBA_VIBRALERT_FRAC + 15.0)
+
+	# --- 5. Authentic CO / HCN Toxic Smoke Inhalation (COHb % + Purser HCN FED) ---
+	var inhaled_mult: float = lerpf(0.18, 1.0, above_np_frac) if in_smoke else 0.0
+	var inhaled_co_ppm: float = co_ppm * inhaled_mult
+	var inhaled_hcn_ppm: float = hcn_ppm * inhaled_mult
+
+	if in_smoke and not effective_on_air and (inhaled_co_ppm > 15.0 or inhaled_hcn_ppm > 1.0):
+		# Stewart-Peterson / CFK uptake scaled by live RMV (L/min) with game-time pacing (2.5x)
+		var cohb_eq: float = clampf(82.0 * inhaled_co_ppm / (inhaled_co_ppm + 500.0), 0.0, 82.0)
+		var co_uptake_per_min: float = 3.317e-5 * pow(maxf(inhaled_co_ppm, 1.0), 1.036) * rmv_lpm * 2.5
+		var sat_room: float = clampf((cohb_eq - cohb_pct) / maxf(cohb_eq, 1.0), 0.0, 1.0)
+		cohb_pct = clampf(cohb_pct + (co_uptake_per_min / 60.0) * sat_room * dt, FF_COHB_BASELINE_PCT, 78.0)
+
+		# SFPE Purser HCN incapacitation dose (accelerates markedly above ~80 ppm HCN)
+		if inhaled_hcn_ppm > 2.0:
+			var hcn_rate_per_min: float = (exp(minf(inhaled_hcn_ppm / 43.0, 6.5)) / 220.0) * (rmv_lpm / 40.0) * 2.0
+			hcn_fed = clampf(hcn_fed + (hcn_rate_per_min / 60.0) * dt, 0.0, 1.5)
+	else:
+		# Clean outdoor air or sealed SCBA air washes out COHb and detoxifies HCN during rehab
+		var clear_mult: float = 1.65 if (in_clean_air and not effective_on_air) else (1.35 if effective_on_air else 1.0)
+		cohb_pct = lerpf(cohb_pct, FF_COHB_BASELINE_PCT, 1.0 - exp(-0.022 * clear_mult * dt))
+		hcn_fed = maxf(0.0, hcn_fed - 0.028 * clear_mult * dt)
+
+	var toxicity_01: float = clampf(maxf((cohb_pct - 4.0) / (FF_COHB_INCAP_PCT - 4.0), hcn_fed / FF_HCN_FED_INCAP), 0.0, 1.0)
+	var vision_blur_01: float = clampf(smoothstep(FF_COHB_SYMPTOM_PCT, 38.0, cohb_pct) * 0.85 + smoothstep(0.18, 0.85, hcn_fed) * 0.45, 0.0, 1.0)
+	var dizziness_01: float = clampf(smoothstep(FF_COHB_DIZZY_PCT, 44.0, cohb_pct) * 0.90 + smoothstep(0.25, 0.90, hcn_fed) * 0.55, 0.0, 1.0)
+	var coughing: bool = (in_smoke and not effective_on_air and (above_np or inhaled_co_ppm > 45.0)) or (cohb_pct >= FF_COHB_SYMPTOM_PCT and not effective_on_air)
+	var toxic_incap: bool = (cohb_pct >= FF_COHB_INCAP_PCT) or (hcn_fed >= FF_HCN_FED_INCAP)
+
+	_ff["thermal_zone"] = zone
+	_ff["incident_flux_kw_m2"] = q_inc
+	_ff["effective_flux_kw_m2"] = q_eff
+	_ff["local_gas_temp_c"] = local_gas_temp_c
+	_ff["above_neutral_plane"] = above_np
+	_ff["below_neutral_plane"] = below_np
+	_ff["above_np_frac"] = above_np_frac
+	_ff["crouch_protection_factor"] = 1.0 / maxf(posture_mult, 0.01)
+	_ff["heat_flux_warning_tier"] = warn_tier
+	_ff["shell_temp_c"] = shell_t
+	_ff["moisture_barrier_temp_c"] = mb_t
+	_ff["liner_temp_c"] = liner_t
+	_ff["turnout_wetness"] = wetness
+	_ff["stored_energy_kj_m2"] = stored_kj
+	_ff["stored_energy_pct"] = stored_pct
+	_ff["steam_scald_kw_m2"] = steam_scald_kw
+	_ff["steam_scald_active"] = steam_scald_kw > 2.5
+	_ff["skin_flux_kw_m2"] = skin_flux
+	_ff["skin_temp_c"] = skin_t
+	_ff["core_temp_c"] = core_t
+	_ff["burn_degree"] = burn_deg
+	_ff["burn_damage_delta"] = burn_damage_delta
+	_ff["gear_coverage"] = gear_coverage
+	_ff["in_turnouts"] = in_turnouts
+	_ff["on_air"] = effective_on_air
+	_ff["in_smoke"] = in_smoke
+	_ff["co_ppm"] = co_ppm
+	_ff["hcn_ppm"] = hcn_ppm
+	_ff["cohb_pct"] = cohb_pct
+	_ff["hcn_fed"] = hcn_fed
+	_ff["toxicity_01"] = toxicity_01
+	_ff["vision_blur_01"] = vision_blur_01
+	_ff["dizziness_01"] = dizziness_01
+	_ff["coughing"] = coughing
+	_ff["toxic_incapacitated"] = toxic_incap
+	_ff["exertion_01"] = exertion_in
+	_ff["heart_rate_bpm"] = hr_bpm
+	_ff["breath_rate_bpm"] = breath_bpm
+	_ff["scba_rmv_lpm"] = rmv_lpm
+	_ff["scba_psi_per_min"] = psi_per_min
+	_ff["scba_minutes_remaining"] = mins_rem
+	_ff["vibralert_active"] = vibralert_now
+	_ff["rehab_active"] = rehab_active
+	_ff["rehab_cooling_rate"] = rehab_cooling_rate
+
+	# Emit throttled physiological alerts
+	_ff_thermal_warn_cd = maxf(0.0, _ff_thermal_warn_cd - dt)
+	if (stored_pct >= 55.0 or steam_scald_kw > 2.5 or skin_t >= FF_SKIN_PAIN_C) and _ff_thermal_warn_cd <= 0.0:
+		_ff_thermal_warn_cd = 2.0
+		firefighter_thermal_warning.emit(zone, stored_pct, skin_t, steam_scald_kw > 2.5)
+
+	_ff_toxic_warn_cd = maxf(0.0, _ff_toxic_warn_cd - dt)
+	if cohb_pct >= FF_COHB_SYMPTOM_PCT and not effective_on_air and in_smoke and _ff_toxic_warn_cd <= 0.0:
+		_ff_toxic_warn_cd = 3.0
+		firefighter_toxic_warning.emit(cohb_pct, co_ppm, hcn_ppm)
+
+	if rehab_active != _ff_prev_rehab:
+		_ff_prev_rehab = rehab_active
+		firefighter_rehab_state_changed.emit(rehab_active, core_t, hr_bpm)
+
+	return _ff.duplicate()
+
+
+func _resolve_firefighter_nodes(delta: float) -> void:
+	if is_instance_valid(player_ctrl) and is_instance_valid(turnout_ctrl) and is_instance_valid(scba_overlay):
+		return
+	_ff_node_scan_cd -= delta
+	if _ff_node_scan_cd > 0.0:
+		return
+	_ff_node_scan_cd = 0.5
+	var p: Node = get_parent()
+	if p == null:
+		return
+	if not is_instance_valid(player_ctrl):
+		var cand_p: Variant = p.get("player")
+		if cand_p is Node and is_instance_valid(cand_p):
+			player_ctrl = cand_p as Node
+		else:
+			player_ctrl = p.get_node_or_null(^"Player_Firefighter")
+	if not is_instance_valid(turnout_ctrl):
+		var cand_t: Variant = p.get("turnout_ctrl")
+		if cand_t is Node and is_instance_valid(cand_t):
+			turnout_ctrl = cand_t as Node
+		elif is_instance_valid(player_ctrl):
+			var pt: Variant = player_ctrl.get("turnout_ctrl")
+			if pt is Node and is_instance_valid(pt):
+				turnout_ctrl = pt as Node
+	if not is_instance_valid(scba_overlay):
+		var cand_s: Variant = p.get("scba_mask_overlay")
+		if cand_s is Node and is_instance_valid(cand_s):
+			scba_overlay = cand_s as Node
+		else:
+			scba_overlay = p.get_node_or_null(^"SCBAMaskOverlay")
+
+
+func _tick_firefighter_physiology(delta: float, rain_wetness: float) -> void:
+	_resolve_firefighter_nodes(delta)
+	if not is_instance_valid(player_ctrl):
+		return
+	if "is_active" in player_ctrl and not bool(player_ctrl.get("is_active")):
+		return
+	if "is_god_mode" in player_ctrl and bool(player_ctrl.get("is_god_mode")):
+		return
+
+	var ppos: Vector3 = (player_ctrl as Node3D).global_position if player_ctrl is Node3D else Vector3.ZERO
+	var head_y: float = float(player_ctrl.call("get_head_world_y")) if player_ctrl.has_method("get_head_world_y") else (ppos.y + 1.62)
+	var crouching: bool = bool(player_ctrl.get("is_crouching")) if "is_crouching" in player_ctrl else false
+
+	# Pull live fire & smoke chemistry from FirePropagationEngine
+	var vvdc: Dictionary = {}
+	var in_smoke: bool = false
+	var z_np: float = ppos.y + 1.25
+	var flux_kw: float = 0.0
+	var flame_contact: bool = false
+	if fire_engine != null and is_instance_valid(fire_engine):
+		if fire_engine.has_method("get_vvdc_state"):
+			vvdc = fire_engine.call("get_vvdc_state")
+		if fire_engine.has_method("is_pos_in_smoke"):
+			in_smoke = bool(fire_engine.call("is_pos_in_smoke", ppos))
+		if fire_engine.has_method("get_smoke_neutral_plane_y"):
+			z_np = float(fire_engine.call("get_smoke_neutral_plane_y"))
+		if fire_engine.has_method("get_thermal_telemetry"):
+			var therm: Dictionary = fire_engine.call("get_thermal_telemetry")
+			var p_ex: Dictionary = therm.get("player", {})
+			if not p_ex.is_empty():
+				flux_kw = float(p_ex.get("flux_kwm2", 0.0))
+				flame_contact = bool(p_ex.get("flame_contact", false))
+
+	if flux_kw <= 0.01 and "thermal_flux_kwm2" in player_ctrl:
+		flux_kw = maxf(flux_kw, float(player_ctrl.get("thermal_flux_kwm2")))
+
+	var ex_01: float = 0.0
+	if player_ctrl.has_method("get_exertion_snapshot"):
+		var snap: Dictionary = player_ctrl.call("get_exertion_snapshot")
+		ex_01 = float(snap.get("exertion_01", 0.0))
+
+	var on_air: bool = false
+	var in_turnouts: bool = true
+	var coverage: float = 0.90
+	var scba_psi_val: float = -1.0
+	if is_instance_valid(turnout_ctrl):
+		on_air = bool(turnout_ctrl.get("is_on_air")) if "is_on_air" in turnout_ctrl else false
+		in_turnouts = bool(turnout_ctrl.get("is_in_turnouts")) if "is_in_turnouts" in turnout_ctrl else true
+		if "air_psi" in turnout_ctrl:
+			scba_psi_val = float(turnout_ctrl.get("air_psi"))
+		if turnout_ctrl.has_method("get_thermal_protection"):
+			var prot: Dictionary = turnout_ctrl.call("get_thermal_protection")
+			coverage = float(prot.get("coverage", coverage))
+
+	var inputs := {
+		"flux_kw_m2": flux_kw,
+		"flame_contact": flame_contact,
+		"in_smoke": in_smoke,
+		"head_world_y": head_y,
+		"neutral_plane_world_y": z_np,
+		"is_crouching": crouching,
+		"temp_upper_c": float(vvdc.get("temp_upper_c", AMBIENT_C)),
+		"temp_lower_c": float(vvdc.get("temp_lower_c", AMBIENT_C)),
+		"steam_fraction": float(vvdc.get("steam_fraction", 0.0)),
+		"co_ppm": float(vvdc.get("co_ppm", 0.0)),
+		"hcn_ppm": float(vvdc.get("hcn_ppm", 0.0)),
+		"on_air": on_air,
+		"in_turnouts": in_turnouts,
+		"gear_coverage": coverage,
+		"exertion_01": ex_01,
+		"rain_wetness": rain_wetness,
+		"scba_psi": scba_psi_val,
+	}
+	var phys: Dictionary = step_firefighter_physiology(delta, inputs)
+	if player_ctrl.has_method("apply_physiology_snapshot"):
+		player_ctrl.call("apply_physiology_snapshot", phys, delta)
+	# Feed live posture-corrected radiant flux, breathing cadence & Vibralert state directly to SCBAMaskOverlay
+	if is_instance_valid(scba_overlay) and scba_overlay.has_method("update_mask_state") and on_air:
+		scba_overlay.call("update_mask_state", {
+			"heat_flux_kw_m2": float(phys["effective_flux_kw_m2"]),
+			"exertion_01": float(phys["exertion_01"]),
+			"breath_rate_bpm": float(phys["breath_rate_bpm"]),
+			"scba_rmv_lpm": float(phys["scba_rmv_lpm"]),
+			"below_neutral_plane": bool(phys["below_neutral_plane"]),
+			"thermal_zone": str(phys["thermal_zone"]),
+			"vibralert_active": bool(phys["vibralert_active"]),
+		})

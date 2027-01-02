@@ -47,6 +47,7 @@ signal object_released(body: RigidBody3D, thrown: bool)
 signal sounding_stride_step(foot_pos: Vector3, fwd: Vector3)
 signal player_burned(flux: float, health: float, degree: int)
 signal player_incapacitated(cause: String)
+signal blast_shockwave_hit(origin: Vector3, peak_pa: float, effective_pa: float, knocked_down: bool)
 
 # Preloaded by path so the game still parses before Godot has rescanned global class names
 const CharacterRig := preload("res://scripts/firefighter_character_aaa.gd")
@@ -108,6 +109,9 @@ const PAD_LOOK_RELEASE := 45.0
 # Locomotion feel
 const STEP_MAX := 0.34                  ## Tallest curb, porch or stair riser taken without jumping
 const STEP_DECAY := 16.0                ## How fast the visual offset left by a step fades (1/s)
+const STAIR_STEP_DECAY := 10.5          ## Softer riser damping during continuous stair flights (zero jitter!)
+const STAIR_CAM_Y_RATE := 14.5          ## Smooth eye-height glide rate across successive stair risers
+const STAIR_CADENCE_HOLD := 0.38        ## Seconds a flight stays in stair-cadence mode between risers
 const STEP_LAG_MAX := 0.45
 const REST_SPEED := 0.05                ## m/s. Slower than this without input is standing still
 const REST_SLACK := 0.004               ## Solver noise up to this far from the resting spot is discarded
@@ -117,6 +121,12 @@ const JUMP_BUFFER := 0.10
 const DRIVE_GAP := 0.40                 ## Moves from outside further apart than this are not a walk
 const GROUND_ACCEL := 22.0              ## Exponential velocity response (1/s)
 const GROUND_DECEL := 18.0
+const BUNKER_GEAR_FULL_LB := 65.0       ## Authentic PF&R NFPA 1971 bunker ensemble + 3M Scott Air-Pak X3 Pro SCBA weight
+const UNIFORM_AGILITY_SPEED_MULT := 1.07 ## Crisp station-uniform agility vs 65-lb turnout + SCBA load
+const UNIFORM_ACCEL_MULT := 1.18
+const BUNKER_ACCEL_MULT := 0.78         ## Weighted 65-lb turnout + SCBA acceleration inertia
+const UNIFORM_DECEL_MULT := 1.16
+const BUNKER_DECEL_MULT := 0.80         ## Planted bunker-gear stopping momentum
 const AIR_CONTROL := 7.5
 const AIR_COAST := 4.0                  ## Airborne without input: momentum carries
 const SLIDE_TIME := 0.42
@@ -174,6 +184,21 @@ const VEHICLE_IMPACT_MIN := 2.5         ## m/s
 const PLAYER_MASS_KG := 116.0           ## Firefighter in turnouts with SCBA
 const DOWN_FRICTION := 7.0              ## m/s2, turnout coat sliding over pavement
 const RISE_TIME := 0.75
+# Nozzle reaction & backdraft shockwave physical forces
+const NOZZLE_DEFAULT_PSI := 100.0
+const NOZZLE_REACTION_REF_LBF := 76.0   ## ~150 GPM @ 100 PSI on 1-3/4" fog nozzle (R = 0.0505 * GPM * sqrt(NP))
+const NOZZLE_REACTION_MAX_LBF := 165.0  ## Heavy 2-1/2" 250+ GPM smooth-bore / high-PSI attack line ceiling
+const NOZZLE_PUSH_SPEED_MAX := 1.55     ## Standing rearward pushback speed at peak 2-1/2" 250 GPM flow (m/s)
+const NOZZLE_CROUCH_BRACE_MULT := 0.38  ## Kneeling / braced low crouch cuts nozzle pushback & recoil by ~62%
+const BLAST_MAX_RANGE_M := 20.0
+const BLAST_REF_DIST_M := 4.2
+const BLAST_KNOCKDOWN_EFF_PA := 2600.0  ## Point-blank extreme overpressure triggers recoverable knockdown
+const BLAST_VEL_DECAY := 5.8            ## Ground-friction decay of knockback velocity (1/s)
+# Standalone NIST / NFPA 1971 fallback constants (used when RadiantHeatExposureEngine is not driving)
+const NFPA_SAFE_FLUX := 2.5
+const NFPA_FLASHOVER_FLUX := 20.0
+const NFPA_TURNOUT_CAP_KJ := 900.0
+const NFPA_CROUCH_HEAT_MULT := 0.18
 enum Fall { NONE, FALLING, DOWN, RISING }
 
 var world_data: WorldData
@@ -292,6 +317,12 @@ var _step_nudge_prev: Vector3 = Vector3.ZERO
 var _step_roll_t: float = 0.0           # Still rolling over the edge of the last step
 var _step_down_t: float = 0.0           # Dropping off a curb, not falling
 var _step_col: KinematicCollision3D = KinematicCollision3D.new()
+var _stair_cadence_t: float = 0.0       # Active flight timer: softens eye-height damping over successive risers
+var _stair_blend: float = 0.0           # 0 flat ground .. 1 smooth stair-flight weight-transfer glide
+var _stair_stride_phase: float = 0.0    # Subtle planted stride weight-transfer phase over individual risers
+var _stair_dir_sign: float = 0.0        # +1 ascending stairs, -1 descending stairs
+var _was_on_floor_prev: bool = true
+var _pre_land_vy: float = 0.0
 var _wants_move: bool = false
 var _resting: bool = false
 var _rest_pos: Vector3 = Vector3.ZERO
@@ -344,11 +375,54 @@ var health_pct: float = 100.0
 var skin_temp_c: float = SKIN_REST_C    ## Hottest patch of skin
 var turnout_soak_pct: float = 0.0       ## Heat stored in the gear. It starts to come through at about half
 var thermal_flux_kwm2: float = 0.0      ## On the outside of whatever is worn
+var effective_flux_kwm2: float = 0.0    ## Posture-adjusted radiant/convective flux (drops sharply below neutral plane)
+var gear_weight_lb: float = BUNKER_GEAR_FULL_LB ## Live carried bunker gear + SCBA weight (0 lb uniform .. 65 lb full turnouts)
 var is_incapacitated: bool = false
 var burn_degree: int = 0                ## 0 none, 1 first, 2 second, 3 third. Burns stay until revive_or_reset_health()
 var turnout_ctrl: Node = null           ## Set by TurnoutDonningController.setup(). Without one, full turnouts are assumed
 var incapacitation_cause: String = ""
 var last_impact_speed_mps: float = 0.0
+# --- Live NIST / NFPA 1971 physiology, smoke toxicity & physical fireground forces ---
+var core_temp_c: float = 37.0
+var shell_temp_c: float = 20.0
+var moisture_barrier_temp_c: float = 26.0
+var liner_temp_c: float = 31.0
+var stored_energy_kj_m2: float = 0.0
+var steam_scald_kw_m2: float = 0.0
+var thermal_zone: String = "SAFE"
+var cohb_pct: float = 0.8
+var hcn_fed: float = 0.0
+var heart_rate_bpm: float = 68.0
+var breath_rate_bpm: float = 14.0
+var scba_rmv_lpm: float = 40.0
+var rehab_active: bool = false
+var vision_blur_01: float = 0.0
+var dizziness_01: float = 0.0
+var nozzle_psi: float = 0.0
+var nozzle_gpm: float = 0.0
+var nozzle_diameter_in: float = 1.75
+var nozzle_reaction_lbf: float = 0.0
+var nozzle_reaction_01: float = 0.0
+var nozzle_brace_stability: float = 0.0 ## 0 standing upright .. 1 kneeling/crouched braced on attack line
+var _was_spraying_prev: bool = false
+var _nozzle_override_age: float = INF
+var _nozzle_dir_world: Vector3 = Vector3.FORWARD
+var _blast_vel: Vector3 = Vector3.ZERO
+var _blast_dedup_ms: int = -10000
+var _blast_dedup_origin: Vector3 = Vector3.INF
+var _phys_engine_age: float = INF
+var _last_in_smoke_flag: bool = false
+var _last_neutral_plane_y: float = 1.25
+var _last_on_air_flag: bool = false
+var _sibling_hose_sys: Node = null
+var _sibling_pump_panel: Node = null
+var _sibling_fire_eng: Node = null
+var _sibling_heat_eng: Node = null
+var _sibling_scan_cd: float = 0.0
+var _backdraft_bound: bool = false
+var _hypoxia_vignette: float = 0.0
+var _dizzy_clock: float = 0.0
+var _toxic_cough_cd: float = 0.0
 var _skin_flux: float = 0.0             # What reaches the skin, kW/m2
 var _soak_kj: float = 0.0
 var _heat_age: float = INF              # Since the last exposure call
@@ -654,7 +728,45 @@ func _is_climbing_now() -> bool:
 		return false
 	if is_inside_tree() and not is_physics_processing():
 		return true
-	return _step_roll_t > 0.0 and velocity.y > 0.25
+	return (_step_roll_t > 0.0 and velocity.y > 0.25) or (_stair_blend > 0.25 and _stair_dir_sign > 0.0)
+
+
+## Live carried bunker-gear + SCBA weight fraction: 0.0 = PF&R station uniform (0 lb), 1.0 = full 65-lb turnouts + SCBA.
+func _gear_weight_frac() -> float:
+	if is_instance_valid(turnout_ctrl):
+		if turnout_ctrl.has_method("get_thermal_protection"):
+			var p: Dictionary = turnout_ctrl.call("get_thermal_protection")
+			var lb := 0.0
+			if bool(p.get("pants", false)): lb += 14.0
+			if bool(p.get("coat", false)): lb += 13.0
+			if bool(p.get("hood", false)): lb += 1.0
+			if bool(p.get("helmet", false)): lb += 4.0
+			if bool(p.get("facepiece", false)): lb += 1.5
+			if bool(p.get("scba", false)): lb += 31.5
+			return clampf(lb / BUNKER_GEAR_FULL_LB, 0.0, 1.0)
+		var in_t: Variant = turnout_ctrl.get("is_in_turnouts")
+		if in_t != null:
+			return 1.0 if bool(in_t) else 0.0
+	return 1.0
+
+
+## Read-only biomechanics & nozzle-bracing telemetry for HUD/verification.
+func get_biomechanics_state() -> Dictionary:
+	var gw := _gear_weight_frac()
+	return {
+		"gear_weight_frac": gw,
+		"gear_weight_lb": gw * BUNKER_GEAR_FULL_LB,
+		"ground_accel": GROUND_ACCEL * lerpf(UNIFORM_ACCEL_MULT, BUNKER_ACCEL_MULT, gw),
+		"ground_decel": GROUND_DECEL * lerpf(UNIFORM_DECEL_MULT, BUNKER_DECEL_MULT, gw),
+		"speed_agility_mult": lerpf(UNIFORM_AGILITY_SPEED_MULT, 1.0, gw),
+		"stair_blend": _stair_blend,
+		"stair_dir_sign": _stair_dir_sign,
+		"below_neutral_plane": _last_in_smoke_flag and is_below_smoke_layer(_last_neutral_plane_y),
+		"nozzle_diameter_in": nozzle_diameter_in,
+		"nozzle_reaction_lbf": nozzle_reaction_lbf,
+		"nozzle_brace_stability": nozzle_brace_stability,
+		"effective_flux_kwm2": effective_flux_kwm2,
+	}
 
 
 func _compute_instant_exertion(speed_override: float = -1.0, climbing_override: Variant = null) -> float:
@@ -667,23 +779,43 @@ func _compute_instant_exertion(speed_override: float = -1.0, climbing_override: 
 		spd = Vector2(shown.x, shown.z).length()
 		if climbing:
 			spd = maxf(spd, maxf(absf(shown.y), _frame_speed_mps))
-	var ex := 0.05
-	if is_crouching and spd > 0.2:
-		ex += clampf(spd / maxf(crouch_speed, 0.5), 0.0, 1.0) * 0.38
-	else:
-		ex += clampf(spd / maxf(sprint_speed, 1.0), 0.0, 1.0) * 0.72
+	# Calibrated to 3M Scott 45-min SCBA RMV curve:
+	#   - Idle (0.00): 40 L/min (~45 min bottle)
+	#   - Steady walking in 65-lb turnouts (~0.16): ~47.4 L/min (~38 min bottle)
+	#   - Low-crawling below smoke neutral plane (~0.28): steadier controlled air (~31 min)
+	#   - Heavy interior firefighting (hoseline + tools + heat stress ~0.65..0.80): ~85..98 L/min (~18..22 min bottle)
+	var gw := _gear_weight_frac()
+	var gear_work_mult := lerpf(0.75, 1.0, gw)
+	var below_np := _last_in_smoke_flag and is_below_smoke_layer(_last_neutral_plane_y)
+	var ex := 0.0
+	if is_crouching and spd > 0.15:
+		ex += clampf(spd / maxf(crouch_speed, 0.5), 0.0, 1.0) * 0.28 * gear_work_mult
+	elif spd > 0.15:
+		var walk_frac := clampf(spd / maxf(walk_speed, 0.5), 0.0, 1.0)
+		var sprint_frac := clampf((spd - walk_speed) / maxf(sprint_speed - walk_speed, 0.5), 0.0, 1.0)
+		ex += (walk_frac * 0.16 + sprint_frac * 0.40) * gear_work_mult
 	if _sprinting:
-		ex += 0.12
+		ex += 0.16 * gear_work_mult
 	if climbing:
-		ex += 0.45
+		ex += 0.34 * lerpf(0.72, 1.0, gw)
 	if is_carrying_victim:
-		ex += 0.42 if spd < 0.2 else 0.54
+		ex += 0.42 if spd < 0.2 else 0.56
 	if is_instance_valid(carried_object):
-		ex += clampf(carried_object.mass / 80.0, 0.12, 0.30)
+		ex += clampf(carried_object.mass / 80.0, 0.10, 0.26)
 	if is_spraying_hose:
-		ex += 0.32
-	ex += clampf(_tool_exertion_impulse, 0.0, 1.0) * 0.48
-	ex += float(smoke_state.get("thermal_stress", 0.0)) * 0.18
+		# Bracing low on a 1-3/4" or 2-1/2" line saves muscular stabilization energy vs fighting recoil upright
+		var brace_relief := lerpf(0.0, 0.05, nozzle_brace_stability)
+		ex += maxf(0.16, lerpf(0.22, 0.36, nozzle_reaction_01) - brace_relief)
+	elif equipped_tool_id == HOSELINE and spd > 0.2:
+		ex += 0.12  # Dragging a charged or uncharged attack line increases interior workload
+	# Avoid double-counting the hose's own 0.25 PASS-motion tool floor on top of spraying exertion
+	var extra_tool_imp := maxf(0.0, _tool_exertion_impulse - (0.25 if is_spraying_hose else 0.0))
+	ex += clampf(extra_tool_imp, 0.0, 1.0) * 0.38
+	# Thermal heat-stress breathing load: standing above z_np spikes respiration; crouching below z_np stays steady!
+	var heat_posture_mult := 0.28 if below_np else 1.0
+	var heat_load := maxf(float(smoke_state.get("thermal_stress", 0.0)), clampf(turnout_soak_pct * 0.01, 0.0, 1.0))
+	var flux_load := clampf((effective_flux_kwm2 - 3.5) / 14.0, 0.0, 1.0)
+	ex += (heat_load * 0.12 + flux_load * 0.08) * heat_posture_mult + clampf((core_temp_c - 37.3) * 0.10, 0.0, 0.14)
 	return clampf(ex, 0.0, 1.0)
 
 
@@ -778,21 +910,295 @@ func is_below_smoke_layer(smoke_floor_y: float) -> bool:
 ## `smoke_state`): in_upper_layer, coughing, visibility_obscure 0..1 and thermal_stress 0..1. SCBA stops the coughing,
 ## but neither clears the view nor takes away the heat: only getting low does.
 func update_smoke_exposure(in_smoke: bool, smoke_neutral_plane_y: float, on_air: bool, delta: float) -> Dictionary:
+	_last_in_smoke_flag = in_smoke
+	_last_neutral_plane_y = smoke_neutral_plane_y
+	_last_on_air_flag = on_air
+	var head_y := get_head_world_y()
 	var depth := 0.0
 	if in_smoke:
-		depth = smoothstep(smoke_neutral_plane_y - SMOKE_LAYER_BLEND, smoke_neutral_plane_y + SMOKE_LAYER_BLEND, get_head_world_y())
-	var upper := in_smoke and not is_below_smoke_layer(smoke_neutral_plane_y)
+		depth = smoothstep(smoke_neutral_plane_y - SMOKE_LAYER_BLEND, smoke_neutral_plane_y + SMOKE_LAYER_BLEND, head_y)
+	var below_np := in_smoke and head_y < smoke_neutral_plane_y
+	var upper := in_smoke and not below_np
 	_smoke_breath_t = _smoke_breath_t + delta if upper and not on_air else maxf(0.0, _smoke_breath_t - delta * 2.0)
 	_smoke_breath_t = minf(_smoke_breath_t, 2.0)
 	var obscure_goal := lerpf(0.14, 0.94, depth) if in_smoke else 0.0
-	var heat_rate := lerpf(0.012, 0.115, depth) if in_smoke else -0.085
+	var cur_stress := float(smoke_state.get("thermal_stress", 0.0))
+	var next_stress := cur_stress
+	if not in_smoke:
+		next_stress = maxf(0.0, cur_stress - 0.095 * delta)
+	elif below_np:
+		# Crouching / low-crawling below the smoke neutral plane visibly cools thermal stress toward a safe low floor
+		next_stress = lerpf(cur_stress, 0.14, 1.0 - exp(-1.6 * delta))
+	else:
+		next_stress = clampf(cur_stress + lerpf(0.025, 0.135, depth) * delta, 0.0, 1.0)
+	var toxic_cough := (cohb_pct >= 8.0 and not on_air)
 	smoke_state = {
 		"in_upper_layer": upper,
-		"coughing": not on_air and _smoke_breath_t > 0.45,
-		"visibility_obscure": lerpf(float(smoke_state["visibility_obscure"]), obscure_goal, 1.0 - exp(-6.0 * delta)),
-		"thermal_stress": clampf(float(smoke_state["thermal_stress"]) + heat_rate * delta, 0.0, 1.0),
+		"below_neutral_plane": below_np,
+		"head_clearance_m": smoke_neutral_plane_y - head_y,
+		"heat_protection_mult": lerpf(NFPA_CROUCH_HEAT_MULT, 1.0, depth) if in_smoke else 1.0,
+		"coughing": (not on_air and _smoke_breath_t > 0.45) or toxic_cough,
+		"visibility_obscure": clampf(maxf(lerpf(float(smoke_state["visibility_obscure"]), obscure_goal, 1.0 - exp(-6.0 * delta)), vision_blur_01 * 0.65), 0.0, 1.0),
+		"thermal_stress": clampf(next_stress, 0.0, 1.0),
+		"cohb_pct": cohb_pct,
+		"vision_blur_01": vision_blur_01,
+		"dizziness_01": dizziness_01,
 	}
 	return smoke_state.duplicate()
+
+
+## Explicit nozzle flow telemetry setter for external hydraulic systems or tests.
+func set_nozzle_flow_state(psi: float, gpm: float = -1.0, diameter_in: float = -1.0) -> void:
+	nozzle_psi = maxf(psi, 0.0)
+	nozzle_gpm = maxf(gpm, 0.0) if gpm >= 0.0 else (150.0 * sqrt(nozzle_psi / 100.0) if nozzle_psi > 0.5 else 0.0)
+	if diameter_in > 0.0:
+		nozzle_diameter_in = diameter_in
+	else:
+		nozzle_diameter_in = 2.5 if nozzle_gpm >= 210.0 else 1.75
+	_nozzle_override_age = 0.0
+
+
+## Backdraft shockwave stagger / knockback impulse from an erupting doorway or vent.
+## Physically shoves the firefighter away & rattles the camera through move_and_slide() so walls/floors are never clipped!
+func apply_blast_impulse(origin: Vector3, peak_pa: float) -> Dictionary:
+	var result := {"applied": false, "dist_m": INF, "effective_pa": 0.0, "impulse_mps": 0.0, "staggered": false, "knocked_down": false}
+	if not is_active or is_god_mode or peak_pa <= 50.0 or not origin.is_finite():
+		return result
+	var now_ms := Time.get_ticks_msec()
+	if now_ms - _blast_dedup_ms < 250 and _blast_dedup_origin.distance_to(origin) < 2.0:
+		return result
+	_blast_dedup_ms = now_ms
+	_blast_dedup_origin = origin
+
+	var pos := global_position if is_inside_tree() else position
+	var delta_v := pos - origin
+	var dist := delta_v.length()
+	result["dist_m"] = dist
+	if dist > BLAST_MAX_RANGE_M:
+		return result
+
+	# Distance-attenuated shockwave overpressure (Pa)
+	var eff_pa := peak_pa / (1.0 + pow(dist / BLAST_REF_DIST_M, 1.85))
+	result["effective_pa"] = eff_pa
+	if eff_pa < 120.0:
+		return result
+
+	var away := Vector3(delta_v.x, 0.0, delta_v.z)
+	if away.length_squared() < 0.01:
+		away = -_body_forward()
+	else:
+		away = away.normalized()
+
+	# Crouching low reduces frontal wind-sail area (~28% less blast impulse)
+	var stance_mult := 0.72 if is_crouching else 1.0
+	var sev := clampf(eff_pa / 3200.0, 0.08, 1.35)
+	var impulse_mps := clampf(sqrt(eff_pa / 145.0) * 1.45 * stance_mult, 1.4, 10.5)
+	result["applied"] = true
+	result["impulse_mps"] = impulse_mps
+
+	# Inject wall-safe horizontal knockback through _blast_vel & velocity (resolved by move_and_slide!)
+	_blast_vel = (_blast_vel + away * impulse_mps).limit_length(10.5)
+	velocity.x += away.x * impulse_mps * 0.55
+	velocity.z += away.z * impulse_mps * 0.55
+	if eff_pa >= 1400.0 and is_on_floor():
+		velocity.y = maxf(velocity.y, clampf((eff_pa - 1200.0) / 1800.0, 0.4, 1.6))
+	_resting = false
+	_slide_t = 0.0
+	_sprinting = false
+	_sprint_latch = false
+
+	# Stagger recovery & camera shockwave rattle
+	var stumble_dur := clampf(0.32 + 0.55 * sev, 0.30, 0.95)
+	_stumble_t = maxf(_stumble_t, stumble_dur)
+	result["staggered"] = true
+
+	var local_away := away.rotated(Vector3.UP, -look_yaw)
+	var kick_scale := clampf(0.45 + 0.95 * sev, 0.4, 1.55)
+	_kick_v += Vector3(-0.95 * kick_scale, -0.55 * local_away.x * kick_scale, (-0.65 * local_away.x + randf_range(-0.28, 0.28)) * kick_scale)
+	_cam_shake_t = minf(1.0, _cam_shake_t + clampf(0.45 + 0.55 * sev, 0.45, 1.0))
+	_impact_flash = maxf(_impact_flash, clampf(0.18 + 0.45 * sev, 0.18, 0.72))
+	if character != null and character.has_method("apply_impact_recoil"):
+		character.apply_impact_recoil(clampf(0.75 + 0.9 * sev, 0.6, 2.0))
+	_play_hurt("thud", clampf(-11.0 + 7.5 * sev, -10.0, -1.5), clampf(0.95 - 0.12 * sev, 0.78, 1.0))
+	register_tool_exertion(clampf(0.35 + 0.35 * sev, 0.35, 0.85))
+
+	# Standing directly in front of an erupting high-pressure doorway knocks the firefighter off their feet (recoverable)
+	if eff_pa >= BLAST_KNOCKDOWN_EFF_PA and not is_crouching and not is_down() and _revive_grace <= 0.0:
+		if is_instance_valid(carried_object):
+			drop_carried_object()
+		_blast_vel = Vector3.ZERO
+		velocity = away * clampf(impulse_mps * 0.78, 3.8, 9.0) + Vector3.UP * clampf(1.5 + 0.9 * sev, 1.5, 2.8)
+		_knockdown_timer = clampf(1.35 + 0.45 * sev, 1.35, 2.2)
+		_start_fall(away, clampf(2.0 * velocity.y / gravity_acc + 0.18, 0.45, 0.95), 0.0)
+		result["knocked_down"] = true
+		if not is_incapacitated:
+			var blast_dmg := clampf((eff_pa - BLAST_KNOCKDOWN_EFF_PA) / 140.0 + 8.0, 8.0, 22.0)
+			health_pct = maxf(1.0, health_pct - blast_dmg)
+
+	blast_shockwave_hit.emit(origin, peak_pa, eff_pa, bool(result["knocked_down"]))
+	return result
+
+
+## Receives live NIST / NFPA 1971 thermal, CO/HCN toxicity, HR & SCBA physiology snapshot from RadiantHeatExposureEngine.
+func apply_physiology_snapshot(phys: Dictionary, delta: float) -> void:
+	if phys.is_empty():
+		return
+	_phys_engine_age = 0.0
+	thermal_zone = str(phys.get("thermal_zone", "SAFE"))
+	shell_temp_c = float(phys.get("shell_temp_c", shell_temp_c))
+	moisture_barrier_temp_c = float(phys.get("moisture_barrier_temp_c", moisture_barrier_temp_c))
+	liner_temp_c = float(phys.get("liner_temp_c", liner_temp_c))
+	stored_energy_kj_m2 = float(phys.get("stored_energy_kj_m2", stored_energy_kj_m2))
+	turnout_soak_pct = float(phys.get("stored_energy_pct", turnout_soak_pct))
+	_soak_kj = stored_energy_kj_m2
+	steam_scald_kw_m2 = float(phys.get("steam_scald_kw_m2", 0.0))
+	core_temp_c = float(phys.get("core_temp_c", core_temp_c))
+	cohb_pct = float(phys.get("cohb_pct", cohb_pct))
+	hcn_fed = float(phys.get("hcn_fed", hcn_fed))
+	heart_rate_bpm = float(phys.get("heart_rate_bpm", heart_rate_bpm))
+	breath_rate_bpm = float(phys.get("breath_rate_bpm", breath_rate_bpm))
+	scba_rmv_lpm = float(phys.get("scba_rmv_lpm", scba_rmv_lpm))
+	rehab_active = bool(phys.get("rehab_active", false))
+	vision_blur_01 = float(phys.get("vision_blur_01", 0.0))
+	dizziness_01 = float(phys.get("dizziness_01", 0.0))
+
+	if is_god_mode or not is_active or _revive_grace > 0.0:
+		return
+
+	thermal_flux_kwm2 = float(phys.get("incident_flux_kw_m2", thermal_flux_kwm2))
+	effective_flux_kwm2 = float(phys.get("effective_flux_kw_m2", thermal_flux_kwm2))
+	_skin_flux = float(phys.get("skin_flux_kw_m2", _skin_flux))
+	skin_temp_c = float(phys.get("skin_temp_c", skin_temp_c))
+	burn_degree = maxi(burn_degree, int(phys.get("burn_degree", 0)))
+	if thermal_flux_kwm2 > 0.1 or steam_scald_kw_m2 > 0.5:
+		_heat_age = 0.0
+
+	var dmg := float(phys.get("burn_damage_delta", 0.0))
+	if dmg > 0.0 and not is_incapacitated:
+		health_pct = maxf(0.0, health_pct - dmg)
+		_emit_burn(delta)
+		if health_pct <= 0.0:
+			_incapacitate("thermal_burns")
+
+	# Progressive CO / HCN toxic smoke incapacitation if player ignores going on air [O]
+	if bool(phys.get("toxic_incapacitated", false)) and not is_incapacitated:
+		health_pct = 0.0
+		_incapacitate("toxic_smoke_inhalation")
+	elif cohb_pct >= 12.0 and not bool(phys.get("on_air", false)) and bool(phys.get("in_smoke", false)):
+		_toxic_cough_cd -= delta
+		if _toxic_cough_cd <= 0.0:
+			_toxic_cough_cd = randf_range(2.2, 3.6)
+			_play_hurt("groan", lerpf(-16.0, -9.0, clampf(cohb_pct / 40.0, 0.0, 1.0)), randf_range(1.02, 1.14))
+			_kick_v += Vector3(-0.18, randf_range(-0.10, 0.10), randf_range(-0.12, 0.12)) * clampf(0.35 + dizziness_01, 0.35, 1.1)
+
+
+func _resolve_sibling_systems(delta: float) -> void:
+	_sibling_scan_cd -= delta
+	if _sibling_scan_cd > 0.0:
+		return
+	_sibling_scan_cd = 0.5
+	var p := get_parent()
+	if p == null:
+		return
+	if not is_instance_valid(_sibling_hose_sys):
+		var hs: Variant = p.get("hose_system")
+		if hs is Node and is_instance_valid(hs):
+			_sibling_hose_sys = hs as Node
+	if not is_instance_valid(_sibling_pump_panel):
+		var pp: Variant = p.get("pump_panel")
+		if pp is Node and is_instance_valid(pp):
+			_sibling_pump_panel = pp as Node
+	if not is_instance_valid(_sibling_heat_eng):
+		var he: Variant = p.get("exposure_engine")
+		if he is Node and is_instance_valid(he):
+			_sibling_heat_eng = he as Node
+		else:
+			_sibling_heat_eng = p.get_node_or_null(^"RadiantHeatExposureEngine")
+	if not is_instance_valid(_sibling_fire_eng):
+		var fe: Variant = p.get("fire_engine")
+		if fe is Node and is_instance_valid(fe):
+			_sibling_fire_eng = fe as Node
+	if is_instance_valid(_sibling_fire_eng) and not _backdraft_bound and _sibling_fire_eng.has_signal("backdraft_detonated"):
+		_backdraft_bound = true
+		_sibling_fire_eng.connect("backdraft_detonated", _on_backdraft_detonated)
+
+
+func _on_backdraft_detonated(origin: Vector3, peak_pa: float) -> void:
+	apply_blast_impulse(origin, peak_pa)
+
+
+func _update_nozzle_reaction_state(delta: float) -> void:
+	_nozzle_override_age += delta
+	# Kneeling / low-crouch plants center of gravity and absorbs heavy 1-3/4" and 2-1/2" reaction torque
+	var brace_goal := _crouch_frac if (not is_god_mode and _has_footing()) else 0.0
+	nozzle_brace_stability = lerpf(nozzle_brace_stability, brace_goal, 1.0 - exp(-10.0 * delta))
+
+	if not is_spraying_hose or is_god_mode or is_down():
+		_was_spraying_prev = false
+		nozzle_reaction_lbf = lerpf(nozzle_reaction_lbf, 0.0, 1.0 - exp(-10.0 * delta))
+		nozzle_reaction_01 = lerpf(nozzle_reaction_01, 0.0, 1.0 - exp(-10.0 * delta))
+		if nozzle_reaction_01 < 0.005:
+			nozzle_reaction_01 = 0.0
+			nozzle_reaction_lbf = 0.0
+		return
+	var psi := nozzle_psi
+	var gpm := nozzle_gpm
+	var diam_in := nozzle_diameter_in
+	var exact_lbf := -1.0
+	if _nozzle_override_age > 0.25:
+		psi = 0.0
+		gpm = 0.0
+		diam_in = 1.75
+		if is_instance_valid(_sibling_hose_sys) and _sibling_hose_sys.has_method("get_held_line_discharge_id"):
+			var lid := str(_sibling_hose_sys.call("get_held_line_discharge_id"))
+			if lid != "":
+				var is_250 := ("250" in lid) or (lid == "discharge_3") or (lid == "discharge_4")
+				diam_in = 2.5 if is_250 else (1.0 if "booster" in lid else 1.75)
+				if is_instance_valid(_sibling_pump_panel) and _sibling_pump_panel.has_method("get_discharge_psi"):
+					psi = float(_sibling_pump_panel.call("get_discharge_psi", lid))
+					if _sibling_pump_panel.has_method("get_line_gpm"):
+						gpm = float(_sibling_pump_panel.call("get_line_gpm", lid))
+					if gpm <= 0.1 and psi >= 8.0:
+						gpm = (250.0 * sqrt(psi / 50.0)) if is_250 else (150.0 * sqrt(psi / 100.0))
+			if _sibling_hose_sys.has_method("get_nozzle_reaction_lbf"):
+				var lbf_v := float(_sibling_hose_sys.call("get_nozzle_reaction_lbf"))
+				if lbf_v > 0.5:
+					exact_lbf = lbf_v
+			elif psi <= 0.1 and _sibling_hose_sys.has_method("get_nozzle_recoil_strength"):
+				var rec := float(_sibling_hose_sys.call("get_nozzle_recoil_strength"))
+				if rec > 0.01:
+					psi = rec * 250.0
+					gpm = 150.0 * sqrt(psi / 100.0)
+		elif not is_instance_valid(_sibling_hose_sys) and not is_instance_valid(_sibling_pump_panel):
+			# Standalone player (no pump panel in scene): use standard 100 PSI / 150 GPM 1-3/4" attack line
+			psi = NOZZLE_DEFAULT_PSI
+			gpm = 150.0
+			diam_in = 1.75
+	nozzle_psi = psi
+	nozzle_gpm = gpm
+	nozzle_diameter_in = diam_in
+	# Exact NFPA nozzle reaction: smooth-bore 2-1/2" (~1-1/8" tip @ 50 PSI = 250 GPM -> ~100-125 lbf) vs fog (0.0505 * GPM * sqrt(NP))
+	var target_lbf := exact_lbf
+	if target_lbf < 0.0:
+		if psi < 8.0:
+			target_lbf = 0.0
+		elif diam_in >= 2.25 or gpm >= 210.0:
+			# 2-1/2" smooth-bore / heavy attack line (NR = 1.57 * d_tip^2 * NP, ~100-130 lbf @ 250 GPM)
+			var np_sb := minf(psi * 0.62, 80.0)
+			target_lbf = maxf(1.57 * 1.125 * 1.125 * np_sb, 0.0505 * gpm * sqrt(maxf(np_sb, 0.0)))
+		else:
+			target_lbf = 0.0505 * gpm * sqrt(maxf(psi, 0.0))
+
+	# Smooth opening water-hammer kickback when cracking the nozzle bale open (much steadier when braced/kneeling!)
+	if not _was_spraying_prev and target_lbf >= 25.0:
+		var open_sev := clampf(target_lbf / 120.0, 0.25, 1.35)
+		var unbraced := lerpf(1.0, 0.36, nozzle_brace_stability)
+		_kick_v += Vector3(0.42 * open_sev * unbraced, randf_range(-0.14, 0.14) * open_sev * unbraced, randf_range(-0.16, 0.16) * open_sev * unbraced)
+		_cam_shake_t = minf(1.0, _cam_shake_t + 0.24 * open_sev * unbraced)
+	_was_spraying_prev = true
+
+	nozzle_reaction_lbf = lerpf(nozzle_reaction_lbf, target_lbf, 1.0 - exp(-12.0 * delta))
+	nozzle_reaction_01 = clampf(nozzle_reaction_lbf / NOZZLE_REACTION_MAX_LBF, 0.0, 1.0)
 
 
 func adjust_fly_speed(factor: float) -> void:
@@ -1455,7 +1861,8 @@ func _step_crouch(delta: float) -> void:
 	if not is_crouching and not is_god_mode and not _has_headroom():
 		is_crouching = true                                       # Walked under a beam while rising: stay down and retry
 		goal = 1.0
-	_apply_capsule(move_toward(_crouch_frac, goal, delta / CROUCH_TIME))
+	var crouch_dur := CROUCH_TIME * lerpf(0.84, 1.0, _gear_weight_frac())
+	_apply_capsule(move_toward(_crouch_frac, goal, delta / crouch_dur))
 
 
 ## Room for the full standing capsule? Starts above the crouched body's feet so slopes and steps never count.
@@ -1514,7 +1921,15 @@ func _process(delta: float) -> void:
 	_superman_frac = lerpf(_superman_frac, super_goal, 1.0 - exp(-7.5 * delta))
 	character.head_yaw = wrapf(look_yaw - _body_yaw, -PI, PI)
 	character.is_spraying = is_spraying_hose
+	character.nozzle_reaction_01 = nozzle_reaction_01
 	character.sliding = is_sliding
+	if character.has_method("set_physiological_state"):
+		character.set_physiological_state(
+			heart_rate_bpm,
+			_exertion_01,
+			bool(smoke_state.get("coughing", false)),
+			maxf(float(smoke_state.get("thermal_stress", 0.0)), clampf(turnout_soak_pct * 0.01, 0.0, 1.0))
+		)
 	character.update_animation(delta, moving.rotated(Vector3.UP, -_body_yaw), (_has_footing() or _driven_on_ground()) and not _pole_sliding, is_crouching and _fall_state == Fall.NONE,
 		is_god_mode, _superman_frac, look_pitch, CARRY_PROP if carried_object else _anim_tool_id(equipped_tool_id), is_aiming)
 	if _fall_state != Fall.NONE:
@@ -1584,6 +1999,10 @@ func _reset_interpolation() -> void:
 	_step_smooth_prev = 0.0
 	_step_nudge = Vector3.ZERO
 	_step_nudge_prev = Vector3.ZERO
+	_stair_cadence_t = 0.0
+	_stair_blend = 0.0
+	_stair_dir_sign = 0.0
+	_pre_land_vy = 0.0
 	_drive_v = Vector3.ZERO
 	_drive_lag = Vector3.ZERO
 	_drive_t = INF
@@ -1596,6 +2015,9 @@ func _clear_ground_state() -> void:
 	_slide_t = 0.0
 	_step_roll_t = 0.0
 	_step_down_t = 0.0
+	_stair_cadence_t = 0.0
+	_stair_blend = 0.0
+	_stair_dir_sign = 0.0
 
 
 func _sync_tool_visual() -> void:
@@ -1661,22 +2083,32 @@ func _update_camera(delta: float, offset: Vector3, step_off: Vector3, hspd: floa
 	elif not cam_3p.current:
 		cam_3p.current = true
 
-	# Eye height, head bob (1P) and step smoothing
+	# Eye height, head bob (1P), weighted stair stride rhythm & zero-jitter step smoothing
 	var eye_goal := EYE_CROUCH if is_crouching else EYE_STAND
 	if _fall_state == Fall.FALLING or _fall_state == Fall.DOWN:   # Face on the pavement; third person keeps the body in view
 		eye_goal = 0.30 if is_first_person else 0.72
 	_eye_y = lerpf(_eye_y, eye_goal, 1.0 - exp(-(11.0 if _fall_state == Fall.NONE else 6.0) * delta))
 	_eye_y = minf(_eye_y, maxf(EYE_CROUCH, _capsule.height - 0.12))  # Rising: the lens never leads the capsule
+	var gw := _gear_weight_frac()
 	var bob := 0.0
+	var stair_sway_x := 0.0
 	if is_first_person and _has_footing() and not is_sliding and hspd > 0.5 and not is_god_mode:
-		_bob_t += delta * hspd * 2.1
-		bob = sin(_bob_t) * 0.03
+		var aim_damp := 0.30 if (is_aiming or is_spraying_hose) else 1.0
+		_bob_t += delta * hspd * lerpf(2.25, 2.05, gw)
+		var base_bob_amp := lerpf(0.024, 0.032, gw) * aim_damp
+		bob = sin(_bob_t) * base_bob_amp
+		# Subtle planted stride weight transfer while ascending/descending stairs (Hawthorne Theatre / Craftsman stoops)
+		if _stair_blend > 0.02:
+			_stair_stride_phase = fposmod(_stair_stride_phase + delta * maxf(hspd, 1.4) * 3.1, TAU)
+			bob += -absf(sin(_stair_stride_phase)) * 0.0085 * _stair_blend * aim_damp
+			stair_sway_x = sin(_stair_stride_phase) * 0.009 * _stair_blend * aim_damp * lerpf(0.65, 1.0, gw)
 	var real := global_position + offset
-	var soft_y := real.y + step_off.y                             # Steps are already eased; this only rounds off the rest
-	_cam_y = lerpf(_cam_y, soft_y, 1.0 - exp(-(30.0 if _has_footing() else 40.0) * delta))
+	var soft_y := real.y + step_off.y                             # Steps are already eased; stair glide rounds off individual risers
+	var cam_y_rate := lerpf(30.0, STAIR_CAM_Y_RATE, _stair_blend) if _has_footing() else 40.0
+	_cam_y = lerpf(_cam_y, soft_y, 1.0 - exp(-cam_y_rate * delta))
 	_cam_y = clampf(_cam_y, soft_y - 0.35, soft_y + 0.35)
 	var inv := Basis(Vector3.UP, -look_yaw)
-	head_pivot.position = Vector3(0.0, _eye_y + bob, 0.0) + inv * Vector3(offset.x, _cam_y - global_position.y, offset.z)
+	head_pivot.position = Vector3(stair_sway_x, _eye_y + bob, 0.0) + inv * Vector3(offset.x, _cam_y - global_position.y, offset.z)
 	var look_rate := CAM_LOOK_RATE_FOCUS if is_first_person or is_aiming or is_spraying_hose else CAM_LOOK_RATE
 	if touch_mode:
 		look_rate = CAM_TOUCH_LOOK_RATE
@@ -1691,24 +2123,41 @@ func _update_camera(delta: float, offset: Vector3, step_off: Vector3, hspd: floa
 	_cam_snap = false
 
 
-## Recoil and nozzle vibration, as rotation of the camera about its own lens.
+## Recoil, PSI-scaled nozzle micro-vibration, and CO/HCN hypoxic dizziness sway as camera rotation about its lens.
 func _update_shake(delta: float) -> void:
 	_impact_age += delta
 	_shake_clock = fposmod(_shake_clock + delta, 1000.0)
+	_dizzy_clock = fposmod(_dizzy_clock + delta, 1000.0)
 	var n := maxi(1, ceili(delta * 120.0))
 	var h := delta / n
 	for _i in n:
 		_kick_v += (_kick * -900.0 - _kick_v * 25.0) * h          # 30 rad/s, damping ratio 0.42
 		_kick += _kick_v * h
-	_kick = _kick.limit_length(0.06)
+	_kick = _kick.limit_length(0.065)
 	_cam_shake_t = maxf(0.0, _cam_shake_t - 4.5 * delta)
-	_hose_shake_w = lerpf(_hose_shake_w, 1.0 if is_spraying_hose else 0.0, 1.0 - exp(-9.0 * delta))
+	var brace_recoil := lerpf(1.0, 0.38, nozzle_brace_stability)
+	var heavy_line_mult := 1.28 if nozzle_diameter_in >= 2.25 else 1.0
+	var nozzle_vib_goal := (0.35 + 1.45 * nozzle_reaction_01) * heavy_line_mult * brace_recoil if (is_spraying_hose and nozzle_reaction_01 > 0.01) else 0.0
+	_hose_shake_w = lerpf(_hose_shake_w, nozzle_vib_goal, 1.0 - exp(-9.0 * delta))
 	var shake := Vector3.ZERO
 	if not external_camera:
 		var c := _shake_clock
-		var rattle := _cam_shake_t * _cam_shake_t * 0.0055
+		var rattle := _cam_shake_t * _cam_shake_t * 0.0062
 		shake = _kick + Vector3(sin(c * 71.0), sin(c * 59.0 + 1.3), sin(c * 47.0 + 2.1) * 0.7) * rattle
-		shake += Vector3(sin(c * 63.0) * 0.0011 + sin(c * 7.3) * 0.0010, sin(c * 51.0 + 0.7) * 0.0009 + sin(c * 5.1) * 0.0008, sin(c * 43.0) * 0.0006) * _hose_shake_w
+		# Real nozzle reaction recoil: subtle upward muzzle climb + turbulent flow chatter, noticeably steadier when kneeling/braced!
+		var climb_rad := 0.0042 * nozzle_reaction_01 * heavy_line_mult * brace_recoil
+		shake += Vector3(
+			sin(c * 63.0) * 0.0014 + sin(c * 7.3) * 0.0012 + climb_rad,
+			sin(c * 51.0 + 0.7) * 0.0012 + sin(c * 5.1) * 0.0010,
+			sin(c * 43.0) * 0.0009
+		) * _hose_shake_w
+		# Subtle planted lateral weight-transfer roll on stairs in 1P (never tilts while aiming/spraying)
+		if is_first_person and _stair_blend > 0.05 and not (is_aiming or is_spraying_hose):
+			shake.z += sin(_stair_stride_phase) * 0.0065 * _stair_blend
+		if dizziness_01 > 0.01:
+			var dc := _dizzy_clock
+			var d_amp := dizziness_01 * 0.026
+			shake += Vector3(sin(dc * 1.9) * d_amp * 0.55, sin(dc * 1.3 + 0.9) * d_amp * 0.45, sin(dc * 1.15 + 1.7) * d_amp * 1.15)
 	cam_3p.rotation = shake + Vector3(0.0, 0.0, _view_roll * 0.12)
 	cam_1p.rotation = shake + Vector3(0.0, 0.0, _view_roll)
 
@@ -2032,11 +2481,21 @@ func _physics_process(delta: float) -> void:
 	_step_crouch(delta)
 	_step_smooth_prev = _step_smooth_y
 	_step_nudge_prev = _step_nudge
-	_step_smooth_y *= exp(-STEP_DECAY * delta)
+	_stair_cadence_t = maxf(0.0, _stair_cadence_t - delta)
+	var stair_goal := 1.0 if _stair_cadence_t > 0.0 else 0.0
+	_stair_blend = lerpf(_stair_blend, stair_goal, 1.0 - exp(-(10.0 if stair_goal > _stair_blend else 4.5) * delta))
+	if _stair_blend < 0.005:
+		_stair_blend = 0.0
+		_stair_dir_sign = 0.0
+	var eff_step_decay := lerpf(STEP_DECAY, STAIR_STEP_DECAY, _stair_blend)
+	_step_smooth_y *= exp(-eff_step_decay * delta)
 	_step_nudge *= exp(-STEP_DECAY * delta)
 	if absf(_step_smooth_y) < 0.0005:
 		_step_smooth_y = 0.0
+	gear_weight_lb = _gear_weight_frac() * BUNKER_GEAR_FULL_LB
 	_victim_w = move_toward(_victim_w, 1.0 if is_carrying_victim else 0.0, delta / 0.35)
+	_resolve_sibling_systems(delta)
+	_update_nozzle_reaction_state(delta)
 	_step_injury(delta)
 	_move(delta)
 	_update_roof_sounding_stride()
@@ -2048,6 +2507,7 @@ func _physics_process(delta: float) -> void:
 		var d := point - tip
 		var nozzle := character.get_tool_direction()
 		var dir := d.normalized() if d.length() > 1.2 and d.normalized().dot(nozzle) > 0.5 else nozzle
+		_nozzle_dir_world = dir
 		hose_spray_tick.emit(tip, dir, delta)
 
 
@@ -2139,6 +2599,9 @@ func _soften_step(dy: float) -> void:
 	if absf(dy) < REST_SLACK:
 		return
 	_step_smooth_y = clampf(_step_smooth_y - dy, -STEP_LAG_MAX, STEP_LAG_MAX)
+	if absf(dy) >= 0.035:
+		_stair_cadence_t = STAIR_CADENCE_HOLD
+		_stair_dir_sign = 1.0 if dy > 0.0 else -1.0
 
 
 ## Lifts the capsule over a riser of up to STEP_MAX that blocks this tick's motion. Costs one shape test when nothing does.
@@ -2343,10 +2806,12 @@ func _move(delta: float) -> void:
 	if dir.length() > 1.0: dir = dir.normalized()
 	_wants_move = dir.length() > 0.02
 	_sprinting = sprint and not (is_aiming or is_spraying_hose or is_crouching or is_carrying_victim or _stumble_t > 0.0) and dir.length() > 0.1
-	var spd_w := sprint_speed if _sprinting else walk_speed
+	var gw := _gear_weight_frac()
+	var agility_mult := lerpf(UNIFORM_AGILITY_SPEED_MULT, 1.0, gw)
+	var spd_w := (sprint_speed if _sprinting else walk_speed) * agility_mult
 	if is_roof_sounding_mode:
 		spd_w = minf(spd_w, ROOF_SOUNDING_URGENT_SPEED if _sprinting else ROOF_SOUNDING_WALK_SPEED)
-	if is_crouching: spd_w = crouch_speed
+	if is_crouching: spd_w = crouch_speed * lerpf(1.06, 1.0, gw)
 	if is_aiming: spd_w = minf(spd_w, aim_speed)
 	if is_spraying_hose: spd_w = minf(spd_w, spray_speed)
 	if character.is_tool_action_active(): spd_w = minf(spd_w, walk_speed * 0.5)
@@ -2355,6 +2820,8 @@ func _move(delta: float) -> void:
 	if _stumble_t > 0.0:
 		spd_w *= lerpf(1.0, 0.35, clampf(_stumble_t / COLLAPSE_STUMBLE_SEC, 0.0, 1.0))
 		_jump_buf_t = 0.0
+	if dizziness_01 > 0.05:
+		spd_w *= lerpf(1.0, 0.72, dizziness_01)
 	if _slide_t > 0.0 and not can_jump:
 		_slide_t = 0.0                                            # Slid off an edge
 	if _slide_t > 0.0:
@@ -2367,10 +2834,36 @@ func _move(delta: float) -> void:
 		velocity.z = _slide_dir.z * v_slide
 	else:
 		var wants_move := dir.length() > 0.1
-		var rate := (GROUND_ACCEL if wants_move else GROUND_DECEL) if _has_footing() else (AIR_CONTROL if wants_move else AIR_COAST)
+		# 65-lb turnout + SCBA inertia vs crisp station-uniform agility
+		var accel_eff := GROUND_ACCEL * lerpf(UNIFORM_ACCEL_MULT, BUNKER_ACCEL_MULT, gw)
+		var decel_eff := GROUND_DECEL * lerpf(UNIFORM_DECEL_MULT, BUNKER_DECEL_MULT, gw)
+		var rate := (accel_eff if wants_move else decel_eff) if _has_footing() else (AIR_CONTROL if wants_move else AIR_COAST)
 		var grip := 1.0 - exp(-rate * delta)
-		velocity.x = lerpf(velocity.x, dir.x * spd_w, grip)
-		velocity.z = lerpf(velocity.z, dir.z * spd_w, grip)
+		# Physical Nozzle Reaction Pushback: smooth 1-3/4" & 2-1/2" recoil, tangibly steadier when braced/kneeling!
+		var push_xz := Vector3.ZERO
+		if is_spraying_hose and nozzle_reaction_01 > 0.02 and not is_god_mode:
+			var spray_flat := Vector3(_nozzle_dir_world.x, 0.0, _nozzle_dir_world.z)
+			if spray_flat.length_squared() < 0.01:
+				spray_flat = _body_forward()
+			else:
+				spray_flat = spray_flat.normalized()
+			var brace := lerpf(1.0, NOZZLE_CROUCH_BRACE_MULT, nozzle_brace_stability)
+			var heavy_mult := 1.18 if nozzle_diameter_in >= 2.25 else 1.0
+			# Rearward bracing pushback (tangibly heavier standing upright on a 250 GPM 2-1/2" line; kneeling plants you!)
+			push_xz = -spray_flat * (NOZZLE_PUSH_SPEED_MAX * nozzle_reaction_01 * heavy_mult * brace)
+			if push_xz.length_squared() > 0.0025:
+				_wants_move = true
+		# Backdraft shockwave knockback decays via ground friction and flows through _slide_with_steps (ZERO wall/floor clip!)
+		if _blast_vel.length_squared() > 0.001:
+			_wants_move = true
+			var b_decay := exp(-(BLAST_VEL_DECAY if _has_footing() else 1.8) * delta)
+			_blast_vel *= b_decay
+			if _blast_vel.length_squared() < 0.002:
+				_blast_vel = Vector3.ZERO
+		var goal_vx := dir.x * spd_w + push_xz.x + _blast_vel.x
+		var goal_vz := dir.z * spd_w + push_xz.z + _blast_vel.z
+		velocity.x = lerpf(velocity.x, goal_vx, grip)
+		velocity.z = lerpf(velocity.z, goal_vz, grip)
 
 	if is_on_floor():
 		velocity.y = -0.25
@@ -2390,8 +2883,20 @@ func _move(delta: float) -> void:
 			_step_roll_t = 0.0
 			if audio_mgr: audio_mgr.play_jump()
 
+	var pre_floor := is_on_floor()
+	if not pre_floor:
+		_pre_land_vy = minf(_pre_land_vy, velocity.y)
 	var push_v := Vector3(velocity.x, 0.0, velocity.z)
 	_slide_with_steps(delta)
+	# Weighted boot-plant landing compression (heavier planted feel in 65-lb bunker gear vs nimble station uniform)
+	if not _was_on_floor_prev and is_on_floor() and _pre_land_vy < -2.4:
+		var impact_01 := clampf((-_pre_land_vy - 2.4) / 6.0, 0.0, 1.0)
+		var gear_thud := lerpf(0.55, 1.15, _gear_weight_frac())
+		_kick_v.x -= 0.34 * impact_01 * gear_thud
+		_step_smooth_y = clampf(_step_smooth_y + 0.045 * impact_01 * gear_thud, -STEP_LAG_MAX, STEP_LAG_MAX)
+	if is_on_floor():
+		_pre_land_vy = 0.0
+	_was_on_floor_prev = is_on_floor()
 	if _slide_t > 0.0 and _slide_t < SLIDE_TIME - 0.05 and Vector2(get_real_velocity().x, get_real_velocity().z).length() < 1.0:
 		_slide_t = 0.0                                            # Ran into something solid
 	for i in get_slide_collision_count():                         # Shoulder loose props out of the way
@@ -2553,14 +3058,15 @@ func apply_thermal_exposure(flux_kwm2: float, flame_contact: bool, delta: float)
 		return
 	thermal_flux_kwm2 = q
 	_heat_age = 0.0
-	# Char and smoke off the outer shell (or the skin itself) shield what is below from the worst of a flashover
-	var felt := q if q <= 20.0 else 20.0 + 30.0 * (1.0 - exp(-(q - 20.0) / 20.0))
+	# When RadiantHeatExposureEngine is actively driving our NIST 3-layer physiology, avoid double-integrating burns!
+	if _phys_engine_age < 0.25:
+		return
 	var cover := _gear_coverage()
 	var left := minf(delta, 1.0)
 	while left > 0.0 and not is_incapacitated:
 		var h := minf(left, 1.0 / 60.0)
 		left -= h
-		_integrate_burn(felt, cover, h)
+		_integrate_burn(q, flame_contact, cover, h)
 	_emit_burn(delta)
 
 
@@ -2570,18 +3076,42 @@ func _gear_coverage() -> float:
 	return 0.90
 
 
-func _integrate_burn(felt: float, cover: float, h: float) -> void:
-	var store := TURNOUT_STORE * cover / 0.90
+func _integrate_burn(q_inc: float, flame_contact: bool, cover: float, h: float) -> void:
+	# Standalone NIST / NFPA 1971 3-layer turnout model (mirrors RadiantHeatExposureEngine when run standalone)
+	var posture_mult := 1.0
+	if _last_in_smoke_flag:
+		var head_y := get_head_world_y()
+		var above_np := smoothstep(_last_neutral_plane_y - SMOKE_LAYER_BLEND, _last_neutral_plane_y + SMOKE_LAYER_BLEND, head_y)
+		if is_crouching and head_y < _last_neutral_plane_y:
+			above_np = 0.0
+		posture_mult = lerpf(0.65 if flame_contact else NFPA_CROUCH_HEAT_MULT, 1.0, above_np)
+	elif is_crouching and q_inc > NFPA_SAFE_FLUX and not flame_contact:
+		posture_mult = 0.72
+	var q_eff := q_inc * posture_mult
+	effective_flux_kwm2 = q_eff
+	thermal_zone = "CRITICAL_FLASHOVER" if q_eff > NFPA_FLASHOVER_FLUX else ("ELEVATED" if q_eff > 12.0 else ("ROUTINE" if q_eff >= NFPA_SAFE_FLUX else "SAFE"))
+	var store := NFPA_TURNOUT_CAP_KJ * cover / 0.90
 	if store > 1.0:
-		_soak_kj = minf(store, _soak_kj + (felt - _soak_kj * TURNOUT_SHED) * h)
+		var q_excess := maxf(0.0, q_eff - NFPA_SAFE_FLUX)
+		if q_eff > NFPA_FLASHOVER_FLUX or flame_contact:
+			var flash_sev := clampf((maxf(q_eff, NFPA_FLASHOVER_FLUX) - NFPA_FLASHOVER_FLUX) / 25.0, 0.0, 1.6)
+			q_excess *= (2.2 + 3.2 * flash_sev)
+		if q_eff < NFPA_SAFE_FLUX and not flame_contact:
+			_soak_kj = maxf(0.0, _soak_kj * exp(-0.025 * h))
+		else:
+			_soak_kj = clampf(_soak_kj + (q_excess - _soak_kj * 0.014 * 0.45) * h, 0.0, store)
+		stored_energy_kj_m2 = _soak_kj
 		turnout_soak_pct = 100.0 * _soak_kj / store
 	else:
 		_soak_kj = 0.0
+		stored_energy_kj_m2 = 0.0
 		turnout_soak_pct = 0.0
-	# Off air the collar, hood and ear flaps still shade the face. Every garment beyond that which is missing is bare skin.
-	var bare := clampf((0.88 - cover) / 0.40, 0.0, 1.0)
-	var through := smoothstep(0.50, 1.0, turnout_soak_pct * 0.01) * 0.85
-	var target := felt * maxf(bare, through)
+	var bare := clampf((0.88 - cover) / 0.42, 0.0, 1.0)
+	var through := smoothstep(0.52, 1.0, turnout_soak_pct * 0.01)
+	var scald := clampf(smoothstep(NFPA_FLASHOVER_FLUX, 42.0, q_eff) * 18.0, 0.0, 26.0) if store > 1.0 else 0.0
+	steam_scald_kw_m2 = scald
+	var conducted := (maxf(q_eff, 6.0) * 0.55 + 9.5 * (turnout_soak_pct * 0.01)) * through if store > 1.0 else 0.0
+	var target := maxf(q_eff * bare, conducted) + scald
 	_skin_flux += (target - _skin_flux) * (1.0 - exp(-h / CLOTH_LAG))
 	skin_temp_c = minf(SKIN_MAX_C, skin_temp_c + (_skin_flux / SKIN_HEAT_CAP - (skin_temp_c - SKIN_REST_C) * SKIN_PERFUSION) * h)
 	_hurt_by_skin(h)
@@ -2635,13 +3165,17 @@ func apply_water_cooling(delta: float) -> void:
 	skin_temp_c = 30.0 + (skin_temp_c - 30.0) * exp(-2.5 * delta) if skin_temp_c > 30.0 else skin_temp_c
 	_skin_flux *= exp(-6.0 * delta)
 	_shed_soak(exp(-0.45 * delta))
+	if is_instance_valid(_sibling_heat_eng) and _sibling_heat_eng.has_method("apply_firefighter_water_cooling"):
+		_sibling_heat_eng.call("apply_firefighter_water_cooling", delta)
 
 
 func _shed_soak(keep: float) -> void:
 	_soak_kj *= keep
+	stored_energy_kj_m2 = _soak_kj
 	turnout_soak_pct *= keep
 	if turnout_soak_pct < 0.05:
 		_soak_kj = 0.0
+		stored_energy_kj_m2 = 0.0
 		turnout_soak_pct = 0.0
 
 
@@ -2652,10 +3186,27 @@ func revive_or_reset_health() -> void:
 	skin_temp_c = SKIN_REST_C
 	turnout_soak_pct = 0.0
 	thermal_flux_kwm2 = 0.0
+	effective_flux_kwm2 = 0.0
 	burn_degree = 0
 	is_incapacitated = false
 	incapacitation_cause = ""
 	last_impact_speed_mps = 0.0
+	core_temp_c = 37.0
+	shell_temp_c = 20.0
+	moisture_barrier_temp_c = 26.0
+	liner_temp_c = 31.0
+	stored_energy_kj_m2 = 0.0
+	steam_scald_kw_m2 = 0.0
+	thermal_zone = "SAFE"
+	cohb_pct = 0.8
+	hcn_fed = 0.0
+	heart_rate_bpm = 68.0
+	breath_rate_bpm = 14.0
+	scba_rmv_lpm = 40.0
+	rehab_active = false
+	vision_blur_01 = 0.0
+	dizziness_01 = 0.0
+	_blast_vel = Vector3.ZERO
 	_skin_flux = 0.0
 	_soak_kj = 0.0
 	_heat_age = INF
@@ -2665,8 +3216,11 @@ func revive_or_reset_health() -> void:
 	_impact_cd = 0.0
 	_impact_flash = 0.0
 	_knockdown_timer = 0.0
+	_hypoxia_vignette = 0.0
 	if _fall_state == Fall.FALLING or _fall_state == Fall.DOWN:
 		_begin_rise()
+	if is_instance_valid(_sibling_heat_eng) and _sibling_heat_eng.has_method("reset_firefighter_physiology"):
+		_sibling_heat_eng.call("reset_firefighter_physiology")
 	if was_down and is_instance_valid(turnout_ctrl) and turnout_ctrl.has_method("on_player_revived"):
 		turnout_ctrl.call("on_player_revived")
 
@@ -2678,7 +3232,9 @@ func get_thermal_state() -> Dictionary:
 		"skin_temp_c": skin_temp_c,
 		"turnout_soak_pct": turnout_soak_pct,
 		"thermal_flux_kwm2": thermal_flux_kwm2,
+		"effective_flux_kwm2": effective_flux_kwm2,
 		"skin_flux_kwm2": _skin_flux,
+		"gear_weight_lb": gear_weight_lb,
 		"burn_degree": burn_degree,
 		"is_incapacitated": is_incapacitated,
 		"incapacitation_cause": incapacitation_cause,
@@ -2688,17 +3244,50 @@ func get_thermal_state() -> Dictionary:
 		"is_knocked_down": is_down(),
 		"knockdown_remaining_s": _knockdown_timer,
 		"last_impact_speed_mps": last_impact_speed_mps,
+		"thermal_zone": thermal_zone,
+		"core_temp_c": core_temp_c,
+		"shell_temp_c": shell_temp_c,
+		"moisture_barrier_temp_c": moisture_barrier_temp_c,
+		"liner_temp_c": liner_temp_c,
+		"stored_energy_kj_m2": stored_energy_kj_m2,
+		"steam_scald_kw_m2": steam_scald_kw_m2,
+		"cohb_pct": cohb_pct,
+		"hcn_fed": hcn_fed,
+		"heart_rate_bpm": heart_rate_bpm,
+		"breath_rate_bpm": breath_rate_bpm,
+		"scba_rmv_lpm": scba_rmv_lpm,
+		"rehab_active": rehab_active,
+		"vision_blur_01": vision_blur_01,
+		"dizziness_01": dizziness_01,
+		"nozzle_psi": nozzle_psi,
+		"nozzle_gpm": nozzle_gpm,
+		"nozzle_diameter_in": nozzle_diameter_in,
+		"nozzle_reaction_lbf": nozzle_reaction_lbf,
+		"nozzle_brace_stability": nozzle_brace_stability,
 	}
 
 
 func _step_injury(delta: float) -> void:
 	_heat_age += delta
+	_phys_engine_age += delta
 	_impact_cd = maxf(0.0, _impact_cd - delta)
 	_revive_grace = maxf(0.0, _revive_grace - delta)
+	if _phys_engine_age < 0.25:
+		return
+	# Standalone heart-rate & Scott 45-min SCBA RMV curve when RadiantHeatExposureEngine isn't attached
+	var hr_target := clampf(68.0 + 92.0 * _exertion_01 + 14.0 * maxf(0.0, core_temp_c - 37.2), 68.0, 188.0)
+	heart_rate_bpm = lerpf(heart_rate_bpm, hr_target, 1.0 - exp(-(0.16 if hr_target > heart_rate_bpm else 0.06) * delta))
+	var flux_drive := clampf((effective_flux_kwm2 - 3.5) / 14.0, 0.0, 1.0) * 0.22
+	var therm_drive := clampf(maxf(0.0, core_temp_c - 37.2) * 0.24 + clampf(turnout_soak_pct * 0.01, 0.0, 1.0) * 0.22 + flux_drive, 0.0, 0.40)
+	var rmv_load := clampf(_exertion_01 * 0.88 + therm_drive * 0.42, 0.0, 1.0)
+	scba_rmv_lpm = lerpf(40.0, 115.0, pow(rmv_load, 1.18))
+	breath_rate_bpm = lerpf(13.5, 36.0, clampf((scba_rmv_lpm - 40.0) / 75.0, 0.0, 1.0))
 	if _heat_age < 0.12:
 		return
 	# Out of the heat. Gear that is soaked through keeps cooking whoever is inside it for a while.
 	thermal_flux_kwm2 = 0.0
+	effective_flux_kwm2 = 0.0
+	steam_scald_kw_m2 = maxf(0.0, steam_scald_kw_m2 - 8.0 * delta)
 	var stored := 5.0 * smoothstep(0.55, 1.0, turnout_soak_pct * 0.01)
 	_skin_flux += (stored - _skin_flux) * (1.0 - exp(-delta / CLOTH_LAG))
 	skin_temp_c += (_skin_flux / SKIN_HEAT_CAP - (skin_temp_c - SKIN_REST_C) * SKIN_RECOVERY) * delta
@@ -2906,12 +3495,13 @@ func _input(event: InputEvent) -> void:
 # INJURY: WHAT IT LOOKS AND SOUNDS LIKE
 # =============================================================================
 
-const HURT_SHADER := "shader_type canvas_item;
+const HURT_SHADER := """shader_type canvas_item;
 render_mode unshaded;
 uniform float pain = 0.0;
 uniform float pulse = 0.0;
 uniform float flash = 0.0;
 uniform float dark = 0.0;
+uniform float hypoxia = 0.0;
 void fragment() {
 	vec2 p = (UV - 0.5) * 2.0;
 	float r = length(p * vec2(0.86, 1.0));
@@ -2919,12 +3509,16 @@ void fragment() {
 	float reach = mix(1.15, 0.42, pain) - 0.10 * pulse * pain;
 	float burn = smoothstep(reach, reach + 0.62, r + ragged * pain) * pain * (0.72 + 0.28 * pulse);
 	float hit = smoothstep(0.15, 1.25, r) * flash;
+	float hyp_reach = mix(1.12, 0.34, hypoxia);
+	float hyp_wob = 0.06 * sin(TIME * 2.1 + atan(p.y, p.x) * 3.0) * hypoxia;
+	float hyp = smoothstep(hyp_reach, hyp_reach + 0.68, r + hyp_wob) * hypoxia * 0.86;
 	vec3 heat = mix(vec3(0.62, 0.03, 0.01), vec3(1.0, 0.34, 0.05), pulse * smoothstep(0.7, 1.3, r));
+	vec3 smoke_tint = vec3(0.11, 0.10, 0.09);
 	float shade = dark * smoothstep(0.2, 1.3, r);
-	vec3 col = heat * burn * (1.0 - hit) + vec3(0.42, 0.0, 0.0) * hit;
-	float a = max(max(burn, hit), shade);
-	COLOR = vec4(col / max(max(burn, hit), 0.001) * step(0.001, max(burn, hit)) * (1.0 - shade * 0.5), a * 0.92);
-}"
+	vec3 col = heat * burn * (1.0 - hit) + vec3(0.42, 0.0, 0.0) * hit + smoke_tint * hyp * (1.0 - burn);
+	float a = max(max(burn, hit), max(shade, hyp));
+	COLOR = vec4(col / max(max(max(burn, hit), hyp), 0.001) * step(0.001, max(max(burn, hit), hyp)) * (1.0 - shade * 0.5), a * 0.92);
+}"""
 
 func _build_hurt_feedback() -> void:
 	var veil := CanvasLayer.new()
@@ -2973,18 +3567,20 @@ func _update_hurt_feedback(delta: float) -> void:
 	elif skin_temp_c > 41.0:
 		goal = clampf(0.20 + 0.80 * inverse_lerp(41.0, SKIN_BURN_3_C, skin_temp_c), 0.0, 1.0)
 	_pain = lerpf(_pain, goal, 1.0 - exp(-(9.0 if goal > _pain else 2.2) * delta))
+	_hypoxia_vignette = lerpf(_hypoxia_vignette, vision_blur_01, 1.0 - exp(-4.5 * delta))
 	_impact_flash = move_toward(_impact_flash, 0.0, delta * 0.9)
 	_pain_clock = fposmod(_pain_clock + delta * lerpf(1.3, 2.6, _pain), 1000.0)
 	var dark := 0.55 if is_incapacitated else 0.0
-	_hurt_rect.visible = not external_camera and (_pain > 0.01 or _impact_flash > 0.0 or dark > 0.0)
+	_hurt_rect.visible = not external_camera and (_pain > 0.01 or _impact_flash > 0.0 or dark > 0.0 or _hypoxia_vignette > 0.01)
 	if _hurt_rect.visible:
 		_hurt_mat.set_shader_parameter("pain", _pain)
 		_hurt_mat.set_shader_parameter("pulse", pow(0.5 + 0.5 * sin(_pain_clock * TAU), 2.0))
 		_hurt_mat.set_shader_parameter("flash", _impact_flash)
 		_hurt_mat.set_shader_parameter("dark", dark)
+		_hurt_mat.set_shader_parameter("hypoxia", _hypoxia_vignette)
 	_down_banner.visible = is_incapacitated and not external_camera
 	if _down_banner.visible:
-		var what: String = "STRUCK BY VEHICLE" if incapacitation_cause == "vehicle_impact" else ["BURNED", "FIRST-DEGREE BURNS", "SECOND-DEGREE BURNS", "THIRD-DEGREE BURNS"][burn_degree]
+		var what: String = "STRUCK BY VEHICLE" if incapacitation_cause == "vehicle_impact" else ("TOXIC SMOKE INHALATION (CO/HCN)" if incapacitation_cause == "toxic_smoke_inhalation" else ["BURNED", "FIRST-DEGREE BURNS", "SECOND-DEGREE BURNS", "THIRD-DEGREE BURNS"][burn_degree])
 		_down_banner.text = "MAYDAY  MAYDAY  MAYDAY\nFIREFIGHTER DOWN: %s\n%s" % [what, "TAP TO RECOVER" if touch_mode else "PRESS [R] TO RECOVER"]
 
 

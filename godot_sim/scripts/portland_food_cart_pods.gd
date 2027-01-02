@@ -30,13 +30,17 @@ const STEAM_LAYER: int = 8                 # Layer 4 (1 << 3): drawn on main cam
 const COLLIDER_LAYER: int = 16             # Layer 5 (1 << 4): solid urban props collider (player & Engine 9 collide)
 
 const POD_CULL_M: float = 160.0
-const BULB_CULL_M: float = 140.0
+const BULB_CULL_M: float = 90.0            # Strict <= 90 m cull for evening string-light bulbs & glow halos!
+const HALO_CULL_M: float = 90.0
+const STEAM_CULL_M: float = 90.0           # Strict <= 90 m cull for vent-hood & fire-pit steam wisps!
+const LIGHT_CULL_M: float = 90.0           # Strict <= 90 m cull for pod ambiance OmniLight3D!
 const DETAIL_CULL_M: float = 120.0
-const CULL_MARGIN_M: float = 14.0
+const CULL_MARGIN_M: float = 8.0
 const ACTIVE_DIST_M: float = 230.0
 const UPDATE_INTERVAL: float = 0.25
 
 const MIN_BLD_CLEARANCE: float = 1.25
+const MIN_HERO_CLEARANCE: float = 1.25
 const MIN_ROAD_CLEARANCE: float = 1.55
 
 ## Verified OSM road segments near both pod neighborhoods [ax, az, bx, bz, half_width_m]
@@ -54,21 +58,23 @@ const LOCAL_ROAD_SEGS: Array = [
 	[-147.9, 560.0, -147.9, 720.0, 4.8],
 ]
 
-## Rising kitchen-exhaust steam shader: ultra-soft wispy wind-curled steam, mirror-excluded!
+## Rising kitchen-exhaust steam shader: ultra-soft wispy wind-curled steam, mirror-excluded, strictly culled <= 90 m!
 const STEAM_SHADER: String = """
 shader_type spatial;
 render_mode blend_mix, unshaded, cull_disabled, depth_draw_never, shadows_disabled;
 
 uniform vec3 steam_tint : source_color = vec3(0.92, 0.90, 0.88);
-uniform vec3 warm_tint : source_color = vec3(1.0, 0.54, 0.56);
+uniform vec3 warm_tint : source_color = vec3(1.0, 0.68, 0.42);
 uniform float warm_mix = 0.25;
-uniform float opacity = 0.16;
+uniform float opacity = 0.14;
 uniform vec2 wind_drift = vec2(0.18, 0.06);
+uniform float fade_start_m = 66.0;
+uniform float fade_end_m = 90.0;
 
 float h21(vec2 p) {
-	p = fract(p * vec2(127.1, 311.7));
-	p += dot(p, p + 34.5);
-	return fract(p.x * p.y);
+	vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+	p3 += dot(p3, p3.yzx + 33.33);
+	return fract((p3.x + p3.y) * p3.z);
 }
 float vnoise(vec2 p) {
 	vec2 i = floor(p);
@@ -83,40 +89,100 @@ float vnoise(vec2 p) {
 
 varying float v_seed;
 varying float v_warm;
+varying float v_cam_dist;
 
 void vertex() {
 	v_seed = COLOR.r * 37.0;
 	v_warm = COLOR.g;
-	float h = 1.0 - UV.y;
-	float h_curve = pow(max(h, 0.0001), 1.25);
-	float curl_a = sin(TIME * 1.28 + h * 4.4 + v_seed) * 0.28 * h_curve;
-	float curl_b = cos(TIME * 0.88 + h * 6.8 - v_seed * 1.6) * 0.16 * h * h;
-	float flare = (UV.x - 0.5) * h * 0.85;
-	VERTEX.x += wind_drift.x * h_curve * 1.85 + curl_a + flare;
-	VERTEX.z += wind_drift.y * h_curve * 1.85 + curl_b;
+	vec3 wpos = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
+	v_cam_dist = distance(wpos, CAMERA_POSITION_WORLD);
+	if (v_cam_dist > fade_end_m + 2.0) {
+		VERTEX = vec3(0.0);
+	} else {
+		float h = 1.0 - UV.y;
+		float h_curve = pow(max(h, 0.0001), 1.28);
+		float curl_a = sin(TIME * 1.22 + h * 4.2 + v_seed) * 0.24 * h_curve;
+		float curl_b = cos(TIME * 0.84 + h * 6.4 - v_seed * 1.6) * 0.15 * h * h;
+		float flare = (UV.x - 0.5) * h * 0.92;
+		VERTEX.x += wind_drift.x * h_curve * 1.95 + curl_a + flare;
+		VERTEX.z += wind_drift.y * h_curve * 1.95 + curl_b;
+	}
 }
 
 void fragment() {
+	float dist_fade = 1.0 - smoothstep(fade_start_m, fade_end_m, v_cam_dist);
+	if (dist_fade <= 0.005) {
+		ALPHA = 0.0;
+		discard;
+	}
 	float h = 1.0 - UV.y;
 	float edge_x = clamp(1.0 - abs(UV.x * 2.0 - 1.0), 0.0, 1.0);
-	float t = TIME * (0.58 + 0.28 * v_warm);
+	float t = TIME * (0.54 + 0.26 * v_warm);
 	// Domain-warped 3-octave wispy culinary steam turbulence
-	vec2 p = vec2(UV.x * 2.6 + v_seed + sin(h * 3.8 - t * 0.7) * 0.28, h * 2.4 - t);
+	vec2 p = vec2(UV.x * 2.5 + v_seed + sin(h * 3.6 - t * 0.72) * 0.26, h * 2.35 - t);
 	float n1 = vnoise(p);
-	float n2 = vnoise(p * 2.15 + vec2(n1 * 0.85 - v_seed * 0.4, -t * 0.65));
-	float n3 = vnoise(p * 4.30 + vec2(v_seed * 0.3, -t * 1.15));
+	float n2 = vnoise(p * 2.15 + vec2(n1 * 0.82 - v_seed * 0.4, -t * 0.62));
+	float n3 = vnoise(p * 4.25 + vec2(v_seed * 0.3, -t * 1.10));
 	float plume = n1 * 0.52 + n2 * 0.33 + n3 * 0.15;
 
-	// Wide feathered edge falloff + soft bottom/top fade + Fresnel dissolve to eliminate crossed-quad bars!
-	float v_fade = smoothstep(0.0, 0.32, h) * (1.0 - smoothstep(0.36, 1.0, h));
-	float x_fade = pow(max(edge_x, 0.0001), 2.15);
+	// Soft collar emergence + feathered edge & Fresnel dissolve (eliminates crossed-quad bars!)
+	float v_fade = smoothstep(0.0, 0.26, h) * (1.0 - smoothstep(0.38, 1.0, h));
+	float x_fade = pow(max(edge_x, 0.0001), 2.25);
 	float ndv = abs(dot(normalize(NORMAL), normalize(VIEW)));
-	float view_soft = smoothstep(0.10, 0.64, ndv);
+	float view_soft = smoothstep(0.14, 0.66, ndv);
 
-	float wisp = smoothstep(0.30, 0.86, plume + (edge_x - 0.5) * 0.22) * v_fade * x_fade * view_soft;
-	vec3 col = mix(steam_tint, warm_tint, clamp(warm_mix + v_warm * (1.0 - h * 0.55), 0.0, 1.0));
+	float wisp = smoothstep(0.32, 0.86, plume + (edge_x - 0.5) * 0.20) * v_fade * x_fade * view_soft * dist_fade;
+	vec3 col = mix(steam_tint, warm_tint, clamp(warm_mix * (1.0 - h * 0.35) + v_warm * (1.0 - h * 0.52), 0.0, 1.0));
 	ALBEDO = col;
-	ALPHA = clamp(wisp * opacity * (1.0 + v_warm * 0.22), 0.0, 0.18);
+	ALPHA = clamp(wisp * opacity * (1.0 + v_warm * 0.20), 0.0, 0.16);
+}
+"""
+
+## Warm 2400K Edison string-light evening glow halo (billboard sprite per bulb, mirror-excluded, strictly <= 90 m!)
+const BULB_HALO_SHADER: String = """
+shader_type spatial;
+render_mode blend_add, unshaded, cull_disabled, depth_draw_never, shadows_disabled;
+
+uniform vec3 halo_color : source_color = vec3(1.0, 0.72, 0.34);
+uniform float halo_strength = 0.0;
+uniform float fade_start_m = 64.0;
+uniform float fade_end_m = 90.0;
+
+varying float v_phase;
+varying float v_cam_dist;
+
+void vertex() {
+	v_phase = INSTANCE_CUSTOM.x * 6.2831853;
+	vec3 center_w = (MODEL_MATRIX * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
+	v_cam_dist = distance(center_w, CAMERA_POSITION_WORLD);
+	if (halo_strength <= 0.005 || v_cam_dist > fade_end_m + 2.0) {
+		VERTEX = vec3(0.0);
+	} else {
+		// Camera-facing billboard quad in world space (Metal 4.0 & WebGL2 safe)
+		float breathe = 0.94 + 0.06 * sin(TIME * 2.1 + v_phase);
+		vec3 world_p = center_w + (INV_VIEW_MATRIX[0].xyz * VERTEX.x + INV_VIEW_MATRIX[1].xyz * VERTEX.y) * breathe;
+		VERTEX = (inverse(MODEL_MATRIX) * vec4(world_p, 1.0)).xyz;
+	}
+}
+
+void fragment() {
+	float dist_fade = 1.0 - smoothstep(fade_start_m, fade_end_m, v_cam_dist);
+	if (dist_fade <= 0.005 || halo_strength <= 0.005) {
+		ALPHA = 0.0;
+		discard;
+	}
+	vec2 q = UV * 2.0 - 1.0;
+	float r2 = dot(q, q);
+	if (r2 >= 1.0) {
+		ALPHA = 0.0;
+		discard;
+	}
+	float core = exp(-r2 * 8.5) * 0.55;
+	float corona = pow(max(1.0 - r2, 0.0001), 2.8) * 0.45;
+	float shimmer = 0.92 + 0.08 * sin(TIME * 3.4 + v_phase * 1.7);
+	float glow = (core + corona) * halo_strength * dist_fade * shimmer;
+	ALBEDO = halo_color;
+	ALPHA = clamp(glow, 0.0, 0.55);
 }
 """
 
@@ -126,6 +192,7 @@ var weather_ctrl: WeatherLightingController
 var pod_count: int = 0
 var cart_count: int = 0
 var min_building_clearance_m: float = 999.0
+var min_hero_clearance_m: float = 999.0
 var min_road_clearance_m: float = 999.0
 var cart_world_positions: Array[Vector3] = []
 var pod_stats: Dictionary = {}
@@ -133,6 +200,8 @@ var pod_stats: Dictionary = {}
 var _pod_centers: Array[Vector3] = []
 var _pod_lights: Array[OmniLight3D] = []
 var _pod_light_peaks: Array[float] = []
+var _pod_halo_nodes: Array[MultiMeshInstance3D] = []
+var _pod_steam_nodes: Array[MeshInstance3D] = []
 
 # Shared materials (minimizes draw calls & GPU state switches)
 var _mat_matte: StandardMaterial3D
@@ -142,6 +211,7 @@ var _mat_canopy_poly: StandardMaterial3D
 var _mat_slate: StandardMaterial3D
 var _mat_chalk_text: StandardMaterial3D
 var _mat_bulb: StandardMaterial3D
+var _mat_bulb_halo: ShaderMaterial
 var _mat_window_glow: StandardMaterial3D
 var _mat_ember_glow: StandardMaterial3D
 var _mat_slat_wood: StandardMaterial3D
@@ -149,13 +219,16 @@ var _neon_mats: Dictionary = {}            # color key -> StandardMaterial3D
 var _steam_mat: ShaderMaterial
 var _text_cache: Dictionary = {}
 
-# Local footprint & road obstacle caches (scoped to pod neighborhoods)
+# Local footprint, hero shell_cut & road obstacle caches (scoped to pod neighborhoods)
 var _blds: Array[Dictionary] = []
+var _hero_rects: Array[Rect2] = []
 var _roads: Array[Array] = []              # [Vector2 a, Vector2 b, float half_w]
 
 var _tick: float = 1.0
 var _last_night: float = -1.0
+var _last_evening: float = -1.0
 var _last_wet: float = -1.0
+var _last_wind: Vector2 = Vector2(999.0, 999.0)
 var _is_setup: bool = false
 
 
@@ -198,13 +271,15 @@ func setup(wd: WorldData, wx: WeatherLightingController = null, instances_dict: 
 		"chalkboards": total_chalkboards,
 		"steam_vents": total_steam_vents,
 		"min_building_clearance_m": snappedf(min_building_clearance_m, 0.01),
+		"min_hero_clearance_m": snappedf(min_hero_clearance_m, 0.01),
 		"min_road_clearance_m": snappedf(min_road_clearance_m, 0.01),
+		"evening_vfx_cull_m": BULB_CULL_M,
 	}
 
 	_sync_lighting(true)
-	print("  PortlandFoodCartPods: %d pods, %d carts, %d Edison bulbs, %d picnic tables, %d chalkboards, %d steam vents | min clear bld=%.2fm road=%.2fm" % [
+	print("  PortlandFoodCartPods: %d pods, %d carts, %d Edison bulbs, %d picnic tables, %d chalkboards, %d steam vents | min clear bld=%.2fm hero=%.2fm road=%.2fm" % [
 		pod_count, cart_count, total_bulbs, total_tables, total_chalkboards, total_steam_vents,
-		min_building_clearance_m, min_road_clearance_m])
+		min_building_clearance_m, min_hero_clearance_m, min_road_clearance_m])
 
 
 func get_pod_centers() -> Array[Vector3]:
@@ -415,6 +490,28 @@ func _collect_local_obstacles(instances_dict: Dictionary) -> void:
 				if _near_any_pod_zone((a + b) * 0.5, 140.0):
 					_roads.append([a, b, hw_w])
 
+	# Hero landmark shell_cut footprints (zero overlap with hero plazas, stairs, doorways, or buildings!)
+	_hero_rects.clear()
+	var seen_hero: Dictionary = {}
+	for hspec: Dictionary in PortlandV16HeroLandmarks.HERO_SPECS:
+		var cuts_all: Array[Rect2] = []
+		if hspec.has("shell_cuts") and hspec["shell_cuts"] is Array:
+			for rv: Variant in (hspec["shell_cuts"] as Array):
+				if rv is Rect2:
+					cuts_all.append(rv as Rect2)
+		if hspec.has("shell_cut") and hspec["shell_cut"] is Rect2:
+			cuts_all.append(hspec["shell_cut"] as Rect2)
+		for hr: Rect2 in cuts_all:
+			if hr.size.x <= 0.0 or hr.size.y <= 0.0:
+				continue
+			if not _near_any_pod_zone(hr.get_center(), 90.0 + maxf(hr.size.x, hr.size.y) * 0.5):
+				continue
+			var hk := "%.2f,%.2f,%.2f,%.2f" % [hr.position.x, hr.position.y, hr.size.x, hr.size.y]
+			if seen_hero.has(hk):
+				continue
+			seen_hero[hk] = true
+			_hero_rects.append(hr)
+
 	# Building OBBs + walkin_colliders from instances_dict or sim_v4_instances.json
 	var inst := instances_dict
 	if inst.is_empty():
@@ -477,12 +574,38 @@ func _road_edge_clearance(p: Vector2) -> float:
 	return best
 
 
+func _hero_clearance(p: Vector2) -> float:
+	var best := 999.0
+	for r: Rect2 in _hero_rects:
+		var dx := maxf(r.position.x - p.x, p.x - r.end.x)
+		var dz := maxf(r.position.y - p.y, p.y - r.end.y)
+		var dist := maxf(dx, dz) if (dx <= 0.0 and dz <= 0.0) else Vector2(maxf(dx, 0.0), maxf(dz, 0.0)).length()
+		if dist < best:
+			best = dist
+	return best
+
+
+func _box_hero_margin(center: Vector2, half_ext: Vector2, yaw: float) -> float:
+	var c := cos(yaw)
+	var s := sin(yaw)
+	var ux := Vector2(c, -s)
+	var uz := Vector2(s, c)
+	var mh := 999.0
+	for sx: float in [-1.0, 0.0, 1.0]:
+		for sz: float in [-1.0, 0.0, 1.0]:
+			var pt := center + ux * (sx * half_ext.x) + uz * (sz * half_ext.y)
+			mh = minf(mh, _hero_clearance(pt))
+	return mh
+
+
 func _verify_and_nudge_box(center: Vector2, half_ext: Vector2, yaw: float) -> Vector2:
-	## Checks all 4 corners + center against buildings & road edges; nudges inward if needed.
+	## Checks all 4 corners + center against buildings, hero shell_cuts & road edges; nudges inward if needed.
 	var best_pos := center
 	var best_margin := _box_min_margin(center, half_ext, yaw)
-	if best_margin.x >= MIN_BLD_CLEARANCE and best_margin.y >= MIN_ROAD_CLEARANCE:
+	var best_hero := _box_hero_margin(center, half_ext, yaw)
+	if best_margin.x >= MIN_BLD_CLEARANCE and best_margin.y >= MIN_ROAD_CLEARANCE and best_hero >= MIN_HERO_CLEARANCE:
 		min_building_clearance_m = minf(min_building_clearance_m, best_margin.x)
+		min_hero_clearance_m = minf(min_hero_clearance_m, best_hero)
 		min_road_clearance_m = minf(min_road_clearance_m, best_margin.y)
 		return center
 
@@ -493,15 +616,19 @@ func _verify_and_nudge_box(center: Vector2, half_ext: Vector2, yaw: float) -> Ve
 			var ang := float(k) * (TAU / 8.0)
 			var cand := center + Vector2(cos(ang), sin(ang)) * step
 			var m := _box_min_margin(cand, half_ext, yaw)
-			if m.x >= MIN_BLD_CLEARANCE and m.y >= MIN_ROAD_CLEARANCE:
+			var mh := _box_hero_margin(cand, half_ext, yaw)
+			if m.x >= MIN_BLD_CLEARANCE and m.y >= MIN_ROAD_CLEARANCE and mh >= MIN_HERO_CLEARANCE:
 				min_building_clearance_m = minf(min_building_clearance_m, m.x)
+				min_hero_clearance_m = minf(min_hero_clearance_m, mh)
 				min_road_clearance_m = minf(min_road_clearance_m, m.y)
 				return cand
-			if minf(m.x, m.y) > minf(best_margin.x, best_margin.y):
+			if minf(minf(m.x, m.y), mh) > minf(minf(best_margin.x, best_margin.y), best_hero):
 				best_margin = m
+				best_hero = mh
 				best_pos = cand
 
 	min_building_clearance_m = minf(min_building_clearance_m, best_margin.x)
+	min_hero_clearance_m = minf(min_hero_clearance_m, best_hero)
 	min_road_clearance_m = minf(min_road_clearance_m, best_margin.y)
 	return best_pos
 
@@ -566,10 +693,19 @@ func _build_shared_materials() -> void:
 	_mat_bulb = StandardMaterial3D.new()
 	_mat_bulb.resource_name = "FoodPod_EdisonBulb"
 	_mat_bulb.albedo_color = Color(1.0, 0.88, 0.62)
-	_mat_bulb.roughness = 0.18
+	_mat_bulb.roughness = 0.16
 	_mat_bulb.emission_enabled = true
-	_mat_bulb.emission = Color(1.0, 0.74, 0.34)
+	_mat_bulb.emission = Color(1.0, 0.72, 0.30)
 	_mat_bulb.emission_energy_multiplier = 0.45
+
+	var hsh := Shader.new()
+	hsh.code = BULB_HALO_SHADER
+	_mat_bulb_halo = ShaderMaterial.new()
+	_mat_bulb_halo.shader = hsh
+	_mat_bulb_halo.set_shader_parameter("halo_color", Color(1.0, 0.72, 0.34))
+	_mat_bulb_halo.set_shader_parameter("halo_strength", 0.0)
+	_mat_bulb_halo.set_shader_parameter("fade_start_m", 64.0)
+	_mat_bulb_halo.set_shader_parameter("fade_end_m", HALO_CULL_M)
 
 	_mat_window_glow = StandardMaterial3D.new()
 	_mat_window_glow.resource_name = "FoodPod_ServingWindowGlow"
@@ -614,9 +750,11 @@ func _build_shared_materials() -> void:
 	_steam_mat = ShaderMaterial.new()
 	_steam_mat.shader = sh
 	_steam_mat.set_shader_parameter("steam_tint", Color(0.92, 0.90, 0.88))
-	_steam_mat.set_shader_parameter("warm_tint", Color(1.0, 0.56, 0.52))
-	_steam_mat.set_shader_parameter("warm_mix", 0.24)
-	_steam_mat.set_shader_parameter("opacity", 0.15)
+	_steam_mat.set_shader_parameter("warm_tint", Color(1.0, 0.68, 0.42))
+	_steam_mat.set_shader_parameter("warm_mix", 0.22)
+	_steam_mat.set_shader_parameter("opacity", 0.13)
+	_steam_mat.set_shader_parameter("fade_start_m", 66.0)
+	_steam_mat.set_shader_parameter("fade_end_m", STEAM_CULL_M)
 
 
 # ---------------------------------------------------------------------------------------
@@ -731,7 +869,7 @@ func _build_pod(spec: Dictionary) -> Dictionary:
 	# G. Catenary Edison Bulb String Lights crisscrossing between arch, shelter & all 4 carts!
 	_add_catenary_strings(arch_anchors, shelter_anchors, cart_anchors, st_detail_matte, bulb_positions)
 
-	# Commit batched static meshes (strict distance culling, zero shadow waste on micro-details!)
+	# Commit batched static meshes (strict distance culling, zero shadow waste on micro-details & steam!)
 	_commit_mesh(pod_root, "Structures_Matte", st_matte, _mat_matte, VISUAL_LAYER, POD_CULL_M, true)
 	_commit_mesh(pod_root, "Courtyard_GroundPad", st_pad, _mat_ground_pad, VISUAL_LAYER, POD_CULL_M, false)
 	_commit_mesh(pod_root, "Structures_Metal", st_metal, _mat_metal, VISUAL_LAYER, POD_CULL_M, false)
@@ -741,13 +879,15 @@ func _build_pod(spec: Dictionary) -> Dictionary:
 	_commit_mesh(pod_root, "MicroDetails_Matte", st_detail_matte, _mat_matte, VISUAL_LAYER, DETAIL_CULL_M, false)
 	_commit_mesh(pod_root, "Chalkboard_Slates", st_detail_slate, _mat_slate, VISUAL_LAYER, DETAIL_CULL_M, false)
 	_commit_mesh(pod_root, "Chalkboard_Text", st_chalk_txt, _mat_chalk_text, VISUAL_LAYER, DETAIL_CULL_M, false)
-	_commit_mesh(pod_root, "Kitchen_Steam_Wisps", st_steam, _steam_mat, STEAM_LAYER, DETAIL_CULL_M, false)
+	var steam_mi := _commit_mesh(pod_root, "Kitchen_Steam_Wisps", st_steam, _steam_mat, STEAM_LAYER, STEAM_CULL_M, false)
+	_pod_steam_nodes.append(steam_mi)
 
 	for k: String in _neon_mats:
 		_commit_mesh(pod_root, "Neon_Headers_" + k, st_neons[k] as SurfaceTool, _neon_mats[k] as Material, VISUAL_LAYER, POD_CULL_M, false)
 		_commit_mesh(pod_root, "Neon_Menus_" + k, st_menu_neons[k] as SurfaceTool, _neon_mats[k] as Material, VISUAL_LAYER, DETAIL_CULL_M, false)
 
-	# MultiMesh for Edison Bulbs (1 draw call per pod!)
+	# MultiMesh for Edison Bulbs + Soft Warm Evening Glow Halos (strictly culled <= 90 m, 0 shadow casters!)
+	var halo_mmi: MultiMeshInstance3D = null
 	if not bulb_positions.is_empty():
 		var bulb_mesh := SphereMesh.new()
 		bulb_mesh.radius = 0.048
@@ -770,6 +910,29 @@ func _build_pod(spec: Dictionary) -> Dictionary:
 		mmi.visibility_range_end_margin = CULL_MARGIN_M
 		pod_root.add_child(mmi)
 
+		# Soft warm tungsten string-light evening halo sprites (Layer 4 mirror-excluded, hidden midday & > 90 m!)
+		var halo_quad := QuadMesh.new()
+		halo_quad.size = Vector2(0.46, 0.46)
+		halo_quad.material = _mat_bulb_halo
+		var hmm := MultiMesh.new()
+		hmm.transform_format = MultiMesh.TRANSFORM_3D
+		hmm.use_custom_data = true
+		hmm.mesh = halo_quad
+		hmm.instance_count = bulb_positions.size()
+		for i in range(bulb_positions.size()):
+			hmm.set_instance_transform(i, Transform3D(Basis.IDENTITY, bulb_positions[i]))
+			hmm.set_instance_custom_data(i, Color(fposmod(float(i) * 0.3719, 1.0), 0.0, 0.0, 0.0))
+		halo_mmi = MultiMeshInstance3D.new()
+		halo_mmi.name = "Edison_Halos_MM"
+		halo_mmi.multimesh = hmm
+		halo_mmi.layers = STEAM_LAYER
+		halo_mmi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		halo_mmi.visibility_range_end = HALO_CULL_M
+		halo_mmi.visibility_range_end_margin = CULL_MARGIN_M
+		halo_mmi.visible = false
+		pod_root.add_child(halo_mmi)
+	_pod_halo_nodes.append(halo_mmi)
+
 	# MultiMesh for Wooden Picnic Table Slats (1 draw call per pod!)
 	if not slat_transforms.is_empty():
 		var slat_mesh := BoxMesh.new()
@@ -790,7 +953,7 @@ func _build_pod(spec: Dictionary) -> Dictionary:
 		smmi.visibility_range_end_margin = CULL_MARGIN_M
 		pod_root.add_child(smmi)
 
-	# Max 1 Shadowless Ambiance OmniLight3D per pod (hidden by day, culled at 120 m!)
+	# Max 1 Shadowless Ambiance OmniLight3D per pod (hidden midday & strictly culled <= 90 m!)
 	var lp2: Vector2 = spec["light_pos"]
 	var light := OmniLight3D.new()
 	light.name = String(spec["id"]) + "_AmbianceLight"
@@ -801,8 +964,8 @@ func _build_pod(spec: Dictionary) -> Dictionary:
 	light.omni_attenuation = 1.35
 	light.shadow_enabled = false
 	light.distance_fade_enabled = true
-	light.distance_fade_begin = 80.0
-	light.distance_fade_length = 40.0        # Completely faded out by 120 m!
+	light.distance_fade_begin = 60.0
+	light.distance_fade_length = 30.0        # Completely faded out by 90 m!
 	light.visible = false
 	pod_root.add_child(light)
 	_pod_lights.append(light)
@@ -916,13 +1079,15 @@ func _build_food_cart(
 		_add_box(st_det_slate, menu_p, Vector3(0.84, 0.68, 0.05), b, Color(0.08, 0.09, 0.10))
 		_append_text_mesh(st_neon_menu, String(cspec["menu"]), 0.085, 0.74, Transform3D(b, menu_p + b * Vector3(0.0, 0.0, 0.035)))
 
-	# Optional freestanding wooden Chalkboard A-Frame menu beside cart front (Division Night Market!)
+	# Optional freestanding wooden Chalkboard A-Frame menu beside cart front (hero-footprint checked!)
 	if bool(cspec.get("chalkboard", false)):
 		var cb_p := local_base + b * Vector3(-win_w * 0.5 - 0.52, 0.0, front_z + 0.62)
-		var cb_b := b * Basis(Vector3.UP, deg_to_rad(14.0))
-		_build_chalkboard_aframe(cb_p, cb_b, String(cspec.get("chalk", "DAILY\nSPECIALS")), st_det_matte, st_det_slate, st_chalk)
+		var cb_world := Vector2(origin.x + cb_p.x, origin.z + cb_p.z)
+		if _hero_clearance(cb_world) >= 0.85:
+			var cb_b := b * Basis(Vector3.UP, deg_to_rad(14.0))
+			_build_chalkboard_aframe(cb_p, cb_b, String(cspec.get("chalk", "DAILY\nSPECIALS")), st_det_matte, st_det_slate, st_chalk)
 
-	# Roof stainless exhaust hood / wood-fired chimney + rising wisps of kitchen exhaust steam (Layer 4!)
+	# Roof stainless exhaust hood / wood-fired chimney + subtle vent-hood steam wisps (Layer 4, <= 90 m cull!)
 	var vent_x := -cart_len * 0.22 if style == "oven" else cart_len * 0.24
 	var vent_h := 0.88 if style == "oven" else 0.42
 	var vent_pos := local_base + b * Vector3(vent_x, cart_h + 0.08, -cart_dep * 0.12)
@@ -933,7 +1098,10 @@ func _build_food_cart(
 		_add_box(st_metal, vent_pos + Vector3(0.0, vent_h * 0.5, 0.0), Vector3(0.68, vent_h, 0.56), b, Color(0.76, 0.78, 0.80))
 		_add_box(st_metal, vent_pos + Vector3(0.0, vent_h + 0.06, 0.0), Vector3(0.80, 0.07, 0.68), b, Color(0.64, 0.66, 0.68))
 
-	_add_steam_plume(st_steam, vent_pos + Vector3(0.0, vent_h + 0.10, 0.0), 1.48, 2.55, float(seed_idx) * 0.13, 0.18)
+	_add_steam_plume(st_steam, vent_pos + Vector3(0.0, vent_h + 0.08, 0.0), 1.32, 2.35, float(seed_idx) * 0.13, 0.22)
+	# Subtle secondary warm cooking wisp from the stainless vent louver right above the serving awning (same draw call!)
+	var louver_pos := local_base + b * Vector3(vent_x * 0.45, cart_h - 0.10, front_z + 0.22)
+	_add_steam_plume(st_steam, louver_pos, 0.74, 1.35, float(seed_idx) * 0.27 + 0.41, 0.36)
 
 	# Solid Layer-5 box collider covering cart body
 	_add_box_collider(collider, local_base + b * Vector3(0.0, cart_h * 0.5, 0.0), Vector3(cart_len, cart_h, cart_dep), b)
@@ -1160,31 +1328,88 @@ func _add_catenary_strings(
 
 
 # ---------------------------------------------------------------------------------------
-# 6. LIGHTING & NIGHT-FACTOR SYNC
+# 6. LIGHTING, EVENING STRING-LIGHT GLOW, LIVE WIND STEAM & <= 90 M CULL SYNC
 # ---------------------------------------------------------------------------------------
+func _camera_position() -> Vector3:
+	if not is_inside_tree():
+		return Vector3.ZERO
+	var cam := get_viewport().get_camera_3d()
+	return cam.global_position if cam else Vector3.ZERO
+
+
+func _sample_live_wind() -> Vector3:
+	if is_instance_valid(weather_ctrl):
+		if weather_ctrl.has_method("get_live_wind_vector"):
+			var v: Variant = weather_ctrl.call("get_live_wind_vector")
+			if v is Vector3:
+				return v as Vector3
+		var a := deg_to_rad(weather_ctrl.wind_dir_deg + 180.0)
+		var mps := maxf(weather_ctrl.wind_speed_mph, 0.0) * 0.44704
+		return Vector3(sin(a) * mps, 0.0, -cos(a) * mps)
+	return Vector3(1.2, 0.0, -1.6)
+
+
 func _sync_lighting(force: bool) -> void:
 	var night := 0.0
 	var rain := 0.0
 	var road_wet := 0.0
+	var tod := 15.0
+	var clouds := 0.25
 	var wind_dir := Vector2(0.18, 0.06)
 	if is_instance_valid(weather_ctrl):
 		night = clampf(weather_ctrl.night_factor, 0.0, 1.0)
 		rain = clampf(weather_ctrl.rain_intensity, 0.0, 1.0)
 		road_wet = clampf(weather_ctrl.road_wetness, 0.0, 1.0)
+		tod = weather_ctrl.time_of_day
+		clouds = clampf(weather_ctrl.cloud_cover, 0.0, 1.0)
 		if weather_ctrl.weather == WeatherLightingController.Weather.RAIN:
 			rain = maxf(rain, 0.65)
 			road_wet = maxf(road_wet, 0.82)
-		var a := deg_to_rad(weather_ctrl.wind_dir_deg + 180.0)
-		var spd := clampf(weather_ctrl.wind_speed_mph * 0.04, 0.08, 0.65)
-		wind_dir = Vector2(sin(a), -cos(a)) * spd
+		var wv := _sample_live_wind()
+		var hz := Vector2(wv.x, wv.z)
+		var spd := clampf(hz.length() * 0.095, 0.08, 0.72)
+		wind_dir = (hz.normalized() * spd) if hz.length_squared() > 0.0001 else Vector2(0.18, 0.06)
+
+	# Warm evening string-light glow ramps gently at golden hour / dusk & damp Portland overcast, blazing warmly at night!
+	var dusk_w := smoothstep(16.6, 19.3, tod) * (1.0 - smoothstep(23.5, 24.0, tod))
+	var dawn_w := 1.0 - smoothstep(5.4, 8.0, tod)
+	var overcast_w := clampf(rain * 0.42 + maxf(clouds - 0.65, 0.0) * 0.55, 0.0, 0.48)
+	var evening_glow := clampf(maxf(night, maxf(maxf(dusk_w * 0.72, dawn_w * 0.58), overcast_w)), 0.0, 1.0)
 
 	var wet_t := 0.0
 	if rain > 0.15 or road_wet > 0.35:
 		wet_t = clampf(maxf(smoothstep(0.15, 0.55, rain), smoothstep(0.35, 0.72, road_wet)), 0.0, 1.0)
 
-	if not force and absf(night - _last_night) < 0.015 and absf(wet_t - _last_wet) < 0.015:
+	# Strict <= 90 m per-pod distance culling for steam wisps, warm Edison halos & ambiance lights (0 ms away!)
+	var cam_pos := _camera_position()
+	var any_near_90 := false
+	var light_on_global := evening_glow > 0.14
+	var halo_on_global := evening_glow > 0.08
+	for i in range(_pod_centers.size()):
+		var d := cam_pos.distance_to(_pod_centers[i])
+		var near_90 := d <= BULB_CULL_M
+		if near_90:
+			any_near_90 = true
+		if i < _pod_steam_nodes.size() and _pod_steam_nodes[i] != null:
+			_pod_steam_nodes[i].visible = d <= STEAM_CULL_M
+		if i < _pod_halo_nodes.size() and _pod_halo_nodes[i] != null:
+			_pod_halo_nodes[i].visible = halo_on_global and (d <= HALO_CULL_M)
+		if i < _pod_lights.size() and _pod_lights[i] != null:
+			var l := _pod_lights[i]
+			var show_l := light_on_global and (d <= LIGHT_CULL_M)
+			l.visible = show_l
+			if show_l:
+				var dist_fade := 1.0 - smoothstep(60.0, LIGHT_CULL_M, d)
+				l.light_energy = _pod_light_peaks[i] * smoothstep(0.14, 0.90, evening_glow) * dist_fade
+
+	if any_near_90 and _steam_mat != null and (force or wind_dir.distance_squared_to(_last_wind) > 0.0004):
+		_last_wind = wind_dir
+		_steam_mat.set_shader_parameter("wind_drift", wind_dir)
+
+	if not force and absf(night - _last_night) < 0.015 and absf(evening_glow - _last_evening) < 0.015 and absf(wet_t - _last_wet) < 0.015:
 		return
 	_last_night = night
+	_last_evening = evening_glow
 	_last_wet = wet_t
 
 	# Wet-reactive Cyberpunk courtyard ground pad (matte dry gravel -> sleek reflective wet slate!)
@@ -1195,28 +1420,25 @@ func _sync_lighting(force: bool) -> void:
 		_mat_ground_pad.roughness = lerpf(0.78, 0.08, wet_t)
 		_mat_ground_pad.metallic = lerpf(0.04, 0.18, wet_t)
 
-	# Subtle daylight signage -> blazing cyberpunk amber/magenta/teal glow at dusk & night!
+	# Subtle daylight signage -> warm evening string-light glow -> blazing cyberpunk amber/magenta/teal night!
 	for k: String in _neon_mats:
 		var m: StandardMaterial3D = _neon_mats[k]
-		m.emission_energy_multiplier = lerpf(0.38, 4.40, night)
-	_mat_bulb.emission_energy_multiplier = lerpf(0.25, 5.40, night)
-	_mat_window_glow.emission_energy_multiplier = lerpf(0.22, 2.25, night)
-	_mat_ember_glow.emission_energy_multiplier = lerpf(1.10, 4.60, night)
-	_mat_chalk_text.emission_energy_multiplier = lerpf(0.10, 0.85, night)
+		m.emission_energy_multiplier = lerpf(0.36, 4.35, maxf(night, evening_glow * 0.65))
+	_mat_bulb.emission = Color(1.0, 0.78, 0.42).lerp(Color(1.0, 0.68, 0.26), evening_glow)
+	_mat_bulb.emission_energy_multiplier = lerpf(0.22, 5.10, evening_glow)
+	if _mat_bulb_halo != null:
+		_mat_bulb_halo.set_shader_parameter("halo_color", Color(1.0, 0.76, 0.38).lerp(Color(1.0, 0.64, 0.26), night))
+		_mat_bulb_halo.set_shader_parameter("halo_strength", smoothstep(0.08, 0.92, evening_glow) * lerpf(0.42, 0.78, night))
+	_mat_window_glow.emission_energy_multiplier = lerpf(0.22, 2.30, evening_glow)
+	_mat_ember_glow.emission_energy_multiplier = lerpf(1.10, 4.60, maxf(night, evening_glow * 0.75))
+	_mat_chalk_text.emission_energy_multiplier = lerpf(0.10, 0.85, evening_glow)
 
 	if _steam_mat != null:
-		var steam_warm := Color(1.0, 0.74, 0.46).lerp(Color(1.0, 0.50, 0.58), night)
+		var steam_warm := Color(1.0, 0.78, 0.48).lerp(Color(1.0, 0.56, 0.44), night)
 		_steam_mat.set_shader_parameter("warm_tint", steam_warm)
-		_steam_mat.set_shader_parameter("warm_mix", lerpf(0.16, 0.68, night))
-		_steam_mat.set_shader_parameter("opacity", lerpf(0.13, 0.18, night))
+		_steam_mat.set_shader_parameter("warm_mix", lerpf(0.16, 0.64, evening_glow))
+		_steam_mat.set_shader_parameter("opacity", lerpf(0.10, 0.15, maxf(evening_glow, rain * 0.65)))
 		_steam_mat.set_shader_parameter("wind_drift", wind_dir)
-
-	var light_on := night > 0.05
-	for i in range(_pod_lights.size()):
-		var l := _pod_lights[i]
-		l.visible = light_on
-		if light_on:
-			l.light_energy = _pod_light_peaks[i] * smoothstep(0.05, 0.85, night)
 
 
 # ---------------------------------------------------------------------------------------
@@ -1225,10 +1447,10 @@ func _sync_lighting(force: bool) -> void:
 func _commit_mesh(
 	parent: Node3D, node_name: String, st: SurfaceTool, mat: Material,
 	layer_mask: int, cull_end: float, casts_shadow: bool
-) -> void:
+) -> MeshInstance3D:
 	var mesh := st.commit()
 	if mesh == null or mesh.get_surface_count() == 0:
-		return
+		return null
 	mesh.surface_set_material(0, mat)
 	var mi := MeshInstance3D.new()
 	mi.name = node_name
@@ -1238,6 +1460,7 @@ func _commit_mesh(
 	mi.visibility_range_end = cull_end
 	mi.visibility_range_end_margin = CULL_MARGIN_M
 	parent.add_child(mi)
+	return mi
 
 
 func _add_box_collider(body: StaticBody3D, pos: Vector3, size: Vector3, rot: Basis) -> void:

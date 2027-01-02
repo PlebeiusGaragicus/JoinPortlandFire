@@ -19,15 +19,30 @@ const GREEN_WAVE_MPS := 11.2          # 25 mph progression, northbound and eastb
 
 const DEDUPE_RADIUS_M := 18.0
 const ST9_SIGNAL_Z := -14.0
-const RIGGED_INTERSECTIONS := 22      # nearest official intersections with 3D heads, in addition to Station 9
+const RIGGED_INTERSECTIONS := 40      # cover all official FMA 09 intersections (incl. Hawthorne, Chavez, Belmont, Division, Stark, Burnside)
 const RIG_CULL_M := 380.0
+const SIGNAL_SHADOW_ON_M := 100.0     # cast mast-arm shadows within 100 m...
+const SIGNAL_SHADOW_OFF_M := 112.0    # ...and disable shadows beyond 112 m (<= 115 m 60-FPS shadow budget)
+const SIGNAL_SHADOW_STRIDE := 12      # physics ticks between amortized shadow LOD updates
 
 const SIGNAL_NEAR_M := 4.0
-const SIGNAL_FAR_M := 22.0
+const SIGNAL_FAR_M := 28.0
 const SIGNAL_LATERAL_M := 7.5
 const STOP_LINE_M := 7.5              # closer than this the vehicle is already in the intersection: clear it
 const HUD_RANGE_M := 65.0
 const HUD_LATERAL_M := 12.0           # wider than AI corridor: Engine 9 may straddle or oppose lanes
+
+# Authentic PBOT Opticom IR emergency traffic-signal preemption parameters
+const OPTICOM_APPROACH_RANGE_M := 140.0   # forward Code-3 corridor acquisition range (140 m along Portland arterials)
+const OPTICOM_MIN_SPEED_MPS := 1.0        # Engine 9 speed threshold for active corridor preemption
+const OPTICOM_CORRIDOR_LATERAL_M := 26.0  # corridor width so parallel streets do not false-preempt
+const OPTICOM_ARTERIAL_LATERAL_M := 34.0  # extra tolerance for curved priority arterials (Chavez, Division, Burnside)
+const OPTICOM_CLEAR_PAST_M := 22.0        # hold solid GREEN until Engine 9 fully clears the intersection
+const OPTICOM_YELLOW_S := 2.4             # PBOT short preemption amber to clear cross-street traffic
+const OPTICOM_ALL_RED_S := 1.8            # mandatory 1.8 s all-red safety clearance before granting Engine 9 green
+const OPTICOM_HOLD_EXTEND_S := 2.2        # grace hold if Engine 9 momentarily slows while entering/clearing
+const OPTICOM_ST9_APRON_RANGE_M := 36.0   # Station 9 bay-exit crosswalk preemption pickup radius
+const OPTICOM_ARTERIAL_KEYWORDS: Array[String] = ["HAWTHORNE", "CHAVEZ", "39TH", "BELMONT", "DIVISION", "STARK", "BURNSIDE"]
 
 const GRID_CELL_M := 32.0             # must be >= the longest gridded look-ahead (26 m bus stop query)
 const STREET_SNAP_M := 16.0           # a bus stop further than this from known streets has no known axis
@@ -58,6 +73,7 @@ const VISOR_OUTER_R := 0.165
 class SignalRig:
 	var axis: int = Axis.NS
 	var shown_state: int = -1
+	var pole_mesh: MeshInstance3D
 	var lenses: Array[MeshInstance3D] = []   # indexed by LightState
 	var opticom_lamp: MeshInstance3D
 	var road_glow: SpotLight3D
@@ -67,11 +83,17 @@ class IntersectionSignal:
 	var id: int = -1
 	var pos: Vector3 = Vector3.ZERO
 	var is_station9: bool = false
+	var arterial_tags: PackedStringArray = PackedStringArray()
+	var is_priority_arterial: bool = false
 	var offset_s: float = 0.0
 	var phase: int = Phase.NS_GREEN
 	var phase_t: float = 0.0
 	var mode: int = Mode.COORDINATED
 	var served_axis: int = Axis.NS
+	var preempt_hold_t: float = 0.0
+	var preempt_clearing: bool = false
+	var preempt_all_red: bool = false
+	var shadows_on: bool = true
 	var rigs: Array[SignalRig] = []
 	var opticom_light: OmniLight3D
 
@@ -88,8 +110,8 @@ class IntersectionSignal:
 var world_data: WorldData
 var engine9_ref: Engine9Controller
 
-## Opticom detection radius around each intersection.
-var opticom_range_m: float = 80.0
+## Opticom detection radius around each intersection (forward Code-3 approach extends to OPTICOM_APPROACH_RANGE_M = 140 m).
+var opticom_range_m: float = 140.0
 ## Real emitters cut out when the parking brake is set. Set true so a parked, undriven Engine 9 with its
 ## strobes left on does not hold nearby signals indefinitely.
 var inhibit_opticom_when_parked: bool = false
@@ -100,6 +122,7 @@ var bus_stop_positions: PackedVector3Array = PackedVector3Array()
 
 var _clock: float = 0.0
 var _e9_axis: int = Axis.NS
+var _shadow_tick: int = 0
 
 var _signal_xz: PackedVector2Array = PackedVector2Array()
 var _stop_xz: PackedVector2Array = PackedVector2Array()
@@ -241,6 +264,8 @@ func _add_intersection(p: Vector3, station9: bool, chavez_x: float) -> void:
 	sig.id = intersections.size()
 	sig.pos = p
 	sig.is_station9 = station9
+	sig.arterial_tags = _classify_opticom_arterials(p, chavez_x, station9)
+	sig.is_priority_arterial = not sig.arterial_tags.is_empty()
 	# Green arrives later the further north (-Z) or east (+X) the intersection is. Chavez drifts a few
 	# metres in X along its length, so its own corridor is timed on Z alone.
 	var travel_m := ST9_SIGNAL_Z - p.z
@@ -249,6 +274,50 @@ func _add_intersection(p: Vector3, station9: bool, chavez_x: float) -> void:
 	sig.offset_s = fposmod(travel_m / GREEN_WAVE_MPS, CYCLE_SECONDS)
 	intersections.append(sig)
 	_signal_xz.append(xz)
+
+
+func _classify_opticom_arterials(p: Vector3, chavez_x: float, is_st9: bool = false, use_world_lookup: bool = true) -> PackedStringArray:
+	## Identifies which official Portland FMA 09 Opticom corridors serve this coordinate:
+	## SE Hawthorne Blvd, SE Cesar E Chavez Blvd (39th Ave), SE Belmont St, SE Division St, SE Stark St, or E Burnside St.
+	var tags := PackedStringArray()
+	if is_st9 or (absf(p.x - chavez_x) <= 34.0 and p.z >= -1600.0 and p.z <= 1560.0):
+		tags.append("SE CESAR E CHAVEZ BLVD")
+	if absf(p.z + 157.0) <= 24.0:
+		tags.append("SE HAWTHORNE BLVD")
+	if absf(p.z + 652.0) <= 24.0:
+		tags.append("SE BELMONT ST")
+	if p.z >= 578.0 and p.z <= 665.0:
+		tags.append("SE DIVISION ST")
+	if absf(p.z + 962.0) <= 20.0:
+		tags.append("SE STARK ST")
+	if p.z >= -1455.0 and p.z <= -1350.0:
+		tags.append("E BURNSIDE ST")
+	if use_world_lookup and world_data != null and world_data.has_method("get_intersection_street_pair"):
+		var pair: Array[String] = world_data.get_intersection_street_pair(p.x, p.z)
+		for st_name in pair:
+			var up := st_name.to_upper()
+			if ("HAWTHORNE" in up) and not tags.has("SE HAWTHORNE BLVD"):
+				tags.append("SE HAWTHORNE BLVD")
+			elif (("CHAVEZ" in up) or ("39TH" in up)) and not tags.has("SE CESAR E CHAVEZ BLVD"):
+				tags.append("SE CESAR E CHAVEZ BLVD")
+			elif ("BELMONT" in up) and not tags.has("SE BELMONT ST"):
+				tags.append("SE BELMONT ST")
+			elif ("DIVISION" in up) and not tags.has("SE DIVISION ST"):
+				tags.append("SE DIVISION ST")
+			elif ("STARK" in up) and not tags.has("SE STARK ST"):
+				tags.append("SE STARK ST")
+			elif ("BURNSIDE" in up) and not tags.has("E BURNSIDE ST"):
+				tags.append("E BURNSIDE ST")
+	return tags
+
+
+static func _shares_arterial(a: PackedStringArray, b: PackedStringArray) -> bool:
+	if a.is_empty() or b.is_empty():
+		return false
+	for tag in a:
+		if b.has(tag):
+			return true
+	return false
 
 
 # --- Bus stop street matching ------------------------------------------------------------------------
@@ -292,28 +361,111 @@ func _physics_process(delta: float) -> void:
 	_clock += delta
 	_step_signals(delta)
 	_update_visuals()
+	_shadow_tick += 1
+	if _shadow_tick % SIGNAL_SHADOW_STRIDE == 0:
+		_update_rig_shadow_lod()
 
 
 func _step_signals(delta: float) -> void:
+	var has_e9 := engine9_ref != null and is_instance_valid(engine9_ref) and engine9_ref.is_inside_tree()
 	var requesting := _is_opticom_active()
 	var e9_xz := Vector2.ZERO
-	if requesting:
+	var e9_dir := Vector2(0.0, -1.0)
+	var e9_right := Vector2(1.0, 0.0)
+	var e9_speed := 0.0
+	var e9_driven := false
+	var e9_siren := false
+	var e9_parked_brake := false
+	var e9_arterials := PackedStringArray()
+	var corridor_approaching := false
+	var approach_range := maxf(opticom_range_m, OPTICOM_APPROACH_RANGE_M)
+	var chavez_x := world_data.chavez_x if world_data != null else -36.03
+	if has_e9:
 		var ep := engine9_ref.global_position
 		e9_xz = Vector2(ep.x, ep.z)
-		_update_engine9_axis()
+		e9_speed = absf(engine9_ref.speed_mps)
+		e9_driven = engine9_ref.is_driven
+		e9_parked_brake = bool(engine9_ref.get("parking_brake")) if "parking_brake" in engine9_ref else false
+		var siren := engine9_ref.siren_audio
+		e9_siren = siren != null and (siren.siren_mode > 0 or siren.growler_pressed or siren.air_horn_active)
+		var f3 := -engine9_ref.global_transform.basis.z
+		var f2 := Vector2(f3.x, f3.z)
+		if f2.length_squared() > 1e-6:
+			e9_dir = f2.normalized() * (signf(engine9_ref.speed_mps) if e9_speed > 0.5 else 1.0)
+			e9_right = Vector2(-e9_dir.y, e9_dir.x)
+		if requesting:
+			_update_engine9_axis()
+			# O(1) coordinate corridor check on the 60 Hz physics tick (zero polyline scanning!)
+			e9_arterials = _classify_opticom_arterials(ep, chavez_x, false, false)
+			# Active Opticom corridor preemption while moving OR driven Code-3 with parking brake released (Pierce/GTT interlock)
+			corridor_approaching = e9_speed > OPTICOM_MIN_SPEED_MPS or (e9_driven and not e9_parked_brake and (e9_siren or engine9_ref.strobes_on))
+
+	var approach_r2 := (approach_range + 4.0) * (approach_range + 4.0)
+	var radial_r2 := opticom_range_m * opticom_range_m
+	var apron_r2 := OPTICOM_ST9_APRON_RANGE_M * OPTICOM_ST9_APRON_RANGE_M
 
 	for sig in intersections:
-		if requesting and _signal_xz[sig.id].distance_to(e9_xz) <= opticom_range_m:
+		var want_preempt := false
+		if requesting:
+			var rel := _signal_xz[sig.id] - e9_xz
+			var d2 := rel.length_squared()
+			if corridor_approaching:
+				# Authentic PBOT Opticom IR beam: preempts intersections up to 140 m ahead along Engine 9's corridor
+				# (SE Hawthorne, SE Cesar E Chavez / 39th, SE Belmont, SE Division, SE Stark, E Burnside + FMA 09 signals)
+				# and holds solid GREEN until Engine 9 clears 22 m past the intersection center.
+				if d2 <= approach_r2:
+					var along := rel.dot(e9_dir)
+					var lat := absf(rel.dot(e9_right))
+					var lat_lim := OPTICOM_ARTERIAL_LATERAL_M if (sig.is_priority_arterial and _shares_arterial(e9_arterials, sig.arterial_tags)) else OPTICOM_CORRIDOR_LATERAL_M
+					if along >= -OPTICOM_CLEAR_PAST_M and along <= approach_range and lat <= lat_lim:
+						want_preempt = true
+					elif sig.is_station9 and d2 <= apron_r2:
+						want_preempt = true
+					elif sig.mode == Mode.PREEMPTED and along < -OPTICOM_CLEAR_PAST_M:
+						sig.preempt_hold_t = 0.0   # Engine 9 cleared the intersection: release promptly
+			elif not inhibit_opticom_when_parked:
+				# Standalone / uninhibited mode keeps radial proximity preemption for compatibility.
+				if d2 <= radial_r2:
+					want_preempt = true
+			else:
+				# Parked/slow while inhibit_opticom_when_parked is true:
+				# 1) Allow Station 9 bay-exit crosswalk preemption while rolling out with siren/lights.
+				if sig.is_station9 and e9_driven and (e9_siren or e9_speed > 0.4) and d2 <= apron_r2:
+					want_preempt = true
+				# 2) If Engine 9 slowed right at an already-preempted intersection, hold briefly until cleared.
+				elif sig.mode == Mode.PREEMPTED and e9_driven and d2 <= 48.0 * 48.0:
+					var along := rel.dot(e9_dir)
+					var lat := absf(rel.dot(e9_right))
+					if along >= -OPTICOM_CLEAR_PAST_M and along <= 45.0 and lat <= OPTICOM_CORRIDOR_LATERAL_M:
+						if d2 <= 20.0 * 20.0:
+							want_preempt = true    # inside the intersection box: never drop yellow on top of Engine 9
+						elif sig.preempt_hold_t > 0.0:
+							sig.preempt_hold_t = maxf(0.0, sig.preempt_hold_t - delta)
+							want_preempt = sig.preempt_hold_t > 0.0
+
+		if want_preempt:
 			sig.mode = Mode.PREEMPTED
 			sig.served_axis = _e9_axis
+			if corridor_approaching or not inhibit_opticom_when_parked:
+				sig.preempt_hold_t = OPTICOM_HOLD_EXTEND_S
 		elif sig.mode == Mode.PREEMPTED:
-			sig.mode = Mode.RECOVERING
+			if sig.preempt_hold_t > 0.0 and requesting and not corridor_approaching:
+				sig.preempt_hold_t = maxf(0.0, sig.preempt_hold_t - delta)
+			else:
+				sig.preempt_hold_t = 0.0
+				sig.preempt_clearing = false
+				sig.preempt_all_red = false
+				sig.mode = Mode.RECOVERING
 
 		if sig.mode == Mode.COORDINATED:
+			sig.preempt_clearing = false
+			sig.preempt_all_red = false
 			_apply_schedule(sig)
 			continue
 		_advance_toward(sig, delta)
 		if sig.mode == Mode.RECOVERING:
+			sig.preempt_clearing = false
+			sig.preempt_all_red = false
 			var green := _green_phase(sig.served_axis)
 			if sig.phase == green and _scheduled(sig).x == green:
 				sig.mode = Mode.COORDINATED
@@ -323,10 +475,11 @@ func _step_signals(delta: float) -> void:
 func _is_opticom_active() -> bool:
 	if engine9_ref == null or not is_instance_valid(engine9_ref) or not engine9_ref.is_inside_tree():
 		return false
-	if inhibit_opticom_when_parked and not engine9_ref.is_driven and absf(engine9_ref.speed_mps) < 0.5:
-		return false
 	var siren := engine9_ref.siren_audio
-	return engine9_ref.strobes_on or (siren != null and siren.siren_mode > 0)
+	var siren_live := siren != null and (siren.siren_mode > 0 or siren.growler_pressed or siren.air_horn_active)
+	if inhibit_opticom_when_parked and not engine9_ref.is_driven and absf(engine9_ref.speed_mps) < 0.5 and not siren_live:
+		return false
+	return engine9_ref.strobes_on or siren_live
 
 
 func _update_engine9_axis() -> void:
@@ -358,24 +511,37 @@ func _apply_schedule(sig: IntersectionSignal) -> void:
 	sig.phase_t = s.y
 
 
-## Moves to the served axis' green and holds it. Conflicting traffic always gets a full yellow and all-red.
+## Moves to the served axis' green and holds it. Under PBOT Opticom preemption, conflicting traffic cycles
+## cleanly through amber (2.4 s) -> mandatory all-red clearance (1.8 s) -> solid GREEN wave for Engine 9.
 func _advance_toward(sig: IntersectionSignal, delta: float) -> void:
 	var target := _green_phase(sig.served_axis)
 	sig.phase_t += delta
 	if sig.phase == target:
+		sig.preempt_clearing = false
+		sig.preempt_all_red = false
 		return
+	var is_preempt := sig.mode == Mode.PREEMPTED
+	sig.preempt_clearing = is_preempt
 	match sig.phase:
 		Phase.NS_GREEN, Phase.EW_GREEN:
 			sig.phase += 1
 			sig.phase_t = 0.0
+			sig.preempt_all_red = false
 		Phase.NS_YELLOW, Phase.EW_YELLOW:
-			if sig.phase_t >= PHASE_SECONDS[sig.phase]:
+			sig.preempt_all_red = false
+			var yellow_s := OPTICOM_YELLOW_S if is_preempt else PHASE_SECONDS[sig.phase]
+			if sig.phase_t >= yellow_s:
 				sig.phase += 1
 				sig.phase_t = 0.0
+				sig.preempt_all_red = is_preempt
 		_:
-			if sig.phase_t >= PHASE_SECONDS[sig.phase]:
+			sig.preempt_all_red = is_preempt
+			var clear_s := OPTICOM_ALL_RED_S if is_preempt else PHASE_SECONDS[sig.phase]
+			if sig.phase_t >= clear_s:
 				sig.phase = target
 				sig.phase_t = 0.0
+				sig.preempt_clearing = false
+				sig.preempt_all_red = false
 
 
 # --- 3D signal heads ---------------------------------------------------------------------------------
@@ -395,7 +561,7 @@ func _build_shared_resources() -> void:
 			m.metallic_specular = 0.2          # a stronger sun glint reads as a white smudge on the flat lens
 		_mats_lit.append(lit)
 		_mats_off.append(off)
-	_mat_opticom = _lens_material(Color.WHITE, Color(0.92, 0.96, 1.0), 9.0)
+	_mat_opticom = _lens_material(Color.WHITE, Color(0.96, 0.99, 1.0), 14.5)
 
 	var steel := SurfaceTool.new()
 	var black := SurfaceTool.new()
@@ -410,6 +576,9 @@ func _build_shared_resources() -> void:
 	_append_cylinder(steel, Vector3(arm_tip_x + arm_len * 0.5, ARM_Y, -POLE_OFFSET_M),
 		Basis(Vector3.BACK, PI * 0.5), 0.05, 0.10, arm_len)
 	_append_box(steel, Vector3(POLE_OFFSET_M, 0.15, -POLE_OFFSET_M), Vector3(0.52, 0.30, 0.52))
+	# Authentic PBOT mast-arm Opticom IR detector & confirmation beacon mount (zero extra draw calls!)
+	_append_cylinder(black, Vector3(3.0, ARM_Y + 0.09, -POLE_OFFSET_M), Basis.IDENTITY, 0.09, 0.11, 0.14)
+	_append_box(black, Vector3(2.55, ARM_Y + 0.06, -POLE_OFFSET_M + 0.08), Vector3(0.16, 0.10, 0.22))
 
 	var lens_tools: Array[SurfaceTool] = []
 	for i in range(3):
@@ -615,14 +784,14 @@ func _add_rig(sig: IntersectionSignal, root: Node3D, yaw: float, axis: int) -> v
 
 	var rig := SignalRig.new()
 	rig.axis = axis
-	_add_mesh(pivot, _rig_mesh, true)
+	rig.pole_mesh = _add_mesh(pivot, _rig_mesh, true)
 	for i in range(3):
 		var lens := _add_mesh(pivot, _lens_meshes[i], false)
 		lens.material_override = _mats_off[i]
 		rig.lenses.append(lens)
 
 	rig.opticom_lamp = _add_mesh(pivot, _opticom_mesh, false)
-	rig.opticom_lamp.position = Vector3(3.0, ARM_Y + 0.20, -POLE_OFFSET_M)
+	rig.opticom_lamp.position = Vector3(3.0, ARM_Y + 0.21, -POLE_OFFSET_M)
 	rig.opticom_lamp.material_override = _mat_opticom
 	rig.opticom_lamp.visible = false
 
@@ -655,7 +824,13 @@ func _update_visuals() -> void:
 	if engine9_ref != null and is_instance_valid(engine9_ref) and engine9_ref.weather_ctrl != null:
 		night = engine9_ref.weather_ctrl.night_factor
 	var glow_on := night > 0.08
-	var flash := fmod(_clock, 0.6) < 0.18
+	# Authentic PBOT white Opticom confirmation strobe cadences:
+	# - Rapid double-flash white acquisition strobe while cycling cross-street amber -> 1.8 s all-red clearance
+	# - Solid white confirmation beacon on Engine 9's granted GREEN approach + pulsing white strobe on cross-street arms
+	var cyc_clear := fposmod(_clock, 0.42)
+	var flash_clear := (cyc_clear < 0.09) or (cyc_clear >= 0.14 and cyc_clear < 0.23)
+	var cyc_hold := fposmod(_clock, 0.56)
+	var flash_hold := (cyc_hold < 0.16) or (cyc_hold >= 0.22 and cyc_hold < 0.34)
 	# The lit materials are shared by every head, so one write per colour follows dusk everywhere.
 	var energy := lerpf(LENS_DAY_ENERGY, LENS_NIGHT_ENERGY, clampf(night, 0.0, 1.0))
 	if absf(energy - _lens_energy) > 0.01:
@@ -666,12 +841,20 @@ func _update_visuals() -> void:
 	for sig in intersections:
 		if sig.rigs.is_empty():
 			continue
-		var strobe := flash and sig.mode == Mode.PREEMPTED
-		if sig.opticom_light.visible != strobe:
-			sig.opticom_light.visible = strobe
-			for rig in sig.rigs:
-				rig.opticom_lamp.visible = strobe
+		var preempt_on := sig.mode == Mode.PREEMPTED
+		var clearing := preempt_on and sig.preempt_clearing
+		var light_on := (clearing and flash_clear) or (preempt_on and not clearing)
+		if sig.opticom_light.visible != light_on:
+			sig.opticom_light.visible = light_on
+		if light_on:
+			sig.opticom_light.light_energy = 8.0 if clearing else (7.0 if flash_hold else 5.2)
 		for rig in sig.rigs:
+			# PBOT confirmation: rapid strobe on all arms while clearing; steady white on served green approach, strobe on cross-street
+			var lamp_on := false
+			if preempt_on:
+				lamp_on = flash_clear if clearing else (true if rig.axis == sig.served_axis else flash_hold)
+			if rig.opticom_lamp.visible != lamp_on:
+				rig.opticom_lamp.visible = lamp_on
 			var state := sig.state_for(rig.axis)
 			if state != rig.shown_state:
 				rig.shown_state = state
@@ -682,6 +865,32 @@ func _update_visuals() -> void:
 				rig.road_glow.visible = glow_on
 			if glow_on:
 				rig.road_glow.light_energy = 2.2 * night
+
+
+func _update_rig_shadow_lod() -> void:
+	## Keeps mast-arm shadow casting strictly within <= 115 m (100 m on / 112 m off hysteresis) for 60-FPS performance.
+	var focus2 := Vector2.INF
+	if is_inside_tree() and get_viewport() != null:
+		var cam := get_viewport().get_camera_3d()
+		if cam != null:
+			var cp := cam.global_position
+			focus2 = Vector2(cp.x, cp.z)
+	if not focus2.is_finite() and engine9_ref != null and is_instance_valid(engine9_ref):
+		var ep := engine9_ref.global_position if engine9_ref.is_inside_tree() else engine9_ref.position
+		focus2 = Vector2(ep.x, ep.z)
+	if not focus2.is_finite():
+		return
+	for sig in intersections:
+		if sig.rigs.is_empty():
+			continue
+		var edge := SIGNAL_SHADOW_OFF_M if sig.shadows_on else SIGNAL_SHADOW_ON_M
+		var want_sh := _signal_xz[sig.id].distance_squared_to(focus2) <= edge * edge
+		if want_sh != sig.shadows_on:
+			sig.shadows_on = want_sh
+			var mode := GeometryInstance3D.SHADOW_CASTING_SETTING_ON if want_sh else GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+			for rig in sig.rigs:
+				if is_instance_valid(rig.pole_mesh):
+					rig.pole_mesh.cast_shadow = mode
 
 
 # --- Look-ahead queries ------------------------------------------------------------------------------
@@ -734,7 +943,7 @@ static func _travel_axis(fwd: Vector2) -> int:
 	return Axis.NS if absf(fwd.y) >= absf(fwd.x) else Axis.EW
 
 
-## Signal 4-22 m ahead within a 7.5 m lateral corridor. dist_m is measured to the intersection centre.
+## Signal 4-28 m ahead within a 7.5 m lateral corridor. dist_m is measured to the intersection centre.
 func query_signal_ahead(pos: Vector3, fwd_xz: Vector2) -> Dictionary:
 	var fwd := fwd_xz.normalized()
 	if fwd != Vector2.ZERO:
@@ -745,12 +954,66 @@ func query_signal_ahead(pos: Vector3, fwd_xz: Vector2) -> Dictionary:
 			var state := sig.state_for(_travel_axis(fwd)) as LightState
 			return {
 				"active": true,
+				"id": sig.id,
 				"state": state,
 				"dist_m": hit.y,
 				"preempted": sig.mode == Mode.PREEMPTED,
+				"clearing": sig.preempt_clearing,
+				"all_red": sig.preempt_all_red,
+				"served_axis": sig.served_axis,
 				"should_stop": state != LightState.GREEN and hit.y > STOP_LINE_M,
 			}
-	return {"active": false, "state": LightState.GREEN, "dist_m": INF, "preempted": false, "should_stop": false}
+	return {"active": false, "id": -1, "state": LightState.GREEN, "dist_m": INF, "preempted": false, "clearing": false, "all_red": false, "served_axis": Axis.NS, "should_stop": false}
+
+
+## Returns true if any intersection within `radius_m` of `pos` is currently under active Opticom preemption.
+func is_corridor_preempted_at(pos: Vector3, radius_m: float = 22.0) -> bool:
+	var p := Vector2(pos.x, pos.z)
+	var r2 := radius_m * radius_m
+	for sig in intersections:
+		if sig.mode == Mode.PREEMPTED and _signal_xz[sig.id].distance_squared_to(p) <= r2:
+			return true
+	return false
+
+
+## Diagnostic helper returning the IDs of all intersections currently held under Opticom preemption.
+func get_preempted_intersection_ids() -> PackedInt32Array:
+	var out := PackedInt32Array()
+	for sig in intersections:
+		if sig.mode == Mode.PREEMPTED:
+			out.append(sig.id)
+	return out
+
+
+## Diagnostic summary of active Opticom preemption, corridor coverage, and all-red clearance timing.
+func get_opticom_diagnostics() -> Dictionary:
+	var active_ids := PackedInt32Array()
+	var clearing_ids := PackedInt32Array()
+	var all_red_ids := PackedInt32Array()
+	var arterial_count := 0
+	var rigged_count := 0
+	for sig in intersections:
+		if sig.is_priority_arterial:
+			arterial_count += 1
+		if not sig.rigs.is_empty():
+			rigged_count += 1
+		if sig.mode == Mode.PREEMPTED:
+			active_ids.append(sig.id)
+			if sig.preempt_clearing:
+				clearing_ids.append(sig.id)
+			if sig.preempt_all_red:
+				all_red_ids.append(sig.id)
+	return {
+		"approach_range_m": maxf(opticom_range_m, OPTICOM_APPROACH_RANGE_M),
+		"all_red_s": OPTICOM_ALL_RED_S,
+		"yellow_s": OPTICOM_YELLOW_S,
+		"total_intersections": intersections.size(),
+		"rigged_intersections": rigged_count,
+		"priority_arterial_signals": arterial_count,
+		"active_ids": active_ids,
+		"clearing_ids": clearing_ids,
+		"all_red_ids": all_red_ids,
+	}
 
 
 ## Mark a knocked-down STOP sign so AI traffic no longer halts at the missing sign.
@@ -805,19 +1068,22 @@ func query_bus_stop_ahead(pos: Vector3, fwd_xz: Vector2) -> Dictionary:
 	return {"found": false, "id": -1, "dist_m": INF, "stop_pos": Vector3.ZERO}
 
 
-## Driver readout for the next signal within 65 m, e.g. "SIGNAL: GREEN (OPTICOM)" or "SIGNAL: RED 18m".
+## Driver readout for the next signal within 65 m (or up to 140 m when locked by Opticom preemption),
+## e.g. "SIGNAL: GREEN (OPTICOM)", "SIGNAL: ALL-RED 42m (OPTICOM CLEAR)" or "SIGNAL: RED 18m".
 func get_hud_signal_status(pos: Vector3, fwd_xz: Vector2) -> String:
 	var fwd := fwd_xz.normalized()
 	if fwd == Vector2.ZERO:
 		return ""
 	var right := Vector2(-fwd.y, fwd.x)
 	var p := Vector2(pos.x, pos.z)
+	var preempt_reach := maxf(HUD_RANGE_M, maxf(opticom_range_m, OPTICOM_APPROACH_RANGE_M))
 	var best: IntersectionSignal = null
-	var best_along := HUD_RANGE_M
+	var best_along := preempt_reach
 	for sig in intersections:
 		var d := _signal_xz[sig.id] - p
 		var along := d.dot(fwd)
-		if along >= 0.0 and along <= best_along and absf(d.dot(right)) <= HUD_LATERAL_M:
+		var max_along := preempt_reach if sig.mode == Mode.PREEMPTED else HUD_RANGE_M
+		if along >= 0.0 and along <= minf(max_along, best_along) and absf(d.dot(right)) <= HUD_LATERAL_M:
 			best = sig
 			best_along = along
 	if best == null:
@@ -826,4 +1092,6 @@ func get_hud_signal_status(pos: Vector3, fwd_xz: Vector2) -> String:
 	var preempted := best.mode == Mode.PREEMPTED
 	if preempted and state == LightState.GREEN:
 		return "SIGNAL: GREEN (OPTICOM)"
+	if preempted and best.preempt_all_red:
+		return "SIGNAL: ALL-RED %dm (OPTICOM CLEAR)" % roundi(best_along)
 	return "SIGNAL: %s %dm%s" % [STATE_NAMES[state], roundi(best_along), " (OPTICOM)" if preempted else ""]

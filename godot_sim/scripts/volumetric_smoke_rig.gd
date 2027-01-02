@@ -53,7 +53,8 @@ const BLAST_MPS: float = 16.0
 const BLAST_AGE: float = 0.95
 const NO_FRONT: float = 99.0
 
-const INTERIOR_STEPS: int = 10               # <= 10 for perf budget; widened smoothsteps keep it crisp
+const BLAST_STEPS: int = 6
+const INTERIOR_STEPS: int = 9                # all of them inside the layer, which is what keeps its underside crisp
 const NOISE_WALL: float = 0.20               # tiles per metre that 8..10 ray steps can resolve; also the roof cut
 const NOISE_ATTIC: float = 0.28              # eaves and gables
 const LIVE_EXTINCTION: float = 0.04          # 1/m; thinner jets are not drawn
@@ -61,11 +62,17 @@ const LIVE_FLAME: float = 0.05
 const LIVE_INTAKE: float = 0.05
 const EDGE_DEPTH: float = 0.02               # optical depth where a box may cut its plume off
 const BOX_SAMPLES: int = 12
-# HDR flame_energy: flashover reaches 12-16x, backdraft fireball reaches 18-22x, per live Metal V15S_04/V15S_05 footage
-const FLASHOVER_ENERGY: float = 12.0         # was 6.0
-const FLASHOVER_GAIN: float = 4.0
-const ROLLOVER_ENERGY: float = 7.0
-const BLAST_ENERGY: float = 22.0             # was 16.0
+# Gain on the shaders' Planck ramp, which peaks at 1.85 and is held between 3.0 and 6.5 at the core. Flame no longer has to
+# shine through its own soot, so these are far lower than before V18 (22 for a blast) for a hotter-looking fire
+const FLASHOVER_ENERGY: float = 3.4
+const FLASHOVER_GAIN: float = 0.6
+const ROLLOVER_ENERGY: float = 3.1
+const BLAST_ENERGY: float = 4.6
+const BLAST_TAIL_ENERGY: float = 3.6
+const GHOST_ROLLOVER: float = 0.45           # fingers of flame in a layer above 450 C that still has air, ahead of the physics
+const DRAG_WALL: float = 0.75                # share of a jet's exit speed lost to the air it entrains by the end of its life
+const INTAKE_REACH: float = 1.8              # m, how far out the air drawn in under the neutral plane shows
+const INRUSH_REACH: float = 3.2
 const HIDE_M: float = 250.0
 const PUFFS_PER_JET: int = 8                 # fallback billboards
 
@@ -114,6 +121,7 @@ class Jet:
 	var intake_phase: float = 0.0
 	# backdraft event
 	var flame: float = 0.0
+	var swallow: float = 0.0                 # tan smoke streaming back in before a backdraft, 0..1
 	var front: float = NO_FRONT
 	var bulge: float = 0.0
 	var lo: Vector3
@@ -167,6 +175,7 @@ var _history_age: float = 0.0
 var _bd: int = Bd.NONE
 var _bd_slot: int = -1
 var _bd_progress: float = 0.0
+var _surge: float = 0.0                      # 0..1, the gulps in which a starved room draws its air
 var _fireball_m: float = 0.0
 var _rollover: float = 0.0                   # flame inside the ceiling smoke, 0..1
 var _lintel_flame: float = 0.0               # smoke lighting as it leaves a door or window
@@ -312,7 +321,8 @@ func _add_vfx(gi: GeometryInstance3D) -> void:
 
 
 static func shared_noise() -> ImageTexture3D:
-	## 32^3 RGBA8, 128 KB, tiles on every axis. R = density FBM, GBA = curl of three potentials (v * 0.5 + 0.5).
+	## 32^3 RGBA8, 128 KB, tiles on every axis. R = density, FBM carved into round lobes by inverted Worley cells;
+	## GBA = curl of three potentials (v * 0.5 + 0.5).
 	if _noise_tex == null:
 		var t0 := Time.get_ticks_usec()
 		_noise_tex = ImageTexture3D.new()
@@ -335,16 +345,19 @@ static func _release_noise() -> void:
 		_noise_tex = null                       # drops the RID when the last rig exits
 
 
-static func _noise_bytes(noise_seed: int, freq: float, octaves: int) -> PackedByteArray:
+static func _noise_bytes(noise_seed: int, freq: float, octaves: int, cells: bool = false) -> PackedByteArray:
 	var fn := FastNoiseLite.new()
 	fn.seed = noise_seed
-	fn.noise_type = FastNoiseLite.TYPE_SIMPLEX_SMOOTH
+	fn.noise_type = FastNoiseLite.TYPE_CELLULAR if cells else FastNoiseLite.TYPE_SIMPLEX_SMOOTH
+	if cells:
+		fn.cellular_distance_function = FastNoiseLite.DISTANCE_EUCLIDEAN
+		fn.cellular_return_type = FastNoiseLite.RETURN_DISTANCE
 	fn.frequency = freq
 	fn.fractal_type = FastNoiseLite.FRACTAL_FBM if octaves > 1 else FastNoiseLite.FRACTAL_NONE
 	fn.fractal_octaves = octaves
 	fn.fractal_gain = 0.48
 	var bytes := PackedByteArray()
-	for img: Image in fn.get_seamless_image_3d(NOISE_N, NOISE_N, NOISE_N):
+	for img: Image in fn.get_seamless_image_3d(NOISE_N, NOISE_N, NOISE_N, cells):
 		img.convert(Image.FORMAT_L8)
 		bytes.append_array(img.get_data())
 	return bytes
@@ -354,6 +367,8 @@ static func _bake_noise() -> Array[Image]:
 	var n := NOISE_N
 	var nn := n * n
 	var density := _noise_bytes(39, 4.4 / float(n), 3)
+	var lobes := _noise_bytes(41, 4.0 / float(n), 1, true)          # inverted distance: bright in the middle of each cell
+	var buds := _noise_bytes(43, 8.0 / float(n), 1, true)
 	var a := _noise_bytes(901, 3.0 / float(n), 1)
 	var b := _noise_bytes(978, 3.0 / float(n), 1)
 	var c := _noise_bytes(1055, 3.0 / float(n), 1)
@@ -387,7 +402,7 @@ static func _bake_noise() -> Array[Image]:
 	w = 0
 	var o := 0
 	for i in range(nn * n):
-		rgba[o] = density[i]
+		rgba[o] = int(density[i] * 0.55 + lobes[i] * 0.31 + buds[i] * 0.14)
 		rgba[o + 1] = int(curl[w] * gain + 127.5)
 		rgba[o + 2] = int(curl[w + 1] * gain + 127.5)
 		rgba[o + 3] = int(curl[w + 2] * gain + 127.5)
@@ -431,6 +446,7 @@ func bind_building(frame: Transform3D, half_extents: Vector3, eave_y: float, rid
 		for m: ShaderMaterial in [_room_mat, _jet_mat]:
 			m.set_shader_parameter("room_from_world", inv)
 			m.set_shader_parameter("room_half", _room_half)
+		_jet_mat.set_shader_parameter("ground_y", _frame.origin.y)
 
 	_house_box = AABB(_frame.origin, Vector3.ZERO)
 	for x: float in [_outer.position.x, _outer.end.x]:
@@ -727,6 +743,7 @@ func _read_backdraft(v: Dictionary) -> void:
 	elif s.contains("POST"):
 		now = Bd.AFTER
 	_bd_progress = clampf(float(v.get("backdraft_progress", 0.0)), 0.0, 1.0)
+	_surge = clampf(float(v.get("inrush_surge", 0.5)), 0.0, 1.0)
 	_fireball_m = float(v.get("fireball_radius_m", 0.0))
 	if now == Bd.BLAST and _fireball_m <= 0.0 and not v.has("fireball_radius_m"):
 		_fireball_m = 9.5 * (1.0 - pow(1.0 - minf(_bd_progress / 0.6, 1.0), 2.0))
@@ -739,7 +756,14 @@ func _read_backdraft(v: Dictionary) -> void:
 
 func _read_gas_flame(v: Dictionary) -> void:
 	## Smoke that is hot, rich and has air burns by itself. Sources that do not report it fall back to temperature alone.
-	_rollover = clampf(float(v.get("rollover_intensity", smoothstep(520.0, 620.0, float(v.get("temp_upper_c", 20.0))))), 0.0, 1.0)
+	var temp := float(v.get("temp_upper_c", 20.0))
+	_rollover = clampf(float(v.get("rollover_intensity", smoothstep(520.0, 620.0, temp))), 0.0, 1.0)
+	# The first ghosting flames run along the ceiling well before the layer burns as a whole. None without air, none in steam
+	var air := smoothstep(9.0, 14.0, float(v.get("o2_pct", v.get("o2_percent", 21.0))))
+	if _bd == Bd.AFTER or bool(v.get("flashover_active", false)):
+		air = 1.0
+	if _bd != Bd.INRUSH:
+		_rollover = maxf(_rollover, GHOST_ROLLOVER * smoothstep(450.0, 560.0, temp) * air * (1.0 - smoothstep(0.05, 0.35, float(v.get("steam_fraction", 0.0)))))
 	_lintel_flame = clampf(float(v.get("lintel_flame", 0.0)), 0.0, 1.0)
 	_attic_flame = smoothstep(520.0, 680.0, float(v.get("attic_temp_c", 20.0)))
 
@@ -869,10 +893,10 @@ func _ease_jet(j: Jet, is_bd: bool, v: Dictionary, dt: float) -> void:
 
 	var u := maxf(push, 0.3)
 	var hot := smoothstep(0.8, 5.0, u)
-	var age := lerpf(3.2, 1.4, hot)
-	var buoy := lerpf(1.2, 2.6, hot) * (1.0 - 0.5 * steam)
+	var age := lerpf(3.2, 1.45, hot)
+	var buoy := lerpf(1.4, 4.4, hot) * (1.0 - 0.5 * steam)
 	var r0 := lerpf(0.18, 0.22, hot) * lerpf(0.7, 1.25, volume)
-	var spread := lerpf(0.14, 0.29, turb)
+	var spread := lerpf(0.14, 0.24, turb)
 	var share := 0.0
 	var suck := 0.0
 	match j.kind:
@@ -927,6 +951,7 @@ func _step_jet(j: Jet, slot: int, delta: float) -> void:
 		j.front = lerpf(j.max_age, 0.12, smoothstep(0.0, 0.9, _bd_progress))
 		j.flame = 0.0
 		j.bulge = 0.0
+		j.swallow = smoothstep(0.0, 0.15, _bd_progress) * (0.45 + 0.55 * _surge)
 	elif slot == _bd_slot and _bd == Bd.BLAST:
 		j.front = maxf(_fireball_m / BLAST_MPS, 0.01)
 		j.flame = lerpf(1.0, 0.45, smoothstep(0.5, 1.0, _bd_progress))
@@ -940,15 +965,17 @@ func _step_jet(j: Jet, slot: int, delta: float) -> void:
 			if j.front > j.max_age + 0.1:
 				j.front = NO_FRONT
 	var turb := _history_turb[0].y if j.kind == Kind.WALL else _history_turb_attic[0].y
+	if _bd != Bd.INRUSH:
+		j.swallow = move_toward(j.swallow, 0.0, delta / 0.15)
 	j.flow += j.u_now * j.scale * j.stretch * delta
 	j.boil = fposmod(j.boil + (0.03 + 0.14 * turb) * delta, 1.0)
-	var draw := INRUSH_MPS if slot == _bd_slot and _bd == Bd.INRUSH else 1.6
+	var draw := INRUSH_MPS * (0.4 + 1.1 * _surge + 0.9 * _bd_progress) if slot == _bd_slot and _bd == Bd.INRUSH else 1.6
 	j.intake_phase = fposmod(j.intake_phase + draw * 0.35 * delta, 1.0)
 
 
 func _gas_flame(j: Jet) -> float:
 	## Share of a jet's smoke that burns as it leaves. Kept well under a fireball, so flame shows as tongues in the smoke.
-	if _bd != Bd.NONE and _bd != Bd.AFTER:
+	if _bd == Bd.INRUSH or (_bd == Bd.BLAST and j.kind != Kind.EAVE):
 		return 0.0
 	var lick := 0.80 + 0.20 * sin(_clock * 6.1 + j.seed01 * 40.0) * sin(_clock * 3.7 + j.seed01 * 17.0)
 	match j.kind:
@@ -956,6 +983,11 @@ func _gas_flame(j: Jet) -> float:
 			return 0.58 * _lintel_flame * j.open * lick if j.open >= 0.05 else 0.0
 		Kind.ROOF:
 			return 0.50 * _attic_flame * lick
+		Kind.EAVE:
+			# A backdraft drives burning gas up through the ceiling: it rolls out from under the soffit until water stops it
+			var driven := smoothstep(0.15, 0.6, _bd_progress) if _bd == Bd.BLAST else (_rollover if _bd == Bd.AFTER else 0.0)
+			driven *= 1.0 - smoothstep(0.05, 0.45, _history_turb[0].x)
+			return 0.62 * maxf(driven, 0.8 * _attic_flame) * lick
 	return 0.0
 
 
@@ -984,6 +1016,13 @@ func _jet_velocity(j: Jet) -> Vector3:
 		Kind.EAVE:
 			return Vector3(0.0, -0.06 * j.u, j.u)                   # rolls out from under the soffit before it lifts
 	return Vector3(0.0, 0.0, j.u)
+
+
+func _jet_drag(j: Jet) -> float:
+	## m/s2 along the way out. The air a jet drags along slows it, so it stands up into a rising column instead of flying on.
+	if j.kind == Kind.ROOF or j.max_age < 1.0:
+		return 0.0
+	return -DRAG_WALL * j.u / j.max_age
 
 
 func _wind_share(j: Jet, slot: int) -> float:
@@ -1019,8 +1058,8 @@ func _is_live(j: Jet) -> bool:
 
 
 static func _step_budget(jets: int) -> int:
-	## Ray steps per jet. The shader lowers them further with distance. Capped at 10 for the Metal budget.
-	return 10 if jets <= 4 else (8 if jets <= 8 else 6)
+	## Ray steps per jet. The shader lowers them further with distance. Measured on an M2, see get_rig_stats().
+	return 9 if jets <= 4 else (7 if jets <= 8 else 6)
 
 
 func _write_boxes() -> void:
@@ -1040,11 +1079,11 @@ func _write_boxes() -> void:
 		var open_air := j.kind == Kind.ROOF
 		var share := _wind_share(j, i)
 		# Same formula as bend_accel() in the jet shader
-		var acc := Vector3(0.0, j.buoy, 0.0) + Vector3(_wind.dot(ax), _wind.y, _wind.dot(az)) * WIND_RESPONSE * share
+		var acc := Vector3(0.0, j.buoy, _jet_drag(j)) + Vector3(_wind.dot(ax), _wind.y, _wind.dot(az)) * WIND_RESPONSE * share
 		if not open_air:
 			acc.z = maxf(acc.z, -1.6 * maxf(vel.z, 0.0) / maxf(j.max_age, 0.1))
 		var speed := vel.length()
-		var pull := acc.length()
+		var pull := Vector3(acc.x, acc.y, maxf(acc.z, 0.0)).length()    # arc_accel() in the shader
 		var lo := Vector3(-half.x, -half.y, 0.0)
 		var hi := Vector3(half.x, half.y, 0.1)
 		var last := minf(j.max_age, j.front + 0.02 + (GEOMETRY_DT if j.front < NO_FRONT else 0.0))
@@ -1070,7 +1109,7 @@ func _write_boxes() -> void:
 			if left * 2.0 * (r + minf(half.x, half.y)) < EDGE_DEPTH:
 				break
 		if j.intake > 0.01:
-			var reach := 1.8
+			var reach := lerpf(INTAKE_REACH, INRUSH_REACH, j.swallow)
 			lo.y = minf(lo.y, -half.y - j.half.y * 2.0 * j.intake_share)
 			lo.x = minf(lo.x, -half.x - 0.35 * reach)
 			hi.x = maxf(hi.x, half.x + 0.35 * reach)
@@ -1109,8 +1148,8 @@ func _write_boxes() -> void:
 		_u_hi[i] = Vector4(j.hi.x, j.hi.y, j.hi.z, j.stretch)
 		_u_shape[i] = Vector4(half.x, half.y, j.r0, j.spread)
 		_u_vel[i] = Vector4(vel.x, vel.y, vel.z, j.max_age)
-		_u_acc[i] = Vector4(0.0, j.buoy, 0.0, _jet_sigma(j))
-		_u_mix[i] = Vector4(1.0 if attic else 0.0, 1.0, 1.0 if open_air else 0.0, 0.0)
+		_u_acc[i] = Vector4(0.0, j.buoy, _jet_drag(j), _jet_sigma(j))
+		_u_mix[i] = Vector4(1.0 if attic else 0.0, 1.0, 1.0 if open_air else 0.0, j.swallow)
 		var now := _history_rgba_attic[0] if attic else _history_rgba[0]
 		_u_color[i] = Vector4(now.x, now.y, now.z, _history_turb_attic[0].y if attic else _history_turb[0].y)
 
@@ -1135,7 +1174,8 @@ func _write_boxes() -> void:
 			blind = blind and not (_jets[s].kind == Kind.WALL and _jets[s].open >= 0.05)
 	var away := cam.distance_to(_frame.origin)
 	_mm.visible = not _order.is_empty() and not blind and away < HIDE_M
-	_jet_mat.set_shader_parameter("steps", _step_budget(_order.size()))
+	# In the middle of a blast the fireball covers most of what the jets draw
+	_jet_mat.set_shader_parameter("steps", BLAST_STEPS if _bd == Bd.BLAST else _step_budget(_order.size()))
 	for p: Array in [["jet_origin", _u_origin], ["jet_lo", _u_lo], ["jet_hi", _u_hi], ["jet_shape", _u_shape],
 			["jet_vel", _u_vel], ["jet_acc", _u_acc], ["jet_color", _u_color], ["jet_mix", _u_mix]]:
 		_jet_mat.set_shader_parameter(p[0], p[1])
@@ -1146,7 +1186,7 @@ func _update_flame_energy(v: Dictionary, delta: float) -> void:
 	var fire := clampf(float(v.get("fire_glow_intensity", 0.0)), 0.0, 1.0)
 	var want := _base_energy
 	if _bd == Bd.BLAST:
-		want = lerpf(BLAST_ENERGY, 9.0, smoothstep(0.4, 1.0, _bd_progress))
+		want = lerpf(BLAST_ENERGY, BLAST_TAIL_ENERGY, smoothstep(0.4, 1.0, _bd_progress))
 	elif bool(v.get("flashover_active", false)) or _bd == Bd.AFTER:
 		want = lerpf(FLASHOVER_ENERGY + FLASHOVER_GAIN * fire, _base_energy, _history_turb[0].x)
 	else:
@@ -1159,13 +1199,13 @@ func _update_flame_energy(v: Dictionary, delta: float) -> void:
 
 func _opening_firelight(j: Jet, v: Dictionary) -> float:
 	## HDR firelight the smoke picks up as it leaves. Steam in front of the fire puts it out.
-	var light := j.flame * _flame_energy * 0.5
+	var light := j.flame * _flame_energy * 0.9
 	if j.kind == Kind.WALL:
 		var fire := clampf(float(v.get("fire_glow_intensity", 0.0)), 0.0, 1.5) * (0.6 if _bd == Bd.INRUSH else 1.0)
-		light = maxf(light, fire * _flame_energy * 0.35 * lerpf(0.15, 1.0, j.open) * (1.0 - _history_turb[0].x))
+		light = maxf(light, fire * _flame_energy * 0.75 * lerpf(0.15, 1.0, j.open) * (1.0 - _history_turb[0].x))
 	else:
 		var fire := smoothstep(450.0, 700.0, float(v.get("attic_temp_c", 20.0)))
-		light = maxf(light, fire * _flame_energy * 0.25 * (1.0 - _history_turb_attic[0].x))
+		light = maxf(light, fire * _flame_energy * 0.55 * (1.0 - _history_turb_attic[0].x))
 	return light
 
 
@@ -1176,7 +1216,7 @@ func _upload(v: Dictionary, fire_center: Vector3, sun_dir: Vector3, delta: float
 		_u_phase[i] = Vector4(fposmod(j.flow, 1.0), j.boil, _pulse_phase, j.intake_phase)
 		_u_pulse[i] = Vector4(j.amp, _pulse_rate, 0.0, _wind_share(j, i))
 		_u_event[i] = Vector4(j.flame, j.front, j.bulge, _opening_firelight(j, v))
-		_u_intake[i] = Vector4(j.intake, j.half.y * 2.0 * j.intake_share, 1.8, j.seed01)
+		_u_intake[i] = Vector4(j.intake, j.half.y * 2.0 * j.intake_share, lerpf(INTAKE_REACH, INRUSH_REACH, j.swallow), j.seed01)
 	var m := _jet_mat
 	m.set_shader_parameter("jet_phase", _u_phase)
 	m.set_shader_parameter("jet_pulse", _u_pulse)
@@ -1424,6 +1464,7 @@ func clear_fire() -> void:
 	_bd_slot = -1
 	_bd_progress = 0.0
 	_fireball_m = 0.0
+	_surge = 0.0
 	_rollover = 0.0
 	_lintel_flame = 0.0
 	_attic_flame = 0.0

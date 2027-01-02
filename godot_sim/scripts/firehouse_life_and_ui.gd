@@ -33,12 +33,20 @@ signal hud_mode_toggled(dev_drawer_open: bool)
 signal nap_completed(new_hour: float)
 signal auto_dispatch_toggled(on: bool)
 signal routine_completed(result: Dictionary)
+signal turnout_benchmark_evaluated(seconds: float, benchmark_sec: float, passed: bool, is_ems: bool)
 
 # 12x Shift Speed: 12 game seconds per real second = 1 game hour every 5 real minutes -> 2 real hrs = 24h shift!
 const SHIFT_12X_HOURS_PER_SEC: float = 12.0 / 3600.0
 const MAX_AIR_PSI: float = 4500.0
 const SLEEP_FADE_TOTAL_SEC: float = 1.40
 const ALERT_VIGNETTE_DURATION_SEC: float = 4.6
+const ALERT_NIGHT_DURATION_SEC: float = 11.5
+const ALERT_NIGHT_RED_HOLD_SEC: float = 4.2
+const ROLLOUT_GRADE_HOLD_SEC: float = 5.5
+const GEAR_FEEDBACK_HOLD_SEC: float = 2.0
+const TURNOUT_BENCH_EMS_SEC: float = 60.0         # NFPA 1710 EMS turnout benchmark (60s)
+const TURNOUT_BENCH_FIRE_SEC: float = 80.0        # NFPA 1710 Fire turnout benchmark (80s)
+const SHIFTS: Array[String] = ["A", "B", "C"]
 
 # Station 9 Floor 2 Dormitory Bunk Proximity Bounds (Y relative to world_data.st9_z0)
 const DORM_X_MIN: float = -8.8
@@ -140,6 +148,8 @@ var _in_turnouts: bool = false
 var _on_air: bool = false
 var _air_psi: float = MAX_AIR_PSI
 var _helmet_rank: String = "yellow"
+var _gear_state: String = "turnout_bunker"
+var _gear_weight_lb: float = 63.5
 
 # Internal UI & lifecycle state
 var _is_setup: bool = false
@@ -150,6 +160,22 @@ var _sleep_t: float = 0.0
 var _sleep_midpoint_done: bool = false
 var _sleep_delta_hours: float = 2.0
 var _alert_vignette_t: float = 0.0
+var _alert_vignette_dur: float = ALERT_VIGNETTE_DURATION_SEC
+var _alert_is_night: bool = false
+var _alert_amber_blend: float = 0.0
+var _alert_from_bunk: bool = false
+var _alert_banner_style_key: String = ""
+var _turnout_active: bool = false
+var _turnout_elapsed_s: float = 0.0
+var _turnout_bench_s: float = TURNOUT_BENCH_FIRE_SEC
+var _turnout_is_ems: bool = false
+var _turnout_call_addr: String = ""
+var _last_turnout_s: float = -1.0
+var _last_turnout_passed: bool = false
+var _rollout_grade_t: float = 0.0
+var _gear_feedback_t: float = 0.0
+var _gear_feedback_text: String = ""
+var _gear_feedback_prog: float = 0.0
 var _mouse_was_captured: bool = false
 var _shift_apply_accum: float = 0.0
 var _ui_clock_accum: float = 0.0
@@ -159,12 +185,26 @@ var _coffee_left_s: float = 0.0
 var _shift_hours: float = 0.0          # shift clock since launch; naps count, scrubbing the slider does not
 var _rig_check_at_h: float = -RIG_CHECK_EVERY_H
 
+# V17 Apparatus Readiness & Seasonal Grille Wreath State
+var _apparatus_override: Dictionary = {}
+var _wreath_override: int = -1         # -1 = auto (calendar Nov 24..Jan 7 or Engine 9 rig state), 0 = off, 1 = on
+var _siblings_checked: bool = false
+var _sib_compartments: Node = null
+var _sib_modular_hose: Node = null
+var _sib_ladders: Node = null
+var _sib_pump_panel: Node = null
+var _sib_real_equip: Node = null
+var _sib_living_interior: Node = null
+var _sib_turnout_ctrl: Node = null
+var _sib_pfr_gear: Node = null
+
 # UI Nodes
 var _ui_root: Control = null
 var _quick_chip_btn: Button = null
 var _menu_backdrop: ColorRect = null
 var _menu_panel: PanelContainer = null
 var _status_strip_lbl: RichTextLabel = null
+var _apparatus_strip_lbl: RichTextLabel = null
 var _role_btns: Dictionary = {}
 var _time_btns: Dictionary = {}
 var _manual_slider_box: HBoxContainer = null
@@ -189,6 +229,9 @@ var _fade_caption: Label = null
 var _alert_overlay: ColorRect = null
 var _alert_banner: PanelContainer = null
 var _alert_label: Label = null
+var _gear_feedback_panel: PanelContainer = null
+var _gear_feedback_lbl: RichTextLabel = null
+var _gear_feedback_bar: ProgressBar = null
 
 
 # =============================================================================
@@ -207,6 +250,7 @@ func setup(wd: WorldData, player_ref: PlayerController, wx_ref: WeatherLightingC
 		return
 	_is_setup = true
 	_build_ui()
+	_resolve_apparatus_siblings()
 	_refresh_all_ui()
 
 
@@ -218,7 +262,163 @@ func set_shift_systems(career_ref: Node, dispatch_ref: Node, engine_ref: Node3D 
 	if career != null and career.has_signal("career_updated"):
 		if not career.is_connected("career_updated", _on_career_updated):
 			career.connect("career_updated", _on_career_updated)
+	_connect_dispatch_signals()
+	_resolve_apparatus_siblings()
 	_refresh_career_card()
+
+
+func _connect_dispatch_signals() -> void:
+	if not is_instance_valid(dispatch_mgr):
+		return
+	if dispatch_mgr.has_signal("call_activated") and not dispatch_mgr.is_connected("call_activated", _on_dispatch_call_activated):
+		dispatch_mgr.connect("call_activated", _on_dispatch_call_activated)
+	if dispatch_mgr.has_signal("turnout_completed") and not dispatch_mgr.is_connected("turnout_completed", _on_dispatch_turnout_completed):
+		dispatch_mgr.connect("turnout_completed", _on_dispatch_turnout_completed)
+	if dispatch_mgr.has_signal("call_cleared") and not dispatch_mgr.is_connected("call_cleared", _on_dispatch_call_cleared):
+		dispatch_mgr.connect("call_cleared", _on_dispatch_call_cleared)
+
+
+## Returns Portland Fire & Rescue's A / B / C 24-hour shift platoon currently on duty.
+static func get_current_shift_platoon() -> String:
+	return SHIFTS[posmod(floori(Time.get_unix_time_from_datetime_dict(Time.get_datetime_dict_from_system()) / 86400.0), 3)]
+
+
+func _is_night_hours() -> bool:
+	if weather_ctrl != null:
+		var nf: Variant = weather_ctrl.get("night_factor")
+		if nf != null and float(nf) >= 0.45:
+			return true
+		var h := float(weather_ctrl.time_of_day)
+		return h < 6.5 or h >= 20.0
+	return false
+
+
+func _is_call_ems(call: Dictionary) -> bool:
+	var ct := str(call.get("call_type", "")).to_lower()
+	var cat := str(call.get("category", "")).to_lower()
+	var grp := str(call.get("group", "")).to_lower()
+	return ct.begins_with("medical") or ct == "ems" or "medical" in cat or "overdose" in cat or grp == "medical"
+
+
+func _is_player_in_quarters() -> bool:
+	if player != null and is_instance_valid(player):
+		return DispatchManager.is_in_quarters(player.global_position)
+	return true
+
+
+## Triggered automatically on BOEC dispatch tone-out (or callable directly):
+## starts the NFPA 1710 60s EMS / 80s Fire turnout stopwatch and ramps night-safe red->amber alerting.
+func notify_dispatch_alarm(call: Dictionary) -> void:
+	_resolve_apparatus_siblings()
+	_turnout_is_ems = _is_call_ems(call)
+	_turnout_bench_s = TURNOUT_BENCH_EMS_SEC if _turnout_is_ems else TURNOUT_BENCH_FIRE_SEC
+	_turnout_call_addr = str(call.get("address", call.get("name", "FMA 09")))
+	_turnout_elapsed_s = 0.0
+	_rollout_grade_t = 0.0
+	var from_q := bool(call.get("from_quarters", _is_player_in_quarters()))
+	_turnout_active = from_q
+	_alert_is_night = _is_night_hours()
+
+	if is_instance_valid(_sib_living_interior) and _sib_living_interior.has_method("set_turnout_call_category"):
+		_sib_living_interior.call("set_turnout_call_category", _turnout_is_ems)
+
+	if from_q or _alert_from_bunk:
+		_alert_vignette_dur = ALERT_NIGHT_DURATION_SEC if _alert_is_night else ALERT_VIGNETTE_DURATION_SEC
+		_alert_vignette_t = _alert_vignette_dur
+		_alert_amber_blend = 0.0
+		_update_alert_vignette()
+	_refresh_status_strip()
+
+
+## Triggered when Engine 9 clears quarters: freezes the NFPA 1710 turnout stopwatch and surfaces pass/fail grade.
+func notify_turnout_completed(seconds: float) -> void:
+	var sec := maxf(0.0, seconds)
+	_turnout_active = false
+	_turnout_elapsed_s = sec
+	_last_turnout_s = sec
+	_last_turnout_passed = sec <= _turnout_bench_s
+	_rollout_grade_t = ROLLOUT_GRADE_HOLD_SEC
+	_alert_from_bunk = false
+	_update_alert_vignette()
+	_refresh_status_strip()
+	turnout_benchmark_evaluated.emit(sec, _turnout_bench_s, _last_turnout_passed, _turnout_is_ems)
+
+
+func clear_dispatch_alert() -> void:
+	_turnout_active = false
+	_turnout_elapsed_s = 0.0
+	_turnout_call_addr = ""
+	_rollout_grade_t = 0.0
+	_alert_vignette_t = 0.0
+	_alert_amber_blend = 0.0
+	_alert_from_bunk = false
+	_update_alert_vignette()
+	_refresh_status_strip()
+
+
+## Displays crisp tactile/HUD gear-donning feedback strip (progress 0..1) cleanly at bottom-center.
+func set_gear_feedback_toast(stage_text: String, progress_01: float = -1.0, weight_lb: float = -1.0) -> void:
+	_gear_feedback_text = stage_text
+	if progress_01 >= 0.0:
+		_gear_feedback_prog = clampf(progress_01, 0.0, 1.0)
+	if weight_lb >= 0.0:
+		_gear_weight_lb = weight_lb
+	_gear_feedback_t = GEAR_FEEDBACK_HOLD_SEC if progress_01 >= 0.99 else 4.8
+	_update_gear_feedback_strip()
+
+
+## Returns live PF&R shift-status, night red->amber alert phase & NFPA 1710 turnout stopwatch telemetry.
+func get_shift_and_turnout_status() -> Dictionary:
+	var unit_st := "IN QUARTERS"
+	if _turnout_active:
+		unit_st = "TURNOUT SCRAMBLE"
+	elif _has_active_call():
+		unit_st = "RESPONDING"
+	var phase := "idle"
+	if _alert_vignette_t > 0.0:
+		if _alert_is_night:
+			phase = "red_alert" if _alert_amber_blend <= 0.02 else ("amber_turnout" if _alert_amber_blend >= 0.95 else "red_to_amber_ramp")
+		else:
+			phase = "red_alert"
+	return {
+		"shift_platoon": get_current_shift_platoon(),
+		"unit_status": unit_st,
+		"call_active": _has_active_call() or _turnout_active,
+		"is_ems": _turnout_is_ems,
+		"turnout_running": _turnout_active,
+		"turnout_elapsed_s": _turnout_elapsed_s,
+		"turnout_benchmark_s": _turnout_bench_s,
+		"last_turnout_s": _last_turnout_s,
+		"last_turnout_passed": _last_turnout_passed,
+		"night_alert_active": _alert_vignette_t > 0.0 and _alert_is_night,
+		"alert_phase": phase,
+		"alert_amber_blend": _alert_amber_blend,
+		"gear_state": _gear_state,
+		"gear_weight_lb": _gear_weight_lb,
+	}
+
+
+func _on_dispatch_call_activated(call: Dictionary) -> void:
+	notify_dispatch_alarm(call)
+
+
+func _on_dispatch_turnout_completed(seconds: float) -> void:
+	notify_turnout_completed(seconds)
+
+
+func _on_dispatch_call_cleared() -> void:
+	clear_dispatch_alert()
+
+
+func _on_turnout_donning_feedback(_stage_id: String, stage_text: String, progress_01: float, weight_lb: float) -> void:
+	set_gear_feedback_toast(stage_text, progress_01, weight_lb)
+
+
+func _on_turnout_gear_state_changed(new_state: String, weight_lb: float) -> void:
+	_gear_state = new_state
+	_gear_weight_lb = weight_lb
+	_refresh_status_strip()
+	_update_gear_feedback_strip()
 
 
 func toggle_gear_menu(force_state: int = -1) -> bool:
@@ -370,6 +570,9 @@ func set_crew_role(role_id: String) -> void:
 		return
 	active_role = String(meta["id"])
 	_helmet_rank = String(meta["helmet"])
+	_resolve_apparatus_siblings()
+	if is_instance_valid(_sib_pfr_gear) and _sib_pfr_gear.has_method("sync_active_role_gear"):
+		_sib_pfr_gear.call("sync_active_role_gear", active_role, _in_turnouts)
 	_refresh_all_ui()
 	crew_role_changed.emit(active_role)
 
@@ -389,6 +592,58 @@ func set_time_mode(mode: String) -> void:
 	time_scale_changed.emit(time_mode)
 
 
+## Cycles Shift Clock mode cleanly: LIVE (1x) -> SHIFT SPEED (12x) -> MANUAL -> LIVE.
+func cycle_time_mode() -> String:
+	var next_mode := "shift_12x"
+	match time_mode:
+		"live":
+			next_mode = "shift_12x"
+		"shift_12x":
+			next_mode = "manual"
+		_:
+			next_mode = "live"
+	set_time_mode(next_mode)
+	return time_mode
+
+
+## Optional explicit override for Engine 9 hose-bed, drop-down ladder-rack & seasonal wreath readiness in the [I] menu.
+## Pass {} to return to live auto-sensing from Engine 9 / compartments / modular hose / ladders / pump panel.
+func set_apparatus_readiness(info: Dictionary) -> void:
+	_apparatus_override = info.duplicate() if info != null else {}
+	_refresh_apparatus_readiness()
+
+
+## Overrides seasonal Engine 9 holiday grille wreath indicator: -1 = auto (Nov 24 – Jan 7 or rig state), 0 = off, 1 = on.
+func set_holiday_wreath_override(state: int) -> void:
+	_wreath_override = clampi(state, -1, 1)
+	_refresh_apparatus_readiness()
+
+
+## Returns true during PF&R Station 9's traditional winter holiday wreath season
+## (day after US Thanksgiving through January 10, matching Engine9RealEquipment).
+func is_holiday_wreath_in_season(month_override: int = -1, day_override: int = -1) -> bool:
+	var dt := Time.get_date_dict_from_system()
+	var year := int(dt.get("year", 2026))
+	var month := month_override if month_override > 0 else int(dt.get("month", 1))
+	var day := day_override if day_override > 0 else int(dt.get("day", 1))
+	match month:
+		12:
+			return true
+		1:
+			return day <= 10
+		11:
+			var first := {"year": year, "month": Time.MONTH_NOVEMBER, "day": 1, "hour": 12, "minute": 0, "second": 0}
+			var weekday: int = Time.get_datetime_dict_from_unix_time(Time.get_unix_time_from_datetime_dict(first))["weekday"]
+			var tg_day := 1 + posmod(Time.WEEKDAY_THURSDAY - weekday, 7) + 21
+			return day > tg_day
+	return false
+
+
+## Returns a clean snapshot of Engine 9 hose-bed, drop-down ladder-rack, booster tank & seasonal wreath readiness.
+func get_apparatus_readiness_summary() -> Dictionary:
+	return _collect_apparatus_readiness()
+
+
 func get_engine9_seat_local_offset(role_id: String = "") -> Vector3:
 	var lookup := active_role if role_id.is_empty() else role_id.strip_edges().to_lower()
 	var meta := _find_role_meta(lookup)
@@ -406,13 +661,20 @@ func get_role_meta(role_id: String = "") -> Dictionary:
 func update_live_gear_status(tool_name: String, in_turnouts: bool, on_air: bool, air_psi: float, helmet_rank: String) -> void:
 	var norm_helmet := _normalize_helmet_rank(helmet_rank)
 	var psi_clamped := clampf(air_psi, 0.0, MAX_AIR_PSI)
+	var next_gear_state := "scba_on_air" if (in_turnouts and on_air) else ("turnout_bunker" if in_turnouts else "station_uniform")
+	var next_weight := 65.0 if (in_turnouts and on_air) else (63.5 if in_turnouts else 0.0)
+	if is_instance_valid(_sib_turnout_ctrl) and _sib_turnout_ctrl.has_method("get_gear_weight_lb"):
+		next_weight = float(_sib_turnout_ctrl.call("get_gear_weight_lb"))
 	var changed := (_tool_name != tool_name) or (_in_turnouts != in_turnouts) \
-		or (_on_air != on_air) or (absf(_air_psi - psi_clamped) >= 1.0) or (_helmet_rank != norm_helmet)
+		or (_on_air != on_air) or (absf(_air_psi - psi_clamped) >= 1.0) or (_helmet_rank != norm_helmet) \
+		or (_gear_state != next_gear_state) or (absf(_gear_weight_lb - next_weight) >= 0.4)
 	_tool_name = tool_name
 	_in_turnouts = in_turnouts
 	_on_air = on_air
 	_air_psi = psi_clamped
 	_helmet_rank = norm_helmet
+	_gear_state = next_gear_state
+	_gear_weight_lb = next_weight
 	if changed:
 		_refresh_status_strip()
 		_refresh_quick_chip()
@@ -594,10 +856,29 @@ func _process(delta: float) -> void:
 	if _sleep_active:
 		_tick_sleep_sequence(delta)
 
-	# 3. Drive warm red night-vision bunkroom alert vignette after Sleep Until Next Call
+	# 3. Drive live NFPA 1710 turnout stopwatch & night-vision red->amber station alerting vignette
+	if _turnout_active:
+		if is_instance_valid(dispatch_mgr) and dispatch_mgr.has_method("is_turnout_running") and dispatch_mgr.has_method("get_turnout_elapsed_s"):
+			if bool(dispatch_mgr.call("is_turnout_running")):
+				_turnout_elapsed_s = maxf(_turnout_elapsed_s, float(dispatch_mgr.call("get_turnout_elapsed_s")))
+			else:
+				_turnout_elapsed_s += delta
+		else:
+			_turnout_elapsed_s += delta
+	if _rollout_grade_t > 0.0:
+		_rollout_grade_t = maxf(0.0, _rollout_grade_t - delta)
 	if _alert_vignette_t > 0.0:
 		_alert_vignette_t = maxf(0.0, _alert_vignette_t - delta)
+	if _turnout_active or _rollout_grade_t > 0.0 or _alert_vignette_t > 0.0 \
+			or (_alert_overlay != null and _alert_overlay.visible) or (_alert_banner != null and _alert_banner.visible):
 		_update_alert_vignette()
+
+	# 3b. Drive crisp bottom-center gear-donning HUD feedback strip
+	if _gear_feedback_t > 0.0:
+		_gear_feedback_t = maxf(0.0, _gear_feedback_t - delta)
+		_update_gear_feedback_strip()
+	elif _gear_feedback_panel != null and _gear_feedback_panel.visible:
+		_gear_feedback_panel.visible = false
 
 	# 4. Periodic 2 Hz clock readout sync inside status strip & chip
 	_ui_clock_accum += delta
@@ -606,6 +887,7 @@ func _process(delta: float) -> void:
 		_refresh_quick_chip()
 		if is_menu_open:
 			_refresh_status_strip()
+			_refresh_apparatus_readiness()
 			_refresh_career_card()
 			_sync_manual_slider()
 		elif _bunk_modal_open and _bunk_time_lbl != null and weather_ctrl != null:
@@ -701,7 +983,11 @@ func _execute_sleep_midpoint() -> void:
 	_refresh_all_ui()
 
 	if _sleep_mode == "call":
-		_alert_vignette_t = ALERT_VIGNETTE_DURATION_SEC
+		_alert_from_bunk = true
+		_alert_is_night = _is_night_hours()
+		_alert_vignette_dur = ALERT_NIGHT_DURATION_SEC if _alert_is_night else ALERT_VIGNETTE_DURATION_SEC
+		_alert_vignette_t = _alert_vignette_dur
+		_alert_amber_blend = 0.0
 		_update_alert_vignette()
 		wake_up_for_call.emit()
 	else:
@@ -717,18 +1003,103 @@ func _finish_sleep_sequence() -> void:
 
 
 func _update_alert_vignette() -> void:
-	if _alert_overlay == null or _alert_banner == null:
+	if _alert_overlay == null or _alert_banner == null or _alert_label == null:
 		return
-	if _alert_vignette_t <= 0.0:
+
+	# A. Screen-edge night-vision red -> warm amber alert vignette
+	if _alert_vignette_t > 0.0:
+		var elapsed := _alert_vignette_dur - _alert_vignette_t
+		var rise := smoothstep(0.0, 0.85 if _alert_is_night else 0.35, elapsed)
+		var env_fade := clampf(_alert_vignette_t / 1.4, 0.0, 1.0)
+		var amber := smoothstep(ALERT_NIGHT_RED_HOLD_SEC, _alert_vignette_dur - 1.5, elapsed) if _alert_is_night else 0.0
+		_alert_amber_blend = amber
+		var pulse_freq := lerpf(5.2, 2.2, amber) if _alert_is_night else 7.0
+		var pulse := lerpf(0.58, 0.82, amber) + lerpf(0.42, 0.18, amber) * sin(elapsed * pulse_freq)
+		var vig_col := Color(0.86, 0.08, 0.05).lerp(Color(0.95, 0.50, 0.14), amber)
+		var max_alpha := lerpf(0.20, 0.11, amber) if _alert_is_night else 0.22
+		_alert_overlay.visible = true
+		_alert_overlay.color = Color(vig_col.r, vig_col.g, vig_col.b, max_alpha * pulse * rise * env_fade)
+	else:
+		_alert_amber_blend = 0.0
 		_alert_overlay.visible = false
+
+	# B. Live Shift-Status & NFPA 1710 (60s EMS / 80s Fire) Turnout Stopwatch Banner
+	var shift_tag := "%s-SHIFT" % get_current_shift_platoon()
+	var cat_tag := "NFPA 1710 EMS" if _turnout_is_ems else "NFPA 1710 FIRE"
+	if _turnout_active:
+		_alert_banner.visible = true
+		_alert_banner.modulate = Color(1.0, 1.0, 1.0, 1.0)
+		@warning_ignore("integer_division")
+		var e_m := int(_turnout_elapsed_s) / 60
+		@warning_ignore("integer_division")
+		var e_s := int(_turnout_elapsed_s) % 60
+		@warning_ignore("integer_division")
+		var b_m := int(_turnout_bench_s) / 60
+		@warning_ignore("integer_division")
+		var b_s := int(_turnout_bench_s) % 60
+		var mode_tag := "NIGHT RED->AMBER ALERT" if _alert_is_night else "BOEC 2-TONE ALARM"
+		var pole_hint := "  |  HIT THE BRASS POLE!" if _alert_from_bunk else ""
+		_alert_label.text = "%s  |  %s  |  TURNOUT %02d:%02d / %02d:%02d (%s)%s" % [
+			shift_tag, mode_tag, e_m, e_s, b_m, b_s, cat_tag, pole_hint
+		]
+		var over := _turnout_elapsed_s > _turnout_bench_s
+		var warn := _turnout_elapsed_s > (_turnout_bench_s - 15.0)
+		var skey := "over" if over else ("warn" if warn else "ok")
+		if skey != _alert_banner_style_key:
+			_alert_banner_style_key = skey
+			var border_col := Color(1.0, 0.28, 0.22, 0.90) if over else (Color(1.0, 0.72, 0.20, 0.90) if warn else Color(0.28, 0.94, 0.56, 0.85))
+			var bg_col := Color(0.32, 0.04, 0.04, 0.92) if over else (Color(0.26, 0.14, 0.03, 0.92) if warn else Color(0.05, 0.18, 0.12, 0.90))
+			_alert_banner.add_theme_stylebox_override("panel", _panel_style(bg_col, border_col, 8, 8))
+			_alert_label.add_theme_color_override("font_color", Color(1.0, 0.84, 0.78) if over else (Color(1.0, 0.90, 0.68) if warn else Color(0.84, 1.0, 0.90)))
+	elif _rollout_grade_t > 0.0 and _last_turnout_s >= 0.0:
+		var fade := clampf(_rollout_grade_t / 1.0, 0.0, 1.0)
+		_alert_banner.visible = true
+		_alert_banner.modulate = Color(1.0, 1.0, 1.0, fade)
+		@warning_ignore("integer_division")
+		var r_m := int(_last_turnout_s) / 60
+		@warning_ignore("integer_division")
+		var r_s := int(_last_turnout_s) % 60
+		var verdict := ""
+		if _last_turnout_passed:
+			verdict = "%s PASS · GOLD <60s!" % cat_tag if _last_turnout_s < 60.0 else "%s PASS <=%ds" % [cat_tag, int(_turnout_bench_s)]
+		else:
+			verdict = "OVER %s %ds BENCHMARK" % [cat_tag, int(_turnout_bench_s)]
+		_alert_label.text = "%s  |  ENGINE 9 ROLLING — TURNOUT %02d:%02d (%s)" % [shift_tag, r_m, r_s, verdict]
+		var gkey := "grade_pass" if _last_turnout_passed else "grade_fail"
+		if gkey != _alert_banner_style_key:
+			_alert_banner_style_key = gkey
+			var g_bg := Color(0.05, 0.22, 0.13, 0.92) if _last_turnout_passed else Color(0.32, 0.05, 0.04, 0.92)
+			var g_bd := Color(0.30, 0.96, 0.58, 0.88) if _last_turnout_passed else Color(1.0, 0.32, 0.24, 0.88)
+			_alert_banner.add_theme_stylebox_override("panel", _panel_style(g_bg, g_bd, 8, 8))
+			_alert_label.add_theme_color_override("font_color", Color(0.86, 1.0, 0.92) if _last_turnout_passed else Color(1.0, 0.84, 0.78))
+	elif _alert_vignette_t > 0.0:
+		var env_fade := clampf(_alert_vignette_t / 1.1, 0.0, 1.0)
+		_alert_banner.visible = true
+		_alert_banner.modulate = Color(1.0, 1.0, 1.0, env_fade)
+		_alert_label.text = "%s  |  BOEC 2-TONE ALARM — STATION 9 ENGINE 9 RESPONDING! HIT THE BRASS FIRE POLE!" % shift_tag
+		if _alert_banner_style_key != "bunk":
+			_alert_banner_style_key = "bunk"
+			_alert_banner.add_theme_stylebox_override("panel", _panel_style(Color(0.32, 0.03, 0.03, 0.90), Color(1.0, 0.28, 0.22, 0.85), 8, 8))
+			_alert_label.add_theme_color_override("font_color", Color(1.0, 0.88, 0.72))
+	else:
 		_alert_banner.visible = false
+
+
+func _update_gear_feedback_strip() -> void:
+	if _gear_feedback_panel == null or _gear_feedback_lbl == null or _gear_feedback_bar == null:
 		return
-	_alert_overlay.visible = true
-	_alert_banner.visible = true
-	var env_fade := clampf(_alert_vignette_t / 1.1, 0.0, 1.0)
-	var pulse := 0.55 + 0.45 * sin((ALERT_VIGNETTE_DURATION_SEC - _alert_vignette_t) * 7.5)
-	_alert_overlay.color = Color(0.88, 0.08, 0.06, 0.24 * pulse * env_fade)
-	_alert_banner.modulate = Color(1.0, 1.0, 1.0, env_fade)
+	if _gear_feedback_t <= 0.0 or _gear_feedback_text.is_empty():
+		_gear_feedback_panel.visible = false
+		return
+	_gear_feedback_panel.visible = true
+	var fade := clampf(_gear_feedback_t / 0.65, 0.0, 1.0)
+	_gear_feedback_panel.modulate = Color(1.0, 1.0, 1.0, fade)
+	var state_badge := "SCBA ON AIR" if _gear_state == "scba_on_air" else ("TURNOUT BUNKER" if _gear_state == "turnout_bunker" else "STATION UNIFORM")
+	var state_col := "#4df29c" if _gear_state == "scba_on_air" else ("#ffd04d" if _gear_state == "turnout_bunker" else "#8ec8ff")
+	_gear_feedback_lbl.text = "[center][color=%s][b]%s[/b][/color] [color=#8fa4bd](%.1f lb)[/color]  ·  %s[/center]" % [
+		state_col, state_badge, _gear_weight_lb, _gear_feedback_text
+	]
+	_gear_feedback_bar.value = clampf(_gear_feedback_prog, 0.0, 1.0)
 
 
 # =============================================================================
@@ -839,6 +1210,21 @@ func _build_gear_and_role_popup() -> void:
 	_status_strip_lbl.scroll_active = false
 	_status_strip_lbl.add_theme_font_size_override("normal_font_size", 12)
 	strip_pc.add_child(_status_strip_lbl)
+
+	# Engine 9 Hose-Bed, Hydraulic Drop-Down Ladder Rack & Seasonal Holiday Wreath Readiness Strip
+	var app_pc := PanelContainer.new()
+	app_pc.name = "Engine9ApparatusReadinessCard"
+	app_pc.add_theme_stylebox_override("panel", _panel_style(Color(0.032, 0.048, 0.078, 0.92), Color(1.0, 0.42, 0.28, 0.36), 8, 9))
+	vb.add_child(app_pc)
+
+	_apparatus_strip_lbl = RichTextLabel.new()
+	_apparatus_strip_lbl.name = "Engine9ApparatusReadinessLabel"
+	_apparatus_strip_lbl.bbcode_enabled = true
+	_apparatus_strip_lbl.fit_content = true
+	_apparatus_strip_lbl.scroll_active = false
+	_apparatus_strip_lbl.add_theme_font_size_override("normal_font_size", 11)
+	_apparatus_strip_lbl.add_theme_font_size_override("bold_font_size", 11)
+	app_pc.add_child(_apparatus_strip_lbl)
 
 	# Shift & Career card
 	vb.add_child(_section_lbl("SHIFT & CAREER"))
@@ -1070,6 +1456,44 @@ func _build_sleep_and_alert_overlays() -> void:
 	_alert_label.add_theme_color_override("font_color", Color(1.0, 0.88, 0.72))
 	_alert_banner.add_child(_alert_label)
 
+	# Crisp bottom-center turnout donning / doffing / on-air HUD feedback strip (hidden when idle)
+	_gear_feedback_panel = PanelContainer.new()
+	_gear_feedback_panel.name = "TurnoutDonningFeedbackStrip"
+	_gear_feedback_panel.set_anchors_preset(Control.PRESET_BOTTOM_WIDE)
+	_gear_feedback_panel.offset_left = 320
+	_gear_feedback_panel.offset_right = -320
+	_gear_feedback_panel.offset_top = -132
+	_gear_feedback_panel.offset_bottom = -84
+	_gear_feedback_panel.visible = false
+	_gear_feedback_panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_gear_feedback_panel.add_theme_stylebox_override("panel", _panel_style(Color(0.035, 0.055, 0.092, 0.90), Color(1.0, 0.72, 0.24, 0.65), 8, 8))
+	_ui_root.add_child(_gear_feedback_panel)
+
+	var gvb := VBoxContainer.new()
+	gvb.add_theme_constant_override("separation", 4)
+	gvb.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_gear_feedback_panel.add_child(gvb)
+
+	_gear_feedback_lbl = RichTextLabel.new()
+	_gear_feedback_lbl.bbcode_enabled = true
+	_gear_feedback_lbl.fit_content = true
+	_gear_feedback_lbl.scroll_active = false
+	_gear_feedback_lbl.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_gear_feedback_lbl.add_theme_font_size_override("normal_font_size", 12)
+	_gear_feedback_lbl.add_theme_font_size_override("bold_font_size", 12)
+	gvb.add_child(_gear_feedback_lbl)
+
+	_gear_feedback_bar = ProgressBar.new()
+	_gear_feedback_bar.max_value = 1.0
+	_gear_feedback_bar.step = 0.0
+	_gear_feedback_bar.show_percentage = false
+	_gear_feedback_bar.custom_minimum_size = Vector2(0, 5)
+	_gear_feedback_bar.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_gear_feedback_bar.add_theme_font_size_override("font_size", 1)
+	_gear_feedback_bar.add_theme_stylebox_override("background", _bar_style(Color(1.0, 1.0, 1.0, 0.14)))
+	_gear_feedback_bar.add_theme_stylebox_override("fill", _bar_style(Color(1.0, 0.76, 0.24)))
+	gvb.add_child(_gear_feedback_bar)
+
 
 func _bar_style(col: Color) -> StyleBoxFlat:
 	var sb := StyleBoxFlat.new()
@@ -1103,12 +1527,258 @@ func _make_action_btn(parent: Node, txt: String, cb: Callable) -> Button:
 
 func _refresh_all_ui() -> void:
 	_refresh_status_strip()
+	_refresh_apparatus_readiness()
 	_refresh_quick_chip()
 	_refresh_role_buttons()
 	_refresh_time_buttons()
 	_refresh_action_buttons()
 	_refresh_career_card()
 	_sync_manual_slider()
+
+
+func _resolve_apparatus_siblings() -> void:
+	var par := get_parent()
+	if par == null:
+		return
+	if not _siblings_checked:
+		_siblings_checked = true
+		var comp: Variant = par.get("engine9_compartments")
+		if comp is Node and is_instance_valid(comp):
+			_sib_compartments = comp as Node
+		var mh: Variant = par.get("modular_hose")
+		if mh is Node and is_instance_valid(mh):
+			_sib_modular_hose = mh as Node
+		var lad: Variant = par.get("ladders_ctrl")
+		if lad is Node and is_instance_valid(lad):
+			_sib_ladders = lad as Node
+		var pp: Variant = par.get("pump_panel")
+		if pp is Node and is_instance_valid(pp):
+			_sib_pump_panel = pp as Node
+		if par.has_meta("e9_real_equipment"):
+			var eq_v: Variant = par.get_meta("e9_real_equipment")
+			if eq_v is Node and is_instance_valid(eq_v):
+				_sib_real_equip = eq_v as Node
+		if _sib_compartments == null or _sib_modular_hose == null or _sib_ladders == null or _sib_pump_panel == null:
+			for ch in par.get_children():
+				if _sib_compartments == null and ch.has_method("get_nozzle_inlet"):
+					_sib_compartments = ch
+				elif _sib_modular_hose == null and ch.has_method("get_status_summary") and ch.has_method("is_hydrant_supply_flowing"):
+					_sib_modular_hose = ch
+				elif _sib_ladders == null and ch.has_method("interact") and "carrying_ladder" in ch:
+					_sib_ladders = ch
+				elif _sib_pump_panel == null and ch.has_method("get_all_discharge_pressures"):
+					_sib_pump_panel = ch
+		if _sib_real_equip == null and is_instance_valid(engine9):
+			var eq_ch := engine9.get_node_or_null("Engine9RealEquipment")
+			if eq_ch != null:
+				_sib_real_equip = eq_ch
+	if not is_instance_valid(_sib_living_interior):
+		var li: Variant = par.get("st9_living_interior")
+		if li is Node and is_instance_valid(li):
+			_sib_living_interior = li as Node
+		else:
+			var li_n := par.get_node_or_null("Station9_LivingInterior")
+			if li_n != null:
+				_sib_living_interior = li_n
+	if not is_instance_valid(_sib_pfr_gear):
+		var pg: Variant = par.get("pfr_gear")
+		if pg is Node and is_instance_valid(pg):
+			_sib_pfr_gear = pg as Node
+		else:
+			var pg_n := par.get_node_or_null("PFR_Station9_Gear")
+			if pg_n != null:
+				_sib_pfr_gear = pg_n
+	if not is_instance_valid(_sib_turnout_ctrl):
+		var tc: Variant = par.get("turnout_ctrl")
+		if tc is Node and is_instance_valid(tc):
+			_sib_turnout_ctrl = tc as Node
+		else:
+			var tc_n := par.get_node_or_null("TurnoutDonningController")
+			if tc_n != null:
+				_sib_turnout_ctrl = tc_n
+	if is_instance_valid(_sib_turnout_ctrl):
+		if _sib_turnout_ctrl.has_signal("donning_feedback") and not _sib_turnout_ctrl.is_connected("donning_feedback", _on_turnout_donning_feedback):
+			_sib_turnout_ctrl.connect("donning_feedback", _on_turnout_donning_feedback)
+		if _sib_turnout_ctrl.has_signal("gear_state_changed") and not _sib_turnout_ctrl.is_connected("gear_state_changed", _on_turnout_gear_state_changed):
+			_sib_turnout_ctrl.connect("gear_state_changed", _on_turnout_gear_state_changed)
+	if not is_instance_valid(dispatch_mgr):
+		var dm: Variant = par.get("dispatch_mgr")
+		if dm is Node and is_instance_valid(dm):
+			dispatch_mgr = dm as Node
+			_connect_dispatch_signals()
+
+
+func _detect_holiday_wreath_active() -> bool:
+	if _wreath_override == 1:
+		return true
+	if _wreath_override == 0:
+		return false
+	if _apparatus_override.has("holiday_wreath"):
+		return bool(_apparatus_override["holiday_wreath"])
+	if is_instance_valid(_sib_real_equip):
+		var wm: Variant = _sib_real_equip.get("_wreath_mode")
+		if wm is String:
+			if String(wm) == "on":
+				return true
+			if String(wm) == "off":
+				return false
+		if _sib_real_equip.has_method("is_holiday_wreath_season"):
+			return bool(_sib_real_equip.call("is_holiday_wreath_season"))
+	if is_instance_valid(engine9):
+		for m_name in ["is_holiday_wreath_active", "get_holiday_wreath_active", "is_holiday_wreath_season"]:
+			if engine9.has_method(m_name):
+				return bool(engine9.call(m_name))
+		for p_name in ["holiday_wreath_active", "holiday_wreath_visible", "holiday_wreath"]:
+			var v: Variant = engine9.get(p_name)
+			if v is bool:
+				return bool(v)
+	return is_holiday_wreath_in_season()
+
+
+func _collect_apparatus_readiness() -> Dictionary:
+	_resolve_apparatus_siblings()
+	var pre1_deployed := false
+	var pre2_deployed := false
+	var supply_pct := 100
+	var supply_flowing := false
+	var tank_gal := RIG_TANK_GAL
+	var rack_lowered := false
+	var rack_moving := false
+	var carrying_lad := false
+	var deployed_ladders := 0
+	var max_ladders := 2
+
+	if is_instance_valid(_sib_real_equip):
+		if _sib_real_equip.has_method("is_ladder_rack_lowered"):
+			rack_lowered = bool(_sib_real_equip.call("is_ladder_rack_lowered"))
+		if _sib_real_equip.has_method("is_ladder_rack_moving"):
+			rack_moving = bool(_sib_real_equip.call("is_ladder_rack_moving"))
+
+	if is_instance_valid(_sib_compartments):
+		var act_line := str(_sib_compartments.get("active_line_id"))
+		if act_line == "preconnect_1":
+			pre1_deployed = true
+		elif act_line == "preconnect_2":
+			pre2_deployed = true
+
+	if is_instance_valid(_sib_modular_hose):
+		if _sib_modular_hose.has_method("get_status_summary"):
+			var ms: Dictionary = _sib_modular_hose.call("get_status_summary")
+			supply_flowing = bool(ms.get("supply_flowing", false))
+			var bed_m := float(ms.get("supply_bed_m", 180.0))
+			supply_pct = clampi(int(round(bed_m / 180.0 * 100.0)), 0, 100)
+			var held_d := str(ms.get("held_discharge_id", ""))
+			if held_d == "preconnect_1":
+				pre1_deployed = true
+			elif held_d == "preconnect_2":
+				pre2_deployed = true
+		var lines_v: Variant = _sib_modular_hose.get("lines")
+		if lines_v is Array:
+			for ln in (lines_v as Array):
+				if ln is Object:
+					var lid := str((ln as Object).get("line_id"))
+					if lid == "preconnect_1":
+						pre1_deployed = true
+					elif lid == "preconnect_2":
+						pre2_deployed = true
+
+	if is_instance_valid(_sib_pump_panel):
+		var tg: Variant = _sib_pump_panel.get("tank_gal")
+		if tg != null:
+			tank_gal = clampf(float(tg), 0.0, RIG_TANK_GAL)
+
+	if is_instance_valid(_sib_ladders):
+		carrying_lad = bool(_sib_ladders.get("carrying_ladder"))
+		var lads: Variant = _sib_ladders.get("ladders")
+		if lads is Array:
+			deployed_ladders = (lads as Array).size()
+		for p_name in ["rack_lowered", "ladder_rack_lowered", "hydraulic_rack_lowered"]:
+			var rv: Variant = _sib_ladders.get(p_name)
+			if rv is bool and bool(rv):
+				rack_lowered = true
+
+	if not rack_lowered and is_instance_valid(engine9):
+		for m_name in ["is_ladder_rack_lowered", "get_ladder_rack_lowered"]:
+			if engine9.has_method(m_name) and bool(engine9.call(m_name)):
+				rack_lowered = true
+				break
+		if not rack_lowered:
+			for p_name in ["ladder_rack_lowered", "rack_lowered", "hydraulic_rack_lowered"]:
+				var rv2: Variant = engine9.get(p_name)
+				if rv2 is bool and bool(rv2):
+					rack_lowered = true
+					break
+
+	# Merge any explicit caller overrides cleanly
+	if _apparatus_override.has("preconnect_1_deployed"):
+		pre1_deployed = bool(_apparatus_override["preconnect_1_deployed"])
+	if _apparatus_override.has("preconnect_2_deployed"):
+		pre2_deployed = bool(_apparatus_override["preconnect_2_deployed"])
+	if _apparatus_override.has("supply_bed_pct"):
+		supply_pct = clampi(int(round(float(_apparatus_override["supply_bed_pct"]))), 0, 100)
+	if _apparatus_override.has("supply_flowing"):
+		supply_flowing = bool(_apparatus_override["supply_flowing"])
+	if _apparatus_override.has("tank_gal"):
+		tank_gal = clampf(float(_apparatus_override["tank_gal"]), 0.0, RIG_TANK_GAL)
+	if _apparatus_override.has("rack_lowered"):
+		rack_lowered = bool(_apparatus_override["rack_lowered"])
+	if _apparatus_override.has("carrying_ladder"):
+		carrying_lad = bool(_apparatus_override["carrying_ladder"])
+	if _apparatus_override.has("deployed_ladders"):
+		deployed_ladders = maxi(0, int(_apparatus_override["deployed_ladders"]))
+
+	return {
+		"preconnect_1_deployed": pre1_deployed,
+		"preconnect_2_deployed": pre2_deployed,
+		"supply_bed_pct": supply_pct,
+		"supply_flowing": supply_flowing,
+		"tank_gal": tank_gal,
+		"rack_lowered": rack_lowered,
+		"rack_moving": rack_moving,
+		"carrying_ladder": carrying_lad,
+		"deployed_ladders": deployed_ladders,
+		"max_ladders": max_ladders,
+		"holiday_wreath": _detect_holiday_wreath_active(),
+	}
+
+
+func _refresh_apparatus_readiness() -> void:
+	if _apparatus_strip_lbl == null:
+		return
+	var st := _collect_apparatus_readiness()
+	var pre1_s := "[color=#ffd04d][b]DEPLOYED[/b][/color]" if bool(st["preconnect_1_deployed"]) else "[color=#4df29c][b]READY[/b][/color]"
+	var pre2_s := "[color=#ffd04d][b]DEPLOYED[/b][/color]" if bool(st["preconnect_2_deployed"]) else "[color=#4df29c][b]READY[/b][/color]"
+	var sup_pct := int(st["supply_bed_pct"])
+	var sup_s := "[color=#38efff][b]HYDRANT FLOW[/b][/color]" if bool(st["supply_flowing"]) else (
+		"[color=#4df29c][b]%d%%[/b][/color]" % sup_pct if sup_pct >= 80 else "[color=#ffd04d][b]%d%%[/b][/color]" % sup_pct
+	)
+	var tank_g := int(round(float(st["tank_gal"])))
+	var tank_col := "#4df29c" if tank_g >= 250 else ("#ffd04d" if tank_g >= 100 else "#ff4b3e")
+
+	var rack_s := "[color=#38efff][b]HYDRAULIC MOVING...[/b][/color]" if bool(st["rack_moving"]) else (
+		"[color=#ffd04d][b]LOWERED[/b][/color] [color=#9ab8dc](Drop-Down)[/color]" if bool(st["rack_lowered"]) else "[color=#4df29c][b]STOWED[/b][/color]"
+	)
+	var dep_l := int(st["deployed_ladders"])
+	var max_l := int(st["max_ladders"])
+	var lad_s := ""
+	if bool(st["carrying_ladder"]):
+		lad_s = "[color=#38efff][b]CARRYING 24' EXT[/b][/color]"
+	elif dep_l >= max_l:
+		lad_s = "[color=#ffd04d][b]ALL %d THROWN[/b][/color]" % dep_l
+	elif dep_l > 0:
+		lad_s = "[color=#ffd04d][b]%d/%d THROWN[/b][/color]" % [dep_l, max_l]
+	else:
+		lad_s = "[color=#4df29c][b]24' EXT READY[/b][/color]"
+
+	var txt := (
+		"[color=#ff7a64][b]ENGINE 9 HOSE BED:[/b][/color] Pre-1 %s  ·  Pre-2 %s  ·  5\" Supply %s  ·  Tank [color=%s][b]%d GAL[/b][/color]\n" +
+		"[color=#ff7a64][b]LADDER RACK [Shift+L]:[/b][/color] %s  ·  %s"
+	) % [pre1_s, pre2_s, sup_s, tank_col, tank_g, rack_s, lad_s]
+
+	if bool(st["holiday_wreath"]):
+		txt += "\n[color=#4df29c][b]✿[/b][/color] [color=#ff5242][b]ENGINE 9 SEASONAL GRILLE WREATH:[/b][/color] [color=#ffd04d][b]MOUNTED[/b][/color] [color=#9ab8dc](PF&R Winter Holiday Tradition)[/color]"
+
+	_apparatus_strip_lbl.text = txt
 
 
 func _on_career_updated(_summary: Dictionary) -> void:
@@ -1146,19 +1816,43 @@ func _refresh_status_strip() -> void:
 		return
 	var meta := get_role_meta()
 	var role_lbl := String(meta.get("label", "DRIVER"))
+	var seat_lbl := String(meta.get("seat", ""))
 	var helmet_col := _helmet_hex(_helmet_rank)
-	var gear_str := "[color=#ffd04d]FULL TURNOUTS[/color]" if _in_turnouts else "[color=#9ab8dc]STATION UNIFORM[/color]"
+	var gear_str := "[color=#4df29c]SCBA ON AIR (%.0f lb)[/color]" % _gear_weight_lb if (_in_turnouts and _on_air) else (
+		"[color=#ffd04d]TURNOUT BUNKER (%.1f lb)[/color]" % _gear_weight_lb if _in_turnouts else "[color=#9ab8dc]STATION UNIFORM (0 lb)[/color]"
+	)
 	var air_col := "#4df29c" if _air_psi > 1500.0 else ("#ffd04d" if _air_psi > 900.0 else "#ff4b3e")
 	var on_air_str := "[color=#4df29c][b]ON AIR[/b][/color]" if _on_air else "[color=#9aa4b2]OFF AIR[/color]"
 	var tool_str := _tool_name if not _tool_name.is_empty() else "HANDS FREE"
 	var clock_str := weather_ctrl.get_time_string() if weather_ctrl != null else "15:12"
+	var shift_platoon := "%s-SHIFT" % get_current_shift_platoon()
+	var alert_mode_str := "[color=#ff9a3c]NIGHT RED->AMBER[/color]" if _is_night_hours() else "[color=#8fa4bd]DAY OPS[/color]"
+	var turnout_str := "[color=#8fa4bd]STANDBY (1710: 60s EMS / 80s Fire)[/color]"
+	if _turnout_active:
+		@warning_ignore("integer_division")
+		var tm := int(_turnout_elapsed_s) / 60
+		@warning_ignore("integer_division")
+		var ts := int(_turnout_elapsed_s) % 60
+		var b_lbl := "60s EMS" if _turnout_is_ems else "80s FIRE"
+		var t_col := "#ff4b3e" if _turnout_elapsed_s > _turnout_bench_s else ("#ffd04d" if _turnout_elapsed_s > _turnout_bench_s - 15.0 else "#4df29c")
+		turnout_str = "[color=%s][b]TURNOUT %02d:%02d[/b][/color] [color=#8fa4bd](NFPA 1710 %s)[/color]" % [t_col, tm, ts, b_lbl]
+	elif _last_turnout_s >= 0.0:
+		@warning_ignore("integer_division")
+		var lm := int(_last_turnout_s) / 60
+		@warning_ignore("integer_division")
+		var ls := int(_last_turnout_s) % 60
+		var l_col := "#4df29c" if _last_turnout_passed else "#ff4b3e"
+		var l_tag := "PASS" if _last_turnout_passed else "OVER"
+		turnout_str = "[color=%s][b]LAST TURNOUT %02d:%02d (%s)[/b][/color] [color=#8fa4bd](1710: %ds)[/color]" % [l_col, lm, ls, l_tag, int(_turnout_bench_s)]
 
 	_status_strip_lbl.text = (
-		"ROLE: [color=%s][b]%s[/b][/color]  |  GEAR: %s  |  HELMET: [color=%s][b]%s[/b][/color]\n" +
-		"SCOTT SCBA: [color=%s][b]%.0f PSI[/b][/color] (%s)  |  TOOL: [b]%s[/b]  |  CLOCK: [b]%s[/b] [%s]"
+		"CREW ROLE: [color=%s][b]%s[/b][/color] [color=#8fa4bd](%s)[/color]  |  GEAR: %s  |  HELMET: [color=%s][b]%s[/b][/color]\n" +
+		"SCOTT SCBA: [color=%s][b]%.0f PSI[/b][/color] (%s)  |  TOOL: [b]%s[/b]  |  CLOCK: [b]%s[/b] [%s]\n" +
+		"SHIFT: [color=#ffd04d][b]%s[/b][/color] (%s)  |  STOPWATCH: %s"
 	) % [
-		helmet_col, role_lbl, gear_str, helmet_col, _helmet_rank.to_upper(),
-		air_col, _air_psi, on_air_str, tool_str, clock_str, _time_mode_badge()
+		helmet_col, role_lbl, seat_lbl, gear_str, helmet_col, _helmet_rank.to_upper(),
+		air_col, _air_psi, on_air_str, tool_str, clock_str, _time_mode_badge(),
+		shift_platoon, alert_mode_str, turnout_str
 	]
 
 
@@ -1185,6 +1879,14 @@ func _refresh_role_buttons() -> void:
 		var selected := (rid == active_role)
 		var meta := _find_role_meta(rid)
 		var accent := _helmet_color(String(meta.get("helmet", "yellow")))
+		var active_tag := "  [ACTIVE]" if selected else ""
+		btn.text = "[%s] %s%s — %s\n     %s" % [
+			String(meta.get("key", "")),
+			String(meta.get("label", rid.to_upper())),
+			active_tag,
+			String(meta.get("seat", "")),
+			String(meta.get("summary", "")),
+		]
 		if selected:
 			btn.add_theme_stylebox_override("normal", _btn_style(Color(accent.r * 0.24, accent.g * 0.24, accent.b * 0.24, 0.94), accent, 7))
 		else:

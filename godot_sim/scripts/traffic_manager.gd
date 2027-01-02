@@ -32,14 +32,23 @@ const OBSTACLE_STOP_MARGIN := 4.5   # bumper-to-obstacle stopping gap (>= 4.0 m 
 const OBSTACLE_SENSE_DIST := 48.0   # lookahead beyond obstacle radius + half_len
 const YIELD_RADIUS := 34.0          # traffic eases off this close to a parked rig with its strobes on
 
-# Code 3: what traffic does for Engine 9 running with strobes or siren
-const YIELD_AHEAD_M := 75.0         # both directions pull right and stop within this distance ahead of the rig
-const YIELD_RELEASE_M := 28.0       # they stay put until the rig is this far past them...
-const YIELD_MERGE_DELAY := 2.5      # ...plus this many seconds
+# Code 3: what traffic does for Engine 9 running with strobes, Q2B siren, or Grover air horn
+const YIELD_AHEAD_M := 72.0         # vehicles ahead in Engine 9's corridor signal right, steer to right curb & decelerate smoothly
+const YIELD_Q2B_AHEAD_M := 84.0     # extended acoustic pickup when Engine 9's Federal Q2B growler is roaring
+const YIELD_HORN_AHEAD_M := 96.0    # extended acoustic pickup when Engine 9 blasts the Grover air horn
+const YIELD_RELEASE_M := 18.0       # hold cleanly at curb until Engine 9 passes...
+const YIELD_MERGE_DELAY := 3.5      # ...then resume smoothly 3.5 s after Engine 9 passes (left signal + clean merge)
 const YIELD_LATERAL_M := 12.0       # further to the side is another street
-const YIELD_PULL_RIGHT := 2.2       # m, limited by the room each vehicle has to its curb
-const YIELD_DECEL := 3.4            # m/s^2
-const CROSS_HOLD_M := 55.0          # cross traffic waits at its stop line while the rig is this close to the crossing
+const YIELD_PULL_MIN := 1.15        # minimum preferred pull-right offset toward curb (m)
+const YIELD_PULL_RIGHT := 2.40      # preferred curb pull-right on 2-lane streets (up to 3.6 m on multi-lane Chavez), strictly clamped inside curb
+const YIELD_PULL_MULTILANE := 3.60  # inner-lane Chavez vehicles pull decisively across into the right curb lane when clear
+const YIELD_CURB_MARGIN := 0.38     # strict inside-curb buffer (38 cm) guaranteeing zero sidewalk driving or pole clipping
+const YIELD_DECEL := 3.2            # m/s^2 realistic smooth pull-over deceleration once at right curb
+const DISTRACTED_DRIVER_RATE := 0.05  # 5% distracted Portland drivers (headphones/coffee)
+const DISTRACTED_HESITATION_S := 0.90 # ~0.9 s delayed reaction to Code-3, cleared immediately by an Engine 9 air-horn blast
+const AIR_HORN_WAKE_DIST_M := 96.0    # distance within which Engine 9's air horn immediately wakes distracted drivers
+const AIR_HORN_PULSE_HOLD_S := 0.55   # brief acoustic latch so even a short air-horn tap clears hesitation across perception ticks
+const CROSS_HOLD_M := 85.0          # cross-street traffic holds cleanly behind its stop bar while Engine 9 clears
 const CODE3_IDLE_S := 6.0           # a rig standing still for longer no longer holds traffic up
 const SHADOW_STRIDE := 4            # physics ticks between shadow & detail range updates
 const JUNCTION_CELL := 32.0
@@ -458,10 +467,16 @@ class AIVehicle:
 	var lat: float = 0.0             # current sideways shift (+ = right, toward the curb)
 	var lat_target: float = 0.0
 	var lat_vel: float = 0.0
-	var yield_t: float = 0.0         # >0: pulled over for Engine 9; refreshed while it approaches, then the merge delay
+	var yield_t: float = 0.0         # >0: pulled over for Engine 9; refreshed while approaching, then 3.5 s smooth resume countdown
 	var yield_age: float = 0.0
 	var yield_side: float = 0.0      # sideways distance from Engine 9's line, m
 	var yield_near: bool = false     # Engine 9 is right behind in the same direction
+	var yield_passed_e9: bool = false # Engine 9 passed this vehicle -> counting down 3.5 s to smooth resume
+	var is_distracted_driver: bool = false   # 5% distracted Portland driver (~0.9 s hesitation, woken immediately by air horn)
+	var distract_base_s: float = DISTRACTED_HESITATION_S
+	var distract_delay_t: float = 0.0
+	var distract_triggered: bool = false
+	var horn_alerted: bool = false           # snapped awake by Engine 9's Grover air horn
 	var merging: bool = false        # easing back into the lane after a yield
 	var soft_brake: bool = false
 	var near_ids: PackedInt32Array = PackedInt32Array()
@@ -530,6 +545,10 @@ class AIVehicle:
 		yield_t = 0.0
 		yield_age = 0.0
 		yield_near = false
+		yield_passed_e9 = false
+		distract_delay_t = 0.0
+		distract_triggered = false
+		horn_alerted = false
 		merging = false
 		soft_brake = false
 		emergency_brake = false
@@ -595,10 +614,14 @@ var _e9_moving: bool = false
 var _e9_still_t: float = 999.0
 var _e9_siren_prev: int = 0
 var _e9_driven_prev: bool = false
+var _e9_q2b: bool = false
+var _e9_air_horn: bool = false
+var _e9_horn_pulse_t: float = 0.0
 var _e9_xz: Vector2 = Vector2.INF
 var _e9_travel: Vector2 = Vector2.UP
 var _curb_box: BoxShape3D
 var _curb_query: PhysicsShapeQueryParameters3D
+var _civilian_spawn_idx: int = 0
 
 # V16 Phase 1D: Procedural 3D horn / tire-screech / impact audio pool + fire-zone integration
 var _sfx_pool: Array[AudioStreamPlayer3D] = []
@@ -1115,7 +1138,15 @@ func _add_vehicle(spec: Array, path: LanePath, s: float, lane_off: float, road_h
 	v.target_spd = v.base_speed
 	v.rank = ROAD_RANK[hw]
 	_build_body(v, spec, headsign, str(vehicles.size()))
-	v.max_right = maxf(0.0, road_half_w - lane_off - v.half_wid - 0.2)
+	v.max_right = maxf(0.0, road_half_w - lane_off - v.half_wid - YIELD_CURB_MARGIN)
+	# Deterministic exact 5% distracted Portland driver assignment (civilian cars only; never buses, cyclists, or agency rigs)
+	var low_p := v.model_path.to_lower()
+	var is_civilian_car := not v.is_bus and not v.is_cyclist and not ("ppb" in low_p) and not ("battalion" in low_p)
+	if is_civilian_car:
+		if _civilian_spawn_idx % 20 == 7:
+			v.is_distracted_driver = true
+			v.distract_base_s = 0.85 + float(posmod(_civilian_spawn_idx * 13, 11)) * 0.01
+		_civilian_spawn_idx += 1
 	add_child(v.body)
 
 	vehicles.append(v)
@@ -1539,7 +1570,7 @@ func _physics_process(delta: float) -> void:
 		var tgt := minf(minf(v.target_spd, v.path.vmax_at(v.s)), v.player_speed_limit)
 		if v.hazard_stop_timer > 0.0 or v.fire_stalled or v.player_hold_stop or (v.rig != null and v.rig.open > 0.0):
 			tgt = 0.0                         # never pull away with open doors, stalled, hazard-stopped, or player in lane
-		var decel_rate := v.emergency_decel if v.emergency_brake else (YIELD_DECEL if v.soft_brake else 9.0)
+		var decel_rate := v.emergency_decel if v.emergency_brake else ((YIELD_DECEL * 1.3 if v.horn_alerted else YIELD_DECEL) if v.soft_brake else 9.0)
 		v.cur_speed = move_toward(v.cur_speed, tgt, (v.accel if tgt > v.cur_speed else decel_rate) * delta)
 		var decel := (prev - v.cur_speed) / maxf(delta, 0.0001)
 		if v.blocked or v.emergency_brake or v.player_hold_stop or v.hazard_stop_timer > 0.0 or v.fire_stalled or prev > tgt + 1.2 or decel > 1.0:
@@ -1550,10 +1581,13 @@ func _physics_process(delta: float) -> void:
 		if v.hazard_stop_timer > 0.0 or v.fire_stalled:
 			v.signal_mode = 3
 		var prev_lat := v.lat
-		# A vehicle only moves sideways by steering while it rolls, easing into and out of the lane change.
-		var lat_cap := minf(1.05, v.cur_speed * 0.26)
-		v.lat_vel = clampf(move_toward(v.lat_vel, (v.lat_target - v.lat) * 1.8, 1.6 * delta), -lat_cap, lat_cap)
-		v.lat += v.lat_vel * delta
+		# Smooth curb pull-over steering while rolling (crisper when pulling right for Code-3; strictly inside v.max_right so zero sidewalk driving!)
+		var pulling_over := v.yield_t > 0.0 and v.lat_target > v.lat + 0.04
+		var lat_cap := minf(1.55 if pulling_over else 1.05, maxf(v.cur_speed * (0.42 if pulling_over else 0.26), 0.28 if (pulling_over and v.cur_speed > 0.25) else 0.0))
+		var lat_acc := (3.0 if v.horn_alerted else 2.4) if pulling_over else 1.6
+		var lat_gain := 2.2 if pulling_over else 1.8
+		v.lat_vel = clampf(move_toward(v.lat_vel, (v.lat_target - v.lat) * lat_gain, lat_acc * delta), -lat_cap, lat_cap)
+		v.lat = clampf(v.lat + v.lat_vel * delta, -0.65, v.max_right)
 		if v.cur_speed > 0.02 or v.lat != prev_lat:
 			var dist := v.cur_speed * delta
 			v.s = v.path.wrap_s(v.s + dist)
@@ -1731,7 +1765,7 @@ func _stream_bubble_around_camera(dt: float, focus_override: Vector3 = Vector3.I
 				v.path = path
 				v.s = s
 				v.rank = int(lane_info["rank"])
-				v.max_right = maxf(0.0, float(lane_info["road_half_w"]) - float(lane_info["lane_off"]) - v.half_wid - 0.2)
+				v.max_right = maxf(0.0, float(lane_info["road_half_w"]) - float(lane_info["lane_off"]) - v.half_wid - YIELD_CURB_MARGIN)
 				v.clear_maneuver()
 				v.cur_speed = v.base_speed * 0.72
 				v.target_spd = v.base_speed
@@ -1893,6 +1927,17 @@ func _perceive(i: int, dt: float) -> void:
 	# How far this vehicle can shift before it touches one alongside
 	var room_r := INF
 	var room_l := -INF
+	# Pre-query signal ahead once per perception tick so both crossing-traffic anti-deadlock & stop-bar logic share it.
+	var vp3 := v.body.global_position
+	var sq: Dictionary = signal_ctrl.query_signal_ahead(vp3, f) if signal_ctrl != null else {}
+	var my_sig_green := bool(sq.get("active", false)) and int(sq.get("state", 2)) == TrafficSignalController.LightState.GREEN
+	# Anti-gridlock: detect a junction ahead so we never creep into an intersection box whose far side is jammed.
+	var box_ahead := _junction_near(p + f * (v.half_len + 10.0), 16.0)
+	var box_bar_gap := INF
+	if box_ahead.is_finite():
+		var b_along := (Vector2(box_ahead.x, box_ahead.y) - p).dot(f)
+		if b_along > 0.0:
+			box_bar_gap = b_along - box_ahead.z - 1.5 - v.half_len
 
 	if _tick >= v.near_expiry:
 		v.near_expiry = _tick + NEIGHBOUR_TICKS
@@ -1914,6 +1959,12 @@ func _perceive(i: int, dt: float) -> void:
 				# A long vehicle's tail swings out while it turns around, so hang further back from it.
 				var swing := o.half_len * 0.5 if o.path.vmax_at(o.s) < 6.0 else 0.0
 				limit = minf(limit, _speed_for_gap(ds - v.half_len - o.half_len - swing, o.cur_speed))
+				# Keep-box-clear anti-gridlock: if a stopped/crawling lead vehicle leaves no room on the far side of an
+				# intersection we have not yet entered, wait cleanly behind the near stop bar!
+				if box_ahead.is_finite() and box_bar_gap > 0.25 and o.cur_speed < 0.7:
+					var need_clear := box_bar_gap + box_ahead.z * 2.0 + v.half_len * 2.0 + 1.2
+					if ds - v.half_len - o.half_len < need_clear:
+						limit = minf(limit, _speed_for_gap(box_bar_gap, 0.0))
 			continue
 
 		var along := rel.dot(f)
@@ -1958,9 +2009,14 @@ func _perceive(i: int, dt: float) -> void:
 		var ot_gap := t_ot - o.half_len - v.half_wid - 1.2
 		if my_gap < -0.6 or my_gap > 26.0 or t_ot + o.half_len + v.half_wid + 0.8 < 0.0:
 			continue    # already committed / too far away / the other vehicle has cleared
+		# Anti-deadlock: never yield to a stationary cross-street vehicle stopped cleanly outside our physical corridor
+		# (e.g., waiting behind its own red-light / stop-sign bar while we hold GREEN!).
+		if o.cur_speed < 0.25 and t_ot > o.half_len + v.half_wid + 0.35:
+			if my_sig_green or ghost or ot_gap > 0.0:
+				continue
 		var must_yield := false
 		if ot_gap <= 0.0:
-			must_yield = not (ghost and o.cur_speed < 0.2)
+			must_yield = not (ghost and o.cur_speed < 0.25)
 		elif o.cur_speed > 0.4 and ot_gap < 30.0:
 			var other_first := o.rank > v.rank
 			if o.rank == v.rank:
@@ -1992,7 +2048,7 @@ func _perceive(i: int, dt: float) -> void:
 			fire_blocked = true
 
 	if engine9_ref != null:
-		var e9_res := _react_to_engine9(v, p, f, r, limit, shift)
+		var e9_res := _react_to_engine9(v, p, f, r, limit, shift, dt)
 		limit = e9_res.x
 		shift = e9_res.y
 		var e9_rel := _e9_xz - p
@@ -2004,17 +2060,17 @@ func _perceive(i: int, dt: float) -> void:
 	# V16: cyclists obey signals cleanly behind the stop bar AND follow through once inside an intersection box!
 	var sig_mode := 0
 	if signal_ctrl != null:
-		var vp3 := v.body.global_position
 		# 1. Obey Red & Yellow Traffic Signals (stop cleanly behind stop bar; never freeze inside intersection box!)
-		var sq := signal_ctrl.query_signal_ahead(vp3, f)
 		if bool(sq.get("should_stop", false)):
 			var s_dist := float(sq.get("dist_m", 10.0))
+			var is_preempt := bool(sq.get("preempted", false))
 			var box := _junction_near(p + f * s_dist, 15.0)
-			var bar_gap := s_dist - v.half_len - (box.z if box.is_finite() else 6.0) - 1.5
-			if bar_gap >= -0.25 and _can_stop_in(v, maxf(bar_gap, 0.0)):
-				limit = minf(limit, sqrt(2.0 * COMFORT_BRAKE * maxf(bar_gap, 0.0)))
-			elif bar_gap >= 0.0 and int(sq.get("state", 2)) != 1 and not v.is_cyclist:
-				# Approaching red before entering the box: stop before entering cross-traffic
+			var bar_gap := s_dist - v.half_len - (box.z if box.is_finite() else 6.0) - (1.65 if is_preempt else 1.5)
+			var brake_use := COMFORT_BRAKE * 1.2 if is_preempt else COMFORT_BRAKE
+			if bar_gap >= (-0.45 if is_preempt else -0.25) and _can_stop_in(v, maxf(bar_gap, 0.0)):
+				limit = minf(limit, sqrt(2.0 * brake_use * maxf(bar_gap, 0.0)))
+			elif bar_gap >= 0.0 and (is_preempt or int(sq.get("state", 2)) != 1) and not v.is_cyclist:
+				# Approaching red or Opticom-preempted cross street before entering the box: hold cleanly behind stop bar
 				limit = minf(limit, _speed_for_gap(maxf(bar_gap, 0.0), 0.0))
 			# Else: already past stop bar inside the intersection box -> maintain speed & clear the intersection!
 		# 2. Obey Official PBOT STOP Signs (full 1.6s stop behind stop line, then proceed!)
@@ -2089,10 +2145,13 @@ func _perceive(i: int, dt: float) -> void:
 	else:
 		v.yield_age = 0.0
 		v.yield_near = false
+		v.yield_passed_e9 = false
 		if v.merging:
-			v.merging = v.lat > 0.12
+			v.merging = v.lat > 0.10
 			if sig_mode == 0:
 				sig_mode = 1
+		else:
+			v.horn_alerted = false
 
 	# Automatic amber turn signals when pulling right for siren or shifting left around cyclists!
 	if sig_mode == 0:
@@ -2115,35 +2174,47 @@ func _perceive(i: int, dt: float) -> void:
 		v.lat_target = maxf(v.lat_target, minf(v.lat, room_l))
 	v.blocked = v.target_spd < 1.5 and v.target_spd < v.base_speed - 1.0
 
-	# Gridlock release: after 8 s nose-to-nose with cross traffic, ignore *stationary* cross traffic briefly.
-	if cross_stop and v.cur_speed < 0.15:
+	# Fast deterministic anti-gridlock release: dissolves any rare cross-traffic / corner stalemate before queues lock up.
+	if cross_stop and v.cur_speed < 0.18:
 		v.jam_time += dt
-		if v.jam_time > 8.0 + float(i % 5):
+		if v.jam_time > 4.5 + float(i % 4) * 0.75:
 			v.jam_time = 0.0
-			v.ghost_time = 4.0
+			v.ghost_time = 4.5
 	else:
 		v.jam_time = 0.0
 
 
 func _track_engine9(delta: float) -> void:
 	_code3 = false
+	_e9_q2b = false
+	_e9_air_horn = false
 	if engine9_ref == null or not is_instance_valid(engine9_ref):
+		_e9_horn_pulse_t = maxf(0.0, _e9_horn_pulse_t - delta)
 		return
 	var e9 := engine9_ref
 	var b := e9.global_transform.basis
 	_e9_xz = Vector2(e9.global_position.x, e9.global_position.z)
 	_e9_moving = absf(e9.speed_mps) > 0.6
 	_e9_travel = Vector2(-b.z.x, -b.z.z).normalized() * (signf(e9.speed_mps) if _e9_moving else 1.0)
-	var siren := e9.siren_audio.siren_mode if e9.siren_audio != null else 0
-	_e9_alarm = e9.strobes_on or siren > 0
-	# Starting the siren or climbing into the cab counts as setting off, even before the wheels turn.
-	if _e9_moving or siren != _e9_siren_prev or (e9.is_driven and not _e9_driven_prev):
+	var siren_node := e9.siren_audio
+	var siren := siren_node.siren_mode if siren_node != null else 0
+	var growler := bool(siren_node.growler_pressed) if siren_node != null else false
+	var horn_now := bool(siren_node.air_horn_active) if siren_node != null else false
+	_e9_q2b = growler or siren == SirenAudioSynthesizer.MODE_Q2B
+	_e9_air_horn = horn_now
+	if horn_now:
+		_e9_horn_pulse_t = AIR_HORN_PULSE_HOLD_S
+	else:
+		_e9_horn_pulse_t = maxf(0.0, _e9_horn_pulse_t - delta)
+	_e9_alarm = e9.strobes_on or siren > 0 or growler or horn_now
+	# Starting the siren, Q2B pedal, air horn, or climbing into the cab counts as setting off, even before the wheels turn.
+	if _e9_moving or siren != _e9_siren_prev or growler or horn_now or (e9.is_driven and not _e9_driven_prev):
 		_e9_still_t = 0.0
 	else:
 		_e9_still_t += delta
 	_e9_siren_prev = siren
 	_e9_driven_prev = e9.is_driven
-	_code3 = _e9_alarm and (e9.is_driven or _e9_moving or siren > 0) and _e9_still_t < CODE3_IDLE_S
+	_code3 = _e9_alarm and (e9.is_driven or _e9_moving or siren > 0 or growler or horn_now) and _e9_still_t < CODE3_IDLE_S
 
 
 func is_code3_active() -> bool:
@@ -2151,14 +2222,22 @@ func is_code3_active() -> bool:
 	return _code3
 
 
-func _react_to_engine9(v: AIVehicle, p: Vector2, f: Vector2, r: Vector2, limit_in: float, shift_in: float) -> Vector2:
-	## Returns (speed limit, sideways shift) after accounting for Engine 9. Also starts or refreshes a Code 3 pull-over.
+func _react_to_engine9(v: AIVehicle, p: Vector2, f: Vector2, r: Vector2, limit_in: float, shift_in: float, dt: float = 0.05) -> Vector2:
+	## Returns (speed limit, sideways shift) after accounting for Engine 9.
+	## Starts or refreshes a Code-3 right-curb pull-over with 5% distracted Portland driver hesitation (~0.9 s,
+	## cleared immediately by an Engine 9 air-horn blast) and smooth 3.5 s resume after Engine 9 passes.
 	var limit := limit_in
 	var shift := shift_in
 	var e9 := engine9_ref
 	var rel := _e9_xz - p
 	var dist := rel.length()
-	if dist > YIELD_AHEAD_M + 20.0:
+	var horn_blast := _e9_air_horn or _e9_horn_pulse_t > 0.0
+	var yield_reach := YIELD_HORN_AHEAD_M if horn_blast else (YIELD_Q2B_AHEAD_M if _e9_q2b else YIELD_AHEAD_M)
+	if dist > maxf(yield_reach, CROSS_HOLD_M) + 25.0:
+		if v.yield_t <= 0.0:
+			v.distract_triggered = false
+			v.distract_delay_t = 0.0
+			v.horn_alerted = false
 		return Vector2(limit, shift)
 	var e_speed := absf(e9.speed_mps)
 	var travel := _e9_travel
@@ -2175,13 +2254,35 @@ func _react_to_engine9(v: AIVehicle, p: Vector2, f: Vector2, r: Vector2, limit_i
 	if absf(hd) < 0.7:
 		limit = minf(limit, _hold_for_crossing(v, p, f, rel, e_speed))
 	elif _code3:
-		var ahead := -rel.dot(travel)                                  # of Engine 9
+		var ahead := -rel.dot(travel)                                  # distance ahead of Engine 9 along its travel direction
 		v.yield_side = absf(rel.dot(Vector2(-travel.y, travel.x)))
-		v.yield_near = hd > 0.0 and ahead > 0.0 and ahead < 35.0
-		var from := -YIELD_RELEASE_M if v.yield_t > 0.0 else 0.0
+		v.yield_near = hd > 0.0 and ahead > -2.0 and ahead < 42.0
 		# Mid U-turn there is no right-hand curb to pull over to, so finish the turn first.
-		if ahead > from and ahead < YIELD_AHEAD_M and v.yield_side < YIELD_LATERAL_M and v.path.vmax_at(v.s) > 6.0:
-			v.yield_t = YIELD_MERGE_DELAY
+		if ahead > -3.0 and ahead < yield_reach and v.yield_side < YIELD_LATERAL_M and v.path.vmax_at(v.s) > 6.0:
+			# 5% distracted Portland driver hesitation (~0.9 s delayed reaction, cleared promptly by an air-horn blast!)
+			if v.is_distracted_driver and v.yield_t <= 0.0:
+				if horn_blast and dist <= AIR_HORN_WAKE_DIST_M:
+					v.distract_triggered = true
+					v.distract_delay_t = 0.0
+					v.horn_alerted = true
+				elif not v.distract_triggered:
+					v.distract_triggered = true
+					v.distract_delay_t = v.distract_base_s
+				elif v.distract_delay_t > 0.0:
+					v.distract_delay_t = maxf(0.0, v.distract_delay_t - dt)
+			if not (v.is_distracted_driver and v.distract_delay_t > 0.0):
+				if horn_blast and dist <= AIR_HORN_WAKE_DIST_M:
+					v.horn_alerted = true
+				v.yield_t = YIELD_MERGE_DELAY
+				v.yield_passed_e9 = false
+		elif v.yield_t > 0.0 and ahead <= -3.0:
+			# Engine 9 has cleanly passed: let yield_t count down the full 3.5 s before smooth left-signal resume!
+			v.yield_passed_e9 = true
+	else:
+		if v.yield_t <= 0.0:
+			v.distract_triggered = false
+			v.distract_delay_t = 0.0
+			v.horn_alerted = false
 
 	if _e9_alarm and not _code3 and dist < YIELD_RADIUS:
 		# Strobes flashing on the parked rig (its default state): ease off, but don't freeze Chavez forever.
@@ -2192,7 +2293,7 @@ func _react_to_engine9(v: AIVehicle, p: Vector2, f: Vector2, r: Vector2, limit_i
 func _hold_for_crossing(v: AIVehicle, p: Vector2, f: Vector2, rel: Vector2, e_speed: float) -> float:
 	## Speed limit for a vehicle whose path crosses Engine 9's. The engine always goes first. At Code 3 traffic waits at
 	## the stop line from CROSS_HOLD_M out; with the siren going it also holds short of the apron before the rig rolls.
-	var siren_on := _e9_siren_prev > 0
+	var siren_on := _e9_siren_prev > 0 or _e9_q2b or _e9_air_horn or _e9_horn_pulse_t > 0.0
 	if not (_code3 or _e9_moving or (engine9_ref.is_driven and siren_on)):
 		return INF
 	var det := f.cross(_e9_travel)
@@ -2200,8 +2301,8 @@ func _hold_for_crossing(v: AIVehicle, p: Vector2, f: Vector2, rel: Vector2, e_sp
 		return INF
 	var to_line := rel.cross(_e9_travel) / det      # along our heading to Engine 9's line of travel
 	var to_cross := rel.cross(f) / det              # along Engine 9's line to our crossing point
-	if to_line + v.half_len + 1.79 < 0.0 or to_cross < -(5.7 + v.half_wid):
-		return INF     # we have crossed, or the rig has
+	if to_line + v.half_len + 1.79 < 0.0 or to_cross < -(7.5 + v.half_wid):
+		return INF     # we have crossed, or Engine 9's tailboard has cleanly cleared the intersection
 	if _code3 and (_e9_moving or siren_on) and to_cross < CROSS_HOLD_M + 4.7:
 		var junction := _junction_near(p + f * to_line, 15.0)
 		if junction.is_finite():
@@ -2222,38 +2323,51 @@ static func _can_stop_in(v: AIVehicle, gap: float) -> bool:
 
 
 func _yield_shift(v: AIVehicle, room_r: float) -> float:
-	## Sideways target of a pull-over: toward the curb as far as the road, the traffic alongside & anything parked allow.
-	if v.cur_speed < 0.05 and v.lat > 0.05:
-		return v.lat                      # stopped: stay put
-	var want := minf(minf(YIELD_PULL_RIGHT, v.max_right), maxf(room_r, 0.0))
-	for share: float in [1.0, 0.5]:
-		if want * share <= v.lat + 0.05 or _curb_is_clear(v, want * share):
-			return want * share
-	return maxf(v.lat, 0.0)
+	## Sideways target of a Code-3 pull-over: steers cleanly to the right curb (strictly clamped inside road half-width
+	## `v.max_right` for guaranteed zero sidewalk driving!) and verified clear of parked cars, poles, trees & buildings.
+	if v.cur_speed < 0.05 and v.lat > 0.15:
+		return clampf(v.lat, 0.0, v.max_right)     # stopped cleanly at curb: hold position
+	var preferred_cap := YIELD_PULL_MULTILANE if v.max_right > 2.6 else YIELD_PULL_RIGHT
+	var preferred := clampf(preferred_cap - maxf(v.half_wid - 0.92, 0.0) * 0.9, YIELD_PULL_MIN, preferred_cap)
+	var want := minf(minf(preferred, v.max_right), maxf(room_r, 0.0))
+	for share: float in [1.0, 0.80, 0.60, 0.40]:
+		var cand := want * share
+		if cand <= v.lat + 0.05 or _curb_is_clear(v, cand):
+			return clampf(cand, 0.0, v.max_right)
+	return clampf(v.lat, 0.0, v.max_right)
 
 
 func _yield_speed(v: AIVehicle, p: Vector2, shift: float) -> float:
-	## Rolls slowly while steering to the curb, then stops. Never stops in a junction, and never right in front of
-	## Engine 9 where there is no room to get out of its way.
+	## Steers cleanly to the right curb while rolling, THEN decelerates smoothly to 0 instead of freezing in the center lane.
+	## Never stops inside an intersection box, and rolls forward past parked cars when the right curb is temporarily occupied.
 	var box := _junction_near(p, 16.0)
-	if box.is_finite() and Vector2(box.x, box.y).distance_to(p) < box.z + v.half_len + 0.5:
-		return 5.0
-	if v.yield_near and v.yield_side < v.half_wid + 1.35 and shift < 0.7 and v.cur_speed > 0.05:
-		return v.base_speed * 0.5
-	if v.lat > shift - 0.12 or v.yield_age > 9.0:
+	if box.is_finite() and Vector2(box.x, box.y).distance_to(p) < box.z + v.half_len + 1.0:
+		return 5.8
+	# Still steering toward the right curb: keep gentle rolling speed so tires smoothly reach the curb without stalling mid-lane!
+	if shift > 0.25 and v.lat < shift - 0.14:
+		if v.horn_alerted:
+			return clampf(v.base_speed * 0.54, 3.8, 6.0)
+		return clampf(v.base_speed * 0.46, 3.2, 5.4)
+	# Curb temporarily occupied right here (or narrow 1-lane street directly ahead of Engine 9): keep rolling forward to clear!
+	if shift <= 0.25 and v.yield_near and v.yield_side < v.half_wid + 1.85 and not v.yield_passed_e9:
+		return clampf(v.base_speed * (0.62 if v.max_right <= 0.45 else 0.52), 3.6, 6.2)
+	# Cleanly pulled to the right curb (or already held for > 7.5 s): decelerate smoothly to a calm stop and hold until 3.5 s post-pass.
+	if (shift > 0.20 and v.lat >= shift - 0.14) or v.yield_age > 7.5 or v.max_right <= 0.45:
 		return 0.0
-	return clampf(v.base_speed * 0.4, 2.2, 4.5)
+	return clampf(v.base_speed * 0.40, 2.6, 4.6)
 
 
 func _curb_is_clear(v: AIVehicle, lat: float) -> bool:
 	## False when a parked car, pole, wall or person stands where the vehicle would pull over. AI traffic is handled by
-	## the spacing rules instead.
+	## the spacing rules instead. Skipped for culled/far AI to preserve 60-FPS Jolt physics budget.
+	if v.far or v.lod == 2 or not is_inside_tree() or get_world_3d() == null:
+		return true
 	if _curb_box == null:
 		_curb_box = BoxShape3D.new()
 		_curb_query = PhysicsShapeQueryParameters3D.new()
 		_curb_query.shape = _curb_box
 		_curb_query.collision_mask = 2 | VEHICLE_LAYER | 16
-	_curb_box.size = Vector3(v.half_wid * 2.0 + 0.2, 0.9, v.half_len * 2.0 + 6.0)
+	_curb_box.size = Vector3(v.half_wid * 2.0 + 0.25, 0.9, v.half_len * 2.0 + 6.0)
 	var xf := v.body.transform
 	_curb_query.transform = Transform3D(xf.basis, xf.origin + xf.basis * Vector3(lat - v.lat, 0.95, -3.0))
 	_curb_query.exclude = [v.body.get_rid()]       # a hollow bus would fill all the results with its own walls & seats

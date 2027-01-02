@@ -28,10 +28,12 @@ const GLB_CHIEF_C4 := "res://assets_v4/v11_chief_c4_truck.glb"
 const GLB_CHIEF_C4_TRAY := "res://assets_v4/v11_chief_c4_tray.glb"
 const GLB_AMR_AMBULANCE := "res://assets_v4/v11_amr_ambulance.glb"
 const GLB_PPB_INTERCEPTOR := "res://assets_v4/v10_veh_ppb_interceptor.glb"
+const GLB_PFR_TRUCK := "res://assets_v4/v15_pfr_truck25_aerial.glb"
 const GLB_BACKUP_ENGINE := "res://assets_v4/engine_backup_pierce.glb"
 const GLB_BACKUP_ENGINE_FALLBACK := "res://assets_v4/engine9_exterior_pierce.glb"
 
 const LAYER_VEHICLE := 4        # Physics Layer 3 (bit 4 = solid vehicles, same as Engine 9 & Traffic!)
+const LAYER_BUILDING := 2       # Physics Layer 2 (bit 2 = rotated OBB building walls & walk-in shells)
 const C4_PARK_XZ := Vector2(-23.2, -10.55)
 const C4_PARK_YAW := PI * 0.5   # Facing west (-X) toward Chavez Blvd, parallel to Engine 9
 const TRAY_STOWED_POS := Vector3(0.0, 0.782, 1.79)
@@ -40,6 +42,28 @@ const TRAY_SLIDE_SPEED := 1.42  # m/s (~1.02s full slide)
 const INTERACT_REACH_M := 3.6
 const C4_TRUCK_VIS_END := 180.0
 const C4_TRAY_VIS_END := 45.0   # Small Scott / medical / whiteboard items
+const STROBE_CULL_DIST := 165.0
+const FLOOD_CULL_DIST := 125.0
+const CULL_UPDATE_INTERVAL := 0.15
+
+# Blue Card ICS / NFPA 1500 fireground tactical staging safety constants
+const COLLAPSE_ZONE_MULT := 1.5         # Strict 1.5x building-height structural collapse zone
+const DEFAULT_BLDG_HEIGHT_M := 10.0     # Typical 2-story Portland wood-frame residential height when unindexed
+const FIRE_STANDOFF_MIN_M := 18.0       # Minimum standoff from active structure flames
+const CAR_FIRE_STANDOFF_M := 14.0       # Minimum standoff from active vehicle fire
+const BACKDRAFT_BLAST_STANDOFF_M := 24.0 # Expanded blast-zone clearance when backdraft-primed or flashover active
+const AMR_EXTRA_STANDOFF_M := 3.5       # Extra EMS cold/warm transition standoff for Medic 309
+const CURB_CLEARANCE_M := 0.35          # Inside-curb margin so tires/mirrors never clip sidewalks or poles
+const E9_FRONT_CLEAR_M := 9.5           # Keep >= 5 m ahead of Engine 9's front bumper (intake / trash line / egress)
+const E9_TAILBOARD_CLEAR_M := 11.2      # Keep >= 6.6 m behind Engine 9's tailboard (4 rear hose beds + booster reel)
+const E9_PUMP_SIDE_CLEAR_M := 5.4       # Driver-side 1500 GPM pump panel & crosslay operator bay clearance
+const E9_OFFICER_SIDE_CLEAR_M := 4.4    # Officer-side hydraulic drop-down ladder rack & hydrant intake clearance
+const HYDRANT_KEEP_CLEAR_M := 4.6       # Keep active fire hydrant nozzle face completely unobstructed
+const HYDRANT_CORRIDOR_PAD_M := 2.75    # Clear 5" LDH supply corridor width between Engine 9 & active hydrant
+
+# Synchronized Whelen Code-3 Response & NFPA 1901 On-Scene Blocking Cadences (shared with PortlandCivicAndAgencyFleet)
+const WHELEN_RESPONSE_HZ := 2.75        # Fast alternating Code-3 ActionFlash while driving in
+const WHELEN_BLOCKING_HZ := 1.25        # 75 FPM synced NFPA 1901 SignalAlert 75 blocking cadence once staged
 
 # V15F MAYDAY Command Post Alpha & Priority Red Command Beacon constants
 const MAYDAY_CP_ALPHA_DIST := 25.0      # 22-28 m street view of scene_pos for Command Post Alpha
@@ -50,9 +74,14 @@ const MAYDAY_BEACON_BASE_ENERGY := 2.2
 const MAYDAY_BEACON_RANGE := 24.0
 
 ## Dispatch agency code -> unit kind (Engine 9 "E9" is the player's rig, so it is never spawned here)
-const AGENCY_UNIT_KIND := {"C4": "c4", "AMR": "amr", "PPB": "ppb", "E2": "e2"}
+const AGENCY_UNIT_KIND := {
+	"C4": "c4", "AMR": "amr", "PPB": "ppb",
+	"E2": "e2", "E19": "e2", "ENGINE19": "e2", "E25": "e2", "E1": "e2",
+	"T19": "truck", "TRUCK19": "truck", "L19": "truck",
+	"T25": "truck", "TRUCK": "truck", "T1": "truck", "T7": "truck", "L25": "truck",
+}
 
-## Usual response per call type, used when the call lists no agencies (matches DispatchManager)
+## Usual response per call type, used when the call lists no agencies (matches PF&R FMA 09 Box Alarm assignments)
 const DEFAULT_AGENCIES := {
 	"medical":           ["AMR"],
 	"medical_overdose":  ["AMR", "PPB"],
@@ -61,22 +90,25 @@ const DEFAULT_AGENCIES := {
 	"car_fire":          ["PPB"],
 	"car_into_building": ["C4", "AMR", "PPB"],
 	"gas_leak":          ["C4", "PPB"],
-	"structure_fire":    ["C4", "AMR"],
-	"commercial_fire":   ["C4", "AMR", "PPB"],
+	"structure_fire":    ["C4", "T19", "E19", "AMR"],
+	"commercial_fire":   ["C4", "T19", "E19", "AMR", "PPB"],
 }
 
 ## Parking spot per unit around the scene: [along_m, side_m, yaw_offset_deg]
+## Note: side_m sign selects preferred curb side; magnitude is strictly clamped inside the real street curb!
 const UNIT_STAGING_DEFAULT := {
-	"c4":  [-17.5, -5.2, 165.0],   # Command post angled w/ rear whiteboard facing the incident
-	"amr": [16.5, 5.2, -12.0],
-	"ppb": [-27.5, 2.5, 30.0],
-	"e2":  [-36.5, -4.8, 8.0],     # 2nd-Alarm Mutual-Aid Pierce Engine curb staging
+	"c4":    [-25.5, -4.4, 168.0],  # Battalion Chief 4 Command Post Alpha outside 1.5x collapse zone, rear whiteboard facing scene
+	"truck": [24.0, 4.2, 14.0],     # PF&R Truck 19 aerial/ladder access positioned on exposure side, clear of Engine 9 & collapse zone
+	"amr":   [31.5, -4.4, 0.0],     # AMR Medic 309 cold-zone egress-ready curb staging (nose out for rapid hospital transport)
+	"ppb":   [-38.0, 2.8, 24.0],    # PPB perimeter traffic control block
+	"e2":    [-38.5, -4.4, 6.0],    # PF&R Engine 19 mutual-aid water-supply / backup engine clear of Engine 9 tailboard & hydrant
 }
 const SECOND_ALARM_STAGING := {
-	"e2":  [-35.0, -4.6, 8.0],
-	"c4":  [-26.5, -5.2, 166.0],
-	"amr": [27.5, 5.0, -10.0],
-	"ppb": [-44.5, 3.0, 26.0],
+	"e2":    [-40.5, -4.4, 8.0],
+	"truck": [26.0, 4.2, 14.0],
+	"c4":    [-28.5, -4.6, 166.0],
+	"amr":   [34.0, -4.4, 0.0],
+	"ppb":   [-48.0, 3.0, 24.0],
 }
 
 # V13-B4 Code-3 Street Arrivals & PPB Traffic-Control Officer constants
@@ -98,6 +130,7 @@ const WHEEL_LAYOUT := {
 	"ppb": Vector3(0.78, -1.36, 1.45),
 	"c4": Vector3(0.83, -1.92, 1.78),
 	"e2": Vector3(0.81, -2.33, 2.15),
+	"truck": Vector3(1.01, -4.60, 3.46),
 	"mutual_engine": Vector3(0.88, -2.45, 2.47),
 }
 const WHEEL_LAYOUT_DEFAULT := Vector3(0.84, -1.95, 1.85)
@@ -169,6 +202,14 @@ const BEAM_LAYOUT := {
 			[Vector3(1.220, 2.680, -0.400), Vector3.RIGHT, 0.58],    # Side scene floods
 			[Vector3(1.220, 2.680,  2.100), Vector3.RIGHT, 0.58],
 			[Vector3(0.550, 2.720,  4.400), Vector3.BACK,  0.48],    # Rear work lights
+		],
+	},
+	"truck": {
+		"head": Vector3(0.940, 1.020, -6.02), "tint": BEAM_LED, "length": 11.5, "vis_end": 280.0,
+		"halos": [
+			[Vector3(1.240, 2.760, -2.200), Vector3.RIGHT, 0.60],    # Aerial cab-side scene floods
+			[Vector3(1.240, 2.760,  2.400), Vector3.RIGHT, 0.60],    # Mid-body aerial scene floods
+			[Vector3(0.620, 2.800,  5.680), Vector3.BACK,  0.52],    # Rear turntable work lights
 		],
 	},
 }
@@ -254,18 +295,29 @@ class CommandRigState:
 
 
 class FlasherRig:
-	var unit_type: String = ""   # "c4" | "amr" | "ppb"
+	var unit_type: String = ""   # "c4" | "amr" | "ppb" | "e2" | "truck"
+	var root: Node3D
 	var light_a: OmniLight3D
 	var light_b: OmniLight3D
 	var phase_off: float = 0.0
+	var sync_group: int = 0      # 0 = Whelen Sync Phase A, 1 = Phase B (0.5 cycle alternating blocking sync)
+	var is_blocking: bool = false # false = Code-3 response ActionFlash; true = NFPA 1901 synced SignalAlert 75 blocking
+	var col_a_response: Color = Color(1.0, 0.08, 0.06)
+	var col_b_response: Color = Color(1.0, 0.96, 0.90)
+	var col_b_blocking: Color = Color(1.0, 0.54, 0.04)
 	var active: bool = true
+	var culled: bool = false
 
 
 class BeamRig:
 	var flasher: FlasherRig        # On / standby follows the unit's emergency lights
+	var root: Node3D
 	var mesh_node: MeshInstance3D
 	var mat: ShaderMaterial
 	var fill: OmniLight3D          # Existing headlight fill (responding units only)
+	var scene_flood: OmniLight3D   # Dusk/night LED scene floodlight (0 cost in daylight!)
+	var vis_end: float = 240.0
+	var culled: bool = false
 	var level: float = 0.0
 	var sent_level: float = -1.0
 	var sent_wet: float = -1.0
@@ -299,6 +351,7 @@ class ArrivalRig:
 	var wheel_radius: float = 0.44
 	var wheel_spin_rad: float = 0.0
 	var arrived: bool = true
+	var sync_group: int = 0
 	var deploy_ppb_officer: bool = false
 	var officer_side_sign: float = -1.0
 
@@ -349,6 +402,13 @@ var _ppb_officer_person: bool = false   # baked from the pedestrian model, not t
 var _ppb_officer_mesh: ArrayMesh
 var _last_call_type: String = ""
 var _unit_serial: int = 0
+var _cull_accum: float = 0.0
+var _cam_xz: Vector2 = Vector2.INF
+var _fire_engine_ref: Node = null
+var _world_fx_ref: Node = null
+var _boec_radio_ref: Node = null
+var _bldg_query_box: BoxShape3D = null
+var _bldg_query_params: PhysicsShapeQueryParameters3D = null
 
 var _sfx_player: AudioStreamPlayer
 var _wav_tray_slide: AudioStreamWAV
@@ -357,6 +417,11 @@ var _wav_scba_swap: AudioStreamWAV
 
 func _ready() -> void:
 	name = "Station9_C4_And_Fleet"
+
+
+func _exit_tree() -> void:
+	_bldg_query_params = null
+	_bldg_query_box = null
 
 
 func setup(wd: WorldData, engine9_ref: Engine9Controller = null, audio_ref: SimAudioManager = null) -> void:
@@ -655,15 +720,30 @@ func _stage_mayday_chief_c4_alpha(scene_pos: Vector3) -> CommandRigState:
 		reserved.append(Vector3(tv.x, tv.z, erad))
 
 	var fp := _unit_footprint("c4")
-	var unit_rad := fp.length()
 	var s2 := Vector2(scene_pos.x, scene_pos.z)
-	var raw_xz := s2 - road_fwd * MAYDAY_CP_ALPHA_DIST - road_right * 3.6
-	var target_xz := _resolve_clear_staging_xz(raw_xz, road_fwd, unit_rad, wrecks, reserved)
-	# Keep Command Post Alpha cleanly within ~22-28 m street view of scene_pos
+	var street := _find_nearest_street_frame(s2, road_fwd)
+	var s_fwd: Vector2 = street["fwd"]
+	var s_right: Vector2 = street["right"]
+	var s_center: Vector2 = street["center_xz"]
+	var s_hw: float = float(street["half_width"])
+	var hazard := _compute_fire_hazard_zones(scene_pos, _last_call_type if _last_call_type != "" else "structure_fire")
+	var buildings: Array[Dictionary] = hazard["buildings"]
+	var curb_lat := clampf(s_hw - fp.x - CURB_CLEARANCE_M, 1.35, maxf(1.35, s_hw - fp.x - 0.28))
+	var target_xz := _resolve_tactical_curb_staging(
+		s_center, s2, s_fwd, s_right, s_hw,
+		-MAYDAY_CP_ALPHA_DIST, -curb_lat, base_yaw + deg_to_rad(165.0),
+		"c4", fp, wrecks, reserved, buildings, hazard, false
+	)
+	# Keep Command Post Alpha in clean street view while never stepping inside a building or 1.5x collapse zone
 	var d_scene := target_xz.distance_to(s2)
-	if d_scene < MAYDAY_CP_ALPHA_MIN or d_scene > MAYDAY_CP_ALPHA_MAX:
-		var dir_out := (target_xz - s2).normalized() if d_scene > 0.1 else -road_fwd
-		target_xz = s2 + dir_out * clampf(d_scene, MAYDAY_CP_ALPHA_MIN, MAYDAY_CP_ALPHA_MAX)
+	if d_scene < MAYDAY_CP_ALPHA_MIN:
+		var push_xz := _resolve_tactical_curb_staging(
+			s_center, s2, s_fwd, s_right, s_hw,
+			-MAYDAY_CP_ALPHA_MAX, -curb_lat, base_yaw + deg_to_rad(165.0),
+			"c4", fp, wrecks, reserved, buildings, hazard, false
+		)
+		if push_xz.distance_to(s2) >= MAYDAY_CP_ALPHA_MIN:
+			target_xz = push_xz
 
 	var target_gy := _drive_y(target_xz.x, target_xz.y)
 	var target_pos := Vector3(target_xz.x, target_gy, target_xz.y)
@@ -676,11 +756,14 @@ func _stage_mayday_chief_c4_alpha(scene_pos: Vector3) -> CommandRigState:
 	var c4_st := _build_chief_c4_rig(tag, _responding_root, target_pos, target_yaw, true, true)
 	var unit := c4_st.root
 	unit.set_meta("unit_kind", "c4")
+	unit.set_meta("callsign", "C4")
+	unit.set_meta("unit_label", "PF&R Battalion Chief 4")
 	unit.set_meta("call_type", _last_call_type if _last_call_type != "" else "structure_fire")
 	unit.set_meta("second_alarm", false)
 	unit.set_meta("mayday_cp_alpha", true)
 	unit.set_meta("target_pos", target_pos)
 	unit.set_meta("arriving", false)
+	_set_unit_blocking_mode(unit, true, 0)
 	_align_to_terrain_slope(unit, target_xz.x, target_xz.y, target_yaw)
 
 	_scene_c4_rigs.append(c4_st)
@@ -814,21 +897,29 @@ func swap_fresh_scba_bottle(rig_id: String = "station9_c4") -> Dictionary:
 # 2. MULTI-AGENCY EMERGENCY VEHICLE SPAWNERS (AMR + PPB + CHIEF C4)
 # =============================================================================
 
-## Unit kinds to spawn, one of each at most. A non-empty `agencies` list is followed exactly.
-func _resolve_responding_kinds(ctype: String, agencies: Array) -> Array[String]:
+## Unit kinds to spawn, one of each at most. A non-empty `agencies` list is followed exactly;
+## on live box-alarm structure/commercial fires with Battalion 4 (C4), PF&R Truck 19 and Engine 19 respond too.
+func _resolve_responding_kinds(ctype: String, agencies: Array, include_box_truck: bool = false) -> Array[String]:
 	var codes: Array = agencies if not agencies.is_empty() else DEFAULT_AGENCIES.get(ctype, ["C4", "AMR"])
 	var kinds: Array[String] = []
 	for code in codes:
 		var kind: String = AGENCY_UNIT_KIND.get(str(code).strip_edges().to_upper(), "")
 		if kind != "" and not kinds.has(kind):
 			kinds.append(kind)
+	if include_box_truck and (ctype == "structure_fire" or ctype == "commercial_fire"):
+		if kinds.has("c4"):
+			if not kinds.has("truck"):
+				kinds.append("truck")
+			if not kinds.has("e2"):
+				kinds.append("e2")
 	return kinds
 
 
 func spawn_responding_units(call_type: String, scene_pos: Vector3, road_dir: Vector3 = Vector3.FORWARD,
 		agencies: Array = [], instant: bool = false) -> Array[Node3D]:
-	## Spawns authentic Portland multi-agency responding fleet staged cleanly near `scene_pos`
-	## along `road_dir`, snapped to USGS DEM ground with Layer-3 Jolt colliders & live LED strobes!
+	## Spawns authentic Portland multi-agency responding fleet staged cleanly along the real street curb
+	## near `scene_pos`, strictly outside building footprints, outside the active 1.5x structural collapse
+	## & backdraft blast zone, and clear of Engine 9's pump panel & attack-line corridor!
 	## When `instant == false` (default), units spawn 65-105 m up `-road_dir`, drive in Code 3
 	## at 14-18 m/s with smooth 2.0 deg nose-dive braking & spinning wheels, then park & deploy!
 	clear_responding_units()
@@ -842,14 +933,14 @@ func spawn_responding_units(call_type: String, scene_pos: Vector3, road_dir: Vec
 	_last_call_type = ctype
 	var layout: Dictionary = UNIT_STAGING.get(ctype, {})
 	var plan: Array = []  # Each entry: [unit_kind, along_m, side_m, yaw_offset_deg]
-	for kind: String in _resolve_responding_kinds(ctype, agencies):
+	for kind: String in _resolve_responding_kinds(ctype, agencies, not instant):
 		plan.append([kind] + (layout.get(kind, UNIT_STAGING_DEFAULT[kind]) as Array))
 
 	return _spawn_unit_wave(plan, ctype, scene_pos, fwd, right, base_yaw, instant, false)
 
 
 func spawn_second_alarm_box(scene_pos: Vector3, road_dir: Vector3 = Vector3.FORWARD, instant: bool = false) -> Array[Node3D]:
-	## Spawns a 2nd-Alarm mutual-aid reinforcement wave (Mutual-Aid Engine E2 + Chief C4 + extra AMR + PPB)
+	## Spawns a 2nd-Alarm mutual-aid reinforcement wave (Mutual-Aid Engine E2 + PF&R Truck 25 + Chief C4 + AMR + PPB)
 	## driving in Code 3 along `-road_dir` without disturbing 1st-alarm units already staged on scene!
 	_clear_second_alarm_units()
 
@@ -860,10 +951,15 @@ func spawn_second_alarm_box(scene_pos: Vector3, road_dir: Vector3 = Vector3.FORW
 
 	var ctype := _last_call_type if _last_call_type != "" else "commercial_fire"
 	var has_c4 := false
+	var has_truck := false
 	for u in active_responding_units:
-		if is_instance_valid(u) and str(u.get_meta("unit_kind", "")) == "c4":
+		if not is_instance_valid(u):
+			continue
+		var uk := str(u.get_meta("unit_kind", ""))
+		if uk == "c4":
 			has_c4 = true
-			break
+		elif uk == "truck":
+			has_truck = true
 
 	var plan: Array = [
 		["e2"] + (SECOND_ALARM_STAGING["e2"] as Array),
@@ -871,6 +967,8 @@ func spawn_second_alarm_box(scene_pos: Vector3, road_dir: Vector3 = Vector3.FORW
 		["amr"] + (SECOND_ALARM_STAGING["amr"] as Array),
 		["ppb"] + (SECOND_ALARM_STAGING["ppb"] as Array),
 	]
+	if not has_truck and not instant:
+		plan.insert(1, ["truck"] + (SECOND_ALARM_STAGING["truck"] as Array))
 	return _spawn_unit_wave(plan, ctype, scene_pos, fwd, right, base_yaw, instant, true)
 
 
@@ -888,20 +986,28 @@ func _corridor_basis(road_dir: Vector3) -> Dictionary:
 func _unit_footprint(kind: String) -> Vector2:
 	## Returns (half_wid, half_len) in metres for clearance & avoidance math.
 	match kind:
-		"e2":  return Vector2(1.26, 4.48)
-		"amr": return Vector2(1.20, 3.38)
-		"c4":  return Vector2(1.06, 2.98)
-		_:     return Vector2(1.00, 2.54)
+		"truck": return Vector2(1.32, 5.95)
+		"e2":    return Vector2(1.26, 4.48)
+		"amr":   return Vector2(1.20, 3.38)
+		"c4":    return Vector2(1.06, 2.98)
+		_:       return Vector2(1.00, 2.54)
+
+
+func _find_sibling_with_method(cached: Node, method_name: String) -> Node:
+	if cached != null and is_instance_valid(cached):
+		return cached
+	var host := get_parent()
+	if host == null:
+		return null
+	for c in host.get_children():
+		if c != self and c.has_method(method_name):
+			return c
+	return null
 
 
 func _query_wreck_bounds() -> Array[Dictionary]:
 	if crash_physics == null or not is_instance_valid(crash_physics):
-		var host := get_parent()
-		if host != null:
-			for c in host.get_children():
-				if c != self and c.has_method("get_active_wreck_bounds"):
-					crash_physics = c
-					break
+		crash_physics = _find_sibling_with_method(crash_physics, "get_active_wreck_bounds")
 	if crash_physics != null and is_instance_valid(crash_physics) and crash_physics.has_method("get_active_wreck_bounds"):
 		var raw: Variant = crash_physics.call("get_active_wreck_bounds")
 		if raw is Array:
@@ -913,10 +1019,469 @@ func _query_wreck_bounds() -> Array[Dictionary]:
 	return []
 
 
+func _find_nearest_street_frame(scene_xz: Vector2, fallback_fwd: Vector2) -> Dictionary:
+	## Snaps any incident coordinate (including off-street building footprints) onto the real Portland
+	## street centerline & roadway half-width from TrafficManager.CORRIDORS + world_data.traffic_lanes.
+	var f_dir := fallback_fwd.normalized() if fallback_fwd.length_squared() > 1e-4 else Vector2(0.0, -1.0)
+	var best_d2 := 42.0 * 42.0
+	var best_pt := scene_xz
+	var best_seg_dir := f_dir
+	var best_hw := 6.15
+	var found := false
+
+	for cname: Variant in TrafficManager.CORRIDORS.keys():
+		var cdict: Dictionary = TrafficManager.CORRIDORS[cname]
+		var hw_name := str(cdict.get("hw", "secondary"))
+		var hw_m := float(TrafficManager.ROAD_HALF_WIDTH.get(hw_name, 6.15))
+		var pts: Array = cdict.get("pts", [])
+		for i in range(pts.size() - 1):
+			var a := Vector2(float(pts[i][0]), float(pts[i][1]))
+			var b := Vector2(float(pts[i + 1][0]), float(pts[i + 1][1]))
+			var cl := Geometry2D.get_closest_point_to_segment(scene_xz, a, b)
+			var d2 := cl.distance_squared_to(scene_xz)
+			if d2 < best_d2:
+				var seg := b - a
+				if seg.length_squared() > 0.25:
+					best_d2 = d2
+					best_pt = cl
+					best_seg_dir = seg.normalized()
+					best_hw = hw_m
+					found = true
+
+	if world_data != null and not world_data.traffic_lanes.is_empty():
+		for lane_v: Variant in world_data.traffic_lanes:
+			if not (lane_v is Dictionary):
+				continue
+			var ldict := lane_v as Dictionary
+			var hw_name := str(ldict.get("hw", "tertiary"))
+			var hw_m := float(TrafficManager.ROAD_HALF_WIDTH.get(hw_name, 5.35))
+			var pts: Array = ldict.get("pts", [])
+			for i in range(pts.size() - 1):
+				var a := Vector2(float(pts[i][0]), float(pts[i][1]))
+				var b := Vector2(float(pts[i + 1][0]), float(pts[i + 1][1]))
+				var cl := Geometry2D.get_closest_point_to_segment(scene_xz, a, b)
+				var d2 := cl.distance_squared_to(scene_xz)
+				if d2 < best_d2:
+					var seg := b - a
+					if seg.length_squared() > 0.25:
+						best_d2 = d2
+						best_pt = cl
+						best_seg_dir = seg.normalized()
+						best_hw = hw_m
+						found = true
+
+	if found and best_seg_dir.dot(f_dir) < 0.0:
+		best_seg_dir = -best_seg_dir
+	var right_2d := Vector2(-best_seg_dir.y, best_seg_dir.x)
+	return {
+		"found": found,
+		"center_xz": best_pt,
+		"fwd": best_seg_dir,
+		"right": right_2d,
+		"half_width": best_hw,
+		"offset_from_street_m": sqrt(best_d2) if found else 0.0,
+	}
+
+
+func get_active_collapse_zone_info(scene_pos: Vector3) -> Dictionary:
+	## Computes the active NFPA 1500 / Blue Card 1.5x structural collapse zone and backdraft/flashover
+	## standoff radius around `scene_pos` using live FirePropagationEngine building & fire telemetry.
+	var hz := _compute_fire_hazard_zones(scene_pos, _last_call_type if _last_call_type != "" else "structure_fire")
+	return {
+		"active": bool(hz["fire_active"]),
+		"fire_center": hz["fire_center"] as Vector3,
+		"building_height_m": float(hz["building_height_m"]),
+		"collapse_margin_m": float(hz["collapse_margin_m"]),
+		"blast_standoff_m": float(hz["blast_standoff_m"]),
+		"backdraft_or_flashover": bool(hz["backdraft_or_flashover"]),
+		"has_fire_building": not (hz["fire_building"] as Dictionary).is_empty(),
+	}
+
+
+func _compute_fire_hazard_zones(scene_pos: Vector3, ctype: String) -> Dictionary:
+	var is_struct_fire := ctype == "structure_fire" or ctype == "commercial_fire"
+	var is_car_fire := ctype == "car_fire"
+	var is_fire_call := is_struct_fire or is_car_fire or ctype == "gas_leak"
+	var fire_center := scene_pos
+	var fire_active := is_fire_call
+	var backdraft_or_flashover := false
+	var buildings: Array[Dictionary] = []
+	var fire_building: Dictionary = {}
+	var extra_fires: Array[Vector3] = []   # (x, z, standoff_radius)
+
+	_fire_engine_ref = _find_sibling_with_method(_fire_engine_ref, "get_buildings_near")
+	if _fire_engine_ref != null and is_instance_valid(_fire_engine_ref):
+		var raw_b: Variant = _fire_engine_ref.call("get_buildings_near", scene_pos, 95.0)
+		if raw_b is Array:
+			for item: Variant in (raw_b as Array):
+				if item is Dictionary:
+					buildings.append(item as Dictionary)
+		if _fire_engine_ref.has_method("get_fire_status"):
+			var st_v: Variant = _fire_engine_ref.call("get_fire_status")
+			if st_v is Dictionary:
+				var st := st_v as Dictionary
+				if bool(st.get("active", false)):
+					fire_active = true
+					if _fire_engine_ref.has_method("get_fire_center"):
+						fire_center = _fire_engine_ref.call("get_fire_center") as Vector3
+					var hrr_kw := float(st.get("hrr_kw", 0.0))
+					var upper_c := float(st.get("temp_upper_c", 22.0))
+					backdraft_or_flashover = bool(st.get("backdraft_primed", false)) \
+						or bool(st.get("flashover", false)) \
+						or hrr_kw >= 2200.0 or upper_c >= 520.0
+
+	_world_fx_ref = _find_sibling_with_method(_world_fx_ref, "get_world_fires")
+	if _world_fx_ref != null and is_instance_valid(_world_fx_ref):
+		var wf_v: Variant = _world_fx_ref.call("get_world_fires")
+		if wf_v is Array:
+			for f_v: Variant in (wf_v as Array):
+				if f_v is Dictionary:
+					var fd := f_v as Dictionary
+					var inten := float(fd.get("intensity", 0.0))
+					if inten > 0.08:
+						var fp3: Vector3 = fd.get("pos", Vector3.ZERO) as Vector3
+						extra_fires.append(Vector3(fp3.x, fp3.z, clampf(11.0 + inten * 5.0, 12.0, 18.0)))
+
+	# Identify the burning structure footprint to enforce its exact 1.5x structural collapse zone
+	var bldg_height := DEFAULT_BLDG_HEIGHT_M
+	if is_struct_fire or fire_active:
+		var probe2 := Vector2(fire_center.x, fire_center.z)
+		var best_bd := 24.0
+		for b: Dictionary in buildings:
+			var d := _point_obb_signed_dist(probe2, float(b["x"]), float(b["z"]), float(b["lu"]) * 0.5, float(b["lv"]) * 0.5, float(b["yaw"]))
+			if d < best_bd:
+				best_bd = d
+				fire_building = b
+		if not fire_building.is_empty():
+			var fy := float(fire_building.get("floor_y", 0.0))
+			var pk := float(fire_building.get("peak", fy + DEFAULT_BLDG_HEIGHT_M))
+			bldg_height = clampf(pk - fy, 6.5, 24.0)
+
+	var collapse_margin := COLLAPSE_ZONE_MULT * bldg_height if is_struct_fire else 0.0
+	var blast_standoff := 0.0
+	if is_struct_fire:
+		blast_standoff = BACKDRAFT_BLAST_STANDOFF_M if backdraft_or_flashover else maxf(FIRE_STANDOFF_MIN_M, collapse_margin + 3.0)
+	elif is_car_fire:
+		blast_standoff = CAR_FIRE_STANDOFF_M
+	elif ctype == "gas_leak":
+		blast_standoff = 18.0
+
+	return {
+		"is_struct_fire": is_struct_fire,
+		"fire_active": fire_active,
+		"fire_center": fire_center,
+		"fire_xz": Vector2(fire_center.x, fire_center.z),
+		"buildings": buildings,
+		"fire_building": fire_building,
+		"building_height_m": bldg_height,
+		"collapse_margin_m": collapse_margin,
+		"blast_standoff_m": blast_standoff,
+		"backdraft_or_flashover": backdraft_or_flashover,
+		"extra_fires": extra_fires,
+	}
+
+
+static func _point_obb_signed_dist(p: Vector2, bx: float, bz: float, hu: float, hv: float, yaw: float) -> float:
+	var dx := p.x - bx
+	var dz := p.y - bz
+	var c := cos(yaw)
+	var s := sin(yaw)
+	var u := absf(dx * c - dz * s) - hu
+	var v := absf(dx * s + dz * c) - hv
+	return Vector2(maxf(u, 0.0), maxf(v, 0.0)).length() + minf(maxf(u, v), 0.0)
+
+
+func _vehicle_obb_hits_building(xz: Vector2, yaw: float, fp: Vector2, buildings: Array[Dictionary], pad: float = 0.65) -> bool:
+	var fwd := Vector2(-sin(yaw), -cos(yaw))
+	var right := Vector2(-fwd.y, fwd.x)
+	var wx := fp.x + pad
+	var wz := fp.y + pad
+	var samples: Array[Vector2] = [
+		xz,
+		xz + right * wx + fwd * wz,
+		xz - right * wx + fwd * wz,
+		xz + right * wx - fwd * wz,
+		xz - right * wx - fwd * wz,
+	]
+	for b: Dictionary in buildings:
+		var bx := float(b["x"])
+		var bz := float(b["z"])
+		var hu := float(b["lu"]) * 0.5
+		var hv := float(b["lv"]) * 0.5
+		var byaw := float(b["yaw"])
+		var reach := hu + hv + wx + wz + 2.0
+		if absf(xz.x - bx) > reach or absf(xz.y - bz) > reach:
+			continue
+		for pt in samples:
+			if _point_obb_signed_dist(pt, bx, bz, hu, hv, byaw) < 0.0:
+				return true
+	# Layer-2 Jolt building collider check catches hero footprints (Station 9, Fred Meyer, walk-in shells) too!
+	if is_inside_tree() and get_world_3d() != null:
+		if _bldg_query_box == null:
+			_bldg_query_box = BoxShape3D.new()
+			_bldg_query_params = PhysicsShapeQueryParameters3D.new()
+			_bldg_query_params.shape = _bldg_query_box
+			_bldg_query_params.collision_mask = LAYER_BUILDING
+		_bldg_query_box.size = Vector3(wx * 2.0, 1.8, wz * 2.0)
+		var gy := _drive_y(xz.x, xz.y)
+		_bldg_query_params.transform = Transform3D(Basis(Vector3.UP, yaw), Vector3(xz.x, gy + 1.25, xz.y))
+		var hits := get_world_3d().direct_space_state.intersect_shape(_bldg_query_params, 2)
+		if not hits.is_empty():
+			return true
+	return false
+
+
+func _vehicle_inside_collapse_or_blast_zone(xz: Vector2, yaw: float, fp: Vector2, kind: String, hazard: Dictionary) -> bool:
+	var blast_r := float(hazard["blast_standoff_m"])
+	var collapse_m := float(hazard["collapse_margin_m"])
+	var extra_ems := AMR_EXTRA_STANDOFF_M if kind == "amr" else 0.0
+	var fwd := Vector2(-sin(yaw), -cos(yaw))
+	var right := Vector2(-fwd.y, fwd.x)
+	var samples: Array[Vector2] = [
+		xz,
+		xz + right * fp.x + fwd * fp.y,
+		xz - right * fp.x + fwd * fp.y,
+		xz + right * fp.x - fwd * fp.y,
+		xz - right * fp.x - fwd * fp.y,
+	]
+	if bool(hazard["is_struct_fire"]):
+		var fb: Dictionary = hazard["fire_building"]
+		if not fb.is_empty():
+			var bx := float(fb["x"])
+			var bz := float(fb["z"])
+			var hu := float(fb["lu"]) * 0.5
+			var hv := float(fb["lv"]) * 0.5
+			var byaw := float(fb["yaw"])
+			var need_col := collapse_m + 0.8 + extra_ems
+			for pt in samples:
+				if _point_obb_signed_dist(pt, bx, bz, hu, hv, byaw) < need_col:
+					return true
+	if blast_r > 0.1:
+		var fxz: Vector2 = hazard["fire_xz"]
+		var need_blast := blast_r + extra_ems
+		for pt in samples:
+			if pt.distance_to(fxz) < need_blast:
+				return true
+	for ef: Vector3 in (hazard["extra_fires"] as Array):
+		var exz := Vector2(ef.x, ef.y)
+		var er := ef.z + extra_ems
+		for pt in samples:
+			if pt.distance_to(exz) < er:
+				return true
+	return false
+
+
+func _blocks_engine9_pump_or_attack(xz: Vector2, yaw: float, fp: Vector2, scene_xz: Vector2, hazard: Dictionary) -> bool:
+	var fwd := Vector2(-sin(yaw), -cos(yaw))
+	var right := Vector2(-fwd.y, fwd.x)
+	var samples: Array[Vector2] = [
+		xz,
+		xz + right * fp.x + fwd * fp.y,
+		xz - right * fp.x + fwd * fp.y,
+		xz + right * fp.x - fwd * fp.y,
+		xz - right * fp.x - fwd * fp.y,
+	]
+
+	# 0. Always keep the active scene fire hydrant nozzle face unobstructed so Engine 9 / Engine 19 can wrap 5" LDH!
+	var scene_hyd_xz := Vector2.INF
+	if world_data != null and world_data.has_method("find_nearest_hydrant"):
+		var sh: Dictionary = world_data.find_nearest_hydrant(scene_xz.x, scene_xz.y)
+		if float(sh.get("dist_m", INF)) <= 85.0:
+			var hp3: Vector3 = sh.get("pos", Vector3.ZERO) as Vector3
+			scene_hyd_xz = Vector2(hp3.x, hp3.z)
+			for pt in samples:
+				if pt.distance_to(scene_hyd_xz) < HYDRANT_KEEP_CLEAR_M:
+					return true
+
+	if engine9 == null or not is_instance_valid(engine9):
+		return false
+	var e9_pos := engine9.global_position if engine9.is_inside_tree() else engine9.position
+	var e9_xz := Vector2(e9_pos.x, e9_pos.z)
+	if e9_xz.distance_to(scene_xz) > 95.0:
+		return false   # Engine 9 still in quarters or en route far from the incident
+	var e9_b := engine9.global_transform.basis if engine9.is_inside_tree() else engine9.transform.basis
+	var e9_fwd := Vector2(-e9_b.z.x, -e9_b.z.z)
+	if e9_fwd.length_squared() < 1e-4:
+		e9_fwd = Vector2(0.0, -1.0)
+	else:
+		e9_fwd = e9_fwd.normalized()
+	var e9_right := Vector2(-e9_fwd.y, e9_fwd.x)
+
+	# 1. Keep Engine 9's hull, driver-side 1500 GPM pump panel, officer-side hydraulic ladder rack,
+	#    front bumper intake (+9.5 m) AND rear tailboard hose beds (-11.2 m -> >= 6.6 m behind tailboard) clear!
+	for pt in samples:
+		var rel := pt - e9_xz
+		var lx := rel.dot(e9_right)
+		var lz := rel.dot(e9_fwd)
+		if lx >= -E9_PUMP_SIDE_CLEAR_M and lx <= E9_OFFICER_SIDE_CLEAR_M and lz >= -E9_TAILBOARD_CLEAR_M and lz <= E9_FRONT_CLEAR_M:
+			return true
+
+	# 2. Keep Engine 9's straight attack-line hoselay path to the fire/incident completely unobstructed!
+	var fxz: Vector2 = hazard["fire_xz"] if bool(hazard["fire_active"]) else scene_xz
+	var d_hose := e9_xz.distance_to(fxz)
+	if d_hose > 4.0 and d_hose < 85.0:
+		var hose_clear := fp.x + 2.85
+		for pt in samples:
+			var cl := Geometry2D.get_closest_point_to_segment(pt, e9_xz, fxz)
+			if cl.distance_to(pt) < hose_clear:
+				return true
+
+	# 3. Keep Engine 9's front/side hydrant supply corridor (5" LDH from nearest hydrant to front/midship intakes) clear!
+	if world_data != null and world_data.has_method("find_nearest_hydrant"):
+		var eh: Dictionary = world_data.find_nearest_hydrant(e9_xz.x, e9_xz.y)
+		var eh_dist := float(eh.get("dist_m", INF))
+		if eh_dist <= 75.0:
+			var ehp3: Vector3 = eh.get("pos", Vector3.ZERO) as Vector3
+			var hyd_xz := Vector2(ehp3.x, ehp3.z)
+			var e9_front_intake := e9_xz + e9_fwd * 4.2
+			var hyd_clear := fp.x + HYDRANT_CORRIDOR_PAD_M
+			for pt in samples:
+				if pt.distance_to(hyd_xz) < HYDRANT_KEEP_CLEAR_M:
+					return true
+				if Geometry2D.get_closest_point_to_segment(pt, e9_xz, hyd_xz).distance_to(pt) < hyd_clear:
+					return true
+				if Geometry2D.get_closest_point_to_segment(pt, e9_front_intake, hyd_xz).distance_to(pt) < hyd_clear:
+					return true
+	return false
+
+
+func _compute_truck19_exposure_slot(street_center: Vector2, scene_xz: Vector2,
+		road_fwd: Vector2, road_right: Vector2, road_half_w: float,
+		hazard: Dictionary, fp: Vector2) -> Dictionary:
+	## Positions PF&R Truck 19 (100' Pierce Arrow XT Aerial) on the primary exposure side for clear
+	## aerial/ladder roof & exposure scrub access while staying inside the street curb and clear of Engine 9.
+	var fire_xz: Vector2 = hazard["fire_xz"] if bool(hazard["fire_active"]) else scene_xz
+	var bldg_side_sign := 1.0 if (fire_xz - street_center).dot(road_right) >= 0.0 else -1.0
+	var max_curb := maxf(1.35, road_half_w - fp.x - CURB_CLEARANCE_M)
+	var fb: Dictionary = hazard["fire_building"]
+	var buildings: Array[Dictionary] = hazard["buildings"]
+
+	var exp_along_sign := 1.0
+	var exp_along_dist := 24.0
+	var exposure_found := false
+	if not buildings.is_empty():
+		var fire_bx := float(fb.get("x", fire_xz.x))
+		var fire_bz := float(fb.get("z", fire_xz.y))
+		var best_score := INF
+		for b: Dictionary in buildings:
+			var bx := float(b.get("x", 0.0))
+			var bz := float(b.get("z", 0.0))
+			var d_fire := Vector2(bx - fire_bx, bz - fire_bz).length()
+			if d_fire < 3.0 or d_fire > 34.0:
+				continue   # skip the fire building itself and distant non-exposures
+			var rel_s := Vector2(bx, bz) - street_center
+			var same_side := (rel_s.dot(road_right) * bldg_side_sign) >= -2.0
+			var score := d_fire - (6.0 if same_side else 0.0)
+			if score < best_score:
+				best_score = score
+				var a_proj := rel_s.dot(road_fwd)
+				if absf(a_proj) > 2.5:
+					exp_along_sign = 1.0 if a_proj >= 0.0 else -1.0
+					exp_along_dist = clampf(absf(a_proj) + 5.0, 21.0, 29.0)
+					exposure_found = true
+
+	var collapse_m := float(hazard.get("collapse_margin_m", 0.0))
+	var along_m := exp_along_sign * maxf(exp_along_dist, collapse_m + 6.5)
+	# Cant the aerial ~7.5 deg toward the exposure roofline for optimal turntable/outrigger geometry,
+	# compensating curb setback by fp.y * sin(yaw_off) so front & rear bumpers stay 100% inside the curb!
+	var yaw_off_deg := 7.5 * bldg_side_sign * exp_along_sign
+	var swing_pad := fp.y * sin(deg_to_rad(absf(yaw_off_deg)))
+	var safe_curb := maxf(1.25, max_curb - swing_pad)
+	var side_m := bldg_side_sign * safe_curb
+	return {
+		"along_m": along_m,
+		"side_m": side_m,
+		"yaw_off_deg": yaw_off_deg,
+		"exp_along_sign": exp_along_sign,
+		"bldg_side_sign": bldg_side_sign,
+		"exposure_found": exposure_found,
+		"exposure_side": ("DELTA_EXPOSURE" if exp_along_sign > 0.0 else "BRAVO_EXPOSURE"),
+	}
+
+
+func _spot_is_clear_tactical(xz: Vector2, yaw: float, kind: String, fp: Vector2,
+		scene_xz: Vector2, wrecks: Array[Dictionary], reserved: Array[Vector3],
+		buildings: Array[Dictionary], hazard: Dictionary, check_fire_zones: bool) -> bool:
+	var unit_rad := fp.length()
+	for wb: Dictionary in wrecks:
+		var wp: Vector3 = wb.get("pos", Vector3.ZERO)
+		var wr: float = float(wb.get("radius", 3.2))
+		var need := wr + unit_rad + 1.35
+		if xz.distance_squared_to(Vector2(wp.x, wp.z)) < need * need:
+			return false
+	for res_v: Vector3 in reserved:
+		var need_u := res_v.z + unit_rad + 1.65
+		if xz.distance_squared_to(Vector2(res_v.x, res_v.y)) < need_u * need_u:
+			return false
+	if _vehicle_obb_hits_building(xz, yaw, fp, buildings):
+		return false
+	if check_fire_zones and _vehicle_inside_collapse_or_blast_zone(xz, yaw, fp, kind, hazard):
+		return false
+	if _blocks_engine9_pump_or_attack(xz, yaw, fp, scene_xz, hazard):
+		return false
+	return true
+
+
+func _resolve_tactical_curb_staging(street_center: Vector2, scene_xz: Vector2,
+		road_fwd: Vector2, road_right: Vector2, road_half_w: float,
+		along_m: float, side_m: float, target_yaw: float, kind: String, fp: Vector2,
+		wrecks: Array[Dictionary], reserved: Array[Vector3],
+		buildings: Array[Dictionary], hazard: Dictionary, preserve_exact_if_clear: bool) -> Vector2:
+	## Solves a real street-curb staging spot strictly inside the roadway half-width, outside every building
+	## footprint, strictly outside the active 1.5x structural collapse & backdraft blast zone, and clear of
+	## Engine 9's pump panel, attack-line path, wrecks & other responding apparatus.
+	var check_fire := bool(hazard["fire_active"]) or bool(hazard["is_struct_fire"])
+	if preserve_exact_if_clear and not check_fire:
+		var exact_xz := scene_xz + road_fwd * along_m + road_right * side_m
+		if _spot_is_clear_tactical(exact_xz, target_yaw, kind, fp, scene_xz, wrecks, reserved, buildings, hazard, false):
+			return exact_xz
+
+	var max_curb := maxf(1.25, road_half_w - fp.x - CURB_CLEARANCE_M)
+	var pref_sign := -1.0 if side_m < 0.0 else 1.0
+	var curb_mag := clampf(absf(side_m), minf(2.2, max_curb), max_curb)
+	var along_sign := -1.0 if along_m < 0.0 else 1.0
+
+	# Reserve Engine 9's prime first-due fire-attack curb slot + tailboard + front/side hydrant corridor right in front of the fire building
+	var e9_en_route := true
+	if engine9 != null and is_instance_valid(engine9):
+		var e9_p := engine9.global_position if engine9.is_inside_tree() else engine9.position
+		e9_en_route = Vector2(e9_p.x, e9_p.z).distance_to(scene_xz) > 65.0
+	var e9_reserved_slot := check_fire and e9_en_route
+	var bldg_side_sign := 1.0 if (scene_xz - street_center).dot(road_right) >= 0.0 else -1.0
+
+	var best_fallback := street_center + road_fwd * along_m + road_right * (pref_sign * curb_mag)
+	for step_i in range(16):
+		var delta_along := 0.0 if step_i == 0 else (along_sign * float((step_i + 1) / 2) * 4.5 * (1.0 if step_i % 2 == 1 else -1.0))
+		var cand_along := along_m + delta_along
+		for s_try: float in [pref_sign, -pref_sign]:
+			if e9_reserved_slot and absf(cand_along) < 14.5 and s_try == bldg_side_sign:
+				continue
+			var cand_xz := street_center + road_fwd * cand_along + road_right * (s_try * curb_mag)
+			if _spot_is_clear_tactical(cand_xz, target_yaw, kind, fp, scene_xz, wrecks, reserved, buildings, hazard, check_fire):
+				return cand_xz
+	# Guaranteed fallback: keep stepping outward along the preferred street direction outside collapse/buildings
+	for k in range(1, 14):
+		var out_along := along_m + along_sign * (32.0 + float(k) * 5.0)
+		var cand_xz := street_center + road_fwd * out_along + road_right * (pref_sign * curb_mag)
+		if _spot_is_clear_tactical(cand_xz, target_yaw, kind, fp, scene_xz, wrecks, reserved, buildings, hazard, check_fire):
+			return cand_xz
+	return best_fallback
+
+
 func _resolve_clear_staging_xz(desired_xz: Vector2, road_fwd: Vector2, unit_radius: float,
 		wrecks: Array[Dictionary], reserved: Array[Vector3]) -> Vector2:
 	var xz := desired_xz
-	for _attempt in range(8):
+	var fp := Vector2(maxf(unit_radius * 0.35, 1.05), maxf(unit_radius * 0.85, 2.8))
+	var buildings: Array[Dictionary] = []
+	_fire_engine_ref = _find_sibling_with_method(_fire_engine_ref, "get_buildings_near")
+	if _fire_engine_ref != null and is_instance_valid(_fire_engine_ref):
+		var raw_b: Variant = _fire_engine_ref.call("get_buildings_near", Vector3(desired_xz.x, _z0, desired_xz.y), 75.0)
+		if raw_b is Array:
+			for item: Variant in (raw_b as Array):
+				if item is Dictionary:
+					buildings.append(item as Dictionary)
+	var yaw := atan2(-road_fwd.x, -road_fwd.y)
+	for _attempt in range(12):
 		var hit := false
 		for wb: Dictionary in wrecks:
 			var wp: Vector3 = wb.get("pos", Vector3.ZERO)
@@ -934,6 +1499,12 @@ func _resolve_clear_staging_xz(desired_xz: Vector2, road_fwd: Vector2, unit_radi
 				xz -= road_fwd * 4.5
 				hit = true
 				break
+		if hit:
+			continue
+		if _vehicle_obb_hits_building(xz, yaw, fp, buildings):
+			xz -= road_fwd * 4.5
+			hit = true
+			continue
 		if not hit:
 			break
 	return xz
@@ -941,9 +1512,19 @@ func _resolve_clear_staging_xz(desired_xz: Vector2, road_fwd: Vector2, unit_radi
 
 func _spawn_unit_wave(plan: Array, ctype: String, scene_pos: Vector3, fwd: Vector3, right: Vector3,
 		base_yaw: float, instant: bool, is_second_alarm: bool) -> Array[Node3D]:
-	var road_fwd := Vector2(fwd.x, fwd.z)
-	var road_right := Vector2(right.x, right.z)
+	var fallback_fwd := Vector2(fwd.x, fwd.z)
+	var scene_xz := Vector2(scene_pos.x, scene_pos.z)
+	var street := _find_nearest_street_frame(scene_xz, fallback_fwd)
+	var use_street := bool(street["found"]) and (not instant or ctype == "structure_fire" or ctype == "commercial_fire" or float(street["offset_from_street_m"]) > float(street["half_width"]))
+	var road_fwd: Vector2 = street["fwd"] if use_street else fallback_fwd
+	var road_right: Vector2 = street["right"] if use_street else Vector2(right.x, right.z)
+	var street_center: Vector2 = street["center_xz"] if use_street else scene_xz
+	var road_half_w: float = float(street["half_width"])
+	var eff_base_yaw := atan2(-road_fwd.x, -road_fwd.y) if use_street else base_yaw
+
 	var wrecks := _query_wreck_bounds()
+	var hazard := _compute_fire_hazard_zones(scene_pos, ctype)
+	var buildings: Array[Dictionary] = hazard["buildings"]
 	var reserved: Array[Vector3] = []  # (x, z, radius) of already-staged/planned units
 	for existing in active_responding_units:
 		if not is_instance_valid(existing):
@@ -958,6 +1539,13 @@ func _spawn_unit_wave(plan: Array, ctype: String, scene_pos: Vector3, fwd: Vecto
 		else:
 			reserved.append(Vector3(existing.position.x, existing.position.z, erad))
 
+	var is_box_fire := (ctype == "structure_fire" or ctype == "commercial_fire")
+	var truck_slot_info: Dictionary = {}
+	if is_box_fire:
+		truck_slot_info = _compute_truck19_exposure_slot(
+			street_center, scene_xz, road_fwd, road_right, road_half_w, hazard, _unit_footprint("truck")
+		)
+
 	var spawned: Array[Node3D] = []
 	for idx in range(plan.size()):
 		var spec: Array = plan[idx]
@@ -968,13 +1556,45 @@ func _spawn_unit_wave(plan: Array, ctype: String, scene_pos: Vector3, fwd: Vecto
 		var fp := _unit_footprint(kind)
 		var unit_rad := fp.length()
 
-		var raw_xz := Vector2(scene_pos.x, scene_pos.z) + road_fwd * along_m + road_right * side_m
-		var target_xz := _resolve_clear_staging_xz(raw_xz, road_fwd, unit_rad, wrecks, reserved)
+		# Box-alarm fireground choreography:
+		# - Truck 19 takes exposure-side aerial/ladder access
+		# - Battalion Chief 4 & Engine 19 take the opposite flank (Command Post Alpha + water supply), clear of Engine 9 tailboard/hydrant
+		# - AMR Medic takes cold-zone opposite curb nose-out for rapid patient egress
+		if is_box_fire and not truck_slot_info.is_empty():
+			var exp_sign := float(truck_slot_info["exp_along_sign"])
+			var bldg_side := float(truck_slot_info["bldg_side_sign"])
+			if kind == "truck":
+				along_m = float(truck_slot_info["along_m"])
+				side_m = float(truck_slot_info["side_m"])
+				yaw_off = deg_to_rad(float(truck_slot_info["yaw_off_deg"]))
+			elif kind == "c4":
+				along_m = -exp_sign * absf(along_m)
+				side_m = -bldg_side * absf(side_m)
+			elif kind == "e2":
+				along_m = -exp_sign * maxf(absf(along_m), 37.5)
+				side_m = bldg_side * absf(side_m)
+			elif kind == "amr":
+				along_m = exp_sign * maxf(absf(along_m), 33.5)
+				side_m = -bldg_side * absf(side_m)
+				yaw_off = 0.0 if exp_sign > 0.0 else PI   # Nose pointed outward away from fire for zero-backup egress!
+
+		var target_yaw := eff_base_yaw + yaw_off
+
+		var target_xz := _resolve_tactical_curb_staging(
+			street_center, scene_xz, road_fwd, road_right, road_half_w,
+			along_m, side_m, target_yaw, kind, fp, wrecks, reserved, buildings, hazard, instant
+		)
+		# Keep Chief C4's rear Command Whiteboard (+Z) facing toward the incident cleanly when on fire scenes
+		if kind == "c4" and is_box_fire:
+			var to_inc := scene_xz - target_xz
+			if to_inc.length_squared() > 1.0:
+				var curb_dir := road_fwd if to_inc.dot(road_fwd) >= 0.0 else -road_fwd
+				target_yaw = atan2(curb_dir.x, curb_dir.y) + deg_to_rad(-10.0 if side_m < 0.0 else 10.0)
+
 		reserved.append(Vector3(target_xz.x, target_xz.y, unit_rad))
 
 		var target_gy := _drive_y(target_xz.x, target_xz.y)
 		var target_pos := Vector3(target_xz.x, target_gy, target_xz.y)
-		var target_yaw := base_yaw + yaw_off
 
 		# Compute Code-3 street spawn position 65-105 m up `-road_dir` when driving in!
 		var spawn_dist := 0.0
@@ -984,10 +1604,10 @@ func _spawn_unit_wave(plan: Array, ctype: String, scene_pos: Vector3, fwd: Vecto
 		if not instant:
 			var base_stagger := 68.0 + float(idx) * 11.5 + (6.0 if is_second_alarm else 0.0)
 			spawn_dist = clampf(base_stagger, ARRIVAL_DIST_MIN, ARRIVAL_DIST_MAX)
-			var kind_spd := 17.4 if kind == "ppb" else (16.4 if kind == "c4" else (15.4 if kind == "amr" else 14.6))
+			var kind_spd := 17.4 if kind == "ppb" else (16.4 if kind == "c4" else (15.4 if kind == "amr" else (14.2 if kind == "truck" else 14.6)))
 			cruise_spd = clampf(kind_spd - float(idx) * 0.25, ARRIVAL_SPEED_MIN, ARRIVAL_SPEED_MAX)
 			start_xz = target_xz - road_fwd * spawn_dist
-			start_yaw = base_yaw
+			start_yaw = eff_base_yaw
 
 		var start_pos := Vector3(start_xz.x, _drive_y(start_xz.x, start_xz.y), start_xz.y)
 		var tag := ("2A_%d" % _unit_serial) if is_second_alarm else ("%d" % _unit_serial)
@@ -1001,7 +1621,9 @@ func _spawn_unit_wave(plan: Array, ctype: String, scene_pos: Vector3, fwd: Vecto
 			"ppb":
 				unit = _spawn_ppb_unit("Scene_PPB_%s" % tag, start_pos, start_yaw)
 			"e2":
-				unit = _spawn_e2_unit("Scene_E2_%s" % tag, start_pos, start_yaw)
+				unit = _spawn_e2_unit("Scene_Engine19_%s" % tag, start_pos, start_yaw)
+			"truck":
+				unit = _spawn_truck_unit("Scene_Truck19_%s" % tag, start_pos, start_yaw)
 			"c4":
 				# Open C4 slide-out tray immediately on instant stage, or automatically upon braking to a stop!
 				c4_st = _build_chief_c4_rig("scene_%s" % tag, _responding_root, start_pos, start_yaw, instant, true)
@@ -1011,12 +1633,39 @@ func _spawn_unit_wave(plan: Array, ctype: String, scene_pos: Vector3, fwd: Vecto
 		if unit == null:
 			continue
 
+		var sync_grp := idx % 2
 		unit.set_meta("unit_kind", kind)
+		match kind:
+			"c4":
+				unit.set_meta("callsign", "C4")
+				unit.set_meta("unit_label", "PF&R Battalion Chief 4")
+				unit.set_meta("tactical_role", "command_post_alpha")
+			"truck":
+				unit.set_meta("callsign", "T19")
+				unit.set_meta("unit_label", "PF&R Truck 19")
+				unit.set_meta("tactical_role", "exposure_aerial_access")
+				unit.set_meta("aerial_access_ready", true)
+				if not truck_slot_info.is_empty():
+					unit.set_meta("exposure_side", str(truck_slot_info["exposure_side"]))
+			"e2":
+				unit.set_meta("callsign", "E19")
+				unit.set_meta("unit_label", "PF&R Engine 19")
+				unit.set_meta("tactical_role", "water_supply_and_backup")
+			"amr":
+				unit.set_meta("callsign", "AMR 309")
+				unit.set_meta("unit_label", "AMR Medic 309")
+				unit.set_meta("tactical_role", "ems_egress_staging")
+			_:
+				unit.set_meta("callsign", "PPB")
+				unit.set_meta("unit_label", "PPB Traffic Control")
+				unit.set_meta("tactical_role", "traffic_blocking")
+
 		_align_to_terrain_slope(unit, start_xz.x, start_xz.y, start_yaw)
 		unit.set_meta("call_type", ctype)
 		unit.set_meta("second_alarm", is_second_alarm)
 		unit.set_meta("target_pos", target_pos)
 		unit.set_meta("arriving", not instant)
+		_set_unit_blocking_mode(unit, instant, sync_grp)
 		active_responding_units.append(unit)
 		spawned.append(unit)
 
@@ -1041,8 +1690,9 @@ func _spawn_unit_wave(plan: Array, ctype: String, scene_pos: Vector3, fwd: Vecto
 		rig.cur_speed = 0.0 if instant else cruise_spd * 0.85
 		rig.cur_xz = start_xz
 		rig.cur_yaw = start_yaw
-		rig.wheel_radius = 0.52 if kind == "e2" else (0.46 if kind == "amr" else 0.42)
+		rig.wheel_radius = 0.52 if (kind == "e2" or kind == "truck") else (0.46 if kind == "amr" else 0.42)
 		rig.arrived = instant
+		rig.sync_group = sync_grp
 		rig.deploy_ppb_officer = want_officer
 		rig.officer_side_sign = off_side
 		_collect_wheel_nodes(unit, rig.wheel_nodes)
@@ -1139,6 +1789,35 @@ func get_arrival_status() -> Array[Dictionary]:
 	return out
 
 
+func _spawn_truck_unit(unit_name: String, pos: Vector3, yaw_rad: float) -> Node3D:
+	var root := Node3D.new()
+	root.name = unit_name
+	root.position = pos
+	root.rotation.y = yaw_rad
+	_responding_root.add_child(root)
+
+	var vis := _load_glb_instance(GLB_PFR_TRUCK)
+	if vis:
+		vis.name = "PFR_Truck25_Aerial_Mesh"
+		# Exact real US Pierce Arrow XT 100' Aerial Ladder proportions: 2.58 m wide x 3.56 m tall x 11.85 m long
+		vis.scale = Vector3(2.58 / 3.366, 1.0, 0.94)
+		_set_vis_range(vis, 380.0)
+		root.add_child(vis)
+	else:
+		var fb := _load_glb_instance(GLB_BACKUP_ENGINE)
+		if fb:
+			fb.name = "PFR_Truck25_Aerial_Mesh"
+			fb.scale = Vector3(2.55 / 3.38, 3.15 / 4.11, 1.12)
+			_set_vis_range(fb, 380.0)
+			root.add_child(fb)
+		else:
+			_add_fallback_box(root, Vector3(0.0, 1.60, 0.0), Vector3(2.58, 3.20, 11.85), Color(0.78, 0.04, 0.04))
+
+	_add_vehicle_collider(root, "Truck25_Solid_Layer3", Vector3(0.0, 1.60, -0.15), Vector3(2.58, 3.20, 11.85))
+	_attach_emergency_lights(root, "truck", Vector3(0.0, 2.98, -4.52), Vector3(0.0, 1.02, -6.05), true)
+	return root
+
+
 func _spawn_e2_unit(unit_name: String, pos: Vector3, yaw_rad: float) -> Node3D:
 	var root := Node3D.new()
 	root.name = unit_name
@@ -1212,6 +1891,7 @@ func _spawn_ppb_unit(unit_name: String, pos: Vector3, yaw_rad: float) -> Node3D:
 
 func _process(delta: float) -> void:
 	var dt := clampf(delta, 0.0001, 0.05)
+	_update_camera_culling(dt)
 	step_arrivals(dt)
 	_animate_ppb_officers(dt)
 	step_tray_animation(dt)
@@ -1328,9 +2008,19 @@ func _finish_unit_arrival(rig: ArrivalRig) -> void:
 	rig.root.position = Vector3(rig.target_xz.x, rig.root.position.y, rig.target_xz.y)
 	_align_to_terrain_slope_with_pitch(rig.root, rig.target_xz.x, rig.target_xz.y, rig.target_yaw, rig.pitch_rad)
 	rig.root.set_meta("arriving", false)
+	# Switch from Code-3 Response ActionFlash to NFPA 1901 synced Whelen SignalAlert 75 blocking pattern!
+	_set_unit_blocking_mode(rig.root, true, rig.sync_group)
 
 	if rig.c4_state != null and is_instance_valid(rig.c4_state.root):
 		_set_rig_tray(rig.c4_state, 1)
+		if rig.call_type == "structure_fire" or rig.call_type == "commercial_fire":
+			_boec_radio_ref = _find_sibling_with_method(_boec_radio_ref, "announce_fireground_warning")
+			if _boec_radio_ref != null and is_instance_valid(_boec_radio_ref):
+				var addr := world_data.find_nearest_street(rig.target_xz.x, rig.target_xz.y) if world_data != null else "FMA 09"
+				_boec_radio_ref.call("announce_fireground_warning", "command_transfer", {
+					"address": addr,
+					"pos": Vector3(rig.target_xz.x, rig.root.position.y, rig.target_xz.y),
+				})
 	if rig.deploy_ppb_officer:
 		_deploy_ppb_traffic_officer(rig, bool(rig.root.get_meta("second_alarm", false)))
 	unit_arrived.emit(rig.root, rig.kind)
@@ -1727,6 +2417,78 @@ static func _plant_officer_boot(skel: Skeleton3D, hip: int, knee: int, pelvis_at
 
 
 
+func _update_camera_culling(delta: float) -> void:
+	## Amortized distance culling (~6.5 Hz, zero allocations) so distant Chief C4 / fleet strobes,
+	## canopy floodlights, and slide-out Battalion 4 Command Tray details cost zero GPU work when far away.
+	_cull_accum += delta
+	if _cull_accum < CULL_UPDATE_INTERVAL:
+		return
+	_cull_accum = 0.0
+	_cam_xz = Vector2.INF
+	if is_inside_tree() and get_viewport() != null:
+		var cam := get_viewport().get_camera_3d()
+		if cam != null:
+			var cp := cam.global_position
+			_cam_xz = Vector2(cp.x, cp.z)
+
+	var has_cam := _cam_xz.is_finite()
+	var strobe_r2 := STROBE_CULL_DIST * STROBE_CULL_DIST
+	for fl in _flashers:
+		if not is_instance_valid(fl.root):
+			continue
+		var far := false
+		if has_cam:
+			var rp := fl.root.global_position if fl.root.is_inside_tree() else fl.root.position
+			far = Vector2(rp.x, rp.z).distance_squared_to(_cam_xz) > strobe_r2
+		if far != fl.culled:
+			fl.culled = far
+			if is_instance_valid(fl.light_a):
+				fl.light_a.visible = not far
+			if is_instance_valid(fl.light_b):
+				fl.light_b.visible = not far
+
+	var tray_r2 := (C4_TRAY_VIS_END + 10.0) * (C4_TRAY_VIS_END + 10.0)
+	var work_r2 := 72.0 * 72.0
+	for st in _all_command_rigs():
+		if st == null or not is_instance_valid(st.root):
+			continue
+		var d2 := 0.0
+		if has_cam:
+			var rp := st.root.global_position if st.root.is_inside_tree() else st.root.position
+			d2 = Vector2(rp.x, rp.z).distance_squared_to(_cam_xz)
+		if is_instance_valid(st.tray_node):
+			var want_tray := (not has_cam) or (d2 <= tray_r2)
+			if st.tray_node.visible != want_tray:
+				st.tray_node.visible = want_tray
+		if is_instance_valid(st.work_light):
+			var want_work := st.tray_frac > 0.01 and ((not has_cam) or (d2 <= work_r2))
+			if st.work_light.visible != want_work:
+				st.work_light.visible = want_work
+
+	var flood_r2 := FLOOD_CULL_DIST * FLOOD_CULL_DIST
+	for bm in _beams:
+		if not is_instance_valid(bm.root):
+			continue
+		var d2 := 0.0
+		if has_cam:
+			var rp := bm.root.global_position if bm.root.is_inside_tree() else bm.root.position
+			d2 = Vector2(rp.x, rp.z).distance_squared_to(_cam_xz)
+		var mesh_far := has_cam and d2 > (bm.vis_end + 15.0) * (bm.vis_end + 15.0)
+		bm.culled = mesh_far
+		if is_instance_valid(bm.mesh_node):
+			var want_bm := (bm.level > 0.01) and (not mesh_far)
+			if bm.mesh_node.visible != want_bm:
+				bm.mesh_node.visible = want_bm
+		if is_instance_valid(bm.scene_flood):
+			var want_fl := (bm.level > 0.04) and ((not has_cam) or (d2 <= flood_r2))
+			if bm.scene_flood.visible != want_fl:
+				bm.scene_flood.visible = want_fl
+		if is_instance_valid(bm.fill):
+			var want_fill := (not has_cam) or (d2 <= flood_r2)
+			if bm.fill.visible != want_fill:
+				bm.fill.visible = want_fill
+
+
 func step_tray_animation(delta: float) -> void:
 	for st in _all_command_rigs():
 		var goal := 1.0 if st.tray_open else 0.0
@@ -1737,32 +2499,55 @@ func step_tray_animation(delta: float) -> void:
 			st.tray_node.position = TRAY_STOWED_POS + Vector3(0.0, 0.0, TRAY_SLIDE_M * smooth_f)
 		if is_instance_valid(st.work_light):
 			st.work_light.light_energy = 2.4 * smooth_f
+			if not _cam_xz.is_finite():
+				st.work_light.visible = st.tray_frac > 0.01
 		if st == _station_c4:
 			c4_tray_frac = st.tray_frac
 
 
+func _set_unit_blocking_mode(unit_root: Node3D, blocking: bool, sync_group: int) -> void:
+	for fl in _flashers:
+		if fl.root == unit_root:
+			fl.is_blocking = blocking
+			fl.sync_group = sync_group & 1
+			if is_instance_valid(fl.light_b):
+				fl.light_b.light_color = fl.col_b_blocking if blocking else fl.col_b_response
+			break
+
+
 func _update_emergency_flashers(delta: float) -> void:
 	_flash_t += delta
+	# Master synchronized Whelen SignalAlert 75 (75 FPM = 1.25 Hz) NFPA 1901 blocking pattern:
+	# Group 0 and Group 1 alternate in crisp triple-pulse lockstep across C4, Truck 19, Engine 19, AMR & PPB!
+	var blk_base := fposmod(_flash_t * WHELEN_BLOCKING_HZ, 1.0)
 	for fl in _flashers:
+		if fl.culled:
+			continue
 		if not is_instance_valid(fl.light_a) or not is_instance_valid(fl.light_b):
 			continue
 		if not fl.active:
 			fl.light_a.light_energy = 0.0
 			fl.light_b.light_energy = 0.0
 			continue
-		# Authentic Whelen double-flash alternating emergency strobe pattern!
 		if is_mayday_command_active and fl.unit_type == "c4":
 			var mcyc := fposmod(_flash_t * 4.2 + fl.phase_off, 1.0)
 			var ma_on := (mcyc < 0.18) or (mcyc > 0.26 and mcyc < 0.44)
 			var mb_on := (mcyc > 0.50 and mcyc < 0.68) or (mcyc > 0.74 and mcyc < 0.90)
 			fl.light_a.light_energy = 9.5 if ma_on else 0.85
 			fl.light_b.light_energy = 7.5 if mb_on else 0.65
+		elif fl.is_blocking:
+			var bcyc := fposmod(blk_base + (0.5 if fl.sync_group == 1 else 0.0), 1.0)
+			var ba_on := (bcyc < 0.10) or (bcyc > 0.15 and bcyc < 0.25) or (bcyc > 0.30 and bcyc < 0.44)
+			var bb_on := (bcyc > 0.50 and bcyc < 0.60) or (bcyc > 0.65 and bcyc < 0.75) or (bcyc > 0.80 and bcyc < 0.94)
+			fl.light_a.light_energy = 6.2 if ba_on else 0.12
+			fl.light_b.light_energy = 5.6 if bb_on else 0.12
 		else:
-			var cyc := fposmod(_flash_t * 2.6 + fl.phase_off, 1.0)
+			# Code-3 en-route Whelen ActionFlash rapid alternating Red / Clear-White (or Red / Blue on PPB)
+			var cyc := fposmod(_flash_t * WHELEN_RESPONSE_HZ + fl.phase_off, 1.0)
 			var a_on := (cyc < 0.14) or (cyc > 0.22 and cyc < 0.36)
 			var b_on := (cyc > 0.50 and cyc < 0.64) or (cyc > 0.72 and cyc < 0.86)
-			fl.light_a.light_energy = 5.5 if a_on else 0.15
-			fl.light_b.light_energy = 5.5 if b_on else 0.15
+			fl.light_a.light_energy = 5.8 if a_on else 0.15
+			fl.light_b.light_energy = 5.8 if b_on else 0.15
 	if is_mayday_command_active:
 		_apply_mayday_command_beacons()
 
@@ -1792,11 +2577,15 @@ func _update_beams(delta: float) -> void:
 			continue
 		bm.sent_level = bm.level
 		bm.sent_wet = drive.y
-		bm.mesh_node.visible = bm.level > 0.01
+		bm.mesh_node.visible = (bm.level > 0.01) and (not bm.culled)
 		bm.mat.set_shader_parameter("output_level", bm.level)
 		bm.mat.set_shader_parameter("wetness", drive.y)
 		if is_instance_valid(bm.fill):
 			bm.fill.light_energy = 2.6 * (1.0 + 0.40 * bm.level)
+		if is_instance_valid(bm.scene_flood):
+			var flood_on := (bm.level > 0.04) and (not bm.culled)
+			bm.scene_flood.visible = flood_on
+			bm.scene_flood.light_energy = 3.2 * bm.level if flood_on else 0.0
 
 
 # =============================================================================
@@ -1806,11 +2595,16 @@ func _update_beams(delta: float) -> void:
 func _attach_emergency_lights(root: Node3D, kind: String, bar_pos: Vector3, head_pos: Vector3, active: bool) -> void:
 	var fl := FlasherRig.new()
 	fl.unit_type = kind
+	fl.root = root
 	fl.phase_off = float(_flashers.size()) * 0.31
 	fl.active = active
 
 	var col_a := Color(1.0, 0.08, 0.06)
 	var col_b := Color(0.12, 0.42, 1.0) if kind == "ppb" else Color(1.0, 0.96, 0.90)
+	var col_b_blk := Color(0.12, 0.42, 1.0) if kind == "ppb" else Color(1.0, 0.54, 0.04)
+	fl.col_a_response = col_a
+	fl.col_b_response = col_b
+	fl.col_b_blocking = col_b_blk
 
 	var la := OmniLight3D.new()
 	la.name = "EmergencyFlash_A"
@@ -1840,6 +2634,7 @@ func _attach_emergency_lights(root: Node3D, kind: String, bar_pos: Vector3, head
 
 	# Forward working headlights fill (only on active scene units so Station 9 stays crisp!)
 	var hl: OmniLight3D = null
+	var sf: OmniLight3D = null
 	if active:
 		hl = OmniLight3D.new()
 		hl.name = "HeadlightFill"
@@ -1853,13 +2648,34 @@ func _attach_emergency_lights(root: Node3D, kind: String, bar_pos: Vector3, head
 		hl.distance_fade_length = 20.0
 		root.add_child(hl)
 
+		# Dusk/night LED scene floodlight (0 GPU cost in clear daylight — visible = false until dusk/night!)
+		if kind == "c4" or kind == "truck" or kind == "amr":
+			sf = OmniLight3D.new()
+			sf.name = "SceneFloodLight"
+			if kind == "c4":
+				sf.position = Vector3(0.0, 2.05, 3.40)     # Illuminates Battalion 4 Command Whiteboard & rear apron
+			elif kind == "truck":
+				sf.position = Vector3(0.0, 2.85, 0.60)     # Aerial scene LED floodlights
+			else:
+				sf.position = Vector3(0.0, 2.50, 3.55)     # AMR rear patient loading floodlights
+			sf.light_color = Color(0.95, 0.97, 1.0)
+			sf.light_energy = 0.0
+			sf.omni_range = 15.0
+			sf.omni_attenuation = 1.35
+			sf.shadow_enabled = false
+			sf.distance_fade_enabled = true
+			sf.distance_fade_begin = 95.0
+			sf.distance_fade_length = 20.0
+			sf.visible = false
+			root.add_child(sf)
+
 	fl.light_a = la
 	fl.light_b = lb
 	_flashers.append(fl)
-	_attach_beams(root, kind, fl, hl)
+	_attach_beams(root, kind, fl, hl, sf)
 
 
-func _attach_beams(root: Node3D, kind: String, fl: FlasherRig, fill: OmniLight3D) -> void:
+func _attach_beams(root: Node3D, kind: String, fl: FlasherRig, fill: OmniLight3D, scene_flood: OmniLight3D = null) -> void:
 	if not BEAM_LAYOUT.has(kind):
 		return
 	if _beam_shader == null:
@@ -1871,7 +2687,10 @@ func _attach_beams(root: Node3D, kind: String, fl: FlasherRig, fill: OmniLight3D
 
 	var bm := BeamRig.new()
 	bm.flasher = fl
+	bm.root = root
 	bm.fill = fill
+	bm.scene_flood = scene_flood
+	bm.vis_end = vis_end
 	bm.mat = ShaderMaterial.new()
 	bm.mat.shader = _beam_shader
 	bm.mat.set_shader_parameter("output_level", 0.0)
