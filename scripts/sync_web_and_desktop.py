@@ -670,7 +670,11 @@ LIMITS = {"buildings": (1000, 1100.0), "trees": (900, 950.0), "streetlights": (6
           "bushes": (1200, 1200.0), "hedges_boxwood": (400, 1200.0), "fences_cedar": (500, 1200.0), "curb_bins": (200, 1200.0),
           "signal_gantries": (46, math.inf), "colliders": (12000, 1190.0)}
 WEB_JSON_BUDGET = 750_000
-PARKED_CAR_MODELS, PARKED_CAR_PAINTS = 5, 16    # CAR_NODES and PAINTS in portland_parking_lots.gd
+PARKED_CAR_NAMES = (
+    "ParkedCar_Subaru", "ParkedCar_Prius", "ParkedCar_CRV", "ParkedCar_Rivian",
+    "ParkedCar_F150", "ParkedCar_ModelY", "ParkedCar_Cybertruck", "ParkedCar_Cybercab",
+)
+PARKED_CAR_MODELS, PARKED_CAR_PAINTS = len(PARKED_CAR_NAMES), 16    # CAR_NODES and PAINTS in portland_parking_lots.gd
 COE_CIRCLE, COE_STATUE = (-51.27, -1755.21), (-53.05, -1742.76)     # portland_monuments_v15.gd
 COE_GATES = ((-46.55, -974.0, 180, 0.22), (-63.45, -974.0, 0, 0.2), (-717.0, -1365.85, 90, 0.22), (-717.0, -1350.95, -90, 0.4),
              (-717.0, -1763.95, 90, 0.165), (-717.0, -1751.05, -90, 0.125))
@@ -830,8 +834,11 @@ def web_parking():
     g, data, _ = open_glb(src)
     data.close()
     info = json.loads(next(n["extras"]["parking_json"] for n in g["nodes"] if "parking_json" in n.get("extras", {})))
-    cars = [[num(x), num(y, 2), num(z), num(yaw, 2), num(nx, 3), num(nz, 3), _hash(x, z) % PARKED_CAR_MODELS,
-             zlib.crc32(f"{z:.1f},{x:.1f}".encode()) % PARKED_CAR_PAINTS] for x, y, z, yaw, nx, nz, hero in info["cars"] if not hero]
+    name_to_idx = {nm: i for i, nm in enumerate(PARKED_CAR_NAMES)}
+    cars = [[num(c[0]), num(c[1], 2), num(c[2]), num(c[3], 2), num(c[4], 3), num(c[5], 3),
+             name_to_idx.get(str(c[7]), _hash(c[0], c[2]) % PARKED_CAR_MODELS) if len(c) > 7 else (_hash(c[0], c[2]) % PARKED_CAR_MODELS),
+             zlib.crc32(f"{c[2]:.1f},{c[0]:.1f}".encode()) % PARKED_CAR_PAINTS]
+            for c in info["cars"] if not c[6]]
     return cars, [[num(x), num(y, 2), num(z), num(yaw, 2)] for x, y, z, yaw, hero in info["poles"] if not hero]
 
 

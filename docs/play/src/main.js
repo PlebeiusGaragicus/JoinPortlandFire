@@ -105,6 +105,22 @@ const DEFAULT_LANDMARKS = [
   { id: "v16_hero_haw_cubo_bazi_32nd", file: "v16_hero_haw_cubo_bazi_32nd.glb" },
   { id: "v16_hero_haw_common_grounds_43rd", file: "v16_hero_haw_common_grounds_43rd.glb" },
   { id: "v16_hero_haw_jam_22nd_gateway", file: "v16_hero_haw_jam_22nd_gateway.glb" },
+  { id: "v16_hero_belmont_firehouse", file: "v16_hero_belmont_firehouse.glb" },
+  { id: "v16_hero_belmont_33rd_row", file: "v16_hero_belmont_33rd_row.glb" },
+  { id: "v16_hero_belmont_42nd_44th", file: "v16_hero_belmont_42nd_44th.glb" },
+  { id: "v16_hero_belmont_bare_bones", file: "v16_hero_belmont_bare_bones.glb" },
+  { id: "v16_hero_gas_astro_powell", file: "v16_hero_gas_astro_powell.glb" },
+  { id: "v16_hero_gas_chevron_powell", file: "v16_hero_gas_chevron_powell.glb" },
+  { id: "v16_hero_gas_76_burnside", file: "v16_hero_gas_76_burnside.glb" },
+  { id: "v16_hero_gas_glisan_pair", file: "v16_hero_gas_glisan_pair.glb" },
+  { id: "v16_hero_east_burnside_tabor", file: "v16_hero_east_burnside_tabor.glb" },
+  { id: "v16_hero_burnside_22nd_25th", file: "v16_hero_burnside_22nd_25th.glb" },
+  { id: "v16_hero_28th_kens_laurelhurst_mkt", file: "v16_hero_28th_kens_laurelhurst_mkt.glb" },
+  { id: "v16_hero_mt_tabor_architecture", file: "v16_hero_mt_tabor_architecture.glb" },
+  { id: "v16_hero_laurelhurst_park_hero", file: "v16_hero_laurelhurst_park_hero.glb" },
+  { id: "v16_hero_lone_fir_cemetery", file: "v16_hero_lone_fir_cemetery.glb" },
+  { id: "v16_hero_plaid_pantries", file: "v16_hero_plaid_pantries.glb" },
+  { id: "v16_hero_providence_hospital", file: "v16_hero_providence_hospital.glb" },
 ];
 
 const DEFAULT_FLEET = Object.keys(FLEET_SPECS).map((id) => ({

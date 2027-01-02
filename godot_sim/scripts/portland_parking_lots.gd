@@ -11,6 +11,11 @@ extends Node3D
 ##   layer 3  parked cars, as in NightCityLifeController
 ##   layer 5  light poles
 ## Wheel stops stay off layer 5 on purpose: Engine 9 collides with that layer and would stop dead on a 14 cm kerb.
+##
+## V16 (Wave 8A): the fleet adds the sculpted Tesla Model Y, Cybertruck and Cybercab. The bake names each car's model
+## (8th field of a car record); an older GLB without that field, or without a template, falls back to a random loaded
+## model. As a runtime safety net no car or light pole is kept within HERO_PAD of any mounted V16 hero footprint
+## (PortlandV16HeroLandmarks.HERO_SPECS shell_cut / shell_cuts), even for heroes added after the lots were baked.
 
 const LOTS_GLB: String = "res://assets_v4/v15_parking_lots.glb"
 const LOT_VIS_END: float = 340.0
@@ -25,19 +30,28 @@ const WALK_KEY: int = 20000
 const LAYER_WALK: int = 1
 const LAYER_VEHICLE: int = 4
 const LAYER_PROP: int = 16
+const HERO_PAD: float = 1.5                # wall buffer around a V16 hero footprint
+const POLE_HEAD_REACH: float = 1.35        # the LED heads hang this far off the pole
 const CAR_NODES: Array[String] = [
 	"ParkedCar_Subaru",
 	"ParkedCar_Prius",
 	"ParkedCar_CRV",
 	"ParkedCar_Rivian",
 	"ParkedCar_F150",
+	"ParkedCar_ModelY",
+	"ParkedCar_Cybertruck",
+	"ParkedCar_Cybercab",
 ]
+# Collision box per template (width, height, length), same order as CAR_NODES
 const CAR_BOX: Array[Vector3] = [
 	Vector3(1.88, 1.68, 4.86),
 	Vector3(1.76, 1.47, 4.57),
 	Vector3(1.87, 1.68, 4.69),
 	Vector3(2.02, 1.87, 5.10),
 	Vector3(2.03, 1.96, 5.88),
+	Vector3(1.92, 1.62, 4.75),     # Model Y
+	Vector3(2.03, 1.79, 5.68),     # Cybertruck
+	Vector3(1.88, 1.44, 4.35),     # Cybercab
 ]
 # 16-color Pacific Northwest automotive palette (linear RGB for MultiMesh INSTANCE_CUSTOM)
 const PAINTS: Array[Color] = [
@@ -57,6 +71,31 @@ const PAINTS: Array[Color] = [
 	Color(0.23, 0.24, 0.26),     # Pewter Metallic
 	Color(0.69, 0.71, 0.75),     # Glacier Silver-White
 	Color(0.42, 0.285, 0.095),   # Autumn Gold / Champagne
+]
+# Tesla factory colours, repeated by how often they turn up on SE Portland streets
+const TESLA_Y_PAINTS: Array[Color] = [
+	Color(0.80, 0.81, 0.80),     # Pearl White Multi-Coat
+	Color(0.80, 0.81, 0.80),
+	Color(0.80, 0.81, 0.80),
+	Color(0.115, 0.122, 0.13),   # Midnight Silver Metallic
+	Color(0.115, 0.122, 0.13),
+	Color(0.062, 0.066, 0.072),  # Stealth Grey
+	Color(0.062, 0.066, 0.072),
+	Color(0.50, 0.010, 0.016),   # Ultra Red
+	Color(0.010, 0.011, 0.013),  # Solid Black
+	Color(0.016, 0.055, 0.19),   # Deep Blue Metallic
+	Color(0.40, 0.41, 0.43),     # Quicksilver
+]
+# Raw brushed 30X stainless: the template marks it bare metal (UV2.x 0.75), so no clearcoat and only a faint tint
+const CYBERTRUCK_FINISHES: Array[Color] = [
+	Color(0.56, 0.57, 0.58),
+	Color(0.54, 0.55, 0.565),
+	Color(0.58, 0.585, 0.59),
+]
+const CYBERCAB_PAINTS: Array[Color] = [
+	Color(0.53, 0.41, 0.23),     # Champagne Gold
+	Color(0.50, 0.39, 0.22),
+	Color(0.56, 0.44, 0.26),
 ]
 
 const LOT_SHADER: String = "
@@ -119,18 +158,15 @@ void vertex() {
 }
 
 void fragment() {
-	// UV = roughness/metallic, UV2 = body paint mask/LED mask, instance colour = car paint or LED tint
+	// UV = roughness/metallic, UV2 = body paint mask/LED mask, instance colour = car paint or LED tint.
+	// UV2.x: 1.0 clear-coated paint, 0.75 bare brushed metal (Cybertruck stainless), 0 everything else.
 	float is_paint = step(0.5, UV2.x);
+	float coat = step(0.9, UV2.x);
 	ALBEDO = mix(COLOR.rgb, inst.rgb, is_paint);
 	ROUGHNESS = UV.x;
 	METALLIC = UV.y;
-	if (UV2.x > 0.5) {
-		CLEARCOAT = 0.75;
-		CLEARCOAT_ROUGHNESS = 0.14;
-	} else {
-		CLEARCOAT = 0.0;
-		CLEARCOAT_ROUGHNESS = 0.5;
-	}
+	CLEARCOAT = 0.75 * coat;
+	CLEARCOAT_ROUGHNESS = mix(0.5, 0.14, coat);
 	EMISSION = inst.rgb * (step(0.5, UV2.y) * night * 9.0);
 }
 "
@@ -154,6 +190,9 @@ var _walk_tm: Array[TriangleMesh] = []
 var _car_mm: Array[MultiMeshInstance3D] = []
 var _active_car_indices: Array[int] = []   # indices into CAR_NODES present in the loaded GLB (graceful fallback)
 var _pole_mm: MultiMeshInstance3D
+var _hero_rects: Array[Rect2] = []         # footprints of the V16 heroes that are on disk
+var _hero_cars_removed: int = 0
+var _hero_poles_removed: int = 0
 var _bodies: Dictionary = {}               # key -> StaticBody3D
 var _last_cam := Vector3(INF, INF, INF)
 var _tick: float = 0.0
@@ -189,8 +228,9 @@ func setup(wd: WorldData, wx: WeatherLightingController = null) -> void:
 	_ready_ok = true
 	_apply_night()
 	var s := get_parking_lot_stats()
-	print("  PortlandParkingLots: %d lots (%d m2), %d stalls (%d ADA), %d parked cars, %d light poles | %d chunks + %d MultiMeshes" % [
-		s["lots"], int(s["area_m2"]), s["stalls"], s["ada_stalls"], s["parked_cars"], s["light_poles"], s["lot_draw_calls"], s["multimesh_draw_calls"]])
+	print("  PortlandParkingLots: %d lots (%d m2), %d stalls (%d ADA), %d parked cars, %d light poles | %d chunks + %d MultiMeshes | %d hero footprints kept clear (%d cars, %d poles dropped)" % [
+		s["lots"], int(s["area_m2"]), s["stalls"], s["ada_stalls"], s["parked_cars"], s["light_poles"], s["lot_draw_calls"], s["multimesh_draw_calls"],
+		s["hero_footprints"], s["hero_cars_removed"], s["hero_poles_removed"]])
 
 
 func _read_info(root: Node) -> Dictionary:
@@ -254,26 +294,37 @@ func _detect_car_models(root: Node3D) -> void:
 func _read_items(info: Dictionary) -> void:
 	var rng := RandomNumberGenerator.new()
 	rng.seed = 1509
+	_collect_hero_rects()
 	for lot: Dictionary in info["lots"]:
 		if include_fred_meyer_hero or int(lot["hero"]) == 0:
 			_lots.append(lot)
 	var n_models: int = _active_car_indices.size()
-	for c: Array in info["cars"]:           # x, y, z, yaw, slope normal x, z, hero
-		var model: int = rng.randi() % n_models if n_models > 0 else -1
-		var paint: Color = PAINTS[rng.randi() % PAINTS.size()]
+	for c: Array in info["cars"]:           # x, y, z, yaw, slope normal x, z, hero[, model node]
+		var model: int = -1
+		if c.size() > 7:
+			model = _active_car_indices.find(CAR_NODES.find(str(c[7])))
+		if model < 0 and n_models > 0:
+			model = rng.randi() % n_models     # an older GLB, or a model this GLB has no template for
 		if model < 0 or (int(c[6]) == 1 and not include_fred_meyer_hero):
 			continue
+		var node_index: int = _active_car_indices[model]
+		var paint: Color = _paint_for(node_index, rng)
+		var box: Vector3 = CAR_BOX[node_index]
 		var up := Vector3(float(c[4]), 1.0, float(c[5])).normalized()
 		var back := Vector3(0.0, 0.0, 1.0).rotated(Vector3.UP, float(c[3]))
 		var right := up.cross(back).normalized()
 		back = right.cross(up)
 		var pos := Vector3(float(c[0]), float(c[1]), float(c[2]))
+		var xf := Transform3D(Basis(right, up, back), pos)
+		if _car_in_hero(xf, box):
+			_hero_cars_removed += 1
+			continue
 		_cars.append({
-			"xf": Transform3D(Basis(right, up, back), pos),
+			"xf": xf,
 			"pos": pos,
 			"paint": paint,
 			"model": model,
-			"box": CAR_BOX[_active_car_indices[model]],
+			"box": box,
 		})
 	for p: Array in info["poles"]:
 		if int(p[4]) == 1 and not include_fred_meyer_hero:
@@ -281,11 +332,65 @@ func _read_items(info: Dictionary) -> void:
 		var pos := Vector3(float(p[0]), float(p[1]), float(p[2]))
 		# Mostly newer neutral-white heads, some older warm ones
 		var tint := Color(1.0, 0.72, 0.42) if rng.randf() < 0.3 else Color(0.90, 0.95, 1.0)
+		if _in_hero(Vector2(pos.x, pos.z), HERO_PAD + POLE_HEAD_REACH):
+			_hero_poles_removed += 1
+			continue
 		_poles.append({"xf": Transform3D(Basis(Vector3.UP, float(p[3])), pos), "pos": pos, "tint": tint})
 	_walk = info["walk"]
 	_walk_tm.resize(_walk.size())
 	_walk_faces.resize(_walk.size())
 	_walk_task = WorkerThreadPool.add_task(_decode_walk, false, "Parking lot walk meshes")
+
+
+func _paint_for(node_index: int, rng: RandomNumberGenerator) -> Color:
+	var palette: Array[Color] = PAINTS
+	match CAR_NODES[node_index]:
+		"ParkedCar_ModelY":
+			palette = TESLA_Y_PAINTS
+		"ParkedCar_Cybertruck":
+			palette = CYBERTRUCK_FINISHES
+		"ParkedCar_Cybercab":
+			palette = CYBERCAB_PAINTS
+	return palette[rng.randi() % palette.size()]
+
+
+## Footprints of the V16 heroes whose GLB is on disk, as the landmark controller cuts them: `shell_cuts` when a spec
+## has that list, else its single `shell_cut`; empty rects are skipped.
+func _collect_hero_rects() -> void:
+	_hero_rects.clear()
+	for spec: Dictionary in PortlandV16HeroLandmarks.HERO_SPECS:
+		var glb_path := String(spec.get("glb", ""))
+		if glb_path == "" or not ResourceLoader.exists(glb_path):
+			continue
+		var cuts: Array = []
+		if spec.has("shell_cuts"):
+			cuts = spec["shell_cuts"]
+		elif spec.has("shell_cut"):
+			cuts.append(spec["shell_cut"])
+		for r in cuts:
+			if r is Rect2 and (r as Rect2).has_area():
+				_hero_rects.append(r as Rect2)
+
+
+func _in_hero(p: Vector2, pad: float) -> bool:
+	for r: Rect2 in _hero_rects:
+		if r.grow(pad).has_point(p):
+			return true
+	return false
+
+
+## True when any part of the car's plan box (mirrors included) comes within HERO_PAD of a hero footprint.
+func _car_in_hero(xf: Transform3D, box: Vector3) -> bool:
+	if _hero_rects.is_empty():
+		return false
+	var hx: float = box.x * 0.5 + 0.08
+	var hz: float = box.z * 0.5
+	for sx: float in [-1.0, 0.0, 1.0]:
+		for sz: float in [-1.0, -0.6, -0.2, 0.2, 0.6, 1.0]:
+			var w: Vector3 = xf * Vector3(hx * sx, 0.0, hz * sz)
+			if _in_hero(Vector2(w.x, w.z), HERO_PAD):
+				return true
+	return false
 
 
 func _decode_walk() -> void:
@@ -508,10 +613,17 @@ func get_parking_lot_stats() -> Dictionary:
 	var near := 0
 	for m in _car_mm:
 		near += m.multimesh.visible_instance_count
+	var by_model: Dictionary = {}
+	for c in _cars:
+		var nm: String = CAR_NODES[_active_car_indices[int(c["model"])]]
+		by_model[nm] = int(by_model.get(nm, 0)) + 1
 	return {
 		"lots": _lots.size(), "area_m2": area, "stalls": stalls, "ada_stalls": ada,
 		"parked_cars": _cars.size(), "parked_cars_near": near, "light_poles": _poles.size(),
 		"light_poles_near": _pole_mm.multimesh.visible_instance_count if _pole_mm != null else 0,
 		"lot_draw_calls": _chunks.size(), "multimesh_draw_calls": _car_mm.size() + (1 if _pole_mm != null else 0),
 		"active_bodies": _bodies.size(), "fred_meyer_hero": include_fred_meyer_hero,
+		"car_templates": _active_car_indices.size(), "parked_cars_by_model": by_model,
+		"hero_footprints": _hero_rects.size(), "hero_cars_removed": _hero_cars_removed,
+		"hero_poles_removed": _hero_poles_removed,
 	}

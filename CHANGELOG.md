@@ -7,13 +7,102 @@ A visual gallery of every new prop, emergency vehicle, Portland landmark, fire r
 **Jump to:** [V16 Digital Twin](#v16-digital-twin--se-portland-landmarks-aaa-fleet--physics) · [Fire & Smoke](#fire--smoke-realism) · [Props & Gear](#firefighter-survival--equipment) · [Vehicles & Fleet](#vehicles--portland-civic-fleet) · [Buildings & Portland](#portland-landmarks-facades--infrastructure) · [Physics & HUD](#destruction-physics--studio-hud)
 
 <p align="center">
-  <img src="docs/media/v16_digital_twin/v16_01_laurelhurst_theater_dusk.jpg" alt="Laurelhurst Theater &amp; Pub at Dusk — 2735 E Burnside St" width="840" />
+  <img src="docs/media/v16_digital_twin/v16_28_belmont_firehouse_1912_dusk.jpg" alt="Historic Belmont Firehouse Museum (1912) at Dusk — 900 SE 35th Ave" width="840" />
 </p>
-<p align="center"><strong>V16 Digital Twin — Laurelhurst Theater &amp; Pub (2735 E Burnside St)</strong> — <sub>20 new bespoke 1:1 SE Portland hero landmarks across Hawthorne, Chavez, Division, Belmont, Stark, and Burnside — plus 17 rebuilt AAA fleet vehicles, 8-fold Minute-Man shoulder hose deployment, and full desktop-parity Web &amp; iPad play.</sub></p>
+<p align="center"><strong>V16 Full-FMA 09 Digital Twin — 69 Bespoke 1:1 SE Portland Landmarks &amp; True Desktop-Parity Web/iPad</strong> — <sub>Complete FMA 09 coverage across Buckman, Sunnyside, Richmond, Laurelhurst, North/Mt./South Tabor &amp; Creston-Kenilworth: 69 bespoke AAA 3D landmarks (all 10 public schools, 9 gas stations, Hawthorne, Division + 12 TriMet FX2 BRT stations, Belmont, Stark, Burnside, Glisan, Mt. Tabor Park, Laurelhurst Park, Lone Fir Cemetery &amp; Providence Medical Center), era-styled house-by-house residential upgrade (27,540+ structures w/ 3D Craftsman dormers, Tudor chimneys &amp; hillside foundations), 333 parking lots w/ Tesla fleet, yellow school-zone crosswalks &amp; 6 PBOT greenways, destructible Pierce Engine 9, shearing wooden utility poles, non-blocking [F8] PF&amp;R Service Record, and permanent IndexedDB Web/iPad parity.</sub></p>
 
-## V16 Digital Twin — SE Portland Landmarks, AAA Fleet & Physics
+## V16 Digital Twin — Complete FMA 09 Digital Twin, Landmarks, AAA Fleet &amp; Physics
 
-### Bespoke 1:1 SE Portland Hero Landmarks (Belmont, Stark, Burnside, Hawthorne, Chavez & Division)
+### Full-FMA 09 Coverage — Historic Landmarks, Parks, Schools, Corridors &amp; Neighborhoods (69 AAA 3D Heroes)
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/media/v16_digital_twin/v16_28_belmont_firehouse_1912_dusk.jpg" alt="Historic Belmont Firehouse Museum — 900 SE 35th Ave" width="420" /><br/>
+      <strong>Historic Belmont Firehouse Museum (1912, 900 SE 35th Ave)</strong><br/>
+      <sub>Original clinker-brick Station 9 with glowing crest, bronze firefighter memorial, red Gamewell call box, banners, and vintage apparatus bay.</sub>
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/media/v16_digital_twin/v16_29_laurelhurst_park_pavilion.jpg" alt="Laurelhurst Park 1914 Comfort Station &amp; Stone Terrace" width="420" /><br/>
+      <strong>Laurelhurst Park 1914 Pavilion &amp; Stone Terrace</strong><br/>
+      <sub>Historic mint-stucco &amp; river-stone comfort station, cedar pergola, curved stone plaza, benches, rhododendrons, and Olmsted stone gates.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/media/v16_digital_twin/v16_30_mt_tabor_gatehouse5.jpg" alt="Mt. Tabor Park 1911 Reservoir #5 Beaux-Arts Stone Gatehouse" width="420" /><br/>
+      <strong>Mt. Tabor Park 1911 Reservoir #5 Gatehouse &amp; Park Kit</strong><br/>
+      <sub>Crenellated Beaux-Arts ashlar stone gatehouses (#5 &amp; #6), 1928 Visitor Center, basalt amphitheater, Harvey Scott statue &amp; triple-globe lamps.</sub>
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/media/v16_digital_twin/v16_31_lone_fir_cemetery_macleay.jpg" alt="Historic Lone Fir Cemetery 1877 Gothic Macleay Mausoleum" width="420" /><br/>
+      <strong>Historic Lone Fir Cemetery (1855 Gates &amp; 1877 Macleay Mausoleum)</strong><br/>
+      <sub>Gothic Revival stained-glass limestone mausoleum, wrought-iron gates, 1903 Soldiers Monument obelisk, and historic pioneer headstones.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/media/v16_digital_twin/v16_32_providence_hospital_tower.jpg" alt="Providence Portland Medical Center — 4805 NE Glisan St" width="420" /><br/>
+      <strong>Providence Portland Medical Center (4805 NE Glisan St)</strong><br/>
+      <sub>11-story curved teal-glass Cancer Center tower, brick hospital campus, elevated glass skybridges, EMERGENCY bay, and rooftop Life Flight helipad.</sub>
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/media/v16_digital_twin/v16_34_sunnyside_school_crosswalks.jpg" alt="Sunnyside Environmental School &amp; All 10 FMA 09 Public Schools" width="420" /><br/>
+      <strong>All 10 FMA 09 Public Schools &amp; Yellow School-Zone Crosswalks</strong><br/>
+      <sub>Sunnyside Environmental (shown with gardens &amp; chicken coop), Franklin High, Richmond, Glencoe, Mt. Tabor, Laurelhurst, Hosford, Atkinson, Creston &amp; da Vinci.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/media/v16_digital_twin/v16_35_spaceroom_quarterworld_hawthorne.jpg" alt="Space Room Lounge &amp; QuarterWorld Arcade — 48th-50th SE Hawthorne" width="420" /><br/>
+      <strong>Complete SE Hawthorne Blvd (20th to 51st Ave)</strong><br/>
+      <sub>Space Room Lounge cosmic mural &amp; saucer pylon, QuarterWorld Art Deco marquee, Apizza Scholls, Zach's Shack, Waffle Window, Common Grounds &amp; Jam.</sub>
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/media/v16_digital_twin/v16_36_bollywood_theater_fx2_division.jpg" alt="Bollywood Theater &amp; TriMet FX2-Division BRT — 30th &amp; SE Division" width="420" /><br/>
+      <strong>Complete SE Division St &amp; 12 TriMet FX2-Division BRT Stations</strong><br/>
+      <sub>Bollywood Theater, Salt &amp; Straw, St. Honore, Lauretta Jean's, Division Crossing, Cibo, Reel M Inn, New Seasons 7 Corners, Woodsman Tavern &amp; green FX2 hubs.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/media/v16_digital_twin/v16_33_kens_artisan_pizza_28th.jpg" alt="Ken's Artisan Pizza — 304 SE 28th Ave" width="420" /><br/>
+      <strong>SE 28th Restaurant Row &amp; East Burnside (Ken's Pizza, Screen Door, Tusk)</strong><br/>
+      <sub>Ken's Artisan Pizza cedar portico &amp; wood-fired oven interior, Laurelhurst Market covered patio, Heart Coffee, Screen Door, Matador &amp; QFC Burnside.</sub>
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/media/v16_digital_twin/v16_41_belmont_33rd_row_dusk.jpg" alt="SE Belmont 33rd Row — Bar Loon, Laughing Planet, Belmont Inn" width="420" /><br/>
+      <strong>Complete SE Belmont Corridor (29th to 55th Ave)</strong><br/>
+      <sub>Belmont 33rd row (Bar Loon, Laughing Planet, Aalto, Belmont Inn), Slappy Cakes, Tabor Bread, Bare Bones, TaborSpace &amp; Historic Firehouse Museum.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/media/v16_digital_twin/v16_38_plaid_pantry_division_dusk.jpg" alt="Plaid Pantry Corner Markets — 5007 SE Division St" width="420" /><br/>
+      <strong>Portland Plaid Pantry Corner Markets &amp; 9 FMA 09 Gas Stations</strong><br/>
+      <sub>Four surveyed Plaid Pantries (Division, Powell, 26th, Glisan) plus nine full forecourts across Belmont, Stark, Division, Powell, Burnside &amp; NE Glisan.</sub>
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/media/v16_digital_twin/v16_39_sunnyside_craftsman_grid.jpg" alt="Wave 7 Era-Styled Sunnyside Craftsman Neighborhood &amp; Utility Grid" width="420" /><br/>
+      <strong>Wave 7 House-by-House Neighborhood Upgrade &amp; Overhead Grid</strong><br/>
+      <sub>27,540+ structures era-styled across all 8 FMA 09 neighborhoods with 839 3D Craftsman dormers, 1,469 Tudor chimneys, hillside foundations, 333 parking lots &amp; 6 PBOT greenways.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/media/v16_digital_twin/v16_37_salt_straw_division.jpg" alt="Salt &amp; Straw and St. Honore Bakery — 3345 SE Division St" width="420" /><br/>
+      <strong>Salt &amp; Straw, St. Honore &amp; 33rd–34th SE Division</strong><br/>
+      <sub>Corner patisserie awnings, glowing ice cream scoop counter, sidewalk cafe seating, and zero-clip walkable Division streetscape.</sub>
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/media/v16_digital_twin/v16_40_glisan_76_gas_station_dusk.jpg" alt="76 Gas &amp; KC's Mini Mart — 6007 NE Glisan St" width="420" /><br/>
+      <strong>NE Glisan &amp; SE Powell Gas Stations (76, Shell, Astro, Chevron)</strong><br/>
+      <sub>Illuminated canopies, glowing 3D 76 orange spheres, drive-through car washes, price pylons, and clean curb aprons across all arterial gateways.</sub>
+    </td>
+  </tr>
+</table>
+
+### Bespoke 1:1 SE Portland Hero Landmarks (Belmont, Stark, Burnside, Hawthorne, Chavez &amp; Division)
 
 <table>
   <tr>

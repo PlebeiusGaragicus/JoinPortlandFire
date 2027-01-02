@@ -24,6 +24,11 @@ and crisp world-space box-projected meter UVs:
                                       * 93 real PBOT Traffic Signals & 317 TriMet Bus Stops
                                       * 641 real Fire Hydrants
                                       * Clean non-trapping Box Colliders for inner buildings!
+
+Wave 7: every footprint centered in a V16 hero `shell_cut(s)` (parsed live from portland_v16_hero_landmarks.gd) is
+dropped; shells take YEAR_BUILT-keyed Portland era styles (`ARCH_STYLES`: Victorian / Foursquare, Craftsman with 3D
+dormers and tapered porch columns on piers, Tudor with brick chimneys, brick courtyard apartments, mid-century ranches,
+modern flat-parapet infill); hillside stem walls, porches and steps are founded below the lowest sampled grade.
 """
 
 import json
@@ -66,7 +71,9 @@ from v10_facade_atlas_packer import (
     DEFAULT_QC_MIN,
     building_heights,
     collect_verified_facades,
+    is_in_hero_cut,
     load_hero_exclusions,
+    load_hero_shell_cuts,
     panel_edge_indices,
 )
 
@@ -524,6 +531,87 @@ def _compute_obb(ring):
     return obx, oby, lu, lv, ux, uy, vx, vy, best_i, poly_area
 
 
+# =============================================================================
+# WAVE 7: YEAR_BUILT-KEYED PORTLAND ARCHITECTURAL STYLES (all 8 FMA 09 neighborhoods)
+# =============================================================================
+# Per style: inner `wall_mats` slots, outer windowed-atlas slots (+ plain short-wall slots), pitched / flat `roof_mats`
+# slots, ridge change (m), roof form, eave overhang (inner, outer; None = default 0.42 / 0.32) and front porch kind.
+ARCH_STYLES = {
+    # 1885-1911 Old Portland Victorians & Foursquares: steep hip/gable, painted clapboard, full-width verandas
+    "victorian":     {"in": (0, 8, 1, 12, 14), "out": (0, 3, 1, 4, 6), "plain": (11, 12), "roof": (0, 2), "flat_roof": (3, 4),
+                      "ridge": 0.30, "form": "victorian", "eave": (0.42, 0.32), "porch": "full"},
+    # 1910-1932 Portland Craftsman bungalows: side gables, deep eaves, front dormers, piers + tapered columns
+    "craftsman":     {"in": (0, 1, 7, 13, 14, 8), "out": (7, 0, 1, 2, 7, 5, 6), "plain": (11, 12), "roof": (0, 1, 2), "flat_roof": (3, 4),
+                      "ridge": 0.0, "form": "gable", "eave": (0.48, 0.36), "porch": "craftsman"},
+    # 1920-1938 Tudor Revival (Laurelhurst, Mt. Tabor): steep tight-eaved gables, brick / warm stucco, big chimney
+    "tudor":         {"in": (3, 16, 16, 3, 16), "out": (9, 2, 9, 0), "plain": (14, 11), "roof": (1, 0), "flat_roof": (3, 4),
+                      "ridge": 0.35, "form": "gable", "eave": (0.30, 0.24), "porch": "stoop"},
+    # 1905-1945 courtyard / walk-up brick apartments: red-ochre tapestry brick, parapet copings
+    "courtyard_apt": {"in": (3,), "out": (9,), "plain": (14,), "roof": (0, 2), "flat_roof": (4, 3),
+                      "ridge": 0.0, "form": "hash", "eave": (None, None), "porch": "stoop"},
+    # 1945-1978 mid-century ranches: low wide hips, warm ochre / cream / cedar, picture windows
+    "ranch":         {"in": (7, 0, 15), "out": (2, 0, 7), "plain": (11, 12), "roof": (1, 0, 2), "flat_roof": (3, 4),
+                      "ridge": 0.0, "form": "hip", "eave": (0.55, 0.40), "porch": "stoop"},
+    # 2005-2026 modern eastside mixed-use & townhouses: flat parapets, slate / espresso / cedar, rooftop HVAC
+    "modern":        {"in": (8, 13, 15), "out": (10,), "plain": (13,), "roof": (2, 0), "flat_roof": (3, 4),
+                      "ridge": 0.0, "form": "hash", "eave": (0.30, 0.24), "porch": "stoop"},
+}
+
+
+def fma9_neighborhood(obx: float, oby: float) -> str:
+    """
+    Approximate FMA 09 neighborhood of a local point (+X east, +Y north of Station 9 at SE 39th & Hawthorne): Buckman
+    west of ~SE 28th, Tabor east of ~SE 50th (North above Stark, South below Division), Laurelhurst north of Stark,
+    Sunnyside Stark-Hawthorne, Richmond Hawthorne-Powell, Creston-Kenilworth south of Powell.
+    """
+    if obx < -950.0:
+        return "Buckman"
+    if obx > 880.0:
+        return "North Tabor" if oby > 950.0 else ("South Tabor" if oby < -650.0 else "Mt. Tabor")
+    if oby >= 950.0:
+        return "Laurelhurst" if obx >= -650.0 else "Buckman"
+    if oby >= 150.0:
+        return "Sunnyside"
+    return "Richmond" if oby >= -1500.0 else "Creston-Kenilworth"
+
+
+def portland_arch_style(props: dict, use: str, is_sf: bool, is_pitched: bool, poly_area: float, obx: float, oby: float) -> str:
+    """ARCH_STYLES key (or "default") from YEAR_BUILT, BLDG_USE, roof form, footprint and neighborhood."""
+    try:
+        yb = int(props.get("YEAR_BUILT") or 0)
+    except (TypeError, ValueError):
+        yb = 0
+    if not 1850 <= yb <= 2030:
+        return "default"
+    is_mf = "multi family" in use
+    if yb >= 2005:
+        return "modern"
+    # Old multi-family: big or flat-roofed = brick courtyard / walk-up block; small pitched = a converted house
+    if is_mf and yb <= 1945 and (not is_pitched or poly_area >= 300.0):
+        return "courtyard_apt"
+    if not (is_sf or (is_mf and is_pitched)):
+        return "default"
+    if is_sf and 1945 <= yb <= 1978:
+        return "ranch"
+    h = int(abs(obx * 5.3 + oby * 9.1))
+    if yb <= 1909:
+        return "victorian"
+    if yb <= 1911:
+        return "victorian" if h % 2 == 0 else "craftsman"
+    if 1920 <= yb <= 1938:
+        p_tudor = 42 if fma9_neighborhood(obx, oby) in ("Laurelhurst", "Mt. Tabor") else 16
+        if yb >= 1933:
+            p_tudor += 25
+        if h % 100 < p_tudor:
+            return "tudor"
+    return "craftsman" if yb <= 1932 else "default"
+
+
+# Front porch footprints of the walk-in core (deck center x, y, wall tangent tx, ty, half width, half depth): the yard
+# enrichment keeps foundation bushes and bark beds off them.
+PORCH_KEEP_OUT: list = []
+
+
 def _add_solid_wall_panel(bm, ax, ay, bx, by, zb, zt, inx, iny, thick, ext_mi, int_mi, jamb_mi, cap_left=False, cap_right=False, cap_bot=False, cap_top=False):
     """Build a TRUE 3D solid double-sided wall segment (outer facade + inner drywall + window/door jamb reveals!)."""
     if zt <= zb + 0.02:
@@ -629,6 +717,10 @@ def build_pbr_chunked_buildings(dem: DEMSampler, proj: LocalProjection, fma9_pol
     m_door_wood = make_material(bpy, "V6_Bldg_FrontDoorWood", (0.36, 0.16, 0.09), roughness=0.42)
     m_awning    = make_material(bpy, "V6_Bldg_AwningForest",  (0.11, 0.26, 0.18), roughness=0.78)
     m_glass     = make_material(bpy, "V4_Bldg_Glass", (0.09, 0.16, 0.24), roughness=0.05, metallic=0.28, alpha=0.38)
+    # Wave 7 era materials (appended, so every existing slot index stays put)
+    m_sf_cedar  = _make_lap_siding_mat("V16_Bldg_CraftsmanCedar", (0.58, 0.40, 0.27))   # cedar-stained upper storeys, ranches
+    m_tudor_st  = _make_pbr_tex_mat("V16_Bldg_TudorStucco",  "plaster_wall", (0.90, 0.84, 0.72), 0.92, 0.0, 0.55)  # warm Tudor stucco
+    PORCH_KEEP_OUT.clear()
 
     # Load any per-building 1:1 street-level override JSONs from data/building_overrides/*.json!
     ovr_dir = DATA_DIR / "building_overrides"
@@ -652,6 +744,9 @@ def build_pbr_chunked_buildings(dem: DEMSampler, proj: LocalProjection, fma9_pol
     for bid in hero_ids:
         ai_facade_dirs.setdefault(bid, "ALL")
     print(f"  {len(set(ai_facades) - set(hero_ids))} AI-facade buildings get flush street walls, {len(hero_ids)} 3D-hero footprints stay bare!", flush=True)
+    # Every shell footprint centered inside a mounted V16 hero's shell_cut(s) is dropped at bake time (shell, roof, OBB)
+    hero_rects = load_hero_shell_cuts()
+    print(f"  {len(hero_rects)} V16 hero shell_cut Rect2s parsed from portland_v16_hero_landmarks.gd: no generic shell inside them!", flush=True)
 
     # Storey levels the furnished interiors, stairs and colliders are already placed on (walk-in core only)
     plan_floors = {}
@@ -748,7 +843,8 @@ def build_pbr_chunked_buildings(dem: DEMSampler, proj: LocalProjection, fma9_pol
         m_cm_brick,   # 14: plain commercial brick fallback for walls < 2.0m
     ]
 
-    wall_mats = [m_sf_siding, m_sf_sage, m_mf_stucco, m_cm_brick, m_int_wall, m_int_floor, m_trim_wh, m_sf_ochre, m_sf_slate, m_found_c, m_door_wood, m_awning, m_sf_navy, m_sf_espr, m_sf_terra]
+    wall_mats = [m_sf_siding, m_sf_sage, m_mf_stucco, m_cm_brick, m_int_wall, m_int_floor, m_trim_wh, m_sf_ochre, m_sf_slate, m_found_c, m_door_wood, m_awning, m_sf_navy, m_sf_espr, m_sf_terra,
+                 m_sf_cedar, m_tudor_st]   # 15: cedar lap, 16: warm Tudor stucco
     roof_mats = [m_sh_char, m_sh_cedar, m_sh_slate, m_flat_epdm, m_flat_grav, m_fascia, m_chimney, m_hvac]
 
     # Spatial 4x4 grid for BOTH inner walk-in buildings AND outer FMA 09 buildings -> instant frustum culling!
@@ -790,11 +886,128 @@ def build_pbr_chunked_buildings(dem: DEMSampler, proj: LocalProjection, fma9_pol
         bm_r.faces.new(a).material_index = 7
         bm_r.faces.new(b[::-1]).material_index = 7
 
-    def add_realistic_roof(bm_r, ring_xy, obx, oby, lu, lv, ux, uy, vx, vy, poly_area, z_eave, z_peak, is_pitched, roof_mi, is_detailed):
+    def _face_out(bm_x, pts, out_dir, mi, uv_lay=None, uvs=None):
+        """One planar polygon wound so its normal points along out_dir, with optional per-corner UVs. Returns tris."""
+        nx = ny = nz = 0.0
+        m = len(pts)
+        for k in range(m):
+            (x0, y0, z0), (x1, y1, z1) = pts[k], pts[(k + 1) % m]
+            nx += (y0 - y1) * (z0 + z1); ny += (z0 - z1) * (x0 + x1); nz += (x0 - x1) * (y0 + y1)
+        if nx * out_dir[0] + ny * out_dir[1] + nz * out_dir[2] < 0.0:
+            pts = pts[::-1]
+            uvs = uvs[::-1] if uvs else uvs
+        try:
+            f = bm_x.faces.new([bm_x.verts.new(pt) for pt in pts])
+        except ValueError:
+            return 0
+        f.material_index = mi
+        if uv_lay is not None and uvs:
+            for loop, uv in zip(f.loops, uvs):
+                loop[uv_lay].uv = uv
+        return m - 2
+
+    def _add_frustum_r(bm_r, cx, cy, z0, z1, s0, s1, ux, uy, vx, vy, mi):
+        """Square Craftsman column tapering from side s0 at z0 to s1 at z1: 4 battered sides + top (10 tris)."""
+        b, t = ([bm_r.verts.new((cx + pu * ux + pv * vx, cy + pu * uy + pv * vy, z)) for pu, pv in ((-s, -s), (s, -s), (s, s), (-s, s))]
+                for z, s in ((z0, s0 * 0.5), (z1, s1 * 0.5)))
+        for k in range(4):
+            nk = (k + 1) % 4
+            try: bm_r.faces.new((b[k], b[nk], t[nk], t[k])).material_index = mi
+            except ValueError: pass
+        try: bm_r.faces.new((t[0], t[1], t[2], t[3])).material_index = mi
+        except ValueError: pass
+
+    def _add_gable_dormer(bm_r, bm_w, bm_g, info, obx, oby, ux, uy, vx, vy, side, roof_mi, wall_mi, uv_lay=None):
+        """
+        True 3D front-gabled Craftsman dormer on the `side` (-1 / +1 along v) slope of a rectangular pitched roof: window
+        wall + gable, two cheek walls, a planar roof slope each side dying into the main roof (both meet it exactly along
+        one line), barge boards. Walk-in core (`bm_g`): real glass pane + casing; outer chunks (`uv_lay`): one window bay
+        of the house's own V9 atlas. 13 tris outer, 25 inner; 0 when the roof is too flat or short for one.
+        """
+        hv, z_drop, z_pk, r_u, lu = info["hv"], info["z_drop"], info["z_peak"], info["r_u"], info["lu"]
+        s = (z_pk - z_drop) / max(hv, 0.5)           # rise per metre from the eave line toward the ridge
+        ov = 0.12
+        wd = min(1.25, 0.16 * lu, 0.22 * lu - 0.51)   # half width, always clear of the 0.22*lu chimney
+        if s < 0.42 or wd < 0.75 or r_u < wd + 0.45:
+            return 0
+        d_f = max(0.25 * hv, info["eave_ov"] + 0.35)  # front wall stands on the roof 0.35 m inside the house wall line
+        z_b = z_drop + d_f * s
+        g_h = wd * 0.62                              # ~32 deg Craftsman dormer gable
+        dh = min(1.05, z_pk - 0.20 - g_h - z_b)      # window storey; the dormer ridge stays 0.20 m under the main ridge
+        if dh < 0.72:
+            return 0
+        z_de, z_dr = z_b + dh, z_b + dh + g_h
+        z_ed = z_de - ov * g_h / wd
+        d_of = lambda z: (z - z_drop) / s
+
+        def W(u, d, z):
+            v = side * (hv - d)
+            return (obx + u * ux + v * vx, oby + u * uy + v * vy, z)
+
+        fwd = (side * vx, side * vy, 0.0)
+        tris = 0
+        rect = [W(-wd, d_f, z_b), W(wd, d_f, z_b), W(wd, d_f, z_de), W(-wd, d_f, z_de)]
+        gab = [W(-wd, d_f, z_de), W(wd, d_f, z_de), W(0.0, d_f, z_dr)]
+        d_e = d_of(z_de)
+        cheeks = [([W(su * wd, d_f, z_b), W(su * wd, d_f, z_de), W(su * wd, d_e, z_de)], (su * ux, su * uy, 0.0)) for su in (-1.0, 1.0)]
+        if uv_lay is None:
+            tris += _face_out(bm_w, rect, fwd, wall_mi) + _face_out(bm_w, gab, fwd, wall_mi)
+            for pts, out in cheeks:
+                tris += _face_out(bm_w, pts, out, wall_mi)
+        else:
+            # Atlas tile: u 0..0.5 = one 3.2 m bay with its window centred at u 0.25 (frame v 0.22-0.81); siding only
+            # between the two windows (u 0.415-0.585) and above the header (v > 0.83)
+            k = min(wd / 6.4, 0.17)
+            tris += _face_out(bm_w, rect, fwd, wall_mi, uv_lay, [(0.25 - k, 0.20), (0.25 + k, 0.20), (0.25 + k, 0.83), (0.25 - k, 0.83)])
+            tris += _face_out(bm_w, gab, fwd, wall_mi, uv_lay, [(0.25 - k, 0.83), (0.25 + k, 0.83), (0.25, 0.83 + g_h / 3.2)])
+            for pts, out in cheeks:
+                tris += _face_out(bm_w, pts, out, wall_mi, uv_lay, [(0.415, 0.02), (0.415, 0.02 + dh / 3.2), (0.585, 0.02 + dh / 3.2)])
+        d_r, d_ee = d_of(z_dr), d_of(z_ed)
+        for su in (-1.0, 1.0):
+            a = W(su * (wd + ov), d_f - ov, z_ed); b = W(0.0, d_f - ov, z_dr)
+            c = W(0.0, d_r, z_dr); d = W(su * (wd + ov), d_ee, z_ed)
+            tris += _face_out(bm_r, [a, b, c, d], (su * ux * 0.6, su * uy * 0.6, 1.0), roof_mi)
+            tris += _face_out(bm_r, [a, b, (b[0], b[1], b[2] - 0.13), (a[0], a[1], a[2] - 0.13)], fwd, 5)   # barge board
+        if bm_g is not None:
+            gw, g0, g1 = wd * 0.62, z_b + 0.20, z_de - 0.14
+            glass = [W(-gw, d_f - 0.015, g0), W(gw, d_f - 0.015, g0), W(gw, d_f - 0.015, g1), W(-gw, d_f - 0.015, g1)]
+            tris += _face_out(bm_g, glass, fwd, 0) + _face_out(bm_g, glass, (-fwd[0], -fwd[1], 0.0), 0)
+            dt, cw = d_f - 0.03, 0.08
+            for ua, ub, za, zb2 in ((-gw - cw, gw + cw, g0 - cw, g0), (-gw - cw, gw + cw, g1, g1 + cw), (-gw - cw, -gw, g0, g1), (gw, gw + cw, g0, g1)):
+                tris += _face_out(bm_w, [W(ua, dt, za), W(ub, dt, za), W(ub, dt, zb2), W(ua, dt, zb2)], fwd, 6)
+        return tris
+
+    def _add_tudor_chimney(bm_r, obx, oby, lu, lv, ux, uy, vx, vy, z_ground, z_eave, z_peak, end_sign, exterior, is_detailed):
+        """Prominent Tudor brick chimney: exterior gable-end stack founded below grade, or a tall ridge-side stack."""
+        if exterior:
+            cu, cv = end_sign * (lu * 0.5 + 0.30), end_sign * 0.28 * lv
+            cx, cy = obx + cu * ux + cv * vx, oby + cu * uy + cv * vy
+            zb = min(z_ground, dem.sample(cx, cy)) - 0.5    # never floats over a downhill side yard
+            zt = z_peak + 0.75
+            _add_box_r(bm_r, cx, cy, 0.5 * (zb + zt), 0.54, 0.92, zt - zb, ux, uy, vx, vy, 6)
+            _add_box_r(bm_r, cx, cy, zt + 0.05, 0.66, 1.04, 0.10, ux, uy, vx, vy, 5)
+            cap_w = 0.92
+        else:
+            cu, cv = end_sign * 0.24 * lu, 0.20 * lv
+            cx, cy = obx + cu * ux + cv * vx, oby + cu * uy + cv * vy
+            zt = z_peak + 1.10
+            _add_box_r(bm_r, cx, cy, 0.5 * (z_eave + zt), 0.80, 0.62, zt - z_eave, ux, uy, vx, vy, 6)
+            _add_box_r(bm_r, cx, cy, zt + 0.05, 0.92, 0.74, 0.10, ux, uy, vx, vy, 5)
+            cap_w = 0.62
+        if is_detailed:   # clay flue pot
+            _add_box_r(bm_r, cx, cy, zt + 0.27, 0.20, min(0.20, cap_w * 0.3), 0.34, ux, uy, vx, vy, 6)
+
+    def add_realistic_roof(bm_r, ring_xy, obx, oby, lu, lv, ux, uy, vx, vy, poly_area, z_eave, z_peak, is_pitched, roof_mi, is_detailed, arch=None):
+        """
+        Pitched (hipped / gabled) or flat parapet roof. `arch` (Wave 7 era styling): eave_ov, form ("hash" | "gable" |
+        "hip"), chimney, force_coping, coping_lip, hvac_small. Returns the rectangular roof frame for dormers, else None.
+        """
+        arch = arch or {}
+        info = None
         n = len(ring_xy)
         if is_pitched:
             # REAL ARCHITECTURAL HIPPED / GABLED OVERHANGING ROOF (NO pointy pyramid cones!)
-            eave_ov = 0.42 if is_detailed else 0.32
+            eave_ov = arch.get("eave_ov") or (0.42 if is_detailed else 0.32)
             z_drop = z_eave - 0.14
             z_fas_b = z_drop - 0.18
             rect_ratio = poly_area / max(lu * lv, 1.0)
@@ -806,8 +1019,15 @@ def build_pbr_chunked_buildings(dem: DEMSampler, proj: LocalProjection, fma9_pol
                 e_top = [bm_r.verts.new((obx + pu * ux + pv * vx, oby + pu * uy + pv * vy, z_drop)) for pu, pv in c_uv]
                 e_bot = [bm_r.verts.new((obx + pu * ux + pv * vx, oby + pu * uy + pv * vy, z_fas_b)) for pu, pv in c_uv]
                 # Proper horizontal ridge beam running along the long axis u!
-                hip_inset = min(hu * 0.45, hv * 0.72) if (int(abs(obx * 7 + oby * 11)) % 3 != 0) else 0.08
+                form = arch.get("form", "hash")
+                if form == "gable":
+                    hip_inset = 0.08
+                elif form == "hip":
+                    hip_inset = min(hu * 0.45, hv * 0.72)
+                else:
+                    hip_inset = min(hu * 0.45, hv * 0.72) if (int(abs(obx * 7 + oby * 11)) % 3 != 0) else 0.08
                 r_u = max(0.25, hu - hip_inset)
+                info = {"hu": hu, "hv": hv, "lu": lu, "z_drop": z_drop, "z_peak": z_peak, "r_u": r_u, "rect_ratio": rect_ratio, "eave_ov": eave_ov}
                 r0 = bm_r.verts.new((obx - r_u * ux, oby - r_u * uy, z_peak))
                 r1 = bm_r.verts.new((obx + r_u * ux, oby + r_u * uy, z_peak))
                 # 2 Long main sloped roof planes + 2 Hipped/Gabled end roof planes!
@@ -828,7 +1048,7 @@ def build_pbr_chunked_buildings(dem: DEMSampler, proj: LocalProjection, fma9_pol
                         pa, pb = e_top[k].co, e_top[(k + 1) % 4].co
                         _add_gutter(bm_r, pa[0], pa[1], pb[0], pb[1], z_drop - 0.015)
                 # Realistic Portland Brick Chimney on ~55% of detailed Craftsman roofs!
-                if is_detailed and (int(abs(obx * 13 + oby * 5)) % 10 < 6) and lu > 6.5:
+                if arch.get("chimney", True) and is_detailed and (int(abs(obx * 13 + oby * 5)) % 10 < 6) and lu > 6.5:
                     ch_u = (0.22 if (int(abs(obx)) % 2 == 0) else -0.22) * lu
                     ch_v = 0.20 * lv
                     ch_x = obx + ch_u * ux + ch_v * vx
@@ -863,7 +1083,7 @@ def build_pbr_chunked_buildings(dem: DEMSampler, proj: LocalProjection, fma9_pol
             for i0, i1, i2 in ear_clip_triangulate(ring_xy):
                 try: bm_r.faces.new((deck_v[i0], deck_v[i1], deck_v[i2])).material_index = roof_mi
                 except ValueError: pass
-            if is_detailed or poly_area > 180.0:
+            if is_detailed or poly_area > 180.0 or arch.get("force_coping"):
                 inset_f = max(0.84, min(0.96, 1.0 - 0.55 / max(min(lu, lv), 2.5)))
                 in_ring = [(obx + (x - obx) * inset_f, oby + (y - oby) * inset_f) for x, y in ring_xy]
                 vo_b = [bm_r.verts.new((x, y, z_eave - 0.05)) for x, y in ring_xy]
@@ -875,8 +1095,26 @@ def build_pbr_chunked_buildings(dem: DEMSampler, proj: LocalProjection, fma9_pol
                     except ValueError: pass
                     try: bm_r.faces.new((vo_t[i], vo_t[ni], vi_t[ni], vi_t[i])).material_index = 5
                     except ValueError: pass
-                # Realistic 3D Rooftop Mechanical HVAC Units on detailed / large commercial roofs!
-                if (is_detailed and poly_area > 110.0) or poly_area > 420.0:
+                if arch.get("coping_lip"):
+                    # Crisp overhanging parapet coping: 0.05 m drip lip, 0.09 m deep, mitred at every corner
+                    lip = []
+                    for i in range(n):
+                        (xp, yp), (xc, yc), (xn, yn) = ring_xy[i - 1], ring_xy[i], ring_xy[(i + 1) % n]
+                        l0 = max(math.hypot(xc - xp, yc - yp), 1e-4); l1 = max(math.hypot(xn - xc, yn - yc), 1e-4)
+                        mx_o, my_o = (yc - yp) / l0 + (yn - yc) / l1, -(xc - xp) / l0 - (xn - xc) / l1
+                        ml = math.hypot(mx_o, my_o)
+                        sc = min(0.12, 0.05 * 2.0 / max(ml * ml, 1e-3)) if ml > 1e-3 else 0.0
+                        lip.append((xc + mx_o * sc, yc + my_o * sc))
+                    lt = [bm_r.verts.new((x, y, z_par)) for x, y in lip]
+                    lb = [bm_r.verts.new((x, y, z_par - 0.09)) for x, y in lip]
+                    wb = [bm_r.verts.new((x, y, z_par - 0.09)) for x, y in ring_xy]
+                    for i in range(n):
+                        ni = (i + 1) % n
+                        for fv in ((vo_t[i], lt[i], lt[ni], vo_t[ni]), (lt[i], lb[i], lb[ni], lt[ni]), (lb[i], wb[i], wb[ni], lb[ni])):
+                            try: bm_r.faces.new(fv).material_index = 5
+                            except ValueError: pass
+                # Realistic 3D Rooftop Mechanical HVAC Units on detailed / large commercial roofs (+ modern townhouse condensers)
+                if (is_detailed and poly_area > 110.0) or poly_area > 420.0 or (arch.get("hvac_small") and poly_area > 40.0):
                     n_hvac = min(4 if is_detailed else 2, max(1, int(poly_area / 240.0)))
                     for hi in range(n_hvac):
                         fu = (((hi + 0.5) / n_hvac) - 0.5) * lu * 0.56
@@ -884,13 +1122,18 @@ def build_pbr_chunked_buildings(dem: DEMSampler, proj: LocalProjection, fma9_pol
                         hx_w = obx + fu * ux + fv * vx
                         hy_w = oby + fu * uy + fv * vy
                         if point_in_poly_xy(hx_w, hy_w, in_ring):
-                            uw = 2.1 if (hi == 0 and poly_area > 350.0) else 1.45
-                            vw = 1.6 if (hi == 0 and poly_area > 350.0) else 1.15
-                            hh = 1.25 if (hi == 0 and poly_area > 350.0) else 0.78
+                            small = poly_area < 110.0
+                            uw = 2.1 if (hi == 0 and poly_area > 350.0) else (1.05 if small else 1.45)
+                            vw = 1.6 if (hi == 0 and poly_area > 350.0) else (0.85 if small else 1.15)
+                            hh = 1.25 if (hi == 0 and poly_area > 350.0) else (0.72 if small else 0.78)
                             _add_box_r(bm_r, hx_w, hy_w, z_eave + 0.04 + hh * 0.5, uw, vw, hh, ux, uy, vx, vy, 7)
                             _add_box_r(bm_r, hx_w, hy_w, z_eave + 0.04 + hh + 0.04, uw * 0.92, vw * 0.92, 0.08, ux, uy, vx, vy, 5)
+        return info
 
     inner_cnt, outer_cnt, raised_cnt = 0, 0, 0
+    hero_cut_cnt, slope_cnt, dormer_in, dormer_out, chimney_cnt, porch_cnt, step_cnt = 0, 0, 0, 0, 0, 0, 0
+    style_cnt = {}
+    nbhd_style = {}
     for feat in feats:
         if feat.get("id") in excluded: continue
         g = feat.get("geometry")
@@ -900,6 +1143,9 @@ def build_pbr_chunked_buildings(dem: DEMSampler, proj: LocalProjection, fma9_pol
         ring_xy = _ensure_ccw(ring_xy)
         cx = sum(x for x, y in ring_xy) / len(ring_xy); cy = sum(y for x, y in ring_xy) / len(ring_xy)
         if -27.0 <= cx <= 5.0 and -10.0 <= cy <= 16.0: continue
+        if is_in_hero_cut(cx, cy, hero_rects):
+            hero_cut_cnt += 1
+            continue
         if any(not (xmin + 10 <= vx <= xmax - 10 and ymin + 10 <= vy <= ymax - 10) for vx, vy in ring_xy): continue
 
         p = feat.get("properties", {})
@@ -913,7 +1159,10 @@ def build_pbr_chunked_buildings(dem: DEMSampler, proj: LocalProjection, fma9_pol
         raised_cnt += z_eave_h > heights["lidar_eave"] + 0.01
         corner_zs = [dem.sample(x, y) for x, y in ring_xy]
         z_ground = sum(corner_zs) / len(corner_zs)
-        z_base = min(corner_zs) - 2.2
+        # Hillside lots (Mt. Tabor, Laurelhurst, South Tabor...): sink the stem wall deeper so no downhill corner floats
+        lot_slope = max(corner_zs) - min(corner_zs)
+        z_base = min(corner_zs) - (2.6 if lot_slope > 0.6 else 2.2)
+        slope_cnt += lot_slope > 0.6
         z_eave, z_peak = z_ground + z_eave_h, z_ground + z_peak_h
 
         h_hash = int(abs(cx * 3.7 + cy * 7.3))
@@ -932,6 +1181,50 @@ def build_pbr_chunked_buildings(dem: DEMSampler, proj: LocalProjection, fma9_pol
         roof_mi = max(0, min(len(roof_mats) - 1, roof_mi))
 
         obx, oby, lu, lv, ux, uy, vx, vy, best_edge, poly_area = _compute_obb(ring_xy)
+
+        # WAVE 7: YEAR_BUILT-keyed Portland era styling (palette, ridge, roof form, eaves, porch); 1:1 overrides win
+        style = portland_arch_style(p, use, is_sf, is_pitched, poly_area, obx, oby)
+        arch_sp = ARCH_STYLES.get(style)
+        style_cnt[style] = style_cnt.get(style, 0) + 1
+        s_hash = int(abs(obx * 5.3 + oby * 9.1))
+        roof_form, ext_mi_up, porch_kind = "hash", None, "stoop"
+        arch_in = arch_out = None
+        if arch_sp:
+            nb_k = (fma9_neighborhood(obx, oby), style)
+            nbhd_style[nb_k] = nbhd_style.get(nb_k, 0) + 1
+            if "siding_slot" not in ovr:
+                ext_mi = arch_sp["in"][s_hash % len(arch_sp["in"])]
+            if style == "modern" and is_pitched and "flat" in (p.get("ROOF_TYPE") or "").lower():
+                is_pitched, z_peak = False, z_eave   # GIS says flat: a modern eastside box gets its parapet, not a fake gable
+            if "roof_slot" not in ovr:
+                pal = arch_sp["roof"] if is_pitched else arch_sp["flat_roof"]
+                roof_mi = pal[s_hash % len(pal)]
+            if is_pitched:
+                if style == "ranch":
+                    z_peak = z_eave + max(1.05, (z_peak - z_eave) * 0.62)   # low mid-century pitch
+                else:
+                    z_peak += arch_sp["ridge"]                               # steeper Victorian / Tudor ridge
+                roof_form = arch_sp["form"]
+                if roof_form == "victorian":   # boxy 2+ storey = Foursquare hip, else steep Queen Anne / Folk gable
+                    roof_form = "hip" if ((stories or 0) >= 2 and lu < 1.3 * lv) else "gable"
+            if style == "craftsman" and (stories or 0) >= 2 and s_hash % 3 != 0 and "siding_slot" not in ovr:
+                ext_mi_up = 15   # cedar-stained upper storey over painted lap siding
+            porch_kind = arch_sp["porch"]
+            base_arch = {"form": roof_form, "chimney": style != "tudor", "force_coping": style in ("courtyard_apt", "modern"),
+                         "coping_lip": style == "courtyard_apt", "hvac_small": style == "modern"}
+            arch_in = dict(base_arch, eave_ov=arch_sp["eave"][0])
+            arch_out = dict(base_arch, eave_ov=arch_sp["eave"][1])
+        ext_mi = max(0, min(len(wall_mats) - 1, ext_mi))
+        roof_mi = max(0, min(len(roof_mats) - 1, roof_mi))
+        is_hero_bldg = bldg_id_str in hero_ids
+        # Craftsman dormer candidates: pitched 1.5-2 storey bungalows big enough for one
+        want_dormer = (style == "craftsman" and is_pitched and lu >= 7.5 and lv >= 5.5 and not is_hero_bldg
+                       and ((stories or 0) == 2 or ((stories or 0) == 1 and z_peak - z_eave >= 2.0)))
+        bx0_e, by0_e = ring_xy[best_edge]; bx1_e, by1_e = ring_xy[(best_edge + 1) % len(ring_xy)]
+        be_len = max(math.hypot(bx1_e - bx0_e, by1_e - by0_e), 1e-4)
+        # Dormers face the same side as the front door (the longest wall)
+        dormer_side = 1.0 if ((by1_e - by0_e) * vx - (bx1_e - bx0_e) * vy) > 0.0 else -1.0
+        door_on_long_side = abs((bx1_e - bx0_e) * ux + (by1_e - by0_e) * uy) / be_len > 0.7
         # Convert OBB yaw from Blender (+X=E, +Y=N) to Godot (+X=E, -Z=N): direction (ux, 0, -uy) -> rotation_y = atan2(uy, ux)
         yaw_godot = math.atan2(uy, ux)
         dist_st9 = math.hypot(obx, oby)
@@ -1084,6 +1377,10 @@ def build_pbr_chunked_buildings(dem: DEMSampler, proj: LocalProjection, fma9_pol
                     for fl in range(st_n):
                         zb = z_ground + floor_zs[fl]
                         zt = z_eave if (fl == st_n - 1) else (z_ground + storey_tops[fl])
+                        ext_fl = ext_mi_up if (ext_mi_up is not None and fl >= 1) else ext_mi
+                        # Mid-century ranch: the front wall trades its small sashes for a wide picture-window bay
+                        pic_wall = style == "ranch" and fl == 0 and i == best_edge and elen >= 5.0
+                        n_w_fl = max(2, n_w) if pic_wall else n_w
                         fl_h = max(0.5, zt - zb)
                         ws0 = zb + min(fl_h * 0.28, 1.05)
                         door_wall = (fl == 0 and i == best_edge)
@@ -1094,14 +1391,17 @@ def build_pbr_chunked_buildings(dem: DEMSampler, proj: LocalProjection, fma9_pol
                             head = min(fl_h * 0.78, 2.45 + 0.5 * min(1.0, max(0.0, fl_h - 3.3)))
                         ws1 = min(zt - 0.35, zb + head)
                         if ws1 <= ws0 + 0.45:
-                            _add_solid_wall_panel(bmw, x0, y0, x1, y1, zb, zt, inx, iny, w_thick, ext_mi, 4, 6)
+                            _add_solid_wall_panel(bmw, x0, y0, x1, y1, zb, zt, inx, iny, w_thick, ext_fl, 4, 6)
                             continue
                         # Top lintel band above windows/door
-                        _add_solid_wall_panel(bmw, x0, y0, x1, y1, ws1, zt, inx, iny, w_thick, ext_mi, 4, 6, cap_bot=True)
+                        _add_solid_wall_panel(bmw, x0, y0, x1, y1, ws1, zt, inx, iny, w_thick, ext_fl, 4, 6, cap_bot=True)
                         ct = 0.0
-                        for wi in range(n_w):
-                            tc = (wi + 0.5) / n_w
-                            hw = min(0.22 / n_w * 1.35, 0.68 / max(elen, 0.1))
+                        for wi in range(n_w_fl):
+                            tc = (wi + 0.5) / n_w_fl
+                            if pic_wall and not (door_wall and wi == 0):
+                                hw = min(0.46 / n_w_fl, 1.15 / max(elen, 0.1))   # up to 2.3 m picture window
+                            else:
+                                hw = min(0.22 / n_w_fl * 1.35, 0.68 / max(elen, 0.1))
                             min_ta = corner_pad_t if wi == 0 else (ct + 0.06)
                             ta = max(min_ta, tc - hw)
                             tb = min(1.0 - corner_pad_t, tc + hw)
@@ -1109,11 +1409,11 @@ def build_pbr_chunked_buildings(dem: DEMSampler, proj: LocalProjection, fma9_pol
                                 continue
                             if ta > ct + 0.008:
                                 pa = (x0 + dx * ct, y0 + dy * ct); pb = (x0 + dx * ta, y0 + dy * ta)
-                                _add_solid_wall_panel(bmw, pa[0], pa[1], pb[0], pb[1], zb, ws1, inx, iny, w_thick, ext_mi, 4, 6, cap_left=(ct > 0.0), cap_right=True)
+                                _add_solid_wall_panel(bmw, pa[0], pa[1], pb[0], pb[1], zb, ws1, inx, iny, w_thick, ext_fl, 4, 6, cap_left=(ct > 0.0), cap_right=True)
                             ga = (x0 + dx * ta, y0 + dy * ta); gb = (x0 + dx * tb, y0 + dy * tb)
                             if not (door_wall and wi == 0):
                                 # Solid spandrel below the window, then trim, sill and bars around the recessed glass
-                                _add_solid_wall_panel(bmw, ga[0], ga[1], gb[0], gb[1], zb, ws0, inx, iny, w_thick, ext_mi, 4, 6, cap_top=True)
+                                _add_solid_wall_panel(bmw, ga[0], ga[1], gb[0], gb[1], zb, ws0, inx, iny, w_thick, ext_fl, 4, 6, cap_top=True)
                                 _add_window_surround(bmw, ga, gb, ws0, ws1, inx, iny, vertical_bar=(tb - ta) * elen >= 1.15)
                                 gx0, gy0 = ga[0] + inx * (w_thick * 0.5), ga[1] + iny * (w_thick * 0.5)
                                 gx1, gy1 = gb[0] + inx * (w_thick * 0.5), gb[1] + iny * (w_thick * 0.5)
@@ -1131,38 +1431,123 @@ def build_pbr_chunked_buildings(dem: DEMSampler, proj: LocalProjection, fma9_pol
                                 max_corner_h = max(0.55, min(0.5 * (ta + tb), 1.0 - 0.5 * (ta + tb)) * elen - 0.25)
                                 pw_h = min(max_corner_h, max(0.85, math.hypot(gb[0]-ga[0], gb[1]-ga[1]) * 0.72))
                                 if not has_ai_facade:
-                                    # AUTHENTIC PORTLAND FRONT ENTRY PORCH on non-AI procedural houses
-                                    pd_p = 1.15
-                                    # Concrete entry stoop + steps (mi=9)
-                                    _add_box_r(bmw, pmx + ox_p*(pd_p*0.5), pmy + oy_p*(pd_p*0.5), zb + 0.14, pw_h*2.0, pd_p, 0.28, tx_p, ty_p, ox_p, oy_p, 9)
+                                    # AUTHENTIC PORTLAND FRONT ENTRY PORCH on non-AI procedural houses, sized by era: Victorian
+                                    # full-width veranda, Craftsman wide porch on masonry piers, everything else stoop + canopy
+                                    door_m = 0.5 * (ta + tb) * elen
+                                    a_m, b_m, pd_p = door_m - pw_h, door_m + pw_h, 1.15
+                                    if porch_kind == "full" and elen >= 5.0:
+                                        a_m, b_m, pd_p = 0.30, elen - 0.30, 1.65
+                                    elif porch_kind == "craftsman" and elen >= 5.0:
+                                        half_c = min(0.5 * elen - 0.30, max(pw_h, 0.32 * elen))
+                                        a_m, b_m = door_m - half_c, door_m + half_c
+                                        shift_c = max(0.0, 0.30 - a_m) - max(0.0, b_m - (elen - 0.30))
+                                        a_m, b_m, pd_p = max(0.30, a_m + shift_c), min(elen - 0.30, b_m + shift_c), 1.55
+                                    ph = 0.5 * (b_m - a_m)
+                                    pcx, pcy = x0 + tx_p * (a_m + ph), y0 + ty_p * (a_m + ph)
+                                    # Concrete deck / stoop whose skirt runs 0.65 m under the LOWEST lawn point in front of it:
+                                    # on Mt. Tabor / Laurelhurst / South Tabor slopes a porch never hovers over the yard
+                                    top_p = zb + 0.28
+                                    fx_p, fy_p = pcx + ox_p * pd_p, pcy + oy_p * pd_p
+                                    porch_ground = min(dem.sample(fx_p, fy_p), dem.sample(fx_p - tx_p * ph, fy_p - ty_p * ph),
+                                                       dem.sample(fx_p + tx_p * ph, fy_p + ty_p * ph),
+                                                       dem.sample(pcx - tx_p * ph, pcy - ty_p * ph), dem.sample(pcx + tx_p * ph, pcy + ty_p * ph))
+                                    bot_p = min(zb, porch_ground) - 0.65
+                                    _add_box_r(bmw, pcx + ox_p*(pd_p*0.5), pcy + oy_p*(pd_p*0.5), 0.5 * (top_p + bot_p), ph*2.0, pd_p, top_p - bot_p, tx_p, ty_p, ox_p, oy_p, 9)
+                                    # Front steps down to a lower lawn, every riser founded below grade
+                                    g_step = dem.sample(pmx + ox_p * (pd_p + 0.45), pmy + oy_p * (pd_p + 0.45))
+                                    drop_s = top_p - g_step
+                                    n_st = min(5, int(math.ceil((drop_s - 0.05) / 0.19))) if drop_s > 0.40 else 0
+                                    st_w = min(1.30, 2.0 * ph)
+                                    for k_s in range(1, n_st + 1):
+                                        d_s = pd_p + (k_s - 0.5) * 0.28
+                                        sx_s, sy_s = pmx + ox_p * d_s, pmy + oy_p * d_s
+                                        zt_s = top_p - k_s * drop_s / (n_st + 1)
+                                        g_tread = min(dem.sample(sx_s + tx_p * e_t * st_w * 0.5 + ox_p * e_o * 0.14, sy_s + ty_p * e_t * st_w * 0.5 + oy_p * e_o * 0.14)
+                                                      for e_t in (-1.0, 1.0) for e_o in (-1.0, 1.0))
+                                        zb_s = min(zt_s, g_tread) - 0.65
+                                        _add_box_r(bmw, sx_s, sy_s, 0.5 * (zt_s + zb_s), st_w, 0.28, zt_s - zb_s, tx_p, ty_p, ox_p, oy_p, 9)
+                                    step_cnt += n_st > 0
+                                    porch_cnt += 1
+                                    PORCH_KEEP_OUT.append((pcx + ox_p * (pd_p * 0.5 + 0.5), pcy + oy_p * (pd_p * 0.5 + 0.5), tx_p, ty_p,
+                                                           ph + 0.6, pd_p * 0.5 + 1.1 + n_st * 0.28))
                                     # Overhanging Porch Canopy (Craftsman roof/awning mi=11 or trim mi=6)
-                                    can_mi = 11 if not is_sf else 6
-                                    _add_box_r(bmw, pmx + ox_p*(pd_p*0.55), pmy + oy_p*(pd_p*0.55), min(zt - 0.16, ws1 + 0.12), pw_h*2.10, pd_p + 0.20, 0.16, tx_p, ty_p, ox_p, oy_p, can_mi)
-                                    # Twin Square Porch Columns + Craftsman Balustrade Railing (matches 1722 SE 39th!)
-                                    if is_sf:
+                                    can_mi = 6 if (is_sf or porch_kind in ("full", "craftsman")) else 11
+                                    can_z = min(zt - 0.16, ws1 + 0.12)
+                                    col_top = can_z - 0.08
+                                    _add_box_r(bmw, pcx + ox_p*(pd_p*0.55), pcy + oy_p*(pd_p*0.55), can_z, 2.0 * (ph + min(0.05 * ph, 0.20)), pd_p + 0.20, 0.16, tx_p, ty_p, ox_p, oy_p, can_mi)
+                                    pier_t = top_p + 0.82
+                                    if porch_kind == "craftsman" and pd_p > 1.2 and col_top - pier_t > 0.75:
+                                        # Tapered Craftsman columns on brick / concrete piers under a heavy beam
+                                        pier_mi = 3 if (s_hash % 2 == 0) else 9
+                                        dp_c = pd_p - 0.26
+                                        for side_c in (-1.0, 1.0):
+                                            cx_c = pcx + tx_p * (side_c * (ph - 0.26)) + ox_p * dp_c
+                                            cy_c = pcy + ty_p * (side_c * (ph - 0.26)) + oy_p * dp_c
+                                            _add_box_r(bmw, cx_c, cy_c, 0.5 * (top_p + pier_t), 0.44, 0.44, pier_t - top_p, tx_p, ty_p, ox_p, oy_p, pier_mi)
+                                            _add_box_r(bmw, cx_c, cy_c, pier_t + 0.035, 0.52, 0.52, 0.07, tx_p, ty_p, ox_p, oy_p, 6)
+                                            _add_frustum_r(bmw, cx_c, cy_c, pier_t + 0.07, col_top, 0.34, 0.22, tx_p, ty_p, ox_p, oy_p, 6)
+                                        _add_box_r(bmw, pcx + ox_p * dp_c, pcy + oy_p * dp_c, col_top - 0.11, 2.0 * ph, 0.22, 0.22, tx_p, ty_p, ox_p, oy_p, 6)
+                                    elif porch_kind == "full" and pd_p > 1.2 and col_top - top_p > 1.5:
+                                        # Victorian veranda: slim turned posts with brackets, frieze board, balustrade open at the steps
+                                        dp_v = pd_p - 0.14
+                                        door_off = door_m - (a_m + ph)
+                                        n_posts = max(2, min(6, int(2.0 * ph / 2.2) + 1))
+                                        posts = [-(ph - 0.15) + k_p * 2.0 * (ph - 0.15) / (n_posts - 1) for k_p in range(n_posts)]
+                                        posts = [q for q in posts if abs(q) >= ph - 0.2 or abs(q - door_off) > 0.75]
+                                        for q in posts:
+                                            cx_c, cy_c = pcx + tx_p * q + ox_p * dp_v, pcy + ty_p * q + oy_p * dp_v
+                                            _add_box_r(bmw, cx_c, cy_c, 0.5 * (top_p + col_top), 0.14, 0.14, col_top - top_p, tx_p, ty_p, ox_p, oy_p, 6)
+                                            for sb in (-1.0, 1.0):
+                                                if abs(q + sb * 0.24) <= ph - 0.05:
+                                                    _add_box_r(bmw, cx_c + tx_p * sb * 0.20, cy_c + ty_p * sb * 0.20, col_top - 0.30, 0.30, 0.06, 0.16, tx_p, ty_p, ox_p, oy_p, 6)
+                                        _add_box_r(bmw, pcx + ox_p * dp_v, pcy + oy_p * dp_v, col_top - 0.10, 2.0 * ph, 0.08, 0.20, tx_p, ty_p, ox_p, oy_p, 6)
+                                        for qa, qb in zip(posts, posts[1:]):
+                                            if qa - 0.1 < door_off < qb + 0.1 or qb - qa < 0.5:
+                                                continue
+                                            q_m, q_l = 0.5 * (qa + qb), qb - qa - 0.14
+                                            rx_c, ry_c = pcx + tx_p * q_m + ox_p * dp_v, pcy + ty_p * q_m + oy_p * dp_v
+                                            _add_box_r(bmw, rx_c, ry_c, top_p + 0.64, q_l, 0.08, 0.07, tx_p, ty_p, ox_p, oy_p, 6)
+                                            _add_box_r(bmw, rx_c, ry_c, top_p + 0.32, q_l, 0.05, 0.56, tx_p, ty_p, ox_p, oy_p, 6)
+                                        for q in (posts[0], posts[-1]):
+                                            rx_c, ry_c = pcx + tx_p * q + ox_p * (dp_v * 0.5), pcy + ty_p * q + oy_p * (dp_v * 0.5)
+                                            _add_box_r(bmw, rx_c, ry_c, top_p + 0.64, 0.08, dp_v - 0.07, 0.07, tx_p, ty_p, ox_p, oy_p, 6)
+                                            _add_box_r(bmw, rx_c, ry_c, top_p + 0.32, 0.05, dp_v - 0.10, 0.56, tx_p, ty_p, ox_p, oy_p, 6)
+                                    elif is_sf:
+                                        # Twin Square Porch Columns + Craftsman Balustrade Railing (matches 1722 SE 39th!)
                                         for side_c in (-0.82, 0.82):
-                                            cx_c = pmx + tx_p * (pw_h * side_c) + ox_p * (pd_p - 0.14)
-                                            cy_c = pmy + ty_p * (pw_h * side_c) + oy_p * (pd_p - 0.14)
+                                            cx_c = pcx + tx_p * (ph * side_c) + ox_p * (pd_p - 0.14)
+                                            cy_c = pcy + ty_p * (ph * side_c) + oy_p * (pd_p - 0.14)
                                             _add_box_r(bmw, cx_c, cy_c, zb + 0.28 + (ws1 - zb - 0.20)*0.5, 0.16, 0.16, max(1.2, ws1 - zb - 0.20), tx_p, ty_p, ox_p, oy_p, 6)
                                         if ovr.get("porch_railing", (h_hash % 2 == 0)):
                                             for side_r in (-0.84, 0.84):
-                                                rx_c = pmx + tx_p * (pw_h * side_r) + ox_p * (pd_p * 0.5)
-                                                ry_c = pmy + ty_p * (pw_h * side_r) + oy_p * (pd_p * 0.5)
+                                                rx_c = pcx + tx_p * (ph * side_r) + ox_p * (pd_p * 0.5)
+                                                ry_c = pcy + ty_p * (ph * side_r) + oy_p * (pd_p * 0.5)
                                                 _add_box_r(bmw, rx_c, ry_c, zb + 0.92, 0.08, pd_p, 0.07, tx_p, ty_p, ox_p, oy_p, 6)
                                                 _add_box_r(bmw, rx_c, ry_c, zb + 0.60, 0.05, pd_p * 0.92, 0.56, tx_p, ty_p, ox_p, oy_p, 6)
                                 else:
-                                    # AI-facade building side/rear walk-in door: compact concrete step only (no overhanging side-yard canopy!)
-                                    _add_box_r(bmw, pmx + ox_p*0.32, pmy + oy_p*0.32, zb + 0.12, pw_h*1.4, 0.64, 0.24, tx_p, ty_p, ox_p, oy_p, 9)
+                                    # AI-facade building side/rear walk-in door: compact concrete step only (no overhanging side-yard
+                                    # canopy!), founded 0.65 m under the lawn in front of it
+                                    g_s = min(dem.sample(pmx + ox_p * e_o + tx_p * e_t * pw_h * 0.7, pmy + oy_p * e_o + ty_p * e_t * pw_h * 0.7)
+                                              for e_o in (0.0, 0.64) for e_t in (-1.0, 1.0))
+                                    bot_s = min(zb, g_s) - 0.65
+                                    _add_box_r(bmw, pmx + ox_p*0.32, pmy + oy_p*0.32, 0.5 * (zb + 0.24 + bot_s), pw_h*1.4, 0.64, zb + 0.24 - bot_s, tx_p, ty_p, ox_p, oy_p, 9)
                                 # Refined door trim header around open walkable doorway (0.028m proud, 0.055m deep, top = ws1 + 0.075)
                                 _add_solid_wall_panel(bmw, ga[0]+ox_p*0.028, ga[1]+oy_p*0.028, gb[0]+ox_p*0.028, gb[1]+oy_p*0.028, ws1-0.015, ws1+0.075, inx, iny, 0.055, 6, 6, 6, True, True, True, True)
                             ct = tb
                         if ct < 0.992:
                             pa = (x0 + dx * ct, y0 + dy * ct)
-                            _add_solid_wall_panel(bmw, pa[0], pa[1], x1, y1, zb, ws1, inx, iny, w_thick, ext_mi, 4, 6, cap_left=True)
+                            _add_solid_wall_panel(bmw, pa[0], pa[1], x1, y1, zb, ws1, inx, iny, w_thick, ext_fl, 4, 6, cap_left=True)
                 else:
                     _add_solid_wall_panel(bmw, x0, y0, x1, y1, z_ground, z_eave, inx, iny, w_thick, ext_mi, 4, 6)
 
-            add_realistic_roof(bmr, ring_xy, obx, oby, lu, lv, ux, uy, vx, vy, poly_area, z_eave, z_peak, is_pitched, roof_mi, True)
+            roof_info = add_realistic_roof(bmr, ring_xy, obx, oby, lu, lv, ux, uy, vx, vy, poly_area, z_eave, z_peak, is_pitched, roof_mi, True, arch=arch_in)
+            if want_dormer and roof_info:
+                dormer_in += _add_gable_dormer(bmr, bmw, bmg, roof_info, obx, oby, ux, uy, vx, vy, dormer_side, roof_mi,
+                                               ext_mi_up if ext_mi_up is not None else ext_mi) > 0
+            if style == "tudor" and roof_info and lu > 5.5 and not is_hero_bldg:
+                ext_ch = roof_info["rect_ratio"] >= 0.85 and lv >= 5.5 and not ai_fdir and door_on_long_side
+                _add_tudor_chimney(bmr, obx, oby, lu, lv, ux, uy, vx, vy, z_ground, z_eave, z_peak, 1.0 if s_hash % 2 == 0 else -1.0, ext_ch, True)
+                chimney_cnt += 1
             inner_cnt += 1
         else:
             # Outer FMA 09 & context -> assigned to 4x4 spatial grid chunk with V9 1024px WINDOWED PBR FACADES & REALISTIC ROOFS!
@@ -1179,6 +1564,9 @@ def build_pbr_chunked_buildings(dem: DEMSampler, proj: LocalProjection, fma9_pol
             else:
                 win_mi = 9 if (h_hash % 5 != 0) else 10
                 plain_mi = 14
+            if arch_sp and "siding_slot" not in ovr:
+                win_mi = arch_sp["out"][s_hash % len(arch_sp["out"])]
+                plain_mi = arch_sp["plain"][s_hash % len(arch_sp["plain"])]
             bv = [bmw.verts.new((x, y, z_base)) for x, y in ring_xy]
             tv = [bmw.verts.new((x, y, z_eave)) for x, y in ring_xy]
             H_wall = max(2.4, z_eave - z_ground)
@@ -1209,7 +1597,14 @@ def build_pbr_chunked_buildings(dem: DEMSampler, proj: LocalProjection, fma9_pol
             # Also enrich outer residential yards out to 1,150m (every 2nd house keeps instance budget lean & fast!)
             if dist_st9 <= 1150.0 and is_sf and lu >= 4.2 and lv >= 4.2 and (outer_cnt % 2 == 0) and point_in_poly_xy(obx, oby, fma9_poly):
                 core_house_yards.append((obx, oby, lu, lv, ux, uy, vx, vy, z_ground, is_sf))
-            add_realistic_roof(bmr, ring_xy, obx, oby, lu, lv, ux, uy, vx, vy, poly_area, z_eave, z_peak, is_pitched, roof_mi, False)
+            roof_info = add_realistic_roof(bmr, ring_xy, obx, oby, lu, lv, ux, uy, vx, vy, poly_area, z_eave, z_peak, is_pitched, roof_mi, False, arch=arch_out)
+            # Craftsman dormers out to 1,150 m inside FMA 09, where the engine and the player actually drive
+            if want_dormer and roof_info and win_mi <= 7 and dist_st9 <= 1150.0 and point_in_poly_xy(obx, oby, fma9_poly):
+                dormer_out += _add_gable_dormer(bmr, bmw, None, roof_info, obx, oby, ux, uy, vx, vy, dormer_side, roof_mi, win_mi, uv_lay) > 0
+            if style == "tudor" and roof_info and lu > 5.5 and not is_hero_bldg:
+                ext_ch = roof_info["rect_ratio"] >= 0.85 and lv >= 5.5 and not ai_fdir and door_on_long_side
+                _add_tudor_chimney(bmr, obx, oby, lu, lv, ux, uy, vx, vy, z_ground, z_eave, z_peak, 1.0 if s_hash % 2 == 0 else -1.0, ext_ch, False)
+                chimney_cnt += 1
             outer_cnt += 1
 
     col = bpy.context.scene.collection
@@ -1259,6 +1654,14 @@ def build_pbr_chunked_buildings(dem: DEMSampler, proj: LocalProjection, fma9_pol
     _export_glb(chunk_roof_objs, OUT_ASSETS / "buildings_outer_roofs_v4.glb")
     print(f"  Built {inner_cnt} V8 ARCHITECTURAL walk-in buildings (9 paint colors, porch railings, {len(gas_meters)} gas + {len(electric_meters)} electric meters, {len(ai_facade_footprints)} AI-facade-flush footprints, {raised_cnt} eaves raised to full storeys) "
           f"+ {outer_cnt} outer buildings in {time.time()-t0:.2f}s!", flush=True)
+    print(f"  Wave 7: {hero_cut_cnt} footprints dropped inside V16 hero shell_cuts, {slope_cnt} hillside stem walls sunk to -2.6 m, "
+          f"{porch_cnt} era porches ({step_cnt} with grade-founded steps), {dormer_in}+{dormer_out} Craftsman dormers (inner+outer), "
+          f"{chimney_cnt} Tudor chimneys", flush=True)
+    print("  Wave 7 styles: " + ", ".join(f"{k}={v}" for k, v in sorted(style_cnt.items(), key=lambda kv: -kv[1])), flush=True)
+    for nb in ("Buckman", "Sunnyside", "Richmond", "Laurelhurst", "North Tabor", "Mt. Tabor", "South Tabor", "Creston-Kenilworth"):
+        row = {st_k: c for (nb_k, st_k), c in nbhd_style.items() if nb_k == nb}
+        if row:
+            print(f"    {nb:18s} " + ", ".join(f"{k}={v}" for k, v in sorted(row.items(), key=lambda kv: -kv[1])), flush=True)
     return building_obbs, walkin_colliders, gas_meters, electric_meters, core_house_yards, ai_facade_footprints
 
 
@@ -1318,6 +1721,14 @@ def export_v4_multimesh_instances(
         if nr is not None and nr[3] < nr[2] + pad_m:
             return False
         return True
+
+    def _in_porch(x: float, y: float) -> bool:
+        """True on a Wave 7 era porch / its steps (walk-in core), where no foundation bush or bark bed may grow."""
+        for px, py, tx, ty, hw, hd in PORCH_KEEP_OUT:
+            ddx, ddy = x - px, y - py
+            if abs(ddx * tx + ddy * ty) <= hw and abs(ddx * ty - ddy * tx) <= hd:
+                return True
+        return False
 
     conifers, broadleaves = [], []  # [gx, gy, gz, scale_h, yaw]
 
@@ -1504,14 +1915,14 @@ def export_v4_multimesh_instances(
             # Lush PNW foundation bushes + white hydrangeas / colorful flowers + bark dust bed!
             for side_b in (-2.2, 2.2):
                 bx_p = fx + tx_s * side_b; by_p = fy + ty_s * side_b
-                if _is_yard_clear(bx_p, by_p, 2.4):
+                if _is_yard_clear(bx_p, by_p, 2.4) and not _in_porch(bx_p, by_p):
                     if (h_id % 3 == 0) and side_b > 0:
                         _add_yard("flowers_white", bx_p, by_p, rng.uniform(0, 360), rng.uniform(0.85, 1.15))
                     elif (h_id % 4 == 1) and side_b < 0:
                         _add_yard("flowers_color", bx_p, by_p, rng.uniform(0, 360), rng.uniform(0.85, 1.15))
                     else:
                         _add_yard("bushes", bx_p, by_p, rng.uniform(0, 360), rng.uniform(0.82, 1.22))
-            if (h_id % 2 == 0) and _is_yard_clear(fx, fy, 2.4):
+            if (h_id % 2 == 0) and _is_yard_clear(fx, fy, 2.4) and not _in_porch(fx, fy):
                 _add_yard("bark_beds", fx, fy, street_yaw_deg, rng.uniform(0.85, 1.15), 0.04)
 
         # Front sidewalk border (fences, low stone retaining wall, or boxwood/arborvitae hedge + Water Bureau curb water meter!)

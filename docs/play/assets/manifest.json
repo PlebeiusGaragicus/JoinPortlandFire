@@ -1,9 +1,9 @@
 {
  "version": "V16",
- "git_sha": "f1025c1",
- "updated_at": "2027-01-02T07:04:04Z",
+ "git_sha": "f1f93ef",
+ "updated_at": "2027-01-02T07:59:24Z",
  "core_bytes": 5025924,
- "total_bytes": 150734508,
+ "total_bytes": 176482124,
  "core": [
   {
    "id": "station9_hero",
@@ -83,7 +83,7 @@
    "id": "buildings_inner_v4",
    "file": "buildings_inner_v4.glb",
    "tier": "world",
-   "bytes": 8661028,
+   "bytes": 9127536,
    "label": "Walk-in Houses",
    "default_color": "#b9a98c",
    "recipe": "r2 tex512 q76 d1.00 world"
@@ -92,7 +92,7 @@
    "id": "buildings_inner_roofs_v4",
    "file": "buildings_inner_roofs_v4.glb",
    "tier": "world",
-   "bytes": 1197272,
+   "bytes": 1146816,
    "label": "House Roofs",
    "default_color": "#4a4744",
    "recipe": "r2 tex512 q76 d1.00 world"
@@ -110,7 +110,7 @@
    "id": "v15_parking_lots",
    "file": "v15_parking_lots.glb",
    "tier": "world",
-   "bytes": 5116216,
+   "bytes": 5336632,
    "label": "Parking Lots & Parked Cars",
    "default_color": "#55585c",
    "recipe": "r2 tex1024 q82 d1.00 world"
@@ -119,7 +119,7 @@
    "id": "buildings_outer_chunks_v4",
    "file": "buildings_outer_chunks_v4.glb",
    "tier": "world",
-   "bytes": 4701492,
+   "bytes": 4719380,
    "label": "Outer Portland Houses",
    "default_color": "#b3a58c",
    "recipe": "r2 tex512 q80 d1.00 world"
@@ -128,7 +128,7 @@
    "id": "buildings_outer_roofs_v4",
    "file": "buildings_outer_roofs_v4.glb",
    "tier": "world",
-   "bytes": 5115708,
+   "bytes": 5796100,
    "label": "Outer House Roofs",
    "default_color": "#4a4744",
    "recipe": "r2 tex512 q80 d1.00 world"
@@ -482,6 +482,15 @@
    "recipe": "r2 tex512 q78 d1.00"
   },
   {
+   "id": "v16_hero_28th_kens_laurelhurst_mkt",
+   "file": "v16_hero_28th_kens_laurelhurst_mkt.glb",
+   "tier": "landmark",
+   "bytes": 1436508,
+   "label": "Ken's Artisan Pizza, Cheese & Crack / Sunrose & Laurelhurst Market",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q82 d0.85 world"
+  },
+  {
    "id": "v16_hero_atkinson_school",
    "file": "v16_hero_atkinson_school.glb",
    "tier": "landmark",
@@ -509,6 +518,42 @@
    "recipe": "r2 tex1024 q82 d0.85 world"
   },
   {
+   "id": "v16_hero_belmont_33rd_row",
+   "file": "v16_hero_belmont_33rd_row.glb",
+   "tier": "landmark",
+   "bytes": 1806480,
+   "label": "SE Belmont 33rd Row (Los Punales, Laughing Planet, Bar Loon, Aalto, Belmont Inn)",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q82 d0.85 world"
+  },
+  {
+   "id": "v16_hero_belmont_42nd_44th",
+   "file": "v16_hero_belmont_42nd_44th.glb",
+   "tier": "landmark",
+   "bytes": 2890460,
+   "label": "Slappy Cakes, 42nd-43rd Belmont Mixed-Use & Tabor Bread",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q82 d0.85 world"
+  },
+  {
+   "id": "v16_hero_belmont_bare_bones",
+   "file": "v16_hero_belmont_bare_bones.glb",
+   "tier": "landmark",
+   "bytes": 3170324,
+   "label": "Bare Bones Cafe & Bar, 29th Belmont Corner & Plaid Pantry 2983",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q82 d0.85 world"
+  },
+  {
+   "id": "v16_hero_belmont_firehouse",
+   "file": "v16_hero_belmont_firehouse.glb",
+   "tier": "landmark",
+   "bytes": 985472,
+   "label": "Historic Belmont Firehouse Museum (1912 Engine 9)",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q82 d0.85 world"
+  },
+  {
    "id": "v16_hero_belmont_library",
    "file": "v16_hero_belmont_library.glb",
    "tier": "landmark",
@@ -523,6 +568,15 @@
    "tier": "landmark",
    "bytes": 1963528,
    "label": "Belmont Station Biercafe & Bottle Shop",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q82 d0.85 world"
+  },
+  {
+   "id": "v16_hero_burnside_22nd_25th",
+   "file": "v16_hero_burnside_22nd_25th.glb",
+   "tier": "landmark",
+   "bytes": 1542720,
+   "label": "East Burnside Restaurant Row (Heart, Screen Door, Matador, Tusk)",
    "default_color": "#b8b2a6",
    "recipe": "r2 tex1024 q82 d0.85 world"
   },
@@ -644,6 +698,15 @@
    "recipe": "r2 tex1024 q82 d0.85 world"
   },
   {
+   "id": "v16_hero_east_burnside_tabor",
+   "file": "v16_hero_east_burnside_tabor.glb",
+   "tier": "landmark",
+   "bytes": 987012,
+   "label": "Tabor Tavern & QFC Burnside Market (53rd-56th)",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q82 d0.85 world"
+  },
+  {
    "id": "v16_hero_franklin_high",
    "file": "v16_hero_franklin_high.glb",
    "tier": "landmark",
@@ -662,6 +725,15 @@
    "recipe": "r2 tex1024 q82 d0.85 world"
   },
   {
+   "id": "v16_hero_gas_76_burnside",
+   "file": "v16_hero_gas_76_burnside.glb",
+   "tier": "landmark",
+   "bytes": 914380,
+   "label": "76 Gas & Rocket Store (20th & E Burnside)",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q82 d0.85 world"
+  },
+  {
    "id": "v16_hero_gas_76_division",
    "file": "v16_hero_gas_76_division.glb",
    "tier": "landmark",
@@ -676,6 +748,33 @@
    "tier": "landmark",
    "bytes": 885100,
    "label": "ARCO & Food Mart",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q82 d0.85 world"
+  },
+  {
+   "id": "v16_hero_gas_astro_powell",
+   "file": "v16_hero_gas_astro_powell.glb",
+   "tier": "landmark",
+   "bytes": 950224,
+   "label": "Astro Gas & Self-Service Car Wash (Powell)",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q82 d0.85 world"
+  },
+  {
+   "id": "v16_hero_gas_chevron_powell",
+   "file": "v16_hero_gas_chevron_powell.glb",
+   "tier": "landmark",
+   "bytes": 872736,
+   "label": "Powell Chevron & ExtraMile (57th & Powell)",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q82 d0.85 world"
+  },
+  {
+   "id": "v16_hero_gas_glisan_pair",
+   "file": "v16_hero_gas_glisan_pair.glb",
+   "tier": "landmark",
+   "bytes": 941152,
+   "label": "NE Glisan Gas Stations (Shell 5820 & 76 KC's 6007)",
    "default_color": "#b8b2a6",
    "recipe": "r2 tex1024 q82 d0.85 world"
   },
@@ -806,6 +905,15 @@
    "recipe": "r2 tex1024 q82 d0.85 world"
   },
   {
+   "id": "v16_hero_laurelhurst_park_hero",
+   "file": "v16_hero_laurelhurst_park_hero.glb",
+   "tier": "landmark",
+   "bytes": 1621956,
+   "label": "Laurelhurst Park 1914 Pavilion, Stone Entrance Pillars & Overlook",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q82 d0.85 world"
+  },
+  {
    "id": "v16_hero_laurelhurst_school",
    "file": "v16_hero_laurelhurst_school.glb",
    "tier": "landmark",
@@ -824,11 +932,29 @@
    "recipe": "r2 tex1024 q82 d0.85 world"
   },
   {
+   "id": "v16_hero_lone_fir_cemetery",
+   "file": "v16_hero_lone_fir_cemetery.glb",
+   "tier": "landmark",
+   "bytes": 1792804,
+   "label": "Historic Lone Fir Pioneer Cemetery (1855 Gates, Macleay Mausoleum & Soldiers Monument)",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q82 d0.85 world"
+  },
+  {
    "id": "v16_hero_movie_madness",
    "file": "v16_hero_movie_madness.glb",
    "tier": "landmark",
    "bytes": 1317272,
    "label": "Movie Madness Video & More",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q82 d0.85 world"
+  },
+  {
+   "id": "v16_hero_mt_tabor_architecture",
+   "file": "v16_hero_mt_tabor_architecture.glb",
+   "tier": "landmark",
+   "bytes": 2650928,
+   "label": "Mt. Tabor Park Historic Architecture (1911 Gatehouses, Visitor Center & Amphitheater)",
    "default_color": "#b8b2a6",
    "recipe": "r2 tex1024 q82 d0.85 world"
   },
@@ -869,11 +995,29 @@
    "recipe": "r2 tex1024 q82 d0.85 world"
   },
   {
+   "id": "v16_hero_plaid_pantries",
+   "file": "v16_hero_plaid_pantries.glb",
+   "tier": "landmark",
+   "bytes": 1215824,
+   "label": "Portland Plaid Pantry Corner Markets Kit (4 FMA 09 Stores)",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q82 d0.85 world"
+  },
+  {
    "id": "v16_hero_powells_block",
    "file": "v16_hero_powells_block.glb",
    "tier": "landmark",
    "bytes": 1512000,
    "label": "Powell's Books & 3709-3747 SE Hawthorne North Block",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q82 d0.85 world"
+  },
+  {
+   "id": "v16_hero_providence_hospital",
+   "file": "v16_hero_providence_hospital.glb",
+   "tier": "landmark",
+   "bytes": 1198676,
+   "label": "Providence Portland Medical Center (ED Ambulance Bay & Helipad)",
    "default_color": "#b8b2a6",
    "recipe": "r2 tex1024 q82 d0.85 world"
   },
@@ -949,7 +1093,7 @@
    "cx": -1710.4,
    "cz": -655.9,
    "radius": 106.2,
-   "bytes": 129756,
+   "bytes": 130392,
    "recipe": "r2 facade400 tex1024 q82 pages1"
   },
   {
@@ -959,7 +1103,7 @@
    "cx": -1796.6,
    "cz": -162.2,
    "radius": 158.6,
-   "bytes": 91604,
+   "bytes": 66372,
    "recipe": "r2 facade400 tex1024 q82 pages1"
   },
   {
@@ -979,7 +1123,7 @@
    "cx": -1400.7,
    "cz": -640.4,
    "radius": 204.7,
-   "bytes": 191844,
+   "bytes": 191772,
    "recipe": "r2 facade400 tex1024 q82 pages1"
   },
   {
@@ -989,7 +1133,7 @@
    "cx": -1396.7,
    "cz": -155.1,
    "radius": 211.3,
-   "bytes": 120296,
+   "bytes": 120520,
    "recipe": "r2 facade400 tex1024 q82 pages1"
   },
   {
@@ -997,9 +1141,9 @@
    "file": "ai_facades_-4_1.glb",
    "tier": "facade",
    "cx": -1484.2,
-   "cz": 647.9,
-   "radius": 127.1,
-   "bytes": 152808,
+   "cz": 640.6,
+   "radius": 125,
+   "bytes": 123684,
    "recipe": "r2 facade400 tex1024 q82 pages1"
   },
   {
@@ -1007,19 +1151,19 @@
    "file": "ai_facades_-3_-2.glb",
    "tier": "facade",
    "cx": -1004.9,
-   "cz": -646.4,
-   "radius": 206.6,
-   "bytes": 238712,
+   "cz": -652.4,
+   "radius": 205.5,
+   "bytes": 223048,
    "recipe": "r2 facade400 tex1024 q82 pages1"
   },
   {
    "id": "ai_facades_-3_-1",
    "file": "ai_facades_-3_-1.glb",
    "tier": "facade",
-   "cx": -1010.6,
-   "cz": -150.1,
-   "radius": 196.7,
-   "bytes": 208192,
+   "cx": -1027.1,
+   "cz": -153.9,
+   "radius": 179.8,
+   "bytes": 174768,
    "recipe": "r2 facade400 tex1024 q82 pages1"
   },
   {
@@ -1029,17 +1173,17 @@
    "cx": -595.6,
    "cz": -646.7,
    "radius": 207,
-   "bytes": 372192,
+   "bytes": 265688,
    "recipe": "r2 facade400 tex1024 q82 pages1"
   },
   {
    "id": "ai_facades_-2_-1",
    "file": "ai_facades_-2_-1.glb",
    "tier": "facade",
-   "cx": -602.1,
-   "cz": -160.9,
-   "radius": 210.5,
-   "bytes": 296316,
+   "cx": -584.5,
+   "cz": -165.9,
+   "radius": 168.7,
+   "bytes": 247816,
    "recipe": "r2 facade400 tex1024 q82 pages1"
   },
   {
@@ -1049,17 +1193,17 @@
    "cx": -203.3,
    "cz": -653.7,
    "radius": 206.5,
-   "bytes": 337104,
+   "bytes": 331080,
    "recipe": "r2 facade400 tex1024 q82 pages1"
   },
   {
    "id": "ai_facades_-1_-1",
    "file": "ai_facades_-1_-1.glb",
    "tier": "facade",
-   "cx": -199.5,
+   "cx": -170.9,
    "cz": -200,
-   "radius": 281.6,
-   "bytes": 637064,
+   "radius": 262.1,
+   "bytes": 511784,
    "recipe": "r2 facade400 tex1024 q82 pages1"
   },
   {
@@ -1069,7 +1213,7 @@
    "cx": -107.3,
    "cz": 200.3,
    "radius": 228.3,
-   "bytes": 691104,
+   "bytes": 692976,
    "recipe": "r2 facade400 tex1024 q82 pages1"
   },
   {
@@ -1079,17 +1223,17 @@
    "cx": -58.3,
    "cz": 405.2,
    "radius": 58.3,
-   "bytes": 28120,
+   "bytes": 27792,
    "recipe": "r2 facade400 tex1024 q82 pages1"
   },
   {
    "id": "ai_facades_0_-2",
    "file": "ai_facades_0_-2.glb",
    "tier": "facade",
-   "cx": 198.9,
+   "cx": 198.8,
    "cz": -644.9,
-   "radius": 207.8,
-   "bytes": 239428,
+   "radius": 207.7,
+   "bytes": 219080,
    "recipe": "r2 facade400 tex1024 q82 pages1"
   },
   {
@@ -1099,7 +1243,7 @@
    "cx": 195.6,
    "cz": -196.7,
    "radius": 279,
-   "bytes": 664876,
+   "bytes": 613608,
    "recipe": "r2 facade400 tex1024 q82 pages1"
   },
   {
@@ -1109,7 +1253,7 @@
    "cx": 74.5,
    "cz": 201.9,
    "radius": 218.4,
-   "bytes": 398172,
+   "bytes": 396592,
    "recipe": "r2 facade400 tex1024 q82 pages1"
   },
   {
@@ -1119,7 +1263,7 @@
    "cx": 70,
    "cz": 406.3,
    "radius": 62.1,
-   "bytes": 31356,
+   "bytes": 31468,
    "recipe": "r2 facade400 tex1024 q82 pages1"
   },
   {
@@ -1129,47 +1273,47 @@
    "cx": 597.8,
    "cz": -658.7,
    "radius": 204.7,
-   "bytes": 95712,
+   "bytes": 83276,
    "recipe": "r2 facade400 tex1024 q82 pages1"
   },
   {
    "id": "ai_facades_1_-1",
    "file": "ai_facades_1_-1.glb",
    "tier": "facade",
-   "cx": 604.5,
-   "cz": -153.9,
-   "radius": 207,
-   "bytes": 148884,
+   "cx": 597.1,
+   "cz": -153.6,
+   "radius": 181.6,
+   "bytes": 94880,
    "recipe": "r2 facade400 tex1024 q82 pages1"
   },
   {
    "id": "ai_facades_2_-2",
    "file": "ai_facades_2_-2.glb",
    "tier": "facade",
-   "cx": 997.7,
-   "cz": -677,
-   "radius": 207,
-   "bytes": 92796,
+   "cx": 996.4,
+   "cz": -671.5,
+   "radius": 204.6,
+   "bytes": 81428,
    "recipe": "r2 facade400 tex1024 q82 pages1"
   },
   {
    "id": "ai_facades_2_-1",
    "file": "ai_facades_2_-1.glb",
    "tier": "facade",
-   "cx": 996.9,
+   "cx": 1028.6,
    "cz": -158.4,
-   "radius": 201.4,
-   "bytes": 155988,
+   "radius": 170.4,
+   "bytes": 137828,
    "recipe": "r2 facade400 tex1024 q82 pages1"
   },
   {
    "id": "ai_facades_3_-2",
    "file": "ai_facades_3_-2.glb",
    "tier": "facade",
-   "cx": 1390.1,
+   "cx": 1400.6,
    "cz": -683.1,
-   "radius": 193.5,
-   "bytes": 200352,
+   "radius": 183.1,
+   "bytes": 191592,
    "recipe": "r2 facade400 tex1024 q82 pages1"
   },
   {
@@ -1179,7 +1323,7 @@
    "cx": 1394.8,
    "cz": -158.6,
    "radius": 207.2,
-   "bytes": 144752,
+   "bytes": 145196,
    "recipe": "r2 facade400 tex1024 q82 pages1"
   },
   {
@@ -1270,7 +1414,7 @@
    "id": "buildings_inner_v4",
    "file": "buildings_inner_v4.glb",
    "tier": "world",
-   "bytes": 8661028,
+   "bytes": 9127536,
    "label": "Walk-in Houses",
    "default_color": "#b9a98c",
    "recipe": "r2 tex512 q76 d1.00 world"
@@ -1279,7 +1423,7 @@
    "id": "buildings_inner_roofs_v4",
    "file": "buildings_inner_roofs_v4.glb",
    "tier": "world",
-   "bytes": 1197272,
+   "bytes": 1146816,
    "label": "House Roofs",
    "default_color": "#4a4744",
    "recipe": "r2 tex512 q76 d1.00 world"
@@ -1297,7 +1441,7 @@
    "id": "v15_parking_lots",
    "file": "v15_parking_lots.glb",
    "tier": "world",
-   "bytes": 5116216,
+   "bytes": 5336632,
    "label": "Parking Lots & Parked Cars",
    "default_color": "#55585c",
    "recipe": "r2 tex1024 q82 d1.00 world"
@@ -1306,7 +1450,7 @@
    "id": "buildings_outer_chunks_v4",
    "file": "buildings_outer_chunks_v4.glb",
    "tier": "world",
-   "bytes": 4701492,
+   "bytes": 4719380,
    "label": "Outer Portland Houses",
    "default_color": "#b3a58c",
    "recipe": "r2 tex512 q80 d1.00 world"
@@ -1315,7 +1459,7 @@
    "id": "buildings_outer_roofs_v4",
    "file": "buildings_outer_roofs_v4.glb",
    "tier": "world",
-   "bytes": 5115708,
+   "bytes": 5796100,
    "label": "Outer House Roofs",
    "default_color": "#4a4744",
    "recipe": "r2 tex512 q80 d1.00 world"
@@ -1663,6 +1807,15 @@
    "recipe": "r2 tex512 q78 d1.00"
   },
   {
+   "id": "v16_hero_28th_kens_laurelhurst_mkt",
+   "file": "v16_hero_28th_kens_laurelhurst_mkt.glb",
+   "tier": "landmark",
+   "bytes": 1436508,
+   "label": "Ken's Artisan Pizza, Cheese & Crack / Sunrose & Laurelhurst Market",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q82 d0.85 world"
+  },
+  {
    "id": "v16_hero_atkinson_school",
    "file": "v16_hero_atkinson_school.glb",
    "tier": "landmark",
@@ -1690,6 +1843,42 @@
    "recipe": "r2 tex1024 q82 d0.85 world"
   },
   {
+   "id": "v16_hero_belmont_33rd_row",
+   "file": "v16_hero_belmont_33rd_row.glb",
+   "tier": "landmark",
+   "bytes": 1806480,
+   "label": "SE Belmont 33rd Row (Los Punales, Laughing Planet, Bar Loon, Aalto, Belmont Inn)",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q82 d0.85 world"
+  },
+  {
+   "id": "v16_hero_belmont_42nd_44th",
+   "file": "v16_hero_belmont_42nd_44th.glb",
+   "tier": "landmark",
+   "bytes": 2890460,
+   "label": "Slappy Cakes, 42nd-43rd Belmont Mixed-Use & Tabor Bread",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q82 d0.85 world"
+  },
+  {
+   "id": "v16_hero_belmont_bare_bones",
+   "file": "v16_hero_belmont_bare_bones.glb",
+   "tier": "landmark",
+   "bytes": 3170324,
+   "label": "Bare Bones Cafe & Bar, 29th Belmont Corner & Plaid Pantry 2983",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q82 d0.85 world"
+  },
+  {
+   "id": "v16_hero_belmont_firehouse",
+   "file": "v16_hero_belmont_firehouse.glb",
+   "tier": "landmark",
+   "bytes": 985472,
+   "label": "Historic Belmont Firehouse Museum (1912 Engine 9)",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q82 d0.85 world"
+  },
+  {
    "id": "v16_hero_belmont_library",
    "file": "v16_hero_belmont_library.glb",
    "tier": "landmark",
@@ -1704,6 +1893,15 @@
    "tier": "landmark",
    "bytes": 1963528,
    "label": "Belmont Station Biercafe & Bottle Shop",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q82 d0.85 world"
+  },
+  {
+   "id": "v16_hero_burnside_22nd_25th",
+   "file": "v16_hero_burnside_22nd_25th.glb",
+   "tier": "landmark",
+   "bytes": 1542720,
+   "label": "East Burnside Restaurant Row (Heart, Screen Door, Matador, Tusk)",
    "default_color": "#b8b2a6",
    "recipe": "r2 tex1024 q82 d0.85 world"
   },
@@ -1825,6 +2023,15 @@
    "recipe": "r2 tex1024 q82 d0.85 world"
   },
   {
+   "id": "v16_hero_east_burnside_tabor",
+   "file": "v16_hero_east_burnside_tabor.glb",
+   "tier": "landmark",
+   "bytes": 987012,
+   "label": "Tabor Tavern & QFC Burnside Market (53rd-56th)",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q82 d0.85 world"
+  },
+  {
    "id": "v16_hero_franklin_high",
    "file": "v16_hero_franklin_high.glb",
    "tier": "landmark",
@@ -1843,6 +2050,15 @@
    "recipe": "r2 tex1024 q82 d0.85 world"
   },
   {
+   "id": "v16_hero_gas_76_burnside",
+   "file": "v16_hero_gas_76_burnside.glb",
+   "tier": "landmark",
+   "bytes": 914380,
+   "label": "76 Gas & Rocket Store (20th & E Burnside)",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q82 d0.85 world"
+  },
+  {
    "id": "v16_hero_gas_76_division",
    "file": "v16_hero_gas_76_division.glb",
    "tier": "landmark",
@@ -1857,6 +2073,33 @@
    "tier": "landmark",
    "bytes": 885100,
    "label": "ARCO & Food Mart",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q82 d0.85 world"
+  },
+  {
+   "id": "v16_hero_gas_astro_powell",
+   "file": "v16_hero_gas_astro_powell.glb",
+   "tier": "landmark",
+   "bytes": 950224,
+   "label": "Astro Gas & Self-Service Car Wash (Powell)",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q82 d0.85 world"
+  },
+  {
+   "id": "v16_hero_gas_chevron_powell",
+   "file": "v16_hero_gas_chevron_powell.glb",
+   "tier": "landmark",
+   "bytes": 872736,
+   "label": "Powell Chevron & ExtraMile (57th & Powell)",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q82 d0.85 world"
+  },
+  {
+   "id": "v16_hero_gas_glisan_pair",
+   "file": "v16_hero_gas_glisan_pair.glb",
+   "tier": "landmark",
+   "bytes": 941152,
+   "label": "NE Glisan Gas Stations (Shell 5820 & 76 KC's 6007)",
    "default_color": "#b8b2a6",
    "recipe": "r2 tex1024 q82 d0.85 world"
   },
@@ -1987,6 +2230,15 @@
    "recipe": "r2 tex1024 q82 d0.85 world"
   },
   {
+   "id": "v16_hero_laurelhurst_park_hero",
+   "file": "v16_hero_laurelhurst_park_hero.glb",
+   "tier": "landmark",
+   "bytes": 1621956,
+   "label": "Laurelhurst Park 1914 Pavilion, Stone Entrance Pillars & Overlook",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q82 d0.85 world"
+  },
+  {
    "id": "v16_hero_laurelhurst_school",
    "file": "v16_hero_laurelhurst_school.glb",
    "tier": "landmark",
@@ -2005,11 +2257,29 @@
    "recipe": "r2 tex1024 q82 d0.85 world"
   },
   {
+   "id": "v16_hero_lone_fir_cemetery",
+   "file": "v16_hero_lone_fir_cemetery.glb",
+   "tier": "landmark",
+   "bytes": 1792804,
+   "label": "Historic Lone Fir Pioneer Cemetery (1855 Gates, Macleay Mausoleum & Soldiers Monument)",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q82 d0.85 world"
+  },
+  {
    "id": "v16_hero_movie_madness",
    "file": "v16_hero_movie_madness.glb",
    "tier": "landmark",
    "bytes": 1317272,
    "label": "Movie Madness Video & More",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q82 d0.85 world"
+  },
+  {
+   "id": "v16_hero_mt_tabor_architecture",
+   "file": "v16_hero_mt_tabor_architecture.glb",
+   "tier": "landmark",
+   "bytes": 2650928,
+   "label": "Mt. Tabor Park Historic Architecture (1911 Gatehouses, Visitor Center & Amphitheater)",
    "default_color": "#b8b2a6",
    "recipe": "r2 tex1024 q82 d0.85 world"
   },
@@ -2050,11 +2320,29 @@
    "recipe": "r2 tex1024 q82 d0.85 world"
   },
   {
+   "id": "v16_hero_plaid_pantries",
+   "file": "v16_hero_plaid_pantries.glb",
+   "tier": "landmark",
+   "bytes": 1215824,
+   "label": "Portland Plaid Pantry Corner Markets Kit (4 FMA 09 Stores)",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q82 d0.85 world"
+  },
+  {
    "id": "v16_hero_powells_block",
    "file": "v16_hero_powells_block.glb",
    "tier": "landmark",
    "bytes": 1512000,
    "label": "Powell's Books & 3709-3747 SE Hawthorne North Block",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q82 d0.85 world"
+  },
+  {
+   "id": "v16_hero_providence_hospital",
+   "file": "v16_hero_providence_hospital.glb",
+   "tier": "landmark",
+   "bytes": 1198676,
+   "label": "Providence Portland Medical Center (ED Ambulance Bay & Helipad)",
    "default_color": "#b8b2a6",
    "recipe": "r2 tex1024 q82 d0.85 world"
   },

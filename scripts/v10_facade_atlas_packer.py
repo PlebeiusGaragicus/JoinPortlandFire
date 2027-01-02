@@ -51,6 +51,11 @@ spatially chunked pipeline built for Godot 4.8 (Metal 4.0 / Apple Silicon):
      - Buildings in `V16_HERO_EXCLUSIONS`, in the optional `data/v16_hero_exclusions.json`
        (a list of BLDG_IDs or a {BLDG_ID: label} object) or passed with `--exclude-ids`
        get no flat panel.
+     - Wave 7: `HERO_SPECS` in `godot_sim/scripts/portland_v16_hero_landmarks.gd` is parsed at bake
+       time. Every hero whose GLB exists adds its `bldg_id` to the exclusions, and every footprint
+       whose center falls inside its `shell_cuts` (or `shell_cut`) Rect2 gets no panel and no shell
+       (`build_v4_pbr_world.py` applies the same `is_in_hero_cut` test). Set
+       `V16_HERO_REQUIRE_GLB=0` to also cut heroes that are declared but not baked yet.
 
 USAGE:
   /Applications/Blender.app/Contents/MacOS/blender --background --python-exit-code 1 \\
@@ -61,6 +66,7 @@ USAGE:
 import argparse
 import json
 import math
+import os
 import re
 import sys
 import time
@@ -128,6 +134,10 @@ V16_HERO_EXCLUSIONS = {
 }
 HERO_EXCLUSIONS_JSON = DATA_DIR / "v16_hero_exclusions.json"
 OVERRIDES_DIR = DATA_DIR / "building_overrides"
+# Runtime hero mounter: its HERO_SPECS (bldg_id, glb, shell_cut / shell_cuts) is the single source of truth.
+HERO_LANDMARKS_GD = SIM_DIR / "scripts" / "portland_v16_hero_landmarks.gd"
+_RECT2_RE = re.compile(r"Rect2\(\s*([-+0-9.eE]+)\s*,\s*([-+0-9.eE]+)\s*,\s*([-+0-9.eE]+)\s*,\s*([-+0-9.eE]+)\s*\)")
+_PDX_BLDG_ID_RE = re.compile(r"^\d[NS]\d[EW]\w+-\d+-B\d+$")
 
 DEFAULT_QC_MIN = 6.5
 
@@ -629,12 +639,140 @@ def _extract_outer_ring(geom):
 # STEP 1: COLLECT VERIFIED FACADES (HERO_FACADE_MAP + OVERNIGHT QUEUE)
 # =============================================================================
 
-def load_hero_exclusions(extra_ids: str = "") -> dict[str, str]:
+def _strip_gd_comments(src: str) -> str:
+    """GDScript source with every `#` comment removed (string literals are kept intact)."""
+    out, i, n, in_str = [], 0, len(src), False
+    while i < n:
+        ch = src[i]
+        if in_str:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(src[i + 1]); i += 2; continue
+            if ch == '"':
+                in_str = False
+        elif ch == '"':
+            in_str = True; out.append(ch)
+        elif ch == "#":
+            while i < n and src[i] != "\n":
+                i += 1
+            continue
+        else:
+            out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _gd_top_level_dicts(src: str, lb: int) -> list[str]:
+    """Texts of the `{...}` entries of the GDScript array literal whose `[` is at `lb` (comment-free source)."""
+    blocks, depth, start, in_str, i = [], 0, -1, False, lb + 1
+    while i < len(src):
+        ch = src[i]
+        if in_str:
+            if ch == "\\":
+                i += 1
+            elif ch == '"':
+                in_str = False
+        elif ch == '"':
+            in_str = True
+        elif ch in "[{(":
+            if depth == 0 and ch == "{":
+                start = i
+            depth += 1
+        elif ch in "]})":
+            if depth == 0:
+                break          # closing `]` of HERO_SPECS
+            depth -= 1
+            if depth == 0 and ch == "}" and start >= 0:
+                blocks.append(src[start:i + 1]); start = -1
+        i += 1
+    return blocks
+
+
+def _gd_str_field(block: str, key: str) -> str:
+    m = re.search(r'"%s"\s*:\s*"((?:[^"\\]|\\.)*)"' % re.escape(key), block)
+    return m.group(1) if m else ""
+
+
+def parse_v16_hero_specs(gd_path: Path | None = None) -> list[dict]:
+    """
+    Every hero of `HERO_SPECS` in portland_v16_hero_landmarks.gd as
+    {id, name, bldg_id, glb, glb_path, glb_exists, rects}. `rects` holds Godot XZ Rect2s (x, z, w, d) and mirrors
+    `_mount_landmark`: `shell_cuts` when the key exists (even empty), else `shell_cut`; zero-area rects are dropped.
+    """
+    path = Path(gd_path) if gd_path else HERO_LANDMARKS_GD
+    try:
+        src = _strip_gd_comments(path.read_text())
+    except OSError:
+        return []
+    m = re.search(r"\bconst\s+HERO_SPECS\b[^=]*=\s*\[", src)
+    if not m:
+        return []
+    specs = []
+    for block in _gd_top_level_dicts(src, m.end() - 1):
+        rects = []
+        mc = re.search(r'"shell_cuts"\s*:\s*\[', block)
+        if mc:
+            close = block.find("]", mc.end())
+            rects = [tuple(float(v) for v in r) for r in _RECT2_RE.findall(block[mc.end():close if close >= 0 else len(block)])]
+        else:
+            ms = re.search(r'"shell_cut"\s*:\s*(Rect2\([^)]*\))', block)
+            if ms:
+                rects = [tuple(float(v) for v in r) for r in _RECT2_RE.findall(ms.group(1))]
+        glb = _gd_str_field(block, "glb")
+        glb_path = SIM_DIR / glb[len("res://"):] if glb.startswith("res://") else (SIM_DIR / glb if glb else None)
+        specs.append({
+            "id": _gd_str_field(block, "id"),
+            "name": _gd_str_field(block, "name"),
+            "bldg_id": _gd_str_field(block, "bldg_id"),
+            "glb": glb,
+            "glb_path": glb_path,
+            "glb_exists": bool(glb_path and glb_path.exists()),
+            "rects": [r for r in rects if r[2] > 0.0 and r[3] > 0.0],
+        })
+    return specs
+
+
+def _hero_require_glb(require_glb: bool | None) -> bool:
+    if require_glb is not None:
+        return require_glb
+    return os.environ.get("V16_HERO_REQUIRE_GLB", "1").strip().lower() not in ("0", "false", "no")
+
+
+def load_hero_shell_cuts(require_glb: bool | None = None, gd_path: Path | None = None) -> list[tuple[float, float, float, float]]:
+    """
+    Godot XZ Rect2s (x, z, w, d) of every V16 hero `shell_cut` / `shell_cuts`. By default only heroes whose GLB is
+    baked count, exactly like the runtime, which cuts the shell only around heroes it really mounts.
+    """
+    need_glb = _hero_require_glb(require_glb)
+    rects = []
+    for spec in parse_v16_hero_specs(gd_path):
+        if need_glb and not spec["glb_exists"]:
+            continue
+        rects.extend(spec["rects"])
+    return rects
+
+
+def is_in_hero_cut(cx: float, cy: float, hero_rects) -> bool:
+    """True when the Blender point (cx, cy) (+Y = north) lies in any Godot XZ Rect2 (Godot -Z = north, so z = -cy)."""
+    gz = -cy
+    for x, z, w, d in hero_rects:
+        if x <= cx <= x + w and z <= gz <= z + d:
+            return True
+    return False
+
+
+def load_hero_exclusions(extra_ids: str = "", require_glb: bool | None = None) -> dict[str, str]:
     """BLDG_ID -> label for every building that has, or will get, a real 3D model."""
     excl = dict(V16_HERO_EXCLUSIONS)
     if HERO_EXCLUSIONS_JSON.exists():
         data = json.loads(HERO_EXCLUSIONS_JSON.read_text())
         excl.update(data if isinstance(data, dict) else {str(b): "v16_hero_exclusions.json" for b in data})
+    # Every baked hero declared in portland_v16_hero_landmarks.gd (Waves 3A-6 and later) joins automatically
+    need_glb = _hero_require_glb(require_glb)
+    for spec in parse_v16_hero_specs():
+        bid = spec["bldg_id"]
+        if _PDX_BLDG_ID_RE.match(bid) and (spec["glb_exists"] or not need_glb):
+            excl.setdefault(bid, f"{spec['name'] or spec['id']} (portland_v16_hero_landmarks.gd)")
     excl.update({b.strip(): "--exclude-ids" for b in extra_ids.split(",") if b.strip()})
     return excl
 
@@ -887,6 +1025,11 @@ def main():
         print("  [WARN] No verified facades available to pack!", flush=True)
         return
 
+    # Footprints standing inside a mounted 3D hero's shell_cut(s) get no flat panel either (same test as the shell)
+    hero_rects = load_hero_shell_cuts()
+    n_hero_cut = 0
+    print(f"  V16 hero shell cuts: {len(hero_rects)} Rect2s parsed from {HERO_LANDMARKS_GD.name}", flush=True)
+
     # 2. Match buildings in official PortlandMaps `buildings.geojson` & compute their 4x4 spatial chunk
     feats = json.loads((DATA_DIR / "buildings.geojson").read_text())["features"]
     matched_buildings = []
@@ -910,6 +1053,9 @@ def main():
 
         cx = sum(x for x, _ in ring) / len(ring)
         cy = sum(y for _, y in ring) / len(ring)
+        if is_in_hero_cut(cx, cy, hero_rects):
+            n_hero_cut += 1
+            continue
         gc = min(grid - 1, max(0, int((cx - xmin) / max(xmax - xmin, 1.0) * grid)))
         gr = min(grid - 1, max(0, int((cy - ymin) / max(ymax - ymin, 1.0) * grid)))
 
@@ -933,6 +1079,8 @@ def main():
             "qc_score": qc_score,
         })
 
+    if n_hero_cut:
+        print(f"  Skipped {n_hero_cut} AI facade(s) whose footprint center lies inside a V16 hero shell_cut", flush=True)
     if not matched_buildings:
         print("  [WARN] No matched footprints in data/buildings.geojson!", flush=True)
         return

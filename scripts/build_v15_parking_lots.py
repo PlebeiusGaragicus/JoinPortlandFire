@@ -12,6 +12,12 @@ the lots, parked cars, poles and wheel stops as JSON in Godot metres.
 
 Paint is not laid over the asphalt: every stripe, ADA panel, hatch and arrow is a constraint in the slab's own Delaunay
 triangulation, so it is coplanar with the slab by construction and cannot Z-fight at any distance.
+
+V16 (Wave 8A): the parked fleet adds the sculpted Tesla Model Y, Cybertruck and Cybercab (a lofted low-poly silhouette
+stands in when a source GLB is missing). The bake picks each car's model and seats it on the plane through that model's
+own four tyres, pushed back far enough that the front tyres clear the wheel stop. Every V16 hero footprint in
+godot_sim/scripts/portland_v16_hero_landmarks.gd (HERO_SPECS shell_cut / shell_cuts) is cut out of the asphalt, and no
+stall, wheel stop, light pole or parked car comes within HERO_PAD of one.
 """
 
 import base64
@@ -19,6 +25,7 @@ import bisect
 import json
 import math
 import random
+import re
 import shutil
 import struct
 import sys
@@ -54,6 +61,11 @@ ROAD_HALF = {"motorway": 7.35, "primary": 7.35, "secondary": 6.15, "tertiary": 5
 WALK = 3.16                  # kerb, verge and sidewalk beyond the road edge (build_v6)
 ST9_BOX = (-48.0, 19.0, -26.0, 26.0)     # hand-built station site, x/y
 POD_ZONES = [(-752.0, 138.5, 14.0), (-180.5, -634.0, 13.0)]   # food cart pods, x/y/r
+HERO_GD = ROOT / "godot_sim" / "scripts" / "portland_v16_hero_landmarks.gd"
+HERO_PAD = 1.5               # wall buffer around a V16 hero footprint: no stall, stop, pole or car inside it
+POLE_REACH = 1.35            # LED heads hang this far from the pole, keep them off hero walls as well
+WHEEL_STOP_CLEAR = 0.68      # front tyre's leading edge from the stall head: 10 cm short of the wheel stop's far face
+BUMPER_CLEAR = 0.18          # slab under a bumper may rise this far over the tyre plane (kerbs and stops are lower)
 SIZE = 1024
 # name: x, y, w, h in atlas pixels from the top left
 CELLS = {"asphalt": (0, 0, 512, 512), "concrete": (512, 0, 256, 256), "bark": (768, 0, 256, 256),
@@ -62,6 +74,37 @@ CELLS = {"asphalt": (0, 0, 512, 512), "concrete": (512, 0, 256, 256), "bark": (7
          "adahatch": (256, 512, 256, 512), "arrow": (512, 512, 256, 512), "arrow_left": (768, 512, 256, 512)}
 KIND = {"asphalt": 0.0, "white": 0.35, "yellow": 0.35, "blue": 0.35, "ada": 0.35, "nopark": 0.2, "adahatch": 0.2,
         "arrow": 0.2, "arrow_left": 0.2, "concrete": 0.7, "bark": 1.0, "steel": 0.7}
+
+
+# ================================================================ V16 hero footprints
+
+_RECT2 = r"Rect2\(\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*\)"
+
+
+def load_hero_cuts(path=HERO_GD):
+    """[(hero id, (x0, y0, x1, y1))] in x/y-north metres from HERO_SPECS in the landmark controller.
+
+    Follows the controller: a spec's `shell_cuts` list wins over its single `shell_cut`; empty rects are skipped.
+    Godot Rect2(x, z, w, d) spans z..z+d southwards, i.e. y = -z-d .. -z."""
+    if not Path(path).exists():
+        print(f"  ! {path} missing: no V16 hero exclusion")
+        return []
+    src = Path(path).read_text()
+    if "const HERO_SPECS" not in src:
+        return []
+    body = src.split("const HERO_SPECS", 1)[1].split("\n]\n", 1)[0]
+    out = []
+    for block in re.split(r"\n\t\{\s*\n", body):
+        m = re.search(r'"id"\s*:\s*"([^"]+)"', block)
+        if not m:
+            continue
+        many = re.search(r'"shell_cuts"\s*:\s*\[(.*?)\]', block, re.S)
+        rects = re.findall(_RECT2, many.group(1)) if many else re.findall(r'"shell_cut"\s*:\s*' + _RECT2, block)
+        for r in rects:
+            x, z, w, d = map(float, r)
+            if w > 0.0 and d > 0.0:
+                out.append((m.group(1), (x, -z - d, x + w, -z)))
+    return out
 
 
 # ================================================================ textures
@@ -191,13 +234,15 @@ def make_atlas():
 
     WHITE, YELLOW, BLUE = (0.95, 0.95, 0.92), (0.96, 0.76, 0.10), (0.04, 0.27, 0.72)
     full = np.ones((128, 128))
-    for nm, col in (("white", WHITE), ("yellow", YELLOW), ("blue", BLUE)):
+    for nm, col in (("white", WHITE), ("yellow", YELLOW)):
         put(nm, *painted((128, 128), col, full, wear=0.60), gutter=0)
+    # Accessible-stall blue is repainted with the ADA panels: crisper than the white lines
+    put("blue", *painted((128, 128), BLUE, full, wear=0.76), gutter=0)
     st = 0.55 + 0.06 * rng.random((128, 128))
     put("steel", st[..., None] * np.array([0.97, 1.0, 1.03]), np.zeros((128, 128)), np.full((128, 128), 0.45), gutter=0)
 
     y, x = np.mgrid[0:256, 0:256].astype(float)
-    c, h, r = painted((256, 256), BLUE, np.ones((256, 256)), wear=0.70)
+    c, h, r = painted((256, 256), BLUE, np.ones((256, 256)), wear=0.80)
     border = ((np.minimum(np.minimum(x, 255 - x), np.minimum(y, 255 - y)) > 8) &
               (np.minimum(np.minimum(x, 255 - x), np.minimum(y, 255 - y)) < 18)).astype(float)
     sym = np.maximum.reduce([soft(np.hypot(x - 108, y - 50), 17), soft(seg_dist(x, y, (110, 78), (118, 138)), 10),
@@ -216,7 +261,7 @@ def make_atlas():
     draw_text(text, "PARKING", 128, 300, 5)
     plate = ((np.abs(x - 128) < 112) & (np.abs(y - 254) < 92)).astype(float)
     put("nopark", *painted((512, 256), YELLOW, np.maximum(hatch * (1 - plate), text)), gutter=0)
-    c, h, r = painted((512, 256), WHITE, hatch)
+    c, h, r = painted((512, 256), WHITE, hatch, wear=0.72)
     b = soft(edge, 10)
     put("adahatch", mix(c, BLUE, b * 0.95), h, r, gutter=0)
 
@@ -509,6 +554,7 @@ class Lot:
             ok &= ~points_in_poly_np(x, y, h)
         ok &= self.pub.gap(pts)[0] > 0
         ok &= ~((x > ST9_BOX[0]) & (x < ST9_BOX[1]) & (y > ST9_BOX[2]) & (y < ST9_BOX[3]))
+        ok &= ~self.w.in_hero(pts)                          # V16 hero buildings draw their own ground
         for other in self.w.claimed_near(self.ring.min(0), self.ring.max(0)):
             ok &= ~points_in_poly_np(x, y, other)
         return ok
@@ -532,10 +578,12 @@ class Lot:
                 bad |= np.hypot(P[:, 0] - ox, P[:, 1] - oy) < r
             for ox, oy, r in POD_ZONES:
                 bad |= np.hypot(P[:, 0] - ox, P[:, 1] - oy) < r
+            bad |= self.w.in_hero(P, HERO_PAD)                 # stalls keep HERO_PAD off every hero wall
             pg = self.pub.gap(P)[0]
             in_b = np.zeros(len(P), bool)
             for b in self.bld:
                 in_b |= points_in_poly_np(P[:, 0], P[:, 1], b)
+            in_b |= self.w.in_hero(P)
             # A car needs clear ground behind the stall: the lot, an alley or the street itself
             blocked = in_b | ~(inside | (sg < 0) | (pg < 0))
 
@@ -647,6 +695,10 @@ class Lot:
                 j = neighbour(i, 1)
                 if j is not None:
                     cand.append((s["u"] + STALL_W, s["v"] + (0.12 if s["up"] else STALL_L - 0.12)))
+            if cand:
+                near_hero = self.w.in_hero(self.wor(np.array(cand)), HERO_PAD + POLE_REACH)
+                self.w.hero_drops["pole spots"] += int(near_hero.sum())
+                cand = [q for q, h in zip(cand, near_hero) if not h]
             rng.shuffle(cand)
             inner = self.wor(np.array(cand)) if cand else np.zeros((0, 2))
             # Interior lines first, then the perimeter
@@ -656,15 +708,20 @@ class Lot:
                 if all(math.dist(cand[k], g) > 26.0 for g in got):
                     got.append(cand[k])
             self.poles = got[:max(1, int(self.area / 550))]
-        # Precast wheel stops, except where two rows share a head line
+        # Precast wheel stops at every single-row head line (a shared head line is pull-through)
         heads = {(round(s["u"], 1), round(s["v"] + (0 if s["up"] else STALL_L), 1)) for s in st}
-        if self.area > 220 and rng.random() < 0.8:
+        rng.random()                # was a 20 % chance of a lot without stops; still drawn so the arrows keep their layout
+        if self.area > 220:
             lines = defaultdict(set)
             for s in st:
                 lines[round(s["v"] + (0 if s["up"] else STALL_L), 1)].add(s["up"])
             for i, s in enumerate(st):
                 if kinds[i] in ("std", "ada") and len(lines[round(s["v"] + (0 if s["up"] else STALL_L), 1)]) == 1:
                     self.stops.append((s["u"] + STALL_W / 2, s["v"] + (0.5 if s["up"] else STALL_L - 0.5)))
+            if self.stops:
+                clear = ~self.w.in_hero(self.wor(np.array(self.stops)), HERO_PAD)
+                self.w.hero_drops["wheel stops"] += int((~clear).sum())
+                self.stops = [q for q, ok in zip(self.stops, clear) if ok]
         # Lane arrows, keeping right in two-way aisles
         done = []
         for i, s in enumerate(st):
@@ -689,6 +746,9 @@ class Lot:
     def paint_rects(self):
         """[(rect, cell, turn)] in local metres; later entries win where two overlap."""
         out, seen = [], set()
+        # Every line that bounds an accessible stall or its access aisle is blue, whichever stall draws it
+        ada_lines = {(round(s["u"] + du, 1), round(s["v"], 1)) for s, k in zip(self.stalls, self.kinds)
+                     if k in ("ada", "adahatch") for du in (0.0, STALL_W)}
         for s, k in zip(self.stalls, self.kinds):
             u, v = s["u"], s["v"]
             # Texture 'up' points to the stall head
@@ -701,7 +761,7 @@ class Lot:
                     continue
                 seen.add(key)
                 tail = (v + 0.3, v + STALL_L) if s["up"] else (v, v + STALL_L - 0.3)
-                out.append((rect(u + du - 0.05, tail[0], u + du + 0.05, tail[1]), "blue" if k in ("ada", "adahatch") else "white", 0))
+                out.append((rect(u + du - 0.05, tail[0], u + du + 0.05, tail[1]), "blue" if key in ada_lines else "white", 0))
             if k == "ada":
                 vc = v + (2.9 if s["up"] else STALL_L - 2.9)
                 out.append((rect(u + 0.5, vc - 0.8, u + 2.1, vc + 0.8), "ada", turn))
@@ -736,6 +796,8 @@ class Lot:
         for other in W.claimed_near(self.ring.min(0), self.ring.max(0)):
             loop(self.loc(other))
         loop(self.loc(rect(ST9_BOX[0], ST9_BOX[2], ST9_BOX[1], ST9_BOX[3]))) if self.touches_station() else None
+        for x0, y0, x1, y1 in W.hero_near(self.ring.min(0) - 2.0, self.ring.max(0) + 2.0):
+            loop(self.loc(rect(x0, y0, x1, y1)))            # crisp cut along the hero wall
         for a, b, w in zip(self.pub.a, self.pub.b, self.pub.w):
             d = (b - a) / math.dist(a, b)
             nrm = np.array([-d[1], d[0]]) * w
@@ -878,6 +940,7 @@ class Lot:
         wall = np.zeros(len(E), bool)
         for b in self.bld:
             wall |= points_in_poly_np(mid[:, 0] + out[:, 0] * 0.5, mid[:, 1] + out[:, 1] * 0.5, b)
+        wall |= self.w.in_hero(mid + out * 0.5)                  # a hero wall: no kerb, the slab runs into the ground
         self.find_aprons(mid, out, ln, wall)
         for c, *_ in self.aprons:
             open_ |= np.hypot(*(mid - c).T) < 3.2
@@ -1033,20 +1096,45 @@ class Lot:
         d = np.array([0.0, -1.0 if s["up"] else 1.0]) @ self.R        # world x/y-north
         return math.atan2(-d[0], d[1])
 
-    def park(self, i, rng):
+    def park(self, i, rng, model):
+        """Seats `model` in stall i on the plane through its own four tyres. False (and why, in World.park_fail) if it
+        cannot sit there without a lifted tyre, a bumper in the ground, or a wall through it."""
+        geo = self.w.car_geom[model]
         s = self.stalls[i]
-        c = np.array([s["u"] + STALL_W / 2 + rng.uniform(-0.10, 0.10), s["v"] + STALL_L / 2])
+        nose = np.array([0.0, -1.0 if s["up"] else 1.0])              # local direction to the stall head
+        side = np.array([1.0, 0.0])
+        # Long trucks back off the head until the front tyres clear the wheel stop; the tail hangs into the aisle
+        shift = max(0.0, geo["tyre_front"] + WHEEL_STOP_CLEAR - STALL_L / 2)
+        c = np.array([s["u"] + STALL_W / 2 + rng.uniform(-0.10, 0.10), s["v"] + STALL_L / 2]) - nose * shift
         yaw = self.heading(s) + math.radians(rng.uniform(-1.2, 1.2))
-        # Seat on the plane through the four tyres
-        tyres = [self.top(c + np.array([a, b])) for a in (-0.78, 0.78) for b in (-1.45, 1.45)]
-        if abs(tyres[0] + tyres[3] - tyres[1] - tyres[2]) / 4 > 0.012 or self.w.in_building_box(
-                self.wor(c + np.array([[a, b] for a in (-1.05, 0.0, 1.05) for b in (-2.55, -1.3, 0.0, 1.3, 2.55)]))):
-            return False            # a fold in the ground would lift a tyre; or inside a building's collision box
-        gu = (tyres[2] + tyres[3] - tyres[0] - tyres[1]) / (4 * 0.78)
-        gv = (tyres[1] + tyres[3] - tyres[0] - tyres[2]) / (4 * 1.45)
-        g = np.array([gu, gv]) @ self.R
+        off = np.array([side * a + nose * b for b in (geo["axle_f"], -geo["axle_r"]) for a in (-geo["track"], geo["track"])])
+        tyres = np.array([self.top(c + o) for o in off])
+        A = np.column_stack([np.ones(4), off])
+        coef = np.linalg.lstsq(A, tyres, rcond=None)[0]             # z0 at the car origin, slope along u, along v
+        fold = float(np.abs(A @ coef - tyres).max())
+        hw = geo["half_w"] + 0.08
+        rel = np.array([side * a + nose * b for a in (-hw, 0.0, hw) for b in np.linspace(geo["front"], -geo["rear"], 6)])
+        foot = self.wor(c + rel)
+        why = None
+        if fold > 0.012:
+            why = "fold under a tyre"
+        elif self.w.in_building_box(foot):
+            why = "building collision box"
+        elif self.w.in_hero(foot, HERO_PAD).any():
+            why = "V16 hero footprint"
+        else:
+            under = np.array([self.top(c + q, -1e9) for q in rel])     # off the slab there is nothing to hit
+            rise = float((under - (coef[0] + rel @ coef[1:])).max())
+            if rise > BUMPER_CLEAR:
+                why = "bumper in the ground"
+        if why:
+            self.w.park_fail[why] += 1
+            return False
+        self.w.seat.append((fold, rise, shift))
+        g = coef[1:] @ self.R
         w = self.wor(c)
-        self.cars.append([round(w[0], 2), round(sum(tyres) / 4 + 0.004, 3), round(-w[1], 2), round(yaw, 3), round(-g[0], 4), round(g[1], 4)])
+        self.cars.append([round(w[0], 2), round(float(coef[0]) + 0.004, 3), round(-w[1], 2), round(yaw, 3),
+                          round(-g[0], 4), round(g[1], 4), model])
         return True
 
 
@@ -1112,6 +1200,26 @@ class World:
         hm = inst["dem_heightmap"]
         self.hm = np.array(hm["heights"]).reshape(hm["n"], hm["n"])
         self.claimed, self.rings, self.poi_xy = [], [], []
+        cuts = load_hero_cuts()
+        self.hero_ids = [h for h, _ in cuts]
+        self.hero = np.array([r for _, r in cuts], float).reshape(-1, 4)       # x0, y0, x1, y1
+        self.car_geom = {}
+        self.park_fail, self.hero_drops, self.seat = defaultdict(int), defaultdict(int), []
+
+    def hero_near(self, lo, hi):
+        """Hero footprints (x0, y0, x1, y1) overlapping the box lo..hi."""
+        h = self.hero
+        return h[(h[:, 2] >= lo[0]) & (h[:, 0] <= hi[0]) & (h[:, 3] >= lo[1]) & (h[:, 1] <= hi[1])]
+
+    def in_hero(self, pts, pad=0.0):
+        """Which points lie inside a V16 hero footprint grown by `pad`."""
+        pts = np.asarray(pts, float).reshape(-1, 2)
+        out = np.zeros(len(pts), bool)
+        if not len(pts) or not len(self.hero):
+            return out
+        for x0, y0, x1, y1 in self.hero_near(pts.min(0) - pad, pts.max(0) + pad):
+            out |= (pts[:, 0] > x0 - pad) & (pts[:, 0] < x1 + pad) & (pts[:, 1] > y0 - pad) & (pts[:, 1] < y1 + pad)
+        return out
 
     def ground(self, pts):
         """The level the road builder used: the DEM, or the drawn terrain + 0.16 where that is higher."""
@@ -1169,13 +1277,26 @@ class PropBatch(Batch):
         self.col.append(np.concatenate([rgb_arr, np.ones(s + (1,))], axis=-1).copy())
 
 
+# (source GLB, template node, share of the parked fleet). SE Portland: Subarus and Priuses, and a lot of Teslas.
 CAR_MODELS = (
-    ("v15_car_subaru_outback.glb", "ParkedCar_Subaru"),
-    ("v15_car_toyota_prius.glb", "ParkedCar_Prius"),
-    ("v15_car_honda_crv.glb", "ParkedCar_CRV"),
-    ("v15_car_rivian_r1s.glb", "ParkedCar_Rivian"),
-    ("v15_car_ford_f150.glb", "ParkedCar_F150"),
+    ("v15_car_subaru_outback.glb", "ParkedCar_Subaru", 0.17),
+    ("v15_car_toyota_prius.glb", "ParkedCar_Prius", 0.13),
+    ("v15_car_honda_crv.glb", "ParkedCar_CRV", 0.14),
+    ("v15_car_rivian_r1s.glb", "ParkedCar_Rivian", 0.08),
+    ("v15_car_ford_f150.glb", "ParkedCar_F150", 0.10),
+    ("v15_car_tesla_modely.glb", "ParkedCar_ModelY", 0.22),
+    ("v15_car_tesla_cybertruck.glb", "ParkedCar_Cybertruck", 0.09),
+    ("v15_car_tesla_cybercab.glb", "ParkedCar_Cybercab", 0.07),
 )
+FALLBACK_CAR = "ParkedCar_Prius"      # a long truck that cannot sit in a stall gets this instead
+# Body paint (roughness, metallic, UV2 paint flag). Flag 1.0 = instance colour under clearcoat, 0.75 = instance colour
+# as bare metal with no clearcoat (PROP_SHADER), which keeps the Cybertruck raw brushed stainless.
+PAINT_FINISH = {
+    "ParkedCar_ModelY": (0.18, 0.45, 1.0),
+    "ParkedCar_Cybertruck": (0.34, 0.92, 0.75),
+    "ParkedCar_Cybercab": (0.20, 0.62, 1.0),
+}
+DEFAULT_FINISH = (0.22, 0.38, 1.0)
 SKIP_CAR_OBJ_PREFIXES = ("Airbag", "Engine_Bay")
 SKIP_CAR_MAT_NAMES = {"InteriorDark", "Car_Nylon"}
 PAINT_MAT_NAMES = {"Car_Paint", "BodyPaint"}
@@ -1257,7 +1378,7 @@ def _sample_image_uv(img, tri_uv, img_cache):
     return arr[iy, ix]
 
 
-def car_template(glb, name, mat):
+def car_template(glb, name, mat, finish=DEFAULT_FINISH):
     """One-surface sculpted MultiMesh copy of a V16 vehicle; skips airbags/engine bay and bakes per-corner PBR + paint mask."""
     import bmesh
 
@@ -1357,9 +1478,7 @@ def car_template(glb, name, mat):
 
                 if is_paint:
                     col = [1.0, 1.0, 1.0]
-                    rough = 0.22
-                    metal = 0.38
-                    paint_flag = 1.0
+                    rough, metal, paint_flag = finish
                 elif is_glass:
                     col = [0.025, 0.032, 0.042]
                     rough = 0.06
@@ -1437,6 +1556,172 @@ def car_template(glb, name, mat):
     assert abs(min_z_after) < 1e-5, f"{name}: min_z={min_z_after} != 0"
     ob = batch.to_object(name, mat)
     return ob, batch.count()
+
+
+# Lofted low-poly stand-ins, used only when a Tesla source GLB is missing. Nose at t = 0. Rows are
+# (t, bottom, beltline, top, belt half width, top half width, roof glass, side glass): heights in metres, half widths as a
+# share of W / 2, and a row's two flags colour the span to the next row. `crown` bows the roof across.
+SILHOUETTES = {
+    # Fastback crossover: rounded nose, panoramic glass roof running into the rear glass, ducktail lip
+    "ParkedCar_ModelY": {"L": 4.75, "W": 1.92, "H": 1.62, "crown": 0.05, "axles": (1.49, 1.40), "tyre": 0.71,
+                         "hub": (0.10, 0.105, 0.11), "front_lamp": ("pair", 0.52, 0.05), "rear_lamp": ("bar", 0.90, 0.05),
+                         "stations": [(0.00, 0.30, 0.55, 0.62, 0.80, 0.55, 0, 0), (0.04, 0.22, 0.68, 0.74, 0.93, 0.80, 0, 0),
+                                      (0.14, 0.20, 0.80, 0.86, 0.98, 0.88, 0, 0), (0.30, 0.20, 0.88, 0.95, 1.00, 0.88, 1, 1),
+                                      (0.45, 0.20, 0.92, 1.50, 1.00, 0.72, 1, 1), (0.58, 0.20, 0.93, 1.57, 1.00, 0.74, 1, 1),
+                                      (0.72, 0.20, 0.94, 1.51, 1.00, 0.72, 1, 1), (0.86, 0.22, 0.95, 1.26, 0.98, 0.68, 0, 0),
+                                      (0.95, 0.28, 0.96, 1.05, 0.95, 0.72, 0, 0), (1.00, 0.36, 0.92, 0.99, 0.86, 0.66, 0, 0)]},
+    # Stainless origami wedge: flat nose under a full-width lightbar, one straight roof line from the apex down the vault
+    "ParkedCar_Cybertruck": {"L": 5.68, "W": 2.03, "H": 1.79, "crown": 0.0, "axles": (1.94, 1.70), "tyre": 0.89,
+                             "hub": (0.07, 0.072, 0.078), "front_lamp": ("bar", 0.985, 0.03), "rear_lamp": ("bar", 1.16, 0.04),
+                             "stations": [(0.00, 0.42, 0.95, 1.02, 0.92, 0.88, 0, 0), (0.02, 0.35, 1.04, 1.10, 1.00, 0.95, 0, 0),
+                                          (0.27, 0.35, 1.10, 1.24, 1.00, 0.93, 1, 1), (0.50, 0.35, 1.14, 1.79, 1.00, 0.70, 1, 1),
+                                          (0.62, 0.35, 1.15, 1.66, 1.00, 0.72, 0, 0), (0.99, 0.40, 1.17, 1.25, 1.00, 0.96, 0, 0),
+                                          (1.00, 0.45, 1.10, 1.22, 0.98, 0.94, 0, 0)]},
+    # Two-seat robotaxi coupe: short glass band, solid fastback (no rear window) into a tail clamshell and full-width bar
+    "ParkedCar_Cybercab": {"L": 4.35, "W": 1.85, "H": 1.38, "crown": 0.04, "axles": (1.40, 1.36), "tyre": 0.73,
+                           "hub": (0.62, 0.50, 0.32), "front_lamp": ("bar", 0.56, 0.03), "rear_lamp": ("bar", 0.82, 0.04),
+                           "stations": [(0.00, 0.30, 0.55, 0.60, 0.78, 0.55, 0, 0), (0.05, 0.22, 0.66, 0.72, 0.93, 0.80, 0, 0),
+                                        (0.22, 0.20, 0.76, 0.82, 1.00, 0.86, 1, 1), (0.38, 0.20, 0.82, 1.28, 1.00, 0.68, 0, 1),
+                                        (0.52, 0.20, 0.84, 1.34, 1.00, 0.68, 0, 1), (0.62, 0.20, 0.85, 1.28, 1.00, 0.66, 0, 0),
+                                        (0.90, 0.24, 0.88, 0.96, 0.98, 0.80, 0, 0), (1.00, 0.34, 0.85, 0.90, 0.90, 0.76, 0, 0)]},
+}
+TYRE_W = 0.25
+
+
+def car_geometry(glb, name):
+    """What park() needs, in metres from the template origin (nose towards glTF -Z): overall length each way, body half
+    width, axle distances, wheel centre offset and the front tyre's leading edge. Read from the source GLB's JSON (the
+    same node transforms car_template bakes), or from SILHOUETTES when the GLB is missing."""
+    path = ASSETS / glb
+    if not path.exists():
+        s = SILHOUETTES[name]
+        return {"front": s["L"] / 2, "rear": s["L"] / 2, "half_w": s["W"] / 2, "axle_f": s["axles"][0],
+                "axle_r": s["axles"][1], "track": s["W"] / 2 + 0.015 - TYRE_W / 2, "tyre_front": s["axles"][0] + s["tyre"] / 2,
+                "height": s["H"]}
+    b = path.read_bytes()
+    jl = struct.unpack("<I", b[12:16])[0]
+    j = json.loads(b[20:20 + jl])
+    box = {}
+
+    def walk(k, t, sc):
+        nd = j["nodes"][k]
+        assert "matrix" not in nd and nd.get("rotation", [0, 0, 0, 1]) == [0, 0, 0, 1], f"{glb}: rotated node {nd.get('name')}"
+        t = [a + c * d for a, c, d in zip(t, sc, nd.get("translation", [0, 0, 0]))]
+        sc = [a * c for a, c in zip(sc, nd.get("scale", [1, 1, 1]))]
+        if "mesh" in nd:
+            lo, hi = [1e9] * 3, [-1e9] * 3
+            for p in j["meshes"][nd["mesh"]]["primitives"]:
+                a = j["accessors"][p["attributes"]["POSITION"]]
+                for q in range(3):
+                    v0, v1 = t[q] + a["min"][q] * sc[q], t[q] + a["max"][q] * sc[q]
+                    lo[q], hi[q] = min(lo[q], v0, v1), max(hi[q], v0, v1)
+            box[nd.get("name", "")] = (lo, hi)
+        for ch in nd.get("children", []):
+            walk(ch, t, sc)
+    for k in j["scenes"][j.get("scene", 0)]["nodes"]:
+        walk(k, [0.0] * 3, [1.0] * 3)
+    parts = [v for k, v in box.items() if not k.startswith(SKIP_CAR_OBJ_PREFIXES)]
+    lo = [min(v[0][q] for v in parts) for q in range(3)]
+    hi = [max(v[1][q] for v in parts) for q in range(3)]
+    chassis = box.get("Chassis_Body", (lo, hi))
+    half_w = max(-chassis[0][0], chassis[1][0])
+    if "Wheel_FL" in box and "Wheel_RL" in box:
+        fl, rl = box["Wheel_FL"], box["Wheel_RL"]
+        axle_f, axle_r = -(fl[0][2] + fl[1][2]) / 2, (rl[0][2] + rl[1][2]) / 2
+        track, tyre_front = abs(fl[0][0] + fl[1][0]) / 2, -fl[0][2]
+    else:                                   # no named wheels: typical overhangs
+        axle_f, axle_r, track = -lo[2] - 0.95, hi[2] - 1.0, half_w - 0.15
+        tyre_front = axle_f + 0.36
+    return {"front": -lo[2], "rear": hi[2], "half_w": half_w, "axle_f": axle_f, "axle_r": axle_r, "track": track,
+            "tyre_front": tyre_front, "height": hi[1] - lo[1]}
+
+
+def silhouette_template(name, mat):
+    """Lofted low-poly MultiMesh template from SILHOUETTES (Blender axes: nose +Y, tyres on Z = 0), on the same
+    UV/UV2/vertex-colour contract as car_template."""
+    s = SILHOUETTES[name]
+    L, hw, crown = s["L"], s["W"] / 2, s["crown"]
+    rough_p, metal_p, flag_p = PAINT_FINISH.get(name, DEFAULT_FINISH)
+    PAINT = ((1.0, 1.0, 1.0), rough_p, metal_p, flag_p)
+    GLASS = ((0.025, 0.032, 0.042), 0.06, 0.25, 0.0)
+    TRIM = ((0.045, 0.047, 0.052), 0.60, 0.05, 0.0)
+    TYRE = ((0.042, 0.044, 0.048), 0.82, 0.0, 0.0)
+    HUB = (tuple(s["hub"]), 0.30, 0.80, 0.0)
+    HEAD = ((0.88, 0.92, 0.96), 0.08, 0.05, 0.0)
+    TAIL = ((0.58, 0.03, 0.03), 0.10, 0.05, 0.0)
+    b = PropBatch()
+
+    def tri(p0, p1, p2, look, mtl):
+        p0, p1, p2 = (np.asarray(q, float) for q in (p0, p1, p2))
+        n = np.cross(p1 - p0, p2 - p0)
+        ln = np.linalg.norm(n)
+        if ln < 1e-9:
+            return
+        n /= ln
+        if n @ np.asarray(look, float) < 0:
+            p1, p2, n = p2, p1, -n
+        b.add([[p0, p1, p2]], [[n, n, n]], *mtl)
+
+    def quad(p0, p1, p2, p3, look, mtl):
+        tri(p0, p1, p2, look, mtl)
+        tri(p0, p2, p3, look, mtl)
+
+    rings, mids, flags = [], [], []
+    for t, zb, zl, zt, wb, wt, roof_glass, side_glass in s["stations"]:
+        y = L / 2 - t * L
+        cz = crown * min(1.0, max(0.0, zt - zl) / 0.3)
+        ring = [(-0.90 * wb * hw, zb), (-wb * hw, zb + 0.16), (-wb * hw, zl), (-wt * hw, zt), (0.0, zt + cz),
+                (wt * hw, zt), (wb * hw, zl), (wb * hw, zb + 0.16), (0.90 * wb * hw, zb)]
+        rings.append(np.array([[x, y, z] for x, z in ring]))
+        mids.append(np.array([0.0, y, (zb + zl) / 2]))
+        flags.append((roof_glass, side_glass))
+    n_e = len(rings[0])
+    for i in range(len(rings) - 1):
+        r0, r1 = rings[i], rings[i + 1]
+        roof_glass, side_glass = flags[i]
+        axis = (mids[i] + mids[i + 1]) / 2
+        for k in range(n_e):
+            k1 = (k + 1) % n_e
+            if k == n_e - 1:
+                mtl = TRIM                                             # underside
+            elif k in (2, 5):
+                mtl = GLASS if side_glass else PAINT
+            elif k in (3, 4):
+                mtl = GLASS if roof_glass else PAINT
+            else:
+                mtl = PAINT
+            face = (r0[k] + r0[k1] + r1[k1] + r1[k]) / 4
+            quad(r0[k], r0[k1], r1[k1], r1[k], face - axis, mtl)
+    for ring, look in ((rings[0], (0, 1, 0)), (rings[-1], (0, -1, 0))):
+        c = ring.mean(0)
+        for k in range(n_e):
+            tri(c, ring[k], ring[(k + 1) % n_e], look, PAINT)
+
+    def lamps(spec, station, y, look, mtl):
+        kind, zc, h = spec
+        _, _, _, _, wb, wt, _, _ = station
+        span = 0.78 * min(wb, wt) * hw
+        runs = [(-span, span)] if kind == "bar" else [(-span, -0.30 * span), (0.30 * span, span)]
+        for x0, x1 in runs:
+            quad((x0, y, zc - h / 2), (x1, y, zc - h / 2), (x1, y, zc + h / 2), (x0, y, zc + h / 2), look, mtl)
+    lamps(s["front_lamp"], s["stations"][0], L / 2 + 0.004, (0, 1, 0), HEAD)
+    lamps(s["rear_lamp"], s["stations"][-1], -L / 2 - 0.004, (0, -1, 0), TAIL)
+
+    r, seg = s["tyre"] / 2, 12
+    xc = hw + 0.015 - TYRE_W / 2
+    ang = [-math.pi / 2 + 2 * math.pi * i / seg for i in range(seg + 1)]
+    for yw in (s["axles"][0], -s["axles"][1]):
+        for sgn in (-1.0, 1.0):
+            xi, xo = sgn * (xc - TYRE_W / 2), sgn * (xc + TYRE_W / 2)
+            for a0, a1 in zip(ang, ang[1:]):
+                p = [(yw + rr * math.cos(a), r + rr * math.sin(a)) for rr in (r, 0.62 * r) for a in (a0, a1)]
+                am = (a0 + a1) / 2
+                quad((xi, *p[0]), (xo, *p[0]), (xo, *p[1]), (xi, *p[1]), (0, math.cos(am), math.sin(am)), TYRE)
+                quad((xo, *p[0]), (xo, *p[1]), (xo, *p[3]), (xo, *p[2]), (sgn, 0, 0), TYRE)          # sidewall
+                tri((xo, yw, r), (xo, *p[2]), (xo, *p[3]), (sgn, 0, 0), HUB)                      # aero cover
+    min_z = min(float(p[:, :, 2].min()) for p in b.pos)
+    assert abs(min_z) < 1e-6, f"{name}: tyres at z={min_z}"
+    return b.to_object(name, mat), b.count()
 
 
 def pole_template(mat):
@@ -1521,7 +1806,16 @@ def main():
         if i % 50 == 0:
             print(f"  lot {i}/{len(recs)}", flush=True)
 
-    # Parked cars: every lot gets a share, big lots less than proportionally
+    # Parked cars: every lot gets a share, big lots less than proportionally. Each car's model is picked here, so it
+    # is seated on its own wheelbase and track and kept clear of hero walls at its own length.
+    fleet = [(glb, nm, share) for glb, nm, share in CAR_MODELS if (ASSETS / glb).exists() or nm in SILHOUETTES]
+    for glb, nm, _ in CAR_MODELS:
+        if (ASSETS / glb).exists():
+            continue
+        print(f"  ! {glb} missing: " + ("lofted silhouette for " + nm if nm in SILHOUETTES else f"no {nm} in the fleet"))
+    W.car_geom = {nm: car_geometry(glb, nm) for glb, nm, _ in fleet}
+    names, shares = [nm for _, nm, _ in fleet], [share for _, _, share in fleet]
+    fallback = FALLBACK_CAR if FALLBACK_CAR in W.car_geom else names[0]
     rng = random.Random(1509)
     open_st = {id(l): [i for i, k in enumerate(l.kinds) if k == "std"] for l in lots}
     want = {id(l): len(open_st[id(l)]) ** 0.75 for l in lots if not l.rec["is_fred_meyer_hero"]}
@@ -1536,7 +1830,9 @@ def main():
         for i in pick:
             if len(l.cars) >= n:
                 break
-            l.park(i, rng)
+            model = rng.choices(names, shares)[0]
+            if not l.park(i, rng, model) and model != fallback:
+                l.park(i, rng, fallback)
         carry += n - len(l.cars)
 
     mat = atlas_material()
@@ -1552,17 +1848,20 @@ def main():
         hero.to_object("ParkingLots_FredMeyerHero", mat, tuple(o))
         tris["ParkingLots_FredMeyerHero"] = hero.count()
     pm = prop_material()
-    for glb, nm in CAR_MODELS:
-        tris[nm] = car_template(glb, nm, pm)[1]
+    for glb, nm, _ in fleet:
+        if (ASSETS / glb).exists():
+            tris[nm] = car_template(glb, nm, pm, PAINT_FINISH.get(nm, DEFAULT_FINISH))[1]
+        else:
+            tris[nm] = silhouette_template(nm, pm)[1]
     tris["LotLightPole"] = pole_template(pm)[1]
 
-    info = {"lots": [], "cars": [], "poles": [], "walk": []}
+    info = {"lots": [], "cars": [], "poles": [], "walk": [], "car_models": names}
     for l in lots:
         h = int(l.rec["is_fred_meyer_hero"])
         k = l.kinds
         info["lots"].append({"id": l.rec["id"], "name": l.rec["name"], "x": l.rec["x"], "z": l.rec["z"], "area": l.area,
                              "stalls": sum(q in ("std", "ada") for q in k), "ada": k.count("ada"), "cars": len(l.cars), "hero": h})
-        info["cars"] += [c + [h] for c in l.cars]
+        info["cars"] += [c[:6] + [h, c[6]] for c in l.cars]        # x, y, z, yaw, normal x, z, hero, model node
         for q in l.poles:
             w = l.wor(np.array(q))
             arm = np.array([0.0, 1.0]) @ l.R          # heads reach over the stalls on both sides
@@ -1609,6 +1908,26 @@ def report(lots, W, tris, skipped, info):
     print(f"slab - drawn terrain: min {dt.min():.3f}, median {np.median(dt):.3f}, max {dt.max():.3f} m; below {(dt < 0).sum()}/{len(dt)}")
     print(f"slab - road ribbons : min {dr.min():.3f}, median {np.median(dr):.3f} m; under 5 mm {(dr < 0.005).sum()}/{len(dr)}")
     print(f"slab - walk collider: p2 {np.percentile(dc, 2):.3f}, median {np.median(dc):.3f}, p98 {np.percentile(dc, 98):.3f} m")
+    mix = defaultdict(int)
+    for c in info["cars"]:
+        mix[c[7]] += 1
+    print("fleet", dict(sorted(mix.items(), key=lambda kv: -kv[1])), "| not parked:", dict(W.park_fail))
+    if W.seat:
+        fold, rise, shift = np.array(W.seat).T
+        print(f"seating: tyre off plane max {fold.max() * 1000:.1f} mm, slab under a bumper max {rise.max():+.3f} m "
+              f"(limit {BUMPER_CLEAR}), {int((shift > 0).sum())} long cars backed off the head by up to {shift.max():.2f} m")
+        assert fold.max() <= 0.012 and rise.max() <= BUMPER_CLEAR
+    # No stall, stop, pole or car may come near a V16 hero wall
+    stall_c = np.vstack([l.wor(np.array([[s["u"] + du, s["v"] + dv] for s in l.stalls for du in (0, STALL_W) for dv in (0, STALL_L)]))
+                         for l in lots if l.stalls] or [np.zeros((0, 2))])
+    pole_p = np.array([[p[0], -p[2]] for p in info["poles"]]).reshape(-1, 2)
+    car_p = np.array([[c[0], -c[2]] for c in info["cars"]]).reshape(-1, 2)
+    stop_p = np.vstack([l.wor(np.array(l.stops)) for l in lots if l.stops] or [np.zeros((0, 2))])
+    bad = {k: int(W.in_hero(p, pad).sum()) for k, p, pad in (("stall corners", stall_c, HERO_PAD - 0.01),
+                                                           ("poles", pole_p, HERO_PAD + POLE_REACH - 0.01),
+                                                           ("cars", car_p, HERO_PAD), ("wheel stops", stop_p, HERO_PAD))}
+    print(f"V16 heroes: {len(set(W.hero_ids))} specs, {len(W.hero)} footprints, removed {dict(W.hero_drops)}; inside +pad {bad}")
+    assert not any(bad.values()), bad
     for k, v in tris.items():
         print(f"   {k:<28}{v:>8,} tris")
     lot_keys = [k for k in tris if k.startswith("ParkingLots_Chunk")]

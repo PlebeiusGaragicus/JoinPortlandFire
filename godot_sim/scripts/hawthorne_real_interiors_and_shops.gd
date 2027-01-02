@@ -1541,7 +1541,6 @@ func _fill_records(s: Dictionary, w: float, d: float, h: float) -> void:
 func open_shells(world_root: Node, streamer: CollisionStreamer = null) -> Dictionary:
 	var res := {"shells_cut": 0, "triangles_cut": 0, "colliders_opened": 0}
 	if suite_info.is_empty():
-		push_warning("HawthorneRealBusinesses.open_shells: call setup() first")
 		return res
 	var cut_suites: Dictionary = {}
 	if world_root != null:
