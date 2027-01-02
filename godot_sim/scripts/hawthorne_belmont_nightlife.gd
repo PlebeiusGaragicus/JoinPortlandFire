@@ -14,7 +14,15 @@ extends Node3D
 
 const INSTANCES_PATH: String = "res://data/sim_v4_instances.json"
 const CHUNK_SIZE: float = 80.0
-const CULL_DIST: float = 360.0
+# Render tiers: [node name suffix, visibility_range_end]. Ranges are measured to the middle of an 80 m cell.
+const TIER_DETAIL: int = 0               # patio posts & wires, A-frame boards
+const TIER_STREET: int = 1               # awnings, storefront signs, painted cabinets
+const TIER_LANDMARK: int = 2             # Bagdad marquee, Station 9 address marquee & beacons
+const TIERS: Array = [["_Detail", 115.0], ["", 190.0], ["_Landmark", 360.0]]
+const EDISON_CULL: float = 115.0
+const EDISON_NIGHT_MIN: float = 0.05     # below this night_factor the Edison bulbs are not drawn at all
+const HERO_PAD_M: float = 1.5            # keeps plazas and stairs in front of the hero landmarks clear
+const HERO_CELL_M: float = 64.0
 const ENERGY_DAY: float = 0.65
 const ENERGY_NIGHT: float = 4.2
 const RAMP_INTERVAL: float = 0.5
@@ -86,8 +94,10 @@ var _rects: Array = []                    # building footprints: {c, u, v, hu, h
 var _facades: Array = []                  # street-facing building fronts
 var _bays: Array = []                     # one per verified shop: a copy of its facade with own pos/width + "shop"
 
-# Batching: chunk key -> {"origin": Vector3, "surf": {Material: SurfaceTool}, "bulbs": [], "chase": []}
+# Batching: chunk key -> {"origin": Vector3, "surf": {tier: {Material: SurfaceTool}}, "bulbs": [], "chase": []}
 var _chunks: Dictionary = {}
+var _tier: int = TIER_STREET              # render tier that _surface() currently adds to
+var _edison_nodes: Array[MultiMeshInstance3D] = []
 var _text_cache: Dictionary = {}
 var _paint_mat: StandardMaterial3D
 var _chalk_mat: StandardMaterial3D
@@ -99,6 +109,8 @@ var _light_peaks: Array[float] = []
 
 var _tick: float = 0.0
 var _last_ramp: float = -1.0
+
+static var _hero_cells: Dictionary = {}   # Vector2i (HERO_CELL_M) -> Array[Rect2], padded; see hero_blocks()
 
 
 func setup(wd: WorldData, wx: WeatherLightingController, instances_dict: Dictionary = {}) -> void:
@@ -118,7 +130,7 @@ func setup(wd: WorldData, wx: WeatherLightingController, instances_dict: Diction
 	_collect_lanes()
 	_collect_footprints(inst)
 	for key: String in ["facades", "awnings", "fascia_signs", "window_signs", "blade_signs",
-			"patio_zones", "edison_bulbs", "marquee_bulbs", "cabinets", "aframes",
+			"patio_zones", "edison_bulbs", "marquee_bulbs", "cabinets", "aframes", "hero_skipped",
 			"hawthorne_facades", "belmont_facades"]:
 		stats[key] = 0
 
@@ -126,20 +138,23 @@ func setup(wd: WorldData, wx: WeatherLightingController, instances_dict: Diction
 	_assign_shops("Belmont", BELMONT_SHOPS)
 	if include_hawthorne_storefronts:
 		_assign_shops("Hawthorne", _hawthorne_rows())
+	_tier = TIER_STREET
 	_build_storefronts()
-	_build_bagdad()
-	_build_patios()
 	_build_cabinets()
+	_tier = TIER_DETAIL
+	_build_patios()
 	_build_aframes()
+	_tier = TIER_LANDMARK
+	_build_bagdad()
 	_build_station9_marquee()
 	_commit_chunks()
 	_apply_ramp(true)
 
-	print("  HawthorneBelmontNightlife: %d storefronts (%d Hawthorne, %d Belmont) | %d awnings, %d fascia + %d window + %d blade signs | %d patios, %d Edison bulbs, %d marquee bulbs | %d cabinets, %d A-frames | %d chunks" % [
+	print("  HawthorneBelmontNightlife: %d storefronts (%d Hawthorne, %d Belmont) | %d awnings, %d fascia + %d window + %d blade signs | %d patios, %d Edison bulbs, %d marquee bulbs | %d cabinets, %d A-frames | %d props kept off hero landmarks | %d chunks" % [
 		stats["facades"], stats["hawthorne_facades"], stats["belmont_facades"], stats["awnings"],
 		stats["fascia_signs"], stats["window_signs"], stats["blade_signs"], stats["patio_zones"],
 		stats["edison_bulbs"], stats["marquee_bulbs"], stats["cabinets"], stats["aframes"],
-		_chunks.size()])
+		stats["hero_skipped"], _chunks.size()])
 
 
 func _process(delta: float) -> void:
@@ -165,6 +180,51 @@ func _apply_ramp(force: bool) -> void:
 	for i in range(_lights.size()):
 		_lights[i].light_energy = _light_peaks[i] * k
 		_lights[i].visible = k > 0.02
+	for node in _edison_nodes:
+		node.visible = k >= EDISON_NIGHT_MIN
+
+
+# =============================================================================
+# HERO LANDMARK KEEP-OUT (also used by BelmontDivisionLife & PortlandBinsAndDumpsters)
+# =============================================================================
+
+## True when `area` (world XZ) reaches into the footprint of any V16 hero landmark, grown by HERO_PAD_M.
+## A zero-size Rect2 tests a point.
+static func hero_blocks(area: Rect2) -> bool:
+	if _hero_cells.is_empty():
+		_index_heroes()
+	for cx in range(floori(area.position.x / HERO_CELL_M), floori(area.end.x / HERO_CELL_M) + 1):
+		for cz in range(floori(area.position.y / HERO_CELL_M), floori(area.end.y / HERO_CELL_M) + 1):
+			for rect: Rect2 in _hero_cells.get(Vector2i(cx, cz), []):
+				if rect.intersects(area):
+					return true
+	return false
+
+
+## Square footprint of the given half size around `p`, for hero_blocks().
+static func footprint(p: Vector2, half: float) -> Rect2:
+	return Rect2(p, Vector2.ZERO).grow(half)
+
+
+## Hashes every shell_cut / shell_cuts rect of the heroes whose GLB is on disk (the others keep their old building).
+static func _index_heroes() -> void:
+	for spec: Dictionary in PortlandV16HeroLandmarks.HERO_SPECS:
+		if not ResourceLoader.exists(String(spec.get("glb", ""))):
+			continue
+		var cuts: Array = []
+		cuts.append_array(spec.get("shell_cuts", []))
+		if spec.has("shell_cut") and not cuts.has(spec["shell_cut"]):
+			cuts.append(spec["shell_cut"])
+		for cut: Rect2 in cuts:
+			if cut.size.x <= 0.0 or cut.size.y <= 0.0:
+				continue
+			var rect := cut.grow(HERO_PAD_M)
+			for cx in range(floori(rect.position.x / HERO_CELL_M), floori(rect.end.x / HERO_CELL_M) + 1):
+				for cz in range(floori(rect.position.y / HERO_CELL_M), floori(rect.end.y / HERO_CELL_M) + 1):
+					var key := Vector2i(cx, cz)
+					if not _hero_cells.has(key):
+						_hero_cells[key] = []
+					(_hero_cells[key] as Array).append(rect)
 
 
 # =============================================================================
@@ -418,7 +478,10 @@ func _chunk(p: Vector3) -> Dictionary:
 
 
 func _surface(chunk: Dictionary, mat: Material) -> SurfaceTool:
-	var surf: Dictionary = chunk["surf"]
+	var tiers: Dictionary = chunk["surf"]
+	if not tiers.has(_tier):
+		tiers[_tier] = {}
+	var surf: Dictionary = tiers[_tier]
 	if not surf.has(mat):
 		var st := SurfaceTool.new()
 		st.begin(Mesh.PRIMITIVE_TRIANGLES)
@@ -522,22 +585,25 @@ func _commit_chunks() -> void:
 	for key: Vector2i in _chunks:
 		var chunk: Dictionary = _chunks[key]
 		var origin: Vector3 = chunk["origin"]
-		var surf: Dictionary = chunk["surf"]
-		if not surf.is_empty():
+		var tiers: Dictionary = chunk["surf"]
+		for tier: int in tiers:
+			var surf: Dictionary = tiers[tier]
 			var mesh := ArrayMesh.new()
 			for mat: Material in surf:
 				var st: SurfaceTool = surf[mat]
 				st.set_material(mat)
 				st.commit(mesh)
 			var mi := MeshInstance3D.new()
-			mi.name = "Corridor_%d_%d" % [key.x, key.y]
+			mi.name = "Corridor_%d_%d%s" % [key.x, key.y, TIERS[tier][0]]
 			mi.mesh = mesh
 			mi.position = origin
-			_configure(mi)
+			_configure(mi, TIERS[tier][1])
 			add_child(mi)
-		_add_multimesh("Edison_%d_%d" % [key.x, key.y], edison, origin, chunk["bulbs"], false)
-		_add_multimesh("Chase_%d_%d" % [key.x, key.y], marquee, origin, chunk["chase"], true)
-		surf.clear()
+		var bulbs := _add_multimesh("Edison_%d_%d" % [key.x, key.y], edison, origin, chunk["bulbs"], false, EDISON_CULL)
+		if bulbs != null:
+			_edison_nodes.append(bulbs)
+		_add_multimesh("Chase_%d_%d" % [key.x, key.y], marquee, origin, chunk["chase"], true, TIERS[TIER_LANDMARK][1])
+		tiers.clear()
 	_text_cache.clear()
 
 
@@ -553,9 +619,9 @@ func _edison_material() -> StandardMaterial3D:
 	return m
 
 
-func _add_multimesh(node_name: String, mesh: Mesh, origin: Vector3, items: Array, custom: bool) -> void:
+func _add_multimesh(node_name: String, mesh: Mesh, origin: Vector3, items: Array, custom: bool, cull: float) -> MultiMeshInstance3D:
 	if items.is_empty():
-		return
+		return null
 	var mm := MultiMesh.new()
 	mm.transform_format = MultiMesh.TRANSFORM_3D
 	mm.use_custom_data = custom
@@ -570,13 +636,14 @@ func _add_multimesh(node_name: String, mesh: Mesh, origin: Vector3, items: Array
 	mmi.name = node_name
 	mmi.multimesh = mm
 	mmi.position = origin
-	_configure(mmi)
+	_configure(mmi, cull)
 	add_child(mmi)
+	return mmi
 
 
-func _configure(gi: GeometryInstance3D) -> void:
+func _configure(gi: GeometryInstance3D, cull: float) -> void:
 	gi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-	gi.visibility_range_end = CULL_DIST
+	gi.visibility_range_end = cull
 	gi.visibility_range_end_margin = 12.0
 
 
@@ -668,6 +735,9 @@ func _build_storefronts() -> void:
 	for f: Dictionary in _bays:
 		if not bagdad.is_empty() and _facades[f["facade"]] == bagdad:
 			continue      # the marquee is its sign
+		if hero_blocks(footprint(f["pos"], 0.0)):
+			stats["hero_skipped"] += 1
+			continue      # the landmark brings its own storefront
 		stats["facades"] += 1
 		if f["street"] == "Hawthorne":
 			stats["hawthorne_facades"] += 1
@@ -679,7 +749,16 @@ func _build_storefronts() -> void:
 		var w := clampf(float(f["width"]) - 0.6, 3.0, 8.5)
 		var headroom: float = float(f["top"]) - float(f["ground"])
 
-		_build_awning(frame, minf(w, 6.2), shop[4])
+		var aw := minf(w, 6.2) * 0.5
+		var wall := frame * Vector3(-aw, 0.0, 0.0)
+		var awning := Rect2(wall.x, wall.z, 0.0, 0.0)
+		for corner: Vector3 in [Vector3(aw, 0.0, 0.0), Vector3(-aw, 0.0, 1.15), Vector3(aw, 0.0, 1.15)]:
+			var at := frame * corner
+			awning = awning.expand(Vector2(at.x, at.z))
+		if hero_blocks(awning):
+			stats["hero_skipped"] += 1
+		else:
+			_build_awning(frame, aw * 2.0, shop[4])
 		if shop[1] != "":
 			_build_window_sign(frame * Transform3D(Basis(), Vector3(-w * 0.22, 1.78, 0.07)), shop[1], shop[3])
 		if headroom >= 3.75:
@@ -794,6 +873,9 @@ func _build_patios() -> void:
 		var chosen: Array = []
 		var pool: Array = _facades.filter(func(f: Dictionary) -> bool:
 			return f["street"] == street and f != bagdad and float(f["gap"]) >= 8.2)
+		var all_fronts := pool.size()
+		pool = pool.filter(func(f: Dictionary) -> bool: return not hero_blocks(_patio_layout(f)["area"]))
+		stats["hero_skipped"] += all_fronts - pool.size()
 		# Spread patios out first, then relax the spacing until the quota is met
 		for spacing: float in [55.0, 32.0, 16.0]:
 			for f: Dictionary in pool:
@@ -815,18 +897,29 @@ func _build_patios() -> void:
 			_build_patio(f)
 
 
-func _build_patio(f: Dictionary) -> void:
-	var street: String = f["street"]
+## Where the patio in front of facade `f` stands: curb row, wall row (also as an offset from the centerline), XZ area.
+func _patio_layout(f: Dictionary) -> Dictionary:
 	var side: float = f["side"]
 	var p: Vector2 = f["pos"]
 	var length := clampf(float(f["width"]), 8.0, 13.0)
-	var half := length * 0.5
-	if absf(p.x - _chavez_x_at(p.y)) < CHAVEZ_KEEPOUT + half:
-		return
-	var cz := _center_z(street, p.x)
+	var cz := _center_z(f["street"], p.x)
 	var outer_z := cz + side * (CURB_HALF + 0.9)
 	var inner_off := clampf(float(f["gap"]) - 0.12, CURB_HALF + 2.1, CURB_HALF + 4.8)
 	var inner_z := cz + side * inner_off
+	return {"length": length, "outer_z": outer_z, "inner_off": inner_off, "inner_z": inner_z,
+			"area": Rect2(p.x - length * 0.5, minf(outer_z, inner_z), length, absf(inner_z - outer_z))}
+
+
+func _build_patio(f: Dictionary) -> void:
+	var p: Vector2 = f["pos"]
+	var plan := _patio_layout(f)
+	var length: float = plan["length"]
+	var half := length * 0.5
+	if absf(p.x - _chavez_x_at(p.y)) < CHAVEZ_KEEPOUT + half:
+		return
+	var outer_z: float = plan["outer_z"]
+	var inner_off: float = plan["inner_off"]
+	var inner_z: float = plan["inner_z"]
 	var wire := Color(0.06, 0.055, 0.05)
 	var bays := maxi(3, int(round(length / 2.6)))
 	var step := length / float(bays)
@@ -921,6 +1014,9 @@ func _build_cabinets() -> void:
 	for i in range(spots.size()):
 		var p: Vector2 = spots[i][0]
 		var n: Vector2 = spots[i][1]
+		if hero_blocks(footprint(p, 0.5)):
+			stats["hero_skipped"] += 1
+			continue
 		_build_cabinet(p, Vector3(n.x, 0.0, n.y), i)
 
 
@@ -976,6 +1072,9 @@ func _build_aframes() -> void:
 		var f: Dictionary = _bays[i]
 		var x := (f["pos"] as Vector2).x + (1.7 if i % 2 == 0 else -1.7)
 		var z := _center_z(f["street"], x) + float(f["side"]) * (CURB_HALF + 1.75)
+		if hero_blocks(footprint(Vector2(x, z), 0.45)):
+			stats["hero_skipped"] += 1
+			continue
 		_build_aframe(Vector2(x, z), i, String(f["shop"][0]).replace(" ", "\n"))
 
 

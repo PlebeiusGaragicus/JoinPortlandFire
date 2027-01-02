@@ -70,10 +70,19 @@ const WALL_EDGE_M: float = 0.35
 
 const TRANSFORMER_EVERY: int = 4
 # Godot measures visibility ranges to the centre of a node's AABB, so each limit adds half the chunk's diagonal
-const WIRE_CHUNK_M: float = 160.0
-const HW_CHUNK_M: float = 260.0
-const WIRE_CULL_M: float = 175.0 + WIRE_CHUNK_M * 0.71
-const HW_CULL_M: float = 185.0 + HW_CHUNK_M * 0.71
+# Chunk size and visibility_range_end by category. A range is measured to the middle of the chunk, so what is small on screen
+# sits in small chunks: everything stays drawn out to at least (cull - chunk * 0.71) from the camera.
+# The wooden poles themselves are MM_PGE_PowerPoles in multimesh_world.gd.
+const WIRE_CHUNK_M: float = 160.0         # feeders
+const WIRE_CULL_M: float = 240.0
+const DROP_CHUNK_M: float = 96.0          # service drops
+const DROP_CULL_M: float = 130.0
+const HW_CHUNK_M: float = 128.0           # transformers, crossarms, telecom splices
+const HW_CULL_M: float = 185.0
+const SMALL_HW_CHUNK_M: float = 96.0      # weatherheads, spool insulators
+const SMALL_HW_CULL_M: float = 130.0
+const SMALL_HW: Array[String] = ["Weatherheads", "SpoolInsulators"]
+const DOWNED_CULL_M: float = 290.0        # a live wire on the ground is a hazard, and there are never more than MAX_DOWNED
 const POLE_CELL_M: float = 48.0
 const BLDG_CELL_M: float = 32.0
 const WIRE_CELL_M: float = 16.0
@@ -163,7 +172,7 @@ var _lane_grid: Dictionary = {}              # Vector2i -> Array of street centr
 
 var _wire_spans: Array[WireSpan] = []
 var _wire_cells: Dictionary = {}             # Vector2i -> PackedInt32Array of span ids
-var _chunks: Dictionary = {}                 # Vector2i -> WireChunk
+var _chunks: Dictionary = {}                 # Vector3i(x, z, 1 for service drops) -> WireChunk
 var _mast_xf: Array[Transform3D] = []
 var _spool_xf: Array[Transform3D] = []
 
@@ -178,7 +187,7 @@ var _sweeps: Array[Dictionary] = []          # last pose of each falling tree
 var _downed: Array[DownedLine] = []
 var _next_line_id: int = 1
 var _pole_down: Dictionary = {}              # pole index -> true once a vehicle has sheared it
-var _hw_sets: Array[Dictionary] = []         # {"cell", "mm", "list", "centre"}: every batch of pole hardware, so one pole's can be taken off
+var _hw_sets: Array[Dictionary] = []         # {"cell", "size", "mm", "list", "centre"}: every batch of pole hardware, so one pole's can be taken off
 var _hw_hidden: Array[Array] = []            # [MultiMesh, instance, its transform] of the hardware that fell with a pole
 var _oil_slicks: Array[MeshInstance3D] = []
 var _active_arcs: int = 0
@@ -324,7 +333,7 @@ func setup(wd: WorldData, wx: WeatherLightingController = null, instances_data: 
     var buck_arms: Dictionary = {}
     _build_feeders(buck_arms)
     _build_service_drops()
-    for key: Vector2i in _chunks:
+    for key: Vector3i in _chunks:
         _install_chunk(key, _chunks[key])
     _build_hardware(buck_arms)
     _build_audio()
@@ -706,10 +715,12 @@ func _add_span(s: WireSpan) -> void:
     s.id = _wire_spans.size()
     _wire_spans.append(s)
     var mid := (s.p0 + s.p1) * 0.5
-    var key := _cell(mid.x, mid.z, WIRE_CHUNK_M)
+    var size := DROP_CHUNK_M if s.is_drop else WIRE_CHUNK_M
+    var cell := _cell(mid.x, mid.z, size)
+    var key := Vector3i(cell.x, cell.y, 1 if s.is_drop else 0)
     if not _chunks.has(key):
         var fresh := WireChunk.new()
-        fresh.origin = Vector3((key.x + 0.5) * WIRE_CHUNK_M, mid.y, (key.y + 0.5) * WIRE_CHUNK_M)
+        fresh.origin = Vector3((cell.x + 0.5) * size, mid.y, (cell.y + 0.5) * size)
         _chunks[key] = fresh
     var chunk: WireChunk = _chunks[key]
     s.mesh_ref = chunk
@@ -751,15 +762,15 @@ static func _emit_catenary(chunk: WireChunk, p0: Vector3, p1: Vector3, sag: floa
         v += 3
 
 
-func _install_chunk(key: Vector2i, chunk: WireChunk) -> void:
+func _install_chunk(key: Vector3i, chunk: WireChunk) -> void:
     chunk.live = chunk.verts.duplicate()
     chunk.node = MeshInstance3D.new()
-    chunk.node.name = "Wires_%d_%d" % [key.x, key.y]
+    chunk.node.name = "%s_%d_%d" % ["Drops" if key.z == 1 else "Wires", key.x, key.y]
     chunk.node.mesh = ArrayMesh.new()
     chunk.node.material_override = _wire_mat
     chunk.node.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-    chunk.node.visibility_range_end = WIRE_CULL_M
-    chunk.node.visibility_range_end_margin = 20.0
+    chunk.node.visibility_range_end = DROP_CULL_M if key.z == 1 else WIRE_CULL_M
+    chunk.node.visibility_range_end_margin = 12.0 if key.z == 1 else 20.0
     chunk.node.position = chunk.origin
     chunk.commit()
     _wire_root.add_child(chunk.node)
@@ -999,15 +1010,17 @@ func _spool_mesh() -> Mesh:
 func _add_hardware(label: String, mesh: Mesh, xforms: Array[Transform3D]) -> void:
     if mesh == null:
         return
+    var small := label in SMALL_HW
+    var size := SMALL_HW_CHUNK_M if small else HW_CHUNK_M
     var cells: Dictionary = {}
     for xf in xforms:
-        var key := _cell(xf.origin.x, xf.origin.z, HW_CHUNK_M)
+        var key := _cell(xf.origin.x, xf.origin.z, size)
         if not cells.has(key):
             cells[key] = []
         (cells[key] as Array).append(xf)
     for key: Vector2i in cells:
         var list: Array = cells[key]
-        var centre := Vector3((key.x + 0.5) * HW_CHUNK_M, (list[0] as Transform3D).origin.y, (key.y + 0.5) * HW_CHUNK_M)
+        var centre := Vector3((key.x + 0.5) * size, (list[0] as Transform3D).origin.y, (key.y + 0.5) * size)
         var mm := MultiMesh.new()
         mm.transform_format = MultiMesh.TRANSFORM_3D
         mm.mesh = mesh
@@ -1015,14 +1028,14 @@ func _add_hardware(label: String, mesh: Mesh, xforms: Array[Transform3D]) -> voi
         for i in range(list.size()):
             mm.set_instance_transform(i, (list[i] as Transform3D).translated(-centre))
         if label != "Weatherheads":                      # those are on the houses
-            _hw_sets.append({"cell": key, "mm": mm, "list": list, "centre": centre})
+            _hw_sets.append({"cell": key, "size": size, "mm": mm, "list": list, "centre": centre})
         var mmi := MultiMeshInstance3D.new()
         mmi.name = "%s_%d_%d" % [label, key.x, key.y]
         mmi.multimesh = mm
         mmi.position = centre
         mmi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-        mmi.visibility_range_end = HW_CULL_M
-        mmi.visibility_range_end_margin = 16.0
+        mmi.visibility_range_end = SMALL_HW_CULL_M if small else HW_CULL_M
+        mmi.visibility_range_end_margin = 12.0 if small else 16.0
         _hw_root.add_child(mmi)
 
 
@@ -1416,7 +1429,7 @@ func _spawn_downed(anchor: Vector3, landing: Vector3, s: WireSpan, cause: String
     dl.mesh_node.mesh = ArrayMesh.new()
     dl.mesh_node.material_override = _wire_mat_hv
     dl.mesh_node.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-    dl.mesh_node.visibility_range_end = WIRE_CULL_M
+    dl.mesh_node.visibility_range_end = DOWNED_CULL_M
     add_child(dl.mesh_node)
     if energized:
         dl.scorch = _ground_patch(landing, 0.95 if s.is_primary else 0.55, Color(0.015, 0.014, 0.013), false)
@@ -1788,9 +1801,9 @@ func shear_pole(pole_pos: Vector3, dir: Vector3, speed: float) -> Dictionary:
 ## Hides the crossarms, transformer can and insulators bolted to the pole at `foot`. Returns [[Mesh, world Transform3D], ...].
 func _strip_hardware(foot: Vector3) -> Array:
     var off: Array = []
-    var cell := _cell(foot.x, foot.z, HW_CHUNK_M)
     for hw in _hw_sets:
         var c: Vector2i = hw["cell"]
+        var cell := _cell(foot.x, foot.z, hw["size"])
         if absi(c.x - cell.x) > 1 or absi(c.y - cell.y) > 1:
             continue
         var list: Array = hw["list"]

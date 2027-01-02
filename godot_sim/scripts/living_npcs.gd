@@ -27,7 +27,7 @@ const SHADOW_DIST := 45.0
 const ANIM_DIST := 110.0
 const CULL_DIST := 210.0
 const HIDE_DIST := 228.0              # past the fade-out band the whole character is switched off
-const SKEL_SHADOW_DIST := 36.0        # V15 Skeleton3D shadow casting distance
+const SKEL_SHADOW_DIST := 26.0        # V15 Skeleton3D shadow casting distance
 const SKEL_NEAR_DIST := 58.0          # V15 Skeleton3D full-rate animation distance
 const SKEL_CULL_DIST := 135.0         # V15 Skeleton3D smooth LOD fade & cull distance (45-60 FPS budget)
 const SKEL_HIDE_DIST := 148.0
@@ -40,6 +40,11 @@ const SKEL_LOD1_DIST := 58.0          # 15 Hz tier boundary
 const SKEL_LOD2_DIST := 92.0          # 6 Hz tier boundary (past this: pivot hidden, AnimationPlayer stopped)
 const SKEL_LOD1_STRIDE := 4
 const SKEL_LOD2_STRIDE := 10
+# Citizens behind the camera keep walking at their own cadence, only their pose waits. The time it skips is saved up in
+# CityNPC.pose_dt and played on the next pose, so a clip is never out of step when the camera turns round.
+const POSE_BEHIND_DIST := 18.0        # nearer than this the pose is always kept up (shadows, mirrors)
+const POSE_BEHIND_M := -0.15          # metres along the view direction; less is behind the camera
+const POSE_BEHIND_STRIDE := 8
 const ANIM_BLEND_SEC := 0.22          # fluid AnimationPlayer crossfade blend duration
 const MAX_ACTIVE_RAGDOLLS := 6        # strict simultaneous active Jolt ragdoll cap
 const SPINE_SHARE: Array[float] = [0.14, 0.18, 0.28, 0.40]      # Spine, Chest, Neck, Head: parts of one bend, so they sum to 1
@@ -213,6 +218,10 @@ const HEAD_STYLES := [
 	["Beanie", 0.13, 0.21], ["Cap", 0.07, 0.15],
 ]
 const MOTION_CLIPS_JSON := "res://assets_v4/npc_motion_clips.json"
+## The clips as baked by ensure_motion_library(), and what they were baked from. Safe to delete; made again when stale.
+const CLIP_CACHE_RES := "user://v17_npc_clips_v1.res"
+const CLIP_CACHE_META := "user://v17_npc_clips_v1.meta"
+const CLIP_CACHE_FORMAT := 1          # raise this when the baking code changes what it makes of the same JSON
 ## Ground speed (m/s) at which a clip's feet do not slide. move_speed_mps in the JSON wins over these.
 const CLIP_SPEEDS := {
 	"walk_casual": 1.35, "walk_phone": 1.05, "jog": 3.05, "flee_sprint": 5.2,
@@ -614,6 +623,7 @@ class CityNPC:
 	# V15-NPC-NIGHT-PERF-FIX distance-tiered skel LOD state (past SKEL_LOD2_DIST pivot is hidden &
 	# AnimationPlayer paused; this flag makes the show/hide transition idempotent once per boundary cross)
 	var skel_far_hidden: bool = false
+	var pose_dt: float = 0.0                # time the pose is behind, see POSE_BEHIND_DIST
 	# V16 kinetic trauma
 	var trauma: TraumaState = null          # set = hurt, and stepped by _step_trauma()
 	var trauma_extra: bool = false          # made for a bus crash, and removed with it
@@ -1146,12 +1156,17 @@ func ensure_motion_library() -> AnimationLibrary:
 	## Parses res://assets_v4/npc_motion_clips.json ONCE into a shared Godot AnimationLibrary with every clip in it
 	## (Animation.TYPE_ROTATION_3D tracks for all 19 bones + Pelvis TYPE_POSITION_3D root motion track). Each clip has its own
 	## frame rate: sparse 30 FPS keys are interpolated cubically, dense 60 FPS keys by slerp, which looks the same & costs less.
+	## The result is kept in CLIP_CACHE_RES, and read back from there for as long as the JSON stays the same.
 	if _motion_lib != null:
 		return _motion_lib
 	_motion_lib = AnimationLibrary.new()
 	_loaded_clip_names = PackedStringArray()
 	if not FileAccess.file_exists(MOTION_CLIPS_JSON):
 		push_warning("LivingCityNPCManager: %s is missing." % MOTION_CLIPS_JSON)
+		return _motion_lib
+	var t0 := Time.get_ticks_usec()
+	if _load_clip_cache():
+		print("  NPC motion clips: %d from cache in %.0f ms" % [_loaded_clip_names.size(), (Time.get_ticks_usec() - t0) / 1000.0])
 		return _motion_lib
 	var parsed: Variant = JSON.parse_string(FileAccess.get_file_as_string(MOTION_CLIPS_JSON))
 	if typeof(parsed) != TYPE_DICTIONARY:
@@ -1247,7 +1262,86 @@ func ensure_motion_library() -> AnimationLibrary:
 	var rain := _clip_pose("walk_umbrella_rain", 0.0)
 	if rain.has("Forearm_L") and rain.has("Forearm_R"):
 		_umbrella_clip_side = "_L" if (rain["Forearm_L"] as Quaternion).get_angle() > (rain["Forearm_R"] as Quaternion).get_angle() else "_R"
+	print("  NPC motion clips: %d baked from JSON in %.0f ms" % [_loaded_clip_names.size(), (Time.get_ticks_usec() - t0) / 1000.0])
+	_save_clip_cache()
 	return _motion_lib
+
+
+func _load_clip_cache() -> bool:
+	## Fills everything ensure_motion_library() makes of the JSON from the cache. False, with nothing touched, when there is no
+	## cache, or it belongs to another JSON, engine or version of the baking code.
+	if not FileAccess.file_exists(CLIP_CACHE_META) or not FileAccess.file_exists(CLIP_CACHE_RES):
+		return false
+	var f := FileAccess.open(CLIP_CACHE_META, FileAccess.READ)
+	if f == null or f.get_length() < 8:
+		return false
+	var stored: Variant = f.get_var()
+	f.close()
+	if not stored is Dictionary:
+		return false
+	var meta: Dictionary = stored
+	if int(meta.get("format", -1)) != CLIP_CACHE_FORMAT or str(meta.get("engine", "")) != str(Engine.get_version_info()["string"]):
+		return false
+	if int(meta.get("json_size", -1)) != _file_size(MOTION_CLIPS_JSON) or int(meta.get("res_size", -1)) != _file_size(CLIP_CACHE_RES):
+		return false
+	# Inside an exported game files have no time (0), and a fresh checkout changes it: then the contents decide.
+	var mtime := int(FileAccess.get_modified_time(MOTION_CLIPS_JSON))
+	if (mtime == 0 or mtime != int(meta.get("json_mtime", 0))) and str(meta.get("json_md5", "")) != FileAccess.get_md5(MOTION_CLIPS_JSON):
+		return false
+	for key: String in ["clip_speed", "clip_strides", "held_arms"]:
+		if not meta.get(key) is Dictionary:
+			return false
+	if not meta.get("clip_names") is PackedStringArray or not meta.get("pelvis_rest") is Vector3:
+		return false
+	var names: PackedStringArray = meta["clip_names"]
+	var lib := ResourceLoader.load(CLIP_CACHE_RES, "AnimationLibrary", ResourceLoader.CACHE_MODE_IGNORE) as AnimationLibrary
+	if lib == null or names.is_empty() or lib.get_animation_list().size() != names.size():
+		return false
+	for clip_name in names:
+		if not lib.has_animation(clip_name) or lib.get_animation(clip_name).get_track_count() < CITIZEN_BONES.size():
+			return false
+	_motion_lib = lib
+	_loaded_clip_names = names
+	_clip_speed = meta["clip_speed"]
+	_clip_strides = meta["clip_strides"]
+	_held_arms = meta["held_arms"]
+	_umbrella_clip_side = str(meta.get("umbrella_clip_side", ""))
+	_pelvis_rest = meta["pelvis_rest"]
+	return true
+
+
+func _save_clip_cache() -> void:
+	## The meta file goes first and comes back last, so one that exists always has a complete library beside it. Without a
+	## writable user:// the JSON is simply baked again next time.
+	if _loaded_clip_names.is_empty():
+		return
+	if FileAccess.file_exists(CLIP_CACHE_META):
+		DirAccess.remove_absolute(CLIP_CACHE_META)
+	if ResourceSaver.save(_motion_lib, CLIP_CACHE_RES) != OK:
+		return
+	var f := FileAccess.open(CLIP_CACHE_META, FileAccess.WRITE)
+	if f == null:
+		return
+	f.store_var({
+		"format": CLIP_CACHE_FORMAT,
+		"engine": str(Engine.get_version_info()["string"]),
+		"json_size": _file_size(MOTION_CLIPS_JSON),
+		"json_mtime": int(FileAccess.get_modified_time(MOTION_CLIPS_JSON)),
+		"json_md5": FileAccess.get_md5(MOTION_CLIPS_JSON),
+		"res_size": _file_size(CLIP_CACHE_RES),
+		"clip_names": _loaded_clip_names,
+		"clip_speed": _clip_speed,
+		"clip_strides": _clip_strides,
+		"held_arms": _held_arms,
+		"umbrella_clip_side": _umbrella_clip_side,
+		"pelvis_rest": _pelvis_rest,
+	})
+	f.close()
+
+
+func _file_size(path: String) -> int:
+	var f := FileAccess.open(path, FileAccess.READ)
+	return int(f.get_length()) if f != null else -1
 
 
 func _pick_clip(preferred: String, fallback: String) -> String:
@@ -2767,6 +2861,7 @@ func _physics_process(delta: float) -> void:
 	_refresh_pet_senses(eye, cam != null)
 	const SENSE_R2 := CODE3_SENSE_RADIUS * CODE3_SENSE_RADIUS
 	var has_cam := cam != null
+	var cam_fwd: Vector3 = -cam.global_basis.z if has_cam else Vector3.ZERO
 	_step_incidents(delta, eye, has_cam)
 	for i in range(npcs.size()):
 		var n := npcs[i]
@@ -2866,7 +2961,13 @@ func _physics_process(delta: float) -> void:
 		# and the early-out above short-circuits. Non-skeleton dummies keep the old half-rate pose at tier 1.
 		if is_skel:
 			if not n.skel_far_hidden:
-				_update_skeleton_animation(n, dt, d2_eye if has_cam else INF)
+				var unseen := has_cam and n.dive_timer <= 0.0 and d2_eye > POSE_BEHIND_DIST * POSE_BEHIND_DIST \
+					and cam_fwd.dot(npos - eye) < POSE_BEHIND_M
+				if unseen and every < POSE_BEHIND_STRIDE and (i + _tick) % POSE_BEHIND_STRIDE != 0:
+					n.pose_dt += dt
+				else:
+					_update_skeleton_animation(n, dt + n.pose_dt, d2_eye if has_cam else INF)
+					n.pose_dt = 0.0
 		elif tier == 0 or (tier == 1 and (near_e9 or ((i + _tick) & 1) == 0)):
 			_pose_person(n)
 		if d2_eye < WALL_GUARD_DIST * WALL_GUARD_DIST:

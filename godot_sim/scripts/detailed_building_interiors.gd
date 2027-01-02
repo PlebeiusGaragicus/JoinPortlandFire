@@ -16,8 +16,8 @@ const PLAN_REPO_PATH := "../data/interior_floorplans.json"   # relative to the p
 const FURNITURE_KIT_PATH := "res://assets_v4/v16_photoreal_furniture_kit.glb"
 
 const CLAMP_FRACTION: float = 0.40
-const CULL_DISTANCE: float = 52.0
-const FADE_START: float = 42.0
+const CULL_DISTANCE: float = 38.0
+const FADE_START: float = 30.0
 const DECOR_CULL_DISTANCE: float = 38.0
 const DECOR_FADE_START: float = 30.0
 const EXTERIOR_STEP_CULL_DISTANCE: float = 85.0
@@ -28,6 +28,7 @@ const EXTERIOR_STEP_TREAD: float = 0.34
 const EXTERIOR_STOOP_DEPTH: float = 0.36
 const CULL_HYSTERESIS: float = 4.0
 const REFRESH_INTERVAL: float = 0.25
+const REFRESH_MOVE_M: float = 2.5      # streaming is re-evaluated only after the camera moved this far; buildings load that much earlier
 const RENDER_LAYER: int = 8            # visible to player/cab/chase cameras, skipped by the mirrors
 const WALL_THICKNESS: float = 0.12
 const BASEBOARD_HEIGHT: float = 0.14
@@ -178,7 +179,7 @@ var _wd: WorldData = null
 var _wx: WeatherLightingController = null
 var _collision_streamer: Node = null
 var _mmis: Dictionary = {}                 # archetype -> MultiMeshInstance3D
-var _active: Dictionary = {}               # index -> true (buildings within CULL_DISTANCE = 52 m)
+var _active: Dictionary = {}               # index -> true (buildings within CULL_DISTANCE = 38 m)
 var _decor_active: Dictionary = {}         # index -> true (buildings within DECOR_CULL_DISTANCE = 38 m)
 var _exterior_active: Dictionary = {}      # index -> true (buildings within EXTERIOR_STEP_CULL_DISTANCE = 85 m)
 var _shade_mat: StandardMaterial3D = null
@@ -190,6 +191,7 @@ var _lamp_lights: Array[OmniLight3D] = []
 var _stairwell_cuts: Array[Dictionary] = [] # {"frame": Transform3D, "well": Rect2, "floor_y": float}
 var _tick: float = 0.0
 var _last_night: float = -1.0
+var _refresh_cam: Vector3 = Vector3.INF    # camera position of the last streaming pass
 
 
 # ------------------------------------------------------------------------------ setup
@@ -204,6 +206,7 @@ func setup(wd: WorldData, wx: WeatherLightingController, instances_dict: Diction
 	_active.clear()
 	_decor_active.clear()
 	_exterior_active.clear()
+	_refresh_cam = Vector3.INF
 	var plan := _load_plan()
 	var templates: Dictionary = plan.get("templates", {})
 
@@ -1662,10 +1665,14 @@ func _is_decor_part(part: String) -> bool:
 
 
 func _refresh(cam: Vector3) -> void:
+	if _refresh_cam != Vector3.INF and cam.distance_squared_to(_refresh_cam) < REFRESH_MOVE_M * REFRESH_MOVE_M:
+		return
+	_refresh_cam = cam
 	var changed := false
 	for i in range(interiors.size()):
 		var it := interiors[i]
-		var d := cam.distance_to(it.center) - it.radius
+		# The camera can come REFRESH_MOVE_M closer before the next pass: load early, the materials still hide what is too far
+		var d := cam.distance_to(it.center) - it.radius - REFRESH_MOVE_M
 		var was := _active.has(i)
 		var now := d < CULL_DISTANCE + (CULL_HYSTERESIS if was else 0.0)
 		var was_decor := _decor_active.has(i)
@@ -1698,6 +1705,12 @@ func _refresh(cam: Vector3) -> void:
 		_upload()
 
 
+func _part_cull_distance(part: String) -> float:
+	if part == "ExteriorSteps":
+		return EXTERIOR_STEP_CULL_DISTANCE
+	return DECOR_CULL_DISTANCE if _is_decor_part(part) else CULL_DISTANCE
+
+
 func _upload() -> void:
 	for part in _mmis:
 		var part_name := str(part)
@@ -1720,6 +1733,8 @@ func _upload() -> void:
 			mmi.multimesh.instance_count = n
 		mmi.multimesh.buffer = data
 		mmi.custom_aabb = part_bounds
+		# The engine measures to the centre of the merged bounds: add their reach, or a home at the edge of the set would pop out
+		mmi.visibility_range_end = _part_cull_distance(part_name) + 3.0 + part_bounds.size.length() * 0.5
 
 
 func _walls_taken(it: Interior, part: String) -> bool:
@@ -2084,8 +2099,8 @@ func _build_multimeshes() -> void:
 		mmi.layers = (1 | RENDER_LAYER) if part_name == "ExteriorSteps" else RENDER_LAYER
 		mmi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 		mmi.gi_mode = GeometryInstance3D.GI_MODE_DISABLED
-		# Strict per-archetype distance culling (<= 42 m for small decor, <= 55 m for interiors, <= 88 m for exterior steps)
-		mmi.visibility_range_end = (EXTERIOR_STEP_CULL_DISTANCE + 3.0) if part_name == "ExteriorSteps" else ((DECOR_CULL_DISTANCE + 4.0) if _is_decor_part(part_name) else (CULL_DISTANCE + 3.0))
+		# Per-archetype distance culling (38 m furniture, walls and decor, 85 m exterior steps); _upload() adds the reach of the bounds
+		mmi.visibility_range_end = _part_cull_distance(part_name) + 3.0
 		mmi.visibility_range_end_margin = 6.0
 		mmi.visible = false
 		add_child(mmi)
@@ -2098,7 +2113,7 @@ func _material(part: String) -> StandardMaterial3D:
 	m.vertex_color_use_as_albedo = true
 	m.vertex_color_is_srgb = true
 	m.roughness = 0.72
-	# Per-pixel dither fade: tighter <= 38 m for small decor, <= 52 m for interiors, <= 85 m for exterior steps
+	# Per-pixel dither fade: <= 38 m for decor and interiors, <= 85 m for exterior steps
 	var is_decor := _is_decor_part(part)
 	var is_ext := part == "ExteriorSteps"
 	m.distance_fade_mode = BaseMaterial3D.DISTANCE_FADE_PIXEL_DITHER

@@ -128,7 +128,15 @@ const CRASH_STAGES: Array[String] = ["SOUND", "FRONT END DENTED", "RADIATOR BURS
 const CRASH_LIMP_THROTTLE := 0.45
 const CRASH_TIRE_CAP: Array[float] = [1000.0, 18.0, 12.8, 7.0, 4.5]    # m/s on 0..4 tires cut in a crash: shredded, not burnt to the rim
 const CRASH_IGNITE_S := 1.4
-const CRASH_SHEAR_KEPT := 0.72       # WorldDestructionAndFire.SPEED_KEPT["pole"]
+const CRASH_WEEP_PCT := 8.0          # the radiator starts to weep and the engine to lose power
+const CRASH_WORN_THROTTLE := 0.70    # power left just before limp mode
+## What gives way under the bumper: [label, kg the front end feels]. The masses of trees, poles & hydrants are WorldDestructionAndFire's.
+const BREAKAWAY: Dictionary = {"pole": ["POWER POLE", 9000.0], "streetlight": ["STREETLIGHT", 2500.0], "tree": ["STREET TREE", 12000.0],
+	"hydrant": ["FIRE HYDRANT", 420.0], "sign": ["SIGN POST", 30.0], "yard": ["YARD FIXTURE", 60.0]}
+const POST_BREAK_MPS := 1.5          # a sign post folds
+const YARD_BREAK_MPS := 3.0          # fences, hedges, racks & benches
+const YARD_KEPT := 0.96
+const BREAK_MIN_INTO := 0.35         # share of the speed that has to go into a pole or trunk; less is a scrape along the side
 const MAX_DENTS := 8
 const MAX_DENT_M := 0.62
 const RELIEF_HINT := "Engine 9 Disabled — Press [R] to Dispatch Relief Engine 9"
@@ -331,7 +339,7 @@ var _scuff_tex: GradientTexture2D
 var _cracks: Array[MeshInstance3D] = []
 var _crack_mat: StandardMaterial3D
 var _relief_layer: CanvasLayer
-var _scenery: Node                              # WorldDestructionAndFire, which owns the power poles
+var _contacts_done: Dictionary = {}             # slide collisions of this tick that no longer stand in the way
 
 
 func _ready() -> void:
@@ -961,20 +969,69 @@ func apply_crash_impulse(delta_v: Vector3, delta_yaw_vel: float, severity: float
 	_jolt_vel.y = clampf(_jolt_vel.y + side * 0.20, -0.55, 0.55)
 
 
-func _report_vehicle_impacts(pre_velocity: Vector3) -> bool:
-	## Hand contacts with AI vehicles to the crash solver. True = it applied the momentum exchange itself, so the
-	## generic "scrub to actual speed" wall response below must not also dead-stop the rig.
-	if crash_physics == null:
-		return false
-	var handled := false
+func _resolve_contacts(pre_velocity: Vector3) -> bool:
+	## Every contact of this tick, not only the squarest. Traffic goes to the crash solver, which applies the momentum exchange
+	## itself; poles, posts & yard fixtures that give way are taken down. False = something still stands in the way, and
+	## _slide_along_contacts() has to deal with that.
+	_contacts_done.clear()
+	var broken: Dictionary = {}
 	for i in range(get_slide_collision_count()):
 		var c := get_slide_collision(i)
-		var hit := c.get_collider() as AnimatableBody3D
-		if hit == null:
-			return false    # also against a wall, pole or parked vehicle
-		if crash_physics.report_engine9_impact(hit, c.get_position(), -c.get_normal(), pre_velocity):
-			handled = true
-	return handled
+		var vehicle := c.get_collider() as AnimatableBody3D
+		if vehicle != null:
+			if crash_physics != null and crash_physics.report_engine9_impact(vehicle, c.get_position(), -c.get_normal(), pre_velocity):
+				_contacts_done[i] = true
+		elif _break_through(c, pre_velocity, broken):
+			_contacts_done[i] = true
+	return _contacts_done.size() == get_slide_collision_count()
+
+
+static func _is_masonry(yard_name: String) -> bool:
+	## Yard fixtures that hold: retaining walls, fire pits and railings bolted to a porch.
+	return "wall" in yard_name or "fire_pit" in yard_name or "railing" in yard_name
+
+
+func _break_through(c: KinematicCollision3D, pre_velocity: Vector3, broken: Dictionary) -> bool:
+	## True when the thing touched gives way: its collider is gone before the next tick and the rig carries on with part of its speed.
+	## WorldDestructionAndFire's look-ahead takes most props down before the hull gets there; this is for all it does not.
+	var body := c.get_collider() as StaticBody3D
+	if body == null or (body.collision_layer & 16) == 0:
+		return false
+	var node := c.get_collider_shape() as CollisionShape3D
+	if node == null:
+		return false
+	if broken.has(node):
+		return true
+	var wall := Vector3(c.get_normal().x, 0.0, c.get_normal().z).normalized()
+	var speed := pre_velocity.length()
+	var closing := -pre_velocity.dot(wall)
+	var kind := ""
+	var kept := 1.0
+	if String(body.name).begins_with("YARD_"):
+		if closing < YARD_BREAK_MPS or _is_masonry(String(body.name)):
+			return false
+		kind = "yard"
+		kept = YARD_KEPT
+	else:
+		var cyl := node.shape as CylinderShape3D
+		if cyl == null or speed < POST_BREAK_MPS or (cyl.height >= 3.5 and closing < speed * BREAK_MIN_INTO):
+			return false
+		if crash_physics != null:
+			var foot := node.global_position - node.global_transform.basis.y * cyl.height * 0.5
+			var res := crash_physics.break_street_prop(foot, pre_velocity, MASS_KG)
+			if bool(res["broken"]):
+				kind = res["kind"]
+				kept = res["kept"]
+			elif res["kind"] != "":
+				return false                                    # it stands, and the rig is too slow for it
+		if kind == "" and (cyl.height < 1.3 or cyl.height >= 3.5):
+			return false                                        # a signal mast
+	broken[node] = true
+	node.set_deferred("disabled", true)
+	speed_mps *= kept
+	if kept < 1.0:
+		apply_crash_damage(speed if kind == "pole" else closing, c.get_position(), wall, BREAKAWAY[kind][1], BREAKAWAY[kind][0])
+	return true
 
 
 func _update_impact_response(delta: float) -> void:
@@ -1088,6 +1145,8 @@ func _slide_along_contacts(delta: float, pre_velocity: Vector3, fwd: Vector3) ->
 	var wall := Vector3.ZERO
 	var struck := -1
 	for i in range(get_slide_collision_count()):
+		if _contacts_done.has(i):
+			continue
 		var n := get_slide_collision(i).get_normal()
 		if n.y > cos(floor_max_angle):
 			continue
@@ -1099,8 +1158,7 @@ func _slide_along_contacts(delta: float, pre_velocity: Vector3, fwd: Vector3) ->
 			struck = i
 	if into < 0.02:
 		return
-	if _crash_into(get_slide_collision(struck), wall, pre_velocity.length() * into, pre_velocity):
-		return
+	_crash_into(get_slide_collision(struck), wall, pre_velocity.length() * into)
 	var before := absf(speed_mps)
 	var actual := Vector2(get_real_velocity().x, get_real_velocity().z).length()
 	if into < 0.55:
@@ -1118,57 +1176,45 @@ func _slide_along_contacts(delta: float, pre_velocity: Vector3, fwd: Vector3) ->
 		audio_mgr.play_collision_bump(clampf(closing / 14.0, 0.15, 1.0))
 
 
-## Whatever solid thing the hull ran into, except moving vehicles (VehicleCrashPhysics reports those). True if it was a power pole
-## that sheared: the rig carries on over the stump instead of stopping dead.
-func _crash_into(c: KinematicCollision3D, wall: Vector3, closing: float, pre_velocity: Vector3) -> bool:
+## Damage from whatever solid thing stopped the hull. Not for traffic, which VehicleCrashPhysics reports, nor for people.
+func _crash_into(c: KinematicCollision3D, wall: Vector3, closing: float) -> void:
 	var body := c.get_collider() as CollisionObject3D
-	if body == null or body is AnimatableBody3D or closing < 1.2:
-		return false
-	var at := c.get_position()
+	if body == null or closing < 1.2:
+		return
 	var mass := 100000.0
 	var label := "BUILDING"
-	if (body.collision_layer & 2) == 0:
-		if (body.collision_layer & 16) != 0:
-			mass = 4500.0
-			label = "STREET POLE"
-			var node := c.get_collider_shape() as CollisionShape3D
-			var cyl := node.shape as CylinderShape3D if node != null else null
-			if cyl == null:
-				mass = 6000.0
-				label = "STREET FIXTURE"
-			elif cyl.height < 1.3:
-				mass = 420.0
-				label = "FIRE HYDRANT"
-			elif cyl.height < 3.5:
-				mass = 160.0
-				label = "SIGN POST"
-			elif cyl.height < 6.0:
-				mass = 12000.0
-				label = "STREET TREE"
-			elif cyl.radius > 0.22:
-				mass = 9000.0
-				label = "POWER POLE"
-			var fx := _find_scenery()
-			if label == "POWER POLE" and closing >= CRASH_MIN_MPS and fx != null and bool(fx.call("strike_power_pole_near", at, pre_velocity, MASS_KG)):
-				apply_crash_damage(pre_velocity.length(), at, wall, mass, label)
-				speed_mps = signf(speed_mps) * pre_velocity.length() * CRASH_SHEAR_KEPT
-				return true
-		else:
-			mass = 1700.0
-			label = "PARKED VEHICLE"
-	apply_crash_damage(closing, at, wall, mass, label)
-	return false
-
-
-func _find_scenery() -> Node:
-	if not is_instance_valid(_scenery):
-		_scenery = null
-		if get_parent() != null:
-			for n in get_parent().get_children():
-				if n.has_method("strike_power_pole_near"):
-					_scenery = n
-					break
-	return _scenery
+	var node := c.get_collider_shape() as CollisionShape3D
+	if body is AnimatableBody3D and (body.collision_layer & 6) == 0:
+		return
+	if (body.collision_layer & 2) != 0:
+		if body is AnimatableBody3D:
+			mass = 1200.0
+			label = "DOOR"
+	elif (body.collision_layer & 16) != 0:
+		mass = 4500.0
+		label = "STREET POLE"
+		var cyl := node.shape as CylinderShape3D if node != null else null
+		if cyl == null:
+			mass = 6000.0
+			label = "STREET FIXTURE"
+		elif cyl.height < 1.3:
+			mass = 420.0
+			label = "FIRE HYDRANT"
+		elif cyl.height < 3.5:
+			mass = 160.0
+			label = "SIGN POST"
+		elif cyl.height < 6.0:
+			mass = 12000.0
+			label = "STREET TREE"
+		elif cyl.radius > 0.22:
+			mass = 9000.0
+			label = "POWER POLE"
+	else:
+		if crash_physics != null and crash_physics.traffic != null and crash_physics.traffic.find_vehicle(body) != null:
+			return
+		mass = VehicleCrashPhysics.hull_mass(node)
+		label = "PARKED VEHICLE"
+	apply_crash_damage(closing, c.get_position(), wall, mass, label)
 
 
 func _update_ground_follow(delta: float, fwd: Vector3) -> void:
@@ -1660,10 +1706,13 @@ func _physics_process(delta: float) -> void:
 
 	throttle = clampf(throttle, -1.0, 1.0)
 	steer_in = clampf(steer_in, -1.0, 1.0)
-	if pump_engaged or drivetrain_disabled:
-		throttle = 0.0    # the pedal no longer reaches the wheels in pump gear, or with the engine burnt out
-	elif crash_damage >= CRASH_STAGE_PCT[2]:
-		throttle = clampf(throttle, -CRASH_LIMP_THROTTLE, CRASH_LIMP_THROTTLE)
+	# Pulling against the way it rolls is braking, and the air brakes work without the engine
+	var on_brakes := throttle * speed_mps < 0.0 and absf(speed_mps) > 0.05
+	if pump_engaged:
+		throttle = 0.0    # the pedal no longer reaches the wheels in pump gear
+	elif not on_brakes:
+		var power := _max_throttle()
+		throttle = clampf(throttle, -power, power)
 	steer_in = _flat_tire_steer(steer_in, delta)
 	last_throttle = throttle
 
@@ -1714,7 +1763,7 @@ func _physics_process(delta: float) -> void:
 	move_and_slide()
 	_update_impact_response(delta)
 
-	if get_slide_collision_count() > 0 and not _report_vehicle_impacts(pre_velocity):
+	if get_slide_collision_count() > 0 and not _resolve_contacts(pre_velocity):
 		_slide_along_contacts(delta, pre_velocity, fwd)
 
 	# Air-brake exhaust when the rig comes to rest after rolling faster than 3.5 m/s
@@ -1843,7 +1892,16 @@ func get_crash_damage_state() -> Dictionary:
 	return {"crash_damage": crash_damage, "stage": get_crash_stage(), "stage_name": CRASH_STAGES[get_crash_stage()],
 		"headlights_out": _lamp_dead.duplicate(), "tires_cut": _crash_tires.duplicate(), "windshield_cracked": not _cracks.is_empty(),
 		"dents": _dents.size(), "drivetrain_disabled": drivetrain_disabled, "apparatus_on_fire": apparatus_on_fire,
-		"max_throttle": 0.0 if drivetrain_disabled else (CRASH_LIMP_THROTTLE if crash_damage >= CRASH_STAGE_PCT[2] else 1.0)}
+		"hull_health_pct": 100.0 - crash_damage, "max_throttle": _max_throttle()}
+
+
+## Share of its power a battered engine still gives: full, then fading as the radiator empties, limp mode, and nothing once it stalls.
+func _max_throttle() -> float:
+	if drivetrain_disabled:
+		return 0.0
+	if crash_damage >= CRASH_STAGE_PCT[2]:
+		return CRASH_LIMP_THROTTLE
+	return lerpf(1.0, CRASH_WORN_THROTTLE, clampf(inverse_lerp(CRASH_WEEP_PCT, CRASH_STAGE_PCT[2], crash_damage), 0.0, 1.0))
 
 
 ## Speed the tires still allow. One that burnt off leaves a bare rim; one cut in a crash still has its carcass.
@@ -1927,7 +1985,13 @@ func _lamp_gain(side: int, stage: int) -> float:
 
 func _update_crash_fx(delta: float) -> void:
 	var stage := get_crash_stage()
-	_set_emitting("crash_steam", stage >= 2)
+	_set_emitting("crash_steam", crash_damage >= CRASH_WEEP_PCT)
+	# Wisps from a weeping radiator at first, a billowing plume once it has burst
+	var jet := _fx["crash_steam"] as CPUParticles3D
+	var full := 1.0 if stage >= 2 else lerpf(0.35, 0.75, clampf(inverse_lerp(CRASH_WEEP_PCT, CRASH_STAGE_PCT[1], crash_damage), 0.0, 1.0))
+	if not is_equal_approx(jet.color.a, full):
+		jet.color = Color(1.0, 1.0, 1.0, full)
+		jet.scale_amount_max = 3.2 * full
 	_set_emitting("crash_smoke", stage >= 2)
 	_set_emitting("crash_oil", stage >= 3)
 	if stage < 2:

@@ -283,6 +283,7 @@ func _build_streetlight_pool() -> void:
 		sl.spot_angle = 58.0
 		sl.spot_attenuation = 1.25
 		sl.shadow_enabled = false
+		sl.visible = false           # until _update_streetlight_pool() lights it
 		add_child(sl)
 		pooled_streetlights.append(sl)
 	_pool_top_d2.resize(pooled_streetlights.size())
@@ -598,10 +599,10 @@ func _apply_lightning_lighting() -> void:
 			sky_mat.set_shader_parameter("lightning_dir", _lightning_dir)
 	if moon_light:
 		if f > 0.001:
-			moon_light.light_energy = _base_moon_energy + f * lerpf(1.35, 2.25, night_factor)
+			_set_light_energy(moon_light, _base_moon_energy + f * lerpf(1.35, 2.25, night_factor))
 			moon_light.light_color = BASE_MOON_COLOR.lerp(Color(0.78, 0.90, 1.0), clampf(f * 1.15, 0.0, 1.0))
 		else:
-			moon_light.light_energy = _base_moon_energy
+			_set_light_energy(moon_light, _base_moon_energy)
 			moon_light.light_color = BASE_MOON_COLOR
 	if env:
 		if f > 0.001:
@@ -746,6 +747,12 @@ func _process(delta: float) -> void:
 			rain_particles.global_position = follow_camera_node.global_position + Vector3(-wind_vec.x * upwind_shift, 16.0, -wind_vec.y * upwind_shift)
 
 
+func _set_light_energy(l: Light3D, energy: float) -> void:
+	## A light at zero energy still costs every pixel it covers, so a dark one is taken out of the scene altogether.
+	l.light_energy = energy
+	l.visible = energy > 0.001
+
+
 func _update_streetlight_pool(cam_pos: Vector3) -> void:
 	# Smooth pop-free dusk/storm energy ramp + soft outer distance fade (zero per-tick array allocations!)
 	var dusk_w := smoothstep(0.02, 0.85, night_factor)
@@ -755,7 +762,7 @@ func _update_streetlight_pool(cam_pos: Vector3) -> void:
 	if energy < 0.02:
 		if not _pool_was_zero:
 			for i in range(pool_n):
-				pooled_streetlights[i].light_energy = 0.0
+				_set_light_energy(pooled_streetlights[i], 0.0)
 			_pool_was_zero = true
 			_last_pool_energy = 0.0
 		return
@@ -799,9 +806,9 @@ func _update_streetlight_pool(cam_pos: Vector3) -> void:
 			var p: Array = pbot_light_positions[_pool_top_idx[i]]
 			var dist_fade := 1.0 - smoothstep(115.0, 150.0, sqrt(d2))
 			sl.global_position = Vector3(float(p[0]), float(p[1]) + 8.15, float(p[2]))
-			sl.light_energy = energy * dist_fade
+			_set_light_energy(sl, energy * dist_fade)
 		else:
-			sl.light_energy = 0.0
+			_set_light_energy(sl, 0.0)
 
 
 func apply_all(force: bool = false) -> void:

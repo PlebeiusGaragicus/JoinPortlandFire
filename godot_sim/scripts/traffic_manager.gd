@@ -17,7 +17,13 @@ signal player_struck_by_traffic(vehicle_name: String, speed_mps: float)
 const VEHICLE_LAYER := 4
 const CULL_DIST := 215.0
 const LIGHT_CULL_DIST := 200.0
-const VEHICLE_SHADOW_DIST := 55.0
+const SHADOW_ON_DIST := 75.0         # a vehicle starts to cast a shadow this close to the camera...
+const SHADOW_OFF_DIST := 85.0        # ...and stops out here, so that one at the edge does not flicker
+const DETAIL_DIST := 110.0           # beyond this, wheels, steering & lamps move at 15 Hz; the vehicle itself still moves every tick
+const DETAIL_STRIDE := 4             # physics ticks between those updates
+const HIDE_DIST := 220.0             # not drawn at all. Its meshes are already out of range at CULL_DIST,
+const SHOW_DIST := 216.0             # and it is switched back on before they come into range again
+const LOD_JUMP_M := 12.0             # a camera cut: sort everything at once instead of waiting for the next pass
 const MIN_SPAWN_GAP := 28.0
 const PERCEPTION_STRIDE := 3        # each vehicle re-evaluates its surroundings every 3rd physics tick
 const STANDSTILL_GAP := 2.4
@@ -35,12 +41,12 @@ const YIELD_PULL_RIGHT := 2.2       # m, limited by the room each vehicle has to
 const YIELD_DECEL := 3.4            # m/s^2
 const CROSS_HOLD_M := 55.0          # cross traffic waits at its stop line while the rig is this close to the crossing
 const CODE3_IDLE_S := 6.0           # a rig standing still for longer no longer holds traffic up
-const SHADOW_STRIDE := 4            # physics ticks between shadow-range updates
+const SHADOW_STRIDE := 4            # physics ticks between shadow & detail range updates
 const JUNCTION_CELL := 32.0
 const SENSE_DIST := 48.0            # drivers react to other vehicles this close
 const NEIGHBOUR_TICKS := 12         # lifetime of a cached neighbour list, physics ticks
 const NEIGHBOUR_DIST := 56.0        # SENSE_DIST plus the most two vehicles can close in that time
-const FAR_SIM_DIST := 260.0         # beyond the cull distance from both camera & rig: whole vehicle ticks at 1/PERCEPTION_STRIDE
+const FAR_SIM_DIST := 225.0         # beyond HIDE_DIST from both camera & rig: whole vehicle ticks at 1/PERCEPTION_STRIDE
 const LANE_PT_SPACING := 4.5        # longest gap between two baked lane points, m
 
 # V11 City-Wide Camera-Bubble Traffic Streaming (zero extra draw calls, zero CPU spikes)
@@ -461,6 +467,9 @@ class AIVehicle:
 	var near_ids: PackedInt32Array = PackedInt32Array()
 	var near_expiry: int = -1        # tick after which near_ids is rebuilt
 	var far: bool = false            # out of sight: simulated in coarser steps
+	var lod: int = 0                 # 0 full detail, 1 beyond DETAIL_DIST, 2 hidden
+	var wheel_dist: float = 0.0      # rolled, and time passed, since the wheels were last turned
+	var wheel_dt: float = 0.0
 	var blocked: bool = false
 	var braking: bool = false
 	var brake_hold: float = 0.0
@@ -552,6 +561,7 @@ var _placed: PackedVector2Array = PackedVector2Array()
 var _pos: PackedVector2Array = PackedVector2Array()
 var _fwd: PackedVector2Array = PackedVector2Array()
 var _tick: int = 0
+var _lod_focus: Vector3 = Vector3.INF         # camera position at the last _update_vehicle_lod()
 var _blink_t: float = 0.0
 var _tail_mats: Array[StandardMaterial3D] = []    # 0 = off, 1 = running, 2 = braking
 var _head_mats: Array[StandardMaterial3D] = []    # 0 = off, 1 = on
@@ -807,7 +817,7 @@ func spawn_traffic(wd: WorldData, e9: Engine9Controller, wx: WeatherLightingCont
 	_refresh_kinematics()
 	_track_engine9(0.0)
 	_apply_lights()
-	_update_vehicle_shadows()
+	_update_vehicle_lod()
 
 
 # --- Spawning ---------------------------------------------------------------------------------------------------
@@ -1194,7 +1204,8 @@ func _apply_cull_dist(n: Node, dist: float, shadow_out: Array[GeometryInstance3D
 	if n is GeometryInstance3D:
 		var gi := n as GeometryInstance3D
 		gi.visibility_range_end = dist
-		shadow_out.append(gi)
+		if gi.cast_shadow != GeometryInstance3D.SHADOW_CASTING_SETTING_OFF:
+			shadow_out.append(gi)
 	for c in n.get_children():
 		_apply_cull_dist(c, dist, shadow_out)
 
@@ -1458,7 +1469,10 @@ func _apply_lights() -> void:
 	var on := _lights_wanted()
 	var head := 1 if on else 0
 	var blink_on := fposmod(_blink_t, 0.46) < 0.23
-	for v in vehicles:
+	for i in range(vehicles.size()):
+		var v := vehicles[i]
+		if v.lod > 0 and (v.lod == 2 or (i + _tick) % DETAIL_STRIDE != 0):
+			continue
 		if v.tail_mesh == null or v.crashed:
 			continue
 		var tail := 2 if v.braking else (1 if on else 0)
@@ -1545,38 +1559,72 @@ func _physics_process(delta: float) -> void:
 			v.s = v.path.wrap_s(v.s + dist)
 			_place_vehicle(v, (v.lat - prev_lat) / maxf(dist, 0.02))
 			_refresh_vehicle(i)
-			_update_vehicle_wheels(v, dist, delta)
-		elif not v.wheel_nodes.is_empty():
-			_update_vehicle_wheels(v, 0.0, delta)
+			_turn_wheels(i, dist, delta)
+		else:
+			_turn_wheels(i, 0.0, delta)
 	_turn_rider()
 	if _tick % 6 == 0:
 		_refresh_bus_prompt()
 	_apply_lights()
 	if _tick % SHADOW_STRIDE == 0:
-		_update_vehicle_shadows()
+		_update_vehicle_lod()
 	_stream_bubble_around_camera(tick_delta)
 
 
-func _update_vehicle_shadows() -> void:
-	## Disable shadow casting on AI vehicles beyond 55 m from active camera (matching NPC shadow culling @ 45 m).
+func _turn_wheels(i: int, dist: float, delta: float) -> void:
+	## Every tick close by; from DETAIL_DIST on, one larger step every DETAIL_STRIDE ticks, staggered across the fleet.
+	var v := vehicles[i]
+	if v.lod == 2 or v.wheel_nodes.is_empty():
+		return
+	v.wheel_dist += dist
+	v.wheel_dt += delta
+	if v.lod == 1 and (i + _tick) % DETAIL_STRIDE != 0:
+		return
+	_update_vehicle_wheels(v, v.wheel_dist, v.wheel_dt)
+	v.wheel_dist = 0.0
+	v.wheel_dt = 0.0
+
+
+func _update_vehicle_lod() -> void:
+	## Shadow, detail & visibility of every vehicle by its distance from the active camera.
 	var focus := _resolve_stream_focus()
 	if not focus.is_finite():
 		return
+	_lod_focus = focus
 	var focus2 := Vector2(focus.x, focus.z)
-	var max_d2 := VEHICLE_SHADOW_DIST * VEHICLE_SHADOW_DIST
 	for v in vehicles:
-		if v.body == null or not is_instance_valid(v.body):
-			continue
-		var p := v.body.global_position if v.body.is_inside_tree() else v.body.position
-		var d2 := Vector2(p.x, p.z).distance_squared_to(focus2)
-		v.far = d2 > FAR_SIM_DIST * FAR_SIM_DIST and Vector2(p.x, p.z).distance_squared_to(_e9_xz) > FAR_SIM_DIST * FAR_SIM_DIST
-		var want_sh := d2 <= max_d2
-		if want_sh != v.shadows_on:
-			v.shadows_on = want_sh
-			var mode := GeometryInstance3D.SHADOW_CASTING_SETTING_ON if want_sh else GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-			for gi in v.shadow_meshes:
-				if is_instance_valid(gi):
-					gi.cast_shadow = mode
+		if v.body != null and is_instance_valid(v.body):
+			_sort_vehicle(v, focus2)
+	for v in wrecks:
+		if v.path == null and v.body != null and is_instance_valid(v.body):      # staged scenes; the others are in the list above
+			_sort_vehicle(v, focus2)
+
+
+func _sort_vehicle(v: AIVehicle, focus2: Vector2) -> void:
+	var p := v.body.global_position if v.body.is_inside_tree() else v.body.position
+	var xz := Vector2(p.x, p.z)
+	var d2 := xz.distance_squared_to(focus2)
+	v.far = d2 > FAR_SIM_DIST * FAR_SIM_DIST and xz.distance_squared_to(_e9_xz) > FAR_SIM_DIST * FAR_SIM_DIST
+	var edge := SHADOW_OFF_DIST if v.shadows_on else SHADOW_ON_DIST
+	var want_sh := d2 <= edge * edge
+	if want_sh != v.shadows_on:
+		v.shadows_on = want_sh
+		var mode := GeometryInstance3D.SHADOW_CASTING_SETTING_ON if want_sh else GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		for gi in v.shadow_meshes:
+			if is_instance_valid(gi):
+				gi.cast_shadow = mode
+	var out := HIDE_DIST if v.lod < 2 else SHOW_DIST
+	var lod := 0
+	if d2 > out * out and not v.crashed and v.path != null and v.fire_smoke == null:      # smoke is seen from further away
+		lod = 2
+	elif d2 > DETAIL_DIST * DETAIL_DIST:
+		lod = 1
+	if lod != v.lod:
+		if (lod == 2) != (v.lod == 2):
+			v.body.visible = lod != 2
+			v.wheel_dist = 0.0
+			v.wheel_dt = 0.0
+		v.lod = lod
 
 
 # --- City-Wide Camera-Bubble Streaming --------------------------------------------------------------------------
@@ -1709,6 +1757,7 @@ func _stream_bubble_around_camera(dt: float, focus_override: Vector3 = Vector3.I
 				var t := v.body.transform
 				_pos[vi] = Vector2(t.origin.x, t.origin.z)
 				_fwd[vi] = Vector2(-t.basis.z.x, -t.basis.z.z).normalized()
+				_sort_vehicle(v, focus2)
 				relocated += 1
 				_stream_relocated_total += 1
 				nearby_total += 1
@@ -2592,6 +2641,8 @@ func _update_vehicle_wheels(v: AIVehicle, dist: float, delta: float) -> void:
 		var yaw_rate := dy / maxf(delta, 0.0001)
 		target_steer = clampf(yaw_rate * V15K_STEER_GAIN, -WHEEL_STEER_MAX, WHEEL_STEER_MAX)
 	v.prev_yaw = v.body.transform.basis.get_euler().y
+	if absf(dist) <= 0.00001 and absf(v.steer_cur - target_steer) < 0.001:
+		return        # standing still with the wheels where they belong
 	v.steer_cur = lerpf(v.steer_cur, target_steer, clampf(delta * 8.0, 0.0, 1.0))
 	for k in range(4):
 		var w := v.wheel_nodes[k]
@@ -2911,6 +2962,9 @@ func _settle_visuals(v: AIVehicle) -> void:
 
 func _process(_delta: float) -> void:
 	_glide_ridden_bus()
+	var focus := _resolve_stream_focus()
+	if focus.is_finite() and focus.distance_squared_to(_lod_focus) > LOD_JUMP_M * LOD_JUMP_M and not vehicles.is_empty():
+		_update_vehicle_lod()
 	if _bus_prompt != "" and _find_player() != null and str(_player.get("context_prompt")) == "":
 		_player.set("context_prompt", _bus_prompt)
 
@@ -3042,6 +3096,8 @@ func find_vehicle(body: Object) -> AIVehicle:
 
 func mark_crashed(v: AIVehicle) -> void:
 	v.crashed = true
+	v.body.visible = true
+	v.lod = mini(v.lod, 1)
 	if v.rig != null:
 		_settle_visuals(v)       # the crumple solver measures the parts where they stand
 	v.yield_t = 0.0

@@ -133,6 +133,14 @@ const TIER3_BRUSH_PREFIXES: Array[String] = [
 	"MM_Hedge_Boxwood",
 ]
 
+## Street furniture that is taken away where it stands on a V16 hero landmark or its entrance stairs: neither drawn nor
+## solid. MM_BikeRacks comes from MultiMeshWorldBuilder, which does not know the heroes; LivingPropsLoader clears its own
+## props. Park benches, fences and planting are left alone: inside a hero's rect they belong to the site.
+const HERO_CLEARED_PREFIXES: Array[String] = [
+	"MM_BikeRacks",
+	"MM_Benches",
+]
+
 ## Tier-2 per-species knock response (mass kg, lid/shard FX hint, audio material tag)
 const TIER2_SPECIES_TABLE: Dictionary = {
 	"bbq_grill_charcoal":      {"mass": 28.0, "shard": "metal",      "audio": "metal",   "linear_damp": 0.7, "angular_damp": 1.2},
@@ -220,6 +228,7 @@ var stats: Dictionary = {
 	"tier1": 0, "tier2": 0, "tier3": 0,
 	"woody_shrub_total": 0,
 	"bike_racks": 0,
+	"hero_cleared": 0,
 	"benches": 0,
 	"trash_cans": 0,
 	"mailboxes": 0,
@@ -268,6 +277,7 @@ var _doors_setup_done: bool = false
 var _player_interact_wired: bool = false
 var _has_tabor_benches: bool = false
 var _trash_can_meshes_upgraded: Dictionary = {}
+var _hero_grid: Dictionary = {}
 
 ## Shared door materials (cached once, zero per-door material duplication!)
 var _door_mats_ready: bool = false
@@ -322,6 +332,7 @@ func setup(wd: WorldData, prop_roots: Array, foliage_root: Node = null, audio_mg
 			if "tabor" in cn or "laurelhurst" in cn:
 				roots.append(ch)
 
+	_hero_grid = LivingPropsLoader.hero_clear_grid()
 	var visited_nodes: Dictionary = {}
 	for r: Node in roots:
 		_walk_and_classify(r, visited_nodes)
@@ -347,11 +358,12 @@ func setup(wd: WorldData, prop_roots: Array, foliage_root: Node = null, audio_mg
 	setup_walkin_doors([], col_streamer, fire_eng)
 	call_deferred("_auto_wire_player_door_interact")
 
-	print("  YardAndPropPhysicsStreamer V16-1C: %d Tier-1 solids (fences=%d, bike_racks=%d, benches=%d, mailboxes=%d, fire_pits=%d, parity=%s) | %d Tier-2 knockables (trash_cans=%d, green_finish=%s) | %d Tier-3 brush (%d woody-core solid) | %d walk-in hinged doors (%d excluded)" % [
+	print("  YardAndPropPhysicsStreamer V16-1C: %d Tier-1 solids (fences=%d, bike_racks=%d, benches=%d, mailboxes=%d, fire_pits=%d, parity=%s) | %d Tier-2 knockables (trash_cans=%d, green_finish=%s) | %d Tier-3 brush (%d woody-core solid) | %d walk-in hinged doors (%d excluded) | %d street props cleared off hero landmarks" % [
 		_tier1.size(), int(stats["fence_colliders"]), int(stats["bike_racks"]), int(stats["benches"]),
 		int(stats["mailboxes"]), int(stats["fire_pits"]), str(stats["fence_parity_matched"]),
 		_tier2.size(), int(stats["trash_cans"]), str(stats["trash_can_material_upgraded"]),
 		_tier3.size(), _woody_shrubs.size(), int(stats["walkin_doors_registered"]), int(stats["walkin_doors_excluded"]),
+		int(stats["hero_cleared"]),
 	])
 
 
@@ -582,6 +594,7 @@ func _classify_multimesh(mmi: MultiMeshInstance3D) -> void:
 	var is_woody_shrub: bool = (tier == 3 and WOODY_SHRUB_SPECIES.has(species))
 	if nm.begins_with("Tabor_benches"):
 		_has_tabor_benches = true
+	var clears_heroes: bool = _name_matches_any(nm, HERO_CLEARED_PREFIXES)
 	var count: int = mm.instance_count
 	for i in range(count):
 		var local_tf: Transform3D = (meta_tfs as Array)[i] if use_meta_tfs else mm.get_instance_transform(i)
@@ -589,6 +602,14 @@ func _classify_multimesh(mmi: MultiMeshInstance3D) -> void:
 		if local_tf.basis.x.length_squared() < 1e-6 and local_tf.basis.z.length_squared() < 1e-6:
 			continue
 		var world_tf: Transform3D = mmi_global * local_tf
+		if clears_heroes and LivingPropsLoader.on_hero(world_tf.origin.x, world_tf.origin.z, _hero_grid):
+			# No record is kept, so reset_all() cannot bring it back. The slot stays: others count on the order.
+			var gone_tf := Transform3D(Basis.from_scale(Vector3.ONE * LivingPropsLoader.CLEARED_SCALE), local_tf.origin)
+			mm.set_instance_transform(i, gone_tf)
+			if use_meta_tfs:
+				(meta_tfs as Array)[i] = gone_tf
+			stats["hero_cleared"] = int(stats["hero_cleared"]) + 1
+			continue
 		var rec := PropInstance.new()
 		rec.mmi = mmi
 		rec.inst_idx = i
@@ -1904,6 +1925,7 @@ func get_stats() -> Dictionary:
 		"tier3_total": _tier3.size(),
 		"woody_shrub_total": _woody_shrubs.size(),
 		"bike_racks": int(stats["bike_racks"]),
+		"hero_cleared": int(stats["hero_cleared"]),
 		"benches": int(stats["benches"]),
 		"trash_cans": int(stats["trash_cans"]),
 		"mailboxes": int(stats["mailboxes"]),

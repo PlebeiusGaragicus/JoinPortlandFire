@@ -62,8 +62,14 @@ const WALL_BREACH_SPEED := 4.0         # m/s into the wall, for a sliding wreck
 const E9_PROBE_SPEED := 5.0
 const E9_BUILDING_KG := 100000.0       # what a wall weighs against Engine 9's front end
 const PARKED_KG := 1700.0
-const POLE_PROBE_SPEED := 7.5          # no vehicle shears a power pole slower than this
 const POLE_SPEED_KEPT := 0.68
+## Slowest speed (m/s) at which Engine 9 takes down what it runs into, and the share of it that it keeps. Trees, poles & hydrants
+## as in WorldDestructionAndFire, which does not count streetlights; those stand on a breakaway base.
+const STREET_BREAK_MPS := {"pole": 7.5, "tree": 6.5, "hydrant": 4.5, "streetlight": 7.5, "sign": 1.5}
+const STREET_KEPT := {"pole": 0.72, "tree": 0.62, "hydrant": 0.85, "streetlight": 0.86, "sign": 0.98}
+const HEAVY_KG := 7000.0               # lighter vehicles only break the two below, and what strike_power_pole_near() allows
+const LIGHT_KEPT := {"streetlight": 0.70, "sign": 0.93}
+const STREETLIGHT_KG := 210.0
 const E9_BREACH_SPEED := 5.5
 const E9_BREACH_COOLDOWN := 1.5
 const WRECK_BREACH_COOLDOWN := 0.6
@@ -1544,6 +1550,7 @@ var _parked_scans: Dictionary = {}           # place -> time of the last search 
 var _destructible_mgr: Node
 var _living_npcs: Node
 var _scenery: Node                           # WorldDestructionAndFire, which owns the power poles
+var _light_parts: Array[ArrayMesh] = []       # streetlight: shaft with its arm & lamp, concrete pedestal
 var _scars: Array[WallScar] = []
 var _custom_serial: int = 0
 var _e9_wall_cool: float = 0.0
@@ -1599,6 +1606,113 @@ func report_engine9_impact(body: Object, point: Vector3, normal: Vector3, e9_vel
 		return false
 	var v := traffic.find_vehicle(body)
 	return v != null and _engine9_contact(v, point, normal, e9_velocity)
+
+
+func break_street_prop(foot: Vector3, vel: Vector3, mass_kg: float) -> Dictionary:
+	## For a hull that has run into the collider standing at `foot`: takes the tree, pole, streetlight, hydrant or sign there down
+	## if `vel` is enough. Returns {broken, kind, kept}. kind "" = nothing known stands there. An already fallen one whose collider
+	## is still about counts as broken with kept 1. The caller switches the collider off.
+	var out := {"broken": false, "kind": "", "kept": 1.0}
+	var flat := _flat(vel)
+	var speed := flat.length()
+	var fx := _find_scenery()
+	if fx == null or speed < 0.1 or not fx.has_method("_props_near"):
+		return out
+	var found: Variant = null
+	var best := 0.45
+	for id: int in fx.call("_props_near", foot, 1.0):
+		var t: Variant = fx.call("_prop_target", id)
+		var at: Vector3 = t.xf.origin
+		var d := Vector2(at.x - foot.x, at.z - foot.z).length()
+		if STREET_BREAK_MPS.has(t.kind) and d < best and absf(at.y - foot.y) < 3.0:
+			best = d
+			found = t
+	if found == null:
+		return out
+	var kind: String = found.kind
+	out["kind"] = kind
+	if found.smashed:
+		out["broken"] = true
+		return out
+	var heavy := mass_kg >= HEAVY_KG
+	if kind == "pole":
+		out["broken"] = bool(fx.call("strike_power_pole_near", foot + Vector3.UP * 0.9, vel, mass_kg))
+		out["kept"] = STREET_KEPT[kind] if heavy else POLE_SPEED_KEPT
+		return out
+	if speed < float(STREET_BREAK_MPS[kind]) or not (heavy or LIGHT_KEPT.has(kind)):
+		return out
+	var dir := flat / speed
+	fx.call("_impact", found.mat, found.color, foot + Vector3.UP * 0.9, dir)
+	fx.call("_smash", found, dir, true, speed)
+	if kind == "streetlight":
+		_topple_streetlight(fx, found, dir, speed)
+	out["broken"] = true
+	out["kept"] = STREET_KEPT[kind] if heavy else LIGHT_KEPT[kind]
+	return out
+
+
+func _topple_streetlight(fx: Node, t: Variant, dir: Vector3, speed: float) -> void:
+	## The steel shaft goes over along `dir`; its concrete pedestal stays. Both belong to WorldDestructionAndFire, which clears them.
+	var draws: Array = t.draws
+	if draws.is_empty():
+		return
+	var whole := (draws[0][0] as MultiMesh).mesh
+	if whole == null:
+		return
+	if _light_parts.is_empty():
+		for concrete: bool in [false, true]:
+			var part := ArrayMesh.new()
+			for i in range(whole.get_surface_count()):
+				var m := whole.surface_get_material(i)
+				if concrete == (m != null and m.resource_name == "PBOT_ConcretePedestal"):
+					part.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, whole.surface_get_arrays(i))
+					part.surface_set_material(part.get_surface_count() - 1, m)
+			_light_parts.append(part)
+	var at: Transform3D = t.xf
+	var mid := Vector3.UP * whole.get_aabb().end.y * 0.5
+	var base := MeshInstance3D.new()
+	base.mesh = _light_parts[1]
+	var stub := StaticBody3D.new()          # on no layer: too low to stop anyone
+	stub.name = "StreetlightBase_%d" % int(t.prop_id)
+	stub.collision_layer = 0
+	stub.collision_mask = 0
+	stub.transform = at
+	stub.add_child(base)
+	fx.add_child(stub)
+	fx.get("_stumps").append(stub)
+	var shaft := MeshInstance3D.new()
+	shaft.mesh = _light_parts[0]
+	shaft.position = -mid
+	var visual := Node3D.new()
+	visual.add_child(shaft)
+	var hull := CapsuleShape3D.new()
+	hull.radius = 0.11
+	hull.height = mid.y * 2.0 - 0.5
+	var body := fx.call("_loosen", "ShearedStreetlight_%d" % int(t.prop_id), "DOWNED STREETLIGHT", visual, hull, Transform3D.IDENTITY,
+		at * Transform3D(Basis.IDENTITY, mid + Vector3.UP * 0.05), STREETLIGHT_KG) as RigidBody3D
+	body.angular_damp = 0.15
+	body.angular_velocity = Vector3.UP.cross(dir) * clampf(0.6 + speed * 0.05, 0.6, 1.8) + Vector3.UP * _rng.randf_range(-0.3, 0.3)
+	body.linear_velocity = dir * clampf(speed * 0.35, 0.0, 8.0) + Vector3.UP * minf(speed * 0.06, 1.1)
+
+
+func _find_scenery() -> Node:
+	if not is_instance_valid(_scenery):
+		_scenery = null
+		if get_parent() != null:
+			for s in get_parent().get_children():
+				if s.has_method("strike_power_pole_near"):
+					_scenery = s
+					break
+	return _scenery
+
+
+static func hull_mass(shape: CollisionShape3D) -> float:
+	## Kerb mass of a vehicle known only by its collision box: 120 kg/m3 for cars, up to 190 for loaded trucks.
+	var box := shape.shape as BoxShape3D if shape != null else null
+	if box == null:
+		return PARKED_KG
+	var volume := box.size.x * box.size.y * box.size.z
+	return clampf(volume * lerpf(120.0, 190.0, smoothstep(20.0, 40.0, volume)), 1200.0, 20000.0)
 
 
 func spawn_mvc_scene(idx: int = -1) -> Dictionary:
@@ -2956,6 +3070,7 @@ func _detect_contacts() -> void:
 		if rec.site < 0:
 			n_ai += 1
 	var viewer := _viewer_position()
+	var in_the_way: Array[TrafficManager.AIVehicle] = traffic.wrecks.duplicate()      # a crash below adds to the original
 	for i in range(list.size()):
 		var v := list[i]
 		if v.crashed:
@@ -2967,7 +3082,7 @@ func _detect_contacts() -> void:
 			if not hit.is_empty() and _engine9_contact(v, hit["point"], hit["normal"], engine9.get_planar_velocity()):
 				continue
 		if v.cur_speed > MIN_CRASH_SPEED:
-			for w: TrafficManager.AIVehicle in traffic.wrecks.duplicate():
+			for w: TrafficManager.AIVehicle in in_the_way:
 				if p.distance_squared_to(w.body.transform.origin) < 144.0 and _check_pair(v, w, MIN_CRASH_SPEED, 0.0):
 					break
 			if v.crashed:
@@ -3090,8 +3205,8 @@ func _slide_hit(rec: CrashRecord, col: KinematicCollision3D) -> Vector3:
 	if hit == null and other is AnimatableBody3D:
 		rec.v.body.add_collision_exception_with(other as AnimatableBody3D)    # pedestrians & cyclists get out of the way
 		return rest
-	# A wreck that still has the speed for it cuts a power pole off and slides on through
-	if other is StaticBody3D and ((other as StaticBody3D).collision_layer & 16) != 0 and not rec.v.is_cyclist and _shear_pole(rec, col.get_position(), n):
+	# A wreck that still has the speed for it cuts a pole or post off and slides on through
+	if other is StaticBody3D and ((other as StaticBody3D).collision_layer & 16) != 0 and not rec.v.is_cyclist and _shear_pole(rec, col, n):
 		return Vector3.ZERO    # its collider goes at the end of this tick
 	# Building, pole, parked vehicle or a driver we only nudged: bounce off.
 	rec.wall_normal = n
@@ -3118,25 +3233,23 @@ func _slide_hit(rec: CrashRecord, col: KinematicCollision3D) -> Vector3:
 	return rest.slide(n)
 
 
-## WorldDestructionAndFire owns the poles and knows how fast each weight has to go. False = the pole stands and stops the wreck.
-func _shear_pole(rec: CrashRecord, at: Vector3, n: Vector3) -> bool:
-	if rec.vel.length() < POLE_PROBE_SPEED or not is_inside_tree():
+## break_street_prop() knows how fast each weight has to go. False = the pole stands and stops the wreck.
+func _shear_pole(rec: CrashRecord, col: KinematicCollision3D, n: Vector3) -> bool:
+	var node := col.get_collider_shape() as CollisionShape3D
+	var cyl := node.shape as CylinderShape3D if node != null else null
+	if cyl == null or not is_inside_tree():
 		return false
-	if not is_instance_valid(_scenery):
-		_scenery = null
-		for s in get_parent().get_children():
-			if s.has_method("strike_power_pole_near"):
-				_scenery = s
-				break
-		if _scenery == null:
-			return false
-	var v := rec.v
 	var closing := maxf(rec.vel.dot(-n), 0.0)
-	if not bool(_scenery.call("strike_power_pole_near", at, rec.vel, v.mass)):
+	var res := break_street_prop(node.global_position - node.global_transform.basis.y * cyl.height * 0.5, rec.vel, rec.v.mass)
+	if not bool(res["broken"]):
 		return false
-	var lost := rec.vel * (POLE_SPEED_KEPT - 1.0)
-	_kick(rec, lost, 0.0)
-	_damage(rec, at, n, clampf(closing / 15.0, 0.0, 1.0), 0.3, closing, lost.length(), false)
+	node.set_deferred("disabled", true)
+	var kept: float = res["kept"]
+	if kept < 1.0:
+		var lost := rec.vel * (kept - 1.0)
+		_kick(rec, lost, 0.0)
+		if res["kind"] != "sign":
+			_damage(rec, col.get_position(), n, clampf(closing / 15.0, 0.0, 1.0), 0.3, closing, lost.length(), false)
 	return true
 
 
@@ -5882,7 +5995,8 @@ func _probe_parked(pos: Vector3, vel: Vector3, dir: Vector3, right: Vector3, rea
 	for k in range(3):
 		var from := pos + Vector3.UP * 0.8 + dir * (Engine9Controller.HULL_HALF_LEN - 1.0) + right * (float(k - 1) * 0.9 * Engine9Controller.HULL_HALF_WID)
 		var hit := space.intersect_ray(PhysicsRayQueryParameters3D.create(from, from + dir * reach, 4, [engine9.get_rid()]))
-		if hit.is_empty() or not hit["collider"] is StaticBody3D:
+		# Traffic is an AnimatableBody3D and so a StaticBody3D too, but _engine9_contact() deals with that, at the real closing speed
+		if hit.is_empty() or not hit["collider"] is StaticBody3D or traffic.find_vehicle(hit["collider"]) != null:
 			continue
 		var n := _flat(hit["normal"]).normalized()
 		var closing := -vel.dot(n)
@@ -5904,7 +6018,9 @@ func _probe_parked(pos: Vector3, vel: Vector3, dir: Vector3, right: Vector3, rea
 			_throw_part(null, "Bumper_Front", Transform3D(Basis(Vector3.UP, yaw), at + n * 0.3 - Vector3.UP * 0.3),
 				vel * 0.3 + right * _rng.randf_range(-3.0, 3.0) + Vector3.UP * 2.4, Vector3(1.0, 4.0, 2.0))
 		var model := _parked_model(hit["collider"])
-		engine9.apply_crash_damage(closing, at, n, mass_for_model(model, PARKED_KG) * rigidity_for_model(model), "PARKED VEHICLE")
+		var struck := hit["collider"] as StaticBody3D
+		var hull := struck.shape_owner_get_owner(struck.shape_find_owner(int(hit["shape"]))) as CollisionShape3D
+		engine9.apply_crash_damage(closing, at, n, mass_for_model(model, hull_mass(hull)) * rigidity_for_model(model), "PARKED VEHICLE")
 		vehicle_collision_reported.emit(at, closing, stage, true)
 		return
 

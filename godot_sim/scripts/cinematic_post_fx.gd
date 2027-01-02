@@ -418,7 +418,7 @@ static func detect_quality_tier() -> String:
 
 
 ## Anti-aliasing for `viewport` and AgX (ACES on Compatibility), HDR glow and contact shadows for `env`. Either may be null.
-## quality_tier: "desktop" (MSAA 4x, FXAA, SSAO, smooth shadow filter), or "web" / "mobile" (MSAA 2x, FXAA, no SSAO;
+## quality_tier: "desktop" (MSAA 2x, FXAA, SSAO, smooth shadow filter), or "web" / "mobile" (MSAA 2x, FXAA, no SSAO;
 ## WebGL2 has no FXAA).
 ## Static, so a scene without a CinematicPostFX node can call it too. MobilePerfTier turns AA off again where it runs.
 static func apply_photoreal_aa_and_grading(viewport: Viewport, env: Environment, quality_tier: String = "desktop") -> void:
@@ -427,7 +427,7 @@ static func apply_photoreal_aa_and_grading(viewport: Viewport, env: Environment,
 	var forward_plus := method == "forward_plus"
 
 	if viewport != null:
-		viewport.msaa_3d = Viewport.MSAA_2X if lite else Viewport.MSAA_4X
+		viewport.msaa_3d = Viewport.MSAA_2X    # FXAA cleans up what 2x leaves; 4x doubled the sample bandwidth on M2
 		if method != "gl_compatibility":       # No screen-space AA there (WebGL2), and asking for it logs a warning
 			viewport.screen_space_aa = Viewport.SCREEN_SPACE_AA_FXAA
 		viewport.use_debanding = true
@@ -437,8 +437,9 @@ static func apply_photoreal_aa_and_grading(viewport: Viewport, env: Environment,
 			apply_adaptive_render_scale(viewport)
 
 	if not lite and forward_plus:
-		# The sun is a soft light, and the project's lowest filter quality draws its penumbra as a visible dot pattern
-		RenderingServer.directional_soft_shadow_filter_set_quality(RenderingServer.SHADOW_QUALITY_SOFT_HIGH)
+		# The sun is a soft light, and the project's lowest filter quality draws its penumbra as a visible dot pattern.
+		# Medium is the cheapest level without it.
+		RenderingServer.directional_soft_shadow_filter_set_quality(RenderingServer.SHADOW_QUALITY_SOFT_MEDIUM)
 		RenderingServer.positional_soft_shadow_filter_set_quality(RenderingServer.SHADOW_QUALITY_SOFT_MEDIUM)
 
 	if env != null:

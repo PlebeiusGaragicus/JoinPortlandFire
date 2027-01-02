@@ -181,6 +181,8 @@ void fragment() {
 """
 
 # V17 Attention
+const FACE_FULL_DIST := 45.0             # Beyond this, eyes & blinks are worked out FACE_FAR_HZ times a second
+const FACE_FAR_HZ := 10.0
 const NOTICE_DIST := 8.0                 # Someone walking up from this near gets a look
 const NOTICE_HOLD := 2.4
 const PEER_DIST := 7.0
@@ -298,6 +300,8 @@ class CrewMember:
 	# Pose state
 	var anim_dt: float = 0.0              # Time since the rig was last posed (far crewmates skip ticks)
 	var anim_tick: int = 0
+	var face_dt: float = 0.0              # The same for what the face does, see _face_due()
+	var watch_at: Vector3 = Vector3.INF   # Last answer of _attention()
 	var prev_pos: Vector3 = Vector3.INF
 	var player_near: bool = false         # Has already noticed the player who is standing here
 	var notice_t: float = 0.0
@@ -4059,7 +4063,9 @@ func _animate_member(m: CrewMember, dt: float) -> void:
 		m.palm_w.fill(0.0)
 		m.prev_pos = Vector3.INF
 		_pose_seated(m, t)
-		m.rig.update_face(d)
+		if _face_due(m, d):
+			m.rig.update_face(m.face_dt)
+			m.face_dt = 0.0
 		return
 	m.vis_root.position.y = 0.0
 
@@ -4155,7 +4161,10 @@ func _animate_member(m: CrewMember, dt: float) -> void:
 	m.rig.is_spraying = braced and attack_water_flowing
 	var rig_aiming := braced or rit_swinging
 	var rig_crouching := (braced and attack_water_flowing) or smoke_crouch
-	_look_at(m, _attention(m, t, d, braced, standing), look)
+	if _face_due(m, d):
+		m.watch_at = _attention(m, t, m.face_dt, braced, standing)
+		m.face_dt = 0.0
+	_look_at(m, m.watch_at, look)
 	_step_rig(m, d, look, active_tool, rig_aiming, rig_crouching)
 
 	m.kneel_w = move_toward(m.kneel_w, 1.0 if kneeling else 0.0, d / 0.45)
@@ -4232,6 +4241,14 @@ func _pose_due(m: CrewMember, dt: float) -> bool:
 		m.prev_pos = Vector3.INF
 		return false
 	return m.anim_tick % (1 if gap < 22.0 else (2 if gap < 45.0 else 3)) == 0
+
+
+func _face_due(m: CrewMember, d: float) -> bool:
+	## Adds d to face_dt. True when it is time to spend that on the face: on every pose up close, at FACE_FAR_HZ far away.
+	m.face_dt += d
+	if not _cam_pos.is_finite() or m.body.position.distance_squared_to(_cam_pos) < FACE_FULL_DIST * FACE_FULL_DIST:
+		return true
+	return m.face_dt > 0.95 / FACE_FAR_HZ      # Just under a period, or rounding would skip every other one
 
 
 func _step_rig(m: CrewMember, d: float, look: Vector2, tool: String, aiming: bool, crouching: bool) -> void:

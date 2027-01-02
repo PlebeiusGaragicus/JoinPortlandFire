@@ -16,10 +16,12 @@ extends Node3D
 ##      `shell_cuts` grown by 1.5 m) so ZERO residential micro-landscaping ever enters a Wave 3A-6 hero!
 ##
 ## Performance Guard:
-##   - Strictly <= 38 batched MultiMesh / ArrayMesh draw calls (budget <= 40!)
-##   - Zero shadow casters on ground mulch, concrete walks, ADA domes, expansion joints, curb reveals, wires & porch details
-##   - Visibility cull: 125 m wires/ADA domes, 120 m curb reveals, 115 m expansion joints, 105 m walks/aprons, 90 m bark-dust, 85 m porch details
-##   - Setup < 1.2 s!
+##   - Batched per CHUNK_CELL_M square, because visibility_range_end is measured to a batch's centre: neighborhood-sized
+##     batches vanished everywhere except near that centre, and drew a whole neighborhood when they did show
+##   - Zero shadow casters
+##   - Draw distance: 95 m ground detail (bark-dust, domes, joints, curb reveals), 125 m porch details, mailboxes & wires,
+##     180 m walks, aprons & porch steps, 61 m plaque digits
+##   - Hero, road and building lookups go through spatial hashes during setup
 ##
 ## Usage (main.gd):
 ##     var micro_land := PortlandMicroLandscaping.new()
@@ -29,13 +31,18 @@ extends Node3D
 const INSTANCES_PATH: String = "res://data/sim_v4_instances.json"
 const OVERRIDES_REL_DIR: String = "../data/building_overrides"
 
-const BARK_CULL_M: float = 90.0
-const WALK_CULL_M: float = 105.0
-const PORCH_CULL_M: float = 85.0
+const CHUNK_CELL_M: float = 160.0          ## One batch of each kind per square
+## Draw distances from the camera to the item (_set_cull() adds the batch's radius)
+const BARK_CULL_M: float = 95.0
+const WALK_CULL_M: float = 180.0
+const STEP_CULL_M: float = 180.0           ## Porch steps
+const PORCH_CULL_M: float = 125.0          ## Railings, planters, mailboxes & plaques
+const DIGIT_CULL_M: float = 61.0           ## House numbers: too small to read from further away
 const WIRE_CULL_M: float = 125.0
-const ADA_CULL_M: float = 125.0            ## V16/Wave 8B: ADA yellow tactile warning domes across 9 arterials
-const JOINT_CULL_M: float = 115.0          ## Sidewalk concrete expansion joints
-const CURB_REVEAL_CULL_M: float = 120.0    ## Weathered concrete curb reveals
+const ADA_CULL_M: float = 95.0             ## V16/Wave 8B: ADA yellow tactile warning domes across 9 arterials
+const JOINT_CULL_M: float = 95.0           ## Sidewalk concrete expansion joints
+const CURB_REVEAL_CULL_M: float = 95.0     ## Weathered concrete curb reveals
+const HERO_CELL_M: float = 64.0
 const BARK_LIFT_M: float = 0.035
 const WALK_LIFT_M: float = 0.044
 const CURB_MARGIN_M: float = 0.35
@@ -57,8 +64,6 @@ const PORCH_STOOP_DEPTH_M: float = 0.42    ## Solid top porch landing slab depth
 const PORCH_STEP_WIDTH_M: float = 1.56     ## Full width of concrete/timber porch staircase
 const PORCH_COLLIDER_CELL_M: float = 72.0  ## Spatial cell size for fallback Layer-1 porch stair StaticBody3Ds
 const WALKIN_DOOR_CELL_M: float = 32.0     ## Spatial hash cell for walk-in doorway clear corridors
-const QUAD_SPLIT_X: float = -36.0
-const QUAD_SPLIT_Z: float = 0.0
 const RAMP_INTERVAL_S: float = 0.6
 
 const MAX_LOTS: int = 1180
@@ -630,13 +635,19 @@ var _wx: WeatherLightingController
 var _rng := RandomNumberGenerator.new()
 
 var _road_grid: Dictionary = {}
-var _all_road_segs: Array = []             # Full arterial + traffic_lanes + neighborhood segments: [ax, az, bx, bz, hw, is_arterial, z_tier]
+# Full arterial + traffic_lanes + neighborhood segments, one entry per segment in each column
+var _seg_a := PackedVector2Array()
+var _seg_b := PackedVector2Array()
+var _seg_hw := PackedFloat64Array()        # Half width
+var _seg_art := PackedByteArray()          # 1 = arterial
+var _seg_zt := PackedFloat64Array()        # z_tier
 var _all_road_grid: Dictionary = {}
 var _driveway_curb_grid: Dictionary = {}   # Vector2i (16 m cell) -> PackedVector2Array for O(1) driveway-cut checks!
 var _pole_grid: Dictionary = {}
 var _existing_bark_grid: Dictionary = {}
-var _bldg_grid: Dictionary = {}            # Vector2i -> Array of [cx, cz, hu, hv, cos_y, sin_y]
+var _bldg_grid: Dictionary = {}            # Vector2i -> Array of [cx, cz, hu, hv, cos_y, sin_y, outer radius]
 var _hero_exclude_rects: Array[Rect2] = [] # Wave 8B: ALL PortlandV16HeroLandmarks.HERO_SPECS shell_cut(s) grown by 1.5 m!
+var _hero_grid: Dictionary = {}            # Vector2i (HERO_CELL_M cell) -> Array of the exclusion rects touching it
 var _poles: Array = []
 var _collision_streamer: Node = null
 
@@ -654,11 +665,10 @@ var _wire_mat: StandardMaterial3D
 var _digit_mat: StandardMaterial3D
 var _digit_cache: Dictionary = {}    # "0".."9" -> [verts, norms, idx, width]
 
-var _quads: Array[QuadChunk] = []
-var _digit_halves: Array[DigitBuf] = []   # 2 halves (North/South)
-var _ada_items: Array = []                # [Transform3D, Color, Color custom] -> 1 MultiMesh draw call!
-var _joint_items: Array = []              # [Transform3D, Color, Color custom] -> 1 MultiMesh draw call!
-var _curb_items: Array = []               # [Transform3D, Color, Color custom] -> 1 MultiMesh draw call!
+var _chunks: Dictionary = {}              # Vector2i (CHUNK_CELL_M cell) -> QuadChunk
+var _ada_items: Array = []                # [Transform3D, Color, Color custom], world space
+var _joint_items: Array = []              # [Transform3D, Color, Color custom], world space
+var _curb_items: Array = []               # [Transform3D, Color, Color custom], world space
 var _porch_step_items: Array = []         # [Transform3D, Color, Color custom] -> dedicated PorchSteps MultiMeshes (not PorchBoxes!)
 var _fallback_porch_colliders: Dictionary = {}  # Vector2i -> Array of [Transform3D, Vector3] (when CollisionStreamer absent)
 var _walkin_door_zones: Dictionary = {}   # Vector2i (32m cell) -> Array of [Vector2 door_2d, Vector2 out_2d, float half_w]
@@ -746,15 +756,21 @@ class WireAccum:
 
 
 class DigitBuf:
-	var label: String
-	var origin: Vector3
 	var verts := PackedVector3Array()
 	var norms := PackedVector3Array()
 	var idx := PackedInt32Array()
 
-	func _init(p_label: String, p_origin: Vector3) -> void:
-		label = p_label
-		origin = p_origin
+	func to_array_mesh() -> ArrayMesh:
+		if verts.is_empty():
+			return null
+		var arr: Array = []
+		arr.resize(Mesh.ARRAY_MAX)
+		arr[Mesh.ARRAY_VERTEX] = verts
+		arr[Mesh.ARRAY_NORMAL] = norms
+		arr[Mesh.ARRAY_INDEX] = idx
+		var am := ArrayMesh.new()
+		am.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arr)
+		return am
 
 
 class QuadChunk:
@@ -763,6 +779,7 @@ class QuadChunk:
 	var bark := MeshAccum.new()
 	var walk := MeshAccum.new()
 	var wire := WireAccum.new()
+	var digits := DigitBuf.new()
 	var boxes: Array = []   # [Transform3D, linear Color, custom Color]
 	var cyls: Array = []
 	var balls: Array = []
@@ -807,11 +824,9 @@ func setup(wd: WorldData, wx: WeatherLightingController, instances_dict: Diction
 	_index_walkin_door_zones(inst)
 	_build_hero_exclude_rects()
 	_build_streetscape_road_index()
-	_build_road_grid()
 	_build_bldg_grid(inst)
 	_index_poles_and_existing_bark(inst)
 	_build_resources()
-	_init_chunks()
 
 	var lots: Array = _collect_core_lots(inst)
 	for lot: Dictionary in lots:
@@ -824,9 +839,9 @@ func setup(wd: WorldData, wx: WeatherLightingController, instances_dict: Diction
 	_digit_cache.clear()
 	_bldg_grid.clear()
 	_hero_exclude_rects.clear()
-	_road_grid.clear()
-	_all_road_segs.clear()
-	_all_road_grid.clear()
+	_hero_grid.clear()
+	_clear_road_index()
+	_chunks.clear()
 	_driveway_curb_grid.clear()
 	_ada_items.clear()
 	_joint_items.clear()
@@ -837,7 +852,7 @@ func setup(wd: WorldData, wx: WeatherLightingController, instances_dict: Diction
 	_apply_wetness(true)
 	stats["setup_ms"] = Time.get_ticks_msec() - t0
 
-	print("  PortlandMicroLandscaping: %d lots dressed | %d bark-dust beds (%d foundation + %d tree wells) | %d walks, %d aprons | %d railings, %d porch flights (%d steps, %d Layer-1 colliders), %d mailboxes, %d planters, %d plaques | %d ADA tactile domes (%d intersections), %d sidewalk joints, %d curb reveals | %d OBB-rejected | %d Hero-rejected (%d lots, %d props against %d HERO_SPECS rects) | %d PGE drops | %d draw calls (+%d streetscape) in %d ms" % [
+	print("  PortlandMicroLandscaping: %d lots dressed | %d bark-dust beds (%d foundation + %d tree wells) | %d walks, %d aprons | %d railings, %d porch flights (%d steps, %d Layer-1 colliders), %d mailboxes, %d planters, %d plaques | %d ADA tactile domes (%d intersections), %d sidewalk joints, %d curb reveals | %d OBB-rejected | %d Hero-rejected (%d lots, %d props against %d HERO_SPECS rects) | %d PGE drops | %d batches (%d streetscape) in %d ms" % [
 		stats["lots_dressed"], stats["bark_beds"] + stats["tree_wells"], stats["bark_beds"], stats["tree_wells"],
 		stats["front_walks"], stats["driveway_aprons"], stats["porch_railings"],
 		stats["porch_step_flights"], stats["porch_steps"], stats["porch_step_colliders"],
@@ -914,11 +929,22 @@ func _build_hero_exclude_rects() -> void:
 				var grown: Rect2 = r0.grow(HERO_EXCLUDE_MARGIN_M)
 				if not added_any or not _hero_exclude_rects.has(grown):
 					_hero_exclude_rects.append(grown)
+	_hero_grid.clear()
+	for r: Rect2 in _hero_exclude_rects:
+		for ix in range(floori(r.position.x / HERO_CELL_M), floori(r.end.x / HERO_CELL_M) + 1):
+			for iz in range(floori(r.position.y / HERO_CELL_M), floori(r.end.y / HERO_CELL_M) + 1):
+				var key := Vector2i(ix, iz)
+				if not _hero_grid.has(key):
+					_hero_grid[key] = []
+				(_hero_grid[key] as Array).append(r)
 	stats["hero_rects_indexed"] = _hero_exclude_rects.size()
 
 
 func _is_in_hero_exclusion(p: Vector2) -> bool:
-	for r: Rect2 in _hero_exclude_rects:
+	var list: Variant = _hero_grid.get(Vector2i(floori(p.x / HERO_CELL_M), floori(p.y / HERO_CELL_M)))
+	if list == null:
+		return false
+	for r: Rect2 in list:
 		if r.has_point(p):
 			return true
 	return false
@@ -949,45 +975,15 @@ func _note_hero_reject() -> void:
 	stats["hero_rejected_props"] = int(stats["hero_rejected_props"]) + 1
 
 
-func _build_road_grid() -> void:
-	## Indexes ALL _all_road_segs (CORE_ROADS + OUTER_NEIGHBORHOOD_ROADS + 9 ARTERIAL_BACKBONES + traffic_lanes)
-	## with a generous +28 m lookup pad so EVERY residential lot across Sunnyside, Richmond, Laurelhurst,
-	## Buckman & Mt. Tabor locates its exact front street!
-	_road_grid.clear()
-	for si in range(_all_road_segs.size()):
-		var rec: Array = _all_road_segs[si]
-		var ax: float = float(rec[0])
-		var az: float = float(rec[1])
-		var bx: float = float(rec[2])
-		var bz: float = float(rec[3])
-		var pad: float = float(rec[4]) + 28.0
-		var ix0: int = int(floor((minf(ax, bx) - pad) / ROAD_CELL_M))
-		var ix1: int = int(floor((maxf(ax, bx) + pad) / ROAD_CELL_M))
-		var iz0: int = int(floor((minf(az, bz) - pad) / ROAD_CELL_M))
-		var iz1: int = int(floor((maxf(az, bz) + pad) / ROAD_CELL_M))
-		for ix in range(ix0, ix1 + 1):
-			for iz in range(iz0, iz1 + 1):
-				var key := Vector2i(ix, iz)
-				if not _road_grid.has(key):
-					_road_grid[key] = PackedInt32Array()
-				var arr: PackedInt32Array = _road_grid[key]
-				arr.append(si)
-				_road_grid[key] = arr
-
-
 func _nearest_road_info(p: Vector2) -> Dictionary:
-	var key := Vector2i(int(floor(p.x / ROAD_CELL_M)), int(floor(p.y / ROAD_CELL_M)))
 	var best_clr: float = 999.0
 	var best_q := p
 	var best_hw: float = 4.55
-	if _road_grid.has(key):
-		var list: PackedInt32Array = _road_grid[key]
-		for si: int in list:
-			var rec: Array = _all_road_segs[si]
-			var a := Vector2(float(rec[0]), float(rec[1]))
-			var b := Vector2(float(rec[2]), float(rec[3]))
-			var hw: float = float(rec[4])
-			var q: Vector2 = Geometry2D.get_closest_point_to_segment(p, a, b)
+	var list: Variant = _road_grid.get(Vector2i(floori(p.x / ROAD_CELL_M), floori(p.y / ROAD_CELL_M)))
+	if list != null:
+		for si: int in (list as PackedInt32Array):
+			var hw: float = _seg_hw[si]
+			var q: Vector2 = Geometry2D.get_closest_point_to_segment(p, _seg_a[si], _seg_b[si])
 			var clr: float = p.distance_to(q) - hw
 			if clr < best_clr:
 				best_clr = clr
@@ -997,7 +993,20 @@ func _nearest_road_info(p: Vector2) -> Dictionary:
 
 
 func road_clearance(p: Vector2) -> float:
-	return float(_nearest_road_info(p)["clr"])
+	return _clearance_in(_road_grid, p)
+
+
+## Distance from p to the nearest asphalt edge among the segments `grid` lists for p's cell (999 when there are none).
+func _clearance_in(grid: Dictionary, p: Vector2) -> float:
+	var best: float = 999.0
+	var list: Variant = grid.get(Vector2i(floori(p.x / ROAD_CELL_M), floori(p.y / ROAD_CELL_M)))
+	if list == null:
+		return best
+	for si: int in (list as PackedInt32Array):
+		var clr: float = p.distance_to(Geometry2D.get_closest_point_to_segment(p, _seg_a[si], _seg_b[si])) - _seg_hw[si]
+		if clr < best:
+			best = clr
+	return best
 
 
 ## V16 Phase 1C: Exact rotated-OBB spatial hash of ALL building_obbs + walkin_colliders (matches CollisionStreamer 1:1).
@@ -1012,8 +1021,9 @@ func _build_bldg_grid(inst: Dictionary) -> void:
 			var hu: float = float(b[2]) * 0.5
 			var hv: float = float(b[3]) * 0.5
 			var yaw: float = float(b[4])
-			var rec: Array = [cx, cz, hu, hv, cos(yaw), sin(yaw)]
-			var reach: float = sqrt(hu * hu + hv * hv) + 2.5
+			var outer: float = sqrt(hu * hu + hv * hv)
+			var rec: Array = [cx, cz, hu, hv, cos(yaw), sin(yaw), outer + 0.01]
+			var reach: float = outer + 2.5
 			var x0: int = int(floor((cx - reach) / BLDG_CELL_M))
 			var x1: int = int(floor((cx + reach) / BLDG_CELL_M))
 			var z0: int = int(floor((cz - reach) / BLDG_CELL_M))
@@ -1048,8 +1058,25 @@ func _min_building_dist(p: Vector2) -> float:
 	return best_d
 
 
+## Same answer as _min_building_dist(p) >= margin, but stops at the first building in the way.
 func _is_clear_of_buildings(p: Vector2, margin: float = BLDG_OBB_MARGIN_M) -> bool:
-	return _min_building_dist(p) >= margin
+	var list: Variant = _bldg_grid.get(Vector2i(floori(p.x / BLDG_CELL_M), floori(p.y / BLDG_CELL_M)))
+	if list == null:
+		return true
+	for rec: Array in list:
+		var dx: float = p.x - float(rec[0])
+		var dz: float = p.y - float(rec[1])
+		var far: float = float(rec[6]) + margin
+		if dx * dx + dz * dz > far * far:
+			continue
+		var c: float = rec[4]
+		var s: float = rec[5]
+		var ex: float = absf(dx * c - dz * s) - float(rec[2])
+		var ez: float = absf(dx * s + dz * c) - float(rec[3])
+		var d: float = maxf(ex, ez) if (ex <= 0.0 and ez <= 0.0) else sqrt(maxf(ex, 0.0) * maxf(ex, 0.0) + maxf(ez, 0.0) * maxf(ez, 0.0))
+		if d < margin:
+			return false
+	return true
 
 
 func _is_strip_clear_of_buildings(center: Vector2, u_dir: Vector2, v_dir: Vector2, width_u: float, depth_v: float, margin: float = BLDG_OBB_MARGIN_M) -> bool:
@@ -1252,7 +1279,7 @@ func _collect_core_lots(inst: Dictionary) -> Array:
 
 
 # =============================================================================
-# RESOURCES & 4 QUADRANT CHUNKS (TOTAL <= 26 DRAW CALLS!)
+# RESOURCES & SPATIAL CHUNKS
 # =============================================================================
 
 func _build_resources() -> void:
@@ -1334,32 +1361,29 @@ func _build_resources() -> void:
 			_digit_cache[ch] = [v, nn, ii, bb.size.x, bb.get_center()]
 
 
-func _init_chunks() -> void:
-	# 5 tight neighborhood chunks (5 x 6 = 30 draw calls + 2 digit halves + 6 streetscape = <= 38 <= 40 draw calls!)
-	_quads = [
-		QuadChunk.new("MicroCore",             Vector3( -40.0, 50.0,    0.0)),
-		QuadChunk.new("MicroSunnysideBuckman", Vector3(-780.0, 44.0, -450.0)),
-		QuadChunk.new("MicroLaurelhurst",      Vector3( 100.0, 56.0,-1280.0)),
-		QuadChunk.new("MicroRichmond",         Vector3( 260.0, 48.0,  380.0)),
-		QuadChunk.new("MicroMtTabor",          Vector3( 780.0, 62.0, -320.0)),
-	]
-	_digit_halves = [
-		DigitBuf.new("PlaqueDigitsNorth", Vector3(-36.0, 50.0, -480.0)),
-		DigitBuf.new("PlaqueDigitsSouth", Vector3(-36.0, 48.0,  340.0)),
-	]
+func _chunk_key(gx: float, gz: float) -> Vector2i:
+	return Vector2i(floori(gx / CHUNK_CELL_M), floori(gz / CHUNK_CELL_M))
 
 
-func _quad_for(gx: float, gz: float) -> QuadChunk:
-	var pt := Vector2(gx, gz)
+func _chunk_for(gx: float, gz: float) -> QuadChunk:
+	var key := _chunk_key(gx, gz)
+	var q: QuadChunk = _chunks.get(key)
+	if q == null:
+		q = QuadChunk.new("Micro_%d_%d" % [key.x, key.y],
+				Vector3((float(key.x) + 0.5) * CHUNK_CELL_M, 50.0, (float(key.y) + 0.5) * CHUNK_CELL_M))
+		_chunks[key] = q
+	return q
+
+
+## Neighborhood index for the tree-well quotas: core, Sunnyside + Buckman, Laurelhurst, Richmond, Mt. Tabor.
+func _region_of(pt: Vector2) -> int:
 	if CORE_SQUARE.has_point(pt) or CHAVEZ_STRIP.has_point(pt):
-		return _quads[0]
-	if gz < -960.0 and gx >= -780.0:
-		return _quads[2]
-	if gx < -220.0:
-		return _quads[1]
-	if gz >= 100.0:
-		return _quads[3]
-	return _quads[4]
+		return 0
+	if pt.y < -960.0 and pt.x >= -780.0:
+		return 2
+	if pt.x < -220.0:
+		return 1
+	return 3 if pt.y >= 100.0 else 4
 
 
 func _push_box(q: QuadChunk, xf: Transform3D, col: Color, rough: float = 0.68, metal: float = 0.0, pat: float = 0.0) -> void:
@@ -1428,7 +1452,7 @@ func _dress_lot(lot: Dictionary) -> void:
 	if wall_clr < 0.85:
 		return
 
-	var q: QuadChunk = _quad_for(cx, cz)
+	var q: QuadChunk = _chunk_for(cx, cz)
 	var is_residential: bool = area < 340.0 and front_w < 20.0
 	var ground_y: float = _wd.sample_height(wall_center.x, wall_center.y)
 	var facade_frame := Transform3D(
@@ -1951,7 +1975,7 @@ func _add_craftsman_porch(
 	if not _is_in_hero_exclusion(Vector2(plaque_w.x, plaque_w.z)):
 		_push_box(q, f * Transform3D(Basis.from_scale(Vector3(0.36, 0.16, 0.024)), plaque_pos), COL_BRASS, 0.28, 0.86, 3.0)
 		var addr_num: String = _portland_house_number(cx, cz)
-		_stamp_house_digits(f, plaque_pos + Vector3(0.0, 0.0, 0.014), addr_num, cz)
+		_stamp_house_digits(q, f, plaque_pos + Vector3(0.0, 0.0, 0.014), addr_num)
 		stats["house_plaques"] += 1
 
 	return z_foot if built_stairs else 0.96
@@ -1986,37 +2010,30 @@ func _portland_house_number(cx: float, cz: float) -> String:
 	return str(num)
 
 
-func _stamp_house_digits(f: Transform3D, local_p: Vector3, text_num: String, gz: float) -> void:
-	var db: DigitBuf = _digit_halves[0] if gz < QUAD_SPLIT_Z else _digit_halves[1]
+func _stamp_house_digits(q: QuadChunk, f: Transform3D, local_p: Vector3, text_num: String) -> void:
 	var total_w: float = 0.0
 	var spacing: float = 0.012
-	for i in range(text_num.length()):
-		var ch: String = text_num.substr(i, 1)
+	for ch: String in text_num:
 		if _digit_cache.has(ch):
 			total_w += float(_digit_cache[ch][3]) + spacing
 	if total_w <= 0.0:
 		return
 	total_w -= spacing
 	var cursor_x: float = -total_w * 0.5
-	var base_xf: Transform3D = Transform3D(Basis.IDENTITY, -db.origin) * f * Transform3D(Basis.IDENTITY, local_p)
-	for i in range(text_num.length()):
-		var ch: String = text_num.substr(i, 1)
+	var base_xf: Transform3D = Transform3D(Basis.IDENTITY, -q.origin) * f * Transform3D(Basis.IDENTITY, local_p)
+	for ch: String in text_num:
 		if not _digit_cache.has(ch):
 			continue
 		var entry: Array = _digit_cache[ch]
-		var dv: PackedVector3Array = entry[0]
-		var dn: PackedVector3Array = entry[1]
-		var di: PackedInt32Array = entry[2]
 		var dw: float = float(entry[3])
 		var dc: Vector3 = entry[4]
-		var off := Vector3(cursor_x + dw * 0.5 - dc.x, -dc.y, 0.0)
-		var g_xf: Transform3D = base_xf * Transform3D(Basis.IDENTITY, off)
-		var v_base: int = db.verts.size()
-		for vi in range(dv.size()):
-			db.verts.append(g_xf * dv[vi])
-			db.norms.append((g_xf.basis * dn[vi]).normalized())
-		for ii: int in di:
-			db.idx.append(v_base + ii)
+		var g_xf: Transform3D = base_xf * Transform3D(Basis.IDENTITY, Vector3(cursor_x + dw * 0.5 - dc.x, -dc.y, 0.0))
+		var v_base: int = q.digits.verts.size()
+		# Whole arrays at once: one glyph has hundreds of vertices. `f` has no scale, so the normals stay unit length.
+		q.digits.verts.append_array(g_xf * (entry[0] as PackedVector3Array))
+		q.digits.norms.append_array(Transform3D(g_xf.basis, Vector3.ZERO) * (entry[1] as PackedVector3Array))
+		for ii: int in (entry[2] as PackedInt32Array):
+			q.digits.idx.append(v_base + ii)
 		cursor_x += dw + spacing
 
 
@@ -2027,8 +2044,8 @@ func _stamp_house_digits(f: Transform3D, local_p: Vector3, text_num: String, gz:
 func _build_tree_root_wells(inst: Dictionary) -> void:
 	## Wave 8B: Expanded street-tree dark Oregon cedar bark-dust root wells across Core + all 5 neighborhoods!
 	var count: int = 0
-	var per_chunk_counts: Array[int] = [0, 0, 0, 0, 0]
-	var per_chunk_caps: Array[int] = [210, 85, 75, 85, 65]
+	var per_region_counts: Array[int] = [0, 0, 0, 0, 0]
+	var per_region_caps: Array[int] = [210, 85, 75, 85, 65]
 	for key: String in ["broadleaves", "conifers"]:
 		for t: Variant in inst.get(key, []):
 			if count >= MAX_TREE_WELLS:
@@ -2042,9 +2059,8 @@ func _build_tree_root_wells(inst: Dictionary) -> void:
 				continue
 			if STATION9_LOT.has_point(pt) or FRED_MEYER_LOT.has_point(pt):
 				continue
-			var q: QuadChunk = _quad_for(tx, tz)
-			var qi: int = _quads.find(q)
-			if qi >= 0 and per_chunk_counts[qi] >= per_chunk_caps[qi]:
+			var region: int = _region_of(pt)
+			if per_region_counts[region] >= per_region_caps[region]:
 				continue
 			var clr: float = road_clearance(pt)
 			# Street-tree planting strip sits cleanly right behind the curb (0.85..5.0 m from asphalt!)
@@ -2059,113 +2075,48 @@ func _build_tree_root_wells(inst: Dictionary) -> void:
 			if not _is_strip_clear_of_buildings(pt, Vector2(1.0, 0.0), Vector2(0.0, 1.0), well_s, well_s, BLDG_OBB_MARGIN_M):
 				_note_obb_reject("obb_rejected_bark")
 				continue
+			var q: QuadChunk = _chunk_for(tx, tz)
 			_add_draped_strip(q.bark, q.origin, pt, Vector2(1.0, 0.0), Vector2(0.0, 1.0), well_s, well_s, BARK_LIFT_M, 1)
 			count += 1
-			if qi >= 0:
-				per_chunk_counts[qi] = per_chunk_counts[qi] + 1
+			per_region_counts[region] += 1
 			stats["tree_wells"] += 1
 
 
 # =============================================================================
-# COMMIT ALL BATCHES (STRICTLY <= 26 DRAW CALLS, ZERO SHADOW CASTERS!)
+# COMMIT ALL BATCHES (one chunk per CHUNK_CELL_M square, zero shadow casters)
 # =============================================================================
 
 func _commit_all() -> void:
-	for q: QuadChunk in _quads:
+	for q: QuadChunk in _chunks.values():
 		var root := Node3D.new()
 		root.name = q.label
 		root.position = q.origin
 		add_child(root)
 
-		var bark_m: ArrayMesh = q.bark.to_array_mesh()
-		if bark_m != null:
-			_add_mesh_node(root, "BarkDustBeds", bark_m, _bark_mat, BARK_CULL_M)
+		_add_mesh_node(root, "BarkDustBeds", q.bark.to_array_mesh(), _bark_mat, BARK_CULL_M)
+		_add_mesh_node(root, "WalksAndAprons", q.walk.to_array_mesh(), _conc_mat, WALK_CULL_M)
+		_add_mesh_node(root, "PGEServiceDrops", q.wire.to_array_mesh(), _wire_mat, WIRE_CULL_M)
+		_add_mesh_node(root, "PlaqueDigits", q.digits.to_array_mesh(), _digit_mat, DIGIT_CULL_M)
+		_add_mm_node(root, "PorchBoxes", _unit_box, _prop_mat, q.boxes, PORCH_CULL_M)
+		_add_mm_node(root, "PorchCyls", _unit_cyl, _prop_mat, q.cyls, PORCH_CULL_M)
+		_add_mm_node(root, "PlanterFoliage", _unit_ball, _prop_mat, q.balls, PORCH_CULL_M)
 
-		var walk_m: ArrayMesh = q.walk.to_array_mesh()
-		if walk_m != null:
-			_add_mesh_node(root, "WalksAndAprons", walk_m, _conc_mat, WALK_CULL_M)
-
-		var wire_m: ArrayMesh = q.wire.to_array_mesh()
-		if wire_m != null:
-			_add_mesh_node(root, "PGEServiceDrops", wire_m, _wire_mat, WIRE_CULL_M)
-
-		_add_mm_node(root, "PorchBoxes", _unit_box, q.boxes, PORCH_CULL_M)
-		_add_mm_node(root, "PorchCyls", _unit_cyl, q.cyls, PORCH_CULL_M)
-		_add_mm_node(root, "PlanterFoliage", _unit_ball, q.balls, PORCH_CULL_M)
-
-	for db: DigitBuf in _digit_halves:
-		if db.verts.is_empty():
-			continue
-		var arr: Array = []
-		arr.resize(Mesh.ARRAY_MAX)
-		arr[Mesh.ARRAY_VERTEX] = db.verts
-		arr[Mesh.ARRAY_NORMAL] = db.norms
-		arr[Mesh.ARRAY_INDEX] = db.idx
-		var am := ArrayMesh.new()
-		am.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arr)
-		var holder := Node3D.new()
-		holder.name = db.label
-		holder.position = db.origin
-		add_child(holder)
-		_add_mesh_node(holder, "Digits", am, _digit_mat, PORCH_CULL_M * 0.72)
-
-	# Wave 8B Streetscape Details: split cleanly into North (Z < 0) & South (Z >= 0) halves for fast frustum culling
-	# (strictly <= 6 streetscape draw calls, total <= 38 <= 40 draw calls, zero shadow casters!)
 	var sc_root := Node3D.new()
 	sc_root.name = "PortlandStreetscapeV16"
 	add_child(sc_root)
+	stats["streetscape_draw_calls"] = (
+		_add_mm_cells(sc_root, "ADA_TactileWarningDomes", _ada_dome_mesh, _ada_mat, _ada_items, ADA_CULL_M)
+		+ _add_mm_cells(sc_root, "SidewalkExpansionJoints", _unit_box, _joint_mat, _joint_items, JOINT_CULL_M)
+		+ _add_mm_cells(sc_root, "SidewalkCurbReveals", _unit_box, _curb_mat, _curb_items, CURB_REVEAL_CULL_M)
+	)
 
-	var ada_n: Array = []
-	var ada_s: Array = []
-	for it: Array in _ada_items:
-		if ((it[0] as Transform3D).origin.z) < 0.0:
-			ada_n.append(it)
-		else:
-			ada_s.append(it)
-	if _add_streetscape_mm(sc_root, "ADA_TactileWarningDomes_North", _ada_dome_mesh, _ada_mat, ada_n, ADA_CULL_M):
-		stats["streetscape_draw_calls"] += 1
-	if _add_streetscape_mm(sc_root, "ADA_TactileWarningDomes_South", _ada_dome_mesh, _ada_mat, ada_s, ADA_CULL_M):
-		stats["streetscape_draw_calls"] += 1
-
-	var jnt_n: Array = []
-	var jnt_s: Array = []
-	for it: Array in _joint_items:
-		if ((it[0] as Transform3D).origin.z) < 0.0:
-			jnt_n.append(it)
-		else:
-			jnt_s.append(it)
-	if _add_streetscape_mm(sc_root, "SidewalkExpansionJoints_North", _unit_box, _joint_mat, jnt_n, JOINT_CULL_M):
-		stats["streetscape_draw_calls"] += 1
-	if _add_streetscape_mm(sc_root, "SidewalkExpansionJoints_South", _unit_box, _joint_mat, jnt_s, JOINT_CULL_M):
-		stats["streetscape_draw_calls"] += 1
-
-	var crb_n: Array = []
-	var crb_s: Array = []
-	for it: Array in _curb_items:
-		if ((it[0] as Transform3D).origin.z) < 0.0:
-			crb_n.append(it)
-		else:
-			crb_s.append(it)
-	if _add_streetscape_mm(sc_root, "SidewalkCurbReveals_North", _unit_box, _curb_mat, crb_n, CURB_REVEAL_CULL_M):
-		stats["streetscape_draw_calls"] += 1
-	if _add_streetscape_mm(sc_root, "SidewalkCurbReveals_South", _unit_box, _curb_mat, crb_s, CURB_REVEAL_CULL_M):
-		stats["streetscape_draw_calls"] += 1
-
-	# Wave P1-C: Dedicated batched PorchSteps MultiMeshes (North/South, NOT named PorchBoxes so
-	# YardAndPropPhysicsStreamer keeps railings on Layer 5 while porch stairs walk smoothly on Layer 1!).
+	# Wave P1-C: the porch steps have their own batches, NOT named PorchBoxes, so YardAndPropPhysicsStreamer keeps the
+	# railings on Layer 5 while the porch stairs walk smoothly on Layer 1.
 	if not _porch_step_items.is_empty():
 		var steps_root := Node3D.new()
 		steps_root.name = "PortlandPorchSteps"
 		add_child(steps_root)
-		var st_n: Array = []
-		var st_s: Array = []
-		for it: Array in _porch_step_items:
-			if ((it[0] as Transform3D).origin.z) < 0.0:
-				st_n.append(it)
-			else:
-				st_s.append(it)
-		_add_streetscape_mm(steps_root, "PorchSteps_North", _unit_box, _prop_mat, st_n, PORCH_CULL_M)
-		_add_streetscape_mm(steps_root, "PorchSteps_South", _unit_box, _prop_mat, st_s, PORCH_CULL_M)
+		_add_mm_cells(steps_root, "PorchSteps", _unit_box, _prop_mat, _porch_step_items, STEP_CULL_M)
 
 	# Standalone fallback Layer-1 cell StaticBody3Ds when CollisionStreamer is not present in scene tree
 	if not _fallback_porch_colliders.is_empty():
@@ -2187,37 +2138,18 @@ func _commit_all() -> void:
 			col_root.add_child(sb)
 
 
-func _add_streetscape_mm(parent: Node3D, node_name: String, mesh: Mesh, mat: Material, items: Array, cull: float) -> bool:
-	if items.is_empty() or mesh == null:
-		return false
-	var csum := Vector3.ZERO
+## Splits world-space items into CHUNK_CELL_M squares, one batch each. Returns the number of batches.
+func _add_mm_cells(parent: Node3D, prefix: String, mesh: Mesh, mat: Material, items: Array, cull: float) -> int:
+	var cells: Dictionary = {}
 	for it: Array in items:
-		csum += (it[0] as Transform3D).origin
-	var center: Vector3 = csum / float(items.size())
-	var mm := MultiMesh.new()
-	mm.transform_format = MultiMesh.TRANSFORM_3D
-	mm.use_colors = true
-	mm.use_custom_data = true
-	mm.mesh = mesh
-	mm.instance_count = items.size()
-	for i in range(items.size()):
-		var xf: Transform3D = items[i][0]
-		xf.origin -= center
-		mm.set_instance_transform(i, xf)
-		mm.set_instance_color(i, items[i][1])
-		mm.set_instance_custom_data(i, items[i][2])
-	var mmi := MultiMeshInstance3D.new()
-	mmi.name = node_name
-	mmi.position = center
-	mmi.multimesh = mm
-	mmi.material_override = mat
-	mmi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-	mmi.visibility_range_end = cull
-	mmi.visibility_range_end_margin = minf(16.0, cull * 0.12)
-	mmi.visibility_range_fade_mode = GeometryInstance3D.VISIBILITY_RANGE_FADE_SELF
-	parent.add_child(mmi)
-	stats["draw_calls"] += 1
-	return true
+		var key := _chunk_key((it[0] as Transform3D).origin.x, (it[0] as Transform3D).origin.z)
+		if not cells.has(key):
+			cells[key] = []
+		(cells[key] as Array).append(it)
+	for key: Vector2i in cells:
+		var list: Array = cells[key]
+		_add_mm_node(parent, "%s_%d_%d" % [prefix, key.x, key.y], mesh, mat, list, cull, (list[0][0] as Transform3D).origin)
+	return cells.size()
 
 
 # =============================================================================
@@ -2265,26 +2197,38 @@ func _is_arterial_road_name(road_name: String) -> bool:
 func _push_all_road_seg(ax: float, az: float, bx: float, bz: float, hw: float, is_art: bool, z_tier: float) -> void:
 	if absf(bx - ax) + absf(bz - az) < 1.0:
 		return
-	var si: int = _all_road_segs.size()
-	_all_road_segs.append([ax, az, bx, bz, hw, is_art, z_tier])
-	var pad: float = hw + 18.0
-	var ix0: int = int(floor((minf(ax, bx) - pad) / ROAD_CELL_M))
-	var ix1: int = int(floor((maxf(ax, bx) + pad) / ROAD_CELL_M))
-	var iz0: int = int(floor((minf(az, bz) - pad) / ROAD_CELL_M))
-	var iz1: int = int(floor((maxf(az, bz) + pad) / ROAD_CELL_M))
-	for ix in range(ix0, ix1 + 1):
-		for iz in range(iz0, iz1 + 1):
+	var si: int = _seg_hw.size()
+	_seg_a.append(Vector2(ax, az))
+	_seg_b.append(Vector2(bx, bz))
+	_seg_hw.append(hw)
+	_seg_art.append(1 if is_art else 0)
+	_seg_zt.append(z_tier)
+	_index_road_seg(_all_road_grid, si, ax, az, bx, bz, hw + 18.0)
+	# Wider lookup pad, so every residential lot in the five neighborhoods finds its front street
+	_index_road_seg(_road_grid, si, ax, az, bx, bz, hw + 28.0)
+
+
+func _index_road_seg(grid: Dictionary, si: int, ax: float, az: float, bx: float, bz: float, pad: float) -> void:
+	for ix in range(floori((minf(ax, bx) - pad) / ROAD_CELL_M), floori((maxf(ax, bx) + pad) / ROAD_CELL_M) + 1):
+		for iz in range(floori((minf(az, bz) - pad) / ROAD_CELL_M), floori((maxf(az, bz) + pad) / ROAD_CELL_M) + 1):
 			var key := Vector2i(ix, iz)
-			if not _all_road_grid.has(key):
-				_all_road_grid[key] = PackedInt32Array()
-			var arr: PackedInt32Array = _all_road_grid[key]
-			arr.append(si)
-			_all_road_grid[key] = arr
+			if not grid.has(key):
+				grid[key] = []
+			(grid[key] as Array).append(si)
+
+
+func _clear_road_index() -> void:
+	_seg_a.clear()
+	_seg_b.clear()
+	_seg_hw.clear()
+	_seg_art.clear()
+	_seg_zt.clear()
+	_road_grid.clear()
+	_all_road_grid.clear()
 
 
 func _build_streetscape_road_index() -> void:
-	_all_road_segs.clear()
-	_all_road_grid.clear()
+	_clear_road_index()
 	# 1. Core residential & arterial segments
 	var n_core: int = CORE_ROADS.size() / 5
 	for i in range(n_core):
@@ -2341,23 +2285,14 @@ func _build_streetscape_road_index() -> void:
 				continue
 			_push_all_road_seg(ax, az, bx, bz, hw, is_art, zt)
 
+	for grid: Dictionary in [_all_road_grid, _road_grid]:
+		for key: Vector2i in grid:
+			grid[key] = PackedInt32Array(grid[key] as Array)
+
 
 ## Signed distance from world point p to the nearest road asphalt edge across ALL arterials & traffic_lanes.
 func _all_road_clearance(p: Vector2) -> float:
-	var key := Vector2i(int(floor(p.x / ROAD_CELL_M)), int(floor(p.y / ROAD_CELL_M)))
-	var best: float = 999.0
-	if not _all_road_grid.has(key):
-		return best
-	var list: PackedInt32Array = _all_road_grid[key]
-	for si: int in list:
-		var rec: Array = _all_road_segs[si]
-		var q: Vector2 = Geometry2D.get_closest_point_to_segment(
-			p, Vector2(float(rec[0]), float(rec[1])), Vector2(float(rec[2]), float(rec[3]))
-		)
-		var clr: float = p.distance_to(q) - float(rec[4])
-		if clr < best:
-			best = clr
-	return best
+	return _clearance_in(_all_road_grid, p)
 
 
 func _nearest_arterial_frame(p: Vector2, max_dist: float) -> Dictionary:
@@ -2371,11 +2306,10 @@ func _nearest_arterial_frame(p: Vector2, max_dist: float) -> Dictionary:
 	var best_zt: float = 0.030
 	var list: PackedInt32Array = _all_road_grid[key]
 	for si: int in list:
-		var rec: Array = _all_road_segs[si]
-		if not bool(rec[5]):
+		if _seg_art[si] == 0:
 			continue
-		var a := Vector2(float(rec[0]), float(rec[1]))
-		var b := Vector2(float(rec[2]), float(rec[3]))
+		var a: Vector2 = _seg_a[si]
+		var b: Vector2 = _seg_b[si]
 		var q: Vector2 = Geometry2D.get_closest_point_to_segment(p, a, b)
 		var d: float = p.distance_to(q)
 		if d < best_d:
@@ -2385,8 +2319,8 @@ func _nearest_arterial_frame(p: Vector2, max_dist: float) -> Dictionary:
 			best_d = d
 			best_q = q
 			best_dir = delta.normalized()
-			best_hw = float(rec[4])
-			best_zt = float(rec[6])
+			best_hw = _seg_hw[si]
+			best_zt = _seg_zt[si]
 	if best_d >= max_dist:
 		return {}
 	return {"q": best_q, "dir": best_dir, "hw": best_hw, "z_tier": best_zt, "dist": best_d}
@@ -2401,9 +2335,8 @@ func _nearest_cross_street(p: Vector2, art_dir: Vector2, max_dist: float) -> Dic
 	if _all_road_grid.has(key):
 		var list: PackedInt32Array = _all_road_grid[key]
 		for si: int in list:
-			var rec: Array = _all_road_segs[si]
-			var a := Vector2(float(rec[0]), float(rec[1]))
-			var b := Vector2(float(rec[2]), float(rec[3]))
+			var a: Vector2 = _seg_a[si]
+			var b: Vector2 = _seg_b[si]
 			var delta := b - a
 			if delta.length_squared() < 1.0:
 				continue
@@ -2416,7 +2349,7 @@ func _nearest_cross_street(p: Vector2, art_dir: Vector2, max_dist: float) -> Dic
 			if d < best_d:
 				best_d = d
 				best_dir = sdir
-				best_hw = float(rec[4])
+				best_hw = _seg_hw[si]
 				found = true
 	return {"found": found, "dir": best_dir, "hw": best_hw}
 
@@ -2562,15 +2495,11 @@ func _build_ada_tactile_domes(inst: Dictionary) -> void:
 			try_add_ix.call(Vector2(float(g[0]) - 8.2, float(g[2]) + 8.2))
 
 	# Source 3: Arterial x Cross-street intersections across ALL 9 major arterials + neighborhood grid!
-	var art_segs: Array = []
-	var all_n: int = _all_road_segs.size()
-	for si in range(all_n):
-		if bool(_all_road_segs[si][5]):
-			art_segs.append(si)
-	for ai: int in art_segs:
-		var ra: Array = _all_road_segs[ai]
-		var a0 := Vector2(float(ra[0]), float(ra[1]))
-		var a1 := Vector2(float(ra[2]), float(ra[3]))
+	for ai in range(_seg_art.size()):
+		if _seg_art[ai] == 0:
+			continue
+		var a0: Vector2 = _seg_a[ai]
+		var a1: Vector2 = _seg_b[ai]
 		var adir := (a1 - a0).normalized()
 		var min_ax: float = minf(a0.x, a1.x) - 10.0
 		var max_ax: float = maxf(a0.x, a1.x) + 10.0
@@ -2590,9 +2519,8 @@ func _build_ada_tactile_domes(inst: Dictionary) -> void:
 					if bi == ai or visited.has(bi):
 						continue
 					visited[bi] = true
-					var rb: Array = _all_road_segs[bi]
-					var b0 := Vector2(float(rb[0]), float(rb[1]))
-					var b1 := Vector2(float(rb[2]), float(rb[3]))
+					var b0: Vector2 = _seg_a[bi]
+					var b1: Vector2 = _seg_b[bi]
 					if maxf(b0.x, b1.x) < min_ax or minf(b0.x, b1.x) > max_ax:
 						continue
 					if maxf(b0.y, b1.y) < min_az or minf(b0.y, b1.y) > max_az:
@@ -2812,43 +2740,59 @@ func _build_sidewalk_joints_and_curb_reveals() -> void:
 
 
 func _add_mesh_node(parent: Node3D, node_name: String, mesh: Mesh, mat: Material, cull: float) -> void:
+	if mesh == null:
+		return
 	var mi := MeshInstance3D.new()
 	mi.name = node_name
 	mi.mesh = mesh
 	mi.material_override = mat
-	mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-	mi.visibility_range_end = cull
-	mi.visibility_range_end_margin = minf(18.0, cull * 0.12)
+	_set_cull(mi, cull, mesh.get_aabb())
 	parent.add_child(mi)
 	stats["draw_calls"] += 1
 
 
-func _add_mm_node(parent: Node3D, node_name: String, mesh: Mesh, items: Array, cull: float) -> void:
-	if items.is_empty():
+## `items` are [Transform3D, Color, Color custom]; `origin` is subtracted from their positions and becomes the node's own.
+func _add_mm_node(parent: Node3D, node_name: String, mesh: Mesh, mat: Material, items: Array, cull: float,
+		origin: Vector3 = Vector3.ZERO) -> void:
+	if items.is_empty() or mesh == null:
 		return
+	var n: int = items.size()
 	var mm := MultiMesh.new()
 	mm.transform_format = MultiMesh.TRANSFORM_3D
 	mm.use_colors = true
 	mm.use_custom_data = true
 	mm.mesh = mesh
-	mm.instance_count = items.size()
-	for i in range(items.size()):
-		mm.set_instance_transform(i, items[i][0])
-		mm.set_instance_color(i, items[i][1])
-		mm.set_instance_custom_data(i, items[i][2])
+	mm.instance_count = n
+	var bounds := AABB((items[0][0] as Transform3D).origin - origin, Vector3.ZERO)
+	for i in range(n):
+		var it: Array = items[i]
+		var xf: Transform3D = it[0]
+		xf.origin -= origin
+		bounds = bounds.expand(xf.origin)
+		mm.set_instance_transform(i, xf)
+		mm.set_instance_color(i, it[1])
+		mm.set_instance_custom_data(i, it[2])
 	var mmi := MultiMeshInstance3D.new()
 	mmi.name = node_name
+	mmi.position = origin
 	mmi.multimesh = mm
 	if DisplayServer.get_name() == "headless":
 		var tfs: Array = []
-		tfs.resize(items.size())
-		for i in range(items.size()):
-			tfs[i] = items[i][0]
+		for it: Array in items:
+			var local: Transform3D = it[0]
+			local.origin -= origin
+			tfs.append(local)
 		mmi.set_meta(&"instance_transforms", tfs)
-	mmi.material_override = _prop_mat
-	mmi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-	mmi.visibility_range_end = cull
-	mmi.visibility_range_end_margin = minf(14.0, cull * 0.12)
+	mmi.material_override = mat
+	_set_cull(mmi, cull, bounds)
 	mmi.visibility_range_fade_mode = GeometryInstance3D.VISIBILITY_RANGE_FADE_SELF
 	parent.add_child(mmi)
 	stats["draw_calls"] += 1
+
+
+## The engine measures visibility_range_end to the centre of the batch, so the batch's radius is added: every item is
+## then drawn out to about `cull` metres from the camera.
+func _set_cull(node: GeometryInstance3D, cull: float, bounds: AABB) -> void:
+	node.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	node.visibility_range_end_margin = minf(14.0, cull * 0.12)
+	node.visibility_range_end = cull + bounds.size.length() * 0.5

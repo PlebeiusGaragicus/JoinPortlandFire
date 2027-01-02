@@ -8,7 +8,7 @@ extends Node3D
 ##   - Commercial 3-yd steel dumpsters (~140-240) along business service edges on Hawthorne,
 ##     Belmont, Division, Chavez, Powell & Stark.
 ##
-## Never on road asphalt, inside buildings, blocking doorways, or on the Station 9 apron.
+## Never on road asphalt, inside buildings, blocking doorways, on the Station 9 apron, or within 1.5 m of a V16 hero landmark.
 ##
 ## Live Radiant-Heat Exposure API (for RadiantHeatExposureEngine & FirePropagationEngine):
 ##   apply_radiant_heat(fire_pos, hrr_kw, delta) -> Array[Dictionary]
@@ -18,10 +18,10 @@ extends Node3D
 ##   reset_all()
 ##
 ## Performance:
-##   - 1 MultiMesh per bin type and 96 m tile, so only the tiles around the camera draw, + 1 for slumped bins
+##   - 1 MultiMesh per bin type and 64 m tile, so only the tiles around the camera draw, + 1 for slumped bins
 ##     (a visibility range is measured to the centre of the node's box: one city-wide MultiMesh would vanish everywhere
 ##     but in the middle of town, and leave its colliders behind)
-##   - Shadows OFF, visibility cull 165 m / 200 m for dumpsters
+##   - Shadows OFF, every tile culled at 115 m from its middle; tiles are 64 m, so a bin is drawn to at least 70 m
 ##   - Setup about 0.25 s, plus up to 0.2 s where WorldData has not yet read the road mesh
 ##
 ## Ground contact:
@@ -46,9 +46,9 @@ const TYPE_GLASS: int    = 2
 const TYPE_DUMPSTER: int = 3
 const N_INTACT_TYPES: int = 4
 
-const RESIDENTIAL_CULL_M: float = 165.0
-const DUMPSTER_CULL_M: float = 200.0
-const TILE_M: float = 96.0
+const BIN_CULL_M: float = 115.0
+const BIN_CULL_MARGIN_M: float = 12.0
+const TILE_M: float = 64.0
 
 const RADIANT_MAX_M: float = 22.0
 const MELT_THRESHOLD_KWM2: float = 4.5
@@ -188,7 +188,7 @@ func setup(wd: WorldData, wx: WeatherLightingController = null, instances_data: 
 	for key: String in [
 		"residential_clusters", "trash_bins", "recycle_bins", "glass_bins",
 		"dumpsters", "rejected_on_road", "rejected_in_building", "rejected_on_apron",
-		"rejected_overlap", "melting", "burning", "slumped", "knocked", "draw_calls", "setup_ms",
+		"rejected_overlap", "rejected_on_hero", "melting", "burning", "slumped", "knocked", "draw_calls", "setup_ms",
 	]:
 		stats[key] = 0
 
@@ -229,9 +229,9 @@ func setup(wd: WorldData, wx: WeatherLightingController = null, instances_data: 
 	stats["residential_clusters"] = int(min(counts[TYPE_TRASH], counts[TYPE_RECYCLE], counts[TYPE_GLASS]))
 	stats["setup_ms"] = Time.get_ticks_msec() - _t0_ms
 
-	print("  PortlandBinsAndDumpsters: %d residential clusters (%d trash + %d recycle + %d glass Curby) + %d commercial 3-yd dumpsters | %d MultiMesh tiles | setup %d ms" % [
+	print("  PortlandBinsAndDumpsters: %d residential clusters (%d trash + %d recycle + %d glass Curby) + %d commercial 3-yd dumpsters | %d kept off hero landmarks | %d MultiMesh tiles | setup %d ms" % [
 		stats["residential_clusters"], stats["trash_bins"], stats["recycle_bins"], stats["glass_bins"],
-		stats["dumpsters"], stats["draw_calls"], stats["setup_ms"],
+		stats["dumpsters"], stats["rejected_on_hero"], stats["draw_calls"], stats["setup_ms"],
 	])
 
 
@@ -365,10 +365,6 @@ func _init_melted_pool() -> void:
 	_melted_node.visible = false            # until something melts
 
 
-func _cull_distance(bin_type: int) -> float:
-	return DUMPSTER_CULL_M if bin_type == TYPE_DUMPSTER else RESIDENTIAL_CULL_M
-
-
 ## Registers every planned [type, Transform3D] and hands each type and tile its own MultiMesh.
 func _build_tiles(items: Array[Array]) -> void:
 	var tiles: Dictionary = {}              # Vector3i(type, tile x, tile z) -> Array of BinInstance
@@ -382,9 +378,8 @@ func _build_tiles(items: Array[Array]) -> void:
 	for key: Vector3i in tiles:
 		var mmi := _new_mm_node("%s_%d_%d" % [names[key.x], key.y, key.z], _meshes[key.x])
 		mmi.multimesh.instance_count = (tiles[key] as Array).size()
-		# Measured to the middle of the tile, so its half-diagonal is added to keep the near corner from popping.
-		mmi.visibility_range_end = _cull_distance(key.x) + TILE_M * 0.71
-		mmi.visibility_range_end_margin = minf(18.0, _cull_distance(key.x) * 0.10)
+		mmi.visibility_range_end = BIN_CULL_M
+		mmi.visibility_range_end_margin = BIN_CULL_MARGIN_M
 		mmi.visibility_range_fade_mode = GeometryInstance3D.VISIBILITY_RANGE_FADE_SELF
 		for bi: BinInstance in tiles[key]:
 			bi.mm = mmi.multimesh
@@ -474,6 +469,8 @@ func _footprint_blocker(bin_type: int, p: Vector2, yaw: float) -> String:
 	for q: Vector2 in pts:
 		if STATION9_LOT.has_point(q) or FRED_MEYER_LOT.has_point(q):
 			return "rejected_on_apron"
+		if HawthorneBelmontNightlife.hero_blocks(Rect2(q, Vector2.ZERO)):
+			return "rejected_on_hero"
 		if _road_clearance(q) < 0.30:
 			return "rejected_on_road"
 		if _point_inside_building(q, -0.02):
@@ -532,6 +529,9 @@ func _plan_residential_clusters(inst: Dictionary, out: Array[Array]) -> void:
 				continue
 			if STATION9_LOT.has_point(pt) or FRED_MEYER_LOT.has_point(pt):
 				continue
+			if HawthorneBelmontNightlife.hero_blocks(Rect2(pt, Vector2.ZERO)):
+				stats["rejected_on_hero"] += 1
+				continue                        # a landmark has replaced this building
 			var yaw: float = float(r[4])
 			# Pick the building face nearest a street so the curbside cluster reads as "out for collection".
 			var closest_street_vec := _vector_to_nearest_street(pt)
@@ -1130,7 +1130,8 @@ func _tumble_bin(bi: BinInstance, dir: Vector3, speed: float) -> void:
 	var mi := MeshInstance3D.new()
 	mi.mesh = _meshes[bi.bin_type]
 	mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-	mi.visibility_range_end = _cull_distance(bi.bin_type)
+	mi.visibility_range_end = BIN_CULL_M
+	mi.visibility_range_end_margin = BIN_CULL_MARGIN_M
 	rb.add_child(mi)
 	rb.transform = Transform3D(bi.original_basis, bi.pos + Vector3.UP * SPAWN_CLEARANCE_M)
 	add_child(rb)

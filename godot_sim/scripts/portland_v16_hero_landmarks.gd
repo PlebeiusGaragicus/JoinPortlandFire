@@ -7,7 +7,8 @@ extends Node3D
 ## until their hero replacement lands.
 ##
 ## For each loaded hero landmark, this controller:
-##   1. Configures LOD visibility range (900 m / 40 m margin), linear vertex-color albedo on vertex-colored
+##   1. Configures tiered visibility ranges (structure 460 m, fine detail 190 m, interiors 72 m, measured from the edge of
+##      each mesh), a camera-distance shadow-caster toggle, interior occluder boxes, linear vertex-color albedo on vertex-colored
 ##      surfaces, double-sided transparent glass, wet-weather material registration, and emissive night glow.
 ##   2. Reads the GLB's *_Markers empty hierarchy to build exact Jolt StaticBody3D colliders:
 ##        - BOX_* / OBOX_*    -> Layer 2 wall colliders (BoxShape3D)
@@ -33,8 +34,39 @@ const LAYER_FLOOR := 1
 const LAYER_WALL := 2
 const LAYER_PROP := 16
 
-const HERO_CULL_M := 900.0
-const HERO_CULL_MARGIN := 40.0
+# --- Tiered visibility. The engine measures to the centre of a mesh's AABB and many hero meshes span whole blocks, so
+# _dress_hero() adds each mesh's half diagonal: these are distances from the edge of the mesh ---
+enum Tier { STRUCTURE, DETAIL, INTERIOR }
+const STRUCTURE_CULL_M := 460.0
+const STRUCTURE_CULL_MARGIN := 40.0
+const DETAIL_CULL_M := 190.0
+const DETAIL_CULL_MARGIN := 16.0
+const INTERIOR_CULL_M := 72.0
+const INTERIOR_CULL_MARGIN := 6.0
+## Node names are split at "_". INTERIOR_SEGMENTS must match a whole segment, so "Haw_BarOfTheGods", "HawCommon_Pub4343",
+## "SpaceRoom_Building" and "B_Classrooms" stay architecture.
+const INTERIOR_SEGMENTS: Array[String] = [
+	"lobby", "room", "rooms", "bar", "pub", "dining", "shelf", "shelves", "museum", "exhibit", "upstairs",
+]
+const DETAIL_WORDS: Array[String] = [
+	"detail", "trim", "sign", "plaza", "site", "prop", "glass", "awning",
+	"pump", "bollard", "hydrant", "planting", "plants", "seating",
+]
+
+# --- Shadow casters by camera distance. The sun's shadow range is 95 m (WeatherLightingController), so nothing visible changes ---
+const SHADOW_ON_M := 110.0
+const SHADOW_OFF_M := 120.0
+const DETAIL_SHADOW_ON_M := 40.0
+const DETAIL_SHADOW_OFF_M := 50.0
+const SHADOW_LOD_PERIOD := 0.25           ## Seconds for one full pass over every mesh, spread across frames
+
+const OCCLUDER_CAMERA_PAD_M := 1.3        ## An occluder is off while the camera is inside it or this close to it
+const OCCLUDER_AABB_TOL_M := 0.35         ## A GLB whose bounds moved more than this was re-exported: skip its baked boxes
+const CUT_CELL_M := 64.0                  ## Grid cell of the shell-cut lookup
+
+const AUTO_WALK_CACHE_PATH := "user://v17_autowalk_cache_v1.bin"
+const AUTO_WALK_CACHE_VERSION := 1
+
 const ENTRY_RAMP_M := 1.35
 const OBB_MATCH_RADIUS_M := 0.85
 
@@ -103,6 +135,159 @@ const AUDIT_SITES: Array[Dictionary] = [
 	{"id": "mt_tabor_architecture", "label": "Mt. Tabor Gatehouse #5 & park architecture"},
 	{"id": "belmont_firehouse", "label": "Belmont Firehouse"},
 ]
+
+## Occluder boxes baked from the hero GLBs: id -> [bounds of the whole hero, box, box, ...] in world space.
+## Each box lies at least 1.5 m inside solid walls, clear of the modelled interiors and below the roof, and at least 98.5 % of
+## the sight lines through it (street and low aerial views out to 120 m) end on opaque hero geometry. Heroes that are not
+## listed have windows, canopies or courtyards one can see through: a box there would hide visible scenery.
+const HERO_OCCLUDERS: Dictionary = {
+	"se28th_kens_laurelhurst_mkt": [
+		AABB(Vector3(-1163.70, 43.43, -1402.35), Vector3(418.70, 20.64, 306.70)),
+		AABB(Vector3(-1152.12, 45.17, -1348.04), Vector3(10.50, 12.52, 58.50)),
+		AABB(Vector3(-1146.70, 45.74, -1109.10), Vector3(14.00, 3.83, 12.00)),
+	],
+	"atkinson_school": [
+		AABB(Vector3(1324.76, 62.08, 596.64), Vector3(138.53, 16.16, 86.22)),
+		AABB(Vector3(1328.76, 64.61, 604.64), Vector3(58.50, 4.12, 34.00)),
+		AABB(Vector3(1399.76, 64.61, 615.64), Vector3(61.00, 4.41, 22.50)),
+	],
+	"bagdad_theater": [
+		AABB(Vector3(-260.14, 48.28, -150.52), Vector3(30.58, 22.19, 55.08)),
+		AABB(Vector3(-254.64, 59.89, -132.02), Vector3(19.50, 3.98, 34.00)),
+	],
+	"belmont_33rd_row": [
+		AABB(Vector3(-665.14, 45.12, -676.36), Vector3(95.44, 12.75, 68.24)),
+		AABB(Vector3(-610.14, 47.01, -628.36), Vector3(18.00, 4.20, 10.00)),
+		AABB(Vector3(-586.64, 47.01, -628.36), Vector3(12.00, 7.30, 11.50)),
+	],
+	"belmont_42nd_44th": [
+		AABB(Vector3(281.19, 51.93, -653.02), Vector3(195.46, 17.26, 36.88)),
+		AABB(Vector3(315.19, 58.47, -649.02), Vector3(34.50, 7.52, 24.00)),
+	],
+	"belmont_bare_bones": [
+		AABB(Vector3(-1069.82, 38.27, -683.13), Vector3(84.02, 14.49, 79.19)),
+		AABB(Vector3(-1066.82, 39.78, -635.13), Vector3(15.00, 10.13, 29.50)),
+		AABB(Vector3(-1063.82, 39.78, -671.63), Vector3(10.00, 7.25, 16.50)),
+		AABB(Vector3(-1018.92, 40.19, -676.83), Vector3(12.00, 7.66, 19.00)),
+	],
+	"burnside_22nd_25th": [
+		AABB(Vector3(-1643.24, 40.54, -1399.16), Vector3(248.34, 10.71, 79.29)),
+		AABB(Vector3(-1481.51, 42.34, -1345.60), Vector3(17.00, 4.37, 24.00)),
+	],
+	"creston_school": [
+		AABB(Vector3(570.03, 64.40, 1603.36), Vector3(145.94, 16.21, 113.52)),
+		AABB(Vector3(586.03, 68.60, 1604.86), Vector3(17.00, 3.60, 74.00)),
+	],
+	"div_37th_plaza": [
+		AABB(Vector3(-255.83, 43.62, 577.02), Vector3(50.13, 16.74, 65.01)),
+		AABB(Vector3(-213.33, 45.44, 611.02), Vector3(6.00, 5.72, 10.50)),
+	],
+	"div_bollywood_block": [
+		AABB(Vector3(-960.40, 38.89, 610.80), Vector3(113.26, 12.93, 77.18)),
+		AABB(Vector3(-930.90, 40.77, 658.30), Vector3(40.00, 4.35, 21.50)),
+		AABB(Vector3(-877.40, 40.77, 612.30), Vector3(28.50, 4.55, 25.50)),
+		AABB(Vector3(-955.90, 40.77, 624.80), Vector3(8.00, 6.22, 13.00)),
+	],
+	"div_cibo_block": [
+		AABB(Vector3(-453.69, 42.80, 609.37), Vector3(58.79, 10.53, 72.02)),
+		AABB(Vector3(-429.00, 44.84, 659.43), Vector3(32.50, 5.75, 20.00)),
+	],
+	"div_crossing_32nd": [
+		AABB(Vector3(-875.25, 39.66, 616.10), Vector3(126.06, 18.52, 70.77)),
+		AABB(Vector3(-872.75, 45.03, 659.60), Vector3(61.00, 9.90, 16.00)),
+		AABB(Vector3(-785.25, 45.03, 621.10), Vector3(34.50, 9.55, 17.00)),
+		AABB(Vector3(-790.25, 45.03, 658.10), Vector3(12.50, 7.70, 27.50)),
+		AABB(Vector3(-844.75, 45.03, 617.60), Vector3(12.00, 9.10, 20.00)),
+	],
+	"div_lauretta_block": [
+		AABB(Vector3(-689.58, 40.96, 655.12), Vector3(145.87, 18.06, 28.17)),
+		AABB(Vector3(-630.08, 42.62, 659.12), Vector3(23.50, 6.44, 15.50)),
+	],
+	"div_reel_m_inn": [
+		AABB(Vector3(-1452.12, 27.95, 609.55), Vector3(53.14, 10.55, 77.65)),
+		AABB(Vector3(-1436.62, 29.27, 664.05), Vector3(13.00, 3.91, 21.50)),
+		AABB(Vector3(-1411.62, 29.27, 611.05), Vector3(8.50, 4.18, 27.50)),
+		AABB(Vector3(-1449.12, 29.27, 667.05), Vector3(6.00, 6.65, 11.50)),
+	],
+	"east_burnside_tabor": [
+		AABB(Vector3(1082.53, 62.45, -1385.33), Vector3(190.32, 10.25, 99.32)),
+		AABB(Vector3(1252.40, 63.88, -1349.41), Vector3(18.50, 5.54, 55.50)),
+	],
+	"franklin_high": [
+		AABB(Vector3(1057.55, 56.70, 722.17), Vector3(234.58, 35.42, 288.30)),
+		AABB(Vector3(1141.05, 63.70, 876.67), Vector3(20.50, 10.15, 130.00)),
+		AABB(Vector3(1255.55, 63.70, 878.67), Vector3(18.50, 10.15, 107.00)),
+		AABB(Vector3(1264.05, 63.70, 724.17), Vector3(25.50, 12.20, 69.00)),
+	],
+	"glencoe_school": [
+		AABB(Vector3(852.40, 61.90, -779.90), Vector3(74.00, 18.37, 110.32)),
+		AABB(Vector3(865.40, 62.96, -696.90), Vector3(13.50, 8.88, 23.00)),
+	],
+	"haw_apizza_porqueno": [
+		AABB(Vector3(566.30, 52.28, -199.93), Vector3(202.81, 18.42, 39.43)),
+		AABB(Vector3(629.80, 56.41, -189.43), Vector3(46.50, 11.15, 16.00)),
+	],
+	"haw_common_grounds_43rd": [
+		AABB(Vector3(316.53, 49.43, -201.45), Vector3(85.99, 7.66, 72.83)),
+		AABB(Vector3(390.03, 51.16, -190.45), Vector3(9.50, 3.66, 16.00)),
+		AABB(Vector3(347.53, 51.16, -195.95), Vector3(7.50, 3.68, 18.00)),
+		AABB(Vector3(376.53, 51.16, -189.95), Vector3(8.00, 3.64, 12.00)),
+	],
+	"haw_cubo_bazi_32nd": [
+		AABB(Vector3(-887.29, 45.08, -193.35), Vector3(128.99, 11.75, 95.10)),
+		AABB(Vector3(-852.29, 46.86, -140.35), Vector3(28.00, 5.24, 21.50)),
+		AABB(Vector3(-769.79, 46.86, -144.35), Vector3(10.00, 5.92, 13.00)),
+		AABB(Vector3(-833.29, 46.86, -191.85), Vector3(6.00, 5.67, 14.00)),
+		AABB(Vector3(-846.79, 46.86, -189.35), Vector3(6.00, 6.65, 13.00)),
+		AABB(Vector3(-797.79, 46.86, -115.35), Vector3(8.50, 4.26, 6.00)),
+	],
+	"haw_jam_22nd_gateway": [
+		AABB(Vector3(-1840.21, 28.11, -217.22), Vector3(255.45, 21.59, 93.24)),
+		AABB(Vector3(-1696.37, 34.43, -147.75), Vector3(23.50, 11.72, 12.00)),
+	],
+	"haw_spaceroom_quarterworld": [
+		AABB(Vector3(727.20, 54.41, -195.74), Vector3(154.15, 17.55, 80.20)),
+		AABB(Vector3(728.70, 56.30, -144.03), Vector3(16.00, 3.85, 17.00)),
+		AABB(Vector3(852.09, 60.52, -142.30), Vector3(26.50, 5.06, 14.00)),
+	],
+	"hosford_middle": [
+		AABB(Vector3(-1242.56, 35.74, 417.54), Vector3(109.94, 16.96, 122.77)),
+		AABB(Vector3(-1164.56, 41.16, 452.04), Vector3(13.50, 8.44, 83.00)),
+	],
+	"laurelhurst_theater": [
+		AABB(Vector3(-1195.90, 42.76, -1427.84), Vector3(24.20, 16.80, 58.24)),
+		AABB(Vector3(-1192.40, 44.45, -1426.34), Vector3(14.50, 5.19, 39.00)),
+	],
+	"movie_madness": [
+		AABB(Vector3(378.80, 52.58, -653.42), Vector3(27.68, 9.54, 41.08)),
+		AABB(Vector3(388.30, 53.92, -623.92), Vector3(10.00, 3.52, 10.00)),
+	],
+	"mt_tabor_architecture": [
+		AABB(Vector3(1601.29, 89.19, -667.72), Vector3(481.74, 77.81, 607.42)),
+		AABB(Vector3(1644.07, 95.35, -77.32), Vector3(7.50, 5.64, 8.50)),
+		AABB(Vector3(1814.68, 95.33, -81.40), Vector3(12.00, 6.44, 10.50)),
+	],
+	"mt_tabor_middle": [
+		AABB(Vector3(1370.82, 65.64, -1215.90), Vector3(121.33, 13.16, 120.40)),
+		AABB(Vector3(1375.82, 69.37, -1137.90), Vector3(72.00, 3.93, 22.00)),
+	],
+	"providence_hospital": [
+		AABB(Vector3(592.72, 50.66, -2014.41), Vector3(333.55, 62.64, 227.56)),
+		AABB(Vector3(597.72, 58.62, -1844.91), Vector3(66.00, 5.53, 33.00)),
+	],
+	"richmond_school": [
+		AABB(Vector3(162.08, 46.90, 403.57), Vector3(56.43, 20.02, 93.52)),
+		AABB(Vector3(180.08, 49.00, 439.07), Vector3(18.50, 6.62, 53.00)),
+	],
+	"safeway_hawthorne": [
+		AABB(Vector3(-1228.98, 48.22, -153.50), Vector3(99.69, 18.11, 71.63)),
+		AABB(Vector3(-1221.98, 51.50, -123.00), Vector3(81.50, 7.96, 30.00)),
+	],
+	"sunnyside_school": [
+		AABB(Vector3(-557.88, 45.21, -501.37), Vector3(90.56, 13.13, 83.77)),
+		AABB(Vector3(-551.88, 47.00, -441.87), Vector3(77.50, 8.49, 10.50)),
+	],
+}
 
 const SHELL_GLBS: Array[String] = [
 	"buildings_inner_v4.glb",
@@ -1071,6 +1256,20 @@ var _cur_wall_pose: Array[Transform3D] = []    # BOX_ / OBOX_
 var _cur_wall_half: PackedVector3Array = PackedVector3Array()
 var _audit_samples: Dictionary = {}    # landmark_id -> PackedVector3Array, elevated tread centroids (visual top)
 var _audit_support: Dictionary = {}    # landmark_id -> PackedVector3Array, visual walkable triangles along the AUDIT_SITES sweeps
+var _walk_cache: Dictionary = {}       # landmark_id -> {sig, faces, risers, audit_samples, audit_support}, only during setup()
+var _walk_cache_env := ""
+var _walk_cache_dirty := false
+var _cut_grid: Dictionary = {}         # Vector2i(CUT_CELL_M cell) -> Array of shell-cut Rect2
+# Shadow LOD: one entry per hero mesh that may cast, same index in all arrays
+var _shadow_mesh: Array[MeshInstance3D] = []
+var _shadow_box: Array[AABB] = []
+var _shadow_near: PackedFloat32Array = PackedFloat32Array()
+var _shadow_far: PackedFloat32Array = PackedFloat32Array()
+var _shadow_on: PackedByteArray = PackedByteArray()
+var _shadow_next := 0
+var _shadow_due := 0.0
+var _occluders: Array[OccluderInstance3D] = []
+var _occluder_zone: Array[AABB] = []   # The box grown by OCCLUDER_CAMERA_PAD_M
 
 
 func setup(wd: WorldData, wx: WeatherLightingController) -> void:
@@ -1097,6 +1296,8 @@ func setup(wd: WorldData, wx: WeatherLightingController) -> void:
 		"auto_walk_risers": 0,
 		"auto_walk_bodies": 0,
 		"auto_walk_ms": 0.0,
+		"auto_walk_cached": 0,
+		"occluders": 0,
 		"sign_materials": 0,
 		"window_materials": 0,
 		"shell_triangles_removed": 0,
@@ -1108,8 +1309,12 @@ func setup(wd: WorldData, wx: WeatherLightingController) -> void:
 		"setup_ms": 0,
 	}
 
+	_load_walk_cache()
 	for spec: Dictionary in HERO_SPECS:
 		_mount_landmark(spec)
+	_save_walk_cache()
+	_build_cut_grid()
+	_update_hero_shadow_lod(SHADOW_LOD_PERIOD)
 
 	if not _active_shell_cuts.is_empty():
 		_clear_old_world()
@@ -1120,7 +1325,7 @@ func setup(wd: WorldData, wx: WeatherLightingController) -> void:
 	stats["window_materials"] = _window_mats.size()
 	stats["setup_ms"] = Time.get_ticks_msec() - t0
 
-	print("  PortlandV16HeroLandmarks: %d/%d heroes mounted (%d tris, %d wall/%d floor/%d prop colliders, %d auto-walk stair/floor tris incl. %d risers in %d bodies, %.0f ms) | %d shell tris, %d panel pieces (%d tris), %d wall pieces, %d old colliders cleared, %d ms" % [
+	print("  PortlandV16HeroLandmarks: %d/%d heroes mounted (%d tris, %d wall/%d floor/%d prop colliders, %d auto-walk stair/floor tris incl. %d risers in %d bodies, %d cached, %.0f ms), %d occluders | %d shell tris, %d panel pieces (%d tris), %d wall pieces, %d old colliders cleared, %d ms" % [
 		stats["loaded_count"],
 		stats["total_specs"],
 		stats["triangles"],
@@ -1130,7 +1335,9 @@ func setup(wd: WorldData, wx: WeatherLightingController) -> void:
 		stats["auto_walk_tris"],
 		stats["auto_walk_risers"],
 		stats["auto_walk_bodies"],
+		stats["auto_walk_cached"],
 		stats["auto_walk_ms"],
+		stats["occluders"],
 		stats["shell_triangles_removed"],
 		stats["panel_pieces_hidden"],
 		stats["panel_triangles_removed"],
@@ -1177,6 +1384,8 @@ func get_hero_bounds() -> Dictionary:
 
 
 func _process(delta: float) -> void:
+	_update_hero_shadow_lod(delta)
+	_update_occluders()
 	if _sign_mats.is_empty() and _window_mats.is_empty():
 		return
 	_tick += delta
@@ -1189,6 +1398,14 @@ func _exit_tree() -> void:
 	_disconnect_late_listeners()
 	heroes.clear()
 	_active_shell_cuts.clear()
+	_cut_grid.clear()
+	_shadow_mesh.clear()
+	_shadow_box.clear()
+	_shadow_near.clear()
+	_shadow_far.clear()
+	_shadow_on.clear()
+	_occluders.clear()
+	_occluder_zone.clear()
 	_active_old_obbs.clear()
 	_hero_aabbs.clear()
 	_audit_samples.clear()
@@ -1279,33 +1496,38 @@ func _dress_hero(hero_node: Node3D, id: String, per: Dictionary) -> void:
 		if mi == null or mi.mesh == null:
 			continue
 		mi.layers = 1
-		mi.visibility_range_end = HERO_CULL_M
-		mi.visibility_range_end_margin = HERO_CULL_MARGIN
-
 		var mi_aabb := mi.global_transform * mi.mesh.get_aabb()
+		_apply_mesh_lod(mi, mi_aabb)
 		if not has_aabb:
 			combined_aabb = mi_aabb
 			has_aabb = true
 		else:
 			combined_aabb = combined_aabb.merge(mi_aabb)
 
+		var am := mi.mesh as ArrayMesh
 		for s in range(mi.mesh.get_surface_count()):
-			var arr := mi.mesh.surface_get_arrays(s)
 			var tri_count := 0
-			if arr.size() > Mesh.ARRAY_INDEX and arr[Mesh.ARRAY_INDEX] is PackedInt32Array and not (arr[Mesh.ARRAY_INDEX] as PackedInt32Array).is_empty():
-				tri_count = (arr[Mesh.ARRAY_INDEX] as PackedInt32Array).size() / 3
-			elif arr.size() > Mesh.ARRAY_VERTEX and arr[Mesh.ARRAY_VERTEX] is PackedVector3Array:
-				tri_count = (arr[Mesh.ARRAY_VERTEX] as PackedVector3Array).size() / 3
+			var has_vcol := false
+			if am != null:
+				# Counts and format come from the surface header: surface_get_arrays() would read the buffers back from the GPU
+				var idx_len := am.surface_get_array_index_len(s)
+				tri_count = (idx_len if idx_len > 0 else am.surface_get_array_len(s)) / 3
+				has_vcol = (am.surface_get_format(s) & Mesh.ARRAY_FORMAT_COLOR) != 0
+			else:
+				var arr := mi.mesh.surface_get_arrays(s)
+				if arr.size() > Mesh.ARRAY_INDEX and arr[Mesh.ARRAY_INDEX] is PackedInt32Array and not (arr[Mesh.ARRAY_INDEX] as PackedInt32Array).is_empty():
+					tri_count = (arr[Mesh.ARRAY_INDEX] as PackedInt32Array).size() / 3
+				elif arr.size() > Mesh.ARRAY_VERTEX and arr[Mesh.ARRAY_VERTEX] is PackedVector3Array:
+					tri_count = (arr[Mesh.ARRAY_VERTEX] as PackedVector3Array).size() / 3
+				has_vcol = (
+					arr.size() > Mesh.ARRAY_COLOR
+					and arr[Mesh.ARRAY_COLOR] is PackedColorArray
+					and not (arr[Mesh.ARRAY_COLOR] as PackedColorArray).is_empty()
+				)
 			per["surfaces"] += 1
 			per["triangles"] += tri_count
 			stats["surfaces"] += 1
 			stats["triangles"] += tri_count
-
-			var has_vcol := (
-				arr.size() > Mesh.ARRAY_COLOR
-				and arr[Mesh.ARRAY_COLOR] is PackedColorArray
-				and not (arr[Mesh.ARRAY_COLOR] as PackedColorArray).is_empty()
-			)
 
 			var mat := mi.get_surface_override_material(s) as StandardMaterial3D
 			if mat == null:
@@ -1325,9 +1547,118 @@ func _dress_hero(hero_node: Node3D, id: String, per: Dictionary) -> void:
 
 	if has_aabb:
 		_hero_aabbs[id] = combined_aabb
+		_add_occluders(hero_node, id, combined_aabb, meshes)
 
 	if _wx != null:
 		_wx.register_wet_materials_in_tree(hero_node)
+
+
+static func _mesh_tier(node_name: String) -> Tier:
+	var l := node_name.to_lower()
+	for seg: String in l.split("_", false):
+		if seg.begins_with("interior") or seg.begins_with("furn") or INTERIOR_SEGMENTS.has(seg):
+			return Tier.INTERIOR
+	for w: String in DETAIL_WORDS:
+		if l.contains(w):
+			return Tier.DETAIL
+	return Tier.STRUCTURE
+
+
+## Visibility range and shadow-caster entry of one hero mesh. Casters start switched off; _update_hero_shadow_lod() turns
+## the ones near the camera on.
+func _apply_mesh_lod(mi: MeshInstance3D, box: AABB) -> void:
+	var tier := _mesh_tier(String(mi.name))
+	var reach := box.size.length() * 0.5
+	var may_cast := mi.cast_shadow != GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	match tier:
+		Tier.INTERIOR:
+			mi.visibility_range_end = INTERIOR_CULL_M + reach
+			mi.visibility_range_end_margin = INTERIOR_CULL_MARGIN
+			mi.ignore_occlusion_culling = true                    # Seen through the windows, from in front of any occluder
+			return
+		Tier.DETAIL:
+			mi.visibility_range_end = DETAIL_CULL_M + reach
+			mi.visibility_range_end_margin = DETAIL_CULL_MARGIN
+		_:
+			mi.visibility_range_end = STRUCTURE_CULL_M + reach
+			mi.visibility_range_end_margin = STRUCTURE_CULL_MARGIN
+	if not may_cast:
+		return
+	_shadow_mesh.append(mi)
+	_shadow_box.append(box)
+	_shadow_near.append(DETAIL_SHADOW_ON_M if tier == Tier.DETAIL else SHADOW_ON_M)
+	_shadow_far.append(DETAIL_SHADOW_OFF_M if tier == Tier.DETAIL else SHADOW_OFF_M)
+	_shadow_on.append(0)
+
+
+## Lets hero meshes cast shadows only near the camera; they stay visible either way. Each call handles the share of the
+## list that `delta` covers, so every mesh is checked once per SHADOW_LOD_PERIOD without a spike.
+func _update_hero_shadow_lod(delta: float) -> void:
+	var total := _shadow_mesh.size()
+	if total == 0 or not is_inside_tree():
+		return
+	var cam := get_viewport().get_camera_3d()
+	if cam == null:
+		return
+	_shadow_due = minf(_shadow_due + float(total) * delta / SHADOW_LOD_PERIOD, float(total))
+	var todo := int(_shadow_due)
+	_shadow_due -= float(todo)
+	var eye := cam.global_position
+	for _k in todo:
+		var i := _shadow_next
+		_shadow_next = (_shadow_next + 1) % total
+		var box := _shadow_box[i]
+		var on := _shadow_on[i] == 1
+		var limit := _shadow_far[i] if on else _shadow_near[i]
+		var want := eye.distance_squared_to(eye.clamp(box.position, box.end)) <= limit * limit
+		if want == on:
+			continue
+		_shadow_on[i] = 1 if want else 0
+		var mi := _shadow_mesh[i]
+		if is_instance_valid(mi):
+			mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON if want else GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+
+
+func _add_occluders(hero_node: Node3D, id: String, bounds: AABB, meshes: Array[Node]) -> void:
+	if not HERO_OCCLUDERS.has(id):
+		return
+	var baked: Array = HERO_OCCLUDERS[id]
+	var ref: AABB = baked[0]
+	var drift := maxf(bounds.position.distance_to(ref.position), bounds.end.distance_to(ref.end))
+	if drift > OCCLUDER_AABB_TOL_M:
+		push_warning("PortlandV16HeroLandmarks: %s changed shape (%.2f m), its baked occluders are skipped" % [id, drift])
+		return
+	for i in range(1, baked.size()):
+		var box: AABB = baked[i]
+		var shape := BoxOccluder3D.new()
+		shape.size = box.size
+		var occ := OccluderInstance3D.new()
+		occ.name = "Occluder_%d" % i
+		occ.occluder = shape
+		hero_node.add_child(occ)
+		occ.position = box.get_center()                           # Hero roots sit at the world origin
+		_occluders.append(occ)
+		_occluder_zone.append(box.grow(OCCLUDER_CAMERA_PAD_M))
+		stats["occluders"] += 1
+		for n in meshes:
+			var mi := n as MeshInstance3D
+			if mi != null and mi.mesh != null and box.encloses(mi.global_transform * mi.mesh.get_aabb()):
+				mi.ignore_occlusion_culling = true
+
+
+## From inside a box everything around it would count as hidden, so a box the camera enters is switched off.
+func _update_occluders() -> void:
+	if _occluders.is_empty():
+		return
+	var cam := get_viewport().get_camera_3d()
+	if cam == null:
+		return
+	var eye := cam.global_position
+	for i in _occluders.size():
+		var clear := not _occluder_zone[i].has_point(eye)
+		if _occluders[i].visible != clear:
+			_occluders[i].visible = clear
 
 
 func _register_night_material(mat: StandardMaterial3D, mat_name_l: String) -> void:
@@ -1517,6 +1848,11 @@ func _build_auto_walk_colliders(hero_node: Node3D, spec: Dictionary, per: Dictio
 		_clear_marker_volumes()
 		return
 	var t0 := Time.get_ticks_usec()
+	var sig := _file_sig(spec["glb"])
+	if _use_cached_auto_walk(spec, per, sig):
+		stats["auto_walk_ms"] += float(Time.get_ticks_usec() - t0) / 1000.0
+		_clear_marker_volumes()
+		return
 	var box: AABB = _hero_aabbs[id]
 	var base_y := box.position.y
 
@@ -1680,6 +2016,18 @@ func _build_auto_walk_colliders(hero_node: Node3D, spec: Dictionary, per: Dictio
 			faces.append(rc)
 			risers_kept += 1
 
+	var samples := _pick_evenly(audit_cands, AUDIT_SAMPLES_PER_HERO)
+	_commit_auto_walk(spec, per, faces, risers_kept, samples, audit_sup)
+	if not sig.is_empty():
+		_walk_cache[id] = {"sig": sig, "faces": faces, "risers": risers_kept, "audit_samples": samples, "audit_support": audit_sup}
+		_walk_cache_dirty = true
+	stats["auto_walk_ms"] += float(Time.get_ticks_usec() - t0) / 1000.0
+	_clear_marker_volumes()
+
+
+## Spawns the collider body and records the stats and audit data, the same way for fresh and cached surfaces.
+func _commit_auto_walk(spec: Dictionary, per: Dictionary, faces: PackedVector3Array, risers: int, samples: PackedVector3Array, audit_sup: PackedVector3Array) -> void:
+	var id: String = spec["id"]
 	var n_tris: int = faces.size() / 3
 	if n_tris > 0:
 		var shape := ConcavePolygonShape3D.new()
@@ -1694,14 +2042,77 @@ func _build_auto_walk_colliders(hero_node: Node3D, spec: Dictionary, per: Dictio
 		add_child(body)
 		stats["auto_walk_bodies"] += 1
 	per["auto_walk_tris"] = n_tris
-	per["auto_walk_risers"] = risers_kept
+	per["auto_walk_risers"] = risers
 	stats["auto_walk_tris"] += n_tris
-	stats["auto_walk_risers"] += risers_kept
-	_audit_samples[id] = _pick_evenly(audit_cands, AUDIT_SAMPLES_PER_HERO)
+	stats["auto_walk_risers"] += risers
+	_audit_samples[id] = samples
 	if not audit_sup.is_empty():
 		_audit_support[id] = audit_sup
-	stats["auto_walk_ms"] += float(Time.get_ticks_usec() - t0) / 1000.0
-	_clear_marker_volumes()
+
+
+## "<file_size>_<mtime>", or "" when the file is not on disk (exported builds ship only the imported scene).
+static func _file_sig(path: String) -> String:
+	var f := FileAccess.open(path, FileAccess.READ)
+	if f == null:
+		return ""
+	return "%d_%d" % [f.get_length(), FileAccess.get_modified_time(path)]
+
+
+## Everything besides the hero GLB that shapes the surfaces: this script's rules and the ground they are measured against.
+func _walk_cache_key() -> String:
+	var parts: Array[String] = [str(AUTO_WALK_CACHE_VERSION)]
+	for obj: Object in [self, _wd]:
+		var scr := obj.get_script() as Script
+		parts.append(_file_sig(scr.resource_path) if scr != null else "")
+	parts.append(str(hash([_wd.dem_heights, _wd.dem_xmin, _wd.dem_xmax, _wd.dem_ymin, _wd.dem_ymax, _wd.st9_z0, _wd.chavez_x])))
+	return "|".join(parts)
+
+
+func _load_walk_cache() -> void:
+	_walk_cache.clear()
+	_walk_cache_dirty = false
+	_walk_cache_env = _walk_cache_key()
+	if not FileAccess.file_exists(AUTO_WALK_CACHE_PATH):
+		return
+	var f := FileAccess.open(AUTO_WALK_CACHE_PATH, FileAccess.READ)
+	if f == null:
+		return
+	var data: Variant = f.get_var()
+	if not (data is Dictionary):
+		return
+	var d := data as Dictionary
+	if str(d.get("env", "")) == _walk_cache_env and d.get("heroes") is Dictionary:
+		_walk_cache = d["heroes"]
+
+
+func _save_walk_cache() -> void:
+	if _walk_cache_dirty:
+		var f := FileAccess.open(AUTO_WALK_CACHE_PATH, FileAccess.WRITE)
+		if f != null:
+			f.store_var({"env": _walk_cache_env, "heroes": _walk_cache})
+			f.close()
+		else:
+			push_warning("PortlandV16HeroLandmarks: cannot write %s, stair colliders are rebuilt on every boot" % AUTO_WALK_CACHE_PATH)
+	_walk_cache = {}
+	_walk_cache_dirty = false
+
+
+func _use_cached_auto_walk(spec: Dictionary, per: Dictionary, sig: String) -> bool:
+	var rec: Variant = _walk_cache.get(spec["id"])
+	if sig.is_empty() or not (rec is Dictionary):
+		return false
+	var e := rec as Dictionary
+	if (
+		str(e.get("sig", "")) != sig
+		or not (e.get("faces") is PackedVector3Array)
+		or not (e.get("risers") is int)
+		or not (e.get("audit_samples") is PackedVector3Array)
+		or not (e.get("audit_support") is PackedVector3Array)
+	):
+		return false
+	_commit_auto_walk(spec, per, e["faces"], e["risers"], e["audit_samples"], e["audit_support"])
+	stats["auto_walk_cached"] += 1
+	return true
 
 
 func _clear_marker_volumes() -> void:
@@ -2055,7 +2466,7 @@ func _process_world_node(n: Node) -> bool:
 					legacy_node.visible = false
 					legacy_node.queue_free()
 					stats["wall_pieces_hidden"] += 1
-		stats["shell_triangles_removed"] += _cut_tree(n, _active_shell_cuts)
+		stats["shell_triangles_removed"] += _cut_tree(n)
 		return true
 
 	if n is CollisionStreamer:
@@ -2070,9 +2481,9 @@ func _process_world_node(n: Node) -> bool:
 
 	if n is NightCityLifeController or n is InteriorAndStreetLife or n is DetailedBuildingInteriors:
 		_processed_nodes[nid] = true
-		stats["wall_pieces_hidden"] += _hide_instances_in_rects(n, _active_shell_cuts, -INF)
+		stats["wall_pieces_hidden"] += _hide_instances_in_cuts(n)
 		if n is DetailedBuildingInteriors:
-			stats["panel_triangles_removed"] += _cut_tree(n, _active_shell_cuts)
+			stats["panel_triangles_removed"] += _cut_tree(n)
 		return true
 
 	return false
@@ -2130,75 +2541,99 @@ static func _is_panel_owner(n: Node) -> bool:
 
 
 func _clear_panels_in_tree(root: Node) -> void:
-	stats["panel_pieces_hidden"] += _hide_instances_in_rects(root, _active_shell_cuts, -INF)
-	stats["panel_triangles_removed"] += _cut_tree(root, _active_shell_cuts)
+	stats["panel_pieces_hidden"] += _hide_instances_in_cuts(root)
+	stats["panel_triangles_removed"] += _cut_tree(root)
 	for lbl_node in root.find_children("*", "Label3D", true, false):
 		var lbl := lbl_node as Label3D
 		if lbl != null and lbl.visible:
 			var gp := lbl.global_position
-			if _point_in_any_rect(Vector2(gp.x, gp.z), _active_shell_cuts):
+			if _point_in_cuts(Vector2(gp.x, gp.z)):
 				lbl.visible = false
 				stats["panel_pieces_hidden"] += 1
 	for light_node in root.find_children("*", "Light3D", true, false):
 		var l := light_node as Light3D
 		if l != null and l.visible:
 			var gp := l.global_position
-			if _point_in_any_rect(Vector2(gp.x, gp.z), _active_shell_cuts):
+			if _point_in_cuts(Vector2(gp.x, gp.z)):
 				l.visible = false
 				stats["panel_pieces_hidden"] += 1
 
 
-func _cut_tree(root: Node, rects: Array[Rect2]) -> int:
+func _cut_tree(root: Node) -> int:
 	var removed := 0
 	var meshes: Array[Node] = root.find_children("*", "MeshInstance3D", true, false)
 	if root is MeshInstance3D:
 		meshes.append(root)
 	for m in meshes:
-		removed += _cut_mesh(m as MeshInstance3D, rects)
+		removed += _cut_mesh(m as MeshInstance3D)
 	return removed
 
 
-static func _touches(box: Rect2, rects: Array[Rect2]) -> bool:
-	for r in rects:
-		if r.intersects(box, true):
-			return true
-	return false
+func _build_cut_grid() -> void:
+	_cut_grid.clear()
+	for r: Rect2 in _active_shell_cuts:
+		for gx in range(floori(r.position.x / CUT_CELL_M), floori(r.end.x / CUT_CELL_M) + 1):
+			for gz in range(floori(r.position.y / CUT_CELL_M), floori(r.end.y / CUT_CELL_M) + 1):
+				var key := Vector2i(gx, gz)
+				if _cut_grid.has(key):
+					(_cut_grid[key] as Array).append(r)
+				else:
+					_cut_grid[key] = [r]
 
 
-static func _point_in_any_rect(pt: Vector2, rects: Array[Rect2]) -> bool:
-	for r in rects:
+func _point_in_cuts(pt: Vector2) -> bool:
+	var cell: Variant = _cut_grid.get(Vector2i(floori(pt.x / CUT_CELL_M), floori(pt.y / CUT_CELL_M)))
+	if cell == null:
+		return false
+	for r: Rect2 in cell:
 		if r.has_point(pt):
 			return true
 	return false
 
 
+## Bounds of every shell cut that touches `box`, or an empty Rect2 when none does.
+func _cuts_touching(box: Rect2) -> Rect2:
+	var out := Rect2()
+	var any := false
+	for r: Rect2 in _active_shell_cuts:
+		if r.intersects(box, true):
+			out = out.merge(r) if any else r
+			any = true
+	return out
+
+
 ## Removes triangles whose world-space XZ centroid falls inside any loaded hero's shell_cut Rect2.
-func _cut_mesh(mi: MeshInstance3D, rects: Array[Rect2]) -> int:
+func _cut_mesh(mi: MeshInstance3D) -> int:
 	if mi == null or mi.mesh == null or not mi.visible or mi.mesh.get_surface_count() == 0:
 		return 0
 	var xf := mi.global_transform
 	var bounds := xf * mi.mesh.get_aabb()
-	if not _touches(Rect2(bounds.position.x, bounds.position.z, bounds.size.x, bounds.size.z), rects):
+	var near := _cuts_touching(Rect2(bounds.position.x, bounds.position.z, bounds.size.x, bounds.size.z))
+	if not near.has_area():
 		return 0
+	near = near.grow(0.05)                                        # Covers rounding in the quick reject below
+	var x0 := near.position.x
+	var x1 := near.end.x
+	var z0 := near.position.y
+	var z1 := near.end.y
 
-	var out := ArrayMesh.new()
-	var overrides: Array[Material] = []
+	var kept: Array[Dictionary] = []                              # Surfaces of the clipped mesh, built only if something was cut
 	var touched := 0
 
 	var am := mi.mesh as ArrayMesh
 	for s in range(mi.mesh.get_surface_count()):
 		var prim_type: Mesh.PrimitiveType = am.surface_get_primitive_type(s) if am != null else Mesh.PRIMITIVE_TRIANGLES
 		var arr := mi.mesh.surface_get_arrays(s)
-		var mat := mi.mesh.surface_get_material(s)
-		var surf_name: String = am.surface_get_name(s) if am != null else ""
-		var ov_mat := mi.get_surface_override_material(s)
+		var surf := {
+			"prim": prim_type,
+			"arrays": arr,
+			"mat": mi.mesh.surface_get_material(s),
+			"name": am.surface_get_name(s) if am != null else "",
+			"override": mi.get_surface_override_material(s),
+		}
 
 		if prim_type != Mesh.PRIMITIVE_TRIANGLES or arr.size() <= Mesh.ARRAY_VERTEX or not (arr[Mesh.ARRAY_VERTEX] is PackedVector3Array):
-			out.add_surface_from_arrays(prim_type, arr)
-			var keep_idx := out.get_surface_count() - 1
-			out.surface_set_material(keep_idx, mat)
-			out.surface_set_name(keep_idx, surf_name)
-			overrides.append(ov_mat)
+			kept.append(surf)
 			continue
 
 		var verts: PackedVector3Array = arr[Mesh.ARRAY_VERTEX]
@@ -2216,47 +2651,60 @@ func _cut_mesh(mi: MeshInstance3D, rects: Array[Rect2]) -> int:
 		var keep := PackedInt32Array()
 		var hits := 0
 		for t in range(0, idx.size() - 2, 3):
-			var mid := (world[idx[t]] + world[idx[t + 1]] + world[idx[t + 2]]) / 3.0
-			if _point_in_any_rect(Vector2(mid.x, mid.z), rects):
+			var a := world[idx[t]]
+			var b := world[idx[t + 1]]
+			var c := world[idx[t + 2]]
+			var mx := (a.x + b.x + c.x) / 3.0
+			var mz := (a.z + b.z + c.z) / 3.0
+			var inside := false
+			if mx >= x0 and mx <= x1 and mz >= z0 and mz <= z1:
+				var mid := (a + b + c) / 3.0
+				inside = _point_in_cuts(Vector2(mid.x, mid.z))
+			if inside:
+				if hits == 0:
+					keep = idx.slice(0, t)                        # Everything before the first cut triangle stays
 				hits += 1
-			else:
+			elif hits > 0:
 				keep.append(idx[t])
 				keep.append(idx[t + 1])
 				keep.append(idx[t + 2])
 
-		touched += hits
-		if keep.is_empty():
-			continue
-		arr[Mesh.ARRAY_INDEX] = keep
-		out.add_surface_from_arrays(prim_type, arr)
-		var at := out.get_surface_count() - 1
-		out.surface_set_material(at, mat)
-		out.surface_set_name(at, surf_name)
-		overrides.append(ov_mat)
+		if hits > 0:
+			touched += hits
+			if keep.is_empty():
+				continue
+			arr[Mesh.ARRAY_INDEX] = keep
+		kept.append(surf)
 
 	if touched == 0:
 		return 0
-	if out.get_surface_count() == 0:
+	if kept.is_empty():
 		mi.visible = false
 		return touched
+	var out := ArrayMesh.new()
+	for surf: Dictionary in kept:
+		out.add_surface_from_arrays(surf["prim"], surf["arrays"])
+		var at := out.get_surface_count() - 1
+		out.surface_set_material(at, surf["mat"])
+		out.surface_set_name(at, surf["name"])
 	mi.mesh = out
-	for s in range(overrides.size()):
-		mi.set_surface_override_material(s, overrides[s])
+	for s in range(kept.size()):
+		mi.set_surface_override_material(s, kept[s]["override"])
 	return touched
 
 
-func _hide_instances_in_rects(root: Node, rects: Array[Rect2], min_y: float) -> int:
+func _hide_instances_in_cuts(root: Node) -> int:
 	var hidden := 0
 	var mmis: Array[Node] = root.find_children("*", "MultiMeshInstance3D", true, false)
 	if root is MultiMeshInstance3D:
 		mmis.append(root)
 	for n in mmis:
-		hidden += _hide_in(n as MultiMeshInstance3D, rects, min_y)
+		hidden += _hide_in(n as MultiMeshInstance3D)
 	return hidden
 
 
 ## Shrinks MultiMesh instances standing inside any loaded hero's shell_cut Rect2 to zero scale.
-func _hide_in(mmi: MultiMeshInstance3D, rects: Array[Rect2], min_y: float) -> int:
+func _hide_in(mmi: MultiMeshInstance3D) -> int:
 	if mmi == null or mmi.multimesh == null or mmi.multimesh.transform_format != MultiMesh.TRANSFORM_3D or mmi.multimesh.instance_count == 0:
 		return 0
 	var xf := mmi.global_transform
@@ -2266,7 +2714,7 @@ func _hide_in(mmi: MultiMeshInstance3D, rects: Array[Rect2], min_y: float) -> in
 		if t.basis.x.length_squared() <= 0.000001:
 			continue
 		var p := xf * t.origin
-		if p.y >= min_y and _point_in_any_rect(Vector2(p.x, p.z), rects):
+		if _point_in_cuts(Vector2(p.x, p.z)):
 			mmi.multimesh.set_instance_transform(i, Transform3D(Basis.from_scale(Vector3.ONE * 0.00001), t.origin))
 			hidden += 1
 	return hidden
@@ -2296,7 +2744,7 @@ func _release_old_colliders(streamer: CollisionStreamer) -> void:
 					kept.append(rec)
 					continue
 				var center := Vector2(float(rec[0]), float(rec[1]))
-				var matched := _point_in_any_rect(center, _active_shell_cuts)
+				var matched := _point_in_cuts(center)
 				if not matched:
 					for old_c: Vector2 in _active_old_obbs:
 						if center.distance_to(old_c) < 1.5:

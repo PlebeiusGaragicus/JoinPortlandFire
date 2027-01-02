@@ -9,7 +9,8 @@ extends Node3D
 ## wet ground and mirrors the lightbar of the primary strobe source. That rig also gets headlight beam
 ## cones and steam wisps (one draw call each, no lights).
 ##
-## Cones are hidden while night_factor < NIGHT_ON, pools while it is also dry. The skyline stays visible by day as plain
+## Cones are hidden while night_factor < NIGHT_ON, pools while it is also dry, and both always below NIGHT_DRAW_MIN, so
+## they cost no draw calls by day, rain included. The skyline stays visible by day as plain
 ## massing (one opaque draw call); its windows, glow dome, string lights and strobes are night only.
 ## Everything is on render layer 8, so Engine 9's mirrors (cull mask 1 | 2) skip it, and casts no shadow.
 ##
@@ -25,6 +26,7 @@ const POOL_SHADER: String = "res://shaders/cyberpunk_wet_street_v12.gdshader"
 
 const LAYER_NO_MIRRORS: int = 8
 const NIGHT_ON: float = 0.08
+const NIGHT_DRAW_MIN: float = 0.04          # Below this no cone or pool is drawn, whatever the weather
 const UPDATE_INTERVAL: float = 0.25
 const STROBE_UPDATE_INTERVAL: float = 1.0 / 30.0
 const STROBE_OFF_POS: Vector3 = Vector3(0.0, -9999.0, 0.0)
@@ -35,8 +37,12 @@ const MAX_CONES: int = 480
 # fade 97..115 m with an 18 m chunk smooth margin; keeps the cinematic look near camera (0..97 m full
 # cone glow) while hard-culling far cones that were stacking transparent overdraw on Apple M2 TBDR.
 const CONE_RANGE: float = 115.0             # shader fade_end (individual cone fully gone past 115 m from camera)
-const CONE_CELL: float = 180.0              # V13-P3 merged spatial cells (~87 chunks vs 234!)
-const CONE_FADE_MARGIN: float = 18.0
+# 105 m cells keep every chunk radius under ~64 m, so CONE_CULL_MAX fits without cutting lit cones. 180 m cells needed
+# a 231 m range and drew twice as many cones, most of them already faded to nothing in the shader.
+const CONE_CELL: float = 105.0
+const CONE_CULL_MAX: float = 180.0          # Ceiling for the chunks' visibility_range_end
+const CONE_FADE_MARGIN: float = 18.0        # Shader fade width
+const CULL_HYSTERESIS: float = 4.0          # visibility_range_end_margin of cone and pool chunks
 const LAMP_HEAD_Y: float = 8.25
 const LAMP_HEAD_FORWARD: float = 2.36       # Along local -Z of the pole
 const CONE_LENGTH: float = 8.2
@@ -46,7 +52,7 @@ const CONE_SIDES: int = 32
 const LAMP_MIN_SPACING: float = 2.5         # Twin records of one pole would double the light
 const CORRIDOR_PRIORITY: float = 0.45       # Corridor lamps sort as if this much closer
 
-const POOL_CULL: float = 150.0              # V15-NIGHT-PERF-FIX chunk hard cull (was 165 m)
+const POOL_CULL_MAX: float = 210.0          # Ceiling for the chunks' visibility_range_end; real chunks end well below
 const POOL_VIS_RANGE: float = 95.0          # V15-NIGHT-PERF-FIX shader fade_end — full Cyberpunk wet neon 0..95 m
 const POOL_FADE_MARGIN: float = 15.0        # V15-NIGHT-PERF-FIX tight 15 m smooth fade (80..95 m shader)
 const POOL_CELL: float = 80.0
@@ -761,7 +767,7 @@ func _update_state(force: bool) -> void:
 	var wet := _effective_wetness()
 	var daytime_dry := (night < 0.02 and wet < 0.05)
 	_cones_root.visible = (not daytime_dry) and on
-	_pools_root.visible = (not daytime_dry) and (on or (wet > POOL_WET_ON and (rain > 0.05 or night >= 0.02)))
+	_pools_root.visible = night >= NIGHT_DRAW_MIN and (on or wet > POOL_WET_ON)
 	_skyline_glow.visible = (not daytime_dry) and on
 	_sky_mat.set_shader_parameter(_P_NIGHT_FACTOR, night)
 	if _pools_root.visible:
@@ -827,10 +833,10 @@ func _hash01(x: float, z: float, salt: float) -> float:
 
 
 ## Splits [Transform3D, Color, Color custom] items into `cell` metre squares, one MultiMesh each.
-## With `hard_cull` > 0 that is the chunks' visibility_range_end, whatever `reach` is.
+## Each chunk is culled at `reach` plus its own radius, and never beyond `cull_max`.
 func _spawn_chunks(prefix: String, mesh: Mesh, mat: Material, items: Array, reach: float,
 		use_colors: bool, parent: Node3D, cell: float = CHUNK_SIZE, shift_z: float = 0.0,
-		hard_cull: float = 0.0, fade_margin: float = 0.0) -> int:
+		cull_max: float = INF) -> int:
 	var cells: Dictionary = {}
 	for it: Array in items:
 		var o: Vector3 = (it[0] as Transform3D).origin
@@ -840,7 +846,8 @@ func _spawn_chunks(prefix: String, mesh: Mesh, mat: Material, items: Array, reac
 		cells[key].append(it)
 	for key: Vector2i in cells:
 		var list: Array = cells[key]
-		var center := _items_bounds(list).get_center()
+		var box := _items_bounds(list)
+		var center := box.get_center()
 		var mm := MultiMesh.new()
 		mm.transform_format = MultiMesh.TRANSFORM_3D
 		mm.use_colors = use_colors
@@ -861,11 +868,11 @@ func _spawn_chunks(prefix: String, mesh: Mesh, mat: Material, items: Array, reac
 		mmi.position = center
 		mmi.layers = LAYER_NO_MIRRORS
 		mmi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-		# The range is measured to the chunk's AABB centre, so pad it by the cell half-diagonal. Each
-		# instance has already faded to nothing at `reach` in the shader: no popping.
-		mmi.visibility_range_end = hard_cull if hard_cull > 0.0 else reach + cell * 0.7072
-		if fade_margin > 0.0:
-			mmi.visibility_range_end_margin = fade_margin
+		# The range is measured to the chunk's AABB centre, so pad it by the chunk's radius. Each instance has
+		# already faded to nothing at `reach` in the shader: no popping. The engine shows a chunk again at
+		# end - margin, hence the added hysteresis.
+		mmi.visibility_range_end = minf(reach + box.size.length() * 0.5 + CULL_HYSTERESIS, cull_max)
+		mmi.visibility_range_end_margin = CULL_HYSTERESIS
 		parent.add_child(mmi)
 	return cells.size()
 
@@ -948,13 +955,12 @@ func _build_lamp_cones(lights: Array) -> void:
 	stats["cones"] = items.size()
 	stats["cones_led"] = led_count
 	stats["cones_sodium"] = items.size() - led_count
-	var max_r := _max_chunk_radius(items, CONE_CELL, 0.0)
 	var cone_reach := CONE_RANGE
 	_cone_mat.set_shader_parameter(&"fade_start_m", maxf(cone_reach - CONE_FADE_MARGIN, cone_reach * 0.72))
 	_cone_mat.set_shader_parameter(&"fade_end_m", cone_reach)
 	stats["cone_reach_m"] = cone_reach
 	stats["cone_chunks"] = _spawn_chunks("Cones", _cone_mesh(), _cone_mat, items, cone_reach, false, _cones_root,
-			CONE_CELL, 0.0, cone_reach + max_r, CONE_FADE_MARGIN)
+			CONE_CELL, 0.0, CONE_CULL_MAX)
 
 
 ## Open truncated cone hanging from y = 0, with exact smooth normals so the Fresnel edge is clean.
@@ -1015,17 +1021,16 @@ func _build_neon_pools() -> void:
 		PackedVector3Array([Vector3.UP, Vector3.UP, Vector3.UP, Vector3.UP]),
 		PackedInt32Array([0, 1, 2, 0, 2, 3]))
 	stats["pools"] = _pool_items.size()
-	# V15-NIGHT-PERF-FIX: pools fade out smoothly over 15 m in the shader (80..95 m) before chunks cull at
-	# 95 m + chunk-radius + streak. Cuts transparent pool overdraw by ~66% vs prior 165 m cull on night rain.
+	# Pools fade out over 15 m in the shader (80..95 m); their chunks are culled at 95 m + streak + chunk radius.
 	var pool_max_r := _max_chunk_radius(_pool_items, POOL_CELL, POOL_CELL_SHIFT_Z)
 	var reach := POOL_VIS_RANGE
-	var pool_hard_cull: float = maxf(POOL_CULL, reach + pool_max_r + POOL_STREAK_MARGIN)
+	var pool_hard_cull: float = minf(reach + POOL_STREAK_MARGIN + pool_max_r + CULL_HYSTERESIS, POOL_CULL_MAX)
 	_pool_mat.set_shader_parameter(&"fade_start_m", maxf(reach - POOL_FADE_MARGIN, reach * 0.72))
 	_pool_mat.set_shader_parameter(&"fade_end_m", reach)
 	stats["pool_reach_m"] = reach
 	stats["pool_hard_cull_m"] = pool_hard_cull
-	stats["pool_chunks"] = _spawn_chunks("Pools", quad, _pool_mat, _pool_items, reach, true, _pools_root,
-			POOL_CELL, POOL_CELL_SHIFT_Z, pool_hard_cull, POOL_FADE_MARGIN)
+	stats["pool_chunks"] = _spawn_chunks("Pools", quad, _pool_mat, _pool_items, reach + POOL_STREAK_MARGIN, true,
+			_pools_root, POOL_CELL, POOL_CELL_SHIFT_Z, POOL_CULL_MAX)
 	for c: Node in _pools_root.get_children():
 		(c as GeometryInstance3D).extra_cull_margin = POOL_STREAK_MARGIN
 	_pool_items.clear()

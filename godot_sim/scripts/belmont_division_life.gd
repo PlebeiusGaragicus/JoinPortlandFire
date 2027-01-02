@@ -10,8 +10,13 @@ extends Node3D
 ## meshes, and storefronts are snapped to the real building walls.
 ## All props are chunked MultiMeshes; only the terrain-draped street murals are single meshes.
 
-const CHUNK_SIZE: float = 240.0
-const CULL_DIST: float = 340.0
+# Render tiers: [chunk size, visibility_range_end]. A range is measured to the middle of a chunk, so the short one needs
+# small chunks: in a 240 m chunk a 115 m range would hide props right beside the camera.
+const TIER_DETAIL: int = 0                 # parklets, window boxes, timetables, planters, bike corrals
+const TIER_STREET: int = 1                 # awnings, signs, shelters, RRFBs
+const TIERS: Array = [[80.0, 115.0], [160.0, 190.0]]
+const MURAL_CULL: float = 190.0
+const BULB_NIGHT_MIN: float = 0.05         # below this night_factor the Edison bulbs are not drawn at all
 const RAMP_INTERVAL: float = 0.5
 
 const CHAVEZ: int = 0
@@ -107,6 +112,8 @@ var _meshes: Dictionary = {}
 var _mats: Dictionary = {}
 var _glow_mats: Dictionary = {}
 var _batches: Dictionary = {}
+var _tier: int = TIER_STREET               # render tier that _inst() currently adds to
+var _bulb_nodes: Array[MultiMeshInstance3D] = []
 
 var _tick: float = 0.0
 var _last_ramp: float = -1.0
@@ -123,7 +130,7 @@ func setup(wd: WorldData, wx: WeatherLightingController, instances_dict: Diction
 	var t0: int = Time.get_ticks_msec()
 	for key: String in ["storefronts", "awnings", "signs", "window_boxes", "parklets", "bistro_tables",
 			"heat_lamps", "edison_bulbs", "stops", "shelters", "timetables", "rrfb_crossings", "rrfb_beacons",
-			"murals", "planters", "bike_corrals", "bikes", "road_overlaps", "multimeshes", "instances"]:
+			"murals", "planters", "bike_corrals", "bikes", "road_overlaps", "hero_skipped", "multimeshes", "instances"]:
 		stats[key] = 0
 
 	_build_roads()
@@ -149,11 +156,13 @@ func setup(wd: WorldData, wx: WeatherLightingController, instances_dict: Diction
 	_snap_facades(facades)
 
 	# 2. Build.
+	_tier = TIER_STREET
 	_build_storefronts(facades)
-	_build_parklets(parklets)
 	_build_stops(stops)
 	_build_rrfbs(crossings)
 	_build_murals(murals)
+	_tier = TIER_DETAIL
+	_build_parklets(parklets)
 	_build_planters(planters)
 	_build_corrals(corrals)
 	_commit_batches()
@@ -169,8 +178,8 @@ func setup(wd: WorldData, wx: WeatherLightingController, instances_dict: Diction
 	print("  BelmontDivisionLife: %d TriMet stops (%d shelters, %d timetables) | %d RRFB crossings (%d beacons) | %d murals, %d planters, %d corrals, %d bikes" % [
 		stats["stops"], stats["shelters"], stats["timetables"], stats["rrfb_crossings"], stats["rrfb_beacons"],
 		stats["murals"], stats["planters"], stats["bike_corrals"], stats["bikes"]])
-	print("  BelmontDivisionLife: %d MultiMeshes, %d instances | %d of %d ground samples on asphalt | built in %d ms" % [
-		stats["multimeshes"], stats["instances"], stats["road_overlaps"], _footprints.size(), Time.get_ticks_msec() - t0])
+	print("  BelmontDivisionLife: %d MultiMeshes, %d instances | %d awnings & storefronts kept off hero landmarks | %d of %d ground samples on asphalt | built in %d ms" % [
+		stats["multimeshes"], stats["instances"], stats["hero_skipped"], stats["road_overlaps"], _footprints.size(), Time.get_ticks_msec() - t0])
 
 
 func _process(delta: float) -> void:
@@ -195,6 +204,8 @@ func _apply_ramp(force: bool) -> void:
 	var flash: ShaderMaterial = _mats.get("flash")
 	if flash != null:
 		flash.set_shader_parameter("energy", lerpf(2.5, 5.0, k))
+	for node in _bulb_nodes:
+		node.visible = k >= BULB_NIGHT_MIN
 
 
 # =============================================================================
@@ -364,9 +375,17 @@ func _collect_keepouts(inst: Dictionary) -> void:
 				_keep(Vector2(fx2_pt.x + dx, fx2_pt.y), 2.6)
 
 
-## True when a len x depth rectangle (len along t, centred on c) is free of asphalt, buildings and props.
+## World XZ bounds of a length x depth rectangle (length along t, centred on c).
+func _area(c: Vector2, t: Vector2, n: Vector2, length: float, depth: float) -> Rect2:
+	var half: Vector2 = (t * length * 0.5).abs() + (n * depth * 0.5).abs()
+	return Rect2(c - half, half * 2.0)
+
+
+## True when a len x depth rectangle (len along t, centred on c) is free of hero landmarks, asphalt, buildings and props.
 func _rect_free(c: Vector2, t: Vector2, n: Vector2, length: float, depth: float, side_margin: float,
 		bld_margin: float = 0.15, prop_radius: float = 0.35) -> bool:
+	if HawthorneBelmontNightlife.hero_blocks(_area(c, t, n, length, depth)):
+		return false
 	var nu: int = maxi(1, ceili(length / 0.8))
 	var nv: int = maxi(1, ceili(depth / 0.8))
 	for i in range(nu + 1):
@@ -497,6 +516,7 @@ func _assign_shops(fronts: Array) -> Array:
 				continue
 			var bay_pos: Vector2 = fp + t * clampf(at[k], lo + w * 0.5, hi - w * 0.5)
 			if _in_v16_hero(bay_pos):
+				stats["hero_skipped"] += 1
 				continue
 			var bay: Dictionary = f.duplicate()
 			bay["pos"] = bay_pos
@@ -508,19 +528,7 @@ func _assign_shops(fronts: Array) -> Array:
 
 
 func _in_v16_hero(p: Vector2) -> bool:
-	for spec: Dictionary in PortlandV16HeroLandmarks.HERO_SPECS:
-		var glb_path := String(spec.get("glb", ""))
-		if glb_path == "" or not ResourceLoader.exists(glb_path):
-			continue
-		if spec.has("shell_cuts"):
-			for r in spec["shell_cuts"]:
-				if r is Rect2 and (r as Rect2).size.x > 0.0 and (r as Rect2).grow(2.4).has_point(p):
-					return true
-		elif spec.has("shell_cut") and spec["shell_cut"] is Rect2:
-			var r0: Rect2 = spec["shell_cut"]
-			if r0.size.x > 0.0 and r0.grow(2.4).has_point(p):
-				return true
-	return false
+	return HawthorneBelmontNightlife.hero_blocks(HawthorneBelmontNightlife.footprint(p, 0.9))      # 2.4 m in all
 
 
 func _chavez_x(z: float) -> float:
@@ -727,7 +735,8 @@ func _plan_rrfbs(inst: Dictionary) -> Array:
 						continue
 					for off: float in [0.95, 0.75, 1.25]:
 						var c: Vector2 = (f["q"] as Vector2) + (f["n"] as Vector2) * (float(f["hw"]) + off)
-						if _road_clearance(c, false) > 0.6 and not _in_building(c, 0.2) and not _blocked(c, 0.15):
+						if _road_clearance(c, false) > 0.6 and not _in_building(c, 0.2) and not _blocked(c, 0.15) \
+								and not HawthorneBelmontNightlife.hero_blocks(HawthorneBelmontNightlife.footprint(c, 0.35)):
 							posts.append({"c": c, "t": f["t"], "n": f["n"]})
 							break
 				if posts.size() == 2:
@@ -1106,10 +1115,11 @@ func _text(s: String, height: float) -> TextMesh:
 
 func _inst(mesh: Variant, mat: String, xf: Transform3D, col: Color, phase: float = 0.0) -> void:
 	var m: Mesh = mesh if mesh is Mesh else _meshes[mesh]
-	var ck := Vector2i(floori(xf.origin.x / CHUNK_SIZE), floori(xf.origin.z / CHUNK_SIZE))
-	var key: String = "%d_%d_%d_%s" % [ck.x, ck.y, m.get_instance_id(), mat]
+	var size: float = TIERS[_tier][0]
+	var ck := Vector2i(floori(xf.origin.x / size), floori(xf.origin.z / size))
+	var key: String = "%d_%d_%d_%d_%s" % [_tier, ck.x, ck.y, m.get_instance_id(), mat]
 	if not _batches.has(key):
-		_batches[key] = {"mesh": m, "mat": mat, "chunk": ck, "xf": [], "col": [], "phase": []}
+		_batches[key] = {"mesh": m, "mat": mat, "tier": _tier, "chunk": ck, "xf": [], "col": [], "phase": []}
 	var b: Dictionary = _batches[key]
 	b["xf"].append(xf)
 	b["col"].append(col)
@@ -1131,7 +1141,8 @@ func _commit_batches() -> void:
 	for key: String in _batches:
 		var b: Dictionary = _batches[key]
 		var ck: Vector2i = b["chunk"]
-		var origin := Vector3((ck.x + 0.5) * CHUNK_SIZE, _wd.st9_z0, (ck.y + 0.5) * CHUNK_SIZE)
+		var size: float = TIERS[b["tier"]][0]
+		var origin := Vector3((ck.x + 0.5) * size, _wd.st9_z0, (ck.y + 0.5) * size)
 		var xfs: Array = b["xf"]
 		var mm := MultiMesh.new()
 		mm.transform_format = MultiMesh.TRANSFORM_3D
@@ -1151,9 +1162,11 @@ func _commit_batches() -> void:
 		if b["mat"] != "native":
 			mmi.material_override = _mats[b["mat"]]
 		mmi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-		mmi.visibility_range_end = CULL_DIST
-		mmi.visibility_range_end_margin = 20.0
+		mmi.visibility_range_end = TIERS[b["tier"]][1]
+		mmi.visibility_range_end_margin = 12.0
 		add_child(mmi)
+		if b["mat"] == "bulb":
+			_bulb_nodes.append(mmi)
 		stats["multimeshes"] += 1
 		stats["instances"] += xfs.size()
 	_batches.clear()
@@ -1195,6 +1208,7 @@ func _build_storefronts(facades: Array) -> void:
 			_part(f, "box", Vector3(pane.x, 1.55, 0.045), Vector3(pane.y + 0.16, 1.62, 0.05), dark)
 			_part(f, "box", Vector3(pane.x, 1.55, 0.085), Vector3(pane.y, 1.46, 0.02), warm, "window")
 			_part(f, "box", Vector3(pane.x, 1.55, 0.105), Vector3(0.05, 1.46, 0.015), dark)
+			_tier = TIER_DETAIL
 			_part(f, "box", Vector3(pane.x, 0.66, 0.17), Vector3(pane.y + 0.1, 0.24, 0.24), wood)
 			_part(f, "box", Vector3(pane.x, 0.83, 0.17), Vector3(pane.y, 0.14, 0.18), Color(0.16, 0.36, 0.14))
 			var blooms: int = int(pane.y / 0.28)
@@ -1202,12 +1216,16 @@ func _build_storefronts(facades: Array) -> void:
 				var bx: float = pane.x - pane.y * 0.5 + 0.18 + k * 0.28
 				var petal: Color = [Color(0.95, 0.32, 0.44), Color(0.98, 0.80, 0.22), Color(0.92, 0.92, 0.96)][(k + i) % 3]
 				_part(f, "ball", Vector3(bx, 0.92, 0.19 + 0.04 * (k % 2)), Vector3.ONE * 0.11, petal)
+			_tier = TIER_STREET
 			stats["window_boxes"] += 1
 
 		# Striped awning.
 		var aw_h: float = minf(2.85, rise - 0.75)
 		var depth: float = minf(1.15, reach)
-		if depth >= 0.3:
+		var wall_t := Vector2(n.y, -n.x)
+		if depth >= 0.3 and HawthorneBelmontNightlife.hero_blocks(_area((fc["pos"] as Vector2) + n * (depth * 0.5), wall_t, n, w - 0.4, depth)):
+			stats["hero_skipped"] += 1
+		elif depth >= 0.3:
 			var drop: float = depth * 0.36
 			var aw: float = w - 0.4
 			var count: int = maxi(3, int(aw / 0.42))
@@ -1398,6 +1416,7 @@ func _build_stops(stops: Array) -> void:
 			stats["shelters"] += 1
 		if not st.has("box"):
 			continue
+		_tier = TIER_DETAIL
 		var bx: Dictionary = st["box"]
 		var g: float = _gy(bx["gq"])
 		var street: int = st["street"]
@@ -1416,6 +1435,7 @@ func _build_stops(stops: Array) -> void:
 			for row in range(6):
 				_part(f, "box", Vector3(-0.12, 1.66 - row * 0.055, 0.064), Vector3(0.22, 0.016, 0.004), dark)
 				_part(f, "box", Vector3(0.14, 1.66 - row * 0.055, 0.064), Vector3(0.16, 0.016, 0.004), dark)
+		_tier = TIER_STREET
 		stats["timetables"] += 1
 
 
@@ -1504,7 +1524,8 @@ func _build_murals(murals: Array) -> void:
 		mi.material_override = mat
 		mi.position = origin
 		mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-		mi.visibility_range_end = CULL_DIST
+		mi.visibility_range_end = MURAL_CULL
+		mi.visibility_range_end_margin = 12.0
 		add_child(mi)
 		stats["murals"] += 1
 		idx += 1
