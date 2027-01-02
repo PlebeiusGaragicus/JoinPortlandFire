@@ -299,7 +299,7 @@ class FurnitureItem:
 	var last_scrape_at: float = -10.0
 
 
-var _items: Array = []                    # FurnitureItem list
+var _items: Array[FurnitureItem] = []                    # FurnitureItem list
 var _cells: Dictionary = {}               # Vector2i -> PackedInt32Array
 var _active_set: Dictionary = {}          # item_idx -> true (live StaticBody3D)
 var _interiors_root: Node3D = null
@@ -333,8 +333,8 @@ var _pump_panel: Node = null
 var _hose_system: Node = null
 var _links_scanned: bool = false
 var _thermal_tick: float = 0.0
-var _thermal_items: Array = []            # FurnitureItems currently heated / pyrolyzing / burning
-var _sliding_items: Array = []            # Loose FurnitureItems sliding from 150 GPM hydraulic push
+var _thermal_items: Array[FurnitureItem] = []            # FurnitureItems currently heated / pyrolyzing / burning
+var _sliding_items: Array[FurnitureItem] = []            # Loose FurnitureItems sliding from 150 GPM hydraulic push
 var _total_hose_pushes: int = 0
 var _total_ignitions: int = 0
 var _fire_fx_mmi: MultiMeshInstance3D = null
@@ -532,7 +532,7 @@ func update_around(actor_pos: Vector3) -> void:
 			for idx in arr:
 				if _active_set.has(idx):
 					continue
-				var item = _items[idx]
+				var item: FurnitureItem = _items[idx]
 				if item.broken:
 					continue
 				var d := actor_pos.distance_to(item.world_center)
@@ -648,7 +648,7 @@ func apply_blast_or_collapse(origin: Vector3, radius_m: float = 5.5) -> int:
 				continue
 			var arr: PackedInt32Array = _cells[k] as PackedInt32Array
 			for idx in arr:
-				var item = _items[idx]
+				var item: FurnitureItem = _items[idx]
 				if item.broken or seen.has(item):
 					continue
 				if origin.distance_to(item.world_center) <= radius_m:
@@ -1280,7 +1280,7 @@ func apply_ceiling_heat_flux(
 				continue
 			var arr: PackedInt32Array = _cells[k] as PackedInt32Array
 			for idx in arr:
-				var item = _items[idx]
+				var item: FurnitureItem = _items[idx]
 				if item.broken or item.burnt_out:
 					continue
 				var dv: Vector3 = item.world_center - origin
@@ -1312,7 +1312,7 @@ func apply_ceiling_heat_flux(
 	return out
 
 
-func _step_item_pyrolysis(item, prof: Dictionary, incident_flux: float, upper_temp_c: float, dt: float) -> bool:
+func _step_item_pyrolysis(item: FurnitureItem, prof: Dictionary, incident_flux: float, upper_temp_c: float, dt: float) -> bool:
 	var was_ignited: bool = item.ignited
 	var crit_flux := float(prof["crit_flux_kwm2"])
 	var pyro_c := float(prof["pyro_onset_c"])
@@ -1415,7 +1415,7 @@ func apply_hose_stream_knockback(
 				continue
 			var arr: PackedInt32Array = _cells[k] as PackedInt32Array
 			for idx in arr:
-				var item = _items[idx]
+				var item: FurnitureItem = _items[idx]
 				if item.broken:
 					continue
 				var q := Geometry3D.get_closest_point_to_segment(item.world_center, origin, seg_end)
@@ -1508,7 +1508,7 @@ func cool_furniture_with_water(
 	return apply_hose_stream_knockback(origin, dir, dt, gpm, psi)
 
 
-func _step_sliding_item(item, dt: float) -> bool:
+func _step_sliding_item(item: FurnitureItem, dt: float) -> bool:
 	if item.broken:
 		return false
 	if not item.paired_resolved:
@@ -1585,7 +1585,7 @@ func _step_sliding_item(item, dt: float) -> bool:
 	return still_moving
 
 
-func _clamp_to_room_bounds(item, old_origin: Vector3, old_center: Vector3, cand_origin: Vector3) -> Dictionary:
+func _clamp_to_room_bounds(item: FurnitureItem, old_origin: Vector3, old_center: Vector3, cand_origin: Vector3) -> Dictionary:
 	var out_origin := cand_origin
 	var hit_wall := false
 	var wall_normal := Vector3.ZERO
@@ -1714,7 +1714,7 @@ func _clamp_to_room_bounds(item, old_origin: Vector3, old_center: Vector3, cand_
 	return {"origin": out_origin, "hit_wall": hit_wall, "wall_normal": wall_normal}
 
 
-func _resolve_paired_entries(item) -> void:
+func _resolve_paired_entries(item: FurnitureItem) -> void:
 	item.paired_resolved = true
 	item.paired_entries.clear()
 	if item.paired.is_empty() or item.interior_ref == null:
@@ -1747,7 +1747,7 @@ func _resolve_paired_entries(item) -> void:
 				item.paired_entries.append([pname, inst, inv_orig * pxf, pxf, pxf])
 
 
-func _commit_item_transform(item, old_xf: Transform3D, new_xf: Transform3D, new_center: Vector3) -> void:
+func _commit_item_transform(item: FurnitureItem, old_xf: Transform3D, new_xf: Transform3D, new_center: Vector3) -> void:
 	item.current_xf = new_xf
 	item.world_center = new_center
 	if item.body != null and is_instance_valid(item.body):
@@ -1798,7 +1798,7 @@ func _update_live_mm_transform(
 	return -1
 
 
-func _apply_item_char_tint(item) -> void:
+func _apply_item_char_tint(item: FurnitureItem) -> void:
 	item.last_tint_char = item.char_ratio
 	var scorch := Color(0.26, 0.16, 0.08)
 	var charcoal := Color(0.06, 0.055, 0.05)
@@ -1878,7 +1878,7 @@ func _poll_live_fire_and_hose(delta: float) -> void:
 
 	# 3. Cool down / advance self-burning items outside active flux calls
 	if not _thermal_items.is_empty():
-		var kept: Array = []
+		var kept: Array[FurnitureItem] = []
 		for item in _thermal_items:
 			if item.broken or item.burnt_out:
 				continue
@@ -1971,7 +1971,7 @@ func _process(delta: float) -> void:
 			_pool_until[i] = 0.0
 	# Step loose furniture sliding under 150 GPM hydraulic knockback
 	if not _sliding_items.is_empty():
-		var still_sliding: Array = []
+		var still_sliding: Array[FurnitureItem] = []
 		for item in _sliding_items:
 			if _step_sliding_item(item, minf(delta, 0.05)):
 				still_sliding.append(item)
