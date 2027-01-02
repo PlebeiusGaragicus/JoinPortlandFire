@@ -1,27 +1,25 @@
 class_name PortlandMicroLandscaping
 extends Node3D
-## Core Southeast Portland Neighborhood Micro-Landscaping & Overhead PGE Utility Service Drops.
+## Wave 8B — City-Wide Southeast & Inner Northeast Portland Micro-Landscaping, ADA Tactile Domes & Hero Guards.
 ##
-## Dresses ~350-500 residential & commercial lots across Station 9 / SE Cesar Chavez Blvd /
-## Hawthorne / Belmont / Division with authentic Portland streetscape micro-details:
-##   1. Dark Oregon Cedar Bark-Dust Planting Beds: terrain-conformed mulch strips tucked cleanly along
-##      house foundations, front-yard borders & street-tree root wells (draped +0.035 m over DEM,
-##      zero Z-fighting!).
-##   2. Concrete Driveway Aprons, Curb Cuts & Stepped Concrete Front Walks: pale-grey brushed poured
-##      concrete walkways bridging sidewalks to residential front porches (+ stepped risers on slopes)
-##      and flared curb-cut driveway aprons ending cleanly at the curb edge (zero asphalt overlap!).
-##   3. Craftsman Porch Details: wooden & wrought-iron porch railings, porch steps, residential curbside
-##      mailboxes on cedar posts, terracotta/cedar porch planters with lush PNW foliage, and gleaming
-##      brushed-brass house-number plaques with crisp embossed SE Portland address digits!
-##   4. Overhead PGE Utility Service Drops (Pole-to-Eave!): realistic catenary black insulated triplex
-##      power service cables (+ coax/fiber drop) swooping cleanly from real street PGE utility poles
-##      directly to galvanized weatherhead conduit masts on the pole-facing eaves of nearby buildings!
+## Dresses up to ~1,180 residential & neighborhood lots across Core Station 9, Sunnyside, Richmond,
+## Laurelhurst, Buckman & Mt. Tabor with authentic Portland streetscape micro-details:
+##   1. Dark Oregon Cedar Bark-Dust Planting Beds & Street-Tree Root Wells (draped +0.035 m over DEM)
+##   2. Concrete Driveway Aprons, Curb Cuts & Stepped Concrete Front Walks (zero asphalt overlap!)
+##   3. Craftsman Porch Details: wooden & wrought-iron porch railings, porch steps, curbside mailboxes,
+##      terracotta/cedar porch planters w/ PNW foliage, and brushed-brass embossed house-number plaques
+##   4. Overhead PGE Utility Service Drops (pole-to-eave catenary triplex & weatherhead masts)
+##   5. Official Portland PBOT Yellow ADA Truncated-Dome Tactile Ramps across ALL 9 major arterials
+##      (Hawthorne, Belmont, Stark, Division, Burnside, Chavez, Powell, 28th, 50th), plus 1.52-3.04 m
+##      concrete sidewalk expansion joints & weathered curb reveals!
+##   6. Strict geometric exclusion against ALL `PortlandV16HeroLandmarks.HERO_SPECS` (`shell_cut` +
+##      `shell_cuts` grown by 1.5 m) so ZERO residential micro-landscaping ever enters a Wave 3A-6 hero!
 ##
 ## Performance Guard:
-##   - Strictly <= 29 batched MultiMesh / ArrayMesh draw calls (26 core + 3 V16 Phase 3B streetscape!)
-##   - Zero shadow casters on ground mulch, concrete walks, ADA domes, expansion joints, curb reveals, wires & porch micro-details
+##   - Strictly <= 38 batched MultiMesh / ArrayMesh draw calls (budget <= 40!)
+##   - Zero shadow casters on ground mulch, concrete walks, ADA domes, expansion joints, curb reveals, wires & porch details
 ##   - Visibility cull: 125 m wires/ADA domes, 120 m curb reveals, 115 m expansion joints, 105 m walks/aprons, 90 m bark-dust, 85 m porch details
-##   - Setup < 300 ms!
+##   - Setup < 1.2 s!
 ##
 ## Usage (main.gd):
 ##     var micro_land := PortlandMicroLandscaping.new()
@@ -35,9 +33,9 @@ const BARK_CULL_M: float = 90.0
 const WALK_CULL_M: float = 105.0
 const PORCH_CULL_M: float = 85.0
 const WIRE_CULL_M: float = 125.0
-const ADA_CULL_M: float = 125.0            ## V16 Phase 3B: ADA yellow tactile warning domes (110..140 m)
-const JOINT_CULL_M: float = 115.0          ## V16 Phase 3B: 1.52 m (5 ft) sidewalk concrete expansion joints
-const CURB_REVEAL_CULL_M: float = 120.0    ## V16 Phase 3B: 3.04 m (10 ft) weathered concrete curb reveals
+const ADA_CULL_M: float = 125.0            ## V16/Wave 8B: ADA yellow tactile warning domes across 9 arterials
+const JOINT_CULL_M: float = 115.0          ## Sidewalk concrete expansion joints
+const CURB_REVEAL_CULL_M: float = 120.0    ## Weathered concrete curb reveals
 const BARK_LIFT_M: float = 0.035
 const WALK_LIFT_M: float = 0.044
 const CURB_MARGIN_M: float = 0.35
@@ -51,12 +49,13 @@ const POLE_CELL_M: float = 48.0
 const BARK_SKIP_CELL_M: float = 16.0
 const BLDG_CELL_M: float = 48.0
 const BLDG_OBB_MARGIN_M: float = 0.35      ## V16 Phase 1C: +0.35 m strict rotated-OBB clearance!
+const HERO_EXCLUDE_MARGIN_M: float = 1.50  ## Wave 8B: +1.5 m strict exclusion envelope around ALL HERO_SPECS!
 const QUAD_SPLIT_X: float = -36.0
 const QUAD_SPLIT_Z: float = 0.0
 const RAMP_INTERVAL_S: float = 0.6
 
-const MAX_LOTS: int = 490
-const MAX_TREE_WELLS: int = 240
+const MAX_LOTS: int = 1180
+const MAX_TREE_WELLS: int = 520
 const POLE_ATTACH_H_M: float = 8.65       # Matches power_pole_pge.glb secondary neutral service spool
 const TELECOM_ATTACH_H_M: float = 7.55    # Matches lower telecom/fiber lash height
 
@@ -66,71 +65,181 @@ const STATION9_APRON_EXCLUDE := Rect2(-46.5, -18.5, 42.0, 34.0)
 const STATION9_WIRE_CLEAR := Rect2(-46.5, -20.0, 64.0, 38.0)
 const FRED_MEYER_LOT := Rect2(-165.0, -256.0, 115.0, 92.0)
 
-## V16 Phase 3B verified arterial backbones across SE Cesar Chavez, SE Hawthorne, SE Belmont & SE Division
-## used together with world_data.traffic_lanes for complete arterial intersection & sidewalk corner geometry.
+## Wave 8B OSM-verified arterial backbones across ALL 9 major FMA 09 arterials:
+## Chavez, Hawthorne, Belmont, Stark, Division, Burnside, Powell, 28th Ave & 50th Ave!
 const ARTERIAL_BACKBONES: Array[Dictionary] = [
 	{
 		"name": "chavez", "hw": 7.35, "z_tier": 0.040,
 		"pts": [
-			[-55.0, -961.7], [-49.1, -654.7], [-48.1, -608.4], [-45.6, -486.1],
-			[-44.3, -416.2], [-46.1, -357.1], [-46.2, -288.7], [-46.6, -226.6],
-			[-41.9, -216.7], [-38.8, -156.2], [-37.0, -120.0], [-36.3, -22.5],
-			[-31.4, 206.6], [-29.6, 286.0], [-28.4, 344.2], [-22.9, 650.9], [-22.3, 808.5],
+			[-64.0, -1730.0], [-53.1, -1431.9], [-55.0, -961.7], [-49.1, -654.7],
+			[-48.1, -608.4], [-45.6, -486.1], [-44.3, -416.2], [-46.1, -357.1],
+			[-46.2, -288.7], [-46.6, -226.6], [-41.9, -216.7], [-38.8, -156.2],
+			[-37.0, -120.0], [-36.3, -22.5], [-31.4, 206.6], [-29.6, 286.0],
+			[-28.4, 344.2], [-22.9, 650.9], [-22.3, 808.5], [-21.0, 1465.0],
 		],
 	},
 	{
 		"name": "hawthorne", "hw": 6.15, "z_tier": 0.030,
 		"pts": [
-			[-972.4, -159.5], [-566.5, -157.7], [-413.3, -157.1], [-337.5, -157.1],
-			[-271.6, -156.9], [-167.3, -156.5], [-125.6, -156.2], [-38.8, -156.2],
-			[62.0, -155.7], [167.3, -155.6], [246.2, -155.4], [550.0, -154.9], [837.8, -144.5],
+			[-1544.9, -160.3], [-972.4, -159.5], [-566.5, -157.7], [-413.3, -157.1],
+			[-337.5, -157.1], [-271.6, -156.9], [-167.3, -156.5], [-125.6, -156.2],
+			[-38.8, -156.2], [62.0, -155.7], [167.3, -155.6], [246.2, -155.4],
+			[550.0, -154.9], [774.1, -153.8], [819.6, -152.2], [836.0, -142.7],
+			[863.1, -153.3], [1216.3, -152.5],
 		],
 	},
 	{
 		"name": "belmont_w", "hw": 6.15, "z_tier": 0.030,
 		"pts": [
-			[-973.0, -645.5], [-887.5, -646.7], [-564.7, -646.6], [-360.0, -645.2],
-			[-163.5, -644.4], [-86.4, -644.4], [-49.1, -654.7],
+			[-1488.3, -647.5], [-1391.6, -642.4], [-1364.6, -645.8], [-1074.2, -643.4],
+			[-887.5, -646.7], [-564.7, -646.6], [-360.0, -645.2], [-163.5, -644.4],
+			[-86.4, -644.4], [-49.1, -654.7],
 		],
 	},
 	{
 		"name": "belmont_e", "hw": 5.35, "z_tier": 0.022,
 		"pts": [
-			[-49.1, -654.7], [-14.5, -659.6], [224.6, -659.0], [552.2, -657.9], [866.8, -658.2],
+			[-49.1, -654.7], [-14.5, -659.6], [224.6, -659.0], [552.2, -657.9],
+			[866.8, -658.2], [1186.9, -656.1], [1226.5, -674.8], [1588.7, -680.1],
+		],
+	},
+	{
+		"name": "stark", "hw": 5.35, "z_tier": 0.022,
+		"pts": [
+			[-1513.3, -965.6], [-1152.1, -964.5], [-971.0, -963.6], [-562.8, -962.5],
+			[-65.0, -961.8], [144.5, -957.7], [482.6, -959.9], [805.8, -959.1],
+			[1155.7, -958.6], [1561.3, -957.5],
 		],
 	},
 	{
 		"name": "division", "hw": 6.15, "z_tier": 0.030,
 		"pts": [
-			[-961.3, 649.1], [-565.3, 649.8], [-350.0, 650.2], [-22.9, 650.9],
-			[207.6, 650.5], [247.2, 634.9], [285.1, 600.9], [696.8, 593.9], [882.7, 592.5],
+			[-1492.9, 648.0], [-1194.8, 648.7], [-961.3, 649.1], [-565.3, 649.8],
+			[-350.0, 650.2], [-22.9, 650.9], [193.3, 650.9], [247.2, 634.9],
+			[285.1, 600.9], [696.8, 593.9], [1043.5, 591.7], [1537.5, 587.4],
+		],
+	},
+	{
+		"name": "burnside", "hw": 6.15, "z_tier": 0.030,
+		"pts": [
+			[-1543.2, -1358.9], [-1166.5, -1359.8], [-986.8, -1359.3], [-437.7, -1358.5],
+			[-303.6, -1377.5], [-193.8, -1412.0], [-137.4, -1425.3], [-53.1, -1431.9],
+			[-3.4, -1429.1], [51.7, -1418.3], [152.7, -1389.7], [225.0, -1355.7],
+			[260.8, -1346.9], [302.3, -1349.8], [374.6, -1377.9], [439.6, -1386.5],
+			[529.2, -1385.7], [597.4, -1364.9], [676.7, -1362.2], [1157.3, -1361.0],
+			[1563.6, -1359.0],
+		],
+	},
+	{
+		"name": "powell", "hw": 7.35, "z_tier": 0.040,
+		"pts": [
+			[-1540.0, 1338.0], [-1351.0, 1409.5], [-1162.0, 1434.5], [-1035.0, 1478.0],
+			[-550.0, 1482.0], [-21.0, 1480.0], [170.0, 1460.5], [275.0, 1454.5],
+			[608.5, 1455.2], [857.8, 1456.0], [1038.1, 1461.1], [1272.8, 1462.5],
+			[1560.0, 1463.0],
+		],
+	},
+	{
+		"name": "ave_28th_n", "hw": 5.35, "z_tier": 0.022,
+		"pts": [[-1161.7, -1785.0], [-1166.5, -1359.8], [-1171.7, -964.6]],
+	},
+	{
+		"name": "ave_28th_s", "hw": 4.55, "z_tier": 0.012,
+		"pts": [[-1152.1, -964.5], [-1153.4, -645.2], [-1155.7, -159.2]],
+	},
+	{
+		"name": "ave_28th_div", "hw": 4.55, "z_tier": 0.012,
+		"pts": [[-1194.8, 648.7], [-1192.6, 1424.7]],
+	},
+	{
+		"name": "ave_50th_n", "hw": 4.55, "z_tier": 0.012,
+		"pts": [[805.1, -1361.9], [805.8, -959.1]],
+	},
+	{
+		"name": "ave_50th_mid", "hw": 4.55, "z_tier": 0.012,
+		"pts": [[867.1, -656.9], [867.7, -401.9]],
+	},
+	{
+		"name": "ave_50th_s", "hw": 6.15, "z_tier": 0.030,
+		"pts": [
+			[855.7, -152.8], [836.0, -142.7], [842.1, -126.0], [864.0, 297.2],
+			[868.9, 559.7], [886.5, 625.5], [884.9, 988.6], [857.7, 1111.5], [857.8, 1452.6],
 		],
 	},
 ]
 
-## Core pedestrian corridors for 1.52 m (5 ft) sidewalk concrete expansion joints & curb reveals:
-## Hawthorne (37th-41st: x in [-280..180]) & Cesar Chavez (Station 9 to Hawthorne & Belmont: z in [-665..65]).
+## Wave 8B expanded pedestrian corridors for concrete sidewalk expansion joints & curb reveals across
+## Station 9, Sunnyside, Richmond, Laurelhurst, Buckman & Mt. Tabor!
+## "joint_step": 1.52 m (5 ft) on dense core blocks, 3.04 m (10 ft) on outer extensions for lean GPU instance count.
 const CORE_PED_CORRIDORS: Array[Dictionary] = [
 	{
-		"name": "hawthorne_37_41", "hw": 6.15, "z_tier": 0.030,
+		"name": "hawthorne_core", "hw": 6.15, "z_tier": 0.030, "joint_step": 1.52,
 		"pts": [
-			[-280.0, -156.9], [-271.6, -156.9], [-167.3, -156.5], [-125.6, -156.2],
-			[-38.8, -156.2], [62.0, -155.7], [87.6, -155.6], [167.3, -155.6], [180.0, -155.6],
+			[-413.3, -157.1], [-337.5, -157.1], [-271.6, -156.9], [-167.3, -156.5],
+			[-125.6, -156.2], [-38.8, -156.2], [62.0, -155.7], [167.3, -155.6], [246.2, -155.4],
 		],
 	},
 	{
-		"name": "chavez_st9_belmont", "hw": 7.35, "z_tier": 0.040,
+		"name": "hawthorne_outer_w", "hw": 6.15, "z_tier": 0.030, "joint_step": 3.04,
+		"pts": [[-1160.0, -159.2], [-972.4, -159.5], [-566.5, -157.7], [-413.3, -157.1]],
+	},
+	{
+		"name": "hawthorne_outer_e", "hw": 6.15, "z_tier": 0.030, "joint_step": 3.04,
+		"pts": [[246.2, -155.4], [550.0, -154.9], [774.1, -153.8], [863.1, -153.3]],
+	},
+	{
+		"name": "chavez_core", "hw": 7.35, "z_tier": 0.040, "joint_step": 1.52,
 		"pts": [
 			[-49.1, -665.0], [-49.1, -654.7], [-48.1, -608.4], [-45.6, -486.1],
 			[-44.3, -416.2], [-46.1, -357.1], [-46.2, -288.7], [-46.6, -226.6],
 			[-41.9, -216.7], [-38.8, -156.2], [-37.0, -120.0], [-36.3, -22.5], [-34.4, 65.0],
 		],
 	},
+	{
+		"name": "chavez_outer_n", "hw": 7.35, "z_tier": 0.040, "joint_step": 3.04,
+		"pts": [[-55.0, -961.7], [-49.1, -665.0]],
+	},
+	{
+		"name": "chavez_outer_s", "hw": 7.35, "z_tier": 0.040, "joint_step": 3.04,
+		"pts": [[-34.4, 65.0], [-31.4, 206.6], [-29.6, 286.0], [-22.9, 650.9]],
+	},
+	{
+		"name": "belmont_corridor", "hw": 6.15, "z_tier": 0.030, "joint_step": 3.04,
+		"pts": [[-973.0, -645.5], [-564.7, -646.6], [-163.5, -644.4], [-49.1, -654.7]],
+	},
+	{
+		"name": "belmont_east", "hw": 5.35, "z_tier": 0.022, "joint_step": 3.04,
+		"pts": [[-49.1, -654.7], [-14.5, -659.6], [552.2, -657.9], [933.0, -656.8]],
+	},
+	{
+		"name": "division_corridor", "hw": 6.15, "z_tier": 0.030, "joint_step": 3.04,
+		"pts": [
+			[-1180.0, 648.7], [-565.3, 649.8], [-22.9, 650.9], [193.3, 650.9],
+			[247.2, 634.9], [285.1, 600.9], [696.8, 593.9], [1043.5, 591.7],
+		],
+	},
+	{
+		"name": "stark_corridor", "hw": 5.35, "z_tier": 0.022, "joint_step": 3.04,
+		"pts": [[-1152.1, -964.5], [-562.8, -962.5], [-65.0, -961.8], [144.5, -957.7], [558.0, -959.7]],
+	},
+	{
+		"name": "burnside_laurelhurst", "hw": 6.15, "z_tier": 0.030, "joint_step": 3.04,
+		"pts": [
+			[-1166.5, -1359.8], [-437.7, -1358.5], [-303.6, -1377.5], [-193.8, -1412.0],
+			[-53.1, -1431.9], [51.7, -1418.3], [152.7, -1389.7], [260.8, -1346.9],
+		],
+	},
 ]
 
-# Core neighborhood coverage: Station 9 + Hawthorne residential grid PLUS full Chavez Belmont->Division corridor!
+# Core neighborhood coverage + Wave 8B 5-neighborhood balanced expansion (Sunnyside, Richmond, Laurelhurst, Buckman, Mt. Tabor!)
 const CORE_SQUARE := Rect2(-265.0, -265.0, 440.0, 530.0)     # x in [-265..175], z in [-265..265]
 const CHAVEZ_STRIP := Rect2(-115.0, -700.0, 145.0, 1400.0)   # x in [-115..30], z in [-700..700]
+const SUNNYSIDE_RECT := Rect2(-960.0, -965.0, 920.0, 810.0)  # x in [-960..-40], z in [-965..-155]
+const RICHMOND_RECT := Rect2(-320.0, -155.0, 1280.0, 920.0)  # x in [-320..960], z in [-155..765]
+const LAURELHURST_RECT := Rect2(-780.0, -1760.0, 1400.0, 795.0) # x in [-780..620], z in [-1760..-965]
+const BUCKMAN_RECT := Rect2(-1460.0, -1360.0, 680.0, 2000.0) # x in [-1460..-780], z in [-1360..640]
+const MT_TABOR_RECT := Rect2(260.0, -1240.0, 1200.0, 1880.0) # x in [260..1460], z in [-1240..640]
+const EXPANDED_ENVELOPE := Rect2(-1480.0, -1780.0, 2960.0, 2600.0)
 
 # Compact verified OSM road network across core Station 9 / Hawthorne / Belmont / Division / Chavez:
 # [ax, az, bx, bz, half_width]
@@ -177,6 +286,129 @@ const CORE_ROADS: Array[float] = [
 	-264.0, 495.5, -125.0, 495.7, 4.55,   -25.1, 496.2, 155.6, 495.8, 4.55,
 	-264.0, 571.8, -125.0, 572.3, 4.55,   -23.4, 572.7, 158.5, 572.8, 4.55,
 	-151.2, 730.2, 150.0, 729.8, 4.55,
+]
+
+# Wave 8B OSM-verified residential street grid across Sunnyside, Richmond, Laurelhurst, Buckman & Mt. Tabor!
+# Compact 4-float tuples [ax, az, bx, bz] (all standard residential half-width = 4.55 m, z_tier = 0.012)
+const OUTER_NEIGHBORHOOD_ROADS: Array[float] = [
+	-1322.6, -1759.0, -1321.6, -1595.8,   -1322.5, -1437.2, -1323.9, -1358.3,   -1228.7, -1758.9, -1240.6, -1685.0,
+	-1240.6, -1685.0, -1242.5, -1541.9,   -1059.9, -1758.8, -1060.7, -1359.7,   -949.8, -1770.3, -951.4, -1359.1,
+	-839.7, -1769.9, -841.3, -1358.7,   -729.0, -1787.2, -730.9, -1358.4,   75.7, -1754.5, 78.3, -1654.4,
+	134.5, -1585.9, 145.2, -1514.0,   145.2, -1514.0, 178.5, -1423.8,   274.1, -1765.4, 274.8, -1597.1,
+	274.8, -1597.1, 319.7, -1507.6,   335.5, -1444.6, 342.9, -1365.4,   393.7, -1753.0, 393.0, -1381.3,
+	482.7, -1752.9, 482.6, -1386.7,   749.0, -1744.1, 752.8, -1605.9,   805.4, -1605.7, 805.1, -1361.9,
+	945.4, -1763.1, 944.3, -1361.5,   1051.7, -1762.6, 1053.0, -1377.0,   1157.1, -1773.8, 1157.3, -1361.0,
+	1248.9, -1761.9, 1247.3, -1360.7,   1323.0, -1761.8, 1321.3, -1360.4,   1411.1, -1761.4, 1407.6, -1360.2,
+	1488.3, -1514.1, 1486.1, -1360.1,   -1483.4, -1438.2, -522.6, -1441.5,   -446.4, -1440.1, -361.7, -1449.9,
+	-361.7, -1449.9, -186.7, -1499.5,   -186.7, -1499.5, -81.3, -1514.5,   -81.3, -1514.5, 283.7, -1512.9,
+	574.3, -1462.9, 804.4, -1462.9,   862.0, -1446.6, 1151.1, -1445.9,   1163.7, -1439.3, 1322.0, -1438.9,
+	-1164.3, -1521.6, -705.9, -1521.2,   -705.9, -1521.2, -578.8, -1545.7,   -378.0, -1527.9, -196.6, -1577.9,
+	-196.6, -1577.9, -77.4, -1593.6,   -77.4, -1593.6, 292.0, -1592.6,   393.6, -1567.3, 574.6, -1566.9,
+	574.4, -1528.1, 695.4, -1527.4,   804.9, -1525.2, 1156.9, -1525.5,   1163.2, -1515.5, 1322.1, -1515.2,
+	1408.9, -1514.4, 1488.3, -1514.1,   -1482.7, -1596.7, -714.0, -1600.7,   -714.0, -1600.7, -647.1, -1616.5,
+	574.6, -1605.3, 1157.0, -1604.7,   1163.9, -1591.3, 1367.5, -1591.0,   -1321.7, -1675.1, -1170.8, -1674.8,
+	-1155.1, -1680.8, -730.4, -1679.1,   -730.4, -1679.1, -436.7, -1601.7,   -436.7, -1601.7, -340.7, -1617.9,
+	-340.7, -1617.9, -201.4, -1658.9,   -201.4, -1658.9, -105.6, -1670.9,   -105.6, -1670.9, 294.3, -1671.1,
+	294.3, -1671.1, 393.6, -1652.3,   574.1, -1685.7, 1156.7, -1684.2,   1156.8, -1660.3, 1366.4, -1659.3,
+	-529.7, -1782.5, -525.9, -1683.4,   -525.9, -1683.4, -498.9, -1550.0,   -499.1, -1435.7, -499.9, -1357.7,
+	-451.3, -1772.4, -445.9, -1690.0,   -445.9, -1690.0, -423.2, -1602.1,   -206.7, -1711.3, -165.4, -1630.7,
+	-371.7, -1775.3, -368.3, -1703.3,   -353.2, -1645.3, -320.5, -1579.8,   -320.5, -1579.8, -274.2, -1523.4,
+	233.6, -1513.4, 257.0, -1434.9,   257.0, -1434.9, 260.8, -1346.9,   -608.4, -1789.0, -604.6, -1644.5,
+	-291.0, -1723.9, -266.5, -1643.1,   -1478.2, -160.0, -1477.1, 648.1,   -1391.6, -642.4, -1392.9, -357.1,
+	-1400.6, -249.9, -1399.9, -163.2,   -1410.1, -150.6, -1408.7, 241.6,   -1411.6, 648.2, -1412.1, 806.7,
+	-1323.9, -1358.3, -1324.8, -964.9,   -1311.0, -957.5, -1317.1, -645.8,   -1312.9, -637.8, -1314.1, -159.8,
+	-1334.4, 95.8, -1334.9, 235.1,   -1345.6, 250.4, -1345.7, 640.6,   -1247.5, -1278.8, -1248.2, -964.8,
+	-1232.0, -964.8, -1236.4, 95.7,   -1260.6, 95.8, -1258.8, 242.1,   -1273.9, 648.6, -1274.3, 789.1,
+	-1152.1, -964.5, -1155.7, -159.2,   -1188.9, 95.7, -1189.2, 242.3,   -1194.8, 648.7, -1195.2, 788.8,
+	-1123.8, 242.4, -1123.1, 640.7,   -1115.6, 656.2, -1115.7, 857.9,   -1059.2, -1163.8, -1061.1, -963.8,
+	-1072.4, -956.4, -1078.1, 242.4,   -1046.4, 242.4, -1046.2, 429.5,   -1036.3, 649.0, -1036.7, 789.0,
+	-986.8, -1351.9, -979.9, -963.6,   -971.5, -158.7, -966.4, 640.2,   -957.5, 655.6, -957.1, 789.1,
+	-910.4, -1359.1, -902.9, -963.4,   -839.6, -1275.8, -830.0, -963.1,   -887.5, -646.7, -888.0, -409.5,
+	-894.0, -327.2, -889.9, 484.1,   -877.7, 649.4, -878.0, 783.6,   -730.9, -1358.4, -731.1, -1280.5,
+	-764.3, -1274.9, -753.6, -962.9,   -780.6, -838.8, -781.8, -409.1,   -809.8, -327.2, -813.5, 38.3,
+	-812.2, 194.0, -806.4, 637.9,   -799.4, 655.9, -798.9, 789.5,   -731.8, -409.0, -731.8, -158.1,
+	-722.9, -149.8, -723.5, 489.8,   -590.9, -1276.5, -672.8, -1117.2,   -672.0, -1053.0, -672.9, -408.8,
+	-667.8, -324.6, -668.2, -157.9,   -644.1, -157.8, -643.4, 123.9,   -719.4, 649.6, -719.5, 822.8,
+	-640.1, 649.7, -640.5, 797.0,   -562.8, -962.5, -564.4, 789.8,   -470.2, -1072.1, -470.5, -725.3,
+	-457.7, -717.4, -459.4, -157.4,   -493.2, -157.5, -494.7, 205.8,   -487.8, 649.9, -488.9, 805.3,
+	-413.3, -157.1, -411.1, 650.0,   -385.4, 650.2, -384.5, 815.6,   -350.8, -565.8, -351.6, -157.1,
+	-337.5, -157.1, -339.4, 206.3,   -304.9, 650.4, -304.9, 803.0,   -274.4, -1072.2, -276.6, -166.9,
+	-265.8, -89.9, -263.6, 650.5,   -225.8, 650.6, -226.4, 808.5,   -161.7, -962.2, -166.3, -486.4,
+	-125.6, -156.2, -125.0, 650.6,   -151.3, 650.6, -151.0, 808.5,   90.7, -659.1, 90.6, -578.8,
+	62.0, 419.6, 68.2, 650.7,   182.0, -1378.3, 180.4, -964.8,   144.5, -957.7, 147.6, -741.2,
+	154.2, 344.3, 159.8, 650.7,   149.3, 659.2, 148.7, 808.9,   220.1, -960.6, 220.5, -667.4,
+	227.7, -651.9, 227.5, -485.7,   246.2, -155.4, 243.9, 207.3,   243.9, 207.3, 254.6, 292.5,
+	254.6, 292.5, 257.2, 588.4,   353.8, -960.2, 355.6, -658.3,   301.6, -310.6, 309.9, -155.3,
+	325.6, -155.2, 322.3, 207.9,   322.3, 207.9, 330.7, 290.3,   330.7, 290.3, 331.8, 589.5,
+	340.1, 603.1, 338.6, 809.0,   393.0, -1381.3, 393.3, -960.2,   410.3, -658.3, 402.6, 207.3,
+	402.6, 207.3, 407.9, 596.2,   482.6, -1386.7, 483.3, 805.9,   558.0, -959.7, 556.3, -657.9,
+	564.0, -444.4, 559.7, 595.0,   604.6, -959.6, 602.8, -657.7,   617.8, -657.7, 617.6, -590.4,
+	643.8, -590.4, 643.5, -418.3,   638.4, -386.0, 646.4, -231.3,   642.2, -154.2, 636.4, 594.3,
+	650.9, 594.2, 650.4, 837.1,   652.3, -1301.1, 651.5, -1066.7,   691.4, -959.3, 691.2, -590.4,
+	704.8, -351.9, 707.9, -231.2,   722.1, -153.9, 717.9, 209.2,   709.1, 291.5, 712.2, 593.8,
+	728.6, 593.6, 728.1, 809.8,   729.1, -1301.5, 730.0, -959.2,   765.1, -959.2, 763.8, -530.8,
+	763.8, -530.8, 800.0, 209.5,   806.0, 593.1, 805.1, 806.5,   805.1, -1361.9, 805.8, -959.1,
+	867.1, -656.9, 867.7, -401.9,   849.4, -402.0, 855.7, -152.8,   934.0, -758.0, 933.1, -656.8,
+	942.9, -529.3, 942.6, -400.9,   927.8, -401.3, 934.3, -162.1,   942.8, -145.5, 966.1, 282.7,
+	966.1, 282.7, 954.6, 348.1,   954.6, 348.1, 964.5, 601.7,   964.5, 601.7, 963.6, 849.0,
+	944.3, -1361.5, 943.0, -958.9,   969.5, -958.8, 968.9, -795.9,   1018.9, -529.3, 1018.6, -400.6,
+	1007.1, -393.8, 1013.5, -152.8,   1034.5, -152.7, 1057.7, 289.8,   1037.2, 290.1, 1043.5, 591.7,
+	1053.5, -1342.1, 1053.8, -529.2,   1082.8, -529.1, 1091.8, -152.6,   1110.3, 289.0, 1116.5, 591.0,
+	1132.8, -958.5, 1130.6, -528.9,   1127.8, -152.4, 1151.5, 288.2,   1192.4, 288.2, 1195.4, 590.3,
+	1157.3, -1361.0, 1155.7, -958.6,   1205.5, -958.5, 1217.3, -401.4,   1217.3, -401.4, 1216.1, -131.8,
+	1222.6, -120.7, 1237.8, 283.2,   1269.4, 292.6, 1274.2, 589.5,   1281.8, -1360.5, 1281.6, -1265.2,
+	1290.2, -596.5, 1291.8, -465.5,   1303.6, -367.5, 1303.8, -247.5,   1307.7, -124.0, 1314.0, 287.5,
+	1357.2, -1360.4, 1356.3, -958.1,   1365.8, -600.1, 1367.6, -466.6,   1380.9, -368.5, 1385.5, -128.5,
+	1385.5, -128.5, 1398.3, 0.3,   1398.3, 0.3, 1398.3, 286.9,   1358.3, 286.7, 1362.9, 588.7,
+	1412.6, -957.9, 1416.6, -679.5,   1459.1, -369.4, 1472.4, 286.2,   1447.0, 292.6, 1451.0, 588.2,
+	-923.0, -726.9, -868.6, -801.8,   -839.6, -824.3, -766.4, -843.1,   -766.4, -843.1, -715.0, -883.2,
+	-1232.5, -802.9, -1152.9, -802.8,   -1073.8, -802.6, -972.9, -802.5,   -972.8, -825.6, -868.6, -801.8,
+	-780.7, -805.1, -51.9, -803.4,   145.4, -811.4, 484.0, -811.8,   484.0, -793.2, 557.7, -792.5,
+	690.5, -801.3, 764.7, -801.0,   1208.2, -818.8, 1314.2, -820.0,   -1446.8, -1279.6, -1247.5, -1278.8,
+	-1167.5, -1277.7, -566.7, -1276.4,   -566.7, -1276.4, -499.5, -1291.5,   -499.5, -1291.5, -419.0, -1276.8,
+	-419.0, -1276.8, -308.4, -1293.2,   -308.4, -1293.2, -153.9, -1338.2,   -153.9, -1338.2, -64.4, -1349.9,
+	-64.4, -1349.9, 2.7, -1345.4,   2.7, -1345.4, 120.2, -1314.2,   860.7, -1324.3, 944.1, -1324.4,
+	1156.4, -1265.0, 1357.0, -1265.3,   -1483.6, -1201.3, -1176.2, -1203.2,   -1162.2, -1198.2, -1033.2, -1197.0,
+	-54.4, -1230.8, 181.4, -1228.4,   181.4, -1228.4, 297.7, -1258.3,   297.7, -1258.3, 392.9, -1260.0,
+	574.5, -1252.5, 651.6, -1252.8,   729.0, -1224.0, 805.3, -1224.1,   1156.0, -1190.0, 1356.8, -1189.1,
+	1356.9, -1222.6, 1426.9, -1222.9,   -1476.5, 568.1, -1378.2, 569.6,   -1345.5, 570.0, -1278.9, 569.7,
+	-1123.3, 570.7, -573.3, 572.0,   -558.3, 579.0, -464.9, 579.1,   -364.4, 571.1, -125.0, 572.3,
+	-23.4, 572.7, 256.5, 573.7,   711.3, 515.8, 868.7, 514.9,   -1410.3, -62.7, -971.4, -62.0,
+	166.7, -73.0, 562.8, -71.6,   785.3, -73.6, 895.3, -79.8,   -1479.2, 806.6, -1364.4, 806.7,
+	-1314.3, 788.9, -817.4, 789.4,   -782.1, 789.6, -552.5, 789.9,   -552.5, 789.9, -474.0, 807.7,
+	-474.0, 807.7, 795.4, 809.6,   815.2, 803.2, 892.0, 800.2,   892.0, 800.2, 1111.0, 800.2,
+	-499.9, -1357.7, -499.5, -1291.5,   -566.4, 440.2, -125.0, 441.4,   -1476.6, 399.8, -1124.2, 400.5,
+	-1124.0, 429.6, -967.3, 429.6,   -967.6, 375.9, -723.1, 375.6,   -723.1, 375.6, -566.6, 363.6,
+	-566.6, 363.6, -125.0, 365.1,   -28.4, 344.2, 254.8, 344.3,   733.6, 363.1, 865.6, 362.4,
+	-1477.3, 241.7, -969.4, 243.4,   -722.9, 202.2, 914.0, 207.6,   863.1, -153.3, 1216.3, -152.5,
+	1222.6, -120.7, 1465.1, -133.1,   -151.2, 730.2, 650.5, 730.2,   805.5, 698.6, 1044.3, 697.5,
+	1049.4, 710.1, 1132.3, 709.8,   -1477.2, 320.5, -1124.1, 321.0,   -943.8, 264.5, -801.2, 265.0,
+	-801.2, 265.0, -715.0, 284.1,   -715.0, 284.1, 234.9, 286.6,   263.9, 294.2, 1151.5, 288.2,
+	1151.5, 288.2, 1269.4, 292.6,   1276.3, 287.7, 1472.4, 286.2,   -1404.5, -249.9, -971.4, -248.4,
+	-659.3, -251.2, -168.4, -247.9,   -40.5, -248.0, 217.3, -248.3,   217.3, -248.3, 305.0, -235.4,
+	343.8, -247.4, 612.2, -246.6,   646.4, -231.3, 776.8, -231.3,   776.8, -231.3, 853.6, -245.1,
+	853.6, -245.1, 1091.0, -243.7,   1216.4, -246.9, 1462.1, -250.4,   -1313.5, -328.9, -809.8, -327.2,
+	-660.1, -328.9, -566.6, -329.7,   -566.6, -329.7, 190.4, -327.3,   230.1, -311.0, 301.6, -310.6,
+	348.1, -327.1, 609.8, -326.3,   -1477.8, -33.8, -1410.0, -33.6,   -1409.2, 15.7, -970.9, 16.5,
+	-971.2, -17.8, -493.4, -15.5,   788.7, -2.2, 902.0, -7.8,   792.6, 69.4, 905.7, 63.9,
+	-1392.2, -704.5, -1313.5, -703.2,   -1313.6, -725.3, -1153.4, -724.2,   -1073.9, -723.3, -50.4, -724.6,
+	147.6, -741.2, 484.0, -737.9,   690.7, -721.9, 764.6, -721.3,   934.0, -758.0, 1415.3, -757.0,
+	-55.3, -1011.3, 393.0, -1008.3,   -1170.4, -1042.2, -1102.2, -1041.6,   -664.1, -1075.8, -274.4, -1072.2,
+	-55.1, -1071.8, 393.0, -1070.3,   574.3, -1067.2, 728.7, -1066.3,   1155.3, -1037.1, 1356.5, -1036.3,
+	45.9, -961.0, 47.3, -659.3,   -1487.5, -1121.7, -672.8, -1117.2,   -54.8, -1151.1, 196.3, -1150.2,
+	237.8, -1157.1, 309.0, -1179.8,   309.0, -1179.8, 392.9, -1181.0,   1155.6, -1113.4, 1356.6, -1112.2,
+	526.8, -403.2, 605.0, -402.7,   -1400.9, -407.8, 526.8, -403.2,   530.5, -444.6, 769.6, -443.9,
+	771.1, -401.8, 1083.4, -400.8,   1217.6, -367.0, 1459.1, -369.4,   -1476.5, 489.4, -1277.0, 489.4,
+	-1123.7, 494.9, -973.8, 494.5,   -959.5, 485.2, -889.9, 484.1,   -889.9, 484.1, -566.3, 489.4,
+	-566.3, 508.2, -465.1, 509.5,   -364.7, 495.2, -125.0, 495.7,   255.5, 447.0, 867.1, 438.4,
+	957.2, 441.2, 1272.5, 438.3,   1295.9, 438.2, 1361.8, 437.7,   -1400.3, 95.6, -970.6, 95.1,
+	-970.4, 122.9, -891.7, 122.8,   -724.0, 123.8, -493.1, 124.4,   768.4, -464.2, 867.5, -465.0,
+	-1477.7, -488.6, -564.9, -486.5,   -458.7, -487.0, -64.4, -486.2,   -45.6, -486.1, 483.0, -485.3,
+	529.4, -517.7, 764.7, -517.5,   764.7, -517.5, 867.2, -529.8,   867.2, -529.8, 1214.5, -528.7,
+	1215.7, -464.5, 1367.6, -466.6,   -1312.1, -883.4, -976.4, -881.1,   -672.4, -883.9, -53.4, -882.6,
+	144.9, -885.2, 484.1, -884.9,   1005.1, -881.8, 1206.9, -880.8,   339.7, 659.7, 650.8, 660.4,
+	-1400.1, -567.4, -47.2, -565.3,   -47.5, -581.8, 304.1, -578.8,   339.5, -564.6, 483.0, -564.1,
+	529.4, -590.8, 763.8, -589.9,   1213.1, -593.6, 1451.1, -604.3,
 ]
 
 const BARK_SHADER_CODE: String = """
@@ -390,12 +622,13 @@ var _wx: WeatherLightingController
 var _rng := RandomNumberGenerator.new()
 
 var _road_grid: Dictionary = {}
-var _all_road_segs: Array = []             # Full arterial + traffic_lanes segments: [ax, az, bx, bz, hw, is_arterial, z_tier]
+var _all_road_segs: Array = []             # Full arterial + traffic_lanes + neighborhood segments: [ax, az, bx, bz, hw, is_arterial, z_tier]
 var _all_road_grid: Dictionary = {}
-var _driveway_curb_pts: PackedVector2Array = PackedVector2Array()
+var _driveway_curb_grid: Dictionary = {}   # Vector2i (16 m cell) -> PackedVector2Array for O(1) driveway-cut checks!
 var _pole_grid: Dictionary = {}
 var _existing_bark_grid: Dictionary = {}
 var _bldg_grid: Dictionary = {}            # Vector2i -> Array of [cx, cz, hu, hv, cos_y, sin_y]
+var _hero_exclude_rects: Array[Rect2] = [] # Wave 8B: ALL PortlandV16HeroLandmarks.HERO_SPECS shell_cut(s) grown by 1.5 m!
 var _poles: Array = []
 var _collision_streamer: Node = null
 
@@ -550,6 +783,7 @@ func setup(wd: WorldData, wx: WeatherLightingController, instances_dict: Diction
 		"draw_calls", "streetscape_draw_calls", "prop_instances", "asphalt_overlaps", "setup_ms",
 		"obb_rejected", "obb_rejected_bark", "obb_rejected_walks", "obb_rejected_railings",
 		"obb_rejected_planters", "obb_rejected_mailboxes", "obb_rejected_streetscape",
+		"hero_rects_indexed", "hero_rejected_lots", "hero_rejected_props",
 	]:
 		stats[key] = 0
 
@@ -558,8 +792,9 @@ func setup(wd: WorldData, wx: WeatherLightingController, instances_dict: Diction
 		inst = _load_json_dict(INSTANCES_PATH)
 
 	_find_collision_streamer()
-	_build_road_grid()
+	_build_hero_exclude_rects()
 	_build_streetscape_road_index()
+	_build_road_grid()
 	_build_bldg_grid(inst)
 	_index_poles_and_existing_bark(inst)
 	_build_resources()
@@ -575,23 +810,25 @@ func setup(wd: WorldData, wx: WeatherLightingController, instances_dict: Diction
 	_commit_all()
 	_digit_cache.clear()
 	_bldg_grid.clear()
+	_hero_exclude_rects.clear()
+	_road_grid.clear()
 	_all_road_segs.clear()
 	_all_road_grid.clear()
-	_driveway_curb_pts.clear()
+	_driveway_curb_grid.clear()
 	_ada_items.clear()
 	_joint_items.clear()
 	_curb_items.clear()
 	_apply_wetness(true)
 	stats["setup_ms"] = Time.get_ticks_msec() - t0
 
-	print("  PortlandMicroLandscaping: %d lots dressed | %d bark-dust beds (%d foundation + %d tree wells) | %d walks, %d aprons | %d railings, %d mailboxes, %d planters, %d plaques | %d ADA tactile domes (%d intersections), %d sidewalk joints, %d curb reveals | %d OBB-rejected (bark=%d, walks=%d, rail=%d, plan=%d, mail=%d, street=%d) | %d PGE drops | %d draw calls (+%d streetscape) in %d ms" % [
+	print("  PortlandMicroLandscaping: %d lots dressed | %d bark-dust beds (%d foundation + %d tree wells) | %d walks, %d aprons | %d railings, %d mailboxes, %d planters, %d plaques | %d ADA tactile domes (%d intersections), %d sidewalk joints, %d curb reveals | %d OBB-rejected | %d Hero-rejected (%d lots, %d props against %d HERO_SPECS rects) | %d PGE drops | %d draw calls (+%d streetscape) in %d ms" % [
 		stats["lots_dressed"], stats["bark_beds"] + stats["tree_wells"], stats["bark_beds"], stats["tree_wells"],
 		stats["front_walks"], stats["driveway_aprons"], stats["porch_railings"], stats["mailboxes"],
 		stats["planters"], stats["house_plaques"], stats["ada_tactile_domes"], stats["ada_intersections"],
-		stats["sidewalk_joints"], stats["curb_reveals"], stats["obb_rejected"], stats["obb_rejected_bark"],
-		stats["obb_rejected_walks"], stats["obb_rejected_railings"], stats["obb_rejected_planters"],
-		stats["obb_rejected_mailboxes"], stats["obb_rejected_streetscape"], stats["service_drops"],
-		stats["draw_calls"], stats["streetscape_draw_calls"], stats["setup_ms"],
+		stats["sidewalk_joints"], stats["curb_reveals"], stats["obb_rejected"],
+		int(stats["hero_rejected_lots"]) + int(stats["hero_rejected_props"]),
+		stats["hero_rejected_lots"], stats["hero_rejected_props"], stats["hero_rects_indexed"],
+		stats["service_drops"], stats["draw_calls"], stats["streetscape_draw_calls"], stats["setup_ms"],
 	])
 
 
@@ -638,15 +875,75 @@ func _load_json_dict(path: String) -> Dictionary:
 	return parsed if parsed is Dictionary else {}
 
 
+## Wave 8B: Explicit geometric exclusion envelope built directly from PortlandV16HeroLandmarks.HERO_SPECS
+## (ALL non-empty shell_cut + shell_cuts grown by HERO_EXCLUDE_MARGIN_M = 1.5 m!) so ZERO residential
+## walkways, mailboxes, bark-dust beds, planters, railings, plaques, or tree wells ever overlap any Wave 3A-6 hero!
+func _build_hero_exclude_rects() -> void:
+	_hero_exclude_rects.clear()
+	for spec: Dictionary in PortlandV16HeroLandmarks.HERO_SPECS:
+		var added_any: bool = false
+		if spec.has("shell_cuts"):
+			var cuts: Variant = spec["shell_cuts"]
+			if cuts is Array:
+				for r_v: Variant in (cuts as Array):
+					if r_v is Rect2:
+						var r: Rect2 = r_v as Rect2
+						if r.size.x > 0.0 and r.size.y > 0.0:
+							_hero_exclude_rects.append(r.grow(HERO_EXCLUDE_MARGIN_M))
+							added_any = true
+		if spec.has("shell_cut") and spec["shell_cut"] is Rect2:
+			var r0: Rect2 = spec["shell_cut"] as Rect2
+			if r0.size.x > 0.0 and r0.size.y > 0.0:
+				var grown: Rect2 = r0.grow(HERO_EXCLUDE_MARGIN_M)
+				if not added_any or not _hero_exclude_rects.has(grown):
+					_hero_exclude_rects.append(grown)
+	stats["hero_rects_indexed"] = _hero_exclude_rects.size()
+
+
+func _is_in_hero_exclusion(p: Vector2) -> bool:
+	for r: Rect2 in _hero_exclude_rects:
+		if r.has_point(p):
+			return true
+	return false
+
+
+func _is_strip_clear_of_hero(center: Vector2, u_dir: Vector2, v_dir: Vector2, width_u: float, depth_v: float) -> bool:
+	if _is_in_hero_exclusion(center):
+		return false
+	var hu: float = width_u * 0.5
+	var hv: float = depth_v * 0.5
+	for su: float in [-1.0, 0.0, 1.0]:
+		for sv: float in [-1.0, 1.0]:
+			if _is_in_hero_exclusion(center + u_dir * (su * hu) + v_dir * (sv * hv)):
+				return false
+	return true
+
+
+func _is_segment_clear_of_hero(a: Vector2, b: Vector2, tan_2d: Vector2, half_w: float) -> bool:
+	var segs: int = maxi(2, int(ceil(a.distance_to(b) / 1.5)))
+	for i in range(segs + 1):
+		var c: Vector2 = a.lerp(b, float(i) / float(segs))
+		if _is_in_hero_exclusion(c) or _is_in_hero_exclusion(c - tan_2d * half_w) or _is_in_hero_exclusion(c + tan_2d * half_w):
+			return false
+	return true
+
+
+func _note_hero_reject() -> void:
+	stats["hero_rejected_props"] = int(stats["hero_rejected_props"]) + 1
+
+
 func _build_road_grid() -> void:
-	var n_segs: int = CORE_ROADS.size() / 5
-	for si in range(n_segs):
-		var base: int = si * 5
-		var ax: float = CORE_ROADS[base]
-		var az: float = CORE_ROADS[base + 1]
-		var bx: float = CORE_ROADS[base + 2]
-		var bz: float = CORE_ROADS[base + 3]
-		var pad: float = CORE_ROADS[base + 4] + 28.0
+	## Indexes ALL _all_road_segs (CORE_ROADS + OUTER_NEIGHBORHOOD_ROADS + 9 ARTERIAL_BACKBONES + traffic_lanes)
+	## with a generous +28 m lookup pad so EVERY residential lot across Sunnyside, Richmond, Laurelhurst,
+	## Buckman & Mt. Tabor locates its exact front street!
+	_road_grid.clear()
+	for si in range(_all_road_segs.size()):
+		var rec: Array = _all_road_segs[si]
+		var ax: float = float(rec[0])
+		var az: float = float(rec[1])
+		var bx: float = float(rec[2])
+		var bz: float = float(rec[3])
+		var pad: float = float(rec[4]) + 28.0
 		var ix0: int = int(floor((minf(ax, bx) - pad) / ROAD_CELL_M))
 		var ix1: int = int(floor((maxf(ax, bx) + pad) / ROAD_CELL_M))
 		var iz0: int = int(floor((minf(az, bz) - pad) / ROAD_CELL_M))
@@ -669,10 +966,10 @@ func _nearest_road_info(p: Vector2) -> Dictionary:
 	if _road_grid.has(key):
 		var list: PackedInt32Array = _road_grid[key]
 		for si: int in list:
-			var base: int = si * 5
-			var a := Vector2(CORE_ROADS[base], CORE_ROADS[base + 1])
-			var b := Vector2(CORE_ROADS[base + 2], CORE_ROADS[base + 3])
-			var hw: float = CORE_ROADS[base + 4]
+			var rec: Array = _all_road_segs[si]
+			var a := Vector2(float(rec[0]), float(rec[1]))
+			var b := Vector2(float(rec[2]), float(rec[3]))
+			var hw: float = float(rec[4])
 			var q: Vector2 = Geometry2D.get_closest_point_to_segment(p, a, b)
 			var clr: float = p.distance_to(q) - hw
 			if clr < best_clr:
@@ -775,7 +1072,7 @@ func _index_poles_and_existing_bark(inst: Dictionary) -> void:
 		var gx: float = float(p[0])
 		var gy: float = float(p[1])
 		var gz: float = float(p[2])
-		if gx < -340.0 or gx > 250.0 or gz < -780.0 or gz > 780.0:
+		if gx < -1560.0 or gx > 1560.0 or gz < -1840.0 or gz > 1560.0:
 			continue
 		var idx: int = _poles.size()
 		_poles.append(Vector3(gx, gy, gz))
@@ -838,39 +1135,102 @@ func _find_nearest_pole(p: Vector2, max_dist: float) -> Vector3:
 
 
 func _collect_core_lots(inst: Dictionary) -> Array:
-	var candidates: Array = []
+	## Wave 8B neighborhood-balanced lot collector:
+	## Keeps 100% full density across Core Station 9 + Chavez + Hawthorne, AND dresses cohesive residential
+	## blocks across Sunnyside, Richmond, Laurelhurst, Buckman & Mt. Tabor with strict 1.5 m HERO_SPECS exclusion!
+	var tier_core: Array = []
+	var tier_sunnyside: Array = []
+	var tier_richmond: Array = []
+	var tier_laurelhurst: Array = []
+	var tier_buckman: Array = []
+	var tier_mttabor: Array = []
+
 	for key: String in ["building_obbs", "walkin_colliders"]:
 		for r: Variant in inst.get(key, []):
 			if not (r is Array) or (r as Array).size() < 7:
 				continue
 			var cx: float = float(r[0])
-			if cx < -265.0 or cx > 175.0:
-				continue
 			var cz: float = float(r[1])
-			if cz < -700.0 or cz > 700.0:
+			var pt := Vector2(cx, cz)
+			if not EXPANDED_ENVELOPE.has_point(pt):
 				continue
 			var sx: float = float(r[2])
 			var sz: float = float(r[3])
 			var area: float = sx * sz
 			if area < 34.0 or area > 2200.0:
 				continue
-			var pt := Vector2(cx, cz)
-			if not (CORE_SQUARE.has_point(pt) or CHAVEZ_STRIP.has_point(pt)):
-				continue
 			if STATION9_LOT.has_point(pt) or FRED_MEYER_LOT.has_point(pt):
 				continue
-			var d_st9: float = pt.distance_squared_to(Vector2(-36.0, 0.0))
-			candidates.append({
-				"cx": cx, "cz": cz, "sx": sx, "sz": sz,
-				"yaw": float(r[4]), "y1": float(r[6]),
-				"area": area, "dist2": d_st9,
-			})
 
-	# Sort closest-first so Station 9 + Chavez + Hawthorne + Belmont + Division core gets 100% coverage!
-	candidates.sort_custom(func(a: Dictionary, b: Dictionary) -> bool: return float(a["dist2"]) < float(b["dist2"]))
-	if candidates.size() > MAX_LOTS:
-		candidates.resize(MAX_LOTS)
-	return candidates
+			# Strict Wave 8B geometric exclusion against ALL PortlandV16HeroLandmarks.HERO_SPECS (+1.5 m)!
+			var yaw: float = float(r[4])
+			var u := Vector2(cos(yaw), -sin(yaw))
+			var v := Vector2(sin(yaw), cos(yaw))
+			if not _is_strip_clear_of_hero(pt, u, v, sx, sz):
+				stats["hero_rejected_lots"] = int(stats["hero_rejected_lots"]) + 1
+				continue
+
+			var is_core: bool = CORE_SQUARE.has_point(pt) or CHAVEZ_STRIP.has_point(pt)
+			# Outer neighborhoods prioritize authentic single-family residential blocks!
+			if not is_core and (area >= 340.0 or maxf(sx, sz) > 22.0):
+				continue
+
+			var entry: Dictionary = {
+				"cx": cx, "cz": cz, "sx": sx, "sz": sz,
+				"yaw": yaw, "y1": float(r[6]),
+				"area": area, "is_core": is_core,
+				"score": pt.distance_squared_to(Vector2(-36.0, 0.0)),
+			}
+
+			if is_core:
+				tier_core.append(entry)
+			elif LAURELHURST_RECT.has_point(pt):
+				# Anchor around Laurelhurst Park / E Burnside / NE 39th-41st cohesive blocks
+				entry["score"] = pt.distance_squared_to(Vector2(-120.0, -1380.0))
+				tier_laurelhurst.append(entry)
+			elif BUCKMAN_RECT.has_point(pt):
+				# Anchor around SE 28th-30th / Hawthorne / Belmont / Stark / Ankeny blocks
+				entry["score"] = pt.distance_squared_to(Vector2(-1060.0, -450.0))
+				tier_buckman.append(entry)
+			elif SUNNYSIDE_RECT.has_point(pt):
+				# Anchor around Sunnyside Environmental / Hawthorne / Belmont / Salmon Greenway blocks
+				entry["score"] = pt.distance_squared_to(Vector2(-520.0, -450.0))
+				tier_sunnyside.append(entry)
+			elif MT_TABOR_RECT.has_point(pt):
+				# Anchor around Glencoe / Mt. Tabor Park west slope / SE 50th / Belmont / Hawthorne blocks
+				entry["score"] = pt.distance_squared_to(Vector2(760.0, -420.0))
+				tier_mttabor.append(entry)
+			elif RICHMOND_RECT.has_point(pt):
+				# Anchor around Richmond Elementary / SE 41st / Division / Lincoln Greenway blocks
+				entry["score"] = pt.distance_squared_to(Vector2(240.0, 320.0))
+				tier_richmond.append(entry)
+
+	var by_score := func(a: Dictionary, b: Dictionary) -> bool:
+		return float(a["score"]) < float(b["score"])
+
+	tier_core.sort_custom(by_score)
+	tier_sunnyside.sort_custom(by_score)
+	tier_richmond.sort_custom(by_score)
+	tier_laurelhurst.sort_custom(by_score)
+	tier_buckman.sort_custom(by_score)
+	tier_mttabor.sort_custom(by_score)
+
+	var out: Array = []
+	var append_cap := func(src: Array, cap: int) -> void:
+		var n: int = mini(src.size(), cap)
+		for i in range(n):
+			out.append(src[i])
+
+	append_cap.call(tier_core, 470)
+	append_cap.call(tier_sunnyside, 175)
+	append_cap.call(tier_richmond, 175)
+	append_cap.call(tier_laurelhurst, 120)
+	append_cap.call(tier_buckman, 120)
+	append_cap.call(tier_mttabor, 120)
+
+	if out.size() > MAX_LOTS:
+		out.resize(MAX_LOTS)
+	return out
 
 
 # =============================================================================
@@ -946,7 +1306,7 @@ func _build_resources() -> void:
 		tm.font_size = 16
 		tm.pixel_size = 0.0068
 		tm.depth = 0.008
-		tm.curve_step = 6.5
+		tm.curve_step = 8.0
 		var arr: Array = tm.get_mesh_arrays()
 		var bb: AABB = tm.get_aabb()
 		if not arr.is_empty():
@@ -957,21 +1317,31 @@ func _build_resources() -> void:
 
 
 func _init_chunks() -> void:
+	# 5 tight neighborhood chunks (5 x 6 = 30 draw calls + 2 digit halves + 6 streetscape = <= 38 <= 40 draw calls!)
 	_quads = [
-		QuadChunk.new("MicroNW", Vector3(-160.0, 50.0, -300.0)),
-		QuadChunk.new("MicroNE", Vector3(  80.0, 50.0, -300.0)),
-		QuadChunk.new("MicroSW", Vector3(-160.0, 48.0,  300.0)),
-		QuadChunk.new("MicroSE", Vector3(  80.0, 48.0,  300.0)),
+		QuadChunk.new("MicroCore",             Vector3( -40.0, 50.0,    0.0)),
+		QuadChunk.new("MicroSunnysideBuckman", Vector3(-780.0, 44.0, -450.0)),
+		QuadChunk.new("MicroLaurelhurst",      Vector3( 100.0, 56.0,-1280.0)),
+		QuadChunk.new("MicroRichmond",         Vector3( 260.0, 48.0,  380.0)),
+		QuadChunk.new("MicroMtTabor",          Vector3( 780.0, 62.0, -320.0)),
 	]
 	_digit_halves = [
-		DigitBuf.new("PlaqueDigitsNorth", Vector3(-36.0, 50.0, -300.0)),
-		DigitBuf.new("PlaqueDigitsSouth", Vector3(-36.0, 48.0,  300.0)),
+		DigitBuf.new("PlaqueDigitsNorth", Vector3(-36.0, 50.0, -480.0)),
+		DigitBuf.new("PlaqueDigitsSouth", Vector3(-36.0, 48.0,  340.0)),
 	]
 
 
 func _quad_for(gx: float, gz: float) -> QuadChunk:
-	var idx: int = (1 if gx >= QUAD_SPLIT_X else 0) + (2 if gz >= QUAD_SPLIT_Z else 0)
-	return _quads[idx]
+	var pt := Vector2(gx, gz)
+	if CORE_SQUARE.has_point(pt) or CHAVEZ_STRIP.has_point(pt):
+		return _quads[0]
+	if gz < -960.0 and gx >= -780.0:
+		return _quads[2]
+	if gx < -220.0:
+		return _quads[1]
+	if gz >= 100.0:
+		return _quads[3]
+	return _quads[4]
 
 
 func _push_box(q: QuadChunk, xf: Transform3D, col: Color, rough: float = 0.68, metal: float = 0.0, pat: float = 0.0) -> void:
@@ -1046,7 +1416,7 @@ func _dress_lot(lot: Dictionary) -> void:
 		Vector3(wall_center.x, ground_y, wall_center.y)
 	)
 
-	# 1. DARK OREGON CEDAR BARK-DUST FOUNDATION PLANTING BEDS (draped +0.035m over DEM, strict +0.35m OBB margin!)
+	# 1. DARK OREGON CEDAR BARK-DUST FOUNDATION PLANTING BEDS (draped +0.035m over DEM, strict +0.35m OBB & +1.5m HERO margin!)
 	if wall_clr >= 2.05 and not _near_existing_bark(wall_center + out_n * 0.9, 1.4):
 		var bed_d: float = clampf(minf(1.25, wall_clr - 1.50), 0.55, 1.25)
 		if is_residential and front_w >= 6.5:
@@ -1055,7 +1425,9 @@ func _dress_lot(lot: Dictionary) -> void:
 			for sgn: float in [-1.0, 1.0]:
 				var strip_c: Vector2 = wall_center + tan_2d * (sgn * (1.20 + side_w * 0.5)) + out_n * (bed_d * 0.5 + BLDG_OBB_MARGIN_M + 0.02)
 				if road_clearance(strip_c) >= CURB_MARGIN_M + bed_d * 0.5:
-					if _is_strip_clear_of_buildings(strip_c, tan_2d, out_n, side_w, bed_d, BLDG_OBB_MARGIN_M):
+					if not _is_strip_clear_of_hero(strip_c, tan_2d, out_n, side_w, bed_d):
+						_note_hero_reject()
+					elif _is_strip_clear_of_buildings(strip_c, tan_2d, out_n, side_w, bed_d, BLDG_OBB_MARGIN_M):
 						_add_draped_strip(q.bark, q.origin, strip_c, tan_2d, out_n, side_w, bed_d, BARK_LIFT_M, 2)
 						stats["bark_beds"] += 1
 					else:
@@ -1064,7 +1436,9 @@ func _dress_lot(lot: Dictionary) -> void:
 			var strip_w: float = clampf(front_w - 1.2, 2.2, 10.0)
 			var strip_c: Vector2 = wall_center + out_n * (bed_d * 0.5 + BLDG_OBB_MARGIN_M + 0.02)
 			if road_clearance(strip_c) >= CURB_MARGIN_M + bed_d * 0.5:
-				if _is_strip_clear_of_buildings(strip_c, tan_2d, out_n, strip_w, bed_d, BLDG_OBB_MARGIN_M):
+				if not _is_strip_clear_of_hero(strip_c, tan_2d, out_n, strip_w, bed_d):
+					_note_hero_reject()
+				elif _is_strip_clear_of_buildings(strip_c, tan_2d, out_n, strip_w, bed_d, BLDG_OBB_MARGIN_M):
 					_add_draped_strip(q.bark, q.origin, strip_c, tan_2d, out_n, strip_w, bed_d, BARK_LIFT_M, 3)
 					stats["bark_beds"] += 1
 				else:
@@ -1077,7 +1451,9 @@ func _dress_lot(lot: Dictionary) -> void:
 			var walk_start: Vector2 = wall_center + out_n * 0.96
 			var walk_end: Vector2 = walk_start + out_n * walk_len
 			if road_clearance(walk_end) >= CURB_MARGIN_M:
-				if _is_segment_clear_of_buildings(walk_start, walk_end, tan_2d, 0.575, BLDG_OBB_MARGIN_M):
+				if not _is_segment_clear_of_hero(walk_start, walk_end, tan_2d, 0.575):
+					_note_hero_reject()
+				elif _is_segment_clear_of_buildings(walk_start, walk_end, tan_2d, 0.575, BLDG_OBB_MARGIN_M):
 					_add_draped_walkway(q.walk, q.origin, walk_start, walk_end, tan_2d, 1.15)
 					stats["front_walks"] += 1
 				else:
@@ -1086,7 +1462,9 @@ func _dress_lot(lot: Dictionary) -> void:
 				# Curbside residential mailbox on cedar post tucked neatly beside front walk!
 				var mb_p2: Vector2 = walk_end - out_n * 0.45 + tan_2d * 0.92
 				if road_clearance(mb_p2) >= CURB_MARGIN_M + 0.25:
-					if _is_clear_of_buildings(mb_p2, BLDG_OBB_MARGIN_M + 0.15):
+					if _is_in_hero_exclusion(mb_p2):
+						_note_hero_reject()
+					elif _is_clear_of_buildings(mb_p2, BLDG_OBB_MARGIN_M + 0.15):
 						_add_mailbox(q, mb_p2, out_n)
 						stats["mailboxes"] += 1
 					else:
@@ -1103,9 +1481,11 @@ func _dress_lot(lot: Dictionary) -> void:
 				var drv_len: float = drv_clr - 0.12
 				var drv_curb: Vector2 = drv_in + out_n * drv_len
 				if road_clearance(drv_curb) >= 0.05 and not STATION9_LOT.has_point(drv_curb):
-					if _is_segment_clear_of_buildings(drv_in, drv_curb, tan_2d, 1.425, BLDG_OBB_MARGIN_M):
+					if not _is_segment_clear_of_hero(drv_in, drv_curb, tan_2d, 1.425):
+						_note_hero_reject()
+					elif _is_segment_clear_of_buildings(drv_in, drv_curb, tan_2d, 1.425, BLDG_OBB_MARGIN_M):
 						_add_flared_driveway_apron(q.walk, q.origin, drv_in, drv_curb, tan_2d, out_n, 2.85)
-						_driveway_curb_pts.append(drv_curb)
+						_record_driveway_curb(drv_curb)
 						stats["driveway_aprons"] += 1
 					else:
 						_note_obb_reject("obb_rejected_walks")
@@ -1145,8 +1525,8 @@ func _dress_lot(lot: Dictionary) -> void:
 					var tel_p0 := Vector3(pole.x, pole.y + TELECOM_ATTACH_H_M, pole.z)
 					var tel_p1 := Vector3(eave_2d.x, maxf(eave_g + 3.1, eave_y - 0.28), eave_2d.y)
 					q.wire.add_catenary(tel_p0 - q.origin, tel_p1 - q.origin, sag * 1.15, 0.017, 5)
-				# Galvanized weatherhead conduit riser mast on the eave (only if clear of overlapping neighbor OBBs!)
-				if _min_building_dist(eave_2d) >= 0.0:
+				# Galvanized weatherhead conduit riser mast on the eave (only if clear of overlapping neighbor OBBs & HERO_SPECS!)
+				if _min_building_dist(eave_2d) >= 0.0 and not _is_in_hero_exclusion(eave_2d):
 					_push_cyl(
 						q,
 						Transform3D(Basis.from_scale(Vector3(0.055, 0.56, 0.055)), eave_pt + Vector3(0.0, 0.08, 0.0)),
@@ -1259,11 +1639,14 @@ func _add_craftsman_porch(q: QuadChunk, f: Transform3D, front_w: float, lot_hash
 	var rail_pat: float = 0.0 if iron_style else 1.0
 
 	# Two stepped concrete porch entry steps bridging the front walk up to the porch stoop
-	# Positioned strictly >= +0.35 m outside EVERY building OBB (including attached wings / neighbors!)
+	# Positioned strictly >= +0.35 m outside EVERY building OBB & +1.5 m outside EVERY HERO_SPECS footprint!
 	var step1_w := f * Vector3(0.0, 0.08, 0.78)
 	var step2_w := f * Vector3(0.0, 0.16, 0.58)
-	var steps_ok: bool = _is_clear_of_buildings(Vector2(step1_w.x, step1_w.z), BLDG_OBB_MARGIN_M) \
-		and _is_clear_of_buildings(Vector2(step2_w.x, step2_w.z), BLDG_OBB_MARGIN_M)
+	var s1_p2 := Vector2(step1_w.x, step1_w.z)
+	var s2_p2 := Vector2(step2_w.x, step2_w.z)
+	var steps_ok: bool = (not _is_in_hero_exclusion(s1_p2)) and (not _is_in_hero_exclusion(s2_p2)) \
+		and _is_clear_of_buildings(s1_p2, BLDG_OBB_MARGIN_M) \
+		and _is_clear_of_buildings(s2_p2, BLDG_OBB_MARGIN_M)
 	if steps_ok:
 		_push_box(q, f * Transform3D(Basis.from_scale(Vector3(1.42, 0.16, 0.40)), Vector3(0.0, 0.08, 0.78)), COL_CONC_STEP, 0.88)
 		_push_box(q, f * Transform3D(Basis.from_scale(Vector3(1.56, 0.32, 0.40)), Vector3(0.0, 0.16, 0.58)), COL_CONC_STEP, 0.88)
@@ -1277,10 +1660,17 @@ func _add_craftsman_porch(q: QuadChunk, f: Transform3D, front_w: float, lot_hash
 		var p_back := f * Vector3(step_x, 0.66, 0.42)
 		var p_wing_outer := f * Vector3(sgn * (0.76 + wing_w), 0.80, 0.42)
 		var p_wing_mid := f * Vector3(sgn * (0.76 + wing_w * 0.5), 0.80, 0.42)
-		if not (_is_clear_of_buildings(Vector2(p_front.x, p_front.z), BLDG_OBB_MARGIN_M)
-				and _is_clear_of_buildings(Vector2(p_back.x, p_back.z), BLDG_OBB_MARGIN_M)
-				and _is_clear_of_buildings(Vector2(p_wing_mid.x, p_wing_mid.z), BLDG_OBB_MARGIN_M)
-				and _is_clear_of_buildings(Vector2(p_wing_outer.x, p_wing_outer.z), BLDG_OBB_MARGIN_M)):
+		var pf2 := Vector2(p_front.x, p_front.z)
+		var pb2 := Vector2(p_back.x, p_back.z)
+		var pm2 := Vector2(p_wing_mid.x, p_wing_mid.z)
+		var po2 := Vector2(p_wing_outer.x, p_wing_outer.z)
+		if _is_in_hero_exclusion(pf2) or _is_in_hero_exclusion(pb2) or _is_in_hero_exclusion(pm2) or _is_in_hero_exclusion(po2):
+			_note_hero_reject()
+			continue
+		if not (_is_clear_of_buildings(pf2, BLDG_OBB_MARGIN_M)
+				and _is_clear_of_buildings(pb2, BLDG_OBB_MARGIN_M)
+				and _is_clear_of_buildings(pm2, BLDG_OBB_MARGIN_M)
+				and _is_clear_of_buildings(po2, BLDG_OBB_MARGIN_M)):
 			_note_obb_reject("obb_rejected_railings")
 			continue
 		any_rail = true
@@ -1294,11 +1684,12 @@ func _add_craftsman_porch(q: QuadChunk, f: Transform3D, front_w: float, lot_hash
 		var wing_cx: float = sgn * (0.76 + wing_w * 0.5)
 		_push_box(q, f * Transform3D(Basis.from_scale(Vector3(wing_w, 0.06, 0.07)), Vector3(wing_cx, 1.12, 0.42)), rail_col, rail_rough, rail_metal, rail_pat)
 		_push_box(q, f * Transform3D(Basis.from_scale(Vector3(wing_w, 0.05, 0.06)), Vector3(wing_cx, 0.46, 0.42)), rail_col, rail_rough, rail_metal, rail_pat)
-		var n_bal: int = maxi(2, int(wing_w / 0.34))
+		var n_bal: int = maxi(2, mini(4, int(wing_w / 0.40)))
 		for bi in range(n_bal):
 			var bx: float = sgn * (0.94 + float(bi) * (wing_w - 0.32) / maxf(1.0, float(n_bal - 1)))
 			var bw := f * Vector3(bx, 0.79, 0.42)
-			if not _is_clear_of_buildings(Vector2(bw.x, bw.z), BLDG_OBB_MARGIN_M):
+			var bw2 := Vector2(bw.x, bw.z)
+			if _is_in_hero_exclusion(bw2) or not _is_clear_of_buildings(bw2, BLDG_OBB_MARGIN_M):
 				continue
 			if iron_style:
 				_push_cyl(q, f * Transform3D(Basis.from_scale(Vector3(0.022, 0.64, 0.022)), Vector3(bx, 0.79, 0.42)), rail_col, rail_rough, rail_metal)
@@ -1315,7 +1706,11 @@ func _add_craftsman_porch(q: QuadChunk, f: Transform3D, front_w: float, lot_hash
 		var px: float = sgn * 1.04
 		var pz: float = 0.74
 		var pl_w := f * Vector3(px, 0.25, pz)
-		if not _is_clear_of_buildings(Vector2(pl_w.x, pl_w.z), BLDG_OBB_MARGIN_M + 0.20):
+		var pl2 := Vector2(pl_w.x, pl_w.z)
+		if _is_in_hero_exclusion(pl2):
+			_note_hero_reject()
+			continue
+		if not _is_clear_of_buildings(pl2, BLDG_OBB_MARGIN_M + 0.20):
 			_note_obb_reject("obb_rejected_planters")
 			continue
 		if use_cedar_box:
@@ -1329,10 +1724,12 @@ func _add_craftsman_porch(q: QuadChunk, f: Transform3D, front_w: float, lot_hash
 
 	# Brushed-brass house-number plaque mounted cleanly beside the front door!
 	var plaque_pos := Vector3(0.92, 1.62, 0.06)
-	_push_box(q, f * Transform3D(Basis.from_scale(Vector3(0.36, 0.16, 0.024)), plaque_pos), COL_BRASS, 0.28, 0.86, 3.0)
-	var addr_num: String = _portland_house_number(cx, cz)
-	_stamp_house_digits(f, plaque_pos + Vector3(0.0, 0.0, 0.014), addr_num, cz)
-	stats["house_plaques"] += 1
+	var plaque_w := f * plaque_pos
+	if not _is_in_hero_exclusion(Vector2(plaque_w.x, plaque_w.z)):
+		_push_box(q, f * Transform3D(Basis.from_scale(Vector3(0.36, 0.16, 0.024)), plaque_pos), COL_BRASS, 0.28, 0.86, 3.0)
+		var addr_num: String = _portland_house_number(cx, cz)
+		_stamp_house_digits(f, plaque_pos + Vector3(0.0, 0.0, 0.014), addr_num, cz)
+		stats["house_plaques"] += 1
 
 
 func _add_mailbox(q: QuadChunk, p2: Vector2, out_n: Vector2) -> void:
@@ -1403,7 +1800,10 @@ func _stamp_house_digits(f: Transform3D, local_p: Vector3, text_num: String, gz:
 # =============================================================================
 
 func _build_tree_root_wells(inst: Dictionary) -> void:
+	## Wave 8B: Expanded street-tree dark Oregon cedar bark-dust root wells across Core + all 5 neighborhoods!
 	var count: int = 0
+	var per_chunk_counts: Array[int] = [0, 0, 0, 0, 0]
+	var per_chunk_caps: Array[int] = [210, 85, 75, 85, 65]
 	for key: String in ["broadleaves", "conifers"]:
 		for t: Variant in inst.get(key, []):
 			if count >= MAX_TREE_WELLS:
@@ -1411,29 +1811,33 @@ func _build_tree_root_wells(inst: Dictionary) -> void:
 			if not (t is Array) or (t as Array).size() < 3:
 				continue
 			var tx: float = float(t[0])
-			if tx < -265.0 or tx > 175.0:
-				continue
 			var tz: float = float(t[2])
-			if tz < -700.0 or tz > 700.0:
-				continue
 			var pt := Vector2(tx, tz)
-			if not (CORE_SQUARE.has_point(pt) or CHAVEZ_STRIP.has_point(pt)):
+			if not EXPANDED_ENVELOPE.has_point(pt):
 				continue
 			if STATION9_LOT.has_point(pt) or FRED_MEYER_LOT.has_point(pt):
 				continue
+			var q: QuadChunk = _quad_for(tx, tz)
+			var qi: int = _quads.find(q)
+			if qi >= 0 and per_chunk_counts[qi] >= per_chunk_caps[qi]:
+				continue
 			var clr: float = road_clearance(pt)
-			# Street-tree planting strip sits cleanly right behind the curb (0.85..4.5 m from asphalt!)
+			# Street-tree planting strip sits cleanly right behind the curb (0.85..5.0 m from asphalt!)
 			if clr < 0.85 or clr > 5.0:
 				continue
 			if _near_existing_bark(pt, 1.5):
 				continue
-			var q: QuadChunk = _quad_for(tx, tz)
 			var well_s: float = clampf(clr * 0.95, 1.15, 1.75)
+			if not _is_strip_clear_of_hero(pt, Vector2(1.0, 0.0), Vector2(0.0, 1.0), well_s, well_s):
+				_note_hero_reject()
+				continue
 			if not _is_strip_clear_of_buildings(pt, Vector2(1.0, 0.0), Vector2(0.0, 1.0), well_s, well_s, BLDG_OBB_MARGIN_M):
 				_note_obb_reject("obb_rejected_bark")
 				continue
 			_add_draped_strip(q.bark, q.origin, pt, Vector2(1.0, 0.0), Vector2(0.0, 1.0), well_s, well_s, BARK_LIFT_M, 1)
 			count += 1
+			if qi >= 0:
+				per_chunk_counts[qi] = per_chunk_counts[qi] + 1
 			stats["tree_wells"] += 1
 
 
@@ -1480,16 +1884,46 @@ func _commit_all() -> void:
 		add_child(holder)
 		_add_mesh_node(holder, "Digits", am, _digit_mat, PORCH_CULL_M * 0.72)
 
-	# V16 Phase 3B Streetscape Details: strictly <= 3 added MultiMesh draw calls (budget <= 4!),
-	# zero shadow casters, visibility culled at 115..125 m!
+	# Wave 8B Streetscape Details: split cleanly into North (Z < 0) & South (Z >= 0) halves for fast frustum culling
+	# (strictly <= 6 streetscape draw calls, total <= 38 <= 40 draw calls, zero shadow casters!)
 	var sc_root := Node3D.new()
 	sc_root.name = "PortlandStreetscapeV16"
 	add_child(sc_root)
-	if _add_streetscape_mm(sc_root, "ADA_TactileWarningDomes", _ada_dome_mesh, _ada_mat, _ada_items, ADA_CULL_M):
+
+	var ada_n: Array = []
+	var ada_s: Array = []
+	for it: Array in _ada_items:
+		if ((it[0] as Transform3D).origin.z) < 0.0:
+			ada_n.append(it)
+		else:
+			ada_s.append(it)
+	if _add_streetscape_mm(sc_root, "ADA_TactileWarningDomes_North", _ada_dome_mesh, _ada_mat, ada_n, ADA_CULL_M):
 		stats["streetscape_draw_calls"] += 1
-	if _add_streetscape_mm(sc_root, "SidewalkExpansionJoints", _unit_box, _joint_mat, _joint_items, JOINT_CULL_M):
+	if _add_streetscape_mm(sc_root, "ADA_TactileWarningDomes_South", _ada_dome_mesh, _ada_mat, ada_s, ADA_CULL_M):
 		stats["streetscape_draw_calls"] += 1
-	if _add_streetscape_mm(sc_root, "SidewalkCurbReveals", _unit_box, _curb_mat, _curb_items, CURB_REVEAL_CULL_M):
+
+	var jnt_n: Array = []
+	var jnt_s: Array = []
+	for it: Array in _joint_items:
+		if ((it[0] as Transform3D).origin.z) < 0.0:
+			jnt_n.append(it)
+		else:
+			jnt_s.append(it)
+	if _add_streetscape_mm(sc_root, "SidewalkExpansionJoints_North", _unit_box, _joint_mat, jnt_n, JOINT_CULL_M):
+		stats["streetscape_draw_calls"] += 1
+	if _add_streetscape_mm(sc_root, "SidewalkExpansionJoints_South", _unit_box, _joint_mat, jnt_s, JOINT_CULL_M):
+		stats["streetscape_draw_calls"] += 1
+
+	var crb_n: Array = []
+	var crb_s: Array = []
+	for it: Array in _curb_items:
+		if ((it[0] as Transform3D).origin.z) < 0.0:
+			crb_n.append(it)
+		else:
+			crb_s.append(it)
+	if _add_streetscape_mm(sc_root, "SidewalkCurbReveals_North", _unit_box, _curb_mat, crb_n, CURB_REVEAL_CULL_M):
+		stats["streetscape_draw_calls"] += 1
+	if _add_streetscape_mm(sc_root, "SidewalkCurbReveals_South", _unit_box, _curb_mat, crb_s, CURB_REVEAL_CULL_M):
 		stats["streetscape_draw_calls"] += 1
 
 
@@ -1560,7 +1994,12 @@ func _ztier_for_class(hw_str: String) -> float:
 
 func _is_arterial_road_name(road_name: String) -> bool:
 	var low: String = road_name.to_lower()
-	return ("chavez" in low) or ("chávez" in low) or ("hawthorne" in low) or ("belmont" in low) or ("division" in low)
+	return (
+		("chavez" in low) or ("chávez" in low) or ("hawthorne" in low)
+		or ("belmont" in low) or ("stark" in low) or ("division" in low)
+		or ("burnside" in low) or ("powell" in low)
+		or ("28th" in low) or ("50th" in low)
+	)
 
 
 func _push_all_road_seg(ax: float, az: float, bx: float, bz: float, hw: float, is_art: bool, z_tier: float) -> void:
@@ -1595,7 +2034,17 @@ func _build_streetscape_road_index() -> void:
 		var zt: float = 0.040 if hw >= 7.0 else (0.030 if hw >= 6.0 else (0.022 if hw >= 5.0 else 0.012))
 		_push_all_road_seg(CORE_ROADS[b], CORE_ROADS[b + 1], CORE_ROADS[b + 2], CORE_ROADS[b + 3], minf(hw, 7.35), is_art, zt)
 
-	# 2. Verified 4-arterial backbones (Chavez, Hawthorne, Belmont, Division)
+	# 1B. Wave 8B OSM-verified outer residential street network (Sunnyside, Richmond, Laurelhurst, Buckman, Mt. Tabor)
+	var n_outer: int = OUTER_NEIGHBORHOOD_ROADS.size() / 4
+	for i in range(n_outer):
+		var b: int = i * 4
+		_push_all_road_seg(
+			OUTER_NEIGHBORHOOD_ROADS[b], OUTER_NEIGHBORHOOD_ROADS[b + 1],
+			OUTER_NEIGHBORHOOD_ROADS[b + 2], OUTER_NEIGHBORHOOD_ROADS[b + 3],
+			4.55, false, 0.012
+		)
+
+	# 2. Verified 9-arterial backbones (Chavez, Hawthorne, Belmont, Stark, Division, Burnside, Powell, 28th, 50th!)
 	for bb: Dictionary in ARTERIAL_BACKBONES:
 		var pts: Array = bb["pts"]
 		var hw: float = float(bb["hw"])
@@ -1605,7 +2054,7 @@ func _build_streetscape_road_index() -> void:
 			var p1: Array = pts[j + 1]
 			_push_all_road_seg(float(p0[0]), float(p0[1]), float(p1[0]), float(p1[1]), hw, true, zt)
 
-	# 3. Real OSM/PBOT traffic_lanes from WorldData across the 4-arterial study area
+	# 3. Real OSM/PBOT traffic_lanes from WorldData across ALL 9 major arterials in FMA 09!
 	for lane: Variant in _wd.traffic_lanes:
 		if not (lane is Dictionary):
 			continue
@@ -1628,7 +2077,7 @@ func _build_streetscape_road_index() -> void:
 			var az: float = float(p0[1])
 			var bx: float = float(p1[0])
 			var bz: float = float(p1[1])
-			if maxf(ax, bx) < -1120.0 or minf(ax, bx) > 1020.0 or maxf(az, bz) < -1040.0 or minf(az, bz) > 940.0:
+			if maxf(ax, bx) < -1640.0 or minf(ax, bx) > 1640.0 or maxf(az, bz) < -1880.0 or minf(az, bz) > 1580.0:
 				continue
 			_push_all_road_seg(ax, az, bx, bz, hw, is_art, zt)
 
@@ -1800,17 +2249,26 @@ func _build_ada_dome_mesh() -> ArrayMesh:
 func _build_ada_tactile_domes(inst: Dictionary) -> void:
 	_ada_items.clear()
 	var intersections: Array = []   # [{pos: Vector2, dir: Vector2, hw: float, z_tier: float, cross_dir: Vector2, cross_hw: float}]
+	var ix_grid: Dictionary = {}    # Vector2i (32 m cell) -> PackedVector2Array for O(1) intersection dedup!
 
 	var try_add_ix := func(raw_p: Vector2) -> void:
-		if raw_p.x < -1020.0 or raw_p.x > 920.0 or raw_p.y < -990.0 or raw_p.y > 840.0:
+		if raw_p.x < -1580.0 or raw_p.x > 1600.0 or raw_p.y < -1820.0 or raw_p.y > 1520.0:
 			return
 		var af: Dictionary = _nearest_arterial_frame(raw_p, 16.0)
 		if af.is_empty():
 			return
 		var q: Vector2 = af["q"]
-		for ex: Dictionary in intersections:
-			if q.distance_squared_to(ex["pos"] as Vector2) < 22.0 * 22.0:
-				return
+		var icx: int = int(floor(q.x / 32.0))
+		var icz: int = int(floor(q.y / 32.0))
+		for dx in range(-1, 2):
+			for dz in range(-1, 2):
+				var k := Vector2i(icx + dx, icz + dz)
+				if not ix_grid.has(k):
+					continue
+				var pts_c: PackedVector2Array = ix_grid[k]
+				for ex_p: Vector2 in pts_c:
+					if q.distance_squared_to(ex_p) < 22.0 * 22.0:
+						return
 		var art_dir: Vector2 = af["dir"]
 		var cs: Dictionary = _nearest_cross_street(q, art_dir, 18.0)
 		var cdir: Vector2 = cs["dir"]
@@ -1820,6 +2278,10 @@ func _build_ada_tactile_domes(inst: Dictionary) -> void:
 			cdir = perp
 		else:
 			cdir = perp if cdir.dot(perp) >= 0.0 else -perp
+		var ck := Vector2i(icx, icz)
+		var arr_k: PackedVector2Array = ix_grid.get(ck, PackedVector2Array())
+		arr_k.append(q)
+		ix_grid[ck] = arr_k
 		intersections.append({
 			"pos": q,
 			"dir": art_dir,
@@ -1839,7 +2301,7 @@ func _build_ada_tactile_domes(inst: Dictionary) -> void:
 		if g is Array and (g as Array).size() >= 3:
 			try_add_ix.call(Vector2(float(g[0]) - 8.2, float(g[2]) + 8.2))
 
-	# Source 3: Arterial x Cross-street intersections from world_data.traffic_lanes + CORE_ROADS
+	# Source 3: Arterial x Cross-street intersections across ALL 9 major arterials + neighborhood grid!
 	var art_segs: Array = []
 	var all_n: int = _all_road_segs.size()
 	for si in range(all_n):
@@ -1882,20 +2344,20 @@ func _build_ada_tactile_domes(inst: Dictionary) -> void:
 					if hit is Vector2:
 						try_add_ix.call(hit as Vector2)
 					else:
-						# Catch T-intersections where cross-street terminates within 3.5 m of arterial centerline
+						# Catch T-intersections where cross-street terminates within 4.0 m of arterial centerline
 						for end_pt: Vector2 in [b0, b1]:
 							var q_end: Vector2 = Geometry2D.get_closest_point_to_segment(end_pt, a0, a1)
 							if end_pt.distance_to(q_end) <= 4.0:
 								try_add_ix.call(q_end)
 
-	# Source 4: Arterial stop-controlled intersections (`signs_stop` approaching the 4 arterials)
+	# Source 4: Arterial stop-controlled intersections (`signs_stop` approaching the 9 arterials)
 	for st: Variant in inst.get("signs_stop", []):
 		if st is Array and (st as Array).size() >= 3:
 			try_add_ix.call(Vector2(float(st[0]), float(st[2])))
 
 	stats["ada_intersections"] = intersections.size()
 
-	var placed_pts := PackedVector2Array()
+	var placed_grid: Dictionary = {}  # Vector2i (8 m cell) -> PackedVector2Array for O(1) pad dedup!
 	var col_lin := Color(0.910, 0.718, 0.102).srgb_to_linear()
 
 	for ix_rec: Dictionary in intersections:
@@ -1943,11 +2405,23 @@ func _build_ada_tactile_domes(inst: Dictionary) -> void:
 						_note_obb_reject("obb_rejected_streetscape")
 						continue
 
-					# Dedup nearby overlapping pads at skewed corners
+					# O(1) spatial dedup for skewed corners
+					var pcx: int = int(floor(pad_c.x / 8.0))
+					var pcz: int = int(floor(pad_c.y / 8.0))
 					var dup: bool = false
-					for prev_p: Vector2 in placed_pts:
-						if pad_c.distance_squared_to(prev_p) < 1.25 * 1.25:
-							dup = true
+					for dx in range(-1, 2):
+						for dz in range(-1, 2):
+							var pk := Vector2i(pcx + dx, pcz + dz)
+							if not placed_grid.has(pk):
+								continue
+							var p_arr: PackedVector2Array = placed_grid[pk]
+							for prev_p: Vector2 in p_arr:
+								if pad_c.distance_squared_to(prev_p) < 1.25 * 1.25:
+									dup = true
+									break
+							if dup:
+								break
+						if dup:
 							break
 					if dup:
 						continue
@@ -1955,15 +2429,33 @@ func _build_ada_tactile_domes(inst: Dictionary) -> void:
 					var y_sw: float = _sample_pbot_sidewalk_y(pad_c.x, pad_c.y, z_tier, false) + 0.004
 					var b_surf: Basis = _surface_basis(pad_c.x, pad_c.y, u_dir)
 					_ada_items.append([Transform3D(b_surf, Vector3(pad_c.x, y_sw, pad_c.y)), col_lin, Color(0.5, 0.0, 0.0)])
-					placed_pts.append(pad_c)
+					var pk0 := Vector2i(pcx, pcz)
+					var arr_p: PackedVector2Array = placed_grid.get(pk0, PackedVector2Array())
+					arr_p.append(pad_c)
+					placed_grid[pk0] = arr_p
 					stats["ada_tactile_domes"] += 1
 
 
+func _record_driveway_curb(p: Vector2) -> void:
+	var key := Vector2i(int(floor(p.x / 16.0)), int(floor(p.y / 16.0)))
+	var arr: PackedVector2Array = _driveway_curb_grid.get(key, PackedVector2Array())
+	arr.append(p)
+	_driveway_curb_grid[key] = arr
+
+
 func _near_driveway_cut(p: Vector2, rad: float) -> bool:
+	var cx: int = int(floor(p.x / 16.0))
+	var cz: int = int(floor(p.y / 16.0))
 	var r2: float = rad * rad
-	for dp: Vector2 in _driveway_curb_pts:
-		if p.distance_squared_to(dp) < r2:
-			return true
+	for dx in range(-1, 2):
+		for dz in range(-1, 2):
+			var key := Vector2i(cx + dx, cz + dz)
+			if not _driveway_curb_grid.has(key):
+				continue
+			var pts: PackedVector2Array = _driveway_curb_grid[key]
+			for dp: Vector2 in pts:
+				if p.distance_squared_to(dp) < r2:
+					return true
 	return false
 
 
@@ -1977,10 +2469,11 @@ func _build_sidewalk_joints_and_curb_reveals() -> void:
 		var pts: Array = corr["pts"]
 		var hw: float = float(corr["hw"])
 		var z_tier: float = float(corr["z_tier"])
+		var j_step: float = float(corr.get("joint_step", SIDEWALK_PANEL_M))
 		var is_chavez: bool = String(corr["name"]).begins_with("chavez")
 
 		for side: float in [-1.0, 1.0]:
-			var dist_j: float = 0.76
+			var dist_j: float = j_step * 0.5
 			var dist_c: float = 1.52
 			var cum_len: float = 0.0
 
@@ -1995,14 +2488,14 @@ func _build_sidewalk_joints_and_curb_reveals() -> void:
 				var side_n := Vector2(-dir.y, dir.x) * side
 				var seg_end: float = cum_len + seg_len
 
-				# 1. Transverse 1.52 m (5 ft) Portland concrete sidewalk expansion control joints
+				# 1. Transverse Portland concrete sidewalk expansion control joints
 				while dist_j < seg_end:
 					var t: float = clampf((dist_j - cum_len) / seg_len, 0.0, 1.0)
 					var base_p: Vector2 = a.lerp(b, t)
 					var on_st9_flat: bool = is_chavez and base_p.y >= -45.5 and base_p.y <= 40.5
 					var sw_off: float = 8.55 if on_st9_flat else (hw + 2.34)
 					var jc: Vector2 = base_p + side_n * sw_off
-					dist_j += SIDEWALK_PANEL_M
+					dist_j += j_step
 
 					if STATION9_APRON_EXCLUDE.has_point(jc):
 						continue

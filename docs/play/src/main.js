@@ -99,6 +99,12 @@ const DEFAULT_LANDMARKS = [
   { id: "v16_hero_div_new_seasons_7corners", file: "v16_hero_div_new_seasons_7corners.glb" },
   { id: "v16_hero_div_woodsman_block", file: "v16_hero_div_woodsman_block.glb" },
   { id: "v16_hero_div_fx2_stations", file: "v16_hero_div_fx2_stations.glb" },
+  { id: "v16_hero_haw_apizza_porqueno", file: "v16_hero_haw_apizza_porqueno.glb" },
+  { id: "v16_hero_haw_spaceroom_quarterworld", file: "v16_hero_haw_spaceroom_quarterworld.glb" },
+  { id: "v16_hero_haw_waffle_friedegg", file: "v16_hero_haw_waffle_friedegg.glb" },
+  { id: "v16_hero_haw_cubo_bazi_32nd", file: "v16_hero_haw_cubo_bazi_32nd.glb" },
+  { id: "v16_hero_haw_common_grounds_43rd", file: "v16_hero_haw_common_grounds_43rd.glb" },
+  { id: "v16_hero_haw_jam_22nd_gateway", file: "v16_hero_haw_jam_22nd_gateway.glb" },
 ];
 
 const DEFAULT_FLEET = Object.keys(FLEET_SPECS).map((id) => ({

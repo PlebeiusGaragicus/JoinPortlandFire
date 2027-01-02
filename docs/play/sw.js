@@ -9,7 +9,7 @@
 
 "use strict";
 
-const SHELL_VERSION = "station9-shell-v16-r8";
+const SHELL_VERSION = "station9-shell-v16-r9";
 const SHELL_CACHE = SHELL_VERSION;
 // Permanent GLB asset vault cache: NEVER deleted on UI/code updates so downloaded models persist across visits!
 const ASSET_CACHE = "station9-glb-vault-v1";

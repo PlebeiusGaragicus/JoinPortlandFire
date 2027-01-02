@@ -1,9 +1,9 @@
 {
  "version": "V16",
- "git_sha": "a8f75d6",
- "updated_at": "2027-01-02T06:33:25Z",
+ "git_sha": "f1025c1",
+ "updated_at": "2027-01-02T07:04:04Z",
  "core_bytes": 5025924,
- "total_bytes": 140318828,
+ "total_bytes": 150734508,
  "core": [
   {
    "id": "station9_hero",
@@ -703,6 +703,60 @@
    "tier": "landmark",
    "bytes": 1969332,
    "label": "The Goodfoot Pub & Baby Doll Pizza",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q82 d0.85 world"
+  },
+  {
+   "id": "v16_hero_haw_apizza_porqueno",
+   "file": "v16_hero_haw_apizza_porqueno.glb",
+   "tier": "landmark",
+   "bytes": 1741844,
+   "label": "Zach's Shack, Por Que No?, Apizza Scholls & Bar of the Gods (46th-48th)",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q82 d0.85 world"
+  },
+  {
+   "id": "v16_hero_haw_common_grounds_43rd",
+   "file": "v16_hero_haw_common_grounds_43rd.glb",
+   "tier": "landmark",
+   "bytes": 1746132,
+   "label": "Common Grounds Coffeehouse, Taborly Wines & 43rd Hawthorne Block",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q82 d0.85 world"
+  },
+  {
+   "id": "v16_hero_haw_cubo_bazi_32nd",
+   "file": "v16_hero_haw_cubo_bazi_32nd.glb",
+   "tier": "landmark",
+   "bytes": 1596044,
+   "label": "El Cubo de Cuba, Bazi Bierbrasserie, Mud Bay & Tov Coffee Bus (31st-33rd)",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q82 d0.85 world"
+  },
+  {
+   "id": "v16_hero_haw_jam_22nd_gateway",
+   "file": "v16_hero_haw_jam_22nd_gateway.glb",
+   "tier": "landmark",
+   "bytes": 1619824,
+   "label": "Jam on Hawthorne, 1928 Santa Barbara & Caldwell Apts & 7-Eleven (20th-23rd)",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q82 d0.85 world"
+  },
+  {
+   "id": "v16_hero_haw_spaceroom_quarterworld",
+   "file": "v16_hero_haw_spaceroom_quarterworld.glb",
+   "tier": "landmark",
+   "bytes": 1807664,
+   "label": "Space Room Lounge, QuarterWorld Arcade & Sapphire Hotel (48th-51st)",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q82 d0.85 world"
+  },
+  {
+   "id": "v16_hero_haw_waffle_friedegg",
+   "file": "v16_hero_haw_waffle_friedegg.glb",
+   "tier": "landmark",
+   "bytes": 1904172,
+   "label": "Fried Egg I'm In Love, Red Light, Waffle Window & 1929 Douglas Bldg",
    "default_color": "#b8b2a6",
    "recipe": "r2 tex1024 q82 d0.85 world"
   },
@@ -1830,6 +1884,60 @@
    "tier": "landmark",
    "bytes": 1969332,
    "label": "The Goodfoot Pub & Baby Doll Pizza",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q82 d0.85 world"
+  },
+  {
+   "id": "v16_hero_haw_apizza_porqueno",
+   "file": "v16_hero_haw_apizza_porqueno.glb",
+   "tier": "landmark",
+   "bytes": 1741844,
+   "label": "Zach's Shack, Por Que No?, Apizza Scholls & Bar of the Gods (46th-48th)",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q82 d0.85 world"
+  },
+  {
+   "id": "v16_hero_haw_common_grounds_43rd",
+   "file": "v16_hero_haw_common_grounds_43rd.glb",
+   "tier": "landmark",
+   "bytes": 1746132,
+   "label": "Common Grounds Coffeehouse, Taborly Wines & 43rd Hawthorne Block",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q82 d0.85 world"
+  },
+  {
+   "id": "v16_hero_haw_cubo_bazi_32nd",
+   "file": "v16_hero_haw_cubo_bazi_32nd.glb",
+   "tier": "landmark",
+   "bytes": 1596044,
+   "label": "El Cubo de Cuba, Bazi Bierbrasserie, Mud Bay & Tov Coffee Bus (31st-33rd)",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q82 d0.85 world"
+  },
+  {
+   "id": "v16_hero_haw_jam_22nd_gateway",
+   "file": "v16_hero_haw_jam_22nd_gateway.glb",
+   "tier": "landmark",
+   "bytes": 1619824,
+   "label": "Jam on Hawthorne, 1928 Santa Barbara & Caldwell Apts & 7-Eleven (20th-23rd)",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q82 d0.85 world"
+  },
+  {
+   "id": "v16_hero_haw_spaceroom_quarterworld",
+   "file": "v16_hero_haw_spaceroom_quarterworld.glb",
+   "tier": "landmark",
+   "bytes": 1807664,
+   "label": "Space Room Lounge, QuarterWorld Arcade & Sapphire Hotel (48th-51st)",
+   "default_color": "#b8b2a6",
+   "recipe": "r2 tex1024 q82 d0.85 world"
+  },
+  {
+   "id": "v16_hero_haw_waffle_friedegg",
+   "file": "v16_hero_haw_waffle_friedegg.glb",
+   "tier": "landmark",
+   "bytes": 1904172,
+   "label": "Fried Egg I'm In Love, Red Light, Waffle Window & 1929 Douglas Bldg",
    "default_color": "#b8b2a6",
    "recipe": "r2 tex1024 q82 d0.85 world"
   },
